@@ -52,13 +52,13 @@ Every scaffolded project has `dependencies: {}`, `devDependencies: {}`, `engines
 
 ```bash
 # Static / SPA frontend dev server with on-the-fly .tsx/.ts/.scss compilation & SSE live reload
-npx nulweld dev . --port 3000
+npx nulweld dev . --port 4200
 
 # Full-stack dev mode: frontend + watched @nulweld/server backend + HTTP/WS proxy (add --ssr for live SSR)
-npx nulweld dev web --api server/main.ts --ssr --port 3000 --api-port 4000
+npx nulweld dev web --api server/main.ts --ssr --port 4200 --api-port 3000
 
 # Standalone backend server runner with auto-restart and decorator/TSX hook
-npx nulweld server server/main.ts --watch --port 4000
+npx nulweld server server/main.ts --watch --port 3000
 ```
 
 ### 3. Build for Production (`build`)
@@ -78,8 +78,8 @@ npx nulweld build web --out dist --api server/main.ts
 | Command | Description |
 | --- | --- |
 | `nulweld init [dir] [--template frontend\|fullstack] [--render ssr\|spa\|api-only] [--name <pkg>] [--yes] [--force]` | Interactive wizard or non-interactive scaffolder creating a zero-dependency frontend or full-stack (`ssr`/`spa`/`api-only`) project. Refuses to overwrite non-empty directories unless `--force` is passed. |
-| `nulweld dev [dir=demo] [--port 3000] [--host 127.0.0.1] [--proxy http://...] [--api <entry>] [--api-port 4000] [--ssr] [--decorators\|--no-decorators]` | Serves static files, `/packages/*`, `/vendor/*`, and optional consumer `/__npm/*` ESM packages; compiles `.tsx`/`.ts`/`.scss` on the fly; injects import maps + SSE HMR (`/__nulweld_hmr`); with `--api` runs & watches backend and proxies `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, `/ws/*` (WebSocket TCP/TLS upgrade), and with `--ssr` proxies SSR HTML documents with live reload. |
-| `nulweld server <entry> [--watch] [--port 4000] [--host 127.0.0.1] [--decorators\|--no-decorators]` | Runs a `@nulweld/server` entry directly with Node (`PORT`/`HOST` env vars set), auto-preloading `@nulweld/server/register` unless `--no-decorators` is passed. |
+| `nulweld dev [project[:port]...] [--all] [--port 4200] [--host 127.0.0.1] [--proxy http://...] [--api <entry>] [--api-port 3000] [--ssr] [--decorators\|--no-decorators] [--verbose]` | Serves static files, `/packages/*`, `/libs/*`, `/vendor/*`, and optional consumer `/__npm/*` ESM packages; compiles `.tsx`/`.ts`/`.scss` on the fly with compile-on-save code frames, CSS hot-swap, and Shadow DOM error overlay; injects import maps + SSE HMR (`/__nulweld_hmr`); orchestrates multi-app workspaces with graph-aware reloads and interactive TTY shortcuts; with `--api` runs & watches backend and proxies `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, `/ws/*` (WebSocket TCP/TLS upgrade), and with `--ssr` proxies SSR HTML documents with live reload. |
+| `nulweld server <project\|entry> [--watch] [--port 3000] [--host 127.0.0.1] [--decorators\|--no-decorators] [--verbose]` | Runs a `@nulweld/server` entry directly with Node (`PORT`/`HOST` env vars set), auto-preloading `@nulweld/server/register` unless `--no-decorators` is passed. |
 | `nulweld build [dir=demo] [--out dist] [--api <entry>]` | Compiles `.tsx`/`.ts`/`.scss`, computes Merkle SHA-256 hashes, emits exact hashed importmap entries, injects `<link rel="modulepreload">`, and with `--api` isolates web assets into `<out>/client/` while AOT-compiling server `.ts`/`.mts`/`.tsx` + external local imports into `<out>/server/` (plus `<out>/server/ssr-manifest.json`). |
 | `nulweld db:generate <name> [--config <file>] [--from-db] [--out <dir>] [--format ts\|js\|mjs]` | Diffs `@nulweld/orm` entities against `.nulweld-orm-snapshot.json` (or live DB with `--from-db`) and writes a timestamped migration. |
 | `nulweld db:migrate [--config <file>] [--to <name>]` | Applies pending `@nulweld/orm` migrations. |

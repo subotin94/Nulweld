@@ -8,7 +8,8 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 - `packages/cli/lib/constants.mjs` — MIME types, security headers, forbidden lockfiles/install scripts, browser-vs-Node audit boundaries, proxy prefixes, CLI boolean flags, and path anchors (`CLI_PACKAGE_DIR`, `CLI_PACKAGES_DIR`, `CLI_REPO_ROOT`).
 - `packages/cli/lib/utils.mjs` — Path-safety guards (`hasUnsafeRawPath`, `isPathInside`, `validateSafeDiskPath`, `resolveSafePath`, `assertSafeOutDir`), port validation (`parsePortOption`), IPv6 URL host formatting, watch filters, SHA-256 hashing, workspace/config/npm discovery, and `walkFiles`.
 - `packages/cli/lib/lexer.mjs` — Zero-dep JS/TS tokenizer (`tokenizeJS`), import/require specifier parsers (`extractImportSpecifiers`, `extractRequireSpecifiers`), asset string extractor, and span-safe text rewriter (`rewriteImportSpecifiers`).
-- `packages/cli/lib/html.mjs` — Import-map injection, XSS-safe script JSON (`serializeJsonForScript`) & attribute escaping (`escapeHtmlAttr`), HTML tag attribute parsing, and SSE HMR injection (`transformDevHtml`).
+- `packages/cli/lib/html.mjs` — Import-map injection, XSS-safe script JSON (`serializeJsonForScript`) & attribute escaping (`escapeHtmlAttr`), HTML tag attribute parsing, and SSE HMR + Shadow DOM error-overlay injection (`transformDevHtml`).
+- `packages/cli/lib/terminal.mjs` — Zero-dep Vite/Clack terminal UI toolkit (`formatCard`, `formatTable`, `formatRail*`, `createSpinner`, `formatCodeFrame`, `createProjectPrefixer`, `createCliLogger`, `supportsColor`, `stripAnsi`).
 - `packages/cli/lib/workspace.mjs` — Native workspace & `project.json` discovery (`loadWorkspace`, `resolveWorkspaceLibSpecifier`, `resolveProjectOrDir`, `findOwningProject`, `resolveProjectTarget`, `buildWorkspaceLibImports`).
 - `packages/cli/lib/graph.mjs` — Static + implicit project dependency graph (`buildProjectGraph`, `topoSortProjects`, `buildTaskGraph`, `formatProjectGraph` for `text`/`json`/`mermaid`/`html`).
 - `packages/cli/lib/boundaries.mjs` — Shared module boundary engine (`checkWorkspaceBoundaries`, `isNodeAllowedByWorkspace`, `isTokenEnforcedByWorkspace`) enforcing app/lib isolation, declared SSR links, public `importPath`, runtime containment, and tag rules.
@@ -16,7 +17,8 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 - `packages/cli/lib/affected.mjs` — Git change detection & reverse-graph affected project computation (`getChangedFiles`, `computeAffectedProjects`).
 - `packages/cli/lib/runner.mjs` — Workspace DAG task runner (`runTarget`, `runMany`, `runAffected`, `discoverProjectTestFiles`) with bounded parallelism and `.nulweld/cache` integration.
 - `packages/cli/lib/generate.mjs` — Workspace project generators (`generateProject` for `app` [`frontend`/`backend`/`fullstack`] and `lib` [`isomorphic`/`browser`/`node`], updating `tsconfig.json` `paths` automatically).
-- `packages/cli/lib/dev-server.mjs` — Backend server runner (`startBackendServer`), origin-pinned HTTP & WebSocket TCP/TLS reverse proxy, and full-stack dev server (`startDevServer`) mounting `/packages/*`, `/libs/*`, `/vendor/*`, and `/__npm/*`.
+- `packages/cli/lib/dev-server.mjs` — Backend server runner (`startBackendServer`), port probe (`checkPortAvailable`), graph-aware file watcher (`createWorkspaceWatcher`), origin-pinned HTTP & WebSocket TCP/TLS reverse proxy, and full-stack dev server (`startDevServer`) mounting `/packages/*`, `/libs/*`, `/vendor/*`, and `/__npm/*`.
+- `packages/cli/lib/watcher.mjs` — Multi-app workspace dev orchestrator (`startWorkspaceDev`, `parseDevTargetSpec`, `attachInteractiveShortcuts`) with `--all`, `project:port`, backend deduplication, port-collision warning+skip (no auto-port), unified startup card, multiplexed log prefixing, and Vite TTY keyboard shortcuts.
 - `packages/cli/lib/builder.mjs` — Ahead-of-time server decorator/TS compiler (`compileServerProject`) with external local & workspace `libs/*` bundling and static Merkle-hashed frontend builder (`buildProject`).
 - `packages/cli/lib/vendor.mjs` — Vendored package manager (`addPackage`) with manual HTTPS redirect validation, bounded streaming downloads, filename allowlist, atomic directory staging, and SHA-256 `nulweld.lock.json`.
 - `packages/cli/lib/db.mjs` — ORM database CLI (`dbGenerate`, `dbMigrate`, `dbRevert`, `dbStatus`, `dbSeed`) with automatic `@nulweld/server/register` decorator loading.
@@ -30,7 +32,7 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 
 - `nulweld init [dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--scope <scope>] [--yes] [--force]`
   - Always scaffolds a structured zero-dependency `apps/` + `libs/` Nulweld workspace with `nulweld.json`, `project.json`, `tsconfig.json`, tokens-only SCSS, and collocated tests passing `auditProject` with 0 violations.
-- `nulweld generate|g app <name> [--type frontend|backend|fullstack] [--render spa|ssr|api-only] [--scope <tag>] [--port 3000] [--api-port 4000]`
+- `nulweld generate|g app <name> [--type frontend|backend|fullstack] [--render spa|ssr|api-only] [--scope <tag>] [--port 4200] [--api-port 3000]`
 - `nulweld generate|g lib <name> [--runtime isomorphic|browser|node] [--scope <tag>] [--import-path <alias>]`
 - `nulweld run <project>:<target> [--skip-cache] [--parallel N]`
 - `nulweld run-many -t <target> [--projects a,b] [--exclude c] [--parallel N] [--skip-cache]`
@@ -38,9 +40,9 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 - `nulweld graph [--format text|json|mermaid|html] [--out <file>]`
 - `nulweld show projects [--affected] [--type app|lib] [--json]` / `nulweld show project <name>`
 - `nulweld reset` (clears `.nulweld/cache`)
-- `npm start` / `nulweld dev [project|dir=demo] [--port 3000] [--host 127.0.0.1] [--proxy http://...] [--api <serverEntry>] [--api-port 4000] [--ssr] [--decorators|--no-decorators]`
-  - Resolves workspace project names (including `apiProject` links) or raw directories; serves `dir`, mounts `/packages/*`, `/libs/*`, `/vendor/*`, and optional consumer `/__npm/*`; compiles `.tsx`/`.ts`/`.scss` on the fly; auto-merges workspace `libs/*` into HTML import maps; watches `libs/*` for HMR and backend restarts.
-- `nulweld server <project|entry> [--watch] [--port 4000] [--host 127.0.0.1] [--decorators|--no-decorators]`
+- `npm start` / `npm run dev:all` / `nulweld dev [project[:port]...] [--all] [--port 4200] [--host 127.0.0.1] [--proxy http://...] [--api <serverEntry>] [--api-port 3000] [--ssr] [--decorators|--no-decorators] [--verbose]`
+  - Orchestrates one or many workspace projects (`--all`, `demo erp-web`, `demo:4200`) under a shared graph-aware watcher; warns & skips conflicting ports (never auto-ports); compiles `.tsx`/`.ts`/`.scss` on save with terminal code-frame errors + browser Shadow DOM error overlay + CSS hot-swap; restarts affected backends and waits for readiness before reloading affected browsers; supports Vite TTY shortcuts (`r`, `s`, `o`, `c`, `g`, `v`, `h`, `q`).
+- `nulweld server <project|entry> [--watch] [--port 3000] [--host 127.0.0.1] [--decorators|--no-decorators] [--verbose]`
 - `npm run build` / `nulweld build [project|dir=demo] [--out dist] [--api <serverEntry>] [--skip-cache]`
 - `nulweld lint [project] [--skip-cache]`
 - `nulweld db:generate <name> [--config <file>] [--from-db] [--out <dir>] [--format ts|js|mjs]`
@@ -55,8 +57,11 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 ## Programmatic Exports (`packages/cli/nulweld.mjs`)
 
 - `initProject({ dir, template, render, name, force, silent })` / `promptInitOptions(...)`
-- `startBackendServer({ entry, watch, port, host, decorators, cwd, workspaceRoot, env, stdio, silent, waitForReady })`
-- `startDevServer({ dir, port, host, proxy, api, apiPort, ssr, decorators, apiStdio, workspaceRoot, silent })`
+- `startWorkspaceDev({ targets, all, host, port, apiPort, proxy, api, ssr, decorators, verbose, silent, interactive, workspaceRoot, cwd })`
+- `createWorkspaceWatcher({ workspaceRoot, frontends, backends, debounceMs, logger, prefixer, silent, verbose, onEvent })`
+- `checkPortAvailable(host, port)` / `parseDevTargetSpec(raw)`
+- `startBackendServer({ entry, projectName, watch, managedWatch, managedByDev, port, host, decorators, cwd, workspaceRoot, env, stdio, prefixer, verbose, silent, waitForReady })`
+- `startDevServer({ dir, projectName, port, host, proxy, api, apiPort, apiProjectName, ssr, decorators, apiStdio, workspaceRoot, managedWatch, prefixer, verbose, silent })`
 - `compileServerProject({ entry, outDir, packagesDir, workspaceRoot, silent })`
 - `buildProject({ dir, out, api, workspaceRoot, silent })`
 - `dbGenerate({ name, config, fromDb, out, snapshot, format, cwd, workspaceRoot, silent })`

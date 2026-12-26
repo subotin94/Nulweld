@@ -182,12 +182,187 @@ export const BOOLEAN_CLI_FLAGS = new Set([
   'json',
   'fix',
   'all',
+  'verbose',
 ]);
 
 export const HMR_CLIENT_SCRIPT = `<script type="module">
 (() => {
   if (typeof EventSource === 'undefined') return;
+  const OVERLAY_ID = '__nulweld_error_overlay';
+
+  function clearOverlay() {
+    const existing = document.getElementById(OVERLAY_ID);
+    if (existing) existing.remove();
+  }
+
+  function showOverlay(payload) {
+    clearOverlay();
+    const host = document.createElement('div');
+    host.id = OVERLAY_ID;
+    host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(9,13,22,0.82);backdrop-filter:blur(6px);';
+    const shadow = host.attachShadow({ mode: 'open' });
+
+    const styleEl = document.createElement('style');
+    styleEl.textContent = [
+      ':host { all: initial; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif; color: #e2e8f0; }',
+      '.card { width: min(860px, 94vw); max-height: 86vh; overflow: auto; background: #0f172a; border: 1px solid #ef4444; border-top: 4px solid #ef4444; border-radius: 12px; box-shadow: 0 24px 64px rgba(0,0,0,0.55); }',
+      '.head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; border-bottom: 1px solid #1e293b; }',
+      '.badge { display: inline-flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; color: #fca5a5; }',
+      '.proj { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: rgba(239,68,68,0.16); color: #fecaca; border: 1px solid rgba(239,68,68,0.35); }',
+      '.close { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; }',
+      '.close:hover { background: #334155; color: #fff; }',
+      '.body { padding: 18px 20px; display: grid; gap: 14px; }',
+      '.file { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; color: #38bdf8; word-break: break-all; }',
+      '.msg { font-size: 15px; line-height: 1.5; color: #f8fafc; white-space: pre-wrap; margin: 0; }',
+      '.frame { margin: 0; padding: 12px 0; background: #020617; border: 1px solid #1e293b; border-radius: 8px; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.55; }',
+      '.row { display: flex; padding: 0 14px; white-space: pre; color: #94a3b8; }',
+      '.row.active { background: rgba(239,68,68,0.18); color: #f8fafc; font-weight: 600; }',
+      '.ln { min-width: 38px; padding-right: 12px; text-align: right; color: #64748b; user-select: none; }',
+      '.row.active .ln { color: #f87171; }',
+      '.foot { padding: 10px 20px; border-top: 1px solid #1e293b; font-size: 12px; color: #64748b; display: flex; justify-content: space-between; }',
+    ].join('\\n');
+
+    const card = document.createElement('div');
+    card.className = 'card';
+
+    const head = document.createElement('div');
+    head.className = 'head';
+    const badgeWrap = document.createElement('div');
+    badgeWrap.className = 'badge';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = String(payload?.kind || 'Build Error');
+    badgeWrap.appendChild(titleSpan);
+    if (payload?.project) {
+      const projSpan = document.createElement('span');
+      projSpan.className = 'proj';
+      projSpan.textContent = String(payload.project);
+      badgeWrap.appendChild(projSpan);
+    }
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'close';
+    closeBtn.type = 'button';
+    closeBtn.textContent = 'Dismiss (Esc)';
+    closeBtn.addEventListener('click', clearOverlay);
+    head.append(badgeWrap, closeBtn);
+
+    const body = document.createElement('div');
+    body.className = 'body';
+    if (payload?.file) {
+      const fileEl = document.createElement('div');
+      fileEl.className = 'file';
+      const loc = payload.line ? ':' + payload.line + (payload.column ? ':' + payload.column : '') : '';
+      fileEl.textContent = String(payload.file) + loc;
+      body.appendChild(fileEl);
+    }
+    const msgEl = document.createElement('p');
+    msgEl.className = 'msg';
+    msgEl.textContent = String(payload?.message || 'Compilation failed');
+    body.appendChild(msgEl);
+
+    if (Array.isArray(payload?.frame) && payload.frame.length > 0) {
+      const frameEl = document.createElement('div');
+      frameEl.className = 'frame';
+      for (const entry of payload.frame) {
+        const row = document.createElement('div');
+        row.className = entry.active ? 'row active' : 'row';
+        const ln = document.createElement('span');
+        ln.className = 'ln';
+        ln.textContent = String(entry.line ?? '');
+        const code = document.createElement('span');
+        code.textContent = String(entry.text ?? '');
+        row.append(ln, code);
+        frameEl.appendChild(row);
+      }
+      body.appendChild(frameEl);
+    } else if (payload?.detail) {
+      const detailEl = document.createElement('pre');
+      detailEl.className = 'frame';
+      detailEl.style.padding = '12px 14px';
+      detailEl.style.color = '#cbd5e1';
+      detailEl.style.whiteSpace = 'pre-wrap';
+      detailEl.textContent = String(payload.detail);
+      body.appendChild(detailEl);
+    }
+
+    const foot = document.createElement('div');
+    foot.className = 'foot';
+    const hint = document.createElement('span');
+    hint.textContent = 'Fix the error and save — overlay clears automatically.';
+    const brand = document.createElement('span');
+    brand.textContent = 'Nulweld Dev';
+    foot.append(hint, brand);
+
+    card.append(head, body, foot);
+    shadow.append(styleEl, card);
+    (document.body || document.documentElement).appendChild(host);
+  }
+
+  function swapStylesheets(files, shouldClearError = true) {
+    if (shouldClearError !== false) clearOverlay();
+    const list = Array.isArray(files) ? files : [];
+    const links = Array.from(document.querySelectorAll('link[rel="stylesheet"]'));
+    if (links.length === 0) return false;
+    const stamp = String(Date.now());
+    const parseSameOrigin = (href) => {
+      try {
+        const u = new URL(href, location.href);
+        if (u.origin !== location.origin) return null;
+        return u;
+      } catch {
+        return null;
+      }
+    };
+    const targets = new Set(list.map((f) => String(f || '').replace(/\\.(scss|css)$/i, '')));
+    let matched = 0;
+    for (const link of links) {
+      const href = link.getAttribute('href') || '';
+      if (!href || href.startsWith('data:')) continue;
+      const url = parseSameOrigin(href);
+      if (!url) continue;
+      const stem = url.pathname.replace(/\\.(scss|css)$/i, '');
+      if (targets.size === 0 || targets.has(stem)) {
+        matched++;
+        url.searchParams.set('_hmr', stamp);
+        const clone = link.cloneNode(true);
+        clone.setAttribute('href', url.pathname + url.search);
+        let removed = false;
+        const cleanup = () => {
+          if (removed) return;
+          removed = true;
+          if (link.parentNode) link.remove();
+        };
+        clone.addEventListener('load', cleanup, { once: true });
+        clone.addEventListener('error', cleanup, { once: true });
+        setTimeout(cleanup, 2000);
+        link.after(clone);
+      }
+    }
+    return matched > 0;
+  }
+
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') clearOverlay();
+  });
+
   const es = new EventSource('/__nulweld_hmr');
-  es.addEventListener('reload', () => location.reload());
+  es.addEventListener('reload', () => {
+    clearOverlay();
+    location.reload();
+  });
+  es.addEventListener('css', (ev) => {
+    try {
+      const data = JSON.parse(ev.data || '{}');
+      if (!swapStylesheets(data.files, data.clearError)) location.reload();
+    } catch {
+      location.reload();
+    }
+  });
+  es.addEventListener('error', (ev) => {
+    if (!ev || typeof ev.data !== 'string' || !ev.data) return;
+    try {
+      showOverlay(JSON.parse(ev.data));
+    } catch {}
+  });
+  es.addEventListener('clear-error', () => clearOverlay());
 })();
 </script>`;

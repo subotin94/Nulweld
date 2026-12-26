@@ -693,6 +693,11 @@ export declare class Logger {
   error(msg: string, meta?: Record<string, any> | Error): void;
   http(info: { method: string; path: string; status: number; durationMs: number; requestId?: string; bytes?: number }): void;
   sql(query: string, meta?: { params?: any[]; durationMs?: number; slowThresholdMs?: number }): void;
+  banner(
+    title: string,
+    rows?: Array<[string, string] | { label: string; value: string; accent?: 'cyan' | 'green' | 'yellow' | 'dim' }>,
+    opts?: { subtitle?: string }
+  ): void;
 }
 
 export declare function redactSensitive(value: any, redactSet: Set<string>): any;

@@ -17,6 +17,17 @@ import {
   buildSharedTasksLibFiles,
   sanitizeProjectName,
 } from './generate.mjs';
+import {
+  GLYPHS,
+  createStyler,
+  formatCard,
+  formatRailEnd,
+  formatRailLine,
+  formatRailStart,
+  formatRailStep,
+  getNulweldVersion,
+  supportsColor,
+} from './terminal.mjs';
 
 export const VALID_INIT_TEMPLATES = Object.freeze(['fullstack', 'frontend', 'backend', 'empty']);
 export const VALID_INIT_PRESETS = VALID_INIT_TEMPLATES;
@@ -101,7 +112,7 @@ function buildWorkspaceFiles({ pkgName, scope, preset, renderMode }) {
 
   if (preset === 'frontend') {
     const webName = baseApp;
-    Object.assign(files, buildFrontendAppFiles({ appName: webName, scopeTag: webName, port: 3000 }));
+    Object.assign(files, buildFrontendAppFiles({ appName: webName, scopeTag: webName, port: 4200 }));
     files['libs/.gitkeep'] = '';
     createdProjects.push({ name: webName, projectType: 'application', runtime: 'browser', rootRel: `apps/${webName}` });
     scripts.start = `nulweld dev ${webName}`;
@@ -111,7 +122,7 @@ function buildWorkspaceFiles({ pkgName, scope, preset, renderMode }) {
     const apiName = baseApp;
     Object.assign(
       files,
-      buildBackendAppFiles({ apiName, scopeTag: apiName, port: 4000, renderMode: 'api-only' })
+      buildBackendAppFiles({ apiName, scopeTag: apiName, port: 3000, renderMode: 'api-only' })
     );
     files['libs/.gitkeep'] = '';
     createdProjects.push({ name: apiName, projectType: 'application', runtime: 'node', rootRel: `apps/${apiName}` });
@@ -134,14 +145,14 @@ function buildWorkspaceFiles({ pkgName, scope, preset, renderMode }) {
         apiName,
         sharedImportPath,
         scopeTag,
-        port: 3000,
-        apiPort: 4000,
+        port: 4200,
+        apiPort: 3000,
         renderMode,
       }),
       buildBackendAppFiles({
         apiName,
         scopeTag,
-        port: 4000,
+        port: 3000,
         renderMode,
         clientProjectName: webName,
         sharedImportPath,
@@ -360,19 +371,24 @@ export async function promptInitOptions({
     });
   };
 
+  const c = createStyler(supportsColor({ stream: output }));
   try {
-    output.write('\n  Nulweld Interactive Workspace Setup (Zero-Dependency)\n\n');
+    output.write(`\n${formatRailStart(`NULWELD v${getNulweldVersion()}`, 'Interactive Workspace Setup (Zero-Dependency)', { stream: output })}\n`);
+    output.write(`${formatRailLine('', { stream: output })}\n`);
 
     let resolvedDir = typeof dir === 'string' && dir.trim() ? dir.trim() : '';
     if (!resolvedDir) {
-      const answer = (await ask('  Workspace directory [my-nulweld-workspace]: ')).trim();
+      output.write(`${formatRailStep('Workspace directory', '', { stream: output, done: false })}\n`);
+      const answer = (await ask(`${formatRailLine(`${c.dim('default: my-nulweld-workspace')} ${c.cyan(GLYPHS.arrow)} `, { stream: output })}`)).trim();
       resolvedDir = answer || 'my-nulweld-workspace';
     }
 
     const defaultPkgName = sanitizePackageName(path.basename(resolvedDir), { fallback: 'nulweld-workspace' });
     let resolvedName = name;
     if (resolvedName === undefined || resolvedName === null) {
-      const answer = (await ask(`  Workspace name [${defaultPkgName}]: `)).trim();
+      output.write(`${formatRailLine('', { stream: output })}\n`);
+      output.write(`${formatRailStep('Workspace name', '', { stream: output, done: false })}\n`);
+      const answer = (await ask(`${formatRailLine(`${c.dim(`default: ${defaultPkgName}`)} ${c.cyan(GLYPHS.arrow)} `, { stream: output })}`)).trim();
       resolvedName = answer || defaultPkgName;
     }
 
@@ -381,12 +397,13 @@ export async function promptInitOptions({
       ? initialTemplate.trim().toLowerCase()
       : '';
     if (!resolvedTemplate) {
-      output.write('\n  Select initial workspace preset:\n');
-      output.write('    1) fullstack  — Web app + Node 24 API + shared isomorphic lib (Recommended)\n');
-      output.write('    2) frontend   — Frontend-only workspace (apps/<name> + libs/)\n');
-      output.write('    3) backend    — Backend API-only workspace (apps/<name> + libs/)\n');
-      output.write('    4) empty      — Empty workspace (apps/ + libs/, add projects via `nulweld g`)\n');
-      const answer = (await ask('  Preset [1]: ')).trim().toLowerCase();
+      output.write(`${formatRailLine('', { stream: output })}\n`);
+      output.write(`${formatRailStep('Select initial workspace preset', '', { stream: output, done: false })}\n`);
+      output.write(`${formatRailLine(`  ${c.cyan('1)')} ${c.bold('fullstack')}  ${c.dim('— Web app (:4200) + Node 24 API (:3000) + shared isomorphic lib (Recommended)')}`, { stream: output })}\n`);
+      output.write(`${formatRailLine(`  ${c.cyan('2)')} ${c.bold('frontend')}   ${c.dim('— Frontend-only workspace (apps/<name> + libs/)')}`, { stream: output })}\n`);
+      output.write(`${formatRailLine(`  ${c.cyan('3)')} ${c.bold('backend')}    ${c.dim('— Backend API-only workspace (apps/<name> + libs/)')}`, { stream: output })}\n`);
+      output.write(`${formatRailLine(`  ${c.cyan('4)')} ${c.bold('empty')}      ${c.dim('— Empty workspace (apps/ + libs/, add projects via `nulweld g`)')}`, { stream: output })}\n`);
+      const answer = (await ask(`${formatRailLine(`${c.dim('Preset [1]')} ${c.cyan(GLYPHS.arrow)} `, { stream: output })}`)).trim().toLowerCase();
       if (answer === '' || answer === '1' || answer === 'fullstack' || answer === 'fs' || answer === 'both') {
         resolvedTemplate = 'fullstack';
       } else if (answer === '2' || answer === 'frontend' || answer === 'fe') {
@@ -402,11 +419,12 @@ export async function promptInitOptions({
 
     let resolvedRender = typeof render === 'string' && render.trim() ? render.trim().toLowerCase() : '';
     if (resolvedTemplate === 'fullstack' && !resolvedRender) {
-      output.write('\n  Select backend hosting & rendering mode:\n');
-      output.write('    1) ssr        — Backend serves assets & server-renders .tsx HTML + hydration\n');
-      output.write('    2) spa        — Backend serves compiled hashed SPA on a single production port\n');
-      output.write('    3) api-only   — Decoupled backend API + separate static frontend build\n');
-      const answer = (await ask('  Rendering mode [1]: ')).trim().toLowerCase();
+      output.write(`${formatRailLine('', { stream: output })}\n`);
+      output.write(`${formatRailStep('Select backend hosting & rendering mode', '', { stream: output, done: false })}\n`);
+      output.write(`${formatRailLine(`  ${c.cyan('1)')} ${c.bold('ssr')}        ${c.dim('— Backend serves assets & server-renders .tsx HTML + hydration')}`, { stream: output })}\n`);
+      output.write(`${formatRailLine(`  ${c.cyan('2)')} ${c.bold('spa')}        ${c.dim('— Backend serves compiled hashed SPA on a single production port')}`, { stream: output })}\n`);
+      output.write(`${formatRailLine(`  ${c.cyan('3)')} ${c.bold('api-only')}   ${c.dim('— Decoupled backend API + separate static frontend build')}`, { stream: output })}\n`);
+      const answer = (await ask(`${formatRailLine(`${c.dim('Rendering mode [1]')} ${c.cyan(GLYPHS.arrow)} `, { stream: output })}`)).trim().toLowerCase();
       if (answer === '' || answer === '1' || answer === 'ssr') {
         resolvedRender = 'ssr';
       } else if (answer === '2' || answer === 'spa') {
@@ -420,7 +438,8 @@ export async function promptInitOptions({
       resolvedRender = resolvedTemplate === 'backend' ? 'api-only' : 'spa';
     }
 
-    output.write('\n');
+    output.write(`${formatRailLine('', { stream: output })}\n`);
+    output.write(`${formatRailEnd(`Configured "${resolvedName}" (${resolvedTemplate}${resolvedTemplate === 'fullstack' ? `, ${resolvedRender}` : ''})`, { stream: output })}\n\n`);
     return {
       dir: resolvedDir,
       template: resolvedTemplate,
@@ -526,23 +545,28 @@ export async function initProject({
   writtenFiles.sort();
 
   if (!silent) {
+    const c = createStyler();
     const modeLabel =
       normalizedTemplate === 'fullstack' ? `${normalizedTemplate}, ${normalizedRender}` : normalizedTemplate;
-    console.log(`\n  Scaffolded Nulweld Workspace (${modeLabel}) "${pkgName}"`);
-    console.log(`  Directory: ${targetDir}`);
-    console.log(`  Scope:     @${resolvedScope}/*`);
+    const cardLines = [
+      '',
+      `  ${c.green(GLYPHS.ok)} ${c.bold(`Scaffolded Nulweld Workspace (${modeLabel}) "${pkgName}"`)}`,
+      '',
+      `  ${c.dim('Directory'.padEnd(11))} ${c.white(targetDir)}`,
+      `  ${c.dim('Scope'.padEnd(11))} ${c.cyan(`@${resolvedScope}/*`)}`,
+    ];
     if (createdProjects.length > 0) {
-      console.log(`  Projects:  ${createdProjects.map((p) => p.name).join(', ')}`);
+      cardLines.push(`  ${c.dim('Projects'.padEnd(11))} ${createdProjects.map((p) => c.white(p.name)).join(c.dim(', '))}`);
     }
-    console.log(`  Files:     ${writtenFiles.length} (0 external dependencies)`);
-    console.log(`  Next steps:`);
-    console.log(`    cd ${dir}`);
-    if (normalizedTemplate === 'empty') {
-      console.log(`    npx nulweld g app web --type fullstack`);
-    } else {
-      console.log(`    npm start`);
-    }
-    console.log('');
+    cardLines.push(
+      `  ${c.dim('Files'.padEnd(11))} ${c.green(String(writtenFiles.length))} ${c.dim('(0 external dependencies)')}`,
+      '',
+      `  ${c.dim('Next steps')}`,
+      `   ${c.cyan(GLYPHS.arrow)} ${c.white(`cd ${dir}`)}`,
+      `   ${c.cyan(GLYPHS.arrow)} ${c.white(normalizedTemplate === 'empty' ? 'npx nulweld g app web --type fullstack' : 'npm start')}`,
+      '',
+    );
+    console.log('\n' + formatCard({ title: `NULWELD v${getNulweldVersion()}`, subtitle: 'init', lines: cardLines }) + '\n');
   }
 
   return {

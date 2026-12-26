@@ -14,7 +14,7 @@ export async function startFullstackServer() {
   // Fail fast in production if JWT_SECRET is missing, short, or default
   resolveJwtSecret(process.env.JWT_SECRET);
 
-  const port = Number(process.env.PORT ?? 4000);
+  const port = Number(process.env.PORT ?? 3000);
   const host = String(process.env.HOST || '127.0.0.1');
   const database = resolveDatabasePath(process.env.DATABASE_PATH);
 
@@ -37,27 +37,29 @@ export async function startFullstackServer() {
   const baseUrl = `http://${host}:${info.port}`;
   const wsUrl = `ws://${host}:${info.port}/ws/orders`;
 
-  app.logger.info('Nulweld Full-Stack Server listening', {
+  const managedByDev = process.env.NULWELD_MANAGED_BY_DEV === '1';
+
+  app.logger.info('ERP API listening', {
     url: baseUrl,
     database,
     seeded: seedResult,
   });
 
-  console.log('');
-  console.log('  Nulweld Full-Stack Server Ready');
-  console.log(`  API Base:      ${baseUrl}/api`);
-  if (!isProd) {
-    console.log(`  DevTools UI:   ${baseUrl}/__devtools`);
+  if (!managedByDev) {
+    const rows: Array<{ label: string; value: string; accent?: 'cyan' | 'green' | 'yellow' | 'dim' }> = [
+      { label: 'API Base', value: `${baseUrl}/api`, accent: 'cyan' },
+      ...(!isProd ? [{ label: 'DevTools UI', value: `${baseUrl}/__devtools`, accent: 'cyan' as const }] : []),
+      { label: 'Admin Panel', value: `${baseUrl}/admin`, accent: 'cyan' },
+      { label: 'Health Ready', value: `${baseUrl}/health/ready`, accent: 'green' },
+      { label: 'WebSocket', value: wsUrl, accent: 'cyan' },
+      { label: 'SSE Stream', value: `${baseUrl}/api/orders/stream`, accent: 'cyan' },
+      { label: 'SQLite DB', value: database, accent: 'dim' },
+      ...(!isProd
+        ? [{ label: 'Demo Logins', value: 'admin@nulweld.dev / Admin123!  |  viewer@nulweld.dev / Viewer123!', accent: 'yellow' as const }]
+        : []),
+    ];
+    app.logger.banner('Nulweld ERP API Ready', rows, { subtitle: isProd ? 'production' : 'development' });
   }
-  console.log(`  Admin Panel:   ${baseUrl}/admin`);
-  console.log(`  Health Ready:  ${baseUrl}/health/ready`);
-  console.log(`  WebSocket:     ${wsUrl}`);
-  console.log(`  SSE Stream:    ${baseUrl}/api/orders/stream`);
-  console.log(`  SQLite DB:     ${database}`);
-  if (!isProd) {
-    console.log('  Demo Logins:   admin@nulweld.dev / Admin123!  |  viewer@nulweld.dev / Viewer123!');
-  }
-  console.log('');
 
   return { app, info };
 }

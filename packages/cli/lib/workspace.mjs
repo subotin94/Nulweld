@@ -156,7 +156,7 @@ function synthesizeDefaultTargets(project, layout, targetDefaults, cacheableTarg
       defaults.dev = {
         executor: 'nulweld:server',
         cache: false,
-        options: { entry: entryRel, port: 4000, watch: true },
+        options: { entry: entryRel, port: 3000, watch: true },
       };
       defaults.build = {
         executor: 'nulweld:build-server',
@@ -167,7 +167,7 @@ function synthesizeDefaultTargets(project, layout, targetDefaults, cacheableTarg
       defaults.dev = {
         executor: 'nulweld:dev',
         cache: false,
-        options: { dir: project.rootRel, port: 3000 },
+        options: { dir: project.rootRel, port: 4200 },
       };
       defaults.build = {
         executor: 'nulweld:build',

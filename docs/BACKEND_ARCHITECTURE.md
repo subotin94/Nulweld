@@ -646,8 +646,8 @@ AdminModule.forRoot({
 
 | Command | Behavior |
 | --- | --- |
-| `nulweld server <entry> [--watch] [--port 4000] [--decorators]` | Runs a `@nulweld/server` entry directly on Node 24 (`--watch` for instant restart; `--decorators` registers `@nulweld/server/register` hook) |
-| `nulweld dev [dir] [--api <serverEntry>] [--port 3000] [--api-port 4000]` | Full-stack dev mode: starts frontend TSX/SCSS dev server + watches/runs backend server + auto-proxies `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and WebSocket upgrades (`/ws/*`) |
+| `nulweld server <project\|entry> [--watch] [--port 3000] [--decorators]` | Runs a `@nulweld/server` entry directly on Node 24 (`--watch` for instant restart; `--decorators` registers `@nulweld/server/register` hook) |
+| `nulweld dev [project[:port]...] [--all] [--api <serverEntry>] [--port 4200] [--api-port 3000]` | Full-stack dev mode: starts frontend TSX/SCSS dev server(s) + watches/runs backend server + auto-proxies `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and WebSocket upgrades (`/ws/*`) |
 | `nulweld build [dir] [--api <serverEntry>] [--out dist]` | Builds hashed frontend static assets AND optionally compiles server `.ts` (lowering decorators) into `dist/server/` for zero-overhead production startup |
 | `nulweld db:generate <name> [--config ...]` | Diffs entities against `.nulweld-orm-snapshot.json` (or `--from-db`) and writes a timestamped TypeScript migration + updated snapshot |
 | `nulweld db:migrate` / `nulweld db:revert` / `nulweld db:status` | Runs pending migrations, reverts last migration, or prints migration table status |

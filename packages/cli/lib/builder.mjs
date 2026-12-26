@@ -42,6 +42,14 @@ import { compileTsx, compileTs, collectTopLevelBindings } from '../tsx-compiler.
 import { compileScss } from '../scss-compiler.mjs';
 import { resolveNpmRequest } from '../npm-resolver.mjs';
 import { isBrowserAccessibleLibFile, loadWorkspace, resolveWorkspaceLibSpecifier } from './workspace.mjs';
+import {
+  GLYPHS,
+  createStyler,
+  formatCard,
+  formatCodeFrame,
+  formatTable,
+  getNulweldVersion,
+} from './terminal.mjs';
 
 function resolveWebReference(fromWebPath, ref) {
   if (!ref || /^(https?:|data:|mailto:|tel:|blob:|#)/i.test(ref)) return null;
@@ -512,10 +520,25 @@ export async function compileServerProject({
   const compiledEntry = path.join(serverOutDir, entryOutRel);
 
   if (!silent) {
-    console.log(`  Nulweld Server Production Build`);
-    console.log(`  Entry:  ${entryPath}`);
-    console.log(`  Output: ${compiledEntry}`);
-    console.log(`  Files:  ${emittedFiles.length} (${formatBytes(totalBytes)})\n`);
+    const c = createStyler();
+    const relOut = toPosix(path.relative(rootDir, compiledEntry));
+    const relEntry = toPosix(path.relative(rootDir, entryPath));
+    console.log(
+      '\n' +
+        formatCard({
+          title: `NULWELD v${getNulweldVersion()}`,
+          subtitle: 'server build',
+          lines: [
+            '',
+            `  ${c.green(GLYPHS.ok)} ${c.bold('Server bundle compiled')}`,
+            `  ${c.dim('Entry'.padEnd(10))} ${c.white(relEntry)}`,
+            `  ${c.dim('Output'.padEnd(10))} ${c.cyan(relOut)}`,
+            `  ${c.dim('Files'.padEnd(10))} ${c.white(`${emittedFiles.length}`)} ${c.dim(`(${formatBytes(totalBytes)})`)}`,
+            '',
+          ],
+        }) +
+        '\n',
+    );
   }
 
   return {
@@ -666,25 +689,37 @@ export async function buildProject({
     const ext = path.extname(diskPath).toLowerCase();
     let content;
     let isText = false;
-    if (ext === '.tsx' || ext === '.jsx') {
-      const raw = fs.readFileSync(diskPath, 'utf8');
-      content = compileTsx(raw, diskPath);
-      isText = true;
-    } else if (ext === '.ts' || ext === '.mts') {
-      const raw = fs.readFileSync(diskPath, 'utf8');
-      content = compileTs(raw, diskPath);
-      isText = true;
-    } else if (ext === '.scss') {
-      const raw = fs.readFileSync(diskPath, 'utf8');
-      const { css } = compileScss(raw, diskPath, { rootDir: mountRoot });
-      content = css;
-      isText = true;
-    } else if (['.js', '.mjs', '.css', '.html', '.htm', '.json', '.svg'].includes(ext)) {
-      content = fs.readFileSync(diskPath, 'utf8');
-      isText = true;
-    } else {
-      content = fs.readFileSync(diskPath);
-      isText = false;
+    try {
+      if (ext === '.tsx' || ext === '.jsx') {
+        const raw = fs.readFileSync(diskPath, 'utf8');
+        content = compileTsx(raw, diskPath);
+        isText = true;
+      } else if (ext === '.ts' || ext === '.mts') {
+        const raw = fs.readFileSync(diskPath, 'utf8');
+        content = compileTs(raw, diskPath);
+        isText = true;
+      } else if (ext === '.scss') {
+        const raw = fs.readFileSync(diskPath, 'utf8');
+        const { css } = compileScss(raw, diskPath, { rootDir: mountRoot });
+        content = css;
+        isText = true;
+      } else if (['.js', '.mjs', '.css', '.html', '.htm', '.json', '.svg'].includes(ext)) {
+        content = fs.readFileSync(diskPath, 'utf8');
+        isText = true;
+      } else {
+        content = fs.readFileSync(diskPath);
+        isText = false;
+      }
+    } catch (compileErr) {
+      if (!silent) {
+        const frame = formatCodeFrame(compileErr, {
+          filePath: diskPath,
+          displayPath: toPosix(path.relative(rootDir, diskPath)),
+          rootDir,
+        });
+        process.stderr.write(`\n${frame.formatted}\n\n`);
+      }
+      throw compileErr;
     }
 
     const outExt = path.posix.extname(outWebPath).toLowerCase();
@@ -1059,11 +1094,50 @@ export async function buildProject({
   const manifest = Object.fromEntries(webPathToHashed.entries());
 
   if (!silent) {
-    console.log(`\n  Nulweld Production Build`);
-    console.log(`  Source: ${appDir}`);
-    console.log(`  Output: ${clientOutDir}`);
-    console.log(`  Files:  ${emittedFiles.length}`);
-    console.log(`  Total:  ${formatBytes(totalBytes)} (${formatBytes(gzipBytes)} gzip)\n`);
+    const c = createStyler();
+    const sortedForTable = emittedFiles.slice().sort((a, b) => b.bytes - a.bytes);
+    const MAX_ROWS = 18;
+    const shown = sortedForTable.slice(0, MAX_ROWS);
+    const hiddenCount = Math.max(0, sortedForTable.length - shown.length);
+
+    const colorAsset = (p) => {
+      if (p.endsWith('.html') || p.endsWith('.htm')) return c.green(p);
+      if (p.endsWith('.css')) return c.magenta(p);
+      if (p.endsWith('.js') || p.endsWith('.mjs')) return c.cyan(p);
+      return c.dim(p);
+    };
+    const colorSize = (bytes) =>
+      bytes >= 150 * 1024 ? c.yellow(formatBytes(bytes)) : c.white(formatBytes(bytes));
+
+    const tableRows = shown.map((f) => [
+      colorAsset(f.output.replace(/^\/+/, '')),
+      colorSize(f.bytes),
+      c.dim(formatBytes(f.gzipBytes)),
+    ]);
+    if (hiddenCount > 0) {
+      tableRows.push([c.dim(`… +${hiddenCount} more emitted files`), c.dim('—'), c.dim('—')]);
+    }
+
+    const relSrc = toPosix(path.relative(rootDir, appDir)) || '.';
+    const relOut = toPosix(path.relative(rootDir, clientOutDir)) || '.';
+    console.log('');
+    console.log(formatTable(['Asset', 'Size', 'Gzip'], tableRows, { align: ['left', 'right', 'right'] }));
+    console.log('');
+    console.log(
+      formatCard({
+        title: `NULWELD v${getNulweldVersion()}`,
+        subtitle: 'production build',
+        lines: [
+          '',
+          `  ${c.green(GLYPHS.ok)} ${c.bold('Client build complete')}`,
+          `  ${c.dim('Source'.padEnd(10))} ${c.white(relSrc)}`,
+          `  ${c.dim('Output'.padEnd(10))} ${c.cyan(relOut)}`,
+          `  ${c.dim('Assets'.padEnd(10))} ${c.white(String(emittedFiles.length))} files · ${c.bold(formatBytes(totalBytes))} ${c.dim(`(${formatBytes(gzipBytes)} gzip)`)}`,
+          '',
+        ],
+      }),
+    );
+    console.log('');
   }
 
   let serverBuild = null;

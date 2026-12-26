@@ -8,9 +8,9 @@
     "dev": {
       "executor": "nulweld:dev",
       "options": {
-        "port": 3000,
+        "port": 4201,
         "apiProject": "erp-api",
-        "apiPort": 4000
+        "apiPort": 3000
       }
     },
     "build": {

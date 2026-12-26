@@ -9,9 +9,10 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "start": "node packages/cli/nulweld.mjs dev demo --port 3000",
-    "start:fullstack": "node packages/cli/nulweld.mjs dev erp-web --port 3000 --api-port 4000",
-    "dev": "node packages/cli/nulweld.mjs dev demo --port 3000",
+    "start": "node packages/cli/nulweld.mjs dev demo --port 4200",
+    "start:fullstack": "node packages/cli/nulweld.mjs dev erp-web --port 4200 --api-port 3000",
+    "dev": "node packages/cli/nulweld.mjs dev demo --port 4200",
+    "dev:all": "node packages/cli/nulweld.mjs dev --all",
     "build": "node packages/cli/nulweld.mjs build demo",
     "build:all": "node packages/cli/nulweld.mjs run-many -t build",
     "test": "node packages/cli/nulweld.mjs test",

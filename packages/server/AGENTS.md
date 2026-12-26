@@ -44,7 +44,7 @@ Execution order: `RequestContext (ALS)` -> `Middleware` -> `Route Match` -> `Gua
 
 ## 4. Batteries-Included Modules & Observability
 
-- **Logger (`logger.js`):** ANSI dev formatter (aligned timestamps, level pills `INF`/`WRN`/`ERR`/`DBG`/`SQL`, cyan `[Context]`, `#requestId`, HTTP latency bars, slow-SQL highlight) + JSON prod formatter with ALS enrichment and recursive sensitive-key redaction.
+- **Logger (`logger.js`):** Vite-inspired minimal-luxe ANSI dev formatter (dimmed timestamps, foreground glyph+tag badges `● INF`/`▲ WRN`/`✖ ERR`/`◆ DBG`/`◈ SQL`, cyan `[Context]`, `#requestId`, colorized `key=value` metadata, rail-framed error stacks, rounded `logger.banner(...)` startup cards, HTTP latency bars, slow-SQL highlight) + JSON prod formatter with ALS enrichment and recursive sensitive-key redaction.
 - **`ConfigModule` (`config.js`):** Loads `.env` via `process.loadEnvFile()` + validates at boot against `@nulweld/schema` / Standard Schema v1; provides `ConfigService`.
 - **Security (`security.js`):** `securityHeaders()`, `cors()`, `bodyParser()` (strict byte limits + recursive `__proto__`/`constructor`/`prototype` rejection), `rateLimit()` (`MemoryRateLimitStore` + pluggable `RateLimitStore` + `RateLimit-*`/`Retry-After`).
 - **`AuthModule` (`auth.js`):** `JwtService` (`HS256`/`RS256`/`EdDSA`, strict `algorithms` allowlist, `timingSafeEqual`), `PasswordService` (`crypto.scrypt`), HMAC-signed HttpOnly cookies, `AuthGuard`, `Public`, `RequireRoles`, `RequirePermissions`, `RequireAnyPermission`.

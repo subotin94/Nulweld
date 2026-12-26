@@ -47,7 +47,7 @@ This repository (`nulweld`) is a **100% zero-dependency** open-source **full-sta
 | `packages/admin/` | `@nulweld/admin` — Opt-in RBAC-protected, extendable Nulweld UI Admin Database Panel (`/admin`) | `packages/admin/AGENTS.md` |
 | `packages/styles/` | `@nulweld/styles` — Compiled `@resolve-components/theme` SCSS (775 Fluent tokens, 30 component stylesheets, `nulweld-styles.css`) | `packages/styles/AGENTS.md` |
 | `packages/ui/` | `@nulweld/ui` — 30/30 modular 1:1 Resolve Components (`components/*.js`, including `RcAutocomplete`, `RcDatepicker`, `RcFileUpload`, `RcInfiniteScroll`, `RcTree`, `RcVirtualScroll`) styled purely by `@nulweld/styles` | `packages/ui/AGENTS.md` |
-| `packages/cli/` | `@nulweld/cli` — Modular Nx-class workspace CLI (`nulweld.mjs` facade + `lib/{constants,utils,lexer,html,workspace,graph,boundaries,cache,affected,runner,generate,dev-server,builder,vendor,db,audit,init}.mjs`) supporting `init`, `generate`/`g`, `run`, `run-many`, `affected`, `graph`, `show`, `reset`, `dev`, `server`, `build`, `db:*`, `add`, `test`, `lint`, `audit` + TSX, SCSS & npm-ESM compilers | `packages/cli/AGENTS.md` |
+| `packages/cli/` | `@nulweld/cli` — Modular Nx-class workspace CLI (`nulweld.mjs` facade + `lib/{constants,utils,lexer,html,terminal,workspace,graph,boundaries,cache,affected,runner,generate,dev-server,watcher,builder,vendor,db,audit,init}.mjs`) supporting `init`, `generate`/`g`, `run`, `run-many`, `affected`, `graph`, `show`, `reset`, `dev` (multi-app graph-aware watcher + CSS hot-swap + error overlay + TTY shortcuts), `server`, `build`, `db:*`, `add`, `test`, `lint`, `audit` + TSX, SCSS & npm-ESM compilers | `packages/cli/AGENTS.md` |
 | `apps/demo/` | Official Nulweld Framework Website, Interactive Documentation Portal, 30-Component Gallery & Playground Labs (`/` Home, `/docs`, `/components`, `/playground`, `Ctrl+K` Quick Search) | — |
 | `apps/erp-web/` | Flagship full-stack ERP Orders frontend SPA (`apiProject: "erp-api"`, consumes `@workspace/erp-shared`) | — |
 | `apps/erp-api/` | Flagship full-stack ERP Orders Node 24 backend (`ssr: erp-web`, ORM, Auth, WS, SSE, DevTools, Admin, consumes `@workspace/erp-shared`) | `apps/erp-api/README.md` |
@@ -57,8 +57,9 @@ This repository (`nulweld`) is a **100% zero-dependency** open-source **full-sta
 ## Verification Commands
 
 ```bash
-npm start                                                      # Zero-install official Nulweld website & docs portal (apps/demo on port 3000)
-npm run start:fullstack                                        # Full-stack ERP Orders dev server (apps/erp-web + apps/erp-api + libs/erp-shared)
+npm start                                                      # Zero-install official Nulweld website & docs portal (apps/demo on port 4200)
+npm run start:fullstack                                        # Full-stack ERP Orders dev server (apps/erp-web :4200 + apps/erp-api :3000 + libs/erp-shared)
+npm run dev:all                                                # Multi-app workspace dev watcher (demo :4200 + erp-web :4201 + erp-api :3000)
 node packages/cli/nulweld.mjs init [dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--yes] [--force]
 node packages/cli/nulweld.mjs generate|g app|lib <name> [--type frontend|backend|fullstack] [--runtime isomorphic|browser|node]
 node packages/cli/nulweld.mjs run <project>:<target> [--skip-cache]
@@ -67,8 +68,8 @@ node packages/cli/nulweld.mjs affected -t <build|test|lint|audit> [--base main] 
 node packages/cli/nulweld.mjs graph [--format text|json|mermaid|html]
 node packages/cli/nulweld.mjs show projects [--affected] [--type app|lib]
 node packages/cli/nulweld.mjs reset                            # Clear .nulweld/cache
-node packages/cli/nulweld.mjs dev <project|dir> [--api <entry>] [--ssr] [--port 3000] [--api-port 4000]
-node packages/cli/nulweld.mjs server <project|entry> [--watch] [--decorators]
+node packages/cli/nulweld.mjs dev [project[:port]...] [--all] [--api <entry>] [--ssr] [--port 4200] [--api-port 3000] [--verbose]
+node packages/cli/nulweld.mjs server <project|entry> [--watch] [--port 3000] [--decorators]
 node packages/cli/nulweld.mjs build <project|dir> [--out dist] [--api <entry>]
 node packages/cli/nulweld.mjs db:generate <name> [--config <file>] [--from-db]
 node packages/cli/nulweld.mjs db:migrate|db:revert|db:status|db:seed [--config <file>]

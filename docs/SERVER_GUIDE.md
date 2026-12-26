@@ -29,7 +29,7 @@ app.use(securityHeaders());
 app.use(cors({ origin: ['https://app.example.com'], credentials: true }));
 
 await app.init();
-const info = await app.listen({ port: 4000, host: '127.0.0.1' });
+const info = await app.listen({ port: 3000, host: '127.0.0.1' });
 app.logger.info(`Listening on ${info.url}`);
 ```
 
@@ -341,7 +341,7 @@ import { s } from '@nulweld/schema';
 
 const EnvSchema = s.object({
   NODE_ENV: s.enum(['development', 'test', 'production'] as const).default('development'),
-  PORT: s.coerce.number().int().min(0).max(65535).default(4000),
+  PORT: s.coerce.number().int().min(0).max(65535).default(3000),
   DATABASE_URL: s.string().min(1),
   JWT_SECRET: s.string().min(32),
 });
@@ -352,7 +352,7 @@ export const AppModule = defineModule({
     ConfigModule.forRoot({
       envFilePath: '.env',     // string | string[] | false (defaults to cwd .env if present)
       schema: EnvSchema,       // @nulweld/schema or any Standard Schema v1 validator
-      defaults: { PORT: '4000' },
+      defaults: { PORT: '3000' },
       global: true,            // default: true
     }),
   ],

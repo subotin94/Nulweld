@@ -7,7 +7,7 @@
   "targets": {
     "dev": {
       "executor": "nulweld:dev",
-      "options": { "port": 3000 }
+      "options": { "port": 4200 }
     },
     "build": {
       "executor": "nulweld:build",

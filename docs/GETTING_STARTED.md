@@ -41,24 +41,24 @@ npm run start:fullstack
 Under the hood, this runs:
 
 ```bash
-node packages/cli/nulweld.mjs dev erp-web --port 3000 --api-port 4000
+node packages/cli/nulweld.mjs dev erp-web --port 4200 --api-port 3000
 ```
 
-Because `apps/erp-web/project.json` links `"apiProject": "erp-api"`, `@nulweld/cli` starts **both** the frontend dev server (compiling `.tsx`/`.ts` and `.scss` in memory, mounting `/libs/*`, and injecting `@workspace/erp-shared` into the import map with SSE live reload at `/__nulweld_hmr`) and the watched `@nulweld/server` backend process, automatically proxying `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and WebSocket TCP upgrades (`/ws/*`) from port `3000` to port `4000`.
+Because `apps/erp-web/project.json` links `"apiProject": "erp-api"`, `@nulweld/cli` starts **both** the frontend dev server (compiling `.tsx`/`.ts` and `.scss` in memory, mounting `/libs/*`, and injecting `@workspace/erp-shared` into the import map with SSE live reload at `/__nulweld_hmr`) and the watched `@nulweld/server` backend process, automatically proxying `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and WebSocket TCP upgrades (`/ws/*`) from port `4200` to port `3000`.
 
 ### Explore the Live Endpoints
 
-Open these URLs in your browser (via port `3000` proxy or directly on `http://127.0.0.1:4000`):
+Open these URLs in your browser (via port `4200` proxy or directly on `http://127.0.0.1:3000`):
 
 | URL | What You'll See |
 | --- | --- |
-| `http://127.0.0.1:3000/` | Nulweld UI Fluent Light/Dark Orders SPA with one-click **Admin** / **Viewer** persona switching, transactional order creation, optimistic locking, soft-delete trash/restore, and live WS + SSE activity feed. |
-| `http://127.0.0.1:3000/__devtools` | **`@nulweld/devtools` Portal** — Interactive API Explorer with schema-driven Try-It-Out forms, live ORM Entity & Relation Graph, and DI Module Inspector. |
-| `http://127.0.0.1:3000/admin` | **`@nulweld/admin` Panel** — RBAC-protected CRUD UI for `Orders`, `Customers`, and `Users` (with `passwordHash` hidden server-side, custom `Confirm Order` row action, and soft-delete restore). |
-| `http://127.0.0.1:3000/health/ready` | Readiness probe reporting live `database` (`dataSource.ping()`) status. |
-| `http://127.0.0.1:3000/health/live` | Liveness probe (`{ status: "ok", uptimeSec, timestamp }`). |
-| `ws://127.0.0.1:3000/ws/orders?token=<jwt>` | Native RFC 6455 WebSocket gateway broadcasting order lifecycle events to the `orders` room. |
-| `http://127.0.0.1:3000/api/orders/stream?token=<jwt>` | Server-Sent Events (SSE) stream pushing the same live order events. |
+| `http://127.0.0.1:4200/` | Nulweld UI Fluent Light/Dark Orders SPA with one-click **Admin** / **Viewer** persona switching, transactional order creation, optimistic locking, soft-delete trash/restore, and live WS + SSE activity feed. |
+| `http://127.0.0.1:4200/__devtools` | **`@nulweld/devtools` Portal** — Interactive API Explorer with schema-driven Try-It-Out forms, live ORM Entity & Relation Graph, and DI Module Inspector. |
+| `http://127.0.0.1:4200/admin` | **`@nulweld/admin` Panel** — RBAC-protected CRUD UI for `Orders`, `Customers`, and `Users` (with `passwordHash` hidden server-side, custom `Confirm Order` row action, and soft-delete restore). |
+| `http://127.0.0.1:4200/health/ready` | Readiness probe reporting live `database` (`dataSource.ping()`) status. |
+| `http://127.0.0.1:4200/health/live` | Liveness probe (`{ status: "ok", uptimeSec, timestamp }`). |
+| `ws://127.0.0.1:4200/ws/orders?token=<jwt>` | Native RFC 6455 WebSocket gateway broadcasting order lifecycle events to the `orders` room. |
+| `http://127.0.0.1:4200/api/orders/stream?token=<jwt>` | Server-Sent Events (SSE) stream pushing the same live order events. |
 
 ### Seeded Demo Credentials
 
@@ -290,7 +290,7 @@ import { TasksModule } from './tasks.module.ts';
 
 const EnvSchema = s.object({
   NODE_ENV: s.string().default('development'),
-  PORT: s.coerce.number().int().default(4000),
+  PORT: s.coerce.number().int().default(3000),
   JWT_SECRET: s.string().min(16).default('replace-me-in-production-32-bytes!'),
   DATABASE_PATH: s.string().default('./data/app.sqlite'),
 });
@@ -349,7 +349,7 @@ app.use(securityHeaders());
 app.use(cors({ origin: /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/ }));
 
 await app.init();
-const info = await app.listen({ port: Number(process.env.PORT ?? 4000), host: '127.0.0.1' });
+const info = await app.listen({ port: Number(process.env.PORT ?? 3000), host: '127.0.0.1' });
 app.logger.info(`Server ready at ${info.url}`);
 ```
 
@@ -476,10 +476,10 @@ createApp(TasksPage).use(nulweldUI({ theme: 'default' })).mount('#app');
 
 ```bash
 # Run frontend + backend together with live reload and automatic API/WS proxying
-node packages/cli/nulweld.mjs dev web --api server/main.ts --port 3000 --api-port 4000
+node packages/cli/nulweld.mjs dev web --api server/main.ts --port 4200 --api-port 3000
 
 # Or run the backend standalone with file watching
-node packages/cli/nulweld.mjs server server/main.ts --watch --port 4000
+node packages/cli/nulweld.mjs server server/main.ts --watch --port 3000
 ```
 
 ---

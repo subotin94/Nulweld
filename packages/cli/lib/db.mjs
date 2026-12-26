@@ -7,6 +7,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { findWorkspaceRoot, resolveWorkspacePackageFile } from './utils.mjs';
+import {
+  GLYPHS,
+  createStyler,
+  formatCard,
+  formatDuration,
+  formatTable,
+  getNulweldVersion,
+} from './terminal.mjs';
 
 const DEFAULT_ORM_CONFIG_FILES = [
   'nulweld.orm.config.ts',
@@ -256,11 +264,25 @@ export async function dbGenerate({
     });
 
     if (!silent) {
+      const c = createStyler();
       if (result.hasChanges) {
-        console.log(`\n  Generated migration: ${result.filePath}`);
-        console.log(`  Snapshot updated:    ${snapshotPath}\n`);
+        console.log(
+          '\n' +
+            formatCard({
+              title: `NULWELD v${getNulweldVersion()}`,
+              subtitle: 'db:generate',
+              lines: [
+                '',
+                `  ${c.green(GLYPHS.ok)} ${c.bold('Generated migration')}`,
+                `  ${c.dim('File'.padEnd(11))} ${c.cyan(result.filePath)}`,
+                `  ${c.dim('Snapshot'.padEnd(11))} ${c.dim(snapshotPath)}`,
+                '',
+              ],
+            }) +
+            '\n',
+        );
       } else {
-        console.log(`\n  No schema changes detected (snapshot up to date).\n`);
+        console.log(`\n  ${c.cyan(GLYPHS.info)} No schema changes detected ${c.dim('(snapshot up to date)')}\n`);
       }
     }
 
@@ -289,12 +311,13 @@ export async function dbMigrate({
     const result = await runner.up({ to });
 
     if (!silent) {
+      const c = createStyler();
       if (result.applied.length === 0) {
-        console.log('\n  All migrations are up to date (0 pending).\n');
+        console.log(`\n  ${c.green(GLYPHS.ok)} All migrations are up to date ${c.dim('(0 pending)')}\n`);
       } else {
-        console.log(`\n  Applied ${result.applied.length} migration${result.applied.length === 1 ? '' : 's'}:`);
+        console.log(`\n  ${c.green(GLYPHS.ok)} Applied ${c.bold(String(result.applied.length))} migration${result.applied.length === 1 ? '' : 's'}:`);
         for (const m of result.applied) {
-          console.log(`  + ${m.name} (${m.executionMs}ms)`);
+          console.log(`    ${c.green('+')} ${c.white(m.name)} ${c.dim(`(${formatDuration(m.executionMs)})`)}`);
         }
         console.log('');
       }
@@ -330,12 +353,13 @@ export async function dbRevert({
     const result = await runner.down({ steps: parsedSteps });
 
     if (!silent) {
+      const c = createStyler();
       if (result.reverted.length === 0) {
-        console.log('\n  No applied migrations to revert.\n');
+        console.log(`\n  ${c.cyan(GLYPHS.info)} No applied migrations to revert.\n`);
       } else {
-        console.log(`\n  Reverted ${result.reverted.length} migration${result.reverted.length === 1 ? '' : 's'}:`);
+        console.log(`\n  ${c.yellow(GLYPHS.warn)} Reverted ${c.bold(String(result.reverted.length))} migration${result.reverted.length === 1 ? '' : 's'}:`);
         for (const m of result.reverted) {
-          console.log(`  - ${m.name} (${m.executionMs}ms)`);
+          console.log(`    ${c.yellow('-')} ${c.white(m.name)} ${c.dim(`(${formatDuration(m.executionMs)})`)}`);
         }
         console.log('');
       }
@@ -365,16 +389,18 @@ export async function dbStatus({
     const result = await runner.status();
 
     if (!silent) {
-      console.log(`\n  Nulweld ORM Migration Status`);
-      console.log(`  Applied (${result.applied.length}):`);
-      for (const m of result.applied) {
-        console.log(`    [x] ${m.name} (${m.appliedAt})`);
-      }
-      console.log(`  Pending (${result.pending.length}):`);
-      for (const m of result.pending) {
-        console.log(`    [ ] ${m.name}`);
-      }
+      const c = createStyler();
+      const rows = [
+        ...result.applied.map((m) => [c.green(`${GLYPHS.ok} applied`), c.white(m.name), c.dim(String(m.appliedAt || ''))]),
+        ...result.pending.map((m) => [c.yellow(`${GLYPHS.step} pending`), c.white(m.name), c.dim('—')]),
+      ];
       console.log('');
+      if (rows.length > 0) {
+        console.log(formatTable(['Status', 'Migration', 'Applied At'], rows));
+      } else {
+        console.log(`  ${c.dim('No migrations found.')}`);
+      }
+      console.log(`\n  ${c.dim(`Applied: ${result.applied.length} · Pending: ${result.pending.length}`)}\n`);
     }
 
     return result;
@@ -414,12 +440,23 @@ export async function dbSeed({
     });
 
     if (!silent) {
-      console.log(`\n  Nulweld ORM Seeders`);
-      console.log(`  Executed: ${result.executed.length ? result.executed.join(', ') : '(none)'}`);
-      if (result.skipped.length > 0) {
-        console.log(`  Skipped:  ${result.skipped.join(', ')}`);
-      }
-      console.log('');
+      const c = createStyler();
+      console.log(
+        '\n' +
+          formatCard({
+            title: `NULWELD v${getNulweldVersion()}`,
+            subtitle: 'db:seed',
+            lines: [
+              '',
+              `  ${c.green(GLYPHS.ok)} ${c.dim('Executed:')} ${result.executed.length ? c.white(result.executed.join(', ')) : c.dim('(none)')}`,
+              ...(result.skipped.length > 0
+                ? [`  ${c.dim(`${GLYPHS.info} Skipped:  ${result.skipped.join(', ')}`)}`]
+                : []),
+              '',
+            ],
+          }) +
+          '\n',
+      );
     }
 
     return result;

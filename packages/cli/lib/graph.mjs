@@ -10,6 +10,7 @@ import { extractImportSpecifiers, extractRequireSpecifiers } from './lexer.mjs';
 import { escapeHtmlAttr, parseHtmlTagAttrs, serializeJsonForScript } from './html.mjs';
 import { toPosix, validateSafeDiskPath, walkFiles } from './utils.mjs';
 import { findOwningProject, resolveWorkspaceLibSpecifier } from './workspace.mjs';
+import { GLYPHS, createStyler, supportsColor } from './terminal.mjs';
 import { transformJsx } from '../tsx-compiler.mjs';
 
 const CODE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.tsx', '.jsx']);
@@ -438,7 +439,7 @@ export function buildTaskGraph(workspace, graph, rootTasks) {
 /**
  * Formats the workspace dependency graph in `text`, `json`, `mermaid`, or self-contained `html`.
  */
-export function formatProjectGraph(graph, format = 'text') {
+export function formatProjectGraph(graph, format = 'text', { colors } = {}) {
   const fmt = String(format || 'text').toLowerCase();
   const names = Object.keys(graph.nodes).sort();
 
@@ -547,13 +548,26 @@ export function formatProjectGraph(graph, format = 'text') {
   }
 
   // Default: human-readable text graph
-  const lines = [`Nulweld Workspace Graph (${names.length} projects, ${graph.edges.length} edges)`, ''];
+  const useColor = supportsColor({ colors });
+  const c = createStyler(useColor);
+  const colorRuntime = (rt) => (rt === 'browser' ? c.cyan(rt) : rt === 'node' ? c.magenta(rt) : c.green(rt));
+  const lines = [
+    '',
+    `  ${c.brand(`${GLYPHS.brand} Nulweld Workspace Graph`)} ${c.dim(`(${names.length} projects · ${graph.edges.length} edges)`)}`,
+    '',
+  ];
   for (const name of names) {
     const node = graph.nodes[name];
     const deps = [...(graph.dependencies[name] || [])].sort();
-    const depText = deps.length > 0 ? ` -> ${deps.join(', ')}` : ' (no workspace deps)';
-    lines.push(`  ${name} [${node.projectType}, ${node.runtime}] (${node.rootRel})${depText}`);
+    const depText =
+      deps.length > 0
+        ? ` ${c.gray('->')} ${deps.map((d) => c.cyan(d)).join(c.dim(', '))}`
+        : ` ${c.dim('(no workspace deps)')}`;
+    const typeLabel = node.projectType === 'application' ? c.white('app') : c.dim('lib');
+    lines.push(
+      `  ${c.cyan(GLYPHS.arrow)} ${c.bold(name.padEnd(16))} ${c.dim('[')}${typeLabel}${c.dim(', ')}${colorRuntime(node.runtime)}${c.dim(']')} ${c.dim(`(${node.rootRel})`)}${depText}`,
+    );
   }
   lines.push('');
-  return lines.join('\n');
+  return lines.join('\n') + '\n';
 }

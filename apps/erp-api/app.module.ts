@@ -78,7 +78,7 @@ export function resolveJwtSecret(explicitSecret?: string): string {
 const AppConfigSchema = s.object({
   NODE_ENV: s.string().default('development'),
   HOST: s.string().default('127.0.0.1'),
-  PORT: s.coerce.number().int().min(0).max(65535).default(4000),
+  PORT: s.coerce.number().int().min(0).max(65535).default(3000),
   JWT_SECRET: s.string().min(16).default(DEFAULT_DEV_JWT_SECRET),
   DATABASE_PATH: s.string().default(':memory:'),
 });
@@ -205,7 +205,7 @@ export function createAppModule(
         source: {
           NODE_ENV: process.env.NODE_ENV || 'development',
           HOST: process.env.HOST || '127.0.0.1',
-          PORT: process.env.PORT || '4000',
+          PORT: process.env.PORT || '3000',
           JWT_SECRET: jwtSecret,
           DATABASE_PATH: dbOptions.database || ':memory:',
         },

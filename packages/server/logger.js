@@ -1,8 +1,9 @@
 // @ts-check
 /**
- * Styled Nulweld / NestJS-inspired ANSI Dev Logger & Structured JSON Prod Logger.
+ * Styled Nulweld Vite-inspired Minimal-Luxe ANSI Dev Logger & Structured JSON Prod Logger.
  * Automatically enriches entries with AsyncLocalStorage `requestId` & `traceId`,
- * redacts sensitive keys recursively, and formats HTTP latency bars & slow SQL queries.
+ * redacts sensitive keys recursively, formats colorized `key=value` metadata,
+ * HTTP latency bars, slow SQL queries, and rounded startup banners.
  * Zero external dependencies.
  */
 
@@ -20,12 +21,12 @@ const ANSI = Object.freeze({
   cyan: '\x1b[36m',
   white: '\x1b[37m',
   gray: '\x1b[90m',
-  bgRed: '\x1b[41m',
-  bgGreen: '\x1b[42m',
-  bgYellow: '\x1b[43m',
-  bgBlue: '\x1b[44m',
-  bgMagenta: '\x1b[45m',
-  black: '\x1b[30m',
+  brightRed: '\x1b[91m',
+  brightGreen: '\x1b[92m',
+  brightYellow: '\x1b[93m',
+  brightBlue: '\x1b[94m',
+  brightMagenta: '\x1b[95m',
+  brightCyan: '\x1b[96m',
 });
 
 const LEVEL_PRIORITY = Object.freeze({
@@ -92,6 +93,15 @@ function sanitizeLogText(value, allowNewline = false) {
 }
 
 /**
+ * Visible character length after stripping ANSI sequences.
+ * @param {string} str
+ * @returns {number}
+ */
+function visibleLength(str) {
+  return String(str ?? '').replace(ANSI_ESCAPE_RE, '').length;
+}
+
+/**
  * Format timestamp as `HH:MM:SS.mmm` for compact aligned dev logs.
  * @param {Date} date
  * @returns {string}
@@ -105,6 +115,18 @@ function formatShortTime(date) {
 }
 
 /**
+ * Format a compact human-readable byte count.
+ * @param {number} bytes
+ * @returns {string}
+ */
+function formatCompactBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}kB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)}MB`;
+}
+
+/**
  * Build a visual latency bar for HTTP access logs.
  * @param {number} durationMs
  * @param {boolean} useColor
@@ -113,29 +135,31 @@ function formatShortTime(date) {
 function formatLatencyBar(durationMs, useColor) {
   const ms = Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0;
   const blocks = Math.min(8, Math.max(1, Math.ceil(Math.log2(ms + 1))));
-  const bar = '▪'.repeat(blocks) + '·'.repeat(Math.max(0, 8 - blocks));
+  const filled = '▪'.repeat(blocks);
+  const empty = '·'.repeat(Math.max(0, 8 - blocks));
   const label = ms < 10 ? `${ms.toFixed(1)}ms` : `${Math.round(ms)}ms`;
-  if (!useColor) return `${bar} ${label}`;
+  if (!useColor) return `${filled}${empty} ${label}`;
   const color = ms >= 500 ? ANSI.red : ms >= 100 ? ANSI.yellow : ANSI.green;
-  return `${color}${bar}${ANSI.reset} ${ANSI.dim}${label.padStart(6)}${ANSI.reset}`;
+  return `${color}${filled}${ANSI.gray}${empty}${ANSI.reset} ${ANSI.dim}${label.padStart(6)}${ANSI.reset}`;
 }
 
 /**
- * Colorize HTTP method badge.
+ * Colorize HTTP method badge (Vite soft foreground style).
  * @param {string} method
  * @param {boolean} useColor
  * @returns {string}
  */
 function formatHttpMethod(method, useColor) {
-  const m = String(method || 'GET').toUpperCase().padEnd(6);
-  if (!useColor) return m;
-  switch (method.toUpperCase()) {
-    case 'GET': return `${ANSI.cyan}${ANSI.bold}${m}${ANSI.reset}`;
-    case 'POST': return `${ANSI.green}${ANSI.bold}${m}${ANSI.reset}`;
+  const upper = String(method || 'GET').toUpperCase();
+  const padded = upper.padEnd(6);
+  if (!useColor) return padded;
+  switch (upper) {
+    case 'GET': return `${ANSI.cyan}${ANSI.bold}${padded}${ANSI.reset}`;
+    case 'POST': return `${ANSI.green}${ANSI.bold}${padded}${ANSI.reset}`;
     case 'PUT':
-    case 'PATCH': return `${ANSI.yellow}${ANSI.bold}${m}${ANSI.reset}`;
-    case 'DELETE': return `${ANSI.red}${ANSI.bold}${m}${ANSI.reset}`;
-    default: return `${ANSI.magenta}${ANSI.bold}${m}${ANSI.reset}`;
+    case 'PATCH': return `${ANSI.yellow}${ANSI.bold}${padded}${ANSI.reset}`;
+    case 'DELETE': return `${ANSI.red}${ANSI.bold}${padded}${ANSI.reset}`;
+    default: return `${ANSI.magenta}${ANSI.bold}${padded}${ANSI.reset}`;
   }
 }
 
@@ -155,25 +179,120 @@ function formatHttpStatus(status, useColor) {
 }
 
 /**
- * Format level pill (`INF`, `WRN`, `ERR`, `DBG`, `SQL`).
+ * Format minimal-luxe level badge (`● INF`, `▲ WRN`, `✖ ERR`, `◆ DBG`, `◈ SQL`).
  * @param {string} level
  * @param {boolean} useColor
  * @returns {string}
  */
-function formatLevelPill(level, useColor) {
+function formatLevelBadge(level, useColor) {
   switch (level) {
     case 'debug':
-      return useColor ? `${ANSI.bgMagenta}${ANSI.white}${ANSI.bold} DBG ${ANSI.reset}` : 'DBG';
+      return useColor ? `${ANSI.magenta}◆ ${ANSI.bold}DBG${ANSI.reset}` : '◆ DBG';
     case 'sql':
-      return useColor ? `${ANSI.bgBlue}${ANSI.white}${ANSI.bold} SQL ${ANSI.reset}` : 'SQL';
+      return useColor ? `${ANSI.brightBlue}◈ ${ANSI.bold}SQL${ANSI.reset}` : '◈ SQL';
     case 'warn':
-      return useColor ? `${ANSI.bgYellow}${ANSI.black}${ANSI.bold} WRN ${ANSI.reset}` : 'WRN';
+      return useColor ? `${ANSI.yellow}▲ ${ANSI.bold}WRN${ANSI.reset}` : '▲ WRN';
     case 'error':
-      return useColor ? `${ANSI.bgRed}${ANSI.white}${ANSI.bold} ERR ${ANSI.reset}` : 'ERR';
+      return useColor ? `${ANSI.red}✖ ${ANSI.bold}ERR${ANSI.reset}` : '✖ ERR';
     case 'info':
     default:
-      return useColor ? `${ANSI.bgGreen}${ANSI.black}${ANSI.bold} INF ${ANSI.reset}` : 'INF';
+      return useColor ? `${ANSI.green}● ${ANSI.bold}INF${ANSI.reset}` : '● INF';
   }
+}
+
+/**
+ * Format a single metadata value into crisp colorized `key=value` representation.
+ * @param {any} value
+ * @param {boolean} useColor
+ * @param {number} [depth]
+ * @returns {string}
+ */
+function formatMetaValue(value, useColor, depth = 0) {
+  if (value === null) return useColor ? `${ANSI.gray}null${ANSI.reset}` : 'null';
+  if (value === undefined) return useColor ? `${ANSI.gray}undefined${ANSI.reset}` : 'undefined';
+
+  if (typeof value === 'boolean') {
+    return useColor ? `${ANSI.magenta}${value}${ANSI.reset}` : String(value);
+  }
+  if (typeof value === 'number') {
+    return useColor ? `${ANSI.yellow}${value}${ANSI.reset}` : String(value);
+  }
+  if (typeof value === 'string') {
+    const safe = sanitizeLogText(value);
+    if (safe === '[REDACTED]') {
+      return useColor ? `${ANSI.dim}${ANSI.magenta}[REDACTED]${ANSI.reset}` : '[REDACTED]';
+    }
+    const needsQuotes = safe.length === 0 || /[\s="'`{}[\],]/.test(safe);
+    const rendered = needsQuotes ? JSON.stringify(safe) : safe;
+    return useColor ? `${ANSI.white}${rendered}${ANSI.reset}` : rendered;
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return useColor ? `${ANSI.gray}[]${ANSI.reset}` : '[]';
+    if (depth >= 2) {
+      const safe = sanitizeLogText(JSON.stringify(value));
+      return useColor ? `${ANSI.dim}${safe}${ANSI.reset}` : safe;
+    }
+    const items = value.map((v) => formatMetaValue(v, useColor, depth + 1)).join(useColor ? `${ANSI.gray}, ${ANSI.reset}` : ', ');
+    return useColor ? `${ANSI.gray}[${ANSI.reset}${items}${ANSI.gray}]${ANSI.reset}` : `[${items}]`;
+  }
+  if (typeof value === 'object') {
+    const keys = Object.keys(value).filter((k) => value[k] !== undefined);
+    if (keys.length === 0) return useColor ? `${ANSI.gray}{}${ANSI.reset}` : '{}';
+    if (depth >= 2) {
+      const safe = sanitizeLogText(JSON.stringify(value));
+      return useColor ? `${ANSI.dim}${safe}${ANSI.reset}` : safe;
+    }
+    const inner = keys
+      .map((k) => {
+        const safeK = sanitizeLogText(k);
+        const keyPart = useColor ? `${ANSI.gray}${safeK}=${ANSI.reset}` : `${safeK}=`;
+        return `${keyPart}${formatMetaValue(value[k], useColor, depth + 1)}`;
+      })
+      .join(useColor ? `${ANSI.gray} ${ANSI.reset}` : ' ');
+    return useColor ? `${ANSI.gray}{${ANSI.reset}${inner}${ANSI.gray}}${ANSI.reset}` : `{${inner}}`;
+  }
+  return sanitizeLogText(value);
+}
+
+/**
+ * Format metadata record into clean aligned `key=value` pairs.
+ * @param {Record<string, any>} meta
+ * @param {boolean} useColor
+ * @returns {string}
+ */
+function formatMetaPairs(meta, useColor) {
+  const keys = Object.keys(meta).filter((k) => meta[k] !== undefined);
+  if (keys.length === 0) return '';
+  return keys
+    .map((k) => {
+      const safeKey = sanitizeLogText(k);
+      const keyStr = useColor ? `${ANSI.dim}${safeKey}=${ANSI.reset}` : `${safeKey}=`;
+      return `${keyStr}${formatMetaValue(meta[k], useColor, 0)}`;
+    })
+    .join(' ');
+}
+
+/**
+ * Format an Error stack with dimmed Node internals and a subtle rail.
+ * @param {string} stack
+ * @param {boolean} useColor
+ * @returns {string}
+ */
+function formatErrorStack(stack, useColor) {
+  const safeStack = sanitizeLogText(stack, true);
+  const lines = safeStack.split('\n');
+  const rail = useColor ? `${ANSI.gray}│${ANSI.reset}` : '|';
+  return lines
+    .map((ln, idx) => {
+      const trimmed = ln.trimEnd();
+      if (idx === 0) {
+        return `  ${rail} ${useColor ? `${ANSI.red}${ANSI.bold}${trimmed}${ANSI.reset}` : trimmed}`;
+      }
+      const isInternal = /\bnode:internal\/|\bnode:diagnostics_channel\b/.test(trimmed);
+      if (!useColor) return `  ${rail} ${trimmed}`;
+      return `  ${rail} ${isInternal ? ANSI.gray : ANSI.dim}${trimmed}${ANSI.reset}`;
+    })
+    .join('\n');
 }
 
 /**
@@ -229,7 +348,7 @@ export function redactSensitive(value, redactSet, seen = new WeakSet()) {
 }
 
 /**
- * Structured, ANSI-styled Nulweld Server Logger.
+ * Structured, Vite-inspired ANSI Dev Logger & JSON Prod Logger for `@nulweld/server`.
  */
 export class Logger {
   /**
@@ -252,9 +371,19 @@ export class Logger {
     } else {
       this.format = process.env.NODE_ENV === 'production' ? 'json' : 'pretty';
     }
-    this.colors = options.colors !== undefined
-      ? Boolean(options.colors)
-      : (this.format === 'pretty' && !process.env.NO_COLOR);
+    if (options.colors !== undefined) {
+      this.colors = Boolean(options.colors);
+    } else if (this.format !== 'pretty') {
+      this.colors = false;
+    } else if (process.env.NO_COLOR !== undefined && process.env.NO_COLOR !== '') {
+      this.colors = false;
+    } else if (process.env.FORCE_COLOR !== undefined) {
+      this.colors = process.env.FORCE_COLOR !== '0' && process.env.FORCE_COLOR.toLowerCase() !== 'false';
+    } else if (process.env.TERM === 'dumb') {
+      this.colors = false;
+    } else {
+      this.colors = true;
+    }
     this.slowSqlMs = typeof options.slowSqlMs === 'number' ? options.slowSqlMs : 100;
     this._redactKeys = new Set([
       ...DEFAULT_REDACT_KEYS,
@@ -354,7 +483,7 @@ export class Logger {
 
     const c = this.colors;
     const ts = c ? `${ANSI.dim}${formatShortTime(now)}${ANSI.reset}` : formatShortTime(now);
-    const pill = formatLevelPill(level, c);
+    const badge = formatLevelBadge(level, c);
     const safeCtx = sanitizeLogText(this.context);
     const ctxBadge = c
       ? `${ANSI.cyan}[${safeCtx}]${ANSI.reset}`
@@ -367,17 +496,22 @@ export class Logger {
     const extra = { ...cleanMeta };
     delete extra.requestId;
     delete extra.traceId;
-    const extraKeys = Object.keys(extra).filter((k) => extra[k] !== undefined);
-    const extraJson = extraKeys.length > 0 ? sanitizeLogText(JSON.stringify(extra)) : '';
-    const extraStr = extraJson
-      ? (c ? ` ${ANSI.dim}${extraJson}${ANSI.reset}` : ` ${extraJson}`)
-      : '';
+    const extraPairs = formatMetaPairs(extra, c);
+    const extraStr = extraPairs ? `  ${extraPairs}` : '';
 
     const safeMsg = sanitizeLogText(msg);
-    let line = `${ts} ${pill} ${ctxBadge}${reqHash} ${safeMsg}${extraStr}`;
+    const styledMsg =
+      !c
+        ? safeMsg
+        : level === 'error'
+          ? `${ANSI.brightRed}${safeMsg}${ANSI.reset}`
+          : level === 'warn'
+            ? `${ANSI.yellow}${safeMsg}${ANSI.reset}`
+            : safeMsg;
+
+    let line = `${ts}  ${badge}  ${ctxBadge}${reqHash} ${styledMsg}${extraStr}`;
     if (errObj && errObj.stack) {
-      const safeStack = sanitizeLogText(errObj.stack, true);
-      line += `\n${c ? ANSI.red : ''}${safeStack}${c ? ANSI.reset : ''}`;
+      line += `\n${formatErrorStack(errObj.stack, c)}`;
     }
     this._write(line, level);
   }
@@ -408,6 +542,78 @@ export class Logger {
   }
 
   /**
+   * Render a Vite-style rounded startup banner card in pretty mode, or a structured JSON record in prod mode.
+   * @param {string} title
+   * @param {Array<[string, string] | { label: string, value: string, accent?: 'cyan' | 'green' | 'yellow' | 'dim' }>} rows
+   * @param {{ subtitle?: string }} [opts]
+   */
+  banner(title, rows = [], opts = {}) {
+    if (!this.isLevelEnabled('info')) return;
+    const safeTitle = sanitizeLogText(title);
+    const safeSubtitle = opts?.subtitle ? sanitizeLogText(opts.subtitle) : '';
+    const normalized = rows
+      .filter(Boolean)
+      .map((r) =>
+        Array.isArray(r)
+          ? { label: sanitizeLogText(r[0]), value: sanitizeLogText(r[1]), accent: /** @type {const} */ ('cyan') }
+          : { label: sanitizeLogText(r.label), value: sanitizeLogText(r.value), accent: r.accent || 'cyan' },
+      );
+
+    if (this.format === 'json') {
+      /** @type {Record<string, any>} */
+      const meta = Object.create(null);
+      for (const r of normalized) {
+        if (r.label && r.label !== '__proto__' && r.label !== 'constructor' && r.label !== 'prototype') {
+          meta[r.label] = r.value;
+        }
+      }
+      this._emit('info', safeTitle, meta);
+      return;
+    }
+
+    const c = this.colors;
+    const labelWidth = normalized.reduce((max, r) => Math.max(max, r.label.length), 0);
+    const header = c
+      ? `${ANSI.bold}${ANSI.brightCyan}◆ ${safeTitle}${ANSI.reset}${safeSubtitle ? `${ANSI.dim} · ${safeSubtitle}${ANSI.reset}` : ''}`
+      : `◆ ${safeTitle}${safeSubtitle ? ` · ${safeSubtitle}` : ''}`;
+
+    const body = normalized.map((r) => {
+      const lbl = r.label.padEnd(labelWidth);
+      const styledLabel = c ? `${ANSI.dim}${lbl}${ANSI.reset}` : lbl;
+      let styledVal = r.value;
+      if (c) {
+        if (r.accent === 'green') styledVal = `${ANSI.green}${r.value}${ANSI.reset}`;
+        else if (r.accent === 'yellow') styledVal = `${ANSI.yellow}${r.value}${ANSI.reset}`;
+        else if (r.accent === 'dim') styledVal = `${ANSI.dim}${r.value}${ANSI.reset}`;
+        else styledVal = `${ANSI.cyan}${r.value}${ANSI.reset}`;
+      }
+      const arrow = c ? `${ANSI.cyan}▸${ANSI.reset}` : '▸';
+      return ` ${arrow} ${styledLabel}   ${styledVal}`;
+    });
+
+    let innerWidth = Math.max(52, visibleLength(header) + 4);
+    for (const line of body) {
+      innerWidth = Math.max(innerWidth, visibleLength(line) + 4);
+    }
+
+    const border = (s) => (c ? `${ANSI.gray}${s}${ANSI.reset}` : s);
+    const topFill = Math.max(1, innerWidth - visibleLength(header) - 3);
+    const out = [
+      '',
+      `  ${border('╭─')} ${header} ${border('─'.repeat(topFill) + '╮')}`,
+      `  ${border('│')}${' '.repeat(innerWidth)}${border('│')}`,
+    ];
+    for (const line of body) {
+      const pad = Math.max(0, innerWidth - 2 - visibleLength(line));
+      out.push(`  ${border('│')} ${line}${' '.repeat(pad)} ${border('│')}`);
+    }
+    out.push(`  ${border('│')}${' '.repeat(innerWidth)}${border('│')}`);
+    out.push(`  ${border('╰' + '─'.repeat(innerWidth) + '╯')}`);
+    out.push('');
+    this._write(out.join('\n'), 'info');
+  }
+
+  /**
    * Log an HTTP access line with method colors, status colors, and a latency bar.
    * @param {{ method: string, path: string, status: number, durationMs: number, requestId?: string, bytes?: number }} info
    */
@@ -430,7 +636,7 @@ export class Logger {
     const ambient = ambientContextGetter();
     const requestId = info.requestId || ambient?.requestId;
     const ts = c ? `${ANSI.dim}${formatShortTime(now)}${ANSI.reset}` : formatShortTime(now);
-    const pill = formatLevelPill(info.status >= 500 ? 'error' : info.status >= 400 ? 'warn' : 'info', c);
+    const badge = formatLevelBadge(info.status >= 500 ? 'error' : info.status >= 400 ? 'warn' : 'info', c);
     const ctxBadge = c ? `${ANSI.cyan}[HTTP]${ANSI.reset}` : '[HTTP]';
     const safeReqId = requestId ? sanitizeLogText(String(requestId)).slice(0, 8) : '';
     const reqHash = safeReqId
@@ -439,8 +645,12 @@ export class Logger {
     const methodPart = formatHttpMethod(sanitizeLogText(info.method), c);
     const statusPart = formatHttpStatus(info.status, c);
     const latencyPart = formatLatencyBar(info.durationMs, c);
+    const bytesStr =
+      typeof info.bytes === 'number' && info.bytes >= 0
+        ? (c ? ` ${ANSI.gray}${formatCompactBytes(info.bytes)}${ANSI.reset}` : ` ${formatCompactBytes(info.bytes)}`)
+        : '';
     const safePath = sanitizeLogText(info.path);
-    const line = `${ts} ${pill} ${ctxBadge}${reqHash} ${methodPart} ${safePath} ${statusPart} ${latencyPart}`;
+    const line = `${ts}  ${badge}  ${ctxBadge}${reqHash} ${methodPart} ${safePath}  ${statusPart}  ${latencyPart}${bytesStr}`;
     this._write(line, info.status >= 500 ? 'error' : 'info');
   }
 
@@ -470,7 +680,7 @@ export class Logger {
     const ambient = ambientContextGetter();
     const requestId = ambient?.requestId;
     const ts = c ? `${ANSI.dim}${formatShortTime(now)}${ANSI.reset}` : formatShortTime(now);
-    const pill = formatLevelPill('sql', c);
+    const badge = formatLevelBadge(isSlow ? 'warn' : 'sql', c);
     const safeCtx = sanitizeLogText(this.context);
     const ctxBadge = c ? `${ANSI.cyan}[${safeCtx}]${ANSI.reset}` : `[${safeCtx}]`;
     const safeReqId = requestId ? sanitizeLogText(String(requestId)).slice(0, 8) : '';
@@ -481,10 +691,10 @@ export class Logger {
       ? (c ? ` ${ANSI.yellow}${ANSI.bold}[SLOW ${durationMs.toFixed(1)}ms]${ANSI.reset}` : ` [SLOW ${durationMs.toFixed(1)}ms]`)
       : (c ? ` ${ANSI.dim}(${durationMs.toFixed(1)}ms)${ANSI.reset}` : ` (${durationMs.toFixed(1)}ms)`);
     const redactedParams = Array.isArray(meta.params) && meta.params.length > 0
-      ? ` ${c ? ANSI.dim : ''}params=${sanitizeLogText(JSON.stringify(redactSensitive(meta.params, this._redactKeys)))}${c ? ANSI.reset : ''}`
+      ? `  ${c ? `${ANSI.dim}params=${ANSI.reset}` : 'params='}${formatMetaValue(redactSensitive(meta.params, this._redactKeys), c, 1)}`
       : '';
     const safeQuery = sanitizeLogText(query);
-    const sqlText = isSlow && c ? `${ANSI.yellow}${safeQuery}${ANSI.reset}` : safeQuery;
-    this._write(`${ts} ${pill} ${ctxBadge}${reqHash}${slowTag} ${sqlText}${redactedParams}`, level);
+    const sqlText = isSlow && c ? `${ANSI.yellow}${safeQuery}${ANSI.reset}` : (c ? `${ANSI.white}${safeQuery}${ANSI.reset}` : safeQuery);
+    this._write(`${ts}  ${badge}  ${ctxBadge}${reqHash}${slowTag} ${sqlText}${redactedParams}`, level);
   }
 }

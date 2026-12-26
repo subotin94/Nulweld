@@ -27,26 +27,30 @@ node packages/cli/nulweld.mjs init [dir] \
 ### `dev` — Frontend & Full-Stack Dev Server
 
 ```bash
-node packages/cli/nulweld.mjs dev [dir=demo] \
-  [--port 3000] \
+node packages/cli/nulweld.mjs dev [project[:port]...] \
+  [--all] \
+  [--port 4200] \
   [--host 127.0.0.1] \
-  [--proxy http://127.0.0.1:4000] \
+  [--proxy http://127.0.0.1:3000] \
   [--api <serverEntry>] \
-  [--api-port 4000] \
+  [--api-port 3000] \
   [--ssr] \
-  [--decorators|--no-decorators]
+  [--decorators|--no-decorators] \
+  [--verbose]
 ```
 
 | Flag | Default | Behavior |
 | --- | --- | --- |
-| `[dir]` | `demo` | Frontend root directory containing `index.html` and `.tsx`/`.ts`/`.scss` sources. |
-| `--port` | `3000` | Frontend dev server port. |
+| `[project[:port]...]` | `demo` | One or more workspace project names (with optional `:port` override) or frontend root directories containing `index.html` and `.tsx`/`.ts`/`.scss` sources. |
+| `--all` | `false` | Start all workspace applications together under a single shared graph-aware watcher (deduplicating shared backends and skipping conflicting ports with a warning). |
+| `--port` | `4200` | Frontend dev server port. |
 | `--host` | `127.0.0.1` | Bind address. |
 | `--proxy` | — | Optional origin-pinned reverse proxy target for API requests. |
 | `--api <entry>` | — | Full-stack mode: launches and watches a `@nulweld/server` child process on `--api-port`, automatically proxying `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and WebSocket TCP upgrades (`/ws/*`). |
-| `--api-port` | `4000` | Backend port passed as `PORT` to the watched server process. |
+| `--api-port` | `3000` | Backend port passed as `PORT` to the watched server process. |
 | `--ssr` | `false` | Enables live SSR dev mode with `--api`: proxies extensionless HTML document requests to the backend SSR handler, injects live import maps & HMR, and restarts the backend before browser reload when SSR `.tsx`/`.ts`/`.html` sources change. |
 | `--decorators` / `--no-decorators` | `'auto'` | Auto-preloads `@nulweld/server/register` (`--import`) on the backend child process whenever available (`--decorators` requires it; `--no-decorators` disables it). |
+| `--verbose` | `false` | Enables verbose watch dependency chains and full backend `DBG`/`SQL` logs. |
 
 **Dev Server Features:**
 - Compiles `.tsx`/`.jsx` → ESM (`tsx-compiler.mjs`), strips `.ts`/`.mts` via `stripTypeScriptTypes`, and compiles `.scss` → CSS (`scss-compiler.mjs`) in memory.
@@ -58,7 +62,7 @@ node packages/cli/nulweld.mjs dev [dir=demo] \
 ### `server` — Run `@nulweld/server` Standalone
 
 ```bash
-node packages/cli/nulweld.mjs server <entry> [--watch] [--port 4000] [--host 127.0.0.1] [--decorators|--no-decorators]
+node packages/cli/nulweld.mjs server <project|entry> [--watch] [--port 3000] [--host 127.0.0.1] [--decorators|--no-decorators] [--verbose]
 ```
 
 - Sets `PORT` and `HOST` env vars and launches `<entry>` directly under Node native TypeScript execution.

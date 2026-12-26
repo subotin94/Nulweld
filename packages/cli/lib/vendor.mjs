@@ -15,6 +15,7 @@ import {
 } from './constants.mjs';
 import { sha256Hex, toPosix, walkFiles } from './utils.mjs';
 import { rewriteImportSpecifiers } from './lexer.mjs';
+import { GLYPHS, createStyler, formatCard, getNulweldVersion } from './terminal.mjs';
 
 function toSafeVendorName(specifier) {
   const cleaned = specifier
@@ -330,10 +331,23 @@ export async function addPackage({
   fs.writeFileSync(resolveJsonPath, JSON.stringify(resolveConfig, null, 2) + '\n', 'utf8');
 
   if (!silent) {
-    console.log(`\n  Vendored ${specifier} -> ${entryImportPath}`);
-    console.log(`  Files:     ${writtenFiles.length} (0 scripts executed, 0 node_modules)`);
-    console.log(`  Integrity: ${combinedIntegrity}`);
-    console.log(`  Lockfile:  ${lockPath}\n`);
+    const c = createStyler();
+    console.log(
+      '\n' +
+        formatCard({
+          title: `NULWELD v${getNulweldVersion()}`,
+          subtitle: 'add',
+          lines: [
+            '',
+            `  ${c.green(GLYPHS.ok)} ${c.bold(`Vendored ${specifier}`)} ${c.gray(GLYPHS.arrow)} ${c.cyan(entryImportPath)}`,
+            `  ${c.dim('Files'.padEnd(11))} ${c.white(String(writtenFiles.length))} ${c.dim('(0 scripts executed · 0 node_modules)')}`,
+            `  ${c.dim('Integrity'.padEnd(11))} ${c.dim(combinedIntegrity.slice(0, 44) + '…')}`,
+            `  ${c.dim('Lockfile'.padEnd(11))} ${c.white(lockPath)}`,
+            '',
+          ],
+        }) +
+        '\n',
+    );
   }
 
   return {

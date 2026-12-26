@@ -9,6 +9,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { escapeHtmlAttr } from './html.mjs';
 import { loadWorkspace, sameDiskPath } from './workspace.mjs';
+import {
+  GLYPHS,
+  createStyler,
+  formatRailEnd,
+  formatRailLine,
+  formatRailStart,
+} from './terminal.mjs';
 import { isPathInside, toPosix, validateSafeDiskPath } from './utils.mjs';
 
 export const VALID_GENERATORS = Object.freeze(['app', 'lib']);
@@ -80,7 +87,7 @@ export function buildFrontendAppFiles({
   appsDir = 'apps',
   distDir = 'dist',
   scopeTag = null,
-  port = 3000,
+  port = 4200,
   title = null,
 }) {
   const safeTitle = escapeHtmlAttr(title || appName);
@@ -572,7 +579,7 @@ export function buildBackendAppFiles({
   appsDir = 'apps',
   distDir = 'dist',
   scopeTag = null,
-  port = 4000,
+  port = 3000,
   renderMode = 'api-only',
   clientProjectName = null,
   sharedImportPath = null,
@@ -914,11 +921,19 @@ export async function bootstrap() {
   const displayHost = host.includes(':') && !host.startsWith('[') ? \`[\${host}]\` : host;
   const baseUrl = \`http://\${displayHost}:\${info.port}\`;
 
-  console.log(\`\\n  ${apiName} API ready at \${baseUrl}/api/tasks\`);
-  if (process.env.NODE_ENV !== 'production') {
-    console.log(\`  DevTools UI: \${baseUrl}/__devtools\`);
+  if (process.env.NULWELD_MANAGED_BY_DEV !== '1') {
+    app.logger.banner(
+      '${apiName} API Ready',
+      [
+        { label: 'API Tasks', value: \`\${baseUrl}/api/tasks\`, accent: 'cyan' },
+        ...(process.env.NODE_ENV !== 'production'
+          ? [{ label: 'DevTools UI', value: \`\${baseUrl}/__devtools\`, accent: 'cyan' as const }]
+          : []),
+        { label: 'Health', value: \`\${baseUrl}/health/live\`, accent: 'green' },
+      ],
+      { subtitle: process.env.NODE_ENV === 'production' ? 'production' : 'development' },
+    );
   }
-  console.log(\`  Health:      \${baseUrl}/health/live\\n\`);
 
   return { app, info };
 }
@@ -980,8 +995,8 @@ export function buildFullstackWebAppFiles({
   appsDir = 'apps',
   distDir = 'dist',
   scopeTag = null,
-  port = 3000,
-  apiPort = 4000,
+  port = 4200,
+  apiPort = 3000,
   renderMode = 'spa',
 }) {
   const safeTitle = escapeHtmlAttr(webName);
@@ -1491,7 +1506,7 @@ export async function generateProject({
       targetDirs.push(rootRel);
       Object.assign(
         fileMap,
-        buildFrontendAppFiles({ appName: cleanName, appsDir, distDir, scopeTag, port: port ?? 3000 })
+        buildFrontendAppFiles({ appName: cleanName, appsDir, distDir, scopeTag, port: port ?? 4200 })
       );
       createdProjects.push({ name: cleanName, projectType: 'application', runtime: 'browser', rootRel });
     } else if (kind === 'backend') {
@@ -1504,7 +1519,7 @@ export async function generateProject({
           appsDir,
           distDir,
           scopeTag,
-          port: port ?? apiPort ?? 4000,
+          port: port ?? apiPort ?? 3000,
           renderMode: 'api-only',
         })
       );
@@ -1538,8 +1553,8 @@ export async function generateProject({
           appsDir,
           distDir,
           scopeTag,
-          port: port ?? 3000,
-          apiPort: apiPort ?? 4000,
+          port: port ?? 4200,
+          apiPort: apiPort ?? 3000,
           renderMode: normRender,
         }),
         buildBackendAppFiles({
@@ -1547,7 +1562,7 @@ export async function generateProject({
           appsDir,
           distDir,
           scopeTag,
-          port: apiPort ?? 4000,
+          port: apiPort ?? 3000,
           renderMode: normRender,
           clientProjectName: webName,
           sharedImportPath,
@@ -1610,10 +1625,20 @@ export async function generateProject({
   }
 
   if (!silent) {
-    console.log(`\n  Generated Nulweld ${gen}: ${createdProjects.map((p) => p.name).join(', ')}`);
+    const c = createStyler();
+    console.log('');
+    console.log(formatRailStart(`Generate ${gen}`, createdProjects.map((p) => p.name).join(', ')));
+    console.log(formatRailLine(''));
     for (const p of createdProjects) {
-      console.log(`  + ${p.name} [${p.projectType}, ${p.runtime}] -> ${p.rootRel}${p.importPath ? ` (${p.importPath})` : ''}`);
+      const alias = p.importPath ? ` ${c.cyan(`(${p.importPath})`)}` : '';
+      console.log(
+        formatRailLine(
+          `${c.green('+')} ${c.bold(p.name.padEnd(18))} ${c.dim(`[${p.projectType}, ${p.runtime}]`)} ${c.gray(GLYPHS.arrow)} ${c.white(p.rootRel)}${alias}`,
+        ),
+      );
     }
+    console.log(formatRailLine(''));
+    console.log(formatRailEnd(`Created ${writtenFiles.length} files (0 external dependencies)`));
     console.log('');
   }
 

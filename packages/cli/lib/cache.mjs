@@ -18,6 +18,7 @@ import {
 } from './utils.mjs';
 import { extractImportSpecifiers } from './lexer.mjs';
 import { sameDiskPath } from './workspace.mjs';
+import { GLYPHS, createStyler } from './terminal.mjs';
 
 const HASH_IGNORE_DIRS = new Set([
   '.git',
@@ -450,10 +451,12 @@ export function resetCache(workspace, { silent = false } = {}) {
     fs.rmSync(cacheDir, { recursive: true, force: true });
   }
   if (!silent) {
+    const c = createStyler();
+    const rel = toPosix(path.relative(workspace.rootDir, cacheDir));
     console.log(
       existed
-        ? `\n  Nulweld cache cleared: ${toPosix(path.relative(workspace.rootDir, cacheDir))}\n`
-        : `\n  Nulweld cache already empty (${toPosix(path.relative(workspace.rootDir, cacheDir))})\n`
+        ? `\n  ${c.green(GLYPHS.ok)} Nulweld cache cleared ${c.dim(`(${rel})`)}\n`
+        : `\n  ${c.cyan(GLYPHS.info)} Nulweld cache already empty ${c.dim(`(${rel})`)}\n`,
     );
   }
   return { cleared: existed, cacheDir };

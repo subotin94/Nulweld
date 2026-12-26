@@ -26,6 +26,13 @@ import {
   isNodeAllowedByWorkspace,
   isTokenEnforcedByWorkspace,
 } from './boundaries.mjs';
+import {
+  GLYPHS,
+  createStyler,
+  formatCard,
+  getNulweldVersion,
+  supportsColor,
+} from './terminal.mjs';
 
 function isClientSubdir(relPath) {
   return /^packages\/[^/]+\/client\//.test(relPath);
@@ -744,16 +751,43 @@ export function auditProject({ dir = '.', silent = false, workspace = null, grap
   const ok = violations.length === 0;
   if (!silent) {
     if (ok) {
-      console.log(`\n  Nulweld Audit PASSED`);
-      console.log(`  Scanned:           ${filesScanned} files`);
-      console.log(`  Zero-dep manifests:${manifestsChecked} package.json (0 external deps, 0 install scripts)`);
-      console.log(`  node_modules:      0`);
-      console.log(`  Lockfiles:         0`);
-      console.log(`  Unmapped imports:  0\n`);
+      const c = createStyler(supportsColor({ stream: process.stdout }));
+      console.log(
+        '\n' +
+          formatCard({
+            title: `NULWELD v${getNulweldVersion()}`,
+            subtitle: 'audit',
+            lines: [
+              '',
+              `  ${c.green(GLYPHS.ok)} ${c.bold(c.green('Nulweld Audit PASSED'))}`,
+              '',
+              `  ${c.dim('Files scanned'.padEnd(20))} ${c.white(String(filesScanned))}`,
+              `  ${c.dim('Zero-dep manifests'.padEnd(20))} ${c.white(String(manifestsChecked))} ${c.dim('(0 external deps · 0 install scripts)')}`,
+              `  ${c.dim('node_modules'.padEnd(20))} ${c.green('0')}`,
+              `  ${c.dim('Lockfiles'.padEnd(20))} ${c.green('0')}`,
+              `  ${c.dim('Unmapped imports'.padEnd(20))} ${c.green('0')}`,
+              '',
+            ],
+          }) +
+          '\n',
+      );
     } else {
-      console.error(`\n  Nulweld Audit FAILED (${violations.length} violation${violations.length === 1 ? '' : 's'}):`);
+      const c = createStyler(supportsColor({ stream: process.stderr }));
+      console.error(
+        '\n' +
+          formatCard({
+            title: `NULWELD v${getNulweldVersion()}`,
+            subtitle: 'audit',
+            stream: process.stderr,
+            lines: [
+              '',
+              `  ${c.red(GLYPHS.err)} ${c.bold(c.red(`Nulweld Audit FAILED (${violations.length} violation${violations.length === 1 ? '' : 's'})`))}`,
+              '',
+            ],
+          }),
+      );
       for (const v of violations) {
-        console.error(`  - [${v.type}] ${v.message}`);
+        console.error(`  ${c.red(GLYPHS.err)} ${c.yellow(`[${v.type}]`)} ${v.message}`);
       }
       console.error('');
     }

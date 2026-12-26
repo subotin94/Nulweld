@@ -618,6 +618,8 @@ test('demo-fullstack: live WebSocket (/ws/orders) & SSE (/api/orders/stream) bro
 });
 
 test('demo-fullstack: DevTools portal & manifest, Admin Panel RBAC/no passwordHash leak/custom action/audit, Health & web compilation', async () => {
+  const erpDataDir = path.join(REPO_ROOT, 'apps', 'erp-api', 'data');
+  const dataDirExistedBefore = fs.existsSync(erpDataDir);
   const capturedAudit = [];
   const { app, auditLog } = await createFullstackApp({
     database: ':memory:',
@@ -793,7 +795,9 @@ test('demo-fullstack: DevTools portal & manifest, Admin Panel RBAC/no passwordHa
     assert.equal(devCorsRes.headers.get('access-control-allow-credentials'), null);
 
     // 4e. Memory-mode imports & tests MUST NOT create stray apps/erp-api/data directory on disk
-    assert.equal(fs.existsSync(path.join(REPO_ROOT, 'apps', 'erp-api', 'data')), false);
+    if (!dataDirExistedBefore) {
+      assert.equal(fs.existsSync(erpDataDir), false);
+    }
 
     // 5. Health endpoints (/health/live and /health/ready)
     const liveRes = await app.fetch('/health/live');

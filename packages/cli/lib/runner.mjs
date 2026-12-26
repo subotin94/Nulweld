@@ -23,6 +23,14 @@ import { isPathInside, resolveWorkspacePackageFile, toPosix, validateSafeDiskPat
 import { startBackendServer, startDevServer } from './dev-server.mjs';
 import { buildProject, compileServerProject } from './builder.mjs';
 import { auditProject } from './audit.mjs';
+import {
+  GLYPHS,
+  createStyler,
+  formatCard,
+  formatDuration,
+  formatTable,
+  getNulweldVersion,
+} from './terminal.mjs';
 
 const TEST_WALK_IGNORE = new Set(['.git', 'node_modules', 'dist', '.nulweld', 'coverage', '.verify-dist']);
 const TEST_FILE_RE = /\.(?:test|spec)\.(?:mjs|js|ts|mts)$/i;
@@ -131,7 +139,7 @@ function resolveApiEntryFromProject(workspace, apiProjectName) {
   return {
     project: apiProj,
     entry: path.resolve(workspace.rootDir, entryRel),
-    port: apiProj.targets?.dev?.options?.port ?? 4000,
+    port: apiProj.targets?.dev?.options?.port ?? 3000,
   };
 }
 
@@ -145,23 +153,28 @@ async function executeTarget({ workspace, graph, project, targetName, target, cl
   if (executor === 'nulweld:dev') {
     const dir = opts.dir ? path.resolve(workspace.rootDir, opts.dir) : project.rootDir;
     let api = opts.api || null;
-    let apiPort = opts.apiPort ?? opts['api-port'] ?? 4000;
+    let apiPort = opts.apiPort ?? opts['api-port'] ?? 3000;
+    let apiProjectName = null;
     if (!api && typeof opts.apiProject === 'string' && opts.apiProject) {
       const resolvedApi = resolveApiEntryFromProject(workspace, opts.apiProject);
       api = resolvedApi.entry;
+      apiProjectName = resolvedApi.project.name;
       if (opts.apiPort === undefined && opts['api-port'] === undefined) {
         apiPort = resolvedApi.port;
       }
     }
     const srv = await startDevServer({
       dir,
-      port: opts.port ?? 3000,
+      projectName: project.name,
+      port: opts.port ?? 4200,
       host: opts.host ?? '127.0.0.1',
       proxy: opts.proxy ?? null,
       api,
       apiPort,
+      apiProjectName,
       decorators: opts.decorators ?? 'auto',
       ssr: Boolean(opts.ssr),
+      verbose: Boolean(opts.verbose),
       workspaceRoot: workspace.rootDir,
       silent,
     });
@@ -174,10 +187,12 @@ async function executeTarget({ workspace, graph, project, targetName, target, cl
       : path.join(project.rootDir, 'main.ts');
     const runner = await startBackendServer({
       entry,
+      projectName: project.name,
       watch: opts.watch !== undefined ? Boolean(opts.watch) : true,
-      port: opts.port ?? 4000,
+      port: opts.port ?? 3000,
       host: opts.host ?? '127.0.0.1',
       decorators: opts.decorators ?? 'auto',
+      verbose: Boolean(opts.verbose),
       cwd: workspace.rootDir,
       workspaceRoot: workspace.rootDir,
       silent,
@@ -387,13 +402,16 @@ async function runTaskNode({ workspace, graph, node, cliOptions = {}, skipCache 
     const cached = readCacheEntry(workspace, hash);
     if (cached && restoreCacheOutputs(workspace, cached, effectiveOutputs, { protectedDirs })) {
       if (!silent) {
+        const c = createStyler();
         if (cached.stdout) {
           process.stdout.write(prefix ? prefixLines(cached.stdout, prefix) : cached.stdout);
         }
         if (cached.stderr) {
           process.stderr.write(prefix ? prefixLines(cached.stderr, prefix) : cached.stderr);
         }
-        process.stdout.write(`${prefix}[cache hit] ${node.id} (${Date.now() - startedAt}ms)\n`);
+        process.stdout.write(
+          `  ${c.cyan(GLYPHS.info)} ${c.bold(node.id)} ${c.cyan('cached')} ${c.dim(`(${formatDuration(Date.now() - startedAt)})`)}\n`,
+        );
       }
       return {
         id: node.id,
@@ -592,15 +610,39 @@ async function executeTaskDag({
   const totalMs = Date.now() - startedAll;
 
   if (!silent && multi) {
+    const c = createStyler();
+    const okCount = results.length - failed.length;
+    const rows = results
+      .slice()
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((r) => [
+        r.ok
+          ? (r.cached ? c.cyan(`${GLYPHS.info} cached`) : c.green(`${GLYPHS.ok} passed`))
+          : (r.skipped ? c.yellow(`${GLYPHS.warn} skipped`) : c.red(`${GLYPHS.err} failed`)),
+        c.bold(r.id),
+        c.dim(formatDuration(r.durationMs || 0)),
+      ]);
+    const summaryStatus =
+      failed.length === 0
+        ? c.green(`${GLYPHS.ok} ${okCount}/${results.length} succeeded`)
+        : c.red(`${GLYPHS.err} ${okCount}/${results.length} succeeded (${failed.length} failed)`);
+    const cacheTag = cachedCount > 0 ? c.cyan(` · ${cachedCount} cached`) : '';
+
+    console.log('');
+    console.log(formatTable(['Status', 'Task', 'Time'], rows, { align: ['left', 'left', 'right'] }));
     console.log('');
     console.log(
-      `  Nulweld Runner: ${results.length - failed.length}/${results.length} succeeded` +
-        (cachedCount > 0 ? ` (${cachedCount} from cache)` : '') +
-        ` in ${totalMs}ms`
+      formatCard({
+        title: `NULWELD v${getNulweldVersion()}`,
+        subtitle: 'runner',
+        lines: [
+          '',
+          `  ${summaryStatus}${cacheTag} ${c.dim(`in ${formatDuration(totalMs)}`)}`,
+          ...(failed.length > 0 ? [`  ${c.red('Failed:')} ${failed.map((f) => f.id).join(', ')}`] : []),
+          '',
+        ],
+      }),
     );
-    if (failed.length > 0) {
-      console.error(`  Failed tasks: ${failed.map((f) => f.id).join(', ')}`);
-    }
     console.log('');
   }
 

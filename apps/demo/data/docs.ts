@@ -88,8 +88,9 @@ npx nulweld init my-app --template frontend
 npx nulweld init my-saas --template fullstack
 
 # Inside this monorepo, start immediately with zero npm install:
-npm start                 # Flagship docs & component showcase on :3000
-npm run start:fullstack   # Full-stack ERP demo + API/WS proxy`,
+npm start                 # Flagship docs & component showcase on :4200
+npm run start:fullstack   # Full-stack ERP demo (:4200) + API/WS proxy (:3000)
+npm run dev:all           # Multi-app workspace dev watcher (all apps + shared libs)`,
         },
       },
       {
@@ -481,7 +482,7 @@ const jsonSchema = classToSchema(ReleaseDto).toJsonSchema();`,
 
 export const EnvSchema = s.object({
   NODE_ENV: s.enum(['development', 'test', 'production']).default('development'),
-  PORT: s.coerce.number().int().min(1).max(65535).default(4000),
+  PORT: s.coerce.number().int().min(1).max(65535).default(3000),
   DATABASE_PATH: s.string().min(1).default('./data/app.sqlite'),
 });
 
@@ -584,10 +585,10 @@ import { AppModule } from './app.module.ts';
 
 const server = await createServer(AppModule);
 server.use(securityHeaders());
-server.use(cors({ origin: ['http://localhost:3000'] }));
+server.use(cors({ origin: ['http://localhost:4200'] }));
 server.use(rateLimit({ windowMs: 60_000, max: 120 }));
 
-await server.listen({ port: 4000, host: '127.0.0.1' });`,
+await server.listen({ port: 3000, host: '127.0.0.1' });`,
         },
       },
     ],
@@ -747,14 +748,14 @@ export const AdminConfig = AdminModule.forRoot({
             notes: 'Interactive TTY wizard (or scripted flags) scaffolding audit-clean frontend or full-stack SSR/SPA/API projects.',
           },
           {
-            api: 'nulweld dev [dir]',
-            signature: '[--port 3000] [--api <entry>] [--api-port 4000] [--ssr] [--proxy <url>]',
-            notes: 'On-the-fly TSX, Decorator & SCSS compiler + live reload + full-stack HTTP/WS/SSR proxy.',
+            api: 'nulweld dev [project[:port]...]',
+            signature: '[--all] [--port 4200] [--api <entry>] [--api-port 3000] [--ssr] [--proxy <url>] [--verbose]',
+            notes: 'Workspace-graph multi-app dev watcher with compile-on-save code frames, CSS hot-swap, browser error overlay, and interactive TTY shortcuts.',
           },
           {
-            api: 'nulweld server <entry>',
-            signature: '[--watch] [--port 4000] [--decorators]',
-            notes: 'Runs a @nulweld/server backend with auto-loaded TypeScript decorator lowering.',
+            api: 'nulweld server <project|entry>',
+            signature: '[--watch] [--port 3000] [--decorators] [--verbose]',
+            notes: 'Runs a @nulweld/server backend with auto-loaded TypeScript decorator lowering and graph-aware watch restarts.',
           },
           {
             api: 'nulweld build [dir]',

@@ -108,6 +108,13 @@ export function shouldIgnoreWatchPath(filename, allowedExts) {
   if (base === '.nulweld-orm-snapshot.json') {
     return true;
   }
+  if (
+    base.endsWith('.d.ts') ||
+    base.endsWith('.d.mts') ||
+    /\.(?:test|spec)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(base)
+  ) {
+    return true;
+  }
   if (allowedExts.has('.env') && (base === '.env' || base.startsWith('.env.'))) {
     return false;
   }

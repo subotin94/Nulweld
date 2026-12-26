@@ -17,24 +17,24 @@ npm run start:fullstack
 This runs:
 
 ```bash
-node packages/cli/nulweld.mjs dev erp-web --port 3000 --api-port 4000
+node packages/cli/nulweld.mjs dev erp-web --port 4200 --api-port 3000
 ```
 
 - Compiles `apps/erp-web/app.tsx`, `styles.scss`, and shared `libs/erp-shared/index.ts` (`@workspace/erp-shared`) on the fly in memory.
-- Launches and watches `apps/erp-api/main.ts` (and `libs/erp-shared/`) on port `4000` (syncing SQLite schema and running the idempotent demo seeder automatically).
-- Proxies `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and WebSocket upgrades (`/ws/*`) seamlessly from `http://127.0.0.1:3000` to the backend.
+- Launches and watches `apps/erp-api/main.ts` (and `libs/erp-shared/`) on port `3000` (syncing SQLite schema and running the idempotent demo seeder automatically).
+- Proxies `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and WebSocket upgrades (`/ws/*`) seamlessly from `http://127.0.0.1:4200` to the backend.
 
 ### Running the Backend Standalone
 
 ```bash
-node packages/cli/nulweld.mjs server erp-api --watch --port 4000
+node packages/cli/nulweld.mjs server erp-api --watch --port 3000
 ```
 
 Environment variables supported by `main.ts` / `app.module.ts`:
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `PORT` | `4000` | Backend HTTP/WS listen port. |
+| `PORT` | `3000` | Backend HTTP/WS listen port. |
 | `HOST` | `127.0.0.1` | Backend bind address. |
 | `DATABASE_PATH` | `apps/erp-api/data/nulweld-demo.sqlite` | SQLite file path (WAL mode) or `:memory:`. |
 | `JWT_SECRET` | Dev fallback (min 16 chars) | HS256 JWT signing secret. |
@@ -43,11 +43,11 @@ Environment variables supported by `main.ts` / `app.module.ts`:
 
 ## Live URLs
 
-Accessible through the frontend proxy (`http://127.0.0.1:3000`) or directly on the backend (`http://127.0.0.1:4000`):
+Accessible through the frontend proxy (`http://127.0.0.1:4200`) or directly on the backend (`http://127.0.0.1:3000`):
 
 | Path | Description |
 | --- | --- |
-| `/` | Nulweld Fluent Light/Dark Orders SPA (`http://127.0.0.1:3000/`) with persona quick-login, KPI summary, live Orders CRUD, Customers directory, and Live Event Stream. |
+| `/` | Nulweld Fluent Light/Dark Orders SPA (`http://127.0.0.1:4200/`) with persona quick-login, KPI summary, live Orders CRUD, Customers directory, and Live Event Stream. |
 | `/__devtools` | `@nulweld/devtools` Fluent API Explorer, ORM Entity & Relation Graph, and DI Module Inspector (manifest at `/__devtools/api/manifest.json`). |
 | `/admin` | `@nulweld/admin` RBAC-protected Admin Panel (Orders, Customers, Users with `passwordHash` hidden + custom `confirm-order` row action + `onAudit` logging). |
 | `/health/ready` | Readiness probe including live `@nulweld/orm` SQLite `database` ping (liveness at `/health/live`). |
@@ -143,7 +143,7 @@ node packages/cli/nulweld.mjs build erp-api
 This compiles `.tsx`/`.ts`/`.scss` frontend assets (and `@workspace/erp-shared`) into content-hashed `.js`/`.css` files under `dist/apps/erp-api/client/` with rewritten import maps and compiles `apps/erp-api/*.ts` into plain ESM under `dist/apps/erp-api/server/` so production starts cleanly on a single port with:
 
 ```bash
-NODE_ENV=production PORT=4000 JWT_SECRET="<strong-secret>" node dist/apps/erp-api/server/main.js
+NODE_ENV=production PORT=3000 JWT_SECRET="<strong-secret>" node dist/apps/erp-api/server/main.js
 ```
 
 ---

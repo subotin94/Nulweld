@@ -25,8 +25,16 @@ import {
   walkFiles,
 } from './lib/utils.mjs';
 import { extractImportSpecifiers } from './lib/lexer.mjs';
-import { startBackendServer, startDevServer } from './lib/dev-server.mjs';
+import { checkPortAvailable, shouldShowBackendLogLine, startBackendServer, startDevServer } from './lib/dev-server.mjs';
+import { attachInteractiveShortcuts, createWorkspaceWatcher, parseDevTargetSpec, startWorkspaceDev } from './lib/watcher.mjs';
 import { buildProject, compileServerProject } from './lib/builder.mjs';
+import {
+  GLYPHS,
+  createStyler,
+  formatCard,
+  formatTable,
+  getNulweldVersion,
+} from './lib/terminal.mjs';
 import { addPackage } from './lib/vendor.mjs';
 import { dbGenerate, dbMigrate, dbRevert, dbSeed, dbStatus } from './lib/db.mjs';
 import { auditProject, isNodeAllowedFile } from './lib/audit.mjs';
@@ -72,6 +80,12 @@ export {
   hasUnsafeRawPath,
   resolveSafePath,
   extractImportSpecifiers,
+  checkPortAvailable,
+  shouldShowBackendLogLine,
+  attachInteractiveShortcuts,
+  createWorkspaceWatcher,
+  parseDevTargetSpec,
+  startWorkspaceDev,
   startBackendServer,
   startDevServer,
   compileServerProject,
@@ -256,38 +270,51 @@ function parseParallelFlag(val) {
 }
 
 function printHelp() {
-  console.log(`
-Nulweld Workspace & Full-Stack CLI (Zero-Dependency · Native TSX, SCSS, Server & ORM)
+  const c = createStyler();
+  const cmd = (text) => c.cyan(text);
+  const opt = (text) => c.dim(text);
+  const section = (title) => `\n  ${c.bold(c.white(title))}`;
 
-Usage:
-  npm start                                                                     (runs dev demo)
-  npm run start:fullstack                                                       (runs dev erp-web + erp-api)
-
-Workspace Scaffolding & Generators:
-  nulweld init [dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--scope <scope>] [--yes] [--force]
-  nulweld generate|g app <name> [--type frontend|backend|fullstack] [--render spa|ssr|api-only] [--scope <tag>] [--port 3000] [--api-port 4000]
-  nulweld generate|g lib <name> [--runtime isomorphic|browser|node] [--scope <tag>] [--import-path <alias>]
-
-Workspace Orchestration (Nx-style):
-  nulweld run <project>:<target> [--skip-cache] [--parallel N]
-  nulweld run-many -t <target> [--projects a,b] [--exclude c] [--parallel N] [--skip-cache]
-  nulweld affected -t <target> [--base main] [--head HEAD] [--parallel N] [--skip-cache]
-  nulweld graph [--format text|json|mermaid|html] [--out <file>]
-  nulweld show projects [--affected] [--type app|lib] [--json]
-  nulweld show project <name> [--json]
-  nulweld reset                                                                 (clears .nulweld/cache)
-
-Project & Direct Commands:
-  nulweld dev [project|dir=demo] [--port 3000] [--host 127.0.0.1] [--proxy http://...] [--api <entry>] [--api-port 4000] [--ssr] [--decorators|--no-decorators]
-  nulweld server <project|entry> [--watch] [--port 4000] [--host 127.0.0.1] [--decorators|--no-decorators]
-  nulweld build [project|dir=demo] [--out dist] [--api <entry>] [--skip-cache]
-  nulweld test [project|filter] [--skip-cache]
-  nulweld lint [project] [--skip-cache]
-  nulweld audit [project|dir=.] [--skip-cache]
-  nulweld db:generate <name> [--config <file>] [--from-db] [--out <dir>] [--format ts|js]
-  nulweld db:migrate|db:revert|db:status|db:seed [--config <file>]
-  nulweld add <localPathOrHttpsUrl> --as <specifier> [--dir .]
-`);
+  console.log(
+    '\n' +
+      formatCard({
+        title: `NULWELD v${getNulweldVersion()}`,
+        subtitle: 'Zero-Dependency Workspace & Full-Stack CLI',
+        lines: [
+          '',
+          `  ${c.cyan(GLYPHS.arrow)} ${c.bold('npm start'.padEnd(24))} ${c.dim('Dev server for apps/demo (:4200)')}`,
+          `  ${c.cyan(GLYPHS.arrow)} ${c.bold('npm run start:fullstack'.padEnd(24))} ${c.dim('Full-stack erp-web (:4200) + erp-api (:3000)')}`,
+          `  ${c.cyan(GLYPHS.arrow)} ${c.bold('npm run dev:all'.padEnd(24))} ${c.dim('All workspace apps with graph-aware live reload')}`,
+          '',
+        ],
+      }) +
+      [
+        section('Workspace Scaffolding & Generators'),
+        `    ${cmd('nulweld init')} ${opt('[dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--scope <scope>] [--yes] [--force]')}`,
+        `    ${cmd('nulweld generate|g app')} ${opt('<name> [--type frontend|backend|fullstack] [--render spa|ssr|api-only] [--scope <tag>] [--port 4200] [--api-port 3000]')}`,
+        `    ${cmd('nulweld generate|g lib')} ${opt('<name> [--runtime isomorphic|browser|node] [--scope <tag>] [--import-path <alias>]')}`,
+        section('Dev Watcher & Servers'),
+        `    ${cmd('nulweld dev')} ${opt('[project[:port]...] [--all] [--port 4200] [--api-port 3000] [--host 127.0.0.1] [--proxy http://...] [--api <entry>] [--ssr] [--verbose]')}`,
+        `    ${cmd('nulweld server')} ${opt('<project|entry> [--watch] [--port 3000] [--host 127.0.0.1] [--decorators|--no-decorators] [--verbose]')}`,
+        section('Workspace Orchestration (Nx-style)'),
+        `    ${cmd('nulweld run')} ${opt('<project>:<target> [--skip-cache] [--parallel N]')}`,
+        `    ${cmd('nulweld run-many')} ${opt('-t <target> [--projects a,b] [--exclude c] [--parallel N] [--skip-cache]')}`,
+        `    ${cmd('nulweld affected')} ${opt('-t <target> [--base main] [--head HEAD] [--parallel N] [--skip-cache]')}`,
+        `    ${cmd('nulweld graph')} ${opt('[--format text|json|mermaid|html] [--out <file>]')}`,
+        `    ${cmd('nulweld show projects')} ${opt('[--affected] [--type app|lib] [--json]')}`,
+        `    ${cmd('nulweld show project')} ${opt('<name> [--json]')}`,
+        `    ${cmd('nulweld reset')} ${opt('(clears .nulweld/cache)')}`,
+        section('Build, Test, Audit & ORM'),
+        `    ${cmd('nulweld build')} ${opt('[project|dir=demo] [--out dist] [--api <entry>] [--skip-cache]')}`,
+        `    ${cmd('nulweld test')} ${opt('[project|filter] [--skip-cache]')}`,
+        `    ${cmd('nulweld lint')} ${opt('[project] [--skip-cache]')}`,
+        `    ${cmd('nulweld audit')} ${opt('[project|dir=.] [--skip-cache]')}`,
+        `    ${cmd('nulweld db:generate')} ${opt('<name> [--config <file>] [--from-db] [--out <dir>] [--format ts|js]')}`,
+        `    ${cmd('nulweld db:migrate|db:revert|db:status|db:seed')} ${opt('[--config <file>]')}`,
+        `    ${cmd('nulweld add')} ${opt('<localPathOrHttpsUrl> --as <specifier> [--dir .]')}`,
+        '',
+      ].join('\n')
+  );
 }
 
 function attachHandleShutdown(handle, { watch = true } = {}) {
@@ -400,6 +427,7 @@ async function main() {
       if (typeof flags.api === 'string') cliOptions.api = path.resolve(process.cwd(), flags.api);
       if (flags.ssr) cliOptions.ssr = true;
       if (flags.watch) cliOptions.watch = true;
+      if (flags.verbose) cliOptions.verbose = true;
 
       const res = await runTarget({
         workspace,
@@ -458,12 +486,15 @@ async function main() {
       if (!['text', 'json', 'mermaid', 'html'].includes(format)) {
         throw new Error(`Unknown graph format "${format}". Supported formats: text, json, mermaid, html.`);
       }
-      const output = formatProjectGraph(graph, format);
+      const output = formatProjectGraph(graph, format, { colors: format === 'text' && !flags.out ? undefined : false });
       if (typeof flags.out === 'string' && flags.out.trim()) {
         const outPath = path.resolve(process.cwd(), flags.out.trim());
         fs.mkdirSync(path.dirname(outPath), { recursive: true });
         fs.writeFileSync(outPath, output, 'utf8');
-        if (!flags.silent) console.log(`\n  Wrote workspace graph (${format}) to ${outPath}\n`);
+        if (!flags.silent) {
+          const c = createStyler();
+          console.log(`\n  ${c.green(GLYPHS.ok)} Wrote workspace graph ${c.dim(`(${format})`)} ${c.gray(GLYPHS.arrow)} ${c.cyan(outPath)}\n`);
+        }
       } else {
         process.stdout.write(output);
       }
@@ -506,11 +537,19 @@ async function main() {
             )
           );
         } else {
-          for (const p of list) {
-            console.log(
-              `  ${p.name.padEnd(18)} ${p.projectType.padEnd(12)} ${p.runtime.padEnd(11)} ${p.rootRel}${p.importPath ? `  (${p.importPath})` : ''}`
-            );
-          }
+          const c = createStyler();
+          const colorRuntime = (rt) =>
+            rt === 'browser' ? c.cyan(rt) : rt === 'node' ? c.magenta(rt) : c.green(rt);
+          const rows = list.map((p) => [
+            c.bold(p.name),
+            p.projectType === 'application' ? c.white('app') : c.dim('lib'),
+            colorRuntime(p.runtime),
+            c.dim(p.rootRel),
+            p.importPath ? c.cyan(p.importPath) : c.gray('—'),
+          ]);
+          console.log('');
+          console.log(formatTable(['Project', 'Type', 'Runtime', 'Root', 'Import Path'], rows));
+          console.log(`\n  ${c.dim(`${list.length} workspace project${list.length === 1 ? '' : 's'}`)}\n`);
         }
       } else if (sub === 'project') {
         const name = positionals[2];
@@ -544,42 +583,35 @@ async function main() {
     }
 
     case 'dev': {
-      const targetArg = positionals[1] || 'demo';
-      const workspace = loadWorkspace(process.cwd());
-      const resolved = resolveProjectOrDir(workspace, targetArg);
-
-      if (resolved.kind === 'project' && resolved.project.targets?.dev) {
-        const cliOptions = {};
-        if (flags.port !== undefined) cliOptions.port = parsePortOption(flags.port, 'port');
-        if (flags['api-port'] !== undefined) cliOptions.apiPort = parsePortOption(flags['api-port'], 'api-port');
-        if (typeof flags.host === 'string') cliOptions.host = flags.host;
-        if (typeof flags.proxy === 'string') cliOptions.proxy = flags.proxy;
-        if (typeof flags.api === 'string') cliOptions.api = flags.api;
-        if (flags.ssr) cliOptions.ssr = true;
-        if (flags['no-decorators']) cliOptions.decorators = false;
-        else if (flags.decorators) cliOptions.decorators = true;
-
-        const res = await runTarget({
-          workspace,
-          projectName: resolved.project.name,
-          targetName: 'dev',
-          cliOptions,
-          skipCache: true,
-          silent: Boolean(flags.silent),
-        });
-        attachHandleShutdown(res.handle, { watch: true });
-        break;
-      }
-
-      const port = flags.port !== undefined ? parsePortOption(flags.port, 'port') : 3000;
+      const targetArgs = positionals.slice(1);
+      const port = flags.port !== undefined ? parsePortOption(flags.port, 'port') : undefined;
+      const apiPort = flags['api-port'] !== undefined ? parsePortOption(flags['api-port'], 'api-port') : undefined;
       const host = typeof flags.host === 'string' ? flags.host : '127.0.0.1';
       const proxy = typeof flags.proxy === 'string' ? flags.proxy : null;
       const api = typeof flags.api === 'string' ? flags.api : null;
-      const apiPort = flags['api-port'] !== undefined ? parsePortOption(flags['api-port'], 'api-port') : 4000;
       const decorators = flags['no-decorators'] ? false : (flags.decorators ? true : 'auto');
       const ssr = Boolean(flags.ssr);
-      const srv = await startDevServer({ dir: targetArg, port, host, proxy, api, apiPort, decorators, ssr });
-      attachHandleShutdown(srv, { watch: true });
+      const all = Boolean(flags.all);
+      const verbose = Boolean(flags.verbose);
+      const silent = Boolean(flags.silent);
+      const interactive = !flags['no-interactive'] && !flags['non-interactive'];
+
+      const handle = await startWorkspaceDev({
+        targets: targetArgs,
+        all,
+        host,
+        port,
+        apiPort,
+        proxy,
+        api,
+        ssr,
+        decorators,
+        verbose,
+        silent,
+        interactive,
+        cwd: process.cwd(),
+      });
+      attachHandleShutdown(handle, { watch: true });
       break;
     }
 
@@ -587,9 +619,11 @@ async function main() {
       const targetArg = positionals[1];
       const workspace = loadWorkspace(process.cwd());
       let entry = targetArg;
-      let defaultPort = 4000;
+      let defaultPort = 3000;
+      let projectName = null;
       if (targetArg && workspace.projects?.[targetArg]) {
         const proj = workspace.projects[targetArg];
+        projectName = proj.name;
         const rawEntry = proj.targets?.dev?.options?.entry || proj.entry || path.join(proj.rootRel, 'main.ts');
         entry = path.resolve(workspace.rootDir, rawEntry);
         if (proj.targets?.dev?.options?.port !== undefined) {
@@ -602,10 +636,13 @@ async function main() {
       const decorators = flags['no-decorators'] ? false : (flags.decorators ? true : 'auto');
       const runner = await startBackendServer({
         entry,
+        projectName,
         watch,
         port,
         host,
         decorators,
+        verbose: Boolean(flags.verbose),
+        silent: Boolean(flags.silent),
         workspaceRoot: workspace.rootDir,
       });
       attachHandleShutdown(runner, { watch });
@@ -769,7 +806,8 @@ const isMain =
 
 if (isMain) {
   main().catch((err) => {
-    console.error(`[nulweld-cli] Error: ${err?.message || err}`);
+    const c = createStyler(undefined);
+    console.error(`\n  ${c.red(GLYPHS.err)} ${c.bold(c.red('Error:'))} ${err?.message || err}\n`);
     process.exit(1);
   });
 }
