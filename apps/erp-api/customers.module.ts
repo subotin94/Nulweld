@@ -1,17 +1,4 @@
-import { DataSource, eq, getRepositoryToken, type Repository } from '../../packages/orm/index.js';
-import {
-  Default,
-  IsEmail,
-  IsEnum,
-  IsOptional,
-  IsString,
-  IsUUID,
-  MaxLength,
-  MinLength,
-  ToLowerCase,
-  Trim,
-  classToSchema,
-} from '../../packages/schema/index.js';
+import { DataSource, eq, getRepositoryToken, type Repository } from '@nulweld/orm';
 import {
   AuthGuard,
   Body,
@@ -29,48 +16,26 @@ import {
   Post,
   RequirePermissions,
   UseGuards,
-} from '../../packages/server/index.js';
+} from '@nulweld/server';
 import {
-  CUSTOMER_TIERS,
+  CreateCustomerDto,
+  CreateCustomerSchema,
+  CustomerIdParamDto,
+  CustomerIdParamSchema,
+} from '@workspace/erp-shared';
+import {
   CustomerEntity,
   OrderEntity,
   type Customer,
-  type CustomerTier,
   type Order,
 } from './entities.ts';
 
-export class CreateCustomerDto {
-  @Trim()
-  @IsString()
-  @MinLength(2)
-  @MaxLength(160)
-  name!: string;
-
-  @Trim()
-  @ToLowerCase()
-  @IsEmail()
-  @MaxLength(160)
-  email!: string;
-
-  @Trim()
-  @IsString()
-  @MinLength(2)
-  @MaxLength(160)
-  company!: string;
-
-  @IsOptional()
-  @Default('standard')
-  @IsEnum(CUSTOMER_TIERS)
-  tier: CustomerTier = 'standard';
-}
-
-export class CustomerIdParamDto {
-  @IsUUID()
-  id!: string;
-}
-
-export const CreateCustomerSchema = classToSchema(CreateCustomerDto);
-export const CustomerIdParamSchema = classToSchema(CustomerIdParamDto);
+export {
+  CreateCustomerDto,
+  CreateCustomerSchema,
+  CustomerIdParamDto,
+  CustomerIdParamSchema,
+};
 
 function isUniqueConstraintError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;

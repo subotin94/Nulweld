@@ -1,0 +1,17 @@
+{
+  "name": "http",
+  "projectType": "library",
+  "runtime": "browser",
+  "sourceRoot": "packages/http",
+  "entry": "packages/http/index.js",
+  "importPath": "@nulweld/http",
+  "tags": ["type:lib", "runtime:browser", "scope:framework"],
+  "targets": {
+    "test": {
+      "executor": "nulweld:test",
+      "options": { "files": ["tests/plugins/http.test.mjs", "tests/plugins/typed-http.test.mjs"] }
+    },
+    "lint": { "executor": "nulweld:lint" },
+    "audit": { "executor": "nulweld:audit" }
+  }
+}

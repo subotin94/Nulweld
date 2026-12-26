@@ -9,5 +9,40 @@
     "@nulweld/schema": "/packages/schema/index.js",
     "@nulweld/ui": "/packages/ui/index.js",
     "@nulweld/styles/": "/packages/styles/"
+  },
+  "workspace": {
+    "version": 1,
+    "scope": "workspace",
+    "layout": {
+      "appsDir": "apps",
+      "libsDir": "libs",
+      "packagesDir": "packages",
+      "distDir": "dist"
+    },
+    "cache": {
+      "enabled": true,
+      "dir": ".nulweld/cache",
+      "cacheableTargets": ["build", "test", "lint", "audit"]
+    },
+    "affected": {
+      "defaultBase": "main"
+    },
+    "targetDefaults": {
+      "build": { "dependsOn": ["^build"], "cache": true },
+      "test": { "cache": true },
+      "lint": { "cache": true },
+      "audit": { "cache": true }
+    },
+    "boundaries": {
+      "enforce": true,
+      "rules": [
+        { "sourceTag": "type:lib", "notDependOnLibsWithTags": ["type:app", "type:e2e"] },
+        { "sourceTag": "runtime:browser", "notDependOnLibsWithTags": ["runtime:node"] },
+        { "sourceTag": "runtime:isomorphic", "onlyDependOnLibsWithTags": ["runtime:isomorphic"] },
+        { "sourceTag": "scope:framework", "onlyDependOnLibsWithTags": ["scope:framework"] },
+        { "sourceTag": "scope:erp", "onlyDependOnLibsWithTags": ["scope:erp", "scope:shared", "scope:framework"] },
+        { "sourceTag": "scope:demo", "onlyDependOnLibsWithTags": ["scope:demo", "scope:shared", "scope:framework"] }
+      ]
+    }
   }
 }

@@ -1,0 +1,14 @@
+{
+  "name": "i18n",
+  "projectType": "library",
+  "runtime": "browser",
+  "sourceRoot": "packages/i18n",
+  "entry": "packages/i18n/index.js",
+  "importPath": "@nulweld/i18n",
+  "tags": ["type:lib", "runtime:browser", "scope:framework"],
+  "targets": {
+    "test": { "executor": "nulweld:test", "options": { "files": ["tests/plugins/i18n.test.mjs"] } },
+    "lint": { "executor": "nulweld:lint" },
+    "audit": { "executor": "nulweld:audit" }
+  }
+}

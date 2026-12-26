@@ -1,0 +1,36 @@
+{
+  "name": "erp-api",
+  "projectType": "application",
+  "runtime": "node",
+  "sourceRoot": "apps/erp-api",
+  "tags": ["type:app", "runtime:node", "scope:erp"],
+  "ssr": {
+    "project": "erp-web",
+    "entry": "apps/erp-web/app.tsx"
+  },
+  "targets": {
+    "dev": {
+      "executor": "nulweld:server",
+      "options": {
+        "entry": "apps/erp-api/main.ts",
+        "port": 4000,
+        "watch": true
+      }
+    },
+    "build": {
+      "executor": "nulweld:build-server",
+      "options": {
+        "entry": "apps/erp-api/main.ts",
+        "clientProject": "erp-web",
+        "out": "dist/apps/erp-api"
+      },
+      "outputs": ["dist/apps/erp-api"]
+    },
+    "test": {
+      "executor": "nulweld:test",
+      "options": { "files": ["tests/fullstack/fullstack-demo.test.mjs"] }
+    },
+    "lint": { "executor": "nulweld:lint" },
+    "audit": { "executor": "nulweld:audit" }
+  }
+}

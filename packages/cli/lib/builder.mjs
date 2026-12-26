@@ -41,6 +41,7 @@ import {
 import { compileTsx, compileTs, collectTopLevelBindings } from '../tsx-compiler.mjs';
 import { compileScss } from '../scss-compiler.mjs';
 import { resolveNpmRequest } from '../npm-resolver.mjs';
+import { isBrowserAccessibleLibFile, loadWorkspace, resolveWorkspaceLibSpecifier } from './workspace.mjs';
 
 function resolveWebReference(fromWebPath, ref) {
   if (!ref || /^(https?:|data:|mailto:|tel:|blob:|#)/i.test(ref)) return null;
@@ -218,8 +219,16 @@ export async function compileServerProject({
 
   const serverRootDir = path.dirname(entryPath);
   const serverOutDir = path.resolve(outDir);
-  const rootDir = workspaceRoot ? path.resolve(workspaceRoot) : findWorkspaceRoot(serverRootDir);
+  const detectedServerWsRoot = findWorkspaceRoot(serverRootDir);
+  const rootDir = workspaceRoot ? path.resolve(workspaceRoot) : detectedServerWsRoot;
   assertSafeOutDir(serverOutDir, [serverRootDir, rootDir, process.cwd()]);
+
+  let workspace = null;
+  try {
+    workspace = loadWorkspace(serverRootDir, { rootDir: detectedServerWsRoot });
+  } catch {
+    workspace = null;
+  }
 
   const resolvedPackagesDir = packagesDir && fs.existsSync(packagesDir)
     ? path.resolve(packagesDir)
@@ -245,10 +254,12 @@ export async function compileServerProject({
   fs.rmSync(serverOutDir, { recursive: true, force: true });
   fs.mkdirSync(serverOutDir, { recursive: true });
 
+  const serverIgnorePaths = new Set([serverOutDir]);
+  if (workspace?.distDir) serverIgnorePaths.add(path.resolve(workspace.distDir));
   const allFiles = walkFiles(
     serverRootDir,
     new Set(['.git', 'node_modules', 'dist', '.verify-dist']),
-    new Set([serverOutDir])
+    serverIgnorePaths
   );
   const emittedFiles = [];
   let totalBytes = 0;
@@ -339,6 +350,11 @@ export async function compileServerProject({
 
       compiled = rewriteImportSpecifiers(compiled, (spec) => {
         if (!spec.startsWith('./') && !spec.startsWith('../')) {
+          const libHit = resolveWorkspaceLibSpecifier(workspace, spec);
+          if (libHit && !libHit.project.isOfficialPackage && fs.existsSync(libHit.diskPath)) {
+            const bundledOutFile = enqueueExternalModule(libHit.diskPath, 'code');
+            return computeModuleImportPath(outFile, bundledOutFile);
+          }
           if (shouldRewriteLocalWorkspaceBareImports && spec.startsWith('@nulweld/')) {
             const pkgFile = resolveLocalNulweldPackageEntry(spec, resolvedPackagesDir);
             if (pkgFile) return computeModuleImportPath(outFile, pkgFile);
@@ -418,6 +434,11 @@ export async function compileServerProject({
       // - other external relative paths -> rebased to outFile
       compiled = rewriteImportSpecifiers(compiled, (spec) => {
         if (!spec.startsWith('./') && !spec.startsWith('../')) {
+          const libHit = resolveWorkspaceLibSpecifier(workspace, spec);
+          if (libHit && !libHit.project.isOfficialPackage && fs.existsSync(libHit.diskPath)) {
+            const bundledOutFile = enqueueExternalModule(libHit.diskPath, 'code');
+            return computeModuleImportPath(outFile, bundledOutFile);
+          }
           if (shouldRewriteLocalWorkspaceBareImports && spec.startsWith('@nulweld/')) {
             const pkgFile = resolveLocalNulweldPackageEntry(spec, resolvedPackagesDir);
             if (pkgFile) return computeModuleImportPath(outFile, pkgFile);
@@ -519,20 +540,31 @@ export async function buildProject({
     throw new Error(`Build source directory does not exist: ${appDir}`);
   }
 
-  const rootDir = workspaceRoot ? path.resolve(workspaceRoot) : findWorkspaceRoot(appDir);
+  const detectedAppWsRoot = findWorkspaceRoot(appDir);
+  const rootDir = workspaceRoot ? path.resolve(workspaceRoot) : detectedAppWsRoot;
   assertSafeOutDir(outDir, [appDir, rootDir, process.cwd()]);
+  let workspace = null;
+  let workspaceLoadFailed = false;
+  try {
+    workspace = loadWorkspace(appDir, { rootDir: detectedAppWsRoot });
+  } catch {
+    workspace = null;
+    workspaceLoadFailed = true;
+  }
   const packagesDir = fs.existsSync(path.join(appDir, 'packages'))
     ? path.join(appDir, 'packages')
     : fs.existsSync(path.join(rootDir, 'packages'))
       ? path.join(rootDir, 'packages')
       : CLI_PACKAGES_DIR;
+  const libsDir = workspace?.libsDir || path.join(rootDir, 'libs');
   const appVendorDir = path.join(appDir, 'vendor');
   const rootVendorDir = path.join(rootDir, 'vendor');
 
   const { config } = readNulweldConfig(appDir, rootDir);
   const resolveImports = { ...(config?.imports || {}) };
+  const workspaceLibImports = { ...(workspace?.browserLibImports || {}) };
   const npmInfo = loadConsumerNpm(appDir, rootDir);
-  const baseImports = { ...npmInfo.imports, ...resolveImports };
+  const baseImports = { ...npmInfo.imports, ...workspaceLibImports, ...resolveImports };
 
   function webPathToDisk(webPath) {
     const clean = path.posix.normalize(webPath.startsWith('/') ? webPath : '/' + webPath);
@@ -542,6 +574,16 @@ export async function buildProject({
     }
     if (clean.startsWith('/packages/')) {
       return { disk: resolveSafePath(packagesDir, clean.slice('/packages'.length)), root: packagesDir };
+    }
+    if (clean.startsWith('/libs/')) {
+      if (workspaceLoadFailed) {
+        return { disk: null, root: libsDir };
+      }
+      const disk = resolveSafePath(libsDir, clean.slice('/libs'.length));
+      if (disk && workspace?.isWorkspace && !isBrowserAccessibleLibFile(workspace, disk)) {
+        return { disk: null, root: libsDir };
+      }
+      return { disk, root: libsDir };
     }
     if (clean.startsWith('/vendor/')) {
       const a = resolveSafePath(appVendorDir, clean.slice('/vendor'.length));
@@ -662,14 +704,19 @@ export async function buildProject({
     return outWebPath;
   }
 
-  // 1. Enqueue all files in appDir (excluding manifests, .d.ts, _*.scss partials, and the actual outDir)
-  for (const file of walkFiles(appDir, new Set(['.git', 'node_modules', 'dist']), new Set([outDir]))) {
+  // 1. Enqueue all files in appDir (excluding manifests, .d.ts, _*.scss partials, tests, and the actual outDir)
+  const buildIgnorePaths = new Set([outDir]);
+  if (workspace?.distDir) buildIgnorePaths.add(path.resolve(workspace.distDir));
+  for (const file of walkFiles(appDir, new Set(['.git', 'node_modules', 'dist', '.nulweld']), buildIgnorePaths)) {
     const base = path.basename(file);
     if (
       base === 'nulweld.json' ||
       base === 'nulweld.lock.json' ||
+      base === 'nulweld.lint.mjs' ||
+      base === 'project.json' ||
       base === 'tsconfig.json' ||
       base === 'package.json' ||
+      /\.(?:test|spec)\.(?:mjs|js|ts|mts)$/i.test(base) ||
       FORBIDDEN_LOCKFILES.has(base)
     ) {
       continue;
@@ -789,6 +836,20 @@ export async function buildProject({
         const sub = webPath.slice(prefixTarget.length);
         if (sub) {
           prodImports[`${prefixSpec}${sub}`] = hashed;
+          // Also emit extensionless subpath keys (e.g. `@workspace/lib/utils` & `@workspace/lib/sub`)
+          // so extensionless imports work identically in production builds as in dev & Node.
+          if (sub.endsWith('.js') || sub.endsWith('.mjs')) {
+            const stem = sub.endsWith('.mjs') ? sub.slice(0, -4) : sub.slice(0, -3);
+            if (stem && !Object.prototype.hasOwnProperty.call(prodImports, `${prefixSpec}${stem}`)) {
+              prodImports[`${prefixSpec}${stem}`] = hashed;
+            }
+            if (stem.endsWith('/index')) {
+              const dirSub = stem.slice(0, -'/index'.length);
+              if (dirSub && !Object.prototype.hasOwnProperty.call(prodImports, `${prefixSpec}${dirSub}`)) {
+                prodImports[`${prefixSpec}${dirSub}`] = hashed;
+              }
+            }
+          }
         }
       }
       if (rec.origWebPath && rec.origWebPath !== webPath && rec.origWebPath.startsWith(prefixTarget)) {
@@ -811,6 +872,24 @@ export async function buildProject({
     }
   }
   for (const [spec, target] of Object.entries(npmInfo.imports)) {
+    if (typeof target !== 'string' || target.endsWith('/')) continue;
+    const norm = normalizeOutputWebPath(path.posix.normalize(target));
+    if (assets.has(norm)) {
+      prodImports[spec] = webPathToHashed.get(norm) || norm;
+    }
+  }
+  // Emit workspace library imports referenced by this app (`libs/*`) with Merkle-hashed output paths
+  for (const [spec, target] of Object.entries(workspaceLibImports)) {
+    if (typeof target !== 'string') continue;
+    if (target.endsWith('/')) {
+      const hasAnyUnderPrefix = [...assets.keys()].some((w) => w.startsWith(target));
+      if (hasAnyUnderPrefix) {
+        prodImports[spec] = target;
+        emitPrefixHashedEntries(spec, target);
+      }
+    }
+  }
+  for (const [spec, target] of Object.entries(workspaceLibImports)) {
     if (typeof target !== 'string' || target.endsWith('/')) continue;
     const norm = normalizeOutputWebPath(path.posix.normalize(target));
     if (assets.has(norm)) {

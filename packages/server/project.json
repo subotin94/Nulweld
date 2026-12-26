@@ -1,0 +1,14 @@
+{
+  "name": "server",
+  "projectType": "library",
+  "runtime": "node",
+  "sourceRoot": "packages/server",
+  "entry": "packages/server/index.js",
+  "importPath": "@nulweld/server",
+  "tags": ["type:lib", "runtime:node", "scope:framework"],
+  "targets": {
+    "test": { "executor": "nulweld:test", "options": { "testDir": "tests/server" } },
+    "lint": { "executor": "nulweld:lint" },
+    "audit": { "executor": "nulweld:audit" }
+  }
+}

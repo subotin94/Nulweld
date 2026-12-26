@@ -6,9 +6,9 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createAppModule, createFullstackApp, resolveJwtSecret } from '../../demo-fullstack/server/app.module.ts';
-import { UserEntity, OrderEntity } from '../../demo-fullstack/server/entities.ts';
-import { DEMO_CREDENTIALS, seedDemoDatabase } from '../../demo-fullstack/server/seed.ts';
+import { createAppModule, createFullstackApp, resolveJwtSecret } from '../../apps/erp-api/app.module.ts';
+import { UserEntity, OrderEntity } from '../../apps/erp-api/entities.ts';
+import { DEMO_CREDENTIALS, seedDemoDatabase } from '../../apps/erp-api/seed.ts';
 import { eq } from '../../packages/orm/index.js';
 import { JwtService, PasswordService, computeWebSocketAccept, encodeWsFrame, WS_OPCODES } from '../../packages/server/index.js';
 import { compileTsx } from '../../packages/cli/tsx-compiler.mjs';
@@ -792,8 +792,8 @@ test('demo-fullstack: DevTools portal & manifest, Admin Panel RBAC/no passwordHa
     assert.equal(devCorsRes.headers.get('access-control-allow-origin'), 'http://127.0.0.1:3000');
     assert.equal(devCorsRes.headers.get('access-control-allow-credentials'), null);
 
-    // 4e. Memory-mode imports & tests MUST NOT create stray demo-fullstack/data directory on disk
-    assert.equal(fs.existsSync(path.join(REPO_ROOT, 'demo-fullstack', 'data')), false);
+    // 4e. Memory-mode imports & tests MUST NOT create stray apps/erp-api/data directory on disk
+    assert.equal(fs.existsSync(path.join(REPO_ROOT, 'apps', 'erp-api', 'data')), false);
 
     // 5. Health endpoints (/health/live and /health/ready)
     const liveRes = await app.fetch('/health/live');
@@ -807,8 +807,8 @@ test('demo-fullstack: DevTools portal & manifest, Admin Panel RBAC/no passwordHa
     assert.equal(readyBody.status, 'ok');
     assert.equal(readyBody.checks.database.status, 'up');
 
-    // 6. Verify demo-fullstack/web/app.tsx, api.ts, and styles.scss compile cleanly
-    const webDir = path.join(REPO_ROOT, 'demo-fullstack', 'web');
+    // 6. Verify apps/erp-web/app.tsx, api.ts, and styles.scss compile cleanly
+    const webDir = path.join(REPO_ROOT, 'apps', 'erp-web');
     const appTsxSource = fs.readFileSync(path.join(webDir, 'app.tsx'), 'utf8');
     const apiTsSource = fs.readFileSync(path.join(webDir, 'api.ts'), 'utf8');
     const stylesScssPath = path.join(webDir, 'styles.scss');
@@ -823,11 +823,11 @@ test('demo-fullstack: DevTools portal & manifest, Admin Panel RBAC/no passwordHa
     assert.ok(appTsxSource.includes('private realtimeHandle: RealtimeConnectionHandle | null = null;'), 'app.tsx must store realtime handle on FullstackApp instance');
     assert.ok(appTsxSource.includes('private active: boolean = true;'), 'app.tsx must store async unmount cancellation flag on FullstackApp instance');
 
-    const compiledAppJs = compileTsx(appTsxSource, 'demo-fullstack/web/app.tsx');
+    const compiledAppJs = compileTsx(appTsxSource, 'apps/erp-web/app.tsx');
     assert.ok(compiledAppJs.includes('import { h, Fragment } from "@nulweld/web"') || compiledAppJs.includes('h('));
     assert.ok(compiledAppJs.includes('Nulweld Full-Stack'));
 
-    const compiledApiJs = compileTsx(apiTsSource, 'demo-fullstack/web/api.ts');
+    const compiledApiJs = compileTsx(apiTsSource, 'apps/erp-web/api.ts');
     assert.ok(compiledApiJs.includes('createTypedClient'));
     assert.ok(compiledApiJs.includes('CreateOrderFormSchema'));
 
@@ -851,7 +851,7 @@ test('demo-fullstack: production startup guards (JWT_SECRET, disabled demo seed/
 
   try {
     // 1. Dynamic import of app.module.ts under NODE_ENV=production without JWT_SECRET in env must NOT throw at import time
-    const freshMod = await import(`../../demo-fullstack/server/app.module.ts?prodImport=${Date.now()}`);
+    const freshMod = await import(`../../apps/erp-api/app.module.ts?prodImport=${Date.now()}`);
     assert.equal(typeof freshMod.createFullstackApp, 'function');
     assert.equal(freshMod.AppModule, null);
 

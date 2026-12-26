@@ -1,0 +1,14 @@
+{
+  "name": "erp-shared",
+  "projectType": "library",
+  "runtime": "isomorphic",
+  "sourceRoot": "libs/erp-shared",
+  "entry": "libs/erp-shared/index.ts",
+  "importPath": "@workspace/erp-shared",
+  "tags": ["type:lib", "runtime:isomorphic", "scope:erp"],
+  "targets": {
+    "test": { "executor": "nulweld:test" },
+    "lint": { "executor": "nulweld:lint" },
+    "audit": { "executor": "nulweld:audit" }
+  }
+}

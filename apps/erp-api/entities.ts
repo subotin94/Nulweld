@@ -9,47 +9,32 @@ import {
   PrimaryGeneratedColumn,
   UpdateDateColumn,
   VersionColumn,
-} from '../../packages/orm/index.js';
+} from '@nulweld/orm';
+import {
+  ADMIN_PERMISSIONS,
+  CUSTOMER_TIERS,
+  ORDER_CURRENCIES,
+  ORDER_STATUSES,
+  USER_ROLES,
+  VIEWER_PERMISSIONS,
+  type CustomerTier,
+  type OrderCurrency,
+  type OrderStatus,
+  type UserRole,
+} from '@workspace/erp-shared';
 
-export const USER_ROLES = ['ADMIN', 'VIEWER'] as const;
-export type UserRole = (typeof USER_ROLES)[number];
-
-export const CUSTOMER_TIERS = ['standard', 'priority', 'enterprise'] as const;
-export type CustomerTier = (typeof CUSTOMER_TIERS)[number];
-
-export const ORDER_STATUSES = ['draft', 'confirmed', 'shipped', 'cancelled'] as const;
-export type OrderStatus = (typeof ORDER_STATUSES)[number];
-
-export const ORDER_CURRENCIES = ['EUR', 'USD'] as const;
-export type OrderCurrency = (typeof ORDER_CURRENCIES)[number];
-
-export const ADMIN_PERMISSIONS: readonly string[] = Object.freeze([
-  'orders.read',
-  'orders.write',
-  'orders.delete',
-  'orders.confirm',
-  'customers.read',
-  'customers.write',
-  'admin.access',
-  'admin.orders.read',
-  'admin.orders.write',
-  'admin.orders.delete',
-  'admin.customers.read',
-  'admin.customers.write',
-  'admin.customers.delete',
-  'admin.users.read',
-  'admin.users.write',
-  'admin.users.delete',
-]);
-
-export const VIEWER_PERMISSIONS: readonly string[] = Object.freeze([
-  'orders.read',
-  'customers.read',
-  'admin.access',
-  'admin.orders.read',
-  'admin.customers.read',
-  'admin.users.read',
-]);
+export {
+  ADMIN_PERMISSIONS,
+  CUSTOMER_TIERS,
+  ORDER_CURRENCIES,
+  ORDER_STATUSES,
+  USER_ROLES,
+  VIEWER_PERMISSIONS,
+  type CustomerTier,
+  type OrderCurrency,
+  type OrderStatus,
+  type UserRole,
+};
 
 @Entity({ name: 'User', table: 'users' })
 @Index('idx_users_role', ['role'])

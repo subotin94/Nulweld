@@ -36,6 +36,7 @@ import {
   findWorkspaceRoot,
 } from './utils.mjs';
 import { transformDevHtml } from './html.mjs';
+import { isBrowserAccessibleLibFile, loadWorkspace, sameDiskPath } from './workspace.mjs';
 import { compileTsx, compileTs } from '../tsx-compiler.mjs';
 import { compileScss } from '../scss-compiler.mjs';
 import { resolveNpmRequest } from '../npm-resolver.mjs';
@@ -273,21 +274,31 @@ export async function startBackendServer({
   spawnChild();
 
   if (watch) {
-    const watchDir = path.dirname(entryPath);
+    const backendWatchDirs = [path.dirname(entryPath)];
+    let libsWatchDir = path.join(rootDir, 'libs');
     try {
-      const watcher = fs.watch(watchDir, { recursive: true }, (_eventType, filename) => {
-        if (closed) return;
-        const name = filename ? String(filename) : '';
-        if (shouldIgnoreWatchPath(name, SERVER_WATCH_EXTENSIONS)) return;
-        if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {
-          restart(name).catch(() => {});
-        }, 120);
-      });
-      watcher.on('error', () => {});
-      watchers.push(watcher);
-    } catch {
-      // Ignore platforms where recursive watch isn't supported
+      const ws = loadWorkspace(path.dirname(entryPath), { rootDir });
+      if (ws?.libsDir) libsWatchDir = ws.libsDir;
+    } catch {}
+    if (fs.existsSync(libsWatchDir) && !sameDiskPath(libsWatchDir, backendWatchDirs[0])) {
+      backendWatchDirs.push(libsWatchDir);
+    }
+    for (const watchDir of backendWatchDirs) {
+      try {
+        const watcher = fs.watch(watchDir, { recursive: true }, (_eventType, filename) => {
+          if (closed) return;
+          const name = filename ? String(filename) : '';
+          if (shouldIgnoreWatchPath(name, SERVER_WATCH_EXTENSIONS)) return;
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => {
+            restart(name).catch(() => {});
+          }, 120);
+        });
+        watcher.on('error', () => {});
+        watchers.push(watcher);
+      } catch {
+        // Ignore platforms where recursive watch isn't supported
+      }
     }
   }
 
@@ -683,14 +694,53 @@ export async function startDevServer({
   }
 
   const rootDir = workspaceRoot ? path.resolve(workspaceRoot) : findWorkspaceRoot(appDir);
+  let workspace = null;
+  let workspaceLoadFailed = false;
+  try {
+    workspace = loadWorkspace(appDir, { rootDir });
+  } catch {
+    workspace = null;
+    workspaceLoadFailed = true;
+  }
   const packagesDir = fs.existsSync(path.join(appDir, 'packages'))
     ? path.join(appDir, 'packages')
     : fs.existsSync(path.join(rootDir, 'packages'))
       ? path.join(rootDir, 'packages')
       : CLI_PACKAGES_DIR;
+  const libsDir = workspace?.libsDir || path.join(rootDir, 'libs');
 
   const appVendorDir = path.join(appDir, 'vendor');
   const rootVendorDir = path.join(rootDir, 'vendor');
+
+  function getWorkspaceState() {
+    if (!workspace?.isWorkspace && !workspaceLoadFailed) {
+      return { workspace, failed: false };
+    }
+    try {
+      const fresh = loadWorkspace(appDir, { rootDir });
+      workspace = fresh;
+      workspaceLoadFailed = false;
+      return { workspace: fresh, failed: false };
+    } catch {
+      workspaceLoadFailed = true;
+      return { workspace: null, failed: true };
+    }
+  }
+
+  function isLibsRequestAllowed(candidatePath, wsState = getWorkspaceState()) {
+    if (wsState.failed) return false;
+    if (wsState.workspace?.isWorkspace && !isBrowserAccessibleLibFile(wsState.workspace, candidatePath)) {
+      return false;
+    }
+    return true;
+  }
+
+  function getEffectiveResolveImports() {
+    const { config } = readNulweldConfig(appDir, rootDir);
+    const { workspace: activeWs } = getWorkspaceState();
+    const libImports = activeWs?.browserLibImports || {};
+    return { ...libImports, ...(config?.imports || {}) };
+  }
 
   // Optional full-stack backend runner (`--api <serverEntry>`)
   let apiServer = null;
@@ -753,8 +803,11 @@ export async function startDevServer({
   let debounceTimer = null;
   let ssrRestartChain = Promise.resolve();
   const watchTargets = [appDir];
-  if (fs.existsSync(packagesDir) && path.resolve(packagesDir) !== path.resolve(appDir)) {
+  if (fs.existsSync(packagesDir) && !sameDiskPath(packagesDir, appDir)) {
     watchTargets.push(packagesDir);
+  }
+  if (libsDir && fs.existsSync(libsDir) && !sameDiskPath(libsDir, appDir)) {
+    watchTargets.push(libsDir);
   }
 
   for (const target of watchTargets) {
@@ -817,7 +870,7 @@ export async function startDevServer({
    * Returns `{ status: 'ok', path }` if safe & regular file, `{ status: 'forbidden' }` if symlink
    * or traversal escapes `mountRoot`, or `{ status: 'missing' }` if absent.
    */
-  function validateFallbackCandidate(mountRoot, candidatePath) {
+  function validateFallbackCandidate(mountRoot, candidatePath, { isLibsMount = false, wsState = null } = {}) {
     const safe = validateSafeDiskPath(mountRoot, candidatePath);
     if (safe === null) {
       return { status: 'forbidden', path: null };
@@ -830,6 +883,9 @@ export async function startDevServer({
         return { status: 'missing', path: null };
       }
       if (stat.isFile()) {
+        if (isLibsMount && !isLibsRequestAllowed(safe, wsState || getWorkspaceState())) {
+          return { status: 'forbidden', path: null };
+        }
         return { status: 'ok', path: safe };
       }
     }
@@ -871,8 +927,7 @@ export async function startDevServer({
 
     if (ext === '.html' || ext === '.htm') {
       const rawHtml = fs.readFileSync(realFile, 'utf8');
-      const { config } = readNulweldConfig(appDir, rootDir);
-      const html = transformDevHtml(rawHtml, config?.imports || {}, npmInfo.imports);
+      const html = transformDevHtml(rawHtml, getEffectiveResolveImports(), npmInfo.imports);
       const buf = Buffer.from(html, 'utf8');
       res.writeHead(200, { ...headers, 'Content-Length': buf.length });
       res.end(req.method === 'HEAD' ? undefined : buf);
@@ -970,21 +1025,23 @@ export async function startDevServer({
       proxyBaseUrl &&
       !pathname.startsWith('/__npm/') &&
       !pathname.startsWith('/packages/') &&
+      !pathname.startsWith('/libs/') &&
       !pathname.startsWith('/vendor/') &&
       path.extname(pathname) === '' &&
       wantsHtmlEarly
     ) {
       proxySsrHtmlRequest(req, res, proxyBaseUrl, () => {
-        const { config } = readNulweldConfig(appDir, rootDir);
-        return { resolveImports: config?.imports || {}, npmImports: npmInfo.imports };
+        return { resolveImports: getEffectiveResolveImports(), npmImports: npmInfo.imports };
       });
       return;
     }
 
-    // 5. Resolve mounted root: /__npm/*, /packages/*, /vendor/*, or appDir
+    // 5. Resolve mounted root: /__npm/*, /packages/*, /libs/*, /vendor/*, or appDir
     let resolved = null;
     let isSpecialMount = false;
+    let isLibsMount = false;
     let activeMountRoot = appDir;
+    let libsWsState = null;
 
     if (pathname.startsWith('/__npm/')) {
       isSpecialMount = true;
@@ -1001,6 +1058,23 @@ export async function startDevServer({
       const subPath = pathname.slice('/packages'.length);
       resolved = resolveSafePath(packagesDir, subPath);
       if (resolved === null) {
+        res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('403 Forbidden');
+        return;
+      }
+    } else if (pathname.startsWith('/libs/')) {
+      isSpecialMount = true;
+      isLibsMount = true;
+      activeMountRoot = libsDir;
+      const subPath = pathname.slice('/libs'.length);
+      resolved = resolveSafePath(libsDir, subPath);
+      if (resolved === null) {
+        res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('403 Forbidden');
+        return;
+      }
+      libsWsState = getWorkspaceState();
+      if (!isLibsRequestAllowed(resolved, libsWsState)) {
         res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('403 Forbidden');
         return;
@@ -1033,6 +1107,7 @@ export async function startDevServer({
     }
 
     // 5. Serve exact file, directory index.html, .tsx/.ts/.scss fallbacks, or SPA fallback
+    const fallbackOpts = { isLibsMount, wsState: libsWsState };
     try {
       if (resolved && fs.existsSync(resolved)) {
         const stat = fs.statSync(resolved);
@@ -1041,7 +1116,7 @@ export async function startDevServer({
           return;
         }
         if (stat.isDirectory()) {
-          const check = validateFallbackCandidate(activeMountRoot, path.join(resolved, 'index.html'));
+          const check = validateFallbackCandidate(activeMountRoot, path.join(resolved, 'index.html'), fallbackOpts);
           if (check.status === 'forbidden') {
             res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
             res.end('403 Forbidden');
@@ -1057,7 +1132,7 @@ export async function startDevServer({
       if (resolved && resolved.endsWith('.js')) {
         const stem = resolved.slice(0, -3);
         for (const ext of ['.tsx', '.ts']) {
-          const check = validateFallbackCandidate(activeMountRoot, stem + ext);
+          const check = validateFallbackCandidate(activeMountRoot, stem + ext, fallbackOpts);
           if (check.status === 'forbidden') {
             res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
             res.end('403 Forbidden');
@@ -1073,7 +1148,7 @@ export async function startDevServer({
       if (resolved && resolved.endsWith('.css')) {
         const scssCandidate = resolved.slice(0, -4) + '.scss';
         if (!isScssPartialPath(scssCandidate)) {
-          const check = validateFallbackCandidate(activeMountRoot, scssCandidate);
+          const check = validateFallbackCandidate(activeMountRoot, scssCandidate, fallbackOpts);
           if (check.status === 'forbidden') {
             res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
             res.end('403 Forbidden');
@@ -1090,7 +1165,7 @@ export async function startDevServer({
       const wantsHtml = acceptHeader.includes('text/html') && req.headers['sec-fetch-dest'] !== 'script';
       if (resolved && path.extname(pathname) === '' && !wantsHtml) {
         for (const ext of ['.tsx', '.ts', '.js', '.mjs']) {
-          const check = validateFallbackCandidate(activeMountRoot, resolved + ext);
+          const check = validateFallbackCandidate(activeMountRoot, resolved + ext, fallbackOpts);
           if (check.status === 'forbidden') {
             res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
             res.end('403 Forbidden');
@@ -1163,6 +1238,7 @@ export async function startDevServer({
     console.log(`  Local:     ${url}`);
     console.log(`  App dir:   ${appDir}`);
     console.log(`  Packages:  ${packagesDir}`);
+    if (libsDir && fs.existsSync(libsDir)) console.log(`  Libs:      ${libsDir} (/libs/*)`);
     console.log(`  Compilers: .tsx / .ts -> ESM, .scss -> CSS (zero-dep)`);
     if (npmCount > 0) console.log(`  npm ESM:   ${npmCount} consumer package${npmCount === 1 ? '' : 's'} mapped via /__npm/*`);
     if (apiServer) console.log(`  Backend:   ${apiServer.entry} (${apiServer.url})${ssr ? ' [SSR active]' : ''}`);

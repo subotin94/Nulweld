@@ -528,7 +528,10 @@ export function extractAssetStringTokens(source) {
   for (const tok of tokens) {
     if (
       tok.type === 'string' &&
-      (tok.value.startsWith('/packages/') || tok.value.startsWith('/vendor/') || tok.value.startsWith('/__npm/')) &&
+      (tok.value.startsWith('/packages/') ||
+        tok.value.startsWith('/libs/') ||
+        tok.value.startsWith('/vendor/') ||
+        tok.value.startsWith('/__npm/')) &&
       /\.(css|scss|js|mjs|ts|tsx|svg|png|jpg|jpeg|webp|woff2|woff|json)$/i.test(tok.value)
     ) {
       matches.push(tok);

@@ -1,9 +1,10 @@
 # Build & verification outputs
 dist/
+.nulweld/
 .verify-dist/
 .verify-vendor/
 coverage/
-demo-fullstack/data/
+apps/erp-api/data/
 
 # OS & editor files
 .DS_Store

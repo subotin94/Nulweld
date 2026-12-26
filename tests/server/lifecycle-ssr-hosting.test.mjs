@@ -25,7 +25,7 @@ import {
   route,
 } from '../../packages/server/index.js';
 import { createApp, h, ssrSignal } from '../../packages/core/index.js';
-import { createFullstackApp } from '../../demo-fullstack/server/app.module.ts';
+import { createFullstackApp } from '../../apps/erp-api/app.module.ts';
 
 const tempDirs = [];
 function makeTempDir(prefix) {

@@ -53,7 +53,8 @@ describe('TypeScript Declaration (.d.ts) Integrity & Export Parity', () => {
     const tsconfig = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'tsconfig.json'), 'utf8'));
     for (const [spec, targets] of Object.entries(tsconfig.compilerOptions.paths || {})) {
       for (const rel of targets) {
-        const abs = path.resolve(REPO_ROOT, rel);
+        const checkRel = rel.endsWith('/*') ? rel.slice(0, -2) : rel;
+        const abs = path.resolve(REPO_ROOT, checkRel);
         assert.ok(fs.existsSync(abs), `tsconfig.json path "${spec}" -> "${rel}" does not exist`);
       }
     }

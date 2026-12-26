@@ -20,6 +20,12 @@ import { findWorkspaceRoot, isPathInside, toPosix } from './utils.mjs';
 import { extractImportSpecifiers, extractRequireSpecifiers, tokenizeJS } from './lexer.mjs';
 import { parseHtmlTagAttrs } from './html.mjs';
 import { transformJsx } from '../tsx-compiler.mjs';
+import { loadWorkspace, resolveWorkspaceLibSpecifier, sameDiskPath } from './workspace.mjs';
+import {
+  checkWorkspaceBoundaries,
+  isNodeAllowedByWorkspace,
+  isTokenEnforcedByWorkspace,
+} from './boundaries.mjs';
 
 function isClientSubdir(relPath) {
   return /^packages\/[^/]+\/client\//.test(relPath);
@@ -106,7 +112,14 @@ function matchesWorkspacePackage(spec, workspacePkgs) {
   return false;
 }
 
-function isAllowedImportSpecifier(spec, importsMap, isNodeModuleFile, workspacePkgs = null, isTypeOnly = false) {
+function isAllowedImportSpecifier(
+  spec,
+  importsMap,
+  isNodeModuleFile,
+  workspacePkgs = null,
+  isTypeOnly = false,
+  workspace = null
+) {
   if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('/')) {
     return true;
   }
@@ -122,6 +135,16 @@ function isAllowedImportSpecifier(spec, importsMap, isNodeModuleFile, workspaceP
   for (const key of Object.keys(importsMap)) {
     if (key.endsWith('/') && spec.startsWith(key)) {
       return true;
+    }
+  }
+  if (workspace?.isWorkspace) {
+    const libHit = resolveWorkspaceLibSpecifier(workspace, spec);
+    if (libHit) {
+      if (isTypeOnly || isNodeModuleFile) return true;
+      if (libHit.project.runtime === 'browser' || libHit.project.runtime === 'isomorphic') {
+        return true;
+      }
+      return false;
     }
   }
   if ((isNodeModuleFile || isTypeOnly) && matchesWorkspacePackage(spec, workspacePkgs)) {
@@ -256,7 +279,7 @@ function stripCssVarCalls(css) {
   return out;
 }
 
-function auditStylesheetFile(source, relPath, violations) {
+function auditStylesheetFile(source, relPath, violations, enforceTokensOverride = null) {
   const posix = toPosix(relPath);
   // Strip block comments and SCSS line comments without breaking `https://` or `url(//...)`
   const cleaned = source
@@ -288,7 +311,10 @@ function auditStylesheetFile(source, relPath, violations) {
     }
   }
 
-  const enforceTokens = TOKEN_ENFORCED_STYLE_PREFIXES.some((p) => posix.startsWith(p));
+  const enforceTokens =
+    enforceTokensOverride !== null
+      ? Boolean(enforceTokensOverride)
+      : TOKEN_ENFORCED_STYLE_PREFIXES.some((p) => posix.startsWith(p));
   if (enforceTokens) {
     const withoutVars = stripCssVarCalls(cleaned);
     const rawColorRe = /#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(|\bhsla?\s*\(/i;
@@ -393,7 +419,7 @@ function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
   }
 }
 
-function auditHtmlFile(html, relPath, importsMap, workspacePkgs, violations) {
+function auditHtmlFile(html, relPath, importsMap, workspacePkgs, violations, workspace = null) {
   const stripped = html.replace(/<!--[\s\S]*?-->/g, '');
 
   // 1. Audit all <script> tags: external src, importmap URLs, module & classic dynamic imports
@@ -455,7 +481,7 @@ function auditHtmlFile(html, relPath, importsMap, workspacePkgs, violations) {
     if (isModuleScript || isClassicJsScript) {
       const specs = extractImportSpecifiers(inlineBody);
       for (const s of specs) {
-        if (!isAllowedImportSpecifier(s.specifier, importsMap, false, workspacePkgs, false)) {
+        if (!isAllowedImportSpecifier(s.specifier, importsMap, false, workspacePkgs, false, workspace)) {
           violations.push({
             type: 'unmapped_import',
             file: relPath,
@@ -485,14 +511,29 @@ function auditHtmlFile(html, relPath, importsMap, workspacePkgs, violations) {
   }
 }
 
-export function auditProject({ dir = '.', silent = false } = {}) {
+export function auditProject({ dir = '.', silent = false, workspace = null, graph = null, projectName = null } = {}) {
   const targetDir = path.resolve(process.cwd(), dir);
   const detectedRoot = findWorkspaceRoot(targetDir);
   const workspaceRoot = isPathInside(detectedRoot, targetDir) ? detectedRoot : targetDir;
 
+  const violations = [];
+  let resolvedWorkspace = workspace;
+  if (!resolvedWorkspace) {
+    try {
+      resolvedWorkspace = loadWorkspace(targetDir, { rootDir: workspaceRoot });
+    } catch (err) {
+      resolvedWorkspace = null;
+      violations.push({
+        type: 'invalid_manifest',
+        file: 'nulweld.json',
+        message: `Failed to load workspace manifests (refusing to skip boundary audit): ${err?.message || err}`,
+      });
+    }
+  }
+
   let importsMap = {};
   const configCandidates = [path.join(workspaceRoot, 'nulweld.json')];
-  if (path.resolve(targetDir) !== path.resolve(workspaceRoot)) {
+  if (!sameDiskPath(targetDir, workspaceRoot)) {
     configCandidates.push(path.join(targetDir, 'nulweld.json'));
   }
   for (const cfgPath of configCandidates) {
@@ -503,13 +544,13 @@ export function auditProject({ dir = '.', silent = false } = {}) {
           importsMap = { ...importsMap, ...cfg.imports };
         }
       } catch {
-        // ignore invalid nulweld.json
+        // Malformed nulweld.json already reported above via loadWorkspace
       }
     }
   }
 
   const workspacePkgs = discoverWorkspaceNulweldPackages(workspaceRoot);
-  const violations = [];
+  const distRel = toPosix(resolvedWorkspace?.layout?.distDir || 'dist').replace(/^\/+|\/+$/g, '');
   let filesScanned = 0;
   let manifestsChecked = 0;
   // Active-ancestor recursion stack (NOT a global visited set) so symlink cycles terminate
@@ -524,9 +565,10 @@ export function auditProject({ dir = '.', silent = false } = {}) {
   function scanDir(currentDir) {
     const entries = fs.readdirSync(currentDir, { withFileTypes: true });
     for (const entry of entries) {
-      if (entry.name === '.git') continue;
+      if (entry.name === '.git' || entry.name === '.nulweld') continue;
       const fullPath = path.join(currentDir, entry.name);
       const relPath = toPosix(path.relative(workspaceRoot, fullPath));
+      if (relPath === distRel && entry.isDirectory()) continue;
 
       let isDir = entry.isDirectory();
       let isFile = entry.isFile();
@@ -621,7 +663,8 @@ export function auditProject({ dir = '.', silent = false } = {}) {
         ext === '.jsx'
       ) {
         const rawSource = fs.readFileSync(fullPath, 'utf8');
-        const isNodeFile = isNodeAllowedFile(relPath, ext);
+        const wsNodeDecision = isNodeAllowedByWorkspace(resolvedWorkspace, fullPath, relPath, ext);
+        const isNodeFile = wsNodeDecision !== null ? wsNodeDecision : isNodeAllowedFile(relPath, ext);
         let scanSource = rawSource;
         if (ext === '.tsx' || ext === '.jsx') {
           try {
@@ -653,7 +696,7 @@ export function auditProject({ dir = '.', silent = false } = {}) {
             });
             continue;
           }
-          if (!isAllowedImportSpecifier(s.specifier, importsMap, isNodeFile, workspacePkgs, Boolean(s.typeOnly))) {
+          if (!isAllowedImportSpecifier(s.specifier, importsMap, isNodeFile, workspacePkgs, Boolean(s.typeOnly), resolvedWorkspace)) {
             violations.push({
               type: 'unmapped_import',
               file: relPath,
@@ -666,15 +709,37 @@ export function auditProject({ dir = '.', silent = false } = {}) {
         auditJsSecurityTokens(scanSource, relPath, isNodeFile, violations);
       } else if (ext === '.css' || ext === '.scss') {
         const css = fs.readFileSync(fullPath, 'utf8');
-        auditStylesheetFile(css, relPath, violations);
+        const wsTokenDecision = isTokenEnforcedByWorkspace(resolvedWorkspace, fullPath, relPath);
+        auditStylesheetFile(css, relPath, violations, wsTokenDecision);
       } else if (ext === '.html' || ext === '.htm') {
         const html = fs.readFileSync(fullPath, 'utf8');
-        auditHtmlFile(html, relPath, importsMap, workspacePkgs, violations);
+        auditHtmlFile(html, relPath, importsMap, workspacePkgs, violations, resolvedWorkspace);
       }
     }
   }
 
   scanDir(targetDir);
+
+  // Enforce workspace module boundaries when auditing a workspace (or a single project inside one)
+  if (resolvedWorkspace?.isWorkspace && resolvedWorkspace.boundaries?.enforce) {
+    let scopedProjects = null;
+    if (projectName) {
+      scopedProjects = [projectName];
+    } else if (!sameDiskPath(targetDir, workspaceRoot)) {
+      scopedProjects = resolvedWorkspace.projectList
+        .filter((p) => isPathInside(targetDir, p.rootDir) || isPathInside(p.rootDir, targetDir))
+        .map((p) => p.name);
+    }
+    if (scopedProjects === null || scopedProjects.length > 0) {
+      const boundaryRes = checkWorkspaceBoundaries(resolvedWorkspace, {
+        graph,
+        projects: scopedProjects,
+      });
+      if (!boundaryRes.ok) {
+        violations.push(...boundaryRes.violations);
+      }
+    }
+  }
 
   const ok = violations.length === 0;
   if (!silent) {

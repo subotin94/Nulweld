@@ -1,0 +1,14 @@
+{
+  "name": "devtools",
+  "projectType": "library",
+  "runtime": "node",
+  "sourceRoot": "packages/devtools",
+  "entry": "packages/devtools/index.js",
+  "importPath": "@nulweld/devtools",
+  "tags": ["type:lib", "runtime:node", "scope:framework"],
+  "targets": {
+    "test": { "executor": "nulweld:test", "options": { "testDir": "tests/devtools" } },
+    "lint": { "executor": "nulweld:lint" },
+    "audit": { "executor": "nulweld:audit" }
+  }
+}

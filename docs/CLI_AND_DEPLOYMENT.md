@@ -182,21 +182,19 @@ export const AppModule = defineModule({
 });
 ```
 
-> Tip: Run `npx nulweld init` interactively (or pass `--template fullstack --render ssr|spa|api-only`) to scaffold any hosting mode automatically.
+> Tip: Run `npx nulweld init` interactively (or pass `--preset fullstack --render ssr|spa|api-only`) to scaffold a complete workspace in any hosting mode automatically.
 
 ### Step 2 — Build & Run
 
 ```bash
-# 1. Compile hashed frontend assets into dist/client/ and AOT-compiled server JS (including .tsx SSR views) into dist/server/
-node packages/cli/nulweld.mjs build demo-fullstack/web \
-  --api demo-fullstack/server/main.ts \
-  --out dist
+# 1. Compile hashed frontend assets into dist/apps/erp-api/client/ and AOT-compiled server JS (including .tsx SSR views & workspace libs) into dist/apps/erp-api/server/
+node packages/cli/nulweld.mjs build erp-api
 
 # 2. Run pending database migrations before starting app containers
 NODE_ENV=production node packages/cli/nulweld.mjs db:migrate --config nulweld.orm.config.ts
 
 # 3. Start the production single-port server (plain Node 24 — zero transpilers, zero node_modules!)
-NODE_ENV=production PORT=8080 HOST=0.0.0.0 node dist/server/main.js
+NODE_ENV=production PORT=8080 HOST=0.0.0.0 node dist/apps/erp-api/server/main.js
 ```
 
 ### Minimal Production `Dockerfile`

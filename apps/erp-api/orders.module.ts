@@ -1,28 +1,4 @@
-import { DataSource, eq, getRepositoryToken, type Repository } from '../../packages/orm/index.js';
-import {
-  ArrayMinSize,
-  Default,
-  IsArray,
-  IsBoolean,
-  IsEnum,
-  IsInt,
-  IsNullable,
-  IsNumber,
-  IsOptional,
-  IsString,
-  IsUUID,
-  Max,
-  MaxLength,
-  Min,
-  MinLength,
-  ToBoolean,
-  ToNumber,
-  Transform,
-  Trim,
-  Type,
-  ValidateNested,
-  classToSchema,
-} from '../../packages/schema/index.js';
+import { DataSource, eq, getRepositoryToken, type Repository } from '@nulweld/orm';
 import {
   AuthGuard,
   BadRequestException,
@@ -47,18 +23,28 @@ import {
   RequirePermissions,
   UseGuards,
   type ExecutionContext,
-} from '../../packages/server/index.js';
+} from '@nulweld/server';
+import {
+  ConfirmOrderDto,
+  ConfirmOrderSchema,
+  CreateOrderDto,
+  CreateOrderSchema,
+  ListOrdersQueryDto,
+  ListOrdersQuerySchema,
+  OrderIdParamDto,
+  OrderIdParamSchema,
+  OrderItemInputDto,
+  OrderItemInputSchema,
+  UpdateOrderDto,
+  UpdateOrderSchema,
+} from '@workspace/erp-shared';
 import {
   CustomerEntity,
-  ORDER_CURRENCIES,
-  ORDER_STATUSES,
   OrderEntity,
   OrderItemEntity,
   type Customer,
   type Order,
-  type OrderCurrency,
   type OrderItem,
-  type OrderStatus,
 } from './entities.ts';
 import {
   ORDER_CHANGED_EVENT,
@@ -69,125 +55,20 @@ import {
   type OrderRealtimeEvent,
 } from './orders.gateway.ts';
 
-export class OrderItemInputDto {
-  @Trim()
-  @IsString()
-  @MinLength(1)
-  @MaxLength(64)
-  sku!: string;
-
-  @Trim()
-  @IsString()
-  @MinLength(1)
-  @MaxLength(200)
-  description!: string;
-
-  @IsOptional()
-  @Default(1)
-  @ToNumber()
-  @IsInt()
-  @Min(1)
-  quantity: number = 1;
-
-  @ToNumber()
-  @IsNumber()
-  @Min(0)
-  unitPrice!: number;
-}
-
-export class CreateOrderDto {
-  @Trim()
-  @IsString()
-  @MinLength(2)
-  @MaxLength(64)
-  orderNumber!: string;
-
-  @IsUUID()
-  customerId!: string;
-
-  @IsOptional()
-  @Default('EUR')
-  @IsEnum(ORDER_CURRENCIES)
-  currency: OrderCurrency = 'EUR';
-
-  @IsOptional()
-  @IsNullable()
-  @IsString()
-  @MaxLength(1000)
-  notes?: string | null;
-
-  @IsOptional()
-  @ToNumber()
-  @IsNumber()
-  @Min(0)
-  totalAmount?: number;
-
-  @IsOptional()
-  @IsArray()
-  @ArrayMinSize(1)
-  @ValidateNested({ each: true })
-  @Type(() => OrderItemInputDto)
-  items?: OrderItemInputDto[];
-}
-
-export class UpdateOrderDto {
-  @IsOptional()
-  @IsEnum(ORDER_CURRENCIES)
-  currency?: OrderCurrency;
-
-  @IsOptional()
-  @IsNullable()
-  @IsString()
-  @MaxLength(1000)
-  notes?: string | null;
-}
-
-export class ConfirmOrderDto {
-  @ToNumber()
-  @IsInt()
-  @Min(1)
-  version!: number;
-}
-
-export class ListOrdersQueryDto {
-  @IsOptional()
-  @Default(1)
-  @ToNumber()
-  @IsInt()
-  @Min(1)
-  @Max(100000)
-  page: number = 1;
-
-  @IsOptional()
-  @Default(20)
-  @ToNumber()
-  @IsInt()
-  @Min(1)
-  @Max(100)
-  pageSize: number = 20;
-
-  @IsOptional()
-  @IsEnum(ORDER_STATUSES)
-  status?: OrderStatus;
-
-  @IsOptional()
-  @Default(false)
-  @ToBoolean()
-  @IsBoolean()
-  withDeleted: boolean = false;
-}
-
-export class OrderIdParamDto {
-  @IsUUID()
-  id!: string;
-}
-
-export const OrderItemInputSchema = classToSchema(OrderItemInputDto);
-export const CreateOrderSchema = classToSchema(CreateOrderDto);
-export const UpdateOrderSchema = classToSchema(UpdateOrderDto);
-export const ConfirmOrderSchema = classToSchema(ConfirmOrderDto);
-export const ListOrdersQuerySchema = classToSchema(ListOrdersQueryDto);
-export const OrderIdParamSchema = classToSchema(OrderIdParamDto);
+export {
+  ConfirmOrderDto,
+  ConfirmOrderSchema,
+  CreateOrderDto,
+  CreateOrderSchema,
+  ListOrdersQueryDto,
+  ListOrdersQuerySchema,
+  OrderIdParamDto,
+  OrderIdParamSchema,
+  OrderItemInputDto,
+  OrderItemInputSchema,
+  UpdateOrderDto,
+  UpdateOrderSchema,
+};
 
 @Injectable()
 export class OrdersService {

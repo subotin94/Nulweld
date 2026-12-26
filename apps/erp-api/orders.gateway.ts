@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { DataSource } from '../../packages/orm/index.js';
+import { DataSource } from '@nulweld/orm';
 import {
   AuthGuard,
   Controller,
@@ -25,8 +25,11 @@ import {
   type OnModuleInit,
   type SseEvent,
   type WebSocketGatewayRuntime,
-} from '../../packages/server/index.js';
+} from '@nulweld/server';
+import type { OrderRealtimeEvent } from '@workspace/erp-shared';
 import { resolveActiveUserFromPayload, userHasPermission } from './auth.module.ts';
+
+export type { OrderRealtimeEvent };
 
 export const ORDER_CHANGED_EVENT = 'orders.changed';
 export const ORDERS_WS_ROOM = 'orders';
@@ -38,15 +41,6 @@ const MAX_SSE_SUBSCRIBERS = 200;
 const REALTIME_TICKET_TTL_MS = 30_000;
 const MAX_REALTIME_TICKETS = 2000;
 const ALLOWED_DEV_REALTIME_ORIGINS = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
-
-export interface OrderRealtimeEvent {
-  type: 'order.created' | 'order.confirmed' | 'order.deleted' | 'order.restored' | 'order.updated';
-  orderId: string;
-  orderNumber?: string;
-  status?: string;
-  version?: number;
-  timestamp: string;
-}
 
 function isAllowedRealtimeOrigin(originHeader: string, expectedOrigin: string): boolean {
   const trimmed = originHeader.trim();

@@ -1,4 +1,4 @@
-import { DataSource, eq, getRepositoryToken, type Repository } from '../../packages/orm/index.js';
+import { DataSource, eq, getRepositoryToken, type Repository } from '@nulweld/orm';
 import {
   IsEmail,
   IsEnum,
@@ -7,7 +7,7 @@ import {
   ToLowerCase,
   Trim,
   classToSchema,
-} from '../../packages/schema/index.js';
+} from '@nulweld/schema';
 import {
   AuthGuard,
   Body,
@@ -29,7 +29,7 @@ import {
   UseGuards,
   type CanActivate,
   type ExecutionContext,
-} from '../../packages/server/index.js';
+} from '@nulweld/server';
 import { UserEntity, type User } from './entities.ts';
 import { DEMO_CREDENTIALS } from './seed.ts';
 

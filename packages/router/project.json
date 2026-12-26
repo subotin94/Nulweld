@@ -1,0 +1,14 @@
+{
+  "name": "router",
+  "projectType": "library",
+  "runtime": "browser",
+  "sourceRoot": "packages/router",
+  "entry": "packages/router/index.js",
+  "importPath": "@nulweld/router",
+  "tags": ["type:lib", "runtime:browser", "scope:framework"],
+  "targets": {
+    "test": { "executor": "nulweld:test", "options": { "files": ["tests/plugins/router.test.mjs"] } },
+    "lint": { "executor": "nulweld:lint" },
+    "audit": { "executor": "nulweld:audit" }
+  }
+}

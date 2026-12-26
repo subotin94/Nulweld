@@ -1,0 +1,24 @@
+{
+  "name": "demo",
+  "projectType": "application",
+  "runtime": "browser",
+  "sourceRoot": "apps/demo",
+  "tags": ["type:app", "runtime:browser", "scope:demo"],
+  "targets": {
+    "dev": {
+      "executor": "nulweld:dev",
+      "options": { "port": 3000 }
+    },
+    "build": {
+      "executor": "nulweld:build",
+      "options": { "out": "dist/apps/demo" },
+      "outputs": ["dist/apps/demo"]
+    },
+    "test": {
+      "executor": "nulweld:test",
+      "options": { "files": ["tests/ui/demo-smoke.test.mjs"] }
+    },
+    "lint": { "executor": "nulweld:lint" },
+    "audit": { "executor": "nulweld:audit" }
+  }
+}

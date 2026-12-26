@@ -28,8 +28,10 @@
       "@nulweld/server/testing": ["./packages/server/testing.d.ts"],
       "@nulweld/server/metadata": ["./packages/server/metadata.d.ts"],
       "@nulweld/devtools": ["./packages/devtools/index.d.ts"],
-      "@nulweld/admin": ["./packages/admin/index.d.ts"]
+      "@nulweld/admin": ["./packages/admin/index.d.ts"],
+      "@workspace/erp-shared": ["./libs/erp-shared/index.ts"],
+      "@workspace/erp-shared/*": ["./libs/erp-shared/*"]
     }
   },
-  "include": ["demo/**/*", "demo-fullstack/**/*", "packages/**/*.d.ts"]
+  "include": ["apps/**/*", "libs/**/*", "packages/**/*.d.ts"]
 }

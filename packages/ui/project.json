@@ -1,0 +1,20 @@
+{
+  "name": "ui",
+  "projectType": "library",
+  "runtime": "browser",
+  "sourceRoot": "packages/ui",
+  "entry": "packages/ui/index.js",
+  "importPath": "@nulweld/ui",
+  "tags": ["type:lib", "runtime:browser", "scope:framework"],
+  "targets": {
+    "test": {
+      "executor": "nulweld:test",
+      "options": {
+        "testDir": "tests/ui",
+        "exclude": ["tests/ui/demo-smoke.test.mjs", "tests/ui/styles-tokens.test.mjs"]
+      }
+    },
+    "lint": { "executor": "nulweld:lint" },
+    "audit": { "executor": "nulweld:audit" }
+  }
+}

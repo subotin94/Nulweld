@@ -1,13 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DataSource, type DataSourceOptions } from '../../packages/orm/index.js';
+import { DataSource, type DataSourceOptions } from '@nulweld/orm';
 import { DEMO_ENTITIES } from './entities.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const DEFAULT_SQLITE_PATH = path.resolve(__dirname, '../data/nulweld-demo.sqlite');
+export const DEFAULT_SQLITE_PATH = path.resolve(__dirname, './data/nulweld-demo.sqlite');
 
 export interface DemoDbOptions {
   database?: string;

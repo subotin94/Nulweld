@@ -2,11 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AdminModule, defineAdminResource, type AdminAuditEntry } from '../../packages/admin/index.js';
-import { createApp } from '../../packages/core/index.js';
-import { DevToolsModule } from '../../packages/devtools/index.js';
-import { DataSource } from '../../packages/orm/index.js';
-import { s } from '../../packages/schema/index.js';
+import { AdminModule, defineAdminResource, type AdminAuditEntry } from '@nulweld/admin';
+import { createApp } from '@nulweld/web';
+import { DevToolsModule } from '@nulweld/devtools';
+import { DataSource } from '@nulweld/orm';
+import { s } from '@nulweld/schema';
 import {
   AuthModule,
   BadRequestException,
@@ -30,9 +30,9 @@ import {
   type OnModuleDestroy,
   type OnModuleInit,
   type ResolveServerApp,
-} from '../../packages/server/index.js';
-import { nulweldUI } from '../../packages/ui/index.js';
-import { FullstackApp } from '../web/app.tsx';
+} from '@nulweld/server';
+import { nulweldUI } from '@nulweld/ui';
+import { FullstackApp } from '../erp-web/app.tsx';
 import {
   AdminAuthGuard,
   DemoAuthModule,
@@ -149,7 +149,7 @@ export function createAppModule(
   const builtWebDir = fs.existsSync(path.resolve(__dirname, '../client/index.html'))
     ? path.resolve(__dirname, '../client')
     : null;
-  const devWebDir = path.resolve(__dirname, '../web');
+  const devWebDir = path.resolve(__dirname, '../erp-web');
   const resolvedRenderMode: 'spa' | 'ssr' | 'api-only' =
     opts.renderMode ??
     (envMode === 'ssr' || envMode === 'spa' || envMode === 'api-only'

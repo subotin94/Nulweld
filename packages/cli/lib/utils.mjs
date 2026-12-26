@@ -97,7 +97,7 @@ export function shouldIgnoreWatchPath(filename, allowedExts) {
   const segments = norm.split('/').filter(Boolean);
   if (segments.length === 0) return true;
   for (const seg of segments) {
-    if (seg === '.git' || seg === 'node_modules' || seg === 'dist' || seg.startsWith('.verify-')) {
+    if (seg === '.git' || seg === 'node_modules' || seg === 'dist' || seg === '.nulweld' || seg.startsWith('.verify-')) {
       return true;
     }
   }

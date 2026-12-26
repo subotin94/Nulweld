@@ -233,8 +233,8 @@ describe('@nulweld/server — First-Class Decorated Classes, DTO Validation & RB
   it('runs demo-fullstack demoSeeder cleanly via @nulweld/orm runSeeders(ds, [demoSeeder])', async () => {
     const [{ DEMO_ENTITIES, UserEntity, CustomerEntity, OrderEntity, OrderItemEntity }, { demoSeeder }] =
       await Promise.all([
-        import('../../demo-fullstack/server/entities.ts'),
-        import('../../demo-fullstack/server/seed.ts'),
+        import('../../apps/erp-api/entities.ts'),
+        import('../../apps/erp-api/seed.ts'),
       ]);
 
     const ds = new DataSource({

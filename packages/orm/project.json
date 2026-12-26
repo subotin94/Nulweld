@@ -1,0 +1,14 @@
+{
+  "name": "orm",
+  "projectType": "library",
+  "runtime": "node",
+  "sourceRoot": "packages/orm",
+  "entry": "packages/orm/index.js",
+  "importPath": "@nulweld/orm",
+  "tags": ["type:lib", "runtime:node", "scope:framework"],
+  "targets": {
+    "test": { "executor": "nulweld:test", "options": { "testDir": "tests/orm" } },
+    "lint": { "executor": "nulweld:lint" },
+    "audit": { "executor": "nulweld:audit" }
+  }
+}

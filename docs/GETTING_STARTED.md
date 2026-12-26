@@ -30,9 +30,9 @@ npm test         # Runs the entire zero-dep node --test suite
 
 ---
 
-## Walking Through `demo-fullstack/`
+## Walking Through the Full-Stack ERP Workspace (`apps/erp-web`, `apps/erp-api`, `libs/erp-shared`)
 
-The fastest way to see every piece working together is the flagship full-stack demo under `demo-fullstack/`. Start it with a single command (no install, no build step):
+The fastest way to see every piece working together is the flagship full-stack ERP workspace showcase (`apps/erp-web`, `apps/erp-api`, and `libs/erp-shared`). Start it with a single command (no install, no build step):
 
 ```bash
 npm run start:fullstack
@@ -41,13 +41,10 @@ npm run start:fullstack
 Under the hood, this runs:
 
 ```bash
-node packages/cli/nulweld.mjs dev demo-fullstack/web \
-  --api demo-fullstack/server/main.ts \
-  --port 3000 \
-  --api-port 4000
+node packages/cli/nulweld.mjs dev erp-web --port 3000 --api-port 4000
 ```
 
-`@nulweld/cli` starts **both** the frontend dev server (compiling `.tsx`/`.ts` and `.scss` in memory with SSE live reload at `/__nulweld_hmr`) and the watched `@nulweld/server` backend process, automatically proxying `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and WebSocket TCP upgrades (`/ws/*`) from port `3000` to port `4000`.
+Because `apps/erp-web/project.json` links `"apiProject": "erp-api"`, `@nulweld/cli` starts **both** the frontend dev server (compiling `.tsx`/`.ts` and `.scss` in memory, mounting `/libs/*`, and injecting `@workspace/erp-shared` into the import map with SSE live reload at `/__nulweld_hmr`) and the watched `@nulweld/server` backend process, automatically proxying `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and WebSocket TCP upgrades (`/ws/*`) from port `3000` to port `4000`.
 
 ### Explore the Live Endpoints
 
@@ -65,35 +62,40 @@ Open these URLs in your browser (via port `3000` proxy or directly on `http://12
 
 ### Seeded Demo Credentials
 
-`demo-fullstack/server/seed.ts` idempotently seeds two personas on startup (passwords hashed with `PasswordService` / `crypto.scrypt`):
+`apps/erp-api/seed.ts` idempotently seeds two personas on startup (passwords hashed with `PasswordService` / `crypto.scrypt`):
 
 | Persona | Email | Password | Role | Access |
 | --- | --- | --- | --- | --- |
 | **Admin** | `admin@nulweld.dev` | `Admin123!` | `ADMIN` | Full CRUD on Orders & Customers, order confirmation, soft-delete/restore, and full Admin Panel write/action access. |
 | **Viewer** | `viewer@nulweld.dev` | `Viewer123!` | `VIEWER` | Read-only access to API & Admin Panel; write/confirm/delete calls return RFC 9457 `403 Forbidden`. |
 
-### Anatomy of `demo-fullstack/`
+### Anatomy of the ERP Workspace Projects
 
 ```text
-demo-fullstack/
-├── server/
-│   ├── main.ts              # Process entrypoint (reads PORT, HOST, DATABASE_PATH; calls app.listen)
-│   ├── app.module.ts        # Root AppModule: Config, Orm, Auth, Health, DevTools, Admin, feature modules
-│   ├── db.config.ts         # SQLite DataSource options (WAL, foreignKeys, synchronize in dev)
-│   ├── entities.ts          # UserEntity, CustomerEntity, OrderEntity, OrderItemEntity
-│   ├── seed.ts              # Idempotent scrypt user, customer, and order seeder
-│   ├── auth.module.ts       # AuthService, AdminAuthGuard, /api/auth/{login,me,personas}
-│   ├── customers.module.ts  # CustomersService & /api/customers controller
-│   ├── orders.module.ts     # OrdersService (transactions, optimistic lock, soft-delete) & /api/orders
-│   └── orders.gateway.ts    # RealtimeAuthGuard, OrdersRealtimeHub, OrdersGateway (/ws/orders), SSE controller
-└── web/
-    ├── index.html           # Import map + @nulweld/styles + /styles.scss + /app.tsx
-    ├── api.ts               # createTypedClient<FullstackApiContracts>(), CreateOrderFormSchema, WS/SSE helper
-    ├── app.tsx              # Fluent TSX application using @nulweld/web Signals & @nulweld/ui components
-    └── styles.scss          # Theme-token SCSS using @nulweld/styles variables
+apps/erp-api/
+├── project.json         # runtime: node, ssr: { project: "erp-web", entry: "apps/erp-web/app.tsx" }
+├── main.ts              # Process entrypoint (reads PORT, HOST, DATABASE_PATH; calls app.listen)
+├── app.module.ts        # Root AppModule: Config, Orm, Auth, Health, DevTools, Admin, feature modules
+├── db.config.ts         # SQLite DataSource options (WAL, foreignKeys, synchronize in dev)
+├── entities.ts          # UserEntity, CustomerEntity, OrderEntity, OrderItemEntity
+├── seed.ts              # Idempotent scrypt user, customer, and order seeder
+├── auth.module.ts       # AuthService, AdminAuthGuard, /api/auth/{login,me,personas}
+├── customers.module.ts  # CustomersService & /api/customers controller
+├── orders.module.ts     # OrdersService (transactions, optimistic lock, soft-delete) & /api/orders
+└── orders.gateway.ts    # RealtimeAuthGuard, OrdersRealtimeHub, OrdersGateway (/ws/orders), SSE controller
+apps/erp-web/
+├── project.json         # runtime: browser, dev.options.apiProject: "erp-api"
+├── index.html           # Import map + @nulweld/styles + /styles.scss + /app.tsx
+├── api.ts               # createTypedClient<FullstackApiContracts>(), WS/SSE helper (imports @workspace/erp-shared)
+├── app.tsx              # Fluent TSX application using @nulweld/web Signals & @nulweld/ui components
+└── styles.scss          # Theme-token SCSS using @nulweld/styles variables
+libs/erp-shared/
+├── project.json         # runtime: isomorphic, importPath: "@workspace/erp-shared"
+├── index.ts             # Shared domain constants, class-validator DTOs, @nulweld/schema schemas & API types
+└── index.test.ts        # Collocated unit tests
 ```
 
-See [demo-fullstack/README.md](../demo-fullstack/README.md) for full demo walkthroughs and E2E test instructions.
+See [apps/erp-api/README.md](../apps/erp-api/README.md) for full demo walkthroughs and E2E test instructions.
 
 ---
 
@@ -351,7 +353,7 @@ const info = await app.listen({ port: Number(process.env.PORT ?? 4000), host: '1
 app.logger.info(`Server ready at ${info.url}`);
 ```
 
-> **Note:** Inside this monorepo (with zero `node_modules`), backend `.ts` files import sibling packages using relative paths like `../../packages/server/index.js` (see `demo-fullstack/server/`). In published consumer apps with `@nulweld/*` installed, use `@nulweld/server`, `@nulweld/orm`, `@nulweld/schema`, `@nulweld/devtools`, and `@nulweld/admin`.
+> **Note:** Backend `.ts` files import `@nulweld/server`, `@nulweld/orm`, `@nulweld/schema`, `@nulweld/devtools`, `@nulweld/admin`, and shared workspace libraries like `@workspace/erp-shared` (see `apps/erp-api/`). Inside this zero-`node_modules` monorepo, `@nulweld/server/register` resolves `@nulweld/*` and workspace `libs/*` aliases automatically in dev/test, and `nulweld build` lowers them ahead of time for production.
 
 ### Step 4 — Call the API with `@nulweld/http` (`web/app.tsx`)
 

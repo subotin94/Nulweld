@@ -1,0 +1,14 @@
+{
+  "name": "schema",
+  "projectType": "library",
+  "runtime": "isomorphic",
+  "sourceRoot": "packages/schema",
+  "entry": "packages/schema/index.js",
+  "importPath": "@nulweld/schema",
+  "tags": ["type:lib", "runtime:isomorphic", "scope:framework"],
+  "targets": {
+    "test": { "executor": "nulweld:test", "options": { "testDir": "tests/schema" } },
+    "lint": { "executor": "nulweld:lint" },
+    "audit": { "executor": "nulweld:audit" }
+  }
+}

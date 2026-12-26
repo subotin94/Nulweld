@@ -1,0 +1,25 @@
+{
+  "name": "erp-web",
+  "projectType": "application",
+  "runtime": "browser",
+  "sourceRoot": "apps/erp-web",
+  "tags": ["type:app", "runtime:browser", "scope:erp"],
+  "targets": {
+    "dev": {
+      "executor": "nulweld:dev",
+      "options": {
+        "port": 3000,
+        "apiProject": "erp-api",
+        "apiPort": 4000
+      }
+    },
+    "build": {
+      "executor": "nulweld:build",
+      "options": { "out": "dist/apps/erp-web" },
+      "outputs": ["dist/apps/erp-web"]
+    },
+    "test": { "executor": "nulweld:test" },
+    "lint": { "executor": "nulweld:lint" },
+    "audit": { "executor": "nulweld:audit" }
+  }
+}

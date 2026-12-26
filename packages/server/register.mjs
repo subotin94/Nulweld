@@ -58,6 +58,73 @@ try {
 /** @type {{ exact: Map<string, string>, prefixes: Array<{ prefix: string, dir: string }> } | null} */
 let cachedWorkspaceMap = null;
 
+/** @type {Map<string, { exact: Map<string, string>, prefixes: Array<{ prefix: string, dir: string }>, fingerprint: string, libsDir: string | null }>} */
+const workspaceLibMapCache = new Map();
+
+/**
+ * Checks whether `targetPath` is inside `rootPath` (case-insensitive on Windows).
+ * @param {string} rootPath
+ * @param {string} targetPath
+ * @returns {boolean}
+ */
+function isPathInside(rootPath, targetPath) {
+  const normRoot =
+    process.platform === 'win32'
+      ? path.resolve(rootPath).toLowerCase()
+      : path.resolve(rootPath);
+  const normTarget =
+    process.platform === 'win32'
+      ? path.resolve(targetPath).toLowerCase()
+      : path.resolve(targetPath);
+  const rel = path.relative(normRoot, normTarget);
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
+/**
+ * Validates that `candidateDiskPath` stays strictly inside `rootDir`, resolving symlinks via `realpathSync`.
+ * @param {string} rootDir
+ * @param {string} candidateDiskPath
+ * @returns {string | null}
+ */
+function validateSafeDiskPath(rootDir, candidateDiskPath) {
+  const rootResolved = path.resolve(rootDir);
+  const resolved = path.resolve(candidateDiskPath);
+  if (!isPathInside(rootResolved, resolved)) return null;
+
+  if (fs.existsSync(rootResolved)) {
+    let realRoot;
+    try {
+      realRoot = fs.realpathSync(rootResolved);
+    } catch {
+      return null;
+    }
+
+    let probe = resolved;
+    while (true) {
+      let lstat = null;
+      try {
+        lstat = fs.lstatSync(probe);
+      } catch {
+        lstat = null;
+      }
+      if (lstat) {
+        try {
+          const realProbe = fs.realpathSync(probe);
+          if (!isPathInside(realRoot, realProbe)) return null;
+        } catch {
+          return null;
+        }
+        break;
+      }
+      const parent = path.dirname(probe);
+      if (parent === probe) return null;
+      probe = parent;
+    }
+  }
+
+  return resolved;
+}
+
 /**
  * Lazily load the zero-dep TSX compiler from sibling `../cli/tsx-compiler.mjs`
  * (or `@nulweld/cli/tsx-compiler.mjs` when installed in `node_modules`).
@@ -150,14 +217,249 @@ export function resolveWorkspaceNulweldSpecifier(specifier) {
     if (specifier.startsWith(entry.prefix)) {
       const rest = specifier.slice(entry.prefix.length);
       if (rest.includes('..') || rest.includes('\\') || rest.includes('\0')) return null;
-      const candidate = path.resolve(entry.dir, rest);
-      const rel = path.relative(entry.dir, candidate);
-      if (!rel.startsWith('..') && !path.isAbsolute(rel) && fs.existsSync(candidate)) {
+      const candidate = validateSafeDiskPath(entry.dir, path.resolve(entry.dir, rest));
+      if (candidate && fs.existsSync(candidate)) {
         return candidate;
       }
     }
   }
   return null;
+}
+
+/**
+ * Find the nearest ancestor containing `nulweld.json`.
+ * @param {string} startDir
+ * @returns {string | null}
+ */
+function findNearestNulweldRoot(startDir) {
+  let cur = path.resolve(startDir);
+  while (true) {
+    if (fs.existsSync(path.join(cur, 'nulweld.json'))) {
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+/**
+ * Computes a cheap mtime fingerprint for `nulweld.json`, `libsDir`, and nested lib manifests
+ * (up to depth 3) so creating `libs/`, adding nested libs, or editing `project.json` invalidates cache.
+ * @param {string} rootDir
+ * @param {string | null} libsDir
+ * @returns {string}
+ */
+function computeWorkspaceLibsFingerprint(rootDir, libsDir) {
+  /** @type {string[]} */
+  const parts = [];
+  try {
+    parts.push(`cfg:${fs.statSync(path.join(rootDir, 'nulweld.json')).mtimeMs}`);
+  } catch {
+    parts.push('cfg:0');
+  }
+  if (!libsDir) {
+    parts.push('libs:unsafe');
+    return parts.join('|');
+  }
+  try {
+    const libsStat = fs.statSync(libsDir);
+    if (!libsStat.isDirectory()) {
+      parts.push('libs:notdir');
+      return parts.join('|');
+    }
+    parts.push(`libs:${libsStat.mtimeMs}`);
+  } catch {
+    parts.push('libs:0');
+    return parts.join('|');
+  }
+
+  /**
+   * @param {string} dir
+   * @param {number} depth
+   */
+  const collect = (dir, depth) => {
+    if (depth > 3) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === 'dist' || entry.name === '.nulweld') {
+        continue;
+      }
+      const child = validateSafeDiskPath(libsDir, path.join(dir, entry.name));
+      if (!child) continue;
+      const rel = path.relative(libsDir, child);
+      const projPath = path.join(child, 'project.json');
+      try {
+        const projStat = fs.statSync(projPath);
+        if (projStat.isFile()) {
+          parts.push(`p:${rel}:${projStat.mtimeMs}`);
+          continue;
+        }
+      } catch {}
+      try {
+        parts.push(`d:${rel}:${fs.statSync(child).mtimeMs}`);
+      } catch {}
+      collect(child, depth + 1);
+    }
+  };
+
+  collect(libsDir, 1);
+  return parts.join('|');
+}
+
+/**
+ * Discover workspace `libs/*` `importPath` mappings declared in `project.json` files
+ * under a workspace root so Node 24 can import `@workspace/erp-shared` (or `@my-org/shared`)
+ * natively with zero `node_modules`.
+ * @param {string} rootDir
+ */
+function loadWorkspaceLibMap(rootDir) {
+  /** @type {Map<string, string>} */
+  const exact = new Map();
+  /** @type {Array<{ prefix: string, dir: string }>} */
+  const prefixes = [];
+
+  let libsDirName = 'libs';
+  let scope = 'workspace';
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(rootDir, 'nulweld.json'), 'utf8'));
+    if (typeof cfg?.workspace?.layout?.libsDir === 'string' && cfg.workspace.layout.libsDir.trim()) {
+      libsDirName = cfg.workspace.layout.libsDir.trim();
+    }
+    const rawScope = cfg?.workspace?.scope || cfg?.name || 'workspace';
+    scope = String(rawScope).trim().toLowerCase().replace(/^@/, '').replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'workspace';
+  } catch {}
+
+  const libsDir = validateSafeDiskPath(rootDir, path.resolve(rootDir, libsDirName));
+  const fingerprint = computeWorkspaceLibsFingerprint(rootDir, libsDir);
+  if (!libsDir || !fs.existsSync(libsDir) || !fs.statSync(libsDir).isDirectory()) {
+    return { exact, prefixes, fingerprint, libsDir };
+  }
+
+  /**
+   * @param {string} dir
+   * @param {number} depth
+   */
+  const scan = (dir, depth) => {
+    if (depth > 3) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === 'dist' || entry.name === '.nulweld') {
+        continue;
+      }
+      const child = validateSafeDiskPath(libsDir, path.join(dir, entry.name));
+      if (!child) continue;
+      const projPath = path.join(child, 'project.json');
+      if (fs.existsSync(projPath) && fs.statSync(projPath).isFile()) {
+        try {
+          const proj = JSON.parse(fs.readFileSync(projPath, 'utf8'));
+          const projName = typeof proj?.name === 'string' && proj.name.trim() ? proj.name.trim() : entry.name;
+          const importPath =
+            typeof proj?.importPath === 'string' && proj.importPath.trim()
+              ? proj.importPath.trim()
+              : `@${scope}/${projName}`;
+          let entryFile = null;
+          if (typeof proj?.entry === 'string' && proj.entry.trim()) {
+            const cand = validateSafeDiskPath(child, path.resolve(rootDir, proj.entry.trim()));
+            if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+              entryFile = cand;
+            }
+          }
+          if (!entryFile) {
+            for (const rel of ['index.ts', 'index.tsx', 'index.js', 'index.mjs', 'src/index.ts']) {
+              const cand = validateSafeDiskPath(child, path.join(child, ...rel.split('/')));
+              if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+                entryFile = cand;
+                break;
+              }
+            }
+          }
+          if (entryFile) {
+            exact.set(importPath, entryFile);
+            prefixes.push({ prefix: `${importPath}/`, dir: child });
+          }
+        } catch {}
+        continue;
+      }
+      scan(child, depth + 1);
+    }
+  };
+
+  scan(libsDir, 1);
+  return { exact, prefixes, fingerprint, libsDir };
+}
+
+/**
+ * Resolve a bare workspace library specifier (e.g. `@workspace/erp-shared`) to a disk path.
+ * @param {string} specifier
+ * @param {string | undefined} parentURL
+ * @returns {string | null}
+ */
+export function resolveWorkspaceLibSpecifier(specifier, parentURL) {
+  if (typeof specifier !== 'string' || !specifier || specifier.startsWith('.') || specifier.startsWith('/') || specifier.startsWith('node:')) {
+    return null;
+  }
+  const startDir =
+    parentURL && parentURL.startsWith('file:')
+      ? path.dirname(fileURLToPath(parentURL))
+      : process.cwd();
+  const rootDir = findNearestNulweldRoot(startDir);
+  if (!rootDir) return null;
+
+  /**
+   * @param {{ exact: Map<string, string>, prefixes: Array<{ prefix: string, dir: string }> }} map
+   */
+  const lookup = (map) => {
+    const direct = map.exact.get(specifier);
+    if (direct && fs.existsSync(direct)) {
+      const safeDirect = validateSafeDiskPath(rootDir, direct);
+      if (safeDirect) return safeDirect;
+    }
+    for (let i = 0; i < map.prefixes.length; i++) {
+      const entry = map.prefixes[i];
+      if (!specifier.startsWith(entry.prefix)) continue;
+      const rest = specifier.slice(entry.prefix.length);
+      if (!rest || rest.includes('..') || rest.includes('\\') || rest.includes('\0')) return null;
+      const base = validateSafeDiskPath(entry.dir, path.resolve(entry.dir, rest));
+      if (!base) return null;
+      if (fs.existsSync(base) && fs.statSync(base).isFile()) return base;
+      for (const ext of ['.ts', '.tsx', '.js', '.mjs', '.jsx']) {
+        const cand = validateSafeDiskPath(entry.dir, base + ext);
+        if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+      }
+      if (fs.existsSync(base) && fs.statSync(base).isDirectory()) {
+        for (const ext of ['.ts', '.tsx', '.js', '.mjs', '.jsx']) {
+          const idx = validateSafeDiskPath(entry.dir, path.join(base, 'index' + ext));
+          if (idx && fs.existsSync(idx) && fs.statSync(idx).isFile()) return idx;
+        }
+      }
+    }
+    return null;
+  };
+
+  let map = workspaceLibMapCache.get(rootDir);
+  if (map) {
+    const currentFp = computeWorkspaceLibsFingerprint(rootDir, map.libsDir);
+    if (currentFp === map.fingerprint) {
+      return lookup(map);
+    }
+  }
+  map = loadWorkspaceLibMap(rootDir);
+  workspaceLibMapCache.set(rootDir, map);
+  return lookup(map);
 }
 
 /**
@@ -265,6 +567,17 @@ export function registerDecoratorHooks(options = {}) {
           if (target) {
             return {
               url: pathToFileURL(target).href,
+              shortCircuit: true,
+            };
+          }
+        }
+
+        // 1b. Resolve workspace library aliases (`libs/*/project.json` `importPath`, e.g. `@workspace/erp-shared`)
+        if (enableWorkspaceResolve && !specifier.startsWith('./') && !specifier.startsWith('../') && !specifier.startsWith('node:')) {
+          const libTarget = resolveWorkspaceLibSpecifier(specifier, context.parentURL);
+          if (libTarget) {
+            return {
+              url: pathToFileURL(libTarget).href,
               shortCircuit: true,
             };
           }

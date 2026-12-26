@@ -1,0 +1,14 @@
+{
+  "name": "styles",
+  "projectType": "library",
+  "runtime": "browser",
+  "sourceRoot": "packages/styles",
+  "entry": "packages/styles/nulweld-styles.css",
+  "importPath": "@nulweld/styles",
+  "tags": ["type:lib", "runtime:browser", "scope:framework"],
+  "targets": {
+    "test": { "executor": "nulweld:test", "options": { "files": ["tests/ui/styles-tokens.test.mjs"] } },
+    "lint": { "executor": "nulweld:lint" },
+    "audit": { "executor": "nulweld:audit" }
+  }
+}

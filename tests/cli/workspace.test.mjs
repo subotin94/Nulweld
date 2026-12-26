@@ -1,0 +1,1000 @@
+import { describe, it, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+import {
+  auditProject,
+  buildProject,
+  buildProjectGraph,
+  buildTaskGraph,
+  checkWorkspaceBoundaries,
+  computeAffectedProjects,
+  computeTaskHash,
+  discoverProjectTestFiles,
+  formatProjectGraph,
+  generateProject,
+  initProject,
+  isBrowserAccessibleLibFile,
+  loadWorkspace,
+  resetCache,
+  resolveProjectOrDir,
+  resolveWorkspaceLibSpecifier,
+  runAffected,
+  runMany,
+  runTarget,
+  startDevServer,
+  topoSortProjects,
+} from '../../packages/cli/nulweld.mjs';
+import { restoreCacheOutputs, writeCacheEntry } from '../../packages/cli/lib/cache.mjs';
+import { resolveWorkspaceLibSpecifier as resolveNodeWorkspaceLibSpecifier } from '../../packages/server/register.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '../..');
+const CLI_ENTRY = path.join(REPO_ROOT, 'packages', 'cli', 'nulweld.mjs');
+
+const tempDirs = [];
+function makeTempDir(prefix, baseDir = os.tmpdir()) {
+  const dir = fs.mkdtempSync(path.join(baseDir, prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+after(() => {
+  for (const dir of tempDirs) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
+    } catch {}
+  }
+});
+
+describe('Nulweld Workspace Registry & Dependency Graph (Repo Dogfooding)', () => {
+  it('discovers all 16 repo projects (apps/demo, apps/erp-web, apps/erp-api, libs/erp-shared, packages/*) and produces an acyclic DAG', () => {
+    const ws = loadWorkspace(REPO_ROOT);
+    assert.equal(ws.isWorkspace, true);
+    assert.equal(ws.scope, 'workspace');
+    assert.ok(ws.projects.demo, 'Expected apps/demo project');
+    assert.ok(ws.projects['erp-web'], 'Expected apps/erp-web project');
+    assert.ok(ws.projects['erp-api'], 'Expected apps/erp-api project');
+    assert.ok(ws.projects['erp-shared'], 'Expected libs/erp-shared project');
+    assert.equal(ws.projects['erp-shared'].importPath, '@workspace/erp-shared');
+    assert.equal(ws.browserLibImports['@workspace/erp-shared'], '/libs/erp-shared/index.ts');
+
+    const libHit = resolveWorkspaceLibSpecifier(ws, '@workspace/erp-shared');
+    assert.ok(libHit);
+    assert.equal(libHit.project.name, 'erp-shared');
+    assert.equal(path.resolve(libHit.diskPath), path.join(REPO_ROOT, 'libs', 'erp-shared', 'index.ts'));
+    // Official packages under packages/* must NOT match resolveWorkspaceLibSpecifier
+    assert.equal(resolveWorkspaceLibSpecifier(ws, '@nulweld/web'), null);
+    assert.equal(resolveWorkspaceLibSpecifier(ws, '@nulweld/web/vdom.js'), null);
+
+    const resolvedProj = resolveProjectOrDir(ws, 'erp-web');
+    assert.equal(resolvedProj.kind, 'project');
+    assert.equal(resolvedProj.project.name, 'erp-web');
+
+    const graph = buildProjectGraph(ws);
+    assert.ok(graph.dependencies['erp-web'].has('erp-shared'), 'erp-web must depend on erp-shared');
+    assert.ok(graph.dependencies['erp-web'].has('styles'), 'erp-web must depend on styles via index.html');
+    assert.ok(graph.dependencies['demo'].has('styles'), 'demo must depend on styles via index.html');
+    assert.equal(graph.dependencies['styles'].has('cli'), false, 'styles must not depend on cli via sync-styles.mjs tooling');
+    assert.ok(graph.dependencies['erp-api'].has('erp-shared'), 'erp-api must depend on erp-shared');
+    assert.ok(graph.dependencies['erp-api'].has('erp-web'), 'erp-api must depend on erp-web via declared SSR/clientProject');
+    assert.equal(graph.dependencies['erp-web'].has('erp-api'), false, 'erp-web must not form a compile-time cycle with erp-api');
+
+    // UI test discovery excludes demo-smoke and styles-tokens to prevent duplicate runs
+    const uiTestBasenames = discoverProjectTestFiles(ws, ws.projects.ui).map((f) => path.basename(f));
+    assert.equal(uiTestBasenames.includes('demo-smoke.test.mjs'), false);
+    assert.equal(uiTestBasenames.includes('styles-tokens.test.mjs'), false);
+    assert.equal(uiTestBasenames.includes('basic-components.test.mjs'), true);
+
+    // Strictly acyclic topological ordering (throws on cycles)
+    const order = topoSortProjects(graph);
+    assert.equal(order.length, ws.projectList.length);
+    assert.ok(order.indexOf('schema') < order.indexOf('erp-shared'));
+    assert.ok(order.indexOf('erp-shared') < order.indexOf('erp-web'));
+    assert.ok(order.indexOf('erp-web') < order.indexOf('erp-api'));
+
+    // Task DAG builds `erp-web:build` before `erp-api:build` via `^build`
+    const taskDag = buildTaskGraph(ws, graph, [{ projectName: 'erp-api', targetName: 'build' }]);
+    assert.ok(taskDag.has('erp-api:build'));
+    assert.ok(taskDag.has('erp-web:build'));
+    assert.ok(taskDag.get('erp-api:build').deps.has('erp-web:build'));
+
+    // Graph formatters
+    assert.ok(formatProjectGraph(graph, 'text').includes('erp-shared'));
+    const jsonGraph = JSON.parse(formatProjectGraph(graph, 'json'));
+    assert.equal(jsonGraph.nodes.length, ws.projectList.length);
+    assert.ok(formatProjectGraph(graph, 'mermaid').startsWith('flowchart LR'));
+    assert.ok(formatProjectGraph(graph, 'html').includes('<script type="application/json" id="graph-data">'));
+  });
+
+  it('computes reverse-graph affected projects accurately for shared lib, single app, and global config edits', () => {
+    const ws = loadWorkspace(REPO_ROOT);
+    const graph = buildProjectGraph(ws);
+
+    // 1. Editing libs/erp-shared affects erp-shared, erp-web, and erp-api — NOT demo
+    const libAff = computeAffectedProjects(ws, graph, { files: ['libs/erp-shared/index.ts'] });
+    assert.deepEqual(libAff.touchedProjects, ['erp-shared']);
+    assert.deepEqual(libAff.affectedProjects, ['erp-api', 'erp-shared', 'erp-web']);
+
+    // 1b. Editing packages/styles affects styles, demo, erp-web, and erp-api
+    const stylesAff = computeAffectedProjects(ws, graph, { files: ['packages/styles/nulweld-styles.css'] });
+    assert.ok(stylesAff.affectedProjects.includes('styles'));
+    assert.ok(stylesAff.affectedProjects.includes('demo'));
+    assert.ok(stylesAff.affectedProjects.includes('erp-web'));
+    assert.ok(stylesAff.affectedProjects.includes('erp-api'));
+
+    // 2. Editing apps/demo affects ONLY demo
+    const demoAff = computeAffectedProjects(ws, graph, { files: ['apps/demo/app.tsx'] });
+    assert.deepEqual(demoAff.affectedProjects, ['demo']);
+
+    // 3. Editing root nulweld.json marks all projects affected
+    const rootAff = computeAffectedProjects(ws, graph, { files: ['nulweld.json'] });
+    assert.equal(rootAff.affectsAll, true);
+    assert.equal(rootAff.affectedProjects.length, ws.projectList.length);
+  });
+});
+
+describe('Workspace Module Boundary Engine (`boundaries.mjs`)', () => {
+  it('enforces app->app, lib->app, deep relative imports, runtime containment, and tag rules while permitting declared SSR entry', async () => {
+    const dir = makeTempDir('ws-boundaries-');
+    await initProject({ dir, preset: 'empty', name: 'acme', scope: 'acme', silent: true });
+
+    // Generate two scoped frontend apps, one backend API, one isomorphic lib, one node lib, and one browser lib
+    await generateProject({ generator: 'app', name: 'portal', appType: 'frontend', scope: 'portal', dir, silent: true });
+    await generateProject({ generator: 'app', name: 'billing', appType: 'frontend', scope: 'billing', dir, silent: true });
+    await generateProject({ generator: 'app', name: 'portal-api', appType: 'backend', scope: 'portal', dir, silent: true });
+    await generateProject({ generator: 'lib', name: 'shared-iso', runtime: 'isomorphic', scope: 'shared', dir, silent: true });
+    await generateProject({ generator: 'lib', name: 'billing-iso', runtime: 'isomorphic', scope: 'billing', dir, silent: true });
+    await generateProject({ generator: 'lib', name: 'node-secret', runtime: 'node', scope: 'shared', dir, silent: true });
+    await generateProject({ generator: 'lib', name: 'ui-helpers', runtime: 'browser', scope: 'shared', dir, silent: true });
+
+    // Add scope constraint to nulweld.json
+    const cfgPath = path.join(dir, 'nulweld.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.workspace.boundaries.rules.push({
+      sourceTag: 'scope:portal',
+      onlyDependOnLibsWithTags: ['scope:portal', 'scope:shared', 'scope:framework'],
+    });
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+
+    // Clean baseline passes
+    let ws = loadWorkspace(dir);
+    assert.equal(checkWorkspaceBoundaries(ws).ok, true);
+
+    // 1. Arbitrary app -> app import is rejected
+    const badAppToApp = path.join(dir, 'apps', 'portal', 'bad-app.ts');
+    fs.writeFileSync(badAppToApp, "import { App } from '../billing/app.tsx';\nexport { App };\n", 'utf8');
+    ws = loadWorkspace(dir);
+    let res = checkWorkspaceBoundaries(ws);
+    assert.equal(res.ok, false);
+    assert.ok(res.violations.some((v) => v.type === 'boundary_app_to_app'));
+    fs.unlinkSync(badAppToApp);
+
+    // 2. Declared SSR entry allows ONLY that exact entry from portal-api -> portal
+    const apiProjPath = path.join(dir, 'apps', 'portal-api', 'project.json');
+    const apiProj = JSON.parse(fs.readFileSync(apiProjPath, 'utf8'));
+    apiProj.ssr = { project: 'portal', entry: 'apps/portal/app.tsx' };
+    fs.writeFileSync(apiProjPath, JSON.stringify(apiProj, null, 2) + '\n', 'utf8');
+    const ssrImportFile = path.join(dir, 'apps', 'portal-api', 'ssr-bridge.ts');
+    fs.writeFileSync(ssrImportFile, "import { App } from '../portal/app.tsx';\nexport { App };\n", 'utf8');
+    ws = loadWorkspace(dir);
+    assert.equal(checkWorkspaceBoundaries(ws).ok, true, 'Declared SSR entry must be permitted');
+    fs.unlinkSync(ssrImportFile);
+
+    // 3. lib -> app is rejected
+    const badLibToApp = path.join(dir, 'libs', 'shared-iso', 'bad-lib.ts');
+    fs.writeFileSync(badLibToApp, "import { App } from '../../apps/portal/app.tsx';\nexport { App };\n", 'utf8');
+    ws = loadWorkspace(dir);
+    res = checkWorkspaceBoundaries(ws);
+    assert.ok(res.violations.some((v) => v.type === 'boundary_lib_to_app'));
+    fs.unlinkSync(badLibToApp);
+
+    // 4. Deep relative import into a library (instead of @acme/shared-iso) is rejected
+    const badDeepRel = path.join(dir, 'apps', 'portal', 'deep.ts');
+    fs.writeFileSync(badDeepRel, "import { formatDisplayName } from '../../libs/shared-iso/index.ts';\nexport { formatDisplayName };\n", 'utf8');
+    ws = loadWorkspace(dir);
+    res = checkWorkspaceBoundaries(ws);
+    assert.ok(res.violations.some((v) => v.type === 'boundary_deep_relative_import'));
+    fs.unlinkSync(badDeepRel);
+
+    // 5. browser -> node library is rejected
+    const badRuntime = path.join(dir, 'apps', 'portal', 'node-leak.ts');
+    fs.writeFileSync(badRuntime, "import { TokenGeneratorService } from '@acme/node-secret';\nexport { TokenGeneratorService };\n", 'utf8');
+    ws = loadWorkspace(dir);
+    res = checkWorkspaceBoundaries(ws);
+    assert.ok(res.violations.some((v) => v.type === 'boundary_runtime_mismatch'));
+    fs.unlinkSync(badRuntime);
+
+    // 6. isomorphic -> browser library is rejected
+    const badIso = path.join(dir, 'libs', 'shared-iso', 'browser-leak.ts');
+    fs.writeFileSync(badIso, "import { createCounterStore } from '@acme/ui-helpers';\nexport { createCounterStore };\n", 'utf8');
+    ws = loadWorkspace(dir);
+    res = checkWorkspaceBoundaries(ws);
+    assert.ok(res.violations.some((v) => v.type === 'boundary_runtime_mismatch'));
+    fs.unlinkSync(badIso);
+
+    // 7. Scope tag constraint (`scope:portal` importing `scope:billing`) is rejected
+    const badScope = path.join(dir, 'apps', 'portal', 'scope-leak.ts');
+    fs.writeFileSync(badScope, "import { formatDisplayName } from '@acme/billing-iso';\nexport { formatDisplayName };\n", 'utf8');
+    ws = loadWorkspace(dir);
+    res = checkWorkspaceBoundaries(ws);
+    assert.ok(res.violations.some((v) => v.type === 'boundary_tag_constraint'));
+    fs.unlinkSync(badScope);
+
+    // 8. Browser app declaring `ssr` pointing to a Node app must STILL be rejected
+    const portalProjPath = path.join(dir, 'apps', 'portal', 'project.json');
+    const portalProjOrig = fs.readFileSync(portalProjPath, 'utf8');
+    const portalProj = JSON.parse(portalProjOrig);
+    portalProj.ssr = { project: 'portal-api', entry: 'apps/portal-api/main.ts' };
+    fs.writeFileSync(portalProjPath, JSON.stringify(portalProj, null, 2) + '\n', 'utf8');
+    const badBrowserSsr = path.join(dir, 'apps', 'portal', 'fake-ssr.ts');
+    fs.writeFileSync(badBrowserSsr, "import { bootstrap } from '../portal-api/main.ts';\nexport { bootstrap };\n", 'utf8');
+    ws = loadWorkspace(dir);
+    res = checkWorkspaceBoundaries(ws);
+    assert.ok(res.violations.some((v) => v.type === 'boundary_app_to_app'));
+    fs.unlinkSync(badBrowserSsr);
+    fs.writeFileSync(portalProjPath, portalProjOrig, 'utf8');
+
+    // 9. Declared SSR bridge across disallowed scope tags (`scope:portal` -> `scope:billing`) is rejected
+    apiProj.ssr = { project: 'billing', entry: 'apps/billing/app.tsx' };
+    fs.writeFileSync(apiProjPath, JSON.stringify(apiProj, null, 2) + '\n', 'utf8');
+    const crossScopeSsr = path.join(dir, 'apps', 'portal-api', 'cross-scope-ssr.ts');
+    fs.writeFileSync(crossScopeSsr, "import { App } from '../billing/app.tsx';\nexport { App };\n", 'utf8');
+    ws = loadWorkspace(dir);
+    res = checkWorkspaceBoundaries(ws);
+    assert.ok(res.violations.some((v) => v.type === 'boundary_tag_constraint'));
+    fs.unlinkSync(crossScopeSsr);
+  });
+});
+
+describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => {
+  it('generates apps & libs inside an empty workspace, updates tsconfig.json paths, passes audit/lint/test/build, and caches outputs in .nulweld/cache', async () => {
+    const dir = makeTempDir('nulweld-ws-e2e-');
+    await initProject({ dir, preset: 'empty', name: 'my-org', scope: 'my-org', silent: true });
+
+    // Generate isomorphic lib + fullstack app (SPA)
+    const libGen = await generateProject({
+      generator: 'lib',
+      name: 'utils',
+      runtime: 'isomorphic',
+      dir,
+      silent: true,
+    });
+    assert.equal(libGen.projects[0].importPath, '@my-org/utils');
+
+    const fsGen = await generateProject({
+      generator: 'app',
+      name: 'shop',
+      appType: 'fullstack',
+      render: 'spa',
+      dir,
+      silent: true,
+    });
+    assert.equal(fsGen.projects.length, 3);
+
+    // Verify tsconfig.json paths were automatically updated
+    const tsconfig = JSON.parse(fs.readFileSync(path.join(dir, 'tsconfig.json'), 'utf8'));
+    assert.deepEqual(tsconfig.compilerOptions.paths['@my-org/utils'], ['./libs/utils/index.ts']);
+    assert.deepEqual(tsconfig.compilerOptions.paths['@my-org/shop-shared'], ['./libs/shop-shared/index.ts']);
+
+    // Verify audit passes with 0 violations
+    const auditRes = auditProject({ dir, silent: true });
+    assert.equal(auditRes.ok, true, `Generated workspace failed audit: ${JSON.stringify(auditRes.violations)}`);
+
+    // Run `run-many -t lint` & `run-many -t test`
+    const ws = loadWorkspace(dir);
+    const lintRes = await runMany({ workspace: ws, targetName: 'lint', silent: true });
+    assert.equal(lintRes.ok, true);
+    assert.equal(lintRes.results.length, 4);
+
+    const testRes1 = await runMany({ workspace: ws, targetName: 'test', silent: true });
+    assert.equal(testRes1.ok, true, `Generated workspace tests failed: ${JSON.stringify(testRes1.results)}`);
+    assert.equal(testRes1.cachedCount, 0);
+
+    // Second run hits .nulweld/cache for every project!
+    const testRes2 = await runMany({ workspace: ws, targetName: 'test', silent: true });
+    assert.equal(testRes2.ok, true);
+    assert.equal(testRes2.cachedCount, testRes2.results.length);
+
+    // Build all apps & verify cache restores deleted dist outputs
+    const buildRes1 = await runMany({ workspace: ws, targetName: 'build', silent: true });
+    assert.equal(buildRes1.ok, true);
+    const shopWebDist = path.join(dir, 'dist', 'apps', 'shop-web', 'index.html');
+    assert.equal(fs.existsSync(shopWebDist), true);
+
+    // Delete dist/apps/shop-web and re-run build -> restored cleanly from .nulweld/cache!
+    fs.rmSync(path.join(dir, 'dist', 'apps', 'shop-web'), { recursive: true, force: true });
+    assert.equal(fs.existsSync(shopWebDist), false);
+    const buildRes2 = await runTarget({ workspace: ws, projectName: 'shop-web', targetName: 'build', silent: true });
+    assert.equal(buildRes2.ok, true);
+    assert.equal(buildRes2.cachedCount, 1);
+    assert.equal(fs.existsSync(shopWebDist), true, 'Cache hit must restore dist/apps/shop-web outputs');
+
+    // Editing upstream lib invalidates downstream shop-web hash
+    const graph = buildProjectGraph(ws);
+    const hashBefore = computeTaskHash(ws, graph, {
+      projectName: 'shop-web',
+      targetName: 'build',
+      target: ws.projects['shop-web'].targets.build,
+    });
+    fs.appendFileSync(path.join(dir, 'libs', 'shop-shared', 'index.ts'), '\nexport const CACHE_BUST = 1;\n', 'utf8');
+    const hashAfter = computeTaskHash(ws, graph, {
+      projectName: 'shop-web',
+      targetName: 'build',
+      target: ws.projects['shop-web'].targets.build,
+    });
+    assert.notEqual(hashBefore, hashAfter, 'Upstream lib edit must invalidate downstream task hash');
+
+    // Reset cache clears .nulweld/cache
+    const resetRes = resetCache(ws, { silent: true });
+    assert.equal(resetRes.cleared, true);
+    assert.equal(fs.existsSync(resetRes.cacheDir), false);
+  });
+
+  it('detects affected projects in a real Git repository and runs only affected targets', async () => {
+    const dir = makeTempDir('ws-git-affected-');
+    await initProject({ dir, preset: 'empty', name: 'gitws', scope: 'gitws', silent: true });
+    await generateProject({ generator: 'app', name: 'alpha', appType: 'frontend', dir, silent: true });
+    await generateProject({ generator: 'app', name: 'beta', appType: 'frontend', dir, silent: true });
+
+    const git = (args) =>
+      spawnSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true });
+    if (git(['init', '-b', 'main']).status !== 0) {
+      git(['init']);
+      git(['checkout', '-b', 'main']);
+    }
+    git(['config', 'user.email', 'test@nulweld.dev']);
+    git(['config', 'user.name', 'Nulweld Test']);
+    git(['add', '.']);
+    assert.equal(git(['commit', '-m', 'init']).status, 0);
+
+    // Edit only apps/alpha
+    fs.appendFileSync(path.join(dir, 'apps', 'alpha', 'styles.scss'), '\n/* touched */\n', 'utf8');
+
+    const ws = loadWorkspace(dir);
+    const affRes = await runAffected({
+      workspace: ws,
+      targetName: 'lint',
+      base: 'main',
+      head: 'HEAD',
+      silent: true,
+    });
+    assert.equal(affRes.ok, true);
+    assert.deepEqual(affRes.affected.affectedProjects, ['alpha']);
+    assert.deepEqual(affRes.results.map((r) => r.projectName), ['alpha']);
+  });
+
+  it('serves /libs/* safely in dev server and rejects /libs/ path traversal with 403', async () => {
+    const dev = await startDevServer({
+      dir: path.join(REPO_ROOT, 'apps', 'erp-web'),
+      port: 0,
+      workspaceRoot: REPO_ROOT,
+      silent: true,
+    });
+    try {
+      const okLib = await fetch(`${dev.url}/libs/erp-shared/index.ts`);
+      assert.equal(okLib.status, 200);
+      const code = await okLib.text();
+      assert.ok(code.includes('ORDER_CURRENCIES'));
+
+      // Metadata & test files inside libs/ must NEVER be served over HTTP
+      const projJsonRes = await fetch(`${dev.url}/libs/erp-shared/project.json`);
+      assert.equal(projJsonRes.status, 403);
+      const libTestRes = await fetch(`${dev.url}/libs/erp-shared/index.test.ts`);
+      assert.equal(libTestRes.status, 403);
+
+      const doubleEncoded = await fetch(`${dev.url}/libs/%252e%252e/package.json`);
+      assert.equal(doubleEncoded.status, 403);
+
+      // Raw wire path traversal (bypassing WHATWG fetch client URL normalization)
+      const rawStatus = await new Promise((resolve, reject) => {
+        const u = new URL(dev.url);
+        const req = http.request(
+          { hostname: u.hostname, port: Number(u.port), path: '/libs/../package.json', method: 'GET' },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode);
+          }
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(rawStatus, 403);
+    } finally {
+      await dev.close();
+    }
+  });
+
+  it('supports CLI subprocess commands (`show projects`, `show project`, `graph`) cleanly', () => {
+    const showAll = spawnSync(process.execPath, [CLI_ENTRY, 'show', 'projects', '--json'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+    });
+    assert.equal(showAll.status, 0, showAll.stderr);
+    const projects = JSON.parse(showAll.stdout);
+    assert.ok(projects.some((p) => p.name === 'erp-shared' && p.importPath === '@workspace/erp-shared'));
+
+    const showOne = spawnSync(process.execPath, [CLI_ENTRY, 'show', 'project', 'erp-api'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+    });
+    assert.equal(showOne.status, 0, showOne.stderr);
+    const detail = JSON.parse(showOne.stdout);
+    assert.equal(detail.name, 'erp-api');
+    assert.equal(detail.ssr.project, 'erp-web');
+
+    const graphRun = spawnSync(process.execPath, [CLI_ENTRY, 'graph', '--format', 'mermaid'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+    });
+    assert.equal(graphRun.status, 0, graphRun.stderr);
+    assert.ok(graphRun.stdout.includes('erp_api'));
+
+    const badGraphFormat = spawnSync(process.execPath, [CLI_ENTRY, 'graph', '--format', 'xml'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+    });
+    assert.notEqual(badGraphFormat.status, 0);
+  });
+
+  it('hardens DAG failure propagation, --out caching, audit cache invalidation, /libs/* node-lib blocking, git renames/subdirs, and generator validation', async () => {
+    const dir = makeTempDir('nulweld-ws-hardening-');
+    await initProject({ dir, preset: 'empty', name: 'hard', scope: 'hard', silent: true });
+
+    await generateProject({ generator: 'app', name: 'fe', appType: 'frontend', dir, silent: true });
+    await generateProject({ generator: 'app', name: 'be', appType: 'backend', port: 5055, dir, silent: true });
+    await generateProject({ generator: 'lib', name: 'secret-srv', runtime: 'node', dir, silent: true });
+
+    // 1. Backend generator respects explicit --port (5055 instead of default 4000)
+    const beProj = JSON.parse(fs.readFileSync(path.join(dir, 'apps', 'be', 'project.json'), 'utf8'));
+    assert.equal(beProj.targets.dev.options.port, 5055);
+
+    // 2. Generator rejects invalid --import-path, reserved @nulweld/*, and duplicate project/importPath
+    await assert.rejects(
+      () => generateProject({ generator: 'lib', name: 'bad1', importPath: "bad';evil", dir, silent: true }),
+      /invalid --import-path/i
+    );
+    await assert.rejects(
+      () => generateProject({ generator: 'lib', name: 'bad2', importPath: '@nulweld/custom', dir, silent: true }),
+      /reserved/i
+    );
+    await assert.rejects(
+      () => generateProject({ generator: 'lib', name: 'dup-import', importPath: '@hard/secret-srv', dir, silent: true }),
+      /already used/i
+    );
+
+    // 3. `init --preset fullstack --render api-only` sets build script to `nulweld run-many -t build`
+    const apiOnlyDir = makeTempDir('ws-api-only-');
+    await initProject({ dir: apiOnlyDir, preset: 'fullstack', render: 'api-only', name: 'svc', silent: true });
+    const apiOnlyPkg = JSON.parse(fs.readFileSync(path.join(apiOnlyDir, 'package.json'), 'utf8'));
+    assert.equal(apiOnlyPkg.scripts.build, 'nulweld run-many -t build');
+
+    // 4. Dev server /libs/* rejects runtime:node libraries with 403
+    let ws = loadWorkspace(dir);
+    assert.equal(isBrowserAccessibleLibFile(ws, path.join(dir, 'libs', 'secret-srv', 'index.ts')), false);
+    const dev = await startDevServer({
+      dir: path.join(dir, 'apps', 'fe'),
+      port: 0,
+      workspaceRoot: dir,
+      silent: true,
+    });
+    try {
+      const nodeLibRes = await fetch(`${dev.url}/libs/secret-srv/index.ts`);
+      assert.equal(nodeLibRes.status, 403);
+    } finally {
+      await dev.close();
+    }
+
+    // 5. Custom `--out` caches & restores the custom dir without leaking to prerequisites
+    const customOut = path.join(dir, 'custom-fe-dist');
+    const buildCustom1 = await runTarget({
+      workspace: ws,
+      projectName: 'fe',
+      targetName: 'build',
+      cliOptions: { out: customOut },
+      silent: true,
+    });
+    assert.equal(buildCustom1.ok, true);
+    assert.equal(fs.existsSync(path.join(customOut, 'index.html')), true);
+    fs.rmSync(customOut, { recursive: true, force: true });
+    const buildCustom2 = await runTarget({
+      workspace: ws,
+      projectName: 'fe',
+      targetName: 'build',
+      cliOptions: { out: customOut },
+      silent: true,
+    });
+    assert.equal(buildCustom2.ok, true);
+    assert.equal(buildCustom2.cachedCount, 1);
+    assert.equal(fs.existsSync(path.join(customOut, 'index.html')), true, 'Cache hit must restore custom --out dir');
+
+    // 6. Audit cache is invalidated when a forbidden node_modules directory is created inside project
+    const auditPass = await runTarget({ workspace: ws, projectName: 'fe', targetName: 'audit', silent: true });
+    assert.equal(auditPass.ok, true);
+    const badNmDir = path.join(dir, 'apps', 'fe', 'node_modules');
+    fs.mkdirSync(badNmDir, { recursive: true });
+    const auditFail = await runTarget({ workspace: ws, projectName: 'fe', targetName: 'audit', silent: true });
+    assert.equal(auditFail.ok, false, 'Adding node_modules must invalidate audit cache and fail');
+    fs.rmSync(badNmDir, { recursive: true, force: true });
+
+    // 7. Transitive DAG failure propagation (C -> B -> A where A fails) marks BOTH B and C as failed/skipped
+    const makeExecProj = (name, cmd, deps = []) => {
+      const pDir = path.join(dir, 'apps', name);
+      fs.mkdirSync(pDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(pDir, 'project.json'),
+        JSON.stringify({
+          name,
+          projectType: 'application',
+          runtime: 'node',
+          implicitDependencies: deps,
+          targets: {
+            check: {
+              executor: 'nulweld:exec',
+              cache: false,
+              dependsOn: ['^check'],
+              options: { command: process.execPath, args: ['-e', cmd] },
+            },
+          },
+        }, null, 2) + '\n',
+        'utf8'
+      );
+    };
+    makeExecProj('chain-a', 'process.exit(1)');
+    makeExecProj('chain-b', 'process.exit(0)', ['chain-a']);
+    makeExecProj('chain-c', 'process.exit(0)', ['chain-b']);
+    ws = loadWorkspace(dir);
+    const chainRes = await runTarget({ workspace: ws, projectName: 'chain-c', targetName: 'check', silent: true });
+    assert.equal(chainRes.ok, false);
+    const chainIds = new Set(chainRes.results.map((r) => r.id));
+    assert.deepEqual([...chainIds].sort(), ['chain-a:check', 'chain-b:check', 'chain-c:check']);
+    assert.equal(chainRes.results.find((r) => r.id === 'chain-b:check').skipped, true);
+    assert.equal(chainRes.results.find((r) => r.id === 'chain-c:check').skipped, true);
+
+    // 8. `nulweld:exec` rejects cwd escaping workspace root
+    const badCwdProj = path.join(dir, 'apps', 'chain-a', 'project.json');
+    const badCwdJson = JSON.parse(fs.readFileSync(badCwdProj, 'utf8'));
+    badCwdJson.targets.escape = {
+      executor: 'nulweld:exec',
+      cache: false,
+      options: { command: process.execPath, args: ['-e', '0'], cwd: '..' },
+    };
+    fs.writeFileSync(badCwdProj, JSON.stringify(badCwdJson, null, 2) + '\n', 'utf8');
+    ws = loadWorkspace(dir);
+    const escapeRes = await runTarget({ workspace: ws, projectName: 'chain-a', targetName: 'escape', silent: true });
+    assert.equal(escapeRes.ok, false);
+    assert.match(escapeRes.results[0].stderr, /escapes workspace root/i);
+
+    // 9. Git affected: renames mark BOTH source & destination projects, `base === head` non-HEAD does not leak working tree,
+    //    nested git subdirectory workspace works, and unsafe `--base` ref starting with `-` is rejected
+    const gitRoot = makeTempDir('ws-git-sub-');
+    const nestedWs = path.join(gitRoot, 'packages-ws');
+    await initProject({ dir: nestedWs, preset: 'empty', name: 'nested', scope: 'nested', silent: true });
+    await generateProject({ generator: 'app', name: 'alpha', appType: 'frontend', dir: nestedWs, silent: true });
+    await generateProject({ generator: 'app', name: 'beta', appType: 'frontend', dir: nestedWs, silent: true });
+    fs.writeFileSync(path.join(nestedWs, 'apps', 'alpha', 'move-me.ts'), 'export const x = 1;\n', 'utf8');
+
+    const git = (args) => spawnSync('git', args, { cwd: gitRoot, encoding: 'utf8', windowsHide: true });
+    if (git(['init', '-b', 'main']).status !== 0) {
+      git(['init']);
+      git(['checkout', '-b', 'main']);
+    }
+    git(['config', 'user.email', 'test@nulweld.dev']);
+    git(['config', 'user.name', 'Nulweld Test']);
+    git(['add', '.']);
+    assert.equal(git(['commit', '-m', 'init']).status, 0);
+
+    // Rename file across projects (alpha -> beta) and stage it
+    fs.renameSync(
+      path.join(nestedWs, 'apps', 'alpha', 'move-me.ts'),
+      path.join(nestedWs, 'apps', 'beta', 'move-me.ts')
+    );
+    git(['add', '-A']);
+
+    const nestedLoaded = loadWorkspace(nestedWs);
+    const nestedGraph = buildProjectGraph(nestedLoaded);
+    const renameAff = computeAffectedProjects(nestedLoaded, nestedGraph, { base: 'main', head: 'HEAD' });
+    assert.deepEqual(renameAff.affectedProjects, ['alpha', 'beta']);
+
+    // `base === head` with non-HEAD ref must not leak uncommitted working-tree changes
+    const sameRefAff = computeAffectedProjects(nestedLoaded, nestedGraph, { base: 'main', head: 'main' });
+    assert.deepEqual(sameRefAff.affectedProjects, []);
+
+    // Flag-like ref starting with `-` is rejected
+    assert.throws(
+      () => computeAffectedProjects(nestedLoaded, nestedGraph, { base: '--output=evil', head: 'HEAD' }),
+      /invalid git base ref/i
+    );
+
+    // 10. `register.mjs` rejects symlinks escaping workspace lib directory
+    const outsideSecret = path.join(gitRoot, 'outside.ts');
+    fs.writeFileSync(outsideSecret, 'export const secret = 1;\n', 'utf8');
+    await generateProject({ generator: 'lib', name: 'sym-lib', runtime: 'isomorphic', dir: nestedWs, silent: true });
+    const symlinkTarget = path.join(nestedWs, 'libs', 'sym-lib', 'escape.ts');
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(outsideSecret, symlinkTarget, 'file');
+      symlinkCreated = true;
+    } catch {
+      // On Windows without Developer Mode / symlink privilege, skip only the symlink creation sub-check
+    }
+    if (symlinkCreated) {
+      const parentUrl = new URL(`file:///${nestedWs.replace(/\\/g, '/')}/apps/alpha/app.tsx`).href;
+      assert.equal(resolveNodeWorkspaceLibSpecifier('@nested/sym-lib/escape.ts', parentUrl), null);
+    }
+  });
+
+  it('fixes cache data/ hashing, safe cache outputs, task graph cycles & transitive ^target, /libs/* fail-closed guards, committed git renames, register cache, and CLI ergonomics', async () => {
+    // 1. Task graph cycle detection (mutual & self-cycles) + transitive ^build across no-build intermediate lib
+    const cyclicWs = {
+      projects: {
+        a: { name: 'a', targets: { build: { executor: 'nulweld:exec', dependsOn: ['^build'], options: {} } } },
+        b: { name: 'b', targets: { build: { executor: 'nulweld:exec', dependsOn: ['^build'], options: {} } } },
+      },
+    };
+    assert.throws(
+      () =>
+        buildTaskGraph(
+          cyclicWs,
+          { dependencies: { a: new Set(['b']), b: new Set(['a']) } },
+          [{ projectName: 'a', targetName: 'build' }]
+        ),
+      /Circular task dependency detected: a:build -> b:build -> a:build/
+    );
+    assert.throws(
+      () =>
+        buildTaskGraph(
+          {
+            projects: {
+              solo: { name: 'solo', targets: { build: { executor: 'nulweld:exec', dependsOn: ['build'], options: {} } } },
+            },
+          },
+          { dependencies: { solo: new Set() } },
+          [{ projectName: 'solo', targetName: 'build' }]
+        ),
+      /Circular task dependency detected: solo:build -> solo:build/
+    );
+
+    const transitiveWs = {
+      projects: {
+        app: { name: 'app', targets: { build: { executor: 'nulweld:build', dependsOn: ['^build'], options: {} } } },
+        'lib-mid': { name: 'lib-mid', targets: { test: { executor: 'nulweld:test', dependsOn: [], options: {} } } },
+        'lib-base': { name: 'lib-base', targets: { build: { executor: 'nulweld:exec', dependsOn: [], options: {} } } },
+      },
+    };
+    const transTasks = buildTaskGraph(
+      transitiveWs,
+      { dependencies: { app: new Set(['lib-mid']), 'lib-mid': new Set(['lib-base']), 'lib-base': new Set() } },
+      [{ projectName: 'app', targetName: 'build' }]
+    );
+    assert.ok(transTasks.has('lib-base:build'), 'Transitive ^build must discover upstream build past no-build lib');
+    assert.ok(transTasks.get('app:build').deps.has('lib-base:build'));
+
+    // 2. Mermaid formatter deduplicates colliding project IDs (`foo-bar` vs `foo_bar`)
+    const mermaidOut = formatProjectGraph(
+      {
+        nodes: {
+          'foo-bar': { name: 'foo-bar', projectType: 'application', runtime: 'browser', rootRel: 'apps/foo-bar', tags: [], importPath: null, targets: [] },
+          foo_bar: { name: 'foo_bar', projectType: 'library', runtime: 'isomorphic', rootRel: 'libs/foo_bar', tags: [], importPath: '@x/foo', targets: [] },
+        },
+        dependencies: { 'foo-bar': new Set(['foo_bar']), foo_bar: new Set() },
+        edges: [{ source: 'foo-bar', target: 'foo_bar', type: 'static' }],
+      },
+      'mermaid'
+    );
+    assert.ok(mermaidOut.includes('foo_bar["foo-bar'));
+    assert.ok(mermaidOut.includes('foo_bar_2["foo_bar'));
+    assert.ok(mermaidOut.includes('foo_bar -->|static| foo_bar_2'));
+
+    // 3. Cache hashes `data/` source directories, traces external test helpers, rejects unsafe `outputs`, and honors `cacheableTargets`
+    const dir = makeTempDir('nulweld-ws-fixes-');
+    await initProject({ dir, preset: 'empty', name: 'fixes', scope: 'fixes', silent: true });
+    await generateProject({ generator: 'app', name: 'web', appType: 'frontend', dir, silent: true });
+    await generateProject({ generator: 'lib', name: 'iso', runtime: 'isomorphic', dir, silent: true });
+    await generateProject({ generator: 'lib', name: 'srv', runtime: 'node', dir, silent: true });
+
+    // Create a `data/` source dir inside `apps/web` (mirrors `apps/demo/data/*`)
+    const dataFile = path.join(dir, 'apps', 'web', 'data', 'docs.ts');
+    fs.mkdirSync(path.dirname(dataFile), { recursive: true });
+    fs.writeFileSync(dataFile, 'export const DOCS_VERSION = 1;\n', 'utf8');
+
+    // Add an external test file importing a local helper module
+    const extTestDir = path.join(dir, 'tests', 'ext');
+    fs.mkdirSync(extTestDir, { recursive: true });
+    const helperFile = path.join(extTestDir, '_helper.mjs');
+    const smokeFile = path.join(extTestDir, 'web-smoke.test.mjs');
+    fs.writeFileSync(helperFile, 'export const HELPER_VAL = 1;\n', 'utf8');
+    fs.writeFileSync(
+      smokeFile,
+      "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { HELPER_VAL } from './_helper.mjs';\ntest('smoke', () => assert.ok(HELPER_VAL >= 1));\n",
+      'utf8'
+    );
+    const webProjPath = path.join(dir, 'apps', 'web', 'project.json');
+    const webProjJson = JSON.parse(fs.readFileSync(webProjPath, 'utf8'));
+    webProjJson.targets.test = { executor: 'nulweld:test', options: { files: ['tests/ext/web-smoke.test.mjs'] } };
+    webProjJson.targets.typecheck = { executor: 'nulweld:exec', options: { command: process.execPath, args: ['-e', '0'] } };
+    fs.writeFileSync(webProjPath, JSON.stringify(webProjJson, null, 2) + '\n', 'utf8');
+
+    // Configure `cache.cacheableTargets` with custom `typecheck` and without `lint` (removing targetDefaults.lint.cache)
+    const cfgPath = path.join(dir, 'nulweld.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.workspace.cache.cacheableTargets = ['build', 'test', 'audit', 'typecheck'];
+    delete cfg.workspace.targetDefaults.lint;
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+
+    let ws = loadWorkspace(dir);
+    assert.equal(ws.projects.web.targets.typecheck.cache, true, 'cacheableTargets must enable custom target caching');
+    assert.equal(ws.projects.web.targets.lint.cache, false, 'omitting target from cacheableTargets must disable default cache');
+
+    let graph = buildProjectGraph(ws);
+    const dataHash1 = computeTaskHash(ws, graph, { projectName: 'web', targetName: 'build', target: ws.projects.web.targets.build });
+    const auditDataHash1 = computeTaskHash(ws, graph, { projectName: 'web', targetName: 'audit', target: ws.projects.web.targets.audit });
+    fs.writeFileSync(dataFile, 'export const DOCS_VERSION = 2;\n', 'utf8');
+    const dataHash2 = computeTaskHash(ws, graph, { projectName: 'web', targetName: 'build', target: ws.projects.web.targets.build });
+    const auditDataHash2 = computeTaskHash(ws, graph, { projectName: 'web', targetName: 'audit', target: ws.projects.web.targets.audit });
+    assert.notEqual(dataHash1, dataHash2, 'Editing apps/<app>/data/* must invalidate build cache hash');
+    assert.notEqual(auditDataHash1, auditDataHash2, 'Editing apps/<app>/data/* must invalidate audit cache hash');
+
+    const testHash1 = computeTaskHash(ws, graph, { projectName: 'web', targetName: 'test', target: ws.projects.web.targets.test });
+    fs.writeFileSync(helperFile, 'export const HELPER_VAL = 2;\n', 'utf8');
+    const testHash2 = computeTaskHash(ws, graph, { projectName: 'web', targetName: 'test', target: ws.projects.web.targets.test });
+    assert.notEqual(testHash1, testHash2, 'Editing local helper imported by external test.options.files must invalidate test hash');
+
+    // Unsafe cache outputs (`.` / `.nulweld` / project root) MUST throw without mutating disk
+    assert.throws(
+      () => writeCacheEntry(ws, 'deadbeef01', { outputs: ['.'], protectedDirs: [ws.projects.web.rootDir] }),
+      /refusing/i
+    );
+    assert.throws(
+      () => writeCacheEntry(ws, 'deadbeef02', { outputs: ['.nulweld'], protectedDirs: [ws.projects.web.rootDir] }),
+      /refusing/i
+    );
+    assert.throws(
+      () => writeCacheEntry(ws, 'deadbeef03', { outputs: ['apps/web'], protectedDirs: [ws.projects.web.rootDir] }),
+      /refusing/i
+    );
+    const fakeEntryDir = path.join(dir, '.nulweld', 'cache', 'deadbeef04');
+    fs.mkdirSync(path.join(fakeEntryDir, 'outputs'), { recursive: true });
+    assert.throws(
+      () => restoreCacheOutputs(ws, { entryDir: fakeEntryDir }, ['.'], { protectedDirs: [ws.projects.web.rootDir] }),
+      /refusing/i
+    );
+    assert.equal(fs.existsSync(path.join(dir, 'nulweld.json')), true, 'Workspace root must never be deleted');
+
+    // 4. Collocated test files inside a library importing an app must NOT create a cycle in `graph.dependencies`
+    fs.writeFileSync(
+      path.join(dir, 'libs', 'iso', 'integration.test.ts'),
+      "import { App } from '../../apps/web/app.tsx';\nexport { App };\n",
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(dir, 'apps', 'web', 'use-iso.ts'),
+      "import { formatDisplayName } from '@fixes/iso';\nexport { formatDisplayName };\n",
+      'utf8'
+    );
+    ws = loadWorkspace(dir);
+    graph = buildProjectGraph(ws);
+    assert.equal(graph.dependencies.iso.has('web'), false, 'Collocated library tests must not add prod graph edges to apps');
+    assert.doesNotThrow(() => topoSortProjects(graph));
+
+    // 5. `/libs/*` hardening: dot-directories, `.d.js -> .d.ts` fallback probe, intra-libs symlinks, and fail-closed on broken manifest
+    const dotSecret = path.join(dir, 'libs', 'iso', '.secret', 'keys.ts');
+    fs.mkdirSync(path.dirname(dotSecret), { recursive: true });
+    fs.writeFileSync(dotSecret, 'export const KEY = "nope";\n', 'utf8');
+    const dtsFile = path.join(dir, 'libs', 'iso', 'types.d.ts');
+    fs.writeFileSync(dtsFile, 'export declare const SECRET_TYPE: string;\n', 'utf8');
+    assert.equal(isBrowserAccessibleLibFile(ws, dotSecret), false, 'Dot-directory inside lib must be rejected');
+
+    let intraSymCreated = false;
+    const intraSymPath = path.join(dir, 'libs', 'iso', 'sneaky-node.ts');
+    try {
+      fs.symlinkSync(path.join(dir, 'libs', 'srv', 'index.ts'), intraSymPath, 'file');
+      intraSymCreated = true;
+    } catch {}
+    if (intraSymCreated) {
+      assert.equal(isBrowserAccessibleLibFile(ws, intraSymPath), false, 'Intra-libs symlink to runtime:node lib must be rejected');
+    }
+
+    const dev = await startDevServer({
+      dir: path.join(dir, 'apps', 'web'),
+      port: 0,
+      workspaceRoot: dir,
+      silent: true,
+    });
+    try {
+      const dotRes = await fetch(`${dev.url}/libs/iso/.secret/keys.ts`);
+      assert.equal(dotRes.status, 403, 'Dot-directory under /libs/* must return 403');
+
+      const djsProbe = await fetch(`${dev.url}/libs/iso/types.d.js`);
+      assert.equal(djsProbe.status, 403, 'Fallback .d.js -> .d.ts probe under /libs/* must return 403');
+
+      if (intraSymCreated) {
+        const symRes = await fetch(`${dev.url}/libs/iso/sneaky-node.ts`);
+        assert.equal(symRes.status, 403, 'Intra-libs symlink to node lib must return 403');
+      }
+
+      // Corrupt a project.json -> dev server /libs/* MUST fail closed (403) and auditProject MUST fail
+      const srvProjPath = path.join(dir, 'libs', 'srv', 'project.json');
+      const srvProjBackup = fs.readFileSync(srvProjPath, 'utf8');
+      fs.writeFileSync(srvProjPath, '{ invalid json', 'utf8');
+      try {
+        const failClosedRes = await fetch(`${dev.url}/libs/iso/index.ts`);
+        assert.equal(failClosedRes.status, 403, 'Broken workspace manifest must fail closed on /libs/*');
+
+        const brokenAudit = auditProject({ dir, silent: true });
+        assert.equal(brokenAudit.ok, false, 'Broken project.json must fail audit instead of skipping boundaries');
+        assert.ok(brokenAudit.violations.some((v) => v.type === 'invalid_manifest'));
+      } finally {
+        fs.writeFileSync(srvProjPath, srvProjBackup, 'utf8');
+      }
+    } finally {
+      await dev.close();
+      if (intraSymCreated) {
+        try { fs.unlinkSync(intraSymPath); } catch {}
+      }
+    }
+
+    // 6. Extensionless workspace lib subpath imports & `/libs/*` static asset strings in production build
+    fs.writeFileSync(path.join(dir, 'libs', 'iso', 'utils.ts'), 'export const UTIL_TAG = "ok";\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'libs', 'iso', 'theme.css'), '.iso-box { display: block; }\n', 'utf8');
+    fs.writeFileSync(
+      path.join(dir, 'apps', 'web', 'subpath-check.ts'),
+      "import { UTIL_TAG } from '@fixes/iso/utils';\nexport const ASSET = '/libs/iso/theme.css';\nexport { UTIL_TAG };\n",
+      'utf8'
+    );
+    const buildSubRes = await buildProject({
+      dir: path.join(dir, 'apps', 'web'),
+      out: path.join(dir, 'dist', 'apps', 'web'),
+      workspaceRoot: dir,
+      silent: true,
+    });
+    assert.ok(
+      buildSubRes.prodImports['@fixes/iso/utils'] &&
+        /^\/libs\/iso\/utils\.[0-9a-f]{8}\.js$/.test(buildSubRes.prodImports['@fixes/iso/utils']),
+      `Expected hashed extensionless subpath import map entry, got: ${JSON.stringify(buildSubRes.prodImports)}`
+    );
+    assert.ok(
+      Object.keys(buildSubRes.manifest).includes('/libs/iso/theme.css'),
+      'Expected /libs/* static asset string token to be traced & hashed in build manifest'
+    );
+
+    // 7. Duplicate `importPath` and escaping `entry` are rejected by `loadWorkspace`
+    const dupLibDir = path.join(dir, 'libs', 'iso-dup');
+    fs.mkdirSync(dupLibDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dupLibDir, 'project.json'),
+      JSON.stringify({ name: 'iso-dup', projectType: 'library', runtime: 'isomorphic', importPath: '@fixes/iso' }),
+      'utf8'
+    );
+    assert.throws(() => loadWorkspace(dir), /Duplicate importPath/i);
+    fs.writeFileSync(
+      path.join(dupLibDir, 'project.json'),
+      JSON.stringify({ name: 'iso-dup', projectType: 'library', runtime: 'isomorphic', importPath: '@fixes/iso-dup', entry: 'libs/iso/index.ts' }),
+      'utf8'
+    );
+    assert.throws(() => loadWorkspace(dir), /Unsafe entry/i);
+    fs.rmSync(dupLibDir, { recursive: true, force: true });
+
+    // 8. Prototype-key names rejected by `generateProject` & `initProject`
+    await assert.rejects(
+      () => generateProject({ generator: 'app', name: 'constructor', appType: 'frontend', dir, silent: true }),
+      /prototype key/i
+    );
+    await assert.rejects(
+      () => initProject({ dir: path.join(dir, 'proto-ws'), preset: 'empty', name: 'prototype', silent: true }),
+      /prototype key/i
+    );
+
+    // 9. `register.mjs` negative cache recovers when `libs/` is created later and refreshes on `project.json` edits
+    const lateWsDir = makeTempDir('nulweld-late-libs-');
+    fs.writeFileSync(
+      path.join(lateWsDir, 'nulweld.json'),
+      JSON.stringify({ name: 'late', workspace: { version: 1, scope: 'late', layout: { libsDir: 'libs' } } }),
+      'utf8'
+    );
+    fs.mkdirSync(path.join(lateWsDir, 'apps', 'a'), { recursive: true });
+    const lateParent = new URL(`file:///${lateWsDir.replace(/\\/g, '/')}/apps/a/index.ts`).href;
+    // Before `libs/` exists -> returns null
+    assert.equal(resolveNodeWorkspaceLibSpecifier('@late/dyn', lateParent), null);
+    // Now create `libs/dyn/` in the same process -> must resolve!
+    const dynDir = path.join(lateWsDir, 'libs', 'dyn');
+    fs.mkdirSync(dynDir, { recursive: true });
+    fs.writeFileSync(path.join(dynDir, 'index.ts'), 'export const v = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(dynDir, 'alt.ts'), 'export const v = 2;\n', 'utf8');
+    fs.writeFileSync(
+      path.join(dynDir, 'project.json'),
+      JSON.stringify({ name: 'dyn', projectType: 'library', runtime: 'isomorphic', importPath: '@late/dyn', entry: 'libs/dyn/index.ts' }),
+      'utf8'
+    );
+    assert.equal(
+      path.resolve(resolveNodeWorkspaceLibSpecifier('@late/dyn', lateParent) || ''),
+      path.join(dynDir, 'index.ts')
+    );
+    // Update `project.json` entry (bump mtime explicitly to handle coarse filesystem timestamp granularity)
+    const dynProjPath = path.join(dynDir, 'project.json');
+    fs.writeFileSync(
+      dynProjPath,
+      JSON.stringify({ name: 'dyn', projectType: 'library', runtime: 'isomorphic', importPath: '@late/dyn', entry: 'libs/dyn/alt.ts' }),
+      'utf8'
+    );
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(dynProjPath, future, future);
+    assert.equal(
+      path.resolve(resolveNodeWorkspaceLibSpecifier('@late/dyn', lateParent) || ''),
+      path.join(dynDir, 'alt.ts')
+    );
+
+    // 10. Git affected: committed cross-project renames affect BOTH projects, invalid explicit refs throw,
+    //     missing default `main` falls back safely to `affectsAll`, and Windows `--files` backslashes normalize
+    const gitDir = makeTempDir('nulweld-git-fixes-');
+    await initProject({ dir: gitDir, preset: 'empty', name: 'gfix', scope: 'gfix', silent: true });
+    await generateProject({ generator: 'app', name: 'one', appType: 'frontend', dir: gitDir, silent: true });
+    await generateProject({ generator: 'app', name: 'two', appType: 'frontend', dir: gitDir, silent: true });
+    fs.writeFileSync(path.join(gitDir, 'apps', 'one', 'moved.ts'), 'export const m = 1;\n', 'utf8');
+
+    const runG = (args) => spawnSync('git', args, { cwd: gitDir, encoding: 'utf8', windowsHide: true });
+    if (runG(['init', '-b', 'main']).status !== 0) {
+      runG(['init']);
+      runG(['checkout', '-b', 'main']);
+    }
+    runG(['config', 'user.email', 'test@nulweld.dev']);
+    runG(['config', 'user.name', 'Nulweld Test']);
+    runG(['add', '.']);
+    assert.equal(runG(['commit', '-m', 'base']).status, 0);
+
+    // Create feature branch with a committed rename `apps/one/moved.ts` -> `apps/two/moved.ts`
+    assert.equal(runG(['checkout', '-b', 'feat-rename']).status, 0);
+    fs.renameSync(path.join(gitDir, 'apps', 'one', 'moved.ts'), path.join(gitDir, 'apps', 'two', 'moved.ts'));
+    runG(['add', '-A']);
+    assert.equal(runG(['commit', '-m', 'move across projects']).status, 0);
+
+    const gWs = loadWorkspace(gitDir);
+    const gGraph = buildProjectGraph(gWs);
+    const committedRenameAff = computeAffectedProjects(gWs, gGraph, { base: 'main', head: 'HEAD' });
+    assert.deepEqual(committedRenameAff.affectedProjects, ['one', 'two']);
+
+    // Explicit invalid base or head ref throws
+    assert.throws(() => computeAffectedProjects(gWs, gGraph, { base: 'no-such-branch', head: 'HEAD' }), /does not exist/i);
+    assert.throws(() => computeAffectedProjects(gWs, gGraph, { base: 'main', head: 'no-such-head' }), /does not exist/i);
+
+    // Windows backslash `--files` normalizes cleanly
+    const winFilesAff = computeAffectedProjects(gWs, gGraph, { files: ['.\\nulweld.json'] });
+    assert.equal(winFilesAff.affectsAll, true);
+
+    // Missing default `main` branch falls back safely to `affectsAll: true` instead of returning `[]`
+    assert.equal(runG(['branch', '-D', 'main']).status, 0);
+    const missingDefaultAff = computeAffectedProjects(gWs, gGraph, {});
+    assert.equal(missingDefaultAff.affectsAll, true);
+    assert.deepEqual(missingDefaultAff.affectedProjects, ['one', 'two']);
+
+    // 11. CLI ergonomics: `nulweld lint <unknown>` and `nulweld build <lib-without-build>` fail non-zero
+    const badLint = spawnSync(process.execPath, [CLI_ENTRY, 'lint', 'nonexistent-proj'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+    });
+    assert.notEqual(badLint.status, 0);
+    assert.match(badLint.stderr, /unknown workspace project/i);
+
+    const badBuild = spawnSync(process.execPath, [CLI_ENTRY, 'build', 'erp-shared'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+    });
+    assert.notEqual(badBuild.status, 0);
+    assert.match(badBuild.stderr, /does not define target "build"/i);
+
+    // 12. Root `nulweld.json` enforces `scope:framework` isolation
+    const repoWs = loadWorkspace(REPO_ROOT);
+    assert.ok(
+      repoWs.boundaries.rules.some(
+        (r) => r.sourceTag === 'scope:framework' && Array.isArray(r.onlyDependOnLibsWithTags) && r.onlyDependOnLibsWithTags.includes('scope:framework')
+      ),
+      'Root nulweld.json must include scope:framework boundary rule'
+    );
+  });
+});

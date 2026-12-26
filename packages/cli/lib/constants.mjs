@@ -177,6 +177,11 @@ export const BOOLEAN_CLI_FLAGS = new Set([
   'force',
   'help',
   'silent',
+  'skip-cache',
+  'affected',
+  'json',
+  'fix',
+  'all',
 ]);
 
 export const HMR_CLIENT_SCRIPT = `<script type="module">

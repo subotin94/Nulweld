@@ -1,0 +1,14 @@
+{
+  "name": "core",
+  "projectType": "library",
+  "runtime": "browser",
+  "sourceRoot": "packages/core",
+  "entry": "packages/core/index.js",
+  "importPath": "@nulweld/web",
+  "tags": ["type:lib", "runtime:browser", "scope:framework"],
+  "targets": {
+    "test": { "executor": "nulweld:test", "options": { "testDir": "tests/core" } },
+    "lint": { "executor": "nulweld:lint" },
+    "audit": { "executor": "nulweld:audit" }
+  }
+}

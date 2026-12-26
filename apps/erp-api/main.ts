@@ -68,7 +68,7 @@ const isMain =
 
 if (isMain) {
   startFullstackServer().catch((err) => {
-    console.error('[demo-fullstack] Failed to start server:', err);
+    console.error('[erp-api] Failed to start server:', err);
     process.exit(1);
   });
 }

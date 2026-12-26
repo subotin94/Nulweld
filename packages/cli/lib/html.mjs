@@ -61,21 +61,22 @@ export function injectBeforeBodyClose(html, snippet) {
 
 export function transformDevHtml(html, resolveImports, npmImports = {}) {
   let result = html;
-  const hasNpm = npmImports && Object.keys(npmImports).length > 0;
   const mergedImports = { ...(npmImports || {}), ...(resolveImports || {}) };
+  const hasMerged = Object.keys(mergedImports).length > 0;
 
   if (!hasImportMapTag(result)) {
-    if (Object.keys(mergedImports).length > 0) {
+    if (hasMerged) {
       const importMapTag = `<script type="importmap">\n${serializeJsonForScript({ imports: mergedImports })}\n  </script>`;
       result = injectIntoHead(result, importMapTag);
     }
-  } else if (hasNpm) {
-    // Merge discovered consumer npm imports into existing HTML importmap without overriding explicit entries
+  } else if (hasMerged) {
+    // Merge discovered workspace lib / nulweld.json / consumer npm imports into existing HTML importmap
+    // without overriding explicit entries declared in the HTML file.
     result = result.replace(IMPORTMAP_TAG_RE, (fullMatch, body) => {
       try {
         const parsed = JSON.parse(body);
         const existing = parsed && typeof parsed.imports === 'object' ? parsed.imports : {};
-        const combined = { ...npmImports, ...existing };
+        const combined = { ...mergedImports, ...existing };
         return `<script type="importmap">\n${serializeJsonForScript({ ...parsed, imports: combined })}\n  </script>`;
       } catch {
         return fullMatch;

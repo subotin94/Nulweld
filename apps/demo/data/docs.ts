@@ -788,9 +788,9 @@ npm run audit
 # 2. Run the entire zero-dep node:test suite
 npm test
 
-# 3. Build static frontend + lowered backend API into dist/
-node packages/cli/nulweld.mjs build demo --out dist
-node packages/cli/nulweld.mjs build demo-fullstack/web --out dist-fullstack --api demo-fullstack/server/main.ts`,
+# 3. Build static frontend + lowered backend API into dist/apps/*
+node packages/cli/nulweld.mjs build demo
+node packages/cli/nulweld.mjs build erp-api`,
         },
       },
     ],

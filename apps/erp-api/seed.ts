@@ -1,5 +1,5 @@
-import { eq, type DataSource } from '../../packages/orm/index.js';
-import { PasswordService } from '../../packages/server/index.js';
+import { eq, type DataSource } from '@nulweld/orm';
+import { PasswordService } from '@nulweld/server';
 import {
   ADMIN_PERMISSIONS,
   CustomerEntity,

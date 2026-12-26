@@ -1,124 +1,39 @@
 import { createTypedClient, HttpError } from '@nulweld/http';
-import { s } from '@nulweld/schema';
-import type { Infer } from '@nulweld/schema';
+import {
+  CreateOrderFormSchema,
+  type AuthUser,
+  type CreateOrderFormValues,
+  type CustomerSummary,
+  type CustomersListResponse,
+  type LoginResponse,
+  type OrderCurrency,
+  type OrderDto,
+  type OrderItemDto,
+  type OrderRealtimeMessage,
+  type OrderStatus,
+  type OrdersListResponse,
+  type PersonaInfo,
+  type PersonasResponse,
+  type RealtimeTicketResponse,
+} from '@workspace/erp-shared';
 
-export type OrderStatus = 'draft' | 'confirmed' | 'shipped' | 'cancelled';
-export type OrderCurrency = 'EUR' | 'USD';
-
-export interface AuthUser {
-  id: string;
-  email: string;
-  fullName: string;
-  role: 'ADMIN' | 'VIEWER' | string;
-  permissions: string[];
-  active: boolean;
-  createdAt?: string;
-}
-
-export interface LoginResponse {
-  accessToken: string;
-  tokenType: 'Bearer';
-  user: AuthUser;
-}
-
-export interface CustomerSummary {
-  id: string;
-  name: string;
-  email: string;
-  company: string;
-  tier: 'standard' | 'priority' | 'enterprise';
-  orderCount: number;
-  orderVolume: string | null;
-  primaryCurrency?: string | null;
-  orderTotalsByCurrency?: Record<string, string>;
-  createdAt?: string;
-}
-
-export interface PersonaInfo {
-  key: 'admin' | 'viewer';
-  label: string;
-  fullName: string;
-  email: string;
-  role: string;
-  description: string;
-}
-
-export interface PersonasResponse {
-  demoMode: boolean;
-  personas: PersonaInfo[];
-}
-
-export interface RealtimeTicketResponse {
-  ticket: string;
-  expiresIn: number;
-}
-
-export interface OrderItemDto {
-  id: string;
-  orderId?: string;
-  sku: string;
-  description: string;
-  quantity: number;
-  unitPrice: string;
-}
-
-export interface OrderDto {
-  id: string;
-  orderNumber: string;
-  customerId: string;
-  status: OrderStatus;
-  totalAmount: string;
-  currency: OrderCurrency;
-  notes: string | null;
-  version: number;
-  createdAt: string;
-  updatedAt: string;
-  deletedAt: string | null;
-  customer?: {
-    id: string;
-    name: string;
-    email: string;
-    company: string;
-    tier: string;
-  } | null;
-  items?: OrderItemDto[];
-}
-
-export interface OrdersListResponse {
-  items: OrderDto[];
-  total: number;
-  page: number;
-  pageSize: number;
-}
-
-export interface CustomersListResponse {
-  items: CustomerSummary[];
-  total: number;
-}
-
-export interface OrderRealtimeMessage {
-  type: 'connected' | 'order.created' | 'order.confirmed' | 'order.deleted' | 'order.restored' | 'order.updated' | 'pong';
-  orderId?: string;
-  orderNumber?: string;
-  status?: string;
-  version?: number;
-  actor?: string;
-  room?: string;
-  timestamp: string;
-}
-
-export const CreateOrderFormSchema = s.object({
-  orderNumber: s.string().trim().min(3, 'Order number must be at least 3 characters').max(64),
-  customerId: s.string().uuid('Please choose a valid customer'),
-  currency: s.enum(['EUR', 'USD'] as const).default('EUR'),
-  sku: s.string().trim().min(2, 'SKU is required').max(64),
-  description: s.string().trim().min(3, 'Item description is required').max(200),
-  quantity: s.coerce.number().int().min(1, 'Quantity must be at least 1'),
-  unitPrice: s.coerce.number().positive('Unit price must be greater than 0'),
-  notes: s.string().max(1000).optional(),
-});
-
-export type CreateOrderFormValues = Infer<typeof CreateOrderFormSchema>;
+export {
+  CreateOrderFormSchema,
+  type AuthUser,
+  type CreateOrderFormValues,
+  type CustomerSummary,
+  type CustomersListResponse,
+  type LoginResponse,
+  type OrderCurrency,
+  type OrderDto,
+  type OrderItemDto,
+  type OrderRealtimeMessage,
+  type OrderStatus,
+  type OrdersListResponse,
+  type PersonaInfo,
+  type PersonasResponse,
+  type RealtimeTicketResponse,
+};
 
 export interface FullstackApiContracts {
   auth: {

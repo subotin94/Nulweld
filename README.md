@@ -9,8 +9,8 @@
 - **0 External Dependencies** (0 `dependencies`, 0 `devDependencies`, 0 `node_modules`, 0 lockfiles, 0 `reflect-metadata` across all 12 `@nulweld/*` packages!)
 - **First-Class Classes & Decorators end-to-end** — `@Component`, `@Signal`, `@Computed`, `@Effect`, `@Injectable`, `@Inject` on the frontend; `class-validator` / `class-transformer` DTOs (`@IsString`, `@MinLength`, `@Min`, `@IsEnum`, `@ValidateNested`, `plainToInstance`, `validate`, `classToSchema`); TypeORM-style `@Entity` / `@Column` / `@ManyToOne`; and NestJS-style `@Module` / `@Controller` / `@Get` / `@Post` / `@Body(CreateOrderDto)` / `@RequirePermissions` on the backend!
 - **Complete Reactive Core & 30/30 Fluent UI Components** — `@nulweld/web` includes Class Components (`@Component`, `@Signal`, `@Computed`, `@Effect`, `@Inject`), unified frontend/backend `inject()`, `ErrorBoundary`, `Portal`, `Show`, `For`, `createId`, `ssrSignal`, `onInit`/`afterViewInit`/`onDestroy`, `onMount`, and `onCleanup`; `@nulweld/ui` ships all 30 Resolve Components (`RcAutocomplete`, `RcDatepicker`, `RcFileUpload`, `RcInfiniteScroll`, `RcTree`, `RcVirtualScroll`, and 24 more) in modular `components/*.js` files!
-- **`npm start` & `npm run start:fullstack` work out of the box** — zero `npm install` step required! `npm start` launches the official Nulweld framework website & interactive docs portal (`demo/`); `npm run start:fullstack` launches the full-stack ERP Orders showcase (`demo-fullstack/`).
-- **Zero-Dep Project Scaffolding** — `nulweld init [dir] [--template frontend|fullstack] [--render ssr|spa|api-only] [--yes]` (or interactive TTY wizard) scaffolds a ready-to-run, audit-clean project in seconds.
+- **`npm start` & `npm run start:fullstack` work out of the box** — zero `npm install` step required! `npm start` launches the official Nulweld framework website & interactive docs portal (`apps/demo/`); `npm run start:fullstack` launches the full-stack ERP Orders workspace apps (`apps/erp-web/` + `apps/erp-api/` + `libs/erp-shared/`).
+- **Native Nx-Class Zero-Dep Workspace & Scaffolding** — `nulweld init [dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--yes]` always scaffolds a structured `apps/` + `libs/` workspace with `nulweld generate|g app|lib`, project dependency graph (`nulweld graph`), task runner (`nulweld run` / `run-many`), local computation cache (`.nulweld/cache`), git `affected`, and enforced tag-based module boundaries!
 - **Publishable `@nulweld/*` npm packages** with 0 transitive dependencies and optional consumer `node_modules` ESM auto-resolution.
 
 ---
@@ -39,16 +39,20 @@ npm start
 # 2. Start the full-stack ERP Orders demo (frontend dev server + backend watcher + HTTP/WS proxy)
 npm run start:fullstack
 
-# 3. Scaffold a new zero-dependency project (interactive wizard, or pass --template/--render/--yes)
-node packages/cli/nulweld.mjs init my-app --template fullstack --render ssr --yes
+# 3. Scaffold a new zero-dependency workspace (interactive wizard, or pass --preset/--render/--yes)
+node packages/cli/nulweld.mjs init my-workspace --preset fullstack --render ssr --yes
 
-# 4. Run the full test suite (Node built-in test runner)
+# 4. Inspect workspace projects & dependency graph, or run affected tasks
+npm run graph
+npm run affected:test
+
+# 5. Run the full test suite (Node built-in test runner)
 npm test
 
-# 5. Verify 0-dependency purity & strict browser vs Node import boundaries
+# 6. Verify 0-dependency purity & strict workspace/runtime import boundaries
 npm run audit
 
-# 6. Create a content-hashed production build (add --api <serverEntry> for full-stack build)
+# 7. Create a content-hashed production build (or build all workspace apps via npm run build:all)
 npm run build
 
 # 7. Re-sync & recompile all 30 real Resolve Components stylesheets from @resolve-components/theme SCSS
@@ -59,13 +63,13 @@ npm run sync:styles
 
 ## Live Showcases Included
 
-- **`demo/` — Official Nulweld Framework Website & Interactive Documentation Portal (`npm start`):**
+- **`apps/demo/` — Official Nulweld Framework Website & Interactive Documentation Portal (`npm start`):**
   - `/` **Home** — Framework hero, zero-dependency metrics, interactive Signals & Fluent UI showcase, architecture overview, and package matrix.
   - `/docs` & `/docs/:slug` **Interactive Documentation** — Full guides covering Getting Started, Signals & Class Components, Primitives (`ErrorBoundary`, `Portal`, `Show`, `For`), Router/i18n/HTTP, Schema, ORM, Server, DevTools/Admin, and CLI.
   - `/components` **30-Component Gallery** — Live interactive demos for all 30 `@nulweld/ui` components (including `RcAutocomplete`, `RcDatepicker`, `RcFileUpload`, `RcInfiniteScroll`, `RcTree`, `RcVirtualScroll`) with Light/Dark theme switching.
   - `/playground` **Interactive Labs** — Live reactive Signals, Schema validation, and UI state experiments, plus global `Ctrl+K` Quick Search across docs and components.
-- **`demo-fullstack/` — Flagship Full-Stack ERP Orders Showcase (`npm run start:fullstack`):**
-  - End-to-end SQLite ORM entities, JWT Auth + RBAC, RFC 6455 WebSockets & SSE live updates, `@nulweld/devtools` (`/__devtools`), and `@nulweld/admin` (`/admin`).
+- **`apps/erp-web/` + `apps/erp-api/` + `libs/erp-shared/` — Flagship Full-Stack ERP Orders Workspace Showcase (`npm run start:fullstack`):**
+  - Shared isomorphic DTOs, schemas & types in `libs/erp-shared` (`@workspace/erp-shared`), Fluent Light/Dark SPA in `apps/erp-web`, and NestJS-style SQLite ORM, JWT Auth + RBAC, RFC 6455 WebSockets & SSE, `@nulweld/devtools` (`/__devtools`), and `@nulweld/admin` (`/admin`) in `apps/erp-api`.
 
 ---
 
@@ -73,14 +77,14 @@ npm run sync:styles
 
 | Guide / Reference | Focus |
 | --- | --- |
-| [Getting Started](docs/GETTING_STARTED.md) | Prerequisites (Node 24 LTS), zero-install philosophy, `demo-fullstack/` walkthrough, and building a full-stack feature end-to-end |
+| [Getting Started](docs/GETTING_STARTED.md) | Prerequisites (Node 24 LTS), zero-install philosophy, ERP full-stack workspace walkthrough (`apps/erp-web`, `apps/erp-api`, `libs/erp-shared`), and building a feature end-to-end |
 | [Server Guide](docs/SERVER_GUIDE.md) | `@nulweld/server`: DI & strict modules, Radix/`URLPattern` routing, pipeline, Auth & RBAC, SSE & RFC 6455 WebSockets, Scheduler, Logger, Testing, and optional Decorator mode |
 | [ORM Guide](docs/ORM_GUIDE.md) | `@nulweld/orm`: Entities, relations, QueryBuilder, `sql` tag, `AsyncLocalStorage` transactions, optimistic locking, scopes, SQLite/PostgreSQL/MySQL drivers, migrations, and seeders |
 | [Schema & RPC Guide](docs/SCHEMA_AND_RPC.md) | `@nulweld/schema` validation, coercion, Standard Schema v1 (`~standard`), JSON Schema, `entity.toSchema()`, and `@nulweld/http` typed RPC clients |
 | [DevTools & Admin Guide](docs/DEVTOOLS_AND_ADMIN.md) | `@nulweld/devtools` Fluent API Explorer / Entity Graph / DI Inspector and `@nulweld/admin` RBAC-hardened CRUD & TSX extensions |
-| [CLI & Deployment Guide](docs/CLI_AND_DEPLOYMENT.md) | Complete `@nulweld/cli` reference (`init`, `dev`, `server`, `build --api`, `db:*`, `add`, `test`, `audit`), single-port deployment, Node 24 LTS & security checklists |
+| [CLI & Deployment Guide](docs/CLI_AND_DEPLOYMENT.md) | Complete `@nulweld/cli` reference (`init`, `generate`, `run`, `run-many`, `affected`, `graph`, `dev`, `server`, `build`, `db:*`, `add`, `test`, `audit`), single-port deployment, Node 24 LTS & security checklists |
 | [Backend Architecture Specification](docs/BACKEND_ARCHITECTURE.md) | High-level architectural design and invariants for the backend, ORM, and plugins |
-| [Full-Stack Demo Guide](demo-fullstack/README.md) | Running `demo-fullstack/`, demo credentials, endpoints, architecture map, and E2E tests |
+| [Full-Stack ERP Demo Guide](apps/erp-api/README.md) | Running `erp-web` + `erp-api` + `erp-shared`, demo credentials, endpoints, architecture map, and E2E tests |
 
 ### Package READMEs (All 12 `@nulweld/*` Packages)
 

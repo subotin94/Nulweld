@@ -12,7 +12,7 @@ import { withMockDOM } from './_mock-dom.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '../..');
-const DEMO_DIR = path.join(ROOT_DIR, 'demo');
+const DEMO_DIR = path.join(ROOT_DIR, 'apps', 'demo');
 const TOKENS_CSS = fs.readFileSync(
   path.join(ROOT_DIR, 'packages', 'styles', 'tokens.css'),
   'utf8',
