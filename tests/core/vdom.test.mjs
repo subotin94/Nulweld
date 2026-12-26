@@ -4,24 +4,26 @@ import {
   h,
   html,
   Fragment,
+  Component,
+  Signal,
+  Computed,
+  Effect,
   signal,
   computed,
   batch,
-  useState,
-  useEffect,
-  useMemo,
-  useRef,
-  useSignal,
-  useComputed,
+  afterViewInit,
   createContext,
-  useContext,
+  getContext,
+  inject,
   render,
   renderToString,
   hydrate,
+  __applyClassDecorators,
+  __applyMemberDecorators,
 } from '../../packages/core/index.js';
 import { MockDocument, parseSsrHtmlInto } from './_mock-dom.mjs';
 
-describe('vdom — mount, patch, props, hooks, auto-tracking signals, keyed diff & hydration', () => {
+describe('vdom — mount, patch, props, Class Components, auto-tracking signals, keyed diff & hydration', () => {
   it('mounts, updates, handles props (class/className, style, booleans, form value, events, refs), and cleans up on unmount', () => {
     const doc = new MockDocument();
     const container = doc.createElement('div');
@@ -115,7 +117,7 @@ describe('vdom — mount, patch, props, hooks, auto-tracking signals, keyed diff
     assert.equal(cbRefCalls[cbRefCalls.length - 1], null);
   });
 
-  it('supports useState, useEffect, useMemo, useRef, useSignal, useComputed, and auto-batched event handlers', () => {
+  it('supports Class Component @Signal, @Computed, @Effect, signal(), computed(), and auto-batched event handlers', () => {
     const doc = new MockDocument();
     const container = doc.createElement('div');
 
@@ -123,34 +125,42 @@ describe('vdom — mount, patch, props, hooks, auto-tracking signals, keyed diff
     let memoRuns = 0;
     const effectLog = [];
 
-    function Counter() {
-      renderCount++;
-      const [a, setA] = useState(() => 1);
-      const [b, setB] = useState(10);
-      const localSig = useSignal(5);
-      const localComp = useComputed(() => localSig.value * 2);
-      const ref = useRef(0);
-      ref.current++;
+    class CounterBase extends Component {
+      a = 1;
+      b = 10;
+      localSig = signal(5);
+      localComp = computed(() => this.localSig.value * 2);
+      renderRef = { current: 0 };
 
-      const memoVal = useMemo(() => {
+      get memoVal() {
         memoRuns++;
-        return a * 100;
-      }, [a]);
+        return this.a * 100;
+      }
 
-      useEffect(() => {
-        effectLog.push(`mount:${a}`);
-        return () => effectLog.push(`cleanup:${a}`);
-      }, [a]);
+      watchA() {
+        const cur = this.a;
+        effectLog.push(`mount:${cur}`);
+        return () => effectLog.push(`cleanup:${cur}`);
+      }
 
-      return html`
-        <div>
-          <span id="out">${a}-${b}-${memoVal}-${localComp.value}-${ref.current}</span>
-          <button id="both" onClick=${() => { setA((x) => x + 1); setB((x) => x + 1); }}>Both</button>
-          <button id="onlyB" onClick=${() => setB((x) => x + 1)}>OnlyB</button>
-          <button id="sig" onClick=${() => { localSig.value += 1; }}>Sig</button>
-        </div>
-      `;
+      render() {
+        renderCount++;
+        this.renderRef.current++;
+        return html`
+          <div>
+            <span id="out">${this.a}-${this.b}-${this.memoVal}-${this.localComp.value}-${this.renderRef.current}</span>
+            <button id="both" onClick=${() => { this.a += 1; this.b += 1; }}>Both</button>
+            <button id="onlyB" onClick=${() => { this.b += 1; }}>OnlyB</button>
+            <button id="sig" onClick=${() => { this.localSig.value += 1; }}>Sig</button>
+          </div>
+        `;
+      }
     }
+    __applyMemberDecorators([Signal()], CounterBase.prototype, 'a', undefined);
+    __applyMemberDecorators([Signal()], CounterBase.prototype, 'b', undefined);
+    __applyMemberDecorators([Computed()], CounterBase.prototype, 'memoVal', Object.getOwnPropertyDescriptor(CounterBase.prototype, 'memoVal'));
+    __applyMemberDecorators([Effect()], CounterBase.prototype, 'watchA', Object.getOwnPropertyDescriptor(CounterBase.prototype, 'watchA'));
+    const Counter = __applyClassDecorators([Component()], CounterBase);
 
     render(h(Counter), container);
     assert.equal(container.querySelector('#out').textContent, '1-10-100-10-1');
@@ -158,21 +168,21 @@ describe('vdom — mount, patch, props, hooks, auto-tracking signals, keyed diff
     assert.equal(memoRuns, 1);
     assert.deepEqual(effectLog, ['mount:1']);
 
-    // Two setState calls inside one click handler coalesce into ONE render
+    // Two @Signal writes inside one click handler coalesce into ONE render
     container.querySelector('#both').dispatchEvent('click');
     assert.equal(renderCount, 2);
     assert.equal(memoRuns, 2);
     assert.equal(container.querySelector('#out').textContent, '2-11-200-10-2');
     assert.deepEqual(effectLog, ['mount:1', 'cleanup:1', 'mount:2']);
 
-    // Changing only `b` does NOT recompute `memoVal` or re-run `a`-dependent useEffect
+    // Changing only `b` does NOT recompute `memoVal` or re-run `a`-dependent @Effect
     container.querySelector('#onlyB').dispatchEvent('click');
     assert.equal(renderCount, 3);
     assert.equal(memoRuns, 2);
     assert.equal(container.querySelector('#out').textContent, '2-12-200-10-3');
     assert.deepEqual(effectLog, ['mount:1', 'cleanup:1', 'mount:2']);
 
-    // Updating local useSignal re-renders component via auto-tracking
+    // Updating local signal() re-renders component via auto-tracking
     container.querySelector('#sig').dispatchEvent('click');
     assert.equal(renderCount, 4);
     assert.equal(container.querySelector('#out').textContent, '2-12-200-12-4');
@@ -273,14 +283,16 @@ describe('vdom — mount, patch, props, hooks, auto-tracking signals, keyed diff
     assert.equal(container.textContent, 'AB');
   });
 
-  it('supports createContext and useContext (default, nested providers, dynamic updates, explicit undefined)', () => {
+  it('supports createContext and getContext / inject (default, nested providers, dynamic updates, explicit undefined)', () => {
     const doc = new MockDocument();
     const container = doc.createElement('div');
 
     const ThemeCtx = createContext('default-theme');
 
     function Display() {
-      const val = useContext(ThemeCtx);
+      const val = getContext(ThemeCtx);
+      const viaInject = inject(ThemeCtx);
+      assert.strictEqual(val, viaInject);
       return html`<span>${String(val)}</span>`;
     }
 
@@ -321,13 +333,15 @@ describe('vdom — mount, patch, props, hooks, auto-tracking signals, keyed diff
       { id: 'd', label: 'Delta' },
     ]);
 
-    function Row({ item }) {
-      const [note, setNote] = useState(item.label);
-      return html`
-        <li data-id=${item.id}>
-          <input value=${note} onInput=${(e) => setNote(e.target.value)} />
-        </li>
-      `;
+    class Row extends Component {
+      note = signal(this.props.item.label);
+      render() {
+        return html`
+          <li data-id=${this.props.item.id}>
+            <input value=${this.note.value} onInput=${(e) => { this.note.value = e.target.value; }} />
+          </li>
+        `;
+      }
     }
 
     function List() {
@@ -385,9 +399,9 @@ describe('vdom — mount, patch, props, hooks, auto-tracking signals, keyed diff
     let hydratedEffectRan = false;
 
     function Page() {
-      useEffect(() => {
+      afterViewInit(() => {
         hydratedEffectRan = true;
-      }, []);
+      });
       return html`
         <main>
           <p>Count is ${count.value}!</p>
@@ -475,22 +489,26 @@ describe('vdom — mount, patch, props, hooks, auto-tracking signals, keyed diff
     assert.equal(dlg.open, true);
   });
 
-  it('does not freeze components after non-batched async useState updates', async () => {
+  it('does not freeze components after non-batched async signal updates', async () => {
     const doc = new MockDocument();
     const container = doc.createElement('div');
     let externalSetter = null;
     let renders = 0;
 
-    function AsyncCounter() {
-      renders++;
-      const [count, setCount] = useState(0);
-      externalSetter = setCount;
-      return html`
-        <div>
-          <span id="val">${count}</span>
-          <button id="inc" onClick=${() => setCount((c) => c + 1)}>+</button>
-        </div>
-      `;
+    class AsyncCounter extends Component {
+      count = signal(0);
+      render() {
+        renders++;
+        externalSetter = (next) => {
+          this.count.value = typeof next === 'function' ? next(this.count.peek()) : next;
+        };
+        return html`
+          <div>
+            <span id="val">${this.count.value}</span>
+            <button id="inc" onClick=${() => { this.count.value += 1; }}>+</button>
+          </div>
+        `;
+      }
     }
 
     render(h(AsyncCounter), container);
@@ -610,9 +628,9 @@ describe('vdom — mount, patch, props, hooks, auto-tracking signals, keyed diff
     // Subsequent render() must still flush commit effects normally (commitDepth must be 0, not -1)
     let effectRan = false;
     function Good() {
-      useEffect(() => {
+      afterViewInit(() => {
         effectRan = true;
-      }, []);
+      });
       return html`<p>recovered</p>`;
     }
     const okContainer = doc.createElement('div');
@@ -628,9 +646,9 @@ describe('vdom — mount, patch, props, hooks, auto-tracking signals, keyed diff
     let siblingEffectRan = false;
 
     function SiblingWithEffect() {
-      useEffect(() => {
+      afterViewInit(() => {
         siblingEffectRan = true;
-      }, []);
+      });
       return html`<span>ok</span>`;
     }
     function Bomb() {
@@ -671,31 +689,38 @@ describe('vdom — mount, patch, props, hooks, auto-tracking signals, keyed diff
     assert.equal(sig._subs.size, 0);
   });
 
-  it('recomputes useComputed() on prop and useState changes as well as signal changes', () => {
+  it('recomputes @Computed() on prop, @Signal, and external signal changes', () => {
     const doc = new MockDocument();
     const container = doc.createElement('div');
     const base = signal(10);
     let setBonus = null;
 
-    function Calc({ factor }) {
-      const [bonus, _setBonus] = useState(1);
-      setBonus = _setBonus;
-      const total = useComputed(() => base.value * factor + bonus);
-      return html`<span id="total">${total.value}</span>`;
+    class CalcBase extends Component {
+      bonus = 1;
+      get total() {
+        return base.value * this.props.factor + this.bonus;
+      }
+      render() {
+        setBonus = (next) => { this.bonus = next; };
+        return html`<span id="total">${this.total}</span>`;
+      }
     }
+    __applyMemberDecorators([Signal()], CalcBase.prototype, 'bonus', undefined);
+    __applyMemberDecorators([Computed()], CalcBase.prototype, 'total', Object.getOwnPropertyDescriptor(CalcBase.prototype, 'total'));
+    const Calc = __applyClassDecorators([Component()], CalcBase);
 
     render(h(Calc, { factor: 2 }), container);
     assert.equal(container.querySelector('#total').textContent, '21');
 
-    // Prop change must invalidate useComputed
+    // Prop change must invalidate @Computed
     render(h(Calc, { factor: 5 }), container);
     assert.equal(container.querySelector('#total').textContent, '51');
 
-    // useState change must invalidate useComputed
+    // @Signal change must invalidate @Computed
     setBonus(7);
     assert.equal(container.querySelector('#total').textContent, '57');
 
-    // Signal change continues to work
+    // External signal change continues to work
     base.value = 20;
     assert.equal(container.querySelector('#total').textContent, '107');
 

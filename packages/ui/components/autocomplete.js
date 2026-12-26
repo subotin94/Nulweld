@@ -6,13 +6,13 @@
  * Zero external dependencies; browser-safe.
  */
 
-import { h, useContext, useState, useEffect, useRef } from '../../core/index.js';
+import { h, Component, signal, computed, effect, batch, getContext } from '../../core/index.js';
 import {
   cx,
   unwrap,
   isSignalLike,
   valuesEqual,
-  useUiId,
+  createUiId,
   computeFixedOverlayStyle,
   FieldContext,
 } from './shared.js';
@@ -89,532 +89,590 @@ function firstEnabledIndex(opts) {
  *   [key: string]: any
  * }} [props]
  */
-export function RcAutocomplete(props = {}) {
-  const {
-    id,
-    name,
-    value,
-    defaultValue = '',
-    options = [],
-    placeholder = '',
-    size = 'md',
-    status = 'default',
-    disabled = false,
-    readonly = false,
-    required = false,
-    loading = false,
-    loadingText = 'Loading...',
-    emptyText = 'No results found',
-    clearable = true,
-    clearAriaLabel = 'Clear value',
-    openOnFocus = true,
-    minChars = 0,
-    debounceMs = 0,
-    filterFn,
-    renderOption,
-    onInput,
-    onChange,
-    onSelect,
-    onSearch,
-    onClear,
-    onFocus,
-    onBlur,
-    class: cls,
-    className,
-    ...rest
-  } = props;
+export class RcAutocomplete extends Component {
+  /** @type {{ current: any }} */
+  hostRef = { current: null };
+  /** @type {{ current: any }} */
+  inputRef = { current: null };
+  /** @type {any} */
+  debounceTimer = null;
+  typing = false;
+  lastExternal = '';
+  uid = createUiId('rc-ac');
 
-  const field = useContext(FieldContext);
-  const hostRef = useRef(/** @type {any} */ (null));
-  const inputRef = useRef(/** @type {any} */ (null));
-  const debounceRef = useRef(/** @type {any} */ (null));
-  const typingRef = useRef(false);
-  const uid = useUiId('rc-ac');
-  const listboxId = `${uid}-listbox`;
+  internalText = signal('');
+  selectedValue = signal(/** @type {string | number | undefined} */ (undefined));
+  open = signal(false);
+  focused = signal(false);
+  activeIndex = signal(-1);
+  overlayStyle = signal(/** @type {Record<string, string | number> | null} */ (null));
+  isLockedSignal = computed(() => {
+    const props = this.props || {};
+    return Boolean(unwrap(props.disabled ?? false)) || Boolean(props.readonly ?? false);
+  });
+  isOpenSignal = computed(() => this._computeIsOpen());
 
-  const resolvedOptions = normalizeOptions(unwrap(options));
-  const isDisabled = Boolean(unwrap(disabled));
-  const isLoading = Boolean(unwrap(loading));
-  const isSignalValue = isSignalLike(value);
-  const isControlled =
-    value !== undefined &&
-    (isSignalValue || typeof onInput === 'function' || typeof onChange === 'function');
-
-  const initialText = (() => {
-    const raw = value !== undefined ? unwrap(value) : defaultValue;
-    if (raw === null || raw === undefined) return '';
-    const str = String(raw);
+  onInit() {
+    const props = this.props || {};
+    const resolvedOptions = normalizeOptions(unwrap(props.options ?? []));
+    const raw = props.value !== undefined ? unwrap(props.value) : (props.defaultValue ?? '');
+    const str = raw === null || raw === undefined ? '' : String(raw);
     const matched = resolvedOptions.find((o) => valuesEqual(o.value, str));
-    return matched ? matched.label : str;
-  })();
-
-  const [internalText, setInternalText] = useState(initialText);
-  const [selectedValue, setSelectedValue] = useState(
-    /** @type {string | number | undefined} */ (value !== undefined ? unwrap(value) : undefined),
-  );
-  const [open, setOpen] = useState(false);
-  const [focused, setFocused] = useState(false);
-  const [activeIndex, setActiveIndex] = useState(-1);
-  const [overlayStyle, setOverlayStyle] = useState(
-    /** @type {Record<string, string | number> | null} */ (null),
-  );
-
-  const rawExternalValue = isControlled ? unwrap(value) : undefined;
-  const externalStr =
-    rawExternalValue === null || rawExternalValue === undefined ? '' : String(rawExternalValue);
-  const lastExternalRef = useRef(externalStr);
-  if (lastExternalRef.current !== externalStr) {
-    lastExternalRef.current = externalStr;
-    typingRef.current = false;
-  }
-  const matchedExternalOpt = isControlled && !typingRef.current
-    ? resolvedOptions.find((o) => valuesEqual(o.value, externalStr))
-    : null;
-  const usesSignalDraft = isControlled && isSignalValue && typeof onInput !== 'function' && typeof onChange !== 'function' && typingRef.current;
-  const currentText = usesSignalDraft
-    ? internalText
-    : isControlled
-      ? matchedExternalOpt
-        ? matchedExternalOpt.label
-        : externalStr
-      : internalText;
-
-  const effectiveSelectedValue = isControlled ? rawExternalValue : selectedValue;
-  const hasValue = currentText.length > 0;
-  const minLen = Math.max(0, Number(minChars) || 0);
-  const isOpen = open && !isDisabled && !readonly && currentText.length >= minLen;
-
-  // Filter options locally unless filterFn === null (async server-filtered mode)
-  const visibleOptions = (() => {
-    if (filterFn === null) return resolvedOptions;
-    const q = currentText.trim();
-    if (!q) return resolvedOptions;
-    if (typeof filterFn === 'function') {
-      return resolvedOptions.filter((opt) => filterFn(opt, currentText));
-    }
-    const lower = q.toLowerCase();
-    return resolvedOptions.filter(
-      (opt) =>
-        opt.label.toLowerCase().includes(lower) ||
-        (opt.description && opt.description.toLowerCase().includes(lower)),
-    );
-  })();
-
-  // Derive always-valid active option index synchronously (never points to a disabled option)
-  const firstEnabled = firstEnabledIndex(visibleOptions);
-  const effectiveActiveIndex =
-    activeIndex >= 0 && activeIndex < visibleOptions.length && !visibleOptions[activeIndex]?.disabled
-      ? activeIndex
-      : firstEnabled;
-
-  // Clean up debounce timer on unmount
-  useEffect(() => {
-    return () => {
-      if (debounceRef.current !== null) {
-        clearTimeout(debounceRef.current);
-        debounceRef.current = null;
-      }
-    };
-  }, []);
-
-  // Close when disabled becomes true
-  useEffect(() => {
-    if ((isDisabled || readonly) && open) {
-      setOpen(false);
-    }
-  }, [isDisabled, readonly, open]);
-
-  // Viewport-anchored fixed positioning so dropdown escapes overflow:hidden cards/dialogs
-  useEffect(() => {
-    if (!isOpen) {
-      setOverlayStyle(null);
-      return;
-    }
-    const updatePos = () => {
-      setOverlayStyle(computeFixedOverlayStyle(inputRef.current || hostRef.current, { matchWidth: true }));
-    };
-    updatePos();
-    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('scroll', updatePos, true);
-      window.addEventListener('resize', updatePos);
-      return () => {
-        if (typeof window.removeEventListener === 'function') {
-          window.removeEventListener('scroll', updatePos, true);
-          window.removeEventListener('resize', updatePos);
-        }
-      };
-    }
-  }, [isOpen]);
-
-  // Outside click closes popup
-  useEffect(() => {
-    if (!isOpen || typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
-      return;
-    }
-    /** @param {any} e */
-    function onDocMouseDown(e) {
-      const host = hostRef.current;
-      if (host && typeof host.contains === 'function' && !host.contains(e.target)) {
-        typingRef.current = false;
-        setOpen(false);
-        setFocused(false);
-      }
-    }
-    document.addEventListener('mousedown', onDocMouseDown);
-    return () => {
-      if (typeof document.removeEventListener === 'function') {
-        document.removeEventListener('mousedown', onDocMouseDown);
-      }
-    };
-  }, [isOpen]);
-
-  /** @param {string} q */
-  function scheduleSearch(q) {
-    if (typeof onSearch !== 'function') return;
-    if (debounceRef.current !== null) {
-      clearTimeout(debounceRef.current);
-      debounceRef.current = null;
-    }
-    const ms = Math.max(0, Number(debounceMs) || 0);
-    if (ms > 0) {
-      debounceRef.current = setTimeout(() => {
-        debounceRef.current = null;
-        onSearch(q);
-      }, ms);
-    } else {
-      onSearch(q);
-    }
+    this.internalText.value = matched ? matched.label : str;
+    this.selectedValue.value = props.value !== undefined ? unwrap(props.value) : undefined;
+    const isSignalValue = isSignalLike(props.value);
+    const isControlled =
+      props.value !== undefined &&
+      (isSignalValue || typeof props.onInput === 'function' || typeof props.onChange === 'function');
+    const rawExt = isControlled ? unwrap(props.value) : undefined;
+    this.lastExternal = rawExt === null || rawExt === undefined ? '' : String(rawExt);
   }
 
-  /** @param {number} dir */
-  function moveActive(dir) {
-    const n = visibleOptions.length;
-    if (n === 0) return;
-    let idx = effectiveActiveIndex;
-    for (let step = 0; step < n; step++) {
-      if (idx < 0 || idx >= n) {
-        idx = dir > 0 ? 0 : n - 1;
-      } else {
-        idx = (idx + dir + n) % n;
+  _computeIsOpen() {
+    const props = this.props || {};
+    const isDisabled = Boolean(unwrap(props.disabled ?? false));
+    const readonly = Boolean(props.readonly ?? false);
+    const minLen = Math.max(0, Number(props.minChars ?? 0) || 0);
+    const resolvedOptions = normalizeOptions(unwrap(props.options ?? []));
+    const isSignalValue = isSignalLike(props.value);
+    const isControlled =
+      props.value !== undefined &&
+      (isSignalValue || typeof props.onInput === 'function' || typeof props.onChange === 'function');
+    const rawExt = isControlled ? unwrap(props.value) : undefined;
+    const externalStr = rawExt === null || rawExt === undefined ? '' : String(rawExt);
+    const isTyping = this.typing && this.lastExternal === externalStr;
+    const matchedExternalOpt = isControlled && !isTyping
+      ? resolvedOptions.find((o) => valuesEqual(o.value, externalStr))
+      : null;
+    const usesSignalDraft =
+      isControlled && isSignalValue && typeof props.onInput !== 'function' && typeof props.onChange !== 'function' && isTyping;
+    const currentText = usesSignalDraft
+      ? this.internalText.value
+      : isControlled
+        ? matchedExternalOpt
+          ? matchedExternalOpt.label
+          : externalStr
+        : this.internalText.value;
+    return this.open.value && !isDisabled && !readonly && currentText.length >= minLen;
+  }
+
+  afterViewInit() {
+    const disposeDisabled = effect(() => {
+      if (this.isLockedSignal.value && this.open.value) {
+        this.open.value = false;
       }
-      if (!visibleOptions[idx].disabled) {
-        setActiveIndex(idx);
+    });
+
+    const disposePos = effect(() => {
+      if (!this.isOpenSignal.value) {
+        this.overlayStyle.value = null;
         return;
       }
-    }
-  }
-
-  /** @param {{ value: string | number, label: string, disabled: boolean, icon?: string, description?: string }} opt */
-  function selectOption(opt) {
-    if (!opt || opt.disabled || isDisabled) return;
-    typingRef.current = false;
-    if (!isControlled) {
-      setInternalText(opt.label);
-    }
-    setSelectedValue(opt.value);
-    setOpen(false);
-    if (typeof onSelect === 'function') onSelect(opt);
-    if (typeof onChange === 'function') onChange(String(opt.value), opt);
-  }
-
-  /** @param {any} e */
-  function handleInput(e) {
-    if (isDisabled || readonly) return;
-    const next = String(e?.target?.value ?? '');
-    typingRef.current = true;
-    if (!isControlled || (isSignalValue && typeof onInput !== 'function' && typeof onChange !== 'function')) {
-      setInternalText(next);
-    }
-    setSelectedValue(undefined);
-    if (next.length >= minLen) {
-      setOpen(true);
-      setActiveIndex(-1);
-    } else {
-      setOpen(false);
-    }
-    if (typeof onInput === 'function') onInput(next, e);
-    if (typeof onChange === 'function') onChange(next, undefined);
-    scheduleSearch(next);
-  }
-
-  /** @param {any} e */
-  function handleClear(e) {
-    if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
-    if (isDisabled || readonly) return;
-    typingRef.current = false;
-    if (debounceRef.current !== null) {
-      clearTimeout(debounceRef.current);
-      debounceRef.current = null;
-    }
-    if (!isControlled) {
-      setInternalText('');
-    }
-    setSelectedValue(undefined);
-    setActiveIndex(-1);
-    setOpen(false);
-    if (typeof onClear === 'function') onClear();
-    if (typeof onInput === 'function') onInput('', e);
-    if (typeof onChange === 'function') onChange('', undefined);
-    if (typeof onSearch === 'function') onSearch('');
-    if (inputRef.current && typeof inputRef.current.focus === 'function') {
-      inputRef.current.focus();
-    }
-  }
-
-  /** @param {any} e */
-  function handleKeyDown(e) {
-    if (isDisabled || readonly) return;
-    const key = e.key;
-    if (key === 'ArrowDown') {
-      e.preventDefault();
-      if (!isOpen) {
-        if (currentText.length >= minLen) {
-          setOpen(true);
-          setActiveIndex(firstEnabledIndex(visibleOptions));
-        }
-      } else {
-        moveActive(1);
-      }
-      return;
-    }
-    if (key === 'ArrowUp') {
-      e.preventDefault();
-      if (!isOpen) {
-        if (currentText.length >= minLen) {
-          setOpen(true);
-          let last = -1;
-          for (let i = visibleOptions.length - 1; i >= 0; i--) {
-            if (!visibleOptions[i].disabled) {
-              last = i;
-              break;
-            }
+      const updatePos = () => {
+        this.overlayStyle.value = computeFixedOverlayStyle(this.inputRef.current || this.hostRef.current, { matchWidth: true });
+      };
+      updatePos();
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('scroll', updatePos, true);
+        window.addEventListener('resize', updatePos);
+        return () => {
+          if (typeof window.removeEventListener === 'function') {
+            window.removeEventListener('scroll', updatePos, true);
+            window.removeEventListener('resize', updatePos);
           }
-          setActiveIndex(last);
+        };
+      }
+    });
+
+    const disposeOutside = effect(() => {
+      if (!this.isOpenSignal.value || typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+        return;
+      }
+      /** @param {any} e */
+      const onDocMouseDown = (e) => {
+        const host = this.hostRef.current;
+        if (host && typeof host.contains === 'function' && !host.contains(e.target)) {
+          this.typing = false;
+          batch(() => {
+            this.open.value = false;
+            this.focused.value = false;
+          });
         }
-      } else {
-        moveActive(-1);
-      }
-      return;
-    }
-    if (key === 'Home' && isOpen) {
-      e.preventDefault();
-      setActiveIndex(firstEnabledIndex(visibleOptions));
-      return;
-    }
-    if (key === 'End' && isOpen) {
-      e.preventDefault();
-      for (let i = visibleOptions.length - 1; i >= 0; i--) {
-        if (!visibleOptions[i].disabled) {
-          setActiveIndex(i);
-          break;
+      };
+      document.addEventListener('mousedown', onDocMouseDown);
+      return () => {
+        if (typeof document.removeEventListener === 'function') {
+          document.removeEventListener('mousedown', onDocMouseDown);
         }
+      };
+    });
+
+    return () => {
+      disposeOutside();
+      disposePos();
+      disposeDisabled();
+      if (this.debounceTimer !== null) {
+        clearTimeout(this.debounceTimer);
+        this.debounceTimer = null;
       }
-      return;
-    }
-    if (key === 'Enter' && isOpen && !isLoading) {
-      const opt = effectiveActiveIndex >= 0 ? visibleOptions[effectiveActiveIndex] : null;
-      if (opt && !opt.disabled) {
-        e.preventDefault();
-        selectOption(opt);
-      }
-      return;
-    }
-    if (key === 'Escape') {
-      if (isOpen) {
-        e.preventDefault();
-        setOpen(false);
-      }
-      return;
-    }
-    if (key === 'Tab') {
-      if (isOpen) {
-        setOpen(false);
-      }
-    }
+    };
   }
 
-  const effectiveStatus =
-    status && status !== 'default'
-      ? status
-      : field?.invalid || field?.error
-        ? 'danger'
-        : field?.warningHint
-          ? 'warning'
-          : field?.successHint
-            ? 'success'
-            : 'default';
-
-  const inputId = id ?? field?.forId;
-  const activeOptionId =
-    isOpen &&
-    !isLoading &&
-    effectiveActiveIndex >= 0 &&
-    visibleOptions[effectiveActiveIndex] &&
-    !visibleOptions[effectiveActiveIndex].disabled
-      ? `${uid}-opt-${effectiveActiveIndex}`
-      : undefined;
-
-  /** @type {Record<string, any>} */
-  const hostRest = {};
-  /** @type {Record<string, any>} */
-  const inputRest = {};
-  for (const [k, v] of Object.entries(rest)) {
-    if (k.startsWith('aria-') || k === 'autocomplete' || k === 'autoComplete' || k === 'autofocus' || k === 'autoFocus') {
-      inputRest[k] = v;
-    } else {
-      hostRest[k] = v;
-    }
-  }
-
-  return h(
-    'rc-autocomplete',
-    {
-      ...hostRest,
-      ref: hostRef,
-      class: cx(
-        'rc-autocomplete',
-        hasValue && clearable && 'rc-autocomplete-has-value',
-        isOpen && 'rc-autocomplete-open',
-        isLoading && 'rc-autocomplete-loading',
-        cls,
-        className,
-      ),
-    },
-    isLoading
-      ? h(
-          'span',
-          { class: 'rc-autocomplete-inline-spinner', 'aria-hidden': 'true' },
-          h(RcSpinner, { size: 'sm', status: 'primary' }),
-        )
-      : null,
-    h('input', {
-      'aria-labelledby':
-        !inputRest['aria-label'] && !inputRest['aria-labelledby'] && !inputId
-          ? field?.labelId
-          : undefined,
-      'aria-describedby': field?.describedById,
-      'aria-invalid': effectiveStatus === 'danger' ? 'true' : undefined,
-      ...inputRest,
-      ref: inputRef,
-      id: inputId,
+  render() {
+    const {
+      id,
       name,
-      rcInput: '',
-      type: 'text',
-      role: 'combobox',
-      'aria-autocomplete': 'list',
-      'aria-haspopup': 'listbox',
-      'aria-expanded': isOpen ? 'true' : 'false',
-      'aria-controls': isOpen ? listboxId : undefined,
-      'aria-activedescendant': activeOptionId,
-      autocomplete: inputRest.autocomplete ?? inputRest.autoComplete ?? 'off',
-      class: cx(
-        'rc-input',
-        `rc-input-${size}`,
-        effectiveStatus !== 'default' && `rc-input-${effectiveStatus}`,
-        focused && 'rc-input-focused',
-      ),
-      value: currentText,
-      placeholder,
-      disabled: isDisabled,
-      readOnly: readonly,
-      required,
-      onInput: handleInput,
-      onKeyDown: handleKeyDown,
-      onFocus: (/** @type {any} */ e) => {
-        setFocused(true);
-        if (openOnFocus && !isDisabled && !readonly && currentText.length >= minLen) {
-          setOpen(true);
-          setActiveIndex(firstEnabledIndex(visibleOptions));
+      value,
+      defaultValue = '',
+      options = [],
+      placeholder = '',
+      size = 'md',
+      status = 'default',
+      disabled = false,
+      readonly = false,
+      required = false,
+      loading = false,
+      loadingText = 'Loading...',
+      emptyText = 'No results found',
+      clearable = true,
+      clearAriaLabel = 'Clear value',
+      openOnFocus = true,
+      minChars = 0,
+      debounceMs = 0,
+      filterFn,
+      renderOption,
+      onInput,
+      onChange,
+      onSelect,
+      onSearch,
+      onClear,
+      onFocus,
+      onBlur,
+      class: cls,
+      className,
+      ...rest
+    } = this.props || {};
+
+    const field = getContext(FieldContext);
+    const uid = this.uid;
+    const listboxId = `${uid}-listbox`;
+
+    const resolvedOptions = normalizeOptions(unwrap(options));
+    const isDisabled = Boolean(unwrap(disabled));
+    const isLoading = Boolean(unwrap(loading));
+    const isSignalValue = isSignalLike(value);
+    const isControlled =
+      value !== undefined &&
+      (isSignalValue || typeof onInput === 'function' || typeof onChange === 'function');
+
+    const internalText = this.internalText.value;
+    const selectedValue = this.selectedValue.value;
+    const open = this.open.value;
+    const focused = this.focused.value;
+    const activeIndex = this.activeIndex.value;
+    const overlayStyle = this.overlayStyle.value;
+
+    const rawExternalValue = isControlled ? unwrap(value) : undefined;
+    const externalStr =
+      rawExternalValue === null || rawExternalValue === undefined ? '' : String(rawExternalValue);
+    if (this.lastExternal !== externalStr) {
+      this.lastExternal = externalStr;
+      this.typing = false;
+    }
+    const matchedExternalOpt = isControlled && !this.typing
+      ? resolvedOptions.find((o) => valuesEqual(o.value, externalStr))
+      : null;
+    const usesSignalDraft = isControlled && isSignalValue && typeof onInput !== 'function' && typeof onChange !== 'function' && this.typing;
+    const currentText = usesSignalDraft
+      ? internalText
+      : isControlled
+        ? matchedExternalOpt
+          ? matchedExternalOpt.label
+          : externalStr
+        : internalText;
+
+    const effectiveSelectedValue = isControlled ? rawExternalValue : selectedValue;
+    const hasValue = currentText.length > 0;
+    const minLen = Math.max(0, Number(minChars) || 0);
+    const isOpen = open && !isDisabled && !readonly && currentText.length >= minLen;
+
+    const visibleOptions = (() => {
+      if (filterFn === null) return resolvedOptions;
+      const q = currentText.trim();
+      if (!q) return resolvedOptions;
+      if (typeof filterFn === 'function') {
+        return resolvedOptions.filter((opt) => filterFn(opt, currentText));
+      }
+      const lower = q.toLowerCase();
+      return resolvedOptions.filter(
+        (opt) =>
+          opt.label.toLowerCase().includes(lower) ||
+          (opt.description && opt.description.toLowerCase().includes(lower)),
+      );
+    })();
+
+    const firstEnabled = firstEnabledIndex(visibleOptions);
+    const effectiveActiveIndex =
+      activeIndex >= 0 && activeIndex < visibleOptions.length && !visibleOptions[activeIndex]?.disabled
+        ? activeIndex
+        : firstEnabled;
+
+    /** @param {string} q */
+    const scheduleSearch = (q) => {
+      if (typeof onSearch !== 'function') return;
+      if (this.debounceTimer !== null) {
+        clearTimeout(this.debounceTimer);
+        this.debounceTimer = null;
+      }
+      const ms = Math.max(0, Number(debounceMs) || 0);
+      if (ms > 0) {
+        this.debounceTimer = setTimeout(() => {
+          this.debounceTimer = null;
+          onSearch(q);
+        }, ms);
+      } else {
+        onSearch(q);
+      }
+    };
+
+    /** @param {number} dir */
+    const moveActive = (dir) => {
+      const n = visibleOptions.length;
+      if (n === 0) return;
+      let idx = effectiveActiveIndex;
+      for (let step = 0; step < n; step++) {
+        if (idx < 0 || idx >= n) {
+          idx = dir > 0 ? 0 : n - 1;
+        } else {
+          idx = (idx + dir + n) % n;
         }
-        if (typeof onFocus === 'function') onFocus(e);
+        if (!visibleOptions[idx].disabled) {
+          this.activeIndex.value = idx;
+          return;
+        }
+      }
+    };
+
+    /** @param {{ value: string | number, label: string, disabled: boolean, icon?: string, description?: string }} opt */
+    const selectOption = (opt) => {
+      if (!opt || opt.disabled || isDisabled) return;
+      this.typing = false;
+      batch(() => {
+        if (!isControlled) {
+          this.internalText.value = opt.label;
+        }
+        this.selectedValue.value = opt.value;
+        this.open.value = false;
+      });
+      if (typeof onSelect === 'function') onSelect(opt);
+      if (typeof onChange === 'function') onChange(String(opt.value), opt);
+    };
+
+    /** @param {any} e */
+    const handleInput = (e) => {
+      if (isDisabled || readonly) return;
+      const next = String(e?.target?.value ?? '');
+      this.typing = true;
+      batch(() => {
+        if (!isControlled || (isSignalValue && typeof onInput !== 'function' && typeof onChange !== 'function')) {
+          this.internalText.value = next;
+        }
+        this.selectedValue.value = undefined;
+        if (next.length >= minLen) {
+          this.open.value = true;
+          this.activeIndex.value = -1;
+        } else {
+          this.open.value = false;
+        }
+      });
+      if (typeof onInput === 'function') onInput(next, e);
+      if (typeof onChange === 'function') onChange(next, undefined);
+      scheduleSearch(next);
+    };
+
+    /** @param {any} e */
+    const handleClear = (e) => {
+      if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+      if (isDisabled || readonly) return;
+      this.typing = false;
+      if (this.debounceTimer !== null) {
+        clearTimeout(this.debounceTimer);
+        this.debounceTimer = null;
+      }
+      batch(() => {
+        if (!isControlled) {
+          this.internalText.value = '';
+        }
+        this.selectedValue.value = undefined;
+        this.activeIndex.value = -1;
+        this.open.value = false;
+      });
+      if (typeof onClear === 'function') onClear();
+      if (typeof onInput === 'function') onInput('', e);
+      if (typeof onChange === 'function') onChange('', undefined);
+      if (typeof onSearch === 'function') onSearch('');
+      if (this.inputRef.current && typeof this.inputRef.current.focus === 'function') {
+        this.inputRef.current.focus();
+      }
+    };
+
+    /** @param {any} e */
+    const handleKeyDown = (e) => {
+      if (isDisabled || readonly) return;
+      const key = e.key;
+      if (key === 'ArrowDown') {
+        e.preventDefault();
+        if (!isOpen) {
+          if (currentText.length >= minLen) {
+            this.open.value = true;
+            this.activeIndex.value = firstEnabledIndex(visibleOptions);
+          }
+        } else {
+          moveActive(1);
+        }
+        return;
+      }
+      if (key === 'ArrowUp') {
+        e.preventDefault();
+        if (!isOpen) {
+          if (currentText.length >= minLen) {
+            this.open.value = true;
+            let last = -1;
+            for (let i = visibleOptions.length - 1; i >= 0; i--) {
+              if (!visibleOptions[i].disabled) {
+                last = i;
+                break;
+              }
+            }
+            this.activeIndex.value = last;
+          }
+        } else {
+          moveActive(-1);
+        }
+        return;
+      }
+      if (key === 'Home' && isOpen) {
+        e.preventDefault();
+        this.activeIndex.value = firstEnabledIndex(visibleOptions);
+        return;
+      }
+      if (key === 'End' && isOpen) {
+        e.preventDefault();
+        for (let i = visibleOptions.length - 1; i >= 0; i--) {
+          if (!visibleOptions[i].disabled) {
+            this.activeIndex.value = i;
+            break;
+          }
+        }
+        return;
+      }
+      if (key === 'Enter' && isOpen && !isLoading) {
+        const opt = effectiveActiveIndex >= 0 ? visibleOptions[effectiveActiveIndex] : null;
+        if (opt && !opt.disabled) {
+          e.preventDefault();
+          selectOption(opt);
+        }
+        return;
+      }
+      if (key === 'Escape') {
+        if (isOpen) {
+          e.preventDefault();
+          this.open.value = false;
+        }
+        return;
+      }
+      if (key === 'Tab') {
+        if (isOpen) {
+          this.open.value = false;
+        }
+      }
+    };
+
+    const effectiveStatus =
+      status && status !== 'default'
+        ? status
+        : field?.invalid || field?.error
+          ? 'danger'
+          : field?.warningHint
+            ? 'warning'
+            : field?.successHint
+              ? 'success'
+              : 'default';
+
+    const inputId = id ?? field?.forId;
+    const activeOptionId =
+      isOpen &&
+      !isLoading &&
+      effectiveActiveIndex >= 0 &&
+      visibleOptions[effectiveActiveIndex] &&
+      !visibleOptions[effectiveActiveIndex].disabled
+        ? `${uid}-opt-${effectiveActiveIndex}`
+        : undefined;
+
+    /** @type {Record<string, any>} */
+    const hostRest = {};
+    /** @type {Record<string, any>} */
+    const inputRest = {};
+    for (const [k, v] of Object.entries(rest)) {
+      if (k.startsWith('aria-') || k === 'autocomplete' || k === 'autoComplete' || k === 'autofocus' || k === 'autoFocus') {
+        inputRest[k] = v;
+      } else {
+        hostRest[k] = v;
+      }
+    }
+
+    return h(
+      'rc-autocomplete',
+      {
+        ...hostRest,
+        ref: this.hostRef,
+        class: cx(
+          'rc-autocomplete',
+          hasValue && clearable && 'rc-autocomplete-has-value',
+          isOpen && 'rc-autocomplete-open',
+          isLoading && 'rc-autocomplete-loading',
+          cls,
+          className,
+        ),
       },
-      onBlur: (/** @type {any} */ e) => {
-        setFocused(false);
-        typingRef.current = false;
-        if (typeof onBlur === 'function') onBlur(e);
-      },
-    }),
-    clearable && hasValue && !isDisabled && !readonly
-      ? h(
-          'button',
-          {
-            type: 'button',
-            class: 'rc-autocomplete-clear',
-            'aria-label': clearAriaLabel,
-            onMouseDown: (/** @type {any} */ e) => {
-              if (e && typeof e.preventDefault === 'function') e.preventDefault();
+      isLoading
+        ? h(
+            'span',
+            { class: 'rc-autocomplete-inline-spinner', 'aria-hidden': 'true' },
+            h(RcSpinner, { size: 'sm', status: 'primary' }),
+          )
+        : null,
+      h('input', {
+        'aria-labelledby':
+          !inputRest['aria-label'] && !inputRest['aria-labelledby'] && !inputId
+            ? field?.labelId
+            : undefined,
+        'aria-describedby': field?.describedById,
+        'aria-invalid': effectiveStatus === 'danger' ? 'true' : undefined,
+        ...inputRest,
+        ref: this.inputRef,
+        id: inputId,
+        name,
+        rcInput: '',
+        type: 'text',
+        role: 'combobox',
+        'aria-autocomplete': 'list',
+        'aria-haspopup': 'listbox',
+        'aria-expanded': isOpen ? 'true' : 'false',
+        'aria-controls': isOpen ? listboxId : undefined,
+        'aria-activedescendant': activeOptionId,
+        autocomplete: inputRest.autocomplete ?? inputRest.autoComplete ?? 'off',
+        class: cx(
+          'rc-input',
+          `rc-input-${size}`,
+          effectiveStatus !== 'default' && `rc-input-${effectiveStatus}`,
+          focused && 'rc-input-focused',
+        ),
+        value: currentText,
+        placeholder,
+        disabled: isDisabled,
+        readOnly: readonly,
+        required,
+        onInput: handleInput,
+        onKeyDown: handleKeyDown,
+        onFocus: (/** @type {any} */ e) => {
+          batch(() => {
+            this.focused.value = true;
+            if (openOnFocus && !isDisabled && !readonly && currentText.length >= minLen) {
+              this.open.value = true;
+              this.activeIndex.value = firstEnabledIndex(visibleOptions);
+            }
+          });
+          if (typeof onFocus === 'function') onFocus(e);
+        },
+        onBlur: (/** @type {any} */ e) => {
+          this.focused.value = false;
+          this.typing = false;
+          if (typeof onBlur === 'function') onBlur(e);
+        },
+      }),
+      clearable && hasValue && !isDisabled && !readonly
+        ? h(
+            'button',
+            {
+              type: 'button',
+              class: 'rc-autocomplete-clear',
+              'aria-label': clearAriaLabel,
+              onMouseDown: (/** @type {any} */ e) => {
+                if (e && typeof e.preventDefault === 'function') e.preventDefault();
+              },
+              onClick: handleClear,
             },
-            onClick: handleClear,
-          },
-          h(RcIcon, { name: 'close', size: '14px' }),
-        )
-      : null,
-    isOpen
-      ? h(
-          'div',
-          {
-            id: listboxId,
-            role: 'listbox',
-            class: cx(
-              'rc-select-panel',
-              'rc-autocomplete-panel',
-              'rc-select-overlay-panel',
-              overlayStyle && 'rc-overlay-fixed',
-            ),
-            style: overlayStyle || undefined,
-          },
-          isLoading
-            ? h(
-                'div',
-                { class: 'rc-autocomplete-loading-indicator', role: 'status' },
-                h(RcSpinner, { size: 'sm', status: 'primary' }),
-                h('span', { class: 'rc-autocomplete-loading-text' }, loadingText),
-              )
-            : visibleOptions.length === 0
-              ? h('div', { class: 'rc-select-no-options' }, emptyText)
-              : visibleOptions.map((opt, idx) => {
-                  const isActive = idx === effectiveActiveIndex && !opt.disabled;
-                  const isSelected =
-                    effectiveSelectedValue !== undefined &&
-                    (valuesEqual(effectiveSelectedValue, opt.value) ||
-                      valuesEqual(effectiveSelectedValue, opt.label));
-                  return h(
-                    'div',
-                    {
-                      key: `${String(opt.value)}-${idx}`,
-                      id: `${uid}-opt-${idx}`,
-                      role: 'option',
-                      'aria-selected': isSelected ? 'true' : 'false',
-                      'aria-disabled': opt.disabled ? 'true' : undefined,
-                      class: cx(
-                        'rc-select-option',
-                        isActive && 'rc-select-option-active',
-                        isSelected && 'rc-select-option-selected',
-                        opt.disabled && 'rc-select-option-disabled',
-                      ),
-                      onMouseEnter: () => {
-                        if (!opt.disabled) setActiveIndex(idx);
+            h(RcIcon, { name: 'close', size: '14px' }),
+          )
+        : null,
+      isOpen
+        ? h(
+            'div',
+            {
+              id: listboxId,
+              role: 'listbox',
+              class: cx(
+                'rc-select-panel',
+                'rc-autocomplete-panel',
+                'rc-select-overlay-panel',
+                overlayStyle && 'rc-overlay-fixed',
+              ),
+              style: overlayStyle || undefined,
+            },
+            isLoading
+              ? h(
+                  'div',
+                  { class: 'rc-autocomplete-loading-indicator', role: 'status' },
+                  h(RcSpinner, { size: 'sm', status: 'primary' }),
+                  h('span', { class: 'rc-autocomplete-loading-text' }, loadingText),
+                )
+              : visibleOptions.length === 0
+                ? h('div', { class: 'rc-select-no-options' }, emptyText)
+                : visibleOptions.map((opt, idx) => {
+                    const isActive = idx === effectiveActiveIndex && !opt.disabled;
+                    const isSelected =
+                      effectiveSelectedValue !== undefined &&
+                      (valuesEqual(effectiveSelectedValue, opt.value) ||
+                        valuesEqual(effectiveSelectedValue, opt.label));
+                    return h(
+                      'div',
+                      {
+                        key: `${String(opt.value)}-${idx}`,
+                        id: `${uid}-opt-${idx}`,
+                        role: 'option',
+                        'aria-selected': isSelected ? 'true' : 'false',
+                        'aria-disabled': opt.disabled ? 'true' : undefined,
+                        class: cx(
+                          'rc-select-option',
+                          isActive && 'rc-select-option-active',
+                          isSelected && 'rc-select-option-selected',
+                          opt.disabled && 'rc-select-option-disabled',
+                        ),
+                        onMouseEnter: () => {
+                          if (!opt.disabled) this.activeIndex.value = idx;
+                        },
+                        onMouseDown: (/** @type {any} */ e) => {
+                          if (e && typeof e.preventDefault === 'function') e.preventDefault();
+                        },
+                        onClick: () => selectOption(opt),
                       },
-                      onMouseDown: (/** @type {any} */ e) => {
-                        if (e && typeof e.preventDefault === 'function') e.preventDefault();
-                      },
-                      onClick: () => selectOption(opt),
-                    },
-                    typeof renderOption === 'function'
-                      ? renderOption(opt, { active: isActive, selected: isSelected })
-                      : [
-                          opt.icon
-                            ? h(
-                                'span',
-                                { class: 'rc-select-option-icon', 'aria-hidden': 'true' },
-                                h(RcIcon, { name: opt.icon, size: '16px' }),
-                              )
-                            : null,
-                          h('span', { class: 'rc-select-option-label' }, opt.label),
-                        ],
-                  );
-                }),
-        )
-      : null,
-  );
+                      typeof renderOption === 'function'
+                        ? renderOption(opt, { active: isActive, selected: isSelected })
+                        : [
+                            opt.icon
+                              ? h(
+                                  'span',
+                                  { class: 'rc-select-option-icon', 'aria-hidden': 'true' },
+                                  h(RcIcon, { name: opt.icon, size: '16px' }),
+                                )
+                              : null,
+                            h('span', { class: 'rc-select-option-label' }, opt.label),
+                          ],
+                    );
+                  }),
+          )
+        : null,
+    );
+  }
 }

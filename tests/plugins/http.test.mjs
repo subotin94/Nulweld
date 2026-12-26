@@ -1,8 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { h, createApp, renderToString } from '../../packages/core/index.js';
-import { createHttpClient, useHttp, HttpError, HTTP_TOKEN } from '../../packages/http/index.js';
+import { h, createApp, inject, renderToString } from '../../packages/core/index.js';
+import { createHttpClient, HttpError, HTTP_TOKEN } from '../../packages/http/index.js';
 
 function makeResponse(body, { status = 200, statusText = 'OK', headers = {} } = {}) {
   const isObj = body !== null && typeof body === 'object' && typeof body !== 'string';
@@ -200,12 +200,12 @@ describe('@nulweld/http — requests, JSON, interceptors & errors', () => {
     );
   });
 
-  it('installs as Nulweld plugin and exposes client via useHttp()', () => {
+  it('installs as Nulweld plugin and exposes client via inject(HTTP_TOKEN)', () => {
     const http = createHttpClient({ baseUrl: '/api' });
     let injected = null;
 
     const Probe = () => {
-      injected = useHttp();
+      injected = inject(HTTP_TOKEN);
       return h('span', null, injected ? 'ready' : 'missing');
     };
 
@@ -217,12 +217,12 @@ describe('@nulweld/http — requests, JSON, interceptors & errors', () => {
     assert.ok(htmlStr.includes('ready'));
   });
 
-  it('throws a descriptive error if useHttp() is called without installing the plugin', () => {
+  it('throws a descriptive error if inject(HTTP_TOKEN) is called without installing the plugin', () => {
     const Bad = () => {
-      useHttp();
+      inject(HTTP_TOKEN);
       return h('div', null, 'nope');
     };
-    assert.throws(() => renderToString(createApp(Bad)), /requires createHttpClient\(\)/);
+    assert.throws(() => renderToString(createApp(Bad)), /No provider found/);
   });
 
   it('strips sensitive defaultHeaders and credentials on cross-origin URLs relative to baseUrl and places query params before #hash', async () => {

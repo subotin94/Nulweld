@@ -500,7 +500,7 @@ export const COMPONENTS_CATALOG: readonly ComponentCatalogItem[] = [
   // ── Overlays (3) ───────────────────────────────────────────────────────────
   {
     slug: 'dialog',
-    symbol: 'RcDialogHost / useDialog',
+    symbol: 'RcDialogHost / DIALOG_TOKEN',
     title: 'Dialog',
     category: 'overlays',
     hostSelector: 'rc-dialog',
@@ -515,7 +515,7 @@ export const COMPONENTS_CATALOG: readonly ComponentCatalogItem[] = [
   },
   {
     slug: 'toast',
-    symbol: 'RcToastHost / useToast',
+    symbol: 'RcToastHost / TOAST_TOKEN',
     title: 'Toast',
     category: 'overlays',
     hostSelector: 'rc-toast',

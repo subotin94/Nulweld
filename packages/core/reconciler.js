@@ -45,6 +45,8 @@ import {
   createClassComponentInstance,
   computePropChanges,
   runClassInitLifecycle,
+  pushContextInjectionFrame,
+  popInjectionFrame,
 } from './hooks.js';
 
 /** @type {WeakMap<any, { instance: any }>} Root container instance registry shared with `hydrate.js`. */
@@ -578,7 +580,7 @@ export function createErrorBoundaryReset(inst) {
 // ---------------------------------------------------------------------------
 
 /**
- * Schedule an isolated re-render of a component instance (via `useState` / `forceUpdate`).
+ * Schedule an isolated re-render of a component instance (via `forceUpdate`).
  * Participates in `signals.js` batch/flush queue sorted by tree depth.
  * @param {any} inst
  */
@@ -621,6 +623,7 @@ export function rerenderComponent(inst) {
     const prevCtx = renderState.currentContext;
     renderState.currentComponent = inst;
     renderState.currentContext = inst.context;
+    pushContextInjectionFrame(inst.context);
     inst.hookIndex = 0;
     inst.pendingEffectSlots = [];
 
@@ -630,6 +633,7 @@ export function rerenderComponent(inst) {
         ? inst.scope.run(() => normalizeRenderResult(inst.classInstance.render()))
         : inst.scope.run(() => normalizeRenderResult(inst.type(inst.props)));
     } finally {
+      popInjectionFrame();
       renderState.currentComponent = prevComp;
       renderState.currentContext = prevCtx;
     }
@@ -891,6 +895,7 @@ export function mountInstance(item, parentDom, anchor, context, isSvg, depth, pa
     const prevCtx = renderState.currentContext;
     renderState.currentComponent = inst;
     renderState.currentContext = context;
+    pushContextInjectionFrame(context);
     let rendered;
     try {
       if (isClass) {
@@ -933,6 +938,7 @@ export function mountInstance(item, parentDom, anchor, context, isSvg, depth, pa
       }
       throw err;
     } finally {
+      popInjectionFrame();
       renderState.currentComponent = prevComp;
       renderState.currentContext = prevCtx;
     }
@@ -1563,31 +1569,35 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
         if (inst.ref) applyRef(inst.ref, inst.classInstance);
       }
       updateInstanceProps(inst.classInstance, nextItem.props, inst.scope);
-      if (hasCustomLifecycle(inst.classInstance, 'onChanges')) {
-        const changes = computePropChanges(prevProps, nextItem.props, false);
-        if (changes) {
-          untrack(() => inst.classInstance.onChanges(changes, prevProps));
-        }
-      }
-      if (inst.pendingTask) {
-        cancelTask(inst.pendingTask);
-        inst.pendingTask = null;
-      }
     }
 
     const prevComp = renderState.currentComponent;
     const prevCtx = renderState.currentContext;
     renderState.currentComponent = inst;
     renderState.currentContext = context;
+    pushContextInjectionFrame(context);
     inst.hookIndex = 0;
     inst.pendingEffectSlots = [];
 
     let nextRendered;
     try {
+      if (inst.isClass && inst.classInstance) {
+        if (hasCustomLifecycle(inst.classInstance, 'onChanges')) {
+          const changes = computePropChanges(prevProps, nextItem.props, false);
+          if (changes) {
+            untrack(() => inst.classInstance.onChanges(changes, prevProps));
+          }
+        }
+        if (inst.pendingTask) {
+          cancelTask(inst.pendingTask);
+          inst.pendingTask = null;
+        }
+      }
       nextRendered = inst.isClass
         ? inst.scope.run(() => normalizeRenderResult(inst.classInstance.render()))
         : inst.scope.run(() => normalizeRenderResult(inst.type(inst.props)));
     } finally {
+      popInjectionFrame();
       renderState.currentComponent = prevComp;
       renderState.currentContext = prevCtx;
     }

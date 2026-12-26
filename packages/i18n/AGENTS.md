@@ -5,7 +5,7 @@ Zero-dependency, signal-reactive internationalization plugin for Nulweld built o
 ## Imports
 
 ```js
-import { createI18n, useI18n, I18N_TOKEN } from '@nulweld/i18n'; // or '../i18n/index.js'
+import { createI18n, I18N_TOKEN } from '@nulweld/i18n'; // or '../i18n/index.js'
 ```
 
 ## Setup
@@ -38,8 +38,11 @@ app.mount('#app');
 Because `locale` is a Resolve `signal`, calling `t(...)`, `formatNumber(...)`, `formatCurrency(...)`, or `formatDate(...)` inside a functional component automatically subscribes that component to locale changes:
 
 ```js
+import { inject, html } from '@nulweld/web';
+import { I18N_TOKEN } from '@nulweld/i18n';
+
 function Header() {
-  const { t, locale, availableLocales, setLocale, formatCurrency } = useI18n();
+  const { t, locale, availableLocales, setLocale, formatCurrency } = inject(I18N_TOKEN);
   return html`
     <h1>${t('APP.GREETING', { name: 'Ana' })}</h1>
     <span>${formatCurrency(1299.5, 'EUR')}</span>
@@ -61,4 +64,4 @@ function Header() {
 - `i18n.formatNumber(val, opts?)` — Reactive wrapper over `Intl.NumberFormat`.
 - `i18n.formatCurrency(val, currency, opts?)` — Reactive wrapper over `Intl.NumberFormat` with `style: 'currency'`.
 - `i18n.formatDate(date, opts?)` — Reactive wrapper over `Intl.DateTimeFormat`.
-- `useI18n()` — Injects the active `I18nPlugin` via `I18N_TOKEN`.
+- `I18N_TOKEN` — DI token registered by `app.use(i18n)`; resolve via `inject(I18N_TOKEN)` from `@nulweld/web`.

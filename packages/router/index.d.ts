@@ -128,7 +128,5 @@ export interface LinkProps extends Omit<AnchorHTMLAttributes, 'href' | 'children
 export declare const ROUTER_TOKEN: InjectionToken<RouterPlugin>;
 
 export declare function createRouter(options: RouterOptions): RouterPlugin;
-export declare function useRouter(): RouterPlugin;
-export declare function useRoute(): RouteState;
 export declare function RouterView(props?: RouterViewProps): VNode | null;
 export declare function Link(props: LinkProps): VNode;

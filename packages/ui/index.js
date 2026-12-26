@@ -12,9 +12,6 @@ export {
   createThemeService,
   createDialogService,
   createToastService,
-  useTheme,
-  useDialog,
-  useToast,
   nulweldUI,
 } from './services.js';
 

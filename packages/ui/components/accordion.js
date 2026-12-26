@@ -4,8 +4,8 @@
  * Zero external dependencies; browser-safe.
  */
 
-import { h, createContext, useContext, useState } from '../../core/index.js';
-import { cx, unwrap, toChildren, useUiId, cloneVNodeWithProps } from './shared.js';
+import { h, Component, signal, createContext, getContext } from '../../core/index.js';
+import { cx, unwrap, toChildren, createUiId, cloneVNodeWithProps } from './shared.js';
 
 const AccordionContext = createContext(/** @type {any} */ (null));
 
@@ -24,33 +24,22 @@ const AccordionContext = createContext(/** @type {any} */ (null));
  *   [key: string]: any
  * }} [props]
  */
-export function RcAccordion(props = {}) {
-  const {
-    id,
-    items,
-    multiple = false,
-    variant = 'default',
-    children,
-    class: cls,
-    className,
-    ...rest
-  } = props;
+export class RcAccordion extends Component {
+  generatedScope = createUiId('rc-acc');
+  openIds = signal(/** @type {string[]} */ ([]));
 
-  const generatedScope = useUiId('rc-acc');
-  const accScope = id ? String(id) : generatedScope;
-
-  const resolvedItems = unwrap(items);
-  let childAccIdx = 0;
-  const normalizedChildren = toChildren(children).map((child) => {
-    if (child && typeof child === 'object' && child.type === RcAccordionItem) {
-      const idx = childAccIdx++;
-      const assignedId = child.props?.id !== undefined ? String(child.props.id) : `child-${idx}`;
-      return child.props?.id !== undefined ? child : cloneVNodeWithProps(child, { id: assignedId });
-    }
-    return child;
-  });
-
-  const initialExpanded = () => {
+  onInit() {
+    const { items, multiple = false, children } = this.props || {};
+    const resolvedItems = unwrap(items);
+    let childAccIdx = 0;
+    const normalizedChildren = toChildren(children).map((child) => {
+      if (child && typeof child === 'object' && child.type === RcAccordionItem) {
+        const idx = childAccIdx++;
+        const assignedId = child.props?.id !== undefined ? String(child.props.id) : `child-${idx}`;
+        return child.props?.id !== undefined ? child : cloneVNodeWithProps(child, { id: assignedId });
+      }
+      return child;
+    });
     /** @type {string[]} */
     const ids = [];
     if (Array.isArray(resolvedItems)) {
@@ -68,63 +57,87 @@ export function RcAccordion(props = {}) {
         ids.push(String(child.props.id));
       }
     }
-    return multiple ? ids : ids.slice(0, 1);
-  };
+    this.openIds.value = multiple ? ids : ids.slice(0, 1);
+  }
 
-  const [openIds, setOpenIds] = useState(initialExpanded);
+  render() {
+    const {
+      id,
+      items,
+      multiple = false,
+      variant = 'default',
+      children,
+      class: cls,
+      className,
+      ...rest
+    } = this.props || {};
 
-  const ctx = {
-    scope: accScope,
-    multiple,
-    /** @param {string} itemId */
-    isOpen(itemId) {
-      return openIds.includes(itemId);
-    },
-    /** @param {string} itemId */
-    toggle(itemId) {
-      setOpenIds((prev) => {
+    const accScope = id ? String(id) : this.generatedScope;
+    const resolvedItems = unwrap(items);
+    let childAccIdx = 0;
+    const normalizedChildren = toChildren(children).map((child) => {
+      if (child && typeof child === 'object' && child.type === RcAccordionItem) {
+        const idx = childAccIdx++;
+        const assignedId = child.props?.id !== undefined ? String(child.props.id) : `child-${idx}`;
+        return child.props?.id !== undefined ? child : cloneVNodeWithProps(child, { id: assignedId });
+      }
+      return child;
+    });
+
+    const currentOpen = this.openIds.value;
+    const ctx = {
+      scope: accScope,
+      multiple,
+      /** @param {string} itemId */
+      isOpen: (itemId) => currentOpen.includes(itemId),
+      /** @param {string} itemId */
+      toggle: (itemId) => {
+        const prev = this.openIds.peek();
         const exists = prev.includes(itemId);
-        if (exists) return prev.filter((x) => x !== itemId);
-        return multiple ? [...prev, itemId] : [itemId];
-      });
-    },
-  };
+        if (exists) {
+          this.openIds.value = prev.filter((x) => x !== itemId);
+        } else {
+          this.openIds.value = multiple ? [...prev, itemId] : [itemId];
+        }
+      },
+    };
 
-  const renderedItems = Array.isArray(resolvedItems)
-    ? resolvedItems.map((item, i) => {
-        const itemId = item?.id !== undefined ? String(item.id) : `item-${i}`;
-        const content = typeof item.content === 'function' ? item.content() : item.content;
-        return h(
-          RcAccordionItem,
-          {
-            key: itemId,
-            id: itemId,
-            title: item.title,
-            disabled: item.disabled,
-          },
-          content,
-        );
-      })
-    : [];
+    const renderedItems = Array.isArray(resolvedItems)
+      ? resolvedItems.map((item, i) => {
+          const itemId = item?.id !== undefined ? String(item.id) : `item-${i}`;
+          const content = typeof item.content === 'function' ? item.content() : item.content;
+          return h(
+            RcAccordionItem,
+            {
+              key: itemId,
+              id: itemId,
+              title: item.title,
+              disabled: item.disabled,
+            },
+            content,
+          );
+        })
+      : [];
 
-  return h(
-    AccordionContext.Provider,
-    { value: ctx },
-    h(
-      'rc-accordion',
-      null,
+    return h(
+      AccordionContext.Provider,
+      { value: ctx },
       h(
-        'div',
-        {
-          ...rest,
-          id,
-          class: cx('rc-accordion', variant === 'filled' && 'rc-accordion-filled', cls, className),
-        },
-        ...renderedItems,
-        ...normalizedChildren,
+        'rc-accordion',
+        null,
+        h(
+          'div',
+          {
+            ...rest,
+            id,
+            class: cx('rc-accordion', variant === 'filled' && 'rc-accordion-filled', cls, className),
+          },
+          ...renderedItems,
+          ...normalizedChildren,
+        ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 /**
@@ -142,106 +155,109 @@ export function RcAccordion(props = {}) {
  *   [key: string]: any
  * }} [props]
  */
-export function RcAccordionItem(props = {}) {
-  const {
-    id,
-    title = '',
-    expanded,
-    disabled = false,
-    onExpandedChange,
-    children,
-    class: cls,
-    className,
-    ...rest
-  } = props;
+export class RcAccordionItem extends Component {
+  generatedItemId = createUiId('rc-acc-item');
+  localExpanded = signal(Boolean(unwrap(this.props?.expanded)));
 
-  const accordion = useContext(AccordionContext);
-  const generatedItemId = useUiId('rc-acc-item');
-  const itemId = id !== undefined ? String(id) : generatedItemId;
-  const scopePrefix = accordion?.scope ? `${accordion.scope}-${itemId}` : itemId;
-  const headerId = `${scopePrefix}-header`;
-  const bodyId = `${scopePrefix}-body`;
+  render() {
+    const {
+      id,
+      title = '',
+      expanded,
+      disabled = false,
+      onExpandedChange,
+      children,
+      class: cls,
+      className,
+      ...rest
+    } = this.props || {};
 
-  const [localExpanded, setLocalExpanded] = useState(Boolean(unwrap(expanded)));
-  const isDisabled = Boolean(unwrap(disabled));
+    const accordion = getContext(AccordionContext);
+    const itemId = id !== undefined ? String(id) : this.generatedItemId;
+    const scopePrefix = accordion?.scope ? `${accordion.scope}-${itemId}` : itemId;
+    const headerId = `${scopePrefix}-header`;
+    const bodyId = `${scopePrefix}-body`;
 
-  const isExpanded =
-    accordion && expanded === undefined
-      ? accordion.isOpen(itemId)
-      : expanded !== undefined && typeof onExpandedChange === 'function'
-        ? Boolean(unwrap(expanded))
-        : accordion
-          ? accordion.isOpen(itemId)
-          : localExpanded;
+    const isDisabled = Boolean(unwrap(disabled));
 
-  function handleToggle() {
-    if (isDisabled) return;
-    const next = !isExpanded;
-    if (accordion) {
-      accordion.toggle(itemId);
-    } else {
-      setLocalExpanded(next);
-    }
-    if (typeof onExpandedChange === 'function') {
-      onExpandedChange(next);
-    }
-  }
+    const isExpanded =
+      accordion && expanded === undefined
+        ? accordion.isOpen(itemId)
+        : expanded !== undefined && typeof onExpandedChange === 'function'
+          ? Boolean(unwrap(expanded))
+          : accordion
+            ? accordion.isOpen(itemId)
+            : this.localExpanded.value;
 
-  return h(
-    'rc-accordion-item',
-    {
-      ...rest,
-      class: cx(
-        'rc-accordion-item',
-        isExpanded && 'rc-accordion-item-expanded',
-        isDisabled && 'rc-accordion-item-disabled',
-        cls,
-        className,
-      ),
-    },
-    h(
-      'button',
+    const handleToggle = () => {
+      if (isDisabled) return;
+      const next = !isExpanded;
+      if (accordion) {
+        accordion.toggle(itemId);
+      } else {
+        this.localExpanded.value = next;
+      }
+      if (typeof onExpandedChange === 'function') {
+        onExpandedChange(next);
+      }
+    };
+
+    return h(
+      'rc-accordion-item',
       {
-        id: headerId,
-        class: 'rc-accordion-header',
-        type: 'button',
-        disabled: isDisabled,
-        'aria-expanded': isExpanded ? 'true' : 'false',
-        'aria-controls': bodyId,
-        'aria-disabled': isDisabled ? 'true' : undefined,
-        onClick: handleToggle,
+        ...rest,
+        class: cx(
+          'rc-accordion-item',
+          isExpanded && 'rc-accordion-item-expanded',
+          isDisabled && 'rc-accordion-item-disabled',
+          cls,
+          className,
+        ),
       },
-      h('span', { class: 'rc-accordion-title' }, title),
       h(
-        'span',
-        { class: 'rc-accordion-icon', 'aria-hidden': 'true' },
+        'button',
+        {
+          id: headerId,
+          class: 'rc-accordion-header',
+          type: 'button',
+          disabled: isDisabled,
+          'aria-expanded': isExpanded ? 'true' : 'false',
+          'aria-controls': bodyId,
+          'aria-disabled': isDisabled ? 'true' : undefined,
+          onClick: handleToggle,
+        },
+        h('span', { class: 'rc-accordion-title' }, title),
         h(
-          'svg',
-          { width: '16', height: '16', viewBox: '0 0 16 16', fill: 'none' },
-          h('path', {
-            d: 'M4 6L8 10L12 6',
-            stroke: 'currentColor',
-            'stroke-width': '1.5',
-            'stroke-linecap': 'round',
-            'stroke-linejoin': 'round',
-          }),
+          'span',
+          { class: 'rc-accordion-icon', 'aria-hidden': 'true' },
+          h(
+            'svg',
+            { width: '16', height: '16', viewBox: '0 0 16 16', fill: 'none' },
+            h('path', {
+              d: 'M4 6L8 10L12 6',
+              stroke: 'currentColor',
+              'stroke-width': '1.5',
+              'stroke-linecap': 'round',
+              'stroke-linejoin': 'round',
+            }),
+          ),
         ),
       ),
-    ),
-    h(
-      'div',
-      {
-        id: bodyId,
-        class: 'rc-accordion-body',
-        role: 'region',
-        'aria-labelledby': headerId,
-        inert: !isExpanded ? true : undefined,
-      },
       h(
         'div',
-        { class: 'rc-accordion-content' },
-        h('div', { class: 'rc-accordion-inner' }, ...toChildren(children)),
+        {
+          id: bodyId,
+          class: 'rc-accordion-body',
+          role: 'region',
+          'aria-labelledby': headerId,
+          inert: !isExpanded ? true : undefined,
+        },
+        h(
+          'div',
+          { class: 'rc-accordion-content' },
+          h('div', { class: 'rc-accordion-inner' }, ...toChildren(children)),
+        ),
       ),
-    ),
-  );
+    );
+  }
 }

@@ -1,6 +1,6 @@
-import { useSignal, useEffect, useRef } from '@nulweld/web';
-import { useI18n } from '@nulweld/i18n';
-import { RcButton, RcIcon, useToast } from '@nulweld/ui';
+import { Component, Signal, inject } from '@nulweld/web';
+import { I18N_TOKEN } from '@nulweld/i18n';
+import { RcButton, RcIcon, TOAST_TOKEN } from '@nulweld/ui';
 
 export type CodeLanguage = 'tsx' | 'ts' | 'scss' | 'bash' | 'json' | 'html';
 
@@ -217,91 +217,91 @@ export interface CodeBlockProps {
   readonly class?: string;
 }
 
-export function CodeBlock({
-  code,
-  language = 'tsx',
-  title,
-  compact = false,
-  class: extraClass,
-}: CodeBlockProps) {
-  const { t } = useI18n();
-  let toast: ReturnType<typeof useToast> | null = null;
-  try {
-    toast = useToast();
-  } catch {
-    toast = null;
+@Component()
+export class CodeBlock extends Component<CodeBlockProps> {
+  private readonly i18n = inject(I18N_TOKEN);
+  private readonly toast = inject(TOAST_TOKEN, { optional: true }) ?? null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+
+  @Signal() copied = false;
+
+  onDestroy() {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
   }
 
-  const copied = useSignal(false);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-    };
-  }, []);
-
-  const handleCopy = () => {
+  private handleCopy = () => {
+    const { code, language = 'tsx', title } = this.props;
+    const { t } = this.i18n;
     if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       navigator.clipboard.writeText(code).catch(() => {});
     }
-    copied.value = true;
-    if (toast) {
-      toast.show({
+    this.copied = true;
+    if (this.toast) {
+      this.toast.show({
         title: t('SITE.COPY_TOAST_TITLE'),
         message: title ? `${title} (${language.toUpperCase()})` : `${language.toUpperCase()} snippet`,
         status: 'success',
         durationMs: 2000,
       });
     }
-    if (timerRef.current !== null) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      copied.value = false;
-      timerRef.current = null;
+    if (this.timer !== null) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.copied = false;
+      this.timer = null;
     }, 1800);
   };
 
-  const tokens = tokenizeCode(code, language);
+  render() {
+    const {
+      code,
+      language = 'tsx',
+      title,
+      compact = false,
+      class: extraClass,
+    } = this.props;
+    const { t } = this.i18n;
+    const tokens = tokenizeCode(code, language);
 
-  return (
-    <div class={['nw-code', compact ? 'nw-code--compact' : '', extraClass || ''].filter(Boolean).join(' ')}>
-      <div class="nw-code-header">
-        <div class="nw-code-meta">
-          <span class="nw-code-dots" aria-hidden="true">
-            <span class="nw-code-dot" />
-            <span class="nw-code-dot" />
-            <span class="nw-code-dot" />
-          </span>
-          {title ? <span class="nw-code-title">{title}</span> : null}
-          <span class="nw-code-lang">{language}</span>
+    return (
+      <div class={['nw-code', compact ? 'nw-code--compact' : '', extraClass || ''].filter(Boolean).join(' ')}>
+        <div class="nw-code-header">
+          <div class="nw-code-meta">
+            <span class="nw-code-dots" aria-hidden="true">
+              <span class="nw-code-dot" />
+              <span class="nw-code-dot" />
+              <span class="nw-code-dot" />
+            </span>
+            {title ? <span class="nw-code-title">{title}</span> : null}
+            <span class="nw-code-lang">{language}</span>
+          </div>
+          <RcButton
+            variant="ghost"
+            status="secondary"
+            size="sm"
+            onClick={this.handleCopy}
+            aria-label={`${t('SITE.COPY')} ${title || language}`}
+          >
+            <RcIcon name={this.copied ? 'checkmark' : 'copy'} size="14px" />
+            <span>{this.copied ? t('SITE.COPIED') : t('SITE.COPY')}</span>
+          </RcButton>
         </div>
-        <RcButton
-          variant="ghost"
-          status="secondary"
-          size="sm"
-          onClick={handleCopy}
-          aria-label={`${t('SITE.COPY')} ${title || language}`}
-        >
-          <RcIcon name={copied.value ? 'checkmark' : 'copy'} size="14px" />
-          <span>{copied.value ? t('SITE.COPIED') : t('SITE.COPY')}</span>
-        </RcButton>
+        <pre class="nw-code-pre">
+          <code class="nw-code-inner">
+            {tokens.map((tok, idx) =>
+              tok.kind === 'plain' ? (
+                tok.text
+              ) : (
+                <span key={idx} class={`nw-tok-${tok.kind}`}>
+                  {tok.text}
+                </span>
+              ),
+            )}
+          </code>
+        </pre>
       </div>
-      <pre class="nw-code-pre">
-        <code class="nw-code-inner">
-          {tokens.map((tok, idx) =>
-            tok.kind === 'plain' ? (
-              tok.text
-            ) : (
-              <span key={idx} class={`nw-tok-${tok.kind}`}>
-                {tok.text}
-              </span>
-            ),
-          )}
-        </code>
-      </pre>
-    </div>
-  );
+    );
+  }
 }

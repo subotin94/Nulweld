@@ -3,7 +3,7 @@
  * `<rc-slider>` — 1:1 Resolve Components range slider control.
  */
 
-import { h, useState, useContext } from '../../core/index.js';
+import { h, Component, signal, getContext } from '../../core/index.js';
 import { cx, unwrap, isSignalLike, FieldContext } from './shared.js';
 
 /**
@@ -28,164 +28,173 @@ import { cx, unwrap, isSignalLike, FieldContext } from './shared.js';
  *   [key: string]: any
  * }} [props]
  */
-export function RcSlider(props = {}) {
-  const {
-    value,
-    min = 0,
-    max = 100,
-    step = 1,
-    disabled = false,
-    size = 'md',
-    showValue = false,
-    showTicks = false,
-    unit = '',
-    status = 'default',
-    onChange,
-    onInput,
-    class: cls,
-    className,
-    ...rest
-  } = props;
+export class RcSlider extends Component {
+  internalVal = signal(0);
 
-  const field = useContext(FieldContext);
-  const isDisabled = Boolean(unwrap(disabled));
-  const minNum = Number.isFinite(Number(min)) ? Number(min) : 0;
-  const maxNum = Number.isFinite(Number(max)) ? Number(max) : 100;
-  const rawStep = Number(step);
-  const stepNum = Number.isFinite(rawStep) && rawStep > 0 ? rawStep : 1;
-  const clamp = (/** @type {number} */ v) => Math.min(maxNum, Math.max(minNum, v));
+  onInit() {
+    const { value, min = 0, max = 100 } = this.props || {};
+    const minNum = Number.isFinite(Number(min)) ? Number(min) : 0;
+    const maxNum = Number.isFinite(Number(max)) ? Number(max) : 100;
+    const clamp = (/** @type {number} */ v) => Math.min(maxNum, Math.max(minNum, v));
+    this.internalVal.value = value !== undefined ? clamp(Number(unwrap(value)) || 0) : minNum;
+  }
 
-  const [internalVal, setInternalVal] = useState(
-    value !== undefined ? clamp(Number(unwrap(value)) || 0) : minNum,
-  );
-  const isControlled =
-    value !== undefined &&
-    (typeof onChange === 'function' || typeof onInput === 'function' || isSignalLike(value));
-  const currentVal = clamp(isControlled ? Number(unwrap(value)) || 0 : internalVal);
+  render() {
+    const {
+      value,
+      min = 0,
+      max = 100,
+      step = 1,
+      disabled = false,
+      size = 'md',
+      showValue = false,
+      showTicks = false,
+      unit = '',
+      status = 'default',
+      onChange,
+      onInput,
+      class: cls,
+      className,
+      ...rest
+    } = this.props || {};
 
-  const range = maxNum - minNum;
-  const fillPercent = range === 0 ? 0 : Math.max(0, Math.min(100, ((currentVal - minNum) / range) * 100));
+    const field = getContext(FieldContext);
+    const isDisabled = Boolean(unwrap(disabled));
+    const minNum = Number.isFinite(Number(min)) ? Number(min) : 0;
+    const maxNum = Number.isFinite(Number(max)) ? Number(max) : 100;
+    const rawStep = Number(step);
+    const stepNum = Number.isFinite(rawStep) && rawStep > 0 ? rawStep : 1;
+    const clamp = (/** @type {number} */ v) => Math.min(maxNum, Math.max(minNum, v));
 
-  const MAX_SLIDER_TICKS = 100;
-  /** @type {Array<{ value: number, percent: number }>} */
-  const ticks = [];
-  if (showTicks && Number.isFinite(range) && range > 0 && stepNum > 0) {
-    const rawSteps = Math.floor(range / stepNum);
-    if (rawSteps > 0 && rawSteps <= MAX_SLIDER_TICKS) {
-      for (let i = 0; i <= rawSteps; i++) {
-        const v = Math.min(maxNum, Math.round((minNum + i * stepNum) * 1e9) / 1e9);
-        ticks.push({ value: v, percent: ((v - minNum) / range) * 100 });
+    const isControlled =
+      value !== undefined &&
+      (typeof onChange === 'function' || typeof onInput === 'function' || isSignalLike(value));
+    const currentVal = clamp(isControlled ? Number(unwrap(value)) || 0 : this.internalVal.value);
+
+    const range = maxNum - minNum;
+    const fillPercent = range === 0 ? 0 : Math.max(0, Math.min(100, ((currentVal - minNum) / range) * 100));
+
+    const MAX_SLIDER_TICKS = 100;
+    /** @type {Array<{ value: number, percent: number }>} */
+    const ticks = [];
+    if (showTicks && Number.isFinite(range) && range > 0 && stepNum > 0) {
+      const rawSteps = Math.floor(range / stepNum);
+      if (rawSteps > 0 && rawSteps <= MAX_SLIDER_TICKS) {
+        for (let i = 0; i <= rawSteps; i++) {
+          const v = Math.min(maxNum, Math.round((minNum + i * stepNum) * 1e9) / 1e9);
+          ticks.push({ value: v, percent: ((v - minNum) / range) * 100 });
+        }
+      } else if (rawSteps > MAX_SLIDER_TICKS) {
+        for (let i = 0; i <= MAX_SLIDER_TICKS; i++) {
+          const frac = i / MAX_SLIDER_TICKS;
+          const v = Math.round((minNum + frac * range) * 1e9) / 1e9;
+          ticks.push({ value: v, percent: frac * 100 });
+        }
       }
-    } else if (rawSteps > MAX_SLIDER_TICKS) {
-      for (let i = 0; i <= MAX_SLIDER_TICKS; i++) {
-        const frac = i / MAX_SLIDER_TICKS;
-        const v = Math.round((minNum + frac * range) * 1e9) / 1e9;
-        ticks.push({ value: v, percent: frac * 100 });
+    }
+
+    /** @param {any} event */
+    const handleInput = (event) => {
+      if (isDisabled) return;
+      const raw = parseFloat(event?.target?.value);
+      const next = clamp(Number.isNaN(raw) ? minNum : raw);
+      if (!isControlled) {
+        this.internalVal.value = next;
+      }
+      if (typeof onInput === 'function') onInput(next, event);
+      if (typeof onChange === 'function') onChange(next, event);
+    };
+
+    /** @type {Record<string, any>} */
+    const wrapperProps = {};
+    /** @type {Record<string, any>} */
+    const inputExtraProps = {};
+    for (const [k, v] of Object.entries(rest)) {
+      if (
+        k === 'id' ||
+        k === 'name' ||
+        k === 'tabindex' ||
+        k === 'tabIndex' ||
+        k === 'required' ||
+        k === 'form' ||
+        k === 'autofocus' ||
+        k === 'autoFocus' ||
+        k.startsWith('aria-')
+      ) {
+        inputExtraProps[k] = v;
+      } else {
+        wrapperProps[k] = v;
       }
     }
-  }
 
-  /** @param {any} event */
-  function handleInput(event) {
-    if (isDisabled) return;
-    const raw = parseFloat(event?.target?.value);
-    const next = clamp(Number.isNaN(raw) ? minNum : raw);
-    if (!isControlled) {
-      setInternalVal(next);
-    }
-    if (typeof onInput === 'function') onInput(next, event);
-    if (typeof onChange === 'function') onChange(next, event);
-  }
-
-  /** @type {Record<string, any>} */
-  const wrapperProps = {};
-  /** @type {Record<string, any>} */
-  const inputExtraProps = {};
-  for (const [k, v] of Object.entries(rest)) {
-    if (
-      k === 'id' ||
-      k === 'name' ||
-      k === 'tabindex' ||
-      k === 'tabIndex' ||
-      k === 'required' ||
-      k === 'form' ||
-      k === 'autofocus' ||
-      k === 'autoFocus' ||
-      k.startsWith('aria-')
-    ) {
-      inputExtraProps[k] = v;
-    } else {
-      wrapperProps[k] = v;
-    }
-  }
-
-  return h(
-    'rc-slider',
-    null,
-    h(
-      'div',
-      {
-        ...wrapperProps,
-        class: cx(
-          'rc-slider',
-          `rc-slider-${size}`,
-          isDisabled && 'rc-slider-disabled',
-          status && status !== 'default' && `rc-slider-${status}`,
-          cls,
-          className,
-        ),
-      },
-      showValue
-        ? h(
-            'div',
-            { class: 'rc-slider-value-row' },
-            h('span', { class: 'rc-slider-min-label' }, `${minNum}${unit}`),
-            h('span', { class: 'rc-slider-current-value' }, `${currentVal}${unit}`),
-            h('span', { class: 'rc-slider-max-label' }, `${maxNum}${unit}`),
-          )
-        : null,
+    return h(
+      'rc-slider',
+      null,
       h(
         'div',
-        { class: 'rc-slider-track-wrapper' },
-        h(
-          'div',
-          { class: 'rc-slider-track', 'aria-hidden': 'true' },
-          h('div', { class: 'rc-slider-fill', style: { width: `${fillPercent}%` } }),
-        ),
-        showTicks
+        {
+          ...wrapperProps,
+          class: cx(
+            'rc-slider',
+            `rc-slider-${size}`,
+            isDisabled && 'rc-slider-disabled',
+            status && status !== 'default' && `rc-slider-${status}`,
+            cls,
+            className,
+          ),
+        },
+        showValue
           ? h(
               'div',
-              { class: 'rc-slider-ticks', 'aria-hidden': 'true' },
-              ...ticks.map((t, i) =>
-                h('span', {
-                  key: `${i}-${t.value}`,
-                  class: cx('rc-slider-tick', t.value <= currentVal && 'rc-slider-tick-active'),
-                  style: { left: `${t.percent}%` },
-                }),
-              ),
+              { class: 'rc-slider-value-row' },
+              h('span', { class: 'rc-slider-min-label' }, `${minNum}${unit}`),
+              h('span', { class: 'rc-slider-current-value' }, `${currentVal}${unit}`),
+              h('span', { class: 'rc-slider-max-label' }, `${maxNum}${unit}`),
             )
           : null,
-        h('input', {
-          'aria-valuemin': minNum,
-          'aria-valuemax': maxNum,
-          'aria-valuenow': currentVal,
-          'aria-valuetext': `${currentVal}${unit}`,
-          'aria-labelledby':
-            !inputExtraProps['aria-label'] && !inputExtraProps['aria-labelledby'] && !inputExtraProps.id
-              ? field?.labelId
-              : undefined,
-          'aria-describedby': field?.describedById,
-          ...inputExtraProps,
-          class: 'rc-slider-input',
-          type: 'range',
-          min: minNum,
-          max: maxNum,
-          step: stepNum,
-          value: currentVal,
-          disabled: isDisabled,
-          onInput: handleInput,
-        }),
+        h(
+          'div',
+          { class: 'rc-slider-track-wrapper' },
+          h(
+            'div',
+            { class: 'rc-slider-track', 'aria-hidden': 'true' },
+            h('div', { class: 'rc-slider-fill', style: { width: `${fillPercent}%` } }),
+          ),
+          showTicks
+            ? h(
+                'div',
+                { class: 'rc-slider-ticks', 'aria-hidden': 'true' },
+                ...ticks.map((t, i) =>
+                  h('span', {
+                    key: `${i}-${t.value}`,
+                    class: cx('rc-slider-tick', t.value <= currentVal && 'rc-slider-tick-active'),
+                    style: { left: `${t.percent}%` },
+                  }),
+                ),
+              )
+            : null,
+          h('input', {
+            'aria-valuemin': minNum,
+            'aria-valuemax': maxNum,
+            'aria-valuenow': currentVal,
+            'aria-valuetext': `${currentVal}${unit}`,
+            'aria-labelledby':
+              !inputExtraProps['aria-label'] && !inputExtraProps['aria-labelledby'] && !inputExtraProps.id
+                ? field?.labelId
+                : undefined,
+            'aria-describedby': field?.describedById,
+            ...inputExtraProps,
+            class: 'rc-slider-input',
+            type: 'range',
+            min: minNum,
+            max: maxNum,
+            step: stepNum,
+            value: currentVal,
+            disabled: isDisabled,
+            onInput: handleInput,
+          }),
+        ),
       ),
-    ),
-  );
+    );
+  }
 }

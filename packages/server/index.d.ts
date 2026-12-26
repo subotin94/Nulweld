@@ -144,10 +144,11 @@ export declare function Injectable(options?: { scope?: ProviderScope }): ClassDe
 export declare function Injectable<T extends Constructor>(target: T, options?: { scope?: ProviderScope }): T;
 
 export declare function inject<T>(token: Token<T>): T;
+export declare function inject<T, D = T>(token: Token<T>, options: { optional?: boolean; defaultValue: D }): T | D;
 export declare function inject<T>(token: Token<T>, options: { optional: true }): T | undefined;
-export declare function inject<T>(token: Token<T>, options?: { optional?: boolean }): T;
+export declare function inject<T>(token: Token<T>, options?: { optional?: boolean; defaultValue?: T }): T;
 export declare function runInInjectionContext<T>(
-  resolver: (token: any, opts?: { optional?: boolean }) => any,
+  resolver: (token: any, opts?: { optional?: boolean; defaultValue?: any }) => any,
   fn: () => T
 ): T;
 

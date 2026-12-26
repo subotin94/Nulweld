@@ -1,3 +1,4 @@
+import { Component } from '../core/index.js';
 import type {
   Signal,
   ReadonlySignal,
@@ -114,10 +115,6 @@ export declare function createThemeService(
 ): RcThemeService;
 export declare function createDialogService(): RcDialogService;
 export declare function createToastService(): RcToastService;
-
-export declare function useTheme(): RcThemeService;
-export declare function useDialog(): RcDialogService;
-export declare function useToast(): RcToastService;
 
 export declare function nulweldUI(options?: ResolveUIOptions): ResolvePlugin<ResolveUIOptions>;
 
@@ -271,12 +268,16 @@ export declare function RcNavbarRow(props?: RcNavbarSlotProps): VNode;
 export declare function RcButton(props?: RcButtonProps): VNode;
 export declare function RcBadge(props?: RcBadgeProps): VNode;
 export declare function RcCard(props?: RcCardProps): VNode;
-export declare function RcAlert(props?: RcAlertProps): VNode | null;
+export declare class RcAlert extends Component<RcAlertProps> {
+  constructor(props?: RcAlertProps);
+}
 export declare function RcChip(props?: RcChipProps): VNode;
 export declare function RcSpinner(props?: RcSpinnerProps): VNode;
 export declare function RcProgressBar(props?: RcProgressBarProps): VNode;
 export declare function RcIcon(props: RcIconProps): VNode;
-export declare function RcTooltip(props: RcTooltipProps): VNode;
+export declare class RcTooltip extends Component<RcTooltipProps> {
+  constructor(props: RcTooltipProps);
+}
 
 // ---------------------------------------------------------------------------
 // Form, Navigation, Data & Overlay Components (form-data-components.js)
@@ -585,24 +586,46 @@ export declare function buildPages(
   max?: number,
 ): Array<number | '...'>;
 
-export declare function RcField(props?: RcFieldProps): VNode;
-export declare function RcInput(props?: RcInputProps): VNode;
-export declare function RcSelect(props?: RcSelectProps): VNode;
+export declare class RcField extends Component<RcFieldProps> {
+  constructor(props?: RcFieldProps);
+}
+export declare class RcInput extends Component<RcInputProps> {
+  constructor(props?: RcInputProps);
+}
+export declare class RcSelect extends Component<RcSelectProps> {
+  constructor(props?: RcSelectProps);
+}
 export declare function RcOption(props: RcOptionProps): VNode | null;
-export declare function RcCheckbox(props?: RcCheckboxProps): VNode;
+export declare class RcCheckbox extends Component<RcCheckboxProps> {
+  constructor(props?: RcCheckboxProps);
+}
 export declare function RcToggle(props?: RcToggleProps): VNode;
-export declare function RcRadioGroup(props?: RcRadioGroupProps): VNode;
-export declare function RcRadioButton(props?: RcRadioButtonProps): VNode;
-export declare function RcSlider(props?: RcSliderProps): VNode;
-export declare function RcTabs(props?: RcTabsProps): VNode;
+export declare class RcRadioGroup extends Component<RcRadioGroupProps> {
+  constructor(props?: RcRadioGroupProps);
+}
+export declare class RcRadioButton extends Component<RcRadioButtonProps> {
+  constructor(props?: RcRadioButtonProps);
+}
+export declare class RcSlider extends Component<RcSliderProps> {
+  constructor(props?: RcSliderProps);
+}
+export declare class RcTabs extends Component<RcTabsProps> {
+  constructor(props?: RcTabsProps);
+}
 export declare function RcTab(props: RcTabProps): VNode | null;
-export declare function RcAccordion(props?: RcAccordionProps): VNode;
-export declare function RcAccordionItem(props: RcAccordionItemProps): VNode;
+export declare class RcAccordion extends Component<RcAccordionProps> {
+  constructor(props?: RcAccordionProps);
+}
+export declare class RcAccordionItem extends Component<RcAccordionItemProps> {
+  constructor(props?: RcAccordionItemProps);
+}
 export declare function RcTable<T = Record<string, any>>(props?: RcTableProps<T>): VNode;
 export declare function RcPaginator(props?: RcPaginatorProps): VNode;
 export declare function RcDialogHost(props?: RcDialogHostProps): VNode | null;
 export declare function RcToastHost(props?: RcToastHostProps): VNode | null;
-export declare function RcMenu(props: RcMenuProps): VNode;
+export declare class RcMenu extends Component<RcMenuProps> {
+  constructor(props: RcMenuProps);
+}
 export declare function RcMenuItem(props?: RcMenuItemProps): VNode;
 export declare function RcMenuSeparator(props?: RcBaseProps): VNode;
 
@@ -777,9 +800,21 @@ export interface RcVirtualScrollProps<T = any> extends RcBaseProps {
   [key: string]: any;
 }
 
-export declare function RcAutocomplete(props?: RcAutocompleteProps): VNode;
-export declare function RcDatepicker(props?: RcDatepickerProps): VNode;
-export declare function RcFileUpload(props?: RcFileUploadProps): VNode;
-export declare function RcInfiniteScroll(props: RcInfiniteScrollProps): VNode;
-export declare function RcTree<T = unknown>(props: RcTreeProps<T>): VNode;
-export declare function RcVirtualScroll<T = any>(props: RcVirtualScrollProps<T>): VNode;
+export declare class RcAutocomplete extends Component<RcAutocompleteProps> {
+  constructor(props?: RcAutocompleteProps);
+}
+export declare class RcDatepicker extends Component<RcDatepickerProps> {
+  constructor(props?: RcDatepickerProps);
+}
+export declare class RcFileUpload extends Component<RcFileUploadProps> {
+  constructor(props?: RcFileUploadProps);
+}
+export declare class RcInfiniteScroll extends Component<RcInfiniteScrollProps> {
+  constructor(props: RcInfiniteScrollProps);
+}
+export declare class RcTree<T = unknown> extends Component<RcTreeProps<T>> {
+  constructor(props: RcTreeProps<T>);
+}
+export declare class RcVirtualScroll<T = any> extends Component<RcVirtualScrollProps<T>> {
+  constructor(props: RcVirtualScrollProps<T>);
+}

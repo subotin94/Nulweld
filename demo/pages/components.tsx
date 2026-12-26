@@ -1,6 +1,6 @@
-import { useSignal, useEffect, useRef } from '@nulweld/web';
-import { Link, useRoute, useRouter } from '@nulweld/router';
-import { useI18n } from '@nulweld/i18n';
+import { Component, Signal, inject, signal } from '@nulweld/web';
+import { Link, ROUTER_TOKEN } from '@nulweld/router';
+import { I18N_TOKEN } from '@nulweld/i18n';
 import {
   RcAccordion,
   RcAlert,
@@ -35,8 +35,8 @@ import {
   RcTooltip,
   RcTree,
   RcVirtualScroll,
-  useDialog,
-  useToast,
+  DIALOG_TOKEN,
+  TOAST_TOKEN,
 } from '@nulweld/ui';
 import { CodeBlock } from '../components/code-block.tsx';
 import {
@@ -377,7 +377,7 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
     case 'toast':
       return (
         <div class="nw-row">
-          <RcBadge status="success" variant="outline">useToast()</RcBadge>
+          <RcBadge status="success" variant="outline">inject(TOAST_TOKEN)</RcBadge>
           <span class="nw-muted">6 viewport positions</span>
         </div>
       );
@@ -422,90 +422,86 @@ function getInitialWorkbenchDefaults(slug: string) {
   };
 }
 
-function ComponentWorkbench({ item }: { item: ComponentCatalogItem }) {
-  const { t } = useI18n();
-  let toast: ReturnType<typeof useToast> | null = null;
-  let dialog: ReturnType<typeof useDialog> | null = null;
-  try {
-    toast = useToast();
-    dialog = useDialog();
-  } catch {
-    toast = null;
-    dialog = null;
-  }
+@Component()
+class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
+  private readonly i18n = inject(I18N_TOKEN);
+  private readonly toast = inject(TOAST_TOKEN, { optional: true });
+  private readonly dialog = inject(DIALOG_TOKEN, { optional: true });
 
-  // Derive initial signal defaults synchronously from item.slug so SSR and mount match 1:1
-  const init = getInitialWorkbenchDefaults(item.slug);
-  const variant = useSignal<string>(init.variant);
-  const status = useSignal<string>(init.status);
-  const size = useSignal<'sm' | 'md' | 'lg'>('md');
-  const disabled = useSignal(false);
-  const flagA = useSignal(false);
-  const flagB = useSignal(true);
-  const alertDismissed = useSignal(false);
-  const textVal = useSignal(init.textVal);
-  const numVal = useSignal(64);
-  const modeVal = useSignal(init.modeVal);
-  const selectedVal = useSignal<string>('core');
-  const tableSortKey = useSignal('pkg');
-  const tableSortDir = useSignal<'asc' | 'desc'>('asc');
-  const pageIndex = useSignal(0);
-  const pageSize = useSignal(10);
+  private readonly variant = signal<string>('filled');
+  private readonly status = signal<string>('primary');
+  private readonly size = signal<'sm' | 'md' | 'lg'>('md');
+  private readonly disabled = signal(false);
+  private readonly flagA = signal(false);
+  private readonly flagB = signal(true);
+  private readonly alertDismissed = signal(false);
+  private readonly textVal = signal('');
+  private readonly numVal = signal(64);
+  private readonly modeVal = signal('top');
+  private readonly selectedVal = signal<string>('core');
+  private readonly tableSortKey = signal('pkg');
+  private readonly tableSortDir = signal<'asc' | 'desc'>('asc');
+  private readonly pageIndex = signal(0);
+  private readonly pageSize = signal(10);
 
   // Stateful demos for new components
-  const autoQuery = useSignal('@nulweld/web');
-  const dateVal = useSignal<string | null>('2026-07-15');
-  const uploadFiles = useSignal(SAMPLE_UPLOAD_FILES);
-  const treeExpanded = useSignal<string[]>(['packages', 'pkg-core']);
-  const treeSelected = useSignal<string[]>(['core-signals']);
-  const treeChecked = useSignal<string[]>(['core-signals', 'ui-auto']);
-  const virtualRange = useSignal({ startIndex: 0, endIndex: 12, total: VIRTUAL_ITEMS.length });
-  const infItems = useSignal(
+  private readonly autoQuery = signal('@nulweld/web');
+  private readonly dateVal = signal<string | null>('2026-07-15');
+  private readonly uploadFiles = signal(SAMPLE_UPLOAD_FILES);
+  private readonly treeExpanded = signal<string[]>(['packages', 'pkg-core']);
+  private readonly treeSelected = signal<string[]>(['core-signals']);
+  private readonly treeChecked = signal<string[]>(['core-signals', 'ui-auto']);
+  private readonly virtualRange = signal({ startIndex: 0, endIndex: 12, total: VIRTUAL_ITEMS.length });
+  private readonly infItems = signal(
     Array.from({ length: 12 }, (_, i) => ({
       id: i + 1,
       title: `Build #${1040 - i}`,
       status: i % 4 === 0 ? 'canary' : 'production',
     })),
   );
-  const infLoading = useSignal(false);
-  const infTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  private readonly infLoading = signal(false);
+  private infTimer: ReturnType<typeof setTimeout> | null = null;
 
-  useEffect(() => {
-    const next = getInitialWorkbenchDefaults(item.slug);
-    variant.value = next.variant;
-    status.value = next.status;
-    size.value = 'md';
-    disabled.value = false;
-    flagA.value = false;
-    flagB.value = true;
-    alertDismissed.value = false;
-    textVal.value = next.textVal;
-    numVal.value = 64;
-    modeVal.value = next.modeVal;
-    selectedVal.value = 'core';
-  }, [item.slug]);
+  private resetForSlug(slug: string) {
+    const next = getInitialWorkbenchDefaults(slug);
+    this.variant.value = next.variant;
+    this.status.value = next.status;
+    this.size.value = 'md';
+    this.disabled.value = false;
+    this.flagA.value = false;
+    this.flagB.value = true;
+    this.alertDismissed.value = false;
+    this.textVal.value = next.textVal;
+    this.numVal.value = 64;
+    this.modeVal.value = next.modeVal;
+    this.selectedVal.value = 'core';
+  }
 
-  const formStatus = (VALID_FORM_STATUSES.has(status.value) ? status.value : 'default') as
-    | 'default'
-    | 'success'
-    | 'warning'
-    | 'danger';
+  onInit() {
+    this.resetForSlug(this.props.item.slug);
+  }
 
-  useEffect(() => {
-    return () => {
-      if (infTimer.current !== null) {
-        clearTimeout(infTimer.current);
-        infTimer.current = null;
-      }
-    };
-  }, []);
+  onChanges(changes: Record<string, { previousValue: unknown; currentValue: unknown }>) {
+    const prevSlug = (changes.item?.previousValue as ComponentCatalogItem | undefined)?.slug;
+    const nextSlug = (changes.item?.currentValue as ComponentCatalogItem | undefined)?.slug;
+    if (nextSlug && nextSlug !== prevSlug) {
+      this.resetForSlug(nextSlug);
+    }
+  }
 
-  const loadMoreInf = () => {
-    if (infLoading.peek() || infItems.peek().length >= 36) return;
-    infLoading.value = true;
-    if (infTimer.current !== null) clearTimeout(infTimer.current);
-    infTimer.current = setTimeout(() => {
-      const curr = infItems.peek();
+  onDestroy() {
+    if (this.infTimer !== null) {
+      clearTimeout(this.infTimer);
+      this.infTimer = null;
+    }
+  }
+
+  private loadMoreInf = () => {
+    if (this.infLoading.peek() || this.infItems.peek().length >= 36) return;
+    this.infLoading.value = true;
+    if (this.infTimer !== null) clearTimeout(this.infTimer);
+    this.infTimer = setTimeout(() => {
+      const curr = this.infItems.peek();
       const extra = Array.from({ length: 8 }, (_, idx) => {
         const n = curr.length + idx + 1;
         return {
@@ -514,11 +510,50 @@ function ComponentWorkbench({ item }: { item: ComponentCatalogItem }) {
           status: n % 3 === 0 ? 'canary' : 'production',
         };
       });
-      infItems.value = [...curr, ...extra];
-      infLoading.value = false;
-      infTimer.current = null;
+      this.infItems.value = [...curr, ...extra];
+      this.infLoading.value = false;
+      this.infTimer = null;
     }, 350);
   };
+
+  render() {
+    const { item } = this.props;
+    const { t } = this.i18n;
+    const {
+      toast,
+      dialog,
+      variant,
+      status,
+      size,
+      disabled,
+      flagA,
+      flagB,
+      alertDismissed,
+      textVal,
+      numVal,
+      modeVal,
+      selectedVal,
+      tableSortKey,
+      tableSortDir,
+      pageIndex,
+      pageSize,
+      autoQuery,
+      dateVal,
+      uploadFiles,
+      treeExpanded,
+      treeSelected,
+      treeChecked,
+      virtualRange,
+      infItems,
+      infLoading,
+      loadMoreInf,
+    } = this;
+
+    const formStatus = (VALID_FORM_STATUSES.has(status.value) ? status.value : 'default') as
+      | 'default'
+      | 'success'
+      | 'warning'
+      | 'danger';
 
   let stageNode: any = null;
   let controlsNode: any = null;
@@ -1900,7 +1935,7 @@ function ComponentWorkbench({ item }: { item: ComponentCatalogItem }) {
           </RcField>
         </div>
       );
-      generatedCode = `const dialog = useDialog();
+      generatedCode = `const dialog = inject(DIALOG_TOKEN);
 const confirmed = await dialog.confirm({
   title: 'Deploy Production Build?',
   message: 'Runs in the native browser <dialog> top layer.',
@@ -1922,7 +1957,7 @@ const confirmed = await dialog.confirm({
             onClick={() => {
               toast?.show({
                 title: `Toast (${tStat})`,
-                message: 'Zero-dependency reactive notification dispatched via useToast().',
+                message: 'Zero-dependency reactive notification dispatched via inject(TOAST_TOKEN).',
                 status: tStat,
                 durationMs: 3000,
               });
@@ -1949,7 +1984,7 @@ const confirmed = await dialog.confirm({
           </RcField>
         </div>
       );
-      generatedCode = `const toast = useToast();
+      generatedCode = `const toast = inject(TOAST_TOKEN);
 toast.show({
   title: 'Notification',
   message: 'Zero-dependency reactive notification.',
@@ -2090,225 +2125,233 @@ toast.show({
       </nav>
     </div>
   );
+  }
 }
 
 // ============================================================================
 // Main Components Page (/components & /components/:name)
 // ============================================================================
 
-export default function ComponentsPage() {
-  const route = useRoute();
-  const router = useRouter();
-  const { t } = useI18n();
+@Component()
+export class ComponentsPage extends Component {
+  private readonly router = inject(ROUTER_TOKEN);
+  private readonly i18n = inject(I18N_TOKEN);
 
-  const search = useSignal('');
-  const category = useSignal<'all' | ComponentCategory>('all');
-  const newOnly = useSignal(false);
-  const sidebarFilter = useSignal('');
+  @Signal() search: string = '';
+  @Signal() category: 'all' | ComponentCategory = 'all';
+  @Signal() newOnly: boolean = false;
+  @Signal() sidebarFilter: string = '';
 
-  const activeSlug = route.params?.name;
-  const activeComponent = getComponentBySlug(activeSlug);
+  render() {
+    const route = this.router.current.value;
+    const { t } = this.i18n;
 
-  // ── Detail View (/components/:name) ────────────────────────────────────
-  if (activeComponent) {
-    const sf = sidebarFilter.value.trim().toLowerCase();
+    const activeSlug = route.params?.name;
+    const activeComponent = getComponentBySlug(activeSlug);
+
+    // ── Detail View (/components/:name) ────────────────────────────────────
+    if (activeComponent) {
+      const sf = this.sidebarFilter.trim().toLowerCase();
+      return (
+        <div class="nw-container nw-comp-detail-shell">
+          <div class="nw-docs-mobile-nav">
+            <label class="nw-eyebrow-sm" for="nw-mobile-comp-select">
+              {t('COMPONENTS.BACK_TO_ALL')}
+            </label>
+            <RcSelect
+              id="nw-mobile-comp-select"
+              size="sm"
+              value={activeComponent.slug}
+              options={COMPONENTS_CATALOG.map((c) => ({
+                value: c.slug,
+                label: `${c.title} (${c.symbol})${c.isNew ? ' ★ New' : ''}`,
+              }))}
+              onChange={(val: string) => {
+                this.router.push(`/components/${val}`);
+              }}
+            />
+          </div>
+
+          <div class="nw-comp-detail-grid">
+            <aside class="nw-docs-sidebar" aria-label="All 30 components">
+              <div class="nw-docs-sidebar-sticky">
+                <div class="nw-sidebar-search">
+                  <RcInput
+                    size="sm"
+                    value={this.sidebarFilter}
+                    placeholder="Filter 30 components..."
+                    aria-label="Filter component sidebar"
+                    onInput={(ev: Event) => {
+                      this.sidebarFilter = readVal(ev);
+                    }}
+                  />
+                </div>
+
+                {COMPONENT_CATEGORIES.map((cat) => {
+                  const items = COMPONENTS_CATALOG.filter((c) => {
+                    if (c.category !== cat.id) return false;
+                    if (!sf) return true;
+                    return c.title.toLowerCase().includes(sf) || c.symbol.toLowerCase().includes(sf) || c.slug.includes(sf);
+                  });
+                  if (items.length === 0) return null;
+                  return (
+                    <div key={cat.id} class="nw-sidebar-group">
+                      <div class="nw-sidebar-heading">{t(cat.labelKey)}</div>
+                      <nav class="nw-sidebar-links">
+                        {items.map((comp) => {
+                          const isActive = comp.slug === activeComponent.slug;
+                          return (
+                            <Link
+                              key={comp.slug}
+                              to={`/components/${comp.slug}`}
+                              class={isActive ? 'nw-sidebar-link nw-sidebar-link--active' : 'nw-sidebar-link'}
+                              aria-current={isActive ? 'page' : undefined}
+                            >
+                              <span>{comp.title}</span>
+                              {comp.isNew ? (
+                                <RcBadge status="success" size="sm">{t('COMPONENTS.NEW_BADGE')}</RcBadge>
+                              ) : null}
+                            </Link>
+                          );
+                        })}
+                      </nav>
+                    </div>
+                  );
+                })}
+              </div>
+            </aside>
+
+            <ComponentWorkbench key={activeComponent.slug} item={activeComponent} />
+          </div>
+        </div>
+      );
+    }
+
+    // ── Overview Gallery (/components) ─────────────────────────────────────
+    const q = this.search.trim().toLowerCase();
+    const filtered = COMPONENTS_CATALOG.filter((c) => {
+      if (this.category !== 'all' && c.category !== this.category) return false;
+      if (this.newOnly && !c.isNew) return false;
+      if (q) {
+        return (
+          c.title.toLowerCase().includes(q) ||
+          c.symbol.toLowerCase().includes(q) ||
+          c.slug.includes(q) ||
+          c.summary.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+
     return (
-      <div class="nw-container nw-comp-detail-shell">
-        <div class="nw-docs-mobile-nav">
-          <label class="nw-eyebrow-sm" for="nw-mobile-comp-select">
-            {t('COMPONENTS.BACK_TO_ALL')}
-          </label>
-          <RcSelect
-            id="nw-mobile-comp-select"
-            size="sm"
-            value={activeComponent.slug}
-            options={COMPONENTS_CATALOG.map((c) => ({
-              value: c.slug,
-              label: `${c.title} (${c.symbol})${c.isNew ? ' ★ New' : ''}`,
-            }))}
-            onChange={(val: string) => {
-              router.push(`/components/${val}`);
+      <div class="nw-container nw-page">
+        <header class="nw-page-header">
+          <div class="nw-row">
+            <RcBadge status="primary" variant="outline" size="sm">30 / 30 Parity</RcBadge>
+            <RcBadge status="success" variant="outline" size="sm">6 New Components</RcBadge>
+            <RcBadge status="info" variant="outline" size="sm">775 Fluent Tokens</RcBadge>
+          </div>
+          <h1 class="nw-page-title">{t('COMPONENTS.TITLE')}</h1>
+          <p class="nw-page-subtitle">{t('COMPONENTS.SUBTITLE')}</p>
+        </header>
+
+        <div class="nw-comp-toolbar">
+          <div class="nw-comp-search-wrap">
+            <RcInput
+              value={this.search}
+              placeholder={t('COMPONENTS.SEARCH_PLACEHOLDER')}
+              aria-label={t('COMPONENTS.SEARCH_PLACEHOLDER')}
+              onInput={(ev: Event) => {
+                this.search = readVal(ev);
+              }}
+            />
+          </div>
+          <RcToggle
+            checked={this.newOnly}
+            label={t('COMPONENTS.NEW_ONLY')}
+            onChange={(checked: boolean) => {
+              this.newOnly = checked;
             }}
           />
         </div>
 
-        <div class="nw-comp-detail-grid">
-          <aside class="nw-docs-sidebar" aria-label="All 30 components">
-            <div class="nw-docs-sidebar-sticky">
-              <div class="nw-sidebar-search">
-                <RcInput
-                  size="sm"
-                  value={sidebarFilter.value}
-                  placeholder="Filter 30 components..."
-                  aria-label="Filter component sidebar"
-                  onInput={(ev: Event) => {
-                    sidebarFilter.value = readVal(ev);
-                  }}
-                />
-              </div>
+        <div class="nw-row-between">
+          <div class="nw-filter-pills" role="group" aria-label="Component category filter">
+            <button
+              type="button"
+              class={this.category === 'all' ? 'nw-filter-pill nw-filter-pill--active' : 'nw-filter-pill'}
+              aria-pressed={this.category === 'all' ? 'true' : 'false'}
+              onClick={() => { this.category = 'all'; }}
+            >
+              {t('COMPONENTS.ALL_CATEGORIES')}
+            </button>
+            {COMPONENT_CATEGORIES.map((cat) => (
+              <button
+                key={cat.id}
+                type="button"
+                class={this.category === cat.id ? 'nw-filter-pill nw-filter-pill--active' : 'nw-filter-pill'}
+                aria-pressed={this.category === cat.id ? 'true' : 'false'}
+                onClick={() => { this.category = cat.id; }}
+              >
+                {t(cat.labelKey)} ({cat.count})
+              </button>
+            ))}
+          </div>
 
-              {COMPONENT_CATEGORIES.map((cat) => {
-                const items = COMPONENTS_CATALOG.filter((c) => {
-                  if (c.category !== cat.id) return false;
-                  if (!sf) return true;
-                  return c.title.toLowerCase().includes(sf) || c.symbol.toLowerCase().includes(sf) || c.slug.includes(sf);
-                });
-                if (items.length === 0) return null;
-                return (
-                  <div key={cat.id} class="nw-sidebar-group">
-                    <div class="nw-sidebar-heading">{t(cat.labelKey)}</div>
-                    <nav class="nw-sidebar-links">
-                      {items.map((comp) => {
-                        const isActive = comp.slug === activeComponent.slug;
-                        return (
-                          <Link
-                            key={comp.slug}
-                            to={`/components/${comp.slug}`}
-                            class={isActive ? 'nw-sidebar-link nw-sidebar-link--active' : 'nw-sidebar-link'}
-                            aria-current={isActive ? 'page' : undefined}
-                          >
-                            <span>{comp.title}</span>
-                            {comp.isNew ? (
-                              <RcBadge status="success" size="sm">{t('COMPONENTS.NEW_BADGE')}</RcBadge>
-                            ) : null}
-                          </Link>
-                        );
-                      })}
-                    </nav>
-                  </div>
-                );
-              })}
-            </div>
-          </aside>
-
-          <ComponentWorkbench key={activeComponent.slug} item={activeComponent} />
+          <span class="nw-muted">
+            {t('COMPONENTS.COUNT_SHOWN', { shown: filtered.length, total: COMPONENTS_CATALOG.length })}
+          </span>
         </div>
+
+        {filtered.length === 0 ? (
+          <div class="nw-empty-state">
+            <p class="nw-muted">{t('COMPONENTS.EMPTY_SEARCH')}</p>
+            <RcButton
+              variant="outline"
+              status="primary"
+              size="sm"
+              onClick={() => {
+                this.search = '';
+                this.category = 'all';
+                this.newOnly = false;
+              }}
+            >
+              {t('COMPONENTS.RESET_FILTERS')}
+            </RcButton>
+          </div>
+        ) : (
+          <div class="nw-comp-grid">
+            {filtered.map((comp) => (
+              <div key={comp.slug} class="nw-comp-card">
+                <div class="nw-comp-card-preview">
+                  <ComponentMiniPreview slug={comp.slug} />
+                </div>
+                <div class="nw-comp-card-body">
+                  <div class="nw-comp-card-top">
+                    <Link to={`/components/${comp.slug}`} class="nw-comp-card-title">
+                      {comp.title}
+                    </Link>
+                    <div class="nw-row">
+                      {comp.isNew ? <RcBadge status="success" size="sm">{t('COMPONENTS.NEW_BADGE')}</RcBadge> : null}
+                      <code class="nw-inline-code">{comp.symbol.split(' ')[0]}</code>
+                    </div>
+                  </div>
+                  <p class="nw-comp-card-summary">{comp.summary}</p>
+                  <div class="nw-comp-card-foot">
+                    <span class="nw-mono nw-muted">{comp.hostSelector.split(',')[0]}</span>
+                    <Link to={`/components/${comp.slug}`} class="nw-comp-card-link">
+                      <span>Workbench</span>
+                      <RcIcon name="chevron-right" size="14px" />
+                    </Link>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     );
   }
-
-  // ── Overview Gallery (/components) ─────────────────────────────────────
-  const q = search.value.trim().toLowerCase();
-  const filtered = COMPONENTS_CATALOG.filter((c) => {
-    if (category.value !== 'all' && c.category !== category.value) return false;
-    if (newOnly.value && !c.isNew) return false;
-    if (q) {
-      return (
-        c.title.toLowerCase().includes(q) ||
-        c.symbol.toLowerCase().includes(q) ||
-        c.slug.includes(q) ||
-        c.summary.toLowerCase().includes(q)
-      );
-    }
-    return true;
-  });
-
-  return (
-    <div class="nw-container nw-page">
-      <header class="nw-page-header">
-        <div class="nw-row">
-          <RcBadge status="primary" variant="outline" size="sm">30 / 30 Parity</RcBadge>
-          <RcBadge status="success" variant="outline" size="sm">6 New Components</RcBadge>
-          <RcBadge status="info" variant="outline" size="sm">775 Fluent Tokens</RcBadge>
-        </div>
-        <h1 class="nw-page-title">{t('COMPONENTS.TITLE')}</h1>
-        <p class="nw-page-subtitle">{t('COMPONENTS.SUBTITLE')}</p>
-      </header>
-
-      <div class="nw-comp-toolbar">
-        <div class="nw-comp-search-wrap">
-          <RcInput
-            value={search.value}
-            placeholder={t('COMPONENTS.SEARCH_PLACEHOLDER')}
-            aria-label={t('COMPONENTS.SEARCH_PLACEHOLDER')}
-            onInput={(ev: Event) => {
-              search.value = readVal(ev);
-            }}
-          />
-        </div>
-        <RcToggle
-          checked={newOnly.value}
-          label={t('COMPONENTS.NEW_ONLY')}
-          onChange={(checked: boolean) => {
-            newOnly.value = checked;
-          }}
-        />
-      </div>
-
-      <div class="nw-row-between">
-        <div class="nw-filter-pills" role="group" aria-label="Component category filter">
-          <button
-            type="button"
-            class={category.value === 'all' ? 'nw-filter-pill nw-filter-pill--active' : 'nw-filter-pill'}
-            aria-pressed={category.value === 'all' ? 'true' : 'false'}
-            onClick={() => { category.value = 'all'; }}
-          >
-            {t('COMPONENTS.ALL_CATEGORIES')}
-          </button>
-          {COMPONENT_CATEGORIES.map((cat) => (
-            <button
-              key={cat.id}
-              type="button"
-              class={category.value === cat.id ? 'nw-filter-pill nw-filter-pill--active' : 'nw-filter-pill'}
-              aria-pressed={category.value === cat.id ? 'true' : 'false'}
-              onClick={() => { category.value = cat.id; }}
-            >
-              {t(cat.labelKey)} ({cat.count})
-            </button>
-          ))}
-        </div>
-
-        <span class="nw-muted">
-          {t('COMPONENTS.COUNT_SHOWN', { shown: filtered.length, total: COMPONENTS_CATALOG.length })}
-        </span>
-      </div>
-
-      {filtered.length === 0 ? (
-        <div class="nw-empty-state">
-          <p class="nw-muted">{t('COMPONENTS.EMPTY_SEARCH')}</p>
-          <RcButton
-            variant="outline"
-            status="primary"
-            size="sm"
-            onClick={() => {
-              search.value = '';
-              category.value = 'all';
-              newOnly.value = false;
-            }}
-          >
-            {t('COMPONENTS.RESET_FILTERS')}
-          </RcButton>
-        </div>
-      ) : (
-        <div class="nw-comp-grid">
-          {filtered.map((comp) => (
-            <div key={comp.slug} class="nw-comp-card">
-              <div class="nw-comp-card-preview">
-                <ComponentMiniPreview slug={comp.slug} />
-              </div>
-              <div class="nw-comp-card-body">
-                <div class="nw-comp-card-top">
-                  <Link to={`/components/${comp.slug}`} class="nw-comp-card-title">
-                    {comp.title}
-                  </Link>
-                  <div class="nw-row">
-                    {comp.isNew ? <RcBadge status="success" size="sm">{t('COMPONENTS.NEW_BADGE')}</RcBadge> : null}
-                    <code class="nw-inline-code">{comp.symbol.split(' ')[0]}</code>
-                  </div>
-                </div>
-                <p class="nw-comp-card-summary">{comp.summary}</p>
-                <div class="nw-comp-card-foot">
-                  <span class="nw-mono nw-muted">{comp.hostSelector.split(',')[0]}</span>
-                  <Link to={`/components/${comp.slug}`} class="nw-comp-card-link">
-                    <span>Workbench</span>
-                    <RcIcon name="chevron-right" size="14px" />
-                  </Link>
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
 }
+
+export default ComponentsPage;

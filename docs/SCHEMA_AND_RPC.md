@@ -199,11 +199,11 @@ const FullUserSchema = UserEntity.toSchema({ includeHidden: true });
 
 `@nulweld/http` provides both a lightweight `fetch` client (`createHttpClient`) and a **Proxy-based end-to-end typed RPC client** (`createTypedClient<AppRoutes>`).
 
-### 1. Standard Client (`createHttpClient` & `useHttp`)
+### 1. Standard Client (`createHttpClient` & `HTTP_TOKEN`)
 
 ```ts
-import { createApp } from '@nulweld/web';
-import { createHttpClient, useHttp } from '@nulweld/http';
+import { createApp, inject } from '@nulweld/web';
+import { createHttpClient, HTTP_TOKEN } from '@nulweld/http';
 
 const http = createHttpClient({
   baseUrl: '/api',
@@ -222,7 +222,7 @@ createApp(App).use(http).mount('#app');
 
 // Inside any @nulweld/web component:
 function OrdersList() {
-  const client = useHttp();
+  const client = inject(HTTP_TOKEN);
   const load = () => client.get('/orders', { query: { page: 1, status: 'draft' } });
 }
 ```
@@ -241,7 +241,7 @@ function OrdersList() {
 #### Pattern A — Explicit Typed Route Map (Recommended for SPAs)
 
 ```ts
-import { createTypedClient, useTypedHttp, HttpError } from '@nulweld/http';
+import { createTypedClient, TYPED_HTTP_TOKEN, HttpError } from '@nulweld/http';
 import type { InferRoutes } from '@nulweld/http'; // or from '@nulweld/server'
 
 // Define (or import via `import type`) your route contracts
@@ -333,7 +333,7 @@ const api = createTypedClient<OrdersApi>({
 });
 ```
 
-Install the typed client as a `@nulweld/web` plugin with `app.use(api)` and consume it anywhere via `useTypedHttp<AppRoutes>()`.
+Install the typed client as a `@nulweld/web` plugin with `app.use(api)` and consume it anywhere via `inject<TypedHttpClient<AppRoutes>>(TYPED_HTTP_TOKEN)`.
 
 ---
 

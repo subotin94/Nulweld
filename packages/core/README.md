@@ -1,6 +1,6 @@
 # `@nulweld/web`
 
-**Zero-dependency reactive UI runtime — fine-grained Signals, keyed LIS Virtual DOM, Hooks, declarative primitives (`Show`, `For`, `Portal`, `ErrorBoundary`), Class Components & Decorators, SSR/Hydration, `html` tagged templates, automatic JSX runtime, and microkernel DI.**
+**Zero-dependency reactive UI runtime — fine-grained Signals, keyed LIS Virtual DOM, Class Components & Decorators, unified `inject()` DI, declarative primitives (`Show`, `For`, `Portal`, `ErrorBoundary`), SSR/Hydration, `html` tagged templates, automatic JSX runtime, and microkernel DI.**
 
 - **0 External Dependencies** (`dependencies: {}`, `devDependencies: {}`, `sideEffects: false`)
 - **Pure ES Modules** — runs directly in browsers and Node.js `>=24.0.0` with zero `node:*` imports and zero build step
@@ -30,48 +30,60 @@ Inside a Nulweld workspace (`nulweld.json` browser import map, zero `node_module
 
 ## Quick Start
 
-### Functional Component + Signals (`.tsx`)
+### Class Component + Signals (`.tsx`)
 
 ```tsx
 import {
+  Component,
+  Signal,
+  Computed,
   createApp,
-  useSignal,
-  useComputed,
-  useId,
+  createId,
   Show,
   For,
   ErrorBoundary,
 } from '@nulweld/web';
 
-function TodoApp() {
-  const inputId = useId();
-  const draft = useSignal('');
-  const items = useSignal<{ id: number; text: string }[]>([]);
-  const countLabel = useComputed(() => `${items.value.length} tasks`);
+@Component()
+class TodoApp extends Component {
+  private readonly inputId = createId();
+  @Signal() draft: string = '';
+  @Signal() items: { id: number; text: string }[] = [];
 
-  const add = () => {
-    const text = draft.value.trim();
+  @Computed()
+  get countLabel(): string {
+    return `${this.items.length} tasks`;
+  }
+
+  private add = () => {
+    const text = this.draft.trim();
     if (!text) return;
-    items.value = [...items.value, { id: Date.now(), text }];
-    draft.value = '';
+    this.items = [...this.items, { id: Date.now(), text }];
+    this.draft = '';
   };
 
-  return (
-    <ErrorBoundary fallback={(err, reset) => <button onClick={reset}>Retry ({String(err)})</button>}>
-      <main>
-        <label htmlFor={inputId}>New task ({countLabel.value})</label>
-        <input id={inputId} value={draft.value} onInput={(e) => { draft.value = (e.target as HTMLInputElement).value; }} />
-        <button onClick={add}>Add</button>
-        <Show when={items.value.length > 0} fallback={<p>Nothing queued yet.</p>}>
-          <ul>
-            <For each={items} keyFn={(item) => item.id}>
-              {(item) => <li>{item.text}</li>}
-            </For>
-          </ul>
-        </Show>
-      </main>
-    </ErrorBoundary>
-  );
+  render() {
+    return (
+      <ErrorBoundary fallback={(err, reset) => <button onClick={reset}>Retry ({String(err)})</button>}>
+        <main>
+          <label htmlFor={this.inputId}>New task ({this.countLabel})</label>
+          <input
+            id={this.inputId}
+            value={this.draft}
+            onInput={(e) => { this.draft = (e.target as HTMLInputElement).value; }}
+          />
+          <button onClick={this.add}>Add</button>
+          <Show when={this.items.length > 0} fallback={<p>Nothing queued yet.</p>}>
+            <ul>
+              <For each={this.items} keyFn={(item) => item.id}>
+                {(item) => <li>{item.text}</li>}
+              </For>
+            </ul>
+          </Show>
+        </main>
+      </ErrorBoundary>
+    );
+  }
 }
 
 createApp(TodoApp).mount('#app');
@@ -125,21 +137,19 @@ export class Counter extends Component<{ step?: number }> {
 | `batch` | `batch<T>(fn: () => T): T` | Coalesces multiple signal writes into a single synchronous flush. |
 | `untrack` | `untrack<T>(fn: () => T): T` | Reads signals without subscribing the active computed, effect, or component. |
 
-### Hooks (`hooks.js`)
+### DI, Context, IDs, SSR & Lifecycle (`hooks.js`)
 
 | Export | Signature | Description |
 | --- | --- | --- |
-| `useState` | `useState<T>(initial \| (() => T))` | Component state with lazy init, updater callbacks, and `Object.is` bailout. |
-| `useEffect` | `useEffect(fn, deps?)` | Post-commit effect with optional cleanup and dependency array (SSR no-op). |
-| `useMemo` | `useMemo<T>(fn, deps?)` | Memoizes computed value until `deps` change. |
-| `useCallback` | `useCallback<T>(fn, deps?)` | Memoizes callback function identity until `deps` change. |
-| `useRef` | `useRef<T>(initial)` | Persistent mutable `{ current }` ref across renders. |
-| `useContext` | `useContext<T>(ctx)` | Reads nearest ancestor `<Ctx.Provider value={...}>` or `ctx.defaultValue`. |
-| `useSignal` | `useSignal<T>(initial)` | Component-scoped `signal` preserved across re-renders. |
-| `useComputed` | `useComputed<T>(fn)` | Component-scoped `computed` staying fresh across prop/state re-renders. |
-| `useId` | `useId(): string` | Hydration-deterministic `":r<n>:"` IDs safe for ARIA/label wiring. |
-| `onMount` | `onMount(fn)` | Runs once after DOM commit with optional unmount cleanup (SSR no-op). |
-| `onCleanup` | `onCleanup(fn)` | Registers unmount cleanup always invoking the latest closure (SSR no-op). |
+| `inject` | `inject<T>(tokenOrClassOrCtx, { optional?, defaultValue? }?)` | Unified Angular-style DI resolver shared with `@nulweld/server`. Usable in Class Component fields/constructors, `@Injectable()` services, functional components, and `runInInjectionContext()`. |
+| `runInInjectionContext` | `runInInjectionContext<T>(resolver, fn)` | Runs `fn` synchronously with an active DI resolver on the shared injector stack. |
+| `getContext` | `getContext<T>(ctx)` | Reads nearest ancestor `<Ctx.Provider value={...}>` or `ctx.defaultValue`. |
+| `createId` | `createId(): string` | Hydration-deterministic `":r<n>:"` IDs safe for ARIA/label wiring. |
+| `getSsrState` / `ssrSignal` | `getSsrState<T>(fallback?, opts?)`, `ssrSignal<T>(key, initial)` | Reads or creates a Signal hydrated from `window.__NULWELD_SSR_STATE__` / `renderToString(..., { ssrState })`. |
+| `onInit` / `onChanges` | `onInit(fn)`, `onChanges(fn)` | Angular-inspired initialization and prop-change lifecycle hooks (client & SSR). |
+| `afterViewInit` / `afterViewChecked` | `afterViewInit(fn)`, `afterViewChecked(fn)` | Post-commit DOM lifecycle hooks (client only; SSR no-op). |
+| `onDestroy` | `onDestroy(fn)` | Registers unmount cleanup always invoking the latest closure (SSR no-op). |
+| `onMount` / `onCleanup` | `onMount(fn)`, `onCleanup(fn)` | Aliases for `afterViewInit` and `onDestroy` (SSR no-op). |
 
 ### Declarative Primitives (`primitives.js`)
 
@@ -156,9 +166,9 @@ export class Counter extends Component<{ step?: number }> {
 | --- | --- |
 | `h`, `Fragment`, `html`, `createContext` | VNode factory, Fragment symbol, cached `htm`-style tagged template compiler, and Context factory. |
 | `render(vnode, container)` | Mounts, updates, or unmounts (`null`) with keyed LIS reconciliation preserving input focus. |
-| `renderToString(vnode \| app)` | Pure string SSR in Node with full HTML/CSS/URL sanitization and deterministic `useId()`. |
-| `hydrate(vnode, container)` | Attaches listeners, refs, hooks, portals, and signals in place; falls back cleanly to `render()` on mismatch. |
-| `createApp`, `createToken`, `useInject` | Microkernel DI container (`provide`, `inject`), idempotent plugin lifecycle (`use`), and reference-counted stylesheet adoption. |
+| `renderToString(vnode \| app)` | Pure string SSR in Node with full HTML/CSS/URL sanitization and deterministic `createId()`. |
+| `hydrate(vnode, container)` | Attaches listeners, refs, lifecycle hooks, portals, and signals in place; falls back cleanly to `render()` on mismatch. |
+| `createApp`, `createToken`, `inject` | Microkernel DI container (`provide`, `inject`), idempotent plugin lifecycle (`use`), and reference-counted stylesheet adoption. |
 | `@nulweld/web/jsx-runtime` | Automatic JSX runtime (`jsx`, `jsxs`, `jsxDEV`, `Fragment`) for `"jsx": "react-jsx", "jsxImportSource": "@nulweld/web"`. |
 
 ---
@@ -168,7 +178,7 @@ export class Counter extends Component<{ step?: number }> {
 - **Zero `innerHTML`:** All text uses `createTextNode` / `nodeValue`; `innerHTML`, `outerHTML`, `dangerouslySetInnerHTML`, and `srcdoc` are blocked case-insensitively.
 - **URL Sanitization:** `href`, `src`, `action`, `formaction`, `xlink:href`, `poster`, `codebase`, `ping`, `srcset`, and `<object data>` coerce values once (preventing TOCTOU) and block `javascript:`, `vbscript:`, and all non-raster `data:` URLs (allowing only `data:image/(png|jpeg|jpg|gif|webp|avif);base64,`).
 - **SSR Hardening:** `serializeStyle` validates CSS property names and strips `;`, `{`, `}`, newlines, `\`, `url(`, `expression(`, and `@import` case-insensitively; raw `<style>` and `<script>` text neutralizes `</style`, `</script`, and `<!--` without HTML-entity corruption.
-- **Client-Only Hooks:** `useEffect`, `onMount`, `onCleanup`, `<Portal>`, and `@Injectable()` `@Effect()` are safely skipped during `renderToString()`.
+- **Client-Only Hooks:** `afterViewInit`, `afterViewChecked`, `onDestroy`, `onMount`, `onCleanup`, `<Portal>`, and `@Effect()` are safely skipped during `renderToString()`.
 
 ---
 

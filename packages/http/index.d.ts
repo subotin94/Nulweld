@@ -70,7 +70,6 @@ export declare const HTTP_TOKEN: InjectionToken<HttpClientPlugin>;
 export declare const TYPED_HTTP_TOKEN: InjectionToken<TypedHttpClient<any>>;
 
 export declare function createHttpClient(options?: HttpClientOptions): HttpClientPlugin;
-export declare function useHttp(): HttpClientPlugin;
 export declare function interpolatePath(
   pathTemplate: string,
   params?: Record<string, string | number | boolean | null | undefined>,
@@ -316,7 +315,3 @@ export interface TypedClientOptions<Routes extends RouteMap = RouteMap> extends 
 export declare function createTypedClient<
   Routes extends Record<string, any> = Record<string, any>,
 >(options?: TypedClientOptions<any>): TypedHttpClient<Routes>;
-
-export declare function useTypedHttp<
-  Routes extends Record<string, any> = Record<string, any>,
->(token?: InjectionToken<TypedHttpClient<Routes>>): TypedHttpClient<Routes>;

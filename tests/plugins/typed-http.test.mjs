@@ -1,12 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { h, createApp, renderToString } from '../../packages/core/index.js';
+import { h, createApp, inject, renderToString } from '../../packages/core/index.js';
 import {
   createHttpClient,
   createTypedClient,
   interpolatePath,
-  useTypedHttp,
   HttpError,
   TYPED_HTTP_TOKEN,
 } from '../../packages/http/index.js';
@@ -336,7 +335,7 @@ describe('@nulweld/http — createTypedClient() typed full-stack RPC client', ()
 
     let injected = null;
     const Probe = () => {
-      injected = useTypedHttp();
+      injected = inject(TYPED_HTTP_TOKEN);
       return h('div', null, injected === api ? 'wired' : 'missing');
     };
     const app = createApp(Probe).use(api);

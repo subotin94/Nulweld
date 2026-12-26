@@ -186,7 +186,8 @@ test('demo/: SSR renders Home, all 8 Docs, all 30 Components (including 6 new), 
         .renderToString(),
     );
     assert.ok(coreDocHtml.includes('ErrorBoundary'), 'core-signals doc must cover ErrorBoundary');
-    assert.ok(coreDocHtml.includes('useId'), 'core-signals doc must cover useId');
+    assert.ok(coreDocHtml.includes('createId'), 'core-signals doc must cover createId');
+    assert.ok(coreDocHtml.includes('inject('), 'core-signals doc must cover inject()');
     assert.ok(coreDocHtml.includes('Portal'), 'core-signals doc must cover Portal');
     assert.ok(coreDocHtml.includes('<Show'), 'core-signals doc must cover Show');
     assert.ok(coreDocHtml.includes('<For'), 'core-signals doc must cover For');
@@ -515,6 +516,24 @@ test('demo/: Mock-DOM verifies EN/DE/HR aria-pressed switcher, Light/Dark theme 
         restoreBtn.dispatchEvent({ type: 'click' });
         assert.ok(alRoot.querySelector('rc-alert'), 'Clicking Restore Alert must restore RcAlert');
         alApp.unmount();
+
+        // 7. Playground client DOM mount: SignalsDagLab effect() must not infinite-loop and tab switching works cleanly
+        const pgRoot = document.createElement('div');
+        document.body.appendChild(pgRoot);
+        const pgApp = appMod.createDemoApp({ mode: 'memory', initialPath: '/playground', stylesHref: null });
+        pgApp.mount(pgRoot);
+        assert.ok(pgRoot.textContent.includes('Diamond Dependency Graph'), 'Playground Signals DAG lab must mount cleanly');
+        assert.ok(pgRoot.textContent.includes('[run #1]'), 'SignalsDagLab must record initial effect run without infinite loop');
+
+        const schemaTab = pgRoot
+          .querySelectorAll('button')
+          .find((b) => b.getAttribute('role') === 'tab' && b.textContent.includes('Schema'));
+        assert.ok(schemaTab, 'Playground Schema tab button must exist');
+        schemaTab.dispatchEvent({ type: 'click' });
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(schemaTab.getAttribute('aria-selected'), 'true', 'Switching to Schema tab must stay selected');
+        assert.ok(pgRoot.textContent.includes('DeploymentSpecDto'), 'Schema tab content must render after switching');
+        pgApp.unmount();
       } finally {
         if (prevWindow === undefined) delete globalThis.window;
         else globalThis.window = prevWindow;

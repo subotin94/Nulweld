@@ -3,7 +3,7 @@
  * `<rc-toggle>` — 1:1 Resolve Components switch control.
  */
 
-import { h, useContext } from '../../core/index.js';
+import { h, getContext } from '../../core/index.js';
 import { cx, unwrap, toChildren, FieldContext } from './shared.js';
 
 /**
@@ -57,7 +57,7 @@ export function RcToggle(props = {}) {
     }
   }
 
-  const field = useContext(FieldContext);
+  const field = getContext(FieldContext);
   const labelNodes = label !== undefined && label !== null && label !== false ? [label] : toChildren(children);
 
   return h(

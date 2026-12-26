@@ -4,7 +4,7 @@
  * Zero dependencies; imports only core primitives from ../core/index.js.
  */
 
-import { signal, effect, createToken, useInject } from '../core/index.js';
+import { signal, effect, createToken, inject } from '../core/index.js';
 
 export const THEME_TOKEN = createToken('@nulweld/ui:theme');
 export const DIALOG_TOKEN = createToken('@nulweld/ui:dialog');
@@ -34,11 +34,7 @@ function normalizeThemeName(themeName) {
  * @param {symbol} token
  */
 export function tryInject(token) {
-  try {
-    return useInject(token) ?? null;
-  } catch {
-    return null;
-  }
+  return inject(token, { optional: true }) ?? null;
 }
 
 /**
@@ -299,39 +295,6 @@ export function createToastService() {
     clear,
     toasts,
   };
-}
-
-/**
- * Reads the active Theme service from app context.
- */
-export function useTheme() {
-  const service = useInject(THEME_TOKEN);
-  if (!service) {
-    throw new Error('@nulweld/ui plugin is not installed. Call app.use(nulweldUI()) before useTheme().');
-  }
-  return service;
-}
-
-/**
- * Reads the active Dialog service from app context.
- */
-export function useDialog() {
-  const service = useInject(DIALOG_TOKEN);
-  if (!service) {
-    throw new Error('@nulweld/ui plugin is not installed. Call app.use(nulweldUI()) before useDialog().');
-  }
-  return service;
-}
-
-/**
- * Reads the active Toast service from app context.
- */
-export function useToast() {
-  const service = useInject(TOAST_TOKEN);
-  if (!service) {
-    throw new Error('@nulweld/ui plugin is not installed. Call app.use(nulweldUI()) before useToast().');
-  }
-  return service;
 }
 
 /**

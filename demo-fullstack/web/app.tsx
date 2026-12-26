@@ -1,16 +1,15 @@
 import {
-  afterViewInit,
+  Component,
+  Computed,
+  Signal,
+  batch,
   createApp,
   getSsrState,
-  h,
-  onDestroy,
-  onInit,
-  useComputed,
-  useRef,
-  useSignal,
-  useSsrState,
+  inject,
+  ssrSignal,
 } from '@nulweld/web';
 import {
+  DIALOG_TOKEN,
   RcAlert,
   RcBadge,
   RcButton,
@@ -24,10 +23,9 @@ import {
   RcTable,
   RcToggle,
   RcTooltip,
+  THEME_TOKEN,
+  TOAST_TOKEN,
   nulweldUI,
-  useDialog,
-  useTheme,
-  useToast,
 } from '@nulweld/ui';
 import {
   CreateOrderFormSchema,
@@ -125,42 +123,37 @@ interface CreateOrderDialogProps {
   onCreated: (order: OrderDto) => void;
 }
 
-function CreateOrderDialog({ customers, onClose, onCreated }: CreateOrderDialogProps) {
-  const orderNumber = useSignal<string>(`ORD-2026-${Math.floor(2000 + Math.random() * 7999)}`);
-  const customerId = useSignal<string>(customers[0]?.id ?? '');
-  const currency = useSignal<OrderCurrency>('EUR');
-  const sku = useSignal<string>('IND-MOD-500');
-  const description = useSignal<string>('Modular Actuator Assembly');
-  const quantity = useSignal<string>('2');
-  const unitPrice = useSignal<string>('650');
-  const notes = useSignal<string>('');
-  const submitting = useSignal<boolean>(false);
-  const fieldErrors = useSignal<Record<string, string>>({});
-  const submitError = useSignal<string>('');
+@Component()
+class CreateOrderDialog extends Component<CreateOrderDialogProps> {
+  @Signal() orderNumber: string = `ORD-2026-${Math.floor(2000 + Math.random() * 7999)}`;
+  @Signal() customerId: string = '';
+  @Signal() currency: OrderCurrency = 'EUR';
+  @Signal() sku: string = 'IND-MOD-500';
+  @Signal() description: string = 'Modular Actuator Assembly';
+  @Signal() quantity: string = '2';
+  @Signal() unitPrice: string = '650';
+  @Signal() notes: string = '';
+  @Signal() submitting: boolean = false;
+  @Signal() fieldErrors: Record<string, string> = {};
+  @Signal() submitError: string = '';
 
-  const customerOptions = customers.map((c) => ({
-    value: c.id,
-    label: `${c.company} (${c.name})`,
-  }));
+  onInit() {
+    this.customerId = this.props.customers[0]?.id ?? '';
+  }
 
-  const currencyOptions = [
-    { value: 'EUR', label: 'EUR (€)' },
-    { value: 'USD', label: 'USD ($)' },
-  ];
-
-  async function handleSubmit(ev: Event): Promise<void> {
+  private handleSubmit = async (ev: Event): Promise<void> => {
     if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
-    submitError.value = '';
+    this.submitError = '';
 
     const parsed = CreateOrderFormSchema.safeParse({
-      orderNumber: orderNumber.value,
-      customerId: customerId.value,
-      currency: currency.value,
-      sku: sku.value,
-      description: description.value,
-      quantity: quantity.value,
-      unitPrice: unitPrice.value,
-      notes: notes.value || undefined,
+      orderNumber: this.orderNumber,
+      customerId: this.customerId,
+      currency: this.currency,
+      sku: this.sku,
+      description: this.description,
+      quantity: this.quantity,
+      unitPrice: this.unitPrice,
+      notes: this.notes || undefined,
     });
 
     if (!parsed.ok) {
@@ -169,12 +162,12 @@ function CreateOrderDialog({ customers, onClose, onCreated }: CreateOrderDialogP
         const key = String(issue.path[0] || 'form');
         if (!nextErrors[key]) nextErrors[key] = issue.message;
       }
-      fieldErrors.value = nextErrors;
+      this.fieldErrors = nextErrors;
       return;
     }
 
-    fieldErrors.value = {};
-    submitting.value = true;
+    this.fieldErrors = {};
+    this.submitting = true;
     try {
       const data = parsed.data;
       const created = await api.orders.create({
@@ -193,166 +186,176 @@ function CreateOrderDialog({ customers, onClose, onCreated }: CreateOrderDialogP
           ],
         },
       });
-      onCreated(created);
-      onClose();
+      this.props.onCreated(created);
+      this.props.onClose();
     } catch (err) {
-      submitError.value = extractErrorMessage(err);
+      this.submitError = extractErrorMessage(err);
     } finally {
-      submitting.value = false;
+      this.submitting = false;
     }
-  }
+  };
 
-  return (
-    <form class="fs-stack" onSubmit={handleSubmit} novalidate>
-      {submitError.value ? (
-        <RcAlert status="danger" title="Could not create order">
-          {submitError.value}
-        </RcAlert>
-      ) : null}
+  render() {
+    const customerOptions = this.props.customers.map((c) => ({
+      value: c.id,
+      label: `${c.company} (${c.name})`,
+    }));
 
-      <div class="fs-form-grid">
-        <RcField label="Order Number" forId="fs-order-num" required error={fieldErrors.value.orderNumber || ''}>
-          <RcInput
-            id="fs-order-num"
-            value={orderNumber.value}
-            status={fieldErrors.value.orderNumber ? 'danger' : undefined}
-            onInput={(e: Event) => {
-              orderNumber.value = readInputValue(e);
-            }}
-          />
-        </RcField>
+    const currencyOptions = [
+      { value: 'EUR', label: 'EUR (€)' },
+      { value: 'USD', label: 'USD ($)' },
+    ];
 
-        <RcField label="Currency" forId="fs-order-currency">
+    return (
+      <form class="fs-stack" onSubmit={this.handleSubmit} novalidate>
+        {this.submitError ? (
+          <RcAlert status="danger" title="Could not create order">
+            {this.submitError}
+          </RcAlert>
+        ) : null}
+
+        <div class="fs-form-grid">
+          <RcField label="Order Number" forId="fs-order-num" required error={this.fieldErrors.orderNumber || ''}>
+            <RcInput
+              id="fs-order-num"
+              value={this.orderNumber}
+              status={this.fieldErrors.orderNumber ? 'danger' : undefined}
+              onInput={(e: Event) => {
+                this.orderNumber = readInputValue(e);
+              }}
+            />
+          </RcField>
+
+          <RcField label="Currency" forId="fs-order-currency">
+            <RcSelect
+              id="fs-order-currency"
+              value={this.currency}
+              options={currencyOptions}
+              onChange={(val: string) => {
+                this.currency = readInputValue(val) as OrderCurrency;
+              }}
+            />
+          </RcField>
+        </div>
+
+        <RcField label="Customer" forId="fs-order-customer" required error={this.fieldErrors.customerId || ''}>
           <RcSelect
-            id="fs-order-currency"
-            value={currency.value}
-            options={currencyOptions}
+            id="fs-order-customer"
+            value={this.customerId}
+            options={customerOptions}
             onChange={(val: string) => {
-              currency.value = readInputValue(val) as OrderCurrency;
+              this.customerId = readInputValue(val);
             }}
           />
         </RcField>
-      </div>
 
-      <RcField label="Customer" forId="fs-order-customer" required error={fieldErrors.value.customerId || ''}>
-        <RcSelect
-          id="fs-order-customer"
-          value={customerId.value}
-          options={customerOptions}
-          onChange={(val: string) => {
-            customerId.value = readInputValue(val);
-          }}
-        />
-      </RcField>
+        <div class="fs-form-grid">
+          <RcField label="Line Item SKU" forId="fs-item-sku" required error={this.fieldErrors.sku || ''}>
+            <RcInput
+              id="fs-item-sku"
+              value={this.sku}
+              status={this.fieldErrors.sku ? 'danger' : undefined}
+              onInput={(e: Event) => {
+                this.sku = readInputValue(e);
+              }}
+            />
+          </RcField>
 
-      <div class="fs-form-grid">
-        <RcField label="Line Item SKU" forId="fs-item-sku" required error={fieldErrors.value.sku || ''}>
+          <RcField label="Description" forId="fs-item-desc" required error={this.fieldErrors.description || ''}>
+            <RcInput
+              id="fs-item-desc"
+              value={this.description}
+              status={this.fieldErrors.description ? 'danger' : undefined}
+              onInput={(e: Event) => {
+                this.description = readInputValue(e);
+              }}
+            />
+          </RcField>
+        </div>
+
+        <div class="fs-form-grid">
+          <RcField label="Quantity" forId="fs-item-qty" required error={this.fieldErrors.quantity || ''}>
+            <RcInput
+              id="fs-item-qty"
+              type="number"
+              value={this.quantity}
+              status={this.fieldErrors.quantity ? 'danger' : undefined}
+              onInput={(e: Event) => {
+                this.quantity = readInputValue(e);
+              }}
+            />
+          </RcField>
+
+          <RcField label="Unit Price" forId="fs-item-price" required error={this.fieldErrors.unitPrice || ''}>
+            <RcInput
+              id="fs-item-price"
+              type="number"
+              value={this.unitPrice}
+              status={this.fieldErrors.unitPrice ? 'danger' : undefined}
+              onInput={(e: Event) => {
+                this.unitPrice = readInputValue(e);
+              }}
+            />
+          </RcField>
+        </div>
+
+        <RcField label="Notes" forId="fs-order-notes">
           <RcInput
-            id="fs-item-sku"
-            value={sku.value}
-            status={fieldErrors.value.sku ? 'danger' : undefined}
+            id="fs-order-notes"
+            value={this.notes}
+            placeholder="Optional dispatch instructions"
             onInput={(e: Event) => {
-              sku.value = readInputValue(e);
+              this.notes = readInputValue(e);
             }}
           />
         </RcField>
 
-        <RcField label="Description" forId="fs-item-desc" required error={fieldErrors.value.description || ''}>
-          <RcInput
-            id="fs-item-desc"
-            value={description.value}
-            status={fieldErrors.value.description ? 'danger' : undefined}
-            onInput={(e: Event) => {
-              description.value = readInputValue(e);
-            }}
-          />
-        </RcField>
-      </div>
-
-      <div class="fs-form-grid">
-        <RcField label="Quantity" forId="fs-item-qty" required error={fieldErrors.value.quantity || ''}>
-          <RcInput
-            id="fs-item-qty"
-            type="number"
-            value={quantity.value}
-            status={fieldErrors.value.quantity ? 'danger' : undefined}
-            onInput={(e: Event) => {
-              quantity.value = readInputValue(e);
-            }}
-          />
-        </RcField>
-
-        <RcField label="Unit Price" forId="fs-item-price" required error={fieldErrors.value.unitPrice || ''}>
-          <RcInput
-            id="fs-item-price"
-            type="number"
-            value={unitPrice.value}
-            status={fieldErrors.value.unitPrice ? 'danger' : undefined}
-            onInput={(e: Event) => {
-              unitPrice.value = readInputValue(e);
-            }}
-          />
-        </RcField>
-      </div>
-
-      <RcField label="Notes" forId="fs-order-notes">
-        <RcInput
-          id="fs-order-notes"
-          value={notes.value}
-          placeholder="Optional dispatch instructions"
-          onInput={(e: Event) => {
-            notes.value = readInputValue(e);
-          }}
-        />
-      </RcField>
-
-      <div class="fs-form-actions">
-        <RcButton type="button" variant="ghost" status="secondary" onClick={onClose}>
-          Cancel
-        </RcButton>
-        <RcButton type="submit" status="primary" loading={submitting.value}>
-          Create Order
-        </RcButton>
-      </div>
-    </form>
-  );
+        <div class="fs-form-actions">
+          <RcButton type="button" variant="ghost" status="secondary" onClick={this.props.onClose}>
+            Cancel
+          </RcButton>
+          <RcButton type="submit" status="primary" loading={this.submitting}>
+            Create Order
+          </RcButton>
+        </div>
+      </form>
+    );
+  }
 }
 
-export function FullstackApp() {
-  const { theme, toggleTheme } = useTheme();
-  const dialog = useDialog();
-  const toast = useToast();
+@Component()
+export class FullstackApp extends Component {
+  private readonly themeService = inject(THEME_TOKEN);
+  private readonly dialog = inject(DIALOG_TOKEN);
+  private readonly toast = inject(TOAST_TOKEN);
+  private readonly demoMode = ssrSignal<boolean>('demoMode', false);
 
-  const currentUser = useSignal<AuthUser | null>(null);
-  const authLoading = useSignal<boolean>(false);
-  const demoMode = useSsrState<boolean>('demoMode', false);
-  const loginEmail = useSignal<string>('');
-  const loginPassword = useSignal<string>('');
-  const orders = useSignal<OrderDto[]>([]);
-  const customers = useSignal<CustomerSummary[]>([]);
-  const loadingData = useSignal<boolean>(false);
-  const showDeleted = useSignal<boolean>(false);
-  const apiError = useSignal<string>('');
-  const realtimeStatus = useSignal<{
+  @Signal() currentUser: AuthUser | null = null;
+  @Signal() authLoading: boolean = false;
+  @Signal() loginEmail: string = '';
+  @Signal() loginPassword: string = '';
+  @Signal() orders: OrderDto[] = [];
+  @Signal() customers: CustomerSummary[] = [];
+  @Signal() loadingData: boolean = false;
+  @Signal() showDeleted: boolean = false;
+  @Signal() apiError: string = '';
+  @Signal() realtimeStatus: {
     ws: 'connecting' | 'connected' | 'disconnected';
     sse: 'connecting' | 'connected' | 'disconnected';
-  }>({ ws: 'disconnected', sse: 'disconnected' });
-  const liveEvents = useSignal<LiveLogItem[]>([]);
+  } = { ws: 'disconnected', sse: 'disconnected' };
+  @Signal() liveEvents: LiveLogItem[] = [];
 
-  const realtimeHandleRef = useRef<RealtimeConnectionHandle | null>(null);
-  const authReqSeqRef = useRef<number>(0);
-  const dataReqSeqRef = useRef<number>(0);
-  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const refreshInFlightRef = useRef<{ includeDeleted: boolean; promise: Promise<void> } | null>(null);
-  const lastRefreshAtRef = useRef<number>(0);
+  private realtimeHandle: RealtimeConnectionHandle | null = null;
+  private authReqSeq: number = 0;
+  private dataReqSeq: number = 0;
+  private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private refreshInFlight: { includeDeleted: boolean; promise: Promise<void> } | null = null;
+  private lastRefreshAt: number = 0;
+  private active: boolean = true;
 
-  const isDark = theme.value === 'dark';
-  const canWrite = hasPerm(currentUser.value, 'orders.write');
-  const canConfirm = hasPerm(currentUser.value, 'orders.confirm');
-  const canDelete = hasPerm(currentUser.value, 'orders.delete');
-
-  const stats = useComputed(() => {
-    const list = orders.value;
+  @Computed()
+  get stats() {
+    const list = this.orders;
     const active = list.filter((o) => !o.deletedAt);
     const confirmed = active.filter((o) => o.status === 'confirmed').length;
     const drafts = active.filter((o) => o.status === 'draft').length;
@@ -362,30 +365,30 @@ export function FullstackApp() {
       confirmed,
       drafts,
       deleted,
-      customers: customers.value.length,
+      customers: this.customers.length,
     };
-  });
+  }
 
-  function clearScheduledRefresh(): void {
-    if (refreshTimerRef.current !== null) {
-      clearTimeout(refreshTimerRef.current);
-      refreshTimerRef.current = null;
+  private clearScheduledRefresh(): void {
+    if (this.refreshTimer !== null) {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = null;
     }
   }
 
-  async function refreshData(includeDeleted: boolean = showDeleted.value): Promise<void> {
-    if (!currentUser.value) return;
-    clearScheduledRefresh();
+  private async refreshData(includeDeleted: boolean = this.showDeleted): Promise<void> {
+    if (!this.currentUser) return;
+    this.clearScheduledRefresh();
 
     // Coalesce identical concurrent refresh calls to prevent redundant double fetches
-    if (refreshInFlightRef.current && refreshInFlightRef.current.includeDeleted === includeDeleted) {
-      return refreshInFlightRef.current.promise;
+    if (this.refreshInFlight && this.refreshInFlight.includeDeleted === includeDeleted) {
+      return this.refreshInFlight.promise;
     }
 
-    const seq = ++dataReqSeqRef.current;
-    const authSeq = authReqSeqRef.current;
-    loadingData.value = true;
-    apiError.value = '';
+    const seq = ++this.dataReqSeq;
+    const authSeq = this.authReqSeq;
+    this.loadingData = true;
+    this.apiError = '';
 
     const run = (async () => {
       try {
@@ -393,24 +396,24 @@ export function FullstackApp() {
           api.orders.list({ query: { page: 1, pageSize: 50, withDeleted: includeDeleted } }),
           api.customers.list(),
         ]);
-        if (seq !== dataReqSeqRef.current || authSeq !== authReqSeqRef.current) return;
-        orders.value = ordersRes.items;
-        customers.value = customersRes.items;
-        lastRefreshAtRef.current = Date.now();
+        if (seq !== this.dataReqSeq || authSeq !== this.authReqSeq) return;
+        this.orders = ordersRes.items;
+        this.customers = customersRes.items;
+        this.lastRefreshAt = Date.now();
       } catch (err) {
-        if (seq !== dataReqSeqRef.current || authSeq !== authReqSeqRef.current) return;
-        apiError.value = extractErrorMessage(err);
+        if (seq !== this.dataReqSeq || authSeq !== this.authReqSeq) return;
+        this.apiError = extractErrorMessage(err);
       } finally {
-        if (refreshInFlightRef.current && refreshInFlightRef.current.promise === run) {
-          refreshInFlightRef.current = null;
+        if (this.refreshInFlight && this.refreshInFlight.promise === run) {
+          this.refreshInFlight = null;
         }
-        if (seq === dataReqSeqRef.current && authSeq === authReqSeqRef.current) {
-          loadingData.value = false;
+        if (seq === this.dataReqSeq && authSeq === this.authReqSeq) {
+          this.loadingData = false;
         }
       }
     })();
 
-    refreshInFlightRef.current = { includeDeleted, promise: run };
+    this.refreshInFlight = { includeDeleted, promise: run };
     return run;
   }
 
@@ -418,38 +421,38 @@ export function FullstackApp() {
    * Coalesced refresh triggered by realtime frames & mutations so a local mutation
    * plus its matching WS/SSE echo only issues a single list fetch.
    */
-  function scheduleRefresh(includeDeleted: boolean = showDeleted.value): void {
-    if (!currentUser.value) return;
-    if (refreshInFlightRef.current && refreshInFlightRef.current.includeDeleted === includeDeleted) {
+  private scheduleRefresh(includeDeleted: boolean = this.showDeleted): void {
+    if (!this.currentUser) return;
+    if (this.refreshInFlight && this.refreshInFlight.includeDeleted === includeDeleted) {
       return;
     }
-    if (Date.now() - lastRefreshAtRef.current < 150 && refreshTimerRef.current === null) {
-      refreshTimerRef.current = setTimeout(() => {
-        refreshTimerRef.current = null;
-        void refreshData(showDeleted.value);
+    if (Date.now() - this.lastRefreshAt < 150 && this.refreshTimer === null) {
+      this.refreshTimer = setTimeout(() => {
+        this.refreshTimer = null;
+        void this.refreshData(this.showDeleted);
       }, 150);
       return;
     }
-    if (refreshTimerRef.current !== null) return;
-    refreshTimerRef.current = setTimeout(() => {
-      refreshTimerRef.current = null;
-      void refreshData(includeDeleted);
+    if (this.refreshTimer !== null) return;
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = null;
+      void this.refreshData(includeDeleted);
     }, 80);
   }
 
-  function disconnectRealtime(): void {
-    if (realtimeHandleRef.current) {
-      realtimeHandleRef.current.close();
-      realtimeHandleRef.current = null;
+  private disconnectRealtime(): void {
+    if (this.realtimeHandle) {
+      this.realtimeHandle.close();
+      this.realtimeHandle = null;
     }
-    realtimeStatus.value = { ws: 'disconnected', sse: 'disconnected' };
+    this.realtimeStatus = { ws: 'disconnected', sse: 'disconnected' };
   }
 
-  function connectLiveFeeds(token: string): void {
-    disconnectRealtime();
-    realtimeHandleRef.current = connectOrdersRealtime(token, {
+  private connectLiveFeeds(token: string): void {
+    this.disconnectRealtime();
+    this.realtimeHandle = connectOrdersRealtime(token, {
       onStatusChange: (next) => {
-        realtimeStatus.value = next;
+        this.realtimeStatus = next;
       },
       onOrderEvent: (evt: OrderRealtimeMessage, transport) => {
         if (evt.type === 'connected' || evt.type === 'pong') return;
@@ -460,124 +463,126 @@ export function FullstackApp() {
           detail: `${evt.orderNumber || evt.orderId || 'order'}${evt.status ? ` → ${evt.status}` : ''}${evt.version ? ` (v${evt.version})` : ''}`,
           timestamp: new Date(evt.timestamp || Date.now()).toLocaleTimeString(),
         };
-        liveEvents.value = [entry, ...liveEvents.value].slice(0, 15);
+        this.liveEvents = [entry, ...this.liveEvents].slice(0, 15);
         // Coalesce refresh when WS/SSE delivers a change to avoid duplicate fetches
-        if (transport === 'ws' || realtimeStatus.value.ws !== 'connected') {
-          scheduleRefresh(showDeleted.value);
+        if (transport === 'ws' || this.realtimeStatus.ws !== 'connected') {
+          this.scheduleRefresh(this.showDeleted);
         }
       },
     });
   }
 
-  async function loginAs(personaKey: 'admin' | 'viewer'): Promise<void> {
-    if (!demoMode.value) return;
-    const seq = ++authReqSeqRef.current;
-    authLoading.value = true;
-    apiError.value = '';
+  private async loginAs(personaKey: 'admin' | 'viewer'): Promise<void> {
+    if (!this.demoMode.value) return;
+    const seq = ++this.authReqSeq;
+    this.authLoading = true;
+    this.apiError = '';
     try {
       const res = await api.auth.demoLogin({
         body: { persona: personaKey },
       });
-      if (seq !== authReqSeqRef.current) return;
+      if (seq !== this.authReqSeq) return;
       setAuthToken(res.accessToken);
-      currentUser.value = res.user;
+      this.currentUser = res.user;
       writeStoredToken(res.accessToken);
-      connectLiveFeeds(res.accessToken);
-      await refreshData(showDeleted.value);
-      if (seq !== authReqSeqRef.current) return;
-      toast.show({
+      this.connectLiveFeeds(res.accessToken);
+      await this.refreshData(this.showDeleted);
+      if (seq !== this.authReqSeq) return;
+      this.toast.show({
         title: `Signed in as ${res.user.role}`,
         message: `${res.user.fullName} (${res.user.email})`,
         status: 'success',
       });
     } catch (err) {
-      if (seq !== authReqSeqRef.current) return;
-      apiError.value = extractErrorMessage(err);
-      toast.show({
+      if (seq !== this.authReqSeq) return;
+      this.apiError = extractErrorMessage(err);
+      this.toast.show({
         title: 'Authentication failed',
         message: extractErrorMessage(err),
         status: 'danger',
       });
     } finally {
-      if (seq === authReqSeqRef.current) {
-        authLoading.value = false;
+      if (seq === this.authReqSeq) {
+        this.authLoading = false;
       }
     }
   }
 
-  async function loginWithCredentials(ev: Event): Promise<void> {
+  private loginWithCredentials = async (ev: Event): Promise<void> => {
     if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
-    const email = loginEmail.value.trim();
-    const password = loginPassword.value;
+    const email = this.loginEmail.trim();
+    const password = this.loginPassword;
     if (!email || !password) {
-      apiError.value = 'Please enter both email and password.';
+      this.apiError = 'Please enter both email and password.';
       return;
     }
-    const seq = ++authReqSeqRef.current;
-    authLoading.value = true;
-    apiError.value = '';
+    const seq = ++this.authReqSeq;
+    this.authLoading = true;
+    this.apiError = '';
     try {
       const res = await api.auth.login({
         body: { email, password },
       });
-      if (seq !== authReqSeqRef.current) return;
-      loginPassword.value = '';
+      if (seq !== this.authReqSeq) return;
+      this.loginPassword = '';
       setAuthToken(res.accessToken);
-      currentUser.value = res.user;
+      this.currentUser = res.user;
       writeStoredToken(res.accessToken);
-      connectLiveFeeds(res.accessToken);
-      await refreshData(showDeleted.value);
-      if (seq !== authReqSeqRef.current) return;
-      toast.show({
+      this.connectLiveFeeds(res.accessToken);
+      await this.refreshData(this.showDeleted);
+      if (seq !== this.authReqSeq) return;
+      this.toast.show({
         title: `Signed in as ${res.user.role}`,
         message: `${res.user.fullName} (${res.user.email})`,
         status: 'success',
       });
     } catch (err) {
-      if (seq !== authReqSeqRef.current) return;
-      apiError.value = extractErrorMessage(err);
-      toast.show({
+      if (seq !== this.authReqSeq) return;
+      this.apiError = extractErrorMessage(err);
+      this.toast.show({
         title: 'Authentication failed',
         message: extractErrorMessage(err),
         status: 'danger',
       });
     } finally {
-      if (seq === authReqSeqRef.current) {
-        authLoading.value = false;
+      if (seq === this.authReqSeq) {
+        this.authLoading = false;
       }
     }
-  }
+  };
 
-  function signOut(): void {
-    authReqSeqRef.current += 1;
-    dataReqSeqRef.current += 1;
-    clearScheduledRefresh();
-    refreshInFlightRef.current = null;
-    disconnectRealtime();
+  private signOut = (): void => {
+    this.authReqSeq += 1;
+    this.dataReqSeq += 1;
+    this.clearScheduledRefresh();
+    this.refreshInFlight = null;
+    this.disconnectRealtime();
     setAuthToken(null);
-    currentUser.value = null;
-    authLoading.value = false;
-    loadingData.value = false;
-    orders.value = [];
-    customers.value = [];
-    liveEvents.value = [];
+    batch(() => {
+      this.currentUser = null;
+      this.authLoading = false;
+      this.loadingData = false;
+      this.orders = [];
+      this.customers = [];
+      this.liveEvents = [];
+    });
     writeStoredToken(null);
-  }
+  };
 
-  async function handleConfirmOrder(order: OrderDto): Promise<void> {
+  private async handleConfirmOrder(order: OrderDto): Promise<void> {
     try {
       const updated = await api.orders.confirm({
         params: { id: order.id },
         body: { version: order.version },
       });
-      toast.show({
+      this.toast.show({
         title: 'Order confirmed',
         message: `${updated.orderNumber} is now confirmed (v${updated.version}).`,
         status: 'success',
       });
-      scheduleRefresh(showDeleted.value);
+      this.scheduleRefresh(this.showDeleted);
     } catch (err) {
-      toast.show({
+      this.toast.show({
         title: 'Confirm failed',
         message: extractErrorMessage(err),
         status: 'danger',
@@ -585,17 +590,17 @@ export function FullstackApp() {
     }
   }
 
-  async function handleSoftDelete(order: OrderDto): Promise<void> {
+  private async handleSoftDelete(order: OrderDto): Promise<void> {
     try {
       await api.orders.remove({ params: { id: order.id } });
-      toast.show({
+      this.toast.show({
         title: 'Order moved to trash',
         message: `${order.orderNumber} soft-deleted (can be restored).`,
         status: 'warning',
       });
-      scheduleRefresh(showDeleted.value);
+      this.scheduleRefresh(this.showDeleted);
     } catch (err) {
-      toast.show({
+      this.toast.show({
         title: 'Delete denied',
         message: extractErrorMessage(err),
         status: 'danger',
@@ -603,17 +608,17 @@ export function FullstackApp() {
     }
   }
 
-  async function handleRestore(order: OrderDto): Promise<void> {
+  private async handleRestore(order: OrderDto): Promise<void> {
     try {
       const restored = await api.orders.restore({ params: { id: order.id } });
-      toast.show({
+      this.toast.show({
         title: 'Order restored',
         message: `${restored.orderNumber} is active again.`,
         status: 'success',
       });
-      scheduleRefresh(showDeleted.value);
+      this.scheduleRefresh(this.showDeleted);
     } catch (err) {
-      toast.show({
+      this.toast.show({
         title: 'Restore failed',
         message: extractErrorMessage(err),
         status: 'danger',
@@ -621,468 +626,477 @@ export function FullstackApp() {
     }
   }
 
-  function openCreateDialog(): void {
-    dialog.open({
+  private openCreateDialog = (): void => {
+    this.dialog.open({
       title: 'Create New Order',
       size: 'md',
       content: ({ close }: { close: () => void }) => (
         <CreateOrderDialog
-          customers={customers.value}
+          customers={this.customers}
           onClose={close}
           onCreated={(created) => {
-            toast.show({
+            this.toast.show({
               title: 'Order created',
               message: `${created.orderNumber} saved via transactional ORM.`,
               status: 'success',
             });
-            scheduleRefresh(showDeleted.value);
+            this.scheduleRefresh(this.showDeleted);
           }}
         />
       ),
     });
+  };
+
+  onInit() {
+    // Runs synchronously once on initialization (both SSR and browser)
   }
 
-  const activeRef = useRef(true);
-
-  onInit(() => {
-    // Runs synchronously once on initialization (both SSR and browser)
-  });
-
-  afterViewInit(() => {
-    activeRef.current = true;
+  afterViewInit() {
+    this.active = true;
     const bootstrap = async () => {
-      const seq = ++authReqSeqRef.current;
+      const seq = ++this.authReqSeq;
       let isDemo = false;
       try {
         const meta = await api.auth.personas();
-        if (!activeRef.current || seq !== authReqSeqRef.current) return;
+        if (!this.active || seq !== this.authReqSeq) return;
         isDemo = Boolean(meta?.demoMode);
-        demoMode.value = isDemo;
+        this.demoMode.value = isDemo;
       } catch {
-        if (!activeRef.current || seq !== authReqSeqRef.current) return;
-        demoMode.value = false;
+        if (!this.active || seq !== this.authReqSeq) return;
+        this.demoMode.value = false;
       }
 
       // Restore existing sessionStorage token before falling back to dev-only demo auto-login
       const storedToken = readStoredToken();
       if (storedToken) {
-        authLoading.value = true;
+        this.authLoading = true;
         setAuthToken(storedToken);
         try {
           const profile = await api.auth.me();
-          if (!activeRef.current || seq !== authReqSeqRef.current) return;
-          currentUser.value = profile;
-          connectLiveFeeds(storedToken);
-          await refreshData(showDeleted.value);
-          if (activeRef.current && seq === authReqSeqRef.current) {
-            authLoading.value = false;
+          if (!this.active || seq !== this.authReqSeq) return;
+          this.currentUser = profile;
+          this.connectLiveFeeds(storedToken);
+          await this.refreshData(this.showDeleted);
+          if (this.active && seq === this.authReqSeq) {
+            this.authLoading = false;
           }
           return;
         } catch {
           // Clear expired/revoked session token
           setAuthToken(null);
           writeStoredToken(null);
-          if (activeRef.current && seq === authReqSeqRef.current) {
-            authLoading.value = false;
+          if (this.active && seq === this.authReqSeq) {
+            this.authLoading = false;
           }
         }
       }
 
       // Auto-login ONLY when server explicitly signals non-production demoMode
-      if (activeRef.current && seq === authReqSeqRef.current && isDemo) {
-        await loginAs('admin');
+      if (this.active && seq === this.authReqSeq && isDemo) {
+        await this.loginAs('admin');
       }
     };
 
     void bootstrap();
-  });
+  }
 
-  onDestroy(() => {
-    activeRef.current = false;
-    clearScheduledRefresh();
-    disconnectRealtime();
-  });
+  onDestroy() {
+    this.active = false;
+    this.authReqSeq += 1;
+    this.dataReqSeq += 1;
+    this.clearScheduledRefresh();
+    this.disconnectRealtime();
+  }
 
-  const liveOnline = realtimeStatus.value.ws === 'connected' || realtimeStatus.value.sse === 'connected';
-  const liveLabel =
-    realtimeStatus.value.ws === 'connected' && realtimeStatus.value.sse === 'connected'
-      ? 'WS + SSE Live'
-      : realtimeStatus.value.ws === 'connected'
-        ? 'WS Live'
-        : realtimeStatus.value.sse === 'connected'
-          ? 'SSE Live'
-          : currentUser.value
-            ? 'Connecting…'
-            : 'Offline';
+  render() {
+    const { theme, toggleTheme } = this.themeService;
+    const isDark = theme.value === 'dark';
+    const canWrite = hasPerm(this.currentUser, 'orders.write');
+    const canConfirm = hasPerm(this.currentUser, 'orders.confirm');
+    const canDelete = hasPerm(this.currentUser, 'orders.delete');
+    const stats = this.stats;
 
-  const orderColumns = [
-    {
-      key: 'orderNumber',
-      label: 'Order',
-      render: (row: OrderDto) => (
-        <div class={row.deletedAt ? 'fs-deleted-row' : ''}>
-          <div class="fs-mono"><strong>{row.orderNumber}</strong></div>
-          <div class="fs-muted">v{row.version} · {row.items?.length ?? 0} item(s)</div>
-        </div>
-      ),
-    },
-    {
-      key: 'customer',
-      label: 'Customer',
-      render: (row: OrderDto) => (
-        <div>
-          <div>{row.customer?.company || '—'}</div>
-          <div class="fs-muted">{row.customer?.name || ''}</div>
-        </div>
-      ),
-    },
-    {
-      key: 'status',
-      label: 'Status',
-      render: (row: OrderDto) => (
-        <div class="fs-row">
-          <RcBadge status={ORDER_STATUS_BADGE[row.status] || 'secondary'} size="sm">
-            {row.status.toUpperCase()}
-          </RcBadge>
-          {row.deletedAt ? (
-            <RcBadge status="danger" variant="outline" size="sm">TRASHED</RcBadge>
-          ) : null}
-        </div>
-      ),
-    },
-    {
-      key: 'totalAmount',
-      label: 'Total',
-      align: 'right' as const,
-      render: (row: OrderDto) => <strong>{formatMoney(row.totalAmount, row.currency)}</strong>,
-    },
-    {
-      key: 'actions',
-      label: 'Actions',
-      align: 'right' as const,
-      render: (row: OrderDto) => (
-        <div class="fs-row" style="justify-content: flex-end;">
-          {row.deletedAt ? (
-            <RcButton
-              size="sm"
-              variant="outline"
-              status="success"
-              disabled={!canWrite}
-              onClick={() => handleRestore(row)}
-            >
-              Restore
-            </RcButton>
-          ) : (
-            <span class="fs-row">
-              {row.status === 'draft' ? (
-                <RcButton
-                  size="sm"
-                  variant="outline"
-                  status="success"
-                  disabled={!canConfirm}
-                  onClick={() => handleConfirmOrder(row)}
-                >
-                  Confirm
-                </RcButton>
-              ) : null}
+    const liveOnline = this.realtimeStatus.ws === 'connected' || this.realtimeStatus.sse === 'connected';
+    const liveLabel =
+      this.realtimeStatus.ws === 'connected' && this.realtimeStatus.sse === 'connected'
+        ? 'WS + SSE Live'
+        : this.realtimeStatus.ws === 'connected'
+          ? 'WS Live'
+          : this.realtimeStatus.sse === 'connected'
+            ? 'SSE Live'
+            : this.currentUser
+              ? 'Connecting…'
+              : 'Offline';
+
+    const orderColumns = [
+      {
+        key: 'orderNumber',
+        label: 'Order',
+        render: (row: OrderDto) => (
+          <div class={row.deletedAt ? 'fs-deleted-row' : ''}>
+            <div class="fs-mono"><strong>{row.orderNumber}</strong></div>
+            <div class="fs-muted">v{row.version} · {row.items?.length ?? 0} item(s)</div>
+          </div>
+        ),
+      },
+      {
+        key: 'customer',
+        label: 'Customer',
+        render: (row: OrderDto) => (
+          <div>
+            <div>{row.customer?.company || '—'}</div>
+            <div class="fs-muted">{row.customer?.name || ''}</div>
+          </div>
+        ),
+      },
+      {
+        key: 'status',
+        label: 'Status',
+        render: (row: OrderDto) => (
+          <div class="fs-row">
+            <RcBadge status={ORDER_STATUS_BADGE[row.status] || 'secondary'} size="sm">
+              {row.status.toUpperCase()}
+            </RcBadge>
+            {row.deletedAt ? (
+              <RcBadge status="danger" variant="outline" size="sm">TRASHED</RcBadge>
+            ) : null}
+          </div>
+        ),
+      },
+      {
+        key: 'totalAmount',
+        label: 'Total',
+        align: 'right' as const,
+        render: (row: OrderDto) => <strong>{formatMoney(row.totalAmount, row.currency)}</strong>,
+      },
+      {
+        key: 'actions',
+        label: 'Actions',
+        align: 'right' as const,
+        render: (row: OrderDto) => (
+          <div class="fs-row" style="justify-content: flex-end;">
+            {row.deletedAt ? (
               <RcButton
                 size="sm"
-                variant="ghost"
-                status="danger"
-                disabled={!canDelete}
-                onClick={() => handleSoftDelete(row)}
+                variant="outline"
+                status="success"
+                disabled={!canWrite}
+                onClick={() => this.handleRestore(row)}
               >
-                <RcIcon name="trash" size="14px" />
-                <span>Delete</span>
+                Restore
               </RcButton>
-            </span>
-          )}
-        </div>
-      ),
-    },
-  ];
-
-  const navbar = (
-    <div class="fs-navbar">
-      <a href="/" class="fs-navbar-brand">
-        <span class="fs-navbar-mark" aria-hidden="true">
-          <svg width="28" height="28" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <rect width="512" height="512" rx="96" fill="#5BA3E6" />
-            <g transform="translate(96 96) scale(7.2727)">
-              <path d="M2 8.8L12.2 24V43H2V8.8Z" fill="#FFFFFF" />
-              <path d="M2 1H13.8L42 43H30.2L2 1Z" fill="#FFFFFF" />
-              <path d="M31.8 1H42V35.2L31.8 20V1Z" fill="#FFFFFF" />
-            </g>
-          </svg>
-        </span>
-        <span>Nulweld Full-Stack</span>
-        <span class="fs-navbar-sub">Node 24 · ORM · Server · UI</span>
-      </a>
-
-      <div class="fs-navbar-actions">
-        <span class="fs-live-pill" title="Realtime WebSocket (/ws/orders) and SSE (/api/orders/stream) status">
-          <span
-            class={
-              liveOnline
-                ? 'fs-live-pill-dot fs-live-pill-dot--online'
-                : currentUser.value
-                  ? 'fs-live-pill-dot fs-live-pill-dot--connecting'
-                  : 'fs-live-pill-dot'
-            }
-          />
-          <span>{liveLabel}</span>
-        </span>
-
-        <a href="/__devtools" target="_blank" rel="noopener noreferrer" class="fs-ext-link">
-          <RcIcon name="code" size="14px" />
-          <span>API Explorer</span>
-          <RcIcon name="external-link" size="12px" />
-        </a>
-
-        <a href="/admin" target="_blank" rel="noopener noreferrer" class="fs-ext-link">
-          <RcIcon name="shield" size="14px" />
-          <span>Admin Panel</span>
-          <RcIcon name="external-link" size="12px" />
-        </a>
-
-        <RcTooltip text={isDark ? 'Switch to Light theme' : 'Switch to Dark theme'} position="bottom">
-          <RcButton variant="outline" status="secondary" size="sm" onClick={() => toggleTheme()}>
-            <RcIcon name={isDark ? 'sun' : 'moon'} size="15px" />
-            <span>{isDark ? 'Light' : 'Dark'}</span>
-          </RcButton>
-        </RcTooltip>
-      </div>
-    </div>
-  );
-
-  return (
-    <RcLayout navbar={navbar}>
-      <div class="fs-page">
-        <section class="fs-persona-bar" aria-label="Authentication Controls">
-          <div class="fs-persona-bar-info">
-            <h1 class="fs-persona-bar-title">
-              {currentUser.value
-                ? `Signed in: ${currentUser.value.fullName} (${currentUser.value.email})`
-                : demoMode.value
-                  ? 'Not signed in — select a demo persona or enter credentials'
-                  : 'Sign in with your account credentials'}
-            </h1>
-            <p class="fs-persona-bar-desc">
-              {currentUser.value
-                ? `Role: ${currentUser.value.role} · ${currentUser.value.permissions.length} RBAC permissions active`
-                : demoMode.value
-                  ? 'Switch between Admin (full CRUD + Admin actions) and Viewer (read-only RBAC) to test live security gates.'
-                  : 'Authenticate with your email and password to access live orders and customers.'}
-            </p>
-          </div>
-
-          <div class="fs-persona-bar-controls">
-            {currentUser.value ? (
-              <RcBadge status={currentUser.value.role === 'ADMIN' ? 'primary' : 'info'}>
-                {currentUser.value.role}
-              </RcBadge>
-            ) : null}
-
-            {demoMode.value ? (
+            ) : (
               <span class="fs-row">
+                {row.status === 'draft' ? (
+                  <RcButton
+                    size="sm"
+                    variant="outline"
+                    status="success"
+                    disabled={!canConfirm}
+                    onClick={() => this.handleConfirmOrder(row)}
+                  >
+                    Confirm
+                  </RcButton>
+                ) : null}
                 <RcButton
                   size="sm"
-                  variant={currentUser.value?.role === 'ADMIN' ? 'filled' : 'outline'}
-                  status="primary"
-                  loading={authLoading.value}
-                  onClick={() => loginAs('admin')}
+                  variant="ghost"
+                  status="danger"
+                  disabled={!canDelete}
+                  onClick={() => this.handleSoftDelete(row)}
                 >
-                  Login as Admin
-                </RcButton>
-
-                <RcButton
-                  size="sm"
-                  variant={currentUser.value?.role === 'VIEWER' ? 'filled' : 'outline'}
-                  status="info"
-                  loading={authLoading.value}
-                  onClick={() => loginAs('viewer')}
-                >
-                  Login as Viewer
+                  <RcIcon name="trash" size="14px" />
+                  <span>Delete</span>
                 </RcButton>
               </span>
-            ) : null}
-
-            {currentUser.value ? (
-              <RcButton size="sm" variant="ghost" status="secondary" onClick={signOut}>
-                Sign Out
-              </RcButton>
-            ) : null}
-          </div>
-        </section>
-
-        {!currentUser.value ? (
-          <RcCard title="Sign In" subtitle="Authenticate with POST /api/auth/login">
-            <form class="fs-row" onSubmit={loginWithCredentials}>
-              <RcInput
-                type="email"
-                placeholder="Email address"
-                value={loginEmail.value}
-                onInput={(e: Event) => {
-                  loginEmail.value = readInputValue(e);
-                }}
-              />
-              <RcInput
-                type="password"
-                placeholder="Password"
-                value={loginPassword.value}
-                onInput={(e: Event) => {
-                  loginPassword.value = readInputValue(e);
-                }}
-              />
-              <RcButton type="submit" status="primary" size="sm" loading={authLoading.value}>
-                Sign In
-              </RcButton>
-            </form>
-          </RcCard>
-        ) : null}
-
-        {apiError.value ? (
-          <RcAlert status="danger" title="API Error">
-            {apiError.value}
-          </RcAlert>
-        ) : null}
-
-        {currentUser.value && currentUser.value.role === 'VIEWER' ? (
-          <RcAlert status="info" title="Read-Only Viewer Session">
-            Viewer has read access to Orders, Customers, and Admin metadata. Write actions (create, confirm, delete, restore) are guarded by RBAC and return 403 Forbidden.
-          </RcAlert>
-        ) : null}
-
-        <section class="fs-kpi-grid" aria-label="Summary Metrics">
-          <div class="fs-kpi">
-            <span class="fs-kpi-label">Active Orders</span>
-            <span class="fs-kpi-value">{stats.value.total}</span>
-            <span class="fs-kpi-sub">{stats.value.deleted} in soft-delete trash</span>
-          </div>
-          <div class="fs-kpi">
-            <span class="fs-kpi-label">Confirmed</span>
-            <span class="fs-kpi-value">{stats.value.confirmed}</span>
-            <span class="fs-kpi-sub">Optimistic lock verified</span>
-          </div>
-          <div class="fs-kpi">
-            <span class="fs-kpi-label">Draft Queue</span>
-            <span class="fs-kpi-value">{stats.value.drafts}</span>
-            <span class="fs-kpi-sub">Awaiting confirmation</span>
-          </div>
-          <div class="fs-kpi">
-            <span class="fs-kpi-label">Customers</span>
-            <span class="fs-kpi-value">{stats.value.customers}</span>
-            <span class="fs-kpi-sub">Linked via ORM N:1 relation</span>
-          </div>
-        </section>
-
-        <div class="fs-main-grid">
-          <RcCard
-            title="Live Orders"
-            subtitle="Transactional CRUD, optimistic version locking, soft-delete restore, and instant WS/SSE sync"
-            headerActions={
-              <div class="fs-row">
-                <RcToggle
-                  checked={showDeleted.value}
-                  label="Show Deleted"
-                  onChange={(checked: boolean) => {
-                    showDeleted.value = Boolean(checked);
-                    void refreshData(Boolean(checked));
-                  }}
-                />
-                <RcButton
-                  size="sm"
-                  variant="outline"
-                  status="secondary"
-                  disabled={!currentUser.value || loadingData.value}
-                  onClick={() => refreshData(showDeleted.value)}
-                >
-                  <RcIcon name="refresh" size="14px" />
-                  <span>Refresh</span>
-                </RcButton>
-                <RcButton
-                  size="sm"
-                  status="primary"
-                  disabled={!canWrite || customers.value.length === 0}
-                  onClick={openCreateDialog}
-                >
-                  <RcIcon name="plus" size="14px" />
-                  <span>New Order</span>
-                </RcButton>
-              </div>
-            }
-          >
-            {loadingData.value && orders.value.length === 0 ? (
-              <div class="fs-row" style="justify-content: center; padding: 2rem;">
-                <RcSpinner size="md" status="primary" />
-              </div>
-            ) : (
-              <RcTable
-                columns={orderColumns}
-                rows={orders.value}
-                rowKey="id"
-                emptyText={currentUser.value ? 'No orders found.' : 'Sign in above to load live orders.'}
-              />
             )}
-          </RcCard>
-
-          <div class="fs-stack">
-            <RcCard title="Customers" subtitle="Directory with live order volume">
-              <div class="fs-customer-list">
-                {customers.value.length === 0 ? (
-                  <div class="fs-muted">
-                    {currentUser.value ? 'No customers found.' : 'Sign in to view customers.'}
-                  </div>
-                ) : (
-                  customers.value.map((cust) => (
-                    <div key={cust.id} class="fs-customer-item">
-                      <div class="fs-customer-item-meta">
-                        <div class="fs-customer-item-company">{cust.company}</div>
-                        <div class="fs-customer-item-contact">
-                          {cust.name} · {cust.email}
-                        </div>
-                      </div>
-                      <div class="fs-customer-item-stats">
-                        <RcBadge status={TIER_BADGE[cust.tier] || 'secondary'} size="sm">
-                          {cust.tier}
-                        </RcBadge>
-                        <span class="fs-muted">
-                          {cust.orderCount} order(s) · {formatCustomerVolume(cust)}
-                        </span>
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-            </RcCard>
-
-            <RcCard title="Live Event Stream" subtitle="Real-time events pushed via /ws/orders & /api/orders/stream">
-              {liveEvents.value.length === 0 ? (
-                <div class="fs-muted">
-                  Create, confirm, delete, or restore an order to see live push frames arrive here.
-                </div>
-              ) : (
-                <ul class="fs-event-list">
-                  {liveEvents.value.map((item) => (
-                    <li key={item.id} class="fs-event-item">
-                      <div class="fs-row">
-                        <RcBadge status={item.transport === 'ws' ? 'primary' : 'info'} size="sm">
-                          {item.transport.toUpperCase()}
-                        </RcBadge>
-                        <span class="fs-mono">{item.type}</span>
-                        <span>{item.detail}</span>
-                      </div>
-                      <span class="fs-muted">{item.timestamp}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </RcCard>
           </div>
+        ),
+      },
+    ];
+
+    const navbar = (
+      <div class="fs-navbar">
+        <a href="/" class="fs-navbar-brand">
+          <span class="fs-navbar-mark" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <rect width="512" height="512" rx="96" fill="#5BA3E6" />
+              <g transform="translate(96 96) scale(7.2727)">
+                <path d="M2 8.8L12.2 24V43H2V8.8Z" fill="#FFFFFF" />
+                <path d="M2 1H13.8L42 43H30.2L2 1Z" fill="#FFFFFF" />
+                <path d="M31.8 1H42V35.2L31.8 20V1Z" fill="#FFFFFF" />
+              </g>
+            </svg>
+          </span>
+          <span>Nulweld Full-Stack</span>
+          <span class="fs-navbar-sub">Node 24 · ORM · Server · UI</span>
+        </a>
+
+        <div class="fs-navbar-actions">
+          <span class="fs-live-pill" title="Realtime WebSocket (/ws/orders) and SSE (/api/orders/stream) status">
+            <span
+              class={
+                liveOnline
+                  ? 'fs-live-pill-dot fs-live-pill-dot--online'
+                  : this.currentUser
+                    ? 'fs-live-pill-dot fs-live-pill-dot--connecting'
+                    : 'fs-live-pill-dot'
+              }
+            />
+            <span>{liveLabel}</span>
+          </span>
+
+          <a href="/__devtools" target="_blank" rel="noopener noreferrer" class="fs-ext-link">
+            <RcIcon name="code" size="14px" />
+            <span>API Explorer</span>
+            <RcIcon name="external-link" size="12px" />
+          </a>
+
+          <a href="/admin" target="_blank" rel="noopener noreferrer" class="fs-ext-link">
+            <RcIcon name="shield" size="14px" />
+            <span>Admin Panel</span>
+            <RcIcon name="external-link" size="12px" />
+          </a>
+
+          <RcTooltip text={isDark ? 'Switch to Light theme' : 'Switch to Dark theme'} position="bottom">
+            <RcButton variant="outline" status="secondary" size="sm" onClick={() => toggleTheme()}>
+              <RcIcon name={isDark ? 'sun' : 'moon'} size="15px" />
+              <span>{isDark ? 'Light' : 'Dark'}</span>
+            </RcButton>
+          </RcTooltip>
         </div>
       </div>
-    </RcLayout>
-  );
+    );
+
+    return (
+      <RcLayout navbar={navbar}>
+        <div class="fs-page">
+          <section class="fs-persona-bar" aria-label="Authentication Controls">
+            <div class="fs-persona-bar-info">
+              <h1 class="fs-persona-bar-title">
+                {this.currentUser
+                  ? `Signed in: ${this.currentUser.fullName} (${this.currentUser.email})`
+                  : this.demoMode.value
+                    ? 'Not signed in — select a demo persona or enter credentials'
+                    : 'Sign in with your account credentials'}
+              </h1>
+              <p class="fs-persona-bar-desc">
+                {this.currentUser
+                  ? `Role: ${this.currentUser.role} · ${this.currentUser.permissions.length} RBAC permissions active`
+                  : this.demoMode.value
+                    ? 'Switch between Admin (full CRUD + Admin actions) and Viewer (read-only RBAC) to test live security gates.'
+                    : 'Authenticate with your email and password to access live orders and customers.'}
+              </p>
+            </div>
+
+            <div class="fs-persona-bar-controls">
+              {this.currentUser ? (
+                <RcBadge status={this.currentUser.role === 'ADMIN' ? 'primary' : 'info'}>
+                  {this.currentUser.role}
+                </RcBadge>
+              ) : null}
+
+              {this.demoMode.value ? (
+                <span class="fs-row">
+                  <RcButton
+                    size="sm"
+                    variant={this.currentUser?.role === 'ADMIN' ? 'filled' : 'outline'}
+                    status="primary"
+                    loading={this.authLoading}
+                    onClick={() => this.loginAs('admin')}
+                  >
+                    Login as Admin
+                  </RcButton>
+
+                  <RcButton
+                    size="sm"
+                    variant={this.currentUser?.role === 'VIEWER' ? 'filled' : 'outline'}
+                    status="info"
+                    loading={this.authLoading}
+                    onClick={() => this.loginAs('viewer')}
+                  >
+                    Login as Viewer
+                  </RcButton>
+                </span>
+              ) : null}
+
+              {this.currentUser ? (
+                <RcButton size="sm" variant="ghost" status="secondary" onClick={this.signOut}>
+                  Sign Out
+                </RcButton>
+              ) : null}
+            </div>
+          </section>
+
+          {!this.currentUser ? (
+            <RcCard title="Sign In" subtitle="Authenticate with POST /api/auth/login">
+              <form class="fs-row" onSubmit={this.loginWithCredentials}>
+                <RcInput
+                  type="email"
+                  placeholder="Email address"
+                  value={this.loginEmail}
+                  onInput={(e: Event) => {
+                    this.loginEmail = readInputValue(e);
+                  }}
+                />
+                <RcInput
+                  type="password"
+                  placeholder="Password"
+                  value={this.loginPassword}
+                  onInput={(e: Event) => {
+                    this.loginPassword = readInputValue(e);
+                  }}
+                />
+                <RcButton type="submit" status="primary" size="sm" loading={this.authLoading}>
+                  Sign In
+                </RcButton>
+              </form>
+            </RcCard>
+          ) : null}
+
+          {this.apiError ? (
+            <RcAlert status="danger" title="API Error">
+              {this.apiError}
+            </RcAlert>
+          ) : null}
+
+          {this.currentUser && this.currentUser.role === 'VIEWER' ? (
+            <RcAlert status="info" title="Read-Only Viewer Session">
+              Viewer has read access to Orders, Customers, and Admin metadata. Write actions (create, confirm, delete, restore) are guarded by RBAC and return 403 Forbidden.
+            </RcAlert>
+          ) : null}
+
+          <section class="fs-kpi-grid" aria-label="Summary Metrics">
+            <div class="fs-kpi">
+              <span class="fs-kpi-label">Active Orders</span>
+              <span class="fs-kpi-value">{stats.total}</span>
+              <span class="fs-kpi-sub">{stats.deleted} in soft-delete trash</span>
+            </div>
+            <div class="fs-kpi">
+              <span class="fs-kpi-label">Confirmed</span>
+              <span class="fs-kpi-value">{stats.confirmed}</span>
+              <span class="fs-kpi-sub">Optimistic lock verified</span>
+            </div>
+            <div class="fs-kpi">
+              <span class="fs-kpi-label">Draft Queue</span>
+              <span class="fs-kpi-value">{stats.drafts}</span>
+              <span class="fs-kpi-sub">Awaiting confirmation</span>
+            </div>
+            <div class="fs-kpi">
+              <span class="fs-kpi-label">Customers</span>
+              <span class="fs-kpi-value">{stats.customers}</span>
+              <span class="fs-kpi-sub">Linked via ORM N:1 relation</span>
+            </div>
+          </section>
+
+          <div class="fs-main-grid">
+            <RcCard
+              title="Live Orders"
+              subtitle="Transactional CRUD, optimistic version locking, soft-delete restore, and instant WS/SSE sync"
+              headerActions={
+                <div class="fs-row">
+                  <RcToggle
+                    checked={this.showDeleted}
+                    label="Show Deleted"
+                    onChange={(checked: boolean) => {
+                      this.showDeleted = Boolean(checked);
+                      void this.refreshData(Boolean(checked));
+                    }}
+                  />
+                  <RcButton
+                    size="sm"
+                    variant="outline"
+                    status="secondary"
+                    disabled={!this.currentUser || this.loadingData}
+                    onClick={() => this.refreshData(this.showDeleted)}
+                  >
+                    <RcIcon name="refresh" size="14px" />
+                    <span>Refresh</span>
+                  </RcButton>
+                  <RcButton
+                    size="sm"
+                    status="primary"
+                    disabled={!canWrite || this.customers.length === 0}
+                    onClick={this.openCreateDialog}
+                  >
+                    <RcIcon name="plus" size="14px" />
+                    <span>New Order</span>
+                  </RcButton>
+                </div>
+              }
+            >
+              {this.loadingData && this.orders.length === 0 ? (
+                <div class="fs-row" style="justify-content: center; padding: 2rem;">
+                  <RcSpinner size="md" status="primary" />
+                </div>
+              ) : (
+                <RcTable
+                  columns={orderColumns}
+                  rows={this.orders}
+                  rowKey="id"
+                  emptyText={this.currentUser ? 'No orders found.' : 'Sign in above to load live orders.'}
+                />
+              )}
+            </RcCard>
+
+            <div class="fs-stack">
+              <RcCard title="Customers" subtitle="Directory with live order volume">
+                <div class="fs-customer-list">
+                  {this.customers.length === 0 ? (
+                    <div class="fs-muted">
+                      {this.currentUser ? 'No customers found.' : 'Sign in to view customers.'}
+                    </div>
+                  ) : (
+                    this.customers.map((cust) => (
+                      <div key={cust.id} class="fs-customer-item">
+                        <div class="fs-customer-item-meta">
+                          <div class="fs-customer-item-company">{cust.company}</div>
+                          <div class="fs-customer-item-contact">
+                            {cust.name} · {cust.email}
+                          </div>
+                        </div>
+                        <div class="fs-customer-item-stats">
+                          <RcBadge status={TIER_BADGE[cust.tier] || 'secondary'} size="sm">
+                            {cust.tier}
+                          </RcBadge>
+                          <span class="fs-muted">
+                            {cust.orderCount} order(s) · {formatCustomerVolume(cust)}
+                          </span>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </RcCard>
+
+              <RcCard title="Live Event Stream" subtitle="Real-time events pushed via /ws/orders & /api/orders/stream">
+                {this.liveEvents.length === 0 ? (
+                  <div class="fs-muted">
+                    Create, confirm, delete, or restore an order to see live push frames arrive here.
+                  </div>
+                ) : (
+                  <ul class="fs-event-list">
+                    {this.liveEvents.map((item) => (
+                      <li key={item.id} class="fs-event-item">
+                        <div class="fs-row">
+                          <RcBadge status={item.transport === 'ws' ? 'primary' : 'info'} size="sm">
+                            {item.transport.toUpperCase()}
+                          </RcBadge>
+                          <span class="fs-mono">{item.type}</span>
+                          <span>{item.detail}</span>
+                        </div>
+                        <span class="fs-muted">{item.timestamp}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </RcCard>
+            </div>
+          </div>
+        </div>
+      </RcLayout>
+    );
+  }
 }
 
 if (typeof document !== 'undefined') {

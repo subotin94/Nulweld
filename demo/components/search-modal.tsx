@@ -1,15 +1,15 @@
-import { createToken, signal, useInject, useSignal, useEffect, useRef } from '@nulweld/web';
-import type { Signal } from '@nulweld/web';
-import { useRouter } from '@nulweld/router';
-import { useI18n } from '@nulweld/i18n';
+import { Component, Signal, createToken, inject, signal } from '@nulweld/web';
+import type { Signal as SignalState } from '@nulweld/web';
+import { ROUTER_TOKEN } from '@nulweld/router';
+import { I18N_TOKEN } from '@nulweld/i18n';
 import { RcBadge, RcIcon } from '@nulweld/ui';
 import { DOC_ARTICLES } from '../data/docs.ts';
 import { COMPONENTS_CATALOG } from '../data/components-catalog.ts';
 import { NULWELD_PACKAGES } from '../data/packages.ts';
 
 export interface SearchService {
-  readonly open: Signal<boolean>;
-  readonly query: Signal<string>;
+  readonly open: SignalState<boolean>;
+  readonly query: SignalState<string>;
   openSearch: () => void;
   closeSearch: () => void;
   toggleSearch: () => void;
@@ -39,10 +39,6 @@ export function createSearchService(): SearchService {
       }
     },
   };
-}
-
-export function useSearch(): SearchService {
-  return useInject(SEARCH_TOKEN);
 }
 
 export interface SearchEntry {
@@ -193,195 +189,206 @@ export function filterSearchEntries(rawQuery: string): SearchEntry[] {
   return scored.slice(0, 14).map((s) => s.entry);
 }
 
-export function SearchModal() {
-  const search = useSearch();
-  const router = useRouter();
-  const { t } = useI18n();
-  const activeIdx = useSignal(0);
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+@Component()
+export class SearchModal extends Component {
+  private readonly search = inject(SEARCH_TOKEN);
+  private readonly router = inject(ROUTER_TOKEN);
+  private readonly i18n = inject(I18N_TOKEN);
 
-  // Clear pending hash-scroll timer on unmount
-  useEffect(() => {
-    return () => {
-      if (scrollTimerRef.current !== null) {
-        clearTimeout(scrollTimerRef.current);
-        scrollTimerRef.current = null;
-      }
-    };
-  }, []);
+  @Signal() activeIdx: number = 0;
 
-  // Global Ctrl+K / Cmd+K shortcut
-  useEffect(() => {
+  private inputRef: { current: HTMLInputElement | null } = { current: null };
+  private scrollTimer: ReturnType<typeof setTimeout> | null = null;
+  private wasOpen: boolean = false;
+  private removeKeyListener: (() => void) | null = null;
+
+  afterViewInit() {
     if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
     const onGlobalKey = (ev: KeyboardEvent) => {
       const key = (ev.key || '').toLowerCase();
       if ((ev.ctrlKey || ev.metaKey) && key === 'k') {
         if (typeof ev.preventDefault === 'function') ev.preventDefault();
-        search.toggleSearch();
-      } else if (key === 'escape' && search.open.peek()) {
+        this.search.toggleSearch();
+      } else if (key === 'escape' && this.search.open.peek()) {
         if (typeof ev.preventDefault === 'function') ev.preventDefault();
-        search.closeSearch();
+        this.search.closeSearch();
       }
     };
     window.addEventListener('keydown', onGlobalKey);
-    return () => {
+    this.removeKeyListener = () => {
       if (typeof window.removeEventListener === 'function') {
         window.removeEventListener('keydown', onGlobalKey);
       }
     };
-  }, []);
+  }
 
-  // Focus input whenever modal opens
-  useEffect(() => {
-    if (search.open.value) {
-      activeIdx.value = 0;
-      const el = inputRef.current;
+  afterViewChecked() {
+    const isOpen = this.search.open.peek();
+    if (isOpen && !this.wasOpen) {
+      this.wasOpen = true;
+      this.activeIdx = 0;
+      const el = this.inputRef.current;
       if (el && typeof el.focus === 'function') {
         el.focus();
       }
+    } else if (!isOpen && this.wasOpen) {
+      this.wasOpen = false;
     }
-  }, [search.open.value]);
+  }
 
-  if (!search.open.value) return null;
+  onDestroy() {
+    if (this.removeKeyListener) {
+      this.removeKeyListener();
+      this.removeKeyListener = null;
+    }
+    if (this.scrollTimer !== null) {
+      clearTimeout(this.scrollTimer);
+      this.scrollTimer = null;
+    }
+  }
 
-  const results = filterSearchEntries(search.query.value);
-  const safeIdx = results.length > 0 ? Math.min(activeIdx.value, results.length - 1) : -1;
-
-  const selectEntry = (entry: SearchEntry) => {
-    search.closeSearch();
+  private selectEntry(entry: SearchEntry) {
+    this.search.closeSearch();
     const [pathPart, hashPart] = entry.to.split('#');
-    router.push(pathPart);
+    this.router.push(pathPart);
     if (hashPart && typeof document !== 'undefined') {
-      if (scrollTimerRef.current !== null) {
-        clearTimeout(scrollTimerRef.current);
+      if (this.scrollTimer !== null) {
+        clearTimeout(this.scrollTimer);
       }
-      scrollTimerRef.current = setTimeout(() => {
-        scrollTimerRef.current = null;
+      this.scrollTimer = setTimeout(() => {
+        this.scrollTimer = null;
         const target = document.getElementById(hashPart);
         if (target && typeof target.scrollIntoView === 'function') {
           target.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
       }, 60);
     }
-  };
+  }
 
-  const handleInputKeyDown = (ev: KeyboardEvent) => {
-    const key = ev.key || '';
-    if (key === 'Escape') {
-      if (typeof ev.preventDefault === 'function') ev.preventDefault();
-      search.closeSearch();
-    } else if (key === 'ArrowDown' && results.length > 0) {
-      if (typeof ev.preventDefault === 'function') ev.preventDefault();
-      activeIdx.value = (safeIdx + 1) % results.length;
-    } else if (key === 'ArrowUp' && results.length > 0) {
-      if (typeof ev.preventDefault === 'function') ev.preventDefault();
-      activeIdx.value = (safeIdx - 1 + results.length) % results.length;
-    } else if (key === 'Enter' && safeIdx >= 0 && results[safeIdx]) {
-      if (typeof ev.preventDefault === 'function') ev.preventDefault();
-      selectEntry(results[safeIdx]);
-    }
-  };
+  render() {
+    if (!this.search.open.value) return null;
 
-  return (
-    <div
-      class="nw-search-backdrop"
-      role="presentation"
-      onClick={(ev: MouseEvent) => {
-        if (ev.target === ev.currentTarget) search.closeSearch();
-      }}
-    >
+    const { t } = this.i18n;
+    const results = filterSearchEntries(this.search.query.value);
+    const safeIdx = results.length > 0 ? Math.min(this.activeIdx, results.length - 1) : -1;
+
+    const handleInputKeyDown = (ev: KeyboardEvent) => {
+      const key = ev.key || '';
+      if (key === 'Escape') {
+        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        this.search.closeSearch();
+      } else if (key === 'ArrowDown' && results.length > 0) {
+        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        this.activeIdx = (safeIdx + 1) % results.length;
+      } else if (key === 'ArrowUp' && results.length > 0) {
+        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        this.activeIdx = (safeIdx - 1 + results.length) % results.length;
+      } else if (key === 'Enter' && safeIdx >= 0 && results[safeIdx]) {
+        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        this.selectEntry(results[safeIdx]);
+      }
+    };
+
+    return (
       <div
-        class="nw-search-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t('SITE.SEARCH_TITLE')}
+        class="nw-search-backdrop"
+        role="presentation"
+        onClick={(ev: MouseEvent) => {
+          if (ev.target === ev.currentTarget) this.search.closeSearch();
+        }}
       >
-        <div class="nw-search-input-row">
-          <RcIcon name="search" size="18px" status="secondary" />
-          <input
-            ref={inputRef}
-            type="search"
-            class="nw-search-input"
-            value={search.query.value}
-            placeholder={t('SITE.SEARCH_PLACEHOLDER')}
-            aria-label={t('SITE.SEARCH_TITLE')}
-            aria-controls="nw-search-results"
-            aria-activedescendant={safeIdx >= 0 && results[safeIdx] ? `nw-sr-${results[safeIdx].id}` : undefined}
-            onInput={(ev: Event) => {
-              const target = ev.target as { value?: string } | null;
-              search.query.value = target?.value ?? '';
-              activeIdx.value = 0;
-            }}
-            onKeyDown={handleInputKeyDown}
-          />
-          <button
-            type="button"
-            class="nw-search-esc"
-            onClick={() => search.closeSearch()}
-            aria-label={t('SITE.SEARCH_HINT_CLOSE')}
-          >
-            ESC
-          </button>
-        </div>
+        <div
+          class="nw-search-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('SITE.SEARCH_TITLE')}
+        >
+          <div class="nw-search-input-row">
+            <RcIcon name="search" size="18px" status="secondary" />
+            <input
+              ref={this.inputRef}
+              type="search"
+              class="nw-search-input"
+              value={this.search.query.value}
+              placeholder={t('SITE.SEARCH_PLACEHOLDER')}
+              aria-label={t('SITE.SEARCH_TITLE')}
+              aria-controls="nw-search-results"
+              aria-activedescendant={safeIdx >= 0 && results[safeIdx] ? `nw-sr-${results[safeIdx].id}` : undefined}
+              onInput={(ev: Event) => {
+                const target = ev.target as { value?: string } | null;
+                this.search.query.value = target?.value ?? '';
+                this.activeIdx = 0;
+              }}
+              onKeyDown={handleInputKeyDown}
+            />
+            <button
+              type="button"
+              class="nw-search-esc"
+              onClick={() => this.search.closeSearch()}
+              aria-label={t('SITE.SEARCH_HINT_CLOSE')}
+            >
+              ESC
+            </button>
+          </div>
 
-        <div id="nw-search-results" class="nw-search-results" role="listbox" aria-label={t('SITE.SEARCH_TITLE')}>
-          {results.length === 0 ? (
-            <div class="nw-search-empty">{t('SITE.SEARCH_EMPTY')}</div>
-          ) : (
-            results.map((item, idx) => {
-              const isActive = idx === safeIdx;
-              return (
-                <button
-                  key={item.id}
-                  id={`nw-sr-${item.id}`}
-                  type="button"
-                  role="option"
-                  aria-selected={isActive ? 'true' : 'false'}
-                  class={isActive ? 'nw-search-item nw-search-item--active' : 'nw-search-item'}
-                  onMouseEnter={() => {
-                    activeIdx.value = idx;
-                  }}
-                  onClick={() => selectEntry(item)}
-                >
-                  <span class="nw-search-item-icon">
-                    <RcIcon name={item.icon} size="16px" status={isActive ? 'primary' : 'secondary'} />
-                  </span>
-                  <span class="nw-search-item-body">
-                    <span class="nw-search-item-title">{item.title}</span>
-                    <span class="nw-search-item-sub">{item.subtitle}</span>
-                  </span>
-                  <span class="nw-search-item-meta">
-                    <RcBadge
-                      size="sm"
-                      variant={item.badge === 'New' ? 'filled' : 'outline'}
-                      status={item.badge === 'New' ? 'success' : item.group === 'Components' ? 'primary' : 'default'}
-                    >
-                      {item.badge || item.group}
-                    </RcBadge>
-                  </span>
-                </button>
-              );
-            })
-          )}
-        </div>
+          <div id="nw-search-results" class="nw-search-results" role="listbox" aria-label={t('SITE.SEARCH_TITLE')}>
+            {results.length === 0 ? (
+              <div class="nw-search-empty">{t('SITE.SEARCH_EMPTY')}</div>
+            ) : (
+              results.map((item, idx) => {
+                const isActive = idx === safeIdx;
+                return (
+                  <button
+                    key={item.id}
+                    id={`nw-sr-${item.id}`}
+                    type="button"
+                    role="option"
+                    aria-selected={isActive ? 'true' : 'false'}
+                    class={isActive ? 'nw-search-item nw-search-item--active' : 'nw-search-item'}
+                    onMouseEnter={() => {
+                      this.activeIdx = idx;
+                    }}
+                    onClick={() => this.selectEntry(item)}
+                  >
+                    <span class="nw-search-item-icon">
+                      <RcIcon name={item.icon} size="16px" status={isActive ? 'primary' : 'secondary'} />
+                    </span>
+                    <span class="nw-search-item-body">
+                      <span class="nw-search-item-title">{item.title}</span>
+                      <span class="nw-search-item-sub">{item.subtitle}</span>
+                    </span>
+                    <span class="nw-search-item-meta">
+                      <RcBadge
+                        size="sm"
+                        variant={item.badge === 'New' ? 'filled' : 'outline'}
+                        status={item.badge === 'New' ? 'success' : item.group === 'Components' ? 'primary' : 'default'}
+                      >
+                        {item.badge || item.group}
+                      </RcBadge>
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
 
-        <div class="nw-search-footer">
-          <span class="nw-search-hint">
-            <kbd class="nw-kbd">↑</kbd>
-            <kbd class="nw-kbd">↓</kbd>
-            <span>{t('SITE.SEARCH_HINT_NAV')}</span>
-          </span>
-          <span class="nw-search-hint">
-            <kbd class="nw-kbd">↵</kbd>
-            <span>{t('SITE.SEARCH_HINT_OPEN')}</span>
-          </span>
-          <span class="nw-search-hint">
-            <kbd class="nw-kbd">Esc</kbd>
-            <span>{t('SITE.SEARCH_HINT_CLOSE')}</span>
-          </span>
+          <div class="nw-search-footer">
+            <span class="nw-search-hint">
+              <kbd class="nw-kbd">↑</kbd>
+              <kbd class="nw-kbd">↓</kbd>
+              <span>{t('SITE.SEARCH_HINT_NAV')}</span>
+            </span>
+            <span class="nw-search-hint">
+              <kbd class="nw-kbd">↵</kbd>
+              <span>{t('SITE.SEARCH_HINT_OPEN')}</span>
+            </span>
+            <span class="nw-search-hint">
+              <kbd class="nw-kbd">Esc</kbd>
+              <span>{t('SITE.SEARCH_HINT_CLOSE')}</span>
+            </span>
+          </div>
         </div>
       </div>
-    </div>
-  );
+    );
+  }
 }

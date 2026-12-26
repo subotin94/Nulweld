@@ -8,7 +8,7 @@
 
 - **0 External Dependencies** (0 `dependencies`, 0 `devDependencies`, 0 `node_modules`, 0 lockfiles, 0 `reflect-metadata` across all 12 `@nulweld/*` packages!)
 - **First-Class Classes & Decorators end-to-end** — `@Component`, `@Signal`, `@Computed`, `@Effect`, `@Injectable`, `@Inject` on the frontend; `class-validator` / `class-transformer` DTOs (`@IsString`, `@MinLength`, `@Min`, `@IsEnum`, `@ValidateNested`, `plainToInstance`, `validate`, `classToSchema`); TypeORM-style `@Entity` / `@Column` / `@ManyToOne`; and NestJS-style `@Module` / `@Controller` / `@Get` / `@Post` / `@Body(CreateOrderDto)` / `@RequirePermissions` on the backend!
-- **Complete Reactive Core & 30/30 Fluent UI Components** — `@nulweld/web` includes `ErrorBoundary`, `Portal`, `Show`, `For`, `useCallback`, `useId`, `onMount`, and `onCleanup`; `@nulweld/ui` ships all 30 Resolve Components (`RcAutocomplete`, `RcDatepicker`, `RcFileUpload`, `RcInfiniteScroll`, `RcTree`, `RcVirtualScroll`, and 24 more) in modular `components/*.js` files!
+- **Complete Reactive Core & 30/30 Fluent UI Components** — `@nulweld/web` includes Class Components (`@Component`, `@Signal`, `@Computed`, `@Effect`, `@Inject`), unified frontend/backend `inject()`, `ErrorBoundary`, `Portal`, `Show`, `For`, `createId`, `ssrSignal`, `onInit`/`afterViewInit`/`onDestroy`, `onMount`, and `onCleanup`; `@nulweld/ui` ships all 30 Resolve Components (`RcAutocomplete`, `RcDatepicker`, `RcFileUpload`, `RcInfiniteScroll`, `RcTree`, `RcVirtualScroll`, and 24 more) in modular `components/*.js` files!
 - **`npm start` & `npm run start:fullstack` work out of the box** — zero `npm install` step required! `npm start` launches the official Nulweld framework website & interactive docs portal (`demo/`); `npm run start:fullstack` launches the full-stack ERP Orders showcase (`demo-fullstack/`).
 - **Zero-Dep Project Scaffolding** — `nulweld init [dir] [--template frontend|fullstack] [--render ssr|spa|api-only] [--yes]` (or interactive TTY wizard) scaffolds a ready-to-run, audit-clean project in seconds.
 - **Publishable `@nulweld/*` npm packages** with 0 transitive dependencies and optional consumer `node_modules` ESM auto-resolution.
@@ -20,7 +20,7 @@
 Modern full-stack apps should not require 1,400 transitive npm packages just to render typed TSX components, compile modular SCSS, validate payloads, query SQL databases, expose authenticated HTTP/WebSocket APIs, and ship production builds. Nulweld builds directly on the Web Platform and Node.js 24 LTS standard library while staying 100% compatible with the npm ecosystem:
 
 1. **Zero-Install Startup + Zero-Dep `@nulweld/*` Manifests**: Root `package.json` and every `packages/*/package.json` declare `dependencies: {}`, `devDependencies: {}`, and zero install scripts (verified by `npm run audit`).
-2. **Native `.tsx`, `.scss` & Class Component Frontend**: Author either functional TSX components (`useSignal`, `useComputed`, `useCallback`, `useId`, `onMount`, `onCleanup`, `Show`, `For`, `Portal`, `ErrorBoundary`) or first-class decorated classes (`@Component`, `extends Component`, `@Signal`, `@Computed`, `@Effect`, `@Injectable`, `@Inject`) with automatic JSX runtime (`"jsx": "react-jsx"`, `"jsxImportSource": "@nulweld/web"`) and modular SCSS — compiled on the fly in `dev` and emitted as content-hashed `.js`/`.css` in `build`.
+2. **Native `.tsx`, `.scss` & Class Component Frontend**: Author first-class decorated Class Components (`@Component`, `extends Component`, `@Signal`, `@Computed`, `@Effect`, `@Injectable`, `@Inject`, `inject()`, `createId()`, `ssrSignal()`, `onInit`/`afterViewInit`/`onDestroy`) or pure stateless functional TSX components with standalone `signal()`/`computed()` and declarative primitives (`Show`, `For`, `Portal`, `ErrorBoundary`) — zero React-style `use*` hooks — with automatic JSX runtime (`"jsx": "react-jsx"`, `"jsxImportSource": "@nulweld/web"`) and modular SCSS compiled on the fly in `dev` and emitted as content-hashed `.js`/`.css` in `build`.
 3. **NestJS + TypeORM + class-validator Style Decorated Backend (`@nulweld/server` + `@nulweld/orm` + `@nulweld/schema`)**: Write `@Module`, `@Controller`, `@Get`/`@Post`, `@Body(CreateOrderDto)`, `@RequirePermissions`, `@Entity`, `@Column`, `@ManyToOne`, and DTO classes (`@IsString`, `@MinLength`, `@Min`, `@IsEnum`, `@IsOptional`) — OR use zero-compile functional `defineModule`/`defineController`/`defineEntity`/`s.object`. `@nulweld/cli` auto-loads `@nulweld/server/register` in `dev --api`, `server`, `test`, and `db:*`, and lowers decorators ahead of time in `build --api`.
 4. **End-to-End Type Safety (`@nulweld/schema` + `@nulweld/http`)**: Define schemas once (or derive them from ORM entities via `entity.toSchema()`), validate server requests via Standard Schema v1 (`~standard`), and call endpoints from the browser via `createTypedClient<AppRoutes>()` with typed `:param` interpolation, query serialization, and bodies.
 5. **Nulweld-Native Developer & Admin Experience (`@nulweld/devtools` + `@nulweld/admin`)**: Opt-in Fluent Light/Dark API Explorer, ORM Entity/Relation Graph, DI Module Inspector (`/__devtools`), and RBAC-protected CRUD Admin Panel (`/admin`).
@@ -61,7 +61,7 @@ npm run sync:styles
 
 - **`demo/` — Official Nulweld Framework Website & Interactive Documentation Portal (`npm start`):**
   - `/` **Home** — Framework hero, zero-dependency metrics, interactive Signals & Fluent UI showcase, architecture overview, and package matrix.
-  - `/docs` & `/docs/:slug` **Interactive Documentation** — Full guides covering Getting Started, Signals & Hooks, Primitives (`ErrorBoundary`, `Portal`, `Show`, `For`), Router/i18n/HTTP, Schema, ORM, Server, DevTools/Admin, and CLI.
+  - `/docs` & `/docs/:slug` **Interactive Documentation** — Full guides covering Getting Started, Signals & Class Components, Primitives (`ErrorBoundary`, `Portal`, `Show`, `For`), Router/i18n/HTTP, Schema, ORM, Server, DevTools/Admin, and CLI.
   - `/components` **30-Component Gallery** — Live interactive demos for all 30 `@nulweld/ui` components (including `RcAutocomplete`, `RcDatepicker`, `RcFileUpload`, `RcInfiniteScroll`, `RcTree`, `RcVirtualScroll`) with Light/Dark theme switching.
   - `/playground` **Interactive Labs** — Live reactive Signals, Schema validation, and UI state experiments, plus global `Ctrl+K` Quick Search across docs and components.
 - **`demo-fullstack/` — Flagship Full-Stack ERP Orders Showcase (`npm run start:fullstack`):**
@@ -84,7 +84,7 @@ npm run sync:styles
 
 ### Package READMEs (All 12 `@nulweld/*` Packages)
 
-- [`@nulweld/web`](packages/core/README.md) — Signals, modular VDOM, hooks (`useCallback`, `useId`, `onMount`, `onCleanup`), declarative primitives (`ErrorBoundary`, `Portal`, `Show`, `For`), Class Components & decorators, SSR/Hydration
+- [`@nulweld/web`](packages/core/README.md) — Signals, modular VDOM, Class Components & decorators, unified `inject()`, lifecycle hooks (`onInit`, `onChanges`, `afterViewInit`, `onDestroy`, `onMount`, `onCleanup`), `createId`, `ssrSignal`, declarative primitives (`ErrorBoundary`, `Portal`, `Show`, `For`), SSR/Hydration
 - [`@nulweld/router`](packages/router/README.md) — History/hash SPA router with `:param`/`*` matching, lazy routes, loaders, and navigation guards
 - [`@nulweld/i18n`](packages/i18n/README.md) — Reactive locale signal, dot-notation translation keys, interpolation, and `Intl` formatters
 - [`@nulweld/http`](packages/http/README.md) — Native `fetch` client, `createTypedClient<AppRoutes>()` full-stack RPC, timeouts, `HttpError`, and interceptors
@@ -105,7 +105,7 @@ Every package under `packages/` is ready to publish to npm with `dependencies: {
 
 | Package | Source | Runtime | Description |
 | --- | --- | --- | --- |
-| [`@nulweld/web`](packages/core/README.md) | `packages/core/` | Browser + Node | Signals, modular VDOM (`dom-utils`, `vnode`, `hooks`, `primitives`, `reconciler`, `hydrate`, `ssr`), Hooks (`useSignal`, `useComputed`, `useCallback`, `useId`, `onMount`, `onCleanup`), Primitives (`ErrorBoundary`, `Portal`, `Show`, `For`), Class Components & Decorators, `html\`...\``, SSR/Hydration, `createApp`, automatic `jsx-runtime` |
+| [`@nulweld/web`](packages/core/README.md) | `packages/core/` | Browser + Node | Signals, modular VDOM (`dom-utils`, `vnode`, `hooks`, `primitives`, `reconciler`, `hydrate`, `ssr`), Class Components & Decorators (`@Component`, `@Signal`, `@Computed`, `@Effect`, `@Injectable`, `@Inject`), Unified `inject()`, `createId`, `ssrSignal`, Lifecycle (`onInit`, `onChanges`, `afterViewInit`, `onDestroy`, `onMount`, `onCleanup`), Primitives (`ErrorBoundary`, `Portal`, `Show`, `For`), `html\`...\``, SSR/Hydration, `createApp`, automatic `jsx-runtime` |
 | [`@nulweld/router`](packages/router/README.md) | `packages/router/` | Browser + Node | History/hash SPA router, `:param` & `*` matching, lazy routes, loaders, guards |
 | [`@nulweld/i18n`](packages/i18n/README.md) | `packages/i18n/` | Browser + Node | Reactive locale signal, dot-notation keys, interpolation, `Intl` formatting |
 | [`@nulweld/http`](packages/http/README.md) | `packages/http/` | Browser + Node | Native `fetch` client plugin + `createTypedClient` full-stack RPC client with `:param` interpolation, timeouts, `HttpError`, and interceptors |
@@ -186,13 +186,14 @@ import {
   Computed,
   Injectable,
   Inject,
+  inject,
   ErrorBoundary,
   Show,
 } from '@nulweld/web';
 import { IsString, MinLength, IsNumber, Min, plainToInstance, validate } from '@nulweld/schema';
 import { createRouter, RouterView } from '@nulweld/router';
-import { createI18n, useI18n } from '@nulweld/i18n';
-import { nulweldUI, RcLayout, RcButton, useToast } from '@nulweld/ui';
+import { createI18n, I18N_TOKEN } from '@nulweld/i18n';
+import { nulweldUI, RcLayout, RcButton, TOAST_TOKEN } from '@nulweld/ui';
 
 class CreateOrderDto {
   @IsString() @MinLength(2) customer!: string;
@@ -209,10 +210,11 @@ class CounterStore {
 @Component()
 class CounterPage extends Component {
   @Inject(CounterStore) store!: CounterStore;
+  private readonly i18n = inject(I18N_TOKEN);
+  private readonly toast = inject(TOAST_TOKEN);
 
   render() {
-    const { t } = useI18n();
-    const toast = useToast();
+    const { t } = this.i18n;
     return (
       <section class="counter-card">
         <h2>{t('APP.TITLE')}</h2>
@@ -224,7 +226,7 @@ class CounterPage extends Component {
               this.store.increment();
               const dto = plainToInstance(CreateOrderDto, { customer: 'Acme', amount: this.store.count });
               const errs = await validate(dto);
-              toast.show({ message: `Count is ${this.store.count} (errors: ${errs.length})`, status: 'success' });
+              this.toast.show({ message: `Count is ${this.store.count} (errors: ${errs.length})`, status: 'success' });
             }}
           >
             Increment

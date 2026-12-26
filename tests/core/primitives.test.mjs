@@ -5,16 +5,14 @@ import {
   h,
   html,
   Fragment,
+  Component,
   signal,
   computed,
-  useState,
-  useEffect,
-  useCallback,
-  useId,
+  createId,
   onMount,
   onCleanup,
   createContext,
-  useContext,
+  getContext,
   Show,
   For,
   Portal,
@@ -26,50 +24,24 @@ import {
 import * as vdomFacade from '../../packages/core/vdom.js';
 import { MockDocument, parseSsrHtmlInto } from './_mock-dom.mjs';
 
-describe('@nulweld/web — new hooks (useCallback, useId, onMount, onCleanup)', () => {
-  it('useCallback memoizes function identity until deps change and returns fn directly in SSR', () => {
-    const doc = new MockDocument();
-    const container = doc.createElement('div');
-    const captured = [];
-
-    function Demo({ a, b }) {
-      const cb = useCallback(() => a * 10, [a]);
-      captured.push(cb);
-      return html`<span>${cb()}-${b}</span>`;
-    }
-
-    // Outside component throws
-    assert.throws(() => useCallback(() => {}), /must be called inside a functional component/);
-
-    // SSR works cleanly
-    assert.equal(renderToString(h(Demo, { a: 2, b: 'x' })), '<span>20-x</span>');
-
-    captured.length = 0;
-    render(h(Demo, { a: 2, b: 'x' }), container);
-    render(h(Demo, { a: 2, b: 'y' }), container);
-    assert.strictEqual(captured[0], captured[1], 'useCallback must preserve identity when deps unchanged');
-    assert.equal(captured[1](), 20);
-
-    render(h(Demo, { a: 3, b: 'y' }), container);
-    assert.notStrictEqual(captured[1], captured[2], 'useCallback must return new fn when deps change');
-    assert.equal(captured[2](), 30);
-
-    render(null, container);
-  });
-
-  it('useId produces hydration-deterministic :r<n>: IDs matching SSR in-place and avoids collisions on dynamic client mounts', () => {
+describe('@nulweld/web — deterministic IDs & lifecycle helpers (createId, onMount, onCleanup)', () => {
+  it('createId produces hydration-deterministic :r<n>: IDs in Class Components matching SSR in-place and avoids collisions on dynamic client mounts', () => {
     const doc = new MockDocument();
     const container = doc.createElement('div');
     const showModal = signal(false);
 
-    function Field({ label }) {
-      const id = useId();
-      return html`<div class="field"><label htmlFor=${id}>${label}</label><input id=${id} /></div>`;
+    class Field extends Component {
+      id = createId();
+      render() {
+        return html`<div class="field"><label htmlFor=${this.id}>${this.props.label}</label><input id=${this.id} /></div>`;
+      }
     }
 
-    function DynamicModal() {
-      const modalId = useId();
-      return html`<dialog id=${modalId} open>Modal</dialog>`;
+    class DynamicModal extends Component {
+      modalId = createId();
+      render() {
+        return html`<dialog id=${this.modalId} open>Modal</dialog>`;
+      }
     }
 
     function FormPage() {
@@ -82,8 +54,8 @@ describe('@nulweld/web — new hooks (useCallback, useId, onMount, onCleanup)', 
       `;
     }
 
-    // Outside component throws
-    assert.throws(() => useId(), /must be called inside a functional component/);
+    // Outside component still yields a valid unique ID
+    assert.match(createId(), /^:r\d+:$/);
 
     // 1. Two independent SSR passes produce identical deterministic :r0: / :r1: IDs
     const ssr1 = renderToString(h(FormPage));
@@ -98,7 +70,7 @@ describe('@nulweld/web — new hooks (useCallback, useId, onMount, onCleanup)', 
     const existingInputs = existingForm.querySelectorAll('input');
 
     hydrate(h(FormPage), container);
-    assert.strictEqual(container.firstChild, existingForm, 'hydrate must reuse SSR form node with matching useId()');
+    assert.strictEqual(container.firstChild, existingForm, 'hydrate must reuse SSR form node with matching createId()');
     assert.strictEqual(container.querySelectorAll('input')[0], existingInputs[0]);
     assert.equal(existingInputs[0].getAttribute('id'), ':r0:');
     assert.equal(existingInputs[1].getAttribute('id'), ':r1:');
@@ -293,7 +265,7 @@ describe('@nulweld/web — declarative primitives (Show, For, Portal, ErrorBound
     const targetSig = signal('#modal-root');
 
     function ModalBody() {
-      const theme = useContext(ThemeCtx);
+      const theme = getContext(ThemeCtx);
       return html`<div class="modal" data-theme=${theme}>Count=${count.value}</div>`;
     }
 
@@ -369,9 +341,9 @@ describe('@nulweld/web — declarative primitives (Show, For, Portal, ErrorBound
     let capturedReset = null;
 
     function HealthySibling() {
-      useEffect(() => {
+      onMount(() => {
         siblingEffectRan = true;
-      }, []);
+      });
       return html`<span class="healthy">${healthySig.value}</span>`;
     }
 
@@ -438,7 +410,7 @@ describe('@nulweld/web — declarative primitives (Show, For, Portal, ErrorBound
     assert.deepEqual(hydErrors, [{ msg: 'child-exploded', phase: 'mount' }]);
     render(null, hydContainer);
 
-    // 2b. Mount of multi-child [HealthySibling, FlakyChild] rolls back HealthySibling DOM, scope, and queued useEffect
+    // 2b. Mount of multi-child [HealthySibling, FlakyChild] rolls back HealthySibling DOM, scope, and queued onMount
     errors.length = 0;
     render(h(Page), container);
     const existingShell = container.firstChild;
@@ -670,9 +642,9 @@ describe('@nulweld/web — declarative primitives (Show, For, Portal, ErrorBound
     let afterEffectRan = false;
     const goodRoot = doc.createElement('div');
     function GoodAfter() {
-      useEffect(() => {
+      onMount(() => {
         afterEffectRan = true;
-      }, []);
+      });
       return h('span', null, 'healthy');
     }
     render(h(GoodAfter), goodRoot);
@@ -747,7 +719,7 @@ describe('@nulweld/web — declarative primitives (Show, For, Portal, ErrorBound
     render(null, container);
   });
 
-  it('preserves 100% backwards-compatible exports on packages/core/vdom.js facade', () => {
+  it('preserves clean exports on packages/core/vdom.js facade with zero use* hooks', () => {
     const expected = [
       'Fragment',
       'VNODE_BRAND',
@@ -764,15 +736,19 @@ describe('@nulweld/web — declarative primitives (Show, For, Portal, ErrorBound
       'createContext',
       'AppContext',
       'isRenderingSSR',
-      'useState',
-      'useEffect',
-      'useMemo',
-      'useCallback',
-      'useRef',
-      'useContext',
-      'useSignal',
-      'useComputed',
-      'useId',
+      'inject',
+      'runInInjectionContext',
+      'getContext',
+      'createId',
+      'getSsrState',
+      'ssrSignal',
+      'isServer',
+      'isBrowser',
+      'onInit',
+      'onChanges',
+      'afterViewInit',
+      'afterViewChecked',
+      'onDestroy',
       'onMount',
       'onCleanup',
       'Show',
@@ -787,6 +763,21 @@ describe('@nulweld/web — declarative primitives (Show, For, Portal, ErrorBound
     ];
     for (const key of expected) {
       assert.ok(key in vdomFacade, `vdom.js facade missing export: ${key}`);
+    }
+    const removed = [
+      'useState',
+      'useEffect',
+      'useMemo',
+      'useCallback',
+      'useRef',
+      'useContext',
+      'useSignal',
+      'useComputed',
+      'useId',
+      'useSsrState',
+    ];
+    for (const key of removed) {
+      assert.equal(key in vdomFacade, false, `vdom.js facade must not export removed hook: ${key}`);
     }
   });
 });

@@ -9,8 +9,6 @@ import {
   createRouter,
   RouterView,
   Link,
-  useRouter,
-  useRoute,
   ROUTER_TOKEN,
 } from '@nulweld/router'; // or '../router/index.js'
 ```
@@ -68,8 +66,7 @@ app.mount('#app');
 - `router.back()` — Navigates one step back (works in both browser history and memory/SSR stack).
 - `router.resolve(path)` — Pure synchronous route match (returns `RouteMatch` with `params`, `query`, `href`, `matched`, `status`).
 - `router.isReady()` — Returns `Promise<RouteState>` for the active/initial navigation (useful for SSR).
-- `useRouter()` — Returns the `RouterPlugin` from app DI context.
-- `useRoute()` — Reads and returns `useRouter().current.value` (auto-tracks signal changes inside components).
+- `inject(ROUTER_TOKEN)` — Resolves the installed `RouterPlugin` from app DI context (inside Class Component fields/constructors or functional components); read `router.current.value` reactively to auto-track route changes.
 
 ## Components
 

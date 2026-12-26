@@ -4,59 +4,57 @@ import {
   h,
   html,
   Fragment,
+  Component,
   signal,
   computed,
-  useState,
-  useEffect,
-  useMemo,
-  useRef,
-  useSignal,
-  useComputed,
   createContext,
-  useContext,
+  getContext,
   createToken,
   createApp,
-  useInject,
+  inject,
   render,
   renderToString,
 } from '../../packages/core/index.js';
 import { MockDocument } from './_mock-dom.mjs';
 
 describe('renderToString — SSR & XSS security', () => {
-  it('renders elements, fragments, components, hooks, context, styles, and form controls', () => {
+  it('renders elements, fragments, Class Components, context, styles, and form controls', () => {
     const ThemeCtx = createContext('light');
     let effectCalled = false;
 
-    function Panel({ items }) {
-      const theme = useContext(ThemeCtx);
-      const [label] = useState(() => 'Orders');
-      const count = useSignal(items.length);
-      const summary = useComputed(() => `${label}: ${count.value}`);
-      const doubled = useMemo(() => count.value * 2, [count.value]);
-      const ref = useRef('ok');
-      useEffect(() => {
-        effectCalled = true;
-      }, []);
+    class Panel extends Component {
+      theme = getContext(ThemeCtx);
+      label = 'Orders';
+      count = signal(this.props.items.length);
+      summary = computed(() => `${this.label}: ${this.count.value}`);
+      doubled = computed(() => this.count.value * 2);
+      ref = { current: 'ok' };
 
-      return html`
-        <section className="panel" data-theme=${theme} data-ref=${ref.current} style=${{ backgroundColor: 'red', padding: 12, opacity: 0.5, '--gap': '8px' }}>
-          <h2>${summary.value} (${doubled})</h2>
-          <label htmlFor="notes">Notes</label>
-          <textarea id="notes" value=${'<hello & "world">' } readOnly required></textarea>
-          <select value="b">
-            <option value="a">A</option>
-            <option value="b">B</option>
-          </select>
-          <input type="checkbox" checked disabled=${false} />
-        </section>
-      `;
+      afterViewInit() {
+        effectCalled = true;
+      }
+
+      render() {
+        return html`
+          <section className="panel" data-theme=${this.theme} data-ref=${this.ref.current} style=${{ backgroundColor: 'red', padding: 12, opacity: 0.5, '--gap': '8px' }}>
+            <h2>${this.summary.value} (${this.doubled.value})</h2>
+            <label htmlFor="notes">Notes</label>
+            <textarea id="notes" value=${'<hello & "world">' } readOnly required></textarea>
+            <select value="b">
+              <option value="a">A</option>
+              <option value="b">B</option>
+            </select>
+            <input type="checkbox" checked disabled=${false} />
+          </section>
+        `;
+      }
     }
 
     const out = renderToString(
       h(ThemeCtx.Provider, { value: 'dark' }, h(Panel, { items: [1, 2, 3] })),
     );
 
-    assert.equal(effectCalled, false); // useEffect MUST NOT run on SSR
+    assert.equal(effectCalled, false); // afterViewInit MUST NOT run on SSR
     assert.ok(out.includes('<section class="panel" data-theme="dark" data-ref="ok" style="background-color:red;padding:12px;opacity:0.5;--gap:8px">'));
     assert.ok(out.includes('<h2>Orders: 3 (6)</h2>'));
     assert.ok(out.includes('<label for="notes">Notes</label>'));
@@ -180,7 +178,7 @@ describe('renderToString — SSR & XSS security', () => {
   it('supports SSR of createApp() via app.renderToString() and renderToString(app)', () => {
     const GREETING = createToken('greeting');
     const nameSig = signal('Resolve');
-    const derived = computed(() => `${useInject(GREETING)}, ${nameSig.value}!`);
+    const derived = computed(() => `${inject(GREETING)}, ${nameSig.value}!`);
 
     function Root() {
       return html`<h1>${derived.value}</h1>`;

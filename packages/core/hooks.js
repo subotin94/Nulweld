@@ -1,12 +1,13 @@
 // @ts-check
 /**
- * Shared render/commit/SSR state, Class Component DI construction, and Component Hooks
- * (`useState`, `useEffect`, `useMemo`, `useCallback`, `useRef`, `useContext`,
- * `useSignal`, `useComputed`, `useId`, `onMount`, `onCleanup`) for `@nulweld/web`.
+ * Shared render/commit/SSR state, Angular-style `inject()` / `runInInjectionContext()`,
+ * Class Component DI construction, `getContext`, `createId`, `getSsrState`, `ssrSignal`,
+ * and lifecycle primitives (`onInit`, `onChanges`, `afterViewInit`, `afterViewChecked`,
+ * `onDestroy`, `onMount`, `onCleanup`) for `@nulweld/web`.
  * Zero external dependencies. Zero `node:*` imports.
  */
 
-import { signal, computed, untrack, flushPending } from './signals.js';
+import { signal, untrack, flushPending } from './signals.js';
 import {
   initInstanceSignals,
   initInstanceProps,
@@ -35,7 +36,7 @@ export const renderState = {
   commitEffects: /** @type {Array<() => void>} */ ([]),
   /** @type {number} Nesting depth of active DOM commit passes. */
   commitDepth: 0,
-  /** @type {boolean} True during SSR or hydration deterministic `useId()` passes. */
+  /** @type {boolean} True during SSR or hydration deterministic `createId()` passes. */
   inDeterministicIdPass: false,
   /** @type {number} Deterministic ID sequence reset per SSR/hydration root pass. */
   hydrationIdCounter: 0,
@@ -49,6 +50,169 @@ export const renderState = {
  */
 export function isRenderingSSR() {
   return renderState.isSSR;
+}
+
+const INJECTOR_STACK_KEY = Symbol.for('nulweld.di.injectorStack');
+
+/**
+ * Shared synchronous injection context stack powering `inject(Token, opts?)`
+ * seamlessly across both `@nulweld/web` and `@nulweld/server`.
+ * @returns {Array<{ resolve: (token: any, opts?: { optional?: boolean, defaultValue?: any }) => any }>}
+ */
+function getActiveInjectorStack() {
+  const g = /** @type {any} */ (globalThis);
+  if (!Array.isArray(g[INJECTOR_STACK_KEY])) {
+    g[INJECTOR_STACK_KEY] = [];
+  }
+  return g[INJECTOR_STACK_KEY];
+}
+
+/**
+ * Format a DI token or class constructor for diagnostic error messages.
+ * @param {any} token
+ * @returns {string}
+ */
+function formatToken(token) {
+  if (typeof token === 'function') return token.name || '[AnonymousClass]';
+  if (typeof token === 'symbol') return token.description || token.toString();
+  return String(token);
+}
+
+/**
+ * Check whether a value is a `createContext(...)` object.
+ * @param {any} value
+ * @returns {boolean}
+ */
+function isContextObject(value) {
+  return Boolean(value && typeof value === 'object' && typeof value._id === 'symbol');
+}
+
+/**
+ * Push a synchronous VDOM context injection frame onto the shared injector stack.
+ * Must always be paired with `popInjectionFrame()` inside a `try / finally`.
+ * @param {Map<symbol, any>} context
+ */
+export function pushContextInjectionFrame(context) {
+  const stack = getActiveInjectorStack();
+  stack.push({ resolve: createContextResolver(context) });
+}
+
+/**
+ * Pop the most recently pushed injection frame from the shared injector stack.
+ */
+export function popInjectionFrame() {
+  const stack = getActiveInjectorStack();
+  stack.pop();
+}
+
+/**
+ * Execute `fn` synchronously with an active DI resolution frame for `inject()`.
+ * Works identically across frontend (`@nulweld/web`) and backend (`@nulweld/server`).
+ * @template T
+ * @param {(token: any, opts?: { optional?: boolean, defaultValue?: any }) => any} resolver
+ * @param {() => T} fn
+ * @returns {T}
+ */
+export function runInInjectionContext(resolver, fn) {
+  if (typeof resolver !== 'function') {
+    throw new TypeError('runInInjectionContext(resolver, fn) expects a resolver function.');
+  }
+  if (typeof fn !== 'function') {
+    throw new TypeError('runInInjectionContext(resolver, fn) expects a callback function.');
+  }
+  const stack = getActiveInjectorStack();
+  stack.push({ resolve: resolver });
+  try {
+    return fn();
+  } finally {
+    stack.pop();
+  }
+}
+
+/**
+ * Create a synchronous DI/Context resolver bound to a VDOM `context` map.
+ * @param {Map<symbol, any>} context
+ * @returns {(token: any, opts?: { optional?: boolean, defaultValue?: any }) => any}
+ */
+export function createContextResolver(context) {
+  return (token, opts) => {
+    if (isContextObject(token)) {
+      if (context.has(token._id)) {
+        return context.get(token._id);
+      }
+      return token.defaultValue;
+    }
+    const hasDefault = Boolean(
+      opts && typeof opts === 'object' && Object.prototype.hasOwnProperty.call(opts, 'defaultValue'),
+    );
+    const isOptional = Boolean(opts?.optional || hasDefault);
+    const fallback = hasDefault ? opts.defaultValue : undefined;
+    const actualToken =
+      token && typeof token === 'object' && typeof token.resolve === 'function'
+        ? token.resolve()
+        : token;
+    const app = context.get(AppContext._id);
+    if (!app) {
+      if (isOptional) return fallback;
+      throw new Error(`inject(${formatToken(actualToken)}) requires mounting inside createApp().`);
+    }
+    if (isOptional) {
+      return app.inject(actualToken, fallback);
+    }
+    return app.inject(actualToken);
+  };
+}
+
+/**
+ * Angular-style `inject()` function working identically in frontend (`@nulweld/web`)
+ * and backend (`@nulweld/server`).
+ *
+ * Resolves a DI token, `@Injectable()` service class, or `createContext()` object synchronously
+ * inside:
+ * - Class Component field initializers & constructors
+ * - `@Injectable()` service field initializers & constructors
+ * - Component `render()` / `onInit()` / pure functional components
+ * - `runInInjectionContext(resolver, fn)`
+ *
+ * @template T
+ * @param {any} token
+ * @param {{ optional?: boolean, defaultValue?: T }} [options]
+ * @returns {T}
+ */
+export function inject(token, options) {
+  const hasDefault = Boolean(
+    options && typeof options === 'object' && Object.prototype.hasOwnProperty.call(options, 'defaultValue'),
+  );
+  const isOptional = Boolean(options?.optional || hasDefault);
+  const fallback = hasDefault ? options.defaultValue : undefined;
+
+  const stack = getActiveInjectorStack();
+  const frame = stack[stack.length - 1];
+  if (frame) {
+    const resolved = frame.resolve(token, isOptional ? { ...options, optional: true } : options);
+    if (resolved === undefined && hasDefault) {
+      return /** @type {T} */ (fallback);
+    }
+    return resolved;
+  }
+
+  if (renderState.currentComponent || renderState.isSSR) {
+    const resolved = createContextResolver(renderState.currentContext)(
+      token,
+      isOptional ? { ...options, optional: true } : options,
+    );
+    if (resolved === undefined && hasDefault) {
+      return /** @type {T} */ (fallback);
+    }
+    return resolved;
+  }
+
+  if (isOptional) {
+    return /** @type {T} */ (fallback);
+  }
+  throw new Error(
+    `inject(${formatToken(token)}) can only be called inside an injection context (Class Component/service construction, component render, or runInInjectionContext).`,
+  );
 }
 
 /**
@@ -76,6 +240,7 @@ export function resolveDiFromContext(context, token, optional) {
 
 /**
  * Construct a Resolve Class Component instance, resolving constructor DI,
+ * enabling `inject()` inside field initializers & constructor,
  * upgrading `@Signal()` fields, and injecting `@Inject()` properties.
  * @param {any} CompClass
  * @param {Record<string, any>} props
@@ -87,6 +252,7 @@ export function createClassComponentInstance(CompClass, props, context) {
   const paramTypes = getParamTypesMetadata(CompClass);
   const paramKeys = Object.keys(injectMeta.params);
   const hasCtorDi = paramKeys.length > 0 || paramTypes.some(Boolean);
+  const resolver = createContextResolver(context);
 
   let instance;
   if (hasCtorDi) {
@@ -106,9 +272,9 @@ export function createClassComponentInstance(CompClass, props, context) {
         ctorArgs[i] = undefined;
       }
     }
-    instance = new CompClass(...ctorArgs);
+    instance = runInInjectionContext(resolver, () => new CompClass(...ctorArgs));
   } else {
-    instance = new CompClass(props);
+    instance = runInInjectionContext(resolver, () => new CompClass(props));
   }
 
   initInstanceSignals(instance);
@@ -238,7 +404,7 @@ export function depsChanged(prevDeps, nextDeps) {
 }
 
 /**
- * Run pending post-commit `useEffect` hooks safely outside reactive tracking.
+ * Run pending post-commit lifecycle hooks safely outside reactive tracking.
  */
 export function flushCommitEffects() {
   if (renderState.commitDepth > 0) return;
@@ -253,7 +419,7 @@ export function flushCommitEffects() {
 }
 
 /**
- * Queue a component's pending `useEffect` slots to run after DOM commit.
+ * Queue a component's pending post-commit effect slots to run after DOM commit.
  * @param {any} inst
  */
 export function queueComponentEffects(inst) {
@@ -285,49 +451,15 @@ export function queueComponentEffects(inst) {
 }
 
 // ---------------------------------------------------------------------------
-// Public Hooks
+// Internal Post-Commit Effect Helper (powers afterViewInit / afterViewChecked / onMount)
 // ---------------------------------------------------------------------------
 
 /**
- * State hook for functional components.
- * @template T
- * @param {T | (() => T)} initial
- * @returns {[T, (next: T | ((prev: T) => T)) => void]}
- */
-export function useState(initial) {
-  assertInComponent('useState');
-  if (renderState.isSSR) {
-    const val = typeof initial === 'function' ? /** @type {() => T} */ (initial)() : initial;
-    return [val, () => {}];
-  }
-  const inst = renderState.currentComponent;
-  const idx = inst.hookIndex++;
-  if (idx >= inst.hooks.length) {
-    const initialVal = typeof initial === 'function' ? /** @type {() => T} */ (initial)() : initial;
-    const slot = {
-      value: initialVal,
-      /** @param {T | ((prev: T) => T)} action */
-      setter: (action) => {
-        if (inst.unmounted) return;
-        const nextVal = typeof action === 'function' ? /** @type {(prev: T) => T} */ (action)(slot.value) : action;
-        if (Object.is(slot.value, nextVal)) return;
-        slot.value = nextVal;
-        inst._scheduleUpdate();
-      },
-    };
-    inst.hooks.push(slot);
-  }
-  const slot = inst.hooks[idx];
-  return [slot.value, slot.setter];
-}
-
-/**
- * Side-effect hook executed after DOM commit with optional cleanup and dependency array.
+ * Internal helper scheduling a post-commit effect slot with optional dependency array.
  * @param {() => (void | (() => void))} fn
  * @param {readonly unknown[]} [deps]
  */
-export function useEffect(fn, deps) {
-  assertInComponent('useEffect');
+function registerPostCommitEffect(fn, deps) {
   if (renderState.isSSR) return;
   const inst = renderState.currentComponent;
   const idx = inst.hookIndex++;
@@ -354,75 +486,21 @@ export function useEffect(fn, deps) {
   }
 }
 
-/**
- * Memoization hook recomputing only when `deps` change.
- * @template T
- * @param {() => T} fn
- * @param {readonly unknown[]} [deps]
- * @returns {T}
- */
-export function useMemo(fn, deps) {
-  assertInComponent('useMemo');
-  if (renderState.isSSR) {
-    return fn();
-  }
-  const inst = renderState.currentComponent;
-  const idx = inst.hookIndex++;
-  if (idx >= inst.hooks.length) {
-    const value = fn();
-    inst.hooks.push({ value, deps });
-    return value;
-  }
-  const slot = inst.hooks[idx];
-  if (deps === undefined || depsChanged(slot.deps, deps)) {
-    slot.value = fn();
-    slot.deps = deps;
-  }
-  return slot.value;
-}
-
-/**
- * Memoize a callback function reference across renders until `deps` change.
- * @template {Function} T
- * @param {T} fn
- * @param {readonly unknown[]} [deps]
- * @returns {T}
- */
-export function useCallback(fn, deps) {
-  assertInComponent('useCallback');
-  if (renderState.isSSR) {
-    return fn;
-  }
-  return useMemo(() => fn, deps);
-}
-
-/**
- * Persistent mutable ref hook (`{ current }`).
- * @template T
- * @param {T} initial
- * @returns {{ current: T }}
- */
-export function useRef(initial) {
-  assertInComponent('useRef');
-  if (renderState.isSSR) {
-    return { current: initial };
-  }
-  const inst = renderState.currentComponent;
-  const idx = inst.hookIndex++;
-  if (idx >= inst.hooks.length) {
-    inst.hooks.push({ current: initial });
-  }
-  return inst.hooks[idx];
-}
+// ---------------------------------------------------------------------------
+// Context, Deterministic IDs, SSR State & Lifecycle Primitives
+// ---------------------------------------------------------------------------
 
 /**
  * Read the nearest ancestor `<Ctx.Provider>` value, or `Ctx.defaultValue` if none exists.
+ * Works inside Class Component field initializers/constructors/render and pure functional components.
  * @template T
  * @param {{ _id: symbol, defaultValue: T }} ctx
  * @returns {T}
  */
-export function useContext(ctx) {
-  assertInComponent('useContext');
+export function getContext(ctx) {
+  if (!renderState.currentComponent && !renderState.isSSR) {
+    throw new Error('getContext() must be called inside a component during construction or render.');
+  }
   if (renderState.currentContext.has(ctx._id)) {
     return renderState.currentContext.get(ctx._id);
   }
@@ -430,75 +508,17 @@ export function useContext(ctx) {
 }
 
 /**
- * Create a component-scoped reactive signal preserved across re-renders.
- * @template T
- * @param {T} initial
- * @returns {{ value: T, peek(): T, subscribe(fn: (value: T, prevValue: T) => void): () => void }}
- */
-export function useSignal(initial) {
-  assertInComponent('useSignal');
-  if (renderState.isSSR) {
-    return signal(initial);
-  }
-  return useMemo(() => signal(initial), []);
-}
-
-/**
- * Create a component-scoped lazy memoized computed signal preserved across re-renders.
- * Invalidates automatically on re-renders so closures capturing props/useState stay fresh.
- * @template T
- * @param {() => T} fn
- * @returns {{ readonly value: T, peek(): T, subscribe(fn: (value: T, prevValue: T) => void): () => void }}
- */
-export function useComputed(fn) {
-  assertInComponent('useComputed');
-  if (renderState.isSSR) {
-    return computed(fn);
-  }
-  const inst = renderState.currentComponent;
-  const idx = inst.hookIndex++;
-  if (idx >= inst.hooks.length) {
-    let currentFn = fn;
-    const comp = computed(() => currentFn());
-    const slot = {
-      kind: 'computed',
-      comp,
-      /** @param {() => T} nextFn */
-      setFn(nextFn) {
-        currentFn = nextFn;
-      },
-    };
-    inst.hooks.push(slot);
-    return comp;
-  }
-  const slot = inst.hooks[idx];
-  slot.setFn(fn);
-  if (typeof slot.comp._invalidate === 'function') {
-    slot.comp._invalidate(inst.scope);
-  }
-  return slot.comp;
-}
-
-/**
  * Generate a stable, hydration-deterministic unique ID (`":r<n>:"`) safe for ARIA/label attributes.
  * Resets cleanly per `renderToString()` and `hydrate()` root pass, and uses a monotonic client
  * sequence for dynamically mounted post-hydration components so IDs never collide.
+ * Call once in a Class Component field initializer (`id = createId()`), constructor, or `onInit()`.
  * @returns {string}
  */
-export function useId() {
-  assertInComponent('useId');
-  if (renderState.isSSR) {
+export function createId() {
+  if (renderState.isSSR || renderState.inDeterministicIdPass) {
     return `:r${renderState.hydrationIdCounter++}:`;
   }
-  const inst = renderState.currentComponent;
-  const idx = inst.hookIndex++;
-  if (idx >= inst.hooks.length) {
-    const id = renderState.inDeterministicIdPass
-      ? `:r${renderState.hydrationIdCounter++}:`
-      : `:r${renderState.clientIdCounter++}:`;
-    inst.hooks.push({ kind: 'id', id });
-  }
-  return inst.hooks[idx].id;
+  return `:r${renderState.clientIdCounter++}:`;
 }
 
 /**
@@ -529,7 +549,7 @@ export function isBrowser() {
  * Rejects prototype-pollution keys (`__proto__`, `constructor`, `prototype`).
  * @template T
  * @param {T} [fallback]
- * @param {{ key?: string, consume?: boolean }} [options]
+ * @param {{ key?: string, consume?: boolean, clone?: boolean }} [options]
  * @returns {T}
  */
 export function getSsrState(fallback, options) {
@@ -567,7 +587,7 @@ export function getSsrState(fallback, options) {
           delete rootState[key];
         } catch {}
       }
-      return value;
+      return options?.clone ? cloneSsrStateValue(value) : value;
     }
     return /** @type {T} */ (fallback);
   }
@@ -577,7 +597,7 @@ export function getSsrState(fallback, options) {
       delete (/** @type {any} */ (globalThis).window)[SSR_STATE_KEY];
     } catch {}
   }
-  return rootState;
+  return options?.clone ? cloneSsrStateValue(rootState) : rootState;
 }
 
 /**
@@ -611,25 +631,24 @@ function cloneSsrStateValue(value) {
 }
 
 /**
- * Component hook creating a reactive signal automatically hydrated from
+ * Create a reactive `signal()` automatically hydrated (with safe cloning) from
  * `window.__NULWELD_SSR_STATE__[key]` on the client or `renderToString(..., { ssrState })` on the server.
  * Falls back to `initial` when the SSR state key is absent.
+ * Ideal for Class Component field initializers (`tasks = ssrSignal('tasks', [])`) or stores.
  * @template T
  * @param {string} key
  * @param {T | (() => T)} initial
  * @returns {{ value: T, peek(): T, subscribe(fn: (value: T, prevValue: T) => void): () => void }}
  */
-export function useSsrState(key, initial) {
-  assertInComponent('useSsrState');
-  const resolveInitial = () => {
-    const hydrated = getSsrState(undefined, { key });
-    if (hydrated !== undefined) return cloneSsrStateValue(hydrated);
-    return typeof initial === 'function' ? /** @type {() => T} */ (initial)() : initial;
-  };
-  if (renderState.isSSR) {
-    return signal(resolveInitial());
-  }
-  return useMemo(() => signal(resolveInitial()), []);
+export function ssrSignal(key, initial) {
+  const hydrated = getSsrState(undefined, { key });
+  const initialVal =
+    hydrated !== undefined
+      ? cloneSsrStateValue(hydrated)
+      : typeof initial === 'function'
+        ? /** @type {() => T} */ (initial)()
+        : initial;
+  return signal(initialVal);
 }
 
 /**
@@ -732,7 +751,7 @@ export function afterViewInit(fn) {
     throw new TypeError('afterViewInit() expects a function.');
   }
   if (renderState.isSSR) return;
-  useEffect(fn, []);
+  registerPostCommitEffect(fn, []);
 }
 
 /**
@@ -747,13 +766,13 @@ export function afterViewChecked(fn) {
     throw new TypeError('afterViewChecked() expects a function.');
   }
   if (renderState.isSSR) return;
-  useEffect(() => {
+  registerPostCommitEffect(() => {
     fn();
   });
 }
 
 /**
- * Post-commit mount lifecycle hook (equivalent to `afterViewInit(fn)` / `useEffect(fn, [])`).
+ * Post-commit mount lifecycle hook (equivalent to `afterViewInit(fn)`).
  * Optionally returns a cleanup function invoked automatically on unmount. No-op during SSR.
  * @param {() => (void | (() => void))} fn
  */
@@ -763,7 +782,7 @@ export function onMount(fn) {
     throw new TypeError('onMount() expects a function.');
   }
   if (renderState.isSSR) return;
-  useEffect(fn, []);
+  registerPostCommitEffect(fn, []);
 }
 
 /**

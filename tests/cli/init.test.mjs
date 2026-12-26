@@ -430,7 +430,8 @@ describe('CLI `init` project scaffolder (`initProject` & `nulweld init`)', () =>
     assert.ok(appModSrc.includes('OnApplicationShutdown'));
 
     const webAppSrc = fs.readFileSync(path.join(targetDir, 'web', 'app.tsx'), 'utf8');
-    assert.ok(webAppSrc.includes('useSsrState'));
+    assert.ok(webAppSrc.includes('@Component()'));
+    assert.ok(webAppSrc.includes('getSsrState'));
     assert.ok(webAppSrc.includes('onInit'));
     assert.ok(webAppSrc.includes('afterViewInit'));
     assert.ok(webAppSrc.includes('onDestroy'));

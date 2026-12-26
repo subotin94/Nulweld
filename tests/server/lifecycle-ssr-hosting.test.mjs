@@ -24,7 +24,7 @@ import {
   inject,
   route,
 } from '../../packages/server/index.js';
-import { createApp, h, useSsrState } from '../../packages/core/index.js';
+import { createApp, h, ssrSignal } from '../../packages/core/index.js';
 import { createFullstackApp } from '../../demo-fullstack/server/app.module.ts';
 
 const tempDirs = [];
@@ -212,23 +212,28 @@ describe('@nulweld/server — Node .tsx SSR Loader, SsrModule.forRootAsync & Web
     fs.writeFileSync(
       tsxPath,
       `import './theme.scss';
-import { onInit, useSsrState } from '@nulweld/web';
+import { Component, ssrSignal } from '@nulweld/web';
 import { RcBadge } from '@nulweld/ui';
 
-export function GreetingCard({ env }: { env: string }) {
-  const items = useSsrState<string[]>('items', ['default']);
-  let badge = env;
-  onInit(() => {
-    badge = env.toUpperCase();
-  });
-  return (
-    <section class="ssr-card">
-      <RcBadge status="primary">{badge}</RcBadge>
-      <ul>
-        {items.value.map((item) => <li key={item}>{item}</li>)}
-      </ul>
-    </section>
-  );
+@Component()
+export class GreetingCard extends Component<{ env: string }> {
+  private readonly items = ssrSignal<string[]>('items', ['default']);
+  private badge = '';
+
+  onInit() {
+    this.badge = this.props.env.toUpperCase();
+  }
+
+  render() {
+    return (
+      <section class="ssr-card">
+        <RcBadge status="primary">{this.badge}</RcBadge>
+        <ul>
+          {this.items.value.map((item) => <li key={item}>{item}</li>)}
+        </ul>
+      </section>
+    );
+  }
 }
 `,
       'utf8',
@@ -385,7 +390,7 @@ export function GreetingCard({ env }: { env: string }) {
               root: distDir,
               render: (ctx) => {
                 const Page = () => {
-                  const g = useSsrState('greeting', '');
+                  const g = ssrSignal('greeting', '');
                   return h('div', { class: 'ssr-body' }, `${g.value} @ ${ctx.pathname}`);
                 };
                 const state = { greeting: data.greeting, path: ctx.pathname };

@@ -1,7 +1,7 @@
-import { createApp, useEffect } from '@nulweld/web';
-import { createRouter, RouterView, useRouter } from '@nulweld/router';
+import { Component, Effect, createApp, inject } from '@nulweld/web';
+import { createRouter, RouterView, ROUTER_TOKEN } from '@nulweld/router';
 import type { RouterMode } from '@nulweld/router';
-import { createI18n, useI18n } from '@nulweld/i18n';
+import { createI18n, I18N_TOKEN } from '@nulweld/i18n';
 import { nulweldUI, RcDialogHost, RcSpinner, RcToastHost } from '@nulweld/ui';
 import { messages } from './i18n/messages.ts';
 import { SHOWCASE_TAB_TOKEN, createShowcaseTabSignal } from './data/ui-state.ts';
@@ -15,7 +15,7 @@ import ComponentsPage from './pages/components.tsx';
 import PlaygroundPage from './pages/playground.tsx';
 
 export function NotFoundPage() {
-  const { t } = useI18n();
+  const { t } = inject(I18N_TOKEN);
   return (
     <div class="nw-container nw-not-found">
       <span class="nw-not-found-code">404</span>
@@ -28,17 +28,21 @@ export function NotFoundPage() {
   );
 }
 
-function ScrollManager() {
-  const router = useRouter();
-  const current = router.current.value;
+@Component()
+class ScrollManager extends Component {
+  private readonly router = inject(ROUTER_TOKEN);
 
-  useEffect(() => {
+  @Effect()
+  scrollToTop() {
+    const current = this.router.current.value;
     if (typeof window !== 'undefined' && typeof window.scrollTo === 'function' && !current.hash) {
       window.scrollTo({ top: 0, left: 0 });
     }
-  }, [current.path]);
+  }
 
-  return null;
+  render() {
+    return null;
+  }
 }
 
 export function AppShell() {

@@ -6,7 +6,7 @@
  * Zero external dependencies; browser-safe.
  */
 
-import { h, useState, useEffect, useRef } from '../../core/index.js';
+import { h, Component, signal } from '../../core/index.js';
 import { cx, unwrap, sanitizeCssLength } from './shared.js';
 
 /**
@@ -57,44 +57,40 @@ function toCssHeight(val) {
  *   [key: string]: any
  * }} [props]
  */
-export function RcVirtualScroll(props = /** @type {any} */ ({})) {
-  const {
-    items = [],
-    itemHeight = 36,
-    height = 320,
-    overscan = 5,
-    itemKey,
-    renderItem,
-    emptyText,
-    role = 'list',
-    ariaLabel,
-    onRangeChange,
-    onScroll,
-    class: cls,
-    className,
-    ...rest
-  } = props;
+export class RcVirtualScroll extends Component {
+  /** @type {{ current: any }} */
+  scrollRef = { current: null };
+  lastRange = { startIndex: -1, endIndex: -1, total: -1 };
+  scrollTop = signal(0);
+  measuredHeight = signal(0);
+  _lastMaxScrollTop = 0;
+  _lastComputedRange = { startIndex: 0, endIndex: 0, total: 0 };
 
-  const scrollRef = useRef(/** @type {any} */ (null));
-  const lastRangeRef = useRef({ startIndex: -1, endIndex: -1, total: -1 });
+  _syncPostCommit() {
+    const curScroll = this.scrollTop.peek();
+    if (curScroll > this._lastMaxScrollTop) {
+      this.scrollTop.value = this._lastMaxScrollTop;
+      if (this.scrollRef.current) {
+        this.scrollRef.current.scrollTop = this._lastMaxScrollTop;
+      }
+    }
+    const { startIndex, endIndex, total } = this._lastComputedRange;
+    const prev = this.lastRange;
+    if (prev.startIndex !== startIndex || prev.endIndex !== endIndex || prev.total !== total) {
+      this.lastRange = { startIndex, endIndex, total };
+      const onRangeChange = (this.props || {}).onRangeChange;
+      if (typeof onRangeChange === 'function') {
+        onRangeChange({ startIndex, endIndex, total });
+      }
+    }
+  }
 
-  const resolvedItems = Array.isArray(unwrap(items)) ? unwrap(items) : [];
-  const total = resolvedItems.length;
-  const rowH = Math.max(1, Number(itemHeight) || 36);
-  const safeOverscan = Math.max(0, Math.trunc(Number(overscan) || 0));
-  const fallbackHeight = parseNumericHeight(height);
-  const heightCss = toCssHeight(height);
-
-  const [scrollTop, setScrollTop] = useState(0);
-  const [measuredHeight, setMeasuredHeight] = useState(0);
-
-  // Measure actual container height when mounted & observe resizes
-  useEffect(() => {
-    const el = scrollRef.current;
+  afterViewInit() {
+    const el = this.scrollRef.current;
     if (!el || typeof window === 'undefined') return;
     const syncHeight = () => {
       const ch = Number(el.clientHeight) || 0;
-      if (ch > 0) setMeasuredHeight(ch);
+      if (ch > 0) this.measuredHeight.value = ch;
     };
     syncHeight();
 
@@ -113,100 +109,115 @@ export function RcVirtualScroll(props = /** @type {any} */ ({})) {
         }
       };
     }
-  }, []);
-
-  const viewportH = measuredHeight > 0 ? measuredHeight : fallbackHeight;
-  const totalHeight = total * rowH;
-  const maxScrollTop = Math.max(0, totalHeight - viewportH);
-  const effectiveScrollTop = Math.min(Math.max(0, scrollTop), maxScrollTop);
-  const visibleCount = Math.max(1, Math.ceil(viewportH / rowH));
-  const rawStart = Math.floor(effectiveScrollTop / rowH);
-  const startIndex = total === 0 ? 0 : Math.max(0, Math.min(total - 1, rawStart - safeOverscan));
-  const endIndex = total === 0 ? 0 : Math.min(total, rawStart + visibleCount + safeOverscan);
-  const startOffset = startIndex * rowH;
-
-  // Keep scrollTop state & DOM scroll position in sync when list shrinks below previous scroll offset
-  useEffect(() => {
-    if (scrollTop > maxScrollTop) {
-      setScrollTop(maxScrollTop);
-      if (scrollRef.current) {
-        scrollRef.current.scrollTop = maxScrollTop;
-      }
-    }
-  }, [scrollTop, maxScrollTop]);
-
-  // Notify range change only when range tuple changes
-  useEffect(() => {
-    const prev = lastRangeRef.current;
-    if (prev.startIndex !== startIndex || prev.endIndex !== endIndex || prev.total !== total) {
-      lastRangeRef.current = { startIndex, endIndex, total };
-      if (typeof onRangeChange === 'function') {
-        onRangeChange({ startIndex, endIndex, total });
-      }
-    }
-  }, [startIndex, endIndex, total]);
-
-  /** @param {any} e */
-  function handleScroll(e) {
-    const el = e?.currentTarget || e?.target || scrollRef.current;
-    const nextTop = Math.max(0, Number(el?.scrollTop) || 0);
-    setScrollTop(nextTop);
-    if (typeof onScroll === 'function') onScroll(e);
   }
 
-  /** @type {any[]} */
-  const renderedWindow = [];
-  if (typeof renderItem === 'function') {
-    for (let i = startIndex; i < endIndex; i++) {
-      const item = resolvedItems[i];
-      const key = typeof itemKey === 'function' ? itemKey(item, i) : i;
-      renderedWindow.push(
-        h(
-          'div',
-          {
-            key: String(key),
-            role: role === 'list' ? 'listitem' : undefined,
-            style: { height: `${rowH}px`, boxSizing: 'border-box' },
-          },
-          renderItem(item, i),
-        ),
-      );
-    }
+  afterViewChecked() {
+    this._syncPostCommit();
   }
 
-  return h(
-    'rc-virtual-scroll-viewport',
-    {
-      ...rest,
-      class: cx('rc-virtual-scroll-viewport', cls, className),
-    },
-    h(
-      'div',
-      {
-        ref: scrollRef,
-        class: 'rc-virtual-scroll-inner',
-        style: { height: heightCss },
-        role,
-        'aria-label': ariaLabel,
-        onScroll: handleScroll,
-      },
-      total === 0 && emptyText !== undefined && emptyText !== null
-        ? h('div', { class: 'rc-select-no-options' }, emptyText)
-        : h(
+  render() {
+    const {
+      items = [],
+      itemHeight = 36,
+      height = 320,
+      overscan = 5,
+      itemKey,
+      renderItem,
+      emptyText,
+      role = 'list',
+      ariaLabel,
+      onRangeChange,
+      onScroll,
+      class: cls,
+      className,
+      ...rest
+    } = this.props || /** @type {any} */ ({});
+
+    const resolvedItems = Array.isArray(unwrap(items)) ? unwrap(items) : [];
+    const total = resolvedItems.length;
+    const rowH = Math.max(1, Number(itemHeight) || 36);
+    const safeOverscan = Math.max(0, Math.trunc(Number(overscan) || 0));
+    const fallbackHeight = parseNumericHeight(height);
+    const heightCss = toCssHeight(height);
+
+    const scrollTop = this.scrollTop.value;
+    const measuredHeight = this.measuredHeight.value;
+
+    const viewportH = measuredHeight > 0 ? measuredHeight : fallbackHeight;
+    const totalHeight = total * rowH;
+    const maxScrollTop = Math.max(0, totalHeight - viewportH);
+    const effectiveScrollTop = Math.min(Math.max(0, scrollTop), maxScrollTop);
+    const visibleCount = Math.max(1, Math.ceil(viewportH / rowH));
+    const rawStart = Math.floor(effectiveScrollTop / rowH);
+    const startIndex = total === 0 ? 0 : Math.max(0, Math.min(total - 1, rawStart - safeOverscan));
+    const endIndex = total === 0 ? 0 : Math.min(total, rawStart + visibleCount + safeOverscan);
+    const startOffset = startIndex * rowH;
+
+    this._lastMaxScrollTop = maxScrollTop;
+    this._lastComputedRange = { startIndex, endIndex, total };
+
+    /** @param {any} e */
+    const handleScroll = (e) => {
+      const el = e?.currentTarget || e?.target || this.scrollRef.current;
+      const nextTop = Math.max(0, Number(el?.scrollTop) || 0);
+      this.scrollTop.value = nextTop;
+      if (typeof onScroll === 'function') onScroll(e);
+    };
+
+    /** @type {any[]} */
+    const renderedWindow = [];
+    if (typeof renderItem === 'function') {
+      for (let i = startIndex; i < endIndex; i++) {
+        const item = resolvedItems[i];
+        const key = typeof itemKey === 'function' ? itemKey(item, i) : i;
+        renderedWindow.push(
+          h(
             'div',
             {
-              class: 'rc-virtual-scroll-spacer',
-              style: { height: `${totalHeight}px` },
+              key: String(key),
+              role: role === 'list' ? 'listitem' : undefined,
+              style: { height: `${rowH}px`, boxSizing: 'border-box' },
             },
-            h(
+            renderItem(item, i),
+          ),
+        );
+      }
+    }
+
+    return h(
+      'rc-virtual-scroll-viewport',
+      {
+        ...rest,
+        class: cx('rc-virtual-scroll-viewport', cls, className),
+      },
+      h(
+        'div',
+        {
+          ref: this.scrollRef,
+          class: 'rc-virtual-scroll-inner',
+          style: { height: heightCss },
+          role,
+          'aria-label': ariaLabel,
+          onScroll: handleScroll,
+        },
+        total === 0 && emptyText !== undefined && emptyText !== null
+          ? h('div', { class: 'rc-select-no-options' }, emptyText)
+          : h(
               'div',
               {
-                class: 'rc-virtual-scroll-content',
-                style: { transform: `translateY(${startOffset}px)` },
+                class: 'rc-virtual-scroll-spacer',
+                style: { height: `${totalHeight}px` },
               },
-              ...renderedWindow,
+              h(
+                'div',
+                {
+                  class: 'rc-virtual-scroll-content',
+                  style: { transform: `translateY(${startOffset}px)` },
+                },
+                ...renderedWindow,
+              ),
             ),
-          ),
-    ),
-  );
+      ),
+    );
+  }
 }

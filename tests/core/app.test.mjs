@@ -5,8 +5,8 @@ import {
   signal,
   createToken,
   createApp,
-  useInject,
-  useEffect,
+  inject,
+  afterViewInit,
   renderToString,
 } from '../../packages/core/index.js';
 import { MockDocument, parseSsrHtmlInto } from './_mock-dom.mjs';
@@ -24,8 +24,8 @@ describe('app — microkernel DI, plugin lifecycle, and idempotent style adoptio
     doc.body.appendChild(rootEl);
 
     function Child() {
-      const svc = useInject(t1);
-      const fallback = useInject(MISSING, 'default-val');
+      const svc = inject(t1);
+      const fallback = inject(MISSING, { defaultValue: 'default-val' });
       return html`<div>${svc.label}:${fallback}</div>`;
     }
 
@@ -71,11 +71,11 @@ describe('app — microkernel DI, plugin lifecycle, and idempotent style adoptio
     };
 
     function Root() {
-      const b = useInject(TOKEN_B);
-      useEffect(() => {
+      const b = inject(TOKEN_B);
+      afterViewInit(() => {
         events.push('component:mount');
         return () => events.push('component:unmount');
-      }, []);
+      });
       return html`<span>${b}</span>`;
     }
 
@@ -176,7 +176,7 @@ describe('app — microkernel DI, plugin lifecycle, and idempotent style adoptio
       const count = signal(7);
 
       function Root() {
-        const s = useInject(STORE);
+        const s = inject(STORE);
         return html`<button onClick=${() => { s.value += 1; }}>Val: ${s.value}</button>`;
       }
 

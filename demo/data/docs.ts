@@ -129,9 +129,9 @@ createApp(App)
   {
     slug: 'core-signals',
     category: 'Frontend',
-    title: 'Core Signals, Hooks & Primitives',
+    title: 'Core Signals, Components & Primitives',
     summary:
-      'Fine-grained reactivity with signal(), computed(), effect(), batch(), hooks including useId/useCallback/onMount/onCleanup, declarative control-flow primitives, Class Components, and SSR hydration.',
+      'Fine-grained reactivity with signal(), computed(), effect(), batch(), Class Components (@Component, @Signal, @Computed, @Effect), unified inject(), declarative control-flow primitives, lifecycle hooks, and SSR hydration.',
     icon: 'cube',
     badge: '@nulweld/web',
     playgroundTab: 'signals',
@@ -141,7 +141,7 @@ createApp(App)
         heading: 'Fine-Grained Signals & Batching',
         paragraphs: [
           'Signals track reads dynamically inside computed() derivations, effect() reactions, and component render passes. Diamond dependencies evaluate glitch-free, and batch() coalesces multiple writes into a single flush.',
-          'Use useSignal() and useComputed() inside functional components, or decorate class properties with @Signal and @Computed inside @Component classes.',
+          'Create standalone reactive stores with signal() and computed(), or decorate class properties with @Signal and @Computed inside @Component classes — with zero React-style use* hooks or hook-order rules.',
         ],
         code: {
           title: 'counter.tsx',
@@ -205,9 +205,9 @@ export class CapacityCard extends Component<{ max?: number }> {
       },
       {
         id: 'declarative-primitives',
-        heading: 'Control Flow, Portals, ErrorBoundary & Hooks',
+        heading: 'Control Flow, Portals, ErrorBoundary, DI & Lifecycle',
         paragraphs: [
-          '@nulweld/web provides ergonomic declarative primitives and lifecycle hooks that work seamlessly across client rendering, SSR (renderToString), and hydration:',
+          '@nulweld/web provides ergonomic declarative primitives, unified inject() DI (shared with @nulweld/server), and lifecycle hooks that work seamlessly across client rendering, SSR (renderToString), and hydration:',
         ],
         apiTable: [
           {
@@ -231,22 +231,27 @@ export class CapacityCard extends Component<{ max?: number }> {
             notes: 'Catches sync throws during mount, update, signal rerender, and SSR with resetKeys support.',
           },
           {
-            api: 'useId()',
+            api: 'inject(token, options?)',
+            signature: '<T>(token, { optional?, defaultValue? }) => T',
+            notes: 'Unified Angular-style DI resolver for tokens, @Injectable services, and Context objects — identical API in @nulweld/web and @nulweld/server.',
+          },
+          {
+            api: 'createId()',
             signature: '() => string',
-            notes: 'Returns hydration-deterministic ":r<n>:" IDs for accessible label/control wiring.',
+            notes: 'Returns hydration-deterministic ":r<n>:" IDs for accessible label/control wiring in Class Component fields.',
           },
           {
             api: 'onInit / onChanges / afterViewInit / afterViewChecked / onDestroy',
-            signature: 'Angular-inspired component & app lifecycle hooks',
-            notes: 'Works in both functional and Class Components (plus app.onInit/afterViewInit/onDestroy); onInit & onChanges run in SSR and client while view/destroy hooks run post-commit on client.',
+            signature: 'Angular-inspired component & app lifecycle methods/hooks',
+            notes: 'Works as Class Component methods and standalone lifecycle hooks (plus app.onInit/afterViewInit/onDestroy); onInit & onChanges run in SSR and client while view/destroy hooks run post-commit on client.',
           },
           {
-            api: 'useCallback / onMount / onCleanup',
-            signature: 'Memoization & mount/unmount aliases',
-            notes: 'Stable callback memoization plus ergonomic aliases for afterViewInit/onDestroy (SSR no-ops).',
+            api: 'onMount / onCleanup',
+            signature: 'Mount & unmount lifecycle aliases',
+            notes: 'Ergonomic aliases for afterViewInit/onDestroy (SSR no-ops).',
           },
           {
-            api: 'getSsrState / useSsrState / isServer / isBrowser',
+            api: 'getSsrState / ssrSignal / isServer / isBrowser',
             signature: 'SSR state transfer & runtime guards',
             notes: 'Hydrates signals cleanly from window.__NULWELD_SSR_STATE__ on the client or renderToString(..., { ssrState }) on the server.',
           },
@@ -254,32 +259,37 @@ export class CapacityCard extends Component<{ max?: number }> {
         code: {
           title: 'primitives.tsx',
           language: 'tsx',
-          source: `import { ErrorBoundary, Show, For, Portal, useId, useSignal, onCleanup } from '@nulweld/web';
+          source: `import { Component, Signal, ErrorBoundary, Show, For, Portal, createId } from '@nulweld/web';
 import { RcAlert, RcButton } from '@nulweld/ui';
 
-function SafeWidget({ items }: { items: readonly { id: string; label: string }[] }) {
-  const inputId = useId();
-  const visible = useSignal(true);
+@Component()
+class SafeWidget extends Component<{ items: readonly { id: string; label: string }[] }> {
+  private readonly inputId = createId();
+  @Signal() visible: boolean = true;
 
-  onCleanup(() => console.debug('SafeWidget unmounted'));
+  onDestroy() {
+    console.debug('SafeWidget unmounted');
+  }
 
-  return (
-    <ErrorBoundary
-      fallback={(err, reset) => (
-        <RcAlert status="danger" title="Recovered from render error">
-          <span>{String(err)}</span>
-          <RcButton size="sm" onClick={reset}>Retry</RcButton>
-        </RcAlert>
-      )}
-    >
-      <label for={inputId}>Items</label>
-      <Show when={visible} fallback={<p>Hidden</p>}>
-        <For each={items} keyFn={(item) => item.id} fallback={<p>Empty</p>}>
-          {(item) => <div>{item.label}</div>}
-        </For>
-      </Show>
-    </ErrorBoundary>
-  );
+  render() {
+    return (
+      <ErrorBoundary
+        fallback={(err, reset) => (
+          <RcAlert status="danger" title="Recovered from render error">
+            <span>{String(err)}</span>
+            <RcButton size="sm" onClick={reset}>Retry</RcButton>
+          </RcAlert>
+        )}
+      >
+        <label for={this.inputId}>Items</label>
+        <Show when={this.visible} fallback={<p>Hidden</p>}>
+          <For each={this.props.items} keyFn={(item) => item.id} fallback={<p>Empty</p>}>
+            {(item) => <div>{item.label}</div>}
+          </For>
+        </Show>
+      </ErrorBoundary>
+    );
+  }
 }`,
         },
         demoId: 'core-primitives',
@@ -288,33 +298,33 @@ function SafeWidget({ items }: { items: readonly { id: string; label: string }[]
         id: 'ssr-hydration',
         heading: 'SSR, Hydration & Single-Port Backend Hosting',
         paragraphs: [
-          'Call app.renderToString({ ssrState }) on Node 24 to emit XSS-escaped HTML with deterministic useId() sequences and hydrated useSsrState() signals, then attach interactivity on the client via app.mount("#app", { hydrate: true }).',
+          'Call app.renderToString({ ssrState }) on Node 24 to emit XSS-escaped HTML with deterministic createId() sequences and hydrated ssrSignal() / getSsrState() state, then attach interactivity on the client via app.mount("#app", { hydrate: true }).',
           'Mount WebAppModule.forRoot({ mode: "spa", root }) or WebAppModule.forRootAsync({ inject: [...], useFactory: (...) => ({ mode: "ssr", root, render }) }) in @nulweld/server to serve hashed assets and SPA/SSR pages on a single port alongside your API routes.',
         ],
         code: {
           title: 'lifecycle-and-ssr.tsx',
           language: 'tsx',
           source: `import {
-  onInit,
-  onChanges,
-  afterViewInit,
-  onDestroy,
-  useSsrState,
+  Component,
+  ssrSignal,
   createApp,
   getSsrState,
 } from '@nulweld/web';
 
-export function OrdersView({ tenant }: { tenant: string }) {
-  const orders = useSsrState<string[]>('orders', []);
+@Component()
+export class OrdersView extends Component<{ tenant: string }> {
+  private readonly orders = ssrSignal<string[]>('orders', []);
 
-  onChanges((changes) => {
+  onChanges(changes: Record<string, { currentValue: unknown }>) {
     if (changes.tenant) console.debug('Tenant changed:', changes.tenant.currentValue);
-  });
-  onInit(() => { /* runs once on both SSR and client */ });
-  afterViewInit(() => { /* DOM and refs are mounted/hydrated */ });
-  onDestroy(() => { /* cleanup timers or subscriptions */ });
+  }
+  onInit() { /* runs once on both SSR and client */ }
+  afterViewInit() { /* DOM and refs are mounted/hydrated */ }
+  onDestroy() { /* cleanup timers or subscriptions */ }
 
-  return <section data-tenant={tenant}>{orders.value.length} orders</section>;
+  render() {
+    return <section data-tenant={this.props.tenant}>{this.orders.value.length} orders</section>;
+  }
 }
 
 if (typeof document !== 'undefined') {
@@ -371,10 +381,11 @@ export const router = createRouter({
         code: {
           title: 'i18n-example.tsx',
           language: 'tsx',
-          source: `import { useI18n } from '@nulweld/i18n';
+          source: `import { inject } from '@nulweld/web';
+import { I18N_TOKEN } from '@nulweld/i18n';
 
 function PriceSummary({ amount }: { amount: number }) {
-  const { locale, setLocale, t, formatCurrency, formatDate } = useI18n();
+  const { t, formatCurrency, formatDate } = inject(I18N_TOKEN);
   return (
     <div>
       <p>{t('CHECKOUT.TOTAL')}: {formatCurrency(amount, 'EUR')}</p>

@@ -1401,8 +1401,8 @@ describe('DevTools — Security & Client Hardening Regressions', () => {
 
     // Verify navbar Refresh button invokes loadManifest via wrapper (never passing raw MouseEvent as overrideToken)
     const appSrc = fs.readFileSync(path.join(DEVTOOLS_PKG_DIR, 'client/app.js'), 'utf8');
-    assert.equal(/onClick:\s*loadManifest\b/.test(appSrc), false, 'Refresh button must not pass MouseEvent directly to loadManifest');
-    assert.ok(appSrc.includes('onClick: () => loadManifest()'));
+    assert.equal(/onClick:\s*(?:this\.)?loadManifest\b/.test(appSrc), false, 'Refresh button must not pass MouseEvent directly to loadManifest');
+    assert.ok(appSrc.includes('onClick: () => this.loadManifest()'));
 
     const merged = mergeHeadersCaseInsensitive(
       { authorization: 'Bearer old', 'x-tenant-id': 't1' },

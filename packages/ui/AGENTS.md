@@ -17,11 +17,13 @@ app.use(nulweldUI({
 
 `nulweldUI()` adopts `nulweld-styles.css`, toggles `.rc-theme-<theme>` on `document.documentElement`, and provides `THEME_TOKEN`, `DIALOG_TOKEN`, and `TOAST_TOKEN`.
 
-## Hooks & Tokens (`services.js`)
+## Services & DI Tokens (`services.js`)
 
-- `useTheme()` (`THEME_TOKEN`): `{ theme (Signal<string>), setTheme(name), toggleTheme() }`
-- `useDialog()` (`DIALOG_TOKEN`): `open({ title, content, footer?, size?, onClose? }) => { id, close }`, `confirm({ title?, message?, confirmText?, cancelText?, status?, size? }) => Promise<boolean>`, `closeAll()`, `dialogs`
-- `useToast()` (`TOAST_TOKEN`): `show({ message, title?, status?, durationMs? }) => id`, `dismiss(id)`, `clear()`, `toasts`
+Inject UI services via `inject(TOKEN)` from `@nulweld/web` (or `@Inject(TOKEN)` on Class Components):
+
+- `THEME_TOKEN`: `{ theme (Signal<string>), setTheme(name), toggleTheme() }`
+- `DIALOG_TOKEN`: `open({ title, content, footer?, size?, onClose? }) => { id, close }`, `confirm({ title?, message?, confirmText?, cancelText?, status?, size? }) => Promise<boolean>`, `closeAll()`, `dialogs`
+- `TOAST_TOKEN`: `show({ message, title?, status?, durationMs? }) => id`, `dismiss(id)`, `clear()`, `toasts`
 
 ## Modular Layout (`components/*.js`)
 

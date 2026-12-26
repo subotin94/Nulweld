@@ -27,4 +27,3 @@ export interface I18nPlugin extends ResolvePlugin {
 export declare const I18N_TOKEN: InjectionToken<I18nPlugin>;
 
 export declare function createI18n(options?: I18nOptions): I18nPlugin;
-export declare function useI18n(): I18nPlugin;

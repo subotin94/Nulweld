@@ -7,7 +7,6 @@
 import {
   h,
   AppContext,
-  useContext,
   render,
   hydrate,
   renderToString,
@@ -16,6 +15,7 @@ import {
   isRenderingSSR,
   APP_BRAND,
 } from './vdom.js';
+import { runInInjectionContext } from './hooks.js';
 import { effect, untrack } from './signals.js';
 import {
   isInjectable,
@@ -43,28 +43,6 @@ function formatToken(token) {
  */
 export function createToken(description) {
   return Symbol(description);
-}
-
-/**
- * Read a service previously registered via `app.provide(token, value)` (or an `@Injectable()`
- * service class) inside any component.
- * @template T
- * @param {symbol | (new (...args: any[]) => T)} token
- * @param {T} [defaultValue]
- * @returns {T}
- */
-export function useInject(token, defaultValue) {
-  const app = useContext(AppContext);
-  if (app) {
-    if (arguments.length >= 2) {
-      return app.inject(token, defaultValue);
-    }
-    return app.inject(token);
-  }
-  if (arguments.length >= 2) {
-    return /** @type {T} */ (defaultValue);
-  }
-  throw new Error(`useInject(${formatToken(token)}) called outside of a Nulweld app.`);
 }
 
 /**
@@ -274,6 +252,15 @@ export function createApp(RootComponent) {
           const injectMeta = getInjectMetadata(ServiceClass);
           const paramTypes = getParamTypesMetadata(ServiceClass);
           const paramKeys = Object.keys(injectMeta.params);
+          const serviceResolver = (depToken, opts) => {
+            const hasDef = Boolean(
+              opts && typeof opts === 'object' && Object.prototype.hasOwnProperty.call(opts, 'defaultValue'),
+            );
+            const isOpt = Boolean(opts?.optional || hasDef);
+            return isOpt
+              ? app.inject(depToken, hasDef ? opts.defaultValue : undefined)
+              : app.inject(depToken);
+          };
           let instance;
           if (paramKeys.length > 0 || paramTypes.some(Boolean)) {
             const maxIdx = Math.max(paramTypes.length - 1, ...paramKeys.map((k) => Number(k)));
@@ -285,9 +272,9 @@ export function createApp(RootComponent) {
                 args[i] = explicit?.optional ? app.inject(depTok, undefined) : app.inject(depTok);
               }
             }
-            instance = new ServiceClass(...args);
+            instance = runInInjectionContext(serviceResolver, () => new ServiceClass(...args));
           } else {
-            instance = new ServiceClass();
+            instance = runInInjectionContext(serviceResolver, () => new ServiceClass());
           }
 
           initInstanceSignals(instance);

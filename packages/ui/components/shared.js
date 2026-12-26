@@ -4,7 +4,7 @@
  * Zero external dependencies; browser-safe (no `node:*` imports).
  */
 
-import { h, Fragment, createContext, useId } from '../../core/index.js';
+import { h, Fragment, createContext, createId } from '../../core/index.js';
 
 /**
  * Joins truthy class names cleanly.
@@ -63,7 +63,7 @@ let uiInstanceUid = 0;
 
 /**
  * Generates an instance-unique DOM id prefix for ARIA relationships.
- * Prefer `useUiId(prefix)` inside components for SSR/hydration determinism.
+ * Prefer `createUiId(prefix)` inside Class Component field initializers/constructors for SSR/hydration determinism.
  * @param {string} prefix
  * @returns {string}
  */
@@ -72,12 +72,12 @@ export function nextInstanceId(prefix) {
 }
 
 /**
- * Generates a hydration-deterministic DOM id prefix backed by `@nulweld/web` `useId()`.
+ * Generates a hydration-deterministic DOM id prefix backed by `@nulweld/web` `createId()`.
  * @param {string} prefix
  * @returns {string}
  */
-export function useUiId(prefix) {
-  const clean = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+export function createUiId(prefix) {
+  const clean = createId().replace(/[^a-zA-Z0-9_-]/g, '');
   return `${prefix}-${clean}`;
 }
 

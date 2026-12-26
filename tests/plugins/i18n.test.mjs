@@ -1,8 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { effect, h, createApp, renderToString } from '../../packages/core/index.js';
-import { createI18n, useI18n, I18N_TOKEN } from '../../packages/i18n/index.js';
+import { effect, h, createApp, inject, renderToString } from '../../packages/core/index.js';
+import { createI18n, I18N_TOKEN } from '../../packages/i18n/index.js';
 
 describe('@nulweld/i18n — translation, interpolation, fallback & reactivity', () => {
   it('resolves nested dot-notation keys, flat keys, and fallback locales', () => {
@@ -129,14 +129,14 @@ describe('@nulweld/i18n — translation, interpolation, fallback & reactivity', 
     assert.equal(formatted[1], new Intl.NumberFormat('de-DE').format(1234.5));
   });
 
-  it('installs as Nulweld plugin and works with useI18n()', () => {
+  it('installs as Nulweld plugin and works with inject(I18N_TOKEN)', () => {
     const i18n = createI18n({
       locale: 'en',
       messages: { en: { TITLE: 'Dashboard' }, hr: { TITLE: 'Nadzorna ploča' } },
     });
 
     const Header = () => {
-      const { t } = useI18n();
+      const { t } = inject(I18N_TOKEN);
       return h('h1', null, t('TITLE'));
     };
 
@@ -148,12 +148,12 @@ describe('@nulweld/i18n — translation, interpolation, fallback & reactivity', 
     assert.ok(renderToString(app).includes('Nadzorna ploča'));
   });
 
-  it('throws a descriptive error if useI18n() is called without installing the plugin', () => {
+  it('throws a descriptive error if inject(I18N_TOKEN) is called without installing the plugin', () => {
     const Bad = () => {
-      useI18n();
+      inject(I18N_TOKEN);
       return h('div', null, 'nope');
     };
-    assert.throws(() => renderToString(createApp(Bad)), /requires createI18n\(\)/);
+    assert.throws(() => renderToString(createApp(Bad)), /No provider found/);
   });
 
   it('blocks own __proto__, constructor, and prototype keys in lookupPath', () => {

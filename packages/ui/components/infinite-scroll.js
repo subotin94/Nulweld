@@ -6,7 +6,7 @@
  * Zero external dependencies; browser-safe.
  */
 
-import { h, useEffect, useRef } from '../../core/index.js';
+import { h, Component, computed, effect } from '../../core/index.js';
 import { cx, unwrap, toChildren, sanitizeCssLength } from './shared.js';
 import { RcSpinner } from './spinner.js';
 
@@ -43,65 +43,45 @@ function toCssLength(val) {
  *   [key: string]: any
  * }} [props]
  */
-export function RcInfiniteScroll(props = {}) {
-  const {
-    hasMore = false,
-    loading = false,
-    disabled = false,
-    onLoadMore,
-    threshold = 120,
-    scrollable = false,
-    height,
-    maxHeight,
-    loadingText = 'Loading more...',
-    endText = 'No more items',
-    showEnd = true,
-    loader,
-    endContent,
-    children,
-    style,
-    class: cls,
-    className,
-    ...rest
-  } = props;
-
-  const hostRef = useRef(/** @type {any} */ (null));
-  const sentinelRef = useRef(/** @type {any} */ (null));
-  const pendingRef = useRef(false);
-  const recheckRef = useRef(/** @type {(() => void) | null} */ (null));
-
-  const hasMoreVal = Boolean(unwrap(hasMore));
-  const isLoading = Boolean(unwrap(loading));
-  const isDisabled = Boolean(unwrap(disabled));
-  const safeThreshold = Math.max(0, Number(threshold) || 0);
-
-  const stateRef = useRef({
-    hasMore: hasMoreVal,
-    loading: isLoading,
-    disabled: isDisabled,
-    onLoadMore,
-    threshold: safeThreshold,
-    scrollable: Boolean(scrollable),
+export class RcInfiniteScroll extends Component {
+  /** @type {{ current: any }} */
+  hostRef = { current: null };
+  /** @type {{ current: any }} */
+  sentinelRef = { current: null };
+  pending = false;
+  /** @type {(() => void) | null} */
+  recheck = null;
+  observerConfigKey = computed(() => {
+    const props = this.props || {};
+    const hasMoreVal = Boolean(unwrap(props.hasMore ?? false));
+    const isDisabled = Boolean(unwrap(props.disabled ?? false));
+    const scrollable = Boolean(props.scrollable ?? false);
+    const safeThreshold = Math.max(0, Number(props.threshold ?? 120) || 0);
+    return hasMoreVal && !isDisabled ? `${scrollable ? 1 : 0}:${safeThreshold}` : '';
   });
-  stateRef.current = {
-    hasMore: hasMoreVal,
-    loading: isLoading,
-    disabled: isDisabled,
-    onLoadMore,
-    threshold: safeThreshold,
-    scrollable: Boolean(scrollable),
-  };
 
-  function triggerLoadMore() {
-    const cur = stateRef.current;
-    if (!cur.hasMore || cur.loading || cur.disabled || pendingRef.current) return;
+  _readState() {
+    const props = this.props || {};
+    return {
+      hasMore: Boolean(unwrap(props.hasMore ?? false)),
+      loading: Boolean(unwrap(props.loading ?? false)),
+      disabled: Boolean(unwrap(props.disabled ?? false)),
+      onLoadMore: props.onLoadMore,
+      threshold: Math.max(0, Number(props.threshold ?? 120) || 0),
+      scrollable: Boolean(props.scrollable ?? false),
+    };
+  }
+
+  triggerLoadMore() {
+    const cur = this._readState();
+    if (!cur.hasMore || cur.loading || cur.disabled || this.pending) return;
     if (typeof cur.onLoadMore !== 'function') return;
 
-    pendingRef.current = true;
+    this.pending = true;
     const clearPending = () => {
-      pendingRef.current = false;
-      if (typeof recheckRef.current === 'function') {
-        recheckRef.current();
+      this.pending = false;
+      if (typeof this.recheck === 'function') {
+        this.recheck();
       }
     };
     try {
@@ -112,131 +92,163 @@ export function RcInfiniteScroll(props = {}) {
         Promise.resolve().then(clearPending);
       }
     } catch (err) {
-      pendingRef.current = false;
+      this.pending = false;
       throw err;
     }
   }
 
-  useEffect(() => {
-    if (typeof window === 'undefined' || !hasMoreVal || isDisabled) return;
-    const sentinel = sentinelRef.current;
-    const host = hostRef.current;
-    if (!sentinel) return;
+  afterViewInit() {
+    return effect(() => {
+      const configKey = this.observerConfigKey.value;
+      if (typeof window === 'undefined' || !configKey) return;
+      const [scrollFlag, thresholdStr] = configKey.split(':');
+      const scrollable = scrollFlag === '1';
+      const safeThreshold = Number(thresholdStr) || 0;
+      const sentinel = this.sentinelRef.current;
+      const host = this.hostRef.current;
+      if (!sentinel) return;
 
-    if (typeof globalThis.IntersectionObserver === 'function') {
-      let disposed = false;
-      let isSentinelIntersecting = false;
-      const observer = new globalThis.IntersectionObserver(
-        (entries) => {
-          if (entries && entries.length > 0) {
-            isSentinelIntersecting = entries.some((entry) => entry && entry.isIntersecting);
-            if (isSentinelIntersecting) {
-              triggerLoadMore();
+      if (typeof globalThis.IntersectionObserver === 'function') {
+        let disposed = false;
+        let isSentinelIntersecting = false;
+        const observer = new globalThis.IntersectionObserver(
+          (entries) => {
+            if (entries && entries.length > 0) {
+              isSentinelIntersecting = entries.some((entry) => entry && entry.isIntersecting);
+              if (isSentinelIntersecting) {
+                this.triggerLoadMore();
+              }
             }
+          },
+          {
+            root: scrollable ? host : null,
+            rootMargin: `0px 0px ${safeThreshold}px 0px`,
+          },
+        );
+        observer.observe(sentinel);
+        this.recheck = () => {
+          if (disposed || !isSentinelIntersecting) return;
+          const cur = this._readState();
+          if (!cur.hasMore || cur.loading || cur.disabled || this.pending) return;
+          if (typeof observer.unobserve === 'function' && typeof observer.observe === 'function') {
+            observer.unobserve(sentinel);
+            observer.observe(sentinel);
           }
-        },
-        {
-          root: scrollable ? host : null,
-          rootMargin: `0px 0px ${safeThreshold}px 0px`,
-        },
-      );
-      observer.observe(sentinel);
-      recheckRef.current = () => {
-        if (disposed || !isSentinelIntersecting) return;
-        const cur = stateRef.current;
-        if (!cur.hasMore || cur.loading || cur.disabled || pendingRef.current) return;
-        if (typeof observer.unobserve === 'function' && typeof observer.observe === 'function') {
-          observer.unobserve(sentinel);
-          observer.observe(sentinel);
-        }
-      };
-      return () => {
-        disposed = true;
-        recheckRef.current = null;
-        if (typeof observer.disconnect === 'function') observer.disconnect();
-      };
-    }
-
-    // Fallback when IntersectionObserver is unavailable
-    const checkScroll = () => {
-      const cur = stateRef.current;
-      if (cur.scrollable && host) {
-        const scrollH = Number(host.scrollHeight) || 0;
-        const scrollT = Number(host.scrollTop) || 0;
-        const clientH = Number(host.clientHeight) || 0;
-        if (scrollH > 0 && scrollH - scrollT - clientH <= cur.threshold) {
-          triggerLoadMore();
-        }
-      } else if (typeof sentinel.getBoundingClientRect === 'function') {
-        const rect = sentinel.getBoundingClientRect();
-        const vh = (typeof window !== 'undefined' && window.innerHeight) || 800;
-        if (rect && rect.top <= vh + cur.threshold) {
-          triggerLoadMore();
-        }
+        };
+        return () => {
+          disposed = true;
+          this.recheck = null;
+          if (typeof observer.disconnect === 'function') observer.disconnect();
+        };
       }
-    };
 
-    recheckRef.current = checkScroll;
-    const target = scrollable ? host : window;
-    if (target && typeof target.addEventListener === 'function') {
-      target.addEventListener('scroll', checkScroll, { passive: true });
-      return () => {
-        recheckRef.current = null;
-        if (typeof target.removeEventListener === 'function') {
-          target.removeEventListener('scroll', checkScroll);
+      // Fallback when IntersectionObserver is unavailable
+      const checkScroll = () => {
+        const cur = this._readState();
+        if (cur.scrollable && host) {
+          const scrollH = Number(host.scrollHeight) || 0;
+          const scrollT = Number(host.scrollTop) || 0;
+          const clientH = Number(host.clientHeight) || 0;
+          if (scrollH > 0 && scrollH - scrollT - clientH <= cur.threshold) {
+            this.triggerLoadMore();
+          }
+        } else if (typeof sentinel.getBoundingClientRect === 'function') {
+          const rect = sentinel.getBoundingClientRect();
+          const vh = (typeof window !== 'undefined' && window.innerHeight) || 800;
+          if (rect && rect.top <= vh + cur.threshold) {
+            this.triggerLoadMore();
+          }
         }
       };
-    }
-    return () => {
-      recheckRef.current = null;
-    };
-  }, [hasMoreVal, isDisabled, scrollable, safeThreshold]);
 
-  const heightCss = toCssLength(height);
-  const maxHeightCss = toCssLength(maxHeight);
-  let mergedStyle;
-  if (typeof style === 'string') {
-    const trimmed = style.trim().replace(/;+$/, '');
-    const parts = [];
-    if (trimmed) parts.push(trimmed);
-    if (heightCss) parts.push(`height:${heightCss}`);
-    if (maxHeightCss) parts.push(`max-height:${maxHeightCss}`);
-    mergedStyle = parts.length > 0 ? parts.join(';') : undefined;
-  } else if (heightCss || maxHeightCss || (typeof style === 'object' && style !== null)) {
-    mergedStyle = {
-      ...(typeof style === 'object' && style !== null ? style : {}),
-      ...(heightCss ? { height: heightCss } : {}),
-      ...(maxHeightCss ? { maxHeight: maxHeightCss } : {}),
-    };
+      this.recheck = checkScroll;
+      const target = scrollable ? host : window;
+      if (target && typeof target.addEventListener === 'function') {
+        target.addEventListener('scroll', checkScroll, { passive: true });
+        return () => {
+          this.recheck = null;
+          if (typeof target.removeEventListener === 'function') {
+            target.removeEventListener('scroll', checkScroll);
+          }
+        };
+      }
+      return () => {
+        this.recheck = null;
+      };
+    });
   }
 
-  return h(
-    'rc-infinite-scroll',
-    {
-      ...rest,
-      ref: hostRef,
-      class: cx('rc-infinite-scroll', scrollable && 'rc-infinite-scroll-scrollable', cls, className),
-      style: mergedStyle,
-    },
-    ...toChildren(children),
-    h('div', { ref: sentinelRef, class: 'rc-infinite-scroll-sentinel', 'aria-hidden': 'true' }),
-    isLoading
-      ? h(
-          'div',
-          { class: 'rc-infinite-scroll-loader', role: 'status', 'aria-live': 'polite' },
-          loader !== undefined
-            ? loader
-            : h(RcSpinner, { size: 'sm', status: 'primary', message: loadingText }),
-        )
-      : null,
-    !hasMoreVal && !isLoading && showEnd
-      ? h(
-          'div',
-          { class: 'rc-infinite-scroll-end', role: 'status' },
-          endContent !== undefined
-            ? endContent
-            : h('span', { class: 'rc-infinite-scroll-end-text' }, endText),
-        )
-      : null,
-  );
+  render() {
+    const {
+      hasMore = false,
+      loading = false,
+      disabled = false,
+      onLoadMore,
+      threshold = 120,
+      scrollable = false,
+      height,
+      maxHeight,
+      loadingText = 'Loading more...',
+      endText = 'No more items',
+      showEnd = true,
+      loader,
+      endContent,
+      children,
+      style,
+      class: cls,
+      className,
+      ...rest
+    } = this.props || {};
+
+    const hasMoreVal = Boolean(unwrap(hasMore));
+    const isLoading = Boolean(unwrap(loading));
+
+    const heightCss = toCssLength(height);
+    const maxHeightCss = toCssLength(maxHeight);
+    let mergedStyle;
+    if (typeof style === 'string') {
+      const trimmed = style.trim().replace(/;+$/, '');
+      const parts = [];
+      if (trimmed) parts.push(trimmed);
+      if (heightCss) parts.push(`height:${heightCss}`);
+      if (maxHeightCss) parts.push(`max-height:${maxHeightCss}`);
+      mergedStyle = parts.length > 0 ? parts.join(';') : undefined;
+    } else if (heightCss || maxHeightCss || (typeof style === 'object' && style !== null)) {
+      mergedStyle = {
+        ...(typeof style === 'object' && style !== null ? style : {}),
+        ...(heightCss ? { height: heightCss } : {}),
+        ...(maxHeightCss ? { maxHeight: maxHeightCss } : {}),
+      };
+    }
+
+    return h(
+      'rc-infinite-scroll',
+      {
+        ...rest,
+        ref: this.hostRef,
+        class: cx('rc-infinite-scroll', scrollable && 'rc-infinite-scroll-scrollable', cls, className),
+        style: mergedStyle,
+      },
+      ...toChildren(children),
+      h('div', { ref: this.sentinelRef, class: 'rc-infinite-scroll-sentinel', 'aria-hidden': 'true' }),
+      isLoading
+        ? h(
+            'div',
+            { class: 'rc-infinite-scroll-loader', role: 'status', 'aria-live': 'polite' },
+            loader !== undefined
+              ? loader
+              : h(RcSpinner, { size: 'sm', status: 'primary', message: loadingText }),
+          )
+        : null,
+      !hasMoreVal && !isLoading && showEnd
+        ? h(
+            'div',
+            { class: 'rc-infinite-scroll-end', role: 'status' },
+            endContent !== undefined
+              ? endContent
+              : h('span', { class: 'rc-infinite-scroll-end-text' }, endText),
+          )
+        : null,
+    );
+  }
 }

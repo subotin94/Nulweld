@@ -1,6 +1,6 @@
-import { signal, computed, effect, batch, useSignal, useEffect, useRef } from '@nulweld/web';
-import { useRoute, useRouter } from '@nulweld/router';
-import { useI18n } from '@nulweld/i18n';
+import { Component, Signal, Effect, signal, computed, effect, batch, untrack, inject } from '@nulweld/web';
+import { ROUTER_TOKEN } from '@nulweld/router';
+import { I18N_TOKEN } from '@nulweld/i18n';
 import {
   IsEmail,
   IsEnum,
@@ -30,8 +30,8 @@ import {
   RcSlider,
   RcTabs,
   RcToggle,
-  useTheme,
-  useToast,
+  THEME_TOKEN,
+  TOAST_TOKEN,
 } from '@nulweld/ui';
 import { CodeBlock } from '../components/code-block.tsx';
 import { LinkButton } from '../components/link-button.tsx';
@@ -46,31 +46,32 @@ function readEventValue(ev: unknown): string {
 // LAB 1: Live Signals DAG Visualizer
 // ============================================================================
 
-function SignalsDagLab() {
-  const { t } = useI18n();
-  const useBatching = useSignal(true);
-  const priceView = useSignal(120);
-  const qtyView = useSignal(4);
-  const taxRateView = useSignal(19);
+@Component()
+class SignalsDagLab extends Component {
+  private readonly i18n = inject(I18N_TOKEN);
 
-  const subtotalVal = useSignal(480);
-  const discountVal = useSignal(48);
-  const taxVal = useSignal(82.08);
-  const totalVal = useSignal(514.08);
+  @Signal() batching: boolean = true;
+  @Signal() priceView: number = 120;
+  @Signal() qtyView: number = 4;
+  @Signal() taxRateView: number = 19;
 
-  const evalCounts = useSignal({ subtotal: 1, discount: 1, tax: 1, total: 1, effectRuns: 1 });
-  const logs = useSignal<string[]>([]);
+  @Signal() subtotalVal: number = 480;
+  @Signal() discountVal: number = 48;
+  @Signal() taxVal: number = 82.08;
+  @Signal() totalVal: number = 514.08;
 
-  // Live reactive @nulweld/web Signal graph stored in a ref so it persists across renders
-  const graphRef = useRef<{
+  @Signal() evalCounts = { subtotal: 1, discount: 1, tax: 1, total: 1, effectRuns: 1 };
+  @Signal() logs: string[] = [];
+
+  private graph: {
     price: ReturnType<typeof signal<number>>;
     qty: ReturnType<typeof signal<number>>;
     taxRate: ReturnType<typeof signal<number>>;
     counts: { subtotal: number; discount: number; tax: number; total: number; effectRuns: number };
     dispose: () => void;
-  } | null>(null);
+  } | null = null;
 
-  useEffect(() => {
+  afterViewInit() {
     const counts = { subtotal: 0, discount: 0, tax: 0, total: 0, effectRuns: 0 };
     const price = signal(120);
     const qty = signal(4);
@@ -104,44 +105,49 @@ function SignalsDagLab() {
       const tot = total.value;
       counts.effectRuns++;
 
-      subtotalVal.value = sub;
-      discountVal.value = disc;
-      taxVal.value = tx;
-      totalVal.value = tot;
-      evalCounts.value = { ...counts };
-      logs.value = [
-        `[run #${counts.effectRuns}] price=€${price.peek()}, qty=${qty.peek()}, tax=${taxRate.peek()}% -> total=€${tot.toFixed(2)}`,
-        ...logs.peek().slice(0, 9),
-      ];
+      const prevLogs = untrack(() => this.logs);
+      batch(() => {
+        this.subtotalVal = sub;
+        this.discountVal = disc;
+        this.taxVal = tx;
+        this.totalVal = tot;
+        this.evalCounts = { ...counts };
+        this.logs = [
+          `[run #${counts.effectRuns}] price=€${price.peek()}, qty=${qty.peek()}, tax=${taxRate.peek()}% -> total=€${tot.toFixed(2)}`,
+          ...prevLogs.slice(0, 9),
+        ];
+      });
     });
 
-    graphRef.current = { price, qty, taxRate, counts, dispose };
-    return () => {
-      dispose();
-      graphRef.current = null;
-    };
-  }, []);
+    this.graph = { price, qty, taxRate, counts, dispose };
+  }
 
-  const updateSingle = (field: 'price' | 'qty' | 'taxRate', val: number) => {
-    if (field === 'price') priceView.value = val;
-    if (field === 'qty') qtyView.value = val;
-    if (field === 'taxRate') taxRateView.value = val;
-    const g = graphRef.current;
-    if (g) g[field].value = val;
-  };
+  onDestroy() {
+    if (this.graph) {
+      this.graph.dispose();
+      this.graph = null;
+    }
+  }
 
-  const runBundleUpdate = () => {
-    const nextPrice = priceView.value === 120 ? 185 : 120;
-    const nextQty = qtyView.value === 4 ? 7 : 4;
-    const nextTax = taxRateView.value === 19 ? 25 : 19;
+  private updateSingle(field: 'price' | 'qty' | 'taxRate', val: number) {
+    if (field === 'price') this.priceView = val;
+    if (field === 'qty') this.qtyView = val;
+    if (field === 'taxRate') this.taxRateView = val;
+    if (this.graph) this.graph[field].value = val;
+  }
 
-    const g = graphRef.current;
-    priceView.value = nextPrice;
-    qtyView.value = nextQty;
-    taxRateView.value = nextTax;
+  private runBundleUpdate = () => {
+    const nextPrice = this.priceView === 120 ? 185 : 120;
+    const nextQty = this.qtyView === 4 ? 7 : 4;
+    const nextTax = this.taxRateView === 19 ? 25 : 19;
+
+    const g = this.graph;
+    this.priceView = nextPrice;
+    this.qtyView = nextQty;
+    this.taxRateView = nextTax;
 
     if (!g) return;
-    if (useBatching.value) {
+    if (this.batching) {
       batch(() => {
         g.price.value = nextPrice;
         g.qty.value = nextQty;
@@ -154,8 +160,8 @@ function SignalsDagLab() {
     }
   };
 
-  const resetCounters = () => {
-    const g = graphRef.current;
+  private resetCounters = () => {
+    const g = this.graph;
     if (g) {
       g.counts.subtotal = 0;
       g.counts.discount = 0;
@@ -163,183 +169,186 @@ function SignalsDagLab() {
       g.counts.total = 0;
       g.counts.effectRuns = 0;
     }
-    evalCounts.value = { subtotal: 0, discount: 0, tax: 0, total: 0, effectRuns: 0 };
-    logs.value = ['[reset] Counters zeroed — adjust any input or trigger a bundle write.'];
+    this.evalCounts = { subtotal: 0, discount: 0, tax: 0, total: 0, effectRuns: 0 };
+    this.logs = ['[reset] Counters zeroed — adjust any input or trigger a bundle write.'];
   };
 
-  const c = evalCounts.value;
+  render() {
+    const { t } = this.i18n;
+    const c = this.evalCounts;
 
-  return (
-    <div class="nw-lab-stack">
-      <div class="nw-lab-grid-2">
-        <RcCard
-          title="Reactive Signal Sources"
-          subtitle="Adjust inputs or run a 3-write bundle with batch() enabled vs disabled."
-          bordered
-        >
-          <div class="nw-stack">
-            <RcField label={`price = €${priceView.value}`}>
-              <RcSlider
-                value={priceView.value}
-                min={20}
-                max={300}
-                step={5}
-                showValue
-                unit=" EUR"
-                aria-label="Unit price signal"
-                onInput={(v: number) => updateSingle('price', v)}
-              />
-            </RcField>
+    return (
+      <div class="nw-lab-stack">
+        <div class="nw-lab-grid-2">
+          <RcCard
+            title="Reactive Signal Sources"
+            subtitle="Adjust inputs or run a 3-write bundle with batch() enabled vs disabled."
+            bordered
+          >
+            <div class="nw-stack">
+              <RcField label={`price = €${this.priceView}`}>
+                <RcSlider
+                  value={this.priceView}
+                  min={20}
+                  max={300}
+                  step={5}
+                  showValue
+                  unit=" EUR"
+                  aria-label="Unit price signal"
+                  onInput={(v: number) => this.updateSingle('price', v)}
+                />
+              </RcField>
 
-            <RcField label={`qty = ${qtyView.value}`}>
-              <RcSlider
-                value={qtyView.value}
-                min={1}
-                max={20}
-                step={1}
-                showValue
-                unit=" units"
-                aria-label="Quantity signal"
-                onInput={(v: number) => updateSingle('qty', v)}
-              />
-            </RcField>
+              <RcField label={`qty = ${this.qtyView}`}>
+                <RcSlider
+                  value={this.qtyView}
+                  min={1}
+                  max={20}
+                  step={1}
+                  showValue
+                  unit=" units"
+                  aria-label="Quantity signal"
+                  onInput={(v: number) => this.updateSingle('qty', v)}
+                />
+              </RcField>
 
-            <RcField label={`taxRate = ${taxRateView.value}%`}>
-              <RcSlider
-                value={taxRateView.value}
-                min={0}
-                max={30}
-                step={1}
-                showValue
-                unit="%"
-                aria-label="Tax rate signal"
-                onInput={(v: number) => updateSingle('taxRate', v)}
-              />
-            </RcField>
+              <RcField label={`taxRate = ${this.taxRateView}%`}>
+                <RcSlider
+                  value={this.taxRateView}
+                  min={0}
+                  max={30}
+                  step={1}
+                  showValue
+                  unit="%"
+                  aria-label="Tax rate signal"
+                  onInput={(v: number) => this.updateSingle('taxRate', v)}
+                />
+              </RcField>
 
-            <div class="nw-divider" />
+              <div class="nw-divider" />
 
-            <RcToggle
-              checked={useBatching.value}
-              label={t('PLAYGROUND.SIGNALS_BATCH')}
-              onChange={(checked: boolean) => {
-                useBatching.value = checked;
-              }}
-            />
-
-            <div class="nw-row">
-              <RcButton status="primary" size="sm" onClick={runBundleUpdate}>
-                <RcIcon name="zap" size="14px" />
-                <span>{t('PLAYGROUND.SIGNALS_PROMO')}</span>
-              </RcButton>
-              <RcButton variant="outline" status="secondary" size="sm" onClick={resetCounters}>
-                {t('PLAYGROUND.SIGNALS_RESET')}
-              </RcButton>
-            </div>
-
-            <RcAlert status="info" title={useBatching.value ? 'batch() ON -> 1 effect flush' : 'batch() OFF -> 3 sequential effect flushes'}>
-              Toggle batch() and click "{t('PLAYGROUND.SIGNALS_PROMO')}" to watch the effect() run counter compare coalesced vs eager propagation.
-            </RcAlert>
-          </div>
-        </RcCard>
-
-        <RcCard
-          title="Diamond Dependency Graph (Inline SVG)"
-          subtitle="Glitch-free topological propagation from signals -> computed() -> effect()."
-          bordered
-        >
-          <div class="nw-dag-svg-wrap">
-            <svg
-              viewBox="0 0 640 310"
-              class="nw-dag-svg"
-              role="img"
-              aria-label="Signals reactive diamond dependency graph"
-            >
-              {/* Edges */}
-              <g class="nw-dag-edges">
-                <line x1="150" y1="54" x2="250" y2="95" />
-                <line x1="150" y1="150" x2="250" y2="115" />
-                <line x1="150" y1="246" x2="250" y2="230" />
-                <line x1="395" y1="105" x2="475" y2="75" />
-                <line x1="395" y1="115" x2="320" y2="195" />
-                <line x1="395" y1="230" x2="475" y2="205" />
-                <line x1="550" y1="105" x2="550" y2="170" />
-              </g>
-
-              {/* Column 1: Signals */}
-              <g class="nw-dag-node nw-dag-node--signal">
-                <rect x="14" y="24" width="136" height="60" rx="8" />
-                <text x="26" y="46" class="nw-dag-kicker">signal()</text>
-                <text x="26" y="69" class="nw-dag-val">price = €{priceView.value}</text>
-              </g>
-              <g class="nw-dag-node nw-dag-node--signal">
-                <rect x="14" y="120" width="136" height="60" rx="8" />
-                <text x="26" y="142" class="nw-dag-kicker">signal()</text>
-                <text x="26" y="165" class="nw-dag-val">qty = {qtyView.value}</text>
-              </g>
-              <g class="nw-dag-node nw-dag-node--signal">
-                <rect x="14" y="216" width="136" height="60" rx="8" />
-                <text x="26" y="238" class="nw-dag-kicker">signal()</text>
-                <text x="26" y="261" class="nw-dag-val">tax = {taxRateView.value}%</text>
-              </g>
-
-              {/* Column 2: Intermediate computed */}
-              <g class="nw-dag-node nw-dag-node--computed">
-                <rect x="250" y="70" width="146" height="68" rx="8" />
-                <text x="262" y="92" class="nw-dag-kicker">computed · {c.subtotal}x</text>
-                <text x="262" y="116" class="nw-dag-val">sub = €{subtotalVal.value.toFixed(0)}</text>
-              </g>
-              <g class="nw-dag-node nw-dag-node--computed">
-                <rect x="250" y="196" width="146" height="68" rx="8" />
-                <text x="262" y="218" class="nw-dag-kicker">computed · {c.tax}x</text>
-                <text x="262" y="242" class="nw-dag-val">tax = €{taxVal.value.toFixed(2)}</text>
-              </g>
-
-              {/* Column 3: Discount + Total Effect */}
-              <g class="nw-dag-node nw-dag-node--computed">
-                <rect x="475" y="38" width="150" height="68" rx="8" />
-                <text x="487" y="60" class="nw-dag-kicker">computed · {c.discount}x</text>
-                <text x="487" y="84" class="nw-dag-val">disc = -€{discountVal.value.toFixed(0)}</text>
-              </g>
-              <g class="nw-dag-node nw-dag-node--effect">
-                <rect x="475" y="170" width="150" height="82" rx="8" />
-                <text x="487" y="192" class="nw-dag-kicker">effect() · {c.effectRuns} runs</text>
-                <text x="487" y="218" class="nw-dag-val">€{totalVal.value.toFixed(2)}</text>
-                <text x="487" y="238" class="nw-dag-sub">total() evals: {c.total}</text>
-              </g>
-            </svg>
-          </div>
-
-          <div class="nw-dag-log">
-            <div class="nw-row-between">
-              <span class="nw-eyebrow-sm">Effect Execution Log</span>
-              <RcButton
-                variant="ghost"
-                status="secondary"
-                size="sm"
-                onClick={() => {
-                  logs.value = [];
+              <RcToggle
+                checked={this.batching}
+                label={t('PLAYGROUND.SIGNALS_BATCH')}
+                onChange={(checked: boolean) => {
+                  this.batching = checked;
                 }}
-              >
-                {t('PLAYGROUND.SIGNALS_CLEAR_LOG')}
-              </RcButton>
+              />
+
+              <div class="nw-row">
+                <RcButton status="primary" size="sm" onClick={this.runBundleUpdate}>
+                  <RcIcon name="zap" size="14px" />
+                  <span>{t('PLAYGROUND.SIGNALS_PROMO')}</span>
+                </RcButton>
+                <RcButton variant="outline" status="secondary" size="sm" onClick={this.resetCounters}>
+                  {t('PLAYGROUND.SIGNALS_RESET')}
+                </RcButton>
+              </div>
+
+              <RcAlert status="info" title={this.batching ? 'batch() ON -> 1 effect flush' : 'batch() OFF -> 3 sequential effect flushes'}>
+                Toggle batch() and click "{t('PLAYGROUND.SIGNALS_PROMO')}" to watch the effect() run counter compare coalesced vs eager propagation.
+              </RcAlert>
             </div>
-            <ul class="nw-log-list">
-              {logs.value.length === 0 ? (
-                <li class="nw-log-item nw-muted">No runs recorded yet.</li>
-              ) : (
-                logs.value.map((line, i) => (
-                  <li key={`${i}-${line}`} class="nw-log-item nw-mono">
-                    {line}
-                  </li>
-                ))
-              )}
-            </ul>
-          </div>
-        </RcCard>
+          </RcCard>
+
+          <RcCard
+            title="Diamond Dependency Graph (Inline SVG)"
+            subtitle="Glitch-free topological propagation from signals -> computed() -> effect()."
+            bordered
+          >
+            <div class="nw-dag-svg-wrap">
+              <svg
+                viewBox="0 0 640 310"
+                class="nw-dag-svg"
+                role="img"
+                aria-label="Signals reactive diamond dependency graph"
+              >
+                {/* Edges */}
+                <g class="nw-dag-edges">
+                  <line x1="150" y1="54" x2="250" y2="95" />
+                  <line x1="150" y1="150" x2="250" y2="115" />
+                  <line x1="150" y1="246" x2="250" y2="230" />
+                  <line x1="395" y1="105" x2="475" y2="75" />
+                  <line x1="395" y1="115" x2="320" y2="195" />
+                  <line x1="395" y1="230" x2="475" y2="205" />
+                  <line x1="550" y1="105" x2="550" y2="170" />
+                </g>
+
+                {/* Column 1: Signals */}
+                <g class="nw-dag-node nw-dag-node--signal">
+                  <rect x="14" y="24" width="136" height="60" rx="8" />
+                  <text x="26" y="46" class="nw-dag-kicker">signal()</text>
+                  <text x="26" y="69" class="nw-dag-val">price = €{this.priceView}</text>
+                </g>
+                <g class="nw-dag-node nw-dag-node--signal">
+                  <rect x="14" y="120" width="136" height="60" rx="8" />
+                  <text x="26" y="142" class="nw-dag-kicker">signal()</text>
+                  <text x="26" y="165" class="nw-dag-val">qty = {this.qtyView}</text>
+                </g>
+                <g class="nw-dag-node nw-dag-node--signal">
+                  <rect x="14" y="216" width="136" height="60" rx="8" />
+                  <text x="26" y="238" class="nw-dag-kicker">signal()</text>
+                  <text x="26" y="261" class="nw-dag-val">tax = {this.taxRateView}%</text>
+                </g>
+
+                {/* Column 2: Intermediate computed */}
+                <g class="nw-dag-node nw-dag-node--computed">
+                  <rect x="250" y="70" width="146" height="68" rx="8" />
+                  <text x="262" y="92" class="nw-dag-kicker">computed · {c.subtotal}x</text>
+                  <text x="262" y="116" class="nw-dag-val">sub = €{this.subtotalVal.toFixed(0)}</text>
+                </g>
+                <g class="nw-dag-node nw-dag-node--computed">
+                  <rect x="250" y="196" width="146" height="68" rx="8" />
+                  <text x="262" y="218" class="nw-dag-kicker">computed · {c.tax}x</text>
+                  <text x="262" y="242" class="nw-dag-val">tax = €{this.taxVal.toFixed(2)}</text>
+                </g>
+
+                {/* Column 3: Discount + Total Effect */}
+                <g class="nw-dag-node nw-dag-node--computed">
+                  <rect x="475" y="38" width="150" height="68" rx="8" />
+                  <text x="487" y="60" class="nw-dag-kicker">computed · {c.discount}x</text>
+                  <text x="487" y="84" class="nw-dag-val">disc = -€{this.discountVal.toFixed(0)}</text>
+                </g>
+                <g class="nw-dag-node nw-dag-node--effect">
+                  <rect x="475" y="170" width="150" height="82" rx="8" />
+                  <text x="487" y="192" class="nw-dag-kicker">effect() · {c.effectRuns} runs</text>
+                  <text x="487" y="218" class="nw-dag-val">€{this.totalVal.toFixed(2)}</text>
+                  <text x="487" y="238" class="nw-dag-sub">total() evals: {c.total}</text>
+                </g>
+              </svg>
+            </div>
+
+            <div class="nw-dag-log">
+              <div class="nw-row-between">
+                <span class="nw-eyebrow-sm">Effect Execution Log</span>
+                <RcButton
+                  variant="ghost"
+                  status="secondary"
+                  size="sm"
+                  onClick={() => {
+                    this.logs = [];
+                  }}
+                >
+                  {t('PLAYGROUND.SIGNALS_CLEAR_LOG')}
+                </RcButton>
+              </div>
+              <ul class="nw-log-list">
+                {this.logs.length === 0 ? (
+                  <li class="nw-log-item nw-muted">No runs recorded yet.</li>
+                ) : (
+                  this.logs.map((line, i) => (
+                    <li key={`${i}-${line}`} class="nw-log-item nw-mono">
+                      {line}
+                    </li>
+                  ))
+                )}
+              </ul>
+            </div>
+          </RcCard>
+        </div>
       </div>
-    </div>
-  );
+    );
+  }
 }
 
 // ============================================================================
@@ -378,32 +387,38 @@ const DEPLOYMENT_JSON_SCHEMA = JSON.stringify(
   2,
 );
 
-function SchemaValidatorLab() {
-  const { t } = useI18n();
-  const serviceName = useSignal('payments-gateway');
-  const ownerEmail = useSignal('release@nulweld.dev');
-  const tier = useSignal('production');
-  const replicas = useSignal('6');
-  const webhookUrl = useSignal('https://hooks.nulweld.dev/deploy');
-  const result = useSignal<{
+@Component()
+class SchemaValidatorLab extends Component {
+  private readonly i18n = inject(I18N_TOKEN);
+
+  @Signal() serviceName: string = 'payments-gateway';
+  @Signal() ownerEmail: string = 'release@nulweld.dev';
+  @Signal() tier: string = 'production';
+  @Signal() replicas: string = '6';
+  @Signal() webhookUrl: string = 'https://hooks.nulweld.dev/deploy';
+  @Signal() result: {
     ok: boolean;
     instance: Record<string, unknown>;
     errors: Array<{ property: string; constraints: string[] }>;
-  } | null>(null);
+  } | null = null;
 
-  const runValidation = async () => {
+  afterViewInit() {
+    void this.runValidation();
+  }
+
+  private runValidation = async () => {
     const raw: Record<string, unknown> = {
-      serviceName: serviceName.value,
-      ownerEmail: ownerEmail.value,
-      tier: tier.value,
-      replicas: replicas.value,
+      serviceName: this.serviceName,
+      ownerEmail: this.ownerEmail,
+      tier: this.tier,
+      replicas: this.replicas,
     };
-    if (webhookUrl.value.trim()) {
-      raw.webhookUrl = webhookUrl.value.trim();
+    if (this.webhookUrl.trim()) {
+      raw.webhookUrl = this.webhookUrl.trim();
     }
     const inst = plainToInstance(DeploymentSpecDto, raw);
     const errs = await validate(inst);
-    result.value = {
+    this.result = {
       ok: errs.length === 0,
       instance: { ...inst },
       errors: errs.map((e) => ({
@@ -413,158 +428,158 @@ function SchemaValidatorLab() {
     };
   };
 
-  useEffect(() => {
-    void runValidation();
-  }, []);
-
-  const applyPreset = (preset: 'valid' | 'invalid' | 'coerce') => {
+  private applyPreset(preset: 'valid' | 'invalid' | 'coerce') {
     if (preset === 'valid') {
-      serviceName.value = 'payments-gateway';
-      ownerEmail.value = 'release@nulweld.dev';
-      tier.value = 'production';
-      replicas.value = '6';
-      webhookUrl.value = 'https://hooks.nulweld.dev/deploy';
+      this.serviceName = 'payments-gateway';
+      this.ownerEmail = 'release@nulweld.dev';
+      this.tier = 'production';
+      this.replicas = '6';
+      this.webhookUrl = 'https://hooks.nulweld.dev/deploy';
     } else if (preset === 'invalid') {
-      serviceName.value = 'x';
-      ownerEmail.value = 'not-an-email';
-      tier.value = 'invalid-tier';
-      replicas.value = '999';
-      webhookUrl.value = 'javascript:alert(1)';
+      this.serviceName = 'x';
+      this.ownerEmail = 'not-an-email';
+      this.tier = 'invalid-tier';
+      this.replicas = '999';
+      this.webhookUrl = 'javascript:alert(1)';
     } else {
-      serviceName.value = '   edge-worker-eu   ';
-      ownerEmail.value = '  sre@nulweld.dev  ';
-      tier.value = 'canary';
-      replicas.value = '12';
-      webhookUrl.value = '';
+      this.serviceName = '   edge-worker-eu   ';
+      this.ownerEmail = '  sre@nulweld.dev  ';
+      this.tier = 'canary';
+      this.replicas = '12';
+      this.webhookUrl = '';
     }
-    void runValidation();
-  };
+    void this.runValidation();
+  }
 
-  return (
-    <div class="nw-lab-grid-2">
-      <RcCard
-        title="DTO Payload Input"
-        subtitle="Validated live in the browser using @nulweld/schema plainToInstance() + validate()."
-        bordered
-      >
-        <div class="nw-stack">
-          <div class="nw-row">
-            <RcButton size="sm" variant="outline" status="success" onClick={() => applyPreset('valid')}>
-              {t('PLAYGROUND.SCHEMA_PRESET_VALID')}
-            </RcButton>
-            <RcButton size="sm" variant="outline" status="danger" onClick={() => applyPreset('invalid')}>
-              {t('PLAYGROUND.SCHEMA_PRESET_INVALID')}
-            </RcButton>
-            <RcButton size="sm" variant="outline" status="info" onClick={() => applyPreset('coerce')}>
-              {t('PLAYGROUND.SCHEMA_PRESET_COERCE')}
-            </RcButton>
-          </div>
+  render() {
+    const { t } = this.i18n;
 
-          <RcField label="serviceName (@Trim @IsString @MinLength(3))">
-            <RcInput
-              value={serviceName.value}
-              onInput={(ev: Event) => {
-                serviceName.value = readEventValue(ev);
-              }}
-            />
-          </RcField>
-
-          <RcField label="ownerEmail (@Trim @IsEmail)">
-            <RcInput
-              value={ownerEmail.value}
-              onInput={(ev: Event) => {
-                ownerEmail.value = readEventValue(ev);
-              }}
-            />
-          </RcField>
-
-          <div class="nw-form-grid-2">
-            <RcField label="tier (@IsEnum)">
-              <RcSelect
-                value={tier.value}
-                options={[
-                  ...DEPLOY_TIERS.map((v) => ({ value: v, label: v })),
-                  { value: 'invalid-tier', label: 'invalid-tier (test fail)' },
-                ]}
-                onChange={(val: string) => {
-                  tier.value = val;
-                }}
-              />
-            </RcField>
-
-            <RcField label="replicas (@ToNumber @IsInt @Min(1) @Max(64))">
-              <RcInput
-                value={replicas.value}
-                onInput={(ev: Event) => {
-                  replicas.value = readEventValue(ev);
-                }}
-              />
-            </RcField>
-          </div>
-
-          <RcField label="webhookUrl (@IsOptional @IsUrl)">
-            <RcInput
-              value={webhookUrl.value}
-              placeholder="https://hooks.nulweld.dev/deploy"
-              onInput={(ev: Event) => {
-                webhookUrl.value = readEventValue(ev);
-              }}
-            />
-          </RcField>
-
-          <RcButton status="primary" onClick={runValidation}>
-            <RcIcon name="shield" size="15px" />
-            <span>{t('PLAYGROUND.SCHEMA_VALIDATE')}</span>
-          </RcButton>
-        </div>
-      </RcCard>
-
-      <div class="nw-stack">
+    return (
+      <div class="nw-lab-grid-2">
         <RcCard
-          title="Validation Diagnostics & Coerced Instance"
-          subtitle="Exact ClassValidationError diagnostics returned by validate(dto)."
+          title="DTO Payload Input"
+          subtitle="Validated live in the browser using @nulweld/schema plainToInstance() + validate()."
           bordered
         >
-          {result.value ? (
-            result.value.ok ? (
-              <div class="nw-stack">
-                <RcAlert status="success" title="0 Validation Issues">
-                  Payload transformed cleanly into a typed DeploymentSpecDto instance.
-                </RcAlert>
-                <CodeBlock
-                  compact
-                  title="Coerced DeploymentSpecDto"
-                  language="json"
-                  code={JSON.stringify(result.value.instance, null, 2)}
+          <div class="nw-stack">
+            <div class="nw-row">
+              <RcButton size="sm" variant="outline" status="success" onClick={() => this.applyPreset('valid')}>
+                {t('PLAYGROUND.SCHEMA_PRESET_VALID')}
+              </RcButton>
+              <RcButton size="sm" variant="outline" status="danger" onClick={() => this.applyPreset('invalid')}>
+                {t('PLAYGROUND.SCHEMA_PRESET_INVALID')}
+              </RcButton>
+              <RcButton size="sm" variant="outline" status="info" onClick={() => this.applyPreset('coerce')}>
+                {t('PLAYGROUND.SCHEMA_PRESET_COERCE')}
+              </RcButton>
+            </div>
+
+            <RcField label="serviceName (@Trim @IsString @MinLength(3))">
+              <RcInput
+                value={this.serviceName}
+                onInput={(ev: Event) => {
+                  this.serviceName = readEventValue(ev);
+                }}
+              />
+            </RcField>
+
+            <RcField label="ownerEmail (@Trim @IsEmail)">
+              <RcInput
+                value={this.ownerEmail}
+                onInput={(ev: Event) => {
+                  this.ownerEmail = readEventValue(ev);
+                }}
+              />
+            </RcField>
+
+            <div class="nw-form-grid-2">
+              <RcField label="tier (@IsEnum)">
+                <RcSelect
+                  value={this.tier}
+                  options={[
+                    ...DEPLOY_TIERS.map((v) => ({ value: v, label: v })),
+                    { value: 'invalid-tier', label: 'invalid-tier (test fail)' },
+                  ]}
+                  onChange={(val: string) => {
+                    this.tier = val;
+                  }}
                 />
-              </div>
-            ) : (
-              <div class="nw-stack">
-                <RcAlert status="danger" title={`${result.value.errors.length} Property Violation(s)`}>
-                  Fix the highlighted fields or try a valid preset.
-                </RcAlert>
-                <div class="nw-error-list">
-                  {result.value.errors.map((err) => (
-                    <div key={err.property} class="nw-error-row">
-                      <RcBadge status="danger" size="sm">{err.property}</RcBadge>
-                      <span>{err.constraints.join(' · ')}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )
-          ) : null}
+              </RcField>
+
+              <RcField label="replicas (@ToNumber @IsInt @Min(1) @Max(64))">
+                <RcInput
+                  value={this.replicas}
+                  onInput={(ev: Event) => {
+                    this.replicas = readEventValue(ev);
+                  }}
+                />
+              </RcField>
+            </div>
+
+            <RcField label="webhookUrl (@IsOptional @IsUrl)">
+              <RcInput
+                value={this.webhookUrl}
+                placeholder="https://hooks.nulweld.dev/deploy"
+                onInput={(ev: Event) => {
+                  this.webhookUrl = readEventValue(ev);
+                }}
+              />
+            </RcField>
+
+            <RcButton status="primary" onClick={this.runValidation}>
+              <RcIcon name="shield" size="15px" />
+              <span>{t('PLAYGROUND.SCHEMA_VALIDATE')}</span>
+            </RcButton>
+          </div>
         </RcCard>
 
-        <CodeBlock
-          compact
-          title="classToSchema(DeploymentSpecDto).toJsonSchema()"
-          language="json"
-          code={DEPLOYMENT_JSON_SCHEMA}
-        />
+        <div class="nw-stack">
+          <RcCard
+            title="Validation Diagnostics & Coerced Instance"
+            subtitle="Exact ClassValidationError diagnostics returned by validate(dto)."
+            bordered
+          >
+            {this.result ? (
+              this.result.ok ? (
+                <div class="nw-stack">
+                  <RcAlert status="success" title="0 Validation Issues">
+                    Payload transformed cleanly into a typed DeploymentSpecDto instance.
+                  </RcAlert>
+                  <CodeBlock
+                    compact
+                    title="Coerced DeploymentSpecDto"
+                    language="json"
+                    code={JSON.stringify(this.result.instance, null, 2)}
+                  />
+                </div>
+              ) : (
+                <div class="nw-stack">
+                  <RcAlert status="danger" title={`${this.result.errors.length} Property Violation(s)`}>
+                    Fix the highlighted fields or try a valid preset.
+                  </RcAlert>
+                  <div class="nw-error-list">
+                    {this.result.errors.map((err) => (
+                      <div key={err.property} class="nw-error-row">
+                        <RcBadge status="danger" size="sm">{err.property}</RcBadge>
+                        <span>{err.constraints.join(' · ')}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )
+            ) : null}
+          </RcCard>
+
+          <CodeBlock
+            compact
+            title="classToSchema(DeploymentSpecDto).toJsonSchema()"
+            language="json"
+            code={DEPLOYMENT_JSON_SCHEMA}
+          />
+        </div>
       </div>
-    </div>
-  );
+    );
+  }
 }
 
 // ============================================================================
@@ -669,186 +684,190 @@ function isColorLikeToken(tok: TokenItem): boolean {
   return v.startsWith('#') || v.startsWith('rgb') || v.startsWith('var(--color-');
 }
 
-function TokenExplorerLab() {
-  const { t } = useI18n();
-  const { theme, toggleTheme } = useTheme();
-  let toast: ReturnType<typeof useToast> | null = null;
-  try {
-    toast = useToast();
-  } catch {
-    toast = null;
-  }
+@Component()
+class TokenExplorerLab extends Component {
+  private readonly i18n = inject(I18N_TOKEN);
+  private readonly themeService = inject(THEME_TOKEN);
+  private readonly toast = inject(TOAST_TOKEN, { optional: true });
 
-  const tokens = useSignal<readonly TokenItem[]>(FALLBACK_TOKENS);
-  const loadedFull = useSignal(false);
-  const loadNote = useSignal<string | null>(null);
-  const query = useSignal('');
-  const category = useSignal<TokenCategory>('all');
-  const pageIndex = useSignal(0);
-  const pageSize = useSignal(36);
+  @Signal() tokens: readonly TokenItem[] = FALLBACK_TOKENS;
+  @Signal() loadedFull: boolean = false;
+  @Signal() loadNote: string | null = null;
+  @Signal() query: string = '';
+  @Signal() category: TokenCategory = 'all';
+  @Signal() pageIndex: number = 0;
+  @Signal() pageSize: number = 36;
 
-  useEffect(() => {
+  private cancelled: boolean = false;
+
+  afterViewInit() {
     if (typeof fetch !== 'function') return;
-    let cancelled = false;
+    this.cancelled = false;
     fetch('/packages/styles/tokens.css')
       .then((res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.text();
       })
       .then((css) => {
-        if (cancelled) return;
+        if (this.cancelled) return;
         const parsed = parseTokensCss(css);
         if (parsed.length > 0) {
-          tokens.value = parsed;
-          loadedFull.value = true;
+          this.tokens = parsed;
+          this.loadedFull = true;
         }
       })
       .catch(() => {
-        if (!cancelled) {
-          loadNote.value = 'Showing curated SSR/offline core token subset.';
+        if (!this.cancelled) {
+          this.loadNote = 'Showing curated SSR/offline core token subset.';
         }
       });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  }
 
-  const q = query.value.trim().toLowerCase();
-  const filtered = tokens.value.filter((tok) => {
-    if (category.value !== 'all' && tok.category !== category.value) return false;
-    if (q && !tok.name.toLowerCase().includes(q) && !tok.lightValue.toLowerCase().includes(q)) return false;
-    return true;
-  });
+  onDestroy() {
+    this.cancelled = true;
+  }
 
-  const safePage = Math.min(pageIndex.value, Math.max(0, Math.ceil(filtered.length / pageSize.value) - 1));
-  const slice = filtered.slice(safePage * pageSize.value, (safePage + 1) * pageSize.value);
-  const isDark = theme.value === 'dark';
-
-  const copyToken = (name: string) => {
+  private copyToken(name: string) {
     const expr = `var(${name})`;
     if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       navigator.clipboard.writeText(expr).catch(() => {});
     }
-    toast?.show({
-      title: t('SITE.COPY_TOAST_TITLE'),
+    this.toast?.show({
+      title: this.i18n.t('SITE.COPY_TOAST_TITLE'),
       message: expr,
       status: 'success',
       durationMs: 2000,
     });
-  };
+  }
 
-  return (
-    <div class="nw-lab-stack">
-      <div class="nw-token-toolbar">
-        <div class="nw-token-search-wrap">
-          <RcInput
-            value={query.value}
-            placeholder={t('PLAYGROUND.TOKENS_SEARCH')}
-            aria-label="Search CSS tokens"
-            onInput={(ev: Event) => {
-              query.value = readEventValue(ev);
-              pageIndex.value = 0;
+  render() {
+    const { t } = this.i18n;
+    const { theme, toggleTheme } = this.themeService;
+
+    const q = this.query.trim().toLowerCase();
+    const filtered = this.tokens.filter((tok) => {
+      if (this.category !== 'all' && tok.category !== this.category) return false;
+      if (q && !tok.name.toLowerCase().includes(q) && !tok.lightValue.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    const safePage = Math.min(this.pageIndex, Math.max(0, Math.ceil(filtered.length / this.pageSize) - 1));
+    const slice = filtered.slice(safePage * this.pageSize, (safePage + 1) * this.pageSize);
+    const isDark = theme.value === 'dark';
+
+    return (
+      <div class="nw-lab-stack">
+        <div class="nw-token-toolbar">
+          <div class="nw-token-search-wrap">
+            <RcInput
+              value={this.query}
+              placeholder={t('PLAYGROUND.TOKENS_SEARCH')}
+              aria-label="Search CSS tokens"
+              onInput={(ev: Event) => {
+                this.query = readEventValue(ev);
+                this.pageIndex = 0;
+              }}
+            />
+          </div>
+          <div class="nw-row">
+            <RcBadge status="primary" variant="outline">
+              {filtered.length} / {this.loadedFull ? this.tokens.length : 775} tokens
+            </RcBadge>
+            <RcButton variant="outline" status="secondary" size="sm" onClick={() => toggleTheme()}>
+              <RcIcon name={isDark ? 'sun' : 'moon'} size="14px" />
+              <span>{isDark ? 'Preview Light' : 'Preview Dark'}</span>
+            </RcButton>
+          </div>
+        </div>
+
+        <div class="nw-filter-pills" role="group" aria-label="Filter token category">
+          {(
+            [
+              ['all', 'All'],
+              ['color', 'Palette Colors'],
+              ['surface', 'Surfaces & Borders'],
+              ['typography', 'Typography'],
+              ['spacing', 'Spacing & Radii'],
+              ['shadow', 'Shadows & Motion'],
+              ['component', 'Component Tokens'],
+            ] as const
+          ).map(([cat, label]) => (
+            <button
+              key={cat}
+              type="button"
+              class={this.category === cat ? 'nw-filter-pill nw-filter-pill--active' : 'nw-filter-pill'}
+              aria-pressed={this.category === cat ? 'true' : 'false'}
+              onClick={() => {
+                this.category = cat;
+                this.pageIndex = 0;
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {this.loadNote ? (
+          <RcAlert status="info" title="Fallback Token Snapshot">
+            {this.loadNote}
+          </RcAlert>
+        ) : null}
+
+        <p class="nw-muted">{t('PLAYGROUND.TOKENS_CLICK_COPY')}</p>
+
+        <div class="nw-tokens-grid">
+          {slice.map((tok) => {
+            const isColor = isColorLikeToken(tok);
+            const isShadow = tok.name.includes('shadow');
+            const isRadius = tok.name.includes('radius');
+            const isSpacing = tok.name.startsWith('--spacing-');
+            const activeVal = isDark && tok.darkValue ? tok.darkValue : tok.lightValue;
+
+            return (
+              <button
+                key={tok.name}
+                type="button"
+                class="nw-token-card"
+                onClick={() => this.copyToken(tok.name)}
+                title={`Copy var(${tok.name})`}
+              >
+                <div class="nw-token-preview">
+                  {isColor ? (
+                    <span class="nw-token-swatch" style={{ background: `var(${tok.name})` }} />
+                  ) : isShadow ? (
+                    <span class="nw-token-shadow-box" style={{ boxShadow: `var(${tok.name})` }} />
+                  ) : isRadius ? (
+                    <span class="nw-token-radius-box" style={{ borderRadius: `var(${tok.name})` }} />
+                  ) : isSpacing ? (
+                    <span class="nw-token-spacing-bar" style={{ width: `var(${tok.name})` }} />
+                  ) : (
+                    <span class="nw-token-aa">Aa</span>
+                  )}
+                </div>
+                <div class="nw-token-meta">
+                  <span class="nw-token-name">{tok.name}</span>
+                  <span class="nw-token-val">{activeVal}</span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        {filtered.length > this.pageSize ? (
+          <RcPaginator
+            length={filtered.length}
+            pageIndex={safePage}
+            pageSize={this.pageSize}
+            pageSizeOptions={[24, 36, 72]}
+            onPageChange={(ev) => {
+              this.pageIndex = ev.pageIndex;
+              this.pageSize = ev.pageSize;
             }}
           />
-        </div>
-        <div class="nw-row">
-          <RcBadge status="primary" variant="outline">
-            {filtered.length} / {loadedFull.value ? tokens.value.length : 775} tokens
-          </RcBadge>
-          <RcButton variant="outline" status="secondary" size="sm" onClick={() => toggleTheme()}>
-            <RcIcon name={isDark ? 'sun' : 'moon'} size="14px" />
-            <span>{isDark ? 'Preview Light' : 'Preview Dark'}</span>
-          </RcButton>
-        </div>
+        ) : null}
       </div>
-
-      <div class="nw-filter-pills" role="group" aria-label="Filter token category">
-        {(
-          [
-            ['all', 'All'],
-            ['color', 'Palette Colors'],
-            ['surface', 'Surfaces & Borders'],
-            ['typography', 'Typography'],
-            ['spacing', 'Spacing & Radii'],
-            ['shadow', 'Shadows & Motion'],
-            ['component', 'Component Tokens'],
-          ] as const
-        ).map(([cat, label]) => (
-          <button
-            key={cat}
-            type="button"
-            class={category.value === cat ? 'nw-filter-pill nw-filter-pill--active' : 'nw-filter-pill'}
-            aria-pressed={category.value === cat ? 'true' : 'false'}
-            onClick={() => {
-              category.value = cat;
-              pageIndex.value = 0;
-            }}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-
-      {loadNote.value ? (
-        <RcAlert status="info" title="Fallback Token Snapshot">
-          {loadNote.value}
-        </RcAlert>
-      ) : null}
-
-      <p class="nw-muted">{t('PLAYGROUND.TOKENS_CLICK_COPY')}</p>
-
-      <div class="nw-tokens-grid">
-        {slice.map((tok) => {
-          const isColor = isColorLikeToken(tok);
-          const isShadow = tok.name.includes('shadow');
-          const isRadius = tok.name.includes('radius');
-          const isSpacing = tok.name.startsWith('--spacing-');
-          const activeVal = isDark && tok.darkValue ? tok.darkValue : tok.lightValue;
-
-          return (
-            <button
-              key={tok.name}
-              type="button"
-              class="nw-token-card"
-              onClick={() => copyToken(tok.name)}
-              title={`Copy var(${tok.name})`}
-            >
-              <div class="nw-token-preview">
-                {isColor ? (
-                  <span class="nw-token-swatch" style={{ background: `var(${tok.name})` }} />
-                ) : isShadow ? (
-                  <span class="nw-token-shadow-box" style={{ boxShadow: `var(${tok.name})` }} />
-                ) : isRadius ? (
-                  <span class="nw-token-radius-box" style={{ borderRadius: `var(${tok.name})` }} />
-                ) : isSpacing ? (
-                  <span class="nw-token-spacing-bar" style={{ width: `var(${tok.name})` }} />
-                ) : (
-                  <span class="nw-token-aa">Aa</span>
-                )}
-              </div>
-              <div class="nw-token-meta">
-                <span class="nw-token-name">{tok.name}</span>
-                <span class="nw-token-val">{activeVal}</span>
-              </div>
-            </button>
-          );
-        })}
-      </div>
-
-      {filtered.length > pageSize.value ? (
-        <RcPaginator
-          length={filtered.length}
-          pageIndex={safePage}
-          pageSize={pageSize.value}
-          pageSizeOptions={[24, 36, 72]}
-          onPageChange={(ev) => {
-            pageIndex.value = ev.pageIndex;
-            pageSize.value = ev.pageSize;
-          }}
-        />
-      ) : null}
-    </div>
-  );
+    );
+  }
 }
 
 // ============================================================================
@@ -862,155 +881,160 @@ const LAYER_META: readonly { id: 'browser' | 'isomorphic' | 'backend' | 'tooling
   { id: 'tooling', title: 'CLI & Zero-Dep Compilers (1)', subtitle: 'Native TSX, Decorator & SCSS compilers, dev proxy, build & audit' },
 ];
 
-function ArchitectureGraphLab() {
-  const { t } = useI18n();
-  const selectedId = useSignal('core');
-  const selectedPkg = NULWELD_PACKAGES.find((p) => p.id === selectedId.value) ?? NULWELD_PACKAGES[0];
-  const upstreamSet = new Set(selectedPkg.dependsOn);
-  const downstreamSet = new Set(
-    NULWELD_PACKAGES.filter((p) => p.dependsOn.includes(selectedPkg.id)).map((p) => p.id),
-  );
+@Component()
+class ArchitectureGraphLab extends Component {
+  private readonly i18n = inject(I18N_TOKEN);
+  @Signal() selectedId: string = 'core';
 
-  return (
-    <div class="nw-arch-lab-grid">
-      <div class="nw-arch-layers">
-        <p class="nw-muted">{t('PLAYGROUND.ARCH_CLICK_HINT')}</p>
-        {LAYER_META.map((layer) => {
-          const pkgs = NULWELD_PACKAGES.filter((p) => p.layer === layer.id);
-          return (
-            <div key={layer.id} class="nw-arch-layer">
-              <div class="nw-arch-layer-head">
-                <strong>{layer.title}</strong>
-                <span class="nw-muted">{layer.subtitle}</span>
+  render() {
+    const { t } = this.i18n;
+    const selectedPkg = NULWELD_PACKAGES.find((p) => p.id === this.selectedId) ?? NULWELD_PACKAGES[0];
+    const upstreamSet = new Set(selectedPkg.dependsOn);
+    const downstreamSet = new Set(
+      NULWELD_PACKAGES.filter((p) => p.dependsOn.includes(selectedPkg.id)).map((p) => p.id),
+    );
+
+    return (
+      <div class="nw-arch-lab-grid">
+        <div class="nw-arch-layers">
+          <p class="nw-muted">{t('PLAYGROUND.ARCH_CLICK_HINT')}</p>
+          {LAYER_META.map((layer) => {
+            const pkgs = NULWELD_PACKAGES.filter((p) => p.layer === layer.id);
+            return (
+              <div key={layer.id} class="nw-arch-layer">
+                <div class="nw-arch-layer-head">
+                  <strong>{layer.title}</strong>
+                  <span class="nw-muted">{layer.subtitle}</span>
+                </div>
+                <div class="nw-arch-nodes">
+                  {pkgs.map((pkg) => {
+                    const isSelected = pkg.id === selectedPkg.id;
+                    const isUp = upstreamSet.has(pkg.id);
+                    const isDown = downstreamSet.has(pkg.id);
+                    const cls = [
+                      'nw-arch-node',
+                      isSelected ? 'nw-arch-node--selected' : '',
+                      isUp ? 'nw-arch-node--upstream' : '',
+                      isDown ? 'nw-arch-node--downstream' : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' ');
+                    return (
+                      <button
+                        key={pkg.id}
+                        type="button"
+                        class={cls}
+                        aria-pressed={isSelected ? 'true' : 'false'}
+                        onClick={() => {
+                          this.selectedId = pkg.id;
+                        }}
+                      >
+                        <RcIcon name={pkg.icon} size="16px" status={isSelected ? 'primary' : 'secondary'} />
+                        <span class="nw-arch-node-name">{pkg.name}</span>
+                        {isUp ? <RcBadge size="sm" status="warning" variant="outline">dep</RcBadge> : null}
+                        {isDown ? <RcBadge size="sm" status="info" variant="outline">consumer</RcBadge> : null}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-              <div class="nw-arch-nodes">
-                {pkgs.map((pkg) => {
-                  const isSelected = pkg.id === selectedPkg.id;
-                  const isUp = upstreamSet.has(pkg.id);
-                  const isDown = downstreamSet.has(pkg.id);
-                  const cls = [
-                    'nw-arch-node',
-                    isSelected ? 'nw-arch-node--selected' : '',
-                    isUp ? 'nw-arch-node--upstream' : '',
-                    isDown ? 'nw-arch-node--downstream' : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' ');
-                  return (
-                    <button
-                      key={pkg.id}
-                      type="button"
-                      class={cls}
-                      aria-pressed={isSelected ? 'true' : 'false'}
-                      onClick={() => {
-                        selectedId.value = pkg.id;
-                      }}
-                    >
-                      <RcIcon name={pkg.icon} size="16px" status={isSelected ? 'primary' : 'secondary'} />
-                      <span class="nw-arch-node-name">{pkg.name}</span>
-                      {isUp ? <RcBadge size="sm" status="warning" variant="outline">dep</RcBadge> : null}
-                      {isDown ? <RcBadge size="sm" status="info" variant="outline">consumer</RcBadge> : null}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      <RcCard
-        title={selectedPkg.name}
-        subtitle={`${selectedPkg.dir} · ${selectedPkg.runtime}`}
-        status={selectedPkg.badgeStatus}
-        bordered
-        shadow
-        class="nw-arch-inspector"
-      >
-        <div class="nw-stack">
-          <div class="nw-row">
-            <RcBadge status="success" variant="outline" size="sm">0 External Deps</RcBadge>
-            <RcBadge status={selectedPkg.badgeStatus} variant="outline" size="sm">{selectedPkg.runtime}</RcBadge>
-          </div>
-
-          <p class="nw-doc-p">{selectedPkg.summary}</p>
-
-          <div>
-            <div class="nw-eyebrow-sm">Internal Dependencies ({selectedPkg.dependsOn.length})</div>
-            <div class="nw-row">
-              {selectedPkg.dependsOn.length === 0 ? (
-                <span class="nw-muted">Standalone leaf package (zero sibling imports)</span>
-              ) : (
-                selectedPkg.dependsOn.map((depId) => {
-                  const dep = NULWELD_PACKAGES.find((p) => p.id === depId);
-                  return (
-                    <RcButton
-                      key={depId}
-                      size="sm"
-                      variant="outline"
-                      status="warning"
-                      onClick={() => {
-                        selectedId.value = depId;
-                      }}
-                    >
-                      {dep?.name ?? depId}
-                    </RcButton>
-                  );
-                })
-              )}
-            </div>
-          </div>
-
-          <div>
-            <div class="nw-eyebrow-sm">Downstream Consumers ({downstreamSet.size})</div>
-            <div class="nw-row">
-              {downstreamSet.size === 0 ? (
-                <span class="nw-muted">Top-level application package</span>
-              ) : (
-                [...downstreamSet].map((cid) => {
-                  const consumer = NULWELD_PACKAGES.find((p) => p.id === cid);
-                  return (
-                    <RcButton
-                      key={cid}
-                      size="sm"
-                      variant="outline"
-                      status="info"
-                      onClick={() => {
-                        selectedId.value = cid;
-                      }}
-                    >
-                      {consumer?.name ?? cid}
-                    </RcButton>
-                  );
-                })
-              )}
-            </div>
-          </div>
-
-          <div>
-            <div class="nw-eyebrow-sm">Key Exports</div>
-            <div class="nw-chip-list">
-              {selectedPkg.keyExports.map((exp) => (
-                <code key={exp} class="nw-inline-code">{exp}</code>
-              ))}
-            </div>
-          </div>
-
-          <div class="nw-row">
-            <LinkButton to={`/docs/${selectedPkg.docSlug}`} status="primary" size="sm">
-              <RcIcon name="book" size="14px" />
-              <span>Read Documentation</span>
-            </LinkButton>
-            {selectedPkg.routeLink ? (
-              <LinkButton to={selectedPkg.routeLink} variant="outline" status="secondary" size="sm">
-                <span>Open Live View</span>
-              </LinkButton>
-            ) : null}
-          </div>
+            );
+          })}
         </div>
-      </RcCard>
-    </div>
-  );
+
+        <RcCard
+          title={selectedPkg.name}
+          subtitle={`${selectedPkg.dir} · ${selectedPkg.runtime}`}
+          status={selectedPkg.badgeStatus}
+          bordered
+          shadow
+          class="nw-arch-inspector"
+        >
+          <div class="nw-stack">
+            <div class="nw-row">
+              <RcBadge status="success" variant="outline" size="sm">0 External Deps</RcBadge>
+              <RcBadge status={selectedPkg.badgeStatus} variant="outline" size="sm">{selectedPkg.runtime}</RcBadge>
+            </div>
+
+            <p class="nw-doc-p">{selectedPkg.summary}</p>
+
+            <div>
+              <div class="nw-eyebrow-sm">Internal Dependencies ({selectedPkg.dependsOn.length})</div>
+              <div class="nw-row">
+                {selectedPkg.dependsOn.length === 0 ? (
+                  <span class="nw-muted">Standalone leaf package (zero sibling imports)</span>
+                ) : (
+                  selectedPkg.dependsOn.map((depId) => {
+                    const dep = NULWELD_PACKAGES.find((p) => p.id === depId);
+                    return (
+                      <RcButton
+                        key={depId}
+                        size="sm"
+                        variant="outline"
+                        status="warning"
+                        onClick={() => {
+                          this.selectedId = depId;
+                        }}
+                      >
+                        {dep?.name ?? depId}
+                      </RcButton>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            <div>
+              <div class="nw-eyebrow-sm">Downstream Consumers ({downstreamSet.size})</div>
+              <div class="nw-row">
+                {downstreamSet.size === 0 ? (
+                  <span class="nw-muted">Top-level application package</span>
+                ) : (
+                  [...downstreamSet].map((cid) => {
+                    const consumer = NULWELD_PACKAGES.find((p) => p.id === cid);
+                    return (
+                      <RcButton
+                        key={cid}
+                        size="sm"
+                        variant="outline"
+                        status="info"
+                        onClick={() => {
+                          this.selectedId = cid;
+                        }}
+                      >
+                        {consumer?.name ?? cid}
+                      </RcButton>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            <div>
+              <div class="nw-eyebrow-sm">Key Exports</div>
+              <div class="nw-chip-list">
+                {selectedPkg.keyExports.map((exp) => (
+                  <code key={exp} class="nw-inline-code">{exp}</code>
+                ))}
+              </div>
+            </div>
+
+            <div class="nw-row">
+              <LinkButton to={`/docs/${selectedPkg.docSlug}`} status="primary" size="sm">
+                <RcIcon name="book" size="14px" />
+                <span>Read Documentation</span>
+              </LinkButton>
+              {selectedPkg.routeLink ? (
+                <LinkButton to={selectedPkg.routeLink} variant="outline" status="secondary" size="sm">
+                  <span>Open Live View</span>
+                </LinkButton>
+              ) : null}
+            </div>
+          </div>
+        </RcCard>
+      </div>
+    );
+  }
 }
 
 // ============================================================================
@@ -1019,69 +1043,82 @@ function ArchitectureGraphLab() {
 
 const VALID_TABS = new Set(['signals', 'schema', 'tokens', 'architecture']);
 
-export default function PlaygroundPage() {
-  const { t } = useI18n();
-  const route = useRoute();
-  const router = useRouter();
-
-  const rawTab = Array.isArray(route.query?.tab) ? route.query.tab[0] : route.query?.tab;
-  const initialTab = rawTab && VALID_TABS.has(rawTab) ? rawTab : 'signals';
-  const activeTab = useSignal(initialTab);
-
-  useEffect(() => {
-    const nextTab = rawTab && VALID_TABS.has(rawTab) ? rawTab : 'signals';
-    if (nextTab !== activeTab.peek()) {
-      activeTab.value = nextTab;
-    }
-  }, [rawTab]);
-
-  const tabs = [
-    {
-      id: 'signals',
-      label: t('PLAYGROUND.TAB_SIGNALS'),
-      icon: 'zap',
-      content: () => <SignalsDagLab />,
-    },
-    {
-      id: 'schema',
-      label: t('PLAYGROUND.TAB_SCHEMA'),
-      icon: 'shield',
-      content: () => <SchemaValidatorLab />,
-    },
-    {
-      id: 'tokens',
-      label: t('PLAYGROUND.TAB_TOKENS'),
-      icon: 'palette',
-      content: () => <TokenExplorerLab />,
-    },
-    {
-      id: 'architecture',
-      label: t('PLAYGROUND.TAB_ARCH'),
-      icon: 'layers',
-      content: () => <ArchitectureGraphLab />,
-    },
-  ];
-
-  return (
-    <div class="nw-container nw-page">
-      <header class="nw-page-header">
-        <div class="nw-row">
-          <RcBadge status="primary" variant="outline" size="sm">Interactive Labs</RcBadge>
-          <RcBadge status="success" variant="outline" size="sm">Runs 100% in Browser</RcBadge>
-        </div>
-        <h1 class="nw-page-title">{t('PLAYGROUND.TITLE')}</h1>
-        <p class="nw-page-subtitle">{t('PLAYGROUND.SUBTITLE')}</p>
-      </header>
-
-      <RcTabs
-        tabs={tabs}
-        activeId={activeTab.value}
-        size="md"
-        onChange={(id: string) => {
-          activeTab.value = id;
-          router.replace(`/playground?tab=${id}`);
-        }}
-      />
-    </div>
-  );
+function resolveTabFromQuery(query: Record<string, string | string[]> | undefined): string {
+  const rawTab = Array.isArray(query?.tab) ? query.tab[0] : query?.tab;
+  return rawTab && VALID_TABS.has(rawTab) ? rawTab : 'signals';
 }
+
+@Component()
+export class PlaygroundPage extends Component {
+  private readonly i18n = inject(I18N_TOKEN);
+  private readonly router = inject(ROUTER_TOKEN);
+
+  @Signal() activeTab: string = 'signals';
+
+  onInit() {
+    this.activeTab = resolveTabFromQuery(this.router.current.peek().query);
+  }
+
+  @Effect()
+  syncTabWithRoute() {
+    const nextTab = resolveTabFromQuery(this.router.current.value.query);
+    if (nextTab !== untrack(() => this.activeTab)) {
+      this.activeTab = nextTab;
+    }
+  }
+
+  render() {
+    const { t } = this.i18n;
+    const tabs = [
+      {
+        id: 'signals',
+        label: t('PLAYGROUND.TAB_SIGNALS'),
+        icon: 'zap',
+        content: () => <SignalsDagLab />,
+      },
+      {
+        id: 'schema',
+        label: t('PLAYGROUND.TAB_SCHEMA'),
+        icon: 'shield',
+        content: () => <SchemaValidatorLab />,
+      },
+      {
+        id: 'tokens',
+        label: t('PLAYGROUND.TAB_TOKENS'),
+        icon: 'palette',
+        content: () => <TokenExplorerLab />,
+      },
+      {
+        id: 'architecture',
+        label: t('PLAYGROUND.TAB_ARCH'),
+        icon: 'layers',
+        content: () => <ArchitectureGraphLab />,
+      },
+    ];
+
+    return (
+      <div class="nw-container nw-page">
+        <header class="nw-page-header">
+          <div class="nw-row">
+            <RcBadge status="primary" variant="outline" size="sm">Interactive Labs</RcBadge>
+            <RcBadge status="success" variant="outline" size="sm">Runs 100% in Browser</RcBadge>
+          </div>
+          <h1 class="nw-page-title">{t('PLAYGROUND.TITLE')}</h1>
+          <p class="nw-page-subtitle">{t('PLAYGROUND.SUBTITLE')}</p>
+        </header>
+
+        <RcTabs
+          tabs={tabs}
+          activeId={this.activeTab}
+          size="md"
+          onChange={(id: string) => {
+            this.router.replace(`/playground?tab=${id}`);
+            this.activeTab = id;
+          }}
+        />
+      </div>
+    );
+  }
+}
+
+export default PlaygroundPage;

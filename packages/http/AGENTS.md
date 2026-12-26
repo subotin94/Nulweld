@@ -9,8 +9,6 @@ import {
   createHttpClient,
   createTypedClient,
   interpolatePath,
-  useHttp,
-  useTypedHttp,
   HttpError,
   HTTP_TOKEN,
   TYPED_HTTP_TOKEN,
@@ -81,9 +79,12 @@ const typed = createTypedClient<AppRoutes>({ baseUrl: '/api' });
 ## Usage Inside Components
 
 ```js
+import { inject } from '@nulweld/web';
+import { HTTP_TOKEN, TYPED_HTTP_TOKEN } from '@nulweld/http';
+
 function OrdersService() {
-  const http = useHttp();
-  const api = useTypedHttp();
+  const http = inject(HTTP_TOKEN);
+  const api = inject(TYPED_HTTP_TOKEN);
   const load = () => http.get('/orders', { params: { status: 'open', page: 1 } });
   const create = (order) => api.orders.create({ body: order });
 }
@@ -96,7 +97,7 @@ function OrdersService() {
 - `createTypedClient({ baseUrl?, headers?, timeoutMs?, onRequest?, onError?, fetch?, client?, routes?, manifest?, token? })` -> Returns Proxy-based `TypedHttpClient<Routes>` with `.$http`, `.$routes`, and `.install(app)`.
 - `interpolatePath(pathTemplate, params?, method?)` -> Encodes `:param`, optional `:param?`, and `*wildcard` path segments safely via `encodeURIComponent`; throws if a required `:param` is missing.
 - `HttpError` — Error subclass with `.status` (`408` on timeout, `0` on network/abort error, or HTTP status code), `.statusText`, `.body`, `.url`, `.cause` (automatically extracts RFC 9457 `detail`/`title` or `message`).
-- `useHttp()` / `useTypedHttp(token?)` — Injects the active client from app DI context.
+- `HTTP_TOKEN` / `TYPED_HTTP_TOKEN` — DI tokens installed by `app.use(http)` / `app.use(api)`; resolve via `inject(HTTP_TOKEN)` or `inject(TYPED_HTTP_TOKEN)` from `@nulweld/web`.
 - TypeScript exports in `index.d.ts`: `InferRoutes<T>`, `TypedHttpClient<Routes>`, `TypedEndpointFn<C>`, `TypedCallInput<C>`, `ExtractPathParams<Path>`, `RouteContract`, `RouteMap`, `RouteManifestItem`.
 
 ## Notes

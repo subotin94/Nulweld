@@ -3,6 +3,7 @@ dist/
 .verify-dist/
 .verify-vendor/
 coverage/
+demo-fullstack/data/
 
 # OS & editor files
 .DS_Store

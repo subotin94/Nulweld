@@ -1,5 +1,5 @@
 // @ts-check
-import { signal, createToken, useInject } from '../core/index.js';
+import { signal, createToken } from '../core/index.js';
 
 export const I18N_TOKEN = createToken('@nulweld/i18n');
 
@@ -269,16 +269,5 @@ export function createI18n({ locale: initialLocale, fallbackLocale = 'en', messa
     },
   };
 
-  return i18n;
-}
-
-/**
- * Retrieve the active i18n service from app DI context.
- */
-export function useI18n() {
-  const i18n = useInject(I18N_TOKEN, null);
-  if (!i18n) {
-    throw new Error('useI18n() requires createI18n() to be installed via app.use(i18n).');
-  }
   return i18n;
 }

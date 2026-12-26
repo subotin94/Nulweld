@@ -21,10 +21,8 @@ import {
   render,
   renderToString,
   signal,
+  ssrSignal,
   SSR_STATE_KEY,
-  useSignal,
-  useSsrState,
-  useState,
 } from '../../packages/core/index.js';
 import { MockDocument } from './_mock-dom.mjs';
 
@@ -65,9 +63,9 @@ describe('@nulweld/web — Angular-inspired Frontend Lifecycle Hooks & SSR State
     const container = dom.document.createElement('div');
     const log = [];
 
-    function CounterView(props) {
-      const bonus = useSignal(0);
+    const bonus = signal(0);
 
+    function CounterView(props) {
       onChanges((changes, prevProps) => {
         log.push({
           hook: 'onChanges',
@@ -214,18 +212,30 @@ describe('@nulweld/web — Angular-inspired Frontend Lifecycle Hooks & SSR State
     assert.deepEqual(events, ['afterViewInit:cleanup', 'onInit:cleanup', 'onDestroy:Updated']);
   });
 
-  it('supports app-level onInit, afterViewInit, and onDestroy hooks plus SSR/client useSsrState hydration', () => {
+  it('supports app-level onInit, afterViewInit, and onDestroy hooks plus SSR/client ssrSignal hydration', () => {
     assert.equal(isServer(), true);
     assert.equal(isBrowser(), false);
 
     const appEvents = [];
-    const SharedView = () => {
-      const items = useSsrState('items', ['fallback']);
-      onInit(() => appEvents.push(`comp:onInit:${items.peek().join(',')}`));
-      afterViewInit(() => appEvents.push('comp:afterViewInit'));
-      onDestroy(() => appEvents.push('comp:onDestroy'));
-      return h('ul', null, items.value.map((x) => h('li', { key: x }, x)));
-    };
+    class SharedView extends Component {
+      items = ssrSignal('items', ['fallback']);
+
+      onInit() {
+        appEvents.push(`comp:onInit:${this.items.peek().join(',')}`);
+      }
+
+      afterViewInit() {
+        appEvents.push('comp:afterViewInit');
+      }
+
+      onDestroy() {
+        appEvents.push('comp:onDestroy');
+      }
+
+      render() {
+        return h('ul', null, this.items.value.map((x) => h('li', { key: x }, x)));
+      }
+    }
 
     // 1. Server render with ssrState
     const serverApp = createApp(SharedView)
@@ -290,34 +300,34 @@ describe('@nulweld/web — Angular-inspired Frontend Lifecycle Hooks & SSR State
     ]);
   });
 
-  it('batches re-entrant setState/useSignal/@Signal/forceUpdate during onInit and onChanges without duplicating DOM or clobbering state', () => {
+  it('batches re-entrant signal/@Signal/forceUpdate writes during onInit and onChanges without duplicating DOM or clobbering state', () => {
     const dom = installMockDom();
     cleanupDom = dom.cleanup;
 
-    // 1. setState inside functional onInit must NOT run onInit twice or duplicate DOM nodes
+    // 1. Signal write inside functional onInit must NOT run onInit twice or duplicate DOM nodes
     let initCount = 0;
-    const SetStateInInit = () => {
-      const [val, setVal] = useState(0);
+    const valSig = signal(0);
+    const SignalInInit = () => {
       onInit(() => {
         initCount++;
-        setVal(42);
+        valSig.value = 42;
       });
-      return h('span', null, String(val));
+      return h('span', null, String(valSig.value));
     };
     const root1 = dom.document.createElement('div');
-    render(h(SetStateInInit), root1);
+    render(h(SignalInInit), root1);
     assert.equal(initCount, 1);
     assert.equal(root1.childNodes.length, 1);
     assert.equal(root1.textContent, '42');
     render(null, root1);
 
-    // 2. setState inside functional onChanges on mount & prop update preserves new value and single DOM node
+    // 2. Signal write inside functional onChanges on mount & prop update preserves new value and single DOM node
+    const mirroredSig = signal(0);
     const Derived = ({ input }) => {
-      const [mirrored, setMirrored] = useState(0);
       onChanges((changes) => {
-        if (changes.input) setMirrored(changes.input.currentValue * 10);
+        if (changes.input) mirroredSig.value = changes.input.currentValue * 10;
       });
-      return h('p', null, `${input}:${mirrored}`);
+      return h('p', null, `${input}:${mirroredSig.value}`);
     };
     const root2 = dom.document.createElement('div');
     render(h(Derived, { input: 1 }), root2);
@@ -400,7 +410,7 @@ describe('@nulweld/web — Angular-inspired Frontend Lifecycle Hooks & SSR State
     assert.equal(hydCleaned, 2);
   });
 
-  it('runs app.onInit inside SSR context for app.renderToString({ ssrState }), defers app.afterViewInit, clones useSsrState, isolates throwing onDestroy, and scopes subclass @Inject', () => {
+  it('runs app.onInit inside SSR context for app.renderToString({ ssrState }), defers app.afterViewInit, clones ssrSignal, isolates throwing onDestroy, and scopes subclass @Inject', () => {
     // 1. app.renderToString({ ssrState }) exposes isServer() & getSsrState() inside app.onInit without leaking cleanups
     let sawServerInAppInit = false;
     let sawSsrVal = null;
@@ -434,13 +444,16 @@ describe('@nulweld/web — Angular-inspired Frontend Lifecycle Hooks & SSR State
     assert.deepEqual(order, ['render-body', 'late-afterViewInit']);
     appRef.unmount();
 
-    // 3. useSsrState clones mutable array/object so mutations do not corrupt window.__NULWELD_SSR_STATE__
+    // 3. ssrSignal clones mutable array/object so mutations do not corrupt window.__NULWELD_SSR_STATE__
     globalThis.window[SSR_STATE_KEY] = { items: ['a', 'b'] };
     let capturedSig = null;
-    const SsrList = () => {
-      capturedSig = useSsrState('items', []);
-      return h('div', null, capturedSig.value.join(','));
-    };
+    class SsrList extends Component {
+      items = ssrSignal('items', []);
+      render() {
+        capturedSig = this.items;
+        return h('div', null, this.items.value.join(','));
+      }
+    }
     const r3 = dom.document.createElement('div');
     render(h(SsrList), r3);
     capturedSig.value.push('mutated');

@@ -1,10 +1,11 @@
+import { inject } from '@nulweld/web';
 import { Link } from '@nulweld/router';
-import { useI18n } from '@nulweld/i18n';
+import { I18N_TOKEN } from '@nulweld/i18n';
 import { RcBadge } from '@nulweld/ui';
 import { NulweldLogo } from './nulweld-logo.tsx';
 
 export function SiteFooter() {
-  const { t } = useI18n();
+  const { t } = inject(I18N_TOKEN);
 
   return (
     <footer class="nw-footer">

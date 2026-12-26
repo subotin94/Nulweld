@@ -5,11 +5,10 @@ import {
   ErrorBoundary,
   Show,
   For,
-  useId,
-  useSignal,
-  useComputed,
+  createId,
+  inject,
 } from '@nulweld/web';
-import { useI18n } from '@nulweld/i18n';
+import { I18N_TOKEN } from '@nulweld/i18n';
 import {
   IsEmail,
   IsEnum,
@@ -33,13 +32,13 @@ import {
   RcProgressBar,
   RcSelect,
   RcSlider,
-  useDialog,
-  useToast,
+  DIALOG_TOKEN,
+  TOAST_TOKEN,
 } from '@nulweld/ui';
 import type { DocDemoId } from '../data/docs.ts';
 
 // ---------------------------------------------------------------------------
-// 1. Real Decorated @Component Class + Hooks Signals Mini-Demo
+// 1. Real Decorated @Component Class + Signals Mini-Demo
 // ---------------------------------------------------------------------------
 
 @Component()
@@ -116,95 +115,106 @@ export class ReactiveScalerCard extends Component<{ compact?: boolean }> {
   }
 }
 
-export function SignalsMiniDemo() {
-  const mode = useSignal<'hooks' | 'class'>('hooks');
-  const count = useSignal(4);
-  const doubled = useComputed(() => count.value * 2);
-  const squared = useComputed(() => count.value * count.value);
+@Component()
+export class SignalsMiniDemo extends Component {
+  @Signal() mode: 'signals' | 'class' = 'signals';
+  @Signal() count: number = 4;
 
-  return (
-    <div class="nw-demo-box">
-      <div class="nw-demo-box-header">
-        <div class="nw-demo-box-title">
-          <RcIcon name="zap" size="16px" status="primary" />
-          <span>Fine-Grained Signals &amp; @Component Live</span>
-        </div>
-        <div class="nw-pill-toggle" role="group" aria-label="Reactivity syntax">
-          <button
-            type="button"
-            class={mode.value === 'hooks' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
-            aria-pressed={mode.value === 'hooks' ? 'true' : 'false'}
-            onClick={() => {
-              mode.value = 'hooks';
-            }}
-          >
-            Hooks
-          </button>
-          <button
-            type="button"
-            class={mode.value === 'class' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
-            aria-pressed={mode.value === 'class' ? 'true' : 'false'}
-            onClick={() => {
-              mode.value = 'class';
-            }}
-          >
-            @Component
-          </button>
-        </div>
-      </div>
+  @Computed()
+  get doubled(): number {
+    return this.count * 2;
+  }
 
-      {mode.value === 'class' ? (
-        <ReactiveScalerCard />
-      ) : (
-        <div class="nw-mini-scaler">
-          <div class="nw-mini-scaler-row">
-            <div class="nw-mini-scaler-controls">
-              <RcButton
-                variant="outline"
-                status="secondary"
-                size="sm"
-                onClick={() => {
-                  count.value = Math.max(0, count.value - 1);
-                }}
-              >
-                -1
-              </RcButton>
-              <span class="nw-mini-scaler-num">{count.value}</span>
-              <RcButton
-                variant="filled"
-                status="primary"
-                size="sm"
-                onClick={() => {
-                  count.value += 1;
-                }}
-              >
-                +1
-              </RcButton>
-              <RcButton
-                variant="ghost"
-                status="secondary"
-                size="sm"
-                onClick={() => {
-                  count.value = 4;
-                }}
-              >
-                Reset
-              </RcButton>
-            </div>
-            <div class="nw-mini-scaler-stats">
-              <RcBadge status="info" variant="outline">x2 = {doubled.value}</RcBadge>
-              <RcBadge status="primary" variant="outline">x² = {squared.value}</RcBadge>
-            </div>
+  @Computed()
+  get squared(): number {
+    return this.count * this.count;
+  }
+
+  render() {
+    return (
+      <div class="nw-demo-box">
+        <div class="nw-demo-box-header">
+          <div class="nw-demo-box-title">
+            <RcIcon name="zap" size="16px" status="primary" />
+            <span>Fine-Grained Signals &amp; @Component Live</span>
           </div>
-          <RcProgressBar value={Math.min(100, count.value * 10)} status="primary" showValue />
+          <div class="nw-pill-toggle" role="group" aria-label="Reactivity syntax">
+            <button
+              type="button"
+              class={this.mode === 'signals' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
+              aria-pressed={this.mode === 'signals' ? 'true' : 'false'}
+              onClick={() => {
+                this.mode = 'signals';
+              }}
+            >
+              signal()
+            </button>
+            <button
+              type="button"
+              class={this.mode === 'class' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
+              aria-pressed={this.mode === 'class' ? 'true' : 'false'}
+              onClick={() => {
+                this.mode = 'class';
+              }}
+            >
+              @Component
+            </button>
+          </div>
         </div>
-      )}
-    </div>
-  );
+
+        {this.mode === 'class' ? (
+          <ReactiveScalerCard />
+        ) : (
+          <div class="nw-mini-scaler">
+            <div class="nw-mini-scaler-row">
+              <div class="nw-mini-scaler-controls">
+                <RcButton
+                  variant="outline"
+                  status="secondary"
+                  size="sm"
+                  onClick={() => {
+                    this.count = Math.max(0, this.count - 1);
+                  }}
+                >
+                  -1
+                </RcButton>
+                <span class="nw-mini-scaler-num">{this.count}</span>
+                <RcButton
+                  variant="filled"
+                  status="primary"
+                  size="sm"
+                  onClick={() => {
+                    this.count += 1;
+                  }}
+                >
+                  +1
+                </RcButton>
+                <RcButton
+                  variant="ghost"
+                  status="secondary"
+                  size="sm"
+                  onClick={() => {
+                    this.count = 4;
+                  }}
+                >
+                  Reset
+                </RcButton>
+              </div>
+              <div class="nw-mini-scaler-stats">
+                <RcBadge status="info" variant="outline">x2 = {this.doubled}</RcBadge>
+                <RcBadge status="primary" variant="outline">x² = {this.squared}</RcBadge>
+              </div>
+            </div>
+            <RcProgressBar value={Math.min(100, this.count * 10)} status="primary" showValue />
+          </div>
+        )}
+      </div>
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
-// 2. Core Primitives Mini-Demo (<Show>, <For>, <ErrorBoundary>, useId)
+// 2. Core Primitives Mini-Demo (<Show>, <For>, <ErrorBoundary>, createId)
 // ---------------------------------------------------------------------------
 
 function ExplodingProbe({ explode }: { explode: boolean }) {
@@ -218,95 +228,98 @@ function ExplodingProbe({ explode }: { explode: boolean }) {
   );
 }
 
-export function PrimitivesMiniDemo() {
-  const fieldId = useId();
-  const showList = useSignal(true);
-  const triggerCrash = useSignal(false);
-  const items = useSignal([
+@Component()
+export class PrimitivesMiniDemo extends Component {
+  private readonly fieldId = createId();
+  @Signal() showList: boolean = true;
+  @Signal() triggerCrash: boolean = false;
+  @Signal() items: Array<{ id: string; label: string }> = [
     { id: 'sig', label: 'signal() / computed()' },
     { id: 'show', label: '<Show> & <For>' },
-    { id: 'eb', label: '<ErrorBoundary> + useId()' },
-  ]);
+    { id: 'eb', label: '<ErrorBoundary> + createId()' },
+  ];
 
-  return (
-    <div class="nw-demo-box">
-      <div class="nw-demo-box-header">
-        <div class="nw-demo-box-title">
-          <RcIcon name="shield" size="16px" status="primary" />
-          <span>&lt;Show&gt;, &lt;For&gt;, &lt;ErrorBoundary&gt; &amp; useId()</span>
+  render() {
+    return (
+      <div class="nw-demo-box">
+        <div class="nw-demo-box-header">
+          <div class="nw-demo-box-title">
+            <RcIcon name="shield" size="16px" status="primary" />
+            <span>&lt;Show&gt;, &lt;For&gt;, &lt;ErrorBoundary&gt; &amp; createId()</span>
+          </div>
+          <RcBadge status="info" variant="outline" size="sm">createId: {this.fieldId}</RcBadge>
         </div>
-        <RcBadge status="info" variant="outline" size="sm">useId: {fieldId}</RcBadge>
-      </div>
 
-      <div class="nw-row">
-        <RcButton
-          size="sm"
-          variant="outline"
-          status="secondary"
-          onClick={() => {
-            showList.value = !showList.value;
-          }}
-        >
-          {showList.value ? 'Hide <Show> List' : 'Reveal <Show> List'}
-        </RcButton>
-        <RcButton
-          size="sm"
-          variant="outline"
-          status="primary"
-          onClick={() => {
-            const nextNum = items.value.length + 1;
-            items.value = [...items.value, { id: `item-${nextNum}`, label: `Dynamic Node #${nextNum}` }];
-          }}
-        >
-          Append &lt;For&gt; Item
-        </RcButton>
-        <RcButton
-          size="sm"
-          variant="outline"
-          status="danger"
-          onClick={() => {
-            triggerCrash.value = true;
-          }}
-        >
-          Trigger Render Fault
-        </RcButton>
-      </div>
-
-      <Show
-        when={showList}
-        fallback={<p class="nw-muted">List hidden via &lt;Show fallback=&#123;...&#125;&gt;.</p>}
-      >
-        <div class="nw-chip-list">
-          <For each={items} keyFn={(item) => item.id}>
-            {(item) => (
-              <RcBadge status="primary" variant="outline">
-                {item.label}
-              </RcBadge>
-            )}
-          </For>
-        </div>
-      </Show>
-
-      <ErrorBoundary
-        resetKeys={[triggerCrash.value]}
-        fallback={(err, reset) => (
-          <RcAlert
-            status="danger"
-            title="ErrorBoundary Fallback Rendered"
-            action="Recover"
-            onAction={() => {
-              triggerCrash.value = false;
-              reset();
+        <div class="nw-row">
+          <RcButton
+            size="sm"
+            variant="outline"
+            status="secondary"
+            onClick={() => {
+              this.showList = !this.showList;
             }}
           >
-            {err instanceof Error ? err.message : String(err)}
-          </RcAlert>
-        )}
-      >
-        <ExplodingProbe explode={triggerCrash.value} />
-      </ErrorBoundary>
-    </div>
-  );
+            {this.showList ? 'Hide <Show> List' : 'Reveal <Show> List'}
+          </RcButton>
+          <RcButton
+            size="sm"
+            variant="outline"
+            status="primary"
+            onClick={() => {
+              const nextNum = this.items.length + 1;
+              this.items = [...this.items, { id: `item-${nextNum}`, label: `Dynamic Node #${nextNum}` }];
+            }}
+          >
+            Append &lt;For&gt; Item
+          </RcButton>
+          <RcButton
+            size="sm"
+            variant="outline"
+            status="danger"
+            onClick={() => {
+              this.triggerCrash = true;
+            }}
+          >
+            Trigger Render Fault
+          </RcButton>
+        </div>
+
+        <Show
+          when={this.showList}
+          fallback={<p class="nw-muted">List hidden via &lt;Show fallback=&#123;...&#125;&gt;.</p>}
+        >
+          <div class="nw-chip-list">
+            <For each={this.items} keyFn={(item) => item.id}>
+              {(item) => (
+                <RcBadge status="primary" variant="outline">
+                  {item.label}
+                </RcBadge>
+              )}
+            </For>
+          </div>
+        </Show>
+
+        <ErrorBoundary
+          resetKeys={[this.triggerCrash]}
+          fallback={(err, reset) => (
+            <RcAlert
+              status="danger"
+              title="ErrorBoundary Fallback Rendered"
+              action="Recover"
+              onAction={() => {
+                this.triggerCrash = false;
+                reset();
+              }}
+            >
+              {err instanceof Error ? err.message : String(err)}
+            </RcAlert>
+          )}
+        >
+          <ExplodingProbe explode={this.triggerCrash} />
+        </ErrorBoundary>
+      </div>
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -340,99 +353,102 @@ function readEvVal(ev: unknown): string {
   return (ev as { target?: { value?: string } } | null)?.target?.value ?? '';
 }
 
-export function SchemaMiniDemo() {
-  const service = useSignal('checkout-api');
-  const email = useSignal('ops@nulweld.dev');
-  const channel = useSignal('canary');
-  const replicas = useSignal('4');
-  const errors = useSignal<Array<{ property: string; message: string }>>([]);
-  const validated = useSignal<string | null>(null);
+@Component()
+export class SchemaMiniDemo extends Component {
+  @Signal() service: string = 'checkout-api';
+  @Signal() email: string = 'ops@nulweld.dev';
+  @Signal() channel: string = 'canary';
+  @Signal() replicas: string = '4';
+  @Signal() errors: Array<{ property: string; message: string }> = [];
+  @Signal() validated: string | null = null;
 
-  const runCheck = async () => {
+  private runCheck = async () => {
     const dto = plainToInstance(QuickReleaseDto, {
-      service: service.value,
-      ownerEmail: email.value,
-      channel: channel.value,
-      replicas: replicas.value,
+      service: this.service,
+      ownerEmail: this.email,
+      channel: this.channel,
+      replicas: this.replicas,
     });
     const issues = await validate(dto);
     if (issues.length > 0) {
-      errors.value = issues.map((issue) => ({
+      this.errors = issues.map((issue) => ({
         property: issue.property,
         message: Object.values(issue.constraints || {})[0] || 'Invalid value',
       }));
-      validated.value = null;
+      this.validated = null;
     } else {
-      errors.value = [];
-      validated.value = JSON.stringify(dto);
+      this.errors = [];
+      this.validated = JSON.stringify(dto);
     }
   };
 
-  return (
-    <div class="nw-demo-box">
-      <div class="nw-demo-box-header">
-        <div class="nw-demo-box-title">
-          <RcIcon name="shield" size="16px" status="success" />
-          <span>Live @nulweld/schema DTO Validator</span>
+  render() {
+    return (
+      <div class="nw-demo-box">
+        <div class="nw-demo-box-header">
+          <div class="nw-demo-box-title">
+            <RcIcon name="shield" size="16px" status="success" />
+            <span>Live @nulweld/schema DTO Validator</span>
+          </div>
+          <RcButton size="sm" status="primary" onClick={this.runCheck}>
+            Validate DTO
+          </RcButton>
         </div>
-        <RcButton size="sm" status="primary" onClick={runCheck}>
-          Validate DTO
-        </RcButton>
+
+        <div class="nw-form-grid-2">
+          <RcField label="Service (@MinLength(3))">
+            <RcInput
+              size="sm"
+              value={this.service}
+              onInput={(ev: Event) => {
+                this.service = readEvVal(ev);
+              }}
+            />
+          </RcField>
+          <RcField label="Owner (@IsEmail)">
+            <RcInput
+              size="sm"
+              value={this.email}
+              onInput={(ev: Event) => {
+                this.email = readEvVal(ev);
+              }}
+            />
+          </RcField>
+          <RcField label="Channel (@IsEnum)">
+            <RcSelect
+              size="sm"
+              value={this.channel}
+              options={RELEASE_CHANNELS.map((c) => ({ value: c, label: c }))}
+              onChange={(val: string) => {
+                this.channel = val;
+              }}
+            />
+          </RcField>
+          <RcField label="Replicas (@ToNumber @Min(1) @Max(64))">
+            <RcInput
+              size="sm"
+              value={this.replicas}
+              onInput={(ev: Event) => {
+                this.replicas = readEvVal(ev);
+              }}
+            />
+          </RcField>
+        </div>
+
+        {this.errors.length > 0 ? (
+          <RcAlert status="danger" title={`${this.errors.length} validation error(s)`}>
+            {this.errors.map((e) => `${e.property}: ${e.message}`).join(' · ')}
+          </RcAlert>
+        ) : null}
+
+        {this.validated ? (
+          <RcAlert status="success" title="DTO Validated & Coerced">
+            <span class="nw-mono">{this.validated}</span>
+          </RcAlert>
+        ) : null}
       </div>
-
-      <div class="nw-form-grid-2">
-        <RcField label="Service (@MinLength(3))">
-          <RcInput
-            size="sm"
-            value={service.value}
-            onInput={(ev: Event) => {
-              service.value = readEvVal(ev);
-            }}
-          />
-        </RcField>
-        <RcField label="Owner (@IsEmail)">
-          <RcInput
-            size="sm"
-            value={email.value}
-            onInput={(ev: Event) => {
-              email.value = readEvVal(ev);
-            }}
-          />
-        </RcField>
-        <RcField label="Channel (@IsEnum)">
-          <RcSelect
-            size="sm"
-            value={channel.value}
-            options={RELEASE_CHANNELS.map((c) => ({ value: c, label: c }))}
-            onChange={(val: string) => {
-              channel.value = val;
-            }}
-          />
-        </RcField>
-        <RcField label="Replicas (@ToNumber @Min(1) @Max(64))">
-          <RcInput
-            size="sm"
-            value={replicas.value}
-            onInput={(ev: Event) => {
-              replicas.value = readEvVal(ev);
-            }}
-          />
-        </RcField>
-      </div>
-
-      {errors.value.length > 0 ? (
-        <RcAlert status="danger" title={`${errors.value.length} validation error(s)`}>
-          {errors.value.map((e) => `${e.property}: ${e.message}`).join(' · ')}
-        </RcAlert>
-      ) : null}
-
-      {validated.value ? (
-        <RcAlert status="success" title="DTO Validated & Coerced">
-          <span class="nw-mono">{validated.value}</span>
-        </RcAlert>
-      ) : null}
-    </div>
-  );
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -440,7 +456,7 @@ export function SchemaMiniDemo() {
 // ---------------------------------------------------------------------------
 
 export function I18nMiniDemo() {
-  const { locale, setLocale, formatCurrency, formatNumber, formatDate } = useI18n();
+  const { locale, setLocale, formatCurrency, formatNumber, formatDate } = inject(I18N_TOKEN);
   const sampleDate = new Date('2026-06-15T10:30:00Z');
 
   return (
@@ -487,73 +503,69 @@ export function I18nMiniDemo() {
 // 5. Overlays (Toast + Dialog) Mini-Demo
 // ---------------------------------------------------------------------------
 
-export function OverlaysMiniDemo() {
-  let toast: ReturnType<typeof useToast> | null = null;
-  let dialog: ReturnType<typeof useDialog> | null = null;
-  try {
-    toast = useToast();
-    dialog = useDialog();
-  } catch {
-    toast = null;
-    dialog = null;
-  }
-  const lastDecision = useSignal<string>('No confirmation triggered yet.');
+@Component()
+export class OverlaysMiniDemo extends Component {
+  private readonly toast = inject(TOAST_TOKEN, { optional: true });
+  private readonly dialog = inject(DIALOG_TOKEN, { optional: true });
+  @Signal() lastDecision: string = 'No confirmation triggered yet.';
 
-  return (
-    <div class="nw-demo-box">
-      <div class="nw-demo-box-header">
-        <div class="nw-demo-box-title">
-          <RcIcon name="bell" size="16px" status="primary" />
-          <span>Native &lt;dialog&gt; &amp; Reactive Toast Service</span>
+  render() {
+    return (
+      <div class="nw-demo-box">
+        <div class="nw-demo-box-header">
+          <div class="nw-demo-box-title">
+            <RcIcon name="bell" size="16px" status="primary" />
+            <span>Native &lt;dialog&gt; &amp; Reactive Toast Service</span>
+          </div>
+          <RcBadge status="success" variant="outline" size="sm">Zero CDK</RcBadge>
         </div>
-        <RcBadge status="success" variant="outline" size="sm">Zero CDK</RcBadge>
-      </div>
 
-      <div class="nw-row">
-        <RcButton
-          size="sm"
-          status="primary"
-          onClick={() => {
-            toast?.show({
-              title: 'Nulweld UI Toast',
-              message: 'Dispatched reactively via useToast() with zero external code.',
-              status: 'info',
-              durationMs: 3200,
-            });
-          }}
-        >
-          Trigger Toast
-        </RcButton>
-        <RcButton
-          size="sm"
-          variant="outline"
-          status="secondary"
-          onClick={async () => {
-            if (!dialog) return;
-            const ok = await dialog.confirm({
-              title: 'Publish Zero-Dep Release?',
-              message: 'This confirmation runs on the browser native <dialog> top layer.',
-              confirmText: 'Confirm',
-              cancelText: 'Cancel',
-              status: 'primary',
-            });
-            lastDecision.value = ok ? 'Confirmed via native <dialog>!' : 'Cancelled by user.';
-            if (ok) {
-              toast?.show({
-                title: 'Confirmed',
-                message: 'Native <dialog> returned true.',
-                status: 'success',
-                durationMs: 2500,
+        <div class="nw-row">
+          <RcButton
+            size="sm"
+            status="primary"
+            onClick={() => {
+              this.toast?.show({
+                title: 'Nulweld UI Toast',
+                message: 'Dispatched reactively via inject(TOAST_TOKEN) with zero external code.',
+                status: 'info',
+                durationMs: 3200,
               });
-            }
-          }}
-        >
-          Open Confirm Dialog
-        </RcButton>
-        <span class="nw-muted">{lastDecision.value}</span>
+            }}
+          >
+            Trigger Toast
+          </RcButton>
+          <RcButton
+            size="sm"
+            variant="outline"
+            status="secondary"
+            onClick={async () => {
+              if (!this.dialog) return;
+              const ok = await this.dialog.confirm({
+                title: 'Publish Zero-Dep Release?',
+                message: 'This confirmation runs on the browser native <dialog> top layer.',
+                confirmText: 'Confirm',
+                cancelText: 'Cancel',
+                status: 'primary',
+              });
+              this.lastDecision = ok ? 'Confirmed via native <dialog>!' : 'Cancelled by user.';
+              if (ok) {
+                this.toast?.show({
+                  title: 'Confirmed',
+                  message: 'Native <dialog> returned true.',
+                  status: 'success',
+                  durationMs: 2500,
+                });
+              }
+            }}
+          >
+            Open Confirm Dialog
+          </RcButton>
+          <span class="nw-muted">{this.lastDecision}</span>
+        </div>
       </div>
-    </div>
-  );
+    );
+  }
 }
 
 export function DocEmbeddedDemo({ demoId }: { demoId: DocDemoId }) {

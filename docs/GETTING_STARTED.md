@@ -2,7 +2,7 @@
 
 Nulweld is a **zero-dependency, native-ESM, full-stack web application framework** for **Node.js 24 LTS** and modern browsers. Out of the box, it combines:
 
-- **Frontend:** Fine-grained Signals, VDOM, Hooks, SSR/Hydration (`@nulweld/web`), SPA routing (`@nulweld/router`), i18n (`@nulweld/i18n`), typed RPC HTTP client (`@nulweld/http`), 30 Fluent UI components (`@nulweld/ui` + `@nulweld/styles`), and native `.tsx` + `.scss` compilers (`@nulweld/cli`).
+- **Frontend:** Fine-grained Signals, VDOM, Class Components (`@Component`, `@Signal`, `@Computed`, `@Effect`, `inject()`), SSR/Hydration (`@nulweld/web`), SPA routing (`@nulweld/router`), i18n (`@nulweld/i18n`), typed RPC HTTP client (`@nulweld/http`), 30 Fluent UI components (`@nulweld/ui` + `@nulweld/styles`), and native `.tsx` + `.scss` compilers (`@nulweld/cli`).
 - **Validation:** Isomorphic fluent validation, coercion, `Infer<T>`, Standard Schema v1 (`~standard`), introspection, and JSON Schema export (`@nulweld/schema`).
 - **Database:** Standalone TypeORM-inspired Data Mapper ORM (`@nulweld/orm`) with built-in zero-dependency SQLite (`node:sqlite`), PostgreSQL, and MySQL drivers.
 - **Backend:** NestJS-inspired DI/module server (`@nulweld/server`) with Radix/`URLPattern` routing, Guards/Interceptors/Pipes/Filters, Auth & RBAC, SSE, RFC 6455 WebSockets, Scheduler, Health, and optional zero-dep decorators.
@@ -356,9 +356,9 @@ app.logger.info(`Server ready at ${info.url}`);
 ### Step 4 — Call the API with `@nulweld/http` (`web/app.tsx`)
 
 ```tsx
-import { createApp, useEffect, useSignal } from '@nulweld/web';
+import { Component, Signal, createApp, inject } from '@nulweld/web';
 import { createTypedClient, HttpError } from '@nulweld/http';
-import { nulweldUI, RcButton, RcCard, RcInput, RcLayout, useToast } from '@nulweld/ui';
+import { nulweldUI, RcButton, RcCard, RcInput, RcLayout, TOAST_TOKEN } from '@nulweld/ui';
 
 interface TaskDto {
   id: string;
@@ -406,61 +406,65 @@ const api = createTypedClient<TasksApi>({
   },
 });
 
-function TasksPage() {
-  const tasks = useSignal<TaskDto[]>([]);
-  const title = useSignal('');
-  const toast = useToast();
+@Component()
+class TasksPage extends Component {
+  private readonly toast = inject(TOAST_TOKEN);
 
-  async function load() {
-    const res = await api.tasks.list({ query: { page: 1, pageSize: 20 } });
-    tasks.value = res.items;
+  @Signal() tasks: TaskDto[] = [];
+  @Signal() title: string = '';
+
+  afterViewInit() {
+    void this.load();
   }
 
-  async function addTask(ev: Event) {
+  private async load() {
+    const res = await api.tasks.list({ query: { page: 1, pageSize: 20 } });
+    this.tasks = res.items;
+  }
+
+  private addTask = async (ev: Event) => {
     ev.preventDefault();
     try {
-      await api.tasks.create({ body: { title: title.value, priority: 2 } });
-      title.value = '';
-      await load();
+      await api.tasks.create({ body: { title: this.title, priority: 2 } });
+      this.title = '';
+      await this.load();
     } catch (err) {
       const msg = err instanceof HttpError ? err.body?.detail || err.message : String(err);
-      toast.show({ title: 'Error', message: msg, status: 'danger' });
+      this.toast.show({ title: 'Error', message: msg, status: 'danger' });
     }
+  };
+
+  render() {
+    return (
+      <RcLayout>
+        <RcCard title="Tasks">
+          <form onSubmit={this.addTask}>
+            <RcInput
+              value={this.title}
+              placeholder="New task title"
+              onInput={(e: any) => { this.title = e.target.value; }}
+            />
+            <RcButton type="submit" status="primary">Add</RcButton>
+          </form>
+          <ul>
+            {this.tasks.map((t) => (
+              <li key={t.id}>
+                {t.title} ({t.status})
+                <RcButton
+                  size="sm"
+                  variant="ghost"
+                  status="danger"
+                  onClick={() => api.tasks.remove({ params: { id: t.id } }).then(() => this.load())}
+                >
+                  Delete
+                </RcButton>
+              </li>
+            ))}
+          </ul>
+        </RcCard>
+      </RcLayout>
+    );
   }
-
-  useEffect(() => {
-    void load();
-  }, []);
-
-  return (
-    <RcLayout>
-      <RcCard title="Tasks">
-        <form onSubmit={addTask}>
-          <RcInput
-            value={title.value}
-            placeholder="New task title"
-            onInput={(e: any) => { title.value = e.target.value; }}
-          />
-          <RcButton type="submit" status="primary">Add</RcButton>
-        </form>
-        <ul>
-          {tasks.value.map((t) => (
-            <li key={t.id}>
-              {t.title} ({t.status})
-              <RcButton
-                size="sm"
-                variant="ghost"
-                status="danger"
-                onClick={() => api.tasks.remove({ params: { id: t.id } }).then(load)}
-              >
-                Delete
-              </RcButton>
-            </li>
-          ))}
-        </ul>
-      </RcCard>
-    </RcLayout>
-  );
 }
 
 createApp(TasksPage).use(nulweldUI({ theme: 'default' })).mount('#app');

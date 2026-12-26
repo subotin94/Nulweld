@@ -17,7 +17,7 @@ import {
   Inject,
   createApp,
   createToken,
-  useInject,
+  inject,
   render,
   renderToString,
   hydrate,
@@ -317,7 +317,7 @@ describe('@nulweld/web Class Components, Reactive Decorators, DI & jsx-runtime',
     const OrdersView = __applyClassDecorators([Component()], OrdersViewBase);
 
     function FunctionalBadge() {
-      const store = useInject(OrdersStore);
+      const store = inject(OrdersStore);
       return h('span', { id: 'fn-view' }, String(store.items.length));
     }
 
@@ -685,7 +685,7 @@ describe('@nulweld/web Class Components, Reactive Decorators, DI & jsx-runtime',
     const TelemetryStore = __applyClassDecorators([Injectable()], TelemetryStoreBase);
 
     function SsrRoot() {
-      const store = useInject(TelemetryStore);
+      const store = inject(TelemetryStore);
       return h('span', null, `ticks=${store.ticks}`);
     }
 

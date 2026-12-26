@@ -18,15 +18,15 @@
 import {
   h,
   Fragment,
+  Component,
+  signal,
+  batch,
+  inject,
   createApp,
-  useState,
-  useEffect,
-  useMemo,
-  useRef,
 } from '../../core/index.js';
 import {
   nulweldUI,
-  useTheme,
+  THEME_TOKEN,
   applyThemeClass,
   RcNavbar,
   RcNavbarBrand,
@@ -337,126 +337,136 @@ function MethodBadge({ method }) {
  *   personas: any[],
  * }} props
  */
-function AuthBar({ token, onTokenChange, customHeadersText, onCustomHeadersChange, personas }) {
-  const [showToken, setShowToken] = useState(false);
-  const [showExtraHeaders, setShowExtraHeaders] = useState(false);
+class AuthBar extends Component {
+  showToken = signal(false);
+  showExtraHeaders = signal(false);
 
-  const hasToken = Boolean(token && token.trim());
-  const extraCount = Object.keys(parseCustomHeaders(customHeadersText)).length;
+  render() {
+    const { token, onTokenChange, customHeadersText, onCustomHeadersChange, personas } = this.props;
+    const showToken = this.showToken.value;
+    const showExtraHeaders = this.showExtraHeaders.value;
 
-  return h(
-    'div',
-    { class: 'dt-auth-bar', role: 'region', 'aria-label': 'Global Authentication Bar' },
-    h(
-      'span',
-      { class: 'dt-auth-label' },
-      h(RcIcon, { name: 'shield', size: 'sm', status: hasToken ? 'success' : 'basic' }),
-      'Bearer Token',
-    ),
-    h(
+    const hasToken = Boolean(token && token.trim());
+    const extraCount = Object.keys(parseCustomHeaders(customHeadersText)).length;
+
+    return h(
       'div',
-      { class: 'dt-auth-input-wrap' },
-      h(RcInput, {
-        size: 'sm',
-        type: showToken ? 'text' : 'password',
-        value: token,
-        placeholder: 'Paste JWT / Bearer token (persisted in sessionStorage)...',
-        'aria-label': 'Global Bearer Token',
-        onInput: (/** @type {any} */ e) => onTokenChange(e?.target?.value ?? ''),
-      }),
+      { class: 'dt-auth-bar', role: 'region', 'aria-label': 'Global Authentication Bar' },
+      h(
+        'span',
+        { class: 'dt-auth-label' },
+        h(RcIcon, { name: 'shield', size: 'sm', status: hasToken ? 'success' : 'basic' }),
+        'Bearer Token',
+      ),
+      h(
+        'div',
+        { class: 'dt-auth-input-wrap' },
+        h(RcInput, {
+          size: 'sm',
+          type: showToken ? 'text' : 'password',
+          value: token,
+          placeholder: 'Paste JWT / Bearer token (persisted in sessionStorage)...',
+          'aria-label': 'Global Bearer Token',
+          onInput: (/** @type {any} */ e) => onTokenChange(e?.target?.value ?? ''),
+        }),
+        h(
+          RcButton,
+          {
+            size: 'sm',
+            variant: 'ghost',
+            status: 'secondary',
+            onClick: () => {
+              this.showToken.value = !this.showToken.peek();
+            },
+          },
+          showToken ? 'Hide' : 'Show',
+        ),
+        hasToken
+          ? h(
+              RcButton,
+              {
+                size: 'sm',
+                variant: 'ghost',
+                status: 'danger',
+                onClick: () => onTokenChange(''),
+              },
+              'Clear',
+            )
+          : null,
+      ),
       h(
         RcButton,
         {
           size: 'sm',
-          variant: 'ghost',
+          variant: 'outline',
           status: 'secondary',
-          onClick: () => setShowToken((v) => !v),
+          onClick: () => {
+            this.showExtraHeaders.value = !this.showExtraHeaders.peek();
+          },
         },
-        showToken ? 'Hide' : 'Show',
+        extraCount > 0 ? `Headers (${extraCount})` : 'Global Headers',
       ),
-      hasToken
+      Array.isArray(personas) && personas.length > 0
         ? h(
-            RcButton,
-            {
-              size: 'sm',
-              variant: 'ghost',
-              status: 'danger',
-              onClick: () => onTokenChange(''),
-            },
-            'Clear',
+            'div',
+            { class: 'dt-personas' },
+            h('span', { class: 'dt-muted' }, 'Personas:'),
+            ...personas.map((p, idx) => {
+              const normCur = normalizeBearerToken(token);
+              const normPersona = normalizeBearerToken(p.token || '');
+              const isActive = Boolean(normCur && normPersona && normCur === normPersona);
+              return h(
+                RcChip,
+                {
+                  key: `${p.label}-${idx}`,
+                  size: 'sm',
+                  status: isActive ? 'primary' : 'default',
+                  selected: isActive,
+                  onClick: () => {
+                    onTokenChange(p.token || '');
+                    if (p.headers && Object.keys(p.headers).length > 0) {
+                      onCustomHeadersChange(JSON.stringify(p.headers, null, 2));
+                    } else {
+                      onCustomHeadersChange('');
+                    }
+                  },
+                },
+                p.label,
+              );
+            }),
           )
         : null,
-    ),
-    h(
-      RcButton,
-      {
-        size: 'sm',
-        variant: 'outline',
-        status: 'secondary',
-        onClick: () => setShowExtraHeaders((v) => !v),
-      },
-      extraCount > 0 ? `Headers (${extraCount})` : 'Global Headers',
-    ),
-    Array.isArray(personas) && personas.length > 0
-      ? h(
-          'div',
-          { class: 'dt-personas' },
-          h('span', { class: 'dt-muted' }, 'Personas:'),
-          ...personas.map((p, idx) => {
-            const normCur = normalizeBearerToken(token);
-            const normPersona = normalizeBearerToken(p.token || '');
-            const isActive = Boolean(normCur && normPersona && normCur === normPersona);
-            return h(
-              RcChip,
-              {
-                key: `${p.label}-${idx}`,
-                size: 'sm',
-                status: isActive ? 'primary' : 'default',
-                selected: isActive,
-                onClick: () => {
-                  onTokenChange(p.token || '');
-                  if (p.headers && Object.keys(p.headers).length > 0) {
-                    onCustomHeadersChange(JSON.stringify(p.headers, null, 2));
-                  } else {
-                    onCustomHeadersChange('');
-                  }
-                },
-              },
-              p.label,
-            );
-          }),
-        )
-      : null,
-    h(
-      'div',
-      { class: 'dt-auth-status' },
       h(
-        RcBadge,
-        { status: hasToken ? 'success' : 'default', size: 'sm' },
-        hasToken ? 'Bearer Active' : 'No Auth Token',
+        'div',
+        { class: 'dt-auth-status' },
+        h(
+          RcBadge,
+          { status: hasToken ? 'success' : 'default', size: 'sm' },
+          hasToken ? 'Bearer Active' : 'No Auth Token',
+        ),
       ),
-    ),
-    showExtraHeaders
-      ? h(
-          'div',
-          { style: { width: '100%', paddingTop: '0.35rem' } },
-          h(
-            RcField,
-            {
-              label: 'Global Custom Headers (JSON object or Key: Value lines, stored in sessionStorage)',
-              hint: 'Sent with every Try-It-Out request and reflected in code snippets.',
-            },
-            h('textarea', {
-              class: 'dt-code-editor',
-              style: { minHeight: '4.5rem' },
-              value: customHeadersText,
-              placeholder: 'X-Tenant-Id: tenant-1\nX-Correlation-Id: dev-local',
-              onInput: (/** @type {any} */ e) => onCustomHeadersChange(e?.target?.value ?? ''),
-            }),
-          ),
-        )
-      : null,
-  );
+      showExtraHeaders
+        ? h(
+            'div',
+            { style: { width: '100%', paddingTop: '0.35rem' } },
+            h(
+              RcField,
+              {
+                label: 'Global Custom Headers (JSON object or Key: Value lines, stored in sessionStorage)',
+                hint: 'Sent with every Try-It-Out request and reflected in code snippets.',
+              },
+              h('textarea', {
+                class: 'dt-code-editor',
+                style: { minHeight: '4.5rem' },
+                value: customHeadersText,
+                placeholder: 'X-Tenant-Id: tenant-1\nX-Correlation-Id: dev-local',
+                onInput: (/** @type {any} */ e) => onCustomHeadersChange(e?.target?.value ?? ''),
+              }),
+            ),
+          )
+        : null,
+    );
+  }
 }
 
 // ============================================================================
@@ -555,77 +565,67 @@ function SchemaFieldControl({ fieldKey, desc, value, error, onChange }) {
  *   globalHeaders: Record<string, string>,
  * }} props
  */
-function RouteInspector({ route, authToken, globalHeaders }) {
-  const pathParamNames = useMemo(() => {
+class RouteInspector extends Component {
+  paramValues = signal(/** @type {Record<string, string>} */ ({}));
+  queryValues = signal(/** @type {Record<string, string>} */ ({}));
+  headerValues = signal(/** @type {Record<string, string>} */ ({}));
+  bodyMode = signal(/** @type {'form' | 'json'} */ ('json'));
+  bodyFormValues = signal(/** @type {Record<string, string>} */ ({}));
+  bodyJsonText = signal('');
+  bypassValidation = signal(false);
+
+  sending = signal(false);
+  responseState = signal(/** @type {any} */ (null));
+  responseTab = signal(/** @type {'body' | 'headers'} */ ('body'));
+  snippetTab = signal(/** @type {'http' | 'fetch' | 'curl'} */ ('http'));
+  copiedLabel = signal('');
+  /** @type {AbortController | null} */
+  abortController = null;
+  requestSeq = 0;
+
+  _abortPending() {
+    if (this.abortController) {
+      try {
+        this.abortController.abort();
+      } catch {
+        // ignore
+      }
+      this.abortController = null;
+    }
+    this.requestSeq += 1;
+  }
+
+  /** @param {any} route */
+  _resetForRoute(route) {
+    this._abortPending();
+
     const fromPath = extractPathParamNames(route?.fullPath || '');
     const fromSchema =
       route?.schemas?.params?.kind === 'object' && route.schemas.params.fields
         ? Object.keys(route.schemas.params.fields)
         : [];
-    return [...new Set([...fromPath, ...fromSchema])];
-  }, [route?.id]);
-
-  const queryFieldEntries = useMemo(() => {
-    if (route?.schemas?.query?.kind === 'object' && route.schemas.query.fields) {
-      return Object.entries(route.schemas.query.fields);
-    }
-    return [];
-  }, [route?.id]);
-
-  const headerFieldEntries = useMemo(() => {
-    if (route?.schemas?.headers?.kind === 'object' && route.schemas.headers.fields) {
-      return Object.entries(route.schemas.headers.fields);
-    }
-    return [];
-  }, [route?.id]);
-
-  const supportsBody = useMemo(() => {
-    const m = String(route?.method || 'GET').toUpperCase();
-    return Boolean(route?.schemas?.body) || ['POST', 'PUT', 'PATCH', 'DELETE'].includes(m);
-  }, [route?.id]);
-
-  const bodyIsObjectSchema = Boolean(
-    route?.schemas?.body?.kind === 'object' &&
-    route.schemas.body.fields &&
-    Object.keys(route.schemas.body.fields).length > 0
-  );
-
-  const initialBodyText = useMemo(() => {
-    if (!route?.schemas?.body) return '';
-    try {
-      return JSON.stringify(buildExampleValue(route.schemas.body), null, 2);
-    } catch {
-      return '{}';
-    }
-  }, [route?.id]);
-
-  const [paramValues, setParamValues] = useState(/** @type {Record<string, string>} */ ({}));
-  const [queryValues, setQueryValues] = useState(/** @type {Record<string, string>} */ ({}));
-  const [headerValues, setHeaderValues] = useState(/** @type {Record<string, string>} */ ({}));
-  const [bodyMode, setBodyMode] = useState(/** @type {'form' | 'json'} */ (bodyIsObjectSchema ? 'form' : 'json'));
-  const [bodyFormValues, setBodyFormValues] = useState(/** @type {Record<string, string>} */ ({}));
-  const [bodyJsonText, setBodyJsonText] = useState(initialBodyText);
-  const [bypassValidation, setBypassValidation] = useState(false);
-
-  const [sending, setSending] = useState(false);
-  const [responseState, setResponseState] = useState(/** @type {any} */ (null));
-  const [responseTab, setResponseTab] = useState(/** @type {'body' | 'headers'} */ ('body'));
-  const [snippetTab, setSnippetTab] = useState(/** @type {'http' | 'fetch' | 'curl'} */ ('http'));
-  const [copiedLabel, setCopiedLabel] = useState('');
-  const abortRef = useRef(/** @type {AbortController | null} */ (null));
-  const requestSeqRef = useRef(0);
-
-  // Reset form state & abort in-flight request whenever the selected route changes or unmounts
-  useEffect(() => {
-    if (abortRef.current) {
+    const pathParamNames = [...new Set([...fromPath, ...fromSchema])];
+    const queryFieldEntries =
+      route?.schemas?.query?.kind === 'object' && route.schemas.query.fields
+        ? Object.entries(route.schemas.query.fields)
+        : [];
+    const headerFieldEntries =
+      route?.schemas?.headers?.kind === 'object' && route.schemas.headers.fields
+        ? Object.entries(route.schemas.headers.fields)
+        : [];
+    const bodyIsObjectSchema = Boolean(
+      route?.schemas?.body?.kind === 'object' &&
+      route.schemas.body.fields &&
+      Object.keys(route.schemas.body.fields).length > 0
+    );
+    let initialBodyText = '';
+    if (route?.schemas?.body) {
       try {
-        abortRef.current.abort();
+        initialBodyText = JSON.stringify(buildExampleValue(route.schemas.body), null, 2);
       } catch {
-        // ignore
+        initialBodyText = '{}';
       }
-      abortRef.current = null;
     }
-    requestSeqRef.current += 1;
 
     /** @type {Record<string, string>} */
     const nextParams = {};
@@ -657,7 +657,7 @@ function RouteInspector({ route, authToken, globalHeaders }) {
     const nextBodyForm = {};
     if (bodyIsObjectSchema) {
       const ex = buildExampleValue(route.schemas.body) || {};
-      for (const [key, fd] of Object.entries(route.schemas.body.fields)) {
+      for (const [key] of Object.entries(route.schemas.body.fields)) {
         const val = Object.prototype.hasOwnProperty.call(ex, key) ? ex[key] : undefined;
         if (val !== undefined && val !== null) {
           nextBodyForm[key] = typeof val === 'object' ? JSON.stringify(val) : String(val);
@@ -667,727 +667,788 @@ function RouteInspector({ route, authToken, globalHeaders }) {
       }
     }
 
-    setParamValues(nextParams);
-    setQueryValues(nextQuery);
-    setHeaderValues(nextHeaders);
-    setBodyFormValues(nextBodyForm);
-    setBodyJsonText(initialBodyText);
-    setBodyMode(bodyIsObjectSchema ? 'form' : 'json');
-    setBypassValidation(false);
-    setSending(false);
-    setResponseState(null);
-    setCopiedLabel('');
+    batch(() => {
+      this.paramValues.value = nextParams;
+      this.queryValues.value = nextQuery;
+      this.headerValues.value = nextHeaders;
+      this.bodyFormValues.value = nextBodyForm;
+      this.bodyJsonText.value = initialBodyText;
+      this.bodyMode.value = bodyIsObjectSchema ? 'form' : 'json';
+      this.bypassValidation.value = false;
+      this.sending.value = false;
+      this.responseState.value = null;
+      this.copiedLabel.value = '';
+    });
+  }
 
-    return () => {
-      if (abortRef.current) {
+  onInit() {
+    this._resetForRoute(this.props.route);
+  }
+
+  /** @param {any} changes */
+  onChanges(changes) {
+    if (
+      changes.route &&
+      !changes.route.firstChange &&
+      changes.route.previousValue?.id !== changes.route.currentValue?.id
+    ) {
+      this._resetForRoute(changes.route.currentValue);
+    }
+  }
+
+  onDestroy() {
+    this._abortPending();
+  }
+
+  render() {
+    const { route, authToken, globalHeaders } = this.props;
+
+    const fromPath = extractPathParamNames(route?.fullPath || '');
+    const fromSchema =
+      route?.schemas?.params?.kind === 'object' && route.schemas.params.fields
+        ? Object.keys(route.schemas.params.fields)
+        : [];
+    const pathParamNames = [...new Set([...fromPath, ...fromSchema])];
+
+    const queryFieldEntries =
+      route?.schemas?.query?.kind === 'object' && route.schemas.query.fields
+        ? Object.entries(route.schemas.query.fields)
+        : [];
+
+    const headerFieldEntries =
+      route?.schemas?.headers?.kind === 'object' && route.schemas.headers.fields
+        ? Object.entries(route.schemas.headers.fields)
+        : [];
+
+    const upperRouteMethod = String(route?.method || 'GET').toUpperCase();
+    const supportsBody =
+      Boolean(route?.schemas?.body) || ['POST', 'PUT', 'PATCH', 'DELETE'].includes(upperRouteMethod);
+
+    const bodyIsObjectSchema = Boolean(
+      route?.schemas?.body?.kind === 'object' &&
+      route.schemas.body.fields &&
+      Object.keys(route.schemas.body.fields).length > 0
+    );
+
+    let initialBodyText = '';
+    if (route?.schemas?.body) {
+      try {
+        initialBodyText = JSON.stringify(buildExampleValue(route.schemas.body), null, 2);
+      } catch {
+        initialBodyText = '{}';
+      }
+    }
+
+    const paramValues = this.paramValues.value;
+    const queryValues = this.queryValues.value;
+    const headerValues = this.headerValues.value;
+    const bodyMode = this.bodyMode.value;
+    const bodyFormValues = this.bodyFormValues.value;
+    const bodyJsonText = this.bodyJsonText.value;
+    const bypassValidation = this.bypassValidation.value;
+    const sending = this.sending.value;
+    const responseState = this.responseState.value;
+    const responseTab = this.responseTab.value;
+    const snippetTab = this.snippetTab.value;
+    const copiedLabel = this.copiedLabel.value;
+
+    // Compute effective body JSON text (synced from Form mode when active)
+    const effectiveBody = (() => {
+      if (!supportsBody) return { text: '', parsed: undefined, jsonError: null };
+      if (bodyMode === 'form' && bodyIsObjectSchema) {
+        /** @type {Record<string, any>} */
+        const obj = {};
+        for (const [key, fd] of Object.entries(route.schemas.body.fields)) {
+          const coerced = coerceFormInput(bodyFormValues[key], fd);
+          if (coerced !== undefined) {
+            obj[key] = coerced;
+          }
+        }
+        return { text: JSON.stringify(obj, null, 2), parsed: obj, jsonError: null };
+      }
+      const raw = String(bodyJsonText || '').trim();
+      if (!raw) return { text: '', parsed: undefined, jsonError: null };
+      try {
+        return { text: raw, parsed: JSON.parse(raw), jsonError: null };
+      } catch (err) {
+        return {
+          text: raw,
+          parsed: undefined,
+          jsonError: err instanceof Error ? err.message : 'Invalid JSON syntax',
+        };
+      }
+    })();
+
+    // Compute live validation issues across params, query, headers, and body
+    const validation = (() => {
+      /** @type {Record<string, string>} */
+      const paramErrors = {};
+      /** @type {Record<string, string>} */
+      const queryErrors = {};
+      /** @type {Record<string, string>} */
+      const headerErrors = {};
+      /** @type {Record<string, string>} */
+      const bodyErrors = {};
+      /** @type {Array<{ section: string, path: string, message: string }>} */
+      const allIssues = [];
+
+      const paramSchemaFields = route?.schemas?.params?.fields || {};
+      for (const key of pathParamNames) {
+        const rawVal = paramValues[key];
+        const fd = paramSchemaFields[key];
+        if (rawVal === undefined || String(rawVal).trim() === '') {
+          paramErrors[key] = 'Path parameter is required';
+          allIssues.push({ section: 'params', path: key, message: 'Path parameter is required' });
+        } else if (fd) {
+          const coerced = coerceFormInput(rawVal, fd);
+          const res = validateDescriptorValue(fd, coerced, [key]);
+          if (!res.ok) {
+            paramErrors[key] = res.issues[0].message;
+            for (const iss of res.issues) {
+              allIssues.push({ section: 'params', path: iss.path.join('.') || key, message: iss.message });
+            }
+          }
+        }
+      }
+
+      for (const [key, fd] of queryFieldEntries) {
+        const coerced = coerceFormInput(queryValues[key], fd);
+        const res = validateDescriptorValue(fd, coerced, [key]);
+        if (!res.ok) {
+          queryErrors[key] = res.issues[0].message;
+          for (const iss of res.issues) {
+            allIssues.push({ section: 'query', path: iss.path.join('.') || key, message: iss.message });
+          }
+        }
+      }
+
+      for (const [key, fd] of headerFieldEntries) {
+        const coerced = coerceFormInput(headerValues[key], fd);
+        const res = validateDescriptorValue(fd, coerced, [key]);
+        if (!res.ok) {
+          headerErrors[key] = res.issues[0].message;
+          for (const iss of res.issues) {
+            allIssues.push({ section: 'headers', path: iss.path.join('.') || key, message: iss.message });
+          }
+        }
+      }
+
+      if (supportsBody) {
+        if (effectiveBody.jsonError) {
+          allIssues.push({ section: 'body', path: 'json', message: effectiveBody.jsonError });
+        } else if (route?.schemas?.body) {
+          const res = validateDescriptorValue(route.schemas.body, effectiveBody.parsed, []);
+          if (!res.ok) {
+            for (const iss of res.issues) {
+              const p = iss.path.join('.') || 'body';
+              if (!bodyErrors[p]) bodyErrors[p] = iss.message;
+              allIssues.push({ section: 'body', path: p, message: iss.message });
+            }
+          }
+        }
+      }
+
+      return {
+        ok: allIssues.length === 0,
+        paramErrors,
+        queryErrors,
+        headerErrors,
+        bodyErrors,
+        allIssues,
+      };
+    })();
+
+    const cleanToken = normalizeBearerToken(authToken);
+    const bearerLayer = cleanToken ? { Authorization: `Bearer ${cleanToken}` } : null;
+    const mergedHeaders = mergeHeadersCaseInsensitive(globalHeaders, bearerLayer, headerValues);
+
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+        ? window.location.origin
+        : 'http://localhost:4000';
+
+    const resolvedUrl = buildResolvedUrl({
+      fullPath: route?.fullPath || '/',
+      params: paramValues,
+      query: queryValues,
+      origin,
+    });
+
+    const snippetText =
+      snippetTab === 'curl'
+        ? generateCurlSnippet({
+            method: route.method,
+            fullUrl: resolvedUrl.fullUrl,
+            headers: mergedHeaders,
+            bodyText: effectiveBody.text,
+          })
+        : snippetTab === 'fetch'
+          ? generateFetchSnippet({
+              method: route.method,
+              fullUrl: resolvedUrl.fullUrl,
+              headers: mergedHeaders,
+              bodyText: effectiveBody.text,
+            })
+          : generateNulweldHttpSnippet({
+              method: route.method,
+              pathWithQuery: resolvedUrl.pathWithQuery,
+              origin,
+              headers: mergedHeaders,
+              bodyText: effectiveBody.text,
+            });
+
+    const handleSendRequest = async () => {
+      if (!bypassValidation && !validation.ok) return;
+      if (typeof fetch !== 'function') return;
+
+      if (!isSameOriginTarget(resolvedUrl.pathWithQuery, origin)) {
+        this.responseState.value = {
+          ok: false,
+          status: 0,
+          statusText: 'Blocked',
+          durationMs: 0,
+          byteSize: 0,
+          body: '',
+          headers: [],
+          error: 'Refused cross-origin Try-It-Out request (same-origin targets only).',
+        };
+        return;
+      }
+
+      if (this.abortController) {
         try {
-          abortRef.current.abort();
+          this.abortController.abort();
         } catch {
           // ignore
         }
-        abortRef.current = null;
       }
-      requestSeqRef.current += 1;
-    };
-  }, [route?.id]);
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      this.abortController = controller;
+      const seq = ++this.requestSeq;
 
-  // Compute effective body JSON text (synced from Form mode when active)
-  const effectiveBody = useMemo(() => {
-    if (!supportsBody) return { text: '', parsed: undefined, jsonError: null };
-    if (bodyMode === 'form' && bodyIsObjectSchema) {
-      /** @type {Record<string, any>} */
-      const obj = {};
-      for (const [key, fd] of Object.entries(route.schemas.body.fields)) {
-        const coerced = coerceFormInput(bodyFormValues[key], fd);
-        if (coerced !== undefined) {
-          obj[key] = coerced;
-        }
-      }
-      return { text: JSON.stringify(obj, null, 2), parsed: obj, jsonError: null };
-    }
-    const raw = String(bodyJsonText || '').trim();
-    if (!raw) return { text: '', parsed: undefined, jsonError: null };
-    try {
-      return { text: raw, parsed: JSON.parse(raw), jsonError: null };
-    } catch (err) {
-      return {
-        text: raw,
-        parsed: undefined,
-        jsonError: err instanceof Error ? err.message : 'Invalid JSON syntax',
-      };
-    }
-  }, [supportsBody, bodyMode, bodyIsObjectSchema, bodyFormValues, bodyJsonText, route?.id]);
+      this.sending.value = true;
+      const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
-  // Compute live validation issues across params, query, headers, and body
-  const validation = useMemo(() => {
-    /** @type {Record<string, string>} */
-    const paramErrors = {};
-    /** @type {Record<string, string>} */
-    const queryErrors = {};
-    /** @type {Record<string, string>} */
-    const headerErrors = {};
-    /** @type {Record<string, string>} */
-    const bodyErrors = {};
-    /** @type {Array<{ section: string, path: string, message: string }>} */
-    const allIssues = [];
-
-    // Path params
-    const paramSchemaFields = route?.schemas?.params?.fields || {};
-    for (const key of pathParamNames) {
-      const rawVal = paramValues[key];
-      const fd = paramSchemaFields[key];
-      if (rawVal === undefined || String(rawVal).trim() === '') {
-        paramErrors[key] = 'Path parameter is required';
-        allIssues.push({ section: 'params', path: key, message: 'Path parameter is required' });
-      } else if (fd) {
-        const coerced = coerceFormInput(rawVal, fd);
-        const res = validateDescriptorValue(fd, coerced, [key]);
-        if (!res.ok) {
-          paramErrors[key] = res.issues[0].message;
-          for (const iss of res.issues) {
-            allIssues.push({ section: 'params', path: iss.path.join('.') || key, message: iss.message });
-          }
-        }
-      }
-    }
-
-    // Query params
-    for (const [key, fd] of queryFieldEntries) {
-      const coerced = coerceFormInput(queryValues[key], fd);
-      const res = validateDescriptorValue(fd, coerced, [key]);
-      if (!res.ok) {
-        queryErrors[key] = res.issues[0].message;
-        for (const iss of res.issues) {
-          allIssues.push({ section: 'query', path: iss.path.join('.') || key, message: iss.message });
-        }
-      }
-    }
-
-    // Header schema params
-    for (const [key, fd] of headerFieldEntries) {
-      const coerced = coerceFormInput(headerValues[key], fd);
-      const res = validateDescriptorValue(fd, coerced, [key]);
-      if (!res.ok) {
-        headerErrors[key] = res.issues[0].message;
-        for (const iss of res.issues) {
-          allIssues.push({ section: 'headers', path: iss.path.join('.') || key, message: iss.message });
-        }
-      }
-    }
-
-    // Body
-    if (supportsBody) {
-      if (effectiveBody.jsonError) {
-        allIssues.push({ section: 'body', path: 'json', message: effectiveBody.jsonError });
-      } else if (route?.schemas?.body) {
-        const res = validateDescriptorValue(route.schemas.body, effectiveBody.parsed, []);
-        if (!res.ok) {
-          for (const iss of res.issues) {
-            const p = iss.path.join('.') || 'body';
-            if (!bodyErrors[p]) bodyErrors[p] = iss.message;
-            allIssues.push({ section: 'body', path: p, message: iss.message });
-          }
-        }
-      }
-    }
-
-    return {
-      ok: allIssues.length === 0,
-      paramErrors,
-      queryErrors,
-      headerErrors,
-      bodyErrors,
-      allIssues,
-    };
-  }, [route?.id, pathParamNames, paramValues, queryFieldEntries, queryValues, headerFieldEntries, headerValues, supportsBody, effectiveBody]);
-
-  // Build effective headers & resolved URL for Try-It-Out and snippets (case-insensitive dedupe + Bearer normalization)
-  const mergedHeaders = useMemo(() => {
-    const cleanToken = normalizeBearerToken(authToken);
-    const bearerLayer = cleanToken ? { Authorization: `Bearer ${cleanToken}` } : null;
-    return mergeHeadersCaseInsensitive(globalHeaders, bearerLayer, headerValues);
-  }, [globalHeaders, authToken, headerValues]);
-
-  const origin =
-    typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
-      ? window.location.origin
-      : 'http://localhost:4000';
-
-  const resolvedUrl = useMemo(
-    () =>
-      buildResolvedUrl({
-        fullPath: route?.fullPath || '/',
-        params: paramValues,
-        query: queryValues,
-        origin,
-      }),
-    [route?.fullPath, paramValues, queryValues, origin],
-  );
-
-  const snippetText = useMemo(() => {
-    if (snippetTab === 'curl') {
-      return generateCurlSnippet({
-        method: route.method,
-        fullUrl: resolvedUrl.fullUrl,
-        headers: mergedHeaders,
-        bodyText: effectiveBody.text,
-      });
-    }
-    if (snippetTab === 'fetch') {
-      return generateFetchSnippet({
-        method: route.method,
-        fullUrl: resolvedUrl.fullUrl,
-        headers: mergedHeaders,
-        bodyText: effectiveBody.text,
-      });
-    }
-    return generateNulweldHttpSnippet({
-      method: route.method,
-      pathWithQuery: resolvedUrl.pathWithQuery,
-      origin,
-      headers: mergedHeaders,
-      bodyText: effectiveBody.text,
-    });
-  }, [snippetTab, route.method, resolvedUrl, mergedHeaders, effectiveBody.text, origin]);
-
-  async function handleSendRequest() {
-    if (!bypassValidation && !validation.ok) return;
-    if (typeof fetch !== 'function') return;
-
-    if (!isSameOriginTarget(resolvedUrl.pathWithQuery, origin)) {
-      setResponseState({
-        ok: false,
-        status: 0,
-        statusText: 'Blocked',
-        durationMs: 0,
-        byteSize: 0,
-        body: '',
-        headers: [],
-        error: 'Refused cross-origin Try-It-Out request (same-origin targets only).',
-      });
-      return;
-    }
-
-    if (abortRef.current) {
       try {
-        abortRef.current.abort();
-      } catch {
-        // ignore
-      }
-    }
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    abortRef.current = controller;
-    const seq = ++requestSeqRef.current;
-
-    setSending(true);
-    const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
-
-    try {
-      const reqHeaders = new Headers();
-      for (const [k, v] of Object.entries(mergedHeaders)) {
-        if (k && v) reqHeaders.set(k, v);
-      }
-      const upperMethod = String(route.method || 'GET').toUpperCase();
-      /** @type {RequestInit} */
-      const init = {
-        method: upperMethod,
-        headers: reqHeaders,
-        credentials: 'same-origin',
-        signal: controller?.signal,
-      };
-      if (!['GET', 'HEAD'].includes(upperMethod) && effectiveBody.text) {
-        if (!reqHeaders.has('content-type')) {
-          reqHeaders.set('content-type', 'application/json');
+        const reqHeaders = new Headers();
+        for (const [k, v] of Object.entries(mergedHeaders)) {
+          if (k && v) reqHeaders.set(k, v);
         }
-        init.body = effectiveBody.text;
-      }
+        const upperMethod = String(route.method || 'GET').toUpperCase();
+        /** @type {RequestInit} */
+        const init = {
+          method: upperMethod,
+          headers: reqHeaders,
+          credentials: 'same-origin',
+          signal: controller?.signal,
+        };
+        if (!['GET', 'HEAD'].includes(upperMethod) && effectiveBody.text) {
+          if (!reqHeaders.has('content-type')) {
+            reqHeaders.set('content-type', 'application/json');
+          }
+          init.body = effectiveBody.text;
+        }
 
-      const res = await fetch(resolvedUrl.pathWithQuery, init);
-      if (seq !== requestSeqRef.current) return;
-      const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - start;
-      const rawText = await res.text();
-      if (seq !== requestSeqRef.current) return;
-      const byteSize = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(rawText).byteLength : rawText.length;
+        const res = await fetch(resolvedUrl.pathWithQuery, init);
+        if (seq !== this.requestSeq) return;
+        const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - start;
+        const rawText = await res.text();
+        if (seq !== this.requestSeq) return;
+        const byteSize = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(rawText).byteLength : rawText.length;
 
-      let formattedBody = rawText;
-      const contentType = res.headers.get('content-type') || '';
-      if (rawText && (contentType.includes('json') || rawText.trim().startsWith('{') || rawText.trim().startsWith('['))) {
-        try {
-          formattedBody = JSON.stringify(JSON.parse(rawText), null, 2);
-        } catch {
-          formattedBody = rawText;
+        let formattedBody = rawText;
+        const contentType = res.headers.get('content-type') || '';
+        if (rawText && (contentType.includes('json') || rawText.trim().startsWith('{') || rawText.trim().startsWith('['))) {
+          try {
+            formattedBody = JSON.stringify(JSON.parse(rawText), null, 2);
+          } catch {
+            formattedBody = rawText;
+          }
+        }
+
+        /** @type {Array<{ name: string, value: string }>} */
+        const resHeaders = [];
+        res.headers.forEach((v, k) => {
+          resHeaders.push({ name: k, value: v });
+        });
+
+        this.responseState.value = {
+          ok: res.ok,
+          status: res.status,
+          statusText: res.statusText || '',
+          durationMs: Number(elapsedMs.toFixed(1)),
+          byteSize,
+          body: formattedBody,
+          headers: resHeaders,
+          error: null,
+        };
+      } catch (err) {
+        if (seq !== this.requestSeq || /** @type {any} */ (err)?.name === 'AbortError') return;
+        const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - start;
+        this.responseState.value = {
+          ok: false,
+          status: 0,
+          statusText: 'Network Error',
+          durationMs: Number(elapsedMs.toFixed(1)),
+          byteSize: 0,
+          body: '',
+          headers: [],
+          error: err instanceof Error ? err.message : String(err),
+        };
+      } finally {
+        if (seq === this.requestSeq) {
+          if (this.abortController === controller) {
+            this.abortController = null;
+          }
+          this.sending.value = false;
         }
       }
+    };
 
-      /** @type {Array<{ name: string, value: string }>} */
-      const resHeaders = [];
-      res.headers.forEach((v, k) => {
-        resHeaders.push({ name: k, value: v });
-      });
-
-      setResponseState({
-        ok: res.ok,
-        status: res.status,
-        statusText: res.statusText || '',
-        durationMs: Number(elapsedMs.toFixed(1)),
-        byteSize,
-        body: formattedBody,
-        headers: resHeaders,
-        error: null,
-      });
-    } catch (err) {
-      if (seq !== requestSeqRef.current || /** @type {any} */ (err)?.name === 'AbortError') return;
-      const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - start;
-      setResponseState({
-        ok: false,
-        status: 0,
-        statusText: 'Network Error',
-        durationMs: Number(elapsedMs.toFixed(1)),
-        byteSize: 0,
-        body: '',
-        headers: [],
-        error: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      if (seq === requestSeqRef.current) {
-        if (abortRef.current === controller) {
-          abortRef.current = null;
-        }
-        setSending(false);
+    /**
+     * @param {string} text
+     * @param {string} label
+     */
+    const handleCopy = async (text, label) => {
+      const ok = await copyToClipboard(text);
+      this.copiedLabel.value = ok ? label : 'Copy unavailable';
+      if (typeof setTimeout === 'function') {
+        setTimeout(() => {
+          this.copiedLabel.value = '';
+        }, 1800);
       }
-    }
-  }
+    };
 
-  /**
-   * @param {string} text
-   * @param {string} label
-   */
-  async function handleCopy(text, label) {
-    const ok = await copyToClipboard(text);
-    setCopiedLabel(ok ? label : 'Copy unavailable');
-    if (typeof setTimeout === 'function') {
-      setTimeout(() => setCopiedLabel(''), 1800);
-    }
-  }
+    const guards = Array.isArray(route.guards) ? route.guards : [];
+    const interceptors = Array.isArray(route.interceptors) ? route.interceptors : [];
+    const pipes = Array.isArray(route.pipes) ? route.pipes : [];
+    const filters = Array.isArray(route.filters) ? route.filters : [];
+    const roles = Array.isArray(route.roles) ? route.roles : [];
+    const permissions = Array.isArray(route.permissions) ? route.permissions : [];
+    const anyPermissions = Array.isArray(route.anyPermissions) ? route.anyPermissions : [];
+    const tags = Array.isArray(route.tags) ? route.tags : [];
 
-  const guards = Array.isArray(route.guards) ? route.guards : [];
-  const interceptors = Array.isArray(route.interceptors) ? route.interceptors : [];
-  const pipes = Array.isArray(route.pipes) ? route.pipes : [];
-  const filters = Array.isArray(route.filters) ? route.filters : [];
-  const roles = Array.isArray(route.roles) ? route.roles : [];
-  const permissions = Array.isArray(route.permissions) ? route.permissions : [];
-  const anyPermissions = Array.isArray(route.anyPermissions) ? route.anyPermissions : [];
-  const tags = Array.isArray(route.tags) ? route.tags : [];
-
-  return h(
-    Fragment,
-    null,
-    // Route Overview Card
-    h(
-      RcCard,
-      { bordered: true },
-      h(
-        'div',
-        { class: 'dt-route-headline' },
-        h(MethodBadge, { method: route.method }),
-        h('span', { class: 'dt-route-fullpath' }, route.fullPath),
-        h(RcBadge, { size: 'sm', status: 'default' }, `HTTP ${route.status ?? 200}`),
-        route.version
-          ? h(RcBadge, { size: 'sm', status: 'info' }, `v${Array.isArray(route.version) ? route.version.join(', v') : route.version}`)
-          : null,
-        route.isPublic
-          ? h(RcBadge, { size: 'sm', status: 'success' }, 'Public')
-          : guards.length > 0 || roles.length > 0 || permissions.length > 0 || anyPermissions.length > 0
-            ? h(RcBadge, { size: 'sm', status: 'warning' }, 'Protected')
-            : null,
-      ),
-      route.summary
-        ? h('div', { style: { marginTop: '0.5rem', fontWeight: '600' } }, route.summary)
-        : null,
-      route.description
-        ? h('div', { class: 'dt-muted', style: { marginTop: '0.25rem' } }, route.description)
-        : null,
-      h(
-        'div',
-        { class: 'dt-pill-row' },
-        h(RcChip, { size: 'sm', status: 'default' }, `${route.module} / ${route.controller}.${route.handler}`),
-        ...tags.map((t) => h(RcChip, { key: `tag-${t}`, size: 'sm', status: 'info' }, `#${t}`)),
-        ...roles.map((r) => h(RcChip, { key: `role-${r}`, size: 'sm', status: 'warning' }, `role:${r}`)),
-        ...permissions.map((p) => h(RcChip, { key: `perm-${p}`, size: 'sm', status: 'primary' }, `perm:${p}`)),
-        ...anyPermissions.map((p) => h(RcChip, { key: `anyp-${p}`, size: 'sm', status: 'primary' }, `any-perm:${p}`)),
-      ),
-      guards.length > 0 || interceptors.length > 0 || pipes.length > 0 || filters.length > 0
-        ? h(
-            'div',
-            { class: 'dt-pill-row', style: { marginTop: '0.45rem' } },
-            ...guards.map((g, i) => h(RcBadge, { key: `g-${i}`, size: 'sm', status: 'warning', variant: 'outline' }, `Guard: ${g}`)),
-            ...interceptors.map((x, i) => h(RcBadge, { key: `i-${i}`, size: 'sm', status: 'info', variant: 'outline' }, `Interceptor: ${x}`)),
-            ...pipes.map((p, i) => h(RcBadge, { key: `p-${i}`, size: 'sm', status: 'primary', variant: 'outline' }, `Pipe: ${p}`)),
-            ...filters.map((f, i) => h(RcBadge, { key: `f-${i}`, size: 'sm', status: 'danger', variant: 'outline' }, `Filter: ${f}`)),
-          )
-        : null,
-    ),
-
-    // Split Request Builder & Response / Snippets
-    h(
-      'div',
-      { class: 'dt-section-grid' },
-      // Left: Schema-Driven Try-It-Out Card
+    return h(
+      Fragment,
+      null,
       h(
         RcCard,
-        {
-          title: 'Try It Out',
-          subtitle: 'Schema-driven inputs with live client-side validation',
-          bordered: true,
-        },
-        // Path Params
-        pathParamNames.length > 0
+        { bordered: true },
+        h(
+          'div',
+          { class: 'dt-route-headline' },
+          h(MethodBadge, { method: route.method }),
+          h('span', { class: 'dt-route-fullpath' }, route.fullPath),
+          h(RcBadge, { size: 'sm', status: 'default' }, `HTTP ${route.status ?? 200}`),
+          route.version
+            ? h(RcBadge, { size: 'sm', status: 'info' }, `v${Array.isArray(route.version) ? route.version.join(', v') : route.version}`)
+            : null,
+          route.isPublic
+            ? h(RcBadge, { size: 'sm', status: 'success' }, 'Public')
+            : guards.length > 0 || roles.length > 0 || permissions.length > 0 || anyPermissions.length > 0
+              ? h(RcBadge, { size: 'sm', status: 'warning' }, 'Protected')
+              : null,
+        ),
+        route.summary
+          ? h('div', { style: { marginTop: '0.5rem', fontWeight: '600' } }, route.summary)
+          : null,
+        route.description
+          ? h('div', { class: 'dt-muted', style: { marginTop: '0.25rem' } }, route.description)
+          : null,
+        h(
+          'div',
+          { class: 'dt-pill-row' },
+          h(RcChip, { size: 'sm', status: 'default' }, `${route.module} / ${route.controller}.${route.handler}`),
+          ...tags.map((t) => h(RcChip, { key: `tag-${t}`, size: 'sm', status: 'info' }, `#${t}`)),
+          ...roles.map((r) => h(RcChip, { key: `role-${r}`, size: 'sm', status: 'warning' }, `role:${r}`)),
+          ...permissions.map((p) => h(RcChip, { key: `perm-${p}`, size: 'sm', status: 'primary' }, `perm:${p}`)),
+          ...anyPermissions.map((p) => h(RcChip, { key: `anyp-${p}`, size: 'sm', status: 'primary' }, `any-perm:${p}`)),
+        ),
+        guards.length > 0 || interceptors.length > 0 || pipes.length > 0 || filters.length > 0
           ? h(
               'div',
-              { class: 'dt-form-group' },
-              h('div', { class: 'dt-form-group-title' }, 'Path Parameters'),
-              ...pathParamNames.map((key) =>
-                h(SchemaFieldControl, {
-                  key: `param-${key}`,
-                  fieldKey: key,
-                  desc: route?.schemas?.params?.fields?.[key] || { kind: 'string', optional: false },
-                  value: paramValues[key] ?? '',
-                  error: validation.paramErrors[key],
-                  onChange: (val) => setParamValues((prev) => ({ ...prev, [key]: val })),
-                }),
-              ),
+              { class: 'dt-pill-row', style: { marginTop: '0.45rem' } },
+              ...guards.map((g, i) => h(RcBadge, { key: `g-${i}`, size: 'sm', status: 'warning', variant: 'outline' }, `Guard: ${g}`)),
+              ...interceptors.map((x, i) => h(RcBadge, { key: `i-${i}`, size: 'sm', status: 'info', variant: 'outline' }, `Interceptor: ${x}`)),
+              ...pipes.map((p, i) => h(RcBadge, { key: `p-${i}`, size: 'sm', status: 'primary', variant: 'outline' }, `Pipe: ${p}`)),
+              ...filters.map((f, i) => h(RcBadge, { key: `f-${i}`, size: 'sm', status: 'danger', variant: 'outline' }, `Filter: ${f}`)),
             )
           : null,
+      ),
 
-        // Query Params
-        queryFieldEntries.length > 0
-          ? h(
-              'div',
-              { class: 'dt-form-group' },
-              h('div', { class: 'dt-form-group-title' }, 'Query Parameters'),
-              ...queryFieldEntries.map(([key, fd]) =>
-                h(SchemaFieldControl, {
-                  key: `query-${key}`,
-                  fieldKey: key,
-                  desc: fd,
-                  value: queryValues[key] ?? '',
-                  error: validation.queryErrors[key],
-                  onChange: (val) => setQueryValues((prev) => ({ ...prev, [key]: val })),
-                }),
-              ),
-            )
-          : null,
-
-        // Header Schema Params
-        headerFieldEntries.length > 0
-          ? h(
-              'div',
-              { class: 'dt-form-group' },
-              h('div', { class: 'dt-form-group-title' }, 'Request Headers'),
-              ...headerFieldEntries.map(([key, fd]) =>
-                h(SchemaFieldControl, {
-                  key: `hdr-${key}`,
-                  fieldKey: key,
-                  desc: fd,
-                  value: headerValues[key] ?? '',
-                  error: validation.headerErrors[key],
-                  onChange: (val) => setHeaderValues((prev) => ({ ...prev, [key]: val })),
-                }),
-              ),
-            )
-          : null,
-
-        // Body Editor
-        supportsBody
-          ? h(
-              'div',
-              { class: 'dt-form-group' },
-              h(
+      h(
+        'div',
+        { class: 'dt-section-grid' },
+        h(
+          RcCard,
+          {
+            title: 'Try It Out',
+            subtitle: 'Schema-driven inputs with live client-side validation',
+            bordered: true,
+          },
+          pathParamNames.length > 0
+            ? h(
                 'div',
-                { class: 'dt-form-group-title' },
-                h('span', null, 'Request Body (JSON)'),
+                { class: 'dt-form-group' },
+                h('div', { class: 'dt-form-group-title' }, 'Path Parameters'),
+                ...pathParamNames.map((key) =>
+                  h(SchemaFieldControl, {
+                    key: `param-${key}`,
+                    fieldKey: key,
+                    desc: route?.schemas?.params?.fields?.[key] || { kind: 'string', optional: false },
+                    value: paramValues[key] ?? '',
+                    error: validation.paramErrors[key],
+                    onChange: (val) => {
+                      this.paramValues.value = { ...this.paramValues.peek(), [key]: val };
+                    },
+                  }),
+                ),
+              )
+            : null,
+
+          queryFieldEntries.length > 0
+            ? h(
+                'div',
+                { class: 'dt-form-group' },
+                h('div', { class: 'dt-form-group-title' }, 'Query Parameters'),
+                ...queryFieldEntries.map(([key, fd]) =>
+                  h(SchemaFieldControl, {
+                    key: `query-${key}`,
+                    fieldKey: key,
+                    desc: fd,
+                    value: queryValues[key] ?? '',
+                    error: validation.queryErrors[key],
+                    onChange: (val) => {
+                      this.queryValues.value = { ...this.queryValues.peek(), [key]: val };
+                    },
+                  }),
+                ),
+              )
+            : null,
+
+          headerFieldEntries.length > 0
+            ? h(
+                'div',
+                { class: 'dt-form-group' },
+                h('div', { class: 'dt-form-group-title' }, 'Request Headers'),
+                ...headerFieldEntries.map(([key, fd]) =>
+                  h(SchemaFieldControl, {
+                    key: `hdr-${key}`,
+                    fieldKey: key,
+                    desc: fd,
+                    value: headerValues[key] ?? '',
+                    error: validation.headerErrors[key],
+                    onChange: (val) => {
+                      this.headerValues.value = { ...this.headerValues.peek(), [key]: val };
+                    },
+                  }),
+                ),
+              )
+            : null,
+
+          supportsBody
+            ? h(
+                'div',
+                { class: 'dt-form-group' },
                 h(
                   'div',
-                  { style: { display: 'inline-flex', gap: '0.25rem' } },
-                  bodyIsObjectSchema
-                    ? h(
-                        RcButton,
-                        {
-                          size: 'sm',
-                          variant: bodyMode === 'form' ? 'filled' : 'ghost',
-                          status: 'primary',
-                          onClick: () => {
-                            if (bodyMode === 'json' && bodyJsonText && bodyJsonText.trim()) {
-                              try {
-                                const parsed = JSON.parse(bodyJsonText);
-                                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                                  /** @type {Record<string, string>} */
-                                  const synced = {};
-                                  for (const key of Object.keys(route.schemas.body.fields)) {
-                                    const v = Object.prototype.hasOwnProperty.call(parsed, key) ? parsed[key] : undefined;
-                                    if (v === undefined || v === null) synced[key] = '';
-                                    else synced[key] = typeof v === 'object' ? JSON.stringify(v) : String(v);
-                                  }
-                                  setBodyFormValues(synced);
-                                }
-                              } catch {
-                                // ignore invalid JSON when switching back to Form
-                              }
-                            }
-                            setBodyMode('form');
-                          },
-                        },
-                        'Form',
-                      )
-                    : null,
+                  { class: 'dt-form-group-title' },
+                  h('span', null, 'Request Body (JSON)'),
                   h(
+                    'div',
+                    { style: { display: 'inline-flex', gap: '0.25rem' } },
+                    bodyIsObjectSchema
+                      ? h(
+                          RcButton,
+                          {
+                            size: 'sm',
+                            variant: bodyMode === 'form' ? 'filled' : 'ghost',
+                            status: 'primary',
+                            onClick: () => {
+                              if (bodyMode === 'json' && bodyJsonText && bodyJsonText.trim()) {
+                                try {
+                                  const parsed = JSON.parse(bodyJsonText);
+                                  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                                    /** @type {Record<string, string>} */
+                                    const synced = {};
+                                    for (const key of Object.keys(route.schemas.body.fields)) {
+                                      const v = Object.prototype.hasOwnProperty.call(parsed, key) ? parsed[key] : undefined;
+                                      if (v === undefined || v === null) synced[key] = '';
+                                      else synced[key] = typeof v === 'object' ? JSON.stringify(v) : String(v);
+                                    }
+                                    this.bodyFormValues.value = synced;
+                                  }
+                                } catch {
+                                  // ignore invalid JSON when switching back to Form
+                                }
+                              }
+                              this.bodyMode.value = 'form';
+                            },
+                          },
+                          'Form',
+                        )
+                      : null,
+                    h(
+                      RcButton,
+                      {
+                        size: 'sm',
+                        variant: bodyMode === 'json' ? 'filled' : 'ghost',
+                        status: 'primary',
+                        onClick: () => {
+                          if (bodyMode === 'form' && effectiveBody.text) {
+                            this.bodyJsonText.value = effectiveBody.text;
+                          }
+                          this.bodyMode.value = 'json';
+                        },
+                      },
+                      'Raw JSON',
+                    ),
+                    bodyMode === 'json' && initialBodyText
+                      ? h(
+                          RcButton,
+                          {
+                            size: 'sm',
+                            variant: 'ghost',
+                            status: 'secondary',
+                            onClick: () => {
+                              this.bodyJsonText.value = initialBodyText;
+                            },
+                          },
+                          'Reset Example',
+                        )
+                      : null,
+                  ),
+                ),
+                bodyMode === 'form' && bodyIsObjectSchema
+                  ? h(
+                      Fragment,
+                      null,
+                      ...Object.entries(route.schemas.body.fields).map(([key, fd]) =>
+                        h(SchemaFieldControl, {
+                          key: `body-${key}`,
+                          fieldKey: key,
+                          desc: fd,
+                          value: bodyFormValues[key] ?? '',
+                          error: validation.bodyErrors[key],
+                          onChange: (val) => {
+                            this.bodyFormValues.value = { ...this.bodyFormValues.peek(), [key]: val };
+                          },
+                        }),
+                      ),
+                    )
+                  : h('textarea', {
+                      class: 'dt-code-editor',
+                      'aria-label': 'Request JSON Body',
+                      value: bodyJsonText,
+                      placeholder: '{\n  \n}',
+                      onInput: (/** @type {any} */ e) => {
+                        this.bodyJsonText.value = e?.target?.value ?? '';
+                      },
+                    }),
+              )
+            : null,
+
+          !validation.ok
+            ? h(
+                RcAlert,
+                {
+                  status: 'warning',
+                  variant: 'subtle',
+                  title: `Validation (${validation.allIssues.length} issue${validation.allIssues.length === 1 ? '' : 's'})`,
+                  style: { marginBottom: '0.75rem' },
+                },
+                ...validation.allIssues.slice(0, 6).map((iss, idx) =>
+                  h('div', { key: `iss-${idx}`, class: 'dt-mono' }, `[${iss.section}] ${iss.path}: ${iss.message}`),
+                ),
+              )
+            : null,
+
+          h(
+            'div',
+            { class: 'dt-url-preview', style: { marginBottom: '0.75rem' } },
+            h('span', null, `${route.method} ${resolvedUrl.pathWithQuery}`),
+          ),
+          h(
+            'div',
+            { class: 'dt-actions-bar' },
+            h(
+              RcButton,
+              {
+                status: 'primary',
+                loading: sending,
+                disabled: !bypassValidation && !validation.ok,
+                onClick: handleSendRequest,
+              },
+              sending ? 'Sending...' : 'Send Request',
+            ),
+            h(
+              'label',
+              { class: 'dt-muted', style: { display: 'inline-flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' } },
+              h('input', {
+                type: 'checkbox',
+                checked: bypassValidation,
+                onChange: (/** @type {any} */ e) => {
+                  this.bypassValidation.value = Boolean(e?.target?.checked);
+                },
+              }),
+              'Allow sending invalid payloads (test 400)',
+            ),
+          ),
+        ),
+
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: 'var(--spacing-md)' } },
+          h(
+            RcCard,
+            {
+              title: 'Response Inspector',
+              bordered: true,
+              headerActions: responseState?.body
+                ? h(
                     RcButton,
                     {
                       size: 'sm',
-                      variant: bodyMode === 'json' ? 'filled' : 'ghost',
-                      status: 'primary',
-                      onClick: () => {
-                        if (bodyMode === 'form' && effectiveBody.text) {
-                          setBodyJsonText(effectiveBody.text);
-                        }
-                        setBodyMode('json');
-                      },
+                      variant: 'ghost',
+                      status: 'secondary',
+                      onClick: () => handleCopy(responseState.body, 'response'),
                     },
-                    'Raw JSON',
-                  ),
-                  bodyMode === 'json' && initialBodyText
-                    ? h(
+                    h(RcIcon, { name: 'copy', size: 'sm' }),
+                    copiedLabel === 'response' ? 'Copied' : 'Copy Body',
+                  )
+                : null,
+            },
+            !responseState
+              ? h('div', { class: 'dt-empty' }, 'Click "Send Request" to inspect status, latency, headers, and formatted payload.')
+              : h(
+                  Fragment,
+                  null,
+                  h(
+                    'div',
+                    { class: 'dt-response-meta' },
+                    h(
+                      RcBadge,
+                      { status: statusToBadgeTone(responseState.status), size: 'md' },
+                      responseState.status ? `${responseState.status} ${responseState.statusText}` : 'ERROR',
+                    ),
+                    h('span', { class: 'dt-stat-pill' }, `${responseState.durationMs} ms`),
+                    h('span', { class: 'dt-stat-pill' }, formatByteSize(responseState.byteSize)),
+                    h(
+                      'div',
+                      { style: { marginLeft: 'auto', display: 'inline-flex', gap: '0.25rem' } },
+                      h(
                         RcButton,
                         {
                           size: 'sm',
-                          variant: 'ghost',
-                          status: 'secondary',
-                          onClick: () => setBodyJsonText(initialBodyText),
+                          variant: responseTab === 'body' ? 'filled' : 'ghost',
+                          status: 'primary',
+                          onClick: () => {
+                            this.responseTab.value = 'body';
+                          },
                         },
-                        'Reset Example',
-                      )
-                    : null,
-                ),
-              ),
-              bodyMode === 'form' && bodyIsObjectSchema
-                ? h(
-                    Fragment,
-                    null,
-                    ...Object.entries(route.schemas.body.fields).map(([key, fd]) =>
-                      h(SchemaFieldControl, {
-                        key: `body-${key}`,
-                        fieldKey: key,
-                        desc: fd,
-                        value: bodyFormValues[key] ?? '',
-                        error: validation.bodyErrors[key],
-                        onChange: (val) => setBodyFormValues((prev) => ({ ...prev, [key]: val })),
-                      }),
+                        'Body',
+                      ),
+                      h(
+                        RcButton,
+                        {
+                          size: 'sm',
+                          variant: responseTab === 'headers' ? 'filled' : 'ghost',
+                          status: 'primary',
+                          onClick: () => {
+                            this.responseTab.value = 'headers';
+                          },
+                        },
+                        `Headers (${responseState.headers?.length || 0})`,
+                      ),
                     ),
-                  )
-                : h('textarea', {
-                    class: 'dt-code-editor',
-                    'aria-label': 'Request JSON Body',
-                    value: bodyJsonText,
-                    placeholder: '{\n  \n}',
-                    onInput: (/** @type {any} */ e) => setBodyJsonText(e?.target?.value ?? ''),
-                  }),
-            )
-          : null,
+                  ),
+                  responseState.error
+                    ? h(RcAlert, { status: 'danger', title: 'Request Failed' }, responseState.error)
+                    : responseTab === 'body'
+                      ? h('pre', { class: 'dt-pre' }, responseState.body || '(empty response body)')
+                      : h(RcTable, {
+                          columns: [
+                            { key: 'name', label: 'Header' },
+                            { key: 'value', label: 'Value' },
+                          ],
+                          rows: responseState.headers || [],
+                          rowKey: 'name',
+                          emptyText: 'No response headers',
+                        }),
+                ),
+          ),
 
-        // Live Validation Banner
-        !validation.ok
-          ? h(
-              RcAlert,
-              {
-                status: 'warning',
-                variant: 'subtle',
-                title: `Validation (${validation.allIssues.length} issue${validation.allIssues.length === 1 ? '' : 's'})`,
-                style: { marginBottom: '0.75rem' },
-              },
-              ...validation.allIssues.slice(0, 6).map((iss, idx) =>
-                h('div', { key: `iss-${idx}`, class: 'dt-mono' }, `[${iss.section}] ${iss.path}: ${iss.message}`),
-              ),
-            )
-          : null,
-
-        // Resolved URL Preview + Send Controls
-        h(
-          'div',
-          { class: 'dt-url-preview', style: { marginBottom: '0.75rem' } },
-          h('span', null, `${route.method} ${resolvedUrl.pathWithQuery}`),
-        ),
-        h(
-          'div',
-          { class: 'dt-actions-bar' },
           h(
-            RcButton,
+            RcCard,
             {
-              status: 'primary',
-              loading: sending,
-              disabled: !bypassValidation && !validation.ok,
-              onClick: handleSendRequest,
-            },
-            sending ? 'Sending...' : 'Send Request',
-          ),
-          h(
-            'label',
-            { class: 'dt-muted', style: { display: 'inline-flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' } },
-            h('input', {
-              type: 'checkbox',
-              checked: bypassValidation,
-              onChange: (/** @type {any} */ e) => setBypassValidation(Boolean(e?.target?.checked)),
-            }),
-            'Allow sending invalid payloads (test 400)',
-          ),
-        ),
-      ),
-
-      // Right: Response Inspector + Copyable Code Snippets
-      h(
-        'div',
-        { style: { display: 'flex', flexDirection: 'column', gap: 'var(--spacing-md)' } },
-        // Response Card
-        h(
-          RcCard,
-          {
-            title: 'Response Inspector',
-            bordered: true,
-            headerActions: responseState?.body
-              ? h(
-                  RcButton,
-                  {
-                    size: 'sm',
-                    variant: 'ghost',
-                    status: 'secondary',
-                    onClick: () => handleCopy(responseState.body, 'response'),
-                  },
-                  h(RcIcon, { name: 'copy', size: 'sm' }),
-                  copiedLabel === 'response' ? 'Copied' : 'Copy Body',
-                )
-              : null,
-          },
-          !responseState
-            ? h('div', { class: 'dt-empty' }, 'Click "Send Request" to inspect status, latency, headers, and formatted payload.')
-            : h(
-                Fragment,
-                null,
-                h(
-                  'div',
-                  { class: 'dt-response-meta' },
-                  h(
-                    RcBadge,
-                    { status: statusToBadgeTone(responseState.status), size: 'md' },
-                    responseState.status ? `${responseState.status} ${responseState.statusText}` : 'ERROR',
-                  ),
-                  h('span', { class: 'dt-stat-pill' }, `${responseState.durationMs} ms`),
-                  h('span', { class: 'dt-stat-pill' }, formatByteSize(responseState.byteSize)),
-                  h(
-                    'div',
-                    { style: { marginLeft: 'auto', display: 'inline-flex', gap: '0.25rem' } },
-                    h(
-                      RcButton,
-                      {
-                        size: 'sm',
-                        variant: responseTab === 'body' ? 'filled' : 'ghost',
-                        status: 'primary',
-                        onClick: () => setResponseTab('body'),
-                      },
-                      'Body',
-                    ),
-                    h(
-                      RcButton,
-                      {
-                        size: 'sm',
-                        variant: responseTab === 'headers' ? 'filled' : 'ghost',
-                        status: 'primary',
-                        onClick: () => setResponseTab('headers'),
-                      },
-                      `Headers (${responseState.headers?.length || 0})`,
-                    ),
-                  ),
-                ),
-                responseState.error
-                  ? h(RcAlert, { status: 'danger', title: 'Request Failed' }, responseState.error)
-                  : responseTab === 'body'
-                    ? h('pre', { class: 'dt-pre' }, responseState.body || '(empty response body)')
-                    : h(RcTable, {
-                        columns: [
-                          { key: 'name', label: 'Header' },
-                          { key: 'value', label: 'Value' },
-                        ],
-                        rows: responseState.headers || [],
-                        rowKey: 'name',
-                        emptyText: 'No response headers',
-                      }),
+              title: 'Code Snippets',
+              bordered: true,
+              headerActions: h(
+                RcButton,
+                {
+                  size: 'sm',
+                  variant: 'outline',
+                  status: 'primary',
+                  onClick: () => handleCopy(snippetText, 'snippet'),
+                },
+                h(RcIcon, { name: 'copy', size: 'sm' }),
+                copiedLabel === 'snippet' ? 'Copied!' : 'Copy',
               ),
-        ),
-
-        // Copyable Code Snippets Card
-        h(
-          RcCard,
-          {
-            title: 'Code Snippets',
-            bordered: true,
-            headerActions: h(
-              RcButton,
-              {
-                size: 'sm',
-                variant: 'outline',
-                status: 'primary',
-                onClick: () => handleCopy(snippetText, 'snippet'),
-              },
-              h(RcIcon, { name: 'copy', size: 'sm' }),
-              copiedLabel === 'snippet' ? 'Copied!' : 'Copy',
-            ),
-          },
-          h(
-            'div',
-            { class: 'dt-pill-row', style: { marginBottom: '0.6rem', marginTop: 0 } },
+            },
             h(
-              RcButton,
-              {
-                size: 'sm',
-                variant: snippetTab === 'http' ? 'filled' : 'ghost',
-                status: 'primary',
-                onClick: () => setSnippetTab('http'),
-              },
-              '@nulweld/http',
+              'div',
+              { class: 'dt-pill-row', style: { marginBottom: '0.6rem', marginTop: 0 } },
+              h(
+                RcButton,
+                {
+                  size: 'sm',
+                  variant: snippetTab === 'http' ? 'filled' : 'ghost',
+                  status: 'primary',
+                  onClick: () => {
+                    this.snippetTab.value = 'http';
+                  },
+                },
+                '@nulweld/http',
+              ),
+              h(
+                RcButton,
+                {
+                  size: 'sm',
+                  variant: snippetTab === 'fetch' ? 'filled' : 'ghost',
+                  status: 'primary',
+                  onClick: () => {
+                    this.snippetTab.value = 'fetch';
+                  },
+                },
+                'fetch',
+              ),
+              h(
+                RcButton,
+                {
+                  size: 'sm',
+                  variant: snippetTab === 'curl' ? 'filled' : 'ghost',
+                  status: 'primary',
+                  onClick: () => {
+                    this.snippetTab.value = 'curl';
+                  },
+                },
+                'curl',
+              ),
             ),
-            h(
-              RcButton,
-              {
-                size: 'sm',
-                variant: snippetTab === 'fetch' ? 'filled' : 'ghost',
-                status: 'primary',
-                onClick: () => setSnippetTab('fetch'),
-              },
-              'fetch',
-            ),
-            h(
-              RcButton,
-              {
-                size: 'sm',
-                variant: snippetTab === 'curl' ? 'filled' : 'ghost',
-                status: 'primary',
-                onClick: () => setSnippetTab('curl'),
-              },
-              'curl',
-            ),
+            h('pre', { class: 'dt-pre' }, snippetText),
           ),
-          h('pre', { class: 'dt-pre' }, snippetText),
-        ),
 
-        // Optional Response Schema Descriptor Preview
-        route?.schemas?.response
-          ? h(
-              RcCard,
-              { title: 'Response Schema', bordered: true },
-              h('pre', { class: 'dt-pre' }, JSON.stringify(route.schemas.response, null, 2)),
-            )
-          : null,
+          route?.schemas?.response
+            ? h(
+                RcCard,
+                { title: 'Response Schema', bordered: true },
+                h('pre', { class: 'dt-pre' }, JSON.stringify(route.schemas.response, null, 2)),
+              )
+            : null,
+        ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 /**
@@ -1400,47 +1461,58 @@ function RouteInspector({ route, authToken, globalHeaders }) {
  *   onCustomHeadersChange?: (val: string) => void,
  * }} props
  */
-export function ApiExplorerTab({
-  manifest,
-  authToken: controlledToken,
-  onTokenChange: controlledOnTokenChange,
-  customHeadersText: controlledHeaders,
-  onCustomHeadersChange: controlledOnHeadersChange,
-}) {
-  const routes = Array.isArray(manifest?.routes) ? manifest.routes : [];
-  const personas = Array.isArray(manifest?.personas) ? manifest.personas : [];
+export class ApiExplorerTab extends Component {
+  search = signal('');
+  methodFilter = signal('ALL');
+  selectedRouteId = signal(/** @type {string | null} */ (null));
+  collapsedModules = signal(/** @type {Record<string, boolean>} */ ({}));
+  internalToken = signal(safeSessionGet(AUTH_TOKEN_KEY, ''));
+  internalHeadersText = signal(safeSessionGet(AUTH_HEADERS_KEY, ''));
 
-  const [search, setSearch] = useState('');
-  const [methodFilter, setMethodFilter] = useState('ALL');
-  const [selectedRouteId, setSelectedRouteId] = useState(routes[0]?.id || null);
-  const [collapsedModules, setCollapsedModules] = useState(/** @type {Record<string, boolean>} */ ({}));
+  onInit() {
+    const routes = Array.isArray(this.props?.manifest?.routes) ? this.props.manifest.routes : [];
+    this.selectedRouteId.value = routes[0]?.id || null;
+  }
 
-  const [internalToken, setInternalToken] = useState(() => safeSessionGet(AUTH_TOKEN_KEY, ''));
-  const [internalHeadersText, setInternalHeadersText] = useState(() => safeSessionGet(AUTH_HEADERS_KEY, ''));
+  render() {
+    const {
+      manifest,
+      authToken: controlledToken,
+      onTokenChange: controlledOnTokenChange,
+      customHeadersText: controlledHeaders,
+      onCustomHeadersChange: controlledOnHeadersChange,
+    } = this.props || {};
 
-  const authToken = controlledToken !== undefined ? controlledToken : internalToken;
-  const customHeadersText = controlledHeaders !== undefined ? controlledHeaders : internalHeadersText;
+    const routes = Array.isArray(manifest?.routes) ? manifest.routes : [];
+    const personas = Array.isArray(manifest?.personas) ? manifest.personas : [];
 
-  const handleTokenChange = (/** @type {string} */ val) => {
-    if (controlledOnTokenChange) {
-      controlledOnTokenChange(val);
-    } else {
-      setInternalToken(val);
-      safeSessionSet(AUTH_TOKEN_KEY, val);
-    }
-  };
-  const handleCustomHeadersChange = (/** @type {string} */ val) => {
-    if (controlledOnHeadersChange) {
-      controlledOnHeadersChange(val);
-    } else {
-      setInternalHeadersText(val);
-      safeSessionSet(AUTH_HEADERS_KEY, val);
-    }
-  };
+    const search = this.search.value;
+    const methodFilter = this.methodFilter.value;
+    const selectedRouteId = this.selectedRouteId.value;
+    const collapsedModules = this.collapsedModules.value;
 
-  const globalHeaders = useMemo(() => parseCustomHeaders(customHeadersText), [customHeadersText]);
+    const authToken = controlledToken !== undefined ? controlledToken : this.internalToken.value;
+    const customHeadersText = controlledHeaders !== undefined ? controlledHeaders : this.internalHeadersText.value;
 
-  const filteredGroups = useMemo(() => {
+    const handleTokenChange = (/** @type {string} */ val) => {
+      if (controlledOnTokenChange) {
+        controlledOnTokenChange(val);
+      } else {
+        this.internalToken.value = val;
+        safeSessionSet(AUTH_TOKEN_KEY, val);
+      }
+    };
+    const handleCustomHeadersChange = (/** @type {string} */ val) => {
+      if (controlledOnHeadersChange) {
+        controlledOnHeadersChange(val);
+      } else {
+        this.internalHeadersText.value = val;
+        safeSessionSet(AUTH_HEADERS_KEY, val);
+      }
+    };
+
+    const globalHeaders = parseCustomHeaders(customHeadersText);
+
     const q = search.trim().toLowerCase();
     /** @type {Map<string, Map<string, any[]>>} */
     const modMap = new Map();
@@ -1474,7 +1546,7 @@ export function ApiExplorerTab({
     }
 
     /** @type {Array<{ module: string, count: number, controllers: Array<{ name: string, routes: any[] }> }>} */
-    const groups = [];
+    const filteredGroups = [];
     for (const [mName, cMap] of modMap.entries()) {
       const controllers = [];
       let count = 0;
@@ -1482,166 +1554,167 @@ export function ApiExplorerTab({
         controllers.push({ name: cName, routes: list });
         count += list.length;
       }
-      groups.push({ module: mName, count, controllers });
+      filteredGroups.push({ module: mName, count, controllers });
     }
-    return groups;
-  }, [routes, search, methodFilter]);
 
-  const selectedRoute = useMemo(() => {
-    if (!routes.length) return null;
-    return routes.find((r) => r.id === selectedRouteId) || routes[0];
-  }, [routes, selectedRouteId]);
+    const selectedRoute = routes.length ? routes.find((r) => r.id === selectedRouteId) || routes[0] : null;
+    const methods = ['ALL', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
 
-  const methods = ['ALL', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
-
-  return h(
-    Fragment,
-    null,
-    h(AuthBar, {
-      token: authToken,
-      onTokenChange: handleTokenChange,
-      customHeadersText,
-      onCustomHeadersChange: handleCustomHeadersChange,
-      personas,
-    }),
-    h(
-      'div',
-      { class: 'dt-explorer' },
-      // Left Sidebar
+    return h(
+      Fragment,
+      null,
+      h(AuthBar, {
+        token: authToken,
+        onTokenChange: handleTokenChange,
+        customHeadersText,
+        onCustomHeadersChange: handleCustomHeadersChange,
+        personas,
+      }),
       h(
-        'aside',
-        { class: 'dt-sidebar', 'aria-label': 'API Route Tree' },
+        'div',
+        { class: 'dt-explorer' },
         h(
-          'div',
-          { class: 'dt-sidebar-search' },
-          h(RcInput, {
-            size: 'sm',
-            value: search,
-            placeholder: 'Filter routes, controllers, tags, perms...',
-            'aria-label': 'Filter routes',
-            onInput: (/** @type {any} */ e) => setSearch(e?.target?.value ?? ''),
-          }),
+          'aside',
+          { class: 'dt-sidebar', 'aria-label': 'API Route Tree' },
           h(
             'div',
-            { class: 'dt-method-filters' },
-            ...methods.map((m) =>
-              h(
-                'button',
-                {
-                  key: m,
-                  type: 'button',
-                  class: `dt-filter-btn${methodFilter === m ? ' is-active' : ''}`,
-                  onClick: () => setMethodFilter(m),
-                },
-                m,
+            { class: 'dt-sidebar-search' },
+            h(RcInput, {
+              size: 'sm',
+              value: search,
+              placeholder: 'Filter routes, controllers, tags, perms...',
+              'aria-label': 'Filter routes',
+              onInput: (/** @type {any} */ e) => {
+                this.search.value = e?.target?.value ?? '';
+              },
+            }),
+            h(
+              'div',
+              { class: 'dt-method-filters' },
+              ...methods.map((m) =>
+                h(
+                  'button',
+                  {
+                    key: m,
+                    type: 'button',
+                    class: `dt-filter-btn${methodFilter === m ? ' is-active' : ''}`,
+                    onClick: () => {
+                      this.methodFilter.value = m;
+                    },
+                  },
+                  m,
+                ),
               ),
             ),
           ),
-        ),
-        h(
-          'div',
-          { class: 'dt-tree' },
-          filteredGroups.length === 0
-            ? h('div', { class: 'dt-empty' }, 'No matching routes found.')
-            : filteredGroups.map((group) => {
-                const isCollapsed = Boolean(collapsedModules[group.module]);
-                return h(
-                  'div',
-                  { key: group.module, class: 'dt-module-group' },
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      class: 'dt-module-header',
-                      'aria-expanded': isCollapsed ? 'false' : 'true',
-                      onClick: () =>
-                        setCollapsedModules((prev) => ({
-                          ...prev,
-                          [group.module]: !prev[group.module],
-                        })),
-                    },
-                    h('span', null, group.module),
-                    h('span', { class: 'dt-muted' }, `${group.count}`),
-                  ),
-                  !isCollapsed
-                    ? group.controllers.map((ctrl) =>
-                        h(
-                          'div',
-                          { key: `${group.module}:${ctrl.name}`, class: 'dt-controller-group' },
-                          h('div', { class: 'dt-controller-title' }, ctrl.name),
-                          ...ctrl.routes.map((r) => {
-                            const isSelected = selectedRoute?.id === r.id;
-                            const rbacPills = [
-                              ...(r.permissions || []),
-                              ...(r.anyPermissions || []),
-                              ...(r.roles || []).map((x) => `role:${x}`),
-                            ];
-                            const isProtected =
-                              !r.isPublic &&
-                              (rbacPills.length > 0 || (r.guards && r.guards.length > 0));
-                            return h(
-                              'button',
-                              {
-                                key: r.id,
-                                type: 'button',
-                                class: `dt-route-item${isSelected ? ' is-selected' : ''}`,
-                                onClick: () => setSelectedRouteId(r.id),
-                              },
-                              h(
-                                'div',
-                                { class: 'dt-route-row-top' },
-                                h(MethodBadge, { method: r.method }),
-                                h('span', { class: 'dt-route-path', title: r.fullPath }, r.fullPath),
-                                r.isPublic
-                                  ? h(RcBadge, { size: 'sm', status: 'success' }, 'Pub')
-                                  : isProtected
-                                    ? h(RcIcon, { name: 'shield', size: 'sm', status: 'warning' })
-                                    : null,
-                              ),
-                              r.summary
-                                ? h('div', { class: 'dt-route-summary' }, r.summary)
-                                : null,
-                              rbacPills.length > 0
-                                ? h(
-                                    'div',
-                                    { class: 'dt-route-pills' },
-                                    ...rbacPills.slice(0, 2).map((pill) =>
-                                      h('span', { key: pill, class: 'dt-route-perm-pill' }, pill),
-                                    ),
-                                    rbacPills.length > 2
-                                      ? h('span', { class: 'dt-route-perm-pill' }, `+${rbacPills.length - 2}`)
+          h(
+            'div',
+            { class: 'dt-tree' },
+            filteredGroups.length === 0
+              ? h('div', { class: 'dt-empty' }, 'No matching routes found.')
+              : filteredGroups.map((group) => {
+                  const isCollapsed = Boolean(collapsedModules[group.module]);
+                  return h(
+                    'div',
+                    { key: group.module, class: 'dt-module-group' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        class: 'dt-module-header',
+                        'aria-expanded': isCollapsed ? 'false' : 'true',
+                        onClick: () => {
+                          const prev = this.collapsedModules.peek();
+                          this.collapsedModules.value = {
+                            ...prev,
+                            [group.module]: !prev[group.module],
+                          };
+                        },
+                      },
+                      h('span', null, group.module),
+                      h('span', { class: 'dt-muted' }, `${group.count}`),
+                    ),
+                    !isCollapsed
+                      ? group.controllers.map((ctrl) =>
+                          h(
+                            'div',
+                            { key: `${group.module}:${ctrl.name}`, class: 'dt-controller-group' },
+                            h('div', { class: 'dt-controller-title' }, ctrl.name),
+                            ...ctrl.routes.map((r) => {
+                              const isSelected = selectedRoute?.id === r.id;
+                              const rbacPills = [
+                                ...(r.permissions || []),
+                                ...(r.anyPermissions || []),
+                                ...(r.roles || []).map((x) => `role:${x}`),
+                              ];
+                              const isProtected =
+                                !r.isPublic &&
+                                (rbacPills.length > 0 || (r.guards && r.guards.length > 0));
+                              return h(
+                                'button',
+                                {
+                                  key: r.id,
+                                  type: 'button',
+                                  class: `dt-route-item${isSelected ? ' is-selected' : ''}`,
+                                  onClick: () => {
+                                    this.selectedRouteId.value = r.id;
+                                  },
+                                },
+                                h(
+                                  'div',
+                                  { class: 'dt-route-row-top' },
+                                  h(MethodBadge, { method: r.method }),
+                                  h('span', { class: 'dt-route-path', title: r.fullPath }, r.fullPath),
+                                  r.isPublic
+                                    ? h(RcBadge, { size: 'sm', status: 'success' }, 'Pub')
+                                    : isProtected
+                                      ? h(RcIcon, { name: 'shield', size: 'sm', status: 'warning' })
                                       : null,
-                                  )
-                                : null,
-                            );
-                          }),
-                        ),
-                      )
-                    : null,
-                );
-              }),
+                                ),
+                                r.summary
+                                  ? h('div', { class: 'dt-route-summary' }, r.summary)
+                                  : null,
+                                rbacPills.length > 0
+                                  ? h(
+                                      'div',
+                                      { class: 'dt-route-pills' },
+                                      ...rbacPills.slice(0, 2).map((pill) =>
+                                        h('span', { key: pill, class: 'dt-route-perm-pill' }, pill),
+                                      ),
+                                      rbacPills.length > 2
+                                        ? h('span', { class: 'dt-route-perm-pill' }, `+${rbacPills.length - 2}`)
+                                        : null,
+                                    )
+                                  : null,
+                              );
+                            }),
+                          ),
+                        )
+                      : null,
+                  );
+                }),
+          ),
+        ),
+
+        h(
+          'section',
+          { class: 'dt-workspace', 'aria-label': 'Route Inspector' },
+          selectedRoute
+            ? h(RouteInspector, {
+                key: selectedRoute.id,
+                route: selectedRoute,
+                authToken,
+                globalHeaders,
+              })
+            : h(
+                RcAlert,
+                { status: 'info', title: 'No routes registered' },
+                'Register controllers via defineController() or @Controller() to explore and test routes here.',
+              ),
         ),
       ),
-
-      // Main Route Inspector Area
-      h(
-        'section',
-        { class: 'dt-workspace', 'aria-label': 'Route Inspector' },
-        selectedRoute
-          ? h(RouteInspector, {
-              key: selectedRoute.id,
-              route: selectedRoute,
-              authToken,
-              globalHeaders,
-            })
-          : h(
-              RcAlert,
-              { status: 'info', title: 'No routes registered' },
-              'Register controllers via defineController() or @Controller() to explore and test routes here.',
-            ),
-      ),
-    ),
-  );
+    );
+  }
 }
 
 // ============================================================================
@@ -1652,376 +1725,392 @@ export function ApiExplorerTab({
  * Tab 2 — ORM Entity & Relation Graph View.
  * @param {{ orm: any }} props
  */
-export function OrmGraphTab({ orm }) {
-  const entities = Array.isArray(orm?.entities) ? orm.entities : [];
-  const relations = Array.isArray(orm?.relations) ? orm.relations : [];
-  const migrations = orm?.migrations || { available: false, applied: [], pending: [], total: 0, upToDate: true };
+export class OrmGraphTab extends Component {
+  selectedEntity = signal(/** @type {string | null} */ (null));
+  filterText = signal('');
+  showMigrations = signal(false);
 
-  const [selectedEntity, setSelectedEntity] = useState(/** @type {string | null} */ (null));
-  const [filterText, setFilterText] = useState('');
-  const [showMigrations, setShowMigrations] = useState(false);
+  render() {
+    const { orm } = this.props || {};
+    const entities = Array.isArray(orm?.entities) ? orm.entities : [];
+    const relations = Array.isArray(orm?.relations) ? orm.relations : [];
+    const migrations = orm?.migrations || { available: false, applied: [], pending: [], total: 0, upToDate: true };
 
-  const layout = useMemo(() => computeOrmGraphLayout(entities, relations), [entities, relations]);
+    const selectedEntity = this.selectedEntity.value;
+    const filterText = this.filterText.value;
+    const showMigrations = this.showMigrations.value;
 
-  const filteredEntities = useMemo(() => {
+    const layout = computeOrmGraphLayout(entities, relations);
+
     const q = filterText.trim().toLowerCase();
-    if (!q) return entities;
-    return entities.filter((e) => {
-      const hay = [
-        e.name,
-        e.table,
-        ...(e.columns || []).map((c) => `${c.propertyName} ${c.columnName} ${c.kind}`),
-      ]
-        .join(' ')
-        .toLowerCase();
-      return hay.includes(q);
-    });
-  }, [entities, filterText]);
+    const filteredEntities = !q
+      ? entities
+      : entities.filter((e) => {
+          const hay = [
+            e.name,
+            e.table,
+            ...(e.columns || []).map((c) => `${c.propertyName} ${c.columnName} ${c.kind}`),
+          ]
+            .join(' ')
+            .toLowerCase();
+          return hay.includes(q);
+        });
 
-  if (entities.length === 0 && !orm?.dataSource) {
+    if (entities.length === 0 && !orm?.dataSource) {
+      return h(
+        'div',
+        { class: 'dt-page' },
+        h(
+          RcAlert,
+          { status: 'info', title: 'No @nulweld/orm DataSource Detected' },
+          'Import OrmModule.forRoot(...) in your AppModule or pass { dataSource } to DevToolsModule.forRoot() to inspect entities, column flags, relation edges, and migration status.',
+        ),
+      );
+    }
+
     return h(
       'div',
       { class: 'dt-page' },
       h(
-        RcAlert,
-        { status: 'info', title: 'No @nulweld/orm DataSource Detected' },
-        'Import OrmModule.forRoot(...) in your AppModule or pass { dataSource } to DevToolsModule.forRoot() to inspect entities, column flags, relation edges, and migration status.',
+        'div',
+        { class: 'dt-summary-strip' },
+        h(RcBadge, { status: 'primary', size: 'md' }, `DataSource: ${orm.dataSource || 'default'}`),
+        h(RcBadge, { status: 'info', size: 'md' }, `Dialect: ${orm.dialect || 'unknown'}`),
+        h(RcBadge, { status: 'default', size: 'md' }, `${entities.length} Entities`),
+        h(RcBadge, { status: 'default', size: 'md' }, `${relations.length} Relations`),
+        h(
+          RcBadge,
+          {
+            status: !migrations.available ? 'default' : migrations.upToDate ? 'success' : 'warning',
+            size: 'md',
+          },
+          !migrations.available
+            ? `Migrations: ${migrations.reason || 'Unavailable'}`
+            : migrations.upToDate
+              ? `Migrations: Up to date (${migrations.applied.length} applied)`
+              : `Migrations: ${migrations.pending.length} pending / ${migrations.applied.length} applied`,
+        ),
+        h(
+          RcButton,
+          {
+            size: 'sm',
+            variant: 'outline',
+            status: 'secondary',
+            style: { marginLeft: 'auto' },
+            onClick: () => {
+              this.showMigrations.value = !this.showMigrations.peek();
+            },
+          },
+          showMigrations ? 'Hide Migrations' : 'Migration Status',
+        ),
+      ),
+
+      showMigrations
+        ? h(
+            RcCard,
+            { title: 'Migration Status', bordered: true },
+            h(
+              'div',
+              { class: 'dt-section-grid' },
+              h(
+                'div',
+                null,
+                h('div', { class: 'dt-form-group-title' }, `Applied (${migrations.applied?.length || 0})`),
+                h(RcTable, {
+                  columns: [
+                    { key: 'name', label: 'Migration' },
+                    { key: 'appliedAt', label: 'Applied At' },
+                    { key: 'executionMs', label: 'Duration (ms)', align: 'right' },
+                  ],
+                  rows: migrations.applied || [],
+                  rowKey: 'name',
+                  emptyText: 'No migrations applied yet.',
+                }),
+              ),
+              h(
+                'div',
+                null,
+                h('div', { class: 'dt-form-group-title' }, `Pending (${migrations.pending?.length || 0})`),
+                h(RcTable, {
+                  columns: [
+                    { key: 'name', label: 'Migration' },
+                    { key: 'checksum', label: 'Checksum' },
+                  ],
+                  rows: migrations.pending || [],
+                  rowKey: 'name',
+                  emptyText: 'No pending migrations.',
+                }),
+              ),
+            ),
+          )
+        : null,
+
+      entities.length > 0
+        ? h(
+            RcCard,
+            {
+              title: 'Entity & Relation Graph',
+              subtitle: 'Click an entity node to highlight its 1:1, N:1, 1:N, and N:M relation edges',
+              bordered: true,
+              headerActions: selectedEntity
+                ? h(
+                    RcButton,
+                    {
+                      size: 'sm',
+                      variant: 'ghost',
+                      status: 'secondary',
+                      onClick: () => {
+                        this.selectedEntity.value = null;
+                      },
+                    },
+                    'Clear Selection',
+                  )
+                : null,
+            },
+            h(
+              'div',
+              { class: 'dt-graph-wrap' },
+              h(
+                'svg',
+                {
+                  class: 'dt-svg',
+                  viewBox: `0 0 ${layout.width} ${layout.height}`,
+                  width: layout.width,
+                  height: layout.height,
+                  role: 'img',
+                  'aria-label': 'ORM Entity Relation Graph',
+                },
+                ...layout.edges.map((edge) => {
+                  const isHighlighted =
+                    selectedEntity === edge.fromEntity || selectedEntity === edge.toEntity;
+                  const pillW = Math.max(46, edge.label.length * 6.4 + 14);
+                  return h(
+                    'g',
+                    { key: edge.id },
+                    h('path', {
+                      d: edge.path,
+                      class: `dt-svg-edge${isHighlighted ? ' is-highlighted' : ''}`,
+                    }),
+                    h('rect', {
+                      x: edge.labelX - pillW / 2,
+                      y: edge.labelY - 10,
+                      width: pillW,
+                      height: 20,
+                      rx: 10,
+                      class: 'dt-svg-edge-pill',
+                    }),
+                    h(
+                      'text',
+                      {
+                        x: edge.labelX,
+                        y: edge.labelY + 3.5,
+                        'text-anchor': 'middle',
+                        class: 'dt-svg-edge-label',
+                      },
+                      edge.label,
+                    ),
+                  );
+                }),
+                ...layout.nodes.map((node) => {
+                  const isSelected = selectedEntity === node.name;
+                  return h(
+                    'g',
+                    {
+                      key: node.name,
+                      class: `dt-svg-node${isSelected ? ' is-selected' : ''}`,
+                      style: { cursor: 'pointer' },
+                      onClick: () => {
+                        const cur = this.selectedEntity.peek();
+                        this.selectedEntity.value = cur === node.name ? null : node.name;
+                      },
+                    },
+                    h('rect', {
+                      x: node.x,
+                      y: node.y,
+                      width: node.width,
+                      height: node.height,
+                      rx: 6,
+                      class: 'dt-svg-node-bg',
+                    }),
+                    h('rect', {
+                      x: node.x + 1,
+                      y: node.y + 1,
+                      width: node.width - 2,
+                      height: 35,
+                      rx: 5,
+                      class: 'dt-svg-node-header',
+                    }),
+                    h('text', { x: node.x + 10, y: node.y + 16, class: 'dt-svg-title' }, node.name),
+                    h('text', { x: node.x + 10, y: node.y + 30, class: 'dt-svg-sub' }, node.table),
+                    ...node.shownColumns.map((col, idx) => {
+                      const cy = node.y + 52 + idx * 20;
+                      const prefix = col.primary ? 'PK ' : col.isForeignKey ? 'FK ' : '   ';
+                      const colText = `${prefix}${col.propertyName}: ${col.kind}`;
+                      return h(
+                        'text',
+                        { key: `${node.name}.${col.propertyName}`, x: node.x + 10, y: cy, class: 'dt-svg-col' },
+                        colText.length > 28 ? `${colText.slice(0, 27)}…` : colText,
+                      );
+                    }),
+                    node.extraColumns > 0
+                      ? h(
+                          'text',
+                          {
+                            x: node.x + 10,
+                            y: node.y + 52 + node.shownColumns.length * 20,
+                            class: 'dt-svg-sub',
+                          },
+                          `+${node.extraColumns} more column${node.extraColumns === 1 ? '' : 's'}`,
+                        )
+                      : null,
+                  );
+                }),
+              ),
+            ),
+          )
+        : null,
+
+      h(
+        'div',
+        { style: { maxWidth: '360px' } },
+        h(RcInput, {
+          size: 'sm',
+          value: filterText,
+          placeholder: 'Filter entities, tables, or columns...',
+          'aria-label': 'Filter ORM entities',
+          onInput: (/** @type {any} */ e) => {
+            this.filterText.value = e?.target?.value ?? '';
+          },
+        }),
+      ),
+
+      h(
+        'div',
+        { class: 'dt-cards-grid' },
+        ...filteredEntities.map((ent) => {
+          const isSelected = selectedEntity === ent.name;
+          return h(
+            RcCard,
+            {
+              key: ent.name,
+              title: ent.name,
+              subtitle: ent.schema ? `${ent.schema}.${ent.table}` : `table: ${ent.table}`,
+              status: isSelected ? 'primary' : undefined,
+              bordered: true,
+              headerActions: h(
+                'div',
+                { class: 'dt-flag-list' },
+                ent.softDelete ? h(RcBadge, { size: 'sm', status: 'warning' }, 'Soft Delete') : null,
+                ent.versioned ? h(RcBadge, { size: 'sm', status: 'info' }, 'Versioned') : null,
+              ),
+            },
+            h(RcTable, {
+              columns: [
+                {
+                  key: 'propertyName',
+                  label: 'Column',
+                  render: (/** @type {any} */ col) =>
+                    h(
+                      'div',
+                      null,
+                      h('div', { class: 'dt-mono', style: { fontWeight: '600' } }, col.propertyName),
+                      col.columnName !== col.propertyName
+                        ? h('div', { class: 'dt-muted dt-mono' }, col.columnName)
+                        : null,
+                    ),
+                },
+                {
+                  key: 'kind',
+                  label: 'Type',
+                  render: (/** @type {any} */ col) => h('span', { class: 'dt-mono' }, formatColumnType(col)),
+                },
+                {
+                  key: 'flags',
+                  label: 'Flags',
+                  render: (/** @type {any} */ col) =>
+                    h(
+                      'div',
+                      { class: 'dt-flag-list' },
+                      col.primary ? h(RcBadge, { size: 'sm', status: 'primary' }, 'PK') : null,
+                      col.isForeignKey
+                        ? h(
+                            RcBadge,
+                            { size: 'sm', status: 'info' },
+                            col.references ? `FK -> ${col.references.table}.${col.references.column}` : 'FK',
+                          )
+                        : null,
+                      col.unique ? h(RcBadge, { size: 'sm', status: 'success' }, 'UNIQUE') : null,
+                      col.nullable
+                        ? h(RcBadge, { size: 'sm', status: 'default' }, 'NULL')
+                        : h(RcBadge, { size: 'sm', status: 'default', variant: 'outline' }, 'NOT NULL'),
+                      col.indexed ? h(RcBadge, { size: 'sm', status: 'info', variant: 'outline' }, 'IDX') : null,
+                      col.softDelete || col.isDeletedAt
+                        ? h(RcBadge, { size: 'sm', status: 'warning' }, 'SOFT DEL')
+                        : null,
+                      col.version || col.isVersion
+                        ? h(RcBadge, { size: 'sm', status: 'warning', variant: 'outline' }, 'VER')
+                        : null,
+                      col.autoIncrement || col.generated
+                        ? h(RcBadge, { size: 'sm', status: 'default' }, col.generated || 'AUTO')
+                        : null,
+                      col.select === false
+                        ? h(RcBadge, { size: 'sm', status: 'danger' }, 'HIDDEN')
+                        : null,
+                    ),
+                },
+              ],
+              rows: ent.columns || [],
+              rowKey: 'propertyName',
+              emptyText: 'No columns',
+            }),
+            Array.isArray(ent.relations) && ent.relations.length > 0
+              ? h(
+                  'div',
+                  { style: { marginTop: '0.75rem' } },
+                  h('div', { class: 'dt-form-group-title' }, 'Relations'),
+                  h(
+                    'div',
+                    { class: 'dt-pill-row' },
+                    ...ent.relations.map((rel) =>
+                      h(
+                        RcChip,
+                        {
+                          key: `${ent.name}.${rel.propertyName}`,
+                          size: 'sm',
+                          status: rel.isOwning ? 'primary' : 'default',
+                          onClick: () => {
+                            if (rel.targetName) this.selectedEntity.value = rel.targetName;
+                          },
+                        },
+                        `${rel.cardinality} ${rel.propertyName} -> ${rel.targetName || '?'}${rel.foreignKey ? ` (${rel.foreignKey})` : ''}`,
+                      ),
+                    ),
+                  ),
+                )
+              : null,
+            Array.isArray(ent.indexes) && ent.indexes.length > 0
+              ? h(
+                  'div',
+                  { style: { marginTop: '0.75rem' } },
+                  h('div', { class: 'dt-form-group-title' }, 'Indexes'),
+                  h(
+                    'div',
+                    { class: 'dt-pill-row' },
+                    ...ent.indexes.map((idx) =>
+                      h(
+                        RcBadge,
+                        { key: idx.name, size: 'sm', status: idx.unique ? 'success' : 'default', variant: 'outline' },
+                        `${idx.unique ? 'UQ ' : ''}${idx.name} (${(idx.columns || []).join(', ')})`,
+                      ),
+                    ),
+                  ),
+                )
+              : null,
+          );
+        }),
       ),
     );
   }
-
-  return h(
-    'div',
-    { class: 'dt-page' },
-    // Summary Bar
-    h(
-      'div',
-      { class: 'dt-summary-strip' },
-      h(RcBadge, { status: 'primary', size: 'md' }, `DataSource: ${orm.dataSource || 'default'}`),
-      h(RcBadge, { status: 'info', size: 'md' }, `Dialect: ${orm.dialect || 'unknown'}`),
-      h(RcBadge, { status: 'default', size: 'md' }, `${entities.length} Entities`),
-      h(RcBadge, { status: 'default', size: 'md' }, `${relations.length} Relations`),
-      h(
-        RcBadge,
-        {
-          status: !migrations.available ? 'default' : migrations.upToDate ? 'success' : 'warning',
-          size: 'md',
-        },
-        !migrations.available
-          ? `Migrations: ${migrations.reason || 'Unavailable'}`
-          : migrations.upToDate
-            ? `Migrations: Up to date (${migrations.applied.length} applied)`
-            : `Migrations: ${migrations.pending.length} pending / ${migrations.applied.length} applied`,
-      ),
-      h(
-        RcButton,
-        {
-          size: 'sm',
-          variant: 'outline',
-          status: 'secondary',
-          style: { marginLeft: 'auto' },
-          onClick: () => setShowMigrations((v) => !v),
-        },
-        showMigrations ? 'Hide Migrations' : 'Migration Status',
-      ),
-    ),
-
-    // Migration Status Card
-    showMigrations
-      ? h(
-          RcCard,
-          { title: 'Migration Status', bordered: true },
-          h(
-            'div',
-            { class: 'dt-section-grid' },
-            h(
-              'div',
-              null,
-              h('div', { class: 'dt-form-group-title' }, `Applied (${migrations.applied?.length || 0})`),
-              h(RcTable, {
-                columns: [
-                  { key: 'name', label: 'Migration' },
-                  { key: 'appliedAt', label: 'Applied At' },
-                  { key: 'executionMs', label: 'Duration (ms)', align: 'right' },
-                ],
-                rows: migrations.applied || [],
-                rowKey: 'name',
-                emptyText: 'No migrations applied yet.',
-              }),
-            ),
-            h(
-              'div',
-              null,
-              h('div', { class: 'dt-form-group-title' }, `Pending (${migrations.pending?.length || 0})`),
-              h(RcTable, {
-                columns: [
-                  { key: 'name', label: 'Migration' },
-                  { key: 'checksum', label: 'Checksum' },
-                ],
-                rows: migrations.pending || [],
-                rowKey: 'name',
-                emptyText: 'No pending migrations.',
-              }),
-            ),
-          ),
-        )
-      : null,
-
-    // Interactive SVG Entity-Relation Diagram
-    entities.length > 0
-      ? h(
-          RcCard,
-          {
-            title: 'Entity & Relation Graph',
-            subtitle: 'Click an entity node to highlight its 1:1, N:1, 1:N, and N:M relation edges',
-            bordered: true,
-            headerActions: selectedEntity
-              ? h(
-                  RcButton,
-                  { size: 'sm', variant: 'ghost', status: 'secondary', onClick: () => setSelectedEntity(null) },
-                  'Clear Selection',
-                )
-              : null,
-          },
-          h(
-            'div',
-            { class: 'dt-graph-wrap' },
-            h(
-              'svg',
-              {
-                class: 'dt-svg',
-                viewBox: `0 0 ${layout.width} ${layout.height}`,
-                width: layout.width,
-                height: layout.height,
-                role: 'img',
-                'aria-label': 'ORM Entity Relation Graph',
-              },
-              // Edges layer
-              ...layout.edges.map((edge) => {
-                const isHighlighted =
-                  selectedEntity === edge.fromEntity || selectedEntity === edge.toEntity;
-                const pillW = Math.max(46, edge.label.length * 6.4 + 14);
-                return h(
-                  'g',
-                  { key: edge.id },
-                  h('path', {
-                    d: edge.path,
-                    class: `dt-svg-edge${isHighlighted ? ' is-highlighted' : ''}`,
-                  }),
-                  h('rect', {
-                    x: edge.labelX - pillW / 2,
-                    y: edge.labelY - 10,
-                    width: pillW,
-                    height: 20,
-                    rx: 10,
-                    class: 'dt-svg-edge-pill',
-                  }),
-                  h(
-                    'text',
-                    {
-                      x: edge.labelX,
-                      y: edge.labelY + 3.5,
-                      'text-anchor': 'middle',
-                      class: 'dt-svg-edge-label',
-                    },
-                    edge.label,
-                  ),
-                );
-              }),
-              // Entity Nodes layer
-              ...layout.nodes.map((node) => {
-                const isSelected = selectedEntity === node.name;
-                return h(
-                  'g',
-                  {
-                    key: node.name,
-                    class: `dt-svg-node${isSelected ? ' is-selected' : ''}`,
-                    style: { cursor: 'pointer' },
-                    onClick: () => setSelectedEntity((cur) => (cur === node.name ? null : node.name)),
-                  },
-                  h('rect', {
-                    x: node.x,
-                    y: node.y,
-                    width: node.width,
-                    height: node.height,
-                    rx: 6,
-                    class: 'dt-svg-node-bg',
-                  }),
-                  h('rect', {
-                    x: node.x + 1,
-                    y: node.y + 1,
-                    width: node.width - 2,
-                    height: 35,
-                    rx: 5,
-                    class: 'dt-svg-node-header',
-                  }),
-                  h('text', { x: node.x + 10, y: node.y + 16, class: 'dt-svg-title' }, node.name),
-                  h('text', { x: node.x + 10, y: node.y + 30, class: 'dt-svg-sub' }, node.table),
-                  ...node.shownColumns.map((col, idx) => {
-                    const cy = node.y + 52 + idx * 20;
-                    const prefix = col.primary ? 'PK ' : col.isForeignKey ? 'FK ' : '   ';
-                    const colText = `${prefix}${col.propertyName}: ${col.kind}`;
-                    return h(
-                      'text',
-                      { key: `${node.name}.${col.propertyName}`, x: node.x + 10, y: cy, class: 'dt-svg-col' },
-                      colText.length > 28 ? `${colText.slice(0, 27)}…` : colText,
-                    );
-                  }),
-                  node.extraColumns > 0
-                    ? h(
-                        'text',
-                        {
-                          x: node.x + 10,
-                          y: node.y + 52 + node.shownColumns.length * 20,
-                          class: 'dt-svg-sub',
-                        },
-                        `+${node.extraColumns} more column${node.extraColumns === 1 ? '' : 's'}`,
-                      )
-                    : null,
-                );
-              }),
-            ),
-          ),
-        )
-      : null,
-
-    // Search + Entity Detail Cards
-    h(
-      'div',
-      { style: { maxWidth: '360px' } },
-      h(RcInput, {
-        size: 'sm',
-        value: filterText,
-        placeholder: 'Filter entities, tables, or columns...',
-        'aria-label': 'Filter ORM entities',
-        onInput: (/** @type {any} */ e) => setFilterText(e?.target?.value ?? ''),
-      }),
-    ),
-
-    h(
-      'div',
-      { class: 'dt-cards-grid' },
-      ...filteredEntities.map((ent) => {
-        const isSelected = selectedEntity === ent.name;
-        return h(
-          RcCard,
-          {
-            key: ent.name,
-            title: ent.name,
-            subtitle: ent.schema ? `${ent.schema}.${ent.table}` : `table: ${ent.table}`,
-            status: isSelected ? 'primary' : undefined,
-            bordered: true,
-            headerActions: h(
-              'div',
-              { class: 'dt-flag-list' },
-              ent.softDelete ? h(RcBadge, { size: 'sm', status: 'warning' }, 'Soft Delete') : null,
-              ent.versioned ? h(RcBadge, { size: 'sm', status: 'info' }, 'Versioned') : null,
-            ),
-          },
-          h(RcTable, {
-            columns: [
-              {
-                key: 'propertyName',
-                label: 'Column',
-                render: (/** @type {any} */ col) =>
-                  h(
-                    'div',
-                    null,
-                    h('div', { class: 'dt-mono', style: { fontWeight: '600' } }, col.propertyName),
-                    col.columnName !== col.propertyName
-                      ? h('div', { class: 'dt-muted dt-mono' }, col.columnName)
-                      : null,
-                  ),
-              },
-              {
-                key: 'kind',
-                label: 'Type',
-                render: (/** @type {any} */ col) => h('span', { class: 'dt-mono' }, formatColumnType(col)),
-              },
-              {
-                key: 'flags',
-                label: 'Flags',
-                render: (/** @type {any} */ col) =>
-                  h(
-                    'div',
-                    { class: 'dt-flag-list' },
-                    col.primary ? h(RcBadge, { size: 'sm', status: 'primary' }, 'PK') : null,
-                    col.isForeignKey
-                      ? h(
-                          RcBadge,
-                          { size: 'sm', status: 'info' },
-                          col.references ? `FK -> ${col.references.table}.${col.references.column}` : 'FK',
-                        )
-                      : null,
-                    col.unique ? h(RcBadge, { size: 'sm', status: 'success' }, 'UNIQUE') : null,
-                    col.nullable
-                      ? h(RcBadge, { size: 'sm', status: 'default' }, 'NULL')
-                      : h(RcBadge, { size: 'sm', status: 'default', variant: 'outline' }, 'NOT NULL'),
-                    col.indexed ? h(RcBadge, { size: 'sm', status: 'info', variant: 'outline' }, 'IDX') : null,
-                    col.softDelete || col.isDeletedAt
-                      ? h(RcBadge, { size: 'sm', status: 'warning' }, 'SOFT DEL')
-                      : null,
-                    col.version || col.isVersion
-                      ? h(RcBadge, { size: 'sm', status: 'warning', variant: 'outline' }, 'VER')
-                      : null,
-                    col.autoIncrement || col.generated
-                      ? h(RcBadge, { size: 'sm', status: 'default' }, col.generated || 'AUTO')
-                      : null,
-                    col.select === false
-                      ? h(RcBadge, { size: 'sm', status: 'danger' }, 'HIDDEN')
-                      : null,
-                  ),
-              },
-            ],
-            rows: ent.columns || [],
-            rowKey: 'propertyName',
-            emptyText: 'No columns',
-          }),
-          Array.isArray(ent.relations) && ent.relations.length > 0
-            ? h(
-                'div',
-                { style: { marginTop: '0.75rem' } },
-                h('div', { class: 'dt-form-group-title' }, 'Relations'),
-                h(
-                  'div',
-                  { class: 'dt-pill-row' },
-                  ...ent.relations.map((rel) =>
-                    h(
-                      RcChip,
-                      {
-                        key: `${ent.name}.${rel.propertyName}`,
-                        size: 'sm',
-                        status: rel.isOwning ? 'primary' : 'default',
-                        onClick: () => rel.targetName && setSelectedEntity(rel.targetName),
-                      },
-                      `${rel.cardinality} ${rel.propertyName} -> ${rel.targetName || '?'}${rel.foreignKey ? ` (${rel.foreignKey})` : ''}`,
-                    ),
-                  ),
-                ),
-              )
-            : null,
-          Array.isArray(ent.indexes) && ent.indexes.length > 0
-            ? h(
-                'div',
-                { style: { marginTop: '0.75rem' } },
-                h('div', { class: 'dt-form-group-title' }, 'Indexes'),
-                h(
-                  'div',
-                  { class: 'dt-pill-row' },
-                  ...ent.indexes.map((idx) =>
-                    h(
-                      RcBadge,
-                      { key: idx.name, size: 'sm', status: idx.unique ? 'success' : 'default', variant: 'outline' },
-                      `${idx.unique ? 'UQ ' : ''}${idx.name} (${(idx.columns || []).join(', ')})`,
-                    ),
-                  ),
-                ),
-              )
-            : null,
-        );
-      }),
-    ),
-  );
 }
 
 // ============================================================================
@@ -2045,24 +2134,33 @@ function scopeBadgeStatus(scope) {
  * Tab 3 — DI Module & Provider Inspector View.
  * @param {{ di: any }} props
  */
-export function DiInspectorTab({ di }) {
-  const allModules = Array.isArray(di?.modules) ? di.modules : [];
-  const allEdges = Array.isArray(di?.edges) ? di.edges : [];
-  const summary = di?.summary || {
-    moduleCount: allModules.length,
-    globalModuleCount: 0,
-    providerCount: 0,
-    controllerCount: 0,
-    scopes: { SINGLETON: 0, REQUEST: 0, TRANSIENT: 0 },
-  };
+export class DiInspectorTab extends Component {
+  search = signal('');
+  selectedModule = signal(/** @type {string | null} */ (null));
+  showCore = signal(true);
 
-  const [search, setSearch] = useState('');
-  const [selectedModule, setSelectedModule] = useState(/** @type {string | null} */ (di?.rootModule || null));
-  const [showCore, setShowCore] = useState(true);
+  onInit() {
+    this.selectedModule.value = this.props?.di?.rootModule || null;
+  }
 
-  const visibleModules = useMemo(() => {
+  render() {
+    const { di } = this.props || {};
+    const allModules = Array.isArray(di?.modules) ? di.modules : [];
+    const allEdges = Array.isArray(di?.edges) ? di.edges : [];
+    const summary = di?.summary || {
+      moduleCount: allModules.length,
+      globalModuleCount: 0,
+      providerCount: 0,
+      controllerCount: 0,
+      scopes: { SINGLETON: 0, REQUEST: 0, TRANSIENT: 0 },
+    };
+
+    const search = this.search.value;
+    const selectedModule = this.selectedModule.value;
+    const showCore = this.showCore.value;
+
     const q = search.trim().toLowerCase();
-    return allModules.filter((m) => {
+    const visibleModules = allModules.filter((m) => {
       if (!showCore && m.name === 'ResolveCoreModule') return false;
       if (!q) return true;
       const hay = [
@@ -2076,252 +2174,251 @@ export function DiInspectorTab({ di }) {
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [allModules, search, showCore]);
 
-  const layout = useMemo(
-    () => computeDiGraphLayout(visibleModules, allEdges, di?.rootModule || null),
-    [visibleModules, allEdges, di?.rootModule],
-  );
+    const layout = computeDiGraphLayout(visibleModules, allEdges, di?.rootModule || null);
 
-  return h(
-    'div',
-    { class: 'dt-page' },
-    // Summary Strip
-    h(
+    return h(
       'div',
-      { class: 'dt-summary-strip' },
-      di?.rootModule
-        ? h(RcBadge, { status: 'primary', size: 'md' }, `Root: ${di.rootModule}`)
-        : null,
-      h(RcBadge, { status: 'default', size: 'md' }, `${summary.moduleCount} Modules`),
-      h(RcBadge, { status: 'info', size: 'md' }, `${summary.globalModuleCount} Global`),
-      h(RcBadge, { status: 'default', size: 'md' }, `${summary.controllerCount} Controllers`),
-      h(RcBadge, { status: 'primary', variant: 'outline', size: 'sm' }, `SINGLETON: ${summary.scopes?.SINGLETON || 0}`),
-      h(RcBadge, { status: 'warning', variant: 'outline', size: 'sm' }, `REQUEST: ${summary.scopes?.REQUEST || 0}`),
-      h(RcBadge, { status: 'info', variant: 'outline', size: 'sm' }, `TRANSIENT: ${summary.scopes?.TRANSIENT || 0}`),
+      { class: 'dt-page' },
       h(
-        'label',
-        { class: 'dt-muted', style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' } },
-        h('input', {
-          type: 'checkbox',
-          checked: showCore,
-          onChange: (/** @type {any} */ e) => setShowCore(Boolean(e?.target?.checked)),
-        }),
-        'Show ResolveCoreModule',
+        'div',
+        { class: 'dt-summary-strip' },
+        di?.rootModule
+          ? h(RcBadge, { status: 'primary', size: 'md' }, `Root: ${di.rootModule}`)
+          : null,
+        h(RcBadge, { status: 'default', size: 'md' }, `${summary.moduleCount} Modules`),
+        h(RcBadge, { status: 'info', size: 'md' }, `${summary.globalModuleCount} Global`),
+        h(RcBadge, { status: 'default', size: 'md' }, `${summary.controllerCount} Controllers`),
+        h(RcBadge, { status: 'primary', variant: 'outline', size: 'sm' }, `SINGLETON: ${summary.scopes?.SINGLETON || 0}`),
+        h(RcBadge, { status: 'warning', variant: 'outline', size: 'sm' }, `REQUEST: ${summary.scopes?.REQUEST || 0}`),
+        h(RcBadge, { status: 'info', variant: 'outline', size: 'sm' }, `TRANSIENT: ${summary.scopes?.TRANSIENT || 0}`),
+        h(
+          'label',
+          { class: 'dt-muted', style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' } },
+          h('input', {
+            type: 'checkbox',
+            checked: showCore,
+            onChange: (/** @type {any} */ e) => {
+              this.showCore.value = Boolean(e?.target?.checked);
+            },
+          }),
+          'Show ResolveCoreModule',
+        ),
       ),
-    ),
 
-    // SVG Module Dependency Graph
-    visibleModules.length > 0
-      ? h(
-          RcCard,
-          {
-            title: 'DI Module Dependency Graph',
-            subtitle: 'Click a module node to highlight its imports and dependents',
-            bordered: true,
-          },
-          h(
-            'div',
-            { class: 'dt-graph-wrap' },
+      visibleModules.length > 0
+        ? h(
+            RcCard,
+            {
+              title: 'DI Module Dependency Graph',
+              subtitle: 'Click a module node to highlight its imports and dependents',
+              bordered: true,
+            },
             h(
-              'svg',
-              {
-                class: 'dt-svg',
-                viewBox: `0 0 ${layout.width} ${layout.height}`,
-                width: layout.width,
-                height: layout.height,
-                role: 'img',
-                'aria-label': 'DI Module Dependency Graph',
-              },
-              ...layout.edges.map((edge) => {
-                const isHighlighted = selectedModule === edge.from || selectedModule === edge.to;
-                return h('path', {
-                  key: edge.id,
-                  d: edge.path,
-                  class: `dt-svg-edge${isHighlighted ? ' is-highlighted' : ''}`,
-                });
-              }),
-              ...layout.nodes.map((node) => {
-                const mod = node.module;
-                const isSelected = selectedModule === node.name;
-                const provCount = mod.providers?.length || 0;
-                const ctrlCount = mod.controllers?.length || 0;
-                return h(
-                  'g',
-                  {
-                    key: mod.id || node.name,
-                    class: `dt-svg-node${isSelected ? ' is-selected' : ''}${node.isRoot ? ' is-root' : ''}`,
-                    style: { cursor: 'pointer' },
-                    onClick: () => setSelectedModule((cur) => (cur === node.name ? null : node.name)),
-                  },
-                  h('rect', {
-                    x: node.x,
-                    y: node.y,
-                    width: node.width,
-                    height: node.height,
-                    rx: 6,
-                    class: 'dt-svg-node-bg',
-                  }),
-                  h('rect', {
-                    x: node.x + 1,
-                    y: node.y + 1,
-                    width: node.width - 2,
-                    height: 30,
-                    rx: 5,
-                    class: 'dt-svg-node-header',
-                  }),
-                  h(
-                    'text',
-                    { x: node.x + 10, y: node.y + 20, class: 'dt-svg-title' },
-                    node.name.length > 22 ? `${node.name.slice(0, 21)}…` : node.name,
-                  ),
-                  h(
-                    'text',
-                    { x: node.x + 10, y: node.y + 48, class: 'dt-svg-sub' },
-                    `${provCount} providers · ${ctrlCount} controllers`,
-                  ),
-                  h(
-                    'text',
-                    { x: node.x + 10, y: node.y + 64, class: 'dt-svg-sub' },
-                    `${node.isRoot ? 'ROOT ' : ''}${mod.global ? 'GLOBAL' : 'SCOPED'}`,
-                  ),
-                );
-              }),
-            ),
-          ),
-        )
-      : null,
-
-    // Search Input
-    h(
-      'div',
-      { style: { maxWidth: '360px' } },
-      h(RcInput, {
-        size: 'sm',
-        value: search,
-        placeholder: 'Filter modules, providers, scopes, controllers...',
-        'aria-label': 'Filter DI modules',
-        onInput: (/** @type {any} */ e) => setSearch(e?.target?.value ?? ''),
-      }),
-    ),
-
-    // Module Detail Cards
-    h(
-      'div',
-      { class: 'dt-cards-grid' },
-      ...visibleModules.map((mod) => {
-        const isRoot = mod.name === di?.rootModule;
-        const isSelected = selectedModule === mod.name;
-        return h(
-          RcCard,
-          {
-            key: mod.id || mod.name,
-            title: mod.name,
-            subtitle: mod.id || undefined,
-            status: isSelected ? 'primary' : undefined,
-            bordered: true,
-            headerActions: h(
               'div',
-              { class: 'dt-flag-list' },
-              isRoot ? h(RcBadge, { size: 'sm', status: 'primary' }, 'ROOT') : null,
-              mod.global ? h(RcBadge, { size: 'sm', status: 'info' }, 'GLOBAL') : null,
-            ),
-          },
-          // Imports & Exports
-          h(
-            'div',
-            { class: 'dt-form-group' },
-            h('div', { class: 'dt-form-group-title' }, `Imports (${mod.imports?.length || 0})`),
-            mod.imports && mod.imports.length > 0
-              ? h(
-                  'div',
-                  { class: 'dt-pill-row' },
-                  ...mod.imports.map((imp) =>
-                    h(
-                      RcChip,
-                      {
-                        key: `imp-${imp}`,
-                        size: 'sm',
-                        status: 'default',
-                        onClick: () => setSelectedModule(imp),
+              { class: 'dt-graph-wrap' },
+              h(
+                'svg',
+                {
+                  class: 'dt-svg',
+                  viewBox: `0 0 ${layout.width} ${layout.height}`,
+                  width: layout.width,
+                  height: layout.height,
+                  role: 'img',
+                  'aria-label': 'DI Module Dependency Graph',
+                },
+                ...layout.edges.map((edge) => {
+                  const isHighlighted = selectedModule === edge.from || selectedModule === edge.to;
+                  return h('path', {
+                    key: edge.id,
+                    d: edge.path,
+                    class: `dt-svg-edge${isHighlighted ? ' is-highlighted' : ''}`,
+                  });
+                }),
+                ...layout.nodes.map((node) => {
+                  const mod = node.module;
+                  const isSelected = selectedModule === node.name;
+                  const provCount = mod.providers?.length || 0;
+                  const ctrlCount = mod.controllers?.length || 0;
+                  return h(
+                    'g',
+                    {
+                      key: mod.id || node.name,
+                      class: `dt-svg-node${isSelected ? ' is-selected' : ''}${node.isRoot ? ' is-root' : ''}`,
+                      style: { cursor: 'pointer' },
+                      onClick: () => {
+                        const cur = this.selectedModule.peek();
+                        this.selectedModule.value = cur === node.name ? null : node.name;
                       },
-                      imp,
+                    },
+                    h('rect', {
+                      x: node.x,
+                      y: node.y,
+                      width: node.width,
+                      height: node.height,
+                      rx: 6,
+                      class: 'dt-svg-node-bg',
+                    }),
+                    h('rect', {
+                      x: node.x + 1,
+                      y: node.y + 1,
+                      width: node.width - 2,
+                      height: 30,
+                      rx: 5,
+                      class: 'dt-svg-node-header',
+                    }),
+                    h(
+                      'text',
+                      { x: node.x + 10, y: node.y + 20, class: 'dt-svg-title' },
+                      node.name.length > 22 ? `${node.name.slice(0, 21)}…` : node.name,
                     ),
-                  ),
-                )
-              : h('span', { class: 'dt-muted' }, 'None'),
-          ),
-          h(
-            'div',
-            { class: 'dt-form-group' },
-            h('div', { class: 'dt-form-group-title' }, `Exports (${mod.exports?.length || 0})`),
-            mod.exports && mod.exports.length > 0
+                    h(
+                      'text',
+                      { x: node.x + 10, y: node.y + 48, class: 'dt-svg-sub' },
+                      `${provCount} providers · ${ctrlCount} controllers`,
+                    ),
+                    h(
+                      'text',
+                      { x: node.x + 10, y: node.y + 64, class: 'dt-svg-sub' },
+                      `${node.isRoot ? 'ROOT ' : ''}${mod.global ? 'GLOBAL' : 'SCOPED'}`,
+                    ),
+                  );
+                }),
+              ),
+            ),
+          )
+        : null,
+
+      h(
+        'div',
+        { style: { maxWidth: '360px' } },
+        h(RcInput, {
+          size: 'sm',
+          value: search,
+          placeholder: 'Filter modules, providers, scopes, controllers...',
+          'aria-label': 'Filter DI modules',
+          onInput: (/** @type {any} */ e) => {
+            this.search.value = e?.target?.value ?? '';
+          },
+        }),
+      ),
+
+      h(
+        'div',
+        { class: 'dt-cards-grid' },
+        ...visibleModules.map((mod) => {
+          const isRoot = mod.name === di?.rootModule;
+          const isSelected = selectedModule === mod.name;
+          return h(
+            RcCard,
+            {
+              key: mod.id || mod.name,
+              title: mod.name,
+              subtitle: mod.id || undefined,
+              status: isSelected ? 'primary' : undefined,
+              bordered: true,
+              headerActions: h(
+                'div',
+                { class: 'dt-flag-list' },
+                isRoot ? h(RcBadge, { size: 'sm', status: 'primary' }, 'ROOT') : null,
+                mod.global ? h(RcBadge, { size: 'sm', status: 'info' }, 'GLOBAL') : null,
+              ),
+            },
+            h(
+              'div',
+              { class: 'dt-form-group' },
+              h('div', { class: 'dt-form-group-title' }, `Imports (${mod.imports?.length || 0})`),
+              mod.imports && mod.imports.length > 0
+                ? h(
+                    'div',
+                    { class: 'dt-pill-row' },
+                    ...mod.imports.map((imp) =>
+                      h(
+                        RcChip,
+                        {
+                          key: `imp-${imp}`,
+                          size: 'sm',
+                          status: 'default',
+                          onClick: () => {
+                            this.selectedModule.value = imp;
+                          },
+                        },
+                        imp,
+                      ),
+                    ),
+                  )
+                : h('span', { class: 'dt-muted' }, 'None'),
+            ),
+            h(
+              'div',
+              { class: 'dt-form-group' },
+              h('div', { class: 'dt-form-group-title' }, `Exports (${mod.exports?.length || 0})`),
+              mod.exports && mod.exports.length > 0
+                ? h(
+                    'div',
+                    { class: 'dt-pill-row' },
+                    ...mod.exports.map((exp) =>
+                      h(RcBadge, { key: `exp-${exp}`, size: 'sm', status: 'success', variant: 'outline' }, exp),
+                    ),
+                  )
+                : h('span', { class: 'dt-muted' }, 'None (encapsulated)'),
+            ),
+            mod.controllers && mod.controllers.length > 0
               ? h(
                   'div',
-                  { class: 'dt-pill-row' },
-                  ...mod.exports.map((exp) =>
-                    h(RcBadge, { key: `exp-${exp}`, size: 'sm', status: 'success', variant: 'outline' }, exp),
+                  { class: 'dt-form-group' },
+                  h('div', { class: 'dt-form-group-title' }, `Controllers (${mod.controllers.length})`),
+                  h(
+                    'div',
+                    { class: 'dt-pill-row' },
+                    ...mod.controllers.map((c, idx) =>
+                      h(RcChip, { key: `ctrl-${c.name}-${idx}`, size: 'sm', status: 'primary' }, `${c.name} (${c.prefix})`),
+                    ),
                   ),
                 )
-              : h('span', { class: 'dt-muted' }, 'None (encapsulated)'),
-          ),
-          // Controllers
-          mod.controllers && mod.controllers.length > 0
-            ? h(
-                'div',
-                { class: 'dt-form-group' },
-                h('div', { class: 'dt-form-group-title' }, `Controllers (${mod.controllers.length})`),
-                h(
-                  'div',
-                  { class: 'dt-pill-row' },
-                  ...mod.controllers.map((c, idx) =>
-                    h(RcChip, { key: `ctrl-${c.name}-${idx}`, size: 'sm', status: 'primary' }, `${c.name} (${c.prefix})`),
-                  ),
-                ),
-              )
-            : null,
-          // Providers Table
-          h(
-            'div',
-            null,
-            h('div', { class: 'dt-form-group-title' }, `Providers (${mod.providers?.length || 0})`),
-            h(RcTable, {
-              columns: [
-                {
-                  key: 'token',
-                  label: 'Token',
-                  render: (/** @type {any} */ p) => h('span', { class: 'dt-mono' }, p.token),
-                },
-                {
-                  key: 'kind',
-                  label: 'Kind',
-                  render: (/** @type {any} */ p) => h('span', { class: 'dt-muted dt-mono' }, p.kind),
-                },
-                {
-                  key: 'scope',
-                  label: 'Scope',
-                  render: (/** @type {any} */ p) => h(RcBadge, { size: 'sm', status: scopeBadgeStatus(p.scope) }, p.scope),
-                },
-                {
-                  key: 'exported',
-                  label: 'Visibility',
-                  render: (/** @type {any} */ p) =>
-                    h(
-                      RcBadge,
-                      { size: 'sm', status: p.exported ? 'success' : 'default', variant: 'outline' },
-                      p.exported ? 'Exported' : 'Private',
-                    ),
-                },
-              ],
-              rows: mod.providers || [],
-              rowKey: (/** @type {any} */ p, /** @type {number} */ i) => `${p.token}-${i}`,
-              emptyText: 'No providers declared',
-            }),
-          ),
-        );
-      }),
-    ),
-  );
+              : null,
+            h(
+              'div',
+              null,
+              h('div', { class: 'dt-form-group-title' }, `Providers (${mod.providers?.length || 0})`),
+              h(RcTable, {
+                columns: [
+                  {
+                    key: 'token',
+                    label: 'Token',
+                    render: (/** @type {any} */ p) => h('span', { class: 'dt-mono' }, p.token),
+                  },
+                  {
+                    key: 'kind',
+                    label: 'Kind',
+                    render: (/** @type {any} */ p) => h('span', { class: 'dt-muted dt-mono' }, p.kind),
+                  },
+                  {
+                    key: 'scope',
+                    label: 'Scope',
+                    render: (/** @type {any} */ p) => h(RcBadge, { size: 'sm', status: scopeBadgeStatus(p.scope) }, p.scope),
+                  },
+                  {
+                    key: 'exported',
+                    label: 'Visibility',
+                    render: (/** @type {any} */ p) =>
+                      h(
+                        RcBadge,
+                        { size: 'sm', status: p.exported ? 'success' : 'default', variant: 'outline' },
+                        p.exported ? 'Exported' : 'Private',
+                      ),
+                  },
+                ],
+                rows: mod.providers || [],
+                rowKey: (/** @type {any} */ p, /** @type {number} */ i) => `${p.token}-${i}`,
+                emptyText: 'No providers declared',
+              }),
+            ),
+          );
+        }),
+      ),
+    );
+  }
 }
 
 // ============================================================================
@@ -2338,318 +2435,341 @@ export function DiInspectorTab({ di }) {
  *   initialTab?: 'api' | 'orm' | 'di',
  * }} [props]
  */
-export function DevToolsApp(props = {}) {
-  const cfg = useMemo(() => ({ ...readDomConfig(), ...(props.config || {}) }), []);
-  const themeSvc = (() => {
-    try {
-      return useTheme();
-    } catch {
-      return null;
-    }
-  })();
+export class DevToolsApp extends Component {
+  themeSvc = inject(THEME_TOKEN, { optional: true }) ?? null;
+  cfg = { ...readDomConfig(), ...(this.props?.config || {}) };
 
-  const [activeTab, setActiveTab] = useState(/** @type {'api' | 'orm' | 'di'} */ (props.initialTab || 'api'));
-  const [manifest, setManifest] = useState(props.initialManifest || null);
-  const [loading, setLoading] = useState(!props.initialManifest);
-  const [error, setError] = useState(/** @type {string | null} */ (null));
-  const [authRequired, setAuthRequired] = useState(false);
-  const [authToken, setAuthToken] = useState(() => safeSessionGet(AUTH_TOKEN_KEY, ''));
-  const [customHeadersText, setCustomHeadersText] = useState(() => safeSessionGet(AUTH_HEADERS_KEY, ''));
-  const [localTheme, setLocalTheme] = useState(() => {
-    const saved = safeLocalGet(THEME_STORAGE_KEY, '');
-    return saved === 'dark' || saved === 'default' ? saved : cfg.defaultTheme === 'dark' ? 'dark' : 'default';
-  });
-  const manifestSeqRef = useRef(0);
-  const manifestAbortRef = useRef(/** @type {AbortController | null} */ (null));
+  activeTab = signal(/** @type {'api' | 'orm' | 'di'} */ (this.props?.initialTab || 'api'));
+  manifest = signal(this.props?.initialManifest || null);
+  loading = signal(!this.props?.initialManifest);
+  error = signal(/** @type {string | null} */ (null));
+  authRequired = signal(false);
+  authToken = signal(safeSessionGet(AUTH_TOKEN_KEY, ''));
+  customHeadersText = signal(safeSessionGet(AUTH_HEADERS_KEY, ''));
+  localTheme = signal(
+    (() => {
+      const saved = safeLocalGet(THEME_STORAGE_KEY, '');
+      return saved === 'dark' || saved === 'default'
+        ? saved
+        : this.cfg.defaultTheme === 'dark'
+          ? 'dark'
+          : 'default';
+    })(),
+  );
+  manifestSeq = 0;
+  /** @type {AbortController | null} */
+  manifestAbort = null;
 
-  const handleTokenChange = (/** @type {string} */ val) => {
-    setAuthToken(val);
-    safeSessionSet(AUTH_TOKEN_KEY, val);
-  };
-  const handleCustomHeadersChange = (/** @type {string} */ val) => {
-    setCustomHeadersText(val);
-    safeSessionSet(AUTH_HEADERS_KEY, val);
-  };
-
-  const currentTheme = themeSvc ? themeSvc.theme.value : localTheme;
-  const isDark = currentTheme === 'dark';
-
-  async function loadManifest(overrideToken) {
+  /** @param {string} [overrideToken] */
+  loadManifest = async (overrideToken) => {
     if (typeof fetch !== 'function') return;
-    if (!isSameOriginTarget(cfg.manifestPath)) {
-      setError('Refused cross-origin manifest URL.');
-      setLoading(false);
+    if (!isSameOriginTarget(this.cfg.manifestPath)) {
+      this.error.value = 'Refused cross-origin manifest URL.';
+      this.loading.value = false;
       return;
     }
 
-    if (manifestAbortRef.current) {
+    if (this.manifestAbort) {
       try {
-        manifestAbortRef.current.abort();
+        this.manifestAbort.abort();
       } catch {
         // ignore
       }
     }
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    manifestAbortRef.current = controller;
-    const seq = ++manifestSeqRef.current;
+    this.manifestAbort = controller;
+    const seq = ++this.manifestSeq;
 
-    setLoading(true);
-    setError(null);
-    setAuthRequired(false);
+    batch(() => {
+      this.loading.value = true;
+      this.error.value = null;
+      this.authRequired.value = false;
+    });
     try {
       const effectiveToken = normalizeBearerToken(
-        typeof overrideToken === 'string' ? overrideToken : (authToken || safeSessionGet(AUTH_TOKEN_KEY, ''))
+        typeof overrideToken === 'string'
+          ? overrideToken
+          : (this.authToken.peek() || safeSessionGet(AUTH_TOKEN_KEY, '')),
       );
       /** @type {Record<string, string>} */
       const headers = { accept: 'application/json' };
       if (effectiveToken) {
         headers.Authorization = `Bearer ${effectiveToken}`;
       }
-      const res = await fetch(cfg.manifestPath, {
+      const res = await fetch(this.cfg.manifestPath, {
         headers,
         credentials: 'same-origin',
         signal: controller?.signal,
       });
-      if (seq !== manifestSeqRef.current) return;
+      if (seq !== this.manifestSeq) return;
       if (!res.ok) {
         if (res.status === 401 || res.status === 403) {
-          setAuthRequired(true);
+          this.authRequired.value = true;
         }
         throw new Error(`Failed to fetch manifest (${res.status} ${res.statusText})`);
       }
       const data = await res.json();
-      if (seq !== manifestSeqRef.current) return;
-      setManifest(data);
+      if (seq !== this.manifestSeq) return;
+      this.manifest.value = data;
     } catch (err) {
-      if (seq !== manifestSeqRef.current || /** @type {any} */ (err)?.name === 'AbortError') return;
-      setError(err instanceof Error ? err.message : String(err));
+      if (seq !== this.manifestSeq || /** @type {any} */ (err)?.name === 'AbortError') return;
+      this.error.value = err instanceof Error ? err.message : String(err);
     } finally {
-      if (seq === manifestSeqRef.current) {
-        if (manifestAbortRef.current === controller) {
-          manifestAbortRef.current = null;
+      if (seq === this.manifestSeq) {
+        if (this.manifestAbort === controller) {
+          this.manifestAbort = null;
         }
-        setLoading(false);
+        this.loading.value = false;
       }
     }
-  }
+  };
 
-  useEffect(() => {
-    if (themeSvc && currentTheme !== localTheme) {
-      themeSvc.setTheme(localTheme);
+  afterViewInit() {
+    const localTheme = this.localTheme.peek();
+    const currentTheme = this.themeSvc ? this.themeSvc.theme.peek() : localTheme;
+    if (this.themeSvc && currentTheme !== localTheme) {
+      this.themeSvc.setTheme(localTheme);
     } else {
       applyThemeClass(currentTheme);
     }
-  }, []);
-
-  useEffect(() => {
-    if (!props.initialManifest) {
-      loadManifest();
+    if (!this.props?.initialManifest) {
+      this.loadManifest();
     }
     return () => {
-      if (manifestAbortRef.current) {
+      this.manifestSeq += 1;
+      if (this.manifestAbort) {
         try {
-          manifestAbortRef.current.abort();
+          this.manifestAbort.abort();
         } catch {
           // ignore
         }
-        manifestAbortRef.current = null;
+        this.manifestAbort = null;
       }
     };
-  }, []);
-
-  function handleToggleTheme() {
-    const next = isDark ? 'default' : 'dark';
-    safeLocalSet(THEME_STORAGE_KEY, next);
-    setLocalTheme(next);
-    if (themeSvc) {
-      themeSvc.setTheme(next);
-    } else {
-      applyThemeClass(next);
-    }
   }
 
-  const portalTitle = manifest?.meta?.title || cfg.title || 'Nulweld API Explorer';
-  const routeCount = manifest?.routes?.length ?? 0;
-  const entityCount = manifest?.orm?.entities?.length ?? 0;
-  const moduleCount = manifest?.di?.modules?.length ?? 0;
+  render() {
+    const activeTab = this.activeTab.value;
+    const manifest = this.manifest.value;
+    const loading = this.loading.value;
+    const error = this.error.value;
+    const authRequired = this.authRequired.value;
+    const authToken = this.authToken.value;
+    const customHeadersText = this.customHeadersText.value;
+    const localTheme = this.localTheme.value;
 
-  return h(
-    'div',
-    { class: `dt-shell ${isDark ? 'rc-theme-dark' : 'rc-theme-default'}` },
-    h(
-      RcNavbar,
-      { position: 'sticky', class: 'dt-navbar' },
+    const handleTokenChange = (/** @type {string} */ val) => {
+      this.authToken.value = val;
+      safeSessionSet(AUTH_TOKEN_KEY, val);
+    };
+    const handleCustomHeadersChange = (/** @type {string} */ val) => {
+      this.customHeadersText.value = val;
+      safeSessionSet(AUTH_HEADERS_KEY, val);
+    };
+
+    const currentTheme = this.themeSvc ? this.themeSvc.theme.value : localTheme;
+    const isDark = currentTheme === 'dark';
+
+    const handleToggleTheme = () => {
+      const next = isDark ? 'default' : 'dark';
+      safeLocalSet(THEME_STORAGE_KEY, next);
+      this.localTheme.value = next;
+      if (this.themeSvc) {
+        this.themeSvc.setTheme(next);
+      } else {
+        applyThemeClass(next);
+      }
+    };
+
+    const portalTitle = manifest?.meta?.title || this.cfg.title || 'Nulweld API Explorer';
+    const routeCount = manifest?.routes?.length ?? 0;
+    const entityCount = manifest?.orm?.entities?.length ?? 0;
+    const moduleCount = manifest?.di?.modules?.length ?? 0;
+
+    return h(
+      'div',
+      { class: `dt-shell ${isDark ? 'rc-theme-dark' : 'rc-theme-default'}` },
       h(
-        RcNavbarBrand,
-        { class: 'dt-brand' },
+        RcNavbar,
+        { position: 'sticky', class: 'dt-navbar' },
         h(
-          'span',
-          { class: 'dt-brand-logo', 'aria-hidden': 'true' },
+          RcNavbarBrand,
+          { class: 'dt-brand' },
           h(
-            'svg',
-            { width: 28, height: 28, viewBox: '0 0 512 512', fill: 'none', xmlns: 'http://www.w3.org/2000/svg' },
-            h('rect', { width: 512, height: 512, rx: 96, fill: '#5BA3E6' }),
+            'span',
+            { class: 'dt-brand-logo', 'aria-hidden': 'true' },
             h(
-              'g',
-              { transform: 'translate(96 96) scale(7.2727)' },
-              h('path', { d: 'M2 8.8L12.2 24V43H2V8.8Z', fill: '#FFFFFF' }),
-              h('path', { d: 'M2 1H13.8L42 43H30.2L2 1Z', fill: '#FFFFFF' }),
-              h('path', { d: 'M31.8 1H42V35.2L31.8 20V1Z', fill: '#FFFFFF' }),
+              'svg',
+              { width: 28, height: 28, viewBox: '0 0 512 512', fill: 'none', xmlns: 'http://www.w3.org/2000/svg' },
+              h('rect', { width: 512, height: 512, rx: 96, fill: '#5BA3E6' }),
+              h(
+                'g',
+                { transform: 'translate(96 96) scale(7.2727)' },
+                h('path', { d: 'M2 8.8L12.2 24V43H2V8.8Z', fill: '#FFFFFF' }),
+                h('path', { d: 'M2 1H13.8L42 43H30.2L2 1Z', fill: '#FFFFFF' }),
+                h('path', { d: 'M31.8 1H42V35.2L31.8 20V1Z', fill: '#FFFFFF' }),
+              ),
             ),
           ),
+          h('span', null, portalTitle),
+          manifest?.meta?.environment
+            ? h(RcBadge, { size: 'sm', status: 'info' }, manifest.meta.environment)
+            : null,
         ),
-        h('span', null, portalTitle),
-        manifest?.meta?.environment
-          ? h(RcBadge, { size: 'sm', status: 'info' }, manifest.meta.environment)
-          : null,
+        h(
+          'nav',
+          { class: 'dt-nav-tabs', role: 'tablist', 'aria-label': 'Developer Portal Views' },
+          h(
+            'button',
+            {
+              type: 'button',
+              role: 'tab',
+              'aria-selected': activeTab === 'api' ? 'true' : 'false',
+              class: `dt-nav-tab${activeTab === 'api' ? ' is-active' : ''}`,
+              onClick: () => {
+                this.activeTab.value = 'api';
+              },
+            },
+            h(RcIcon, { name: 'globe', size: 'sm' }),
+            h('span', null, 'API Explorer'),
+            h('span', { class: 'dt-nav-count' }, String(routeCount)),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              role: 'tab',
+              'aria-selected': activeTab === 'orm' ? 'true' : 'false',
+              class: `dt-nav-tab${activeTab === 'orm' ? ' is-active' : ''}`,
+              onClick: () => {
+                this.activeTab.value = 'orm';
+              },
+            },
+            h(RcIcon, { name: 'layers', size: 'sm' }),
+            h('span', null, 'ORM Graph'),
+            h('span', { class: 'dt-nav-count' }, String(entityCount)),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              role: 'tab',
+              'aria-selected': activeTab === 'di' ? 'true' : 'false',
+              class: `dt-nav-tab${activeTab === 'di' ? ' is-active' : ''}`,
+              onClick: () => {
+                this.activeTab.value = 'di';
+              },
+            },
+            h(RcIcon, { name: 'cube', size: 'sm' }),
+            h('span', null, 'DI Inspector'),
+            h('span', { class: 'dt-nav-count' }, String(moduleCount)),
+          ),
+        ),
+        h(RcNavbarSpacer, null),
+        h(
+          RcNavbarActions,
+          { class: 'dt-header-actions' },
+          h(
+            RcButton,
+            {
+              size: 'sm',
+              variant: 'ghost',
+              status: 'secondary',
+              'aria-label': 'Refresh manifest',
+              onClick: () => this.loadManifest(),
+            },
+            h(RcIcon, { name: 'refresh', size: 'sm' }),
+            'Refresh',
+          ),
+          h(
+            RcButton,
+            {
+              size: 'sm',
+              variant: 'outline',
+              status: 'secondary',
+              'aria-label': isDark ? 'Switch to Fluent Light theme' : 'Switch to Fluent Dark theme',
+              onClick: handleToggleTheme,
+            },
+            h(RcIcon, { name: isDark ? 'sun' : 'moon', size: 'sm' }),
+            isDark ? 'Light' : 'Dark',
+          ),
+        ),
       ),
-      h(
-        'nav',
-        { class: 'dt-nav-tabs', role: 'tablist', 'aria-label': 'Developer Portal Views' },
-        h(
-          'button',
-          {
-            type: 'button',
-            role: 'tab',
-            'aria-selected': activeTab === 'api' ? 'true' : 'false',
-            class: `dt-nav-tab${activeTab === 'api' ? ' is-active' : ''}`,
-            onClick: () => setActiveTab('api'),
-          },
-          h(RcIcon, { name: 'globe', size: 'sm' }),
-          h('span', null, 'API Explorer'),
-          h('span', { class: 'dt-nav-count' }, String(routeCount)),
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            role: 'tab',
-            'aria-selected': activeTab === 'orm' ? 'true' : 'false',
-            class: `dt-nav-tab${activeTab === 'orm' ? ' is-active' : ''}`,
-            onClick: () => setActiveTab('orm'),
-          },
-          h(RcIcon, { name: 'layers', size: 'sm' }),
-          h('span', null, 'ORM Graph'),
-          h('span', { class: 'dt-nav-count' }, String(entityCount)),
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            role: 'tab',
-            'aria-selected': activeTab === 'di' ? 'true' : 'false',
-            class: `dt-nav-tab${activeTab === 'di' ? ' is-active' : ''}`,
-            onClick: () => setActiveTab('di'),
-          },
-          h(RcIcon, { name: 'cube', size: 'sm' }),
-          h('span', null, 'DI Inspector'),
-          h('span', { class: 'dt-nav-count' }, String(moduleCount)),
-        ),
-      ),
-      h(RcNavbarSpacer, null),
-      h(
-        RcNavbarActions,
-        { class: 'dt-header-actions' },
-        h(
-          RcButton,
-          {
-            size: 'sm',
-            variant: 'ghost',
-            status: 'secondary',
-            'aria-label': 'Refresh manifest',
-            onClick: () => loadManifest(),
-          },
-          h(RcIcon, { name: 'refresh', size: 'sm' }),
-          'Refresh',
-        ),
-        h(
-          RcButton,
-          {
-            size: 'sm',
-            variant: 'outline',
-            status: 'secondary',
-            'aria-label': isDark ? 'Switch to Fluent Light theme' : 'Switch to Fluent Dark theme',
-            onClick: handleToggleTheme,
-          },
-          h(RcIcon, { name: isDark ? 'sun' : 'moon', size: 'sm' }),
-          isDark ? 'Light' : 'Dark',
-        ),
-      ),
-    ),
 
-    h(
-      'main',
-      { class: 'dt-main' },
-      loading && !manifest
-        ? h(
-            'div',
-            { class: 'dt-boot-loading' },
-            h(RcSpinner, { size: 'lg', status: 'primary', message: 'Introspecting Nulweld Server...' }),
-          )
-        : error
+      h(
+        'main',
+        { class: 'dt-main' },
+        loading && !manifest
           ? h(
               'div',
-              { class: 'dt-page' },
-              h(
-                RcAlert,
-                {
-                  status: 'danger',
-                  title: authRequired ? 'Authentication required to load introspection manifest' : 'Failed to load introspection manifest',
-                  action: 'Retry',
-                  onAction: () => loadManifest(),
-                },
-                error,
-              ),
-              authRequired
-                ? h(
-                    RcCard,
-                    {
-                      title: 'Authenticate DevTools Session',
-                      subtitle: 'This DevTools endpoint is protected by a guard. Provide a Bearer JWT token to fetch the manifest.',
-                      bordered: true,
-                      style: { maxWidth: '520px', marginTop: '0.75rem' },
-                    },
-                    h(
-                      RcField,
-                      { label: 'Authorization Bearer Token' },
-                      h(RcInput, {
-                        size: 'sm',
-                        type: 'password',
-                        value: authToken,
-                        placeholder: 'Paste JWT / Bearer token...',
-                        'aria-label': 'Manifest Bearer Token',
-                        onInput: (/** @type {any} */ e) => handleTokenChange(e?.target?.value ?? ''),
-                      }),
-                    ),
-                    h(
-                      'div',
-                      { style: { marginTop: '0.75rem', display: 'flex', gap: '0.5rem' } },
-                      h(
-                        RcButton,
-                        {
-                          size: 'sm',
-                          status: 'primary',
-                          onClick: () => loadManifest(authToken),
-                        },
-                        'Connect & Load Manifest',
-                      ),
-                    ),
-                  )
-                : null,
+              { class: 'dt-boot-loading' },
+              h(RcSpinner, { size: 'lg', status: 'primary', message: 'Introspecting Nulweld Server...' }),
             )
-          : activeTab === 'api'
-            ? h(ApiExplorerTab, {
-                manifest,
-                authToken,
-                onTokenChange: handleTokenChange,
-                customHeadersText,
-                onCustomHeadersChange: handleCustomHeadersChange,
-              })
-            : activeTab === 'orm'
-              ? h(OrmGraphTab, { orm: manifest?.orm })
-              : h(DiInspectorTab, { di: manifest?.di }),
-    ),
-  );
+          : error
+            ? h(
+                'div',
+                { class: 'dt-page' },
+                h(
+                  RcAlert,
+                  {
+                    status: 'danger',
+                    title: authRequired ? 'Authentication required to load introspection manifest' : 'Failed to load introspection manifest',
+                    action: 'Retry',
+                    onAction: () => this.loadManifest(),
+                  },
+                  error,
+                ),
+                authRequired
+                  ? h(
+                      RcCard,
+                      {
+                        title: 'Authenticate DevTools Session',
+                        subtitle: 'This DevTools endpoint is protected by a guard. Provide a Bearer JWT token to fetch the manifest.',
+                        bordered: true,
+                        style: { maxWidth: '520px', marginTop: '0.75rem' },
+                      },
+                      h(
+                        RcField,
+                        { label: 'Authorization Bearer Token' },
+                        h(RcInput, {
+                          size: 'sm',
+                          type: 'password',
+                          value: authToken,
+                          placeholder: 'Paste JWT / Bearer token...',
+                          'aria-label': 'Manifest Bearer Token',
+                          onInput: (/** @type {any} */ e) => handleTokenChange(e?.target?.value ?? ''),
+                        }),
+                      ),
+                      h(
+                        'div',
+                        { style: { marginTop: '0.75rem', display: 'flex', gap: '0.5rem' } },
+                        h(
+                          RcButton,
+                          {
+                            size: 'sm',
+                            status: 'primary',
+                            onClick: () => this.loadManifest(authToken),
+                          },
+                          'Connect & Load Manifest',
+                        ),
+                      ),
+                    )
+                  : null,
+              )
+            : activeTab === 'api'
+              ? h(ApiExplorerTab, {
+                  manifest,
+                  authToken,
+                  onTokenChange: handleTokenChange,
+                  customHeadersText,
+                  onCustomHeadersChange: handleCustomHeadersChange,
+                })
+              : activeTab === 'orm'
+                ? h(OrmGraphTab, { orm: manifest?.orm })
+                : h(DiInspectorTab, { di: manifest?.di }),
+      ),
+    );
+  }
 }
 
 /**

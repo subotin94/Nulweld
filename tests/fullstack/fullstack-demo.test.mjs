@@ -820,8 +820,8 @@ test('demo-fullstack: DevTools portal & manifest, Admin Panel RBAC/no passwordHa
     assert.equal(appTsxSource.includes('Admin123!'), false, 'app.tsx must NOT embed hardcoded demo passwords');
     assert.equal(appTsxSource.includes('Viewer123!'), false, 'app.tsx must NOT embed hardcoded demo passwords');
     assert.equal(apiTsSource.includes('?token='), false, 'api.ts must NOT pass JWTs via ?token= query strings');
-    assert.ok(appTsxSource.includes('useRef<RealtimeConnectionHandle | null>(null)'), 'app.tsx must store realtime handle in useRef');
-    assert.ok(appTsxSource.includes('const activeRef = useRef(true)'), 'app.tsx must store async unmount cancellation flag in useRef');
+    assert.ok(appTsxSource.includes('private realtimeHandle: RealtimeConnectionHandle | null = null;'), 'app.tsx must store realtime handle on FullstackApp instance');
+    assert.ok(appTsxSource.includes('private active: boolean = true;'), 'app.tsx must store async unmount cancellation flag on FullstackApp instance');
 
     const compiledAppJs = compileTsx(appTsxSource, 'demo-fullstack/web/app.tsx');
     assert.ok(compiledAppJs.includes('import { h, Fragment } from "@nulweld/web"') || compiledAppJs.includes('h('));

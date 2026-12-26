@@ -1,5 +1,5 @@
 // @ts-check
-import { signal, h, createToken, useInject } from '../core/index.js';
+import { signal, h, createToken, inject } from '../core/index.js';
 
 export const ROUTER_TOKEN = createToken('@nulweld/router');
 
@@ -861,21 +861,14 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
 }
 
 /**
- * Retrieve the active router instance from app DI context.
+ * Internal helper retrieving the active router instance from app DI context.
  */
-export function useRouter() {
-  const router = useInject(ROUTER_TOKEN, null);
+function resolveRouter() {
+  const router = inject(ROUTER_TOKEN, { optional: true });
   if (!router) {
-    throw new Error('useRouter() requires createRouter() to be installed via app.use(router).');
+    throw new Error('RouterView/Link requires createRouter() to be installed via app.use(router).');
   }
   return router;
-}
-
-/**
- * Retrieve the current reactive route state (auto-tracks router.current signal).
- */
-export function useRoute() {
-  return useRouter().current.value;
 }
 
 /**
@@ -883,7 +876,7 @@ export function useRoute() {
  * @param {{ fallback?: Function | null, loading?: any, error?: any }} [props]
  */
 export function RouterView(props = {}) {
-  const router = useRouter();
+  const router = resolveRouter();
   const state = router.current.value;
 
   let leaf = null;
@@ -945,7 +938,7 @@ export function Link(props = {}) {
     ...rest
   } = props;
 
-  const router = useRouter();
+  const router = resolveRouter();
   const state = router.current.value;
   const target = router.resolve(to);
 

@@ -31,8 +31,8 @@ Inside a Nulweld workspace (`nulweld.json` import map):
 ## Quick Start
 
 ```tsx
-import { createApp } from '@nulweld/web';
-import { createI18n, useI18n } from '@nulweld/i18n';
+import { createApp, inject } from '@nulweld/web';
+import { createI18n, I18N_TOKEN } from '@nulweld/i18n';
 
 const i18n = createI18n({
   locale: 'en-US',
@@ -54,7 +54,7 @@ const i18n = createI18n({
 });
 
 function Greeting() {
-  const { t, locale, setLocale, formatCurrency, formatDate } = useI18n();
+  const { t, locale, setLocale, formatCurrency, formatDate } = inject(I18N_TOKEN);
   return (
     <section>
       <h1>{t('HERO.TITLE', { name: 'Ada' })}</h1>
@@ -77,8 +77,7 @@ createApp(Greeting).use(i18n).mount('#app');
 | Export | Signature | Description |
 | --- | --- | --- |
 | `createI18n` | `createI18n(options?: I18nOptions): I18nPlugin` | Creates a reactive i18n service & Nulweld plugin. |
-| `useI18n` | `useI18n(): I18nPlugin` | Retrieves the installed i18n service from DI context. |
-| `I18N_TOKEN` | `InjectionToken<I18nPlugin>` | DI token registered by `app.use(i18n)`. |
+| `I18N_TOKEN` | `InjectionToken<I18nPlugin>` | DI token registered by `app.use(i18n)` — resolve via `inject(I18N_TOKEN)`. |
 
 ### `I18nPlugin` Members
 

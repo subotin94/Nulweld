@@ -1,13 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { effect, h, html, createApp, renderToString } from '../../packages/core/index.js';
+import { effect, h, html, createApp, inject, renderToString } from '../../packages/core/index.js';
 import {
   createRouter,
   RouterView,
   Link,
-  useRouter,
-  useRoute,
   ROUTER_TOKEN,
 } from '../../packages/router/index.js';
 
@@ -268,7 +266,7 @@ describe('@nulweld/router — plugin DI, nested layouts, RouterView & Link', () 
   it('installs plugin, renders nested layout + RouterView, and wires Link activeClass & clicks', async () => {
     const OrdersLayout = ({ children }) => h('section', { class: 'orders-layout' }, children);
     const OrderDetail = () => {
-      const route = useRoute();
+      const route = inject(ROUTER_TOKEN).current.value;
       return h('article', null, `Order ${route.params.id}`);
     };
     const Home = () => h('main', null, 'Overview');
@@ -310,7 +308,7 @@ describe('@nulweld/router — plugin DI, nested layouts, RouterView & Link', () 
     await router.push('/orders/77');
     const htmlStr = renderAppToString(app, Shell);
     assert.ok(htmlStr.includes('class="orders-layout"'), 'should wrap child in layout');
-    assert.ok(htmlStr.includes('Order 77'), 'should render OrderDetail via useRoute()');
+    assert.ok(htmlStr.includes('Order 77'), 'should render OrderDetail via inject(ROUTER_TOKEN)');
     assert.ok(htmlStr.includes('class="nav is-active"'), '/orders link should be active on /orders/77');
     assert.ok(!htmlStr.includes('is-exact'), 'exact Link to /orders must not be active on /orders/77');
     assert.ok(!htmlStr.includes('href="/" class="nav is-active"'), 'root Link must not be active on /orders/77');
@@ -398,13 +396,13 @@ describe('@nulweld/router — plugin DI, nested layouts, RouterView & Link', () 
     assert.ok(errRendered.includes('redirect loop'));
   });
 
-  it('throws a descriptive error if useRouter() is called without installing the plugin', () => {
+  it('throws a descriptive error if inject(ROUTER_TOKEN) is called without installing the plugin', () => {
     const Bad = () => {
-      useRouter();
+      inject(ROUTER_TOKEN);
       return h('div', null, 'nope');
     };
     const app = createApp(Bad);
-    assert.throws(() => renderToString(app), /requires createRouter\(\)/);
+    assert.throws(() => renderToString(app), /No provider found/);
   });
 
   it('blocks initial beforeEnter auth guard bypass (sync deny, async pending/redirect, from === null) and resolves isReady() to RouteState on sync routes', async () => {

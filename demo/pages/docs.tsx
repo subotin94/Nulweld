@@ -1,5 +1,6 @@
-import { Link, useRoute, useRouter } from '@nulweld/router';
-import { useI18n } from '@nulweld/i18n';
+import { inject } from '@nulweld/web';
+import { Link, ROUTER_TOKEN } from '@nulweld/router';
+import { I18N_TOKEN } from '@nulweld/i18n';
 import {
   RcAlert,
   RcBadge,
@@ -32,9 +33,9 @@ function renderInlineCode(text: string) {
 }
 
 export default function DocsPage() {
-  const route = useRoute();
-  const router = useRouter();
-  const { t } = useI18n();
+  const router = inject(ROUTER_TOKEN);
+  const route = router.current.value;
+  const { t } = inject(I18N_TOKEN);
 
   const slug = route.params?.slug;
   const article = getDocBySlug(slug);

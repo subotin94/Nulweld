@@ -4,12 +4,12 @@
  * Zero external dependencies; browser-safe.
  */
 
-import { h, createContext, useContext, useState, useEffect, useRef } from '../../core/index.js';
+import { h, Component, signal, computed, effect, createContext, getContext } from '../../core/index.js';
 import {
   cx,
   unwrap,
   toChildren,
-  useUiId,
+  createUiId,
   cloneVNodeWithProps,
   computeFixedOverlayStyle,
   collectElements,
@@ -57,7 +57,7 @@ export function RcMenuItem(props = {}) {
     ...rest
   } = props;
 
-  const closeMenu = useContext(MenuCloseContext);
+  const closeMenu = getContext(MenuCloseContext);
   const isDisabled = Boolean(unwrap(disabled));
 
   /** @param {any} event */
@@ -115,40 +115,37 @@ export function RcMenuItem(props = {}) {
  *   [key: string]: any
  * }} [props]
  */
-export function RcMenu(props = {}) {
-  const {
-    trigger,
-    items,
-    align = 'start',
-    minWidth = 160,
-    disabled = false,
-    children,
-    class: cls,
-    className,
-    ...rest
-  } = props;
+export class RcMenu extends Component {
+  open = signal(false);
+  overlayStyle = signal(/** @type {Record<string, string | number> | null} */ (null));
+  /** @type {{ current: any }} */
+  hostRef = { current: null };
+  /** @type {{ current: any }} */
+  triggerWrapRef = { current: null };
+  /** @type {{ current: any }} */
+  panelRef = { current: null };
+  /** @type {'first' | 'last' | null} */
+  pendingFocus = null;
+  menuId = createUiId('rc-menu');
+  isDisabledSignal = computed(() => this._isDisabled());
+  isOpenSignal = computed(() => this.open.value && !this.isDisabledSignal.value);
+  alignSignal = computed(() => (this.props || {}).align ?? 'start');
 
-  const [open, setOpen] = useState(false);
-  const [overlayStyle, setOverlayStyle] = useState(/** @type {Record<string, string | number> | null} */ (null));
-  const hostRef = useRef(/** @type {any} */ (null));
-  const triggerWrapRef = useRef(/** @type {any} */ (null));
-  const panelRef = useRef(/** @type {any} */ (null));
-  const pendingFocusRef = useRef(/** @type {'first' | 'last' | null} */ (null));
-  const menuId = useUiId('rc-menu');
-  const menuPanelId = `${menuId}-panel`;
+  _isDisabled() {
+    const props = this.props || {};
+    const trigger = props.trigger;
+    const triggerVNodeDisabled = Boolean(
+      trigger &&
+        typeof trigger === 'object' &&
+        (unwrap(trigger.props?.disabled) ||
+          unwrap(trigger.props?.loading) ||
+          trigger.props?.['aria-disabled'] === 'true'),
+    );
+    return Boolean(unwrap(props.disabled ?? false)) || triggerVNodeDisabled;
+  }
 
-  const triggerVNodeDisabled = Boolean(
-    trigger &&
-      typeof trigger === 'object' &&
-      (unwrap(trigger.props?.disabled) ||
-        unwrap(trigger.props?.loading) ||
-        trigger.props?.['aria-disabled'] === 'true'),
-  );
-  const isDisabled = Boolean(unwrap(disabled)) || triggerVNodeDisabled;
-  const isOpen = open && !isDisabled;
-
-  function focusTrigger() {
-    const wrap = triggerWrapRef.current;
+  focusTrigger() {
+    const wrap = this.triggerWrapRef.current;
     if (!wrap) return;
     const focusable = collectElements(
       wrap,
@@ -166,19 +163,19 @@ export function RcMenu(props = {}) {
   }
 
   /** @param {boolean} [restoreFocus=false] */
-  function closeMenu(restoreFocus = false) {
-    pendingFocusRef.current = null;
-    setOpen(false);
+  closeMenu(restoreFocus = false) {
+    this.pendingFocus = null;
+    this.open.value = false;
     if (restoreFocus) {
-      focusTrigger();
+      this.focusTrigger();
     }
   }
 
   /** @returns {any[]} */
-  function getEnabledMenuItems() {
-    if (!panelRef.current) return [];
+  getEnabledMenuItems() {
+    if (!this.panelRef.current) return [];
     return collectElements(
-      panelRef.current,
+      this.panelRef.current,
       (el) =>
         el.getAttribute('role') === 'menuitem' &&
         !el.disabled &&
@@ -186,51 +183,13 @@ export function RcMenu(props = {}) {
     );
   }
 
-  /** @param {any} e */
-  function isDisabledTarget(e) {
-    if (isDisabled) return true;
-    let node = e?.target;
-    const wrap = triggerWrapRef.current;
-    while (node && node !== wrap) {
-      if (node.disabled || node.getAttribute?.('aria-disabled') === 'true') {
-        return true;
-      }
-      node = node.parentNode;
-    }
-    if (wrap) {
-      const innerBtn = collectElements(wrap, (el) => el.tagName === 'BUTTON' || el.hasAttribute?.('rcButton'))[0];
-      if (innerBtn && (innerBtn.disabled || innerBtn.getAttribute('aria-disabled') === 'true')) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /** @param {any} e */
-  function handleTriggerClick(e) {
-    if (isDisabledTarget(e)) return;
-    if (isOpen) {
-      closeMenu(false);
-    } else {
-      pendingFocusRef.current = 'first';
-      setOpen(true);
-    }
-  }
-
-  // Close if trigger becomes disabled while open
-  useEffect(() => {
-    if (isDisabled && open) {
-      setOpen(false);
-    }
-  }, [isDisabled, open]);
-
-  // Focus requested menu item upon opening
-  useEffect(() => {
+  _applyPendingFocus() {
+    const isOpen = this.open.peek() && !this._isDisabled();
     if (!isOpen) return;
-    const mode = pendingFocusRef.current;
+    const mode = this.pendingFocus;
     if (mode) {
-      pendingFocusRef.current = null;
-      const enabled = getEnabledMenuItems();
+      this.pendingFocus = null;
+      const enabled = this.getEnabledMenuItems();
       if (enabled.length > 0) {
         const target = mode === 'last' ? enabled[enabled.length - 1] : enabled[0];
         if (target && typeof target.focus === 'function') {
@@ -238,195 +197,260 @@ export function RcMenu(props = {}) {
         }
       }
     }
-  }, [isOpen]);
-
-  // Viewport-anchored fixed positioning so menu escapes overflow:hidden cards/dialogs
-  useEffect(() => {
-    if (!isOpen) {
-      setOverlayStyle(null);
-      return;
-    }
-    const updatePos = () => {
-      setOverlayStyle(computeFixedOverlayStyle(triggerWrapRef.current, { align }));
-    };
-    updatePos();
-    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('scroll', updatePos, true);
-      window.addEventListener('resize', updatePos);
-      return () => {
-        if (typeof window.removeEventListener === 'function') {
-          window.removeEventListener('scroll', updatePos, true);
-          window.removeEventListener('resize', updatePos);
-        }
-      };
-    }
-  }, [isOpen, align]);
-
-  useEffect(() => {
-    if (!isOpen || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
-    /** @param {any} e */
-    function onDocMouseDown(e) {
-      const host = hostRef.current;
-      if (host && typeof host.contains === 'function' && !host.contains(e.target)) {
-        closeMenu(false);
-      }
-    }
-    /** @param {any} e */
-    function onDocKeyDown(e) {
-      if (e.key === 'Escape') {
-        if (typeof e.preventDefault === 'function') e.preventDefault();
-        if (typeof e.stopPropagation === 'function') e.stopPropagation();
-        closeMenu(true);
-      }
-    }
-    document.addEventListener('mousedown', onDocMouseDown);
-    document.addEventListener('keydown', onDocKeyDown);
-    return () => {
-      if (typeof document.removeEventListener === 'function') {
-        document.removeEventListener('mousedown', onDocMouseDown);
-        document.removeEventListener('keydown', onDocKeyDown);
-      }
-    };
-  }, [isOpen]);
-
-  /** @param {any} e */
-  function handlePanelKeyDown(e) {
-    const key = e.key;
-    if (key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      closeMenu(true);
-      return;
-    }
-    if (key === 'Tab') {
-      closeMenu(false);
-      return;
-    }
-    if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
-      const enabled = getEnabledMenuItems();
-      if (enabled.length === 0) return;
-      e.preventDefault();
-      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-      const currentIdx = enabled.indexOf(activeEl);
-      let targetIdx = 0;
-      if (key === 'ArrowDown') {
-        targetIdx = currentIdx >= 0 ? (currentIdx + 1) % enabled.length : 0;
-      } else if (key === 'ArrowUp') {
-        targetIdx = currentIdx >= 0 ? (currentIdx - 1 + enabled.length) % enabled.length : enabled.length - 1;
-      } else if (key === 'Home') {
-        targetIdx = 0;
-      } else if (key === 'End') {
-        targetIdx = enabled.length - 1;
-      }
-      const nextItem = enabled[targetIdx];
-      if (nextItem && typeof nextItem.focus === 'function') {
-        nextItem.focus();
-      }
-    }
   }
 
-  const resolvedMinWidth = sanitizeCssLength(minWidth, { allowZero: true }) ?? '160px';
+  afterViewInit() {
+    const disposeDisabled = effect(() => {
+      if (this.isDisabledSignal.value && this.open.value) {
+        this.open.value = false;
+      }
+    });
+    const disposePosition = effect(() => {
+      const align = this.alignSignal.value;
+      if (!this.isOpenSignal.value) {
+        this.overlayStyle.value = null;
+        return;
+      }
+      const updatePos = () => {
+        this.overlayStyle.value = computeFixedOverlayStyle(this.triggerWrapRef.current, { align });
+      };
+      updatePos();
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('scroll', updatePos, true);
+        window.addEventListener('resize', updatePos);
+        return () => {
+          if (typeof window.removeEventListener === 'function') {
+            window.removeEventListener('scroll', updatePos, true);
+            window.removeEventListener('resize', updatePos);
+          }
+        };
+      }
+    });
+    const disposeListeners = effect(() => {
+      if (!this.isOpenSignal.value || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+      /** @param {any} e */
+      const onDocMouseDown = (e) => {
+        const host = this.hostRef.current;
+        if (host && typeof host.contains === 'function' && !host.contains(e.target)) {
+          this.closeMenu(false);
+        }
+      };
+      /** @param {any} e */
+      const onDocKeyDown = (e) => {
+        if (e.key === 'Escape') {
+          if (typeof e.preventDefault === 'function') e.preventDefault();
+          if (typeof e.stopPropagation === 'function') e.stopPropagation();
+          this.closeMenu(true);
+        }
+      };
+      document.addEventListener('mousedown', onDocMouseDown);
+      document.addEventListener('keydown', onDocKeyDown);
+      return () => {
+        if (typeof document.removeEventListener === 'function') {
+          document.removeEventListener('mousedown', onDocMouseDown);
+          document.removeEventListener('keydown', onDocKeyDown);
+        }
+      };
+    });
+    return () => {
+      disposeListeners();
+      disposePosition();
+      disposeDisabled();
+    };
+  }
 
-  const triggerIsVNode = Boolean(trigger && typeof trigger === 'object' && trigger.type);
-  const renderedTrigger = triggerIsVNode
-    ? cloneVNodeWithProps(trigger, {
-        'aria-haspopup': 'menu',
-        'aria-expanded': isOpen ? 'true' : 'false',
-        'aria-controls': isOpen ? menuPanelId : undefined,
-      })
-    : trigger;
+  afterViewChecked() {
+    this._applyPendingFocus();
+  }
 
-  const resolvedItems = unwrap(items);
-  const itemNodes = Array.isArray(resolvedItems)
-    ? resolvedItems.map((item, idx) =>
-        item?.separator
-          ? h(RcMenuSeparator, { key: `sep-${idx}` })
-          : h(
-              RcMenuItem,
-              {
-                key: `item-${idx}`,
-                danger: item?.danger,
-                disabled: item?.disabled,
-                icon: item?.icon,
-                onClick: item?.onClick,
-              },
-              item?.label,
-            ),
-      )
-    : [];
+  render() {
+    const {
+      trigger,
+      items,
+      align = 'start',
+      minWidth = 160,
+      disabled = false,
+      children,
+      class: cls,
+      className,
+      ...rest
+    } = this.props || {};
 
-  return h(
-    MenuCloseContext.Provider,
-    {
-      value: () => {
+    const menuPanelId = `${this.menuId}-panel`;
+    const isDisabled = this._isDisabled();
+    const isOpen = this.open.value && !isDisabled;
+    const overlayStyle = this.overlayStyle.value;
+
+    /** @param {any} e */
+    const isDisabledTarget = (e) => {
+      if (isDisabled) return true;
+      let node = e?.target;
+      const wrap = this.triggerWrapRef.current;
+      while (node && node !== wrap) {
+        if (node.disabled || node.getAttribute?.('aria-disabled') === 'true') {
+          return true;
+        }
+        node = node.parentNode;
+      }
+      if (wrap) {
+        const innerBtn = collectElements(wrap, (el) => el.tagName === 'BUTTON' || el.hasAttribute?.('rcButton'))[0];
+        if (innerBtn && (innerBtn.disabled || innerBtn.getAttribute('aria-disabled') === 'true')) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    /** @param {any} e */
+    const handleTriggerClick = (e) => {
+      if (isDisabledTarget(e)) return;
+      if (isOpen) {
+        this.closeMenu(false);
+      } else {
+        this.pendingFocus = 'first';
+        this.open.value = true;
+      }
+    };
+
+    /** @param {any} e */
+    const handlePanelKeyDown = (e) => {
+      const key = e.key;
+      if (key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeMenu(true);
+        return;
+      }
+      if (key === 'Tab') {
+        this.closeMenu(false);
+        return;
+      }
+      if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
+        const enabled = this.getEnabledMenuItems();
+        if (enabled.length === 0) return;
+        e.preventDefault();
         const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-        const panel = panelRef.current;
-        const focusInsidePanelOrBody =
-          !activeEl ||
-          activeEl === (typeof document !== 'undefined' ? document.body : null) ||
-          (panel && typeof panel.contains === 'function' && panel.contains(activeEl));
-        closeMenu(Boolean(focusInsidePanelOrBody));
-      },
-    },
-    h(
-      'div',
+        const currentIdx = enabled.indexOf(activeEl);
+        let targetIdx = 0;
+        if (key === 'ArrowDown') {
+          targetIdx = currentIdx >= 0 ? (currentIdx + 1) % enabled.length : 0;
+        } else if (key === 'ArrowUp') {
+          targetIdx = currentIdx >= 0 ? (currentIdx - 1 + enabled.length) % enabled.length : enabled.length - 1;
+        } else if (key === 'Home') {
+          targetIdx = 0;
+        } else if (key === 'End') {
+          targetIdx = enabled.length - 1;
+        }
+        const nextItem = enabled[targetIdx];
+        if (nextItem && typeof nextItem.focus === 'function') {
+          nextItem.focus();
+        }
+      }
+    };
+
+    const resolvedMinWidth = sanitizeCssLength(minWidth, { allowZero: true }) ?? '160px';
+
+    const triggerIsVNode = Boolean(trigger && typeof trigger === 'object' && trigger.type);
+    const renderedTrigger = triggerIsVNode
+      ? cloneVNodeWithProps(trigger, {
+          'aria-haspopup': 'menu',
+          'aria-expanded': isOpen ? 'true' : 'false',
+          'aria-controls': isOpen ? menuPanelId : undefined,
+        })
+      : trigger;
+
+    const resolvedItems = unwrap(items);
+    const itemNodes = Array.isArray(resolvedItems)
+      ? resolvedItems.map((item, idx) =>
+          item?.separator
+            ? h(RcMenuSeparator, { key: `sep-${idx}` })
+            : h(
+                RcMenuItem,
+                {
+                  key: `item-${idx}`,
+                  danger: item?.danger,
+                  disabled: item?.disabled,
+                  icon: item?.icon,
+                  onClick: item?.onClick,
+                },
+                item?.label,
+              ),
+        )
+      : [];
+
+    return h(
+      MenuCloseContext.Provider,
       {
-        ...rest,
-        ref: hostRef,
-        class: cx('rc-menu-host', isOpen && 'rc-menu-open', cls, className),
+        value: () => {
+          const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+          const panel = this.panelRef.current;
+          const focusInsidePanelOrBody =
+            !activeEl ||
+            activeEl === (typeof document !== 'undefined' ? document.body : null) ||
+            (panel && typeof panel.contains === 'function' && panel.contains(activeEl));
+          this.closeMenu(Boolean(focusInsidePanelOrBody));
+        },
       },
       h(
-        'span',
+        'div',
         {
-          ref: triggerWrapRef,
-          class: 'rc-menu-trigger',
-          ...(triggerIsVNode
-            ? {}
-            : {
-                'aria-haspopup': 'menu',
-                'aria-expanded': isOpen ? 'true' : 'false',
-                'aria-controls': isOpen ? menuPanelId : undefined,
-              }),
-          onClick: handleTriggerClick,
-          onKeyDown: (/** @type {any} */ e) => {
-            if (isDisabledTarget(e)) return;
-            if (e.key === 'ArrowDown') {
-              e.preventDefault();
-              pendingFocusRef.current = 'first';
-              setOpen(true);
-            } else if (e.key === 'ArrowUp') {
-              e.preventDefault();
-              pendingFocusRef.current = 'last';
-              setOpen(true);
-            } else if (e.key === 'Escape' && isOpen) {
-              e.preventDefault();
-              closeMenu(true);
-            }
-          },
+          ...rest,
+          ref: this.hostRef,
+          class: cx('rc-menu-host', isOpen && 'rc-menu-open', cls, className),
         },
-        renderedTrigger,
-      ),
-      isOpen
-        ? h(
-            'div',
-            {
-              ref: panelRef,
-              id: menuPanelId,
-              class: cx(
-                'rc-menu-panel',
-                'rc-menu-overlay',
-                overlayStyle && 'rc-overlay-fixed',
-                align === 'end' && 'rc-menu-overlay-end',
-              ),
-              role: 'menu',
-              tabindex: '-1',
-              style: { ...(overlayStyle || {}), minWidth: resolvedMinWidth },
-              onKeyDown: handlePanelKeyDown,
+        h(
+          'span',
+          {
+            ref: this.triggerWrapRef,
+            class: 'rc-menu-trigger',
+            ...(triggerIsVNode
+              ? {}
+              : {
+                  'aria-haspopup': 'menu',
+                  'aria-expanded': isOpen ? 'true' : 'false',
+                  'aria-controls': isOpen ? menuPanelId : undefined,
+                }),
+            onClick: handleTriggerClick,
+            onKeyDown: (/** @type {any} */ e) => {
+              if (isDisabledTarget(e)) return;
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                this.pendingFocus = 'first';
+                this.open.value = true;
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                this.pendingFocus = 'last';
+                this.open.value = true;
+              } else if (e.key === 'Escape' && isOpen) {
+                e.preventDefault();
+                this.closeMenu(true);
+              }
             },
-            ...itemNodes,
-            ...toChildren(children),
-          )
-        : null,
-    ),
-  );
+          },
+          renderedTrigger,
+        ),
+        isOpen
+          ? h(
+              'div',
+              {
+                ref: this.panelRef,
+                id: menuPanelId,
+                class: cx(
+                  'rc-menu-panel',
+                  'rc-menu-overlay',
+                  overlayStyle && 'rc-overlay-fixed',
+                  align === 'end' && 'rc-menu-overlay-end',
+                ),
+                role: 'menu',
+                tabindex: '-1',
+                style: { ...(overlayStyle || {}), minWidth: resolvedMinWidth },
+                onKeyDown: handlePanelKeyDown,
+              },
+              ...itemNodes,
+              ...toChildren(children),
+            )
+          : null,
+      ),
+    );
+  }
 }

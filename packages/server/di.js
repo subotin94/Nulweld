@@ -169,44 +169,73 @@ export function Injectable(targetOrOptions, maybeOptions) {
   };
 }
 
+const INJECTOR_STACK_KEY = Symbol.for('nulweld.di.injectorStack');
+
 /**
- * Active synchronous injection context stack powering `inject(Token, opts?)`.
- * @type {Array<{ resolve: (token: any, opts?: { optional?: boolean }) => any }>}
+ * Shared synchronous injection context stack powering `inject(Token, opts?)`
+ * seamlessly across both `@nulweld/server` and `@nulweld/web`.
+ * @returns {Array<{ resolve: (token: any, opts?: { optional?: boolean, defaultValue?: any }) => any }>}
  */
-const activeInjectorStack = [];
+function getActiveInjectorStack() {
+  const g = /** @type {any} */ (globalThis);
+  if (!Array.isArray(g[INJECTOR_STACK_KEY])) {
+    g[INJECTOR_STACK_KEY] = [];
+  }
+  return g[INJECTOR_STACK_KEY];
+}
 
 /**
  * Execute `fn` synchronously with an active DI resolution frame for `inject()`.
  * @template T
- * @param {(token: any, opts?: { optional?: boolean }) => any} resolver
+ * @param {(token: any, opts?: { optional?: boolean, defaultValue?: any }) => any} resolver
  * @param {() => T} fn
  * @returns {T}
  */
 export function runInInjectionContext(resolver, fn) {
-  activeInjectorStack.push({ resolve: resolver });
+  if (typeof resolver !== 'function') {
+    throw new TypeError('runInInjectionContext(resolver, fn) expects a resolver function.');
+  }
+  if (typeof fn !== 'function') {
+    throw new TypeError('runInInjectionContext(resolver, fn) expects a callback function.');
+  }
+  const stack = getActiveInjectorStack();
+  stack.push({ resolve: resolver });
   try {
     return fn();
   } finally {
-    activeInjectorStack.pop();
+    stack.pop();
   }
 }
 
 /**
  * Inject a dependency synchronously during class construction (field initializers / constructor),
- * `defineController().setup()`, `defineService().setup()`, or `useFactory()`.
+ * `defineController().setup()`, `defineService().setup()`, `useFactory()`, or `runInInjectionContext()`.
+ * Works identically across backend (`@nulweld/server`) and frontend (`@nulweld/web`).
  * @template T
  * @param {any} token
- * @param {{ optional?: boolean }} [options]
+ * @param {{ optional?: boolean, defaultValue?: T }} [options]
  * @returns {T}
  */
 export function inject(token, options = {}) {
-  const frame = activeInjectorStack[activeInjectorStack.length - 1];
+  const stack = getActiveInjectorStack();
+  const frame = stack[stack.length - 1];
+  const hasDefault = Boolean(
+    options && typeof options === 'object' && Object.prototype.hasOwnProperty.call(options, 'defaultValue'),
+  );
+  const isOptional = Boolean(options?.optional || hasDefault);
   if (!frame) {
+    if (isOptional) {
+      return /** @type {T} */ (hasDefault ? options.defaultValue : undefined);
+    }
     throw new Error(
-      `inject(${tokenToString(token)}) can only be called synchronously during provider/controller construction or inside setup()/factory execution.`
+      `inject(${tokenToString(token)}) can only be called synchronously during provider/controller construction, inside setup()/factory execution, or inside runInInjectionContext().`
     );
   }
-  return frame.resolve(token, options);
+  const resolved = frame.resolve(token, isOptional ? { ...options, optional: true } : options);
+  if (resolved === undefined && hasDefault) {
+    return /** @type {T} */ (options.defaultValue);
+  }
+  return resolved;
 }
 
 /**

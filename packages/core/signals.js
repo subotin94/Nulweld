@@ -41,7 +41,7 @@ export function isSignal(value) {
 
 /**
  * Schedule an arbitrary prioritized task into the reactive batch/flush queue.
- * Used internally by vdom hooks (`useState`) so hook updates coalesce with signal updates.
+ * Used internally by component updates (`forceUpdate`) so updates coalesce with signal updates.
  * @param {() => void} fn
  * @param {number} [priority=1]
  * @returns {ScheduledTask}

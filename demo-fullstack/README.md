@@ -99,7 +99,7 @@ Zero-bundler native `.tsx` + `.scss` SPA styled purely with `@nulweld/styles` Fl
 | --- | --- |
 | [`web/index.html`](./web/index.html) | Browser import map (`@nulweld/web`, `@nulweld/router`, `@nulweld/i18n`, `@nulweld/http`, `@nulweld/schema`, `@nulweld/ui`, `@nulweld/styles/`), loads `styles.scss` and `app.tsx`. |
 | [`web/api.ts`](./web/api.ts) | `@nulweld/http` `createTypedClient<FullstackApiContracts>()`, `@nulweld/schema` `CreateOrderFormSchema` client-side validation, RFC 9457 error extraction, and `connectOrdersRealtime()` managing both `WebSocket` (`/ws/orders`) and `EventSource` (`/api/orders/stream`). |
-| [`web/app.tsx`](./web/app.tsx) | Fluent Light/Dark Nulweld SPA (`RcLayout`, `RcCard`, `RcTable`, `RcBadge`, `RcButton`, `RcField`, `RcInput`, `RcSelect`, `RcToggle`, `useDialog`, `useToast`, `useTheme`) with Admin/Viewer persona switcher, KPI cards, Create Order dialog, soft-delete trash toggle, Customers card, live WS/SSE event log, and links to `/__devtools` & `/admin`. |
+| [`web/app.tsx`](./web/app.tsx) | Fluent Light/Dark Nulweld SPA (`@Component` Class Component with `@Signal`, `@Computed`, `inject(THEME_TOKEN / DIALOG_TOKEN / TOAST_TOKEN)`, `RcLayout`, `RcCard`, `RcTable`, `RcBadge`, `RcButton`, `RcField`, `RcInput`, `RcSelect`, `RcToggle`) with Admin/Viewer persona switcher, KPI cards, Create Order dialog, soft-delete trash toggle, Customers card, live WS/SSE event log, and links to `/__devtools` & `/admin`. |
 | [`web/styles.scss`](./web/styles.scss) | Modular SCSS using `$variables`, `@mixin`/`@include`, `&` nesting, and `@nulweld/styles` CSS custom properties (`var(--...)`). |
 
 ---

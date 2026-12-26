@@ -1,7 +1,7 @@
 // @ts-check
 /**
  * @nulweld/web — Zero-dependency core runtime.
- * Signals + Virtual DOM + Hooks + Class Components & Decorators + SSR/Hydration + `html` compiler + Microkernel App/Plugins.
+ * Signals + Virtual DOM + Class Components & Decorators + Angular-style `inject()` + SSR/Hydration + `html` compiler + Microkernel App/Plugins.
  */
 
 export {
@@ -19,17 +19,12 @@ export {
   isServer,
   isBrowser,
   getSsrState,
-  useSsrState,
-  useState,
-  useEffect,
-  useMemo,
-  useCallback,
-  useRef,
+  ssrSignal,
   createContext,
-  useContext,
-  useSignal,
-  useComputed,
-  useId,
+  getContext,
+  createId,
+  inject,
+  runInInjectionContext,
   onInit,
   onChanges,
   afterViewInit,
@@ -51,7 +46,6 @@ export { html } from './html.js';
 export {
   createToken,
   createApp,
-  useInject,
 } from './app.js';
 
 export {

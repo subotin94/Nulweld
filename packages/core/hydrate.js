@@ -1,6 +1,6 @@
 // @ts-check
 /**
- * Defensive SSR Hydration for `@nulweld/web` (with Portal, ErrorBoundary, and deterministic `useId()` support).
+ * Defensive SSR Hydration for `@nulweld/web` (with Portal, ErrorBoundary, and deterministic `createId()` support).
  * Zero external dependencies. Zero `node:*` imports.
  */
 
@@ -45,6 +45,8 @@ import {
   queueComponentEffects,
   createClassComponentInstance,
   runClassInitLifecycle,
+  pushContextInjectionFrame,
+  popInjectionFrame,
 } from './hooks.js';
 import {
   ROOTS,
@@ -397,6 +399,7 @@ export function hydrateNode(
     const prevCtx = renderState.currentContext;
     renderState.currentComponent = inst;
     renderState.currentContext = context;
+    pushContextInjectionFrame(context);
     let rendered;
     try {
       if (isClass) {
@@ -413,6 +416,7 @@ export function hydrateNode(
         rendered = inst.scope.run(() => normalizeRenderResult(item.type(item.props)));
       }
     } finally {
+      popInjectionFrame();
       renderState.currentComponent = prevComp;
       renderState.currentContext = prevCtx;
     }

@@ -1,7 +1,7 @@
 // @ts-check
 /**
  * Pure String Server-Side Rendering (SSR) for `@nulweld/web`
- * (with XSS/CSS injection sanitization, Portal, ErrorBoundary, and deterministic `useId()`).
+ * (with XSS/CSS injection sanitization, Portal, ErrorBoundary, and deterministic `createId()`).
  * Zero external dependencies. Zero `node:*` imports.
  */
 
@@ -31,6 +31,8 @@ import {
   renderState,
   createClassComponentInstance,
   runClassInitLifecycle,
+  pushContextInjectionFrame,
+  popInjectionFrame,
 } from './hooks.js';
 
 /**
@@ -103,6 +105,7 @@ function ssrCollectRawText(item, context) {
     renderState.currentComponent = null;
     renderState.currentContext = context;
     renderState.currentProps = item.props;
+    pushContextInjectionFrame(context);
     let rendered;
     try {
       if (isClassComponent(item.type)) {
@@ -115,6 +118,7 @@ function ssrCollectRawText(item, context) {
         rendered = untrack(() => item.type(item.props));
       }
     } finally {
+      popInjectionFrame();
       renderState.currentComponent = prevComp;
       renderState.currentContext = prevCtx;
       renderState.currentProps = prevProps;
@@ -210,6 +214,7 @@ export function ssrRenderNode(item, context, selectValue) {
     renderState.currentComponent = null;
     renderState.currentContext = context;
     renderState.currentProps = item.props;
+    pushContextInjectionFrame(context);
     let rendered;
     try {
       if (isClassComponent(item.type)) {
@@ -222,6 +227,7 @@ export function ssrRenderNode(item, context, selectValue) {
         rendered = untrack(() => item.type(item.props));
       }
     } finally {
+      popInjectionFrame();
       renderState.currentComponent = prevComp;
       renderState.currentContext = prevCtx;
       renderState.currentProps = prevProps;
@@ -340,8 +346,8 @@ export function ssrRenderNode(item, context, selectValue) {
 /**
  * Pure string Server-Side Rendering (SSR) working in Node without any DOM.
  * Automatically HTML-escapes all text & attribute values, blocks unsafe URLs,
- * resets deterministic `useId()` counters per render pass, and optionally exposes
- * `options.ssrState` to `getSsrState()` / `useSsrState()` during the pass.
+ * resets deterministic `createId()` counters per render pass, and optionally exposes
+ * `options.ssrState` to `getSsrState()` / `ssrSignal()` during the pass.
  * @param {any} vnode
  * @param {{ ssrState?: any }} [options]
  * @returns {string}

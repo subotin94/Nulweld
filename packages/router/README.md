@@ -31,8 +31,8 @@ Inside a Nulweld workspace (`nulweld.json` import map):
 ## Quick Start
 
 ```tsx
-import { createApp } from '@nulweld/web';
-import { createRouter, RouterView, Link, useRoute, useRouter } from '@nulweld/router';
+import { createApp, inject } from '@nulweld/web';
+import { createRouter, RouterView, Link, ROUTER_TOKEN } from '@nulweld/router';
 
 const DashboardLayout = ({ children }: { children?: any }) => (
   <div class="shell">
@@ -45,8 +45,8 @@ const DashboardLayout = ({ children }: { children?: any }) => (
 );
 
 function OrderDetail({ params, data }: { params: { id: string }; data?: { total: number } }) {
-  const router = useRouter();
-  const route = useRoute();
+  const router = inject(ROUTER_TOKEN);
+  const route = router.current.value;
   return (
     <section>
       <h1>Order {params.id} ({route.fullPath})</h1>
@@ -98,9 +98,7 @@ createApp(() => (
 | `createRouter` | `createRouter(options: RouterOptions): RouterPlugin` | Creates a reactive router plugin with `current` Signal, `push`, `replace`, `back`, `resolve`, and `isReady`. |
 | `RouterView` | `<RouterView fallback? loading? error? />` | Renders the matched route component wrapped in all matched nested `layout` components. |
 | `Link` | `<Link to activeClass? exact? replace? ... />` | Declarative SPA link with active class, `aria-current="page"`, and modifier-key / middle-click safety. |
-| `useRouter` | `useRouter(): RouterPlugin` | Retrieves the installed router instance from DI context. |
-| `useRoute` | `useRoute(): RouteState` | Reads `useRouter().current.value` reactively inside any component. |
-| `ROUTER_TOKEN` | `InjectionToken<RouterPlugin>` | DI token registered by `app.use(router)`. |
+| `ROUTER_TOKEN` | `InjectionToken<RouterPlugin>` | DI token registered by `app.use(router)` — resolve anywhere via `inject(ROUTER_TOKEN)` and read `router.current.value`. |
 
 ### `RouterOptions` & `RouteConfig`
 

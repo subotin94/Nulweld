@@ -48,74 +48,82 @@ app.mount('#app');
 ## Quick Start
 
 ```tsx
-import { signal } from '@nulweld/web';
+import { Component, Signal, inject } from '@nulweld/web';
 import {
   RcCard,
   RcField,
   RcAutocomplete,
   RcDatepicker,
   RcButton,
-  useTheme,
-  useToast,
+  THEME_TOKEN,
+  TOAST_TOKEN,
 } from '@nulweld/ui';
 
-export function QuickDemo() {
-  const { theme, toggleTheme } = useTheme();
-  const toast = useToast();
-  const framework = signal('');
-  const releaseDate = signal<string | null>('2026-06-01');
+@Component()
+export class QuickDemo extends Component {
+  private readonly themeService = inject(THEME_TOKEN);
+  private readonly toast = inject(TOAST_TOKEN);
 
-  return (
-    <RcCard
-      title="Nulweld UI Quick Start"
-      headerActions={
-        <RcButton variant="ghost" size="sm" onClick={toggleTheme}>
-          Theme: {theme.value}
-        </RcButton>
-      }
-    >
-      <RcField label="Package">
-        <RcAutocomplete
-          value={framework}
-          options={['@nulweld/web', '@nulweld/ui', '@nulweld/server', '@nulweld/orm']}
-          placeholder="Search packages..."
-          onChange={(v) => (framework.value = v)}
-        />
-      </RcField>
+  @Signal() framework: string = '';
+  @Signal() releaseDate: string | null = '2026-06-01';
 
-      <RcField label="Target Date">
-        <RcDatepicker
-          value={releaseDate}
-          onChange={(iso) => (releaseDate.value = iso)}
-        />
-      </RcField>
+  render() {
+    const { theme, toggleTheme } = this.themeService;
 
-      <RcButton
-        onClick={() =>
-          toast.show({
-            status: 'success',
-            title: 'Saved',
-            message: `${framework.value || 'Package'} scheduled for ${releaseDate.value ?? 'TBD'}`,
-          })
+    return (
+      <RcCard
+        title="Nulweld UI Quick Start"
+        headerActions={
+          <RcButton variant="ghost" size="sm" onClick={toggleTheme}>
+            Theme: {theme.value}
+          </RcButton>
         }
       >
-        Notify
-      </RcButton>
-    </RcCard>
-  );
+        <RcField label="Package">
+          <RcAutocomplete
+            value={this.framework}
+            options={['@nulweld/web', '@nulweld/ui', '@nulweld/server', '@nulweld/orm']}
+            placeholder="Search packages..."
+            onChange={(v) => { this.framework = v; }}
+          />
+        </RcField>
+
+        <RcField label="Target Date">
+          <RcDatepicker
+            value={this.releaseDate}
+            onChange={(iso) => { this.releaseDate = iso; }}
+          />
+        </RcField>
+
+        <RcButton
+          onClick={() =>
+            this.toast.show({
+              status: 'success',
+              title: 'Saved',
+              message: `${this.framework || 'Package'} scheduled for ${this.releaseDate ?? 'TBD'}`,
+            })
+          }
+        >
+          Notify
+        </RcButton>
+      </RcCard>
+    );
+  }
 }
 ```
 
 ---
 
-## Plugin Services & Hooks
+## Plugin Services & DI Tokens
 
-| Hook / Export | Token | Capabilities |
+Inject UI services anywhere using `inject(TOKEN)` from `@nulweld/web` (or `@Inject(TOKEN)` on Class Components):
+
+| Token / Export | Usage | Capabilities |
 | --- | --- | --- |
-| `useTheme()` | `THEME_TOKEN` | `{ theme: Signal<string>, setTheme(name), toggleTheme() }` — toggles `.rc-theme-<name>` on `<html>` |
-| `useDialog()` | `DIALOG_TOKEN` | `open({ title, content, footer?, size?, onClose? })`, `confirm({ title?, message?, status? }) => Promise<boolean>`, `closeAll()`, `dialogs` |
-| `useToast()` | `TOAST_TOKEN` | `show({ message, title?, status?, durationMs? }) => id`, `dismiss(id)`, `clear()`, `toasts` |
-| `applyThemeClass(name)` | — | Validates `/^[a-zA-Z0-9_-]+$/` and swaps `.rc-theme-*` on `document.documentElement` |
+| `THEME_TOKEN` | `inject(THEME_TOKEN)` | `{ theme: Signal<string>, setTheme(name), toggleTheme() }` — toggles `.rc-theme-<name>` on `<html>` |
+| `DIALOG_TOKEN` | `inject(DIALOG_TOKEN)` | `open({ title, content, footer?, size?, onClose? })`, `confirm({ title?, message?, status? }) => Promise<boolean>`, `closeAll()`, `dialogs` |
+| `TOAST_TOKEN` | `inject(TOAST_TOKEN)` | `show({ message, title?, status?, durationMs? }) => id`, `dismiss(id)`, `clear()`, `toasts` |
+| `applyThemeClass(name)` | direct helper | Validates `/^[a-zA-Z0-9_-]+$/` and swaps `.rc-theme-*` on `document.documentElement` |
 
 ---
 

@@ -33,8 +33,8 @@ Inside a Nulweld workspace (`nulweld.json` import map):
 ### Standard HTTP Client
 
 ```ts
-import { createApp } from '@nulweld/web';
-import { createHttpClient, useHttp, HttpError } from '@nulweld/http';
+import { createApp, inject } from '@nulweld/web';
+import { createHttpClient, HTTP_TOKEN, HttpError } from '@nulweld/http';
 
 const http = createHttpClient({
   baseUrl: 'https://api.example.com/v1',
@@ -53,13 +53,13 @@ const created = await http.post('/orders', { orderNumber: 'ORD-100', total: 250 
 
 // Plugin DI integration:
 createApp(Root).use(http).mount('#app');
-// Inside components: const client = useHttp();
+// Inside components: const client = inject(HTTP_TOKEN);
 ```
 
 ### Typed Full-Stack RPC Client
 
 ```ts
-import { createTypedClient, useTypedHttp } from '@nulweld/http';
+import { createTypedClient, TYPED_HTTP_TOKEN } from '@nulweld/http';
 
 const api = createTypedClient({
   baseUrl: '/api',
@@ -85,12 +85,10 @@ Multiple typed clients can be installed into the same `createApp()` by supplying
 | Export | Signature | Description |
 | --- | --- | --- |
 | `createHttpClient` | `createHttpClient(options?: HttpClientOptions): HttpClientPlugin` | Creates an HTTP client plugin with `request`, `get`, `post`, `put`, `patch`, and `delete`. |
-| `useHttp` | `useHttp(): HttpClientPlugin` | Retrieves the installed HTTP client from DI context. |
 | `createTypedClient` | `createTypedClient<Routes>(options?: TypedClientOptions)` | Creates a Proxy-based typed RPC client supporting explicit `routes`, `@nulweld/server` `manifest`, or convention mode. |
-| `useTypedHttp` | `useTypedHttp<Routes>(token?)` | Retrieves an installed typed RPC client from DI context. |
 | `interpolatePath` | `interpolatePath(template, params?, method?): string` | Safely URI-encodes `:param`, optional `:param?`, regex `:id(\d+)`, and `*wildcard` segments. |
 | `HttpError` | `class HttpError extends Error` | Typed error exposing `status`, `statusText`, `body`, `url`, and `cause` (extracts RFC 9457 `detail`/`title`/`message`). |
-| `HTTP_TOKEN`, `TYPED_HTTP_TOKEN` | `InjectionToken<...>` | Default DI tokens for `useHttp()` and `useTypedHttp()`. |
+| `HTTP_TOKEN`, `TYPED_HTTP_TOKEN` | `InjectionToken<...>` | Default DI tokens resolved via `inject(HTTP_TOKEN)` / `inject(TYPED_HTTP_TOKEN)` from `@nulweld/web`. |
 
 ---
 

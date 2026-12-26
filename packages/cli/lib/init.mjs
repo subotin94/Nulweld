@@ -206,7 +206,7 @@ body {
 }
 `;
 
-  const appTsx = `import { createApp, useComputed, useSignal } from '@nulweld/web';
+  const appTsx = `import { Component, Computed, Signal, createApp, inject } from '@nulweld/web';
 import {
   RcBadge,
   RcButton,
@@ -219,9 +219,9 @@ import {
   RcNavbarBrand,
   RcNavbarSpacer,
   RcToastHost,
+  THEME_TOKEN,
+  TOAST_TOKEN,
   nulweldUI,
-  useTheme,
-  useToast,
 } from '@nulweld/ui';
 
 function readValue(ev: unknown): string {
@@ -230,84 +230,94 @@ function readValue(ev: unknown): string {
   return target?.value ?? '';
 }
 
-function App() {
-  const { theme, toggleTheme } = useTheme();
-  const toast = useToast();
-  const count = useSignal<number>(1);
-  const doubled = useComputed<number>(() => count.value * 2);
-  const greetingName = useSignal<string>('Nulweld');
+@Component()
+class App extends Component {
+  private readonly themeSvc = inject(THEME_TOKEN);
+  private readonly toast = inject(TOAST_TOKEN);
 
-  return (
-    <RcLayout class="app-shell">
-      <RcNavbar>
-        <RcNavbarBrand>
-          <strong>${pkgName}</strong>
-        </RcNavbarBrand>
-        <RcNavbarSpacer />
-        <RcNavbarActions>
-          <RcBadge status="primary">Zero-Dep</RcBadge>
-          <RcButton variant="ghost" size="sm" onClick={() => toggleTheme()}>
-            {theme.value === 'dark' ? 'Light Theme' : 'Dark Theme'}
-          </RcButton>
-        </RcNavbarActions>
-      </RcNavbar>
+  @Signal() count = 1;
+  @Signal() greetingName = 'Nulweld';
 
-      <main class="app-main">
-        <div class="hero-header">
-          <div>
-            <h1>Hello, {greetingName.value || 'Developer'}</h1>
-            <p>Native .tsx, .scss, fine-grained Signals, and Fluent UI with zero dependencies.</p>
-          </div>
-          <RcBadge status="success">Theme: {theme.value}</RcBadge>
-        </div>
+  @Computed()
+  get doubled(): number {
+    return this.count * 2;
+  }
 
-        <RcCard title="Interactive Signals Counter">
-          <p>Edit the greeting or increment the signal counter to observe instant fine-grained updates.</p>
+  render() {
+    const { theme, toggleTheme } = this.themeSvc;
 
-          <RcField label="Greeting Name">
-            <RcInput
-              value={greetingName.value}
-              placeholder="Enter your name"
-              onInput={(ev: unknown) => {
-                greetingName.value = readValue(ev);
-              }}
-            />
-          </RcField>
-
-          <div class="counter-row">
-            <span class="stat-pill">
-              Count: <strong>{count.value}</strong>
-            </span>
-            <span class="stat-pill">
-              Doubled: <strong>{doubled.value}</strong>
-            </span>
-            <RcButton
-              status="primary"
-              onClick={() => {
-                count.value += 1;
-                toast.show({
-                  message: \`Count updated to \${count.value}\`,
-                  status: 'success',
-                });
-              }}
-            >
-              Increment
+    return (
+      <RcLayout class="app-shell">
+        <RcNavbar>
+          <RcNavbarBrand>
+            <strong>${pkgName}</strong>
+          </RcNavbarBrand>
+          <RcNavbarSpacer />
+          <RcNavbarActions>
+            <RcBadge status="primary">Zero-Dep</RcBadge>
+            <RcButton variant="ghost" size="sm" onClick={() => toggleTheme()}>
+              {theme.value === 'dark' ? 'Light Theme' : 'Dark Theme'}
             </RcButton>
-            <RcButton
-              variant="outline"
-              onClick={() => {
-                count.value = 0;
-              }}
-            >
-              Reset
-            </RcButton>
-          </div>
-        </RcCard>
-      </main>
+          </RcNavbarActions>
+        </RcNavbar>
 
-      <RcToastHost />
-    </RcLayout>
-  );
+        <main class="app-main">
+          <div class="hero-header">
+            <div>
+              <h1>Hello, {this.greetingName || 'Developer'}</h1>
+              <p>Native .tsx, .scss, fine-grained Signals, and Fluent UI with zero dependencies.</p>
+            </div>
+            <RcBadge status="success">Theme: {theme.value}</RcBadge>
+          </div>
+
+          <RcCard title="Interactive Signals Counter">
+            <p>Edit the greeting or increment the signal counter to observe instant fine-grained updates.</p>
+
+            <RcField label="Greeting Name">
+              <RcInput
+                value={this.greetingName}
+                placeholder="Enter your name"
+                onInput={(ev: unknown) => {
+                  this.greetingName = readValue(ev);
+                }}
+              />
+            </RcField>
+
+            <div class="counter-row">
+              <span class="stat-pill">
+                Count: <strong>{this.count}</strong>
+              </span>
+              <span class="stat-pill">
+                Doubled: <strong>{this.doubled}</strong>
+              </span>
+              <RcButton
+                status="primary"
+                onClick={() => {
+                  this.count += 1;
+                  this.toast.show({
+                    message: \`Count updated to \${this.count}\`,
+                    status: 'success',
+                  });
+                }}
+              >
+                Increment
+              </RcButton>
+              <RcButton
+                variant="outline"
+                onClick={() => {
+                  this.count = 0;
+                }}
+              >
+                Reset
+              </RcButton>
+            </div>
+          </RcCard>
+        </main>
+
+        <RcToastHost />
+      </RcLayout>
+    );
+  }
 }
 
 createApp(App)
@@ -856,14 +866,12 @@ body {
 `;
 
   const webAppTsx = `import {
-  afterViewInit,
+  Component,
+  Computed,
+  Signal,
   createApp,
   getSsrState,
-  onDestroy,
-  onInit,
-  useComputed,
-  useSignal,
-  useSsrState,
+  inject,
 } from '@nulweld/web';
 import { createTypedClient, HttpError } from '@nulweld/http';
 import { s } from '@nulweld/schema';
@@ -882,9 +890,9 @@ import {
   RcNavbarSpacer,
   RcSpinner,
   RcToastHost,
+  THEME_TOKEN,
+  TOAST_TOKEN,
   nulweldUI,
-  useTheme,
-  useToast,
 } from '@nulweld/ui';
 import type { CreateTaskInput, TaskRecord, UpdateTaskInput } from '../shared/task.dto.ts';
 
@@ -919,162 +927,173 @@ function readValue(ev: unknown): string {
   return target?.value ?? '';
 }
 
-export function FullstackApp() {
-  const { theme, toggleTheme } = useTheme();
-  const toast = useToast();
-  const hasHydratedTasks = getSsrState<TaskRecord[] | undefined>(undefined, { key: 'tasks' }) !== undefined;
-  const tasks = useSsrState<TaskRecord[]>('tasks', []);
-  const loading = useSignal<boolean>(!hasHydratedTasks);
-  const errorMessage = useSignal<string>('');
-  const newTitle = useSignal<string>('');
-  const completedCount = useComputed<number>(() => tasks.value.filter((t) => t.completed).length);
+@Component()
+export class FullstackApp extends Component {
+  private readonly themeSvc = inject(THEME_TOKEN);
+  private readonly toast = inject(TOAST_TOKEN);
+  private readonly hasHydratedTasks =
+    getSsrState<TaskRecord[] | undefined>(undefined, { key: 'tasks' }) !== undefined;
 
-  async function refreshTasks() {
-    loading.value = true;
-    errorMessage.value = '';
+  @Signal() tasks: TaskRecord[] = getSsrState<TaskRecord[]>([], { key: 'tasks', clone: true });
+  @Signal() loading = !this.hasHydratedTasks;
+  @Signal() errorMessage = '';
+  @Signal() newTitle = '';
+
+  @Computed()
+  get completedCount(): number {
+    return this.tasks.filter((t) => t.completed).length;
+  }
+
+  async refreshTasks() {
+    this.loading = true;
+    this.errorMessage = '';
     try {
-      tasks.value = await api.tasks.list();
+      this.tasks = await api.tasks.list();
     } catch (err) {
-      errorMessage.value = err instanceof HttpError ? err.message : 'Unable to reach /api/tasks';
+      this.errorMessage = err instanceof HttpError ? err.message : 'Unable to reach /api/tasks';
     } finally {
-      loading.value = false;
+      this.loading = false;
     }
   }
 
-  onInit(() => {
+  onInit() {
     // Runs synchronously once on initialization (both SSR and browser)
-  });
+  }
 
-  afterViewInit(() => {
-    if (!hasHydratedTasks) {
-      refreshTasks();
+  afterViewInit() {
+    if (!this.hasHydratedTasks) {
+      this.refreshTasks();
     }
-  });
+  }
 
-  onDestroy(() => {
+  onDestroy() {
     // Cleanup subscriptions or timers on unmount
-  });
+  }
 
-  async function handleCreate(ev: Event) {
+  handleCreate = async (ev: Event) => {
     ev.preventDefault();
-    const parsed = TaskTitleSchema.safeParse({ title: newTitle.value });
+    const parsed = TaskTitleSchema.safeParse({ title: this.newTitle });
     if (!parsed.ok) {
-      errorMessage.value = parsed.issues[0]?.message || 'Invalid task title';
+      this.errorMessage = parsed.issues[0]?.message || 'Invalid task title';
       return;
     }
-    errorMessage.value = '';
+    this.errorMessage = '';
     try {
       const created = await api.tasks.create({ body: { title: parsed.data.title } });
-      tasks.value = [created, ...tasks.value];
-      newTitle.value = '';
-      toast.show({ message: 'Task added', status: 'success' });
+      this.tasks = [created, ...this.tasks];
+      this.newTitle = '';
+      this.toast.show({ message: 'Task added', status: 'success' });
     } catch (err) {
-      errorMessage.value = err instanceof HttpError ? err.message : 'Failed to create task';
+      this.errorMessage = err instanceof HttpError ? err.message : 'Failed to create task';
     }
-  }
+  };
 
-  async function handleToggle(task: TaskRecord) {
+  handleToggle = async (task: TaskRecord) => {
     try {
       const updated = await api.tasks.update({
         params: { id: task.id },
         body: { completed: !task.completed },
       });
-      tasks.value = tasks.value.map((item) => (item.id === updated.id ? updated : item));
+      this.tasks = this.tasks.map((item) => (item.id === updated.id ? updated : item));
     } catch (err) {
-      toast.show({
+      this.toast.show({
         message: err instanceof HttpError ? err.message : 'Failed to update task',
         status: 'danger',
       });
     }
-  }
+  };
 
-  async function handleDelete(task: TaskRecord) {
+  handleDelete = async (task: TaskRecord) => {
     try {
       await api.tasks.remove({ params: { id: task.id } });
-      tasks.value = tasks.value.filter((item) => item.id !== task.id);
-      toast.show({ message: 'Task removed', status: 'info' });
+      this.tasks = this.tasks.filter((item) => item.id !== task.id);
+      this.toast.show({ message: 'Task removed', status: 'info' });
     } catch (err) {
-      toast.show({
+      this.toast.show({
         message: err instanceof HttpError ? err.message : 'Failed to remove task',
         status: 'danger',
       });
     }
-  }
+  };
 
-  return (
-    <RcLayout class="fs-shell">
-      <RcNavbar>
-        <RcNavbarBrand>
-          <strong>${pkgName}</strong>
-        </RcNavbarBrand>
-        <RcNavbarSpacer />
-        <RcNavbarActions>
-          <RcBadge status="primary">
-            {completedCount.value}/{tasks.value.length} Done
-          </RcBadge>
-          <RcButton as="a" href="/__devtools" target="_blank" rel="noopener noreferrer" variant="ghost" size="sm">
-            DevTools
-          </RcButton>
-          <RcButton variant="ghost" size="sm" onClick={() => toggleTheme()}>
-            {theme.value === 'dark' ? 'Light' : 'Dark'}
-          </RcButton>
-        </RcNavbarActions>
-      </RcNavbar>
+  render() {
+    const { theme, toggleTheme } = this.themeSvc;
 
-      <main class="fs-main">
-        {errorMessage.value ? (
-          <RcAlert status="danger" title="Request Error">
-            {errorMessage.value}
-          </RcAlert>
-        ) : null}
-
-        <RcCard title="New Task">
-          <form class="fs-form" onSubmit={handleCreate}>
-            <div class="fs-form-input">
-              <RcField label="Task Title">
-                <RcInput
-                  value={newTitle.value}
-                  placeholder="Ship zero-dependency full-stack feature"
-                  onInput={(ev: unknown) => {
-                    newTitle.value = readValue(ev);
-                  }}
-                />
-              </RcField>
-            </div>
-            <RcButton type="submit" status="primary">
-              Add Task
+    return (
+      <RcLayout class="fs-shell">
+        <RcNavbar>
+          <RcNavbarBrand>
+            <strong>${pkgName}</strong>
+          </RcNavbarBrand>
+          <RcNavbarSpacer />
+          <RcNavbarActions>
+            <RcBadge status="primary">
+              {this.completedCount}/{this.tasks.length} Done
+            </RcBadge>
+            <RcButton as="a" href="/__devtools" target="_blank" rel="noopener noreferrer" variant="ghost" size="sm">
+              DevTools
             </RcButton>
-          </form>
-        </RcCard>
+            <RcButton variant="ghost" size="sm" onClick={() => toggleTheme()}>
+              {theme.value === 'dark' ? 'Light' : 'Dark'}
+            </RcButton>
+          </RcNavbarActions>
+        </RcNavbar>
 
-        <RcCard title="Tasks">
-          {loading.value ? (
-            <RcSpinner message="Loading tasks..." />
-          ) : tasks.value.length === 0 ? (
-            <p class="fs-empty">No tasks yet. Create your first task above.</p>
-          ) : (
-            <ul class="fs-task-list">
-              {tasks.value.map((task) => (
-                <li key={task.id} class={task.completed ? 'fs-task-row is-done' : 'fs-task-row'}>
-                  <RcCheckbox
-                    checked={task.completed}
-                    onChange={() => handleToggle(task)}
-                  >
-                    <span class="fs-task-title">{task.title}</span>
-                  </RcCheckbox>
-                  <RcButton variant="ghost" status="danger" size="sm" onClick={() => handleDelete(task)}>
-                    Delete
-                  </RcButton>
-                </li>
-              ))}
-            </ul>
-          )}
-        </RcCard>
-      </main>
+        <main class="fs-main">
+          {this.errorMessage ? (
+            <RcAlert status="danger" title="Request Error">
+              {this.errorMessage}
+            </RcAlert>
+          ) : null}
 
-      <RcToastHost />
-    </RcLayout>
-  );
+          <RcCard title="New Task">
+            <form class="fs-form" onSubmit={this.handleCreate}>
+              <div class="fs-form-input">
+                <RcField label="Task Title">
+                  <RcInput
+                    value={this.newTitle}
+                    placeholder="Ship zero-dependency full-stack feature"
+                    onInput={(ev: unknown) => {
+                      this.newTitle = readValue(ev);
+                    }}
+                  />
+                </RcField>
+              </div>
+              <RcButton type="submit" status="primary">
+                Add Task
+              </RcButton>
+            </form>
+          </RcCard>
+
+          <RcCard title="Tasks">
+            {this.loading ? (
+              <RcSpinner message="Loading tasks..." />
+            ) : this.tasks.length === 0 ? (
+              <p class="fs-empty">No tasks yet. Create your first task above.</p>
+            ) : (
+              <ul class="fs-task-list">
+                {this.tasks.map((task) => (
+                  <li key={task.id} class={task.completed ? 'fs-task-row is-done' : 'fs-task-row'}>
+                    <RcCheckbox
+                      checked={task.completed}
+                      onChange={() => this.handleToggle(task)}
+                    >
+                      <span class="fs-task-title">{task.title}</span>
+                    </RcCheckbox>
+                    <RcButton variant="ghost" status="danger" size="sm" onClick={() => this.handleDelete(task)}>
+                      Delete
+                    </RcButton>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </RcCard>
+        </main>
+
+        <RcToastHost />
+      </RcLayout>
+    );
+  }
 }
 
 if (typeof document !== 'undefined') {

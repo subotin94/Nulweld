@@ -5,6 +5,7 @@ import {
   h,
   html,
   signal,
+  inject,
   createApp,
   render,
   renderToString,
@@ -19,9 +20,6 @@ import {
   createThemeService,
   createDialogService,
   createToastService,
-  useTheme,
-  useDialog,
-  useToast,
   RcLayout,
   RcButton,
   RcCard,
@@ -47,6 +45,7 @@ import {
   RcIcon,
   RcMenu,
   RcNavbar,
+  RcInfiniteScroll,
 } from '../../packages/ui/index.js';
 
 import { createMockDOM, withMockDOM } from './_mock-dom.mjs';
@@ -404,9 +403,9 @@ test('Interactive DOM: createApp + nulweldUI mounts theme, dialogs, toasts, and 
     let alertClosed = false;
 
     function DemoRoot() {
-      const theme = useTheme();
-      const dialog = useDialog();
-      const toast = useToast();
+      const theme = inject(THEME_TOKEN);
+      const dialog = inject(DIALOG_TOKEN);
+      const toast = inject(TOAST_TOKEN);
       capturedTheme = theme;
       capturedDialog = dialog;
       capturedToast = toast;
@@ -678,4 +677,102 @@ test('barrel export smoke test: all newly aligned Resolve Components render clea
   ]) {
     assert.ok(rendered.includes(tag), `Expected barrel SSR output to include ${tag}`);
   }
+});
+
+test('Interactive DOM: RcInfiniteScroll and RcSelect effects do not churn observers or double-render on unrelated parent updates', async () => {
+  await withMockDOM(async ({ document }) => {
+    const prevWindow = globalThis.window;
+    const prevIO = globalThis.IntersectionObserver;
+    let obsConstructs = 0;
+    let obsDisconnects = 0;
+    globalThis.window = /** @type {any} */ ({
+      innerHeight: 800,
+      innerWidth: 1200,
+      addEventListener() {},
+      removeEventListener() {},
+    });
+    globalThis.IntersectionObserver = /** @type {any} */ (
+      class MockIO {
+        constructor() {
+          obsConstructs++;
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {
+          obsDisconnects++;
+        }
+      }
+    );
+
+    const origRender = RcSelect.prototype.render;
+    let selectRenders = 0;
+    RcSelect.prototype.render = function (...args) {
+      selectRenders++;
+      return origRender.apply(this, args);
+    };
+
+    try {
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const tick = signal(0);
+      const hasMore = signal(true);
+
+      function Host() {
+        return h(
+          'div',
+          { 'data-tick': String(tick.value) },
+          h(
+            RcInfiniteScroll,
+            { hasMore: hasMore.value, loading: false, onLoadMore: () => {} },
+            h('p', null, `tick-${tick.value}`),
+          ),
+          h(RcSelect, {
+            value: 'a',
+            options: [
+              { value: 'a', label: 'Alpha' },
+              { value: 'b', label: 'Beta' },
+            ],
+          }),
+        );
+      }
+
+      render(h(Host), container);
+      assert.equal(obsConstructs, 1);
+      assert.equal(obsDisconnects, 0);
+
+      // Open RcSelect and attach a bounding-rect spy
+      let rectCalls = 0;
+      const trigger = container.querySelector((el) => el.localName === 'rc-select');
+      assert.ok(trigger);
+      trigger.getBoundingClientRect = () => {
+        rectCalls++;
+        return { top: 100, bottom: 130, left: 10, right: 210, width: 200, height: 30 };
+      };
+      trigger.dispatchEvent({ type: 'click' });
+      assert.equal(rectCalls, 1);
+
+      // Unrelated parent updates must NOT recreate IntersectionObserver, re-measure rect, or double-render RcSelect
+      selectRenders = 0;
+      rectCalls = 0;
+      tick.value = 1;
+      tick.value = 2;
+      tick.value = 3;
+      assert.equal(obsConstructs, 1, 'RcInfiniteScroll must not recreate IntersectionObserver on unrelated parent renders');
+      assert.equal(obsDisconnects, 0, 'RcInfiniteScroll must not disconnect IntersectionObserver on unrelated parent renders');
+      assert.equal(rectCalls, 0, 'RcSelect must not re-measure overlay geometry on unrelated parent renders');
+      assert.equal(selectRenders, 3, 'RcSelect must render exactly once per parent update (no overlayStyle double-render)');
+
+      // Actually changing hasMore DOES disconnect the observer cleanly
+      hasMore.value = false;
+      assert.equal(obsDisconnects, 1);
+
+      render(null, container);
+    } finally {
+      RcSelect.prototype.render = origRender;
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+      if (prevIO === undefined) delete globalThis.IntersectionObserver;
+      else globalThis.IntersectionObserver = prevIO;
+    }
+  });
 });

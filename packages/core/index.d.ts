@@ -132,31 +132,13 @@ export function h<P extends Record<string, any> = Record<string, any>>(
 
 export function html(statics: TemplateStringsArray, ...values: unknown[]): VNodeChild;
 
-export function useState<T>(
-  initial: T | (() => T),
-): [T, (next: T | ((prev: T) => T)) => void];
-
-export function useEffect(
-  fn: () => void | (() => void),
-  deps?: readonly unknown[],
-): void;
-
-export function useMemo<T>(fn: () => T, deps?: readonly unknown[]): T;
-
-export function useCallback<T extends (...args: any[]) => any>(
-  fn: T,
-  deps?: readonly unknown[],
-): T;
-
-export function useRef<T>(initial: T): RefObject<T>;
-
 export interface Context<T> {
   readonly Provider: ComponentFunction<{ value: T; children?: VNodeChild }>;
   readonly defaultValue: T;
 }
 
 export function createContext<T>(defaultValue: T): Context<T>;
-export function useContext<T>(ctx: Context<T>): T;
+export function getContext<T>(ctx: Context<T>): T;
 
 export const SSR_STATE_KEY: '__NULWELD_SSR_STATE__';
 export function isServer(): boolean;
@@ -164,14 +146,15 @@ export function isBrowser(): boolean;
 export function getSsrState<T = any>(): T | undefined;
 export function getSsrState<T = any>(
   fallback: undefined,
-  options?: { key?: string; consume?: boolean },
+  options?: { key?: string; consume?: boolean; clone?: boolean },
 ): T | undefined;
-export function getSsrState<T = any>(fallback: T, options?: { key?: string; consume?: boolean }): T;
-export function useSsrState<T>(key: string, initial: T | (() => T)): Signal<T>;
+export function getSsrState<T = any>(
+  fallback: T,
+  options?: { key?: string; consume?: boolean; clone?: boolean },
+): T;
+export function ssrSignal<T>(key: string, initial: T | (() => T)): Signal<T>;
 
-export function useSignal<T>(initial: T): Signal<T>;
-export function useComputed<T>(fn: () => T): ReadonlySignal<T>;
-export function useId(): string;
+export function createId(): string;
 export function onInit(fn: () => void | (() => void)): void;
 export function onChanges<P extends Record<string, any> = Record<string, any>>(
   fn: (changes: SimpleChanges<P>, prevProps?: P) => void,
@@ -341,8 +324,21 @@ export interface ResolveApp {
 
 export function createToken<T = unknown>(description?: string): InjectionToken<T>;
 export function createApp(RootComponent: ComponentType<any>): ResolveApp;
-export function useInject<T>(token: ProviderToken<T>): T;
-export function useInject<T, D = T>(token: ProviderToken<T>, defaultValue: D): T | D;
+export function inject<T>(ctx: Context<T>): T;
+export function inject<T>(token: ProviderToken<T>): T;
+export function inject<T, D = T>(
+  token: ProviderToken<T>,
+  options: { optional?: boolean; defaultValue: D },
+): T | D;
+export function inject<T>(token: ProviderToken<T>, options: { optional: true }): T | undefined;
+export function inject<T>(
+  token: ProviderToken<T>,
+  options?: { optional?: boolean; defaultValue?: T },
+): T;
+export function runInInjectionContext<T>(
+  resolver: (token: any, opts?: { optional?: boolean; defaultValue?: any }) => any,
+  fn: () => T,
+): T;
 
 // ---------------------------------------------------------------------------
 // JSX / TSX Intrinsic Element & Event Handler Types

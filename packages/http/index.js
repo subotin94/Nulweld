@@ -1,5 +1,5 @@
 // @ts-check
-import { createToken, useInject } from '../core/index.js';
+import { createToken } from '../core/index.js';
 
 export const HTTP_TOKEN = createToken('@nulweld/http');
 export const TYPED_HTTP_TOKEN = createToken('@nulweld/http:typed');
@@ -545,17 +545,6 @@ export function createHttpClient({
     },
   };
 
-  return client;
-}
-
-/**
- * Retrieve the active HTTP client from app DI context.
- */
-export function useHttp() {
-  const client = useInject(HTTP_TOKEN, null);
-  if (!client) {
-    throw new Error('useHttp() requires createHttpClient() to be installed via app.use(http).');
-  }
   return client;
 }
 
@@ -1165,16 +1154,4 @@ export function createTypedClient(options = {}) {
 
   rootProxy = createNamespaceProxy(routeTree, [], true);
   return rootProxy;
-}
-
-/**
- * Retrieve an installed typed HTTP client from app DI context.
- * @param {symbol} [token]
- */
-export function useTypedHttp(token = TYPED_HTTP_TOKEN) {
-  const client = useInject(token, null);
-  if (!client) {
-    throw new Error('useTypedHttp() requires createTypedClient() to be installed via app.use(api).');
-  }
-  return client;
 }

@@ -4,7 +4,7 @@
  * Zero external dependencies; browser-safe.
  */
 
-import { h, Fragment, useEffect, useRef, isServer } from '../../core/index.js';
+import { h, Fragment, Component, isServer } from '../../core/index.js';
 import { DIALOG_TOKEN, tryInject } from '../services.js';
 import { cx, renderInlineIcon } from './shared.js';
 
@@ -15,13 +15,13 @@ import { cx, renderInlineIcon } from './shared.js';
  *
  * @param {{ entry: any }} props
  */
-function RcDialogItem({ entry }) {
-  const dialogRef = useRef(/** @type {any} */ (null));
-  const suppressCloseRef = useRef(false);
-  const onServer = isServer();
+class RcDialogItem extends Component {
+  /** @type {{ current: any }} */
+  dialogRef = { current: null };
+  suppressClose = false;
 
-  useEffect(() => {
-    const el = dialogRef.current;
+  afterViewInit() {
+    const el = this.dialogRef.current;
     if (!el) return;
 
     if (typeof el.showModal === 'function') {
@@ -36,13 +36,13 @@ function RcDialogItem({ entry }) {
       if (!alreadyModal) {
         // SSR-hydrated `<dialog open>` is non-modal: close first, then promote via showModal()
         if (el.open && typeof el.close === 'function') {
-          suppressCloseRef.current = true;
+          this.suppressClose = true;
           try {
             el.close();
           } catch {
             // Ignore close errors during modal upgrade
           } finally {
-            suppressCloseRef.current = false;
+            this.suppressClose = false;
           }
         }
         try {
@@ -59,130 +59,135 @@ function RcDialogItem({ entry }) {
 
     return () => {
       if (typeof el.close === 'function' && el.open) {
-        suppressCloseRef.current = true;
+        this.suppressClose = true;
         try {
           el.close();
         } catch {
           // Ignore already-closed dialog errors
         } finally {
-          suppressCloseRef.current = false;
+          this.suppressClose = false;
         }
       }
     };
-  }, [entry.id]);
+  }
 
-  /** @param {any} event */
-  function handleCancel(event) {
-    event.preventDefault();
-    if (entry.closeOnEscape !== false) {
+  render() {
+    const { entry } = this.props;
+    const onServer = isServer();
+
+    /** @param {any} event */
+    const handleCancel = (event) => {
+      event.preventDefault();
+      if (entry.closeOnEscape !== false) {
+        entry.close(undefined);
+      }
+    };
+
+    /** Synchronize external native `<dialog>` closes (e.g. `el.close()`, `<form method="dialog">`). */
+    const handleNativeClose = () => {
+      if (this.suppressClose) return;
+      const el = this.dialogRef.current;
+      if (el && el.open) return;
       entry.close(undefined);
-    }
-  }
+    };
 
-  /** Synchronize external native `<dialog>` closes (e.g. `el.close()`, `<form method="dialog">`). */
-  function handleNativeClose() {
-    if (suppressCloseRef.current) return;
-    const el = dialogRef.current;
-    if (el && el.open) return;
-    entry.close(undefined);
-  }
+    /** @param {any} event */
+    const handleBackdropClick = (event) => {
+      if (entry.closeOnBackdrop !== false && event.target === event.currentTarget) {
+        entry.close(undefined);
+      }
+    };
 
-  /** @param {any} event */
-  function handleBackdropClick(event) {
-    if (entry.closeOnBackdrop !== false && event.target === event.currentTarget) {
-      entry.close(undefined);
-    }
-  }
+    const titleId = `${entry.id}-title`;
+    const confirmOpts = entry.confirmOptions;
+    const bodyContent = confirmOpts
+      ? h('p', { style: 'margin: 0;' }, confirmOpts.message)
+      : typeof entry.content === 'function'
+        ? entry.content({ close: entry.close })
+        : entry.content;
 
-  const titleId = `${entry.id}-title`;
-  const confirmOpts = entry.confirmOptions;
-  const bodyContent = confirmOpts
-    ? h('p', { style: 'margin: 0;' }, confirmOpts.message)
-    : typeof entry.content === 'function'
-      ? entry.content({ close: entry.close })
-      : entry.content;
-
-  const footerContent = confirmOpts
-    ? h(
-        Fragment,
-        null,
-        h(
-          'button',
-          {
-            rcButton: '',
-            type: 'button',
-            class: 'rc-button rc-button-ghost rc-button-secondary rc-button-md',
-            onClick: () => {
-              confirmOpts.settle(false);
-              entry.close(false);
+    const footerContent = confirmOpts
+      ? h(
+          Fragment,
+          null,
+          h(
+            'button',
+            {
+              rcButton: '',
+              type: 'button',
+              class: 'rc-button rc-button-ghost rc-button-secondary rc-button-md',
+              onClick: () => {
+                confirmOpts.settle(false);
+                entry.close(false);
+              },
             },
-          },
-          confirmOpts.cancelText,
-        ),
-        h(
-          'button',
-          {
-            rcButton: '',
-            type: 'button',
-            class: cx(
-              'rc-button',
-              'rc-button-filled',
-              `rc-button-${confirmOpts.status || 'primary'}`,
-              'rc-button-md',
-            ),
-            onClick: () => {
-              confirmOpts.settle(true);
-              entry.close(true);
+            confirmOpts.cancelText,
+          ),
+          h(
+            'button',
+            {
+              rcButton: '',
+              type: 'button',
+              class: cx(
+                'rc-button',
+                'rc-button-filled',
+                `rc-button-${confirmOpts.status || 'primary'}`,
+                'rc-button-md',
+              ),
+              onClick: () => {
+                confirmOpts.settle(true);
+                entry.close(true);
+              },
             },
-          },
-          confirmOpts.confirmText,
-        ),
-      )
-    : typeof entry.footer === 'function'
-      ? entry.footer({ close: entry.close })
-      : entry.footer;
+            confirmOpts.confirmText,
+          ),
+        )
+      : typeof entry.footer === 'function'
+        ? entry.footer({ close: entry.close })
+        : entry.footer;
 
-  return h(
-    'dialog',
-    {
-      ref: dialogRef,
-      open: onServer ? true : undefined,
-      class: cx('rc-dialog-native', `rc-dialog-${entry.size || 'md'}`),
-      'aria-modal': 'true',
-      'aria-labelledby': entry.title ? titleId : undefined,
-      onCancel: handleCancel,
-      onClose: handleNativeClose,
-      onClick: handleBackdropClick,
-    },
-    h(
-      'rc-dialog-container',
+    return h(
+      'dialog',
       {
-        class: 'rc-dialog',
-        tabindex: '-1',
+        ref: this.dialogRef,
+        open: onServer ? true : undefined,
+        class: cx('rc-dialog-native', `rc-dialog-${entry.size || 'md'}`),
+        'aria-modal': 'true',
+        'aria-labelledby': entry.title ? titleId : undefined,
+        onCancel: handleCancel,
+        onClose: handleNativeClose,
+        onClick: handleBackdropClick,
       },
       h(
-        'button',
+        'rc-dialog-container',
         {
-          type: 'button',
-          class: 'rc-dialog-close-btn',
-          'aria-label': 'Close dialog',
-          onClick: () => entry.close(undefined),
+          class: 'rc-dialog',
+          tabindex: '-1',
         },
-        renderInlineIcon('close'),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'rc-dialog-close-btn',
+            'aria-label': 'Close dialog',
+            onClick: () => entry.close(undefined),
+          },
+          renderInlineIcon('close'),
+        ),
+        h(
+          'div',
+          { class: 'rc-dialog-inner' },
+          entry.title
+            ? h('h2', { id: titleId, rcDialogTitle: '', class: 'rc-dialog-title' }, entry.title)
+            : null,
+          h('div', { rcDialogContent: '', class: 'rc-dialog-content' }, bodyContent),
+          footerContent
+            ? h('div', { rcDialogActions: '', class: 'rc-dialog-actions' }, footerContent)
+            : null,
+        ),
       ),
-      h(
-        'div',
-        { class: 'rc-dialog-inner' },
-        entry.title
-          ? h('h2', { id: titleId, rcDialogTitle: '', class: 'rc-dialog-title' }, entry.title)
-          : null,
-        h('div', { rcDialogContent: '', class: 'rc-dialog-content' }, bodyContent),
-        footerContent
-          ? h('div', { rcDialogActions: '', class: 'rc-dialog-actions' }, footerContent)
-          : null,
-      ),
-    ),
-  );
+    );
+  }
 }
 
 /**

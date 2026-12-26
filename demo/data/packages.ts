@@ -26,7 +26,7 @@ export const NULWELD_PACKAGES: readonly NulweldPackageMeta[] = [
     icon: 'zap',
     badgeStatus: 'primary',
     summary:
-      'Reactive runtime core: fine-grained Signals, keyed VDOM, Hooks, Class Components & decorators, ErrorBoundary/Portal/Show/For, SSR & Hydration.',
+      'Reactive runtime core: fine-grained Signals, keyed VDOM, Class Components & decorators, unified inject(), ErrorBoundary/Portal/Show/For, SSR & Hydration.',
     docSlug: 'core-signals',
     keyExports: [
       'signal',
@@ -37,11 +37,12 @@ export const NULWELD_PACKAGES: readonly NulweldPackageMeta[] = [
       'Component',
       '@Signal',
       '@Computed',
+      'inject',
       'ErrorBoundary',
       'Portal',
       'Show',
       'For',
-      'useId',
+      'createId',
       'renderToString',
       'hydrate',
     ],
@@ -59,7 +60,7 @@ export const NULWELD_PACKAGES: readonly NulweldPackageMeta[] = [
     summary:
       'Signal-reactive SPA router supporting history/hash/memory modes, dynamic params, nested layouts, async route loaders, and navigation guards.',
     docSlug: 'router-i18n-http',
-    keyExports: ['createRouter', 'RouterView', 'Link', 'useRouter', 'useRoute', 'ROUTER_TOKEN'],
+    keyExports: ['createRouter', 'RouterView', 'Link', 'ROUTER_TOKEN'],
     dependsOn: ['core'],
     highlights: ['Lazy ESM code-splitting', 'Abortable loaders', 'SSR memory mode'],
   },
@@ -74,7 +75,7 @@ export const NULWELD_PACKAGES: readonly NulweldPackageMeta[] = [
     summary:
       'Signal-reactive internationalization plugin with nested translation keys, interpolation, fallback locales, and native Intl currency/date/number formatters.',
     docSlug: 'router-i18n-http',
-    keyExports: ['createI18n', 'useI18n', 'I18N_TOKEN'],
+    keyExports: ['createI18n', 'I18N_TOKEN'],
     dependsOn: ['core'],
     highlights: ['Zero locale bundles', 'Instant reactive locale switching', 'Native Intl APIs'],
   },
@@ -89,7 +90,7 @@ export const NULWELD_PACKAGES: readonly NulweldPackageMeta[] = [
     summary:
       'Native-fetch HTTP client and typed full-stack RPC proxy with AbortController timeouts, path interpolation, interceptors, and HttpError diagnostics.',
     docSlug: 'router-i18n-http',
-    keyExports: ['createHttpClient', 'createTypedClient', 'useHttp', 'HttpError', 'interpolatePath'],
+    keyExports: ['createHttpClient', 'createTypedClient', 'HTTP_TOKEN', 'TYPED_HTTP_TOKEN', 'HttpError', 'interpolatePath'],
     dependsOn: ['core'],
     highlights: ['End-to-end typed RPC', 'AbortController timeouts', 'Zero axios/ky needed'],
   },
@@ -107,9 +108,9 @@ export const NULWELD_PACKAGES: readonly NulweldPackageMeta[] = [
     routeLink: '/components',
     keyExports: [
       'nulweldUI',
-      'useTheme',
-      'useDialog',
-      'useToast',
+      'THEME_TOKEN',
+      'DIALOG_TOKEN',
+      'TOAST_TOKEN',
       'RcButton',
       'RcTable',
       'RcAutocomplete',

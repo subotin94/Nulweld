@@ -48,7 +48,7 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
 
   it('compiles PascalCase components, member-expression components (<Ctx.Provider>), fragments (<>...</>), and generic JSX tags (<Table<Row> />)', async () => {
     const source = `
-      import { createContext, useContext } from ${JSON.stringify(CORE_URL)};
+      import { createContext, getContext } from ${JSON.stringify(CORE_URL)};
 
       interface Row { id: number; name: string }
       const ThemeCtx = createContext<string>('light');
@@ -58,7 +58,7 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
       }
 
       function Badge({ text }: { text: string }) {
-        const theme = useContext(ThemeCtx);
+        const theme = getContext(ThemeCtx);
         return <span class={\`badge-\${theme}\`}>{text}</span>;
       }
 
@@ -171,7 +171,7 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
 
   it('CRITICAL TS disambiguation: does NOT misparse TS generics, comparisons, regex literals, strings, templates, or comments as JSX', async () => {
     const source = `
-      import { signal, computed, useState } from ${JSON.stringify(CORE_URL)};
+      import { signal, computed } from ${JSON.stringify(CORE_URL)};
 
       interface Order { id: number; total: number; status: 'open' | 'closed' }
       type Mapper = <T>(input: T) => T;
@@ -196,7 +196,8 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
       /* Block comment with <AnotherFake attr="1">x</AnotherFake> */
 
       export function DisambiguationCheck() {
-        const [query] = useState<string>('');
+        const querySig = signal<string>('');
+        const query = querySig.value;
         const tagRegex = /<div[^>]*>/g;
         const tpl = \`<span>\${query || 'plain'}</span>\`;
         const a = 3;
