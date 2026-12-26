@@ -14,21 +14,21 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 - `packages/cli/lib/vendor.mjs` — Vendored package manager (`addPackage`) with manual HTTPS redirect validation, bounded streaming downloads, filename allowlist, atomic directory staging, and SHA-256 `nulweld.lock.json`.
 - `packages/cli/lib/db.mjs` — ORM database CLI (`dbGenerate`, `dbMigrate`, `dbRevert`, `dbStatus`, `dbSeed`) with automatic `@nulweld/server/register` decorator loading.
 - `packages/cli/lib/audit.mjs` — Zero-dependency auditor (`isNodeAllowedFile`, `auditProject`) enforcing 0 external deps, 0 `node_modules`, 0 lockfiles, 0 CDN links, and strict browser-vs-Node boundaries (with active-ancestor symlink cycle guard).
-- `packages/cli/lib/init.mjs` — Project scaffolder (`initProject`, `sanitizePackageName`, `VALID_INIT_TEMPLATES`) for zero-dependency `frontend` and `fullstack` templates.
+- `packages/cli/lib/init.mjs` — Project scaffolder (`initProject`, `promptInitOptions`, `sanitizePackageName`, `VALID_INIT_TEMPLATES`, `VALID_RENDER_MODES`) for zero-dependency `frontend` and `fullstack` (`ssr`/`spa`/`api-only`) templates.
 - `packages/cli/tsx-compiler.mjs` — `compileTsx`, `compileTs`, `transformJsx`, `hasCodeDecorator`, `collectTopLevelBindings` — recursive-descent JSX -> `h()`/`Fragment` transformer + browser decorator lowering against `@nulweld/web` (lazy-loading `../server/decorator-compiler.mjs`) + Node `stripTypeScriptTypes` (with `mode: 'transform'` fallback).
 - `packages/cli/scss-compiler.mjs` — `compileScss(source, filePath, options?) => { css, dependencies }` — `@use`/`@import` partials with `rootDir` traversal guards, `$variables` (`!default`, `#{$var}`), `@mixin`/`@include`/`@content`, nested rules + `&` parent expansion, control flow (`@if`/`@each`/`@for`), and `@media`/`@supports`/`@container`/`@layer`/`@starting-style`/`@scope` bubbling.
 - `packages/cli/npm-resolver.mjs` — `discoverNpmImports`, `resolveNpmRequest` — optional consumer `node_modules` ESM auto-resolution (`/__npm/*`) with `exports` (`browser` > `import` > `default`) priority, prototype-key rejection, safe frontend asset allowlist, and strict `realpathSync` containment.
 
 ## CLI Commands
 
-- `nulweld init <dir> [--template frontend|fullstack] [--name <pkg>] [--force]`
-  - Scaffolds a zero-dependency Nulweld project (`frontend` or `fullstack`) with tokens-only SCSS, `package.json`, `nulweld.json`, `tsconfig.json`, and working TSX/API starter code that passes `auditProject` with 0 violations.
-- `npm start` / `nulweld dev [dir=demo] [--port 3000] [--host 127.0.0.1] [--proxy http://...] [--api <serverEntry>] [--api-port 4000] [--decorators|--no-decorators]`
-  - Serves `dir`, maps `/packages/*`, `/vendor/*`, and optional consumer `/__npm/*` ESM modules; compiles `.tsx`/`.ts`/`.scss` on the fly; blocks traversal & symlink escapes (`403`) and private `_*.scss` partials (`404`); in `--api` mode launches & watches `@nulweld/server` and proxies `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and `/ws/*` (WS).
+- `nulweld init [dir] [--template frontend|fullstack] [--render ssr|spa|api-only] [--name <pkg>] [--yes] [--force]`
+  - Interactive TTY wizard or non-interactive scaffolder for zero-dependency `frontend` or `fullstack` (`ssr`/`spa`/`api-only`) projects with tokens-only SCSS, `package.json`, `nulweld.json`, `tsconfig.json`, and working TSX/API starter code that passes `auditProject` with 0 violations.
+- `npm start` / `nulweld dev [dir=demo] [--port 3000] [--host 127.0.0.1] [--proxy http://...] [--api <serverEntry>] [--api-port 4000] [--ssr] [--decorators|--no-decorators]`
+  - Serves `dir`, maps `/packages/*`, `/vendor/*`, and optional consumer `/__npm/*` ESM modules; compiles `.tsx`/`.ts`/`.scss` on the fly; blocks traversal & symlink escapes (`403`) and private `_*.scss` partials (`404`); in `--api` mode launches & watches `@nulweld/server` and proxies `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, `/ws/*` (WS), and with `--ssr` proxies SSR HTML documents + restarts backend on SSR source edits.
 - `nulweld server <entry> [--watch] [--port 4000] [--host 127.0.0.1] [--decorators|--no-decorators]`
   - Runs a `@nulweld/server` entry directly with Node (`PORT`/`HOST` env vars set); `--watch` restarts on edits; auto-preloads `@nulweld/server/register` unless `--no-decorators`.
 - `npm run build` / `nulweld build [dir=demo] [--out dist] [--api <serverEntry>]`
-  - Emits content-hashed `.js`/`.css`, rewrites imports & `<script type="importmap">` (including exact hashed prefix entries), injects `<link rel="modulepreload">`, and with `--api` compiles server `.ts`/`.mts`/`.js` + external local `.ts` imports into `<out>/server/`.
+  - Emits content-hashed `.js`/`.css` into `<out>/` (or `<out>/client/` when `--api` is passed), rewrites imports & `<script type="importmap">` (including exact hashed prefix entries), injects `<link rel="modulepreload">`, and with `--api` compiles server `.ts`/`.mts`/`.tsx`/`.js` + external local imports into `<out>/server/` plus `<out>/server/ssr-manifest.json`.
 - `nulweld db:generate <name> [--config <file>] [--from-db] [--out <dir>] [--format ts|js|mjs]`
 - `nulweld db:migrate [--config <file>] [--to <name>]`
 - `nulweld db:revert [--config <file>] [--steps 1]`
@@ -40,9 +40,9 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 
 ## Programmatic Exports (`packages/cli/nulweld.mjs`)
 
-- `initProject({ dir, template, name, force, silent })`
+- `initProject({ dir, template, render, name, force, silent })` / `promptInitOptions(...)`
 - `startBackendServer({ entry, watch, port, host, decorators, cwd, workspaceRoot, env, stdio, silent, waitForReady })`
-- `startDevServer({ dir, port, host, proxy, api, apiPort, decorators, apiStdio, workspaceRoot, silent })`
+- `startDevServer({ dir, port, host, proxy, api, apiPort, ssr, decorators, apiStdio, workspaceRoot, silent })`
 - `compileServerProject({ entry, outDir, packagesDir, workspaceRoot, silent })`
 - `buildProject({ dir, out, api, workspaceRoot, silent })`
 - `dbGenerate({ name, config, fromDb, out, snapshot, format, cwd, workspaceRoot, silent })`

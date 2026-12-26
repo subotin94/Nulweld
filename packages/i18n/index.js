@@ -44,6 +44,7 @@ function deepMerge(target, source) {
  */
 function lookupPath(obj, path) {
   if (!obj || typeof obj !== 'object') return undefined;
+  if (FORBIDDEN_KEYS.has(path)) return undefined;
   if (Object.prototype.hasOwnProperty.call(obj, path)) {
     return obj[path];
   }

@@ -4,7 +4,7 @@
  * Zero external dependencies; browser-safe (no `node:*` imports).
  */
 
-import { h, Fragment, createContext } from '../../core/index.js';
+import { h, Fragment, createContext, useId } from '../../core/index.js';
 
 /**
  * Joins truthy class names cleanly.
@@ -63,11 +63,53 @@ let uiInstanceUid = 0;
 
 /**
  * Generates an instance-unique DOM id prefix for ARIA relationships.
+ * Prefer `useUiId(prefix)` inside components for SSR/hydration determinism.
  * @param {string} prefix
  * @returns {string}
  */
 export function nextInstanceId(prefix) {
   return `${prefix}-${++uiInstanceUid}`;
+}
+
+/**
+ * Generates a hydration-deterministic DOM id prefix backed by `@nulweld/web` `useId()`.
+ * @param {string} prefix
+ * @returns {string}
+ */
+export function useUiId(prefix) {
+  const clean = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+  return `${prefix}-${clean}`;
+}
+
+/** Strict allowlist for safe CSS length/dimension values. */
+export const SAFE_CSS_LENGTH_RE =
+  /^(?:\d+(?:\.\d+)?(?:px|rem|em|%|ch|ex|vw|vh|dvh|svh|lvh|vmin|vmax|cm|mm|in|pt|pc)|0|auto|fit-content|min-content|max-content|var\(--[a-zA-Z0-9_-]+\))$/i;
+
+/**
+ * Normalize a numeric or CSS length string against `SAFE_CSS_LENGTH_RE`.
+ * @param {number | string | undefined} val
+ * @param {{ allowZero?: boolean }} [opts]
+ * @returns {string | undefined}
+ */
+export function sanitizeCssLength(val, opts = {}) {
+  const allowZero = opts.allowZero !== false;
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    if (allowZero ? val >= 0 : val > 0) return `${val}px`;
+    return undefined;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return undefined;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      return (allowZero ? n >= 0 : n > 0) ? `${trimmed}px` : undefined;
+    }
+    if (SAFE_CSS_LENGTH_RE.test(trimmed)) {
+      if (!allowZero && /^0(?:\.0+)?(?:[a-z%]+)?$/i.test(trimmed)) return undefined;
+      return trimmed;
+    }
+  }
+  return undefined;
 }
 
 /**

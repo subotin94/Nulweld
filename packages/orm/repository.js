@@ -5,6 +5,7 @@ import {
   hydrateColumnValue,
   hydrateEntityRow,
   generateColumnDefault,
+  cloneColumnDefault,
 } from './entity.js';
 import { isSqlFragment, compileSql } from './sql-tag.js';
 import { compileWhere } from './where-compiler.js';
@@ -465,7 +466,9 @@ export class Repository {
         instance[colDef.propertyName] = safe[colDef.propertyName];
       } else if (colDef.hasDefault && !colDef.isCreatedAt && !colDef.isUpdatedAt) {
         instance[colDef.propertyName] =
-          typeof colDef.defaultValue === 'function' ? colDef.defaultValue() : colDef.defaultValue;
+          typeof colDef.defaultValue === 'function'
+            ? colDef.defaultValue()
+            : cloneColumnDefault(colDef.defaultValue);
       } else if (colDef.isVersion) {
         instance[colDef.propertyName] = 1;
       } else if (colDef.isCreatedAt || colDef.isUpdatedAt) {

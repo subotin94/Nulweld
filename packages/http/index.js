@@ -92,19 +92,20 @@ function resolveOrigin(urlStr, fallbackOrigin) {
 }
 
 /**
- * Determine whether `resolvedUrl` targets a different origin than `baseUrl`.
+ * Determine whether `resolvedUrl` targets a different origin than `baseUrl`
+ * (or than the current page origin when `baseUrl` is empty).
  * @param {string} baseUrl
  * @param {string} resolvedUrl
  * @returns {boolean}
  */
 function isCrossOriginUrl(baseUrl, resolvedUrl) {
-  if (!baseUrl) return false;
   const pageOrigin =
     typeof window !== 'undefined' && window.location && window.location.origin && window.location.origin !== 'null'
       ? window.location.origin
       : SYNTHETIC_ORIGIN;
-  const baseOrigin = resolveOrigin(baseUrl, pageOrigin);
-  const targetOrigin = resolveOrigin(resolvedUrl, pageOrigin);
+  const baseOrigin = baseUrl ? resolveOrigin(baseUrl, pageOrigin) : pageOrigin;
+  const normalizedTarget = String(resolvedUrl ?? '').replace(/^\/\\+/, '//').replace(/^\\+/, '//');
+  const targetOrigin = resolveOrigin(normalizedTarget, pageOrigin);
   if (!baseOrigin || !targetOrigin) return true;
   return baseOrigin !== targetOrigin;
 }
@@ -192,6 +193,9 @@ function buildUrl(baseUrl, path, params) {
 function raceBodyWithAbort(promise, signal, response) {
   if (!signal) return promise;
   if (signal.aborted) {
+    if (promise && typeof promise.catch === 'function') {
+      promise.catch(() => {});
+    }
     try {
       response?.body?.cancel?.().catch?.(() => {});
     } catch {
@@ -316,9 +320,21 @@ export function createHttpClient({
       });
     }
 
-    const crossOrigin = Boolean(baseUrl) && isCrossOriginUrl(baseUrl, resolvedUrl);
+    const crossOrigin = isCrossOriginUrl(baseUrl, resolvedUrl);
     const effectiveDefaults = crossOrigin ? stripSensitiveHeaders(defaultHeaders) : defaultHeaders;
     const effectiveCredentials = crossOrigin ? undefined : (opts.credentials ?? defaultCredentials);
+
+    /** @type {Set<string>} */
+    const explicitOptHeaderKeys = new Set();
+    if (opts.headers) {
+      const optEntries =
+        typeof Headers !== 'undefined' && opts.headers instanceof Headers
+          ? Array.from(opts.headers.entries())
+          : Object.entries(opts.headers);
+      for (const [k] of optEntries) {
+        explicitOptHeaderKeys.add(k.toLowerCase());
+      }
+    }
 
     let config = {
       url: resolvedUrl,
@@ -335,6 +351,18 @@ export function createHttpClient({
       const updated = await onRequest(config);
       if (updated && typeof updated === 'object') {
         config = updated;
+      }
+      if (!crossOrigin && config.url !== resolvedUrl && isCrossOriginUrl(baseUrl, config.url)) {
+        if (config.headers && typeof config.headers === 'object') {
+          for (const k of Object.keys(config.headers)) {
+            if (SENSITIVE_HEADER_RE.test(k) && !explicitOptHeaderKeys.has(k.toLowerCase())) {
+              delete config.headers[k];
+            }
+          }
+        }
+        if (opts.credentials === undefined) {
+          config.credentials = undefined;
+        }
       }
     }
 

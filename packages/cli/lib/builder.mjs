@@ -128,11 +128,79 @@ function stripTsWithTransformFallback(code, filename) {
 }
 
 /**
+ * Resolve a bare `@nulweld/*` specifier to an absolute file inside `packagesDir` (if present).
+ * @param {string} spec
+ * @param {string | null} packagesDir
+ * @returns {string | null}
+ */
+function resolveLocalNulweldPackageEntry(spec, packagesDir) {
+  if (!packagesDir || typeof spec !== 'string' || !spec.startsWith('@nulweld/')) return null;
+  if (spec.includes('\0') || spec.includes('\\')) return null;
+  if (!fs.existsSync(packagesDir) || !fs.statSync(packagesDir).isDirectory()) return null;
+  for (const entry of fs.readdirSync(packagesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const pkgDir = path.join(packagesDir, entry.name);
+    const pkgPath = path.join(pkgDir, 'package.json');
+    if (!fs.existsSync(pkgPath)) continue;
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      if (pkg?.name !== spec && !spec.startsWith(`${pkg?.name}/`)) continue;
+      const sub = spec === pkg.name ? '.' : `./${spec.slice(pkg.name.length + 1)}`;
+      const exportsField = pkg.exports;
+      if (exportsField && typeof exportsField === 'object' && !Array.isArray(exportsField)) {
+        const resolveTarget = (val) =>
+          typeof val === 'string'
+            ? val
+            : (val && typeof val === 'object' ? (val.default || val.import) : null);
+
+        const rawDirect = resolveTarget(exportsField[sub]);
+        if (typeof rawDirect === 'string') {
+          const candidate = path.resolve(pkgDir, rawDirect);
+          if (isPathInside(pkgDir, candidate) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            return candidate;
+          }
+        }
+
+        // Wildcard subpath exports (e.g. `"./*": "./*"` or `"./lib/*": "./lib/*"`)
+        for (const [pattern, targetSpec] of Object.entries(exportsField)) {
+          const starIdx = pattern.indexOf('*');
+          if (starIdx === -1) continue;
+          const prefix = pattern.slice(0, starIdx);
+          const suffix = pattern.slice(starIdx + 1);
+          if (!sub.startsWith(prefix) || !sub.endsWith(suffix) || sub.length < prefix.length + suffix.length) {
+            continue;
+          }
+          const matched = sub.slice(prefix.length, suffix.length ? sub.length - suffix.length : undefined);
+          if (!matched || matched.includes('..') || matched.includes('\\') || matched.includes('\0')) {
+            continue;
+          }
+          const rawTarget = resolveTarget(targetSpec);
+          if (typeof rawTarget !== 'string') continue;
+          const substituted = rawTarget.includes('*') ? rawTarget.replace('*', matched) : rawTarget;
+          const candidate = path.resolve(pkgDir, substituted);
+          if (isPathInside(pkgDir, candidate) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            return candidate;
+          }
+        }
+      } else if (sub === '.' && typeof pkg.main === 'string') {
+        const candidate = path.resolve(pkgDir, pkg.main);
+        if (isPathInside(pkgDir, candidate) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      }
+    } catch {}
+  }
+  return null;
+}
+
+/**
  * Compiles a `@nulweld/server` directory ahead-of-time into `<outDir>` (e.g. `dist/server/`):
  * - Lowers TypeScript decorators & constructor parameter properties via `packages/server/decorator-compiler.mjs`
+ * - Compiles imported `.tsx`/`.jsx` SSR views via `packages/cli/tsx-compiler.mjs`
+ * - Stubs `.scss`/`.css` imports referenced by SSR modules so plain Node 24 runs cleanly
  * - Strips/transforms all TypeScript types via Node built-in `stripTypeScriptTypes` (with `mode: 'transform'` fallback for `enum`/`namespace`)
- * - Bundles any imported local `.ts`/`.mts` modules outside `serverRootDir` into `<outDir>/__external/`
- * - Rewrites relative `.ts`/`.mts` imports to `.js`/`.mjs` and rebases remaining external imports
+ * - Bundles any imported local `.ts`/`.mts`/`.tsx`/`.jsx` modules outside `serverRootDir` into `<outDir>/__external/`
+ * - Rewrites relative `.ts`/`.mts`/`.tsx`/`.jsx` imports to `.js`/`.mjs` and rebases remaining external imports
  * so production containers run plain `node dist/server/main.js` with zero runtime compile overhead.
  */
 export async function compileServerProject({
@@ -153,12 +221,24 @@ export async function compileServerProject({
   const rootDir = workspaceRoot ? path.resolve(workspaceRoot) : findWorkspaceRoot(serverRootDir);
   assertSafeOutDir(serverOutDir, [serverRootDir, rootDir, process.cwd()]);
 
-  const compilerPath = packagesDir && fs.existsSync(path.join(packagesDir, 'server', 'decorator-compiler.mjs'))
-    ? path.join(packagesDir, 'server', 'decorator-compiler.mjs')
+  const resolvedPackagesDir = packagesDir && fs.existsSync(packagesDir)
+    ? path.resolve(packagesDir)
+    : fs.existsSync(path.join(rootDir, 'packages'))
+      ? path.join(rootDir, 'packages')
+      : CLI_PACKAGES_DIR;
+  const shouldRewriteLocalWorkspaceBareImports =
+    isPathInside(rootDir, resolvedPackagesDir) &&
+    !fs.existsSync(path.join(rootDir, 'node_modules'));
+
+  const compilerPath = fs.existsSync(path.join(resolvedPackagesDir, 'server', 'decorator-compiler.mjs'))
+    ? path.join(resolvedPackagesDir, 'server', 'decorator-compiler.mjs')
     : resolveWorkspacePackageFile(rootDir, 'server', 'decorator-compiler.mjs');
-  const decoratorsRuntimePath = packagesDir && fs.existsSync(path.join(packagesDir, 'server', 'decorators.js'))
-    ? path.join(packagesDir, 'server', 'decorators.js')
+  const decoratorsRuntimePath = fs.existsSync(path.join(resolvedPackagesDir, 'server', 'decorators.js'))
+    ? path.join(resolvedPackagesDir, 'server', 'decorators.js')
     : resolveWorkspacePackageFile(rootDir, 'server', 'decorators.js');
+  const webRuntimePath = fs.existsSync(path.join(resolvedPackagesDir, 'core', 'index.js'))
+    ? path.join(resolvedPackagesDir, 'core', 'index.js')
+    : resolveWorkspacePackageFile(rootDir, 'core', 'index.js');
 
   const { transformDecoratorsDetailed, hasCodeDecorator } = await import(pathToFileURL(compilerPath).href);
 
@@ -173,17 +253,18 @@ export async function compileServerProject({
   const emittedFiles = [];
   let totalBytes = 0;
 
-  // Queue-based compilation so imported local `.ts`/`.mts` files outside `serverRootDir` are also compiled & bundled.
+  // Queue-based compilation so imported local `.ts`/`.mts`/`.tsx`/`.jsx` files outside `serverRootDir`
+  // (e.g. shared DTOs and SSR views) are also compiled & bundled into `__external/`.
   const queue = [];
   const queuedDiskPaths = new Map(); // absDiskPath -> outFile
 
   for (const diskPath of allFiles) {
     const base = path.basename(diskPath);
     if (
+      base.startsWith('.') ||
       diskPath.endsWith('.d.ts') ||
       diskPath.endsWith('.d.mts') ||
-      /\.(db|db-wal|db-shm|sqlite|sqlite3|sqlite-wal|sqlite-shm)$/i.test(base) ||
-      base === '.nulweld-orm-snapshot.json' ||
+      /\.(db|db-wal|db-shm|sqlite|sqlite3|sqlite-wal|sqlite-shm|pem|key|p12|pfx|crt|cer|jks|keystore|log)$/i.test(base) ||
       FORBIDDEN_LOCKFILES.has(base)
     ) {
       continue;
@@ -193,13 +274,14 @@ export async function compileServerProject({
     let outRel = relFromServer;
     if (ext === '.ts') outRel = relFromServer.slice(0, -3) + '.js';
     else if (ext === '.mts') outRel = relFromServer.slice(0, -4) + '.mjs';
+    else if (ext === '.tsx' || ext === '.jsx') outRel = relFromServer.slice(0, -4) + '.js';
     const outFile = path.join(serverOutDir, outRel);
     const absDisk = path.resolve(diskPath);
     queuedDiskPaths.set(absDisk, outFile);
     queue.push({ diskPath: absDisk, outFile, outRel, original: relFromServer });
   }
 
-  function enqueueExternalTsModule(absTarget) {
+  function enqueueExternalModule(absTarget, kind = 'code') {
     const normAbs = path.resolve(absTarget);
     if (queuedDiskPaths.has(normAbs)) {
       return queuedDiskPaths.get(normAbs);
@@ -211,8 +293,15 @@ export async function compileServerProject({
     } else {
       extSubRel = `${sha256Hex(normAbs).slice(0, 8)}-${path.basename(normAbs)}`;
     }
-    if (ext === '.ts') extSubRel = extSubRel.slice(0, -3) + '.js';
-    else if (ext === '.mts') extSubRel = extSubRel.slice(0, -4) + '.mjs';
+    if (kind === 'style') {
+      extSubRel = `${extSubRel}.stub.js`;
+    } else if (ext === '.ts') {
+      extSubRel = extSubRel.slice(0, -3) + '.js';
+    } else if (ext === '.mts') {
+      extSubRel = extSubRel.slice(0, -4) + '.mjs';
+    } else if (ext === '.tsx' || ext === '.jsx') {
+      extSubRel = extSubRel.slice(0, -4) + '.js';
+    }
     const outRel = `__external/${extSubRel}`;
     const extOutFile = path.join(serverOutDir, outRel);
     queuedDiskPaths.set(normAbs, extOutFile);
@@ -221,23 +310,80 @@ export async function compileServerProject({
       outFile: extOutFile,
       outRel,
       original: toPosix(path.relative(serverRootDir, normAbs)),
+      isStyleStub: kind === 'style',
     });
     return extOutFile;
   }
 
   while (queue.length > 0) {
     const item = queue.shift();
-    const { diskPath, outFile, outRel, original } = item;
+    const { diskPath, outFile, outRel, original, isStyleStub } = item;
     fs.mkdirSync(path.dirname(outFile), { recursive: true });
 
     const ext = path.extname(diskPath).toLowerCase();
     let outBuf;
     let decorated = false;
 
-    if (ext === '.ts' || ext === '.mts' || ext === '.js' || ext === '.mjs') {
+    if (isStyleStub) {
+      outBuf = Buffer.from('export default "";\n', 'utf8');
+    } else if (ext === '.tsx' || ext === '.jsx') {
       const raw = fs.readFileSync(diskPath, 'utf8');
-      // Compute decorator helper import relative to diskPath so the uniform rebase pass below rebases it once to outFile
-      const importSource = computeModuleImportPath(diskPath, decoratorsRuntimePath);
+      const webImportSource = shouldRewriteLocalWorkspaceBareImports
+        ? computeModuleImportPath(diskPath, webRuntimePath)
+        : '@nulweld/web';
+      let compiled = compileTsx(raw, diskPath, {
+        importSource: webImportSource,
+        runtimeImport: webImportSource,
+      });
+      decorated = /__apply(?:Class|Member|Param)Decorators\b/.test(compiled);
+
+      compiled = rewriteImportSpecifiers(compiled, (spec) => {
+        if (!spec.startsWith('./') && !spec.startsWith('../')) {
+          if (shouldRewriteLocalWorkspaceBareImports && spec.startsWith('@nulweld/')) {
+            const pkgFile = resolveLocalNulweldPackageEntry(spec, resolvedPackagesDir);
+            if (pkgFile) return computeModuleImportPath(outFile, pkgFile);
+          }
+          return spec;
+        }
+        const absTarget = path.resolve(path.dirname(diskPath), spec);
+        const targetLower = absTarget.toLowerCase();
+        if (targetLower.endsWith('.scss') || targetLower.endsWith('.css')) {
+          const stubFile = enqueueExternalModule(absTarget, 'style');
+          return computeModuleImportPath(outFile, stubFile);
+        }
+        if (queuedDiskPaths.has(absTarget)) {
+          return computeModuleImportPath(outFile, queuedDiskPaths.get(absTarget));
+        }
+        const isTsOrJsx =
+          (targetLower.endsWith('.ts') ||
+            targetLower.endsWith('.mts') ||
+            targetLower.endsWith('.tsx') ||
+            targetLower.endsWith('.jsx')) &&
+          !targetLower.endsWith('.d.ts') &&
+          !targetLower.endsWith('.d.mts');
+        const isExternalLocalJs =
+          (targetLower.endsWith('.js') || targetLower.endsWith('.mjs')) &&
+          !isPathInside(resolvedPackagesDir, absTarget) &&
+          !toPosix(absTarget).includes('/node_modules/');
+        if (
+          (isTsOrJsx || isExternalLocalJs) &&
+          fs.existsSync(absTarget) &&
+          fs.statSync(absTarget).isFile()
+        ) {
+          const bundledOutFile = enqueueExternalModule(absTarget, 'code');
+          return computeModuleImportPath(outFile, bundledOutFile);
+        }
+        return computeModuleImportPath(outFile, absTarget);
+      });
+
+      outBuf = Buffer.from(compiled, 'utf8');
+    } else if (ext === '.ts' || ext === '.mts' || ext === '.js' || ext === '.mjs') {
+      const raw = fs.readFileSync(diskPath, 'utf8');
+      // In workspace zero-dep mode, resolve local decorators runtime (rebased once to outFile below);
+      // in standalone builds emit the portable `@nulweld/server/decorators` specifier.
+      const importSource = shouldRewriteLocalWorkspaceBareImports
+        ? computeModuleImportPath(diskPath, decoratorsRuntimePath)
+        : '@nulweld/server/decorators';
       const isTs = ext === '.ts' || ext === '.mts';
       decorated = hasCodeDecorator(raw);
 
@@ -265,33 +411,54 @@ export async function compileServerProject({
         compiled = raw;
       }
 
-      // Rewrite relative imports:
-      // - internal serverRootDir .ts/.mts -> .js/.mjs
-      // - external local .ts/.mts files -> compiled & bundled into __external/
+      // Rewrite relative imports & optional workspace `@nulweld/*` bare specifiers:
+      // - internal serverRootDir .ts/.mts/.tsx/.jsx -> .js/.mjs
+      // - external local .ts/.mts/.tsx/.jsx files -> compiled & bundled into __external/
+      // - .scss/.css imports -> stubbed into __external/
       // - other external relative paths -> rebased to outFile
       compiled = rewriteImportSpecifiers(compiled, (spec) => {
-        if (!spec.startsWith('./') && !spec.startsWith('../')) return spec;
+        if (!spec.startsWith('./') && !spec.startsWith('../')) {
+          if (shouldRewriteLocalWorkspaceBareImports && spec.startsWith('@nulweld/')) {
+            const pkgFile = resolveLocalNulweldPackageEntry(spec, resolvedPackagesDir);
+            if (pkgFile) return computeModuleImportPath(outFile, pkgFile);
+          }
+          return spec;
+        }
         const absTarget = path.resolve(path.dirname(diskPath), spec);
-        const isInsideServerRoot = isPathInside(serverRootDir, absTarget);
+        const targetLower = absTarget.toLowerCase();
+        if (targetLower.endsWith('.scss') || targetLower.endsWith('.css')) {
+          const stubFile = enqueueExternalModule(absTarget, 'style');
+          return computeModuleImportPath(outFile, stubFile);
+        }
 
+        const isInsideServerRoot = isPathInside(serverRootDir, absTarget);
         if (isInsideServerRoot) {
           if (queuedDiskPaths.has(absTarget)) {
             return computeModuleImportPath(outFile, queuedDiskPaths.get(absTarget));
           }
           if (spec.endsWith('.ts')) return spec.slice(0, -3) + '.js';
           if (spec.endsWith('.mts')) return spec.slice(0, -4) + '.mjs';
+          if (spec.endsWith('.tsx') || spec.endsWith('.jsx')) return spec.slice(0, -4) + '.js';
           return spec;
         }
 
-        const targetLower = absTarget.toLowerCase();
-        if (
-          (targetLower.endsWith('.ts') || targetLower.endsWith('.mts')) &&
+        const isTsOrJsx =
+          (targetLower.endsWith('.ts') ||
+            targetLower.endsWith('.mts') ||
+            targetLower.endsWith('.tsx') ||
+            targetLower.endsWith('.jsx')) &&
           !targetLower.endsWith('.d.ts') &&
-          !targetLower.endsWith('.d.mts') &&
+          !targetLower.endsWith('.d.mts');
+        const isExternalLocalJs =
+          (targetLower.endsWith('.js') || targetLower.endsWith('.mjs')) &&
+          !isPathInside(resolvedPackagesDir, absTarget) &&
+          !toPosix(absTarget).includes('/node_modules/');
+        if (
+          (isTsOrJsx || isExternalLocalJs) &&
           fs.existsSync(absTarget) &&
           fs.statSync(absTarget).isFile()
         ) {
-          const bundledOutFile = enqueueExternalTsModule(absTarget);
+          const bundledOutFile = enqueueExternalModule(absTarget, 'code');
           return computeModuleImportPath(outFile, bundledOutFile);
         }
 
@@ -318,7 +485,9 @@ export async function compileServerProject({
     ? entryRel.slice(0, -3) + '.js'
     : entryRel.endsWith('.mts')
       ? entryRel.slice(0, -4) + '.mjs'
-      : entryRel;
+      : (entryRel.endsWith('.tsx') || entryRel.endsWith('.jsx'))
+        ? entryRel.slice(0, -4) + '.js'
+        : entryRel;
   const compiledEntry = path.join(serverOutDir, entryOutRel);
 
   if (!silent) {
@@ -693,12 +862,15 @@ export async function buildProject({
   }
 
   // 5. Rewrite JS, CSS, and HTML contents
+  // In full-stack (`--api`) builds, isolate public web assets into `<out>/client/` so
+  // `WebAppModule` never shares its root with compiled `<out>/server/` code or `ssr-manifest.json`.
+  const clientOutDir = api ? path.join(outDir, 'client') : outDir;
   const emittedFiles = [];
   let totalBytes = 0;
   let gzipBytes = 0;
 
   fs.rmSync(outDir, { recursive: true, force: true });
-  fs.mkdirSync(outDir, { recursive: true });
+  fs.mkdirSync(clientOutDir, { recursive: true });
 
   function collectModulePreloads(htmlRec) {
     const preloads = new Set();
@@ -789,7 +961,7 @@ export async function buildProject({
       }
     }
 
-    const outFile = path.join(outDir, finalWebPath.replace(/^\/+/, ''));
+    const outFile = path.join(clientOutDir, finalWebPath.replace(/^\/+/, ''));
     fs.mkdirSync(path.dirname(outFile), { recursive: true });
     const buf = Buffer.isBuffer(outputData) ? outputData : Buffer.from(outputData, 'utf8');
     fs.writeFileSync(outFile, buf);
@@ -810,12 +982,13 @@ export async function buildProject({
   if (!silent) {
     console.log(`\n  Nulweld Production Build`);
     console.log(`  Source: ${appDir}`);
-    console.log(`  Output: ${outDir}`);
+    console.log(`  Output: ${clientOutDir}`);
     console.log(`  Files:  ${emittedFiles.length}`);
     console.log(`  Total:  ${formatBytes(totalBytes)} (${formatBytes(gzipBytes)} gzip)\n`);
   }
 
   let serverBuild = null;
+  let ssrManifestPath = null;
   if (api) {
     serverBuild = await compileServerProject({
       entry: api,
@@ -824,7 +997,33 @@ export async function buildProject({
       workspaceRoot: rootDir,
       silent,
     });
+    ssrManifestPath = path.join(outDir, 'server', 'ssr-manifest.json');
+    fs.writeFileSync(
+      ssrManifestPath,
+      JSON.stringify(
+        {
+          clientDir: '../client',
+          entryHtml: 'index.html',
+          serverEntry: serverBuild.entryRel,
+          imports: prodImports,
+          manifest,
+        },
+        null,
+        2,
+      ) + '\n',
+      'utf8',
+    );
   }
 
-  return { outDir, manifest, prodImports, files: emittedFiles, totalBytes, gzipBytes, serverBuild };
+  return {
+    outDir,
+    clientOutDir,
+    manifest,
+    prodImports,
+    files: emittedFiles,
+    totalBytes,
+    gzipBytes,
+    serverBuild,
+    ssrManifestPath,
+  };
 }

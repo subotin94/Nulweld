@@ -11,7 +11,7 @@ import {
   cx,
   unwrap,
   isSignalLike,
-  nextInstanceId,
+  useUiId,
   computeFixedOverlayStyle,
   collectElements,
   FieldContext,
@@ -263,11 +263,7 @@ export function RcDatepicker(props = {}) {
   const triggerRef = useRef(/** @type {any} */ (null));
   const inputRef = useRef(/** @type {any} */ (null));
   const panelRef = useRef(/** @type {any} */ (null));
-  const uidRef = useRef(/** @type {string | null} */ (null));
-  if (uidRef.current === null) {
-    uidRef.current = nextInstanceId('rc-dp');
-  }
-  const uid = uidRef.current;
+  const uid = useUiId('rc-dp');
   const panelId = `${uid}-panel`;
 
   const isDisabled = Boolean(unwrap(disabled));
@@ -350,8 +346,13 @@ export function RcDatepicker(props = {}) {
     if (!panel) return;
     const key = toDateKey(target);
     const cell = collectElements(panel, (el) => el.getAttribute('data-date') === key)[0];
-    if (cell && typeof cell.focus === 'function') {
+    if (cell && !cell.disabled && typeof cell.focus === 'function') {
       cell.focus();
+      return;
+    }
+    const grid = collectElements(panel, (el) => String(el.className || '').includes('rc-datepicker-days'))[0];
+    if (grid && typeof grid.focus === 'function') {
+      grid.focus();
     }
   }
 
@@ -602,11 +603,11 @@ export function RcDatepicker(props = {}) {
       {
         ref: triggerRef,
         class: 'rc-datepicker-trigger',
-        role: 'combobox',
-        'aria-haspopup': 'dialog',
-        'aria-expanded': isOpen ? 'true' : 'false',
-        'aria-controls': isOpen ? panelId : undefined,
-        'aria-disabled': isDisabled ? 'true' : undefined,
+        role: editable ? undefined : 'combobox',
+        'aria-haspopup': editable ? undefined : 'dialog',
+        'aria-expanded': editable ? undefined : (isOpen ? 'true' : 'false'),
+        'aria-controls': !editable && isOpen ? panelId : undefined,
+        'aria-disabled': !editable && isDisabled ? 'true' : undefined,
         'aria-labelledby': !editable ? field?.labelId : undefined,
         'aria-describedby': !editable ? field?.describedById : undefined,
         tabindex: !editable && !isDisabled ? 0 : undefined,
@@ -651,6 +652,10 @@ export function RcDatepicker(props = {}) {
               id: inputId,
               name,
               type: 'text',
+              role: 'combobox',
+              'aria-haspopup': 'dialog',
+              'aria-expanded': isOpen ? 'true' : 'false',
+              'aria-controls': isOpen ? panelId : undefined,
               class: 'rc-datepicker-trigger-input',
               value: displayText,
               placeholder: defaultPlaceholder,
@@ -664,12 +669,15 @@ export function RcDatepicker(props = {}) {
               onKeyDown: (/** @type {any} */ e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
+                  e.stopPropagation();
                   commitTypedText(String(e?.target?.value ?? displayText));
                 } else if (e.key === 'Escape' && isOpen) {
                   e.preventDefault();
+                  e.stopPropagation();
                   closePanel(true);
                 } else if (e.key === 'ArrowDown' && !isOpen) {
                   e.preventDefault();
+                  e.stopPropagation();
                   openPanel();
                 }
               },
@@ -824,6 +832,7 @@ export function RcDatepicker(props = {}) {
                         {
                           class: 'rc-datepicker-days',
                           role: 'grid',
+                          tabindex: -1,
                           'aria-label': `${getMonthLabel(viewMonth, 'long', locale)} ${viewYear}`,
                           onKeyDown: handleDayGridKeyDown,
                         },

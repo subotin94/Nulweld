@@ -1,8 +1,11 @@
-import '../../packages/server/register.mjs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export async function startFullstackServer() {
+  // Only load the runtime TS/decorator hook when running raw TypeScript sources directly (not AOT dist/server/*.js)
+  if (import.meta.url.endsWith('.ts') || import.meta.url.endsWith('.mts')) {
+    await import('../../packages/server/register.mjs');
+  }
   const isProd = process.env.NODE_ENV === 'production';
   const [{ createFullstackApp, resolveJwtSecret }, { resolveDatabasePath }] = await Promise.all([
     import('./app.module.ts'),
@@ -15,11 +18,19 @@ export async function startFullstackServer() {
   const host = String(process.env.HOST || '127.0.0.1');
   const database = resolveDatabasePath(process.env.DATABASE_PATH);
 
+  const renderModeEnv = String(process.env.NULWELD_RENDER_MODE || '').trim().toLowerCase();
+  const renderMode =
+    renderModeEnv === 'ssr' || renderModeEnv === 'spa' || renderModeEnv === 'api-only'
+      ? renderModeEnv
+      : undefined;
+
   const { app, seedResult } = await createFullstackApp({
     database,
     seed: !isProd,
     accessLog: true,
     shutdownHooks: true,
+    renderMode,
+    webRoot: process.env.NULWELD_WEB_DIR || undefined,
   });
 
   const info = await app.listen({ port, host });

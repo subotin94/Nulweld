@@ -1,0 +1,490 @@
+import { describe, it, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  Component,
+  ErrorBoundary,
+  Inject,
+  Injectable,
+  Signal,
+  createApp,
+  getSsrState,
+  h,
+  hydrate,
+  isBrowser,
+  isServer,
+  onChanges,
+  onDestroy,
+  onInit,
+  afterViewInit,
+  afterViewChecked,
+  render,
+  renderToString,
+  signal,
+  SSR_STATE_KEY,
+  useSignal,
+  useSsrState,
+  useState,
+} from '../../packages/core/index.js';
+import { MockDocument } from './_mock-dom.mjs';
+
+function installMockDom() {
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const document = new MockDocument();
+  const window = { document };
+  globalThis.document = document;
+  globalThis.window = window;
+  return {
+    document,
+    window,
+    cleanup() {
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+    },
+  };
+}
+
+let cleanupDom = null;
+afterEach(() => {
+  if (cleanupDom) {
+    cleanupDom();
+    cleanupDom = null;
+  }
+  if (typeof globalThis.window !== 'undefined') {
+    delete globalThis.window[SSR_STATE_KEY];
+  }
+});
+
+describe('@nulweld/web — Angular-inspired Frontend Lifecycle Hooks & SSR State', () => {
+  it('executes functional onChanges, onInit, afterViewInit, afterViewChecked, and onDestroy in deterministic order', () => {
+    const dom = installMockDom();
+    cleanupDom = dom.cleanup;
+    const container = dom.document.createElement('div');
+    const log = [];
+
+    function CounterView(props) {
+      const bonus = useSignal(0);
+
+      onChanges((changes, prevProps) => {
+        log.push({
+          hook: 'onChanges',
+          keys: Object.keys(changes).sort(),
+          countChange: changes.count,
+          prevCount: prevProps?.count,
+        });
+      });
+
+      onInit(() => {
+        log.push({ hook: 'onInit', initialCount: props.count });
+        bonus.value = 10;
+        return () => log.push({ hook: 'onInit:cleanup' });
+      });
+
+      afterViewInit(() => {
+        log.push({ hook: 'afterViewInit', text: container.textContent });
+        return () => log.push({ hook: 'afterViewInit:cleanup' });
+      });
+
+      afterViewChecked(() => {
+        log.push({ hook: 'afterViewChecked', text: container.textContent });
+      });
+
+      onDestroy(() => {
+        log.push({ hook: 'onDestroy', lastCount: props.count, lastBonus: bonus.peek() });
+      });
+
+      return h('span', null, `${props.label}:${props.count + bonus.value}`);
+    }
+
+    // 1. Initial mount
+    render(h(CounterView, { label: 'A', count: 1 }), container);
+    assert.equal(container.textContent, 'A:11');
+    assert.deepEqual(
+      log.map((e) => e.hook),
+      ['onChanges', 'onInit', 'afterViewInit', 'afterViewChecked'],
+    );
+    assert.equal(log[0].countChange.firstChange, true);
+    assert.equal(log[0].countChange.previousValue, undefined);
+    assert.equal(log[0].countChange.currentValue, 1);
+
+    // 2. Same props -> onChanges does NOT fire, afterViewChecked DOES fire
+    log.length = 0;
+    render(h(CounterView, { label: 'A', count: 1 }), container);
+    assert.deepEqual(log.map((e) => e.hook), ['afterViewChecked']);
+
+    // 3. Prop change -> onChanges fires before render with firstChange: false
+    log.length = 0;
+    render(h(CounterView, { label: 'A', count: 5 }), container);
+    assert.equal(container.textContent, 'A:15');
+    assert.deepEqual(log.map((e) => e.hook), ['onChanges', 'afterViewChecked']);
+    assert.deepEqual(log[0].keys, ['count']);
+    assert.deepEqual(log[0].countChange, {
+      previousValue: 1,
+      currentValue: 5,
+      firstChange: false,
+    });
+    assert.equal(log[0].prevCount, 1);
+
+    // 4. Unmount -> runs onInit cleanup, afterViewInit cleanup, and latest-closure onDestroy
+    log.length = 0;
+    render(null, container);
+    assert.ok(log.some((e) => e.hook === 'onInit:cleanup'));
+    assert.ok(log.some((e) => e.hook === 'afterViewInit:cleanup'));
+    const destroyEntry = log.find((e) => e.hook === 'onDestroy');
+    assert.ok(destroyEntry);
+    assert.equal(destroyEntry.lastCount, 5);
+    assert.equal(destroyEntry.lastBonus, 10);
+  });
+
+  it('executes Class Component onChanges, onInit, afterViewInit, afterViewChecked, and onDestroy across mount, update, signal rerender, SSR, and hydrate', () => {
+    const dom = installMockDom();
+    cleanupDom = dom.cleanup;
+    const events = [];
+
+    class PanelComponent extends Component {
+      constructor(props) {
+        super(props);
+        this.extra = 0;
+      }
+
+      onChanges(changes, prevProps) {
+        events.push(`onChanges:${Object.keys(changes).sort().join(',')}:first=${Boolean(changes.title?.firstChange)}:prev=${prevProps?.title ?? 'none'}`);
+      }
+
+      onInit() {
+        this.extra = 100;
+        events.push(`onInit:${this.props.title}`);
+        return () => events.push('onInit:cleanup');
+      }
+
+      afterViewInit() {
+        events.push(`afterViewInit:${this.el?.tagName}`);
+        return () => events.push('afterViewInit:cleanup');
+      }
+
+      afterViewChecked() {
+        events.push(`afterViewChecked:${this.el?.textContent}`);
+      }
+
+      onDestroy() {
+        events.push(`onDestroy:${this.props.title}`);
+      }
+
+      render() {
+        return h('section', null, `${this.props.title}#${this.extra}`);
+      }
+    }
+
+    // 1. SSR runs onChanges + onInit (reflecting state initialized in onInit) and skips DOM/destroy hooks
+    const ssrHtml = renderToString(h(PanelComponent, { title: 'SSR' }));
+    assert.equal(ssrHtml, '<section>SSR#100</section>');
+    assert.deepEqual(events, ['onChanges:title:first=true:prev=none', 'onInit:SSR']);
+
+    // 2. Hydration reuses SSR DOM and runs onChanges -> onInit -> afterViewInit -> afterViewChecked
+    events.length = 0;
+    const container = dom.document.createElement('div');
+    const existingSection = dom.document.createElement('section');
+    existingSection.appendChild(dom.document.createTextNode('SSR#100'));
+    container.appendChild(existingSection);
+
+    hydrate(h(PanelComponent, { title: 'SSR' }), container);
+    assert.equal(container.firstChild, existingSection);
+    assert.deepEqual(events, [
+      'onChanges:title:first=true:prev=none',
+      'onInit:SSR',
+      'afterViewInit:SECTION',
+      'afterViewChecked:SSR#100',
+    ]);
+
+    // 3. Prop update triggers onChanges(first=false) before render, then afterViewChecked
+    events.length = 0;
+    render(h(PanelComponent, { title: 'Updated' }), container);
+    assert.equal(container.textContent, 'Updated#100');
+    assert.deepEqual(events, [
+      'onChanges:title:first=false:prev=SSR',
+      'afterViewChecked:Updated#100',
+    ]);
+
+    // 4. Unmount fires cleanups and onDestroy
+    events.length = 0;
+    render(null, container);
+    assert.deepEqual(events, ['afterViewInit:cleanup', 'onInit:cleanup', 'onDestroy:Updated']);
+  });
+
+  it('supports app-level onInit, afterViewInit, and onDestroy hooks plus SSR/client useSsrState hydration', () => {
+    assert.equal(isServer(), true);
+    assert.equal(isBrowser(), false);
+
+    const appEvents = [];
+    const SharedView = () => {
+      const items = useSsrState('items', ['fallback']);
+      onInit(() => appEvents.push(`comp:onInit:${items.peek().join(',')}`));
+      afterViewInit(() => appEvents.push('comp:afterViewInit'));
+      onDestroy(() => appEvents.push('comp:onDestroy'));
+      return h('ul', null, items.value.map((x) => h('li', { key: x }, x)));
+    };
+
+    // 1. Server render with ssrState
+    const serverApp = createApp(SharedView)
+      .onInit(() => appEvents.push('app:onInit'))
+      .afterViewInit(() => appEvents.push('app:afterViewInit'))
+      .onDestroy(() => appEvents.push('app:onDestroy'));
+
+    const html = serverApp.renderToString({ ssrState: { items: ['alpha', 'beta'] } });
+    assert.equal(html, '<ul><li>alpha</li><li>beta</li></ul>');
+    assert.deepEqual(appEvents, ['app:onInit', 'comp:onInit:alpha,beta']);
+
+    // 2. Client hydration reading window.__NULWELD_SSR_STATE__
+    const dom = installMockDom();
+    cleanupDom = dom.cleanup;
+    assert.equal(isServer(), false);
+    assert.equal(isBrowser(), true);
+
+    globalThis.window[SSR_STATE_KEY] = { items: ['alpha', 'beta'], secret: 'ok' };
+    // Prototype-pollution keys safely ignored
+    assert.equal(getSsrState('safe-fallback', { key: '__proto__' }), 'safe-fallback');
+    assert.equal(getSsrState('safe-fallback', { key: 'constructor' }), 'safe-fallback');
+    assert.equal(getSsrState('none', { key: 'secret', consume: true }), 'ok');
+    assert.equal(getSsrState('none', { key: 'secret' }), 'none');
+
+    const root = dom.document.createElement('div');
+    const ul = dom.document.createElement('ul');
+    for (const txt of ['alpha', 'beta']) {
+      const li = dom.document.createElement('li');
+      li.appendChild(dom.document.createTextNode(txt));
+      ul.appendChild(li);
+    }
+    root.appendChild(ul);
+
+    appEvents.length = 0;
+    const clientApp = createApp(SharedView)
+      .onInit(() => {
+        appEvents.push('app:onInit');
+        return () => appEvents.push('app:onInit:cleanup');
+      })
+      .afterViewInit(() => {
+        appEvents.push('app:afterViewInit');
+        return () => appEvents.push('app:afterViewInit:cleanup');
+      })
+      .onDestroy(() => appEvents.push('app:onDestroy'));
+
+    clientApp.mount(root, { hydrate: true });
+    assert.equal(root.firstChild, ul, 'Hydration should reuse existing SSR <ul> node');
+    assert.deepEqual(appEvents, [
+      'app:onInit',
+      'comp:onInit:alpha,beta',
+      'comp:afterViewInit',
+      'app:afterViewInit',
+    ]);
+
+    appEvents.length = 0;
+    clientApp.unmount();
+    assert.deepEqual(appEvents, [
+      'comp:onDestroy',
+      'app:onDestroy',
+      'app:afterViewInit:cleanup',
+      'app:onInit:cleanup',
+    ]);
+  });
+
+  it('batches re-entrant setState/useSignal/@Signal/forceUpdate during onInit and onChanges without duplicating DOM or clobbering state', () => {
+    const dom = installMockDom();
+    cleanupDom = dom.cleanup;
+
+    // 1. setState inside functional onInit must NOT run onInit twice or duplicate DOM nodes
+    let initCount = 0;
+    const SetStateInInit = () => {
+      const [val, setVal] = useState(0);
+      onInit(() => {
+        initCount++;
+        setVal(42);
+      });
+      return h('span', null, String(val));
+    };
+    const root1 = dom.document.createElement('div');
+    render(h(SetStateInInit), root1);
+    assert.equal(initCount, 1);
+    assert.equal(root1.childNodes.length, 1);
+    assert.equal(root1.textContent, '42');
+    render(null, root1);
+
+    // 2. setState inside functional onChanges on mount & prop update preserves new value and single DOM node
+    const Derived = ({ input }) => {
+      const [mirrored, setMirrored] = useState(0);
+      onChanges((changes) => {
+        if (changes.input) setMirrored(changes.input.currentValue * 10);
+      });
+      return h('p', null, `${input}:${mirrored}`);
+    };
+    const root2 = dom.document.createElement('div');
+    render(h(Derived, { input: 1 }), root2);
+    assert.equal(root2.childNodes.length, 1);
+    assert.equal(root2.textContent, '1:10');
+    render(h(Derived, { input: 3 }), root2);
+    assert.equal(root2.childNodes.length, 1);
+    assert.equal(root2.textContent, '3:30');
+    render(null, root2);
+
+    // 3. @Signal write inside class onChanges + this.forceUpdate() inside class onInit
+    let checkedCalls = 0;
+    class ReactiveClass extends Component {
+      count = 0;
+      onInit() {
+        this.forceUpdate();
+      }
+      onChanges(changes) {
+        if (changes.seed) this.count = changes.seed.currentValue;
+      }
+      afterViewChecked() {
+        checkedCalls++;
+      }
+      render() {
+        return h('b', null, String(this.count));
+      }
+    }
+    Signal()(ReactiveClass.prototype, 'count');
+    const root3 = dom.document.createElement('div');
+    render(h(ReactiveClass, { seed: 7 }), root3);
+    assert.equal(root3.childNodes.length, 1);
+    assert.equal(root3.textContent, '7');
+    const checksAfterMount = checkedCalls;
+    render(h(ReactiveClass, { seed: 9 }), root3);
+    assert.equal(root3.childNodes.length, 1);
+    assert.equal(root3.textContent, '9');
+    assert.equal(checkedCalls, checksAfterMount + 1);
+    render(null, root3);
+  });
+
+  it('cleans up functional onInit on initial-render throw and hydration mismatch fallback', () => {
+    const dom = installMockDom();
+    cleanupDom = dom.cleanup;
+
+    // 1. Initial-render throw cleans up functional onInit
+    let throwCleaned = 0;
+    const Boom = () => {
+      onInit(() => () => {
+        throwCleaned++;
+      });
+      throw new Error('render-boom');
+    };
+    const root1 = dom.document.createElement('div');
+    render(
+      h(ErrorBoundary, { fallback: (error) => h('div', null, error.message) }, h(Boom)),
+      root1,
+    );
+    assert.equal(throwCleaned, 1);
+    assert.equal(root1.textContent, 'render-boom');
+    render(null, root1);
+
+    // 2. Hydration mismatch fallback invokes first functional onInit cleanup before fresh render
+    let hydInit = 0;
+    let hydCleaned = 0;
+    const HydComp = () => {
+      onInit(() => {
+        hydInit++;
+        return () => {
+          hydCleaned++;
+        };
+      });
+      return h('section', null, 'expected');
+    };
+    const root2 = dom.document.createElement('div');
+    root2.appendChild(dom.document.createElement('span')); // mismatch: <span> vs <section>
+    hydrate(h(HydComp), root2);
+    assert.equal(hydInit, 2);
+    assert.equal(hydCleaned, 1);
+    render(null, root2);
+    assert.equal(hydCleaned, 2);
+  });
+
+  it('runs app.onInit inside SSR context for app.renderToString({ ssrState }), defers app.afterViewInit, clones useSsrState, isolates throwing onDestroy, and scopes subclass @Inject', () => {
+    // 1. app.renderToString({ ssrState }) exposes isServer() & getSsrState() inside app.onInit without leaking cleanups
+    let sawServerInAppInit = false;
+    let sawSsrVal = null;
+    let leakedSsrCleanup = 0;
+    const ssrApp = createApp(() => h('div', null, 'ok')).onInit(() => {
+      sawServerInAppInit = isServer();
+      sawSsrVal = getSsrState('missing', { key: 'user' });
+      return () => {
+        leakedSsrCleanup++;
+      };
+    });
+    assert.equal(ssrApp.renderToString({ ssrState: { user: 'ada' } }), '<div>ok</div>');
+    assert.equal(sawServerInAppInit, true);
+    assert.equal(sawSsrVal, 'ada');
+    ssrApp.unmount();
+    assert.equal(leakedSsrCleanup, 0);
+
+    // 2. app.afterViewInit registered during mount waits until render finishes; mount throw rolls back
+    const dom = installMockDom();
+    cleanupDom = dom.cleanup;
+    const order = [];
+    const root = dom.document.createElement('div');
+    let appRef = null;
+    const ChildComp = () => {
+      appRef.afterViewInit(() => order.push('late-afterViewInit'));
+      order.push('render-body');
+      return h('div', null, 'mounted');
+    };
+    appRef = createApp(ChildComp);
+    appRef.mount(root);
+    assert.deepEqual(order, ['render-body', 'late-afterViewInit']);
+    appRef.unmount();
+
+    // 3. useSsrState clones mutable array/object so mutations do not corrupt window.__NULWELD_SSR_STATE__
+    globalThis.window[SSR_STATE_KEY] = { items: ['a', 'b'] };
+    let capturedSig = null;
+    const SsrList = () => {
+      capturedSig = useSsrState('items', []);
+      return h('div', null, capturedSig.value.join(','));
+    };
+    const r3 = dom.document.createElement('div');
+    render(h(SsrList), r3);
+    capturedSig.value.push('mutated');
+    assert.deepEqual(globalThis.window[SSR_STATE_KEY].items, ['a', 'b']);
+    render(null, r3);
+
+    // 4. Throwing onDestroy in parent still unmounts child & invokes child onDestroy
+    let childDestroyed = 0;
+    const Inner = () => {
+      onDestroy(() => {
+        childDestroyed++;
+      });
+      return h('span', null, 'inner');
+    };
+    class ThrowingParent extends Component {
+      onDestroy() {
+        throw new Error('destroy-boom');
+      }
+      render() {
+        return h(Inner);
+      }
+    }
+    const r4 = dom.document.createElement('div');
+    render(h(ThrowingParent), r4);
+    assert.throws(() => render(null, r4), /destroy-boom/);
+    assert.equal(childDestroyed, 1);
+
+    // 5. Subclass declaring its own constructor does not inherit base @Inject() params
+    class DepA {}
+    class BaseSvc {
+      constructor(a) {
+        this.a = a;
+      }
+    }
+    Injectable()(BaseSvc);
+    Inject(DepA)(BaseSvc, undefined, 0);
+    class SubSvc extends BaseSvc {
+      constructor() {
+        super('own');
+      }
+    }
+    const diApp = createApp(() => h('div', null, 'di'));
+    diApp.provide(DepA, new DepA());
+    const subInstance = diApp.inject(SubSvc);
+    assert.equal(subInstance.a, 'own');
+  });
+});

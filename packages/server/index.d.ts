@@ -22,6 +22,7 @@ export declare const PIPES_META: unique symbol;
 export declare const FILTERS_META: unique symbol;
 export declare const ROUTE_META: unique symbol;
 export declare const GATEWAY_META: unique symbol;
+export declare const LIFECYCLE_META: unique symbol;
 export declare const ROUTE_META_KEYS: {
   readonly PUBLIC: 'isPublic';
   readonly ROLES: 'roles';
@@ -118,12 +119,22 @@ export type Provider<T = any> =
   | FactoryProvider<T>
   | ExistingProvider<T>;
 
+export interface LifecycleHooksOptions {
+  onModuleInit?: () => void | Promise<void>;
+  onInit?: () => void | Promise<void>;
+  onApplicationBootstrap?: () => void | Promise<void>;
+  beforeApplicationShutdown?: (signal?: string) => void | Promise<void>;
+  onModuleDestroy?: () => void | Promise<void>;
+  onDestroy?: () => void | Promise<void>;
+  onApplicationShutdown?: (signal?: string) => void | Promise<void>;
+}
+
 export declare function defineService<T>(config: {
   name?: string;
   token?: InjectionToken<T>;
   scope?: ProviderScope;
   setup: () => T | Promise<T>;
-}): ServiceDescriptor<T>;
+} & LifecycleHooksOptions): ServiceDescriptor<T>;
 export declare function defineService<T extends Constructor>(
   ServiceClass: T,
   options?: { scope?: ProviderScope }
@@ -172,7 +183,7 @@ export declare class RequestContext {
 export interface ModuleDefinition<
   Controllers extends readonly any[] = readonly any[],
   Imports extends readonly any[] = readonly any[],
-> {
+> extends LifecycleHooksOptions {
   name?: string;
   imports?: Imports;
   controllers?: Controllers;
@@ -232,9 +243,17 @@ export interface ModuleGraph {
   modules: ModuleGraphNode[];
 }
 
+export type LifecyclePhase =
+  | 'onModuleInit'
+  | 'onApplicationBootstrap'
+  | 'beforeApplicationShutdown'
+  | 'onModuleDestroy'
+  | 'onApplicationShutdown';
+
 export declare class ModuleContainer {
   logger: Logger;
   requestContext: RequestContext;
+  registerAppLifecycleHook(phase: LifecyclePhase, fn: (arg?: any) => void | Promise<void>): void;
   compile(RootModule: ModuleRefType): Promise<void>;
   bootstrap(): Promise<void>;
   shutdown(signal?: string): Promise<void>;
@@ -242,19 +261,6 @@ export declare class ModuleContainer {
   resolveSync<T>(token: Token<T>, requestingModule: any, opts?: { optional?: boolean }): T;
   resolveAsync<T>(token: Token<T>, requestingModule: any, opts?: { optional?: boolean }): Promise<T>;
   getModuleGraph(): ModuleGraph;
-}
-
-export interface OnModuleInit {
-  onModuleInit(): void | Promise<void>;
-}
-export interface OnApplicationBootstrap {
-  onApplicationBootstrap(): void | Promise<void>;
-}
-export interface BeforeApplicationShutdown {
-  beforeApplicationShutdown(signal?: string): void | Promise<void>;
-}
-export interface OnModuleDestroy {
-  onModuleDestroy(): void | Promise<void>;
 }
 
 // ============================================================================
@@ -350,10 +356,14 @@ export declare const route: {
   readonly options: RouteBuilderFn<'OPTIONS'>;
 };
 
+export type ControllerSetupResult<
+  Routes extends Record<string, RouteDescriptor<any, any, any, any, any, any>> = Record<string, RouteDescriptor>,
+> = Routes & LifecycleHooksOptions;
+
 export interface ControllerDescriptor<
   Prefix extends string = string,
   Routes extends Record<string, RouteDescriptor<any, any, any, any, any, any>> = Record<string, RouteDescriptor>,
-> {
+> extends LifecycleHooksOptions {
   readonly prefix: Prefix;
   readonly name: string;
   readonly tags: string[];
@@ -363,7 +373,7 @@ export interface ControllerDescriptor<
   readonly pipes: PipeInput[];
   readonly filters: ExceptionFilterInput[];
   readonly meta: Record<string, any>;
-  readonly setup?: () => Routes;
+  readonly setup?: () => ControllerSetupResult<Routes>;
   readonly routes?: Routes;
 }
 
@@ -372,7 +382,7 @@ export declare function defineController<
   Routes extends Record<string, RouteDescriptor<any, any, any, any, any, any>>,
 >(
   prefix: Prefix,
-  options: {
+  options: LifecycleHooksOptions & {
     name?: string;
     tags?: string[];
     version?: string | string[];
@@ -381,7 +391,7 @@ export declare function defineController<
     pipes?: PipeInput[];
     filters?: ExceptionFilterInput[];
     meta?: Record<string, any>;
-    setup?: () => Routes;
+    setup?: () => ControllerSetupResult<Routes>;
     routes?: Routes;
   }
 ): ControllerDescriptor<Prefix, Routes>;
@@ -931,6 +941,7 @@ export interface GatewayDescriptor {
   readonly name: string;
   readonly guards: GuardInput[];
   readonly allowedOrigins?: string | string[] | RegExp | boolean | ((origin: string, req: IncomingMessage) => boolean);
+  readonly trustProxy?: boolean;
   readonly maxPayloadBytes: number;
   readonly maxFragments: number;
   readonly maxBufferedBytes: number;
@@ -938,15 +949,16 @@ export interface GatewayDescriptor {
 }
 export declare function defineGateway(
   path: string,
-  options: {
+  options: LifecycleHooksOptions & {
     name?: string;
     guards?: GuardInput[];
     allowedOrigins?: string | string[] | RegExp | boolean | ((origin: string, req: IncomingMessage) => boolean);
+    trustProxy?: boolean;
     maxPayloadBytes?: number;
     maxFragments?: number;
     maxBufferedBytes?: number;
     heartbeatIntervalMs?: number;
-    setup?: () => {
+    setup?: () => LifecycleHooksOptions & {
       onConnect?: (client: WebSocketConnection, gw: WebSocketGatewayRuntime) => any;
       onMessage?: (client: WebSocketConnection, data: string | Buffer, gw: WebSocketGatewayRuntime) => any;
       onDisconnect?: (client: WebSocketConnection, info: { code: number; reason: string }, gw: WebSocketGatewayRuntime) => any;
@@ -1049,16 +1061,73 @@ export declare const StaticAssetsModule: {
   forRoot(options: Parameters<typeof createStaticAssetsMiddleware>[0]): DynamicModule;
 };
 
-export declare function createSsrMiddleware(options: {
-  render: (ctx: ExecutionContext) => string | { html: string; head?: string; state?: any; status?: number; headers?: Record<string, string> } | Response | null | undefined | Promise<any>;
+export declare const SSR_OPTIONS: InjectionToken<SsrModuleOptions>;
+export declare const WEB_APP_OPTIONS: InjectionToken<WebAppModuleOptions>;
+
+export interface SsrRenderResult {
+  html: string;
+  head?: string;
+  state?: any;
+  status?: number;
+  headers?: Record<string, string>;
+}
+
+export type SsrRenderFn = (
+  ctx: ExecutionContext,
+) => string | SsrRenderResult | Response | null | undefined | Promise<string | SsrRenderResult | Response | null | undefined>;
+
+export interface SsrModuleOptions {
+  render: SsrRenderFn;
   template?: string;
   templatePath?: string;
+  cacheTemplate?: boolean;
+  ssrStateKey?: string;
+  afterRoutes?: boolean;
   path?: any;
   exclude?: any[];
   headers?: Record<string, string>;
-}): MiddlewareFn;
+}
+
+export interface SsrModuleAsyncOptions {
+  imports?: ModuleRefType[];
+  inject?: Array<Token | { token: Token; optional?: boolean }>;
+  useFactory: (...deps: any[]) => SsrModuleOptions | Promise<SsrModuleOptions>;
+}
+
+export declare function createSsrMiddleware(options: SsrModuleOptions): MiddlewareFn;
 export declare const SsrModule: {
-  forRoot(options: Parameters<typeof createSsrMiddleware>[0]): DynamicModule;
+  forRoot(options: SsrModuleOptions): DynamicModule;
+  forRootAsync(options: SsrModuleAsyncOptions): DynamicModule;
+};
+
+export interface WebAppModuleOptions {
+  mode?: 'spa' | 'ssr' | 'auto';
+  root?: string;
+  prefix?: string;
+  index?: string;
+  exclude?: any[];
+  immutablePattern?: RegExp;
+  maxAge?: number;
+  dotfiles?: 'deny' | 'ignore';
+  headers?: Record<string, string>;
+  render?: SsrRenderFn;
+  template?: string;
+  templatePath?: string;
+  cacheTemplate?: boolean;
+  ssrStateKey?: string;
+  ssrHeaders?: Record<string, string>;
+}
+
+export interface WebAppModuleAsyncOptions {
+  imports?: ModuleRefType[];
+  inject?: Array<Token | { token: Token; optional?: boolean }>;
+  useFactory: (...deps: any[]) => WebAppModuleOptions | Promise<WebAppModuleOptions>;
+}
+
+export declare function createWebAppMiddleware(options: WebAppModuleOptions): MiddlewareFn;
+export declare const WebAppModule: {
+  forRoot(options: WebAppModuleOptions): DynamicModule;
+  forRootAsync(options: WebAppModuleAsyncOptions): DynamicModule;
 };
 
 // Diagnostics channels
@@ -1101,6 +1170,15 @@ export declare class ResolveServerApp {
   useGlobalInterceptors(...interceptors: InterceptorInput[]): this;
   useGlobalPipes(...pipes: PipeInput[]): this;
   useGlobalFilters(...filters: ExceptionFilterInput[]): this;
+  onModuleInit(fn: () => void | Promise<void>): this;
+  onInit(fn: () => void | Promise<void>): this;
+  onApplicationBootstrap(fn: () => void | Promise<void>): this;
+  onBootstrap(fn: () => void | Promise<void>): this;
+  beforeApplicationShutdown(fn: (signal?: string) => void | Promise<void>): this;
+  onModuleDestroy(fn: () => void | Promise<void>): this;
+  onDestroy(fn: () => void | Promise<void>): this;
+  onApplicationShutdown(fn: (signal?: string) => void | Promise<void>): this;
+  onShutdown(fn: (signal?: string) => void | Promise<void>): this;
   registerGateway(gatewayDef: GatewayDescriptor): WebSocketGatewayRuntime;
   enableShutdownHooks(signals?: string[]): this;
   fetch(requestOrPath: Request | string, init?: RequestInit & { json?: any }, transportMeta?: { ip?: string }): Promise<Response>;
@@ -1140,6 +1218,13 @@ export {
   UseFilters,
   SetMetadata,
   Version,
+  OnModuleInit,
+  OnInit,
+  OnApplicationBootstrap,
+  BeforeApplicationShutdown,
+  OnModuleDestroy,
+  OnDestroy,
+  OnApplicationShutdown,
   __applyClassDecorators,
   __applyMemberDecorators,
   __applyParamDecorators,

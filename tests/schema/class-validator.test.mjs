@@ -52,6 +52,7 @@ import {
   validateSync,
   validateOrReject,
   classToSchema,
+  s,
 } from '../../packages/schema/index.js';
 import {
   OrderStatus,
@@ -740,5 +741,62 @@ describe('@nulweld/schema — class-validator / class-transformer DTOs', () => {
     preAddr2.injectedExtra = 'strip-me';
     const stripped = schema.strip().parse(validOrderPayload({ shippingAddress: preAddr2 }));
     assert.equal('injectedExtra' in stripped.shippingAddress, false);
+  });
+
+  it('guards deeply nested arrays in plainToInstance() and preserves DTO behavior across classToSchema().partial/pick/omit/extend/merge', () => {
+    // 1. Deeply nested array triggers SchemaValidationError (max_depth) instead of RangeError stack overflow
+    class NestedArrDto {
+      matrix;
+    }
+    Type(() => AddressDto)(NestedArrDto.prototype, 'matrix');
+    let deepArr = { street: 'Main', city: 'Berlin' };
+    for (let i = 0; i < 100; i++) {
+      deepArr = [deepArr];
+    }
+    assert.throws(
+      () => plainToInstance(NestedArrDto, { matrix: deepArr }),
+      (err) => err instanceof SchemaValidationError && err.issues[0]?.code === 'max_depth',
+    );
+
+    // 2. ClassObjectSchema.partial/pick/omit/extend/merge preserve @Trim, @IsUUID('4'), and instanceof
+    class ItemDto {
+      id;
+      title;
+      note;
+    }
+    IsUUID('4')(ItemDto.prototype, 'id');
+    Trim()(ItemDto.prototype, 'title');
+    IsString()(ItemDto.prototype, 'title');
+    MinLength(2)(ItemDto.prototype, 'title');
+    IsOptional()(ItemDto.prototype, 'note');
+    IsString()(ItemDto.prototype, 'note');
+
+    const base = classToSchema(ItemDto);
+    const partial = base.partial();
+    const pOk = partial.parse({ title: '  hi  ' });
+    assert.ok(pOk instanceof ItemDto);
+    assert.equal(pOk.title, 'hi');
+    // UUIDv7 rejected by @IsUUID('4') even on partial()
+    assert.equal(partial.safeParse({ id: '0194f2a8-7c1b-7000-8000-123456789abc' }).ok, false);
+
+    const picked = base.pick(['title']);
+    const pickedRes = picked.parse({ title: '  ok  ' });
+    assert.ok(pickedRes instanceof ItemDto);
+    assert.equal(pickedRes.title, 'ok');
+
+    const omitted = base.omit(['id']);
+    const omittedRes = omitted.parse({ title: '  yes  ' });
+    assert.ok(omittedRes instanceof ItemDto);
+    assert.equal(omittedRes.title, 'yes');
+
+    const extended = base.extend({ extraFlag: s.boolean() });
+    const extRes = extended.parse({
+      id: '550e8400-e29b-41d4-a716-446655440000',
+      title: '  trimmed  ',
+      extraFlag: true,
+    });
+    assert.ok(extRes instanceof ItemDto);
+    assert.equal(extRes.title, 'trimmed');
+    assert.equal(extRes.extraFlag, true);
   });
 });

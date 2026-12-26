@@ -375,9 +375,11 @@ export async function createBuiltApp() {
       silent: true,
     });
 
-    // Frontend static assets hashed identically
+    // Frontend static assets isolated under <out>/client/ & hashed identically
     assert.match(built.manifest['/app.js'], /^\/app\.[0-9a-f]{8}\.js$/);
-    assert.ok(fs.existsSync(path.join(outDir, 'index.html')));
+    assert.equal(built.clientOutDir, path.join(outDir, 'client'));
+    assert.ok(fs.existsSync(path.join(outDir, 'client', 'index.html')));
+    assert.equal(fs.existsSync(path.join(outDir, 'index.html')), false);
 
     // Server compiled into <out>/server/ with zero .ts left & lowered decorators
     assert.ok(built.serverBuild);
@@ -785,7 +787,7 @@ describe('CLI `audit` browser vs Node package boundary enforcement', () => {
     ]) {
       write(
         `packages/${dir}/package.json`,
-        JSON.stringify({ name, version: '0.1.0', dependencies: {}, devDependencies: {}, exports: { '.': './index.js' } })
+        JSON.stringify({ name, version: '0.1.0', engines: { node: '>=24.0.0' }, dependencies: {}, devDependencies: {}, exports: { '.': './index.js' } })
       );
     }
 

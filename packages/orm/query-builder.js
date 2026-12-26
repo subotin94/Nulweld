@@ -6,6 +6,14 @@ import { hydrateColumnValue, hydrateEntityRow } from './entity.js';
 import { QueryError } from './errors.js';
 import { assertSafeIdentifier, assertSafeKey, quoteTableName } from './utils.js';
 
+const RAW_SELECT_BRAND = Symbol('nulweld.orm.rawSelect');
+
+const SAFE_AGGREGATE_SELECT_RE =
+  /^(COUNT|SUM|AVG|MIN|MAX)\(\s*(\*|(?:(DISTINCT)\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?)\s*\)(?:\s+AS\s+([A-Za-z_][A-Za-z0-9_]*))?$/i;
+
+const SAFE_ALIASED_COL_RE =
+  /^([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?\s+AS\s+([A-Za-z_][A-Za-z0-9_]*)$/i;
+
 /**
  * Finds the start index of the LHS SQL expression immediately preceding `[NOT] IN (` in `str`.
  * Handles quoted identifiers (`"a"."b"`, `` `a`.`b` ``), casts (`::text`), and function calls (`LOWER("a"."b")`).
@@ -321,8 +329,10 @@ export class QueryBuilder {
   }
 
   /**
-   * Replaces selected columns. Accepts array of strings or variadic strings (`'o.id'`, `'o.status'`).
-   * @param {string | string[]} fields
+   * Replaces selected columns. Accepts safe column identifiers (`'o.id'`, `'o.status'`),
+   * simple aggregates (`'COUNT(*) AS cnt'`), or parameterized `SqlFragment`s (`sql\`...\``).
+   * For arbitrary trusted raw SQL expressions, use `selectRaw()`.
+   * @param {any | any[]} fields
    */
   select(fields) {
     const list = Array.isArray(fields) ? fields : [fields];
@@ -331,12 +341,35 @@ export class QueryBuilder {
   }
 
   /**
-   * Appends extra columns to selection (e.g. selecting a `select(false)` column like `'u.passwordHash'`).
-   * @param {string | string[]} fields
+   * Appends extra columns to selection (e.g. selecting a `select(false)` column like `'u.passwordHash'`)
+   * or parameterized `SqlFragment`s (`sql\`...\``).
+   * @param {any | any[]} fields
    */
   addSelect(fields) {
     const list = Array.isArray(fields) ? fields : [fields];
     for (const f of list) this._addedSelects.push(f);
+    return this;
+  }
+
+  /**
+   * Explicitly replaces selection with trusted raw SQL expressions (or `SqlFragment`s).
+   * @param {string | any | Array<string | any>} exprs
+   */
+  selectRaw(exprs) {
+    const list = Array.isArray(exprs) ? exprs : [exprs];
+    this._explicitSelects = list.map((e) => (isSqlFragment(e) ? e : { [RAW_SELECT_BRAND]: true, sql: String(e) }));
+    return this;
+  }
+
+  /**
+   * Explicitly appends trusted raw SQL expressions (or `SqlFragment`s) to the SELECT list.
+   * @param {string | any | Array<string | any>} exprs
+   */
+  addSelectRaw(exprs) {
+    const list = Array.isArray(exprs) ? exprs : [exprs];
+    for (const e of list) {
+      this._addedSelects.push(isSqlFragment(e) ? e : { [RAW_SELECT_BRAND]: true, sql: String(e) });
+    }
     return this;
   }
 
@@ -592,10 +625,140 @@ export class QueryBuilder {
   }
 
   /**
+   * Validate and compile a single entry for `SELECT` (column identifier, safe aggregate,
+   * parameterized `SqlFragment`, or explicit `selectRaw`/`addSelectRaw`).
+   * Rejects raw SQL injection payloads in plain `select()`/`addSelect()` strings.
+   * @param {any} expr
+   * @param {boolean} rawMode
+   * @param {Set<string>} includedRootCols
+   * @param {boolean} skipDuplicates
+   * @param {unknown[]} params
+   * @param {{ idx: number }} state
+   * @returns {string | null}
+   */
+  _compileSelectEntry(expr, rawMode, includedRootCols, skipDuplicates, params, state) {
+    const d = this._dialect;
+
+    if (isSqlFragment(expr)) {
+      const compiled = compileSql(expr, d, state.idx);
+      for (const p of compiled.params) params.push(p);
+      state.idx = compiled.nextIndex;
+      return compiled.text;
+    }
+
+    if (expr && typeof expr === 'object' && expr[RAW_SELECT_BRAND]) {
+      return String(expr.sql).trim();
+    }
+
+    const trimmed = String(expr).trim();
+    if (!trimmed) {
+      throw new QueryError('Empty expression passed to select() / addSelect().');
+    }
+    if (/[;\0]|--|\/\*|\*\//.test(trimmed)) {
+      throw new QueryError(
+        `Unsafe SQL expression in select()/addSelect(): "${trimmed}". Use sql\`...\` or selectRaw() for trusted raw expressions.`
+      );
+    }
+
+    // 1. Safe aggregate expression: COUNT(*), SUM(alias.col) AS total, COUNT(DISTINCT u.id) AS cnt
+    const aggMatch = SAFE_AGGREGATE_SELECT_RE.exec(trimmed);
+    if (aggMatch) {
+      const fnName = aggMatch[1].toUpperCase();
+      const rawArg = aggMatch[2];
+      const hasDistinct = Boolean(aggMatch[3]);
+      const id1 = aggMatch[4];
+      const id2 = aggMatch[5];
+      const outAlias = aggMatch[6];
+
+      let compiledArg;
+      if (rawArg === '*') {
+        compiledArg = '*';
+      } else if (id2) {
+        assertSafeIdentifier(id1);
+        assertSafeIdentifier(id2);
+        const meta = this._aliasMap.get(id1);
+        const colDef = meta ? meta.getColumn(id2) : null;
+        const colName = colDef ? colDef.columnName : id2;
+        compiledArg = `${hasDistinct ? 'DISTINCT ' : ''}${d.quoteIdent(id1)}.${d.quoteIdent(colName)}`;
+      } else {
+        assertSafeIdentifier(id1);
+        const colDef = this._entityMeta.getColumn(id1);
+        const colRef = colDef
+          ? `${d.quoteIdent(this._alias)}.${d.quoteIdent(colDef.columnName)}`
+          : d.quoteIdent(id1);
+        compiledArg = `${hasDistinct ? 'DISTINCT ' : ''}${colRef}`;
+      }
+      const baseExpr = `${fnName}(${compiledArg})`;
+      return outAlias ? `${baseExpr} AS ${d.quoteIdent(assertSafeIdentifier(outAlias))}` : baseExpr;
+    }
+
+    // 2. Column with explicit alias: `u.email AS userEmail` or `email AS userEmail`
+    const aliasedMatch = SAFE_ALIASED_COL_RE.exec(trimmed);
+    if (aliasedMatch) {
+      const id1 = aliasedMatch[1];
+      const id2 = aliasedMatch[2];
+      const outAlias = assertSafeIdentifier(aliasedMatch[3]);
+      if (id2) {
+        assertSafeIdentifier(id1);
+        assertSafeIdentifier(id2);
+        const meta = this._aliasMap.get(id1);
+        const colDef = meta ? meta.getColumn(id2) : null;
+        const colName = colDef ? colDef.columnName : id2;
+        return `${d.quoteIdent(id1)}.${d.quoteIdent(colName)} AS ${d.quoteIdent(outAlias)}`;
+      }
+      assertSafeIdentifier(id1);
+      const colDef = this._entityMeta.getColumn(id1);
+      const colRef = colDef
+        ? `${d.quoteIdent(this._alias)}.${d.quoteIdent(colDef.columnName)}`
+        : d.quoteIdent(id1);
+      return `${colRef} AS ${d.quoteIdent(outAlias)}`;
+    }
+
+    // 3. Qualified column `alias.prop`
+    const parts = trimmed.split('.');
+    if (parts.length === 2) {
+      const [tblAlias, rawCol] = parts;
+      assertSafeIdentifier(tblAlias);
+      assertSafeIdentifier(rawCol);
+      if (this._aliasMap.has(tblAlias)) {
+        const meta = this._aliasMap.get(tblAlias);
+        const colDef = meta.getColumn(rawCol);
+        const colName = colDef ? colDef.columnName : rawCol;
+        if (skipDuplicates && tblAlias === this._alias && colDef && includedRootCols.has(colDef.propertyName)) {
+          return null;
+        }
+        const outAlias = rawMode ? colName : `${tblAlias}__${colName}`;
+        if (!skipDuplicates && tblAlias === this._alias && colDef) {
+          includedRootCols.add(colDef.propertyName);
+        }
+        return `${d.quoteIdent(tblAlias)}.${d.quoteIdent(colName)} AS ${d.quoteIdent(outAlias)}`;
+      }
+      return `${d.quoteIdent(tblAlias)}.${d.quoteIdent(rawCol)}`;
+    }
+
+    // 4. Unqualified root entity column or plain SQL identifier
+    const safeIdent = assertSafeIdentifier(trimmed);
+    const colDef = this._entityMeta.getColumn(safeIdent);
+    if (colDef) {
+      if (skipDuplicates && includedRootCols.has(colDef.propertyName)) {
+        return null;
+      }
+      const outAlias = rawMode ? colDef.columnName : `${this._alias}__${colDef.columnName}`;
+      if (!skipDuplicates) {
+        includedRootCols.add(colDef.propertyName);
+      }
+      return `${d.quoteIdent(this._alias)}.${d.quoteIdent(colDef.columnName)} AS ${d.quoteIdent(outAlias)}`;
+    }
+    return d.quoteIdent(safeIdent);
+  }
+
+  /**
    * Builds SELECT columns list and alias prefix map for entity hydration.
    * @param {boolean} rawMode
+   * @param {unknown[]} params
+   * @param {{ idx: number }} state
    */
-  _buildSelectList(rawMode) {
+  _buildSelectList(rawMode, params, state) {
     const d = this._dialect;
     /** @type {string[]} */
     const selectParts = [];
@@ -604,31 +767,8 @@ export class QueryBuilder {
 
     if (this._explicitSelects) {
       for (const expr of this._explicitSelects) {
-        const trimmed = String(expr).trim();
-        if (/\s+AS\s+|\(/i.test(trimmed)) {
-          selectParts.push(trimmed);
-        } else {
-          const parts = trimmed.split('.');
-          if (parts.length === 2 && this._aliasMap.has(parts[0])) {
-            const meta = this._aliasMap.get(parts[0]);
-            const colDef = meta.getColumn(parts[1]);
-            const colName = colDef ? colDef.columnName : parts[1];
-            const outAlias = rawMode ? colName : `${parts[0]}__${colName}`;
-            selectParts.push(`${d.quoteIdent(parts[0])}.${d.quoteIdent(colName)} AS ${d.quoteIdent(outAlias)}`);
-            if (parts[0] === this._alias && colDef) includedRootCols.add(colDef.propertyName);
-          } else {
-            const colDef = this._entityMeta.getColumn(trimmed);
-            if (colDef) {
-              const outAlias = rawMode ? colDef.columnName : `${this._alias}__${colDef.columnName}`;
-              selectParts.push(
-                `${d.quoteIdent(this._alias)}.${d.quoteIdent(colDef.columnName)} AS ${d.quoteIdent(outAlias)}`
-              );
-              includedRootCols.add(colDef.propertyName);
-            } else {
-              selectParts.push(trimmed);
-            }
-          }
-        }
+        const part = this._compileSelectEntry(expr, rawMode, includedRootCols, false, params, state);
+        if (part) selectParts.push(part);
       }
     } else {
       // Default selectable columns of root entity
@@ -644,31 +784,8 @@ export class QueryBuilder {
 
     // Add any explicit `addSelect(...)` columns (e.g. `select(false)` passwordHash!)
     for (const expr of this._addedSelects) {
-      const trimmed = String(expr).trim();
-      if (/\s+AS\s+|\(/i.test(trimmed)) {
-        selectParts.push(trimmed);
-        continue;
-      }
-      const parts = trimmed.split('.');
-      if (parts.length === 2 && this._aliasMap.has(parts[0])) {
-        const meta = this._aliasMap.get(parts[0]);
-        const colDef = meta.getColumn(parts[1]);
-        const colName = colDef ? colDef.columnName : parts[1];
-        if (parts[0] === this._alias && colDef && includedRootCols.has(colDef.propertyName)) continue;
-        const outAlias = rawMode ? colName : `${parts[0]}__${colName}`;
-        selectParts.push(`${d.quoteIdent(parts[0])}.${d.quoteIdent(colName)} AS ${d.quoteIdent(outAlias)}`);
-      } else {
-        const colDef = this._entityMeta.getColumn(trimmed);
-        if (colDef) {
-          if (includedRootCols.has(colDef.propertyName)) continue;
-          const outAlias = rawMode ? colDef.columnName : `${this._alias}__${colDef.columnName}`;
-          selectParts.push(
-            `${d.quoteIdent(this._alias)}.${d.quoteIdent(colDef.columnName)} AS ${d.quoteIdent(outAlias)}`
-          );
-        } else {
-          selectParts.push(trimmed);
-        }
-      }
+      const part = this._compileSelectEntry(expr, rawMode, includedRootCols, true, params, state);
+      if (part) selectParts.push(part);
     }
 
     // Add columns for every `*JoinAndSelect` join
@@ -697,6 +814,9 @@ export class QueryBuilder {
     const params = [];
     const state = { idx: 1 };
     const scopeOpts = { withDeleted: this._withDeleted, unscoped: this._unscoped };
+
+    // Compile SELECT list first so any SqlFragment parameters keep exact lexical order ($1, $2, ...)
+    const selectCols = opts.countOnly ? [] : this._buildSelectList(Boolean(opts.rawMode), params, state);
 
     // FROM
     const fromClause = `FROM ${quoteTableName(d, this._entityMeta.table, this._entityMeta.schema)} AS ${d.quoteIdent(this._alias)}`;
@@ -836,7 +956,6 @@ export class QueryBuilder {
       return { sql, params };
     }
 
-    const selectCols = this._buildSelectList(Boolean(opts.rawMode));
     const selectClause = `SELECT ${selectCols.join(', ')}`;
 
     const groupClause =

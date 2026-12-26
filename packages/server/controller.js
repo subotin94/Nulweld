@@ -149,6 +149,13 @@ export function defineController(prefix, options) {
     meta: options.meta ? { ...options.meta } : {},
     setup: options.setup,
     routes: options.routes,
+    onModuleInit: options.onModuleInit,
+    onInit: options.onInit,
+    onApplicationBootstrap: options.onApplicationBootstrap,
+    beforeApplicationShutdown: options.beforeApplicationShutdown,
+    onModuleDestroy: options.onModuleDestroy,
+    onDestroy: options.onDestroy,
+    onApplicationShutdown: options.onApplicationShutdown,
   };
 
   setOwnMeta(descriptor, CONTROLLER_META, {
@@ -366,7 +373,7 @@ export class RouteRegistry {
    */
   registerFromContainer(container) {
     for (const entry of container.controllerEntries) {
-      this.registerController(entry.controllerDef, entry.instance, entry.moduleNode, container);
+      this.registerController(entry.controllerDef, entry.instance, entry.moduleNode, container, entry.setupResult);
     }
   }
 
@@ -376,10 +383,11 @@ export class RouteRegistry {
    * @param {any} instance
    * @param {any} moduleNode
    * @param {import('./module.js').ModuleContainer} container
+   * @param {any} [precomputedSetup]
    */
-  registerController(controllerDef, instance, moduleNode, container) {
+  registerController(controllerDef, instance, moduleNode, container, precomputedSetup = undefined) {
     if (controllerDef && controllerDef[CONTROLLER_DESCRIPTOR_BRAND]) {
-      this._registerFunctionalController(controllerDef, moduleNode, container);
+      this._registerFunctionalController(controllerDef, moduleNode, container, precomputedSetup);
       return;
     }
     if (typeof controllerDef === 'function') {
@@ -394,12 +402,15 @@ export class RouteRegistry {
    * @param {any} ctrl
    * @param {any} moduleNode
    * @param {import('./module.js').ModuleContainer} container
+   * @param {any} [precomputedSetup]
    */
-  _registerFunctionalController(ctrl, moduleNode, container) {
+  _registerFunctionalController(ctrl, moduleNode, container, precomputedSetup = undefined) {
     const ctrlStack = [{ token: ctrl, name: ctrl.name || 'Controller', scope: Scope.SINGLETON }];
-    const routeMap = typeof ctrl.setup === 'function'
-      ? runInInjectionContext((t, o) => container.resolveSync(t, moduleNode, o, ctrlStack), () => ctrl.setup())
-      : ctrl.routes;
+    const routeMap = precomputedSetup !== undefined
+      ? precomputedSetup
+      : typeof ctrl.setup === 'function'
+        ? runInInjectionContext((t, o) => container.resolveSync(t, moduleNode, o, ctrlStack), () => ctrl.setup())
+        : ctrl.routes;
 
     if (!routeMap || typeof routeMap !== 'object') return;
 

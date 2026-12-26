@@ -19,6 +19,7 @@ export {
   FILTERS_META,
   ROUTE_META,
   GATEWAY_META,
+  LIFECYCLE_META,
   ROUTE_META_KEYS,
 } from './metadata.js';
 
@@ -193,10 +194,14 @@ export {
   getOrmRepositoryToken,
 } from './orm.js';
 export {
+  SSR_OPTIONS,
+  WEB_APP_OPTIONS,
   StaticAssetsModule,
   SsrModule,
+  WebAppModule,
   createStaticAssetsMiddleware,
   createSsrMiddleware,
+  createWebAppMiddleware,
   hasUnsafePath,
   resolveStaticSafePath,
 } from './static-ssr.js';
@@ -229,6 +234,13 @@ export {
   UseFilters,
   SetMetadata,
   Version,
+  OnModuleInit,
+  OnInit,
+  OnApplicationBootstrap,
+  BeforeApplicationShutdown,
+  OnModuleDestroy,
+  OnDestroy,
+  OnApplicationShutdown,
   __applyClassDecorators,
   __applyMemberDecorators,
   __applyParamDecorators,

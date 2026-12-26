@@ -8,7 +8,7 @@ Import via `@nulweld/web` (import map) or relative path `../core/index.js`.
 - `signals.js` — glitch-free 3-state push-pull reactive signals (`signal`, `computed`, `effect`, `batch`, `untrack`)
 - `dom-utils.js` — symbols (`Fragment`, `VNODE_BRAND`, `APP_BRAND`, `PORTAL_TYPE`, `ERROR_BOUNDARY_TYPE`), XSS/URL/CSS sanitization, DOM attribute/style/event patching, stylesheet ref-counting
 - `vnode.js` — `h`, `isVNode`, `flattenChildren`, `normalizeRenderResult`, `createContext`, `AppContext`
-- `hooks.js` — render state holder & component hooks (`useState`, `useEffect`, `useMemo`, `useCallback`, `useRef`, `useContext`, `useSignal`, `useComputed`, `useId`, `onMount`, `onCleanup`)
+- `hooks.js` — render state holder, SSR state helpers (`getSsrState`, `useSsrState`, `isServer`, `isBrowser`), & component hooks (`useState`, `useEffect`, `useMemo`, `useCallback`, `useRef`, `useContext`, `useSignal`, `useComputed`, `useId`, `onInit`, `onChanges`, `afterViewInit`, `afterViewChecked`, `onDestroy`, `onMount`, `onCleanup`)
 - `primitives.js` — declarative primitives (`Show`, `For`, `Portal`, `ErrorBoundary`)
 - `reconciler.js` — DOM mount/unmount, keyed LIS `patchChildren`, reactive `rerenderComponent`, `render`
 - `hydrate.js` — defensive SSR hydration (`hydrate`, `hydrateNode`)
@@ -44,14 +44,21 @@ Import via `@nulweld/web` (import map) or relative path `../core/index.js`.
 | `useSignal` | `useSignal<T>(initial) => Signal<T>` | Component-scoped `signal` preserved across re-renders. |
 | `useComputed` | `useComputed<T>(fn) => ReadonlySignal<T>` | Component-scoped `computed` preserved across re-renders (invalidates automatically on prop/state updates). |
 | `useId` | `useId() => string` | Generates hydration-deterministic `":r<n>:"` IDs (reset per `renderToString()` / `hydrate()` root pass; monotonic post-mount client IDs). |
-| `onMount` | `onMount(fn: () => void \| (() => void))` | Post-commit mount hook with optional unmount cleanup (`useEffect(fn, [])`); no-op during SSR. |
-| `onCleanup` | `onCleanup(fn: () => void)` | Registers unmount cleanup using live latest closure; runs once on unmount; no-op during SSR. |
+| `onInit` | `onInit(fn: () => void \| (() => void))` | Runs synchronously once on initial render (both client & SSR, outside reactive tracking); optional cleanup runs on unmount (client only). |
+| `onChanges` | `onChanges(fn)` or `onChanges(inputs, fn)` | Angular-inspired input/prop change hook firing synchronously with `SimpleChanges` (`{ previousValue, currentValue, firstChange }`) on first render and whenever own keys change (`!Object.is`). |
+| `afterViewInit` | `afterViewInit(fn: () => void \| (() => void))` | Post-commit mount/hydration hook (refs & DOM live) with optional unmount cleanup; no-op during SSR. |
+| `afterViewChecked` | `afterViewChecked(fn: () => void)` | Post-commit hook running after initial mount/hydration and every subsequent DOM update; no-op during SSR. |
+| `onDestroy` | `onDestroy(fn: () => void)` | Registers unmount cleanup using live latest closure; runs once on unmount; no-op during SSR. |
+| `onMount` | `onMount(fn: () => void \| (() => void))` | Alias for `afterViewInit(fn)` (`useEffect(fn, [])`); no-op during SSR. |
+| `onCleanup` | `onCleanup(fn: () => void)` | Alias for `onDestroy(fn)`; no-op during SSR. |
+| `getSsrState` / `useSsrState` | `getSsrState<T>(fallback?, { key?, consume? }?)`, `useSsrState<T>(key, initial)` | Reads/hydrates `window.__NULWELD_SSR_STATE__` on client or `renderToString(..., { ssrState })` on server safely (prototype-pollution safe). |
+| `isServer` / `isBrowser` | `() => boolean` | Runtime environment helpers (`isServer()` is `true` in Node/SSR). |
 | `Show` | `<Show when={condOrSig} fallback={...}>{children \| (val => ...)}</Show>` | Declarative conditional rendering with reactive signal unwrapping and render-prop narrowing. |
 | `For` | `<For each={arrOrSig} keyFn={...} fallback={...}>{(item, idx) => ...}</For>` | Declarative keyed list rendering with auto-keying via `keyFn` and empty-state `fallback`. |
 | `Portal` | `<Portal target={el \| selector \| null}>{children}</Portal>` | Renders children directly into `target` (default `document.body`) preserving Context & Signals; emits `''` during SSR and mounts post-hydration. |
 | `ErrorBoundary` | `<ErrorBoundary fallback={...} onError={...} resetKeys={...}>{children}</ErrorBoundary>` | Reconciler-integrated error boundary catching child mount, update, signal re-render, and SSR throws with automatic rollback, `reset()`, and `resetKeys` auto-reset. |
 | `render` | `render(vnode, container)` | Mounts, patches, or unmounts (`vnode = null`) into a DOM container with full cleanup. |
-| `renderToString` | `renderToString(vnode \| app) => string` | Pure string SSR working in Node without a DOM. Escapes all text/attributes and blocks unsafe URLs. |
+| `renderToString` | `renderToString(vnode \| app, { ssrState? }?) => string` | Pure string SSR working in Node without a DOM. Escapes all text/attributes, blocks unsafe URLs, and exposes optional `ssrState` to `getSsrState()`/`useSsrState()`. |
 | `hydrate` | `hydrate(vnode, container)` | Attaches listeners, refs, hooks, and signal tracking to SSR DOM in place; falls back cleanly to `render()` on mismatch. |
 
 ### Auto-Tracking Signals in Components
@@ -118,7 +125,7 @@ Nulweld supports first-class TypeScript Class Components and `@Injectable()` sto
 
 | Export | Signature | Behavior |
 |---|---|---|
-| `Component` | `class X extends Component<Props>` AND `@Component(options?)` | Dual-mode base class (`this.props`, `this.children`, `this.el`, `render()`, `onMount()`, `onUpdate(prevProps)`, `onUnmount()`, `forceUpdate()`) and class decorator (`@Component({ styles?: string[] })`). |
+| `Component` | `class X extends Component<Props>` AND `@Component(options?)` | Dual-mode base class (`this.props`, `this.children`, `this.el`, `render()`, `onChanges(changes, prevProps?)`, `onInit()`, `afterViewInit()`, `afterViewChecked()`, `onMount()`, `onUpdate(prevProps)`, `onDestroy()`, `onUnmount()`, `forceUpdate()`) and class decorator (`@Component({ styles?: string[] })`). Interfaces: `OnInit`, `OnChanges`, `AfterViewInit`, `AfterViewChecked`, `OnDestroy`, `SimpleChange`, `SimpleChanges`. |
 | `Signal` | `@Signal() count = 0;` | Field decorator upgrading each instance property into an isolated fine-grained Resolve signal accessed directly without `.value`. |
 | `Computed` | `@Computed() get doubled() { ... }` | Getter decorator turning a getter into a per-instance lazy memoized `computed()`. |
 | `Effect` | `@Effect() sync() { ... }` | Method decorator auto-running as a reactive `effect()` on mount and auto-disposing (running returned cleanup) on unmount. |
@@ -166,7 +173,7 @@ Exported at `@nulweld/web/jsx-runtime` (`jsx`, `jsxs`, `jsxDEV`, `Fragment`, plu
 | Export | Signature | Behavior |
 |---|---|---|
 | `createToken` | `createToken<T>(description?) => InjectionToken<T>` | Creates a unique Symbol token for DI. |
-| `createApp` | `createApp(RootComponent) => app` | Accepts functional OR Class RootComponent. Returns `{ use(plugin, options?), provide(tokenOrClass, value?), inject(tokenOrClass, defaultValue?), mount(target, { hydrate? }?), unmount(), renderToString(), plugins, context }`. |
+| `createApp` | `createApp(RootComponent) => app` | Accepts functional OR Class RootComponent. Returns `{ use(plugin, options?), provide(tokenOrClass, value?), inject(tokenOrClass, defaultValue?), onInit(fn), afterViewInit(fn), onMount(fn), onDestroy(fn), onUnmount(fn), mount(target, { hydrate? }?), unmount(), renderToString({ ssrState? }?), plugins, context }`. |
 | `useInject` | `useInject<T>(tokenOrClass, defaultValue?) => T` | Reads a provided service or lazily instantiates an `@Injectable()` singleton inside any component (client & SSR). |
 
 ### Plugin Contract

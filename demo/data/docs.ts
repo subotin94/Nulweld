@@ -236,9 +236,19 @@ export class CapacityCard extends Component<{ max?: number }> {
             notes: 'Returns hydration-deterministic ":r<n>:" IDs for accessible label/control wiring.',
           },
           {
+            api: 'onInit / onChanges / afterViewInit / afterViewChecked / onDestroy',
+            signature: 'Angular-inspired component & app lifecycle hooks',
+            notes: 'Works in both functional and Class Components (plus app.onInit/afterViewInit/onDestroy); onInit & onChanges run in SSR and client while view/destroy hooks run post-commit on client.',
+          },
+          {
             api: 'useCallback / onMount / onCleanup',
-            signature: 'Lifecycle & memoization hooks',
-            notes: 'Stable callback memoization plus ergonomic mount/unmount cleanup hooks (SSR no-ops).',
+            signature: 'Memoization & mount/unmount aliases',
+            notes: 'Stable callback memoization plus ergonomic aliases for afterViewInit/onDestroy (SSR no-ops).',
+          },
+          {
+            api: 'getSsrState / useSsrState / isServer / isBrowser',
+            signature: 'SSR state transfer & runtime guards',
+            notes: 'Hydrates signals cleanly from window.__NULWELD_SSR_STATE__ on the client or renderToString(..., { ssrState }) on the server.',
           },
         ],
         code: {
@@ -276,10 +286,42 @@ function SafeWidget({ items }: { items: readonly { id: string; label: string }[]
       },
       {
         id: 'ssr-hydration',
-        heading: 'SSR & Deterministic Hydration',
+        heading: 'SSR, Hydration & Single-Port Backend Hosting',
         paragraphs: [
-          'Call app.renderToString() on Node 24 to emit XSS-escaped HTML with deterministic useId() sequences, then attach interactivity on the client via hydrate(vnode, container). Text nodes strictly use textContent, and dangerous javascript:/vbscript:/data:text/html URLs are automatically stripped.',
+          'Call app.renderToString({ ssrState }) on Node 24 to emit XSS-escaped HTML with deterministic useId() sequences and hydrated useSsrState() signals, then attach interactivity on the client via app.mount("#app", { hydrate: true }).',
+          'Mount WebAppModule.forRoot({ mode: "spa", root }) or WebAppModule.forRootAsync({ inject: [...], useFactory: (...) => ({ mode: "ssr", root, render }) }) in @nulweld/server to serve hashed assets and SPA/SSR pages on a single port alongside your API routes.',
         ],
+        code: {
+          title: 'lifecycle-and-ssr.tsx',
+          language: 'tsx',
+          source: `import {
+  onInit,
+  onChanges,
+  afterViewInit,
+  onDestroy,
+  useSsrState,
+  createApp,
+  getSsrState,
+} from '@nulweld/web';
+
+export function OrdersView({ tenant }: { tenant: string }) {
+  const orders = useSsrState<string[]>('orders', []);
+
+  onChanges((changes) => {
+    if (changes.tenant) console.debug('Tenant changed:', changes.tenant.currentValue);
+  });
+  onInit(() => { /* runs once on both SSR and client */ });
+  afterViewInit(() => { /* DOM and refs are mounted/hydrated */ });
+  onDestroy(() => { /* cleanup timers or subscriptions */ });
+
+  return <section data-tenant={tenant}>{orders.value.length} orders</section>;
+}
+
+if (typeof document !== 'undefined') {
+  createApp(() => <OrdersView tenant="acme" />)
+    .mount('#app', { hydrate: Boolean(getSsrState(undefined)) });
+}`,
+        },
       },
     ],
   },
@@ -478,6 +520,46 @@ export class ReleasesController {
         },
       },
       {
+        id: 'lifecycle-ssr-hosting',
+        heading: '5-Phase Backend Lifecycle & WebAppModule (SPA / SSR)',
+        paragraphs: [
+          'Providers, controllers, modules, and gateways participate in a deterministic 5-phase lifecycle: onModuleInit() (or onInit()) → onApplicationBootstrap() → traffic → beforeApplicationShutdown(signal) → onModuleDestroy() (or onDestroy()) → onApplicationShutdown(signal), supported via interfaces, @OnModuleInit/@OnApplicationBootstrap/@OnApplicationShutdown decorators, defineModule/defineController/defineService options, and fluent app.* hooks.',
+          'Use WebAppModule (forRoot / forRootAsync) to serve hashed frontend assets together with either SPA index fallback or DI-powered .tsx SSR on the same Node port — with zero index.html or API route shadowing.',
+        ],
+        code: {
+          title: 'server/app.module.ts',
+          language: 'ts',
+          source: `import { createApp } from '@nulweld/web';
+import {
+  Module,
+  WebAppModule,
+  OnModuleInit,
+  OnApplicationShutdown,
+} from '@nulweld/server';
+import { OrdersView } from '../web/orders.tsx';
+
+@Module({
+  imports: [
+    WebAppModule.forRootAsync({
+      inject: [OrdersService],
+      useFactory: (orders: OrdersService) => ({
+        mode: 'ssr',
+        root: './dist',
+        render: async (ctx) => {
+          const state = { orders: await orders.list(), path: ctx.pathname };
+          return { html: createApp(OrdersView).renderToString({ ssrState: state }), state };
+        },
+      }),
+    }),
+  ],
+})
+export class AppModule implements OnModuleInit, OnApplicationShutdown {
+  onModuleInit() { /* runs before routes start */ }
+  onApplicationShutdown(signal?: string) { /* final teardown after draining */ }
+}`,
+        },
+      },
+      {
         id: 'realtime-security',
         heading: 'WebSockets, SSE, Health & Security Middleware',
         paragraphs: [
@@ -649,14 +731,14 @@ export const AdminConfig = AdminModule.forRoot({
         ],
         apiTable: [
           {
-            api: 'nulweld init <dir>',
-            signature: '[--template frontend|fullstack] [--name <pkg>] [--force]',
-            notes: 'Scaffolds a ready-to-run, audit-clean zero-dependency Nulweld project.',
+            api: 'nulweld init [dir]',
+            signature: '[--template frontend|fullstack] [--render ssr|spa|api-only] [--name <pkg>] [--yes] [--force]',
+            notes: 'Interactive TTY wizard (or scripted flags) scaffolding audit-clean frontend or full-stack SSR/SPA/API projects.',
           },
           {
             api: 'nulweld dev [dir]',
-            signature: '[--port 3000] [--api <entry>] [--api-port 4000] [--proxy <url>]',
-            notes: 'On-the-fly TSX, Decorator & SCSS compiler + live reload + full-stack HTTP/WS proxy.',
+            signature: '[--port 3000] [--api <entry>] [--api-port 4000] [--ssr] [--proxy <url>]',
+            notes: 'On-the-fly TSX, Decorator & SCSS compiler + live reload + full-stack HTTP/WS/SSR proxy.',
           },
           {
             api: 'nulweld server <entry>',

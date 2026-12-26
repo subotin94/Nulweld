@@ -1,5 +1,9 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { AdminModule, defineAdminResource, type AdminAuditEntry } from '../../packages/admin/index.js';
+import { createApp } from '../../packages/core/index.js';
 import { DevToolsModule } from '../../packages/devtools/index.js';
 import { DataSource } from '../../packages/orm/index.js';
 import { s } from '../../packages/schema/index.js';
@@ -15,15 +19,20 @@ import {
   Module,
   OrmModule,
   PasswordService,
+  WebAppModule,
   cors,
   createServer,
   rateLimit,
   securityHeaders,
   type LoggerOptions,
+  type OnApplicationBootstrap,
+  type OnApplicationShutdown,
   type OnModuleDestroy,
   type OnModuleInit,
   type ResolveServerApp,
 } from '../../packages/server/index.js';
+import { nulweldUI } from '../../packages/ui/index.js';
+import { FullstackApp } from '../web/app.tsx';
 import {
   AdminAuthGuard,
   DemoAuthModule,
@@ -86,6 +95,8 @@ export interface CreateFullstackAppOptions {
   logger?: LoggerOptions;
   accessLog?: boolean;
   shutdownHooks?: boolean;
+  renderMode?: 'spa' | 'ssr' | 'api-only';
+  webRoot?: string;
 }
 
 /**
@@ -132,12 +143,35 @@ export function createAppModule(
   const rateLimitStore = runtimeHooks.rateLimitStore ?? null;
   const adminPasswordService = new PasswordService();
 
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const isProd = process.env.NODE_ENV === 'production';
+  const envMode = String(process.env.NULWELD_RENDER_MODE || '').trim().toLowerCase();
+  const builtWebDir = fs.existsSync(path.resolve(__dirname, '../client/index.html'))
+    ? path.resolve(__dirname, '../client')
+    : null;
+  const devWebDir = path.resolve(__dirname, '../web');
+  const resolvedRenderMode: 'spa' | 'ssr' | 'api-only' =
+    opts.renderMode ??
+    (envMode === 'ssr' || envMode === 'spa' || envMode === 'api-only'
+      ? envMode
+      : builtWebDir
+        ? 'spa'
+        : 'api-only');
+  const resolvedWebRoot =
+    opts.webRoot ??
+    process.env.NULWELD_WEB_DIR ??
+    (resolvedRenderMode === 'ssr' ? (builtWebDir ?? devWebDir) : builtWebDir);
+
   @Injectable()
-  class RuntimeLifecycleHook implements OnModuleInit, OnModuleDestroy {
+  class RuntimeLifecycleHook implements OnModuleInit, OnApplicationBootstrap, OnModuleDestroy, OnApplicationShutdown {
     constructor(private readonly ds: DataSource) {}
 
     onModuleInit(): void {
       dataSourceRef.current = this.ds;
+    }
+
+    onApplicationBootstrap(): void {
+      // Application module graph, routes, WebSocket gateways, and WebAppModule are ready
     }
 
     onModuleDestroy(): void {
@@ -145,6 +179,10 @@ export function createAppModule(
       if (rateLimitStore) {
         rateLimitStore.close();
       }
+    }
+
+    onApplicationShutdown(_signal?: string): void {
+      // Final teardown completed after in-flight traffic drained and module resources closed
     }
   }
 
@@ -318,6 +356,42 @@ export function createAppModule(
           }),
         ],
       }),
+      ...(resolvedRenderMode === 'ssr' && resolvedWebRoot
+        ? [
+            WebAppModule.forRootAsync({
+              inject: [DataSource],
+              useFactory: (_ds: DataSource) => ({
+                mode: 'ssr',
+                root: resolvedWebRoot,
+                templatePath: path.join(resolvedWebRoot, 'index.html'),
+                render: async (ctx) => {
+                  const state = {
+                    demoMode: !isProd,
+                    initialPath: ctx.pathname,
+                  };
+                  const html = createApp(FullstackApp)
+                    .use(
+                      nulweldUI({
+                        theme: 'default',
+                        stylesHref: '/packages/styles/nulweld-styles.css',
+                      }),
+                    )
+                    .renderToString({ ssrState: state });
+                  return { html, state };
+                },
+              }),
+            }),
+          ]
+        : resolvedRenderMode === 'spa' && resolvedWebRoot
+          ? [
+              WebAppModule.forRoot({
+                mode: 'spa',
+                root: resolvedWebRoot,
+                prefix: '/',
+                index: 'index.html',
+              }),
+            ]
+          : []),
     ],
     providers: [DatabaseHealthRegistrar, RuntimeLifecycleHook],
   })
@@ -413,5 +487,16 @@ export async function createFullstackApp(
   };
 }
 
-export const AppModule = createAppModule();
+function tryCreateDefaultAppModule() {
+  if (process.env.NODE_ENV === 'production') {
+    try {
+      resolveJwtSecret(process.env.JWT_SECRET);
+    } catch {
+      return null;
+    }
+  }
+  return createAppModule();
+}
+
+export const AppModule = tryCreateDefaultAppModule();
 export default AppModule;

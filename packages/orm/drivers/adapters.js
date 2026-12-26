@@ -41,6 +41,7 @@ export function adaptPgPool(pool, options = {}) {
   function wrapClient(client) {
     const conn = {
       _released: false,
+      _inTransaction: false,
       _rawClient: client,
       _assertActive() {
         if (this._released) {
@@ -68,14 +69,20 @@ export function adaptPgPool(pool, options = {}) {
         this._assertActive();
         const level = normalizeIsolationLevel(beginOpts?.isolationLevel);
         await client.query(level ? `BEGIN ISOLATION LEVEL ${level}` : 'BEGIN');
+        this._inTransaction = true;
       },
       async commit() {
         this._assertActive();
         await client.query('COMMIT');
+        this._inTransaction = false;
       },
       async rollback() {
         this._assertActive();
-        await client.query('ROLLBACK');
+        try {
+          await client.query('ROLLBACK');
+        } finally {
+          this._inTransaction = false;
+        }
       },
       async savepoint(name) {
         this._assertActive();
@@ -130,9 +137,18 @@ export function adaptPgPool(pool, options = {}) {
     releaseConnection(conn) {
       if (!conn || conn._released) return;
       conn._released = true;
-      if (conn._rawClient && typeof conn._rawClient.release === 'function') {
-        conn._rawClient.release();
+      const raw = conn._rawClient;
+      if (!raw || typeof raw.release !== 'function') return;
+      if (conn._inTransaction) {
+        conn._inTransaction = false;
+        return Promise.resolve()
+          .then(() => raw.query('ROLLBACK'))
+          .then(
+            () => raw.release(),
+            () => raw.release(true)
+          );
       }
+      raw.release();
     },
     async ping() {
       try {
@@ -185,6 +201,7 @@ export function adaptMysql2Pool(pool, options = {}) {
   function wrapConn(conn) {
     const wrapped = {
       _released: false,
+      _inTransaction: false,
       _rawConn: conn,
       _assertActive() {
         if (this._released) {
@@ -212,6 +229,7 @@ export function adaptMysql2Pool(pool, options = {}) {
         } else {
           await conn.query('START TRANSACTION');
         }
+        this._inTransaction = true;
       },
       async commit() {
         this._assertActive();
@@ -220,13 +238,18 @@ export function adaptMysql2Pool(pool, options = {}) {
         } else {
           await conn.query('COMMIT');
         }
+        this._inTransaction = false;
       },
       async rollback() {
         this._assertActive();
-        if (typeof conn.rollback === 'function') {
-          await conn.rollback();
-        } else {
-          await conn.query('ROLLBACK');
+        try {
+          if (typeof conn.rollback === 'function') {
+            await conn.rollback();
+          } else {
+            await conn.query('ROLLBACK');
+          }
+        } finally {
+          this._inTransaction = false;
         }
       },
       async savepoint(name) {
@@ -275,9 +298,24 @@ export function adaptMysql2Pool(pool, options = {}) {
     releaseConnection(conn) {
       if (!conn || conn._released) return;
       conn._released = true;
-      if (conn._rawConn && typeof conn._rawConn.release === 'function') {
-        conn._rawConn.release();
+      const raw = conn._rawConn;
+      if (!raw || typeof raw.release !== 'function') return;
+      if (conn._inTransaction) {
+        conn._inTransaction = false;
+        const doRollback = typeof raw.rollback === 'function'
+          ? () => raw.rollback()
+          : () => raw.query('ROLLBACK');
+        return Promise.resolve()
+          .then(doRollback)
+          .then(
+            () => raw.release(),
+            () => {
+              if (typeof raw.destroy === 'function') raw.destroy();
+              else raw.release();
+            }
+          );
       }
+      raw.release();
     },
     async ping() {
       try {

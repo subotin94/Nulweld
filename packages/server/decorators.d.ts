@@ -19,6 +19,7 @@ export declare const INTERCEPTORS_META: unique symbol;
 export declare const PIPES_META: unique symbol;
 export declare const FILTERS_META: unique symbol;
 export declare const ROUTE_META: unique symbol;
+export declare const LIFECYCLE_META: unique symbol;
 
 export declare const ENTITY_META: unique symbol;
 export declare const COLUMNS_META: unique symbol;
@@ -361,3 +362,49 @@ export declare function Index(
   options?: IndexDecoratorOptions,
 ): PropertyDecorator;
 export declare function Index(target: any, propertyKey: string | symbol): void;
+
+// ---------------------------------------------------------------------------
+// Server Lifecycle Interfaces & Method Decorators
+// ---------------------------------------------------------------------------
+
+export interface OnModuleInit {
+  onModuleInit(): void | Promise<void>;
+}
+export declare function OnModuleInit(): MethodDecorator;
+export declare function OnModuleInit(target: any, propertyKey: string | symbol, descriptor?: PropertyDescriptor): void;
+
+export interface OnInit {
+  onInit(): void | Promise<void>;
+}
+export declare function OnInit(): MethodDecorator;
+export declare function OnInit(target: any, propertyKey: string | symbol, descriptor?: PropertyDescriptor): void;
+
+export interface OnApplicationBootstrap {
+  onApplicationBootstrap(): void | Promise<void>;
+}
+export declare function OnApplicationBootstrap(): MethodDecorator;
+export declare function OnApplicationBootstrap(target: any, propertyKey: string | symbol, descriptor?: PropertyDescriptor): void;
+
+export interface BeforeApplicationShutdown {
+  beforeApplicationShutdown(signal?: string): void | Promise<void>;
+}
+export declare function BeforeApplicationShutdown(): MethodDecorator;
+export declare function BeforeApplicationShutdown(target: any, propertyKey: string | symbol, descriptor?: PropertyDescriptor): void;
+
+export interface OnModuleDestroy {
+  onModuleDestroy(): void | Promise<void>;
+}
+export declare function OnModuleDestroy(): MethodDecorator;
+export declare function OnModuleDestroy(target: any, propertyKey: string | symbol, descriptor?: PropertyDescriptor): void;
+
+export interface OnDestroy {
+  onDestroy(): void | Promise<void>;
+}
+export declare function OnDestroy(): MethodDecorator;
+export declare function OnDestroy(target: any, propertyKey: string | symbol, descriptor?: PropertyDescriptor): void;
+
+export interface OnApplicationShutdown {
+  onApplicationShutdown(signal?: string): void | Promise<void>;
+}
+export declare function OnApplicationShutdown(): MethodDecorator;
+export declare function OnApplicationShutdown(target: any, propertyKey: string | symbol, descriptor?: PropertyDescriptor): void;

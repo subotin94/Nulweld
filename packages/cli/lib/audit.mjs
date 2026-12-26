@@ -17,7 +17,7 @@ import {
   OFFICIAL_NULWELD_BACKEND_PACKAGES,
 } from './constants.mjs';
 import { findWorkspaceRoot, isPathInside, toPosix } from './utils.mjs';
-import { extractImportSpecifiers, extractRequireSpecifiers } from './lexer.mjs';
+import { extractImportSpecifiers, extractRequireSpecifiers, tokenizeJS } from './lexer.mjs';
 import { parseHtmlTagAttrs } from './html.mjs';
 import { transformJsx } from '../tsx-compiler.mjs';
 
@@ -130,6 +130,14 @@ function isAllowedImportSpecifier(spec, importsMap, isNodeModuleFile, workspaceP
   return false;
 }
 
+function isMinimumNode24Range(range) {
+  if (typeof range !== 'string') return false;
+  const trimmed = range.trim();
+  const match = /^(?:>=|\^)\s*(\d+)(?:\.\d+(?:\.\d+)?)?$/.exec(trimmed);
+  if (!match) return false;
+  return Number(match[1]) >= 24;
+}
+
 function validateZeroDepPackageJson(fullPath, relPath, violations) {
   let pkg;
   try {
@@ -150,6 +158,20 @@ function validateZeroDepPackageJson(fullPath, relPath, violations) {
       message: `package.json must be a JSON object: ${relPath}`,
     });
     return;
+  }
+
+  const isOfficialManifest =
+    (typeof pkg.name === 'string' && (pkg.name === 'nulweld' || pkg.name.startsWith('@nulweld/'))) ||
+    (pkg.engines && typeof pkg.engines === 'object' && Object.prototype.hasOwnProperty.call(pkg.engines, 'node'));
+  if (isOfficialManifest) {
+    const nodeRange = pkg.engines && typeof pkg.engines === 'object' ? pkg.engines.node : undefined;
+    if (!isMinimumNode24Range(nodeRange)) {
+      violations.push({
+        type: 'invalid_engines_node',
+        file: relPath,
+        message: `Manifest ${relPath} must declare engines.node >= 24.0.0 (got ${JSON.stringify(nodeRange)})`,
+      });
+    }
   }
 
   for (const field of FORBIDDEN_DEP_FIELDS) {
@@ -200,6 +222,175 @@ function validateZeroDepPackageJson(fullPath, relPath, violations) {
 
 function isExternalCdnUrl(url) {
   return typeof url === 'string' && /^(?:https?:|\/\/)/i.test(url.trim());
+}
+
+const TOKEN_ENFORCED_STYLE_PREFIXES = [
+  'demo/',
+  'demo-fullstack/',
+  'packages/devtools/client/',
+  'packages/admin/client/',
+];
+
+function stripCssVarCalls(css) {
+  let out = '';
+  let i = 0;
+  const len = css.length;
+  while (i < len) {
+    if (
+      (css[i] === 'v' || css[i] === 'V') &&
+      css.slice(i, i + 4).toLowerCase() === 'var(' &&
+      (i === 0 || !/[a-zA-Z0-9_-]/.test(css[i - 1]))
+    ) {
+      let depth = 1;
+      i += 4;
+      while (i < len && depth > 0) {
+        if (css[i] === '(') depth++;
+        else if (css[i] === ')') depth--;
+        i++;
+      }
+      out += ' ';
+      continue;
+    }
+    out += css[i++];
+  }
+  return out;
+}
+
+function auditStylesheetFile(source, relPath, violations) {
+  const posix = toPosix(relPath);
+  // Strip block comments and SCSS line comments without breaking `https://` or `url(//...)`
+  const cleaned = source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[\s;{}])\/\/[^\r\n]*/gm, '$1');
+
+  const importRe = /@import\s+(?:url\(\s*)?(['"])([^'"]+)\1/gi;
+  let m;
+  while ((m = importRe.exec(cleaned)) !== null) {
+    if (isExternalCdnUrl(m[2])) {
+      violations.push({
+        type: 'external_cdn_asset',
+        file: relPath,
+        specifier: m[2],
+        message: `External CDN @import "${m[2]}" is forbidden in ${relPath}`,
+      });
+    }
+  }
+
+  const urlRe = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
+  while ((m = urlRe.exec(cleaned)) !== null) {
+    if (isExternalCdnUrl(m[2])) {
+      violations.push({
+        type: 'external_cdn_asset',
+        file: relPath,
+        specifier: m[2],
+        message: `External CDN url("${m[2]}") is forbidden in ${relPath}`,
+      });
+    }
+  }
+
+  const enforceTokens = TOKEN_ENFORCED_STYLE_PREFIXES.some((p) => posix.startsWith(p));
+  if (enforceTokens) {
+    const withoutVars = stripCssVarCalls(cleaned);
+    const rawColorRe = /#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(|\bhsla?\s*\(/i;
+    const hit = rawColorRe.exec(withoutVars);
+    if (hit) {
+      violations.push({
+        type: 'hardcoded_color',
+        file: relPath,
+        message: `Hardcoded color literal "${hit[0]}" in ${relPath}; use design tokens from @nulweld/styles`,
+      });
+    }
+  }
+}
+
+function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
+  const tokens = tokenizeJS(source);
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const next = tokens[i + 1];
+
+    // Direct eval(...)
+    if (tok.type === 'ident' && tok.value === 'eval' && !tok.isPropAccess && next?.type === 'punct' && next.value === '(') {
+      violations.push({
+        type: 'forbidden_security_sink',
+        file: relPath,
+        line: tok.line,
+        message: `Forbidden eval() call at ${relPath}:${tok.line}`,
+      });
+      continue;
+    }
+
+    // new Function(...) / new globalThis.Function(...)
+    if (tok.type === 'ident' && tok.value === 'new' && !tok.isPropAccess) {
+      if (next?.type === 'ident' && next.value === 'Function' && tokens[i + 2]?.type === 'punct' && tokens[i + 2].value === '(') {
+        violations.push({
+          type: 'forbidden_security_sink',
+          file: relPath,
+          line: tok.line,
+          message: `Forbidden new Function() call at ${relPath}:${tok.line}`,
+        });
+        continue;
+      }
+      if (
+        next?.type === 'ident' &&
+        (next.value === 'globalThis' || next.value === 'window' || next.value === 'self') &&
+        tokens[i + 2]?.type === 'punct' &&
+        tokens[i + 2].value === '.' &&
+        tokens[i + 3]?.type === 'ident' &&
+        tokens[i + 3].value === 'Function' &&
+        tokens[i + 4]?.type === 'punct' &&
+        tokens[i + 4].value === '('
+      ) {
+        violations.push({
+          type: 'forbidden_security_sink',
+          file: relPath,
+          line: tok.line,
+          message: `Forbidden new ${next.value}.Function() call at ${relPath}:${tok.line}`,
+        });
+        continue;
+      }
+    }
+
+    // .innerHTML access
+    if (tok.type === 'ident' && tok.value === 'innerHTML' && tok.isPropAccess) {
+      violations.push({
+        type: 'forbidden_security_sink',
+        file: relPath,
+        line: tok.line,
+        message: `Forbidden .innerHTML usage at ${relPath}:${tok.line}`,
+      });
+      continue;
+    }
+
+    // Browser-side Node builtin bypass via process.getBuiltinModule
+    if (!isNodeFile) {
+      if (tok.type === 'ident' && tok.value === 'getBuiltinModule' && tok.isPropAccess) {
+        violations.push({
+          type: 'browser_node_builtin',
+          file: relPath,
+          line: tok.line,
+          message: `Forbidden process.getBuiltinModule usage in browser file at ${relPath}:${tok.line}`,
+        });
+        continue;
+      }
+      if (
+        tok.type === 'ident' &&
+        tok.value === 'process' &&
+        !tok.isPropAccess &&
+        next?.type === 'punct' &&
+        next.value === '[' &&
+        tokens[i + 2]?.type === 'string' &&
+        tokens[i + 2].value === 'getBuiltinModule'
+      ) {
+        violations.push({
+          type: 'browser_node_builtin',
+          file: relPath,
+          line: tok.line,
+          message: `Forbidden process['getBuiltinModule'] usage in browser file at ${relPath}:${tok.line}`,
+        });
+      }
+    }
+  }
 }
 
 function auditHtmlFile(html, relPath, importsMap, workspacePkgs, violations) {
@@ -440,10 +631,28 @@ export function auditProject({ dir = '.', silent = false } = {}) {
           }
         }
         const specs = extractImportSpecifiers(scanSource);
-        if (ext === '.cjs' || ext === '.cts') {
-          specs.push(...extractRequireSpecifiers(scanSource));
-        }
+        specs.push(...extractRequireSpecifiers(scanSource));
+        const isOfficialPackageRuntimeFile =
+          /^packages\/[^/]+\//.test(relPath) &&
+          !isClientSubdir(relPath) &&
+          !relPath.endsWith('.d.ts') &&
+          !relPath.endsWith('.d.mts');
         for (const s of specs) {
+          if (
+            isOfficialPackageRuntimeFile &&
+            !s.typeOnly &&
+            s.specifier.startsWith('@nulweld/') &&
+            !(relPath === 'packages/server/register.mjs' && s.specifier === '@nulweld/cli/tsx-compiler.mjs')
+          ) {
+            violations.push({
+              type: 'bare_internal_package_import',
+              file: relPath,
+              line: s.line,
+              specifier: s.specifier,
+              message: `Official package file must use relative intra-repo imports instead of "${s.specifier}" at ${relPath}:${s.line}`,
+            });
+            continue;
+          }
           if (!isAllowedImportSpecifier(s.specifier, importsMap, isNodeFile, workspacePkgs, Boolean(s.typeOnly))) {
             violations.push({
               type: 'unmapped_import',
@@ -454,6 +663,10 @@ export function auditProject({ dir = '.', silent = false } = {}) {
             });
           }
         }
+        auditJsSecurityTokens(scanSource, relPath, isNodeFile, violations);
+      } else if (ext === '.css' || ext === '.scss') {
+        const css = fs.readFileSync(fullPath, 'utf8');
+        auditStylesheetFile(css, relPath, violations);
       } else if (ext === '.html' || ext === '.htm') {
         const html = fs.readFileSync(fullPath, 'utf8');
         auditHtmlFile(html, relPath, importsMap, workspacePkgs, violations);

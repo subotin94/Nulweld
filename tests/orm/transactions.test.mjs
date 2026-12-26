@@ -265,4 +265,36 @@ describe('@nulweld/orm — AsyncLocalStorage Ambient Transactions, Nested SAVEPO
     await ds.runMigrations({ migrations: [] });
     assert.deepStrictEqual(events, ['acquire', 'released']);
   });
+
+  it('rolls back cleanly when TransactionHandle.commit() throws (deferred FK) so subsequent transactions succeed', async () => {
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [],
+    });
+    await ds.initialize();
+    try {
+      await ds.execute('PRAGMA foreign_keys = ON');
+      await ds.execute('CREATE TABLE parents (id INTEGER PRIMARY KEY)');
+      await ds.execute(
+        'CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED)',
+      );
+
+      const tx = await ds.beginTransaction();
+      await tx.execute('INSERT INTO children (id, parent_id) VALUES (?, ?)', [1, 999]);
+      await assert.rejects(() => tx.commit());
+      assert.equal(tx.isActive, false);
+
+      // Next transaction MUST succeed (connection was rolled back, not left stuck in BEGIN!)
+      await ds.transaction(async (nextTx) => {
+        await nextTx.execute('INSERT INTO parents (id) VALUES (?)', [42]);
+        await nextTx.execute('INSERT INTO children (id, parent_id) VALUES (?, ?)', [2, 42]);
+      });
+
+      const res = await ds.query('SELECT id, parent_id FROM children');
+      assert.deepStrictEqual(res.rows, [{ id: 2, parent_id: 42 }]);
+    } finally {
+      await ds.destroy();
+    }
+  });
 });

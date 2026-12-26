@@ -125,6 +125,13 @@ export function defineService(configOrClass, options = {}) {
     name: configOrClass.name || tokenToString(token),
     scope: configOrClass.scope || Scope.SINGLETON,
     useFactory: configOrClass.setup,
+    onModuleInit: configOrClass.onModuleInit,
+    onInit: configOrClass.onInit,
+    onApplicationBootstrap: configOrClass.onApplicationBootstrap,
+    beforeApplicationShutdown: configOrClass.beforeApplicationShutdown,
+    onModuleDestroy: configOrClass.onModuleDestroy,
+    onDestroy: configOrClass.onDestroy,
+    onApplicationShutdown: configOrClass.onApplicationShutdown,
   };
 }
 

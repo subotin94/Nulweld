@@ -132,7 +132,7 @@ npm run audit
 
 ## Production Build
 
-Build both the content-hashed static frontend (`dist/`) and ahead-of-time compiled backend (`dist/server/`) in a single command:
+Build both the isolated content-hashed static frontend (`dist/client/`) and ahead-of-time compiled backend (`dist/server/`) in a single command:
 
 ```bash
 # In-repo (zero install):
@@ -142,7 +142,7 @@ node packages/cli/nulweld.mjs build demo-fullstack/web --api demo-fullstack/serv
 npx nulweld build demo-fullstack/web --api demo-fullstack/server/main.ts --out dist
 ```
 
-This compiles `.tsx`/`.ts`/`.scss` frontend assets into content-hashed `.js`/`.css` files with rewritten import maps and compiles `demo-fullstack/server/*.ts` into plain ESM under `dist/server/` so production starts cleanly with:
+This compiles `.tsx`/`.ts`/`.scss` frontend assets into content-hashed `.js`/`.css` files under `dist/client/` with rewritten import maps and compiles `demo-fullstack/server/*.ts` into plain ESM under `dist/server/` so production starts cleanly on a single port with:
 
 ```bash
 NODE_ENV=production PORT=4000 JWT_SECRET="<strong-secret>" node dist/server/main.js

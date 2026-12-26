@@ -477,7 +477,47 @@ export function removeAllEventListeners(el) {
 }
 
 /**
+ * Serialize a `style` prop (string or object) into a safe CSS string,
+ * rejecting invalid property names and CSS injection sequences (`;`, `{`, `}`, newlines, `url(`, etc.).
+ * @param {unknown} style
+ * @returns {string}
+ */
+export function serializeStyle(style) {
+  if (typeof style === 'string') {
+    const parts = style.split(';');
+    let css = '';
+    for (let i = 0; i < parts.length; i++) {
+      const decl = parts[i].trim();
+      if (!decl) continue;
+      const colonIdx = decl.indexOf(':');
+      if (colonIdx <= 0) continue;
+      const prop = decl.slice(0, colonIdx).trim();
+      const val = decl.slice(colonIdx + 1).trim();
+      if (!VALID_CSS_PROP_RE.test(prop) || !val || UNSAFE_CSS_VALUE_RE.test(val)) continue;
+      if (css.length > 0) css += ';';
+      css += `${prop}:${val}`;
+    }
+    return css;
+  }
+  if (!style || typeof style !== 'object') return '';
+  const keys = Object.keys(style);
+  let css = '';
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const val = /** @type {Record<string, any>} */ (style)[key];
+    const formatted = formatCssValue(key, val).trim();
+    if (!formatted) continue;
+    const cssProp = toCssPropName(key);
+    if (!VALID_CSS_PROP_RE.test(cssProp) || UNSAFE_CSS_VALUE_RE.test(formatted)) continue;
+    if (css.length > 0) css += ';';
+    css += `${cssProp}:${formatted}`;
+  }
+  return css;
+}
+
+/**
  * Patch the `style` attribute/object on a DOM element.
+ * Enforces the same CSS property/value sanitization as SSR `serializeStyle()`.
  * @param {any} el
  * @param {unknown} prevStyle
  * @param {unknown} nextStyle
@@ -491,7 +531,12 @@ export function patchStyle(el, prevStyle, nextStyle) {
   }
 
   if (typeof nextStyle === 'string') {
-    el.setAttribute('style', nextStyle);
+    const sanitized = serializeStyle(nextStyle);
+    if (sanitized) {
+      el.setAttribute('style', sanitized);
+    } else {
+      el.removeAttribute('style');
+    }
     return;
   }
 
@@ -525,8 +570,9 @@ export function patchStyle(el, prevStyle, nextStyle) {
       const cssName = toCssPropName(key);
       if (!VALID_CSS_PROP_RE.test(cssName)) continue;
       const formatted = formatCssValue(key, val);
+      const isUnsafe = formatted !== '' && UNSAFE_CSS_VALUE_RE.test(formatted);
       if (el.style && typeof el.style.setProperty === 'function') {
-        if (formatted === '') {
+        if (formatted === '' || isUnsafe) {
           el.style.removeProperty(cssName);
         } else if (IMPORTANT_RE.test(formatted)) {
           const cleanVal = formatted.replace(IMPORTANT_RE, '').trim();
@@ -539,7 +585,7 @@ export function patchStyle(el, prevStyle, nextStyle) {
           el.style.setProperty(cssName, formatted);
         }
       } else if (el.style) {
-        el.style[key] = formatted;
+        el.style[key] = isUnsafe ? '' : formatted;
       }
     }
   }

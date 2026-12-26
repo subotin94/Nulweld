@@ -307,4 +307,93 @@ describe('@nulweld/http — requests, JSON, interceptors & errors', () => {
       (err) => err instanceof HttpError && err.status === 0,
     );
   });
+
+  it('strips sensitive headers/credentials cross-origin when baseUrl is empty, blocks /\\evil, re-checks after onRequest, and avoids unhandled rejection on pre-aborted body read', async () => {
+    const prevLoc = globalThis.location;
+    globalThis.location = /** @type {any} */ ({ origin: 'https://app.example.test', href: 'https://app.example.test/dashboard' });
+    try {
+      const seen = [];
+      const client = createHttpClient({
+        baseUrl: '',
+        headers: {
+          Authorization: 'Bearer top-secret',
+          'X-API-Key': 'api-key',
+          Cookie: 'sid=1',
+          'X-Safe': 'ok',
+        },
+        credentials: 'include',
+        fetch: async (url, init) => {
+          seen.push({ url, headers: init.headers, credentials: init.credentials });
+          return makeResponse({ ok: true });
+        },
+      });
+
+      // Same-origin relative path retains credentials & Authorization
+      await client.get('/api/me');
+      assert.equal(seen[0].headers['Authorization'], 'Bearer top-secret');
+      assert.equal(seen[0].credentials, 'include');
+
+      // Absolute cross-origin, protocol-relative //, and backslash /\ all strip credentials & sensitive headers
+      for (const badUrl of ['https://evil.example/a', '//evil.example/b', '/\\evil.example/c']) {
+        await client.get(badUrl);
+        const last = seen[seen.length - 1];
+        assert.equal('Authorization' in last.headers, false, `${badUrl} must strip Authorization`);
+        assert.equal('X-API-Key' in last.headers, false, `${badUrl} must strip X-API-Key`);
+        assert.equal('Cookie' in last.headers, false, `${badUrl} must strip Cookie`);
+        assert.equal(last.credentials, undefined, `${badUrl} must strip credentials`);
+        assert.equal(last.headers['X-Safe'], 'ok');
+      }
+
+      // onRequest interceptor rewriting relative URL to cross-origin still triggers stripping
+      const mutClient = createHttpClient({
+        baseUrl: '',
+        headers: { Authorization: 'Bearer secret' },
+        credentials: 'include',
+        onRequest(cfg) {
+          cfg.url = 'https://redirected.evil.example/hook';
+          return cfg;
+        },
+        fetch: async (url, init) => {
+          seen.push({ url, headers: init.headers, credentials: init.credentials });
+          return makeResponse({ ok: true });
+        },
+      });
+      await mutClient.get('/api/local');
+      const mutLast = seen[seen.length - 1];
+      assert.equal('Authorization' in mutLast.headers, false);
+      assert.equal(mutLast.credentials, undefined);
+
+      // Pre-aborted AbortSignal during body parse must not emit an unhandledRejection
+      let unhandled = 0;
+      const onUnhandled = () => {
+        unhandled++;
+      };
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const ac = new AbortController();
+        const abortClient = createHttpClient({
+          baseUrl: 'https://app.example.test',
+          fetch: async () => {
+            ac.abort(new Error('abort-before-body'));
+            return {
+              ok: true,
+              status: 200,
+              statusText: 'OK',
+              url: 'https://app.example.test/x',
+              headers: new Headers({ 'content-type': 'application/json' }),
+              text: () => Promise.reject(new Error('stream aborted')),
+            };
+          },
+        });
+        await assert.rejects(() => abortClient.get('/x', { signal: ac.signal }), (e) => e instanceof HttpError && e.status === 0);
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(unhandled, 0);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+    } finally {
+      if (prevLoc === undefined) delete globalThis.location;
+      else globalThis.location = prevLoc;
+    }
+  });
 });

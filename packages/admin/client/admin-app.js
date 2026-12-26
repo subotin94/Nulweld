@@ -15,7 +15,7 @@ const THEME_STORAGE_KEY = 'nulweld-admin-theme';
 const extensionModuleCache = new Map();
 
 /**
- * Create an XSS-safe flat `#5BA3E6` Nulweld "N" SVG logo element via pure DOM APIs.
+ * Create an XSS-safe Nulweld rounded `#5BA3E6` badge SVG logo element via pure DOM APIs.
  * @param {number} [size=26]
  * @returns {SVGSVGElement | HTMLSpanElement}
  */
@@ -27,9 +27,17 @@ function createNulweldLogoSvg(size = 26) {
   const svg = document.createElementNS(ns, 'svg');
   svg.setAttribute('width', String(size));
   svg.setAttribute('height', String(size));
-  svg.setAttribute('viewBox', '0 0 44 44');
+  svg.setAttribute('viewBox', '0 0 512 512');
   svg.setAttribute('fill', 'none');
   svg.setAttribute('aria-hidden', 'true');
+  const rect = document.createElementNS(ns, 'rect');
+  rect.setAttribute('width', '512');
+  rect.setAttribute('height', '512');
+  rect.setAttribute('rx', '96');
+  rect.setAttribute('fill', '#5BA3E6');
+  svg.appendChild(rect);
+  const group = document.createElementNS(ns, 'g');
+  group.setAttribute('transform', 'translate(96 96) scale(7.2727)');
   const paths = [
     'M2 8.8L12.2 24V43H2V8.8Z',
     'M2 1H13.8L42 43H30.2L2 1Z',
@@ -38,9 +46,10 @@ function createNulweldLogoSvg(size = 26) {
   for (const d of paths) {
     const p = document.createElementNS(ns, 'path');
     p.setAttribute('d', d);
-    p.setAttribute('fill', '#5BA3E6');
-    svg.appendChild(p);
+    p.setAttribute('fill', '#FFFFFF');
+    group.appendChild(p);
   }
+  svg.appendChild(group);
   return svg;
 }
 
@@ -994,16 +1003,16 @@ export function mountAdminApp(rootEl, config) {
             if (mode === 'edit' && !dirtyFields.has(col.name)) continue;
 
             let rawVal = formValues[col.name];
+            if (mode === 'create' && requiredSet.has(col.name) && (rawVal === undefined || rawVal === '' || rawVal === null)) {
+              const node = errorNodes.get(col.name);
+              if (node) node.textContent = `${col.label || col.name} is required`;
+              hasClientErrors = true;
+              continue;
+            }
             if (rawVal === undefined) continue;
 
             if (rawVal === '' && col.nullable) {
               payload[col.name] = null;
-              continue;
-            }
-            if (mode === 'create' && requiredSet.has(col.name) && (rawVal === '' || rawVal === null)) {
-              const node = errorNodes.get(col.name);
-              if (node) node.textContent = `${col.label || col.name} is required`;
-              hasClientErrors = true;
               continue;
             }
             if (col.widget === 'datetime') {

@@ -10,6 +10,11 @@ import {
   RcTree,
   RcVirtualScroll,
   RcField,
+  RcInput,
+  RcSelect,
+  RcTabs,
+  RcMenu,
+  RcTable,
   RcIcon,
   RC_ICON_NAMES,
 } from '../../packages/ui/index.js';
@@ -914,6 +919,136 @@ test('RcVirtualScroll: O(1) scroll windowing, translateY offset, onRangeChange, 
     itemsSig.value = [];
     assert.match(root.textContent, /Nothing to show/);
 
+    render(null, root);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. SSR Hydration Determinism, FieldContext, A11y & Widget Regressions
+// ---------------------------------------------------------------------------
+
+test('UI SSR determinism: repeated renderToString() calls emit identical IDs across RcTabs, RcField, RcSelect, RcDatepicker', () => {
+  const renderPage = () =>
+    renderToString(
+      h(
+        'div',
+        null,
+        h(RcTabs, {
+          items: [
+            { value: 'a', label: 'Tab A', content: h('p', null, 'Panel A') },
+            { value: 'b', label: 'Tab B', content: h('p', null, 'Panel B') },
+          ],
+        }),
+        h(RcField, { label: 'Email', error: 'Required' }, h(RcInput, { placeholder: 'name@example.com' })),
+        h(RcField, { label: 'Role', error: 'Pick one' }, h(RcSelect, { options: [{ value: 'a', label: 'Admin' }] })),
+        h(RcDatepicker, { label: 'Start date', value: '2026-05-15' }),
+      ),
+    );
+
+  const req1 = renderPage();
+  const req2 = renderPage();
+  assert.equal(req1, req2, 'Consecutive SSR requests must produce byte-identical deterministic IDs');
+  // FieldContext wires id, aria-describedby, aria-invalid, and danger class onto RcInput & RcSelect
+  assert.match(req1, /<input[^>]*class="[^"]*rc-input-danger[^"]*"[^>]*aria-describedby="[^"]+"[^>]*aria-invalid="true"/);
+  assert.match(req1, /<rc-select[^>]*aria-describedby="[^"]+"[^>]*aria-invalid="true"[^>]*class="[^"]*rc-select-danger[^"]*"/);
+});
+
+test('UI A11y regressions: RcSelect shrinking options, RcAutocomplete loading Enter guard, RcTree aria-checked, RcTable button click, RcMenu Escape', async () => {
+  await withMockBrowser(({ root }) => {
+    // 1. RcSelect handles shrinking options without breaking keyboard selection
+    const opts = signal([
+      { value: 'a', label: 'Alpha' },
+      { value: 'b', label: 'Beta' },
+      { value: 'c', label: 'Gamma' },
+    ]);
+    let picked = null;
+    render(h(RcSelect, { options: opts, onChange: (v) => { picked = v; } }), root);
+    const trigger = root.querySelector('.rc-select');
+    trigger.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+    trigger.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+    trigger.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+    // Shrink options to 1 item -> activeIndex clamps safely
+    opts.value = [{ value: 'only', label: 'Only' }];
+    trigger.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    assert.equal(picked, 'only');
+    render(null, root);
+
+    // 2. RcAutocomplete ignores Enter selection while loading=true
+    let acPicked = null;
+    render(
+      h(RcAutocomplete, {
+        options: [{ value: '1', label: 'One' }],
+        loading: true,
+        onSelect: (o) => { acPicked = o; },
+      }),
+      root,
+    );
+    const acInput = root.querySelector('input');
+    acInput.dispatchEvent({ type: 'focus' });
+    acInput.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    assert.equal(acPicked, null);
+    render(null, root);
+
+    // 3. RcTree emits aria-checked on role="treeitem" when checkable=true
+    render(
+      h(RcTree, {
+        nodes: [{ id: 'n1', label: 'Node 1' }],
+        checkable: true,
+        defaultCheckedIds: ['n1'],
+      }),
+      root,
+    );
+    const treeItem = root.querySelector('[role="treeitem"]');
+    assert.equal(treeItem.getAttribute('aria-checked'), 'true');
+    assert.equal(treeItem.getAttribute('tabindex'), '0');
+    render(null, root);
+
+    // 4. RcTable ignores onRowClick when clicking an interactive button inside a row
+    let rowClicks = 0;
+    let btnClicks = 0;
+    render(
+      h(RcTable, {
+        columns: [
+          { key: 'name', label: 'Name' },
+          {
+            key: 'act',
+            label: 'Action',
+            render: () => h('button', { type: 'button', class: 'row-act', onClick: () => { btnClicks++; } }, 'Edit'),
+          },
+        ],
+        rows: [{ id: 1, name: 'Row 1' }],
+        onRowClick: () => { rowClicks++; },
+      }),
+      root,
+    );
+    const rowBtn = root.querySelector('.row-act');
+    const tr = root.querySelector('.rc-row-clickable');
+    tr.dispatchEvent({ type: 'click', target: rowBtn });
+    assert.equal(rowClicks, 0, 'Clicking nested button must not fire onRowClick');
+    rowBtn.dispatchEvent({ type: 'click' });
+    assert.equal(btnClicks, 1);
+    render(null, root);
+
+    // 5. RcMenu Escape calls preventDefault & stopPropagation
+    render(
+      h(RcMenu, {
+        trigger: h('button', { type: 'button' }, 'Open'),
+        items: [{ id: 'i1', label: 'Item 1' }],
+      }),
+      root,
+    );
+    const menuTrigger = root.querySelector('.rc-menu-trigger');
+    menuTrigger.dispatchEvent({ type: 'click' });
+    let stopped = false;
+    let prevented = false;
+    globalThis.document.dispatchEvent({
+      type: 'keydown',
+      key: 'Escape',
+      preventDefault() { prevented = true; },
+      stopPropagation() { stopped = true; },
+    });
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
     render(null, root);
   });
 });

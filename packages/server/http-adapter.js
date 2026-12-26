@@ -19,13 +19,36 @@ import { Readable } from 'node:stream';
  */
 function buildRequestUrl(protocol, rawHost, rawUrl) {
   if (/^https?:\/\//i.test(rawUrl)) {
+    let parsed;
     try {
-      return new URL(rawUrl).href;
+      parsed = new URL(rawUrl);
     } catch {
       const err = new Error('Invalid absolute request URL');
       /** @type {any} */ (err).status = 400;
       throw err;
     }
+    if (rawHost !== undefined) {
+      const host = String(rawHost).trim();
+      if (!host || /[\s/\\?#@\x00-\x1f\x7f]/.test(host)) {
+        const err = new Error('Invalid Host header');
+        /** @type {any} */ (err).status = 400;
+        throw err;
+      }
+      try {
+        const expectedHost = new URL(`${parsed.protocol}//${host}`).host.toLowerCase();
+        if (parsed.host.toLowerCase() !== expectedHost) {
+          const err = new Error('Absolute request URL authority does not match Host header');
+          /** @type {any} */ (err).status = 400;
+          throw err;
+        }
+      } catch (err) {
+        if (/** @type {any} */ (err)?.status === 400) throw err;
+        const bad = new Error('Invalid Host header');
+        /** @type {any} */ (bad).status = 400;
+        throw bad;
+      }
+    }
+    return parsed.href;
   }
   const host = String(rawHost || '127.0.0.1').trim();
   if (!host || /[\s/\\?#@\x00-\x1f\x7f]/.test(host)) {

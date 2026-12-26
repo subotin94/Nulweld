@@ -26,7 +26,7 @@ import { buildProject, compileServerProject } from './lib/builder.mjs';
 import { addPackage } from './lib/vendor.mjs';
 import { dbGenerate, dbMigrate, dbRevert, dbSeed, dbStatus } from './lib/db.mjs';
 import { auditProject, isNodeAllowedFile } from './lib/audit.mjs';
-import { initProject } from './lib/init.mjs';
+import { initProject, promptInitOptions, VALID_INIT_TEMPLATES, VALID_RENDER_MODES } from './lib/init.mjs';
 
 export {
   hasUnsafeRawPath,
@@ -45,6 +45,9 @@ export {
   isNodeAllowedFile,
   auditProject,
   initProject,
+  promptInitOptions,
+  VALID_INIT_TEMPLATES,
+  VALID_RENDER_MODES,
 };
 
 // ============================================================================
@@ -133,10 +136,10 @@ Nulweld & Full-Stack CLI (Zero-Dependency · Native TSX, SCSS, Server & ORM)
 Usage:
   npm start                                                                     (runs dev demo --port 3000)
   npm run start:fullstack                                                       (runs full-stack dev + API proxy)
-  nulweld init <dir> [--template frontend|fullstack] [--name <pkg>] [--force]
+  nulweld init [dir] [--template frontend|fullstack] [--render ssr|spa|api-only] [--name <pkg>] [--yes] [--force]
   nulweld dev [dir=demo] [--port 3000] [--host 127.0.0.1]
                   [--proxy http://...]
-                  [--api <serverEntry>] [--api-port 4000] [--decorators|--no-decorators]
+                  [--api <serverEntry>] [--api-port 4000] [--ssr] [--decorators|--no-decorators]
   nulweld server <entry> [--watch] [--port 4000] [--host 127.0.0.1] [--decorators|--no-decorators]
   nulweld build [dir=demo] [--out dist] [--api <serverEntry>]
   nulweld db:generate <name> [--config <file>] [--from-db] [--out <dir>] [--format ts|js]
@@ -161,12 +164,41 @@ async function main() {
 
   switch (command) {
     case 'init': {
-      const dir = positionals[1];
-      const template = flags.template !== undefined ? flags.template : 'frontend';
-      const name = flags.name !== undefined ? (typeof flags.name === 'string' ? flags.name : '') : undefined;
+      let dir = positionals[1];
+      let template = flags.template !== undefined ? flags.template : undefined;
+      let render = flags.render !== undefined ? flags.render : undefined;
+      let name = flags.name !== undefined ? (typeof flags.name === 'string' ? flags.name : '') : undefined;
       const force = Boolean(flags.force);
       const silent = Boolean(flags.silent);
-      await initProject({ dir, template, name, force, silent });
+      const nonInteractive = Boolean(flags.yes || flags['non-interactive'] || flags['no-interactive']);
+      const isInteractiveTty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+
+      // `--render` is a full-stack hosting mode; infer `fullstack` if `--template` was omitted
+      if (render !== undefined && template === undefined) {
+        template = 'fullstack';
+      }
+
+      const needsWizard =
+        !dir ||
+        template === undefined ||
+        (String(template).trim().toLowerCase() === 'fullstack' && render === undefined);
+
+      if (!nonInteractive && isInteractiveTty && needsWizard) {
+        const answers = await promptInitOptions({ dir, template, render, name, force });
+        dir = answers.dir;
+        template = answers.template;
+        render = answers.render;
+        name = answers.name;
+      }
+
+      await initProject({
+        dir,
+        template: template !== undefined ? template : 'frontend',
+        render: render !== undefined ? render : 'spa',
+        name,
+        force,
+        silent,
+      });
       break;
     }
 
@@ -178,7 +210,8 @@ async function main() {
       const api = typeof flags.api === 'string' ? flags.api : null;
       const apiPort = flags['api-port'] !== undefined ? parsePortOption(flags['api-port'], 'api-port') : 4000;
       const decorators = flags['no-decorators'] ? false : (flags.decorators ? true : 'auto');
-      const srv = await startDevServer({ dir, port, host, proxy, api, apiPort, decorators });
+      const ssr = Boolean(flags.ssr);
+      const srv = await startDevServer({ dir, port, host, proxy, api, apiPort, decorators, ssr });
       const shutdown = async () => {
         await srv.close();
         process.exit(0);

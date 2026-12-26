@@ -34,13 +34,13 @@ This repository (`nulweld`) is a **100% zero-dependency** open-source **full-sta
 | `package.json` | Script-only zero-dep workspace manifest (`start`, `start:fullstack`, `build`, `test`, `audit`) | — |
 | `nulweld.json` | Root project manifest & browser import map | — |
 | `tsconfig.json` | Editor-only TypeScript/TSX IntelliSense config (`jsx: "react-jsx"`, `jsxImportSource: "@nulweld/web"`, `experimentalDecorators: true`, all `@nulweld/*` path mappings) | — |
-| `packages/core/` | `@nulweld/web` — Signals, modular VDOM (`dom-utils`, `vnode`, `hooks`, `primitives`, `reconciler`, `hydrate`, `ssr`, `vdom` barrel), Hooks (`useSignal`, `useComputed`, `useCallback`, `useId`, `onMount`, `onCleanup`), Primitives (`ErrorBoundary`, `Portal`, `Show`, `For`), Class Components & Decorators, `html\`...\``, SSR/Hydration, `createApp`, automatic `jsx-runtime` | `packages/core/AGENTS.md` |
+| `packages/core/` | `@nulweld/web` — Signals, modular VDOM (`dom-utils`, `vnode`, `hooks`, `primitives`, `reconciler`, `hydrate`, `ssr`, `vdom` barrel), Hooks (`useSignal`, `useComputed`, `useCallback`, `useId`, `onInit`, `onChanges`, `afterViewInit`, `afterViewChecked`, `onDestroy`, `onMount`, `onCleanup`, `getSsrState`, `useSsrState`), Primitives (`ErrorBoundary`, `Portal`, `Show`, `For`), Class Components & Decorators, `html\`...\``, SSR/Hydration, `createApp`, automatic `jsx-runtime` | `packages/core/AGENTS.md` |
 | `packages/router/` | `@nulweld/router` — SPA Router (`createRouter`, `RouterView`, `Link`, `useRouter`, `useRoute`) | `packages/router/AGENTS.md` |
 | `packages/i18n/` | `@nulweld/i18n` — Reactive i18n (`createI18n`, `useI18n`, `Intl` formatters) | `packages/i18n/AGENTS.md` |
 | `packages/http/` | `@nulweld/http` — Native fetch client & typed full-stack RPC client (`createHttpClient`, `createTypedClient`, `useHttp`, `HttpError`) | `packages/http/AGENTS.md` |
 | `packages/schema/` | `@nulweld/schema` — Isomorphic fluent validation + `class-validator` / `class-transformer` DTO decorators (`@IsString`, `@MinLength`, `@Min`, `@IsEnum`, `@ValidateNested`, `plainToInstance`, `validate`, `classToSchema`), Standard Schema v1 (`~standard`), JSON Schema | `packages/schema/AGENTS.md` |
 | `packages/orm/` | `@nulweld/orm` — Standalone TypeORM-like Data Mapper ORM with `@Entity`/`@Column`/`@ManyToOne`/`@OneToMany`/`@Index` decorators, `DataSource`, `Repository`, `QueryBuilder`, `sql` tag, ALS transactions, migrations, seeders, SQLite/PG/MySQL drivers | `packages/orm/AGENTS.md` |
-| `packages/server/` | `@nulweld/server` — NestJS-inspired Node 24 DI/module kernel, Radix+`URLPattern` router, Guards/Interceptors/Pipes/Filters, Auth, Security, SSE, RFC 6455 WebSockets, Scheduler, Health, Logger, optional decorator compiler (`register.mjs`) | `packages/server/AGENTS.md` |
+| `packages/server/` | `@nulweld/server` — NestJS-inspired Node 24 DI/module kernel, 5-phase lifecycle hooks & decorators, Radix+`URLPattern` router, Guards/Interceptors/Pipes/Filters, Auth, Security, SSE, RFC 6455 WebSockets, Scheduler, Health, Logger, `WebAppModule`/`StaticAssetsModule`/`SsrModule` (with `forRootAsync`), `.ts`/`.tsx` SSR & decorator loader (`register.mjs`) | `packages/server/AGENTS.md` |
 | `packages/devtools/` | `@nulweld/devtools` — Opt-in Nulweld UI Fluent Light/Dark API Explorer, ORM Entity Graph & DI Module Inspector (`/__devtools`) | `packages/devtools/AGENTS.md` |
 | `packages/admin/` | `@nulweld/admin` — Opt-in RBAC-protected, extendable Nulweld UI Admin Database Panel (`/admin`) | `packages/admin/AGENTS.md` |
 | `packages/styles/` | `@nulweld/styles` — Compiled `@resolve-components/theme` SCSS (775 Fluent tokens, 30 component stylesheets, `nulweld-styles.css`) | `packages/styles/AGENTS.md` |
@@ -55,7 +55,8 @@ This repository (`nulweld`) is a **100% zero-dependency** open-source **full-sta
 ```bash
 npm start                                                      # Zero-install official Nulweld website & docs portal (demo on port 3000)
 npm run start:fullstack                                        # Full-stack ERP Orders dev server + backend watcher + HTTP/WS proxy
-node packages/cli/nulweld.mjs init <dir> [--template frontend|fullstack] [--name <pkg>] [--force]
+node packages/cli/nulweld.mjs init [dir] [--template frontend|fullstack] [--render ssr|spa|api-only] [--name <pkg>] [--yes] [--force]
+node packages/cli/nulweld.mjs dev [dir] [--api <entry>] [--ssr] [--port 3000] [--api-port 4000]
 node packages/cli/nulweld.mjs server <entry> [--watch] [--decorators]
 node packages/cli/nulweld.mjs build [dir] [--out dist] [--api <entry>]
 node packages/cli/nulweld.mjs db:generate <name> [--config <file>] [--from-db]

@@ -46,13 +46,48 @@ export interface ComponentOptions {
   [key: string]: unknown;
 }
 
+export interface SimpleChange<T = any> {
+  readonly previousValue: T | undefined;
+  readonly currentValue: T;
+  readonly firstChange: boolean;
+}
+
+export type SimpleChanges<P = Record<string, any>> = {
+  [K in keyof P]?: SimpleChange<P[K]>;
+};
+
+export interface OnInit {
+  onInit(): void | (() => void);
+}
+
+export interface OnChanges<P = Record<string, any>> {
+  onChanges(changes: SimpleChanges<P>, prevProps?: P): void;
+}
+
+export interface AfterViewInit {
+  afterViewInit(): void | (() => void);
+}
+
+export interface AfterViewChecked {
+  afterViewChecked(): void;
+}
+
+export interface OnDestroy {
+  onDestroy(): void;
+}
+
 export interface Component<P = Record<string, any>> {
   props: P;
   children: VNodeChild;
   el: Element | Text | null;
   render(): VNodeChild;
+  onChanges?(changes: SimpleChanges<P>, prevProps?: P): void;
+  onInit?(): void | (() => void);
+  afterViewInit?(): void | (() => void);
+  afterViewChecked?(): void;
   onMount?(): void | (() => void);
   onUpdate?(prevProps: P): void;
+  onDestroy?(): void;
   onUnmount?(): void;
   forceUpdate(): void;
 }
@@ -123,9 +158,31 @@ export interface Context<T> {
 export function createContext<T>(defaultValue: T): Context<T>;
 export function useContext<T>(ctx: Context<T>): T;
 
+export const SSR_STATE_KEY: '__NULWELD_SSR_STATE__';
+export function isServer(): boolean;
+export function isBrowser(): boolean;
+export function getSsrState<T = any>(): T | undefined;
+export function getSsrState<T = any>(
+  fallback: undefined,
+  options?: { key?: string; consume?: boolean },
+): T | undefined;
+export function getSsrState<T = any>(fallback: T, options?: { key?: string; consume?: boolean }): T;
+export function useSsrState<T>(key: string, initial: T | (() => T)): Signal<T>;
+
 export function useSignal<T>(initial: T): Signal<T>;
 export function useComputed<T>(fn: () => T): ReadonlySignal<T>;
 export function useId(): string;
+export function onInit(fn: () => void | (() => void)): void;
+export function onChanges<P extends Record<string, any> = Record<string, any>>(
+  fn: (changes: SimpleChanges<P>, prevProps?: P) => void,
+): void;
+export function onChanges<P extends Record<string, any> = Record<string, any>>(
+  inputs: P,
+  fn: (changes: SimpleChanges<P>, prevProps?: P) => void,
+): void;
+export function afterViewInit(fn: () => void | (() => void)): void;
+export function afterViewChecked(fn: () => void): void;
+export function onDestroy(fn: () => void): void;
 export function onMount(fn: () => void | (() => void)): void;
 export function onCleanup(fn: () => void): void;
 
@@ -166,8 +223,12 @@ export interface ErrorBoundaryProps {
 
 export function ErrorBoundary(props: ErrorBoundaryProps): VNode<any>;
 
+export interface RenderToStringOptions {
+  ssrState?: any;
+}
+
 export function render(vnode: VNodeChild, container: Element): void;
-export function renderToString(vnode: VNodeChild | ResolveApp): string;
+export function renderToString(vnode: VNodeChild | ResolveApp, options?: RenderToStringOptions): string;
 export function hydrate(vnode: VNodeChild, container: Element): void;
 
 // ---------------------------------------------------------------------------
@@ -268,9 +329,14 @@ export interface ResolveApp {
   provide<T>(token: ProviderToken<T>, value: T): this;
   inject<T>(token: ProviderToken<T>): T;
   inject<T, D = T>(token: ProviderToken<T>, defaultValue: D): T | D;
+  onInit(fn: () => void | (() => void)): this;
+  afterViewInit(fn: () => void | (() => void)): this;
+  onMount(fn: () => void | (() => void)): this;
+  onDestroy(fn: () => void): this;
+  onUnmount(fn: () => void): this;
   mount(target: string | Element, options?: MountOptions): this;
   unmount(): void;
-  renderToString(): string;
+  renderToString(options?: RenderToStringOptions): string;
 }
 
 export function createToken<T = unknown>(description?: string): InjectionToken<T>;

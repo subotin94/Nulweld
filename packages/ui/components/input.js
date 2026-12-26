@@ -3,12 +3,12 @@
  * `RcField` & `RcInput` (`.rc-field`, `input[rcInput]`, `textarea[rcInput]`).
  */
 
-import { h, useState, useRef } from '../../core/index.js';
+import { h, useState, useContext } from '../../core/index.js';
 import {
   cx,
   unwrap,
   toChildren,
-  nextInstanceId,
+  useUiId,
   cloneVNodeWithProps,
   FieldContext,
 } from './shared.js';
@@ -46,11 +46,8 @@ export function RcField(props = {}) {
     ...rest
   } = props;
 
-  const fieldUidRef = useRef(/** @type {string | null} */ (null));
-  if (fieldUidRef.current === null) {
-    fieldUidRef.current = nextInstanceId('rc-field');
-  }
-  const baseId = forId ? String(forId) : fieldUidRef.current;
+  const fieldUid = useUiId('rc-field');
+  const baseId = forId ? String(forId) : fieldUid;
   const labelId = label ? `${baseId}-label` : undefined;
   const messageId = error
     ? `${baseId}-error`
@@ -175,22 +172,41 @@ export function RcInput(props = {}) {
     ...rest
   } = props;
 
+  const field = useContext(FieldContext);
   const [focused, setFocused] = useState(false);
 
   const isTextarea = Boolean(multiline) || type === 'textarea';
   const hasValueProp = 'value' in props && value !== undefined;
   const resolvedValue = hasValueProp ? (unwrap(value) ?? '') : undefined;
   const isDisabled = Boolean(unwrap(disabled));
+  const resolvedId = id ?? field?.forId;
+  const effectiveStatus =
+    status && status !== 'default'
+      ? status
+      : field?.invalid || field?.error
+        ? 'danger'
+        : field?.warningHint
+          ? 'warning'
+          : field?.successHint
+            ? 'success'
+            : 'default';
 
   const inputClass = cx(
     'rc-input',
     `rc-input-${size}`,
-    status && status !== 'default' && `rc-input-${status}`,
+    effectiveStatus && effectiveStatus !== 'default' && `rc-input-${effectiveStatus}`,
     focused && 'rc-input-focused',
     isTextarea && 'rc-input-textarea',
     cls,
     className,
   );
+
+  const ariaLabelledBy =
+    rest['aria-labelledby'] ?? (!rest['aria-label'] && !resolvedId ? field?.labelId : undefined);
+  const ariaDescribedBy = rest['aria-describedby'] ?? field?.describedById;
+  const ariaInvalid =
+    rest['aria-invalid'] ?? (effectiveStatus === 'danger' || field?.invalid ? 'true' : undefined);
+  const isRequired = rest.required !== undefined ? rest.required : (field?.required || undefined);
 
   /** @param {any} e */
   function handleFocus(e) {
@@ -210,13 +226,16 @@ export function RcInput(props = {}) {
       {
         ...rest,
         rcInput: '',
-        id,
+        id: resolvedId,
         rows,
         class: inputClass,
         value: resolvedValue,
         placeholder,
         disabled: isDisabled,
-        'aria-invalid': status === 'danger' ? 'true' : undefined,
+        required: isRequired,
+        'aria-labelledby': ariaLabelledBy,
+        'aria-describedby': ariaDescribedBy,
+        'aria-invalid': ariaInvalid,
         onInput,
         onChange,
         onFocus: handleFocus,
@@ -229,13 +248,16 @@ export function RcInput(props = {}) {
   return h('input', {
     ...rest,
     rcInput: '',
-    id,
+    id: resolvedId,
     type,
     class: inputClass,
     value: resolvedValue,
     placeholder,
     disabled: isDisabled,
-    'aria-invalid': status === 'danger' ? 'true' : undefined,
+    required: isRequired,
+    'aria-labelledby': ariaLabelledBy,
+    'aria-describedby': ariaDescribedBy,
+    'aria-invalid': ariaInvalid,
     onInput,
     onChange,
     onFocus: handleFocus,

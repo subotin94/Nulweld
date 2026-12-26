@@ -98,6 +98,7 @@ export const FORBIDDEN_INSTALL_SCRIPTS = [
   'prepare',
   'postprepare',
   'prepublish',
+  'prepublishOnly',
 ];
 
 export const NON_RESOURCE_LINK_RELS = new Set([
@@ -125,7 +126,7 @@ export const INTERNAL_PACKAGE_REWRITES = new Map([
 
 export const FULLSTACK_PROXY_PREFIXES = ['/api', '/__devtools', '/admin', '/health', '/ws'];
 export const WS_PROXY_PREFIXES = ['/ws'];
-export const SERVER_WATCH_EXTENSIONS = new Set(['.ts', '.mts', '.js', '.mjs', '.json', '.env']);
+export const SERVER_WATCH_EXTENSIONS = new Set(['.ts', '.mts', '.tsx', '.jsx', '.js', '.mjs', '.json', '.env']);
 
 export const BROWSER_ONLY_PREFIXES = [
   'packages/core/',
@@ -137,6 +138,8 @@ export const BROWSER_ONLY_PREFIXES = [
   'packages/styles/',
   'demo/',
   'demo-fullstack/web/',
+  'web/',
+  'src/',
 ];
 
 export const NODE_BACKEND_PREFIXES = [
@@ -166,6 +169,10 @@ export const BOOLEAN_CLI_FLAGS = new Set([
   'watch',
   'decorators',
   'no-decorators',
+  'ssr',
+  'yes',
+  'non-interactive',
+  'no-interactive',
   'from-db',
   'force',
   'help',

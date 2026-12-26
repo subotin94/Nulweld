@@ -28,6 +28,11 @@ export {
 
 export {
   isRenderingSSR,
+  SSR_STATE_KEY,
+  isServer,
+  isBrowser,
+  getSsrState,
+  useSsrState,
   useState,
   useEffect,
   useMemo,
@@ -37,6 +42,11 @@ export {
   useSignal,
   useComputed,
   useId,
+  onInit,
+  onChanges,
+  afterViewInit,
+  afterViewChecked,
+  onDestroy,
   onMount,
   onCleanup,
 } from './hooks.js';

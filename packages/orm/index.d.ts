@@ -548,8 +548,10 @@ export interface FindOptions<T = Record<string, any>> extends ScopeOptions {
 
 export declare class QueryBuilder<T = Record<string, any>> {
   constructor(manager: EntityManager, entityMeta: EntityMetadata, alias?: string);
-  select(fields: string | string[]): this;
-  addSelect(fields: string | string[]): this;
+  select(fields: string | SqlFragment | Array<string | SqlFragment>): this;
+  addSelect(fields: string | SqlFragment | Array<string | SqlFragment>): this;
+  selectRaw(exprs: string | SqlFragment | Array<string | SqlFragment>): this;
+  addSelectRaw(exprs: string | SqlFragment | Array<string | SqlFragment>): this;
   leftJoin(relationPath: string, alias: string, condition?: string | null, params?: Record<string, unknown>): this;
   innerJoin(relationPath: string, alias: string, condition?: string | null, params?: Record<string, unknown>): this;
   leftJoinAndSelect(relationPath: string, alias: string, condition?: string | null, params?: Record<string, unknown>): this;

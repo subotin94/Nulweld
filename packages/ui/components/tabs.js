@@ -4,7 +4,7 @@
  */
 
 import { h, useState, useRef } from '../../core/index.js';
-import { cx, unwrap, isSignalLike, toChildren, nextInstanceId } from './shared.js';
+import { cx, unwrap, isSignalLike, toChildren, useUiId } from './shared.js';
 import { RcIcon } from './icon.js';
 
 /**
@@ -53,11 +53,8 @@ export function RcTabs(props = {}) {
   } = props;
 
   const tablistRef = useRef(/** @type {any} */ (null));
-  const scopeRef = useRef(/** @type {string | null} */ (null));
-  if (scopeRef.current === null) {
-    scopeRef.current = nextInstanceId('rc-tabs');
-  }
-  const scopeId = id ? String(id) : scopeRef.current;
+  const generatedScope = useUiId('rc-tabs');
+  const scopeId = id ? String(id) : generatedScope;
 
   const rawTabs = unwrap(tabs);
   /** @type {Array<{ id: string, label: any, content: any, disabled?: boolean, status?: string, icon?: string }>} */

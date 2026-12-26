@@ -11,6 +11,8 @@ import {
   createReactiveScope,
   scheduleTask,
   cancelTask,
+  beginCommitBatch,
+  endCommitBatch,
 } from './signals.js';
 import {
   VDOM_INSTANCE_LINK,
@@ -18,6 +20,7 @@ import {
   updateInstanceProps,
   getComponentMeta,
   getEffectsMeta,
+  hasCustomLifecycle,
 } from './component.js';
 import {
   Fragment,
@@ -40,6 +43,8 @@ import {
   flushCommitEffects,
   queueComponentEffects,
   createClassComponentInstance,
+  computePropChanges,
+  runClassInitLifecycle,
 } from './hooks.js';
 
 /** @type {WeakMap<any, { instance: any }>} Root container instance registry shared with `hydrate.js`. */
@@ -412,6 +417,7 @@ export function rerenderBoundaryChildren(inst) {
   const savedEffectsLen = renderState.commitEffects.length;
   let committed = false;
   renderState.commitDepth++;
+  beginCommitBatch();
   try {
     const anchor = findNextDomSibling(inst);
     /** @type {any[]} */
@@ -450,6 +456,7 @@ export function rerenderBoundaryChildren(inst) {
     committed = true;
   } finally {
     renderState.commitDepth--;
+    endCommitBatch();
     if (committed) {
       flushCommitEffects();
     } else {
@@ -607,6 +614,7 @@ export function rerenderComponent(inst) {
 
   let committed = false;
   renderState.commitDepth++;
+  beginCommitBatch();
   try {
     const prevProps = inst.props;
     const prevComp = renderState.currentComponent;
@@ -640,12 +648,20 @@ export function rerenderComponent(inst) {
     inst.child = nextChild;
     if (inst.isClass) {
       inst.classInstance.el = getFirstDom(nextChild);
-      renderState.commitEffects.push(() => {
-        if (inst.unmounted) return;
-        if (typeof inst.classInstance.onUpdate === 'function') {
-          inst.classInstance.onUpdate(prevProps);
-        }
-      });
+      const hasOnUpdate = hasCustomLifecycle(inst.classInstance, 'onUpdate');
+      const hasAfterViewChecked = hasCustomLifecycle(inst.classInstance, 'afterViewChecked');
+      if (hasOnUpdate || hasAfterViewChecked) {
+        renderState.commitEffects.push(() => {
+          if (inst.unmounted) return;
+          if (hasOnUpdate) {
+            inst.classInstance.onUpdate(prevProps);
+          }
+          if (inst.unmounted) return;
+          if (hasAfterViewChecked) {
+            inst.classInstance.afterViewChecked();
+          }
+        });
+      }
     }
     queueComponentEffects(inst);
     committed = true;
@@ -668,6 +684,7 @@ export function rerenderComponent(inst) {
       boundaryTrackStack.pop();
     }
     renderState.commitDepth--;
+    endCommitBatch();
     if (committed) {
       flushCommitEffects();
     } else {
@@ -845,7 +862,9 @@ export function mountInstance(item, parentDom, anchor, context, isSvg, depth, pa
       ref: item.ref,
       classInstance: null,
       classEffectDisposers: [],
+      initCleanup: null,
       mountCleanup: null,
+      afterViewInitCleanup: null,
       adoptedStyles: new Set(),
       styleDoc: doc,
       hooks: [],
@@ -878,13 +897,37 @@ export function mountInstance(item, parentDom, anchor, context, isSvg, depth, pa
         const classInstance = createClassComponentInstance(item.type, item.props, context);
         classInstance[VDOM_INSTANCE_LINK] = inst;
         inst.classInstance = classInstance;
+        inst.initCleanup = runClassInitLifecycle(classInstance, item.props);
+        if (inst.pendingTask) {
+          cancelTask(inst.pendingTask);
+          inst.pendingTask = null;
+        }
         rendered = inst.scope.run(() => normalizeRenderResult(classInstance.render()));
       } else {
         rendered = inst.scope.run(() => normalizeRenderResult(item.type(item.props)));
       }
     } catch (err) {
       inst.unmounted = true;
+      cancelTask(inst.pendingTask);
+      inst.pendingTask = null;
       inst.scope.dispose();
+      if (inst.initCleanup) {
+        const fn = inst.initCleanup;
+        inst.initCleanup = null;
+        try {
+          untrack(fn);
+        } catch {}
+      }
+      for (let i = inst.effectSlots.length - 1; i >= 0; i--) {
+        const slot = inst.effectSlots[i];
+        if (slot.kind === 'init' && slot.cleanup) {
+          const fn = slot.cleanup;
+          slot.cleanup = null;
+          try {
+            untrack(fn);
+          } catch {}
+        }
+      }
       if (inst.classInstance) {
         inst.classInstance[VDOM_INSTANCE_LINK] = null;
       }
@@ -913,31 +956,51 @@ export function mountInstance(item, parentDom, anchor, context, isSvg, depth, pa
         }
       }
       const effectKeys = getEffectsMeta(item.type);
-      renderState.commitEffects.push(() => {
-        if (inst.unmounted) return;
-        if (typeof classInstance.onMount === 'function') {
-          const cleanup = classInstance.onMount();
-          if (typeof cleanup === 'function') {
-            if (inst.unmounted) {
-              cleanup();
-              return;
+      const hasOnMount = hasCustomLifecycle(classInstance, 'onMount');
+      const hasAfterViewInit = hasCustomLifecycle(classInstance, 'afterViewInit');
+      const hasAfterViewChecked = hasCustomLifecycle(classInstance, 'afterViewChecked');
+      if (hasOnMount || hasAfterViewInit || hasAfterViewChecked || effectKeys.length > 0) {
+        renderState.commitEffects.push(() => {
+          if (inst.unmounted) return;
+          if (hasOnMount) {
+            const cleanup = classInstance.onMount();
+            if (typeof cleanup === 'function') {
+              if (inst.unmounted) {
+                cleanup();
+                return;
+              }
+              inst.mountCleanup = cleanup;
             }
-            inst.mountCleanup = cleanup;
           }
-        }
-        if (inst.unmounted) return;
-        for (let i = 0; i < effectKeys.length; i++) {
-          const methodKey = effectKeys[i];
-          if (typeof classInstance[methodKey] === 'function') {
-            const dispose = effect(() => classInstance[methodKey]());
-            if (inst.unmounted) {
-              dispose();
-              return;
+          if (inst.unmounted) return;
+          if (hasAfterViewInit) {
+            const cleanup = classInstance.afterViewInit();
+            if (typeof cleanup === 'function') {
+              if (inst.unmounted) {
+                cleanup();
+                return;
+              }
+              inst.afterViewInitCleanup = cleanup;
             }
-            inst.classEffectDisposers.push(dispose);
           }
-        }
-      });
+          if (inst.unmounted) return;
+          if (hasAfterViewChecked) {
+            classInstance.afterViewChecked();
+          }
+          if (inst.unmounted) return;
+          for (let i = 0; i < effectKeys.length; i++) {
+            const methodKey = effectKeys[i];
+            if (typeof classInstance[methodKey] === 'function') {
+              const dispose = effect(() => classInstance[methodKey]());
+              if (inst.unmounted) {
+                dispose();
+                return;
+              }
+              inst.classEffectDisposers.push(dispose);
+            }
+          }
+        });
+      }
     }
 
     queueComponentEffects(inst);
@@ -1077,26 +1140,53 @@ export function unmountInstance(inst, removeDom = true) {
     if (inst.scope) {
       inst.scope.dispose();
     }
+    /** @type {unknown} */
+    let firstError = undefined;
+    let hasError = false;
+    /** @param {() => void} fn */
+    const safeRun = (fn) => {
+      try {
+        fn();
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+      }
+    };
     if (inst.isClass && inst.classInstance) {
       if (inst.ref) {
-        applyRef(inst.ref, null);
+        safeRun(() => applyRef(inst.ref, null));
       }
       for (let i = 0; i < inst.classEffectDisposers.length; i++) {
-        inst.classEffectDisposers[i]();
+        safeRun(() => inst.classEffectDisposers[i]());
       }
       inst.classEffectDisposers.length = 0;
+      if (inst.afterViewInitCleanup) {
+        const cleanup = inst.afterViewInitCleanup;
+        inst.afterViewInitCleanup = null;
+        safeRun(() => untrack(cleanup));
+      }
       if (inst.mountCleanup) {
         const cleanup = inst.mountCleanup;
         inst.mountCleanup = null;
-        untrack(cleanup);
+        safeRun(() => untrack(cleanup));
       }
-      if (typeof inst.classInstance.onUnmount === 'function') {
-        untrack(() => inst.classInstance.onUnmount());
+      if (inst.initCleanup) {
+        const cleanup = inst.initCleanup;
+        inst.initCleanup = null;
+        safeRun(() => untrack(cleanup));
+      }
+      if (hasCustomLifecycle(inst.classInstance, 'onDestroy')) {
+        safeRun(() => untrack(() => inst.classInstance.onDestroy()));
+      }
+      if (hasCustomLifecycle(inst.classInstance, 'onUnmount')) {
+        safeRun(() => untrack(() => inst.classInstance.onUnmount()));
       }
       inst.classInstance[VDOM_INSTANCE_LINK] = null;
       inst.classInstance.el = null;
       if (inst.adoptedStyles && inst.adoptedStyles.size > 0 && inst.styleDoc) {
-        releaseStylesheets(inst.styleDoc, inst.adoptedStyles);
+        safeRun(() => releaseStylesheets(inst.styleDoc, inst.adoptedStyles));
       }
     }
     for (let i = 0; i < inst.effectSlots.length; i++) {
@@ -1104,10 +1194,13 @@ export function unmountInstance(inst, removeDom = true) {
       if (slot.cleanup) {
         const cleanup = slot.cleanup;
         slot.cleanup = null;
-        untrack(cleanup);
+        safeRun(() => untrack(cleanup));
       }
     }
-    unmountInstance(inst.child, removeDom);
+    safeRun(() => unmountInstance(inst.child, removeDom));
+    if (hasError) {
+      throw firstError;
+    }
   }
 }
 
@@ -1470,6 +1563,16 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
         if (inst.ref) applyRef(inst.ref, inst.classInstance);
       }
       updateInstanceProps(inst.classInstance, nextItem.props, inst.scope);
+      if (hasCustomLifecycle(inst.classInstance, 'onChanges')) {
+        const changes = computePropChanges(prevProps, nextItem.props, false);
+        if (changes) {
+          untrack(() => inst.classInstance.onChanges(changes, prevProps));
+        }
+      }
+      if (inst.pendingTask) {
+        cancelTask(inst.pendingTask);
+        inst.pendingTask = null;
+      }
     }
 
     const prevComp = renderState.currentComponent;
@@ -1493,12 +1596,20 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
     inst.child = patchInstance(inst.child, nextRendered, parentDom, anchor, context, isSvg, depth + 1, inst);
     if (inst.isClass && inst.classInstance) {
       inst.classInstance.el = getFirstDom(inst.child);
-      renderState.commitEffects.push(() => {
-        if (inst.unmounted) return;
-        if (typeof inst.classInstance.onUpdate === 'function') {
-          inst.classInstance.onUpdate(prevProps);
-        }
-      });
+      const hasOnUpdate = hasCustomLifecycle(inst.classInstance, 'onUpdate');
+      const hasAfterViewChecked = hasCustomLifecycle(inst.classInstance, 'afterViewChecked');
+      if (hasOnUpdate || hasAfterViewChecked) {
+        renderState.commitEffects.push(() => {
+          if (inst.unmounted) return;
+          if (hasOnUpdate) {
+            inst.classInstance.onUpdate(prevProps);
+          }
+          if (inst.unmounted) return;
+          if (hasAfterViewChecked) {
+            inst.classInstance.afterViewChecked();
+          }
+        });
+      }
     }
     queueComponentEffects(inst);
     return inst;
@@ -1594,6 +1705,7 @@ export function render(vnode, container) {
   const savedEffectsLen = renderState.commitEffects.length;
   let committed = false;
   renderState.commitDepth++;
+  beginCommitBatch();
   try {
     const emptyCtx = new Map();
     if (existing) {
@@ -1608,6 +1720,7 @@ export function render(vnode, container) {
     committed = true;
   } finally {
     renderState.commitDepth--;
+    endCommitBatch();
     if (committed) {
       flushCommitEffects();
     } else {

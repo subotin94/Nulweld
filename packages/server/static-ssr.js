@@ -9,8 +9,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { createToken } from './di.js';
 import { defineModule } from './module.js';
 import { matchPathPattern, normalizePath } from './router.js';
+
+export const SSR_OPTIONS = createToken('SSR_OPTIONS');
+export const WEB_APP_OPTIONS = createToken('WEB_APP_OPTIONS');
+
+const SAFE_JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const FORBIDDEN_SSR_STATE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const IS_CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin';
+const DEFAULT_SSR_TEMPLATE =
+  '<!doctype html><html><head><meta charset="utf-8"><!--ssr-head--></head><body><div id="app"><!--ssr-outlet--></div><!--ssr-state--></body></html>';
+const DEFAULT_SSR_EXCLUDES = ['/api/*', '/health/*', '/__devtools/*', '/admin/*', '/ws/*'];
 
 const MIME_TYPES = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -47,6 +58,7 @@ export function hasUnsafePath(rawUrlPath) {
   const raw = rawUrlPath.split(/[?#]/, 1)[0];
   if (raw.includes('\0') || /%00/i.test(raw)) return true;
   if (raw.includes('\\') || /%5c/i.test(raw) || /%2f/i.test(raw)) return true;
+  if (raw.includes(':') || /%3a/i.test(raw)) return true;
 
   for (const seg of raw.split('/')) {
     if (seg === '..') return true;
@@ -60,11 +72,38 @@ export function hasUnsafePath(rawUrlPath) {
   } catch {
     return true;
   }
-  if (decoded.includes('\0') || decoded.includes('\\')) return true;
+  if (decoded.includes('\0') || decoded.includes('\\') || decoded.includes(':')) return true;
   for (const seg of decoded.split('/')) {
     if (seg === '..') return true;
   }
   return false;
+}
+
+/**
+ * Decode and normalize a URL pathname for reliable prefix/exclude matching
+ * (returns null if URI decoding fails).
+ * @param {string} rawPath
+ * @returns {string | null}
+ */
+function normalizeDecodedPath(rawPath) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    return null;
+  }
+  const collapsed = decoded.replace(/\/{2,}/g, '/');
+  return normalizePath(collapsed || '/');
+}
+
+/**
+ * Compare two resolved filesystem paths respecting platform case-sensitivity.
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+function sameRealPath(a, b) {
+  return IS_CASE_INSENSITIVE_FS ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 /**
@@ -324,13 +363,25 @@ export function createStaticAssetsMiddleware(options) {
     }
 
     const rawPathOnly = String(ctx.rawUrl || ctx.url.pathname).split(/[?#]/, 1)[0];
-    const reqPath = rawPathOnly.startsWith('/') ? rawPathOnly : ctx.url.pathname;
-    if (prefix !== '/' && reqPath !== prefix && !reqPath.startsWith(prefix + '/')) {
+    const reqPathRaw = rawPathOnly.startsWith('/') ? rawPathOnly : ctx.url.pathname;
+    if (hasUnsafePath(rawPathOnly)) {
+      const candidatePath = normalizeDecodedPath(reqPathRaw);
+      if (prefix === '/' || !candidatePath || candidatePath === prefix || candidatePath.startsWith(prefix + '/') || reqPathRaw === prefix || reqPathRaw.startsWith(prefix + '/')) {
+        return forbiddenResponse();
+      }
       return next();
     }
 
-    const subPath = prefix === '/' ? reqPath : (reqPath.slice(prefix.length) || '/');
-    if (hasUnsafePath(rawPathOnly) || hasUnsafePath(subPath)) {
+    const decodedPath = normalizeDecodedPath(reqPathRaw);
+    if (!decodedPath) {
+      return forbiddenResponse();
+    }
+    if (prefix !== '/' && decodedPath !== prefix && !decodedPath.startsWith(prefix + '/')) {
+      return next();
+    }
+
+    const subPath = prefix === '/' ? decodedPath : (decodedPath.slice(prefix.length) || '/');
+    if (hasUnsafePath(subPath)) {
       return forbiddenResponse();
     }
 
@@ -339,7 +390,19 @@ export function createStaticAssetsMiddleware(options) {
       return forbiddenResponse();
     }
     if (resolved.status === 'dotfile') {
-      return options.dotfiles === 'ignore' ? next() : forbiddenResponse();
+      if (options.dotfiles === 'ignore') {
+        return next();
+      }
+      if (subPath === '/.well-known' || subPath.startsWith('/.well-known/')) {
+        const downstream = await next();
+        if (ctx.route && downstream instanceof Response) {
+          return downstream;
+        }
+        if (downstream instanceof Response && downstream.body) {
+          downstream.body.cancel().catch(() => {});
+        }
+      }
+      return forbiddenResponse();
     }
 
     let targetFile = null;
@@ -436,11 +499,143 @@ function safeSerializeSsrState(state) {
 }
 
 /**
- * Create SSR middleware rendering `@nulweld/web` apps via `renderToString()` into an HTML template.
+ * Render an SSR payload into an HTML template in a single XSS-safe pass.
+ * @param {any} ctx
+ * @param {any} rendered
  * @param {{
- *   render: (ctx: any) => (string | { html: string, head?: string, state?: any, status?: number, headers?: Record<string, string> } | Promise<any>),
  *   template?: string,
  *   templatePath?: string,
+ *   cacheTemplate?: boolean,
+ *   ssrStateKey?: string,
+ *   headers?: Record<string, string>,
+ * }} options
+ * @param {{ loaded: boolean, value: string | null }} templateCache
+ * @returns {Promise<Response>}
+ */
+async function buildSsrResponse(ctx, rendered, options, templateCache) {
+  if (rendered instanceof Response) {
+    return rendered;
+  }
+
+  const shouldCache = options.cacheTemplate ?? (process.env.NODE_ENV === 'production');
+  let tpl = options.template || DEFAULT_SSR_TEMPLATE;
+  if (!options.template && options.templatePath) {
+    if (shouldCache && templateCache.loaded && templateCache.value !== null) {
+      tpl = templateCache.value;
+    } else {
+      try {
+        tpl = await fs.promises.readFile(options.templatePath, 'utf8');
+        if (shouldCache) {
+          templateCache.loaded = true;
+          templateCache.value = tpl;
+        }
+      } catch {
+        tpl = DEFAULT_SSR_TEMPLATE;
+      }
+    }
+  }
+
+  const stateKey =
+    typeof options.ssrStateKey === 'string' &&
+    SAFE_JS_IDENT_RE.test(options.ssrStateKey) &&
+    !FORBIDDEN_SSR_STATE_KEYS.has(options.ssrStateKey)
+      ? options.ssrStateKey
+      : '__NULWELD_SSR_STATE__';
+
+  const htmlBody = typeof rendered === 'string' ? rendered : String(rendered.html || '');
+  const headExtra = typeof rendered === 'object' && rendered.head ? String(rendered.head) : '';
+  const stateScript = typeof rendered === 'object' && rendered.state !== undefined
+    ? `<script>window.${stateKey}=${safeSerializeSsrState(rendered.state)};</script>`
+    : '';
+  const status = typeof rendered === 'object' && typeof rendered.status === 'number' ? rendered.status : 200;
+
+  // Single-pass template replacement with a function replacer:
+  // - Prevents `$'` / `$&` / `` $` `` replacement-pattern injection in stateScript/htmlBody/headExtra.
+  // - Prevents htmlBody from injecting subsequent placeholders (`<!--ssr-state-->`, `</body>`).
+  const hasHeadPlaceholder = tpl.includes('<!--ssr-head-->');
+  const outletToken = tpl.includes('<!--ssr-outlet-->')
+    ? '<!--ssr-outlet-->'
+    : tpl.includes('<div id="app"></div>')
+      ? '<div id="app"></div>'
+      : null;
+  const hasStatePlaceholder = tpl.includes('<!--ssr-state-->');
+  const closingBodyMatch = !hasStatePlaceholder && stateScript ? /<\/body>/i.exec(tpl) : null;
+  const stateToken = hasStatePlaceholder
+    ? '<!--ssr-state-->'
+    : closingBodyMatch
+      ? closingBodyMatch[0]
+      : null;
+
+  /** @type {string[]} */
+  const tokens = [];
+  if (hasHeadPlaceholder) tokens.push('<!--ssr-head-->');
+  if (outletToken) tokens.push(outletToken);
+  if (stateToken) tokens.push(stateToken);
+
+  let doc = tpl;
+  let replacedState = false;
+  if (tokens.length > 0) {
+    const pattern = new RegExp(
+      tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'),
+      'g'
+    );
+    let replacedHead = false;
+    let replacedOutlet = false;
+    doc = tpl.replace(pattern, (match) => {
+      if (match === '<!--ssr-head-->' && !replacedHead) {
+        replacedHead = true;
+        return headExtra;
+      }
+      if (outletToken && match === outletToken && !replacedOutlet) {
+        replacedOutlet = true;
+        return outletToken === '<div id="app"></div>'
+          ? `<div id="app">${htmlBody}</div>`
+          : htmlBody;
+      }
+      if (stateToken && match === stateToken && !replacedState) {
+        replacedState = true;
+        return !hasStatePlaceholder
+          ? `${stateScript}${match}`
+          : stateScript;
+      }
+      return match;
+    });
+  }
+  if (!outletToken) {
+    doc += htmlBody;
+  }
+  if (stateScript && !replacedState) {
+    doc += stateScript;
+  }
+
+  const headers = new Headers(options.headers || {});
+  if (typeof rendered === 'object' && rendered.headers) {
+    for (const [k, v] of Object.entries(rendered.headers)) {
+      headers.set(k, v);
+    }
+  }
+  if (!headers.has('content-type')) {
+    headers.set('content-type', 'text/html; charset=utf-8');
+  }
+  if (!headers.has('x-content-type-options')) {
+    headers.set('x-content-type-options', 'nosniff');
+  }
+  if (!headers.has('cache-control')) {
+    headers.set('cache-control', 'private, no-cache');
+  }
+
+  return new Response(ctx.method === 'HEAD' ? null : doc, { status, headers });
+}
+
+/**
+ * Create SSR middleware rendering `@nulweld/web` apps via `renderToString()` into an HTML template.
+ * @param {{
+ *   render: (ctx: any) => (string | { html: string, head?: string, state?: any, status?: number, headers?: Record<string, string> } | Response | null | undefined | Promise<any>),
+ *   template?: string,
+ *   templatePath?: string,
+ *   cacheTemplate?: boolean,
+ *   ssrStateKey?: string,
+ *   afterRoutes?: boolean,
  *   path?: any,
  *   exclude?: any[],
  *   headers?: Record<string, string>,
@@ -450,117 +645,63 @@ export function createSsrMiddleware(options) {
   if (!options || typeof options.render !== 'function') {
     throw new TypeError('SsrModule.forRoot({ render }) requires a render(ctx) function.');
   }
+  if (options.ssrStateKey !== undefined) {
+    if (
+      typeof options.ssrStateKey !== 'string' ||
+      !SAFE_JS_IDENT_RE.test(options.ssrStateKey) ||
+      FORBIDDEN_SSR_STATE_KEYS.has(options.ssrStateKey)
+    ) {
+      throw new TypeError(`Invalid ssrStateKey: ${String(options.ssrStateKey)}`);
+    }
+  }
 
-  const defaultTemplate =
-    '<!doctype html><html><head><meta charset="utf-8"><!--ssr-head--></head><body><div id="app"><!--ssr-outlet--></div><!--ssr-state--></body></html>';
   const excludePatterns = Array.isArray(options.exclude)
     ? options.exclude
-    : ['/api/*', '/health/*', '/__devtools/*', '/admin/*'];
+    : DEFAULT_SSR_EXCLUDES;
+  const templateCache = { loaded: false, value: /** @type {string | null} */ (null) };
 
   return async function ssrMiddleware(ctx, next) {
     if (ctx.method !== 'GET' && ctx.method !== 'HEAD') {
       return next();
     }
-    if (options.path && !matchPathPattern(options.path, ctx.pathname)) {
+    const checkPath = normalizeDecodedPath(ctx.pathname) ?? ctx.pathname;
+    if (options.path && !matchPathPattern(options.path, checkPath)) {
       return next();
     }
-    if (excludePatterns.some((pat) => matchPathPattern(pat, ctx.pathname))) {
+    if (excludePatterns.some((pat) => matchPathPattern(pat, checkPath))) {
       return next();
     }
 
-    // Allow explicit API/controller routes to take precedence if they exist; SSR handles non-API views
+    if (options.afterRoutes) {
+      const downstream = await next();
+      if (!(downstream instanceof Response) || downstream.status !== 404) {
+        return downstream;
+      }
+      if (path.extname(ctx.pathname)) {
+        return downstream;
+      }
+      const rendered = await options.render(ctx);
+      if (rendered === null || rendered === undefined) {
+        return downstream;
+      }
+      if (downstream.body) {
+        downstream.body.cancel().catch(() => {});
+      }
+      return buildSsrResponse(ctx, rendered, options, templateCache);
+    }
+
+    // Default standalone mode: invoke render(ctx); returning null/undefined delegates to next()
     const rendered = await options.render(ctx);
     if (rendered === null || rendered === undefined) {
       return next();
     }
-    if (rendered instanceof Response) {
-      return rendered;
-    }
-
-    let tpl = options.template || defaultTemplate;
-    if (!options.template && options.templatePath) {
-      try {
-        tpl = await fs.promises.readFile(options.templatePath, 'utf8');
-      } catch {
-        tpl = defaultTemplate;
-      }
-    }
-
-    const htmlBody = typeof rendered === 'string' ? rendered : String(rendered.html || '');
-    const headExtra = typeof rendered === 'object' && rendered.head ? String(rendered.head) : '';
-    const stateScript = typeof rendered === 'object' && rendered.state !== undefined
-      ? `<script>window.__NULWELD_SSR_STATE__=${safeSerializeSsrState(rendered.state)};</script>`
-      : '';
-    const status = typeof rendered === 'object' && typeof rendered.status === 'number' ? rendered.status : 200;
-
-    // Single-pass template replacement with a function replacer:
-    // - Prevents `$'` / `$&` / `` $` `` replacement-pattern injection in stateScript/htmlBody/headExtra.
-    // - Prevents htmlBody from injecting subsequent placeholders (`<!--ssr-state-->`, `</body>`).
-    const hasHeadPlaceholder = tpl.includes('<!--ssr-head-->');
-    const outletToken = tpl.includes('<!--ssr-outlet-->')
-      ? '<!--ssr-outlet-->'
-      : tpl.includes('<div id="app"></div>')
-        ? '<div id="app"></div>'
-        : null;
-    const stateToken = tpl.includes('<!--ssr-state-->')
-      ? '<!--ssr-state-->'
-      : (stateScript && tpl.includes('</body>') ? '</body>' : null);
-
-    /** @type {string[]} */
-    const tokens = [];
-    if (hasHeadPlaceholder) tokens.push('<!--ssr-head-->');
-    if (outletToken) tokens.push(outletToken);
-    if (stateToken) tokens.push(stateToken);
-
-    let doc = tpl;
-    if (tokens.length > 0) {
-      const pattern = new RegExp(
-        tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'),
-        'g'
-      );
-      let replacedHead = false;
-      let replacedOutlet = false;
-      let replacedState = false;
-      doc = tpl.replace(pattern, (match) => {
-        if (match === '<!--ssr-head-->' && !replacedHead) {
-          replacedHead = true;
-          return headExtra;
-        }
-        if (outletToken && match === outletToken && !replacedOutlet) {
-          replacedOutlet = true;
-          return outletToken === '<div id="app"></div>'
-            ? `<div id="app">${htmlBody}</div>`
-            : htmlBody;
-        }
-        if (stateToken && match === stateToken && !replacedState) {
-          replacedState = true;
-          return stateToken === '</body>'
-            ? `${stateScript}</body>`
-            : stateScript;
-        }
-        return match;
-      });
-    }
-    if (!outletToken) {
-      doc += htmlBody;
-    }
-
-    const headers = new Headers(options.headers || {});
-    if (typeof rendered === 'object' && rendered.headers) {
-      for (const [k, v] of Object.entries(rendered.headers)) {
-        headers.set(k, v);
-      }
-    }
-    if (!headers.has('content-type')) {
-      headers.set('content-type', 'text/html; charset=utf-8');
-    }
-
-    return new Response(ctx.method === 'HEAD' ? null : doc, { status, headers });
+    return buildSsrResponse(ctx, rendered, options, templateCache);
   };
 }
 
 /**
  * Dynamic `SsrModule` serving server-rendered `@nulweld/web` HTML pages on the same port.
+ * Supports both synchronous `forRoot(options)` and DI-enabled `forRootAsync({ imports?, inject?, useFactory })`.
  */
 export const SsrModule = {
   /**
@@ -572,7 +713,332 @@ export const SsrModule = {
       module: defineModule({
         name: 'SsrModule',
       }),
+      providers: [{ provide: SSR_OPTIONS, useValue: options }],
+      exports: [SSR_OPTIONS],
       middleware: [mw],
+    };
+  },
+
+  /**
+   * Register `SsrModule` asynchronously with DI providers (e.g. `DataSource`, services, `ConfigService`).
+   * @param {{
+   *   imports?: any[],
+   *   inject?: any[],
+   *   useFactory: (...deps: any[]) => Parameters<typeof createSsrMiddleware>[0] | Promise<Parameters<typeof createSsrMiddleware>[0]>,
+   * }} asyncOptions
+   */
+  forRootAsync(asyncOptions) {
+    if (!asyncOptions || typeof asyncOptions.useFactory !== 'function') {
+      throw new TypeError('SsrModule.forRootAsync({ useFactory }) requires a useFactory function.');
+    }
+    /** @type {{ mw: ((ctx: any, next: () => Promise<any>) => Promise<any>) | null }} */
+    const resolvedBox = { mw: null };
+
+    const deferredMiddleware = async function deferredSsrMiddleware(ctx, next) {
+      if (!resolvedBox.mw) return next();
+      return resolvedBox.mw(ctx, next);
+    };
+
+    return {
+      module: defineModule({
+        name: 'SsrModule',
+      }),
+      imports: Array.isArray(asyncOptions.imports) ? asyncOptions.imports : [],
+      providers: [
+        {
+          provide: SSR_OPTIONS,
+          inject: Array.isArray(asyncOptions.inject) ? asyncOptions.inject : [],
+          useFactory: async (...deps) => {
+            const opts = await asyncOptions.useFactory(...deps);
+            resolvedBox.mw = createSsrMiddleware(opts);
+            return opts;
+          },
+        },
+      ],
+      exports: [SSR_OPTIONS],
+      middleware: [deferredMiddleware],
+    };
+  },
+};
+
+/**
+ * Create unified single-port frontend hosting middleware coordinating hashed static assets
+ * AND either SPA `index.html` fallback OR `@nulweld/web` SSR without `index.html` shadowing
+ * or API route shadowing.
+ *
+ * Execution order per `GET`/`HEAD` request:
+ * 1. Exact static file under `root` (in `ssr` mode, skips directory `index.html` so `/` hits SSR).
+ * 2. Downstream backend routes (`await next()`) so `/api/*`, `/health/*`, `/__devtools/*`, `/admin/*`,
+ *    and custom controllers always take precedence.
+ * 3. On downstream `404` for non-excluded extensionless routes:
+ *    - `mode: 'spa'` serves `<root>/<index>`
+ *    - `mode: 'ssr'` renders `render(ctx)` into `<root>/<index>` (or `template`/`templatePath`)
+ *
+ * @param {{
+ *   mode?: 'spa' | 'ssr' | 'auto',
+ *   root?: string,
+ *   prefix?: string,
+ *   index?: string,
+ *   exclude?: any[],
+ *   immutablePattern?: RegExp,
+ *   maxAge?: number,
+ *   dotfiles?: 'deny' | 'ignore',
+ *   headers?: Record<string, string>,
+ *   render?: (ctx: any) => (string | { html: string, head?: string, state?: any, status?: number, headers?: Record<string, string> } | Response | null | undefined | Promise<any>),
+ *   template?: string,
+ *   templatePath?: string,
+ *   cacheTemplate?: boolean,
+ *   ssrStateKey?: string,
+ *   ssrHeaders?: Record<string, string>,
+ * }} options
+ */
+export function createWebAppMiddleware(options) {
+  if (!options || typeof options !== 'object') {
+    throw new TypeError('WebAppModule.forRoot(options) requires an options object.');
+  }
+
+  const effectiveMode =
+    options.mode === 'ssr' || (options.mode !== 'spa' && typeof options.render === 'function')
+      ? 'ssr'
+      : 'spa';
+
+  if (effectiveMode === 'ssr' && typeof options.render !== 'function') {
+    throw new TypeError('WebAppModule in "ssr" mode requires a render(ctx) function.');
+  }
+  if (effectiveMode === 'spa' && !options.root) {
+    throw new TypeError('WebAppModule in "spa" mode requires a `root` directory path.');
+  }
+
+  const rootDir = options.root ? path.resolve(options.root) : null;
+  const prefix = normalizePath(options.prefix || '/');
+  const indexFile = options.index || 'index.html';
+  const immutableRe = options.immutablePattern || DEFAULT_HASHED_RE;
+  const maxAge = options.maxAge ?? 0;
+  const excludePatterns = Array.isArray(options.exclude)
+    ? options.exclude
+    : DEFAULT_SSR_EXCLUDES;
+  const templateCache = { loaded: false, value: /** @type {string | null} */ (null) };
+
+  const ssrRenderOptions = {
+    template: options.template,
+    templatePath: options.templatePath ?? (rootDir ? path.join(rootDir, indexFile) : undefined),
+    cacheTemplate: options.cacheTemplate,
+    ssrStateKey: options.ssrStateKey,
+    headers: options.ssrHeaders,
+  };
+
+  /** @type {{ resolved: boolean, realPath: string | null }} */
+  const rootIndexCache = { resolved: false, realPath: null };
+  async function getRootIndexRealPath() {
+    if (!rootDir || !indexFile) return null;
+    if (rootIndexCache.resolved) return rootIndexCache.realPath;
+    try {
+      rootIndexCache.realPath = await fs.promises.realpath(path.join(rootDir, indexFile));
+    } catch {
+      rootIndexCache.realPath = null;
+    }
+    rootIndexCache.resolved = true;
+    return rootIndexCache.realPath;
+  }
+
+  const forbiddenResponse = () =>
+    new Response('Forbidden', { status: 403, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+
+  return async function webAppMiddleware(ctx, next) {
+    if (ctx.method !== 'GET' && ctx.method !== 'HEAD') {
+      return next();
+    }
+
+    const rawPathOnly = String(ctx.rawUrl || ctx.url.pathname).split(/[?#]/, 1)[0];
+    const reqPathRaw = rawPathOnly.startsWith('/') ? rawPathOnly : ctx.url.pathname;
+    if (hasUnsafePath(rawPathOnly)) {
+      const candidatePath = normalizeDecodedPath(reqPathRaw);
+      if (prefix === '/' || !candidatePath || candidatePath === prefix || candidatePath.startsWith(prefix + '/') || reqPathRaw === prefix || reqPathRaw.startsWith(prefix + '/')) {
+        return forbiddenResponse();
+      }
+      return next();
+    }
+
+    const decodedPath = normalizeDecodedPath(reqPathRaw);
+    if (!decodedPath) {
+      return forbiddenResponse();
+    }
+    if (prefix !== '/' && decodedPath !== prefix && !decodedPath.startsWith(prefix + '/')) {
+      return next();
+    }
+
+    const subPath = prefix === '/' ? decodedPath : (decodedPath.slice(prefix.length) || '/');
+    if (hasUnsafePath(subPath)) {
+      return forbiddenResponse();
+    }
+
+    // 1. Try exact static asset under `rootDir` (if configured)
+    if (rootDir) {
+      const resolved = await resolveStaticPathAsync(rootDir, subPath);
+      if (resolved.status === 'forbidden') {
+        return forbiddenResponse();
+      }
+      if (resolved.status === 'dotfile') {
+        if (options.dotfiles === 'ignore') {
+          return next();
+        }
+        if (subPath === '/.well-known' || subPath.startsWith('/.well-known/')) {
+          const downstream = await next();
+          if (ctx.route && downstream instanceof Response) {
+            return downstream;
+          }
+          if (downstream instanceof Response && downstream.body) {
+            downstream.body.cancel().catch(() => {});
+          }
+        }
+        return forbiddenResponse();
+      }
+
+      let targetFile = null;
+      if (resolved.status === 'ok') {
+        let stat = null;
+        try {
+          stat = await fs.promises.stat(resolved.realFile);
+        } catch {
+          stat = null;
+        }
+        if (stat && stat.isFile()) {
+          // In SSR mode, never serve root index.html statically (regardless of case/encoding/slashes)
+          let isRootIndex = false;
+          if (effectiveMode === 'ssr') {
+            const rootIdxReal = await getRootIndexRealPath();
+            if (rootIdxReal) {
+              isRootIndex = sameRealPath(resolved.realFile, rootIdxReal);
+            } else {
+              const normSub = subPath.toLowerCase();
+              isRootIndex = normSub === `/${indexFile.toLowerCase()}` || normSub === '/';
+            }
+          }
+          if (!isRootIndex) {
+            targetFile = resolved.realFile;
+          }
+        } else if (stat && stat.isDirectory() && effectiveMode === 'spa' && indexFile) {
+          const idxRes = await resolveStaticPathAsync(rootDir, path.posix.join(subPath, indexFile));
+          if (idxRes.status === 'ok') {
+            try {
+              const idxStat = await fs.promises.stat(idxRes.realFile);
+              if (idxStat.isFile()) targetFile = idxRes.realFile;
+            } catch {
+              targetFile = null;
+            }
+          }
+        }
+      }
+
+      if (targetFile) {
+        const fileRes = await serveStaticFile(targetFile, ctx, options, immutableRe, maxAge);
+        if (fileRes) return fileRes;
+      }
+    }
+
+    // 2. Always execute downstream routes first so API/Health/DevTools/Admin routes take precedence
+    const downstream = await next();
+    if (!(downstream instanceof Response) || downstream.status !== 404) {
+      return downstream;
+    }
+
+    // 3. Do not fallback for excluded backend prefixes or explicit file extensions
+    if (excludePatterns.some((pat) => matchPathPattern(pat, decodedPath))) {
+      return downstream;
+    }
+    if (path.extname(subPath)) {
+      return downstream;
+    }
+
+    if (effectiveMode === 'ssr') {
+      const rendered = await /** @type {Function} */ (options.render)(ctx);
+      if (rendered === null || rendered === undefined) {
+        return downstream;
+      }
+      if (downstream.body) {
+        downstream.body.cancel().catch(() => {});
+      }
+      return buildSsrResponse(ctx, rendered, ssrRenderOptions, templateCache);
+    }
+
+    // SPA fallback to `<rootDir>/<indexFile>`
+    if (rootDir && indexFile) {
+      const fallbackRes = await resolveStaticPathAsync(rootDir, `/${indexFile}`);
+      if (fallbackRes.status === 'ok') {
+        const fallbackResponse = await serveStaticFile(fallbackRes.realFile, ctx, options, immutableRe, maxAge);
+        if (fallbackResponse) {
+          if (downstream.body) {
+            downstream.body.cancel().catch(() => {});
+          }
+          return fallbackResponse;
+        }
+      }
+    }
+
+    return downstream;
+  };
+}
+
+/**
+ * Unified single-port frontend hosting module (`WebAppModule`) for `@nulweld/server`.
+ * Supports both `mode: 'spa'` (hashed static assets + `index.html` fallback) and
+ * `mode: 'ssr'` (hashed static assets + `@nulweld/web` `renderToString()` SSR),
+ * with both `forRoot(options)` and DI-enabled `forRootAsync({ imports?, inject?, useFactory })`.
+ */
+export const WebAppModule = {
+  /**
+   * @param {Parameters<typeof createWebAppMiddleware>[0]} options
+   */
+  forRoot(options) {
+    const mw = createWebAppMiddleware(options);
+    return {
+      module: defineModule({
+        name: 'WebAppModule',
+      }),
+      providers: [{ provide: WEB_APP_OPTIONS, useValue: options }],
+      exports: [WEB_APP_OPTIONS],
+      middleware: [mw],
+    };
+  },
+
+  /**
+   * Register `WebAppModule` asynchronously with DI providers (e.g. `DataSource`, services, `ConfigService`).
+   * @param {{
+   *   imports?: any[],
+   *   inject?: any[],
+   *   useFactory: (...deps: any[]) => Parameters<typeof createWebAppMiddleware>[0] | Promise<Parameters<typeof createWebAppMiddleware>[0]>,
+   * }} asyncOptions
+   */
+  forRootAsync(asyncOptions) {
+    if (!asyncOptions || typeof asyncOptions.useFactory !== 'function') {
+      throw new TypeError('WebAppModule.forRootAsync({ useFactory }) requires a useFactory function.');
+    }
+    /** @type {{ mw: ((ctx: any, next: () => Promise<any>) => Promise<any>) | null }} */
+    const resolvedBox = { mw: null };
+
+    const deferredMiddleware = async function deferredWebAppMiddleware(ctx, next) {
+      if (!resolvedBox.mw) return next();
+      return resolvedBox.mw(ctx, next);
+    };
+
+    return {
+      module: defineModule({
+        name: 'WebAppModule',
+      }),
+      imports: Array.isArray(asyncOptions.imports) ? asyncOptions.imports : [],
+      providers: [
+        {
+          provide: WEB_APP_OPTIONS,
+          inject: Array.isArray(asyncOptions.inject) ? asyncOptions.inject : [],
+          useFactory: async (...deps) => {
+            const opts = await asyncOptions.useFactory(...deps);
+            resolvedBox.mw = createWebAppMiddleware(opts);
+            return opts;
+          },
+        },
+      ],
+      exports: [WEB_APP_OPTIONS],
+      middleware: [deferredMiddleware],
     };
   },
 };

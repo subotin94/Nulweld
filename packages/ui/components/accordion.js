@@ -4,8 +4,8 @@
  * Zero external dependencies; browser-safe.
  */
 
-import { h, createContext, useContext, useState, useRef } from '../../core/index.js';
-import { cx, unwrap, toChildren, nextInstanceId, cloneVNodeWithProps } from './shared.js';
+import { h, createContext, useContext, useState } from '../../core/index.js';
+import { cx, unwrap, toChildren, useUiId, cloneVNodeWithProps } from './shared.js';
 
 const AccordionContext = createContext(/** @type {any} */ (null));
 
@@ -36,11 +36,8 @@ export function RcAccordion(props = {}) {
     ...rest
   } = props;
 
-  const scopeRef = useRef(/** @type {string | null} */ (null));
-  if (scopeRef.current === null) {
-    scopeRef.current = nextInstanceId('rc-acc');
-  }
-  const accScope = id ? String(id) : scopeRef.current;
+  const generatedScope = useUiId('rc-acc');
+  const accScope = id ? String(id) : generatedScope;
 
   const resolvedItems = unwrap(items);
   let childAccIdx = 0;
@@ -159,11 +156,8 @@ export function RcAccordionItem(props = {}) {
   } = props;
 
   const accordion = useContext(AccordionContext);
-  const standaloneIdRef = useRef(/** @type {string | null} */ (null));
-  if (standaloneIdRef.current === null) {
-    standaloneIdRef.current = id !== undefined ? String(id) : nextInstanceId('rc-acc-item');
-  }
-  const itemId = id !== undefined ? String(id) : standaloneIdRef.current;
+  const generatedItemId = useUiId('rc-acc-item');
+  const itemId = id !== undefined ? String(id) : generatedItemId;
   const scopePrefix = accordion?.scope ? `${accordion.scope}-${itemId}` : itemId;
   const headerId = `${scopePrefix}-header`;
   const bodyId = `${scopePrefix}-body`;

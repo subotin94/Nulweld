@@ -108,7 +108,10 @@ export declare const DIALOG_TOKEN: InjectionToken<RcDialogService>;
 export declare const TOAST_TOKEN: InjectionToken<RcToastService>;
 
 export declare function applyThemeClass(themeName: string): void;
-export declare function createThemeService(initialTheme?: string): RcThemeService;
+export declare function createThemeService(
+  initialTheme?: string,
+  options?: { applyDom?: boolean },
+): RcThemeService;
 export declare function createDialogService(): RcDialogService;
 export declare function createToastService(): RcToastService;
 
@@ -381,29 +384,29 @@ export interface RcToggleProps extends RcBaseProps {
 }
 
 export interface RcRadioOption {
-  value: string;
+  value: string | number;
   label: VNodeChild;
   disabled?: boolean;
 }
 
 export interface RcRadioGroupProps extends RcBaseProps {
   name?: string;
-  value?: string | ReadonlySignal<string>;
-  options?: readonly RcRadioOption[];
+  value?: string | number | ReadonlySignal<string | number>;
+  options?: readonly RcRadioOption[] | ReadonlySignal<readonly RcRadioOption[]>;
   disabled?: boolean | ReadonlySignal<boolean>;
   size?: 'sm' | 'md';
-  onChange?: (value: string, event: Event) => void;
+  onChange?: (value: string | number, event: Event) => void;
   children?: any;
   [key: string]: any;
 }
 
 export interface RcRadioButtonProps extends RcBaseProps {
-  value?: string;
+  value?: string | number;
   checked?: boolean | ReadonlySignal<boolean>;
   disabled?: boolean | ReadonlySignal<boolean>;
   size?: 'sm' | 'md';
   label?: VNodeChild;
-  onChange?: (value: string, event: Event) => void;
+  onChange?: (value: string | number, event: Event) => void;
   children?: any;
   [key: string]: any;
 }
@@ -658,8 +661,8 @@ export interface RcDatepickerProps extends RcBaseProps {
   value?: Date | string | null | ReadonlySignal<Date | string | null>;
   defaultValue?: Date | string | null;
   mode?: 'date' | 'datetime' | 'time';
-  min?: Date | string;
-  max?: Date | string;
+  min?: Date | string | ReadonlySignal<Date | string | undefined>;
+  max?: Date | string | ReadonlySignal<Date | string | undefined>;
   disabledDate?: (date: Date) => boolean;
   minuteStep?: number;
   firstDayOfWeek?: 0 | 1;

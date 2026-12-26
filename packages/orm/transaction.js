@@ -68,14 +68,24 @@ export class TransactionHandle {
 
   /**
    * Commits the transaction and releases the underlying driver connection.
+   * If `COMMIT` fails (e.g., deferred FK violation or SQLITE_BUSY), attempts `ROLLBACK`
+   * before releasing the connection so pools and SQLite are never left in a dirty transaction state.
    */
   async commit() {
     if (this._state !== 'active') {
       throw new TransactionError(`Cannot commit transaction: already ${this._state}.`);
     }
-    this._state = 'committed';
     try {
       await this._conn.commit();
+      this._state = 'committed';
+    } catch (err) {
+      this._state = 'rolled_back';
+      try {
+        await this._conn.rollback();
+      } catch {
+        // Ignore rollback failure if DB already aborted the transaction on commit error
+      }
+      throw err;
     } finally {
       await this._releaseFn();
     }

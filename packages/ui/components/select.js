@@ -9,7 +9,7 @@ import {
   unwrap,
   toChildren,
   valuesEqual,
-  nextInstanceId,
+  useUiId,
   computeFixedOverlayStyle,
   FieldContext,
 } from './shared.js';
@@ -77,16 +77,24 @@ export function RcSelect(props = {}) {
   const hostRef = useRef(/** @type {any} */ (null));
   const triggerRef = useRef(/** @type {any} */ (null));
   const searchRef = useRef(/** @type {any} */ (null));
-  const fallbackIdRef = useRef(/** @type {string | null} */ (null));
-  if (fallbackIdRef.current === null) {
-    fallbackIdRef.current = nextInstanceId('rc-select');
-  }
+  const fallbackId = useUiId('rc-select');
 
   const isDisabled = Boolean(unwrap(disabled));
   const isOpen = open && !isDisabled;
   const resolvedValue = unwrap(value);
-  const baseId = id ? String(id) : fallbackIdRef.current;
+  const resolvedId = id ?? field?.forId;
+  const baseId = resolvedId ? String(resolvedId) : fallbackId;
   const listboxId = `${baseId}-listbox`;
+  const effectiveStatus =
+    status && status !== 'default'
+      ? status
+      : field?.invalid || field?.error
+        ? 'danger'
+        : field?.warningHint
+          ? 'warning'
+          : field?.successHint
+            ? 'success'
+            : 'default';
   /** @param {number} idx */
   const getOptionId = (idx) => `${baseId}-option-${idx}`;
 
@@ -265,11 +273,20 @@ export function RcSelect(props = {}) {
     }
   }
 
+  const effectiveActiveIndex =
+    activeIndex >= 0 && activeIndex < visibleOptions.length && !visibleOptions[activeIndex]?.disabled
+      ? activeIndex
+      : -1;
+
+  useEffect(() => {
+    if (isOpen && activeIndex >= visibleOptions.length) {
+      setActiveIndex(visibleOptions.findIndex((o) => !o.disabled));
+    }
+  }, [isOpen, activeIndex, visibleOptions.length]);
+
   const activeOption =
-    isOpen && activeIndex >= 0 && visibleOptions[activeIndex] && !visibleOptions[activeIndex].disabled
-      ? visibleOptions[activeIndex]
-      : null;
-  const activeOptionId = activeOption ? getOptionId(activeIndex) : undefined;
+    isOpen && effectiveActiveIndex >= 0 ? visibleOptions[effectiveActiveIndex] : null;
+  const activeOptionId = activeOption ? getOptionId(effectiveActiveIndex) : undefined;
 
   /** @param {any} event */
   function handleKeyDown(event) {
@@ -288,8 +305,8 @@ export function RcSelect(props = {}) {
       event.preventDefault();
       if (!isOpen) {
         openPanel();
-      } else if (activeIndex >= 0 && visibleOptions[activeIndex] && !visibleOptions[activeIndex].disabled) {
-        selectOption(visibleOptions[activeIndex].value, event);
+      } else if (activeOption) {
+        selectOption(activeOption.value, event);
       }
       return;
     }
@@ -298,8 +315,8 @@ export function RcSelect(props = {}) {
       event.preventDefault();
       if (!isOpen) {
         openPanel();
-      } else if (activeIndex >= 0 && visibleOptions[activeIndex] && !visibleOptions[activeIndex].disabled) {
-        selectOption(visibleOptions[activeIndex].value, event);
+      } else if (activeOption) {
+        selectOption(activeOption.value, event);
       }
       return;
     }
@@ -309,7 +326,7 @@ export function RcSelect(props = {}) {
       if (!isOpen) {
         openPanel();
       } else {
-        const start = activeIndex < 0 ? 0 : activeIndex + 1;
+        const start = effectiveActiveIndex < 0 ? 0 : effectiveActiveIndex + 1;
         for (let i = start; i < visibleOptions.length; i++) {
           if (!visibleOptions[i].disabled) {
             setActiveIndex(i);
@@ -326,9 +343,9 @@ export function RcSelect(props = {}) {
         openPanel();
       } else {
         const start =
-          activeIndex < 0 || activeIndex >= visibleOptions.length
+          effectiveActiveIndex < 0 || effectiveActiveIndex >= visibleOptions.length
             ? visibleOptions.length - 1
-            : activeIndex - 1;
+            : effectiveActiveIndex - 1;
         for (let i = start; i >= 0; i--) {
           if (!visibleOptions[i].disabled) {
             setActiveIndex(i);
@@ -383,7 +400,7 @@ export function RcSelect(props = {}) {
       {
         ...rest,
         ref: triggerRef,
-        id,
+        id: resolvedId,
         role: 'combobox',
         tabindex: isDisabled ? -1 : 0,
         'aria-haspopup': 'listbox',
@@ -394,14 +411,15 @@ export function RcSelect(props = {}) {
           rest['aria-labelledby'] ?? (rest['aria-label'] ? undefined : field?.labelId),
         'aria-describedby': rest['aria-describedby'] ?? field?.describedById,
         'aria-disabled': isDisabled ? 'true' : undefined,
-        'aria-invalid': status === 'danger' ? 'true' : undefined,
+        'aria-invalid':
+          rest['aria-invalid'] ?? (effectiveStatus === 'danger' || field?.invalid ? 'true' : undefined),
         class: cx(
           'rc-select',
           `rc-select-${size}`,
           isOpen && 'rc-select-open',
           isDisabled && 'rc-select-disabled',
           focused && 'rc-select-focused',
-          status && status !== 'default' && `rc-select-${status}`,
+          effectiveStatus && effectiveStatus !== 'default' && `rc-select-${effectiveStatus}`,
         ),
         onClick: togglePanel,
         onFocus: () => setFocused(true),
@@ -512,7 +530,7 @@ export function RcSelect(props = {}) {
                     'rc-select-option',
                     selected && 'rc-select-option-selected',
                     opt.disabled && 'rc-select-option-disabled',
-                    idx === activeIndex && 'rc-select-option-active',
+                    idx === effectiveActiveIndex && 'rc-select-option-active',
                   ),
                   role: 'option',
                   'aria-selected': selected ? 'true' : 'false',

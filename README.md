@@ -1,5 +1,5 @@
 <p align="left">
-  <img src="assets/logo.svg" width="56" height="56" alt="Nulweld logo" />
+  <img src="assets/logo-icon.svg" width="56" height="56" alt="Nulweld logo" />
 </p>
 
 # Nulweld
@@ -10,7 +10,7 @@
 - **First-Class Classes & Decorators end-to-end** — `@Component`, `@Signal`, `@Computed`, `@Effect`, `@Injectable`, `@Inject` on the frontend; `class-validator` / `class-transformer` DTOs (`@IsString`, `@MinLength`, `@Min`, `@IsEnum`, `@ValidateNested`, `plainToInstance`, `validate`, `classToSchema`); TypeORM-style `@Entity` / `@Column` / `@ManyToOne`; and NestJS-style `@Module` / `@Controller` / `@Get` / `@Post` / `@Body(CreateOrderDto)` / `@RequirePermissions` on the backend!
 - **Complete Reactive Core & 30/30 Fluent UI Components** — `@nulweld/web` includes `ErrorBoundary`, `Portal`, `Show`, `For`, `useCallback`, `useId`, `onMount`, and `onCleanup`; `@nulweld/ui` ships all 30 Resolve Components (`RcAutocomplete`, `RcDatepicker`, `RcFileUpload`, `RcInfiniteScroll`, `RcTree`, `RcVirtualScroll`, and 24 more) in modular `components/*.js` files!
 - **`npm start` & `npm run start:fullstack` work out of the box** — zero `npm install` step required! `npm start` launches the official Nulweld framework website & interactive docs portal (`demo/`); `npm run start:fullstack` launches the full-stack ERP Orders showcase (`demo-fullstack/`).
-- **Zero-Dep Project Scaffolding** — `nulweld init <dir> --template frontend|fullstack` scaffolds a ready-to-run, audit-clean project in seconds.
+- **Zero-Dep Project Scaffolding** — `nulweld init [dir] [--template frontend|fullstack] [--render ssr|spa|api-only] [--yes]` (or interactive TTY wizard) scaffolds a ready-to-run, audit-clean project in seconds.
 - **Publishable `@nulweld/*` npm packages** with 0 transitive dependencies and optional consumer `node_modules` ESM auto-resolution.
 
 ---
@@ -39,8 +39,8 @@ npm start
 # 2. Start the full-stack ERP Orders demo (frontend dev server + backend watcher + HTTP/WS proxy)
 npm run start:fullstack
 
-# 3. Scaffold a new zero-dependency project (frontend or fullstack)
-node packages/cli/nulweld.mjs init my-app --template fullstack
+# 3. Scaffold a new zero-dependency project (interactive wizard, or pass --template/--render/--yes)
+node packages/cli/nulweld.mjs init my-app --template fullstack --render ssr --yes
 
 # 4. Run the full test suite (Node built-in test runner)
 npm test
@@ -255,11 +255,11 @@ createApp(() => (
 
 | Command | Description |
 | --- | --- |
-| `node packages/cli/nulweld.mjs init <dir> [--template frontend\|fullstack] [--name <pkg>] [--force]` | Scaffolds a zero-dependency `frontend` or `fullstack` Nulweld project with tokens-only SCSS, `nulweld.json`, `tsconfig.json`, and working TSX/API starter code that passes `audit` out of the box. |
+| `node packages/cli/nulweld.mjs init [dir] [--template frontend\|fullstack] [--render ssr\|spa\|api-only] [--name <pkg>] [--yes] [--force]` | Interactive wizard or non-interactive scaffolder creating a zero-dependency `frontend` or `fullstack` (`ssr`/`spa`/`api-only`) project with tokens-only SCSS, `nulweld.json`, `tsconfig.json`, and audit-clean starter code. |
 | `npm start` / `node packages/cli/nulweld.mjs dev [dir=demo] [--port 3000] [--proxy http://...]` | Dev server compiling `.tsx`/`.ts` -> ESM and `.scss` -> CSS in memory, injecting import maps + SSE live reload (`/__nulweld_hmr`), SPA fallback, and strict symlink/traversal blocking. |
-| `npm run start:fullstack` / `node packages/cli/nulweld.mjs dev <dir> --api <serverEntry> [--port 3000] [--api-port 4000] [--decorators]` | Full-stack dev mode: launches frontend dev server + watched backend server child process with auto-proxy for `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and WebSocket TCP upgrades (`/ws/*`). |
-| `node packages/cli/nulweld.mjs server <entry> [--watch] [--port 4000] [--host 127.0.0.1] [--decorators]` | Runs a `@nulweld/server` entry directly with Node (`--watch` auto-restarts on edits; `--decorators` preloads `@nulweld/server/register`). |
-| `npm run build` / `node packages/cli/nulweld.mjs build [dir=demo] [--out dist] [--api <serverEntry>]` | Static hashed frontend build AND (with `--api`) ahead-of-time server compilation into `<out>/server/` (lowering decorators, stripping/transforming TS types, and bundling external local `.ts` modules for zero-overhead production startup). |
+| `npm run start:fullstack` / `node packages/cli/nulweld.mjs dev <dir> --api <serverEntry> [--ssr] [--port 3000] [--api-port 4000] [--decorators\|--no-decorators]` | Full-stack dev mode: launches frontend dev server + watched backend server child process (with optional `--ssr` live SSR + HMR proxy) and auto-proxies `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and WebSocket TCP upgrades (`/ws/*`). |
+| `node packages/cli/nulweld.mjs server <entry> [--watch] [--port 4000] [--host 127.0.0.1] [--decorators\|--no-decorators]` | Runs a `@nulweld/server` entry directly with Node (`--watch` auto-restarts on edits; auto-preloads `@nulweld/server/register` by default unless `--no-decorators` is passed). |
+| `npm run build` / `node packages/cli/nulweld.mjs build [dir=demo] [--out dist] [--api <serverEntry>]` | Static hashed frontend build (`<out>/`, or `<out>/client/` in `--api` mode) AND (with `--api`) ahead-of-time server compilation into `<out>/server/` (plus `<out>/server/ssr-manifest.json`) for isolated single-port production startup. |
 | `node packages/cli/nulweld.mjs db:generate <name> [--config <file>] [--from-db]` | Diffs `@nulweld/orm` entities against `.nulweld-orm-snapshot.json` (or live DB with `--from-db`) and writes a timestamped TypeScript migration. |
 | `node packages/cli/nulweld.mjs db:migrate [--config <file>] [--to <name>]` | Applies pending migrations via `_nulweld_migrations` with checksum verification and locking. |
 | `node packages/cli/nulweld.mjs db:revert [--config <file>] [--steps 1]` | Reverts the last applied migration(s). |

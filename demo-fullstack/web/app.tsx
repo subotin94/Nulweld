@@ -1,4 +1,15 @@
-import { createApp, h, useComputed, useEffect, useRef, useSignal } from '@nulweld/web';
+import {
+  afterViewInit,
+  createApp,
+  getSsrState,
+  h,
+  onDestroy,
+  onInit,
+  useComputed,
+  useRef,
+  useSignal,
+  useSsrState,
+} from '@nulweld/web';
 import {
   RcAlert,
   RcBadge,
@@ -307,14 +318,14 @@ function CreateOrderDialog({ customers, onClose, onCreated }: CreateOrderDialogP
   );
 }
 
-function FullstackApp() {
+export function FullstackApp() {
   const { theme, toggleTheme } = useTheme();
   const dialog = useDialog();
   const toast = useToast();
 
   const currentUser = useSignal<AuthUser | null>(null);
   const authLoading = useSignal<boolean>(false);
-  const demoMode = useSignal<boolean>(false);
+  const demoMode = useSsrState<boolean>('demoMode', false);
   const loginEmail = useSignal<string>('');
   const loginPassword = useSignal<string>('');
   const orders = useSignal<OrderDto[]>([]);
@@ -631,17 +642,24 @@ function FullstackApp() {
     });
   }
 
-  useEffect(() => {
-    let active = true;
+  const activeRef = useRef(true);
+
+  onInit(() => {
+    // Runs synchronously once on initialization (both SSR and browser)
+  });
+
+  afterViewInit(() => {
+    activeRef.current = true;
     const bootstrap = async () => {
       const seq = ++authReqSeqRef.current;
       let isDemo = false;
       try {
         const meta = await api.auth.personas();
-        if (!active || seq !== authReqSeqRef.current) return;
+        if (!activeRef.current || seq !== authReqSeqRef.current) return;
         isDemo = Boolean(meta?.demoMode);
         demoMode.value = isDemo;
       } catch {
+        if (!activeRef.current || seq !== authReqSeqRef.current) return;
         demoMode.value = false;
       }
 
@@ -652,11 +670,11 @@ function FullstackApp() {
         setAuthToken(storedToken);
         try {
           const profile = await api.auth.me();
-          if (!active || seq !== authReqSeqRef.current) return;
+          if (!activeRef.current || seq !== authReqSeqRef.current) return;
           currentUser.value = profile;
           connectLiveFeeds(storedToken);
           await refreshData(showDeleted.value);
-          if (active && seq === authReqSeqRef.current) {
+          if (activeRef.current && seq === authReqSeqRef.current) {
             authLoading.value = false;
           }
           return;
@@ -664,25 +682,26 @@ function FullstackApp() {
           // Clear expired/revoked session token
           setAuthToken(null);
           writeStoredToken(null);
-          if (active && seq === authReqSeqRef.current) {
+          if (activeRef.current && seq === authReqSeqRef.current) {
             authLoading.value = false;
           }
         }
       }
 
       // Auto-login ONLY when server explicitly signals non-production demoMode
-      if (active && seq === authReqSeqRef.current && isDemo) {
+      if (activeRef.current && seq === authReqSeqRef.current && isDemo) {
         await loginAs('admin');
       }
     };
 
     void bootstrap();
-    return () => {
-      active = false;
-      clearScheduledRefresh();
-      disconnectRealtime();
-    };
-  }, []);
+  });
+
+  onDestroy(() => {
+    activeRef.current = false;
+    clearScheduledRefresh();
+    disconnectRealtime();
+  });
 
   const liveOnline = realtimeStatus.value.ws === 'connected' || realtimeStatus.value.sse === 'connected';
   const liveLabel =
@@ -787,10 +806,13 @@ function FullstackApp() {
     <div class="fs-navbar">
       <a href="/" class="fs-navbar-brand">
         <span class="fs-navbar-mark" aria-hidden="true">
-          <svg width="28" height="28" viewBox="0 0 44 44" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <path d="M2 8.8L12.2 24V43H2V8.8Z" fill="#5BA3E6" />
-            <path d="M2 1H13.8L42 43H30.2L2 1Z" fill="#5BA3E6" />
-            <path d="M31.8 1H42V35.2L31.8 20V1Z" fill="#5BA3E6" />
+          <svg width="28" height="28" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <rect width="512" height="512" rx="96" fill="#5BA3E6" />
+            <g transform="translate(96 96) scale(7.2727)">
+              <path d="M2 8.8L12.2 24V43H2V8.8Z" fill="#FFFFFF" />
+              <path d="M2 1H13.8L42 43H30.2L2 1Z" fill="#FFFFFF" />
+              <path d="M31.8 1H42V35.2L31.8 20V1Z" fill="#FFFFFF" />
+            </g>
           </svg>
         </span>
         <span>Nulweld Full-Stack</span>
@@ -1063,15 +1085,17 @@ function FullstackApp() {
   );
 }
 
-const ui = nulweldUI({
-  theme: 'default',
-  stylesHref: '/packages/styles/nulweld-styles.css',
-});
+if (typeof document !== 'undefined') {
+  const ui = nulweldUI({
+    theme: 'default',
+    stylesHref: '/packages/styles/nulweld-styles.css',
+  });
 
-const app = createApp(FullstackApp);
-app.use(ui);
+  const app = createApp(FullstackApp);
+  app.use(ui);
 
-const mountEl = document.getElementById('app');
-if (mountEl) {
-  app.mount(mountEl);
+  const mountEl = document.getElementById('app');
+  if (mountEl) {
+    app.mount(mountEl, { hydrate: Boolean(getSsrState(undefined)) });
+  }
 }

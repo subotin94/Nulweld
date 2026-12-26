@@ -155,4 +155,15 @@ describe('@nulweld/i18n — translation, interpolation, fallback & reactivity', 
     };
     assert.throws(() => renderToString(createApp(Bad)), /requires createI18n\(\)/);
   });
+
+  it('blocks own __proto__, constructor, and prototype keys in lookupPath', () => {
+    const messages = {
+      en: JSON.parse('{"__proto__":"pwned","constructor":"bad","prototype":"bad","safe":"hello"}'),
+    };
+    const i18n = createI18n({ locale: 'en', messages });
+    assert.equal(i18n.t('safe'), 'hello');
+    assert.equal(i18n.t('__proto__'), '__proto__');
+    assert.equal(i18n.t('constructor'), 'constructor');
+    assert.equal(i18n.t('prototype'), 'prototype');
+  });
 });

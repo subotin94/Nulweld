@@ -16,7 +16,7 @@ import {
   isRenderingSSR,
   APP_BRAND,
 } from './vdom.js';
-import { effect } from './signals.js';
+import { effect, untrack } from './signals.js';
 import {
   isInjectable,
   initInstanceSignals,
@@ -103,6 +103,31 @@ export function createApp(RootComponent) {
   /** @type {Array<() => void>} */
   const cleanups = [];
 
+  /** @type {Array<() => (void | (() => void))>} */
+  const initHooks = [];
+
+  /** @type {Array<() => (void | (() => void))>} */
+  const afterViewInitHooks = [];
+
+  /** @type {Array<() => void>} */
+  const destroyHooks = [];
+
+  let initHooksRan = false;
+
+  /**
+   * Run registered `app.onInit(...)` callbacks once (idempotent across SSR & mount).
+   */
+  function runInitHooks() {
+    if (initHooksRan) return;
+    initHooksRan = true;
+    for (let i = 0; i < initHooks.length; i++) {
+      const cleanup = untrack(initHooks[i]);
+      if (typeof cleanup === 'function' && !isRenderingSSR()) {
+        cleanups.push(cleanup);
+      }
+    }
+  }
+
   /** @type {Array<{ pluginName: string, href: string }>} */
   const pendingStyles = [];
 
@@ -114,6 +139,9 @@ export function createApp(RootComponent) {
 
   /** @type {any} */
   let mountedDocument = null;
+
+  /** @type {boolean} */
+  let viewMounted = false;
 
   /**
    * Build the root VNode wrapped in `AppContext.Provider`.
@@ -300,6 +328,74 @@ export function createApp(RootComponent) {
     },
 
     /**
+     * Register an application initialization hook invoked once before mount or SSR render.
+     * May optionally return a cleanup function invoked on `app.unmount()`.
+     * @param {() => (void | (() => void))} fn
+     */
+    onInit(fn) {
+      if (typeof fn !== 'function') {
+        throw new TypeError('app.onInit(fn) expects a function.');
+      }
+      if (initHooksRan) {
+        const cleanup = untrack(fn);
+        if (typeof cleanup === 'function' && !isRenderingSSR()) {
+          cleanups.push(cleanup);
+        }
+      } else {
+        initHooks.push(fn);
+      }
+      return app;
+    },
+
+    /**
+     * Register an application hook invoked right after `app.mount(...)` / hydration completes.
+     * May optionally return a cleanup function invoked on `app.unmount()`.
+     * @param {() => (void | (() => void))} fn
+     */
+    afterViewInit(fn) {
+      if (typeof fn !== 'function') {
+        throw new TypeError('app.afterViewInit(fn) expects a function.');
+      }
+      if (viewMounted) {
+        const cleanup = untrack(fn);
+        if (typeof cleanup === 'function') {
+          cleanups.push(cleanup);
+        }
+      } else {
+        afterViewInitHooks.push(fn);
+      }
+      return app;
+    },
+
+    /**
+     * Alias for `app.afterViewInit(fn)`.
+     * @param {() => (void | (() => void))} fn
+     */
+    onMount(fn) {
+      return app.afterViewInit(fn);
+    },
+
+    /**
+     * Register an application destruction hook invoked during `app.unmount()`.
+     * @param {() => void} fn
+     */
+    onDestroy(fn) {
+      if (typeof fn !== 'function') {
+        throw new TypeError('app.onDestroy(fn) expects a function.');
+      }
+      destroyHooks.push(fn);
+      return app;
+    },
+
+    /**
+     * Alias for `app.onDestroy(fn)`.
+     * @param {() => void} fn
+     */
+    onUnmount(fn) {
+      return app.onDestroy(fn);
+    },
+
+    /**
      * Mount the application into a DOM element or CSS selector.
      * @param {string | any} target
      * @param {{ hydrate?: boolean }} [options]
@@ -316,38 +412,74 @@ export function createApp(RootComponent) {
         throw new Error(`Mount target not found: ${String(target)}`);
       }
 
+      runInitHooks();
+
+      const doc = container.ownerDocument || (typeof document !== 'undefined' ? document : null);
+      const prevServiceCleanupsLen = serviceCleanups.length;
+      const pendingDeferred = deferredServiceEffects.splice(0);
       mountedContainer = container;
-      mountedDocument = container.ownerDocument || (typeof document !== 'undefined' ? document : null);
+      mountedDocument = doc;
+      viewMounted = false;
 
-      adoptPendingStyles(mountedDocument);
+      try {
+        adoptPendingStyles(doc);
 
-      if (deferredServiceEffects.length > 0) {
-        const pending = deferredServiceEffects.splice(0);
-        for (let i = 0; i < pending.length; i++) {
-          const { instance, effectKeys } = pending[i];
-          for (let j = 0; j < effectKeys.length; j++) {
-            const methodKey = effectKeys[j];
-            if (typeof instance[methodKey] === 'function') {
-              serviceCleanups.push(effect(() => instance[methodKey]()));
+        if (pendingDeferred.length > 0) {
+          for (let i = 0; i < pendingDeferred.length; i++) {
+            const { instance, effectKeys } = pendingDeferred[i];
+            for (let j = 0; j < effectKeys.length; j++) {
+              const methodKey = effectKeys[j];
+              if (typeof instance[methodKey] === 'function') {
+                serviceCleanups.push(effect(() => instance[methodKey]()));
+              }
             }
           }
         }
+
+        const rootVNode = createRootVNode();
+        if (options && options.hydrate) {
+          hydrate(rootVNode, container);
+        } else {
+          render(rootVNode, container);
+        }
+      } catch (err) {
+        while (serviceCleanups.length > prevServiceCleanupsLen) {
+          const fn = serviceCleanups.pop();
+          if (fn) {
+            try {
+              fn();
+            } catch {}
+          }
+        }
+        if (pendingDeferred.length > 0) {
+          deferredServiceEffects.unshift(...pendingDeferred);
+        }
+        if (doc && adoptedHrefs.size > 0) {
+          releaseStylesheets(doc, adoptedHrefs);
+        }
+        mountedContainer = null;
+        mountedDocument = null;
+        viewMounted = false;
+        throw err;
       }
 
-      const rootVNode = createRootVNode();
-      if (options && options.hydrate) {
-        hydrate(rootVNode, container);
-      } else {
-        render(rootVNode, container);
+      viewMounted = true;
+      const pendingAfterView = afterViewInitHooks.splice(0);
+      for (let i = 0; i < pendingAfterView.length; i++) {
+        const cleanup = untrack(pendingAfterView[i]);
+        if (typeof cleanup === 'function') {
+          cleanups.push(cleanup);
+        }
       }
 
       return app;
     },
 
     /**
-     * Unmount the rendered VDOM tree, release adopted stylesheets, and run plugin cleanups in reverse order.
+     * Unmount the rendered VDOM tree, release adopted stylesheets, and run destroy/plugin cleanups in reverse order.
      */
     unmount() {
+      viewMounted = false;
       if (mountedContainer) {
         render(null, mountedContainer);
         mountedContainer = null;
@@ -356,26 +488,34 @@ export function createApp(RootComponent) {
         releaseStylesheets(mountedDocument, adoptedHrefs);
         mountedDocument = null;
       }
+      while (destroyHooks.length > 0) {
+        const fn = destroyHooks.pop();
+        if (fn) untrack(fn);
+      }
       while (serviceCleanups.length > 0) {
         const fn = serviceCleanups.pop();
-        if (fn) fn();
+        if (fn) untrack(fn);
       }
       while (cleanups.length > 0) {
         const fn = cleanups.pop();
-        if (fn) fn();
+        if (fn) untrack(fn);
       }
+      initHooksRan = false;
     },
 
     /**
      * Server-side render this app (with all registered plugins and providers active) to an HTML string.
+     * @param {{ ssrState?: any }} [options]
      * @returns {string}
      */
-    renderToString() {
-      return renderToString(createRootVNode());
+    renderToString(options) {
+      return renderToString(app, options);
     },
 
     /** @internal */
     _createRootVNode: createRootVNode,
+    /** @internal */
+    _runInitHooks: runInitHooks,
   };
 
   return app;

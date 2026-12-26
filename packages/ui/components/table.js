@@ -170,7 +170,31 @@ export function RcTable(props = {}) {
                   class: cx('rc-row', onRowClick && 'rc-row-clickable'),
                   style: onRowClick ? { cursor: 'pointer' } : undefined,
                   tabindex: onRowClick ? 0 : undefined,
-                  onClick: onRowClick ? () => onRowClick(row) : undefined,
+                  onClick: onRowClick
+                    ? (/** @type {any} */ e) => {
+                        let node = e?.target;
+                        while (node && node !== e?.currentTarget) {
+                          const tag = typeof node.tagName === 'string' ? node.tagName.toUpperCase() : '';
+                          const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
+                          if (
+                            tag === 'BUTTON' ||
+                            tag === 'A' ||
+                            tag === 'INPUT' ||
+                            tag === 'SELECT' ||
+                            tag === 'TEXTAREA' ||
+                            tag === 'LABEL' ||
+                            role === 'button' ||
+                            role === 'link' ||
+                            role === 'checkbox' ||
+                            role === 'switch'
+                          ) {
+                            return;
+                          }
+                          node = node.parentNode;
+                        }
+                        onRowClick(row);
+                      }
+                    : undefined,
                   onKeyDown: onRowClick
                     ? (/** @type {any} */ e) => {
                         if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) {

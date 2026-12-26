@@ -3,8 +3,8 @@
  * `RcTooltip` — Resolve tooltip wrapper (`rc-tooltip-panel` + `.rc-tooltip-bubble`).
  */
 
-import { h, useState, useEffect, useRef } from '../../core/index.js';
-import { cx, unwrap, toChildren, nextInstanceId, cloneVNodeWithProps } from './shared.js';
+import { h, useState, useEffect } from '../../core/index.js';
+import { cx, unwrap, toChildren, useUiId, cloneVNodeWithProps } from './shared.js';
 
 /**
  * Resolve tooltip wrapper displaying `<span class="rc-tooltip-panel rc-tooltip-overlay rc-tooltip-overlay-${position}">`
@@ -33,11 +33,7 @@ export function RcTooltip(props = { text: '' }) {
   } = props;
 
   const [visible, setVisible] = useState(false);
-  const tooltipIdRef = useRef(/** @type {string | null} */ (null));
-  if (tooltipIdRef.current === null) {
-    tooltipIdRef.current = nextInstanceId('rc-tooltip');
-  }
-  const tooltipId = tooltipIdRef.current;
+  const tooltipId = useUiId('rc-tooltip');
 
   const resolvedText = unwrap(text);
   const hasText =

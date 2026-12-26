@@ -14,6 +14,7 @@ import {
   hasUnsafeRawPath,
   extractImportSpecifiers,
 } from '../../packages/cli/nulweld.mjs';
+import { compileTsx } from '../../packages/cli/tsx-compiler.mjs';
 
 const tempDirs = [];
 
@@ -1029,5 +1030,42 @@ describe('CLI regression suite — symlink escapes, XSS escaping, add hardening,
     } finally {
       await dev.close();
     }
+  });
+
+  it('enforces strengthened audit checks (prepublishOnly, engines.node, web/*.mjs, eval/new Function/innerHTML/getBuiltinModule, CSS CDN/colors) and rejects unterminated escaped strings in tsx-compiler', () => {
+    const ws = makeTempDir('audit-strict-');
+    const write = (rel, content) => {
+      const full = path.join(ws, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    };
+    write('nulweld.json', JSON.stringify({ imports: { '@nulweld/web': '/packages/core/index.js' } }));
+    write(
+      'package.json',
+      JSON.stringify({
+        name: '@nulweld/sample',
+        engines: { node: '>=18.0.0' },
+        scripts: { prepublishOnly: 'echo sneaky' },
+        dependencies: {},
+        devDependencies: {},
+      }),
+    );
+    write('web/leak.mjs', "import fs from 'node:fs'; const b = process.getBuiltinModule('node:fs'); export { fs, b };\n");
+    write('web/sinks.js', "export function bad(el) { el.innerHTML = 'x'; eval('1'); return new Function('return 1'); }\n");
+    write('demo/bad.scss', "@import url('https://cdn.example.com/a.css');\n.box { color: #ff0000; }\n");
+
+    const res = auditProject({ dir: ws, silent: true });
+    assert.equal(res.ok, false);
+    const types = new Set(res.violations.map((v) => v.type));
+    assert.ok(types.has('invalid_engines_node'));
+    assert.ok(types.has('forbidden_install_script'));
+    assert.ok(types.has('unmapped_import'));
+    assert.ok(types.has('browser_node_builtin'));
+    assert.ok(types.has('forbidden_security_sink'));
+    assert.ok(types.has('external_cdn_asset'));
+    assert.ok(types.has('hardcoded_color'));
+
+    // Unterminated string ending in escaped quote `'abc\'` must throw syntaxError in compileTsx
+    assert.throws(() => compileTsx("const s = 'abc\\'", 'bad.tsx'), /Unterminated string literal/i);
   });
 });

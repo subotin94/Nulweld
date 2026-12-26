@@ -18,6 +18,7 @@ export const PIPES_META = Symbol.for('nulweld.pipes');
 export const FILTERS_META = Symbol.for('nulweld.filters');
 export const ROUTE_META = Symbol.for('nulweld.routeMeta');
 export const GATEWAY_META = Symbol.for('nulweld.gateway');
+export const LIFECYCLE_META = Symbol.for('nulweld.lifecycle');
 
 export const ROUTE_META_KEYS = Object.freeze({
   PUBLIC: 'isPublic',
@@ -446,4 +447,56 @@ export function getRouteCustomMeta(target, propertyKey) {
   }
 
   return merged;
+}
+
+/**
+ * Record a decorated lifecycle hook method (`@OnModuleInit`, `@OnInit`, `@OnApplicationBootstrap`,
+ * `@BeforeApplicationShutdown`, `@OnModuleDestroy`, `@OnDestroy`, `@OnApplicationShutdown`)
+ * on a class constructor (`Symbol.for('nulweld.lifecycle')`).
+ * @param {any} target
+ * @param {string} phase
+ * @param {string | symbol} propertyKey
+ */
+export function addLifecycleMetadata(target, phase, propertyKey) {
+  const ctor = resolveMetaTarget(target);
+  const existing = getOwnMeta(ctor, LIFECYCLE_META);
+  /** @type {Record<string, Array<string | symbol>>} */
+  const map = existing && typeof existing === 'object' ? { ...existing } : {};
+  const prev = Array.isArray(map[phase]) ? [...map[phase]] : [];
+  if (!prev.includes(propertyKey)) {
+    prev.push(propertyKey);
+  }
+  map[phase] = prev;
+  setOwnMeta(ctor, LIFECYCLE_META, map);
+  return map;
+}
+
+/**
+ * Read decorated lifecycle hook method keys for a given phase across a class prototype chain.
+ * @param {any} target
+ * @param {string} phase
+ * @returns {Array<string | symbol>}
+ */
+export function getLifecycleMetadata(target, phase) {
+  if (!target) return [];
+  const ctor = resolveMetaTarget(target);
+  /** @type {Array<string | symbol>} */
+  const out = [];
+  /** @type {Function[]} */
+  const chain = [];
+  let cur = typeof ctor === 'function' ? ctor : null;
+  while (cur && cur !== Function.prototype && cur !== Object.prototype) {
+    chain.unshift(cur);
+    cur = Object.getPrototypeOf(cur);
+  }
+  for (let i = 0; i < chain.length; i++) {
+    const meta = getOwnMeta(chain[i], LIFECYCLE_META);
+    const list = meta && typeof meta === 'object' ? meta[phase] : null;
+    if (Array.isArray(list)) {
+      for (let j = 0; j < list.length; j++) {
+        if (!out.includes(list[j])) out.push(list[j]);
+      }
+    }
+  }
+  return out;
 }

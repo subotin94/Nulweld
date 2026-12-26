@@ -68,6 +68,7 @@ class SqliteConnection {
   constructor(driver) {
     this._driver = driver;
     this._released = false;
+    this._inTransaction = false;
   }
 
   _assertOpen() {
@@ -102,16 +103,22 @@ class SqliteConnection {
   async begin(opts = {}) {
     this._assertOpen();
     this._driver._execRaw(opts.immediate ? 'BEGIN IMMEDIATE' : 'BEGIN');
+    this._inTransaction = true;
   }
 
   async commit() {
     this._assertOpen();
     this._driver._execRaw('COMMIT');
+    this._inTransaction = false;
   }
 
   async rollback() {
     this._assertOpen();
-    this._driver._execRaw('ROLLBACK');
+    try {
+      this._driver._execRaw('ROLLBACK');
+    } finally {
+      this._inTransaction = false;
+    }
   }
 
   /**
@@ -436,6 +443,16 @@ export class SqliteDriver {
    */
   releaseConnection(conn) {
     if (!conn || conn._released) return;
+    if (conn._inTransaction) {
+      conn._inTransaction = false;
+      try {
+        if (this._db) {
+          this._execRaw('ROLLBACK');
+        }
+      } catch {
+        // Ignore if SQLite already auto-rolled-back
+      }
+    }
     conn._released = true;
     const next = this._waitQueue.shift();
     if (next) {

@@ -25,13 +25,37 @@ const HTTP2_FORBIDDEN_HEADERS = new Set([
  */
 function buildH2RequestUrl(protocol, rawAuthority, rawUrl) {
   if (/^https?:\/\//i.test(rawUrl)) {
+    let parsed;
     try {
-      return new URL(rawUrl).href;
+      parsed = new URL(rawUrl);
     } catch {
       const err = new Error('Invalid absolute request URL');
       /** @type {any} */ (err).status = 400;
       throw err;
     }
+    const authStr = Array.isArray(rawAuthority) ? rawAuthority[0] : rawAuthority;
+    if (authStr !== undefined) {
+      const authority = String(authStr).trim();
+      if (!authority || /[\s/\\?#@\x00-\x1f\x7f]/.test(authority)) {
+        const err = new Error('Invalid :authority or Host header');
+        /** @type {any} */ (err).status = 400;
+        throw err;
+      }
+      try {
+        const expectedHost = new URL(`${parsed.protocol}//${authority}`).host.toLowerCase();
+        if (parsed.host.toLowerCase() !== expectedHost) {
+          const err = new Error('Absolute request URL authority does not match :authority header');
+          /** @type {any} */ (err).status = 400;
+          throw err;
+        }
+      } catch (err) {
+        if (/** @type {any} */ (err)?.status === 400) throw err;
+        const bad = new Error('Invalid :authority or Host header');
+        /** @type {any} */ (bad).status = 400;
+        throw bad;
+      }
+    }
+    return parsed.href;
   }
   const authStr = Array.isArray(rawAuthority) ? rawAuthority[0] : rawAuthority;
   const authority = String(authStr || '127.0.0.1').trim();

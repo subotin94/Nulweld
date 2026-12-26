@@ -301,27 +301,44 @@ function skipWsAndComments(src, p) {
 }
 
 /**
+ * Scan a string literal (`'...'` or `"..."`) starting at `p`, reporting both end offset and termination.
+ * @param {string} src
+ * @param {number} p
+ * @returns {{ end: number, terminated: boolean }}
+ */
+function scanStringEnd(src, p) {
+  const quote = src.charCodeAt(p);
+  p++;
+  const len = src.length;
+  while (p < len) {
+    const ch = src.charCodeAt(p);
+    if (ch === 92) { // backslash escape (including escaped newline line continuation)
+      if (p + 1 < len && src.charCodeAt(p + 1) === 13 && p + 2 < len && src.charCodeAt(p + 2) === 10) {
+        p += 3;
+      } else {
+        p += 2;
+      }
+      continue;
+    }
+    if (ch === 10 || ch === 13) {
+      return { end: p, terminated: false };
+    }
+    if (ch === quote) {
+      return { end: p + 1, terminated: true };
+    }
+    p++;
+  }
+  return { end: len, terminated: false };
+}
+
+/**
  * Skip a string literal (`'...'` or `"..."`) starting at `p`.
  * @param {string} src
  * @param {number} p
  * @returns {number}
  */
 function skipString(src, p) {
-  const quote = src.charCodeAt(p);
-  p++;
-  const len = src.length;
-  while (p < len) {
-    const ch = src.charCodeAt(p);
-    if (ch === 92) { // backslash
-      p += 2;
-      continue;
-    }
-    if (ch === quote) {
-      return p + 1;
-    }
-    p++;
-  }
-  return len;
+  return scanStringEnd(src, p).end;
 }
 
 /**
@@ -975,8 +992,8 @@ class TsxTransformer {
       // String literal `'...'` or `"..."`
       if (ch === 34 || ch === 39) {
         hasTokens = true;
-        const end = skipString(src, this.pos);
-        if (end >= len && src.charCodeAt(len - 1) !== ch) {
+        const { end, terminated } = scanStringEnd(src, this.pos);
+        if (!terminated) {
           this.syntaxError('Unterminated string literal', startPos);
         }
         out += src.slice(startPos, end);

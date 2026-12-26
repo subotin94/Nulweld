@@ -821,6 +821,7 @@ test('demo-fullstack: DevTools portal & manifest, Admin Panel RBAC/no passwordHa
     assert.equal(appTsxSource.includes('Viewer123!'), false, 'app.tsx must NOT embed hardcoded demo passwords');
     assert.equal(apiTsSource.includes('?token='), false, 'api.ts must NOT pass JWTs via ?token= query strings');
     assert.ok(appTsxSource.includes('useRef<RealtimeConnectionHandle | null>(null)'), 'app.tsx must store realtime handle in useRef');
+    assert.ok(appTsxSource.includes('const activeRef = useRef(true)'), 'app.tsx must store async unmount cancellation flag in useRef');
 
     const compiledAppJs = compileTsx(appTsxSource, 'demo-fullstack/web/app.tsx');
     assert.ok(compiledAppJs.includes('import { h, Fragment } from "@nulweld/web"') || compiledAppJs.includes('h('));
@@ -849,7 +850,12 @@ test('demo-fullstack: production startup guards (JWT_SECRET, disabled demo seed/
   delete process.env.JWT_SECRET;
 
   try {
-    // 1. Missing, short, or default dev JWT_SECRET throws immediately in production
+    // 1. Dynamic import of app.module.ts under NODE_ENV=production without JWT_SECRET in env must NOT throw at import time
+    const freshMod = await import(`../../demo-fullstack/server/app.module.ts?prodImport=${Date.now()}`);
+    assert.equal(typeof freshMod.createFullstackApp, 'function');
+    assert.equal(freshMod.AppModule, null);
+
+    // 2. Missing, short, or default dev JWT_SECRET throws immediately in production when booting
     assert.throws(() => resolveJwtSecret(), /JWT_SECRET/);
     assert.throws(() => resolveJwtSecret('too-short'), /JWT_SECRET/);
     assert.throws(() => resolveJwtSecret('nulweld-fullstack-demo-dev-secret-hs256-32bytes!'), /JWT_SECRET/);

@@ -10,12 +10,15 @@ import {
   createReactiveScope,
   cancelTask,
   flushPending,
+  beginCommitBatch,
+  endCommitBatch,
 } from './signals.js';
 import {
   VDOM_INSTANCE_LINK,
   isClassComponent,
   getComponentMeta,
   getEffectsMeta,
+  hasCustomLifecycle,
 } from './component.js';
 import {
   Fragment,
@@ -41,6 +44,7 @@ import {
   renderState,
   queueComponentEffects,
   createClassComponentInstance,
+  runClassInitLifecycle,
 } from './hooks.js';
 import {
   ROOTS,
@@ -84,6 +88,25 @@ function disposeHydratedComponents(components) {
     cancelTask(comp.pendingTask);
     comp.pendingTask = null;
     if (comp.scope) comp.scope.dispose();
+    if (comp.initCleanup) {
+      const fn = comp.initCleanup;
+      comp.initCleanup = null;
+      try {
+        untrack(fn);
+      } catch {}
+    }
+    if (Array.isArray(comp.effectSlots)) {
+      for (let j = comp.effectSlots.length - 1; j >= 0; j--) {
+        const slot = comp.effectSlots[j];
+        if (slot && slot.kind === 'init' && slot.cleanup) {
+          const fn = slot.cleanup;
+          slot.cleanup = null;
+          try {
+            untrack(fn);
+          } catch {}
+        }
+      }
+    }
     if (comp.isClass && comp.classInstance) {
       comp.classInstance[VDOM_INSTANCE_LINK] = null;
     }
@@ -345,7 +368,9 @@ export function hydrateNode(
       ref: item.ref,
       classInstance: null,
       classEffectDisposers: [],
+      initCleanup: null,
       mountCleanup: null,
+      afterViewInitCleanup: null,
       adoptedStyles: new Set(),
       styleDoc: doc,
       hooks: [],
@@ -378,6 +403,11 @@ export function hydrateNode(
         const classInstance = createClassComponentInstance(item.type, item.props, context);
         classInstance[VDOM_INSTANCE_LINK] = inst;
         inst.classInstance = classInstance;
+        inst.initCleanup = runClassInitLifecycle(classInstance, item.props);
+        if (inst.pendingTask) {
+          cancelTask(inst.pendingTask);
+          inst.pendingTask = null;
+        }
         rendered = inst.scope.run(() => normalizeRenderResult(classInstance.render()));
       } else {
         rendered = inst.scope.run(() => normalizeRenderResult(item.type(item.props)));
@@ -407,36 +437,57 @@ export function hydrateNode(
       }
       const compMeta = getComponentMeta(item.type);
       const effectKeys = getEffectsMeta(item.type);
-      renderState.commitEffects.push(() => {
-        if (inst.unmounted) return;
-        if (compMeta && compMeta.styles.length > 0 && doc) {
-          for (let i = 0; i < compMeta.styles.length; i++) {
-            adoptStylesheet(doc, compMeta.styles[i], item.type.name || 'Component', inst.adoptedStyles);
-          }
-        }
-        if (typeof classInstance.onMount === 'function') {
-          const cleanup = classInstance.onMount();
-          if (typeof cleanup === 'function') {
-            if (inst.unmounted) {
-              cleanup();
-              return;
+      const hasStyles = Boolean(compMeta && compMeta.styles.length > 0 && doc);
+      const hasOnMount = hasCustomLifecycle(classInstance, 'onMount');
+      const hasAfterViewInit = hasCustomLifecycle(classInstance, 'afterViewInit');
+      const hasAfterViewChecked = hasCustomLifecycle(classInstance, 'afterViewChecked');
+      if (hasStyles || hasOnMount || hasAfterViewInit || hasAfterViewChecked || effectKeys.length > 0) {
+        renderState.commitEffects.push(() => {
+          if (inst.unmounted) return;
+          if (hasStyles) {
+            for (let i = 0; i < compMeta.styles.length; i++) {
+              adoptStylesheet(doc, compMeta.styles[i], item.type.name || 'Component', inst.adoptedStyles);
             }
-            inst.mountCleanup = cleanup;
           }
-        }
-        if (inst.unmounted) return;
-        for (let i = 0; i < effectKeys.length; i++) {
-          const methodKey = effectKeys[i];
-          if (typeof classInstance[methodKey] === 'function') {
-            const dispose = effect(() => classInstance[methodKey]());
-            if (inst.unmounted) {
-              dispose();
-              return;
+          if (hasOnMount) {
+            const cleanup = classInstance.onMount();
+            if (typeof cleanup === 'function') {
+              if (inst.unmounted) {
+                cleanup();
+                return;
+              }
+              inst.mountCleanup = cleanup;
             }
-            inst.classEffectDisposers.push(dispose);
           }
-        }
-      });
+          if (inst.unmounted) return;
+          if (hasAfterViewInit) {
+            const cleanup = classInstance.afterViewInit();
+            if (typeof cleanup === 'function') {
+              if (inst.unmounted) {
+                cleanup();
+                return;
+              }
+              inst.afterViewInitCleanup = cleanup;
+            }
+          }
+          if (inst.unmounted) return;
+          if (hasAfterViewChecked) {
+            classInstance.afterViewChecked();
+          }
+          if (inst.unmounted) return;
+          for (let i = 0; i < effectKeys.length; i++) {
+            const methodKey = effectKeys[i];
+            if (typeof classInstance[methodKey] === 'function') {
+              const dispose = effect(() => classInstance[methodKey]());
+              if (inst.unmounted) {
+                dispose();
+                return;
+              }
+              inst.classEffectDisposers.push(dispose);
+            }
+          }
+        });
+      }
     }
     queueComponentEffects(inst);
     return inst;
@@ -591,6 +642,7 @@ export function hydrate(vnode, container) {
   renderState.inDeterministicIdPass = true;
   renderState.hydrationIdCounter = 0;
   renderState.commitDepth++;
+  beginCommitBatch();
 
   let hydratedInstance = null;
   let mismatched = false;
@@ -630,6 +682,7 @@ export function hydrate(vnode, container) {
     renderState.inDeterministicIdPass = prevDeterministic;
     renderState.hydrationIdCounter = prevHydrationIdCounter;
     renderState.commitDepth--;
+    endCommitBatch();
     if (failed) {
       renderState.commitEffects = savedCommitEffects;
     }
@@ -648,12 +701,14 @@ export function hydrate(vnode, container) {
     // Mount deferred portals cleanly now that hydration succeeded (with enclosing ErrorBoundary protection)
     if (hydratedPortals.length > 0) {
       renderState.commitDepth++;
+      beginCommitBatch();
       try {
         for (let i = 0; i < hydratedPortals.length; i++) {
           hydratedPortals[i]();
         }
       } finally {
         renderState.commitDepth--;
+        endCommitBatch();
       }
     }
 

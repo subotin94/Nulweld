@@ -9,6 +9,7 @@ import {
   CONTROLLER_META,
   INJECTABLE_META,
   MODULE_META,
+  getLifecycleMetadata,
   getMeta,
   setOwnMeta,
 } from './metadata.js';
@@ -63,6 +64,36 @@ export class CircularDependencyError extends Error {
   }
 }
 
+const LIFECYCLE_HOOK_NAMES = [
+  'onModuleInit',
+  'onInit',
+  'onApplicationBootstrap',
+  'beforeApplicationShutdown',
+  'onModuleDestroy',
+  'onDestroy',
+  'onApplicationShutdown',
+];
+
+/**
+ * Extract lifecycle hook methods attached directly to a `defineModule`/`defineService`/`defineController`
+ * descriptor object, returning a lightweight hook-holder object or `null` if none are set.
+ * @param {any} obj
+ */
+function extractDescriptorLifecycleHooks(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  /** @type {Record<string, Function>} */
+  const hooks = {};
+  let hasAny = false;
+  for (let i = 0; i < LIFECYCLE_HOOK_NAMES.length; i++) {
+    const name = LIFECYCLE_HOOK_NAMES[i];
+    if (typeof obj[name] === 'function') {
+      hooks[name] = obj[name].bind(obj);
+      hasAny = true;
+    }
+  }
+  return hasAny ? hooks : null;
+}
+
 /**
  * Define a zero-compile Nulweld Server module (`defineModule`).
  * @param {{
@@ -74,6 +105,13 @@ export class CircularDependencyError extends Error {
  *   global?: boolean,
  *   middleware?: any[],
  *   gateways?: any[],
+ *   onModuleInit?: () => any,
+ *   onInit?: () => any,
+ *   onApplicationBootstrap?: () => any,
+ *   beforeApplicationShutdown?: (signal?: string) => any,
+ *   onModuleDestroy?: () => any,
+ *   onDestroy?: () => any,
+ *   onApplicationShutdown?: (signal?: string) => any,
  * }} definition
  */
 export function defineModule(definition) {
@@ -90,6 +128,13 @@ export function defineModule(definition) {
     global: Boolean(definition.global),
     middleware: Array.isArray(definition.middleware) ? [...definition.middleware] : [],
     gateways: Array.isArray(definition.gateways) ? [...definition.gateways] : [],
+    onModuleInit: definition.onModuleInit,
+    onInit: definition.onInit,
+    onApplicationBootstrap: definition.onApplicationBootstrap,
+    beforeApplicationShutdown: definition.beforeApplicationShutdown,
+    onModuleDestroy: definition.onModuleDestroy,
+    onDestroy: definition.onDestroy,
+    onApplicationShutdown: definition.onApplicationShutdown,
   };
   setOwnMeta(mod, MODULE_META, mod);
   return mod;
@@ -111,9 +156,15 @@ function extractModuleDefinition(rawMod) {
   // DynamicModule: { module: ClassOrDescriptor, imports?, providers?, controllers?, exports?, global? }
   if (typeof mod === 'object' && !mod[MODULE_DESCRIPTOR_BRAND] && mod.module) {
     const base = extractModuleDefinition(mod.module);
+    const modHooks = extractDescriptorLifecycleHooks(mod);
+    const baseHooksList = Array.isArray(base.descriptorHooks)
+      ? base.descriptorHooks
+      : (base.descriptorHooks ? [base.descriptorHooks] : []);
+    const mergedHooksList = modHooks ? [...baseHooksList, modHooks] : baseHooksList;
     return {
       key: mod, // distinct per dynamic module instance so multiple forFeature() calls coexist
       moduleClass: typeof mod.module === 'function' ? mod.module : base.moduleClass,
+      descriptorHooks: mergedHooksList.length > 0 ? mergedHooksList : null,
       name: mod.name || base.name,
       global: Boolean(mod.global ?? base.global),
       imports: [...base.imports, ...(Array.isArray(mod.imports) ? mod.imports : [])],
@@ -129,6 +180,7 @@ function extractModuleDefinition(rawMod) {
     return {
       key: mod,
       moduleClass: null,
+      descriptorHooks: extractDescriptorLifecycleHooks(mod),
       name: mod.name || 'AnonymousModule',
       global: Boolean(mod.global),
       imports: Array.isArray(mod.imports) ? mod.imports : [],
@@ -200,6 +252,7 @@ function normalizeProvider(rawProvider, moduleNode) {
       inject: [],
       scope: rawProvider.scope || Scope.SINGLETON,
       moduleNode,
+      descriptorHooks: extractDescriptorLifecycleHooks(rawProvider),
       instance: undefined,
       initialized: false,
     };
@@ -335,9 +388,43 @@ export class ModuleContainer {
     this.moduleMiddlewares = [];
     /** @type {Array<{ moduleNode: any, instance: any }>} */
     this._lifecycleInstances = [];
+    /** @type {Record<string, Array<(arg?: any) => any>>} */
+    this._appLifecycleHooks = {
+      onModuleInit: [],
+      onApplicationBootstrap: [],
+      beforeApplicationShutdown: [],
+      onModuleDestroy: [],
+      onApplicationShutdown: [],
+    };
 
+    this._moduleInitRan = false;
     this._bootstrapped = false;
     this._shutDown = false;
+  }
+
+  /**
+   * Register an application-level lifecycle callback for a specific phase.
+   * @param {'onModuleInit' | 'onApplicationBootstrap' | 'beforeApplicationShutdown' | 'onModuleDestroy' | 'onApplicationShutdown'} phase
+   * @param {(arg?: any) => any} fn
+   */
+  registerAppLifecycleHook(phase, fn) {
+    if (typeof fn !== 'function') {
+      throw new TypeError(`Lifecycle hook for "${phase}" must be a function.`);
+    }
+    if (!this._appLifecycleHooks[phase]) {
+      throw new TypeError(`Unknown lifecycle phase: "${phase}"`);
+    }
+    if (phase === 'onModuleInit' && this._moduleInitRan) {
+      throw new Error(
+        'Cannot register "onModuleInit" hook after module initialization has already executed. Pass { autoInit: false } to createServer() before registering init/bootstrap hooks.',
+      );
+    }
+    if (phase === 'onApplicationBootstrap' && this._bootstrapped) {
+      throw new Error(
+        'Cannot register "onApplicationBootstrap" hook after application bootstrap has already executed. Pass { autoInit: false } to createServer() before registering init/bootstrap hooks.',
+      );
+    }
+    this._appLifecycleHooks[phase].push(fn);
   }
 
   /**
@@ -380,8 +467,14 @@ export class ModuleContainer {
     // 6. Instantiate all SINGLETON providers in topological order:
     //    First values/factories (which may be async), then classes, then module instances & controllers.
     for (const modNode of this.topologicalModules) {
-      // Pass A: factories & singleton aliases
+      // Pass A: useValue instances, factories & singleton aliases
       for (const rec of modNode.providers.values()) {
+        if (rec.kind === 'value') {
+          if (modNode !== this.coreModule && rec.instance && typeof rec.instance === 'object') {
+            this._trackLifecycleInstance(modNode, rec.instance);
+          }
+          continue;
+        }
         if (rec.kind === 'alias') {
           const targetRec = this._resolveAliasTarget(rec);
           if (targetRec && targetRec.scope === Scope.SINGLETON && !targetRec.initialized) {
@@ -399,11 +492,19 @@ export class ModuleContainer {
           await this.resolveAsync(rec.token, modNode);
         }
       }
-      // Pass C: module class instance itself (if decorated class has lifecycle hooks)
+      // Pass C: module class instance itself (or defineModule / DynamicModule descriptor lifecycle hooks)
       if (modNode.moduleClass && !modNode.moduleInstance) {
         const modStack = [{ token: modNode.moduleClass, name: modNode.name, scope: Scope.SINGLETON }];
         modNode.moduleInstance = await this.instantiateClassAsync(modNode.moduleClass, modNode, modStack);
         this._trackLifecycleInstance(modNode, modNode.moduleInstance);
+      }
+      if (modNode.descriptorHooks) {
+        const hooksList = Array.isArray(modNode.descriptorHooks)
+          ? modNode.descriptorHooks
+          : [modNode.descriptorHooks];
+        for (const hooksObj of hooksList) {
+          this._trackLifecycleInstance(modNode, hooksObj);
+        }
       }
     }
 
@@ -411,14 +512,29 @@ export class ModuleContainer {
     for (const modNode of this.topologicalModules) {
       for (const ctrlDef of modNode.controllers) {
         let instance = null;
+        let setupResult = undefined;
         if (typeof ctrlDef === 'function') {
           const ctrlStack = [{ token: ctrlDef, name: ctrlDef.name || 'Controller', scope: Scope.SINGLETON }];
           instance = await this.instantiateClassAsync(ctrlDef, modNode, ctrlStack);
           this._trackLifecycleInstance(modNode, instance);
         } else if (ctrlDef && typeof ctrlDef === 'object') {
           instance = ctrlDef;
+          const descHooks = extractDescriptorLifecycleHooks(ctrlDef);
+          if (descHooks) {
+            this._trackLifecycleInstance(modNode, descHooks);
+          }
+          if (typeof ctrlDef.setup === 'function') {
+            const ctrlStack = [{ token: ctrlDef, name: ctrlDef.name || 'Controller', scope: Scope.SINGLETON }];
+            setupResult = runInInjectionContext(
+              (t, o) => this.resolveSync(t, modNode, o, ctrlStack),
+              () => ctrlDef.setup()
+            );
+            if (setupResult && typeof setupResult === 'object') {
+              this._trackLifecycleInstance(modNode, setupResult);
+            }
+          }
         }
-        this.controllerEntries.push({ moduleNode: modNode, controllerDef: ctrlDef, instance });
+        this.controllerEntries.push({ moduleNode: modNode, controllerDef: ctrlDef, instance, setupResult });
       }
 
       for (const gwDef of modNode.gateways) {
@@ -427,6 +543,11 @@ export class ModuleContainer {
           const gwStack = [{ token: gwDef, name: gwDef.name || 'Gateway', scope: Scope.SINGLETON }];
           instance = await this.instantiateClassAsync(gwDef, modNode, gwStack);
           this._trackLifecycleInstance(modNode, instance);
+        } else if (gwDef && typeof gwDef === 'object') {
+          const descHooks = extractDescriptorLifecycleHooks(gwDef);
+          if (descHooks) {
+            this._trackLifecycleInstance(modNode, descHooks);
+          }
         }
         this.gatewayEntries.push({ moduleNode: modNode, gatewayDef: gwDef, instance });
       }
@@ -436,21 +557,28 @@ export class ModuleContainer {
       }
     }
 
-    // 8. Run onModuleInit() in topological order
+    // 8. Run onModuleInit() (and onInit() / @OnModuleInit() / app.onInit()) in topological order
     await this.callLifecycleHook('onModuleInit', false);
+    this._moduleInitRan = true;
   }
 
   /**
-   * Call `onApplicationBootstrap()` across all lifecycle-aware instances.
+   * Call `onApplicationBootstrap()` across all lifecycle-aware instances and app hooks.
    */
   async bootstrap() {
     if (this._bootstrapped) return;
     this._bootstrapped = true;
-    await this.callLifecycleHook('onApplicationBootstrap', false);
+    try {
+      await this.callLifecycleHook('onApplicationBootstrap', false);
+    } catch (err) {
+      this._bootstrapped = false;
+      throw err;
+    }
   }
 
   /**
-   * Call `beforeApplicationShutdown(signal)` and `onModuleDestroy()` in reverse topological order.
+   * Call `beforeApplicationShutdown(signal)`, `onModuleDestroy()` (`onDestroy()`),
+   * and `onApplicationShutdown(signal)` in reverse topological order.
    * Individual hook failures are logged so every remaining module/provider still shuts down cleanly.
    * @param {string} [signal]
    */
@@ -459,6 +587,7 @@ export class ModuleContainer {
     this._shutDown = true;
     await this.callLifecycleHook('beforeApplicationShutdown', true, signal, { continueOnError: true });
     await this.callLifecycleHook('onModuleDestroy', true, undefined, { continueOnError: true });
+    await this.callLifecycleHook('onApplicationShutdown', true, signal, { continueOnError: true });
   }
 
   /**
@@ -472,6 +601,32 @@ export class ModuleContainer {
       ? [...this.topologicalModules].reverse()
       : this.topologicalModules;
     const continueOnError = Boolean(opts.continueOnError);
+    const aliasName =
+      hookName === 'onModuleInit'
+        ? 'onInit'
+        : hookName === 'onModuleDestroy'
+          ? 'onDestroy'
+          : null;
+
+    /** @param {() => any} invoke */
+    const runOne = async (invoke) => {
+      if (continueOnError) {
+        try {
+          await invoke();
+        } catch (err) {
+          this.logger.error(`Lifecycle hook "${hookName}" failed`, { err });
+        }
+      } else {
+        await invoke();
+      }
+    };
+
+    const appHooks = this._appLifecycleHooks[hookName] || [];
+    if (reverseOrder && appHooks.length > 0) {
+      for (let i = appHooks.length - 1; i >= 0; i--) {
+        await runOne(() => appHooks[i](arg));
+      }
+    }
 
     /** @type {Set<any>} */
     const visited = new Set();
@@ -482,17 +637,55 @@ export class ModuleContainer {
         const inst = entry.instance;
         if (!inst || visited.has(inst)) continue;
         visited.add(inst);
-        if (typeof inst[hookName] === 'function') {
-          if (continueOnError) {
-            try {
-              await inst[hookName](arg);
-            } catch (err) {
-              this.logger.error(`Lifecycle hook "${hookName}" failed`, { err });
+
+        /** @type {Set<string | symbol>} */
+        const invokedKeys = new Set();
+        /** @type {Set<Function>} */
+        const invokedFns = new Set();
+
+        const decoratedKeys = getLifecycleMetadata(inst, hookName);
+        if (reverseOrder) {
+          for (let i = decoratedKeys.length - 1; i >= 0; i--) {
+            const key = decoratedKeys[i];
+            if (typeof inst[key] === 'function' && !invokedKeys.has(key) && !invokedFns.has(inst[key])) {
+              invokedKeys.add(key);
+              invokedFns.add(inst[key]);
+              await runOne(() => inst[key](arg));
             }
-          } else {
-            await inst[hookName](arg);
+          }
+        } else {
+          for (let i = 0; i < decoratedKeys.length; i++) {
+            const key = decoratedKeys[i];
+            if (typeof inst[key] === 'function' && !invokedKeys.has(key) && !invokedFns.has(inst[key])) {
+              invokedKeys.add(key);
+              invokedFns.add(inst[key]);
+              await runOne(() => inst[key](arg));
+            }
           }
         }
+
+        if (typeof inst[hookName] === 'function' && !invokedKeys.has(hookName) && !invokedFns.has(inst[hookName])) {
+          invokedKeys.add(hookName);
+          invokedFns.add(inst[hookName]);
+          await runOne(() => inst[hookName](arg));
+        }
+
+        if (
+          aliasName &&
+          typeof inst[aliasName] === 'function' &&
+          !invokedKeys.has(aliasName) &&
+          !invokedFns.has(inst[aliasName])
+        ) {
+          invokedKeys.add(aliasName);
+          invokedFns.add(inst[aliasName]);
+          await runOne(() => inst[aliasName](arg));
+        }
+      }
+    }
+
+    if (!reverseOrder && appHooks.length > 0) {
+      for (let i = 0; i < appHooks.length; i++) {
+        await runOne(() => appHooks[i](arg));
       }
     }
   }
@@ -529,6 +722,7 @@ export class ModuleContainer {
       name: def.name,
       global: def.global,
       moduleClass: def.moduleClass,
+      descriptorHooks: def.descriptorHooks || null,
       moduleInstance: null,
       rawImports: def.imports,
       rawExports: def.exports,
@@ -1061,6 +1255,9 @@ export class ModuleContainer {
       rec.instance = instance;
       rec.initialized = true;
       this._trackLifecycleInstance(rec.moduleNode, instance);
+      if (rec.descriptorHooks) {
+        this._trackLifecycleInstance(rec.moduleNode, rec.descriptorHooks);
+      }
     } else if (rec.scope === Scope.REQUEST) {
       const reqStore = requestContextStorage.getStore();
       if (reqStore) {

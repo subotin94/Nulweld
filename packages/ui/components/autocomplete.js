@@ -12,7 +12,7 @@ import {
   unwrap,
   isSignalLike,
   valuesEqual,
-  nextInstanceId,
+  useUiId,
   computeFixedOverlayStyle,
   FieldContext,
 } from './shared.js';
@@ -129,11 +129,7 @@ export function RcAutocomplete(props = {}) {
   const inputRef = useRef(/** @type {any} */ (null));
   const debounceRef = useRef(/** @type {any} */ (null));
   const typingRef = useRef(false);
-  const uidRef = useRef(/** @type {string | null} */ (null));
-  if (uidRef.current === null) {
-    uidRef.current = nextInstanceId('rc-ac');
-  }
-  const uid = uidRef.current;
+  const uid = useUiId('rc-ac');
   const listboxId = `${uid}-listbox`;
 
   const resolvedOptions = normalizeOptions(unwrap(options));
@@ -166,14 +162,22 @@ export function RcAutocomplete(props = {}) {
   const rawExternalValue = isControlled ? unwrap(value) : undefined;
   const externalStr =
     rawExternalValue === null || rawExternalValue === undefined ? '' : String(rawExternalValue);
+  const lastExternalRef = useRef(externalStr);
+  if (lastExternalRef.current !== externalStr) {
+    lastExternalRef.current = externalStr;
+    typingRef.current = false;
+  }
   const matchedExternalOpt = isControlled && !typingRef.current
     ? resolvedOptions.find((o) => valuesEqual(o.value, externalStr))
     : null;
-  const currentText = isControlled
-    ? matchedExternalOpt
-      ? matchedExternalOpt.label
-      : externalStr
-    : internalText;
+  const usesSignalDraft = isControlled && isSignalValue && typeof onInput !== 'function' && typeof onChange !== 'function' && typingRef.current;
+  const currentText = usesSignalDraft
+    ? internalText
+    : isControlled
+      ? matchedExternalOpt
+        ? matchedExternalOpt.label
+        : externalStr
+      : internalText;
 
   const effectiveSelectedValue = isControlled ? rawExternalValue : selectedValue;
   const hasValue = currentText.length > 0;
@@ -318,7 +322,7 @@ export function RcAutocomplete(props = {}) {
     if (isDisabled || readonly) return;
     const next = String(e?.target?.value ?? '');
     typingRef.current = true;
-    if (!isControlled) {
+    if (!isControlled || (isSignalValue && typeof onInput !== 'function' && typeof onChange !== 'function')) {
       setInternalText(next);
     }
     setSelectedValue(undefined);
@@ -407,7 +411,7 @@ export function RcAutocomplete(props = {}) {
       }
       return;
     }
-    if (key === 'Enter' && isOpen) {
+    if (key === 'Enter' && isOpen && !isLoading) {
       const opt = effectiveActiveIndex >= 0 ? visibleOptions[effectiveActiveIndex] : null;
       if (opt && !opt.disabled) {
         e.preventDefault();
@@ -443,6 +447,7 @@ export function RcAutocomplete(props = {}) {
   const inputId = id ?? field?.forId;
   const activeOptionId =
     isOpen &&
+    !isLoading &&
     effectiveActiveIndex >= 0 &&
     visibleOptions[effectiveActiveIndex] &&
     !visibleOptions[effectiveActiveIndex].disabled

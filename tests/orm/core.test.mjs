@@ -1186,5 +1186,58 @@ describe('@nulweld/orm — Core Entity Modeling, CRUD, Operators, Scopes & Subsc
     await mConn[Symbol.asyncDispose]();
     myPoolDriver.releaseConnection(mConn); // already released via asyncDispose!
     assert.equal(myReleases, 1);
+
+    // 6. QueryBuilder.select()/addSelect() rejects raw SQL injection while allowing safe aggregates, SqlFragment & selectRaw()
+    const injQb = pgMockDs.getRepository(SchemaEventEntity).createQueryBuilder('e');
+    assert.throws(() => injQb.select('1; DROP TABLE events; --').getSqlAndParameters(), QueryError);
+    assert.throws(() => injQb.addSelect('e.name -- comment').getSqlAndParameters(), QueryError);
+    const rawOk = pgMockDs
+      .getRepository(SchemaEventEntity)
+      .createQueryBuilder('e')
+      .select(['e.name', 'COUNT(*) AS total'])
+      .addSelect(sql`COALESCE(${sql.ident('e', 'name')}, ${'anon'}) AS display_name`)
+      .selectRaw('1 AS one')
+      .getSqlAndParameters();
+    assert.ok(rawOk.sql.includes('SELECT 1 AS one'));
+
+    // 7. Mutable static column default (e.g. col.json().default([])) is cloned per entity instance
+    const TaggedEntity = defineEntity({
+      name: 'Tagged',
+      table: 'tagged',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        tags: col.json().default([]),
+      },
+    });
+    const tagDs = new DataSource({ type: 'sqlite', database: ':memory:', entities: [TaggedEntity], synchronize: true });
+    await tagDs.initialize();
+    try {
+      const tagRepo = tagDs.getRepository(TaggedEntity);
+      const t1 = tagRepo.create({});
+      const t2 = tagRepo.create({});
+      t1.tags.push('first');
+      assert.deepStrictEqual(t2.tags, []);
+      assert.notEqual(t1.tags, t2.tags);
+    } finally {
+      await tagDs.destroy();
+    }
+
+    // 8. Pool adapters rollback dirty uncommitted transactions upon releaseConnection()
+    const pgDirtyLog = [];
+    const pgDirtyDriver = adaptPgPool({
+      async connect() {
+        return {
+          async query(text) { pgDirtyLog.push(text); return { rows: [], rowCount: 0 }; },
+          release(err) { pgDirtyLog.push(err ? 'destroy' : 'release'); },
+        };
+      },
+      async query() { return { rows: [], rowCount: 0 }; },
+      async end() {},
+    });
+    const dirtyPg = await pgDirtyDriver.acquireConnection();
+    await dirtyPg.begin();
+    await pgDirtyDriver.releaseConnection(dirtyPg);
+    assert.ok(pgDirtyLog.includes('ROLLBACK'));
+    assert.ok(pgDirtyLog.includes('release'));
   });
 });

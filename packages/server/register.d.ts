@@ -11,14 +11,22 @@ export interface DecoratorHookHandle {
 }
 
 export interface RegisterDecoratorHooksOptions {
-  /** File extensions to inspect (default: `['.ts', '.mts']`). `.d.ts`/`.d.mts` are always excluded. */
+  /** File extensions to inspect for decorator lowering (default: `['.ts', '.mts']`). `.d.ts`/`.d.mts` are always excluded. */
   extensions?: string[];
+  /** Compile `.tsx` / `.jsx` components in Node for SSR (default: `true`). */
+  tsx?: boolean;
+  /** Stub `.css` / `.scss` side-effect imports in Node SSR (default: `true`). */
+  stubStyles?: boolean;
+  /** Resolve bare `@nulweld/*` specifiers against sibling workspace `packages/` (default: `true`). */
+  resolveWorkspacePackages?: boolean;
   /** Optional predicate restricting which file paths are compiled. */
   include?: (filename: string) => boolean;
   /** Optional predicate skipping matching file paths (default skips `node_modules`). */
   exclude?: (filename: string) => boolean;
-  /** Module specifier or file URL imported for `__apply*Decorators` runtime helpers. */
+  /** Module specifier or file URL imported for server `__apply*Decorators` runtime helpers. */
   runtimeImport?: string;
+  /** Module specifier or file URL imported for browser `h`/`Fragment` & `@nulweld/web` decorator helpers. */
+  webRuntimeImport?: string;
   /** Callback invoked on compiler warnings (e.g. `import type` used for a constructor DI token). */
   onWarning?: (warning: string) => void;
   /** Replace an existing active hook registration if `true`. */
@@ -64,6 +72,12 @@ export interface CompileDecoratorsOptions {
  * `node --import @nulweld/server/register server.ts` works out of the box.
  */
 export function registerDecoratorHooks(options?: RegisterDecoratorHooksOptions): DecoratorHookHandle;
+
+/** Semantic alias for `registerDecoratorHooks` emphasizing Node `.tsx` / `.scss` / `@nulweld/*` SSR support. */
+export function registerSsrHooks(options?: RegisterDecoratorHooksOptions): DecoratorHookHandle;
+
+/** Resolve a bare `@nulweld/*` specifier against sibling workspace `packages/` (or `null` if absent). */
+export function resolveWorkspaceNulweldSpecifier(specifier: string): string | null;
 
 /** Unregister the currently active decorator loader hook, if any. */
 export function unregisterDecoratorHooks(): void;

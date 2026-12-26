@@ -10,6 +10,7 @@ import {
   BaseSchema,
   PARSE_FAIL,
   cloneMeta,
+  createChildContext,
   parseOk,
 } from './base.js';
 import {
@@ -1432,6 +1433,15 @@ export function Exclude(...args) {
  * @returns {unknown}
  */
 function convertWithTypeCtor(TypeCtor, val, opts, depth, path) {
+  if (depth > MAX_NESTING_DEPTH) {
+    throw new SchemaValidationError([
+      {
+        path: Array.isArray(path) ? path.slice() : [],
+        code: 'max_depth',
+        message: `Maximum DTO nesting depth (${MAX_NESTING_DEPTH}) exceeded`,
+      },
+    ]);
+  }
   if (val === undefined || val === null || !TypeCtor) return val;
   if (Array.isArray(val)) {
     return val.map((item, idx) =>
@@ -1525,11 +1535,16 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
   const whitelist = Boolean(opts.whitelist || opts.forbidNonWhitelisted);
   const forbidNonWhitelisted = Boolean(opts.forbidNonWhitelisted);
   const activeGroups = opts.groups;
+  const allowedProps = opts.allowedProperties instanceof Set ? opts.allowedProperties : null;
+  const extraKeys = opts.extraKeys instanceof Set ? opts.extraKeys : null;
+  const dtoPropList = allowedProps
+    ? resolved.propertyNames.filter((p) => allowedProps.has(p))
+    : resolved.propertyNames;
 
   // Build map from exposeName -> propertyName so renamed incoming keys work too
   /** @type {Map<string, string>} */
   const aliasToProp = new Map();
-  for (const propName of resolved.propertyNames) {
+  for (const propName of dtoPropList) {
     const pm = resolved.properties[propName];
     if (pm.exposeName) {
       aliasToProp.set(pm.exposeName, propName);
@@ -1538,9 +1553,12 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
 
   // Whitelisted keys are strictly decorated DTO properties (and their @Expose({ name }) aliases)
   // — undecorated class fields are never mass-assignable when whitelist is enabled.
-  const allowedKeys = new Set(resolved.propertyNames);
+  const allowedKeys = new Set(dtoPropList);
   for (const alias of aliasToProp.keys()) {
     allowedKeys.add(alias);
+  }
+  if (extraKeys) {
+    for (const ek of extraKeys) allowedKeys.add(ek);
   }
 
   // Build a prototype-pollution-free plain view for @Transform({ obj })
@@ -1587,8 +1605,8 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
     }
   }
 
-  // Process all declared DTO properties
-  for (const propName of resolved.propertyNames) {
+  // Process all active DTO properties
+  for (const propName of dtoPropList) {
     const pm = resolved.properties[propName];
     if (
       pm.exclude &&
@@ -1866,10 +1884,19 @@ function validateInstanceInternal(instance, opts, seen, depth) {
 
     const activeGroups = opts.groups;
     const skipMissing = Boolean(opts.skipMissingProperties);
+    const partialMode = Boolean(opts.partial);
     const stopAtFirst = Boolean(opts.stopAtFirstError);
+    const allowedProps = opts.allowedProperties instanceof Set ? opts.allowedProperties : null;
+    const extraKeys = opts.extraKeys instanceof Set ? opts.extraKeys : null;
+    const dtoPropList = allowedProps
+      ? resolved.propertyNames.filter((p) => allowedProps.has(p))
+      : resolved.propertyNames;
 
     if (opts.whitelist || opts.forbidNonWhitelisted) {
-      const allowed = new Set(resolved.propertyNames);
+      const allowed = new Set(dtoPropList);
+      if (extraKeys) {
+        for (const ek of extraKeys) allowed.add(ek);
+      }
       for (const key of Object.keys(instance)) {
         if (isForbiddenKey(key)) continue;
         if (!allowed.has(key)) {
@@ -1895,7 +1922,7 @@ function validateInstanceInternal(instance, opts, seen, depth) {
       groups: activeGroups,
     };
 
-    for (const propName of resolved.propertyNames) {
+    for (const propName of dtoPropList) {
       const pm = resolved.properties[propName];
       const value = instance[propName];
 
@@ -1912,8 +1939,8 @@ function validateInstanceInternal(instance, opts, seen, depth) {
           ? pm.nullableEntries.some((e) => matchesGroups(e.groups, e.always, activeGroups))
           : pm.nullable;
 
-      // Skip validation when optional/nullable/skipMissingProperties
-      if (value === undefined && !isDefinedActive && (isOptionalActive || skipMissing)) {
+      // Skip validation when partial / optional / nullable / skipMissingProperties
+      if (value === undefined && (partialMode || (!isDefinedActive && (isOptionalActive || skipMissing)))) {
         continue;
       }
       if (value === null && !isDefinedActive && isNullableActive) {
@@ -2315,7 +2342,15 @@ export class ClassObjectSchema extends ObjectSchema {
   /**
    * @param {new (...args: any[]) => T} dtoClass
    * @param {Record<string, BaseSchema<any, any>>} shape
-   * @param {{ unknownKeys?: 'strip' | 'strict' | 'passthrough', explicitUnknownKeys?: boolean, groups?: readonly string[], meta?: import('./base.js').SchemaMeta }} [opts={}]
+   * @param {{
+   *   unknownKeys?: 'strip' | 'strict' | 'passthrough',
+   *   explicitUnknownKeys?: boolean,
+   *   groups?: readonly string[],
+   *   partial?: boolean,
+   *   allowedDtoProps?: ReadonlySet<string> | null,
+   *   extraShape?: Record<string, BaseSchema<any, any>> | null,
+   *   meta?: import('./base.js').SchemaMeta,
+   * }} [opts={}]
    */
   constructor(dtoClass, shape, opts = {}) {
     super(shape, opts);
@@ -2323,48 +2358,180 @@ export class ClassObjectSchema extends ObjectSchema {
     this.dtoClass = dtoClass;
     /** @type {readonly string[] | undefined} */
     this._groups = opts.groups;
+    /** @type {boolean} */
+    this._partial = Boolean(opts.partial);
+    /** @type {Set<string> | null} */
+    this._allowedDtoProps = opts.allowedDtoProps ? new Set(opts.allowedDtoProps) : null;
+    /** @type {Record<string, BaseSchema<any, any>> | null} */
+    this._extraShape = opts.extraShape ? { ...opts.extraShape } : null;
+  }
+
+  /** @param {Record<string, any>} [overrides] */
+  _derive(nextShape, overrides = {}) {
+    return new ClassObjectSchema(this.dtoClass, nextShape, {
+      unknownKeys: overrides.unknownKeys ?? this._unknownKeys,
+      explicitUnknownKeys: overrides.explicitUnknownKeys ?? this._explicitUnknownKeys,
+      groups: this._groups,
+      partial: overrides.partial ?? this._partial,
+      allowedDtoProps:
+        overrides.allowedDtoProps !== undefined ? overrides.allowedDtoProps : this._allowedDtoProps,
+      extraShape: overrides.extraShape !== undefined ? overrides.extraShape : this._extraShape,
+      meta: overrides.meta ?? cloneMeta(this._meta),
+    });
   }
 
   /** @override */
   _clone(nextMeta) {
-    return /** @type {this} */ (
-      new ClassObjectSchema(this.dtoClass, this.shape, {
-        unknownKeys: this._unknownKeys,
-        explicitUnknownKeys: this._explicitUnknownKeys,
-        groups: this._groups,
-        meta: nextMeta,
-      })
-    );
+    return /** @type {this} */ (this._derive(this.shape, { meta: nextMeta }));
   }
 
   /** @override */
   strict() {
-    return new ClassObjectSchema(this.dtoClass, this.shape, {
-      unknownKeys: 'strict',
-      explicitUnknownKeys: true,
-      groups: this._groups,
-      meta: cloneMeta(this._meta),
-    });
+    return this._derive(this.shape, { unknownKeys: 'strict', explicitUnknownKeys: true });
   }
 
   /** @override */
   strip() {
-    return new ClassObjectSchema(this.dtoClass, this.shape, {
-      unknownKeys: 'strip',
-      explicitUnknownKeys: true,
-      groups: this._groups,
-      meta: cloneMeta(this._meta),
-    });
+    return this._derive(this.shape, { unknownKeys: 'strip', explicitUnknownKeys: true });
   }
 
   /** @override */
   passthrough() {
-    return new ClassObjectSchema(this.dtoClass, this.shape, {
-      unknownKeys: 'passthrough',
-      explicitUnknownKeys: true,
-      groups: this._groups,
-      meta: cloneMeta(this._meta),
-    });
+    return this._derive(this.shape, { unknownKeys: 'passthrough', explicitUnknownKeys: true });
+  }
+
+  /** @override */
+  partial() {
+    /** @type {Record<string, BaseSchema<any, any>>} */
+    const nextShape = {};
+    for (const key of Object.keys(this.shape)) {
+      defineSafeProperty(nextShape, key, this.shape[key].optional());
+    }
+    /** @type {Record<string, BaseSchema<any, any>> | null} */
+    let nextExtra = null;
+    if (this._extraShape) {
+      nextExtra = {};
+      for (const key of Object.keys(this._extraShape)) {
+        defineSafeProperty(nextExtra, key, this._extraShape[key].optional());
+      }
+    }
+    return this._derive(nextShape, { partial: true, extraShape: nextExtra });
+  }
+
+  /**
+   * @override
+   * @param {readonly string[] | Record<string, boolean>} keysOrMask
+   */
+  pick(keysOrMask) {
+    const selected = Array.isArray(keysOrMask)
+      ? new Set(keysOrMask)
+      : new Set(Object.keys(keysOrMask || {}).filter((k) => Boolean(/** @type {any} */ (keysOrMask)[k])));
+    const resolved = getResolvedClassMeta(this.dtoClass);
+    const currentDtoProps = this._allowedDtoProps ?? new Set(resolved.propertyNames);
+    /** @type {Set<string>} */
+    const nextDtoProps = new Set();
+    for (const p of currentDtoProps) {
+      const alias = resolved.properties[p]?.exposeName;
+      if (selected.has(p) || (alias && selected.has(alias))) {
+        nextDtoProps.add(p);
+      }
+    }
+    /** @type {Record<string, BaseSchema<any, any>>} */
+    const nextShape = {};
+    for (const key of Object.keys(this.shape)) {
+      if (selected.has(key)) defineSafeProperty(nextShape, key, this.shape[key]);
+    }
+    /** @type {Record<string, BaseSchema<any, any>> | null} */
+    let nextExtra = null;
+    if (this._extraShape) {
+      for (const key of Object.keys(this._extraShape)) {
+        if (selected.has(key)) {
+          if (!nextExtra) nextExtra = {};
+          defineSafeProperty(nextExtra, key, this._extraShape[key]);
+        }
+      }
+    }
+    return this._derive(nextShape, { allowedDtoProps: nextDtoProps, extraShape: nextExtra });
+  }
+
+  /**
+   * @override
+   * @param {readonly string[] | Record<string, boolean>} keysOrMask
+   */
+  omit(keysOrMask) {
+    const omitted = Array.isArray(keysOrMask)
+      ? new Set(keysOrMask)
+      : new Set(Object.keys(keysOrMask || {}).filter((k) => Boolean(/** @type {any} */ (keysOrMask)[k])));
+    const resolved = getResolvedClassMeta(this.dtoClass);
+    const currentDtoProps = this._allowedDtoProps ?? new Set(resolved.propertyNames);
+    /** @type {Set<string>} */
+    const nextDtoProps = new Set();
+    for (const p of currentDtoProps) {
+      const alias = resolved.properties[p]?.exposeName;
+      if (!omitted.has(p) && !(alias && omitted.has(alias))) {
+        nextDtoProps.add(p);
+      }
+    }
+    /** @type {Record<string, BaseSchema<any, any>>} */
+    const nextShape = {};
+    for (const key of Object.keys(this.shape)) {
+      if (!omitted.has(key)) defineSafeProperty(nextShape, key, this.shape[key]);
+    }
+    /** @type {Record<string, BaseSchema<any, any>> | null} */
+    let nextExtra = null;
+    if (this._extraShape) {
+      for (const key of Object.keys(this._extraShape)) {
+        if (!omitted.has(key)) {
+          if (!nextExtra) nextExtra = {};
+          defineSafeProperty(nextExtra, key, this._extraShape[key]);
+        }
+      }
+    }
+    return this._derive(nextShape, { allowedDtoProps: nextDtoProps, extraShape: nextExtra });
+  }
+
+  /**
+   * @override
+   * @param {Record<string, BaseSchema<any, any>>} extraShape
+   */
+  extend(extraShape) {
+    if (!extraShape || typeof extraShape !== 'object' || Array.isArray(extraShape)) {
+      throw new TypeError('extend() expects a plain shape object');
+    }
+    const resolved = getResolvedClassMeta(this.dtoClass);
+    const currentDtoProps = new Set(this._allowedDtoProps ?? resolved.propertyNames);
+    /** @type {Record<string, BaseSchema<any, any>>} */
+    const nextShape = { ...this.shape };
+    /** @type {Record<string, BaseSchema<any, any>>} */
+    const nextExtra = { ...(this._extraShape || {}) };
+    for (const key of Object.keys(extraShape)) {
+      if (isForbiddenKey(key)) {
+        throw new TypeError(`Forbidden schema shape key: "${key}"`);
+      }
+      defineSafeProperty(nextShape, key, extraShape[key]);
+      defineSafeProperty(nextExtra, key, extraShape[key]);
+      // Overridden DTO keys are validated via `extraShape` instead of the base DTO rule
+      currentDtoProps.delete(key);
+    }
+    return this._derive(nextShape, { allowedDtoProps: currentDtoProps, extraShape: nextExtra });
+  }
+
+  /**
+   * @override
+   * @param {ObjectSchema<any>} other
+   */
+  merge(other) {
+    if (!(other instanceof ObjectSchema)) {
+      throw new TypeError('merge() expects an ObjectSchema instance');
+    }
+    const extended = this.extend(other.shape);
+    if (other._explicitUnknownKeys) {
+      return extended._derive(extended.shape, {
+        unknownKeys: other._unknownKeys,
+        explicitUnknownKeys: true,
+      });
+    }
+    return extended;
   }
 
   /**
@@ -2405,6 +2572,7 @@ export class ClassObjectSchema extends ObjectSchema {
     const beforeIssues = ctx.issues.length;
     const isStrict = this._unknownKeys === 'strict';
     const isStrip = this._unknownKeys === 'strip';
+    const extraKeys = this._extraShape ? new Set(Object.keys(this._extraShape)) : null;
 
     let instance;
     try {
@@ -2415,6 +2583,8 @@ export class ClassObjectSchema extends ObjectSchema {
           whitelist: isStrip || isStrict,
           forbidNonWhitelisted: isStrict,
           groups: this._groups,
+          allowedProperties: this._allowedDtoProps,
+          extraKeys,
         },
         0,
       );
@@ -2434,6 +2604,9 @@ export class ClassObjectSchema extends ObjectSchema {
         groups: this._groups,
         whitelist: isStrip,
         forbidNonWhitelisted: isStrict,
+        partial: this._partial,
+        allowedProperties: this._allowedDtoProps,
+        extraKeys,
       },
       new Set(),
       0,
@@ -2442,6 +2615,22 @@ export class ClassObjectSchema extends ObjectSchema {
       const issues = flattenClassErrorsToIssues(classErrors);
       for (const issue of issues) {
         ctx.addIssue(issue);
+      }
+    }
+
+    // Validate and apply any extended/merged extra shape fields onto the DTO instance
+    if (this._extraShape) {
+      for (const key of Object.keys(this._extraShape)) {
+        const fieldSchema = this._extraShape[key];
+        const hasInputKey = hasOwn(input, key);
+        const rawVal = hasInputKey ? /** @type {any} */ (input)[key] : undefined;
+        const childCtx = createChildContext(ctx, key);
+        const res = fieldSchema._parse(rawVal, childCtx);
+        if (res.ok) {
+          if (res.data !== undefined || hasInputKey) {
+            defineSafeProperty(/** @type {any} */ (instance), key, res.data);
+          }
+        }
       }
     }
 

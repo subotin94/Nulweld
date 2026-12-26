@@ -24,7 +24,10 @@
       "types": "./decorators.d.ts",
       "default": "./decorators.js"
     },
-    "./metadata": "./metadata.js",
+    "./metadata": {
+      "types": "./metadata.d.ts",
+      "default": "./metadata.js"
+    },
     "./AGENTS.md": "./AGENTS.md"
   },
   "files": [
@@ -45,6 +48,7 @@
     "http2-adapter.js",
     "logger.js",
     "metadata.js",
+    "metadata.d.ts",
     "module.js",
     "orm.js",
     "pipeline.js",
@@ -68,13 +72,17 @@
   "peerDependencies": {
     "@nulweld/schema": "^0.1.0",
     "@nulweld/orm": "^0.1.0",
-    "@nulweld/web": "^0.1.0"
+    "@nulweld/web": "^0.1.0",
+    "@nulweld/cli": "^0.1.0"
   },
   "peerDependenciesMeta": {
     "@nulweld/orm": {
       "optional": true
     },
     "@nulweld/web": {
+      "optional": true
+    },
+    "@nulweld/cli": {
       "optional": true
     }
   },

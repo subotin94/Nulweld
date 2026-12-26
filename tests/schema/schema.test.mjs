@@ -979,5 +979,16 @@ describe('@nulweld/schema — Regression Tests (Verifier Audit Fixes)', () => {
     const hugeJs = s.bigint().min(10n ** 30n).toJsonSchema();
     assert.doesNotThrow(() => JSON.stringify(hugeJs));
   });
+
+  it('rejects nested __proto__/constructor/prototype keys inside ObjectSchema.passthrough() values', () => {
+    const schema = s.object({ id: s.number() }).passthrough();
+    const ok = schema.safeParse({ id: 1, extra: { nested: { safe: true } } });
+    assert.equal(ok.ok, true);
+
+    const polluted = JSON.parse('{"id":1,"extra":{"nested":{"__proto__":{"polluted":true}}}}');
+    const bad = schema.safeParse(polluted);
+    assert.equal(bad.ok, false);
+    assert.equal(bad.issues[0].code, 'forbidden_key');
+  });
 });
 

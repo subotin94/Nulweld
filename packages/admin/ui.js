@@ -164,7 +164,7 @@ export function renderAdminHtml(options = {}) {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="robots" content="noindex, nofollow" />
   <title>${escapeHtml(title)}</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 44 44'%3E%3Cpath d='M2 8.8L12.2 24V43H2V8.8Z' fill='%235BA3E6'/%3E%3Cpath d='M2 1H13.8L42 43H30.2L2 1Z' fill='%235BA3E6'/%3E%3Cpath d='M31.8 1H42V35.2L31.8 20V1Z' fill='%235BA3E6'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='96' fill='%235BA3E6'/%3E%3Cg transform='translate(96 96) scale(7.2727)'%3E%3Cpath d='M2 8.8L12.2 24V43H2V8.8Z' fill='%23ffffff'/%3E%3Cpath d='M2 1H13.8L42 43H30.2L2 1Z' fill='%23ffffff'/%3E%3Cpath d='M31.8 1H42V35.2L31.8 20V1Z' fill='%23ffffff'/%3E%3C/g%3E%3C/svg%3E" />
   <link rel="stylesheet" href="${escapeHtml(assetPrefix)}/tokens.css" />
   <link rel="stylesheet" href="${escapeHtml(assetPrefix)}/admin.css" />
 </head>

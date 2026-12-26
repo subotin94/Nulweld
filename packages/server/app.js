@@ -93,11 +93,13 @@ export class ResolveServerApp {
     this.port = null;
     /** @type {Array<{ signal: string, listener: () => void }>} */
     this._signalHandlers = [];
+    this._compiled = false;
+    this._wired = false;
   }
 
   /**
    * Compile the module graph, register all routes/middleware/gateways, and run lifecycle hooks.
-   * Deduplicates concurrent calls via `_initPromise`.
+   * Deduplicates concurrent calls via `_initPromise` and stays idempotent if a previous `bootstrap()` failed.
    */
   async init() {
     if (this._initialized) return this;
@@ -105,20 +107,26 @@ export class ResolveServerApp {
 
     this._initPromise = (async () => {
       try {
-        await this.container.compile(this._rootModule);
-
-        // Register module-declared middlewares (e.g. StaticAssetsModule, SsrModule)
-        for (const entry of this.container.moduleMiddlewares) {
-          this.pipeline.useMiddleware(entry.middleware);
+        if (!this._compiled) {
+          await this.container.compile(this._rootModule);
+          this._compiled = true;
         }
 
-        // Register all controller routes
-        this.routeRegistry.registerFromContainer(this.container);
+        if (!this._wired) {
+          // Register module-declared middlewares (e.g. StaticAssetsModule, SsrModule)
+          for (const entry of this.container.moduleMiddlewares) {
+            this.pipeline.useMiddleware(entry.middleware);
+          }
 
-        // Register all module-declared WebSocket gateways
-        for (const gwEntry of this.container.gatewayEntries) {
-          const runtime = new WebSocketGatewayRuntime(gwEntry.instance, gwEntry.moduleNode, this.container);
-          this.wsServer.addGateway(runtime);
+          // Register all controller routes
+          this.routeRegistry.registerFromContainer(this.container);
+
+          // Register all module-declared WebSocket gateways
+          for (const gwEntry of this.container.gatewayEntries) {
+            const runtime = new WebSocketGatewayRuntime(gwEntry.instance, gwEntry.moduleNode, this.container);
+            this.wsServer.addGateway(runtime);
+          }
+          this._wired = true;
         }
 
         await this.container.bootstrap();
@@ -165,6 +173,83 @@ export class ResolveServerApp {
   useGlobalFilters(...filters) {
     this.pipeline.globalFilters.push(...filters.flat().filter(Boolean));
     return this;
+  }
+
+  /**
+   * Register an app-level `onModuleInit` callback (also accessible via `onInit`).
+   * @param {() => any} fn
+   */
+  onModuleInit(fn) {
+    this.container.registerAppLifecycleHook('onModuleInit', fn);
+    return this;
+  }
+
+  /**
+   * Alias for `app.onModuleInit(fn)`.
+   * @param {() => any} fn
+   */
+  onInit(fn) {
+    return this.onModuleInit(fn);
+  }
+
+  /**
+   * Register an app-level `onApplicationBootstrap` callback (also accessible via `onBootstrap`).
+   * @param {() => any} fn
+   */
+  onApplicationBootstrap(fn) {
+    this.container.registerAppLifecycleHook('onApplicationBootstrap', fn);
+    return this;
+  }
+
+  /**
+   * Alias for `app.onApplicationBootstrap(fn)`.
+   * @param {() => any} fn
+   */
+  onBootstrap(fn) {
+    return this.onApplicationBootstrap(fn);
+  }
+
+  /**
+   * Register an app-level `beforeApplicationShutdown(signal?)` callback.
+   * @param {(signal?: string) => any} fn
+   */
+  beforeApplicationShutdown(fn) {
+    this.container.registerAppLifecycleHook('beforeApplicationShutdown', fn);
+    return this;
+  }
+
+  /**
+   * Register an app-level `onModuleDestroy` callback (also accessible via `onDestroy`).
+   * @param {() => any} fn
+   */
+  onModuleDestroy(fn) {
+    this.container.registerAppLifecycleHook('onModuleDestroy', fn);
+    return this;
+  }
+
+  /**
+   * Alias for `app.onModuleDestroy(fn)`.
+   * @param {() => any} fn
+   */
+  onDestroy(fn) {
+    return this.onModuleDestroy(fn);
+  }
+
+  /**
+   * Register an app-level `onApplicationShutdown(signal?)` callback (also accessible via `onShutdown`).
+   * @param {(signal?: string) => any} fn
+   */
+  onApplicationShutdown(fn) {
+    this.container.registerAppLifecycleHook('onApplicationShutdown', fn);
+    return this;
+  }
+
+  /**
+   * Alias for `app.onApplicationShutdown(fn)`.
+   * @param {(signal?: string) => any} fn
+   */
+  onShutdown(fn) {
+    return this.onApplicationShutdown(fn);
   }
 
   /**

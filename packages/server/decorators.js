@@ -21,6 +21,7 @@ import {
   FILTERS_META,
   ROUTE_META,
   ROUTE_META_KEYS,
+  LIFECYCLE_META,
   resolveMetaTarget,
   getOwnMeta,
   setOwnMeta,
@@ -31,6 +32,7 @@ import {
   addInjectPropertyMetadata,
   appendPipelineMetadata,
   setRouteCustomMeta,
+  addLifecycleMetadata,
 } from './metadata.js';
 import { ForbiddenException, UnauthorizedException } from './exceptions.js';
 import { userHasPermission, userHasRole } from './pipeline.js';
@@ -55,6 +57,7 @@ export {
   PIPES_META,
   FILTERS_META,
   ROUTE_META,
+  LIFECYCLE_META,
 };
 
 // ---------------------------------------------------------------------------
@@ -1104,3 +1107,31 @@ export function Index(nameOrColumnsOrOptions, columnsOrOptions, extraOptions) {
     });
   };
 }
+
+// ---------------------------------------------------------------------------
+// Server Lifecycle Method Decorators
+// ---------------------------------------------------------------------------
+
+/**
+ * Factory creating a dual-mode lifecycle method decorator (`@OnModuleInit` or `@OnModuleInit()`).
+ * @param {'onModuleInit' | 'onApplicationBootstrap' | 'beforeApplicationShutdown' | 'onModuleDestroy' | 'onApplicationShutdown'} phase
+ */
+function createLifecycleDecorator(phase) {
+  return function lifecycleDecorator(target, propertyKey) {
+    if (isDirectDecoratorCall(Array.from(arguments), 'member')) {
+      addLifecycleMetadata(target, phase, propertyKey);
+      return;
+    }
+    return (/** @type {any} */ proto, /** @type {string | symbol} */ key) => {
+      addLifecycleMetadata(proto, phase, key);
+    };
+  };
+}
+
+export const OnModuleInit = createLifecycleDecorator('onModuleInit');
+export const OnInit = OnModuleInit;
+export const OnApplicationBootstrap = createLifecycleDecorator('onApplicationBootstrap');
+export const BeforeApplicationShutdown = createLifecycleDecorator('beforeApplicationShutdown');
+export const OnModuleDestroy = createLifecycleDecorator('onModuleDestroy');
+export const OnDestroy = OnModuleDestroy;
+export const OnApplicationShutdown = createLifecycleDecorator('onApplicationShutdown');

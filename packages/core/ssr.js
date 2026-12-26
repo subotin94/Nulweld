@@ -16,21 +16,22 @@ import {
   BOOLEAN_ATTRS,
   VALID_TAG_RE,
   VALID_ATTR_RE,
-  VALID_CSS_PROP_RE,
-  UNSAFE_CSS_VALUE_RE,
   isForbiddenProp,
   coerceAttrString,
   isUrlAttr,
   isUnsafeUrlAttrValue,
   escapeHtml,
   escapeAttr,
-  toCssPropName,
-  formatCssValue,
+  serializeStyle,
   normalizeAttrName,
   isEventProp,
 } from './dom-utils.js';
 import { isVNode } from './vnode.js';
-import { renderState, createClassComponentInstance } from './hooks.js';
+import {
+  renderState,
+  createClassComponentInstance,
+  runClassInitLifecycle,
+} from './hooks.js';
 
 /**
  * Neutralize raw text inside SSR `<style>` / `<script>` tags against closing-tag
@@ -47,44 +48,7 @@ export function neutralizeRawText(text, tagLower) {
   return text.replace(/<!--/g, '<\\!--').replace(/<\/(style)/gi, '<\\/$1');
 }
 
-/**
- * Serialize a `style` prop (string or object) into a safe CSS string,
- * rejecting invalid property names and CSS injection sequences (`;`, `{`, `}`, newlines, `url(`, etc.).
- * @param {unknown} style
- * @returns {string}
- */
-export function serializeStyle(style) {
-  if (typeof style === 'string') {
-    const parts = style.split(';');
-    let css = '';
-    for (let i = 0; i < parts.length; i++) {
-      const decl = parts[i].trim();
-      if (!decl) continue;
-      const colonIdx = decl.indexOf(':');
-      if (colonIdx <= 0) continue;
-      const prop = decl.slice(0, colonIdx).trim();
-      const val = decl.slice(colonIdx + 1).trim();
-      if (!VALID_CSS_PROP_RE.test(prop) || !val || UNSAFE_CSS_VALUE_RE.test(val)) continue;
-      if (css.length > 0) css += ';';
-      css += `${prop}:${val}`;
-    }
-    return css;
-  }
-  if (!style || typeof style !== 'object') return '';
-  const keys = Object.keys(style);
-  let css = '';
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
-    const val = /** @type {Record<string, any>} */ (style)[key];
-    const formatted = formatCssValue(key, val).trim();
-    if (!formatted) continue;
-    const cssProp = toCssPropName(key);
-    if (!VALID_CSS_PROP_RE.test(cssProp) || UNSAFE_CSS_VALUE_RE.test(formatted)) continue;
-    if (css.length > 0) css += ';';
-    css += `${cssProp}:${formatted}`;
-  }
-  return css;
-}
+export { serializeStyle };
 
 /**
  * Recursively collect raw unescaped text content for SSR `<style>` / `<script>` children.
@@ -135,13 +99,16 @@ function ssrCollectRawText(item, context) {
   if (typeof item.type === 'function') {
     const prevComp = renderState.currentComponent;
     const prevCtx = renderState.currentContext;
+    const prevProps = renderState.currentProps;
     renderState.currentComponent = null;
     renderState.currentContext = context;
+    renderState.currentProps = item.props;
     let rendered;
     try {
       if (isClassComponent(item.type)) {
         rendered = untrack(() => {
           const classInstance = createClassComponentInstance(item.type, item.props, context);
+          runClassInitLifecycle(classInstance, item.props);
           return classInstance.render();
         });
       } else {
@@ -150,6 +117,7 @@ function ssrCollectRawText(item, context) {
     } finally {
       renderState.currentComponent = prevComp;
       renderState.currentContext = prevCtx;
+      renderState.currentProps = prevProps;
     }
     return ssrCollectRawText(rendered, context);
   }
@@ -181,6 +149,9 @@ export function ssrRenderNode(item, context, selectValue) {
     return out;
   }
   if (item && typeof item === 'object' && item[APP_BRAND] && typeof item._createRootVNode === 'function') {
+    if (typeof item._runInitHooks === 'function') {
+      item._runInitHooks();
+    }
     return ssrRenderNode(item._createRootVNode(), context, selectValue);
   }
   if (!isVNode(item)) {
@@ -235,13 +206,16 @@ export function ssrRenderNode(item, context, selectValue) {
   if (typeof item.type === 'function') {
     const prevComp = renderState.currentComponent;
     const prevCtx = renderState.currentContext;
+    const prevProps = renderState.currentProps;
     renderState.currentComponent = null;
     renderState.currentContext = context;
+    renderState.currentProps = item.props;
     let rendered;
     try {
       if (isClassComponent(item.type)) {
         rendered = untrack(() => {
           const classInstance = createClassComponentInstance(item.type, item.props, context);
+          runClassInitLifecycle(classInstance, item.props);
           return classInstance.render();
         });
       } else {
@@ -250,6 +224,7 @@ export function ssrRenderNode(item, context, selectValue) {
     } finally {
       renderState.currentComponent = prevComp;
       renderState.currentContext = prevCtx;
+      renderState.currentProps = prevProps;
     }
     return ssrRenderNode(rendered, context, selectValue);
   }
@@ -365,28 +340,39 @@ export function ssrRenderNode(item, context, selectValue) {
 /**
  * Pure string Server-Side Rendering (SSR) working in Node without any DOM.
  * Automatically HTML-escapes all text & attribute values, blocks unsafe URLs,
- * and resets deterministic `useId()` counters per render pass.
+ * resets deterministic `useId()` counters per render pass, and optionally exposes
+ * `options.ssrState` to `getSsrState()` / `useSsrState()` during the pass.
  * @param {any} vnode
+ * @param {{ ssrState?: any }} [options]
  * @returns {string}
  */
-export function renderToString(vnode) {
+export function renderToString(vnode, options) {
   const prevSSR = renderState.isSSR;
   const prevComp = renderState.currentComponent;
   const prevCtx = renderState.currentContext;
+  const prevProps = renderState.currentProps;
+  const prevSsrState = renderState.ssrState;
   const prevDeterministic = renderState.inDeterministicIdPass;
   const prevHydrationIdCounter = renderState.hydrationIdCounter;
 
   renderState.isSSR = true;
   renderState.currentComponent = null;
   renderState.currentContext = new Map();
+  renderState.currentProps = null;
+  renderState.ssrState = options && 'ssrState' in options ? options.ssrState : undefined;
   renderState.inDeterministicIdPass = true;
   renderState.hydrationIdCounter = 0;
   try {
+    if (vnode && typeof vnode === 'object' && vnode[APP_BRAND] && typeof vnode._runInitHooks === 'function') {
+      vnode._runInitHooks();
+    }
     return ssrRenderNode(vnode, renderState.currentContext, null);
   } finally {
     renderState.isSSR = prevSSR;
     renderState.currentComponent = prevComp;
     renderState.currentContext = prevCtx;
+    renderState.currentProps = prevProps;
+    renderState.ssrState = prevSsrState;
     renderState.inDeterministicIdPass = prevDeterministic;
     renderState.hydrationIdCounter = prevHydrationIdCounter;
   }

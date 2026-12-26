@@ -4,7 +4,7 @@
  * Zero external dependencies; browser-safe.
  */
 
-import { h, Fragment, useEffect, useRef } from '../../core/index.js';
+import { h, Fragment, useEffect, useRef, isServer } from '../../core/index.js';
 import { DIALOG_TOKEN, tryInject } from '../services.js';
 import { cx, renderInlineIcon } from './shared.js';
 
@@ -18,7 +18,7 @@ import { cx, renderInlineIcon } from './shared.js';
 function RcDialogItem({ entry }) {
   const dialogRef = useRef(/** @type {any} */ (null));
   const suppressCloseRef = useRef(false);
-  const isServer = typeof document === 'undefined';
+  const onServer = isServer();
 
   useEffect(() => {
     const el = dialogRef.current;
@@ -146,7 +146,7 @@ function RcDialogItem({ entry }) {
     'dialog',
     {
       ref: dialogRef,
-      open: isServer ? true : undefined,
+      open: onServer ? true : undefined,
       class: cx('rc-dialog-native', `rc-dialog-${entry.size || 'md'}`),
       'aria-modal': 'true',
       'aria-labelledby': entry.title ? titleId : undefined,

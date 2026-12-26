@@ -2,7 +2,7 @@
 
 Nulweld is a **zero-dependency, native-ESM, full-stack web application framework** for **Node.js 24 LTS** and modern browsers. Out of the box, it combines:
 
-- **Frontend:** Fine-grained Signals, VDOM, Hooks, SSR/Hydration (`@nulweld/web`), SPA routing (`@nulweld/router`), i18n (`@nulweld/i18n`), typed RPC HTTP client (`@nulweld/http`), 35 Fluent UI components (`@nulweld/ui` + `@nulweld/styles`), and native `.tsx` + `.scss` compilers (`@nulweld/cli`).
+- **Frontend:** Fine-grained Signals, VDOM, Hooks, SSR/Hydration (`@nulweld/web`), SPA routing (`@nulweld/router`), i18n (`@nulweld/i18n`), typed RPC HTTP client (`@nulweld/http`), 30 Fluent UI components (`@nulweld/ui` + `@nulweld/styles`), and native `.tsx` + `.scss` compilers (`@nulweld/cli`).
 - **Validation:** Isomorphic fluent validation, coercion, `Infer<T>`, Standard Schema v1 (`~standard`), introspection, and JSON Schema export (`@nulweld/schema`).
 - **Database:** Standalone TypeORM-inspired Data Mapper ORM (`@nulweld/orm`) with built-in zero-dependency SQLite (`node:sqlite`), PostgreSQL, and MySQL drivers.
 - **Backend:** NestJS-inspired DI/module server (`@nulweld/server`) with Radix/`URLPattern` routing, Guards/Interceptors/Pipes/Filters, Auth & RBAC, SSE, RFC 6455 WebSockets, Scheduler, Health, and optional zero-dep decorators.

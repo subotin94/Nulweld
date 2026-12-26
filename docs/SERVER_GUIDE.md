@@ -35,13 +35,13 @@ app.logger.info(`Listening on ${info.url}`);
 
 > **Gotcha — `autoInit: false`:** By default (`autoInit: true`), `createServer()` compiles the module graph and calls `onModuleInit()` / `onApplicationBootstrap()` immediately. If you call `app.use(...)`, `app.useGlobalGuards(...)`, `app.useGlobalInterceptors(...)`, `app.useGlobalPipes(...)`, or `app.useGlobalFilters(...)`, pass `autoInit: false`, register your middleware/hooks, and then call `await app.init()`.
 
-### Deterministic Lifecycle Order
+### Deterministic 5-Phase Lifecycle Order
 
-Implement any of the optional lifecycle interfaces (`OnModuleInit`, `OnApplicationBootstrap`, `BeforeApplicationShutdown`, `OnModuleDestroy`) on providers or controllers:
+Implement any of the optional lifecycle interfaces (`OnModuleInit` / `OnInit`, `OnApplicationBootstrap`, `BeforeApplicationShutdown`, `OnModuleDestroy` / `OnDestroy`, `OnApplicationShutdown`) or attach lifecycle method decorators (`@OnModuleInit()`, `@OnInit()`, `@OnApplicationBootstrap()`, `@BeforeApplicationShutdown()`, `@OnModuleDestroy()`, `@OnDestroy()`, `@OnApplicationShutdown()`) on providers, controllers, gateways, or modules — OR register hooks directly on `defineModule` / `defineController` / `defineService` descriptors or fluently on `app` (`app.onInit()`, `app.onBootstrap()`, `app.beforeApplicationShutdown()`, `app.onDestroy()`, `app.onShutdown()`):
 
-1. **Boot:** `onModuleInit()` (topological dependency order) → `onApplicationBootstrap()`
+1. **Boot:** `onModuleInit()` / `onInit()` (topological dependency order) → `onApplicationBootstrap()`
 2. **Traffic:** HTTP/1.1, HTTP/2, SSE, and WebSocket traffic served
-3. **Shutdown (`app.close(signal)` or `await using app = ...`):** Stop accepting new connections → drain in-flight requests → `beforeApplicationShutdown(signal)` → `onModuleDestroy()` (**reverse** topological order, so services stop before `OrmModule` destroys the database pool).
+3. **Shutdown (`app.close(signal)` or `await using app = ...`):** Stop accepting new connections → drain in-flight requests → `beforeApplicationShutdown(signal)` → `onModuleDestroy()` / `onDestroy()` → `onApplicationShutdown(signal)` (**reverse** topological order, so services stop before `OrmModule` destroys the database pool).
 
 `ResolveServerApp` implements `[Symbol.asyncDispose]()`, so `await using app = await createServer(AppModule)` automatically closes the server and cleans up pools on scope exit.
 
@@ -674,34 +674,52 @@ Integrates `@nulweld/orm` with DI and graceful shutdown (`onModuleDestroy` close
 - `OrmModule.forRootAsync({ imports?, inject?, useFactory, global? })` — initializes `DataSource` from async factories (e.g. `ConfigService`).
 - `OrmModule.forFeature([OrderEntity, CustomerEntity])` — registers entity repositories injectable via `inject(getRepositoryToken(OrderEntity))` (or `getOrmRepositoryToken(OrderEntity)`).
 
-### `StaticAssetsModule` & `SsrModule`
+### `WebAppModule`, `StaticAssetsModule` & `SsrModule`
 
-Serve your compiled Nulweld SPA (or server-rendered `@nulweld/web` pages) from the exact same Node process:
+Host your compiled Nulweld SPA or server-rendered `.tsx` `@nulweld/web` app on the **exact same Node port** as your API with zero `index.html` or API route shadowing using `WebAppModule` (or the standalone `StaticAssetsModule` and `SsrModule`):
 
 ```ts
 import path from 'node:path';
-import { StaticAssetsModule, SsrModule } from '@nulweld/server';
+import { createApp } from '@nulweld/web';
+import { WebAppModule, StaticAssetsModule, SsrModule } from '@nulweld/server';
+import { App } from '../web/app.tsx'; // compiled natively in Node via @nulweld/server/register & AOT-compiled in `nulweld build --api`
 
-// Single-port production SPA serving with traversal defense & immutable cache headers
-StaticAssetsModule.forRoot({
-  root: path.resolve('dist'),
+// 1. Recommended: Unified single-port SPA hosting (serves isolated dist/client/)
+WebAppModule.forRoot({
+  mode: 'spa',
+  root: path.resolve('dist/client'),
   prefix: '/',
   index: 'index.html',
-  spaFallback: true,                      // serves index.html for unknown non-API GET routes
   maxAge: 3600,
-  immutablePattern: /\.[a-f0-9]{8,}\./i,  // Cache-Control: public, max-age=31536000, immutable
-  dotfiles: 'deny',                       // 'deny' | 'ignore'
 });
 
-// Optional SSR middleware
-SsrModule.forRoot({
-  templatePath: path.resolve('dist/index.html'),
-  exclude: ['/api/*', '/__devtools/*', '/admin/*', '/health/*'],
-  render: async (ctx) => ({
-    html: renderAppHtml(ctx.pathname),
-    head: '<title>Nulweld SSR</title>',
-    state: { initialPath: ctx.pathname },
+// 2. Recommended: Unified single-port SSR + hashed static assets with DI (`forRootAsync`)
+WebAppModule.forRootAsync({
+  inject: [OrdersService],
+  useFactory: (ordersService: OrdersService) => ({
+    mode: 'ssr',
+    root: path.resolve('dist/client'),
+    templatePath: path.resolve('dist/client/index.html'),
+    render: async (ctx) => {
+      const orders = await ordersService.list();
+      const state = { orders, initialPath: ctx.pathname };
+      const html = createApp(App).renderToString({ ssrState: state });
+      return { html, head: '<title>Nulweld SSR</title>', state };
+    },
   }),
+});
+
+// 3. Standalone lower-level modules (also supports `SsrModule.forRootAsync({ inject, useFactory })`)
+StaticAssetsModule.forRoot({
+  root: path.resolve('dist/client'),
+  prefix: '/assets',
+  immutablePattern: /\.[a-f0-9]{8,}\./i,
+  dotfiles: 'deny',
+});
+SsrModule.forRoot({
+  templatePath: path.resolve('dist/client/index.html'),
+  afterRoutes: true, // let controller routes handle matches before SSR renders 404 HTML routes
+  render: async (ctx) => ({ html: createApp(App).renderToString(), state: { initialPath: ctx.pathname } }),
 });
 ```
 

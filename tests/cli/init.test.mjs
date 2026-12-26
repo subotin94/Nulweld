@@ -4,16 +4,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { PassThrough } from 'node:stream';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import * as cliExports from '../../packages/cli/nulweld.mjs';
 import {
   initProject,
+  promptInitOptions,
+  startDevServer,
   auditProject,
   buildProject,
   isNodeAllowedFile,
 } from '../../packages/cli/nulweld.mjs';
-import { sanitizePackageName, VALID_INIT_TEMPLATES } from '../../packages/cli/lib/init.mjs';
+import {
+  sanitizePackageName,
+  VALID_INIT_TEMPLATES,
+  VALID_RENDER_MODES,
+} from '../../packages/cli/lib/init.mjs';
 import { compileTsx } from '../../packages/cli/tsx-compiler.mjs';
 import { compileScss } from '../../packages/cli/scss-compiler.mjs';
 
@@ -90,6 +97,8 @@ describe('CLI modular facade backwards compatibility (`packages/cli/nulweld.mjs`
       );
     }
     assert.deepEqual([...VALID_INIT_TEMPLATES], ['frontend', 'fullstack']);
+    assert.deepEqual([...VALID_RENDER_MODES], ['ssr', 'spa', 'api-only']);
+    assert.equal(typeof promptInitOptions, 'function');
   });
 });
 
@@ -352,5 +361,254 @@ describe('CLI `init` project scaffolder (`initProject` & `nulweld init`)', () =>
     );
     assert.notEqual(badTpl.status, 0);
     assert.match(badTpl.stderr, /unknown template/i);
+  });
+
+  it('supports interactive promptInitOptions wizard for fullstack (ssr/spa/api-only) and frontend choices', async () => {
+    async function runPrompt(lines, initial = {}) {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      const outChunks = [];
+      output.on('data', (c) => outChunks.push(c.toString('utf8')));
+      const promise = promptInitOptions({ ...initial, input, output });
+      for (const line of lines) {
+        input.write(`${line}\n`);
+      }
+      input.end();
+      const answers = await promise;
+      return { answers, transcript: outChunks.join('') };
+    }
+
+    // 1. Default fullstack + SSR selection (press Enter for defaults)
+    const ssrRun = await runPrompt(['my-ssr-app', '', '1', '1']);
+    assert.equal(ssrRun.answers.dir, 'my-ssr-app');
+    assert.equal(ssrRun.answers.name, 'my-ssr-app');
+    assert.equal(ssrRun.answers.template, 'fullstack');
+    assert.equal(ssrRun.answers.render, 'ssr');
+    assert.ok(ssrRun.transcript.includes('Select backend hosting & rendering mode'));
+
+    // 2. Fullstack + Single-Port SPA selection
+    const spaRun = await runPrompt(['my-spa-app', 'custom-spa', '1', '2']);
+    assert.equal(spaRun.answers.template, 'fullstack');
+    assert.equal(spaRun.answers.render, 'spa');
+    assert.equal(spaRun.answers.name, 'custom-spa');
+
+    // 3. Fullstack + API-Only selection
+    const apiRun = await runPrompt(['my-api-app', '', 'fullstack', 'api-only']);
+    assert.equal(apiRun.answers.template, 'fullstack');
+    assert.equal(apiRun.answers.render, 'api-only');
+
+    // 4. Frontend-only selection skips rendering mode prompt
+    const feRun = await runPrompt(['my-fe-app', '', '2']);
+    assert.equal(feRun.answers.template, 'frontend');
+    assert.equal(feRun.answers.render, 'spa');
+  });
+
+  it('scaffolds `--template fullstack --render ssr` with 0 audit violations, AOT .tsx SSR compilation, and ssr-manifest.json', async () => {
+    const ws = makeTempDir('init-fullstack-ssr-');
+    const targetDir = path.join(ws, 'tasks-ssr');
+
+    const res = await initProject({
+      dir: targetDir,
+      template: 'fullstack',
+      render: 'ssr',
+      silent: true,
+    });
+    assert.equal(res.template, 'fullstack');
+    assert.equal(res.render, 'ssr');
+
+    // Reject unknown render mode
+    await assert.rejects(
+      () => initProject({ dir: path.join(ws, 'bad-render'), template: 'fullstack', render: 'invalid', silent: true }),
+      /unknown render mode/i,
+    );
+
+    const appModSrc = fs.readFileSync(path.join(targetDir, 'server', 'app.module.ts'), 'utf8');
+    assert.ok(appModSrc.includes('WebAppModule.forRootAsync'));
+    assert.ok(appModSrc.includes("mode: 'ssr'"));
+    assert.ok(appModSrc.includes("from '../web/app.tsx'"));
+    assert.ok(appModSrc.includes('OnApplicationBootstrap'));
+    assert.ok(appModSrc.includes('OnApplicationShutdown'));
+
+    const webAppSrc = fs.readFileSync(path.join(targetDir, 'web', 'app.tsx'), 'utf8');
+    assert.ok(webAppSrc.includes('useSsrState'));
+    assert.ok(webAppSrc.includes('onInit'));
+    assert.ok(webAppSrc.includes('afterViewInit'));
+    assert.ok(webAppSrc.includes('onDestroy'));
+
+    const auditRes = auditProject({ dir: targetDir, silent: true });
+    assert.equal(auditRes.ok, true, `Expected 0 audit violations, got: ${JSON.stringify(auditRes.violations)}`);
+
+    const outDir = path.join(ws, 'ssr-dist');
+    const built = await buildProject({
+      dir: path.join(targetDir, 'web'),
+      out: outDir,
+      api: path.join(targetDir, 'server', 'main.ts'),
+      silent: true,
+    });
+
+    assert.equal(built.clientOutDir, path.join(outDir, 'client'));
+    assert.ok(fs.existsSync(path.join(outDir, 'client', 'index.html')), 'Expected dist/client/index.html');
+    assert.equal(fs.existsSync(path.join(outDir, 'ssr-manifest.json')), false, 'ssr-manifest.json must not live in dist/ root');
+    assert.equal(built.ssrManifestPath, path.join(outDir, 'server', 'ssr-manifest.json'));
+    assert.ok(built.ssrManifestPath && fs.existsSync(built.ssrManifestPath), 'Expected dist/server/ssr-manifest.json');
+    const ssrManifest = JSON.parse(fs.readFileSync(built.ssrManifestPath, 'utf8'));
+    assert.equal(ssrManifest.clientDir, '../client');
+    assert.equal(ssrManifest.entryHtml, 'index.html');
+    assert.equal(ssrManifest.serverEntry, 'main.js');
+    assert.ok(
+      fs.existsSync(path.join(outDir, 'server', '__external', 'web', 'app.js')),
+      'Expected server-imported web/app.tsx to be AOT-compiled into dist/server/__external/web/app.js',
+    );
+  });
+
+  it('supports `nulweld dev --api ... --ssr` live SSR proxy with dev HMR injection', async () => {
+    const dev = await startDevServer({
+      dir: path.join(REPO_ROOT, 'demo-fullstack', 'web'),
+      port: 0,
+      api: path.join(REPO_ROOT, 'demo-fullstack', 'server', 'main.ts'),
+      apiPort: 0,
+      ssr: true,
+      apiEnv: { DATABASE_PATH: ':memory:' },
+      apiStdio: 'pipe',
+      workspaceRoot: REPO_ROOT,
+      silent: true,
+    });
+    try {
+      const htmlRes = await fetch(`${dev.url}/`, { headers: { Accept: 'text/html' } });
+      assert.equal(htmlRes.status, 200);
+      const html = await htmlRes.text();
+      assert.ok(html.includes('Nulweld Full-Stack'), 'Expected SSR HTML from backend via dev --ssr');
+      assert.ok(html.includes('window.__NULWELD_SSR_STATE__='), 'Expected SSR state script');
+      assert.ok(html.includes('/__nulweld_hmr'), 'Expected dev HMR script injected into SSR HTML');
+
+      // Browser .tsx asset still served & compiled by dev server
+      const tsxRes = await fetch(`${dev.url}/app.tsx`);
+      assert.equal(tsxRes.status, 200);
+      const js = await tsxRes.text();
+      assert.ok(js.includes('FullstackApp'));
+
+      // Extensionless non-HTML Accept: application/json, */* must NOT be hijacked by SSR proxy
+      const jsonAcceptRes = await fetch(`${dev.url}/nonexistent-endpoint`, {
+        headers: { Accept: 'application/json, */*' },
+      });
+      const jsonBody = await jsonAcceptRes.text();
+      assert.equal(jsonBody.includes('window.__NULWELD_SSR_STATE__='), false);
+    } finally {
+      await dev.close();
+    }
+  });
+
+  it('boots compiled dist/server/main.js from fullstack SSR build --api, serves SSR + API, blocks /server/* and ssr-manifest.json, and uses parsed.ok in web/app.tsx', async () => {
+    // Place temp project inside REPO_ROOT so monorepo bare-import rewriting resolves @nulweld/* without node_modules
+    const ws = fs.mkdtempSync(path.join(REPO_ROOT, '.verify-init-ssr-prod-'));
+    tempDirs.push(ws);
+    const targetDir = path.join(ws, 'tasks-prod-ssr');
+    const outDir = path.join(ws, 'dist');
+
+    await initProject({
+      dir: targetDir,
+      template: 'fullstack',
+      render: 'ssr',
+      silent: true,
+    });
+
+    // Verify EH1 fix: scaffolded web/app.tsx uses parsed.ok (never parsed.success)
+    const webAppSrc = fs.readFileSync(path.join(targetDir, 'web', 'app.tsx'), 'utf8');
+    assert.ok(webAppSrc.includes('if (!parsed.ok)'), 'Scaffolded web/app.tsx must check parsed.ok');
+    assert.equal(webAppSrc.includes('parsed.success'), false, 'Scaffolded web/app.tsx must not use parsed.success');
+
+    const built = await buildProject({
+      dir: path.join(targetDir, 'web'),
+      out: outDir,
+      api: path.join(targetDir, 'server', 'main.ts'),
+      workspaceRoot: REPO_ROOT,
+      silent: true,
+    });
+
+    // Boot compiled plain-JS dist/server/app.module.js directly (zero TS / zero register hook)
+    const appModPath = path.join(outDir, 'server', 'app.module.js');
+    const mod = await import(`${pathToFileURL(appModPath).href}?t=${Date.now()}`);
+    const app = await mod.createFullstackApp({ database: ':memory:', accessLog: false, shutdownHooks: false });
+    try {
+      // 1. Live SSR on /
+      const homeRes = await app.fetch('/');
+      assert.equal(homeRes.status, 200);
+      const homeHtml = await homeRes.text();
+      assert.ok(homeHtml.includes('window.__NULWELD_SSR_STATE__='), 'Compiled server must render SSR state');
+
+      // 2. API CRUD works
+      const createRes = await app.fetch('/api/tasks', {
+        method: 'POST',
+        json: { title: 'Ship isolated dist/client' },
+      });
+      assert.equal(createRes.status, 201);
+      const listRes = await app.fetch('/api/tasks');
+      assert.equal(listRes.status, 200);
+      const list = await listRes.json();
+      assert.equal(list.length, 1);
+      assert.equal(list[0].title, 'Ship isolated dist/client');
+
+      // 3. C1 security check: compiled server code & ssr-manifest.json MUST NEVER be served!
+      for (const secretPath of [
+        '/server/main.js',
+        '/server/app.module.js',
+        '/server/entities.js',
+        '/ssr-manifest.json',
+        '/server/ssr-manifest.json',
+      ]) {
+        const leakRes = await app.fetch(secretPath);
+        assert.equal(leakRes.status, 404, `Compiled server artifact ${secretPath} must return 404, got ${leakRes.status}`);
+      }
+      // Traversal attempt from client/ into ../server/main.js must return 403/404
+      const travRes = await app.fetch('/../server/main.js');
+      assert.ok(travRes.status === 403 || travRes.status === 404);
+    } finally {
+      await app.close();
+    }
+
+    assert.ok(built.clientOutDir.endsWith('client'));
+  });
+
+  it('handles standalone build --api portable decorator imports, init EOF abort, and --render flag validation', async () => {
+    // 1. Standalone project outside monorepo emits bare '@nulweld/server/decorators' (not host-relative path)
+    const ws = makeTempDir('init-standalone-dec-');
+    const targetDir = path.join(ws, 'standalone-app');
+    await initProject({ dir: targetDir, template: 'fullstack', render: 'spa', silent: true });
+    const outDir = path.join(ws, 'dist');
+    await buildProject({
+      dir: path.join(targetDir, 'web'),
+      out: outDir,
+      api: path.join(targetDir, 'server', 'main.ts'),
+      silent: true,
+    });
+    const compiledAppMod = fs.readFileSync(path.join(outDir, 'server', 'app.module.js'), 'utf8');
+    assert.ok(
+      compiledAppMod.includes("from \"@nulweld/server/decorators\"") || compiledAppMod.includes("from '@nulweld/server/decorators'"),
+      'Standalone build must emit portable @nulweld/server/decorators import',
+    );
+    assert.equal(compiledAppMod.includes('packages/server/decorators.js'), false);
+
+    // 2. promptInitOptions rejects cleanly on premature EOF instead of scaffolding defaults
+    const eofInput = new PassThrough();
+    const eofOutput = new PassThrough();
+    const promptPromise = promptInitOptions({ input: eofInput, output: eofOutput });
+    eofInput.end();
+    await assert.rejects(() => promptPromise, /cancelled/i);
+
+    // 3. --template frontend --render ssr is rejected
+    await assert.rejects(
+      () => initProject({ dir: path.join(ws, 'fe-bad-render'), template: 'frontend', render: 'ssr', silent: true }),
+      /only supported with "--template fullstack"/i,
+    );
+
+    // 4. CLI subprocess with --render ssr (without --template) infers fullstack
+    const inferredTarget = path.join(ws, 'inferred-ssr');
+    const inferredRun = spawnSync(
+      process.execPath,
+      [CLI_ENTRY, 'init', inferredTarget, '--render', 'ssr', '--yes'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(inferredRun.status, 0, `Expected exit 0, stderr: ${inferredRun.stderr}`);
+    assert.equal(fs.existsSync(path.join(inferredTarget, 'server', 'app.module.ts')), true);
   });
 });

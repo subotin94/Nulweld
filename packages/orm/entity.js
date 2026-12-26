@@ -1254,6 +1254,29 @@ export function hydrateColumnValue(colDef, rawValue) {
 }
 
 /**
+ * Safely clones mutable static column defaults (arrays, plain objects, Dates, etc.)
+ * so entity instances never share the same reference.
+ * @template T
+ * @param {T} val
+ * @returns {T}
+ */
+export function cloneColumnDefault(val) {
+  if (val === null || typeof val !== 'object') return val;
+  if (typeof structuredClone === 'function') {
+    try {
+      return structuredClone(val);
+    } catch {}
+  }
+  if (Array.isArray(val)) {
+    return /** @type {any} */ (val.map((item) => cloneColumnDefault(item)));
+  }
+  if (val instanceof Date) {
+    return /** @type {any} */ (new Date(val.getTime()));
+  }
+  return /** @type {any} */ ({ ...val });
+}
+
+/**
  * Generates an automatic value for a column on insert when omitted.
  * @param {any} colDef
  * @param {Date} now
@@ -1269,7 +1292,9 @@ export function generateColumnDefault(colDef, now) {
     return generateUuidV4();
   }
   if (colDef.hasDefault) {
-    return typeof colDef.defaultValue === 'function' ? colDef.defaultValue() : colDef.defaultValue;
+    return typeof colDef.defaultValue === 'function'
+      ? colDef.defaultValue()
+      : cloneColumnDefault(colDef.defaultValue);
   }
   if (colDef.isVersion) {
     return 1;

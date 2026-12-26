@@ -243,6 +243,7 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
   const lazyCache = new WeakMap();
 
   let navId = 0;
+  let navAttemptId = 0;
   /** @type {AbortController | null} */
   let activeAbort = null;
   /** @type {Promise<any>} */
@@ -510,7 +511,29 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
         };
         tasks.push(
           Promise.all(loaders.map((r) => Promise.resolve(r.loader(ctx)))).then((results) => {
-            data = results[results.length - 1];
+            if (results.length === 1) {
+              data = results[0];
+            } else {
+              const allPlain = results.every(
+                (r) =>
+                  r === undefined ||
+                  (r !== null &&
+                    typeof r === 'object' &&
+                    !Array.isArray(r) &&
+                    (Object.getPrototypeOf(r) === Object.prototype || Object.getPrototypeOf(r) === null)),
+              );
+              if (allPlain) {
+                const merged = {};
+                for (let i = 0; i < results.length; i++) {
+                  if (results[i] !== undefined) {
+                    Object.assign(merged, results[i]);
+                  }
+                }
+                data = merged;
+              } else {
+                data = results[results.length - 1];
+              }
+            }
           })
         );
       }
@@ -565,6 +588,11 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
     const from = isInitial ? null : current.peek();
 
     if (redirectDepth > 10) {
+      if (activeAbort) {
+        activeAbort.abort();
+        activeAbort = null;
+      }
+      ++navId;
       const err = new Error(`Router redirect loop detected while navigating to "${targetPath}".`);
       const prev = from ?? current.peek();
       current.value = {
@@ -577,11 +605,7 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
       return Promise.resolve(current.peek());
     }
 
-    const myNavId = ++navId;
-    if (activeAbort) {
-      activeAbort.abort();
-      activeAbort = null;
-    }
+    const myAttemptId = ++navAttemptId;
 
     const resolved = resolve(targetPath);
     const guards = resolved.matched.filter((r) => typeof r.beforeEnter === 'function');
@@ -612,10 +636,15 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
           }
         }
       }
-      return from;
+      return current.peek();
     };
 
     const handleGuardError = (err) => {
+      if (activeAbort) {
+        activeAbort.abort();
+        activeAbort = null;
+      }
+      ++navId;
       const baseState = from ?? buildState(resolved, { component: null, layouts: [] });
       current.value = {
         ...baseState,
@@ -628,7 +657,12 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
     };
 
     const finishAfterGuards = () => {
-      if (myNavId !== navId) return Promise.resolve(current.peek());
+      if (myAttemptId !== navAttemptId) return Promise.resolve(current.peek());
+      const myNavId = ++navId;
+      if (activeAbort) {
+        activeAbort.abort();
+        activeAbort = null;
+      }
       if (targetMemoryIndex >= 0) {
         memoryIndex = targetMemoryIndex;
       }
@@ -666,14 +700,14 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
         try {
           res = guards[i].beforeEnter(resolved, from);
         } catch (err) {
-          if (myNavId !== navId) return Promise.resolve(current.peek());
+          if (myAttemptId !== navAttemptId) return Promise.resolve(current.peek());
           return Promise.resolve(handleGuardError(err));
         }
 
         if (isThenable(res)) {
           return Promise.resolve(res).then(
             (asyncRes) => {
-              if (myNavId !== navId) return current.peek();
+              if (myAttemptId !== navAttemptId) return current.peek();
               if (asyncRes === false) return handleCancel();
               if (typeof asyncRes === 'string') {
                 return navigate(asyncRes, {
@@ -686,7 +720,7 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
               return runGuardsFrom(i + 1);
             },
             (err) => {
-              if (myNavId !== navId) return current.peek();
+              if (myAttemptId !== navAttemptId) return current.peek();
               return handleGuardError(err);
             }
           );
@@ -707,8 +741,11 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
       return finishAfterGuards();
     };
 
-    pendingNav = runGuardsFrom(0);
-    return pendingNav;
+    const guardResult = runGuardsFrom(0);
+    if (!activeAbort) {
+      pendingNav = guardResult;
+    }
+    return guardResult;
   }
 
   /**
@@ -769,8 +806,17 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
     install(app) {
       app.provide(ROUTER_TOKEN, router);
 
+      const abortPending = () => {
+        ++navAttemptId;
+        ++navId;
+        if (activeAbort) {
+          activeAbort.abort();
+          activeAbort = null;
+        }
+      };
+
       if (!hasBrowserWindow() || mode === 'memory') {
-        return;
+        return abortPending;
       }
 
       if (mode === 'history') {
@@ -779,7 +825,10 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
           navigate(next, { replace: true, fromPopstate: true });
         };
         window.addEventListener('popstate', onPopState);
-        return () => window.removeEventListener('popstate', onPopState);
+        return () => {
+          window.removeEventListener('popstate', onPopState);
+          abortPending();
+        };
       }
 
       if (mode === 'hash') {
@@ -795,7 +844,10 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
           navigate(next, { replace: true, fromPopstate: true });
         };
         window.addEventListener('hashchange', onHashChange);
-        return () => window.removeEventListener('hashchange', onHashChange);
+        return () => {
+          window.removeEventListener('hashchange', onHashChange);
+          abortPending();
+        };
       }
     },
   };
@@ -916,6 +968,7 @@ export function Link(props = {}) {
     if (e.button !== undefined && e.button !== 0) return;
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     if (rest.target && rest.target !== '_self') return;
+    if (rest.download !== undefined && rest.download !== false) return;
 
     if (typeof e.preventDefault === 'function') {
       e.preventDefault();

@@ -646,4 +646,85 @@ describe('@nulweld/router — plugin DI, nested layouts, RouterView & Link', () 
       else globalThis.window = prevWindow;
     }
   });
+
+  it('does not leave loading:true stuck when a guard cancels during an in-flight async nav, merges nested loaders, skips <Link download>, and aborts pending on unmount', async () => {
+    // 1. Guard cancellation during in-flight async loader must NOT abort or leave loading:true stuck
+    let resolveSlow;
+    const router = createRouter({
+      mode: 'memory',
+      routes: [
+        { path: '/', component: () => h('div', null, 'Home') },
+        {
+          path: '/slow',
+          component: () => h('div', null, 'Slow'),
+          loader: () => new Promise((r) => { resolveSlow = r; }),
+        },
+        {
+          path: '/blocked',
+          component: () => h('div', null, 'Blocked'),
+          beforeEnter: () => false,
+        },
+        {
+          path: '/parent',
+          loader: () => ({ parentVal: 'from-parent' }),
+          children: [
+            {
+              path: 'child',
+              component: () => h('div', null, 'Child'),
+              loader: () => ({ childVal: 'from-child' }),
+            },
+          ],
+        },
+      ],
+    });
+
+    const slowNav = router.push('/slow');
+    await Promise.resolve();
+    assert.equal(router.current.value.loading, true);
+
+    // Navigate to guard-blocked route while /slow is still loading
+    await router.push('/blocked');
+    // Now finish /slow loader -> router settles cleanly with loading: false
+    resolveSlow({ ok: true });
+    const settled = await slowNav;
+    assert.equal(settled.path, '/slow');
+    assert.equal(settled.loading, false);
+    assert.equal(router.current.value.loading, false);
+
+    // 2. Nested parent + child plain-object loaders merge cleanly
+    const nested = await router.push('/parent/child');
+    assert.deepEqual(nested.data, { parentVal: 'from-parent', childVal: 'from-child' });
+
+    // 3. <Link download> renders download attribute and is NOT hijacked by SPA click handler
+    const prevPath = router.current.value.path;
+    const app = createApp(() => h(Link, { to: '/report.csv', download: 'report.csv' }, 'Download')).use(router);
+    const linkHtml = renderToString(app);
+    assert.ok(linkHtml.includes('download="report.csv"'));
+    assert.ok(linkHtml.includes('href="/report.csv"'));
+    assert.equal(router.current.value.path, prevPath);
+
+    // 4. App unmount aborts any pending router loader signal
+    let capturedSignal = null;
+    const abortRouter = createRouter({
+      mode: 'memory',
+      routes: [
+        { path: '/', component: () => h('div', null, 'Home') },
+        {
+          path: '/hang',
+          component: () => h('div', null, 'Hang'),
+          loader: ({ signal }) => {
+            capturedSignal = signal;
+            return new Promise(() => {});
+          },
+        },
+      ],
+    });
+    const unmountApp = createApp(() => h(RouterView)).use(abortRouter);
+    void abortRouter.push('/hang');
+    await Promise.resolve();
+    assert.ok(capturedSignal);
+    assert.equal(capturedSignal.aborted, false);
+    unmountApp.unmount();
+    assert.equal(capturedSignal.aborted, true);
+  });
 });

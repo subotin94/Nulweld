@@ -52,7 +52,7 @@ import {
   serializeCookie,
   sse,
 } from '../../packages/server/index.js';
-import { IsString, MinLength } from '../../packages/schema/index.js';
+import { IsString, MinLength, s } from '../../packages/schema/index.js';
 
 function rawHttpExchange(port, rawReq) {
   return new Promise((resolve, reject) => {
@@ -1262,5 +1262,76 @@ describe('@nulweld/server Hardening & Security Regressions', () => {
     assert.throws(() => serializeCookie('ok', '1', { maxAge: Number.NaN }), TypeError);
     assert.throws(() => serializeCookie('ok', '1', { expires: new Date('invalid') }), TypeError);
     assert.match(serializeCookie('ok', '1', { sameSite: 'None' }), /Secure; SameSite=None/);
+  });
+
+  it('12. blocks cross-scheme WS CSWSH (http: -> wss:), HTTP/1.1 absolute-form Host mismatch, and double-validating transforming route body schemas', async () => {
+    // 12a. WebSocket CSWSH rejects http:// Origin against TLS-encrypted wss:// socket
+    const WsGw = defineGateway('/ws/tls', { heartbeatIntervalMs: 0 });
+    const wsApp = await createServer(defineModule({ name: 'WsSchemeApp', gateways: [WsGw] }));
+    try {
+      const chunks = [];
+      const mockTlsSocket = {
+        encrypted: true,
+        destroyed: false,
+        writableLength: 0,
+        write(d) { chunks.push(String(d)); },
+        destroy() { this.destroyed = true; },
+        end() { this.destroyed = true; },
+        once() {},
+        on() {},
+        off() {},
+      };
+      wsApp.wsServer.handleUpgrade(
+        /** @type {any} */ ({
+          method: 'GET',
+          url: '/ws/tls',
+          socket: { encrypted: true },
+          headers: {
+            host: 'app.example.test',
+            origin: 'http://app.example.test',
+            upgrade: 'websocket',
+            connection: 'Upgrade',
+            'sec-websocket-key': crypto.randomBytes(16).toString('base64'),
+            'sec-websocket-version': '13',
+          },
+        }),
+        /** @type {any} */ (mockTlsSocket),
+        Buffer.alloc(0),
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      assert.match(chunks.join(''), /^HTTP\/1\.1 403 Forbidden/);
+    } finally {
+      await wsApp.close();
+    }
+
+    // 12b. HTTP/1.1 absolute-form req.url with mismatched Host returns 400 Bad Request
+    const EchoCtrl = defineController('/echo', {
+      setup() {
+        return {
+          get: route.get('/', (ctx) => ({ origin: ctx.url.origin })),
+          postNum: route.post('/num', {
+            body: s.object({ count: s.string().transform((v) => Number(v)) }),
+            handler: (ctx) => ({ count: ctx.body.count, type: typeof ctx.body.count }),
+          }),
+        };
+      },
+    });
+    const app = await createServer(defineModule({ name: 'AbsHostApp', controllers: [EchoCtrl] }));
+    app.useGlobalPipes(new ValidationPipe());
+    const info = await app.listen(0, '127.0.0.1');
+    try {
+      const mismatchRaw = await rawHttpExchange(
+        info.port,
+        `GET http://evil.example/echo HTTP/1.1\r\nHost: 127.0.0.1:${info.port}\r\nConnection: close\r\n\r\n`,
+      );
+      assert.match(mismatchRaw, /^HTTP\/1\.1 400 Bad Request/);
+
+      // 12c. defineController transforming body schema is NOT double-validated by global ValidationPipe
+      const numRes = await app.fetch('/echo/num', { method: 'POST', json: { count: '42' } });
+      assert.equal(numRes.status, 200);
+      assert.deepEqual(await numRes.json(), { count: 42, type: 'number' });
+    } finally {
+      await app.close();
+    }
   });
 });

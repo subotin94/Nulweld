@@ -237,9 +237,18 @@ export async function startBackendServer({
     child = null;
   }
 
-  async function restart(reason = '') {
+  async function restart(reason = '', { waitForReady: shouldWait = false } = {}) {
     if (closed) return;
-    if (restartInFlight) return restartInFlight;
+    if (restartInFlight) {
+      await restartInFlight;
+      if (!closed && shouldWait) {
+        await waitForTcpPort(host, resolvedPort, {
+          timeoutMs: readyTimeoutMs,
+          isExited: () => exitedEarly,
+        });
+      }
+      return;
+    }
     restartInFlight = (async () => {
       const prev = child;
       if (!silent) {
@@ -249,6 +258,12 @@ export async function startBackendServer({
       if (closed) return;
       restartCount++;
       spawnChild();
+      if (shouldWait && !closed) {
+        await waitForTcpPort(host, resolvedPort, {
+          timeoutMs: readyTimeoutMs,
+          isExited: () => exitedEarly,
+        });
+      }
     })().finally(() => {
       restartInFlight = null;
     });
@@ -516,6 +531,136 @@ function proxyWebSocketUpgrade(req, socket, head, baseProxyUrl, activeSockets) {
   }
 }
 
+const MAX_SSR_PROXY_BYTES = 10 * 1024 * 1024; // 10 MiB safety cap for dev SSR HTML buffering
+const SSR_RESTART_EXTENSIONS = new Set(['.tsx', '.ts', '.mts', '.jsx', '.js', '.mjs', '.html', '.htm']);
+
+/**
+ * Fetch an SSR HTML document from the local backend server during `nulweld dev --api ... --ssr`
+ * and inject the live dev import map + HMR client script when the response is `text/html`.
+ */
+function proxySsrHtmlRequest(req, res, targetBaseUrl, getImports) {
+  const upstreamUrl = buildSafeProxyUrl(req.url || '/', targetBaseUrl);
+  if (!upstreamUrl) {
+    if (!res.headersSent) {
+      res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    }
+    if (!res.writableEnded) {
+      res.end('403 Forbidden: Unsafe proxy path');
+    }
+    return;
+  }
+
+  const client = upstreamUrl.protocol === 'https:' ? https : http;
+  const fwdHeaders = { ...req.headers };
+  const origHost = req.headers.host;
+  delete fwdHeaders['x-forwarded-host'];
+  delete fwdHeaders['x-forwarded-proto'];
+  fwdHeaders.host = upstreamUrl.host;
+  if (origHost) {
+    fwdHeaders['x-forwarded-host'] = origHost;
+  }
+  fwdHeaders['x-forwarded-proto'] = 'http';
+  delete fwdHeaders['accept-encoding']; // receive plain UTF-8 HTML so transformDevHtml can inject HMR cleanly
+
+  let totalBytes = 0;
+  let aborted = false;
+
+  const sendGatewayError = (message) => {
+    if (aborted) return;
+    aborted = true;
+    if (!res.headersSent) {
+      res.writeHead(502, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    }
+    if (!res.writableEnded) {
+      res.end(message);
+    }
+  };
+
+  const proxyReq = client.request(
+    {
+      protocol: upstreamUrl.protocol,
+      hostname: upstreamUrl.hostname,
+      port: upstreamUrl.port || (upstreamUrl.protocol === 'https:' ? 443 : 80),
+      method: req.method,
+      path: `${upstreamUrl.pathname}${upstreamUrl.search}`,
+      headers: fwdHeaders,
+    },
+    (proxyRes) => {
+      const contentType = String(proxyRes.headers['content-type'] || '');
+      const status = proxyRes.statusCode || 200;
+      const chunks = [];
+
+      proxyRes.on('error', (err) => {
+        sendGatewayError(`502 Bad Gateway (dev SSR proxy response failed: ${err.message})`);
+      });
+
+      proxyRes.on('data', (c) => {
+        if (aborted) return;
+        totalBytes += c.length;
+        if (totalBytes > MAX_SSR_PROXY_BYTES) {
+          proxyReq.destroy();
+          proxyRes.destroy();
+          sendGatewayError('502 Bad Gateway (dev SSR HTML response exceeded size limit)');
+          return;
+        }
+        chunks.push(c);
+      });
+
+      proxyRes.on('end', () => {
+        if (aborted || res.writableEnded) return;
+        const rawBuf = Buffer.concat(chunks);
+        const outHeaders = {};
+        const existingLower = new Set();
+        for (const [k, v] of Object.entries(proxyRes.headers)) {
+          const lower = k.toLowerCase();
+          if (lower === 'content-length' || lower === 'transfer-encoding' || lower === 'cache-control') {
+            continue;
+          }
+          outHeaders[k] = v;
+          existingLower.add(lower);
+        }
+        for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+          if (!existingLower.has(k.toLowerCase())) {
+            outHeaders[k] = v;
+            existingLower.add(k.toLowerCase());
+          }
+        }
+        outHeaders['cache-control'] = 'no-store';
+
+        if (
+          (contentType.toLowerCase().includes('text/html') && status < 300) ||
+          (status === 404 && contentType.toLowerCase().includes('text/html'))
+        ) {
+          const { resolveImports, npmImports } = getImports();
+          const transformed = transformDevHtml(rawBuf.toString('utf8'), resolveImports, npmImports);
+          const buf = Buffer.from(transformed, 'utf8');
+          outHeaders['content-length'] = String(buf.length);
+          res.writeHead(status, outHeaders);
+          res.end(req.method === 'HEAD' ? undefined : buf);
+          return;
+        }
+
+        outHeaders['content-length'] = String(rawBuf.length);
+        res.writeHead(status, outHeaders);
+        res.end(req.method === 'HEAD' ? undefined : rawBuf);
+      });
+    },
+  );
+
+  proxyReq.on('error', (err) => {
+    sendGatewayError(`502 Bad Gateway (dev SSR proxy to ${targetBaseUrl.origin} failed: ${err.message})`);
+  });
+
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      aborted = true;
+      proxyReq.destroy();
+    }
+  });
+
+  req.pipe(proxyReq);
+}
+
 export async function startDevServer({
   dir = 'demo',
   port = 3000,
@@ -524,6 +669,8 @@ export async function startDevServer({
   api = null,
   apiPort = 4000,
   decorators = 'auto',
+  ssr = false,
+  apiEnv = null,
   apiStdio = 'inherit',
   workspaceRoot = null,
   silent = false,
@@ -548,6 +695,16 @@ export async function startDevServer({
   // Optional full-stack backend runner (`--api <serverEntry>`)
   let apiServer = null;
   if (api) {
+    const backendEnv = {
+      ...(ssr
+        ? {
+            NULWELD_DEV_SSR: '1',
+            NULWELD_RENDER_MODE: 'ssr',
+            NULWELD_WEB_DIR: appDir,
+          }
+        : {}),
+      ...(apiEnv || {}),
+    };
     apiServer = await startBackendServer({
       entry: api,
       watch: true,
@@ -556,6 +713,7 @@ export async function startDevServer({
       decorators,
       cwd: process.cwd(),
       workspaceRoot: rootDir,
+      env: Object.keys(backendEnv).length > 0 ? backendEnv : null,
       stdio: apiStdio,
       silent,
       waitForReady: true,
@@ -593,6 +751,7 @@ export async function startDevServer({
   // Watch appDir + packagesDir for .tsx, .ts, .js, .scss, _partial.scss, .css, .html live reload
   const watchers = [];
   let debounceTimer = null;
+  let ssrRestartChain = Promise.resolve();
   const watchTargets = [appDir];
   if (fs.existsSync(packagesDir) && path.resolve(packagesDir) !== path.resolve(appDir)) {
     watchTargets.push(packagesDir);
@@ -604,7 +763,17 @@ export async function startDevServer({
         const name = filename ? String(filename) : '';
         if (shouldIgnoreWatchPath(name, WATCHED_EXTENSIONS)) return;
         if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => broadcastReload(name), 75);
+        debounceTimer = setTimeout(() => {
+          const ext = path.extname(name).toLowerCase();
+          if (ssr && apiServer && SSR_RESTART_EXTENSIONS.has(ext)) {
+            ssrRestartChain = ssrRestartChain
+              .then(() => apiServer.restart(name, { waitForReady: true }))
+              .catch(() => {})
+              .then(() => broadcastReload(name));
+          } else {
+            broadcastReload(name);
+          }
+        }, 75);
       });
       watcher.on('error', () => {});
       watchers.push(watcher);
@@ -788,7 +957,31 @@ export async function startDevServer({
       return;
     }
 
-    // 4. Resolve mounted root: /__npm/*, /packages/*, /vendor/*, or appDir
+    // 4. Dev SSR document proxy: when `--ssr` is active, proxy extensionless HTML page requests to backend SSR
+    const acceptHeaderEarly = String(req.headers.accept || '').toLowerCase();
+    const secFetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
+    const isNonDocumentDest =
+      secFetchDest !== '' && secFetchDest !== 'document' && secFetchDest !== 'iframe';
+    const wantsHtmlEarly =
+      !isNonDocumentDest &&
+      (secFetchDest === 'document' || acceptHeaderEarly.includes('text/html'));
+    if (
+      ssr &&
+      proxyBaseUrl &&
+      !pathname.startsWith('/__npm/') &&
+      !pathname.startsWith('/packages/') &&
+      !pathname.startsWith('/vendor/') &&
+      path.extname(pathname) === '' &&
+      wantsHtmlEarly
+    ) {
+      proxySsrHtmlRequest(req, res, proxyBaseUrl, () => {
+        const { config } = readNulweldConfig(appDir, rootDir);
+        return { resolveImports: config?.imports || {}, npmImports: npmInfo.imports };
+      });
+      return;
+    }
+
+    // 5. Resolve mounted root: /__npm/*, /packages/*, /vendor/*, or appDir
     let resolved = null;
     let isSpecialMount = false;
     let activeMountRoot = appDir;
@@ -972,9 +1165,11 @@ export async function startDevServer({
     console.log(`  Packages:  ${packagesDir}`);
     console.log(`  Compilers: .tsx / .ts -> ESM, .scss -> CSS (zero-dep)`);
     if (npmCount > 0) console.log(`  npm ESM:   ${npmCount} consumer package${npmCount === 1 ? '' : 's'} mapped via /__npm/*`);
-    if (apiServer) console.log(`  Backend:   ${apiServer.entry} (${apiServer.url})`);
+    if (apiServer) console.log(`  Backend:   ${apiServer.entry} (${apiServer.url})${ssr ? ' [SSR active]' : ''}`);
     if (effectiveProxy) {
-      console.log(`  Proxy:     /api/*, /__devtools/*, /admin/*, /health/*, /ws/* (WS) -> ${effectiveProxy}`);
+      console.log(
+        `  Proxy:     /api/*, /__devtools/*, /admin/*, /health/*, /ws/* (WS)${ssr ? ', SSR HTML' : ''} -> ${effectiveProxy}`,
+      );
     }
     console.log(`  HMR:       SSE /__nulweld_hmr active\n`);
     for (const w of npmInfo.warnings) {

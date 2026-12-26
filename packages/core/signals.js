@@ -57,6 +57,23 @@ export function scheduleTask(fn, priority = 1) {
 }
 
 /**
+ * Internal: defer reactive flushes during a VDOM commit pass without auto-flushing on exit
+ * (the reconciler runs post-commit effects first and then calls `flushPending()`).
+ */
+export function beginCommitBatch() {
+  batchDepth++;
+}
+
+/**
+ * Internal: exit a VDOM commit batch without triggering an immediate flush.
+ */
+export function endCommitBatch() {
+  if (batchDepth > 0) {
+    batchDepth--;
+  }
+}
+
+/**
  * Flush any pending effects/scopes/tasks that were queued silently (e.g. during VDOM commit).
  */
 export function flushPending() {
@@ -644,6 +661,20 @@ class ReactiveScopeNode {
       activeConsumer = prevConsumer;
       if (!this._disposed) {
         reconcileDeps(this, nextDeps);
+        if (this._state !== CLEAN) {
+          let needsRerun = true;
+          try {
+            needsRerun = hasDepsChanged(this._deps);
+          } catch {
+            needsRerun = true;
+          }
+          if (needsRerun) {
+            this._state = DIRTY;
+          } else {
+            this._state = CLEAN;
+            pendingQueue.delete(this);
+          }
+        }
       }
     }
   }

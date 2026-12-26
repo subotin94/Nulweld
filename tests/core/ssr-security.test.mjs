@@ -338,5 +338,30 @@ describe('renderToString — SSR & XSS security', () => {
     assert.equal(scriptOut, '<script>if (a < b && c > d) { const s = "<\\/SCRIPT><\\!--"; }</script>');
     assert.ok(!scriptOut.includes('&lt;'));
     assert.ok(!scriptOut.slice(8, -9).toLowerCase().includes('</script'));
+
+    // Client DOM patchStyle strips unsafe url(...) / expression(...) in BOTH string and object styles
+    const domDoc = new MockDocument();
+    const domContainer = domDoc.createElement('div');
+    render(
+      h('div', { style: 'color: green; background-image: url(https://evil.test/x); width: expression(alert(1))' }, 's'),
+      domContainer,
+    );
+    assert.equal(domContainer.firstChild.getAttribute('style'), 'color:green');
+
+    render(
+      h('div', {
+        style: {
+          color: 'blue',
+          backgroundImage: 'url(https://evil.test/y)',
+          width: 'expression(alert(1))',
+          padding: 4,
+        },
+      }, 'o'),
+      domContainer,
+    );
+    assert.equal(domContainer.firstChild.style.getPropertyValue('color'), 'blue');
+    assert.equal(domContainer.firstChild.style.getPropertyValue('padding'), '4px');
+    assert.equal(domContainer.firstChild.style.getPropertyValue('background-image'), '');
+    assert.equal(domContainer.firstChild.style.getPropertyValue('width'), '');
   });
 });

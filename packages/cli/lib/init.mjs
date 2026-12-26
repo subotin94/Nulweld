@@ -6,9 +6,11 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline';
 import { escapeHtmlAttr } from './html.mjs';
 
 export const VALID_INIT_TEMPLATES = Object.freeze(['frontend', 'fullstack']);
+export const VALID_RENDER_MODES = Object.freeze(['ssr', 'spa', 'api-only']);
 
 const BASE_BROWSER_IMPORTS = Object.freeze({
   '@nulweld/web': '/packages/core/index.js',
@@ -120,7 +122,7 @@ function buildFrontendTemplateFiles(pkgName) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${safeTitle} — Nulweld</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 44 44'%3E%3Cpath d='M2 8.8L12.2 24V43H2V8.8Z' fill='%235BA3E6'/%3E%3Cpath d='M2 1H13.8L42 43H30.2L2 1Z' fill='%235BA3E6'/%3E%3Cpath d='M31.8 1H42V35.2L31.8 20V1Z' fill='%235BA3E6'/%3E%3C/svg%3E">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='96' fill='%235BA3E6'/%3E%3Cg transform='translate(96 96) scale(7.2727)'%3E%3Cpath d='M2 8.8L12.2 24V43H2V8.8Z' fill='%23ffffff'/%3E%3Cpath d='M2 1H13.8L42 43H30.2L2 1Z' fill='%23ffffff'/%3E%3Cpath d='M31.8 1H42V35.2L31.8 20V1Z' fill='%23ffffff'/%3E%3C/g%3E%3C/svg%3E">
   <script type="importmap">
 ${buildImportMapJson()}
   </script>
@@ -350,8 +352,14 @@ npx nulweld audit .
   };
 }
 
-function buildFullstackTemplateFiles(pkgName) {
+function buildFullstackTemplateFiles(pkgName, renderMode = 'spa') {
   const safeTitle = escapeHtmlAttr(pkgName);
+  const isSsr = renderMode === 'ssr';
+  const isSpa = renderMode === 'spa';
+
+  const devCmd = isSsr
+    ? 'nulweld dev web --api server/main.ts --ssr --port 3000 --api-port 4000'
+    : 'nulweld dev web --api server/main.ts --port 3000 --api-port 4000';
 
   const packageJson = {
     name: pkgName,
@@ -362,10 +370,11 @@ function buildFullstackTemplateFiles(pkgName) {
       node: '>=24.0.0',
     },
     scripts: {
-      start: 'nulweld dev web --api server/main.ts --port 3000 --api-port 4000',
-      dev: 'nulweld dev web --api server/main.ts --port 3000 --api-port 4000',
+      start: devCmd,
+      dev: devCmd,
       server: 'nulweld server server/main.ts --watch --port 4000',
       build: 'nulweld build web --out dist --api server/main.ts',
+      'start:prod': 'node dist/server/main.js',
       audit: 'nulweld audit .',
     },
     dependencies: {},
@@ -480,7 +489,84 @@ export class TaskEntity {
 }
 `;
 
-  const appModuleTs = `import { DevToolsModule } from '@nulweld/devtools';
+  const serverImportsExtra = isSsr
+    ? `import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createApp } from '@nulweld/web';
+import { nulweldUI } from '@nulweld/ui';
+`
+    : isSpa
+      ? `import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+`
+      : '';
+
+  const ssrWebImport = isSsr
+    ? `import { FullstackApp } from '../web/app.tsx';\n`
+    : '';
+
+  const webHostingBlock = isSsr
+    ? `  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const defaultWebRoot =
+    opts.webRoot ??
+    process.env.NULWELD_WEB_DIR ??
+    (fs.existsSync(path.resolve(__dirname, '../client/index.html'))
+      ? path.resolve(__dirname, '../client')
+      : path.resolve(__dirname, '../web'));
+`
+    : isSpa
+      ? `  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const defaultWebRoot =
+    opts.webRoot ??
+    (fs.existsSync(path.resolve(__dirname, '../client/index.html'))
+      ? path.resolve(__dirname, '../client')
+      : null);
+`
+      : '';
+
+  const webAppModuleImportEntry = isSsr
+    ? `      WebAppModule.forRootAsync({
+        imports: [TasksModule],
+        inject: [TasksService],
+        useFactory: (tasksService: TasksService) => ({
+          mode: 'ssr',
+          root: defaultWebRoot,
+          templatePath: path.join(defaultWebRoot, 'index.html'),
+          render: async (ctx) => {
+            const initialTasks = await tasksService.list();
+            const serialized = initialTasks.map((t) => ({
+              id: t.id,
+              title: t.title,
+              completed: Boolean(t.completed),
+              createdAt: String(t.createdAt),
+              updatedAt: String(t.updatedAt),
+            }));
+            const state = { tasks: serialized, initialPath: ctx.pathname };
+            const html = createApp(FullstackApp)
+              .use(nulweldUI({ theme: 'default' }))
+              .renderToString({ ssrState: state });
+            return { html, state };
+          },
+        }),
+      }),`
+    : isSpa
+      ? `      ...(defaultWebRoot
+        ? [
+            WebAppModule.forRoot({
+              mode: 'spa',
+              root: defaultWebRoot,
+              prefix: '/',
+              index: 'index.html',
+            }),
+          ]
+        : []),`
+      : '';
+
+  const webAppServerImport = isSsr || isSpa ? '  WebAppModule,\n' : '';
+
+  const appModuleTs = `${serverImportsExtra}import { DevToolsModule } from '@nulweld/devtools';
 import { eq, getRepositoryToken, type Repository } from '@nulweld/orm';
 import {
   Body,
@@ -497,19 +583,34 @@ import {
   Param,
   Patch,
   Post,
-  bodyParser,
+${webAppServerImport}  bodyParser,
   createServer,
   securityHeaders,
+  type OnApplicationBootstrap,
+  type OnApplicationShutdown,
+  type OnModuleInit,
 } from '@nulweld/server';
 import { CreateTaskDto, UpdateTaskDto } from '../shared/task.dto.ts';
 import { TaskEntity } from './entities.ts';
-
+${ssrWebImport}
 @Injectable()
-export class TasksService {
+export class TasksService implements OnModuleInit, OnApplicationBootstrap, OnApplicationShutdown {
   constructor(
     @Inject(getRepositoryToken(TaskEntity))
     private readonly tasksRepo: Repository<TaskEntity>,
   ) {}
+
+  onModuleInit(): void {
+    // Runs once in topological dependency order when the module container compiles
+  }
+
+  onApplicationBootstrap(): void {
+    // Runs after all routes, middleware, and gateways are registered
+  }
+
+  onApplicationShutdown(_signal?: string): void {
+    // Final cleanup after in-flight traffic drains and onModuleDestroy() completes
+  }
 
   async list(): Promise<TaskEntity[]> {
     return this.tasksRepo.find({
@@ -578,10 +679,20 @@ export interface CreateFullstackAppOptions {
   devToolsEnabled?: boolean;
   accessLog?: boolean;
   shutdownHooks?: boolean;
+  webRoot?: string;
 }
 
 export async function createFullstackApp(opts: CreateFullstackAppOptions = {}) {
   const isProd = process.env.NODE_ENV === 'production';
+${webHostingBlock}
+  @Module({
+    name: 'TasksModule',
+    imports: [OrmModule.forFeature([TaskEntity])],
+    controllers: [TasksController],
+    providers: [TasksService],
+    exports: [TasksService],
+  })
+  class TasksModule {}
 
   @Module({
     name: 'AppModule',
@@ -592,27 +703,28 @@ export async function createFullstackApp(opts: CreateFullstackAppOptions = {}) {
         entities: [TaskEntity],
         synchronize: opts.synchronize ?? !isProd,
       }),
-      OrmModule.forFeature([TaskEntity]),
+      TasksModule,
       HealthModule.forRoot({ path: '/health' }),
       DevToolsModule.forRoot({
         path: '/__devtools',
         enabled: opts.devToolsEnabled ?? !isProd,
         title: '${pkgName} DevTools',
       }),
+${webAppModuleImportEntry}
     ],
-    controllers: [TasksController],
-    providers: [TasksService],
   })
   class AppModule {}
 
   const app = await createServer(AppModule, {
     accessLog: opts.accessLog ?? true,
     shutdownHooks: opts.shutdownHooks ?? true,
+    autoInit: false,
   });
 
   app.use(securityHeaders({ frameOptions: 'SAMEORIGIN' }));
   app.use(bodyParser({ maxJsonBytes: 1_048_576 }));
 
+  await app.init();
   return app;
 }
 `;
@@ -658,7 +770,7 @@ if (isMain) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${safeTitle} — Nulweld Full-Stack</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 44 44'%3E%3Cpath d='M2 8.8L12.2 24V43H2V8.8Z' fill='%235BA3E6'/%3E%3Cpath d='M2 1H13.8L42 43H30.2L2 1Z' fill='%235BA3E6'/%3E%3Cpath d='M31.8 1H42V35.2L31.8 20V1Z' fill='%235BA3E6'/%3E%3C/svg%3E">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='96' fill='%235BA3E6'/%3E%3Cg transform='translate(96 96) scale(7.2727)'%3E%3Cpath d='M2 8.8L12.2 24V43H2V8.8Z' fill='%23ffffff'/%3E%3Cpath d='M2 1H13.8L42 43H30.2L2 1Z' fill='%23ffffff'/%3E%3Cpath d='M31.8 1H42V35.2L31.8 20V1Z' fill='%23ffffff'/%3E%3C/g%3E%3C/svg%3E">
   <script type="importmap">
 ${buildImportMapJson()}
   </script>
@@ -743,7 +855,16 @@ body {
 }
 `;
 
-  const webAppTsx = `import { createApp, useComputed, useEffect, useSignal } from '@nulweld/web';
+  const webAppTsx = `import {
+  afterViewInit,
+  createApp,
+  getSsrState,
+  onDestroy,
+  onInit,
+  useComputed,
+  useSignal,
+  useSsrState,
+} from '@nulweld/web';
 import { createTypedClient, HttpError } from '@nulweld/http';
 import { s } from '@nulweld/schema';
 import {
@@ -798,11 +919,12 @@ function readValue(ev: unknown): string {
   return target?.value ?? '';
 }
 
-function FullstackApp() {
+export function FullstackApp() {
   const { theme, toggleTheme } = useTheme();
   const toast = useToast();
-  const tasks = useSignal<TaskRecord[]>([]);
-  const loading = useSignal<boolean>(true);
+  const hasHydratedTasks = getSsrState<TaskRecord[] | undefined>(undefined, { key: 'tasks' }) !== undefined;
+  const tasks = useSsrState<TaskRecord[]>('tasks', []);
+  const loading = useSignal<boolean>(!hasHydratedTasks);
   const errorMessage = useSignal<string>('');
   const newTitle = useSignal<string>('');
   const completedCount = useComputed<number>(() => tasks.value.filter((t) => t.completed).length);
@@ -819,14 +941,24 @@ function FullstackApp() {
     }
   }
 
-  useEffect(() => {
-    refreshTasks();
-  }, []);
+  onInit(() => {
+    // Runs synchronously once on initialization (both SSR and browser)
+  });
+
+  afterViewInit(() => {
+    if (!hasHydratedTasks) {
+      refreshTasks();
+    }
+  });
+
+  onDestroy(() => {
+    // Cleanup subscriptions or timers on unmount
+  });
 
   async function handleCreate(ev: Event) {
     ev.preventDefault();
     const parsed = TaskTitleSchema.safeParse({ title: newTitle.value });
-    if (!parsed.success) {
+    if (!parsed.ok) {
       errorMessage.value = parsed.issues[0]?.message || 'Invalid task title';
       return;
     }
@@ -945,26 +1077,42 @@ function FullstackApp() {
   );
 }
 
-createApp(FullstackApp)
-  .use(nulweldUI({ theme: 'default' }))
-  .mount('#app');
+if (typeof document !== 'undefined') {
+  const mountEl = document.querySelector('#app');
+  if (mountEl) {
+    createApp(FullstackApp)
+      .use(nulweldUI({ theme: 'default' }))
+      .mount(mountEl, { hydrate: Boolean(getSsrState(undefined)) });
+  }
+}
 `;
+
+  const renderDescription = isSsr
+    ? 'Backend serves hashed static assets AND server-renders `.tsx` HTML via `WebAppModule` (`mode: \'ssr\'`) with automatic client hydration.'
+    : isSpa
+      ? 'Backend serves the compiled hashed SPA on a single production port via `WebAppModule` (`mode: \'spa\'`).'
+      : 'Decoupled backend API + standalone static frontend build (`render: api-only`).';
 
   const readmeMd = `# ${pkgName}
 
 Zero-dependency Nulweld full-stack application (\`@nulweld/web\`, \`@nulweld/ui\`, \`@nulweld/http\`, \`@nulweld/schema\`, \`@nulweld/orm\`, \`@nulweld/server\`, and \`@nulweld/devtools\`).
 
+**Hosting / Rendering Mode:** \`${renderMode}\` — ${renderDescription}
+
 ## Commands
 
 \`\`\`bash
-# Start full-stack dev server (frontend on :3000, API on :4000, auto-proxy)
-npx nulweld dev web --api server/main.ts --port 3000 --api-port 4000
+# Start full-stack dev server (frontend on :3000, API on :4000, auto-proxy${isSsr ? ' + live SSR' : ''})
+npx ${devCmd}
 
-# Run backend API standalone with watch + automatic decorator loading
+# Run backend API standalone with watch + automatic decorator & TSX loading
 npx nulweld server server/main.ts --watch --port 4000
 
-# Build hashed static frontend + ahead-of-time compiled Node server into ./dist
+# Build hashed static frontend (dist/client) + ahead-of-time compiled Node server (dist/server)
 npx nulweld build web --out dist --api server/main.ts
+
+# Run ${renderMode === 'api-only' ? 'compiled production API server' : 'single-port production server'} (plain Node 24)
+NODE_ENV=production node dist/server/main.js
 
 # Verify zero-dependency purity and browser vs Node import boundaries
 npx nulweld audit .
@@ -996,17 +1144,151 @@ npx nulweld audit .
 }
 
 /**
- * Scaffolds a new zero-dependency Nulweld project (`frontend` or `fullstack`).
+ * Interactive zero-dependency CLI wizard (`node:readline/promises`) letting users choose
+ * project directory, package name, template (`fullstack` vs `frontend`), and for full-stack apps
+ * the backend hosting & rendering mode (`ssr`, `spa`, or `api-only`).
+ */
+export async function promptInitOptions({
+  dir = undefined,
+  template = undefined,
+  render = undefined,
+  name = undefined,
+  force = false,
+  input = process.stdin,
+  output = process.stdout,
+} = {}) {
+  const rl = readline.createInterface({
+    input,
+    output,
+    terminal: Boolean(input && input.isTTY && output && output.isTTY),
+  });
+
+  // Queue incoming lines so interactive TTYs AND piped/PassThrough streams both work reliably
+  const queuedLines = [];
+  const waiters = [];
+  let closed = false;
+  let aborted = false;
+
+  const createAbortError = () => new Error('Project initialization cancelled.');
+
+  rl.on('SIGINT', () => {
+    aborted = true;
+    closed = true;
+    while (waiters.length > 0) {
+      const { reject } = waiters.shift();
+      reject(createAbortError());
+    }
+    rl.close();
+  });
+  rl.on('line', (line) => {
+    if (waiters.length > 0) {
+      const { resolve } = waiters.shift();
+      resolve(line);
+    } else {
+      queuedLines.push(line);
+    }
+  });
+  rl.on('close', () => {
+    closed = true;
+    while (waiters.length > 0) {
+      const { reject } = waiters.shift();
+      reject(createAbortError());
+    }
+  });
+
+  const ask = (promptText) => {
+    if (aborted) {
+      return Promise.reject(createAbortError());
+    }
+    output.write(promptText);
+    if (queuedLines.length > 0) {
+      return Promise.resolve(queuedLines.shift());
+    }
+    if (closed) {
+      return Promise.reject(createAbortError());
+    }
+    return new Promise((resolve, reject) => {
+      waiters.push({ resolve, reject });
+    });
+  };
+
+  try {
+    output.write('\n  Nulweld Interactive Project Setup (Zero-Dependency)\n\n');
+
+    let resolvedDir = typeof dir === 'string' && dir.trim() ? dir.trim() : '';
+    if (!resolvedDir) {
+      const answer = (await ask('  Project directory [my-nulweld-app]: ')).trim();
+      resolvedDir = answer || 'my-nulweld-app';
+    }
+
+    const defaultPkgName = sanitizePackageName(path.basename(resolvedDir), { fallback: 'nulweld-app' });
+    let resolvedName = name;
+    if (resolvedName === undefined || resolvedName === null) {
+      const answer = (await ask(`  Package name [${defaultPkgName}]: `)).trim();
+      resolvedName = answer || defaultPkgName;
+    }
+
+    let resolvedTemplate = typeof template === 'string' && template.trim() ? template.trim().toLowerCase() : '';
+    if (!resolvedTemplate) {
+      output.write('\n  Select project template:\n');
+      output.write('    1) fullstack  — Frontend + Node 24 Backend + ORM + DevTools (Recommended)\n');
+      output.write('    2) frontend   — Zero-dep SPA with TSX, SCSS & Fluent UI\n');
+      const answer = (await ask('  Template [1]: ')).trim().toLowerCase();
+      if (answer === '2' || answer === 'frontend' || answer === 'fe') {
+        resolvedTemplate = 'frontend';
+      } else if (answer === '' || answer === '1' || answer === 'fullstack' || answer === 'fs') {
+        resolvedTemplate = 'fullstack';
+      } else {
+        resolvedTemplate = answer;
+      }
+    }
+
+    let resolvedRender = typeof render === 'string' && render.trim() ? render.trim().toLowerCase() : '';
+    if (resolvedTemplate === 'fullstack' && !resolvedRender) {
+      output.write('\n  Select backend hosting & rendering mode:\n');
+      output.write('    1) ssr        — Backend serves assets & server-renders .tsx HTML + hydration\n');
+      output.write('    2) spa        — Backend serves compiled hashed SPA on a single production port\n');
+      output.write('    3) api-only   — Decoupled backend API + separate static frontend build\n');
+      const answer = (await ask('  Rendering mode [1]: ')).trim().toLowerCase();
+      if (answer === '' || answer === '1' || answer === 'ssr') {
+        resolvedRender = 'ssr';
+      } else if (answer === '2' || answer === 'spa') {
+        resolvedRender = 'spa';
+      } else if (answer === '3' || answer === 'api-only' || answer === 'api') {
+        resolvedRender = 'api-only';
+      } else {
+        resolvedRender = answer;
+      }
+    } else if (resolvedTemplate !== 'fullstack') {
+      resolvedRender = 'spa';
+    }
+
+    output.write('\n');
+    return {
+      dir: resolvedDir,
+      template: resolvedTemplate,
+      render: resolvedRender || 'spa',
+      name: resolvedName,
+      force,
+    };
+  } finally {
+    rl.close();
+  }
+}
+
+/**
+ * Scaffolds a new zero-dependency Nulweld project (`frontend` or `fullstack` with `ssr` / `spa` / `api-only`).
  */
 export async function initProject({
   dir,
   template = 'frontend',
+  render = 'spa',
   name = undefined,
   force = false,
   silent = false,
 } = {}) {
   if (typeof dir !== 'string' || !dir.trim()) {
-    throw new Error('Missing target directory. Usage: nulweld init <dir> [--template frontend|fullstack] [--name <pkg>] [--force]');
+    throw new Error('Missing target directory. Usage: nulweld init <dir> [--template frontend|fullstack] [--render ssr|spa|api-only] [--name <pkg>] [--force]');
   }
   if (dir.includes('\0')) {
     throw new Error('Invalid target directory: null bytes are not allowed.');
@@ -1016,6 +1298,20 @@ export async function initProject({
   if (!VALID_INIT_TEMPLATES.includes(normalizedTemplate)) {
     throw new Error(
       `Unknown template "${template}". Supported templates: ${VALID_INIT_TEMPLATES.join(', ')}.`
+    );
+  }
+
+  const normalizedRender = typeof render === 'string' && render.trim()
+    ? render.trim().toLowerCase()
+    : 'spa';
+  if (!VALID_RENDER_MODES.includes(normalizedRender)) {
+    throw new Error(
+      `Unknown render mode "${render}". Supported render modes: ${VALID_RENDER_MODES.join(', ')}.`
+    );
+  }
+  if (normalizedTemplate === 'frontend' && normalizedRender !== 'spa') {
+    throw new Error(
+      `Render mode "${normalizedRender}" is only supported with "--template fullstack". Pass "--template fullstack --render ${normalizedRender}" or omit "--render" for frontend projects.`
     );
   }
 
@@ -1038,7 +1334,7 @@ export async function initProject({
     : sanitizePackageName(path.basename(targetDir), { fallback: 'nulweld-app' });
 
   const fileMap = normalizedTemplate === 'fullstack'
-    ? buildFullstackTemplateFiles(pkgName)
+    ? buildFullstackTemplateFiles(pkgName, normalizedRender)
     : buildFrontendTemplateFiles(pkgName);
 
   fs.mkdirSync(targetDir, { recursive: true });
@@ -1053,13 +1349,16 @@ export async function initProject({
   writtenFiles.sort();
 
   if (!silent) {
-    console.log(`\n  Scaffolded Nulweld (${normalizedTemplate}) project "${pkgName}"`);
+    const modeLabel = normalizedTemplate === 'fullstack' ? `${normalizedTemplate}, ${normalizedRender}` : normalizedTemplate;
+    console.log(`\n  Scaffolded Nulweld (${modeLabel}) project "${pkgName}"`);
     console.log(`  Directory: ${targetDir}`);
     console.log(`  Files:     ${writtenFiles.length} (0 external dependencies)`);
     console.log(`  Next steps:`);
     console.log(`    cd ${dir}`);
     if (normalizedTemplate === 'fullstack') {
-      console.log(`    npx nulweld dev web --api server/main.ts --port 3000 --api-port 4000`);
+      console.log(
+        `    npx nulweld dev web --api server/main.ts${normalizedRender === 'ssr' ? ' --ssr' : ''} --port 3000 --api-port 4000`,
+      );
     } else {
       console.log(`    npx nulweld dev . --port 3000`);
     }
@@ -1070,6 +1369,7 @@ export async function initProject({
     dir: targetDir,
     name: pkgName,
     template: normalizedTemplate,
+    render: normalizedTemplate === 'fullstack' ? normalizedRender : 'spa',
     files: writtenFiles,
   };
 }

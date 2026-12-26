@@ -72,7 +72,7 @@ function isValidWireCloseCode(code) {
  * @param {any} req
  * @returns {boolean}
  */
-function isWsOriginAllowed(originHeader, hostHeader, allowedOrigins, req) {
+function isWsOriginAllowed(originHeader, hostHeader, allowedOrigins, req, trustProxy = false) {
   const origin = typeof originHeader === 'string' ? originHeader.trim() : '';
 
   if (allowedOrigins !== undefined) {
@@ -114,13 +114,26 @@ function isWsOriginAllowed(originHeader, hostHeader, allowedOrigins, req) {
 
   // Default CSWSH defense when `allowedOrigins` is not specified:
   // Non-browser clients without `Origin` are permitted; browser requests carrying `Origin`
-  // MUST match the target `Host` (same-origin).
+  // MUST match BOTH the target scheme (`https:` for TLS / trusted forwarded HTTPS, `http:` otherwise)
+  // AND the target `Host` (hostname + port).
   if (!origin) return true;
   if (origin.toLowerCase() === 'null') return false;
   try {
     const originUrl = new URL(origin);
     if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') return false;
-    const hostUrl = new URL(`${originUrl.protocol}//${hostHeader}`);
+    let expectedProtocol = req?.socket?.encrypted ? 'https:' : 'http:';
+    if (!req?.socket?.encrypted && trustProxy) {
+      const fwdProtoRaw = req?.headers?.['x-forwarded-proto'];
+      const fwdProto = String(Array.isArray(fwdProtoRaw) ? fwdProtoRaw[0] : (fwdProtoRaw || ''))
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      if (fwdProto === 'https' || fwdProto === 'wss') {
+        expectedProtocol = 'https:';
+      }
+    }
+    if (originUrl.protocol !== expectedProtocol) return false;
+    const hostUrl = new URL(`${expectedProtocol}//${hostHeader}`);
     return (
       originUrl.hostname.toLowerCase() === hostUrl.hostname.toLowerCase() &&
       originUrl.port === hostUrl.port
@@ -867,6 +880,7 @@ export function defineGateway(path, options) {
     name: options.name || `Gateway(${path || '/ws'})`,
     guards: Array.isArray(options.guards) ? [...options.guards] : [],
     allowedOrigins: options.allowedOrigins,
+    trustProxy: Boolean(options.trustProxy),
     maxPayloadBytes: options.maxPayloadBytes ?? 1024 * 1024, // 1 MB default
     maxFragments: options.maxFragments ?? 128,
     maxBufferedBytes: options.maxBufferedBytes ?? 1024 * 1024,
@@ -876,6 +890,13 @@ export function defineGateway(path, options) {
     onMessage: options.onMessage,
     onDisconnect: options.onDisconnect,
     onError: options.onError,
+    onModuleInit: options.onModuleInit,
+    onInit: options.onInit,
+    onApplicationBootstrap: options.onApplicationBootstrap,
+    beforeApplicationShutdown: options.beforeApplicationShutdown,
+    onModuleDestroy: options.onModuleDestroy,
+    onDestroy: options.onDestroy,
+    onApplicationShutdown: options.onApplicationShutdown,
   };
   setOwnMeta(descriptor, GATEWAY_META, descriptor);
   return descriptor;
@@ -897,6 +918,7 @@ export class WebSocketGatewayRuntime {
     this.container = container;
     this.guards = Array.isArray(definition.guards) ? definition.guards : [];
     this.allowedOrigins = definition.allowedOrigins;
+    this.trustProxy = Boolean(definition.trustProxy);
     this.maxPayloadBytes = definition.maxPayloadBytes ?? 1024 * 1024;
     this.maxFragments = definition.maxFragments ?? 128;
     this.maxBufferedBytes = definition.maxBufferedBytes ?? 1024 * 1024;
@@ -1083,7 +1105,7 @@ export class WebSocketGatewayRuntime {
     }
 
     const originHeader = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
-    if (!isWsOriginAllowed(originHeader, host, this.allowedOrigins, req)) {
+    if (!isWsOriginAllowed(originHeader, host, this.allowedOrigins, req, this.trustProxy)) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
@@ -1094,9 +1116,18 @@ export class WebSocketGatewayRuntime {
     let webRequest;
     try {
       const rawReqUrl = req.url || '/';
-      url = /^https?:\/\//i.test(rawReqUrl)
-        ? new URL(rawReqUrl)
-        : new URL(rawReqUrl.startsWith('/') ? rawReqUrl : `/${rawReqUrl}`, `http://${host}`);
+      const proto = req.socket?.encrypted ? 'https' : 'http';
+      if (/^https?:\/\//i.test(rawReqUrl)) {
+        url = new URL(rawReqUrl);
+        if (req.headers.host) {
+          const expectedHost = new URL(`${url.protocol}//${host}`).host.toLowerCase();
+          if (url.host.toLowerCase() !== expectedHost) {
+            throw new Error('Absolute WS request target host mismatches Host header');
+          }
+        }
+      } else {
+        url = new URL(rawReqUrl.startsWith('/') ? rawReqUrl : `/${rawReqUrl}`, `${proto}://${host}`);
+      }
       headers = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
         if (v === undefined) continue;
@@ -1330,7 +1361,17 @@ export class WebSocketServer {
    * @returns {boolean}
    */
   handleUpgrade(req, socket, head) {
-    const pathname = (req.url || '/').split(/[?#]/, 1)[0];
+    const rawUrl = req.url || '/';
+    let pathname;
+    if (/^https?:\/\//i.test(rawUrl)) {
+      try {
+        pathname = new URL(rawUrl).pathname;
+      } catch {
+        return false;
+      }
+    } else {
+      pathname = rawUrl.split(/[?#]/, 1)[0];
+    }
     for (const gw of this.gateways) {
       const params = gw.match(pathname);
       if (params !== null) {

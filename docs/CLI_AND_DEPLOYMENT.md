@@ -8,6 +8,22 @@
 
 Invoke via `node packages/cli/nulweld.mjs <command>` inside this repository, or `npx nulweld <command>` in a consumer project.
 
+### `init` — Interactive & Non-Interactive Project Scaffolder
+
+```bash
+node packages/cli/nulweld.mjs init [dir] \
+  [--template frontend|fullstack] \
+  [--render ssr|spa|api-only] \
+  [--name <pkg>] \
+  [--yes] \
+  [--force]
+```
+
+- When invoked in an interactive TTY without `--yes` and missing `[dir]`, `--template`, or fullstack `--render`, launches a zero-dependency readline wizard (`promptInitOptions`).
+- `--render ssr|spa|api-only` selects the full-stack hosting & rendering mode (and infers `--template fullstack` if `--template` is omitted).
+
+---
+
 ### `dev` — Frontend & Full-Stack Dev Server
 
 ```bash
@@ -17,7 +33,8 @@ node packages/cli/nulweld.mjs dev [dir=demo] \
   [--proxy http://127.0.0.1:4000] \
   [--api <serverEntry>] \
   [--api-port 4000] \
-  [--decorators]
+  [--ssr] \
+  [--decorators|--no-decorators]
 ```
 
 | Flag | Default | Behavior |
@@ -28,7 +45,8 @@ node packages/cli/nulweld.mjs dev [dir=demo] \
 | `--proxy` | — | Optional origin-pinned reverse proxy target for API requests. |
 | `--api <entry>` | — | Full-stack mode: launches and watches a `@nulweld/server` child process on `--api-port`, automatically proxying `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and WebSocket TCP upgrades (`/ws/*`). |
 | `--api-port` | `4000` | Backend port passed as `PORT` to the watched server process. |
-| `--decorators` | `false` | Preloads `@nulweld/server/register` (`--import`) on the backend child process so `@Module`/`@Controller`/`@Entity` decorators work live in dev. |
+| `--ssr` | `false` | Enables live SSR dev mode with `--api`: proxies extensionless HTML document requests to the backend SSR handler, injects live import maps & HMR, and restarts the backend before browser reload when SSR `.tsx`/`.ts`/`.html` sources change. |
+| `--decorators` / `--no-decorators` | `'auto'` | Auto-preloads `@nulweld/server/register` (`--import`) on the backend child process whenever available (`--decorators` requires it; `--no-decorators` disables it). |
 
 **Dev Server Features:**
 - Compiles `.tsx`/`.jsx` → ESM (`tsx-compiler.mjs`), strips `.ts`/`.mts` via `stripTypeScriptTypes`, and compiles `.scss` → CSS (`scss-compiler.mjs`) in memory.
@@ -40,12 +58,12 @@ node packages/cli/nulweld.mjs dev [dir=demo] \
 ### `server` — Run `@nulweld/server` Standalone
 
 ```bash
-node packages/cli/nulweld.mjs server <entry> [--watch] [--port 4000] [--host 127.0.0.1] [--decorators]
+node packages/cli/nulweld.mjs server <entry> [--watch] [--port 4000] [--host 127.0.0.1] [--decorators|--no-decorators]
 ```
 
 - Sets `PORT` and `HOST` env vars and launches `<entry>` directly under Node native TypeScript execution.
-- `--watch` monitors `.ts`/`.mts`/`.js`/`.mjs`/`.json`/`.env` files and cleanly restarts the server on edits.
-- `--decorators` prepends `--import <fileURL to packages/server/register.mjs>`.
+- `--watch` monitors `.ts`/`.mts`/`.tsx`/`.jsx`/`.js`/`.mjs`/`.json`/`.env` files and cleanly restarts the server on edits.
+- Auto-preloads `@nulweld/server/register` by default (`--decorators` requires it; `--no-decorators` disables it).
 
 ---
 
@@ -55,9 +73,10 @@ node packages/cli/nulweld.mjs server <entry> [--watch] [--port 4000] [--host 127
 node packages/cli/nulweld.mjs build [dir=demo] [--out dist] [--api <serverEntry>]
 ```
 
-- **Frontend (`<out>/`):** Compiles `.tsx`/`.ts` → content-hashed `.js`, compiles entry `.scss` → content-hashed `.css` (skipping `_*.scss` partials), bundles/hashes referenced `/__npm/*` ESM modules into `<out>/__npm/`, rewrites imports & `<script type="importmap">`, and injects `<link rel="modulepreload">`.
+- **Frontend (`<out>/` for static builds, or `<out>/client/` when `--api` is passed):** Compiles `.tsx`/`.ts` → content-hashed `.js`, compiles entry `.scss` → content-hashed `.css` (skipping `_*.scss` partials), bundles/hashes referenced `/__npm/*` ESM modules into `__npm/`, rewrites imports & `<script type="importmap">`, and injects `<link rel="modulepreload">`.
 - **Backend AOT Compilation (`--api <serverEntry>` → `<out>/server/`):**
-  - Walks the server source tree, lowers any `@Module`/`@Controller`/`@Injectable`/`@Entity` decorators & constructor parameter types via `packages/server/decorator-compiler.mjs`, strips TypeScript types via `node:module`'s `stripTypeScriptTypes`, and rewrites relative `.ts`/`.mts` specifiers to `.js`.
+  - Isolates public web assets in `<out>/client/` and compiled backend artifacts + `<out>/server/ssr-manifest.json` in `<out>/server/` so `WebAppModule` never serves compiled server code.
+  - Walks the server source tree, lowers any `@Module`/`@Controller`/`@Injectable`/`@Entity` decorators & constructor parameter types via `packages/server/decorator-compiler.mjs`, compiles imported `.tsx`/`.jsx` SSR views, strips TypeScript types via `node:module`'s `stripTypeScriptTypes`, and rewrites relative `.ts`/`.mts`/`.tsx` specifiers to `.js`.
   - Production containers run plain `node dist/server/main.js` with **zero runtime loader hooks** and **zero startup compilation overhead**.
 
 ---
@@ -115,47 +134,60 @@ export default new DataSource({
 
 ---
 
-## 2. Single-Port Production Deployment
+## 2. Single-Port Production Deployment (SPA & SSR)
 
-In development, `nulweld dev web --api server/main.ts` runs frontend and backend on separate ports with live reload and automatic proxying. In **production**, compile both targets into `dist/` and serve the hashed SPA directly from `@nulweld/server` using `StaticAssetsModule` on a **single port**:
+In development, `nulweld dev web --api server/main.ts` (add `--ssr` for live SSR + HMR) runs frontend and backend with live reload and automatic proxying. In **production**, compile both targets into `dist/client/` (public hashed web assets) and `dist/server/` (AOT-compiled backend + `.tsx` SSR views + `dist/server/ssr-manifest.json`), and serve either a hashed **SPA** or **Server-Side Rendered HTML** directly from `@nulweld/server` using `WebAppModule` on a **single port**:
 
-### Step 1 — Register `StaticAssetsModule` in Production
+### Step 1 — Register `WebAppModule` (SPA or SSR)
 
 ```ts
 // server/app.module.ts
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defineModule, StaticAssetsModule } from '@nulweld/server';
+import { createApp } from '@nulweld/web';
+import { defineModule, WebAppModule } from '@nulweld/server';
+import { FullstackApp } from '../web/app.tsx';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const isProd = process.env.NODE_ENV === 'production';
+const distWebDir = path.resolve(__dirname, '../client'); // dist/server/ -> dist/client/
 
 export const AppModule = defineModule({
   name: 'AppModule',
   imports: [
     // ... ConfigModule, OrmModule, AuthModule, HealthModule, feature modules, AdminModule
-    ...(isProd
-      ? [
-          StaticAssetsModule.forRoot({
-            // dist/server/app.module.js -> ../ points to dist/ (hashed frontend assets)
-            root: path.resolve(__dirname, '..'),
-            prefix: '/',
-            index: 'index.html',
-            spaFallback: true,
-            immutablePattern: /\.[a-f0-9]{8,}\./i,
-            maxAge: 3600,
-            dotfiles: 'deny',
-          }),
-        ]
-      : []),
+
+    // Option A — Single-port SPA hosting:
+    WebAppModule.forRoot({
+      mode: 'spa',
+      root: distWebDir,
+      prefix: '/',
+      index: 'index.html',
+      maxAge: 3600,
+    }),
+
+    // Option B — Single-port SSR + hashed static assets with DI:
+    // WebAppModule.forRootAsync({
+    //   inject: [TasksService],
+    //   useFactory: (tasks) => ({
+    //     mode: 'ssr',
+    //     root: distWebDir,
+    //     templatePath: path.join(distWebDir, 'index.html'),
+    //     render: async (ctx) => {
+    //       const state = { tasks: await tasks.list(), initialPath: ctx.pathname };
+    //       return { html: createApp(FullstackApp).renderToString({ ssrState: state }), state };
+    //     },
+    //   }),
+    // }),
   ],
 });
 ```
 
+> Tip: Run `npx nulweld init` interactively (or pass `--template fullstack --render ssr|spa|api-only`) to scaffold any hosting mode automatically.
+
 ### Step 2 — Build & Run
 
 ```bash
-# 1. Compile hashed frontend assets into dist/ and AOT-compiled server JS into dist/server/
+# 1. Compile hashed frontend assets into dist/client/ and AOT-compiled server JS (including .tsx SSR views) into dist/server/
 node packages/cli/nulweld.mjs build demo-fullstack/web \
   --api demo-fullstack/server/main.ts \
   --out dist

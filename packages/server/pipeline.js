@@ -723,9 +723,11 @@ export function normalizeToResponse(result, ctx, route, isHeadFallback) {
     merged.set('x-request-id', ctx.requestId);
   }
 
-  const finalBody = isHeadFallback || response.status === 204 || response.status === 304
-    ? null
-    : response.body;
+  const dropBody = isHeadFallback || response.status === 204 || response.status === 304;
+  if (dropBody && response.body) {
+    response.body.cancel().catch(() => {});
+  }
+  const finalBody = dropBody ? null : response.body;
 
   return new Response(finalBody, {
     status: response.status,
@@ -814,98 +816,107 @@ export class RequestPipeline {
     }
 
     const abortController = new AbortController();
+    /** @type {(() => void) | null} */
+    let onRequestAbort = null;
     if (request.signal) {
       if (request.signal.aborted) {
         abortController.abort(request.signal.reason);
       } else {
-        request.signal.addEventListener('abort', () => abortController.abort(request.signal.reason), { once: true });
+        onRequestAbort = () => abortController.abort(request.signal.reason);
+        request.signal.addEventListener('abort', onRequestAbort, { once: true });
       }
     }
 
-    return this.container.requestContext.run(
-      {
-        requestId,
-        traceId,
-        signal: abortController.signal,
-        startTime,
-        method: request.method,
-        pathname: url.pathname,
-      },
-      async () => {
-        let query = {};
-        let ctx = null;
-        /** @type {Response} */
-        let response;
+    try {
+      return await this.container.requestContext.run(
+        {
+          requestId,
+          traceId,
+          signal: abortController.signal,
+          startTime,
+          method: request.method,
+          pathname: url.pathname,
+        },
+        async () => {
+          let query = {};
+          let ctx = null;
+          /** @type {Response} */
+          let response;
 
-        try {
-          query = safeParseSearchParams(url.searchParams, 'query string');
-          const cookies = parseCookies(request.headers.get('cookie'));
-          ctx = new ExecutionContext({
-            request,
-            url,
-            rawUrl: transportMeta.rawUrl,
-            requestId,
-            traceId,
-            signal: abortController.signal,
-            ip: transportMeta.ip,
-            query,
-            cookies,
-          });
+          try {
+            query = safeParseSearchParams(url.searchParams, 'query string');
+            const cookies = parseCookies(request.headers.get('cookie'));
+            ctx = new ExecutionContext({
+              request,
+              url,
+              rawUrl: transportMeta.rawUrl,
+              requestId,
+              traceId,
+              signal: abortController.signal,
+              ip: transportMeta.ip,
+              query,
+              cookies,
+            });
 
-          // Build middleware onion matching this pathname
-          const activeMiddlewares = this.middlewares.filter((mw) => {
-            if (mw.path && !matchPathPattern(mw.path, url.pathname)) return false;
-            if (mw.exclude && matchPathPattern(mw.exclude, url.pathname)) return false;
-            return true;
-          });
+            // Build middleware onion matching this pathname
+            const activeMiddlewares = this.middlewares.filter((mw) => {
+              if (mw.path && !matchPathPattern(mw.path, url.pathname)) return false;
+              if (mw.exclude && matchPathPattern(mw.exclude, url.pathname)) return false;
+              return true;
+            });
 
-          let mwIndex = -1;
-          const dispatchMiddleware = async (i) => {
-            if (i <= mwIndex) {
-              throw new Error('Middleware called next() multiple times.');
-            }
-            mwIndex = i;
-            try {
-              if (i < activeMiddlewares.length) {
-                return await activeMiddlewares[i].fn(ctx, () => dispatchMiddleware(i + 1));
+            let mwIndex = -1;
+            const dispatchMiddleware = async (i) => {
+              if (i <= mwIndex) {
+                throw new Error('Middleware called next() multiple times.');
               }
-              return await this._executeRoutePipeline(ctx);
-            } catch (err) {
-              return this._runExceptionFilters(err, ctx, url.pathname, requestId);
-            }
-          };
+              mwIndex = i;
+              try {
+                if (i < activeMiddlewares.length) {
+                  return await activeMiddlewares[i].fn(ctx, () => dispatchMiddleware(i + 1));
+                }
+                return await this._executeRoutePipeline(ctx);
+              } catch (err) {
+                return this._runExceptionFilters(err, ctx, url.pathname, requestId);
+              }
+            };
 
-          const rawResult = await dispatchMiddleware(0);
-          response = rawResult instanceof Response
-            ? this._finalizeResponseHeaders(rawResult, ctx)
-            : normalizeToResponse(rawResult, ctx, ctx.route, false);
-        } catch (err) {
-          response = await this._runExceptionFilters(err, ctx, url.pathname, requestId);
-        }
+            const rawResult = await dispatchMiddleware(0);
+            response = rawResult instanceof Response
+              ? this._finalizeResponseHeaders(rawResult, ctx)
+              : normalizeToResponse(rawResult, ctx, ctx.route, false);
+          } catch (err) {
+            response = await this._runExceptionFilters(err, ctx, url.pathname, requestId);
+          }
 
-        const durationMs = performance.now() - startTime;
-        if (httpRequestChannel.hasSubscribers) {
-          httpRequestChannel.publish({
-            method: request.method,
-            pathname: url.pathname,
-            status: response.status,
-            durationMs,
-            requestId,
-            traceId,
-          });
+          const durationMs = performance.now() - startTime;
+          if (httpRequestChannel.hasSubscribers) {
+            httpRequestChannel.publish({
+              method: request.method,
+              pathname: url.pathname,
+              status: response.status,
+              durationMs,
+              requestId,
+              traceId,
+            });
+          }
+          if (this.accessLog) {
+            this.logger.http({
+              method: request.method,
+              path: url.pathname,
+              status: response.status,
+              durationMs,
+              requestId,
+            });
+          }
+          return response;
         }
-        if (this.accessLog) {
-          this.logger.http({
-            method: request.method,
-            path: url.pathname,
-            status: response.status,
-            durationMs,
-            requestId,
-          });
-        }
-        return response;
+      );
+    } finally {
+      if (onRequestAbort && request.signal) {
+        request.signal.removeEventListener('abort', onRequestAbort);
       }
-    );
+    }
   }
 
   /**
@@ -966,17 +977,23 @@ export class RequestPipeline {
         }
 
         // Validate route-level schemas (`defineController` style)
+        /** @type {Set<any>} */
+        const alreadyValidatedSchemas = new Set();
         if (route.schemas?.params) {
           ctx.params = await validateWithSchema(route.schemas.params, ctx.params, 'params');
+          alreadyValidatedSchemas.add(route.schemas.params);
         }
         if (route.schemas?.query) {
           ctx.query = await validateWithSchema(route.schemas.query, ctx.query, 'query');
+          alreadyValidatedSchemas.add(route.schemas.query);
         }
         if (route.schemas?.headers) {
           ctx.headers = await validateWithSchema(route.schemas.headers, ctx.headers, 'headers');
+          alreadyValidatedSchemas.add(route.schemas.headers);
         }
         if (route.schemas?.body) {
           ctx.body = await validateWithSchema(route.schemas.body, ctx.body, 'body');
+          alreadyValidatedSchemas.add(route.schemas.body);
         }
 
         const routePipes = [...this.globalPipes, ...(route.pipes || [])];
@@ -1029,7 +1046,7 @@ export class RequestPipeline {
               };
               const pipesToRun = [...routePipes, ...(binding.pipes || [])];
               /** @type {Set<any>} */
-              const validatedTargets = new Set();
+              const validatedTargets = new Set(alreadyValidatedSchemas);
               for (const pipe of pipesToRun) {
                 if (validatedTargets.has(pipe)) continue;
                 const resolvedPipe = (
@@ -1040,11 +1057,14 @@ export class RequestPipeline {
                 )
                   ? this.container.resolvePipelineComponent(pipe, route.moduleNode)
                   : null;
-                val = await applyPipe(pipe, val, pipeMeta, this.container, route.moduleNode);
                 if (resolvedPipe instanceof ValidationPipe) {
                   const usedTarget = resolvedPipe.schema || pipeMeta.schema || (isDtoClass(pipeMeta.metatype) ? pipeMeta.metatype : null);
+                  if (usedTarget && validatedTargets.has(usedTarget)) continue;
+                  val = await applyPipe(pipe, val, pipeMeta, this.container, route.moduleNode);
                   if (usedTarget) validatedTargets.add(usedTarget);
+                  continue;
                 }
+                val = await applyPipe(pipe, val, pipeMeta, this.container, route.moduleNode);
               }
             }
             args[binding.index] = val;
@@ -1054,6 +1074,7 @@ export class RequestPipeline {
         }
 
         // For `defineController` handlers, apply any explicit route/global pipes to body when present
+        // without double-validating `route.schemas.body` (which already validated & transformed `ctx.body`).
         if (routePipes.length > 0 && ctx.body !== undefined) {
           const bodySchema = route.schemas?.body || undefined;
           const bodyMeta = {
@@ -1061,7 +1082,25 @@ export class RequestPipeline {
             schema: bodySchema,
             metatype: isDtoClass(bodySchema) ? bodySchema : undefined,
           };
+          /** @type {Set<any>} */
+          const validatedBodyTargets = new Set(alreadyValidatedSchemas);
           for (const pipe of routePipes) {
+            if (validatedBodyTargets.has(pipe)) continue;
+            const resolvedPipe = (
+              pipe &&
+              typeof pipe.safeParse !== 'function' &&
+              pipe['~standard']?.version !== 1 &&
+              !isDtoClass(pipe)
+            )
+              ? this.container.resolvePipelineComponent(pipe, route.moduleNode)
+              : null;
+            if (resolvedPipe instanceof ValidationPipe) {
+              const usedTarget = resolvedPipe.schema || bodyMeta.schema || (isDtoClass(bodyMeta.metatype) ? bodyMeta.metatype : null);
+              if (usedTarget && validatedBodyTargets.has(usedTarget)) continue;
+              ctx.body = await applyPipe(pipe, ctx.body, bodyMeta, this.container, route.moduleNode);
+              if (usedTarget) validatedBodyTargets.add(usedTarget);
+              continue;
+            }
             ctx.body = await applyPipe(pipe, ctx.body, bodyMeta, this.container, route.moduleNode);
           }
         }

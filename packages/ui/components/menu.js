@@ -9,10 +9,11 @@ import {
   cx,
   unwrap,
   toChildren,
-  nextInstanceId,
+  useUiId,
   cloneVNodeWithProps,
   computeFixedOverlayStyle,
   collectElements,
+  sanitizeCssLength,
 } from './shared.js';
 import { RcIcon } from './icon.js';
 
@@ -133,11 +134,8 @@ export function RcMenu(props = {}) {
   const triggerWrapRef = useRef(/** @type {any} */ (null));
   const panelRef = useRef(/** @type {any} */ (null));
   const pendingFocusRef = useRef(/** @type {'first' | 'last' | null} */ (null));
-  const menuIdRef = useRef(/** @type {string | null} */ (null));
-  if (menuIdRef.current === null) {
-    menuIdRef.current = nextInstanceId('rc-menu');
-  }
-  const menuPanelId = `${menuIdRef.current}-panel`;
+  const menuId = useUiId('rc-menu');
+  const menuPanelId = `${menuId}-panel`;
 
   const triggerVNodeDisabled = Boolean(
     trigger &&
@@ -276,6 +274,8 @@ export function RcMenu(props = {}) {
     /** @param {any} e */
     function onDocKeyDown(e) {
       if (e.key === 'Escape') {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
         closeMenu(true);
       }
     }
@@ -325,14 +325,7 @@ export function RcMenu(props = {}) {
     }
   }
 
-  const resolvedMinWidth =
-    typeof minWidth === 'number' && Number.isFinite(minWidth) && minWidth >= 0
-      ? `${minWidth}px`
-      : typeof minWidth === 'string' && minWidth.trim() && !/[;{}\n\r]/.test(minWidth)
-        ? /^\d+(?:\.\d+)?$/.test(minWidth.trim())
-          ? `${minWidth.trim()}px`
-          : minWidth.trim()
-        : '160px';
+  const resolvedMinWidth = sanitizeCssLength(minWidth, { allowZero: true }) ?? '160px';
 
   const triggerIsVNode = Boolean(trigger && typeof trigger === 'object' && trigger.type);
   const renderedTrigger = triggerIsVNode
@@ -364,7 +357,17 @@ export function RcMenu(props = {}) {
 
   return h(
     MenuCloseContext.Provider,
-    { value: () => closeMenu(true) },
+    {
+      value: () => {
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+        const panel = panelRef.current;
+        const focusInsidePanelOrBody =
+          !activeEl ||
+          activeEl === (typeof document !== 'undefined' ? document.body : null) ||
+          (panel && typeof panel.contains === 'function' && panel.contains(activeEl));
+        closeMenu(Boolean(focusInsidePanelOrBody));
+      },
+    },
     h(
       'div',
       {

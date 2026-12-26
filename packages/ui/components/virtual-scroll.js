@@ -7,7 +7,7 @@
  */
 
 import { h, useState, useEffect, useRef } from '../../core/index.js';
-import { cx, unwrap } from './shared.js';
+import { cx, unwrap, sanitizeCssLength } from './shared.js';
 
 /**
  * Resolve numeric pixel height fallback from a number or CSS string.
@@ -33,16 +33,7 @@ function parseNumericHeight(height) {
  * @returns {string}
  */
 function toCssHeight(val) {
-  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
-    return `${val}px`;
-  }
-  if (typeof val === 'string') {
-    const trimmed = val.trim();
-    if (trimmed && !/[;{}\n\r]/.test(trimmed)) {
-      return /^\d+(?:\.\d+)?$/.test(trimmed) ? `${trimmed}px` : trimmed;
-    }
-  }
-  return '320px';
+  return sanitizeCssLength(val, { allowZero: false }) ?? '320px';
 }
 
 /**

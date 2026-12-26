@@ -470,18 +470,101 @@ export function getComponentMeta(ctor) {
 }
 
 /**
+ * Detect whether a class constructor declares its own explicit `constructor(...)` method
+ * rather than inheriting its superclass constructor.
+ * @param {Function} ctor
+ * @returns {boolean}
+ */
+function hasExplicitClassConstructor(ctor) {
+  let src;
+  try {
+    src = Function.prototype.toString.call(ctor).trim();
+  } catch {
+    return false;
+  }
+  if (!src.startsWith('class')) {
+    return true;
+  }
+  const openBrace = src.indexOf('{');
+  if (openBrace === -1) return false;
+  let depth = 0;
+  let i = openBrace;
+  const len = src.length;
+  while (i < len) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < len && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < len - 1 && !(src[i] === '*' && src[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      i++;
+      while (i < len && src[i] !== quote) {
+        if (src[i] === '\\') i += 2;
+        else i++;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      depth++;
+      i++;
+      continue;
+    }
+    if (ch === '}') {
+      depth--;
+      i++;
+      continue;
+    }
+    if (depth === 1 && src.startsWith('constructor', i)) {
+      const prev = i > 0 ? src[i - 1] : '';
+      const afterIdx = i + 11;
+      if (!/[A-Za-z0-9_$.]/.test(prev)) {
+        let j = afterIdx;
+        while (j < len && /\s/.test(src[j])) j++;
+        if (src[j] === '(') return true;
+      }
+    }
+    i++;
+  }
+  return false;
+}
+
+/**
  * Collect merged `@Inject()` parameter and property metadata along `ctor`'s inheritance chain.
+ * Property injections inherit along the prototype chain; constructor parameter injections are
+ * reset whenever a subclass declares its own constructor.
  * @param {any} ctor
  * @returns {{ params: Record<number, { token: any, optional?: boolean }>, properties: Record<string | symbol, { token: any, optional?: boolean }> }}
  */
 export function getInjectMetadata(ctor) {
   /** @type {Record<number, { token: any, optional?: boolean }>} */
-  const params = {};
+  let params = {};
   /** @type {Record<string | symbol, { token: any, optional?: boolean }>} */
   const properties = {};
   const chain = getConstructorChain(ctor);
   for (let i = 0; i < chain.length; i++) {
-    const own = getOwnMeta(chain[i], INJECT_META);
+    const cls = chain[i];
+    const isWrapped = Boolean(getOwnMeta(cls, WRAPPED_CLASS));
+    const own = getOwnMeta(cls, INJECT_META);
+    const hasOwnParamsMeta = Boolean(
+      own && typeof own === 'object' && own.params && Object.keys(own.params).length > 0,
+    );
+    const hasOwnParamTypes = Boolean(
+      getOwnMeta(cls, PARAM_TYPES_META) ||
+      (Object.prototype.hasOwnProperty.call(cls, '__nulweldParamTypes') && Array.isArray(cls.__nulweldParamTypes)),
+    );
+    if (i > 0 && !isWrapped && (hasOwnParamsMeta || hasOwnParamTypes || hasExplicitClassConstructor(cls))) {
+      params = {};
+    }
     if (!own || typeof own !== 'object') continue;
     if (own.params && typeof own.params === 'object') {
       for (const idx of Object.keys(own.params)) {
@@ -605,6 +688,36 @@ class BaseComponent {
   }
 
   /**
+   * Lifecycle hook called before initial `render()` (with `firstChange: true`)
+   * and before every subsequent `render()` when input props change.
+   * @param {Record<string, { previousValue: any, currentValue: any, firstChange: boolean }>} _changes
+   * @param {P | undefined} [_prevProps]
+   */
+  onChanges(_changes, _prevProps) {}
+
+  /**
+   * Lifecycle hook called once during initialization before initial `render()`
+   * (runs on both client/hydration and SSR). May optionally return a cleanup function
+   * invoked on unmount (client only).
+   * @returns {void | (() => void)}
+   */
+  onInit() {}
+
+  /**
+   * Lifecycle hook called once after initial DOM mount (or hydration) when `this.el`
+   * and child refs are live. May optionally return a cleanup function invoked on unmount.
+   * No-op during SSR.
+   * @returns {void | (() => void)}
+   */
+  afterViewInit() {}
+
+  /**
+   * Lifecycle hook called after initial DOM mount/hydration and after each subsequent DOM update.
+   * No-op during SSR.
+   */
+  afterViewChecked() {}
+
+  /**
    * Lifecycle hook called once after initial DOM mount (or hydration).
    * May optionally return a cleanup function invoked automatically on unmount.
    * @returns {void | (() => void)}
@@ -616,6 +729,12 @@ class BaseComponent {
    * @param {P} _prevProps
    */
   onUpdate(_prevProps) {}
+
+  /**
+   * Lifecycle hook called right before the component unmounts from the DOM (Angular/NestJS-style).
+   * No-op during SSR.
+   */
+  onDestroy() {}
 
   /**
    * Lifecycle hook called right before the component unmounts from the DOM.
@@ -635,6 +754,18 @@ class BaseComponent {
 }
 
 Object.defineProperty(BaseComponent, 'name', { value: 'Component', configurable: true });
+
+/**
+ * Check whether a class component instance overrides a lifecycle hook beyond
+ * `BaseComponent.prototype`'s default no-op stub.
+ * @param {any} instance
+ * @param {string} methodName
+ * @returns {boolean}
+ */
+export function hasCustomLifecycle(instance, methodName) {
+  if (!instance || typeof instance[methodName] !== 'function') return false;
+  return instance[methodName] !== /** @type {any} */ (BaseComponent.prototype)[methodName];
+}
 
 /**
  * Mark a class as a Nulweld Component.

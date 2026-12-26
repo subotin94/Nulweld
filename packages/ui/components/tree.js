@@ -226,6 +226,7 @@ export function RcTree(props = {}) {
 
     if (key === 'ArrowDown') {
       e.preventDefault();
+      e.stopPropagation();
       if (pos >= 0 && pos + 1 < enabledEntries.length) {
         focusNodeRow(String(enabledEntries[pos + 1].node.id));
       }
@@ -233,6 +234,7 @@ export function RcTree(props = {}) {
     }
     if (key === 'ArrowUp') {
       e.preventDefault();
+      e.stopPropagation();
       if (pos > 0) {
         focusNodeRow(String(enabledEntries[pos - 1].node.id));
       }
@@ -240,6 +242,7 @@ export function RcTree(props = {}) {
     }
     if (key === 'ArrowRight') {
       e.preventDefault();
+      e.stopPropagation();
       if (!entry || !entry.hasChildren) return;
       if (!entry.expanded) {
         toggleExpand(node);
@@ -253,16 +256,27 @@ export function RcTree(props = {}) {
     }
     if (key === 'ArrowLeft') {
       e.preventDefault();
+      e.stopPropagation();
       if (!entry) return;
       if (entry.hasChildren && entry.expanded) {
         toggleExpand(node);
       } else if (entry.parentId !== null) {
-        focusNodeRow(entry.parentId);
+        let ancestorId = entry.parentId;
+        while (ancestorId !== null) {
+          const parentEntry = visibleEntries.find((x) => String(x.node.id) === ancestorId);
+          if (!parentEntry) break;
+          if (!parentEntry.disabled) {
+            focusNodeRow(ancestorId);
+            break;
+          }
+          ancestorId = parentEntry.parentId;
+        }
       }
       return;
     }
     if (key === 'Home') {
       e.preventDefault();
+      e.stopPropagation();
       if (enabledEntries.length > 0) {
         focusNodeRow(String(enabledEntries[0].node.id));
       }
@@ -270,6 +284,7 @@ export function RcTree(props = {}) {
     }
     if (key === 'End') {
       e.preventDefault();
+      e.stopPropagation();
       if (enabledEntries.length > 0) {
         focusNodeRow(String(enabledEntries[enabledEntries.length - 1].node.id));
       }
@@ -277,6 +292,7 @@ export function RcTree(props = {}) {
     }
     if (key === 'Enter' || key === ' ' || key === 'Spacebar') {
       e.preventDefault();
+      e.stopPropagation();
       if (checkable && (key === ' ' || key === 'Spacebar' || selectionMode === 'none')) {
         toggleCheck(node);
       } else if (selectionMode !== 'none') {
@@ -305,27 +321,30 @@ export function RcTree(props = {}) {
       'div',
       {
         key: id,
+        'data-tree-node-id': id,
         class: 'rc-tree-node',
         role: 'treeitem',
         'aria-expanded': hasChildren ? (isExpanded ? 'true' : 'false') : undefined,
         'aria-selected': selectionMode !== 'none' ? (isSelected ? 'true' : 'false') : undefined,
+        'aria-checked': checkable ? (isChecked ? 'true' : 'false') : undefined,
         'aria-disabled': isDisabled ? 'true' : undefined,
         'aria-level': depth + 1,
+        tabindex: isDisabled ? undefined : isFocused ? 0 : -1,
+        onFocus: (/** @type {any} */ e) => {
+          if (e && e.target !== e.currentTarget) return;
+          if (!isDisabled) setFocusedId(id);
+        },
+        onKeyDown: (/** @type {any} */ e) => handleRowKeyDown(e, node),
       },
       h(
         'div',
         {
-          'data-tree-node-id': id,
           class: cx(
             'rc-tree-node-row',
             isSelected && 'rc-tree-node-selected',
             isDisabled && 'rc-tree-node-disabled',
           ),
           style: { paddingLeft: `${depth * indent + 4}px` },
-          tabindex: isDisabled ? undefined : isFocused ? 0 : -1,
-          onFocus: () => {
-            if (!isDisabled) setFocusedId(id);
-          },
           onClick: () => {
             if (isDisabled) return;
             setFocusedId(id);
@@ -336,7 +355,6 @@ export function RcTree(props = {}) {
               toggleExpand(node);
             }
           },
-          onKeyDown: (/** @type {any} */ e) => handleRowKeyDown(e, node),
         },
         hasChildren
           ? h(
