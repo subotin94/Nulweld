@@ -1,0 +1,35 @@
+{
+  "name": "@nulweld/schema",
+  "version": "0.1.0",
+  "description": "Zero-dependency isomorphic runtime validation, type coercion, Standard Schema v1 (~standard), metadata introspection, and JSON Schema export.",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./AGENTS.md": "./AGENTS.md"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "base.js",
+    "class-validator.js",
+    "compat.js",
+    "composites.js",
+    "errors.js",
+    "introspect.js",
+    "primitives.js",
+    "standard.js",
+    "AGENTS.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

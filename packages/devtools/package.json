@@ -1,0 +1,59 @@
+{
+  "name": "@nulweld/devtools",
+  "version": "0.1.0",
+  "description": "Zero-dependency Nulweld UI Fluent Light/Dark Developer Portal for @nulweld/server — API Explorer with schema-driven Try-It-Out, ORM Entity & Relation Graph, and DI Module Inspector.",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./client/*": "./client/*",
+    "./AGENTS.md": "./AGENTS.md"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "introspect.js",
+    "assets.js",
+    "client",
+    "AGENTS.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {},
+  "peerDependencies": {
+    "@nulweld/server": "^0.1.0",
+    "@nulweld/schema": "^0.1.0",
+    "@nulweld/orm": "^0.1.0",
+    "@nulweld/web": "^0.1.0",
+    "@nulweld/ui": "^0.1.0",
+    "@nulweld/styles": "^0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "@nulweld/orm": {
+      "optional": true
+    },
+    "@nulweld/schema": {
+      "optional": true
+    }
+  },
+  "keywords": [
+    "nulweld",
+    "devtools",
+    "api-explorer",
+    "introspection",
+    "orm-graph",
+    "di-inspector",
+    "fluent",
+    "zero-dependency",
+    "esm",
+    "node24"
+  ]
+}

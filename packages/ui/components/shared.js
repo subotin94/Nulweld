@@ -1,0 +1,291 @@
+// @ts-check
+/**
+ * @nulweld/ui — Shared internal utilities for modular 1:1 Resolve Components.
+ * Zero external dependencies; browser-safe (no `node:*` imports).
+ */
+
+import { h, Fragment, createContext } from '../../core/index.js';
+
+/**
+ * Joins truthy class names cleanly.
+ * @param {...any} parts
+ * @returns {string}
+ */
+export function cx(...parts) {
+  return parts.filter((p) => typeof p === 'string' && p.trim().length > 0).join(' ');
+}
+
+/**
+ * Unwraps a Resolve Signal if passed directly as a prop value.
+ * @template T
+ * @param {T | { value: T, peek: () => T }} val
+ * @returns {T}
+ */
+export function unwrap(val) {
+  if (val && typeof val === 'object' && 'value' in val && typeof val.peek === 'function') {
+    return val.value;
+  }
+  return /** @type {T} */ (val);
+}
+
+/**
+ * Returns true if `val` is a Resolve Signal.
+ * @param {any} val
+ * @returns {boolean}
+ */
+export function isSignalLike(val) {
+  return Boolean(val && typeof val === 'object' && 'value' in val && typeof val.peek === 'function');
+}
+
+/**
+ * Flattens children prop into an array suitable for spreading into `h(...)`.
+ * @param {any} children
+ * @returns {any[]}
+ */
+export function toChildren(children) {
+  if (children === undefined || children === null || children === false) return [];
+  return Array.isArray(children) ? children.flat(Infinity) : [children];
+}
+
+/**
+ * Loose equality helper supporting both string and numeric option values.
+ * @param {any} a
+ * @param {any} b
+ * @returns {boolean}
+ */
+export function valuesEqual(a, b) {
+  if (a === b) return true;
+  if (a === null || a === undefined || b === null || b === undefined) return false;
+  return String(a) === String(b);
+}
+
+let uiInstanceUid = 0;
+
+/**
+ * Generates an instance-unique DOM id prefix for ARIA relationships.
+ * @param {string} prefix
+ * @returns {string}
+ */
+export function nextInstanceId(prefix) {
+  return `${prefix}-${++uiInstanceUid}`;
+}
+
+/**
+ * Clone a Resolve VNode with merged props while preserving key, ref, and children.
+ * @param {any} vnode
+ * @param {Record<string, any>} extraProps
+ */
+export function cloneVNodeWithProps(vnode, extraProps) {
+  if (!vnode || typeof vnode !== 'object' || !vnode.type) return vnode;
+  const nextProps = { ...(vnode.props || {}), ...extraProps };
+  if (vnode.key !== null && vnode.key !== undefined && nextProps.key === undefined) {
+    nextProps.key = vnode.key;
+  }
+  if (vnode.ref !== null && vnode.ref !== undefined && nextProps.ref === undefined) {
+    nextProps.ref = vnode.ref;
+  }
+  if (nextProps.children === undefined && Array.isArray(vnode.children) && vnode.children.length > 0) {
+    nextProps.children = vnode.children;
+  }
+  return h(vnode.type, nextProps);
+}
+
+/**
+ * Computes viewport-anchored `position: fixed` coordinates for dropdown/menu/datepicker overlays
+ * so they escape `overflow: hidden` / scrollable `<rc-card>` and `<dialog>` containers.
+ * Returns `null` in SSR or headless test DOMs without layout geometry.
+ *
+ * @param {any} anchorEl
+ * @param {{ matchWidth?: boolean, align?: 'start' | 'end', minSpace?: number }} [opts]
+ * @returns {Record<string, string | number> | null}
+ */
+export function computeFixedOverlayStyle(anchorEl, opts = {}) {
+  if (
+    !anchorEl ||
+    typeof anchorEl.getBoundingClientRect !== 'function' ||
+    typeof window === 'undefined'
+  ) {
+    return null;
+  }
+  const rect = anchorEl.getBoundingClientRect();
+  if (!rect || (rect.width === 0 && rect.height === 0)) {
+    return null;
+  }
+  const viewportH = window.innerHeight || 800;
+  const viewportW = window.innerWidth || 1280;
+  const spaceBelow = viewportH - rect.bottom;
+  const spaceAbove = rect.top;
+  const openAbove = spaceBelow < (opts.minSpace ?? 200) && spaceAbove > spaceBelow;
+
+  /** @type {Record<string, string | number>} */
+  const pos = {
+    position: 'fixed',
+    zIndex: 1200,
+    ...(openAbove
+      ? { bottom: `${Math.max(4, viewportH - rect.top + 4)}px`, top: 'auto' }
+      : { top: `${Math.max(4, rect.bottom + 4)}px`, bottom: 'auto' }),
+  };
+
+  if (opts.matchWidth) {
+    pos.left = `${Math.max(4, rect.left)}px`;
+    pos.width = `${rect.width}px`;
+    pos.right = 'auto';
+  } else if (opts.align === 'end') {
+    pos.right = `${Math.max(4, viewportW - rect.right)}px`;
+    pos.left = 'auto';
+  } else {
+    pos.left = `${Math.max(4, rect.left)}px`;
+    pos.right = 'auto';
+  }
+
+  return pos;
+}
+
+/**
+ * Walk a DOM subtree and collect element nodes matching `predicate` in document order.
+ * Works identically on real browser DOM and lightweight test DOMs.
+ * @param {any} root
+ * @param {(el: any) => boolean} predicate
+ * @param {any[]} [out]
+ * @returns {any[]}
+ */
+export function collectElements(root, predicate, out = []) {
+  if (!root || !root.childNodes) return out;
+  for (const child of root.childNodes) {
+    if (child && child.nodeType === 1) {
+      if (predicate(child)) out.push(child);
+      collectElements(child, predicate, out);
+    }
+  }
+  return out;
+}
+
+export const FieldContext = createContext(/** @type {any} */ (null));
+
+/**
+ * Inline zero-dep SVGs matching Eva / Resolve Components icons used inside
+ * form, overlay, toast, table, and paginator controls.
+ * @param {string} name
+ * @param {string} [extraClass]
+ */
+export function renderInlineIcon(name, extraClass) {
+  let content;
+  switch (name) {
+    case 'close':
+      content = h('path', {
+        d: 'M18 6L6 18M6 6l12 12',
+        stroke: 'currentColor',
+        'stroke-width': '2',
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round',
+        fill: 'none',
+      });
+      break;
+    case 'checkmark-circle-2':
+      content = h(
+        Fragment,
+        null,
+        h('circle', { cx: '12', cy: '12', r: '9', stroke: 'currentColor', 'stroke-width': '1.8', fill: 'none' }),
+        h('path', {
+          d: 'M8.5 12.2L10.9 14.6L15.8 9.6',
+          stroke: 'currentColor',
+          'stroke-width': '1.8',
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+          fill: 'none',
+        }),
+      );
+      break;
+    case 'alert-triangle':
+      content = h(
+        Fragment,
+        null,
+        h('path', {
+          d: 'M12 3.5L21 19.5H3L12 3.5Z',
+          stroke: 'currentColor',
+          'stroke-width': '1.8',
+          'stroke-linejoin': 'round',
+          fill: 'none',
+        }),
+        h('path', { d: 'M12 9.5V13.8', stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round' }),
+        h('circle', { cx: '12', cy: '16.8', r: '1', fill: 'currentColor' }),
+      );
+      break;
+    case 'alert-circle':
+      content = h(
+        Fragment,
+        null,
+        h('circle', { cx: '12', cy: '12', r: '9', stroke: 'currentColor', 'stroke-width': '1.8', fill: 'none' }),
+        h('path', { d: 'M12 8V12.8', stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round' }),
+        h('circle', { cx: '12', cy: '16', r: '1', fill: 'currentColor' }),
+      );
+      break;
+    case 'chevron-left':
+      content = h('path', {
+        d: 'M14.5 6.5L9 12L14.5 17.5',
+        stroke: 'currentColor',
+        'stroke-width': '2',
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round',
+        fill: 'none',
+      });
+      break;
+    case 'chevron-right':
+      content = h('path', {
+        d: 'M9.5 6.5L15 12L9.5 17.5',
+        stroke: 'currentColor',
+        'stroke-width': '2',
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round',
+        fill: 'none',
+      });
+      break;
+    case 'arrowhead-left':
+      content = h('path', {
+        d: 'M12.5 6.5L7 12L12.5 17.5M17.5 6.5L12 12L17.5 17.5',
+        stroke: 'currentColor',
+        'stroke-width': '2',
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round',
+        fill: 'none',
+      });
+      break;
+    case 'arrowhead-right':
+      content = h('path', {
+        d: 'M6.5 6.5L12 12L6.5 17.5M11.5 6.5L17 12L11.5 17.5',
+        stroke: 'currentColor',
+        'stroke-width': '2',
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round',
+        fill: 'none',
+      });
+      break;
+    case 'info':
+    default:
+      content = h(
+        Fragment,
+        null,
+        h('circle', { cx: '12', cy: '12', r: '9', stroke: 'currentColor', 'stroke-width': '1.8', fill: 'none' }),
+        h('path', { d: 'M12 11.2V16', stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round' }),
+        h('circle', { cx: '12', cy: '8.2', r: '1', fill: 'currentColor' }),
+      );
+      break;
+  }
+
+  return h(
+    'rc-icon',
+    { class: cx('rc-icon', extraClass), 'aria-hidden': 'true' },
+    h(
+      'svg',
+      {
+        xmlns: 'http://www.w3.org/2000/svg',
+        viewBox: '0 0 24 24',
+        width: '1em',
+        height: '1em',
+        fill: 'currentColor',
+        'aria-hidden': 'true',
+      },
+      content,
+    ),
+  );
+}

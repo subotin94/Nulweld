@@ -1,0 +1,2427 @@
+// @ts-check
+/**
+ * Zero-dependency `.tsx` compiler for Nulweld.
+ * Real lexer + recursive-descent JSX -> `h()` / `Fragment` transformer,
+ * followed by Node 22 built-in `stripTypeScriptTypes` and smart auto-imports.
+ * Zero external dependencies, zero `eval` / `new Function`.
+ */
+
+import { createRequire, stripTypeScriptTypes } from 'node:module';
+
+const requireFromHere = createRequire(import.meta.url);
+/** @type {{ transformDecoratorsDetailed: (src: string, opts?: any) => any } | null} */
+let cachedDecoratorCompiler = null;
+
+/**
+ * Lazily load `@nulweld/server`'s zero-dep decorator compiler only when source code
+ * actually contains an `@` decorator outside strings, comments, templates, and regexes.
+ * Keeps `@nulweld/server` genuinely optional for decorator-free frontends.
+ */
+function loadDecoratorCompiler() {
+  if (cachedDecoratorCompiler) return cachedDecoratorCompiler;
+  try {
+    cachedDecoratorCompiler = requireFromHere('../server/decorator-compiler.mjs');
+    return cachedDecoratorCompiler;
+  } catch (err) {
+    throw new Error(
+      `Failed to load decorator compiler (install optional peer "@nulweld/server" to compile TypeScript @Decorators): ${err?.message || err}`,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// HTML Entity Decoding & JSX Whitespace Normalization
+// ---------------------------------------------------------------------------
+
+/** @type {Record<string, string>} */
+const NAMED_ENTITIES = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: '\u00A0',
+  copy: '\u00A9',
+  reg: '\u00AE',
+  trade: '\u2122',
+  mdash: '\u2014',
+  ndash: '\u2013',
+  hellip: '\u2026',
+  bull: '\u2022',
+  middot: '\u00B7',
+  times: '\u00D7',
+  divide: '\u00F7',
+  plusmn: '\u00B1',
+  larr: '\u2190',
+  uarr: '\u2191',
+  rarr: '\u2192',
+  darr: '\u2193',
+  harr: '\u2194',
+  laquo: '\u00AB',
+  raquo: '\u00BB',
+  lsquo: '\u2018',
+  rsquo: '\u2019',
+  ldquo: '\u201C',
+  rdquo: '\u201D',
+  euro: '\u20AC',
+  pound: '\u00A3',
+  yen: '\u00A5',
+  cent: '\u00A2',
+  deg: '\u00B0',
+  sect: '\u00A7',
+  para: '\u00B6',
+  check: '\u2713',
+  cross: '\u2717',
+  star: '\u2606',
+};
+
+const ENTITY_RE = /&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z][a-zA-Z0-9]+));/g;
+
+/**
+ * Decode standard HTML entities in JSX text and JSX string attributes.
+ * @param {string} text
+ * @returns {string}
+ */
+function decodeHtmlEntities(text) {
+  if (!text.includes('&')) return text;
+  return text.replace(ENTITY_RE, (match, hex, dec, name) => {
+    if (hex !== undefined) {
+      const cp = parseInt(hex, 16);
+      return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    }
+    if (dec !== undefined) {
+      const cp = parseInt(dec, 10);
+      return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    }
+    return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, name)
+      ? NAMED_ENTITIES[name]
+      : match;
+  });
+}
+
+/**
+ * Official JSX multiline whitespace normalization:
+ * - Single-line text (including single spaces like `<span>{a} {b}</span>`) is kept verbatim.
+ * - Multiline text trims trailing spaces on line 0, leading spaces on the last line,
+ *   both sides on interior lines, drops empty lines, and joins remaining lines with `' '`.
+ * @param {string} raw
+ * @returns {string}
+ */
+function normalizeJsxText(raw) {
+  if (!raw) return '';
+  if (!raw.includes('\n') && !raw.includes('\r')) {
+    return raw;
+  }
+  const lines = raw.split(/\r\n|\n|\r/);
+  /** @type {string[]} */
+  const nonEmpty = [];
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i].replace(/\t/g, ' ');
+    if (i > 0) {
+      line = line.replace(/^ +/, '');
+    }
+    if (i < lines.length - 1) {
+      line = line.replace(/ +$/, '');
+    }
+    if (line.length > 0) {
+      nonEmpty.push(line);
+    }
+  }
+  return nonEmpty.join(' ');
+}
+
+// ---------------------------------------------------------------------------
+// Lexer & Grammar Helpers
+// ---------------------------------------------------------------------------
+
+/** Keywords after which a JS/TS expression operand (regex literal or JSX) can start.
+ * Note: `of` is intentionally NOT here — it is only an expression-starting contextual keyword
+ * inside a `for (...)` header after a valid LHS target (`for (x of /re/)`), not in `of / 2`. */
+const EXPR_START_KEYWORDS = new Set([
+  'return', 'yield', 'await', 'throw', 'case', 'default', 'else', 'do',
+  'in', 'instanceof', 'typeof', 'void', 'delete', 'new', 'extends',
+]);
+
+/** Control-flow keywords whose parenthesized header `(...)` can be followed by an expression/statement. */
+const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+
+/**
+ * Check whether `prev` can end a `for-of` loop LHS target (`ident`, `]`, or `}`),
+ * excluding `const`/`let`/`var` (so `for (const of of /re/)` treats only the 2nd `of` as keyword).
+ * @param {{ type: string, value: string }} prev
+ * @returns {boolean}
+ */
+function isForOfLhsPrev(prev) {
+  if (prev.type === 'ident') {
+    return prev.value !== 'const' && prev.value !== 'let' && prev.value !== 'var';
+  }
+  return prev.type === 'punct' && (prev.value === ']' || prev.value === '}');
+}
+
+/** Punctuators after which an expression operand (regex literal or JSX) can start. */
+const EXPR_START_PUNCTS = new Set([
+  '(', '[', '{', ',', ':', '?', '=', '=>', ';',
+  '&&', '||', '??', '!', '~',
+  '+', '-', '*', '/', '%', '**',
+  '|', '&', '^', '==', '!=', '===', '!==',
+  '<', '>', '<=', '>=', '<<', '>>', '>>>',
+  '+=', '-=', '*=', '/=', '%=', '**=',
+  '&&=', '||=', '??=', '&=', '|=', '^=', '<<=', '>>=', '>>>=',
+  '...',
+]);
+
+/** Multi-character JS/TS punctuators ordered longest-first. */
+const MULTI_PUNCTS = [
+  '>>>=', '===', '!==', '>>>', '<<=', '>>=', '**=', '&&=', '||=', '??=', '...',
+  '=>', '<=', '>=', '==', '!=', '&&', '||', '??', '?.', '++', '--',
+  '<<', '>>', '**', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=',
+];
+
+const JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+/**
+ * Check if character code can start a JS identifier.
+ * @param {number} code
+ */
+function isIdentStart(code) {
+  return (
+    (code >= 65 && code <= 90) ||  // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    code === 95 ||                 // _
+    code === 36 ||                 // $
+    code >= 128
+  );
+}
+
+/**
+ * Check if character code can continue a JS identifier.
+ * @param {number} code
+ */
+function isIdentPart(code) {
+  return isIdentStart(code) || (code >= 48 && code <= 57);
+}
+
+/**
+ * Check if character code is ASCII whitespace.
+ * @param {number} code
+ */
+function isWhitespace(code) {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 0xfeff;
+}
+
+/**
+ * Check if character code can continue a JSX tag or attribute name (allows `-` and `:`).
+ * @param {number} code
+ */
+function isJsxNamePart(code) {
+  return isIdentPart(code) || code === 45 || code === 58; // - or :
+}
+
+/**
+ * Compute 1-based `{ line, col }` for a character offset in `source`.
+ * @param {string} source
+ * @param {number} offset
+ * @returns {{ line: number, col: number }}
+ */
+function getLineCol(source, offset) {
+  let line = 1;
+  let lastLineStart = 0;
+  const limit = Math.min(offset, source.length);
+  for (let i = 0; i < limit; i++) {
+    const ch = source.charCodeAt(i);
+    if (ch === 10) {
+      line++;
+      lastLineStart = i + 1;
+    } else if (ch === 13) {
+      if (i + 1 < limit && source.charCodeAt(i + 1) === 10) {
+        i++;
+      }
+      line++;
+      lastLineStart = i + 1;
+    }
+  }
+  return { line, col: limit - lastLineStart + 1 };
+}
+
+/** JS keywords that should be quoted as object literal keys to keep emitted JSX props unambiguous. */
+const JS_RESERVED_PROP_KEYS = new Set([
+  'class', 'for', 'default', 'delete', 'export', 'import', 'function',
+  'return', 'new', 'in', 'of', 'typeof', 'void', 'with', 'do', 'if',
+  'else', 'switch', 'case', 'break', 'continue', 'try', 'catch', 'finally',
+  'throw', 'while', 'var', 'let', 'const', 'enum', 'extends', 'super',
+  'this', 'true', 'false', 'null', 'debugger', 'yield', 'await',
+]);
+
+/**
+ * Format an object property key safely for emitted JS.
+ * @param {string} name
+ * @returns {string}
+ */
+function formatPropKey(name) {
+  return JS_IDENT_RE.test(name) && !JS_RESERVED_PROP_KEYS.has(name)
+    ? name
+    : JSON.stringify(name);
+}
+
+// ---------------------------------------------------------------------------
+// TypeScript Generic Lookahead Disambiguator
+// ---------------------------------------------------------------------------
+
+/**
+ * Skip whitespace and JS comments starting at `p`, returning the next index.
+ * @param {string} src
+ * @param {number} p
+ * @returns {number}
+ */
+function skipWsAndComments(src, p) {
+  const len = src.length;
+  while (p < len) {
+    const ch = src.charCodeAt(p);
+    if (isWhitespace(ch)) {
+      p++;
+      continue;
+    }
+    if (ch === 47 && p + 1 < len) {
+      const next = src.charCodeAt(p + 1);
+      if (next === 47) { // //
+        p += 2;
+        while (p < len && src.charCodeAt(p) !== 10 && src.charCodeAt(p) !== 13) p++;
+        continue;
+      }
+      if (next === 42) { // /*
+        p += 2;
+        while (p + 1 < len && !(src.charCodeAt(p) === 42 && src.charCodeAt(p + 1) === 47)) p++;
+        p = Math.min(p + 2, len);
+        continue;
+      }
+    }
+    break;
+  }
+  return p;
+}
+
+/**
+ * Skip a string literal (`'...'` or `"..."`) starting at `p`.
+ * @param {string} src
+ * @param {number} p
+ * @returns {number}
+ */
+function skipString(src, p) {
+  const quote = src.charCodeAt(p);
+  p++;
+  const len = src.length;
+  while (p < len) {
+    const ch = src.charCodeAt(p);
+    if (ch === 92) { // backslash
+      p += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return p + 1;
+    }
+    p++;
+  }
+  return len;
+}
+
+/**
+ * Skip a template literal (`` `...` ``) starting AT the opening backtick,
+ * accurately balancing nested `${...}` expressions (including nested templates).
+ * @param {string} src
+ * @param {number} p
+ * @returns {number}
+ */
+function skipTemplateLiteral(src, p) {
+  const len = src.length;
+  if (p >= len || src.charCodeAt(p) !== 96) return p;
+  p++;
+  while (p < len) {
+    const tc = src.charCodeAt(p);
+    if (tc === 92) { // backslash escape
+      p += 2;
+      continue;
+    }
+    if (tc === 96) {
+      return p + 1;
+    }
+    if (tc === 36 && p + 1 < len && src.charCodeAt(p + 1) === 123) { // `${`
+      const afterBrace = scanBalanced(src, p + 1, 123, 125);
+      if (afterBrace === -1) return len;
+      p = afterBrace;
+      continue;
+    }
+    p++;
+  }
+  return len;
+}
+
+/**
+ * Scan balanced delimiters (e.g. `(`..`)`, `<`..`>`, `{`..`}`, `[`..`]`) starting AT the opener.
+ * Ignores `>` inside `=>` when scanning generic `<...>` arguments, and balances nested `${...}`
+ * template literals. Returns index immediately after matching closer, or -1 if unbalanced.
+ * @param {string} src
+ * @param {number} p
+ * @param {number} openCode
+ * @param {number} closeCode
+ * @returns {number}
+ */
+function scanBalanced(src, p, openCode, closeCode) {
+  const len = src.length;
+  if (p >= len || src.charCodeAt(p) !== openCode) return -1;
+  let depth = 0;
+  while (p < len) {
+    const ch = src.charCodeAt(p);
+    if (ch === 34 || ch === 39) {
+      p = skipString(src, p);
+      continue;
+    }
+    if (ch === 96) { // template literal (with nested `${...}`) inside balanced type/expr
+      p = skipTemplateLiteral(src, p);
+      continue;
+    }
+    if (ch === 47 && p + 1 < len) {
+      const next = src.charCodeAt(p + 1);
+      if (next === 47 || next === 42) {
+        p = skipWsAndComments(src, p);
+        continue;
+      }
+    }
+    // Inside `<...>` generic type arguments, `=>` is a function-type arrow, NOT a closing `>`.
+    if (openCode === 60 && closeCode === 62 && ch === 61 && p + 1 < len && src.charCodeAt(p + 1) === 62) {
+      p += 2;
+      continue;
+    }
+    if (ch === openCode) {
+      depth++;
+      p++;
+      continue;
+    }
+    if (ch === closeCode) {
+      depth--;
+      p++;
+      if (depth === 0) return p;
+      continue;
+    }
+    p++;
+  }
+  return -1;
+}
+
+/**
+ * Check whether `src` at `pos` begins a JSX closing tag matching `tagName`
+ * (allowing optional whitespace/comments around the tag name, e.g. `</div >` or `< /div >`).
+ * @param {string} src
+ * @param {number} pos
+ * @param {string} tagName
+ * @returns {boolean}
+ */
+function matchesJsxCloseTag(src, pos, tagName) {
+  const len = src.length;
+  if (pos >= len || src.charCodeAt(pos) !== 60) return false;
+  let q = skipWsAndComments(src, pos + 1);
+  if (q >= len || src.charCodeAt(q) !== 47) return false;
+  q = skipWsAndComments(src, q + 1);
+  if (!src.startsWith(tagName, q)) return false;
+  q += tagName.length;
+  if (q < len && isJsxNamePart(src.charCodeAt(q))) return false;
+  q = skipWsAndComments(src, q);
+  return q < len && src.charCodeAt(q) === 62;
+}
+
+const STATEMENT_START_KEYWORDS = new Set([
+  'export', 'import', 'const', 'let', 'var', 'function', 'class',
+  'interface', 'type', 'enum', 'return', 'if', 'for', 'while', 'switch', 'try',
+]);
+
+/**
+ * Bounded lookahead determining whether `<` at `ltPos` (in an expression-start position)
+ * begins a TypeScript generic parameter list (`<T,>(x: T) => ...`, `<T extends Foo>(...) => ...`,
+ * `<T = any>(...) => ...`, `<const T>(...) => ...`, or type-level `<T>(x: T) => R`)
+ * rather than a JSX element (`<div>...</div>`, `<RcButton />`).
+ * @param {string} src
+ * @param {number} ltPos
+ * @returns {boolean}
+ */
+function isTsGenericTypeParams(src, ltPos) {
+  const len = src.length;
+  let p = skipWsAndComments(src, ltPos + 1);
+  if (p >= len) return false;
+
+  // `<>` is always a JSX Fragment, never a TS generic
+  if (src.charCodeAt(p) === 62) return false;
+
+  let paramCount = 0;
+  let hasTsMarker = false; // trailing comma, multiple params, `extends`, `=`, or `const`
+  let singleIdent = '';
+
+  while (p < len) {
+    p = skipWsAndComments(src, p);
+    if (p >= len) return false;
+
+    // Closing `>` after trailing comma (`<T,>`)
+    if (src.charCodeAt(p) === 62) {
+      if (paramCount === 0) return false;
+      p++;
+      break;
+    }
+
+    // Read identifier (or `const` / `in` / `out` modifier)
+    if (!isIdentStart(src.charCodeAt(p))) return false;
+    const idStart = p;
+    p++;
+    while (p < len && isIdentPart(src.charCodeAt(p))) p++;
+    let ident = src.slice(idStart, p);
+
+    // Dotted `<Ctx.Provider>` or hyphenated `<my-el>` is ALWAYS JSX
+    if (p < len && (src.charCodeAt(p) === 46 || src.charCodeAt(p) === 45 || src.charCodeAt(p) === 58)) {
+      return false;
+    }
+
+    // Handle TS 5.0+ type parameter modifiers: `const`, `in`, `out`
+    if (ident === 'const' || ident === 'in' || ident === 'out') {
+      const afterMod = skipWsAndComments(src, p);
+      if (afterMod < len && isIdentStart(src.charCodeAt(afterMod))) {
+        const nextIdStart = afterMod;
+        let q = afterMod + 1;
+        while (q < len && isIdentPart(src.charCodeAt(q))) q++;
+        const nextWord = src.slice(nextIdStart, q);
+        // Only treat as modifier if next word is NOT followed by `=` (JSX attr) or `/>`
+        const afterNext = skipWsAndComments(src, q);
+        if (nextWord !== 'extends' && afterNext < len) {
+          const c = src.charCodeAt(afterNext);
+          if (c === 44 || c === 62 || c === 61 || isIdentStart(c)) {
+            hasTsMarker = true;
+            ident = nextWord;
+            p = q;
+          }
+        }
+      }
+    }
+
+    paramCount++;
+    if (paramCount === 1) singleIdent = ident;
+    else hasTsMarker = true;
+
+    p = skipWsAndComments(src, p);
+    if (p >= len) return false;
+
+    // Self-closing `/>` -> definitely JSX
+    if (src.charCodeAt(p) === 47) return false;
+
+    // Optional `extends ConstraintType`
+    if (src.startsWith('extends', p) && (p + 7 >= len || !isIdentPart(src.charCodeAt(p + 7)))) {
+      const afterExt = skipWsAndComments(src, p + 7);
+      // `<Comp extends />` or `<Comp extends="x">` or `<Comp extends>` is JSX boolean/attr
+      if (afterExt >= len) return false;
+      const extChar = src.charCodeAt(afterExt);
+      if (extChar === 62 || extChar === 47 || extChar === 61) return false;
+      hasTsMarker = true;
+      p = skipTypeExprUntil(src, afterExt);
+      if (p === -1) return false;
+      p = skipWsAndComments(src, p);
+    }
+
+    // Optional `= DefaultType`
+    if (p < len && src.charCodeAt(p) === 61) {
+      hasTsMarker = true;
+      p = skipWsAndComments(src, p + 1);
+      p = skipTypeExprUntil(src, p);
+      if (p === -1) return false;
+      p = skipWsAndComments(src, p);
+    }
+
+    if (p >= len) return false;
+    const sep = src.charCodeAt(p);
+    if (sep === 44) { // `,`
+      hasTsMarker = true;
+      p++;
+      continue;
+    }
+    if (sep === 62) { // `>`
+      p++;
+      break;
+    }
+    // Anything else (e.g. another identifier = JSX prop name!) -> JSX!
+    return false;
+  }
+
+  // `p` is now right after the closing `>` of `<...>`.
+  // A TS generic arrow function / generic function type MUST be followed by `(...) ... =>`.
+  const afterGt = skipWsAndComments(src, p);
+  if (afterGt >= len || src.charCodeAt(afterGt) !== 40) { // `(`
+    return false;
+  }
+
+  const afterParen = scanBalanced(src, afterGt, 40, 41);
+  if (afterParen === -1) return false;
+
+  let q = skipWsAndComments(src, afterParen);
+  let foundFnSignature = false;
+  let signatureEnd = -1;
+  let matchedViaArrow = false;
+
+  if (src.startsWith('=>', q)) {
+    foundFnSignature = true;
+    matchedViaArrow = true;
+    signatureEnd = q + 2;
+  } else if (q < len && src.charCodeAt(q) === 58) {
+    // Optional return type annotation `: ReturnType =>` OR interface call signature `<T>(x: T): T;`
+    q = skipWsAndComments(src, q + 1);
+    let angleDepth = 0;
+    let parenDepth = 0;
+    let braceDepth = 0;
+    let bracketDepth = 0;
+    while (q < len) {
+      const ch = src.charCodeAt(q);
+      if (ch === 34 || ch === 39) {
+        q = skipString(src, q);
+        continue;
+      }
+      if (ch === 96) {
+        q = skipTemplateLiteral(src, q);
+        continue;
+      }
+      if (ch === 47 && q + 1 < len && (src.charCodeAt(q + 1) === 47 || src.charCodeAt(q + 1) === 42)) {
+        q = skipWsAndComments(src, q);
+        continue;
+      }
+      if (angleDepth === 0 && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+        if (src.startsWith('=>', q)) {
+          foundFnSignature = true;
+          matchedViaArrow = true;
+          signatureEnd = q + 2;
+          break;
+        }
+        if (ch === 59 || ch === 125) {
+          // Call signature inside interface/type literal: `<T>(x: T): ReturnType;`
+          foundFnSignature = true;
+          signatureEnd = q + 1;
+          break;
+        }
+      }
+      if (ch === 60) angleDepth++;
+      else if (ch === 62) {
+        if (q > 0 && src.charCodeAt(q - 1) === 61) { // `=>` inside nested fn type
+          q++;
+          continue;
+        }
+        if (angleDepth > 0) angleDepth--;
+      } else if (ch === 40) parenDepth++;
+      else if (ch === 41) { if (parenDepth > 0) parenDepth--; else break; }
+      else if (ch === 123) braceDepth++;
+      else if (ch === 125) { if (braceDepth > 0) braceDepth--; else break; }
+      else if (ch === 91) bracketDepth++;
+      else if (ch === 93) { if (bracketDepth > 0) bracketDepth--; else break; }
+      q++;
+    }
+  }
+
+  if (!foundFnSignature) return false;
+
+  // If we have an explicit TS generic marker (`<T,>`, `<T, U>`, `<T extends ...>`, `<T = ...>`, `<const T>`),
+  // it is unequivocally a TS generic arrow/function type.
+  if (hasTsMarker) return true;
+
+  // Single bare `<Ident>(...) =>` or `<Ident>(...): ReturnType;`:
+  // Distinguish type-level `<Box>(x: Box) => Box` (even if `<Box>...</Box>` appears later in the file!)
+  // from immediate JSX text like `<code>(x: number) => void</code>` or `<div>(x) => y</div >`.
+  if (!matchedViaArrow) {
+    const afterCallSig = skipWsAndComments(src, signatureEnd);
+    return !matchesJsxCloseTag(src, afterCallSig, singleIdent);
+  }
+
+  // Scan the immediate return type/body expression after `=>` up to the first statement/type boundary.
+  let r = signatureEnd;
+  let angleDepth = 0;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let sawNewlineAfterToken = false;
+  let hasBodyToken = false;
+
+  while (r < len) {
+    const ch = src.charCodeAt(r);
+    if (isWhitespace(ch)) {
+      if ((ch === 10 || ch === 13) && hasBodyToken && angleDepth === 0 && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+        sawNewlineAfterToken = true;
+      }
+      r++;
+      continue;
+    }
+    if (ch === 47 && r + 1 < len && (src.charCodeAt(r + 1) === 47 || src.charCodeAt(r + 1) === 42)) {
+      const nextR = skipWsAndComments(src, r);
+      if (src.slice(r, nextR).includes('\n') && hasBodyToken && angleDepth === 0 && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+        sawNewlineAfterToken = true;
+      }
+      r = nextR;
+      continue;
+    }
+    if (ch === 34 || ch === 39) {
+      hasBodyToken = true;
+      sawNewlineAfterToken = false;
+      r = skipString(src, r);
+      continue;
+    }
+    if (ch === 96) {
+      hasBodyToken = true;
+      sawNewlineAfterToken = false;
+      r = skipTemplateLiteral(src, r);
+      continue;
+    }
+
+    if (angleDepth === 0 && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      if (ch === 60 && matchesJsxCloseTag(src, r, singleIdent)) {
+        return false; // Immediate matching closing tag (`</Tag>` or `</Tag >`) -> JSX!
+      }
+      if (ch === 59) { // `;`
+        const afterSemi = skipWsAndComments(src, r + 1);
+        return !matchesJsxCloseTag(src, afterSemi, singleIdent);
+      }
+      if (ch === 41 || ch === 93 || ch === 125 || ch === 44) {
+        return true; // `)`, `]`, `}`, `,` ends TS type expression
+      }
+      if (ch === 61 && src.charCodeAt(r + 1) !== 62 && src.charCodeAt(r + 1) !== 61) {
+        return true; // `=` initializer after TS type annotation
+      }
+      if (sawNewlineAfterToken && isIdentStart(ch)) {
+        let wEnd = r + 1;
+        while (wEnd < len && isIdentPart(src.charCodeAt(wEnd))) wEnd++;
+        const word = src.slice(r, wEnd);
+        if (STATEMENT_START_KEYWORDS.has(word)) {
+          return true; // New statement after ASI -> TS generic ended cleanly
+        }
+      }
+    }
+
+    hasBodyToken = true;
+    sawNewlineAfterToken = false;
+
+    if (ch === 61 && r + 1 < len && src.charCodeAt(r + 1) === 62) {
+      r += 2;
+      continue;
+    }
+    if (ch === 60) angleDepth++;
+    else if (ch === 62) { if (angleDepth > 0) angleDepth--; }
+    else if (ch === 40) parenDepth++;
+    else if (ch === 41) { if (parenDepth > 0) parenDepth--; }
+    else if (ch === 123) braceDepth++;
+    else if (ch === 125) { if (braceDepth > 0) braceDepth--; }
+    else if (ch === 91) bracketDepth++;
+    else if (ch === 93) { if (bracketDepth > 0) bracketDepth--; }
+    r++;
+  }
+
+  return true;
+}
+
+/**
+ * Advance past a TS type expression inside `<T extends Type = Default>` until top-level `,`, `=`, or `>`.
+ * @param {string} src
+ * @param {number} p
+ * @returns {number}
+ */
+function skipTypeExprUntil(src, p) {
+  const len = src.length;
+  let angle = 0;
+  let paren = 0;
+  let brace = 0;
+  let bracket = 0;
+  while (p < len) {
+    const ch = src.charCodeAt(p);
+    if (ch === 34 || ch === 39) {
+      p = skipString(src, p);
+      continue;
+    }
+    if (ch === 96) {
+      p = skipTemplateLiteral(src, p);
+      continue;
+    }
+    if (ch === 47 && p + 1 < len && (src.charCodeAt(p + 1) === 47 || src.charCodeAt(p + 1) === 42)) {
+      p = skipWsAndComments(src, p);
+      continue;
+    }
+    if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) {
+      if (ch === 44 || ch === 62) return p; // `,` or `>`
+      if (ch === 61 && src.charCodeAt(p + 1) !== 62) return p; // `=` (not `=>`)
+      if (ch === 59) return -1; // `;` unexpected
+    }
+    if (ch === 60) angle++;
+    else if (ch === 62) {
+      if (p > 0 && src.charCodeAt(p - 1) === 61) {
+        p++;
+        continue;
+      }
+      if (angle > 0) angle--;
+      else return p;
+    } else if (ch === 40) paren++;
+    else if (ch === 41) { if (paren > 0) paren--; else return -1; }
+    else if (ch === 123) brace++;
+    else if (ch === 125) { if (brace > 0) brace--; else return -1; }
+    else if (ch === 91) bracket++;
+    else if (ch === 93) { if (bracket > 0) bracket--; else return -1; }
+    p++;
+  }
+  return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Recursive-Descent TSX/JSX Transformer
+// ---------------------------------------------------------------------------
+
+class TsxTransformer {
+  /**
+   * @param {string} source
+   * @param {{ filename?: string, factory?: string, fragmentFactory?: string }} [options]
+   */
+  constructor(source, options = {}) {
+    this.src = source;
+    this.len = source.length;
+    this.pos = 0;
+    this.filename = options.filename ?? 'input.tsx';
+    this.factory = options.factory ?? 'h';
+    this.fragmentFactory = options.fragmentFactory ?? 'Fragment';
+    this.usesH = false;
+    this.usesFragment = false;
+  }
+
+  /**
+   * Throw a SyntaxError formatted with `filename:line:col`.
+   * @param {string} message
+   * @param {number} [offset]
+   * @returns {never}
+   */
+  syntaxError(message, offset = this.pos) {
+    const { line, col } = getLineCol(this.src, offset);
+    throw new SyntaxError(`${this.filename}:${line}:${col}: ${message}`);
+  }
+
+  /**
+   * Transform the entire source file.
+   * @returns {{ code: string, usesH: boolean, usesFragment: boolean }}
+   */
+  transformAll() {
+    const { code } = this.scanCode(false);
+    return {
+      code,
+      usesH: this.usesH,
+      usesFragment: this.usesFragment,
+    };
+  }
+
+  /**
+   * Scan JS/TS code, transforming any encountered JSX elements/fragments.
+   * When `stopAtClosingBrace` is true, stops right AFTER consuming the matching `}`
+   * at brace depth 0 (used for JSX `{expr}` attribute/child containers).
+   * @param {boolean} stopAtClosingBrace
+   * @returns {{ code: string, hasTokens: boolean, endsWithLineComment: boolean }}
+   */
+  scanCode(stopAtClosingBrace) {
+    const src = this.src;
+    const len = this.len;
+    let out = '';
+    let hasTokens = false;
+    let sawLineBreak = false;
+    let lastNonWsWasLineComment = false;
+
+    /** @type {{ type: string, value: string, parenWasControl?: boolean, braceWasBlock?: boolean }} */
+    let prev = { type: 'start', value: '' };
+
+    /** @type {Array<{ isControl: boolean, isForHeader: boolean, sawSemi: boolean }>} */
+    const parenStack = [];
+    /** @type {boolean[]} */
+    const braceIsBlockStack = [];
+    /** @type {number[]} */
+    const templateBraceDepthStack = [];
+    let braceDepth = 0;
+    let prevWasFor = false;
+
+    const canStartExpr = () => {
+      if (prev.type === 'start') return true;
+      if (prev.type === 'keyword') return prev.value === 'of' || EXPR_START_KEYWORDS.has(prev.value);
+      if (prev.type === 'punct') {
+        if (prev.value === ')') return Boolean(prev.parenWasControl);
+        if (prev.value === '}') return Boolean(prev.braceWasBlock);
+        return EXPR_START_PUNCTS.has(prev.value);
+      }
+      return false;
+    };
+
+    const scanTemplateRemainder = () => {
+      let chunk = '';
+      while (this.pos < len) {
+        const ch = src.charCodeAt(this.pos);
+        if (ch === 92) { // backslash escape
+          chunk += src.slice(this.pos, this.pos + 2);
+          this.pos = Math.min(this.pos + 2, len);
+          continue;
+        }
+        if (ch === 96) { // closing backtick
+          chunk += '`';
+          this.pos++;
+          prev = { type: 'template', value: '`' };
+          return chunk;
+        }
+        if (ch === 36 && this.pos + 1 < len && src.charCodeAt(this.pos + 1) === 123) { // `${`
+          chunk += '${';
+          this.pos += 2;
+          templateBraceDepthStack.push(braceDepth);
+          braceDepth++;
+          prev = { type: 'punct', value: '{' };
+          return chunk;
+        }
+        chunk += src[this.pos];
+        this.pos++;
+      }
+      this.syntaxError('Unterminated template literal');
+    };
+
+    while (this.pos < len) {
+      const startPos = this.pos;
+      const ch = src.charCodeAt(this.pos);
+
+      // Whitespace
+      if (isWhitespace(ch)) {
+        while (this.pos < len && isWhitespace(src.charCodeAt(this.pos))) {
+          const wc = src.charCodeAt(this.pos);
+          if (wc === 10 || wc === 13) sawLineBreak = true;
+          this.pos++;
+        }
+        out += src.slice(startPos, this.pos);
+        continue;
+      }
+
+      // Line or block comment
+      if (ch === 47 && this.pos + 1 < len) {
+        const next = src.charCodeAt(this.pos + 1);
+        if (next === 47) { // //
+          this.pos += 2;
+          while (this.pos < len && src.charCodeAt(this.pos) !== 10 && src.charCodeAt(this.pos) !== 13) {
+            this.pos++;
+          }
+          out += src.slice(startPos, this.pos);
+          lastNonWsWasLineComment = true;
+          continue;
+        }
+        if (next === 42) { // /* ... */
+          this.pos += 2;
+          let closed = false;
+          while (this.pos + 1 < len) {
+            const bc = src.charCodeAt(this.pos);
+            if (bc === 10 || bc === 13) sawLineBreak = true;
+            if (bc === 42 && src.charCodeAt(this.pos + 1) === 47) {
+              this.pos += 2;
+              closed = true;
+              break;
+            }
+            this.pos++;
+          }
+          if (!closed) {
+            this.syntaxError('Unterminated block comment', startPos);
+          }
+          out += src.slice(startPos, this.pos);
+          lastNonWsWasLineComment = false;
+          continue;
+        }
+      }
+
+      // Closing `}` for JSX expression container or template `${...}`
+      if (ch === 125) { // `}`
+        if (stopAtClosingBrace && braceDepth === 0) {
+          this.pos++;
+          return { code: out, hasTokens, endsWithLineComment: lastNonWsWasLineComment };
+        }
+        hasTokens = true;
+        sawLineBreak = false;
+        lastNonWsWasLineComment = false;
+        this.pos++;
+        out += '}';
+        if (
+          templateBraceDepthStack.length > 0 &&
+          braceDepth === templateBraceDepthStack[templateBraceDepthStack.length - 1] + 1
+        ) {
+          templateBraceDepthStack.pop();
+          braceDepth--;
+          out += scanTemplateRemainder();
+        } else {
+          if (braceDepth > 0) braceDepth--;
+          const wasBlock = braceIsBlockStack.length > 0 ? braceIsBlockStack.pop() : true;
+          prev = { type: 'punct', value: '}', braceWasBlock: wasBlock };
+        }
+        prevWasFor = false;
+        continue;
+      }
+
+      const tokenHadLeadingLineBreak = sawLineBreak;
+      sawLineBreak = false;
+      lastNonWsWasLineComment = false;
+
+      // Opening `{`
+      if (ch === 123) {
+        hasTokens = true;
+        const isBlock =
+          prev.type === 'start' ||
+          (prev.type === 'punct' && (prev.value === ')' || prev.value === '=>' || prev.value === ';' || prev.value === '}')) ||
+          (prev.type === 'keyword' && (prev.value === 'else' || prev.value === 'do')) ||
+          (prev.type === 'ident' && !EXPR_START_KEYWORDS.has(prev.value));
+        braceIsBlockStack.push(isBlock);
+        braceDepth++;
+        this.pos++;
+        out += '{';
+        prev = { type: 'punct', value: '{' };
+        prevWasFor = false;
+        continue;
+      }
+
+      // String literal `'...'` or `"..."`
+      if (ch === 34 || ch === 39) {
+        hasTokens = true;
+        const end = skipString(src, this.pos);
+        if (end >= len && src.charCodeAt(len - 1) !== ch) {
+          this.syntaxError('Unterminated string literal', startPos);
+        }
+        out += src.slice(startPos, end);
+        this.pos = end;
+        prev = { type: 'string', value: '' };
+        continue;
+      }
+
+      // Template literal `` `...` ``
+      if (ch === 96) {
+        hasTokens = true;
+        this.pos++;
+        out += '`' + scanTemplateRemainder();
+        continue;
+      }
+
+      // Regex literal vs division operator `/`
+      if (ch === 47 && canStartExpr()) {
+        hasTokens = true;
+        this.pos++; // skip opening `/`
+        let inClass = false;
+        let closed = false;
+        while (this.pos < len) {
+          const rc = src.charCodeAt(this.pos);
+          if (rc === 92) { // escape
+            this.pos += 2;
+            continue;
+          }
+          if (rc === 10 || rc === 13) break;
+          if (rc === 91) inClass = true;
+          else if (rc === 93) inClass = false;
+          else if (rc === 47 && !inClass) {
+            this.pos++;
+            while (this.pos < len && isIdentPart(src.charCodeAt(this.pos))) this.pos++;
+            closed = true;
+            break;
+          }
+          this.pos++;
+        }
+        if (!closed) {
+          this.syntaxError('Unterminated regular expression literal', startPos);
+        }
+        out += src.slice(startPos, this.pos);
+        prev = { type: 'regex', value: '' };
+        continue;
+      }
+
+      // Potential JSX element / fragment `<...` (allowing whitespace inside `< >` / `< Tag>`)
+      if (ch === 60 && canStartExpr()) {
+        const afterLt = skipWsAndComments(src, this.pos + 1);
+        const nextChar = afterLt < len ? src.charCodeAt(afterLt) : -1;
+        const looksLikeJsxStart = nextChar === 62 || isIdentStart(nextChar); // `<>`, `< >`, or `<Ident`
+        if (looksLikeJsxStart && !isTsGenericTypeParams(src, this.pos)) {
+          hasTokens = true;
+          out += this.parseJsxElement();
+          prev = { type: 'ident', value: this.factory };
+          continue;
+        }
+      }
+
+      // Number literal
+      if ((ch >= 48 && ch <= 57) || (ch === 46 && this.pos + 1 < len && src.charCodeAt(this.pos + 1) >= 48 && src.charCodeAt(this.pos + 1) <= 57)) {
+        hasTokens = true;
+        this.pos++;
+        while (this.pos < len) {
+          const nc = src.charCodeAt(this.pos);
+          if (isIdentPart(nc) || nc === 46) {
+            // Handle scientific notation exponent sign (e.g. `1e-5`)
+            if ((nc === 101 || nc === 69) && (src.charCodeAt(this.pos + 1) === 43 || src.charCodeAt(this.pos + 1) === 45)) {
+              this.pos += 2;
+              continue;
+            }
+            this.pos++;
+          } else {
+            break;
+          }
+        }
+        out += src.slice(startPos, this.pos);
+        prev = { type: 'number', value: '' };
+        continue;
+      }
+
+      // Identifier or keyword
+      if (isIdentStart(ch)) {
+        hasTokens = true;
+        this.pos++;
+        while (this.pos < len && isIdentPart(src.charCodeAt(this.pos))) this.pos++;
+        const word = src.slice(startPos, this.pos);
+        out += word;
+        const isPropAccess = prev.type === 'punct' && (prev.value === '.' || prev.value === '?.');
+        const topParen = parenStack.length > 0 ? parenStack[parenStack.length - 1] : null;
+        const isContextualOf =
+          !isPropAccess &&
+          word === 'of' &&
+          Boolean(topParen && topParen.isForHeader && !topParen.sawSemi && isForOfLhsPrev(prev));
+        if (!isPropAccess && word === 'for') {
+          prevWasFor = true;
+        } else if (!isPropAccess && word === 'await' && prevWasFor) {
+          prevWasFor = true;
+        } else {
+          prevWasFor = false;
+        }
+        if (isContextualOf || (!isPropAccess && (EXPR_START_KEYWORDS.has(word) || CONTROL_PAREN_KEYWORDS.has(word)))) {
+          prev = { type: 'keyword', value: word };
+        } else {
+          prev = { type: 'ident', value: word };
+        }
+        continue;
+      }
+
+      // Multi-character punctuators
+      hasTokens = true;
+      let matchedPunct = '';
+      for (let i = 0; i < MULTI_PUNCTS.length; i++) {
+        const p = MULTI_PUNCTS[i];
+        if (src.startsWith(p, this.pos)) {
+          matchedPunct = p;
+          break;
+        }
+      }
+      if (matchedPunct) {
+        this.pos += matchedPunct.length;
+        out += matchedPunct;
+        prevWasFor = false;
+        prev = { type: 'punct', value: matchedPunct };
+        continue;
+      }
+
+      // Single-character punctuator
+      const single = src[this.pos++];
+      out += single;
+      if (single === '(') {
+        const isControl = prevWasFor || (prev.type === 'keyword' && CONTROL_PAREN_KEYWORDS.has(prev.value));
+        parenStack.push({ isControl, isForHeader: prevWasFor, sawSemi: false });
+        prevWasFor = false;
+        prev = { type: 'punct', value: '(' };
+      } else if (single === ')') {
+        const frame = parenStack.length > 0 ? parenStack.pop() : null;
+        prevWasFor = false;
+        prev = { type: 'punct', value: ')', parenWasControl: Boolean(frame?.isControl) };
+      } else if (single === '!') {
+        prevWasFor = false;
+        // Distinguish TypeScript postfix non-null assertion (`o.fn!<T>(1)`, `a! < b`, `a! / b`)
+        // from prefix logical NOT (`!x`, `!/re/.test(s)`, `!<Comp />`).
+        if (!tokenHadLeadingLineBreak && !canStartExpr()) {
+          prev = { type: 'postfix-bang', value: '!' };
+        } else {
+          prev = { type: 'punct', value: '!' };
+        }
+      } else {
+        if (single === ';' && parenStack.length > 0 && parenStack[parenStack.length - 1].isForHeader) {
+          parenStack[parenStack.length - 1].sawSemi = true;
+        }
+        prevWasFor = false;
+        prev = { type: 'punct', value: single };
+      }
+    }
+
+    if (stopAtClosingBrace) {
+      this.syntaxError('Unterminated JSX expression container `{...}`');
+    }
+    return { code: out, hasTokens, endsWithLineComment: lastNonWsWasLineComment };
+  }
+
+  /** Skip whitespace and JS comments inside a JSX opening tag. */
+  skipTagWs() {
+    this.pos = skipWsAndComments(this.src, this.pos);
+  }
+
+  /**
+   * Parse a JSX tag name (`div`, `custom-el`, `RcButton`, `Ctx.Provider`, `a.b.c`).
+   * @returns {string}
+   */
+  parseJsxTagName() {
+    const start = this.pos;
+    if (this.pos >= this.len || !isIdentStart(this.src.charCodeAt(this.pos))) {
+      this.syntaxError('Expected JSX tag name');
+    }
+    this.pos++;
+    while (this.pos < this.len && isJsxNamePart(this.src.charCodeAt(this.pos))) {
+      this.pos++;
+    }
+    // Support member expressions (`Ctx.Provider`, `UI.Button.Group`)
+    while (this.pos < this.len && this.src.charCodeAt(this.pos) === 46) { // `.`
+      this.pos++;
+      if (this.pos >= this.len || !isIdentStart(this.src.charCodeAt(this.pos))) {
+        this.syntaxError('Expected identifier after `.` in JSX tag name');
+      }
+      this.pos++;
+      while (this.pos < this.len && isIdentPart(this.src.charCodeAt(this.pos))) {
+        this.pos++;
+      }
+    }
+    return this.src.slice(start, this.pos);
+  }
+
+  /**
+   * Parse a JSX element or fragment (`<>...</>` or `<Tag ...>...</Tag>` or `<Tag ... />`).
+   * @returns {string}
+   */
+  parseJsxElement() {
+    const openPos = this.pos;
+    this.pos++; // consume `<`
+    this.skipTagWs(); // allow whitespace/comments in `< >` and `< Tag>`
+
+    // Fragment shorthand `<>...</>` or `< >...</>`
+    if (this.pos < this.len && this.src.charCodeAt(this.pos) === 62) {
+      this.pos++; // consume `>`
+      this.usesH = true;
+      this.usesFragment = true;
+      const children = this.parseJsxChildren('', openPos);
+      if (children.length === 0) {
+        return `${this.factory}(${this.fragmentFactory}, null)`;
+      }
+      return `${this.factory}(${this.fragmentFactory}, null, ${children.join(', ')})`;
+    }
+
+    const tagName = this.parseJsxTagName();
+
+    // Optional TS generic type arguments on component tag: `<RcTable<Order> ... />`
+    if (this.pos < this.len && this.src.charCodeAt(this.pos) === 60) {
+      const afterTypeArgs = scanBalanced(this.src, this.pos, 60, 62);
+      if (afterTypeArgs === -1) {
+        this.syntaxError(`Unterminated type arguments on <${tagName}>`, this.pos);
+      }
+      this.pos = afterTypeArgs;
+    }
+
+    const { propsCode, selfClosing } = this.parseJsxAttributes(tagName, openPos);
+
+    this.usesH = true;
+    const isIntrinsic =
+      !tagName.includes('.') &&
+      tagName.charCodeAt(0) >= 97 &&
+      tagName.charCodeAt(0) <= 122;
+    const tagExpr = isIntrinsic ? JSON.stringify(tagName) : tagName;
+
+    if (selfClosing) {
+      return `${this.factory}(${tagExpr}, ${propsCode})`;
+    }
+
+    const children = this.parseJsxChildren(tagName, openPos);
+    if (children.length === 0) {
+      return `${this.factory}(${tagExpr}, ${propsCode})`;
+    }
+    return `${this.factory}(${tagExpr}, ${propsCode}, ${children.join(', ')})`;
+  }
+
+  /**
+   * Parse JSX opening tag attributes until `>` or `/>`.
+   * @param {string} tagName
+   * @param {number} openPos
+   * @returns {{ propsCode: string, selfClosing: boolean }}
+   */
+  parseJsxAttributes(tagName, openPos) {
+    /** @type {Array<{ kind: 'prop', name: string, value: string } | { kind: 'spread', expr: string }>} */
+    const entries = [];
+    let hasSpread = false;
+
+    while (this.pos < this.len) {
+      this.skipTagWs();
+      if (this.pos >= this.len) {
+        this.syntaxError(`Unterminated opening tag <${tagName}>`, openPos);
+      }
+
+      const ch = this.src.charCodeAt(this.pos);
+
+      // End of opening tag `>`
+      if (ch === 62) {
+        this.pos++;
+        return { propsCode: this.emitProps(entries, hasSpread), selfClosing: false };
+      }
+
+      // Self-closing `/>`
+      if (ch === 47) {
+        if (this.pos + 1 < this.len && this.src.charCodeAt(this.pos + 1) === 62) {
+          this.pos += 2;
+          return { propsCode: this.emitProps(entries, hasSpread), selfClosing: true };
+        }
+        this.syntaxError(`Unexpected '/' in opening tag <${tagName}>`);
+      }
+
+      // Spread attribute `{...expr}`
+      if (ch === 123) {
+        const braceStart = this.pos;
+        this.pos++; // consume `{`
+        this.skipTagWs();
+        if (!this.src.startsWith('...', this.pos)) {
+          this.syntaxError(`Expected spread attribute '{...expr}' in <${tagName}>`, braceStart);
+        }
+        this.pos += 3;
+        const { code: spreadExpr, hasTokens, endsWithLineComment } = this.scanCode(true);
+        if (!hasTokens) {
+          this.syntaxError(`Empty spread attribute in <${tagName}>`, braceStart);
+        }
+        hasSpread = true;
+        const trimmedSpread = spreadExpr.trim();
+        entries.push({
+          kind: 'spread',
+          expr: endsWithLineComment ? `${trimmedSpread}\n` : trimmedSpread,
+        });
+        continue;
+      }
+
+      // Attribute name
+      if (!isIdentStart(ch)) {
+        this.syntaxError(`Unexpected character '${this.src[this.pos]}' in <${tagName}> attributes`);
+      }
+      const attrStart = this.pos;
+      this.pos++;
+      while (this.pos < this.len && isJsxNamePart(this.src.charCodeAt(this.pos))) {
+        this.pos++;
+      }
+      const attrName = this.src.slice(attrStart, this.pos);
+
+      this.skipTagWs();
+
+      // Check for `=`
+      if (this.pos < this.len && this.src.charCodeAt(this.pos) === 61) {
+        this.pos++; // consume `=`
+        this.skipTagWs();
+        if (this.pos >= this.len) {
+          this.syntaxError(`Missing value for attribute '${attrName}' on <${tagName}>`, attrStart);
+        }
+
+        const valChar = this.src.charCodeAt(this.pos);
+        if (valChar === 34 || valChar === 39) {
+          // String attribute `"..."` or `'...'` (JSX strings do not treat `\` as escape)
+          const quotePos = this.pos;
+          this.pos++;
+          const closeIdx = this.src.indexOf(this.src[quotePos], this.pos);
+          if (closeIdx === -1) {
+            this.syntaxError(`Unterminated string attribute '${attrName}' on <${tagName}>`, quotePos);
+          }
+          const rawStr = this.src.slice(this.pos, closeIdx);
+          this.pos = closeIdx + 1;
+          entries.push({ kind: 'prop', name: attrName, value: JSON.stringify(decodeHtmlEntities(rawStr)) });
+        } else if (valChar === 123) {
+          // Expression attribute `{expr}`
+          const exprStart = this.pos;
+          this.pos++; // consume `{`
+          const { code: exprCode, hasTokens, endsWithLineComment } = this.scanCode(true);
+          if (!hasTokens) {
+            this.syntaxError(`Empty expression for attribute '${attrName}' on <${tagName}>`, exprStart);
+          }
+          const trimmedExpr = exprCode.trim();
+          entries.push({
+            kind: 'prop',
+            name: attrName,
+            value: endsWithLineComment ? `${trimmedExpr}\n` : trimmedExpr,
+          });
+        } else if (valChar === 60) {
+          // JSX element directly as attribute value (`prop=<Icon />`)
+          entries.push({ kind: 'prop', name: attrName, value: this.parseJsxElement() });
+        } else {
+          this.syntaxError(`Expected string or '{expr}' for attribute '${attrName}' on <${tagName}>`);
+        }
+      } else {
+        // Boolean attribute
+        entries.push({ kind: 'prop', name: attrName, value: 'true' });
+      }
+    }
+
+    this.syntaxError(`Unterminated opening tag <${tagName}>`, openPos);
+  }
+
+  /**
+   * Emit JSX attributes as `null`, `{ ... }`, or `Object.assign(...)` preserving exact order.
+   * @param {Array<{ kind: 'prop', name: string, value: string } | { kind: 'spread', expr: string }>} entries
+   * @param {boolean} hasSpread
+   * @returns {string}
+   */
+  emitProps(entries, hasSpread) {
+    if (entries.length === 0) return 'null';
+    if (!hasSpread) {
+      const pairs = entries.map((e) => {
+        const p = /** @type {{ kind: 'prop', name: string, value: string }} */ (e);
+        return `${formatPropKey(p.name)}: ${p.value}`;
+      });
+      return `{ ${pairs.join(', ')} }`;
+    }
+
+    /** @type {string[]} */
+    const args = [];
+    /** @type {string[]} */
+    let currentObj = [];
+
+    const flushObj = () => {
+      if (currentObj.length > 0) {
+        args.push(`{ ${currentObj.join(', ')} }`);
+        currentObj = [];
+      }
+    };
+
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (entry.kind === 'prop') {
+        currentObj.push(`${formatPropKey(entry.name)}: ${entry.value}`);
+      } else {
+        flushObj();
+        args.push(entry.expr);
+      }
+    }
+    flushObj();
+
+    // Always lead with `{}` if first arg is a spread so spreads never mutate the user object
+    // and null/undefined spreads remain safe.
+    if (entries[0].kind === 'spread') {
+      args.unshift('{}');
+    }
+    return `Object.assign(${args.join(', ')})`;
+  }
+
+  /**
+   * Parse JSX children until matching closing tag `</openTagName>` (or `</>` when `openTagName === ''`).
+   * @param {string} openTagName
+   * @param {number} openPos
+   * @returns {string[]}
+   */
+  parseJsxChildren(openTagName, openPos) {
+    /** @type {string[]} */
+    const children = [];
+    const src = this.src;
+    const len = this.len;
+
+    while (this.pos < len) {
+      const ch = src.charCodeAt(this.pos);
+
+      // Closing tag `</...>` (allowing whitespace like `</div >` or `< /div >`) or nested JSX element `<...>`
+      if (ch === 60) {
+        const afterLt = skipWsAndComments(src, this.pos + 1);
+        if (afterLt < len && src.charCodeAt(afterLt) === 47) {
+          // Closing tag
+          const closeStart = this.pos;
+          this.pos = afterLt + 1; // consume `<` + optional ws + `/`
+          this.skipTagWs();
+          let closeName = '';
+          if (this.pos < len && src.charCodeAt(this.pos) !== 62) {
+            closeName = this.parseJsxTagName();
+            this.skipTagWs();
+          }
+          if (this.pos >= len || src.charCodeAt(this.pos) !== 62) {
+            this.syntaxError(`Unterminated closing tag </${closeName}>`, closeStart);
+          }
+          this.pos++; // consume `>`
+
+          if (closeName !== openTagName) {
+            const expected = openTagName ? `</${openTagName}>` : '</>';
+            const found = closeName ? `</${closeName}>` : '</>';
+            this.syntaxError(`Mismatched JSX closing tag: expected ${expected}, found ${found}`, closeStart);
+          }
+          return children;
+        }
+
+        // Nested JSX element / fragment
+        children.push(this.parseJsxElement());
+        continue;
+      }
+
+      // JSX expression container `{...}` (skip comment-only `{/* ... */}`)
+      if (ch === 123) {
+        this.pos++; // consume `{`
+        const { code: exprCode, hasTokens, endsWithLineComment } = this.scanCode(true);
+        if (hasTokens) {
+          const trimmed = exprCode.trim();
+          if (trimmed.length > 0) {
+            children.push(endsWithLineComment ? `${trimmed}\n` : trimmed);
+          }
+        }
+        continue;
+      }
+
+      // JSX text run until next `<` or `{`
+      const textStart = this.pos;
+      while (this.pos < len) {
+        const tc = src.charCodeAt(this.pos);
+        if (tc === 60 || tc === 123) break;
+        this.pos++;
+      }
+      const rawText = src.slice(textStart, this.pos);
+      const normalized = normalizeJsxText(rawText);
+      if (normalized.length > 0) {
+        children.push(JSON.stringify(decodeHtmlEntities(normalized)));
+      }
+    }
+
+    const label = openTagName ? `<${openTagName}>` : '<>';
+    this.syntaxError(`Unclosed JSX element ${label}`, openPos);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Binding Analysis & Auto-Import Injection
+// ---------------------------------------------------------------------------
+
+/**
+ * Fast O(n) scan to detect whether source code contains an `@` decorator outside
+ * strings, comments, template literals, and regular expression literals.
+ * @param {string} source
+ * @returns {boolean}
+ */
+export function hasCodeDecorator(source) {
+  if (typeof source !== 'string' || !source.includes('@')) return false;
+
+  const len = source.length;
+  let p = 0;
+  /** @type {{ type: string, value: string, parenWasControl?: boolean }} */
+  let prev = { type: 'start', value: '' };
+  /** @type {Array<{ isControl: boolean, isForHeader: boolean, sawSemi: boolean }>} */
+  const parenStack = [];
+  /** @type {boolean[]} */
+  const braceIsBlock = [];
+  /** @type {number[]} */
+  const tplBraceStack = [];
+  let braceDepth = 0;
+  let sawLineBreak = false;
+  let prevWasFor = false;
+
+  const canStartRegex = () => {
+    if (prev.type === 'start') return true;
+    if (prev.type === 'keyword') return prev.value === 'of' || EXPR_START_KEYWORDS.has(prev.value);
+    if (prev.type === 'punct') {
+      if (prev.value === ')') return Boolean(prev.parenWasControl);
+      if (prev.value === '}') return Boolean(prev.parenWasControl);
+      return EXPR_START_PUNCTS.has(prev.value);
+    }
+    return false;
+  };
+
+  const scanTemplateText = () => {
+    while (p < len) {
+      const tc = source.charCodeAt(p);
+      if (tc === 92) { p += 2; continue; }
+      if (tc === 96) { p++; prev = { type: 'template', value: '' }; return; }
+      if (tc === 36 && p + 1 < len && source.charCodeAt(p + 1) === 123) {
+        p += 2;
+        tplBraceStack.push(braceDepth);
+        braceDepth++;
+        prev = { type: 'punct', value: '{' };
+        return;
+      }
+      p++;
+    }
+  };
+
+  while (p < len) {
+    const ch = source.charCodeAt(p);
+    if (isWhitespace(ch)) {
+      if (ch === 10 || ch === 13) sawLineBreak = true;
+      p++;
+      continue;
+    }
+    if (ch === 47 && p + 1 < len) {
+      const next = source.charCodeAt(p + 1);
+      if (next === 47) {
+        p += 2;
+        while (p < len && source.charCodeAt(p) !== 10 && source.charCodeAt(p) !== 13) p++;
+        continue;
+      }
+      if (next === 42) {
+        p += 2;
+        while (p + 1 < len && !(source.charCodeAt(p) === 42 && source.charCodeAt(p + 1) === 47)) {
+          if (source.charCodeAt(p) === 10 || source.charCodeAt(p) === 13) sawLineBreak = true;
+          p++;
+        }
+        p = Math.min(p + 2, len);
+        continue;
+      }
+      if (canStartRegex()) {
+        p++;
+        let inClass = false;
+        while (p < len) {
+          const rc = source.charCodeAt(p);
+          if (rc === 92) { p += 2; continue; }
+          if (rc === 10 || rc === 13) break;
+          if (rc === 91) inClass = true;
+          else if (rc === 93) inClass = false;
+          else if (rc === 47 && !inClass) {
+            p++;
+            while (p < len && isIdentPart(source.charCodeAt(p))) p++;
+            break;
+          }
+          p++;
+        }
+        sawLineBreak = false;
+        prev = { type: 'regex', value: '' };
+        continue;
+      }
+    }
+    if (ch === 64) { // `@`
+      return true;
+    }
+    const hadLineBreak = sawLineBreak;
+    sawLineBreak = false;
+
+    if (ch === 34 || ch === 39) {
+      p = skipString(source, p);
+      prev = { type: 'string', value: '' };
+      continue;
+    }
+    if (ch === 96) {
+      p++;
+      scanTemplateText();
+      continue;
+    }
+    if (ch === 123) {
+      const isBlock =
+        prev.type === 'start' ||
+        (prev.type === 'punct' && (prev.value === ')' || prev.value === '=>' || prev.value === ';' || prev.value === '}')) ||
+        (prev.type === 'keyword' && (prev.value === 'else' || prev.value === 'do')) ||
+        (prev.type === 'ident' && !EXPR_START_KEYWORDS.has(prev.value));
+      braceIsBlock.push(isBlock);
+      braceDepth++;
+      p++;
+      prev = { type: 'punct', value: '{' };
+      continue;
+    }
+    if (ch === 125) {
+      p++;
+      if (tplBraceStack.length > 0 && braceDepth === tplBraceStack[tplBraceStack.length - 1] + 1) {
+        tplBraceStack.pop();
+        braceDepth--;
+        scanTemplateText();
+      } else {
+        if (braceDepth > 0) braceDepth--;
+        const wasBlock = braceIsBlock.length > 0 ? braceIsBlock.pop() : true;
+        prev = { type: 'punct', value: '}', parenWasControl: wasBlock };
+      }
+      continue;
+    }
+    if (isIdentStart(ch)) {
+      const start = p;
+      p++;
+      while (p < len && isIdentPart(source.charCodeAt(p))) p++;
+      const word = source.slice(start, p);
+      const isPropAccess = prev.type === 'punct' && (prev.value === '.' || prev.value === '?.');
+      const topParen = parenStack.length > 0 ? parenStack[parenStack.length - 1] : null;
+      const isContextualOf =
+        !isPropAccess &&
+        word === 'of' &&
+        Boolean(topParen && topParen.isForHeader && !topParen.sawSemi && isForOfLhsPrev(prev));
+      if (!isPropAccess && word === 'for') prevWasFor = true;
+      else if (!isPropAccess && word === 'await' && prevWasFor) prevWasFor = true;
+      else prevWasFor = false;
+      if (isContextualOf || (!isPropAccess && (EXPR_START_KEYWORDS.has(word) || CONTROL_PAREN_KEYWORDS.has(word)))) {
+        prev = { type: 'keyword', value: word };
+      } else {
+        prev = { type: 'ident', value: word };
+      }
+      continue;
+    }
+    if (ch >= 48 && ch <= 57) {
+      p++;
+      while (p < len && (isIdentPart(source.charCodeAt(p)) || source.charCodeAt(p) === 46)) p++;
+      prevWasFor = false;
+      prev = { type: 'number', value: '' };
+      continue;
+    }
+    let matchedPunct = '';
+    for (let i = 0; i < MULTI_PUNCTS.length; i++) {
+      const mp = MULTI_PUNCTS[i];
+      if (source.startsWith(mp, p)) {
+        matchedPunct = mp;
+        break;
+      }
+    }
+    if (matchedPunct) {
+      p += matchedPunct.length;
+      prevWasFor = false;
+      prev = { type: 'punct', value: matchedPunct };
+      continue;
+    }
+    const sym = source[p++];
+    if (sym === '(') {
+      const isControl = prevWasFor || (prev.type === 'keyword' && CONTROL_PAREN_KEYWORDS.has(prev.value));
+      parenStack.push({ isControl, isForHeader: prevWasFor, sawSemi: false });
+      prevWasFor = false;
+      prev = { type: 'punct', value: '(' };
+    } else if (sym === ')') {
+      const frame = parenStack.length > 0 ? parenStack.pop() : null;
+      prevWasFor = false;
+      prev = { type: 'punct', value: ')', parenWasControl: Boolean(frame?.isControl) };
+    } else if (sym === '!' && !hadLineBreak && !canStartRegex()) {
+      prevWasFor = false;
+      prev = { type: 'postfix-bang', value: '!' };
+    } else {
+      if (sym === ';' && parenStack.length > 0 && parenStack[parenStack.length - 1].isForHeader) {
+        parenStack[parenStack.length - 1].sawSemi = true;
+      }
+      prevWasFor = false;
+      prev = { type: 'punct', value: sym };
+    }
+  }
+  return false;
+}
+
+const BINDING_EXPR_PREV_PUNCTS = new Set([
+  '=', '(', '[', ',', ':', '?', '=>', '&&', '||', '??', '!', '~',
+  '+', '-', '*', '/', '%', '**', '|', '&', '^', '==', '!=', '===', '!==',
+  '<', '>', '<=', '>=', '<<', '>>', '>>>',
+  '+=', '-=', '*=', '/=', '%=', '**=', '&&=', '||=', '??=', '&=', '|=', '^=', '<<=', '>>=', '>>>=',
+  '...', '.', '?.',
+]);
+
+const BINDING_EXPR_PREV_KEYWORDS = new Set([
+  'return', 'yield', 'await', 'throw', 'new', 'extends', 'in', 'of',
+  'instanceof', 'typeof', 'void', 'delete', 'case',
+]);
+
+const CONTINUATION_AFTER_NEWLINE_PUNCTS = new Set([
+  '.', '?.', '+', '-', '*', '/', '%', '**', '&&', '||', '??', '?', ':',
+  '=', '==', '===', '!=', '!==', '<', '>', '<=', '>=', '&', '|', '^',
+  '(', '[', ',', '=>', '+=', '-=', '*=', '/=', '%=', '&&=', '||=', '??=',
+]);
+
+const CONTINUATION_AFTER_NEWLINE_WORDS = new Set(['in', 'instanceof']);
+
+/**
+ * Parse a JS binding pattern (`id`, `{ a, b: c = def, [k]: v, ...rest }`, `[a = def, ...rest]`)
+ * starting at `idx`, adding ONLY declared binding identifiers (never default expressions or property keys).
+ * @param {Array<{ type: string, value: string, line: number }>} tokens
+ * @param {number} idx
+ * @param {Set<string>} bindings
+ * @returns {number}
+ */
+function parseBindingPattern(tokens, idx, bindings) {
+  if (idx >= tokens.length) return idx;
+  const tok = tokens[idx];
+  if (tok.type === 'ident') {
+    bindings.add(tok.value);
+    return idx + 1;
+  }
+  if (tok.type === 'punct' && tok.value === '{') {
+    idx++; // consume `{`
+    while (idx < tokens.length && !(tokens[idx].type === 'punct' && tokens[idx].value === '}')) {
+      if (tokens[idx].type === 'punct' && tokens[idx].value === ',') {
+        idx++;
+        continue;
+      }
+      if (tokens[idx].type === 'punct' && tokens[idx].value === '...') {
+        idx++;
+        idx = parseBindingPattern(tokens, idx, bindings);
+        continue;
+      }
+      let shorthandIdent = null;
+      if (tokens[idx].type === 'punct' && tokens[idx].value === '[') {
+        // Computed property key `[expr]: pattern`
+        idx = skipBalancedTokens(tokens, idx, '[', ']');
+      } else if (tokens[idx].type === 'ident' || tokens[idx].type === 'string' || tokens[idx].type === 'number') {
+        if (tokens[idx].type === 'ident') shorthandIdent = tokens[idx].value;
+        idx++;
+      } else {
+        idx++;
+        continue;
+      }
+
+      if (idx < tokens.length && tokens[idx].type === 'punct' && tokens[idx].value === ':') {
+        idx++; // consume `:`
+        idx = parseBindingPattern(tokens, idx, bindings);
+      } else if (shorthandIdent !== null) {
+        bindings.add(shorthandIdent);
+      }
+
+      // Skip default value expression `= expr` until top-level `,` or `}`
+      if (idx < tokens.length && tokens[idx].type === 'punct' && tokens[idx].value === '=') {
+        idx = skipExprTokensUntil(tokens, idx + 1, new Set([',', '}']), false);
+      }
+      if (idx < tokens.length && tokens[idx].type === 'punct' && tokens[idx].value === ',') {
+        idx++;
+      }
+    }
+    if (idx < tokens.length && tokens[idx].value === '}') idx++;
+    return idx;
+  }
+  if (tok.type === 'punct' && tok.value === '[') {
+    idx++; // consume `[`
+    while (idx < tokens.length && !(tokens[idx].type === 'punct' && tokens[idx].value === ']')) {
+      if (tokens[idx].type === 'punct' && tokens[idx].value === ',') {
+        idx++;
+        continue;
+      }
+      if (tokens[idx].type === 'punct' && tokens[idx].value === '...') {
+        idx++;
+      }
+      idx = parseBindingPattern(tokens, idx, bindings);
+      if (idx < tokens.length && tokens[idx].type === 'punct' && tokens[idx].value === '=') {
+        idx = skipExprTokensUntil(tokens, idx + 1, new Set([',', ']']), false);
+      }
+      if (idx < tokens.length && tokens[idx].type === 'punct' && tokens[idx].value === ',') {
+        idx++;
+      }
+    }
+    if (idx < tokens.length && tokens[idx].value === ']') idx++;
+    return idx;
+  }
+  return idx;
+}
+
+/**
+ * Skip balanced token pair (`(`..`)`, `[`..`]`, `{`..`}`) starting at `idx`.
+ * @param {Array<{ type: string, value: string, line: number }>} tokens
+ * @param {number} idx
+ * @param {string} open
+ * @param {string} close
+ * @returns {number}
+ */
+function skipBalancedTokens(tokens, idx, open, close) {
+  if (idx >= tokens.length || tokens[idx].value !== open) return idx;
+  let depth = 0;
+  while (idx < tokens.length) {
+    const v = tokens[idx].value;
+    if (tokens[idx].type === 'punct') {
+      if (v === open) depth++;
+      else if (v === close) {
+        depth--;
+        idx++;
+        if (depth === 0) return idx;
+        continue;
+      }
+    }
+    idx++;
+  }
+  return idx;
+}
+
+/**
+ * Skip expression tokens until one of `stopPuncts` at nesting depth 0 (and optionally ASI newline).
+ * @param {Array<{ type: string, value: string, line: number }>} tokens
+ * @param {number} idx
+ * @param {Set<string>} stopPuncts
+ * @param {boolean} stopOnAsi
+ * @returns {number}
+ */
+function skipExprTokensUntil(tokens, idx, stopPuncts, stopOnAsi) {
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  /** @type {{ type: string, value: string, line: number } | null} */
+  let prevTok = null;
+
+  while (idx < tokens.length) {
+    const t = tokens[idx];
+    if (paren === 0 && bracket === 0 && brace === 0) {
+      if (t.type === 'punct' && stopPuncts.has(t.value)) {
+        return idx;
+      }
+      if (stopOnAsi && prevTok && t.line > prevTok.line) {
+        const prevCanEndExpr =
+          prevTok.type === 'ident' ||
+          prevTok.type === 'number' ||
+          prevTok.type === 'string' ||
+          prevTok.type === 'template' ||
+          prevTok.type === 'regex' ||
+          (prevTok.type === 'punct' &&
+            (prevTok.value === ')' || prevTok.value === ']' || prevTok.value === '}' || prevTok.value === '++' || prevTok.value === '--'));
+        const nextContinues =
+          (t.type === 'punct' && CONTINUATION_AFTER_NEWLINE_PUNCTS.has(t.value)) ||
+          (t.type === 'ident' && CONTINUATION_AFTER_NEWLINE_WORDS.has(t.value));
+        if (prevCanEndExpr && !nextContinues) {
+          return idx;
+        }
+      }
+    }
+    if (t.type === 'punct') {
+      if (t.value === '(') paren++;
+      else if (t.value === ')') { if (paren > 0) paren--; else return idx; }
+      else if (t.value === '[') bracket++;
+      else if (t.value === ']') { if (bracket > 0) bracket--; else return idx; }
+      else if (t.value === '{') brace++;
+      else if (t.value === '}') { if (brace > 0) brace--; else return idx; }
+    }
+    prevTok = t;
+    idx++;
+  }
+  return idx;
+}
+
+/**
+ * Tokenize stripped JS to collect identifiers already imported or declared in top-level
+ * module scope (handling comma declarators, nested destructuring with defaults, and
+ * ignoring named function/class expressions) so auto-import never duplicates or misses bindings.
+ * @param {string} jsCode
+ * @returns {Set<string>}
+ */
+export function collectTopLevelBindings(jsCode) {
+  /** @type {Set<string>} */
+  const bindings = new Set();
+  /** @type {Array<{ type: string, value: string, braceDepth: number, parenDepth: number, bracketDepth: number, line: number }>} */
+  const tokens = [];
+
+  const len = jsCode.length;
+  let pos = 0;
+  let line = 1;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  /** @type {number[]} */
+  const tplStack = [];
+  /** @type {Array<{ isControl: boolean, isForHeader: boolean, sawSemi: boolean }>} */
+  const parenStack = [];
+  /** @type {boolean[]} */
+  const braceIsBlock = [];
+  /** @type {{ type: string, value: string, parenWasControl?: boolean }} */
+  let prev = { type: 'start', value: '' };
+  let sawLineBreak = false;
+  let prevWasFor = false;
+
+  const canStartRegex = () => {
+    if (prev.type === 'start') return true;
+    if (prev.type === 'keyword') return prev.value === 'of' || EXPR_START_KEYWORDS.has(prev.value);
+    if (prev.type === 'punct') {
+      if (prev.value === ')') return Boolean(prev.parenWasControl);
+      if (prev.value === '}') return Boolean(prev.parenWasControl);
+      return EXPR_START_PUNCTS.has(prev.value);
+    }
+    return false;
+  };
+
+  const scanTemplateChunk = () => {
+    while (pos < len) {
+      const tc = jsCode.charCodeAt(pos);
+      if (tc === 92) {
+        if (jsCode.charCodeAt(pos + 1) === 10) line++;
+        pos += 2;
+        continue;
+      }
+      if (tc === 10) {
+        line++;
+        pos++;
+        continue;
+      }
+      if (tc === 96) {
+        pos++;
+        prev = { type: 'template', value: '' };
+        tokens.push({ type: 'template', value: '', braceDepth, parenDepth, bracketDepth, line });
+        return;
+      }
+      if (tc === 36 && pos + 1 < len && jsCode.charCodeAt(pos + 1) === 123) {
+        pos += 2;
+        tplStack.push(braceDepth);
+        braceDepth++;
+        prev = { type: 'punct', value: '{' };
+        return;
+      }
+      pos++;
+    }
+  };
+
+  while (pos < len) {
+    const ch = jsCode.charCodeAt(pos);
+    if (isWhitespace(ch)) {
+      if (ch === 10) { line++; sawLineBreak = true; }
+      else if (ch === 13) {
+        if (jsCode.charCodeAt(pos + 1) === 10) pos++;
+        line++;
+        sawLineBreak = true;
+      }
+      pos++;
+      continue;
+    }
+    if (pos === 0 && ch === 35 && jsCode.charCodeAt(pos + 1) === 33) { // shebang `#!`
+      while (pos < len && jsCode.charCodeAt(pos) !== 10 && jsCode.charCodeAt(pos) !== 13) pos++;
+      continue;
+    }
+    if (ch === 47 && pos + 1 < len) {
+      const next = jsCode.charCodeAt(pos + 1);
+      if (next === 47) {
+        pos += 2;
+        while (pos < len && jsCode.charCodeAt(pos) !== 10 && jsCode.charCodeAt(pos) !== 13) pos++;
+        continue;
+      }
+      if (next === 42) {
+        pos += 2;
+        while (pos + 1 < len && !(jsCode.charCodeAt(pos) === 42 && jsCode.charCodeAt(pos + 1) === 47)) {
+          if (jsCode.charCodeAt(pos) === 10) { line++; sawLineBreak = true; }
+          pos++;
+        }
+        pos = Math.min(pos + 2, len);
+        continue;
+      }
+      if (canStartRegex()) {
+        pos++;
+        let inClass = false;
+        while (pos < len) {
+          const rc = jsCode.charCodeAt(pos);
+          if (rc === 92) { pos += 2; continue; }
+          if (rc === 10 || rc === 13) break;
+          if (rc === 91) inClass = true;
+          else if (rc === 93) inClass = false;
+          else if (rc === 47 && !inClass) {
+            pos++;
+            while (pos < len && isIdentPart(jsCode.charCodeAt(pos))) pos++;
+            break;
+          }
+          pos++;
+        }
+        sawLineBreak = false;
+        prev = { type: 'regex', value: '' };
+        tokens.push({ type: 'regex', value: '', braceDepth, parenDepth, bracketDepth, line });
+        continue;
+      }
+    }
+
+    const hadLineBreak = sawLineBreak;
+    sawLineBreak = false;
+
+    if (ch === 34 || ch === 39) {
+      const startLine = line;
+      const endPos = skipString(jsCode, pos);
+      for (let k = pos; k < endPos; k++) {
+        if (jsCode.charCodeAt(k) === 10) line++;
+      }
+      pos = endPos;
+      prev = { type: 'string', value: '' };
+      tokens.push({ type: 'string', value: '', braceDepth, parenDepth, bracketDepth, line: startLine });
+      continue;
+    }
+    if (ch === 96) {
+      pos++;
+      scanTemplateChunk();
+      continue;
+    }
+    if (ch === 123) {
+      const isBlock =
+        prev.type === 'start' ||
+        (prev.type === 'punct' && (prev.value === ')' || prev.value === '=>' || prev.value === ';' || prev.value === '}')) ||
+        (prev.type === 'keyword' && (prev.value === 'else' || prev.value === 'do')) ||
+        (prev.type === 'ident' && !EXPR_START_KEYWORDS.has(prev.value));
+      tokens.push({ type: 'punct', value: '{', braceDepth, parenDepth, bracketDepth, line });
+      braceIsBlock.push(isBlock);
+      braceDepth++;
+      pos++;
+      prev = { type: 'punct', value: '{' };
+      continue;
+    }
+    if (ch === 125) {
+      pos++;
+      if (tplStack.length > 0 && braceDepth === tplStack[tplStack.length - 1] + 1) {
+        tplStack.pop();
+        braceDepth--;
+        scanTemplateChunk();
+      } else {
+        if (braceDepth > 0) braceDepth--;
+        const wasBlock = braceIsBlock.length > 0 ? braceIsBlock.pop() : true;
+        tokens.push({ type: 'punct', value: '}', braceDepth, parenDepth, bracketDepth, line });
+        prev = { type: 'punct', value: '}', parenWasControl: wasBlock };
+      }
+      continue;
+    }
+    if (isIdentStart(ch)) {
+      const start = pos;
+      pos++;
+      while (pos < len && isIdentPart(jsCode.charCodeAt(pos))) pos++;
+      const word = jsCode.slice(start, pos);
+      tokens.push({ type: 'ident', value: word, braceDepth, parenDepth, bracketDepth, line });
+      const isPropAccess = prev.type === 'punct' && (prev.value === '.' || prev.value === '?.');
+      const topParen = parenStack.length > 0 ? parenStack[parenStack.length - 1] : null;
+      const isContextualOf =
+        !isPropAccess &&
+        word === 'of' &&
+        Boolean(topParen && topParen.isForHeader && !topParen.sawSemi && isForOfLhsPrev(prev));
+      if (!isPropAccess && word === 'for') prevWasFor = true;
+      else if (!isPropAccess && word === 'await' && prevWasFor) prevWasFor = true;
+      else prevWasFor = false;
+      if (isContextualOf || (!isPropAccess && (EXPR_START_KEYWORDS.has(word) || CONTROL_PAREN_KEYWORDS.has(word)))) {
+        prev = { type: 'keyword', value: word };
+      } else {
+        prev = { type: 'ident', value: word };
+      }
+      continue;
+    }
+    if (ch >= 48 && ch <= 57) {
+      const start = pos;
+      pos++;
+      while (pos < len && (isIdentPart(jsCode.charCodeAt(pos)) || jsCode.charCodeAt(pos) === 46)) pos++;
+      tokens.push({ type: 'number', value: jsCode.slice(start, pos), braceDepth, parenDepth, bracketDepth, line });
+      prevWasFor = false;
+      prev = { type: 'number', value: '' };
+      continue;
+    }
+    let matchedPunct = '';
+    for (let i = 0; i < MULTI_PUNCTS.length; i++) {
+      const mp = MULTI_PUNCTS[i];
+      if (jsCode.startsWith(mp, pos)) {
+        matchedPunct = mp;
+        break;
+      }
+    }
+    if (matchedPunct) {
+      pos += matchedPunct.length;
+      tokens.push({ type: 'punct', value: matchedPunct, braceDepth, parenDepth, bracketDepth, line });
+      prevWasFor = false;
+      prev = { type: 'punct', value: matchedPunct };
+      continue;
+    }
+    const sym = jsCode[pos++];
+    if (sym === '(') {
+      tokens.push({ type: 'punct', value: '(', braceDepth, parenDepth, bracketDepth, line });
+      const isControl = prevWasFor || (prev.type === 'keyword' && CONTROL_PAREN_KEYWORDS.has(prev.value));
+      parenStack.push({ isControl, isForHeader: prevWasFor, sawSemi: false });
+      parenDepth++;
+      prevWasFor = false;
+      prev = { type: 'punct', value: '(' };
+    } else if (sym === ')') {
+      if (parenDepth > 0) parenDepth--;
+      tokens.push({ type: 'punct', value: ')', braceDepth, parenDepth, bracketDepth, line });
+      const frame = parenStack.length > 0 ? parenStack.pop() : null;
+      prevWasFor = false;
+      prev = { type: 'punct', value: ')', parenWasControl: Boolean(frame?.isControl) };
+    } else if (sym === '[') {
+      tokens.push({ type: 'punct', value: '[', braceDepth, parenDepth, bracketDepth, line });
+      bracketDepth++;
+      prevWasFor = false;
+      prev = { type: 'punct', value: '[' };
+    } else if (sym === ']') {
+      if (bracketDepth > 0) bracketDepth--;
+      tokens.push({ type: 'punct', value: ']', braceDepth, parenDepth, bracketDepth, line });
+      prevWasFor = false;
+      prev = { type: 'punct', value: ']' };
+    } else if (sym === '!' && !hadLineBreak && !canStartRegex()) {
+      tokens.push({ type: 'punct', value: '!', braceDepth, parenDepth, bracketDepth, line });
+      prevWasFor = false;
+      prev = { type: 'postfix-bang', value: '!' };
+    } else {
+      if (sym === ';' && parenStack.length > 0 && parenStack[parenStack.length - 1].isForHeader) {
+        parenStack[parenStack.length - 1].sawSemi = true;
+      }
+      tokens.push({ type: 'punct', value: sym, braceDepth, parenDepth, bracketDepth, line });
+      prevWasFor = false;
+      prev = { type: 'punct', value: sym };
+    }
+  }
+
+  // Parse top-level import / function / class / const / let / var bindings from tokens
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.braceDepth !== 0 || tok.parenDepth !== 0 || tok.bracketDepth !== 0 || tok.type !== 'ident') {
+      continue;
+    }
+    const prevTok = i > 0 ? tokens[i - 1] : null;
+    if (prevTok && prevTok.type === 'punct' && (prevTok.value === '.' || prevTok.value === '?.')) {
+      continue;
+    }
+
+    // `import ... from '...'`
+    if (tok.value === 'import') {
+      let j = i + 1;
+      // Ignore `import('...')` dynamic calls, `import.meta`, or side-effect `import '...'`
+      if (j < tokens.length && (tokens[j].value === '(' || tokens[j].value === '.' || tokens[j].type === 'string')) {
+        continue;
+      }
+      while (j < tokens.length) {
+        const t = tokens[j];
+        if (t.braceDepth === 0 && t.type === 'ident' && t.value === 'from') break;
+        if (t.braceDepth === 0 && t.value === ';') break;
+        if (t.value === '*') {
+          if (tokens[j + 1]?.value === 'as' && tokens[j + 2]?.type === 'ident') {
+            bindings.add(tokens[j + 2].value);
+            j += 3;
+            continue;
+          }
+        } else if (t.value === '{') {
+          j++;
+          while (j < tokens.length && tokens[j].value !== '}') {
+            if (tokens[j].type === 'ident') {
+              const name = tokens[j].value;
+              if (tokens[j + 1]?.value === 'as' && tokens[j + 2]?.type === 'ident') {
+                bindings.add(tokens[j + 2].value);
+                j += 3;
+                continue;
+              }
+              bindings.add(name);
+            }
+            j++;
+          }
+        } else if (t.braceDepth === 0 && t.type === 'ident') {
+          bindings.add(t.value);
+        }
+        j++;
+      }
+      i = j;
+      continue;
+    }
+
+    // Top-level `function name` / `class name` declarations (NOT named function/class expressions!)
+    if (tok.value === 'function' || tok.value === 'class') {
+      // Check preceding token (skipping `async` before `function` when on the same line)
+      let checkPrevIdx = i - 1;
+      if (
+        tok.value === 'function' &&
+        checkPrevIdx >= 0 &&
+        tokens[checkPrevIdx].type === 'ident' &&
+        tokens[checkPrevIdx].value === 'async' &&
+        tokens[checkPrevIdx].line === tok.line
+      ) {
+        checkPrevIdx--;
+      }
+      const beforeDecl = checkPrevIdx >= 0 ? tokens[checkPrevIdx] : null;
+      const isExprContext =
+        beforeDecl !== null &&
+        ((beforeDecl.type === 'punct' && BINDING_EXPR_PREV_PUNCTS.has(beforeDecl.value)) ||
+          (beforeDecl.type === 'ident' && BINDING_EXPR_PREV_KEYWORDS.has(beforeDecl.value)));
+      if (isExprContext) {
+        continue;
+      }
+      let j = i + 1;
+      if (tok.value === 'function' && tokens[j]?.value === '*') j++;
+      if (tokens[j]?.braceDepth === 0 && tokens[j]?.type === 'ident') {
+        bindings.add(tokens[j].value);
+      }
+      continue;
+    }
+
+    // Top-level `const` / `let` / `var` declarations (including comma-separated declarators & nested destructuring)
+    if (tok.value === 'const' || tok.value === 'let' || tok.value === 'var') {
+      let j = i + 1;
+      while (j < tokens.length) {
+        const nextJ = parseBindingPattern(tokens, j, bindings);
+        if (nextJ === j) break;
+        j = nextJ;
+        if (j < tokens.length && tokens[j].type === 'punct' && tokens[j].value === '=') {
+          j = skipExprTokensUntil(tokens, j + 1, new Set([',', ';']), true);
+        }
+        if (j < tokens.length && tokens[j].type === 'punct' && tokens[j].value === ',') {
+          j++;
+          continue;
+        }
+        break;
+      }
+      i = Math.max(i, j - 1);
+    }
+  }
+
+  return bindings;
+}
+
+/**
+ * Inject an ESM import statement for missing JSX factory identifiers,
+ * preserving any leading shebang (`#!...`).
+ * @param {string} code
+ * @param {string[]} names
+ * @param {string} importSource
+ * @returns {string}
+ */
+function injectFactoryImports(code, names, importSource) {
+  if (names.length === 0) return code;
+  const importLine = `import { ${names.join(', ')} } from ${JSON.stringify(importSource)};\n`;
+  if (code.startsWith('#!')) {
+    const nl = code.indexOf('\n');
+    if (nl !== -1) {
+      return code.slice(0, nl + 1) + importLine + code.slice(nl + 1);
+    }
+  }
+  return importLine + code;
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/**
+ * Transform JSX syntax into `h()` and `Fragment` calls without stripping TypeScript types.
+ * @param {string} source
+ * @param {{ filename?: string, factory?: string, fragmentFactory?: string }} [options]
+ * @returns {string}
+ */
+export function transformJsx(source, options = {}) {
+  if (typeof source !== 'string') {
+    throw new TypeError('transformJsx(source) expects a string');
+  }
+  const transformer = new TsxTransformer(source, options);
+  return transformer.transformAll().code;
+}
+
+/**
+ * Strip TypeScript types using Node's built-in `stripTypeScriptTypes` (`mode: 'strip'`),
+ * automatically falling back to `mode: 'transform'` for syntax requiring emit
+ * (such as `enum`, `namespace`, or non-decorated constructor parameter properties).
+ * @param {string} code
+ * @param {string} filename
+ * @returns {string}
+ */
+function stripTypesSafe(code, filename) {
+  try {
+    return stripTypeScriptTypes(code, {
+      mode: 'strip',
+      sourceUrl: filename,
+    });
+  } catch (err) {
+    if (err && /** @type {any} */ (err).code === 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX') {
+      return stripTypeScriptTypes(code, {
+        mode: 'transform',
+        sourceUrl: filename,
+      });
+    }
+    throw err;
+  }
+}
+
+/**
+ * Collect missing decorator runtime helpers required by `decResult` and not already bound.
+ * @param {{ usesClassHelper: boolean, usesMemberHelper: boolean, usesParamHelper: boolean }} decResult
+ * @param {Set<string>} bindings
+ * @returns {string[]}
+ */
+function collectMissingDecoratorHelpers(decResult, bindings) {
+  /** @type {string[]} */
+  const needed = [];
+  if (decResult.usesClassHelper && !bindings.has('__applyClassDecorators')) {
+    needed.push('__applyClassDecorators');
+  }
+  if (decResult.usesMemberHelper && !bindings.has('__applyMemberDecorators')) {
+    needed.push('__applyMemberDecorators');
+  }
+  if (decResult.usesParamHelper && !bindings.has('__applyParamDecorators')) {
+    needed.push('__applyParamDecorators');
+  }
+  return needed;
+}
+
+/**
+ * Compile a browser `.ts` / `.mts` module (without JSX) to runnable ES Module JavaScript:
+ * 1. Lower TypeScript decorators & constructor parameter properties via `decorator-compiler.mjs`
+ *    when `@` decorators are present (fast-path O(n) bailout otherwise).
+ * 2. Strip/transform TypeScript types via Node built-in `stripTypeScriptTypes`.
+ * 3. Auto-import lightweight `__apply*Decorators` helpers from `runtimeImport` (`'@nulweld/web'`),
+ *    never pulling `@nulweld/server` into browser bundles.
+ *
+ * @param {string} source
+ * @param {string} [filename='input.ts']
+ * @param {{
+ *   runtimeImport?: string,
+ *   importSource?: string,
+ *   autoImport?: boolean,
+ *   onWarning?: (msg: string) => void,
+ * }} [options]
+ * @returns {string}
+ */
+export function compileTs(source, filename = 'input.ts', options = {}) {
+  if (typeof source !== 'string') {
+    throw new TypeError('compileTs(source) expects a string');
+  }
+  const runtimeImport = options.runtimeImport ?? options.importSource ?? '@nulweld/web';
+  const autoImport = options.autoImport !== false;
+
+  const decResult = hasCodeDecorator(source)
+    ? loadDecoratorCompiler().transformDecoratorsDetailed(source, { filename, onWarning: options.onWarning })
+    : {
+        code: source,
+        transformed: false,
+        usesClassHelper: false,
+        usesMemberHelper: false,
+        usesParamHelper: false,
+        warnings: [],
+      };
+
+  let js = stripTypesSafe(decResult.code, filename);
+
+  if (autoImport && (decResult.usesClassHelper || decResult.usesMemberHelper || decResult.usesParamHelper)) {
+    const bindings = collectTopLevelBindings(js);
+    const decNeeded = collectMissingDecoratorHelpers(decResult, bindings);
+    js = injectFactoryImports(js, decNeeded, runtimeImport);
+  }
+
+  return js;
+}
+
+/**
+ * Compile a `.tsx` (or `.ts` / `.jsx`) module to runnable browser/Node ES Module JavaScript:
+ * 1. Recursive-descent JSX -> `h()` / `Fragment` transformation.
+ * 2. Lower TypeScript decorators & constructor parameter properties when present.
+ * 3. TypeScript type stripping via Node built-in `stripTypeScriptTypes`.
+ * 4. Automatic injection of missing `h`/`Fragment` and browser `__apply*Decorators` helpers
+ *    from `@nulweld/web` (never `@nulweld/server`).
+ *
+ * @param {string} source
+ * @param {string} [filename='input.tsx']
+ * @param {{
+ *   factory?: string,
+ *   fragmentFactory?: string,
+ *   importSource?: string,
+ *   runtimeImport?: string,
+ *   autoImport?: boolean,
+ *   onWarning?: (msg: string) => void,
+ * }} [options]
+ * @returns {string}
+ */
+export function compileTsx(source, filename = 'input.tsx', options = {}) {
+  if (typeof source !== 'string') {
+    throw new TypeError('compileTsx(source) expects a string');
+  }
+  const factory = options.factory ?? 'h';
+  const fragmentFactory = options.fragmentFactory ?? 'Fragment';
+  const importSource = options.importSource ?? '@nulweld/web';
+  const runtimeImport = options.runtimeImport ?? importSource;
+  const autoImport = options.autoImport !== false;
+
+  const transformer = new TsxTransformer(source, { filename, factory, fragmentFactory });
+  const { code: jsxTransformed, usesH, usesFragment } = transformer.transformAll();
+
+  const decResult = hasCodeDecorator(jsxTransformed)
+    ? loadDecoratorCompiler().transformDecoratorsDetailed(jsxTransformed, { filename, onWarning: options.onWarning })
+    : {
+        code: jsxTransformed,
+        transformed: false,
+        usesClassHelper: false,
+        usesMemberHelper: false,
+        usesParamHelper: false,
+        warnings: [],
+      };
+
+  let js = stripTypesSafe(decResult.code, filename);
+
+  const needsDecorators =
+    decResult.usesClassHelper || decResult.usesMemberHelper || decResult.usesParamHelper;
+
+  if (autoImport && (usesH || usesFragment || needsDecorators)) {
+    const bindings = collectTopLevelBindings(js);
+    /** @type {string[]} */
+    const jsxNeeded = [];
+    if (usesH && !bindings.has(factory)) {
+      jsxNeeded.push(factory);
+    }
+    if (usesFragment && !bindings.has(fragmentFactory)) {
+      jsxNeeded.push(fragmentFactory);
+    }
+    const decNeeded = needsDecorators
+      ? collectMissingDecoratorHelpers(decResult, bindings)
+      : [];
+
+    if (runtimeImport === importSource) {
+      const combined = [...jsxNeeded];
+      for (const name of decNeeded) {
+        if (!combined.includes(name)) combined.push(name);
+      }
+      js = injectFactoryImports(js, combined, importSource);
+    } else {
+      if (decNeeded.length > 0) {
+        js = injectFactoryImports(js, decNeeded, runtimeImport);
+      }
+      if (jsxNeeded.length > 0) {
+        js = injectFactoryImports(js, jsxNeeded, importSource);
+      }
+    }
+  }
+
+  return js;
+}

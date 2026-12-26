@@ -1,0 +1,1078 @@
+// @ts-check
+import { isSqlFragment, compileSql } from './sql-tag.js';
+import { compileWhere } from './where-compiler.js';
+import { collectScopeWhereConditions } from './scopes.js';
+import { hydrateColumnValue, hydrateEntityRow } from './entity.js';
+import { QueryError } from './errors.js';
+import { assertSafeIdentifier, assertSafeKey, quoteTableName } from './utils.js';
+
+/**
+ * Finds the start index of the LHS SQL expression immediately preceding `[NOT] IN (` in `str`.
+ * Handles quoted identifiers (`"a"."b"`, `` `a`.`b` ``), casts (`::text`), and function calls (`LOWER("a"."b")`).
+ * @param {string} str
+ * @returns {number}
+ */
+function findInLhsStart(str) {
+  let end = str.length;
+  while (end > 0 && /\s/.test(str[end - 1])) end -= 1;
+  let pos = end;
+  let depth = 0;
+
+  while (pos > 0) {
+    const ch = str[pos - 1];
+    if (ch === ')') {
+      depth += 1;
+      pos -= 1;
+      continue;
+    }
+    if (ch === '(') {
+      if (depth === 0) break;
+      depth -= 1;
+      pos -= 1;
+      // Consume function name directly before '(' if any
+      while (pos > 0 && /[A-Za-z0-9_.$]/.test(str[pos - 1])) {
+        pos -= 1;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const q = ch;
+      pos -= 1;
+      while (pos > 0) {
+        if (str[pos - 1] === q) {
+          if (pos - 2 >= 0 && str[pos - 2] === q) {
+            pos -= 2;
+          } else {
+            pos -= 1;
+            break;
+          }
+        } else {
+          pos -= 1;
+        }
+      }
+      continue;
+    }
+    if (depth > 0) {
+      pos -= 1;
+      continue;
+    }
+    if (/[A-Za-z0-9_.$:]/.test(ch)) {
+      pos -= 1;
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
+
+/**
+ * Serializes a hydrated PK value part into a collision-free string key segment.
+ * @param {unknown} v
+ * @returns {string}
+ */
+function serializePkPart(v) {
+  if (typeof v === 'bigint') return `bigint:${v.toString()}`;
+  if (v instanceof Date) return `date:${v.toISOString()}`;
+  if (Buffer.isBuffer(v) || v instanceof Uint8Array) return `bin:${Buffer.from(v).toString('hex')}`;
+  return `${typeof v}:${String(v)}`;
+}
+
+/**
+ * Extracts a normalized composite PK key from a raw joined row using hydrated PK column values.
+ * @param {any} meta
+ * @param {Record<string, unknown>} row
+ * @param {string} prefix
+ * @returns {{ present: boolean, nullPk: boolean, key: string | null }}
+ */
+function extractRowPkKey(meta, row, prefix) {
+  const pkCols = meta.getPrimaryColumns();
+  if (pkCols.length === 0) return { present: false, nullPk: false, key: null };
+  /** @type {string[]} */
+  const parts = [];
+  let anyPresent = false;
+  let anyNonNull = false;
+  for (const pkCol of pkCols) {
+    const rawKey = `${prefix}${pkCol.columnName}`;
+    if (Object.prototype.hasOwnProperty.call(row, rawKey)) {
+      anyPresent = true;
+    }
+    const rawVal = row[rawKey];
+    if (rawVal !== null && rawVal !== undefined) {
+      anyNonNull = true;
+    }
+    const hydratedVal = hydrateColumnValue(pkCol, rawVal);
+    parts.push(serializePkPart(hydratedVal));
+  }
+  if (!anyPresent) return { present: false, nullPk: false, key: null };
+  if (!anyNonNull) return { present: true, nullPk: true, key: null };
+  return {
+    present: true,
+    nullPk: false,
+    key: parts.length === 1 ? parts[0] : parts.join('\u001f'),
+  };
+}
+
+/**
+ * Extracts a normalized composite PK key from an already-hydrated entity object.
+ * @param {any} meta
+ * @param {Record<string, unknown>} entity
+ * @returns {string}
+ */
+function extractEntityPkKey(meta, entity) {
+  const pkCols = meta.getPrimaryColumns();
+  if (pkCols.length === 0) return '';
+  const parts = pkCols.map((pkCol) => serializePkPart(entity[pkCol.propertyName]));
+  return parts.length === 1 ? parts[0] : parts.join('\u001f');
+}
+
+/**
+ * Translates an alias-qualified expression like `o.totalAmount >= :min AND o.status = :status`
+ * into dialect-quoted SQL with positional/numbered placeholders while skipping string literals.
+ *
+ * @param {string} expr
+ * @param {Map<string, any>} aliasMap - alias -> EntityMetadata
+ * @param {Record<string, unknown>} paramsMap
+ * @param {any} dialect
+ * @param {unknown[]} outParams
+ * @param {{ idx: number }} state
+ * @returns {string}
+ */
+function translateExpression(expr, aliasMap, paramsMap, dialect, outParams, state) {
+  let out = '';
+  let i = 0;
+  const len = expr.length;
+
+  while (i < len) {
+    const ch = expr[i];
+
+    // Preserve single-quoted SQL string literals verbatim
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < len) {
+        if (expr[j] === "'" && expr[j + 1] === "'") {
+          j += 2;
+        } else if (expr[j] === "'") {
+          j += 1;
+          break;
+        } else {
+          j += 1;
+        }
+      }
+      out += expr.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    // Preserve double-quoted identifiers verbatim (including SQL-escaped `""`)
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < len) {
+        if (expr[j] === '"' && expr[j + 1] === '"') {
+          j += 2;
+        } else if (expr[j] === '"') {
+          j += 1;
+          break;
+        } else {
+          j += 1;
+        }
+      }
+      out += expr.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    // Preserve backtick-quoted identifiers verbatim (including MySQL-escaped `` `` ``)
+    if (ch === '`') {
+      let j = i + 1;
+      while (j < len) {
+        if (expr[j] === '`' && expr[j + 1] === '`') {
+          j += 2;
+        } else if (expr[j] === '`') {
+          j += 1;
+          break;
+        } else {
+          j += 1;
+        }
+      }
+      out += expr.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    // Named parameter `:paramName` or spread list `:...paramName` (not Postgres `::type` cast)
+    if (ch === ':' && expr[i - 1] !== ':' && expr[i + 1] !== ':') {
+      const isSpread = expr.slice(i + 1, i + 4) === '...';
+      const nameStart = isSpread ? i + 4 : i + 1;
+      if (/[A-Za-z_]/.test(expr[nameStart] ?? '')) {
+        let j = nameStart;
+        while (j < len && /[A-Za-z0-9_]/.test(expr[j])) j += 1;
+        const paramName = expr.slice(nameStart, j);
+        if (!Object.prototype.hasOwnProperty.call(paramsMap, paramName)) {
+          throw new QueryError(
+            `Missing QueryBuilder parameter ":${isSpread ? '...' : ''}${paramName}" in expression: ${expr}`
+          );
+        }
+        const val = paramsMap[paramName];
+        // Support array expansion for `IN (:...ids)` or `NOT IN (:...ids)`
+        if (Array.isArray(val)) {
+          if (val.length === 0) {
+            const closeMatch = /^\s*\)/.exec(expr.slice(j));
+            const inMatch = /\s+(NOT\s+)?IN\s*\(\s*$/i.exec(out);
+            if (closeMatch && inMatch) {
+              const isNotIn = Boolean(inMatch[1]);
+              const beforeIn = out.slice(0, inMatch.index);
+              const lhsStart = findInLhsStart(beforeIn);
+              out = beforeIn.slice(0, lhsStart) + (isNotIn ? '1 = 1' : '1 = 0');
+              i = j + closeMatch[0].length;
+              continue;
+            }
+            out += 'NULL';
+          } else {
+            const phs = val.map((item) => {
+              outParams.push(item);
+              return dialect.placeholder(state.idx++);
+            });
+            out += phs.join(', ');
+          }
+        } else {
+          outParams.push(val);
+          out += dialect.placeholder(state.idx++);
+        }
+        i = j;
+        continue;
+      }
+    }
+
+    // Alias-qualified identifier `alias.propName`
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i;
+      while (j < len && /[A-Za-z0-9_]/.test(expr[j])) j += 1;
+      const ident = expr.slice(i, j);
+      if (expr[j] === '.' && /[A-Za-z_]/.test(expr[j + 1] ?? '') && aliasMap.has(ident)) {
+        let k = j + 1;
+        while (k < len && /[A-Za-z0-9_]/.test(expr[k])) k += 1;
+        const propOrCol = expr.slice(j + 1, k);
+        const meta = aliasMap.get(ident);
+        const colDef = meta.getColumn(propOrCol);
+        const colName = colDef ? colDef.columnName : propOrCol;
+        out += `${dialect.quoteIdent(ident)}.${dialect.quoteIdent(colName)}`;
+        i = k;
+        continue;
+      }
+      out += ident;
+      i = j;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+/**
+ * Fluent SQL QueryBuilder<T> with safe parameter binding, alias resolution,
+ * relation joins (leftJoin/innerJoin/leftJoinAndSelect/innerJoinAndSelect),
+ * automatic scopes, soft-delete handling, and hydration.
+ */
+export class QueryBuilder {
+  /**
+   * @param {any} manager
+   * @param {any} entityMeta
+   * @param {string} [alias]
+   */
+  constructor(manager, entityMeta, alias) {
+    this._manager = manager;
+    this._dataSource = manager.dataSource;
+    this._dialect = manager.dataSource.dialect;
+    this._entityMeta = entityMeta;
+    this._entityMeta.ensureRelationsFinalized();
+    this._alias = assertSafeIdentifier(alias || entityMeta.table);
+
+    /** @type {Map<string, any>} */
+    this._aliasMap = new Map([[this._alias, this._entityMeta]]);
+
+    /** @type {Array<{ type: 'LEFT' | 'INNER', parentAlias: string, relationName: string, alias: string, resolved: any, select: boolean, extraCondition?: string | null, extraParams?: Record<string, unknown> }>} */
+    this._joins = [];
+
+    /** @type {string[] | null} */
+    this._explicitSelects = null;
+    /** @type {string[]} */
+    this._addedSelects = [];
+    /** @type {Array<{ connector: 'AND' | 'OR', condition: any, params?: Record<string, unknown> }>} */
+    this._wheres = [];
+    /** @type {Array<{ field: string, direction: 'ASC' | 'DESC' }>} */
+    this._orderBys = [];
+    /** @type {string[]} */
+    this._groupBys = [];
+    /** @type {Array<{ condition: any, params?: Record<string, unknown> }>} */
+    this._havings = [];
+    /** @type {Record<string, unknown>} */
+    this._parameters = Object.create(null);
+
+    /** @type {number | null} */
+    this._skip = null;
+    /** @type {number | null} */
+    this._take = null;
+    this._withDeleted = false;
+    /** @type {boolean | string[]} */
+    this._unscoped = false;
+  }
+
+  /**
+   * Replaces selected columns. Accepts array of strings or variadic strings (`'o.id'`, `'o.status'`).
+   * @param {string | string[]} fields
+   */
+  select(fields) {
+    const list = Array.isArray(fields) ? fields : [fields];
+    this._explicitSelects = list.slice();
+    return this;
+  }
+
+  /**
+   * Appends extra columns to selection (e.g. selecting a `select(false)` column like `'u.passwordHash'`).
+   * @param {string | string[]} fields
+   */
+  addSelect(fields) {
+    const list = Array.isArray(fields) ? fields : [fields];
+    for (const f of list) this._addedSelects.push(f);
+    return this;
+  }
+
+  /**
+   * Internal join helper.
+   * @param {'LEFT' | 'INNER'} type
+   * @param {string} relationPath - e.g. `'o.customer'` or `'customer'`
+   * @param {string} alias
+   * @param {boolean} andSelect
+   * @param {string | null} [condition]
+   * @param {Record<string, unknown>} [params]
+   */
+  _addJoin(type, relationPath, alias, andSelect, condition = null, params = undefined) {
+    const safeAlias = assertSafeIdentifier(alias);
+    const parts = String(relationPath).split('.');
+    const parentAlias = parts.length === 2 ? parts[0] : this._alias;
+    const relationName = parts.length === 2 ? parts[1] : parts[0];
+
+    const parentMeta = this._aliasMap.get(parentAlias);
+    if (!parentMeta) {
+      throw new QueryError(`Unknown join parent alias "${parentAlias}" in "${relationPath}".`);
+    }
+    const resolved = parentMeta.resolveRelation(relationName);
+    if (!resolved) {
+      throw new QueryError(`Unknown relation "${relationName}" on entity "${parentMeta.name}".`);
+    }
+
+    this._aliasMap.set(safeAlias, resolved.targetMeta);
+    this._joins.push({
+      type,
+      parentAlias,
+      relationName,
+      alias: safeAlias,
+      resolved,
+      select: andSelect,
+      extraCondition: condition,
+      extraParams: params,
+    });
+
+    if (params) {
+      this.setParameters(params);
+    }
+    return this;
+  }
+
+  leftJoin(relationPath, alias, condition, params) {
+    return this._addJoin('LEFT', relationPath, alias, false, condition, params);
+  }
+
+  innerJoin(relationPath, alias, condition, params) {
+    return this._addJoin('INNER', relationPath, alias, false, condition, params);
+  }
+
+  leftJoinAndSelect(relationPath, alias, condition, params) {
+    return this._addJoin('LEFT', relationPath, alias, true, condition, params);
+  }
+
+  innerJoinAndSelect(relationPath, alias, condition, params) {
+    return this._addJoin('INNER', relationPath, alias, true, condition, params);
+  }
+
+  /**
+   * Replaces WHERE clauses with a new condition.
+   * Accepts a string with `:named` params, a structured WhereCondition object, or a `SqlFragment`.
+   * @param {any} condition
+   * @param {Record<string, unknown>} [params]
+   */
+  where(condition, params) {
+    this._wheres = [{ connector: 'AND', condition, params }];
+    if (params) this.setParameters(params);
+    return this;
+  }
+
+  /**
+   * Appends an AND WHERE condition.
+   * @param {any} condition
+   * @param {Record<string, unknown>} [params]
+   */
+  andWhere(condition, params) {
+    this._wheres.push({ connector: 'AND', condition, params });
+    if (params) this.setParameters(params);
+    return this;
+  }
+
+  /**
+   * Appends an OR WHERE condition.
+   * @param {any} condition
+   * @param {Record<string, unknown>} [params]
+   */
+  orWhere(condition, params) {
+    this._wheres.push({ connector: 'OR', condition, params });
+    if (params) this.setParameters(params);
+    return this;
+  }
+
+  /**
+   * Sets ORDER BY clause (replaces previous orderings).
+   * @param {string} field
+   * @param {'ASC' | 'DESC' | 'asc' | 'desc'} [direction='ASC']
+   */
+  orderBy(field, direction = 'ASC') {
+    const dir = String(direction).toUpperCase() === 'DESC' ? 'DESC' : 'ASC';
+    this._orderBys = [{ field, direction: dir }];
+    return this;
+  }
+
+  /**
+   * Appends an ORDER BY clause.
+   * @param {string} field
+   * @param {'ASC' | 'DESC' | 'asc' | 'desc'} [direction='ASC']
+   */
+  addOrderBy(field, direction = 'ASC') {
+    const dir = String(direction).toUpperCase() === 'DESC' ? 'DESC' : 'ASC';
+    this._orderBys.push({ field, direction: dir });
+    return this;
+  }
+
+  /**
+   * @param {string} field
+   */
+  groupBy(field) {
+    this._groupBys = [field];
+    return this;
+  }
+
+  /**
+   * @param {string} field
+   */
+  addGroupBy(field) {
+    this._groupBys.push(field);
+    return this;
+  }
+
+  /**
+   * @param {any} condition
+   * @param {Record<string, unknown>} [params]
+   */
+  having(condition, params) {
+    this._havings.push({ condition, params });
+    if (params) this.setParameters(params);
+    return this;
+  }
+
+  /**
+   * @param {number} n
+   */
+  skip(n) {
+    const num = Number(n);
+    if (!Number.isFinite(num)) {
+      throw new RangeError(`skip() requires a finite number (got ${n})`);
+    }
+    this._skip = Math.max(0, Math.trunc(num));
+    return this;
+  }
+
+  /**
+   * @param {number} n
+   */
+  offset(n) {
+    return this.skip(n);
+  }
+
+  /**
+   * @param {number} n
+   */
+  take(n) {
+    const num = Number(n);
+    if (!Number.isFinite(num)) {
+      throw new RangeError(`take() requires a finite number (got ${n})`);
+    }
+    this._take = Math.max(0, Math.trunc(num));
+    return this;
+  }
+
+  /**
+   * @param {number} n
+   */
+  limit(n) {
+    return this.take(n);
+  }
+
+  /**
+   * Disables the built-in soft-delete filter for this query.
+   */
+  withDeleted() {
+    this._withDeleted = true;
+    return this;
+  }
+
+  /**
+   * Disables specific automatic scopes (e.g. `unscoped(['tenant'])`) or all scopes (`unscoped()`).
+   * @param {boolean | string[]} [scopes=true]
+   */
+  unscoped(scopes = true) {
+    this._unscoped = scopes;
+    return this;
+  }
+
+  /**
+   * @param {string} key
+   * @param {unknown} value
+   */
+  setParameter(key, value) {
+    assertSafeKey(key);
+    this._parameters[key] = value;
+    return this;
+  }
+
+  /**
+   * @param {Record<string, unknown>} params
+   */
+  setParameters(params) {
+    if (!params || typeof params !== 'object') return this;
+    for (const key of Object.keys(params)) {
+      assertSafeKey(key);
+      this._parameters[key] = params[key];
+    }
+    return this;
+  }
+
+  /**
+   * Resolves a field reference like `'o.createdAt'`, `'createdAt'`, a safe select alias, or a parameterized `SqlFragment`.
+   * Rejects unsafe characters to prevent SQL injection via ORDER BY / GROUP BY.
+   * @param {string | import('./sql-tag.js').SqlFragment} field
+   * @param {unknown[]} [outParams]
+   * @param {{ idx: number }} [state]
+   */
+  _resolveFieldRef(field, outParams, state) {
+    if (isSqlFragment(field)) {
+      const startIndex = state ? state.idx : 1;
+      const compiled = compileSql(field, this._dialect, startIndex);
+      if (outParams) {
+        for (const p of compiled.params) outParams.push(p);
+      }
+      if (state) {
+        state.idx = compiled.nextIndex;
+      }
+      return compiled.text;
+    }
+    const trimmed = String(field).trim();
+    const parts = trimmed.split('.');
+    if (parts.length === 2 && this._aliasMap.has(parts[0])) {
+      const meta = this._aliasMap.get(parts[0]);
+      const colDef = meta.getColumn(parts[1]);
+      const colName = colDef ? colDef.columnName : assertSafeIdentifier(parts[1]);
+      return `${this._dialect.quoteIdent(parts[0])}.${this._dialect.quoteIdent(colName)}`;
+    }
+    const colDef = this._entityMeta.getColumn(trimmed);
+    if (colDef) {
+      return `${this._dialect.quoteIdent(this._alias)}.${this._dialect.quoteIdent(colDef.columnName)}`;
+    }
+    return this._dialect.quoteIdent(assertSafeIdentifier(trimmed));
+  }
+
+  /**
+   * Builds SELECT columns list and alias prefix map for entity hydration.
+   * @param {boolean} rawMode
+   */
+  _buildSelectList(rawMode) {
+    const d = this._dialect;
+    /** @type {string[]} */
+    const selectParts = [];
+    /** @type {Set<string>} */
+    const includedRootCols = new Set();
+
+    if (this._explicitSelects) {
+      for (const expr of this._explicitSelects) {
+        const trimmed = String(expr).trim();
+        if (/\s+AS\s+|\(/i.test(trimmed)) {
+          selectParts.push(trimmed);
+        } else {
+          const parts = trimmed.split('.');
+          if (parts.length === 2 && this._aliasMap.has(parts[0])) {
+            const meta = this._aliasMap.get(parts[0]);
+            const colDef = meta.getColumn(parts[1]);
+            const colName = colDef ? colDef.columnName : parts[1];
+            const outAlias = rawMode ? colName : `${parts[0]}__${colName}`;
+            selectParts.push(`${d.quoteIdent(parts[0])}.${d.quoteIdent(colName)} AS ${d.quoteIdent(outAlias)}`);
+            if (parts[0] === this._alias && colDef) includedRootCols.add(colDef.propertyName);
+          } else {
+            const colDef = this._entityMeta.getColumn(trimmed);
+            if (colDef) {
+              const outAlias = rawMode ? colDef.columnName : `${this._alias}__${colDef.columnName}`;
+              selectParts.push(
+                `${d.quoteIdent(this._alias)}.${d.quoteIdent(colDef.columnName)} AS ${d.quoteIdent(outAlias)}`
+              );
+              includedRootCols.add(colDef.propertyName);
+            } else {
+              selectParts.push(trimmed);
+            }
+          }
+        }
+      }
+    } else {
+      // Default selectable columns of root entity
+      for (const colDef of this._entityMeta.getColumns()) {
+        if (colDef.select === false) continue;
+        const outAlias = rawMode ? colDef.columnName : `${this._alias}__${colDef.columnName}`;
+        selectParts.push(
+          `${d.quoteIdent(this._alias)}.${d.quoteIdent(colDef.columnName)} AS ${d.quoteIdent(outAlias)}`
+        );
+        includedRootCols.add(colDef.propertyName);
+      }
+    }
+
+    // Add any explicit `addSelect(...)` columns (e.g. `select(false)` passwordHash!)
+    for (const expr of this._addedSelects) {
+      const trimmed = String(expr).trim();
+      if (/\s+AS\s+|\(/i.test(trimmed)) {
+        selectParts.push(trimmed);
+        continue;
+      }
+      const parts = trimmed.split('.');
+      if (parts.length === 2 && this._aliasMap.has(parts[0])) {
+        const meta = this._aliasMap.get(parts[0]);
+        const colDef = meta.getColumn(parts[1]);
+        const colName = colDef ? colDef.columnName : parts[1];
+        if (parts[0] === this._alias && colDef && includedRootCols.has(colDef.propertyName)) continue;
+        const outAlias = rawMode ? colName : `${parts[0]}__${colName}`;
+        selectParts.push(`${d.quoteIdent(parts[0])}.${d.quoteIdent(colName)} AS ${d.quoteIdent(outAlias)}`);
+      } else {
+        const colDef = this._entityMeta.getColumn(trimmed);
+        if (colDef) {
+          if (includedRootCols.has(colDef.propertyName)) continue;
+          const outAlias = rawMode ? colDef.columnName : `${this._alias}__${colDef.columnName}`;
+          selectParts.push(
+            `${d.quoteIdent(this._alias)}.${d.quoteIdent(colDef.columnName)} AS ${d.quoteIdent(outAlias)}`
+          );
+        } else {
+          selectParts.push(trimmed);
+        }
+      }
+    }
+
+    // Add columns for every `*JoinAndSelect` join
+    for (const join of this._joins) {
+      if (!join.select) continue;
+      const targetMeta = join.resolved.targetMeta;
+      for (const colDef of targetMeta.getColumns()) {
+        if (colDef.select === false) continue;
+        const outAlias = rawMode ? `${join.alias}_${colDef.columnName}` : `${join.alias}__${colDef.columnName}`;
+        selectParts.push(
+          `${d.quoteIdent(join.alias)}.${d.quoteIdent(colDef.columnName)} AS ${d.quoteIdent(outAlias)}`
+        );
+      }
+    }
+
+    return selectParts;
+  }
+
+  /**
+   * Builds JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT/OFFSET SQL fragments.
+   * @param {{ countOnly?: boolean, rawMode?: boolean }} [opts]
+   */
+  _buildSql(opts = {}) {
+    const d = this._dialect;
+    /** @type {unknown[]} */
+    const params = [];
+    const state = { idx: 1 };
+    const scopeOpts = { withDeleted: this._withDeleted, unscoped: this._unscoped };
+
+    // FROM
+    const fromClause = `FROM ${quoteTableName(d, this._entityMeta.table, this._entityMeta.schema)} AS ${d.quoteIdent(this._alias)}`;
+
+    // JOINs
+    /** @type {string[]} */
+    const joinClauses = [];
+    let jtCounter = 0;
+
+    for (const join of this._joins) {
+      const r = join.resolved;
+      const targetTable = quoteTableName(d, r.targetMeta.table, r.targetMeta.schema);
+      const targetAlias = d.quoteIdent(join.alias);
+      const parentAlias = d.quoteIdent(join.parentAlias);
+
+      // Collect soft-delete/tenant scopes for joined table to include in ON clause (safe for LEFT JOIN)
+      const joinedScopeConds = collectScopeWhereConditions(
+        this._dataSource.scopes,
+        r.targetMeta,
+        scopeOpts
+      );
+      /** @type {string[]} */
+      const extraOnParts = [];
+      for (const sc of joinedScopeConds) {
+        const compiled = compileWhere(sc, r.targetMeta, d, {
+          alias: join.alias,
+          startIndex: state.idx,
+        });
+        if (compiled.sql) {
+          extraOnParts.push(compiled.sql);
+          for (const p of compiled.params) params.push(p);
+          state.idx = compiled.nextIndex;
+        }
+      }
+      if (join.extraCondition) {
+        const merged = { ...this._parameters, ...(join.extraParams || {}) };
+        extraOnParts.push(
+          translateExpression(join.extraCondition, this._aliasMap, merged, d, params, state)
+        );
+      }
+
+      if (r.kind === 'manyToOne' || (r.kind === 'oneToOne' && r.isOwning)) {
+        const onParts = [
+          `${parentAlias}.${d.quoteIdent(r.fkCol.columnName)} = ${targetAlias}.${d.quoteIdent(r.targetPk.columnName)}`,
+          ...extraOnParts,
+        ];
+        joinClauses.push(`${join.type} JOIN ${targetTable} AS ${targetAlias} ON ${onParts.join(' AND ')}`);
+      } else if (r.kind === 'oneToMany' || (r.kind === 'oneToOne' && !r.isOwning)) {
+        const onParts = [
+          `${targetAlias}.${d.quoteIdent(r.inverseFkCol.columnName)} = ${parentAlias}.${d.quoteIdent(r.sourcePk.columnName)}`,
+          ...extraOnParts,
+        ];
+        joinClauses.push(`${join.type} JOIN ${targetTable} AS ${targetAlias} ON ${onParts.join(' AND ')}`);
+      } else if (r.kind === 'manyToMany') {
+        jtCounter += 1;
+        const jtAlias = d.quoteIdent(`__jt_${jtCounter}`);
+        const jtTable = quoteTableName(d, r.joinTableName, r.joinTableSchema);
+        joinClauses.push(
+          `${join.type} JOIN ${jtTable} AS ${jtAlias} ON ${jtAlias}.${d.quoteIdent(r.joinColumn)} = ${parentAlias}.${d.quoteIdent(r.sourcePk.columnName)}`
+        );
+        const onParts = [
+          `${targetAlias}.${d.quoteIdent(r.targetPk.columnName)} = ${jtAlias}.${d.quoteIdent(r.inverseJoinColumn)}`,
+          ...extraOnParts,
+        ];
+        joinClauses.push(`${join.type} JOIN ${targetTable} AS ${targetAlias} ON ${onParts.join(' AND ')}`);
+      }
+    }
+
+    // Automatic scopes on root entity
+    const scopeConds = collectScopeWhereConditions(this._dataSource.scopes, this._entityMeta, scopeOpts);
+    /** @type {string[]} */
+    const scopeSqlParts = [];
+    for (const sc of scopeConds) {
+      const compiled = compileWhere(sc, this._entityMeta, d, {
+        alias: this._alias,
+        startIndex: state.idx,
+      });
+      if (compiled.sql) {
+        scopeSqlParts.push(`(${compiled.sql})`);
+        for (const p of compiled.params) params.push(p);
+        state.idx = compiled.nextIndex;
+      }
+    }
+
+    // User WHERE clauses
+    let userWhereSql = '';
+    for (const item of this._wheres) {
+      let part = '';
+      if (typeof item.condition === 'string') {
+        const merged = { ...this._parameters, ...(item.params || {}) };
+        part = translateExpression(item.condition, this._aliasMap, merged, d, params, state);
+      } else if (isSqlFragment(item.condition)) {
+        const compiled = compileSql(item.condition, d, state.idx);
+        part = compiled.text;
+        for (const p of compiled.params) params.push(p);
+        state.idx = compiled.nextIndex;
+      } else if (item.condition && typeof item.condition === 'object') {
+        const compiled = compileWhere(item.condition, this._entityMeta, d, {
+          alias: this._alias,
+          startIndex: state.idx,
+        });
+        part = compiled.sql;
+        for (const p of compiled.params) params.push(p);
+        state.idx = compiled.nextIndex;
+      }
+      if (!part) continue;
+      if (!userWhereSql) {
+        userWhereSql = `(${part})`;
+      } else {
+        userWhereSql = `(${userWhereSql} ${item.connector} (${part}))`;
+      }
+    }
+
+    const allWhereParts = [...scopeSqlParts];
+    if (userWhereSql) allWhereParts.push(userWhereSql);
+    const whereClause = allWhereParts.length > 0 ? `WHERE ${allWhereParts.join(' AND ')}` : '';
+
+    if (opts.countOnly) {
+      const pkCols = this._entityMeta.getPrimaryColumns();
+      if (this._joins.length > 0 && pkCols.length > 1) {
+        const pkList = pkCols
+          .map((pk) => `${d.quoteIdent(this._alias)}.${d.quoteIdent(pk.columnName)}`)
+          .join(', ');
+        const innerSql = [`SELECT DISTINCT ${pkList}`, fromClause, ...joinClauses, whereClause]
+          .filter(Boolean)
+          .join(' ');
+        const sql = `SELECT COUNT(*) AS ${d.quoteIdent('cnt')} FROM (${innerSql}) AS ${d.quoteIdent('__cnt_sub')}`;
+        return { sql, params };
+      }
+      const countExpr =
+        this._joins.length > 0 && pkCols.length === 1
+          ? `COUNT(DISTINCT ${d.quoteIdent(this._alias)}.${d.quoteIdent(pkCols[0].columnName)})`
+          : 'COUNT(*)';
+      const sql = [`SELECT ${countExpr} AS ${d.quoteIdent('cnt')}`, fromClause, ...joinClauses, whereClause]
+        .filter(Boolean)
+        .join(' ');
+      return { sql, params };
+    }
+
+    const selectCols = this._buildSelectList(Boolean(opts.rawMode));
+    const selectClause = `SELECT ${selectCols.join(', ')}`;
+
+    const groupClause =
+      this._groupBys.length > 0
+        ? `GROUP BY ${this._groupBys.map((f) => this._resolveFieldRef(f, params, state)).join(', ')}`
+        : '';
+
+    let havingClause = '';
+    if (this._havings.length > 0) {
+      const hParts = this._havings.map((h) => {
+        if (typeof h.condition === 'string') {
+          const merged = { ...this._parameters, ...(h.params || {}) };
+          return translateExpression(h.condition, this._aliasMap, merged, d, params, state);
+        }
+        const compiled = compileSql(h.condition, d, state.idx);
+        for (const p of compiled.params) params.push(p);
+        state.idx = compiled.nextIndex;
+        return compiled.text;
+      });
+      havingClause = `HAVING ${hParts.join(' AND ')}`;
+    }
+
+    const orderClause =
+      this._orderBys.length > 0
+        ? `ORDER BY ${this._orderBys.map((o) => `${this._resolveFieldRef(o.field, params, state)} ${o.direction}`).join(', ')}`
+        : '';
+
+    const hasToManyJoin = this._joins.some(
+      (j) => j.select && (j.resolved.kind === 'oneToMany' || j.resolved.kind === 'manyToMany')
+    );
+
+    // If there are no to-many selected joins, apply SQL LIMIT/OFFSET directly;
+    // with to-many selected joins, we still honor pagination accurately on deduplicated root entities!
+    const limitClause = !hasToManyJoin ? d.limitOffset(this._take, this._skip) : '';
+
+    const sql = [
+      selectClause,
+      fromClause,
+      ...joinClauses,
+      whereClause,
+      groupClause,
+      havingClause,
+      orderClause,
+      limitClause,
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    return { sql, params, hasToManyJoin };
+  }
+
+  /**
+   * Returns the generated SQL and bound parameters (useful for debugging & tests).
+   */
+  getSqlAndParameters() {
+    const { sql, params } = this._buildSql({ rawMode: false });
+    return { sql, params };
+  }
+
+  /**
+   * Executes the query and returns raw database rows without entity hydration.
+   */
+  async getRawMany() {
+    const { sql, params } = this._buildSql({ rawMode: true });
+    const res = await this._manager._execQuery(sql, params, {
+      entity: this._entityMeta.name,
+      operation: 'queryBuilder.getRawMany',
+    });
+    return res.rows;
+  }
+
+  /**
+   * Executes the query and returns the first raw row or null.
+   */
+  async getRawOne() {
+    const rows = await this.getRawMany();
+    return rows[0] ?? null;
+  }
+
+  /**
+   * Hydrates raw joined rows into deduplicated root entities with nested joined relations.
+   * @param {Record<string, unknown>[]} rawRows
+   * @param {boolean} hasToManyJoin
+   */
+  async _hydrateJoinedRows(rawRows, hasToManyJoin) {
+    const rootPrefix = `${this._alias}__`;
+    /** @type {Map<unknown, any>} */
+    const rootMap = new Map();
+    /** @type {Map<string, Map<string, any>>} */
+    const childSeen = new Map();
+
+    const selectedJoins = this._joins.filter((j) => j.select);
+
+    for (let rowIndex = 0; rowIndex < rawRows.length; rowIndex += 1) {
+      const row = rawRows[rowIndex];
+      const rootPkInfo = extractRowPkKey(this._entityMeta, row, rootPrefix);
+      // If PK columns were not selected (e.g. `.select(['u.email'])`), keep every row distinct instead of collapsing!
+      const rootKey = rootPkInfo.present && !rootPkInfo.nullPk ? rootPkInfo.key : Symbol(rowIndex);
+      let root = rootMap.get(rootKey);
+      if (!root) {
+        root = hydrateEntityRow(this._entityMeta, row, rootPrefix);
+        // Initialize joined relation slots
+        for (const join of selectedJoins) {
+          const isMany = join.resolved.kind === 'oneToMany' || join.resolved.kind === 'manyToMany';
+          if (join.parentAlias === this._alias) {
+            root[join.relationName] = isMany ? [] : null;
+          }
+        }
+        rootMap.set(rootKey, root);
+      }
+
+      // Hydrate joined entities for this row
+      /** @type {Map<string, any>} */
+      const aliasObjects = new Map([[this._alias, root]]);
+      /** @type {Map<string, string>} */
+      const aliasKeys = new Map([[this._alias, typeof rootKey === 'string' ? rootKey : `row:${rowIndex}`]]);
+
+      for (const join of selectedJoins) {
+        const parentObj = aliasObjects.get(join.parentAlias);
+        if (!parentObj) continue;
+        const targetMeta = join.resolved.targetMeta;
+        const joinPrefix = `${join.alias}__`;
+        const childPkInfo = extractRowPkKey(targetMeta, row, joinPrefix);
+        if (!childPkInfo.present || childPkInfo.nullPk || childPkInfo.key === null) continue;
+        const childKey = childPkInfo.key;
+
+        const isMany = join.resolved.kind === 'oneToMany' || join.resolved.kind === 'manyToMany';
+        if (isMany) {
+          if (!Array.isArray(parentObj[join.relationName])) {
+            parentObj[join.relationName] = [];
+          }
+          const parentMeta = this._aliasMap.get(join.parentAlias);
+          const parentKey = aliasKeys.get(join.parentAlias) ?? extractEntityPkKey(parentMeta, parentObj);
+          const seenKey = `${join.alias}:${parentKey}`;
+          let seenMap = childSeen.get(seenKey);
+          if (!seenMap) {
+            seenMap = new Map();
+            childSeen.set(seenKey, seenMap);
+          }
+          let childObj = seenMap.get(childKey);
+          if (!childObj) {
+            childObj = hydrateEntityRow(targetMeta, row, joinPrefix);
+            // Initialize nested relation slots for downstream joins rooted at this alias
+            for (const subJoin of selectedJoins) {
+              if (subJoin.parentAlias === join.alias) {
+                const subIsMany = subJoin.resolved.kind === 'oneToMany' || subJoin.resolved.kind === 'manyToMany';
+                childObj[subJoin.relationName] = subIsMany ? [] : null;
+              }
+            }
+            seenMap.set(childKey, childObj);
+            parentObj[join.relationName].push(childObj);
+          }
+          aliasObjects.set(join.alias, childObj);
+          aliasKeys.set(join.alias, childKey);
+        } else {
+          if (!parentObj[join.relationName]) {
+            const childObj = hydrateEntityRow(targetMeta, row, joinPrefix);
+            for (const subJoin of selectedJoins) {
+              if (subJoin.parentAlias === join.alias) {
+                const subIsMany = subJoin.resolved.kind === 'oneToMany' || subJoin.resolved.kind === 'manyToMany';
+                childObj[subJoin.relationName] = subIsMany ? [] : null;
+              }
+            }
+            parentObj[join.relationName] = childObj;
+          }
+          aliasObjects.set(join.alias, parentObj[join.relationName]);
+          aliasKeys.set(join.alias, childKey);
+        }
+      }
+    }
+
+    let entities = Array.from(rootMap.values());
+    if (hasToManyJoin && (this._skip !== null || this._take !== null)) {
+      const start = this._skip ?? 0;
+      const end = this._take !== null ? start + this._take : undefined;
+      entities = entities.slice(start, end);
+    }
+
+    // Trigger afterLoad subscribers on root entities
+    for (const ent of entities) {
+      await this._dataSource._emitSubscriber('afterLoad', this._entityMeta, ent, this._manager);
+    }
+    return entities;
+  }
+
+  /**
+   * Executes the query and returns hydrated entities.
+   */
+  async getMany() {
+    const { sql, params, hasToManyJoin } = this._buildSql({ rawMode: false });
+    const res = await this._manager._execQuery(sql, params, {
+      entity: this._entityMeta.name,
+      operation: 'queryBuilder.getMany',
+    });
+    return this._hydrateJoinedRows(res.rows, Boolean(hasToManyJoin));
+  }
+
+  /**
+   * Executes the query and returns the first hydrated entity or `null`.
+   */
+  async getOne() {
+    const prevTake = this._take;
+    const hasToManyJoin = this._joins.some(
+      (j) => j.select && (j.resolved.kind === 'oneToMany' || j.resolved.kind === 'manyToMany')
+    );
+    if (!hasToManyJoin && this._take === null) {
+      this._take = 1;
+    }
+    try {
+      const items = await this.getMany();
+      return items[0] ?? null;
+    } finally {
+      this._take = prevTake;
+    }
+  }
+
+  /**
+   * Executes a COUNT query matching the builder's joins and filters.
+   * @returns {Promise<number>}
+   */
+  async getCount() {
+    const { sql, params } = this._buildSql({ countOnly: true });
+    const res = await this._manager._execQuery(sql, params, {
+      entity: this._entityMeta.name,
+      operation: 'queryBuilder.getCount',
+    });
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  /**
+   * Executes both `getMany()` and `getCount()` returning `[entities, totalCount]`.
+   * @returns {Promise<[any[], number]>}
+   */
+  async getManyAndCount() {
+    const items = await this.getMany();
+    const total = await this.getCount();
+    return [items, total];
+  }
+}

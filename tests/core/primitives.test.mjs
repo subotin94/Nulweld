@@ -1,0 +1,792 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  h,
+  html,
+  Fragment,
+  signal,
+  computed,
+  useState,
+  useEffect,
+  useCallback,
+  useId,
+  onMount,
+  onCleanup,
+  createContext,
+  useContext,
+  Show,
+  For,
+  Portal,
+  ErrorBoundary,
+  render,
+  renderToString,
+  hydrate,
+} from '../../packages/core/index.js';
+import * as vdomFacade from '../../packages/core/vdom.js';
+import { MockDocument, parseSsrHtmlInto } from './_mock-dom.mjs';
+
+describe('@nulweld/web — new hooks (useCallback, useId, onMount, onCleanup)', () => {
+  it('useCallback memoizes function identity until deps change and returns fn directly in SSR', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const captured = [];
+
+    function Demo({ a, b }) {
+      const cb = useCallback(() => a * 10, [a]);
+      captured.push(cb);
+      return html`<span>${cb()}-${b}</span>`;
+    }
+
+    // Outside component throws
+    assert.throws(() => useCallback(() => {}), /must be called inside a functional component/);
+
+    // SSR works cleanly
+    assert.equal(renderToString(h(Demo, { a: 2, b: 'x' })), '<span>20-x</span>');
+
+    captured.length = 0;
+    render(h(Demo, { a: 2, b: 'x' }), container);
+    render(h(Demo, { a: 2, b: 'y' }), container);
+    assert.strictEqual(captured[0], captured[1], 'useCallback must preserve identity when deps unchanged');
+    assert.equal(captured[1](), 20);
+
+    render(h(Demo, { a: 3, b: 'y' }), container);
+    assert.notStrictEqual(captured[1], captured[2], 'useCallback must return new fn when deps change');
+    assert.equal(captured[2](), 30);
+
+    render(null, container);
+  });
+
+  it('useId produces hydration-deterministic :r<n>: IDs matching SSR in-place and avoids collisions on dynamic client mounts', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const showModal = signal(false);
+
+    function Field({ label }) {
+      const id = useId();
+      return html`<div class="field"><label htmlFor=${id}>${label}</label><input id=${id} /></div>`;
+    }
+
+    function DynamicModal() {
+      const modalId = useId();
+      return html`<dialog id=${modalId} open>Modal</dialog>`;
+    }
+
+    function FormPage() {
+      return html`
+        <form>
+          <${Field} label="Email" />
+          <${Field} label="Name" />
+          ${showModal.value ? html`<${DynamicModal} />` : null}
+        </form>
+      `;
+    }
+
+    // Outside component throws
+    assert.throws(() => useId(), /must be called inside a functional component/);
+
+    // 1. Two independent SSR passes produce identical deterministic :r0: / :r1: IDs
+    const ssr1 = renderToString(h(FormPage));
+    const ssr2 = renderToString(h(FormPage));
+    assert.equal(ssr1, ssr2);
+    assert.ok(ssr1.includes('for=":r0:"') && ssr1.includes('id=":r0:"'));
+    assert.ok(ssr1.includes('for=":r1:"') && ssr1.includes('id=":r1:"'));
+
+    // 2. Hydration matches exact SSR IDs and reuses existing DOM nodes without mismatch
+    parseSsrHtmlInto(container, ssr1);
+    const existingForm = container.firstChild;
+    const existingInputs = existingForm.querySelectorAll('input');
+
+    hydrate(h(FormPage), container);
+    assert.strictEqual(container.firstChild, existingForm, 'hydrate must reuse SSR form node with matching useId()');
+    assert.strictEqual(container.querySelectorAll('input')[0], existingInputs[0]);
+    assert.equal(existingInputs[0].getAttribute('id'), ':r0:');
+    assert.equal(existingInputs[1].getAttribute('id'), ':r1:');
+
+    // 3. Post-hydration dynamic mount allocates a non-colliding :r<n>: ID!
+    showModal.value = true;
+    const dialog = container.querySelector('dialog');
+    assert.ok(dialog);
+    const modalId = dialog.getAttribute('id');
+    assert.match(modalId, /^:r\d+:$/);
+    assert.notEqual(modalId, ':r0:');
+    assert.notEqual(modalId, ':r1:');
+
+    // Existing hydrated fields keep their exact original IDs across re-renders
+    assert.equal(existingInputs[0].getAttribute('id'), ':r0:');
+    assert.equal(existingInputs[1].getAttribute('id'), ':r1:');
+
+    render(null, container);
+  });
+
+  it('onMount runs once post-commit with optional cleanup, and onCleanup always invokes latest closure once on unmount (both SSR no-ops)', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const log = [];
+    const tick = signal(0);
+
+    function LifecycleDemo({ label }) {
+      const t = tick.value;
+      onMount(() => {
+        log.push(`mount:${label}:${t}`);
+        return () => log.push(`mount-cleanup:${label}`);
+      });
+      onCleanup(() => {
+        log.push(`cleanup-latest:${label}:${t}`);
+      });
+      onCleanup(() => {
+        log.push('cleanup-second');
+      });
+      return html`<div>${label}:${t}</div>`;
+    }
+
+    assert.throws(() => onMount(() => {}), /must be called inside a functional component/);
+    assert.throws(() => onCleanup(() => {}), /must be called inside a functional component/);
+
+    // SSR: neither onMount nor onCleanup executes
+    assert.equal(renderToString(h(LifecycleDemo, { label: 'SSR' })), '<div>SSR:0</div>');
+    assert.deepEqual(log, []);
+
+    // Client mount: only onMount runs
+    render(h(LifecycleDemo, { label: 'A' }), container);
+    assert.deepEqual(log, ['mount:A:0']);
+
+    // Re-renders via signal and props: neither onMount nor onCleanup re-runs
+    tick.value = 5;
+    render(h(LifecycleDemo, { label: 'B' }), container);
+    assert.deepEqual(log, ['mount:A:0']);
+
+    // Unmount: runs onMount cleanup + both onCleanup callbacks with latest closure ('B', 5)
+    render(null, container);
+    assert.deepEqual(log, ['mount:A:0', 'mount-cleanup:A', 'cleanup-latest:B:5', 'cleanup-second']);
+
+    // Works after hydrate too
+    log.length = 0;
+    const hydContainer = doc.createElement('div');
+    parseSsrHtmlInto(hydContainer, '<div>H:5</div>');
+    hydrate(h(LifecycleDemo, { label: 'H' }), hydContainer);
+    assert.deepEqual(log, ['mount:H:5']);
+    render(null, hydContainer);
+    assert.deepEqual(log, ['mount:H:5', 'mount-cleanup:H', 'cleanup-latest:H:5', 'cleanup-second']);
+  });
+});
+
+describe('@nulweld/web — declarative primitives (Show, For, Portal, ErrorBoundary)', () => {
+  it('Show supports reactive signals, fallback, render-prop narrowing, and fine-grained updates in DOM and SSR', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const user = signal(null);
+    let parentRenders = 0;
+
+    function Page() {
+      parentRenders++;
+      return h(
+        'section',
+        null,
+        h(
+          Show,
+          { when: user, fallback: h('em', null, 'Guest') },
+          (u) => h('strong', null, `Hello ${u.name}`),
+        ),
+      );
+    }
+
+    // SSR with falsy signal
+    assert.equal(renderToString(h(Page)), '<section><em>Guest</em></section>');
+
+    parentRenders = 0;
+    render(h(Page), container);
+    assert.equal(container.textContent, 'Guest');
+    assert.equal(parentRenders, 1);
+
+    // Updating signal re-renders ONLY Show, NOT Page!
+    user.value = { name: 'Ada' };
+    assert.equal(container.textContent, 'Hello Ada');
+    assert.equal(parentRenders, 1, 'Show must track signal inside its own scope without re-rendering parent');
+
+    user.value = { name: 'Grace' };
+    assert.equal(container.textContent, 'Hello Grace');
+    assert.equal(parentRenders, 1);
+
+    // SSR with truthy signal
+    assert.equal(renderToString(h(Page)), '<section><strong>Hello Grace</strong></section>');
+
+    // Static boolean Show with plain VNode children
+    const plain = renderToString(h(Show, { when: true }, h('span', null, 'Visible')));
+    assert.equal(plain, '<span>Visible</span>');
+
+    render(null, container);
+    assert.equal(user._subs.size, 0);
+  });
+
+  it('For renders reactive keyed lists via keyFn preserving DOM identity, handles empty fallback, and works in SSR/hydration', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const items = signal([
+      { id: 'a', label: 'Alpha' },
+      { id: 'b', label: 'Beta' },
+      { id: 'c', label: 'Gamma' },
+    ]);
+
+    function ListView() {
+      return h(
+        'ul',
+        null,
+        h(
+          For,
+          { each: items, keyFn: (item) => item.id, fallback: h('li', { class: 'empty' }, 'No items') },
+          (item, idx) => h('li', { 'data-id': item.id }, `${idx}:${item.label}`),
+        ),
+      );
+    }
+
+    // SSR + Hydration
+    const ssrHtml = renderToString(h(ListView));
+    assert.equal(
+      ssrHtml,
+      '<ul><li data-id="a">0:Alpha</li><li data-id="b">1:Beta</li><li data-id="c">2:Gamma</li></ul>',
+    );
+    parseSsrHtmlInto(container, ssrHtml);
+    const initialUl = container.firstChild;
+    const initialLiB = initialUl.childNodes[1];
+
+    hydrate(h(ListView), container);
+    assert.strictEqual(container.firstChild, initialUl);
+    assert.strictEqual(container.firstChild.childNodes[1], initialLiB);
+
+    // Reorder: keyFn auto-keying MUST preserve exact DOM node identity for 'b'!
+    items.value = [
+      { id: 'c', label: 'Gamma' },
+      { id: 'b', label: 'Beta' },
+      { id: 'a', label: 'Alpha' },
+    ];
+    assert.strictEqual(initialUl.childNodes[1], initialLiB, 'For with keyFn must reuse exact keyed DOM node');
+    assert.deepEqual(
+      initialUl.childNodes.map((n) => n.getAttribute('data-id')),
+      ['c', 'b', 'a'],
+    );
+
+    // Empty array renders fallback
+    items.value = [];
+    assert.equal(initialUl.childNodes.length, 1);
+    assert.equal(initialUl.firstChild.getAttribute('class'), 'empty');
+    assert.equal(initialUl.textContent, 'No items');
+
+    render(null, container);
+    assert.equal(items._subs.size, 0);
+  });
+
+  it('Portal mounts into target element/selector/body preserving Context & Signals, emits empty SSR, and hydrates cleanly without leaking on mismatch', () => {
+    const doc = new MockDocument();
+    const appRoot = doc.createElement('div');
+    appRoot.setAttribute('id', 'app');
+    const modalRoot = doc.createElement('div');
+    modalRoot.setAttribute('id', 'modal-root');
+    const altRoot = doc.createElement('div');
+    altRoot.setAttribute('id', 'alt-root');
+    doc.body.appendChild(appRoot);
+    doc.body.appendChild(modalRoot);
+    doc.body.appendChild(altRoot);
+
+    const ThemeCtx = createContext('light');
+    const count = signal(1);
+    const targetSig = signal('#modal-root');
+
+    function ModalBody() {
+      const theme = useContext(ThemeCtx);
+      return html`<div class="modal" data-theme=${theme}>Count=${count.value}</div>`;
+    }
+
+    function App() {
+      return h(
+        ThemeCtx.Provider,
+        { value: 'dark' },
+        h(
+          'main',
+          null,
+          h('span', { id: 'before' }, 'Before'),
+          h(Portal, { target: targetSig.value }, h(ModalBody)),
+          h('span', { id: 'after' }, 'After'),
+        ),
+      );
+    }
+
+    // 1. SSR emits '' for Portal
+    const ssr = renderToString(h(App));
+    assert.equal(ssr, '<main><span id="before">Before</span><span id="after">After</span></main>');
+
+    // 2. Hydration mismatch does NOT leak portal DOM nodes or signal scopes into modalRoot
+    parseSsrHtmlInto(appRoot, '<section>Wrong SSR</section>');
+    hydrate(h(App), appRoot);
+    assert.equal(modalRoot.childNodes.length, 1, 'fallback render after mismatch must mount portal exactly once');
+    assert.equal(modalRoot.firstChild.getAttribute('data-theme'), 'dark');
+    assert.equal(modalRoot.textContent, 'Count=1');
+    assert.equal(count._subs.size, 1);
+    render(null, appRoot);
+    assert.equal(modalRoot.childNodes.length, 0, 'unmount must remove portaled DOM nodes');
+    assert.equal(count._subs.size, 0);
+
+    // 3. Matching SSR hydration reuses parent DOM in-place and mounts portal into #modal-root
+    parseSsrHtmlInto(appRoot, ssr);
+    const existingMain = appRoot.firstChild;
+    hydrate(h(App), appRoot);
+    assert.strictEqual(appRoot.firstChild, existingMain);
+    assert.equal(modalRoot.childNodes.length, 1);
+    assert.equal(modalRoot.textContent, 'Count=1');
+
+    // Signal reactivity works inside portaled subtree
+    count.value = 42;
+    assert.equal(modalRoot.textContent, 'Count=42');
+
+    // Switching Portal target moves children cleanly from #modal-root to #alt-root
+    targetSig.value = altRoot;
+    assert.equal(modalRoot.childNodes.length, 0);
+    assert.equal(altRoot.childNodes.length, 1);
+    assert.equal(altRoot.textContent, 'Count=42');
+
+    // target={null} safely renders nothing
+    targetSig.value = null;
+    assert.equal(altRoot.childNodes.length, 0);
+
+    // Default target (undefined) mounts into doc.body
+    targetSig.value = undefined;
+    const bodyModal = doc.body.querySelector('.modal');
+    assert.ok(bodyModal);
+    assert.strictEqual(bodyModal.parentNode, doc.body);
+
+    render(null, appRoot);
+    assert.equal(doc.body.querySelector('.modal'), null);
+    assert.equal(count._subs.size, 0);
+  });
+
+  it('ErrorBoundary catches mount, prop-update, signal-rerender, computed-child, and SSR errors with rollback, reset(), and resetKeys', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const shouldCrash = signal(true);
+    const healthySig = signal('ok');
+    const errors = [];
+    let siblingEffectRan = false;
+    let capturedReset = null;
+
+    function HealthySibling() {
+      useEffect(() => {
+        siblingEffectRan = true;
+      }, []);
+      return html`<span class="healthy">${healthySig.value}</span>`;
+    }
+
+    function FlakyChild() {
+      if (shouldCrash.value) {
+        throw new Error('child-exploded');
+      }
+      return html`<p class="recovered">Recovered:${healthySig.value}</p>`;
+    }
+
+    function Page({ resetKey = 1 }) {
+      return html`
+        <div class="shell">
+          <span id="left">L</span>
+          <${ErrorBoundary}
+            resetKeys=${[resetKey]}
+            onError=${(err, info) => errors.push({ msg: err.message, phase: info.phase })}
+            fallback=${(err, reset) => {
+              capturedReset = reset;
+              return html`<div class="fb">Err:${err.message}</div>`;
+            }}
+          >
+            <${HealthySibling} />
+            <${FlakyChild} />
+          <//>
+          <span id="right">R</span>
+        </div>
+      `;
+    }
+
+    // 1. SSR catches child throw, calls onError({ phase: 'ssr' }), and renders fallback
+    const ssrHtml = renderToString(h(Page));
+    assert.equal(
+      ssrHtml,
+      '<div class="shell"><span id="left">L</span><div class="fb">Err:child-exploded</div><span id="right">R</span></div>',
+    );
+    assert.deepEqual(errors, [{ msg: 'child-exploded', phase: 'ssr' }]);
+
+    // 2a. Hydration of SSR fallback hydrates in place when throwing child is reached during hydration
+    const hydDoc = new MockDocument();
+    const hydContainer = hydDoc.createElement('div');
+    const hydErrors = [];
+    function SingleCrashPage() {
+      return html`
+        <div class="shell">
+          <${ErrorBoundary}
+            onError=${(err, info) => hydErrors.push({ msg: err.message, phase: info.phase })}
+            fallback=${(err) => html`<div class="fb">Err:${err.message}</div>`}
+          >
+            <${FlakyChild} />
+          <//>
+        </div>
+      `;
+    }
+    const singleSsr = renderToString(h(SingleCrashPage));
+    assert.equal(singleSsr, '<div class="shell"><div class="fb">Err:child-exploded</div></div>');
+    hydErrors.length = 0;
+    parseSsrHtmlInto(hydContainer, singleSsr);
+    const existingHydShell = hydContainer.firstChild;
+    const existingHydFb = hydContainer.querySelector('.fb');
+    hydrate(h(SingleCrashPage), hydContainer);
+    assert.strictEqual(hydContainer.firstChild, existingHydShell, 'hydrated ErrorBoundary must reuse SSR shell');
+    assert.strictEqual(hydContainer.querySelector('.fb'), existingHydFb, 'hydrated ErrorBoundary must reuse SSR fallback DOM');
+    assert.deepEqual(hydErrors, [{ msg: 'child-exploded', phase: 'mount' }]);
+    render(null, hydContainer);
+
+    // 2b. Mount of multi-child [HealthySibling, FlakyChild] rolls back HealthySibling DOM, scope, and queued useEffect
+    errors.length = 0;
+    render(h(Page), container);
+    const existingShell = container.firstChild;
+    assert.equal(container.querySelector('.fb').textContent, 'Err:child-exploded');
+    assert.equal(container.querySelector('.healthy'), null, 'failed boundary sibling DOM must be rolled back');
+    assert.equal(siblingEffectRan, false, 'failed boundary child effects must NOT run');
+    assert.equal(healthySig._subs.size, 0, 'failed boundary child scopes must be disposed');
+    assert.deepEqual(errors, [{ msg: 'child-exploded', phase: 'mount' }]);
+
+    // 3. Calling reset() recovers cleanly in exact sibling order [L, healthy + recovered, R]
+    shouldCrash.value = false;
+    capturedReset();
+    assert.equal(container.querySelector('.fb'), null);
+    assert.equal(container.querySelector('.healthy').textContent, 'ok');
+    assert.equal(container.querySelector('.recovered').textContent, 'Recovered:ok');
+    assert.equal(siblingEffectRan, true);
+    assert.deepEqual(
+      existingShell.childNodes.map((n) => n.getAttribute('id') || n.getAttribute('class')),
+      ['left', 'healthy', 'recovered', 'right'],
+    );
+
+    // 4. Signal-triggered rerender crash inside FlakyChild is caught by ErrorBoundary!
+    errors.length = 0;
+    shouldCrash.value = true;
+    assert.equal(container.querySelector('.fb').textContent, 'Err:child-exploded');
+    assert.equal(container.querySelector('.healthy'), null, 'old boundary children must be unmounted on error');
+    assert.equal(healthySig._subs.size, 0, 'old boundary child signal scopes must be disposed');
+    assert.deepEqual(errors, [{ msg: 'child-exploded', phase: 'update' }]);
+
+    // 5. Changing resetKeys auto-resets the ErrorBoundary!
+    shouldCrash.value = false;
+    render(h(Page, { resetKey: 2 }), container);
+    assert.equal(container.querySelector('.fb'), null);
+    assert.equal(container.querySelector('.recovered').textContent, 'Recovered:ok');
+
+    // 6. Throwing computed passed directly as ErrorBoundary child is caught
+    const badComputed = computed(() => {
+      throw new Error('computed-fail');
+    });
+    const compSsr = renderToString(
+      h(ErrorBoundary, { fallback: (e) => h('span', null, `Caught:${e.message}`) }, badComputed),
+    );
+    assert.equal(compSsr, '<span>Caught:computed-fail</span>');
+
+    // 7. Throwing inside inner fallback propagates to outer ErrorBoundary (no infinite loop)
+    const nestedContainer = doc.createElement('div');
+    render(
+      h(
+        ErrorBoundary,
+        { fallback: (e) => h('p', { id: 'outer-fb' }, `Outer:${e.message}`) },
+        h(
+          ErrorBoundary,
+          {
+            fallback: () => {
+              throw new Error('inner-fallback-boom');
+            },
+          },
+          h(() => {
+            throw new Error('inner-child-boom');
+          }),
+        ),
+      ),
+      nestedContainer,
+    );
+    assert.equal(nestedContainer.querySelector('#outer-fb').textContent, 'Outer:inner-fallback-boom');
+
+    render(null, container);
+    render(null, nestedContainer);
+  });
+
+  it('tracks direct Signal and Computed children reactively inside ErrorBoundary (client + hydrate) and catches late Computed throws', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const msg = signal('hello');
+    const failLate = signal(false);
+    const derived = computed(() => {
+      if (failLate.value) throw new Error('late-computed-boom');
+      return `msg:${msg.value}`;
+    });
+    const caught = [];
+    let resetFn = null;
+
+    // 1. Direct signal child updates DOM reactively and cleans up subscription on unmount
+    render(
+      h(ErrorBoundary, { fallback: h('span', null, 'err') }, msg),
+      container,
+    );
+    assert.equal(container.textContent, 'hello');
+    assert.equal(msg._subs.size, 1);
+    msg.value = 'world';
+    assert.equal(container.textContent, 'world');
+    render(null, container);
+    assert.equal(msg._subs.size, 0);
+
+    // 2. Direct computed child transitions from healthy -> throwing on signal update and is caught!
+    render(
+      h(
+        ErrorBoundary,
+        {
+          onError: (e, info) => caught.push(`${info.phase}:${e.message}`),
+          fallback: (e, reset) => {
+            resetFn = reset;
+            return h('strong', { id: 'late-fb' }, `Caught:${e.message}`);
+          },
+        },
+        derived,
+      ),
+      container,
+    );
+    assert.equal(container.textContent, 'msg:world');
+    msg.value = 'again';
+    assert.equal(container.textContent, 'msg:again');
+
+    failLate.value = true;
+    assert.equal(container.querySelector('#late-fb').textContent, 'Caught:late-computed-boom');
+    assert.deepEqual(caught, ['update:late-computed-boom']);
+
+    // Reset after fixing signal recovers reactivity!
+    failLate.value = false;
+    resetFn();
+    assert.equal(container.textContent, 'msg:again');
+    msg.value = 'recovered';
+    assert.equal(container.textContent, 'msg:recovered');
+    render(null, container);
+    assert.equal(msg._subs.size, 0);
+
+    // 3. Hydrated direct signal child inside ErrorBoundary stays reactive
+    const hydContainer = doc.createElement('div');
+    const ssr = renderToString(h(ErrorBoundary, { fallback: 'err' }, msg));
+    assert.equal(ssr, 'recovered');
+    parseSsrHtmlInto(hydContainer, ssr);
+    hydrate(h(ErrorBoundary, { fallback: 'err' }, msg), hydContainer);
+    msg.value = 'hydrated-live';
+    assert.equal(hydContainer.textContent, 'hydrated-live');
+    render(null, hydContainer);
+    assert.equal(msg._subs.size, 0);
+
+    // 4. Child component reading a late-throwing computed inside ErrorBoundary is also caught cleanly,
+    // while the same component WITHOUT an ErrorBoundary still surfaces the error (never silently swallowed).
+    const compCaught = [];
+    function Reader() {
+      return h('em', null, derived.value);
+    }
+    render(
+      h(
+        ErrorBoundary,
+        {
+          onError: (e, info) => compCaught.push(`${info.phase}:${e.message}`),
+          fallback: (e) => h('b', { id: 'comp-late-fb' }, e.message),
+        },
+        h(Reader),
+      ),
+      container,
+    );
+    assert.equal(container.textContent, 'msg:hydrated-live');
+    failLate.value = true;
+    assert.equal(container.querySelector('#comp-late-fb').textContent, 'late-computed-boom');
+    assert.deepEqual(compCaught, ['update:late-computed-boom']);
+    render(null, container);
+
+    failLate.value = false;
+    render(h(Reader), container);
+    assert.equal(container.textContent, 'msg:hydrated-live');
+    assert.throws(() => {
+      failLate.value = true;
+    }, /late-computed-boom/);
+    render(null, container);
+    assert.equal(msg._subs.size, 0);
+  });
+
+  it('catches deferred Portal throws inside enclosing ErrorBoundary during hydrate() and restores commitEffects on uncaught portal/ref throws', () => {
+    const doc = new MockDocument();
+    const appRoot = doc.createElement('div');
+    const modalRoot = doc.createElement('div');
+    modalRoot.setAttribute('id', 'portal-err-target');
+    doc.body.appendChild(appRoot);
+    doc.body.appendChild(modalRoot);
+
+    const errors = [];
+    const skippedRef = { current: null };
+
+    function BoomPortalChild() {
+      throw new Error('portal-hydrate-boom');
+    }
+
+    function TreeWithBoundary() {
+      return h(
+        'section',
+        null,
+        h(
+          ErrorBoundary,
+          {
+            onError: (e, info) => errors.push(`${info.phase}:${e.message}`),
+            fallback: (e) => h('p', { id: 'portal-fb' }, `PortalCaught:${e.message}`),
+          },
+          h('span', { ref: skippedRef }, 'before-portal'),
+          h(Portal, { target: modalRoot }, h(BoomPortalChild)),
+        ),
+      );
+    }
+
+    // SSR emits empty for Portal so SSR renders <span>before-portal</span>
+    const ssr = renderToString(h(TreeWithBoundary));
+    assert.equal(ssr, '<section><span>before-portal</span></section>');
+    parseSsrHtmlInto(appRoot, ssr);
+
+    // hydrate() mounts deferred Portal, catches BoomPortalChild inside ErrorBoundary, rolls back sibling + skips rolled-back ref!
+    hydrate(h(TreeWithBoundary), appRoot);
+    assert.equal(appRoot.querySelector('#portal-fb').textContent, 'PortalCaught:portal-hydrate-boom');
+    assert.equal(appRoot.querySelector('span'), null);
+    assert.equal(modalRoot.childNodes.length, 0);
+    assert.equal(skippedRef.current, null);
+    assert.deepEqual(errors, ['mount:portal-hydrate-boom']);
+    render(null, appRoot);
+
+    // Uncaught deferred Portal throw (no ErrorBoundary) still restores commitEffects cleanly for subsequent renders
+    const badRoot = doc.createElement('div');
+    doc.body.appendChild(badRoot);
+    parseSsrHtmlInto(badRoot, '<div>ok</div>');
+    assert.throws(
+      () =>
+        hydrate(
+          h('div', null, 'ok', h(Portal, { target: modalRoot }, h(BoomPortalChild))),
+          badRoot,
+        ),
+      /portal-hydrate-boom/,
+    );
+
+    let afterEffectRan = false;
+    const goodRoot = doc.createElement('div');
+    function GoodAfter() {
+      useEffect(() => {
+        afterEffectRan = true;
+      }, []);
+      return h('span', null, 'healthy');
+    }
+    render(h(GoodAfter), goodRoot);
+    assert.equal(goodRoot.textContent, 'healthy');
+    assert.equal(afterEffectRan, true);
+    render(null, goodRoot);
+  });
+
+  it('escalates inner ErrorBoundary fallback throws to outer ErrorBoundary on signal rerender and on reset()', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const crashChild = signal(false);
+    const crashInnerFallback = signal(false);
+    const outerLog = [];
+    let innerReset = null;
+
+    function InnerChild() {
+      if (crashChild.value) throw new Error('inner-signal-boom');
+      return h('span', { id: 'ok-child' }, 'OK');
+    }
+
+    function NestedTree() {
+      return h(
+        ErrorBoundary,
+        {
+          onError: (e, info) => outerLog.push(`outer:${info.phase}:${e.message}`),
+          fallback: (e) => h('div', { id: 'outer-caught' }, `OuterCaught:${e.message}`),
+        },
+        h(
+          ErrorBoundary,
+          {
+            fallback: (e, reset) => {
+              innerReset = reset;
+              if (crashInnerFallback.value) {
+                throw new Error(`inner-fb-boom:${e.message}`);
+              }
+              return h('div', { id: 'inner-caught' }, `InnerCaught:${e.message}`);
+            },
+          },
+          h(InnerChild),
+        ),
+      );
+    }
+
+    // 1. Signal-triggered rerender crash where inner fallback throws -> escalates cleanly to outer boundary!
+    render(h(NestedTree), container);
+    assert.equal(container.querySelector('#ok-child').textContent, 'OK');
+
+    crashInnerFallback.value = true;
+    crashChild.value = true;
+    assert.equal(
+      container.querySelector('#outer-caught').textContent,
+      'OuterCaught:inner-fb-boom:inner-signal-boom',
+    );
+    assert.deepEqual(outerLog, ['outer:update:inner-fb-boom:inner-signal-boom']);
+    render(null, container);
+
+    // 2. reset() on inner boundary where child still throws and inner fallback now throws -> escalates to outer boundary!
+    outerLog.length = 0;
+    crashInnerFallback.value = false;
+    crashChild.value = true;
+    render(h(NestedTree), container);
+    assert.equal(container.querySelector('#inner-caught').textContent, 'InnerCaught:inner-signal-boom');
+
+    crashInnerFallback.value = true;
+    innerReset();
+    assert.equal(
+      container.querySelector('#outer-caught').textContent,
+      'OuterCaught:inner-fb-boom:inner-signal-boom',
+    );
+    assert.deepEqual(outerLog, ['outer:update:inner-fb-boom:inner-signal-boom']);
+    render(null, container);
+  });
+
+  it('preserves 100% backwards-compatible exports on packages/core/vdom.js facade', () => {
+    const expected = [
+      'Fragment',
+      'VNODE_BRAND',
+      'APP_BRAND',
+      'PORTAL_TYPE',
+      'ERROR_BOUNDARY_TYPE',
+      'isUnsafeUrl',
+      'escapeHtml',
+      'escapeAttr',
+      'adoptStylesheet',
+      'releaseStylesheets',
+      'h',
+      'isVNode',
+      'createContext',
+      'AppContext',
+      'isRenderingSSR',
+      'useState',
+      'useEffect',
+      'useMemo',
+      'useCallback',
+      'useRef',
+      'useContext',
+      'useSignal',
+      'useComputed',
+      'useId',
+      'onMount',
+      'onCleanup',
+      'Show',
+      'For',
+      'Portal',
+      'ErrorBoundary',
+      'render',
+      'hydrate',
+      'renderToString',
+      'serializeStyle',
+      'neutralizeRawText',
+    ];
+    for (const key of expected) {
+      assert.ok(key in vdomFacade, `vdom.js facade missing export: ${key}`);
+    }
+  });
+});

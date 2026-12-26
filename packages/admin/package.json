@@ -1,0 +1,58 @@
+{
+  "name": "@nulweld/admin",
+  "version": "0.1.0",
+  "description": "Opt-in, security-hardened, extendable Nulweld UI Fluent Admin Database Panel for @nulweld/server, @nulweld/orm, and @nulweld/schema. Zero external dependencies.",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./client/admin-app.js": "./client/admin-app.js",
+    "./client/admin.css": "./client/admin.css",
+    "./AGENTS.md": "./AGENTS.md"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "security.js",
+    "resource.js",
+    "service.js",
+    "controller.js",
+    "module.js",
+    "ui.js",
+    "client/",
+    "AGENTS.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {},
+  "peerDependencies": {
+    "@nulweld/server": "^0.1.0",
+    "@nulweld/orm": "^0.1.0",
+    "@nulweld/schema": "^0.1.0",
+    "@nulweld/styles": "^0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "@nulweld/styles": {
+      "optional": true
+    }
+  },
+  "keywords": [
+    "nulweld",
+    "admin",
+    "crud",
+    "rbac",
+    "fluent",
+    "orm",
+    "zero-dependency",
+    "esm",
+    "node24"
+  ]
+}

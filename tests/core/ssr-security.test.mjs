@@ -1,0 +1,342 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  h,
+  html,
+  Fragment,
+  signal,
+  computed,
+  useState,
+  useEffect,
+  useMemo,
+  useRef,
+  useSignal,
+  useComputed,
+  createContext,
+  useContext,
+  createToken,
+  createApp,
+  useInject,
+  render,
+  renderToString,
+} from '../../packages/core/index.js';
+import { MockDocument } from './_mock-dom.mjs';
+
+describe('renderToString — SSR & XSS security', () => {
+  it('renders elements, fragments, components, hooks, context, styles, and form controls', () => {
+    const ThemeCtx = createContext('light');
+    let effectCalled = false;
+
+    function Panel({ items }) {
+      const theme = useContext(ThemeCtx);
+      const [label] = useState(() => 'Orders');
+      const count = useSignal(items.length);
+      const summary = useComputed(() => `${label}: ${count.value}`);
+      const doubled = useMemo(() => count.value * 2, [count.value]);
+      const ref = useRef('ok');
+      useEffect(() => {
+        effectCalled = true;
+      }, []);
+
+      return html`
+        <section className="panel" data-theme=${theme} data-ref=${ref.current} style=${{ backgroundColor: 'red', padding: 12, opacity: 0.5, '--gap': '8px' }}>
+          <h2>${summary.value} (${doubled})</h2>
+          <label htmlFor="notes">Notes</label>
+          <textarea id="notes" value=${'<hello & "world">' } readOnly required></textarea>
+          <select value="b">
+            <option value="a">A</option>
+            <option value="b">B</option>
+          </select>
+          <input type="checkbox" checked disabled=${false} />
+        </section>
+      `;
+    }
+
+    const out = renderToString(
+      h(ThemeCtx.Provider, { value: 'dark' }, h(Panel, { items: [1, 2, 3] })),
+    );
+
+    assert.equal(effectCalled, false); // useEffect MUST NOT run on SSR
+    assert.ok(out.includes('<section class="panel" data-theme="dark" data-ref="ok" style="background-color:red;padding:12px;opacity:0.5;--gap:8px">'));
+    assert.ok(out.includes('<h2>Orders: 3 (6)</h2>'));
+    assert.ok(out.includes('<label for="notes">Notes</label>'));
+    assert.ok(out.includes('<textarea id="notes" readonly required>&lt;hello &amp; &quot;world&quot;&gt;</textarea>'));
+    assert.ok(out.includes('<option value="b" selected>B</option>'));
+    assert.ok(out.includes('<input type="checkbox" checked>'));
+    assert.ok(!out.includes('disabled'));
+  });
+
+  it('escapes HTML script tags and injection payloads in text children', () => {
+    const payload = '<script>alert("xss")</script><img src=x onerror=alert(1)>';
+    const out = renderToString(html`<div>${payload}</div>`);
+    assert.equal(
+      out,
+      '<div>&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;</div>',
+    );
+    assert.ok(!out.includes('<script>'));
+  });
+
+  it('escapes attribute breakout payloads in SSR', () => {
+    const breakout = '" onmouseover="alert(1)" data-x=\'';
+    const out = renderToString(html`<div title=${breakout} data-q=${'"><script>alert(1)</script>'}></div>`);
+    assert.ok(!out.includes('" onmouseover="'));
+    assert.ok(!out.includes('<script>'));
+    assert.equal(
+      out,
+      '<div title="&quot; onmouseover=&quot;alert(1)&quot; data-x=&#39;" data-q="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"></div>',
+    );
+  });
+
+  it('blocks javascript:, vbscript:, and data:text/html URLs (including case/whitespace/control tricks) in BOTH SSR and DOM', () => {
+    const maliciousUrls = [
+      'javascript:alert(1)',
+      'JAVASCRIPT:alert(1)',
+      '   JaVa\tScRi\nPt:alert(1)',
+      '\u0000\u0001\u0009javascript:alert(1)',
+      'vbscript:msgbox(1)',
+      '  VbScRiPt:msgbox(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'DATA: text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==',
+      'data:application/xhtml+xml,<html/>',
+    ];
+
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    for (const url of maliciousUrls) {
+      const vnode = html`
+        <div>
+          <a href=${url}>link</a>
+          <img src=${url} alt="pic" />
+          <form action=${url}>
+            <button formAction=${url}>go</button>
+          </form>
+        </div>
+      `;
+
+      // Verify SSR strips every unsafe URL
+      const ssr = renderToString(vnode);
+      assert.ok(!ssr.includes('href='), `SSR leaked href for payload: ${JSON.stringify(url)}`);
+      assert.ok(!ssr.includes('src='), `SSR leaked src for payload: ${JSON.stringify(url)}`);
+      assert.ok(!ssr.includes('action='), `SSR leaked action for payload: ${JSON.stringify(url)}`);
+      assert.ok(!ssr.includes('formaction='), `SSR leaked formaction for payload: ${JSON.stringify(url)}`);
+
+      // Verify DOM render strips every unsafe URL
+      render(vnode, container);
+      assert.equal(container.querySelector('a').hasAttribute('href'), false);
+      assert.equal(container.querySelector('img').hasAttribute('src'), false);
+      assert.equal(container.querySelector('form').hasAttribute('action'), false);
+      assert.equal(container.querySelector('button').hasAttribute('formaction'), false);
+    }
+
+    // Verify safe URLs remain allowed
+    const safeVNode = html`
+      <div>
+        <a href="https://example.com/docs?a=1&b=2">ext</a>
+        <a href="/orders/42">rel</a>
+        <a href="#section">hash</a>
+        <a href="mailto:team@example.com">mail</a>
+        <img src="data:image/png;base64,iVBORw0KGgo=" alt="ok" />
+      </div>
+    `;
+    const safeSsr = renderToString(safeVNode);
+    assert.ok(safeSsr.includes('href="https://example.com/docs?a=1&amp;b=2"'));
+    assert.ok(safeSsr.includes('href="/orders/42"'));
+    assert.ok(safeSsr.includes('href="#section"'));
+    assert.ok(safeSsr.includes('href="mailto:team@example.com"'));
+    assert.ok(safeSsr.includes('src="data:image/png;base64,iVBORw0KGgo="'));
+
+    render(safeVNode, container);
+    assert.equal(container.querySelector('img').getAttribute('src'), 'data:image/png;base64,iVBORw0KGgo=');
+  });
+
+  it('rejects dangerouslySetInnerHTML, innerHTML, outerHTML, inline string on* attrs, and invalid attr/tag names', () => {
+    const vnode = h('div', {
+      dangerouslySetInnerHTML: { __html: '<script>alert(1)</script>' },
+      innerHTML: '<img src=x onerror=alert(1)>',
+      outerHTML: '<b>pwn</b>',
+      onclick: 'alert(1)',
+      onClick: () => {},
+      'bad attr="x"': '1',
+    }, 'safe text');
+
+    const ssr = renderToString(vnode);
+    assert.equal(ssr, '<div>safe text</div>');
+
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    // MockElement throws if innerHTML setter is ever touched!
+    render(vnode, container);
+    const el = container.firstChild;
+    assert.equal(el.textContent, 'safe text');
+    assert.equal(el.hasAttribute('onclick'), false);
+    assert.equal(el.hasAttribute('dangerouslySetInnerHTML'), false);
+
+    assert.throws(() => {
+      renderToString(h('div onclick=alert(1)', null));
+    }, /Invalid HTML tag name/);
+  });
+
+  it('supports SSR of createApp() via app.renderToString() and renderToString(app)', () => {
+    const GREETING = createToken('greeting');
+    const nameSig = signal('Resolve');
+    const derived = computed(() => `${useInject(GREETING)}, ${nameSig.value}!`);
+
+    function Root() {
+      return html`<h1>${derived.value}</h1>`;
+    }
+
+    const app = createApp(Root).provide(GREETING, 'Welcome');
+    assert.equal(app.renderToString(), '<h1>Welcome, Resolve!</h1>');
+    assert.equal(renderToString(app), '<h1>Welcome, Resolve!</h1>');
+  });
+
+  it('blocks non-string URL bypasses, TOCTOU toString(), srcdoc, expanded URL_ATTRS, srcset, and executable data: MIME types in SSR and DOM', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    // Non-string URL objects & TOCTOU stateful toString()
+    const toctou = {
+      calls: 0,
+      toString() {
+        return this.calls++ === 0 ? 'https://safe.example/ok' : 'javascript:alert(1)';
+      },
+    };
+    const toctou2 = {
+      calls: 0,
+      toString() {
+        return this.calls++ === 0 ? 'https://safe.example/ok' : 'javascript:alert(1)';
+      },
+    };
+
+    const nonStringPayloads = [
+      new URL('javascript:alert(1)'),
+      ['javascript:alert(1)'],
+      { toString: () => 'javascript:alert(1)' },
+      'data:image/svg+xml,<svg onload=alert(1)>',
+      'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+',
+      'data:text/xml,<x/>',
+      'data:application/xml,<x/>',
+      'data:text/javascript,alert(1)',
+      'data:application/javascript,alert(1)',
+    ];
+
+    for (const payload of nonStringPayloads) {
+      const vnode = h(
+        'div',
+        null,
+        h('a', { href: payload, ping: `https://ok.test ${String(payload)}` }, 'x'),
+        h('object', { data: payload, codebase: payload }),
+        h('video', { poster: payload }),
+        h('img', { srcset: `/ok.png 1x, ${String(payload)} 2x` }),
+      );
+      const ssr = renderToString(vnode);
+      assert.ok(!ssr.includes('href='), `SSR leaked href for ${String(payload)}`);
+      assert.ok(!ssr.includes('ping='), `SSR leaked ping for ${String(payload)}`);
+      assert.ok(!ssr.includes('data='), `SSR leaked object data for ${String(payload)}`);
+      assert.ok(!ssr.includes('codebase='), `SSR leaked codebase for ${String(payload)}`);
+      assert.ok(!ssr.includes('poster='), `SSR leaked poster for ${String(payload)}`);
+      assert.ok(!ssr.includes('srcset='), `SSR leaked srcset for ${String(payload)}`);
+
+      render(vnode, container);
+      assert.equal(container.querySelector('a').hasAttribute('href'), false);
+      assert.equal(container.querySelector('a').hasAttribute('ping'), false);
+      assert.equal(container.querySelector('object').hasAttribute('data'), false);
+      assert.equal(container.querySelector('object').hasAttribute('codebase'), false);
+      assert.equal(container.querySelector('video').hasAttribute('poster'), false);
+      assert.equal(container.querySelector('img').hasAttribute('srcset'), false);
+    }
+
+    // TOCTOU: coerce once -> exact checked value is emitted, NEVER re-evaluated into javascript:
+    const toctouSsr = renderToString(h('a', { href: toctou }, 't'));
+    assert.equal(toctouSsr, '<a href="https://safe.example/ok">t</a>');
+    assert.equal(toctou.calls, 1);
+
+    render(h('a', { href: toctou2 }, 't'), container);
+    assert.equal(container.querySelector('a').getAttribute('href'), 'https://safe.example/ok');
+    assert.equal(toctou2.calls, 1);
+
+    // srcdoc blocked case-insensitively on <iframe>
+    const iframeVnode = h('iframe', {
+      srcdoc: '<script>alert(1)</script>',
+      srcDoc: '<script>alert(2)</script>',
+      SRCDOC: '<script>alert(3)</script>',
+      src: '/embed/safe',
+    });
+    const iframeSsr = renderToString(iframeVnode);
+    assert.equal(iframeSsr, '<iframe src="/embed/safe"></iframe>');
+    render(iframeVnode, container);
+    assert.equal(container.querySelector('iframe').hasAttribute('srcdoc'), false);
+    assert.equal(container.querySelector('iframe').hasAttribute('srcDoc'), false);
+    assert.equal(container.querySelector('iframe').getAttribute('src'), '/embed/safe');
+
+    // Safe raster data: images and valid srcset remain allowed
+    const safeMedia = h(
+      'div',
+      null,
+      h('img', { src: 'data:image/webp;base64,UklGRh4=', srcset: 'data:image/png;base64,iVBORw0KGgo= 1x, /hi.png 2x' }),
+      h('object', { data: '/docs/spec.pdf' }),
+      h('a', { href: '/go', ping: 'https://metrics.example/p1 https://metrics.example/p2' }, 'go'),
+    );
+    const safeSsr = renderToString(safeMedia);
+    assert.ok(safeSsr.includes('src="data:image/webp;base64,UklGRh4="'));
+    assert.ok(safeSsr.includes('srcset="data:image/png;base64,iVBORw0KGgo= 1x, /hi.png 2x"'));
+    assert.ok(safeSsr.includes('data="/docs/spec.pdf"'));
+    assert.ok(safeSsr.includes('ping="https://metrics.example/p1 https://metrics.example/p2"'));
+  });
+
+  it('prevents CSS property injection in SSR serializeStyle and safely serializes <style>/<script> raw text', () => {
+    // Object style injection payloads
+    const injectedObj = Object.assign(Object.create({ inherited: 'green' }), {
+      color: 'red; background-image: url(https://evil.test/leak)',
+      background: 'url(https://evil.test/bg)',
+      'bad;prop': '1',
+      margin: '10px\n} body { display: none',
+      padding: 8,
+      '--safe-gap': '4px',
+    });
+    const ssrObj = renderToString(h('div', { style: injectedObj }, 'ok'));
+    assert.equal(ssrObj, '<div style="padding:8px;--safe-gap:4px">ok</div>');
+
+    // String style injection payloads (including uppercase/mixed-case STYLE / Style prop bypass)
+    const ssrStr = renderToString(
+      h('div', { style: 'color: blue; background: url(https://evil.test); width: 100px' }, 'ok'),
+    );
+    assert.equal(ssrStr, '<div style="color:blue;width:100px">ok</div>');
+
+    const ssrUpperStyle = renderToString(
+      h('div', { STYLE: 'color: red; background: url(https://evil.test)' }, 'ok'),
+    );
+    assert.equal(ssrUpperStyle, '<div style="color:red">ok</div>');
+
+    const ssrMixedStyleObj = renderToString(
+      h('div', { Style: { color: 'green', background: 'url(https://evil.test)' } }, 'ok'),
+    );
+    assert.equal(ssrMixedStyleObj, '<div style="color:green">ok</div>');
+
+    // DOM patchStyle also handles mixed/uppercase STYLE object prop without setting STYLE="[object Object]"
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    render(h('div', { STYLE: { color: 'purple', padding: 6 } }, 'styled'), container);
+    const styledEl = container.firstChild;
+    assert.equal(styledEl.hasAttribute('STYLE'), false);
+    assert.equal(styledEl.style.getPropertyValue('color'), 'purple');
+    assert.equal(styledEl.style.getPropertyValue('padding'), '6px');
+
+    // Raw text <style> and <script> preserve valid CSS/JS syntax without HTML-entity corruption
+    // while neutralizing </style, </script, and <!-- breakouts
+    const styleOut = renderToString(
+      h('style', null, '.card > .title { content: "</style><!--"; }'),
+    );
+    assert.equal(styleOut, '<style>.card > .title { content: "<\\/style><\\!--"; }</style>');
+    assert.ok(!styleOut.includes('&gt;'));
+    assert.ok(!styleOut.slice(7, -8).toLowerCase().includes('</style'));
+
+    const scriptOut = renderToString(
+      h('script', null, 'if (a < b && c > d) { const s = "</SCRIPT><!--"; }'),
+    );
+    assert.equal(scriptOut, '<script>if (a < b && c > d) { const s = "<\\/SCRIPT><\\!--"; }</script>');
+    assert.ok(!scriptOut.includes('&lt;'));
+    assert.ok(!scriptOut.slice(8, -9).toLowerCase().includes('</script'));
+  });
+});

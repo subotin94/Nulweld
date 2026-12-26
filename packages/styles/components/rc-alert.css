@@ -1,0 +1,129 @@
+/* Compiled from @resolve-components/theme: alert/rc-alert.scss */
+@layer rc.reset, rc.tokens, rc.base, rc.components;
+
+@layer rc.components {
+  rc-alert {
+    display: block;
+  }
+  .rc-alert {
+    display: flex;
+    align-items: center;
+    gap: var(--alert-gap);
+    padding: var(--alert-padding);
+    border-radius: var(--alert-border-radius);
+    border: 1px solid transparent;
+    font-size: var(--alert-font-size);
+    line-height: 1.5;
+  }
+  .rc-alert-icon {
+    flex-shrink: 0;
+    font-size: 1.125rem;
+    margin-top: 0.05em;
+  }
+  .rc-alert-body {
+    flex: 1;
+    min-width: 0;
+  }
+  .rc-alert-title {
+    margin: 0 0 0.25rem;
+    font-size: var(--alert-title-font-size);
+    font-weight: var(--alert-title-font-weight);
+    line-height: 1.4;
+  }
+  .rc-alert-message {
+    margin: 0;
+  }
+  .rc-alert-retry {
+    margin-left: auto;
+    flex-shrink: 0;
+  }
+  .rc-alert-close {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: none;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    opacity: 0.6;
+    font-size: var(--alert-close-size);
+    color: inherit;
+    border-radius: var(--radius-sm);
+    line-height: 1;
+    margin-top: 0.05em;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .rc-alert-close {
+      transition: opacity var(--transition-duration-medium) var(--transition-timing);
+    }
+  }
+  .rc-alert-close:hover {
+    opacity: 1;
+  }
+  .rc-alert-close:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+    opacity: 1;
+  }
+  .rc-alert-info.rc-alert-subtle {
+    background: var(--alert-info-subtle-background);
+    color: var(--alert-info-subtle-color);
+    border-color: var(--alert-info-subtle-border);
+  }
+  .rc-alert-info.rc-alert-filled {
+    background: var(--alert-info-filled-background);
+    color: var(--alert-info-filled-color);
+    border-color: var(--alert-info-filled-border);
+  }
+  .rc-alert-info.rc-alert-outline {
+    background: var(--alert-info-outline-background);
+    color: var(--alert-info-outline-color);
+    border-color: var(--alert-info-outline-border);
+  }
+  .rc-alert-success.rc-alert-subtle {
+    background: var(--alert-success-subtle-background);
+    color: var(--alert-success-subtle-color);
+    border-color: var(--alert-success-subtle-border);
+  }
+  .rc-alert-success.rc-alert-filled {
+    background: var(--alert-success-filled-background);
+    color: var(--alert-success-filled-color);
+    border-color: var(--alert-success-filled-border);
+  }
+  .rc-alert-success.rc-alert-outline {
+    background: var(--alert-success-outline-background);
+    color: var(--alert-success-outline-color);
+    border-color: var(--alert-success-outline-border);
+  }
+  .rc-alert-warning.rc-alert-subtle {
+    background: var(--alert-warning-subtle-background);
+    color: var(--alert-warning-subtle-color);
+    border-color: var(--alert-warning-subtle-border);
+  }
+  .rc-alert-warning.rc-alert-filled {
+    background: var(--alert-warning-filled-background);
+    color: var(--alert-warning-filled-color);
+    border-color: var(--alert-warning-filled-border);
+  }
+  .rc-alert-warning.rc-alert-outline {
+    background: var(--alert-warning-outline-background);
+    color: var(--alert-warning-outline-color);
+    border-color: var(--alert-warning-outline-border);
+  }
+  .rc-alert-danger.rc-alert-subtle {
+    background: var(--alert-danger-subtle-background);
+    color: var(--alert-danger-subtle-color);
+    border-color: var(--alert-danger-subtle-border);
+  }
+  .rc-alert-danger.rc-alert-filled {
+    background: var(--alert-danger-filled-background);
+    color: var(--alert-danger-filled-color);
+    border-color: var(--alert-danger-filled-border);
+  }
+  .rc-alert-danger.rc-alert-outline {
+    background: var(--alert-danger-outline-background);
+    color: var(--alert-danger-outline-color);
+    border-color: var(--alert-danger-outline-border);
+  }
+}

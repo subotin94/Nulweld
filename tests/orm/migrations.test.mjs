@@ -1,0 +1,747 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import {
+  DataSource,
+  defineEntity,
+  col,
+  index,
+  sql,
+  SchemaBuilder,
+  MigrationRunner,
+  generateMigration,
+  runSeeders,
+  introspectDatabase,
+  ProductionSyncError,
+  MigrationError,
+  MysqlDialect,
+  PostgresDialect,
+  adaptMysql2Pool,
+  adaptPgPool,
+} from '../../packages/orm/index.js';
+
+describe('@nulweld/orm — Synchronize, SchemaBuilder, Migrations, Hybrid Diff Generator & Seeders', () => {
+  it('blocks synchronize in NODE_ENV=production unless allowUnsafeProductionSync: true', async () => {
+    const prevEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+
+    const SimpleEntity = defineEntity({
+      name: 'Simple',
+      table: 'simples',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        name: col.varchar(50).notNull(),
+      },
+    });
+
+    try {
+      const dsBlocked = new DataSource({
+        type: 'sqlite',
+        database: ':memory:',
+        entities: [SimpleEntity],
+        synchronize: true,
+      });
+      await assert.rejects(() => dsBlocked.initialize(), ProductionSyncError);
+
+      // Explicit override succeeds
+      const dsAllowed = new DataSource({
+        type: 'sqlite',
+        database: ':memory:',
+        entities: [SimpleEntity],
+        synchronize: true,
+        allowUnsafeProductionSync: true,
+      });
+      await dsAllowed.initialize();
+      assert.equal(await dsAllowed.getRepository(SimpleEntity).count(), 0);
+      await dsAllowed.destroy();
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = prevEnv;
+      }
+    }
+  });
+
+  it('runs incremental synchronize adding newly declared columns and indexes without losing data', async () => {
+    const V1 = defineEntity({
+      name: 'Widget',
+      table: 'widgets',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        name: col.varchar(80).notNull(),
+      },
+    });
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [V1],
+      synchronize: true,
+    });
+    await ds.initialize();
+
+    try {
+      await ds.getRepository(V1).save({ name: 'Gear' });
+
+      // Evolve entity with a new column + index
+      const V2 = defineEntity({
+        name: 'Widget',
+        table: 'widgets',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          name: col.varchar(80).notNull(),
+          sku: col.varchar(40).nullable(),
+        },
+        indexes: () => [index('idx_widgets_sku', ['sku'])],
+      });
+      ds._entitiesList = [V2];
+      const syncRes = await ds.synchronize();
+      assert.equal(syncRes.diff.columnsToAdd.length, 1);
+      assert.equal(syncRes.diff.indexesToAdd.length, 1);
+
+      const snapshot = await introspectDatabase(ds.driver);
+      assert.ok(snapshot.tables.widgets.columns.sku);
+      assert.ok(snapshot.tables.widgets.indexes.idx_widgets_sku);
+      const existing = await ds.getRepository(V2).find();
+      assert.equal(existing.length, 1);
+      assert.equal(existing[0].name, 'Gear');
+    } finally {
+      await ds.destroy();
+    }
+  });
+
+  it('executes versioned migrations via _nulweld_migrations (up, down, status, SHA-256 checksum drift detection, data migrations)', async () => {
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+    });
+    await ds.initialize();
+
+    try {
+      const m1 = {
+        name: '20260101000001_create_accounts',
+        async up(schema) {
+          schema.createTable('bank_accounts', (t) => {
+            t.uuid('id').primaryKey();
+            t.varchar('owner', 100).notNull();
+            t.int('balance').notNull().default(0);
+            t.index('idx_bank_owner', ['owner']);
+          });
+        },
+        async down(schema) {
+          schema.dropTable('bank_accounts');
+        },
+      };
+
+      const m2 = {
+        name: '20260101000002_seed_system_account',
+        async up(schema) {
+          schema.raw(
+            sql`INSERT INTO ${sql.ident('bank_accounts')} (${sql.ident('id')}, ${sql.ident('owner')}, ${sql.ident('balance')}) VALUES (${'sys-1'}, ${'Treasury'}, ${1000})`
+          );
+        },
+        async down(schema) {
+          schema.raw(
+            sql`DELETE FROM ${sql.ident('bank_accounts')} WHERE ${sql.ident('id')} = ${'sys-1'}`
+          );
+        },
+      };
+
+      const runner = new MigrationRunner(ds, [m2, m1]); // intentionally unsorted to test deterministic ordering
+
+      const statusBefore = await runner.status();
+      assert.equal(statusBefore.applied.length, 0);
+      assert.deepStrictEqual(
+        statusBefore.pending.map((p) => p.name),
+        ['20260101000001_create_accounts', '20260101000002_seed_system_account']
+      );
+
+      const upRes = await runner.up();
+      assert.equal(upRes.applied.length, 2);
+      assert.equal(upRes.applied[0].checksum.length, 64); // SHA-256 hex
+
+      const rows = await ds.query('SELECT * FROM bank_accounts');
+      assert.equal(rows.rows.length, 1);
+      assert.equal(rows.rows[0].owner, 'Treasury');
+
+      // Re-running up() is a safe no-op
+      const upAgain = await runner.up();
+      assert.equal(upAgain.applied.length, 0);
+
+      // Tampering with an applied migration triggers checksum drift error!
+      const tamperedM1 = {
+        ...m1,
+        async up(schema) {
+          schema.createTable('bank_accounts', (t) => {
+            t.uuid('id').primaryKey();
+            t.varchar('owner', 200).notNull(); // modified!
+          });
+        },
+      };
+      const tamperedRunner = new MigrationRunner(ds, [tamperedM1, m2]);
+      await assert.rejects(() => tamperedRunner.up(), MigrationError);
+
+      // Revert last migration (m2)
+      const down1 = await runner.down({ steps: 1 });
+      assert.deepStrictEqual(
+        down1.reverted.map((r) => r.name),
+        ['20260101000002_seed_system_account']
+      );
+      assert.equal((await ds.query('SELECT * FROM bank_accounts')).rows.length, 0);
+
+      // Revert first migration (m1)
+      const down2 = await runner.down({ steps: 1 });
+      assert.deepStrictEqual(
+        down2.reverted.map((r) => r.name),
+        ['20260101000001_create_accounts']
+      );
+      const snapAfter = await introspectDatabase(ds.driver);
+      assert.equal(snapAfter.tables.bank_accounts, undefined);
+    } finally {
+      await ds.destroy();
+    }
+  });
+
+  it('generates executable migrations via hybrid snapshot diff and live-DB diff (generateMigration)', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nulweld-orm-mig-'));
+    const snapshotPath = path.join(tmpDir, '.nulweld-orm-snapshot.json');
+    const migrationsDir = path.join(tmpDir, 'migrations');
+
+    const InvoiceV1 = defineEntity({
+      name: 'Invoice',
+      table: 'invoices',
+      columns: {
+        id: col.uuid().primaryKey().generated('uuidv7'),
+        number: col.varchar(40).notNull().unique(),
+        total: col.decimal(12, 2).default('0.00'),
+      },
+      indexes: () => [index('idx_invoices_number', ['number'])],
+    });
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [InvoiceV1],
+    });
+    await ds.initialize();
+
+    try {
+      // 1. Offline snapshot diff (initial migration)
+      const gen1 = await generateMigration({
+        name: 'init_invoices',
+        dataSource: ds,
+        entities: [InvoiceV1],
+        snapshotPath,
+        outputDir: migrationsDir,
+        format: 'mjs',
+        timestamp: '20260201000001',
+      });
+      assert.equal(gen1.hasChanges, true);
+      assert.ok(gen1.filePath);
+      assert.ok(gen1.code.includes('schema.createTable("invoices"'));
+      assert.ok(gen1.code.includes('schema.dropTable("invoices")'));
+
+      // 2. Unchanged entities -> hasChanges: false
+      const genNoop = await generateMigration({
+        name: 'noop',
+        dataSource: ds,
+        entities: [InvoiceV1],
+        snapshotPath,
+        format: 'mjs',
+      });
+      assert.equal(genNoop.hasChanges, false);
+
+      // 3. Evolve entity -> incremental snapshot diff migration
+      const InvoiceV2 = defineEntity({
+        name: 'Invoice',
+        table: 'invoices',
+        columns: {
+          id: col.uuid().primaryKey().generated('uuidv7'),
+          number: col.varchar(40).notNull().unique(),
+          total: col.decimal(12, 2).default('0.00'),
+          notes: col.text().nullable(),
+        },
+        indexes: () => [
+          index('idx_invoices_number', ['number']),
+          index('idx_invoices_total', ['total']),
+        ],
+      });
+
+      const gen2 = await generateMigration({
+        name: 'add_invoice_notes',
+        dataSource: ds,
+        entities: [InvoiceV2],
+        snapshotPath,
+        outputDir: migrationsDir,
+        format: 'mjs',
+        timestamp: '20260201000002',
+      });
+      assert.equal(gen2.hasChanges, true);
+      assert.ok(gen2.code.includes('schema.addColumn("invoices", "notes"'));
+      assert.ok(gen2.code.includes('schema.addIndex("invoices", "idx_invoices_total"'));
+      assert.ok(gen2.code.includes('schema.dropColumn("invoices", "notes")'));
+
+      // Dynamically import and EXECUTE both generated migrations (up AND down!) against live SQLite
+      const mod1 = (await import(pathToFileURL(gen1.filePath).href)).default;
+      const mod2 = (await import(pathToFileURL(gen2.filePath).href)).default;
+
+      const upRes = await ds.runMigrations({ migrations: [mod1, mod2] });
+      assert.equal(upRes.applied.length, 2);
+
+      const liveSnap = await introspectDatabase(ds.driver);
+      assert.ok(liveSnap.tables.invoices);
+      assert.ok(liveSnap.tables.invoices.columns.notes);
+      assert.ok(liveSnap.tables.invoices.indexes.idx_invoices_total);
+
+      // 4. Live-DB diff mode (`fromDb: true`) detects newly added column directly from live DB
+      const InvoiceV3 = defineEntity({
+        name: 'Invoice',
+        table: 'invoices',
+        columns: {
+          id: col.uuid().primaryKey().generated('uuidv7'),
+          number: col.varchar(40).notNull().unique(),
+          total: col.decimal(12, 2).default('0.00'),
+          notes: col.text().nullable(),
+          currency: col.varchar(3).default('USD'),
+        },
+      });
+      const genFromDb = await generateMigration({
+        name: 'add_currency',
+        dataSource: ds,
+        entities: [InvoiceV3],
+        fromDb: true,
+        format: 'ts',
+      });
+      assert.equal(genFromDb.hasChanges, true);
+      assert.equal(genFromDb.diff.columnsToAdd.length, 1);
+      assert.equal(genFromDb.diff.columnsToAdd[0].column.columnName, 'currency');
+
+      // Revert both generated migrations cleanly
+      const rev = await ds.revertLastMigration({ migrations: [mod1, mod2], steps: 2 });
+      assert.equal(rev.reverted.length, 2);
+      const afterRevert = await introspectDatabase(ds.driver);
+      assert.equal(afterRevert.tables.invoices, undefined);
+    } finally {
+      await ds.destroy();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('runs idempotent database seeders with once tracking and transactional execution', async () => {
+    const SettingEntity = defineEntity({
+      name: 'Setting',
+      table: 'settings',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        key: col.varchar(64).notNull().unique(),
+        value: col.varchar(255).notNull(),
+      },
+    });
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [SettingEntity],
+      synchronize: true,
+    });
+    await ds.initialize();
+
+    try {
+      let oneTimeCalls = 0;
+      let idempotentCalls = 0;
+
+      const seeders = [
+        {
+          name: 'seed_initial_settings',
+          once: true,
+          async run({ getRepository }) {
+            oneTimeCalls += 1;
+            await getRepository(SettingEntity).insert({ key: 'app.name', value: 'Resolve ERP' });
+          },
+        },
+        {
+          name: 'seed_upsert_defaults',
+          async run({ getRepository }) {
+            idempotentCalls += 1;
+            await getRepository(SettingEntity).upsert({ key: 'theme', value: 'fluent-light' }, ['key']);
+          },
+        },
+      ];
+
+      const run1 = await runSeeders(ds, seeders);
+      assert.deepStrictEqual(run1.executed, ['seed_initial_settings', 'seed_upsert_defaults']);
+      assert.deepStrictEqual(run1.skipped, []);
+
+      // Re-running skips the `once: true` seeder and safely re-runs the idempotent upsert seeder
+      const run2 = await runSeeders(ds, seeders);
+      assert.deepStrictEqual(run2.executed, ['seed_upsert_defaults']);
+      assert.deepStrictEqual(run2.skipped, ['seed_initial_settings']);
+
+      assert.equal(oneTimeCalls, 1);
+      assert.equal(idempotentCalls, 2);
+      assert.equal(await ds.getRepository(SettingEntity).count(), 2);
+
+      // Direct SchemaBuilder standalone test
+      const sb = new SchemaBuilder(ds.dialect);
+      sb.createTable('audit_log', (t) => {
+        t.int('id').primaryKey().autoIncrement();
+        t.text('msg').notNull();
+      });
+      assert.equal(sb.toSql().length, 1);
+      await sb.execute(ds);
+      const snap = await introspectDatabase(ds.driver);
+      assert.ok(snap.tables.audit_log);
+    } finally {
+      await ds.destroy();
+    }
+  });
+
+  it('hardens SchemaBuilder (MySQL table-level FKs, backslash default escaping, FK action allowlist, partial index WHERE, schema qualification)', () => {
+    const mySb = new SchemaBuilder(new MysqlDialect());
+    mySb.createTable(
+      'orders',
+      (t) => {
+        t.uuid('id').primaryKey();
+        t.uuid('customer_id').notNull().references('customers', 'id', { onDelete: 'CASCADE', onUpdate: 'RESTRICT' });
+        t.varchar('path', 64).notNull().default('C:\\data\\it\'s');
+        t.index('idx_orders_active', ['customer_id'], { unique: true, where: 'deleted_at IS NULL' });
+      },
+      { schema: 'sales' }
+    );
+    const myStmts = mySb.toSql();
+    // MySQL omits inline REFERENCES and emits table-level FOREIGN KEY constraint
+    assert.ok(!myStmts[0].sql.includes('`customer_id` CHAR(36) NOT NULL REFERENCES'));
+    assert.ok(myStmts[0].sql.includes('FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT'));
+    // MySQL backslash + single-quote default escaping
+    assert.ok(myStmts[0].sql.includes("DEFAULT 'C:\\\\data\\\\it''s'"));
+    // Schema-qualified table name
+    assert.ok(myStmts[0].sql.includes('CREATE TABLE IF NOT EXISTS `sales`.`orders`'));
+    // MySQL omits unsupported partial index WHERE syntax
+    assert.ok(!myStmts[1].sql.includes('WHERE deleted_at IS NULL'));
+
+    // Postgres & SQLite preserve partial index WHERE clauses and table-level FK refSchema accurately
+    const pgSb = new SchemaBuilder(new PostgresDialect());
+    pgSb.createTable(
+      'orders',
+      (t) => {
+        t.uuid('id').primaryKey();
+        t.uuid('customer_id').notNull();
+        t.foreignKey('customer_id', 'customers', 'id', { refSchema: 'crm', onDelete: 'CASCADE' });
+        t.unique('idx_orders_active', ['customer_id'], { where: 'deleted_at IS NULL' });
+      },
+      { schema: 'sales' }
+    );
+    const pgStmts = pgSb.toSql();
+    assert.ok(pgStmts[0].sql.includes('CREATE TABLE IF NOT EXISTS "sales"."orders"'));
+    assert.ok(pgStmts[0].sql.includes('FOREIGN KEY ("customer_id") REFERENCES "crm"."customers" ("id") ON DELETE CASCADE'));
+    assert.ok(pgStmts[1].sql.includes('CREATE UNIQUE INDEX IF NOT EXISTS "idx_orders_active" ON "sales"."orders" ("customer_id") WHERE deleted_at IS NULL'));
+
+    // Invalid ON DELETE / ON UPDATE actions rejected against allowlist
+    const badSb = new SchemaBuilder(new PostgresDialect());
+    assert.throws(
+      () =>
+        badSb.createTable('evil', (t) => {
+          t.int('id').primaryKey();
+          t.int('p_id').references('parents', 'id', { onDelete: 'CASCADE; DROP TABLE users--' });
+        }),
+      RangeError
+    );
+  });
+
+  it('introspects PKs, indexes, and FKs on Postgres & MySQL so a 2nd MySQL synchronize() is a no-op, and passes Date for MySQL applied_at', async () => {
+    const ParentEntity = defineEntity({
+      name: 'Org',
+      table: 'orgs',
+      columns: {
+        id: col.uuid().primaryKey().generated('uuidv7'),
+        slug: col.varchar(64).notNull(),
+      },
+      indexes: () => [index('idx_orgs_slug', ['slug'], { unique: true })],
+    });
+
+    // Mock MySQL driver answering information_schema queries after first sync
+    let synced = false;
+    const executedSql = [];
+    const mockMysqlPool = {
+      async execute(text, params) {
+        executedSql.push({ text, params });
+        if (text.includes('CREATE TABLE') && text.includes('orgs')) {
+          synced = true;
+          return [{ affectedRows: 0 }, []];
+        }
+        if (text.includes('GET_LOCK')) {
+          return [[{ acquired: 1 }], []];
+        }
+        if (text.includes('RELEASE_LOCK')) {
+          return [[{ released: 1 }], []];
+        }
+        if (text.includes('information_schema.tables')) {
+          return [synced ? [{ name: 'orgs', table_name: 'orgs' }] : [], []];
+        }
+        if (text.includes('information_schema.columns')) {
+          return [[
+            { COLUMN_NAME: 'id', DATA_TYPE: 'char', IS_NULLABLE: 'NO', COLUMN_DEFAULT: null, COLUMN_KEY: 'PRI' },
+            { COLUMN_NAME: 'slug', DATA_TYPE: 'varchar', IS_NULLABLE: 'NO', COLUMN_DEFAULT: null, COLUMN_KEY: 'UNI' },
+          ], []];
+        }
+        if (text.includes('information_schema.statistics')) {
+          return [[
+            { INDEX_NAME: 'idx_orgs_slug', COLUMN_NAME: 'slug', NON_UNIQUE: 0, SEQ_IN_INDEX: 1 },
+          ], []];
+        }
+        if (text.includes('information_schema.key_column_usage')) {
+          return [[], []];
+        }
+        return [[], []];
+      },
+      async getConnection() {
+        return {
+          execute: (t, p) => mockMysqlPool.execute(t, p),
+          query: (t, p) => mockMysqlPool.execute(t, p),
+          async beginTransaction() {},
+          async commit() {},
+          async rollback() {},
+          release() {},
+        };
+      },
+      async end() {},
+    };
+
+    const myDs = new DataSource({
+      type: 'custom',
+      driver: adaptMysql2Pool(mockMysqlPool),
+      entities: [ParentEntity],
+    });
+    await myDs.initialize();
+    const sync1 = await myDs.synchronize();
+    assert.ok(sync1.executedStatements >= 2);
+    // 2nd synchronize() MUST introspect existing idx_orgs_slug & PK and execute 0 statements!
+    const sync2 = await myDs.synchronize();
+    assert.equal(sync2.diff.hasChanges, false);
+    assert.equal(sync2.executedStatements, 0);
+
+    // MySQL MigrationRunner.up() and runSeeders() pass Date objects (not ISO strings) for applied_at / executed_at
+    const runner = new MigrationRunner(myDs, [
+      {
+        name: '20260301000001_noop',
+        async up() {},
+      },
+    ]);
+    await runner.up();
+    const migInsert = executedSql.find((e) => e.text.includes('INSERT INTO `_nulweld_migrations`'));
+    assert.ok(migInsert, 'Expected migration insert');
+    assert.ok(migInsert.params[2] instanceof Date, 'MySQL applied_at must be a Date instance');
+
+    await runSeeders(myDs, [{ name: 'seed_mysql_date', once: true, async run() {} }]);
+    const seedInsert = executedSql.find((e) => e.text.includes('INSERT INTO `_nulweld_seeds`'));
+    assert.ok(seedInsert, 'Expected seed insert');
+    assert.ok(seedInsert.params[1] instanceof Date, 'MySQL executed_at must be a Date instance');
+    await myDs.destroy();
+
+    // Postgres introspectDatabase() populates PKs, indexes, and FKs
+    const mockPgPool = {
+      async query(text) {
+        if (text.includes('GET_LOCK')) {
+          return [[{ acquired: 1 }], []];
+        }
+        if (text.includes('RELEASE_LOCK')) {
+          return [[{ released: 1 }], []];
+        }
+        if (text.includes('information_schema.tables')) {
+          return { rows: [{ name: 'items' }], rowCount: 1 };
+        }
+        if (text.includes('information_schema.columns')) {
+          return {
+            rows: [
+              { column_name: 'id', data_type: 'integer', is_nullable: 'NO', column_default: null },
+              { column_name: 'org_id', data_type: 'uuid', is_nullable: 'NO', column_default: null },
+            ],
+            rowCount: 2,
+          };
+        }
+        if (text.includes("constraint_type = 'PRIMARY KEY'")) {
+          return { rows: [{ column_name: 'id' }], rowCount: 1 };
+        }
+        if (text.includes('pg_index')) {
+          return {
+            rows: [{ index_name: 'idx_items_org', is_unique: false, column_name: 'org_id', ord: 1 }],
+            rowCount: 1,
+          };
+        }
+        if (text.includes("constraint_type = 'FOREIGN KEY'")) {
+          return {
+            rows: [{ column_name: 'org_id', ref_table: 'orgs', ref_column: 'id', delete_rule: 'CASCADE', update_rule: 'NO ACTION' }],
+            rowCount: 1,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+      async end() {},
+    };
+    const pgSnap = await introspectDatabase(adaptPgPool(mockPgPool));
+    assert.equal(pgSnap.tables.items.columns.id.primary, true);
+    assert.ok(pgSnap.tables.items.indexes.idx_items_org);
+    assert.deepEqual(pgSnap.tables.items.indexes.idx_items_org.columns, ['org_id']);
+    assert.equal(pgSnap.tables.items.foreignKeys.length, 1);
+    assert.equal(pgSnap.tables.items.foreignKeys[0].refTable, 'orgs');
+  });
+
+  it('runs MigrationRunner data migrations using ctx.dataSource.getRepository() and sql fragments without SQLite deadlock and rolls back atomically', async () => {
+    const NoteEntity = defineEntity({
+      name: 'MigNote',
+      table: 'mig_notes',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        body: col.varchar(100).notNull(),
+      },
+    });
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [NoteEntity],
+    });
+    await ds.initialize();
+
+    try {
+      const m1 = {
+        name: '20260401000001_create_and_seed_via_repo',
+        async up(schema, ctx) {
+          schema.createTable('mig_notes', (t) => {
+            t.int('id').primaryKey().autoIncrement();
+            t.varchar('body', 100).notNull();
+          });
+          await schema.execute(ctx.connection);
+          // Calling ctx.dataSource.getRepository() inside migration must enlist in ambient tx (NO SQLite deadlock!)
+          await ctx.dataSource.getRepository(NoteEntity).save({ body: 'from-dataSource-repo' });
+          // And ctx.execute(sql`...`) supports SqlFragment directly
+          await ctx.execute(sql`INSERT INTO ${sql.ident('mig_notes')} (${sql.ident('body')}) VALUES (${'from-sql-fragment'})`);
+        },
+        async down(schema) {
+          schema.dropTable('mig_notes');
+        },
+      };
+
+      const m2Failing = {
+        name: '20260401000002_atomic_rollback_check',
+        async up(_schema, ctx) {
+          await ctx.dataSource.getRepository(NoteEntity).save({ body: 'must-roll-back' });
+          throw new Error('simulated migration crash');
+        },
+      };
+
+      await ds.runMigrations({ migrations: [m1] });
+      const notes = await ds.getRepository(NoteEntity).find({ order: { id: 'ASC' } });
+      assert.deepEqual(notes.map((n) => n.body), ['from-dataSource-repo', 'from-sql-fragment']);
+
+      // Failing data migration must roll back the repo.save() write atomically!
+      await assert.rejects(() => ds.runMigrations({ migrations: [m1, m2Failing] }), MigrationError);
+      const afterCrash = await ds.getRepository(NoteEntity).find({ order: { id: 'ASC' } });
+      assert.deepEqual(afterCrash.map((n) => n.body), ['from-dataSource-repo', 'from-sql-fragment']);
+    } finally {
+      await ds.destroy();
+    }
+  });
+
+  it('preserves full column metadata, partial indexes, schema, and custom-kind fallback in generateMigration()', async () => {
+    const ParentRef = defineEntity({
+      name: 'RefParent',
+      table: 'ref_parents',
+      schema: 'core',
+      columns: {
+        id: col.uuid().primaryKey().generated('uuidv7'),
+      },
+    });
+    const RichEntity = defineEntity({
+      name: 'RichItem',
+      table: 'rich_items',
+      schema: 'core',
+      columns: {
+        id: col.uuid().primaryKey().generated('uuidv7'),
+        status: col.enum(['draft', 'live']).default('draft'),
+        version: col.version(),
+        deletedAt: col.deletedAt(),
+      },
+      relations: (r) => ({
+        parent: r.manyToOne(() => ParentRef, { foreignKey: 'parentId', onDelete: 'CASCADE' }),
+      }),
+      indexes: () => [index('idx_rich_live', ['status'], { unique: true, where: 'deleted_at IS NULL' })],
+    });
+
+    const gen = await generateMigration({
+      name: 'rich_schema',
+      entities: [ParentRef, RichEntity],
+      dialect: new PostgresDialect(),
+      format: 'mjs',
+      timestamp: '20260401000010',
+    });
+    assert.equal(gen.hasChanges, true);
+    assert.ok(gen.code.includes('schema: "core"'));
+    assert.ok(gen.code.includes('enum("status", ["draft","live"])'));
+    assert.ok(gen.code.includes('.references("ref_parents", "id"'));
+    assert.ok(gen.code.includes('"where":"deleted_at IS NULL"'));
+    assert.ok(gen.code.includes('t.version("version")'));
+    assert.ok(gen.code.includes('t.deletedAt("deleted_at")'));
+    // down() preserves { schema } on dropTable!
+    assert.ok(gen.code.includes('schema.dropTable("rich_items", { schema: "core" })'));
+    assert.ok(gen.code.includes('schema.dropTable("ref_parents", { schema: "core" })'));
+
+    // Incremental add & drop against schema-qualified previous snapshot preserves { schema } on both up() and down()
+    const RichEntityV2 = defineEntity({
+      name: 'RichItem',
+      table: 'rich_items',
+      schema: 'core',
+      columns: {
+        id: col.uuid().primaryKey().generated('uuidv7'),
+        status: col.enum(['draft', 'live']).default('draft'),
+        notes: col.text().nullable(),
+      },
+      indexes: () => [index('idx_rich_notes', ['notes'])],
+    });
+    const genDiffSchema = await generateMigration({
+      name: 'evolve_rich_schema',
+      entities: [RichEntityV2],
+      dialect: new PostgresDialect(),
+      previousSnapshot: gen.snapshot,
+      format: 'mjs',
+      timestamp: '20260401000010b',
+    });
+    assert.ok(genDiffSchema.code.includes('schema.addColumn("rich_items", "notes"'));
+    assert.ok(genDiffSchema.code.includes('schema.dropColumn("rich_items", "notes", { schema: "core" })'));
+    assert.ok(genDiffSchema.code.includes('schema.dropIndex("idx_rich_notes", "rich_items", { schema: "core" })'));
+    assert.ok(genDiffSchema.code.includes('schema.dropIndex("idx_rich_live", "rich_items", { schema: "core" })'));
+    assert.ok(genDiffSchema.code.includes('schema.dropColumn("rich_items", "version", { schema: "core" })'));
+    assert.ok(genDiffSchema.code.includes('schema.dropTable("ref_parents", { schema: "core" })'));
+
+    // Custom / unknown column kind falls back to t.column(name, config) instead of invalid t.<kind>()
+    const customGen = await generateMigration({
+      name: 'custom_kind',
+      entities: [],
+      dialect: new PostgresDialect(),
+      previousSnapshot: { version: 1, dialect: 'postgres', tables: {} },
+      format: 'mjs',
+      timestamp: '20260401000011',
+    });
+    assert.equal(customGen.hasChanges, false);
+    const CustomKindEntity = defineEntity({
+      name: 'CustomKind',
+      table: 'custom_kinds',
+      columns: {
+        id: col.int().primaryKey(),
+        vec: { kind: 'vector', nullable: true },
+      },
+    });
+    const customGen2 = await generateMigration({
+      name: 'custom_kind_col',
+      entities: [CustomKindEntity],
+      dialect: new PostgresDialect(),
+      format: 'mjs',
+      timestamp: '20260401000012',
+    });
+    assert.ok(customGen2.code.includes('t.column("vec"'));
+  });
+});

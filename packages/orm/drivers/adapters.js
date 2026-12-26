@@ -1,0 +1,298 @@
+// @ts-check
+import { createPostgresDialect } from '../dialects/postgres-dialect.js';
+import { createMysqlDialect } from '../dialects/mysql-dialect.js';
+import { assertSafeIdentifier } from '../utils.js';
+
+const ALLOWED_ISOLATION_LEVELS = new Set([
+  'READ UNCOMMITTED',
+  'READ COMMITTED',
+  'REPEATABLE READ',
+  'SERIALIZABLE',
+]);
+
+/**
+ * Validates an optional transaction isolation level against SQL-standard allowlist.
+ * @param {string | undefined} raw
+ * @returns {string | null}
+ */
+function normalizeIsolationLevel(raw) {
+  if (!raw) return null;
+  const level = String(raw).toUpperCase().trim();
+  if (!ALLOWED_ISOLATION_LEVELS.has(level)) {
+    throw new Error(`Invalid transaction isolation level: ${raw}`);
+  }
+  return level;
+}
+
+/**
+ * Adapts an external `pg.Pool` (or compatible object with `.query`, `.connect`, `.end`)
+ * into a `@nulweld/orm` `DatabaseDriver` with zero static external dependencies.
+ *
+ * @param {any} pool
+ * @param {{ dialect?: any }} [options]
+ */
+export function adaptPgPool(pool, options = {}) {
+  if (!pool || typeof pool.query !== 'function') {
+    throw new TypeError('adaptPgPool(pool) requires an object with a query(sql, params) method');
+  }
+  const dialect = options.dialect ?? createPostgresDialect();
+
+  /** @param {any} client */
+  function wrapClient(client) {
+    const conn = {
+      _released: false,
+      _rawClient: client,
+      _assertActive() {
+        if (this._released) {
+          throw new Error('Cannot use a PostgreSQL connection after it has been released');
+        }
+      },
+      async query(sql, params = []) {
+        this._assertActive();
+        const res = await client.query(sql, params);
+        return {
+          rows: res.rows ?? [],
+          rowCount: res.rowCount ?? (res.rows ? res.rows.length : 0),
+          fields: res.fields,
+        };
+      },
+      async execute(sql, params = []) {
+        this._assertActive();
+        const res = await client.query(sql, params);
+        return {
+          rowCount: res.rowCount ?? 0,
+        };
+      },
+      /** @param {{ isolationLevel?: string }} [beginOpts] */
+      async begin(beginOpts) {
+        this._assertActive();
+        const level = normalizeIsolationLevel(beginOpts?.isolationLevel);
+        await client.query(level ? `BEGIN ISOLATION LEVEL ${level}` : 'BEGIN');
+      },
+      async commit() {
+        this._assertActive();
+        await client.query('COMMIT');
+      },
+      async rollback() {
+        this._assertActive();
+        await client.query('ROLLBACK');
+      },
+      async savepoint(name) {
+        this._assertActive();
+        await client.query(`SAVEPOINT ${dialect.quoteIdent(assertSafeIdentifier(name))}`);
+      },
+      async releaseSavepoint(name) {
+        this._assertActive();
+        await client.query(`RELEASE SAVEPOINT ${dialect.quoteIdent(assertSafeIdentifier(name))}`);
+      },
+      async rollbackToSavepoint(name) {
+        this._assertActive();
+        await client.query(`ROLLBACK TO SAVEPOINT ${dialect.quoteIdent(assertSafeIdentifier(name))}`);
+      },
+      async [Symbol.asyncDispose]() {
+        driver.releaseConnection(this);
+      },
+    };
+    return conn;
+  }
+
+  const driver = {
+    dialect,
+    async connect() {
+      // External pool connects lazily or is already initialized
+    },
+    async close() {
+      if (typeof pool.end === 'function') {
+        await pool.end();
+      }
+    },
+    async query(sql, params = []) {
+      const res = await pool.query(sql, params);
+      return {
+        rows: res.rows ?? [],
+        rowCount: res.rowCount ?? (res.rows ? res.rows.length : 0),
+        fields: res.fields,
+      };
+    },
+    async execute(sql, params = []) {
+      const res = await pool.query(sql, params);
+      return {
+        rowCount: res.rowCount ?? 0,
+      };
+    },
+    async acquireConnection() {
+      if (typeof pool.connect !== 'function') {
+        throw new TypeError('pg Pool does not expose connect() for transaction checkout');
+      }
+      const client = await pool.connect();
+      return wrapClient(client);
+    },
+    releaseConnection(conn) {
+      if (!conn || conn._released) return;
+      conn._released = true;
+      if (conn._rawClient && typeof conn._rawClient.release === 'function') {
+        conn._rawClient.release();
+      }
+    },
+    async ping() {
+      try {
+        await pool.query('SELECT 1');
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async [Symbol.asyncDispose]() {
+      await this.close();
+    },
+  };
+  return driver;
+}
+
+/**
+ * Adapts an external `mysql2/promise` Pool (or compatible object with `.execute`/`.query`, `.getConnection`, `.end`)
+ * into a `@nulweld/orm` `DatabaseDriver` with zero static external dependencies.
+ *
+ * @param {any} pool
+ * @param {{ dialect?: any }} [options]
+ */
+export function adaptMysql2Pool(pool, options = {}) {
+  if (!pool || (typeof pool.execute !== 'function' && typeof pool.query !== 'function')) {
+    throw new TypeError('adaptMysql2Pool(pool) requires an object with execute() or query()');
+  }
+  const dialect = options.dialect ?? createMysqlDialect();
+
+  /**
+   * @param {any} target
+   * @param {string} sql
+   * @param {unknown[]} params
+   */
+  async function runOn(target, sql, params) {
+    const fn = typeof target.execute === 'function' ? target.execute.bind(target) : target.query.bind(target);
+    const [result, fields] = await fn(sql, params);
+    if (Array.isArray(result)) {
+      return { rows: result, rowCount: result.length, fields };
+    }
+    return {
+      rows: [],
+      rowCount: Number(result?.affectedRows ?? 0),
+      insertId: result?.insertId,
+      fields,
+    };
+  }
+
+  /** @param {any} conn */
+  function wrapConn(conn) {
+    const wrapped = {
+      _released: false,
+      _rawConn: conn,
+      _assertActive() {
+        if (this._released) {
+          throw new Error('Cannot use a MySQL connection after it has been released');
+        }
+      },
+      async query(sql, params = []) {
+        this._assertActive();
+        return runOn(conn, sql, params);
+      },
+      async execute(sql, params = []) {
+        this._assertActive();
+        const res = await runOn(conn, sql, params);
+        return { rowCount: res.rowCount, insertId: res.insertId };
+      },
+      /** @param {{ isolationLevel?: string }} [beginOpts] */
+      async begin(beginOpts) {
+        this._assertActive();
+        const level = normalizeIsolationLevel(beginOpts?.isolationLevel);
+        if (level) {
+          await conn.query(`SET TRANSACTION ISOLATION LEVEL ${level}`);
+        }
+        if (typeof conn.beginTransaction === 'function') {
+          await conn.beginTransaction();
+        } else {
+          await conn.query('START TRANSACTION');
+        }
+      },
+      async commit() {
+        this._assertActive();
+        if (typeof conn.commit === 'function') {
+          await conn.commit();
+        } else {
+          await conn.query('COMMIT');
+        }
+      },
+      async rollback() {
+        this._assertActive();
+        if (typeof conn.rollback === 'function') {
+          await conn.rollback();
+        } else {
+          await conn.query('ROLLBACK');
+        }
+      },
+      async savepoint(name) {
+        this._assertActive();
+        await conn.query(`SAVEPOINT ${dialect.quoteIdent(assertSafeIdentifier(name))}`);
+      },
+      async releaseSavepoint(name) {
+        this._assertActive();
+        await conn.query(`RELEASE SAVEPOINT ${dialect.quoteIdent(assertSafeIdentifier(name))}`);
+      },
+      async rollbackToSavepoint(name) {
+        this._assertActive();
+        await conn.query(`ROLLBACK TO SAVEPOINT ${dialect.quoteIdent(assertSafeIdentifier(name))}`);
+      },
+      async [Symbol.asyncDispose]() {
+        driver.releaseConnection(this);
+      },
+    };
+    return wrapped;
+  }
+
+  const driver = {
+    dialect,
+    async connect() {
+      // Pool connects lazily
+    },
+    async close() {
+      if (typeof pool.end === 'function') {
+        await pool.end();
+      }
+    },
+    async query(sql, params = []) {
+      return runOn(pool, sql, params);
+    },
+    async execute(sql, params = []) {
+      const res = await runOn(pool, sql, params);
+      return { rowCount: res.rowCount, insertId: res.insertId };
+    },
+    async acquireConnection() {
+      if (typeof pool.getConnection !== 'function') {
+        throw new TypeError('mysql2 Pool does not expose getConnection() for transaction checkout');
+      }
+      const conn = await pool.getConnection();
+      return wrapConn(conn);
+    },
+    releaseConnection(conn) {
+      if (!conn || conn._released) return;
+      conn._released = true;
+      if (conn._rawConn && typeof conn._rawConn.release === 'function') {
+        conn._rawConn.release();
+      }
+    },
+    async ping() {
+      try {
+        await runOn(pool, 'SELECT 1', []);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async [Symbol.asyncDispose]() {
+      await this.close();
+    },
+  };
+  return driver;
+}
+
+export const createPgPoolDriver = adaptPgPool;
+export const createMysql2Driver = adaptMysql2Pool;

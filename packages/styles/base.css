@@ -1,0 +1,49 @@
+/* =============================================================================
+ * @nulweld/styles — Base & Global Typography (Compiled from styles/_globals.scss)
+ * ============================================================================= */
+
+@layer rc.reset, rc.tokens, rc.base, rc.components;
+
+@layer rc.base {
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-family-primary);
+    font-size: var(--text-body-font-size);
+    color: var(--text-basic-color);
+    background-color: var(--background-basic-color-1);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  a {
+    color: var(--color-primary-default);
+    text-decoration: none;
+  }
+  h1, h2, h3, h4, h5, h6 {
+    margin-top: 0;
+    font-family: var(--font-family-primary);
+    color: var(--text-basic-color);
+  }
+  h1 {
+    font-size: var(--text-heading-1-font-size);
+    font-weight: var(--text-heading-1-font-weight);
+  }
+  h2 {
+    font-size: var(--text-heading-2-font-size);
+    font-weight: var(--text-heading-2-font-weight);
+  }
+  h3 {
+    font-size: var(--text-heading-3-font-size);
+    font-weight: var(--text-heading-3-font-weight);
+  }
+  h4 {
+    font-size: var(--text-heading-4-font-size);
+    font-weight: var(--text-heading-4-font-weight);
+  }
+  code, pre {
+    font-family: var(--font-family-mono);
+  }
+}

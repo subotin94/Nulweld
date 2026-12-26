@@ -1,0 +1,75 @@
+/* Compiled from @resolve-components/theme: menu/rc-menu.scss */
+@layer rc.reset, rc.tokens, rc.base, rc.components;
+
+@layer rc.components {
+  .rc-menu-panel {
+    background: var(--menu-background);
+    border: 1px solid var(--menu-border-color);
+    border-radius: var(--menu-border-radius);
+    box-shadow: var(--menu-shadow);
+    overflow: hidden;
+    padding: 0.25rem 0;
+    animation: rc-menu-in 120ms ease-out;
+  }
+  .rc-menu-panel:focus {
+    outline: none;
+  }
+  @keyframes rc-menu-in {
+    from {
+      opacity: 0;
+      transform: scale(0.97) translateY(-4px);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1) translateY(0);
+    }
+  }
+  .rc-menu-item {
+    display: block;
+  }
+  .rc-menu-item-btn {
+    all: unset;
+    display: flex;
+    align-items: center;
+    width: 100%;
+    gap: 0.5rem;
+    padding: var(--menu-item-padding);
+    font-family: var(--menu-item-font-family);
+    font-size: var(--menu-item-font-size);
+    color: var(--menu-item-text-color);
+    cursor: pointer;
+    box-sizing: border-box;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .rc-menu-item-btn {
+      transition: background var(--transition-duration-fast) var(--transition-timing);
+    }
+  }
+  .rc-menu-item-btn:hover, .rc-menu-item-btn:focus-visible {
+    background: var(--menu-item-hover-background);
+  }
+  .rc-menu-item-btn:disabled {
+    opacity: var(--menu-item-disabled-opacity);
+    cursor: not-allowed;
+  }
+  .rc-menu-item-danger .rc-menu-item-btn {
+    color: var(--menu-item-danger-color);
+  }
+  .rc-menu-item-icon {
+    font-size: 1rem;
+    flex-shrink: 0;
+    color: var(--menu-icon-color);
+  }
+  .rc-menu-item-danger .rc-menu-item-icon {
+    color: var(--menu-item-danger-color);
+  }
+  .rc-menu-item-label {
+    flex: 1;
+  }
+  .rc-menu-separator {
+    display: block;
+    height: 1px;
+    background: var(--menu-separator-color);
+    margin: 0.25rem 0;
+  }
+}

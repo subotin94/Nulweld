@@ -1,0 +1,122 @@
+/* Compiled from @resolve-components/theme: input/rc-input.scss */
+@layer rc.reset, rc.tokens, rc.base, rc.components;
+
+@layer rc.components {
+  input.rc-input, textarea.rc-input {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+    font-family: var(--input-font-family);
+    font-weight: var(--input-font-weight);
+    font-size: var(--input-md-font-size);
+    color: var(--input-text-color);
+    background: var(--input-background-color);
+    border: 1.5px solid var(--input-border-color);
+    border-radius: var(--input-border-radius);
+    padding: var(--input-md-padding);
+    height: var(--input-md-height);
+    outline: none;
+    appearance: none;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    input.rc-input, textarea.rc-input {
+      transition: border-color var(--transition-duration-fast) var(--transition-timing), box-shadow var(--transition-duration-fast) var(--transition-timing), background var(--transition-duration-fast) var(--transition-timing);
+    }
+  }
+  input.rc-input::placeholder, textarea.rc-input::placeholder {
+    color: var(--input-placeholder-color);
+  }
+  input.rc-input:hover:not(:disabled), textarea.rc-input:hover:not(:disabled) {
+    border-color: var(--input-hover-border-color);
+  }
+  input.rc-input.rc-input-focused:not(:disabled), input.rc-input:focus:not(:disabled), textarea.rc-input.rc-input-focused:not(:disabled), textarea.rc-input:focus:not(:disabled) {
+    border-color: var(--input-focus-border-color);
+    box-shadow: var(--input-focus-shadow);
+  }
+  input.rc-input:disabled, textarea.rc-input:disabled {
+    background: var(--input-disabled-background-color);
+    border-color: var(--input-disabled-border-color);
+    color: var(--input-disabled-text-color);
+    cursor: not-allowed;
+    opacity: 0.7;
+  }
+  input.rc-input.rc-input-sm, textarea.rc-input.rc-input-sm {
+    font-size: var(--input-sm-font-size);
+    padding: var(--input-sm-padding);
+    height: var(--input-sm-height);
+  }
+  input.rc-input.rc-input-md, textarea.rc-input.rc-input-md {
+    font-size: var(--input-md-font-size);
+    padding: var(--input-md-padding);
+    height: var(--input-md-height);
+  }
+  input.rc-input.rc-input-lg, textarea.rc-input.rc-input-lg {
+    font-size: var(--input-lg-font-size);
+    padding: var(--input-lg-padding);
+    height: var(--input-lg-height);
+  }
+  input.rc-input.rc-input-success, textarea.rc-input.rc-input-success {
+    border-color: var(--input-success-border-color);
+  }
+  input.rc-input.rc-input-success.rc-input-focused, input.rc-input.rc-input-success:focus, textarea.rc-input.rc-input-success.rc-input-focused, textarea.rc-input.rc-input-success:focus {
+    box-shadow: var(--input-success-focus-shadow);
+  }
+  input.rc-input.rc-input-danger, textarea.rc-input.rc-input-danger {
+    border-color: var(--input-danger-border-color);
+  }
+  input.rc-input.rc-input-danger.rc-input-focused, input.rc-input.rc-input-danger:focus, textarea.rc-input.rc-input-danger.rc-input-focused, textarea.rc-input.rc-input-danger:focus {
+    box-shadow: var(--input-danger-focus-shadow);
+  }
+  input.rc-input.rc-input-warning, textarea.rc-input.rc-input-warning {
+    border-color: var(--input-warning-border-color);
+  }
+  input.rc-input.rc-input-warning.rc-input-focused, input.rc-input.rc-input-warning:focus, textarea.rc-input.rc-input-warning.rc-input-focused, textarea.rc-input.rc-input-warning:focus {
+    box-shadow: var(--input-warning-focus-shadow);
+  }
+  textarea.rc-input, input.rc-input.rc-input-textarea {
+    height: auto;
+    min-height: var(--textarea-min-height);
+    resize: var(--textarea-resize);
+    line-height: 1.6;
+  }
+  .rc-field {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+  }
+  .rc-field-label {
+    display: block;
+    font-size: var(--input-label-font-size);
+    font-weight: var(--input-label-font-weight);
+    color: var(--input-label-color);
+    margin-bottom: var(--input-label-gap);
+  }
+  .rc-field-required {
+    color: var(--input-danger-border-color);
+    margin-left: 2px;
+  }
+  .rc-field-hint {
+    display: block;
+    font-size: var(--input-hint-font-size);
+    color: var(--input-hint-color);
+    margin-top: var(--input-hint-gap);
+  }
+  .rc-field-error {
+    display: block;
+    font-size: var(--input-hint-font-size);
+    color: var(--input-danger-hint-color);
+    margin-top: var(--input-hint-gap);
+  }
+  .rc-field-success-hint {
+    display: block;
+    font-size: var(--input-hint-font-size);
+    color: var(--input-success-hint-color);
+    margin-top: var(--input-hint-gap);
+  }
+  .rc-field-warning-hint {
+    display: block;
+    font-size: var(--input-hint-font-size);
+    color: var(--input-warning-hint-color);
+    margin-top: var(--input-hint-gap);
+  }
+}

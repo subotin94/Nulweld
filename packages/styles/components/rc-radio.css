@@ -1,0 +1,94 @@
+/* Compiled from @resolve-components/theme: radio/rc-radio.scss */
+@layer rc.reset, rc.tokens, rc.base, rc.components;
+
+@layer rc.components {
+  .rc-radio-group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--radio-group-gap);
+  }
+  .rc-radio-group-disabled {
+    opacity: var(--radio-disabled-opacity);
+    pointer-events: none;
+  }
+  .rc-radio-button {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--radio-gap);
+    cursor: pointer;
+    user-select: none;
+    font-family: var(--radio-font-family);
+    color: var(--radio-text-color);
+  }
+  .rc-radio-button-sm {
+    font-size: var(--radio-sm-font-size);
+  }
+  .rc-radio-button-sm .rc-radio-button-control {
+    width: var(--radio-sm-size);
+    height: var(--radio-sm-size);
+  }
+  .rc-radio-button-sm .rc-radio-button-dot {
+    width: var(--radio-sm-dot-size);
+    height: var(--radio-sm-dot-size);
+  }
+  .rc-radio-button-md {
+    font-size: var(--radio-md-font-size);
+  }
+  .rc-radio-button-md .rc-radio-button-control {
+    width: var(--radio-md-size);
+    height: var(--radio-md-size);
+  }
+  .rc-radio-button-md .rc-radio-button-dot {
+    width: var(--radio-md-dot-size);
+    height: var(--radio-md-dot-size);
+  }
+  .rc-radio-button-disabled {
+    opacity: var(--radio-disabled-opacity);
+    cursor: not-allowed;
+  }
+  .rc-radio-button-checked .rc-radio-button-control {
+    border-color: var(--radio-checked-border-color);
+    background: var(--radio-checked-background);
+  }
+  .rc-radio-button-checked .rc-radio-button-dot {
+    background: var(--radio-dot-color);
+    transform: scale(1);
+    opacity: 1;
+  }
+  .rc-radio-button:focus-visible .rc-radio-button-control {
+    outline: 2px solid var(--radio-focus-outline-color);
+    outline-offset: 2px;
+  }
+  .rc-radio-button:not(.rc-radio-button-disabled):not(.rc-radio-button-checked):hover .rc-radio-button-control {
+    border-color: var(--radio-hover-border-color);
+    background: var(--radio-hover-background);
+  }
+  .rc-radio-button-control {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    border: 2px solid var(--radio-border-color);
+    background: var(--radio-background);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .rc-radio-button-control {
+      transition: border-color var(--transition-duration-medium) var(--transition-timing), background var(--transition-duration-medium) var(--transition-timing), box-shadow var(--transition-duration-medium) var(--transition-timing);
+    }
+  }
+  .rc-radio-button-dot {
+    border-radius: 50%;
+    background: var(--radio-dot-color);
+    transform: scale(0);
+    opacity: 0;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .rc-radio-button-dot {
+      transition: transform var(--transition-duration-medium) var(--transition-timing), opacity var(--transition-duration-medium) var(--transition-timing);
+    }
+  }
+  .rc-radio-button-label {
+    line-height: 1.5;
+  }
+}

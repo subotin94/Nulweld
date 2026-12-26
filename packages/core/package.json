@@ -1,0 +1,56 @@
+{
+  "name": "@nulweld/web",
+  "version": "0.1.0",
+  "description": "Zero-dependency reactive web framework core — signals, Virtual DOM, hooks, Class Components & decorators, SSR/hydration, tagged templates, automatic JSX runtime, and microkernel plugin lifecycle.",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./jsx-runtime": {
+      "types": "./jsx-runtime.d.ts",
+      "default": "./jsx-runtime.js"
+    },
+    "./jsx-dev-runtime": {
+      "types": "./jsx-runtime.d.ts",
+      "default": "./jsx-runtime.js"
+    },
+    "./vdom.js": "./vdom.js",
+    "./signals.js": "./signals.js",
+    "./component.js": "./component.js",
+    "./html.js": "./html.js",
+    "./app.js": "./app.js",
+    "./README.md": "./README.md",
+    "./AGENTS.md": "./AGENTS.md"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "jsx-runtime.js",
+    "jsx-runtime.d.ts",
+    "signals.js",
+    "component.js",
+    "dom-utils.js",
+    "vnode.js",
+    "hooks.js",
+    "primitives.js",
+    "reconciler.js",
+    "hydrate.js",
+    "ssr.js",
+    "vdom.js",
+    "html.js",
+    "app.js",
+    "README.md",
+    "AGENTS.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

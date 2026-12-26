@@ -1,0 +1,809 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  h,
+  html,
+  Fragment,
+  signal,
+  computed,
+  batch,
+  useState,
+  useEffect,
+  useMemo,
+  useRef,
+  useSignal,
+  useComputed,
+  createContext,
+  useContext,
+  render,
+  renderToString,
+  hydrate,
+} from '../../packages/core/index.js';
+import { MockDocument, parseSsrHtmlInto } from './_mock-dom.mjs';
+
+describe('vdom — mount, patch, props, hooks, auto-tracking signals, keyed diff & hydration', () => {
+  it('mounts, updates, handles props (class/className, style, booleans, form value, events, refs), and cleans up on unmount', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const inputRef = { current: null };
+    const cbRefCalls = [];
+    let clicks = 0;
+
+    render(
+      html`
+        <div className="box" style=${{ color: 'red', marginTop: 8, '--accent': '#0078d4' }}>
+          <input ref=${inputRef} type="text" value="hello" required readOnly />
+          <select value="b">
+            <option value="a">A</option>
+            <option value="b">B</option>
+          </select>
+          <input type="checkbox" checked=${true} disabled=${true} />
+          <button ref=${(el) => cbRefCalls.push(el)} onClick=${() => { clicks++; }}>Go</button>
+          <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" /></svg>
+        </div>
+      `,
+      container,
+    );
+
+    const box = container.firstChild;
+    assert.equal(box.getAttribute('class'), 'box');
+    assert.equal(box.style.getPropertyValue('color'), 'red');
+    assert.equal(box.style.getPropertyValue('margin-top'), '8px');
+    assert.equal(box.style.getPropertyValue('--accent'), '#0078d4');
+
+    assert.equal(inputRef.current.localName, 'input');
+    assert.equal(inputRef.current.value, 'hello');
+    assert.equal(inputRef.current.required, true);
+    assert.equal(inputRef.current.readOnly, true);
+
+    const select = box.querySelector('select');
+    assert.equal(select.value, 'b');
+
+    const checkbox = box.querySelectorAll('input')[1];
+    assert.equal(checkbox.checked, true);
+    assert.equal(checkbox.disabled, true);
+
+    const btn = box.querySelector('button');
+    assert.equal(cbRefCalls.length, 1);
+    assert.equal(cbRefCalls[0], btn);
+    assert.equal(btn.listenerCount, 1);
+    btn.dispatchEvent('click');
+    assert.equal(clicks, 1);
+
+    const svg = box.querySelector('svg');
+    assert.equal(svg.namespaceURI, 'http://www.w3.org/2000/svg');
+    assert.equal(svg.firstChild.namespaceURI, 'http://www.w3.org/2000/svg');
+
+    // Patch: update style (remove marginTop, change color), swap string style, update handler
+    let clicks2 = 0;
+    render(
+      html`
+        <div class="box-2" style=${{ color: 'blue' }}>
+          <input ref=${inputRef} type="text" value="updated" required=${false} readOnly=${false} />
+          <select value="a">
+            <option value="a">A</option>
+            <option value="b">B</option>
+          </select>
+          <input type="checkbox" checked=${false} disabled=${false} />
+          <button ref=${(el) => cbRefCalls.push(el)} onClick=${() => { clicks2++; }}>Go</button>
+          <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" /></svg>
+        </div>
+      `,
+      container,
+    );
+
+    assert.equal(box.getAttribute('class'), 'box-2');
+    assert.equal(box.style.getPropertyValue('color'), 'blue');
+    assert.equal(box.style.getPropertyValue('margin-top'), '');
+    assert.equal(inputRef.current.value, 'updated');
+    assert.equal(inputRef.current.required, false);
+    assert.equal(select.value, 'a');
+    assert.equal(checkbox.checked, false);
+    assert.equal(checkbox.disabled, false);
+
+    // Event listener reused without churn (still 1 listener)
+    assert.equal(btn.listenerCount, 1);
+    btn.dispatchEvent('click');
+    assert.equal(clicks, 1);
+    assert.equal(clicks2, 1);
+
+    // Unmount cleans up listeners, refs, and DOM
+    render(null, container);
+    assert.equal(container.childNodes.length, 0);
+    assert.equal(btn.listenerCount, 0);
+    assert.equal(inputRef.current, null);
+    assert.equal(cbRefCalls[cbRefCalls.length - 1], null);
+  });
+
+  it('supports useState, useEffect, useMemo, useRef, useSignal, useComputed, and auto-batched event handlers', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    let renderCount = 0;
+    let memoRuns = 0;
+    const effectLog = [];
+
+    function Counter() {
+      renderCount++;
+      const [a, setA] = useState(() => 1);
+      const [b, setB] = useState(10);
+      const localSig = useSignal(5);
+      const localComp = useComputed(() => localSig.value * 2);
+      const ref = useRef(0);
+      ref.current++;
+
+      const memoVal = useMemo(() => {
+        memoRuns++;
+        return a * 100;
+      }, [a]);
+
+      useEffect(() => {
+        effectLog.push(`mount:${a}`);
+        return () => effectLog.push(`cleanup:${a}`);
+      }, [a]);
+
+      return html`
+        <div>
+          <span id="out">${a}-${b}-${memoVal}-${localComp.value}-${ref.current}</span>
+          <button id="both" onClick=${() => { setA((x) => x + 1); setB((x) => x + 1); }}>Both</button>
+          <button id="onlyB" onClick=${() => setB((x) => x + 1)}>OnlyB</button>
+          <button id="sig" onClick=${() => { localSig.value += 1; }}>Sig</button>
+        </div>
+      `;
+    }
+
+    render(h(Counter), container);
+    assert.equal(container.querySelector('#out').textContent, '1-10-100-10-1');
+    assert.equal(renderCount, 1);
+    assert.equal(memoRuns, 1);
+    assert.deepEqual(effectLog, ['mount:1']);
+
+    // Two setState calls inside one click handler coalesce into ONE render
+    container.querySelector('#both').dispatchEvent('click');
+    assert.equal(renderCount, 2);
+    assert.equal(memoRuns, 2);
+    assert.equal(container.querySelector('#out').textContent, '2-11-200-10-2');
+    assert.deepEqual(effectLog, ['mount:1', 'cleanup:1', 'mount:2']);
+
+    // Changing only `b` does NOT recompute `memoVal` or re-run `a`-dependent useEffect
+    container.querySelector('#onlyB').dispatchEvent('click');
+    assert.equal(renderCount, 3);
+    assert.equal(memoRuns, 2);
+    assert.equal(container.querySelector('#out').textContent, '2-12-200-10-3');
+    assert.deepEqual(effectLog, ['mount:1', 'cleanup:1', 'mount:2']);
+
+    // Updating local useSignal re-renders component via auto-tracking
+    container.querySelector('#sig').dispatchEvent('click');
+    assert.equal(renderCount, 4);
+    assert.equal(container.querySelector('#out').textContent, '2-12-200-12-4');
+
+    // Unmount runs final effect cleanup
+    render(null, container);
+    assert.deepEqual(effectLog, ['mount:1', 'cleanup:1', 'mount:2', 'cleanup:2']);
+  });
+
+  it('auto-tracks signals per component: updates ONLY reading component, prevents zombie children, and cleans up on unmount', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    const count = signal(0);
+    const other = signal('init');
+    let parentRenders = 0;
+    let counterRenders = 0;
+    let siblingRenders = 0;
+
+    function CounterLeaf() {
+      counterRenders++;
+      return html`<span id="c">${count.value}</span>`;
+    }
+
+    function SiblingLeaf() {
+      siblingRenders++;
+      return html`<span id="s">${other.value}</span>`;
+    }
+
+    function Parent() {
+      parentRenders++;
+      return html`<div><${CounterLeaf} /><${SiblingLeaf} /></div>`;
+    }
+
+    render(h(Parent), container);
+    assert.equal(parentRenders, 1);
+    assert.equal(counterRenders, 1);
+    assert.equal(siblingRenders, 1);
+
+    // Updating `count` re-renders ONLY CounterLeaf
+    count.value = 5;
+    assert.equal(container.querySelector('#c').textContent, '5');
+    assert.equal(parentRenders, 1);
+    assert.equal(counterRenders, 2);
+    assert.equal(siblingRenders, 1);
+
+    // Unmount releases signal subscriptions completely
+    render(null, container);
+    assert.equal(count._subs.size, 0);
+    assert.equal(other._subs.size, 0);
+
+    // Zombie-child safety: Parent hides Child when `user.value` becomes null;
+    // Child reads `user.value.name` — must NOT crash when `user.value` becomes null!
+    const user = signal({ name: 'Ada' });
+    let childRuns = 0;
+    function UserBadge() {
+      childRuns++;
+      return html`<p>${user.value.name}</p>`;
+    }
+    function UserShell() {
+      return html`<div>${user.value ? html`<${UserBadge} />` : html`<em>Guest</em>`}</div>`;
+    }
+
+    render(h(UserShell), container);
+    assert.equal(container.textContent, 'Ada');
+    assert.equal(childRuns, 1);
+
+    // Parent updates first (depth 0) and unmounts UserBadge (depth 1) before Child can crash
+    user.value = null;
+    assert.equal(container.textContent, 'Guest');
+    assert.equal(childRuns, 1);
+    assert.equal(user._subs.size, 1); // only UserShell subscribed
+
+    render(null, container);
+    assert.equal(user._subs.size, 0);
+  });
+
+  it('preserves exact sibling insertion order when a component toggles between null and DOM', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const show = signal(false);
+
+    function Middle() {
+      return show.value ? html`<span id="mid">M</span>` : null;
+    }
+
+    function App() {
+      return html`<div><span id="a">A</span><${Middle} /><span id="b">B</span></div>`;
+    }
+
+    render(h(App), container);
+    assert.equal(container.textContent, 'AB');
+
+    show.value = true;
+    assert.equal(container.textContent, 'AMB');
+
+    show.value = false;
+    assert.equal(container.textContent, 'AB');
+  });
+
+  it('supports createContext and useContext (default, nested providers, dynamic updates, explicit undefined)', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    const ThemeCtx = createContext('default-theme');
+
+    function Display() {
+      const val = useContext(ThemeCtx);
+      return html`<span>${String(val)}</span>`;
+    }
+
+    // Default value when no Provider exists
+    render(h(Display), container);
+    assert.equal(container.textContent, 'default-theme');
+
+    // Nested Providers + dynamic update
+    const mode = signal('light');
+    function App() {
+      return html`
+        <${ThemeCtx.Provider} value=${mode.value}>
+          <div id="outer"><${Display} /></div>
+          <${ThemeCtx.Provider} value=${undefined}>
+            <div id="inner"><${Display} /></div>
+          <//>
+        <//>
+      `;
+    }
+
+    render(h(App), container);
+    assert.equal(container.querySelector('#outer').textContent, 'light');
+    assert.equal(container.querySelector('#inner').textContent, 'undefined');
+
+    mode.value = 'dark';
+    assert.equal(container.querySelector('#outer').textContent, 'dark');
+    assert.equal(container.querySelector('#inner').textContent, 'undefined');
+  });
+
+  it('keyed reconciliation preserves DOM node identity, component state, and input focus across prepend/filter/reorder', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    const items = signal([
+      { id: 'a', label: 'Alpha' },
+      { id: 'b', label: 'Beta' },
+      { id: 'c', label: 'Gamma' },
+      { id: 'd', label: 'Delta' },
+    ]);
+
+    function Row({ item }) {
+      const [note, setNote] = useState(item.label);
+      return html`
+        <li data-id=${item.id}>
+          <input value=${note} onInput=${(e) => setNote(e.target.value)} />
+        </li>
+      `;
+    }
+
+    function List() {
+      return html`
+        <ul>
+          ${items.value.map((item) => html`<${Row} key=${item.id} item=${item} />`)}
+        </ul>
+      `;
+    }
+
+    render(h(List), container);
+    const ul = container.querySelector('ul');
+    const getNodes = () => Object.fromEntries(
+      ul.childNodes.map((li) => [li.getAttribute('data-id'), li]),
+    );
+    const initialNodes = getNodes();
+
+    // Focus the input inside row 'b'
+    const inputB = initialNodes.b.querySelector('input');
+    inputB.focus();
+    assert.equal(doc.activeElement, inputB);
+
+    // 1. Prepend new item 'x': LIS keeps a,b,c,d stationary -> inputB keeps focus!
+    items.value = [{ id: 'x', label: 'Xray' }, ...items.value];
+    assert.deepEqual(ul.childNodes.map((n) => n.getAttribute('data-id')), ['x', 'a', 'b', 'c', 'd']);
+    assert.equal(ul.childNodes[2], initialNodes.b);
+    assert.equal(doc.activeElement, inputB);
+
+    // 2. Filter out 'x', 'a', 'd' leaving ['b', 'c']: LIS keeps b,c stationary -> inputB STILL has focus!
+    items.value = [
+      { id: 'b', label: 'Beta' },
+      { id: 'c', label: 'Gamma' },
+    ];
+    assert.deepEqual(ul.childNodes.map((n) => n.getAttribute('data-id')), ['b', 'c']);
+    assert.equal(ul.childNodes[0], initialNodes.b);
+    assert.equal(ul.childNodes[1], initialNodes.c);
+    assert.equal(doc.activeElement, inputB);
+
+    // 3. Reorder ['c', 'b']: reuses exact DOM nodes (===) and internal Row state
+    items.value = [
+      { id: 'c', label: 'Gamma' },
+      { id: 'b', label: 'Beta' },
+    ];
+    assert.deepEqual(ul.childNodes.map((n) => n.getAttribute('data-id')), ['c', 'b']);
+    assert.equal(ul.childNodes[0], initialNodes.c);
+    assert.equal(ul.childNodes[1], initialNodes.b);
+  });
+
+  it('hydrates SSR DOM in place (reusing nodes, splitting merged text, attaching events/signals/refs) and falls back cleanly on mismatch', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    const count = signal(1);
+    const btnRef = { current: null };
+    let hydratedEffectRan = false;
+
+    function Page() {
+      useEffect(() => {
+        hydratedEffectRan = true;
+      }, []);
+      return html`
+        <main>
+          <p>Count is ${count.value}!</p>
+          <button ref=${btnRef} onClick=${() => { count.value += 1; }}>Inc</button>
+        </main>
+      `;
+    }
+
+    // 1. Server renders HTML -> load into container
+    const ssrHtml = renderToString(h(Page));
+    assert.equal(ssrHtml, '<main><p>Count is 1!</p><button>Inc</button></main>');
+    parseSsrHtmlInto(container, ssrHtml);
+
+    const existingMain = container.firstChild;
+    const existingP = existingMain.childNodes[0];
+    const existingBtn = existingMain.childNodes[1];
+    // Confirm SSR parser produced a single merged text node "Count is 1!"
+    assert.equal(existingP.childNodes.length, 1);
+    assert.equal(existingP.firstChild.nodeValue, 'Count is 1!');
+
+    // 2. Hydrate -> MUST reuse exact DOM nodes!
+    hydrate(h(Page), container);
+    assert.equal(container.firstChild, existingMain);
+    assert.equal(container.firstChild.childNodes[0], existingP);
+    assert.equal(container.firstChild.childNodes[1], existingBtn);
+    assert.equal(btnRef.current, existingBtn);
+    assert.equal(hydratedEffectRan, true);
+
+    // 3. Click event & reactive signal update work live on the hydrated DOM
+    existingBtn.dispatchEvent('click');
+    assert.equal(count.value, 2);
+    assert.equal(existingP.textContent, 'Count is 2!');
+
+    render(null, container);
+    assert.equal(count._subs.size, 0);
+
+    // 4. Mismatch fallback: wrong SSR DOM falls back cleanly to client render with zero leaked scopes
+    const badContainer = doc.createElement('div');
+    parseSsrHtmlInto(badContainer, '<section><span>Stale SSR</span></section>');
+    const staleSection = badContainer.firstChild;
+
+    hydrate(h(Page), badContainer);
+    assert.notEqual(badContainer.firstChild, staleSection);
+    assert.equal(badContainer.firstChild.localName, 'main');
+    assert.equal(badContainer.querySelector('p').textContent, 'Count is 2!');
+    // Only ONE active subscription on `count` (partial failed hydration scope was disposed)
+    assert.equal(count._subs.size, 1);
+
+    badContainer.querySelector('button').dispatchEvent('click');
+    assert.equal(badContainer.querySelector('p').textContent, 'Count is 3!');
+    render(null, badContainer);
+    assert.equal(count._subs.size, 0);
+  });
+
+  it('preserves uncontrolled input/checkbox/dialog DOM state when optional props are undefined across re-renders', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const tick = signal(0);
+
+    function Wrapper({ value, checked, open }) {
+      void tick.value;
+      return html`
+        <div>
+          <input id="txt" type="text" value=${value} />
+          <input id="chk" type="checkbox" checked=${checked} />
+          <dialog id="dlg" open=${open}>Modal</dialog>
+        </div>
+      `;
+    }
+
+    render(h(Wrapper, {}), container);
+    const txt = container.querySelector('#txt');
+    const chk = container.querySelector('#chk');
+    const dlg = container.querySelector('#dlg');
+
+    // Simulate user typing, checking, and imperative dialog.showModal()
+    txt.value = 'typed by user';
+    chk.checked = true;
+    dlg.open = true;
+
+    // Trigger re-render while optional props remain undefined
+    tick.value = 1;
+    assert.equal(txt.value, 'typed by user');
+    assert.equal(chk.checked, true);
+    assert.equal(dlg.open, true);
+  });
+
+  it('does not freeze components after non-batched async useState updates', async () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    let externalSetter = null;
+    let renders = 0;
+
+    function AsyncCounter() {
+      renders++;
+      const [count, setCount] = useState(0);
+      externalSetter = setCount;
+      return html`
+        <div>
+          <span id="val">${count}</span>
+          <button id="inc" onClick=${() => setCount((c) => c + 1)}>+</button>
+        </div>
+      `;
+    }
+
+    render(h(AsyncCounter), container);
+    assert.equal(container.querySelector('#val').textContent, '0');
+    assert.equal(renders, 1);
+
+    // Non-batched updates outside event handler (simulating fetch().then / setTimeout / WS)
+    await Promise.resolve();
+    externalSetter(1);
+    assert.equal(container.querySelector('#val').textContent, '1');
+    assert.equal(renders, 2);
+
+    externalSetter(2);
+    assert.equal(container.querySelector('#val').textContent, '2');
+    assert.equal(renders, 3);
+
+    externalSetter((c) => c + 10);
+    assert.equal(container.querySelector('#val').textContent, '12');
+    assert.equal(renders, 4);
+
+    // Subsequent batched click handler must also work
+    container.querySelector('#inc').dispatchEvent('click');
+    assert.equal(container.querySelector('#val').textContent, '13');
+    assert.equal(renders, 5);
+
+    render(null, container);
+  });
+
+  it('creates <foreignObject> in SVG namespace and its children in HTML namespace', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    render(
+      h(
+        'svg',
+        { viewBox: '0 0 100 100' },
+        h(
+          'foreignObject',
+          { x: 0, y: 0, width: 100, height: 100 },
+          h(
+            'div',
+            { id: 'html-child' },
+            h('svg', { id: 'nested-svg' }, h('circle', { cx: 5, cy: 5, r: 4 })),
+          ),
+        ),
+      ),
+      container,
+    );
+
+    const outerSvg = container.firstChild;
+    const fo = outerSvg.firstChild;
+    const htmlDiv = fo.firstChild;
+    const nestedSvg = htmlDiv.firstChild;
+    const circle = nestedSvg.firstChild;
+
+    assert.equal(outerSvg.namespaceURI, 'http://www.w3.org/2000/svg');
+    assert.equal(fo.namespaceURI, 'http://www.w3.org/2000/svg', '<foreignObject> itself must be in SVG namespace');
+    assert.equal(htmlDiv.namespaceURI, 'http://www.w3.org/1999/xhtml', 'children of <foreignObject> must be in HTML namespace');
+    assert.equal(nestedSvg.namespaceURI, 'http://www.w3.org/2000/svg');
+    assert.equal(circle.namespaceURI, 'http://www.w3.org/2000/svg');
+  });
+
+  it('hydrates controlled <textarea value={...} /> in place without mismatch fallback', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const text = signal('Initial notes');
+
+    function Editor() {
+      return html`<div><textarea id="notes" value=${text.value}></textarea></div>`;
+    }
+
+    const ssrHtml = renderToString(h(Editor));
+    assert.equal(ssrHtml, '<div><textarea id="notes">Initial notes</textarea></div>');
+
+    parseSsrHtmlInto(container, ssrHtml);
+    const existingDiv = container.firstChild;
+    const existingTextarea = existingDiv.firstChild;
+
+    hydrate(h(Editor), container);
+    assert.strictEqual(container.firstChild, existingDiv, 'must reuse SSR wrapper div');
+    assert.strictEqual(container.firstChild.firstChild, existingTextarea, 'must reuse SSR <textarea> node');
+    assert.equal(existingTextarea.value, 'Initial notes');
+
+    text.value = 'Updated notes';
+    assert.equal(existingTextarea.value, 'Updated notes');
+    render(null, container);
+
+    // Mismatched SSR textarea text still triggers clean mismatch fallback
+    const badContainer = doc.createElement('div');
+    parseSsrHtmlInto(badContainer, '<div><textarea id="notes">Stale text</textarea></div>');
+    const staleTa = badContainer.firstChild.firstChild;
+    hydrate(h(Editor), badContainer);
+    assert.notStrictEqual(badContainer.firstChild.firstChild, staleTa);
+    assert.equal(badContainer.querySelector('#notes').value, 'Updated notes');
+    render(null, badContainer);
+  });
+
+  it('cleans up createdComponents and does not corrupt commitDepth when hydrate() throws a non-mismatch error', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const sig = signal(1);
+
+    function Healthy() {
+      return html`<span>${sig.value}</span>`;
+    }
+    function Crasher() {
+      throw new Error('render-crash-in-hydrate');
+    }
+    function BrokenTree() {
+      return html`<div><${Healthy} /><${Crasher} /></div>`;
+    }
+
+    parseSsrHtmlInto(container, '<div><span>1</span><p>x</p></div>');
+    assert.throws(() => hydrate(h(BrokenTree), container), /render-crash-in-hydrate/);
+    assert.equal(sig._subs.size, 0, 'partial component scopes created before hydrate crash must be disposed');
+
+    // Subsequent render() must still flush commit effects normally (commitDepth must be 0, not -1)
+    let effectRan = false;
+    function Good() {
+      useEffect(() => {
+        effectRan = true;
+      }, []);
+      return html`<p>recovered</p>`;
+    }
+    const okContainer = doc.createElement('div');
+    render(h(Good), okContainer);
+    assert.equal(okContainer.textContent, 'recovered');
+    assert.equal(effectRan, true);
+    render(null, okContainer);
+  });
+
+  it('does not flush commit effects after a render crash', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    let siblingEffectRan = false;
+
+    function SiblingWithEffect() {
+      useEffect(() => {
+        siblingEffectRan = true;
+      }, []);
+      return html`<span>ok</span>`;
+    }
+    function Bomb() {
+      throw new Error('boom-mid-render');
+    }
+
+    assert.throws(() => {
+      render(h('div', null, h(SiblingWithEffect), h(Bomb)), container);
+    }, /boom-mid-render/);
+
+    assert.equal(siblingEffectRan, false, 'effects from a failed render pass must not execute');
+  });
+
+  it('handles duplicate keys in patchChildren without leaking DOM nodes or signal scopes', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const sig = signal('v1');
+    const list = signal(['dup', 'dup', 'other']);
+
+    function Item({ idx }) {
+      return html`<li data-idx=${idx}>${sig.value}</li>`;
+    }
+    function List() {
+      return html`<ul>${list.value.map((k, idx) => h(Item, { key: k, idx }))}</ul>`;
+    }
+
+    render(h(List), container);
+    assert.equal(container.querySelector('ul').childNodes.length, 3);
+    assert.equal(sig._subs.size, 3);
+
+    // Shrink list to a single item -> BOTH duplicate-key instances must be unmounted cleanly
+    list.value = ['other'];
+    assert.equal(container.querySelector('ul').childNodes.length, 1);
+    assert.equal(sig._subs.size, 1, 'duplicate keyed children must not leak reactive scopes');
+
+    list.value = [];
+    assert.equal(container.querySelector('ul').childNodes.length, 0);
+    assert.equal(sig._subs.size, 0);
+  });
+
+  it('recomputes useComputed() on prop and useState changes as well as signal changes', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const base = signal(10);
+    let setBonus = null;
+
+    function Calc({ factor }) {
+      const [bonus, _setBonus] = useState(1);
+      setBonus = _setBonus;
+      const total = useComputed(() => base.value * factor + bonus);
+      return html`<span id="total">${total.value}</span>`;
+    }
+
+    render(h(Calc, { factor: 2 }), container);
+    assert.equal(container.querySelector('#total').textContent, '21');
+
+    // Prop change must invalidate useComputed
+    render(h(Calc, { factor: 5 }), container);
+    assert.equal(container.querySelector('#total').textContent, '51');
+
+    // useState change must invalidate useComputed
+    setBonus(7);
+    assert.equal(container.querySelector('#total').textContent, '57');
+
+    // Signal change continues to work
+    base.value = 20;
+    assert.equal(container.querySelector('#total').textContent, '107');
+
+    render(null, container);
+  });
+
+  it('does not eagerly dereference signal children on custom components inside h()', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const secret = signal('hidden');
+    const when = signal(false);
+    let parentRenders = 0;
+
+    function Show({ when: visible, children }) {
+      return visible ? h('span', { id: 'shown' }, children) : null;
+    }
+    function Parent() {
+      parentRenders++;
+      return h('div', null, h(Show, { when: when.value }, secret));
+    }
+
+    render(h(Parent), container);
+    assert.equal(parentRenders, 1);
+    assert.equal(secret._subs.size, 0, 'Parent must NOT subscribe to signal passed into hidden <Show>');
+
+    secret.value = 'changed-while-hidden';
+    assert.equal(parentRenders, 1, 'updating hidden signal must not re-render Parent');
+
+    when.value = true;
+    assert.equal(parentRenders, 2);
+    assert.equal(container.querySelector('#shown').textContent, 'changed-while-hidden');
+
+    // Now updating `secret` should re-render Show, NOT Parent!
+    secret.value = 'live-update';
+    assert.equal(container.querySelector('#shown').textContent, 'live-update');
+    assert.equal(parentRenders, 2, 'signal child on custom component should track inside child, not parent');
+
+    render(null, container);
+    assert.equal(secret._subs.size, 0);
+  });
+
+  it('maps SVG camelCase attributes, uses setAttributeNS for xlink:href, supports !important in patchStyle, and defers patchChildren refs until attached', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    render(
+      h(
+        'div',
+        { style: { color: 'red !important', padding: 8 } },
+        h(
+          'svg',
+          { viewBox: '0 0 24 24' },
+          h('path', {
+            d: 'M0 0',
+            fillRule: 'evenodd',
+            strokeWidth: 2,
+            strokeLinecap: 'round',
+            strokeLinejoin: 'bevel',
+            strokeDasharray: '4 2',
+            strokeDashoffset: 1,
+          }),
+          h('use', { 'xlink:href': '#icon-star' }),
+        ),
+      ),
+      container,
+    );
+
+    const box = container.firstChild;
+    assert.equal(box.style.getPropertyValue('color'), 'red');
+    assert.equal(box.style.getPropertyPriority('color'), 'important');
+    assert.equal(box.style.getPropertyValue('padding'), '8px');
+
+    const pathEl = box.querySelector('path');
+    assert.equal(pathEl.getAttribute('fill-rule'), 'evenodd');
+    assert.equal(pathEl.getAttribute('stroke-width'), '2');
+    assert.equal(pathEl.getAttribute('stroke-linecap'), 'round');
+    assert.equal(pathEl.getAttribute('stroke-linejoin'), 'bevel');
+    assert.equal(pathEl.getAttribute('stroke-dasharray'), '4 2');
+    assert.equal(pathEl.getAttribute('stroke-dashoffset'), '1');
+
+    const useEl = box.querySelector('use');
+    assert.equal(useEl.getAttributeNS('http://www.w3.org/1999/xlink', 'href'), '#icon-star');
+
+    // SSR emits kebab-case SVG attributes too
+    const ssr = renderToString(h('svg', null, h('path', { fillRule: 'evenodd', strokeWidth: 3 })));
+    assert.ok(ssr.includes('fill-rule="evenodd"'));
+    assert.ok(ssr.includes('stroke-width="3"'));
+
+    // Deferred callback ref in patchChildren sees attached parentNode
+    const items = signal(['a']);
+    let attachedOnRef = false;
+    function List() {
+      return h(
+        'ul',
+        null,
+        ...items.value.map((k) =>
+          h('li', {
+            key: k,
+            ref: k === 'b' ? (el) => { if (el) attachedOnRef = el.parentNode !== null; } : null,
+          }, k),
+        ),
+      );
+    }
+    const listContainer = doc.createElement('div');
+    render(h(List), listContainer);
+    items.value = ['a', 'b'];
+    assert.equal(attachedOnRef, true, 'callback ref in patchChildren must run after node is attached to parentDom');
+    render(null, listContainer);
+    render(null, container);
+  });
+});

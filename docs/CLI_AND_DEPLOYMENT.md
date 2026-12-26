@@ -1,0 +1,221 @@
+# `@nulweld/cli` & Production Deployment Guide
+
+`@nulweld/cli` (`packages/cli/nulweld.mjs`, published as bin `nulweld`) is a **100% zero-dependency full-stack toolchain** powered exclusively by Node.js built-in modules (`node:http`, `node:net`, `node:tls`, `node:module`, `node:crypto`, `node:fs`, `node:child_process`, `node:zlib`).
+
+---
+
+## 1. Complete `@nulweld/cli` Command Reference
+
+Invoke via `node packages/cli/nulweld.mjs <command>` inside this repository, or `npx nulweld <command>` in a consumer project.
+
+### `dev` — Frontend & Full-Stack Dev Server
+
+```bash
+node packages/cli/nulweld.mjs dev [dir=demo] \
+  [--port 3000] \
+  [--host 127.0.0.1] \
+  [--proxy http://127.0.0.1:4000] \
+  [--api <serverEntry>] \
+  [--api-port 4000] \
+  [--decorators]
+```
+
+| Flag | Default | Behavior |
+| --- | --- | --- |
+| `[dir]` | `demo` | Frontend root directory containing `index.html` and `.tsx`/`.ts`/`.scss` sources. |
+| `--port` | `3000` | Frontend dev server port. |
+| `--host` | `127.0.0.1` | Bind address. |
+| `--proxy` | — | Optional origin-pinned reverse proxy target for API requests. |
+| `--api <entry>` | — | Full-stack mode: launches and watches a `@nulweld/server` child process on `--api-port`, automatically proxying `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and WebSocket TCP upgrades (`/ws/*`). |
+| `--api-port` | `4000` | Backend port passed as `PORT` to the watched server process. |
+| `--decorators` | `false` | Preloads `@nulweld/server/register` (`--import`) on the backend child process so `@Module`/`@Controller`/`@Entity` decorators work live in dev. |
+
+**Dev Server Features:**
+- Compiles `.tsx`/`.jsx` → ESM (`tsx-compiler.mjs`), strips `.ts`/`.mts` via `stripTypeScriptTypes`, and compiles `.scss` → CSS (`scss-compiler.mjs`) in memory.
+- Injects SSE live reload (`/__nulweld_hmr`), maps `/packages/*`, `/vendor/*`, and optional consumer `node_modules` ESM packages (`/__npm/*` via `npm-resolver.mjs`).
+- Blocks path traversal (`..`, `%2e%2e`, `%252e`, `\`, `\0`, symlink escapes) with `403`, and blocks direct HTTP access to `_*.scss` partials (`404`).
+
+---
+
+### `server` — Run `@nulweld/server` Standalone
+
+```bash
+node packages/cli/nulweld.mjs server <entry> [--watch] [--port 4000] [--host 127.0.0.1] [--decorators]
+```
+
+- Sets `PORT` and `HOST` env vars and launches `<entry>` directly under Node native TypeScript execution.
+- `--watch` monitors `.ts`/`.mts`/`.js`/`.mjs`/`.json`/`.env` files and cleanly restarts the server on edits.
+- `--decorators` prepends `--import <fileURL to packages/server/register.mjs>`.
+
+---
+
+### `build` — Production Static & Full-Stack AOT Build
+
+```bash
+node packages/cli/nulweld.mjs build [dir=demo] [--out dist] [--api <serverEntry>]
+```
+
+- **Frontend (`<out>/`):** Compiles `.tsx`/`.ts` → content-hashed `.js`, compiles entry `.scss` → content-hashed `.css` (skipping `_*.scss` partials), bundles/hashes referenced `/__npm/*` ESM modules into `<out>/__npm/`, rewrites imports & `<script type="importmap">`, and injects `<link rel="modulepreload">`.
+- **Backend AOT Compilation (`--api <serverEntry>` → `<out>/server/`):**
+  - Walks the server source tree, lowers any `@Module`/`@Controller`/`@Injectable`/`@Entity` decorators & constructor parameter types via `packages/server/decorator-compiler.mjs`, strips TypeScript types via `node:module`'s `stripTypeScriptTypes`, and rewrites relative `.ts`/`.mts` specifiers to `.js`.
+  - Production containers run plain `node dist/server/main.js` with **zero runtime loader hooks** and **zero startup compilation overhead**.
+
+---
+
+### `db:*` — ORM Migrations & Seeders
+
+```bash
+node packages/cli/nulweld.mjs db:generate <name> [--config <file>] [--from-db] [--out <dir>] [--snapshot <file>] [--format ts|js|mjs]
+node packages/cli/nulweld.mjs db:migrate [--config <file>] [--to <name>]
+node packages/cli/nulweld.mjs db:revert [--config <file>] [--steps 1]
+node packages/cli/nulweld.mjs db:status [--config <file>]
+node packages/cli/nulweld.mjs db:seed [name] [--config <file>]
+```
+
+#### ORM Config Discovery
+
+When `--config <file>` is omitted, the CLI searches the current directory for:
+`nulweld.orm.config.{ts,mjs,js}`, `orm.config.{ts,mjs,js}`, or `data-source.{ts,mjs,js}`.
+
+Your config file can export a `DataSource` instance, a factory function returning a `DataSource`, a `DataSourceOptions` object, or `{ dataSource, migrationsDir?, snapshotPath?, seedersDir?, migrations?, seeders? }`:
+
+```ts
+// nulweld.orm.config.ts
+import { DataSource } from '@nulweld/orm';
+import { OrderEntity, CustomerEntity, UserEntity } from './server/entities.ts';
+
+export const migrationsDir = './server/migrations';
+export const seedersDir = './server/seeders';
+export const snapshotPath = './server/.nulweld-orm-snapshot.json';
+
+export default new DataSource({
+  type: 'postgres',
+  url: process.env.DATABASE_URL,
+  entities: [UserEntity, CustomerEntity, OrderEntity],
+});
+```
+
+| Command | Behavior |
+| --- | --- |
+| `db:generate <name>` | Diffs entities against `.nulweld-orm-snapshot.json` (offline, fast) or against the live database (`--from-db`), writes a timestamped migration (`up` & `down`), and updates the snapshot. |
+| `db:migrate` | Runs pending migrations via `MigrationRunner.up()` (`--to <name>` stops at a target migration) with `_nulweld_migrations` tracking, SHA-256 checksum verification, and advisory locking. |
+| `db:revert` | Reverts the last `--steps` (default `1`) applied migration(s) via `MigrationRunner.down()`. |
+| `db:status` | Lists all applied and pending migrations. |
+| `db:seed [name]` | Discovers seeders from `seedersDir` (and inline `seeders`) and executes them via `runSeeders()` (tracking `once: true` seeders in `_nulweld_seeds`). Pass `[name]` to run a single seeder. |
+
+---
+
+### `add`, `test` & `audit`
+
+| Command | Behavior |
+| --- | --- |
+| `node packages/cli/nulweld.mjs add <pathOrHttpsUrl> --as <specifier> [--dir .]` | Vendors a local folder/file or HTTPS ESM module into `<dir>/vendor/<safeName>/`, strips any source `package.json`/lockfiles, writes SHA-256 integrity hashes to `nulweld.lock.json`, and updates `nulweld.json` import map. Executes **zero** install scripts. |
+| `node packages/cli/nulweld.mjs test [filter]` | Recursively discovers `tests/**/*.test.mjs` cross-platform and runs them with `node --test`. Pass an optional case-insensitive path substring `filter` (e.g. `node packages/cli/nulweld.mjs test orm`). |
+| `node packages/cli/nulweld.mjs audit [dir=.]` | Fails non-zero if any `package.json` declares external `dependencies`/`devDependencies`/`optionalDependencies`/`bundledDependencies` or lifecycle install scripts (`preinstall`/`install`/`postinstall`/`prepare`), if any `node_modules/` or npm/yarn/pnpm/bun lockfile exists, if any browser-only file imports `node:*`, or if any unmapped bare specifier or remote URL is imported. |
+
+---
+
+## 2. Single-Port Production Deployment
+
+In development, `nulweld dev web --api server/main.ts` runs frontend and backend on separate ports with live reload and automatic proxying. In **production**, compile both targets into `dist/` and serve the hashed SPA directly from `@nulweld/server` using `StaticAssetsModule` on a **single port**:
+
+### Step 1 — Register `StaticAssetsModule` in Production
+
+```ts
+// server/app.module.ts
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { defineModule, StaticAssetsModule } from '@nulweld/server';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const isProd = process.env.NODE_ENV === 'production';
+
+export const AppModule = defineModule({
+  name: 'AppModule',
+  imports: [
+    // ... ConfigModule, OrmModule, AuthModule, HealthModule, feature modules, AdminModule
+    ...(isProd
+      ? [
+          StaticAssetsModule.forRoot({
+            // dist/server/app.module.js -> ../ points to dist/ (hashed frontend assets)
+            root: path.resolve(__dirname, '..'),
+            prefix: '/',
+            index: 'index.html',
+            spaFallback: true,
+            immutablePattern: /\.[a-f0-9]{8,}\./i,
+            maxAge: 3600,
+            dotfiles: 'deny',
+          }),
+        ]
+      : []),
+  ],
+});
+```
+
+### Step 2 — Build & Run
+
+```bash
+# 1. Compile hashed frontend assets into dist/ and AOT-compiled server JS into dist/server/
+node packages/cli/nulweld.mjs build demo-fullstack/web \
+  --api demo-fullstack/server/main.ts \
+  --out dist
+
+# 2. Run pending database migrations before starting app containers
+NODE_ENV=production node packages/cli/nulweld.mjs db:migrate --config nulweld.orm.config.ts
+
+# 3. Start the production single-port server (plain Node 24 — zero transpilers, zero node_modules!)
+NODE_ENV=production PORT=8080 HOST=0.0.0.0 node dist/server/main.js
+```
+
+### Minimal Production `Dockerfile`
+
+```dockerfile
+FROM node:24-alpine
+WORKDIR /app
+ENV NODE_ENV=production PORT=8080 HOST=0.0.0.0
+
+COPY dist ./dist
+COPY packages ./packages
+
+USER node
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- http://127.0.0.1:8080/health/ready || exit 1
+CMD ["node", "dist/server/main.js"]
+```
+
+---
+
+## 3. Node.js 24 LTS Native Features Checklist
+
+Nulweld is designed from the ground up around Node 24 LTS standard-library APIs:
+
+| Node.js 24 Feature | Used In | Benefit |
+| --- | --- | --- |
+| **Native TypeScript Type Stripping** (`node main.ts`) | All app code + `nulweld server` + `stripTypeScriptTypes` | Zero build step in development; fast AOT stripping in `build`. |
+| **Explicit Resource Management (`await using` / `Symbol.asyncDispose`)** | `ResolveServerApp`, `DataSource`, `TransactionHandle`, `TestingModule`, all ORM drivers | Guaranteed socket/pool teardown and automatic transaction rollback on throw/early return. |
+| **Global `URLPattern`** | `@nulweld/server` `Router` & middleware path matching (`URLPatternCompat` fallback on Node 22) | Standards-based regex route matching with zero external regex packages. |
+| **`RegExp.escape`** | `@nulweld/server` & `@nulweld/orm` (`escapeRegExp` compat helper) | Safe dynamic regex construction without ReDoS/escape bugs. |
+| **`Error.isError`** | `@nulweld/server` Exception Filters & `Logger`, `@nulweld/schema`, `@nulweld/orm` | Reliable cross-realm `Error` detection. |
+| **`node:sqlite` (`DatabaseSync`)** | `@nulweld/orm` `SqliteDriver` | Zero-dependency embedded `:memory:` & WAL file databases with prepared statement caching. |
+| **`AsyncLocalStorage`** | `@nulweld/server` `RequestContext`, `Logger`, `EventBus`; `@nulweld/orm` ambient transactions & scopes | Zero request-scope DI contagion, transparent transaction propagation, automatic log correlation. |
+| **`module.registerHooks`** | `@nulweld/server/register` | Synchronous zero-dep decorator & constructor param-type transform hook. |
+| **`node:diagnostics_channel`** | `nulweld:http:request`, `nulweld:di:resolve`, `nulweld:ws:message`, `nulweld:orm:query` | Zero-overhead APM / OpenTelemetry instrumentation hooks. |
+| **`process.loadEnvFile()`** | `@nulweld/server` `ConfigModule` (`loadEnvFileSafe`) | Native `.env` loading without `dotenv`. |
+| **`node:crypto`** | `JwtService` (HS256/RS256/EdDSA), `PasswordService` (`scrypt`), signed cookies, `generateUuidV7`, SCRAM-SHA-256 / `caching_sha2_password` | Audited OpenSSL-backed cryptography with `timingSafeEqual`. |
+
+---
+
+## 4. Production Security Hardening Checklist
+
+Before deploying to production, verify every item below:
+
+- [ ] **Environment & Boot Validation:** Set `NODE_ENV=production` and validate all secrets/URLs at boot with `ConfigModule.forRoot({ schema })` (strong `>=32`-char `JWT_SECRET` or asymmetric `EdDSA`/`RS256` keys; never ship default dev secrets).
+- [ ] **Disable Schema Sync:** Never set `allowUnsafeProductionSync: true`; use `db:generate` + `db:migrate` exclusively.
+- [ ] **DevTools Disabled:** Confirm `DevToolsModule.forRoot()` does **not** pass `enabled: true` in production (it auto-disables when `NODE_ENV === 'production'`).
+- [ ] **Admin Guard & RBAC:** Ensure `AdminModule.forRoot()` uses a real `authGuard` enforcing both authentication and an explicit admin permission (never `allowUnauthenticatedDevOnly: true`), sets `hiddenFields` for sensitive columns, and wires `onAudit` to persistent tamper-evident logs.
+- [ ] **Error Sanitization:** Keep `exposeInternalErrors: false` (default) in `createServer()` so unexpected `500` errors never leak stack traces or SQL messages.
+- [ ] **HTTP Security Headers & CORS:** Mount `securityHeaders({ hsts: true, frameOptions: 'DENY', contentSecurityPolicy: ... })` and configure `cors({ origin: ['https://your-exact-origin.com'] })` with an explicit origin allowlist (avoid `origin: true` with `credentials: true`).
+- [ ] **Body Limits & Rate Limiting:** Configure `bodyParser({ maxBytes, allowedContentTypes })` and `rateLimit({ windowMs, limit, store })` (using a shared distributed `RateLimitStore` across multi-replica deployments), especially on `/api/auth/login` and password reset routes.
+- [ ] **Database TLS:** Enable TLS verification (`ssl: { rejectUnauthorized: true }` or `sslmode=verify-full` / `mysqls://`) for PostgreSQL and MySQL connections.
+- [ ] **Graceful Shutdown & Probes:** Enable `shutdownHooks: true` in `createServer()`, configure `/health/live` and `/health/ready` in your orchestrator, and run as a non-root OS user.
+- [ ] **Purity Audit in CI:** Add `npm run audit` and `npm test` to your CI pipeline to guarantee zero accidental external dependencies or browser/Node boundary leaks.

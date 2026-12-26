@@ -1,0 +1,1689 @@
+#!/usr/bin/env node
+// @ts-check
+/**
+ * Zero-dependency Nulweld Styles Sync & Compiler Pipeline.
+ *
+ * Compiles REAL design tokens, global base styles, and ALL component SCSS
+ * stylesheets directly from `@resolve-components/theme` (`libs/resolve-components/src/lib/`
+ * or an npm-installed `@resolve-components/theme` package) using only Node 22 built-ins
+ * and `packages/cli/scss-compiler.mjs`.
+ *
+ * Usage:
+ *   node packages/styles/sync-styles.mjs [--from <path>]
+ */
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { compileScss } from '../cli/scss-compiler.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const FALLBACK_SIBLING_SOURCE_DIR = path.resolve(
+  __dirname,
+  '../../../resolve-components/libs/resolve-components/src/lib',
+);
+const LAYER_HEADER = '@layer rc.reset, rc.tokens, rc.base, rc.components;';
+
+/**
+ * Resolve the `@resolve-components/theme` SCSS source directory using:
+ *   1. Explicit `--from` / `options.fromDir`
+ *   2. `RESOLVE_COMPONENTS_DIR` environment variable
+ *   3. Co-located sibling monorepo path (only if present on disk)
+ *
+ * @param {string} [explicitFromDir]
+ * @returns {string}
+ */
+export function resolveSourceDir(explicitFromDir) {
+  const configured = explicitFromDir || process.env.RESOLVE_COMPONENTS_DIR || '';
+  if (configured) {
+    return path.resolve(configured);
+  }
+  if (fs.existsSync(FALLBACK_SIBLING_SOURCE_DIR)) {
+    return FALLBACK_SIBLING_SOURCE_DIR;
+  }
+  throw new Error(
+    'Could not locate @resolve-components/theme SCSS source. ' +
+      'Pass --from <path> or set RESOLVE_COMPONENTS_DIR=<path-to-theme-src-lib> ' +
+      '(expected styles/theming/_mapping.scss).',
+  );
+}
+
+/**
+ * Known upstream Resolve SCSS token aliases for minor upstream naming inconsistencies
+ * (e.g. `rc-checkbox.scss` referencing `checkbox-icon-color`, `_mapping.scss` referencing
+ * `border-radius-lg` / `color-success-focus`, and `rc-button.scss` / `rc-sidenav.scss`
+ * scoped custom properties). Only emitted when referenced and missing from upstream maps.
+ * @type {Record<string, string>}
+ */
+const COMPAT_TOKEN_ALIASES = {
+  'border-basic-color-1': 'border-basic-color',
+  'border-basic-color-4': 'color-basic-600',
+  'border-basic-color-5': 'color-basic-700',
+  'border-radius-sm': 'radius-sm',
+  'border-radius-md': 'radius-md',
+  'border-radius-lg': 'radius-lg',
+  'text-primary-inverse-color': 'text-control-color',
+  'color-success-focus': 'color-success-default',
+  'color-warning-focus': 'color-warning-default',
+  'color-danger-focus': 'color-danger-default',
+  'color-info-focus': 'color-info-default',
+  'checkbox-icon-color': 'checkbox-checked-icon-color',
+  'input-focus-shadow-color': 'color-primary-transparent-active',
+  'rcb-color': 'button-filled-primary-background-color',
+  'rcb-color-hover': 'button-filled-primary-hover-background-color',
+  'rcb-color-active': 'button-filled-primary-active-background-color',
+  'rcb-text-on': 'button-filled-primary-text-color',
+  'rc-sidenav-width': 'sidenav-width',
+  'rc-sidenav-push-width': 'sidenav-width',
+};
+
+/** @param {string} text */
+function sha256(text) {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+/**
+ * Strip `//` and `/* *\/` comments from Sass source while preserving quoted strings.
+ * @param {string} src
+ */
+function stripSassComments(src) {
+  let out = '';
+  let i = 0;
+  const len = src.length;
+  while (i < len) {
+    const ch = src[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      out += ch;
+      i++;
+      while (i < len) {
+        const c = src[i];
+        out += c;
+        i++;
+        if (c === '\\' && i < len) {
+          out += src[i++];
+          continue;
+        }
+        if (c === q) break;
+      }
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '/') {
+      i += 2;
+      while (i < len && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i < len && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n') out += '\n';
+        i++;
+      }
+      i += 2;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Find matching closing delimiter (`)` or `}`) starting at `openIdx`, respecting strings.
+ * @param {string} src
+ * @param {number} openIdx
+ * @param {string} openCh
+ * @param {string} closeCh
+ */
+function findMatchingDelim(src, openIdx, openCh, closeCh) {
+  let depth = 0;
+  let i = openIdx;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i++;
+      while (i < src.length) {
+        if (src[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (src[i] === q) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === openCh) depth++;
+    else if (ch === closeCh) {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  throw new Error(`Unclosed '${openCh}' while parsing Sass source`);
+}
+
+/**
+ * Split a string by top-level `,` outside strings and parens.
+ * @param {string} str
+ */
+function splitTopLevelCommas(str) {
+  /** @type {string[]} */
+  const parts = [];
+  let start = 0;
+  let paren = 0;
+  let i = 0;
+  while (i < str.length) {
+    const ch = str[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i++;
+      while (i < str.length) {
+        if (str[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (str[i] === q) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '(') paren++;
+    else if (ch === ')' && paren > 0) paren--;
+    else if (ch === ',' && paren === 0) {
+      parts.push(str.slice(start, i));
+      start = i + 1;
+    }
+    i++;
+  }
+  parts.push(str.slice(start));
+  return parts;
+}
+
+/**
+ * Normalize a Sass map value (unwrap `string.unquote('...')`, collapse line wraps).
+ * @param {string} raw
+ */
+function normalizeSassMapValue(raw) {
+  let val = raw.trim().replace(/\s+/g, ' ');
+  const unquoteMatch = val.match(/^string\.unquote\(\s*(['"])([\s\S]*)\1\s*\)$/);
+  if (unquoteMatch) {
+    val = unquoteMatch[2].trim();
+  }
+  return val;
+}
+
+/**
+ * Parse a Sass map variable declaration (`$varName: ( key: val, ... )`) into an ordered Map.
+ * @param {string} source
+ * @param {string} varName
+ * @returns {Map<string, string>}
+ */
+function parseSassMap(source, varName) {
+  const cleaned = stripSassComments(source);
+  const re = new RegExp(`\\$${varName}\\s*:\\s*\\(`);
+  const match = re.exec(cleaned);
+  if (!match) {
+    throw new Error(`Could not find Sass map $${varName}`);
+  }
+  const openIdx = match.index + match[0].length - 1;
+  const closeIdx = findMatchingDelim(cleaned, openIdx, '(', ')');
+  const inner = cleaned.slice(openIdx + 1, closeIdx);
+
+  /** @type {Map<string, string>} */
+  const entries = new Map();
+  for (const rawEntry of splitTopLevelCommas(inner)) {
+    const trimmed = rawEntry.trim();
+    if (!trimmed) continue;
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx === -1) continue;
+    const key = trimmed.slice(0, colonIdx).trim().replace(/^['"]|['"]$/g, '');
+    const rawVal = trimmed.slice(colonIdx + 1).trim();
+    if (!key) continue;
+    entries.set(key, normalizeSassMapValue(rawVal));
+  }
+  return entries;
+}
+
+/**
+ * Recursively resolve alias chains in a theme map (mirrors `rc-deep-find-value` in `_get-value.scss`).
+ * @param {Map<string, string>} themeMap
+ * @param {string} value
+ * @param {Set<string>} [seen]
+ * @returns {string}
+ */
+function deepResolveValue(themeMap, value, seen = new Set()) {
+  if (!value || seen.has(value)) return value;
+  if (themeMap.has(value)) {
+    seen.add(value);
+    const next = themeMap.get(value);
+    if (next && next !== value) {
+      return deepResolveValue(themeMap, next, seen);
+    }
+  }
+  return value;
+}
+
+/**
+ * Resolve source layout for either the Resolve monorepo (`src/lib`) or an npm-installed
+ * `@resolve-components/theme` package directory.
+ * @param {string} fromDir
+ */
+function resolveSourceLayout(fromDir) {
+  const abs = path.resolve(fromDir);
+  if (fs.existsSync(path.join(abs, 'styles', 'theming', '_mapping.scss'))) {
+    const maybePkgRoot = path.resolve(abs, '../..');
+    const pkgRoot = fs.existsSync(path.join(maybePkgRoot, 'package.json'))
+      ? maybePkgRoot
+      : abs;
+    return { libRoot: abs, pkgRoot };
+  }
+  if (fs.existsSync(path.join(abs, 'src', 'lib', 'styles', 'theming', '_mapping.scss'))) {
+    return { libRoot: path.join(abs, 'src', 'lib'), pkgRoot: abs };
+  }
+  throw new Error(
+    `Could not locate @resolve-components/theme SCSS source at "${abs}". ` +
+      'Expected styles/theming/_mapping.scss (or src/lib/styles/theming/_mapping.scss). ' +
+      'Pass --from <path> or set RESOLVE_COMPONENTS_DIR=<path>.',
+  );
+}
+
+/**
+ * Discover all theme files registered by `styles/_themes.scss` in exact order.
+ * @param {string} libRoot
+ */
+function discoverThemes(libRoot) {
+  const themesEntry = path.join(libRoot, 'styles', '_themes.scss');
+  const content = stripSassComments(fs.readFileSync(themesEntry, 'utf8'));
+  /** @type {Array<{ name: string, parent: string | null, file: string, raw: string, map: Map<string, string> }>} */
+  const themes = [];
+
+  for (const m of content.matchAll(/@use\s+['"]themes\/([^'"]+)['"]\s*;/g)) {
+    const stem = m[1].replace(/\.scss$/i, '').replace(/^_/, '');
+    const file = path.join(libRoot, 'styles', 'themes', `_${stem}.scss`);
+    if (!fs.existsSync(file)) continue;
+    const raw = fs.readFileSync(file, 'utf8');
+    const map = parseSassMap(raw, 'theme');
+    const regMatch = stripSassComments(raw).match(
+      /rc-register-theme\(\s*\$theme\s*,\s*([a-zA-Z0-9_-]+)(?:\s*,\s*([a-zA-Z0-9_-]+))?\s*\)/,
+    );
+    const name = regMatch ? regMatch[1] : stem;
+    const parent = regMatch && regMatch[2] && regMatch[2] !== 'null' ? regMatch[2] : null;
+    themes.push({ name, parent, file, raw, map });
+  }
+
+  if (themes.length === 0) {
+    throw new Error(`No themes found in ${themesEntry}`);
+  }
+  return themes;
+}
+
+/**
+ * Extract primary component/directive selector from a `.ts` source file.
+ * Prefers the selector matching `rc-<folder>` when multiple components live in one file.
+ * @param {string} tsFile
+ * @param {string} folder
+ * @returns {string | null}
+ */
+function readComponentSelectorFromTs(tsFile, folder) {
+  if (!fs.existsSync(tsFile)) return null;
+  const src = fs.readFileSync(tsFile, 'utf8');
+  const selectors = [
+    ...src.matchAll(
+      /@(?:Component|Directive)\s*\(\s*\{[\s\S]*?selector\s*:\s*(?:\/\/[^\n]*\n\s*)?['"`]([^'"`]+)['"`]/g,
+    ),
+  ].map((m) => m[1].trim());
+  if (selectors.length === 0) return null;
+
+  const exact = selectors.find((s) => s === `rc-${folder}`);
+  if (exact) return exact;
+  const containing = selectors.find((s) => s.includes(`rc-${folder}`));
+  if (containing) return containing;
+  const attrDirective = selectors.find((s) => /\[rc[A-Z]/.test(s));
+  if (attrDirective) return attrDirective;
+  return selectors[selectors.length - 1];
+}
+
+/**
+ * Discover all component folders, SCSS files, and real selectors from `src/index.ts`
+ * (or `ai-index/components.md` when syncing from a published npm `@resolve-components/theme` pkg).
+ * Zero directory scanning (`Get-ChildItem`) required.
+ * @param {string} libRoot
+ * @param {string} pkgRoot
+ */
+function discoverComponentStyles(libRoot, pkgRoot) {
+  /** @type {Map<string, { folder: string, scssFile: string, selector: string }>} */
+  const found = new Map();
+
+  // Primary: parse `src/index.ts` exports (monorepo)
+  const srcIndex = path.join(pkgRoot, 'src', 'index.ts');
+  if (fs.existsSync(srcIndex)) {
+    const indexSrc = fs.readFileSync(srcIndex, 'utf8');
+    for (const m of indexSrc.matchAll(/from\s+['"]\.\/lib\/([^/'"]+)\/([^'"]+)['"]/g)) {
+      const folder = m[1];
+      const tsStem = m[2];
+      if (folder === 'styles' || folder === 'theme' || folder === 'security' || folder === 'resolve-components') {
+        continue;
+      }
+      const scssFile = path.join(libRoot, folder, `rc-${folder}.scss`);
+      if (!fs.existsSync(scssFile)) continue;
+
+      const tsFile = path.join(libRoot, folder, `${tsStem}.ts`);
+      const selector = readComponentSelectorFromTs(tsFile, folder);
+      if (!found.has(folder)) {
+        found.set(folder, {
+          folder,
+          scssFile,
+          selector: selector || `rc-${folder}`,
+        });
+      } else if (selector && (selector === `rc-${folder}` || selector.includes(`rc-${folder}`))) {
+        const entry = found.get(folder);
+        if (entry && entry.selector !== `rc-${folder}`) entry.selector = selector;
+      }
+    }
+  }
+
+  // Fallback / npm package: parse `ai-index/components.md`
+  const aiIndex = path.join(pkgRoot, 'ai-index', 'components.md');
+  if (fs.existsSync(aiIndex)) {
+    const md = fs.readFileSync(aiIndex, 'utf8');
+    const blocks = md.split(/\n---\n/);
+    for (const block of blocks) {
+      const selMatch = block.match(/\*\*Selector:\*\*\s*`([^`]+)`/);
+      const fileMatch = block.match(/\*\*File:\*\*\s*`?src\/lib\/([^/\s`]+)\//);
+      if (!fileMatch) continue;
+      const folder = fileMatch[1];
+      const scssFile = path.join(libRoot, folder, `rc-${folder}.scss`);
+      if (!fs.existsSync(scssFile)) continue;
+      if (!found.has(folder)) {
+        found.set(folder, {
+          folder,
+          scssFile,
+          selector: selMatch ? selMatch[1].trim() : `rc-${folder}`,
+        });
+      }
+    }
+  }
+
+  return Array.from(found.values()).sort((a, b) => a.folder.localeCompare(b.folder));
+}
+
+/**
+ * Expand `@include rc-component-animation(...)` calls faithfully to `styles/theming/_animation.scss`.
+ * Handles both space-separated (`border-color box-shadow`) and comma-separated
+ * (`background-color, border-color, color`) property lists, plus `$speed`, `$duration`, `$timing`.
+ * @param {string} src
+ */
+function expandComponentAnimations(src) {
+  let out = '';
+  let i = 0;
+  const marker = '@include rc-component-animation(';
+
+  while (i < src.length) {
+    const idx = src.indexOf(marker, i);
+    if (idx === -1) {
+      out += src.slice(i);
+      break;
+    }
+    out += src.slice(i, idx);
+    const openIdx = idx + marker.length - 1;
+    const closeIdx = findMatchingDelim(src, openIdx, '(', ')');
+    const rawArgs = src.slice(openIdx + 1, closeIdx);
+
+    // Advance past trailing semicolon
+    let next = closeIdx + 1;
+    while (next < src.length && /\s/.test(src[next])) next++;
+    if (src[next] === ';') next++;
+
+    const argParts = splitTopLevelCommas(rawArgs)
+      .map((p) => p.trim())
+      .filter(Boolean);
+
+    /** @type {string[]} */
+    const props = [];
+    let speed = 'fast';
+    let duration = null;
+    let timing = 'var(--transition-timing)';
+
+    for (const part of argParts) {
+      const kwMatch = part.match(/^\$(speed|duration|timing)\s*:\s*([\s\S]+)$/);
+      if (kwMatch) {
+        const key = kwMatch[1];
+        const val = kwMatch[2].trim().replace(/^['"]|['"]$/g, '');
+        if (key === 'speed') speed = val;
+        else if (key === 'duration') duration = val;
+        else if (key === 'timing') timing = val;
+      } else {
+        // Property list may be space-separated inside one argument OR individual comma args
+        for (const p of part.split(/\s+/).filter(Boolean)) {
+          props.push(p);
+        }
+      }
+    }
+
+    const durToken =
+      duration ||
+      (speed === 'medium'
+        ? 'var(--transition-duration-medium)'
+        : speed === 'normal'
+          ? 'var(--transition-duration-normal)'
+          : speed === 'slow'
+            ? 'var(--transition-duration-slow)'
+            : 'var(--transition-duration-fast)');
+
+    const transitionList = props.map((p) => `${p} ${durToken} ${timing}`).join(', ');
+    out += `@media (prefers-reduced-motion: no-preference) { transition: ${transitionList}; }`;
+    i = next;
+  }
+
+  return out;
+}
+
+/**
+ * Unwrap `@include rc-install-component() { ... }` and translate `@include rc-for-theme('dark')`
+ * / `@include rc-except-theme('dark')` blocks cleanly.
+ * @param {string} src
+ */
+function expandThemeBlockMixins(src) {
+  let result = src;
+
+  // Unwrap `@include rc-install-component() { ... }`
+  const installRe = /@include\s+rc-install-component\s*(?:\(\s*\))?\s*\{/g;
+  let match;
+  while ((match = installRe.exec(result)) !== null) {
+    const openIdx = match.index + match[0].length - 1;
+    const closeIdx = findMatchingDelim(result, openIdx, '{', '}');
+    const inner = result.slice(openIdx + 1, closeIdx);
+    result = result.slice(0, match.index) + inner + result.slice(closeIdx + 1);
+    installRe.lastIndex = match.index;
+  }
+
+  // Translate `@include rc-for-theme('name') { ... }` -> `.rc-theme-name { ... }`
+  const forThemeRe = /@include\s+rc-for-theme\(\s*['"]([^'"]+)['"]\s*\)\s*\{/g;
+  while ((match = forThemeRe.exec(result)) !== null) {
+    const themeName = match[1];
+    const openIdx = match.index + match[0].length - 1;
+    const closeIdx = findMatchingDelim(result, openIdx, '{', '}');
+    const inner = result.slice(openIdx + 1, closeIdx);
+    result =
+      result.slice(0, match.index) +
+      `.rc-theme-${themeName} {\n${inner}\n}` +
+      result.slice(closeIdx + 1);
+    forThemeRe.lastIndex = match.index;
+  }
+
+  // Translate `@include rc-except-theme('name') { ... }` -> `:root:not(.rc-theme-name) { ... }`
+  const exceptThemeRe = /@include\s+rc-except-theme\(\s*['"]([^'"]+)['"]\s*\)\s*\{/g;
+  while ((match = exceptThemeRe.exec(result)) !== null) {
+    const themeName = match[1];
+    const openIdx = match.index + match[0].length - 1;
+    const closeIdx = findMatchingDelim(result, openIdx, '{', '}');
+    const inner = result.slice(openIdx + 1, closeIdx);
+    result =
+      result.slice(0, match.index) +
+      `:root:not(.rc-theme-${themeName}) {\n${inner}\n}` +
+      result.slice(closeIdx + 1);
+    exceptThemeRe.lastIndex = match.index;
+  }
+
+  return result;
+}
+
+/**
+ * Expand a balanced functional host pseudo-selector (`:host(...)` or `:host-context(...)`)
+ * while respecting nested parentheses, quoted strings, and distributing comma-separated
+ * inner/host selectors cleanly across the enclosing selector segment.
+ *
+ * @param {string} src
+ * @param {string} pseudoPrefix e.g. `':host('` or `':host-context('`
+ * @param {(innerParts: string[]) => string[]} combineFn
+ * @returns {string}
+ */
+function expandBalancedHostPseudo(src, pseudoPrefix, combineFn) {
+  let out = '';
+  let i = 0;
+  let segStartOut = 0;
+  let parenDepth = 0;
+  const len = src.length;
+
+  while (i < len) {
+    const ch = src[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      out += ch;
+      i++;
+      while (i < len) {
+        const c = src[i++];
+        out += c;
+        if (c === '\\' && i < len) {
+          out += src[i++];
+          continue;
+        }
+        if (c === q) break;
+      }
+      continue;
+    }
+
+    if (parenDepth === 0 && src.startsWith(pseudoPrefix, i)) {
+      const isFunctional = pseudoPrefix.endsWith('(');
+      if (!isFunctional) {
+        const nextCh = src[i + pseudoPrefix.length] || '';
+        if (/[a-zA-Z0-9_-]/.test(nextCh)) {
+          out += ch;
+          i++;
+          continue;
+        }
+      }
+      const closeIdx = isFunctional
+        ? findMatchingDelim(src, i + pseudoPrefix.length - 1, '(', ')')
+        : i + pseudoPrefix.length - 1;
+      const innerParts = isFunctional
+        ? splitTopLevelCommas(src.slice(i + pseudoPrefix.length, closeIdx))
+            .map((p) => p.trim())
+            .filter(Boolean)
+        : [];
+      const expanded = combineFn(innerParts);
+
+      // Scan remaining selector suffix up to next top-level `,`, `{`, `}`, `;`
+      let sufEnd = closeIdx + 1;
+      let sParen = 0;
+      while (sufEnd < len) {
+        const sc = src[sufEnd];
+        if (sc === '"' || sc === "'") {
+          const q = sc;
+          sufEnd++;
+          while (sufEnd < len) {
+            if (src[sufEnd] === '\\') {
+              sufEnd += 2;
+              continue;
+            }
+            if (src[sufEnd++] === q) break;
+          }
+          continue;
+        }
+        if (sc === '(') sParen++;
+        else if (sc === ')' && sParen > 0) sParen--;
+        else if (sParen === 0 && (sc === ',' || sc === '{' || sc === '}' || sc === ';')) {
+          break;
+        }
+        sufEnd++;
+      }
+
+      const rawPrefix = out.slice(segStartOut);
+      const leadingWsMatch = rawPrefix.match(/^(\s*)/);
+      const leadingWs = leadingWsMatch ? leadingWsMatch[1] : '';
+      const prefix = rawPrefix.slice(leadingWs.length);
+      const rawSuffix = src.slice(closeIdx + 1, sufEnd);
+      const trailingWsMatch = rawSuffix.match(/(\s*)$/);
+      const trailingWs = trailingWsMatch ? trailingWsMatch[1] : '';
+      const suffix = rawSuffix.slice(0, rawSuffix.length - trailingWs.length);
+
+      const combined = expanded.map((part) => `${prefix}${part}${suffix}`).join(', ');
+      out = out.slice(0, segStartOut) + leadingWs + combined + trailingWs;
+      i = sufEnd;
+      continue;
+    }
+
+    if (ch === '(') parenDepth++;
+    else if (ch === ')' && parenDepth > 0) parenDepth--;
+
+    out += ch;
+    i++;
+
+    if (parenDepth === 0 && (ch === '{' || ch === '}' || ch === ';' || ch === ',')) {
+      segStartOut = out.length;
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Rewrite Angular `:host`, `:host(...)`, `:host-context(...)`, and `::ng-deep` to standard
+ * light-DOM selectors using the component's real selector from `@Component({ selector })`.
+ * @param {string} src
+ * @param {string} hostSelector
+ */
+export function rewriteAngularHostSelectors(src, hostSelector) {
+  let out = src;
+  const hosts = splitTopLevelCommas(hostSelector)
+    .map((h) => h.trim())
+    .filter(Boolean);
+  const hostList = hosts.length > 0 ? hosts : [hostSelector.trim()];
+
+  // Strip `::ng-deep`
+  out = out.replace(/::ng-deep\s*/g, '');
+
+  // `:host-context(sel1, sel2)` -> `sel1 <host>, sel2 <host>` (balanced parens + comma distribution)
+  out = expandBalancedHostPseudo(out, ':host-context(', (innerParts) => {
+    /** @type {string[]} */
+    const combos = [];
+    for (const part of innerParts) {
+      for (const h of hostList) {
+        combos.push(`${part} ${h}`);
+      }
+    }
+    return combos;
+  });
+
+  // `:host(sel1, sel2)` -> `<host>sel1, <host>sel2` (balanced parens + comma distribution)
+  out = expandBalancedHostPseudo(out, ':host(', (innerParts) => {
+    /** @type {string[]} */
+    const combos = [];
+    for (const h of hostList) {
+      for (const part of innerParts) {
+        combos.push(`${h}${part}`);
+      }
+    }
+    return combos;
+  });
+
+  // Bare `:host` -> `<hostSelector>` (distribute across enclosing segment when hostSelector has commas)
+  if (hostList.length === 1) {
+    out = out.replace(/:host(?![a-zA-Z0-9_-])/g, hostList[0]);
+  } else {
+    out = expandBalancedHostPseudo(out, ':host', () => hostList);
+  }
+  return out;
+}
+
+/**
+ * Collapse doubled ancestor classes produced by upstream Sass `&` double-qualification
+ * (e.g. `.rc-datepicker-open.rc-datepicker-success .rc-datepicker-success .rc-datepicker-trigger`
+ * -> `.rc-datepicker-open.rc-datepicker-success .rc-datepicker-trigger`).
+ * @param {string} css
+ */
+export function dedupeCompoundAncestorSelectors(css) {
+  return css.replace(/(\.[a-zA-Z0-9_-]+\.([a-zA-Z0-9_-]+))\s+\.\2(?=\s|$|,|\{|:)/g, '$1');
+}
+
+/**
+ * Preprocess a real Resolve Components SCSS file into pure standalone SCSS ready for
+ * `packages/cli/scss-compiler.mjs`.
+ * @param {string} rawSource
+ * @param {string} hostSelector
+ */
+export function preprocessResolveScss(rawSource, hostSelector) {
+  let s = stripSassComments(rawSource);
+
+  // Strip Resolve theming/sass-builtin `@use` statements (expanded directly below)
+  s = s.replace(/@use\s+['"](?:sass:[^'"]+|\.\.\/styles\/theming[^'"]*|theming\/[^'"]+)['"][^;]*;/g, '');
+
+  // Expand `#{rc-theme('key')}` and `rc-theme('key')` -> `var(--key)`
+  s = s.replace(/#\{\s*rc-theme\(\s*['"]([^'"]+)['"]\s*\)\s*\}/g, 'var(--$1)');
+  s = s.replace(/rc-theme\(\s*['"]([^'"]+)['"]\s*\)/g, 'var(--$1)');
+
+  // Expand `@include rc-component-animation(...)`
+  s = expandComponentAnimations(s);
+
+  // Unwrap `@include rc-install-component()` and `@include rc-for-theme()`
+  s = expandThemeBlockMixins(s);
+
+  // Rewrite Angular `:host` / `::ng-deep` to real Resolve element selector
+  s = rewriteAngularHostSelectors(s, hostSelector);
+
+  return s;
+}
+
+/**
+ * Generate the minimal zero-CDK overlay & light-DOM host bridge stylesheet.
+ * Contains ZERO hand-written component look-and-feel — strictly custom-element display
+ * defaults, native `<dialog>` top-layer `::backdrop`, zero-CDK overlay anchoring
+ * (toast stack, select panel, menu panel, tooltip bubble), and layout shell helpers
+ * driven 100% by compiled Resolve `var(--*)` design tokens.
+ */
+function generateBridgeCss() {
+  return `/* =============================================================================
+ * @nulweld/styles — Light-DOM & Zero-CDK Overlay Bridge
+ * =============================================================================
+ * Generated by sync-styles.mjs.
+ * Provides ONLY what Angular's runtime / @angular/cdk/overlay normally handles:
+ *   1. Custom element host display defaults
+ *   2. Native <dialog> modal top-layer host + ::backdrop
+ *   3. Zero-CDK overlay positioning for Toast, Select, Menu, and Tooltip
+ *   4. Minimal layout shell & convenience slot helpers driven 100% by var(--*)
+ * ============================================================================= */
+
+${LAYER_HEADER}
+
+@layer rc.components {
+  /* ── Custom element host display defaults ─────────────────────────────── */
+  rc-layout {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    overflow: hidden;
+    background: var(--background-basic-color-2);
+    color: var(--text-basic-color);
+  }
+
+  rc-navbar,
+  rc-card,
+  rc-alert,
+  rc-tabs,
+  rc-accordion,
+  rc-accordion-item,
+  rc-slider,
+  rc-progress-bar,
+  rc-paginator,
+  rc-table,
+  rc-sidenav-container,
+  rc-sidenav-content,
+  rc-dialog-container,
+  rc-toast,
+  rc-tree,
+  rc-file-upload,
+  rc-autocomplete,
+  rc-virtual-scroll-viewport,
+  rc-infinite-scroll {
+    display: block;
+  }
+
+  rc-badge,
+  rc-chip,
+  rc-toggle,
+  rc-checkbox,
+  rc-radio-button,
+  rc-spinner,
+  rc-datepicker {
+    display: inline-block;
+  }
+
+  rc-radio-group {
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* ── Layout shell slots (rc-layout + rc-sidenav-container) ────────────── */
+  .rc-layout-body {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .rc-layout-body .rc-sidenav.rc-sidenav-mode-side {
+    z-index: 10;
+  }
+
+  .rc-layout-sidebar-inner {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-xs);
+    padding: var(--spacing-md);
+  }
+
+  .rc-layout-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: var(--spacing-lg);
+    overflow-y: auto;
+  }
+
+  .rc-layout-content {
+    width: 100%;
+    max-width: 1280px;
+    margin: 0 auto;
+  }
+
+  .rc-nav-link {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-sm);
+    padding: 0.5625rem 0.75rem;
+    border-radius: var(--border-radius);
+    color: var(--text-basic-color);
+    font-size: var(--font-size-sm);
+    font-weight: var(--font-weight-medium);
+    text-decoration: none;
+  }
+
+  .rc-nav-link:hover {
+    background: var(--background-basic-color-3);
+    color: var(--text-basic-color);
+    text-decoration: none;
+  }
+
+  .rc-nav-link.rc-nav-link-active,
+  .rc-nav-link.active,
+  .rc-nav-link[aria-current='page'] {
+    background: var(--color-primary-transparent-default);
+    color: var(--color-primary-default);
+    font-weight: var(--font-weight-semibold);
+  }
+
+  @media (max-width: 768px) {
+    rc-layout {
+      height: auto;
+      min-height: 100dvh;
+      overflow: visible;
+    }
+
+    .rc-layout-body.rc-sidenav-container {
+      flex-direction: column;
+    }
+
+    .rc-layout-body .rc-sidenav.rc-sidenav-mode-side.rc-sidenav-open {
+      width: 100%;
+      border-right: none;
+      border-bottom: 1px solid var(--sidenav-border-color);
+    }
+
+    .rc-layout-body .rc-sidenav.rc-sidenav-mode-side:not(.rc-sidenav-open) {
+      width: 0;
+      max-height: 0;
+      border: none;
+      overflow: hidden;
+    }
+
+    .rc-layout-body .rc-sidenav-inner {
+      width: 100%;
+    }
+
+    .rc-layout-sidebar-inner {
+      flex-direction: row;
+      flex-wrap: wrap;
+      padding: var(--spacing-sm) var(--spacing-md);
+    }
+
+    .rc-layout-main {
+      padding: var(--spacing-md);
+    }
+  }
+
+  /* ── Dark-theme button contrast (WCAG AA >= 4.5:1 across all states) ──── */
+  .rc-theme-dark [rcButton],
+  .rc-theme-dark [rcButton].rc-button-primary,
+  .rc-theme-dark [rcButton].rc-button-success,
+  .rc-theme-dark [rcButton].rc-button-warning,
+  .rc-theme-dark [rcButton].rc-button-danger,
+  .rc-theme-dark [rcButton].rc-button-info {
+    --rcb-text-on: var(--color-basic-1100);
+  }
+
+  .rc-theme-dark [rcButton].rc-button-secondary {
+    --rcb-color: var(--color-basic-700);
+    --rcb-color-hover: var(--color-basic-800);
+    --rcb-color-active: var(--color-basic-900);
+    --rcb-text-on: var(--color-control);
+  }
+
+  .rc-theme-dark [rcButton].rc-button-outline.rc-button-secondary,
+  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-secondary {
+    color: var(--color-basic-300);
+  }
+
+  .rc-theme-dark [rcButton].rc-button-outline.rc-button-secondary {
+    border-color: var(--border-basic-color-2);
+  }
+
+  .rc-theme-dark [rcButton].rc-button-outline.rc-button-danger,
+  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-danger {
+    color: var(--color-danger-300);
+  }
+
+  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-primary:hover:not(:disabled):not([aria-disabled='true']):not(:active),
+  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-primary:focus-visible:not(:active) {
+    color: var(--color-primary-300);
+  }
+
+  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-success:hover:not(:disabled):not([aria-disabled='true']):not(:active),
+  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-success:focus-visible:not(:active) {
+    color: var(--color-success-300);
+  }
+
+  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-danger:hover:not(:disabled):not([aria-disabled='true']):not(:active),
+  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-danger:focus-visible:not(:active) {
+    color: var(--color-danger-300);
+  }
+
+  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-info:hover:not(:disabled):not([aria-disabled='true']):not(:active),
+  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-info:focus-visible:not(:active) {
+    color: var(--color-info-300);
+  }
+
+  .rc-theme-dark [rcButton].rc-button-outline.rc-button-secondary:hover:not(:disabled):not([aria-disabled='true']),
+  .rc-theme-dark [rcButton].rc-button-outline.rc-button-secondary:active:not(:disabled):not([aria-disabled='true']),
+  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-secondary:active:not(:disabled):not([aria-disabled='true']) {
+    color: var(--color-control);
+  }
+
+  .rc-theme-dark [rcButton].rc-button-outline.rc-button-danger:hover:not(:disabled):not([aria-disabled='true']),
+  .rc-theme-dark [rcButton].rc-button-outline.rc-button-danger:active:not(:disabled):not([aria-disabled='true']),
+  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-danger:active:not(:disabled):not([aria-disabled='true']) {
+    color: var(--color-basic-1100);
+  }
+
+  /* ── Navbar ghost button contrast (.rc-button-ghost alignment) ────────── */
+  .rc-navbar.rc-navbar-color-default [rcButton].rc-button-ghost {
+    color: var(--navbar-default-text-color);
+  }
+
+  .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost {
+    color: var(--navbar-primary-text-color);
+  }
+
+  .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost:hover:not(:disabled):not([aria-disabled='true']),
+  .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost:active:not(:disabled):not([aria-disabled='true']) {
+    background: var(--navbar-primary-btn-hover-background);
+    color: var(--navbar-primary-text-color);
+  }
+
+  .rc-theme-dark .rc-navbar.rc-navbar-color-primary,
+  .rc-theme-dark .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost,
+  .rc-theme-dark .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost:hover:not(:disabled):not([aria-disabled='true']),
+  .rc-theme-dark .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost:active:not(:disabled):not([aria-disabled='true']) {
+    color: var(--color-basic-1100);
+  }
+
+  /* ── Card convenience slots & overlay escape ──────────────────────────── */
+  .rc-card {
+    overflow: visible;
+  }
+  .rc-card-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--spacing-md);
+    padding-bottom: var(--spacing-md);
+    margin-bottom: var(--spacing-md);
+    border-bottom: 1px solid var(--card-border-color);
+  }
+
+  .rc-card-header-text {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-xs);
+    min-width: 0;
+  }
+
+  .rc-card-title {
+    margin: 0;
+    font-size: var(--card-header-font-size);
+    font-weight: var(--card-header-font-weight);
+    color: var(--card-text-color);
+    line-height: 1.3;
+  }
+
+  .rc-card-subtitle {
+    margin: 0;
+    font-size: var(--font-size-sm);
+    color: var(--text-hint-color);
+    line-height: 1.4;
+  }
+
+  .rc-card-header-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-sm);
+    flex-shrink: 0;
+  }
+
+  .rc-card-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--spacing-sm);
+    padding-top: var(--spacing-md);
+    margin-top: var(--spacing-md);
+    border-top: 1px solid var(--card-border-color);
+  }
+
+  .rc-card-status-primary {
+    border-top: 3px solid var(--color-primary-default);
+  }
+  .rc-card-status-success {
+    border-top: 3px solid var(--color-success-default);
+  }
+  .rc-card-status-warning {
+    border-top: 3px solid var(--color-warning-default);
+  }
+  .rc-card-status-danger {
+    border-top: 3px solid var(--color-danger-default);
+  }
+  .rc-card-status-info {
+    border-top: 3px solid var(--color-info-default);
+  }
+
+  /* ── Badge extra semantic / outline modifiers ─────────────────────────── */
+  .rc-badge-info {
+    background: var(--color-info-default);
+    color: var(--color-control);
+  }
+  .rc-badge-secondary {
+    background: var(--color-basic-700);
+    color: var(--color-control);
+  }
+  .rc-badge-outline {
+    background: transparent;
+    border: 1px solid currentColor;
+  }
+  .rc-badge-outline.rc-badge-default {
+    color: var(--text-basic-color);
+    border-color: var(--border-basic-color-2);
+  }
+  .rc-badge-outline.rc-badge-primary {
+    color: var(--color-primary-default);
+  }
+  .rc-badge-outline.rc-badge-success {
+    color: var(--color-success-default);
+  }
+  .rc-badge-outline.rc-badge-warning {
+    color: var(--color-warning-700);
+  }
+  .rc-badge-outline.rc-badge-danger {
+    color: var(--color-danger-default);
+  }
+  .rc-badge-outline.rc-badge-info {
+    color: var(--color-info-700);
+  }
+  .rc-badge-outline.rc-badge-secondary {
+    color: var(--text-hint-color);
+  }
+  .rc-theme-dark .rc-badge-outline.rc-badge-primary {
+    color: var(--color-primary-300);
+  }
+  .rc-theme-dark .rc-badge-outline.rc-badge-success {
+    color: var(--color-success-300);
+  }
+  .rc-theme-dark .rc-badge-outline.rc-badge-warning {
+    color: var(--color-warning-300);
+  }
+  .rc-theme-dark .rc-badge-outline.rc-badge-danger {
+    color: var(--color-danger-300);
+  }
+  .rc-theme-dark .rc-badge-outline.rc-badge-info {
+    color: var(--color-info-300);
+  }
+  .rc-theme-dark .rc-badge-outline.rc-badge-secondary {
+    color: var(--color-basic-400);
+  }
+
+  /* ── Table wrapper, sortable button, alignment & clickable rows ───────── */
+  .rc-table-wrapper {
+    width: 100%;
+    overflow-x: auto;
+  }
+  .rc-sort-header-btn {
+    appearance: none;
+    background: transparent;
+    border: none;
+    padding: 0;
+    margin: 0;
+    color: inherit;
+    font: inherit;
+    letter-spacing: inherit;
+    text-transform: inherit;
+    text-align: inherit;
+    cursor: pointer;
+  }
+  .rc-sort-header-btn:focus-visible {
+    outline: 2px solid var(--table-sort-active-color);
+    outline-offset: 2px;
+    border-radius: 2px;
+  }
+  .rc-align-right {
+    text-align: right;
+  }
+  .rc-align-center {
+    text-align: center;
+  }
+  .rc-row-clickable {
+    cursor: pointer;
+  }
+
+  /* ── Native <dialog> host wrapping <rc-dialog-container class="rc-dialog"> ─ */
+  dialog.rc-dialog-native {
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    overflow: visible;
+    max-width: calc(100vw - 2rem);
+    max-height: 90dvh;
+    margin: auto;
+  }
+
+  dialog.rc-dialog-native::backdrop {
+    background: var(--dialog-overlay-backdrop-color);
+    backdrop-filter: blur(2px);
+  }
+
+  dialog.rc-dialog-native.rc-dialog-sm .rc-dialog {
+    width: min(calc(100vw - 2rem), 26rem);
+  }
+  dialog.rc-dialog-native.rc-dialog-md .rc-dialog {
+    width: min(calc(100vw - 2rem), 36rem);
+  }
+  dialog.rc-dialog-native.rc-dialog-lg .rc-dialog {
+    width: min(calc(100vw - 2rem), 52rem);
+  }
+  dialog.rc-dialog-native.rc-dialog-xl .rc-dialog {
+    width: min(calc(100vw - 2rem), 68rem);
+  }
+
+  /* ── Zero-CDK Overlay positioning for Toast stack ─────────────────────── */
+  rc-toast-container.rc-toast-container {
+    position: fixed;
+    z-index: 1100;
+    top: var(--spacing-md);
+    right: var(--spacing-md);
+    max-width: calc(100vw - 2rem);
+  }
+
+  rc-toast-container.rc-toast-container-top-left {
+    left: var(--spacing-md);
+    right: auto;
+  }
+
+  rc-toast-container.rc-toast-container-top-center {
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+  }
+
+  rc-toast-container.rc-toast-container-bottom-right {
+    top: auto;
+    bottom: var(--spacing-md);
+  }
+
+  rc-toast-container.rc-toast-container-bottom-left {
+    top: auto;
+    bottom: var(--spacing-md);
+    left: var(--spacing-md);
+    right: auto;
+  }
+
+  rc-toast-container.rc-toast-container-bottom-center {
+    top: auto;
+    bottom: var(--spacing-md);
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+  }
+
+  /* ── Zero-CDK Overlay positioning for Select, Autocomplete, Datepicker, Menu, Tooltip ── */
+  .rc-autocomplete.rc-autocomplete-loading input.rc-input {
+    padding-left: 2rem;
+  }
+
+  .rc-select-host {
+    position: relative;
+    display: block;
+    width: 100%;
+  }
+
+  .rc-select-overlay-panel {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    right: 0;
+    z-index: 500;
+  }
+
+  .rc-datepicker-overlay-panel {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    z-index: 500;
+  }
+
+  .rc-menu-host {
+    position: relative;
+    display: inline-flex;
+  }
+
+  .rc-menu-overlay {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    min-width: 12rem;
+    z-index: 500;
+  }
+
+  .rc-menu-overlay-end {
+    left: auto;
+    right: 0;
+  }
+
+  .rc-select-overlay-panel.rc-overlay-fixed,
+  .rc-datepicker-overlay-panel.rc-overlay-fixed,
+  .rc-menu-overlay.rc-overlay-fixed {
+    position: fixed;
+    right: auto;
+    z-index: 1200;
+  }
+
+  /* ── Virtual scroll viewport positioning helpers ──────────────────────── */
+  .rc-virtual-scroll-spacer {
+    position: relative;
+    width: 100%;
+  }
+
+  .rc-virtual-scroll-content {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    will-change: transform;
+  }
+
+  .rc-tooltip-host {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .rc-tooltip-overlay {
+    position: absolute;
+    display: block;
+    width: max-content;
+    max-width: var(--tooltip-max-width);
+    z-index: 600;
+    white-space: normal;
+    pointer-events: none;
+  }
+
+  .rc-tooltip-overlay-top {
+    bottom: calc(100% + 6px);
+    left: 50%;
+    transform: translateX(-50%);
+  }
+
+  .rc-tooltip-overlay-bottom {
+    top: calc(100% + 6px);
+    left: 50%;
+    transform: translateX(-50%);
+  }
+
+  .rc-tooltip-overlay-left {
+    right: calc(100% + 6px);
+    top: 50%;
+    transform: translateY(-50%);
+  }
+
+  .rc-tooltip-overlay-right {
+    left: calc(100% + 6px);
+    top: 50%;
+    transform: translateY(-50%);
+  }
+}
+`;
+}
+
+/**
+ * Strip leading `@layer ...;` header when concatenating into combined `nulweld-styles.css`.
+ * @param {string} css
+ */
+function stripLayerHeader(css) {
+  return css.replace(/^@layer\s+rc\.reset,\s*rc\.tokens,\s*rc\.base,\s*rc\.components;\r?\n*/m, '');
+}
+
+/**
+ * Extract all `var(--token)` names referenced in a CSS string.
+ * @param {string} css
+ * @returns {Set<string>}
+ */
+function extractVarRefs(css) {
+  return new Set([...css.matchAll(/var\(\s*--([a-zA-Z0-9_-]+)/g)].map((m) => m[1]));
+}
+
+/**
+ * Extract all `--token:` definitions in a CSS string.
+ * @param {string} css
+ * @returns {Set<string>}
+ */
+function extractVarDefs(css) {
+  return new Set([...css.matchAll(/--([a-zA-Z0-9_-]+)\s*:/g)].map((m) => m[1]));
+}
+
+/**
+ * Sync and compile all real Resolve Components tokens, base styles, and component SCSS
+ * stylesheets into `outDir`.
+ *
+ * @param {{ fromDir?: string, outDir?: string }} [options]
+ */
+export function syncNulweldStyles(options = {}) {
+  const fromDir = resolveSourceDir(options.fromDir);
+  const outDir = path.resolve(options.outDir || __dirname);
+  const { libRoot, pkgRoot } = resolveSourceLayout(fromDir);
+
+  let sourcePackage = '@resolve-components/theme';
+  let sourceVersion = 'unknown';
+  const pkgJsonPath = path.join(pkgRoot, 'package.json');
+  if (fs.existsSync(pkgJsonPath)) {
+    const pkgMeta = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+    if (pkgMeta.name) sourcePackage = pkgMeta.name;
+    if (pkgMeta.version) sourceVersion = pkgMeta.version;
+  }
+
+  /** @type {Array<{ id: string, kind: 'mapping' | 'theme' | 'base' | 'component', file: string, selector: string | null, sha256: string, bytes: number }>} */
+  const sources = [];
+
+  // ── 1. Parse real `$rc-mapping` & themes (`_default.scss`, `_dark.scss`, ...) ─
+  const mappingFile = path.join(libRoot, 'styles', 'theming', '_mapping.scss');
+  const mappingRaw = fs.readFileSync(mappingFile, 'utf8');
+  const mappingMap = parseSassMap(mappingRaw, 'rc-mapping');
+  sources.push({
+    id: 'mapping',
+    kind: 'mapping',
+    file: path.relative(libRoot, mappingFile).replace(/\\/g, '/'),
+    selector: null,
+    sha256: sha256(mappingRaw),
+    bytes: Buffer.byteLength(mappingRaw, 'utf8'),
+  });
+
+  const rawThemes = discoverThemes(libRoot);
+  /** @type {Map<string, Map<string, string>>} */
+  const registeredThemes = new Map();
+
+  for (const t of rawThemes) {
+    sources.push({
+      id: `theme:${t.name}`,
+      kind: 'theme',
+      file: path.relative(libRoot, t.file).replace(/\\/g, '/'),
+      selector: t.name === 'default' ? ':root, .rc-theme-default' : `.rc-theme-${t.name}`,
+      sha256: sha256(t.raw),
+      bytes: Buffer.byteLength(t.raw, 'utf8'),
+    });
+
+    const merged = new Map(mappingMap);
+    if (t.parent && registeredThemes.has(t.parent)) {
+      for (const [k, v] of registeredThemes.get(t.parent) || []) {
+        merged.set(k, v);
+      }
+    }
+    for (const [k, v] of t.map) {
+      merged.set(k, v);
+    }
+    registeredThemes.set(t.name, merged);
+  }
+
+  // ── 2. Compile real `styles/_globals.scss` -> `base.css` ───────────────────
+  const globalsFile = path.join(libRoot, 'styles', '_globals.scss');
+  const globalsRaw = fs.readFileSync(globalsFile, 'utf8');
+  sources.push({
+    id: 'globals',
+    kind: 'base',
+    file: path.relative(libRoot, globalsFile).replace(/\\/g, '/'),
+    selector: null,
+    sha256: sha256(globalsRaw),
+    bytes: Buffer.byteLength(globalsRaw, 'utf8'),
+  });
+  const globalsPreprocessed = preprocessResolveScss(globalsRaw, ':root');
+  const globalsCompiled = compileScss(globalsPreprocessed, globalsFile, { rootDir: libRoot }).css.trim();
+  const baseCss = `/* =============================================================================
+ * @nulweld/styles — Base & Global Typography (Compiled from styles/_globals.scss)
+ * ============================================================================= */
+
+${LAYER_HEADER}
+
+@layer rc.base {
+${globalsCompiled
+  .split('\n')
+  .map((l) => (l ? `  ${l}` : ''))
+  .join('\n')}
+}
+`;
+
+  // ── 3. Compile ALL real component stylesheets `*/rc-*.scss` ────────────────
+  const discoveredComponents = discoverComponentStyles(libRoot, pkgRoot);
+  const componentsOutDir = path.join(outDir, 'components');
+  fs.mkdirSync(componentsOutDir, { recursive: true });
+
+  /** @type {Array<{ folder: string, selector: string, css: string }>} */
+  const compiledComponents = [];
+
+  for (const comp of discoveredComponents) {
+    const raw = fs.readFileSync(comp.scssFile, 'utf8');
+    const preprocessed = preprocessResolveScss(raw, comp.selector);
+    const { css } = compileScss(preprocessed, comp.scssFile, { rootDir: libRoot });
+    const trimmedCss = dedupeCompoundAncestorSelectors(css.trim());
+
+    sources.push({
+      id: `component:${comp.folder}`,
+      kind: 'component',
+      file: path.relative(libRoot, comp.scssFile).replace(/\\/g, '/'),
+      selector: comp.selector,
+      sha256: sha256(raw),
+      bytes: Buffer.byteLength(raw, 'utf8'),
+    });
+
+    const perFileCss = `/* Compiled from ${sourcePackage}: ${path.relative(libRoot, comp.scssFile).replace(/\\/g, '/')} */\n${LAYER_HEADER}\n\n@layer rc.components {\n${trimmedCss
+      .split('\n')
+      .map((l) => (l ? `  ${l}` : ''))
+      .join('\n')}\n}\n`;
+
+    fs.writeFileSync(path.join(componentsOutDir, `rc-${comp.folder}.css`), perFileCss, 'utf8');
+    compiledComponents.push({ folder: comp.folder, selector: comp.selector, css: trimmedCss });
+  }
+
+  const componentsCss = `/* =============================================================================
+ * @nulweld/styles — Compiled Component Styles (${compiledComponents.length} Resolve Components)
+ * =============================================================================
+ * Automatically compiled from ${sourcePackage}@${sourceVersion} SCSS source.
+ * Do NOT hand-edit — run \`npm run sync:styles\` to regenerate.
+ * ============================================================================= */
+
+${LAYER_HEADER}
+
+@layer rc.components {
+${compiledComponents
+  .map(
+    (c) =>
+      `  /* ── rc-${c.folder} (${c.selector}) ───────────────────────────────────── */\n` +
+      c.css
+        .split('\n')
+        .map((l) => (l ? `  ${l}` : ''))
+        .join('\n'),
+  )
+  .join('\n\n')}
+}
+`;
+
+  // ── 4. Bridge CSS ──────────────────────────────────────────────────────────
+  const bridgeCss = generateBridgeCss();
+
+  // ── 5. Emit `tokens.css` from REAL theme maps (+ compat aliases for upstream refs) ─
+  const defaultTheme = registeredThemes.get('default');
+  if (!defaultTheme) {
+    throw new Error('Default theme was not registered in styles/_themes.scss');
+  }
+
+  // Detect any `var(--key)` referenced in compiled styles/mapping missing from upstream defaultTheme
+  const allReferenced = new Set([
+    ...extractVarRefs(baseCss),
+    ...extractVarRefs(componentsCss),
+    ...extractVarRefs(bridgeCss),
+  ]);
+  for (const [, val] of defaultTheme) {
+    if (COMPAT_TOKEN_ALIASES[val]) {
+      allReferenced.add(val);
+    }
+  }
+
+  /** @type {Array<[string, string]>} */
+  const compatEntries = [];
+  for (const [aliasKey, targetKey] of Object.entries(COMPAT_TOKEN_ALIASES)) {
+    if (!defaultTheme.has(aliasKey) && (allReferenced.has(aliasKey) || aliasKey.startsWith('border-basic-color-'))) {
+      compatEntries.push([aliasKey, targetKey]);
+      defaultTheme.set(aliasKey, targetKey);
+      for (const [tName, tMap] of registeredThemes) {
+        if (tName !== 'default' && !tMap.has(aliasKey)) {
+          tMap.set(aliasKey, targetKey);
+        }
+      }
+    }
+  }
+
+  // Emit theme CSS blocks matching `_install.scss` semantics
+  /** @type {string[]} */
+  const tokenBlocks = [];
+
+  // Default (light) theme block on `:root, .rc-theme-default`
+  {
+    /** @type {string[]} */
+    const lines = ['  :root,', '  .rc-theme-default {'];
+    for (const [key, value] of defaultTheme) {
+      if (key.startsWith('_')) {
+        lines.push(`    ${key.slice(1)}: ${value};`);
+      } else if (defaultTheme.has(value)) {
+        lines.push(`    --${key}: var(--${value});`);
+      } else {
+        lines.push(`    --${key}: ${value};`);
+      }
+    }
+    lines.push('  }');
+    tokenBlocks.push(lines.join('\n'));
+  }
+
+  // Non-default themes (e.g., `.rc-theme-dark`): emit direct `_` props, overridden keys,
+  // and any alias whose resolved terminal value differs from `default` (so nested theme subtrees work!).
+  for (const t of rawThemes) {
+    if (t.name === 'default') continue;
+    const merged = registeredThemes.get(t.name);
+    if (!merged) continue;
+    /** @type {string[]} */
+    const lines = [`  .rc-theme-${t.name} {`];
+    for (const [key, value] of merged) {
+      if (key.startsWith('_')) {
+        lines.push(`    ${key.slice(1)}: ${value};`);
+        continue;
+      }
+      const isDirectOverride = t.map.has(key);
+      const defaultResolved = deepResolveValue(defaultTheme, defaultTheme.get(key) || '');
+      const themeResolved = deepResolveValue(merged, value);
+      if (isDirectOverride || defaultResolved !== themeResolved) {
+        if (merged.has(value)) {
+          lines.push(`    --${key}: var(--${value});`);
+        } else {
+          lines.push(`    --${key}: ${value};`);
+        }
+      }
+    }
+    lines.push('  }');
+    tokenBlocks.push(lines.join('\n'));
+  }
+
+  const tokensCss = `/* =============================================================================
+ * @nulweld/styles — Design Tokens (Compiled from ${sourcePackage}@${sourceVersion})
+ * =============================================================================
+ * Automatically generated from:
+ *   - styles/theming/_mapping.scss
+ *   - ${rawThemes.map((t) => `styles/themes/_${t.name}.scss`).join(', ')}
+ * Do NOT hand-edit — run \`npm run sync:styles\` to regenerate.
+ * ============================================================================= */
+
+${LAYER_HEADER}
+
+@layer rc.tokens {
+${tokenBlocks.join('\n\n')}
+}
+`;
+
+  // ── 6. Combine into zero-waterfall `nulweld-styles.css` ────────────────────
+  const resolveStylesCss = `/* =============================================================================
+ * @nulweld/styles — Combined Zero-Waterfall Stylesheet
+ * =============================================================================
+ * Compiled directly from ${sourcePackage}@${sourceVersion} SCSS source
+ * (${compiledComponents.length} real Resolve Components + ${rawThemes.length} themes).
+ * ============================================================================= */
+
+${LAYER_HEADER}
+
+${stripLayerHeader(tokensCss)}
+${stripLayerHeader(baseCss)}
+${stripLayerHeader(componentsCss)}
+${stripLayerHeader(bridgeCss)}`;
+
+  // ── 7. Strict Quality & Token Parity Verification ──────────────────────────
+  const emittedMap = {
+    'tokens.css': tokensCss,
+    'base.css': baseCss,
+    'components.css': componentsCss,
+    'bridge.css': bridgeCss,
+    'nulweld-styles.css': resolveStylesCss,
+  };
+
+  for (const [name, content] of Object.entries(emittedMap)) {
+    for (const forbidden of ['rc-theme(', '@include rc-', ':host', '::ng-deep']) {
+      if (content.includes(forbidden)) {
+        throw new Error(`Sync verification failed: "${forbidden}" leaked into ${name}`);
+      }
+    }
+  }
+
+  const definedTokens = extractVarDefs(tokensCss);
+  /** @type {string[]} */
+  const missingTokens = [];
+  for (const [name, content] of Object.entries(emittedMap)) {
+    for (const ref of extractVarRefs(content)) {
+      if (!definedTokens.has(ref)) {
+        missingTokens.push(`${name}: --${ref}`);
+      }
+    }
+  }
+  if (missingTokens.length > 0) {
+    throw new Error(`Sync token parity failed — undefined CSS variables:\n${missingTokens.join('\n')}`);
+  }
+
+  // ── 8. Write all artifacts + deterministic `sync-manifest.json` ────────────
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(path.join(outDir, 'tokens.css'), tokensCss, 'utf8');
+  fs.writeFileSync(path.join(outDir, 'base.css'), baseCss, 'utf8');
+  fs.writeFileSync(path.join(outDir, 'components.css'), componentsCss, 'utf8');
+  fs.writeFileSync(path.join(outDir, 'bridge.css'), bridgeCss, 'utf8');
+  fs.writeFileSync(path.join(outDir, 'nulweld-styles.css'), resolveStylesCss, 'utf8');
+
+  const manifest = {
+    sourcePackage,
+    sourceVersion,
+    themes: rawThemes.map((t) => t.name),
+    tokenCount: definedTokens.size,
+    componentCount: compiledComponents.length,
+    compatAliases: Object.fromEntries(compatEntries),
+    selectors: compiledComponents.map((c) => ({
+      component: c.folder,
+      output: `components/rc-${c.folder}.css`,
+      selector: c.selector,
+    })),
+    sources,
+  };
+
+  fs.writeFileSync(
+    path.join(outDir, 'sync-manifest.json'),
+    JSON.stringify(manifest, null, 2) + '\n',
+    'utf8',
+  );
+
+  return manifest;
+}
+
+// CLI execution
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  const args = process.argv.slice(2);
+  /** @type {string | undefined} */
+  let fromDir;
+  let outDir = __dirname;
+
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--from' && args[i + 1]) {
+      fromDir = args[++i];
+    } else if (args[i] === '--out' && args[i + 1]) {
+      outDir = args[++i];
+    }
+  }
+
+  const manifest = syncNulweldStyles({ fromDir, outDir });
+  console.log(
+    `[sync-styles] Compiled ${manifest.componentCount} real Resolve Components + ${manifest.themes.length} themes (${manifest.tokenCount} CSS tokens, 0 missing refs) from ${manifest.sourcePackage}@${manifest.sourceVersion}`,
+  );
+}

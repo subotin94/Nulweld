@@ -1,0 +1,431 @@
+/**
+ * ORM database CLI commands (`db:generate`, `db:migrate`, `db:revert`,
+ * `db:status`, `db:seed`) for `@nulweld/cli`. Zero external dependencies.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { findWorkspaceRoot, resolveWorkspacePackageFile } from './utils.mjs';
+
+const DEFAULT_ORM_CONFIG_FILES = [
+  'nulweld.orm.config.ts',
+  'nulweld.orm.config.mjs',
+  'nulweld.orm.config.js',
+  'orm.config.ts',
+  'orm.config.mjs',
+  'orm.config.js',
+  'data-source.ts',
+  'data-source.mjs',
+  'data-source.js',
+];
+
+let ormImportCounter = 0;
+
+async function importFreshModule(filePath) {
+  const url = `${pathToFileURL(path.resolve(filePath)).href}?resolve_cli=${Date.now()}_${++ormImportCounter}`;
+  return import(url);
+}
+
+async function loadOrmPackage(workspaceRoot) {
+  const ormEntry = resolveWorkspacePackageFile(workspaceRoot, 'orm', 'index.js');
+  if (!fs.existsSync(ormEntry)) {
+    throw new Error(`@nulweld/orm entry not found at: ${ormEntry}`);
+  }
+  return import(pathToFileURL(ormEntry).href);
+}
+
+function isDataSourceInstance(obj) {
+  return Boolean(
+    obj &&
+    typeof obj === 'object' &&
+    typeof obj.initialize === 'function' &&
+    typeof obj.destroy === 'function' &&
+    typeof obj.getRepository === 'function'
+  );
+}
+
+async function discoverModuleFiles(dirPath) {
+  if (!dirPath || !fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) {
+    return [];
+  }
+  const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  return entries
+    .filter((e) => {
+      if (!e.isFile()) return false;
+      const lower = e.name.toLowerCase();
+      if (lower.endsWith('.d.ts') || lower.endsWith('.d.mts')) return false;
+      return /\.(ts|mts|js|mjs)$/i.test(lower);
+    })
+    .map((e) => path.join(dirPath, e.name))
+    .sort((a, b) => path.basename(a).localeCompare(path.basename(b)));
+}
+
+async function loadMigrationsFromDir(migrationsDir) {
+  const files = await discoverModuleFiles(migrationsDir);
+  const loaded = [];
+  for (const file of files) {
+    const mod = await importFreshModule(file);
+    const stem = path.basename(file, path.extname(file));
+    if (mod.default && typeof mod.default.up === 'function') {
+      loaded.push({ name: mod.default.name || stem, ...mod.default });
+    } else if (typeof mod.up === 'function') {
+      loaded.push({ name: mod.name || stem, up: mod.up, down: mod.down, checksum: mod.checksum });
+    } else {
+      for (const val of Object.values(mod)) {
+        if (val && typeof val === 'object' && typeof val.up === 'function') {
+          loaded.push({ name: val.name || stem, ...val });
+        }
+      }
+    }
+  }
+  return loaded;
+}
+
+async function loadSeedersFromDir(seedersDir) {
+  const files = await discoverModuleFiles(seedersDir);
+  const loaded = [];
+  for (const file of files) {
+    const mod = await importFreshModule(file);
+    const stem = path.basename(file, path.extname(file));
+    if (Array.isArray(mod.default)) {
+      loaded.push(...mod.default);
+    } else if (mod.default && (typeof mod.default === 'function' || typeof mod.default.run === 'function')) {
+      if (typeof mod.default === 'object' && !mod.default.name) {
+        loaded.push({ name: stem, ...mod.default });
+      } else {
+        loaded.push(mod.default);
+      }
+    } else if (Array.isArray(mod.seeders)) {
+      loaded.push(...mod.seeders);
+    } else if (typeof mod.run === 'function') {
+      loaded.push({ name: mod.name || stem, once: Boolean(mod.once), run: mod.run });
+    } else {
+      for (const [exportKey, val] of Object.entries(mod)) {
+        if (val && typeof val === 'object' && typeof val.run === 'function') {
+          loaded.push({ name: val.name || exportKey || stem, ...val });
+        }
+      }
+    }
+  }
+  return loaded;
+}
+
+async function loadOrmConfig({ config = null, cwd = process.cwd(), workspaceRoot = null } = {}) {
+  let configPath = null;
+  if (config) {
+    configPath = path.resolve(cwd, config);
+    if (!fs.existsSync(configPath) || !fs.statSync(configPath).isFile()) {
+      throw new Error(`ORM config file does not exist: ${configPath}`);
+    }
+  } else {
+    for (const candidate of DEFAULT_ORM_CONFIG_FILES) {
+      const full = path.resolve(cwd, candidate);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        configPath = full;
+        break;
+      }
+    }
+  }
+
+  if (!configPath) {
+    throw new Error(
+      `No ORM config file found in ${cwd}. Pass --config <file> or create nulweld.orm.config.ts / data-source.ts.`
+    );
+  }
+
+  const configDir = path.dirname(configPath);
+  const rootDir = workspaceRoot ? path.resolve(workspaceRoot) : findWorkspaceRoot(configDir);
+  const registerPath = resolveWorkspacePackageFile(rootDir, 'server', 'register.mjs');
+  if (registerPath && fs.existsSync(registerPath)) {
+    await import(pathToFileURL(registerPath).href);
+  }
+  const orm = await loadOrmPackage(rootDir);
+  const mod = await importFreshModule(configPath);
+
+  let exported = mod.default !== undefined ? mod.default : mod;
+  if (typeof exported === 'function' && !isDataSourceInstance(exported)) {
+    exported = await exported({ cwd, configDir, orm });
+  }
+
+  let dataSource = null;
+  let meta = {};
+
+  if (isDataSourceInstance(exported)) {
+    dataSource = exported;
+    meta = {
+      migrationsDir: mod.migrationsDir,
+      snapshotPath: mod.snapshotPath,
+      seedersDir: mod.seedersDir,
+      migrations: mod.migrations,
+      seeders: mod.seeders,
+      entities: mod.entities,
+    };
+  } else if (exported && typeof exported === 'object') {
+    meta = { ...mod, ...exported };
+    if (isDataSourceInstance(meta.dataSource)) {
+      dataSource = meta.dataSource;
+    } else if (typeof meta.createDataSource === 'function') {
+      dataSource = await meta.createDataSource();
+    } else if (meta.type || meta.driver || meta.database) {
+      dataSource = new orm.DataSource(meta);
+    }
+  }
+
+  if (!dataSource) {
+    throw new Error(
+      `ORM config "${configPath}" must export a DataSource instance, DataSource options, or { dataSource }.`
+    );
+  }
+
+  const resolveRel = (val, fallback) => {
+    if (!val) return fallback;
+    return path.isAbsolute(val) ? val : path.resolve(configDir, val);
+  };
+
+  const migrationsDir = resolveRel(meta.migrationsDir, path.join(configDir, 'migrations'));
+  const snapshotPath = resolveRel(meta.snapshotPath, path.join(configDir, '.nulweld-orm-snapshot.json'));
+  const seedersDir = resolveRel(meta.seedersDir, path.join(configDir, 'seeders'));
+  const entities = Array.isArray(meta.entities) ? meta.entities : dataSource.entities || [];
+
+  const inlineMigrations = Array.isArray(meta.migrations)
+    ? meta.migrations
+    : Array.isArray(dataSource.migrations)
+      ? dataSource.migrations
+      : [];
+  const dirMigrations = await loadMigrationsFromDir(migrationsDir);
+  const seenMigNames = new Set();
+  const migrations = [];
+  for (const m of [...inlineMigrations, ...dirMigrations]) {
+    if (!m || !m.name || seenMigNames.has(m.name)) continue;
+    seenMigNames.add(m.name);
+    migrations.push(m);
+  }
+  migrations.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+
+  const inlineSeeders = Array.isArray(meta.seeders) ? meta.seeders : [];
+  const dirSeeders = await loadSeedersFromDir(seedersDir);
+  const seeders = [...inlineSeeders, ...dirSeeders];
+
+  return {
+    orm,
+    configPath,
+    configDir,
+    dataSource,
+    entities,
+    migrations,
+    migrationsDir,
+    snapshotPath,
+    seeders,
+    seedersDir,
+    wasAlreadyInitialized: Boolean(dataSource.isInitialized),
+  };
+}
+
+export async function dbGenerate({
+  name,
+  config = null,
+  fromDb = false,
+  out = null,
+  snapshot = null,
+  format = 'ts',
+  cwd = process.cwd(),
+  workspaceRoot = null,
+  silent = false,
+} = {}) {
+  if (!name) {
+    throw new Error('Missing migration name. Usage: nulweld db:generate <name> [--config <file>] [--from-db]');
+  }
+  const ctx = await loadOrmConfig({ config, cwd, workspaceRoot });
+  const outputDir = out ? path.resolve(cwd, out) : ctx.migrationsDir;
+  const snapshotPath = snapshot ? path.resolve(cwd, snapshot) : ctx.snapshotPath;
+
+  try {
+    if (fromDb && !ctx.dataSource.isInitialized) {
+      await ctx.dataSource.initialize();
+    }
+
+    const result = await ctx.orm.generateMigration({
+      name,
+      dataSource: ctx.dataSource,
+      entities: ctx.entities,
+      fromDb: Boolean(fromDb),
+      snapshotPath,
+      outputDir,
+      format,
+    });
+
+    if (!silent) {
+      if (result.hasChanges) {
+        console.log(`\n  Generated migration: ${result.filePath}`);
+        console.log(`  Snapshot updated:    ${snapshotPath}\n`);
+      } else {
+        console.log(`\n  No schema changes detected (snapshot up to date).\n`);
+      }
+    }
+
+    return { ...result, outputDir, snapshotPath };
+  } finally {
+    if (ctx.dataSource.isInitialized) {
+      await ctx.dataSource.destroy();
+    }
+  }
+}
+
+export async function dbMigrate({
+  config = null,
+  to = undefined,
+  cwd = process.cwd(),
+  workspaceRoot = null,
+  silent = false,
+} = {}) {
+  const ctx = await loadOrmConfig({ config, cwd, workspaceRoot });
+  try {
+    if (!ctx.dataSource.isInitialized) {
+      await ctx.dataSource.initialize();
+    }
+
+    const runner = new ctx.orm.MigrationRunner(ctx.dataSource, ctx.migrations);
+    const result = await runner.up({ to });
+
+    if (!silent) {
+      if (result.applied.length === 0) {
+        console.log('\n  All migrations are up to date (0 pending).\n');
+      } else {
+        console.log(`\n  Applied ${result.applied.length} migration${result.applied.length === 1 ? '' : 's'}:`);
+        for (const m of result.applied) {
+          console.log(`  + ${m.name} (${m.executionMs}ms)`);
+        }
+        console.log('');
+      }
+    }
+
+    return result;
+  } finally {
+    if (ctx.dataSource.isInitialized) {
+      await ctx.dataSource.destroy();
+    }
+  }
+}
+
+export async function dbRevert({
+  config = null,
+  steps = 1,
+  cwd = process.cwd(),
+  workspaceRoot = null,
+  silent = false,
+} = {}) {
+  const parsedSteps = typeof steps === 'number' ? steps : Number(String(steps).trim());
+  if (!Number.isInteger(parsedSteps) || parsedSteps < 1) {
+    throw new Error(`Invalid --steps value "${steps}": expected a positive integer (>= 1).`);
+  }
+
+  const ctx = await loadOrmConfig({ config, cwd, workspaceRoot });
+  try {
+    if (!ctx.dataSource.isInitialized) {
+      await ctx.dataSource.initialize();
+    }
+
+    const runner = new ctx.orm.MigrationRunner(ctx.dataSource, ctx.migrations);
+    const result = await runner.down({ steps: parsedSteps });
+
+    if (!silent) {
+      if (result.reverted.length === 0) {
+        console.log('\n  No applied migrations to revert.\n');
+      } else {
+        console.log(`\n  Reverted ${result.reverted.length} migration${result.reverted.length === 1 ? '' : 's'}:`);
+        for (const m of result.reverted) {
+          console.log(`  - ${m.name} (${m.executionMs}ms)`);
+        }
+        console.log('');
+      }
+    }
+
+    return result;
+  } finally {
+    if (ctx.dataSource.isInitialized) {
+      await ctx.dataSource.destroy();
+    }
+  }
+}
+
+export async function dbStatus({
+  config = null,
+  cwd = process.cwd(),
+  workspaceRoot = null,
+  silent = false,
+} = {}) {
+  const ctx = await loadOrmConfig({ config, cwd, workspaceRoot });
+  try {
+    if (!ctx.dataSource.isInitialized) {
+      await ctx.dataSource.initialize();
+    }
+
+    const runner = new ctx.orm.MigrationRunner(ctx.dataSource, ctx.migrations);
+    const result = await runner.status();
+
+    if (!silent) {
+      console.log(`\n  Nulweld ORM Migration Status`);
+      console.log(`  Applied (${result.applied.length}):`);
+      for (const m of result.applied) {
+        console.log(`    [x] ${m.name} (${m.appliedAt})`);
+      }
+      console.log(`  Pending (${result.pending.length}):`);
+      for (const m of result.pending) {
+        console.log(`    [ ] ${m.name}`);
+      }
+      console.log('');
+    }
+
+    return result;
+  } finally {
+    if (ctx.dataSource.isInitialized) {
+      await ctx.dataSource.destroy();
+    }
+  }
+}
+
+export async function dbSeed({
+  name = null,
+  config = null,
+  cwd = process.cwd(),
+  workspaceRoot = null,
+  silent = false,
+} = {}) {
+  const ctx = await loadOrmConfig({ config, cwd, workspaceRoot });
+  try {
+    if (!ctx.dataSource.isInitialized) {
+      await ctx.dataSource.initialize();
+    }
+
+    if (name) {
+      const availableNames = ctx.seeders.map((s, i) => {
+        if (typeof s === 'function') return s.name || `seeder_${i + 1}`;
+        return s?.name || `seeder_${i + 1}`;
+      });
+      if (!availableNames.includes(name)) {
+        const avail = availableNames.length > 0 ? availableNames.join(', ') : '(none)';
+        throw new Error(`Seeder "${name}" not found. Available seeders: ${avail}`);
+      }
+    }
+
+    const result = await ctx.orm.runSeeders(ctx.dataSource, ctx.seeders, {
+      only: name ? [name] : undefined,
+    });
+
+    if (!silent) {
+      console.log(`\n  Nulweld ORM Seeders`);
+      console.log(`  Executed: ${result.executed.length ? result.executed.join(', ') : '(none)'}`);
+      if (result.skipped.length > 0) {
+        console.log(`  Skipped:  ${result.skipped.join(', ')}`);
+      }
+      console.log('');
+    }
+
+    return result;
+  } finally {
+    if (ctx.dataSource.isInitialized) {
+      await ctx.dataSource.destroy();
+    }
+  }
+}

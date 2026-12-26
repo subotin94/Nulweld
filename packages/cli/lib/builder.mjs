@@ -1,0 +1,830 @@
+/**
+ * Production static frontend builder (`build`) and ahead-of-time backend
+ * decorator/TypeScript compiler (`compileServerProject`) for `@nulweld/cli`.
+ * Zero external dependencies.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { stripTypeScriptTypes } from 'node:module';
+import { gzipSync } from 'node:zlib';
+import { pathToFileURL } from 'node:url';
+import { CLI_PACKAGES_DIR, FORBIDDEN_LOCKFILES } from './constants.mjs';
+import {
+  assertSafeOutDir,
+  findWorkspaceRoot,
+  formatBytes,
+  isPathInside,
+  isScssPartialPath,
+  loadConsumerNpm,
+  readNulweldConfig,
+  resolveSafePath,
+  resolveWorkspacePackageFile,
+  sha256Hex,
+  toPosix,
+  walkFiles,
+} from './utils.mjs';
+import {
+  applyTextReplacements,
+  extractAssetStringTokens,
+  extractImportSpecifiers,
+  rewriteImportSpecifiers,
+} from './lexer.mjs';
+import {
+  IMPORTMAP_TAG_RE,
+  escapeHtmlAttr,
+  hasImportMapTag,
+  injectIntoHead,
+  parseHtmlTagAttrs,
+  serializeJsonForScript,
+} from './html.mjs';
+import { compileTsx, compileTs, collectTopLevelBindings } from '../tsx-compiler.mjs';
+import { compileScss } from '../scss-compiler.mjs';
+import { resolveNpmRequest } from '../npm-resolver.mjs';
+
+function resolveWebReference(fromWebPath, ref) {
+  if (!ref || /^(https?:|data:|mailto:|tel:|blob:|#)/i.test(ref)) return null;
+  const cleanRef = ref.split(/[?#]/, 1)[0];
+  if (!cleanRef) return null;
+  if (cleanRef.startsWith('/')) {
+    return path.posix.normalize(cleanRef);
+  }
+  if (cleanRef.startsWith('./') || cleanRef.startsWith('../')) {
+    const dir = path.posix.dirname(fromWebPath);
+    return path.posix.normalize(path.posix.join(dir, cleanRef));
+  }
+  return null;
+}
+
+function extractCssReferences(cssSource) {
+  const cleaned = cssSource.replace(/\/\*[\s\S]*?\*\//g, '');
+  const refs = [];
+  const importRe = /@import\s+(?:url\(\s*)?(['"])([^'"]+)\1(?:\s*\))?/g;
+  let m;
+  while ((m = importRe.exec(cleaned)) !== null) {
+    refs.push(m[2]);
+  }
+  const urlRe = /url\(\s*(['"]?)([^'")]+)\1\s*\)/g;
+  while ((m = urlRe.exec(cleaned)) !== null) {
+    refs.push(m[2]);
+  }
+  return refs;
+}
+
+function extractHtmlReferences(htmlSource) {
+  const refs = [];
+  const attrRe = /<(?:script|link|img|source)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["'][^>]*>/gi;
+  let m;
+  while ((m = attrRe.exec(htmlSource)) !== null) {
+    refs.push(m[1]);
+  }
+  return refs;
+}
+
+function normalizeOutputWebPath(webPath) {
+  if (webPath.endsWith('.tsx')) return webPath.slice(0, -4) + '.js';
+  if (webPath.endsWith('.jsx')) return webPath.slice(0, -4) + '.js';
+  if (webPath.endsWith('.mts')) return webPath.slice(0, -4) + '.js';
+  if (webPath.endsWith('.ts')) return webPath.slice(0, -3) + '.js';
+  if (webPath.endsWith('.scss')) return webPath.slice(0, -5) + '.css';
+  return webPath;
+}
+
+function computeModuleImportPath(fromFile, absTarget) {
+  const fromDir = path.dirname(path.resolve(fromFile));
+  const resolvedTarget = path.resolve(absTarget);
+  const rel = path.relative(fromDir, resolvedTarget);
+  // Across Windows drives `path.relative` returns an absolute path; fall back to file:// URL
+  if (path.isAbsolute(rel)) {
+    return pathToFileURL(resolvedTarget).href;
+  }
+  const posixRel = toPosix(rel);
+  return posixRel.startsWith('.') ? posixRel : './' + posixRel;
+}
+
+function appendServerDecoratorImports(code, names, importSource) {
+  if (names.length === 0) return code;
+  const importLine = `import { ${names.join(', ')} } from ${JSON.stringify(importSource)};\n`;
+  const sourceUrlIdx = code.lastIndexOf('\n//# sourceURL=');
+  if (sourceUrlIdx !== -1) {
+    const before = code.slice(0, sourceUrlIdx);
+    const after = code.slice(sourceUrlIdx);
+    const sep = before.endsWith('\n') ? '' : '\n';
+    return `${before}${sep}${importLine}${after}`;
+  }
+  const sep = code.endsWith('\n') ? '' : '\n';
+  return `${code}${sep}${importLine}`;
+}
+
+function stripTsWithTransformFallback(code, filename) {
+  try {
+    return stripTypeScriptTypes(code, { mode: 'strip', sourceUrl: filename });
+  } catch (err) {
+    if (err && err.code === 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX') {
+      return stripTypeScriptTypes(code, { mode: 'transform', sourceUrl: filename });
+    }
+    throw err;
+  }
+}
+
+/**
+ * Compiles a `@nulweld/server` directory ahead-of-time into `<outDir>` (e.g. `dist/server/`):
+ * - Lowers TypeScript decorators & constructor parameter properties via `packages/server/decorator-compiler.mjs`
+ * - Strips/transforms all TypeScript types via Node built-in `stripTypeScriptTypes` (with `mode: 'transform'` fallback for `enum`/`namespace`)
+ * - Bundles any imported local `.ts`/`.mts` modules outside `serverRootDir` into `<outDir>/__external/`
+ * - Rewrites relative `.ts`/`.mts` imports to `.js`/`.mjs` and rebases remaining external imports
+ * so production containers run plain `node dist/server/main.js` with zero runtime compile overhead.
+ */
+export async function compileServerProject({
+  entry,
+  outDir,
+  packagesDir = null,
+  workspaceRoot = null,
+  silent = false,
+} = {}) {
+  if (!entry) throw new Error('compileServerProject() requires an `entry` file path.');
+  const entryPath = path.resolve(process.cwd(), entry);
+  if (!fs.existsSync(entryPath) || !fs.statSync(entryPath).isFile()) {
+    throw new Error(`Server entry file does not exist: ${entryPath}`);
+  }
+
+  const serverRootDir = path.dirname(entryPath);
+  const serverOutDir = path.resolve(outDir);
+  const rootDir = workspaceRoot ? path.resolve(workspaceRoot) : findWorkspaceRoot(serverRootDir);
+  assertSafeOutDir(serverOutDir, [serverRootDir, rootDir, process.cwd()]);
+
+  const compilerPath = packagesDir && fs.existsSync(path.join(packagesDir, 'server', 'decorator-compiler.mjs'))
+    ? path.join(packagesDir, 'server', 'decorator-compiler.mjs')
+    : resolveWorkspacePackageFile(rootDir, 'server', 'decorator-compiler.mjs');
+  const decoratorsRuntimePath = packagesDir && fs.existsSync(path.join(packagesDir, 'server', 'decorators.js'))
+    ? path.join(packagesDir, 'server', 'decorators.js')
+    : resolveWorkspacePackageFile(rootDir, 'server', 'decorators.js');
+
+  const { transformDecoratorsDetailed, hasCodeDecorator } = await import(pathToFileURL(compilerPath).href);
+
+  fs.rmSync(serverOutDir, { recursive: true, force: true });
+  fs.mkdirSync(serverOutDir, { recursive: true });
+
+  const allFiles = walkFiles(
+    serverRootDir,
+    new Set(['.git', 'node_modules', 'dist', '.verify-dist']),
+    new Set([serverOutDir])
+  );
+  const emittedFiles = [];
+  let totalBytes = 0;
+
+  // Queue-based compilation so imported local `.ts`/`.mts` files outside `serverRootDir` are also compiled & bundled.
+  const queue = [];
+  const queuedDiskPaths = new Map(); // absDiskPath -> outFile
+
+  for (const diskPath of allFiles) {
+    const base = path.basename(diskPath);
+    if (
+      diskPath.endsWith('.d.ts') ||
+      diskPath.endsWith('.d.mts') ||
+      /\.(db|db-wal|db-shm|sqlite|sqlite3|sqlite-wal|sqlite-shm)$/i.test(base) ||
+      base === '.nulweld-orm-snapshot.json' ||
+      FORBIDDEN_LOCKFILES.has(base)
+    ) {
+      continue;
+    }
+    const relFromServer = toPosix(path.relative(serverRootDir, diskPath));
+    const ext = path.extname(diskPath).toLowerCase();
+    let outRel = relFromServer;
+    if (ext === '.ts') outRel = relFromServer.slice(0, -3) + '.js';
+    else if (ext === '.mts') outRel = relFromServer.slice(0, -4) + '.mjs';
+    const outFile = path.join(serverOutDir, outRel);
+    const absDisk = path.resolve(diskPath);
+    queuedDiskPaths.set(absDisk, outFile);
+    queue.push({ diskPath: absDisk, outFile, outRel, original: relFromServer });
+  }
+
+  function enqueueExternalTsModule(absTarget) {
+    const normAbs = path.resolve(absTarget);
+    if (queuedDiskPaths.has(normAbs)) {
+      return queuedDiskPaths.get(normAbs);
+    }
+    const ext = path.extname(normAbs).toLowerCase();
+    let extSubRel;
+    if (isPathInside(rootDir, normAbs)) {
+      extSubRel = toPosix(path.relative(rootDir, normAbs));
+    } else {
+      extSubRel = `${sha256Hex(normAbs).slice(0, 8)}-${path.basename(normAbs)}`;
+    }
+    if (ext === '.ts') extSubRel = extSubRel.slice(0, -3) + '.js';
+    else if (ext === '.mts') extSubRel = extSubRel.slice(0, -4) + '.mjs';
+    const outRel = `__external/${extSubRel}`;
+    const extOutFile = path.join(serverOutDir, outRel);
+    queuedDiskPaths.set(normAbs, extOutFile);
+    queue.push({
+      diskPath: normAbs,
+      outFile: extOutFile,
+      outRel,
+      original: toPosix(path.relative(serverRootDir, normAbs)),
+    });
+    return extOutFile;
+  }
+
+  while (queue.length > 0) {
+    const item = queue.shift();
+    const { diskPath, outFile, outRel, original } = item;
+    fs.mkdirSync(path.dirname(outFile), { recursive: true });
+
+    const ext = path.extname(diskPath).toLowerCase();
+    let outBuf;
+    let decorated = false;
+
+    if (ext === '.ts' || ext === '.mts' || ext === '.js' || ext === '.mjs') {
+      const raw = fs.readFileSync(diskPath, 'utf8');
+      // Compute decorator helper import relative to diskPath so the uniform rebase pass below rebases it once to outFile
+      const importSource = computeModuleImportPath(diskPath, decoratorsRuntimePath);
+      const isTs = ext === '.ts' || ext === '.mts';
+      decorated = hasCodeDecorator(raw);
+
+      let compiled;
+      if (decorated) {
+        const decResult = transformDecoratorsDetailed(raw, { filename: diskPath });
+        compiled = isTs ? stripTsWithTransformFallback(decResult.code, diskPath) : decResult.code;
+        if (decResult.usesClassHelper || decResult.usesMemberHelper || decResult.usesParamHelper) {
+          const bindings = collectTopLevelBindings(compiled);
+          const needed = [];
+          if (decResult.usesClassHelper && !bindings.has('__applyClassDecorators')) {
+            needed.push('__applyClassDecorators');
+          }
+          if (decResult.usesMemberHelper && !bindings.has('__applyMemberDecorators')) {
+            needed.push('__applyMemberDecorators');
+          }
+          if (decResult.usesParamHelper && !bindings.has('__applyParamDecorators')) {
+            needed.push('__applyParamDecorators');
+          }
+          compiled = appendServerDecoratorImports(compiled, needed, importSource);
+        }
+      } else if (isTs) {
+        compiled = stripTsWithTransformFallback(raw, diskPath);
+      } else {
+        compiled = raw;
+      }
+
+      // Rewrite relative imports:
+      // - internal serverRootDir .ts/.mts -> .js/.mjs
+      // - external local .ts/.mts files -> compiled & bundled into __external/
+      // - other external relative paths -> rebased to outFile
+      compiled = rewriteImportSpecifiers(compiled, (spec) => {
+        if (!spec.startsWith('./') && !spec.startsWith('../')) return spec;
+        const absTarget = path.resolve(path.dirname(diskPath), spec);
+        const isInsideServerRoot = isPathInside(serverRootDir, absTarget);
+
+        if (isInsideServerRoot) {
+          if (queuedDiskPaths.has(absTarget)) {
+            return computeModuleImportPath(outFile, queuedDiskPaths.get(absTarget));
+          }
+          if (spec.endsWith('.ts')) return spec.slice(0, -3) + '.js';
+          if (spec.endsWith('.mts')) return spec.slice(0, -4) + '.mjs';
+          return spec;
+        }
+
+        const targetLower = absTarget.toLowerCase();
+        if (
+          (targetLower.endsWith('.ts') || targetLower.endsWith('.mts')) &&
+          !targetLower.endsWith('.d.ts') &&
+          !targetLower.endsWith('.d.mts') &&
+          fs.existsSync(absTarget) &&
+          fs.statSync(absTarget).isFile()
+        ) {
+          const bundledOutFile = enqueueExternalTsModule(absTarget);
+          return computeModuleImportPath(outFile, bundledOutFile);
+        }
+
+        return computeModuleImportPath(outFile, absTarget);
+      });
+
+      outBuf = Buffer.from(compiled, 'utf8');
+    } else {
+      outBuf = fs.readFileSync(diskPath);
+    }
+
+    fs.writeFileSync(outFile, outBuf);
+    totalBytes += outBuf.length;
+    emittedFiles.push({
+      original,
+      output: outRel,
+      bytes: outBuf.length,
+      decorated,
+    });
+  }
+
+  const entryRel = toPosix(path.relative(serverRootDir, entryPath));
+  const entryOutRel = entryRel.endsWith('.ts')
+    ? entryRel.slice(0, -3) + '.js'
+    : entryRel.endsWith('.mts')
+      ? entryRel.slice(0, -4) + '.mjs'
+      : entryRel;
+  const compiledEntry = path.join(serverOutDir, entryOutRel);
+
+  if (!silent) {
+    console.log(`  Nulweld Server Production Build`);
+    console.log(`  Entry:  ${entryPath}`);
+    console.log(`  Output: ${compiledEntry}`);
+    console.log(`  Files:  ${emittedFiles.length} (${formatBytes(totalBytes)})\n`);
+  }
+
+  return {
+    outDir: serverOutDir,
+    entry: compiledEntry,
+    entryRel: entryOutRel,
+    files: emittedFiles,
+    totalBytes,
+  };
+}
+
+export async function buildProject({
+  dir = 'demo',
+  out = 'dist',
+  api = null,
+  workspaceRoot = null,
+  silent = false,
+} = {}) {
+  const appDir = path.resolve(process.cwd(), dir);
+  const outDir = path.resolve(process.cwd(), out);
+  if (!fs.existsSync(appDir) || !fs.statSync(appDir).isDirectory()) {
+    throw new Error(`Build source directory does not exist: ${appDir}`);
+  }
+
+  const rootDir = workspaceRoot ? path.resolve(workspaceRoot) : findWorkspaceRoot(appDir);
+  assertSafeOutDir(outDir, [appDir, rootDir, process.cwd()]);
+  const packagesDir = fs.existsSync(path.join(appDir, 'packages'))
+    ? path.join(appDir, 'packages')
+    : fs.existsSync(path.join(rootDir, 'packages'))
+      ? path.join(rootDir, 'packages')
+      : CLI_PACKAGES_DIR;
+  const appVendorDir = path.join(appDir, 'vendor');
+  const rootVendorDir = path.join(rootDir, 'vendor');
+
+  const { config } = readNulweldConfig(appDir, rootDir);
+  const resolveImports = { ...(config?.imports || {}) };
+  const npmInfo = loadConsumerNpm(appDir, rootDir);
+  const baseImports = { ...npmInfo.imports, ...resolveImports };
+
+  function webPathToDisk(webPath) {
+    const clean = path.posix.normalize(webPath.startsWith('/') ? webPath : '/' + webPath);
+    if (clean.startsWith('/__npm/')) {
+      const disk = resolveNpmRequest(clean, npmInfo.npmBaseDir, npmInfo.packageDirs);
+      return { disk, root: path.join(npmInfo.npmBaseDir, 'node_modules') };
+    }
+    if (clean.startsWith('/packages/')) {
+      return { disk: resolveSafePath(packagesDir, clean.slice('/packages'.length)), root: packagesDir };
+    }
+    if (clean.startsWith('/vendor/')) {
+      const a = resolveSafePath(appVendorDir, clean.slice('/vendor'.length));
+      if (a && fs.existsSync(a)) return { disk: a, root: appVendorDir };
+      return { disk: resolveSafePath(rootVendorDir, clean.slice('/vendor'.length)), root: rootVendorDir };
+    }
+    return { disk: resolveSafePath(appDir, clean), root: appDir };
+  }
+
+  function resolveImportSpecifierToWebPath(fromWebPath, spec) {
+    if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('/')) {
+      return resolveWebReference(fromWebPath, spec);
+    }
+    if (baseImports[spec]) {
+      return baseImports[spec];
+    }
+    for (const [key, target] of Object.entries(baseImports)) {
+      if (key.endsWith('/') && spec.startsWith(key)) {
+        return path.posix.normalize(target + spec.slice(key.length));
+      }
+    }
+    return null;
+  }
+
+  const assets = new Map();
+  const queue = [];
+
+  function enqueueWebPath(webPath) {
+    if (!webPath) return null;
+    let normalized = path.posix.normalize(webPath.startsWith('/') ? webPath : '/' + webPath);
+    let { disk: diskPath, root: mountRoot } = webPathToDisk(normalized);
+
+    if (!diskPath || !fs.existsSync(diskPath)) {
+      const candidates = [];
+      if (normalized.endsWith('.js')) {
+        candidates.push(normalized.slice(0, -3) + '.tsx', normalized.slice(0, -3) + '.ts');
+      } else if (normalized.endsWith('.css')) {
+        candidates.push(normalized.slice(0, -4) + '.scss');
+      } else if (!path.posix.extname(normalized)) {
+        candidates.push(normalized + '.tsx', normalized + '.ts', normalized + '.js', normalized + '.mjs');
+      }
+      for (const cand of candidates) {
+        const hit = webPathToDisk(cand);
+        if (hit.disk && fs.existsSync(hit.disk) && fs.statSync(hit.disk).isFile()) {
+          normalized = cand;
+          diskPath = hit.disk;
+          mountRoot = hit.root;
+          break;
+        }
+      }
+    }
+
+    if (!diskPath || !fs.existsSync(diskPath)) return null;
+    const stat = fs.statSync(diskPath);
+    if (stat.isDirectory()) {
+      for (const file of walkFiles(diskPath, new Set(['.git', 'node_modules']))) {
+        const base = path.basename(file);
+        if (
+          base === 'package.json' ||
+          file.endsWith('.d.ts') ||
+          file.endsWith('.md') ||
+          file.endsWith('.mjs') ||
+          isScssPartialPath(file)
+        ) {
+          continue;
+        }
+        const rel = toPosix(path.relative(diskPath, file));
+        enqueueWebPath(path.posix.join(normalized, rel));
+      }
+      return null;
+    }
+
+    if (path.basename(diskPath) === 'package.json' || diskPath.endsWith('.d.ts') || isScssPartialPath(diskPath)) {
+      return null;
+    }
+
+    const outWebPath = normalizeOutputWebPath(normalized);
+    if (assets.has(outWebPath)) return outWebPath;
+
+    const ext = path.extname(diskPath).toLowerCase();
+    let content;
+    let isText = false;
+    if (ext === '.tsx' || ext === '.jsx') {
+      const raw = fs.readFileSync(diskPath, 'utf8');
+      content = compileTsx(raw, diskPath);
+      isText = true;
+    } else if (ext === '.ts' || ext === '.mts') {
+      const raw = fs.readFileSync(diskPath, 'utf8');
+      content = compileTs(raw, diskPath);
+      isText = true;
+    } else if (ext === '.scss') {
+      const raw = fs.readFileSync(diskPath, 'utf8');
+      const { css } = compileScss(raw, diskPath, { rootDir: mountRoot });
+      content = css;
+      isText = true;
+    } else if (['.js', '.mjs', '.css', '.html', '.htm', '.json', '.svg'].includes(ext)) {
+      content = fs.readFileSync(diskPath, 'utf8');
+      isText = true;
+    } else {
+      content = fs.readFileSync(diskPath);
+      isText = false;
+    }
+
+    const outExt = path.posix.extname(outWebPath).toLowerCase();
+    const record = {
+      webPath: outWebPath,
+      origWebPath: normalized,
+      diskPath,
+      ext: outExt,
+      isText,
+      content,
+      deps: new Set(),
+      staticJsDeps: new Set(),
+      hashable: outExt === '.js' || outExt === '.mjs' || outExt === '.css',
+    };
+    assets.set(outWebPath, record);
+    queue.push(record);
+    return outWebPath;
+  }
+
+  // 1. Enqueue all files in appDir (excluding manifests, .d.ts, _*.scss partials, and the actual outDir)
+  for (const file of walkFiles(appDir, new Set(['.git', 'node_modules', 'dist']), new Set([outDir]))) {
+    const base = path.basename(file);
+    if (
+      base === 'nulweld.json' ||
+      base === 'nulweld.lock.json' ||
+      base === 'tsconfig.json' ||
+      base === 'package.json' ||
+      FORBIDDEN_LOCKFILES.has(base)
+    ) {
+      continue;
+    }
+    if (file.endsWith('.d.ts') || isScssPartialPath(file)) continue;
+    const rel = toPosix(path.relative(appDir, file));
+    enqueueWebPath('/' + rel);
+  }
+
+  // 2. Enqueue entries declared in nulweld.json imports (npm /__npm/* modules are enqueued on demand in BFS)
+  for (const target of Object.values(resolveImports)) {
+    if (typeof target !== 'string') continue;
+    if (target.endsWith('/')) {
+      enqueueWebPath(target.slice(0, -1));
+    } else {
+      enqueueWebPath(target);
+    }
+  }
+
+  // 3. BFS trace all transitive JS, CSS, HTML, /__npm/*, and asset string dependencies
+  while (queue.length > 0) {
+    const rec = queue.shift();
+
+    if (rec.ext === '.js' || rec.ext === '.mjs') {
+      const specs = extractImportSpecifiers(rec.content);
+      for (const s of specs) {
+        const depWeb = resolveImportSpecifierToWebPath(rec.webPath, s.specifier);
+        if (depWeb) {
+          const depOut = enqueueWebPath(depWeb);
+          if (depOut && assets.has(depOut)) {
+            rec.deps.add(depOut);
+            if (s.kind !== 'dynamic' && (depOut.endsWith('.js') || depOut.endsWith('.mjs'))) {
+              rec.staticJsDeps.add(depOut);
+            }
+          }
+        }
+      }
+      for (const tok of extractAssetStringTokens(rec.content)) {
+        const depWeb = path.posix.normalize(tok.value);
+        const depOut = enqueueWebPath(depWeb);
+        if (depOut && assets.has(depOut)) {
+          rec.deps.add(depOut);
+        }
+      }
+    } else if (rec.ext === '.css') {
+      for (const ref of extractCssReferences(rec.content)) {
+        const depWeb = resolveWebReference(rec.webPath, ref);
+        if (depWeb) {
+          const depOut = enqueueWebPath(depWeb);
+          if (depOut && assets.has(depOut)) {
+            rec.deps.add(depOut);
+          }
+        }
+      }
+    } else if (rec.ext === '.html' || rec.ext === '.htm') {
+      for (const ref of extractHtmlReferences(rec.content)) {
+        const depWeb = resolveWebReference(rec.webPath, ref);
+        if (depWeb) {
+          const depOut = enqueueWebPath(depWeb);
+          if (depOut && assets.has(depOut)) {
+            rec.deps.add(depOut);
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Compute Merkle SHA-256 8-char hashes for every hashable .js / .css asset
+  const rawHashes = new Map();
+  for (const [webPath, rec] of assets.entries()) {
+    rawHashes.set(webPath, sha256Hex(rec.content));
+  }
+
+  function collectTransitiveDeps(startWebPath) {
+    const visited = new Set();
+    const stack = [startWebPath];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      const r = assets.get(cur);
+      if (r) {
+        for (const d of r.deps) {
+          if (!visited.has(d)) stack.push(d);
+        }
+      }
+    }
+    return [...visited].sort();
+  }
+
+  const webPathToHashed = new Map();
+  for (const [webPath, rec] of assets.entries()) {
+    if (!rec.hashable) {
+      webPathToHashed.set(webPath, webPath);
+      continue;
+    }
+    const deps = collectTransitiveDeps(webPath);
+    const combined = deps.map((d) => `${d}:${rawHashes.get(d) || ''}`).join('|');
+    const hash8 = sha256Hex(combined).slice(0, 8);
+    const ext = path.posix.extname(webPath);
+    const base = webPath.slice(0, -ext.length);
+    webPathToHashed.set(webPath, `${base}.${hash8}${ext}`);
+  }
+
+  // Build rewritten production import map:
+  // Always include nulweld.json entries; include referenced /__npm/* entries with hashed paths.
+  // For trailing-slash prefix mappings (`@nulweld/styles/`, npm `pkg/`), ALSO emit exact hashed
+  // entries for every emitted hashed file under that prefix so production imports never 404.
+  const prodImports = {};
+
+  function emitPrefixHashedEntries(prefixSpec, prefixTarget) {
+    if (!prefixSpec.endsWith('/') || !prefixTarget.endsWith('/')) return;
+    for (const [webPath, rec] of assets.entries()) {
+      const hashed = webPathToHashed.get(webPath);
+      if (!hashed || hashed === webPath) continue;
+      if (webPath.startsWith(prefixTarget)) {
+        const sub = webPath.slice(prefixTarget.length);
+        if (sub) {
+          prodImports[`${prefixSpec}${sub}`] = hashed;
+        }
+      }
+      if (rec.origWebPath && rec.origWebPath !== webPath && rec.origWebPath.startsWith(prefixTarget)) {
+        const origSub = rec.origWebPath.slice(prefixTarget.length);
+        if (origSub) {
+          prodImports[`${prefixSpec}${origSub}`] = hashed;
+        }
+      }
+    }
+  }
+
+  for (const [spec, target] of Object.entries(npmInfo.imports)) {
+    if (typeof target !== 'string') continue;
+    if (target.endsWith('/')) {
+      const hasAnyUnderPrefix = [...assets.keys()].some((w) => w.startsWith(target));
+      if (hasAnyUnderPrefix) {
+        prodImports[spec] = target;
+        emitPrefixHashedEntries(spec, target);
+      }
+    }
+  }
+  for (const [spec, target] of Object.entries(npmInfo.imports)) {
+    if (typeof target !== 'string' || target.endsWith('/')) continue;
+    const norm = normalizeOutputWebPath(path.posix.normalize(target));
+    if (assets.has(norm)) {
+      prodImports[spec] = webPathToHashed.get(norm) || norm;
+    }
+  }
+  for (const [spec, target] of Object.entries(resolveImports)) {
+    if (typeof target !== 'string') continue;
+    if (target.endsWith('/')) {
+      prodImports[spec] = target;
+      emitPrefixHashedEntries(spec, target);
+    }
+  }
+  for (const [spec, target] of Object.entries(resolveImports)) {
+    if (typeof target !== 'string' || target.endsWith('/')) continue;
+    const norm = normalizeOutputWebPath(path.posix.normalize(target));
+    prodImports[spec] = webPathToHashed.get(norm) || norm;
+  }
+
+  function lookupHashedPath(webPath) {
+    const norm = normalizeOutputWebPath(webPath);
+    if (webPathToHashed.has(norm)) return webPathToHashed.get(norm);
+    if (!path.posix.extname(norm)) {
+      if (webPathToHashed.has(norm + '.js')) return webPathToHashed.get(norm + '.js');
+      if (webPathToHashed.has(norm + '.mjs')) return webPathToHashed.get(norm + '.mjs');
+    }
+    return null;
+  }
+
+  function mapRef(fromWebPath, rawRef) {
+    if (!rawRef || /^(https?:|data:|mailto:|tel:|blob:|#)/i.test(rawRef)) return rawRef;
+    const suffixMatch = rawRef.match(/([?#].*)$/);
+    const suffix = suffixMatch ? suffixMatch[1] : '';
+    const cleanRef = suffix ? rawRef.slice(0, -suffix.length) : rawRef;
+    if (!cleanRef.startsWith('./') && !cleanRef.startsWith('../') && !cleanRef.startsWith('/')) {
+      return rawRef;
+    }
+    const resolved = resolveWebReference(fromWebPath, cleanRef);
+    if (!resolved) return rawRef;
+    const hashed = lookupHashedPath(resolved);
+    if (!hashed) return rawRef;
+    if (cleanRef.startsWith('/')) {
+      return hashed + suffix;
+    }
+    const fromDir = path.posix.dirname(webPathToHashed.get(fromWebPath) || fromWebPath);
+    let rel = path.posix.relative(fromDir, hashed);
+    if (!rel.startsWith('.')) rel = './' + rel;
+    return rel + suffix;
+  }
+
+  // 5. Rewrite JS, CSS, and HTML contents
+  const emittedFiles = [];
+  let totalBytes = 0;
+  let gzipBytes = 0;
+
+  fs.rmSync(outDir, { recursive: true, force: true });
+  fs.mkdirSync(outDir, { recursive: true });
+
+  function collectModulePreloads(htmlRec) {
+    const preloads = new Set();
+    const visitJs = (webPath) => {
+      if (preloads.has(webPath)) return;
+      const r = assets.get(webPath);
+      if (!r || !(r.ext === '.js' || r.ext === '.mjs')) return;
+      preloads.add(webPath);
+      for (const dep of r.staticJsDeps) {
+        visitJs(dep);
+      }
+    };
+
+    const scriptTagRe = /<script\b([^>]*)>/gi;
+    let m;
+    while ((m = scriptTagRe.exec(htmlRec.content)) !== null) {
+      const attrs = parseHtmlTagAttrs(m[1]);
+      if (attrs.type && attrs.type.toLowerCase() === 'module' && attrs.src) {
+        const resolved = resolveWebReference(htmlRec.webPath, attrs.src);
+        if (resolved) visitJs(normalizeOutputWebPath(resolved));
+      }
+    }
+    for (const target of Object.values(resolveImports)) {
+      if (typeof target === 'string' && !target.endsWith('/')) {
+        visitJs(normalizeOutputWebPath(path.posix.normalize(target)));
+      }
+    }
+
+    return [...preloads]
+      .map((w) => webPathToHashed.get(w))
+      .filter(Boolean)
+      .sort();
+  }
+
+  for (const [webPath, rec] of assets.entries()) {
+    const finalWebPath = webPathToHashed.get(webPath) || webPath;
+    let outputData = rec.content;
+
+    if (rec.ext === '.js' || rec.ext === '.mjs') {
+      outputData = rewriteImportSpecifiers(outputData, (spec) => mapRef(webPath, spec));
+      const assetToks = extractAssetStringTokens(outputData);
+      const reps = [];
+      for (const tok of assetToks) {
+        const hashed = lookupHashedPath(path.posix.normalize(tok.value));
+        if (hashed && hashed !== tok.value) {
+          reps.push({
+            start: tok.start,
+            end: tok.end,
+            replacement: `${tok.quote}${hashed}${tok.quote}`,
+          });
+        }
+      }
+      outputData = applyTextReplacements(outputData, reps);
+    } else if (rec.ext === '.css') {
+      outputData = outputData
+        .replace(
+          /(@import\s+(?:url\(\s*)?)(['"])([^'"]+)\2/g,
+          (_m, prefix, quote, ref) => `${prefix}${quote}${mapRef(webPath, ref)}${quote}`
+        )
+        .replace(
+          /(url\(\s*)(['"]?)([^'")]+)\2(\s*\))/g,
+          (_m, prefix, quote, ref, suffix) => `${prefix}${quote}${mapRef(webPath, ref)}${quote}${suffix}`
+        );
+    } else if (rec.ext === '.html' || rec.ext === '.htm') {
+      outputData = outputData.replace(
+        /(<(?:script|link|img|source)\b[^>]*?\b(?:src|href)\s*=\s*)(["'])([^"']+)\2/gi,
+        (_m, prefix, quote, ref) => `${prefix}${quote}${mapRef(webPath, ref)}${quote}`
+      );
+
+      const importMapBlock = `<script type="importmap">\n${serializeJsonForScript({ imports: prodImports })}\n  </script>`;
+      if (hasImportMapTag(outputData)) {
+        outputData = outputData.replace(IMPORTMAP_TAG_RE, () => importMapBlock);
+      } else if (Object.keys(prodImports).length > 0) {
+        outputData = injectIntoHead(outputData, importMapBlock);
+      }
+
+      const preloadPaths = collectModulePreloads(rec);
+      if (preloadPaths.length > 0) {
+        const preloadTags = preloadPaths
+          .map((href) => `  <link rel="modulepreload" href="${escapeHtmlAttr(href)}">`)
+          .join('\n');
+        const headClose = outputData.search(/<\/head\s*>/i);
+        if (headClose !== -1) {
+          outputData = `${outputData.slice(0, headClose)}${preloadTags}\n${outputData.slice(headClose)}`;
+        } else {
+          outputData = `${outputData}\n${preloadTags}`;
+        }
+      }
+    }
+
+    const outFile = path.join(outDir, finalWebPath.replace(/^\/+/, ''));
+    fs.mkdirSync(path.dirname(outFile), { recursive: true });
+    const buf = Buffer.isBuffer(outputData) ? outputData : Buffer.from(outputData, 'utf8');
+    fs.writeFileSync(outFile, buf);
+
+    const gz = gzipSync(buf).length;
+    totalBytes += buf.length;
+    gzipBytes += gz;
+    emittedFiles.push({
+      original: rec.origWebPath,
+      output: finalWebPath,
+      bytes: buf.length,
+      gzipBytes: gz,
+    });
+  }
+
+  const manifest = Object.fromEntries(webPathToHashed.entries());
+
+  if (!silent) {
+    console.log(`\n  Nulweld Production Build`);
+    console.log(`  Source: ${appDir}`);
+    console.log(`  Output: ${outDir}`);
+    console.log(`  Files:  ${emittedFiles.length}`);
+    console.log(`  Total:  ${formatBytes(totalBytes)} (${formatBytes(gzipBytes)} gzip)\n`);
+  }
+
+  let serverBuild = null;
+  if (api) {
+    serverBuild = await compileServerProject({
+      entry: api,
+      outDir: path.join(outDir, 'server'),
+      packagesDir,
+      workspaceRoot: rootDir,
+      silent,
+    });
+  }
+
+  return { outDir, manifest, prodImports, files: emittedFiles, totalBytes, gzipBytes, serverBuild };
+}

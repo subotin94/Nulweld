@@ -1,0 +1,183 @@
+// @ts-check
+
+/**
+ * Validates a non-negative finite integer (for LIMIT, OFFSET, scale).
+ * @param {unknown} value
+ * @param {string} label
+ * @returns {number}
+ */
+function assertNonNegativeInt(value, label) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new RangeError(`${label} must be a non-negative integer`);
+  }
+  return value;
+}
+
+/**
+ * Validates a positive finite integer (for precision, length).
+ * @param {unknown} value
+ * @param {string} label
+ * @returns {number}
+ */
+function assertPositiveInt(value, label) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    throw new RangeError(`${label} must be a positive integer`);
+  }
+  return value;
+}
+
+/**
+ * SQLite SQL Dialect implementing the shared SqlDialect contract.
+ */
+export class SqliteDialect {
+  constructor() {
+    /** @type {'sqlite'} */
+    this.name = 'sqlite';
+    this.supportsReturning = true;
+    this.supportsTransactionalDdl = true;
+  }
+
+  /**
+   * Quotes a SQLite identifier safely using double quotes.
+   * Rejects empty strings and embedded NUL bytes.
+   * @param {string} name
+   * @returns {string}
+   */
+  quoteIdent(name) {
+    if (typeof name !== 'string' || name.length === 0) {
+      throw new TypeError('SQL identifier must be a non-empty string');
+    }
+    if (name.includes('\0')) {
+      throw new TypeError('SQL identifier must not contain NUL bytes');
+    }
+    return `"${name.replace(/"/g, '""')}"`;
+  }
+
+  /**
+   * Returns positional SQLite parameter placeholder (`?`).
+   * @param {number} _index1Based
+   * @returns {string}
+   */
+  placeholder(_index1Based) {
+    return '?';
+  }
+
+  /**
+   * Maps an ORM ColumnDef to a SQLite column type.
+   * @param {{ kind: string, length?: number, precision?: number, scale?: number }} colDef
+   * @returns {string}
+   */
+  mapColumnType(colDef) {
+    switch (colDef.kind) {
+      case 'uuid':
+        return 'TEXT';
+      case 'int':
+      case 'bigint':
+      case 'boolean':
+        return 'INTEGER';
+      case 'float':
+        return 'REAL';
+      case 'decimal': {
+        const p = colDef.precision !== undefined && colDef.precision !== null
+          ? assertPositiveInt(colDef.precision, 'decimal precision')
+          : 10;
+        const s = colDef.scale !== undefined && colDef.scale !== null
+          ? assertNonNegativeInt(colDef.scale, 'decimal scale')
+          : 2;
+        return `DECIMAL(${p}, ${s})`;
+      }
+      case 'varchar': {
+        if (colDef.length !== undefined && colDef.length !== null) {
+          return `VARCHAR(${assertPositiveInt(colDef.length, 'varchar length')})`;
+        }
+        return 'TEXT';
+      }
+      case 'text':
+      case 'json':
+      case 'date':
+      case 'datetime':
+      case 'timestamp':
+      case 'enum':
+        return 'TEXT';
+      case 'blob':
+        return 'BLOB';
+      default:
+        return 'TEXT';
+    }
+  }
+
+  /**
+   * Returns SQLite auto-increment primary key clause.
+   * Note: in SQLite, AUTOINCREMENT is only valid on `INTEGER PRIMARY KEY`.
+   * @param {{ kind?: string, autoIncrement?: boolean }} _colDef
+   * @returns {string}
+   */
+  autoIncrementClause(_colDef) {
+    return 'INTEGER PRIMARY KEY AUTOINCREMENT';
+  }
+
+  /**
+   * Generates SQLite `ON CONFLICT (...) DO UPDATE SET ...` / `DO NOTHING` upsert clause.
+   * @param {string[]} conflictCols
+   * @param {string[]} updateCols
+   * @returns {string}
+   */
+  upsertClause(conflictCols, updateCols) {
+    const conflictList = conflictCols.map((c) => this.quoteIdent(c)).join(', ');
+    if (!updateCols || updateCols.length === 0) {
+      return `ON CONFLICT (${conflictList}) DO NOTHING`;
+    }
+    const sets = updateCols
+      .map((c) => `${this.quoteIdent(c)} = excluded.${this.quoteIdent(c)}`)
+      .join(', ');
+    return `ON CONFLICT (${conflictList}) DO UPDATE SET ${sets}`;
+  }
+
+  /**
+   * Generates SQLite LIMIT / OFFSET clause.
+   * @param {number | null | undefined} limit
+   * @param {number | null | undefined} offset
+   * @returns {string}
+   */
+  limitOffset(limit, offset) {
+    const hasLimit = limit !== null && limit !== undefined;
+    const validLimit = hasLimit ? assertNonNegativeInt(limit, 'limit') : null;
+    const hasRawOffset = offset !== null && offset !== undefined;
+    const validOffset = hasRawOffset ? assertNonNegativeInt(offset, 'offset') : null;
+    const hasOffset = validOffset !== null && validOffset > 0;
+    if (validLimit !== null && hasOffset) {
+      return `LIMIT ${validLimit} OFFSET ${validOffset}`;
+    }
+    if (validLimit !== null) {
+      return `LIMIT ${validLimit}`;
+    }
+    if (hasOffset) {
+      return `LIMIT -1 OFFSET ${validOffset}`;
+    }
+    return '';
+  }
+
+  /**
+   * SQL expression for current UTC timestamp.
+   * @returns {string}
+   */
+  nowExpression() {
+    return `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
+  }
+
+  /**
+   * Introspection query listing user tables in the current SQLite database.
+   * @returns {string}
+   */
+  currentSchemaIntrospectionSql() {
+    return `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`;
+  }
+}
+
+/**
+ * Factory for SqliteDialect.
+ * @returns {SqliteDialect}
+ */
+export function createSqliteDialect() {
+  return new SqliteDialect();
+}

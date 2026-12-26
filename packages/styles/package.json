@@ -1,0 +1,50 @@
+{
+  "name": "@nulweld/styles",
+  "version": "0.1.0",
+  "description": "Zero-dependency pure native CSS design system compiled directly from @resolve-components/theme SCSS source.",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": [
+    "*.css"
+  ],
+  "style": "./nulweld-styles.css",
+  "exports": {
+    ".": "./nulweld-styles.css",
+    "./nulweld-styles.css": "./nulweld-styles.css",
+    "./tokens.css": "./tokens.css",
+    "./base.css": "./base.css",
+    "./components.css": "./components.css",
+    "./components/*": "./components/*",
+    "./bridge.css": "./bridge.css",
+    "./sync-manifest.json": "./sync-manifest.json",
+    "./sync-styles.mjs": "./sync-styles.mjs",
+    "./AGENTS.md": "./AGENTS.md",
+    "./README.md": "./README.md"
+  },
+  "files": [
+    "nulweld-styles.css",
+    "tokens.css",
+    "base.css",
+    "components.css",
+    "bridge.css",
+    "components",
+    "sync-manifest.json",
+    "sync-styles.mjs",
+    "AGENTS.md",
+    "README.md"
+  ],
+  "keywords": [
+    "resolve",
+    "nulweld",
+    "resolve-components",
+    "design-tokens",
+    "css",
+    "fluent",
+    "zero-dependency"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

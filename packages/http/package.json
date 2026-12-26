@@ -1,0 +1,42 @@
+{
+  "name": "@nulweld/http",
+  "version": "0.1.0",
+  "description": "Zero-dependency native-fetch HTTP & typed full-stack RPC client plugin for Nulweld with AbortController timeouts, path interpolation, and interceptors.",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./README.md": "./README.md",
+    "./AGENTS.md": "./AGENTS.md"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "README.md",
+    "AGENTS.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {},
+  "peerDependencies": {
+    "@nulweld/web": "^0.1.0"
+  },
+  "keywords": [
+    "nulweld",
+    "http",
+    "rpc",
+    "typed-client",
+    "fetch",
+    "client",
+    "zero-dependency",
+    "esm"
+  ]
+}

@@ -1,0 +1,744 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  CLASS_SCHEMA_SYMBOL,
+  ClassValidationError,
+  ClassObjectSchema,
+  ObjectSchema,
+  SchemaValidationError,
+  isStandardSchema,
+  validateStandardSchema,
+  IsDefined,
+  IsOptional,
+  IsNullable,
+  IsString,
+  IsNumber,
+  IsInt,
+  IsBoolean,
+  IsDate,
+  IsArray,
+  IsObject,
+  IsEnum,
+  IsNotEmpty,
+  MinLength,
+  MaxLength,
+  Length,
+  IsEmail,
+  IsUrl,
+  IsUUID,
+  Matches,
+  IsIn,
+  Min,
+  Max,
+  IsPositive,
+  IsNegative,
+  ArrayMinSize,
+  ArrayMaxSize,
+  ValidateNested,
+  Type,
+  Transform,
+  Trim,
+  ToLowerCase,
+  ToNumber,
+  ToBoolean,
+  ToDate,
+  Default,
+  Expose,
+  Exclude,
+  isDtoClass,
+  plainToInstance,
+  instanceToPlain,
+  validate,
+  validateSync,
+  validateOrReject,
+  classToSchema,
+} from '../../packages/schema/index.js';
+import {
+  OrderStatus,
+  AddressDto,
+  OrderLineDto,
+  BaseAuditedDto,
+  CreateOrderDto,
+  UpdateOrderDto,
+  PublicUserDto,
+  SecretHolderDto,
+  GroupedDto,
+  TransformOrderDto,
+  TreeNodeDto,
+  BareDecoratorsDto,
+} from './_dto-fixtures.ts';
+
+function validOrderPayload(overrides = {}) {
+  return {
+    email: '  Buyer@Example.COM ',
+    customerName: '  Acme Corp  ',
+    shippingAddress: {
+      street: '  123 Main St  ',
+      city: 'Berlin',
+      zip: '10115',
+    },
+    items: [
+      { sku: '  AB-1001 ', quantity: '3', unitPrice: '49.95' },
+    ],
+    ...overrides,
+  };
+}
+
+describe('@nulweld/schema — class-validator / class-transformer DTOs', () => {
+  it('detects decorated DTO classes via isDtoClass() and CLASS_SCHEMA_SYMBOL', () => {
+    class PlainClass {
+      x = 1;
+    }
+
+    assert.equal(isDtoClass(CreateOrderDto), true);
+    assert.equal(isDtoClass(UpdateOrderDto), true);
+    assert.equal(isDtoClass(PublicUserDto), true);
+    assert.equal(isDtoClass(BareDecoratorsDto), true);
+    assert.equal(isDtoClass(PlainClass), false);
+    assert.equal(isDtoClass(null), false);
+    assert.equal(isDtoClass({}), false);
+    assert.equal(typeof CLASS_SCHEMA_SYMBOL, 'symbol');
+    assert.equal(CLASS_SCHEMA_SYMBOL, Symbol.for('nulweld.schema.class'));
+  });
+
+  it('hydrates real TypeScript decorated DTOs, applies transforms/defaults, and validates cleanly', async () => {
+    const dto = plainToInstance(CreateOrderDto, validOrderPayload({
+      expedited: 'true',
+      requestedDeliveryAt: '2026-06-15T10:30:00.000Z',
+      notes: null,
+      callbackUrl: 'https://hooks.example.com/orders',
+      tags: ['vip', 'eu'],
+      metadata: { source: 'web' },
+    }));
+
+    assert.ok(dto instanceof CreateOrderDto);
+    assert.ok(dto instanceof BaseAuditedDto);
+    assert.equal(dto.email, 'buyer@example.com');
+    assert.equal(dto.customerName, 'Acme Corp');
+    assert.equal(dto.status, OrderStatus.DRAFT);
+    assert.equal(dto.currency, 'EUR');
+    assert.equal(dto.expedited, true);
+    assert.ok(dto.requestedDeliveryAt instanceof Date);
+    assert.equal(dto.notes, null);
+    assert.ok(dto.shippingAddress instanceof AddressDto);
+    assert.equal(dto.shippingAddress.street, '123 Main St');
+    assert.ok(dto.items[0] instanceof OrderLineDto);
+    assert.equal(dto.items[0].sku, 'AB-1001');
+    assert.equal(dto.items[0].quantity, 3);
+    assert.equal(dto.items[0].unitPrice, 49.95);
+
+    const syncErrors = validateSync(dto);
+    assert.deepEqual(syncErrors, []);
+
+    const asyncErrors = await validate(dto);
+    assert.deepEqual(asyncErrors, []);
+
+    await assert.doesNotReject(() => validateOrReject(dto));
+  });
+
+  it('supports bare decorators without parentheses (@IsString, @IsInt, @IsDefined, etc.)', () => {
+    const ok = plainToInstance(BareDecoratorsDto, {
+      title: 'Hello',
+      count: 42,
+      active: true,
+      scheduledAt: new Date('2026-01-01T00:00:00Z'),
+    });
+    assert.deepEqual(validateSync(ok), []);
+
+    const bad = plainToInstance(BareDecoratorsDto, {
+      title: '',
+      count: 3.14,
+      active: 'yes',
+      scheduledAt: 'not-a-date',
+    });
+    const errors = validateSync(bad);
+    assert.equal(errors.length, 4);
+    assert.ok(errors.find((e) => e.property === 'title')?.constraints.isNotEmpty);
+    assert.ok(errors.find((e) => e.property === 'count')?.constraints.isInt);
+    assert.ok(errors.find((e) => e.property === 'active')?.constraints.isBoolean);
+    assert.ok(errors.find((e) => e.property === 'scheduledAt')?.constraints.isDate);
+  });
+
+  it('executes stacked transforms top-to-bottom and deep-clones @Default non-primitives', () => {
+    const a = plainToInstance(TransformOrderDto, { code: '  HeLLo  ' });
+    const b = plainToInstance(TransformOrderDto, { code: '  WoRLd  ' });
+
+    assert.equal(a.code, 'prefix:hello');
+    assert.equal(b.code, 'prefix:world');
+
+    // Deep clone isolation across instances
+    assert.notEqual(a.config, b.config);
+    assert.notEqual(a.config.flags, b.config.flags);
+    a.config.flags.push('mutated');
+    assert.deepEqual(b.config.flags, ['default']);
+
+    // Default array isolation on CreateOrderDto
+    const o1 = plainToInstance(CreateOrderDto, validOrderPayload());
+    const o2 = plainToInstance(CreateOrderDto, validOrderPayload());
+    assert.notEqual(o1.tags, o2.tags);
+    o1.tags.push('only-o1');
+    assert.deepEqual(o2.tags, []);
+  });
+
+  it('validates nested @ValidateNested + @Type errors with accurate child trees & flattened issue paths', async () => {
+    const bad = plainToInstance(CreateOrderDto, validOrderPayload({
+      email: 'not-an-email',
+      customerName: 'A',
+      status: 'unknown',
+      currency: 'JPY',
+      shippingAddress: { street: 'X', city: '' },
+      items: [
+        { sku: 'AB-1001', quantity: 2, unitPrice: 10 },
+        { sku: 'bad_sku', quantity: -5, unitPrice: -1 },
+      ],
+      tags: ['ok', 123],
+    }));
+
+    const errors = validateSync(bad);
+    assert.ok(errors.every((e) => e instanceof ClassValidationError));
+
+    const addrErr = errors.find((e) => e.property === 'shippingAddress');
+    assert.ok(addrErr);
+    assert.equal(addrErr.children.length, 2);
+    assert.ok(addrErr.children.find((c) => c.property === 'street')?.constraints.minLength);
+    assert.ok(addrErr.children.find((c) => c.property === 'city')?.constraints.isNotEmpty);
+
+    const itemsErr = errors.find((e) => e.property === 'items');
+    assert.ok(itemsErr);
+    assert.equal(itemsErr.children.length, 1);
+    assert.equal(itemsErr.children[0].property, '1');
+    assert.ok(itemsErr.children[0].children.find((c) => c.property === 'sku')?.constraints.matches);
+    assert.equal(
+      itemsErr.children[0].children.find((c) => c.property === 'sku')?.constraints.matches,
+      'sku must match pattern AA-1234',
+    );
+    assert.ok(itemsErr.children[0].children.find((c) => c.property === 'quantity')?.constraints.isPositive);
+    assert.ok(itemsErr.children[0].children.find((c) => c.property === 'unitPrice')?.constraints.min);
+
+    const tagsErr = errors.find((e) => e.property === 'tags');
+    assert.ok(tagsErr?.constraints.isString);
+
+    // validateOrReject throws SchemaValidationError with dotted/indexed paths
+    await assert.rejects(
+      () => validateOrReject(bad),
+      (err) => {
+        assert.ok(err instanceof SchemaValidationError);
+        const skuIssue = err.issues.find(
+          (i) => i.path.join('.') === 'items.1.sku' && i.code === 'matches',
+        );
+        assert.ok(skuIssue, `expected items.1.sku issue, got ${JSON.stringify(err.issues)}`);
+        const streetIssue = err.issues.find(
+          (i) => i.path.join('.') === 'shippingAddress.street' && i.code === 'minLength',
+        );
+        assert.ok(streetIssue);
+        return true;
+      },
+    );
+  });
+
+  it('enforces @IsUrl safe protocol allowlist (http/https only by default)', () => {
+    for (const unsafeUrl of [
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'file:///etc/passwd',
+      'vbscript:msgbox(1)',
+      'ftp://files.example.com/a.zip',
+      'not a url',
+    ]) {
+      const dto = plainToInstance(CreateOrderDto, validOrderPayload({ callbackUrl: unsafeUrl }));
+      const errs = validateSync(dto);
+      assert.ok(
+        errs.some((e) => e.property === 'callbackUrl' && e.constraints.isUrl),
+        `expected @IsUrl to reject "${unsafeUrl}"`,
+      );
+    }
+
+    for (const safeUrl of ['https://example.com/hook', 'http://localhost:3000/cb?x=1']) {
+      const dto = plainToInstance(CreateOrderDto, validOrderPayload({ callbackUrl: safeUrl }));
+      assert.deepEqual(validateSync(dto), []);
+    }
+
+    // Custom protocols option
+    class CustomUrlDto {
+      url;
+    }
+    IsUrl({ protocols: ['https:', 'wss:'] })(CustomUrlDto.prototype, 'url');
+    assert.deepEqual(validateSync(plainToInstance(CustomUrlDto, { url: 'wss://live.example.com' })), []);
+    assert.equal(validateSync(plainToInstance(CustomUrlDto, { url: 'http://example.com' })).length, 1);
+  });
+
+  it('supports class inheritance without mutating parent metadata', () => {
+    const updateValid = plainToInstance(UpdateOrderDto, validOrderPayload({
+      id: '0194f2a8-7c1b-7000-8000-123456789abc',
+      creditAdjustment: '-12.5',
+    }));
+    assert.equal(updateValid.creditAdjustment, -12.5);
+    assert.deepEqual(validateSync(updateValid), []);
+
+    // UpdateOrderDto requires `id` and negative `creditAdjustment`
+    const updateBad = plainToInstance(UpdateOrderDto, validOrderPayload({
+      creditAdjustment: 5,
+    }));
+    const updateErrs = validateSync(updateBad);
+    assert.ok(updateErrs.some((e) => e.property === 'id' && e.constraints.isDefined));
+    assert.ok(updateErrs.some((e) => e.property === 'creditAdjustment' && e.constraints.isNegative));
+
+    // Parent CreateOrderDto MUST NOT require `id` or know about `creditAdjustment`
+    const parentDto = plainToInstance(CreateOrderDto, validOrderPayload());
+    assert.deepEqual(validateSync(parentDto), []);
+    const parentSchema = classToSchema(CreateOrderDto);
+    assert.equal('id' in parentSchema.shape, false);
+    assert.equal('creditAdjustment' in parentSchema.shape, false);
+    assert.equal('email' in parentSchema.shape, true);
+
+    const childSchema = classToSchema(UpdateOrderDto);
+    assert.equal('id' in childSchema.shape, true);
+    assert.equal('email' in childSchema.shape, true);
+  });
+
+  it('respects @Exclude, @Expose (with rename & groups), and toPlainOnly transforms in plainToInstance() & instanceToPlain()', () => {
+    // Class-level @Exclude() with explicit @Expose(): unexposed fields must NOT be mass-assigned in plainToInstance()
+    const pub = plainToInstance(PublicUserDto, {
+      id: '550e8400-e29b-41d4-a716-446655440000',
+      user_email: '  Alice@Example.com ',
+      role: 'superadmin',
+      passwordHash: 'bcrypt$secret',
+    });
+    assert.equal(pub.id, '550e8400-e29b-41d4-a716-446655440000');
+    assert.equal(pub.email, 'alice@example.com');
+    assert.equal(pub.passwordHash, undefined);
+    assert.equal(pub.role, undefined);
+
+    // With groups: ['admin'], @Expose({ groups: ['admin'] }) role is populated, while passwordHash remains excluded
+    const pubAdmin = plainToInstance(
+      PublicUserDto,
+      {
+        id: '550e8400-e29b-41d4-a716-446655440000',
+        user_email: '  Alice@Example.com ',
+        role: 'superadmin',
+        passwordHash: 'bcrypt$secret',
+      },
+      { groups: ['admin'] },
+    );
+    assert.equal(pubAdmin.role, 'superadmin');
+    assert.equal(pubAdmin.passwordHash, undefined);
+
+    // Server-side assignment of internal fields before serialization is still stripped by instanceToPlain()
+    pubAdmin.passwordHash = 'bcrypt$secret';
+    assert.deepEqual(validateSync(pubAdmin), []);
+
+    const plainDefault = instanceToPlain(pubAdmin);
+    assert.deepEqual(plainDefault, {
+      id: '550e8400-e29b-41d4-a716-446655440000',
+      user_email: 'alice@example.com',
+    });
+    assert.equal('passwordHash' in plainDefault, false);
+    assert.equal('role' in plainDefault, false);
+
+    const plainAdmin = instanceToPlain(pubAdmin, { groups: ['admin'] });
+    assert.deepEqual(plainAdmin, {
+      id: '550e8400-e29b-41d4-a716-446655440000',
+      user_email: 'alice@example.com',
+      role: 'superadmin',
+    });
+
+    // Property-level bare @Exclude blocks mass assignment in plainToInstance(), while @Exclude({ toPlainOnly: true }) allows it
+    const holder = plainToInstance(SecretHolderDto, {
+      username: 'alice',
+      password: 'top-secret',
+      apiSecret: 'sk_live_123',
+      createdAt: '2026-05-01T12:00:00.000Z',
+    });
+    assert.equal(holder.password, undefined);
+    assert.equal(holder.apiSecret, 'sk_live_123');
+    assert.ok(holder.createdAt instanceof Date);
+
+    // Even when password is set internally on the instance, instanceToPlain() strips both password and apiSecret
+    holder.password = 'top-secret';
+    const serialized = instanceToPlain(holder);
+    assert.deepEqual(serialized, {
+      username: 'alice',
+      createdAt: '2026-05-01T12:00:00.000Z',
+    });
+    assert.equal('password' in serialized, false);
+    assert.equal('apiSecret' in serialized, false);
+  });
+
+  it('supports validation groups, always, skipMissingProperties, and stopAtFirstError', () => {
+    const dto = plainToInstance(GroupedDto, { name: 'a', reason: 123, tenantId: 42 });
+
+    // Create group: enforces name minLength + isString, tenantId (always), skips reason (update only)
+    const createErrs = validateSync(dto, { groups: ['create'] });
+    assert.ok(createErrs.some((e) => e.property === 'name' && e.constraints.minLength));
+    assert.ok(createErrs.some((e) => e.property === 'tenantId' && e.constraints.isString));
+    assert.equal(createErrs.some((e) => e.property === 'reason'), false);
+
+    // Update group: enforces reason + tenantId, allows short name
+    const updateErrs = validateSync(dto, { groups: ['update'] });
+    assert.equal(updateErrs.some((e) => e.property === 'name'), false);
+    assert.ok(updateErrs.some((e) => e.property === 'reason' && e.constraints.isString));
+    assert.ok(updateErrs.some((e) => e.property === 'tenantId'));
+
+    // skipMissingProperties
+    const partial = plainToInstance(CreateOrderDto, { email: 'valid@example.com' });
+    assert.deepEqual(validateSync(partial, { skipMissingProperties: true }), []);
+
+    // stopAtFirstError
+    class MultiRuleDto {
+      code;
+    }
+    IsString()(MultiRuleDto.prototype, 'code');
+    MinLength(5)(MultiRuleDto.prototype, 'code');
+    Matches(/^[A-Z]+$/)(MultiRuleDto.prototype, 'code');
+
+    const badMulti = plainToInstance(MultiRuleDto, { code: 123 });
+    const allErrs = validateSync(badMulti);
+    assert.equal(Object.keys(allErrs[0].constraints).length, 3);
+    const firstOnly = validateSync(badMulti, { stopAtFirstError: true });
+    assert.equal(Object.keys(firstOnly[0].constraints).length, 1);
+  });
+
+  it('blocks prototype pollution and mass assignment under whitelist / forbidNonWhitelisted', () => {
+    const poisoned = JSON.parse(
+      JSON.stringify(validOrderPayload({
+        extraHackerKey: 'nope',
+        internalUntouchedField: 'overwritten',
+      })).replace('{', '{"__proto__":{"polluted":true},'),
+    );
+
+    // plainToInstance with whitelist strips extraneous & undecorated fields and never pollutes Object.prototype
+    const whitelisted = plainToInstance(CreateOrderDto, poisoned, { whitelist: true });
+    assert.equal(({}).polluted, undefined);
+    assert.equal('extraHackerKey' in whitelisted, false);
+    assert.equal(whitelisted.internalUntouchedField, 'server-only');
+
+    // forbidNonWhitelisted rejects undecorated fields & nested unknown keys with exact paths
+    assert.throws(
+      () => plainToInstance(CreateOrderDto, validOrderPayload({
+        internalUntouchedField: 'hijack',
+      }), { forbidNonWhitelisted: true }),
+      (err) => {
+        assert.ok(err instanceof SchemaValidationError);
+        assert.equal(err.issues[0].path.join('.'), 'internalUntouchedField');
+        assert.equal(err.issues[0].code, 'whitelistValidation');
+        return true;
+      },
+    );
+
+    assert.throws(
+      () => plainToInstance(CreateOrderDto, validOrderPayload({
+        items: [
+          { sku: 'AB-1001', quantity: 1, unitPrice: 10 },
+          { sku: 'AB-1002', quantity: 2, unitPrice: 20, injected: true },
+        ],
+      }), { forbidNonWhitelisted: true }),
+      (err) => {
+        assert.ok(err instanceof SchemaValidationError);
+        assert.equal(err.issues[0].path.join('.'), 'items.1.injected');
+        return true;
+      },
+    );
+
+    // classToSchema rejects nested __proto__ explicitly with forbidden_key
+    const schema = classToSchema(CreateOrderDto);
+    const pollutedNested = JSON.parse(
+      JSON.stringify(validOrderPayload()).replace('"Berlin"', '"Berlin","__proto__":{"p":1}'),
+    );
+    const res = schema.safeParse(pollutedNested);
+    assert.equal(res.ok, false);
+    assert.equal(res.issues[0].code, 'forbidden_key');
+    assert.deepEqual(res.issues[0].path, ['shippingAddress', '__proto__']);
+    assert.equal(({}).p, undefined);
+  });
+
+  it('compiles DTO classes via classToSchema() into real ObjectSchema with ~standard & toJsonSchema()', async () => {
+    const schema = classToSchema(CreateOrderDto);
+    assert.ok(schema instanceof ObjectSchema);
+    assert.ok(schema instanceof ClassObjectSchema);
+    assert.equal(isStandardSchema(schema), true);
+
+    // parse() returns genuine instanceof CreateOrderDto with nested instances
+    const parsed = schema.parse(validOrderPayload({ extraStripped: 'gone' }));
+    assert.ok(parsed instanceof CreateOrderDto);
+    assert.ok(parsed.shippingAddress instanceof AddressDto);
+    assert.ok(parsed.items[0] instanceof OrderLineDto);
+    assert.equal('extraStripped' in parsed, false);
+
+    // .strict() enforces forbidNonWhitelisted
+    const strictRes = schema.strict().safeParse(validOrderPayload({ unknownField: 1 }));
+    assert.equal(strictRes.ok, false);
+    assert.equal(strictRes.issues[0].code, 'whitelistValidation');
+    assert.deepEqual(strictRes.issues[0].path, ['unknownField']);
+
+    // .passthrough() keeps unknown keys (still blocking __proto__)
+    const passVal = schema.passthrough().parse(validOrderPayload({ customPassthrough: 42 }));
+    assert.equal(passVal.customPassthrough, 42);
+
+    // Standard Schema v1 validation (both raw ~standard.validate and validateStandardSchema helper)
+    const rawStdOk = schema['~standard'].validate(validOrderPayload());
+    assert.equal('issues' in rawStdOk, false);
+    assert.ok(rawStdOk.value instanceof CreateOrderDto);
+
+    const stdOk = await validateStandardSchema(schema, validOrderPayload());
+    assert.equal(stdOk.ok, true);
+    assert.ok(stdOk.data instanceof CreateOrderDto);
+
+    const stdFail = await validateStandardSchema(schema, { email: 'bad' });
+    assert.equal(stdFail.ok, false);
+    assert.ok(Array.isArray(stdFail.issues) && stdFail.issues.length > 0);
+
+    // OpenAPI / JSON Schema export
+    const jsonSchema = schema.toJsonSchema();
+    assert.equal(jsonSchema.type, 'object');
+    assert.equal(jsonSchema.properties.email.type, 'string');
+    assert.equal(jsonSchema.properties.email.format, 'email');
+    assert.equal(jsonSchema.properties.customerName.minLength, 3);
+    assert.equal(jsonSchema.properties.customerName.maxLength, 64);
+    assert.deepEqual(jsonSchema.properties.status.enum, ['draft', 'confirmed', 'shipped']);
+    assert.deepEqual(jsonSchema.properties.currency.enum, ['EUR', 'USD', 'GBP']);
+    assert.equal(jsonSchema.properties.shippingAddress.type, 'object');
+    assert.equal(jsonSchema.properties.items.type, 'array');
+    assert.equal(jsonSchema.properties.items.minItems, 1);
+    assert.equal(jsonSchema.properties.items.maxItems, 25);
+    assert.equal(jsonSchema.properties.items.items.type, 'object');
+    assert.equal(jsonSchema.properties.items.items.properties.quantity.type, 'integer');
+    assert.ok(jsonSchema.required.includes('email'));
+    assert.ok(jsonSchema.required.includes('customerName'));
+    assert.equal(jsonSchema.required.includes('callbackUrl'), false);
+
+    // describeSchema()
+    const desc = schema.describeSchema();
+    assert.equal(desc.kind, 'object');
+    assert.equal(desc.fields.email.kind, 'string');
+    assert.equal(desc.fields.items.kind, 'array');
+
+    // Circular self-referencing DTO does not infinite-loop
+    const treeSchema = classToSchema(TreeNodeDto);
+    const tree = treeSchema.parse({ label: 'leaf', parent: { label: 'root' } });
+    assert.ok(tree instanceof TreeNodeDto);
+    assert.ok(tree.parent instanceof TreeNodeDto);
+    assert.equal(tree.parent.label, 'root');
+  });
+
+  it('handles TypeScript-style numeric reverse-mapped enums and @IsNumber edge cases (NaN/Infinity)', () => {
+    const NumericEnum = { LOW: 0, MEDIUM: 1, HIGH: 2, 0: 'LOW', 1: 'MEDIUM', 2: 'HIGH' };
+
+    class PriorityDto {
+      level;
+      score;
+      decimal;
+    }
+    IsEnum(NumericEnum)(PriorityDto.prototype, 'level');
+    IsNumber()(PriorityDto.prototype, 'score');
+    IsNumber({ maxDecimalPlaces: 2 })(PriorityDto.prototype, 'decimal');
+
+    assert.deepEqual(validateSync(plainToInstance(PriorityDto, { level: 1, score: 10.5, decimal: 1.25 })), []);
+
+    // Reverse key string 'LOW' must NOT be accepted as a valid enum value
+    const badEnum = validateSync(plainToInstance(PriorityDto, { level: 'LOW', score: Number.NaN, decimal: 1.234 }));
+    assert.equal(badEnum.length, 3);
+    assert.ok(badEnum.find((e) => e.property === 'level')?.constraints.isEnum);
+    assert.ok(badEnum.find((e) => e.property === 'score')?.constraints.isNumber);
+    assert.ok(badEnum.find((e) => e.property === 'decimal')?.constraints.isNumber);
+
+    const infErr = validateSync(plainToInstance(PriorityDto, { level: 0, score: Number.POSITIVE_INFINITY, decimal: 2 }));
+    assert.equal(infErr.length, 1);
+    assert.ok(infErr[0].constraints.isNumber);
+  });
+
+  it('covers @IsUUID version checks, @ToNumber/@ToBoolean/@ToDate edge cases, and validateSync whitelist cleanup', () => {
+    class EdgeDto {
+      v4Id;
+      num;
+      flag;
+      when;
+    }
+    IsUUID('4')(EdgeDto.prototype, 'v4Id');
+    ToNumber()(EdgeDto.prototype, 'num');
+    IsNumber()(EdgeDto.prototype, 'num');
+    ToBoolean()(EdgeDto.prototype, 'flag');
+    IsBoolean()(EdgeDto.prototype, 'flag');
+    ToDate()(EdgeDto.prototype, 'when');
+    IsDate()(EdgeDto.prototype, 'when');
+
+    const ok = plainToInstance(EdgeDto, {
+      v4Id: '550e8400-e29b-41d4-a716-446655440000',
+      num: ' 42.5 ',
+      flag: 'no',
+      when: '2026-07-04T00:00:00Z',
+      extra: 'drop-me',
+    });
+    assert.equal(ok.num, 42.5);
+    assert.equal(ok.flag, false);
+    assert.ok(ok.when instanceof Date);
+    assert.equal(ok.extra, 'drop-me');
+
+    // validateSync({ whitelist: true }) removes non-whitelisted property in place
+    assert.deepEqual(validateSync(ok, { whitelist: true }), []);
+    assert.equal('extra' in ok, false);
+
+    // UUIDv7 rejected by @IsUUID('4')
+    const badV4 = plainToInstance(EdgeDto, {
+      v4Id: '0194f2a8-7c1b-7000-8000-123456789abc',
+      num: '   ',
+      flag: 'maybe',
+      when: 'not-a-date',
+    });
+    const errs = validateSync(badV4);
+    assert.equal(errs.length, 4);
+  });
+
+  it('prevents @Exclude() leakage on shared DAG references and cycles in instanceToPlain(), and validates all DAG paths', () => {
+    const sharedUser = new SecretHolderDto();
+    sharedUser.username = 'alice';
+    sharedUser.password = 'super-secret';
+    sharedUser.apiSecret = 'sk_live_secret';
+
+    const envelope = { createdBy: sharedUser, updatedBy: sharedUser };
+    const plain = instanceToPlain(envelope);
+    assert.equal(plain.createdBy.username, 'alice');
+    assert.equal(plain.updatedBy.username, 'alice');
+    assert.equal('password' in plain.createdBy, false);
+    assert.equal('password' in plain.updatedBy, false);
+    assert.equal('apiSecret' in plain.createdBy, false);
+    assert.equal('apiSecret' in plain.updatedBy, false);
+
+    // True cycles also do not infinite-loop or leak excluded fields
+    const cyclic = new SecretHolderDto();
+    cyclic.username = 'bob';
+    cyclic.password = 'hidden';
+    cyclic.self = cyclic;
+    const cyclicPlain = instanceToPlain(cyclic);
+    assert.equal(cyclicPlain.username, 'bob');
+    assert.equal('password' in cyclicPlain, false);
+    assert.equal(cyclicPlain.self, cyclicPlain);
+    assert.equal('password' in cyclicPlain.self, false);
+
+    // Shared invalid nested DTO in a DAG reports errors for BOTH references
+    class PairDto {
+      first;
+      second;
+    }
+    ValidateNested()(PairDto.prototype, 'first');
+    Type(() => AddressDto)(PairDto.prototype, 'first');
+    ValidateNested()(PairDto.prototype, 'second');
+    Type(() => AddressDto)(PairDto.prototype, 'second');
+
+    const badAddr = plainToInstance(AddressDto, { street: 'X', city: '' });
+    const pair = new PairDto();
+    pair.first = badAddr;
+    pair.second = badAddr;
+    const pairErrs = validateSync(pair);
+    assert.equal(pairErrs.length, 2);
+    assert.equal(pairErrs[0].property, 'first');
+    assert.equal(pairErrs[1].property, 'second');
+  });
+
+  it('forwards @IsUrl options & static @Default into classToSchema().partial() and toJsonSchema()', () => {
+    class WebhookDto {
+      endpoint;
+      retries;
+      tags;
+    }
+    IsUrl({ protocols: ['https:'] })(WebhookDto.prototype, 'endpoint');
+    Default(3)(WebhookDto.prototype, 'retries');
+    IsInt()(WebhookDto.prototype, 'retries');
+    Default(['orders'])(WebhookDto.prototype, 'tags');
+    IsArray()(WebhookDto.prototype, 'tags');
+    IsString({ each: true })(WebhookDto.prototype, 'tags');
+
+    const schema = classToSchema(WebhookDto);
+    const partialSchema = schema.partial();
+
+    assert.equal(partialSchema.safeParse({ endpoint: 'https://hooks.example.com' }).ok, true);
+    assert.equal(partialSchema.safeParse({ endpoint: 'http://hooks.example.com' }).ok, false);
+    assert.equal(partialSchema.safeParse({ endpoint: 'javascript:alert(1)' }).ok, false);
+
+    const js = schema.toJsonSchema();
+    assert.equal(js.properties.retries.default, 3);
+    assert.deepEqual(js.properties.tags.default, ['orders']);
+    assert.equal(schema.describeSchema().fields.retries.default, 3);
+  });
+
+  it('honors groups on @IsOptional/@IsNullable, runs bare @Transform in instanceToPlain, handles scientific notation maxDecimalPlaces, and preserves typed @IsNotEmpty', () => {
+    // 1. @IsOptional / @IsNullable with groups
+    class GroupOptDto {
+      nickname;
+      bio;
+    }
+    IsOptional({ groups: ['patch'] })(GroupOptDto.prototype, 'nickname');
+    IsString()(GroupOptDto.prototype, 'nickname');
+    IsNullable({ groups: ['patch'] })(GroupOptDto.prototype, 'bio');
+    IsString()(GroupOptDto.prototype, 'bio');
+
+    const missing = plainToInstance(GroupOptDto, { bio: null });
+    assert.equal(validateSync(missing, { groups: ['patch'] }).length, 0);
+    assert.equal(validateSync(missing, { groups: ['create'] }).length, 2);
+    assert.equal(validateSync(missing).length, 2);
+
+    // 2. Bare @Transform() runs in both plainToInstance() and instanceToPlain()
+    class BiTransformDto {
+      code;
+    }
+    Transform(({ value }) => (typeof value === 'string' ? value.toUpperCase() : value))(
+      BiTransformDto.prototype,
+      'code',
+    );
+    const bi = new BiTransformDto();
+    bi.code = 'abc';
+    assert.deepEqual(instanceToPlain(bi), { code: 'ABC' });
+
+    // 3. @IsNumber({ maxDecimalPlaces }) handles scientific notation (1e-7, 1.5e21)
+    class SciNumDto {
+      amount;
+    }
+    IsNumber({ maxDecimalPlaces: 2 })(SciNumDto.prototype, 'amount');
+    assert.equal(validateSync(plainToInstance(SciNumDto, { amount: 1e-7 })).length, 1);
+    assert.equal(validateSync(plainToInstance(SciNumDto, { amount: 1.25e-2 })).length, 1);
+    assert.equal(validateSync(plainToInstance(SciNumDto, { amount: 1.5e21 })).length, 0);
+    assert.equal(validateSync(plainToInstance(SciNumDto, { amount: 12.34 })).length, 0);
+
+    // 4. @IsNotEmpty() does not misclassify non-string typed properties in classToSchema()
+    class TypedNotEmptyDto {
+      qty;
+      enabled;
+    }
+    IsNotEmpty()(TypedNotEmptyDto.prototype, 'qty');
+    IsNumber()(TypedNotEmptyDto.prototype, 'qty');
+    IsNotEmpty()(TypedNotEmptyDto.prototype, 'enabled');
+    IsBoolean()(TypedNotEmptyDto.prototype, 'enabled');
+
+    const typedJs = classToSchema(TypedNotEmptyDto).toJsonSchema();
+    assert.equal(typedJs.properties.qty.type, 'number');
+    assert.equal(typedJs.properties.enabled.type, 'boolean');
+  });
+
+  it('fails closed past depth 64 in findNestedForbiddenKey and propagates strict/whitelist to pre-instantiated nested DTOs', () => {
+    const schema = classToSchema(CreateOrderDto);
+
+    // Build a payload nested 66 levels deep with __proto__ at the bottom
+    let deep = JSON.parse('{"__proto__":{"polluted":true}}');
+    for (let i = 0; i < 66; i++) {
+      deep = { nested: deep };
+    }
+    const deepRes = schema.safeParse(validOrderPayload({ metadata: deep }));
+    assert.equal(deepRes.ok, false);
+    assert.equal(deepRes.issues[0].code, 'max_depth');
+
+    // Pre-instantiated nested DTO with extraneous property must be caught by .strict() and stripped by .strip()
+    const preAddr = plainToInstance(AddressDto, { street: '123 Main St', city: 'Berlin' });
+    preAddr.injectedExtra = 'boom';
+
+    const strictRes = schema.strict().safeParse(validOrderPayload({ shippingAddress: preAddr }));
+    assert.equal(strictRes.ok, false);
+    assert.ok(
+      strictRes.issues.some((i) => i.code === 'whitelistValidation' && i.path.join('.') === 'shippingAddress.injectedExtra'),
+      `expected nested whitelistValidation issue, got ${JSON.stringify(strictRes.issues)}`,
+    );
+
+    const preAddr2 = plainToInstance(AddressDto, { street: '123 Main St', city: 'Berlin' });
+    preAddr2.injectedExtra = 'strip-me';
+    const stripped = schema.strip().parse(validOrderPayload({ shippingAddress: preAddr2 }));
+    assert.equal('injectedExtra' in stripped.shippingAddress, false);
+  });
+});

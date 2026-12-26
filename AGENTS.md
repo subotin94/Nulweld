@@ -1,0 +1,66 @@
+# Nulweld — Agent Navigation Map
+
+This repository (`nulweld`) is a **100% zero-dependency** open-source **full-stack** web application framework featuring native `.tsx` & `.scss` support, Signals, 30/30 Fluent UI components, isomorphic schema validation, a standalone Data Mapper ORM, a NestJS-inspired Node 24 backend framework, Nulweld UI DevTools & Admin panels, and a modular zero-dep CLI (`npm start` & `npm run start:fullstack` ready out of the box with zero `node_modules`).
+
+## Hard Rules (Non-Negotiable)
+
+1. **ZERO external dependencies**, **ZERO `node_modules`**, **ZERO npm/yarn/pnpm lockfiles** anywhere in this repository.
+   - Root `package.json` and `packages/*/package.json` manifests are strictly zero-dependency (`dependencies: {}`, `devDependencies: {}`, `engines.node >= 24.0.0`, 0 lifecycle install scripts `preinstall`/`install`/`postinstall`/`preprepare`/`prepare`/`postprepare`/`prepublish`, `peerDependencies` limited to `@nulweld/*`).
+   - `tsconfig.json` is an editor-only TypeScript IntelliSense config (`noEmit: true`).
+2. **Pure ES Modules + Native TSX/SCSS + First-Class Decorators**:
+   - Runtime library packages under `packages/*/` are zero-compile `.js` + `.d.ts` so they run directly in browsers and Node with zero build step.
+   - Browser apps (`demo/`, `demo-fullstack/web/`) use **`.tsx`**, **`.ts`**, and **`.scss`** (including `@Component`, `@Signal`, `@Computed`, `@Effect`, `@Injectable`, `@Inject`, and `class-validator` DTO decorators), compiled natively on the fly by `packages/cli/tsx-compiler.mjs` (lowering browser decorators against `@nulweld/web` runtime helpers — never `@nulweld/server`) and `packages/cli/scss-compiler.mjs`.
+   - Backend apps (`demo-fullstack/server/`) support both NestJS/TypeORM/class-validator decorated TypeScript classes (auto-loaded via `packages/server/register.mjs` in `dev --api`, `server`, `test`, and `db:*`, and ahead-of-time lowered in `build --api`) AND zero-compile erasable TypeScript.
+   - Node CLI & test files use `.mjs`.
+3. **Relative intra-repo imports inside `packages/`**: Official packages import sibling packages via relative paths (`../core/index.js`, `../schema/index.js`, `../orm/index.js`, `../server/index.js`) so they run directly without `node_modules` or custom loaders.
+4. **Browser vs Node Runtime Boundary (`npm run audit` enforced)**:
+   - Browser-only packages (`packages/core`, `router`, `i18n`, `http`, `schema`, `ui`, `styles` runtime, `demo/`, `demo-fullstack/web/`, and `packages/*/client/`) MUST NEVER import `node:*` built-ins.
+   - Node-side backend packages (`packages/orm/`, `packages/server/`, `packages/cli/`, server files in `packages/devtools/` & `packages/admin/`, `demo-fullstack/server/`, `server/`, `tests/`) may import `node:*` built-ins only.
+5. **Browser apps use Import Maps** declared in `nulweld.json`:
+   - `@nulweld/web` -> `/packages/core/index.js`
+   - `@nulweld/router` -> `/packages/router/index.js`
+   - `@nulweld/i18n` -> `/packages/i18n/index.js`
+   - `@nulweld/http` -> `/packages/http/index.js`
+   - `@nulweld/schema` -> `/packages/schema/index.js`
+   - `@nulweld/ui` -> `/packages/ui/index.js`
+   - `@nulweld/styles/` -> `/packages/styles/`
+6. **Security invariants**: Never use `innerHTML` for user text; reject `javascript:`, `vbscript:`, and `data:text/html` URLs; maintain strict path-traversal, SSRF/origin-pinning & symlink-escape rejection in `packages/cli/lib/`, `packages/server/static-ssr.js`, `packages/devtools/`, and `packages/admin/`; reject `__proto__`/`constructor`/`prototype` keys; parameterize all SQL; enforce mandatory `authGuard` + server-side `hiddenFields`/`readOnlyFields` in `@nulweld/admin`; disable `@nulweld/devtools` and `orm.synchronize` in production by default; never use `eval`/`new Function`.
+7. **Theme tokens only**: Demo/DevTools/Admin `.scss`/`.css` must reference CSS custom properties (`var(--...)`) defined in `packages/styles/tokens.css` so Light (`.rc-theme-default`) and Dark (`.rc-theme-dark`) themes stay consistent.
+
+## Directory Map
+
+| Path | Package / Purpose | Local Guide |
+| --- | --- | --- |
+| `package.json` | Script-only zero-dep workspace manifest (`start`, `start:fullstack`, `build`, `test`, `audit`) | — |
+| `nulweld.json` | Root project manifest & browser import map | — |
+| `tsconfig.json` | Editor-only TypeScript/TSX IntelliSense config (`jsx: "react-jsx"`, `jsxImportSource: "@nulweld/web"`, `experimentalDecorators: true`, all `@nulweld/*` path mappings) | — |
+| `packages/core/` | `@nulweld/web` — Signals, modular VDOM (`dom-utils`, `vnode`, `hooks`, `primitives`, `reconciler`, `hydrate`, `ssr`, `vdom` barrel), Hooks (`useSignal`, `useComputed`, `useCallback`, `useId`, `onMount`, `onCleanup`), Primitives (`ErrorBoundary`, `Portal`, `Show`, `For`), Class Components & Decorators, `html\`...\``, SSR/Hydration, `createApp`, automatic `jsx-runtime` | `packages/core/AGENTS.md` |
+| `packages/router/` | `@nulweld/router` — SPA Router (`createRouter`, `RouterView`, `Link`, `useRouter`, `useRoute`) | `packages/router/AGENTS.md` |
+| `packages/i18n/` | `@nulweld/i18n` — Reactive i18n (`createI18n`, `useI18n`, `Intl` formatters) | `packages/i18n/AGENTS.md` |
+| `packages/http/` | `@nulweld/http` — Native fetch client & typed full-stack RPC client (`createHttpClient`, `createTypedClient`, `useHttp`, `HttpError`) | `packages/http/AGENTS.md` |
+| `packages/schema/` | `@nulweld/schema` — Isomorphic fluent validation + `class-validator` / `class-transformer` DTO decorators (`@IsString`, `@MinLength`, `@Min`, `@IsEnum`, `@ValidateNested`, `plainToInstance`, `validate`, `classToSchema`), Standard Schema v1 (`~standard`), JSON Schema | `packages/schema/AGENTS.md` |
+| `packages/orm/` | `@nulweld/orm` — Standalone TypeORM-like Data Mapper ORM with `@Entity`/`@Column`/`@ManyToOne`/`@OneToMany`/`@Index` decorators, `DataSource`, `Repository`, `QueryBuilder`, `sql` tag, ALS transactions, migrations, seeders, SQLite/PG/MySQL drivers | `packages/orm/AGENTS.md` |
+| `packages/server/` | `@nulweld/server` — NestJS-inspired Node 24 DI/module kernel, Radix+`URLPattern` router, Guards/Interceptors/Pipes/Filters, Auth, Security, SSE, RFC 6455 WebSockets, Scheduler, Health, Logger, optional decorator compiler (`register.mjs`) | `packages/server/AGENTS.md` |
+| `packages/devtools/` | `@nulweld/devtools` — Opt-in Nulweld UI Fluent Light/Dark API Explorer, ORM Entity Graph & DI Module Inspector (`/__devtools`) | `packages/devtools/AGENTS.md` |
+| `packages/admin/` | `@nulweld/admin` — Opt-in RBAC-protected, extendable Nulweld UI Admin Database Panel (`/admin`) | `packages/admin/AGENTS.md` |
+| `packages/styles/` | `@nulweld/styles` — Compiled `@resolve-components/theme` SCSS (775 Fluent tokens, 30 component stylesheets, `nulweld-styles.css`) | `packages/styles/AGENTS.md` |
+| `packages/ui/` | `@nulweld/ui` — 30/30 modular 1:1 Resolve Components (`components/*.js`, including `RcAutocomplete`, `RcDatepicker`, `RcFileUpload`, `RcInfiniteScroll`, `RcTree`, `RcVirtualScroll`) styled purely by `@nulweld/styles` | `packages/ui/AGENTS.md` |
+| `packages/cli/` | `@nulweld/cli` — Modular CLI (`nulweld.mjs` facade + `lib/{constants,utils,lexer,html,dev-server,builder,vendor,db,audit,init}.mjs`) supporting `init`, `dev`, `server`, `build`, `db:*`, `add`, `test`, `audit` + TSX, SCSS & npm-ESM compilers | `packages/cli/AGENTS.md` |
+| `demo/` | Official Nulweld Framework Website, Interactive Documentation Portal, 30-Component Gallery & Playground Labs (`/` Home, `/docs`, `/components`, `/playground`, `Ctrl+K` Quick Search) | — |
+| `demo-fullstack/` | Flagship end-to-end full-stack ERP Orders app (`server/` + `web/` with ORM, Auth, WS, DevTools, Admin) | — |
+| `tests/` | Zero-dep `node --test` suites (`core/`, `plugins/`, `ui/`, `cli/`, `schema/`, `orm/`, `server/`, `devtools/`, `admin/`) | — |
+
+## Verification Commands
+
+```bash
+npm start                                                      # Zero-install official Nulweld website & docs portal (demo on port 3000)
+npm run start:fullstack                                        # Full-stack ERP Orders dev server + backend watcher + HTTP/WS proxy
+node packages/cli/nulweld.mjs init <dir> [--template frontend|fullstack] [--name <pkg>] [--force]
+node packages/cli/nulweld.mjs server <entry> [--watch] [--decorators]
+node packages/cli/nulweld.mjs build [dir] [--out dist] [--api <entry>]
+node packages/cli/nulweld.mjs db:generate <name> [--config <file>] [--from-db]
+node packages/cli/nulweld.mjs db:migrate|db:revert|db:status|db:seed [--config <file>]
+npm test                                                       # Run all tests (node --test)
+npm run audit                                                  # Verify 0 external deps, 0 node_modules, 0 lockfiles & browser/Node boundaries
+npm run sync:styles                                            # Recompile 30 stylesheets & 775 tokens from @resolve-components/theme
+```

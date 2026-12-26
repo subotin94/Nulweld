@@ -1,0 +1,49 @@
+{
+  "name": "@nulweld/orm",
+  "version": "0.1.0",
+  "description": "Zero-dependency, TypeORM-inspired Data Mapper ORM for Node 24 — fluent entities, batched relations, QueryBuilder, parameterized sql tag, AsyncLocalStorage transactions, migrations, and built-in SQLite/PostgreSQL/MySQL drivers.",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./AGENTS.md": "./AGENTS.md"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "data-source.js",
+    "decorators.js",
+    "diagnostics.js",
+    "entity.js",
+    "errors.js",
+    "metadata.js",
+    "migrations.js",
+    "operators.js",
+    "query-builder.js",
+    "repository.js",
+    "schema-builder.js",
+    "schema-interop.js",
+    "scopes.js",
+    "sql-tag.js",
+    "transaction.js",
+    "utils.js",
+    "where-compiler.js",
+    "dialects/",
+    "drivers/",
+    "AGENTS.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {},
+  "peerDependencies": {
+    "@nulweld/schema": "^0.1.0"
+  }
+}

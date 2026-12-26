@@ -1,0 +1,1828 @@
+// @ts-check
+import {
+  resolveEntityMetadata,
+  serializeColumnValue,
+  hydrateColumnValue,
+  hydrateEntityRow,
+  generateColumnDefault,
+} from './entity.js';
+import { isSqlFragment, compileSql } from './sql-tag.js';
+import { compileWhere } from './where-compiler.js';
+import { collectScopeWhereConditions, applyScopeMutationHook } from './scopes.js';
+import { QueryBuilder } from './query-builder.js';
+import { inList, eq, and, isNull, isLogicalOperator } from './operators.js';
+import { EntityNotFoundError, OptimisticLockError, QueryError } from './errors.js';
+import { assertSafeKey, toSafePlainObject, quoteTableName } from './utils.js';
+
+const IN_CHUNK_SIZE = 400;
+
+/**
+ * Strips columns marked `select: false` from a returned entity object so hidden columns
+ * (e.g. `passwordHash`) never leak from `insert()`, `save()`, or `upsert()` on any dialect.
+ * @param {any} entityMeta
+ * @param {any} entity
+ */
+function stripHiddenColumns(entityMeta, entity) {
+  if (!entity || typeof entity !== 'object') return entity;
+  for (const colDef of entityMeta.getColumns()) {
+    if (colDef.select === false) {
+      delete entity[colDef.propertyName];
+    }
+  }
+  return entity;
+}
+
+/**
+ * Builds the `RETURNING ...` projection omitting `select: false` columns.
+ * @param {any} entityMeta
+ * @param {any} dialect
+ * @returns {string}
+ */
+function buildReturningColsSql(entityMeta, dialect) {
+  const cols = entityMeta.getColumns().filter((c) => c.select !== false);
+  const effective = cols.length > 0 ? cols : entityMeta.getPrimaryColumns();
+  return effective.map((c) => dialect.quoteIdent(c.columnName)).join(', ');
+}
+
+/**
+ * Splits an array into chunks of at most `size`.
+ * @template T
+ * @param {T[]} arr
+ * @param {number} size
+ * @returns {T[][]}
+ */
+function chunkArray(arr, size) {
+  if (arr.length <= size) return [arr];
+  /** @type {T[][]} */
+  const out = [];
+  for (let i = 0; i < arr.length; i += size) {
+    out.push(arr.slice(i, i + size));
+  }
+  return out;
+}
+
+/**
+ * Normalizes `relations` option (`{ a: true, b: { c: true } }` or `['a', 'b.c']`) into a nested map.
+ * @param {any} relations
+ * @returns {Record<string, any>}
+ */
+function normalizeRelationsTree(relations) {
+  if (!relations) return {};
+  if (Array.isArray(relations)) {
+    /** @type {Record<string, any>} */
+    const tree = {};
+    for (const path of relations) {
+      const parts = String(path).split('.');
+      let cur = tree;
+      for (let i = 0; i < parts.length; i += 1) {
+        const seg = assertSafeKey(parts[i]);
+        if (i === parts.length - 1) {
+          if (!cur[seg]) cur[seg] = true;
+        } else {
+          if (!cur[seg] || cur[seg] === true) cur[seg] = {};
+          cur = cur[seg];
+        }
+      }
+    }
+    return tree;
+  }
+  if (typeof relations === 'object') {
+    return relations;
+  }
+  return {};
+}
+
+/**
+ * Determines which columns should be included in a SELECT projection.
+ * @param {any} entityMeta
+ * @param {{ select?: string[] | Record<string, boolean>, addSelect?: string[] }} [options]
+ */
+function resolveSelectColumns(entityMeta, options = {}) {
+  const allCols = entityMeta.getColumns();
+  /** @type {any[]} */
+  let selected;
+
+  if (Array.isArray(options.select) && options.select.length > 0) {
+    selected = [];
+    for (const name of options.select) {
+      const col = entityMeta.getColumn(name);
+      if (!col) {
+        throw new QueryError(`Unknown select column "${name}" on entity "${entityMeta.name}".`);
+      }
+      selected.push(col);
+    }
+  } else if (options.select && typeof options.select === 'object' && !Array.isArray(options.select)) {
+    selected = [];
+    for (const [name, enabled] of Object.entries(options.select)) {
+      if (!enabled) continue;
+      const col = entityMeta.getColumn(name);
+      if (!col) {
+        throw new QueryError(`Unknown select column "${name}" on entity "${entityMeta.name}".`);
+      }
+      selected.push(col);
+    }
+  } else {
+    selected = allCols.filter((c) => c.select !== false);
+  }
+
+  if (Array.isArray(options.addSelect) && options.addSelect.length > 0) {
+    const existing = new Set(selected.map((c) => c.propertyName));
+    for (const name of options.addSelect) {
+      const col = entityMeta.getColumn(name);
+      if (!col) {
+        throw new QueryError(`Unknown addSelect column "${name}" on entity "${entityMeta.name}".`);
+      }
+      if (!existing.has(col.propertyName)) {
+        selected.push(col);
+        existing.add(col.propertyName);
+      }
+    }
+  }
+
+  return selected;
+}
+
+/**
+ * Builds combined WHERE SQL from user criteria + automatic scopes.
+ * @param {any} dataSource
+ * @param {any} entityMeta
+ * @param {any} userWhere
+ * @param {{ withDeleted?: boolean, unscoped?: boolean | string[], requireUserWhere?: boolean }} [options]
+ * @param {number} [startIndex=1]
+ */
+function buildScopedWhere(dataSource, entityMeta, userWhere, options = {}, startIndex = 1) {
+  const d = dataSource.dialect;
+  /** @type {string[]} */
+  const parts = [];
+  /** @type {unknown[]} */
+  const params = [];
+  let idx = startIndex;
+
+  const scopeConds = collectScopeWhereConditions(dataSource.scopes, entityMeta, options);
+  for (const sc of scopeConds) {
+    const compiled = compileWhere(sc, entityMeta, d, { startIndex: idx });
+    if (compiled.sql) {
+      parts.push(`(${compiled.sql})`);
+      for (const p of compiled.params) params.push(p);
+      idx = compiled.nextIndex;
+    }
+  }
+
+  let hasUserWhere = false;
+  if (userWhere !== undefined && userWhere !== null) {
+    const compiled = compileWhere(userWhere, entityMeta, d, { startIndex: idx });
+    if (compiled.sql) {
+      hasUserWhere = true;
+      parts.push(`(${compiled.sql})`);
+      for (const p of compiled.params) params.push(p);
+      idx = compiled.nextIndex;
+    }
+  }
+
+  if (options.requireUserWhere && !hasUserWhere) {
+    throw new QueryError(
+      `Refusing to execute unfiltered mutation on "${entityMeta.name}": criteria compiled to an empty WHERE predicate.`
+    );
+  }
+
+  return {
+    sql: parts.length > 0 ? `WHERE ${parts.join(' AND ')}` : '',
+    params,
+    nextIndex: idx,
+    hasUserWhere,
+  };
+}
+
+/**
+ * Builds a WHERE object matching all primary key columns of an entity (supports composite PKs).
+ * Returns `null` if any PK column value is missing (`undefined` or `null`).
+ * @param {any} entityMeta
+ * @param {Record<string, any>} obj
+ * @returns {Record<string, any> | null}
+ */
+function buildPkWhere(entityMeta, obj) {
+  const pkCols = entityMeta.getPrimaryColumns();
+  if (pkCols.length === 0) return null;
+  /** @type {Record<string, any>} */
+  const where = {};
+  for (const pk of pkCols) {
+    const val = obj[pk.propertyName];
+    if (val === undefined || val === null) {
+      return null;
+    }
+    where[pk.propertyName] = eq(val);
+  }
+  return where;
+}
+
+/**
+ * Builds a plain `{ pkProp: val, ... }` summary object for error reporting.
+ * @param {any} entityMeta
+ * @param {Record<string, any>} obj
+ * @returns {Record<string, unknown>}
+ */
+function buildPkPlain(entityMeta, obj) {
+  /** @type {Record<string, unknown>} */
+  const out = {};
+  for (const pk of entityMeta.getPrimaryColumns()) {
+    out[pk.propertyName] = obj[pk.propertyName];
+  }
+  return out;
+}
+
+/**
+ * Normalizes criteria (primitive PK, array of PKs, or WhereCondition object) into a WhereCondition.
+ * @param {any} entityMeta
+ * @param {any} criteria
+ */
+function normalizeCriteria(entityMeta, criteria) {
+  if (criteria === null || criteria === undefined) {
+    throw new QueryError(`Criteria is required for "${entityMeta.name}" operation.`);
+  }
+  const pkCols = entityMeta.getPrimaryColumns();
+  if (
+    typeof criteria === 'string' ||
+    typeof criteria === 'number' ||
+    typeof criteria === 'bigint'
+  ) {
+    if (pkCols.length !== 1) {
+      throw new QueryError(
+        `Scalar primary key criteria cannot be used on "${entityMeta.name}" with ${pkCols.length} primary key columns; pass a structured criteria object.`
+      );
+    }
+    return { [pkCols[0].propertyName]: eq(criteria) };
+  }
+  if (Array.isArray(criteria)) {
+    const isPrimitiveIdArray =
+      criteria.length > 0 &&
+      criteria.every((c) => typeof c === 'string' || typeof c === 'number' || typeof c === 'bigint');
+    if (isPrimitiveIdArray) {
+      if (pkCols.length !== 1) {
+        throw new QueryError(
+          `Scalar primary key array criteria cannot be used on "${entityMeta.name}" with ${pkCols.length} primary key columns.`
+        );
+      }
+      return { [pkCols[0].propertyName]: inList(criteria) };
+    }
+    return criteria;
+  }
+  return criteria;
+}
+
+/**
+ * EntityManager — central Data Mapper coordinator bound to a DataSource (and optionally a specific transaction connection).
+ */
+export class EntityManager {
+  /**
+   * @param {any} dataSource
+   * @param {any | null} [boundConnection=null]
+   */
+  constructor(dataSource, boundConnection = null) {
+    this.dataSource = dataSource;
+    this._boundConnection = boundConnection;
+    /** @type {Map<any, Repository<any>>} */
+    this._repos = new Map();
+    this._disposed = false;
+  }
+
+  get dialect() {
+    return this.dataSource.dialect;
+  }
+
+  /**
+   * Returns a Repository<T> bound to this EntityManager.
+   * @template [T=Record<string, any>]
+   * @param {any} entity
+   * @returns {Repository<T>}
+   */
+  getRepository(entity) {
+    const meta = this.dataSource.getEntityMetadata(entity);
+    let repo = this._repos.get(meta);
+    if (!repo) {
+      repo = new Repository(this, meta);
+      this._repos.set(meta, repo);
+    }
+    return repo;
+  }
+
+  /**
+   * Executes a SQL string or `sql` tagged template using the bound/ambient transaction connection or pool.
+   * @param {string | import('./sql-tag.js').SqlFragment} sqlOrFragment
+   * @param {unknown[]} [params]
+   * @param {Record<string, unknown>} [opts]
+   */
+  async query(sqlOrFragment, params = [], opts = {}) {
+    if (isSqlFragment(sqlOrFragment)) {
+      const compiled = compileSql(sqlOrFragment, this.dialect, 1);
+      return this._execQuery(compiled.text, compiled.params, opts);
+    }
+    return this._execQuery(String(sqlOrFragment), params, opts);
+  }
+
+  /**
+   * Executes a statement using the bound/ambient transaction connection or pool.
+   * @param {string | import('./sql-tag.js').SqlFragment} sqlOrFragment
+   * @param {unknown[]} [params]
+   * @param {Record<string, unknown>} [opts]
+   */
+  async execute(sqlOrFragment, params = [], opts = {}) {
+    if (isSqlFragment(sqlOrFragment)) {
+      const compiled = compileSql(sqlOrFragment, this.dialect, 1);
+      return this._execStatement(compiled.text, compiled.params, opts);
+    }
+    return this._execStatement(String(sqlOrFragment), params, opts);
+  }
+
+  /**
+   * Internal instrumented query runner routed through DataSource.
+   * @param {string} sql
+   * @param {unknown[]} params
+   * @param {Record<string, unknown>} [opts]
+   */
+  _execQuery(sql, params, opts = {}) {
+    return this.dataSource._runQuery(sql, params, {
+      ...opts,
+      connection: this._boundConnection ?? undefined,
+    });
+  }
+
+  /**
+   * Internal instrumented statement runner routed through DataSource.
+   * @param {string} sql
+   * @param {unknown[]} params
+   * @param {Record<string, unknown>} [opts]
+   */
+  _execStatement(sql, params, opts = {}) {
+    return this.dataSource._runExecute(sql, params, {
+      ...opts,
+      connection: this._boundConnection ?? undefined,
+    });
+  }
+
+  /**
+   * Runs a callback inside an ambient transaction (or nested SAVEPOINT if already inside one).
+   * @template R
+   * @param {(manager: EntityManager) => Promise<R>} fn
+   * @param {Record<string, unknown>} [opts]
+   * @returns {Promise<R>}
+   */
+  transaction(fn, opts) {
+    return this.dataSource.transaction(fn, opts);
+  }
+
+  // Convenience delegated entity methods on EntityManager
+  create(entity, partial) {
+    return this.getRepository(entity).create(partial);
+  }
+  find(entity, options) {
+    return this.getRepository(entity).find(options);
+  }
+  findOne(entity, options) {
+    return this.getRepository(entity).findOne(options);
+  }
+  findOneBy(entity, where, options) {
+    return this.getRepository(entity).findOneBy(where, options);
+  }
+  findOneOrFail(entity, options) {
+    return this.getRepository(entity).findOneOrFail(options);
+  }
+  findAndCount(entity, options) {
+    return this.getRepository(entity).findAndCount(options);
+  }
+  count(entity, options) {
+    return this.getRepository(entity).count(options);
+  }
+  exists(entity, options) {
+    return this.getRepository(entity).exists(options);
+  }
+  save(entity, data, options) {
+    return this.getRepository(entity).save(data, options);
+  }
+  insert(entity, data, options) {
+    return this.getRepository(entity).insert(data, options);
+  }
+  update(entity, criteria, partial, options) {
+    return this.getRepository(entity).update(criteria, partial, options);
+  }
+  upsert(entity, data, conflictPathsOrOpts, options) {
+    return this.getRepository(entity).upsert(data, conflictPathsOrOpts, options);
+  }
+  delete(entity, criteria, options) {
+    return this.getRepository(entity).delete(criteria, options);
+  }
+  softDelete(entity, criteria, options) {
+    return this.getRepository(entity).softDelete(criteria, options);
+  }
+  restore(entity, criteria, options) {
+    return this.getRepository(entity).restore(criteria, options);
+  }
+  createQueryBuilder(entity, alias) {
+    return this.getRepository(entity).createQueryBuilder(alias);
+  }
+
+  async [Symbol.asyncDispose]() {
+    this._disposed = true;
+    this._repos.clear();
+  }
+
+  [Symbol.dispose]() {
+    this._disposed = true;
+    this._repos.clear();
+  }
+}
+
+/**
+ * Strongly-typed Data Mapper Repository<T>.
+ * @template [T=Record<string, any>]
+ */
+export class Repository {
+  /**
+   * @param {EntityManager} manager
+   * @param {any} entityMeta
+   */
+  constructor(manager, entityMeta) {
+    this.manager = manager;
+    this.dataSource = manager.dataSource;
+    this.metadata = entityMeta;
+    this.metadata.ensureRelationsFinalized();
+  }
+
+  get dialect() {
+    return this.dataSource.dialect;
+  }
+
+  /**
+   * Creates an in-memory entity object (or class instance) populated with column defaults (does not persist).
+   * @param {Partial<T>} [partial]
+   * @returns {T}
+   */
+  create(partial = /** @type {any} */ ({})) {
+    const safe = toSafePlainObject(partial);
+    const instance = this.metadata.target ? new /** @type {any} */ (this.metadata.target)() : {};
+    const now = new Date();
+    for (const colDef of this.metadata.getColumns()) {
+      if (Object.prototype.hasOwnProperty.call(safe, colDef.propertyName) && safe[colDef.propertyName] !== undefined) {
+        instance[colDef.propertyName] = safe[colDef.propertyName];
+      } else if (colDef.hasDefault && !colDef.isCreatedAt && !colDef.isUpdatedAt) {
+        instance[colDef.propertyName] =
+          typeof colDef.defaultValue === 'function' ? colDef.defaultValue() : colDef.defaultValue;
+      } else if (colDef.isVersion) {
+        instance[colDef.propertyName] = 1;
+      } else if (colDef.isCreatedAt || colDef.isUpdatedAt) {
+        instance[colDef.propertyName] = now;
+      }
+    }
+    // Copy relation properties if supplied
+    for (const relName of Object.keys(this.metadata.relations)) {
+      if (Object.prototype.hasOwnProperty.call(safe, relName)) {
+        instance[relName] = safe[relName];
+      }
+    }
+    return instance;
+  }
+
+  /**
+   * Creates a fluent QueryBuilder<T> targeting this entity.
+   * @param {string} [alias]
+   * @returns {QueryBuilder}
+   */
+  createQueryBuilder(alias) {
+    return new QueryBuilder(this.manager, this.metadata, alias);
+  }
+
+  /**
+   * Finds multiple entities matching the provided FindOptions.
+   * @param {Record<string, any>} [options]
+   * @returns {Promise<T[]>}
+   */
+  async find(options = {}) {
+    const d = this.dialect;
+    const selectCols = resolveSelectColumns(this.metadata, options);
+    // If relations are requested, make sure PK and required FK columns are selected internally
+    const relTree = normalizeRelationsTree(options.relations);
+    const relNames = Object.keys(relTree);
+    /** @type {Set<string>} */
+    const internalOnlyProps = new Set();
+
+    if (relNames.length > 0) {
+      const selectedSet = new Set(selectCols.map((c) => c.propertyName));
+      for (const pkCol of this.metadata.getPrimaryColumns()) {
+        if (!selectedSet.has(pkCol.propertyName)) {
+          selectCols.push(pkCol);
+          selectedSet.add(pkCol.propertyName);
+          internalOnlyProps.add(pkCol.propertyName);
+        }
+      }
+      for (const relName of relNames) {
+        const rel = this.metadata.resolveRelation(relName);
+        if (rel && rel.fkCol && !selectedSet.has(rel.fkCol.propertyName)) {
+          selectCols.push(rel.fkCol);
+          selectedSet.add(rel.fkCol.propertyName);
+          internalOnlyProps.add(rel.fkCol.propertyName);
+        }
+      }
+    }
+
+    const selectSql = selectCols.map((c) => d.quoteIdent(c.columnName)).join(', ');
+    const whereBuilt = buildScopedWhere(this.dataSource, this.metadata, options.where, options, 1);
+
+    let orderSql = '';
+    if (options.order && typeof options.order === 'object') {
+      const orderParts = [];
+      for (const [key, dirRaw] of Object.entries(options.order)) {
+        assertSafeKey(key);
+        const colDef = this.metadata.getColumn(key);
+        if (!colDef) {
+          throw new QueryError(`Unknown order column "${key}" on entity "${this.metadata.name}".`);
+        }
+        const dir = String(dirRaw).toUpperCase() === 'DESC' ? 'DESC' : 'ASC';
+        orderParts.push(`${d.quoteIdent(colDef.columnName)} ${dir}`);
+      }
+      if (orderParts.length > 0) {
+        orderSql = `ORDER BY ${orderParts.join(', ')}`;
+      }
+    }
+
+    const limitSql = d.limitOffset(options.take ?? options.limit, options.skip ?? options.offset);
+    const tableSql = quoteTableName(d, this.metadata.table, this.metadata.schema);
+
+    const sql = [`SELECT ${selectSql}`, `FROM ${tableSql}`, whereBuilt.sql, orderSql, limitSql]
+      .filter(Boolean)
+      .join(' ');
+
+    const res = await this.manager._execQuery(sql, whereBuilt.params, {
+      entity: this.metadata.name,
+      operation: 'find',
+    });
+
+    const entities = res.rows.map((row) => hydrateEntityRow(this.metadata, row));
+
+    if (relNames.length > 0 && entities.length > 0) {
+      await this._loadRelationsBatch(entities, relTree, options);
+    }
+
+    // Remove any columns that were only fetched internally for relation linking
+    if (internalOnlyProps.size > 0) {
+      for (const ent of entities) {
+        for (const prop of internalOnlyProps) {
+          delete ent[prop];
+        }
+      }
+    }
+
+    for (const ent of entities) {
+      await this.dataSource._emitSubscriber('afterLoad', this.metadata, ent, this.manager);
+    }
+
+    return entities;
+  }
+
+  /**
+   * Explicitly loads relations using batched `WHERE fk IN (...)` queries (zero implicit lazy N+1 promises).
+   * @param {any[]} entities
+   * @param {Record<string, any>} relTree
+   * @param {Record<string, any>} parentOptions
+   */
+  async _loadRelationsBatch(entities, relTree, parentOptions) {
+    if (!entities || entities.length === 0) return;
+
+    const scopeOpts = {
+      withDeleted: parentOptions.withDeleted,
+      unscoped: parentOptions.unscoped,
+    };
+
+    for (const [relName, subSpec] of Object.entries(relTree)) {
+      if (!subSpec) continue;
+      assertSafeKey(relName);
+      const resolved = this.metadata.resolveRelation(relName);
+      if (!resolved) {
+        throw new QueryError(`Unknown relation "${relName}" on entity "${this.metadata.name}".`);
+      }
+
+      const targetMeta = resolved.targetMeta;
+      const targetRepo = this.manager.getRepository(targetMeta);
+      const nestedTree = typeof subSpec === 'object' ? subSpec : null;
+
+      if (resolved.kind === 'manyToOne' || (resolved.kind === 'oneToOne' && resolved.isOwning)) {
+        const fkProp = resolved.fkCol.propertyName;
+        const targetPkProp = resolved.targetPk.propertyName;
+        const fkValues = Array.from(
+          new Set(
+            entities
+              .map((e) => e[fkProp])
+              .filter((v) => v !== null && v !== undefined)
+          )
+        );
+
+        /** @type {Map<unknown, any>} */
+        const byPk = new Map();
+        /** @type {any[]} */
+        const allLoaded = [];
+
+        if (fkValues.length > 0) {
+          for (const chunk of chunkArray(fkValues, IN_CHUNK_SIZE)) {
+            const rows = await targetRepo.find({
+              ...scopeOpts,
+              where: { [targetPkProp]: inList(chunk) },
+            });
+            for (const row of rows) {
+              byPk.set(row[targetPkProp], row);
+              allLoaded.push(row);
+            }
+          }
+        }
+
+        for (const ent of entities) {
+          const fk = ent[fkProp];
+          ent[relName] = fk !== null && fk !== undefined ? (byPk.get(fk) ?? null) : null;
+        }
+
+        if (nestedTree && allLoaded.length > 0) {
+          await targetRepo._loadRelationsBatch(allLoaded, nestedTree, parentOptions);
+        }
+      } else if (resolved.kind === 'oneToMany' || (resolved.kind === 'oneToOne' && !resolved.isOwning)) {
+        const sourcePkProp = resolved.sourcePk.propertyName;
+        const invFkProp = resolved.inverseFkCol.propertyName;
+        const pkValues = Array.from(
+          new Set(
+            entities
+              .map((e) => e[sourcePkProp])
+              .filter((v) => v !== null && v !== undefined)
+          )
+        );
+
+        /** @type {Map<unknown, any[]>} */
+        const grouped = new Map();
+        /** @type {any[]} */
+        const allLoaded = [];
+
+        if (pkValues.length > 0) {
+          for (const chunk of chunkArray(pkValues, IN_CHUNK_SIZE)) {
+            const rows = await targetRepo.find({
+              ...scopeOpts,
+              where: { [invFkProp]: inList(chunk) },
+            });
+            for (const row of rows) {
+              const key = row[invFkProp];
+              let list = grouped.get(key);
+              if (!list) {
+                list = [];
+                grouped.set(key, list);
+              }
+              list.push(row);
+              allLoaded.push(row);
+            }
+          }
+        }
+
+        for (const ent of entities) {
+          const pk = ent[sourcePkProp];
+          const matches = grouped.get(pk) ?? [];
+          ent[relName] = resolved.kind === 'oneToMany' ? matches : (matches[0] ?? null);
+        }
+
+        if (nestedTree && allLoaded.length > 0) {
+          await targetRepo._loadRelationsBatch(allLoaded, nestedTree, parentOptions);
+        }
+      } else if (resolved.kind === 'manyToMany') {
+        const sourcePkProp = resolved.sourcePk.propertyName;
+        const pkValues = Array.from(
+          new Set(
+            entities
+              .map((e) => e[sourcePkProp])
+              .filter((v) => v !== null && v !== undefined)
+          )
+        );
+
+        /** @type {Map<unknown, any[]>} */
+        const grouped = new Map();
+        /** @type {any[]} */
+        const allLoaded = [];
+
+        if (pkValues.length > 0) {
+          const d = this.dialect;
+          const targetSelectCols = targetMeta.getColumns().filter((c) => c.select !== false);
+          const targetColSql = targetSelectCols
+            .map((c) => `${d.quoteIdent('t')}.${d.quoteIdent(c.columnName)} AS ${d.quoteIdent(`t__${c.columnName}`)}`)
+            .join(', ');
+
+          for (const chunk of chunkArray(pkValues, IN_CHUNK_SIZE)) {
+            /** @type {unknown[]} */
+            const params = [];
+            let idx = 1;
+            const phs = chunk.map((v) => {
+              params.push(serializeColumnValue(resolved.sourcePk, v, d));
+              return d.placeholder(idx++);
+            });
+
+            // Apply target entity automatic scopes (softDelete, tenant)
+            const scopeConds = collectScopeWhereConditions(this.dataSource.scopes, targetMeta, scopeOpts);
+            /** @type {string[]} */
+            const whereParts = [`${d.quoteIdent('jt')}.${d.quoteIdent(resolved.joinColumn)} IN (${phs.join(', ')})`];
+            for (const sc of scopeConds) {
+              const compiled = compileWhere(sc, targetMeta, d, { alias: 't', startIndex: idx });
+              if (compiled.sql) {
+                whereParts.push(`(${compiled.sql})`);
+                for (const p of compiled.params) params.push(p);
+                idx = compiled.nextIndex;
+              }
+            }
+
+            const jtTableSql = quoteTableName(d, resolved.joinTableName, resolved.joinTableSchema);
+            const targetTableSql = quoteTableName(d, targetMeta.table, targetMeta.schema);
+            const sql = [
+              `SELECT ${d.quoteIdent('jt')}.${d.quoteIdent(resolved.joinColumn)} AS ${d.quoteIdent('__source_pk')}, ${targetColSql}`,
+              `FROM ${jtTableSql} AS ${d.quoteIdent('jt')}`,
+              `INNER JOIN ${targetTableSql} AS ${d.quoteIdent('t')}`,
+              `ON ${d.quoteIdent('t')}.${d.quoteIdent(resolved.targetPk.columnName)} = ${d.quoteIdent('jt')}.${d.quoteIdent(resolved.inverseJoinColumn)}`,
+              `WHERE ${whereParts.join(' AND ')}`,
+            ].join(' ');
+
+            const res = await this.manager._execQuery(sql, params, {
+              entity: targetMeta.name,
+              operation: 'loadRelation.manyToMany',
+            });
+
+            for (const row of res.rows) {
+              const srcKey = hydrateColumnValue(resolved.sourcePk, row.__source_pk);
+              const hydratedTarget = hydrateEntityRow(targetMeta, row, 't__');
+              await this.dataSource._emitSubscriber('afterLoad', targetMeta, hydratedTarget, this.manager);
+              let list = grouped.get(srcKey);
+              if (!list) {
+                list = [];
+                grouped.set(srcKey, list);
+              }
+              list.push(hydratedTarget);
+              allLoaded.push(hydratedTarget);
+            }
+          }
+        }
+
+        for (const ent of entities) {
+          const pk = ent[sourcePkProp];
+          ent[relName] = grouped.get(pk) ?? [];
+        }
+
+        if (nestedTree && allLoaded.length > 0) {
+          await targetRepo._loadRelationsBatch(allLoaded, nestedTree, parentOptions);
+        }
+      }
+    }
+  }
+
+  /**
+   * Finds the first matching entity or returns `null`.
+   * @param {Record<string, any>} [options]
+   * @returns {Promise<T | null>}
+   */
+  async findOne(options = {}) {
+    const items = await this.find({ ...options, take: 1 });
+    return items[0] ?? null;
+  }
+
+  /**
+   * Shorthand for `findOne({ where, ...options })`.
+   * @param {Record<string, any>} where
+   * @param {Record<string, any>} [options]
+   * @returns {Promise<T | null>}
+   */
+  async findOneBy(where, options = {}) {
+    return this.findOne({ ...options, where });
+  }
+
+  /**
+   * Finds one entity or throws `EntityNotFoundError`.
+   * @param {Record<string, any>} [options]
+   * @returns {Promise<T>}
+   */
+  async findOneOrFail(options = {}) {
+    const item = await this.findOne(options);
+    if (!item) {
+      throw new EntityNotFoundError(this.metadata.name, options.where);
+    }
+    return item;
+  }
+
+  /**
+   * Counts matching rows.
+   * @param {Record<string, any>} [options]
+   * @returns {Promise<number>}
+   */
+  async count(options = {}) {
+    const d = this.dialect;
+    const tableSql = quoteTableName(d, this.metadata.table, this.metadata.schema);
+    const whereBuilt = buildScopedWhere(this.dataSource, this.metadata, options.where, options, 1);
+    const sql = [`SELECT COUNT(*) AS ${d.quoteIdent('cnt')}`, `FROM ${tableSql}`, whereBuilt.sql]
+      .filter(Boolean)
+      .join(' ');
+    const res = await this.manager._execQuery(sql, whereBuilt.params, {
+      entity: this.metadata.name,
+      operation: 'count',
+    });
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  /**
+   * Returns `[items, totalCount]` in a paginated query.
+   * Executes sequentially so single-connection transactions (PG/MySQL wire protocols) never interleave.
+   * @param {Record<string, any>} [options]
+   * @returns {Promise<[T[], number]>}
+   */
+  async findAndCount(options = {}) {
+    const items = await this.find(options);
+    const total = await this.count({
+      where: options.where,
+      withDeleted: options.withDeleted,
+      unscoped: options.unscoped,
+    });
+    return [items, total];
+  }
+
+  /**
+   * Checks whether at least one matching row exists.
+   * @param {Record<string, any>} [options]
+   * @returns {Promise<boolean>}
+   */
+  async exists(options = {}) {
+    const d = this.dialect;
+    const tableSql = quoteTableName(d, this.metadata.table, this.metadata.schema);
+    const whereBuilt = buildScopedWhere(this.dataSource, this.metadata, options.where, options, 1);
+    const sql = [
+      `SELECT 1 AS ${d.quoteIdent('found')}`,
+      `FROM ${tableSql}`,
+      whereBuilt.sql,
+      d.limitOffset(1, 0),
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const res = await this.manager._execQuery(sql, whereBuilt.params, {
+      entity: this.metadata.name,
+      operation: 'exists',
+    });
+    return res.rows.length > 0;
+  }
+
+  /**
+   * Persists a single cascaded related entity respecting `cascade: ['insert']` vs `['update']` granularity.
+   * @param {Repository<any>} targetRepo
+   * @param {Record<string, any>} obj
+   * @param {Set<string>} cascadeSet
+   * @param {'insert' | 'update'} mode
+   * @param {Record<string, any>} options
+   */
+  async _cascadeRelatedEntity(targetRepo, obj, cascadeSet, mode, options) {
+    if (!cascadeSet.has(mode)) {
+      return { cascaded: false, entity: obj };
+    }
+    const canInsert = cascadeSet.has('insert');
+    const canUpdate = cascadeSet.has('update');
+    if (canInsert && canUpdate) {
+      return { cascaded: true, entity: await targetRepo.save(obj, options) };
+    }
+    const pkWhere = buildPkWhere(targetRepo.metadata, obj);
+    if (canInsert && !canUpdate) {
+      if (!pkWhere) {
+        return { cascaded: true, entity: await targetRepo.insert(obj, options) };
+      }
+      const alreadyExists = await targetRepo.exists({
+        where: pkWhere,
+        withDeleted: true,
+        unscoped: options.unscoped,
+      });
+      if (!alreadyExists) {
+        return { cascaded: true, entity: await targetRepo.insert(obj, options) };
+      }
+      return { cascaded: false, entity: obj };
+    }
+    if (canUpdate && !canInsert) {
+      if (!pkWhere) {
+        return { cascaded: false, entity: obj };
+      }
+      const alreadyExists = await targetRepo.exists({
+        where: pkWhere,
+        withDeleted: true,
+        unscoped: options.unscoped,
+      });
+      if (alreadyExists) {
+        return { cascaded: true, entity: await targetRepo.save(obj, options) };
+      }
+      return { cascaded: false, entity: obj };
+    }
+    return { cascaded: false, entity: obj };
+  }
+
+  /**
+   * Inserts one or many entities (always performs INSERT).
+   * @param {Partial<T> | Array<Partial<T>>} data
+   * @param {Record<string, any>} [options]
+   */
+  async insert(data, options = {}) {
+    if (Array.isArray(data)) {
+      const results = [];
+      for (const item of data) {
+        results.push(await this._insertOne(item, options));
+      }
+      return results;
+    }
+    return this._insertOne(data, options);
+  }
+
+  /**
+   * Internal single-row INSERT implementation with scope hooks, subscribers, UUIDv7/default generation,
+   * and RETURNING / insertId hydration.
+   * @param {Record<string, any>} rawInput
+   * @param {Record<string, any>} options
+   */
+  async _insertOne(rawInput, options = {}) {
+    const d = this.dialect;
+    const tableSql = quoteTableName(d, this.metadata.table, this.metadata.schema);
+    const now = new Date();
+    let payload = toSafePlainObject(rawInput);
+
+    // Handle owning relation objects (manyToOne / owning oneToOne)
+    for (const [relName, rel] of Object.entries(this.metadata.relations)) {
+      if ((rel.kind === 'manyToOne' || (rel.kind === 'oneToOne' && rel.isOwning)) && payload[relName] && typeof payload[relName] === 'object') {
+        const resolved = this.metadata.resolveRelation(relName);
+        const relObj = payload[relName];
+        const targetPkProp = resolved.targetPk.propertyName;
+        const targetRepo = this.manager.getRepository(resolved.targetMeta);
+        const { cascaded, entity: savedTarget } = await this._cascadeRelatedEntity(
+          targetRepo,
+          relObj,
+          rel.cascade,
+          'insert',
+          options
+        );
+        if (cascaded) {
+          payload[resolved.fkCol.propertyName] = savedTarget[targetPkProp];
+          payload[relName] = savedTarget;
+        } else if (relObj[targetPkProp] !== undefined && payload[resolved.fkCol.propertyName] === undefined) {
+          payload[resolved.fkCol.propertyName] = relObj[targetPkProp];
+        }
+      }
+    }
+
+    // Apply automatic scope `beforeInsert` hooks (e.g., tenantId injection)
+    payload = applyScopeMutationHook(this.dataSource.scopes, this.metadata, 'beforeInsert', payload, options);
+
+    // Populate defaults, timestamps, generated UUIDv7/UUIDv4, and initial version
+    for (const colDef of this.metadata.getColumns()) {
+      const val = payload[colDef.propertyName];
+      if (val === undefined) {
+        if (colDef.autoIncrement) {
+          continue;
+        }
+        const generated = generateColumnDefault(colDef, now);
+        if (generated !== undefined) {
+          payload[colDef.propertyName] = generated;
+        }
+      }
+    }
+
+    // Emit beforeInsert subscribers (subscribers may mutate payload!)
+    await this.dataSource._emitSubscriber('beforeInsert', this.metadata, payload, this.manager);
+
+    // Build INSERT statement
+    /** @type {any[]} */
+    const insertCols = [];
+    /** @type {unknown[]} */
+    const params = [];
+
+    for (const colDef of this.metadata.getColumns()) {
+      const val = payload[colDef.propertyName];
+      if (val === undefined) {
+        if (colDef.autoIncrement) continue;
+        if (colDef.nullable) {
+          insertCols.push(colDef);
+          params.push(null);
+        }
+        continue;
+      }
+      insertCols.push(colDef);
+      params.push(serializeColumnValue(colDef, val, d));
+    }
+
+    const colNamesSql = insertCols.map((c) => d.quoteIdent(c.columnName)).join(', ');
+    const placeholdersSql = insertCols.map((_, i) => d.placeholder(i + 1)).join(', ');
+    const returnColsSql = buildReturningColsSql(this.metadata, d);
+
+    let hydrated;
+    if (d.supportsReturning) {
+      const sql = `INSERT INTO ${tableSql} (${colNamesSql}) VALUES (${placeholdersSql}) RETURNING ${returnColsSql}`;
+      const res = await this.manager._execQuery(sql, params, {
+        entity: this.metadata.name,
+        operation: 'insert',
+      });
+      hydrated = res.rows[0]
+        ? hydrateEntityRow(this.metadata, res.rows[0])
+        : stripHiddenColumns(this.metadata, this.create(/** @type {any} */ (payload)));
+    } else {
+      const sql = `INSERT INTO ${tableSql} (${colNamesSql}) VALUES (${placeholdersSql})`;
+      const res = await this.manager._execStatement(sql, params, {
+        entity: this.metadata.name,
+        operation: 'insert',
+      });
+      const autoIncPk = this.metadata.getPrimaryColumns().find((c) => c.autoIncrement);
+      if (autoIncPk && res.insertId !== undefined && payload[autoIncPk.propertyName] === undefined) {
+        payload[autoIncPk.propertyName] = hydrateColumnValue(autoIncPk, res.insertId);
+      }
+      hydrated = stripHiddenColumns(this.metadata, hydrateEntityRow(this.metadata, payload));
+    }
+
+    // Preserve attached owning relation objects
+    for (const relName of Object.keys(this.metadata.relations)) {
+      if (payload[relName] !== undefined && hydrated[relName] === undefined) {
+        hydrated[relName] = payload[relName];
+      }
+    }
+
+    // Handle cascaded children (oneToMany / inverse oneToOne / manyToMany)
+    await this._persistCascadedRelations(hydrated, payload, 'insert', options);
+
+    await this.dataSource._emitSubscriber('afterInsert', this.metadata, hydrated, this.manager);
+    return hydrated;
+  }
+
+  /**
+   * Saves one or many entities (inserts if new, updates if existing, enforces optimistic locking and cascades).
+   * @param {Partial<T> | Array<Partial<T>>} data
+   * @param {Record<string, any>} [options]
+   */
+  async save(data, options = {}) {
+    if (Array.isArray(data)) {
+      const results = [];
+      for (const item of data) {
+        results.push(await this._saveOne(item, options));
+      }
+      return results;
+    }
+    return this._saveOne(data, options);
+  }
+
+  /**
+   * Internal single-entity save (insert or update with optimistic lock + cascade).
+   * @param {Record<string, any>} rawInput
+   * @param {Record<string, any>} options
+   */
+  async _saveOne(rawInput, options = {}) {
+    const pkCols = this.metadata.getPrimaryColumns();
+    if (pkCols.length === 0) {
+      return this._insertOne(rawInput, options);
+    }
+    const pkWhere = buildPkWhere(this.metadata, rawInput);
+    if (!pkWhere) {
+      return this._insertOne(rawInput, options);
+    }
+    const pkCriteriaPlain = buildPkPlain(this.metadata, rawInput);
+
+    // Check if row with this PK (single or composite) already exists
+    const d = this.dialect;
+    const tableSql = quoteTableName(d, this.metadata.table, this.metadata.schema);
+    const versionCol = this.metadata.getVersionColumn();
+    const deletedAtCol = this.metadata.getDeletedAtColumn();
+    const checkColNames = pkCols.map((c) => d.quoteIdent(c.columnName));
+    if (versionCol) checkColNames.push(d.quoteIdent(versionCol.columnName));
+    if (deletedAtCol) checkColNames.push(d.quoteIdent(deletedAtCol.columnName));
+    const whereBuilt = buildScopedWhere(
+      this.dataSource,
+      this.metadata,
+      pkWhere,
+      { withDeleted: true, unscoped: options.unscoped },
+      1
+    );
+    const checkSql = `SELECT ${checkColNames.join(', ')} FROM ${tableSql} ${whereBuilt.sql}`;
+    const existingRes = await this.manager._execQuery(checkSql, whereBuilt.params, {
+      entity: this.metadata.name,
+      operation: 'save.existsCheck',
+    });
+
+    if (existingRes.rows.length === 0) {
+      return this._insertOne(rawInput, options);
+    }
+
+    const existingRow = existingRes.rows[0];
+    if (deletedAtCol && existingRow[deletedAtCol.columnName] != null && !options.withDeleted) {
+      throw new EntityNotFoundError(this.metadata.name, pkCriteriaPlain);
+    }
+    let payload = toSafePlainObject(rawInput);
+
+    // Handle owning relation objects on update
+    for (const [relName, rel] of Object.entries(this.metadata.relations)) {
+      if ((rel.kind === 'manyToOne' || (rel.kind === 'oneToOne' && rel.isOwning)) && payload[relName] && typeof payload[relName] === 'object') {
+        const resolved = this.metadata.resolveRelation(relName);
+        const relObj = payload[relName];
+        const targetPkProp = resolved.targetPk.propertyName;
+        const targetRepo = this.manager.getRepository(resolved.targetMeta);
+        const { cascaded, entity: savedTarget } = await this._cascadeRelatedEntity(
+          targetRepo,
+          relObj,
+          rel.cascade,
+          'update',
+          options
+        );
+        if (cascaded) {
+          payload[resolved.fkCol.propertyName] = savedTarget[targetPkProp];
+          payload[relName] = savedTarget;
+        } else if (relObj[targetPkProp] !== undefined && payload[resolved.fkCol.propertyName] === undefined) {
+          payload[resolved.fkCol.propertyName] = relObj[targetPkProp];
+        }
+      }
+    }
+
+    payload = applyScopeMutationHook(this.dataSource.scopes, this.metadata, 'beforeUpdate', payload, options);
+
+    const now = new Date();
+    const updatedAtCol = this.metadata.getUpdatedAtColumn();
+    if (updatedAtCol) {
+      payload[updatedAtCol.propertyName] = now;
+    }
+
+    // Optimistic locking check
+    /** @type {number | null} */
+    let expectedVersion = null;
+    if (versionCol) {
+      const providedVer = payload[versionCol.propertyName];
+      const dbVer = Number(existingRow[versionCol.columnName]);
+      expectedVersion = providedVer !== undefined && providedVer !== null ? Number(providedVer) : dbVer;
+      payload[versionCol.propertyName] = expectedVersion + 1;
+    }
+
+    await this.dataSource._emitSubscriber('beforeUpdate', this.metadata, payload, this.manager);
+
+    // Build SET clauses (skip PK and createdAt)
+    /** @type {string[]} */
+    const setParts = [];
+    /** @type {unknown[]} */
+    const params = [];
+    let idx = 1;
+
+    for (const colDef of this.metadata.getColumns()) {
+      if (colDef.primary || colDef.isCreatedAt) continue;
+      if (!Object.prototype.hasOwnProperty.call(payload, colDef.propertyName)) continue;
+      const val = payload[colDef.propertyName];
+      if (val === undefined) continue;
+      setParts.push(`${d.quoteIdent(colDef.columnName)} = ${d.placeholder(idx++)}`);
+      params.push(serializeColumnValue(colDef, val, d));
+    }
+
+    if (setParts.length === 0) {
+      // Nothing to update on parent table; still handle cascade relations
+      const current = await this.findOne({ where: pkWhere, ...options });
+      if (!current) {
+        throw new EntityNotFoundError(this.metadata.name, pkCriteriaPlain);
+      }
+      await this._persistCascadedRelations(current, payload, 'update', options);
+      return current;
+    }
+
+    /** @type {Record<string, any>} */
+    const updateWhereObj = { ...pkWhere };
+    if (versionCol && expectedVersion !== null) {
+      updateWhereObj[versionCol.propertyName] = eq(expectedVersion);
+    }
+    const updWhere = buildScopedWhere(this.dataSource, this.metadata, updateWhereObj, options, idx);
+    for (const p of updWhere.params) params.push(p);
+
+    const returnColsSql = buildReturningColsSql(this.metadata, d);
+
+    let hydrated = null;
+    let affected = 0;
+
+    if (d.supportsReturning) {
+      const sql = `UPDATE ${tableSql} SET ${setParts.join(', ')} ${updWhere.sql} RETURNING ${returnColsSql}`;
+      const res = await this.manager._execQuery(sql, params, {
+        entity: this.metadata.name,
+        operation: 'update',
+      });
+      affected = res.rows.length;
+      if (res.rows[0]) {
+        hydrated = hydrateEntityRow(this.metadata, res.rows[0]);
+      }
+    } else {
+      const sql = `UPDATE ${tableSql} SET ${setParts.join(', ')} ${updWhere.sql}`;
+      const res = await this.manager._execStatement(sql, params, {
+        entity: this.metadata.name,
+        operation: 'update',
+      });
+      affected = res.rowCount;
+      if (affected > 0) {
+        hydrated = await this.findOne({ where: pkWhere, ...options });
+      }
+    }
+
+    if (affected === 0) {
+      // Re-query current row to distinguish concurrent optimistic-lock mismatch from concurrent deletion
+      const recheckWhere = buildScopedWhere(
+        this.dataSource,
+        this.metadata,
+        pkWhere,
+        { withDeleted: true, unscoped: options.unscoped },
+        1
+      );
+      const recheckSql = `SELECT ${checkColNames.join(', ')} FROM ${tableSql} ${recheckWhere.sql}`;
+      const recheckRes = await this.manager._execQuery(recheckSql, recheckWhere.params, {
+        entity: this.metadata.name,
+        operation: 'save.recheck',
+      });
+      const currentRow = recheckRes.rows[0];
+      if (!currentRow || (deletedAtCol && currentRow[deletedAtCol.columnName] != null && !options.withDeleted)) {
+        throw new EntityNotFoundError(this.metadata.name, pkCriteriaPlain);
+      }
+      if (versionCol && expectedVersion !== null) {
+        const actualVer = Number(currentRow[versionCol.columnName]);
+        throw new OptimisticLockError(this.metadata.name, expectedVersion, actualVer);
+      }
+      throw new EntityNotFoundError(this.metadata.name, pkCriteriaPlain);
+    }
+
+    if (!hydrated) {
+      throw new EntityNotFoundError(this.metadata.name, pkCriteriaPlain);
+    }
+
+    for (const relName of Object.keys(this.metadata.relations)) {
+      if (payload[relName] !== undefined && hydrated[relName] === undefined) {
+        hydrated[relName] = payload[relName];
+      }
+    }
+
+    await this._persistCascadedRelations(hydrated, payload, 'update', options);
+    await this.dataSource._emitSubscriber('afterUpdate', this.metadata, hydrated, this.manager);
+    return hydrated;
+  }
+
+  /**
+   * Persists cascaded `oneToMany`, inverse `oneToOne`, and `manyToMany` relations.
+   * @param {any} parentEntity
+   * @param {Record<string, any>} payload
+   * @param {'insert' | 'update'} mode
+   * @param {Record<string, any>} options
+   */
+  async _persistCascadedRelations(parentEntity, payload, mode, options) {
+    const pkCols = this.metadata.getPrimaryColumns();
+    if (pkCols.length === 0) return;
+    const pkCol = pkCols[0];
+    const parentPk = parentEntity[pkCol.propertyName];
+    if (parentPk === undefined || parentPk === null) return;
+
+    for (const [relName, rel] of Object.entries(this.metadata.relations)) {
+      if (!Object.prototype.hasOwnProperty.call(payload, relName)) continue;
+      const relVal = payload[relName];
+      if (relVal === undefined || relVal === null) continue;
+
+      if (rel.kind === 'oneToMany' && Array.isArray(relVal)) {
+        if (!rel.cascade.has(mode)) {
+          continue;
+        }
+        const resolved = this.metadata.resolveRelation(relName);
+        const childRepo = this.manager.getRepository(resolved.targetMeta);
+        const invFkProp = resolved.inverseFkCol.propertyName;
+        const savedChildren = [];
+        for (const child of relVal) {
+          const childCopy = { ...child, [invFkProp]: parentPk };
+          const { entity: savedChild } = await this._cascadeRelatedEntity(
+            childRepo,
+            childCopy,
+            rel.cascade,
+            mode,
+            options
+          );
+          savedChildren.push(savedChild);
+        }
+        parentEntity[relName] = savedChildren;
+      } else if (rel.kind === 'oneToOne' && !rel.isOwning && typeof relVal === 'object') {
+        if (!rel.cascade.has(mode)) {
+          continue;
+        }
+        const resolved = this.metadata.resolveRelation(relName);
+        const childRepo = this.manager.getRepository(resolved.targetMeta);
+        const invFkProp = resolved.inverseFkCol.propertyName;
+        const { entity: savedChild } = await this._cascadeRelatedEntity(
+          childRepo,
+          { ...relVal, [invFkProp]: parentPk },
+          rel.cascade,
+          mode,
+          options
+        );
+        parentEntity[relName] = savedChild;
+      } else if (rel.kind === 'manyToMany' && Array.isArray(relVal)) {
+        const resolved = this.metadata.resolveRelation(relName);
+        const targetRepo = this.manager.getRepository(resolved.targetMeta);
+        const targetPkProp = resolved.targetPk.propertyName;
+        const savedTargets = [];
+
+        for (const item of relVal) {
+          if (item && typeof item === 'object') {
+            const { entity: savedTarget } = await this._cascadeRelatedEntity(
+              targetRepo,
+              item,
+              rel.cascade,
+              mode,
+              options
+            );
+            savedTargets.push(savedTarget);
+          }
+        }
+
+        // Atomically sync join table rows for this parentPk (DELETE + INSERT inside transaction/savepoint)
+        const d = this.dialect;
+        const jtTableSql = quoteTableName(d, resolved.joinTableName, resolved.joinTableSchema);
+        const serializedParentPk = serializeColumnValue(resolved.sourcePk, parentPk, d);
+
+        /** @param {EntityManager} mgr */
+        const syncJoinRows = async (mgr) => {
+          await mgr._execStatement(
+            `DELETE FROM ${jtTableSql} WHERE ${d.quoteIdent(resolved.joinColumn)} = ${d.placeholder(1)}`,
+            [serializedParentPk],
+            { entity: this.metadata.name, operation: 'manyToMany.clear' }
+          );
+
+          const seenTargetPks = new Set();
+          for (const targetObj of savedTargets) {
+            const tPk = targetObj[targetPkProp];
+            if (tPk === undefined || tPk === null || seenTargetPks.has(tPk)) continue;
+            seenTargetPks.add(tPk);
+            await mgr._execStatement(
+              `INSERT INTO ${jtTableSql} (${d.quoteIdent(resolved.joinColumn)}, ${d.quoteIdent(resolved.inverseJoinColumn)}) VALUES (${d.placeholder(1)}, ${d.placeholder(2)})`,
+              [serializedParentPk, serializeColumnValue(resolved.targetPk, tPk, d)],
+              { entity: this.metadata.name, operation: 'manyToMany.link' }
+            );
+          }
+        };
+
+        if (this.manager._boundConnection) {
+          const spName = `sp_m2m_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+          await this.manager._boundConnection.savepoint(spName);
+          try {
+            await syncJoinRows(this.manager);
+            await this.manager._boundConnection.releaseSavepoint(spName);
+          } catch (err) {
+            try {
+              await this.manager._boundConnection.rollbackToSavepoint(spName);
+            } catch {
+              // ignore secondary rollback failure
+            }
+            throw err;
+          }
+        } else {
+          await this.dataSource.transaction(async (txMgr) => {
+            await syncJoinRows(txMgr);
+          });
+        }
+
+        parentEntity[relName] = savedTargets;
+      }
+    }
+  }
+
+  /**
+   * Updates rows matching `criteria` (PK value, PK array, or WhereCondition) with `partial` values.
+   * Respects scopes, updates `updatedAt`, and enforces optimistic locking on `version` columns.
+   * @param {any} criteria
+   * @param {Partial<T>} partial
+   * @param {Record<string, any>} [options]
+   * @returns {Promise<{ affected: number }>}
+   */
+  async update(criteria, partial, options = {}) {
+    if (Array.isArray(criteria) && criteria.length === 0) {
+      return { affected: 0 };
+    }
+    const d = this.dialect;
+    const tableSql = quoteTableName(d, this.metadata.table, this.metadata.schema);
+    let payload = toSafePlainObject(partial);
+    const whereObj = normalizeCriteria(this.metadata, criteria);
+
+    // Reject empty user WHERE predicates before invoking subscribers or executing UPDATE
+    if (!options.allowEmptyCriteria) {
+      const precheck = compileWhere(whereObj, this.metadata, d, { startIndex: 1 });
+      if (!precheck.sql) {
+        throw new QueryError(
+          `Refusing to execute unfiltered update() on "${this.metadata.name}": criteria compiled to an empty WHERE predicate.`
+        );
+      }
+    }
+
+    payload = applyScopeMutationHook(this.dataSource.scopes, this.metadata, 'beforeUpdate', payload, options);
+
+    const updatedAtCol = this.metadata.getUpdatedAtColumn();
+    if (updatedAtCol && payload[updatedAtCol.propertyName] === undefined) {
+      payload[updatedAtCol.propertyName] = new Date();
+    }
+
+    const versionCol = this.metadata.getVersionColumn();
+    /** @type {number | null} */
+    let expectedVersion = null;
+    let criteriaHasVersion = false;
+    const isPlainWhereObj =
+      Boolean(whereObj) &&
+      typeof whereObj === 'object' &&
+      !Array.isArray(whereObj) &&
+      !isLogicalOperator(whereObj) &&
+      !isSqlFragment(whereObj);
+
+    if (versionCol) {
+      if (isPlainWhereObj && whereObj[versionCol.propertyName] !== undefined) {
+        const wv = whereObj[versionCol.propertyName];
+        expectedVersion = typeof wv === 'object' && wv !== null && 'value' in wv ? Number(wv.value) : Number(wv);
+        criteriaHasVersion = true;
+      } else if (payload[versionCol.propertyName] !== undefined) {
+        expectedVersion = Number(payload[versionCol.propertyName]);
+      }
+    }
+
+    await this.dataSource._emitSubscriber('beforeUpdate', this.metadata, payload, this.manager, whereObj);
+
+    /** @type {string[]} */
+    const setParts = [];
+    /** @type {unknown[]} */
+    const params = [];
+    let idx = 1;
+
+    for (const colDef of this.metadata.getColumns()) {
+      if (colDef.primary || colDef.isCreatedAt) continue;
+      if (colDef.isVersion) {
+        if (expectedVersion !== null) {
+          setParts.push(`${d.quoteIdent(colDef.columnName)} = ${d.placeholder(idx++)}`);
+          params.push(expectedVersion + 1);
+        } else {
+          setParts.push(`${d.quoteIdent(colDef.columnName)} = ${d.quoteIdent(colDef.columnName)} + 1`);
+        }
+        continue;
+      }
+      if (!Object.prototype.hasOwnProperty.call(payload, colDef.propertyName)) continue;
+      const val = payload[colDef.propertyName];
+      if (val === undefined) continue;
+      setParts.push(`${d.quoteIdent(colDef.columnName)} = ${d.placeholder(idx++)}`);
+      params.push(serializeColumnValue(colDef, val, d));
+    }
+
+    if (setParts.length === 0) {
+      return { affected: 0 };
+    }
+
+    let finalWhere = whereObj;
+    if (versionCol && expectedVersion !== null && !criteriaHasVersion) {
+      finalWhere = and(whereObj, { [versionCol.propertyName]: eq(expectedVersion) });
+    }
+
+    const whereBuilt = buildScopedWhere(
+      this.dataSource,
+      this.metadata,
+      finalWhere,
+      { ...options, requireUserWhere: !options.allowEmptyCriteria },
+      idx
+    );
+    for (const p of whereBuilt.params) params.push(p);
+
+    const sql = `UPDATE ${tableSql} SET ${setParts.join(', ')} ${whereBuilt.sql}`;
+    const res = await this.manager._execStatement(sql, params, {
+      entity: this.metadata.name,
+      operation: 'update',
+    });
+
+    if (res.rowCount === 0 && versionCol && expectedVersion !== null) {
+      // Check if record exists without the version filter to confirm optimistic lock collision
+      let checkWhere = whereObj;
+      if (criteriaHasVersion && isPlainWhereObj) {
+        const withoutVersion = { ...whereObj };
+        delete withoutVersion[versionCol.propertyName];
+        checkWhere = withoutVersion;
+      }
+      const existing = await this.findOne({
+        where: checkWhere,
+        withDeleted: options.withDeleted,
+        unscoped: options.unscoped,
+      });
+      if (existing) {
+        throw new OptimisticLockError(
+          this.metadata.name,
+          expectedVersion,
+          Number(existing[versionCol.propertyName])
+        );
+      }
+    }
+
+    await this.dataSource._emitSubscriber('afterUpdate', this.metadata, payload, this.manager, whereObj);
+    return { affected: res.rowCount };
+  }
+
+  /**
+   * Inserts or updates one or more rows on conflict using `dialect.upsertClause(conflictCols, updateCols)`.
+   * @param {Partial<T> | Array<Partial<T>>} data
+   * @param {string[] | { conflictPaths: string[] }} conflictPathsOrOpts
+   * @param {Record<string, any>} [options]
+   */
+  async upsert(data, conflictPathsOrOpts, options = {}) {
+    const items = Array.isArray(data) ? data : [data];
+    const conflictProps = Array.isArray(conflictPathsOrOpts)
+      ? conflictPathsOrOpts
+      : conflictPathsOrOpts?.conflictPaths;
+
+    if (!Array.isArray(conflictProps) || conflictProps.length === 0) {
+      throw new QueryError(`upsert() on "${this.metadata.name}" requires non-empty conflictPaths.`);
+    }
+
+    const conflictCols = conflictProps.map((p) => {
+      const c = this.metadata.getColumn(p);
+      if (!c) {
+        throw new QueryError(`Unknown conflict column "${p}" in upsert() for "${this.metadata.name}".`);
+      }
+      return c.columnName;
+    });
+    const conflictSet = new Set(conflictCols);
+
+    const d = this.dialect;
+    const tableSql = quoteTableName(d, this.metadata.table, this.metadata.schema);
+    const versionCol = this.metadata.getVersionColumn();
+    const results = [];
+
+    for (const rawItem of items) {
+      const now = new Date();
+      let payload = toSafePlainObject(rawItem);
+      payload = applyScopeMutationHook(this.dataSource.scopes, this.metadata, 'beforeInsert', payload, options);
+
+      for (const colDef of this.metadata.getColumns()) {
+        if (payload[colDef.propertyName] === undefined) {
+          if (colDef.autoIncrement) continue;
+          const generated = generateColumnDefault(colDef, now);
+          if (generated !== undefined) payload[colDef.propertyName] = generated;
+        }
+      }
+
+      /** @type {any[]} */
+      const cols = [];
+      /** @type {unknown[]} */
+      const params = [];
+      for (const colDef of this.metadata.getColumns()) {
+        const val = payload[colDef.propertyName];
+        if (val === undefined) continue;
+        cols.push(colDef);
+        params.push(serializeColumnValue(colDef, val, d));
+      }
+
+      const updateCols = cols
+        .filter((c) => !conflictSet.has(c.columnName) && !c.primary && !c.isCreatedAt && !c.isVersion)
+        .map((c) => c.columnName);
+
+      const colNamesSql = cols.map((c) => d.quoteIdent(c.columnName)).join(', ');
+      const placeholdersSql = cols.map((_, i) => d.placeholder(i + 1)).join(', ');
+      let conflictClause = d.upsertClause(conflictCols, updateCols);
+      // Increment optimistic-locking version atomically on conflict instead of resetting to 1
+      if (versionCol && !conflictSet.has(versionCol.columnName) && updateCols.length > 0) {
+        const vCol = d.quoteIdent(versionCol.columnName);
+        if (d.name === 'mysql') {
+          conflictClause = `${conflictClause}, ${vCol} = ${vCol} + 1`;
+        } else {
+          conflictClause = `${conflictClause}, ${vCol} = ${d.quoteIdent(this.metadata.table)}.${vCol} + 1`;
+        }
+      }
+      const returnColsSql = buildReturningColsSql(this.metadata, d);
+
+      if (d.supportsReturning) {
+        const sql = `INSERT INTO ${tableSql} (${colNamesSql}) VALUES (${placeholdersSql}) ${conflictClause} RETURNING ${returnColsSql}`;
+        const res = await this.manager._execQuery(sql, params, {
+          entity: this.metadata.name,
+          operation: 'upsert',
+        });
+        results.push(
+          res.rows[0]
+            ? hydrateEntityRow(this.metadata, res.rows[0])
+            : stripHiddenColumns(this.metadata, this.create(/** @type {any} */ (payload)))
+        );
+      } else {
+        const sql = `INSERT INTO ${tableSql} (${colNamesSql}) VALUES (${placeholdersSql}) ${conflictClause}`;
+        const res = await this.manager._execStatement(sql, params, {
+          entity: this.metadata.name,
+          operation: 'upsert',
+        });
+        // Fetch back by conflict keys (or insertId when conflict key is an autoIncrement PK)
+        /** @type {Record<string, any>} */
+        const lookupWhere = {};
+        let hasAllConflictKeys = true;
+        for (const p of conflictProps) {
+          const c = this.metadata.getColumn(p);
+          let val = payload[c.propertyName];
+          if (
+            val === undefined &&
+            c.autoIncrement &&
+            res.insertId !== undefined &&
+            res.insertId !== 0 &&
+            res.insertId !== 0n
+          ) {
+            val = hydrateColumnValue(c, res.insertId);
+            payload[c.propertyName] = val;
+          }
+          if (val === undefined) {
+            hasAllConflictKeys = false;
+          } else {
+            lookupWhere[c.propertyName] = val === null ? isNull() : eq(val);
+          }
+        }
+        let fetched = null;
+        if (hasAllConflictKeys && Object.keys(lookupWhere).length > 0) {
+          fetched = await this.findOne({ where: lookupWhere, ...options, withDeleted: true });
+        } else if (res.insertId !== undefined && res.insertId !== 0 && res.insertId !== 0n) {
+          const autoIncPk = this.metadata.getPrimaryColumns().find((c) => c.autoIncrement);
+          if (autoIncPk) {
+            const hydratedId = hydrateColumnValue(autoIncPk, res.insertId);
+            payload[autoIncPk.propertyName] = hydratedId;
+            fetched = await this.findOne({
+              where: { [autoIncPk.propertyName]: eq(hydratedId) },
+              ...options,
+              withDeleted: true,
+            });
+          }
+        }
+        results.push(fetched ?? stripHiddenColumns(this.metadata, this.create(/** @type {any} */ (payload))));
+      }
+    }
+
+    return Array.isArray(data) ? results : results[0];
+  }
+
+  /**
+   * Hard-deletes rows matching `criteria` (PK value, PK array, or WhereCondition).
+   * @param {any} criteria
+   * @param {Record<string, any>} [options]
+   * @returns {Promise<{ affected: number }>}
+   */
+  async delete(criteria, options = {}) {
+    if (Array.isArray(criteria) && criteria.length === 0) {
+      return { affected: 0 };
+    }
+    const d = this.dialect;
+    const tableSql = quoteTableName(d, this.metadata.table, this.metadata.schema);
+    const whereObj = normalizeCriteria(this.metadata, criteria);
+    const whereBuilt = buildScopedWhere(
+      this.dataSource,
+      this.metadata,
+      whereObj,
+      {
+        withDeleted: true,
+        unscoped: options.unscoped,
+        requireUserWhere: !options.allowEmptyCriteria,
+      },
+      1
+    );
+
+    const hasSubscribers = this.dataSource._hasSubscribersFor('beforeRemove', this.metadata) ||
+      this.dataSource._hasSubscribersFor('afterRemove', this.metadata);
+
+    let targets = null;
+    if (hasSubscribers) {
+      targets = await this.find({
+        where: whereObj,
+        withDeleted: true,
+        unscoped: options.unscoped,
+      });
+      for (const ent of targets) {
+        await this.dataSource._emitSubscriber('beforeRemove', this.metadata, ent, this.manager, whereObj);
+      }
+    }
+
+    const sql = `DELETE FROM ${tableSql} ${whereBuilt.sql}`;
+    const res = await this.manager._execStatement(sql, whereBuilt.params, {
+      entity: this.metadata.name,
+      operation: 'delete',
+    });
+
+    if (targets) {
+      for (const ent of targets) {
+        await this.dataSource._emitSubscriber('afterRemove', this.metadata, ent, this.manager, whereObj);
+      }
+    }
+
+    return { affected: res.rowCount };
+  }
+
+  /**
+   * Soft-deletes rows matching `criteria` by setting `deletedAt = now`.
+   * @param {any} criteria
+   * @param {Record<string, any>} [options]
+   * @returns {Promise<{ affected: number }>}
+   */
+  async softDelete(criteria, options = {}) {
+    const deletedAtCol = this.metadata.getDeletedAtColumn();
+    if (!deletedAtCol) {
+      throw new QueryError(
+        `Entity "${this.metadata.name}" does not have a col.deletedAt() column; softDelete() is not supported.`
+      );
+    }
+    if (Array.isArray(criteria) && criteria.length === 0) {
+      return { affected: 0 };
+    }
+
+    const d = this.dialect;
+    const tableSql = quoteTableName(d, this.metadata.table, this.metadata.schema);
+    const whereObj = normalizeCriteria(this.metadata, criteria);
+
+    // Pre-validate user WHERE before fetching targets / emitting subscribers
+    if (!options.allowEmptyCriteria) {
+      const precheck = compileWhere(whereObj, this.metadata, d, { startIndex: 1 });
+      if (!precheck.sql) {
+        throw new QueryError(
+          `Refusing to execute unfiltered softDelete() on "${this.metadata.name}": criteria compiled to an empty WHERE predicate.`
+        );
+      }
+    }
+
+    const hasSoftSubs = this.dataSource._hasSubscribersFor('beforeSoftRemove', this.metadata) ||
+      this.dataSource._hasSubscribersFor('afterSoftRemove', this.metadata);
+
+    let targets = null;
+    if (hasSoftSubs) {
+      targets = await this.find({ where: whereObj, ...options });
+      for (const ent of targets) {
+        await this.dataSource._emitSubscriber('beforeSoftRemove', this.metadata, ent, this.manager, whereObj);
+      }
+    }
+
+    const now = new Date();
+    /** @type {string[]} */
+    const setParts = [`${d.quoteIdent(deletedAtCol.columnName)} = ${d.placeholder(1)}`];
+    /** @type {unknown[]} */
+    const params = [serializeColumnValue(deletedAtCol, now, d)];
+    let idx = 2;
+
+    const updatedAtCol = this.metadata.getUpdatedAtColumn();
+    if (updatedAtCol) {
+      setParts.push(`${d.quoteIdent(updatedAtCol.columnName)} = ${d.placeholder(idx++)}`);
+      params.push(serializeColumnValue(updatedAtCol, now, d));
+    }
+
+    const whereBuilt = buildScopedWhere(
+      this.dataSource,
+      this.metadata,
+      whereObj,
+      { ...options, requireUserWhere: !options.allowEmptyCriteria },
+      idx
+    );
+    for (const p of whereBuilt.params) params.push(p);
+
+    const sql = `UPDATE ${tableSql} SET ${setParts.join(', ')} ${whereBuilt.sql}`;
+    const res = await this.manager._execStatement(sql, params, {
+      entity: this.metadata.name,
+      operation: 'softDelete',
+    });
+
+    if (targets) {
+      for (const ent of targets) {
+        ent[deletedAtCol.propertyName] = now;
+        await this.dataSource._emitSubscriber('afterSoftRemove', this.metadata, ent, this.manager, whereObj);
+      }
+    }
+
+    return { affected: res.rowCount };
+  }
+
+  /**
+   * Restores soft-deleted rows matching `criteria` by setting `deletedAt = NULL`.
+   * @param {any} criteria
+   * @param {Record<string, any>} [options]
+   * @returns {Promise<{ affected: number }>}
+   */
+  async restore(criteria, options = {}) {
+    const deletedAtCol = this.metadata.getDeletedAtColumn();
+    if (!deletedAtCol) {
+      throw new QueryError(
+        `Entity "${this.metadata.name}" does not have a col.deletedAt() column; restore() is not supported.`
+      );
+    }
+    if (Array.isArray(criteria) && criteria.length === 0) {
+      return { affected: 0 };
+    }
+
+    const d = this.dialect;
+    const tableSql = quoteTableName(d, this.metadata.table, this.metadata.schema);
+    const whereObj = normalizeCriteria(this.metadata, criteria);
+    const now = new Date();
+
+    /** @type {string[]} */
+    const setParts = [`${d.quoteIdent(deletedAtCol.columnName)} = NULL`];
+    /** @type {unknown[]} */
+    const params = [];
+    let idx = 1;
+
+    const updatedAtCol = this.metadata.getUpdatedAtColumn();
+    if (updatedAtCol) {
+      setParts.push(`${d.quoteIdent(updatedAtCol.columnName)} = ${d.placeholder(idx++)}`);
+      params.push(serializeColumnValue(updatedAtCol, now, d));
+    }
+
+    const whereBuilt = buildScopedWhere(
+      this.dataSource,
+      this.metadata,
+      whereObj,
+      { ...options, withDeleted: true, requireUserWhere: !options.allowEmptyCriteria },
+      idx
+    );
+    for (const p of whereBuilt.params) params.push(p);
+
+    const sql = `UPDATE ${tableSql} SET ${setParts.join(', ')} ${whereBuilt.sql}`;
+    const res = await this.manager._execStatement(sql, params, {
+      entity: this.metadata.name,
+      operation: 'restore',
+    });
+
+    return { affected: res.rowCount };
+  }
+}

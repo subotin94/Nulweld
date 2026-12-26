@@ -1,0 +1,781 @@
+// @ts-check
+/**
+ * Core VDOM symbols, XSS/CSS sanitization helpers, DOM attribute/style/event patching,
+ * stylesheet adoption, and portal target resolution for `@nulweld/web`.
+ * Zero external dependencies. Zero `node:*` imports.
+ */
+
+import { batch } from './signals.js';
+
+export const Fragment = Symbol.for('@nulweld/web.Fragment');
+export const VNODE_BRAND = Symbol.for('@nulweld/web.vnode');
+export const APP_BRAND = Symbol.for('@nulweld/web.app');
+export const PORTAL_TYPE = Symbol.for('@nulweld/web.Portal');
+export const ERROR_BOUNDARY_TYPE = Symbol.for('@nulweld/web.ErrorBoundary');
+
+export const SVG_NS = 'http://www.w3.org/2000/svg';
+export const XLINK_NS = 'http://www.w3.org/1999/xlink';
+
+export const VOID_ELEMENTS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+  'link', 'meta', 'param', 'source', 'track', 'wbr',
+]);
+
+export const BOOLEAN_ATTRS = new Set([
+  'disabled', 'checked', 'open', 'selected', 'readonly', 'required',
+  'multiple', 'hidden', 'autofocus', 'novalidate', 'controls', 'loop',
+  'muted', 'playsinline', 'defer', 'async', 'inert', 'reversed',
+  'ismap', 'itemscope', 'nomodule', 'formnovalidate',
+]);
+
+/** Map React-style prop aliases to standard HTML/SVG attribute names. */
+export const ATTR_ALIASES = new Map([
+  ['className', 'class'],
+  ['htmlFor', 'for'],
+  ['readOnly', 'readonly'],
+  ['tabIndex', 'tabindex'],
+  ['autoFocus', 'autofocus'],
+  ['autoComplete', 'autocomplete'],
+  ['noValidate', 'novalidate'],
+  ['maxLength', 'maxlength'],
+  ['minLength', 'minlength'],
+  ['colSpan', 'colspan'],
+  ['rowSpan', 'rowspan'],
+  ['contentEditable', 'contenteditable'],
+  ['formAction', 'formaction'],
+  ['formNoValidate', 'formnovalidate'],
+  ['srcSet', 'srcset'],
+  ['fillRule', 'fill-rule'],
+  ['strokeWidth', 'stroke-width'],
+  ['strokeLinecap', 'stroke-linecap'],
+  ['strokeLinejoin', 'stroke-linejoin'],
+  ['strokeDasharray', 'stroke-dasharray'],
+  ['strokeDashoffset', 'stroke-dashoffset'],
+  ['xlinkHref', 'xlink:href'],
+]);
+
+/** Map normalized lowercase boolean attr names to camelCase DOM property names where needed. */
+export const BOOL_DOM_PROPS = new Map([
+  ['readonly', 'readOnly'],
+  ['autofocus', 'autofocus'],
+  ['novalidate', 'noValidate'],
+]);
+
+export const URL_ATTRS = new Set([
+  'href',
+  'src',
+  'action',
+  'formaction',
+  'xlink:href',
+  'poster',
+  'codebase',
+  'ping',
+  'srcset',
+]);
+
+export const FORBIDDEN_PROPS = new Set([
+  'dangerouslySetInnerHTML',
+  'innerHTML',
+  'outerHTML',
+  'srcdoc',
+  'key',
+  'ref',
+  'children',
+]);
+
+export const FORBIDDEN_PROPS_LOWER = new Set([
+  'dangerouslysetinnerhtml',
+  'innerhtml',
+  'outerhtml',
+  'srcdoc',
+]);
+
+export const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,/i;
+export const VALID_CSS_PROP_RE = /^(?:--[a-zA-Z0-9_-]+|[a-z-]+)$/;
+export const UNSAFE_CSS_VALUE_RE = /[;{}\r\n\0\\]|url\s*\(|expression\s*\(|@import|javascript\s*:/i;
+export const IMPORTANT_RE = /\s*!important\s*$/i;
+
+export const UNITLESS_CSS_PROPS = new Set([
+  'animationIterationCount', 'aspectRatio', 'borderImageOutset', 'borderImageSlice',
+  'borderImageWidth', 'boxFlex', 'boxFlexGroup', 'boxOrdinalGroup', 'columnCount',
+  'columns', 'flex', 'flexGrow', 'flexPositive', 'flexShrink', 'flexNegative',
+  'flexOrder', 'fontWeight', 'gridArea', 'gridColumn', 'gridColumnEnd',
+  'gridColumnStart', 'gridRow', 'gridRowEnd', 'gridRowStart', 'lineClamp',
+  'lineHeight', 'opacity', 'order', 'orphans', 'scale', 'tabSize', 'widows',
+  'zIndex', 'zoom', 'fillOpacity', 'floodOpacity', 'stopOpacity', 'strokeDasharray',
+  'strokeDashoffset', 'strokeMiterlimit', 'strokeOpacity', 'strokeWidth',
+]);
+
+export const VALID_TAG_RE = /^[a-zA-Z][a-zA-Z0-9:-]*$/;
+export const VALID_ATTR_RE = /^[a-zA-Z_:][a-zA-Z0-9_.:-]*$/;
+
+// ---------------------------------------------------------------------------
+// Security & Serialization Helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Check whether a prop name is forbidden (blocks `innerHTML`/`outerHTML`/`dangerouslySetInnerHTML`/`srcdoc`
+ * case-insensitively and internal VNode props `key`/`ref`/`children`).
+ * @param {string} name
+ * @returns {boolean}
+ */
+export function isForbiddenProp(name) {
+  return FORBIDDEN_PROPS.has(name) || FORBIDDEN_PROPS_LOWER.has(name.toLowerCase());
+}
+
+/**
+ * Safely coerce an arbitrary attribute value to string once, failing closed on hostile objects.
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+export function coerceAttrString(value) {
+  if (typeof value === 'string') return value;
+  try {
+    return String(value);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reject dangerous URL schemes (`javascript:`, `vbscript:`, and all `data:` URLs except
+ * an explicit safe raster image allowlist) even for non-string values or obfuscated whitespace/control chars.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isUnsafeUrl(value) {
+  if (value === null || value === undefined) return false;
+  const str = coerceAttrString(value);
+  if (str === null) return true;
+  const normalized = str.replace(/[\u0000-\u0020\u007F]+/g, '').toLowerCase();
+  if (normalized.startsWith('javascript:') || normalized.startsWith('vbscript:')) {
+    return true;
+  }
+  if (normalized.startsWith('data:')) {
+    return !SAFE_DATA_IMAGE_RE.test(normalized);
+  }
+  return false;
+}
+
+/**
+ * Validate every candidate URL in an HTML `srcset` attribute string.
+ * @param {string} str
+ * @returns {boolean}
+ */
+export function isUnsafeSrcset(str) {
+  let i = 0;
+  const len = str.length;
+  while (i < len) {
+    while (i < len && (str[i] === ',' || /[\t\n\f\r ]/.test(str[i]))) i++;
+    if (i >= len) break;
+
+    const urlStart = i;
+    while (i < len && !/[\t\n\f\r ]/.test(str[i])) i++;
+    let url = str.slice(urlStart, i);
+
+    if (url.endsWith(',')) {
+      url = url.replace(/,+$/, '');
+    } else {
+      let inParens = false;
+      while (i < len) {
+        const ch = str[i];
+        if (ch === '(') inParens = true;
+        else if (ch === ')') inParens = false;
+        else if (ch === ',' && !inParens) {
+          i++;
+          break;
+        }
+        i++;
+      }
+    }
+
+    if (url && isUnsafeUrl(url)) {
+      return true;
+    }
+    if (url.includes(',')) {
+      const normalized = url.replace(/[\u0000-\u0020\u007F]+/g, '').toLowerCase();
+      if (!SAFE_DATA_IMAGE_RE.test(normalized)) {
+        const parts = url.split(',');
+        for (let j = 0; j < parts.length; j++) {
+          if (parts[j] && isUnsafeUrl(parts[j])) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Determine whether `(tagLower, attrLower)` is a URL-bearing attribute.
+ * @param {string} tagLower
+ * @param {string} attrLower
+ * @returns {boolean}
+ */
+export function isUrlAttr(tagLower, attrLower) {
+  return URL_ATTRS.has(attrLower) || (attrLower === 'data' && tagLower === 'object');
+}
+
+/**
+ * Check whether a pre-coerced attribute string is unsafe for the given URL attribute.
+ * @param {string} _tagLower
+ * @param {string} attrLower
+ * @param {string} strVal
+ * @returns {boolean}
+ */
+export function isUnsafeUrlAttrValue(_tagLower, attrLower, strVal) {
+  if (attrLower === 'srcset') {
+    return isUnsafeSrcset(strVal);
+  }
+  if (attrLower === 'ping') {
+    if (isUnsafeUrl(strVal)) return true;
+    const tokens = strVal.trim().split(/[\t\n\f\r ]+/);
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i] && isUnsafeUrl(tokens[i])) return true;
+    }
+    return false;
+  }
+  return isUnsafeUrl(strVal);
+}
+
+/**
+ * HTML-escape text content for safe SSR serialization.
+ * @param {string} str
+ * @returns {string}
+ */
+export function escapeHtml(str) {
+  let out = '';
+  let last = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    let rep;
+    if (ch === 38) rep = '&amp;';       // &
+    else if (ch === 60) rep = '&lt;';   // <
+    else if (ch === 62) rep = '&gt;';   // >
+    else if (ch === 34) rep = '&quot;'; // "
+    else if (ch === 39) rep = '&#39;';  // '
+    else continue;
+    if (i > last) out += str.slice(last, i);
+    out += rep;
+    last = i + 1;
+  }
+  if (last === 0) return str;
+  if (last < str.length) out += str.slice(last);
+  return out;
+}
+
+/**
+ * Escape HTML attribute values (same full 5-char entity set).
+ * @param {string} str
+ * @returns {string}
+ */
+export function escapeAttr(str) {
+  return escapeHtml(str);
+}
+
+/**
+ * Convert camelCase CSS property name to kebab-case (preserving `--custom-props`).
+ * @param {string} name
+ * @returns {string}
+ */
+export function toCssPropName(name) {
+  if (name.startsWith('--')) return name;
+  return name.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase());
+}
+
+/**
+ * Format a CSS property value (adding `px` to non-zero numbers for dimensional properties).
+ * @param {string} prop
+ * @param {unknown} val
+ * @returns {string}
+ */
+export function formatCssValue(prop, val) {
+  if (val === null || val === undefined || val === false) return '';
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return '';
+    if (val === 0 || prop.startsWith('--') || UNITLESS_CSS_PROPS.has(prop)) {
+      return String(val);
+    }
+    return `${val}px`;
+  }
+  const str = coerceAttrString(val);
+  return str === null ? '' : str;
+}
+
+/**
+ * Normalize an attribute name using standard aliases while preserving SVG case-sensitivity.
+ * @param {string} name
+ * @returns {string}
+ */
+export function normalizeAttrName(name) {
+  return ATTR_ALIASES.get(name) ?? name;
+}
+
+/**
+ * Determine if a prop name represents an event listener (`onClick`, `onclick`, etc.).
+ * @param {string} name
+ * @returns {boolean}
+ */
+export function isEventProp(name) {
+  return name.length > 2 && (name[0] === 'o' || name[0] === 'O') && (name[1] === 'n' || name[1] === 'N');
+}
+
+/**
+ * Extract DOM event name and capture flag from an `on*` prop name.
+ * @param {string} propName
+ * @returns {{ eventName: string, capture: boolean }}
+ */
+export function parseEventProp(propName) {
+  let raw = propName.slice(2);
+  let capture = false;
+  if (raw.length > 7 && raw.endsWith('Capture')) {
+    capture = true;
+    raw = raw.slice(0, -7);
+  }
+  let eventName = raw.toLowerCase();
+  if (eventName === 'doubleclick') eventName = 'dblclick';
+  return { eventName, capture };
+}
+
+// ---------------------------------------------------------------------------
+// DOM Attribute, Style, Ref, Event & Stylesheet Helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Set a DOM attribute, using `setAttributeNS` with XLink namespace for `xlink:href`.
+ * @param {any} el
+ * @param {string} attrName
+ * @param {string} value
+ */
+export function setDomAttr(el, attrName, value) {
+  if (attrName.toLowerCase() === 'xlink:href' && typeof el.setAttributeNS === 'function') {
+    el.setAttributeNS(XLINK_NS, 'xlink:href', value);
+  } else {
+    el.setAttribute(attrName, value);
+  }
+}
+
+/**
+ * Remove a DOM attribute (including XLink namespaced attribute for `xlink:href`).
+ * @param {any} el
+ * @param {string} attrName
+ */
+export function removeDomAttr(el, attrName) {
+  if (attrName.toLowerCase() === 'xlink:href' && typeof el.removeAttributeNS === 'function') {
+    el.removeAttributeNS(XLINK_NS, 'href');
+  }
+  el.removeAttribute(attrName);
+}
+
+/**
+ * Create a DOM element in the right namespace (HTML or SVG).
+ * @param {any} doc
+ * @param {string} tag
+ * @param {boolean} isSvg
+ */
+export function createDomElement(doc, tag, isSvg) {
+  if (isSvg && typeof doc.createElementNS === 'function') {
+    return doc.createElementNS(SVG_NS, tag);
+  }
+  return doc.createElement(tag);
+}
+
+/**
+ * Resolve a `<Portal target={...}>` target into a DOM container element (or null).
+ * Defaults to `doc.body` when `target` is omitted/`undefined`.
+ * @param {any} target
+ * @param {any} doc
+ * @returns {any}
+ */
+export function resolvePortalTarget(target, doc) {
+  if (target === null) return null;
+  if (typeof target === 'string') {
+    if (doc && typeof doc.querySelector === 'function') {
+      return doc.querySelector(target);
+    }
+    return null;
+  }
+  if (target && typeof target === 'object' && typeof target.insertBefore === 'function') {
+    return target;
+  }
+  return doc ? doc.body || null : null;
+}
+
+/**
+ * Attach or clear a DOM ref (object `{ current }` or callback function).
+ * @param {any} ref
+ * @param {any} value
+ */
+export function applyRef(ref, value) {
+  if (!ref) return;
+  if (typeof ref === 'function') {
+    ref(value);
+  } else if (typeof ref === 'object' && 'current' in ref) {
+    ref.current = value;
+  }
+}
+
+/**
+ * Apply or update a single DOM event listener using a stable proxy wrapper
+ * batched via `batch()` so multiple updates in one handler coalesce into one render.
+ * @param {any} el
+ * @param {string} propName
+ * @param {unknown} nextHandler
+ */
+export function setEventProp(el, propName, nextHandler) {
+  const { eventName, capture } = parseEventProp(propName);
+  const key = capture ? `${eventName}:capture` : eventName;
+  /** @type {Map<string, { fn: Function, proxy: Function, eventName: string, capture: boolean }>} */
+  let map = el._rcEvents;
+
+  if (typeof nextHandler !== 'function') {
+    if (map && map.has(key)) {
+      const entry = map.get(key);
+      if (entry) {
+        el.removeEventListener(entry.eventName, entry.proxy, entry.capture);
+        map.delete(key);
+      }
+    }
+    return;
+  }
+
+  if (!map) {
+    map = new Map();
+    el._rcEvents = map;
+  }
+
+  const existing = map.get(key);
+  if (existing) {
+    existing.fn = nextHandler;
+    return;
+  }
+
+  const entry = {
+    fn: nextHandler,
+    eventName,
+    capture,
+    /** @param {any} evt */
+    proxy(evt) {
+      return batch(() => entry.fn(evt));
+    },
+  };
+  map.set(key, entry);
+  el.addEventListener(eventName, entry.proxy, capture);
+}
+
+/**
+ * Remove all tracked event listeners from a DOM element during unmount.
+ * @param {any} el
+ */
+export function removeAllEventListeners(el) {
+  /** @type {Map<string, { fn: Function, proxy: Function, eventName: string, capture: boolean }> | undefined} */
+  const map = el._rcEvents;
+  if (!map) return;
+  for (const entry of map.values()) {
+    el.removeEventListener(entry.eventName, entry.proxy, entry.capture);
+  }
+  map.clear();
+}
+
+/**
+ * Patch the `style` attribute/object on a DOM element.
+ * @param {any} el
+ * @param {unknown} prevStyle
+ * @param {unknown} nextStyle
+ */
+export function patchStyle(el, prevStyle, nextStyle) {
+  if (nextStyle === prevStyle) return;
+
+  if (nextStyle == null || nextStyle === false || nextStyle === '') {
+    el.removeAttribute('style');
+    return;
+  }
+
+  if (typeof nextStyle === 'string') {
+    el.setAttribute('style', nextStyle);
+    return;
+  }
+
+  if (typeof nextStyle === 'object') {
+    if (typeof prevStyle === 'string') {
+      el.removeAttribute('style');
+    } else if (prevStyle && typeof prevStyle === 'object') {
+      const prevKeys = Object.keys(prevStyle);
+      for (let i = 0; i < prevKeys.length; i++) {
+        const key = prevKeys[i];
+        if (!Object.prototype.hasOwnProperty.call(nextStyle, key)) {
+          const cssName = toCssPropName(key);
+          if (el.style && typeof el.style.removeProperty === 'function') {
+            el.style.removeProperty(cssName);
+          } else if (el.style) {
+            el.style[key] = '';
+          }
+        }
+      }
+    }
+
+    const nextKeys = Object.keys(nextStyle);
+    for (let i = 0; i < nextKeys.length; i++) {
+      const key = nextKeys[i];
+      const val = /** @type {Record<string, any>} */ (nextStyle)[key];
+      const prevVal =
+        prevStyle && typeof prevStyle === 'object' && Object.prototype.hasOwnProperty.call(prevStyle, key)
+          ? /** @type {Record<string, any>} */ (prevStyle)[key]
+          : undefined;
+      if (val === prevVal) continue;
+      const cssName = toCssPropName(key);
+      if (!VALID_CSS_PROP_RE.test(cssName)) continue;
+      const formatted = formatCssValue(key, val);
+      if (el.style && typeof el.style.setProperty === 'function') {
+        if (formatted === '') {
+          el.style.removeProperty(cssName);
+        } else if (IMPORTANT_RE.test(formatted)) {
+          const cleanVal = formatted.replace(IMPORTANT_RE, '').trim();
+          if (cleanVal === '') {
+            el.style.removeProperty(cssName);
+          } else {
+            el.style.setProperty(cssName, cleanVal, 'important');
+          }
+        } else {
+          el.style.setProperty(cssName, formatted);
+        }
+      } else if (el.style) {
+        el.style[key] = formatted;
+      }
+    }
+  }
+}
+
+/**
+ * Set or remove a single non-event, non-style DOM prop/attribute safely.
+ * @param {any} el
+ * @param {string} tagLower
+ * @param {string} rawName
+ * @param {unknown} nextVal
+ * @param {unknown} prevVal
+ */
+export function setSingleProp(el, tagLower, rawName, nextVal, prevVal) {
+  if (isForbiddenProp(rawName)) return;
+
+  if (isEventProp(rawName)) {
+    setEventProp(el, rawName, nextVal);
+    return;
+  }
+
+  if (rawName.toLowerCase() === 'style') {
+    patchStyle(el, prevVal, nextVal);
+    return;
+  }
+
+  const attrName = normalizeAttrName(rawName);
+  const attrLower = attrName.toLowerCase();
+
+  // Security: block dangerous URL schemes on URL attributes (coerce once to prevent TOCTOU)
+  if (isUrlAttr(tagLower, attrLower)) {
+    if (nextVal == null || nextVal === false) {
+      removeDomAttr(el, attrName);
+      return;
+    }
+    const strVal = coerceAttrString(nextVal);
+    if (strVal === null || isUnsafeUrlAttrValue(tagLower, attrLower, strVal)) {
+      removeDomAttr(el, attrName);
+      return;
+    }
+    setDomAttr(el, attrName, strVal);
+    return;
+  }
+
+  // Class handling (works on both HTML & SVG elements)
+  if (attrName === 'class') {
+    if (nextVal == null || nextVal === false || nextVal === '') {
+      el.removeAttribute('class');
+    } else {
+      el.setAttribute('class', String(nextVal));
+    }
+    return;
+  }
+
+  // Form element `value` syncing (preserve uncontrolled state when value is explicitly omitted/undefined)
+  if (attrLower === 'value' && (tagLower === 'input' || tagLower === 'textarea' || tagLower === 'select' || tagLower === 'option')) {
+    if (nextVal === undefined) {
+      if (prevVal !== undefined) {
+        el.removeAttribute('value');
+      }
+      return;
+    }
+    const strVal = nextVal == null ? '' : String(nextVal);
+    if (tagLower === 'option') {
+      el.value = strVal;
+      el.setAttribute('value', strVal);
+    } else {
+      if (el.value !== strVal) {
+        el.value = strVal;
+      }
+      if (nextVal == null) {
+        el.removeAttribute('value');
+      }
+    }
+    return;
+  }
+
+  // Boolean attributes (`disabled`, `checked`, `open`, `selected`, `readonly`, `required`, etc.)
+  if (BOOLEAN_ATTRS.has(attrLower)) {
+    if (nextVal === undefined && prevVal === undefined) {
+      return;
+    }
+    const boolVal = Boolean(nextVal);
+    const domProp = BOOL_DOM_PROPS.get(attrLower) ?? attrLower;
+    if (domProp in el || attrLower === 'checked' || attrLower === 'disabled' || attrLower === 'selected' || attrLower === 'open' || attrLower === 'readonly' || attrLower === 'required') {
+      el[domProp] = boolVal;
+    }
+    if (boolVal) {
+      el.setAttribute(attrName, '');
+    } else {
+      el.removeAttribute(attrName);
+    }
+    return;
+  }
+
+  // Standard HTML / SVG / data-* / aria-* attributes
+  if (nextVal === null || nextVal === undefined || nextVal === false) {
+    el.removeAttribute(attrName);
+  } else if (nextVal === true) {
+    el.setAttribute(attrName, '');
+  } else {
+    el.setAttribute(attrName, String(nextVal));
+  }
+}
+
+/**
+ * Diff and apply props between `prevProps` and `nextProps` on a DOM element.
+ * @param {any} el
+ * @param {string} tagLower
+ * @param {Record<string, any>} prevProps
+ * @param {Record<string, any>} nextProps
+ */
+export function patchProps(el, tagLower, prevProps, nextProps) {
+  for (const key in prevProps) {
+    if (isForbiddenProp(key)) continue;
+    if (!(key in nextProps)) {
+      if (key === 'class' && 'className' in nextProps) continue;
+      if (key === 'className' && 'class' in nextProps) continue;
+      if (key.toLowerCase() === 'style' && Object.keys(nextProps).some((k) => k.toLowerCase() === 'style')) continue;
+      setSingleProp(el, tagLower, key, undefined, prevProps[key]);
+    }
+  }
+  for (const key in nextProps) {
+    if (isForbiddenProp(key)) continue;
+    const nextVal = nextProps[key];
+    const prevVal = prevProps[key];
+    const isControlledSync =
+      (key === 'value' && nextVal !== undefined && (tagLower === 'input' || tagLower === 'textarea' || tagLower === 'select')) ||
+      (key === 'checked' && nextVal !== undefined);
+    if (nextVal !== prevVal || isControlledSync) {
+      setSingleProp(el, tagLower, key, nextVal, prevVal);
+    }
+  }
+}
+
+/**
+ * Sync `<select>` value after its `<option>` children are mounted or updated.
+ * @param {any} el
+ * @param {Record<string, any>} props
+ */
+export function syncSelectValue(el, props) {
+  if (!('value' in props) || props.value === undefined) return;
+  const strVal = props.value == null ? '' : String(props.value);
+  if (el.value !== strVal) {
+    el.value = strVal;
+  }
+}
+
+/**
+ * Reference-counted stylesheet links adopted per Document so multiple apps, plugins,
+ * and `@Component({ styles })` classes share stylesheets idempotently and clean up safely.
+ * @type {WeakMap<any, Map<string, { link: any, count: number, created: boolean }>>}
+ */
+const ADOPTED_STYLES = new WeakMap();
+
+/**
+ * Idempotently adopt a stylesheet URL into `doc.head` via `<link rel="stylesheet">`.
+ * Deduped by exact `href`; blocks unsafe URL schemes.
+ * @param {any} doc
+ * @param {string} href
+ * @param {string} ownerName
+ * @param {Set<string>} ownerAdoptedHrefs
+ */
+export function adoptStylesheet(doc, href, ownerName, ownerAdoptedHrefs) {
+  if (!doc || !doc.head || typeof href !== 'string' || !href) return;
+  if (isUnsafeUrl(href)) return;
+  if (ownerAdoptedHrefs.has(href)) return;
+
+  let docMap = ADOPTED_STYLES.get(doc);
+  if (!docMap) {
+    docMap = new Map();
+    ADOPTED_STYLES.set(doc, docMap);
+  }
+
+  const existingRecord = docMap.get(href);
+  if (existingRecord) {
+    existingRecord.count++;
+    ownerAdoptedHrefs.add(href);
+    return;
+  }
+
+  const headChildren = doc.head.childNodes || [];
+  let preExistingLink = null;
+  for (let i = 0; i < headChildren.length; i++) {
+    const child = headChildren[i];
+    if (
+      child &&
+      child.nodeType === 1 &&
+      String(child.tagName).toLowerCase() === 'link' &&
+      String(child.getAttribute?.('rel') ?? '').toLowerCase() === 'stylesheet' &&
+      child.getAttribute?.('href') === href
+    ) {
+      preExistingLink = child;
+      break;
+    }
+  }
+
+  if (preExistingLink) {
+    docMap.set(href, { link: preExistingLink, count: 1, created: false });
+    ownerAdoptedHrefs.add(href);
+    return;
+  }
+
+  const link = doc.createElement('link');
+  link.setAttribute('rel', 'stylesheet');
+  link.setAttribute('href', href);
+  if (ownerName) {
+    link.setAttribute('data-resolve-plugin', ownerName);
+  }
+  doc.head.appendChild(link);
+  docMap.set(href, { link, count: 1, created: true });
+  ownerAdoptedHrefs.add(href);
+}
+
+/**
+ * Release all stylesheets adopted by a specific app or component owner on unmount.
+ * @param {any} doc
+ * @param {Set<string>} ownerAdoptedHrefs
+ */
+export function releaseStylesheets(doc, ownerAdoptedHrefs) {
+  if (!doc || ownerAdoptedHrefs.size === 0) return;
+  const docMap = ADOPTED_STYLES.get(doc);
+  if (!docMap) {
+    ownerAdoptedHrefs.clear();
+    return;
+  }
+  for (const href of ownerAdoptedHrefs) {
+    const rec = docMap.get(href);
+    if (!rec) continue;
+    rec.count--;
+    if (rec.count <= 0) {
+      if (rec.created && rec.link && rec.link.parentNode) {
+        rec.link.parentNode.removeChild(rec.link);
+      }
+      docMap.delete(href);
+    }
+  }
+  ownerAdoptedHrefs.clear();
+}

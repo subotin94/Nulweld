@@ -1,0 +1,41 @@
+{
+  "name": "@nulweld/router",
+  "version": "0.1.0",
+  "description": "Zero-dependency, signal-reactive, SSR-safe SPA router plugin for Nulweld.",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./README.md": "./README.md",
+    "./AGENTS.md": "./AGENTS.md"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "README.md",
+    "AGENTS.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {},
+  "peerDependencies": {
+    "@nulweld/web": "^0.1.0"
+  },
+  "keywords": [
+    "nulweld",
+    "router",
+    "spa",
+    "ssr",
+    "signals",
+    "zero-dependency",
+    "esm"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "name": "nulweld-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Zero-dependency, native-ESM full-stack web application framework with built-in TSX & SCSS compilers, Signals, Fluent UI, Schema validation, Data Mapper ORM, and NestJS-inspired Node 24 backend",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node packages/cli/nulweld.mjs dev demo --port 3000",
+    "start:fullstack": "node packages/cli/nulweld.mjs dev demo-fullstack/web --api demo-fullstack/server/main.ts --port 3000 --api-port 4000",
+    "dev": "node packages/cli/nulweld.mjs dev demo --port 3000",
+    "build": "node packages/cli/nulweld.mjs build demo --out dist",
+    "test": "node packages/cli/nulweld.mjs test",
+    "audit": "node packages/cli/nulweld.mjs audit",
+    "sync:styles": "node packages/styles/sync-styles.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

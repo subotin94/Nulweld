@@ -1,0 +1,478 @@
+// @ts-check
+import { DatabaseSync } from 'node:sqlite';
+import { SqliteDialect } from '../dialects/sqlite-dialect.js';
+import { QueryError, TransactionError } from '../errors.js';
+import { assertSafeIdentifier, assertSafeKey } from '../utils.js';
+
+/**
+ * Normalizes JS parameters into SQLite-compatible binding values.
+ * node:sqlite accepts null, number, bigint, string, Uint8Array/Buffer.
+ * @param {unknown[] | undefined} params
+ * @returns {any[]}
+ */
+function normalizeSqliteParams(params) {
+  if (!params || params.length === 0) return [];
+  const out = new Array(params.length);
+  for (let i = 0; i < params.length; i += 1) {
+    const v = params[i];
+    if (v === undefined || v === null) {
+      out[i] = null;
+    } else if (typeof v === 'boolean') {
+      out[i] = v ? 1 : 0;
+    } else if (v instanceof Date) {
+      out[i] = v.toISOString();
+    } else if (typeof v === 'number' || typeof v === 'bigint' || typeof v === 'string' || ArrayBuffer.isView(v)) {
+      out[i] = v;
+    } else if (v instanceof ArrayBuffer) {
+      out[i] = new Uint8Array(v);
+    } else if (typeof v === 'object') {
+      out[i] = JSON.stringify(v);
+    } else {
+      out[i] = String(v);
+    }
+  }
+  return out;
+}
+
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+/**
+ * Converts a node:sqlite null-prototype row object into a safe standard plain object.
+ * Safe-range BigInts become JS numbers; out-of-range 64-bit BigInts stay exact BigInts.
+ * @param {Record<string, unknown>} rawRow
+ * @returns {Record<string, unknown>}
+ */
+function normalizeRow(rawRow) {
+  /** @type {Record<string, unknown>} */
+  const row = {};
+  for (const key of Object.keys(rawRow)) {
+    assertSafeKey(key);
+    const val = rawRow[key];
+    if (typeof val === 'bigint' && val >= MIN_SAFE_BIGINT && val <= MAX_SAFE_BIGINT) {
+      row[key] = Number(val);
+    } else {
+      row[key] = val;
+    }
+  }
+  return row;
+}
+
+/**
+ * Connection wrapper implementing DriverConnection for SqliteDriver.
+ */
+class SqliteConnection {
+  /**
+   * @param {SqliteDriver} driver
+   */
+  constructor(driver) {
+    this._driver = driver;
+    this._released = false;
+  }
+
+  _assertOpen() {
+    if (this._released) {
+      throw new TransactionError('Cannot use a released SQLite connection.');
+    }
+  }
+
+  /**
+   * @param {string} sql
+   * @param {unknown[]} [params]
+   * @param {Record<string, unknown>} [opts]
+   */
+  async query(sql, params = [], opts = {}) {
+    this._assertOpen();
+    return this._driver._runQueryDirect(sql, params, opts);
+  }
+
+  /**
+   * @param {string} sql
+   * @param {unknown[]} [params]
+   * @param {Record<string, unknown>} [opts]
+   */
+  async execute(sql, params = [], opts = {}) {
+    this._assertOpen();
+    return this._driver._runExecuteDirect(sql, params, opts);
+  }
+
+  /**
+   * @param {{ immediate?: boolean }} [opts]
+   */
+  async begin(opts = {}) {
+    this._assertOpen();
+    this._driver._execRaw(opts.immediate ? 'BEGIN IMMEDIATE' : 'BEGIN');
+  }
+
+  async commit() {
+    this._assertOpen();
+    this._driver._execRaw('COMMIT');
+  }
+
+  async rollback() {
+    this._assertOpen();
+    this._driver._execRaw('ROLLBACK');
+  }
+
+  /**
+   * @param {string} name
+   */
+  async savepoint(name) {
+    this._assertOpen();
+    const safe = assertSafeIdentifier(name);
+    this._driver._execRaw(`SAVEPOINT ${this._driver.dialect.quoteIdent(safe)}`);
+  }
+
+  /**
+   * @param {string} name
+   */
+  async releaseSavepoint(name) {
+    this._assertOpen();
+    const safe = assertSafeIdentifier(name);
+    this._driver._execRaw(`RELEASE SAVEPOINT ${this._driver.dialect.quoteIdent(safe)}`);
+  }
+
+  /**
+   * @param {string} name
+   */
+  async rollbackToSavepoint(name) {
+    this._assertOpen();
+    const safe = assertSafeIdentifier(name);
+    this._driver._execRaw(`ROLLBACK TO SAVEPOINT ${this._driver.dialect.quoteIdent(safe)}`);
+  }
+
+  async [Symbol.asyncDispose]() {
+    if (!this._released) {
+      this._driver.releaseConnection(this);
+    }
+  }
+
+  [Symbol.dispose]() {
+    if (!this._released) {
+      this._driver.releaseConnection(this);
+    }
+  }
+}
+
+/**
+ * Built-in zero-dependency SQLite driver backed by Node's native `node:sqlite` (`DatabaseSync`).
+ * Supports `:memory:` and persistent file databases (WAL mode, foreign keys, busy timeout, LRU prepared statement cache).
+ */
+export class SqliteDriver {
+  /**
+   * @param {{
+   *   database?: string,
+   *   filename?: string,
+   *   wal?: boolean,
+   *   foreignKeys?: boolean,
+   *   busyTimeoutMs?: number,
+   *   maxCachedStatements?: number,
+   * }} [options]
+   */
+  constructor(options = {}) {
+    this.options = {
+      database: options.database ?? options.filename ?? ':memory:',
+      wal: options.wal ?? true,
+      foreignKeys: options.foreignKeys ?? true,
+      busyTimeoutMs: options.busyTimeoutMs ?? 5000,
+      maxCachedStatements: options.maxCachedStatements ?? 256,
+    };
+    this.dialect = new SqliteDialect();
+    /** @type {DatabaseSync | null} */
+    this._db = null;
+    /** @type {Map<string, any>} */
+    this._stmtCache = new Map();
+    /** @type {boolean} */
+    this._locked = false;
+    /** @type {Array<() => void>} */
+    this._waitQueue = [];
+  }
+
+  get isConnected() {
+    return this._db !== null;
+  }
+
+  /**
+   * Returns current number of cached prepared statements.
+   */
+  get statementCacheSize() {
+    return this._stmtCache.size;
+  }
+
+  /**
+   * Opens the SQLite database and configures recommended pragmas.
+   */
+  async connect() {
+    if (this._db) return;
+    const dbPath = this.options.database;
+    this._db = new DatabaseSync(dbPath);
+    if (this.options.foreignKeys) {
+      this._db.exec('PRAGMA foreign_keys = ON');
+    }
+    if (this.options.busyTimeoutMs > 0) {
+      this._db.exec(`PRAGMA busy_timeout = ${Math.trunc(this.options.busyTimeoutMs)}`);
+    }
+    const isMemory = dbPath === ':memory:' || dbPath.startsWith('file::memory:');
+    if (!isMemory && this.options.wal) {
+      this._db.exec('PRAGMA journal_mode = WAL');
+    }
+  }
+
+  /**
+   * Closes the SQLite database and clears the prepared statement cache.
+   */
+  async close() {
+    this._closeSync();
+  }
+
+  /**
+   * Synchronous close helper for [Symbol.dispose]().
+   */
+  _closeSync() {
+    this._stmtCache.clear();
+    if (this._db) {
+      try {
+        this._db.close();
+      } finally {
+        this._db = null;
+      }
+    }
+    this._locked = false;
+    const queued = this._waitQueue.splice(0);
+    for (const wake of queued) {
+      wake();
+    }
+  }
+
+  /**
+   * Ensures database is connected before executing SQL.
+   * @returns {DatabaseSync}
+   */
+  _requireDb() {
+    if (!this._db) {
+      throw new QueryError('SqliteDriver is not connected. Call connect() or dataSource.initialize() first.');
+    }
+    return this._db;
+  }
+
+  /**
+   * Retrieves or compiles an LRU-cached prepared statement.
+   * @param {string} sql
+   * @returns {any}
+   */
+  _prepare(sql) {
+    const db = this._requireDb();
+    const cached = this._stmtCache.get(sql);
+    if (cached) {
+      // Refresh LRU order
+      this._stmtCache.delete(sql);
+      this._stmtCache.set(sql, cached);
+      return cached;
+    }
+    const stmt = db.prepare(sql);
+    if (typeof stmt.setReadBigInts === 'function') {
+      stmt.setReadBigInts(true);
+    }
+    if (this.options.maxCachedStatements > 0) {
+      if (this._stmtCache.size >= this.options.maxCachedStatements) {
+        const oldestKey = this._stmtCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          this._stmtCache.delete(oldestKey);
+        }
+      }
+      this._stmtCache.set(sql, stmt);
+    }
+    return stmt;
+  }
+
+  /**
+   * Clears cached prepared statements (e.g., after DDL schema alterations).
+   */
+  clearStatementCache() {
+    this._stmtCache.clear();
+  }
+
+  /**
+   * Executes a raw non-parameterized SQL statement (e.g., BEGIN/COMMIT/DDL).
+   * @param {string} sql
+   */
+  _execRaw(sql) {
+    const db = this._requireDb();
+    try {
+      db.exec(sql);
+    } catch (err) {
+      throw new QueryError(`SQLite error: ${err instanceof Error ? err.message : String(err)}`, {
+        sql,
+        params: [],
+        cause: err,
+      });
+    }
+  }
+
+  /**
+   * Internal query execution without acquiring the connection mutex (used by active connections & top-level queries).
+   * @param {string} sql
+   * @param {unknown[]} [params]
+   * @param {Record<string, unknown>} [opts]
+   * @returns {{ rows: Record<string, unknown>[], rowCount: number, insertId?: number | bigint, fields?: Array<{ name: string, type: string | null }> }}
+   */
+  _runQueryDirect(sql, params = [], opts = {}) {
+    if (opts && /** @type {any} */ (opts).signal?.aborted) {
+      throw new QueryError('Query aborted via AbortSignal', { sql, params });
+    }
+    const bound = normalizeSqliteParams(params);
+    try {
+      const stmt = this._prepare(sql);
+      const cols = typeof stmt.columns === 'function' ? stmt.columns() : [];
+      if (cols.length > 0) {
+        const rawRows = stmt.all(...bound);
+        const rows = rawRows.map((r) => normalizeRow(/** @type {Record<string, unknown>} */ (r)));
+        const fields = cols.map((c) => ({ name: c.name, type: c.type ?? null }));
+        return { rows, rowCount: rows.length, fields };
+      }
+      const info = stmt.run(...bound);
+      const rowCount = Number(info.changes ?? 0);
+      const insertId = info.lastInsertRowid;
+      // Clear cache after DDL changes so SQLite schema cookies stay fresh
+      if (/^\s*(CREATE|ALTER|DROP)\s/i.test(sql)) {
+        this._stmtCache.clear();
+      }
+      return { rows: [], rowCount, insertId, fields: [] };
+    } catch (err) {
+      throw new QueryError(`SQLite query failed: ${err instanceof Error ? err.message : String(err)}`, {
+        sql,
+        params,
+        cause: err,
+      });
+    }
+  }
+
+  /**
+   * Internal execute helper returning `{ rowCount, insertId }`.
+   * @param {string} sql
+   * @param {unknown[]} [params]
+   * @param {Record<string, unknown>} [opts]
+   * @returns {{ rowCount: number, insertId?: number | bigint }}
+   */
+  _runExecuteDirect(sql, params = [], opts = {}) {
+    if (opts && /** @type {any} */ (opts).signal?.aborted) {
+      throw new QueryError('Query aborted via AbortSignal', { sql, params });
+    }
+    const bound = normalizeSqliteParams(params);
+    try {
+      const stmt = this._prepare(sql);
+      const info = stmt.run(...bound);
+      if (/^\s*(CREATE|ALTER|DROP)\s/i.test(sql)) {
+        this._stmtCache.clear();
+      }
+      return {
+        rowCount: Number(info.changes ?? 0),
+        insertId: info.lastInsertRowid,
+      };
+    } catch (err) {
+      throw new QueryError(`SQLite execute failed: ${err instanceof Error ? err.message : String(err)}`, {
+        sql,
+        params,
+        cause: err,
+      });
+    }
+  }
+
+  /**
+   * Executes a parameterized query.
+   * @param {string} sql
+   * @param {unknown[]} [params]
+   * @param {Record<string, unknown>} [opts]
+   */
+  async query(sql, params = [], opts = {}) {
+    if (!this._locked) {
+      return this._runQueryDirect(sql, params, opts);
+    }
+    const conn = await this.acquireConnection();
+    try {
+      return await conn.query(sql, params, opts);
+    } finally {
+      this.releaseConnection(conn);
+    }
+  }
+
+  /**
+   * Executes a parameterized non-SELECT statement.
+   * @param {string} sql
+   * @param {unknown[]} [params]
+   * @param {Record<string, unknown>} [opts]
+   */
+  async execute(sql, params = [], opts = {}) {
+    if (!this._locked) {
+      return this._runExecuteDirect(sql, params, opts);
+    }
+    const conn = await this.acquireConnection();
+    try {
+      return await conn.execute(sql, params, opts);
+    } finally {
+      this.releaseConnection(conn);
+    }
+  }
+
+  /**
+   * Acquires exclusive access to the SQLite connection (serializing concurrent transactions cleanly).
+   * @returns {Promise<SqliteConnection>}
+   */
+  async acquireConnection() {
+    this._requireDb();
+    if (this._locked) {
+      await new Promise((resolve) => {
+        this._waitQueue.push(/** @type {() => void} */ (resolve));
+      });
+      this._requireDb();
+    }
+    this._locked = true;
+    return new SqliteConnection(this);
+  }
+
+  /**
+   * Releases an acquired connection and wakes the next queued waiter.
+   * @param {SqliteConnection} conn
+   */
+  releaseConnection(conn) {
+    if (!conn || conn._released) return;
+    conn._released = true;
+    const next = this._waitQueue.shift();
+    if (next) {
+      next();
+    } else {
+      this._locked = false;
+    }
+  }
+
+  /**
+   * Pings the SQLite database.
+   * @returns {Promise<boolean>}
+   */
+  async ping() {
+    if (!this._db) return false;
+    try {
+      const res = await this.query('SELECT 1 AS ok');
+      return res.rows.length === 1 && Number(res.rows[0].ok) === 1;
+    } catch {
+      return false;
+    }
+  }
+
+  async [Symbol.asyncDispose]() {
+    await this.close();
+  }
+
+  [Symbol.dispose]() {
+    this._closeSync();
+  }
+}
+
+/**
+ * Factory for SqliteDriver.
+ * @param {ConstructorParameters<typeof SqliteDriver>[0]} [options]
+ * @returns {SqliteDriver}
+ */
+export function createSqliteDriver(options = {}) {
+  return new SqliteDriver(options);
+}

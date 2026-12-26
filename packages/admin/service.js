@@ -1,0 +1,1383 @@
+// @ts-check
+/**
+ * Core `@nulweld/admin` runtime service (`AdminService`):
+ * - Explicit resource registry (unlisted entities strictly unreachable -> 404)
+ * - Server-side SQL projection excluding `hiddenFields`
+ * - Server-side `readOnlyFields` & `hiddenFields` stripping before validation/mutation
+ * - Per-resource RBAC (`canView`, `canCreate`, `canEdit`, `canDelete`, `canRestore`) & action RBAC
+ * - Search, allowlisted sorting, column filtering, pagination, soft-delete trash & restore
+ * - Lifecycle hooks (`before*`/`after*`) and structured `onAudit` dispatch
+ * Zero external dependencies.
+ */
+
+import { DataSource, and, eq, ilike, inList, isNotNull, isNull, or } from '../orm/index.js';
+import {
+  BadRequestException,
+  ConflictException,
+  DATA_SOURCE_TOKEN,
+  ForbiddenException,
+  HttpException,
+  InternalServerErrorException,
+  Logger,
+  ModuleRef,
+  NotFoundException,
+  assertNoPrototypePollution,
+  createToken,
+  inject,
+  normalizePath,
+  safeJsonParse,
+  validateWithSchema,
+} from '../server/index.js';
+import {
+  AdminSecurityError,
+  assertAdminAuthConfig,
+  assertAdminMutationCsrf,
+  assertQuerySafe,
+  assertRequestPathSafe,
+  assertSafeAdminKey,
+  assertSafeRouteSegment,
+  resolveEffectiveBasePath,
+  sanitizeAndStripInput,
+  sanitizeUserSummary,
+} from './security.js';
+import {
+  coercePrimaryKey,
+  humanizeLabel,
+  inferFieldWidget,
+  normalizeAdminPages,
+  normalizeAdminResource,
+  sanitizeActionResult,
+  sanitizeRecordForResponse,
+  serializeJsonValue,
+} from './resource.js';
+
+export const ADMIN_OPTIONS = createToken('ADMIN_OPTIONS');
+
+const RESERVED_LIST_QUERY_KEYS = Object.freeze(
+  new Set([
+    'page',
+    'pageSize',
+    'limit',
+    'search',
+    'q',
+    'sortBy',
+    'sortDir',
+    'withDeleted',
+    'onlyDeleted',
+    'filters',
+  ])
+);
+
+/**
+ * Parse a query boolean flag (`'true'`, `'1'`, `true`).
+ * @param {any} value
+ * @returns {boolean}
+ */
+function parseQueryBool(value) {
+  if (value === true) return true;
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    return lower === 'true' || lower === '1';
+  }
+  return false;
+}
+
+const MAX_FILTER_ARRAY_ITEMS = 200;
+
+/**
+ * Coerce a single filter value to match a column's ORM kind.
+ * Strictly rejects non-primitive objects/functions/symbols with `400 BadRequestException`.
+ * @param {any} colDef
+ * @param {any} rawValue
+ * @returns {any}
+ */
+function coerceFilterScalar(colDef, rawValue) {
+  if (rawValue === null || rawValue === '__null__') return null;
+  if (
+    typeof rawValue === 'object' ||
+    typeof rawValue === 'function' ||
+    typeof rawValue === 'symbol'
+  ) {
+    throw new BadRequestException(
+      `Invalid filter value for "${colDef.propertyName}": expected a scalar value.`
+    );
+  }
+  const str = typeof rawValue === 'string' ? rawValue : String(rawValue);
+  switch (colDef.kind) {
+    case 'boolean': {
+      const lower = str.trim().toLowerCase();
+      if (lower === 'true' || lower === '1') return true;
+      if (lower === 'false' || lower === '0') return false;
+      throw new BadRequestException(`Invalid boolean filter value "${str}" for "${colDef.propertyName}"`);
+    }
+    case 'int': {
+      const n = Number(str.trim());
+      if (!Number.isSafeInteger(n)) {
+        throw new BadRequestException(`Invalid integer filter value "${str}" for "${colDef.propertyName}"`);
+      }
+      return n;
+    }
+    case 'float': {
+      const n = Number(str.trim());
+      if (!Number.isFinite(n)) {
+        throw new BadRequestException(`Invalid numeric filter value "${str}" for "${colDef.propertyName}"`);
+      }
+      return n;
+    }
+    case 'bigint': {
+      try {
+        return BigInt(str.trim());
+      } catch {
+        throw new BadRequestException(`Invalid bigint filter value "${str}" for "${colDef.propertyName}"`);
+      }
+    }
+    default:
+      return str;
+  }
+}
+
+/**
+ * Map database constraint violations (`UNIQUE`, `FOREIGN KEY`, `NOT NULL`, `CHECK`)
+ * into clean RFC 9457 `409 Conflict` / `400 Bad Request` exceptions without leaking raw SQL.
+ * Preserves existing `HttpException`, `OptimisticLockError`, `SchemaValidationError`, and `EntityNotFoundError`.
+ *
+ * @param {unknown} err
+ * @param {any} resource
+ * @returns {never}
+ */
+function rethrowMappedDatabaseError(err, resource) {
+  if (err instanceof HttpException) {
+    throw err;
+  }
+  if (err && typeof err === 'object') {
+    const anyErr = /** @type {any} */ (err);
+    if (
+      anyErr.name === 'OptimisticLockError' ||
+      anyErr.name === 'SchemaValidationError' ||
+      anyErr.name === 'EntityNotFoundError'
+    ) {
+      throw err;
+    }
+
+    const codes = [
+      anyErr.code,
+      anyErr.errcode,
+      anyErr.errno,
+      anyErr.cause?.code,
+      anyErr.cause?.errcode,
+      anyErr.cause?.errno,
+    ]
+      .filter((c) => c !== undefined && c !== null)
+      .map((c) => String(c).toUpperCase());
+
+    const combinedMsg = [anyErr.message, anyErr.cause?.message]
+      .filter((m) => typeof m === 'string')
+      .join(' ');
+
+    const isUnique =
+      codes.some((c) => c === '23505' || c === 'SQLITE_CONSTRAINT_UNIQUE' || c === 'SQLITE_CONSTRAINT_PRIMARYKEY' || c === 'ER_DUP_ENTRY' || c === '1062') ||
+      /\b(?:UNIQUE|PRIMARY KEY)\s+constraint\s+failed\b/i.test(combinedMsg) ||
+      /\bduplicate\s+key\s+value\s+violates\s+unique\s+constraint\b/i.test(combinedMsg) ||
+      /\bDuplicate\s+entry\b/i.test(combinedMsg);
+
+    if (isUnique) {
+      throw new ConflictException(`A conflicting record already exists in "${resource.slug}".`, {
+        title: 'Unique Constraint Conflict',
+        type: 'https://nulweld.dev/errors/conflict',
+        cause: err,
+      });
+    }
+
+    const isForeignKey =
+      codes.some((c) => c === '23503' || c === 'SQLITE_CONSTRAINT_FOREIGNKEY' || c === 'ER_NO_REFERENCED_ROW' || c === 'ER_NO_REFERENCED_ROW_2' || c === 'ER_ROW_IS_REFERENCED' || c === 'ER_ROW_IS_REFERENCED_2' || c === '1451' || c === '1452') ||
+      /\bFOREIGN\s+KEY\s+constraint\s+failed\b/i.test(combinedMsg) ||
+      /\bviolates\s+foreign\s+key\s+constraint\b/i.test(combinedMsg) ||
+      /\bforeign\s+key\s+constraint\s+fails\b/i.test(combinedMsg);
+
+    if (isForeignKey) {
+      throw new ConflictException(`Operation violates a foreign-key constraint on "${resource.slug}".`, {
+        title: 'Foreign Key Conflict',
+        type: 'https://nulweld.dev/errors/conflict',
+        cause: err,
+      });
+    }
+
+    const isConstraint =
+      codes.some((c) => c === '23502' || c === '23514' || c === 'SQLITE_CONSTRAINT_NOTNULL' || c === 'SQLITE_CONSTRAINT_CHECK') ||
+      /\b(?:NOT NULL|CHECK)\s+constraint\s+failed\b/i.test(combinedMsg);
+
+    if (isConstraint) {
+      throw new BadRequestException(`Database constraint validation failed on "${resource.slug}".`, {
+        title: 'Constraint Violation',
+        cause: err,
+      });
+    }
+  }
+  throw err;
+}
+
+/**
+ * Core injectable Admin Service powering all `@nulweld/admin` REST endpoints and metadata introspection.
+ */
+export class AdminService {
+  constructor() {
+    this.options = inject(ADMIN_OPTIONS);
+    this._injectedDataSource =
+      inject(DATA_SOURCE_TOKEN, { optional: true }) ||
+      inject(DataSource, { optional: true }) ||
+      null;
+    this._moduleRef = inject(ModuleRef, { optional: true }) || null;
+    this._logger = inject(Logger, { optional: true }) || null;
+
+    this.basePath = normalizePath(this.options.path || '/admin');
+    this.title = String(this.options.title || 'Nulweld Admin');
+    this.defaultPageSize = Math.max(1, Math.min(200, Number(this.options.defaultPageSize) || 25));
+    this.maxPageSize = Math.max(this.defaultPageSize, Math.min(500, Number(this.options.maxPageSize) || 100));
+    this.maxPage = Math.max(1, Math.min(1_000_000, Number(this.options.maxPage) || 100_000));
+    this.maxBulkIds = Math.max(1, Math.min(10_000, Number(this.options.maxBulkIds) || 100));
+    this.onAudit = typeof this.options.onAudit === 'function' ? this.options.onAudit : null;
+
+    /** @type {Array<any>} */
+    this.resources = [];
+    /** @type {Map<string, any>} */
+    this.resourcesBySlug = new Map();
+    /** @type {Map<string, any>} */
+    this.resourcesByTable = new Map();
+    /** @type {Map<string, any>} */
+    this.resourcesByEntityName = new Map();
+
+    const rawResources = Array.isArray(this.options.resources) ? this.options.resources : [];
+    for (const rawRes of rawResources) {
+      const normalized = normalizeAdminResource(rawRes);
+      if (this.resourcesBySlug.has(normalized.slug)) {
+        throw new AdminSecurityError(
+          `Duplicate admin resource slug "${normalized.slug}". Specify a unique \`slug\` in defineAdminResource().`,
+          'ADMIN_DUPLICATE_RESOURCE'
+        );
+      }
+      this.resources.push(normalized);
+      this.resourcesBySlug.set(normalized.slug, normalized);
+      this.resourcesByTable.set(normalized.table, normalized);
+      this.resourcesByEntityName.set(normalized.name, normalized);
+    }
+
+    this.pages = normalizeAdminPages(this.options.pages || []);
+  }
+
+  /**
+   * Lifecycle guard: re-verify mandatory auth config during module initialization
+   * (prevents NODE_ENV toggling between `forRoot()` and `createServer()`).
+   */
+  onModuleInit() {
+    assertAdminAuthConfig(this.options);
+    if (!this.options.authGuard && this.options.allowUnauthenticatedDevOnly && this._logger) {
+      this._logger.warn(
+        '@nulweld/admin running with allowUnauthenticatedDevOnly: true (development mode only — NEVER deploy without authGuard).'
+      );
+    }
+  }
+
+  /**
+   * Resolve the active `@nulweld/orm` DataSource.
+   * @returns {any}
+   */
+  getDataSource() {
+    const ds =
+      this.options.dataSource ||
+      this._injectedDataSource ||
+      this._moduleRef?.get(DATA_SOURCE_TOKEN, { strict: false, optional: true }) ||
+      this._moduleRef?.get(DataSource, { strict: false, optional: true }) ||
+      null;
+    if (!ds) {
+      throw new InternalServerErrorException(
+        'AdminModule requires a configured @nulweld/orm DataSource. Import OrmModule.forRoot(...) or pass `dataSource` to AdminModule.forRoot(...).'
+      );
+    }
+    return ds;
+  }
+
+  /**
+   * Look up a registered Admin resource strictly from the explicit opt-in registry.
+   * Unregistered slugs ALWAYS return 404 Not Found.
+   * @param {string} rawSlug
+   */
+  getResourceOrFail(rawSlug) {
+    const slug = assertSafeRouteSegment(rawSlug, 'resource slug');
+    const resource = this.resourcesBySlug.get(slug);
+    if (!resource) {
+      throw new NotFoundException(`Admin resource "${slug}" is not registered.`);
+    }
+    return resource;
+  }
+
+  /**
+   * Evaluate a per-resource permission hook (`canView`, `canCreate`, `canEdit`, `canDelete`, `canRestore`).
+   * - If a resource does NOT configure a `permissions` object at all (e.g., bare entity governed solely by `authGuard`),
+   *   all permissions default to `true`.
+   * - Once a resource configures ANY entry in `permissions`, omitted keys fail CLOSED (`false`),
+   *   except `canRestore` which sensibly inherits `canEdit` (or `canDelete` if `canEdit` is omitted).
+   * @param {any} resource
+   * @param {'canView' | 'canCreate' | 'canEdit' | 'canDelete' | 'canRestore'} permKey
+   * @param {any} ctx
+   * @returns {Promise<boolean>}
+   */
+  async evaluatePermission(resource, permKey, ctx) {
+    const perms = resource.permissions || {};
+    const hasConfig = Boolean(resource.hasPermissionsConfig || Object.keys(perms).length > 0);
+    const check = perms[permKey];
+
+    if (check === undefined) {
+      if (!hasConfig) return true;
+      if (permKey === 'canRestore') {
+        if (perms.canEdit !== undefined) {
+          return this.evaluatePermission(resource, 'canEdit', ctx);
+        }
+        if (perms.canDelete !== undefined) {
+          return this.evaluatePermission(resource, 'canDelete', ctx);
+        }
+      }
+      return false;
+    }
+    if (typeof check === 'boolean') return check;
+    if (typeof check === 'function') {
+      return Boolean(await check(ctx));
+    }
+    return false;
+  }
+
+  /**
+   * Assert a per-resource permission or throw `403 Forbidden`.
+   * @param {any} resource
+   * @param {'canView' | 'canCreate' | 'canEdit' | 'canDelete' | 'canRestore'} permKey
+   * @param {any} ctx
+   */
+  async assertPermission(resource, permKey, ctx) {
+    const allowed = await this.evaluatePermission(resource, permKey, ctx);
+    if (!allowed) {
+      throw new ForbiddenException(`Permission denied (${permKey}) for admin resource "${resource.slug}".`);
+    }
+  }
+
+  /**
+   * Evaluate permission for a custom action:
+   * - Requires `canView` on the resource so unviewable records cannot be accessed via custom actions.
+   * - Uses `action.permission` if provided, else falls back to `canEdit`.
+   * @param {any} resource
+   * @param {any} action
+   * @param {any} ctx
+   * @returns {Promise<boolean>}
+   */
+  async evaluateActionPermission(resource, action, ctx) {
+    const canView = await this.evaluatePermission(resource, 'canView', ctx);
+    if (!canView) return false;
+    if (typeof action.permission === 'boolean') {
+      return action.permission;
+    }
+    if (typeof action.permission === 'function') {
+      return Boolean(await action.permission(ctx));
+    }
+    return this.evaluatePermission(resource, 'canEdit', ctx);
+  }
+
+  /**
+   * Emit a structured audit entry via `onAudit` if configured.
+   * @param {{
+   *   ctx: any,
+   *   resource: any,
+   *   action: string,
+   *   recordId: any,
+   *   before: any,
+   *   after: any,
+   *   soft?: boolean,
+   * }} details
+   */
+  async _emitAudit(details) {
+    if (!this.onAudit) return;
+    /** @type {Record<string, any>} */
+    const entry = {
+      actor: sanitizeUserSummary(details.ctx?.user),
+      resource: details.resource.slug,
+      entity: details.resource.name,
+      action: details.action,
+      recordId: serializeJsonValue(details.recordId),
+      before: details.before,
+      after: details.after,
+      timestamp: new Date().toISOString(),
+      requestId: details.ctx?.requestId || null,
+    };
+    if (details.soft !== undefined) {
+      entry.soft = Boolean(details.soft);
+    }
+    await this.onAudit(entry);
+  }
+
+  /**
+   * Resolve safe batched relation labels (`{ [fkProp]: { [fkVal]: { id, label, slug, relation } } }`)
+   * ONLY for target entities that are explicitly registered in `resources` AND permitted by `canView`.
+   * Selects ONLY `[targetPk, targetDisplayField]` — NEVER touches target `hiddenFields` or unregistered tables!
+   *
+   * @param {any} resource
+   * @param {Array<Record<string, any>>} records
+   * @param {any} ctx
+   * @returns {Promise<Record<string, Record<string, { id: any, label: string, slug: string, relation: string }>>>}
+   */
+  async _resolveRelationLabels(resource, records, ctx) {
+    /** @type {Record<string, Record<string, { id: any, label: string, slug: string, relation: string }>>} */
+    const labelMap = {};
+    if (!Array.isArray(records) || records.length === 0) return labelMap;
+
+    const ds = this.getDataSource();
+    const rels = resource.entityMeta.relations || {};
+
+    for (const rel of Object.values(rels)) {
+      if (!(rel.kind === 'manyToOne' || (rel.kind === 'oneToOne' && rel.isOwning))) continue;
+      if (!rel.foreignKey) continue;
+
+      const resolved = resource.entityMeta.resolveRelation(rel.propertyName);
+      if (!resolved || !resolved.fkCol || !resolved.targetMeta) continue;
+      const fkProp = resolved.fkCol.propertyName;
+      if (resource.hiddenFields.has(fkProp)) continue;
+
+      // Only resolve labels for target entities explicitly registered in Admin resources
+      const targetResource =
+        this.resourcesByTable.get(resolved.targetMeta.table) ||
+        this.resourcesByEntityName.get(resolved.targetMeta.name) ||
+        null;
+      if (!targetResource) continue;
+
+      // Enforce target resource RBAC (`canView`) so unauthorized tables are never queried via relations
+      const canViewTarget = await this.evaluatePermission(targetResource, 'canView', ctx);
+      if (!canViewTarget) continue;
+
+      const fkValues = [
+        ...new Set(
+          records
+            .map((r) => r[fkProp])
+            .filter((v) => v !== null && v !== undefined && v !== '')
+        ),
+      ];
+      if (fkValues.length === 0) continue;
+
+      const targetPkProp = targetResource.pkCol.propertyName;
+      const targetDisplayProp = targetResource.displayField;
+      const selectProps = targetDisplayProp === targetPkProp ? [targetPkProp] : [targetPkProp, targetDisplayProp];
+
+      const targetRepo = ds.getRepository(targetResource.entity);
+      const targetRows = await targetRepo.find({
+        select: selectProps,
+        where: { [targetPkProp]: inList(fkValues) },
+        withDeleted: true,
+      });
+
+      /** @type {Record<string, { id: any, label: string, slug: string, relation: string }>} */
+      const byFk = {};
+      for (const tRow of targetRows) {
+        const pkVal = serializeJsonValue(tRow[targetPkProp]);
+        const displayVal = tRow[targetDisplayProp];
+        byFk[String(pkVal)] = {
+          id: pkVal,
+          label: displayVal !== null && displayVal !== undefined ? String(displayVal) : String(pkVal),
+          slug: targetResource.slug,
+          relation: rel.propertyName,
+        };
+      }
+      labelMap[fkProp] = byFk;
+    }
+
+    return labelMap;
+  }
+
+  /**
+   * Build `GET <path>/api/meta` payload for the authenticated actor.
+   * Excludes ALL `hiddenFields` completely and reflects evaluated RBAC permissions.
+   * @param {any} ctx
+   */
+  async getMeta(ctx) {
+    assertRequestPathSafe(ctx);
+    assertQuerySafe(ctx);
+
+    const serializedResources = [];
+    for (const resource of this.resources) {
+      const canView = await this.evaluatePermission(resource, 'canView', ctx);
+      // Omit unviewable resources completely to prevent leaking tables, columns, relations, actions, and component URLs
+      if (!canView) {
+        continue;
+      }
+
+      const [canCreate, canEdit, canDelete, canRestore] = await Promise.all([
+        this.evaluatePermission(resource, 'canCreate', ctx),
+        this.evaluatePermission(resource, 'canEdit', ctx),
+        this.evaluatePermission(resource, 'canDelete', ctx),
+        resource.softDelete ? this.evaluatePermission(resource, 'canRestore', ctx) : Promise.resolve(false),
+      ]);
+
+      // Evaluate action permissions (omit unauthorized actions from UI metadata)
+      const allowedActions = [];
+      for (const act of resource.actions) {
+        if (await this.evaluateActionPermission(resource, act, ctx)) {
+          allowedActions.push({
+            id: act.id,
+            label: act.label,
+            scope: act.scope,
+            icon: act.icon || null,
+            variant: act.variant,
+            confirm: act.confirm,
+            allowDeleted: Boolean(act.allowDeleted),
+          });
+        }
+      }
+
+      // Build safe relation descriptors (only linking to registered Admin target slugs the actor can view)
+      const relations = [];
+      /** @type {Map<string, any>} */
+      const relationByFk = new Map();
+      for (const rel of Object.values(resource.entityMeta.relations || {})) {
+        let resolved = null;
+        try {
+          resolved = resource.entityMeta.resolveRelation(rel.propertyName);
+        } catch {
+          resolved = null;
+        }
+        const fkProp = resolved?.fkCol?.propertyName || rel.foreignKey || null;
+        if (fkProp && resource.hiddenFields.has(fkProp)) continue;
+
+        const targetMeta = resolved?.targetMeta || null;
+        const targetRes = targetMeta
+          ? (this.resourcesByTable.get(targetMeta.table) || this.resourcesByEntityName.get(targetMeta.name) || null)
+          : null;
+
+        const targetCanView = targetRes ? await this.evaluatePermission(targetRes, 'canView', ctx) : false;
+
+        const relDescriptor = {
+          name: rel.propertyName,
+          kind: rel.kind,
+          foreignKey: fkProp,
+          isOwning: Boolean(rel.isOwning),
+          targetName: targetRes && targetCanView ? targetRes.name : null,
+          targetSlug: targetRes && targetCanView ? targetRes.slug : null,
+          targetLabel: targetRes && targetCanView ? targetRes.label : null,
+          targetDisplayField: targetRes && targetCanView ? targetRes.displayField : null,
+        };
+        relations.push(relDescriptor);
+        if (fkProp && (rel.kind === 'manyToOne' || (rel.kind === 'oneToOne' && rel.isOwning))) {
+          relationByFk.set(fkProp, relDescriptor);
+        }
+      }
+
+      // Build visible column descriptors (hiddenFields are 100% excluded!)
+      const columns = resource.visibleColumns.map((colDef) => {
+        const prop = colDef.propertyName;
+        const fieldCfg = resource.fields[prop] || null;
+        const isReadOnly = resource.readOnlyFields.has(prop);
+        const relInfo = relationByFk.get(prop) || null;
+        const hasRelationPicker = Boolean(relInfo && relInfo.targetSlug);
+        const widget = inferFieldWidget(colDef, isReadOnly, hasRelationPicker, fieldCfg);
+
+        return {
+          name: prop,
+          propertyName: prop,
+          label: fieldCfg?.label || humanizeLabel(prop),
+          kind: colDef.kind,
+          primary: colDef.primary,
+          autoIncrement: colDef.autoIncrement,
+          generated: colDef.generated || null,
+          nullable: colDef.nullable,
+          unique: colDef.unique,
+          hasDefault: colDef.hasDefault,
+          defaultValue: typeof colDef.defaultValue === 'function' ? undefined : serializeJsonValue(colDef.defaultValue),
+          readOnly: isReadOnly,
+          sortable: resource.sortableColumnSet.has(prop),
+          filterable: resource.filterableColumnSet.has(prop),
+          searchable: resource.searchableFields.includes(prop),
+          isCreatedAt: colDef.isCreatedAt,
+          isUpdatedAt: colDef.isUpdatedAt,
+          isDeletedAt: colDef.isDeletedAt,
+          isVersion: colDef.isVersion,
+          isForeignKey: colDef.isForeignKey,
+          relation: relInfo,
+          enumValues: Array.isArray(colDef.enumValues) ? colDef.enumValues : null,
+          length: colDef.length ?? null,
+          precision: colDef.precision ?? null,
+          scale: colDef.scale ?? null,
+          widget,
+          options: fieldCfg?.options || (Array.isArray(colDef.enumValues) ? colDef.enumValues.map((v) => ({ label: String(v), value: v })) : null),
+          placeholder: fieldCfg?.placeholder || null,
+          helpText: fieldCfg?.helpText || null,
+          cellComponent: fieldCfg?.cellComponent || null,
+          inputComponent: fieldCfg?.inputComponent || null,
+        };
+      });
+
+      serializedResources.push({
+        slug: resource.slug,
+        name: resource.name,
+        table: resource.table,
+        label: resource.label,
+        singularLabel: resource.singularLabel,
+        icon: resource.icon,
+        description: resource.description,
+        primaryKey: resource.pkCol.propertyName,
+        displayField: resource.displayField,
+        softDelete: resource.softDelete,
+        deletedAtField: resource.deletedAtCol ? resource.deletedAtCol.propertyName : null,
+        versioned: resource.versioned,
+        listColumns: [...resource.listColumns],
+        searchableFields: [...resource.searchableFields],
+        readOnlyFields: [...resource.visibleReadOnlyFields],
+        defaultSort: resource.defaultSort,
+        columns,
+        relations,
+        fields: resource.fields,
+        schema: {
+          create: resource.createSchema.describeSchema(),
+          update: resource.updateSchema.describeSchema(),
+        },
+        permissions: {
+          canView,
+          canCreate,
+          canEdit,
+          canDelete,
+          canRestore,
+        },
+        actions: allowedActions,
+      });
+    }
+
+    const allowedPages = [];
+    for (const page of this.pages) {
+      if (page.permission) {
+        const ok = Boolean(await page.permission(ctx));
+        if (!ok) continue;
+      }
+      allowedPages.push({
+        id: page.id,
+        label: page.label,
+        icon: page.icon,
+        description: page.description,
+        component: page.component,
+      });
+    }
+
+    return {
+      title: this.title,
+      basePath: resolveEffectiveBasePath(ctx, this.basePath, '/api/meta'),
+      defaultPageSize: this.defaultPageSize,
+      maxPageSize: this.maxPageSize,
+      user: sanitizeUserSummary(ctx.user),
+      resources: serializedResources,
+      pages: allowedPages,
+    };
+  }
+
+  /**
+   * `GET <path>/api/resources/:slug` — Paginated, searchable, allowlisted-sortable, filterable list.
+   * Excludes `hiddenFields` from SQL `SELECT` projection AND rejects sorting/filtering on `hiddenFields`.
+   * @param {string} rawSlug
+   * @param {any} ctx
+   */
+  async list(rawSlug, ctx) {
+    assertRequestPathSafe(ctx);
+    assertQuerySafe(ctx);
+    const resource = this.getResourceOrFail(rawSlug);
+    await this.assertPermission(resource, 'canView', ctx);
+
+    const query = ctx.query || {};
+    assertNoPrototypePollution(query, 'admin list query');
+
+    // Pagination (bounded to prevent OFFSET overflow / 500 crashes)
+    let page = 1;
+    if (query.page !== undefined && String(query.page).trim() !== '') {
+      const rawPage = Number(query.page);
+      if (!Number.isSafeInteger(rawPage) || rawPage < 1 || rawPage > this.maxPage) {
+        throw new BadRequestException(`Invalid page parameter. Expected an integer between 1 and ${this.maxPage}.`);
+      }
+      page = rawPage;
+    }
+    const rawSize = query.pageSize !== undefined ? Number(query.pageSize) : (query.limit !== undefined ? Number(query.limit) : this.defaultPageSize);
+    const pageSize = Number.isSafeInteger(rawSize) && rawSize >= 1
+      ? Math.min(rawSize, this.maxPageSize)
+      : this.defaultPageSize;
+
+    // Sorting (strictly allowlisted to sortable visible columns — uniform error prevents hidden-field enumeration)
+    let sortBy = resource.defaultSort.field;
+    let sortDir = resource.defaultSort.dir;
+    if (query.sortBy !== undefined && String(query.sortBy).trim() !== '') {
+      const candidate = assertSafeAdminKey(String(query.sortBy).trim(), 'sortBy');
+      const isHidden = resource.hiddenFields.has(candidate) || resource.hiddenColumnNames.has(candidate);
+      const colDef = isHidden ? null : resource.entityMeta.getColumn(candidate);
+      if (
+        isHidden ||
+        !colDef ||
+        !resource.visibleColumnSet.has(colDef.propertyName) ||
+        !resource.sortableColumnSet.has(colDef.propertyName)
+      ) {
+        throw new BadRequestException(`Invalid or non-sortable column "${candidate}" on resource "${resource.slug}".`);
+      }
+      sortBy = colDef.propertyName;
+      sortDir = 'ASC';
+    }
+    if (query.sortDir !== undefined && String(query.sortDir).trim() !== '') {
+      const dir = String(query.sortDir).trim().toUpperCase();
+      if (dir !== 'ASC' && dir !== 'DESC') {
+        throw new BadRequestException(`Invalid sortDir "${String(query.sortDir)}". Expected "ASC" or "DESC".`);
+      }
+      sortDir = dir;
+    }
+
+    // Trash / soft-delete view
+    const onlyDeleted = resource.softDelete && parseQueryBool(query.onlyDeleted);
+    const withDeleted = resource.softDelete && (onlyDeleted || parseQueryBool(query.withDeleted));
+
+    // Build WHERE conditions (column filters + onlyDeleted + search across searchableFields)
+    /** @type {any[]} */
+    const whereParts = [];
+
+    if (onlyDeleted && resource.deletedAtCol) {
+      whereParts.push({ [resource.deletedAtCol.propertyName]: isNotNull() });
+    }
+
+    // Collect column filters from `filters=<JSON>`, `filter[col]=val`, `filter.col=val`, and direct query params
+    // All non-reserved direct params are routed through the exact same validation loop to prevent hidden-field enumeration.
+    /** @type {Map<string, any>} */
+    const rawFilters = new Map();
+
+    if (typeof query.filters === 'string' && query.filters.trim() !== '') {
+      const parsedFilters = safeJsonParse(query.filters, 'filters query parameter');
+      if (!parsedFilters || typeof parsedFilters !== 'object' || Array.isArray(parsedFilters)) {
+        throw new BadRequestException('Query parameter "filters" must be a JSON object.');
+      }
+      for (const [k, v] of Object.entries(parsedFilters)) {
+        assertSafeAdminKey(k, 'filters');
+        rawFilters.set(k, v);
+      }
+    }
+
+    for (const [qKey, qVal] of Object.entries(query)) {
+      if (RESERVED_LIST_QUERY_KEYS.has(qKey)) continue;
+      if (qVal === undefined || qVal === '') continue;
+
+      // Check `filter[col]` or `filter.col`
+      const bracketMatch = /^filter\[([^\]]+)\]$/.exec(qKey);
+      const dotMatch = /^filter\.(.+)$/.exec(qKey);
+      if (bracketMatch || dotMatch) {
+        const colKey = assertSafeAdminKey((bracketMatch || dotMatch)[1], 'filter');
+        rawFilters.set(colKey, qVal);
+        continue;
+      }
+
+      const directKey = assertSafeAdminKey(qKey, 'filter');
+      rawFilters.set(directKey, qVal);
+    }
+
+    for (const [filterKey, filterVal] of rawFilters.entries()) {
+      if (filterVal === undefined || filterVal === '') continue;
+      const isHidden = resource.hiddenFields.has(filterKey) || resource.hiddenColumnNames.has(filterKey);
+      const colDef = isHidden ? null : resource.entityMeta.getColumn(filterKey);
+      if (
+        isHidden ||
+        !colDef ||
+        !resource.visibleColumnSet.has(colDef.propertyName) ||
+        !resource.filterableColumnSet.has(colDef.propertyName)
+      ) {
+        throw new BadRequestException(`Invalid or non-filterable column "${filterKey}" on resource "${resource.slug}".`);
+      }
+      if (Array.isArray(filterVal)) {
+        if (filterVal.length > MAX_FILTER_ARRAY_ITEMS) {
+          throw new BadRequestException(`Filter array for "${colDef.propertyName}" exceeds maximum length of ${MAX_FILTER_ARRAY_ITEMS}.`);
+        }
+        const coercedList = filterVal.map((v) => coerceFilterScalar(colDef, v)).filter((v) => v !== null);
+        if (coercedList.length > 0) {
+          whereParts.push({ [colDef.propertyName]: inList(coercedList) });
+        }
+      } else {
+        const coerced = coerceFilterScalar(colDef, filterVal);
+        if (coerced === null) {
+          whereParts.push({ [colDef.propertyName]: isNull() });
+        } else {
+          whereParts.push({ [colDef.propertyName]: eq(coerced) });
+        }
+      }
+    }
+
+    // Search across `searchableFields` (strictly visible columns)
+    const searchRaw = query.search ?? query.q ?? '';
+    const searchTerm = typeof searchRaw === 'string' ? searchRaw.trim() : '';
+    if (searchTerm && resource.searchableFields.length > 0) {
+      const pattern = `%${searchTerm}%`;
+      const searchConds = resource.searchableFields.map((prop) => ({
+        [prop]: ilike(pattern),
+      }));
+      whereParts.push(searchConds.length === 1 ? searchConds[0] : or(searchConds));
+    }
+
+    const where = whereParts.length === 0 ? undefined : (whereParts.length === 1 ? whereParts[0] : and(whereParts));
+
+    const ds = this.getDataSource();
+    const repo = ds.getRepository(resource.entity);
+
+    // Explicit `select: resource.visibleColumnNames` guarantees SQL SELECT excludes all hiddenFields!
+    const [rawItems, total] = await repo.findAndCount({
+      select: resource.visibleColumnNames,
+      where,
+      order: { [sortBy]: sortDir },
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+      withDeleted,
+    });
+
+    const items = rawItems.map((row) => sanitizeRecordForResponse(resource, row));
+    const relationLabels = await this._resolveRelationLabels(resource, rawItems, ctx);
+
+    return {
+      items,
+      total,
+      page,
+      pageSize,
+      totalPages: Math.max(1, Math.ceil(total / pageSize)),
+      sortBy,
+      sortDir,
+      withDeleted,
+      relationLabels,
+    };
+  }
+
+  /**
+   * `GET <path>/api/resources/:slug/:id` — Single record with safe SQL projection + relation labels.
+   * @param {string} rawSlug
+   * @param {string} rawId
+   * @param {any} ctx
+   */
+  async getOne(rawSlug, rawId, ctx) {
+    assertRequestPathSafe(ctx);
+    assertQuerySafe(ctx);
+    const resource = this.getResourceOrFail(rawSlug);
+    await this.assertPermission(resource, 'canView', ctx);
+
+    const safeIdStr = assertSafeRouteSegment(rawId, 'record id');
+    const id = coercePrimaryKey(resource, safeIdStr);
+    const withDeleted = resource.softDelete && parseQueryBool(ctx.query?.withDeleted);
+
+    const ds = this.getDataSource();
+    const repo = ds.getRepository(resource.entity);
+    const pkProp = resource.pkCol.propertyName;
+
+    const rawRecord = await repo.findOne({
+      select: resource.visibleColumnNames,
+      where: { [pkProp]: eq(id) },
+      withDeleted,
+    });
+    if (!rawRecord) {
+      throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
+    }
+
+    const data = sanitizeRecordForResponse(resource, rawRecord);
+    const relationLabels = await this._resolveRelationLabels(resource, [rawRecord], ctx);
+
+    return {
+      data,
+      relationLabels,
+    };
+  }
+
+  /**
+   * `POST <path>/api/resources/:slug` — Strip readOnly/hidden fields, validate via `entity.toSchema()`,
+   * run `hooks.beforeCreate` / `hooks.afterCreate`, persist, and fire `onAudit`.
+   * @param {string} rawSlug
+   * @param {any} ctx
+   */
+  async create(rawSlug, ctx) {
+    assertRequestPathSafe(ctx);
+    assertAdminMutationCsrf(ctx);
+    const resource = this.getResourceOrFail(rawSlug);
+    await this.assertPermission(resource, 'canCreate', ctx);
+
+    // Strip hiddenFields & readOnlyFields server-side BEFORE validation
+    const stripped = sanitizeAndStripInput(ctx.body, resource.createStripSet, 'admin create body');
+
+    // Validate against schema derived from `entity.toSchema()`
+    let payload = await validateWithSchema(resource.createSchema, stripped, 'body');
+
+    // Run `hooks.beforeCreate`
+    if (typeof resource.hooks.beforeCreate === 'function') {
+      const hookResult = await resource.hooks.beforeCreate(payload, ctx);
+      if (hookResult !== undefined) {
+        if (!hookResult || typeof hookResult !== 'object' || Array.isArray(hookResult)) {
+          throw new InternalServerErrorException(`hooks.beforeCreate on "${resource.slug}" must return an object.`);
+        }
+        assertNoPrototypePollution(hookResult, 'hooks.beforeCreate result');
+        payload = hookResult;
+      }
+    }
+
+    const ds = this.getDataSource();
+    const repo = ds.getRepository(resource.entity);
+    const pkProp = resource.pkCol.propertyName;
+
+    let inserted;
+    try {
+      inserted = await repo.insert(payload);
+    } catch (err) {
+      rethrowMappedDatabaseError(err, resource);
+    }
+
+    // Re-read with explicit safe SQL SELECT projection to ensure zero hiddenFields ever escape
+    const pkVal = inserted?.[pkProp];
+    let safeRaw = inserted;
+    if (pkVal !== undefined && pkVal !== null) {
+      const refetched = await repo.findOne({
+        select: resource.visibleColumnNames,
+        where: { [pkProp]: eq(pkVal) },
+      });
+      if (refetched) safeRaw = refetched;
+    }
+
+    const safeCreated = sanitizeRecordForResponse(resource, safeRaw);
+    const relationLabels = await this._resolveRelationLabels(resource, safeRaw ? [safeRaw] : [], ctx);
+
+    if (typeof resource.hooks.afterCreate === 'function') {
+      await resource.hooks.afterCreate(safeCreated, ctx);
+    }
+
+    await this._emitAudit({
+      ctx,
+      resource,
+      action: 'create',
+      recordId: safeCreated?.[pkProp] ?? pkVal,
+      before: null,
+      after: safeCreated,
+    });
+
+    ctx.setStatus(201);
+    return {
+      data: safeCreated,
+      relationLabels,
+    };
+  }
+
+  /**
+   * `PATCH <path>/api/resources/:slug/:id` — Strip readOnly/hidden/PK fields, validate partial schema,
+   * run `hooks.beforeUpdate` / `hooks.afterUpdate`, persist, and fire `onAudit` with `before` & `after`.
+   * @param {string} rawSlug
+   * @param {string} rawId
+   * @param {any} ctx
+   */
+  async update(rawSlug, rawId, ctx) {
+    assertRequestPathSafe(ctx);
+    assertAdminMutationCsrf(ctx);
+    const resource = this.getResourceOrFail(rawSlug);
+    await this.assertPermission(resource, 'canView', ctx);
+    await this.assertPermission(resource, 'canEdit', ctx);
+
+    const safeIdStr = assertSafeRouteSegment(rawId, 'record id');
+    const id = coercePrimaryKey(resource, safeIdStr);
+
+    // Capture optional client-supplied optimistic-lock version BEFORE stripping readOnlyFields
+    // (skip when the version column is explicitly hidden so clients cannot probe hidden version values)
+    const versionProp = resource.versioned && resource.versionCol ? resource.versionCol.propertyName : null;
+    const isVersionHidden = Boolean(versionProp && resource.hiddenFields.has(versionProp));
+    /** @type {number | null} */
+    let clientExpectedVersion = null;
+    if (
+      versionProp &&
+      !isVersionHidden &&
+      ctx.body &&
+      typeof ctx.body === 'object' &&
+      !Array.isArray(ctx.body) &&
+      Object.prototype.hasOwnProperty.call(ctx.body, versionProp) &&
+      ctx.body[versionProp] !== undefined &&
+      ctx.body[versionProp] !== null
+    ) {
+      const parsedVer = Number(ctx.body[versionProp]);
+      if (!Number.isSafeInteger(parsedVer) || parsedVer < 1) {
+        throw new BadRequestException(`Invalid optimistic lock "${versionProp}" value.`);
+      }
+      clientExpectedVersion = parsedVer;
+    }
+
+    // Strip hiddenFields, readOnlyFields, and primary key BEFORE validation
+    const stripped = sanitizeAndStripInput(ctx.body, resource.updateStripSet, 'admin update body');
+    const validatedAll = await validateWithSchema(resource.updateSchema, stripped, 'body');
+
+    // Keep ONLY keys explicitly supplied by client after stripping (never overwrite untouched fields)
+    /** @type {Record<string, any>} */
+    let patch = {};
+    for (const key of Object.keys(validatedAll)) {
+      if (Object.prototype.hasOwnProperty.call(stripped, key)) {
+        patch[key] = validatedAll[key];
+      }
+    }
+
+    if (Object.keys(patch).length === 0) {
+      throw new BadRequestException('Update payload must include at least one editable field.');
+    }
+
+    const ds = this.getDataSource();
+    const repo = ds.getRepository(resource.entity);
+    const pkProp = resource.pkCol.propertyName;
+
+    const existingRaw = await repo.findOne({
+      select: resource.visibleColumnNames,
+      where: { [pkProp]: eq(id) },
+    });
+    if (!existingRaw) {
+      throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
+    }
+    const beforeSnapshot = sanitizeRecordForResponse(resource, existingRaw);
+
+    // Run `hooks.beforeUpdate`
+    if (typeof resource.hooks.beforeUpdate === 'function') {
+      const hookResult = await resource.hooks.beforeUpdate(patch, ctx, beforeSnapshot);
+      if (hookResult !== undefined) {
+        if (!hookResult || typeof hookResult !== 'object' || Array.isArray(hookResult)) {
+          throw new InternalServerErrorException(`hooks.beforeUpdate on "${resource.slug}" must return an object.`);
+        }
+        assertNoPrototypePollution(hookResult, 'hooks.beforeUpdate result');
+        patch = hookResult;
+      }
+    }
+
+    if (Object.keys(patch).length === 0) {
+      throw new BadRequestException('Update payload must include at least one editable field.');
+    }
+
+    const updatePayload = { ...patch };
+    if (versionProp) {
+      if (clientExpectedVersion !== null) {
+        updatePayload[versionProp] = clientExpectedVersion;
+      } else if (existingRaw[versionProp] !== undefined && existingRaw[versionProp] !== null) {
+        const loadedVer = Number(existingRaw[versionProp]);
+        if (Number.isSafeInteger(loadedVer)) {
+          updatePayload[versionProp] = loadedVer;
+        }
+      }
+    }
+
+    try {
+      await repo.update(id, updatePayload);
+    } catch (err) {
+      rethrowMappedDatabaseError(err, resource);
+    }
+
+    const updatedRaw = await repo.findOne({
+      select: resource.visibleColumnNames,
+      where: { [pkProp]: eq(id) },
+    });
+    const afterSnapshot = sanitizeRecordForResponse(resource, updatedRaw || existingRaw);
+    const relationLabels = await this._resolveRelationLabels(resource, [updatedRaw || existingRaw], ctx);
+
+    if (typeof resource.hooks.afterUpdate === 'function') {
+      await resource.hooks.afterUpdate(afterSnapshot, ctx, beforeSnapshot);
+    }
+
+    await this._emitAudit({
+      ctx,
+      resource,
+      action: 'update',
+      recordId: id,
+      before: beforeSnapshot,
+      after: afterSnapshot,
+    });
+
+    return {
+      data: afterSnapshot,
+      relationLabels,
+    };
+  }
+
+  /**
+   * `DELETE <path>/api/resources/:slug/:id` — Soft-deletes if entity has `deletedAt`, hard-deletes otherwise.
+   * Runs `hooks.beforeDelete` / `hooks.afterDelete` and fires `onAudit`.
+   * @param {string} rawSlug
+   * @param {string} rawId
+   * @param {any} ctx
+   */
+  async remove(rawSlug, rawId, ctx) {
+    assertRequestPathSafe(ctx);
+    assertAdminMutationCsrf(ctx);
+    const resource = this.getResourceOrFail(rawSlug);
+    await this.assertPermission(resource, 'canView', ctx);
+    await this.assertPermission(resource, 'canDelete', ctx);
+
+    const safeIdStr = assertSafeRouteSegment(rawId, 'record id');
+    const id = coercePrimaryKey(resource, safeIdStr);
+
+    const ds = this.getDataSource();
+    const repo = ds.getRepository(resource.entity);
+    const pkProp = resource.pkCol.propertyName;
+
+    const existingRaw = await repo.findOne({
+      select: resource.visibleColumnNames,
+      where: { [pkProp]: eq(id) },
+    });
+    if (!existingRaw) {
+      throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
+    }
+    const beforeSnapshot = sanitizeRecordForResponse(resource, existingRaw);
+
+    if (typeof resource.hooks.beforeDelete === 'function') {
+      await resource.hooks.beforeDelete(beforeSnapshot, ctx);
+    }
+
+    let afterSnapshot = null;
+    try {
+      if (resource.softDelete) {
+        await repo.softDelete(id);
+        const softDeletedRaw = await repo.findOne({
+          select: resource.visibleColumnNames,
+          where: { [pkProp]: eq(id) },
+          withDeleted: true,
+        });
+        afterSnapshot = sanitizeRecordForResponse(resource, softDeletedRaw);
+      } else {
+        await repo.delete(id);
+      }
+    } catch (err) {
+      rethrowMappedDatabaseError(err, resource);
+    }
+
+    if (typeof resource.hooks.afterDelete === 'function') {
+      await resource.hooks.afterDelete(beforeSnapshot, ctx);
+    }
+
+    await this._emitAudit({
+      ctx,
+      resource,
+      action: 'delete',
+      soft: resource.softDelete,
+      recordId: id,
+      before: beforeSnapshot,
+      after: afterSnapshot,
+    });
+
+    return {
+      deleted: true,
+      soft: resource.softDelete,
+      id: serializeJsonValue(id),
+      data: afterSnapshot,
+    };
+  }
+
+  /**
+   * `POST <path>/api/resources/:slug/:id/restore` — Restores soft-deleted record if `canRestore` passes.
+   * Runs `hooks.beforeRestore` / `hooks.afterRestore` and fires `onAudit`.
+   * @param {string} rawSlug
+   * @param {string} rawId
+   * @param {any} ctx
+   */
+  async restore(rawSlug, rawId, ctx) {
+    assertRequestPathSafe(ctx);
+    assertAdminMutationCsrf(ctx);
+    const resource = this.getResourceOrFail(rawSlug);
+    await this.assertPermission(resource, 'canView', ctx);
+    await this.assertPermission(resource, 'canRestore', ctx);
+
+    if (!resource.softDelete) {
+      throw new BadRequestException(`Resource "${resource.slug}" does not support soft-delete / restore.`);
+    }
+
+    const safeIdStr = assertSafeRouteSegment(rawId, 'record id');
+    const id = coercePrimaryKey(resource, safeIdStr);
+
+    const ds = this.getDataSource();
+    const repo = ds.getRepository(resource.entity);
+    const pkProp = resource.pkCol.propertyName;
+
+    const existingRaw = await repo.findOne({
+      select: resource.visibleColumnNames,
+      where: { [pkProp]: eq(id) },
+      withDeleted: true,
+    });
+    if (!existingRaw) {
+      throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
+    }
+    const beforeSnapshot = sanitizeRecordForResponse(resource, existingRaw);
+
+    if (typeof resource.hooks.beforeRestore === 'function') {
+      await resource.hooks.beforeRestore(beforeSnapshot, ctx);
+    }
+
+    try {
+      await repo.restore(id);
+    } catch (err) {
+      rethrowMappedDatabaseError(err, resource);
+    }
+
+    const restoredRaw = await repo.findOne({
+      select: resource.visibleColumnNames,
+      where: { [pkProp]: eq(id) },
+    });
+    const afterSnapshot = sanitizeRecordForResponse(resource, restoredRaw || existingRaw);
+
+    if (typeof resource.hooks.afterRestore === 'function') {
+      await resource.hooks.afterRestore(afterSnapshot, ctx);
+    }
+
+    await this._emitAudit({
+      ctx,
+      resource,
+      action: 'restore',
+      recordId: id,
+      before: beforeSnapshot,
+      after: afterSnapshot,
+    });
+
+    return {
+      restored: true,
+      id: serializeJsonValue(id),
+      data: afterSnapshot,
+    };
+  }
+
+  /**
+   * `POST <path>/api/resources/:slug/actions/:actionId` — Execute custom row or bulk action with RBAC + `onAudit`.
+   * @param {string} rawSlug
+   * @param {string} rawActionId
+   * @param {any} ctx
+   */
+  async executeAction(rawSlug, rawActionId, ctx) {
+    assertRequestPathSafe(ctx);
+    assertAdminMutationCsrf(ctx);
+    const resource = this.getResourceOrFail(rawSlug);
+    const actionId = assertSafeRouteSegment(rawActionId, 'action id');
+
+    const action = resource.actionsById.get(actionId);
+    if (!action) {
+      throw new NotFoundException(`Action "${actionId}" is not registered on resource "${resource.slug}".`);
+    }
+
+    const allowed = await this.evaluateActionPermission(resource, action, ctx);
+    if (!allowed) {
+      throw new ForbiddenException(`Permission denied for action "${action.id}" on resource "${resource.slug}".`);
+    }
+
+    const body = ctx.body ?? {};
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new BadRequestException('Action request body must be a JSON object.');
+    }
+    assertNoPrototypePollution(body, 'admin action body');
+
+    const ds = this.getDataSource();
+    const repo = ds.getRepository(resource.entity);
+    const pkProp = resource.pkCol.propertyName;
+
+    let withDeleted = false;
+    if (Boolean(body.withDeleted)) {
+      if (resource.softDelete) {
+        if (!action.allowDeleted) {
+          throw new ForbiddenException(
+            `Action "${action.id}" on resource "${resource.slug}" does not permit operating on soft-deleted records.`
+          );
+        }
+        if (action.permission === null) {
+          await this.assertPermission(resource, 'canRestore', ctx);
+        }
+        withDeleted = true;
+      }
+    }
+
+    if (action.scope === 'bulk') {
+      const rawIds = body.ids;
+      if (!Array.isArray(rawIds) || rawIds.length === 0) {
+        throw new BadRequestException(`Bulk action "${action.id}" requires a non-empty \`ids\` array.`);
+      }
+      const maxBulkIds = action.maxBulkIds ?? this.maxBulkIds;
+      if (rawIds.length > maxBulkIds) {
+        throw new BadRequestException(
+          `Bulk action "${action.id}" accepts at most ${maxBulkIds} IDs per request.`
+        );
+      }
+      const coercedIds = rawIds.map((rawId) => coercePrimaryKey(resource, rawId));
+      const rawRecords = await repo.find({
+        select: resource.visibleColumnNames,
+        where: { [pkProp]: inList(coercedIds) },
+        withDeleted,
+      });
+      const records = rawRecords.map((r) => sanitizeRecordForResponse(resource, r));
+
+      let result;
+      try {
+        result = await action.handler({
+          ids: coercedIds,
+          records,
+          payload: body.payload,
+          ctx,
+          dataSource: ds,
+          repository: repo,
+          resource,
+        });
+      } catch (err) {
+        rethrowMappedDatabaseError(err, resource);
+      }
+
+      const safeResult = sanitizeActionResult(resource, result ?? null);
+
+      await this._emitAudit({
+        ctx,
+        resource,
+        action: `action:${action.id}`,
+        recordId: coercedIds,
+        before: records,
+        after: safeResult,
+      });
+
+      return {
+        ok: true,
+        actionId: action.id,
+        scope: 'bulk',
+        ids: coercedIds.map(serializeJsonValue),
+        count: records.length,
+        result: safeResult,
+      };
+    }
+
+    // Row action
+    const rawId = body.id ?? body.recordId;
+    if (rawId === undefined || rawId === null || rawId === '') {
+      throw new BadRequestException(`Row action "${action.id}" requires an \`id\` in the request body.`);
+    }
+    const id = coercePrimaryKey(resource, rawId);
+    const rawRecord = await repo.findOne({
+      select: resource.visibleColumnNames,
+      where: { [pkProp]: eq(id) },
+      withDeleted,
+    });
+    if (!rawRecord) {
+      throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
+    }
+    const record = sanitizeRecordForResponse(resource, rawRecord);
+
+    let result;
+    try {
+      result = await action.handler({
+        id,
+        record,
+        payload: body.payload,
+        ctx,
+        dataSource: ds,
+        repository: repo,
+        resource,
+      });
+    } catch (err) {
+      rethrowMappedDatabaseError(err, resource);
+    }
+
+    const safeResult = sanitizeActionResult(resource, result ?? null);
+
+    await this._emitAudit({
+      ctx,
+      resource,
+      action: `action:${action.id}`,
+      recordId: id,
+      before: record,
+      after: safeResult,
+    });
+
+    return {
+      ok: true,
+      actionId: action.id,
+      scope: 'row',
+      id: serializeJsonValue(id),
+      result: safeResult,
+    };
+  }
+}

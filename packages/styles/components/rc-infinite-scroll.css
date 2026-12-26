@@ -1,0 +1,39 @@
+/* Compiled from @resolve-components/theme: infinite-scroll/rc-infinite-scroll.scss */
+@layer rc.reset, rc.tokens, rc.base, rc.components;
+
+@layer rc.components {
+  .rc-infinite-scroll {
+    display: block;
+    width: 100%;
+  }
+  .rc-infinite-scroll-scrollable {
+    overflow-y: auto;
+    height: inherit;
+  }
+  .rc-infinite-scroll-sentinel {
+    display: block;
+    height: 1px;
+    pointer-events: none;
+  }
+  .rc-infinite-scroll-loader {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--infinite-scroll-loader-padding);
+  }
+  .rc-infinite-scroll-end {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--infinite-scroll-end-padding);
+    margin-top: 0.5rem;
+  }
+  .rc-infinite-scroll-end-text {
+    font-family: var(--infinite-scroll-end-font-family);
+    font-size: var(--infinite-scroll-end-font-size);
+    color: var(--infinite-scroll-end-color);
+  }
+  .rc-infinite-scroll-loader, .rc-infinite-scroll-end {
+    border-top: 1px solid var(--infinite-scroll-separator-color);
+  }
+}

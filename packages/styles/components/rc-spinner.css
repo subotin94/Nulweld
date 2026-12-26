@@ -1,0 +1,86 @@
+/* Compiled from @resolve-components/theme: spinner/rc-spinner.scss */
+@layer rc.reset, rc.tokens, rc.base, rc.components;
+
+@layer rc.components {
+  .rc-spinner-container {
+    position: relative;
+  }
+  .rc-spinner-container > .rc-spinner {
+    position: absolute;
+    inset: 0;
+    z-index: 9;
+    border-radius: inherit;
+    overflow: hidden;
+  }
+  .rc-spinner-container > .rc-spinner::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: var(--spinner-overlay-background);
+    opacity: 0.88;
+  }
+  .rc-spinner {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--spinner-gap);
+  }
+  .rc-spinner-icon {
+    position: relative;
+    z-index: 1;
+    flex-shrink: 0;
+    border-radius: 50%;
+    border-style: solid;
+    border-color: transparent;
+    border-top-color: currentColor;
+    animation: rc-spin 0.75s linear infinite;
+  }
+  .rc-spinner-message {
+    position: relative;
+    z-index: 1;
+    font-family: var(--spinner-font-family);
+    font-size: var(--spinner-message-font-size);
+    color: var(--spinner-message-color);
+    line-height: 1.4;
+    text-align: center;
+  }
+  .rc-spinner-sm .rc-spinner-icon {
+    width: var(--spinner-sm-size);
+    height: var(--spinner-sm-size);
+    border-width: var(--spinner-sm-border-width);
+  }
+  .rc-spinner-md .rc-spinner-icon {
+    width: var(--spinner-md-size);
+    height: var(--spinner-md-size);
+    border-width: var(--spinner-md-border-width);
+  }
+  .rc-spinner-lg .rc-spinner-icon {
+    width: var(--spinner-lg-size);
+    height: var(--spinner-lg-size);
+    border-width: var(--spinner-lg-border-width);
+  }
+  .rc-spinner-primary {
+    color: var(--spinner-primary-color);
+  }
+  .rc-spinner-info {
+    color: var(--spinner-info-color);
+  }
+  .rc-spinner-success {
+    color: var(--spinner-success-color);
+  }
+  .rc-spinner-warning {
+    color: var(--spinner-warning-color);
+  }
+  .rc-spinner-danger {
+    color: var(--spinner-danger-color);
+  }
+  .rc-spinner-basic {
+    color: var(--spinner-basic-color);
+  }
+  @keyframes rc-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+}

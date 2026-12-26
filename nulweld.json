@@ -1,0 +1,13 @@
+{
+  "name": "nulweld",
+  "version": "0.1.0",
+  "imports": {
+    "@nulweld/web": "/packages/core/index.js",
+    "@nulweld/router": "/packages/router/index.js",
+    "@nulweld/i18n": "/packages/i18n/index.js",
+    "@nulweld/http": "/packages/http/index.js",
+    "@nulweld/schema": "/packages/schema/index.js",
+    "@nulweld/ui": "/packages/ui/index.js",
+    "@nulweld/styles/": "/packages/styles/"
+  }
+}

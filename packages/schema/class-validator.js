@@ -1,0 +1,2503 @@
+// @ts-check
+/**
+ * Zero-dependency `class-validator` & `class-transformer` style DTO decorators,
+ * transformation, validation, and `@nulweld/schema` `ObjectSchema` compilation.
+ *
+ * Isomorphic (Browser + Node 22/24+), zero external dependencies, zero `reflect-metadata`.
+ */
+
+import {
+  BaseSchema,
+  PARSE_FAIL,
+  cloneMeta,
+  parseOk,
+} from './base.js';
+import {
+  FORBIDDEN_KEYS,
+  cloneDefaultValue,
+  countDecimals,
+  defineSafeProperty,
+  describeValueType,
+  hasOwn,
+  isForbiddenKey,
+} from './compat.js';
+import { ArraySchema, ObjectSchema } from './composites.js';
+import { SchemaValidationError } from './errors.js';
+import {
+  BooleanSchema,
+  DateSchema,
+  EnumSchema,
+  NumberSchema,
+  StringSchema,
+  UnknownSchema,
+} from './primitives.js';
+
+// ---------------------------------------------------------------------------
+// Metadata Symbols & Internal Constants
+// ---------------------------------------------------------------------------
+
+/** Shared symbol storing own class-validator/transformer metadata on DTO constructors. */
+export const CLASS_SCHEMA_SYMBOL = Symbol.for('nulweld.schema.class');
+
+/** Optional parameter/property design-type metadata symbols emitted by compilers. */
+const PARAM_TYPES_LOWER_SYM = Symbol.for('nulweld.paramtypes');
+const PARAM_TYPES_CAMEL_SYM = Symbol.for('nulweld.paramTypes');
+const DESIGN_TYPE_SYM = Symbol.for('nulweld.designType');
+
+/** Internal non-enumerable symbol used to detect cycles & bound recursion depth. */
+const MAX_NESTING_DEPTH = 64;
+
+// Linear-time validation regexes (zero ReDoS)
+const EMAIL_RE =
+  /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+
+const UUID_ALL_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_VERSION_RES = Object.freeze({
+  '3': /^[0-9a-f]{8}-[0-9a-f]{4}-3[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+  '4': /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+  '5': /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+  '7': /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+});
+
+const TRUTHY_STRINGS = new Set(['true', '1', 'yes', 'on']);
+const FALSY_STRINGS = new Set(['false', '0', 'no', 'off']);
+
+/**
+ * @typedef {object} ValidationDecoratorOptions
+ * @property {string | ((args: { property: string, value: unknown, constraints?: unknown[] }) => string)} [message]
+ * @property {boolean} [each]
+ * @property {readonly string[]} [groups]
+ * @property {boolean} [always]
+ */
+
+/**
+ * @typedef {object} ValidationRule
+ * @property {string} name
+ * @property {(value: unknown, obj: any, property: string) => boolean} validate
+ * @property {(property: string, value: unknown) => string} defaultMessage
+ * @property {ValidationDecoratorOptions['message']} [message]
+ * @property {boolean} [each]
+ * @property {readonly string[] | null} [groups]
+ * @property {boolean} [always]
+ * @property {string} [kind]
+ * @property {any} [meta]
+ */
+
+/**
+ * @typedef {object} TransformEntry
+ * @property {(params: { value: unknown, obj: Record<string, unknown>, key: string }) => unknown} fn
+ * @property {readonly string[] | null} [groups]
+ * @property {boolean} [toPlainOnly]
+ * @property {boolean} [toClassOnly]
+ */
+
+/**
+ * @typedef {object} PropertyMeta
+ * @property {ValidationRule[]} rules
+ * @property {TransformEntry[]} transforms
+ * @property {(() => any) | null} typeFn
+ * @property {boolean} optional
+ * @property {Array<{ groups: readonly string[] | null, always: boolean }>} optionalEntries
+ * @property {boolean} nullable
+ * @property {Array<{ groups: readonly string[] | null, always: boolean }>} nullableEntries
+ * @property {boolean} defined
+ * @property {Array<{ groups: readonly string[] | null, always: boolean }>} definedEntries
+ * @property {boolean} hasDefault
+ * @property {unknown} defaultValue
+ * @property {boolean} expose
+ * @property {string | null} exposeName
+ * @property {readonly string[] | null} exposeGroups
+ * @property {boolean} exclude
+ * @property {boolean} excludeToPlainOnly
+ * @property {boolean} excludeToClassOnly
+ * @property {readonly string[] | null} excludeGroups
+ * @property {{ each: boolean, message?: ValidationDecoratorOptions['message'], groups?: readonly string[] | null, always?: boolean } | null} validateNested
+ */
+
+/**
+ * @typedef {object} ClassOwnMeta
+ * @property {Record<string, PropertyMeta>} properties
+ * @property {boolean} excludeClass
+ * @property {boolean} excludeClassToPlainOnly
+ * @property {boolean} excludeClassToClassOnly
+ * @property {boolean} exposeClass
+ * @property {number} version
+ */
+
+// ---------------------------------------------------------------------------
+// Internal Utilities
+// ---------------------------------------------------------------------------
+
+/**
+ * Resolves a decorator target (prototype or constructor) to the class constructor.
+ * @param {any} target
+ * @returns {Function}
+ */
+function resolveTargetCtor(target) {
+  if (typeof target === 'function') return target;
+  if (target && typeof target === 'object' && typeof target.constructor === 'function') {
+    return target.constructor;
+  }
+  throw new TypeError('Decorator target must be a class constructor or prototype');
+}
+
+/**
+ * Detects whether a zero-required-arg property decorator was called directly as `@IsString`
+ * rather than as a factory `@IsString(...)`.
+ * Exact prototype check prevents false positives on options objects, RegExps, arrays, etc.
+ * @param {IArguments | any[]} args
+ * @returns {boolean}
+ */
+function isDirectPropertyDecorator(args) {
+  if (args.length < 2 || args.length > 3) return false;
+  const target = args[0];
+  const propKey = args[1];
+  if (typeof propKey !== 'string' && typeof propKey !== 'symbol') return false;
+  if (
+    target &&
+    typeof target === 'object' &&
+    Object.prototype.hasOwnProperty.call(target, 'constructor') &&
+    typeof target.constructor === 'function' &&
+    target.constructor.prototype === target
+  ) {
+    return true;
+  }
+  if (typeof target === 'function' && target.prototype && target.prototype.constructor === target) {
+    return args.length === 2 || args[2] === undefined || typeof args[2] === 'object';
+  }
+  return false;
+}
+
+/**
+ * Detects whether a class-or-property decorator (`@Expose`, `@Exclude`) was called directly
+ * on a class (`@Exclude class Foo {}`) or property (`@Exclude secret!: string`).
+ * @param {IArguments | any[]} args
+ * @returns {'class' | 'property' | null}
+ */
+function detectDirectClassOrPropertyDecorator(args) {
+  if (args.length === 1 && typeof args[0] === 'function' && args[0].prototype?.constructor === args[0]) {
+    return 'class';
+  }
+  if (isDirectPropertyDecorator(args)) {
+    return 'property';
+  }
+  return null;
+}
+
+/**
+ * Checks whether a value is a plain/DTO record object (rejects null, primitives, arrays,
+ * Date, RegExp, Map, Set, TypedArrays/Buffers, URL, Error, Promise, WeakMap/WeakSet).
+ * @param {unknown} value
+ * @returns {value is Record<string, unknown>}
+ */
+function isDtoOrPlainObject(value) {
+  if (typeof value !== 'object' || value === null) return false;
+  if (Array.isArray(value)) return false;
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return false;
+  if (
+    value instanceof Date ||
+    value instanceof RegExp ||
+    value instanceof Map ||
+    value instanceof Set ||
+    value instanceof WeakMap ||
+    value instanceof WeakSet ||
+    value instanceof Error ||
+    value instanceof Promise
+  ) {
+    return false;
+  }
+  if (typeof URL !== 'undefined' && value instanceof URL) return false;
+  if (typeof URLSearchParams !== 'undefined' && value instanceof URLSearchParams) return false;
+  return true;
+}
+
+/**
+ * Checks recursively whether an object/array graph contains any own prototype-pollution key
+ * or exceeds `MAX_NESTING_DEPTH` (failing closed past max depth).
+ * @param {unknown} value
+ * @param {Set<unknown>} [seen]
+ * @param {number} [depth]
+ * @returns {{ kind: 'forbidden_key' | 'max_depth', path: string[] } | null}
+ */
+function findNestedForbiddenKey(value, seen = new Set(), depth = 0) {
+  if (value === null || typeof value !== 'object') return null;
+  if (depth > MAX_NESTING_DEPTH) return { kind: 'max_depth', path: [] };
+  if (seen.has(value)) return null;
+
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+    for (const fk of FORBIDDEN_KEYS) {
+      if (hasOwn(value, fk)) return { kind: 'forbidden_key', path: [fk] };
+    }
+    return null;
+  }
+
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        const sub = findNestedForbiddenKey(value[i], seen, depth + 1);
+        if (sub) return { kind: sub.kind, path: [String(i), ...sub.path] };
+      }
+      return null;
+    }
+
+    for (const key of Object.getOwnPropertyNames(value)) {
+      if (isForbiddenKey(key)) {
+        return { kind: 'forbidden_key', path: [key] };
+      }
+      const sub = findNestedForbiddenKey(/** @type {any} */ (value)[key], seen, depth + 1);
+      if (sub) return { kind: sub.kind, path: [key, ...sub.path] };
+    }
+    return null;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
+ * Extracts allowed values from an array or TypeScript enum object (handling reverse numeric mappings).
+ * @param {readonly unknown[] | Record<string, unknown>} enumOrValues
+ * @returns {unknown[]}
+ */
+function extractEnumValues(enumOrValues) {
+  if (Array.isArray(enumOrValues)) {
+    return enumOrValues.slice();
+  }
+  if (enumOrValues && typeof enumOrValues === 'object') {
+    const obj = /** @type {Record<string, unknown>} */ (enumOrValues);
+    const out = [];
+    for (const key of Object.keys(obj)) {
+      const val = obj[key];
+      // Skip TypeScript numeric enum reverse mappings (where obj[String(obj[k])] === k)
+      if (typeof val === 'string' && typeof obj[val] === 'number' && String(obj[val]) === key) {
+        continue;
+      }
+      out.push(val);
+    }
+    return out;
+  }
+  throw new TypeError('@IsEnum() expects a non-empty array or enum object');
+}
+
+/**
+ * Linear-time RFC 5322 email validation.
+ * @param {string} val
+ * @returns {boolean}
+ */
+function isValidEmail(val) {
+  if (val.length > 254) return false;
+  const atIdx = val.indexOf('@');
+  if (atIdx <= 0 || atIdx > 64) return false;
+  const local = val.slice(0, atIdx);
+  if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) {
+    return false;
+  }
+  return EMAIL_RE.test(val);
+}
+
+/**
+ * Safe URL validator defaulting to `http:` / `https:` (blocking `javascript:`, `data:`, `file:`).
+ * @param {string} val
+ * @param {{ protocols?: readonly string[], require_tld?: boolean, require_protocol?: boolean }} [opts]
+ * @returns {boolean}
+ */
+function isValidSafeUrl(val, opts = {}) {
+  const allowedProtocols = Array.isArray(opts.protocols) && opts.protocols.length > 0
+    ? opts.protocols.map((p) => {
+        const lower = String(p).toLowerCase();
+        return lower.endsWith(':') ? lower : `${lower}:`;
+      })
+    : ['http:', 'https:'];
+
+  let parsed;
+  try {
+    parsed = new URL(val);
+  } catch {
+    return false;
+  }
+  if (!allowedProtocols.includes(parsed.protocol.toLowerCase())) {
+    return false;
+  }
+  if (opts.require_tld === true && !parsed.hostname.includes('.')) {
+    return false;
+  }
+  if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.hostname) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Formats a constraint failure message cleanly.
+ * @param {ValidationRule} rule
+ * @param {string} property
+ * @param {unknown} value
+ * @returns {string}
+ */
+function formatRuleMessage(rule, property, value) {
+  if (typeof rule.message === 'function') {
+    return String(rule.message({ property, value }));
+  }
+  if (typeof rule.message === 'string') {
+    return rule.message;
+  }
+  return rule.defaultMessage(property, value);
+}
+
+/**
+ * Checks whether a rule or transform should execute for the requested `groups`.
+ * @param {readonly string[] | null | undefined} itemGroups
+ * @param {boolean | undefined} always
+ * @param {readonly string[] | undefined} activeGroups
+ * @returns {boolean}
+ */
+function matchesGroups(itemGroups, always, activeGroups) {
+  if (always === true) return true;
+  const hasActive = Array.isArray(activeGroups) && activeGroups.length > 0;
+  const hasItem = Array.isArray(itemGroups) && itemGroups.length > 0;
+  if (!hasActive) {
+    return !hasItem;
+  }
+  if (!hasItem) {
+    return true;
+  }
+  for (const g of itemGroups) {
+    if (activeGroups.includes(g)) return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Own & Inherited Class Metadata Registry
+// ---------------------------------------------------------------------------
+
+/**
+ * Creates an empty PropertyMeta record.
+ * @returns {PropertyMeta}
+ */
+function createEmptyPropertyMeta() {
+  return {
+    rules: [],
+    transforms: [],
+    typeFn: null,
+    optional: false,
+    optionalEntries: [],
+    nullable: false,
+    nullableEntries: [],
+    defined: false,
+    definedEntries: [],
+    hasDefault: false,
+    defaultValue: undefined,
+    expose: false,
+    exposeName: null,
+    exposeGroups: null,
+    exclude: false,
+    excludeToPlainOnly: false,
+    excludeToClassOnly: false,
+    excludeGroups: null,
+    validateNested: null,
+  };
+}
+
+/**
+ * Reads OWN class metadata on `ctor` without walking the prototype chain.
+ * @param {Function} ctor
+ * @returns {ClassOwnMeta | null}
+ */
+function getOwnClassMeta(ctor) {
+  if (typeof ctor !== 'function') return null;
+  if (!Object.prototype.hasOwnProperty.call(ctor, CLASS_SCHEMA_SYMBOL)) {
+    return null;
+  }
+  return /** @type {any} */ (ctor)[CLASS_SCHEMA_SYMBOL] ?? null;
+}
+
+/**
+ * Gets or initializes OWN class metadata on `ctor` (never mutates parent class metadata).
+ * @param {any} target
+ * @returns {ClassOwnMeta}
+ */
+function ensureOwnClassMeta(target) {
+  const ctor = resolveTargetCtor(target);
+  let meta = getOwnClassMeta(ctor);
+  if (!meta) {
+    meta = {
+      properties: Object.create(null),
+      excludeClass: false,
+      excludeClassToPlainOnly: false,
+      excludeClassToClassOnly: false,
+      exposeClass: false,
+      version: 0,
+    };
+    Object.defineProperty(ctor, CLASS_SCHEMA_SYMBOL, {
+      value: meta,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+  }
+  meta.version += 1;
+  return meta;
+}
+
+/**
+ * Gets or initializes OWN property metadata on `ctor` for `propertyKey`.
+ * @param {any} target
+ * @param {string | symbol} propertyKey
+ * @returns {PropertyMeta}
+ */
+function ensureOwnPropertyMeta(target, propertyKey) {
+  const key = String(propertyKey);
+  if (isForbiddenKey(key)) {
+    throw new TypeError(`Forbidden DTO property key "${key}" is not allowed`);
+  }
+  const classMeta = ensureOwnClassMeta(target);
+  if (!classMeta.properties[key]) {
+    classMeta.properties[key] = createEmptyPropertyMeta();
+  }
+  return classMeta.properties[key];
+}
+
+/**
+ * Resolves merged class metadata across the full inheritance chain (base -> derived)
+ * without ever mutating ancestor metadata.
+ * @param {Function} ctor
+ * @returns {{ properties: Record<string, PropertyMeta>, excludeClass: boolean, exposeClass: boolean, propertyNames: string[] }}
+ */
+function getResolvedClassMeta(ctor) {
+  /** @type {Function[]} */
+  const chain = [];
+  let cur = ctor;
+  while (cur && cur !== Function.prototype && cur !== Object.prototype) {
+    chain.unshift(cur);
+    cur = Object.getPrototypeOf(cur);
+  }
+
+  /** @type {Record<string, PropertyMeta>} */
+  const properties = Object.create(null);
+  let excludeClass = false;
+  let excludeClassToPlainOnly = false;
+  let excludeClassToClassOnly = false;
+  let exposeClass = false;
+
+  for (const cls of chain) {
+    const own = getOwnClassMeta(cls);
+    if (!own) continue;
+    if (own.excludeClass) {
+      excludeClass = true;
+      excludeClassToPlainOnly = Boolean(own.excludeClassToPlainOnly);
+      excludeClassToClassOnly = Boolean(own.excludeClassToClassOnly);
+      exposeClass = false;
+    }
+    if (own.exposeClass) {
+      exposeClass = true;
+      excludeClass = false;
+      excludeClassToPlainOnly = false;
+      excludeClassToClassOnly = false;
+    }
+
+    for (const key of Object.keys(own.properties)) {
+      const src = own.properties[key];
+      const existing = properties[key];
+      if (!existing) {
+        properties[key] = {
+          rules: src.rules.slice(),
+          transforms: src.transforms.slice(),
+          typeFn: src.typeFn,
+          optional: src.optional,
+          optionalEntries: src.optionalEntries.map((e) => ({
+            groups: e.groups ? e.groups.slice() : null,
+            always: e.always,
+          })),
+          nullable: src.nullable,
+          nullableEntries: src.nullableEntries.map((e) => ({
+            groups: e.groups ? e.groups.slice() : null,
+            always: e.always,
+          })),
+          defined: src.defined,
+          definedEntries: src.definedEntries.map((e) => ({
+            groups: e.groups ? e.groups.slice() : null,
+            always: e.always,
+          })),
+          hasDefault: src.hasDefault,
+          defaultValue: src.defaultValue,
+          expose: src.expose,
+          exposeName: src.exposeName,
+          exposeGroups: src.exposeGroups ? src.exposeGroups.slice() : null,
+          exclude: src.exclude,
+          excludeToPlainOnly: src.excludeToPlainOnly,
+          excludeToClassOnly: src.excludeToClassOnly,
+          excludeGroups: src.excludeGroups ? src.excludeGroups.slice() : null,
+          validateNested: src.validateNested ? { ...src.validateNested } : null,
+        };
+      } else {
+        existing.rules = existing.rules.concat(src.rules);
+        existing.transforms = existing.transforms.concat(src.transforms);
+        if (src.typeFn) existing.typeFn = src.typeFn;
+        if (src.optional) existing.optional = true;
+        if (src.optionalEntries.length > 0) {
+          existing.optionalEntries = existing.optionalEntries.concat(
+            src.optionalEntries.map((e) => ({
+              groups: e.groups ? e.groups.slice() : null,
+              always: e.always,
+            })),
+          );
+        }
+        if (src.nullable) existing.nullable = true;
+        if (src.nullableEntries.length > 0) {
+          existing.nullableEntries = existing.nullableEntries.concat(
+            src.nullableEntries.map((e) => ({
+              groups: e.groups ? e.groups.slice() : null,
+              always: e.always,
+            })),
+          );
+        }
+        if (src.defined) {
+          existing.defined = true;
+          existing.definedEntries = existing.definedEntries.concat(
+            src.definedEntries.map((e) => ({
+              groups: e.groups ? e.groups.slice() : null,
+              always: e.always,
+            })),
+          );
+          if (src.definedEntries.some((e) => !e.groups || e.groups.length === 0 || e.always)) {
+            existing.optional = false;
+            existing.optionalEntries = [];
+          }
+        }
+        if (src.hasDefault) {
+          existing.hasDefault = true;
+          existing.defaultValue = src.defaultValue;
+        }
+        if (src.expose) {
+          existing.expose = true;
+          existing.exclude = false;
+          if (src.exposeName !== null) existing.exposeName = src.exposeName;
+          if (src.exposeGroups !== null) existing.exposeGroups = src.exposeGroups.slice();
+        }
+        if (src.exclude) {
+          existing.exclude = true;
+          existing.expose = false;
+          existing.excludeToPlainOnly = src.excludeToPlainOnly;
+          existing.excludeToClassOnly = src.excludeToClassOnly;
+          if (src.excludeGroups !== null) existing.excludeGroups = src.excludeGroups.slice();
+        }
+        if (src.validateNested) {
+          existing.validateNested = { ...src.validateNested };
+        }
+      }
+    }
+  }
+
+  return {
+    properties,
+    excludeClass,
+    excludeClassToPlainOnly,
+    excludeClassToClassOnly,
+    exposeClass,
+    propertyNames: Object.keys(properties),
+  };
+}
+
+/**
+ * Checks whether a value is a decorated DTO class (has `Symbol.for('nulweld.schema.class')`
+ * anywhere on its class inheritance chain).
+ * @param {unknown} target
+ * @returns {boolean}
+ */
+export function isDtoClass(target) {
+  if (typeof target !== 'function') return false;
+  let cur = /** @type {Function} */ (target);
+  while (cur && cur !== Function.prototype && cur !== Object.prototype) {
+    if (getOwnClassMeta(cur) !== null) return true;
+    cur = Object.getPrototypeOf(cur);
+  }
+  return false;
+}
+
+/**
+ * Helper to register a validation rule on a property (using `unshift` so stacked
+ * decorators written top-to-bottom run in natural top-to-bottom order).
+ * @param {any} target
+ * @param {string | symbol} propertyKey
+ * @param {ValidationRule} rule
+ */
+function addRule(target, propertyKey, rule) {
+  const pm = ensureOwnPropertyMeta(target, propertyKey);
+  pm.rules.unshift(rule);
+}
+
+/**
+ * Helper to register a transform on a property (using `unshift` so stacked
+ * transforms written top-to-bottom run in natural top-to-bottom order).
+ * @param {any} target
+ * @param {string | symbol} propertyKey
+ * @param {TransformEntry} entry
+ */
+function addTransform(target, propertyKey, entry) {
+  const pm = ensureOwnPropertyMeta(target, propertyKey);
+  pm.transforms.unshift(entry);
+}
+
+/**
+ * Helper to build a dual-mode decorator (supports both `@Dec` and `@Dec(opts)`).
+ * @param {(target: any, propertyKey: string | symbol, opts: ValidationDecoratorOptions) => void} register
+ */
+function makeDualPropertyDecorator(register) {
+  return function dualDecorator(...args) {
+    if (isDirectPropertyDecorator(args)) {
+      register(args[0], args[1], {});
+      return;
+    }
+    const opts = args[0] && typeof args[0] === 'object' ? args[0] : {};
+    return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+      register(target, propertyKey, opts);
+    };
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Type & Presence Decorators
+// ---------------------------------------------------------------------------
+
+export const IsDefined = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  const pm = ensureOwnPropertyMeta(target, propertyKey);
+  pm.defined = true;
+  pm.definedEntries.push({
+    groups: Array.isArray(opts.groups) ? opts.groups.slice() : null,
+    always: Boolean(opts.always),
+  });
+  addRule(target, propertyKey, {
+    name: 'isDefined',
+    kind: 'isDefined',
+    message: opts.message,
+    each: Boolean(opts.each),
+    groups: opts.groups ?? null,
+    always: opts.always,
+    validate: (v) => v !== undefined && v !== null,
+    defaultMessage: (p) => `${p} should not be null or undefined`,
+  });
+});
+
+export const IsOptional = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  const pm = ensureOwnPropertyMeta(target, propertyKey);
+  pm.optional = true;
+  pm.optionalEntries.push({
+    groups: Array.isArray(opts.groups) ? opts.groups.slice() : null,
+    always: Boolean(opts.always),
+  });
+});
+
+export const IsNullable = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  const pm = ensureOwnPropertyMeta(target, propertyKey);
+  pm.nullable = true;
+  pm.nullableEntries.push({
+    groups: Array.isArray(opts.groups) ? opts.groups.slice() : null,
+    always: Boolean(opts.always),
+  });
+});
+
+export const IsString = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  addRule(target, propertyKey, {
+    name: 'isString',
+    kind: 'isString',
+    message: opts.message,
+    each: Boolean(opts.each),
+    groups: opts.groups ?? null,
+    always: opts.always,
+    validate: (v) => typeof v === 'string',
+    defaultMessage: (p) => `${p} must be a string`,
+  });
+});
+
+/**
+ * `@IsNumber(options?, validationOptions?)` or bare `@IsNumber`.
+ * Rejects `NaN` and `Infinity` by default unless `allowNaN` / `allowInfinity` is explicitly set.
+ * @param {...any} args
+ */
+export function IsNumber(...args) {
+  if (isDirectPropertyDecorator(args)) {
+    registerIsNumber(args[0], args[1], {}, {});
+    return;
+  }
+  const numOpts = args[0] && typeof args[0] === 'object' ? args[0] : {};
+  const valOpts = args[1] && typeof args[1] === 'object' ? args[1] : numOpts;
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    registerIsNumber(target, propertyKey, numOpts, valOpts);
+  };
+}
+
+/**
+ * @param {any} target
+ * @param {string | symbol} propertyKey
+ * @param {{ allowNaN?: boolean, allowInfinity?: boolean, maxDecimalPlaces?: number }} numOpts
+ * @param {ValidationDecoratorOptions} valOpts
+ */
+function registerIsNumber(target, propertyKey, numOpts, valOpts) {
+  const allowNaN = Boolean(numOpts.allowNaN);
+  const allowInfinity = Boolean(numOpts.allowInfinity);
+  const maxDec = typeof numOpts.maxDecimalPlaces === 'number' ? numOpts.maxDecimalPlaces : undefined;
+
+  addRule(target, propertyKey, {
+    name: 'isNumber',
+    kind: 'isNumber',
+    meta: { allowNaN, allowInfinity, maxDecimalPlaces: maxDec },
+    message: valOpts.message,
+    each: Boolean(valOpts.each),
+    groups: valOpts.groups ?? null,
+    always: valOpts.always,
+    validate: (v) => {
+      if (typeof v !== 'number') return false;
+      if (Number.isNaN(v)) return allowNaN;
+      if (!Number.isFinite(v)) return allowInfinity;
+      if (maxDec !== undefined && countDecimals(v) > maxDec) {
+        return false;
+      }
+      return true;
+    },
+    defaultMessage: (p) => `${p} must be a finite number`,
+  });
+}
+
+export const IsInt = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  addRule(target, propertyKey, {
+    name: 'isInt',
+    kind: 'isInt',
+    message: opts.message,
+    each: Boolean(opts.each),
+    groups: opts.groups ?? null,
+    always: opts.always,
+    validate: (v) => typeof v === 'number' && Number.isInteger(v),
+    defaultMessage: (p) => `${p} must be an integer number`,
+  });
+});
+
+export const IsBoolean = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  addRule(target, propertyKey, {
+    name: 'isBoolean',
+    kind: 'isBoolean',
+    message: opts.message,
+    each: Boolean(opts.each),
+    groups: opts.groups ?? null,
+    always: opts.always,
+    validate: (v) => typeof v === 'boolean',
+    defaultMessage: (p) => `${p} must be a boolean value`,
+  });
+});
+
+export const IsDate = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  addRule(target, propertyKey, {
+    name: 'isDate',
+    kind: 'isDate',
+    message: opts.message,
+    each: Boolean(opts.each),
+    groups: opts.groups ?? null,
+    always: opts.always,
+    validate: (v) => v instanceof Date && !Number.isNaN(v.getTime()),
+    defaultMessage: (p) => `${p} must be a valid Date instance`,
+  });
+});
+
+export const IsArray = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  addRule(target, propertyKey, {
+    name: 'isArray',
+    kind: 'isArray',
+    message: opts.message,
+    each: Boolean(opts.each),
+    groups: opts.groups ?? null,
+    always: opts.always,
+    validate: (v) => Array.isArray(v),
+    defaultMessage: (p) => `${p} must be an array`,
+  });
+});
+
+export const IsObject = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  addRule(target, propertyKey, {
+    name: 'isObject',
+    kind: 'isObject',
+    message: opts.message,
+    each: Boolean(opts.each),
+    groups: opts.groups ?? null,
+    always: opts.always,
+    validate: (v) => isDtoOrPlainObject(v),
+    defaultMessage: (p) => `${p} must be an object`,
+  });
+});
+
+/**
+ * `@IsEnum(enumOrValues, opts?)`
+ * Accepts either a readonly array of values (`['EUR', 'USD']`) or a TypeScript enum object.
+ * @param {readonly unknown[] | Record<string, unknown>} enumOrValues
+ * @param {ValidationDecoratorOptions} [opts={}]
+ */
+export function IsEnum(enumOrValues, opts = {}) {
+  const values = extractEnumValues(enumOrValues);
+  if (values.length === 0) {
+    throw new TypeError('@IsEnum() requires at least one enum value');
+  }
+  const valueSet = new Set(values);
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    addRule(target, propertyKey, {
+      name: 'isEnum',
+      kind: 'isEnum',
+      meta: { values },
+      message: opts.message,
+      each: Boolean(opts.each),
+      groups: opts.groups ?? null,
+      always: opts.always,
+      validate: (v) => valueSet.has(v),
+      defaultMessage: (p) => `${p} must be one of the following values: ${values.join(', ')}`,
+    });
+  };
+}
+
+// ---------------------------------------------------------------------------
+// String Decorators
+// ---------------------------------------------------------------------------
+
+export const IsNotEmpty = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  addRule(target, propertyKey, {
+    name: 'isNotEmpty',
+    kind: 'isNotEmpty',
+    message: opts.message,
+    each: Boolean(opts.each),
+    groups: opts.groups ?? null,
+    always: opts.always,
+    validate: (v) => v !== '' && v !== null && v !== undefined,
+    defaultMessage: (p) => `${p} should not be empty`,
+  });
+});
+
+/**
+ * `@MinLength(n, opts?)`
+ * @param {number} min
+ * @param {ValidationDecoratorOptions} [opts={}]
+ */
+export function MinLength(min, opts = {}) {
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    addRule(target, propertyKey, {
+      name: 'minLength',
+      kind: 'minLength',
+      meta: { min },
+      message: opts.message,
+      each: Boolean(opts.each),
+      groups: opts.groups ?? null,
+      always: opts.always,
+      validate: (v) => typeof v === 'string' && v.length >= min,
+      defaultMessage: (p) => `${p} must be longer than or equal to ${min} characters`,
+    });
+  };
+}
+
+/**
+ * `@MaxLength(n, opts?)`
+ * @param {number} max
+ * @param {ValidationDecoratorOptions} [opts={}]
+ */
+export function MaxLength(max, opts = {}) {
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    addRule(target, propertyKey, {
+      name: 'maxLength',
+      kind: 'maxLength',
+      meta: { max },
+      message: opts.message,
+      each: Boolean(opts.each),
+      groups: opts.groups ?? null,
+      always: opts.always,
+      validate: (v) => typeof v === 'string' && v.length <= max,
+      defaultMessage: (p) => `${p} must be shorter than or equal to ${max} characters`,
+    });
+  };
+}
+
+/**
+ * `@Length(min, max?, opts?)`
+ * @param {number} min
+ * @param {number | ValidationDecoratorOptions} [maxOrOpts]
+ * @param {ValidationDecoratorOptions} [maybeOpts]
+ */
+export function Length(min, maxOrOpts, maybeOpts) {
+  const max = typeof maxOrOpts === 'number' ? maxOrOpts : undefined;
+  const opts = typeof maxOrOpts === 'object' && maxOrOpts !== null ? maxOrOpts : (maybeOpts || {});
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    addRule(target, propertyKey, {
+      name: 'isLength',
+      kind: 'isLength',
+      meta: { min, max },
+      message: opts.message,
+      each: Boolean(opts.each),
+      groups: opts.groups ?? null,
+      always: opts.always,
+      validate: (v) =>
+        typeof v === 'string' && v.length >= min && (max === undefined || v.length <= max),
+      defaultMessage: (p) =>
+        max === undefined
+          ? `${p} must be longer than or equal to ${min} characters`
+          : `${p} must be between ${min} and ${max} characters`,
+    });
+  };
+}
+
+export const IsEmail = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  addRule(target, propertyKey, {
+    name: 'isEmail',
+    kind: 'isEmail',
+    message: opts.message,
+    each: Boolean(opts.each),
+    groups: opts.groups ?? null,
+    always: opts.always,
+    validate: (v) => typeof v === 'string' && isValidEmail(v),
+    defaultMessage: (p) => `${p} must be an email`,
+  });
+});
+
+/**
+ * `@IsUrl(urlOpts?, validationOpts?)` or bare `@IsUrl`.
+ * Safe by default: allows only `http:` and `https:` URLs unless `protocols` is explicitly overridden.
+ * @param {...any} args
+ */
+export function IsUrl(...args) {
+  if (isDirectPropertyDecorator(args)) {
+    registerIsUrl(args[0], args[1], {}, {});
+    return;
+  }
+  const urlOpts = args[0] && typeof args[0] === 'object' ? args[0] : {};
+  const valOpts = args[1] && typeof args[1] === 'object' ? args[1] : urlOpts;
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    registerIsUrl(target, propertyKey, urlOpts, valOpts);
+  };
+}
+
+/**
+ * @param {any} target
+ * @param {string | symbol} propertyKey
+ * @param {{ protocols?: readonly string[], require_tld?: boolean, require_protocol?: boolean }} urlOpts
+ * @param {ValidationDecoratorOptions} valOpts
+ */
+function registerIsUrl(target, propertyKey, urlOpts, valOpts) {
+  addRule(target, propertyKey, {
+    name: 'isUrl',
+    kind: 'isUrl',
+    meta: { urlOpts },
+    message: valOpts.message,
+    each: Boolean(valOpts.each),
+    groups: valOpts.groups ?? null,
+    always: valOpts.always,
+    validate: (v) => typeof v === 'string' && isValidSafeUrl(v, urlOpts),
+    defaultMessage: (p) => `${p} must be a valid URL address`,
+  });
+}
+
+/**
+ * `@IsUUID(version?, opts?)` or bare `@IsUUID`.
+ * @param {...any} args
+ */
+export function IsUUID(...args) {
+  if (isDirectPropertyDecorator(args)) {
+    registerIsUuid(args[0], args[1], 'all', {});
+    return;
+  }
+  const version = typeof args[0] === 'string' || typeof args[0] === 'number' ? String(args[0]) : 'all';
+  const opts =
+    typeof args[0] === 'object' && args[0] !== null
+      ? args[0]
+      : (args[1] && typeof args[1] === 'object' ? args[1] : {});
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    registerIsUuid(target, propertyKey, version, opts);
+  };
+}
+
+/**
+ * @param {any} target
+ * @param {string | symbol} propertyKey
+ * @param {string} version
+ * @param {ValidationDecoratorOptions} opts
+ */
+function registerIsUuid(target, propertyKey, version, opts) {
+  const re =
+    version !== 'all' && Object.prototype.hasOwnProperty.call(UUID_VERSION_RES, version)
+      ? /** @type {Record<string, RegExp>} */ (UUID_VERSION_RES)[version]
+      : UUID_ALL_RE;
+  addRule(target, propertyKey, {
+    name: 'isUuid',
+    kind: 'isUuid',
+    meta: { version },
+    message: opts.message,
+    each: Boolean(opts.each),
+    groups: opts.groups ?? null,
+    always: opts.always,
+    validate: (v) => typeof v === 'string' && re.test(v),
+    defaultMessage: (p) => `${p} must be a UUID`,
+  });
+}
+
+/**
+ * `@Matches(regex, opts?)`
+ * @param {RegExp} regex
+ * @param {ValidationDecoratorOptions} [opts={}]
+ */
+export function Matches(regex, opts = {}) {
+  if (!(regex instanceof RegExp)) {
+    throw new TypeError('@Matches() expects a RegExp instance');
+  }
+  const safeFlags = regex.flags.replace(/[gy]/g, '');
+  const safeRe = safeFlags === regex.flags ? regex : new RegExp(regex.source, safeFlags);
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    addRule(target, propertyKey, {
+      name: 'matches',
+      kind: 'matches',
+      meta: { regex: safeRe },
+      message: opts.message,
+      each: Boolean(opts.each),
+      groups: opts.groups ?? null,
+      always: opts.always,
+      validate: (v) => typeof v === 'string' && safeRe.test(v),
+      defaultMessage: (p) => `${p} must match ${safeRe} regular expression`,
+    });
+  };
+}
+
+/**
+ * `@IsIn(values, opts?)`
+ * @param {readonly unknown[]} values
+ * @param {ValidationDecoratorOptions} [opts={}]
+ */
+export function IsIn(values, opts = {}) {
+  if (!Array.isArray(values) || values.length === 0) {
+    throw new TypeError('@IsIn() requires a non-empty array of allowed values');
+  }
+  const list = values.slice();
+  const valueSet = new Set(list);
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    addRule(target, propertyKey, {
+      name: 'isIn',
+      kind: 'isIn',
+      meta: { values: list },
+      message: opts.message,
+      each: Boolean(opts.each),
+      groups: opts.groups ?? null,
+      always: opts.always,
+      validate: (v) => valueSet.has(v),
+      defaultMessage: (p) => `${p} must be one of the following values: ${list.join(', ')}`,
+    });
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Number Decorators
+// ---------------------------------------------------------------------------
+
+/**
+ * `@Min(n, opts?)`
+ * @param {number} min
+ * @param {ValidationDecoratorOptions} [opts={}]
+ */
+export function Min(min, opts = {}) {
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    addRule(target, propertyKey, {
+      name: 'min',
+      kind: 'min',
+      meta: { min },
+      message: opts.message,
+      each: Boolean(opts.each),
+      groups: opts.groups ?? null,
+      always: opts.always,
+      validate: (v) => typeof v === 'number' && Number.isFinite(v) && v >= min,
+      defaultMessage: (p) => `${p} must not be less than ${min}`,
+    });
+  };
+}
+
+/**
+ * `@Max(n, opts?)`
+ * @param {number} max
+ * @param {ValidationDecoratorOptions} [opts={}]
+ */
+export function Max(max, opts = {}) {
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    addRule(target, propertyKey, {
+      name: 'max',
+      kind: 'max',
+      meta: { max },
+      message: opts.message,
+      each: Boolean(opts.each),
+      groups: opts.groups ?? null,
+      always: opts.always,
+      validate: (v) => typeof v === 'number' && Number.isFinite(v) && v <= max,
+      defaultMessage: (p) => `${p} must not be greater than ${max}`,
+    });
+  };
+}
+
+export const IsPositive = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  addRule(target, propertyKey, {
+    name: 'isPositive',
+    kind: 'isPositive',
+    message: opts.message,
+    each: Boolean(opts.each),
+    groups: opts.groups ?? null,
+    always: opts.always,
+    validate: (v) => typeof v === 'number' && Number.isFinite(v) && v > 0,
+    defaultMessage: (p) => `${p} must be a positive number`,
+  });
+});
+
+export const IsNegative = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  addRule(target, propertyKey, {
+    name: 'isNegative',
+    kind: 'isNegative',
+    message: opts.message,
+    each: Boolean(opts.each),
+    groups: opts.groups ?? null,
+    always: opts.always,
+    validate: (v) => typeof v === 'number' && Number.isFinite(v) && v < 0,
+    defaultMessage: (p) => `${p} must be a negative number`,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Array & Nested Decorators
+// ---------------------------------------------------------------------------
+
+/**
+ * `@ArrayMinSize(n, opts?)`
+ * @param {number} min
+ * @param {ValidationDecoratorOptions} [opts={}]
+ */
+export function ArrayMinSize(min, opts = {}) {
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    addRule(target, propertyKey, {
+      name: 'arrayMinSize',
+      kind: 'arrayMinSize',
+      meta: { min },
+      message: opts.message,
+      each: false,
+      groups: opts.groups ?? null,
+      always: opts.always,
+      validate: (v) => Array.isArray(v) && v.length >= min,
+      defaultMessage: (p) => `${p} must contain at least ${min} elements`,
+    });
+  };
+}
+
+/**
+ * `@ArrayMaxSize(n, opts?)`
+ * @param {number} max
+ * @param {ValidationDecoratorOptions} [opts={}]
+ */
+export function ArrayMaxSize(max, opts = {}) {
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    addRule(target, propertyKey, {
+      name: 'arrayMaxSize',
+      kind: 'arrayMaxSize',
+      meta: { max },
+      message: opts.message,
+      each: false,
+      groups: opts.groups ?? null,
+      always: opts.always,
+      validate: (v) => Array.isArray(v) && v.length <= max,
+      defaultMessage: (p) => `${p} must contain no more than ${max} elements`,
+    });
+  };
+}
+
+export const ValidateNested = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  const pm = ensureOwnPropertyMeta(target, propertyKey);
+  pm.validateNested = {
+    each: Boolean(opts.each),
+    message: opts.message,
+    groups: opts.groups ?? null,
+    always: opts.always,
+  };
+});
+
+/**
+ * `@Type(() => NestedDtoClass)` — specifies the target DTO class or primitive constructor
+ * for `plainToInstance()` recursion and `classToSchema()` nested schema generation.
+ * @param {() => any} typeFn
+ */
+export function Type(typeFn) {
+  if (typeof typeFn !== 'function') {
+    throw new TypeError('@Type() expects a function returning a constructor, e.g. @Type(() => ItemDto)');
+  }
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    const pm = ensureOwnPropertyMeta(target, propertyKey);
+    pm.typeFn = typeFn;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Transform & Serialization Decorators
+// ---------------------------------------------------------------------------
+
+/**
+ * `@Transform(({ value, obj, key }) => nextValue, opts?)`
+ * @param {(params: { value: any, obj: Record<string, any>, key: string }) => unknown} fn
+ * @param {{ groups?: readonly string[], toPlainOnly?: boolean, toClassOnly?: boolean }} [opts={}]
+ */
+export function Transform(fn, opts = {}) {
+  if (typeof fn !== 'function') {
+    throw new TypeError('@Transform() expects a transform function');
+  }
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    addTransform(target, propertyKey, {
+      fn,
+      groups: opts.groups ?? null,
+      toPlainOnly: Boolean(opts.toPlainOnly),
+      toClassOnly: Boolean(opts.toClassOnly),
+    });
+  };
+}
+
+export const Trim = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  const trOpts = /** @type {any} */ (opts);
+  addTransform(target, propertyKey, {
+    fn: ({ value }) => (typeof value === 'string' ? value.trim() : value),
+    groups: opts.groups ?? null,
+    toPlainOnly: Boolean(trOpts.toPlainOnly),
+    toClassOnly: Boolean(trOpts.toClassOnly),
+  });
+});
+
+export const ToLowerCase = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  const trOpts = /** @type {any} */ (opts);
+  addTransform(target, propertyKey, {
+    fn: ({ value }) => (typeof value === 'string' ? value.toLowerCase() : value),
+    groups: opts.groups ?? null,
+    toPlainOnly: Boolean(trOpts.toPlainOnly),
+    toClassOnly: Boolean(trOpts.toClassOnly),
+  });
+});
+
+export const ToNumber = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  const trOpts = /** @type {any} */ (opts);
+  addTransform(target, propertyKey, {
+    fn: ({ value }) => {
+      if (value === undefined || value === null || typeof value === 'number') return value;
+      if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (trimmed.length === 0) return value;
+        const n = Number(trimmed);
+        return Number.isFinite(n) ? n : value;
+      }
+      if (typeof value === 'boolean') return value ? 1 : 0;
+      if (typeof value === 'bigint') return Number(value);
+      return value;
+    },
+    groups: opts.groups ?? null,
+    toPlainOnly: Boolean(trOpts.toPlainOnly),
+    toClassOnly: trOpts.toClassOnly !== undefined ? Boolean(trOpts.toClassOnly) : !trOpts.toPlainOnly,
+  });
+});
+
+export const ToBoolean = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  const trOpts = /** @type {any} */ (opts);
+  addTransform(target, propertyKey, {
+    fn: ({ value }) => {
+      if (value === undefined || value === null || typeof value === 'boolean') return value;
+      if (typeof value === 'string') {
+        const norm = value.trim().toLowerCase();
+        if (TRUTHY_STRINGS.has(norm)) return true;
+        if (FALSY_STRINGS.has(norm)) return false;
+        return value;
+      }
+      if (typeof value === 'number') {
+        if (value === 1) return true;
+        if (value === 0) return false;
+      }
+      return value;
+    },
+    groups: opts.groups ?? null,
+    toPlainOnly: Boolean(trOpts.toPlainOnly),
+    toClassOnly: trOpts.toClassOnly !== undefined ? Boolean(trOpts.toClassOnly) : !trOpts.toPlainOnly,
+  });
+});
+
+export const ToDate = makeDualPropertyDecorator((target, propertyKey, opts) => {
+  const trOpts = /** @type {any} */ (opts);
+  addTransform(target, propertyKey, {
+    fn: ({ value }) => {
+      if (value === undefined || value === null || value instanceof Date) return value;
+      if (typeof value === 'string') {
+        if (value.trim().length === 0) return value;
+        const d = new Date(value);
+        return Number.isNaN(d.getTime()) ? value : d;
+      }
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        const d = new Date(value);
+        return Number.isNaN(d.getTime()) ? value : d;
+      }
+      return value;
+    },
+    groups: opts.groups ?? null,
+    toPlainOnly: Boolean(trOpts.toPlainOnly),
+    toClassOnly: trOpts.toClassOnly !== undefined ? Boolean(trOpts.toClassOnly) : !trOpts.toPlainOnly,
+  });
+});
+
+/**
+ * `@Default(valueOrFactory)` — supplies a default value when input is `undefined`.
+ * Non-primitive static defaults (arrays, objects, Dates) are deep-cloned per instance!
+ * @param {unknown} valueOrFactory
+ */
+export function Default(valueOrFactory) {
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    const pm = ensureOwnPropertyMeta(target, propertyKey);
+    pm.hasDefault = true;
+    pm.defaultValue = valueOrFactory;
+  };
+}
+
+/**
+ * `@Expose(opts?)` or bare `@Expose` (class-level or property-level).
+ * @param {...any} args
+ */
+export function Expose(...args) {
+  const direct = detectDirectClassOrPropertyDecorator(args);
+  if (direct === 'class') {
+    const cm = ensureOwnClassMeta(args[0]);
+    cm.exposeClass = true;
+    cm.excludeClass = false;
+    return;
+  }
+  if (direct === 'property') {
+    const pm = ensureOwnPropertyMeta(args[0], args[1]);
+    pm.expose = true;
+    pm.exclude = false;
+    return;
+  }
+  const opts = args[0] && typeof args[0] === 'object' ? args[0] : {};
+  return (/** @type {any} */ target, /** @type {string | symbol | undefined} */ propertyKey) => {
+    if (propertyKey === undefined) {
+      const cm = ensureOwnClassMeta(target);
+      cm.exposeClass = true;
+      cm.excludeClass = false;
+      return;
+    }
+    const pm = ensureOwnPropertyMeta(target, propertyKey);
+    pm.expose = true;
+    pm.exclude = false;
+    pm.exposeName = typeof opts.name === 'string' && !isForbiddenKey(opts.name) ? opts.name : null;
+    pm.exposeGroups = Array.isArray(opts.groups) ? opts.groups.slice() : null;
+  };
+}
+
+/**
+ * `@Exclude(opts?)` or bare `@Exclude` (class-level or property-level).
+ * @param {...any} args
+ */
+export function Exclude(...args) {
+  const direct = detectDirectClassOrPropertyDecorator(args);
+  if (direct === 'class') {
+    const cm = ensureOwnClassMeta(args[0]);
+    cm.excludeClass = true;
+    cm.exposeClass = false;
+    return;
+  }
+  if (direct === 'property') {
+    const pm = ensureOwnPropertyMeta(args[0], args[1]);
+    pm.exclude = true;
+    pm.expose = false;
+    return;
+  }
+  const opts = args[0] && typeof args[0] === 'object' ? args[0] : {};
+  return (/** @type {any} */ target, /** @type {string | symbol | undefined} */ propertyKey) => {
+    if (propertyKey === undefined) {
+      const cm = ensureOwnClassMeta(target);
+      cm.excludeClass = true;
+      cm.excludeClassToPlainOnly = Boolean(opts.toPlainOnly);
+      cm.excludeClassToClassOnly = Boolean(opts.toClassOnly);
+      cm.exposeClass = false;
+      return;
+    }
+    const pm = ensureOwnPropertyMeta(target, propertyKey);
+    pm.exclude = true;
+    pm.expose = false;
+    pm.excludeToPlainOnly = Boolean(opts.toPlainOnly);
+    pm.excludeToClassOnly = Boolean(opts.toClassOnly);
+    pm.excludeGroups = Array.isArray(opts.groups) ? opts.groups.slice() : null;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Transformation: `plainToInstance` & `instanceToPlain`
+// ---------------------------------------------------------------------------
+
+/**
+ * Converts a single value using a `@Type(() => Target)` constructor (nested DTO or primitive).
+ * @param {any} TypeCtor
+ * @param {unknown} val
+ * @param {Record<string, any>} opts
+ * @param {number} depth
+ * @returns {unknown}
+ */
+function convertWithTypeCtor(TypeCtor, val, opts, depth, path) {
+  if (val === undefined || val === null || !TypeCtor) return val;
+  if (Array.isArray(val)) {
+    return val.map((item, idx) =>
+      convertWithTypeCtor(TypeCtor, item, opts, depth + 1, path.concat(idx)),
+    );
+  }
+  if (TypeCtor === Number) {
+    if (typeof val === 'number') return val;
+    if (typeof val === 'string' && val.trim().length > 0) {
+      const n = Number(val.trim());
+      return Number.isFinite(n) ? n : val;
+    }
+    if (typeof val === 'boolean') return val ? 1 : 0;
+    return val;
+  }
+  if (TypeCtor === String) {
+    if (typeof val === 'string') return val;
+    if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') {
+      return String(val);
+    }
+    return val;
+  }
+  if (TypeCtor === Boolean) {
+    if (typeof val === 'boolean') return val;
+    if (typeof val === 'string') {
+      const norm = val.trim().toLowerCase();
+      if (TRUTHY_STRINGS.has(norm)) return true;
+      if (FALSY_STRINGS.has(norm)) return false;
+    }
+    if (val === 1) return true;
+    if (val === 0) return false;
+    return val;
+  }
+  if (TypeCtor === Date) {
+    if (val instanceof Date) return val;
+    if (typeof val === 'string' && val.trim().length > 0) {
+      const d = new Date(val);
+      return Number.isNaN(d.getTime()) ? val : d;
+    }
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      const d = new Date(val);
+      return Number.isNaN(d.getTime()) ? val : d;
+    }
+    return val;
+  }
+  if (TypeCtor === BigInt) {
+    if (typeof val === 'bigint') return val;
+    if (typeof val === 'number' && Number.isInteger(val)) return BigInt(val);
+    if (typeof val === 'string' && val.trim().length > 0) {
+      try {
+        return BigInt(val.trim());
+      } catch {
+        return val;
+      }
+    }
+    return val;
+  }
+  if (typeof TypeCtor === 'function' && isDtoOrPlainObject(val)) {
+    if (val instanceof TypeCtor) return val;
+    return plainToInstanceInternal(TypeCtor, val, opts, depth + 1, path);
+  }
+  return val;
+}
+
+/**
+ * Internal recursive implementation of `plainToInstance` with nesting depth guard.
+ * @template T
+ * @param {new (...args: any[]) => T} DtoClass
+ * @param {unknown} plain
+ * @param {{ whitelist?: boolean, forbidNonWhitelisted?: boolean, groups?: readonly string[] }} opts
+ * @param {number} depth
+ * @param {readonly (string | number)[]} [path=[]]
+ * @returns {T}
+ */
+function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
+  if (depth > MAX_NESTING_DEPTH) {
+    throw new SchemaValidationError([
+      { path: path.slice(), code: 'max_depth', message: `Maximum DTO nesting depth (${MAX_NESTING_DEPTH}) exceeded` },
+    ]);
+  }
+  if (typeof DtoClass !== 'function') {
+    throw new TypeError('plainToInstance() expects a DTO class constructor');
+  }
+
+  const resolved = getResolvedClassMeta(DtoClass);
+  const instance = new DtoClass();
+  if (!isDtoOrPlainObject(plain)) {
+    return instance;
+  }
+
+  const whitelist = Boolean(opts.whitelist || opts.forbidNonWhitelisted);
+  const forbidNonWhitelisted = Boolean(opts.forbidNonWhitelisted);
+  const activeGroups = opts.groups;
+
+  // Build map from exposeName -> propertyName so renamed incoming keys work too
+  /** @type {Map<string, string>} */
+  const aliasToProp = new Map();
+  for (const propName of resolved.propertyNames) {
+    const pm = resolved.properties[propName];
+    if (pm.exposeName) {
+      aliasToProp.set(pm.exposeName, propName);
+    }
+  }
+
+  // Whitelisted keys are strictly decorated DTO properties (and their @Expose({ name }) aliases)
+  // — undecorated class fields are never mass-assignable when whitelist is enabled.
+  const allowedKeys = new Set(resolved.propertyNames);
+  for (const alias of aliasToProp.keys()) {
+    allowedKeys.add(alias);
+  }
+
+  // Build a prototype-pollution-free plain view for @Transform({ obj })
+  /** @type {Record<string, unknown>} */
+  const safePlain = {};
+  /** @type {string[]} */
+  const extraneousKeys = [];
+  for (const key of Object.getOwnPropertyNames(plain)) {
+    if (isForbiddenKey(key)) {
+      if (forbidNonWhitelisted) {
+        extraneousKeys.push(key);
+      }
+      continue;
+    }
+    if (!Object.prototype.propertyIsEnumerable.call(plain, key)) continue;
+    defineSafeProperty(safePlain, key, plain[key]);
+    if (!allowedKeys.has(key)) {
+      extraneousKeys.push(key);
+    }
+  }
+
+  if (forbidNonWhitelisted && extraneousKeys.length > 0) {
+    throw new SchemaValidationError(
+      extraneousKeys.map((k) => ({
+        path: path.concat(k),
+        code: isForbiddenKey(k) ? 'forbidden_key' : 'whitelistValidation',
+        message: isForbiddenKey(k)
+          ? `Forbidden property key "${k}" is not allowed`
+          : `property ${k} should not exist`,
+      })),
+    );
+  }
+
+  const excludeClassForClass = Boolean(
+    resolved.excludeClass && (!resolved.excludeClassToPlainOnly || resolved.excludeClassToClassOnly),
+  );
+
+  // Copy non-decorated properties when whitelist is false and class is not excluded
+  if (!whitelist && !excludeClassForClass) {
+    for (const key of Object.keys(safePlain)) {
+      if (!hasOwn(resolved.properties, key) && !aliasToProp.has(key)) {
+        defineSafeProperty(/** @type {any} */ (instance), key, safePlain[key]);
+      }
+    }
+  }
+
+  // Process all declared DTO properties
+  for (const propName of resolved.propertyNames) {
+    const pm = resolved.properties[propName];
+    if (
+      pm.exclude &&
+      (!pm.excludeToPlainOnly || pm.excludeToClassOnly) &&
+      matchesGroups(pm.excludeGroups, false, activeGroups)
+    ) {
+      continue;
+    }
+    if (excludeClassForClass) {
+      if (!pm.expose) continue;
+      if (pm.exposeGroups && !matchesGroups(pm.exposeGroups, false, activeGroups)) continue;
+    } else if (pm.expose && pm.exposeGroups && !matchesGroups(pm.exposeGroups, false, activeGroups)) {
+      continue;
+    }
+
+    const sourceKey =
+      hasOwn(safePlain, propName)
+        ? propName
+        : (pm.exposeName && hasOwn(safePlain, pm.exposeName) ? pm.exposeName : null);
+
+    let val = sourceKey !== null ? safePlain[sourceKey] : /** @type {any} */ (instance)[propName];
+
+    // Apply @Default when undefined
+    if (val === undefined && pm.hasDefault) {
+      val =
+        typeof pm.defaultValue === 'function'
+          ? /** @type {() => unknown} */ (pm.defaultValue)()
+          : cloneDefaultValue(pm.defaultValue);
+    }
+
+    // Apply @Type(() => Target) recursion / primitive coercion
+    if (pm.typeFn && val !== undefined && val !== null) {
+      const TypeCtor = pm.typeFn();
+      val = convertWithTypeCtor(TypeCtor, val, opts, depth, path.concat(propName));
+    }
+
+    // Apply @Transform / @Trim / @ToLowerCase / @ToNumber / @ToBoolean / @ToDate
+    for (const tr of pm.transforms) {
+      if (tr.toPlainOnly && !tr.toClassOnly) continue;
+      if (!matchesGroups(tr.groups, false, activeGroups)) continue;
+      val = tr.fn({ value: val, obj: safePlain, key: propName });
+    }
+
+    if (val !== undefined || sourceKey !== null || hasOwn(/** @type {any} */ (instance), propName)) {
+      defineSafeProperty(/** @type {any} */ (instance), propName, val);
+    }
+  }
+
+  return instance;
+}
+
+/**
+ * Instantiates a DTO class (or array of DTOs) from plain JSON/object data.
+ * Strips `__proto__`/`constructor`/`prototype`, applies `@Default`, `@Type`, and `@Transform`.
+ *
+ * @template T
+ * @param {new (...args: any[]) => T} DtoClass
+ * @param {unknown} plain
+ * @param {{ whitelist?: boolean, forbidNonWhitelisted?: boolean, groups?: readonly string[] }} [options={}]
+ * @returns {any}
+ */
+export function plainToInstance(DtoClass, plain, options = {}) {
+  if (Array.isArray(plain)) {
+    return plain.map((item) => plainToInstanceInternal(DtoClass, item, options, 0));
+  }
+  return plainToInstanceInternal(DtoClass, plain, options, 0);
+}
+
+/**
+ * Serializes a DTO instance (or array of instances) into a plain JSON-safe object,
+ * respecting `@Exclude()`, `@Expose()`, and `excludeExtraneousValues`.
+ *
+ * @param {unknown} instance
+ * @param {{ excludeExtraneousValues?: boolean, groups?: readonly string[] }} [options={}]
+ * @returns {any}
+ */
+export function instanceToPlain(instance, options = {}) {
+  return instanceToPlainInternal(instance, options, new Map(), 0);
+}
+
+/**
+ * @param {unknown} value
+ * @param {{ excludeExtraneousValues?: boolean, groups?: readonly string[] }} options
+ * @param {Map<unknown, unknown>} activeAncestors
+ * @param {number} depth
+ * @returns {any}
+ */
+function instanceToPlainInternal(value, options, activeAncestors, depth) {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (depth > MAX_NESTING_DEPTH) {
+    throw new SchemaValidationError([
+      {
+        path: [],
+        code: 'max_depth',
+        message: `Maximum serialization nesting depth (${MAX_NESTING_DEPTH}) exceeded`,
+      },
+    ]);
+  }
+  if (activeAncestors.has(value)) {
+    return activeAncestors.get(value);
+  }
+  if (value instanceof Date) {
+    return new Date(value.getTime());
+  }
+  if (ArrayBuffer.isView(value) || value instanceof RegExp || value instanceof Map || value instanceof Set) {
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    /** @type {unknown[]} */
+    const outArr = [];
+    activeAncestors.set(value, outArr);
+    try {
+      for (let i = 0; i < value.length; i++) {
+        outArr.push(instanceToPlainInternal(value[i], options, activeAncestors, depth + 1));
+      }
+      return outArr;
+    } finally {
+      activeAncestors.delete(value);
+    }
+  }
+
+  const ctor = value.constructor;
+  const hasMeta = typeof ctor === 'function' && isDtoClass(ctor);
+  const resolved = hasMeta ? getResolvedClassMeta(ctor) : null;
+  const excludeClassForPlain = Boolean(
+    resolved?.excludeClass && (!resolved.excludeClassToClassOnly || resolved.excludeClassToPlainOnly),
+  );
+  const excludeAllByDefault = Boolean(options.excludeExtraneousValues || excludeClassForPlain);
+  const activeGroups = options.groups;
+
+  /** @type {Record<string, unknown>} */
+  const out = {};
+  activeAncestors.set(value, out);
+  try {
+    const keys = Object.keys(value);
+
+    for (const key of keys) {
+      if (isForbiddenKey(key)) continue;
+      const pm = resolved ? resolved.properties[key] : null;
+
+      // Determine exclusion / exposure
+      if (pm) {
+        if (
+          pm.exclude &&
+          (!pm.excludeToClassOnly || pm.excludeToPlainOnly) &&
+          matchesGroups(pm.excludeGroups, false, activeGroups)
+        ) {
+          continue;
+        }
+        if (excludeAllByDefault) {
+          if (!pm.expose) continue;
+          if (pm.exposeGroups && !matchesGroups(pm.exposeGroups, false, activeGroups)) continue;
+        } else if (pm.expose && pm.exposeGroups && !matchesGroups(pm.exposeGroups, false, activeGroups)) {
+          continue;
+        }
+      } else if (excludeAllByDefault) {
+        continue;
+      }
+
+      let fieldVal = /** @type {any} */ (value)[key];
+
+      if (pm) {
+        for (const tr of pm.transforms) {
+          if (tr.toClassOnly && !tr.toPlainOnly) continue;
+          if (!matchesGroups(tr.groups, false, activeGroups)) continue;
+          fieldVal = tr.fn({ value: fieldVal, obj: /** @type {any} */ (value), key });
+        }
+      }
+
+      const outKey = pm?.exposeName && !isForbiddenKey(pm.exposeName) ? pm.exposeName : key;
+      defineSafeProperty(out, outKey, instanceToPlainInternal(fieldVal, options, activeAncestors, depth + 1));
+    }
+
+    return out;
+  } finally {
+    activeAncestors.delete(value);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Validation: `ClassValidationError`, `validateSync`, `validate`, `validateOrReject`
+// ---------------------------------------------------------------------------
+
+/**
+ * Structured property validation error returned by `validate()` / `validateSync()`.
+ */
+export class ClassValidationError {
+  /**
+   * @param {{
+   *   target?: object,
+   *   property: string,
+   *   value?: unknown,
+   *   constraints?: Record<string, string>,
+   *   children?: ClassValidationError[],
+   * }} init
+   */
+  constructor(init) {
+    if (init.target !== undefined) {
+      this.target = init.target;
+    }
+    /** @type {string} */
+    this.property = init.property;
+    /** @type {unknown} */
+    this.value = init.value;
+    /** @type {Record<string, string>} */
+    this.constraints = init.constraints ? { ...init.constraints } : {};
+    /** @type {ClassValidationError[]} */
+    this.children = Array.isArray(init.children) ? init.children : [];
+  }
+}
+
+/**
+ * Internal recursive validation of a DTO instance.
+ * @param {any} instance
+ * @param {{
+ *   groups?: readonly string[],
+ *   skipMissingProperties?: boolean,
+ *   whitelist?: boolean,
+ *   forbidNonWhitelisted?: boolean,
+ *   stopAtFirstError?: boolean,
+ * }} opts
+ * @param {Set<unknown>} seen
+ * @param {number} depth
+ * @returns {ClassValidationError[]}
+ */
+function validateInstanceInternal(instance, opts, seen, depth) {
+  if (depth > MAX_NESTING_DEPTH) {
+    return [
+      new ClassValidationError({
+        property: '',
+        value: instance,
+        constraints: { maxDepth: `Maximum validation nesting depth (${MAX_NESTING_DEPTH}) exceeded` },
+      }),
+    ];
+  }
+  if (!isDtoOrPlainObject(instance)) {
+    return [
+      new ClassValidationError({
+        property: '',
+        value: instance,
+        constraints: { isObject: `Expected DTO object instance, received ${describeValueType(instance)}` },
+      }),
+    ];
+  }
+  if (seen.has(instance)) {
+    return [];
+  }
+  seen.add(instance);
+  try {
+    const ctor = instance.constructor;
+    const resolved = typeof ctor === 'function' ? getResolvedClassMeta(ctor) : null;
+    /** @type {ClassValidationError[]} */
+    const errors = [];
+
+    // Always detect forbidden own prototype-pollution keys
+    for (const key of Object.getOwnPropertyNames(instance)) {
+      if (isForbiddenKey(key)) {
+        errors.push(
+          new ClassValidationError({
+            target: instance,
+            property: key,
+            value: instance[key],
+            constraints: { forbidden_key: `Forbidden property key "${key}" is not allowed` },
+          }),
+        );
+      }
+    }
+
+    if (!resolved) {
+      return errors;
+    }
+
+    const activeGroups = opts.groups;
+    const skipMissing = Boolean(opts.skipMissingProperties);
+    const stopAtFirst = Boolean(opts.stopAtFirstError);
+
+    if (opts.whitelist || opts.forbidNonWhitelisted) {
+      const allowed = new Set(resolved.propertyNames);
+      for (const key of Object.keys(instance)) {
+        if (isForbiddenKey(key)) continue;
+        if (!allowed.has(key)) {
+          if (opts.forbidNonWhitelisted) {
+            errors.push(
+              new ClassValidationError({
+                target: instance,
+                property: key,
+                value: instance[key],
+                constraints: { whitelistValidation: `property ${key} should not exist` },
+              }),
+            );
+          } else if (opts.whitelist) {
+            delete instance[key];
+          }
+        }
+      }
+    }
+
+    const nestedHydrateOpts = {
+      whitelist: Boolean(opts.whitelist && !opts.forbidNonWhitelisted),
+      forbidNonWhitelisted: false,
+      groups: activeGroups,
+    };
+
+    for (const propName of resolved.propertyNames) {
+      const pm = resolved.properties[propName];
+      const value = instance[propName];
+
+      const isDefinedActive =
+        pm.definedEntries.length > 0
+          ? pm.definedEntries.some((e) => matchesGroups(e.groups, e.always, activeGroups))
+          : pm.defined;
+      const isOptionalActive =
+        pm.optionalEntries.length > 0
+          ? pm.optionalEntries.some((e) => matchesGroups(e.groups, e.always, activeGroups))
+          : pm.optional;
+      const isNullableActive =
+        pm.nullableEntries.length > 0
+          ? pm.nullableEntries.some((e) => matchesGroups(e.groups, e.always, activeGroups))
+          : pm.nullable;
+
+      // Skip validation when optional/nullable/skipMissingProperties
+      if (value === undefined && !isDefinedActive && (isOptionalActive || skipMissing)) {
+        continue;
+      }
+      if (value === null && !isDefinedActive && isNullableActive) {
+        continue;
+      }
+
+      /** @type {Record<string, string>} */
+      const constraints = {};
+      /** @type {ClassValidationError[]} */
+      const children = [];
+
+      for (const rule of pm.rules) {
+        if (!matchesGroups(rule.groups, rule.always, activeGroups)) {
+          continue;
+        }
+        if (rule.each) {
+          if (!Array.isArray(value)) {
+            constraints[rule.name] = formatRuleMessage(rule, propName, value);
+            if (stopAtFirst) break;
+            continue;
+          }
+          let allValid = true;
+          for (let i = 0; i < value.length; i++) {
+            if (!rule.validate(value[i], instance, propName)) {
+              allValid = false;
+              break;
+            }
+          }
+          if (!allValid) {
+            constraints[rule.name] = formatRuleMessage(rule, propName, value);
+            if (stopAtFirst) break;
+          }
+        } else if (!rule.validate(value, instance, propName)) {
+          constraints[rule.name] = formatRuleMessage(rule, propName, value);
+          if (stopAtFirst) break;
+        }
+      }
+
+      // Handle @ValidateNested()
+      if (
+        pm.validateNested &&
+        matchesGroups(pm.validateNested.groups, pm.validateNested.always, activeGroups)
+      ) {
+        const vn = pm.validateNested;
+        const ExpectedCtor = pm.typeFn ? pm.typeFn() : null;
+
+        if (vn.each) {
+          if (!Array.isArray(value)) {
+            constraints.nestedValidation =
+              typeof vn.message === 'string'
+                ? vn.message
+                : `${propName} must be an array of nested objects`;
+          } else {
+            for (let i = 0; i < value.length; i++) {
+              const elem = value[i];
+              if (!isDtoOrPlainObject(elem)) {
+                children.push(
+                  new ClassValidationError({
+                    target: instance,
+                    property: String(i),
+                    value: elem,
+                    constraints: {
+                      nestedValidation:
+                        typeof vn.message === 'string'
+                          ? vn.message
+                          : `each value in nested property ${propName} must be an object`,
+                    },
+                  }),
+                );
+                continue;
+              }
+              const targetElem =
+                ExpectedCtor && isDtoClass(ExpectedCtor) && !(elem instanceof ExpectedCtor)
+                  ? plainToInstanceInternal(ExpectedCtor, elem, nestedHydrateOpts, depth + 1)
+                  : elem;
+              const elemErrors = validateInstanceInternal(targetElem, opts, seen, depth + 1);
+              if (elemErrors.length > 0) {
+                children.push(
+                  new ClassValidationError({
+                    target: instance,
+                    property: String(i),
+                    value: elem,
+                    children: elemErrors,
+                  }),
+                );
+              }
+            }
+          }
+        } else {
+          if (!isDtoOrPlainObject(value)) {
+            constraints.nestedValidation =
+              typeof vn.message === 'string'
+                ? vn.message
+                : `nested property ${propName} must be an object`;
+          } else {
+            const targetObj =
+              ExpectedCtor && isDtoClass(ExpectedCtor) && !(value instanceof ExpectedCtor)
+                ? plainToInstanceInternal(ExpectedCtor, value, nestedHydrateOpts, depth + 1)
+                : value;
+            const nestedErrors = validateInstanceInternal(targetObj, opts, seen, depth + 1);
+            for (const ne of nestedErrors) {
+              children.push(ne);
+            }
+          }
+        }
+      }
+
+      if (Object.keys(constraints).length > 0 || children.length > 0) {
+        errors.push(
+          new ClassValidationError({
+            target: instance,
+            property: propName,
+            value,
+            constraints,
+            children,
+          }),
+        );
+      }
+    }
+
+    return errors;
+  } finally {
+    seen.delete(instance);
+  }
+}
+
+/**
+ * Synchronously validates a DTO instance and returns `ClassValidationError[]`.
+ * @param {object} instance
+ * @param {{
+ *   groups?: readonly string[],
+ *   skipMissingProperties?: boolean,
+ *   whitelist?: boolean,
+ *   forbidNonWhitelisted?: boolean,
+ *   stopAtFirstError?: boolean,
+ * }} [options={}]
+ * @returns {ClassValidationError[]}
+ */
+export function validateSync(instance, options = {}) {
+  return validateInstanceInternal(instance, options, new Set(), 0);
+}
+
+/**
+ * Asynchronously validates a DTO instance and resolves to `ClassValidationError[]`.
+ * @param {object} instance
+ * @param {{
+ *   groups?: readonly string[],
+ *   skipMissingProperties?: boolean,
+ *   whitelist?: boolean,
+ *   forbidNonWhitelisted?: boolean,
+ *   stopAtFirstError?: boolean,
+ * }} [options={}]
+ * @returns {Promise<ClassValidationError[]>}
+ */
+export async function validate(instance, options = {}) {
+  return validateSync(instance, options);
+}
+
+/**
+ * Flattens nested `ClassValidationError[]` into `@nulweld/schema` `SchemaIssue[]`
+ * with accurate dotted/indexed paths (e.g. `['items', 1, 'sku']`).
+ * @param {readonly ClassValidationError[]} errors
+ * @param {readonly (string | number)[]} [prefix=[]]
+ * @returns {import('./errors.js').SchemaIssue[]}
+ */
+function flattenClassErrorsToIssues(errors, prefix = []) {
+  /** @type {import('./errors.js').SchemaIssue[]} */
+  const issues = [];
+  for (const err of errors) {
+    const seg = /^\d+$/.test(err.property) ? Number(err.property) : err.property;
+    const nextPath = err.property === '' ? prefix.slice() : prefix.concat(seg);
+    if (err.constraints) {
+      for (const [code, message] of Object.entries(err.constraints)) {
+        issues.push({
+          path: nextPath,
+          code,
+          message,
+        });
+      }
+    }
+    if (Array.isArray(err.children) && err.children.length > 0) {
+      const nested = flattenClassErrorsToIssues(err.children, nextPath);
+      for (const item of nested) issues.push(item);
+    }
+  }
+  return issues;
+}
+
+/**
+ * Validates a DTO instance and throws `SchemaValidationError` with path-accurate issues on failure.
+ * @param {object} instance
+ * @param {{
+ *   groups?: readonly string[],
+ *   skipMissingProperties?: boolean,
+ *   whitelist?: boolean,
+ *   forbidNonWhitelisted?: boolean,
+ *   stopAtFirstError?: boolean,
+ * }} [options={}]
+ * @returns {Promise<void>}
+ */
+export async function validateOrReject(instance, options = {}) {
+  const errors = validateSync(instance, options);
+  if (errors.length > 0) {
+    throw new SchemaValidationError(flattenClassErrorsToIssues(errors));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Schema Compilation: `classToSchema(DtoClass)` -> real `ObjectSchema`
+// ---------------------------------------------------------------------------
+
+/**
+ * Builds an `@nulweld/schema` field schema from a single DTO property's metadata so
+ * `describeSchema()` and `toJsonSchema()` emit complete OpenAPI 3.1 / JSON Schema metadata.
+ * @param {PropertyMeta} pm
+ * @param {WeakMap<Function, BaseSchema<any, any>>} building
+ * @param {{ unknownKeys?: 'strip' | 'strict' | 'passthrough', groups?: readonly string[] }} [compileOpts={}]
+ * @returns {BaseSchema<any, any>}
+ */
+function buildFieldSchema(pm, building, compileOpts = {}) {
+  const activeGroups = compileOpts.groups;
+  const rules = pm.rules.filter((r) => matchesGroups(r.groups, r.always, activeGroups));
+  const hasEachRule = rules.some((r) => r.each);
+  const validateNestedActive =
+    pm.validateNested && matchesGroups(pm.validateNested.groups, pm.validateNested.always, activeGroups)
+      ? pm.validateNested
+      : null;
+  const hasArrayRule =
+    rules.some((r) => r.kind === 'isArray' || r.kind === 'arrayMinSize' || r.kind === 'arrayMaxSize') ||
+    Boolean(validateNestedActive?.each) ||
+    hasEachRule;
+
+  const TypeCtor = pm.typeFn ? pm.typeFn() : null;
+
+  /**
+   * Builds the scalar/nested element schema from rules matching `eachFlag`.
+   * @param {boolean} eachFlag
+   * @returns {BaseSchema<any, any>}
+   */
+  function buildInnerSchema(eachFlag) {
+    if (validateNestedActive && TypeCtor && isDtoClass(TypeCtor)) {
+      return compileClassSchemaInternal(TypeCtor, compileOpts, building);
+    }
+
+    const relevant = rules.filter((r) => Boolean(r.each) === eachFlag);
+    const hasKind = (k) => relevant.some((r) => r.kind === k);
+    const findRule = (k) => relevant.find((r) => r.kind === k);
+
+    const enumRule = findRule('isEnum') ?? findRule('isIn');
+    if (enumRule && Array.isArray(enumRule.meta?.values)) {
+      const vals = enumRule.meta.values.filter((v) => typeof v === 'string' || typeof v === 'number');
+      if (vals.length > 0) {
+        return new EnumSchema(vals);
+      }
+    }
+
+    if (
+      hasKind('isString') ||
+      hasKind('minLength') ||
+      hasKind('maxLength') ||
+      hasKind('isLength') ||
+      hasKind('isEmail') ||
+      hasKind('isUrl') ||
+      hasKind('isUuid') ||
+      hasKind('matches') ||
+      TypeCtor === String
+    ) {
+      let str = new StringSchema();
+      for (const r of relevant) {
+        if (r.kind === 'isNotEmpty') str = str.nonempty();
+        else if (r.kind === 'minLength') str = str.min(r.meta.min);
+        else if (r.kind === 'maxLength') str = str.max(r.meta.max);
+        else if (r.kind === 'isLength') {
+          str = str.min(r.meta.min);
+          if (r.meta.max !== undefined) str = str.max(r.meta.max);
+        } else if (r.kind === 'isEmail') str = str.email();
+        else if (r.kind === 'isUrl') {
+          const urlOpts = r.meta?.urlOpts ? { ...r.meta.urlOpts } : {};
+          if (typeof r.message === 'string') urlOpts.message = r.message;
+          str = str.url(urlOpts);
+        } else if (r.kind === 'isUuid') str = str.uuid();
+        else if (r.kind === 'matches') str = str.regex(r.meta.regex);
+      }
+      return str;
+    }
+
+    if (
+      hasKind('isNumber') ||
+      hasKind('isInt') ||
+      hasKind('min') ||
+      hasKind('max') ||
+      hasKind('isPositive') ||
+      hasKind('isNegative') ||
+      TypeCtor === Number
+    ) {
+      /** @type {BaseSchema<any, any>} */
+      let num = new NumberSchema();
+      /** @type {number | undefined} */
+      let maxDecimalPlaces;
+      for (const r of relevant) {
+        if (r.kind === 'isNumber') {
+          if (!r.meta?.allowInfinity) num = /** @type {NumberSchema} */ (num).finite();
+          if (typeof r.meta?.maxDecimalPlaces === 'number') {
+            maxDecimalPlaces =
+              maxDecimalPlaces === undefined
+                ? r.meta.maxDecimalPlaces
+                : Math.min(maxDecimalPlaces, r.meta.maxDecimalPlaces);
+          }
+        } else if (r.kind === 'isInt') num = /** @type {NumberSchema} */ (num).int();
+        else if (r.kind === 'min') num = /** @type {NumberSchema} */ (num).min(r.meta.min);
+        else if (r.kind === 'max') num = /** @type {NumberSchema} */ (num).max(r.meta.max);
+        else if (r.kind === 'isPositive') num = /** @type {NumberSchema} */ (num).positive();
+        else if (r.kind === 'isNegative') num = /** @type {NumberSchema} */ (num).negative();
+      }
+      if (maxDecimalPlaces !== undefined) {
+        const limit = maxDecimalPlaces;
+        num = num.refine(
+          (v) => typeof v === 'number' && Number.isFinite(v) && countDecimals(v) <= limit,
+          `Number must have at most ${limit} decimal place${limit === 1 ? '' : 's'}`,
+        );
+      }
+      return num;
+    }
+
+    if (hasKind('isBoolean') || TypeCtor === Boolean) {
+      return new BooleanSchema();
+    }
+
+    if (hasKind('isDate') || TypeCtor === Date) {
+      return new DateSchema();
+    }
+
+    if (TypeCtor && isDtoClass(TypeCtor)) {
+      return compileClassSchemaInternal(TypeCtor, compileOpts, building);
+    }
+
+    if (hasKind('isObject')) {
+      return new ObjectSchema({});
+    }
+
+    if (hasKind('isNotEmpty')) {
+      return new UnknownSchema().refine(
+        (v) => v !== '' && v !== null && v !== undefined,
+        'Value should not be empty',
+      );
+    }
+
+    return new UnknownSchema();
+  }
+
+  /** @type {BaseSchema<any, any>} */
+  let fieldSchema;
+  if (hasArrayRule) {
+    const itemSchema = buildInnerSchema(true);
+    let arr = new ArraySchema(itemSchema);
+    for (const r of rules) {
+      if (r.kind === 'arrayMinSize') arr = arr.min(r.meta.min);
+      else if (r.kind === 'arrayMaxSize') arr = arr.max(r.meta.max);
+    }
+    fieldSchema = arr;
+  } else {
+    fieldSchema = buildInnerSchema(false);
+  }
+
+  const isDefinedActive =
+    pm.definedEntries.length > 0
+      ? pm.definedEntries.some((e) => matchesGroups(e.groups, e.always, activeGroups))
+      : pm.defined;
+  const isOptionalActive =
+    pm.optionalEntries.length > 0
+      ? pm.optionalEntries.some((e) => matchesGroups(e.groups, e.always, activeGroups))
+      : pm.optional;
+  const isNullableActive =
+    pm.nullableEntries.length > 0
+      ? pm.nullableEntries.some((e) => matchesGroups(e.groups, e.always, activeGroups))
+      : pm.nullable;
+
+  if (isNullableActive && !isDefinedActive) {
+    fieldSchema = fieldSchema.nullable();
+  }
+  if (pm.hasDefault) {
+    fieldSchema = fieldSchema.default(pm.defaultValue);
+  } else if (isOptionalActive && !isDefinedActive) {
+    fieldSchema = fieldSchema.optional();
+  }
+
+  return fieldSchema;
+}
+
+/**
+ * `ObjectSchema` subclass bound to a decorated DTO class.
+ * - `instanceof ObjectSchema === true` (100% compatible with `~standard`, `toJsonSchema()`, `describeSchema()`, `.strict()`, `.strip()`, `.passthrough()`, `.pick()`, `.omit()`, `.partial()`).
+ * - `parse()` / `safeParse()` runs `plainToInstance()` + `validateSync()` and returns a genuine `instanceof DtoClass`.
+ *
+ * @template T
+ * @extends {ObjectSchema<any>}
+ */
+export class ClassObjectSchema extends ObjectSchema {
+  /**
+   * @param {new (...args: any[]) => T} dtoClass
+   * @param {Record<string, BaseSchema<any, any>>} shape
+   * @param {{ unknownKeys?: 'strip' | 'strict' | 'passthrough', explicitUnknownKeys?: boolean, groups?: readonly string[], meta?: import('./base.js').SchemaMeta }} [opts={}]
+   */
+  constructor(dtoClass, shape, opts = {}) {
+    super(shape, opts);
+    /** @type {new (...args: any[]) => T} */
+    this.dtoClass = dtoClass;
+    /** @type {readonly string[] | undefined} */
+    this._groups = opts.groups;
+  }
+
+  /** @override */
+  _clone(nextMeta) {
+    return /** @type {this} */ (
+      new ClassObjectSchema(this.dtoClass, this.shape, {
+        unknownKeys: this._unknownKeys,
+        explicitUnknownKeys: this._explicitUnknownKeys,
+        groups: this._groups,
+        meta: nextMeta,
+      })
+    );
+  }
+
+  /** @override */
+  strict() {
+    return new ClassObjectSchema(this.dtoClass, this.shape, {
+      unknownKeys: 'strict',
+      explicitUnknownKeys: true,
+      groups: this._groups,
+      meta: cloneMeta(this._meta),
+    });
+  }
+
+  /** @override */
+  strip() {
+    return new ClassObjectSchema(this.dtoClass, this.shape, {
+      unknownKeys: 'strip',
+      explicitUnknownKeys: true,
+      groups: this._groups,
+      meta: cloneMeta(this._meta),
+    });
+  }
+
+  /** @override */
+  passthrough() {
+    return new ClassObjectSchema(this.dtoClass, this.shape, {
+      unknownKeys: 'passthrough',
+      explicitUnknownKeys: true,
+      groups: this._groups,
+      meta: cloneMeta(this._meta),
+    });
+  }
+
+  /**
+   * @override
+   * @param {unknown} input
+   * @param {import('./base.js').ParseContext} ctx
+   * @returns {import('./base.js').InternalParseResult<T>}
+   */
+  _parse(input, ctx) {
+    if (!isDtoOrPlainObject(input)) {
+      ctx.addIssue({
+        code: 'invalid_type',
+        message: `Expected object, received ${describeValueType(input)}`,
+      });
+      return PARSE_FAIL;
+    }
+
+    // Reject prototype-pollution keys and excessive nesting depth recursively (fail closed)
+    const scanIssue = findNestedForbiddenKey(input);
+    if (scanIssue) {
+      if (scanIssue.kind === 'max_depth') {
+        ctx.addIssue({
+          path: scanIssue.path,
+          code: 'max_depth',
+          message: `Maximum nesting depth (${MAX_NESTING_DEPTH}) exceeded`,
+        });
+      } else {
+        const badKey = scanIssue.path[scanIssue.path.length - 1];
+        ctx.addIssue({
+          path: scanIssue.path,
+          code: 'forbidden_key',
+          message: `Forbidden property key "${badKey}" is not allowed`,
+        });
+      }
+      return PARSE_FAIL;
+    }
+
+    const beforeIssues = ctx.issues.length;
+    const isStrict = this._unknownKeys === 'strict';
+    const isStrip = this._unknownKeys === 'strip';
+
+    let instance;
+    try {
+      instance = plainToInstanceInternal(
+        this.dtoClass,
+        input,
+        {
+          whitelist: isStrip || isStrict,
+          forbidNonWhitelisted: isStrict,
+          groups: this._groups,
+        },
+        0,
+      );
+    } catch (err) {
+      if (err instanceof SchemaValidationError) {
+        for (const issue of err.issues) {
+          ctx.addIssue(issue);
+        }
+        return PARSE_FAIL;
+      }
+      throw err;
+    }
+
+    const classErrors = validateInstanceInternal(
+      instance,
+      {
+        groups: this._groups,
+        whitelist: isStrip,
+        forbidNonWhitelisted: isStrict,
+      },
+      new Set(),
+      0,
+    );
+    if (classErrors.length > 0) {
+      const issues = flattenClassErrorsToIssues(classErrors);
+      for (const issue of issues) {
+        ctx.addIssue(issue);
+      }
+    }
+
+    if (ctx.issues.length > beforeIssues) {
+      return PARSE_FAIL;
+    }
+    return parseOk(instance);
+  }
+}
+
+/**
+ * Internal recursive compiler for `classToSchema` handling circular self-referencing DTOs.
+ * @template T
+ * @param {new (...args: any[]) => T} DtoClass
+ * @param {{ unknownKeys?: 'strip' | 'strict' | 'passthrough', groups?: readonly string[] }} opts
+ * @param {WeakMap<Function, BaseSchema<any, any>>} building
+ * @returns {ClassObjectSchema<T>}
+ */
+function compileClassSchemaInternal(DtoClass, opts, building) {
+  if (typeof DtoClass !== 'function') {
+    throw new TypeError('classToSchema() expects a DTO class constructor');
+  }
+  const inProgress = building.get(DtoClass);
+  if (inProgress) {
+    return /** @type {ClassObjectSchema<T>} */ (inProgress);
+  }
+
+  const resolved = getResolvedClassMeta(DtoClass);
+  /** @type {Record<string, BaseSchema<any, any>>} */
+  const placeholderShape = {};
+  const placeholder = new ClassObjectSchema(DtoClass, placeholderShape, opts);
+  building.set(DtoClass, placeholder);
+
+  /** @type {Record<string, BaseSchema<any, any>>} */
+  const shape = {};
+  for (const propName of resolved.propertyNames) {
+    defineSafeProperty(shape, propName, buildFieldSchema(resolved.properties[propName], building, opts));
+  }
+
+  const compiled = new ClassObjectSchema(DtoClass, shape, opts);
+  building.set(DtoClass, compiled);
+  return compiled;
+}
+
+/**
+ * Compiles any decorated DTO class into a real `@nulweld/schema` `ObjectSchema`
+ * (supporting `parse()`, `safeParse()`, `~standard`, `.toJsonSchema()`, `.describeSchema()`,
+ * `.strict()`, `.strip()`, `.passthrough()`, `.pick()`, `.omit()`, `.partial()`).
+ *
+ * @template T
+ * @param {new (...args: any[]) => T} DtoClass
+ * @param {{ unknownKeys?: 'strip' | 'strict' | 'passthrough', groups?: readonly string[] }} [options={}]
+ * @returns {ClassObjectSchema<T>}
+ */
+export function classToSchema(DtoClass, options = {}) {
+  return compileClassSchemaInternal(DtoClass, options, new WeakMap());
+}
+
+export { PARAM_TYPES_LOWER_SYM, PARAM_TYPES_CAMEL_SYM, DESIGN_TYPE_SYM };

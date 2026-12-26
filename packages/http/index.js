@@ -1,0 +1,1152 @@
+// @ts-check
+import { createToken, useInject } from '../core/index.js';
+
+export const HTTP_TOKEN = createToken('@nulweld/http');
+export const TYPED_HTTP_TOKEN = createToken('@nulweld/http:typed');
+
+/**
+ * Typed HTTP error carrying response metadata and parsed error body.
+ */
+export class HttpError extends Error {
+  /**
+   * @param {{ message?: string, status?: number, statusText?: string, body?: any, url?: string, cause?: any }} [info]
+   */
+  constructor({ message, status = 0, statusText = '', body = null, url = '', cause } = {}) {
+    super(message || (status ? `HTTP ${status}${statusText ? ' ' + statusText : ''}` : statusText || 'HTTP Error'));
+    this.name = 'HttpError';
+    this.status = status;
+    this.statusText = statusText;
+    this.body = body;
+    this.url = url;
+    if (cause !== undefined) {
+      this.cause = cause;
+    }
+  }
+}
+
+/**
+ * Merge header objects case-insensitively while preserving caller casing.
+ * Passing `undefined` or `null` for a header value removes any inherited value.
+ * @param {Record<string, string | undefined | null> | Headers} [baseHeaders]
+ * @param {Record<string, string | undefined | null> | Headers} [overrideHeaders]
+ * @returns {Record<string, string>}
+ */
+function mergeHeaders(baseHeaders, overrideHeaders) {
+  /** @type {Map<string, [string, string]>} */
+  const map = new Map();
+
+  const apply = (src) => {
+    if (!src) return;
+    const entries =
+      typeof Headers !== 'undefined' && src instanceof Headers
+        ? Array.from(src.entries())
+        : Object.entries(src);
+    for (const [k, v] of entries) {
+      const lower = k.toLowerCase();
+      if (v === undefined || v === null) {
+        map.delete(lower);
+      } else {
+        map.set(lower, [k, String(v)]);
+      }
+    }
+  };
+
+  apply(baseHeaders);
+  apply(overrideHeaders);
+
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const [, [origKey, val]] of map) {
+    out[origKey] = val;
+  }
+  return out;
+}
+
+/**
+ * @param {Record<string, string>} headers
+ * @param {string} lowerName
+ * @returns {boolean}
+ */
+function hasHeader(headers, lowerName) {
+  return Object.keys(headers).some((k) => k.toLowerCase() === lowerName);
+}
+
+const SYNTHETIC_ORIGIN = 'http://__nulweld_local_origin__.invalid';
+const SENSITIVE_HEADER_RE =
+  /^(?:authorization|proxy-authorization|cookie|.*(?:api-?key|auth|token|secret|session|credential).*)$/i;
+
+/**
+ * Resolve a URL string's origin relative to `fallbackOrigin`, returning `null` if opaque or unparseable.
+ * @param {string} urlStr
+ * @param {string} fallbackOrigin
+ * @returns {string | null}
+ */
+function resolveOrigin(urlStr, fallbackOrigin) {
+  try {
+    const parsed = new URL(urlStr, fallbackOrigin);
+    if (!parsed.origin || parsed.origin === 'null') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Determine whether `resolvedUrl` targets a different origin than `baseUrl`.
+ * @param {string} baseUrl
+ * @param {string} resolvedUrl
+ * @returns {boolean}
+ */
+function isCrossOriginUrl(baseUrl, resolvedUrl) {
+  if (!baseUrl) return false;
+  const pageOrigin =
+    typeof window !== 'undefined' && window.location && window.location.origin && window.location.origin !== 'null'
+      ? window.location.origin
+      : SYNTHETIC_ORIGIN;
+  const baseOrigin = resolveOrigin(baseUrl, pageOrigin);
+  const targetOrigin = resolveOrigin(resolvedUrl, pageOrigin);
+  if (!baseOrigin || !targetOrigin) return true;
+  return baseOrigin !== targetOrigin;
+}
+
+/**
+ * Filter sensitive authentication/credential headers from client-level default headers
+ * before sending a cross-origin request.
+ * @param {Record<string, string | undefined | null> | Headers} defaultHeaders
+ * @returns {Record<string, string>}
+ */
+function stripSensitiveHeaders(defaultHeaders) {
+  /** @type {Record<string, string>} */
+  const safe = {};
+  if (!defaultHeaders) return safe;
+  const entries =
+    typeof Headers !== 'undefined' && defaultHeaders instanceof Headers
+      ? Array.from(defaultHeaders.entries())
+      : Object.entries(defaultHeaders);
+  for (const [k, v] of entries) {
+    if (v === undefined || v === null) continue;
+    if (SENSITIVE_HEADER_RE.test(k)) continue;
+    safe[k] = String(v);
+  }
+  return safe;
+}
+
+/**
+ * Build final request URL from baseUrl, path, and optional query params (preserving `#hash` order).
+ * @param {string} baseUrl
+ * @param {string} path
+ * @param {Record<string, any>} [params]
+ * @returns {string}
+ */
+function buildUrl(baseUrl, path, params) {
+  const rawPath = String(path ?? '');
+  let url;
+  if (/^https?:\/\//i.test(rawPath) || rawPath.startsWith('//')) {
+    url = rawPath;
+  } else if (!baseUrl) {
+    url = rawPath;
+  } else {
+    const cleanBase = String(baseUrl).replace(/\/+$/, '');
+    if (!rawPath) {
+      url = cleanBase;
+    } else if (rawPath.startsWith('/') || rawPath.startsWith('?') || rawPath.startsWith('#')) {
+      url = cleanBase + rawPath;
+    } else {
+      url = cleanBase + '/' + rawPath;
+    }
+  }
+
+  if (params && typeof params === 'object') {
+    const sp = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v === undefined || v === null) continue;
+      if (Array.isArray(v)) {
+        for (const item of v) {
+          if (item !== undefined && item !== null) sp.append(k, String(item));
+        }
+      } else {
+        sp.append(k, String(v));
+      }
+    }
+    const qs = sp.toString();
+    if (qs) {
+      const hashIdx = url.indexOf('#');
+      const basePart = hashIdx !== -1 ? url.slice(0, hashIdx) : url;
+      const hashPart = hashIdx !== -1 ? url.slice(hashIdx) : '';
+      url = basePart + (basePart.includes('?') ? '&' : '?') + qs + hashPart;
+    }
+  }
+
+  return url;
+}
+
+/**
+ * Race a response body parsing promise against an AbortSignal so timeouts and
+ * external cancellations remain enforced across the entire body read.
+ * @template T
+ * @param {Promise<T>} promise
+ * @param {AbortSignal} signal
+ * @param {Response} response
+ * @returns {Promise<T>}
+ */
+function raceBodyWithAbort(promise, signal, response) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    try {
+      response?.body?.cancel?.().catch?.(() => {});
+    } catch {
+      // ignore
+    }
+    return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      try {
+        response?.body?.cancel?.().catch?.(() => {});
+      } catch {
+        // ignore
+      }
+      reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+/**
+ * Check if a request body should be passed straight to `fetch` without JSON.stringify.
+ * @param {any} body
+ * @returns {boolean}
+ */
+function isRawBody(body) {
+  if (typeof body === 'string') return true;
+  if (typeof FormData !== 'undefined' && body instanceof FormData) return true;
+  if (typeof Blob !== 'undefined' && body instanceof Blob) return true;
+  if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) return true;
+  if (typeof ArrayBuffer !== 'undefined' && body instanceof ArrayBuffer) return true;
+  if (ArrayBuffer.isView(body)) return true;
+  if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) return true;
+  return false;
+}
+
+/**
+ * Parse a Fetch Response body cleanly according to content-type / responseType.
+ * @param {Response} response
+ * @param {string} responseType
+ */
+async function parseResponseBody(response, responseType) {
+  if (responseType === 'raw') return response;
+  if (response.status === 204 || response.status === 205) return null;
+
+  if (responseType === 'blob') return response.blob();
+  if (responseType === 'arrayBuffer') return response.arrayBuffer();
+  if (responseType === 'text') return response.text();
+
+  const contentType = (response.headers?.get?.('content-type') || '').toLowerCase();
+  const expectsJson =
+    responseType === 'json' || contentType.includes('application/json') || contentType.includes('+json');
+
+  const text = await response.text();
+  if (!text) return null;
+
+  if (expectsJson) {
+    try {
+      return JSON.parse(text);
+    } catch (err) {
+      if (!response.ok) {
+        return text;
+      }
+      throw new HttpError({
+        message: `Failed to parse JSON response from ${response.url || ''}: ${err.message}`,
+        status: response.status,
+        statusText: response.statusText,
+        body: text,
+        url: response.url || '',
+        cause: err,
+      });
+    }
+  }
+
+  return text;
+}
+
+/**
+ * Create a zero-dependency Fetch HTTP client & Nulweld plugin.
+ * @param {{
+ *   baseUrl?: string,
+ *   headers?: Record<string, string | undefined | null> | Headers,
+ *   timeoutMs?: number,
+ *   onRequest?: (config: any) => any | Promise<any>,
+ *   onError?: (error: HttpError, config: any) => any | Promise<any>,
+ *   fetch?: typeof globalThis.fetch
+ * }} [options]
+ */
+export function createHttpClient({
+  baseUrl = '',
+  headers: defaultHeaders = {},
+  timeoutMs = 15000,
+  credentials: defaultCredentials,
+  onRequest,
+  onError,
+  fetch: customFetch,
+} = {}) {
+  /**
+   * Perform an HTTP request with interceptors, timeout abort, and automatic JSON handling.
+   * @param {string} path
+   * @param {any} [opts]
+   */
+  async function request(path, opts = {}) {
+    const resolvedUrl = buildUrl(baseUrl, path, opts.params ?? opts.query);
+    const fetchFn = customFetch || globalThis.fetch;
+    if (typeof fetchFn !== 'function') {
+      throw new HttpError({
+        message: 'Native fetch API is not available in this environment.',
+        status: 0,
+        statusText: 'Environment Error',
+        url: resolvedUrl,
+      });
+    }
+
+    const crossOrigin = Boolean(baseUrl) && isCrossOriginUrl(baseUrl, resolvedUrl);
+    const effectiveDefaults = crossOrigin ? stripSensitiveHeaders(defaultHeaders) : defaultHeaders;
+    const effectiveCredentials = crossOrigin ? undefined : (opts.credentials ?? defaultCredentials);
+
+    let config = {
+      url: resolvedUrl,
+      method: String(opts.method || 'GET').toUpperCase(),
+      headers: mergeHeaders(effectiveDefaults, opts.headers),
+      body: opts.body,
+      timeoutMs: opts.timeoutMs ?? timeoutMs,
+      responseType: opts.responseType || 'auto',
+      signal: opts.signal,
+      credentials: effectiveCredentials,
+    };
+
+    if (typeof onRequest === 'function') {
+      const updated = await onRequest(config);
+      if (updated && typeof updated === 'object') {
+        config = updated;
+      }
+    }
+
+    let serializedBody = config.body;
+    if (serializedBody !== undefined && serializedBody !== null && !isRawBody(serializedBody)) {
+      serializedBody = JSON.stringify(serializedBody);
+      if (!hasHeader(config.headers, 'content-type')) {
+        config.headers['Content-Type'] = 'application/json';
+      }
+    }
+
+    const controller = new AbortController();
+    let timedOut = false;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let timer = null;
+
+    const externalSignal = config.signal;
+    const onExternalAbort = () => {
+      controller.abort(externalSignal?.reason);
+    };
+
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    if (config.timeoutMs > 0 && Number.isFinite(config.timeoutMs)) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, config.timeoutMs);
+    }
+
+    /** @type {Response | undefined} */
+    let response;
+    let parsedBody;
+    try {
+      /** @type {RequestInit} */
+      const init = {
+        method: config.method,
+        headers: config.headers,
+        signal: controller.signal,
+      };
+      if (serializedBody !== undefined && serializedBody !== null && config.method !== 'GET' && config.method !== 'HEAD') {
+        init.body = serializedBody;
+      }
+      if (config.credentials !== undefined) {
+        init.credentials = config.credentials;
+      }
+
+      response = await fetchFn(config.url, init);
+
+      if (config.responseType === 'raw') {
+        parsedBody = response;
+      } else {
+        parsedBody = await raceBodyWithAbort(
+          parseResponseBody(response, config.responseType),
+          controller.signal,
+          response
+        );
+      }
+    } catch (err) {
+      const httpErr = timedOut
+        ? new HttpError({
+            message: `Request timed out after ${config.timeoutMs}ms`,
+            status: 408,
+            statusText: 'Request Timeout',
+            body: null,
+            url: config.url,
+            cause: err,
+          })
+        : err instanceof HttpError
+          ? err
+          : !response || controller.signal.aborted
+            ? new HttpError({
+                message: err?.message || 'Network Error',
+                status: 0,
+                statusText: err?.name || 'Network Error',
+                body: null,
+                url: config.url,
+                cause: err,
+              })
+            : new HttpError({
+                message: err?.message || 'Response Parse Error',
+                status: response.status,
+                statusText: response.statusText,
+                body: null,
+                url: config.url,
+                cause: err,
+              });
+
+      if (typeof onError === 'function') {
+        await onError(httpErr, config);
+      }
+      throw httpErr;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+
+    if (config.responseType !== 'raw' && !response.ok) {
+      const bodyMsg =
+        parsedBody && typeof parsedBody === 'object'
+          ? typeof parsedBody.message === 'string'
+            ? parsedBody.message
+            : typeof parsedBody.detail === 'string'
+              ? parsedBody.detail
+              : typeof parsedBody.title === 'string'
+                ? parsedBody.title
+                : undefined
+          : undefined;
+      const httpErr = new HttpError({
+        message: bodyMsg || `HTTP ${response.status} ${response.statusText || ''}`.trim(),
+        status: response.status,
+        statusText: response.statusText,
+        body: parsedBody,
+        url: config.url,
+      });
+      if (typeof onError === 'function') {
+        await onError(httpErr, config);
+      }
+      throw httpErr;
+    }
+
+    return parsedBody;
+  }
+
+  const client = {
+    name: '@nulweld/http',
+    version: '0.1.0',
+    baseUrl: String(baseUrl || ''),
+    request,
+    /**
+     * @param {string} path
+     * @param {any} [opts]
+     */
+    get(path, opts) {
+      return request(path, { ...opts, method: 'GET' });
+    },
+    /**
+     * @param {string} path
+     * @param {any} [body]
+     * @param {any} [opts]
+     */
+    post(path, body, opts) {
+      return request(path, { ...opts, method: 'POST', body });
+    },
+    /**
+     * @param {string} path
+     * @param {any} [body]
+     * @param {any} [opts]
+     */
+    put(path, body, opts) {
+      return request(path, { ...opts, method: 'PUT', body });
+    },
+    /**
+     * @param {string} path
+     * @param {any} [body]
+     * @param {any} [opts]
+     */
+    patch(path, body, opts) {
+      return request(path, { ...opts, method: 'PATCH', body });
+    },
+    /**
+     * @param {string} path
+     * @param {any} [opts]
+     */
+    delete(path, opts) {
+      return request(path, { ...opts, method: 'DELETE' });
+    },
+    /**
+     * Install the HTTP client plugin into a Nulweld app instance.
+     * @param {any} app
+     */
+    install(app) {
+      app.provide(HTTP_TOKEN, client);
+    },
+  };
+
+  return client;
+}
+
+/**
+ * Retrieve the active HTTP client from app DI context.
+ */
+export function useHttp() {
+  const client = useInject(HTTP_TOKEN, null);
+  if (!client) {
+    throw new Error('useHttp() requires createHttpClient() to be installed via app.use(http).');
+  }
+  return client;
+}
+
+// ============================================================================
+// Typed Full-Stack RPC Client (`createTypedClient`)
+// ============================================================================
+
+const ROUTE_SHORTHAND_RE = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)$/i;
+const ROUTE_LEAF_MARKER = Symbol.for('nulweld.http.routeLeaf');
+const BLOCKED_PROXY_KEYS = new Set([
+  'then',
+  'catch',
+  'finally',
+  'toJSON',
+  'valueOf',
+  'toString',
+  'constructor',
+  'prototype',
+  '__proto__',
+]);
+
+/**
+ * Join route prefix and path cleanly without duplicate slashes.
+ * @param {string} prefix
+ * @param {string} routePath
+ * @returns {string}
+ */
+function joinRoutePaths(prefix, routePath) {
+  const a = String(prefix || '').replace(/\/+$/, '');
+  const b = String(routePath || '').replace(/^\/+/, '');
+  if (!a && !b) return '/';
+  if (!a) return '/' + b;
+  if (!b) return a.startsWith('/') ? a : '/' + a;
+  const combined = `${a}/${b}`;
+  return combined.startsWith('/') ? combined : '/' + combined;
+}
+
+/**
+ * Avoid duplicating a baseUrl path suffix when manifest `fullPath` already starts with it.
+ * Example: baseUrl="/api" + fullPath="/api/orders" -> "/orders" so buildUrl("/api", "/orders") => "/api/orders".
+ * @param {string} baseUrl
+ * @param {string} fullPath
+ * @returns {string}
+ */
+function stripOverlappingBasePrefix(baseUrl, fullPath) {
+  if (!baseUrl || !fullPath || !fullPath.startsWith('/')) return fullPath;
+  let basePath = '';
+  if (/^https?:\/\//i.test(baseUrl)) {
+    try {
+      basePath = new URL(baseUrl).pathname;
+    } catch {
+      return fullPath;
+    }
+  } else {
+    basePath = baseUrl.split(/[?#]/, 1)[0];
+  }
+  const cleanBasePath = basePath.replace(/\/+$/, '');
+  if (!cleanBasePath || cleanBasePath === '/') return fullPath;
+  if (fullPath === cleanBasePath) return '/';
+  if (fullPath.startsWith(cleanBasePath + '/')) {
+    return fullPath.slice(cleanBasePath.length);
+  }
+  return fullPath;
+}
+
+/**
+ * Interpolate `:param`, optional `:param?`, and `*wildcard` segments in a route path.
+ * All parameter values are URI-encoded to prevent path injection.
+ * @param {string} pathTemplate
+ * @param {Record<string, any>} [params]
+ * @param {string} [method]
+ * @returns {string}
+ */
+export function interpolatePath(pathTemplate, params, method = '') {
+  const template = String(pathTemplate ?? '');
+  if (!template.includes(':') && !template.includes('*')) {
+    return template;
+  }
+
+  const paramBag = params && typeof params === 'object' ? params : null;
+  const hasOwn = (key) => Boolean(paramBag && Object.prototype.hasOwnProperty.call(paramBag, key));
+  const label = method ? `${method.toUpperCase()} ${template}` : template;
+
+  const segments = template.split('/');
+  /** @type {string[]} */
+  const out = [];
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (seg.startsWith(':')) {
+      const optional = seg.endsWith('?');
+      const rawName = optional ? seg.slice(1, -1) : seg.slice(1);
+      // Strip optional regex constraint like :id(\\d+)
+      const parenIdx = rawName.indexOf('(');
+      const name = parenIdx !== -1 ? rawName.slice(0, parenIdx) : rawName;
+      const present = hasOwn(name) && paramBag[name] !== undefined && paramBag[name] !== null;
+
+      if (!present) {
+        if (optional) continue;
+        throw new Error(`Missing required route parameter ":${name}" for ${label}`);
+      }
+      const strVal = String(paramBag[name]);
+      if (strVal === '.' || strVal === '..') {
+        throw new Error(`Invalid path traversal parameter ":${name}" ("${strVal}") for ${label}`);
+      }
+      out.push(encodeURIComponent(strVal));
+      continue;
+    }
+
+    if (seg.startsWith('*')) {
+      const name = seg.slice(1) || '*';
+      const val = hasOwn(name)
+        ? paramBag[name]
+        : hasOwn('*')
+          ? paramBag['*']
+          : undefined;
+      if (val === undefined || val === null) {
+        continue;
+      }
+      const rawParts = String(val)
+        .replace(/^\/+/, '')
+        .split('/');
+      const encodedParts = [];
+      for (let j = 0; j < rawParts.length; j++) {
+        const part = rawParts[j];
+        if (part === '.' || part === '..') {
+          throw new Error(`Invalid path traversal segment "${part}" for wildcard parameter "*${name}" in ${label}`);
+        }
+        encodedParts.push(encodeURIComponent(part));
+      }
+      out.push(encodedParts.join('/'));
+      continue;
+    }
+
+    out.push(seg);
+  }
+
+  const joined = out.join('/');
+  return joined || (template.startsWith('/') ? '/' : '');
+}
+
+/**
+ * Derive a clean camelCase namespace key from a controller name in a RouteManifest.
+ * @param {string} controllerName
+ * @param {string} fullPath
+ * @returns {string}
+ */
+function controllerNameToNamespace(controllerName, fullPath) {
+  const raw = String(controllerName || '').trim();
+  const parenMatch = raw.match(/^Controller\(([^)]+)\)$/);
+  if (parenMatch) {
+    const segs = parenMatch[1]
+      .split('/')
+      .filter((s) => s && s !== 'api' && !s.startsWith(':') && !/^v\d+$/i.test(s));
+    const chosen = segs[segs.length - 1] || 'root';
+    return chosen.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+  }
+  if (raw) {
+    const stripped = raw.replace(/Controller$/i, '') || raw;
+    return stripped.charAt(0).toLowerCase() + stripped.slice(1);
+  }
+  const segs = String(fullPath || '')
+    .split('/')
+    .filter((s) => s && s !== 'api' && !s.startsWith(':') && !/^v\d+$/i.test(s));
+  return segs[0] || 'root';
+}
+
+/**
+ * Normalize a single endpoint leaf descriptor.
+ * @param {any} value
+ * @param {string} [prefix]
+ * @returns {any | null}
+ */
+function normalizeRouteLeaf(value, prefix = '') {
+  if (typeof value === 'string') {
+    const m = value.trim().match(ROUTE_SHORTHAND_RE);
+    if (!m) return null;
+    return {
+      [ROUTE_LEAF_MARKER]: true,
+      method: m[1].toUpperCase(),
+      path: prefix ? joinRoutePaths(prefix, m[2]) : m[2],
+      fromManifest: false,
+    };
+  }
+
+  if (value && typeof value === 'object' && typeof value.method === 'string' && typeof value.path === 'string') {
+    const rawPath = typeof value.fullPath === 'string' && value.fullPath ? value.fullPath : value.path;
+    return {
+      [ROUTE_LEAF_MARKER]: true,
+      method: value.method.toUpperCase(),
+      path: prefix ? joinRoutePaths(prefix, rawPath) : rawPath,
+      headers: value.headers,
+      timeoutMs: value.timeoutMs,
+      responseType: value.responseType,
+      fromManifest: Boolean(value.fromManifest),
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Recursively normalize a `routes` definition map (nested namespaces, controller descriptors, or leaf descriptors).
+ * @param {Record<string, any>} routes
+ * @param {string} [prefix]
+ * @returns {Record<string, any>}
+ */
+function normalizeRoutesTree(routes, prefix = '') {
+  /** @type {Record<string, any>} */
+  const out = Object.create(null);
+  if (!routes || typeof routes !== 'object') return out;
+
+  for (const [key, val] of Object.entries(routes)) {
+    if (BLOCKED_PROXY_KEYS.has(key) || !val) continue;
+
+    const leaf = normalizeRouteLeaf(val, prefix);
+    if (leaf) {
+      out[key] = leaf;
+      continue;
+    }
+
+    // Controller-like descriptor: { prefix: '/orders', routes: { list: ... } }
+    if (typeof val === 'object' && typeof val.prefix === 'string' && val.routes && typeof val.routes === 'object') {
+      const nestedPrefix = prefix ? joinRoutePaths(prefix, val.prefix) : val.prefix;
+      out[key] = normalizeRoutesTree(val.routes, nestedPrefix);
+      continue;
+    }
+
+    if (typeof val === 'object' && !Array.isArray(val)) {
+      out[key] = normalizeRoutesTree(val, prefix);
+    }
+  }
+  return out;
+}
+
+/**
+ * Convert a `@nulweld/server` `RouteManifestEntry[]` (or `{ routes: [...] }`) into a nested route tree.
+ * @param {any} manifest
+ * @returns {Record<string, any>}
+ */
+function buildTreeFromManifest(manifest) {
+  /** @type {Record<string, any>} */
+  const out = Object.create(null);
+  const list = Array.isArray(manifest)
+    ? manifest
+    : manifest && Array.isArray(manifest.routes)
+      ? manifest.routes
+      : [];
+
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (typeof entry.method !== 'string') continue;
+    const rawPath = entry.fullPath || entry.path;
+    if (typeof rawPath !== 'string') continue;
+
+    const ns = controllerNameToNamespace(entry.controller, rawPath);
+    const handler = String(entry.handler || 'call');
+    const leaf = {
+      [ROUTE_LEAF_MARKER]: true,
+      method: entry.method.toUpperCase(),
+      path: rawPath,
+      fromManifest: true,
+    };
+
+    if (!out[ns]) out[ns] = Object.create(null);
+    out[ns][handler] = leaf;
+
+    if (entry.controller && entry.controller !== ns && !BLOCKED_PROXY_KEYS.has(entry.controller)) {
+      if (!out[entry.controller]) out[entry.controller] = out[ns];
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Resolve a convention-based HTTP method and path when `createTypedClient<AppRoutes>({ baseUrl })`
+ * is used without a runtime route map or manifest.
+ * @param {string[]} pathSegments
+ * @param {any} input
+ * @returns {{ method: string, path: string }}
+ */
+function resolveConventionRoute(pathSegments, input) {
+  const action = pathSegments[pathSegments.length - 1] || '';
+  const resourceSegs = pathSegments.slice(0, -1);
+  const resourcePath = '/' + resourceSegs.map(encodeURIComponent).join('/');
+  const params = input?.params && typeof input.params === 'object' ? input.params : null;
+  const paramKeys = params ? Object.keys(params).filter((k) => params[k] !== undefined && params[k] !== null) : [];
+  const paramSuffix = paramKeys.length > 0 ? '/' + paramKeys.map((k) => `:${k}`).join('/') : '';
+
+  if (input?.method) {
+    return { method: String(input.method).toUpperCase(), path: resourcePath + paramSuffix };
+  }
+
+  switch (action) {
+    case 'list':
+    case 'findAll':
+    case 'index':
+      return { method: 'GET', path: resourcePath + paramSuffix };
+    case 'get':
+    case 'getOne':
+    case 'findOne':
+    case 'findById':
+    case 'byId':
+    case 'show':
+      return { method: 'GET', path: resourcePath + (paramSuffix || '/:id') };
+    case 'create':
+    case 'add':
+      return { method: 'POST', path: resourcePath + paramSuffix };
+    case 'update':
+    case 'replace':
+      return { method: 'PUT', path: resourcePath + (paramSuffix || (params ? '' : '/:id')) };
+    case 'patch':
+      return { method: 'PATCH', path: resourcePath + (paramSuffix || (params ? '' : '/:id')) };
+    case 'delete':
+    case 'remove':
+    case 'destroy':
+      return { method: 'DELETE', path: resourcePath + (paramSuffix || '/:id') };
+    default: {
+      const method = input && input.body !== undefined ? 'POST' : 'GET';
+      const base = resourceSegs.length > 0
+        ? `${resourcePath}/${encodeURIComponent(action)}`
+        : `/${encodeURIComponent(action)}`;
+      return { method, path: base + paramSuffix };
+    }
+  }
+}
+
+let customTypedClientSeq = 0;
+/** @type {Map<any, string>} */
+const CUSTOM_TOKEN_PLUGIN_NAMES = new Map();
+
+/**
+ * Derive a unique, stable plugin name for a typed client so multiple clients with distinct
+ * custom DI tokens do not collide in `app.use()` deduplication.
+ * @param {string | undefined} explicitName
+ * @param {symbol} token
+ * @returns {string}
+ */
+function resolveTypedPluginName(explicitName, token) {
+  if (typeof explicitName === 'string' && explicitName.trim().length > 0) {
+    return explicitName.trim();
+  }
+  if (token === TYPED_HTTP_TOKEN) {
+    return '@nulweld/http:typed';
+  }
+  let derived = CUSTOM_TOKEN_PLUGIN_NAMES.get(token);
+  if (!derived) {
+    const desc = typeof token === 'symbol' && token.description ? token.description : 'custom';
+    derived = `@nulweld/http:typed:${desc}#${++customTypedClientSeq}`;
+    CUSTOM_TOKEN_PLUGIN_NAMES.set(token, derived);
+  }
+  return derived;
+}
+
+/**
+ * Create a Proxy-based, end-to-end typed full-stack RPC HTTP client built on top of `createHttpClient`.
+ *
+ * Supports:
+ * - Explicit nested or flat `routes` maps (`{ orders: { getOne: { method: 'GET', path: '/orders/:id' } } }`)
+ * - Live `@nulweld/server` route manifests (`manifest: app.getRouteManifest()`)
+ * - Zero-config REST convention Proxy fallback when used with `createTypedClient<AppRoutes>({ baseUrl })`
+ *
+ * @param {{
+ *   name?: string,
+ *   baseUrl?: string,
+ *   headers?: Record<string, string | undefined | null> | Headers,
+ *   timeoutMs?: number,
+ *   credentials?: RequestCredentials,
+ *   onRequest?: (config: any) => any | Promise<any>,
+ *   onError?: (error: HttpError, config: any) => any | Promise<any>,
+ *   fetch?: typeof globalThis.fetch,
+ *   client?: ReturnType<typeof createHttpClient>,
+ *   routes?: Record<string, any>,
+ *   manifest?: any,
+ *   token?: symbol,
+ * }} [options]
+ */
+export function createTypedClient(options = {}) {
+  const {
+    name: explicitName,
+    client: existingClient,
+    routes,
+    manifest,
+    token = TYPED_HTTP_TOKEN,
+    baseUrl = '',
+    headers,
+    timeoutMs,
+    credentials,
+    onRequest,
+    onError,
+    fetch: customFetch,
+  } = options;
+
+  const pluginName = resolveTypedPluginName(explicitName, token);
+
+  const httpClient =
+    existingClient ||
+    createHttpClient({
+      baseUrl,
+      headers,
+      timeoutMs,
+      credentials,
+      onRequest,
+      onError,
+      fetch: customFetch,
+    });
+  const effectiveBaseUrl = baseUrl || existingClient?.baseUrl || '';
+
+  const hasExplicitTree = Boolean(routes || manifest);
+  /** @type {Record<string, any>} */
+  const routeTree = Object.create(null);
+
+  if (manifest) {
+    Object.assign(routeTree, buildTreeFromManifest(manifest));
+  }
+  if (routes) {
+    const normalized = normalizeRoutesTree(routes);
+    for (const [k, v] of Object.entries(normalized)) {
+      routeTree[k] = v;
+    }
+  }
+
+  /**
+   * Execute a single normalized route leaf descriptor.
+   * @param {any} leaf
+   * @param {any} [input]
+   */
+  function invokeLeaf(leaf, input = {}) {
+    const callInput = input && typeof input === 'object' ? input : {};
+    const templatePath = leaf.fromManifest
+      ? stripOverlappingBasePrefix(effectiveBaseUrl, leaf.path)
+      : leaf.path;
+    const interpolated = interpolatePath(templatePath, callInput.params, leaf.method);
+    const mergedHeaders = leaf.headers
+      ? (() => {
+          /** @type {Map<string, [string, string | undefined | null]>} */
+          const map = new Map();
+          const push = (src) => {
+            if (!src) return;
+            const entries =
+              typeof Headers !== 'undefined' && src instanceof Headers
+                ? Array.from(src.entries())
+                : Object.entries(src);
+            for (const [k, v] of entries) {
+              map.set(k.toLowerCase(), [k, v === undefined || v === null ? undefined : String(v)]);
+            }
+          };
+          push(leaf.headers);
+          push(callInput.headers);
+          /** @type {Record<string, string | undefined>} */
+          const combined = {};
+          for (const [, [origKey, val]] of map) {
+            combined[origKey] = val;
+          }
+          return combined;
+        })()
+      : callInput.headers;
+
+    return httpClient.request(interpolated, {
+      method: leaf.method,
+      query: callInput.query,
+      body: callInput.body,
+      headers: mergedHeaders,
+      timeoutMs: callInput.timeoutMs ?? leaf.timeoutMs,
+      responseType: callInput.responseType ?? leaf.responseType,
+      signal: callInput.signal,
+      credentials: callInput.credentials,
+    });
+  }
+
+  /**
+   * Build a callable endpoint function for a route leaf descriptor.
+   * @param {any} leaf
+   */
+  function createEndpointCaller(leaf) {
+    const fn = (input) => invokeLeaf(leaf, input);
+    fn.method = leaf.method;
+    fn.path = leaf.path;
+    return fn;
+  }
+
+  /** @type {any} */
+  let rootProxy;
+
+  /**
+   * Recursively wrap a route tree node (or convention path) in a Proxy.
+   * @param {Record<string, any> | null} node
+   * @param {string[]} pathSegments
+   * @param {boolean} isRoot
+   */
+  function createNamespaceProxy(node, pathSegments, isRoot) {
+    // Explicit non-root namespaces are plain non-callable objects; convention mode uses an
+    // arrow function (callable, with no non-configurable `prototype` property).
+    const target = isRoot
+      ? {
+          name: pluginName,
+          version: '0.1.0',
+          $http: httpClient,
+          http: httpClient,
+          $routes: routeTree,
+          install(app) {
+            app.provide(token, rootProxy);
+          },
+        }
+      : hasExplicitTree
+        ? {}
+        : (input) => {
+            const desc = resolveConventionRoute(pathSegments, input);
+            return invokeLeaf(
+              {
+                [ROUTE_LEAF_MARKER]: true,
+                method: desc.method,
+                path: desc.path,
+                fromManifest: false,
+              },
+              input
+            );
+          };
+
+    /** @type {Map<string, any>} */
+    const cache = new Map();
+
+    /**
+     * Resolve a string property on this namespace (cached).
+     * @param {string} prop
+     */
+    function resolveProp(prop) {
+      if (cache.has(prop)) {
+        return cache.get(prop);
+      }
+
+      if (hasExplicitTree) {
+        if (!node || !Object.prototype.hasOwnProperty.call(node, prop)) {
+          return undefined;
+        }
+        const entry = node[prop];
+        if (entry && entry[ROUTE_LEAF_MARKER]) {
+          const caller = createEndpointCaller(entry);
+          cache.set(prop, caller);
+          return caller;
+        }
+        if (entry && typeof entry === 'object') {
+          const child = createNamespaceProxy(entry, [...pathSegments, prop], false);
+          cache.set(prop, child);
+          return child;
+        }
+        return undefined;
+      }
+
+      // Zero-config convention mode (pure TS `createTypedClient<AppRoutes>({ baseUrl })`)
+      const child = createNamespaceProxy(null, [...pathSegments, prop], false);
+      cache.set(prop, child);
+      return child;
+    }
+
+    return new Proxy(target, {
+      get(obj, prop, receiver) {
+        if (typeof prop === 'symbol') {
+          if (prop === Symbol.toStringTag) return 'ResolveTypedHttpClient';
+          return Reflect.get(obj, prop, receiver);
+        }
+        if (BLOCKED_PROXY_KEYS.has(prop)) {
+          return undefined;
+        }
+        if (isRoot && Object.prototype.hasOwnProperty.call(obj, prop)) {
+          return obj[prop];
+        }
+        return resolveProp(prop);
+      },
+      has(obj, prop) {
+        if (typeof prop === 'symbol' || BLOCKED_PROXY_KEYS.has(String(prop))) return false;
+        if (isRoot && Object.prototype.hasOwnProperty.call(obj, prop)) return true;
+        if (hasExplicitTree) {
+          return Boolean(node && Object.prototype.hasOwnProperty.call(node, prop));
+        }
+        return true;
+      },
+      ownKeys(obj) {
+        // Always preserve target's own keys (satisfies JS Proxy non-configurable key invariants)
+        const keys = new Set(Reflect.ownKeys(obj));
+        if (node) {
+          for (const k of Object.keys(node)) keys.add(k);
+        }
+        return [...keys];
+      },
+      getOwnPropertyDescriptor(obj, prop) {
+        if (typeof prop === 'string' && BLOCKED_PROXY_KEYS.has(prop)) {
+          return undefined;
+        }
+        const ownDesc = Reflect.getOwnPropertyDescriptor(obj, prop);
+        if (ownDesc) {
+          return ownDesc;
+        }
+        if (typeof prop === 'string' && hasExplicitTree && node && Object.prototype.hasOwnProperty.call(node, prop)) {
+          return {
+            configurable: true,
+            enumerable: true,
+            writable: false,
+            value: resolveProp(prop),
+          };
+        }
+        return undefined;
+      },
+    });
+  }
+
+  rootProxy = createNamespaceProxy(routeTree, [], true);
+  return rootProxy;
+}
+
+/**
+ * Retrieve an installed typed HTTP client from app DI context.
+ * @param {symbol} [token]
+ */
+export function useTypedHttp(token = TYPED_HTTP_TOKEN) {
+  const client = useInject(token, null);
+  if (!client) {
+    throw new Error('useTypedHttp() requires createTypedClient() to be installed via app.use(api).');
+  }
+  return client;
+}

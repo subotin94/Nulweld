@@ -1,0 +1,919 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { h, render, renderToString, signal } from '../../packages/core/index.js';
+import {
+  RcAutocomplete,
+  RcDatepicker,
+  RcFileUpload,
+  RcInfiniteScroll,
+  RcTree,
+  RcVirtualScroll,
+  RcField,
+  RcIcon,
+  RC_ICON_NAMES,
+} from '../../packages/ui/index.js';
+import * as basicShim from '../../packages/ui/basic-components.js';
+import * as formDataShim from '../../packages/ui/form-data-components.js';
+import { withMockDOM } from './_mock-dom.mjs';
+
+/**
+ * Helper: run callback with both `document` and a lightweight `window` installed.
+ * @param {(dom: any, win: any) => any} fn
+ */
+async function withMockBrowser(fn) {
+  return withMockDOM(async (dom) => {
+    const prevWin = globalThis.window;
+    const listeners = new Map();
+    const win = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      addEventListener(type, cb) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(cb);
+      },
+      removeEventListener(type, cb) {
+        listeners.get(type)?.delete(cb);
+      },
+      dispatchEvent(evt) {
+        const type = typeof evt === 'string' ? evt : evt.type;
+        for (const cb of [...(listeners.get(type) || [])]) cb(evt);
+      },
+    };
+    globalThis.window = /** @type {any} */ (win);
+    try {
+      return await fn(dom, win);
+    } finally {
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 0. Exports, Shims & New Icons
+// ---------------------------------------------------------------------------
+
+test('resolve-ui exports all 6 new components, preserves shims, and includes 12 new RcIcon names', () => {
+  assert.equal(typeof RcAutocomplete, 'function');
+  assert.equal(typeof RcDatepicker, 'function');
+  assert.equal(typeof RcFileUpload, 'function');
+  assert.equal(typeof RcInfiniteScroll, 'function');
+  assert.equal(typeof RcTree, 'function');
+  assert.equal(typeof RcVirtualScroll, 'function');
+
+  // Backwards-compatible shims remain intact
+  assert.equal(typeof basicShim.RcButton, 'function');
+  assert.equal(typeof basicShim.RcLayout, 'function');
+  assert.equal(typeof formDataShim.RcSelect, 'function');
+  assert.equal(formDataShim.RcAutocomplete, RcAutocomplete);
+  assert.equal(formDataShim.RcTree, RcTree);
+
+  const newIcons = [
+    'calendar',
+    'clock',
+    'upload',
+    'file',
+    'folder',
+    'terminal',
+    'book',
+    'database',
+    'server',
+    'zap',
+    'keyboard',
+    'palette',
+  ];
+  for (const name of newIcons) {
+    assert.ok(RC_ICON_NAMES.includes(name), `Expected RC_ICON_NAMES to include "${name}"`);
+    const html = renderToString(h(RcIcon, { name }));
+    assert.match(html, /<rc-icon[^>]*class="rc-icon[^"]*"/);
+    assert.match(html, /<svg[^>]*viewBox="0 0 24 24"/);
+  }
+  assert.equal(RC_ICON_NAMES.length, 53);
+});
+
+// ---------------------------------------------------------------------------
+// 1. RcAutocomplete
+// ---------------------------------------------------------------------------
+
+test('RcAutocomplete: SSR markup, FieldContext wiring, and Signal value', () => {
+  const query = signal('Resolve');
+  const html = renderToString(
+    h(
+      RcField,
+      { label: 'Framework', error: 'Selection required' },
+      h(RcAutocomplete, {
+        value: query,
+        options: ['Nulweld', 'Nulweld UI'],
+        placeholder: 'Search...',
+        loading: true,
+      }),
+    ),
+  );
+  assert.match(html, /<rc-autocomplete[^>]*class="rc-autocomplete rc-autocomplete-has-value rc-autocomplete-loading"/);
+  assert.match(html, /role="combobox"/);
+  assert.match(html, /aria-autocomplete="list"/);
+  assert.match(html, /aria-haspopup="listbox"/);
+  assert.match(html, /aria-expanded="false"/);
+  assert.match(html, /aria-invalid="true"/);
+  assert.match(html, /rc-input-danger/);
+  assert.match(html, /rc-autocomplete-inline-spinner/);
+  assert.match(html, /rc-autocomplete-clear/);
+});
+
+test('RcAutocomplete: interactive filter, keyboard navigation skipping disabled, select, clear, Escape, outside click', async () => {
+  await withMockBrowser(({ root, document }) => {
+    const selected = [];
+    const changes = [];
+    let cleared = 0;
+
+    const options = [
+      { value: 'core', label: '@nulweld/web', icon: 'zap' },
+      { value: 'disabled-pkg', label: '@nulweld/disabled', disabled: true },
+      { value: 'ui', label: '@nulweld/ui', icon: 'palette' },
+      { value: 'orm', label: '@nulweld/orm', icon: 'database' },
+    ];
+
+    render(
+      h(RcAutocomplete, {
+        options,
+        placeholder: 'Pick package',
+        onSelect: (opt) => selected.push(opt),
+        onChange: (val, opt) => changes.push([val, opt?.value]),
+        onClear: () => cleared++,
+      }),
+      root,
+    );
+
+    const input = root.querySelector('input.rc-input');
+    assert.ok(input);
+    assert.equal(input.getAttribute('aria-expanded'), 'false');
+
+    // Focus opens panel (openOnFocus defaults to true)
+    input.dispatchEvent({ type: 'focus' });
+    assert.equal(input.getAttribute('aria-expanded'), 'true');
+    const panel = root.querySelector('.rc-autocomplete-panel');
+    assert.ok(panel);
+    assert.equal(panel.getAttribute('role'), 'listbox');
+    assert.equal(input.getAttribute('aria-controls'), panel.getAttribute('id'));
+
+    // First enabled option is active (index 0); ArrowDown skips disabled index 1 -> jumps to index 2 (@nulweld/ui)
+    input.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+    let activeOpt = root.querySelector('.rc-select-option-active');
+    assert.ok(activeOpt);
+    assert.equal(activeOpt.textContent, '@nulweld/ui');
+    assert.equal(input.getAttribute('aria-activedescendant'), activeOpt.getAttribute('id'));
+
+    // End jumps to last enabled (@nulweld/orm); Home jumps back to first enabled (@nulweld/web)
+    input.dispatchEvent({ type: 'keydown', key: 'End' });
+    assert.equal(root.querySelector('.rc-select-option-active')?.textContent, '@nulweld/orm');
+    input.dispatchEvent({ type: 'keydown', key: 'Home' });
+    assert.equal(root.querySelector('.rc-select-option-active')?.textContent, '@nulweld/web');
+
+    // ArrowUp wraps around to last enabled (@nulweld/orm)
+    input.dispatchEvent({ type: 'keydown', key: 'ArrowUp' });
+    assert.equal(root.querySelector('.rc-select-option-active')?.textContent, '@nulweld/orm');
+
+    // Enter selects active option and closes panel
+    input.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    assert.equal(selected.length, 1);
+    assert.equal(selected[0].value, 'orm');
+    assert.deepEqual(changes.at(-1), ['orm', 'orm']);
+    assert.equal(input.value, '@nulweld/orm');
+    assert.equal(root.querySelector('.rc-autocomplete-panel'), null);
+
+    // Clear button resets value and fires onClear
+    const clearBtn = root.querySelector('.rc-autocomplete-clear');
+    assert.ok(clearBtn);
+    clearBtn.dispatchEvent({ type: 'click' });
+    assert.equal(cleared, 1);
+    assert.equal(input.value, '');
+
+    // Local filtering narrows options
+    input.value = 'ui';
+    input.dispatchEvent({ type: 'input', target: input });
+    const filteredOpts = root.querySelectorAll('.rc-select-option');
+    assert.equal(filteredOpts.length, 1);
+    assert.equal(filteredOpts[0].textContent, '@nulweld/ui');
+
+    // Escape closes panel
+    input.dispatchEvent({ type: 'keydown', key: 'Escape' });
+    assert.equal(root.querySelector('.rc-autocomplete-panel'), null);
+
+    // Outside mousedown closes panel
+    input.dispatchEvent({ type: 'focus' });
+    assert.ok(root.querySelector('.rc-autocomplete-panel'));
+    document.dispatchEvent({ type: 'mousedown', target: document.body });
+    assert.equal(root.querySelector('.rc-autocomplete-panel'), null);
+
+    render(null, root);
+  });
+});
+
+test('RcAutocomplete: filterFn=null async mode, loading indicator, minChars, debounceMs + unmount cleanup', async () => {
+  await withMockBrowser(async ({ root }) => {
+    const searches = [];
+    const loading = signal(false);
+    render(
+      h(RcAutocomplete, {
+        options: ['Remote A', 'Remote B'],
+        filterFn: null,
+        loading,
+        loadingText: 'Fetching...',
+        minChars: 2,
+        debounceMs: 25,
+        onSearch: (q) => searches.push(q),
+      }),
+      root,
+    );
+
+    const input = root.querySelector('input.rc-input');
+    // 1 char is below minChars=2 -> panel stays closed
+    input.value = 'x';
+    input.dispatchEvent({ type: 'input', target: input });
+    assert.equal(root.querySelector('.rc-autocomplete-panel'), null);
+
+    // 2 chars opens panel; filterFn=null keeps all remote options visible
+    input.value = 'zz';
+    input.dispatchEvent({ type: 'input', target: input });
+    assert.equal(root.querySelectorAll('.rc-select-option').length, 2);
+    assert.equal(searches.length, 0); // debounced
+
+    // Loading signal shows dropdown loading indicator
+    loading.value = true;
+    const loadingEl = root.querySelector('.rc-autocomplete-loading-indicator');
+    assert.ok(loadingEl);
+    assert.match(loadingEl.textContent, /Fetching/);
+
+    await new Promise((r) => setTimeout(r, 45));
+    assert.deepEqual(searches, ['zz']);
+
+    // Queue another debounced search and unmount before it fires -> must not leak
+    input.value = 'zzz';
+    input.dispatchEvent({ type: 'input', target: input });
+    render(null, root);
+    await new Promise((r) => setTimeout(r, 45));
+    assert.deepEqual(searches, ['zz']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. RcDatepicker
+// ---------------------------------------------------------------------------
+
+test('RcDatepicker: SSR renders date, datetime, and time modes cleanly', () => {
+  const dateHtml = renderToString(h(RcDatepicker, { value: '2026-06-15' }));
+  assert.match(dateHtml, /<rc-datepicker[^>]*class="rc-datepicker rc-datepicker-md"/);
+  assert.match(dateHtml, /role="combobox"/);
+  assert.match(dateHtml, /aria-haspopup="dialog"/);
+  assert.match(dateHtml, /value="2026-06-15"/);
+
+  const timeHtml = renderToString(h(RcDatepicker, { mode: 'time', value: '14:30', editable: false }));
+  assert.match(timeHtml, /14:30/);
+  assert.doesNotMatch(timeHtml, /rc-datepicker-trigger-input/);
+});
+
+test('RcDatepicker: calendar day selection, min/max/disabledDate, view cycling, keyboard nav, and datetime spinners', async () => {
+  await withMockBrowser(async ({ root, document }) => {
+    const emitted = [];
+    const valSig = signal('2026-05-15');
+
+    render(
+      h(RcDatepicker, {
+        value: valSig,
+        min: '2026-05-10',
+        max: '2026-05-20',
+        disabledDate: (d) => d.getDate() === 16,
+        firstDayOfWeek: 1,
+        onChange: (iso, date) => {
+          emitted.push([iso, date ? date.getDate() : null]);
+          valSig.value = iso;
+        },
+      }),
+      root,
+    );
+
+    const trigger = root.querySelector('.rc-datepicker-trigger');
+    assert.ok(trigger);
+    trigger.dispatchEvent({ type: 'click' });
+
+    const panel = root.querySelector('.rc-datepicker-panel');
+    assert.ok(panel);
+    assert.equal(panel.getAttribute('role'), 'dialog');
+
+    // 7 weekday headers starting with Mo (firstDayOfWeek=1) and 42 day cells
+    const weekdays = root.querySelectorAll('.rc-datepicker-weekday');
+    assert.equal(weekdays.length, 7);
+    assert.equal(weekdays[0].textContent, 'Mo');
+    const days = root.querySelectorAll('.rc-datepicker-day');
+    assert.equal(days.length, 42);
+
+    // Out-of-range & disabledDate cells are disabled
+    const may09 = root.querySelector('[data-date="2026-05-09"]');
+    const may16 = root.querySelector('[data-date="2026-05-16"]');
+    const may18 = root.querySelector('[data-date="2026-05-18"]');
+    assert.equal(may09.disabled, true);
+    assert.equal(may16.disabled, true);
+    assert.equal(may18.disabled, false);
+
+    // Cycle days -> months -> years -> select 2027 -> select Feb -> back to days
+    const viewBtn = root.querySelector('.rc-datepicker-month-label');
+    assert.ok(viewBtn);
+    viewBtn.dispatchEvent({ type: 'click' });
+    assert.equal(root.querySelectorAll('.rc-datepicker-month-cell').length, 12);
+    root.querySelector('.rc-datepicker-month-label').dispatchEvent({ type: 'click' });
+    assert.equal(root.querySelectorAll('.rc-datepicker-year-cell').length, 12);
+    // Cycle back to days view
+    root.querySelector('.rc-datepicker-month-label').dispatchEvent({ type: 'click' });
+    assert.equal(root.querySelectorAll('.rc-datepicker-day').length, 42);
+
+    // Keyboard nav on grid: ArrowRight from May 15 -> May 16 (disabled) -> ArrowRight -> May 17 -> Enter selects May 17
+    const grid = root.querySelector('.rc-datepicker-days');
+    grid.dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+    grid.dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+    await Promise.resolve();
+    grid.dispatchEvent({ type: 'keydown', key: 'Enter' });
+
+    assert.equal(valSig.value, '2026-05-17');
+    assert.deepEqual(emitted.at(-1), ['2026-05-17', 17]);
+    // Closes panel after day selection in date mode
+    assert.equal(root.querySelector('.rc-datepicker-panel'), null);
+
+    // Clear button resets to null
+    const clearBtn = root.querySelector('.rc-datepicker-clear');
+    assert.ok(clearBtn);
+    clearBtn.dispatchEvent({ type: 'click' });
+    assert.equal(valSig.value, null);
+    assert.deepEqual(emitted.at(-1), [null, null]);
+
+    // Outside click closes panel
+    trigger.dispatchEvent({ type: 'click' });
+    assert.ok(root.querySelector('.rc-datepicker-panel'));
+    document.dispatchEvent({ type: 'mousedown', target: document.body });
+    assert.equal(root.querySelector('.rc-datepicker-panel'), null);
+
+    render(null, root);
+  });
+});
+
+test('RcDatepicker: datetime & time modes with minuteStep spinners and Escape close', async () => {
+  await withMockBrowser(({ root }) => {
+    const dtVal = signal('2026-05-15T23:45');
+    render(
+      h(RcDatepicker, {
+        mode: 'datetime',
+        value: dtVal,
+        minuteStep: 15,
+        onChange: (iso) => (dtVal.value = iso),
+      }),
+      root,
+    );
+
+    root.querySelector('.rc-datepicker-trigger').dispatchEvent({ type: 'click' });
+    assert.ok(root.querySelector('.rc-datepicker-time-picker'));
+
+    // Increase hour wraps 23 -> 00; increase minute wraps 45 + 15 -> 00
+    root.querySelector('[aria-label="Increase hour"]').dispatchEvent({ type: 'click' });
+    assert.equal(dtVal.value, '2026-05-15T00:45');
+    root.querySelector('[aria-label="Increase minute"]').dispatchEvent({ type: 'click' });
+    assert.equal(dtVal.value, '2026-05-15T00:00');
+
+    // Escape closes panel and restores focus to input
+    root.querySelector('.rc-datepicker-panel').dispatchEvent({ type: 'keydown', key: 'Escape' });
+    assert.equal(root.querySelector('.rc-datepicker-panel'), null);
+
+    // PageDown from Jan 31 clamps cleanly to Feb 28 (never overflows into March)
+    dtVal.value = '2026-01-31T10:00';
+    root.querySelector('.rc-datepicker-trigger').dispatchEvent({ type: 'click' });
+    const grid = root.querySelector('.rc-datepicker-days');
+    grid.dispatchEvent({ type: 'keydown', key: 'PageDown' });
+    grid.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    assert.equal(dtVal.value, '2026-02-28T10:00');
+
+    // Invalid spinner input resets DOM value back to current valid padded value
+    const hourInput = root.querySelector('[aria-label="Hour"]');
+    const minInput = root.querySelector('[aria-label="Minute"]');
+    hourInput.value = '99';
+    hourInput.dispatchEvent({ type: 'change', target: hourInput });
+    assert.equal(hourInput.value, '10');
+    assert.equal(dtVal.value, '2026-02-28T10:00');
+    minInput.value = 'abc';
+    minInput.dispatchEvent({ type: 'change', target: minInput });
+    assert.equal(minInput.value, '00');
+
+    render(null, root);
+  });
+});
+
+test('RcDatepicker: Prev/Next month keeps roving tabindex & keyboard focus in view, rejects HH:mm in date mode, and Clear prevents blur-commit', async () => {
+  await withMockBrowser(({ root }) => {
+    const emitted = [];
+    const valSig = signal('2026-01-15');
+
+    render(
+      h(RcDatepicker, {
+        value: valSig,
+        onChange: (iso) => {
+          emitted.push(iso);
+          valSig.value = iso;
+        },
+      }),
+      root,
+    );
+
+    // Typing bare HH:mm into date mode must NOT parse as 2000-01-01
+    const input = root.querySelector('.rc-datepicker-trigger-input');
+    input.value = '14:30';
+    input.dispatchEvent({ type: 'input', target: input });
+    input.dispatchEvent({ type: 'keydown', key: 'Enter', target: input });
+    assert.equal(valSig.value, '2026-01-15');
+    assert.equal(emitted.length, 0);
+
+    // Clear button prevents mousedown default so blur-commit never fires before click
+    input.value = '2026-03-20';
+    input.dispatchEvent({ type: 'input', target: input });
+    const clearBtn = root.querySelector('.rc-datepicker-clear');
+    let mousedownPrevented = false;
+    clearBtn.dispatchEvent({
+      type: 'mousedown',
+      preventDefault() {
+        mousedownPrevented = true;
+      },
+    });
+    assert.equal(mousedownPrevented, true);
+    clearBtn.dispatchEvent({ type: 'click' });
+    assert.equal(emitted.length, 1);
+    assert.equal(emitted[0], null);
+
+    // Reset to 2026-01-15, open calendar, navigate Next month twice -> March 2026
+    valSig.value = '2026-01-15';
+    root.querySelector('.rc-datepicker-trigger').dispatchEvent({ type: 'click' });
+    root.querySelector('[aria-label="Next month"]').dispatchEvent({ type: 'click' });
+    root.querySelector('[aria-label="Next month"]').dispatchEvent({ type: 'click' });
+
+    const tabbableDays = root
+      .querySelectorAll('.rc-datepicker-day')
+      .filter((el) => el.getAttribute('tabindex') === '0');
+    assert.equal(tabbableDays.length, 1);
+    assert.equal(tabbableDays[0].getAttribute('data-date'), '2026-03-15');
+
+    // ArrowRight steps to 2026-03-16 inside March (does NOT teleport back to January)
+    const grid = root.querySelector('.rc-datepicker-days');
+    grid.dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+    grid.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    assert.equal(valSig.value, '2026-03-16');
+
+    render(null, root);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. RcFileUpload
+// ---------------------------------------------------------------------------
+
+test('RcFileUpload: SSR renders dropzone, file list, sizes, and item error alert', () => {
+  const html = renderToString(
+    h(RcFileUpload, {
+      hint: 'PDF or PNG up to 5 MB',
+      files: [
+        { id: 'f1', name: 'spec.pdf', size: 2048 },
+        { id: 'f2', name: 'corrupt.bin', size: 512, error: 'Unsupported format' },
+      ],
+    }),
+  );
+  assert.match(html, /<rc-file-upload[^>]*class="rc-file-upload"/);
+  assert.match(html, /rc-file-upload-zone/);
+  assert.match(html, /rc-file-upload-list/);
+  assert.match(html, /spec\.pdf/);
+  assert.match(html, /2\.0 KB/);
+  assert.match(html, /rc-file-upload-item-error/);
+  assert.match(html, /role="alert"[^>]*>Unsupported format/);
+});
+
+test('RcFileUpload: drag-depth flicker guard, accept/maxFileSize/maxFiles/validateFile validation, remove, keyboard', async () => {
+  await withMockBrowser(({ root }) => {
+    const addedBatches = [];
+    const removed = [];
+    const errorBatches = [];
+    let currentFiles = [];
+
+    render(
+      h(RcFileUpload, {
+        accept: '.pdf,image/*',
+        maxFileSize: 1000,
+        maxFiles: 2,
+        validateFile: (f) => (f.name.includes('bad') ? 'Blocked filename' : null),
+        onFilesAdded: (added) => addedBatches.push(added),
+        onFileRemove: (f) => removed.push(f),
+        onError: (errs) => errorBatches.push(errs),
+        onChange: (list) => (currentFiles = list),
+      }),
+      root,
+    );
+
+    const zone = root.querySelector('.rc-file-upload-zone');
+    const hiddenInput = root.querySelector('input.rc-file-upload-input');
+    let pickerClicks = 0;
+    hiddenInput.click = () => pickerClicks++;
+
+    // Keyboard Enter & Space open hidden picker
+    zone.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    zone.dispatchEvent({ type: 'keydown', key: ' ' });
+    assert.equal(pickerClicks, 2);
+
+    // Drag enter depth counter (nested child enter + leave keeps zone active until depth hits 0)
+    zone.dispatchEvent({ type: 'dragenter' });
+    zone.dispatchEvent({ type: 'dragenter' });
+    assert.equal(zone.classList.contains('rc-file-upload-zone-active'), true);
+    zone.dispatchEvent({ type: 'dragleave' });
+    assert.equal(zone.classList.contains('rc-file-upload-zone-active'), true);
+    zone.dispatchEvent({ type: 'dragleave' });
+    assert.equal(zone.classList.contains('rc-file-upload-zone-active'), false);
+
+    // Drop mix of valid & invalid files
+    zone.dispatchEvent({
+      type: 'drop',
+      dataTransfer: {
+        files: [
+          { name: 'ok.pdf', size: 500, type: 'application/pdf' },
+          { name: 'wrong.exe', size: 100, type: 'application/octet-stream' },
+          { name: 'huge.png', size: 5000, type: 'image/png' },
+          { name: 'bad.png', size: 200, type: 'image/png' },
+          { name: 'photo.png', size: 400, type: 'image/png' },
+          { name: 'overflow.pdf', size: 100, type: 'application/pdf' },
+        ],
+      },
+    });
+
+    assert.equal(currentFiles.length, 2);
+    assert.deepEqual(
+      currentFiles.map((f) => f.name),
+      ['ok.pdf', 'photo.png'],
+    );
+    assert.equal(addedBatches.length, 1);
+    assert.equal(errorBatches.length, 1);
+    assert.equal(errorBatches[0].length, 4);
+    assert.match(errorBatches[0][0].reason, /not accepted/i);
+    assert.match(errorBatches[0][1].reason, /maximum size/i);
+    assert.equal(errorBatches[0][2].reason, 'Blocked filename');
+    assert.match(errorBatches[0][3].reason, /Maximum of 2/);
+    assert.equal(zone.classList.contains('rc-file-upload-zone-error'), true);
+    // Built-in validation reason is visibly surfaced in an alert element
+    const alertEl = zone.querySelector('[role="alert"]');
+    assert.ok(alertEl);
+    assert.match(alertEl.textContent, /not accepted/i);
+
+    // Remove first file (also clears built-in validation alert)
+    const removeBtn = root.querySelector('[aria-label="Remove ok.pdf"]');
+    assert.ok(removeBtn);
+    removeBtn.dispatchEvent({ type: 'click' });
+    assert.equal(zone.querySelector('[role="alert"]'), null);
+    assert.equal(removed.length, 1);
+    assert.equal(removed[0].name, 'ok.pdf');
+    assert.equal(currentFiles.length, 1);
+
+    render(null, root);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. RcInfiniteScroll
+// ---------------------------------------------------------------------------
+
+test('RcInfiniteScroll: SSR renders children, sentinel, loader, and end marker cleanly', () => {
+  const loadingHtml = renderToString(
+    h(
+      RcInfiniteScroll,
+      { hasMore: true, loading: true, loadingText: 'Fetching rows...', onLoadMore: () => {} },
+      h('div', null, 'Row 1'),
+    ),
+  );
+  assert.match(loadingHtml, /<rc-infinite-scroll[^>]*class="rc-infinite-scroll"/);
+  assert.match(loadingHtml, /rc-infinite-scroll-sentinel/);
+  assert.match(loadingHtml, /rc-infinite-scroll-loader/);
+  assert.match(loadingHtml, /Fetching rows\.\.\./);
+  assert.doesNotMatch(loadingHtml, /rc-infinite-scroll-end/);
+
+  const endHtml = renderToString(
+    h(
+      RcInfiniteScroll,
+      {
+        hasMore: false,
+        loading: false,
+        endText: 'All caught up',
+        height: 240,
+        style: 'border: 1px solid var(--border-basic-color-3)',
+        onLoadMore: () => {},
+      },
+      h('div', null, 'Row 1'),
+    ),
+  );
+  assert.match(endHtml, /rc-infinite-scroll-end/);
+  assert.match(endHtml, /All caught up/);
+  // Preserves string style prop alongside numeric height
+  assert.match(endHtml, /border:\s*1px solid var\(--border-basic-color-3\)/);
+  assert.match(endHtml, /height:\s*240px/);
+});
+
+test('RcInfiniteScroll: IntersectionObserver triggers onLoadMore with async re-entrancy guard & cleanup', async () => {
+  await withMockBrowser(async ({ root }) => {
+    const prevIO = globalThis.IntersectionObserver;
+    const observers = [];
+    globalThis.IntersectionObserver = class MockIO {
+      constructor(cb, opts) {
+        this.cb = cb;
+        this.opts = opts;
+        this.observed = [];
+        this.disconnected = false;
+        observers.push(this);
+      }
+      observe(el) {
+        this.observed.push(el);
+      }
+      disconnect() {
+        this.disconnected = true;
+      }
+    };
+
+    try {
+      const hasMore = signal(true);
+      let loadCalls = 0;
+      let resolvePending;
+      render(
+        h(
+          RcInfiniteScroll,
+          {
+            hasMore,
+            scrollable: true,
+            height: 300,
+            threshold: 80,
+            onLoadMore: () => {
+              loadCalls++;
+              return new Promise((res) => {
+                resolvePending = res;
+              });
+            },
+          },
+          h('div', null, 'Item'),
+        ),
+        root,
+      );
+
+      assert.equal(observers.length, 1);
+      assert.equal(observers[0].opts.rootMargin, '0px 0px 80px 0px');
+      assert.equal(observers[0].opts.root, root.querySelector('rc-infinite-scroll'));
+
+      // Trigger twice while first Promise is pending -> re-entrancy guard blocks second call
+      observers[0].cb([{ isIntersecting: true }]);
+      observers[0].cb([{ isIntersecting: true }]);
+      assert.equal(loadCalls, 1);
+
+      // Resolve first Promise -> subsequent intersection fires second load
+      resolvePending();
+      await Promise.resolve();
+      await Promise.resolve();
+      observers[0].cb([{ isIntersecting: true }]);
+      assert.equal(loadCalls, 2);
+      resolvePending();
+      await Promise.resolve();
+
+      // Flipping hasMore to false disconnects observer and renders end marker
+      hasMore.value = false;
+      assert.equal(observers[0].disconnected, true);
+      assert.ok(root.querySelector('.rc-infinite-scroll-end'));
+
+      render(null, root);
+    } finally {
+      if (prevIO === undefined) delete globalThis.IntersectionObserver;
+      else globalThis.IntersectionObserver = prevIO;
+    }
+  });
+});
+
+test('RcInfiniteScroll: scroll-event fallback when IntersectionObserver is unavailable', async () => {
+  await withMockBrowser(async ({ root }) => {
+    const prevIO = globalThis.IntersectionObserver;
+    delete globalThis.IntersectionObserver;
+    try {
+      let calls = 0;
+      render(
+        h(
+          RcInfiniteScroll,
+          {
+            hasMore: true,
+            scrollable: true,
+            threshold: 100,
+            onLoadMore: () => {
+              calls++;
+            },
+          },
+          h('div', null, 'Content'),
+        ),
+        root,
+      );
+
+      const host = root.querySelector('rc-infinite-scroll');
+      host.scrollHeight = 1000;
+      host.clientHeight = 300;
+      host.scrollTop = 620; // remaining = 80 <= 100
+      host.dispatchEvent({ type: 'scroll' });
+      assert.equal(calls, 1);
+
+      render(null, root);
+    } finally {
+      if (prevIO !== undefined) globalThis.IntersectionObserver = prevIO;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. RcTree
+// ---------------------------------------------------------------------------
+
+const SAMPLE_TREE = [
+  {
+    id: 'packages',
+    label: 'packages',
+    icon: 'folder',
+    children: [
+      { id: 'core', label: 'core', icon: 'file' },
+      { id: 'disabled-leaf', label: 'locked', disabled: true },
+      {
+        id: 'ui',
+        label: 'ui',
+        icon: 'folder',
+        children: [{ id: 'tree', label: 'tree.js', icon: 'file' }],
+      },
+    ],
+  },
+  { id: 'readme', label: 'README.md', icon: 'book' },
+];
+
+test('RcTree: SSR renders role="tree", treeitem levels, expand button, and leaf spacer', () => {
+  const html = renderToString(
+    h(RcTree, {
+      nodes: SAMPLE_TREE,
+      defaultExpandedIds: ['packages'],
+      defaultSelectedIds: ['core'],
+      ariaLabel: 'Workspace files',
+    }),
+  );
+  assert.match(html, /<rc-tree[^>]*role="tree"[^>]*aria-label="Workspace files"/);
+  assert.match(html, /role="treeitem"[^>]*aria-expanded="true"[^>]*aria-level="1"/);
+  assert.match(html, /role="group"/);
+  assert.match(html, /rc-tree-chevron-open/);
+  assert.match(html, /rc-tree-node-leaf-spacer/);
+  assert.match(html, /rc-tree-node-selected/);
+  assert.match(html, /aria-disabled="true"/);
+});
+
+test('RcTree: WAI-ARIA roving tabindex keyboard nav, selection, and checkable mode', async () => {
+  await withMockBrowser(({ root, document }) => {
+    const toggled = [];
+    const selectedEvents = [];
+    const checkedEvents = [];
+
+    render(
+      h(RcTree, {
+        nodes: SAMPLE_TREE,
+        selectionMode: 'multiple',
+        checkable: true,
+        onToggle: (id, exp) => toggled.push([id, exp]),
+        onSelect: (node, ids) => selectedEvents.push([node.id, [...ids]]),
+        onCheck: (ids, node) => checkedEvents.push([node.id, [...ids]]),
+      }),
+      root,
+    );
+
+    const tree = root.querySelector('rc-tree');
+    assert.equal(tree.getAttribute('aria-multiselectable'), 'true');
+
+    // Initially only 2 root nodes visible; first row has tabindex=0
+    const row = (id) => root.querySelector(`[data-tree-node-id="${id}"]`);
+    assert.equal(row('packages').getAttribute('tabindex'), '0');
+    assert.equal(row('readme').getAttribute('tabindex'), '-1');
+    assert.equal(row('core'), null);
+
+    // ArrowRight on collapsed 'packages' expands it
+    row('packages').focus();
+    row('packages').dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+    assert.deepEqual(toggled.at(-1), ['packages', true]);
+    assert.ok(row('core'));
+
+    // ArrowRight again on expanded 'packages' moves DOM focus to first enabled child ('core')
+    row('packages').dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+    assert.equal(document.activeElement, row('core'));
+
+    // ArrowDown skips disabled 'disabled-leaf' -> moves to 'ui'
+    row('core').dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+    assert.equal(document.activeElement, row('ui'));
+
+    // ArrowLeft on collapsed child 'ui' moves focus to parent 'packages'
+    row('ui').dispatchEvent({ type: 'keydown', key: 'ArrowLeft' });
+    assert.equal(document.activeElement, row('packages'));
+
+    // End jumps to last visible enabled node ('readme'); Home jumps back to 'packages'
+    row('packages').dispatchEvent({ type: 'keydown', key: 'End' });
+    assert.equal(document.activeElement, row('readme'));
+    row('readme').dispatchEvent({ type: 'keydown', key: 'Home' });
+    assert.equal(document.activeElement, row('packages'));
+
+    // Enter selects 'packages'; Space checks 'packages' (when checkable=true)
+    row('packages').dispatchEvent({ type: 'keydown', key: 'Enter' });
+    assert.deepEqual(selectedEvents.at(-1), ['packages', ['packages']]);
+    row('packages').dispatchEvent({ type: 'keydown', key: ' ' });
+    assert.deepEqual(checkedEvents.at(-1), ['packages', ['packages']]);
+
+    // ArrowLeft on expanded 'packages' collapses it
+    row('packages').dispatchEvent({ type: 'keydown', key: 'ArrowLeft' });
+    assert.deepEqual(toggled.at(-1), ['packages', false]);
+    assert.equal(row('core'), null);
+
+    render(null, root);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. RcVirtualScroll
+// ---------------------------------------------------------------------------
+
+test('RcVirtualScroll: SSR deterministically slices initial window for 10,000 items', () => {
+  const bigList = Array.from({ length: 10000 }, (_, i) => ({ id: i, title: `Row #${i}` }));
+  const html = renderToString(
+    h(RcVirtualScroll, {
+      items: bigList,
+      itemHeight: 40,
+      height: 200, // 5 visible + 5 overscan = 10 items rendered
+      overscan: 5,
+      ariaLabel: 'Audit log',
+      renderItem: (item) => h('span', null, item.title),
+    }),
+  );
+
+  assert.match(html, /<rc-virtual-scroll-viewport[^>]*class="rc-virtual-scroll-viewport"/);
+  assert.match(html, /class="rc-virtual-scroll-inner"[^>]*role="list"[^>]*aria-label="Audit log"/);
+  assert.match(html, /height:\s*400000px/);
+  assert.match(html, /translateY\(0px\)/);
+  assert.match(html, /Row #0/);
+  assert.match(html, /Row #9/);
+  assert.doesNotMatch(html, /Row #10</);
+  assert.doesNotMatch(html, /Row #9999/);
+});
+
+test('RcVirtualScroll: O(1) scroll windowing, translateY offset, onRangeChange, and emptyText', async () => {
+  await withMockBrowser(({ root }) => {
+    const ranges = [];
+    const itemsSig = signal(Array.from({ length: 1000 }, (_, i) => `Item-${i}`));
+
+    render(
+      h(RcVirtualScroll, {
+        items: itemsSig,
+        itemHeight: 40,
+        height: 200, // 5 visible
+        overscan: 2,
+        emptyText: 'Nothing to show',
+        onRangeChange: (r) => ranges.push(r),
+        renderItem: (item) => h('span', { class: 'vs-row' }, item),
+      }),
+      root,
+    );
+
+    // Initial range [0, 7)
+    assert.deepEqual(ranges.at(-1), { startIndex: 0, endIndex: 7, total: 1000 });
+    assert.equal(root.querySelectorAll('.vs-row').length, 7);
+
+    // Scroll to 4000px (rawStart = 100 -> startIndex = 98, endIndex = 107, offset = 3920px)
+    const inner = root.querySelector('.rc-virtual-scroll-inner');
+    inner.scrollTop = 4000;
+    inner.dispatchEvent({ type: 'scroll', currentTarget: inner });
+
+    assert.deepEqual(ranges.at(-1), { startIndex: 98, endIndex: 107, total: 1000 });
+    const content = root.querySelector('.rc-virtual-scroll-content');
+    assert.equal(content.style.getPropertyValue('transform'), 'translateY(3920px)');
+    const renderedTexts = root.querySelectorAll('.vs-row').map((el) => el.textContent);
+    assert.equal(renderedTexts[0], 'Item-98');
+    assert.equal(renderedTexts.at(-1), 'Item-106');
+    assert.equal(renderedTexts.length, 9);
+
+    // Shrinking list while scrolled far down clamps window + resets scrollTop so regrowing stays aligned at 0
+    itemsSig.value = ['Short-0', 'Short-1', 'Short-2'];
+    assert.deepEqual(
+      root.querySelectorAll('.vs-row').map((el) => el.textContent),
+      ['Short-0', 'Short-1', 'Short-2'],
+    );
+    assert.deepEqual(ranges.at(-1), { startIndex: 0, endIndex: 3, total: 3 });
+    assert.equal(inner.scrollTop, 0);
+
+    // Regrowing back to 500 items renders from index 0 at translateY(0px), NOT stale 4000px offset
+    itemsSig.value = Array.from({ length: 500 }, (_, i) => `Regrown-${i}`);
+    assert.deepEqual(ranges.at(-1), { startIndex: 0, endIndex: 7, total: 500 });
+    assert.equal(root.querySelector('.rc-virtual-scroll-content').style.getPropertyValue('transform'), 'translateY(0px)');
+    assert.equal(root.querySelectorAll('.vs-row')[0].textContent, 'Regrown-0');
+
+    // Emptying Signal list renders emptyText
+    itemsSig.value = [];
+    assert.match(root.textContent, /Nothing to show/);
+
+    render(null, root);
+  });
+});

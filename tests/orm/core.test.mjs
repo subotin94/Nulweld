@@ -1,0 +1,1190 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import {
+  DataSource,
+  defineEntity,
+  col,
+  index,
+  sql,
+  eq,
+  ne,
+  gt,
+  gte,
+  lt,
+  lte,
+  inList,
+  notIn,
+  like,
+  ilike,
+  between,
+  isNull,
+  isNotNull,
+  not,
+  or,
+  and,
+  getRepositoryToken,
+  resolveEntityMetadata,
+  generateUuidV7,
+  generateUuidV4,
+  ENTITY_META,
+  COLUMNS_META,
+  RELATIONS_META,
+  INDEXES_META,
+  EntityNotFoundError,
+  OptimisticLockError,
+  QueryError,
+  ScopeError,
+  subscribeOrmQueries,
+  adaptPgPool,
+  adaptMysql2Pool,
+  PostgresDialect,
+  MysqlDialect,
+  SchemaBuilder,
+  buildColumnDdl,
+  serializeColumnValue,
+} from '../../packages/orm/index.js';
+
+describe('@nulweld/orm — Core Entity Modeling, CRUD, Operators, Scopes & Subscribers', () => {
+  it('generates valid, time-ordered, monotonic RFC 9562 UUIDv7 values', () => {
+    const ids = [];
+    for (let i = 0; i < 100; i += 1) {
+      ids.push(generateUuidV7());
+    }
+    const uuidV7Regex = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    for (const id of ids) {
+      assert.match(id, uuidV7Regex);
+    }
+    // Monotonic lexicographical ordering even within the same millisecond
+    const sorted = ids.slice().sort();
+    assert.deepStrictEqual(ids, sorted);
+    assert.equal(new Set(ids).size, 100);
+    assert.match(generateUuidV4(), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+
+  it('supports all col.* types, select(false), immutable column builders, and entity.toSchema()', async () => {
+    const baseVarchar = col.varchar(64);
+    const nullableVarchar = baseVarchar.nullable();
+    assert.equal(baseVarchar.toConfig().nullable, false);
+    assert.equal(nullableVarchar.toConfig().nullable, true);
+
+    const UserEntity = defineEntity({
+      name: 'User',
+      table: 'users',
+      columns: {
+        id: col.uuid().primaryKey().generated('uuidv7'),
+        email: col.varchar(120).notNull().unique(),
+        passwordHash: col.text().notNull().select(false),
+        age: col.int().nullable(),
+        points: col.bigint().default(0n),
+        rating: col.float().default(4.5),
+        balance: col.decimal(12, 2).default('0.00'),
+        active: col.boolean().default(true),
+        role: col.enum(['admin', 'member', 'guest']).default('member'),
+        profile: col.json().nullable(),
+        avatar: col.blob().nullable(),
+        birthDate: col.date().nullable(),
+        lastLoginAt: col.datetime().nullable(),
+        version: col.version(),
+        createdAt: col.createdAt(),
+        updatedAt: col.updatedAt(),
+        deletedAt: col.deletedAt(),
+      },
+      indexes: () => [index('idx_users_role_active', ['role', 'active'])],
+    });
+
+    // Repository token determinism
+    assert.equal(getRepositoryToken(UserEntity), getRepositoryToken(UserEntity));
+    assert.notEqual(getRepositoryToken(UserEntity, 'a'), getRepositoryToken(UserEntity, 'b'));
+
+    // entity.toSchema() interop with @nulweld/schema
+    const userSchema = UserEntity.toSchema();
+    const createSchema = userSchema.pick(['email', 'role', 'age']).partial();
+    const parsed = createSchema.parse({ email: 'alice@example.com', role: 'admin', age: 30 });
+    assert.equal(parsed.email, 'alice@example.com');
+    assert.equal(parsed.role, 'admin');
+    // select(false) column is omitted from default toSchema()
+    const fullDesc = userSchema.describeSchema();
+    const descFields = fullDesc.fields ?? fullDesc.properties ?? fullDesc.shape ?? {};
+    assert.equal('passwordHash' in descFields, false);
+    assert.equal('email' in descFields, true);
+    // invalid enum fails schema validation
+    const invalid = createSchema.safeParse({ role: 'superhero' });
+    assert.equal(invalid.ok, false);
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [UserEntity],
+      synchronize: true,
+    });
+    await ds.initialize();
+
+    try {
+      const repo = ds.getRepository(UserEntity);
+      const created = await repo.save({
+        email: 'alice@example.com',
+        passwordHash: 'scrypt$secret',
+        age: 31,
+        points: 9007199254740993n,
+        rating: 4.9,
+        balance: '125.50',
+        active: true,
+        role: 'admin',
+        profile: { theme: 'dark', tags: ['erp'] },
+        avatar: Buffer.from([1, 2, 3, 4]),
+        birthDate: new Date('1995-05-10T00:00:00.000Z'),
+        lastLoginAt: new Date('2026-01-15T12:30:00.000Z'),
+      });
+
+      assert.match(created.id, /^[0-9a-f-]{36}$/);
+      assert.equal(created.version, 1);
+      assert.ok(created.createdAt instanceof Date);
+      assert.ok(created.updatedAt instanceof Date);
+
+      // Default insert & find omit select(false) column (passwordHash)
+      assert.equal(created.passwordHash, undefined);
+
+      const fetched = await repo.findOneBy({ id: created.id });
+      assert.ok(fetched);
+      assert.equal(fetched.email, 'alice@example.com');
+      assert.equal(fetched.passwordHash, undefined);
+      assert.equal(fetched.age, 31);
+      assert.equal(fetched.points, 9007199254740993n);
+      assert.equal(fetched.balance, '125.50');
+      assert.equal(fetched.active, true);
+      assert.deepStrictEqual(fetched.profile, { theme: 'dark', tags: ['erp'] });
+      assert.deepStrictEqual(fetched.avatar, Buffer.from([1, 2, 3, 4]));
+      assert.ok(fetched.birthDate instanceof Date);
+
+      // save() update and upsert() must NOT leak select(false) passwordHash via RETURNING
+      const updatedUser = await repo.save({ id: created.id, age: 32, version: created.version });
+      assert.equal(updatedUser.age, 32);
+      assert.equal(updatedUser.passwordHash, undefined);
+
+      const upsertedUser = await repo.upsert(
+        { email: 'alice@example.com', passwordHash: 'scrypt$secret', age: 33 },
+        ['email']
+      );
+      assert.equal(upsertedUser.age, 33);
+      assert.equal(upsertedUser.passwordHash, undefined);
+
+      // Explicit addSelect fetches hidden passwordHash
+      const withSecret = await repo.findOne({
+        where: { id: created.id },
+        addSelect: ['passwordHash'],
+      });
+      assert.equal(withSecret.passwordHash, 'scrypt$secret');
+
+      // QueryBuilder addSelect also fetches hidden column
+      const qbWithSecret = await repo
+        .createQueryBuilder('u')
+        .addSelect('u.passwordHash')
+        .where('u.email = :email', { email: 'alice@example.com' })
+        .getOne();
+      assert.equal(qbWithSecret.passwordHash, 'scrypt$secret');
+
+      // Entity Graph introspection for devtools
+      const graph = ds.getEntityGraph();
+      assert.equal(graph.entities.length, 1);
+      assert.equal(graph.entities[0].name, 'User');
+      assert.equal(graph.entities[0].softDelete, true);
+      assert.equal(graph.entities[0].versioned, true);
+    } finally {
+      await ds.destroy();
+    }
+  });
+
+  it('normalizes decorated classes via Symbol.for(resolve.*) identically to defineEntity()', async () => {
+    class BaseDoc {}
+    BaseDoc[COLUMNS_META] = {
+      createdAt: { isCreatedAt: true },
+    };
+
+    class Product extends BaseDoc {}
+    Product[ENTITY_META] = { name: 'Product', table: 'products' };
+    Product[COLUMNS_META] = {
+      id: { type: 'uuid', primary: true, generated: 'uuidv7' },
+      sku: { type: 'varchar', length: 32, unique: true, nullable: false },
+      price: { type: 'decimal', precision: 10, scale: 2, default: '0.00' },
+    };
+    Product[RELATIONS_META] = {};
+    Product[INDEXES_META] = [{ name: 'idx_products_sku', columns: ['sku'], unique: true }];
+
+    const meta = resolveEntityMetadata(Product);
+    assert.equal(meta.name, 'Product');
+    assert.equal(meta.table, 'products');
+    assert.equal(meta.hasColumn('createdAt'), true);
+    assert.equal(meta.hasColumn('sku'), true);
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [Product],
+      synchronize: true,
+    });
+    await ds.initialize();
+    try {
+      const repo = ds.getRepository(Product);
+      const saved = await repo.save({ sku: 'SKU-001', price: '19.99' });
+      assert.ok(saved instanceof Product);
+      assert.equal(saved.sku, 'SKU-001');
+      assert.equal(saved.price, '19.99');
+      assert.ok(saved.createdAt instanceof Date);
+
+      const loaded = await repo.findOneOrFail({ where: { sku: 'SKU-001' } });
+      assert.ok(loaded instanceof Product);
+      assert.equal(loaded.id, saved.id);
+    } finally {
+      await ds.destroy();
+    }
+  });
+
+  it('supports full Repository CRUD, upsert, softDelete/restore, and all typed filter operators', async () => {
+    const TaskEntity = defineEntity({
+      name: 'Task',
+      table: 'tasks',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        code: col.varchar(32).notNull().unique(),
+        title: col.varchar(200).notNull(),
+        priority: col.int().default(1),
+        tag: col.varchar(50).nullable(),
+        createdAt: col.createdAt(),
+        updatedAt: col.updatedAt(),
+        deletedAt: col.deletedAt(),
+      },
+    });
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [TaskEntity],
+      synchronize: true,
+    });
+    await ds.initialize();
+
+    try {
+      const repo = ds.getRepository(TaskEntity);
+      const draft = repo.create({ code: 'T-1', title: 'Alpha Build' });
+      assert.equal(draft.priority, 1);
+
+      await repo.insert([
+        { code: 'T-1', title: 'Alpha Build', priority: 1, tag: 'backend' },
+        { code: 'T-2', title: 'Beta Deploy', priority: 3, tag: 'devops' },
+        { code: 'T-3', title: 'Gamma Fix', priority: 5, tag: null },
+        { code: 'T-4', title: 'alpha Hotfix', priority: 2, tag: 'backend' },
+      ]);
+
+      assert.equal(await repo.count(), 4);
+      assert.equal(await repo.exists({ where: { code: eq('T-2') } }), true);
+      assert.equal(await repo.exists({ where: { code: eq('T-999') } }), false);
+
+      await assert.rejects(
+        () => repo.findOneOrFail({ where: { code: 'MISSING' } }),
+        EntityNotFoundError
+      );
+
+      // Operators: ne, gt, gte, lt, lte, between, inList, notIn, like, ilike, isNull, isNotNull, not, or, and
+      assert.equal((await repo.find({ where: { priority: gt(2) } })).length, 2);
+      assert.equal((await repo.find({ where: { priority: gte(2) } })).length, 3);
+      assert.equal((await repo.find({ where: { priority: lt(3) } })).length, 2);
+      assert.equal((await repo.find({ where: { priority: lte(3) } })).length, 3);
+      assert.equal((await repo.find({ where: { priority: ne(3) } })).length, 3);
+      assert.equal((await repo.find({ where: { priority: between(2, 4) } })).length, 2);
+      assert.equal((await repo.find({ where: { code: inList(['T-1', 'T-3']) } })).length, 2);
+      assert.equal((await repo.find({ where: { code: inList([]) } })).length, 0);
+      assert.equal((await repo.find({ where: { code: notIn(['T-1', 'T-3']) } })).length, 2);
+      assert.equal((await repo.find({ where: { code: notIn([]) } })).length, 4);
+      assert.equal((await repo.find({ where: { title: ilike('alpha%') } })).length, 2);
+      assert.equal((await repo.find({ where: { title: like('%Deploy') } })).length, 1);
+      assert.equal((await repo.find({ where: { tag: isNull() } })).length, 1);
+      assert.equal((await repo.find({ where: { tag: isNotNull() } })).length, 3);
+      assert.equal((await repo.find({ where: { tag: not(eq('backend')) } })).length, 1);
+      assert.equal(
+        (await repo.find({ where: or([{ code: 'T-1' }, { priority: gte(5) }]) })).length,
+        2
+      );
+      assert.equal(
+        (await repo.find({ where: and([{ tag: 'backend' }, { priority: gte(2) }]) })).length,
+        1
+      );
+
+      // Pagination via findAndCount
+      const [pageItems, total] = await repo.findAndCount({
+        order: { priority: 'DESC' },
+        skip: 1,
+        take: 2,
+      });
+      assert.equal(total, 4);
+      assert.deepStrictEqual(
+        pageItems.map((t) => t.code),
+        ['T-2', 'T-4']
+      );
+
+      // Upsert (insert new + update on conflict)
+      const upserted1 = await repo.upsert(
+        { code: 'T-2', title: 'Beta Deploy v2', priority: 4, tag: 'ops' },
+        ['code']
+      );
+      assert.equal(upserted1.title, 'Beta Deploy v2');
+      assert.equal(upserted1.priority, 4);
+      assert.equal(await repo.count(), 4);
+
+      const upserted2 = await repo.upsert(
+        { code: 'T-5', title: 'Epsilon', priority: 2, tag: 'qa' },
+        ['code']
+      );
+      assert.equal(upserted2.code, 'T-5');
+      assert.equal(await repo.count(), 5);
+
+      // Soft delete & restore
+      const softRes = await repo.softDelete({ code: 'T-1' });
+      assert.equal(softRes.affected, 1);
+      assert.equal(await repo.count(), 4);
+      assert.equal(await repo.findOneBy({ code: 'T-1' }), null);
+      assert.ok(await repo.findOne({ where: { code: 'T-1' }, withDeleted: true }));
+
+      const restoreRes = await repo.restore({ code: 'T-1' });
+      assert.equal(restoreRes.affected, 1);
+      assert.equal(await repo.count(), 5);
+
+      // Hard delete
+      const delRes = await repo.delete({ code: 'T-5' });
+      assert.equal(delRes.affected, 1);
+      assert.equal(await repo.count({ withDeleted: true }), 4);
+    } finally {
+      await ds.destroy();
+    }
+  });
+
+  it('enforces optimistic locking (OptimisticLockError) on concurrent save() and update()', async () => {
+    const DocEntity = defineEntity({
+      name: 'Document',
+      table: 'documents',
+      columns: {
+        id: col.uuid().primaryKey().generated('uuidv7'),
+        title: col.varchar(120).notNull(),
+        version: col.version(),
+      },
+    });
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [DocEntity],
+      synchronize: true,
+    });
+    await ds.initialize();
+
+    try {
+      const repo = ds.getRepository(DocEntity);
+      const doc = await repo.save({ title: 'Spec v1' });
+      assert.equal(doc.version, 1);
+
+      // Two concurrent readers load version 1
+      const copyA = await repo.findOneOrFail({ where: { id: doc.id } });
+      const copyB = await repo.findOneOrFail({ where: { id: doc.id } });
+
+      // Writer A succeeds -> version becomes 2
+      copyA.title = 'Spec v2';
+      const updatedA = await repo.save(copyA);
+      assert.equal(updatedA.version, 2);
+
+      // Writer B attempts stale save with version 1 -> OptimisticLockError (409)
+      copyB.title = 'Spec stale';
+      await assert.rejects(
+        () => repo.save(copyB),
+        (err) => {
+          assert.ok(err instanceof OptimisticLockError);
+          assert.equal(err.status, 409);
+          assert.equal(err.expectedVersion, 1);
+          assert.equal(err.actualVersion, 2);
+          return true;
+        }
+      );
+
+      // update() with stale version also throws OptimisticLockError
+      await assert.rejects(
+        () => repo.update(doc.id, { title: 'Stale patch', version: 1 }),
+        OptimisticLockError
+      );
+
+      // update() with matching version succeeds and bumps version to 3
+      const okUpd = await repo.update(doc.id, { title: 'Spec v3', version: 2 });
+      assert.equal(okUpd.affected, 1);
+      const latest = await repo.findOneOrFail({ where: { id: doc.id } });
+      assert.equal(latest.version, 3);
+      assert.equal(latest.title, 'Spec v3');
+    } finally {
+      await ds.destroy();
+    }
+  });
+
+  it('invokes Entity Subscribers and enforces fail-closed multi-tenant scopes with unscoped escape hatch', async () => {
+    const tenantAls = new AsyncLocalStorage();
+    const events = [];
+
+    const NoteEntity = defineEntity({
+      name: 'Note',
+      table: 'notes',
+      columns: {
+        id: col.uuid().primaryKey().generated('uuidv7'),
+        tenantId: col.varchar(64).notNull(),
+        body: col.text().notNull(),
+        deletedAt: col.deletedAt(),
+      },
+    });
+
+    const subscriber = {
+      listenTo: () => NoteEntity,
+      beforeInsert({ entity }) {
+        events.push(`beforeInsert:${entity.body}`);
+        entity.body = entity.body.trim();
+      },
+      afterInsert({ entity }) {
+        events.push(`afterInsert:${entity.body}`);
+      },
+      beforeUpdate({ entity }) {
+        events.push(`beforeUpdate:${entity.body}`);
+      },
+      afterUpdate({ entity }) {
+        events.push(`afterUpdate:${entity.body}`);
+      },
+      beforeSoftRemove({ entity }) {
+        events.push(`beforeSoftRemove:${entity.body}`);
+      },
+      beforeRemove({ entity }) {
+        events.push(`beforeRemove:${entity.body}`);
+      },
+      afterRemove({ entity }) {
+        events.push(`afterRemove:${entity.body}`);
+      },
+      afterLoad({ entity }) {
+        events.push(`afterLoad:${entity.body}`);
+      },
+    };
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [NoteEntity],
+      subscribers: [subscriber],
+      scopes: {
+        tenant: {
+          appliesTo: (entity) => entity.hasColumn('tenantId'),
+          where: () => ({ tenantId: tenantAls.getStore() }),
+          beforeInsert: (row) => ({ ...row, tenantId: tenantAls.getStore() }),
+        },
+      },
+      synchronize: true,
+    });
+    await ds.initialize();
+
+    try {
+      const repo = ds.getRepository(NoteEntity);
+
+      // Fail-closed: calling find() or insert() without tenant context throws ScopeError!
+      await assert.rejects(() => repo.find(), ScopeError);
+      await assert.rejects(() => repo.save({ body: 'orphan' }), ScopeError);
+
+      // Tenant A inserts & reads only Tenant A rows
+      const noteA = await tenantAls.run('tenant-a', () => repo.save({ body: '  Hello A  ' }));
+      assert.equal(noteA.tenantId, 'tenant-a');
+      assert.equal(noteA.body, 'Hello A');
+
+      // Tenant B inserts & sees only Tenant B rows
+      const noteB = await tenantAls.run('tenant-b', () => repo.save({ body: 'Hello B' }));
+      assert.equal(noteB.tenantId, 'tenant-b');
+
+      const aRows = await tenantAls.run('tenant-a', () => repo.find());
+      assert.equal(aRows.length, 1);
+      assert.equal(aRows[0].id, noteA.id);
+
+      // Tenant A cannot update or delete Tenant B's note
+      const crossUpdate = await tenantAls.run('tenant-a', () =>
+        repo.update(noteB.id, { body: 'Hacked' })
+      );
+      assert.equal(crossUpdate.affected, 0);
+
+      // Explicit unscoped escape hatch for super-admin / system jobs
+      const allNotes = await repo.find({ unscoped: ['tenant'] });
+      assert.equal(allNotes.length, 2);
+
+      // Update, softDelete, hardDelete trigger all subscriber hooks
+      await tenantAls.run('tenant-a', async () => {
+        await repo.save({ id: noteA.id, body: 'Hello A2' });
+        await repo.softDelete(noteA.id);
+        await repo.delete(noteA.id);
+      });
+
+      assert.ok(events.includes('beforeInsert:  Hello A  '));
+      assert.ok(events.includes('afterInsert:Hello A'));
+      assert.ok(events.includes('afterLoad:Hello A'));
+      assert.ok(events.includes('beforeUpdate:Hello A2'));
+      assert.ok(events.includes('afterUpdate:Hello A2'));
+      assert.ok(events.includes('beforeSoftRemove:Hello A2'));
+      assert.ok(events.includes('beforeRemove:Hello A2'));
+      assert.ok(events.includes('afterRemove:Hello A2'));
+    } finally {
+      await ds.destroy();
+    }
+  });
+
+  it('auto-parameterizes sql tagged template (SQL injection proof) and publishes diagnostics_channel telemetry', async () => {
+    const ItemEntity = defineEntity({
+      name: 'Item',
+      table: 'items',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        name: col.varchar(100).notNull(),
+        category: col.varchar(50).notNull(),
+        amount: col.int().notNull(),
+      },
+    });
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [ItemEntity],
+      synchronize: true,
+    });
+    await ds.initialize();
+
+    const telemetry = [];
+    const unsubscribe = subscribeOrmQueries((msg) => telemetry.push(msg));
+
+    try {
+      const repo = ds.getRepository(ItemEntity);
+      await repo.insert([
+        { name: 'Widget', category: 'tools', amount: 10 },
+        { name: 'Bolt', category: 'tools', amount: 25 },
+        { name: 'Paint', category: 'supplies', amount: 40 },
+      ]);
+
+      // Malicious SQL injection payload safely bound as parameter!
+      const evilInput = "tools' OR '1'='1";
+      const safeRes = await ds.query(
+        sql`SELECT ${sql.ident('name')} FROM ${sql.ident('items')} WHERE ${sql.ident('category')} = ${evilInput}`
+      );
+      assert.equal(safeRes.rows.length, 0);
+
+      // sql.join + nested sql fragment + sql.raw
+      const cats = ['tools', 'supplies'];
+      const orderDir = sql.raw('DESC');
+      const aggRes = await ds.query(
+        sql`SELECT ${sql.ident('category')}, SUM(${sql.ident('amount')}) AS total
+            FROM ${sql.ident('items')}
+            WHERE ${sql.ident('category')} IN (${sql.join(cats, ', ')})
+            GROUP BY ${sql.ident('category')}
+            ORDER BY total ${orderDir}`
+      );
+      assert.deepStrictEqual(aggRes.rows, [
+        { category: 'supplies', total: 40 },
+        { category: 'tools', total: 35 },
+      ]);
+
+      // QueryBuilder with where/andWhere/orWhere/orderBy/skip/take/getManyAndCount/getRawMany
+      const [qbRows, qbTotal] = await repo
+        .createQueryBuilder('i')
+        .where('i.category = :cat', { cat: 'tools' })
+        .andWhere('i.amount >= :min', { min: 10 })
+        .orderBy('i.amount', 'DESC')
+        .skip(0)
+        .take(1)
+        .getManyAndCount();
+      assert.equal(qbTotal, 2);
+      assert.equal(qbRows.length, 1);
+      assert.equal(qbRows[0].name, 'Bolt');
+
+      const rawSummary = await repo
+        .createQueryBuilder('i')
+        .select(['i.category', 'COUNT(*) AS cnt'])
+        .groupBy('i.category')
+        .orderBy('i.category', 'ASC')
+        .getRawMany();
+      assert.deepStrictEqual(rawSummary, [
+        { category: 'supplies', cnt: 1 },
+        { category: 'tools', cnt: 2 },
+      ]);
+
+      // Live SQLite execution of `:...names` spread parameter + parameterized SqlFragment orderBy
+      const liveSpreadRows = await repo
+        .createQueryBuilder('i')
+        .where('i.name IN (:...names)', { names: ['Widget', 'Paint'] })
+        .orderBy(sql`CASE WHEN ${sql.ident('i', 'name')} = ${'Paint'} THEN 0 ELSE 1 END`, 'ASC')
+        .getMany();
+      assert.deepStrictEqual(
+        liveSpreadRows.map((r) => r.name),
+        ['Paint', 'Widget']
+      );
+
+      assert.ok(telemetry.length >= 5);
+      assert.equal(telemetry[0].dialect, 'sqlite');
+      assert.equal(typeof telemetry[0].durationMs, 'number');
+    } finally {
+      unsubscribe();
+      await ds.destroy();
+    }
+  });
+
+  it('supports adaptPgPool() and adaptMysql2Pool() external driver adapters without static external deps', async () => {
+    const pgLog = [];
+    const mockPgClient = {
+      async query(text, params) {
+        pgLog.push({ text, params });
+        return { rows: [{ id: 1 }], rowCount: 1 };
+      },
+      release() {
+        pgLog.push({ released: true });
+      },
+    };
+    const mockPgPool = {
+      async query(text, params) {
+        pgLog.push({ pool: true, text, params });
+        return { rows: [{ ok: 1 }], rowCount: 1 };
+      },
+      async connect() {
+        return mockPgClient;
+      },
+      async end() {
+        pgLog.push({ ended: true });
+      },
+    };
+
+    const pgDriver = adaptPgPool(mockPgPool);
+    assert.equal(pgDriver.dialect.name, 'postgres');
+    assert.equal(await pgDriver.ping(), true);
+    const pgConn = await pgDriver.acquireConnection();
+    await pgConn.begin();
+    await pgConn.savepoint('sp_1');
+    await pgConn.releaseSavepoint('sp_1');
+    await pgConn.commit();
+    pgDriver.releaseConnection(pgConn);
+    await pgDriver[Symbol.asyncDispose]();
+    assert.ok(pgLog.some((e) => e.text === 'BEGIN'));
+    assert.ok(pgLog.some((e) => e.text === 'COMMIT'));
+    assert.ok(pgLog.some((e) => e.released === true));
+    assert.ok(pgLog.some((e) => e.ended === true));
+
+    const myLog = [];
+    const mockMysqlConn = {
+      async execute(text, params) {
+        myLog.push({ text, params });
+        return [{ affectedRows: 1, insertId: 42 }, []];
+      },
+      async query(text, params) {
+        myLog.push({ q: text, params });
+        return [[{ ok: 1 }], []];
+      },
+      async beginTransaction() {
+        myLog.push({ begin: true });
+      },
+      async commit() {
+        myLog.push({ commit: true });
+      },
+      async rollback() {
+        myLog.push({ rollback: true });
+      },
+      release() {
+        myLog.push({ released: true });
+      },
+    };
+    const mockMysqlPool = {
+      async execute(text, params) {
+        myLog.push({ pool: true, text, params });
+        return [[{ id: 7 }], []];
+      },
+      async getConnection() {
+        return mockMysqlConn;
+      },
+      async end() {
+        myLog.push({ ended: true });
+      },
+    };
+
+    const myDriver = adaptMysql2Pool(mockMysqlPool);
+    assert.equal(myDriver.dialect.name, 'mysql');
+    const qRes = await myDriver.query('SELECT ? AS id', [7]);
+    assert.deepStrictEqual(qRes.rows, [{ id: 7 }]);
+    const myConn = await myDriver.acquireConnection();
+    await myConn.begin();
+    const exRes = await myConn.execute('INSERT INTO t VALUES (?)', ['x']);
+    assert.equal(exRes.insertId, 42);
+    await myConn.commit();
+    myDriver.releaseConnection(myConn);
+    await myDriver[Symbol.asyncDispose]();
+    assert.ok(myLog.some((e) => e.begin === true));
+    assert.ok(myLog.some((e) => e.commit === true));
+    assert.ok(myLog.some((e) => e.ended === true));
+  });
+
+  it('generates dialect-specific SQL across PostgresDialect & MysqlDialect and blocks orderBy/prototype-pollution attacks', async () => {
+    const EventEntity = defineEntity({
+      name: 'Event',
+      table: 'events',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        title: col.varchar(100).notNull(),
+        score: col.int().default(0),
+      },
+    });
+
+    // PostgresDialect SQL + SchemaBuilder DDL + QueryBuilder $1..$n + ILIKE + HAVING SqlFragment
+    const pgDs = new DataSource({
+      type: 'custom',
+      driver: adaptPgPool({ async query() { return { rows: [], rowCount: 0 }; } }),
+      entities: [EventEntity],
+    });
+    assert.ok(pgDs.dialect instanceof PostgresDialect);
+
+    const pgBuilt = pgDs
+      .getRepository(EventEntity)
+      .createQueryBuilder('e')
+      .where({ title: ilike('%launch%') })
+      .andWhere('e.score >= :min', { min: 10 })
+      .groupBy('e.title')
+      .having(sql`COUNT(*) > ${2}`)
+      .orderBy('e.score', 'DESC')
+      .getSqlAndParameters();
+    assert.ok(pgBuilt.sql.includes('"e"."title" ILIKE $1'));
+    assert.ok(pgBuilt.sql.includes('"e"."score" >= $2'));
+    assert.ok(pgBuilt.sql.includes('HAVING COUNT(*) > $3'));
+    assert.deepStrictEqual(pgBuilt.params, ['%launch%', 10, 2]);
+
+    const pgSb = new SchemaBuilder(pgDs.dialect);
+    pgSb.createTable('events', (t) => {
+      t.int('id').primaryKey().autoIncrement();
+      t.varchar('title', 100).notNull();
+    });
+    assert.ok(pgSb.toSql()[0].sql.includes('"id" SERIAL PRIMARY KEY'));
+
+    // MysqlDialect SQL + SchemaBuilder DDL + backtick quoting
+    const myDs = new DataSource({
+      type: 'custom',
+      driver: adaptMysql2Pool({ async execute() { return [[], []]; } }),
+      entities: [EventEntity],
+    });
+    assert.ok(myDs.dialect instanceof MysqlDialect);
+    const myBuilt = myDs
+      .getRepository(EventEntity)
+      .createQueryBuilder('e')
+      .where({ title: ilike('%launch%') })
+      .getSqlAndParameters();
+    assert.ok(myBuilt.sql.includes('LOWER(`e`.`title`) LIKE LOWER(?)'));
+    const mySb = new SchemaBuilder(myDs.dialect);
+    mySb.createTable('events', (t) => {
+      t.int('id').primaryKey().autoIncrement();
+      t.varchar('title', 100).notNull();
+    });
+    assert.ok(mySb.toSql()[0].sql.includes('`id` INT AUTO_INCREMENT PRIMARY KEY'));
+
+    // Security: reject SQL injection in orderBy and prototype-pollution keys in setParameter
+    const qb = pgDs.getRepository(EventEntity).createQueryBuilder('e');
+    assert.throws(() => qb.orderBy('e.score; DROP TABLE events--').getSqlAndParameters());
+    assert.throws(() => qb.setParameter('__proto__', { polluted: true }), TypeError);
+    assert.throws(() => qb.setParameters(JSON.parse('{"__proto__": {"x": 1}}')), TypeError);
+
+    // Regression: :...ids spread syntax + parameterized SqlFragment in orderBy/groupBy
+    const spreadAndOrder = pgDs
+      .getRepository(EventEntity)
+      .createQueryBuilder('e')
+      .where('e.id IN (:...ids)', { ids: [10, 20, 30] })
+      .groupBy(sql`COALESCE(${sql.ident('e', 'title')}, ${'fallback'})`)
+      .orderBy(sql`CASE WHEN ${sql.ident('e', 'title')} = ${'priority'} THEN 0 ELSE 1 END`, 'ASC')
+      .getSqlAndParameters();
+    assert.ok(spreadAndOrder.sql.includes('"e"."id" IN ($1, $2, $3)'));
+    assert.ok(spreadAndOrder.sql.includes('GROUP BY COALESCE("e"."title", $4)'));
+    assert.ok(spreadAndOrder.sql.includes('ORDER BY CASE WHEN "e"."title" = $5 THEN 0 ELSE 1 END ASC'));
+    assert.deepStrictEqual(spreadAndOrder.params, [10, 20, 30, 'fallback', 'priority']);
+
+    // Regression: buildColumnDdl handles SMALLSERIAL (PG) & SMALLINT (MySQL) without duplicating type
+    const smallCol = { columnName: 'id', kind: 'smallint', primary: true, autoIncrement: true, nullable: false };
+    assert.equal(
+      buildColumnDdl(smallCol, {
+        name: 'postgres',
+        quoteIdent: (n) => `"${n}"`,
+        mapColumnType: () => 'SMALLINT',
+        autoIncrementClause: () => 'SMALLSERIAL PRIMARY KEY',
+      }),
+      '"id" SMALLSERIAL PRIMARY KEY'
+    );
+    assert.equal(
+      buildColumnDdl(smallCol, {
+        name: 'mysql',
+        quoteIdent: (n) => `\`${n}\``,
+        mapColumnType: () => 'SMALLINT',
+        autoIncrementClause: () => 'SMALLINT AUTO_INCREMENT PRIMARY KEY',
+      }),
+      '`id` SMALLINT AUTO_INCREMENT PRIMARY KEY'
+    );
+
+    // Regression: serializeColumnValue preserves Date objects for MySQL binary protocol & ISO strings for SQLite/PG
+    const sampleDate = new Date('2026-06-15T10:20:30.123Z');
+    const mysqlSerializedDate = serializeColumnValue({ kind: 'datetime' }, sampleDate, myDs.dialect);
+    assert.ok(mysqlSerializedDate instanceof Date);
+    assert.equal(mysqlSerializedDate.toISOString(), '2026-06-15T10:20:30.123Z');
+    const mysqlFromIso = serializeColumnValue({ kind: 'timestamp' }, '2026-06-15T10:20:30.123Z', myDs.dialect);
+    assert.ok(mysqlFromIso instanceof Date);
+    assert.equal(serializeColumnValue({ kind: 'timestamp' }, sampleDate, pgDs.dialect), '2026-06-15T10:20:30.123Z');
+
+    // Regression: non-RETURNING (MySQL) insert also strips select(false) columns from returned object
+    const SecretEntity = defineEntity({
+      name: 'Secret',
+      table: 'secrets',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        label: col.varchar(64).notNull(),
+        tokenHash: col.text().notNull().select(false),
+      },
+    });
+    const myInsertDs = new DataSource({
+      type: 'custom',
+      driver: adaptMysql2Pool({
+        async execute() {
+          return [{ affectedRows: 1, insertId: 77 }, []];
+        },
+      }),
+      entities: [SecretEntity],
+    });
+    const insertedSecret = await myInsertDs.getRepository(SecretEntity).insert({
+      label: 'api-key',
+      tokenHash: 'hash$123',
+    });
+    assert.equal(insertedSecret.id, 77);
+    assert.equal(insertedSecret.label, 'api-key');
+    assert.equal(insertedSecret.tokenHash, undefined);
+  });
+
+  it('prevents full-table wipe on empty criteria ([], {}, { id: undefined }, or(), and(), sql.empty) in delete/softDelete/restore/update', async () => {
+    const tenantAls = new AsyncLocalStorage();
+    const RecordEntity = defineEntity({
+      name: 'GuardRecord',
+      table: 'guard_records',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        tenantId: col.varchar(32).notNull(),
+        title: col.varchar(100).notNull(),
+        deletedAt: col.deletedAt(),
+      },
+    });
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [RecordEntity],
+      scopes: {
+        tenant: {
+          appliesTo: (e) => e.hasColumn('tenantId'),
+          where: () => ({ tenantId: tenantAls.getStore() }),
+          beforeInsert: (row) => ({ ...row, tenantId: tenantAls.getStore() }),
+        },
+      },
+      synchronize: true,
+    });
+    await ds.initialize();
+
+    try {
+      const repo = ds.getRepository(RecordEntity);
+      await tenantAls.run('t1', async () => {
+        await repo.insert([
+          { title: 'Row 1' },
+          { title: 'Row 2' },
+        ]);
+
+        // Empty array short-circuits cleanly to { affected: 0 }
+        assert.deepStrictEqual(await repo.delete([]), { affected: 0 });
+        assert.deepStrictEqual(await repo.softDelete([]), { affected: 0 });
+        assert.deepStrictEqual(await repo.restore([]), { affected: 0 });
+        assert.deepStrictEqual(await repo.update([], { title: 'Wiped' }), { affected: 0 });
+        assert.equal(await repo.count(), 2);
+
+        // Empty compiled user WHERE predicates MUST throw QueryError even when a tenant scope is active!
+        const emptyCriteriaCases = [
+          {},
+          { id: undefined },
+          [{}],
+          or(),
+          and(),
+          sql.empty,
+        ];
+        for (const bad of emptyCriteriaCases) {
+          await assert.rejects(() => repo.delete(bad), QueryError);
+          await assert.rejects(() => repo.softDelete(bad), QueryError);
+          await assert.rejects(() => repo.restore(bad), QueryError);
+          await assert.rejects(() => repo.update(bad, { title: 'Mutated' }), QueryError);
+        }
+
+        // All rows remain completely untouched
+        const rows = await repo.find({ order: { id: 'ASC' } });
+        assert.deepStrictEqual(rows.map((r) => r.title), ['Row 1', 'Row 2']);
+      });
+    } finally {
+      await ds.destroy();
+    }
+  });
+
+  it('enforces optimistic locking in update() for or()/and()/sql criteria, rejects eq(undefined), increments version in upsert(), and reports stale/deleted rows in save()', async () => {
+    const ArticleEntity = defineEntity({
+      name: 'Article',
+      table: 'articles',
+      columns: {
+        id: col.uuid().primaryKey().generated('uuidv7'),
+        slug: col.varchar(64).notNull().unique(),
+        title: col.varchar(120).notNull(),
+        meta: col.json().nullable(),
+        version: col.version(),
+      },
+    });
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [ArticleEntity],
+      synchronize: true,
+    });
+    await ds.initialize();
+
+    try {
+      const repo = ds.getRepository(ArticleEntity);
+      const a = await repo.save({ slug: 'hello', title: 'v1', meta: 'raw-json-string' });
+      assert.equal(a.version, 1);
+      // JSON string primitive round-trips faithfully without losing quotes or breaking JSON.parse
+      const loadedA = await repo.findOneBy({ id: a.id });
+      assert.equal(loadedA.meta, 'raw-json-string');
+      await repo.save({ id: a.id, meta: '123', version: 1 });
+      const loadedNumStr = await repo.findOneBy({ id: a.id });
+      assert.equal(loadedNumStr.meta, '123');
+      assert.equal(typeof loadedNumStr.meta, 'string');
+      assert.equal(loadedNumStr.version, 2);
+
+      // Optimistic locking MUST NOT be bypassed when update() uses or(), and(), or sql`...` criteria!
+      await assert.rejects(
+        () => repo.update(or({ id: a.id }, { slug: 'other' }), { title: 'stale-or', version: 1 }),
+        OptimisticLockError
+      );
+      await assert.rejects(
+        () => repo.update(and({ id: a.id }, { slug: 'hello' }), { title: 'stale-and', version: 1 }),
+        OptimisticLockError
+      );
+      await assert.rejects(
+        () => repo.update(sql`${sql.ident('id')} = ${a.id}`, { title: 'stale-sql', version: 1 }),
+        OptimisticLockError
+      );
+
+      // Matching version with or() succeeds and bumps version to 3
+      const okOr = await repo.update(or({ id: a.id }, { slug: 'other' }), { title: 'v3-or', version: 2 });
+      assert.equal(okOr.affected, 1);
+      assert.equal((await repo.findOneBy({ id: a.id })).version, 3);
+
+      // upsert() conflict increments version atomically instead of resetting version to 1!
+      const upserted = await repo.upsert({ slug: 'hello', title: 'v4-upsert' }, ['slug']);
+      assert.equal(upserted.version, 4);
+      assert.equal(upserted.title, 'v4-upsert');
+
+      // where-compiler eq(undefined) / ne(undefined) / like(undefined) throw QueryError instead of emitting col = NULL
+      await assert.rejects(() => repo.find({ where: { slug: eq(undefined) } }), QueryError);
+      await assert.rejects(() => repo.find({ where: { slug: ne(undefined) } }), QueryError);
+      await assert.rejects(() => repo.find({ where: { slug: like(undefined) } }), QueryError);
+      await assert.rejects(() => repo.find({ where: { slug: between('a', undefined) } }), QueryError);
+
+      // _saveOne() detects concurrent deletion between existsCheck and UPDATE (throws EntityNotFoundError)
+      const beforeDelSub = {
+        listenTo: () => ArticleEntity,
+        async beforeUpdate({ entity }) {
+          if (entity.title === 'trigger-concurrent-delete') {
+            await ds.execute('DELETE FROM "articles" WHERE "id" = ?', [entity.id]);
+          }
+        },
+      };
+      ds.addSubscriber(beforeDelSub);
+      await assert.rejects(
+        () => repo.save({ id: a.id, title: 'trigger-concurrent-delete', version: 4 }),
+        EntityNotFoundError
+      );
+      ds.removeSubscriber(beforeDelSub);
+    } finally {
+      await ds.destroy();
+    }
+  });
+
+  it('handles composite PKs, .select() without PK, escaped "" & NOT IN ([]) in QueryBuilder, @Entity({ schema }), circular FK retry, decimal validation & adapter safety', async () => {
+    // 1. Composite PK save(), find(), QueryBuilder getMany() & getCount(), .select() without PK, escaped "" & NOT IN ([])
+    const MembershipEntity = defineEntity({
+      name: 'Membership',
+      table: 'memberships',
+      columns: {
+        tenantId: col.varchar(32).primaryKey(),
+        userId: col.varchar(32).primaryKey(),
+        role: col.varchar(32).notNull(),
+      },
+    });
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [MembershipEntity],
+      synchronize: true,
+    });
+    await ds.initialize();
+    try {
+      const repo = ds.getRepository(MembershipEntity);
+      await repo.save({ tenantId: 't1', userId: 'u1', role: 'viewer' });
+      await repo.save({ tenantId: 't1', userId: 'u2', role: 'editor' });
+      await repo.save({ tenantId: 't2', userId: 'u1', role: 'admin' });
+      // Updating composite PK updates only (t1, u1), not (t1, u2)!
+      const updated = await repo.save({ tenantId: 't1', userId: 'u1', role: 'owner' });
+      assert.equal(updated.role, 'owner');
+      const all = await repo.createQueryBuilder('m').orderBy('m.tenantId', 'ASC').addOrderBy('m.userId', 'ASC').getMany();
+      assert.equal(all.length, 3);
+      assert.equal(all[0].role, 'owner');
+      assert.equal(all[1].role, 'editor');
+      assert.equal(all[2].role, 'admin');
+
+      // .select() without PK columns MUST NOT collapse rows into 1 entity!
+      const rolesOnly = await repo.createQueryBuilder('m').select(['m.role']).orderBy('m.role', 'ASC').getMany();
+      assert.equal(rolesOnly.length, 3);
+      assert.deepStrictEqual(rolesOnly.map((r) => r.role), ['admin', 'editor', 'owner']);
+
+      // QueryBuilder NOT IN (:...empty) matches ALL rows (not 0 rows from NOT IN (NULL)!)
+      const notInEmpty = await repo.createQueryBuilder('m').where('m.role NOT IN (:...roles)', { roles: [] }).getMany();
+      assert.equal(notInEmpty.length, 3);
+      const inEmpty = await repo.createQueryBuilder('m').where('m.role IN (:...roles)', { roles: [] }).getMany();
+      assert.equal(inEmpty.length, 0);
+      const negatedInEmpty = await repo.createQueryBuilder('m').where('NOT (m.role IN (:...roles))', { roles: [] }).getMany();
+      assert.equal(negatedInEmpty.length, 3);
+
+      // QueryBuilder escaped "" inside double-quoted identifier does not corrupt following :param
+      const escSql = repo
+        .createQueryBuilder('m')
+        .where('"m"."role" = :role AND "weird""ident" IS NOT NULL', { role: 'owner' })
+        .getSqlAndParameters();
+      assert.ok(escSql.sql.includes('"weird""ident" IS NOT NULL'));
+      assert.deepStrictEqual(escSql.params, ['owner']);
+
+      // QueryBuilder take(NaN) / skip(NaN) throw RangeError
+      assert.throws(() => repo.createQueryBuilder('m').take(Number.NaN), RangeError);
+      assert.throws(() => repo.createQueryBuilder('m').skip(Number.NaN), RangeError);
+    } finally {
+      await ds.destroy();
+    }
+
+    // 2. @Entity({ schema }) SQL emission in Repository & QueryBuilder
+    const SchemaEventEntity = defineEntity({
+      name: 'SchemaEvent',
+      table: 'events',
+      schema: 'analytics',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        name: col.varchar(64).notNull(),
+      },
+    });
+    const pgSqlLog = [];
+    const pgMockDs = new DataSource({
+      type: 'custom',
+      driver: adaptPgPool({
+        async query(text, params) {
+          pgSqlLog.push({ text, params });
+          return { rows: [], rowCount: 0 };
+        },
+      }),
+      entities: [SchemaEventEntity],
+    });
+    await pgMockDs.getRepository(SchemaEventEntity).find();
+    assert.ok(pgSqlLog[0].text.includes('FROM "analytics"."events"'));
+    const qbSql = pgMockDs.getRepository(SchemaEventEntity).createQueryBuilder('e').getSqlAndParameters();
+    assert.ok(qbSql.sql.includes('FROM "analytics"."events" AS "e"'));
+
+    // 3. ensureRelationsFinalized() retries when circular target becomes defined later
+    let LateTarget;
+    const EarlySource = defineEntity({
+      name: 'EarlySource',
+      table: 'early_sources',
+      columns: { id: col.int().primaryKey() },
+      relations: (r) => ({
+        late: r.manyToOne(() => LateTarget, { foreignKey: 'lateId' }),
+      }),
+    });
+    // Called while LateTarget is still undefined: must NOT freeze broken FK permanently
+    EarlySource.ensureRelationsFinalized();
+    assert.equal(EarlySource.getColumn('lateId').references, null);
+    LateTarget = defineEntity({
+      name: 'LateTarget',
+      table: 'late_targets',
+      columns: { id: col.bigint().primaryKey() },
+    });
+    // Retry now resolves target PK kind ('bigint') and references!
+    EarlySource.ensureRelationsFinalized();
+    assert.equal(EarlySource.getColumn('lateId').kind, 'bigint');
+    assert.equal(EarlySource.getColumn('lateId').references?.table, 'late_targets');
+
+    // 4. schema-interop decimal validation rejects arbitrary strings / NaN / Infinity / out-of-bounds
+    const PriceEntity = defineEntity({
+      name: 'Price',
+      table: 'prices',
+      columns: {
+        id: col.int().primaryKey(),
+        amount: col.decimal(6, 2),
+      },
+    });
+    const priceSchema = PriceEntity.toSchema().pick(['amount']);
+    assert.equal(priceSchema.safeParse({ amount: '9999.99' }).ok, true);
+    assert.equal(priceSchema.safeParse({ amount: '-42.5' }).ok, true);
+    assert.equal(priceSchema.safeParse({ amount: 12.5 }).ok, true);
+    assert.equal(priceSchema.safeParse({ amount: 'not-a-number' }).ok, false);
+    assert.equal(priceSchema.safeParse({ amount: 'NaN' }).ok, false);
+    assert.equal(priceSchema.safeParse({ amount: 'Infinity' }).ok, false);
+    assert.equal(priceSchema.safeParse({ amount: Number.POSITIVE_INFINITY }).ok, false);
+    assert.equal(priceSchema.safeParse({ amount: '10000.00' }).ok, false);
+    assert.equal(priceSchema.safeParse({ amount: '1.234' }).ok, false);
+    assert.equal(priceSchema.safeParse({ amount: 1e-5 }).ok, false);
+
+    // 5. adaptPgPool & adaptMysql2Pool enforce isolationLevel allowlist and prevent double-release
+    let pgReleases = 0;
+    const pgIsoLog = [];
+    const pgPoolDriver = adaptPgPool({
+      async connect() {
+        return {
+          async query(text) { pgIsoLog.push(text); return { rows: [], rowCount: 0 }; },
+          release() { pgReleases += 1; },
+        };
+      },
+      async query() { return { rows: [], rowCount: 0 }; },
+      async end() {},
+    });
+    const pConn = await pgPoolDriver.acquireConnection();
+    await assert.rejects(() => pConn.begin({ isolationLevel: 'SERIALIZABLE; DROP TABLE x' }), /Invalid transaction isolation level/i);
+    await pConn.begin({ isolationLevel: 'SERIALIZABLE' });
+    assert.ok(pgIsoLog.includes('BEGIN ISOLATION LEVEL SERIALIZABLE'));
+    await pConn.commit();
+    pgPoolDriver.releaseConnection(pConn);
+    pgPoolDriver.releaseConnection(pConn); // duplicate release must be a safe no-op!
+    assert.equal(pgReleases, 1);
+    await assert.rejects(() => pConn.query('SELECT 1'), /released/i);
+
+    let myReleases = 0;
+    const myIsoLog = [];
+    const myPoolDriver = adaptMysql2Pool({
+      async getConnection() {
+        return {
+          async execute(text) { myIsoLog.push(text); return [[], []]; },
+          async query(text) { myIsoLog.push(text); return [[], []]; },
+          async beginTransaction() { myIsoLog.push('BEGIN'); },
+          async commit() {},
+          async rollback() {},
+          release() { myReleases += 1; },
+        };
+      },
+      async execute() { return [[], []]; },
+      async end() {},
+    });
+    const mConn = await myPoolDriver.acquireConnection();
+    await assert.rejects(() => mConn.begin({ isolationLevel: 'INVALID LEVEL' }), /Invalid transaction isolation level/i);
+    await mConn.begin({ isolationLevel: 'REPEATABLE READ' });
+    assert.ok(myIsoLog.includes('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'));
+    await mConn.commit();
+    await mConn[Symbol.asyncDispose]();
+    myPoolDriver.releaseConnection(mConn); // already released via asyncDispose!
+    assert.equal(myReleases, 1);
+  });
+});

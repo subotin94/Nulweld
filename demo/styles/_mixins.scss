@@ -1,0 +1,60 @@
+// Nulweld Flagship Website — Reusable SCSS Variables & Mixins
+// Compiled by Nulweld's built-in zero-dependency SCSS compiler.
+// 100% verified CSS custom properties from packages/styles/tokens.css.
+
+$container-max-width: 1280px !default;
+$bp-desktop: 1120px !default;
+$bp-tablet: 900px !default;
+$bp-mobile: 620px !default;
+$brand-mark-size: 1.875rem !default;
+
+@mixin flex-between($gap: var(--spacing-sm)) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $gap;
+}
+
+@mixin stack($gap: var(--spacing-md)) {
+  display: flex;
+  flex-direction: column;
+  gap: $gap;
+}
+
+@mixin surface-card($bg: var(--background-basic-color-1), $radius: var(--radius-lg), $padding: var(--spacing-lg)) {
+  background: $bg;
+  border: 1px solid var(--border-basic-color);
+  border-radius: $radius;
+  padding: $padding;
+}
+
+@mixin eyebrow($tracking: 0.06em) {
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  text-transform: uppercase;
+  letter-spacing: $tracking;
+  color: var(--text-hint-color);
+}
+
+@mixin focus-ring($radius: var(--border-radius)) {
+  &:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: var(--focus-ring-offset);
+    border-radius: $radius;
+  }
+}
+
+@mixin interactive-transition {
+  transition:
+    background-color var(--transition-duration-medium) var(--transition-timing),
+    border-color var(--transition-duration-medium) var(--transition-timing),
+    color var(--transition-duration-medium) var(--transition-timing),
+    box-shadow var(--transition-duration-medium) var(--transition-timing),
+    transform var(--transition-duration-fast) var(--transition-timing);
+}
+
+@mixin respond-below($width) {
+  @media (max-width: $width) {
+    @content;
+  }
+}

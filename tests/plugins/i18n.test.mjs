@@ -1,0 +1,158 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { effect, h, createApp, renderToString } from '../../packages/core/index.js';
+import { createI18n, useI18n, I18N_TOKEN } from '../../packages/i18n/index.js';
+
+describe('@nulweld/i18n — translation, interpolation, fallback & reactivity', () => {
+  it('resolves nested dot-notation keys, flat keys, and fallback locales', () => {
+    const i18n = createI18n({
+      locale: 'de-AT',
+      fallbackLocale: 'en',
+      messages: {
+        en: {
+          ORDERS: { TITLE: 'Orders', EMPTY: 'No orders yet' },
+          'FLAT.KEY': 'Flat English',
+        },
+        de: {
+          ORDERS: { TITLE: 'Aufträge' },
+        },
+      },
+    });
+
+    assert.equal(i18n.name, '@nulweld/i18n');
+    assert.equal(i18n.version, '0.1.0');
+    // Region fallback: de-AT -> de
+    assert.equal(i18n.t('ORDERS.TITLE'), 'Aufträge');
+    // Fallback locale: de missing EMPTY -> en
+    assert.equal(i18n.t('ORDERS.EMPTY'), 'No orders yet');
+    // Flat dotted key
+    assert.equal(i18n.t('FLAT.KEY'), 'Flat English');
+    // Unknown key returns key itself (never undefined or [object Object])
+    assert.equal(i18n.t('MISSING.KEY'), 'MISSING.KEY');
+    assert.equal(i18n.t('ORDERS'), 'ORDERS');
+  });
+
+  it('interpolates {{param}}, {param}, nested paths, and falsy numbers/booleans', () => {
+    const i18n = createI18n({
+      locale: 'en',
+      messages: {
+        en: {
+          HELLO: 'Hello, {{ name }}! You have {count} alerts (flag={flag}).',
+          NESTED: 'Welcome {{user.first}} from {user.city} ({missing})',
+        },
+      },
+    });
+
+    assert.equal(
+      i18n.t('HELLO', { name: 'Ana', count: 0, flag: false }),
+      'Hello, Ana! You have 0 alerts (flag=false).'
+    );
+    assert.equal(
+      i18n.t('NESTED', { user: { first: 'Marko', city: 'Zagreb' } }),
+      'Welcome Marko from Zagreb ({missing})'
+    );
+
+    // Literal `{` preceding `{param}` or `{{param}}` must not swallow the placeholder
+    i18n.addMessages('en', {
+      JSON_LIKE: 'JSON: { "user": {name} }',
+      LITERAL_BRACE: 'Prefix { then {{name}} and {{{name}}}',
+    });
+    assert.equal(i18n.t('JSON_LIKE', { name: 'Ana' }), 'JSON: { "user": Ana }');
+    assert.equal(i18n.t('LITERAL_BRACE', { name: 'Ana' }), 'Prefix { then Ana and {Ana}');
+  });
+
+  it('reacts automatically when setLocale() or addMessages() is called', () => {
+    const i18n = createI18n({
+      locale: 'en',
+      fallbackLocale: 'en',
+      messages: {
+        en: { GREETING: 'Hello' },
+        de: { GREETING: 'Hallo' },
+      },
+    });
+
+    const outputs = [];
+    const dispose = effect(() => {
+      outputs.push(i18n.t('GREETING'));
+    });
+
+    assert.deepEqual(outputs, ['Hello']);
+    assert.deepEqual(i18n.availableLocales, ['en', 'de']);
+
+    i18n.setLocale('de');
+    assert.equal(i18n.locale.value, 'de');
+    assert.deepEqual(outputs, ['Hello', 'Hallo']);
+
+    // Switch to locale not loaded yet -> falls back to en, then updates reactively once added!
+    i18n.setLocale('hr');
+    assert.deepEqual(outputs, ['Hello', 'Hallo', 'Hello']);
+
+    i18n.addMessages('hr', { GREETING: 'Pozdrav' });
+    assert.deepEqual(outputs, ['Hello', 'Hallo', 'Hello', 'Pozdrav']);
+    assert.deepEqual(i18n.availableLocales, ['en', 'de', 'hr']);
+
+    // Deep merge preserves existing keys & ignores prototype pollution keys
+    i18n.addMessages('hr', { SUB: { A: '1' } });
+    i18n.addMessages('hr', { SUB: { B: '2' }, __proto__: { polluted: 'yes' } });
+    assert.equal(i18n.t('SUB.A'), '1');
+    assert.equal(i18n.t('SUB.B'), '2');
+    assert.equal(({}).polluted, undefined);
+
+    dispose();
+  });
+
+  it('formats numbers, currencies, and dates via native Intl APIs reactively', () => {
+    const i18n = createI18n({ locale: 'en-US', messages: { 'en-US': {}, 'de-DE': {} } });
+
+    const enNum = i18n.formatNumber(12345.67);
+    assert.equal(enNum, new Intl.NumberFormat('en-US').format(12345.67));
+
+    const enCur = i18n.formatCurrency(99.5, 'USD');
+    assert.equal(enCur, new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(99.5));
+
+    const isoDate = '2026-06-15T12:00:00Z';
+    const dateOpts = { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: 'UTC' };
+    assert.equal(
+      i18n.formatDate(isoDate, dateOpts),
+      new Intl.DateTimeFormat('en-US', dateOpts).format(new Date(isoDate))
+    );
+
+    const formatted = [];
+    const dispose = effect(() => {
+      formatted.push(i18n.formatNumber(1234.5));
+    });
+    i18n.setLocale('de-DE');
+    dispose();
+
+    assert.equal(formatted[0], new Intl.NumberFormat('en-US').format(1234.5));
+    assert.equal(formatted[1], new Intl.NumberFormat('de-DE').format(1234.5));
+  });
+
+  it('installs as Nulweld plugin and works with useI18n()', () => {
+    const i18n = createI18n({
+      locale: 'en',
+      messages: { en: { TITLE: 'Dashboard' }, hr: { TITLE: 'Nadzorna ploča' } },
+    });
+
+    const Header = () => {
+      const { t } = useI18n();
+      return h('h1', null, t('TITLE'));
+    };
+
+    const app = createApp(Header).use(i18n);
+    assert.equal(app.inject(I18N_TOKEN), i18n);
+
+    assert.ok(renderToString(app).includes('Dashboard'));
+    i18n.setLocale('hr');
+    assert.ok(renderToString(app).includes('Nadzorna ploča'));
+  });
+
+  it('throws a descriptive error if useI18n() is called without installing the plugin', () => {
+    const Bad = () => {
+      useI18n();
+      return h('div', null, 'nope');
+    };
+    assert.throws(() => renderToString(createApp(Bad)), /requires createI18n\(\)/);
+  });
+});

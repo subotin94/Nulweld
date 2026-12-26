@@ -1,0 +1,42 @@
+/* Compiled from @resolve-components/theme: badge/rc-badge.scss */
+@layer rc.reset, rc.tokens, rc.base, rc.components;
+
+@layer rc.components {
+  .rc-badge {
+    display: inline-flex;
+    align-items: center;
+    font-family: var(--badge-font-family);
+    font-weight: var(--badge-font-weight);
+    border-radius: var(--badge-border-radius);
+    white-space: nowrap;
+    line-height: 1;
+  }
+  .rc-badge-sm {
+    font-size: var(--badge-sm-font-size);
+    padding: var(--badge-sm-padding);
+  }
+  .rc-badge-md {
+    font-size: var(--badge-md-font-size);
+    padding: var(--badge-md-padding);
+  }
+  .rc-badge-default {
+    background: var(--badge-default-background-color);
+    color: var(--badge-default-text-color);
+  }
+  .rc-badge-primary {
+    background: var(--badge-primary-background-color);
+    color: var(--badge-primary-text-color);
+  }
+  .rc-badge-success {
+    background: var(--badge-success-background-color);
+    color: var(--badge-success-text-color);
+  }
+  .rc-badge-warning {
+    background: var(--badge-warning-background-color);
+    color: var(--badge-warning-text-color);
+  }
+  .rc-badge-danger {
+    background: var(--badge-danger-background-color);
+    color: var(--badge-danger-text-color);
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "name": "@nulweld/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Zero-dependency project scaffolder (init), full-stack dev server & proxy, backend server runner, production builder with decorator lowering, ORM db:* migration/seeder CLI, TSX/SCSS compilers, optional npm ESM resolver, vendored package manager, and auditor for Nulweld",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "nulweld": "./nulweld.mjs"
+  },
+  "exports": {
+    ".": "./nulweld.mjs",
+    "./nulweld.mjs": "./nulweld.mjs",
+    "./tsx-compiler.mjs": "./tsx-compiler.mjs",
+    "./scss-compiler.mjs": "./scss-compiler.mjs",
+    "./npm-resolver.mjs": "./npm-resolver.mjs",
+    "./lib/*": "./lib/*",
+    "./README.md": "./README.md",
+    "./AGENTS.md": "./AGENTS.md"
+  },
+  "files": [
+    "nulweld.mjs",
+    "tsx-compiler.mjs",
+    "scss-compiler.mjs",
+    "npm-resolver.mjs",
+    "lib",
+    "README.md",
+    "AGENTS.md"
+  ],
+  "peerDependencies": {
+    "@nulweld/server": "^0.1.0",
+    "@nulweld/web": "^0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "@nulweld/server": {
+      "optional": true
+    },
+    "@nulweld/web": {
+      "optional": true
+    }
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

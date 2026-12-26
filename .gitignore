@@ -1,0 +1,12 @@
+# Build & verification outputs
+dist/
+.verify-dist/
+.verify-vendor/
+coverage/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/

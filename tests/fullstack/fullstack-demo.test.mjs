@@ -1,0 +1,1146 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { createAppModule, createFullstackApp, resolveJwtSecret } from '../../demo-fullstack/server/app.module.ts';
+import { UserEntity, OrderEntity } from '../../demo-fullstack/server/entities.ts';
+import { DEMO_CREDENTIALS, seedDemoDatabase } from '../../demo-fullstack/server/seed.ts';
+import { eq } from '../../packages/orm/index.js';
+import { JwtService, PasswordService, computeWebSocketAccept, encodeWsFrame, WS_OPCODES } from '../../packages/server/index.js';
+import { compileTsx } from '../../packages/cli/tsx-compiler.mjs';
+import { compileScss } from '../../packages/cli/scss-compiler.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '../..');
+
+/**
+ * Minimal zero-dependency RFC 6455 WebSocket client over `node:net` for E2E verification.
+ */
+async function connectRawWebSocket({ host, port, pathWithQuery, headers = {} }) {
+  return new Promise((resolve, reject) => {
+    const wsKey = crypto.randomBytes(16).toString('base64');
+    const expectedAccept = computeWebSocketAccept(wsKey);
+    const socket = net.connect({ host, port });
+    let headerBuf = Buffer.alloc(0);
+    let upgraded = false;
+    let recvBuf = Buffer.alloc(0);
+    const messages = [];
+    const waiters = [];
+
+    const flushWaiters = () => {
+      while (waiters.length > 0 && messages.length > 0) {
+        const w = waiters.shift();
+        w.resolve(messages.shift());
+      }
+    };
+
+    const parseFrames = () => {
+      while (recvBuf.length >= 2) {
+        const b0 = recvBuf[0];
+        const b1 = recvBuf[1];
+        const opcode = b0 & 0x0f;
+        let payloadLen = b1 & 0x7f;
+        let offset = 2;
+        if (payloadLen === 126) {
+          if (recvBuf.length < 4) return;
+          payloadLen = recvBuf.readUInt16BE(2);
+          offset = 4;
+        } else if (payloadLen === 127) {
+          if (recvBuf.length < 10) return;
+          payloadLen = Number(recvBuf.readBigUInt64BE(2));
+          offset = 10;
+        }
+        if (recvBuf.length < offset + payloadLen) return;
+        const payload = recvBuf.subarray(offset, offset + payloadLen);
+        recvBuf = recvBuf.subarray(offset + payloadLen);
+
+        if (opcode === WS_OPCODES.TEXT) {
+          const text = payload.toString('utf8');
+          try {
+            messages.push(JSON.parse(text));
+          } catch {
+            messages.push(text);
+          }
+          flushWaiters();
+        } else if (opcode === WS_OPCODES.PING) {
+          socket.write(encodeWsFrame(WS_OPCODES.PONG, payload, { mask: true }));
+        }
+      }
+    };
+
+    socket.once('error', (err) => {
+      if (!upgraded) reject(err);
+    });
+
+    socket.once('connect', () => {
+      const extraHeaders = Object.entries(headers)
+        .map(([k, v]) => `${k}: ${v}\r\n`)
+        .join('');
+      socket.write(
+        `GET ${pathWithQuery} HTTP/1.1\r\n` +
+          `Host: ${host}:${port}\r\n` +
+          `Upgrade: websocket\r\n` +
+          `Connection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${wsKey}\r\n` +
+          `Sec-WebSocket-Version: 13\r\n` +
+          extraHeaders +
+          '\r\n'
+      );
+    });
+
+    socket.on('data', (chunk) => {
+      if (!upgraded) {
+        headerBuf = Buffer.concat([headerBuf, chunk]);
+        const idx = headerBuf.indexOf('\r\n\r\n');
+        if (idx === -1) return;
+        const rawHead = headerBuf.subarray(0, idx).toString('utf8');
+        const remainder = headerBuf.subarray(idx + 4);
+        const statusLine = rawHead.split('\r\n')[0] || '';
+        const statusMatch = /^HTTP\/1\.1\s+(\d+)/.exec(statusLine);
+        const statusCode = statusMatch ? Number(statusMatch[1]) : 0;
+
+        if (statusCode !== 101) {
+          socket.destroy();
+          resolve({ upgraded: false, statusCode, rawHead });
+          return;
+        }
+
+        const acceptMatch = /sec-websocket-accept:\s*([^\r\n]+)/i.exec(rawHead);
+        if (!acceptMatch || acceptMatch[1].trim() !== expectedAccept) {
+          socket.destroy();
+          reject(new Error('Invalid Sec-WebSocket-Accept header'));
+          return;
+        }
+
+        upgraded = true;
+        if (remainder.length > 0) {
+          recvBuf = Buffer.concat([recvBuf, remainder]);
+          parseFrames();
+        }
+
+        resolve({
+          upgraded: true,
+          statusCode: 101,
+          sendJson(obj) {
+            socket.write(encodeWsFrame(WS_OPCODES.TEXT, JSON.stringify(obj), { mask: true }));
+          },
+          nextMessage(timeoutMs = 3000) {
+            if (messages.length > 0) {
+              return Promise.resolve(messages.shift());
+            }
+            return new Promise((res, rej) => {
+              const timer = setTimeout(() => {
+                const idxW = waiters.indexOf(entry);
+                if (idxW !== -1) waiters.splice(idxW, 1);
+                rej(new Error(`Timed out waiting for WS message after ${timeoutMs}ms`));
+              }, timeoutMs);
+              const entry = {
+                resolve: (msg) => {
+                  clearTimeout(timer);
+                  res(msg);
+                },
+              };
+              waiters.push(entry);
+            });
+          },
+          close() {
+            if (!socket.destroyed) {
+              try {
+                socket.write(encodeWsFrame(WS_OPCODES.CLOSE, Buffer.alloc(0), { mask: true }));
+              } catch {
+                // ignore
+              }
+              socket.end();
+              socket.destroy();
+            }
+          },
+        });
+      } else {
+        recvBuf = Buffer.concat([recvBuf, chunk]);
+        parseFrames();
+      }
+    });
+  });
+}
+
+async function loginToken(app, email, password) {
+  const res = await app.fetch('/api/auth/login', {
+    method: 'POST',
+    json: { email, password },
+  });
+  assert.equal(res.status, 200, `Login for ${email} should succeed`);
+  const body = await res.json();
+  assert.ok(body.accessToken, 'Login response must include accessToken');
+  assert.equal(body.user.passwordHash, undefined, 'Login response must NEVER expose passwordHash');
+  return body;
+}
+
+test('demo-fullstack: idempotent seeding, Auth & RBAC enforcement (401 & 403)', async () => {
+  const auditEvents = [];
+  const { app, dataSource, seedResult } = await createFullstackApp({
+    database: ':memory:',
+    logger: { level: 'silent' },
+    onAudit: (entry) => auditEvents.push(entry),
+  });
+
+  try {
+    assert.ok(seedResult);
+    assert.equal(seedResult.usersCreated, 2);
+    assert.equal(seedResult.customersCreated, 3);
+    assert.equal(seedResult.ordersCreated, 3);
+
+    // Re-running seed must be 100% idempotent
+    const secondSeed = await seedDemoDatabase(dataSource, app.get(PasswordService));
+    assert.equal(secondSeed.usersCreated, 0);
+    assert.equal(secondSeed.customersCreated, 0);
+    assert.equal(secondSeed.ordersCreated, 0);
+    assert.equal(secondSeed.totalUsers, 2);
+    assert.equal(secondSeed.totalCustomers, 3);
+    assert.equal(secondSeed.totalOrders, 3);
+
+    // 401 Unauthenticated checks across API, realtime, and Admin
+    for (const url of ['/api/auth/me', '/api/orders', '/api/customers', '/api/orders/stream', '/admin/api/meta']) {
+      const unauth = await app.fetch(url);
+      assert.equal(unauth.status, 401, `Unauthenticated GET ${url} must return 401`);
+    }
+
+    // Wrong password returns 401
+    const badLogin = await app.fetch('/api/auth/login', {
+      method: 'POST',
+      json: { email: DEMO_CREDENTIALS.admin.email, password: 'WrongPassword!' },
+    });
+    assert.equal(badLogin.status, 401);
+
+    // Admin & Viewer login
+    const adminAuth = await loginToken(app, DEMO_CREDENTIALS.admin.email, DEMO_CREDENTIALS.admin.password);
+    const viewerAuth = await loginToken(app, DEMO_CREDENTIALS.viewer.email, DEMO_CREDENTIALS.viewer.password);
+
+    assert.equal(adminAuth.user.role, 'ADMIN');
+    assert.equal(viewerAuth.user.role, 'VIEWER');
+
+    // GET /api/auth/me returns profile without passwordHash
+    const meRes = await app.fetch('/api/auth/me', {
+      headers: { Authorization: `Bearer ${adminAuth.accessToken}` },
+    });
+    assert.equal(meRes.status, 200);
+    const me = await meRes.json();
+    assert.equal(me.email, DEMO_CREDENTIALS.admin.email);
+    assert.equal('passwordHash' in me, false);
+
+    // Viewer can read orders & customers
+    const viewerOrdersRes = await app.fetch('/api/orders', {
+      headers: { Authorization: `Bearer ${viewerAuth.accessToken}` },
+    });
+    assert.equal(viewerOrdersRes.status, 200);
+    const viewerOrders = await viewerOrdersRes.json();
+    assert.equal(viewerOrders.items.length, 3);
+    const existingOrder = viewerOrders.items[0];
+
+    const viewerCustomersRes = await app.fetch('/api/customers', {
+      headers: { Authorization: `Bearer ${viewerAuth.accessToken}` },
+    });
+    assert.equal(viewerCustomersRes.status, 200);
+    const viewerCustomers = await viewerCustomersRes.json();
+    assert.equal(viewerCustomers.items.length, 3);
+    const firstCustomer = viewerCustomers.items[0];
+
+    // Viewer receives 403 Forbidden on write/delete/confirm API endpoints
+    const viewerCreateOrder = await app.fetch('/api/orders', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${viewerAuth.accessToken}` },
+      json: {
+        orderNumber: 'ORD-FORBIDDEN-1',
+        customerId: firstCustomer.id,
+        currency: 'EUR',
+        items: [{ sku: 'X-1', description: 'Blocked item', quantity: 1, unitPrice: 100 }],
+      },
+    });
+    assert.equal(viewerCreateOrder.status, 403);
+
+    const viewerDeleteOrder = await app.fetch(`/api/orders/${existingOrder.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${viewerAuth.accessToken}` },
+    });
+    assert.equal(viewerDeleteOrder.status, 403);
+
+    const viewerConfirmOrder = await app.fetch(`/api/orders/${existingOrder.id}/confirm`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${viewerAuth.accessToken}` },
+      json: { version: existingOrder.version },
+    });
+    assert.equal(viewerConfirmOrder.status, 403);
+
+    // Viewer receives 403 Forbidden on Admin Panel write actions & custom confirm-order action
+    const viewerAdminCreate = await app.fetch('/admin/api/resources/orders', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${viewerAuth.accessToken}` },
+      json: { orderNumber: 'ORD-ADMIN-FORBIDDEN', customerId: firstCustomer.id, status: 'draft', totalAmount: '10.00' },
+    });
+    assert.equal(viewerAdminCreate.status, 403);
+
+    const viewerAdminDelete = await app.fetch(`/admin/api/resources/orders/${existingOrder.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${viewerAuth.accessToken}` },
+    });
+    assert.equal(viewerAdminDelete.status, 403);
+
+    const viewerAdminAction = await app.fetch('/admin/api/resources/orders/actions/confirm-order', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${viewerAuth.accessToken}` },
+      json: { id: existingOrder.id },
+    });
+    assert.equal(viewerAdminAction.status, 403);
+    assert.equal(auditEvents.length, 0);
+  } finally {
+    await app.close();
+  }
+});
+
+test('demo-fullstack: full Order lifecycle (create -> relations -> confirm -> 409 lock -> soft-delete -> restore)', async () => {
+  const { app } = await createFullstackApp({
+    database: ':memory:',
+    logger: { level: 'silent' },
+  });
+
+  try {
+    const admin = await loginToken(app, DEMO_CREDENTIALS.admin.email, DEMO_CREDENTIALS.admin.password);
+    const authHeaders = { Authorization: `Bearer ${admin.accessToken}` };
+
+    const customersRes = await app.fetch('/api/customers', { headers: authHeaders });
+    const { items: customers } = await customersRes.json();
+    const customer = customers[0];
+    assert.ok(customer?.id);
+
+    // 1. Create order with 2 line items
+    const createRes = await app.fetch('/api/orders', {
+      method: 'POST',
+      headers: authHeaders,
+      json: {
+        orderNumber: 'ORD-2026-9001',
+        customerId: customer.id,
+        currency: 'EUR',
+        notes: 'E2E lifecycle test order',
+        items: [
+          { sku: 'TEST-SKU-1', description: 'Servo Drive Unit', quantity: 2, unitPrice: 450 },
+          { sku: 'TEST-SKU-2', description: 'Shielded Cable 5m', quantity: 3, unitPrice: 50 },
+        ],
+      },
+    });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+    assert.equal(created.orderNumber, 'ORD-2026-9001');
+    assert.equal(created.status, 'draft');
+    assert.equal(created.version, 1);
+    assert.equal(created.totalAmount, '1050.00');
+    assert.equal(created.customer?.id, customer.id);
+    assert.equal(created.items?.length, 2);
+
+    // 2. List includes order with hydrated customer & items relations
+    const listRes = await app.fetch('/api/orders', { headers: authHeaders });
+    assert.equal(listRes.status, 200);
+    const listBody = await listRes.json();
+    const found = listBody.items.find((o) => o.id === created.id);
+    assert.ok(found, 'Created order must appear in GET /api/orders');
+    assert.equal(found.customer?.company, customer.company);
+    assert.equal(found.items?.length, 2);
+
+    // 3. Confirm order with matching version 1 -> bumps to version 2
+    const confirmRes = await app.fetch(`/api/orders/${created.id}/confirm`, {
+      method: 'POST',
+      headers: authHeaders,
+      json: { version: 1 },
+    });
+    assert.equal(confirmRes.status, 200);
+    const confirmed = await confirmRes.json();
+    assert.equal(confirmed.status, 'confirmed');
+    assert.equal(confirmed.version, 2);
+
+    // 4. Stale optimistic lock version -> 409 Conflict
+    const staleRes = await app.fetch(`/api/orders/${created.id}/confirm`, {
+      method: 'POST',
+      headers: authHeaders,
+      json: { version: 1 },
+    });
+    assert.equal(staleRes.status, 409);
+    const staleBody = await staleRes.json();
+    assert.equal(staleBody.status, 409);
+
+    // 5. Soft-delete removes from default queries, keeps in withDeleted=true
+    const delRes = await app.fetch(`/api/orders/${created.id}`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    assert.equal(delRes.status, 200);
+    const delBody = await delRes.json();
+    assert.equal(delBody.deleted, true);
+    assert.equal(delBody.soft, true);
+
+    const missingRes = await app.fetch(`/api/orders/${created.id}`, { headers: authHeaders });
+    assert.equal(missingRes.status, 404);
+
+    const withDeletedRes = await app.fetch('/api/orders?withDeleted=true', { headers: authHeaders });
+    const withDeletedBody = await withDeletedRes.json();
+    const trashed = withDeletedBody.items.find((o) => o.id === created.id);
+    assert.ok(trashed, 'Soft-deleted order must appear when withDeleted=true');
+    assert.ok(trashed.deletedAt, 'Soft-deleted order must have deletedAt timestamp');
+
+    // 6. Restore brings order back to active listings
+    const restoreRes = await app.fetch(`/api/orders/${created.id}/restore`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    assert.equal(restoreRes.status, 200);
+    const restored = await restoreRes.json();
+    assert.equal(restored.id, created.id);
+    assert.equal(restored.deletedAt, null);
+
+    const restoredGet = await app.fetch(`/api/orders/${created.id}`, { headers: authHeaders });
+    assert.equal(restoredGet.status, 200);
+  } finally {
+    await app.close();
+  }
+});
+
+test('demo-fullstack: live WebSocket (/ws/orders) & SSE (/api/orders/stream) broadcasts on order changes', async () => {
+  const { app, dataSource } = await createFullstackApp({
+    database: ':memory:',
+    logger: { level: 'silent' },
+  });
+
+  const info = await app.listen({ port: 0, host: '127.0.0.1' });
+  const baseUrl = `http://127.0.0.1:${info.port}`;
+  let wsClient = null;
+  const sseAbort = new AbortController();
+
+  try {
+    const admin = await loginToken(app, DEMO_CREDENTIALS.admin.email, DEMO_CREDENTIALS.admin.password);
+    const authHeaders = { Authorization: `Bearer ${admin.accessToken}` };
+
+    // Unauthenticated WS upgrade is rejected with 401
+    const unauthWs = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: '/ws/orders',
+    });
+    assert.equal(unauthWs.upgraded, false);
+    assert.equal(unauthWs.statusCode, 401);
+
+    // Raw ?token=<jwt> in URLs MUST be rejected with 401 on BOTH SSE and WebSocket
+    const rawTokenSse = await fetch(`${baseUrl}/api/orders/stream?token=${encodeURIComponent(admin.accessToken)}`);
+    assert.equal(rawTokenSse.status, 401);
+    const rawTokenWs = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: `/ws/orders?token=${encodeURIComponent(admin.accessToken)}`,
+    });
+    assert.equal(rawTokenWs.upgraded, false);
+    assert.equal(rawTokenWs.statusCode, 401);
+
+    // Untrusted Origin header on WS upgrade MUST be rejected with 403 Forbidden (CSWSH protection)
+    const ticketForOriginRes = await fetch(`${baseUrl}/api/orders/realtime-ticket`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    assert.equal(ticketForOriginRes.status, 200);
+    const { ticket: originTicket } = await ticketForOriginRes.json();
+
+    const evilOriginWs = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: `/ws/orders?ticket=${encodeURIComponent(originTicket)}`,
+      headers: { Origin: 'https://evil.example' },
+    });
+    assert.equal(evilOriginWs.upgraded, false);
+    assert.equal(evilOriginWs.statusCode, 403);
+
+    const nullOriginWs = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: `/ws/orders?ticket=${encodeURIComponent(originTicket)}`,
+      headers: { Origin: 'null' },
+    });
+    assert.equal(nullOriginWs.upgraded, false);
+    assert.equal(nullOriginWs.statusCode, 403);
+
+    // Active DB user without `orders.read` permission must get 403 on BOTH SSE and WebSocket (and ticket endpoint)
+    const passwordService = app.get(PasswordService);
+    const guestUser = await dataSource.getRepository(UserEntity).insert({
+      email: 'guest@nulweld.dev',
+      fullName: 'Guest User',
+      role: 'VIEWER',
+      permissions: [],
+      passwordHash: await passwordService.hash('GuestPass123!'),
+      active: true,
+    });
+    const jwtService = app.get(JwtService);
+    const noPermToken = jwtService.sign({
+      sub: guestUser.id,
+      email: guestUser.email,
+      fullName: guestUser.fullName,
+      role: guestUser.role,
+      permissions: [],
+    });
+
+    const noPermTicketRes = await fetch(`${baseUrl}/api/orders/realtime-ticket`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${noPermToken}` },
+    });
+    assert.equal(noPermTicketRes.status, 403);
+
+    const noPermSseHeader = await fetch(`${baseUrl}/api/orders/stream`, {
+      headers: { Authorization: `Bearer ${noPermToken}` },
+    });
+    assert.equal(noPermSseHeader.status, 403);
+
+    const noPermWs = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: '/ws/orders',
+      headers: { Authorization: `Bearer ${noPermToken}` },
+    });
+    assert.equal(noPermWs.upgraded, false);
+    assert.equal(noPermWs.statusCode, 403);
+
+    // 1. Issue a single-use realtime ticket and connect authenticated WebSocket client to /ws/orders
+    const wsTicketRes = await fetch(`${baseUrl}/api/orders/realtime-ticket`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    assert.equal(wsTicketRes.status, 200);
+    const { ticket: wsTicket } = await wsTicketRes.json();
+    assert.ok(wsTicket && wsTicket.length >= 20);
+
+    wsClient = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: `/ws/orders?ticket=${encodeURIComponent(wsTicket)}`,
+      headers: { Origin: baseUrl },
+    });
+    assert.equal(wsClient.upgraded, true);
+    const welcome = await wsClient.nextMessage(3000);
+    assert.equal(welcome.type, 'connected');
+    assert.equal(welcome.room, 'orders');
+    assert.equal(welcome.user, undefined, 'Welcome frame must not broadcast user email PII');
+
+    // Replaying the same single-use ticket MUST fail with 401
+    const replayWs = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: `/ws/orders?ticket=${encodeURIComponent(wsTicket)}`,
+    });
+    assert.equal(replayWs.upgraded, false);
+    assert.equal(replayWs.statusCode, 401);
+
+    // Disallowed WS room subscription is rejected; allowlisted 'orders' room succeeds
+    wsClient.sendJson({ type: 'subscribe', room: 'unlisted-secret-room' });
+    const badRoomMsg = await wsClient.nextMessage(3000);
+    assert.equal(badRoomMsg.type, 'error');
+    assert.equal(badRoomMsg.code, 'INVALID_ROOM');
+
+    wsClient.sendJson({ type: 'subscribe', room: 'orders' });
+    const okRoomMsg = await wsClient.nextMessage(3000);
+    assert.equal(okRoomMsg.type, 'subscribed');
+    assert.equal(okRoomMsg.room, 'orders');
+
+    // 2. Connect authenticated SSE client to /api/orders/stream (via single-use ticket)
+    const sseTicketRes = await fetch(`${baseUrl}/api/orders/realtime-ticket`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    assert.equal(sseTicketRes.status, 200);
+    const { ticket: sseTicket } = await sseTicketRes.json();
+
+    const sseRes = await fetch(`${baseUrl}/api/orders/stream?ticket=${encodeURIComponent(sseTicket)}`, {
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    assert.match(sseRes.headers.get('content-type') || '', /text\/event-stream/i);
+    assert.ok(sseRes.body);
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+
+    const readSseUntil = async (needle, timeoutMs = 3000) => {
+      let buffer = '';
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const chunkPromise = reader.read();
+        const timeoutPromise = new Promise((_, rej) =>
+          setTimeout(() => rej(new Error(`Timed out waiting for SSE "${needle}"`)), Math.max(50, deadline - Date.now()))
+        );
+        const { done, value } = await Promise.race([chunkPromise, timeoutPromise]);
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        if (buffer.includes(needle)) return buffer;
+      }
+      throw new Error(`SSE stream did not emit "${needle}". Received:\n${buffer}`);
+    };
+
+    const initialSse = await readSseUntil('event: connected');
+    assert.match(initialSse, /event: connected/);
+
+    // 3. Pick a draft order and confirm it over HTTP -> verify BOTH WS and SSE receive minimized (PII-free) live broadcast
+    const ordersListRes = await fetch(`${baseUrl}/api/orders`, { headers: authHeaders });
+    const ordersList = await ordersListRes.json();
+    const draftOrder = ordersList.items.find((o) => o.status === 'draft');
+    assert.ok(draftOrder, 'Seeded database must contain a draft order');
+
+    const confirmRes = await fetch(`${baseUrl}/api/orders/${draftOrder.id}/confirm`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version: draftOrder.version }),
+    });
+    assert.equal(confirmRes.status, 200);
+
+    const wsEvent = await wsClient.nextMessage(3000);
+    assert.equal(wsEvent.type, 'order.confirmed');
+    assert.equal(wsEvent.orderId, draftOrder.id);
+    assert.equal(wsEvent.status, 'confirmed');
+    assert.equal(wsEvent.version, draftOrder.version + 1);
+    assert.equal(wsEvent.actor, undefined, 'Broadcast must not leak actor email PII');
+    assert.equal(wsEvent.order, undefined, 'Broadcast must not embed full customer/order PII');
+
+    const ssePayload = await readSseUntil('event: order.confirmed');
+    assert.match(ssePayload, /event: order\.confirmed/);
+    assert.ok(ssePayload.includes(draftOrder.id));
+    assert.equal(ssePayload.includes(DEMO_CREDENTIALS.admin.email), false, 'SSE broadcast must not leak actor email');
+
+    await reader.cancel().catch(() => {});
+  } finally {
+    sseAbort.abort();
+    if (wsClient) wsClient.close();
+    await app.close();
+  }
+});
+
+test('demo-fullstack: DevTools portal & manifest, Admin Panel RBAC/no passwordHash leak/custom action/audit, Health & web compilation', async () => {
+  const capturedAudit = [];
+  const { app, auditLog } = await createFullstackApp({
+    database: ':memory:',
+    devToolsEnabled: true,
+    logger: { level: 'silent' },
+    onAudit: (entry) => capturedAudit.push(entry),
+  });
+
+  try {
+    const admin = await loginToken(app, DEMO_CREDENTIALS.admin.email, DEMO_CREDENTIALS.admin.password);
+    const viewer = await loginToken(app, DEMO_CREDENTIALS.viewer.email, DEMO_CREDENTIALS.viewer.password);
+    const adminHeaders = { Authorization: `Bearer ${admin.accessToken}` };
+    const viewerHeaders = { Authorization: `Bearer ${viewer.accessToken}` };
+
+    // 1. DevTools HTML & Introspection Manifest
+    const devHtmlRes = await app.fetch('/__devtools');
+    assert.equal(devHtmlRes.status, 200);
+    assert.match(devHtmlRes.headers.get('content-type') || '', /text\/html/i);
+    const devHtml = await devHtmlRes.text();
+    assert.ok(devHtml.includes('Nulweld Full-Stack API Explorer'));
+
+    const manifestRes = await app.fetch('/__devtools/api/manifest.json');
+    assert.equal(manifestRes.status, 200);
+    const manifest = await manifestRes.json();
+
+    assert.ok(Array.isArray(manifest.routes) && manifest.routes.length >= 10);
+    assert.ok(manifest.routes.some((r) => r.fullPath === '/api/auth/login' && r.method === 'POST'));
+    assert.ok(manifest.routes.some((r) => r.fullPath === '/api/orders/:id/confirm' && r.method === 'POST'));
+    assert.ok(manifest.routes.some((r) => r.fullPath === '/health/ready' && r.method === 'GET'));
+
+    assert.equal(manifest.orm.connected, true);
+    const entityNames = manifest.orm.entities.map((e) => e.name).sort();
+    assert.deepEqual(entityNames, ['Customer', 'Order', 'OrderItem', 'User']);
+    assert.ok(manifest.orm.relations.length >= 2);
+
+    const moduleNames = manifest.di.modules.map((m) => m.name);
+    for (const expectedMod of ['AppModule', 'OrdersModule', 'CustomersModule', 'DemoAuthModule', 'AdminModule', 'DevToolsModule']) {
+      assert.ok(moduleNames.includes(expectedMod), `DI graph must include ${expectedMod}`);
+    }
+
+    // 2. Admin Panel HTML + /admin/api/meta
+    const adminHtmlRes = await app.fetch('/admin');
+    assert.equal(adminHtmlRes.status, 200);
+    assert.match(adminHtmlRes.headers.get('content-type') || '', /text\/html/i);
+
+    const adminMetaRes = await app.fetch('/admin/api/meta', { headers: adminHeaders });
+    assert.equal(adminMetaRes.status, 200);
+    const adminMeta = await adminMetaRes.json();
+    const slugs = adminMeta.resources.map((r) => r.slug);
+    assert.deepEqual(slugs, ['orders', 'customers', 'users']);
+
+    const usersMeta = adminMeta.resources.find((r) => r.slug === 'users');
+    assert.ok(usersMeta);
+    assert.equal(
+      usersMeta.columns.some((c) => c.propertyName === 'passwordHash' || c.name === 'passwordHash'),
+      false,
+      'passwordHash MUST NOT appear in /admin/api/meta columns',
+    );
+
+    const ordersMeta = adminMeta.resources.find((r) => r.slug === 'orders');
+    assert.ok(ordersMeta.actions.some((a) => a.id === 'confirm-order'));
+    assert.equal(ordersMeta.permissions.canCreate, true);
+
+    const viewerMetaRes = await app.fetch('/admin/api/meta', { headers: viewerHeaders });
+    assert.equal(viewerMetaRes.status, 200);
+    const viewerMeta = await viewerMetaRes.json();
+    const viewerOrdersMeta = viewerMeta.resources.find((r) => r.slug === 'orders');
+    assert.equal(viewerOrdersMeta.permissions.canView, true);
+    assert.equal(viewerOrdersMeta.permissions.canCreate, false);
+    assert.equal(viewerOrdersMeta.permissions.canDelete, false);
+    assert.equal(viewerOrdersMeta.actions.length, 0);
+
+    // 3. /admin/api/resources/users MUST NEVER leak passwordHash
+    const usersListRes = await app.fetch('/admin/api/resources/users', { headers: adminHeaders });
+    assert.equal(usersListRes.status, 200);
+    const usersRawText = await usersListRes.text();
+    assert.equal(usersRawText.includes('passwordHash'), false, 'Response text must not contain passwordHash');
+    assert.equal(usersRawText.includes('scrypt$'), false, 'Response text must not contain scrypt hashes');
+    const usersBody = JSON.parse(usersRawText);
+    assert.equal(usersBody.items.length, 2);
+    for (const u of usersBody.items) {
+      assert.equal('passwordHash' in u, false);
+    }
+
+    // Sorting/filtering by hidden field must be rejected with 400
+    const probeSort = await app.fetch('/admin/api/resources/users?sortBy=passwordHash', { headers: adminHeaders });
+    assert.equal(probeSort.status, 400);
+
+    // 4. Execute custom row action `confirm-order` & verify onAudit fires
+    const adminOrdersRes = await app.fetch('/admin/api/resources/orders', { headers: adminHeaders });
+    const adminOrders = await adminOrdersRes.json();
+    const draftOrder = adminOrders.items.find((o) => o.status === 'draft');
+    assert.ok(draftOrder, 'Need a draft order for confirm-order custom action');
+
+    const actionRes = await app.fetch('/admin/api/resources/orders/actions/confirm-order', {
+      method: 'POST',
+      headers: adminHeaders,
+      json: { id: draftOrder.id },
+    });
+    assert.equal(actionRes.status, 200);
+    const actionBody = await actionRes.json();
+    assert.equal(actionBody.ok, true);
+    assert.equal(actionBody.actionId, 'confirm-order');
+    assert.equal(actionBody.scope, 'row');
+    assert.equal(actionBody.result.status, 'confirmed');
+    assert.equal(actionBody.result.version, draftOrder.version + 1);
+
+    assert.equal(capturedAudit.length, 1);
+    assert.equal(auditLog.length, 1);
+    assert.equal(capturedAudit[0].action, 'action:confirm-order');
+    assert.equal(capturedAudit[0].resource, 'orders');
+    assert.equal(capturedAudit[0].recordId, draftOrder.id);
+    assert.equal(capturedAudit[0].actor?.email, DEMO_CREDENTIALS.admin.email);
+    assert.equal(capturedAudit[0].before?.status, 'draft');
+    assert.equal(capturedAudit[0].after?.status, 'confirmed');
+
+    // 4b. Admin `confirm-order` row action MUST reject cancelled orders with 400
+    const anotherOrder = adminOrders.items.find((o) => o.id !== draftOrder.id);
+    assert.ok(anotherOrder, 'Need a second order to test cancelled guard');
+    const cancelPatchRes = await app.fetch(`/admin/api/resources/orders/${anotherOrder.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      json: { status: 'cancelled' },
+    });
+    assert.equal(cancelPatchRes.status, 200);
+
+    const confirmCancelledRes = await app.fetch('/admin/api/resources/orders/actions/confirm-order', {
+      method: 'POST',
+      headers: adminHeaders,
+      json: { id: anotherOrder.id },
+    });
+    assert.equal(confirmCancelledRes.status, 400);
+    const stillCancelledRes = await app.fetch(`/admin/api/resources/orders/${anotherOrder.id}`, {
+      headers: adminHeaders,
+    });
+    assert.equal((await stillCancelledRes.json()).data.status, 'cancelled');
+
+    // 4c. Admin `POST /admin/api/resources/users` hashes password via beforeCreate & never leaks passwordHash
+    const createUserRes = await app.fetch('/admin/api/resources/users', {
+      method: 'POST',
+      headers: adminHeaders,
+      json: {
+        email: 'operator@nulweld.dev',
+        fullName: 'Sven Operator',
+        role: 'VIEWER',
+        active: true,
+      },
+    });
+    assert.equal(createUserRes.status, 201);
+    const createdUserRaw = await createUserRes.text();
+    assert.equal(createdUserRaw.includes('passwordHash'), false);
+    assert.equal(createdUserRaw.includes('scrypt$'), false);
+    const createdUserBody = JSON.parse(createdUserRaw);
+    assert.equal(createdUserBody.data.email, 'operator@nulweld.dev');
+    assert.equal(createdUserBody.data.role, 'VIEWER');
+    const createUserAudit = capturedAudit.find((e) => e.resource === 'users' && e.action === 'create');
+    assert.ok(createUserAudit);
+    assert.equal('passwordHash' in (createUserAudit.after || {}), false);
+
+    // 4d. CORS hardening: untrusted origins are NOT reflected and credentials are disabled
+    const evilCorsRes = await app.fetch('/api/auth/personas', {
+      headers: { Origin: 'https://evil.example' },
+    });
+    assert.equal(evilCorsRes.status, 200);
+    assert.equal(evilCorsRes.headers.get('access-control-allow-origin'), null);
+    assert.equal(evilCorsRes.headers.get('access-control-allow-credentials'), null);
+
+    const devCorsRes = await app.fetch('/api/auth/personas', {
+      headers: { Origin: 'http://127.0.0.1:3000' },
+    });
+    assert.equal(devCorsRes.status, 200);
+    assert.equal(devCorsRes.headers.get('access-control-allow-origin'), 'http://127.0.0.1:3000');
+    assert.equal(devCorsRes.headers.get('access-control-allow-credentials'), null);
+
+    // 4e. Memory-mode imports & tests MUST NOT create stray demo-fullstack/data directory on disk
+    assert.equal(fs.existsSync(path.join(REPO_ROOT, 'demo-fullstack', 'data')), false);
+
+    // 5. Health endpoints (/health/live and /health/ready)
+    const liveRes = await app.fetch('/health/live');
+    assert.equal(liveRes.status, 200);
+    const liveBody = await liveRes.json();
+    assert.equal(liveBody.status, 'ok');
+
+    const readyRes = await app.fetch('/health/ready');
+    assert.equal(readyRes.status, 200);
+    const readyBody = await readyRes.json();
+    assert.equal(readyBody.status, 'ok');
+    assert.equal(readyBody.checks.database.status, 'up');
+
+    // 6. Verify demo-fullstack/web/app.tsx, api.ts, and styles.scss compile cleanly
+    const webDir = path.join(REPO_ROOT, 'demo-fullstack', 'web');
+    const appTsxSource = fs.readFileSync(path.join(webDir, 'app.tsx'), 'utf8');
+    const apiTsSource = fs.readFileSync(path.join(webDir, 'api.ts'), 'utf8');
+    const stylesScssPath = path.join(webDir, 'styles.scss');
+    const stylesScssSource = fs.readFileSync(stylesScssPath, 'utf8');
+
+    // Security & lifecycle hygiene checks on browser code
+    assert.equal(/\beval\s*\(|new\s+Function\s*\(|\binnerHTML\b/.test(appTsxSource), false);
+    assert.equal(/\beval\s*\(|new\s+Function\s*\(|\binnerHTML\b/.test(apiTsSource), false);
+    assert.equal(appTsxSource.includes('Admin123!'), false, 'app.tsx must NOT embed hardcoded demo passwords');
+    assert.equal(appTsxSource.includes('Viewer123!'), false, 'app.tsx must NOT embed hardcoded demo passwords');
+    assert.equal(apiTsSource.includes('?token='), false, 'api.ts must NOT pass JWTs via ?token= query strings');
+    assert.ok(appTsxSource.includes('useRef<RealtimeConnectionHandle | null>(null)'), 'app.tsx must store realtime handle in useRef');
+
+    const compiledAppJs = compileTsx(appTsxSource, 'demo-fullstack/web/app.tsx');
+    assert.ok(compiledAppJs.includes('import { h, Fragment } from "@nulweld/web"') || compiledAppJs.includes('h('));
+    assert.ok(compiledAppJs.includes('Nulweld Full-Stack'));
+
+    const compiledApiJs = compileTsx(apiTsSource, 'demo-fullstack/web/api.ts');
+    assert.ok(compiledApiJs.includes('createTypedClient'));
+    assert.ok(compiledApiJs.includes('CreateOrderFormSchema'));
+
+    const compiledScss = compileScss(stylesScssSource, stylesScssPath, {
+      rootDir: webDir,
+    });
+    assert.ok(compiledScss.css.includes('.fs-navbar'));
+    assert.ok(compiledScss.css.includes('.fs-persona-bar'));
+    assert.ok(compiledScss.css.includes('.fs-main-grid'));
+    assert.ok(compiledScss.css.includes('@media (max-width: 900px)'));
+  } finally {
+    await app.close();
+  }
+});
+
+test('demo-fullstack: production startup guards (JWT_SECRET, disabled demo seed/personas/demo-login)', async () => {
+  const prevEnv = process.env.NODE_ENV;
+  const prevSecret = process.env.JWT_SECRET;
+  process.env.NODE_ENV = 'production';
+  delete process.env.JWT_SECRET;
+
+  try {
+    // 1. Missing, short, or default dev JWT_SECRET throws immediately in production
+    assert.throws(() => resolveJwtSecret(), /JWT_SECRET/);
+    assert.throws(() => resolveJwtSecret('too-short'), /JWT_SECRET/);
+    assert.throws(() => resolveJwtSecret('nulweld-fullstack-demo-dev-secret-hs256-32bytes!'), /JWT_SECRET/);
+    assert.throws(() => createAppModule(), /JWT_SECRET/);
+    await assert.rejects(() => createFullstackApp({ database: ':memory:' }), /JWT_SECRET/);
+
+    // 2. Explicit seed: true throws in production
+    const strongSecret = 'prod-super-strong-hs256-secret-key-0123456789abcdef';
+    await assert.rejects(
+      () => createFullstackApp({ database: ':memory:', jwtSecret: strongSecret, seed: true }),
+      /seeding/i,
+    );
+
+    // 3. Valid production startup succeeds with synchronize disabled, zero seeded demo accounts, demoMode: false, and demo-login blocked
+    const { app, dataSource, seedResult } = await createFullstackApp({
+      database: ':memory:',
+      jwtSecret: strongSecret,
+      logger: { level: 'silent' },
+    });
+    try {
+      assert.equal(seedResult, null);
+      assert.equal(dataSource.options.synchronize, false);
+      await assert.rejects(() => seedDemoDatabase(dataSource), /production/i);
+
+      // DevTools disabled by default in production
+      assert.equal((await app.fetch('/__devtools')).status, 404);
+
+      // /api/auth/personas returns demoMode: false and empty list
+      const personasRes = await app.fetch('/api/auth/personas');
+      assert.equal(personasRes.status, 200);
+      const personasBody = await personasRes.json();
+      assert.equal(personasBody.demoMode, false);
+      assert.deepEqual(personasBody.personas, []);
+
+      // /api/auth/demo-login strictly returns 403 in production
+      const demoLoginRes = await app.fetch('/api/auth/demo-login', {
+        method: 'POST',
+        json: { persona: 'admin' },
+      });
+      assert.equal(demoLoginRes.status, 403);
+    } finally {
+      await app.close();
+    }
+  } finally {
+    if (prevEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevEnv;
+    if (prevSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = prevSecret;
+  }
+});
+
+test('demo-fullstack: immediate DB user revocation, login rateLimit, strict order validation/transitions, and multi-currency customer stats', async () => {
+  const { app, dataSource } = await createFullstackApp({
+    database: ':memory:',
+    loginRateLimitMax: 4,
+    logger: { level: 'silent' },
+  });
+
+  try {
+    const admin = await loginToken(app, DEMO_CREDENTIALS.admin.email, DEMO_CREDENTIALS.admin.password);
+    const viewer = await loginToken(app, DEMO_CREDENTIALS.viewer.email, DEMO_CREDENTIALS.viewer.password);
+    const adminHeaders = { Authorization: `Bearer ${admin.accessToken}` };
+    const viewerHeaders = { Authorization: `Bearer ${viewer.accessToken}` };
+
+    // 1. Deactivating viewer in DB immediately revokes their already-issued JWT across HTTP, Admin, and SSE
+    assert.equal((await app.fetch('/api/orders', { headers: viewerHeaders })).status, 200);
+    await dataSource.getRepository(UserEntity).update({ id: eq(viewer.user.id) }, { active: false });
+    assert.equal((await app.fetch('/api/orders', { headers: viewerHeaders })).status, 401);
+    assert.equal((await app.fetch('/admin/api/meta', { headers: viewerHeaders })).status, 401);
+    assert.equal((await app.fetch('/api/orders/stream', { headers: viewerHeaders })).status, 401);
+
+    // 2. Login rate limiting returns 429 Too Many Requests with Retry-After after exceeding limit
+    let saw429 = false;
+    for (let i = 0; i < 6; i++) {
+      const r = await app.fetch('/api/auth/login', {
+        method: 'POST',
+        json: { email: DEMO_CREDENTIALS.admin.email, password: 'WrongPassword!' },
+      });
+      if (r.status === 429) {
+        saw429 = true;
+        assert.ok(r.headers.get('retry-after'));
+        break;
+      }
+    }
+    assert.equal(saw429, true, 'POST /api/auth/login must enforce rateLimit() and return 429');
+
+    // 3. CreateOrderDto.totalAmount rejects negative, NaN, Infinity; ListOrdersQueryDto.page rejects overflow
+    const customersBody = await (await app.fetch('/api/customers', { headers: adminHeaders })).json();
+    const customer = customersBody.items[0];
+
+    for (const badTotal of [-50, 'NaN', 'Infinity', '-1']) {
+      const badOrder = await app.fetch('/api/orders', {
+        method: 'POST',
+        headers: adminHeaders,
+        json: {
+          orderNumber: `ORD-BAD-${String(badTotal)}`,
+          customerId: customer.id,
+          currency: 'EUR',
+          totalAmount: badTotal,
+        },
+      });
+      assert.equal(badOrder.status, 400, `Expected 400 for totalAmount=${String(badTotal)}`);
+    }
+
+    assert.equal((await app.fetch('/api/orders?page=1e21', { headers: adminHeaders })).status, 400);
+    assert.equal((await app.fetch('/api/orders?page=100001', { headers: adminHeaders })).status, 400);
+
+    // 4. Strict draft -> confirmed transition (cannot downgrade shipped -> confirmed or re-confirm confirmed) + block currency changes on non-draft orders
+    const shippedOrder = await dataSource.getRepository(OrderEntity).insert({
+      orderNumber: 'ORD-SHIPPED-1',
+      customerId: customer.id,
+      status: 'shipped',
+      totalAmount: '500.00',
+      currency: 'EUR',
+    });
+
+    const downgradeApi = await app.fetch(`/api/orders/${shippedOrder.id}/confirm`, {
+      method: 'POST',
+      headers: adminHeaders,
+      json: { version: shippedOrder.version },
+    });
+    assert.equal(downgradeApi.status, 400);
+
+    const downgradeAdmin = await app.fetch('/admin/api/resources/orders/actions/confirm-order', {
+      method: 'POST',
+      headers: adminHeaders,
+      json: { id: shippedOrder.id },
+    });
+    assert.equal(downgradeAdmin.status, 400);
+
+    // Block currency change on non-draft order (while allowing notes update)
+    const currencyChangeDenied = await app.fetch(`/api/orders/${shippedOrder.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      json: { currency: 'USD' },
+    });
+    assert.equal(currencyChangeDenied.status, 400);
+
+    const notesUpdateOk = await app.fetch(`/api/orders/${shippedOrder.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      json: { notes: 'Delivered to dock 4' },
+    });
+    assert.equal(notesUpdateOk.status, 200);
+
+    // 5. CustomersService.list() preserves separate per-currency totals (never sums EUR + USD into one € total)
+    await dataSource.getRepository(OrderEntity).insert({
+      orderNumber: 'ORD-MIXED-USD-1',
+      customerId: customer.id,
+      status: 'draft',
+      totalAmount: '250.00',
+      currency: 'USD',
+    });
+    const refreshedCustomers = await (await app.fetch('/api/customers', { headers: adminHeaders })).json();
+    const mixedCust = refreshedCustomers.items.find((c) => c.id === customer.id);
+    assert.ok(mixedCust.orderTotalsByCurrency);
+    assert.ok(Number(mixedCust.orderTotalsByCurrency.EUR) > 0);
+    assert.equal(mixedCust.orderTotalsByCurrency.USD, '250.00');
+    assert.equal(mixedCust.orderVolume, null, 'Mixed-currency customer must not sum EUR + USD into a single orderVolume');
+
+    // Duplicate customer email returns 409 Conflict
+    const dupCust = await app.fetch('/api/customers', {
+      method: 'POST',
+      headers: adminHeaders,
+      json: {
+        name: 'Dup User',
+        email: customer.email,
+        company: 'Dup Co',
+        tier: 'standard',
+      },
+    });
+    assert.equal(dupCust.status, 409);
+  } finally {
+    await app.close();
+  }
+});
+
+test('demo-fullstack: WS proxied Origin handling (dev loopback 101, prod cross-port 403, untrusted/null 403)', async () => {
+  const prevEnv = process.env.NODE_ENV;
+  const { app } = await createFullstackApp({
+    database: ':memory:',
+    logger: { level: 'silent' },
+  });
+  const info = await app.listen({ port: 0, host: '127.0.0.1' });
+  const baseUrl = `http://127.0.0.1:${info.port}`;
+  const proxiedDevOrigin = info.port === 3000 ? 'http://127.0.0.1:3001' : 'http://127.0.0.1:3000';
+  const openSockets = [];
+
+  try {
+    const admin = await loginToken(app, DEMO_CREDENTIALS.admin.email, DEMO_CREDENTIALS.admin.password);
+    const authHeaders = { Authorization: `Bearer ${admin.accessToken}` };
+
+    const issueTicket = async () => {
+      const res = await fetch(`${baseUrl}/api/orders/realtime-ticket`, {
+        method: 'POST',
+        headers: authHeaders,
+      });
+      assert.equal(res.status, 200);
+      return (await res.json()).ticket;
+    };
+
+    // 1. Dev mode: proxied loopback Origin (e.g. CLI dev proxy http://127.0.0.1:3000 -> Host 127.0.0.1:<port>) upgrades (101)
+    process.env.NODE_ENV = 'development';
+    const devProxiedTicket = await issueTicket();
+    const devProxiedWs = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: `/ws/orders?ticket=${encodeURIComponent(devProxiedTicket)}`,
+      headers: { Origin: proxiedDevOrigin },
+    });
+    openSockets.push(devProxiedWs);
+    assert.equal(devProxiedWs.upgraded, true, 'Proxied dev loopback Origin must upgrade in non-production');
+    const devWelcome = await devProxiedWs.nextMessage(3000);
+    assert.equal(devWelcome.type, 'connected');
+
+    // Non-browser client without Origin (using Authorization: Bearer) upgrades (101)
+    const noOriginWs = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: '/ws/orders',
+      headers: authHeaders,
+    });
+    openSockets.push(noOriginWs);
+    assert.equal(noOriginWs.upgraded, true, 'Non-browser Bearer WS client without Origin must upgrade');
+
+    // Untrusted and null Origins are always rejected with 403 in dev
+    const devEvilWs = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: '/ws/orders',
+      headers: { ...authHeaders, Origin: 'https://evil.example' },
+    });
+    assert.equal(devEvilWs.upgraded, false);
+    assert.equal(devEvilWs.statusCode, 403);
+
+    const devNullWs = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: '/ws/orders',
+      headers: { ...authHeaders, Origin: 'null' },
+    });
+    assert.equal(devNullWs.upgraded, false);
+    assert.equal(devNullWs.statusCode, 403);
+
+    // 2. Production mode: cross-port loopback Origin MUST be rejected with 403, while exact same-origin upgrades (101)
+    process.env.NODE_ENV = 'production';
+    const prodProxiedWs = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: '/ws/orders',
+      headers: { ...authHeaders, Origin: proxiedDevOrigin },
+    });
+    assert.equal(prodProxiedWs.upgraded, false, 'Cross-port loopback Origin must be rejected in production');
+    assert.equal(prodProxiedWs.statusCode, 403);
+
+    const prodEvilWs = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: '/ws/orders',
+      headers: { ...authHeaders, Origin: 'https://evil.example' },
+    });
+    assert.equal(prodEvilWs.upgraded, false);
+    assert.equal(prodEvilWs.statusCode, 403);
+
+    const prodNullWs = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: '/ws/orders',
+      headers: { ...authHeaders, Origin: 'null' },
+    });
+    assert.equal(prodNullWs.upgraded, false);
+    assert.equal(prodNullWs.statusCode, 403);
+
+    const prodSameOriginWs = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: '/ws/orders',
+      headers: { ...authHeaders, Origin: baseUrl },
+    });
+    openSockets.push(prodSameOriginWs);
+    assert.equal(prodSameOriginWs.upgraded, true, 'Exact same-origin WS upgrade must succeed in production');
+    const prodWelcome = await prodSameOriginWs.nextMessage(3000);
+    assert.equal(prodWelcome.type, 'connected');
+  } finally {
+    if (prevEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevEnv;
+    for (const ws of openSockets) {
+      try {
+        ws.close();
+      } catch {}
+    }
+    await app.close();
+  }
+});

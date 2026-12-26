@@ -1,0 +1,1184 @@
+// @ts-check
+/**
+ * Request Execution Pipeline:
+ * AsyncLocalStorage RequestContext -> Middleware -> Route Match (404/405) ->
+ * Guards -> Async Onion Interceptors -> Pipes & Schema Validation ->
+ * Controller Handler -> Exception Filters (RFC 9457) -> diagnostics_channel & Logger.
+ * Zero external dependencies.
+ */
+
+import crypto from 'node:crypto';
+import diagnostics_channel from 'node:diagnostics_channel';
+import {
+  BadRequestException,
+  DefaultExceptionFilter,
+  ForbiddenException,
+  MethodNotAllowedException,
+  NotFoundException,
+  UnauthorizedException,
+  exceptionToResponse,
+} from './exceptions.js';
+import { ROUTE_META_KEYS } from './metadata.js';
+import { matchPathPattern } from './router.js';
+import { parseRequestBody, safeParseSearchParams } from './security.js';
+import { requestContextStorage } from './di.js';
+
+export const httpRequestChannel = diagnostics_channel.channel('nulweld:http:request');
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const CLASS_SCHEMA_SYMBOL = Symbol.for('nulweld.schema.class');
+const COOKIE_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const COOKIE_ATTR_UNSAFE_RE = /[\r\n;\x00-\x1f\x7f]/;
+const COOKIE_DOMAIN_UNSAFE_RE = /[\r\n;\s\x00-\x1f\x7f]/;
+const SAFE_REQUEST_ID_RE = /^[A-Za-z0-9._:@/-]{1,128}$/;
+const SAFE_TRACE_ID_RE = /^[A-Za-z0-9._:@/-]{1,256}$/;
+
+/**
+ * Validate/sanitize an incoming `x-request-id` header value against CRLF/ANSI injection.
+ * @param {string | null | undefined} raw
+ * @returns {string}
+ */
+export function sanitizeRequestId(raw) {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (SAFE_REQUEST_ID_RE.test(trimmed)) return trimmed;
+  }
+  return crypto.randomUUID();
+}
+
+/**
+ * Validate/sanitize an incoming `x-trace-id` / `traceparent` header value.
+ * @param {string | null | undefined} raw
+ * @returns {string | undefined}
+ */
+function sanitizeTraceId(raw) {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return SAFE_TRACE_ID_RE.test(trimmed) ? trimmed : undefined;
+}
+
+/**
+ * Optional peer reference to `@nulweld/schema` for decorated DTO class validation
+ * (`classToSchema`, `isDtoClass`). Falls back gracefully if `@nulweld/schema` is absent.
+ * @type {any}
+ */
+let cachedSchemaPeer = null;
+try {
+  cachedSchemaPeer = await import('../schema/index.js');
+} catch {
+  cachedSchemaPeer = null;
+}
+
+/** @type {WeakMap<Function, any>} */
+const dtoSchemaCache = new WeakMap();
+
+/**
+ * Detect whether `candidate` is a decorated `@nulweld/schema` DTO class constructor.
+ * @param {any} candidate
+ * @returns {boolean}
+ */
+export function isDtoClass(candidate) {
+  if (typeof candidate !== 'function') return false;
+  if (cachedSchemaPeer && typeof cachedSchemaPeer.isDtoClass === 'function') {
+    return cachedSchemaPeer.isDtoClass(candidate);
+  }
+  let cur = candidate;
+  while (cur && cur !== Function.prototype && cur !== Object.prototype) {
+    if (Object.prototype.hasOwnProperty.call(cur, CLASS_SCHEMA_SYMBOL)) {
+      return true;
+    }
+    cur = Object.getPrototypeOf(cur);
+  }
+  return false;
+}
+
+/**
+ * Compile (and cache) a decorated DTO class into a `@nulweld/schema` `ClassObjectSchema`
+ * that transforms plain input via `plainToInstance` (whitelist-safe by default),
+ * validates all class-validator rules, and returns a genuine `instanceof DtoClass`.
+ * @param {any} DtoClass
+ * @param {{ whitelist?: boolean, forbidNonWhitelisted?: boolean, groups?: readonly string[] }} [options]
+ * @returns {any | null}
+ */
+export function resolveDtoSchema(DtoClass, options) {
+  if (!isDtoClass(DtoClass)) return null;
+  if (!cachedSchemaPeer || typeof cachedSchemaPeer.classToSchema !== 'function') {
+    throw new Error(
+      `DTO class "${DtoClass.name || 'AnonymousDto'}" validation requires @nulweld/schema ("../schema/index.js") to be available.`
+    );
+  }
+  const hasCustomOpts = Boolean(
+    options &&
+    (options.whitelist !== undefined ||
+      options.forbidNonWhitelisted !== undefined ||
+      (Array.isArray(options.groups) && options.groups.length > 0))
+  );
+  if (!hasCustomOpts) {
+    let cached = dtoSchemaCache.get(DtoClass);
+    if (!cached) {
+      cached = cachedSchemaPeer.classToSchema(DtoClass, { unknownKeys: 'strip' });
+      dtoSchemaCache.set(DtoClass, cached);
+    }
+    return cached;
+  }
+  const unknownKeys = options?.forbidNonWhitelisted
+    ? 'strict'
+    : options?.whitelist === false
+      ? 'passthrough'
+      : 'strip';
+  return cachedSchemaPeer.classToSchema(DtoClass, {
+    unknownKeys,
+    groups: options?.groups,
+  });
+}
+
+/**
+ * Parse a `Cookie` header into a plain key-value object safely (ignoring dangerous keys).
+ * @param {string | null} cookieHeader
+ * @returns {Record<string, string>}
+ */
+export function parseCookies(cookieHeader) {
+  /** @type {Record<string, string>} */
+  const out = {};
+  if (!cookieHeader) return out;
+  const pairs = cookieHeader.split(';');
+  for (let i = 0; i < pairs.length; i++) {
+    const part = pairs[i].trim();
+    if (!part) continue;
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const name = part.slice(0, eqIdx).trim();
+    if (name === '__proto__' || name === 'constructor' || name === 'prototype') continue;
+    let val = part.slice(eqIdx + 1).trim();
+    if (val.startsWith('"') && val.endsWith('"')) val = val.slice(1, -1);
+    try {
+      out[name] = decodeURIComponent(val);
+    } catch {
+      out[name] = val;
+    }
+  }
+  return out;
+}
+
+/**
+ * Serialize a `Set-Cookie` header value with secure defaults.
+ * @param {string} name
+ * @param {string} value
+ * @param {{
+ *   httpOnly?: boolean,
+ *   secure?: boolean,
+ *   sameSite?: 'Strict' | 'Lax' | 'None',
+ *   path?: string,
+ *   domain?: string,
+ *   maxAge?: number,
+ *   expires?: Date,
+ * }} [options]
+ * @returns {string}
+ */
+export function serializeCookie(name, value, options = {}) {
+  if (typeof name !== 'string' || !COOKIE_NAME_RE.test(name)) {
+    throw new TypeError(`Invalid cookie name: "${String(name)}"`);
+  }
+  const parts = [`${name}=${encodeURIComponent(String(value))}`];
+  if (options.maxAge !== undefined) {
+    if (typeof options.maxAge !== 'number' || !Number.isFinite(options.maxAge)) {
+      throw new TypeError(`Invalid cookie maxAge: "${String(options.maxAge)}"`);
+    }
+    parts.push(`Max-Age=${Math.floor(options.maxAge)}`);
+  }
+  if (options.expires !== undefined) {
+    if (!(options.expires instanceof Date) || Number.isNaN(options.expires.getTime())) {
+      throw new TypeError('Invalid cookie expires Date.');
+    }
+    parts.push(`Expires=${options.expires.toUTCString()}`);
+  }
+  const cookiePath = options.path === undefined ? '/' : String(options.path);
+  if (COOKIE_ATTR_UNSAFE_RE.test(cookiePath)) {
+    throw new TypeError(`Invalid cookie path: "${cookiePath}"`);
+  }
+  parts.push(`Path=${cookiePath || '/'}`);
+  if (options.domain !== undefined && options.domain !== '') {
+    const domainStr = String(options.domain);
+    if (COOKIE_DOMAIN_UNSAFE_RE.test(domainStr)) {
+      throw new TypeError(`Invalid cookie domain: "${domainStr}"`);
+    }
+    parts.push(`Domain=${domainStr}`);
+  }
+  if (options.httpOnly !== false) parts.push('HttpOnly');
+
+  const rawSameSite = options.sameSite === undefined ? 'Lax' : String(options.sameSite);
+  const lowerSameSite = rawSameSite.toLowerCase();
+  let sameSite;
+  if (lowerSameSite === 'strict') sameSite = 'Strict';
+  else if (lowerSameSite === 'lax') sameSite = 'Lax';
+  else if (lowerSameSite === 'none') sameSite = 'None';
+  else throw new TypeError(`Invalid cookie sameSite value: "${rawSameSite}". Expected 'Strict', 'Lax', or 'None'.`);
+
+  if (sameSite === 'None' && options.secure === false) {
+    throw new TypeError('Cookie security violation: SameSite=None requires `secure: true`.');
+  }
+  if (options.secure || sameSite === 'None') parts.push('Secure');
+  parts.push(`SameSite=${sameSite}`);
+  return parts.join('; ');
+}
+
+/**
+ * Validate/transform a value using `@nulweld/schema`, a decorated `class-validator` DTO class,
+ * OR Standard Schema v1 (`~standard`).
+ * Throws `BadRequestException` with structured RFC 9457 `issues` on failure.
+ * For DTO classes, returns a genuine `instanceof DtoClass`.
+ * @param {any} schema
+ * @param {any} value
+ * @param {string} [targetLabel]
+ * @param {{ whitelist?: boolean, forbidNonWhitelisted?: boolean, groups?: readonly string[] }} [options]
+ * @returns {Promise<any>}
+ */
+export async function validateWithSchema(schema, value, targetLabel = 'input', options = undefined) {
+  if (!schema) return value;
+
+  // 0. Decorated DTO class (`@IsString()`, `@Min()`, etc. from `@nulweld/schema`)
+  if (isDtoClass(schema)) {
+    const compiled = resolveDtoSchema(schema, options);
+    if (compiled) {
+      schema = compiled;
+    }
+  }
+
+  // 1. `@nulweld/schema` native `safeParse` (includes `ClassObjectSchema` returning `instanceof DtoClass`)
+  if (typeof schema.safeParse === 'function') {
+    const res = await schema.safeParse(value);
+    if (res && res.ok) return res.data;
+    if (res && res.success) return res.data;
+    const rawIssues = res?.issues || res?.error?.issues || [];
+    throw new BadRequestException(`Request ${targetLabel} validation failed`, {
+      title: 'Validation Failed',
+      type: 'https://nulweld.dev/errors/validation',
+      issues: rawIssues.map((iss) => ({
+        path: Array.isArray(iss.path) ? iss.path : [],
+        code: iss.code || 'invalid',
+        message: iss.message || 'Invalid value',
+      })),
+    });
+  }
+
+  // 2. Standard Schema v1 (`~standard`) — works with @nulweld/schema, Zod, Valibot, ArkType
+  const std = schema['~standard'];
+  if (std && std.version === 1 && typeof std.validate === 'function') {
+    const result = await std.validate(value);
+    if (result && Array.isArray(result.issues) && result.issues.length > 0) {
+      throw new BadRequestException(`Request ${targetLabel} validation failed`, {
+        title: 'Validation Failed',
+        type: 'https://nulweld.dev/errors/validation',
+        issues: result.issues.map((iss) => ({
+          path: Array.isArray(iss.path)
+            ? iss.path.map((seg) => (seg && typeof seg === 'object' && 'key' in seg ? seg.key : seg))
+            : [],
+          code: iss.code || 'invalid',
+          message: iss.message || 'Invalid value',
+        })),
+      });
+    }
+    return result?.value;
+  }
+
+  // 3. Fallback `.parse()`
+  if (typeof schema.parse === 'function') {
+    return schema.parse(value);
+  }
+
+  return value;
+}
+
+/**
+ * Reusable ValidationPipe supporting `@nulweld/schema`, decorated DTO classes
+ * (`new ValidationPipe(CreateOrderDto)`), and Standard Schema v1 (`~standard`).
+ */
+export class ValidationPipe {
+  /**
+   * @param {any} [schemaOrOptions]
+   * @param {{ whitelist?: boolean, forbidNonWhitelisted?: boolean, groups?: readonly string[] }} [options]
+   */
+  constructor(schemaOrOptions = null, options = undefined) {
+    const isSchemaLike = Boolean(
+      schemaOrOptions &&
+      (typeof schemaOrOptions.safeParse === 'function' ||
+        schemaOrOptions['~standard']?.version === 1 ||
+        typeof schemaOrOptions.parse === 'function' ||
+        isDtoClass(schemaOrOptions))
+    );
+    if (isSchemaLike) {
+      this.schema = schemaOrOptions;
+      this.options = options;
+    } else if (schemaOrOptions && typeof schemaOrOptions === 'object') {
+      this.schema = null;
+      this.options = schemaOrOptions;
+    } else {
+      this.schema = null;
+      this.options = options;
+    }
+  }
+
+  /**
+   * @param {any} value
+   * @param {{ type?: string, data?: string, schema?: any, metatype?: any }} [meta]
+   */
+  async transform(value, meta = {}) {
+    const targetSchema = this.schema || meta?.schema || (isDtoClass(meta?.metatype) ? meta.metatype : null);
+    if (!targetSchema) return value;
+    return validateWithSchema(targetSchema, value, meta?.type || 'input', this.options);
+  }
+}
+
+/** Built-in pipe validating UUID strings (e.g. `@Param('id', UuidPipe)`). */
+export class UuidPipe {
+  /** @param {any} value @param {any} [meta] */
+  transform(value, meta) {
+    if (typeof value !== 'string' || !UUID_RE.test(value)) {
+      throw new BadRequestException(`Validation failed: "${meta?.data || 'value'}" must be a valid UUID`, {
+        title: 'Validation Failed',
+        type: 'https://nulweld.dev/errors/validation',
+        issues: [{ path: meta?.data ? [meta.data] : [], code: 'invalid_uuid', message: 'Expected valid UUID' }],
+      });
+    }
+    return value;
+  }
+}
+
+/** Built-in pipe parsing integer strings (`@Param('id', ParseIntPipe)`). */
+export class ParseIntPipe {
+  /** @param {any} value @param {any} [meta] */
+  transform(value, meta) {
+    if (typeof value === 'number' && Number.isInteger(value)) return value;
+    if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) {
+      const n = Number.parseInt(value.trim(), 10);
+      if (Number.isSafeInteger(n)) return n;
+    }
+    throw new BadRequestException(`Validation failed: "${meta?.data || 'value'}" must be an integer`, {
+      title: 'Validation Failed',
+      type: 'https://nulweld.dev/errors/validation',
+      issues: [{ path: meta?.data ? [meta.data] : [], code: 'invalid_int', message: 'Expected integer' }],
+    });
+  }
+}
+
+/** Built-in pipe parsing float numbers. */
+export class ParseFloatPipe {
+  /** @param {any} value @param {any} [meta] */
+  transform(value, meta) {
+    const n = typeof value === 'number' ? value : Number(value);
+    if (value === '' || value === null || value === undefined || !Number.isFinite(n)) {
+      throw new BadRequestException(`Validation failed: "${meta?.data || 'value'}" must be a number`, {
+        title: 'Validation Failed',
+        type: 'https://nulweld.dev/errors/validation',
+        issues: [{ path: meta?.data ? [meta.data] : [], code: 'invalid_number', message: 'Expected number' }],
+      });
+    }
+    return n;
+  }
+}
+
+/** Built-in pipe parsing booleans (`'true'`, `'1'`, `'false'`, `'0'`). */
+export class ParseBoolPipe {
+  /** @param {any} value @param {any} [meta] */
+  transform(value, meta) {
+    if (typeof value === 'boolean') return value;
+    if (value === 'true' || value === '1') return true;
+    if (value === 'false' || value === '0') return false;
+    throw new BadRequestException(`Validation failed: "${meta?.data || 'value'}" must be a boolean`, {
+      title: 'Validation Failed',
+      type: 'https://nulweld.dev/errors/validation',
+      issues: [{ path: meta?.data ? [meta.data] : [], code: 'invalid_boolean', message: 'Expected boolean' }],
+    });
+  }
+}
+
+/** Built-in pipe providing a default value when input is `undefined` or `null`. */
+export class DefaultValuePipe {
+  /** @param {any} defaultValue */
+  constructor(defaultValue) {
+    this.defaultValue = defaultValue;
+  }
+  /** @param {any} value */
+  transform(value) {
+    return value === undefined || value === null || value === '' ? this.defaultValue : value;
+  }
+}
+
+/**
+ * Rich per-request `ExecutionContext` passed to Middleware, Guards, Interceptors,
+ * Controller handlers, and Exception Filters.
+ */
+export class ExecutionContext {
+  /**
+   * @param {{
+   *   request: Request,
+   *   url: URL,
+   *   rawUrl?: string,
+   *   requestId: string,
+   *   traceId?: string,
+   *   signal: AbortSignal,
+   *   ip?: string,
+   *   query: Record<string, any>,
+   *   cookies: Record<string, string>,
+   * }} init
+   */
+  constructor(init) {
+    this.request = init.request;
+    this.method = (init.request.method || 'GET').toUpperCase();
+    this.url = init.url;
+    this.pathname = init.url.pathname;
+    this.rawUrl = init.rawUrl || init.url.pathname;
+    this.requestId = init.requestId;
+    this.traceId = init.traceId;
+    this.signal = init.signal;
+    this.ip = init.ip || '127.0.0.1';
+    /** @type {Record<string, any>} */
+    this.params = Object.create(null);
+    this.query = init.query;
+    /** @type {any} */
+    this.body = undefined;
+    this._bodyParsed = false;
+    this._headersFinalized = false;
+    this.rawHeaders = init.request.headers;
+    /** @type {Record<string, string>} */
+    this.headers = {};
+    init.request.headers.forEach((v, k) => {
+      const lower = k.toLowerCase();
+      if (lower !== '__proto__' && lower !== 'constructor' && lower !== 'prototype') {
+        this.headers[lower] = v;
+      }
+    });
+    this.cookies = init.cookies;
+    this.responseHeaders = new Headers();
+    /** @type {number | null} */
+    this.status = null;
+    /** @type {any} */
+    this.route = null;
+    /** @type {Record<string, any>} */
+    this.meta = {};
+    this.state = new Map();
+    this._user = undefined;
+    this._tenantId = undefined;
+  }
+
+  get user() {
+    return this._user ?? requestContextStorage.getStore()?.user;
+  }
+
+  set user(val) {
+    this._user = val;
+    const store = requestContextStorage.getStore();
+    if (store) store.user = val;
+  }
+
+  get tenantId() {
+    return this._tenantId ?? requestContextStorage.getStore()?.tenantId;
+  }
+
+  set tenantId(val) {
+    this._tenantId = val;
+    const store = requestContextStorage.getStore();
+    if (store) store.tenantId = val;
+  }
+
+  /** @param {string} name */
+  getHeader(name) {
+    return this.request.headers.get(name);
+  }
+
+  /** @param {string} name @param {string} value */
+  setHeader(name, value) {
+    this.responseHeaders.set(name, value);
+    return this;
+  }
+
+  /** @param {string} name @param {string} value */
+  appendHeader(name, value) {
+    this.responseHeaders.append(name, value);
+    return this;
+  }
+
+  /** @param {number} code */
+  setStatus(code) {
+    this.status = code;
+    return this;
+  }
+
+  /**
+   * Append a `Set-Cookie` header to the outgoing response.
+   * @param {string} name
+   * @param {string} value
+   * @param {Parameters<typeof serializeCookie>[2]} [options]
+   */
+  setCookie(name, value, options) {
+    this.responseHeaders.append('Set-Cookie', serializeCookie(name, value, options));
+    return this;
+  }
+
+  /**
+   * Read route custom metadata (`@SetMetadata`, `@Public`, `@RequireRoles`, `@RequirePermissions`).
+   * @param {string} key
+   */
+  getMetadata(key) {
+    return this.meta?.[key];
+  }
+
+  getHandler() {
+    return this.route?.handler;
+  }
+
+  getRoute() {
+    return this.route;
+  }
+}
+
+/**
+ * Check whether an authenticated principal carries a given role.
+ * @param {any} user
+ * @param {string} role
+ * @returns {boolean}
+ */
+export function userHasRole(user, role) {
+  if (!user) return false;
+  if (typeof user.hasRole === 'function') return Boolean(user.hasRole(role));
+  if (Array.isArray(user.roles) && user.roles.includes(role)) return true;
+  if (user.roles instanceof Set && user.roles.has(role)) return true;
+  if (typeof user.role === 'string' && user.role === role) return true;
+  return false;
+}
+
+/**
+ * Check whether an authenticated principal carries a given permission.
+ * @param {any} user
+ * @param {string} permission
+ * @returns {boolean}
+ */
+export function userHasPermission(user, permission) {
+  if (!user) return false;
+  if (typeof user.hasPermission === 'function') return Boolean(user.hasPermission(permission));
+  if (Array.isArray(user.permissions) && user.permissions.includes(permission)) return true;
+  if (user.permissions instanceof Set && user.permissions.has(permission)) return true;
+  if (Array.isArray(user.scopes) && user.scopes.includes(permission)) return true;
+  if (typeof user.scope === 'string' && user.scope.split(/\s+/).includes(permission)) return true;
+  return false;
+}
+
+/**
+ * Enforce declarative route RBAC metadata (`@RequireRoles`, `@RequirePermissions`,
+ * `@RequireAnyPermission`, or route `roles`/`permissions`/`anyPermissions`) regardless
+ * of whether built-in `AuthGuard` or a custom authentication guard populated `ctx.user`.
+ * @param {ExecutionContext} ctx
+ */
+export function enforceRouteRbac(ctx) {
+  if (ctx.getMetadata(ROUTE_META_KEYS.PUBLIC)) {
+    return;
+  }
+
+  const roleGroups = ctx.getMetadata(ROUTE_META_KEYS.ROLE_GROUPS);
+  const requiredRoles = ctx.getMetadata(ROUTE_META_KEYS.ROLES);
+  const requiredPerms = ctx.getMetadata(ROUTE_META_KEYS.PERMISSIONS);
+  const anyPermGroups = ctx.getMetadata(ROUTE_META_KEYS.ANY_PERMISSION_GROUPS);
+  const anyPerms = ctx.getMetadata(ROUTE_META_KEYS.ANY_PERMISSIONS);
+
+  const hasRoleGroups = Array.isArray(roleGroups) && roleGroups.some((g) => Array.isArray(g) && g.length > 0);
+  const hasRoles = !hasRoleGroups && Array.isArray(requiredRoles) && requiredRoles.length > 0;
+  const hasPerms = Array.isArray(requiredPerms) && requiredPerms.length > 0;
+  const hasAnyPermGroups = Array.isArray(anyPermGroups) && anyPermGroups.some((g) => Array.isArray(g) && g.length > 0);
+  const hasAnyPerms = !hasAnyPermGroups && Array.isArray(anyPerms) && anyPerms.length > 0;
+  if (!hasRoleGroups && !hasRoles && !hasPerms && !hasAnyPermGroups && !hasAnyPerms) {
+    return;
+  }
+
+  const user = ctx.user;
+  if (!user) {
+    throw new UnauthorizedException('Authentication required');
+  }
+
+  if (hasRoleGroups) {
+    for (const group of roleGroups) {
+      if (Array.isArray(group) && group.length > 0 && !group.some((r) => userHasRole(user, r))) {
+        throw new ForbiddenException(`Missing required role (one of: ${group.join(', ')})`);
+      }
+    }
+  } else if (hasRoles && !requiredRoles.some((r) => userHasRole(user, r))) {
+    throw new ForbiddenException(`Missing required role (one of: ${requiredRoles.join(', ')})`);
+  }
+
+  if (hasPerms) {
+    const missing = requiredPerms.filter((p) => !userHasPermission(user, p));
+    if (missing.length > 0) {
+      throw new ForbiddenException(`Missing required permission(s): ${missing.join(', ')}`);
+    }
+  }
+
+  if (hasAnyPermGroups) {
+    for (const group of anyPermGroups) {
+      if (Array.isArray(group) && group.length > 0 && !group.some((p) => userHasPermission(user, p))) {
+        throw new ForbiddenException(`Missing required permission (any of: ${group.join(', ')})`);
+      }
+    }
+  } else if (hasAnyPerms && !anyPerms.some((p) => userHasPermission(user, p))) {
+    throw new ForbiddenException(`Missing required permission (any of: ${anyPerms.join(', ')})`);
+  }
+}
+
+/**
+ * Run a single pipe or schema against a value.
+ * @param {any} pipeOrSchema
+ * @param {any} value
+ * @param {any} meta
+ * @param {import('./module.js').ModuleContainer} container
+ * @param {any} moduleNode
+ */
+async function applyPipe(pipeOrSchema, value, meta, container, moduleNode) {
+  if (!pipeOrSchema) return value;
+  // Direct schema (`@nulweld/schema`, Standard Schema v1, or decorated DTO class)
+  if (
+    typeof pipeOrSchema.safeParse === 'function' ||
+    pipeOrSchema['~standard']?.version === 1 ||
+    isDtoClass(pipeOrSchema)
+  ) {
+    return validateWithSchema(pipeOrSchema, value, meta?.data || meta?.type || 'input');
+  }
+  const resolved = container.resolvePipelineComponent(pipeOrSchema, moduleNode);
+  if (resolved && typeof resolved.transform === 'function') {
+    return resolved.transform(value, meta);
+  }
+  if (typeof resolved === 'function') {
+    return resolved(value, meta);
+  }
+  return value;
+}
+
+/**
+ * Convert a handler/interceptor return value into a Web `Response`,
+ * merging route default status/headers, `ctx.responseHeaders`, and `x-request-id`.
+ * @param {any} result
+ * @param {ExecutionContext} ctx
+ * @param {any} route
+ * @param {boolean} isHeadFallback
+ * @returns {Response}
+ */
+export function normalizeToResponse(result, ctx, route, isHeadFallback) {
+  const defaultStatus = ctx.status ?? route?.status ?? 200;
+  const isExplicitResponse = result instanceof Response;
+
+  /** @type {Response} */
+  let response;
+  /** @type {string | null} */
+  let defaultContentType = null;
+
+  if (isExplicitResponse) {
+    response = result;
+  } else if (result === undefined || result === null) {
+    const status = ctx.status ?? route?.status ?? 204;
+    response = new Response(null, { status });
+  } else if (typeof result === 'string') {
+    defaultContentType = 'text/plain; charset=utf-8';
+    response = new Response(result, { status: defaultStatus });
+  } else if (result instanceof Uint8Array || result instanceof ArrayBuffer) {
+    defaultContentType = 'application/octet-stream';
+    response = new Response(/** @type {any} */ (result), { status: defaultStatus });
+  } else if (result instanceof ReadableStream) {
+    response = new Response(result, { status: defaultStatus });
+  } else {
+    defaultContentType = 'application/json; charset=utf-8';
+    response = new Response(JSON.stringify(result), { status: defaultStatus });
+  }
+
+  // Merge headers:
+  // - For explicit `Response`: response headers win over route/ctx defaults.
+  // - For raw return values: `ctx.setHeader(...)` overrides route defaults, and both override default Content-Type.
+  const merged = isExplicitResponse ? new Headers(response.headers) : new Headers();
+
+  if (route?.headers) {
+    for (const [k, v] of Object.entries(route.headers)) {
+      if (!merged.has(k)) merged.set(k, v);
+    }
+  }
+
+  // Drain ctx.responseHeaders (preserving multi-value Set-Cookie) and reset so post-next() middleware
+  // headers/cookies can be applied cleanly in _finalizeResponseHeaders without duplicating earlier ones.
+  const ctxCookies = typeof ctx.responseHeaders.getSetCookie === 'function'
+    ? ctx.responseHeaders.getSetCookie()
+    : [];
+  ctx.responseHeaders.forEach((v, k) => {
+    if (k.toLowerCase() === 'set-cookie') return;
+    if (isExplicitResponse) {
+      if (!merged.has(k)) merged.set(k, v);
+    } else {
+      merged.set(k, v);
+    }
+  });
+  for (const c of ctxCookies) {
+    merged.append('Set-Cookie', c);
+  }
+  ctx.responseHeaders = new Headers();
+  ctx._headersFinalized = true;
+
+  if (defaultContentType && !merged.has('content-type')) {
+    merged.set('content-type', defaultContentType);
+  }
+  if (ctx.requestId && !merged.has('x-request-id')) {
+    merged.set('x-request-id', ctx.requestId);
+  }
+
+  const finalBody = isHeadFallback || response.status === 204 || response.status === 304
+    ? null
+    : response.body;
+
+  return new Response(finalBody, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: merged,
+  });
+}
+
+/**
+ * Full Request Execution Pipeline engine powering both live adapters and socketless `app.fetch()`.
+ */
+export class RequestPipeline {
+  /**
+   * @param {{
+   *   container: import('./module.js').ModuleContainer,
+   *   routeRegistry: import('./controller.js').RouteRegistry,
+   *   logger: import('./logger.js').Logger,
+   *   exposeInternalErrors?: boolean,
+   *   accessLog?: boolean,
+   *   bodyOptions?: Parameters<typeof parseRequestBody>[1],
+   * }} options
+   */
+  constructor(options) {
+    this.container = options.container;
+    this.routeRegistry = options.routeRegistry;
+    this.logger = options.logger;
+    this.exposeInternalErrors = Boolean(options.exposeInternalErrors);
+    this.accessLog = options.accessLog !== false;
+    this.bodyOptions = options.bodyOptions || {};
+
+    /** @type {Array<{ fn: Function, path?: any, exclude?: any }>} */
+    this.middlewares = [];
+    /** @type {any[]} */
+    this.globalGuards = [];
+    /** @type {any[]} */
+    this.globalInterceptors = [];
+    /** @type {any[]} */
+    this.globalPipes = [];
+    /** @type {any[]} */
+    this.globalFilters = [];
+    this.defaultFilter = new DefaultExceptionFilter({
+      exposeInternalErrors: this.exposeInternalErrors,
+    });
+  }
+
+  /**
+   * Register middleware globally or scoped to path/exclude patterns (`URLPattern` / string / RegExp).
+   * @param {Function | { use: Function, path?: any, exclude?: any }} middleware
+   * @param {{ path?: any, exclude?: any }} [opts]
+   */
+  useMiddleware(middleware, opts = {}) {
+    if (typeof middleware === 'function') {
+      this.middlewares.push({ fn: middleware, path: opts.path, exclude: opts.exclude });
+      return;
+    }
+    if (middleware && typeof middleware === 'object' && typeof middleware.use === 'function') {
+      this.middlewares.push({
+        fn: (ctx, next) => middleware.use(ctx, next),
+        path: opts.path ?? middleware.path,
+        exclude: opts.exclude ?? middleware.exclude,
+      });
+      return;
+    }
+    throw new TypeError('use() expects a middleware function `(ctx, next) => ...` or `{ use(ctx, next) }`.');
+  }
+
+  /**
+   * Execute a Web `Request` through the complete pipeline and return a Web `Response`.
+   * @param {Request} request
+   * @param {{ ip?: string, rawUrl?: string }} [transportMeta]
+   * @returns {Promise<Response>}
+   */
+  async handle(request, transportMeta = {}) {
+    const startTime = performance.now();
+    const requestId = sanitizeRequestId(request.headers.get('x-request-id'));
+    const traceId = sanitizeTraceId(request.headers.get('x-trace-id') || request.headers.get('traceparent'));
+
+    let url;
+    try {
+      url = new URL(request.url, 'http://nulweld.local');
+    } catch {
+      return exceptionToResponse(new BadRequestException('Invalid request URL'), {
+        requestId,
+        exposeInternalErrors: this.exposeInternalErrors,
+      });
+    }
+
+    const abortController = new AbortController();
+    if (request.signal) {
+      if (request.signal.aborted) {
+        abortController.abort(request.signal.reason);
+      } else {
+        request.signal.addEventListener('abort', () => abortController.abort(request.signal.reason), { once: true });
+      }
+    }
+
+    return this.container.requestContext.run(
+      {
+        requestId,
+        traceId,
+        signal: abortController.signal,
+        startTime,
+        method: request.method,
+        pathname: url.pathname,
+      },
+      async () => {
+        let query = {};
+        let ctx = null;
+        /** @type {Response} */
+        let response;
+
+        try {
+          query = safeParseSearchParams(url.searchParams, 'query string');
+          const cookies = parseCookies(request.headers.get('cookie'));
+          ctx = new ExecutionContext({
+            request,
+            url,
+            rawUrl: transportMeta.rawUrl,
+            requestId,
+            traceId,
+            signal: abortController.signal,
+            ip: transportMeta.ip,
+            query,
+            cookies,
+          });
+
+          // Build middleware onion matching this pathname
+          const activeMiddlewares = this.middlewares.filter((mw) => {
+            if (mw.path && !matchPathPattern(mw.path, url.pathname)) return false;
+            if (mw.exclude && matchPathPattern(mw.exclude, url.pathname)) return false;
+            return true;
+          });
+
+          let mwIndex = -1;
+          const dispatchMiddleware = async (i) => {
+            if (i <= mwIndex) {
+              throw new Error('Middleware called next() multiple times.');
+            }
+            mwIndex = i;
+            try {
+              if (i < activeMiddlewares.length) {
+                return await activeMiddlewares[i].fn(ctx, () => dispatchMiddleware(i + 1));
+              }
+              return await this._executeRoutePipeline(ctx);
+            } catch (err) {
+              return this._runExceptionFilters(err, ctx, url.pathname, requestId);
+            }
+          };
+
+          const rawResult = await dispatchMiddleware(0);
+          response = rawResult instanceof Response
+            ? this._finalizeResponseHeaders(rawResult, ctx)
+            : normalizeToResponse(rawResult, ctx, ctx.route, false);
+        } catch (err) {
+          response = await this._runExceptionFilters(err, ctx, url.pathname, requestId);
+        }
+
+        const durationMs = performance.now() - startTime;
+        if (httpRequestChannel.hasSubscribers) {
+          httpRequestChannel.publish({
+            method: request.method,
+            pathname: url.pathname,
+            status: response.status,
+            durationMs,
+            requestId,
+            traceId,
+          });
+        }
+        if (this.accessLog) {
+          this.logger.http({
+            method: request.method,
+            path: url.pathname,
+            status: response.status,
+            durationMs,
+            requestId,
+          });
+        }
+        return response;
+      }
+    );
+  }
+
+  /**
+   * Execute Route Match -> Guards -> Interceptors -> Pipes -> Handler.
+   * @param {ExecutionContext} ctx
+   * @returns {Promise<Response>}
+   */
+  async _executeRoutePipeline(ctx) {
+    try {
+      const match = this.routeRegistry.router.match(ctx.method, ctx.pathname);
+      if (!match.matched) {
+        if (match.status === 405) {
+          throw new MethodNotAllowedException(
+            `Method ${ctx.method} not allowed for ${ctx.pathname}`,
+            match.allowedMethods
+          );
+        }
+        throw new NotFoundException(`Cannot ${ctx.method} ${ctx.pathname}`);
+      }
+
+      const { route, params, isHeadFallback } = match;
+      ctx.route = route;
+      ctx.params = params;
+      ctx.meta = route.meta || {};
+
+      // 1. Guards (global -> controller -> route) — fail CLOSED on invalid/falsy guard results
+      const allGuards = [...this.globalGuards, ...(route.guards || [])];
+      for (const rawGuard of allGuards) {
+        const guard = this.container.resolvePipelineComponent(rawGuard, route.moduleNode);
+        if (!guard) {
+          throw new ForbiddenException('Invalid guard configuration');
+        }
+        let allowed;
+        if (typeof guard.canActivate === 'function') {
+          allowed = await guard.canActivate(ctx);
+        } else if (typeof guard === 'function') {
+          allowed = await guard(ctx);
+        } else {
+          throw new ForbiddenException('Invalid guard: must implement canActivate(ctx) or be a function');
+        }
+        if (!allowed) {
+          throw new ForbiddenException('Forbidden resource');
+        }
+      }
+
+      // 1b. Enforce declarative RBAC metadata (@RequireRoles / @RequirePermissions / @RequireAnyPermission)
+      // even when using custom auth guards instead of built-in AuthGuard.
+      enforceRouteRbac(ctx);
+
+      // 2. Async Onion Interceptors wrapping Pipes + Handler
+      const allInterceptors = [...this.globalInterceptors, ...(route.interceptors || [])];
+
+      const executeHandler = async () => {
+        // Parse body lazily if not already parsed by middleware
+        if (!ctx._bodyParsed) {
+          ctx.body = await parseRequestBody(ctx.request, this.bodyOptions);
+          ctx._bodyParsed = true;
+        }
+
+        // Validate route-level schemas (`defineController` style)
+        if (route.schemas?.params) {
+          ctx.params = await validateWithSchema(route.schemas.params, ctx.params, 'params');
+        }
+        if (route.schemas?.query) {
+          ctx.query = await validateWithSchema(route.schemas.query, ctx.query, 'query');
+        }
+        if (route.schemas?.headers) {
+          ctx.headers = await validateWithSchema(route.schemas.headers, ctx.headers, 'headers');
+        }
+        if (route.schemas?.body) {
+          ctx.body = await validateWithSchema(route.schemas.body, ctx.body, 'body');
+        }
+
+        const routePipes = [...this.globalPipes, ...(route.pipes || [])];
+
+        // Resolve decorated parameter bindings (`@Param`, `@Query`, `@Body`, `@Headers`, `@Req`, `@Ctx`)
+        if (Array.isArray(route.paramBindings) && route.paramBindings.length > 0) {
+          const maxIndex = Math.max(...route.paramBindings.map((b) => b.index));
+          const args = new Array(maxIndex + 1).fill(undefined);
+
+          for (const binding of route.paramBindings) {
+            let val;
+            switch (binding.type) {
+              case 'param':
+                val = binding.data ? ctx.params?.[binding.data] : ctx.params;
+                break;
+              case 'query':
+                val = binding.data ? ctx.query?.[binding.data] : ctx.query;
+                break;
+              case 'body':
+                val = binding.data && ctx.body && typeof ctx.body === 'object'
+                  ? ctx.body[binding.data]
+                  : ctx.body;
+                break;
+              case 'headers':
+                val = binding.data ? ctx.headers?.[String(binding.data).toLowerCase()] : ctx.headers;
+                break;
+              case 'req':
+                val = ctx.request;
+                break;
+              case 'ctx':
+                val = ctx;
+                break;
+              default:
+                val = undefined;
+            }
+
+            if (binding.type !== 'req' && binding.type !== 'ctx') {
+              const pipeDtoOrSchema = (binding.pipes || []).find(
+                (p) => p && (isDtoClass(p) || typeof p.safeParse === 'function' || p['~standard']?.version === 1)
+              );
+              const routeSchemaKey = binding.type === 'param' ? 'params' : binding.type;
+              const routeTypeSchema = !binding.data ? route.schemas?.[routeSchemaKey] : null;
+              const resolvedSchema = binding.schema || pipeDtoOrSchema || routeTypeSchema || undefined;
+              const resolvedMetatype = binding.metatype || (isDtoClass(resolvedSchema) ? resolvedSchema : undefined);
+              const pipeMeta = {
+                type: binding.type,
+                data: binding.data,
+                schema: resolvedSchema,
+                metatype: resolvedMetatype,
+              };
+              const pipesToRun = [...routePipes, ...(binding.pipes || [])];
+              /** @type {Set<any>} */
+              const validatedTargets = new Set();
+              for (const pipe of pipesToRun) {
+                if (validatedTargets.has(pipe)) continue;
+                const resolvedPipe = (
+                  pipe &&
+                  typeof pipe.safeParse !== 'function' &&
+                  pipe['~standard']?.version !== 1 &&
+                  !isDtoClass(pipe)
+                )
+                  ? this.container.resolvePipelineComponent(pipe, route.moduleNode)
+                  : null;
+                val = await applyPipe(pipe, val, pipeMeta, this.container, route.moduleNode);
+                if (resolvedPipe instanceof ValidationPipe) {
+                  const usedTarget = resolvedPipe.schema || pipeMeta.schema || (isDtoClass(pipeMeta.metatype) ? pipeMeta.metatype : null);
+                  if (usedTarget) validatedTargets.add(usedTarget);
+                }
+              }
+            }
+            args[binding.index] = val;
+          }
+
+          return route.handler(ctx, args);
+        }
+
+        // For `defineController` handlers, apply any explicit route/global pipes to body when present
+        if (routePipes.length > 0 && ctx.body !== undefined) {
+          const bodySchema = route.schemas?.body || undefined;
+          const bodyMeta = {
+            type: 'body',
+            schema: bodySchema,
+            metatype: isDtoClass(bodySchema) ? bodySchema : undefined,
+          };
+          for (const pipe of routePipes) {
+            ctx.body = await applyPipe(pipe, ctx.body, bodyMeta, this.container, route.moduleNode);
+          }
+        }
+
+        return route.handler(ctx);
+      };
+
+      const dispatchInterceptor = (idx) => {
+        if (idx >= allInterceptors.length) {
+          return executeHandler();
+        }
+        const interceptor = this.container.resolvePipelineComponent(allInterceptors[idx], route.moduleNode);
+        if (!interceptor) {
+          return dispatchInterceptor(idx + 1);
+        }
+        const nextFn = () => dispatchInterceptor(idx + 1);
+        if (typeof interceptor.intercept === 'function') {
+          return interceptor.intercept(ctx, nextFn);
+        }
+        if (typeof interceptor === 'function') {
+          return interceptor(ctx, nextFn);
+        }
+        return nextFn();
+      };
+
+      const handlerResult = await dispatchInterceptor(0);
+      return normalizeToResponse(handlerResult, ctx, route, isHeadFallback);
+    } catch (err) {
+      return this._runExceptionFilters(err, ctx, ctx.pathname, ctx.requestId);
+    }
+  }
+
+  /**
+   * Ensure `ctx.responseHeaders` (including headers/cookies set after `await next()`)
+   * and `x-request-id` are applied to outgoing `Response` instances.
+   * @param {Response} response
+   * @param {ExecutionContext} ctx
+   * @returns {Response}
+   */
+  _finalizeResponseHeaders(response, ctx) {
+    const headers = new Headers(response.headers);
+    const postNext = Boolean(ctx._headersFinalized);
+    const ctxCookies = typeof ctx.responseHeaders.getSetCookie === 'function'
+      ? ctx.responseHeaders.getSetCookie()
+      : [];
+    ctx.responseHeaders.forEach((v, k) => {
+      if (k.toLowerCase() === 'set-cookie') return;
+      if (postNext || !headers.has(k)) {
+        headers.set(k, v);
+      }
+    });
+    for (const c of ctxCookies) {
+      headers.append('Set-Cookie', c);
+    }
+    ctx.responseHeaders = new Headers();
+    ctx._headersFinalized = true;
+    if (ctx.requestId && !headers.has('x-request-id')) {
+      headers.set('x-request-id', ctx.requestId);
+    }
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+
+  /**
+   * Execute Exception Filters in order: route -> controller -> global -> DefaultExceptionFilter.
+   * Custom filter errors are caught and logged so the pipeline always returns a valid RFC 9457 Response.
+   * @param {unknown} err
+   * @param {ExecutionContext | null} ctx
+   * @param {string} pathname
+   * @param {string} requestId
+   * @returns {Promise<Response>}
+   */
+  async _runExceptionFilters(err, ctx, pathname, requestId) {
+    const route = ctx?.route;
+    const filters = [
+      ...(route?.filters || []),
+      ...this.globalFilters,
+    ];
+
+    let activeErr = err;
+    for (const rawFilter of filters) {
+      try {
+        const filter = this.container.resolvePipelineComponent(rawFilter, route?.moduleNode);
+        if (!filter) continue;
+        // Optional `catchTypes` check on custom filters
+        if (Array.isArray(filter.catchTypes) && filter.catchTypes.length > 0) {
+          const matches = filter.catchTypes.some((Type) => activeErr instanceof Type);
+          if (!matches) continue;
+        }
+        const res = typeof filter.catch === 'function'
+          ? await filter.catch(activeErr, ctx || { pathname, requestId })
+          : typeof filter === 'function'
+            ? await filter(activeErr, ctx || { pathname, requestId })
+            : undefined;
+        if (res instanceof Response) {
+          return ctx ? this._finalizeResponseHeaders(res, ctx) : res;
+        }
+        if (res !== undefined) {
+          return normalizeToResponse(res, ctx || new ExecutionContext({
+            request: new Request(`http://nulweld.local${pathname}`),
+            url: new URL(pathname, 'http://nulweld.local'),
+            requestId,
+            signal: new AbortController().signal,
+            query: {},
+            cookies: {},
+          }), null, false);
+        }
+      } catch (filterErr) {
+        this.logger.error('Exception filter threw an error', { err: filterErr });
+        activeErr = filterErr;
+      }
+    }
+
+    const fallback = this.defaultFilter.catch(activeErr, { pathname, requestId });
+    return ctx ? this._finalizeResponseHeaders(fallback, ctx) : fallback;
+  }
+}

@@ -1,0 +1,304 @@
+// @ts-check
+/**
+ * Standardized RFC 9457 Problem Details HTTP Exception hierarchy & Default Exception Filter.
+ * Zero external dependencies.
+ */
+
+import { isError } from './compat.js';
+
+const ERROR_TYPE_BASE = 'https://nulweld.dev/errors/';
+
+const DEFAULT_TITLES = Object.freeze({
+  400: 'Bad Request',
+  401: 'Unauthorized',
+  403: 'Forbidden',
+  404: 'Not Found',
+  405: 'Method Not Allowed',
+  409: 'Conflict',
+  413: 'Payload Too Large',
+  415: 'Unsupported Media Type',
+  422: 'Unprocessable Entity',
+  429: 'Too Many Requests',
+  500: 'Internal Server Error',
+  503: 'Service Unavailable',
+});
+
+const DEFAULT_SLUGS = Object.freeze({
+  400: 'bad-request',
+  401: 'unauthorized',
+  403: 'forbidden',
+  404: 'not-found',
+  405: 'method-not-allowed',
+  409: 'conflict',
+  413: 'payload-too-large',
+  415: 'unsupported-media-type',
+  422: 'unprocessable-entity',
+  429: 'too-many-requests',
+  500: 'internal-server-error',
+  503: 'service-unavailable',
+});
+
+/**
+ * Base HTTP exception producing RFC 9457-compliant JSON problem details.
+ */
+export class HttpException extends Error {
+  /**
+   * @param {number} status
+   * @param {string} [detail]
+   * @param {{
+   *   title?: string,
+   *   type?: string,
+   *   issues?: Array<{ path?: any[], code?: string, message: string }>,
+   *   headers?: Record<string, string>,
+   *   extensions?: Record<string, any>,
+   *   cause?: unknown,
+   * }} [options]
+   */
+  constructor(status, detail, options = {}) {
+    const statusCode = Number.isInteger(status) ? status : 500;
+    const title = options.title || DEFAULT_TITLES[statusCode] || 'HTTP Error';
+    const message = detail !== undefined && detail !== null ? String(detail) : title;
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = new.target.name || 'HttpException';
+    this.status = statusCode;
+    this.statusCode = statusCode;
+    this.title = title;
+    this.detail = message;
+    this.type = options.type || `${ERROR_TYPE_BASE}${DEFAULT_SLUGS[statusCode] || `http-${statusCode}`}`;
+    this.issues = options.issues;
+    this.headers = options.headers ? { ...options.headers } : {};
+    this.extensions = options.extensions;
+  }
+
+  /**
+   * Format this exception as an RFC 9457 Problem Details object.
+   * @param {{ instance?: string, requestId?: string }} [meta]
+   * @returns {Record<string, any>}
+   */
+  toProblemDetails(meta = {}) {
+    /** @type {Record<string, any>} */
+    const body = {
+      type: this.type,
+      title: this.title,
+      status: this.status,
+      detail: this.detail,
+    };
+    if (meta.instance) body.instance = meta.instance;
+    if (meta.requestId) body.requestId = meta.requestId;
+    if (Array.isArray(this.issues) && this.issues.length > 0) {
+      body.issues = this.issues;
+    }
+    if (this.extensions && typeof this.extensions === 'object') {
+      for (const [k, v] of Object.entries(this.extensions)) {
+        if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype' && !(k in body)) {
+          body[k] = v;
+        }
+      }
+    }
+    return body;
+  }
+}
+
+export class BadRequestException extends HttpException {
+  /** @param {string} [detail] @param {any} [options] */
+  constructor(detail = 'Bad Request', options = {}) {
+    super(400, detail, options);
+  }
+}
+
+export class UnauthorizedException extends HttpException {
+  /** @param {string} [detail] @param {any} [options] */
+  constructor(detail = 'Unauthorized', options = {}) {
+    super(401, detail, options);
+  }
+}
+
+export class ForbiddenException extends HttpException {
+  /** @param {string} [detail] @param {any} [options] */
+  constructor(detail = 'Forbidden', options = {}) {
+    super(403, detail, options);
+  }
+}
+
+export class NotFoundException extends HttpException {
+  /** @param {string} [detail] @param {any} [options] */
+  constructor(detail = 'Not Found', options = {}) {
+    super(404, detail, options);
+  }
+}
+
+export class MethodNotAllowedException extends HttpException {
+  /**
+   * @param {string} [detail]
+   * @param {string[] | Record<string, any>} [allowOrOptions]
+   */
+  constructor(detail = 'Method Not Allowed', allowOrOptions = {}) {
+    const opts = Array.isArray(allowOrOptions)
+      ? { headers: { Allow: allowOrOptions.join(', ') } }
+      : allowOrOptions || {};
+    super(405, detail, opts);
+  }
+}
+
+export class ConflictException extends HttpException {
+  /** @param {string} [detail] @param {any} [options] */
+  constructor(detail = 'Conflict', options = {}) {
+    super(409, detail, options);
+  }
+}
+
+export class PayloadTooLargeException extends HttpException {
+  /** @param {string} [detail] @param {any} [options] */
+  constructor(detail = 'Payload Too Large', options = {}) {
+    super(413, detail, options);
+  }
+}
+
+export class UnsupportedMediaTypeException extends HttpException {
+  /** @param {string} [detail] @param {any} [options] */
+  constructor(detail = 'Unsupported Media Type', options = {}) {
+    super(415, detail, options);
+  }
+}
+
+export class UnprocessableEntityException extends HttpException {
+  /** @param {string} [detail] @param {any} [options] */
+  constructor(detail = 'Unprocessable Entity', options = {}) {
+    super(422, detail, options);
+  }
+}
+
+export class TooManyRequestsException extends HttpException {
+  /**
+   * @param {string} [detail]
+   * @param {number | Record<string, any>} [retryAfterOrOptions]
+   */
+  constructor(detail = 'Too Many Requests', retryAfterOrOptions = {}) {
+    const opts = typeof retryAfterOrOptions === 'number'
+      ? { headers: { 'Retry-After': String(Math.max(1, Math.ceil(retryAfterOrOptions))) } }
+      : retryAfterOrOptions || {};
+    super(429, detail, opts);
+  }
+}
+
+export class InternalServerErrorException extends HttpException {
+  /** @param {string} [detail] @param {any} [options] */
+  constructor(detail = 'Internal Server Error', options = {}) {
+    super(500, detail, options);
+  }
+}
+
+export class ServiceUnavailableException extends HttpException {
+  /** @param {string} [detail] @param {any} [options] */
+  constructor(detail = 'Service Unavailable', options = {}) {
+    super(503, detail, options);
+  }
+}
+
+/**
+ * Normalize any thrown value into an `HttpException` instance.
+ * Recognizes `@nulweld/schema` `SchemaValidationError` and `@nulweld/orm`
+ * `OptimisticLockError` / `EntityNotFoundError` without hard coupling.
+ * @param {unknown} err
+ * @param {{ exposeInternalErrors?: boolean }} [options]
+ * @returns {HttpException}
+ */
+export function normalizeToHttpException(err, options = {}) {
+  if (err instanceof HttpException) {
+    return err;
+  }
+
+  if (isError(err)) {
+    const anyErr = /** @type {any} */ (err);
+    if (err.name === 'SchemaValidationError' && Array.isArray(anyErr.issues)) {
+      return new BadRequestException(err.message || 'Validation failed', {
+        title: 'Validation Failed',
+        type: `${ERROR_TYPE_BASE}validation`,
+        issues: anyErr.issues,
+        cause: err,
+      });
+    }
+    if (err.name === 'OptimisticLockError') {
+      return new ConflictException(err.message || 'Resource version conflict', {
+        title: 'Optimistic Lock Conflict',
+        type: `${ERROR_TYPE_BASE}optimistic-lock`,
+        cause: err,
+      });
+    }
+    if (err.name === 'EntityNotFoundError') {
+      return new NotFoundException(err.message || 'Entity not found', {
+        cause: err,
+      });
+    }
+    if (typeof anyErr.status === 'number' && anyErr.status >= 400 && anyErr.status < 600) {
+      const isServerError = anyErr.status >= 500;
+      const expose = Boolean(options.exposeInternalErrors);
+      const detail = isServerError && !expose
+        ? (DEFAULT_TITLES[anyErr.status] || 'Internal Server Error')
+        : err.message;
+      return new HttpException(anyErr.status, detail, {
+        issues: isServerError && !expose
+          ? undefined
+          : (Array.isArray(anyErr.issues) ? anyErr.issues : undefined),
+        headers: anyErr.headers,
+        cause: err,
+      });
+    }
+  }
+
+  const expose = Boolean(options.exposeInternalErrors);
+  const detail = expose && isError(err) ? err.message : 'Internal Server Error';
+  return new InternalServerErrorException(detail, { cause: err });
+}
+
+/**
+ * Convert an exception into a Web `Response` carrying `application/problem+json`.
+ * @param {unknown} err
+ * @param {{ instance?: string, requestId?: string, exposeInternalErrors?: boolean }} [meta]
+ * @returns {Response}
+ */
+export function exceptionToResponse(err, meta = {}) {
+  const httpErr = normalizeToHttpException(err, {
+    exposeInternalErrors: meta.exposeInternalErrors,
+  });
+  const payload = httpErr.toProblemDetails({
+    instance: meta.instance,
+    requestId: meta.requestId,
+  });
+  const headers = new Headers(httpErr.headers);
+  if (!headers.has('content-type')) {
+    headers.set('content-type', 'application/problem+json; charset=utf-8');
+  }
+  if (meta.requestId && !headers.has('x-request-id')) {
+    headers.set('x-request-id', meta.requestId);
+  }
+  return new Response(JSON.stringify(payload), {
+    status: httpErr.status,
+    headers,
+  });
+}
+
+/**
+ * Default global exception filter formatting errors into RFC 9457 JSON responses.
+ */
+export class DefaultExceptionFilter {
+  /**
+   * @param {{ exposeInternalErrors?: boolean }} [options]
+   */
+  constructor(options = {}) {
+    this.exposeInternalErrors = Boolean(options.exposeInternalErrors);
+  }
+
+  /**
+   * @param {unknown} exception
+   * @param {{ pathname?: string, requestId?: string }} ctx
+   * @returns {Response}
+   */
+  catch(exception, ctx) {
+    return exceptionToResponse(exception, {
+      instance: ctx?.pathname,
+      requestId: ctx?.requestId,
+      exposeInternalErrors: this.exposeInternalErrors,
+    });
+  }
+}

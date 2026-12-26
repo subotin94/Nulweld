@@ -1,0 +1,32 @@
+/* Compiled from @resolve-components/theme: tooltip/rc-tooltip.scss */
+@layer rc.reset, rc.tokens, rc.base, rc.components;
+
+@layer rc.components {
+  .rc-tooltip-panel {
+    pointer-events: none;
+  }
+  .rc-tooltip-bubble {
+    display: inline-block;
+    max-width: var(--tooltip-max-width);
+    padding: var(--tooltip-padding);
+    background: var(--tooltip-background);
+    color: var(--tooltip-text-color);
+    font-family: var(--tooltip-font-family);
+    font-size: var(--tooltip-font-size);
+    line-height: 1.5;
+    border-radius: var(--tooltip-border-radius);
+    word-break: break-word;
+    animation: rc-tooltip-in 120ms ease-out;
+    box-shadow: var(--tooltip-shadow);
+  }
+  @keyframes rc-tooltip-in {
+    from {
+      opacity: 0;
+      transform: scale(0.95);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+}

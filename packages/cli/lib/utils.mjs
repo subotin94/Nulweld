@@ -1,0 +1,294 @@
+/**
+ * Path-safety guards, workspace/config resolution, hashing, file walking,
+ * and common CLI utilities for `@nulweld/cli`. Zero external dependencies.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { CLI_REPO_ROOT } from './constants.mjs';
+import { discoverNpmImports } from '../npm-resolver.mjs';
+
+export function toPosix(p) {
+  return p.split(path.sep).join('/');
+}
+
+export function isScssPartialPath(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  return ext === '.scss' && path.basename(filePath).startsWith('_');
+}
+
+/**
+ * Inspects a raw HTTP request URL path BEFORE URL normalization so attempts
+ * like /../secret, /%2e%2e/secret, /\..\secret, or null bytes are rejected.
+ */
+export function hasUnsafeRawPath(rawUrl) {
+  if (typeof rawUrl !== 'string') return true;
+  const rawPath = rawUrl.split(/[?#]/, 1)[0];
+  if (/[\x00-\x1f\x7f]/.test(rawPath) || /%(?:0[0-9a-f]|1[0-9a-f]|7f)/i.test(rawPath)) return true;
+  if (rawPath.includes('\\') || /%5c/i.test(rawPath)) return true;
+
+  const hasTraversalSegment = (p) => {
+    for (const seg of p.split('/')) {
+      if (seg === '..') return true;
+      const lower = seg.toLowerCase();
+      if (lower === '%2e%2e' || lower === '.%2e' || lower === '%2e.') return true;
+    }
+    return false;
+  };
+
+  if (hasTraversalSegment(rawPath)) return true;
+
+  // Iteratively decode to catch double/multi-encoded traversal (%252e%252e, %255c, %2500, etc.)
+  let current = rawPath;
+  for (let pass = 0; pass < 5; pass++) {
+    let next;
+    try {
+      next = decodeURIComponent(current);
+    } catch {
+      return true;
+    }
+    if (/[\x00-\x1f\x7f]/.test(next) || next.includes('\\')) return true;
+    if (hasTraversalSegment(next)) return true;
+    if (next === current) return false;
+    current = next;
+  }
+
+  // Still changing after 5 decoding rounds -> reject excessive multi-encoding
+  return true;
+}
+
+export function isPathInside(rootPath, targetPath) {
+  const normRoot =
+    process.platform === 'win32'
+      ? path.resolve(rootPath).toLowerCase()
+      : path.resolve(rootPath);
+  const normTarget =
+    process.platform === 'win32'
+      ? path.resolve(targetPath).toLowerCase()
+      : path.resolve(targetPath);
+  const rel = path.relative(normRoot, normTarget);
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
+export function formatHostForUrl(host) {
+  const h = String(host || '127.0.0.1').trim();
+  if (h.includes(':') && !h.startsWith('[')) {
+    return `[${h}]`;
+  }
+  return h;
+}
+
+export function parsePortOption(value, flagName = 'port') {
+  if (typeof value === 'boolean' || value === '' || value === null || value === undefined) {
+    throw new Error(`Invalid --${flagName} value: expected an integer between 0 and 65535.`);
+  }
+  const num = typeof value === 'number' ? value : Number(String(value).trim());
+  if (!Number.isInteger(num) || num < 0 || num > 65535) {
+    throw new Error(`Invalid --${flagName} value "${value}": expected an integer between 0 and 65535.`);
+  }
+  return num;
+}
+
+export function shouldIgnoreWatchPath(filename, allowedExts) {
+  const raw = filename ? String(filename) : '';
+  if (!raw) return true;
+  const norm = raw.replace(/\\/g, '/');
+  const segments = norm.split('/').filter(Boolean);
+  if (segments.length === 0) return true;
+  for (const seg of segments) {
+    if (seg === '.git' || seg === 'node_modules' || seg === 'dist' || seg.startsWith('.verify-')) {
+      return true;
+    }
+  }
+  const base = segments[segments.length - 1];
+  if (/\.(db|db-wal|db-shm|sqlite|sqlite3|sqlite-wal|sqlite-shm)$/i.test(base)) {
+    return true;
+  }
+  if (base === '.nulweld-orm-snapshot.json') {
+    return true;
+  }
+  if (allowedExts.has('.env') && (base === '.env' || base.startsWith('.env.'))) {
+    return false;
+  }
+  const ext = path.extname(base).toLowerCase();
+  if (!ext || !allowedExts.has(ext)) {
+    return true;
+  }
+  return false;
+}
+
+export function assertSafeOutDir(outDir, protectedDirs = []) {
+  const resolvedOut = path.resolve(outDir);
+  if (path.dirname(resolvedOut) === resolvedOut) {
+    throw new Error(`Refusing to clear filesystem root as output directory: ${resolvedOut}`);
+  }
+  for (const dir of protectedDirs) {
+    if (!dir) continue;
+    const resolvedProt = path.resolve(dir);
+    if (isPathInside(resolvedOut, resolvedProt)) {
+      throw new Error(
+        `Refusing to clear output directory "${resolvedOut}" because it overlaps or contains "${resolvedProt}". Choose a dedicated output subdirectory (e.g. --out dist).`
+      );
+    }
+  }
+}
+
+/**
+ * Validates that a resolved filesystem path stays strictly inside `rootDir`,
+ * walking up via `lstatSync`/`realpathSync` to the nearest existing ancestor
+ * without re-parsing URL query/fragment delimiters (`#`/`?`) or percent-encodings.
+ */
+export function validateSafeDiskPath(rootDir, candidateDiskPath) {
+  const rootResolved = path.resolve(rootDir);
+  const resolved = path.resolve(candidateDiskPath);
+
+  if (!isPathInside(rootResolved, resolved)) {
+    return null;
+  }
+
+  if (fs.existsSync(rootResolved)) {
+    let realRoot;
+    try {
+      realRoot = fs.realpathSync(rootResolved);
+    } catch {
+      return null;
+    }
+
+    // Walk up to the nearest existing path (target itself or closest existing ancestor directory)
+    // using lstatSync so dangling symlinks are also caught, and verify realpath stays inside realRoot.
+    let probe = resolved;
+    while (true) {
+      let lstat = null;
+      try {
+        lstat = fs.lstatSync(probe);
+      } catch {
+        lstat = null;
+      }
+      if (lstat) {
+        try {
+          const realProbe = fs.realpathSync(probe);
+          if (!isPathInside(realRoot, realProbe)) {
+            return null;
+          }
+        } catch {
+          return null;
+        }
+        break;
+      }
+      const parent = path.dirname(probe);
+      if (parent === probe) {
+        return null;
+      }
+      probe = parent;
+    }
+  }
+
+  return resolved;
+}
+
+/**
+ * Resolves a request pathname safely inside rootDir.
+ * Returns null if path traversal, null byte, backslash, malformed encoding,
+ * or symlink escape (on target or nearest existing ancestor) is detected.
+ */
+export function resolveSafePath(rootDir, rawUrlPath) {
+  if (hasUnsafeRawPath(rawUrlPath)) return null;
+  const rawPath = rawUrlPath.split(/[?#]/, 1)[0];
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    return null;
+  }
+
+  const rootResolved = path.resolve(rootDir);
+  const relSegment = decoded.replace(/^\/+/, '');
+  const resolved = path.resolve(rootResolved, relSegment);
+  return validateSafeDiskPath(rootResolved, resolved);
+}
+
+export function sha256Hex(bufferOrString) {
+  return crypto.createHash('sha256').update(bufferOrString).digest('hex');
+}
+
+export function findWorkspaceRoot(startDir) {
+  let cur = path.resolve(startDir);
+  while (true) {
+    if (fs.existsSync(path.join(cur, 'nulweld.json'))) {
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  if (fs.existsSync(path.join(CLI_REPO_ROOT, 'nulweld.json'))) {
+    return CLI_REPO_ROOT;
+  }
+  return path.resolve(startDir);
+}
+
+export function readNulweldConfig(appDir, workspaceRoot) {
+  const candidates = [
+    path.join(appDir, 'nulweld.json'),
+    path.join(workspaceRoot, 'nulweld.json'),
+  ];
+  for (const file of candidates) {
+    if (fs.existsSync(file)) {
+      try {
+        return { path: file, config: JSON.parse(fs.readFileSync(file, 'utf8')) };
+      } catch {
+        return { path: file, config: { imports: {} } };
+      }
+    }
+  }
+  return { path: null, config: { imports: {} } };
+}
+
+export function loadConsumerNpm(appDir, rootDir) {
+  const fromApp = discoverNpmImports(appDir);
+  if (Object.keys(fromApp.imports).length > 0 || Object.keys(fromApp.packageDirs).length > 0 || fromApp.warnings.length > 0) {
+    return { npmBaseDir: appDir, ...fromApp };
+  }
+  if (rootDir && path.resolve(rootDir) !== path.resolve(appDir)) {
+    const fromRoot = discoverNpmImports(rootDir);
+    if (Object.keys(fromRoot.imports).length > 0 || Object.keys(fromRoot.packageDirs).length > 0 || fromRoot.warnings.length > 0) {
+      return { npmBaseDir: rootDir, ...fromRoot };
+    }
+  }
+  return { npmBaseDir: appDir, imports: Object.create(null), packageDirs: Object.create(null), warnings: [] };
+}
+
+export function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(2)} kB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function resolveWorkspacePackageFile(workspaceRoot, ...segments) {
+  const candidates = [
+    workspaceRoot ? path.join(workspaceRoot, 'packages', ...segments) : null,
+    path.join(CLI_REPO_ROOT, 'packages', ...segments),
+  ].filter(Boolean);
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) return cand;
+  }
+  return candidates[0];
+}
+
+export function walkFiles(dir, ignoreDirs = new Set(), ignorePaths = new Set()) {
+  const out = [];
+  if (!fs.existsSync(dir)) return out;
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (ignoreDirs.has(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    if (ignorePaths.size > 0 && ignorePaths.has(path.resolve(full))) continue;
+    if (entry.isDirectory()) {
+      out.push(...walkFiles(full, ignoreDirs, ignorePaths));
+    } else if (entry.isFile()) {
+      out.push(full);
+    }
+  }
+  return out;
+}

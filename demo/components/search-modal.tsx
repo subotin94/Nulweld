@@ -1,0 +1,387 @@
+import { createToken, signal, useInject, useSignal, useEffect, useRef } from '@nulweld/web';
+import type { Signal } from '@nulweld/web';
+import { useRouter } from '@nulweld/router';
+import { useI18n } from '@nulweld/i18n';
+import { RcBadge, RcIcon } from '@nulweld/ui';
+import { DOC_ARTICLES } from '../data/docs.ts';
+import { COMPONENTS_CATALOG } from '../data/components-catalog.ts';
+import { NULWELD_PACKAGES } from '../data/packages.ts';
+
+export interface SearchService {
+  readonly open: Signal<boolean>;
+  readonly query: Signal<string>;
+  openSearch: () => void;
+  closeSearch: () => void;
+  toggleSearch: () => void;
+}
+
+export const SEARCH_TOKEN = createToken<SearchService>('nulweld.demo.search');
+
+export function createSearchService(): SearchService {
+  const open = signal(false);
+  const query = signal('');
+  return {
+    open,
+    query,
+    openSearch() {
+      open.value = true;
+    },
+    closeSearch() {
+      open.value = false;
+      query.value = '';
+    },
+    toggleSearch() {
+      if (open.value) {
+        open.value = false;
+        query.value = '';
+      } else {
+        open.value = true;
+      }
+    },
+  };
+}
+
+export function useSearch(): SearchService {
+  return useInject(SEARCH_TOKEN);
+}
+
+export interface SearchEntry {
+  readonly id: string;
+  readonly group: 'Docs' | 'Components' | 'Playground' | 'Packages';
+  readonly title: string;
+  readonly subtitle: string;
+  readonly to: string;
+  readonly icon: string;
+  readonly badge?: string;
+  readonly keywords: string;
+}
+
+const PLAYGROUND_ENTRIES: readonly SearchEntry[] = [
+  {
+    id: 'lab-signals',
+    group: 'Playground',
+    title: 'Signals DAG Visualizer',
+    subtitle: 'Interactive signal(), computed(), effect() & batch() dependency graph',
+    to: '/playground?tab=signals',
+    icon: 'zap',
+    badge: 'Lab',
+    keywords: 'signals computed effect batch dag visualizer reactivity',
+  },
+  {
+    id: 'lab-schema',
+    group: 'Playground',
+    title: 'Schema & DTO Validator',
+    subtitle: 'Live @nulweld/schema plainToInstance, validate & JSON Schema lab',
+    to: '/playground?tab=schema',
+    icon: 'shield',
+    badge: 'Lab',
+    keywords: 'schema dto validator class-validator json schema standard schema',
+  },
+  {
+    id: 'lab-tokens',
+    group: 'Playground',
+    title: '775-Token Theme Explorer',
+    subtitle: 'Search, filter & copy all 775 @nulweld/styles Fluent CSS custom properties',
+    to: '/playground?tab=tokens',
+    icon: 'palette',
+    badge: '775 Tokens',
+    keywords: 'tokens theme fluent css variables dark light swatches color spacing',
+  },
+  {
+    id: 'lab-arch',
+    group: 'Playground',
+    title: '12-Package Architecture Graph',
+    subtitle: 'Interactive dependency & runtime boundary explorer for all 12 packages',
+    to: '/playground?tab=architecture',
+    icon: 'layers',
+    badge: '12 Pkgs',
+    keywords: 'architecture packages dependency graph browser node boundaries',
+  },
+];
+
+function buildSearchIndex(): SearchEntry[] {
+  const entries: SearchEntry[] = [];
+
+  for (const doc of DOC_ARTICLES) {
+    entries.push({
+      id: `doc-${doc.slug}`,
+      group: 'Docs',
+      title: doc.title,
+      subtitle: doc.summary,
+      to: `/docs/${doc.slug}`,
+      icon: doc.icon,
+      badge: doc.category,
+      keywords: `${doc.slug} ${doc.title} ${doc.category} ${doc.badge} ${doc.summary}`.toLowerCase(),
+    });
+    for (const sec of doc.sections) {
+      entries.push({
+        id: `doc-${doc.slug}-${sec.id}`,
+        group: 'Docs',
+        title: `${doc.title} — ${sec.heading}`,
+        subtitle: sec.paragraphs[0] ?? doc.summary,
+        to: `/docs/${doc.slug}#${sec.id}`,
+        icon: 'file-text',
+        badge: doc.title,
+        keywords: `${doc.slug} ${sec.id} ${sec.heading} ${doc.title}`.toLowerCase(),
+      });
+    }
+  }
+
+  for (const comp of COMPONENTS_CATALOG) {
+    entries.push({
+      id: `comp-${comp.slug}`,
+      group: 'Components',
+      title: `${comp.title} (${comp.symbol})`,
+      subtitle: comp.summary,
+      to: `/components/${comp.slug}`,
+      icon: 'cube',
+      badge: comp.isNew ? 'New' : comp.category,
+      keywords: `${comp.slug} ${comp.symbol} ${comp.title} ${comp.category} ${comp.hostSelector} ${comp.summary}`.toLowerCase(),
+    });
+  }
+
+  for (const lab of PLAYGROUND_ENTRIES) {
+    entries.push(lab);
+  }
+
+  for (const pkg of NULWELD_PACKAGES) {
+    entries.push({
+      id: `pkg-${pkg.id}`,
+      group: 'Packages',
+      title: pkg.name,
+      subtitle: pkg.summary,
+      to: pkg.routeLink || `/docs/${pkg.docSlug}`,
+      icon: pkg.icon,
+      badge: pkg.runtime,
+      keywords: `${pkg.id} ${pkg.name} ${pkg.layer} ${pkg.keyExports.join(' ')} ${pkg.summary}`.toLowerCase(),
+    });
+  }
+
+  return entries;
+}
+
+export const SEARCH_INDEX: readonly SearchEntry[] = buildSearchIndex();
+
+export function filterSearchEntries(rawQuery: string): SearchEntry[] {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) {
+    // Curated starter set across all 4 groups
+    return [
+      ...SEARCH_INDEX.filter((e) => e.id === 'doc-getting-started' || e.id === 'doc-core-signals'),
+      ...SEARCH_INDEX.filter((e) => e.id === 'comp-autocomplete' || e.id === 'comp-datepicker' || e.id === 'comp-tree' || e.id === 'comp-virtual-scroll'),
+      ...PLAYGROUND_ENTRIES,
+    ];
+  }
+
+  const terms = q.split(/\s+/).filter(Boolean);
+  const scored: Array<{ entry: SearchEntry; score: number }> = [];
+
+  for (const entry of SEARCH_INDEX) {
+    const titleLow = entry.title.toLowerCase();
+    const matchAll = terms.every((term) => titleLow.includes(term) || entry.keywords.includes(term));
+    if (!matchAll) continue;
+    let score = 0;
+    if (titleLow.startsWith(q)) score += 100;
+    else if (titleLow.includes(q)) score += 60;
+    if (entry.group === 'Components') score += 10;
+    if (entry.group === 'Docs' && !entry.to.includes('#')) score += 15;
+    if (entry.group === 'Playground') score += 12;
+    scored.push({ entry, score });
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, 14).map((s) => s.entry);
+}
+
+export function SearchModal() {
+  const search = useSearch();
+  const router = useRouter();
+  const { t } = useI18n();
+  const activeIdx = useSignal(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Clear pending hash-scroll timer on unmount
+  useEffect(() => {
+    return () => {
+      if (scrollTimerRef.current !== null) {
+        clearTimeout(scrollTimerRef.current);
+        scrollTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Global Ctrl+K / Cmd+K shortcut
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    const onGlobalKey = (ev: KeyboardEvent) => {
+      const key = (ev.key || '').toLowerCase();
+      if ((ev.ctrlKey || ev.metaKey) && key === 'k') {
+        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        search.toggleSearch();
+      } else if (key === 'escape' && search.open.peek()) {
+        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        search.closeSearch();
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => {
+      if (typeof window.removeEventListener === 'function') {
+        window.removeEventListener('keydown', onGlobalKey);
+      }
+    };
+  }, []);
+
+  // Focus input whenever modal opens
+  useEffect(() => {
+    if (search.open.value) {
+      activeIdx.value = 0;
+      const el = inputRef.current;
+      if (el && typeof el.focus === 'function') {
+        el.focus();
+      }
+    }
+  }, [search.open.value]);
+
+  if (!search.open.value) return null;
+
+  const results = filterSearchEntries(search.query.value);
+  const safeIdx = results.length > 0 ? Math.min(activeIdx.value, results.length - 1) : -1;
+
+  const selectEntry = (entry: SearchEntry) => {
+    search.closeSearch();
+    const [pathPart, hashPart] = entry.to.split('#');
+    router.push(pathPart);
+    if (hashPart && typeof document !== 'undefined') {
+      if (scrollTimerRef.current !== null) {
+        clearTimeout(scrollTimerRef.current);
+      }
+      scrollTimerRef.current = setTimeout(() => {
+        scrollTimerRef.current = null;
+        const target = document.getElementById(hashPart);
+        if (target && typeof target.scrollIntoView === 'function') {
+          target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }, 60);
+    }
+  };
+
+  const handleInputKeyDown = (ev: KeyboardEvent) => {
+    const key = ev.key || '';
+    if (key === 'Escape') {
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      search.closeSearch();
+    } else if (key === 'ArrowDown' && results.length > 0) {
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      activeIdx.value = (safeIdx + 1) % results.length;
+    } else if (key === 'ArrowUp' && results.length > 0) {
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      activeIdx.value = (safeIdx - 1 + results.length) % results.length;
+    } else if (key === 'Enter' && safeIdx >= 0 && results[safeIdx]) {
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      selectEntry(results[safeIdx]);
+    }
+  };
+
+  return (
+    <div
+      class="nw-search-backdrop"
+      role="presentation"
+      onClick={(ev: MouseEvent) => {
+        if (ev.target === ev.currentTarget) search.closeSearch();
+      }}
+    >
+      <div
+        class="nw-search-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('SITE.SEARCH_TITLE')}
+      >
+        <div class="nw-search-input-row">
+          <RcIcon name="search" size="18px" status="secondary" />
+          <input
+            ref={inputRef}
+            type="search"
+            class="nw-search-input"
+            value={search.query.value}
+            placeholder={t('SITE.SEARCH_PLACEHOLDER')}
+            aria-label={t('SITE.SEARCH_TITLE')}
+            aria-controls="nw-search-results"
+            aria-activedescendant={safeIdx >= 0 && results[safeIdx] ? `nw-sr-${results[safeIdx].id}` : undefined}
+            onInput={(ev: Event) => {
+              const target = ev.target as { value?: string } | null;
+              search.query.value = target?.value ?? '';
+              activeIdx.value = 0;
+            }}
+            onKeyDown={handleInputKeyDown}
+          />
+          <button
+            type="button"
+            class="nw-search-esc"
+            onClick={() => search.closeSearch()}
+            aria-label={t('SITE.SEARCH_HINT_CLOSE')}
+          >
+            ESC
+          </button>
+        </div>
+
+        <div id="nw-search-results" class="nw-search-results" role="listbox" aria-label={t('SITE.SEARCH_TITLE')}>
+          {results.length === 0 ? (
+            <div class="nw-search-empty">{t('SITE.SEARCH_EMPTY')}</div>
+          ) : (
+            results.map((item, idx) => {
+              const isActive = idx === safeIdx;
+              return (
+                <button
+                  key={item.id}
+                  id={`nw-sr-${item.id}`}
+                  type="button"
+                  role="option"
+                  aria-selected={isActive ? 'true' : 'false'}
+                  class={isActive ? 'nw-search-item nw-search-item--active' : 'nw-search-item'}
+                  onMouseEnter={() => {
+                    activeIdx.value = idx;
+                  }}
+                  onClick={() => selectEntry(item)}
+                >
+                  <span class="nw-search-item-icon">
+                    <RcIcon name={item.icon} size="16px" status={isActive ? 'primary' : 'secondary'} />
+                  </span>
+                  <span class="nw-search-item-body">
+                    <span class="nw-search-item-title">{item.title}</span>
+                    <span class="nw-search-item-sub">{item.subtitle}</span>
+                  </span>
+                  <span class="nw-search-item-meta">
+                    <RcBadge
+                      size="sm"
+                      variant={item.badge === 'New' ? 'filled' : 'outline'}
+                      status={item.badge === 'New' ? 'success' : item.group === 'Components' ? 'primary' : 'default'}
+                    >
+                      {item.badge || item.group}
+                    </RcBadge>
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+
+        <div class="nw-search-footer">
+          <span class="nw-search-hint">
+            <kbd class="nw-kbd">↑</kbd>
+            <kbd class="nw-kbd">↓</kbd>
+            <span>{t('SITE.SEARCH_HINT_NAV')}</span>
+          </span>
+          <span class="nw-search-hint">
+            <kbd class="nw-kbd">↵</kbd>
+            <span>{t('SITE.SEARCH_HINT_OPEN')}</span>
+          </span>
+          <span class="nw-search-hint">
+            <kbd class="nw-kbd">Esc</kbd>
+            <span>{t('SITE.SEARCH_HINT_CLOSE')}</span>
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}

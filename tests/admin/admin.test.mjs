@@ -1,0 +1,2678 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {
+  AdminModule,
+  AdminSecurityError,
+  AdminService,
+  assertSafeComponentUrl,
+  createAdminController,
+  defineAdminResource,
+  renderAdminHtml,
+} from '../../packages/admin/index.js';
+import {
+  createAdminApiClient,
+  fromDateTimeLocalValue,
+  loadExtensionModule,
+  mountAdminApp,
+  mountExtensionComponent,
+  sanitizeComponentUrl,
+  toDateTimeLocalValue,
+} from '../../packages/admin/client/admin-app.js';
+import {
+  AuthGuard,
+  AuthModule,
+  JwtService,
+  OrmModule,
+  RequireRoles,
+  createServer,
+  defineModule,
+} from '../../packages/server/index.js';
+import { createTestingModule } from '../../packages/server/testing.js';
+import {
+  DataSource,
+  col,
+  defineEntity,
+  subscribeOrmQueries,
+} from '../../packages/orm/index.js';
+
+// ============================================================================
+// Test Entities
+// ============================================================================
+
+const CustomerEntity = defineEntity({
+  name: 'Customer',
+  table: 'customers',
+  columns: {
+    id: col.uuid().primaryKey().generated('uuidv7'),
+    name: col.varchar(120).notNull(),
+    email: col.varchar(160).notNull().unique(),
+    secretNote: col.text().nullable(), // hidden in Admin config (NOT ORM select:false)
+    active: col.boolean().default(true),
+    createdAt: col.createdAt(),
+    updatedAt: col.updatedAt(),
+  },
+});
+
+const UserEntity = defineEntity({
+  name: 'User',
+  table: 'users',
+  columns: {
+    id: col.uuid().primaryKey().generated('uuidv7'),
+    email: col.varchar(160).notNull().unique(),
+    fullName: col.varchar(120).notNull(),
+    role: col.enum(['ADMIN', 'OPERATOR', 'VIEWER']).default('VIEWER'),
+    // Hidden ONLY via Admin hiddenFields (NOT .select(false) on ORM!) to verify SQL projection exclusion
+    passwordHash: col.varchar(255).default('hash_default'),
+    // Hidden via ORM .select(false) AND Admin hiddenFields
+    refreshTokenHash: col.varchar(255).nullable().select(false),
+    apiSecret: col.varchar(128).default('top_secret_api_key'),
+    mfaEnabled: col.boolean().default(true),
+    avatarUrl: col.varchar(255).nullable(),
+    createdBy: col.varchar(64).nullable(),
+    createdAt: col.createdAt(),
+    updatedAt: col.updatedAt(),
+    deletedAt: col.deletedAt(),
+  },
+});
+
+const OrderEntity = defineEntity({
+  name: 'Order',
+  table: 'orders',
+  columns: {
+    id: col.uuid().primaryKey().generated('uuidv7'),
+    orderNumber: col.varchar(32).notNull().unique(),
+    status: col.enum(['draft', 'confirmed', 'shipped', 'cancelled']).default('draft'),
+    totalAmount: col.decimal(12, 2).default('0.00'),
+    notes: col.text().nullable(),
+    createdAt: col.createdAt(),
+    updatedAt: col.updatedAt(),
+    deletedAt: col.deletedAt(),
+  },
+  relations: (r) => ({
+    customer: r.manyToOne(() => CustomerEntity, { foreignKey: 'customerId' }),
+    secretVault: r.manyToOne(() => SecretVaultEntity, { foreignKey: 'secretVaultId' }),
+  }),
+});
+
+// Entity WITHOUT soft-delete for testing hard-delete behavior
+const TagEntity = defineEntity({
+  name: 'Tag',
+  table: 'tags',
+  columns: {
+    id: col.int().primaryKey().autoIncrement(),
+    name: col.varchar(50).notNull(),
+    color: col.varchar(32).default('blue'),
+  },
+});
+
+// Deliberately UNREGISTERED entity that exists in DB — must NEVER be reachable via Admin!
+const SecretVaultEntity = defineEntity({
+  name: 'SecretVault',
+  table: 'secret_vaults',
+  columns: {
+    id: col.uuid().primaryKey().generated('uuidv7'),
+    label: col.varchar(80).notNull(),
+    masterKey: col.varchar(255).notNull(),
+  },
+});
+
+// ============================================================================
+// Helper: Build full Admin test app with JWT RBAC, hooks, actions & audit log
+// ============================================================================
+
+const JWT_SECRET = 'test-admin-jwt-secret-key-0123456789';
+
+async function createAdminFixture(extraOptions = {}) {
+  /** @type {any[]} */
+  const auditLog = [];
+  /** @type {string[]} */
+  const hookEvents = [];
+
+  const hasPerm = (ctx, perm) => {
+    const perms = ctx?.user?.permissions;
+    return Array.isArray(perms) && (perms.includes('*') || perms.includes(perm));
+  };
+
+  const userResource = defineAdminResource(UserEntity, {
+    label: 'Users',
+    icon: 'users',
+    displayField: 'email',
+    // Explicitly test hiddenFields (including ones mistakenly mentioned in listColumns/fields/searchableFields!)
+    hiddenFields: ['passwordHash', 'refreshTokenHash', 'apiSecret'],
+    readOnlyFields: ['id', 'role', 'createdBy', 'createdAt', 'updatedAt'],
+    searchableFields: ['email', 'fullName', 'passwordHash'], // passwordHash MUST be stripped!
+    listColumns: ['email', 'fullName', 'role', 'mfaEnabled', 'passwordHash', 'createdAt'], // passwordHash MUST be stripped!
+    permissions: {
+      canView: (ctx) => hasPerm(ctx, 'admin.users.read'),
+      canCreate: (ctx) => hasPerm(ctx, 'admin.users.write'),
+      canEdit: (ctx) => hasPerm(ctx, 'admin.users.write'),
+      canDelete: (ctx) => hasPerm(ctx, 'admin.users.delete'),
+      canRestore: (ctx) => hasPerm(ctx, 'admin.users.restore'),
+    },
+    hooks: {
+      beforeCreate: async (data, ctx) => {
+        hookEvents.push('beforeCreate');
+        return { ...data, createdBy: ctx.user?.id || 'system' };
+      },
+      afterCreate: async (record) => {
+        hookEvents.push(`afterCreate:${record.email}`);
+      },
+      beforeUpdate: async (data) => {
+        hookEvents.push('beforeUpdate');
+        return data;
+      },
+      afterUpdate: async (record, _ctx, before) => {
+        hookEvents.push(`afterUpdate:${before.fullName}->${record.fullName}`);
+      },
+      beforeDelete: async (record) => {
+        hookEvents.push(`beforeDelete:${record.email}`);
+      },
+      afterDelete: async (record) => {
+        hookEvents.push(`afterDelete:${record.email}`);
+      },
+      beforeRestore: async (record) => {
+        hookEvents.push(`beforeRestore:${record.email}`);
+      },
+      afterRestore: async (record) => {
+        hookEvents.push(`afterRestore:${record.email}`);
+      },
+    },
+    actions: [
+      {
+        id: 'reset-mfa',
+        label: 'Reset MFA',
+        scope: 'row',
+        confirm: 'Reset MFA for this user?',
+        permission: (ctx) => hasPerm(ctx, 'admin.users.mfa'),
+        handler: async ({ id, record, repository, payload }) => {
+          assert.equal('passwordHash' in record, false, 'Action handler record must not expose hiddenFields');
+          assert.equal('apiSecret' in record, false);
+          await repository.update(id, { mfaEnabled: false });
+          return { reset: true, reason: payload?.reason || 'admin' };
+        },
+      },
+      {
+        id: 'bulk-disable-mfa',
+        label: 'Disable MFA (Bulk)',
+        scope: 'bulk',
+        confirm: 'Disable MFA for all selected users?',
+        handler: async ({ ids, records, repository }) => {
+          for (const rec of records) {
+            assert.equal('passwordHash' in rec, false);
+            await repository.update(rec.id, { mfaEnabled: false });
+          }
+          return { updated: ids.length };
+        },
+      },
+    ],
+    fields: {
+      role: { widget: 'select', options: ['ADMIN', 'OPERATOR', 'VIEWER'] },
+      avatarUrl: { cellComponent: '/admin-custom/avatar-cell.js', inputComponent: '/admin-custom/avatar-input.js' },
+      passwordHash: { label: 'SHOULD NEVER APPEAR' }, // must be purged from metadata
+    },
+  });
+
+  const customerResource = defineAdminResource(CustomerEntity, {
+    label: 'Customers',
+    displayField: 'name',
+    hiddenFields: ['secretNote'],
+    permissions: {
+      canView: (ctx) => hasPerm(ctx, 'admin.customers.read'),
+      canCreate: (ctx) => hasPerm(ctx, 'admin.customers.write'),
+      canEdit: (ctx) => hasPerm(ctx, 'admin.customers.write'),
+      canDelete: (ctx) => hasPerm(ctx, 'admin.customers.delete'),
+    },
+  });
+
+  const orderResource = defineAdminResource(OrderEntity, {
+    label: 'Orders',
+    searchableFields: ['orderNumber', 'notes'],
+    permissions: {
+      canView: (ctx) => hasPerm(ctx, 'admin.orders.read'),
+      canCreate: (ctx) => hasPerm(ctx, 'admin.orders.write'),
+      canEdit: (ctx) => hasPerm(ctx, 'admin.orders.write'),
+      canDelete: (ctx) => hasPerm(ctx, 'admin.orders.delete'),
+      canRestore: (ctx) => hasPerm(ctx, 'admin.orders.write'),
+    },
+  });
+
+  const mod = await createTestingModule({
+    imports: [
+      AuthModule.forRoot({
+        jwt: { secret: JWT_SECRET, algorithm: 'HS256', expiresIn: '1h' },
+      }),
+      OrmModule.forRoot({
+        type: 'sqlite',
+        database: ':memory:',
+        synchronize: true,
+        entities: [CustomerEntity, UserEntity, OrderEntity, TagEntity, SecretVaultEntity],
+      }),
+      AdminModule.forRoot({
+        path: '/admin',
+        title: 'Nulweld Admin Test',
+        authGuard: AuthGuard,
+        onAudit: async (entry) => {
+          auditLog.push(entry);
+        },
+        resources: [userResource, customerResource, orderResource, TagEntity],
+        pages: [
+          {
+            id: 'overview',
+            label: 'Dashboard',
+            component: '/admin-custom/dashboard-page.js',
+          },
+          {
+            id: 'super-only',
+            label: 'Super Admin Ops',
+            component: '/admin-custom/super-ops.js',
+            permission: (ctx) => hasPerm(ctx, 'admin.super'),
+          },
+        ],
+        ...extraOptions,
+      }),
+    ],
+  }).compile();
+
+  const jwt = mod.get(JwtService);
+  const ds = mod.get(DataSource);
+
+  const signToken = (user) => `Bearer ${jwt.sign(user)}`;
+
+  const tokens = {
+    admin: signToken({
+      id: 'usr-admin-1',
+      email: 'root@nulweld.dev',
+      role: 'ADMIN',
+      passwordHash: 'should-never-leak-into-meta-or-audit',
+      permissions: ['*'],
+    }),
+    operator: signToken({
+      id: 'usr-op-1',
+      email: 'op@nulweld.dev',
+      role: 'OPERATOR',
+      permissions: ['admin.users.read', 'admin.users.write', 'admin.orders.read', 'admin.orders.write', 'admin.customers.read'],
+    }),
+    viewer: signToken({
+      id: 'usr-view-1',
+      email: 'viewer@nulweld.dev',
+      role: 'VIEWER',
+      permissions: ['admin.users.read', 'admin.orders.read'],
+    }),
+    restricted: signToken({
+      id: 'usr-none-1',
+      email: 'nobody@nulweld.dev',
+      role: 'GUEST',
+      permissions: [],
+    }),
+  };
+
+  // Seed initial records across all entities (including unregistered SecretVaultEntity!)
+  const vault = await ds.getRepository(SecretVaultEntity).insert({
+    label: 'Root HSM',
+    masterKey: 'ULTRA_SECRET_MASTER_KEY_999',
+  });
+
+  const customerA = await ds.getRepository(CustomerEntity).insert({
+    name: 'Acme Industries',
+    email: 'billing@acme.test',
+    secretNote: 'INTERNAL_CREDIT_RISK_SECRET',
+    active: true,
+  });
+
+  const customerB = await ds.getRepository(CustomerEntity).insert({
+    name: 'Globex Corp',
+    email: 'ap@globex.test',
+    secretNote: 'CONFIDENTIAL_DISCOUNT_TIER',
+    active: false,
+  });
+
+  const userAlice = await ds.getRepository(UserEntity).insert({
+    email: 'alice@nulweld.dev',
+    fullName: 'Alice Anderson',
+    role: 'ADMIN',
+    passwordHash: 'scrypt$alice_super_secret_hash',
+    refreshTokenHash: 'refresh_alice_secret',
+    apiSecret: 'alice_private_api_secret',
+    mfaEnabled: true,
+  });
+
+  const userBob = await ds.getRepository(UserEntity).insert({
+    email: 'bob@nulweld.dev',
+    fullName: 'Bob Builder',
+    role: 'OPERATOR',
+    passwordHash: 'scrypt$bob_super_secret_hash',
+    refreshTokenHash: 'refresh_bob_secret',
+    apiSecret: 'bob_private_api_secret',
+    mfaEnabled: true,
+  });
+
+  const userCharlie = await ds.getRepository(UserEntity).insert({
+    email: 'charlie@nulweld.dev',
+    fullName: 'Charlie Chaplin',
+    role: 'VIEWER',
+    passwordHash: 'scrypt$charlie_super_secret_hash',
+    refreshTokenHash: 'refresh_charlie_secret',
+    apiSecret: 'charlie_private_api_secret',
+    mfaEnabled: false,
+  });
+
+  const order1 = await ds.getRepository(OrderEntity).insert({
+    orderNumber: 'ORD-1001',
+    status: 'confirmed',
+    totalAmount: '250.00',
+    notes: 'Priority freight',
+    customerId: customerA.id,
+    secretVaultId: vault.id,
+  });
+
+  const order2 = await ds.getRepository(OrderEntity).insert({
+    orderNumber: 'ORD-1002',
+    status: 'shipped',
+    totalAmount: '890.50',
+    notes: 'Standard parcel',
+    customerId: customerB.id,
+  });
+
+  const order3 = await ds.getRepository(OrderEntity).insert({
+    orderNumber: 'ORD-1003',
+    status: 'draft',
+    totalAmount: '45.00',
+    notes: 'Priority review needed',
+    customerId: customerA.id,
+  });
+
+  const tag1 = await ds.getRepository(TagEntity).insert({ name: 'Urgent', color: 'red' });
+
+  return {
+    mod,
+    ds,
+    tokens,
+    auditLog,
+    hookEvents,
+    seeded: { vault, customerA, customerB, userAlice, userBob, userCharlie, order1, order2, order3, tag1 },
+  };
+}
+
+// ============================================================================
+// 1. Mandatory authGuard & Bootstrap Security Invariants
+// ============================================================================
+
+describe('@nulweld/admin — Bootstrap & Security Invariants', () => {
+  it('throws AdminSecurityError if authGuard is omitted', () => {
+    assert.throws(
+      () => AdminModule.forRoot({ resources: [TagEntity] }),
+      (err) => err instanceof AdminSecurityError && err.code === 'ADMIN_MISSING_AUTH_GUARD'
+    );
+    assert.throws(
+      () => AdminModule.forRoot(),
+      (err) => err instanceof AdminSecurityError && err.code === 'ADMIN_MISSING_AUTH_GUARD'
+    );
+  });
+
+  it('throws AdminSecurityError if authGuard is invalid', () => {
+    assert.throws(
+      () => AdminModule.forRoot({ authGuard: /** @type {any} */ ({}) }),
+      (err) => err instanceof AdminSecurityError && err.code === 'ADMIN_INVALID_AUTH_GUARD'
+    );
+    assert.throws(
+      () => AdminModule.forRoot({ authGuard: [] }),
+      (err) => err instanceof AdminSecurityError && err.code === 'ADMIN_INVALID_AUTH_GUARD'
+    );
+  });
+
+  it('refuses allowUnauthenticatedDevOnly: true when NODE_ENV === "production"', async () => {
+    const prevEnv = process.env.NODE_ENV;
+    try {
+      process.env.NODE_ENV = 'production';
+      assert.throws(
+        () =>
+          AdminModule.forRoot({
+            allowUnauthenticatedDevOnly: true,
+            resources: [TagEntity],
+          }),
+        (err) => err instanceof AdminSecurityError && err.code === 'ADMIN_PROD_UNAUTHENTICATED_FORBIDDEN'
+      );
+
+      // Also verify onModuleInit catches NODE_ENV flipped to production AFTER forRoot()
+      process.env.NODE_ENV = 'development';
+      const dynamicMod = AdminModule.forRoot({
+        allowUnauthenticatedDevOnly: true,
+        resources: [TagEntity],
+      });
+      process.env.NODE_ENV = 'production';
+      const AppMod = defineModule({
+        name: 'ProdFlipApp',
+        imports: [
+          OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: false, entities: [TagEntity] }),
+          dynamicMod,
+        ],
+      });
+      await assert.rejects(
+        () => createServer(AppMod, { accessLog: false }),
+        (err) => err instanceof AdminSecurityError && err.code === 'ADMIN_PROD_UNAUTHENTICATED_FORBIDDEN'
+      );
+    } finally {
+      if (prevEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  it('allows allowUnauthenticatedDevOnly: true outside production', async () => {
+    const prevEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'test';
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [TagEntity],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const res = await mod.request('/admin/api/meta');
+      assert.equal(res.status, 200);
+      assert.equal(res.json.resources.length, 1);
+      assert.equal(res.json.resources[0].slug, 'tags');
+    } finally {
+      await mod.close();
+      if (prevEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  it('supports plain function authGuard, guard instances, and guard arrays', async () => {
+    const fnGuard = (ctx) => {
+      if (ctx.getHeader('x-admin-key') !== 'secret-pass') return false;
+      ctx.user = { id: 'fn-admin', role: 'ADMIN' };
+      return true;
+    };
+
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+        AdminModule.forRoot({
+          authGuard: [fnGuard, RequireRoles('ADMIN')],
+          resources: [TagEntity],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const denied = await mod.request('/admin/api/meta');
+      assert.equal(denied.status, 403);
+
+      const ok = await mod.request('/admin/api/meta', {
+        headers: { 'x-admin-key': 'secret-pass' },
+      });
+      assert.equal(ok.status, 200);
+      assert.equal(ok.json.user.id, 'fn-admin');
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('rejects unsafe slugs, hidden primary keys, and unsafe component URLs at config time', () => {
+    assert.throws(
+      () =>
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [defineAdminResource(TagEntity, { slug: '../etc/passwd' })],
+        }),
+      AdminSecurityError
+    );
+
+    assert.throws(
+      () =>
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [defineAdminResource(TagEntity, { hiddenFields: ['id'] })],
+        }),
+      AdminSecurityError
+    );
+
+    assert.throws(
+      () =>
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [
+            defineAdminResource(TagEntity, {
+              fields: { name: { cellComponent: 'javascript:alert(1)' } },
+            }),
+          ],
+        }),
+      AdminSecurityError
+    );
+
+    assert.throws(
+      () =>
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [TagEntity],
+          pages: [{ id: 'bad', label: 'Bad', component: 'https://evil.example/xss.js' }],
+        }),
+      AdminSecurityError
+    );
+  });
+});
+
+// ============================================================================
+// 2. Explicit Resource Opt-In, hiddenFields SQL/JSON/Meta, readOnlyFields
+// ============================================================================
+
+describe('@nulweld/admin — Opt-In Registry, hiddenFields, & readOnlyFields', () => {
+  it('returns 401 when unauthenticated on all Admin API routes', async () => {
+    const { mod } = await createAdminFixture();
+    try {
+      for (const path of [
+        '/admin/api/meta',
+        '/admin/api/resources/users',
+        '/admin/api/resources/tags',
+      ]) {
+        const res = await mod.request(path);
+        assert.equal(res.status, 401, `Expected 401 on ${path}`);
+      }
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('returns 404 for unregistered database entities and never leaks them via meta or relations', async () => {
+    const { mod, tokens, seeded } = await createAdminFixture();
+    try {
+      // Unregistered entity exists in SQLite (`secret_vaults`) but MUST return 404 across all verbs
+      const listRes = await mod.request('/admin/api/resources/secret_vaults', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(listRes.status, 404);
+
+      const getRes = await mod.request(`/admin/api/resources/secret_vaults/${seeded.vault.id}`, {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(getRes.status, 404);
+
+      const postRes = await mod.request('/admin/api/resources/secret_vaults', {
+        method: 'POST',
+        headers: { authorization: tokens.admin },
+        json: { label: 'Injected', masterKey: 'x' },
+      });
+      assert.equal(postRes.status, 404);
+
+      // Meta does NOT list secret_vaults
+      const metaRes = await mod.request('/admin/api/meta', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(metaRes.status, 200);
+      assert.equal(metaRes.text.includes('secret_vaults'), false);
+      assert.equal(metaRes.text.includes('SecretVault'), false);
+      assert.equal(metaRes.text.includes('ULTRA_SECRET_MASTER_KEY_999'), false);
+
+      // Order has relation to unregistered SecretVaultEntity — relationLabels MUST NOT query or leak it!
+      const orderRes = await mod.request(`/admin/api/resources/orders/${seeded.order1.id}`, {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(orderRes.status, 200);
+      assert.equal(orderRes.text.includes('Root HSM'), false);
+      assert.equal(orderRes.text.includes('ULTRA_SECRET_MASTER_KEY_999'), false);
+      // Registered Customer relation label IS resolved safely (without Customer's hidden secretNote!)
+      assert.equal(orderRes.json.relationLabels.customerId[seeded.customerA.id].label, 'Acme Industries');
+      assert.equal(orderRes.text.includes('INTERNAL_CREDIT_RISK_SECRET'), false);
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('excludes hiddenFields from SQL SELECT queries, API responses, metadata, sorting, and filtering', async () => {
+    const { mod, tokens, seeded } = await createAdminFixture();
+    /** @type {string[]} */
+    const executedSql = [];
+    const unsubscribe = subscribeOrmQueries((evt) => {
+      if (evt?.sql) executedSql.push(evt.sql);
+    });
+
+    try {
+      // 1. Metadata MUST NOT mention any hidden field anywhere
+      const metaRes = await mod.request('/admin/api/meta', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(metaRes.status, 200);
+      assert.equal(metaRes.text.includes('passwordHash'), false);
+      assert.equal(metaRes.text.includes('refreshTokenHash'), false);
+      assert.equal(metaRes.text.includes('apiSecret'), false);
+      assert.equal(metaRes.text.includes('SHOULD NEVER APPEAR'), false);
+      assert.equal(metaRes.text.includes('secretNote'), false);
+      // Actor summary must also strip passwordHash from JWT payload!
+      assert.equal(metaRes.text.includes('should-never-leak-into-meta-or-audit'), false);
+
+      // 2. List query SQL SELECT must NEVER include hidden column names, and JSON must exclude them
+      executedSql.length = 0;
+      const listRes = await mod.request('/admin/api/resources/users', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(listRes.status, 200);
+      assert.equal(listRes.json.items.length, 3);
+      for (const item of listRes.json.items) {
+        assert.equal('passwordHash' in item, false);
+        assert.equal('refreshTokenHash' in item, false);
+        assert.equal('apiSecret' in item, false);
+      }
+      assert.equal(listRes.text.includes('scrypt$alice_super_secret_hash'), false);
+      assert.equal(listRes.text.includes('alice_private_api_secret'), false);
+
+      const selectQueries = executedSql.filter((q) => /^SELECT\b/i.test(q));
+      assert.ok(selectQueries.length > 0, 'Expected SQL SELECT queries to be captured');
+      for (const sql of selectQueries) {
+        assert.equal(sql.includes('password_hash'), false, `SQL SELECT leaked password_hash: ${sql}`);
+        assert.equal(sql.includes('refresh_token_hash'), false, `SQL SELECT leaked refresh_token_hash: ${sql}`);
+        assert.equal(sql.includes('api_secret'), false, `SQL SELECT leaked api_secret: ${sql}`);
+      }
+
+      // 3. Single record GET SQL SELECT & JSON exclude hiddenFields
+      executedSql.length = 0;
+      const oneRes = await mod.request(`/admin/api/resources/users/${seeded.userAlice.id}`, {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(oneRes.status, 200);
+      assert.equal(oneRes.json.data.email, 'alice@nulweld.dev');
+      assert.equal('passwordHash' in oneRes.json.data, false);
+      assert.equal('apiSecret' in oneRes.json.data, false);
+      for (const sql of executedSql.filter((q) => /^SELECT\b/i.test(q))) {
+        assert.equal(sql.includes('password_hash'), false);
+        assert.equal(sql.includes('api_secret'), false);
+      }
+
+      // 4. Attempting to sort or filter by hiddenFields is strictly rejected (400)
+      const badSort = await mod.request('/admin/api/resources/users?sortBy=passwordHash', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(badSort.status, 400);
+
+      const badFilterBracket = await mod.request('/admin/api/resources/users?filter[apiSecret]=alice_private_api_secret', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(badFilterBracket.status, 400);
+
+      const badFilterJson = await mod.request(
+        `/admin/api/resources/users?filters=${encodeURIComponent(JSON.stringify({ passwordHash: 'x' }))}`,
+        { headers: { authorization: tokens.admin } }
+      );
+      assert.equal(badFilterJson.status, 400);
+
+      const badFilterDirect = await mod.request('/admin/api/resources/users?passwordHash=x', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(badFilterDirect.status, 400);
+    } finally {
+      unsubscribe();
+      await mod.close();
+    }
+  });
+
+  it('strips readOnlyFields & hiddenFields server-side on POST and PATCH without clobbering defaults', async () => {
+    const { mod, ds, tokens, seeded } = await createAdminFixture();
+    try {
+      // POST tries to escalate `role` (readOnly), forge `id` (readOnly), set `createdBy` (readOnly), and inject `passwordHash` (hidden)
+      const forgedId = '00000000-0000-4000-8000-000000000001';
+      const createRes = await mod.request('/admin/api/resources/users', {
+        method: 'POST',
+        headers: { authorization: tokens.admin },
+        json: {
+          id: forgedId,
+          email: 'dave@nulweld.dev',
+          fullName: 'Dave Developer',
+          role: 'ADMIN',
+          createdBy: 'spoofed-actor',
+          passwordHash: 'attacker_injected_hash',
+          apiSecret: 'attacker_secret',
+        },
+      });
+      assert.equal(createRes.status, 201);
+      assert.notEqual(createRes.json.data.id, forgedId, 'readOnly id must be stripped so DB generates it');
+      assert.equal(createRes.json.data.role, 'VIEWER', 'readOnly role must be stripped so default VIEWER applies');
+      assert.equal(createRes.json.data.createdBy, 'usr-admin-1', 'beforeCreate hook sets trusted server createdBy');
+      assert.equal('passwordHash' in createRes.json.data, false);
+      assert.equal('apiSecret' in createRes.json.data, false);
+
+      // Verify in raw DB that attacker-supplied hidden fields were NOT written
+      const rawRow = await ds.query('SELECT password_hash, api_secret, role FROM users WHERE id = ?', [
+        createRes.json.data.id,
+      ]);
+      assert.equal(rawRow.rows[0].password_hash, 'hash_default');
+      assert.equal(rawRow.rows[0].api_secret, 'top_secret_api_key');
+      assert.equal(rawRow.rows[0].role, 'VIEWER');
+
+      // PATCH tries to mutate readOnly `role` and hidden `apiSecret` alongside valid `fullName`
+      const patchRes = await mod.request(`/admin/api/resources/users/${createRes.json.data.id}`, {
+        method: 'PATCH',
+        headers: { authorization: tokens.admin },
+        json: {
+          id: forgedId,
+          fullName: 'Dave Senior',
+          role: 'ADMIN',
+          apiSecret: 'hacked_secret',
+        },
+      });
+      assert.equal(patchRes.status, 200);
+      assert.equal(patchRes.json.data.fullName, 'Dave Senior');
+      assert.equal(patchRes.json.data.role, 'VIEWER', 'PATCH must strip readOnly role');
+      assert.equal('apiSecret' in patchRes.json.data, false);
+
+      const rawAfterPatch = await ds.query('SELECT api_secret, role FROM users WHERE id = ?', [
+        createRes.json.data.id,
+      ]);
+      assert.equal(rawAfterPatch.rows[0].api_secret, 'top_secret_api_key');
+      assert.equal(rawAfterPatch.rows[0].role, 'VIEWER');
+
+      // PATCH on Order updating only `notes` MUST NOT clobber `status: 'confirmed'` back to default `'draft'`!
+      const orderPatch = await mod.request(`/admin/api/resources/orders/${seeded.order1.id}`, {
+        method: 'PATCH',
+        headers: { authorization: tokens.admin },
+        json: { notes: 'Updated freight instructions' },
+      });
+      assert.equal(orderPatch.status, 200);
+      assert.equal(orderPatch.json.data.notes, 'Updated freight instructions');
+      assert.equal(orderPatch.json.data.status, 'confirmed');
+    } finally {
+      await mod.close();
+    }
+  });
+});
+
+// ============================================================================
+// 3. Per-Resource RBAC Enforcement (Server 403s + Meta Reflection)
+// ============================================================================
+
+describe('@nulweld/admin — Per-Resource & Action RBAC', () => {
+  it('enforces canView/canCreate/canEdit/canDelete/canRestore and custom action permissions with 403 + reflects in meta', async () => {
+    const { mod, tokens, seeded } = await createAdminFixture();
+    try {
+      // Viewer meta reflects exact permissions & omits unauthorized actions and super-only page
+      const viewerMeta = await mod.request('/admin/api/meta', {
+        headers: { authorization: tokens.viewer },
+      });
+      assert.equal(viewerMeta.status, 200);
+      const usersMeta = viewerMeta.json.resources.find((r) => r.slug === 'users');
+      assert.deepEqual(usersMeta.permissions, {
+        canView: true,
+        canCreate: false,
+        canEdit: false,
+        canDelete: false,
+        canRestore: false,
+      });
+      assert.equal(usersMeta.actions.length, 0, 'Unauthorized actions must be hidden from viewer metadata');
+      assert.equal(viewerMeta.json.pages.some((p) => p.id === 'super-only'), false);
+      assert.equal(viewerMeta.json.pages.some((p) => p.id === 'overview'), true);
+
+      // Viewer CAN read users, CANNOT create/edit/delete/restore/run actions
+      assert.equal(
+        (await mod.request('/admin/api/resources/users', { headers: { authorization: tokens.viewer } })).status,
+        200
+      );
+      assert.equal(
+        (await mod.request('/admin/api/resources/users', {
+          method: 'POST',
+          headers: { authorization: tokens.viewer },
+          json: { email: 'x@y.dev', fullName: 'X' },
+        })).status,
+        403
+      );
+      assert.equal(
+        (await mod.request(`/admin/api/resources/users/${seeded.userBob.id}`, {
+          method: 'PATCH',
+          headers: { authorization: tokens.viewer },
+          json: { fullName: 'Blocked' },
+        })).status,
+        403
+      );
+      assert.equal(
+        (await mod.request(`/admin/api/resources/users/${seeded.userBob.id}`, {
+          method: 'DELETE',
+          headers: { authorization: tokens.viewer },
+        })).status,
+        403
+      );
+      assert.equal(
+        (await mod.request(`/admin/api/resources/users/${seeded.userBob.id}/restore`, {
+          method: 'POST',
+          headers: { authorization: tokens.viewer },
+        })).status,
+        403
+      );
+      assert.equal(
+        (await mod.request('/admin/api/resources/users/actions/reset-mfa', {
+          method: 'POST',
+          headers: { authorization: tokens.viewer },
+          json: { id: seeded.userBob.id },
+        })).status,
+        403
+      );
+
+      // Viewer lacks `admin.customers.read`: Orders GET must NOT resolve Customer relationLabels for viewer!
+      const viewerOrder = await mod.request(`/admin/api/resources/orders/${seeded.order1.id}`, {
+        headers: { authorization: tokens.viewer },
+      });
+      assert.equal(viewerOrder.status, 200);
+      assert.equal(viewerOrder.json.relationLabels.customerId, undefined);
+
+      // Restricted user (`canView: false`) gets 403 on list & single GET
+      assert.equal(
+        (await mod.request('/admin/api/resources/users', { headers: { authorization: tokens.restricted } })).status,
+        403
+      );
+      assert.equal(
+        (await mod.request(`/admin/api/resources/users/${seeded.userBob.id}`, {
+          headers: { authorization: tokens.restricted },
+        })).status,
+        403
+      );
+
+      // Operator CAN edit users and run bulk-disable-mfa (falls back to canEdit),
+      // CANNOT delete, restore, or run reset-mfa (requires admin.users.mfa)
+      assert.equal(
+        (await mod.request('/admin/api/resources/users/actions/reset-mfa', {
+          method: 'POST',
+          headers: { authorization: tokens.operator },
+          json: { id: seeded.userBob.id },
+        })).status,
+        403
+      );
+      assert.equal(
+        (await mod.request(`/admin/api/resources/users/${seeded.userBob.id}`, {
+          method: 'DELETE',
+          headers: { authorization: tokens.operator },
+        })).status,
+        403
+      );
+      const opBulkRes = await mod.request('/admin/api/resources/users/actions/bulk-disable-mfa', {
+        method: 'POST',
+        headers: { authorization: tokens.operator },
+        json: { ids: [seeded.userBob.id] },
+      });
+      assert.equal(opBulkRes.status, 200);
+    } finally {
+      await mod.close();
+    }
+  });
+});
+
+// ============================================================================
+// 4. Prototype Pollution & Path Traversal Safety
+// ============================================================================
+
+describe('@nulweld/admin — Prototype Pollution & Path Traversal Protection', () => {
+  it('blocks prototype pollution in JSON bodies, query strings, filters, and route params', async () => {
+    const { mod, tokens, seeded } = await createAdminFixture();
+    try {
+      // Raw JSON with __proto__
+      const protoBodyRes = await mod.fetch('/admin/api/resources/users', {
+        method: 'POST',
+        headers: {
+          authorization: tokens.admin,
+          'content-type': 'application/json',
+        },
+        body: '{"email":"p@r.dev","fullName":"P","__proto__":{"pollutedAdmin":true}}',
+      });
+      assert.equal(protoBodyRes.status, 400);
+      assert.equal(/** @type {any} */ ({}).pollutedAdmin, undefined);
+
+      // constructor.prototype payload
+      const ctorBodyRes = await mod.fetch(`/admin/api/resources/users/${seeded.userBob.id}`, {
+        method: 'PATCH',
+        headers: {
+          authorization: tokens.admin,
+          'content-type': 'application/json',
+        },
+        body: '{"constructor":{"prototype":{"pollutedAdmin":true}}}',
+      });
+      assert.equal(ctorBodyRes.status, 400);
+      assert.equal(/** @type {any} */ ({}).pollutedAdmin, undefined);
+
+      // Query string prototype pollution
+      const protoQuery = await mod.request('/admin/api/resources/users?__proto__[x]=1', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(protoQuery.status, 400);
+
+      const protoFilters = await mod.request(
+        `/admin/api/resources/users?filters=${encodeURIComponent('{"__proto__":{"x":1}}')}`,
+        { headers: { authorization: tokens.admin } }
+      );
+      assert.equal(protoFilters.status, 400);
+
+      // Route param prototype pollution
+      const protoSlug = await mod.request('/admin/api/resources/__proto__', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(protoSlug.status, 400);
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('blocks path traversal across API endpoints and static assets', async () => {
+    const { mod, tokens } = await createAdminFixture();
+    try {
+      const traversalAsset1 = await mod.request('/admin/assets/%2e%2e/package.json');
+      assert.equal(traversalAsset1.status, 403);
+
+      const traversalAsset2 = await mod.request('/admin/assets/..%2fpackage.json');
+      assert.equal(traversalAsset2.status, 403);
+
+      const traversalAsset3 = await mod.request('/admin/assets/..%5cpackage.json');
+      assert.equal(traversalAsset3.status, 403);
+
+      const traversalAssetLiteral = await mod.request('/admin/assets/../../../package.json');
+      assert.equal(traversalAssetLiteral.status, 403);
+
+      const dotfileAsset = await mod.request('/admin/assets/.env');
+      assert.equal(dotfileAsset.status, 403);
+
+      const unknownAsset = await mod.request('/admin/assets/does-not-exist.js');
+      assert.equal(unknownAsset.status, 404);
+
+      const traversalApiSlug = await mod.request('/admin/api/resources/..%2fsecret_vaults', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(traversalApiSlug.status, 400);
+
+      const traversalApiId = await mod.request('/admin/api/resources/users/..%2f..%2fetc', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(traversalApiId.status, 400);
+    } finally {
+      await mod.close();
+    }
+  });
+});
+
+// ============================================================================
+// 5. Full CRUD, Validation, Search, Sort, Filters, Pagination, Soft-Delete/Restore
+// ============================================================================
+
+describe('@nulweld/admin — Full CRUD, Querying, Soft-Delete & Hard-Delete', () => {
+  it('supports search, allowlisted sorting, column filters, pagination, and validation via entity.toSchema()', async () => {
+    const { mod, tokens } = await createAdminFixture();
+    try {
+      // Search across searchableFields (`orderNumber`, `notes`)
+      const searchRes = await mod.request('/admin/api/resources/orders?search=priority', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(searchRes.status, 200);
+      assert.equal(searchRes.json.total, 2);
+      assert.deepEqual(
+        searchRes.json.items.map((o) => o.orderNumber).sort(),
+        ['ORD-1001', 'ORD-1003']
+      );
+
+      // Column filter (`filter[status]=shipped`)
+      const filterRes = await mod.request('/admin/api/resources/orders?filter[status]=shipped', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(filterRes.status, 200);
+      assert.equal(filterRes.json.total, 1);
+      assert.equal(filterRes.json.items[0].orderNumber, 'ORD-1002');
+
+      // JSON filters param + boolean coercion on customers
+      const boolFilter = await mod.request(
+        `/admin/api/resources/customers?filters=${encodeURIComponent(JSON.stringify({ active: true }))}`,
+        { headers: { authorization: tokens.admin } }
+      );
+      assert.equal(boolFilter.status, 200);
+      assert.equal(boolFilter.json.total, 1);
+      assert.equal(boolFilter.json.items[0].name, 'Acme Industries');
+
+      // Sorting + Pagination
+      const page1 = await mod.request('/admin/api/resources/orders?sortBy=orderNumber&sortDir=DESC&page=1&pageSize=2', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(page1.status, 200);
+      assert.equal(page1.json.total, 3);
+      assert.equal(page1.json.totalPages, 2);
+      assert.deepEqual(
+        page1.json.items.map((o) => o.orderNumber),
+        ['ORD-1003', 'ORD-1002']
+      );
+
+      const page2 = await mod.request('/admin/api/resources/orders?sortBy=orderNumber&sortDir=DESC&page=2&pageSize=2', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(page2.status, 200);
+      assert.deepEqual(
+        page2.json.items.map((o) => o.orderNumber),
+        ['ORD-1001']
+      );
+
+      // Invalid sortBy / sortDir rejected with 400
+      assert.equal(
+        (await mod.request('/admin/api/resources/orders?sortBy=nonExistentCol', {
+          headers: { authorization: tokens.admin },
+        })).status,
+        400
+      );
+      assert.equal(
+        (await mod.request('/admin/api/resources/orders?sortDir=SIDEWAYS', {
+          headers: { authorization: tokens.admin },
+        })).status,
+        400
+      );
+
+      // Schema validation failure on POST (invalid enum + too-long varchar)
+      const invalidOrder = await mod.request('/admin/api/resources/orders', {
+        method: 'POST',
+        headers: { authorization: tokens.admin },
+        json: {
+          orderNumber: 'X'.repeat(40), // exceeds varchar(32)
+          status: 'bogus_status',
+        },
+      });
+      assert.equal(invalidOrder.status, 400);
+      assert.ok(Array.isArray(invalidOrder.json.issues) && invalidOrder.json.issues.length >= 2);
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('supports soft-delete, trash view (withDeleted/onlyDeleted), restore, and hard-delete', async () => {
+    const { mod, tokens, seeded } = await createAdminFixture();
+    try {
+      // Soft-delete User Bob
+      const delRes = await mod.request(`/admin/api/resources/users/${seeded.userBob.id}`, {
+        method: 'DELETE',
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(delRes.status, 200);
+      assert.equal(delRes.json.deleted, true);
+      assert.equal(delRes.json.soft, true);
+      assert.ok(delRes.json.data.deletedAt);
+
+      // Excluded from default list, visible with `withDeleted=true` and `onlyDeleted=true`
+      const activeList = await mod.request('/admin/api/resources/users', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(activeList.json.total, 2);
+      assert.equal(activeList.json.items.some((u) => u.id === seeded.userBob.id), false);
+
+      const trashList = await mod.request('/admin/api/resources/users?withDeleted=true', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(trashList.json.total, 3);
+      assert.equal(trashList.json.items.some((u) => u.id === seeded.userBob.id && u.deletedAt !== null), true);
+
+      const onlyDeleted = await mod.request('/admin/api/resources/users?onlyDeleted=true', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(onlyDeleted.json.total, 1);
+      assert.equal(onlyDeleted.json.items[0].id, seeded.userBob.id);
+
+      // Single GET hides soft-deleted row by default (404), reveals it with `withDeleted=true` (still excluding hiddenFields)
+      assert.equal(
+        (await mod.request(`/admin/api/resources/users/${seeded.userBob.id}`, {
+          headers: { authorization: tokens.admin },
+        })).status,
+        404
+      );
+      const deletedDetail = await mod.request(`/admin/api/resources/users/${seeded.userBob.id}?withDeleted=true`, {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(deletedDetail.status, 200);
+      assert.equal(deletedDetail.json.data.id, seeded.userBob.id);
+      assert.equal('passwordHash' in deletedDetail.json.data, false);
+
+      // Restore Bob
+      const restoreRes = await mod.request(`/admin/api/resources/users/${seeded.userBob.id}/restore`, {
+        method: 'POST',
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(restoreRes.status, 200);
+      assert.equal(restoreRes.json.restored, true);
+      assert.equal(restoreRes.json.data.deletedAt, null);
+
+      const afterRestore = await mod.request('/admin/api/resources/users', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(afterRestore.json.total, 3);
+
+      // Hard-delete entity WITHOUT deletedAt (`tags`)
+      const tagDel = await mod.request(`/admin/api/resources/tags/${seeded.tag1.id}`, {
+        method: 'DELETE',
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(tagDel.status, 200);
+      assert.equal(tagDel.json.deleted, true);
+      assert.equal(tagDel.json.soft, false);
+
+      const tagAfter = await mod.request(`/admin/api/resources/tags/${seeded.tag1.id}`, {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(tagAfter.status, 404);
+
+      // Restore on non-soft-deletable entity returns 400
+      const badRestore = await mod.request(`/admin/api/resources/tags/${seeded.tag1.id}/restore`, {
+        method: 'POST',
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(badRestore.status, 400);
+
+      // Malformed integer PK & non-object body rejected with 400
+      assert.equal(
+        (await mod.request('/admin/api/resources/tags/not-an-integer', {
+          headers: { authorization: tokens.admin },
+        })).status,
+        400
+      );
+      assert.equal(
+        (await mod.request('/admin/api/resources/tags', {
+          method: 'POST',
+          headers: { authorization: tokens.admin },
+          json: ['not', 'an', 'object'],
+        })).status,
+        400
+      );
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('supports standalone DataSource option and DI-injected custom guard classes from AppModule', async () => {
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      synchronize: true,
+      entities: [TagEntity],
+    });
+    await ds.initialize();
+    await ds.getRepository(TagEntity).insert({ name: 'Priority', color: 'amber' });
+
+    class ApiKeyValidator {
+      isValid(key) {
+        return key === 'di-guard-token';
+      }
+    }
+
+    class CustomAppAdminGuard {
+      static inject = [ApiKeyValidator];
+      constructor(validator) {
+        this.validator = validator;
+      }
+      canActivate(ctx) {
+        if (!this.validator.isValid(ctx.getHeader('x-api-key'))) return false;
+        ctx.user = { id: 'di-admin', role: 'ADMIN' };
+        return true;
+      }
+    }
+
+    const mod = await createTestingModule({
+      imports: [
+        AdminModule.forRoot({
+          authGuard: CustomAppAdminGuard,
+          dataSource: ds,
+          resources: [TagEntity],
+        }),
+      ],
+      providers: [ApiKeyValidator, CustomAppAdminGuard],
+    }).compile();
+
+    try {
+      assert.equal((await mod.request('/admin/api/resources/tags')).status, 403);
+      const ok = await mod.request('/admin/api/resources/tags', {
+        headers: { 'x-api-key': 'di-guard-token' },
+      });
+      assert.equal(ok.status, 200);
+      assert.equal(ok.json.total, 1);
+      assert.equal(ok.json.items[0].name, 'Priority');
+    } finally {
+      await mod.close();
+      await ds.destroy();
+    }
+  });
+});
+
+// ============================================================================
+// 6. Custom Actions, Lifecycle Hooks, & Structured onAudit
+// ============================================================================
+
+describe('@nulweld/admin — Custom Actions, Hooks, & Audit Trail', () => {
+  it('executes row/bulk actions, runs all lifecycle hooks, and emits sanitized onAudit entries', async () => {
+    const { mod, tokens, auditLog, hookEvents, seeded } = await createAdminFixture();
+    try {
+      // Create
+      const created = await mod.request('/admin/api/resources/users', {
+        method: 'POST',
+        headers: { authorization: tokens.admin },
+        json: { email: 'eve@nulweld.dev', fullName: 'Eve Initial' },
+      });
+      assert.equal(created.status, 201);
+      const eveId = created.json.data.id;
+
+      // Update
+      const updated = await mod.request(`/admin/api/resources/users/${eveId}`, {
+        method: 'PATCH',
+        headers: { authorization: tokens.admin },
+        json: { fullName: 'Eve Updated' },
+      });
+      assert.equal(updated.status, 200);
+
+      // Row action
+      const rowAct = await mod.request('/admin/api/resources/users/actions/reset-mfa', {
+        method: 'POST',
+        headers: { authorization: tokens.admin },
+        json: { id: eveId, payload: { reason: 'lost-device' } },
+      });
+      assert.equal(rowAct.status, 200);
+      assert.deepEqual(rowAct.json.result, { reset: true, reason: 'lost-device' });
+
+      // Bulk action
+      const bulkAct = await mod.request('/admin/api/resources/users/actions/bulk-disable-mfa', {
+        method: 'POST',
+        headers: { authorization: tokens.admin },
+        json: { ids: [seeded.userAlice.id, seeded.userBob.id] },
+      });
+      assert.equal(bulkAct.status, 200);
+      assert.equal(bulkAct.json.count, 2);
+      assert.deepEqual(bulkAct.json.result, { updated: 2 });
+
+      // Unknown action returns 404; missing id / empty ids returns 400
+      assert.equal(
+        (await mod.request('/admin/api/resources/users/actions/does-not-exist', {
+          method: 'POST',
+          headers: { authorization: tokens.admin },
+          json: { id: eveId },
+        })).status,
+        404
+      );
+      assert.equal(
+        (await mod.request('/admin/api/resources/users/actions/reset-mfa', {
+          method: 'POST',
+          headers: { authorization: tokens.admin },
+          json: {},
+        })).status,
+        400
+      );
+      assert.equal(
+        (await mod.request('/admin/api/resources/users/actions/bulk-disable-mfa', {
+          method: 'POST',
+          headers: { authorization: tokens.admin },
+          json: { ids: [] },
+        })).status,
+        400
+      );
+      assert.equal(
+        (await mod.request('/admin/api/resources/users/actions/reset-mfa', {
+          method: 'POST',
+          headers: { authorization: tokens.admin },
+          json: ['not', 'an', 'object'],
+        })).status,
+        400
+      );
+
+      // Soft-delete & Restore
+      await mod.request(`/admin/api/resources/users/${eveId}`, {
+        method: 'DELETE',
+        headers: { authorization: tokens.admin },
+      });
+      await mod.request(`/admin/api/resources/users/${eveId}/restore`, {
+        method: 'POST',
+        headers: { authorization: tokens.admin },
+      });
+
+      // Verify hooks executed in exact order
+      assert.deepEqual(hookEvents, [
+        'beforeCreate',
+        'afterCreate:eve@nulweld.dev',
+        'beforeUpdate',
+        'afterUpdate:Eve Initial->Eve Updated',
+        'beforeDelete:eve@nulweld.dev',
+        'afterDelete:eve@nulweld.dev',
+        'beforeRestore:eve@nulweld.dev',
+        'afterRestore:eve@nulweld.dev',
+      ]);
+
+      // Verify audit trail entries & zero hiddenField leakage
+      assert.equal(auditLog.length, 6);
+      assert.deepEqual(
+        auditLog.map((e) => e.action),
+        ['create', 'update', 'action:reset-mfa', 'action:bulk-disable-mfa', 'delete', 'restore']
+      );
+
+      const updateAudit = auditLog[1];
+      assert.equal(updateAudit.actor.id, 'usr-admin-1');
+      assert.equal(updateAudit.resource, 'users');
+      assert.equal(updateAudit.recordId, eveId);
+      assert.equal(updateAudit.before.fullName, 'Eve Initial');
+      assert.equal(updateAudit.after.fullName, 'Eve Updated');
+      assert.ok(updateAudit.timestamp);
+      assert.ok(updateAudit.requestId);
+
+      // Ensure NO audit log entry ever leaks hidden fields or actor passwordHash
+      const auditSerialized = JSON.stringify(auditLog);
+      assert.equal(auditSerialized.includes('passwordHash'), false);
+      assert.equal(auditSerialized.includes('apiSecret'), false);
+      assert.equal(auditSerialized.includes('refreshTokenHash'), false);
+      assert.equal(auditSerialized.includes('should-never-leak-into-meta-or-audit'), false);
+    } finally {
+      await mod.close();
+    }
+  });
+});
+
+// ============================================================================
+// 7. Fluent HTML SPA, Assets, XSS Escape, Zero-CDN, & Zero-Dep Manifest Audit
+// ============================================================================
+
+describe('@nulweld/admin — Fluent SPA HTML, Assets & Package Purity', () => {
+  it('serves XSS-safe Fluent SPA HTML + Light/Dark tokens + browser-only client JS with zero external CDNs', async () => {
+    const xssTitle = 'Resolve </script><img src=x onerror=alert(1)> Admin';
+    const { mod, tokens } = await createAdminFixture({
+      path: '/ops-admin',
+      title: xssTitle,
+    });
+
+    try {
+      const htmlRes = await mod.request('/ops-admin');
+      assert.equal(htmlRes.status, 200);
+      assert.match(htmlRes.headers.get('content-type') || '', /text\/html/);
+      assert.equal(htmlRes.headers.get('x-content-type-options'), 'nosniff');
+      assert.match(htmlRes.headers.get('content-security-policy') || '', /script-src 'self'/);
+
+      // Title is HTML-escaped and JSON-escaped (zero unescaped XSS breakout)
+      assert.equal(htmlRes.text.includes('</script><img'), false);
+      assert.ok(htmlRes.text.includes('&lt;/script&gt;&lt;img'));
+      assert.ok(htmlRes.text.includes('/ops-admin/assets/tokens.css'));
+      assert.ok(htmlRes.text.includes('/ops-admin/assets/admin.css'));
+      assert.ok(htmlRes.text.includes('/ops-admin/assets/admin-app.js'));
+
+      // HTML shell does NOT embed sensitive entity names or DB records
+      assert.equal(htmlRes.text.includes('alice@nulweld.dev'), false);
+      assert.equal(htmlRes.text.includes('passwordHash'), false);
+
+      // Zero external CDN URLs
+      assert.equal(/https?:\/\/(?:cdn|unpkg|jsdelivr|fonts\.google|cdnjs)/i.test(htmlRes.text), false);
+
+      // Fluent Light/Dark tokens from @nulweld/styles
+      const tokensRes = await mod.request('/ops-admin/assets/tokens.css');
+      assert.equal(tokensRes.status, 200);
+      assert.match(tokensRes.headers.get('content-type') || '', /text\/css/);
+      assert.ok(tokensRes.text.includes('.rc-theme-default'));
+      assert.ok(tokensRes.text.includes('.rc-theme-dark'));
+      assert.ok(tokensRes.text.includes('--color-primary-default'));
+
+      // Admin CSS
+      const cssRes = await mod.request('/ops-admin/assets/admin.css');
+      assert.equal(cssRes.status, 200);
+      assert.ok(cssRes.text.includes('.ra-shell'));
+
+      // Browser-only client JS (zero node:* imports, zero eval/new Function, zero innerHTML)
+      const jsRes = await mod.request('/ops-admin/assets/admin-app.js');
+      assert.equal(jsRes.status, 200);
+      assert.match(jsRes.headers.get('content-type') || '', /text\/javascript/);
+      assert.equal(/\bnode:[a-z]+/.test(jsRes.text), false, 'Client JS must not import node:*');
+      assert.equal(/\beval\s*\(/.test(jsRes.text), false, 'Client JS must not use eval()');
+      assert.equal(/\bnew\s+Function\b/.test(jsRes.text), false, 'Client JS must not use new Function()');
+      assert.equal(/\.innerHTML\s*=/.test(jsRes.text), false, 'Client JS must not use innerHTML');
+
+      // Custom mount path API works cleanly
+      const metaRes = await mod.request('/ops-admin/api/meta', {
+        headers: { authorization: tokens.admin },
+      });
+      assert.equal(metaRes.status, 200);
+      assert.equal(metaRes.json.basePath, '/ops-admin');
+      assert.equal(metaRes.json.resources.find((r) => r.slug === 'users').fields.avatarUrl.cellComponent, '/admin-custom/avatar-cell.js');
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('enforces authGuard on UI shell & assets when protectUi: true is set', async () => {
+    const { mod, tokens } = await createAdminFixture({ protectUi: true });
+    try {
+      assert.equal((await mod.request('/admin')).status, 401);
+      assert.equal((await mod.request('/admin/assets/admin-app.js')).status, 401);
+
+      const okHtml = await mod.request('/admin', { headers: { authorization: tokens.admin } });
+      assert.equal(okHtml.status, 200);
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('satisfies zero-dependency manifest & zero eval/new Function invariants', () => {
+    const pkgPath = new URL('../../packages/admin/package.json', import.meta.url);
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+
+    assert.equal(pkg.name, '@nulweld/admin');
+    assert.equal(pkg.type, 'module');
+    assert.deepEqual(pkg.dependencies, {});
+    assert.deepEqual(pkg.devDependencies, {});
+    assert.equal(pkg.engines?.node, '>=24.0.0');
+    assert.equal(pkg.scripts, undefined, 'Must have zero install/lifecycle scripts');
+    for (const peer of Object.keys(pkg.peerDependencies || {})) {
+      assert.ok(peer.startsWith('@nulweld/'), `Peer dependency "${peer}" must be scoped to @nulweld/*`);
+    }
+
+    // Verify zero eval / new Function across all source files in packages/admin/
+    const adminFiles = [
+      'index.js',
+      'security.js',
+      'resource.js',
+      'service.js',
+      'controller.js',
+      'module.js',
+      'ui.js',
+      'client/admin-app.js',
+    ];
+    for (const rel of adminFiles) {
+      const src = fs.readFileSync(new URL(`../../packages/admin/${rel}`, import.meta.url), 'utf8');
+      assert.equal(/\beval\s*\(/.test(src), false, `${rel} must not contain eval()`);
+      assert.equal(/\bnew\s+Function\b/.test(src), false, `${rel} must not contain new Function()`);
+    }
+
+    // Verify renderAdminHtml standalone helper works cleanly
+    const standalone = renderAdminHtml({ title: 'Standalone <Admin>', basePath: '/admin' });
+    assert.ok(standalone.includes('<title>Standalone &lt;Admin&gt;</title>'));
+    assert.ok(AdminService);
+  });
+});
+
+// ============================================================================
+// 8. Verifier-2 Regression Suite (Falsy Guard, Request/globalPrefix, Sort/Filter,
+//    Encoded Component URLs, Ad-Hoc Guard DI)
+// ============================================================================
+
+describe('@nulweld/admin — Security & Edge-Case Regressions', () => {
+  it('fails closed (403) when authGuard returns undefined, null, 0, or empty string', async () => {
+    for (const falsyGuard of [
+      (ctx) => ctx.user?.isAdmin, // returns undefined when unauthenticated
+      () => null,
+      () => 0,
+      () => '',
+    ]) {
+      const mod = await createTestingModule({
+        imports: [
+          OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+          AdminModule.forRoot({
+            authGuard: falsyGuard,
+            resources: [TagEntity],
+          }),
+        ],
+      }).compile();
+      try {
+        assert.equal((await mod.request('/admin/api/meta')).status, 403);
+        assert.equal((await mod.request('/admin/api/resources/tags')).status, 403);
+      } finally {
+        await mod.close();
+      }
+    }
+  });
+
+  it('blocks path traversal on full Request URLs and handles globalPrefix for traversal, HTML assets, and meta basePath', async () => {
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+        AdminModule.forRoot({
+          path: '/admin',
+          allowUnauthenticatedDevOnly: true,
+          resources: [TagEntity],
+        }),
+      ],
+    })
+      .withOptions({ globalPrefix: '/v1' })
+      .compile();
+
+    try {
+      // Full Web Request with origin + encoded separator/dot traversal (WHATWG Request preserves %2f/%2e%2e%2f)
+      const fullReqTraversal1 = await mod.fetch(new Request('http://nulweld.local/v1/admin/assets/..%2fpackage.json'));
+      assert.equal(fullReqTraversal1.status, 403);
+      const fullReqTraversal2 = await mod.fetch(new Request('http://nulweld.local/v1/admin/assets/%2e%2e%2fpackage.json'));
+      assert.equal(fullReqTraversal2.status, 403);
+      // Full URL string (matching raw HTTP/1.1 req.url before WHATWG dot-segment normalization)
+      const fullUrlStringTraversal = await mod.fetch('http://nulweld.local/v1/admin/assets/%2e%2e/package.json');
+      assert.equal(fullUrlStringTraversal.status, 403);
+
+      // Prefixed literal dot-segment traversal
+      const prefixedLiteral = await mod.request('/v1/admin/assets/../../../package.json');
+      assert.equal(prefixedLiteral.status, 403);
+
+      // Unprefixed full Request URL traversal on a non-prefixed app tested below too;
+      // verify HTML & meta infer `/v1/admin` basePath under globalPrefix
+      const htmlRes = await mod.request('/v1/admin');
+      assert.equal(htmlRes.status, 200);
+      assert.ok(htmlRes.text.includes('/v1/admin/assets/tokens.css'));
+      assert.ok(htmlRes.text.includes('/v1/admin/assets/admin.css'));
+      assert.ok(htmlRes.text.includes('/v1/admin/assets/admin-app.js'));
+      assert.ok(htmlRes.text.includes('"basePath":"/v1/admin"'));
+
+      const metaRes = await mod.request('/v1/admin/api/meta');
+      assert.equal(metaRes.status, 200);
+      assert.equal(metaRes.json.basePath, '/v1/admin');
+    } finally {
+      await mod.close();
+    }
+
+    // Also verify `path: '/'` + `globalPrefix: '/v2'` and full `Request` URL on default `/admin`
+    const rootPrefixed = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+        AdminModule.forRoot({
+          path: '/',
+          allowUnauthenticatedDevOnly: true,
+          resources: [TagEntity],
+        }),
+      ],
+    })
+      .withOptions({ globalPrefix: '/v2' })
+      .compile();
+
+    try {
+      const html = await rootPrefixed.request('/v2');
+      assert.equal(html.status, 200);
+      assert.ok(html.text.includes('/v2/assets/tokens.css'));
+      assert.ok(html.text.includes('"basePath":"/v2"'));
+
+      const meta = await rootPrefixed.request('/v2/api/meta');
+      assert.equal(meta.status, 200);
+      assert.equal(meta.json.basePath, '/v2');
+    } finally {
+      await rootPrefixed.close();
+    }
+
+    const defaultApp = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+        AdminModule.forRoot({
+          path: '/admin',
+          allowUnauthenticatedDevOnly: true,
+          resources: [TagEntity],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const fullReqDefault1 = await defaultApp.fetch(new Request('http://nulweld.local/admin/assets/..%2fpackage.json'));
+      assert.equal(fullReqDefault1.status, 403);
+      const fullReqDefault2 = await defaultApp.fetch('http://nulweld.local/admin/assets/%2e%2e/package.json');
+      assert.equal(fullReqDefault2.status, 403);
+    } finally {
+      await defaultApp.close();
+    }
+  });
+
+  it('enforces sortable: false, filterable: false, and non-sortable/non-filterable json columns server-side', async () => {
+    const ItemEntity = defineEntity({
+      name: 'Item',
+      table: 'items',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        title: col.varchar(100).notNull(),
+        notes: col.text().nullable(),
+        metadata: col.json().nullable(),
+      },
+    });
+
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [ItemEntity] }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [
+            defineAdminResource(ItemEntity, {
+              fields: {
+                notes: { sortable: false, filterable: false },
+              },
+            }),
+          ],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      await ds.getRepository(ItemEntity).insert({ title: 'Widget', notes: 'hello', metadata: { k: 1 } });
+
+      // Explicit sortable: false / filterable: false rejected with 400 across all query forms
+      assert.equal((await mod.request('/admin/api/resources/items?sortBy=notes')).status, 400);
+      assert.equal((await mod.request('/admin/api/resources/items?filter[notes]=hello')).status, 400);
+      assert.equal((await mod.request('/admin/api/resources/items?filter.notes=hello')).status, 400);
+      assert.equal((await mod.request('/admin/api/resources/items?notes=hello')).status, 400);
+      assert.equal(
+        (await mod.request(`/admin/api/resources/items?filters=${encodeURIComponent(JSON.stringify({ notes: 'hello' }))}`)).status,
+        400
+      );
+
+      // JSON columns default to sortable: false / filterable: false and are enforced server-side
+      assert.equal((await mod.request('/admin/api/resources/items?sortBy=metadata')).status, 400);
+      assert.equal((await mod.request('/admin/api/resources/items?filter[metadata]=x')).status, 400);
+
+      // Allowed sortable & filterable column still succeeds
+      const ok = await mod.request('/admin/api/resources/items?sortBy=title&filter[title]=Widget');
+      assert.equal(ok.status, 200);
+      assert.equal(ok.json.total, 1);
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('rejects encoded, double-encoded, backslash, null-byte, and control-char component URLs on both server and client', () => {
+    const unsafeUrls = [
+      '/admin-custom/%2e%2e/evil.js',
+      '/admin-custom/%252e%252e/evil.js',
+      '/admin-custom/foo%2fbar.js',
+      '/admin-custom/foo%252fbar.js',
+      '/admin-custom/foo%5cbar.js',
+      '/admin-custom/foo%255cbar.js',
+      '/admin-custom/foo%00.js',
+      '/admin-custom/foo\nbar.js',
+      '/admin-custom/../evil.js',
+      'javascript:alert(1)',
+      '//evil.example/xss.js',
+    ];
+
+    for (const bad of unsafeUrls) {
+      assert.throws(() => assertSafeComponentUrl(bad), AdminSecurityError, `Server should reject ${JSON.stringify(bad)}`);
+      assert.equal(sanitizeComponentUrl(bad), null, `Client should reject ${JSON.stringify(bad)}`);
+    }
+
+    assert.equal(assertSafeComponentUrl('/admin-custom/avatar-cell.js'), '/admin-custom/avatar-cell.js');
+    assert.equal(sanitizeComponentUrl('/admin-custom/avatar-cell.js'), '/admin-custom/avatar-cell.js');
+    assert.equal(assertSafeComponentUrl('./widgets/chart.js'), './widgets/chart.js');
+    assert.equal(sanitizeComponentUrl('./widgets/chart.js'), './widgets/chart.js');
+  });
+
+  it('resolves static inject and __nulweldParamTypes on ad-hoc authGuard classes not listed in module providers', async () => {
+    class SecretChecker {
+      check(header) {
+        return header === 'ad-hoc-secret';
+      }
+    }
+
+    // NOT listed in providers — instantiated ad-hoc via AdminCompositeAuthGuard
+    class AdHocStaticInjectGuard {
+      static inject = [SecretChecker];
+      constructor(checker) {
+        this.checker = checker;
+      }
+      canActivate(ctx) {
+        return Boolean(this.checker && this.checker.check(ctx.getHeader('x-secret')));
+      }
+    }
+
+    class AdHocParamTypesGuard {
+      static __nulweldParamTypes = [SecretChecker];
+      constructor(checker) {
+        this.checker = checker;
+      }
+      canActivate(ctx) {
+        return Boolean(this.checker && this.checker.check(ctx.getHeader('x-secret')));
+      }
+    }
+
+    for (const GuardCls of [AdHocStaticInjectGuard, AdHocParamTypesGuard]) {
+      const mod = await createTestingModule({
+        imports: [
+          OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+          AdminModule.forRoot({
+            authGuard: GuardCls,
+            resources: [TagEntity],
+          }),
+        ],
+        providers: [SecretChecker], // GuardCls intentionally omitted from providers!
+      }).compile();
+
+      try {
+        assert.equal((await mod.request('/admin/api/meta')).status, 403);
+      const ok = await mod.request('/admin/api/meta', {
+        headers: { 'x-secret': 'ad-hoc-secret' },
+      });
+      assert.equal(ok.status, 200);
+    } finally {
+      await mod.close();
+    }
+    }
+  });
+});
+
+// ============================================================================
+// 9. CSRF, Fail-Closed RBAC, Meta Leakage, Oracle Removal, Constraints & Versioning
+// ============================================================================
+
+describe('@nulweld/admin — CSRF, Fail-Closed RBAC, Meta Privacy & Service Hardening', () => {
+  it('enforces 415 on non-JSON mutating requests and CSRF checks on cookie-authenticated mutations', async () => {
+    const mod = await createTestingModule({
+      imports: [
+        AuthModule.forRoot({
+          jwt: { secret: JWT_SECRET, algorithm: 'HS256', expiresIn: '1h' },
+          cookieName: 'admin_sid',
+        }),
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+        AdminModule.forRoot({
+          path: '/admin',
+          authGuard: AuthGuard,
+          resources: [TagEntity],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const jwt = mod.get(JwtService);
+      const rawToken = jwt.sign({ id: 'cookie-admin', role: 'ADMIN' });
+      const bearerHeader = `Bearer ${rawToken}`;
+      const cookieHeader = `admin_sid=${encodeURIComponent(rawToken)}`;
+
+      // 1. Non-JSON Content-Type rejected with 415 Unsupported Media Type on mutating requests (even with Bearer or Cookie)
+      const formPost = await mod.fetch('http://nulweld.local/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: cookieHeader,
+          'content-type': 'application/x-www-form-urlencoded',
+          origin: 'http://nulweld.local',
+        },
+        body: 'name=FormAttack&color=red',
+      });
+      assert.equal(formPost.status, 415);
+
+      const textPost = await mod.fetch('http://nulweld.local/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          authorization: bearerHeader,
+          'content-type': 'text/plain',
+        },
+        body: '{"name":"Plain"}',
+      });
+      assert.equal(textPost.status, 415);
+
+      const multipartBody = new FormData();
+      multipartBody.append('name', 'MultipartAttack');
+      const multipartPost = await mod.fetch('http://nulweld.local/admin/api/resources/tags', {
+        method: 'POST',
+        headers: { cookie: cookieHeader },
+        body: multipartBody,
+      });
+      assert.equal(multipartPost.status, 415);
+
+      // 2. Cookie-authenticated JSON mutation without X-Nulweld-Admin or same-origin Origin/Sec-Fetch-Site -> 403
+      const cookieNoCsrf = await mod.fetch('http://nulweld.local/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: cookieHeader,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ name: 'NoCsrf', color: 'blue' }),
+      });
+      assert.equal(cookieNoCsrf.status, 403);
+
+      // 3. Cross-origin Origin or Sec-Fetch-Site: cross-site rejected even with X-Nulweld-Admin: 1
+      const crossOrigin = await mod.fetch('http://nulweld.local/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: cookieHeader,
+          'content-type': 'application/json',
+          'x-nulweld-admin': '1',
+          origin: 'https://evil.example',
+        },
+        body: JSON.stringify({ name: 'CrossOrigin', color: 'red' }),
+      });
+      assert.equal(crossOrigin.status, 403);
+
+      const nullOrigin = await mod.fetch('http://nulweld.local/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: cookieHeader,
+          'content-type': 'application/json',
+          'x-nulweld-admin': '1',
+          origin: 'null',
+        },
+        body: JSON.stringify({ name: 'NullOrigin', color: 'red' }),
+      });
+      assert.equal(nullOrigin.status, 403);
+
+      const crossSite = await mod.fetch('http://nulweld.local/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: cookieHeader,
+          'content-type': 'application/json',
+          'x-nulweld-admin': '1',
+          'sec-fetch-site': 'cross-site',
+        },
+        body: JSON.stringify({ name: 'CrossSite', color: 'red' }),
+      });
+      assert.equal(crossSite.status, 403);
+
+      // 4. Cookie-authenticated JSON mutation WITH X-Nulweld-Admin: 1 succeeds
+      const cookieWithHeader = await mod.fetch('http://nulweld.local/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: cookieHeader,
+          'content-type': 'application/json',
+          'x-nulweld-admin': '1',
+        },
+        body: JSON.stringify({ name: 'CookieHeaderOk', color: 'green' }),
+      });
+      assert.equal(cookieWithHeader.status, 201);
+
+      // 5. Cookie-authenticated JSON mutation WITH same-origin Origin & Sec-Fetch-Site succeeds
+      const cookieSameOrigin = await mod.fetch('http://nulweld.local/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: cookieHeader,
+          'content-type': 'application/json',
+          origin: 'http://nulweld.local',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({ name: 'CookieSameOriginOk', color: 'teal' }),
+      });
+      assert.equal(cookieSameOrigin.status, 201);
+
+      // 6. Programmatic Bearer-token JSON call (no cookie, no X-Nulweld-Admin) still succeeds
+      const bearerOk = await mod.fetch('http://nulweld.local/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          authorization: bearerHeader,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ name: 'BearerProgrammaticOk', color: 'blue' }),
+      });
+      assert.equal(bearerOk.status, 201);
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('fails closed on partial permissions, inherits canRestore from canEdit/canDelete, gates mutations on canView, rejects empty PATCH, and omits unviewable resources from /api/meta', async () => {
+    const NoteEntity = defineEntity({
+      name: 'Note',
+      table: 'notes',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        title: col.varchar(100).notNull(),
+        deletedAt: col.deletedAt(),
+      },
+    });
+
+    const SecretDocEntity = defineEntity({
+      name: 'SecretDoc',
+      table: 'secret_docs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        body: col.varchar(100).notNull(),
+        deletedAt: col.deletedAt(),
+      },
+    });
+
+    const auditLog = [];
+    const mod = await createTestingModule({
+      imports: [
+        AuthModule.forRoot({ jwt: { secret: JWT_SECRET, algorithm: 'HS256', expiresIn: '1h' } }),
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [NoteEntity, SecretDocEntity] }),
+        AdminModule.forRoot({
+          authGuard: AuthGuard,
+          onAudit: (e) => auditLog.push(e),
+          resources: [
+            // Only canView & canEdit configured — canCreate/canDelete must fail closed, canRestore must inherit canEdit!
+            defineAdminResource(NoteEntity, {
+              permissions: {
+                canView: () => true,
+                canEdit: (ctx) => ctx.user?.role === 'ADMIN',
+              },
+            }),
+            // Explicitly denies canView while allowing edit/delete/restore/action — canView gate MUST block all of them!
+            defineAdminResource(SecretDocEntity, {
+              permissions: {
+                canView: () => false,
+                canEdit: () => true,
+                canDelete: () => true,
+                canRestore: () => true,
+              },
+              actions: [
+                {
+                  id: 'peek',
+                  label: 'Peek',
+                  permission: () => true,
+                  handler: ({ record }) => ({ leaked: record.body }),
+                },
+              ],
+            }),
+          ],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      const jwt = mod.get(JwtService);
+      const adminTok = `Bearer ${jwt.sign({ id: 'a1', role: 'ADMIN' })}`;
+      const viewerTok = `Bearer ${jwt.sign({ id: 'v1', role: 'VIEWER' })}`;
+
+      const note = await ds.getRepository(NoteEntity).insert({ title: 'First note' });
+      const doc = await ds.getRepository(SecretDocEntity).insert({ body: 'Top Secret' });
+
+      // Soft-delete note directly to test restore inheritance
+      await ds.getRepository(NoteEntity).softDelete(note.id);
+
+      // 1. Viewer cannot restore Note (canRestore inherits canEdit -> false, NOT unconditional true!)
+      const viewerRestore = await mod.request(`/admin/api/resources/notes/${note.id}/restore`, {
+        method: 'POST',
+        headers: { authorization: viewerTok },
+      });
+      assert.equal(viewerRestore.status, 403);
+
+      // 2. Admin CAN restore Note (canRestore inherits canEdit -> true)
+      const adminRestore = await mod.request(`/admin/api/resources/notes/${note.id}/restore`, {
+        method: 'POST',
+        headers: { authorization: adminTok },
+      });
+      assert.equal(adminRestore.status, 200);
+
+      // 3. Omitted canCreate and canDelete fail closed (403 even for admin!)
+      assert.equal(
+        (await mod.request('/admin/api/resources/notes', {
+          method: 'POST',
+          headers: { authorization: adminTok },
+          json: { title: 'Blocked' },
+        })).status,
+        403
+      );
+      assert.equal(
+        (await mod.request(`/admin/api/resources/notes/${note.id}`, {
+          method: 'DELETE',
+          headers: { authorization: adminTok },
+        })).status,
+        403
+      );
+
+      // 4. Empty PATCH {} rejected with 400 and does NOT emit audit entry
+      const auditCountBefore = auditLog.length;
+      const emptyPatch = await mod.request(`/admin/api/resources/notes/${note.id}`, {
+        method: 'PATCH',
+        headers: { authorization: adminTok },
+        json: {},
+      });
+      assert.equal(emptyPatch.status, 400);
+      assert.equal(auditLog.length, auditCountBefore);
+
+      // 5. Resource with canView: false blocks update, remove, restore, and executeAction (403)
+      assert.equal(
+        (await mod.request(`/admin/api/resources/secret_docs/${doc.id}`, {
+          method: 'PATCH',
+          headers: { authorization: adminTok },
+          json: { body: 'Overwrite' },
+        })).status,
+        403
+      );
+      assert.equal(
+        (await mod.request(`/admin/api/resources/secret_docs/${doc.id}`, {
+          method: 'DELETE',
+          headers: { authorization: adminTok },
+        })).status,
+        403
+      );
+      assert.equal(
+        (await mod.request(`/admin/api/resources/secret_docs/${doc.id}/restore`, {
+          method: 'POST',
+          headers: { authorization: adminTok },
+        })).status,
+        403
+      );
+      assert.equal(
+        (await mod.request('/admin/api/resources/secret_docs/actions/peek', {
+          method: 'POST',
+          headers: { authorization: adminTok },
+          json: { id: doc.id },
+        })).status,
+        403
+      );
+
+      // 6. GET /api/meta omits secret_docs completely (zero schema leakage)
+      const metaRes = await mod.request('/admin/api/meta', { headers: { authorization: adminTok } });
+      assert.equal(metaRes.status, 200);
+      assert.equal(metaRes.json.resources.some((r) => r.slug === 'secret_docs'), false);
+      assert.equal(metaRes.text.includes('SecretDoc'), false);
+      assert.equal(metaRes.text.includes('secret_docs'), false);
+    } finally {
+      await mod.close();
+    }
+
+    // 7. Also verify viewer meta omits unviewable `customers` AND nulls out `targetName` on orders->customer relation
+    const fixture = await createAdminFixture();
+    try {
+      const viewerMeta = await fixture.mod.request('/admin/api/meta', {
+        headers: { authorization: fixture.tokens.viewer },
+      });
+      assert.equal(viewerMeta.status, 200);
+      assert.equal(viewerMeta.json.resources.some((r) => r.slug === 'customers'), false);
+      const ordersMeta = viewerMeta.json.resources.find((r) => r.slug === 'orders');
+      const custRel = ordersMeta.relations.find((r) => r.name === 'customer');
+      assert.equal(custRel.targetName, null);
+      assert.equal(custRel.targetSlug, null);
+      assert.equal(custRel.targetLabel, null);
+      assert.equal(custRel.targetDisplayField, null);
+    } finally {
+      await fixture.mod.close();
+    }
+  });
+
+  it('eliminates hidden-field enumeration oracle, caps bulk IDs & page, gates action withDeleted, strips hiddenFields from action results, maps DB conflicts to 409, validates createAdminController, and enforces versioned optimistic locking', async () => {
+    // 1. Direct createAdminController() without authGuard throws AdminSecurityError
+    assert.throws(
+      () => createAdminController({}),
+      (err) => err instanceof AdminSecurityError && err.code === 'ADMIN_MISSING_AUTH_GUARD'
+    );
+
+    const VersionedEntity = defineEntity({
+      name: 'VersionedDoc',
+      table: 'versioned_docs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        code: col.varchar(32).notNull().unique(),
+        title: col.varchar(100).notNull(),
+        secretToken: col.varchar(128).default('top_secret_val'),
+        version: col.version(),
+        deletedAt: col.deletedAt(),
+      },
+    });
+
+    const auditLog = [];
+    const mod = await createTestingModule({
+      imports: [
+        AuthModule.forRoot({ jwt: { secret: JWT_SECRET, algorithm: 'HS256', expiresIn: '1h' } }),
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [VersionedEntity] }),
+        AdminModule.forRoot({
+          authGuard: AuthGuard,
+          maxBulkIds: 2,
+          onAudit: (e) => auditLog.push(e),
+          resources: [
+            defineAdminResource(VersionedEntity, {
+              hiddenFields: ['secretToken'],
+              actions: [
+                {
+                  id: 'return-raw-entity',
+                  label: 'Return Raw Entity',
+                  scope: 'row',
+                  handler: async ({ id, repository }) => {
+                    // Intentionally return full raw DB row including hidden `secretToken`!
+                    return repository.findOne({ where: { id } });
+                  },
+                },
+                {
+                  id: 'bulk-touch',
+                  label: 'Bulk Touch',
+                  scope: 'bulk',
+                  handler: async ({ ids }) => ({ touched: ids.length }),
+                },
+                {
+                  id: 'inspect-trashed',
+                  label: 'Inspect Trashed',
+                  scope: 'row',
+                  allowDeleted: true,
+                  handler: async ({ record }) => ({ id: record.id, wasDeleted: Boolean(record.deletedAt) }),
+                },
+              ],
+            }),
+          ],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      const jwt = mod.get(JwtService);
+      const tok = `Bearer ${jwt.sign({ id: 'adm', role: 'ADMIN' })}`;
+
+      const d1 = await ds.getRepository(VersionedEntity).insert({ code: 'DOC-1', title: 'Alpha', secretToken: 'SHOULD_NEVER_ESCAPE' });
+      const d2 = await ds.getRepository(VersionedEntity).insert({ code: 'DOC-2', title: 'Beta', secretToken: 'SECRET_2' });
+      const d3 = await ds.getRepository(VersionedEntity).insert({ code: 'DOC-3', title: 'Gamma', secretToken: 'SECRET_3' });
+
+      // 2. Hidden-field enumeration oracle eliminated (same 400 error template for hidden vs unknown)
+      const hiddenSort = await mod.request('/admin/api/resources/versioned_docs?sortBy=secretToken', { headers: { authorization: tok } });
+      const unknownSort = await mod.request('/admin/api/resources/versioned_docs?sortBy=doesNotExist', { headers: { authorization: tok } });
+      assert.equal(hiddenSort.status, 400);
+      assert.equal(unknownSort.status, 400);
+      assert.equal(hiddenSort.json.detail.includes('hidden'), false);
+      assert.equal(
+        hiddenSort.json.detail.replace('secretToken', 'X'),
+        unknownSort.json.detail.replace('doesNotExist', 'X')
+      );
+
+      const hiddenDirect = await mod.request('/admin/api/resources/versioned_docs?secretToken=x', { headers: { authorization: tok } });
+      const unknownDirect = await mod.request('/admin/api/resources/versioned_docs?doesNotExist=x', { headers: { authorization: tok } });
+      assert.equal(hiddenDirect.status, 400);
+      assert.equal(unknownDirect.status, 400);
+      assert.equal(hiddenDirect.json.detail.includes('hidden'), false);
+      assert.equal(
+        hiddenDirect.json.detail.replace('secretToken', 'X'),
+        unknownDirect.json.detail.replace('doesNotExist', 'X')
+      );
+
+      // 3. Non-primitive filter object returns 400 (not 500)
+      const objFilter = await mod.request(
+        `/admin/api/resources/versioned_docs?filters=${encodeURIComponent(JSON.stringify({ code: { $ne: 'DOC-1' } }))}`,
+        { headers: { authorization: tok } }
+      );
+      assert.equal(objFilter.status, 400);
+
+      // 4. Overflowing page returns 400 (not 500)
+      assert.equal((await mod.request('/admin/api/resources/versioned_docs?page=1e21', { headers: { authorization: tok } })).status, 400);
+      assert.equal((await mod.request('/admin/api/resources/versioned_docs?page=9999999', { headers: { authorization: tok } })).status, 400);
+
+      // 5. DB UNIQUE violation maps to 409 Conflict without leaking raw SQL
+      const dupCreate = await mod.request('/admin/api/resources/versioned_docs', {
+        method: 'POST',
+        headers: { authorization: tok },
+        json: { code: 'DOC-1', title: 'Duplicate' },
+      });
+      assert.equal(dupCreate.status, 409);
+      assert.equal(/SQLITE|INSERT\s+INTO/i.test(dupCreate.text), false);
+
+      // 6. Bulk action enforces maxBulkIds (configured to 2)
+      const tooManyBulk = await mod.request('/admin/api/resources/versioned_docs/actions/bulk-touch', {
+        method: 'POST',
+        headers: { authorization: tok },
+        json: { ids: [d1.id, d2.id, d3.id] },
+      });
+      assert.equal(tooManyBulk.status, 400);
+
+      // 7. Action result strips hiddenFields from returned raw entity in BOTH response and audit log
+      const rawRes = await mod.request('/admin/api/resources/versioned_docs/actions/return-raw-entity', {
+        method: 'POST',
+        headers: { authorization: tok },
+        json: { id: d1.id },
+      });
+      assert.equal(rawRes.status, 200);
+      assert.equal(rawRes.text.includes('SHOULD_NEVER_ESCAPE'), false);
+      assert.equal('secretToken' in rawRes.json.result, false);
+      assert.equal(JSON.stringify(auditLog).includes('SHOULD_NEVER_ESCAPE'), false);
+
+      // 8. Action withDeleted: true denied on actions without allowDeleted: true, permitted on opt-in allowDeleted: true
+      await ds.getRepository(VersionedEntity).softDelete(d2.id);
+      const deniedDeleted = await mod.request('/admin/api/resources/versioned_docs/actions/return-raw-entity', {
+        method: 'POST',
+        headers: { authorization: tok },
+        json: { id: d2.id, withDeleted: true },
+      });
+      assert.equal(deniedDeleted.status, 403);
+
+      const allowedDeleted = await mod.request('/admin/api/resources/versioned_docs/actions/inspect-trashed', {
+        method: 'POST',
+        headers: { authorization: tok },
+        json: { id: d2.id, withDeleted: true },
+      });
+      assert.equal(allowedDeleted.status, 200);
+      assert.equal(allowedDeleted.json.result.wasDeleted, true);
+
+      // 9. Versioned Admin PATCH enforces optimistic locking (increments version & rejects stale version with 409)
+      const patchOk = await mod.request(`/admin/api/resources/versioned_docs/${d1.id}`, {
+        method: 'PATCH',
+        headers: { authorization: tok },
+        json: { title: 'Alpha v2', version: 1 },
+      });
+      assert.equal(patchOk.status, 200);
+      assert.equal(patchOk.json.data.version, 2);
+
+      const patchStale = await mod.request(`/admin/api/resources/versioned_docs/${d1.id}`, {
+        method: 'PATCH',
+        headers: { authorization: tok },
+        json: { title: 'Stale Write', version: 1 },
+      });
+      assert.equal(patchStale.status, 409);
+    } finally {
+      await mod.close();
+    }
+
+    // 10. Versioned resource with hidden version column still PATCHes cleanly without injecting `version: undefined`
+    const HiddenVersionEntity = defineEntity({
+      name: 'HiddenVersionDoc',
+      table: 'hidden_version_docs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        title: col.varchar(100).notNull(),
+        version: col.version(),
+      },
+    });
+    const hvMod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [HiddenVersionEntity] }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [defineAdminResource(HiddenVersionEntity, { hiddenFields: ['version'] })],
+        }),
+      ],
+    }).compile();
+    try {
+      const hvDs = hvMod.get(DataSource);
+      const doc = await hvDs.getRepository(HiddenVersionEntity).insert({ title: 'Initial' });
+      const hvPatch = await hvMod.request(`/admin/api/resources/hidden_version_docs/${doc.id}`, {
+        method: 'PATCH',
+        json: { title: 'Updated' },
+      });
+      assert.equal(hvPatch.status, 200);
+      assert.equal(hvPatch.json.data.title, 'Updated');
+      assert.equal('version' in hvPatch.json.data, false);
+      const rawRow = await hvDs.query('SELECT version FROM hidden_version_docs WHERE id = ?', [doc.id]);
+      assert.equal(Number(rawRow.rows[0].version), 2);
+    } finally {
+      await hvMod.close();
+    }
+  });
+});
+
+// ============================================================================
+// 10. Client SPA (admin-app.js) Render, Focus, Race, Dirty-Patch & Extension Smoke Tests
+// ============================================================================
+
+describe('@nulweld/admin — Client SPA (admin-app.js) Smoke & Regression Tests', () => {
+  function createMockDomEnv() {
+    class MockClassList {
+      constructor(el) {
+        this.el = el;
+        this.set = new Set();
+      }
+      toggle(name, force) {
+        if (force === true) this.set.add(name);
+        else if (force === false) this.set.delete(name);
+        else if (this.set.has(name)) this.set.delete(name);
+        else this.set.add(name);
+      }
+      contains(name) {
+        return this.set.has(name);
+      }
+    }
+
+    class MockNode {
+      constructor(nodeType, tagName = '') {
+        this.nodeType = nodeType;
+        this.tagName = tagName.toUpperCase();
+        this.children = [];
+        this.parentNode = null;
+        this.attributes = new Map();
+        this.dataset = {};
+        this.listeners = new Map();
+        this.className = '';
+        this.value = '';
+        this.checked = false;
+        this.disabled = false;
+        this.selected = false;
+        this._textContent = '';
+        this.classList = new MockClassList(this);
+      }
+      get textContent() {
+        if (this.children.length === 0) return this._textContent;
+        return this.children.map((c) => c.textContent).join('');
+      }
+      set textContent(v) {
+        this.children = [];
+        this._textContent = String(v ?? '');
+      }
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      }
+      replaceChildren(...nodes) {
+        for (const c of this.children) c.parentNode = null;
+        this.children = [];
+        this._textContent = '';
+        for (const n of nodes) {
+          if (n) this.appendChild(n);
+        }
+      }
+      setAttribute(k, v) {
+        this.attributes.set(k, String(v));
+        if (k === 'class') this.className = String(v);
+      }
+      getAttribute(k) {
+        return this.attributes.get(k) ?? null;
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(fn);
+      }
+      removeEventListener(type, fn) {
+        this.listeners.get(type)?.delete(fn);
+      }
+      dispatch(type, evt = {}) {
+        const eventObj = { target: this, currentTarget: this, preventDefault() {}, ...evt };
+        for (const fn of this.listeners.get(type) || []) {
+          fn(eventObj);
+        }
+      }
+      findAll(pred, acc = []) {
+        if (pred(this)) acc.push(this);
+        for (const c of this.children) c.findAll(pred, acc);
+        return acc;
+      }
+    }
+
+    const store = new Map();
+    const localStore = new Map();
+    const doc = {
+      documentElement: new MockNode(1, 'html'),
+      createElement: (tag) => new MockNode(1, tag),
+      createTextNode: (txt) => {
+        const n = new MockNode(3);
+        n._textContent = String(txt ?? '');
+        return n;
+      },
+      createComment: (txt) => {
+        const n = new MockNode(8);
+        n._textContent = String(txt ?? '');
+        return n;
+      },
+      getElementById: () => null,
+      listeners: new Map(),
+      addEventListener(t, fn) {
+        if (!this.listeners.has(t)) this.listeners.set(t, new Set());
+        this.listeners.get(t).add(fn);
+      },
+      removeEventListener(t, fn) {
+        this.listeners.get(t)?.delete(fn);
+      },
+    };
+    const storageApi = (map) => ({
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+      removeItem: (k) => map.delete(k),
+    });
+
+    return {
+      MockNode,
+      document: doc,
+      sessionStorage: storageApi(store),
+      localStorage: storageApi(localStore),
+      rootEl: new MockNode(1, 'div'),
+    };
+  }
+
+  it('sends X-Nulweld-Admin: 1 on mutations, converts datetime-local in local TZ, retries rejected extensions, and preserves this/(container,props) in mountExtensionComponent', async () => {
+    // 1. datetime-local local timezone conversion round-trip
+    const iso = '2026-06-15T14:30:00.000Z';
+    const localStr = toDateTimeLocalValue(iso);
+    assert.match(localStr, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
+    assert.equal(fromDateTimeLocalValue(localStr), iso);
+
+    // 2. loadExtensionModule does NOT permanently cache rejected imports
+    let attempts = 0;
+    await assert.rejects(
+      () =>
+        loadExtensionModule('/admin-custom/flaky.js', async () => {
+          attempts += 1;
+          throw new Error('transient network failure');
+        }),
+      /transient network failure/
+    );
+    const loaded = await loadExtensionModule('/admin-custom/flaky.js', async () => {
+      attempts += 1;
+      return { default: () => 'ok' };
+    });
+    assert.equal(attempts, 2);
+    assert.equal(typeof loaded.default, 'function');
+
+    // 3. mountExtensionComponent preserves `this` binding and `(container, props)` arg order for `{ render(container, props) }`
+    const env = createMockDomEnv();
+    const host = env.document.createElement('div');
+    let observedThis = null;
+    let observedArgs = null;
+    const objExtension = {
+      tag: 'custom-widget',
+      render(container, props) {
+        observedThis = this;
+        observedArgs = [container, props];
+        container.textContent = `rendered:${this.tag}:${props.value}`;
+      },
+    };
+    await mountExtensionComponent(host, '/admin-custom/obj-widget.js', { value: 42 }, async () => ({
+      default: objExtension,
+    }));
+    assert.equal(observedThis, objExtension);
+    assert.equal(observedArgs[0], host);
+    assert.equal(observedArgs[1].value, 42);
+    assert.equal(host.textContent, 'rendered:custom-widget:42');
+
+    // 4. createAdminApiClient attaches X-Nulweld-Admin: 1 on mutating requests & normalizes Bearer token
+    const prevFetch = globalThis.fetch;
+    const prevSession = globalThis.sessionStorage;
+    const captured = [];
+    globalThis.sessionStorage = env.sessionStorage;
+    env.sessionStorage.setItem('nulweld-admin-bearer-token', 'Bearer Bearer my-jwt-token');
+    globalThis.fetch = async (url, init) => {
+      captured.push({ url, init });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    try {
+      const client = createAdminApiClient('/admin');
+      await client.getMeta();
+      await client.create('tags', { name: 'A' });
+      await client.update('tags', 1, { name: 'B' });
+      await client.remove('tags', 1);
+      await client.restore('tags', 1);
+
+      assert.equal(captured[0].init.headers['X-Nulweld-Admin'], undefined);
+      assert.equal(captured[0].init.headers.Authorization, 'Bearer my-jwt-token');
+      for (let i = 1; i <= 4; i++) {
+        assert.equal(captured[i].init.headers['X-Nulweld-Admin'], '1');
+        assert.equal(captured[i].init.headers.Authorization, 'Bearer my-jwt-token');
+      }
+    } finally {
+      globalThis.fetch = prevFetch;
+      globalThis.sessionStorage = prevSession;
+    }
+  });
+
+  it('mounts Admin SPA, guards list races, preserves search input & drawer across refreshes/theme toggles, initializes create defaults, submits only dirty PATCH fields, hides actions on deleted rows, and resets state on Sign Out', async () => {
+    const env = createMockDomEnv();
+    const prevDoc = globalThis.document;
+    const prevSession = globalThis.sessionStorage;
+    const prevLocal = globalThis.localStorage;
+    const prevFetch = globalThis.fetch;
+
+    globalThis.document = /** @type {any} */ (env.document);
+    globalThis.sessionStorage = /** @type {any} */ (env.sessionStorage);
+    globalThis.localStorage = /** @type {any} */ (env.localStorage);
+    env.sessionStorage.setItem('nulweld-admin-bearer-token', 'tok-123');
+
+    const metaPayload = {
+      title: 'Test Admin',
+      basePath: '/admin',
+      defaultPageSize: 25,
+      maxPageSize: 100,
+      user: { email: 'admin@test.dev' },
+      pages: [],
+      resources: [
+        {
+          slug: 'items',
+          name: 'Item',
+          table: 'items',
+          label: 'Items',
+          singularLabel: 'Item',
+          icon: 'database',
+          description: '',
+          primaryKey: 'id',
+          displayField: 'title',
+          softDelete: true,
+          deletedAtField: 'deletedAt',
+          versioned: true,
+          listColumns: ['id', 'title', 'status', 'active'],
+          searchableFields: ['title'],
+          readOnlyFields: ['id', 'version'],
+          defaultSort: { field: 'id', dir: 'ASC' },
+          columns: [
+            { name: 'id', label: 'Id', kind: 'int', primary: true, readOnly: true, nullable: false, widget: 'readonly', sortable: true, filterable: true },
+            { name: 'title', label: 'Title', kind: 'varchar', primary: false, readOnly: false, nullable: false, widget: 'text', sortable: true, filterable: true },
+            {
+              name: 'status',
+              label: 'Status',
+              kind: 'enum',
+              primary: false,
+              readOnly: false,
+              nullable: false,
+              widget: 'select',
+              options: [{ label: 'draft', value: 'draft' }, { label: 'live', value: 'live' }],
+              enumValues: ['draft', 'live'],
+              sortable: true,
+              filterable: true,
+            },
+            { name: 'active', label: 'Active', kind: 'boolean', primary: false, readOnly: false, nullable: false, widget: 'checkbox', sortable: true, filterable: true },
+            { name: 'version', label: 'Version', kind: 'int', primary: false, readOnly: true, nullable: false, isVersion: true, widget: 'readonly' },
+          ],
+          relations: [],
+          fields: {},
+          schema: { create: { required: ['title', 'status', 'active'] }, update: {} },
+          permissions: { canView: true, canCreate: true, canEdit: true, canDelete: true, canRestore: true },
+          actions: [
+            { id: 'publish', label: 'Publish', scope: 'row', variant: 'primary', confirm: null, allowDeleted: false },
+            { id: 'audit-trash', label: 'Audit Trash', scope: 'row', variant: 'default', confirm: null, allowDeleted: true },
+          ],
+        },
+      ],
+    };
+
+    const requests = [];
+    let slowListResolve = null;
+    let listCallCount = 0;
+
+    globalThis.fetch = async (url, init) => {
+      requests.push({ url: String(url), method: init?.method || 'GET', body: init?.body ? JSON.parse(String(init.body)) : null, signal: init?.signal });
+      const u = String(url);
+      if (u.endsWith('/api/meta')) {
+        return new Response(JSON.stringify(metaPayload), { status: 200 });
+      }
+      if (u.includes('/api/resources/items/1') && (init?.method || 'GET') === 'GET') {
+        return new Response(
+          JSON.stringify({ data: { id: 1, title: 'Active Row', status: 'draft', active: true, version: 3, deletedAt: null }, relationLabels: {} }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('/api/resources/items') && (init?.method || 'GET') === 'GET') {
+        listCallCount += 1;
+        if (listCallCount === 2) {
+          // Intentionally slow request to test out-of-order race guard
+          return new Promise((resolve) => {
+            slowListResolve = () =>
+              resolve(
+                new Response(
+                  JSON.stringify({
+                    items: [{ id: 99, title: 'STALE_RACE_ROW', status: 'draft', active: false, version: 1, deletedAt: null }],
+                    total: 1,
+                    page: 1,
+                    pageSize: 25,
+                    totalPages: 1,
+                    relationLabels: {},
+                  }),
+                  { status: 200 }
+                )
+              );
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            items: [
+              { id: 1, title: 'Active Row', status: 'draft', active: true, version: 3, deletedAt: null },
+              { id: 2, title: 'Deleted Row', status: 'draft', active: false, version: 1, deletedAt: '2026-01-01T00:00:00.000Z' },
+            ],
+            total: 2,
+            page: 1,
+            pageSize: 25,
+            totalPages: 1,
+            relationLabels: {},
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('/api/resources/items') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ data: { id: 3, ...JSON.parse(String(init.body)), version: 1 }, relationLabels: {} }), { status: 201 });
+      }
+      if (u.includes('/api/resources/items/1') && init?.method === 'PATCH') {
+        return new Response(JSON.stringify({ data: { id: 1, title: 'Edited Title', status: 'draft', active: true, version: 4 }, relationLabels: {} }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const app = mountAdminApp(/** @type {any} */ (env.rootEl), { title: 'Test Admin', basePath: '/admin' });
+    try {
+      // Wait for initial loadMeta + loadList microtasks
+      await new Promise((r) => setTimeout(r, 20));
+
+      // 1. Deleted row hides non-allowDeleted row actions ("Publish") and Edit/Delete, while showing Restore and allowDeleted action ("Audit Trash")
+      const rows = env.rootEl.findAll((n) => n.tagName === 'TR');
+      const deletedTr = rows.find((tr) => tr.className.includes('is-deleted'));
+      assert.ok(deletedTr, 'Expected soft-deleted table row');
+      const deletedButtons = deletedTr.findAll((n) => n.tagName === 'BUTTON').map((b) => b.textContent);
+      assert.equal(deletedButtons.includes('Edit'), false);
+      assert.equal(deletedButtons.includes('Delete'), false);
+      assert.equal(deletedButtons.includes('Publish'), false);
+      assert.equal(deletedButtons.includes('Restore'), true);
+      assert.equal(deletedButtons.includes('Audit Trash'), true);
+
+      // 2. Search input DOM node stays mounted across list refreshes (focus preserved!)
+      const searchInputBefore = env.rootEl.findAll((n) => n.className.includes('ra-search-input'))[0];
+      assert.ok(searchInputBefore);
+
+      // Trigger slow request #2, then immediately supersede with request #3
+      const slowPromise = app.loadList();
+      const fastPromise = app.loadList();
+      await fastPromise;
+      // Now resolve slow request #2 AFTER #3 finished -> stale response MUST be ignored!
+      if (slowListResolve) slowListResolve();
+      await slowPromise;
+      assert.equal(app.state.listData.items.some((r) => r.title === 'STALE_RACE_ROW'), false);
+
+      const searchInputAfter = env.rootEl.findAll((n) => n.className.includes('ra-search-input'))[0];
+      assert.equal(searchInputAfter, searchInputBefore, 'Search input element must NOT be recreated on list refresh');
+
+      // 3. Create drawer initializes non-nullable <select> and <checkbox> defaults + theme toggle preserves open drawer DOM
+      const newBtn = env.rootEl.findAll((n) => n.tagName === 'BUTTON' && n.textContent.includes('+ New Item'))[0];
+      newBtn.dispatch('click');
+      const createFormBefore = env.rootEl.findAll((n) => n.tagName === 'FORM' && n.className.includes('ra-drawer'))[0];
+      assert.ok(createFormBefore);
+
+      // Toggle theme while drawer is open -> drawer element MUST NOT be recreated!
+      const themeBtn = env.rootEl.findAll((n) => n.tagName === 'BUTTON' && (n.textContent === 'Dark Mode' || n.textContent === 'Light Mode'))[0];
+      themeBtn.dispatch('click');
+      const createFormAfterTheme = env.rootEl.findAll((n) => n.tagName === 'FORM' && n.className.includes('ra-drawer'))[0];
+      assert.equal(createFormAfterTheme, createFormBefore, 'Theme toggle must NOT destroy open drawer edits');
+
+      // Fill ONLY title and submit -> status ('draft') and active (false) MUST be submitted from initialized defaults!
+      const titleInput = createFormBefore.findAll((n) => n.tagName === 'INPUT' && n.getAttribute('type') === 'text')[0];
+      titleInput.value = 'Created Item';
+      titleInput.dispatch('input', { target: titleInput });
+      createFormBefore.dispatch('submit');
+      await new Promise((r) => setTimeout(r, 20));
+      const postReq = requests.find((r) => r.method === 'POST' && r.url.endsWith('/api/resources/items'));
+      assert.ok(postReq);
+      assert.deepEqual(postReq.body, { title: 'Created Item', status: 'draft', active: false });
+
+      // 4. Edit drawer submits ONLY dirty fields (+ version) on PATCH
+      const activeTr = env.rootEl.findAll((n) => n.tagName === 'TR' && !n.className.includes('is-deleted'))[1];
+      const editBtn = activeTr.findAll((n) => n.tagName === 'BUTTON' && n.textContent === 'Edit')[0];
+      editBtn.dispatch('click');
+      await new Promise((r) => setTimeout(r, 20));
+      const editForm = env.rootEl.findAll((n) => n.tagName === 'FORM' && n.className.includes('ra-drawer'))[0];
+      assert.ok(editForm);
+      const editTitleInput = editForm.findAll((n) => n.tagName === 'INPUT' && n.getAttribute('type') === 'text' && !n.disabled)[0];
+      assert.ok(editTitleInput, 'Expected editable title input');
+      editTitleInput.value = 'Edited Title';
+      editTitleInput.dispatch('input', { target: editTitleInput });
+      editForm.dispatch('submit');
+      await new Promise((r) => setTimeout(r, 20));
+      const patchReq = requests.find((r) => r.method === 'PATCH' && r.url.endsWith('/api/resources/items/1'));
+      assert.ok(patchReq);
+      assert.deepEqual(patchReq.body, { title: 'Edited Title', version: 3 });
+
+      // 5. Sign Out resets ALL user-scoped state & closes overlays
+      const signOutBtn = env.rootEl.findAll((n) => n.tagName === 'BUTTON' && n.textContent === 'Sign Out')[0];
+      signOutBtn.dispatch('click');
+      assert.equal(app.state.meta, null);
+      assert.equal(app.state.listData, null);
+      assert.equal(app.state.activeId, null);
+      assert.equal(app.state.drawer, null);
+      assert.equal(app.state.search, '');
+      assert.equal(app.state.selectedIds.size, 0);
+      assert.equal(env.sessionStorage.getItem('nulweld-admin-bearer-token'), null);
+    } finally {
+      app.destroy();
+      globalThis.document = prevDoc;
+      globalThis.sessionStorage = prevSession;
+      globalThis.localStorage = prevLocal;
+      globalThis.fetch = prevFetch;
+    }
+  });
+});

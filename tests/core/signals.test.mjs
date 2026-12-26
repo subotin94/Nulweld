@@ -1,0 +1,436 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { signal, computed, effect, batch, untrack } from '../../packages/core/index.js';
+
+describe('signals — fine-grained reactivity', () => {
+  it('reads, writes, peeks, and uses Object.is equality', () => {
+    const count = signal(0);
+    assert.equal(count.value, 0);
+    assert.equal(count.peek(), 0);
+
+    let calls = 0;
+    const unsub = count.subscribe(() => { calls++; });
+
+    count.value = 0; // same value -> no notification
+    assert.equal(calls, 0);
+
+    count.value = 1;
+    assert.equal(count.value, 1);
+    assert.equal(calls, 1);
+
+    // NaN equality via Object.is
+    const num = signal(NaN);
+    let nanCalls = 0;
+    num.subscribe(() => { nanCalls++; });
+    num.value = NaN;
+    assert.equal(nanCalls, 0);
+
+    unsub();
+    count.value = 2;
+    assert.equal(calls, 1);
+  });
+
+  it('subscribe receives (nextValue, prevValue) and cleans up on unsubscribe', () => {
+    const name = signal('Alice');
+    const log = [];
+    const unsub = name.subscribe((next, prev) => log.push([prev, next]));
+
+    name.value = 'Bob';
+    name.value = 'Charlie';
+    unsub();
+    name.value = 'Dave';
+
+    assert.deepEqual(log, [
+      ['Alice', 'Bob'],
+      ['Bob', 'Charlie'],
+    ]);
+  });
+
+  it('computed is lazy, memoized, and read-only', () => {
+    const a = signal(2);
+    let computeRuns = 0;
+    const doubled = computed(() => {
+      computeRuns++;
+      return a.value * 2;
+    });
+
+    // Lazy: has not computed yet
+    assert.equal(computeRuns, 0);
+    assert.equal(doubled.value, 4);
+    assert.equal(computeRuns, 1);
+
+    // Memoized when unobserved
+    assert.equal(doubled.value, 4);
+    assert.equal(doubled.peek(), 4);
+    assert.equal(computeRuns, 1);
+
+    // Recomputes lazily only when read after change
+    a.value = 5;
+    assert.equal(computeRuns, 1);
+    assert.equal(doubled.value, 10);
+    assert.equal(computeRuns, 2);
+
+    // Read-only enforcement
+    assert.throws(() => {
+      doubled.value = 99;
+    }, TypeError);
+  });
+
+  it('solves diamond dependencies with zero glitches', () => {
+    const a = signal(1);
+    const b = computed(() => a.value * 2);
+    const c = computed(() => a.value * 3);
+    let dRuns = 0;
+    const d = computed(() => {
+      dRuns++;
+      return b.value + c.value;
+    });
+
+    const seen = [];
+    const dispose = effect(() => {
+      seen.push(d.value);
+    });
+
+    assert.deepEqual(seen, [5]);
+    assert.equal(dRuns, 1);
+
+    a.value = 2;
+    // d must compute ONCE with (4 + 6 = 10), never with stale intermediate (4 + 3 = 7)
+    assert.deepEqual(seen, [5, 10]);
+    assert.equal(dRuns, 2);
+
+    a.value = 10;
+    assert.deepEqual(seen, [5, 10, 50]);
+    assert.equal(dRuns, 3);
+
+    dispose();
+  });
+
+  it('avoids redundant downstream recomputation when intermediate computed value does not change', () => {
+    const n = signal(1);
+    const isPositive = computed(() => n.value > 0);
+    let labelRuns = 0;
+    const label = computed(() => {
+      labelRuns++;
+      return isPositive.value ? 'positive' : 'non-positive';
+    });
+    let effectRuns = 0;
+    const dispose = effect(() => {
+      effectRuns++;
+      void label.value;
+    });
+
+    assert.equal(labelRuns, 1);
+    assert.equal(effectRuns, 1);
+
+    // n changes from 1 -> 2, isPositive stays true -> label & effect MUST NOT re-run
+    n.value = 2;
+    assert.equal(labelRuns, 1);
+    assert.equal(effectRuns, 1);
+
+    // n changes from 2 -> -1, isPositive flips to false -> label & effect run once
+    n.value = -1;
+    assert.equal(labelRuns, 2);
+    assert.equal(effectRuns, 2);
+    assert.equal(label.value, 'non-positive');
+
+    dispose();
+  });
+
+  it('tracks dynamic branch dependencies and unsubscribes from inactive branches', () => {
+    const useA = signal(true);
+    const a = signal('A1');
+    const b = signal('B1');
+
+    let runs = 0;
+    const seen = [];
+    const dispose = effect(() => {
+      runs++;
+      seen.push(useA.value ? a.value : b.value);
+    });
+
+    assert.deepEqual(seen, ['A1']);
+    assert.equal(runs, 1);
+
+    // Changing b while useA === true must NOT trigger effect
+    b.value = 'B2';
+    assert.equal(runs, 1);
+
+    // Flip to branch B
+    useA.value = false;
+    assert.deepEqual(seen, ['A1', 'B2']);
+    assert.equal(runs, 2);
+
+    // Changing a while useA === false must NOT trigger effect
+    a.value = 'A2';
+    assert.equal(runs, 2);
+
+    b.value = 'B3';
+    assert.deepEqual(seen, ['A1', 'B2', 'B3']);
+    assert.equal(runs, 3);
+
+    dispose();
+  });
+
+  it('cleans up upstream subscriptions completely when effect is disposed (zero leaks)', () => {
+    const root = signal(1);
+    const c1 = computed(() => root.value + 1);
+    const c2 = computed(() => c1.value * 2);
+
+    let last = 0;
+    const dispose = effect(() => {
+      last = c2.value;
+    });
+
+    assert.equal(last, 4);
+    assert.equal(root._subs.size, 1);
+
+    dispose();
+    assert.equal(root._subs.size, 0);
+
+    // Calling dispose again is idempotent
+    dispose();
+    root.value = 100;
+    assert.equal(last, 4);
+    // Unobserved computed still produces fresh value on read
+    assert.equal(c2.value, 202);
+  });
+
+  it('effect runs cleanup before every re-run and on dispose', () => {
+    const id = signal(1);
+    const events = [];
+
+    const dispose = effect(() => {
+      const currentId = id.value;
+      events.push(`setup:${currentId}`);
+      return () => {
+        events.push(`cleanup:${currentId}`);
+      };
+    });
+
+    assert.deepEqual(events, ['setup:1']);
+
+    id.value = 2;
+    assert.deepEqual(events, ['setup:1', 'cleanup:1', 'setup:2']);
+
+    id.value = 3;
+    assert.deepEqual(events, ['setup:1', 'cleanup:1', 'setup:2', 'cleanup:2', 'setup:3']);
+
+    dispose();
+    assert.deepEqual(events, ['setup:1', 'cleanup:1', 'setup:2', 'cleanup:2', 'setup:3', 'cleanup:3']);
+  });
+
+  it('batch coalesces multiple updates, supports nesting, and recovers from errors', () => {
+    const first = signal('Ada');
+    const last = signal('Lovelace');
+    const full = computed(() => `${first.value} ${last.value}`);
+
+    const seen = [];
+    const dispose = effect(() => {
+      seen.push(full.value);
+    });
+    assert.deepEqual(seen, ['Ada Lovelace']);
+
+    const ret = batch(() => {
+      first.value = 'Grace';
+      batch(() => {
+        last.value = 'Hopper';
+      });
+      // Still inside outer batch — effect has not run yet
+      assert.deepEqual(seen, ['Ada Lovelace']);
+      return 'ok';
+    });
+
+    assert.equal(ret, 'ok');
+    assert.deepEqual(seen, ['Ada Lovelace', 'Grace Hopper']);
+
+    // Reverting to original value inside batch triggers 0 notifications on subscribe
+    const subSeen = [];
+    const unsub = full.subscribe((v) => subSeen.push(v));
+    batch(() => {
+      first.value = 'Temp';
+      first.value = 'Grace';
+    });
+    assert.deepEqual(subSeen, []);
+    unsub();
+
+    // Error inside batch still decrements batchDepth and flushes prior writes
+    assert.throws(() => {
+      batch(() => {
+        first.value = 'Alan';
+        throw new Error('boom');
+      });
+    }, /boom/);
+    assert.equal(seen[seen.length - 1], 'Alan Hopper');
+
+    // Subsequent updates still work normally
+    last.value = 'Turing';
+    assert.equal(seen[seen.length - 1], 'Alan Turing');
+
+    dispose();
+  });
+
+  it('untrack reads signals without creating dependencies', () => {
+    const tracked = signal(1);
+    const untrackedSig = signal(10);
+    const seen = [];
+
+    const dispose = effect(() => {
+      const a = tracked.value;
+      const b = untrack(() => untrackedSig.value);
+      seen.push(a + b);
+    });
+
+    assert.deepEqual(seen, [11]);
+
+    untrackedSig.value = 20;
+    assert.deepEqual(seen, [11]); // did not re-run
+
+    tracked.value = 2;
+    assert.deepEqual(seen, [11, 22]); // picked up latest untracked value
+
+    dispose();
+  });
+
+  it('detects computed cycles, recovers from computed errors, and guards infinite effect loops', () => {
+    const cyclic = computed(() => cyclic.value + 1);
+    assert.throws(() => {
+      void cyclic.value;
+    }, /Cycle detected/);
+
+    const divisor = signal(0);
+    const ratio = computed(() => {
+      if (divisor.value === 0) throw new Error('div-by-zero');
+      return 100 / divisor.value;
+    });
+    assert.throws(() => void ratio.value, /div-by-zero/);
+    divisor.value = 4;
+    assert.equal(ratio.value, 25);
+
+    const loop = signal(0);
+    assert.throws(() => {
+      effect(() => {
+        loop.value = loop.value + 1;
+      });
+    }, /Maximum reactive update depth/);
+  });
+
+  it('keeps reactive graph healthy after caught MAX_FLUSH_ITERATIONS error', () => {
+    const a = signal(0);
+    const doubled = computed(() => a.value * 2);
+    const healthyLog = [];
+    const disposeHealthy = effect(() => {
+      healthyLog.push(doubled.value);
+    });
+    assert.deepEqual(healthyLog, [0]);
+
+    const triggerLoop = signal(false);
+    const disposeLoop = effect(() => {
+      if (triggerLoop.value) {
+        a.value = a.value + 1;
+      }
+    });
+
+    assert.throws(() => {
+      batch(() => {
+        triggerLoop.value = true;
+        a.value = 1;
+      });
+    }, /Maximum reactive update depth/);
+
+    // Dispose runaway loop effect and verify healthy downstream computed + effect still propagate!
+    disposeLoop();
+    triggerLoop.value = false;
+    const before = healthyLog.length;
+    a.value = 50;
+    assert.equal(doubled.value, 100);
+    assert.equal(healthyLog[healthyLog.length - 1], 100);
+    assert.ok(healthyLog.length > before, 'healthy effect must resume firing after caught MAX_FLUSH_ITERATIONS');
+
+    a.value = 60;
+    assert.equal(healthyLog[healthyLog.length - 1], 120);
+    disposeHealthy();
+  });
+
+  it('clears stranded queue items on effect throw without breaking future updates', () => {
+    const a = signal(0);
+    const b = signal(0);
+    const z = signal(0);
+    const bComputed = computed(() => b.value * 10);
+
+    const bLog = [];
+    const zLog = [];
+    const d1 = effect(() => {
+      if (a.value === 1) throw new Error('effect-a-boom');
+    });
+    const d2 = effect(() => {
+      bLog.push(bComputed.value);
+    });
+    const d3 = effect(() => {
+      zLog.push(z.value);
+    });
+
+    assert.deepEqual(bLog, [0]);
+    assert.deepEqual(zLog, [0]);
+
+    // Trigger both effect1 (throws) and effect2 in one batch
+    assert.throws(() => {
+      batch(() => {
+        a.value = 1;
+        b.value = 1;
+      });
+    }, /effect-a-boom/);
+
+    const bCountAfterThrow = bLog.length;
+
+    // Writing to completely unrelated signal `z` must NOT execute stranded `effect2`!
+    z.value = 99;
+    assert.deepEqual(zLog, [0, 99]);
+    assert.equal(bLog.length, bCountAfterThrow, 'stranded effect2 must not run on unrelated signal write');
+
+    // Subsequent write to `b` MUST still propagate through `bComputed` to `effect2`!
+    b.value = 2;
+    assert.equal(bLog[bLog.length - 1], 20);
+
+    d1();
+    d2();
+    d3();
+  });
+
+  it('does not leak subscriber in ComputedNode._addSub when _refresh() throws', () => {
+    const src = signal(0);
+    const risky = computed(() => {
+      if (src.value === 0) throw new Error('initial-fail');
+      return src.value * 3;
+    });
+
+    assert.throws(() => {
+      effect(() => {
+        void risky.value;
+      });
+    }, /initial-fail/);
+
+    // Direct _addSub when _refresh() throws must leave zero leaked subscribers
+    const fakeSub = { _disposed: false, _state: 0, _isComputed: false, _notify() {} };
+    assert.throws(() => {
+      risky._addSub(fakeSub);
+    }, /initial-fail/);
+
+    assert.equal(risky._subs.size, 0, 'failed _addSub must not leak subscriber');
+    assert.equal(risky._active, false);
+    assert.equal(src._subs.size, 0, 'failed _addSub must not leak upstream subscription');
+
+    // Recover once underlying signal becomes valid
+    src.value = 7;
+    assert.equal(risky.value, 21);
+    const seen = [];
+    const dispose = effect(() => {
+      seen.push(risky.value);
+    });
+    assert.deepEqual(seen, [21]);
+    src.value = 8;
+    assert.deepEqual(seen, [21, 24]);
+    dispose();
+    assert.equal(src._subs.size, 0);
+  });
+});

@@ -1,0 +1,353 @@
+// @ts-check
+/**
+ * `NodeHttp2Adapter` — Zero-dependency `node:http2` adapter supporting HTTP/2 over TLS
+ * (with `allowHTTP1: true` fallback) and cleartext h2c, bridging cleanly to Web `Request`/`Response`.
+ */
+
+import http2 from 'node:http2';
+import { Readable } from 'node:stream';
+
+const HTTP2_FORBIDDEN_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-connection',
+  'transfer-encoding',
+  'upgrade',
+  'te',
+]);
+
+/**
+ * Safely construct a canonical request URL from HTTP/2 `:authority`/`host` and `req.url`.
+ * @param {string} protocol
+ * @param {string | string[] | undefined} rawAuthority
+ * @param {string} rawUrl
+ * @returns {string}
+ */
+function buildH2RequestUrl(protocol, rawAuthority, rawUrl) {
+  if (/^https?:\/\//i.test(rawUrl)) {
+    try {
+      return new URL(rawUrl).href;
+    } catch {
+      const err = new Error('Invalid absolute request URL');
+      /** @type {any} */ (err).status = 400;
+      throw err;
+    }
+  }
+  const authStr = Array.isArray(rawAuthority) ? rawAuthority[0] : rawAuthority;
+  const authority = String(authStr || '127.0.0.1').trim();
+  if (!authority || /[\s/\\?#@\x00-\x1f\x7f]/.test(authority)) {
+    const err = new Error('Invalid :authority or Host header');
+    /** @type {any} */ (err).status = 400;
+    throw err;
+  }
+  const pathPart = rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`;
+  try {
+    return new URL(`${protocol}://${authority}${pathPart}`).href;
+  } catch {
+    const err = new Error('Invalid request URL or :authority header');
+    /** @type {any} */ (err).status = 400;
+    throw err;
+  }
+}
+
+/**
+ * Convert an `Http2ServerRequest` to a standard Web `Request`.
+ * Populates `host` from `:authority` when absent and aborts on post-body disconnect.
+ * @param {http2.Http2ServerRequest} req
+ * @param {string} protocol
+ * @param {http2.Http2ServerResponse} [res]
+ * @returns {{ request: Request, ip: string }}
+ */
+function h2RequestToWebRequest(req, protocol, res) {
+  const rawAuthority = req.headers[':authority'] || req.headers.host;
+  const rawUrl = req.url || '/';
+  const fullUrl = buildH2RequestUrl(protocol, rawAuthority, rawUrl);
+
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (k.startsWith(':') || v === undefined) continue;
+    try {
+      if (Array.isArray(v)) {
+        for (const item of v) headers.append(k, item);
+      } else {
+        headers.append(k, v);
+      }
+    } catch {
+      // Ignore malformed header lines
+    }
+  }
+  if (!headers.has('host') && req.headers[':authority']) {
+    const authVal = Array.isArray(req.headers[':authority'])
+      ? req.headers[':authority'][0]
+      : req.headers[':authority'];
+    if (authVal) headers.set('host', authVal);
+  }
+
+  const abortController = new AbortController();
+  const abortOnce = (reason) => {
+    if (!abortController.signal.aborted) {
+      abortController.abort(reason);
+    }
+  };
+  req.once('aborted', () => abortOnce(new Error('HTTP/2 stream aborted')));
+  req.once('close', () => {
+    if (!req.complete) abortOnce(new Error('HTTP/2 stream closed'));
+  });
+  if (res) {
+    res.once('close', () => {
+      if (!res.writableEnded) abortOnce(new Error('HTTP/2 client disconnected before response finished'));
+    });
+  }
+
+  const method = (req.method || 'GET').toUpperCase();
+  const hasBody = method !== 'GET' && method !== 'HEAD';
+
+  /** @type {RequestInit & { duplex?: string }} */
+  const init = {
+    method,
+    headers,
+    signal: abortController.signal,
+  };
+  if (hasBody) {
+    init.body = /** @type {any} */ (Readable.toWeb(req));
+    init.duplex = 'half';
+  }
+
+  return {
+    request: new Request(fullUrl, init),
+    ip: req.socket?.remoteAddress || '127.0.0.1',
+  };
+}
+
+/**
+ * Stream a Web `Response` back onto an `Http2ServerResponse`, stripping HTTP/1-only headers.
+ * @param {Response} webResponse
+ * @param {http2.Http2ServerResponse} res
+ */
+async function writeWebResponseToH2(webResponse, res) {
+  if (res.writableEnded || res.destroyed) return;
+
+  /** @type {Record<string, string | string[]>} */
+  const outHeaders = {};
+  const setCookies = typeof webResponse.headers.getSetCookie === 'function'
+    ? webResponse.headers.getSetCookie()
+    : [];
+
+  webResponse.headers.forEach((value, key) => {
+    const lower = key.toLowerCase();
+    if (lower === 'set-cookie' || HTTP2_FORBIDDEN_HEADERS.has(lower)) return;
+    outHeaders[lower] = value;
+  });
+  if (setCookies.length > 0) {
+    outHeaders['set-cookie'] = setCookies;
+  }
+
+  res.writeHead(webResponse.status, outHeaders);
+
+  if (!webResponse.body) {
+    res.end();
+    return;
+  }
+
+  const reader = webResponse.body.getReader();
+  const onClose = () => {
+    reader.cancel().catch(() => {});
+  };
+  res.once('close', onClose);
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (res.writableEnded || res.destroyed) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        const ok = res.write(value);
+        if (!ok && !res.destroyed) {
+          await new Promise((resolve) => {
+            const done = () => {
+              res.off('drain', done);
+              res.off('close', done);
+              res.off('error', done);
+              resolve();
+            };
+            res.once('drain', done);
+            res.once('close', done);
+            res.once('error', done);
+          });
+        }
+      }
+    }
+  } catch {
+    // Stream closed early
+  } finally {
+    res.off('close', onClose);
+    reader.releaseLock();
+    if (!res.writableEnded && !res.destroyed) {
+      res.end();
+    }
+  }
+}
+
+/**
+ * HTTP/2 adapter built on `node:http2` (supports TLS with ALPN + HTTP/1.1 fallback, or cleartext h2c).
+ */
+export class NodeHttp2Adapter {
+  /**
+   * @param {{
+   *   tls?: { key: string | Buffer, cert: string | Buffer, ca?: string | Buffer },
+   *   allowHTTP1?: boolean,
+   * }} [options]
+   */
+  constructor(options = {}) {
+    this.options = options;
+    this.protocol = options.tls ? 'https' : 'http';
+    /** @type {http2.Http2Server | http2.Http2SecureServer | null} */
+    this.server = null;
+    /** @type {Set<http2.ServerHttp2Session>} */
+    this._sessions = new Set();
+    /** @type {Set<Promise<any>>} */
+    this._inFlight = new Set();
+    this._closing = false;
+  }
+
+  /**
+   * Start listening on HTTP/2.
+   * @param {(request: Request, meta: { ip: string, rawUrl?: string }) => Promise<Response>} handler
+   * @param {{ port?: number, host?: string }} [listenOpts]
+   */
+  async listen(handler, listenOpts = {}) {
+    const port = listenOpts.port ?? 0;
+    const host = listenOpts.host || '127.0.0.1';
+
+    const requestListener = (req, res) => {
+      if (this._closing) {
+        res.writeHead(503, { 'content-type': 'application/problem+json' });
+        res.end(JSON.stringify({ status: 503, title: 'Service Unavailable', detail: 'Server is shutting down' }));
+        return;
+      }
+
+      const task = (async () => {
+        try {
+          const { request, ip } = h2RequestToWebRequest(req, this.protocol, res);
+          const webResponse = await handler(request, { ip, rawUrl: req.url || '/' });
+          await writeWebResponseToH2(webResponse, res);
+        } catch (err) {
+          if (!res.headersSent && !res.destroyed) {
+            const isBadReq = /** @type {any} */ (err)?.status === 400;
+            const status = isBadReq ? 400 : 500;
+            const title = isBadReq ? 'Bad Request' : 'Internal Server Error';
+            const detail = isBadReq
+              ? (/** @type {Error} */ (err)?.message || 'Bad Request')
+              : 'Unhandled server error';
+            res.writeHead(status, { 'content-type': 'application/problem+json; charset=utf-8' });
+            res.end(JSON.stringify({ status, title, detail }));
+          } else if (!res.writableEnded && !res.destroyed) {
+            res.end();
+          }
+        }
+      })();
+
+      this._inFlight.add(task);
+      task.finally(() => this._inFlight.delete(task));
+    };
+
+    this.server = this.options.tls
+      ? http2.createSecureServer(
+          { ...this.options.tls, allowHTTP1: this.options.allowHTTP1 ?? true },
+          requestListener
+        )
+      : http2.createServer(requestListener);
+
+    this.server.on('session', (session) => {
+      this._sessions.add(session);
+      session.once('close', () => this._sessions.delete(session));
+    });
+
+    await new Promise((resolve, reject) => {
+      this.server.once('error', reject);
+      this.server.listen(port, host, () => {
+        this.server.off('error', reject);
+        resolve();
+      });
+    });
+
+    const addr = this.server.address();
+    const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+    const actualHost = typeof addr === 'object' && addr && addr.address ? addr.address : host;
+    const formattedHost = actualHost.includes(':') ? `[${actualHost}]` : actualHost;
+    return {
+      port: actualPort,
+      host: actualHost,
+      url: `${this.protocol}://${formattedHost}:${actualPort}`,
+      server: this.server,
+    };
+  }
+
+  /**
+   * Gracefully drain in-flight streams and close all HTTP/2 sessions.
+   * @param {{ drainTimeoutMs?: number }} [opts]
+   */
+  async close(opts = {}) {
+    if (!this.server) return;
+    this._closing = true;
+    const srv = this.server;
+    const drainTimeoutMs = opts.drainTimeoutMs ?? 5000;
+
+    if (this._inFlight.size > 0) {
+      let timer;
+      await Promise.race([
+        Promise.allSettled([...this._inFlight]),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, drainTimeoutMs);
+          timer.unref();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+
+    // Send GOAWAY gracefully and give sessions a brief grace window to drain before forcing destroy
+    const sessionClosePromises = [];
+    for (const session of this._sessions) {
+      sessionClosePromises.push(
+        new Promise((resolve) => {
+          if (session.closed || session.destroyed) {
+            resolve();
+            return;
+          }
+          try {
+            session.close(() => resolve());
+          } catch {
+            session.destroy();
+            resolve();
+          }
+        })
+      );
+    }
+
+    if (sessionClosePromises.length > 0) {
+      const goawayGraceMs = Math.min(drainTimeoutMs, 500);
+      let goawayTimer;
+      await Promise.race([
+        Promise.allSettled(sessionClosePromises),
+        new Promise((resolve) => {
+          goawayTimer = setTimeout(resolve, goawayGraceMs);
+          goawayTimer.unref();
+        }),
+      ]);
+      if (goawayTimer) clearTimeout(goawayTimer);
+    }
+
+    await new Promise((resolve) => {
+      srv.close(() => resolve());
+      for (const session of this._sessions) {
+        if (!session.destroyed) session.destroy();
+      }
+    });
+
+    this.server = null;
+    this._closing = false;
+  }
+}

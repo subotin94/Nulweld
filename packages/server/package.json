@@ -1,0 +1,93 @@
+{
+  "name": "@nulweld/server",
+  "version": "0.1.0",
+  "description": "Zero-dependency NestJS-inspired backend framework for Node.js 24 LTS — DI modules, Radix/URLPattern router, HTTP/1.1 & HTTP/2 adapters, Guards/Interceptors/Pipes/Filters, Auth, SSE, RFC 6455 WebSockets, Scheduler, Health, and optional decorator compiler.",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": ["./di.js", "./register.mjs"],
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./testing": {
+      "types": "./testing.d.ts",
+      "default": "./testing.js"
+    },
+    "./register": {
+      "types": "./register.d.ts",
+      "default": "./register.mjs"
+    },
+    "./decorators": {
+      "types": "./decorators.d.ts",
+      "default": "./decorators.js"
+    },
+    "./metadata": "./metadata.js",
+    "./AGENTS.md": "./AGENTS.md"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "testing.js",
+    "testing.d.ts",
+    "app.js",
+    "auth.js",
+    "compat.js",
+    "config.js",
+    "controller.js",
+    "di.js",
+    "events.js",
+    "exceptions.js",
+    "health.js",
+    "http-adapter.js",
+    "http2-adapter.js",
+    "logger.js",
+    "metadata.js",
+    "module.js",
+    "orm.js",
+    "pipeline.js",
+    "realtime.js",
+    "router.js",
+    "scheduler.js",
+    "security.js",
+    "static-ssr.js",
+    "decorators.js",
+    "decorators.d.ts",
+    "decorator-compiler.mjs",
+    "register.mjs",
+    "register.d.ts",
+    "AGENTS.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {},
+  "peerDependencies": {
+    "@nulweld/schema": "^0.1.0",
+    "@nulweld/orm": "^0.1.0",
+    "@nulweld/web": "^0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "@nulweld/orm": {
+      "optional": true
+    },
+    "@nulweld/web": {
+      "optional": true
+    }
+  },
+  "keywords": [
+    "nulweld",
+    "server",
+    "backend",
+    "di",
+    "nestjs",
+    "http2",
+    "websocket",
+    "zero-dependency",
+    "esm",
+    "node24"
+  ]
+}

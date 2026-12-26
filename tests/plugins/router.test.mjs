@@ -1,0 +1,649 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { effect, h, html, createApp, renderToString } from '../../packages/core/index.js';
+import {
+  createRouter,
+  RouterView,
+  Link,
+  useRouter,
+  useRoute,
+  ROUTER_TOKEN,
+} from '../../packages/router/index.js';
+
+function renderAppToString(app) {
+  return renderToString(app);
+}
+
+describe('@nulweld/router — route matching & resolution', () => {
+  it('matches static routes, dynamic :params, query strings, and hash', () => {
+    const Home = () => h('h1', null, 'Home');
+    const OrderDetail = () => h('div', null, 'Detail');
+
+    const router = createRouter({
+      mode: 'memory',
+      routes: [
+        { path: '/', component: Home, meta: { title: 'Home' } },
+        { path: '/orders/:id', component: OrderDetail, meta: { auth: true } },
+        { path: '/orgs/:org/orders/:id', component: OrderDetail },
+      ],
+    });
+
+    const m1 = router.resolve('/');
+    assert.equal(m1.status, 200);
+    assert.equal(m1.path, '/');
+    assert.deepEqual(m1.params, {});
+    assert.equal(m1.meta.title, 'Home');
+
+    const m2 = router.resolve('/orders/ORD%2042?status=open&tag=a&tag=b#summary');
+    assert.equal(m2.status, 200);
+    assert.equal(m2.path, '/orders/ORD%2042');
+    assert.deepEqual(m2.params, { id: 'ORD 42' });
+    assert.deepEqual(m2.query, { status: 'open', tag: ['a', 'b'] });
+    assert.equal(m2.hash, '#summary');
+    assert.equal(m2.meta.auth, true);
+
+    const m3 = router.resolve('/orgs/acme/orders/99');
+    assert.equal(m3.status, 200);
+    assert.deepEqual(m3.params, { org: 'acme', id: '99' });
+  });
+
+  it('ranks static > :param > wildcard regardless of declaration order', () => {
+    const Wildcard = () => h('div', null, '404');
+    const OrderParam = () => h('div', null, 'param');
+    const OrderNew = () => h('div', null, 'new');
+    const FilesWild = () => h('div', null, 'files');
+
+    const router = createRouter({
+      mode: 'memory',
+      routes: [
+        { path: '*', component: Wildcard, name: 'catchall' },
+        { path: '/orders/:id', component: OrderParam, name: 'param' },
+        { path: '/orders/new', component: OrderNew, name: 'new' },
+        { path: '/files/*', component: FilesWild, name: 'files' },
+      ],
+    });
+
+    assert.equal(router.resolve('/orders/new').route?.name, 'new');
+    assert.equal(router.resolve('/orders/123').route?.name, 'param');
+    assert.deepEqual(router.resolve('/files/docs/2026/spec.md').params, { '*': 'docs/2026/spec.md' });
+    assert.equal(router.resolve('/files/docs/2026/spec.md').route?.name, 'files');
+    assert.equal(router.resolve('/unknown/path').route?.name, 'catchall');
+    assert.equal(router.resolve('/unknown/path').params['*'], 'unknown/path');
+  });
+
+  it('respects base path prefix on resolve and href', () => {
+    const Page = () => h('div', null, 'Orders');
+    const router = createRouter({
+      mode: 'history',
+      base: '/erp/',
+      routes: [{ path: '/orders', component: Page }],
+    });
+
+    const match = router.resolve('/erp/orders?page=2');
+    assert.equal(match.status, 200);
+    assert.equal(match.path, '/orders');
+    assert.equal(match.href, '/erp/orders?page=2');
+    assert.deepEqual(match.query, { page: '2' });
+  });
+
+  it('returns status 404 when no route matches and supports fallback component', () => {
+    const NotFound = () => h('section', null, 'Not Found');
+    const router = createRouter({
+      mode: 'memory',
+      fallback: NotFound,
+      routes: [{ path: '/', component: () => h('div', null, 'Home') }],
+    });
+
+    const m = router.resolve('/missing');
+    assert.equal(m.status, 404);
+    assert.equal(m.route, null);
+    assert.equal(router.fallback, NotFound);
+  });
+});
+
+describe('@nulweld/router — navigation, guards, lazy loading & loaders', () => {
+  it('updates current signal reactively on push, replace, and back in memory/SSR mode', async () => {
+    const Home = () => h('div', null, 'Home');
+    const Orders = () => h('div', null, 'Orders');
+    const Detail = () => h('div', null, 'Detail');
+
+    const router = createRouter({
+      mode: 'memory',
+      routes: [
+        { path: '/', component: Home },
+        { path: '/orders', component: Orders },
+        { path: '/orders/:id', component: Detail },
+      ],
+    });
+
+    const seenPaths = [];
+    const dispose = effect(() => {
+      seenPaths.push(router.current.value.path);
+    });
+
+    await router.push('/orders');
+    await router.push('/orders/7');
+    await router.replace('/orders/8');
+    await router.back();
+
+    dispose();
+    assert.deepEqual(seenPaths, ['/', '/orders', '/orders/7', '/orders/8', '/orders']);
+    assert.equal(router.current.value.path, '/orders');
+  });
+
+  it('enforces sync & async beforeEnter guards (false cancels, string redirects)', async () => {
+    let authed = false;
+    const Home = () => h('div', null, 'Home');
+    const Login = () => h('div', null, 'Login');
+    const Admin = () => h('div', null, 'Admin');
+    const Blocked = () => h('div', null, 'Blocked');
+
+    const router = createRouter({
+      mode: 'memory',
+      routes: [
+        { path: '/', component: Home },
+        { path: '/login', component: Login },
+        {
+          path: '/admin',
+          component: Admin,
+          beforeEnter: async () => (authed ? true : '/login'),
+        },
+        {
+          path: '/blocked',
+          component: Blocked,
+          beforeEnter: () => false,
+        },
+      ],
+    });
+
+    await router.push('/blocked');
+    assert.equal(router.current.value.path, '/', 'returning false must cancel navigation');
+
+    await router.push('/admin');
+    assert.equal(router.current.value.path, '/login', 'returning string must redirect');
+
+    authed = true;
+    await router.push('/admin');
+    assert.equal(router.current.value.path, '/admin');
+  });
+
+  it('supports lazy route loading with caching and loading state transitions', async () => {
+    let loadCount = 0;
+    const LazyPage = () => h('main', null, 'Lazy Content');
+
+    const router = createRouter({
+      mode: 'memory',
+      routes: [
+        { path: '/', component: () => h('div', null, 'Home') },
+        {
+          path: '/lazy',
+          load: async () => {
+            loadCount += 1;
+            await new Promise((r) => setTimeout(r, 10));
+            return { default: LazyPage };
+          },
+        },
+      ],
+    });
+
+    const loadingStates = [];
+    const dispose = effect(() => {
+      loadingStates.push({
+        path: router.current.value.path,
+        loading: router.current.value.loading,
+        hasComp: Boolean(router.current.value.component),
+      });
+    });
+
+    await router.push('/lazy');
+    assert.equal(loadCount, 1);
+    assert.equal(router.current.value.component, LazyPage);
+    assert.equal(router.current.value.loading, false);
+    assert.equal(router.current.value.error, null);
+
+    // Navigate away and back — lazy module should be cached
+    await router.push('/');
+    await router.push('/lazy');
+    assert.equal(loadCount, 1, 'lazy route component should be cached after first load');
+
+    dispose();
+    assert.ok(
+      loadingStates.some((s) => s.path === '/lazy' && s.loading === true),
+      'should transition through loading: true while lazy loading'
+    );
+  });
+
+  it('runs async loader(ctx), populates data/error, and cancels superseded navigations', async () => {
+    let abortedFirst = false;
+
+    const router = createRouter({
+      mode: 'memory',
+      routes: [
+        { path: '/', component: () => h('div', null, 'Home') },
+        {
+          path: '/orders/:id',
+          component: ({ data }) => h('div', null, data?.label ?? ''),
+          loader: async ({ params, signal }) => {
+            if (params.id === 'fail') {
+              throw new Error('Order fetch failed');
+            }
+            if (params.id === 'slow') {
+              await new Promise((resolve) => {
+                signal.addEventListener('abort', () => {
+                  abortedFirst = true;
+                  resolve();
+                });
+                setTimeout(resolve, 80);
+              });
+              return { id: 'slow', label: 'Slow Order' };
+            }
+            await new Promise((r) => setTimeout(r, 10));
+            return { id: params.id, label: `Order #${params.id}` };
+          },
+        },
+      ],
+    });
+
+    // Race two navigations: slow first, fast second
+    const p1 = router.push('/orders/slow');
+    const p2 = router.push('/orders/42');
+    await Promise.all([p1, p2]);
+
+    assert.equal(abortedFirst, true, 'superseded loader AbortSignal should be aborted');
+    assert.equal(router.current.value.path, '/orders/42');
+    assert.deepEqual(router.current.value.data, { id: '42', label: 'Order #42' });
+    assert.equal(router.current.value.loading, false);
+    assert.equal(router.current.value.error, null);
+
+    // Failing loader sets error cleanly without crashing
+    await router.push('/orders/fail');
+    assert.equal(router.current.value.loading, false);
+    assert.ok(router.current.value.error instanceof Error);
+    assert.equal(router.current.value.error.message, 'Order fetch failed');
+  });
+});
+
+describe('@nulweld/router — plugin DI, nested layouts, RouterView & Link', () => {
+  it('installs plugin, renders nested layout + RouterView, and wires Link activeClass & clicks', async () => {
+    const OrdersLayout = ({ children }) => h('section', { class: 'orders-layout' }, children);
+    const OrderDetail = () => {
+      const route = useRoute();
+      return h('article', null, `Order ${route.params.id}`);
+    };
+    const Home = () => h('main', null, 'Overview');
+    const NotFound = () => h('div', { class: 'not-found' }, '404 Page');
+
+    const router = createRouter({
+      mode: 'memory',
+      fallback: NotFound,
+      routes: [
+        { path: '/', component: Home },
+        {
+          path: '/orders',
+          layout: OrdersLayout,
+          children: [
+            { path: '', component: () => h('ul', null, 'All Orders') },
+            { path: ':id', component: OrderDetail },
+          ],
+        },
+      ],
+    });
+
+    assert.equal(router.name, '@nulweld/router');
+    assert.equal(router.version, '0.1.0');
+
+    const Shell = () =>
+      h(
+        'div',
+        null,
+        h(Link, { to: '/', class: 'nav', activeClass: 'is-active' }, 'Home'),
+        h(Link, { to: '/orders', class: 'nav', activeClass: 'is-active' }, 'Orders'),
+        h(Link, { to: '/orders', class: 'nav-exact', activeClass: 'is-exact', exact: true }, 'OrdersExact'),
+        h(RouterView, null)
+      );
+
+    const app = createApp(Shell).use(router);
+    assert.equal(app.inject(ROUTER_TOKEN), router);
+
+    // Navigate to nested order detail route and verify SSR output
+    await router.push('/orders/77');
+    const htmlStr = renderAppToString(app, Shell);
+    assert.ok(htmlStr.includes('class="orders-layout"'), 'should wrap child in layout');
+    assert.ok(htmlStr.includes('Order 77'), 'should render OrderDetail via useRoute()');
+    assert.ok(htmlStr.includes('class="nav is-active"'), '/orders link should be active on /orders/77');
+    assert.ok(!htmlStr.includes('is-exact'), 'exact Link to /orders must not be active on /orders/77');
+    assert.ok(!htmlStr.includes('href="/" class="nav is-active"'), 'root Link must not be active on /orders/77');
+
+    // Verify Link click handler prevents default on left click and ignores ctrl/middle clicks
+    let capturedLinkVnode = null;
+    const CaptureLink = () => {
+      capturedLinkVnode = Link({ to: '/orders/99', class: 'nav', children: 'Order 99' });
+      return capturedLinkVnode;
+    };
+    const app2 = createApp(CaptureLink).use(router);
+    renderAppToString(app2, CaptureLink);
+    assert.ok(capturedLinkVnode && typeof capturedLinkVnode.props?.onClick === 'function');
+
+    // Ctrl+click must NOT preventDefault or navigate
+    let prevented = false;
+    capturedLinkVnode.props.onClick({
+      button: 0,
+      ctrlKey: true,
+      preventDefault() {
+        prevented = true;
+      },
+    });
+    assert.equal(prevented, false);
+    assert.equal(router.current.value.path, '/orders/77');
+
+    // Normal left-click MUST preventDefault and call router.push
+    capturedLinkVnode.props.onClick({
+      button: 0,
+      preventDefault() {
+        prevented = true;
+      },
+    });
+    assert.equal(prevented, true);
+    assert.equal(router.current.value.path, '/orders/99');
+
+    // Verify 404 fallback renders when unmatched
+    await router.push('/no-such-route');
+    const html404 = renderAppToString(app, Shell);
+    assert.ok(html404.includes('404 Page'), 'should render fallback component on 404');
+  });
+
+  it('works seamlessly with html tagged templates, initialPath + isReady(), and loading/error views', async () => {
+    const Detail = ({ data, params }) => html`<div class="detail">${params.id}: ${data.title}</div>`;
+    const router = createRouter({
+      mode: 'memory',
+      initialPath: '/items/abc',
+      routes: [
+        {
+          path: '/items/:id',
+          load: async () => ({ default: Detail }),
+          loader: async ({ params }) => ({ title: `Item-${params.id}` }),
+        },
+        {
+          path: '/loop-a',
+          beforeEnter: () => '/loop-b',
+          component: () => html`<div>A</div>`,
+        },
+        {
+          path: '/loop-b',
+          beforeEnter: () => '/loop-a',
+          component: () => html`<div>B</div>`,
+        },
+      ],
+    });
+
+    await router.isReady();
+
+    const App = () => html`
+      <nav><${Link} to="/items/abc" class="tab" activeClass="active">Item ABC<//></nav>
+      <${RouterView}
+        loading=${() => html`<span class="spinner">Loading...</span>`}
+        error=${({ error }) => html`<p class="err">${error.message}</p>`}
+      />
+    `;
+    const app = createApp(App).use(router);
+    const rendered = renderToString(app);
+    assert.ok(rendered.includes('class="tab active"'));
+    assert.ok(rendered.includes('aria-current="page"'));
+    assert.ok(rendered.includes('abc: Item-abc'));
+
+    // Redirect loop must terminate safely with an error rendered via RouterView error prop
+    await router.push('/loop-a');
+    const errRendered = renderToString(app);
+    assert.ok(errRendered.includes('redirect loop'));
+  });
+
+  it('throws a descriptive error if useRouter() is called without installing the plugin', () => {
+    const Bad = () => {
+      useRouter();
+      return h('div', null, 'nope');
+    };
+    const app = createApp(Bad);
+    assert.throws(() => renderToString(app), /requires createRouter\(\)/);
+  });
+
+  it('blocks initial beforeEnter auth guard bypass (sync deny, async pending/redirect, from === null) and resolves isReady() to RouteState on sync routes', async () => {
+    let secretMounted = 0;
+    const Secret = () => {
+      secretMounted++;
+      return h('div', null, 'TOP SECRET');
+    };
+    const Login = () => h('div', null, 'Login Page');
+    const Home = () => h('div', null, 'Home');
+
+    // 1. Sync initial beforeEnter returning false -> component MUST stay null and never render
+    let seenSyncFrom = 'unset';
+    const deniedRouter = createRouter({
+      mode: 'memory',
+      initialPath: '/secret',
+      routes: [
+        {
+          path: '/secret',
+          component: Secret,
+          beforeEnter: (_to, from) => {
+            seenSyncFrom = from;
+            return false;
+          },
+        },
+      ],
+    });
+    const deniedState = await deniedRouter.isReady();
+    assert.equal(seenSyncFrom, null, 'initial beforeEnter must receive from === null');
+    assert.equal(deniedState.component, null);
+    assert.equal(deniedState.loading, false);
+    const deniedHtml = renderToString(createApp(() => h(RouterView)).use(deniedRouter));
+    assert.equal(secretMounted, 0, 'denied initial route component must never mount');
+    assert.ok(!deniedHtml.includes('TOP SECRET'));
+
+    // 2. Async initial beforeEnter -> starts with loading: true, component: null before guard settles
+    let resolveGuard;
+    let seenAsyncFrom = 'unset';
+    const asyncRouter = createRouter({
+      mode: 'memory',
+      initialPath: '/secret',
+      routes: [
+        { path: '/login', component: Login },
+        {
+          path: '/secret',
+          component: Secret,
+          beforeEnter: (_to, from) => {
+            seenAsyncFrom = from;
+            return new Promise((r) => { resolveGuard = r; });
+          },
+        },
+      ],
+    });
+
+    assert.equal(asyncRouter.current.value.loading, true);
+    assert.equal(asyncRouter.current.value.component, null);
+    assert.deepEqual(asyncRouter.current.value.layouts, []);
+    const pendingHtml = renderToString(
+      createApp(() => h(RouterView, { loading: h('span', null, 'Checking auth...') })).use(asyncRouter),
+    );
+    assert.equal(secretMounted, 0);
+    assert.ok(pendingHtml.includes('Checking auth...'));
+
+    resolveGuard('/login');
+    const finalState = await asyncRouter.isReady();
+    assert.equal(seenAsyncFrom, null);
+    assert.equal(finalState.path, '/login');
+    assert.equal(finalState.component, Login);
+    assert.equal(secretMounted, 0);
+
+    // 3. Sync initial route without guards/loaders -> isReady() MUST resolve to initial RouteState (not undefined)
+    const syncRouter = createRouter({
+      mode: 'memory',
+      initialPath: '/',
+      routes: [{ path: '/', component: Home }],
+    });
+    const readyState = await syncRouter.isReady();
+    assert.ok(readyState && typeof readyState === 'object');
+    assert.equal(readyState.path, '/');
+    assert.equal(readyState.component, Home);
+  });
+
+  it('normalizes //evil.com, /\\evil.com, and /// safely and filters prototype keys in parseQuery', () => {
+    const Home = () => h('div', null, 'Home');
+    const Orders = () => h('div', null, 'Orders');
+    const router = createRouter({
+      mode: 'history',
+      routes: [
+        { path: '/', component: Home },
+        { path: '/orders', component: Orders },
+      ],
+    });
+
+    const mProtocolRel = router.resolve('//evil.com/phish?x=1');
+    assert.equal(mProtocolRel.path, '/evil.com/phish');
+    assert.equal(mProtocolRel.href, '/evil.com/phish?x=1');
+
+    const mBackslash = router.resolve('/\\evil.com/phish');
+    assert.equal(mBackslash.path, '/evil.com/phish');
+    assert.equal(mBackslash.href, '/evil.com/phish');
+
+    const mSlashes = router.resolve('///');
+    assert.equal(mSlashes.path, '/');
+    assert.equal(mSlashes.href, '/');
+
+    // <Link to="///"> must NOT mark /orders as active
+    router.push('/orders');
+    const app = createApp(() => h(Link, { to: '///', activeClass: 'active' }, 'Root')).use(router);
+    const linkHtml = renderToString(app);
+    assert.ok(!linkHtml.includes('class="active"'));
+
+    // parseQuery must filter __proto__, constructor, prototype
+    const qMatch = router.resolve('/orders?__proto__=bad&constructor=bad&prototype=bad&safe=ok');
+    assert.equal(Object.hasOwn(qMatch.query, '__proto__'), false);
+    assert.equal(Object.hasOwn(qMatch.query, 'constructor'), false);
+    assert.equal(Object.hasOwn(qMatch.query, 'prototype'), false);
+    assert.equal(qMatch.query.safe, 'ok');
+    assert.equal(({}).polluted, undefined);
+  });
+
+  it('prevents hash-mode double navigation aborting loaders, keeps back() memoryIndex synced on guard cancel, and clears activeAbort after settling', async () => {
+    // 1. Memory mode back() cancelled by guard preserves memoryIndex
+    let allowA = true;
+    const memRouter = createRouter({
+      mode: 'memory',
+      initialPath: '/a',
+      routes: [
+        { path: '/a', component: () => h('div', null, 'A'), beforeEnter: () => allowA },
+        { path: '/b', component: () => h('div', null, 'B') },
+      ],
+    });
+    await memRouter.push('/b');
+    assert.equal(memRouter.current.value.path, '/b');
+
+    allowA = false;
+    await memRouter.back();
+    assert.equal(memRouter.current.value.path, '/b', 'cancelled back() must stay on /b');
+
+    // Re-enabling guard and calling back() again must still reach /a (memoryIndex was NOT desynced!)
+    allowA = true;
+    await memRouter.back();
+    assert.equal(memRouter.current.value.path, '/a');
+
+    // 2. activeAbort cleared after loader settles (subsequent nav must NOT abort already-settled signal)
+    let firstSignal = null;
+    const abortRouter = createRouter({
+      mode: 'memory',
+      routes: [
+        { path: '/', component: () => h('div', null, 'Home') },
+        {
+          path: '/item/:id',
+          component: () => h('div', null, 'Item'),
+          loader: async ({ params, signal }) => {
+            if (params.id === '1') firstSignal = signal;
+            return { id: params.id };
+          },
+        },
+      ],
+    });
+    await abortRouter.push('/item/1');
+    assert.ok(firstSignal);
+    assert.equal(firstSignal.aborted, false);
+    await abortRouter.push('/item/2');
+    assert.equal(firstSignal.aborted, false, 'settled loader AbortSignal must not be aborted by later navigation');
+
+    // 3. Hash mode programmatic push() suppresses hashchange echo (no double guard / no loader abort)
+    const prevWindow = globalThis.window;
+    const listeners = new Map();
+    let currentHash = '#/';
+    const fakeWindow = {
+      location: {
+        get hash() {
+          return currentHash;
+        },
+        set hash(val) {
+          currentHash = val;
+          // Simulate browser firing hashchange on programmatic hash assignment
+          const fns = listeners.get('hashchange') || [];
+          for (const fn of fns) fn();
+        },
+        pathname: '/',
+        search: '',
+      },
+      history: {
+        replaceState(_s, _t, url) {
+          if (typeof url === 'string' && url.startsWith('#')) currentHash = url;
+        },
+        pushState(_s, _t, url) {
+          if (typeof url === 'string' && url.startsWith('#')) currentHash = url;
+        },
+        back() {},
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = listeners.get(type) || [];
+        const idx = arr.indexOf(fn);
+        if (idx !== -1) arr.splice(idx, 1);
+      },
+    };
+
+    globalThis.window = fakeWindow;
+    try {
+      let guardCalls = 0;
+      let loaderAborted = false;
+      let loaderRuns = 0;
+      const hashRouter = createRouter({
+        mode: 'hash',
+        routes: [
+          { path: '/', component: () => h('div', null, 'Home') },
+          {
+            path: '/orders/:id',
+            component: () => h('div', null, 'Order'),
+            beforeEnter: () => {
+              guardCalls++;
+              return true;
+            },
+            loader: async ({ params, signal }) => {
+              loaderRuns++;
+              signal.addEventListener('abort', () => { loaderAborted = true; });
+              await new Promise((r) => setTimeout(r, 10));
+              return { id: params.id };
+            },
+          },
+        ],
+      });
+
+      const app = createApp(() => h(RouterView)).use(hashRouter);
+      const state = await hashRouter.push('/orders/55');
+      assert.equal(guardCalls, 1, 'hash mode push() must invoke beforeEnter only once');
+      assert.equal(loaderRuns, 1, 'hash mode push() must invoke loader only once');
+      assert.equal(loaderAborted, false, 'hash mode push() must not abort its own loader via hashchange echo');
+      assert.deepEqual(state.data, { id: '55' });
+      app.unmount();
+    } finally {
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+    }
+  });
+});

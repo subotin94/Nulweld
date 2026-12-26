@@ -1,0 +1,33 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "jsxImportSource": "@nulweld/web",
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "baseUrl": ".",
+    "paths": {
+      "@nulweld/web": ["./packages/core/index.d.ts"],
+      "@nulweld/web/jsx-runtime": ["./packages/core/jsx-runtime.d.ts"],
+      "@nulweld/router": ["./packages/router/index.d.ts"],
+      "@nulweld/i18n": ["./packages/i18n/index.d.ts"],
+      "@nulweld/http": ["./packages/http/index.d.ts"],
+      "@nulweld/ui": ["./packages/ui/index.d.ts"],
+      "@nulweld/schema": ["./packages/schema/index.d.ts"],
+      "@nulweld/orm": ["./packages/orm/index.d.ts"],
+      "@nulweld/server": ["./packages/server/index.d.ts"],
+      "@nulweld/server/decorators": ["./packages/server/decorators.d.ts"],
+      "@nulweld/server/register": ["./packages/server/register.d.ts"],
+      "@nulweld/server/testing": ["./packages/server/testing.d.ts"],
+      "@nulweld/devtools": ["./packages/devtools/index.d.ts"],
+      "@nulweld/admin": ["./packages/admin/index.d.ts"]
+    }
+  },
+  "include": ["demo/**/*", "demo-fullstack/**/*", "packages/**/*.d.ts"]
+}

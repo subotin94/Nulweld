@@ -1,0 +1,1075 @@
+/**
+ * Project scaffolding (`init`) for Nulweld (`frontend` & `fullstack` templates).
+ * Every scaffolded project is 100% zero-dependency, tokens-only SCSS,
+ * passes `auditProject({ dir })` with 0 violations, and builds out of the box.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { escapeHtmlAttr } from './html.mjs';
+
+export const VALID_INIT_TEMPLATES = Object.freeze(['frontend', 'fullstack']);
+
+const BASE_BROWSER_IMPORTS = Object.freeze({
+  '@nulweld/web': '/packages/core/index.js',
+  '@nulweld/router': '/packages/router/index.js',
+  '@nulweld/i18n': '/packages/i18n/index.js',
+  '@nulweld/http': '/packages/http/index.js',
+  '@nulweld/schema': '/packages/schema/index.js',
+  '@nulweld/ui': '/packages/ui/index.js',
+  '@nulweld/styles/': '/packages/styles/',
+});
+
+/**
+ * Sanitizes an arbitrary project name into a safe npm package name
+ * (`pkg-name` or `@scope/pkg-name`). Throws if `strict` is true and empty.
+ */
+export function sanitizePackageName(rawName, { fallback = 'nulweld-app', strict = false } = {}) {
+  const input = typeof rawName === 'string' ? rawName.trim() : '';
+  if (!input) {
+    if (strict) {
+      throw new Error('Invalid --name value: package name cannot be empty.');
+    }
+    return fallback;
+  }
+
+  const cleanSegment = (seg) =>
+    seg
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/\.{2,}/g, '-')
+      .replace(/^[-._]+|[-._]+$/g, '');
+
+  if (input.startsWith('@') && input.includes('/')) {
+    const slashIdx = input.indexOf('/');
+    const scope = cleanSegment(input.slice(1, slashIdx));
+    const pkg = cleanSegment(input.slice(slashIdx + 1));
+    if (scope && pkg) {
+      return `@${scope}/${pkg}`;
+    }
+    if (strict) {
+      throw new Error(`Invalid scoped --name value "${rawName}".`);
+    }
+    return pkg || fallback;
+  }
+
+  const cleaned = cleanSegment(input);
+  if (!cleaned) {
+    if (strict) {
+      throw new Error(`Invalid --name value "${rawName}": must contain alphanumeric characters.`);
+    }
+    return fallback;
+  }
+  return cleaned;
+}
+
+function buildImportMapJson() {
+  return JSON.stringify({ imports: BASE_BROWSER_IMPORTS }, null, 4)
+    .split('\n')
+    .map((line, idx) => (idx === 0 ? `  ${line}` : `  ${line}`))
+    .join('\n');
+}
+
+function buildFrontendTemplateFiles(pkgName) {
+  const safeTitle = escapeHtmlAttr(pkgName);
+
+  const packageJson = {
+    name: pkgName,
+    version: '0.1.0',
+    private: true,
+    type: 'module',
+    engines: {
+      node: '>=24.0.0',
+    },
+    scripts: {
+      start: 'nulweld dev . --port 3000',
+      dev: 'nulweld dev . --port 3000',
+      build: 'nulweld build . --out dist',
+      audit: 'nulweld audit .',
+    },
+    dependencies: {},
+    devDependencies: {},
+  };
+
+  const resolveJson = {
+    name: pkgName,
+    version: '0.1.0',
+    imports: { ...BASE_BROWSER_IMPORTS },
+  };
+
+  const tsconfigJson = {
+    compilerOptions: {
+      target: 'ES2023',
+      module: 'ESNext',
+      moduleResolution: 'bundler',
+      jsx: 'react-jsx',
+      jsxImportSource: '@nulweld/web',
+      experimentalDecorators: true,
+      emitDecoratorMetadata: true,
+      allowImportingTsExtensions: true,
+      noEmit: true,
+      strict: true,
+      skipLibCheck: true,
+    },
+    include: ['src/**/*'],
+  };
+
+  const indexHtml = `<!DOCTYPE html>
+<html lang="en" class="rc-theme-default">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${safeTitle} — Nulweld</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 44 44'%3E%3Cpath d='M2 8.8L12.2 24V43H2V8.8Z' fill='%235BA3E6'/%3E%3Cpath d='M2 1H13.8L42 43H30.2L2 1Z' fill='%235BA3E6'/%3E%3Cpath d='M31.8 1H42V35.2L31.8 20V1Z' fill='%235BA3E6'/%3E%3C/svg%3E">
+  <script type="importmap">
+${buildImportMapJson()}
+  </script>
+  <link rel="stylesheet" href="/packages/styles/nulweld-styles.css">
+  <link rel="stylesheet" href="/styles.scss">
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module" src="/src/app.tsx"></script>
+</body>
+</html>
+`;
+
+  const stylesScss = `$container-max: 880px;
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-family-primary);
+  background: var(--background-basic-color-2);
+  color: var(--text-basic-color);
+  line-height: var(--line-height-md);
+}
+
+.app-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.app-main {
+  width: 100%;
+  max-width: $container-max;
+  margin: 0 auto;
+  padding: var(--spacing-xl) var(--spacing-lg);
+  display: grid;
+  gap: var(--spacing-lg);
+}
+
+.hero-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+
+  h1 {
+    margin: 0;
+    font-size: var(--font-size-2xl);
+    font-weight: var(--font-weight-semibold);
+  }
+
+  p {
+    margin: var(--spacing-xs) 0 0;
+    color: var(--text-hint-color);
+    font-size: var(--font-size-sm);
+  }
+}
+
+.counter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-md);
+  margin-top: var(--spacing-md);
+}
+
+.stat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  padding: var(--spacing-sm) var(--spacing-md);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-basic-color);
+  background: var(--background-basic-color-2);
+  font-size: var(--font-size-sm);
+  color: var(--text-basic-color);
+}
+`;
+
+  const appTsx = `import { createApp, useComputed, useSignal } from '@nulweld/web';
+import {
+  RcBadge,
+  RcButton,
+  RcCard,
+  RcField,
+  RcInput,
+  RcLayout,
+  RcNavbar,
+  RcNavbarActions,
+  RcNavbarBrand,
+  RcNavbarSpacer,
+  RcToastHost,
+  nulweldUI,
+  useTheme,
+  useToast,
+} from '@nulweld/ui';
+
+function readValue(ev: unknown): string {
+  if (typeof ev === 'string') return ev;
+  const target = (ev as { target?: { value?: string } } | null)?.target;
+  return target?.value ?? '';
+}
+
+function App() {
+  const { theme, toggleTheme } = useTheme();
+  const toast = useToast();
+  const count = useSignal<number>(1);
+  const doubled = useComputed<number>(() => count.value * 2);
+  const greetingName = useSignal<string>('Nulweld');
+
+  return (
+    <RcLayout class="app-shell">
+      <RcNavbar>
+        <RcNavbarBrand>
+          <strong>${pkgName}</strong>
+        </RcNavbarBrand>
+        <RcNavbarSpacer />
+        <RcNavbarActions>
+          <RcBadge status="primary">Zero-Dep</RcBadge>
+          <RcButton variant="ghost" size="sm" onClick={() => toggleTheme()}>
+            {theme.value === 'dark' ? 'Light Theme' : 'Dark Theme'}
+          </RcButton>
+        </RcNavbarActions>
+      </RcNavbar>
+
+      <main class="app-main">
+        <div class="hero-header">
+          <div>
+            <h1>Hello, {greetingName.value || 'Developer'}</h1>
+            <p>Native .tsx, .scss, fine-grained Signals, and Fluent UI with zero dependencies.</p>
+          </div>
+          <RcBadge status="success">Theme: {theme.value}</RcBadge>
+        </div>
+
+        <RcCard title="Interactive Signals Counter">
+          <p>Edit the greeting or increment the signal counter to observe instant fine-grained updates.</p>
+
+          <RcField label="Greeting Name">
+            <RcInput
+              value={greetingName.value}
+              placeholder="Enter your name"
+              onInput={(ev: unknown) => {
+                greetingName.value = readValue(ev);
+              }}
+            />
+          </RcField>
+
+          <div class="counter-row">
+            <span class="stat-pill">
+              Count: <strong>{count.value}</strong>
+            </span>
+            <span class="stat-pill">
+              Doubled: <strong>{doubled.value}</strong>
+            </span>
+            <RcButton
+              status="primary"
+              onClick={() => {
+                count.value += 1;
+                toast.show({
+                  message: \`Count updated to \${count.value}\`,
+                  status: 'success',
+                });
+              }}
+            >
+              Increment
+            </RcButton>
+            <RcButton
+              variant="outline"
+              onClick={() => {
+                count.value = 0;
+              }}
+            >
+              Reset
+            </RcButton>
+          </div>
+        </RcCard>
+      </main>
+
+      <RcToastHost />
+    </RcLayout>
+  );
+}
+
+createApp(App)
+  .use(nulweldUI({ theme: 'default' }))
+  .mount('#app');
+`;
+
+  const readmeMd = `# ${pkgName}
+
+Zero-dependency Nulweld frontend application (native \`.tsx\`, \`.scss\`, Signals, and Fluent \`@nulweld/ui\`).
+
+## Commands
+
+\`\`\`bash
+# Start local dev server with native TSX/SCSS compilation and live reload
+npx nulweld dev . --port 3000
+
+# Create a content-hashed production build in ./dist
+npx nulweld build . --out dist
+
+# Verify zero-dependency purity and browser import boundaries
+npx nulweld audit .
+\`\`\`
+
+## Structure
+
+- \`index.html\` — Entry HTML with native import map and Nulweld Styles
+- \`styles.scss\` — Token-driven SCSS supporting Light (\`.rc-theme-default\`) and Dark (\`.rc-theme-dark\`) themes
+- \`src/app.tsx\` — Root TSX component using \`@nulweld/web\` Signals and \`@nulweld/ui\`
+- \`nulweld.json\` — Browser module import map
+- \`tsconfig.json\` — Editor TypeScript / TSX IntelliSense configuration (\`noEmit: true\`)
+`;
+
+  return {
+    'package.json': JSON.stringify(packageJson, null, 2) + '\n',
+    'nulweld.json': JSON.stringify(resolveJson, null, 2) + '\n',
+    'tsconfig.json': JSON.stringify(tsconfigJson, null, 2) + '\n',
+    'index.html': indexHtml,
+    'styles.scss': stylesScss,
+    'src/app.tsx': appTsx,
+    'README.md': readmeMd,
+  };
+}
+
+function buildFullstackTemplateFiles(pkgName) {
+  const safeTitle = escapeHtmlAttr(pkgName);
+
+  const packageJson = {
+    name: pkgName,
+    version: '0.1.0',
+    private: true,
+    type: 'module',
+    engines: {
+      node: '>=24.0.0',
+    },
+    scripts: {
+      start: 'nulweld dev web --api server/main.ts --port 3000 --api-port 4000',
+      dev: 'nulweld dev web --api server/main.ts --port 3000 --api-port 4000',
+      server: 'nulweld server server/main.ts --watch --port 4000',
+      build: 'nulweld build web --out dist --api server/main.ts',
+      audit: 'nulweld audit .',
+    },
+    dependencies: {},
+    devDependencies: {},
+  };
+
+  const resolveJson = {
+    name: pkgName,
+    version: '0.1.0',
+    imports: { ...BASE_BROWSER_IMPORTS },
+  };
+
+  const tsconfigJson = {
+    compilerOptions: {
+      target: 'ES2023',
+      module: 'ESNext',
+      moduleResolution: 'bundler',
+      jsx: 'react-jsx',
+      jsxImportSource: '@nulweld/web',
+      experimentalDecorators: true,
+      emitDecoratorMetadata: true,
+      allowImportingTsExtensions: true,
+      noEmit: true,
+      strict: true,
+      skipLibCheck: true,
+    },
+    include: ['shared/**/*', 'server/**/*', 'web/**/*'],
+  };
+
+  const taskDtoTs = `import {
+  IsBoolean,
+  IsOptional,
+  IsString,
+  MaxLength,
+  MinLength,
+  Trim,
+  s,
+} from '@nulweld/schema';
+
+export interface TaskRecord {
+  id: string;
+  title: string;
+  completed: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateTaskInput {
+  title: string;
+}
+
+export interface UpdateTaskInput {
+  title?: string;
+  completed?: boolean;
+}
+
+export class CreateTaskDto {
+  @Trim()
+  @IsString()
+  @MinLength(2)
+  @MaxLength(160)
+  title!: string;
+}
+
+export class UpdateTaskDto {
+  @IsOptional()
+  @Trim()
+  @IsString()
+  @MinLength(2)
+  @MaxLength(160)
+  title?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  completed?: boolean;
+}
+
+export const CreateTaskSchema = s.object({
+  title: s.string().trim().min(2, 'Task title must be at least 2 characters').max(160),
+});
+
+export const UpdateTaskSchema = s.object({
+  title: s.string().trim().min(2).max(160).optional(),
+  completed: s.boolean().optional(),
+});
+`;
+
+  const entitiesTs = `import {
+  Column,
+  CreateDateColumn,
+  Entity,
+  PrimaryGeneratedColumn,
+  UpdateDateColumn,
+} from '@nulweld/orm';
+
+@Entity({ name: 'Task', table: 'tasks' })
+export class TaskEntity {
+  @PrimaryGeneratedColumn('uuid')
+  id!: string;
+
+  @Column('varchar', { length: 160, nullable: false })
+  title!: string;
+
+  @Column({ type: 'boolean', default: false })
+  completed!: boolean;
+
+  @CreateDateColumn()
+  createdAt!: Date;
+
+  @UpdateDateColumn()
+  updatedAt!: Date;
+}
+`;
+
+  const appModuleTs = `import { DevToolsModule } from '@nulweld/devtools';
+import { eq, getRepositoryToken, type Repository } from '@nulweld/orm';
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  HealthModule,
+  HttpCode,
+  Inject,
+  Injectable,
+  Module,
+  NotFoundException,
+  OrmModule,
+  Param,
+  Patch,
+  Post,
+  bodyParser,
+  createServer,
+  securityHeaders,
+} from '@nulweld/server';
+import { CreateTaskDto, UpdateTaskDto } from '../shared/task.dto.ts';
+import { TaskEntity } from './entities.ts';
+
+@Injectable()
+export class TasksService {
+  constructor(
+    @Inject(getRepositoryToken(TaskEntity))
+    private readonly tasksRepo: Repository<TaskEntity>,
+  ) {}
+
+  async list(): Promise<TaskEntity[]> {
+    return this.tasksRepo.find({
+      order: { createdAt: 'DESC' },
+    });
+  }
+
+  async create(input: CreateTaskDto): Promise<TaskEntity> {
+    return this.tasksRepo.save({
+      title: input.title,
+      completed: false,
+    });
+  }
+
+  async update(id: string, input: UpdateTaskDto): Promise<TaskEntity> {
+    const existing = await this.tasksRepo.findOneBy({ id: eq(id) });
+    if (!existing) {
+      throw new NotFoundException(\`Task "\${id}" not found\`);
+    }
+    return this.tasksRepo.save({
+      ...existing,
+      title: input.title !== undefined ? input.title : existing.title,
+      completed: input.completed !== undefined ? input.completed : existing.completed,
+    });
+  }
+
+  async remove(id: string): Promise<{ deleted: true; id: string }> {
+    const existing = await this.tasksRepo.findOneBy({ id: eq(id) });
+    if (!existing) {
+      throw new NotFoundException(\`Task "\${id}" not found\`);
+    }
+    await this.tasksRepo.delete({ id: eq(id) });
+    return { deleted: true, id };
+  }
+}
+
+@Controller('/api/tasks')
+export class TasksController {
+  constructor(private readonly tasks: TasksService) {}
+
+  @Get('/')
+  list() {
+    return this.tasks.list();
+  }
+
+  @Post('/')
+  @HttpCode(201)
+  create(@Body(CreateTaskDto) body: CreateTaskDto) {
+    return this.tasks.create(body);
+  }
+
+  @Patch('/:id')
+  update(@Param('id') id: string, @Body(UpdateTaskDto) body: UpdateTaskDto) {
+    return this.tasks.update(id, body);
+  }
+
+  @Delete('/:id')
+  remove(@Param('id') id: string) {
+    return this.tasks.remove(id);
+  }
+}
+
+export interface CreateFullstackAppOptions {
+  database?: string;
+  synchronize?: boolean;
+  devToolsEnabled?: boolean;
+  accessLog?: boolean;
+  shutdownHooks?: boolean;
+}
+
+export async function createFullstackApp(opts: CreateFullstackAppOptions = {}) {
+  const isProd = process.env.NODE_ENV === 'production';
+
+  @Module({
+    name: 'AppModule',
+    imports: [
+      OrmModule.forRoot({
+        type: 'sqlite',
+        database: opts.database ?? ':memory:',
+        entities: [TaskEntity],
+        synchronize: opts.synchronize ?? !isProd,
+      }),
+      OrmModule.forFeature([TaskEntity]),
+      HealthModule.forRoot({ path: '/health' }),
+      DevToolsModule.forRoot({
+        path: '/__devtools',
+        enabled: opts.devToolsEnabled ?? !isProd,
+        title: '${pkgName} DevTools',
+      }),
+    ],
+    controllers: [TasksController],
+    providers: [TasksService],
+  })
+  class AppModule {}
+
+  const app = await createServer(AppModule, {
+    accessLog: opts.accessLog ?? true,
+    shutdownHooks: opts.shutdownHooks ?? true,
+  });
+
+  app.use(securityHeaders({ frameOptions: 'SAMEORIGIN' }));
+  app.use(bodyParser({ maxJsonBytes: 1_048_576 }));
+
+  return app;
+}
+`;
+
+  const mainTs = `import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { createFullstackApp } from './app.module.ts';
+
+export async function bootstrap() {
+  const port = Number(process.env.PORT ?? 4000);
+  const host = String(process.env.HOST || '127.0.0.1');
+  const database = process.env.DATABASE_PATH || ':memory:';
+
+  const app = await createFullstackApp({ database });
+  const info = await app.listen({ port, host });
+  const displayHost = host.includes(':') && !host.startsWith('[') ? \`[\${host}]\` : host;
+  const baseUrl = \`http://\${displayHost}:\${info.port}\`;
+
+  console.log(\`\\n  ${pkgName} API ready at \${baseUrl}/api/tasks\`);
+  if (process.env.NODE_ENV !== 'production') {
+    console.log(\`  DevTools UI: \${baseUrl}/__devtools\`);
+  }
+  console.log(\`  Health:      \${baseUrl}/health/live\\n\`);
+
+  return { app, info };
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMain) {
+  bootstrap().catch((err) => {
+    console.error('[server] Failed to start:', err);
+    process.exit(1);
+  });
+}
+`;
+
+  const webIndexHtml = `<!DOCTYPE html>
+<html lang="en" class="rc-theme-default">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${safeTitle} — Nulweld Full-Stack</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 44 44'%3E%3Cpath d='M2 8.8L12.2 24V43H2V8.8Z' fill='%235BA3E6'/%3E%3Cpath d='M2 1H13.8L42 43H30.2L2 1Z' fill='%235BA3E6'/%3E%3Cpath d='M31.8 1H42V35.2L31.8 20V1Z' fill='%235BA3E6'/%3E%3C/svg%3E">
+  <script type="importmap">
+${buildImportMapJson()}
+  </script>
+  <link rel="stylesheet" href="/packages/styles/nulweld-styles.css">
+  <link rel="stylesheet" href="/styles.scss">
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module" src="/app.tsx"></script>
+</body>
+</html>
+`;
+
+  const webStylesScss = `$container-max: 960px;
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-family-primary);
+  background: var(--background-basic-color-2);
+  color: var(--text-basic-color);
+  line-height: var(--line-height-md);
+}
+
+.fs-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.fs-main {
+  width: 100%;
+  max-width: $container-max;
+  margin: 0 auto;
+  padding: var(--spacing-xl) var(--spacing-lg);
+  display: grid;
+  gap: var(--spacing-lg);
+}
+
+.fs-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--spacing-md);
+
+  .fs-form-input {
+    flex: 1 1 260px;
+  }
+}
+
+.fs-task-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--spacing-sm);
+}
+
+.fs-task-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+  padding: var(--spacing-sm) var(--spacing-md);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-basic-color);
+  background: var(--background-basic-color-1);
+
+  &.is-done .fs-task-title {
+    text-decoration: line-through;
+    color: var(--text-hint-color);
+  }
+}
+
+.fs-empty {
+  color: var(--text-hint-color);
+  font-size: var(--font-size-sm);
+  margin: 0;
+}
+`;
+
+  const webAppTsx = `import { createApp, useComputed, useEffect, useSignal } from '@nulweld/web';
+import { createTypedClient, HttpError } from '@nulweld/http';
+import { s } from '@nulweld/schema';
+import {
+  RcAlert,
+  RcBadge,
+  RcButton,
+  RcCard,
+  RcCheckbox,
+  RcField,
+  RcInput,
+  RcLayout,
+  RcNavbar,
+  RcNavbarActions,
+  RcNavbarBrand,
+  RcNavbarSpacer,
+  RcSpinner,
+  RcToastHost,
+  nulweldUI,
+  useTheme,
+  useToast,
+} from '@nulweld/ui';
+import type { CreateTaskInput, TaskRecord, UpdateTaskInput } from '../shared/task.dto.ts';
+
+interface AppRoutes {
+  tasks: {
+    list: { method: 'GET'; path: '/tasks'; response: TaskRecord[] };
+    create: { method: 'POST'; path: '/tasks'; body: CreateTaskInput; response: TaskRecord };
+    update: { method: 'PATCH'; path: '/tasks/:id'; params: { id: string }; body: UpdateTaskInput; response: TaskRecord };
+    remove: { method: 'DELETE'; path: '/tasks/:id'; params: { id: string }; response: { deleted: true; id: string } };
+  };
+}
+
+const api = createTypedClient<AppRoutes>({
+  baseUrl: '/api',
+  routes: {
+    tasks: {
+      list: { method: 'GET', path: '/tasks' },
+      create: { method: 'POST', path: '/tasks' },
+      update: { method: 'PATCH', path: '/tasks/:id' },
+      remove: { method: 'DELETE', path: '/tasks/:id' },
+    },
+  },
+});
+
+const TaskTitleSchema = s.object({
+  title: s.string().trim().min(2, 'Task title must be at least 2 characters').max(160),
+});
+
+function readValue(ev: unknown): string {
+  if (typeof ev === 'string') return ev;
+  const target = (ev as { target?: { value?: string } } | null)?.target;
+  return target?.value ?? '';
+}
+
+function FullstackApp() {
+  const { theme, toggleTheme } = useTheme();
+  const toast = useToast();
+  const tasks = useSignal<TaskRecord[]>([]);
+  const loading = useSignal<boolean>(true);
+  const errorMessage = useSignal<string>('');
+  const newTitle = useSignal<string>('');
+  const completedCount = useComputed<number>(() => tasks.value.filter((t) => t.completed).length);
+
+  async function refreshTasks() {
+    loading.value = true;
+    errorMessage.value = '';
+    try {
+      tasks.value = await api.tasks.list();
+    } catch (err) {
+      errorMessage.value = err instanceof HttpError ? err.message : 'Unable to reach /api/tasks';
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  useEffect(() => {
+    refreshTasks();
+  }, []);
+
+  async function handleCreate(ev: Event) {
+    ev.preventDefault();
+    const parsed = TaskTitleSchema.safeParse({ title: newTitle.value });
+    if (!parsed.success) {
+      errorMessage.value = parsed.issues[0]?.message || 'Invalid task title';
+      return;
+    }
+    errorMessage.value = '';
+    try {
+      const created = await api.tasks.create({ body: { title: parsed.data.title } });
+      tasks.value = [created, ...tasks.value];
+      newTitle.value = '';
+      toast.show({ message: 'Task added', status: 'success' });
+    } catch (err) {
+      errorMessage.value = err instanceof HttpError ? err.message : 'Failed to create task';
+    }
+  }
+
+  async function handleToggle(task: TaskRecord) {
+    try {
+      const updated = await api.tasks.update({
+        params: { id: task.id },
+        body: { completed: !task.completed },
+      });
+      tasks.value = tasks.value.map((item) => (item.id === updated.id ? updated : item));
+    } catch (err) {
+      toast.show({
+        message: err instanceof HttpError ? err.message : 'Failed to update task',
+        status: 'danger',
+      });
+    }
+  }
+
+  async function handleDelete(task: TaskRecord) {
+    try {
+      await api.tasks.remove({ params: { id: task.id } });
+      tasks.value = tasks.value.filter((item) => item.id !== task.id);
+      toast.show({ message: 'Task removed', status: 'info' });
+    } catch (err) {
+      toast.show({
+        message: err instanceof HttpError ? err.message : 'Failed to remove task',
+        status: 'danger',
+      });
+    }
+  }
+
+  return (
+    <RcLayout class="fs-shell">
+      <RcNavbar>
+        <RcNavbarBrand>
+          <strong>${pkgName}</strong>
+        </RcNavbarBrand>
+        <RcNavbarSpacer />
+        <RcNavbarActions>
+          <RcBadge status="primary">
+            {completedCount.value}/{tasks.value.length} Done
+          </RcBadge>
+          <RcButton as="a" href="/__devtools" target="_blank" rel="noopener noreferrer" variant="ghost" size="sm">
+            DevTools
+          </RcButton>
+          <RcButton variant="ghost" size="sm" onClick={() => toggleTheme()}>
+            {theme.value === 'dark' ? 'Light' : 'Dark'}
+          </RcButton>
+        </RcNavbarActions>
+      </RcNavbar>
+
+      <main class="fs-main">
+        {errorMessage.value ? (
+          <RcAlert status="danger" title="Request Error">
+            {errorMessage.value}
+          </RcAlert>
+        ) : null}
+
+        <RcCard title="New Task">
+          <form class="fs-form" onSubmit={handleCreate}>
+            <div class="fs-form-input">
+              <RcField label="Task Title">
+                <RcInput
+                  value={newTitle.value}
+                  placeholder="Ship zero-dependency full-stack feature"
+                  onInput={(ev: unknown) => {
+                    newTitle.value = readValue(ev);
+                  }}
+                />
+              </RcField>
+            </div>
+            <RcButton type="submit" status="primary">
+              Add Task
+            </RcButton>
+          </form>
+        </RcCard>
+
+        <RcCard title="Tasks">
+          {loading.value ? (
+            <RcSpinner message="Loading tasks..." />
+          ) : tasks.value.length === 0 ? (
+            <p class="fs-empty">No tasks yet. Create your first task above.</p>
+          ) : (
+            <ul class="fs-task-list">
+              {tasks.value.map((task) => (
+                <li key={task.id} class={task.completed ? 'fs-task-row is-done' : 'fs-task-row'}>
+                  <RcCheckbox
+                    checked={task.completed}
+                    onChange={() => handleToggle(task)}
+                  >
+                    <span class="fs-task-title">{task.title}</span>
+                  </RcCheckbox>
+                  <RcButton variant="ghost" status="danger" size="sm" onClick={() => handleDelete(task)}>
+                    Delete
+                  </RcButton>
+                </li>
+              ))}
+            </ul>
+          )}
+        </RcCard>
+      </main>
+
+      <RcToastHost />
+    </RcLayout>
+  );
+}
+
+createApp(FullstackApp)
+  .use(nulweldUI({ theme: 'default' }))
+  .mount('#app');
+`;
+
+  const readmeMd = `# ${pkgName}
+
+Zero-dependency Nulweld full-stack application (\`@nulweld/web\`, \`@nulweld/ui\`, \`@nulweld/http\`, \`@nulweld/schema\`, \`@nulweld/orm\`, \`@nulweld/server\`, and \`@nulweld/devtools\`).
+
+## Commands
+
+\`\`\`bash
+# Start full-stack dev server (frontend on :3000, API on :4000, auto-proxy)
+npx nulweld dev web --api server/main.ts --port 3000 --api-port 4000
+
+# Run backend API standalone with watch + automatic decorator loading
+npx nulweld server server/main.ts --watch --port 4000
+
+# Build hashed static frontend + ahead-of-time compiled Node server into ./dist
+npx nulweld build web --out dist --api server/main.ts
+
+# Verify zero-dependency purity and browser vs Node import boundaries
+npx nulweld audit .
+\`\`\`
+
+## Endpoints
+
+- \`GET /api/tasks\` — List tasks
+- \`POST /api/tasks\` — Create task (validated with \`CreateTaskDto\`)
+- \`PATCH /api/tasks/:id\` — Update task
+- \`DELETE /api/tasks/:id\` — Delete task
+- \`GET /__devtools\` — Nulweld DevTools Portal (disabled automatically in production)
+- \`GET /health/live\` — Health probe
+`;
+
+  return {
+    'package.json': JSON.stringify(packageJson, null, 2) + '\n',
+    'nulweld.json': JSON.stringify(resolveJson, null, 2) + '\n',
+    'tsconfig.json': JSON.stringify(tsconfigJson, null, 2) + '\n',
+    'shared/task.dto.ts': taskDtoTs,
+    'server/entities.ts': entitiesTs,
+    'server/app.module.ts': appModuleTs,
+    'server/main.ts': mainTs,
+    'web/index.html': webIndexHtml,
+    'web/styles.scss': webStylesScss,
+    'web/app.tsx': webAppTsx,
+    'README.md': readmeMd,
+  };
+}
+
+/**
+ * Scaffolds a new zero-dependency Nulweld project (`frontend` or `fullstack`).
+ */
+export async function initProject({
+  dir,
+  template = 'frontend',
+  name = undefined,
+  force = false,
+  silent = false,
+} = {}) {
+  if (typeof dir !== 'string' || !dir.trim()) {
+    throw new Error('Missing target directory. Usage: nulweld init <dir> [--template frontend|fullstack] [--name <pkg>] [--force]');
+  }
+  if (dir.includes('\0')) {
+    throw new Error('Invalid target directory: null bytes are not allowed.');
+  }
+
+  const normalizedTemplate = typeof template === 'string' ? template.trim().toLowerCase() : '';
+  if (!VALID_INIT_TEMPLATES.includes(normalizedTemplate)) {
+    throw new Error(
+      `Unknown template "${template}". Supported templates: ${VALID_INIT_TEMPLATES.join(', ')}.`
+    );
+  }
+
+  const targetDir = path.resolve(process.cwd(), dir);
+  if (fs.existsSync(targetDir)) {
+    const stat = fs.statSync(targetDir);
+    if (!stat.isDirectory()) {
+      throw new Error(`Target path "${targetDir}" already exists and is not a directory.`);
+    }
+    const existing = fs.readdirSync(targetDir);
+    if (existing.length > 0 && !force) {
+      throw new Error(
+        `Target directory "${targetDir}" already exists and is not empty. Pass --force to overwrite.`
+      );
+    }
+  }
+
+  const pkgName = name !== undefined && name !== null
+    ? sanitizePackageName(String(name), { strict: true })
+    : sanitizePackageName(path.basename(targetDir), { fallback: 'nulweld-app' });
+
+  const fileMap = normalizedTemplate === 'fullstack'
+    ? buildFullstackTemplateFiles(pkgName)
+    : buildFrontendTemplateFiles(pkgName);
+
+  fs.mkdirSync(targetDir, { recursive: true });
+
+  const writtenFiles = [];
+  for (const [relPosix, content] of Object.entries(fileMap)) {
+    const diskPath = path.join(targetDir, ...relPosix.split('/'));
+    fs.mkdirSync(path.dirname(diskPath), { recursive: true });
+    fs.writeFileSync(diskPath, content, 'utf8');
+    writtenFiles.push(relPosix);
+  }
+  writtenFiles.sort();
+
+  if (!silent) {
+    console.log(`\n  Scaffolded Nulweld (${normalizedTemplate}) project "${pkgName}"`);
+    console.log(`  Directory: ${targetDir}`);
+    console.log(`  Files:     ${writtenFiles.length} (0 external dependencies)`);
+    console.log(`  Next steps:`);
+    console.log(`    cd ${dir}`);
+    if (normalizedTemplate === 'fullstack') {
+      console.log(`    npx nulweld dev web --api server/main.ts --port 3000 --api-port 4000`);
+    } else {
+      console.log(`    npx nulweld dev . --port 3000`);
+    }
+    console.log('');
+  }
+
+  return {
+    dir: targetDir,
+    name: pkgName,
+    template: normalizedTemplate,
+    files: writtenFiles,
+  };
+}

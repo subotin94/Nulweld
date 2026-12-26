@@ -1,0 +1,140 @@
+/* Compiled from @resolve-components/theme: chip/rc-chip.scss */
+@layer rc.reset, rc.tokens, rc.base, rc.components;
+
+@layer rc.components {
+  .rc-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--chip-gap);
+    border-radius: var(--chip-border-radius);
+    border: 1px solid var(--chip-default-border-color);
+    background: var(--chip-default-background-color);
+    color: var(--chip-default-text-color);
+    font-family: var(--chip-font-family);
+    font-weight: var(--chip-font-weight);
+    white-space: nowrap;
+    cursor: default;
+    user-select: none;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .rc-chip {
+      transition: background var(--transition-duration-fast) var(--transition-timing), color var(--transition-duration-fast) var(--transition-timing), border-color var(--transition-duration-fast) var(--transition-timing), box-shadow var(--transition-duration-fast) var(--transition-timing);
+    }
+  }
+  .rc-chip-sm {
+    font-size: var(--chip-sm-font-size);
+    padding: var(--chip-sm-padding);
+  }
+  .rc-chip-sm .rc-chip-icon, .rc-chip-sm .rc-chip-close rc-icon {
+    width: 0.875rem;
+    height: 0.875rem;
+    font-size: 0.875rem;
+  }
+  .rc-chip-md {
+    font-size: var(--chip-md-font-size);
+    padding: var(--chip-md-padding);
+  }
+  .rc-chip-md .rc-chip-icon, .rc-chip-md .rc-chip-close rc-icon {
+    width: 1rem;
+    height: 1rem;
+    font-size: 1rem;
+  }
+  .rc-chip-primary {
+    background: var(--chip-primary-background-color);
+    color: var(--chip-primary-text-color);
+    border-color: transparent;
+  }
+  .rc-chip-success {
+    background: var(--chip-success-background-color);
+    color: var(--chip-success-text-color);
+    border-color: transparent;
+  }
+  .rc-chip-warning {
+    background: var(--chip-warning-background-color);
+    color: var(--chip-warning-text-color);
+    border-color: transparent;
+  }
+  .rc-chip-danger {
+    background: var(--chip-danger-background-color);
+    color: var(--chip-danger-text-color);
+    border-color: transparent;
+  }
+  .rc-chip-info {
+    background: var(--chip-info-background-color);
+    color: var(--chip-info-text-color);
+    border-color: transparent;
+  }
+  .rc-chip-clickable {
+    cursor: pointer;
+  }
+  .rc-chip-clickable:hover:not(.rc-chip-disabled) {
+    background: var(--chip-hover-background-color);
+    border-color: var(--chip-hover-border-color);
+  }
+  .rc-chip-clickable:focus-visible {
+    outline: 2px solid var(--chip-focus-outline-color);
+    outline-offset: 2px;
+  }
+  .rc-chip-clickable.rc-chip-primary:hover:not(.rc-chip-disabled) {
+    filter: brightness(0.9);
+  }
+  .rc-chip-clickable.rc-chip-success:hover:not(.rc-chip-disabled) {
+    filter: brightness(0.9);
+  }
+  .rc-chip-clickable.rc-chip-warning:hover:not(.rc-chip-disabled) {
+    filter: brightness(0.9);
+  }
+  .rc-chip-clickable.rc-chip-danger:hover:not(.rc-chip-disabled) {
+    filter: brightness(0.9);
+  }
+  .rc-chip-clickable.rc-chip-info:hover:not(.rc-chip-disabled) {
+    filter: brightness(0.9);
+  }
+  .rc-chip-selected {
+    background: var(--chip-selected-background-color);
+    color: var(--chip-selected-text-color);
+    border-color: transparent;
+  }
+  .rc-chip-disabled {
+    opacity: var(--chip-disabled-opacity);
+    cursor: not-allowed;
+    pointer-events: none;
+  }
+  .rc-chip-icon {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    opacity: 0.8;
+  }
+  .rc-chip-label {
+    display: inline-flex;
+    align-items: center;
+  }
+  .rc-chip-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: none;
+    border: none;
+    padding: 0;
+    margin: 0;
+    margin-left: 0.125rem;
+    cursor: pointer;
+    color: inherit;
+    opacity: 0.65;
+    border-radius: 50%;
+    line-height: 0;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .rc-chip-close {
+      transition: opacity var(--transition-duration-fast) var(--transition-timing), background var(--transition-duration-fast) var(--transition-timing);
+    }
+  }
+  .rc-chip-close:hover:not(:disabled) {
+    opacity: 1;
+    background: var(--chip-close-hover-background-color);
+  }
+  .rc-chip-close:disabled {
+    cursor: not-allowed;
+  }
+}
