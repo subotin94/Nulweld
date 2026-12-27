@@ -627,11 +627,12 @@ export function hydrateNode(
 /**
  * Hydrate server-rendered DOM inside `container`, attaching event listeners, refs,
  * hooks, and signal reactivity in place. Falls back cleanly to client `render()`
- * if the existing DOM does not match the VNode tree.
+ * if the existing DOM does not match the VNode tree (unless `{ strict: true }`).
  * @param {any} vnode
  * @param {any} container
+ * @param {{ strict?: boolean, onMismatch?: (err: HydrationMismatchError) => void }} [options]
  */
-export function hydrate(vnode, container) {
+export function hydrate(vnode, container, options) {
   if (!container) {
     throw new TypeError('hydrate() requires a valid DOM container element.');
   }
@@ -667,7 +668,8 @@ export function hydrate(vnode, container) {
   beginCommitBatch();
 
   let hydratedInstance = null;
-  let mismatched = false;
+  /** @type {HydrationMismatchError | null} */
+  let mismatchErr = null;
   let failed = false;
 
   try {
@@ -694,7 +696,10 @@ export function hydrate(vnode, container) {
     renderState.commitEffects = [];
     disposeHydratedComponents(createdComponents);
     if (err instanceof HydrationMismatchError) {
-      mismatched = true;
+      if (options && options.strict) {
+        throw err;
+      }
+      mismatchErr = err;
     } else {
       throw err;
     }
@@ -711,7 +716,13 @@ export function hydrate(vnode, container) {
     }
   }
 
-  if (mismatched) {
+  if (mismatchErr) {
+    if (options && typeof options.onMismatch === 'function') {
+      options.onMismatch(mismatchErr);
+    }
+    while (container.firstChild) {
+      container.removeChild(container.firstChild);
+    }
     render(vnode, container);
     return;
   }

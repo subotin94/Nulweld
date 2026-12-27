@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { CLI_PACKAGE_DIR } from './constants.mjs';
 import { validateSafeDiskPath } from './utils.mjs';
 import {
   BASE_BROWSER_IMPORTS,
@@ -36,6 +37,55 @@ export const VALID_INIT_PRESETS = VALID_INIT_TEMPLATES;
 export { VALID_RENDER_MODES };
 
 const FORBIDDEN_PACKAGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const IS_INSTALLED_VIA_NPM = CLI_PACKAGE_DIR.split(path.sep).some(
+  (seg) => seg.toLowerCase() === 'node_modules',
+);
+
+function buildPresetNpmManifestDeps(preset) {
+  const ver = `^${getNulweldVersion()}`;
+  const devDependencies = { '@nulweld/cli': ver };
+  if (preset === 'frontend') {
+    return {
+      dependencies: {
+        '@nulweld/web': ver,
+        '@nulweld/router': ver,
+        '@nulweld/i18n': ver,
+        '@nulweld/components': ver,
+        '@nulweld/styles': ver,
+      },
+      devDependencies,
+    };
+  }
+  if (preset === 'backend') {
+    return {
+      dependencies: {
+        '@nulweld/server': ver,
+        '@nulweld/orm': ver,
+        '@nulweld/schema': ver,
+        '@nulweld/devtools': ver,
+      },
+      devDependencies,
+    };
+  }
+  if (preset === 'fullstack') {
+    return {
+      dependencies: {
+        '@nulweld/web': ver,
+        '@nulweld/router': ver,
+        '@nulweld/i18n': ver,
+        '@nulweld/http': ver,
+        '@nulweld/schema': ver,
+        '@nulweld/components': ver,
+        '@nulweld/styles': ver,
+        '@nulweld/orm': ver,
+        '@nulweld/server': ver,
+        '@nulweld/devtools': ver,
+      },
+      devDependencies,
+    };
+  }
+  return { dependencies: {}, devDependencies };
+}
 
 /**
  * Sanitizes an arbitrary project name into a safe npm package name
@@ -113,7 +163,7 @@ function deriveBaseAppName(pkgName) {
   return sanitizeProjectName(raw, { fallback: 'app' });
 }
 
-function buildWorkspaceFiles({ pkgName, scope, preset, renderMode, ai = true, mcp = true, strictZeroDep = false }) {
+function buildWorkspaceFiles({ pkgName, scope, preset, renderMode, ai = true, agents = undefined, mcp = true, strictZeroDep = false, npm = false }) {
   const baseApp = deriveBaseAppName(pkgName);
   const files = {};
   const tsconfigPaths = {};
@@ -200,10 +250,11 @@ function buildWorkspaceFiles({ pkgName, scope, preset, renderMode, ai = true, mc
 
   scripts.test = 'nulweld run-many -t test';
   scripts.lint = 'nulweld run-many -t lint';
-  scripts.audit = 'nulweld audit .';
+  scripts.audit = npm ? 'nulweld audit . --allow-nulweld-npm' : 'nulweld audit .';
   scripts.graph = 'nulweld graph';
   scripts.affected = 'nulweld affected -t test';
 
+  const manifestDeps = npm ? buildPresetNpmManifestDeps(preset) : { dependencies: {}, devDependencies: {} };
   const packageJson = {
     name: pkgName,
     version: '0.1.0',
@@ -213,8 +264,8 @@ function buildWorkspaceFiles({ pkgName, scope, preset, renderMode, ai = true, mc
       node: '>=24.0.0',
     },
     scripts,
-    dependencies: {},
-    devDependencies: {},
+    dependencies: manifestDeps.dependencies,
+    devDependencies: manifestDeps.devDependencies,
   };
 
   const nulweldJson = {
@@ -270,7 +321,7 @@ function buildWorkspaceFiles({ pkgName, scope, preset, renderMode, ai = true, mc
     include: ['apps/**/*', 'libs/**/*'],
   };
 
-  const gitignore = `dist/
+  const gitignore = `${npm ? 'node_modules/\n' : ''}dist/
 .nulweld/
 coverage/
 *.db
@@ -330,6 +381,7 @@ npx nulweld audit .
         preset,
         renderMode,
         projects: createdProjects,
+        agents,
         includeMcp: Boolean(mcp),
         strictZeroDep: Boolean(strictZeroDep),
       }),
@@ -496,8 +548,10 @@ export async function initProject({
   name = undefined,
   scope = undefined,
   ai = true,
+  agents = undefined,
   mcp = true,
   strictZeroDep = false,
+  npm = undefined,
   force = false,
   silent = false,
 } = {}) {
@@ -566,14 +620,18 @@ export async function initProject({
       : sanitizePackageName(path.basename(targetDir), { fallback: 'nulweld-workspace' });
   const resolvedScope = deriveWorkspaceScope(pkgName, scope);
 
+  const useNpm = npm !== undefined ? Boolean(npm) : IS_INSTALLED_VIA_NPM && !strictZeroDep;
+
   const { files: fileMap, createdProjects } = buildWorkspaceFiles({
     pkgName,
     scope: resolvedScope,
     preset: normalizedTemplate,
     renderMode: normalizedRender,
     ai,
+    agents,
     mcp,
     strictZeroDep,
+    npm: useNpm,
   });
 
   const assertSafeScaffoldTarget = (relPosix) => {
@@ -637,10 +695,11 @@ export async function initProject({
       cardLines.push(`  ${c.dim('Projects'.padEnd(11))} ${createdProjects.map((p) => c.white(p.name)).join(c.dim(', '))}`);
     }
     cardLines.push(
-      `  ${c.dim('Files'.padEnd(11))} ${c.green(String(writtenFiles.length))} ${c.dim('(0 external dependencies)')}`,
+      `  ${c.dim('Files'.padEnd(11))} ${c.green(String(writtenFiles.length))} ${c.dim(useNpm ? '(first-party @nulweld/* deps only)' : '(0 external dependencies)')}`,
       '',
       `  ${c.dim('Next steps')}`,
       `   ${c.cyan(GLYPHS.arrow)} ${c.white(`cd ${dir}`)}`,
+      ...(useNpm ? [`   ${c.cyan(GLYPHS.arrow)} ${c.white('npm install')}`] : []),
       `   ${c.cyan(GLYPHS.arrow)} ${c.white(normalizedTemplate === 'empty' ? 'npx nulweld g app web --type fullstack' : 'npm start')}`,
       '',
     );

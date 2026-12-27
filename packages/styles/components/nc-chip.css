@@ -1,0 +1,140 @@
+/* Nulweld Components (@nulweld/styles): nc-chip.css */
+@layer nc.reset, nc.tokens, nc.base, nc.components;
+
+@layer nc.components {
+  .nc-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--chip-gap);
+    border-radius: var(--chip-border-radius);
+    border: 1px solid var(--chip-default-border-color);
+    background: var(--chip-default-background-color);
+    color: var(--chip-default-text-color);
+    font-family: var(--chip-font-family);
+    font-weight: var(--chip-font-weight);
+    white-space: nowrap;
+    cursor: default;
+    user-select: none;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-chip {
+      transition: background var(--transition-duration-fast) var(--transition-timing), color var(--transition-duration-fast) var(--transition-timing), border-color var(--transition-duration-fast) var(--transition-timing), box-shadow var(--transition-duration-fast) var(--transition-timing);
+    }
+  }
+  .nc-chip-sm {
+    font-size: var(--chip-sm-font-size);
+    padding: var(--chip-sm-padding);
+  }
+  .nc-chip-sm .nc-chip-icon, .nc-chip-sm .nc-chip-close nc-icon {
+    width: 0.875rem;
+    height: 0.875rem;
+    font-size: 0.875rem;
+  }
+  .nc-chip-md {
+    font-size: var(--chip-md-font-size);
+    padding: var(--chip-md-padding);
+  }
+  .nc-chip-md .nc-chip-icon, .nc-chip-md .nc-chip-close nc-icon {
+    width: 1rem;
+    height: 1rem;
+    font-size: 1rem;
+  }
+  .nc-chip-primary {
+    background: var(--chip-primary-background-color);
+    color: var(--chip-primary-text-color);
+    border-color: transparent;
+  }
+  .nc-chip-success {
+    background: var(--chip-success-background-color);
+    color: var(--chip-success-text-color);
+    border-color: transparent;
+  }
+  .nc-chip-warning {
+    background: var(--chip-warning-background-color);
+    color: var(--chip-warning-text-color);
+    border-color: transparent;
+  }
+  .nc-chip-danger {
+    background: var(--chip-danger-background-color);
+    color: var(--chip-danger-text-color);
+    border-color: transparent;
+  }
+  .nc-chip-info {
+    background: var(--chip-info-background-color);
+    color: var(--chip-info-text-color);
+    border-color: transparent;
+  }
+  .nc-chip-clickable {
+    cursor: pointer;
+  }
+  .nc-chip-clickable:hover:not(.nc-chip-disabled) {
+    background: var(--chip-hover-background-color);
+    border-color: var(--chip-hover-border-color);
+  }
+  .nc-chip-clickable:focus-visible {
+    outline: 2px solid var(--chip-focus-outline-color);
+    outline-offset: 2px;
+  }
+  .nc-chip-clickable.nc-chip-primary:hover:not(.nc-chip-disabled) {
+    filter: brightness(0.9);
+  }
+  .nc-chip-clickable.nc-chip-success:hover:not(.nc-chip-disabled) {
+    filter: brightness(0.9);
+  }
+  .nc-chip-clickable.nc-chip-warning:hover:not(.nc-chip-disabled) {
+    filter: brightness(0.9);
+  }
+  .nc-chip-clickable.nc-chip-danger:hover:not(.nc-chip-disabled) {
+    filter: brightness(0.9);
+  }
+  .nc-chip-clickable.nc-chip-info:hover:not(.nc-chip-disabled) {
+    filter: brightness(0.9);
+  }
+  .nc-chip-selected {
+    background: var(--chip-selected-background-color);
+    color: var(--chip-selected-text-color);
+    border-color: transparent;
+  }
+  .nc-chip-disabled {
+    opacity: var(--chip-disabled-opacity);
+    cursor: not-allowed;
+    pointer-events: none;
+  }
+  .nc-chip-icon {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    opacity: 0.8;
+  }
+  .nc-chip-label {
+    display: inline-flex;
+    align-items: center;
+  }
+  .nc-chip-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: none;
+    border: none;
+    padding: 0;
+    margin: 0;
+    margin-left: 0.125rem;
+    cursor: pointer;
+    color: inherit;
+    opacity: 0.65;
+    border-radius: 50%;
+    line-height: 0;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-chip-close {
+      transition: opacity var(--transition-duration-fast) var(--transition-timing), background var(--transition-duration-fast) var(--transition-timing);
+    }
+  }
+  .nc-chip-close:hover:not(:disabled) {
+    opacity: 1;
+    background: var(--chip-close-hover-background-color);
+  }
+  .nc-chip-close:disabled {
+    cursor: not-allowed;
+  }
+}

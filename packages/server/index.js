@@ -195,6 +195,11 @@ export {
   getOrmRepositoryToken,
 } from './orm.js';
 export {
+  compress,
+  negotiateEncoding,
+  isCompressibleContentType,
+} from './compress.js';
+export {
   SSR_OPTIONS,
   WEB_APP_OPTIONS,
   StaticAssetsModule,
@@ -203,6 +208,8 @@ export {
   createStaticAssetsMiddleware,
   createSsrMiddleware,
   createWebAppMiddleware,
+  buildSitemapXml,
+  buildRobotsTxt,
   hasUnsafePath,
   resolveStaticSafePath,
   computeImportMapCspHashes,

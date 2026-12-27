@@ -15,7 +15,8 @@
     "./client/admin-app.js": "./client/admin-app.js",
     "./client/admin.css": "./client/admin.css",
     "./AGENTS.md": "./AGENTS.md",
-    "./README.md": "./README.md"
+    "./README.md": "./README.md",
+    "./package.json": "./package.json"
   },
   "files": [
     "index.js",
@@ -45,6 +46,18 @@
     "@nulweld/styles": {
       "optional": true
     }
+  },
+  "homepage": "https://nulweld.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_git/Nulweld",
+    "directory": "packages/admin"
+  },
+  "bugs": {
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_workitems"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "keywords": [
     "nulweld",

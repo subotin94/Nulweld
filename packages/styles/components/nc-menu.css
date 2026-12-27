@@ -1,0 +1,75 @@
+/* Nulweld Components (@nulweld/styles): nc-menu.css */
+@layer nc.reset, nc.tokens, nc.base, nc.components;
+
+@layer nc.components {
+  .nc-menu-panel {
+    background: var(--menu-background);
+    border: 1px solid var(--menu-border-color);
+    border-radius: var(--menu-border-radius);
+    box-shadow: var(--menu-shadow);
+    overflow: hidden;
+    padding: 0.25rem 0;
+    animation: nc-menu-in 120ms ease-out;
+  }
+  .nc-menu-panel:focus {
+    outline: none;
+  }
+  @keyframes nc-menu-in {
+    from {
+      opacity: 0;
+      transform: scale(0.97) translateY(-4px);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1) translateY(0);
+    }
+  }
+  .nc-menu-item {
+    display: block;
+  }
+  .nc-menu-item-btn {
+    all: unset;
+    display: flex;
+    align-items: center;
+    width: 100%;
+    gap: 0.5rem;
+    padding: var(--menu-item-padding);
+    font-family: var(--menu-item-font-family);
+    font-size: var(--menu-item-font-size);
+    color: var(--menu-item-text-color);
+    cursor: pointer;
+    box-sizing: border-box;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-menu-item-btn {
+      transition: background var(--transition-duration-fast) var(--transition-timing);
+    }
+  }
+  .nc-menu-item-btn:hover, .nc-menu-item-btn:focus-visible {
+    background: var(--menu-item-hover-background);
+  }
+  .nc-menu-item-btn:disabled {
+    opacity: var(--menu-item-disabled-opacity);
+    cursor: not-allowed;
+  }
+  .nc-menu-item-danger .nc-menu-item-btn {
+    color: var(--menu-item-danger-color);
+  }
+  .nc-menu-item-icon {
+    font-size: 1rem;
+    flex-shrink: 0;
+    color: var(--menu-icon-color);
+  }
+  .nc-menu-item-danger .nc-menu-item-icon {
+    color: var(--menu-item-danger-color);
+  }
+  .nc-menu-item-label {
+    flex: 1;
+  }
+  .nc-menu-separator {
+    display: block;
+    height: 1px;
+    background: var(--menu-separator-color);
+    margin: 0.25rem 0;
+  }
+}

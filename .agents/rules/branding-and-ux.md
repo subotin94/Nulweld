@@ -9,10 +9,10 @@ description: "Apply when designing or polishing Nulweld UI pages, documentation 
 - **Name:** `Nulweld` (`@nulweld/*` packages).
 - **Primary Brand Color:** `#5BA3E6`.
 - **Logo Aesthetic:** Clean, geometric, flat **N** emblem inspired by Resolve—**strictly no gradients**.
-- **Themes:** Every UI page (`apps/demo/`, `apps/erp-web/`, `@nulweld/devtools`, `@nulweld/admin`) must look intentional and balanced in both Fluent Light (`.rc-theme-default`) and Dark (`.rc-theme-dark`) modes using `@nulweld/styles` tokens.
+- **Themes:** Every UI page (`apps/demo/`, `apps/erp-web/`, `@nulweld/devtools`, `@nulweld/admin`) must look intentional and balanced in both Fluent Light (`.nc-theme-default`) and Dark (`.nc-theme-dark`) modes using `@nulweld/styles` tokens.
 
 ## Documentation & Demo Craft
-- `apps/demo/` is the **official Nulweld framework website, interactive docs portal, 30-component gallery, and playground**—never dummy placeholder scaffolding.
+- `apps/demo/` is the **official Nulweld framework website, interactive docs portal, 38-component Nulweld Components gallery, and playground**—never dummy placeholder scaffolding.
 - Show idiomatic Nulweld code in examples: class components with `@Component`/`@Signal`/`@Computed`/`@Effect`, `class-validator` DTOs, `@Entity` ORM models, and NestJS-style controllers—never React `use*` hooks or stale APIs.
 
 ## CLI & Logger Craft

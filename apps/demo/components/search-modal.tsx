@@ -1,8 +1,8 @@
-import { Component, createToken, inject, signal } from '@nulweld/web';
+import { Component, Effect, createToken, inject, signal } from '@nulweld/web';
 import type { Signal as SignalState } from '@nulweld/web';
 import { ROUTER_TOKEN } from '@nulweld/router';
 import { I18N_TOKEN } from '@nulweld/i18n';
-import { RcBadge, RcIcon } from '@nulweld/ui';
+import { NcBadge, NcIcon, THEME_TOKEN } from '@nulweld/components';
 import { DOC_ARTICLES } from '../data/docs.ts';
 import { COMPONENTS_CATALOG } from '../data/components-catalog.ts';
 import { NULWELD_PACKAGES } from '../data/packages.ts';
@@ -12,7 +12,7 @@ export interface SearchService {
   readonly query: SignalState<string>;
   readonly activeIdx: SignalState<number>;
   openSearch: () => void;
-  closeSearch: () => void;
+  closeSearch: (options?: { restoreFocus?: boolean }) => void;
   toggleSearch: () => void;
 }
 
@@ -33,14 +33,15 @@ export function createSearchService(): SearchService {
     open.value = true;
   };
 
-  const closeSearch = () => {
+  const closeSearch = (options?: { restoreFocus?: boolean }) => {
     const wasOpen = open.peek();
     const restoreTarget = previousActiveEl;
     previousActiveEl = null;
     open.value = false;
     query.value = '';
     activeIdx.value = 0;
-    if (wasOpen && restoreTarget && typeof restoreTarget.focus === 'function') {
+    const shouldRestore = options?.restoreFocus !== false;
+    if (wasOpen && shouldRestore && restoreTarget && typeof restoreTarget.focus === 'function') {
       const stillAttached =
         typeof document === 'undefined' ||
         !document.documentElement ||
@@ -72,13 +73,14 @@ export function createSearchService(): SearchService {
 
 export interface SearchEntry {
   readonly id: string;
-  readonly group: 'Docs' | 'Components' | 'Playground' | 'Packages';
+  readonly group: 'Docs' | 'Components' | 'Playground' | 'Packages' | 'Action';
   readonly title: string;
   readonly subtitle: string;
   readonly to: string;
   readonly icon: string;
   readonly badge?: string;
   readonly keywords: string;
+  readonly action?: 'toggle-theme' | 'open-llms';
 }
 
 const PLAYGROUND_ENTRIES: readonly SearchEntry[] = [
@@ -134,30 +136,139 @@ const PLAYGROUND_ENTRIES: readonly SearchEntry[] = [
   },
 ];
 
+const ACTION_ENTRIES: readonly SearchEntry[] = [
+  {
+    id: 'action-toggle-theme',
+    group: 'Action',
+    title: 'Toggle Dark / Light Theme',
+    subtitle: 'Switch between Nulweld Dark Editorial and Fluent Light themes',
+    to: '#',
+    icon: 'moon',
+    badge: 'Action',
+    keywords: 'theme dark light toggle mode appearance switch',
+    action: 'toggle-theme',
+  },
+  {
+    id: 'action-open-llms',
+    group: 'Action',
+    title: 'Open llms.txt AI Context Index',
+    subtitle: 'Machine-readable Nulweld documentation map for AI coding agents',
+    to: '/llms.txt',
+    icon: 'file-text',
+    badge: 'AI',
+    keywords: 'llms txt ai agent context mcp markdown docs',
+    action: 'open-llms',
+  },
+];
+
+function stripInlineSegment(text: string, allowBold: boolean): string {
+  let out = '';
+  let i = 0;
+
+  while (i < text.length) {
+    if (text[i] === '`') {
+      const end = text.indexOf('`', i + 1);
+      if (end > i + 1) {
+        out += text.slice(i + 1, end);
+        i = end + 1;
+        continue;
+      }
+      if (end === i + 1) {
+        out += '``';
+        i += 2;
+        continue;
+      }
+    }
+
+    if (allowBold && text[i] === '*' && text[i + 1] === '*') {
+      const nextCh = text[i + 2];
+      if (nextCh && nextCh !== ' ' && nextCh !== '\t' && nextCh !== '*' && nextCh !== '/') {
+        let j = i + 2;
+        let closeIdx = -1;
+        while (j < text.length) {
+          if (text[j] === '`') {
+            const codeEnd = text.indexOf('`', j + 1);
+            if (codeEnd > j + 1) {
+              j = codeEnd + 1;
+              continue;
+            }
+          }
+          if (text[j] === '*' && text[j + 1] === '*') {
+            const prevCh = text[j - 1];
+            if (j > i + 2 && prevCh !== ' ' && prevCh !== '\t') {
+              closeIdx = j;
+              break;
+            }
+          }
+          j++;
+        }
+
+        if (closeIdx !== -1) {
+          out += stripInlineSegment(text.slice(i + 2, closeIdx), false);
+          i = closeIdx + 2;
+          continue;
+        }
+      }
+    }
+
+    out += text[i];
+    i++;
+  }
+
+  return out;
+}
+
+export function stripInlineMarkdown(text: string): string {
+  if (!text || (!text.includes('`') && !text.includes('**'))) return text;
+  return stripInlineSegment(text, true);
+}
+
+/** Pure VNode substring highlighter (never uses innerHTML). */
+function highlightMatch(text: string, rawQuery: string) {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return text;
+  const firstTerm = q.split(/\s+/)[0];
+  if (!firstTerm) return text;
+  const low = text.toLowerCase();
+  const idx = low.indexOf(firstTerm);
+  if (idx === -1) return text;
+  return [
+    text.slice(0, idx),
+    <mark key="m" class="nw-search-mark">
+      {text.slice(idx, idx + firstTerm.length)}
+    </mark>,
+    text.slice(idx + firstTerm.length),
+  ];
+}
+
 function buildSearchIndex(): SearchEntry[] {
   const entries: SearchEntry[] = [];
 
   for (const doc of DOC_ARTICLES) {
+    const cleanSummary = stripInlineMarkdown(doc.summary);
     entries.push({
       id: `doc-${doc.slug}`,
       group: 'Docs',
       title: doc.title,
-      subtitle: doc.summary,
+      subtitle: cleanSummary,
       to: `/docs/${doc.slug}`,
       icon: doc.icon,
       badge: doc.category,
-      keywords: `${doc.slug} ${doc.title} ${doc.category} ${doc.badge} ${doc.summary}`.toLowerCase(),
+      keywords: `${doc.slug} ${doc.title} ${doc.category} ${doc.badge} ${cleanSummary}`.toLowerCase(),
     });
     for (const sec of doc.sections) {
+      const cleanParagraphs = sec.paragraphs.map((p) => stripInlineMarkdown(p));
+      const cleanSubtitle = cleanParagraphs[0] ?? cleanSummary;
+      const paragraphKeywords = cleanParagraphs.join(' ');
       entries.push({
         id: `doc-${doc.slug}-${sec.id}`,
         group: 'Docs',
         title: `${doc.title} — ${sec.heading}`,
-        subtitle: sec.paragraphs[0] ?? doc.summary,
+        subtitle: cleanSubtitle,
         to: `/docs/${doc.slug}#${sec.id}`,
         icon: 'file-text',
         badge: doc.title,
-        keywords: `${doc.slug} ${sec.id} ${sec.heading} ${doc.title}`.toLowerCase(),
+        keywords: `${doc.slug} ${sec.id} ${sec.heading} ${doc.title} ${paragraphKeywords}`.toLowerCase(),
       });
     }
   }
@@ -192,6 +303,10 @@ function buildSearchIndex(): SearchEntry[] {
     });
   }
 
+  for (const act of ACTION_ENTRIES) {
+    entries.push(act);
+  }
+
   return entries;
 }
 
@@ -200,7 +315,6 @@ export const SEARCH_INDEX: readonly SearchEntry[] = buildSearchIndex();
 export function filterSearchEntries(rawQuery: string): SearchEntry[] {
   const q = rawQuery.trim().toLowerCase();
   if (!q) {
-    // Curated starter set across all 4 groups
     return [
       ...SEARCH_INDEX.filter(
         (e) => e.id === 'doc-getting-started' || e.id === 'doc-middleware-guards-pipeline' || e.id === 'doc-frontend-di-plugins',
@@ -209,6 +323,7 @@ export function filterSearchEntries(rawQuery: string): SearchEntry[] {
         (e) => e.id === 'comp-drawer' || e.id === 'comp-popover' || e.id === 'comp-stepper' || e.id === 'comp-breadcrumb',
       ),
       ...PLAYGROUND_ENTRIES,
+      ...ACTION_ENTRIES,
     ];
   }
 
@@ -225,6 +340,7 @@ export function filterSearchEntries(rawQuery: string): SearchEntry[] {
     if (entry.group === 'Components') score += 10;
     if (entry.group === 'Docs' && !entry.to.includes('#')) score += 15;
     if (entry.group === 'Playground') score += 12;
+    if (entry.group === 'Action') score += 8;
     scored.push({ entry, score });
   }
 
@@ -262,13 +378,24 @@ export class SearchModal extends Component {
   private readonly search = inject(SEARCH_TOKEN);
   private readonly router = inject(ROUTER_TOKEN);
   private readonly i18n = inject(I18N_TOKEN);
+  private readonly themeService = inject(THEME_TOKEN, { optional: true });
 
   private inputRef: { current: HTMLInputElement | null } = { current: null };
   private modalRef: { current: HTMLElement | null } = { current: null };
   private scrollTimer: ReturnType<typeof setTimeout> | null = null;
   private wasOpen: boolean = false;
   private destroyed: boolean = false;
+  private lastRoutePath: string | null = null;
   private removeKeyListener: (() => void) | null = null;
+
+  @Effect()
+  closeOnRouteChange() {
+    const fullPath = this.router.current.value.fullPath;
+    if (this.lastRoutePath !== null && fullPath !== this.lastRoutePath && this.search.open.peek()) {
+      this.search.closeSearch({ restoreFocus: false });
+    }
+    this.lastRoutePath = fullPath;
+  }
 
   afterViewInit() {
     if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
@@ -322,7 +449,17 @@ export class SearchModal extends Component {
   }
 
   private selectEntry(entry: SearchEntry) {
-    this.search.closeSearch();
+    this.search.closeSearch({ restoreFocus: false });
+    if (entry.action === 'toggle-theme') {
+      this.themeService?.toggleTheme();
+      return;
+    }
+    if (entry.action === 'open-llms') {
+      if (typeof window !== 'undefined' && window.location) {
+        window.location.href = '/llms.txt';
+      }
+      return;
+    }
     const [, hashPart] = entry.to.split('#');
     void Promise.resolve(this.router.push(entry.to))
       .then(() => {
@@ -348,7 +485,8 @@ export class SearchModal extends Component {
     if (!this.search.open.value) return null;
 
     const { t } = this.i18n;
-    const results = filterSearchEntries(this.search.query.value);
+    const queryStr = this.search.query.value;
+    const results = filterSearchEntries(queryStr);
     const activeIdx = this.search.activeIdx.value;
     const safeIdx = results.length > 0 ? Math.min(activeIdx, results.length - 1) : -1;
 
@@ -385,6 +523,7 @@ export class SearchModal extends Component {
       const key = ev.key || '';
       if (key === 'Escape') {
         if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
         this.search.closeSearch();
       } else if (key === 'ArrowDown' && results.length > 0) {
         if (typeof ev.preventDefault === 'function') ev.preventDefault();
@@ -398,6 +537,7 @@ export class SearchModal extends Component {
         this.scrollResultIntoView(results[nextIdx]);
       } else if (key === 'Enter' && safeIdx >= 0 && results[safeIdx]) {
         if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
         this.selectEntry(results[safeIdx]);
       }
     };
@@ -419,7 +559,7 @@ export class SearchModal extends Component {
           onKeyDown={handleModalKeyDown}
         >
           <div class="nw-search-input-row">
-            <RcIcon name="search" size="18px" status="secondary" />
+            <NcIcon name="search" size="18px" status="primary" />
             <input
               ref={this.inputRef}
               type="search"
@@ -427,7 +567,7 @@ export class SearchModal extends Component {
               aria-expanded="true"
               aria-autocomplete="list"
               class="nw-search-input"
-              value={this.search.query.value}
+              value={queryStr}
               placeholder={t('SITE.SEARCH_PLACEHOLDER')}
               aria-label={t('SITE.SEARCH_TITLE')}
               aria-controls="nw-search-results"
@@ -469,20 +609,20 @@ export class SearchModal extends Component {
                     onClick={() => this.selectEntry(item)}
                   >
                     <span class="nw-search-item-icon">
-                      <RcIcon name={item.icon} size="16px" status={isActive ? 'primary' : 'secondary'} />
+                      <NcIcon name={item.icon} size="16px" status={isActive ? 'primary' : 'secondary'} />
                     </span>
                     <span class="nw-search-item-body">
-                      <span class="nw-search-item-title">{item.title}</span>
+                      <span class="nw-search-item-title">{highlightMatch(item.title, queryStr)}</span>
                       <span class="nw-search-item-sub">{item.subtitle}</span>
                     </span>
                     <span class="nw-search-item-meta">
-                      <RcBadge
+                      <NcBadge
                         size="sm"
                         variant={item.badge === 'New' ? 'filled' : 'outline'}
                         status={item.badge === 'New' ? 'success' : item.group === 'Components' ? 'primary' : 'default'}
                       >
                         {item.badge || item.group}
-                      </RcBadge>
+                      </NcBadge>
                     </span>
                   </button>
                 );

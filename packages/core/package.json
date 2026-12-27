@@ -24,9 +24,11 @@
     "./signals.js": "./signals.js",
     "./component.js": "./component.js",
     "./html.js": "./html.js",
+    "./head.js": "./head.js",
     "./app.js": "./app.js",
     "./README.md": "./README.md",
-    "./AGENTS.md": "./AGENTS.md"
+    "./AGENTS.md": "./AGENTS.md",
+    "./package.json": "./package.json"
   },
   "files": [
     "index.js",
@@ -44,6 +46,7 @@
     "ssr.js",
     "vdom.js",
     "html.js",
+    "head.js",
     "app.js",
     "README.md",
     "AGENTS.md"
@@ -51,6 +54,29 @@
   "engines": {
     "node": ">=24.0.0"
   },
+  "homepage": "https://nulweld.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_git/Nulweld",
+    "directory": "packages/core"
+  },
+  "bugs": {
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_workitems"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "nulweld",
+    "web",
+    "signals",
+    "vdom",
+    "ssr",
+    "jsx",
+    "decorators",
+    "zero-dependency",
+    "esm"
+  ],
   "dependencies": {},
   "devDependencies": {}
 }

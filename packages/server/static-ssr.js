@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { pathToFileURL } from 'node:url';
 import { createToken } from './di.js';
 import { defineModule } from './module.js';
 import { matchPathPattern, normalizePath } from './router.js';
@@ -31,6 +32,7 @@ const MIME_TYPES = Object.freeze({
   '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.map': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
@@ -680,6 +682,522 @@ export function mergeCspScriptHashes(csp, hashes) {
   return /** @type {T} */ (directives.join('; '));
 }
 
+const SAFE_HTML_ATTR_RE = /^[a-zA-Z][a-zA-Z0-9:_-]*$/;
+const FORBIDDEN_HTML_ATTR_NAMES = new Set(['__proto__', 'constructor', 'prototype', 'style']);
+const CONTROL_CHAR_RE = /[\r\n\x00-\x1f\x7f]/;
+const SAFE_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+const HEAD_TITLE_RE = /<title(?:\s[^>]*)?>[\s\S]*?<\/title\s*>\s*/i;
+const HEAD_META_DESC_RE = /<meta(?=\s)[^>]*\s+name\s*=\s*(?:(["'])\s*description\s*\1|description(?=[\s/>]))[^>]*>\s*/i;
+const HEAD_LINK_CANONICAL_RE = /<link(?=\s)[^>]*\s+rel\s*=\s*(?:(["'])\s*canonical\s*\1|canonical(?=[\s/>]))[^>]*>\s*/i;
+
+/** @param {string} name */
+function isSafeHtmlAttrName(name) {
+  if (typeof name !== 'string' || !SAFE_HTML_ATTR_RE.test(name)) return false;
+  const lower = name.toLowerCase();
+  if (FORBIDDEN_HTML_ATTR_NAMES.has(lower)) return false;
+  if (lower.startsWith('on')) return false;
+  return true;
+}
+
+/** @param {unknown} v */
+function escapeAttrValue(v) {
+  return String(v ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/** @param {unknown} v */
+function escapeXml(v) {
+  return String(v ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * Locate the real root `<html ...>` opening tag after leading whitespace, BOM, DOCTYPE,
+ * XML processing instructions, and HTML comments (never matching inside comments or body).
+ * @param {string} doc
+ * @returns {{ start: number, end: number, attrsStart: number, attrsEnd: number, selfClosing: boolean } | null}
+ */
+function findRootHtmlOpenTag(doc) {
+  let pos = 0;
+  const len = doc.length;
+  if (len > 0 && doc.charCodeAt(0) === 0xfeff) pos = 1;
+
+  while (pos < len) {
+    while (pos < len && /\s/.test(doc[pos])) pos++;
+    if (pos >= len) return null;
+
+    if (doc.startsWith('<!--', pos)) {
+      const closeIdx = doc.indexOf('-->', pos + 4);
+      if (closeIdx === -1) return null;
+      pos = closeIdx + 3;
+      continue;
+    }
+
+    if (/^<!doctype\b/i.test(doc.slice(pos, pos + 16))) {
+      const closeIdx = doc.indexOf('>', pos + 9);
+      if (closeIdx === -1) return null;
+      pos = closeIdx + 1;
+      continue;
+    }
+
+    if (doc.startsWith('<?', pos)) {
+      const closeIdx = doc.indexOf('?>', pos + 2);
+      if (closeIdx === -1) return null;
+      pos = closeIdx + 2;
+      continue;
+    }
+
+    if (/^<html(?=[\s/>])/i.test(doc.slice(pos, pos + 6))) {
+      const start = pos;
+      const attrsStart = pos + 5;
+      let i = attrsStart;
+      let quote = '';
+      while (i < len) {
+        const ch = doc[i];
+        if (quote) {
+          if (ch === quote) quote = '';
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === '>') {
+          let attrsEnd = i;
+          let selfClosing = false;
+          let k = i - 1;
+          while (k >= attrsStart && /\s/.test(doc[k])) k--;
+          if (k >= attrsStart && doc[k] === '/') {
+            selfClosing = true;
+            attrsEnd = k;
+          }
+          return { start, end: i + 1, attrsStart, attrsEnd, selfClosing };
+        }
+        i++;
+      }
+      return null;
+    }
+
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Tokenize an HTML opening tag's attribute string into an ordered case-insensitive Map.
+ * Handles double-quoted, single-quoted, unquoted, and boolean attributes safely.
+ * @param {string} attrsStr
+ * @returns {Map<string, { name: string, raw: string }>}
+ */
+function parseHtmlAttributes(attrsStr) {
+  /** @type {Map<string, { name: string, raw: string }>} */
+  const map = new Map();
+  const len = attrsStr.length;
+  let i = 0;
+
+  while (i < len) {
+    while (i < len && (/\s/.test(attrsStr[i]) || attrsStr[i] === '/')) i++;
+    if (i >= len) break;
+
+    const nameStart = i;
+    while (i < len && !/[\s=/>]/.test(attrsStr[i])) i++;
+    const name = attrsStr.slice(nameStart, i);
+    if (!name) {
+      i++;
+      continue;
+    }
+    const lowerName = name.toLowerCase();
+
+    let afterName = i;
+    while (afterName < len && /\s/.test(attrsStr[afterName])) afterName++;
+
+    if (afterName < len && attrsStr[afterName] === '=') {
+      let valPos = afterName + 1;
+      while (valPos < len && /\s/.test(attrsStr[valPos])) valPos++;
+      let valEnd = valPos;
+      if (valPos < len && (attrsStr[valPos] === '"' || attrsStr[valPos] === "'")) {
+        const q = attrsStr[valPos];
+        valEnd = valPos + 1;
+        while (valEnd < len && attrsStr[valEnd] !== q) valEnd++;
+        if (valEnd < len) valEnd++;
+      } else {
+        while (valEnd < len && !/[\s>]/.test(attrsStr[valEnd])) valEnd++;
+      }
+      const raw = attrsStr.slice(nameStart, valEnd);
+      if (!map.has(lowerName)) {
+        map.set(lowerName, { name, raw });
+      }
+      i = valEnd;
+    } else {
+      if (!map.has(lowerName)) {
+        map.set(lowerName, { name, raw: name });
+      }
+      i = afterName;
+    }
+  }
+  return map;
+}
+
+/**
+ * Safely patch attributes (e.g., `lang`, `class`, `dir`) onto the real opening `<html ...>` tag
+ * without `String.prototype.replace` substitution patterns, blocking `on*`, `style`, and prototype keys.
+ * @param {string} doc
+ * @param {Record<string, string | null | undefined> | undefined} htmlAttrs
+ * @returns {string}
+ */
+function patchHtmlTagAttrs(doc, htmlAttrs) {
+  if (!htmlAttrs || typeof htmlAttrs !== 'object') return doc;
+  const entries = Object.entries(htmlAttrs).filter(
+    ([k, v]) => isSafeHtmlAttrName(k) && v !== undefined && v !== null,
+  );
+  if (entries.length === 0) return doc;
+
+  const tag = findRootHtmlOpenTag(doc);
+  if (!tag) return doc;
+
+  const attrMap = parseHtmlAttributes(doc.slice(tag.attrsStart, tag.attrsEnd));
+  for (let i = 0; i < entries.length; i++) {
+    const [name, rawVal] = entries[i];
+    const escaped = escapeAttrValue(rawVal);
+    attrMap.set(name.toLowerCase(), { name, raw: `${name}="${escaped}"` });
+  }
+
+  /** @type {string[]} */
+  const serialized = [];
+  for (const entry of attrMap.values()) {
+    serialized.push(entry.raw);
+  }
+  const openTag = serialized.length > 0
+    ? `<html ${serialized.join(' ')}${tag.selfClosing ? ' /' : ''}>`
+    : `<html${tag.selfClosing ? ' /' : ''}>`;
+
+  return doc.slice(0, tag.start) + openTag + doc.slice(tag.end);
+}
+
+/**
+ * Locate the inner slice `[innerStart, innerEnd]` of the real `<head>...</head>` block,
+ * skipping HTML comments (`<!-- ... -->`).
+ * @param {string} tpl
+ * @returns {{ innerStart: number, innerEnd: number } | null}
+ */
+function findHeadInnerRange(tpl) {
+  const openRe = /<!--[\s\S]*?-->|<head(?:\s[^>]*)?>/gi;
+  let m;
+  let innerStart = -1;
+  while ((m = openRe.exec(tpl)) !== null) {
+    if (m[0].startsWith('<!--')) continue;
+    innerStart = m.index + m[0].length;
+    break;
+  }
+  if (innerStart === -1) return null;
+
+  const closeRe = /<!--[\s\S]*?-->|<\/head\s*>/gi;
+  closeRe.lastIndex = innerStart;
+  while ((m = closeRe.exec(tpl)) !== null) {
+    if (m[0].startsWith('<!--')) continue;
+    return { innerStart, innerEnd: m.index };
+  }
+  return null;
+}
+
+/**
+ * Remove the first match of `tagRe` inside `headInner`, skipping HTML comments (`<!-- ... -->`).
+ * @param {string} headInner
+ * @param {RegExp} tagRe
+ * @returns {string}
+ */
+function removeFirstHeadTagOutsideComments(headInner, tagRe) {
+  const commentRe = /<!--[\s\S]*?-->/g;
+  let cursor = 0;
+  let m;
+  while ((m = commentRe.exec(headInner)) !== null) {
+    const chunk = headInner.slice(cursor, m.index);
+    const replaced = chunk.replace(tagRe, '');
+    if (replaced !== chunk) {
+      return headInner.slice(0, cursor) + replaced + headInner.slice(m.index);
+    }
+    cursor = m.index + m[0].length;
+  }
+  const tail = headInner.slice(cursor);
+  const replacedTail = tail.replace(tagRe, '');
+  if (replacedTail !== tail) {
+    return headInner.slice(0, cursor) + replacedTail;
+  }
+  return headInner;
+}
+
+/**
+ * Remove fallback `<title>` / `<meta name="description">` / `<link rel="canonical">` strictly
+ * inside the real `<head>...</head>` block (skipping HTML comments) when `headExtra` supplies
+ * authoritative per-route tags.
+ * @param {string} tpl
+ * @param {string} headExtra
+ * @returns {string}
+ */
+function dedupeTemplateHeadTags(tpl, headExtra) {
+  if (!headExtra) return tpl;
+  const range = findHeadInnerRange(tpl);
+  if (!range) return tpl;
+
+  const headExtraNoComments = headExtra.replace(/<!--[\s\S]*?-->/g, '');
+  let headInner = tpl.slice(range.innerStart, range.innerEnd);
+  if (HEAD_TITLE_RE.test(headExtraNoComments)) {
+    headInner = removeFirstHeadTagOutsideComments(headInner, HEAD_TITLE_RE);
+  }
+  if (HEAD_META_DESC_RE.test(headExtraNoComments)) {
+    headInner = removeFirstHeadTagOutsideComments(headInner, HEAD_META_DESC_RE);
+  }
+  if (HEAD_LINK_CANONICAL_RE.test(headExtraNoComments)) {
+    headInner = removeFirstHeadTagOutsideComments(headInner, HEAD_LINK_CANONICAL_RE);
+  }
+  return tpl.slice(0, range.innerStart) + headInner + tpl.slice(range.innerEnd);
+}
+
+/**
+ * Parse and strictly validate an HTTP(S) origin via `new URL()`, rejecting control chars,
+ * userinfo (`user:pass@`), non-HTTP(S) schemes, and invalid hosts/ports.
+ * @param {unknown} raw
+ * @returns {string | null}
+ */
+function parseSafeOrigin(raw) {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null;
+  const authorityPart = trimmed.replace(/^https?:\/\//i, '').split(/[/?#]/, 1)[0];
+  if (!authorityPart || authorityPart.includes('@')) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (!parsed.host || parsed.username || parsed.password) return null;
+  if (!parsed.origin || parsed.origin === 'null') return null;
+  return parsed.origin;
+}
+
+/**
+ * Resolve a safe canonical site origin (`https://example.com`) and report whether it came
+ * from static configuration (`configured` / `SITE_URL`) vs. per-request headers.
+ * Only trusts `X-Forwarded-Proto` / `X-Forwarded-Host` when `options.trustProxy === true`.
+ * @param {any} ctx
+ * @param {string | undefined} configured
+ * @param {{ trustProxy?: boolean }} [options]
+ * @returns {{ siteUrl: string, isStatic: boolean }}
+ */
+function resolveCanonicalSiteUrlInfo(ctx, configured, options = {}) {
+  const rawConfigured =
+    configured !== undefined && configured !== null && String(configured).trim() !== ''
+      ? configured
+      : process.env.SITE_URL;
+  const staticOrigin = parseSafeOrigin(rawConfigured);
+  if (staticOrigin) {
+    return { siteUrl: staticOrigin, isStatic: true };
+  }
+
+  if (options.trustProxy === true && ctx) {
+    const xfProtoRaw = String(
+      ctx.getHeader?.('x-forwarded-proto') ?? ctx.request?.headers?.get('x-forwarded-proto') ?? '',
+    )
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const xfHostRaw = String(
+      ctx.getHeader?.('x-forwarded-host') ?? ctx.request?.headers?.get('x-forwarded-host') ?? '',
+    )
+      .split(',')[0]
+      .trim();
+    if (xfProtoRaw || xfHostRaw) {
+      const protoOk = !xfProtoRaw || xfProtoRaw === 'http' || xfProtoRaw === 'https';
+      const hostOk = !xfHostRaw || (!CONTROL_CHAR_RE.test(xfHostRaw) && !/[\s/\\?#@]/.test(xfHostRaw));
+      if (protoOk && hostOk) {
+        const proto = xfProtoRaw || (ctx?.url?.protocol === 'https:' ? 'https' : 'http');
+        const host = xfHostRaw || ctx?.url?.host || '';
+        if (host) {
+          const proxiedOrigin = parseSafeOrigin(`${proto}://${host}`);
+          if (proxiedOrigin) {
+            return { siteUrl: proxiedOrigin, isStatic: false };
+          }
+        }
+      }
+    }
+  }
+
+  if (ctx?.url?.origin && ctx.url.origin !== 'null') {
+    const reqOrigin = parseSafeOrigin(ctx.url.origin);
+    if (reqOrigin) {
+      return { siteUrl: reqOrigin, isStatic: false };
+    }
+  }
+
+  return { siteUrl: 'http://localhost', isStatic: false };
+}
+
+/**
+ * Strip CR/LF and ASCII control characters from a single-line robots.txt directive value.
+ * @param {unknown} val
+ * @returns {string}
+ */
+function sanitizeRobotsValue(val) {
+  return String(val ?? '').replace(/[\r\n\x00-\x1f\x7f]+/g, '').trim();
+}
+
+/**
+ * Read a header value from a `Headers` instance or plain object case-insensitively.
+ * @param {any} bag
+ * @param {string} name
+ * @returns {string | null}
+ */
+function readHeaderValue(bag, name) {
+  if (!bag) return null;
+  if (typeof bag.get === 'function') {
+    return bag.get(name);
+  }
+  if (typeof bag === 'object') {
+    const target = name.toLowerCase();
+    for (const [k, v] of Object.entries(bag)) {
+      if (k.toLowerCase() === target && v !== undefined && v !== null) {
+        return Array.isArray(v) ? v.join(', ') : String(v);
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Check whether a `Headers` instance or plain header object contains a header (including `Set-Cookie`).
+ * @param {any} bag
+ * @param {string} name
+ * @returns {boolean}
+ */
+function hasHeaderValue(bag, name) {
+  if (!bag) return false;
+  if (name.toLowerCase() === 'set-cookie' && typeof bag.getSetCookie === 'function') {
+    if (bag.getSetCookie().length > 0) return true;
+  }
+  if (typeof bag.has === 'function') {
+    return bag.has(name);
+  }
+  return readHeaderValue(bag, name) !== null;
+}
+
+/**
+ * Check whether a `Vary` header value contains `*`.
+ * @param {string | null} varyVal
+ * @returns {boolean}
+ */
+function hasWildcardVary(varyVal) {
+  if (!varyVal) return false;
+  return varyVal.split(',').some((tok) => tok.trim() === '*');
+}
+
+/**
+ * Append a header token to `Vary` without duplication (respecting `*`).
+ * @param {Headers} headers
+ * @param {string} token
+ */
+function appendVaryHeader(headers, token) {
+  const existing = headers.get('vary');
+  if (!existing) {
+    headers.set('vary', token);
+    return;
+  }
+  const tokens = existing.split(',').map((t) => t.trim().toLowerCase());
+  if (tokens.includes('*') || tokens.includes(token.toLowerCase())) return;
+  headers.set('vary', `${existing}, ${token}`);
+}
+
+/**
+ * Compute a lightweight filesystem stat signature for template cache revalidation.
+ * @param {string | undefined} templatePath
+ * @returns {Promise<string | null>}
+ */
+async function getTemplateStatSignature(templatePath) {
+  if (!templatePath) return null;
+  try {
+    const st = await fs.promises.stat(templatePath);
+    return `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Build XML sitemap string from route definitions.
+ * @param {string} siteUrl
+ * @param {Array<string | { path: string, lastmod?: string, changefreq?: string, priority?: number }>} routes
+ */
+export function buildSitemapXml(siteUrl, routes) {
+  const base = String(siteUrl || '').replace(/\/+$/, '');
+  const lines = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+  ];
+  const seen = new Set();
+  for (let i = 0; i < routes.length; i++) {
+    const entry = routes[i];
+    const routePath = typeof entry === 'string' ? entry : entry?.path;
+    if (!routePath || typeof routePath !== 'string') continue;
+    const norm = routePath.startsWith('/') ? routePath : `/${routePath}`;
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    const loc = `${base}${norm === '/' ? '/' : norm}`;
+    lines.push('  <url>');
+    lines.push(`    <loc>${escapeXml(loc)}</loc>`);
+    if (typeof entry === 'object' && entry.lastmod) {
+      lines.push(`    <lastmod>${escapeXml(entry.lastmod)}</lastmod>`);
+    }
+    if (typeof entry === 'object' && entry.changefreq) {
+      lines.push(`    <changefreq>${escapeXml(entry.changefreq)}</changefreq>`);
+    }
+    if (typeof entry === 'object' && typeof entry.priority === 'number' && Number.isFinite(entry.priority)) {
+      const p = Math.max(0, Math.min(1, entry.priority));
+      lines.push(`    <priority>${p.toFixed(1)}</priority>`);
+    }
+    lines.push('  </url>');
+  }
+  lines.push('</urlset>');
+  return lines.join('\n') + '\n';
+}
+
+/**
+ * Build `robots.txt` text from configuration.
+ * @param {string} siteUrl
+ * @param {{ allow?: string[], disallow?: string[], sitemap?: boolean | string }} [opts]
+ */
+export function buildRobotsTxt(siteUrl, opts = {}) {
+  const safeBase = sanitizeRobotsValue(siteUrl).replace(/\/+$/, '');
+  const lines = ['User-agent: *'];
+  const rawAllow = Array.isArray(opts?.allow) && opts.allow.length > 0 ? opts.allow : ['/'];
+  for (const p of rawAllow) {
+    const clean = sanitizeRobotsValue(p);
+    if (clean) lines.push(`Allow: ${clean}`);
+  }
+  if (Array.isArray(opts?.disallow)) {
+    for (const p of opts.disallow) {
+      const clean = sanitizeRobotsValue(p);
+      if (clean) lines.push(`Disallow: ${clean}`);
+    }
+  }
+  if (opts?.sitemap !== false) {
+    const cleanSitemap = typeof opts?.sitemap === 'string' ? sanitizeRobotsValue(opts.sitemap) : '';
+    const smUrl = cleanSitemap
+      ? (/^https?:\/\//i.test(cleanSitemap)
+          ? cleanSitemap
+          : `${safeBase}${cleanSitemap.startsWith('/') ? '' : '/'}${cleanSitemap}`)
+      : `${safeBase}/sitemap.xml`;
+    lines.push('');
+    lines.push(`Sitemap: ${smUrl}`);
+  }
+  return lines.join('\n') + '\n';
+}
+
 /**
  * Safely serialize initial SSR hydration state for inline `<script>` or `<script type="application/json">` embedding.
  * Escapes `<`, `>`, `&`, `\u2028`, `\u2029` to prevent `</script>` injection.
@@ -713,26 +1231,49 @@ function safeSerializeSsrState(state, opts = undefined) {
  *   ssrStateMode?: 'script' | 'json',
  *   headers?: Record<string, string>,
  * }} options
- * @param {{ loaded: boolean, value: string | null }} templateCache
+ * @param {{ loaded: boolean, value: string | null, statKey: string | null }} templateCache
+ * @param {string | null} [precomputedTemplateSig]
  * @returns {Promise<Response>}
  */
-async function buildSsrResponse(ctx, rendered, options, templateCache) {
+async function buildSsrResponse(ctx, rendered, options, templateCache, precomputedTemplateSig = undefined) {
   if (rendered instanceof Response) {
     return rendered;
   }
 
-  const shouldCache = options.cacheTemplate ?? (process.env.NODE_ENV === 'production');
+  const shouldCache =
+    options.cacheTemplate ??
+    (String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production');
   let tpl = options.template || DEFAULT_SSR_TEMPLATE;
   if (!options.template && options.templatePath) {
-    if (shouldCache && templateCache.loaded && templateCache.value !== null) {
-      tpl = templateCache.value;
+    if (shouldCache) {
+      const currentSig =
+        precomputedTemplateSig !== undefined
+          ? precomputedTemplateSig
+          : await getTemplateStatSignature(options.templatePath);
+      if (
+        templateCache.loaded &&
+        templateCache.value !== null &&
+        currentSig !== null &&
+        templateCache.statKey === currentSig
+      ) {
+        tpl = templateCache.value;
+      } else {
+        try {
+          const freshTpl = await fs.promises.readFile(options.templatePath, 'utf8');
+          const sigAfterRead = currentSig ?? (await getTemplateStatSignature(options.templatePath));
+          templateCache.loaded = true;
+          templateCache.value = freshTpl;
+          templateCache.statKey = sigAfterRead;
+          tpl = freshTpl;
+        } catch {
+          tpl = templateCache.loaded && templateCache.value !== null
+            ? templateCache.value
+            : DEFAULT_SSR_TEMPLATE;
+        }
+      }
     } else {
       try {
         tpl = await fs.promises.readFile(options.templatePath, 'utf8');
-        if (shouldCache) {
-          templateCache.loaded = true;
-          templateCache.value = tpl;
-        }
       } catch {
         tpl = DEFAULT_SSR_TEMPLATE;
       }
@@ -749,6 +1290,9 @@ async function buildSsrResponse(ctx, rendered, options, templateCache) {
 
   const htmlBody = typeof rendered === 'string' ? rendered : String(rendered.html || '');
   const headExtra = typeof rendered === 'object' && rendered.head ? String(rendered.head) : '';
+  const htmlAttrs = typeof rendered === 'object' && rendered.htmlAttrs && typeof rendered.htmlAttrs === 'object'
+    ? rendered.htmlAttrs
+    : undefined;
   let stateScript = '';
   if (typeof rendered === 'object' && rendered.state !== undefined) {
     if (stateMode === 'json') {
@@ -760,16 +1304,20 @@ async function buildSsrResponse(ctx, rendered, options, templateCache) {
   const status = typeof rendered === 'object' && typeof rendered.status === 'number' ? rendered.status : 200;
 
   // Single-pass template replacement with a function replacer:
+  // - Only deduplicate template fallback head tags when `<!--ssr-head-->` is present and `headExtra` will be injected.
   // - Prevents `$'` / `$&` / `` $` `` replacement-pattern injection in stateScript/htmlBody/headExtra.
   // - Prevents htmlBody from injecting subsequent placeholders (`<!--ssr-state-->`, `</body>`).
   const hasHeadPlaceholder = tpl.includes('<!--ssr-head-->');
-  const outletToken = tpl.includes('<!--ssr-outlet-->')
+  const preparedTpl = hasHeadPlaceholder && headExtra
+    ? dedupeTemplateHeadTags(tpl, headExtra)
+    : tpl;
+  const outletToken = preparedTpl.includes('<!--ssr-outlet-->')
     ? '<!--ssr-outlet-->'
-    : tpl.includes('<div id="app"></div>')
+    : preparedTpl.includes('<div id="app"></div>')
       ? '<div id="app"></div>'
       : null;
-  const hasStatePlaceholder = tpl.includes('<!--ssr-state-->');
-  const closingBodyMatch = !hasStatePlaceholder && stateScript ? /<\/body>/i.exec(tpl) : null;
+  const hasStatePlaceholder = preparedTpl.includes('<!--ssr-state-->');
+  const closingBodyMatch = !hasStatePlaceholder && stateScript ? /<\/body>/i.exec(preparedTpl) : null;
   const stateToken = hasStatePlaceholder
     ? '<!--ssr-state-->'
     : closingBodyMatch
@@ -782,7 +1330,7 @@ async function buildSsrResponse(ctx, rendered, options, templateCache) {
   if (outletToken) tokens.push(outletToken);
   if (stateToken) tokens.push(stateToken);
 
-  let doc = tpl;
+  let doc = preparedTpl;
   let replacedState = false;
   if (tokens.length > 0) {
     const pattern = new RegExp(
@@ -791,7 +1339,7 @@ async function buildSsrResponse(ctx, rendered, options, templateCache) {
     );
     let replacedHead = false;
     let replacedOutlet = false;
-    doc = tpl.replace(pattern, (match) => {
+    doc = preparedTpl.replace(pattern, (match) => {
       if (match === '<!--ssr-head-->' && !replacedHead) {
         replacedHead = true;
         return headExtra;
@@ -817,6 +1365,9 @@ async function buildSsrResponse(ctx, rendered, options, templateCache) {
   if (stateScript && !replacedState) {
     doc += stateScript;
   }
+  if (htmlAttrs) {
+    doc = patchHtmlTagAttrs(doc, htmlAttrs);
+  }
 
   const headers = new Headers(options.headers || {});
   if (typeof rendered === 'object' && rendered.headers) {
@@ -833,6 +1384,9 @@ async function buildSsrResponse(ctx, rendered, options, templateCache) {
   if (!headers.has('cache-control')) {
     headers.set('cache-control', 'private, no-cache');
   }
+  if (!headers.has('content-length') && !headers.has('content-encoding')) {
+    headers.set('content-length', String(Buffer.byteLength(doc, 'utf8')));
+  }
 
   return new Response(ctx.method === 'HEAD' ? null : doc, { status, headers });
 }
@@ -840,7 +1394,7 @@ async function buildSsrResponse(ctx, rendered, options, templateCache) {
 /**
  * Create SSR middleware rendering `@nulweld/web` apps via `renderToString()` into an HTML template.
  * @param {{
- *   render: (ctx: any) => (string | { html: string, head?: string, state?: any, status?: number, headers?: Record<string, string> } | Response | null | undefined | Promise<any>),
+ *   render: (ctx: any, meta?: { siteUrl: string }) => (string | { html: string, head?: string, htmlAttrs?: Record<string, string | null | undefined>, state?: any, status?: number, headers?: Record<string, string> } | Response | null | undefined | Promise<any>),
  *   template?: string,
  *   templatePath?: string,
  *   cacheTemplate?: boolean,
@@ -850,6 +1404,8 @@ async function buildSsrResponse(ctx, rendered, options, templateCache) {
  *   path?: any,
  *   exclude?: any[],
  *   headers?: Record<string, string>,
+ *   seo?: { siteUrl?: string },
+ *   trustProxy?: boolean,
  * }} options
  */
 export function createSsrMiddleware(options) {
@@ -872,7 +1428,12 @@ export function createSsrMiddleware(options) {
   const excludePatterns = Array.isArray(options.exclude)
     ? options.exclude
     : DEFAULT_SSR_EXCLUDES;
-  const templateCache = { loaded: false, value: /** @type {string | null} */ (null) };
+  const trustProxy = options.trustProxy === true;
+  const templateCache = {
+    loaded: false,
+    value: /** @type {string | null} */ (null),
+    statKey: /** @type {string | null} */ (null),
+  };
 
   return async function ssrMiddleware(ctx, next) {
     if (ctx.method !== 'GET' && ctx.method !== 'HEAD') {
@@ -886,6 +1447,8 @@ export function createSsrMiddleware(options) {
       return next();
     }
 
+    const { siteUrl } = resolveCanonicalSiteUrlInfo(ctx, options.seo?.siteUrl, { trustProxy });
+
     if (options.afterRoutes) {
       const downstream = await next();
       if (!(downstream instanceof Response) || downstream.status !== 404) {
@@ -894,7 +1457,7 @@ export function createSsrMiddleware(options) {
       if (path.extname(checkPath)) {
         return downstream;
       }
-      const rendered = await options.render(ctx);
+      const rendered = await options.render(ctx, { siteUrl });
       if (rendered === null || rendered === undefined) {
         return downstream;
       }
@@ -905,7 +1468,7 @@ export function createSsrMiddleware(options) {
     }
 
     // Default standalone mode: invoke render(ctx); returning null/undefined delegates to next()
-    const rendered = await options.render(ctx);
+    const rendered = await options.render(ctx, { siteUrl });
     if (rendered === null || rendered === undefined) {
       return next();
     }
@@ -984,9 +1547,11 @@ export const SsrModule = {
  * 1. Exact static file under `root` (in `ssr` mode, skips directory `index.html` so `/` hits SSR).
  * 2. Downstream backend routes (`await next()`) so `/api/*`, `/health/*`, `/__devtools/*`, `/admin/*`,
  *    and custom controllers always take precedence.
- * 3. On downstream `404` for non-excluded extensionless routes:
- *    - `mode: 'spa'` serves `<root>/<index>`
- *    - `mode: 'ssr'` renders `render(ctx)` into `<root>/<index>` (or `template`/`templatePath`)
+ * 3. On downstream `404` for non-excluded routes:
+ *    - Built-in `/sitemap.xml` & `/robots.txt` when configured
+ *    - On extensionless routes:
+ *      - `mode: 'spa'` serves `<root>/<index>`
+ *      - `mode: 'ssr'` renders `render(ctx)` / `ssrEntry` into `<root>/<index>` (or `template`/`templatePath`)
  *
  * @param {{
  *   mode?: 'spa' | 'ssr' | 'auto',
@@ -998,13 +1563,26 @@ export const SsrModule = {
  *   maxAge?: number,
  *   dotfiles?: 'deny' | 'ignore',
  *   headers?: Record<string, string>,
- *   render?: (ctx: any) => (string | { html: string, head?: string, state?: any, status?: number, headers?: Record<string, string> } | Response | null | undefined | Promise<any>),
+ *   render?: (ctx: any, meta?: { siteUrl: string }) => (string | { html: string, head?: string, htmlAttrs?: Record<string, string | null | undefined>, state?: any, status?: number, headers?: Record<string, string> } | Response | null | undefined | Promise<any>),
+ *   ssrEntry?: string,
  *   template?: string,
  *   templatePath?: string,
  *   cacheTemplate?: boolean,
  *   ssrStateKey?: string,
  *   ssrStateMode?: 'script' | 'json',
  *   ssrHeaders?: Record<string, string>,
+ *   seo?: {
+ *     siteUrl?: string,
+ *     sitemap?: false | { routes: Array<string | { path: string, lastmod?: string, changefreq?: string, priority?: number }> | ((ctx: any) => any) },
+ *     robots?: false | { allow?: string[], disallow?: string[], sitemap?: boolean | string },
+ *   },
+ *   ssrCache?: boolean | {
+ *     ttlMs?: number,
+ *     maxEntries?: number,
+ *     varyByCookies?: string[],
+ *     varyByHeaders?: string[],
+ *   },
+ *   trustProxy?: boolean,
  * }} options
  */
 export function createWebAppMiddleware(options) {
@@ -1012,13 +1590,18 @@ export function createWebAppMiddleware(options) {
     throw new TypeError('WebAppModule.forRoot(options) requires an options object.');
   }
 
+  const resolvedSsrEntryPath =
+    typeof options.ssrEntry === 'string' && options.ssrEntry.trim().length > 0
+      ? path.resolve(options.ssrEntry.trim())
+      : null;
+  const hasSsrRenderer = typeof options.render === 'function' || resolvedSsrEntryPath !== null;
   const effectiveMode =
-    options.mode === 'ssr' || (options.mode !== 'spa' && typeof options.render === 'function')
+    options.mode === 'ssr' || (options.mode !== 'spa' && hasSsrRenderer)
       ? 'ssr'
       : 'spa';
 
-  if (effectiveMode === 'ssr' && typeof options.render !== 'function') {
-    throw new TypeError('WebAppModule in "ssr" mode requires a render(ctx) function.');
+  if (effectiveMode === 'ssr' && !hasSsrRenderer) {
+    throw new TypeError('WebAppModule in "ssr" mode requires a render(ctx) function or ssrEntry module path.');
   }
   if (effectiveMode === 'spa' && !options.root) {
     throw new TypeError('WebAppModule in "spa" mode requires a `root` directory path.');
@@ -1044,7 +1627,85 @@ export function createWebAppMiddleware(options) {
   const excludePatterns = Array.isArray(options.exclude)
     ? options.exclude
     : DEFAULT_SSR_EXCLUDES;
-  const templateCache = { loaded: false, value: /** @type {string | null} */ (null) };
+  const trustProxy = options.trustProxy === true;
+  const templateCache = {
+    loaded: false,
+    value: /** @type {string | null} */ (null),
+    statKey: /** @type {string | null} */ (null),
+  };
+
+  /** @type {Promise<any> | null} */
+  let ssrEntryPromise = null;
+
+  async function resolveSsrModule() {
+    if (!resolvedSsrEntryPath) return null;
+    if (!ssrEntryPromise) {
+      ssrEntryPromise = import(pathToFileURL(resolvedSsrEntryPath).href).catch((err) => {
+        ssrEntryPromise = null;
+        throw err;
+      });
+    }
+    return ssrEntryPromise;
+  }
+
+  const seoConfig = options.seo && typeof options.seo === 'object' ? options.seo : null;
+  const ssrCacheOpt = options.ssrCache;
+  const ssrCacheEnabled = Boolean(ssrCacheOpt);
+  const ssrCacheTtlMs =
+    typeof ssrCacheOpt === 'object' && Number.isFinite(ssrCacheOpt.ttlMs)
+      ? Math.max(0, Number(ssrCacheOpt.ttlMs))
+      : 60_000;
+  const ssrCacheMaxEntries =
+    typeof ssrCacheOpt === 'object' && Number.isFinite(ssrCacheOpt.maxEntries)
+      ? Math.max(1, Number(ssrCacheOpt.maxEntries))
+      : 200;
+  const ssrCacheVaryCookies =
+    typeof ssrCacheOpt === 'object' && Array.isArray(ssrCacheOpt.varyByCookies)
+      ? ssrCacheOpt.varyByCookies.map((c) => String(c))
+      : [];
+  const ssrCacheVaryHeaders = (() => {
+    if (typeof ssrCacheOpt !== 'object' || !Array.isArray(ssrCacheOpt.varyByHeaders)) return [];
+    /** @type {Array<{ lower: string, canonical: string }>} */
+    const out = [];
+    const seen = new Set();
+    for (let i = 0; i < ssrCacheOpt.varyByHeaders.length; i++) {
+      const trimmed = String(ssrCacheOpt.varyByHeaders[i] || '').trim();
+      if (!trimmed || !SAFE_HEADER_NAME_RE.test(trimmed)) continue;
+      const lower = trimmed.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      out.push({ lower, canonical: trimmed });
+    }
+    return out;
+  })();
+  /** @type {Map<string, { body: string, status: number, headers: Array<[string, string]>, etag: string, expiresAt: number }>} */
+  const ssrResponseCache = new Map();
+  /** @type {string | null} */
+  let lastSsrCacheTemplateSig = null;
+
+  /**
+   * @param {any} ctx
+   * @param {string} pathname
+   * @param {string} siteUrl
+   * @param {string | null} templateSig
+   */
+  function buildSsrCacheKey(ctx, pathname, siteUrl, templateSig) {
+    const search = ctx.url?.search || '';
+    const cookies = ctx.cookies || {};
+    const cookieValues = ssrCacheVaryCookies.map((name) => String(cookies[name] ?? ''));
+    const headerValues = ssrCacheVaryHeaders.map(({ lower }) => {
+      const val = ctx.getHeader?.(lower) ?? ctx.request?.headers?.get(lower) ?? '';
+      return String(val).trim().toLowerCase();
+    });
+    return JSON.stringify([
+      siteUrl,
+      templateSig || '',
+      pathname,
+      search,
+      cookieValues,
+      headerValues,
+    ]);
+  }
 
   const ssrRenderOptions = {
     template: options.template,
@@ -1170,23 +1831,232 @@ export function createWebAppMiddleware(options) {
       return downstream;
     }
 
-    // 3. Do not fallback for excluded backend prefixes or explicit file extensions
+    // 3. Do not serve SEO or SPA/SSR fallbacks for excluded backend prefixes
     if (excludePatterns.some((pat) => matchPathPattern(pat, decodedPath, { exactRoot: true }))) {
       return downstream;
     }
+
+    const siteUrlInfo = resolveCanonicalSiteUrlInfo(ctx, seoConfig?.siteUrl, { trustProxy });
+    const siteUrl = siteUrlInfo.siteUrl;
+
+    // 4. Built-in framework SEO endpoints (`/sitemap.xml` & `/robots.txt`)
+    if ((seoConfig || resolvedSsrEntryPath) && (subPath === '/sitemap.xml' || subPath === '/robots.txt')) {
+      const ssrModForSeo = resolvedSsrEntryPath ? await resolveSsrModule() : null;
+      const seoCacheControl = siteUrlInfo.isStatic ? 'public, max-age=3600' : 'private, no-store';
+      const seoVary = siteUrlInfo.isStatic
+        ? null
+        : (trustProxy ? 'Host, X-Forwarded-Host, X-Forwarded-Proto' : 'Host');
+
+      if (subPath === '/sitemap.xml' && seoConfig?.sitemap !== false) {
+        const sitemapCfg = seoConfig?.sitemap;
+        const routeSource =
+          sitemapCfg && typeof sitemapCfg === 'object' && sitemapCfg.routes
+            ? sitemapCfg.routes
+            : ssrModForSeo && typeof ssrModForSeo.getSitemapRoutes === 'function'
+              ? ssrModForSeo.getSitemapRoutes
+              : null;
+        if (routeSource) {
+          const routesList = typeof routeSource === 'function' ? await routeSource(ctx) : routeSource;
+          if (Array.isArray(routesList)) {
+            if (downstream.body) downstream.body.cancel().catch(() => {});
+            const xml = buildSitemapXml(siteUrl, routesList);
+            /** @type {Record<string, string>} */
+            const smHeaders = {
+              'content-type': 'application/xml; charset=utf-8',
+              'cache-control': seoCacheControl,
+              'x-content-type-options': 'nosniff',
+            };
+            if (seoVary) smHeaders['vary'] = seoVary;
+            return new Response(ctx.method === 'HEAD' ? null : xml, {
+              status: 200,
+              headers: smHeaders,
+            });
+          }
+        }
+      }
+
+      const hasSitemapEnabled =
+        seoConfig?.sitemap !== false &&
+        Boolean(seoConfig?.sitemap || typeof ssrModForSeo?.getSitemapRoutes === 'function');
+      if (
+        subPath === '/robots.txt' &&
+        seoConfig?.robots !== false &&
+        (seoConfig?.robots || hasSitemapEnabled)
+      ) {
+        if (downstream.body) downstream.body.cancel().catch(() => {});
+        const robotsOpts =
+          seoConfig?.robots && typeof seoConfig.robots === 'object' ? { ...seoConfig.robots } : {};
+        if (robotsOpts.sitemap === undefined && prefix !== '/') {
+          robotsOpts.sitemap = `${prefix}/sitemap.xml`;
+        }
+        const txt = buildRobotsTxt(siteUrl, robotsOpts);
+        /** @type {Record<string, string>} */
+        const robHeaders = {
+          'content-type': 'text/plain; charset=utf-8',
+          'cache-control': seoCacheControl,
+          'x-content-type-options': 'nosniff',
+        };
+        if (seoVary) robHeaders['vary'] = seoVary;
+        return new Response(ctx.method === 'HEAD' ? null : txt, {
+          status: 200,
+          headers: robHeaders,
+        });
+      }
+    }
+
+    // 5. Do not fallback for explicit file extensions
     if (path.extname(subPath)) {
       return downstream;
     }
 
     if (effectiveMode === 'ssr') {
-      const rendered = await /** @type {Function} */ (options.render)(ctx);
+      const authHeader = ctx.getHeader?.('authorization') ?? ctx.request?.headers?.get('authorization');
+      const hasAuthorization = authHeader !== null && authHeader !== undefined;
+
+      const templateSig =
+        !ssrRenderOptions.template && ssrRenderOptions.templatePath
+          ? await getTemplateStatSignature(ssrRenderOptions.templatePath)
+          : null;
+      if (templateSig !== null && lastSsrCacheTemplateSig !== null && templateSig !== lastSsrCacheTemplateSig) {
+        ssrResponseCache.clear();
+      }
+      if (templateSig !== null) {
+        lastSsrCacheTemplateSig = templateSig;
+      }
+
+      const canUseSsrCache = ssrCacheEnabled && ssrCacheTtlMs > 0 && !hasAuthorization;
+      const cacheKey = canUseSsrCache ? buildSsrCacheKey(ctx, decodedPath, siteUrl, templateSig) : null;
+      if (cacheKey && ssrResponseCache.has(cacheKey)) {
+        const cached = ssrResponseCache.get(cacheKey);
+        if (cached && cached.expiresAt > Date.now()) {
+          // LRU refresh
+          ssrResponseCache.delete(cacheKey);
+          ssrResponseCache.set(cacheKey, cached);
+          if (downstream.body) downstream.body.cancel().catch(() => {});
+          const inm = ctx.getHeader?.('if-none-match') ?? ctx.request?.headers?.get('if-none-match') ?? null;
+          if (matchesIfNoneMatch(inm, cached.etag)) {
+            const h304 = new Headers(cached.headers);
+            h304.delete('content-type');
+            h304.delete('content-length');
+            return new Response(null, { status: 304, headers: h304 });
+          }
+          return new Response(ctx.method === 'HEAD' ? null : cached.body, {
+            status: cached.status,
+            headers: new Headers(cached.headers),
+          });
+        }
+        ssrResponseCache.delete(cacheKey);
+      }
+
+      let renderFn = typeof options.render === 'function' ? options.render : null;
+      if (!renderFn && resolvedSsrEntryPath) {
+        const mod = await resolveSsrModule();
+        renderFn =
+          typeof mod?.render === 'function'
+            ? mod.render
+            : typeof mod?.default === 'function'
+              ? mod.default
+              : null;
+        if (!renderFn) {
+          throw new Error(`SSR entry "${resolvedSsrEntryPath}" must export a render(ctx) or default function.`);
+        }
+      }
+
+      const rendered = await /** @type {Function} */ (renderFn)(ctx, { siteUrl });
       if (rendered === null || rendered === undefined) {
         return downstream;
       }
       if (downstream.body) {
         downstream.body.cancel().catch(() => {});
       }
-      return buildSsrResponse(ctx, rendered, ssrRenderOptions, templateCache);
+
+      let response = await buildSsrResponse(ctx, rendered, ssrRenderOptions, templateCache, templateSig);
+
+      const hasSetCookie =
+        hasHeaderValue(response.headers, 'set-cookie') ||
+        hasHeaderValue(ctx.responseHeaders, 'set-cookie');
+      const hasContentEncoding =
+        hasHeaderValue(response.headers, 'content-encoding') ||
+        hasHeaderValue(ctx.responseHeaders, 'content-encoding');
+      const resCacheControl = readHeaderValue(response.headers, 'cache-control') || '';
+      const ctxCacheControl = readHeaderValue(ctx.responseHeaders, 'cache-control') || '';
+      const isPrivateOrNoStore =
+        /\b(?:no-store|private)\b/i.test(resCacheControl) ||
+        /\b(?:no-store|private)\b/i.test(ctxCacheControl);
+      const hasVaryStar =
+        hasWildcardVary(readHeaderValue(response.headers, 'vary')) ||
+        hasWildcardVary(readHeaderValue(ctx.responseHeaders, 'vary'));
+      const effectiveContentType = (
+        readHeaderValue(ctx.responseHeaders, 'content-type') ||
+        readHeaderValue(response.headers, 'content-type') ||
+        ''
+      ).toLowerCase();
+      const isHtmlResponse = effectiveContentType.includes('text/html');
+
+      // Prevent downstream CDNs from caching authenticated or Set-Cookie HTML via default `ssrHeaders: { 'cache-control': 'public, ...' }`
+      if ((hasAuthorization || hasSetCookie) && !(rendered instanceof Response)) {
+        const renderSetCacheControl =
+          (typeof rendered === 'object' &&
+            rendered.headers &&
+            Object.keys(rendered.headers).some((k) => k.toLowerCase() === 'cache-control')) ||
+          hasHeaderValue(ctx.responseHeaders, 'cache-control');
+        if (!renderSetCacheControl && /\bpublic\b/i.test(resCacheControl)) {
+          const safeHeaders = new Headers(response.headers);
+          safeHeaders.set('cache-control', 'private, no-store');
+          response = new Response(response.body, {
+            status: response.status,
+            statusText: response.statusText,
+            headers: safeHeaders,
+          });
+        }
+      }
+
+      if (
+        cacheKey &&
+        ssrCacheTtlMs > 0 &&
+        response.status === 200 &&
+        isHtmlResponse &&
+        !hasSetCookie &&
+        !hasContentEncoding &&
+        !isPrivateOrNoStore &&
+        !hasVaryStar
+      ) {
+        const bodyText = ctx.method === 'HEAD' ? null : await response.text();
+        if (bodyText !== null) {
+          const etag = `W/"${crypto.createHash('sha1').update(bodyText).digest('base64url')}"`;
+          const headers = new Headers(response.headers);
+          headers.set('etag', etag);
+          headers.set('content-length', String(Buffer.byteLength(bodyText, 'utf8')));
+          if (ssrCacheVaryCookies.length > 0) {
+            appendVaryHeader(headers, 'Cookie');
+          }
+          for (let i = 0; i < ssrCacheVaryHeaders.length; i++) {
+            appendVaryHeader(headers, ssrCacheVaryHeaders[i].canonical);
+          }
+          const headerPairs = /** @type {Array<[string, string]>} */ ([...headers.entries()]);
+          if (ssrResponseCache.size >= ssrCacheMaxEntries) {
+            const oldestKey = ssrResponseCache.keys().next().value;
+            if (oldestKey !== undefined) ssrResponseCache.delete(oldestKey);
+          }
+          ssrResponseCache.set(cacheKey, {
+            body: bodyText,
+            status: 200,
+            headers: headerPairs,
+            etag,
+            expiresAt: Date.now() + ssrCacheTtlMs,
+          });
+          const inm = ctx.getHeader?.('if-none-match') ?? ctx.request?.headers?.get('if-none-match') ?? null;
+          if (matchesIfNoneMatch(inm, etag)) {
+            const h304 = new Headers(headers);
+            h304.delete('content-type');
+            h304.delete('content-length');
+            return new Response(null, { status: 304, headers: h304 });
+          }
+          return new Response(bodyText, { status: 200, headers });
+        }
+      }
+
+      return response;
     }
 
     // SPA fallback to `<rootDir>/<indexFile>`

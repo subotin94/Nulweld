@@ -825,7 +825,7 @@ describe('CLI `audit` browser vs Node package boundary enforcement', () => {
       'packages/i18n/leak.js',
       'packages/http/leak.js',
       'packages/schema/leak.js',
-      'packages/ui/leak.js',
+      'packages/components/leak.js',
       'packages/styles/leak.js',
       'packages/devtools/client/leak.js',
       'packages/admin/client/leak.js',

@@ -16,7 +16,7 @@ description: >-
    - Import the generated module into `AppModule` and register its entity with `OrmModule`.
    - Generate and apply a migration with `nulweld db:generate <name>` and `nulweld db:migrate`.
    - Enforce `@UseGuards`, `@RequireRoles`, and `ValidationPipe({ transform: true, whitelist: true })`.
-5. **Wire Frontend (`@nulweld/web` + `@nulweld/ui` + `@nulweld/http`):**
+5. **Wire Frontend (`@nulweld/web` + `@nulweld/components` + `@nulweld/http`):**
    - Extend `AppRoutes` in `createTypedClient<AppRoutes>()`.
-   - Build the view in `.tsx`/`.scss` using `@Component()`, `@Signal()`, `@Computed()`, `@nulweld/ui` components, and verified `var(--...)` tokens (`nulweld_ui_tokens`).
+   - Build the view in `.tsx`/`.scss` using `@Component()`, `@Signal()`, `@Computed()`, `@nulweld/components` components, and verified `var(--...)` tokens (`nulweld_ui_tokens`).
 6. **Verify:** Run `nulweld test`, `nulweld audit --json`, and `nulweld lint --json`.

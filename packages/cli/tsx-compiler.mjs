@@ -853,7 +853,7 @@ function hasMatchingJsxCloseTag(src, startPos, tagName, options = {}) {
  * Bounded lookahead determining whether `<` at `ltPos` (in an expression-start position)
  * begins a TypeScript generic parameter list (`<T,>(x: T) => ...`, `<T extends Foo>(...) => ...`,
  * `<T = any>(...) => ...`, `<const T>(...) => ...`, generic method `<T>(...) { ... }` in method-name
- * position, or type-level `<T>(x: T) => R`) rather than a JSX element (`<div>...</div>`, `<RcButton />`).
+ * position, or type-level `<T>(x: T) => R`) rather than a JSX element (`<div>...</div>`, `<NcButton />`).
  * @param {string} src
  * @param {number} ltPos
  * @param {{ allowMethodDef?: boolean }} [options]
@@ -1781,7 +1781,7 @@ class TsxTransformer {
   }
 
   /**
-   * Parse a JSX tag name (`div`, `custom-el`, `RcButton`, `Ctx.Provider`, `a.b.c`).
+   * Parse a JSX tag name (`div`, `custom-el`, `NcButton`, `Ctx.Provider`, `a.b.c`).
    * @returns {string}
    */
   parseJsxTagName() {
@@ -1849,7 +1849,7 @@ class TsxTransformer {
 
     const tagName = this.parseJsxTagName();
 
-    // Optional TS generic type arguments on component tag: `<RcTable<Order> ... />` or `<RcTable <Order> ... />`
+    // Optional TS generic type arguments on component tag: `<NcTable<Order> ... />` or `<NcTable <Order> ... />`
     const peekTypeArgs = skipWsAndComments(this.src, this.pos);
     if (peekTypeArgs < this.len && this.src.charCodeAt(peekTypeArgs) === 60) {
       const afterTypeArgs = scanBalanced(this.src, peekTypeArgs, 60, 62);

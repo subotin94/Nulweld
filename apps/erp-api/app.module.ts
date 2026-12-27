@@ -32,7 +32,7 @@ import {
   type OnModuleInit,
   type ResolveServerApp,
 } from '@nulweld/server';
-import { nulweldUI } from '@nulweld/ui';
+import { nulweldComponents } from '@nulweld/components';
 import {
   ALL_PERMISSIONS,
   MAX_ORDER_TOTAL_AMOUNT,
@@ -680,7 +680,7 @@ export function createAppModule(
                   };
                   const html = createApp(FullstackApp)
                     .use(
-                      nulweldUI({
+                      nulweldComponents({
                         theme: 'default',
                         stylesHref: '/packages/styles/nulweld-styles.css',
                       }),

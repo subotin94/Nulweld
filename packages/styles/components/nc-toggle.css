@@ -1,0 +1,102 @@
+/* Nulweld Components (@nulweld/styles): nc-toggle.css */
+@layer nc.reset, nc.tokens, nc.base, nc.components;
+
+@layer nc.components {
+  .nc-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--toggle-gap);
+    cursor: pointer;
+    user-select: none;
+    font-family: var(--toggle-font-family);
+    font-size: var(--toggle-md-font-size);
+    color: var(--toggle-text-color);
+  }
+  .nc-toggle-sm {
+    font-size: var(--toggle-sm-font-size);
+    gap: var(--toggle-gap);
+  }
+  .nc-toggle-sm .nc-toggle-track {
+    width: var(--toggle-sm-track-width);
+    height: var(--toggle-sm-track-height);
+    border-radius: var(--toggle-sm-track-border-radius);
+  }
+  .nc-toggle-sm .nc-toggle-thumb {
+    width: var(--toggle-sm-thumb-size);
+    height: var(--toggle-sm-thumb-size);
+  }
+  .nc-toggle-md {
+    font-size: var(--toggle-md-font-size);
+  }
+  .nc-toggle-md .nc-toggle-track {
+    width: var(--toggle-md-track-width);
+    height: var(--toggle-md-track-height);
+    border-radius: var(--toggle-md-track-border-radius);
+  }
+  .nc-toggle-md .nc-toggle-thumb {
+    width: var(--toggle-md-thumb-size);
+    height: var(--toggle-md-thumb-size);
+  }
+  .nc-toggle-lg {
+    font-size: var(--toggle-lg-font-size);
+  }
+  .nc-toggle-lg .nc-toggle-track {
+    width: var(--toggle-lg-track-width);
+    height: var(--toggle-lg-track-height);
+    border-radius: var(--toggle-lg-track-border-radius);
+  }
+  .nc-toggle-lg .nc-toggle-thumb {
+    width: var(--toggle-lg-thumb-size);
+    height: var(--toggle-lg-thumb-size);
+  }
+  .nc-toggle-checked .nc-toggle-track {
+    background: var(--toggle-checked-track-color);
+  }
+  .nc-toggle-checked .nc-toggle-thumb {
+    transform: translateX(calc(100% + var(--toggle-thumb-gap) * 2));
+  }
+  .nc-toggle-disabled {
+    opacity: var(--toggle-disabled-opacity);
+    cursor: not-allowed;
+  }
+  .nc-toggle:focus-visible .nc-toggle-track {
+    outline: 2px solid var(--toggle-focus-outline-color);
+    outline-offset: 2px;
+  }
+  .nc-toggle:not(.nc-toggle-disabled):not(.nc-toggle-checked):hover .nc-toggle-track {
+    background: var(--toggle-hover-track-color);
+  }
+  .nc-toggle:not(.nc-toggle-disabled).nc-toggle-checked:hover .nc-toggle-track {
+    background: var(--toggle-checked-hover-track-color);
+  }
+  .nc-toggle-label-left {
+    flex-direction: row-reverse;
+  }
+  .nc-toggle-track {
+    position: relative;
+    flex-shrink: 0;
+    background: var(--toggle-track-color);
+    display: flex;
+    align-items: center;
+    padding: var(--toggle-thumb-gap);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-toggle-track {
+      transition: background var(--transition-duration-normal) var(--transition-timing);
+    }
+  }
+  .nc-toggle-thumb {
+    flex-shrink: 0;
+    border-radius: 50%;
+    background: var(--toggle-thumb-color);
+    box-shadow: var(--toggle-thumb-shadow);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-toggle-thumb {
+      transition: transform var(--transition-duration-normal) cubic-bezier(0.4, 0, 0.2, 1);
+    }
+  }
+  .nc-toggle-label {
+    line-height: 1.5;
+  }
+}

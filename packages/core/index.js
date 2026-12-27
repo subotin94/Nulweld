@@ -39,6 +39,7 @@ export {
   render,
   renderToString,
   hydrate,
+  HydrationMismatchError,
 } from './vdom.js';
 
 export { html } from './html.js';
@@ -47,6 +48,13 @@ export {
   createToken,
   createApp,
 } from './app.js';
+
+export {
+  HEAD_TOKEN,
+  createHead,
+  setHead,
+  serializeJsonLd,
+} from './head.js';
 
 export {
   Component,

@@ -219,7 +219,7 @@ describe('@nulweld/server — Node .tsx SSR Loader, SsrModule.forRootAsync & Web
       tsxPath,
       `import './theme.scss';
 import { Component, ssrSignal } from '@nulweld/web';
-import { RcBadge } from '@nulweld/ui';
+import { NcBadge } from '@nulweld/components';
 
 @Component()
 export class GreetingCard extends Component<{ env: string }> {
@@ -233,7 +233,7 @@ export class GreetingCard extends Component<{ env: string }> {
   render() {
     return (
       <section class="ssr-card">
-        <RcBadge status="primary">{this.badge}</RcBadge>
+        <NcBadge status="primary">{this.badge}</NcBadge>
         <ul>
           {this.items.value.map((item) => <li key={item}>{item}</li>)}
         </ul>

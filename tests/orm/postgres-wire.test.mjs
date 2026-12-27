@@ -1055,6 +1055,9 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
   });
 
   it('sends out-of-band CancelRequest when AbortSignal aborts an in-flight query', async () => {
+    /** @type {() => void} */
+    let markSleepStarted = () => {};
+    const sleepStarted = new Promise((r) => { markSleepStarted = () => r(undefined); });
     const srv = await startMockPgServer({
       onQuery({ sql, send, txStatus, registerCancel }) {
         if (sql.includes('pg_sleep')) {
@@ -1070,6 +1073,7 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
               ])
             );
           });
+          markSleepStarted();
           return true;
         }
         return false;
@@ -1087,7 +1091,8 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
       // In-flight cancel triggers CancelRequest
       const ac = new AbortController();
       const pending = driver.query('SELECT pg_sleep($1)', [10], { signal: ac.signal });
-      setTimeout(() => ac.abort(), 30);
+      await Promise.race([sleepStarted, pending.catch(() => {})]);
+      ac.abort();
 
       await assert.rejects(
         () => pending,
@@ -1154,6 +1159,9 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
 
   it('handles immediate TCP RST on CancelRequest without crashing and wakes queued waiters after connect failure', async () => {
     // 1. CancelRequest socket immediate RST (resetAndDestroy) must not emit unhandled socket error
+    /** @type {() => void} */
+    let markRstStarted = () => {};
+    const rstStarted = new Promise((r) => { markRstStarted = () => r(undefined); });
     const rstSrv = await startMockPgServer({
       resetCancelSocket: true,
       onQuery({ sql, send, txStatus, registerCancel }) {
@@ -1161,6 +1169,7 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
           registerCancel(() => {
             send(Buffer.concat([pgError({ S: 'ERROR', C: '57014', M: 'canceled' }), pgReady(txStatus)]));
           });
+          markRstStarted();
           return true;
         }
         return false;
@@ -1170,7 +1179,8 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
     try {
       const ac = new AbortController();
       const q = d1.query('SELECT slow_rst($1)', [1], { signal: ac.signal });
-      setTimeout(() => ac.abort(), 20);
+      await Promise.race([rstStarted, q.catch(() => {})]);
+      ac.abort();
       await assert.rejects(() => q, (err) => err instanceof PostgresError && err.code === '57014');
       assert.equal(await d1.ping(), true);
     } finally {
@@ -1265,9 +1275,15 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
 
   it('rejects in-flight queries on driver.close() / terminate(), enforces ssl: true over sslmode=require, enforces connectTimeoutMs, and honors acquire signal', async () => {
     // 1. terminate() / close() rejects in-flight query immediately (no hang!)
+    /** @type {() => void} */
+    let markHangStarted = () => {};
+    const hangStarted = new Promise((r) => { markHangStarted = () => r(undefined); });
     const hangSrv = await startMockPgServer({
       onQuery({ sql }) {
-        if (sql.includes('HANG_PG')) return true;
+        if (sql.includes('HANG_PG')) {
+          markHangStarted();
+          return true;
+        }
         return false;
       },
     });
@@ -1276,7 +1292,7 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
       await hangDriver.connect();
       const pending = hangDriver.query('SELECT * FROM HANG_PG');
       const pendingRejection = assert.rejects(() => pending, /terminated|closed/i);
-      await new Promise((r) => setTimeout(r, 25));
+      await Promise.race([hangStarted, pending.catch(() => {})]);
       const t0 = Date.now();
       await hangDriver.close();
       await pendingRejection;
@@ -1613,9 +1629,15 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
 
   it('destroys socket on cancel grace timeout, aborts queued queries immediately, tracks isConnected, evicts busy connections on release, aborts handshakes on close(), and supports socketPath', async () => {
     // 1. Cancel grace timeout destroys socket when server ignores CancelRequest
+    /** @type {() => void} */
+    let markIgnoreCancelStarted = () => {};
+    const ignoreCancelStarted = new Promise((r) => { markIgnoreCancelStarted = () => r(undefined); });
     const ignoreCancelSrv = await startMockPgServer({
       onQuery({ sql }) {
-        if (sql.includes('IGNORE_CANCEL')) return true; // never replies!
+        if (sql.includes('IGNORE_CANCEL')) {
+          markIgnoreCancelStarted();
+          return true; // never replies!
+        }
         return false;
       },
     });
@@ -1632,7 +1654,8 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
 
       const ac = new AbortController();
       const pending = dCancel.query('SELECT IGNORE_CANCEL', [], { signal: ac.signal });
-      setTimeout(() => ac.abort(new Error('cancel-grace-abort')), 15);
+      await Promise.race([ignoreCancelStarted, pending.catch(() => {})]);
+      ac.abort(new Error('cancel-grace-abort'));
       const t0 = Date.now();
       await assert.rejects(() => pending, /cancel-grace-abort/);
       assert.ok(Date.now() - t0 < 1000);
@@ -1646,6 +1669,9 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
     // 2. Queued query B aborts immediately while query A completes cleanly on the same connection;
     //    releasing a connection with in-flight query evicts it cleanly.
     let finishSlowA = null;
+    /** @type {() => void} */
+    let markSlowAStarted = () => {};
+    const slowAStarted = new Promise((r) => { markSlowAStarted = () => r(undefined); });
     const queueSrv = await startMockPgServer({
       onQuery({ sql, send, txStatus }) {
         if (sql.includes('SLOW_A')) {
@@ -1658,6 +1684,7 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
                 pgReady(txStatus),
               ])
             );
+          markSlowAStarted();
           return true;
         }
         if (sql.includes('BUSY_RELEASE')) {
@@ -1673,8 +1700,9 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
       const acB = new AbortController();
       const qB = conn.query('SELECT QUEUED_B', [], { signal: acB.signal });
 
+      await Promise.race([slowAStarted, qA.catch(() => {})]);
       const t0 = Date.now();
-      setTimeout(() => acB.abort(new Error('queued-b-aborted')), 15);
+      acB.abort(new Error('queued-b-aborted'));
       await assert.rejects(() => qB, /queued-b-aborted/);
       assert.ok(Date.now() - t0 < 500, 'Queued query B must reject immediately without waiting for A');
 
@@ -1859,6 +1887,9 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
     // 1. [H-10] CancelRequest over ssl: { rejectUnauthorized: false } MUST negotiate SSLRequest + TLS
     //    (never transmit CancelRequest in cleartext) and close gracefully without premature RST
     let cancelReceivedOverTls = false;
+    /** @type {() => void} */
+    let markTlsQueryStarted = () => {};
+    const tlsQueryStarted = new Promise((r) => { markTlsQueryStarted = () => r(undefined); });
     const tlsSrv = await startMockPgServer({
       tlsCreds,
       onCancel({ overTls }) {
@@ -1869,6 +1900,7 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
           registerCancel(() => {
             send(Buffer.concat([pgError({ S: 'ERROR', C: '57014', M: 'canceling statement due to user request' }), pgReady(txStatus)]));
           });
+          markTlsQueryStarted();
           return true;
         }
         return false;
@@ -1883,7 +1915,8 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
     try {
       const ac = new AbortController();
       const q = tlsDriver.query('SELECT slow_tls_cancel($1)', [1], { signal: ac.signal });
-      setTimeout(() => ac.abort(), 30);
+      await Promise.race([tlsQueryStarted, q.catch(() => {})]);
+      ac.abort();
       await assert.rejects(() => q, (err) => err instanceof PostgresError && err.code === '57014');
       assert.equal(cancelReceivedOverTls, true, 'CancelRequest MUST be sent over TLS when ssl is enabled');
       assert.equal(tlsSrv.cancelRequests.length, 1);
@@ -1898,6 +1931,9 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
     //    client MUST NOT send cleartext CancelRequest bytes!
     let sawCleartextCancelAfterSslDeny = false;
     let cancelSslRefusals = 0;
+    /** @type {() => void} */
+    let markDenyQueryStarted = () => {};
+    const denyQueryStarted = new Promise((r) => { markDenyQueryStarted = () => r(undefined); });
     const denyCancelTlsSockets = new Set();
     let connIdx = 0;
     const denyCancelSrv = net.createServer((sock) => {
@@ -1957,6 +1993,10 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
             continue;
           }
           // Swallow extended query frames to keep query in-flight until cancelGraceMs fires
+          if (buf.length > 0) {
+            buf = Buffer.alloc(0);
+            markDenyQueryStarted();
+          }
           return;
         }
       };
@@ -1970,12 +2010,13 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
       port: denyAddr.port,
       max: 1,
       ssl: { rejectUnauthorized: false },
-      cancelGraceMs: 120,
+      cancelGraceMs: 1000,
     });
     try {
       const ac = new AbortController();
       const q = denyDriver.query('SELECT slow_refuse_tls($1)', [1], { signal: ac.signal });
-      setTimeout(() => ac.abort(), 30);
+      await Promise.race([denyQueryStarted, q.catch(() => {})]);
+      ac.abort();
       await assert.rejects(() => q, /aborted/i);
       await new Promise((r) => setTimeout(r, 40));
       assert.equal(cancelSslRefusals, 1, 'Cancel socket must have sent SSLRequest');

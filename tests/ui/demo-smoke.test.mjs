@@ -7,7 +7,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { compileTsx } from '../../packages/cli/tsx-compiler.mjs';
 import { compileScss } from '../../packages/cli/scss-compiler.mjs';
+import { extractImportSpecifiers } from '../../packages/cli/lib/lexer.mjs';
+import { h, renderToString } from '../../packages/core/index.js';
+import { ROUTER_TOKEN } from '../../packages/router/index.js';
 import { plainToInstance, validate } from '../../packages/schema/index.js';
+import { generateLlmsTxt } from '../../scripts/generate-llms-txt.mjs';
 import { withMockDOM } from './_mock-dom.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -24,7 +28,7 @@ const IMPORT_MAP_ABS = {
   '@nulweld/i18n': pathToFileURL(path.join(ROOT_DIR, 'packages/i18n/index.js')).href,
   '@nulweld/http': pathToFileURL(path.join(ROOT_DIR, 'packages/http/index.js')).href,
   '@nulweld/schema': pathToFileURL(path.join(ROOT_DIR, 'packages/schema/index.js')).href,
-  '@nulweld/ui': pathToFileURL(path.join(ROOT_DIR, 'packages/ui/index.js')).href,
+  '@nulweld/components': pathToFileURL(path.join(ROOT_DIR, 'packages/components/index.js')).href,
 };
 
 function walkFiles(dir, out = []) {
@@ -95,7 +99,7 @@ test('demo/: legacy Order Ops files removed; all .tsx/.ts/.scss compile cleanly 
     const code = typeof out === 'string' ? out : out.code;
     assert.ok(code && code.length > 0, `Compiled output empty for ${rel}`);
 
-    // Security & browser boundary checks (strip comments before scanning executable code)
+    // Security & browser boundary checks (lexer-backed import check avoids comment/string false positives)
     const executableCode = code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
     assert.doesNotMatch(
       executableCode,
@@ -103,7 +107,12 @@ test('demo/: legacy Order Ops files removed; all .tsx/.ts/.scss compile cleanly 
       `${rel} must never assign or access innerHTML/outerHTML/dangerouslySetInnerHTML`,
     );
     assert.doesNotMatch(executableCode, /\b(eval\s*\(|new\s+Function\s*\()/, `${rel} must never use eval or new Function`);
-    assert.doesNotMatch(executableCode, /from\s+['"]node:/, `${rel} must never import node:* built-ins`);
+    const nodeImports = extractImportSpecifiers(code).filter((imp) => imp.specifier.startsWith('node:'));
+    assert.deepEqual(
+      nodeImports.map((imp) => imp.specifier),
+      [],
+      `${rel} must never import node:* built-ins`,
+    );
   }
 
   // SCSS compilation + 100% token purity + zero hardcoded colors
@@ -132,7 +141,7 @@ test('demo/: legacy Order Ops files removed; all .tsx/.ts/.scss compile cleanly 
   assert.doesNotMatch(cssWithoutComments, /\.nw-site\s*\{[^}]*overflow(?:-x)?:\s*hidden/i);
 });
 
-test('demo/: SSR renders Home, all 13 Docs, all 38 Components (30 Rc* + 8 Nc*), and all 5 Playground labs cleanly', async () => {
+test('demo/: SSR renders Home, all 14 Docs, all 38 Nulweld Components (Nc*), and all 5 Playground labs cleanly', async () => {
   const mirrorDir = buildCompiledDemoMirror();
   try {
     const appMod = await import(pathToFileURL(path.join(mirrorDir, 'app.mjs')).href);
@@ -142,49 +151,82 @@ test('demo/: SSR renders Home, all 13 Docs, all 38 Components (30 Rc* + 8 Nc*), 
     const playgroundMod = await import(pathToFileURL(path.join(mirrorDir, 'pages/playground.mjs')).href);
 
     assert.equal(pkgsMod.NULWELD_PACKAGES.length, 12, 'Must document all 12 official packages');
-    assert.equal(docsMod.DOC_ARTICLES.length, 13, 'Must include all 13 documentation guides');
-    assert.equal(compsMod.COMPONENTS_CATALOG.length, 38, 'Must showcase all 38 Nulweld UI components (30 Rc* + 8 Nc*)');
+    assert.equal(docsMod.DOC_ARTICLES.length, 14, 'Must include all 14 documentation guides');
+    assert.equal(compsMod.COMPONENTS_CATALOG.length, 38, 'Must showcase all 38 Nulweld Components (Nc*)');
 
-    // 1. Home (`/`)
-    const homeHtml = appMod.createDemoApp({ mode: 'memory', initialPath: '/', stylesHref: null }).renderToString();
+    const renderRouteSsr = async (routePath, extraOpts = {}) => {
+      const app = appMod.createDemoApp({ mode: 'memory', initialPath: routePath, stylesHref: null, ...extraOpts });
+      const doc = await app.renderDocument();
+      return doc;
+    };
+
+    // 1. Home (`/`) — Dark default, full SEO head, live flow, Bento, and comparison matrix
+    const homeDoc = await renderRouteSsr('/', { siteUrl: 'https://nulweld.dev' });
+    const homeHtml = homeDoc.html;
+    assert.equal(homeDoc.status, 200);
+    assert.equal(homeDoc.htmlAttrs.class, 'nc-theme-dark', 'Website must default to Dark theme (.nc-theme-dark)');
+    assert.equal(homeDoc.htmlAttrs.lang, 'en');
+    assert.ok(homeDoc.head.includes('<title>Nulweld — Full-Stack Web. Zero Dependencies.</title>'));
+    assert.ok(homeDoc.head.includes('rel="canonical" href="https://nulweld.dev/"'));
+    assert.ok(homeDoc.head.includes('property="og:image" content="https://nulweld.dev/og-image.png"'));
+    assert.ok(homeDoc.head.includes('application/ld+json'));
     assert.ok(homeHtml.includes('Full-Stack Web.'), 'Home hero title missing');
     assert.ok(homeHtml.includes('Zero Dependencies.'), 'Home hero accent missing');
     assert.ok(homeHtml.includes('npx nulweld init my-app'), 'Home quickstart command missing');
+    assert.ok(homeHtml.includes('nw-flow-shell'), 'Home interactive full-stack dataflow missing');
+    assert.ok(homeHtml.includes('nw-bento-grid'), 'Home asymmetric Bento grid missing');
+    assert.ok(homeHtml.includes('nw-compare-table'), 'Home zero-dep comparison table missing');
     assert.ok(homeHtml.includes('@nulweld/web'), 'Home package grid missing @nulweld/web');
     assert.ok(homeHtml.includes('@nulweld/orm'), 'Home package grid missing @nulweld/orm');
     assert.ok(homeHtml.includes('nw-tok-kw'), 'Syntax-highlighted CodeBlock span tokens missing');
     assert.ok(homeHtml.includes('50%'), 'Home hero cluster scaler must start at 6 replicas (50%)');
     assert.ok(
-      homeHtml.includes('rc-progress-bar-primary'),
+      homeHtml.includes('nc-progress-bar-primary'),
       'Home hero cluster scaler at 6 replicas (50%) must render healthy primary progress bar',
+    );
+    assert.ok(
+      homeHtml.includes('@Component') && homeHtml.includes('extends') && homeHtml.includes('ClusterScaler'),
+      'Home hero preview must showcase class-based @Component approach first by default',
     );
     assert.doesNotMatch(homeHtml, /<a\b[^>]*>\s*<button\b/i, 'Home must not nest <button> inside <a>');
 
     const decodeBasicEntities = (html) =>
       html.replaceAll('&amp;', '&').replaceAll('&lt;', '<').replaceAll('&gt;', '>');
 
-    // 2. Docs (`/docs` & `/docs/:slug` for all 8 guides)
+    // 2. Docs (`/docs` & `/docs/:slug` for all 14 guides)
     for (const article of docsMod.DOC_ARTICLES) {
-      const rawDocHtml = appMod
-        .createDemoApp({ mode: 'memory', initialPath: `/docs/${article.slug}`, stylesHref: null })
-        .renderToString();
+      const docRes = await renderRouteSsr(`/docs/${article.slug}`, { siteUrl: 'https://nulweld.dev' });
+      const rawDocHtml = docRes.html;
+      assert.equal(docRes.status, 200);
+      assert.ok(docRes.head.includes(`rel="canonical" href="https://nulweld.dev/docs/${article.slug}"`));
+      assert.ok(docRes.head.includes('TechArticle'), `Expected TechArticle JSON-LD on /docs/${article.slug}`);
       assert.doesNotMatch(rawDocHtml, /<a\b[^>]*>\s*<button\b/i, `/docs/${article.slug} must not nest <button> inside <a>`);
       const docHtml = decodeBasicEntities(rawDocHtml);
       assert.ok(docHtml.includes(article.title), `SSR failed for /docs/${article.slug}`);
+      assert.ok(docHtml.includes('nw-reading-progress'), `Reading progress bar missing on /docs/${article.slug}`);
     }
-    const gettingStartedHtml = appMod
-      .createDemoApp({ mode: 'memory', initialPath: '/docs/getting-started', stylesHref: null })
-      .renderToString();
+    const gettingStartedHtml = (await renderRouteSsr('/docs/getting-started')).html;
     assert.ok(
       gettingStartedHtml.includes('<code class="nw-inline-code">npm run audit</code>'),
       'Docs callouts must render backticked inline code as <code class="nw-inline-code"> without raw backticks',
     );
     assert.equal(gettingStartedHtml.includes('`npm run audit`'), false);
-    const coreDocHtml = decodeBasicEntities(
-      appMod
-        .createDemoApp({ mode: 'memory', initialPath: '/docs/core-signals', stylesHref: null })
-        .renderToString(),
+    assert.ok(
+      gettingStartedHtml.includes('nulweldComponents'),
+      'Getting Started docs must showcase nulweldComponents() plugin',
     );
+    assert.equal(gettingStartedHtml.includes('nulweldUI'), false);
+
+    // Verify Backend Services, Providers & Scopes guide
+    const backendSvcHtml = decodeBasicEntities((await renderRouteSsr('/docs/backend-services-di')).html);
+    assert.ok(backendSvcHtml.includes('Scope.REQUEST'), 'Backend services doc must cover Scope.REQUEST');
+    assert.ok(backendSvcHtml.includes('Scope.TRANSIENT'), 'Backend services doc must cover Scope.TRANSIENT');
+    assert.ok(backendSvcHtml.includes('Scope.SINGLETON'), 'Backend services doc must cover Scope.SINGLETON');
+    assert.ok(backendSvcHtml.includes('ModuleRef'), 'Backend services doc must cover ModuleRef.resolve()');
+    assert.ok(backendSvcHtml.includes('RequestContext'), 'Backend services doc must cover RequestContext ALS');
+    assert.ok(backendSvcHtml.includes('DI Scope Error'), 'Backend services doc must document scope-contagion guard');
+    assert.ok(backendSvcHtml.includes('forwardRef'), 'Backend services doc must cover forwardRef()');
+    const coreDocHtml = decodeBasicEntities((await renderRouteSsr('/docs/core-signals')).html);
     assert.ok(coreDocHtml.includes('ErrorBoundary'), 'core-signals doc must cover ErrorBoundary');
     assert.ok(coreDocHtml.includes('createId'), 'core-signals doc must cover createId');
     assert.ok(coreDocHtml.includes('inject('), 'core-signals doc must cover inject()');
@@ -193,56 +235,44 @@ test('demo/: SSR renders Home, all 13 Docs, all 38 Components (30 Rc* + 8 Nc*), 
     assert.ok(coreDocHtml.includes('<For'), 'core-signals doc must cover For');
 
     // Verify Middleware, Custom Guards, Pipes & Exception Filters guide + embedded simulator
-    const pipelineDocHtml = decodeBasicEntities(
-      appMod
-        .createDemoApp({ mode: 'memory', initialPath: '/docs/middleware-guards-pipeline', stylesHref: null })
-        .renderToString(),
-    );
+    const pipelineDocHtml = decodeBasicEntities((await renderRouteSsr('/docs/middleware-guards-pipeline')).html);
     assert.ok(pipelineDocHtml.includes('TenantHeaderGuard'), 'Pipeline doc must cover custom TenantHeaderGuard');
     assert.ok(pipelineDocHtml.includes('FeatureFlagGuard'), 'Pipeline doc must cover custom FeatureFlagGuard');
     assert.ok(pipelineDocHtml.includes('EnvelopeInterceptor'), 'Pipeline doc must cover async onion interceptors');
     assert.ok(pipelineDocHtml.includes('7-Stage Execution Trace'), 'Pipeline doc must embed live PipelineSimulatorLab');
 
-    const diDocHtml = decodeBasicEntities(
-      appMod
-        .createDemoApp({ mode: 'memory', initialPath: '/docs/frontend-di-plugins', stylesHref: null })
-        .renderToString(),
-    );
+    const diDocHtml = decodeBasicEntities((await renderRouteSsr('/docs/frontend-di-plugins')).html);
     assert.ok(diDocHtml.includes('CartStore'), 'frontend-di-plugins doc must cover @Injectable() stores');
     assert.ok(diDocHtml.includes('createContext'), 'frontend-di-plugins doc must cover createContext()');
     assert.ok(diDocHtml.includes('Scoped createContext() / getContext() Live'), 'frontend-di-plugins doc must embed FrontendDiMiniDemo');
 
     // 3. Components overview (`/components`) + ALL 38 detail routes (non-interactive overview cards, zero nested button-in-a)
-    const rawOverviewHtml = appMod
-      .createDemoApp({ mode: 'memory', initialPath: '/components', stylesHref: null })
-      .renderToString();
+    const rawOverviewHtml = (await renderRouteSsr('/components')).html;
     assert.doesNotMatch(rawOverviewHtml, /<a\b[^>]*>\s*<button\b/i, '/components overview must not nest <button> inside <a>');
     assert.ok(rawOverviewHtml.includes('nw-stretched-link'), '/components cards must stretch the card link over the whole card');
     assert.ok(rawOverviewHtml.includes('inert'), '/components preview stages must be non-interactive (inert)');
     const compsOverviewHtml = decodeBasicEntities(rawOverviewHtml);
-    assert.ok(compsOverviewHtml.includes('Nulweld UI Components'));
+    assert.ok(compsOverviewHtml.includes('Nulweld Components'));
     for (const comp of compsMod.COMPONENTS_CATALOG) {
       assert.ok(
         compsOverviewHtml.includes(comp.title),
         `Components overview missing component card: ${comp.title}`,
       );
-      const detailHtml = decodeBasicEntities(
-        appMod
-          .createDemoApp({ mode: 'memory', initialPath: `/components/${comp.slug}`, stylesHref: null })
-          .renderToString(),
-      );
+      const detailDoc = await renderRouteSsr(`/components/${comp.slug}`);
+      const detailHtml = decodeBasicEntities(detailDoc.html);
       assert.ok(detailHtml.includes(comp.title), `Detail SSR failed for /components/${comp.slug}`);
       assert.ok(detailHtml.includes('Props & Events API'), `Props API table missing on /components/${comp.slug}`);
+      assert.ok(detailDoc.head.includes(comp.symbol), `Per-component <title> missing ${comp.symbol}`);
     }
 
-    // 4. All 6 newer Rc* + all 8 new Nc* component detail pages render their exact host tags in SSR
+    // 4. All extended & new Nc* component detail pages render their exact host tags in SSR
     const expectedHosts = [
-      ['autocomplete', '<rc-autocomplete'],
-      ['datepicker', '<rc-datepicker'],
-      ['file-upload', '<rc-file-upload'],
-      ['infinite-scroll', '<rc-infinite-scroll'],
-      ['tree', '<rc-tree'],
-      ['virtual-scroll', '<rc-virtual-scroll-viewport'],
+      ['autocomplete', '<nc-autocomplete'],
+      ['datepicker', '<nc-datepicker'],
+      ['file-upload', '<nc-file-upload'],
+      ['infinite-scroll', '<nc-infinite-scroll'],
+      ['tree', '<nc-tree'],
+      ['virtual-scroll', '<nc-virtual-scroll-viewport'],
       ['breadcrumb', '<nc-breadcrumb'],
       ['popover', '<nc-popover'],
       ['skeleton', '<nc-skeleton'],
@@ -252,29 +282,23 @@ test('demo/: SSR renders Home, all 13 Docs, all 38 Components (30 Rc* + 8 Nc*), 
       ['empty-state', '<nc-empty-state'],
     ];
     for (const [slug, hostTag] of expectedHosts) {
-      const html = appMod
-        .createDemoApp({ mode: 'memory', initialPath: `/components/${slug}`, stylesHref: null })
-        .renderToString();
+      const html = (await renderRouteSsr(`/components/${slug}`)).html;
       assert.ok(
         html.includes(hostTag),
         `/components/${slug} SSR output must include host element ${hostTag}`,
       );
     }
     for (const formSlug of ['input', 'select', 'autocomplete', 'datepicker', 'checkbox']) {
-      const html = appMod
-        .createDemoApp({ mode: 'memory', initialPath: `/components/${formSlug}`, stylesHref: null })
-        .renderToString();
+      const html = (await renderRouteSsr(`/components/${formSlug}`)).html;
       assert.doesNotMatch(
         html,
-        /\brc-(input|select|datepicker|checkbox)-primary\b/,
-        `/components/${formSlug} SSR must not emit invalid rc-*-primary class`,
+        /\bnc-(input|select|datepicker|checkbox)-primary\b/,
+        `/components/${formSlug} SSR must not emit invalid nc-*-primary class`,
       );
     }
-    const alertSsrHtml = appMod
-      .createDemoApp({ mode: 'memory', initialPath: '/components/alert', stylesHref: null })
-      .renderToString();
-    assert.ok(alertSsrHtml.includes('rc-alert-subtle'), '/components/alert SSR must emit default subtle variant');
-    assert.ok(alertSsrHtml.includes('rc-alert-info'), '/components/alert SSR must emit default info status');
+    const alertSsrHtml = (await renderRouteSsr('/components/alert')).html;
+    assert.ok(alertSsrHtml.includes('nc-alert-subtle'), '/components/alert SSR must emit default subtle variant');
+    assert.ok(alertSsrHtml.includes('nc-alert-info'), '/components/alert SSR must emit default info status');
 
     // 5. Playground (`/playground` across all 5 tabs) & real @nulweld/schema DTO validation
     for (const [tab, expectedText] of [
@@ -284,18 +308,16 @@ test('demo/: SSR renders Home, all 13 Docs, all 38 Components (30 Rc* + 8 Nc*), 
       ['tokens', '--color-primary-default'],
       ['architecture', '@nulweld/server'],
     ]) {
-      const rawTabHtml = appMod
-        .createDemoApp({ mode: 'memory', initialPath: `/playground?tab=${tab}`, stylesHref: null })
-        .renderToString();
+      const rawTabHtml = (await renderRouteSsr(`/playground?tab=${tab}`)).html;
       assert.doesNotMatch(rawTabHtml, /<a\b[^>]*>\s*<button\b/i, `/playground?tab=${tab} must not nest <button> inside <a>`);
       const tabHtml = decodeBasicEntities(rawTabHtml);
       assert.ok(tabHtml.includes('Interactive Playground'));
       assert.ok(tabHtml.includes(expectedText), `Playground tab "${tab}" missing expected content "${expectedText}"`);
     }
-    const notFoundHtml = appMod
-      .createDemoApp({ mode: 'memory', initialPath: '/does-not-exist', stylesHref: null })
-      .renderToString();
-    assert.doesNotMatch(notFoundHtml, /<a\b[^>]*>\s*<button\b/i, '404 page must not nest <button> inside <a>');
+    const notFoundDoc = await renderRouteSsr('/does-not-exist');
+    assert.equal(notFoundDoc.status, 404, 'Unknown route must report HTTP 404 status');
+    assert.ok(notFoundDoc.head.includes('noindex, nofollow'), '404 route must emit noindex robots meta');
+    assert.doesNotMatch(notFoundDoc.html, /<a\b[^>]*>\s*<button\b/i, '404 page must not nest <button> inside <a>');
 
     const badDto = plainToInstance(playgroundMod.DeploymentSpecDto, {
       serviceName: 'x',
@@ -320,7 +342,7 @@ test('demo/: SSR renders Home, all 13 Docs, all 38 Components (30 Rc* + 8 Nc*), 
   }
 });
 
-test('demo/: Mock-DOM verifies EN/DE/HR aria-pressed switcher, Light/Dark theme toggle, and Ctrl+K Quick Search modal', async () => {
+test('demo/: Mock-DOM verifies EN/DE aria-pressed switcher (no HR), Dark-default/Light theme toggle, and Ctrl+K Quick Search modal', async () => {
   const mirrorDir = buildCompiledDemoMirror();
   try {
     const appMod = await import(pathToFileURL(path.join(mirrorDir, 'app.mjs')).href);
@@ -355,17 +377,17 @@ test('demo/: Mock-DOM verifies EN/DE/HR aria-pressed switcher, Light/Dark theme 
         const app = appMod.createDemoApp({ mode: 'memory', initialPath: '/', stylesHref: null });
         app.mount(appRoot);
 
-        // 1. i18n EN/DE/HR switcher with aria-pressed="true"/"false"
+        // 1. i18n EN/DE switcher with aria-pressed="true"/"false" (HR completely removed)
         const getLangBtns = () => {
           const rightBar = appRoot.querySelector('.nw-navbar-right');
           assert.ok(rightBar, 'Navbar right container must exist');
           return rightBar.querySelectorAll('.nw-lang-btn');
         };
         let langBtns = getLangBtns();
-        assert.equal(langBtns.length, 3, 'Expected EN, DE, HR language buttons');
+        assert.equal(langBtns.length, 2, 'Expected EN and DE language buttons only (no HR)');
         assert.equal(langBtns[0].getAttribute('aria-pressed'), 'true');
         assert.equal(langBtns[1].getAttribute('aria-pressed'), 'false');
-        assert.equal(langBtns[2].getAttribute('aria-pressed'), 'false');
+        assert.equal(langBtns.some((b) => b.textContent.trim().toUpperCase() === 'HR'), false, 'HR locale must be removed');
 
         // Switch to German (DE)
         langBtns[1].dispatchEvent({ type: 'click' });
@@ -380,7 +402,7 @@ test('demo/: Mock-DOM verifies EN/DE/HR aria-pressed switcher, Light/Dark theme 
 
         // 2. Focusable 0 deps badge
         const zeroDepsBadge = appRoot.querySelector(
-          (el) => el.localName === 'rc-badge' && el.getAttribute('tabindex') === '0',
+          (el) => el.localName === 'nc-badge' && el.getAttribute('tabindex') === '0',
         );
         assert.ok(zeroDepsBadge, 'Zero-deps tooltip badge must be keyboard-focusable (tabindex="0")');
 
@@ -414,32 +436,36 @@ test('demo/: Mock-DOM verifies EN/DE/HR aria-pressed switcher, Light/Dark theme 
 
         const themeBtn = appRoot.querySelector('.nw-theme-toggle');
         assert.ok(themeBtn, 'Theme toggle button must exist in navbar');
+        assert.ok(
+          document.documentElement.classList.contains('nc-theme-dark'),
+          'Initial theme must default to Dark (.nc-theme-dark)',
+        );
         themeBtn.dispatchEvent({ type: 'click' });
         assert.ok(
-          document.documentElement.classList.contains('rc-theme-dark'),
-          'Clicking theme toggle must switch documentElement to .rc-theme-dark',
+          document.documentElement.classList.contains('nc-theme-default'),
+          'Clicking theme toggle from Dark default must switch documentElement to .nc-theme-default',
         );
         showcaseState = getShowcaseState();
-        assert.equal(showcaseState.activeText, 'Backend Controller', 'Toggling Dark theme must NOT reset selected tab');
-        assert.equal(showcaseState.backendSelected, 'true', 'Backend Controller must keep aria-selected="true" in Dark theme');
-        assert.equal(
-          showcaseState.codeTitle,
-          'server/releases.controller.ts',
-          'Toggling Dark theme must keep server/releases.controller.ts visible (not web/release-workbench.tsx)',
-        );
-
-        themeBtn.dispatchEvent({ type: 'click' });
-        assert.ok(
-          document.documentElement.classList.contains('rc-theme-default'),
-          'Clicking theme toggle again must restore .rc-theme-default',
-        );
-        showcaseState = getShowcaseState();
-        assert.equal(showcaseState.activeText, 'Backend Controller', 'Toggling back to Light theme must preserve selected tab');
+        assert.equal(showcaseState.activeText, 'Backend Controller', 'Toggling Light theme must NOT reset selected tab');
         assert.equal(showcaseState.backendSelected, 'true', 'Backend Controller must keep aria-selected="true" in Light theme');
         assert.equal(
           showcaseState.codeTitle,
           'server/releases.controller.ts',
-          'Toggling back to Light theme must keep server/releases.controller.ts visible',
+          'Toggling Light theme must keep server/releases.controller.ts visible (not web/release-workbench.tsx)',
+        );
+
+        themeBtn.dispatchEvent({ type: 'click' });
+        assert.ok(
+          document.documentElement.classList.contains('nc-theme-dark'),
+          'Clicking theme toggle again must restore .nc-theme-dark',
+        );
+        showcaseState = getShowcaseState();
+        assert.equal(showcaseState.activeText, 'Backend Controller', 'Toggling back to Dark theme must preserve selected tab');
+        assert.equal(showcaseState.backendSelected, 'true', 'Backend Controller must keep aria-selected="true" in Dark theme');
+        assert.equal(
+          showcaseState.codeTitle,
+          'server/releases.controller.ts',
+          'Toggling back to Dark theme must keep server/releases.controller.ts visible',
         );
 
         // Verify locale switch preserves Backend Controller code panel
@@ -564,49 +590,53 @@ test('demo/: Mock-DOM verifies EN/DE/HR aria-pressed switcher, Light/Dark theme 
 
         app.unmount();
 
-        // 5. RcFileUpload workbench: removing items while "Simulate error state" is ON never duplicates/persists f-err
+        // 5. NcFileUpload workbench: removing items while "Simulate error state" is ON never duplicates/persists f-err
+        const mountReady = async (initialPath, targetEl) => {
+          const a = appMod.createDemoApp({ mode: 'memory', initialPath, stylesHref: null });
+          await a.inject(ROUTER_TOKEN).isReady();
+          a.mount(targetEl);
+          return a;
+        };
+
         const fuRoot = document.createElement('div');
         document.body.appendChild(fuRoot);
-        const fuApp = appMod.createDemoApp({ mode: 'memory', initialPath: '/components/file-upload', stylesHref: null });
-        fuApp.mount(fuRoot);
-        const fuToggles = fuRoot.querySelectorAll('rc-toggle');
+        const fuApp = await mountReady('/components/file-upload', fuRoot);
+        const fuToggles = fuRoot.querySelectorAll('nc-toggle');
         const errToggle = fuToggles[1];
         assert.ok(errToggle, 'Simulate error state toggle must exist');
         errToggle.dispatchEvent({ type: 'click' });
-        assert.equal(fuRoot.querySelectorAll('.rc-file-upload-item').length, 3);
+        assert.equal(fuRoot.querySelectorAll('.nc-file-upload-item').length, 3);
         // Remove first sample item while error state is ON -> should have 2 items (1 sample + 1 f-err), no duplicate f-err
-        const fuItems1 = fuRoot.querySelectorAll('.rc-file-upload-item');
+        const fuItems1 = fuRoot.querySelectorAll('.nc-file-upload-item');
         fuItems1[0].querySelector('button').dispatchEvent({ type: 'click' });
-        assert.equal(fuRoot.querySelectorAll('.rc-file-upload-item').length, 2);
+        assert.equal(fuRoot.querySelectorAll('.nc-file-upload-item').length, 2);
         // Remove f-err itself -> should clear simulated error state cleanly, leaving 1 sample item
-        const fuItems2 = fuRoot.querySelectorAll('.rc-file-upload-item');
+        const fuItems2 = fuRoot.querySelectorAll('.nc-file-upload-item');
         fuItems2[1].querySelector('button').dispatchEvent({ type: 'click' });
-        assert.equal(fuRoot.querySelectorAll('.rc-file-upload-item').length, 1);
+        assert.equal(fuRoot.querySelectorAll('.nc-file-upload-item').length, 1);
         assert.equal(fuRoot.textContent.includes('oversized-bundle.zip'), false);
         fuApp.unmount();
 
-        // 6. RcAlert workbench: closing alert shows "Restore Alert" button and restores cleanly
+        // 6. NcAlert workbench: closing alert shows "Restore Alert" button and restores cleanly
         const alRoot = document.createElement('div');
         document.body.appendChild(alRoot);
-        const alApp = appMod.createDemoApp({ mode: 'memory', initialPath: '/components/alert', stylesHref: null });
-        alApp.mount(alRoot);
-        const closableToggle = alRoot.querySelector('rc-toggle');
+        const alApp = await mountReady('/components/alert', alRoot);
+        const closableToggle = alRoot.querySelector('nc-toggle');
         assert.ok(closableToggle, 'closable toggle must exist');
         closableToggle.dispatchEvent({ type: 'click' });
-        const closeAlertBtn = alRoot.querySelector('rc-alert')?.querySelector('button');
-        assert.ok(closeAlertBtn, 'Closable RcAlert must render close button');
+        const closeAlertBtn = alRoot.querySelector('nc-alert')?.querySelector('button');
+        assert.ok(closeAlertBtn, 'Closable NcAlert must render close button');
         closeAlertBtn.dispatchEvent({ type: 'click' });
         const restoreBtn = alRoot.querySelectorAll('button').find((b) => b.textContent.includes('Restore Alert'));
         assert.ok(restoreBtn, 'Dismissed alert workbench must show Restore Alert button');
         restoreBtn.dispatchEvent({ type: 'click' });
-        assert.ok(alRoot.querySelector('rc-alert'), 'Clicking Restore Alert must restore RcAlert');
+        assert.ok(alRoot.querySelector('nc-alert'), 'Clicking Restore Alert must restore NcAlert');
         alApp.unmount();
 
         // 7. Playground client DOM mount: SignalsDagLab effect() must not infinite-loop and tab switching works cleanly
         const pgRoot = document.createElement('div');
         document.body.appendChild(pgRoot);
-        const pgApp = appMod.createDemoApp({ mode: 'memory', initialPath: '/playground', stylesHref: null });
-        pgApp.mount(pgRoot);
+        const pgApp = await mountReady('/playground', pgRoot);
         assert.ok(pgRoot.textContent.includes('Diamond Dependency Graph'), 'Playground Signals DAG lab must mount cleanly');
         assert.ok(pgRoot.textContent.includes('[run #1]'), 'SignalsDagLab must record initial effect run without infinite loop');
 
@@ -628,7 +658,7 @@ test('demo/: Mock-DOM verifies EN/DE/HR aria-pressed switcher, Light/Dark theme 
         await new Promise((r) => setTimeout(r, 15));
         assert.ok(pgRoot.textContent.includes('HTTP 201 Created'), 'Default valid charge preset must succeed with 201');
         // Toggle FeatureFlagGuard OFF -> must block with 403 Forbidden RFC 9457
-        const pipeToggles = pgRoot.querySelectorAll('rc-toggle');
+        const pipeToggles = pgRoot.querySelectorAll('nc-toggle');
         assert.ok(pipeToggles.length >= 2, 'Pipeline simulator must expose feature flag and envelope toggles');
         pipeToggles[0].dispatchEvent({ type: 'click' });
         assert.ok(pgRoot.textContent.includes('HTTP 403 Forbidden'), 'Disabling FeatureFlagGuard must trigger 403 Forbidden');
@@ -637,8 +667,7 @@ test('demo/: Mock-DOM verifies EN/DE/HR aria-pressed switcher, Light/Dark theme 
         // 8. NcDrawer detail workbench opens native <dialog.nc-drawer-native> on click and closes cleanly
         const drRoot = document.createElement('div');
         document.body.appendChild(drRoot);
-        const drApp = appMod.createDemoApp({ mode: 'memory', initialPath: '/components/drawer', stylesHref: null });
-        drApp.mount(drRoot);
+        const drApp = await mountReady('/components/drawer', drRoot);
         assert.equal(drRoot.querySelector('dialog.nc-drawer-native'), null);
         const openDrawerBtn = drRoot.querySelectorAll('button').find((b) => b.textContent.includes('Open right Drawer'));
         assert.ok(openDrawerBtn, 'NcDrawer workbench must render Open button');
@@ -652,6 +681,820 @@ test('demo/: Mock-DOM verifies EN/DE/HR aria-pressed switcher, Light/Dark theme 
       } finally {
         if (prevWindow === undefined) delete globalThis.window;
         else globalThis.window = prevWindow;
+      }
+    });
+  } finally {
+    fs.rmSync(mirrorDir, { recursive: true, force: true });
+  }
+});
+
+test('demo/: M-6/M-7/M-8/L-4 regressions — inline bold+code rendering, clean Quick Search subtitles/keywords, accurate MCP table & copy', async () => {
+  const mirrorDir = buildCompiledDemoMirror();
+  const tmpLlmsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-llms-test-'));
+  try {
+    const appMod = await import(pathToFileURL(path.join(mirrorDir, 'app.mjs')).href);
+    const docsMod = await import(pathToFileURL(path.join(mirrorDir, 'data/docs.mjs')).href);
+    const docsPageMod = await import(pathToFileURL(path.join(mirrorDir, 'pages/docs.mjs')).href);
+    const searchMod = await import(pathToFileURL(path.join(mirrorDir, 'components/search-modal.mjs')).href);
+
+    // 1. M-6: Pure VNode inline markdown renders **bold**, `code`, and nested **bold `code`** cleanly without leaking ** or splitting globs inside backticks
+    assert.equal(typeof docsPageMod.renderInlineMarkdown, 'function');
+    assert.equal(typeof docsPageMod.renderInlineCode, 'function');
+
+    const renderInlineHtml = (text) => renderToString(h('p', null, docsPageMod.renderInlineMarkdown(text)));
+    assert.equal(
+      renderInlineHtml('Use **all major coding agents** with `nulweld mcp`.'),
+      '<p>Use <strong>all major coding agents</strong> with <code class="nw-inline-code">nulweld mcp</code>.</p>',
+    );
+    assert.equal(
+      renderInlineHtml('Serializes as **RFC 9457 `application/problem+json`** with `requestId`.'),
+      '<p>Serializes as <strong>RFC 9457 <code class="nw-inline-code">application/problem+json</code></strong> with <code class="nw-inline-code">requestId</code>.</p>',
+    );
+    assert.equal(
+      renderInlineHtml('Glob `apps/**/*` and **bold `apps/**/*` glob** stay verbatim.'),
+      '<p>Glob <code class="nw-inline-code">apps/**/*</code> and <strong>bold <code class="nw-inline-code">apps/**/*</code> glob</strong> stay verbatim.</p>',
+    );
+    assert.equal(
+      renderInlineHtml('Plain glob apps/**/* stays untouched and html`` stays intact.'),
+      '<p>Plain glob apps/**/* stays untouched and html`` stays intact.</p>',
+    );
+
+    // SSR /docs/ai-mcp-workflows and /docs/middleware-guards-pipeline emit <strong> with zero raw ** in doc paragraphs
+    const aiDocHtml = (
+      await appMod
+        .createDemoApp({ mode: 'memory', initialPath: '/docs/ai-mcp-workflows', stylesHref: null })
+        .renderDocument()
+    ).html;
+    assert.ok(
+      aiDocHtml.includes('<strong>all major coding agents</strong>'),
+      '/docs/ai-mcp-workflows must render <strong>all major coding agents</strong>',
+    );
+    assert.ok(
+      aiDocHtml.includes('<code class="nw-inline-code">CLAUDE.md</code> + <code class="nw-inline-code">.mcp.json</code> (Claude Code)'),
+      '/docs/ai-mcp-workflows must list CLAUDE.md + .mcp.json for Claude Code',
+    );
+    assert.equal(aiDocHtml.includes('**all major coding agents**'), false);
+
+    const pipelineDocHtml = (
+      await appMod
+        .createDemoApp({ mode: 'memory', initialPath: '/docs/middleware-guards-pipeline', stylesHref: null })
+        .renderDocument()
+    ).html;
+    assert.ok(
+      pipelineDocHtml.includes('<strong>RFC 9457 <code class="nw-inline-code">application/problem+json</code></strong>'),
+      '/docs/middleware-guards-pipeline must render nested code inside strong cleanly',
+    );
+    assert.equal(pipelineDocHtml.includes('**RFC 9457'), false);
+
+    // Every doc article paragraph across all 13 guides must leak zero literal ** markdown markers
+    for (const article of docsMod.DOC_ARTICLES) {
+      const html = (
+        await appMod
+          .createDemoApp({ mode: 'memory', initialPath: `/docs/${article.slug}`, stylesHref: null })
+          .renderDocument()
+      ).html;
+      const paragraphs = [...html.matchAll(/<p class="nw-doc-p">([\s\S]*?)<\/p>/g)].map((m) => m[1]);
+      assert.ok(paragraphs.length > 0, `Expected rendered doc paragraphs on /docs/${article.slug}`);
+      for (const pHtml of paragraphs) {
+        assert.equal(
+          pHtml.includes('**'),
+          false,
+          `Rendered paragraph on /docs/${article.slug} leaked literal "**": ${pHtml}`,
+        );
+      }
+    }
+
+    // 2. M-6 & L-4: Quick Search strips inline markdown from subtitles and indexes agent names in paragraph text
+    assert.equal(typeof searchMod.stripInlineMarkdown, 'function');
+    assert.equal(
+      searchMod.stripInlineMarkdown('**RFC 9457 `application/problem+json`** and `apps/**/*` and apps/**/*'),
+      'RFC 9457 application/problem+json and apps/**/* and apps/**/*',
+    );
+    assert.equal(searchMod.stripInlineMarkdown('Use html`` templates'), 'Use html`` templates');
+
+    for (const entry of searchMod.SEARCH_INDEX) {
+      if (entry.group !== 'Docs') continue;
+      assert.equal(
+        entry.subtitle.includes('**'),
+        false,
+        `Quick Search subtitle for ${entry.id} leaked "**": ${entry.subtitle}`,
+      );
+      assert.doesNotMatch(
+        entry.subtitle,
+        /`[^`]+`/,
+        `Quick Search subtitle for ${entry.id} leaked backtick code span: ${entry.subtitle}`,
+      );
+    }
+
+    const aiKitEntry = searchMod.SEARCH_INDEX.find((e) => e.id === 'doc-ai-mcp-workflows-ai-kit-llms');
+    assert.ok(aiKitEntry, 'Expected ai-kit-llms Quick Search entry');
+    assert.ok(aiKitEntry.subtitle.includes('all major coding agents'));
+    assert.equal(aiKitEntry.subtitle.includes('`'), false);
+    assert.equal(aiKitEntry.subtitle.includes('**'), false);
+
+    for (const agentQuery of ['claude', 'cursor', 'copilot', 'codex']) {
+      const matches = searchMod.filterSearchEntries(agentQuery);
+      assert.ok(
+        matches.some((m) => m.to === '/docs/ai-mcp-workflows#ai-kit-llms'),
+        `Quick Search query "${agentQuery}" must return /docs/ai-mcp-workflows#ai-kit-llms`,
+      );
+    }
+
+    // 3. M-7 & M-8: MCP Tools API table matches packages/cli/lib/mcp.mjs schemas and ai init vs ai sync
+    const aiArticle = docsMod.findDocBySlug('ai-mcp-workflows');
+    assert.ok(aiArticle);
+    const mcpSection = aiArticle.sections.find((s) => s.id === 'mcp-server');
+    assert.ok(mcpSection && Array.isArray(mcpSection.apiTable));
+    const byApi = new Map(mcpSection.apiTable.map((row) => [row.api, row]));
+
+    const docsTool = byApi.get('nulweld_docs');
+    assert.ok(docsTool);
+    assert.match(docsTool.signature, /\btopic\?/);
+    assert.match(docsTool.signature, /\bincludeTypes\?/);
+    assert.match(docsTool.signature, /\bquery\?/);
+    assert.doesNotMatch(docsTool.signature, /\bpackage\b/);
+
+    const genTool = byApi.get('nulweld_generate');
+    assert.ok(genTool);
+    assert.match(genTool.signature, /\bgenerator\b/);
+    assert.match(genTool.signature, /\bname\b/);
+    assert.match(genTool.signature, /\bapply\?/);
+    assert.match(genTool.notes, /--allow-write/);
+
+    const graphTool = byApi.get('nulweld_workspace_graph');
+    assert.ok(graphTool);
+    assert.match(graphTool.signature, /\baffected\?/);
+    assert.match(graphTool.signature, /\bbase\?/);
+    assert.match(graphTool.signature, /\bhead\?/);
+
+    const auditTool = byApi.get('nulweld_audit');
+    assert.ok(auditTool);
+    assert.match(auditTool.signature, /\bproject\?/);
+    assert.match(auditTool.signature, /\bdir\?/);
+
+    const introspectTool = byApi.get('nulweld_live_introspect');
+    assert.ok(introspectTool);
+    assert.match(introspectTool.signature, /\burl\?/);
+    assert.match(introspectTool.signature, /\bpath\?/);
+    assert.match(introspectTool.signature, /\bsection\?/);
+    assert.match(introspectTool.signature, /\bbearerToken\?/);
+
+    const aiKitSection = aiArticle.sections.find((s) => s.id === 'ai-kit-llms');
+    assert.ok(aiKitSection?.code?.source);
+    assert.match(aiKitSection.code.source, /npx nulweld ai init/);
+    assert.match(aiKitSection.code.source, /npx nulweld ai sync/);
+
+    // 4. L-4 & M-8: Updated demo copy (38 Nulweld Components) and generate-llms-txt.mjs commands
+    const indexHtml = fs.readFileSync(path.join(DEMO_DIR, 'index.html'), 'utf8');
+    assert.ok(indexHtml.includes('38 Nulweld Components (Nc*)'));
+    assert.equal(indexHtml.includes('30 Fluent UI components'), false);
+
+    const accordionHtml = (
+      await appMod
+        .createDemoApp({ mode: 'memory', initialPath: '/components/accordion', stylesHref: null })
+        .renderDocument()
+    ).html;
+    assert.ok(accordionHtml.includes('all 38 components'));
+    assert.equal(accordionHtml.includes('all 30 components'), false);
+
+    const { llmsPath } = generateLlmsTxt({ outDir: tmpLlmsDir, silent: true });
+    const generatedLlms = fs.readFileSync(llmsPath, 'utf8');
+    assert.ok(generatedLlms.includes('--agents all|universal,claude,cursor,copilot'));
+    assert.ok(generatedLlms.includes('nulweld ai init [--agents claude,cursor]'));
+    assert.ok(generatedLlms.includes('nulweld ai sync'));
+  } finally {
+    fs.rmSync(mirrorDir, { recursive: true, force: true });
+    fs.rmSync(tmpLlmsDir, { recursive: true, force: true });
+  }
+});
+
+test('demo/: M-17/M-21/L-9/L-10/L-11/L-12/L-13 regressions — checkbox indeterminate, upload IDs, progressBar showValue, New Additions count, mobile select a11y, catalog defaults, and llms sync', async () => {
+  const mirrorDir = buildCompiledDemoMirror();
+  const tmpLlmsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-llms-parity-'));
+  try {
+    const appMod = await import(pathToFileURL(path.join(mirrorDir, 'app.mjs')).href);
+    const compsMod = await import(pathToFileURL(path.join(mirrorDir, 'data/components-catalog.mjs')).href);
+
+    // M-17: Zero stale "30 Resolve Rc* + 8 ..." / "30 Rc* + 8 Nc*" copy in GETTING_STARTED.md and llms*.txt, plus exact sync parity
+    const gettingStartedMd = fs.readFileSync(path.join(ROOT_DIR, 'docs', 'GETTING_STARTED.md'), 'utf8');
+    assert.ok(
+      gettingStartedMd.includes('38 Nulweld Components (`Nc*`, `@nulweld/components` + `@nulweld/styles`)'),
+      'docs/GETTING_STARTED.md must document 38 Nulweld Components (Nc*)',
+    );
+    assert.doesNotMatch(gettingStartedMd, /30\s+(?:Resolve\s+)?`?Rc\*/);
+
+    const { llmsPath, llmsFullPath } = generateLlmsTxt({ outDir: tmpLlmsDir, silent: true });
+    const freshLlms = fs.readFileSync(llmsPath, 'utf8');
+    const freshLlmsFull = fs.readFileSync(llmsFullPath, 'utf8');
+    const committedLlms = fs.readFileSync(path.join(DEMO_DIR, 'llms.txt'), 'utf8');
+    const committedLlmsFull = fs.readFileSync(path.join(DEMO_DIR, 'llms-full.txt'), 'utf8');
+
+    assert.doesNotMatch(freshLlms, /30\s+(?:Resolve\s+)?`?Rc\*/);
+    assert.ok(freshLlms.includes('38 Nulweld Components (Nc*)'));
+    assert.ok(freshLlms.includes('[Nulweld Components (Nc*) & Fluent Tokens](/docs/ui-design-system)'));
+    assert.equal(committedLlms, freshLlms, 'apps/demo/llms.txt must match npm run sync:llms output');
+    assert.equal(committedLlmsFull, freshLlmsFull, 'apps/demo/llms-full.txt must match npm run sync:llms output');
+
+    // L-11: Overview /components renders dynamic New Additions (14) matching actual isNew count
+    const newCount = compsMod.COMPONENTS_CATALOG.filter((c) => c.isNew).length;
+    assert.equal(newCount, 14);
+    const overviewHtml = (
+      await appMod
+        .createDemoApp({ mode: 'memory', initialPath: '/components', stylesHref: null })
+        .renderDocument()
+    ).html;
+    assert.ok(
+      overviewHtml.includes(`New Additions (${newCount})`),
+      `Overview /components must render "New Additions (${newCount})"`,
+    );
+    assert.equal(overviewHtml.includes('New Additions (8)'), false, 'Stale "New Additions (8)" must not appear');
+
+    // L-12: Mobile NcSelect uses aria-labelledby instead of invalid <label for="..."> on custom element
+    const docMobileHtml = (
+      await appMod
+        .createDemoApp({ mode: 'memory', initialPath: '/docs/getting-started', stylesHref: null })
+        .renderDocument()
+    ).html;
+    assert.ok(docMobileHtml.includes('id="nw-mobile-doc-select-label"'));
+    assert.ok(docMobileHtml.includes('aria-labelledby="nw-mobile-doc-select-label"'));
+    assert.equal(docMobileHtml.includes('for="nw-mobile-doc-select"'), false);
+
+    const compMobileHtml = (
+      await appMod
+        .createDemoApp({ mode: 'memory', initialPath: '/components/button', stylesHref: null })
+        .renderDocument()
+    ).html;
+    assert.ok(compMobileHtml.includes('id="nw-mobile-comp-select-label"'));
+    assert.ok(compMobileHtml.includes('aria-labelledby="nw-mobile-comp-select-label"'));
+    assert.equal(compMobileHtml.includes('for="nw-mobile-comp-select"'), false);
+
+    // L-10 & L-13: Catalog Props API defaultVal parity
+    const findProp = (slug, propName) => {
+      const comp = compsMod.getComponentBySlug(slug);
+      assert.ok(comp, `Missing catalog entry for ${slug}`);
+      const row = comp.propsApi.find((p) => p.prop === propName);
+      assert.ok(row, `Missing prop "${propName}" in catalog entry "${slug}"`);
+      return row.defaultVal;
+    };
+    assert.equal(findProp('slider', 'status'), "'default'");
+    assert.equal(findProp('card', 'bordered / shadow / padding'), 'true / false / true');
+    assert.equal(findProp('table', 'emptyText'), "'No records found'");
+    assert.equal(findProp('paginator', 'pageSizeOptions'), '[]');
+    assert.equal(findProp('progress-bar', 'showValue'), 'true');
+
+    // Interactive DOM regressions: M-21 (Checkbox indeterminate), L-9 (FileUpload unique IDs), L-10 (ProgressBar showValue={false})
+    await withMockDOM(async ({ document }) => {
+      const prevWin = globalThis.window;
+      globalThis.window = /** @type {any} */ ({
+        location: { pathname: '/', search: '', hash: '', href: 'http://localhost:3000/' },
+        history: { pushState() {}, replaceState() {} },
+        scrollTo() {},
+        addEventListener() {},
+        removeEventListener() {},
+      });
+      try {
+        // M-21: Toggling indeterminate ON in checkbox workbench clears checked and emits valid TSX
+        const cbRoot = document.createElement('div');
+        document.body.appendChild(cbRoot);
+        const cbApp = appMod.createDemoApp({ mode: 'memory', initialPath: '/components/checkbox', stylesHref: null });
+        await cbApp.inject(ROUTER_TOKEN).isReady();
+        cbApp.mount(cbRoot);
+        const indetToggle = cbRoot.querySelectorAll('nc-toggle')[0];
+        assert.ok(indetToggle, 'Checkbox workbench must render indeterminate toggle');
+        indetToggle.dispatchEvent({ type: 'click' });
+        const cbEl = cbRoot.querySelector('nc-checkbox');
+        assert.ok(cbEl, 'Checkbox preview must exist');
+        assert.ok(
+          cbEl.querySelector('.nc-checkbox-indeterminate'),
+          'Toggling indeterminate ON must render .nc-checkbox-indeterminate',
+        );
+        assert.equal(
+          cbEl.querySelector('.nc-checkbox-checked'),
+          null,
+          'Toggling indeterminate ON must clear .nc-checkbox-checked',
+        );
+        const cbCode = cbRoot.querySelector('.nw-code-pre')?.textContent || '';
+        assert.ok(cbCode.includes('checked={false}'), `Generated checkbox TSX must emit checked={false}, got:\n${cbCode}`);
+        assert.ok(cbCode.includes('indeterminate'), `Generated checkbox TSX must emit indeterminate, got:\n${cbCode}`);
+        cbApp.unmount();
+
+        // L-9: FileUpload simulated file IDs never collide after removing a file then adding another
+        const fuRoot = document.createElement('div');
+        document.body.appendChild(fuRoot);
+        const fuApp = appMod.createDemoApp({ mode: 'memory', initialPath: '/components/file-upload', stylesHref: null });
+        await fuApp.inject(ROUTER_TOKEN).isReady();
+        fuApp.mount(fuRoot);
+        const findAddBtn = () =>
+          fuRoot.querySelectorAll('button').find((b) => b.textContent.includes('+ Add Simulated File'));
+        assert.ok(findAddBtn(), 'Add Simulated File button must exist');
+        findAddBtn().dispatchEvent({ type: 'click' }); // adds sim-3 (3 items total)
+        assert.equal(fuRoot.querySelectorAll('.nc-file-upload-item').length, 3);
+        // Remove the first sample item -> 2 items remain (f2, sim-3)
+        fuRoot.querySelectorAll('.nc-file-upload-item')[0].querySelector('button').dispatchEvent({ type: 'click' });
+        assert.equal(fuRoot.querySelectorAll('.nc-file-upload-item').length, 2);
+        // Add another simulated file -> must NOT collide with sim-3 (3 items total)
+        findAddBtn().dispatchEvent({ type: 'click' });
+        const itemsAfter = fuRoot.querySelectorAll('.nc-file-upload-item');
+        assert.equal(itemsAfter.length, 3);
+        const fileNames = itemsAfter.map((el) => el.querySelector('.nc-file-upload-item-name')?.textContent || el.textContent);
+        assert.equal(
+          new Set(fileNames).size,
+          fileNames.length,
+          `Simulated file entries must remain unique after delete+add, got: ${JSON.stringify(fileNames)}`,
+        );
+        // Removing the first simulated file must delete exactly 1 item (not 2 due to duplicate ID)
+        itemsAfter[1].querySelector('button').dispatchEvent({ type: 'click' });
+        assert.equal(fuRoot.querySelectorAll('.nc-file-upload-item').length, 2);
+        fuApp.unmount();
+
+        // L-10: ProgressBar workbench emits showValue={false} when toggled OFF (and omits redundant showValue when ON)
+        const pbRoot = document.createElement('div');
+        document.body.appendChild(pbRoot);
+        const pbApp = appMod.createDemoApp({ mode: 'memory', initialPath: '/components/progress-bar', stylesHref: null });
+        await pbApp.inject(ROUTER_TOKEN).isReady();
+        pbApp.mount(pbRoot);
+        const initialPbCode = pbRoot.querySelector('.nw-code-pre')?.textContent || '';
+        assert.equal(
+          initialPbCode.includes('showValue={false}'),
+          false,
+          'Initial ProgressBar TSX should not emit showValue={false} when showValue is ON',
+        );
+        const showValToggle = pbRoot.querySelectorAll('nc-toggle')[0];
+        assert.ok(showValToggle, 'ProgressBar workbench must render showValue toggle');
+        showValToggle.dispatchEvent({ type: 'click' });
+        const offPbCode = pbRoot.querySelector('.nw-code-pre')?.textContent || '';
+        assert.ok(
+          offPbCode.includes('showValue={false}'),
+          `Toggling showValue OFF must emit showValue={false}, got:\n${offPbCode}`,
+        );
+        pbApp.unmount();
+      } finally {
+        if (prevWin === undefined) delete globalThis.window;
+        else globalThis.window = prevWin;
+      }
+    });
+  } finally {
+    fs.rmSync(mirrorDir, { recursive: true, force: true });
+    fs.rmSync(tmpLlmsDir, { recursive: true, force: true });
+  }
+});
+
+test('demo/: mobile grid containment, SearchModal Enter close (no focus bounce), and Reveal scroll fail-safe', async () => {
+  const scssPath = path.join(DEMO_DIR, 'styles.scss');
+  const compiledCss = compileScss(fs.readFileSync(scssPath, 'utf8'), scssPath, {
+    rootDir: DEMO_DIR,
+  }).css;
+  assert.doesNotMatch(
+    compiledCss,
+    /grid-template-columns\s*:\s*1fr\s*;/,
+    'Compiled styles.scss must use minmax(0, 1fr) instead of bare 1fr so wide <pre> blocks never blow out mobile grids',
+  );
+  assert.match(compiledCss, /\.nw-hero-copy\s*\{[^}]*min-width:\s*0/);
+  assert.match(compiledCss, /\.nw-hero-preview\s*\{[^}]*min-width:\s*0/);
+  assert.match(compiledCss, /\.nw-code\s*\{[^}]*min-width:\s*0/);
+
+  const mirrorDir = buildCompiledDemoMirror();
+  try {
+    const appMod = await import(pathToFileURL(path.join(mirrorDir, 'app.mjs')).href);
+
+    await withMockDOM(async ({ document }) => {
+      const prevWin = globalThis.window;
+      const prevIO = globalThis.IntersectionObserver;
+      /** @type {Map<string, Set<Function>>} */
+      const listeners = new Map();
+      let revealedTop = 2000;
+
+      globalThis.window = /** @type {any} */ ({
+        innerHeight: 900,
+        scrollY: 0,
+        location: { pathname: '/', search: '', hash: '', href: 'http://localhost:3000/' },
+        history: { pushState() {}, replaceState() {} },
+        scrollTo() {},
+        matchMedia: () => ({ matches: false }),
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, new Set());
+          listeners.get(type).add(fn);
+        },
+        removeEventListener(type, fn) {
+          listeners.get(type)?.delete(fn);
+        },
+      });
+      globalThis.IntersectionObserver = /** @type {any} */ (
+        class MockIO {
+          observe() {}
+          disconnect() {}
+        }
+      );
+
+      const origCreate = document.createElement.bind(document);
+      document.createElement = (tag) => {
+        const el = origCreate(tag);
+        el.getBoundingClientRect = () => {
+          const cls = el.getAttribute('class') || '';
+          if (cls.includes('nw-reveal')) {
+            return { top: revealedTop, left: 0, width: 1000, height: 400 };
+          }
+          return { top: 0, left: 0, width: 1000, height: 400 };
+        };
+        return el;
+      };
+
+      try {
+        const root = document.createElement('div');
+        document.body.appendChild(root);
+        const app = appMod.createDemoApp({ mode: 'memory', initialPath: '/', theme: 'dark', locale: 'en', stylesHref: null });
+        const router = app.inject(ROUTER_TOKEN);
+        await router.isReady();
+        app.mount(root);
+
+        // 1. Reveal starts pending below the fold and transitions to visible on window scroll even if IO never fires
+        const reveals = root.querySelectorAll('.nw-reveal');
+        assert.ok(reveals.length >= 6, 'HomePage must render all 6 Reveal sections');
+        assert.ok(
+          reveals.every((el) => (el.getAttribute('class') || '').includes('nw-reveal--pending')),
+          'Below-the-fold Reveal blocks should initialize in pending state',
+        );
+        revealedTop = -200; // Simulates jumping directly to footer past all sections
+        for (const fn of listeners.get('scroll') || []) fn();
+        assert.ok(
+          reveals.every((el) => (el.getAttribute('class') || '').includes('nw-reveal--visible')),
+          'Jumping past Reveal sections must mark every section visible via scroll fail-safe',
+        );
+
+        // 2. SearchModal: Enter on 'datepicker' closes modal cleanly without bouncing focus to trigger button
+        const trigger = root.querySelector('.nw-search-trigger');
+        assert.ok(trigger, 'Search trigger button must exist');
+        let triggerFocusCount = 0;
+        trigger.focus = () => {
+          triggerFocusCount++;
+        };
+        document.activeElement = trigger;
+        trigger.dispatchEvent({ type: 'click' });
+        assert.ok(root.querySelector('.nw-search-modal'), 'Clicking trigger must open SearchModal');
+
+        const input = root.querySelector('input.nw-search-input');
+        assert.ok(input, 'SearchModal input must exist');
+        input.value = 'datepicker';
+        input.dispatchEvent({ type: 'input', target: input });
+        const marks = root.querySelectorAll('mark.nw-search-mark');
+        assert.ok(marks.length >= 1, 'Typing datepicker must render highlighted <mark class="nw-search-mark">');
+
+        let prevented = false;
+        let stopped = false;
+        input.dispatchEvent({
+          type: 'keydown',
+          key: 'Enter',
+          preventDefault() {
+            prevented = true;
+          },
+          stopPropagation() {
+            stopped = true;
+          },
+        });
+        assert.equal(prevented, true);
+        assert.equal(stopped, true);
+        assert.equal(root.querySelector('.nw-search-modal'), null, 'Pressing Enter must close SearchModal immediately');
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(triggerFocusCount, 0, 'Navigating via Enter must NOT restore focus back to .nw-search-trigger');
+        assert.equal(router.current.peek().path, '/components/datepicker');
+        assert.equal(root.querySelector('.nw-search-modal'), null, 'SearchModal must remain closed after route transition');
+
+        app.unmount();
+
+        // 3. Docs right TOC: zero font-weight shift on active class & smooth-scroll lock prevents jumping
+        const tocActiveRuleMatch = compiledCss.match(/\.nw-toc-link--active\s*\{[^}]*\}/);
+        assert.ok(tocActiveRuleMatch, 'Compiled styles must include .nw-toc-link--active rule');
+        assert.doesNotMatch(
+          tocActiveRuleMatch[0],
+          /font-weight\s*:/i,
+          '.nw-toc-link--active must not change font-weight (prevents vertical wrapping jumps in right TOC)',
+        );
+
+        const docsRoot = document.createElement('div');
+        document.body.appendChild(docsRoot);
+        const docsApp = appMod.createDemoApp({
+          mode: 'memory',
+          initialPath: '/docs/backend-services-di',
+          theme: 'dark',
+          locale: 'en',
+          stylesHref: null,
+        });
+        await docsApp.inject(ROUTER_TOKEN).isReady();
+        docsApp.mount(docsRoot);
+
+        const tocLinks = docsRoot.querySelectorAll('.nw-toc-link');
+        assert.equal(tocLinks.length, 5, 'backend-services-di guide must render 5 right TOC links');
+        assert.ok(
+          (tocLinks[0].getAttribute('class') || '').includes('nw-toc-link--active'),
+          'First TOC section should start active',
+        );
+
+        // Attach mock section bounding boxes simulating page still at top while smooth scrolling down
+        const sectionTops = new Map([
+          ['authoring-services', 80],
+          ['provider-scopes', 640],
+          ['request-context-als', 1300],
+          ['custom-providers', 1950],
+          ['module-ref-cycles-testing', 2600],
+        ]);
+        for (const [secId] of sectionTops) {
+          const secEl = docsRoot.querySelector(`#${secId}`);
+          assert.ok(secEl, `Expected section #${secId} in rendered DocsPage`);
+          secEl.getBoundingClientRect = () => ({ top: sectionTops.get(secId) ?? 0, left: 0, width: 720, height: 500 });
+          secEl.scrollIntoView = () => {};
+        }
+
+        // Click 3rd TOC link -> active moves immediately to 3rd link and MUST NOT jump back during intermediate scroll events
+        tocLinks[2].dispatchEvent({ type: 'click', preventDefault() {} });
+        const getActiveHref = () =>
+          docsRoot.querySelector('.nw-toc-link--active')?.getAttribute('href') || '';
+        assert.equal(getActiveHref(), '#request-context-als');
+
+        // Simulate intermediate smooth-scroll ticks passing section 1 & 2
+        sectionTops.set('authoring-services', -120);
+        sectionTops.set('provider-scopes', 90);
+        for (const fn of listeners.get('scroll') || []) fn();
+        assert.equal(
+          getActiveHref(),
+          '#request-context-als',
+          'Intermediate scroll ticks during smooth scroll must NOT bounce active TOC link back up',
+        );
+
+        // Simulate smooth scroll settling via scrollend -> stays on clicked section without snapping back
+        for (const fn of listeners.get('scrollend') || []) fn();
+        assert.equal(
+          getActiveHref(),
+          '#request-context-als',
+          'Settling on scrollend must keep clicked TOC section active',
+        );
+
+        // Subsequent manual scroll past section 4 updates TOC cleanly
+        sectionTops.set('provider-scopes', -900);
+        sectionTops.set('request-context-als', -300);
+        sectionTops.set('custom-providers', 96);
+        for (const fn of listeners.get('scroll') || []) fn();
+        assert.equal(
+          getActiveHref(),
+          '#custom-providers',
+          'Manual scrolling after smooth scroll settles must track current section accurately',
+        );
+
+        // Quick Search indexes Request Scope section cleanly
+        const searchMod = await import(pathToFileURL(path.join(mirrorDir, 'components/search-modal.mjs')).href);
+        const reqScopeMatches = searchMod.filterSearchEntries('request scope');
+        assert.ok(
+          reqScopeMatches.some((m) => m.to.startsWith('/docs/backend-services-di')),
+          'Quick Search query "request scope" must find backend-services-di guide',
+        );
+
+        docsApp.unmount();
+      } finally {
+        if (prevWin === undefined) delete globalThis.window;
+        else globalThis.window = prevWin;
+        if (prevIO === undefined) delete globalThis.IntersectionObserver;
+        else globalThis.IntersectionObserver = prevIO;
+      }
+    });
+  } finally {
+    fs.rmSync(mirrorDir, { recursive: true, force: true });
+  }
+});
+
+test('demo/: H-10/M-22/M-23/M-24/M-26/L-15 regressions — cookie-only SSR locale, real 404 on trailing/double-slash/url-only routes, no 404 canonical/og:url, SpotlightCard rAF & fallback, deterministic i18n formatting, and SSR-gated sitemap link', async () => {
+  const mirrorDir = buildCompiledDemoMirror();
+  try {
+    const appMod = await import(pathToFileURL(path.join(mirrorDir, 'app.mjs')).href);
+    const ssrMod = await import(pathToFileURL(path.join(mirrorDir, 'ssr.mjs')).href);
+    const motionMod = await import(pathToFileURL(path.join(mirrorDir, 'components/motion.mjs')).href);
+
+    // 1. H-10 (demo half): SSR locale strictly follows nw-locale cookie (never Accept-Language) to stay aligned with Vary: Cookie cache
+    const acceptLangOnlyDoc = await ssrMod.render(
+      {
+        pathname: '/',
+        cookies: {},
+        getHeader: (name) => (String(name).toLowerCase() === 'accept-language' ? 'de-DE,de;q=0.9' : null),
+      },
+      { siteUrl: 'https://nulweld.dev' },
+    );
+    assert.equal(acceptLangOnlyDoc.status, 200);
+    assert.equal(acceptLangOnlyDoc.htmlAttrs.lang, 'en', 'Accept-Language without nw-locale cookie must render en');
+    assert.equal(acceptLangOnlyDoc.state.locale, 'en', 'ssrState.locale must stay en when nw-locale cookie is absent');
+    assert.ok(acceptLangOnlyDoc.html.includes('Zero Dependencies.'));
+    assert.equal(acceptLangOnlyDoc.html.includes('Null Abhängigkeiten.'), false);
+
+    const cookieDeDoc = await ssrMod.render(
+      {
+        pathname: '/',
+        cookies: { 'nw-locale': 'de' },
+        getHeader: () => null,
+      },
+      { siteUrl: 'https://nulweld.dev' },
+    );
+    assert.equal(cookieDeDoc.status, 200);
+    assert.equal(cookieDeDoc.htmlAttrs.lang, 'de', 'Cookie nw-locale=de must render de');
+    assert.equal(cookieDeDoc.state.locale, 'de');
+    assert.ok(cookieDeDoc.html.includes('Null Abhängigkeiten.'));
+
+    // 2. M-22 & M-23: trailing-slash, double-slash, and ctx.url-only unknown routes return real 404 and omit canonical / og:url
+    const unknownCases = [
+      { label: 'unmatched path', ctx: { pathname: '/does-not-exist' } },
+      { label: 'trailing-slash unknown doc', ctx: { pathname: '/docs/nonexistent/' } },
+      { label: 'trailing-slash unknown component', ctx: { pathname: '/components/nonexistent/' } },
+      { label: 'double-slash unknown doc', ctx: { pathname: '//docs/nonexistent' } },
+      { label: 'ctx.url-only unknown doc', ctx: { url: new URL('https://nulweld.dev/docs/nonexistent') } },
+      { label: 'ctx.url-only trailing-slash unknown component', ctx: { url: new URL('https://nulweld.dev/components/nonexistent/') } },
+    ];
+    for (const { label, ctx } of unknownCases) {
+      const res = await ssrMod.render(ctx, { siteUrl: 'https://nulweld.dev' });
+      assert.equal(res.status, 404, `${label} must return HTTP 404`);
+      assert.ok(res.head.includes('noindex, nofollow'), `${label} must emit robots noindex, nofollow`);
+      assert.equal(res.head.includes('rel="canonical"'), false, `${label} must NOT emit rel="canonical"`);
+      assert.equal(res.head.includes('property="og:url"'), false, `${label} must NOT emit property="og:url"`);
+    }
+
+    // Valid ctx.url-only routes with query params continue returning 200 with canonical
+    const validUrlOnly = await ssrMod.render(
+      { url: new URL('https://nulweld.dev/playground?tab=tokens') },
+      { siteUrl: 'https://nulweld.dev' },
+    );
+    assert.equal(validUrlOnly.status, 200);
+    assert.ok(validUrlOnly.html.includes('--color-primary-default'));
+    assert.ok(validUrlOnly.head.includes('rel="canonical" href="https://nulweld.dev/playground"'));
+
+    // 3. M-26: Locale/timezone-deterministic formatting (formatNumber + UTC formatDate, zero bare toLocaleString in runtime code)
+    const expectedEn11100 = new Intl.NumberFormat('en').format(11100);
+    const expectedDe11100 = new Intl.NumberFormat('de').format(11100);
+    assert.ok(
+      acceptLangOnlyDoc.html.includes(`${expectedEn11100} req/s`),
+      `Home EN SSR must format throughput with i18n.formatNumber (${expectedEn11100} req/s)`,
+    );
+    assert.ok(
+      cookieDeDoc.html.includes(`${expectedDe11100} req/s`),
+      `Home DE SSR must format throughput with i18n.formatNumber (${expectedDe11100} req/s)`,
+    );
+
+    const expectedEn10000 = new Intl.NumberFormat('en').format(10000);
+    const expectedDe10000 = new Intl.NumberFormat('de').format(10000);
+    const vsEnDoc = await ssrMod.render({ pathname: '/components/virtual-scroll' }, { siteUrl: 'https://nulweld.dev' });
+    const vsDeDoc = await ssrMod.render(
+      { pathname: '/components/virtual-scroll', cookies: { 'nw-locale': 'de' } },
+      { siteUrl: 'https://nulweld.dev' },
+    );
+    assert.ok(vsEnDoc.html.includes(`${expectedEn10000} total rows`));
+    assert.ok(vsDeDoc.html.includes(`${expectedDe10000} total rows`));
+
+    const i18nDocEn = await ssrMod.render({ pathname: '/docs/router-i18n-http' }, { siteUrl: 'https://nulweld.dev' });
+    const i18nDocDe = await ssrMod.render(
+      { pathname: '/docs/router-i18n-http', cookies: { 'nw-locale': 'de' } },
+      { siteUrl: 'https://nulweld.dev' },
+    );
+    const sampleDate = new Date('2026-06-15T10:30:00Z');
+    const expectedDateEn = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeZone: 'UTC' }).format(sampleDate);
+    const expectedDateDe = new Intl.DateTimeFormat('de', { dateStyle: 'medium', timeZone: 'UTC' }).format(sampleDate);
+    assert.ok(i18nDocEn.html.includes(expectedDateEn), `I18nMiniDemo EN must render UTC date "${expectedDateEn}"`);
+    assert.ok(i18nDocDe.html.includes(expectedDateDe), `I18nMiniDemo DE must render UTC date "${expectedDateDe}"`);
+
+    const liveDemosSrc = fs.readFileSync(path.join(DEMO_DIR, 'components', 'live-demos.tsx'), 'utf8');
+    assert.match(liveDemosSrc, /formatDate\s*\(\s*sampleDate\s*,\s*\{\s*dateStyle:\s*'medium'\s*,\s*timeZone:\s*'UTC'\s*\}\s*\)/);
+    assert.doesNotMatch(liveDemosSrc, /\.toLocaleString\s*\(/, 'live-demos.tsx must not use bare .toLocaleString()');
+    const compsPageSrc = fs.readFileSync(path.join(DEMO_DIR, 'pages', 'components.tsx'), 'utf8');
+    assert.doesNotMatch(compsPageSrc, /\.toLocaleString\s*\(/, 'pages/components.tsx must not use bare .toLocaleString()');
+    const homePageSrc = fs.readFileSync(path.join(DEMO_DIR, 'pages', 'home.tsx'), 'utf8');
+    assert.doesNotMatch(
+      homePageSrc.slice(homePageSrc.indexOf('export class HomePage')),
+      /\.toLocaleString\s*\(/,
+      'HomePage runtime code must not use bare .toLocaleString()',
+    );
+
+    // 4. L-15: SiteFooter renders /sitemap.xml link in SSR deployment (with siteUrl) and omits it in SPA dev mode
+    assert.ok(
+      acceptLangOnlyDoc.html.includes('href="/sitemap.xml"'),
+      'SSR deployment with siteUrl must include /sitemap.xml footer link',
+    );
+    const spaDoc = await appMod.createDemoApp({ mode: 'memory', initialPath: '/', stylesHref: null }).renderDocument();
+    assert.equal(
+      spaDoc.html.includes('href="/sitemap.xml"'),
+      false,
+      'SPA mode without SSR state siteUrl must omit /sitemap.xml footer link',
+    );
+    assert.ok(spaDoc.html.includes('href="/llms.txt"'));
+
+    // 5. M-24 (SpotlightCard rAF cancellation on pointerleave + non-rAF fallback) & M-26 (ReactiveScalerCard) & L-15 hydration
+    await withMockDOM(async ({ document }) => {
+      const prevWin = globalThis.window;
+      const prevRaf = globalThis.requestAnimationFrame;
+      const prevCaf = globalThis.cancelAnimationFrame;
+
+      const rafQueue = new Map();
+      let nextRafId = 1;
+      const canceledIds = [];
+
+      globalThis.window = /** @type {any} */ ({
+        location: { pathname: '/', search: '', hash: '', href: 'http://localhost:3000/' },
+        history: { pushState() {}, replaceState() {} },
+        scrollTo() {},
+        matchMedia: () => ({ matches: false }),
+        addEventListener() {},
+        removeEventListener() {},
+      });
+
+      try {
+        // 5a. SpotlightCard with rAF: pointerleave cancels queued frame so glow never gets stuck ON
+        globalThis.requestAnimationFrame = (fn) => {
+          const id = nextRafId++;
+          rafQueue.set(id, fn);
+          return id;
+        };
+        globalThis.cancelAnimationFrame = (id) => {
+          canceledIds.push(id);
+          rafQueue.delete(id);
+        };
+
+        const scRoot = document.createElement('div');
+        document.body.appendChild(scRoot);
+        const { render: vdomRender } = await import(pathToFileURL(path.join(ROOT_DIR, 'packages/core/index.js')).href);
+        vdomRender(h(motionMod.SpotlightCard, null, 'Card body'), scRoot);
+        const cardHost = scRoot.querySelector('.nw-spotlight-card');
+        const glowEl = scRoot.querySelector('.nw-spotlight-glow');
+        assert.ok(cardHost && glowEl, 'SpotlightCard must render host and glow span');
+        cardHost.getBoundingClientRect = () => ({ left: 100, top: 50, width: 300, height: 200 });
+
+        // Move queues rAF #1, leave cancels rAF #1 before flush
+        cardHost.dispatchEvent({ type: 'pointermove', clientX: 140, clientY: 90 });
+        assert.equal(rafQueue.size, 1, 'pointermove must schedule a single rAF');
+        cardHost.dispatchEvent({ type: 'pointerleave' });
+        assert.deepEqual(canceledIds, [1], 'pointerleave must cancel pending rAF');
+        assert.equal(glowEl.style.opacity, '0', 'pointerleave must hide glow');
+        for (const fn of [...rafQueue.values()]) fn();
+        assert.equal(glowEl.style.opacity, '0', 'No stale rAF may re-enable glow after pointerleave');
+
+        // Subsequent pointermove + flush activates glow cleanly
+        cardHost.dispatchEvent({ type: 'pointermove', clientX: 165, clientY: 110 });
+        assert.equal(rafQueue.size, 1);
+        for (const [id, fn] of [...rafQueue.entries()]) {
+          rafQueue.delete(id);
+          fn();
+        }
+        assert.equal(glowEl.style.opacity, '1');
+        assert.equal(glowEl.style.transform, 'translate3d(65px, 60px, 0) translate(-50%, -50%)');
+
+        // 5b. SpotlightCard without requestAnimationFrame: must NOT deadlock on rafId = 0
+        globalThis.requestAnimationFrame = undefined;
+        globalThis.cancelAnimationFrame = undefined;
+        cardHost.dispatchEvent({ type: 'pointermove', clientX: 112, clientY: 74 });
+        assert.equal(glowEl.style.transform, 'translate3d(12px, 24px, 0) translate(-50%, -50%)');
+        assert.equal(glowEl.style.opacity, '1');
+        cardHost.dispatchEvent({ type: 'pointermove', clientX: 188, clientY: 130 });
+        assert.equal(
+          glowEl.style.transform,
+          'translate3d(88px, 80px, 0) translate(-50%, -50%)',
+          'Subsequent pointermove without rAF must update glow transform (no rafId=0 deadlock)',
+        );
+        cardHost.dispatchEvent({ type: 'pointerleave' });
+        assert.equal(glowEl.style.opacity, '0');
+        vdomRender(null, scRoot);
+
+        // 5c. ReactiveScalerCard formats rps via injected I18N_TOKEN in DE locale
+        const rsRoot = document.createElement('div');
+        document.body.appendChild(rsRoot);
+        const rsApp = appMod.createDemoApp({ mode: 'memory', initialPath: '/docs/core-signals', locale: 'de', stylesHref: null });
+        await rsApp.inject(ROUTER_TOKEN).isReady();
+        rsApp.mount(rsRoot);
+        const compModeBtn = rsRoot.querySelectorAll('button').find((b) => b.textContent.trim() === '@Component');
+        assert.ok(compModeBtn, 'SignalsMiniDemo must expose @Component toggle button');
+        compModeBtn.dispatchEvent({ type: 'click' });
+        assert.ok(
+          rsRoot.textContent.includes(`${expectedDe11100} req/s`),
+          `ReactiveScalerCard in DE locale must render "${expectedDe11100} req/s"`,
+        );
+        rsApp.unmount();
+
+        // 5d. L-15 client mount parity: without SSR state -> no sitemap link; with SSR state siteUrl -> renders sitemap link
+        const spaFooterRoot = document.createElement('div');
+        document.body.appendChild(spaFooterRoot);
+        const spaClientApp = appMod.createDemoApp({ mode: 'memory', initialPath: '/', stylesHref: null });
+        spaClientApp.mount(spaFooterRoot);
+        assert.equal(spaFooterRoot.querySelector('a[href="/sitemap.xml"]'), null, 'SPA client footer must omit /sitemap.xml');
+        spaClientApp.unmount();
+
+        globalThis.window.__NULWELD_SSR_STATE__ = { theme: 'dark', locale: 'en', siteUrl: 'https://nulweld.dev' };
+        const ssrFooterRoot = document.createElement('div');
+        document.body.appendChild(ssrFooterRoot);
+        const ssrClientApp = appMod.createDemoApp({ mode: 'memory', initialPath: '/', stylesHref: null });
+        ssrClientApp.mount(ssrFooterRoot);
+        assert.ok(
+          ssrFooterRoot.querySelector('a[href="/sitemap.xml"]'),
+          'Hydrated SSR client footer with ssrState.siteUrl must render /sitemap.xml',
+        );
+        ssrClientApp.unmount();
+        delete globalThis.window.__NULWELD_SSR_STATE__;
+      } finally {
+        if (prevWin === undefined) delete globalThis.window;
+        else globalThis.window = prevWin;
+        if (prevRaf === undefined) delete globalThis.requestAnimationFrame;
+        else globalThis.requestAnimationFrame = prevRaf;
+        if (prevCaf === undefined) delete globalThis.cancelAnimationFrame;
+        else globalThis.cancelAnimationFrame = prevCaf;
       }
     });
   } finally {

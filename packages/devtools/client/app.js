@@ -25,24 +25,24 @@ import {
   createApp,
 } from '../../core/index.js';
 import {
-  nulweldUI,
+  nulweldComponents,
   THEME_TOKEN,
   applyThemeClass,
-  RcNavbar,
-  RcNavbarBrand,
-  RcNavbarSpacer,
-  RcNavbarActions,
-  RcButton,
-  RcBadge,
-  RcCard,
-  RcAlert,
-  RcChip,
-  RcSpinner,
-  RcIcon,
-  RcField,
-  RcInput,
-  RcTable,
-} from '../../ui/index.js';
+  NcNavbar,
+  NcNavbarBrand,
+  NcNavbarSpacer,
+  NcNavbarActions,
+  NcButton,
+  NcBadge,
+  NcCard,
+  NcAlert,
+  NcChip,
+  NcSpinner,
+  NcIcon,
+  NcField,
+  NcInput,
+  NcTable,
+} from '../../components/index.js';
 import {
   extractPathParamNames,
   extractPathParams,
@@ -357,13 +357,13 @@ class AuthBar extends Component {
       h(
         'span',
         { class: 'dt-auth-label' },
-        h(RcIcon, { name: 'shield', size: 'sm', status: hasToken ? 'success' : 'basic' }),
+        h(NcIcon, { name: 'shield', size: 'sm', status: hasToken ? 'success' : 'basic' }),
         'Bearer Token',
       ),
       h(
         'div',
         { class: 'dt-auth-input-wrap' },
-        h(RcInput, {
+        h(NcInput, {
           size: 'sm',
           type: showToken ? 'text' : 'password',
           value: token,
@@ -372,7 +372,7 @@ class AuthBar extends Component {
           onInput: (/** @type {any} */ e) => onTokenChange(e?.target?.value ?? ''),
         }),
         h(
-          RcButton,
+          NcButton,
           {
             size: 'sm',
             variant: 'ghost',
@@ -385,7 +385,7 @@ class AuthBar extends Component {
         ),
         hasToken
           ? h(
-              RcButton,
+              NcButton,
               {
                 size: 'sm',
                 variant: 'ghost',
@@ -397,7 +397,7 @@ class AuthBar extends Component {
           : null,
       ),
       h(
-        RcButton,
+        NcButton,
         {
           size: 'sm',
           variant: 'outline',
@@ -418,7 +418,7 @@ class AuthBar extends Component {
               const normPersona = normalizeBearerToken(p.token || '');
               const isActive = Boolean(normCur && normPersona && normCur === normPersona);
               return h(
-                RcChip,
+                NcChip,
                 {
                   key: `${p.label}-${idx}`,
                   size: 'sm',
@@ -442,7 +442,7 @@ class AuthBar extends Component {
         'div',
         { class: 'dt-auth-status' },
         h(
-          RcBadge,
+          NcBadge,
           { status: hasToken ? 'success' : 'default', size: 'sm' },
           hasToken ? 'Bearer Active' : 'No Auth Token',
         ),
@@ -452,7 +452,7 @@ class AuthBar extends Component {
             'div',
             { style: { width: '100%', paddingTop: '0.35rem' } },
             h(
-              RcField,
+              NcField,
               {
                 label: 'Global Custom Headers (JSON object or Key: Value lines, stored in sessionStorage)',
                 hint: 'Sent with every Try-It-Out request and reflected in code snippets.',
@@ -476,16 +476,30 @@ class AuthBar extends Component {
 // ============================================================================
 
 /**
+ * Build a deterministic, DOM-safe HTML `id` for a schema form field.
+ * @param {string} section
+ * @param {string} fieldKey
+ * @returns {string}
+ */
+function buildSchemaFieldId(section, fieldKey) {
+  const safeSection = String(section || 'field').replace(/[^A-Za-z0-9_-]/g, '-');
+  const rawKey = String(fieldKey || 'value');
+  const safeKey = rawKey.replace(/[^A-Za-z0-9_-]/g, (ch) => `_x${ch.charCodeAt(0).toString(16)}_`);
+  return `dt-field-${safeSection}-${safeKey}`;
+}
+
+/**
  * Render a schema-driven form field input for a single field descriptor.
  * @param {{
  *   fieldKey: string,
+ *   section?: string,
  *   desc: any,
  *   value: any,
  *   error?: string,
  *   onChange: (nextVal: any) => void,
  * }} props
  */
-function SchemaFieldControl({ fieldKey, desc, value, error, onChange }) {
+function SchemaFieldControl({ fieldKey, section = 'field', desc, value, error, onChange }) {
   const kind = String(desc?.kind || desc?.type || 'string');
   const required = Boolean(desc && !desc.optional && !desc.hasDefault);
   const typeLabel = formatSchemaType(desc);
@@ -496,14 +510,28 @@ function SchemaFieldControl({ fieldKey, desc, value, error, onChange }) {
   }
   const strVal = value === undefined || value === null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
 
+  const fieldId = buildSchemaFieldId(section, fieldKey);
+  const hintText = !error && hintParts.length > 0 ? hintParts.join(' · ') : undefined;
+  const describedById = error
+    ? `${fieldId}-error`
+    : hintText
+      ? `${fieldId}-hint`
+      : undefined;
+
+  const selectClass = error ? 'nc-input nc-input-sm nc-input-danger' : 'nc-input nc-input-sm';
+
   let control;
   if (kind === 'enum' && Array.isArray(desc?.values)) {
     control = h(
       'select',
       {
-        class: 'rc-input rc-input-sm',
+        id: fieldId,
+        class: selectClass,
         style: { width: '100%' },
         value: strVal,
+        required: required || undefined,
+        'aria-describedby': describedById,
+        'aria-invalid': error ? 'true' : undefined,
         onChange: (/** @type {any} */ e) => onChange(e?.target?.value ?? ''),
       },
       h('option', { value: '' }, required ? '-- Select value --' : '-- (unset) --'),
@@ -515,9 +543,13 @@ function SchemaFieldControl({ fieldKey, desc, value, error, onChange }) {
     control = h(
       'select',
       {
-        class: 'rc-input rc-input-sm',
+        id: fieldId,
+        class: selectClass,
         style: { width: '100%' },
         value: strVal,
+        required: required || undefined,
+        'aria-describedby': describedById,
+        'aria-invalid': error ? 'true' : undefined,
         onChange: (/** @type {any} */ e) => onChange(e?.target?.value ?? ''),
       },
       h('option', { value: '' }, '-- (unset) --'),
@@ -532,7 +564,7 @@ function SchemaFieldControl({ fieldKey, desc, value, error, onChange }) {
         : desc?.constraints?.format
           ? `Enter ${desc.constraints.format}...`
           : `Enter ${fieldKey}...`;
-    control = h(RcInput, {
+    control = h(NcInput, {
       size: 'sm',
       type: inputType,
       status: error ? 'danger' : 'default',
@@ -543,8 +575,9 @@ function SchemaFieldControl({ fieldKey, desc, value, error, onChange }) {
   }
 
   return h(
-    RcField,
+    NcField,
     {
+      forId: fieldId,
       label: h(
         'span',
         { style: { display: 'inline-flex', alignItems: 'center', gap: '0.4rem' } },
@@ -553,7 +586,7 @@ function SchemaFieldControl({ fieldKey, desc, value, error, onChange }) {
       ),
       required,
       error: error || undefined,
-      hint: !error && hintParts.length > 0 ? hintParts.join(' · ') : undefined,
+      hint: hintText,
     },
     control,
   );
@@ -1054,21 +1087,21 @@ class RouteInspector extends Component {
       Fragment,
       null,
       h(
-        RcCard,
+        NcCard,
         { bordered: true },
         h(
           'div',
           { class: 'dt-route-headline' },
           h(MethodBadge, { method: route.method }),
           h('span', { class: 'dt-route-fullpath' }, route.fullPath),
-          h(RcBadge, { size: 'sm', status: 'default' }, `HTTP ${route.status ?? 200}`),
+          h(NcBadge, { size: 'sm', status: 'default' }, `HTTP ${route.status ?? 200}`),
           route.version
-            ? h(RcBadge, { size: 'sm', status: 'info' }, `v${Array.isArray(route.version) ? route.version.join(', v') : route.version}`)
+            ? h(NcBadge, { size: 'sm', status: 'info' }, `v${Array.isArray(route.version) ? route.version.join(', v') : route.version}`)
             : null,
           route.isPublic
-            ? h(RcBadge, { size: 'sm', status: 'success' }, 'Public')
+            ? h(NcBadge, { size: 'sm', status: 'success' }, 'Public')
             : guards.length > 0 || roles.length > 0 || permissions.length > 0 || anyPermissions.length > 0
-              ? h(RcBadge, { size: 'sm', status: 'warning' }, 'Protected')
+              ? h(NcBadge, { size: 'sm', status: 'warning' }, 'Protected')
               : null,
         ),
         route.summary
@@ -1080,20 +1113,20 @@ class RouteInspector extends Component {
         h(
           'div',
           { class: 'dt-pill-row' },
-          h(RcChip, { size: 'sm', status: 'default' }, `${route.module} / ${route.controller}.${route.handler}`),
-          ...tags.map((t) => h(RcChip, { key: `tag-${t}`, size: 'sm', status: 'info' }, `#${t}`)),
-          ...roles.map((r) => h(RcChip, { key: `role-${r}`, size: 'sm', status: 'warning' }, `role:${r}`)),
-          ...permissions.map((p) => h(RcChip, { key: `perm-${p}`, size: 'sm', status: 'primary' }, `perm:${p}`)),
-          ...anyPermissions.map((p) => h(RcChip, { key: `anyp-${p}`, size: 'sm', status: 'primary' }, `any-perm:${p}`)),
+          h(NcChip, { size: 'sm', status: 'default' }, `${route.module} / ${route.controller}.${route.handler}`),
+          ...tags.map((t) => h(NcChip, { key: `tag-${t}`, size: 'sm', status: 'info' }, `#${t}`)),
+          ...roles.map((r) => h(NcChip, { key: `role-${r}`, size: 'sm', status: 'warning' }, `role:${r}`)),
+          ...permissions.map((p) => h(NcChip, { key: `perm-${p}`, size: 'sm', status: 'primary' }, `perm:${p}`)),
+          ...anyPermissions.map((p) => h(NcChip, { key: `anyp-${p}`, size: 'sm', status: 'primary' }, `any-perm:${p}`)),
         ),
         guards.length > 0 || interceptors.length > 0 || pipes.length > 0 || filters.length > 0
           ? h(
               'div',
               { class: 'dt-pill-row', style: { marginTop: '0.45rem' } },
-              ...guards.map((g, i) => h(RcBadge, { key: `g-${i}`, size: 'sm', status: 'warning', variant: 'outline' }, `Guard: ${g}`)),
-              ...interceptors.map((x, i) => h(RcBadge, { key: `i-${i}`, size: 'sm', status: 'info', variant: 'outline' }, `Interceptor: ${x}`)),
-              ...pipes.map((p, i) => h(RcBadge, { key: `p-${i}`, size: 'sm', status: 'primary', variant: 'outline' }, `Pipe: ${p}`)),
-              ...filters.map((f, i) => h(RcBadge, { key: `f-${i}`, size: 'sm', status: 'danger', variant: 'outline' }, `Filter: ${f}`)),
+              ...guards.map((g, i) => h(NcBadge, { key: `g-${i}`, size: 'sm', status: 'warning', variant: 'outline' }, `Guard: ${g}`)),
+              ...interceptors.map((x, i) => h(NcBadge, { key: `i-${i}`, size: 'sm', status: 'info', variant: 'outline' }, `Interceptor: ${x}`)),
+              ...pipes.map((p, i) => h(NcBadge, { key: `p-${i}`, size: 'sm', status: 'primary', variant: 'outline' }, `Pipe: ${p}`)),
+              ...filters.map((f, i) => h(NcBadge, { key: `f-${i}`, size: 'sm', status: 'danger', variant: 'outline' }, `Filter: ${f}`)),
             )
           : null,
       ),
@@ -1102,7 +1135,7 @@ class RouteInspector extends Component {
         'div',
         { class: 'dt-section-grid' },
         h(
-          RcCard,
+          NcCard,
           {
             title: 'Try It Out',
             subtitle: 'Schema-driven inputs with live client-side validation',
@@ -1121,6 +1154,7 @@ class RouteInspector extends Component {
                     : { kind: 'string', optional: isOpt };
                   return h(SchemaFieldControl, {
                     key: `param-${key}`,
+                    section: 'param',
                     fieldKey: key,
                     desc: effectiveDesc,
                     value: paramValues[key] ?? '',
@@ -1141,6 +1175,7 @@ class RouteInspector extends Component {
                 ...queryFieldEntries.map(([key, fd]) =>
                   h(SchemaFieldControl, {
                     key: `query-${key}`,
+                    section: 'query',
                     fieldKey: key,
                     desc: fd,
                     value: queryValues[key] ?? '',
@@ -1161,6 +1196,7 @@ class RouteInspector extends Component {
                 ...headerFieldEntries.map(([key, fd]) =>
                   h(SchemaFieldControl, {
                     key: `hdr-${key}`,
+                    section: 'header',
                     fieldKey: key,
                     desc: fd,
                     value: headerValues[key] ?? '',
@@ -1186,7 +1222,7 @@ class RouteInspector extends Component {
                     { style: { display: 'inline-flex', gap: '0.25rem' } },
                     bodyIsObjectSchema
                       ? h(
-                          RcButton,
+                          NcButton,
                           {
                             size: 'sm',
                             variant: bodyMode === 'form' ? 'filled' : 'ghost',
@@ -1216,7 +1252,7 @@ class RouteInspector extends Component {
                         )
                       : null,
                     h(
-                      RcButton,
+                      NcButton,
                       {
                         size: 'sm',
                         variant: bodyMode === 'json' ? 'filled' : 'ghost',
@@ -1232,7 +1268,7 @@ class RouteInspector extends Component {
                     ),
                     bodyMode === 'json' && initialBodyText
                       ? h(
-                          RcButton,
+                          NcButton,
                           {
                             size: 'sm',
                             variant: 'ghost',
@@ -1253,6 +1289,7 @@ class RouteInspector extends Component {
                       ...Object.entries(route.schemas.body.fields).map(([key, fd]) =>
                         h(SchemaFieldControl, {
                           key: `body-${key}`,
+                          section: 'body',
                           fieldKey: key,
                           desc: fd,
                           value: bodyFormValues[key] ?? '',
@@ -1277,7 +1314,7 @@ class RouteInspector extends Component {
 
           !validation.ok
             ? h(
-                RcAlert,
+                NcAlert,
                 {
                   status: 'warning',
                   variant: 'subtle',
@@ -1299,7 +1336,7 @@ class RouteInspector extends Component {
             'div',
             { class: 'dt-actions-bar' },
             h(
-              RcButton,
+              NcButton,
               {
                 status: 'primary',
                 loading: sending,
@@ -1327,20 +1364,20 @@ class RouteInspector extends Component {
           'div',
           { style: { display: 'flex', flexDirection: 'column', gap: 'var(--spacing-md)' } },
           h(
-            RcCard,
+            NcCard,
             {
               title: 'Response Inspector',
               bordered: true,
               headerActions: responseState?.body
                 ? h(
-                    RcButton,
+                    NcButton,
                     {
                       size: 'sm',
                       variant: 'ghost',
                       status: 'secondary',
                       onClick: () => handleCopy(responseState.body, 'response'),
                     },
-                    h(RcIcon, { name: 'copy', size: 'sm' }),
+                    h(NcIcon, { name: 'copy', size: 'sm' }),
                     copiedLabel === 'response' ? 'Copied' : 'Copy Body',
                   )
                 : null,
@@ -1354,7 +1391,7 @@ class RouteInspector extends Component {
                     'div',
                     { class: 'dt-response-meta' },
                     h(
-                      RcBadge,
+                      NcBadge,
                       { status: statusToBadgeTone(responseState.status), size: 'md' },
                       responseState.status ? `${responseState.status} ${responseState.statusText}` : 'ERROR',
                     ),
@@ -1364,7 +1401,7 @@ class RouteInspector extends Component {
                       'div',
                       { style: { marginLeft: 'auto', display: 'inline-flex', gap: '0.25rem' } },
                       h(
-                        RcButton,
+                        NcButton,
                         {
                           size: 'sm',
                           variant: responseTab === 'body' ? 'filled' : 'ghost',
@@ -1376,7 +1413,7 @@ class RouteInspector extends Component {
                         'Body',
                       ),
                       h(
-                        RcButton,
+                        NcButton,
                         {
                           size: 'sm',
                           variant: responseTab === 'headers' ? 'filled' : 'ghost',
@@ -1390,10 +1427,10 @@ class RouteInspector extends Component {
                     ),
                   ),
                   responseState.error
-                    ? h(RcAlert, { status: 'danger', title: 'Request Failed' }, responseState.error)
+                    ? h(NcAlert, { status: 'danger', title: 'Request Failed' }, responseState.error)
                     : responseTab === 'body'
                       ? h('pre', { class: 'dt-pre' }, responseState.body || '(empty response body)')
-                      : h(RcTable, {
+                      : h(NcTable, {
                           columns: [
                             { key: 'name', label: 'Header' },
                             { key: 'value', label: 'Value' },
@@ -1406,19 +1443,19 @@ class RouteInspector extends Component {
           ),
 
           h(
-            RcCard,
+            NcCard,
             {
               title: 'Code Snippets',
               bordered: true,
               headerActions: h(
-                RcButton,
+                NcButton,
                 {
                   size: 'sm',
                   variant: 'outline',
                   status: 'primary',
                   onClick: () => handleCopy(snippetText, 'snippet'),
                 },
-                h(RcIcon, { name: 'copy', size: 'sm' }),
+                h(NcIcon, { name: 'copy', size: 'sm' }),
                 copiedLabel === 'snippet' ? 'Copied!' : 'Copy',
               ),
             },
@@ -1426,7 +1463,7 @@ class RouteInspector extends Component {
               'div',
               { class: 'dt-pill-row', style: { marginBottom: '0.6rem', marginTop: 0 } },
               h(
-                RcButton,
+                NcButton,
                 {
                   size: 'sm',
                   variant: snippetTab === 'http' ? 'filled' : 'ghost',
@@ -1438,7 +1475,7 @@ class RouteInspector extends Component {
                 '@nulweld/http',
               ),
               h(
-                RcButton,
+                NcButton,
                 {
                   size: 'sm',
                   variant: snippetTab === 'fetch' ? 'filled' : 'ghost',
@@ -1450,7 +1487,7 @@ class RouteInspector extends Component {
                 'fetch',
               ),
               h(
-                RcButton,
+                NcButton,
                 {
                   size: 'sm',
                   variant: snippetTab === 'curl' ? 'filled' : 'ghost',
@@ -1467,7 +1504,7 @@ class RouteInspector extends Component {
 
           route?.schemas?.response
             ? h(
-                RcCard,
+                NcCard,
                 { title: 'Response Schema', bordered: true },
                 h('pre', { class: 'dt-pre' }, JSON.stringify(route.schemas.response, null, 2)),
               )
@@ -1606,7 +1643,7 @@ export class ApiExplorerTab extends Component {
           h(
             'div',
             { class: 'dt-sidebar-search' },
-            h(RcInput, {
+            h(NcInput, {
               size: 'sm',
               value: search,
               placeholder: 'Filter routes, controllers, tags, perms...',
@@ -1693,9 +1730,9 @@ export class ApiExplorerTab extends Component {
                                   h(MethodBadge, { method: r.method }),
                                   h('span', { class: 'dt-route-path', title: r.fullPath }, r.fullPath),
                                   r.isPublic
-                                    ? h(RcBadge, { size: 'sm', status: 'success' }, 'Pub')
+                                    ? h(NcBadge, { size: 'sm', status: 'success' }, 'Pub')
                                     : isProtected
-                                      ? h(RcIcon, { name: 'shield', size: 'sm', status: 'warning' })
+                                      ? h(NcIcon, { name: 'shield', size: 'sm', status: 'warning' })
                                       : null,
                                 ),
                                 r.summary
@@ -1734,7 +1771,7 @@ export class ApiExplorerTab extends Component {
                 globalHeaders,
               })
             : h(
-                RcAlert,
+                NcAlert,
                 { status: 'info', title: 'No routes registered' },
                 'Register controllers via defineController() or @Controller() to explore and test routes here.',
               ),
@@ -1788,7 +1825,7 @@ export class OrmGraphTab extends Component {
         'div',
         { class: 'dt-page' },
         h(
-          RcAlert,
+          NcAlert,
           { status: 'info', title: 'No @nulweld/orm DataSource Detected' },
           'Import OrmModule.forRoot(...) in your AppModule or pass { dataSource } to DevToolsModule.forRoot() to inspect entities, column flags, relation edges, and migration status.',
         ),
@@ -1801,12 +1838,12 @@ export class OrmGraphTab extends Component {
       h(
         'div',
         { class: 'dt-summary-strip' },
-        h(RcBadge, { status: 'primary', size: 'md' }, `DataSource: ${orm.dataSource || 'default'}`),
-        h(RcBadge, { status: 'info', size: 'md' }, `Dialect: ${orm.dialect || 'unknown'}`),
-        h(RcBadge, { status: 'default', size: 'md' }, `${entities.length} Entities`),
-        h(RcBadge, { status: 'default', size: 'md' }, `${relations.length} Relations`),
+        h(NcBadge, { status: 'primary', size: 'md' }, `DataSource: ${orm.dataSource || 'default'}`),
+        h(NcBadge, { status: 'info', size: 'md' }, `Dialect: ${orm.dialect || 'unknown'}`),
+        h(NcBadge, { status: 'default', size: 'md' }, `${entities.length} Entities`),
+        h(NcBadge, { status: 'default', size: 'md' }, `${relations.length} Relations`),
         h(
-          RcBadge,
+          NcBadge,
           {
             status: !migrations.available ? 'default' : migrations.upToDate ? 'success' : 'warning',
             size: 'md',
@@ -1818,7 +1855,7 @@ export class OrmGraphTab extends Component {
               : `Migrations: ${migrations.pending.length} pending / ${migrations.applied.length} applied`,
         ),
         h(
-          RcButton,
+          NcButton,
           {
             size: 'sm',
             variant: 'outline',
@@ -1834,7 +1871,7 @@ export class OrmGraphTab extends Component {
 
       showMigrations
         ? h(
-            RcCard,
+            NcCard,
             { title: 'Migration Status', bordered: true },
             h(
               'div',
@@ -1843,7 +1880,7 @@ export class OrmGraphTab extends Component {
                 'div',
                 null,
                 h('div', { class: 'dt-form-group-title' }, `Applied (${migrations.applied?.length || 0})`),
-                h(RcTable, {
+                h(NcTable, {
                   columns: [
                     { key: 'name', label: 'Migration' },
                     { key: 'appliedAt', label: 'Applied At' },
@@ -1858,7 +1895,7 @@ export class OrmGraphTab extends Component {
                 'div',
                 null,
                 h('div', { class: 'dt-form-group-title' }, `Pending (${migrations.pending?.length || 0})`),
-                h(RcTable, {
+                h(NcTable, {
                   columns: [
                     { key: 'name', label: 'Migration' },
                     { key: 'checksum', label: 'Checksum' },
@@ -1874,14 +1911,14 @@ export class OrmGraphTab extends Component {
 
       entities.length > 0
         ? h(
-            RcCard,
+            NcCard,
             {
               title: 'Entity & Relation Graph',
               subtitle: 'Click an entity node to highlight its 1:1, N:1, 1:N, and N:M relation edges',
               bordered: true,
               headerActions: selectedEntity
                 ? h(
-                    RcButton,
+                    NcButton,
                     {
                       size: 'sm',
                       variant: 'ghost',
@@ -2000,7 +2037,7 @@ export class OrmGraphTab extends Component {
       h(
         'div',
         { style: { maxWidth: '360px' } },
-        h(RcInput, {
+        h(NcInput, {
           size: 'sm',
           value: filterText,
           placeholder: 'Filter entities, tables, or columns...',
@@ -2017,7 +2054,7 @@ export class OrmGraphTab extends Component {
         ...filteredEntities.map((ent) => {
           const isSelected = selectedEntity === ent.name;
           return h(
-            RcCard,
+            NcCard,
             {
               key: ent.name,
               title: ent.name,
@@ -2027,11 +2064,11 @@ export class OrmGraphTab extends Component {
               headerActions: h(
                 'div',
                 { class: 'dt-flag-list' },
-                ent.softDelete ? h(RcBadge, { size: 'sm', status: 'warning' }, 'Soft Delete') : null,
-                ent.versioned ? h(RcBadge, { size: 'sm', status: 'info' }, 'Versioned') : null,
+                ent.softDelete ? h(NcBadge, { size: 'sm', status: 'warning' }, 'Soft Delete') : null,
+                ent.versioned ? h(NcBadge, { size: 'sm', status: 'info' }, 'Versioned') : null,
               ),
             },
-            h(RcTable, {
+            h(NcTable, {
               columns: [
                 {
                   key: 'propertyName',
@@ -2058,30 +2095,30 @@ export class OrmGraphTab extends Component {
                     h(
                       'div',
                       { class: 'dt-flag-list' },
-                      col.primary ? h(RcBadge, { size: 'sm', status: 'primary' }, 'PK') : null,
+                      col.primary ? h(NcBadge, { size: 'sm', status: 'primary' }, 'PK') : null,
                       col.isForeignKey
                         ? h(
-                            RcBadge,
+                            NcBadge,
                             { size: 'sm', status: 'info' },
                             col.references ? `FK -> ${col.references.table}.${col.references.column}` : 'FK',
                           )
                         : null,
-                      col.unique ? h(RcBadge, { size: 'sm', status: 'success' }, 'UNIQUE') : null,
+                      col.unique ? h(NcBadge, { size: 'sm', status: 'success' }, 'UNIQUE') : null,
                       col.nullable
-                        ? h(RcBadge, { size: 'sm', status: 'default' }, 'NULL')
-                        : h(RcBadge, { size: 'sm', status: 'default', variant: 'outline' }, 'NOT NULL'),
-                      col.indexed ? h(RcBadge, { size: 'sm', status: 'info', variant: 'outline' }, 'IDX') : null,
+                        ? h(NcBadge, { size: 'sm', status: 'default' }, 'NULL')
+                        : h(NcBadge, { size: 'sm', status: 'default', variant: 'outline' }, 'NOT NULL'),
+                      col.indexed ? h(NcBadge, { size: 'sm', status: 'info', variant: 'outline' }, 'IDX') : null,
                       col.softDelete || col.isDeletedAt
-                        ? h(RcBadge, { size: 'sm', status: 'warning' }, 'SOFT DEL')
+                        ? h(NcBadge, { size: 'sm', status: 'warning' }, 'SOFT DEL')
                         : null,
                       col.version || col.isVersion
-                        ? h(RcBadge, { size: 'sm', status: 'warning', variant: 'outline' }, 'VER')
+                        ? h(NcBadge, { size: 'sm', status: 'warning', variant: 'outline' }, 'VER')
                         : null,
                       col.autoIncrement || col.generated
-                        ? h(RcBadge, { size: 'sm', status: 'default' }, col.generated || 'AUTO')
+                        ? h(NcBadge, { size: 'sm', status: 'default' }, col.generated || 'AUTO')
                         : null,
                       col.select === false
-                        ? h(RcBadge, { size: 'sm', status: 'danger' }, 'HIDDEN')
+                        ? h(NcBadge, { size: 'sm', status: 'danger' }, 'HIDDEN')
                         : null,
                     ),
                 },
@@ -2100,7 +2137,7 @@ export class OrmGraphTab extends Component {
                     { class: 'dt-pill-row' },
                     ...ent.relations.map((rel) =>
                       h(
-                        RcChip,
+                        NcChip,
                         {
                           key: `${ent.name}.${rel.propertyName}`,
                           size: 'sm',
@@ -2125,7 +2162,7 @@ export class OrmGraphTab extends Component {
                     { class: 'dt-pill-row' },
                     ...ent.indexes.map((idx) =>
                       h(
-                        RcBadge,
+                        NcBadge,
                         { key: idx.name, size: 'sm', status: idx.unique ? 'success' : 'default', variant: 'outline' },
                         `${idx.unique ? 'UQ ' : ''}${idx.name} (${(idx.columns || []).join(', ')})`,
                       ),
@@ -2211,14 +2248,14 @@ export class DiInspectorTab extends Component {
         'div',
         { class: 'dt-summary-strip' },
         di?.rootModule
-          ? h(RcBadge, { status: 'primary', size: 'md' }, `Root: ${di.rootModule}`)
+          ? h(NcBadge, { status: 'primary', size: 'md' }, `Root: ${di.rootModule}`)
           : null,
-        h(RcBadge, { status: 'default', size: 'md' }, `${summary.moduleCount} Modules`),
-        h(RcBadge, { status: 'info', size: 'md' }, `${summary.globalModuleCount} Global`),
-        h(RcBadge, { status: 'default', size: 'md' }, `${summary.controllerCount} Controllers`),
-        h(RcBadge, { status: 'primary', variant: 'outline', size: 'sm' }, `SINGLETON: ${summary.scopes?.SINGLETON || 0}`),
-        h(RcBadge, { status: 'warning', variant: 'outline', size: 'sm' }, `REQUEST: ${summary.scopes?.REQUEST || 0}`),
-        h(RcBadge, { status: 'info', variant: 'outline', size: 'sm' }, `TRANSIENT: ${summary.scopes?.TRANSIENT || 0}`),
+        h(NcBadge, { status: 'default', size: 'md' }, `${summary.moduleCount} Modules`),
+        h(NcBadge, { status: 'info', size: 'md' }, `${summary.globalModuleCount} Global`),
+        h(NcBadge, { status: 'default', size: 'md' }, `${summary.controllerCount} Controllers`),
+        h(NcBadge, { status: 'primary', variant: 'outline', size: 'sm' }, `SINGLETON: ${summary.scopes?.SINGLETON || 0}`),
+        h(NcBadge, { status: 'warning', variant: 'outline', size: 'sm' }, `REQUEST: ${summary.scopes?.REQUEST || 0}`),
+        h(NcBadge, { status: 'info', variant: 'outline', size: 'sm' }, `TRANSIENT: ${summary.scopes?.TRANSIENT || 0}`),
         h(
           'label',
           { class: 'dt-muted', style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' } },
@@ -2235,7 +2272,7 @@ export class DiInspectorTab extends Component {
 
       visibleModules.length > 0
         ? h(
-            RcCard,
+            NcCard,
             {
               title: 'DI Module Dependency Graph',
               subtitle: 'Click a module node to highlight its imports and dependents',
@@ -2319,7 +2356,7 @@ export class DiInspectorTab extends Component {
       h(
         'div',
         { style: { maxWidth: '360px' } },
-        h(RcInput, {
+        h(NcInput, {
           size: 'sm',
           value: search,
           placeholder: 'Filter modules, providers, scopes, controllers...',
@@ -2337,7 +2374,7 @@ export class DiInspectorTab extends Component {
           const isRoot = mod.name === di?.rootModule;
           const isSelected = selectedModule === mod.name;
           return h(
-            RcCard,
+            NcCard,
             {
               key: mod.id || mod.name,
               title: mod.name,
@@ -2347,8 +2384,8 @@ export class DiInspectorTab extends Component {
               headerActions: h(
                 'div',
                 { class: 'dt-flag-list' },
-                isRoot ? h(RcBadge, { size: 'sm', status: 'primary' }, 'ROOT') : null,
-                mod.global ? h(RcBadge, { size: 'sm', status: 'info' }, 'GLOBAL') : null,
+                isRoot ? h(NcBadge, { size: 'sm', status: 'primary' }, 'ROOT') : null,
+                mod.global ? h(NcBadge, { size: 'sm', status: 'info' }, 'GLOBAL') : null,
               ),
             },
             h(
@@ -2361,7 +2398,7 @@ export class DiInspectorTab extends Component {
                     { class: 'dt-pill-row' },
                     ...mod.imports.map((imp) =>
                       h(
-                        RcChip,
+                        NcChip,
                         {
                           key: `imp-${imp}`,
                           size: 'sm',
@@ -2385,7 +2422,7 @@ export class DiInspectorTab extends Component {
                     'div',
                     { class: 'dt-pill-row' },
                     ...mod.exports.map((exp) =>
-                      h(RcBadge, { key: `exp-${exp}`, size: 'sm', status: 'success', variant: 'outline' }, exp),
+                      h(NcBadge, { key: `exp-${exp}`, size: 'sm', status: 'success', variant: 'outline' }, exp),
                     ),
                   )
                 : h('span', { class: 'dt-muted' }, 'None (encapsulated)'),
@@ -2399,7 +2436,7 @@ export class DiInspectorTab extends Component {
                     'div',
                     { class: 'dt-pill-row' },
                     ...mod.controllers.map((c, idx) =>
-                      h(RcChip, { key: `ctrl-${c.name}-${idx}`, size: 'sm', status: 'primary' }, `${c.name} (${c.prefix})`),
+                      h(NcChip, { key: `ctrl-${c.name}-${idx}`, size: 'sm', status: 'primary' }, `${c.name} (${c.prefix})`),
                     ),
                   ),
                 )
@@ -2408,7 +2445,7 @@ export class DiInspectorTab extends Component {
               'div',
               null,
               h('div', { class: 'dt-form-group-title' }, `Providers (${mod.providers?.length || 0})`),
-              h(RcTable, {
+              h(NcTable, {
                 columns: [
                   {
                     key: 'token',
@@ -2423,14 +2460,14 @@ export class DiInspectorTab extends Component {
                   {
                     key: 'scope',
                     label: 'Scope',
-                    render: (/** @type {any} */ p) => h(RcBadge, { size: 'sm', status: scopeBadgeStatus(p.scope) }, p.scope),
+                    render: (/** @type {any} */ p) => h(NcBadge, { size: 'sm', status: scopeBadgeStatus(p.scope) }, p.scope),
                   },
                   {
                     key: 'exported',
                     label: 'Visibility',
                     render: (/** @type {any} */ p) =>
                       h(
-                        RcBadge,
+                        NcBadge,
                         { size: 'sm', status: p.exported ? 'success' : 'default', variant: 'outline' },
                         p.exported ? 'Exported' : 'Private',
                       ),
@@ -2615,12 +2652,12 @@ export class DevToolsApp extends Component {
 
     return h(
       'div',
-      { class: `dt-shell ${isDark ? 'rc-theme-dark' : 'rc-theme-default'}` },
+      { class: `dt-shell ${isDark ? 'nc-theme-dark' : 'nc-theme-default'}` },
       h(
-        RcNavbar,
+        NcNavbar,
         { position: 'sticky', class: 'dt-navbar' },
         h(
-          RcNavbarBrand,
+          NcNavbarBrand,
           { class: 'dt-brand' },
           h(
             'span',
@@ -2640,7 +2677,7 @@ export class DevToolsApp extends Component {
           ),
           h('span', null, portalTitle),
           manifest?.meta?.environment
-            ? h(RcBadge, { size: 'sm', status: 'info' }, manifest.meta.environment)
+            ? h(NcBadge, { size: 'sm', status: 'info' }, manifest.meta.environment)
             : null,
         ),
         h(
@@ -2657,7 +2694,7 @@ export class DevToolsApp extends Component {
                 this.activeTab.value = 'api';
               },
             },
-            h(RcIcon, { name: 'globe', size: 'sm' }),
+            h(NcIcon, { name: 'globe', size: 'sm' }),
             h('span', null, 'API Explorer'),
             h('span', { class: 'dt-nav-count' }, String(routeCount)),
           ),
@@ -2672,7 +2709,7 @@ export class DevToolsApp extends Component {
                 this.activeTab.value = 'orm';
               },
             },
-            h(RcIcon, { name: 'layers', size: 'sm' }),
+            h(NcIcon, { name: 'layers', size: 'sm' }),
             h('span', null, 'ORM Graph'),
             h('span', { class: 'dt-nav-count' }, String(entityCount)),
           ),
@@ -2687,17 +2724,17 @@ export class DevToolsApp extends Component {
                 this.activeTab.value = 'di';
               },
             },
-            h(RcIcon, { name: 'cube', size: 'sm' }),
+            h(NcIcon, { name: 'cube', size: 'sm' }),
             h('span', null, 'DI Inspector'),
             h('span', { class: 'dt-nav-count' }, String(moduleCount)),
           ),
         ),
-        h(RcNavbarSpacer, null),
+        h(NcNavbarSpacer, null),
         h(
-          RcNavbarActions,
+          NcNavbarActions,
           { class: 'dt-header-actions' },
           h(
-            RcButton,
+            NcButton,
             {
               size: 'sm',
               variant: 'ghost',
@@ -2705,11 +2742,11 @@ export class DevToolsApp extends Component {
               'aria-label': 'Refresh manifest',
               onClick: () => this.loadManifest(),
             },
-            h(RcIcon, { name: 'refresh', size: 'sm' }),
+            h(NcIcon, { name: 'refresh', size: 'sm' }),
             'Refresh',
           ),
           h(
-            RcButton,
+            NcButton,
             {
               size: 'sm',
               variant: 'outline',
@@ -2717,7 +2754,7 @@ export class DevToolsApp extends Component {
               'aria-label': isDark ? 'Switch to Fluent Light theme' : 'Switch to Fluent Dark theme',
               onClick: handleToggleTheme,
             },
-            h(RcIcon, { name: isDark ? 'sun' : 'moon', size: 'sm' }),
+            h(NcIcon, { name: isDark ? 'sun' : 'moon', size: 'sm' }),
             isDark ? 'Light' : 'Dark',
           ),
         ),
@@ -2730,14 +2767,14 @@ export class DevToolsApp extends Component {
           ? h(
               'div',
               { class: 'dt-boot-loading' },
-              h(RcSpinner, { size: 'lg', status: 'primary', message: 'Introspecting Nulweld Server...' }),
+              h(NcSpinner, { size: 'lg', status: 'primary', message: 'Introspecting Nulweld Server...' }),
             )
           : error
             ? h(
                 'div',
                 { class: 'dt-page' },
                 h(
-                  RcAlert,
+                  NcAlert,
                   {
                     status: 'danger',
                     title: authRequired ? 'Authentication required to load introspection manifest' : 'Failed to load introspection manifest',
@@ -2748,7 +2785,7 @@ export class DevToolsApp extends Component {
                 ),
                 authRequired
                   ? h(
-                      RcCard,
+                      NcCard,
                       {
                         title: 'Authenticate DevTools Session',
                         subtitle: 'This DevTools endpoint is protected by a guard. Provide a Bearer JWT token to fetch the manifest.',
@@ -2756,9 +2793,9 @@ export class DevToolsApp extends Component {
                         style: { maxWidth: '520px', marginTop: '0.75rem' },
                       },
                       h(
-                        RcField,
+                        NcField,
                         { label: 'Authorization Bearer Token' },
-                        h(RcInput, {
+                        h(NcInput, {
                           size: 'sm',
                           type: 'password',
                           value: authToken,
@@ -2771,7 +2808,7 @@ export class DevToolsApp extends Component {
                         'div',
                         { style: { marginTop: '0.75rem', display: 'flex', gap: '0.5rem' } },
                         h(
-                          RcButton,
+                          NcButton,
                           {
                             size: 'sm',
                             status: 'primary',
@@ -2815,7 +2852,7 @@ export function mountDevTools(target, options = {}) {
         : 'default';
 
   const app = createApp(() => h(DevToolsApp, options));
-  app.use(nulweldUI({ theme: initialTheme, stylesHref: null }));
+  app.use(nulweldComponents({ theme: initialTheme, stylesHref: null }));
   app.mount(target);
   return app;
 }

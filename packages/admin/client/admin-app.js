@@ -557,8 +557,8 @@ export function mountAdminApp(rootEl, config) {
 
   function applyTheme() {
     if (typeof document !== 'undefined' && document.documentElement?.classList) {
-      document.documentElement.classList.toggle('rc-theme-dark', state.theme === 'dark');
-      document.documentElement.classList.toggle('rc-theme-default', state.theme !== 'dark');
+      document.documentElement.classList.toggle('nc-theme-dark', state.theme === 'dark');
+      document.documentElement.classList.toggle('nc-theme-default', state.theme !== 'dark');
     }
     safeLocalSet(THEME_STORAGE_KEY, state.theme);
   }

@@ -1,20 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '@nulweld/web';
-import { DIALOG_TOKEN, createDialogService, nulweldUI } from '@nulweld/ui';
+import { DIALOG_TOKEN, createDialogService, nulweldComponents } from '@nulweld/components';
 import { withMockDOM } from '../../tests/ui/_mock-dom.mjs';
 import { FullstackApp } from './app.tsx';
 import { CreateOrderFormSchema, connectOrdersRealtime, setAuthToken } from './api.ts';
 
 test('erp-web: renders FullstackApp SSR shell, conditionally hides /__devtools outside demoMode, and re-exports shared schema', () => {
   const prodHtml = createApp(FullstackApp)
-    .use(nulweldUI({ theme: 'default' }))
+    .use(nulweldComponents({ theme: 'default' }))
     .renderToString({ ssrState: { initialPath: '/', demoMode: false } });
   assert.ok(prodHtml.includes('Nulweld'), 'Expected rendered SSR markup from FullstackApp');
   assert.equal(prodHtml.includes('/__devtools'), false, 'DevTools link must not render when demoMode is false');
 
   const demoHtml = createApp(FullstackApp)
-    .use(nulweldUI({ theme: 'default' }))
+    .use(nulweldComponents({ theme: 'default' }))
     .renderToString({ ssrState: { initialPath: '/', demoMode: true } });
   assert.ok(demoHtml.includes('/__devtools'), 'DevTools link should render when demoMode is true');
 
@@ -226,7 +226,7 @@ test('erp-web: refreshData skips customers.list without customers.read, isolates
       // 1. User lacking `customers.read`: refreshData fetches orders and never calls /api/customers
       storageMap.set('nulweld_demo_token', 'token-orders-only');
       const dialogSvc = createDialogService();
-      const app = createApp(FullstackApp).use(nulweldUI({ theme: 'default', stylesHref: null }));
+      const app = createApp(FullstackApp).use(nulweldComponents({ theme: 'default', stylesHref: null }));
       app.provide(DIALOG_TOKEN, dialogSvc);
       app.mount(root);
 
@@ -261,7 +261,7 @@ test('erp-web: refreshData skips customers.list without customers.read, isolates
       };
       customersStatus = 403;
       storageMap.set('nulweld_demo_token', 'token-with-cust');
-      const app2 = createApp(FullstackApp).use(nulweldUI({ theme: 'default', stylesHref: null }));
+      const app2 = createApp(FullstackApp).use(nulweldComponents({ theme: 'default', stylesHref: null }));
       app2.mount(root);
       await new Promise((r) => setTimeout(r, 40));
       assert.ok(requestedUrls.some((u) => u.includes('/api/customers')));

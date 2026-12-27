@@ -26,21 +26,21 @@ import {
   s,
 } from '@nulweld/schema';
 import {
-  RcAlert,
-  RcBadge,
-  RcButton,
-  RcCard,
-  RcField,
-  RcIcon,
-  RcInput,
-  RcProgressBar,
-  RcSelect,
-  RcSlider,
-  RcToggle,
+  NcAlert,
+  NcBadge,
+  NcButton,
+  NcCard,
+  NcField,
+  NcIcon,
+  NcInput,
+  NcProgressBar,
+  NcSelect,
+  NcSlider,
+  NcToggle,
   NcDivider,
   DIALOG_TOKEN,
   TOAST_TOKEN,
-} from '@nulweld/ui';
+} from '@nulweld/components';
 import { CodeBlock } from './code-block.tsx';
 import type { DocDemoId } from '../data/docs.ts';
 
@@ -50,6 +50,7 @@ import type { DocDemoId } from '../data/docs.ts';
 
 @Component()
 export class ReactiveScalerCard extends Component<{ compact?: boolean }> {
+  private readonly i18n = inject(I18N_TOKEN);
   @Signal() replicas: number = 6;
 
   @Computed()
@@ -68,7 +69,7 @@ export class ReactiveScalerCard extends Component<{ compact?: boolean }> {
       <div class="nw-mini-scaler">
         <div class="nw-mini-scaler-row">
           <div class="nw-mini-scaler-controls">
-            <RcButton
+            <NcButton
               variant="outline"
               status="secondary"
               size="sm"
@@ -79,10 +80,10 @@ export class ReactiveScalerCard extends Component<{ compact?: boolean }> {
                 if (this.replicas > 1) this.replicas--;
               }}
             >
-              <RcIcon name="minus" size="14px" />
-            </RcButton>
+              <NcIcon name="minus" size="14px" />
+            </NcButton>
             <span class="nw-mini-scaler-num">{this.replicas}</span>
-            <RcButton
+            <NcButton
               variant="outline"
               status="secondary"
               size="sm"
@@ -93,17 +94,17 @@ export class ReactiveScalerCard extends Component<{ compact?: boolean }> {
                 if (this.replicas < 12) this.replicas++;
               }}
             >
-              <RcIcon name="plus" size="14px" />
-            </RcButton>
+              <NcIcon name="plus" size="14px" />
+            </NcButton>
           </div>
 
           <div class="nw-mini-scaler-stats">
-            <RcBadge status="primary" variant="outline">{this.rps.toLocaleString()} req/s</RcBadge>
-            <RcBadge status="success" variant="outline">0 deps</RcBadge>
+            <NcBadge status="primary" variant="outline">{this.i18n.formatNumber(this.rps)} req/s</NcBadge>
+            <NcBadge status="success" variant="outline">0 deps</NcBadge>
           </div>
         </div>
 
-        <RcSlider
+        <NcSlider
           value={this.replicas}
           min={1}
           max={12}
@@ -116,7 +117,7 @@ export class ReactiveScalerCard extends Component<{ compact?: boolean }> {
           }}
         />
 
-        <RcProgressBar value={this.utilization} status={status} showValue />
+        <NcProgressBar value={this.utilization} status={status} showValue />
       </div>
     );
   }
@@ -142,7 +143,7 @@ export class SignalsMiniDemo extends Component {
       <div class="nw-demo-box">
         <div class="nw-demo-box-header">
           <div class="nw-demo-box-title">
-            <RcIcon name="zap" size="16px" status="primary" />
+            <NcIcon name="zap" size="16px" status="primary" />
             <span>Fine-Grained Signals &amp; @Component Live</span>
           </div>
           <div class="nw-pill-toggle" role="group" aria-label="Reactivity syntax">
@@ -175,7 +176,7 @@ export class SignalsMiniDemo extends Component {
           <div class="nw-mini-scaler">
             <div class="nw-mini-scaler-row">
               <div class="nw-mini-scaler-controls">
-                <RcButton
+                <NcButton
                   variant="outline"
                   status="secondary"
                   size="sm"
@@ -184,9 +185,9 @@ export class SignalsMiniDemo extends Component {
                   }}
                 >
                   -1
-                </RcButton>
+                </NcButton>
                 <span class="nw-mini-scaler-num">{this.count}</span>
-                <RcButton
+                <NcButton
                   variant="filled"
                   status="primary"
                   size="sm"
@@ -195,8 +196,8 @@ export class SignalsMiniDemo extends Component {
                   }}
                 >
                   +1
-                </RcButton>
-                <RcButton
+                </NcButton>
+                <NcButton
                   variant="ghost"
                   status="secondary"
                   size="sm"
@@ -205,14 +206,14 @@ export class SignalsMiniDemo extends Component {
                   }}
                 >
                   Reset
-                </RcButton>
+                </NcButton>
               </div>
               <div class="nw-mini-scaler-stats">
-                <RcBadge status="info" variant="outline">x2 = {this.doubled}</RcBadge>
-                <RcBadge status="primary" variant="outline">x² = {this.squared}</RcBadge>
+                <NcBadge status="info" variant="outline">x2 = {this.doubled}</NcBadge>
+                <NcBadge status="primary" variant="outline">x² = {this.squared}</NcBadge>
               </div>
             </div>
-            <RcProgressBar value={Math.min(100, this.count * 10)} status="primary" showValue />
+            <NcProgressBar value={Math.min(100, this.count * 10)} status="primary" showValue />
           </div>
         )}
       </div>
@@ -229,9 +230,9 @@ function ExplodingProbe({ explode }: { explode: boolean }) {
     throw new Error('Simulated widget failure caught cleanly by <ErrorBoundary>.');
   }
   return (
-    <RcAlert status="success" title="Protected Subtree Healthy">
+    <NcAlert status="success" title="Protected Subtree Healthy">
       No errors thrown. Trigger the fault button to see ErrorBoundary recovery in action.
-    </RcAlert>
+    </NcAlert>
   );
 }
 
@@ -251,14 +252,14 @@ export class PrimitivesMiniDemo extends Component {
       <div class="nw-demo-box">
         <div class="nw-demo-box-header">
           <div class="nw-demo-box-title">
-            <RcIcon name="shield" size="16px" status="primary" />
+            <NcIcon name="shield" size="16px" status="primary" />
             <span>&lt;Show&gt;, &lt;For&gt;, &lt;ErrorBoundary&gt; &amp; createId()</span>
           </div>
-          <RcBadge status="info" variant="outline" size="sm">createId: {this.fieldId}</RcBadge>
+          <NcBadge status="info" variant="outline" size="sm">createId: {this.fieldId}</NcBadge>
         </div>
 
         <div class="nw-row">
-          <RcButton
+          <NcButton
             size="sm"
             variant="outline"
             status="secondary"
@@ -267,8 +268,8 @@ export class PrimitivesMiniDemo extends Component {
             }}
           >
             {this.showList ? 'Hide <Show> List' : 'Reveal <Show> List'}
-          </RcButton>
-          <RcButton
+          </NcButton>
+          <NcButton
             size="sm"
             variant="outline"
             status="primary"
@@ -278,8 +279,8 @@ export class PrimitivesMiniDemo extends Component {
             }}
           >
             Append &lt;For&gt; Item
-          </RcButton>
-          <RcButton
+          </NcButton>
+          <NcButton
             size="sm"
             variant="outline"
             status="danger"
@@ -288,7 +289,7 @@ export class PrimitivesMiniDemo extends Component {
             }}
           >
             Trigger Render Fault
-          </RcButton>
+          </NcButton>
         </div>
 
         <Show
@@ -298,9 +299,9 @@ export class PrimitivesMiniDemo extends Component {
           <div class="nw-chip-list">
             <For each={this.items} keyFn={(item) => item.id}>
               {(item) => (
-                <RcBadge status="primary" variant="outline">
+                <NcBadge status="primary" variant="outline">
                   {item.label}
-                </RcBadge>
+                </NcBadge>
               )}
             </For>
           </div>
@@ -309,7 +310,7 @@ export class PrimitivesMiniDemo extends Component {
         <ErrorBoundary
           resetKeys={[this.triggerCrash]}
           fallback={(err, reset) => (
-            <RcAlert
+            <NcAlert
               status="danger"
               title="ErrorBoundary Fallback Rendered"
               action="Recover"
@@ -319,7 +320,7 @@ export class PrimitivesMiniDemo extends Component {
               }}
             >
               {err instanceof Error ? err.message : String(err)}
-            </RcAlert>
+            </NcAlert>
           )}
         >
           <ExplodingProbe explode={this.triggerCrash} />
@@ -394,35 +395,35 @@ export class SchemaMiniDemo extends Component {
       <div class="nw-demo-box">
         <div class="nw-demo-box-header">
           <div class="nw-demo-box-title">
-            <RcIcon name="shield" size="16px" status="success" />
+            <NcIcon name="shield" size="16px" status="success" />
             <span>Live @nulweld/schema DTO Validator</span>
           </div>
-          <RcButton size="sm" status="primary" onClick={this.runCheck}>
+          <NcButton size="sm" status="primary" onClick={this.runCheck}>
             Validate DTO
-          </RcButton>
+          </NcButton>
         </div>
 
         <div class="nw-form-grid-2">
-          <RcField label="Service (@MinLength(3))">
-            <RcInput
+          <NcField label="Service (@MinLength(3))">
+            <NcInput
               size="sm"
               value={this.service}
               onInput={(ev: Event) => {
                 this.service = readEvVal(ev);
               }}
             />
-          </RcField>
-          <RcField label="Owner (@IsEmail)">
-            <RcInput
+          </NcField>
+          <NcField label="Owner (@IsEmail)">
+            <NcInput
               size="sm"
               value={this.email}
               onInput={(ev: Event) => {
                 this.email = readEvVal(ev);
               }}
             />
-          </RcField>
-          <RcField label="Channel (@IsEnum)">
-            <RcSelect
+          </NcField>
+          <NcField label="Channel (@IsEnum)">
+            <NcSelect
               size="sm"
               value={this.channel}
               options={RELEASE_CHANNELS.map((c) => ({ value: c, label: c }))}
@@ -430,28 +431,28 @@ export class SchemaMiniDemo extends Component {
                 this.channel = val;
               }}
             />
-          </RcField>
-          <RcField label="Replicas (@ToNumber @Min(1) @Max(64))">
-            <RcInput
+          </NcField>
+          <NcField label="Replicas (@ToNumber @Min(1) @Max(64))">
+            <NcInput
               size="sm"
               value={this.replicas}
               onInput={(ev: Event) => {
                 this.replicas = readEvVal(ev);
               }}
             />
-          </RcField>
+          </NcField>
         </div>
 
         {this.errors.length > 0 ? (
-          <RcAlert status="danger" title={`${this.errors.length} validation error(s)`}>
+          <NcAlert status="danger" title={`${this.errors.length} validation error(s)`}>
             {this.errors.map((e) => `${e.property}: ${e.message}`).join(' · ')}
-          </RcAlert>
+          </NcAlert>
         ) : null}
 
         {this.validated ? (
-          <RcAlert status="success" title="DTO Validated & Coerced">
+          <NcAlert status="success" title="DTO Validated & Coerced">
             <span class="nw-mono">{this.validated}</span>
-          </RcAlert>
+          </NcAlert>
         ) : null}
       </div>
     );
@@ -470,12 +471,12 @@ export function I18nMiniDemo() {
     <div class="nw-demo-box">
       <div class="nw-demo-box-header">
         <div class="nw-demo-box-title">
-          <RcIcon name="globe" size="16px" status="info" />
+          <NcIcon name="globe" size="16px" status="info" />
           <span>Native Intl Reactivity ({locale.value.toUpperCase()})</span>
         </div>
         <div class="nw-row">
-          {(['en', 'de', 'hr'] as const).map((code) => (
-            <RcButton
+          {(['en', 'de'] as const).map((code) => (
+            <NcButton
               key={code}
               size="sm"
               variant={locale.value === code ? 'filled' : 'outline'}
@@ -483,7 +484,7 @@ export function I18nMiniDemo() {
               onClick={() => setLocale(code)}
             >
               {code.toUpperCase()}
-            </RcButton>
+            </NcButton>
           ))}
         </div>
       </div>
@@ -499,7 +500,7 @@ export function I18nMiniDemo() {
         </div>
         <div class="nw-stat-tile">
           <span class="nw-stat-tile-label">formatDate</span>
-          <strong class="nw-stat-tile-val">{formatDate(sampleDate, { dateStyle: 'medium' })}</strong>
+          <strong class="nw-stat-tile-val">{formatDate(sampleDate, { dateStyle: 'medium', timeZone: 'UTC' })}</strong>
         </div>
       </div>
     </div>
@@ -521,14 +522,14 @@ export class OverlaysMiniDemo extends Component {
       <div class="nw-demo-box">
         <div class="nw-demo-box-header">
           <div class="nw-demo-box-title">
-            <RcIcon name="bell" size="16px" status="primary" />
+            <NcIcon name="bell" size="16px" status="primary" />
             <span>Native &lt;dialog&gt; &amp; Reactive Toast Service</span>
           </div>
-          <RcBadge status="success" variant="outline" size="sm">Zero CDK</RcBadge>
+          <NcBadge status="success" variant="outline" size="sm">Zero CDK</NcBadge>
         </div>
 
         <div class="nw-row">
-          <RcButton
+          <NcButton
             size="sm"
             status="primary"
             onClick={() => {
@@ -541,8 +542,8 @@ export class OverlaysMiniDemo extends Component {
             }}
           >
             Trigger Toast
-          </RcButton>
-          <RcButton
+          </NcButton>
+          <NcButton
             size="sm"
             variant="outline"
             status="secondary"
@@ -567,7 +568,7 @@ export class OverlaysMiniDemo extends Component {
             }}
           >
             Open Confirm Dialog
-          </RcButton>
+          </NcButton>
           <span class="nw-muted">{this.lastDecision}</span>
         </div>
       </div>
@@ -584,9 +585,9 @@ const DemoDensityCtx = createContext<'comfortable' | 'compact'>('comfortable');
 function DensityConsumerBadge({ label }: { label: string }) {
   const density = getContext(DemoDensityCtx);
   return (
-    <RcBadge status={density === 'compact' ? 'warning' : 'primary'} variant="outline" size={density === 'compact' ? 'sm' : 'md'}>
+    <NcBadge status={density === 'compact' ? 'warning' : 'primary'} variant="outline" size={density === 'compact' ? 'sm' : 'md'}>
       {label}: {density}
-    </RcBadge>
+    </NcBadge>
   );
 }
 
@@ -599,7 +600,7 @@ export class FrontendDiMiniDemo extends Component {
       <div class="nw-demo-box">
         <div class="nw-demo-box-header">
           <div class="nw-demo-box-title">
-            <RcIcon name="layers" size="16px" status="primary" />
+            <NcIcon name="layers" size="16px" status="primary" />
             <span>Scoped createContext() / getContext() Live</span>
           </div>
           <div class="nw-pill-toggle" role="group" aria-label="Context density">
@@ -977,14 +978,14 @@ export class PipelineSimulatorLab extends Component<{ compact?: boolean }> {
 
     return (
       <div class="nw-lab-grid-2">
-        <RcCard
+        <NcCard
           title="Simulated Request & Guard Context"
           subtitle="Toggle headers, RBAC persona, custom guards, pipes, and interceptors."
           bordered
         >
           <div class="nw-stack">
-            <RcField label="Target Endpoint">
-              <RcSelect
+            <NcField label="Target Endpoint">
+              <NcSelect
                 size="sm"
                 value={this.preset}
                 options={[
@@ -995,10 +996,10 @@ export class PipelineSimulatorLab extends Component<{ compact?: boolean }> {
                 ]}
                 onChange={(v: string) => { this.preset = v as RoutePresetId; }}
               />
-            </RcField>
+            </NcField>
 
-            <RcField label="Caller Identity (AuthGuard + RBAC)">
-              <RcSelect
+            <NcField label="Caller Identity (AuthGuard + RBAC)">
+              <NcSelect
                 size="sm"
                 value={this.persona}
                 options={[
@@ -1009,28 +1010,28 @@ export class PipelineSimulatorLab extends Component<{ compact?: boolean }> {
                 ]}
                 onChange={(v: string) => { this.persona = v as PersonaId; }}
               />
-            </RcField>
+            </NcField>
 
-            <RcField label="X-Tenant-Id Header (Custom TenantHeaderGuard)" hint="Clear to trigger 403 ForbiddenException">
-              <RcInput
+            <NcField label="X-Tenant-Id Header (Custom TenantHeaderGuard)" hint="Clear to trigger 403 ForbiddenException">
+              <NcInput
                 size="sm"
                 value={this.tenantId}
                 placeholder="Empty -> blocked by TenantHeaderGuard"
                 onInput={(ev: Event) => { this.tenantId = readEvVal(ev); }}
               />
-            </RcField>
+            </NcField>
 
             {this.preset === 'charge' ? (
               <div class="nw-form-grid-2">
-                <RcField label="amountCents (@nulweld/schema min 100)">
-                  <RcInput
+                <NcField label="amountCents (@nulweld/schema min 100)">
+                  <NcInput
                     size="sm"
                     value={this.amountCents}
                     onInput={(ev: Event) => { this.amountCents = readEvVal(ev); }}
                   />
-                </RcField>
-                <RcField label="currency (EUR | USD | GBP)">
-                  <RcSelect
+                </NcField>
+                <NcField label="currency (EUR | USD | GBP)">
+                  <NcSelect
                     size="sm"
                     value={this.currency}
                     options={[
@@ -1041,43 +1042,43 @@ export class PipelineSimulatorLab extends Component<{ compact?: boolean }> {
                     ]}
                     onChange={(v: string) => { this.currency = v; }}
                   />
-                </RcField>
+                </NcField>
               </div>
             ) : null}
 
             {this.preset === 'order-by-id' ? (
-              <RcField label=":id Route Param (UuidPipe)" hint="Edit to a non-UUID value to trigger 400 BadRequestException">
-                <RcInput
+              <NcField label=":id Route Param (UuidPipe)" hint="Edit to a non-UUID value to trigger 400 BadRequestException">
+                <NcInput
                   size="sm"
                   value={this.orderId}
                   onInput={(ev: Event) => { this.orderId = readEvVal(ev); }}
                 />
-              </RcField>
+              </NcField>
             ) : null}
 
             <NcDivider spacing="sm" />
 
-            <RcToggle
+            <NcToggle
               checked={this.featureEnabled}
               label='FeatureFlagGuard: FEATURE_INSTANT_BILLING="true"'
               onChange={(v: boolean) => { this.featureEnabled = v; }}
             />
-            <RcToggle
+            <NcToggle
               checked={this.envelopeEnabled}
               label="EnvelopeInterceptor (wrap payload in { data, meta })"
               onChange={(v: boolean) => { this.envelopeEnabled = v; }}
             />
           </div>
-        </RcCard>
+        </NcCard>
 
         <div class="nw-stack">
-          <RcCard
+          <NcCard
             title="7-Stage Execution Trace"
             subtitle="Deterministic pipeline matching @nulweld/server RequestPipeline."
             headerActions={
-              <RcBadge status={statusBadge} size="sm">
+              <NcBadge status={statusBadge} size="sm">
                 HTTP {sim.httpStatus} {sim.statusText}
-              </RcBadge>
+              </NcBadge>
             }
             bordered
           >
@@ -1103,14 +1104,14 @@ export class PipelineSimulatorLab extends Component<{ compact?: boolean }> {
                   <div key={st.id} class={`nw-pipeline-row nw-pipeline-row--${st.status}`}>
                     <div class="nw-row-between">
                       <strong class="nw-pipeline-stage">{st.stage}</strong>
-                      <RcBadge status={badgeStatus} variant="outline" size="sm">{badgeText}</RcBadge>
+                      <NcBadge status={badgeStatus} variant="outline" size="sm">{badgeText}</NcBadge>
                     </div>
                     <span class="nw-pipeline-detail">{st.detail}</span>
                   </div>
                 );
               })}
             </div>
-          </RcCard>
+          </NcCard>
 
           <CodeBlock
             compact

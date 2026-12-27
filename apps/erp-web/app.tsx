@@ -10,23 +10,23 @@ import {
 } from '@nulweld/web';
 import {
   DIALOG_TOKEN,
-  RcAlert,
-  RcBadge,
-  RcButton,
-  RcCard,
-  RcField,
-  RcIcon,
-  RcInput,
-  RcLayout,
-  RcSelect,
-  RcSpinner,
-  RcTable,
-  RcToggle,
-  RcTooltip,
+  NcAlert,
+  NcBadge,
+  NcButton,
+  NcCard,
+  NcField,
+  NcIcon,
+  NcInput,
+  NcLayout,
+  NcSelect,
+  NcSpinner,
+  NcTable,
+  NcToggle,
+  NcTooltip,
   THEME_TOKEN,
   TOAST_TOKEN,
-  nulweldUI,
-} from '@nulweld/ui';
+  nulweldComponents,
+} from '@nulweld/components';
 import {
   CreateOrderFormSchema,
   api,
@@ -221,14 +221,14 @@ class CreateOrderDialog extends Component<CreateOrderDialogProps> {
     return (
       <form class="fs-stack" onSubmit={this.handleSubmit} novalidate>
         {this.submitError ? (
-          <RcAlert status="danger" title="Could not create order">
+          <NcAlert status="danger" title="Could not create order">
             {this.submitError}
-          </RcAlert>
+          </NcAlert>
         ) : null}
 
         <div class="fs-form-grid">
-          <RcField label="Order Number" forId="fs-order-num" required error={this.fieldErrors.orderNumber || ''}>
-            <RcInput
+          <NcField label="Order Number" forId="fs-order-num" required error={this.fieldErrors.orderNumber || ''}>
+            <NcInput
               id="fs-order-num"
               value={this.orderNumber}
               status={this.fieldErrors.orderNumber ? 'danger' : undefined}
@@ -236,10 +236,10 @@ class CreateOrderDialog extends Component<CreateOrderDialogProps> {
                 this.orderNumber = readInputValue(e);
               }}
             />
-          </RcField>
+          </NcField>
 
-          <RcField label="Currency" forId="fs-order-currency">
-            <RcSelect
+          <NcField label="Currency" forId="fs-order-currency">
+            <NcSelect
               id="fs-order-currency"
               value={this.currency}
               options={currencyOptions}
@@ -247,11 +247,11 @@ class CreateOrderDialog extends Component<CreateOrderDialogProps> {
                 this.currency = readInputValue(val) as OrderCurrency;
               }}
             />
-          </RcField>
+          </NcField>
         </div>
 
-        <RcField label="Customer" forId="fs-order-customer" required error={this.fieldErrors.customerId || ''}>
-          <RcSelect
+        <NcField label="Customer" forId="fs-order-customer" required error={this.fieldErrors.customerId || ''}>
+          <NcSelect
             id="fs-order-customer"
             value={this.customerId}
             options={customerOptions}
@@ -259,11 +259,11 @@ class CreateOrderDialog extends Component<CreateOrderDialogProps> {
               this.customerId = readInputValue(val);
             }}
           />
-        </RcField>
+        </NcField>
 
         <div class="fs-form-grid">
-          <RcField label="Line Item SKU" forId="fs-item-sku" required error={this.fieldErrors.sku || ''}>
-            <RcInput
+          <NcField label="Line Item SKU" forId="fs-item-sku" required error={this.fieldErrors.sku || ''}>
+            <NcInput
               id="fs-item-sku"
               value={this.sku}
               status={this.fieldErrors.sku ? 'danger' : undefined}
@@ -271,10 +271,10 @@ class CreateOrderDialog extends Component<CreateOrderDialogProps> {
                 this.sku = readInputValue(e);
               }}
             />
-          </RcField>
+          </NcField>
 
-          <RcField label="Description" forId="fs-item-desc" required error={this.fieldErrors.description || ''}>
-            <RcInput
+          <NcField label="Description" forId="fs-item-desc" required error={this.fieldErrors.description || ''}>
+            <NcInput
               id="fs-item-desc"
               value={this.description}
               status={this.fieldErrors.description ? 'danger' : undefined}
@@ -282,12 +282,12 @@ class CreateOrderDialog extends Component<CreateOrderDialogProps> {
                 this.description = readInputValue(e);
               }}
             />
-          </RcField>
+          </NcField>
         </div>
 
         <div class="fs-form-grid">
-          <RcField label="Quantity" forId="fs-item-qty" required error={this.fieldErrors.quantity || ''}>
-            <RcInput
+          <NcField label="Quantity" forId="fs-item-qty" required error={this.fieldErrors.quantity || ''}>
+            <NcInput
               id="fs-item-qty"
               type="number"
               value={this.quantity}
@@ -296,10 +296,10 @@ class CreateOrderDialog extends Component<CreateOrderDialogProps> {
                 this.quantity = readInputValue(e);
               }}
             />
-          </RcField>
+          </NcField>
 
-          <RcField label="Unit Price" forId="fs-item-price" required error={this.fieldErrors.unitPrice || ''}>
-            <RcInput
+          <NcField label="Unit Price" forId="fs-item-price" required error={this.fieldErrors.unitPrice || ''}>
+            <NcInput
               id="fs-item-price"
               type="number"
               value={this.unitPrice}
@@ -308,11 +308,11 @@ class CreateOrderDialog extends Component<CreateOrderDialogProps> {
                 this.unitPrice = readInputValue(e);
               }}
             />
-          </RcField>
+          </NcField>
         </div>
 
-        <RcField label="Notes" forId="fs-order-notes">
-          <RcInput
+        <NcField label="Notes" forId="fs-order-notes">
+          <NcInput
             id="fs-order-notes"
             value={this.notes}
             placeholder="Optional dispatch instructions"
@@ -320,15 +320,15 @@ class CreateOrderDialog extends Component<CreateOrderDialogProps> {
               this.notes = readInputValue(e);
             }}
           />
-        </RcField>
+        </NcField>
 
         <div class="fs-form-actions">
-          <RcButton type="button" variant="ghost" status="secondary" onClick={this.props.onClose}>
+          <NcButton type="button" variant="ghost" status="secondary" onClick={this.props.onClose}>
             Cancel
-          </RcButton>
-          <RcButton type="submit" status="primary" disabled={this.submitting} loading={this.submitting}>
+          </NcButton>
+          <NcButton type="submit" status="primary" disabled={this.submitting} loading={this.submitting}>
             Create Order
-          </RcButton>
+          </NcButton>
         </div>
       </form>
     );
@@ -825,11 +825,11 @@ export class FullstackApp extends Component {
         label: 'Status',
         render: (row: OrderDto) => (
           <div class="fs-row">
-            <RcBadge status={ORDER_STATUS_BADGE[row.status] || 'secondary'} size="sm">
+            <NcBadge status={ORDER_STATUS_BADGE[row.status] || 'secondary'} size="sm">
               {row.status.toUpperCase()}
-            </RcBadge>
+            </NcBadge>
             {row.deletedAt ? (
-              <RcBadge status="danger" variant="outline" size="sm">TRASHED</RcBadge>
+              <NcBadge status="danger" variant="outline" size="sm">TRASHED</NcBadge>
             ) : null}
           </div>
         ),
@@ -849,7 +849,7 @@ export class FullstackApp extends Component {
           return (
             <div class="fs-row" style="justify-content: flex-end;">
               {row.deletedAt ? (
-                <RcButton
+                <NcButton
                   size="sm"
                   variant="outline"
                   status="success"
@@ -858,11 +858,11 @@ export class FullstackApp extends Component {
                   onClick={() => this.handleRestore(row)}
                 >
                   Restore
-                </RcButton>
+                </NcButton>
               ) : (
                 <span class="fs-row">
                   {row.status === 'draft' ? (
-                    <RcButton
+                    <NcButton
                       size="sm"
                       variant="outline"
                       status="success"
@@ -871,18 +871,18 @@ export class FullstackApp extends Component {
                       onClick={() => this.handleConfirmOrder(row)}
                     >
                       Confirm
-                    </RcButton>
+                    </NcButton>
                   ) : null}
-                  <RcButton
+                  <NcButton
                     size="sm"
                     variant="ghost"
                     status="danger"
                     disabled={!canDelete || isBusy}
                     onClick={() => this.handleSoftDelete(row)}
                   >
-                    <RcIcon name="trash" size="14px" />
+                    <NcIcon name="trash" size="14px" />
                     <span>Delete</span>
-                  </RcButton>
+                  </NcButton>
                 </span>
               )}
             </div>
@@ -924,30 +924,30 @@ export class FullstackApp extends Component {
 
           {this.demoMode.value ? (
             <a href="/__devtools" target="_blank" rel="noopener noreferrer" class="fs-ext-link">
-              <RcIcon name="code" size="14px" />
+              <NcIcon name="code" size="14px" />
               <span>API Explorer</span>
-              <RcIcon name="external-link" size="12px" />
+              <NcIcon name="external-link" size="12px" />
             </a>
           ) : null}
 
           <a href="/admin" target="_blank" rel="noopener noreferrer" class="fs-ext-link">
-            <RcIcon name="shield" size="14px" />
+            <NcIcon name="shield" size="14px" />
             <span>Admin Panel</span>
-            <RcIcon name="external-link" size="12px" />
+            <NcIcon name="external-link" size="12px" />
           </a>
 
-          <RcTooltip text={isDark ? 'Switch to Light theme' : 'Switch to Dark theme'} position="bottom">
-            <RcButton variant="outline" status="secondary" size="sm" onClick={() => toggleTheme()}>
-              <RcIcon name={isDark ? 'sun' : 'moon'} size="15px" />
+          <NcTooltip text={isDark ? 'Switch to Light theme' : 'Switch to Dark theme'} position="bottom">
+            <NcButton variant="outline" status="secondary" size="sm" onClick={() => toggleTheme()}>
+              <NcIcon name={isDark ? 'sun' : 'moon'} size="15px" />
               <span>{isDark ? 'Light' : 'Dark'}</span>
-            </RcButton>
-          </RcTooltip>
+            </NcButton>
+          </NcTooltip>
         </div>
       </div>
     );
 
     return (
-      <RcLayout navbar={navbar}>
+      <NcLayout navbar={navbar}>
         <div class="fs-page">
           <section class="fs-persona-bar" aria-label="Authentication Controls">
             <div class="fs-persona-bar-info">
@@ -969,14 +969,14 @@ export class FullstackApp extends Component {
 
             <div class="fs-persona-bar-controls">
               {this.currentUser ? (
-                <RcBadge status={this.currentUser.role === 'ADMIN' ? 'primary' : 'info'}>
+                <NcBadge status={this.currentUser.role === 'ADMIN' ? 'primary' : 'info'}>
                   {this.currentUser.role}
-                </RcBadge>
+                </NcBadge>
               ) : null}
 
               {this.demoMode.value ? (
                 <span class="fs-row">
-                  <RcButton
+                  <NcButton
                     size="sm"
                     variant={this.currentUser?.role === 'ADMIN' ? 'filled' : 'outline'}
                     status="primary"
@@ -984,9 +984,9 @@ export class FullstackApp extends Component {
                     onClick={() => this.loginAs('admin')}
                   >
                     Login as Admin
-                  </RcButton>
+                  </NcButton>
 
-                  <RcButton
+                  <NcButton
                     size="sm"
                     variant={this.currentUser?.role === 'VIEWER' ? 'filled' : 'outline'}
                     status="info"
@@ -994,22 +994,22 @@ export class FullstackApp extends Component {
                     onClick={() => this.loginAs('viewer')}
                   >
                     Login as Viewer
-                  </RcButton>
+                  </NcButton>
                 </span>
               ) : null}
 
               {this.currentUser ? (
-                <RcButton size="sm" variant="ghost" status="secondary" onClick={this.signOut}>
+                <NcButton size="sm" variant="ghost" status="secondary" onClick={this.signOut}>
                   Sign Out
-                </RcButton>
+                </NcButton>
               ) : null}
             </div>
           </section>
 
           {!this.currentUser ? (
-            <RcCard title="Sign In" subtitle="Authenticate with POST /api/auth/login">
+            <NcCard title="Sign In" subtitle="Authenticate with POST /api/auth/login">
               <form class="fs-row" onSubmit={this.loginWithCredentials}>
-                <RcInput
+                <NcInput
                   type="email"
                   placeholder="Email address"
                   value={this.loginEmail}
@@ -1017,7 +1017,7 @@ export class FullstackApp extends Component {
                     this.loginEmail = readInputValue(e);
                   }}
                 />
-                <RcInput
+                <NcInput
                   type="password"
                   placeholder="Password"
                   value={this.loginPassword}
@@ -1025,23 +1025,23 @@ export class FullstackApp extends Component {
                     this.loginPassword = readInputValue(e);
                   }}
                 />
-                <RcButton type="submit" status="primary" size="sm" loading={this.authLoading}>
+                <NcButton type="submit" status="primary" size="sm" loading={this.authLoading}>
                   Sign In
-                </RcButton>
+                </NcButton>
               </form>
-            </RcCard>
+            </NcCard>
           ) : null}
 
           {this.apiError ? (
-            <RcAlert status="danger" title="API Error">
+            <NcAlert status="danger" title="API Error">
               {this.apiError}
-            </RcAlert>
+            </NcAlert>
           ) : null}
 
           {this.currentUser && this.currentUser.role === 'VIEWER' ? (
-            <RcAlert status="info" title="Read-Only Viewer Session">
+            <NcAlert status="info" title="Read-Only Viewer Session">
               Viewer has read access to Orders, Customers, and Admin metadata. Write actions (create, confirm, delete, restore) are guarded by RBAC and return 403 Forbidden.
-            </RcAlert>
+            </NcAlert>
           ) : null}
 
           <section class="fs-kpi-grid" aria-label="Summary Metrics">
@@ -1068,12 +1068,12 @@ export class FullstackApp extends Component {
           </section>
 
           <div class="fs-main-grid">
-            <RcCard
+            <NcCard
               title="Live Orders"
               subtitle="Transactional CRUD, optimistic version locking, soft-delete restore, and instant WS/SSE sync"
               headerActions={
                 <div class="fs-row">
-                  <RcToggle
+                  <NcToggle
                     checked={this.showDeleted}
                     disabled={!canWrite && !canDelete}
                     label="Show Deleted"
@@ -1082,44 +1082,44 @@ export class FullstackApp extends Component {
                       void this.refreshData(Boolean(checked));
                     }}
                   />
-                  <RcButton
+                  <NcButton
                     size="sm"
                     variant="outline"
                     status="secondary"
                     disabled={!this.currentUser || this.loadingData}
                     onClick={() => this.refreshData(this.showDeleted)}
                   >
-                    <RcIcon name="refresh" size="14px" />
+                    <NcIcon name="refresh" size="14px" />
                     <span>Refresh</span>
-                  </RcButton>
-                  <RcButton
+                  </NcButton>
+                  <NcButton
                     size="sm"
                     status="primary"
                     disabled={!canWrite || this.customers.length === 0}
                     onClick={this.openCreateDialog}
                   >
-                    <RcIcon name="plus" size="14px" />
+                    <NcIcon name="plus" size="14px" />
                     <span>New Order</span>
-                  </RcButton>
+                  </NcButton>
                 </div>
               }
             >
               {this.loadingData && this.orders.length === 0 ? (
                 <div class="fs-row" style="justify-content: center; padding: 2rem;">
-                  <RcSpinner size="md" status="primary" />
+                  <NcSpinner size="md" status="primary" />
                 </div>
               ) : (
-                <RcTable
+                <NcTable
                   columns={orderColumns}
                   rows={this.orders}
                   rowKey="id"
                   emptyText={this.currentUser ? 'No orders found.' : 'Sign in above to load live orders.'}
                 />
               )}
-            </RcCard>
+            </NcCard>
 
             <div class="fs-stack">
-              <RcCard title="Customers" subtitle="Directory with live order volume">
+              <NcCard title="Customers" subtitle="Directory with live order volume">
                 <div class="fs-customer-list">
                   {this.customers.length === 0 ? (
                     <div class="fs-muted">
@@ -1135,9 +1135,9 @@ export class FullstackApp extends Component {
                           </div>
                         </div>
                         <div class="fs-customer-item-stats">
-                          <RcBadge status={TIER_BADGE[cust.tier] || 'secondary'} size="sm">
+                          <NcBadge status={TIER_BADGE[cust.tier] || 'secondary'} size="sm">
                             {cust.tier}
-                          </RcBadge>
+                          </NcBadge>
                           <span class="fs-muted">
                             {cust.orderCount} order(s) · {formatCustomerVolume(cust)}
                           </span>
@@ -1146,9 +1146,9 @@ export class FullstackApp extends Component {
                     ))
                   )}
                 </div>
-              </RcCard>
+              </NcCard>
 
-              <RcCard title="Live Event Stream" subtitle="Real-time events pushed via /ws/orders & /api/orders/stream">
+              <NcCard title="Live Event Stream" subtitle="Real-time events pushed via /ws/orders & /api/orders/stream">
                 {this.liveEvents.length === 0 ? (
                   <div class="fs-muted">
                     Create, confirm, delete, or restore an order to see live push frames arrive here.
@@ -1158,9 +1158,9 @@ export class FullstackApp extends Component {
                     {this.liveEvents.map((item) => (
                       <li key={item.id} class="fs-event-item">
                         <div class="fs-row">
-                          <RcBadge status={item.transport === 'ws' ? 'primary' : 'info'} size="sm">
+                          <NcBadge status={item.transport === 'ws' ? 'primary' : 'info'} size="sm">
                             {item.transport.toUpperCase()}
-                          </RcBadge>
+                          </NcBadge>
                           <span class="fs-mono">{item.type}</span>
                           <span>{item.detail}</span>
                         </div>
@@ -1169,17 +1169,17 @@ export class FullstackApp extends Component {
                     ))}
                   </ul>
                 )}
-              </RcCard>
+              </NcCard>
             </div>
           </div>
         </div>
-      </RcLayout>
+      </NcLayout>
     );
   }
 }
 
 if (typeof document !== 'undefined') {
-  const ui = nulweldUI({
+  const ui = nulweldComponents({
     theme: 'default',
     stylesHref: '/packages/styles/nulweld-styles.css',
   });

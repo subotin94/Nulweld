@@ -23,7 +23,7 @@ This specification defines a full-stack, zero-dependency, NestJS-inspired backen
    - **Optional Decorator Layer:** A zero-dep TypeScript decorator & constructor-param-type compiler loaded via `module.registerHooks` (or lowered during `nulweld build`) that compiles `@Module`, `@Controller`, `@Get/@Post/...`, `@Injectable`, `@Entity`, `@Column`, `@ManyToOne`, and `constructor(private readonly svc: OrdersService)` straight into the exact same internal metadata registry.
 4. **Nulweld-Native Developer & Admin Experience (No Generic Swagger):**
    - `@nulweld/devtools` renders a Fluent Light/Dark **Nulweld UI API Explorer**, **ORM Entity/Relation Graph**, and **DI Module Inspector** directly from `@nulweld/schema`, `@nulweld/server`, and `@nulweld/orm` metadata.
-   - `@nulweld/admin` provides an opt-in, RBAC-protected, extendable **Admin Database Panel** built with `@nulweld/ui` and `@nulweld/styles`.
+   - `@nulweld/admin` provides an opt-in, RBAC-protected, extendable **Admin Database Panel** built with `@nulweld/components` and `@nulweld/styles`.
 5. **Security by Default:** Parameterized SQL everywhere (including an auto-parameterized `sql` tagged template), prototype-pollution key rejection, strict body/header limits, mandatory `authGuard` + explicit entity opt-in on `@nulweld/admin`, production safety guards on `synchronize` and `@nulweld/devtools`, and zero `eval` / `new Function` in compilers.
 
 ---
@@ -36,7 +36,7 @@ flowchart TB
         SCHEMA["@nulweld/schema<br/>packages/schema/"]
         WEB["@nulweld/web<br/>packages/core/"]
         HTTP["@nulweld/http<br/>packages/http/"]
-        UI["@nulweld/ui + @nulweld/styles"]
+        UI["@nulweld/components + @nulweld/styles"]
     end
 
     subgraph Backend["Node 24 Server & Data"]
@@ -568,7 +568,7 @@ DevToolsModule.forRoot({
 ### Architecture & Views
 
 - **Backend Introspection Endpoint (`/__devtools/api/manifest.json`):** Serializes live metadata directly from `@nulweld/server`'s `RouteRegistry`, `@nulweld/schema`'s `describeSchema()`, `@nulweld/orm`'s `DataSource.entities`, and the DI container's `ModuleGraph`.
-- **Frontend App (served at `/__devtools`):** Built directly with `@nulweld/web` + `@nulweld/ui` + `@nulweld/styles` (shared Light/Dark theme toggle, zero external assets!).
+- **Frontend App (served at `/__devtools`):** Built directly with `@nulweld/web` + `@nulweld/components` + `@nulweld/styles` (shared Light/Dark theme toggle, zero external assets!).
 - **Three Built-in Views:**
   1. **API Explorer:**
      - Left navigation grouped by Module -> Controller -> Route with color-coded HTTP method badges (`GET`, `POST`, `PATCH`, `DELETE`), auth lock indicators, and required permission pills.
@@ -584,7 +584,7 @@ DevToolsModule.forRoot({
 
 ## 9. `@nulweld/admin` Specification (`packages/admin/`)
 
-Opt-in, security-hardened, extendable **Admin Database Panel** built with `@nulweld/ui`, `@nulweld/orm`, and `@nulweld/schema`.
+Opt-in, security-hardened, extendable **Admin Database Panel** built with `@nulweld/components`, `@nulweld/orm`, and `@nulweld/schema`.
 
 ```ts
 AdminModule.forRoot({

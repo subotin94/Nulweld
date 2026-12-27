@@ -19,7 +19,7 @@
       "@nulweld/router": ["./packages/router/index.d.ts"],
       "@nulweld/i18n": ["./packages/i18n/index.d.ts"],
       "@nulweld/http": ["./packages/http/index.d.ts"],
-      "@nulweld/ui": ["./packages/ui/index.d.ts"],
+      "@nulweld/components": ["./packages/components/index.d.ts"],
       "@nulweld/schema": ["./packages/schema/index.d.ts"],
       "@nulweld/orm": ["./packages/orm/index.d.ts"],
       "@nulweld/server": ["./packages/server/index.d.ts"],

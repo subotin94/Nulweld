@@ -235,8 +235,8 @@ export abstract class BaseSchema<Output = unknown, Input = Output>
   implements StandardSchemaV1<Input, Output>
 {
   readonly [SCHEMA_SYMBOL]: true;
-  readonly _output!: Output;
-  readonly _input!: Input;
+  readonly _output: Output;
+  readonly _input: Input;
   readonly kind: string;
   readonly '~standard': StandardSchemaV1Props<Input, Output>;
 
@@ -742,8 +742,8 @@ export class ClassValidationError {
 }
 
 export class ClassObjectSchema<T = Record<string, any>> extends ObjectSchema<any> {
-  readonly _output!: T;
-  readonly _input!: Record<string, unknown>;
+  readonly _output: T;
+  readonly _input: Record<string, unknown>;
   readonly dtoClass: new (...args: any[]) => T;
   readonly shape: Readonly<ObjectShape>;
   parse(input: unknown): T;

@@ -1,0 +1,369 @@
+# Nulweld CI/CD Pipeline (Verify, Publish to Public npm, Deploy Website to PM2)
+# Runs on self-hosted agent pool 'Default' (Node 24+, zero external dependencies).
+#
+# Prerequisites in Azure DevOps (project: Nulweld):
+#   1. Variable group `npm-secrets` containing secret `NPM_TOKEN` (automation token
+#      for https://registry.npmjs.org/ with publish access to `@nulweld/*`, `nulweld`,
+#      and `create-nulweld`).
+#   2. PM2 installed on the 'Default' machine (`pm2 ping` succeeds for the agent user).
+#   3. Runtime settings live in `ecosystem.config.cjs` and can be overridden via the
+#      pipeline variables below (`demoAppName`, `demoPort`, `demoDeployDir`).
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    exclude:
+      - README.md
+      - docs/**
+      - .gitignore
+
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    exclude:
+      - README.md
+      - docs/**
+      - .gitignore
+
+parameters:
+  - name: publishPackages
+    displayName: 'Publish @nulweld/* packages to public npm (auto-skips existing versions)'
+    type: boolean
+    default: true
+  - name: deployDemo
+    displayName: 'Deploy Nulweld website (apps/demo) to PM2 on Default'
+    type: boolean
+    default: true
+  - name: forcePublishPackages
+    displayName: 'Force package publish step even if packages/ did not change in last commit'
+    type: boolean
+    default: false
+  - name: forceDeployDemo
+    displayName: 'Force demo website deploy even if apps/demo did not change in last commit'
+    type: boolean
+    default: false
+
+variables:
+  - name: nodeVersion
+    value: '24.x'
+  - name: npmRegistry
+    value: 'https://registry.npmjs.org/'
+  - name: demoAppName
+    value: 'nulweld-demo'
+  - name: demoPort
+    value: '4500'
+  # Leave blank to default to "$HOME/apps/nulweld-demo" on the 'Default' agent
+  - name: demoDeployDir
+    value: ''
+
+pool:
+  name: 'Default'
+
+stages:
+  # ── Stage 1: Verify (runs on PRs and pushes to main) ────────────────────────
+  - stage: Verify
+    displayName: 'Verify (Audit, Lint, Tests, Prod Build, Pack Smoke)'
+    jobs:
+      - job: Verify
+        displayName: 'Zero-Dep CI Verification Gate'
+        timeoutInMinutes: 30
+        steps:
+          - checkout: self
+            fetchDepth: 0
+            clean: true
+            displayName: 'Checkout (full history)'
+
+          - task: UseNode@1
+            displayName: 'Use Node.js $(nodeVersion)'
+            inputs:
+              version: '$(nodeVersion)'
+
+          - task: Bash@3
+            displayName: 'Verify Node 24+ runtime & detect changes'
+            name: detect
+            inputs:
+              targetType: 'inline'
+              workingDirectory: '$(Build.SourcesDirectory)'
+              script: |
+                set -euo pipefail
+                echo "Node version: $(node -v) ($(command -v node))"
+                NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+                if [ "$NODE_MAJOR" -lt 24 ]; then
+                  echo "##vso[task.logissue type=error]Nulweld requires Node.js >= 24.0.0 (found $(node -v))"
+                  exit 1
+                fi
+
+                if [ "${BUILD_REASON:-}" = "PullRequest" ]; then
+                  TARGET_BRANCH="${SYSTEM_PULLREQUEST_TARGETBRANCH:-main}"
+                  TARGET_BRANCH="${TARGET_BRANCH#refs/heads/}"
+                  TARGET_BRANCH="${TARGET_BRANCH:-main}"
+                  BASE="$(git merge-base HEAD "origin/$TARGET_BRANCH" 2>/dev/null || true)"
+                else
+                  # Non-PR builds on main (including multi-commit pushes and manual runs):
+                  # Do not diff only HEAD~1..HEAD, which would miss earlier commits in a multi-commit push.
+                  # PublishNpm is idempotent (--skip-existing) and DeployDemo safely builds & deploys with rollback.
+                  echo "Non-PR build (${BUILD_REASON:-unknown}) - marking packages and demo scopes as changed"
+                  echo "##vso[task.setvariable variable=packagesChanged;isOutput=true]true"
+                  echo "##vso[task.setvariable variable=demoChanged;isOutput=true]true"
+                  echo "##vso[task.setvariable variable=anyChanged;isOutput=true]true"
+                  exit 0
+                fi
+
+                if [ -z "$BASE" ] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+                  echo "Cannot determine base commit - treating all scopes as changed"
+                  echo "##vso[task.setvariable variable=packagesChanged;isOutput=true]true"
+                  echo "##vso[task.setvariable variable=demoChanged;isOutput=true]true"
+                  echo "##vso[task.setvariable variable=anyChanged;isOutput=true]true"
+                  exit 0
+                fi
+
+                PKGS_CHANGED="$(git diff --name-only "$BASE" HEAD -- \
+                  packages/ \
+                  npm/ \
+                  scripts/pack-packages.mjs \
+                  scripts/publish-packages.mjs \
+                  package.json \
+                  nulweld.json \
+                  LICENSE | wc -l)"
+
+                DEMO_CHANGED="$(git diff --name-only "$BASE" HEAD -- \
+                  apps/demo/ \
+                  packages/core/ \
+                  packages/router/ \
+                  packages/i18n/ \
+                  packages/http/ \
+                  packages/schema/ \
+                  packages/components/ \
+                  packages/styles/ \
+                  packages/cli/ \
+                  packages/server/ \
+                  scripts/serve-demo.mjs \
+                  scripts/deploy-demo.sh \
+                  scripts/check-pm2-target.mjs \
+                  ecosystem.config.cjs \
+                  nulweld.json \
+                  package.json | wc -l)"
+
+                ANY_CHANGED="$(git diff --name-only "$BASE" HEAD -- \
+                  packages/ \
+                  npm/ \
+                  apps/ \
+                  libs/ \
+                  scripts/ \
+                  tests/ \
+                  plugins/ \
+                  ecosystem.config.cjs \
+                  nulweld.json \
+                  package.json \
+                  .azure-pipelines/ | wc -l)"
+
+                echo "Packages files changed : $PKGS_CHANGED"
+                echo "Demo website changed   : $DEMO_CHANGED"
+                echo "Tracked workspace files: $ANY_CHANGED"
+
+                [ "$PKGS_CHANGED" -gt "0" ] && echo "##vso[task.setvariable variable=packagesChanged;isOutput=true]true" || echo "##vso[task.setvariable variable=packagesChanged;isOutput=true]false"
+                [ "$DEMO_CHANGED" -gt "0" ] && echo "##vso[task.setvariable variable=demoChanged;isOutput=true]true"     || echo "##vso[task.setvariable variable=demoChanged;isOutput=true]false"
+                [ "$ANY_CHANGED"  -gt "0" ] && echo "##vso[task.setvariable variable=anyChanged;isOutput=true]true"      || echo "##vso[task.setvariable variable=anyChanged;isOutput=true]false"
+            env:
+              BUILD_REASON: $(Build.Reason)
+
+          # Zero external dependencies -> no `npm install` step required!
+
+          - task: Bash@3
+            displayName: 'Run zero-dependency & boundary audit'
+            inputs:
+              targetType: 'inline'
+              workingDirectory: '$(Build.SourcesDirectory)'
+              script: |
+                set -euo pipefail
+                npm run audit
+
+          - task: Bash@3
+            displayName: 'Run workspace boundary lint & .d.ts check'
+            inputs:
+              targetType: 'inline'
+              workingDirectory: '$(Build.SourcesDirectory)'
+              script: |
+                set -euo pipefail
+                npm run lint
+                if [ -f .agents/skills/nulweld-review/scripts/check-dts.mjs ]; then
+                  node .agents/skills/nulweld-review/scripts/check-dts.mjs
+                fi
+
+          - task: Bash@3
+            displayName: 'Run full test suite (node --test)'
+            inputs:
+              targetType: 'inline'
+              workingDirectory: '$(Build.SourcesDirectory)'
+              script: |
+                set -euo pipefail
+                npm test
+
+          - task: Bash@3
+            displayName: 'Run production build for all apps'
+            inputs:
+              targetType: 'inline'
+              workingDirectory: '$(Build.SourcesDirectory)'
+              script: |
+                set -euo pipefail
+                node packages/cli/nulweld.mjs run-many -t build --skip-cache
+
+          - task: Bash@3
+            displayName: 'Verify publishable package staging & tarball consumer E2E smoke test'
+            inputs:
+              targetType: 'inline'
+              workingDirectory: '$(Build.SourcesDirectory)'
+              script: |
+                set -euo pipefail
+                npm run smoke:pack
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish built demo website artifact'
+            inputs:
+              targetPath: '$(Build.SourcesDirectory)/dist/apps/demo'
+              artifact: 'nulweld-demo-dist'
+              publishLocation: 'pipeline'
+
+  # ── Stage 2: Release (main branch only; never runs on PRs) ──────────────────
+  - stage: Release
+    displayName: 'Release (Publish npm & Deploy Website)'
+    dependsOn: Verify
+    condition: |
+      and(
+        succeeded(),
+        ne(variables['Build.Reason'], 'PullRequest'),
+        eq(variables['Build.SourceBranch'], 'refs/heads/main')
+      )
+    jobs:
+      # ── Job 2A: Publish @nulweld/* + wrappers to public npm ─────────────────
+      - job: PublishNpm
+        displayName: 'Publish @nulweld/* Packages to Public npm'
+        timeoutInMinutes: 20
+        condition: |
+          and(
+            succeeded(),
+            eq('${{ parameters.publishPackages }}', 'true'),
+            or(
+              eq('${{ parameters.forcePublishPackages }}', 'true'),
+              eq(stageDependencies.Verify.Verify.outputs['detect.packagesChanged'], 'true')
+            )
+          )
+        variables:
+          - group: npm-secrets
+        steps:
+          - checkout: self
+            clean: true
+            displayName: 'Checkout repository'
+
+          - task: UseNode@1
+            displayName: 'Use Node.js $(nodeVersion)'
+            inputs:
+              version: '$(nodeVersion)'
+
+          - task: Bash@3
+            displayName: 'Publish packages to $(npmRegistry) in topological order'
+            inputs:
+              targetType: 'inline'
+              workingDirectory: '$(Build.SourcesDirectory)'
+              script: |
+                set -euo pipefail
+                UNEXPANDED_TOKEN='$''(NPM_TOKEN)'
+                if [ -z "${NPM_TOKEN:-}" ] || [ "${NPM_TOKEN}" = "$UNEXPANDED_TOKEN" ]; then
+                  echo "##vso[task.logissue type=error]NPM_TOKEN is missing. Add secret NPM_TOKEN to variable group 'npm-secrets'."
+                  exit 1
+                fi
+                if [ -z "${AGENT_TEMP_DIR:-}" ]; then
+                  echo "##vso[task.logissue type=error]AGENT_TEMP_DIR is missing."
+                  exit 1
+                fi
+                if [ -z "${NPM_REGISTRY:-}" ]; then
+                  echo "##vso[task.logissue type=error]NPM_REGISTRY must not be empty."
+                  exit 1
+                fi
+                case "$NPM_REGISTRY" in
+                  http://*|https://*) ;;
+                  *)
+                    echo "##vso[task.logissue type=error]Invalid NPM_REGISTRY: expected http:// or https:// URL."
+                    exit 1
+                    ;;
+                esac
+                if [[ "$NPM_REGISTRY" =~ [[:space:][:cntrl:]] ]]; then
+                  echo "##vso[task.logissue type=error]Invalid NPM_REGISTRY: must not contain whitespace or control characters."
+                  exit 1
+                fi
+                if [[ "$NPM_TOKEN" =~ [[:cntrl:]] ]]; then
+                  echo "##vso[task.logissue type=error]Invalid NPM_TOKEN: must not contain control characters."
+                  exit 1
+                fi
+
+                REGISTRY_NO_PROTO="${NPM_REGISTRY#https://}"
+                REGISTRY_NO_PROTO="${REGISTRY_NO_PROTO#http://}"
+                while [[ "$REGISTRY_NO_PROTO" == */ ]]; do
+                  REGISTRY_NO_PROTO="${REGISTRY_NO_PROTO%/}"
+                done
+                REGISTRY_AUTH_SCOPE="//${REGISTRY_NO_PROTO}/"
+
+                NPMRC_FILE="${AGENT_TEMP_DIR}/nulweld-publish.npmrc"
+                cleanup() { rm -f "$NPMRC_FILE"; }
+                trap cleanup EXIT
+
+                umask 077
+                printf 'registry=%s\n%s:_authToken=%s\n' "$NPM_REGISTRY" "$REGISTRY_AUTH_SCOPE" "$NPM_TOKEN" > "$NPMRC_FILE"
+
+                export NPM_CONFIG_USERCONFIG="$NPMRC_FILE"
+                node scripts/publish-packages.mjs \
+                  --publish \
+                  --skip-existing \
+                  --skip-smoke \
+                  --registry "$NPM_REGISTRY"
+            env:
+              NPM_TOKEN: $(NPM_TOKEN)
+              AGENT_TEMP_DIR: $(Agent.TempDirectory)
+              NPM_REGISTRY: $(npmRegistry)
+
+      # ── Job 2B: Deploy Nulweld website (`apps/demo`) to PM2 on 'Default' ───
+      - job: DeployDemo
+        displayName: 'Deploy Nulweld Website to PM2 (Default)'
+        timeoutInMinutes: 15
+        condition: |
+          and(
+            succeeded(),
+            eq('${{ parameters.deployDemo }}', 'true'),
+            or(
+              eq('${{ parameters.forceDeployDemo }}', 'true'),
+              eq(stageDependencies.Verify.Verify.outputs['detect.demoChanged'], 'true')
+            )
+          )
+        steps:
+          - checkout: self
+            clean: true
+            displayName: 'Checkout repository'
+
+          - task: UseNode@1
+            displayName: 'Use Node.js $(nodeVersion)'
+            inputs:
+              version: '$(nodeVersion)'
+
+          - task: Bash@3
+            displayName: 'Build & deploy apps/demo with PM2 (collision guard + health rollback)'
+            inputs:
+              targetType: 'inline'
+              workingDirectory: '$(Build.SourcesDirectory)'
+              script: |
+                set -euo pipefail
+                TARGET_DEPLOY_DIR="${DEMO_DEPLOY_DIR:-$HOME/apps/nulweld-demo}"
+                export PM2_APP_NAME
+                export PORT
+                export NODE_BIN="$(command -v node)"
+
+                bash scripts/deploy-demo.sh \
+                  --deploy-dir "$TARGET_DEPLOY_DIR" \
+                  --skip-pull
+            env:
+              DEMO_DEPLOY_DIR: $(demoDeployDir)
+              PM2_APP_NAME: $(demoAppName)
+              PORT: $(demoPort)

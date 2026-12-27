@@ -28,7 +28,13 @@ $brand-mark-size: 1.875rem !default;
   padding: $padding;
 }
 
-@mixin eyebrow($tracking: 0.06em) {
+@mixin glass-surface($bg: var(--background-basic-color-1), $pct: 84%) {
+  background: color-mix(in srgb, $bg $pct, transparent);
+  backdrop-filter: blur(16px) saturate(140%);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+}
+
+@mixin eyebrow($tracking: 0.08em) {
   font-size: var(--font-size-xs);
   font-weight: var(--font-weight-semibold);
   text-transform: uppercase;
@@ -49,8 +55,9 @@ $brand-mark-size: 1.875rem !default;
     background-color var(--transition-duration-medium) var(--transition-timing),
     border-color var(--transition-duration-medium) var(--transition-timing),
     color var(--transition-duration-medium) var(--transition-timing),
-    box-shadow var(--transition-duration-medium) var(--transition-timing),
-    transform var(--transition-duration-fast) var(--transition-timing);
+    box-shadow var(--transition-duration-normal) var(--transition-timing),
+    transform var(--transition-duration-normal) cubic-bezier(0.22, 1, 0.36, 1),
+    opacity var(--transition-duration-normal) var(--transition-timing);
 }
 
 @mixin respond-below($width) {

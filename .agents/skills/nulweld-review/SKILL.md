@@ -29,7 +29,7 @@ Invoke the matching read-only agents via `invoke_subagent` (never edit files dur
 - `review-server` — `packages/server/`
 - `review-cli` — `packages/cli/`, `scripts/pack-packages.mjs`
 - `review-admin-devtools` — `packages/admin/`, `packages/devtools/`
-- `review-ui-apps` — `packages/ui/`, `packages/styles/`, `apps/*`, `libs/*`
+- `review-ui-apps` — `packages/components/`, `packages/styles/`, `apps/*`, `libs/*`
 
 Pass each reviewer the exact file scope (diff files vs. full subsystem) and point to [references/security-checklist.md](./references/security-checklist.md) for cross-cutting exploit patterns.
 

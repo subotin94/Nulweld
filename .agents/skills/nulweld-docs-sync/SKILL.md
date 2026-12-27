@@ -15,7 +15,7 @@ Eliminate drift between runtime code and documentation across the monorepo.
 Inspect the real source of truth directly:
 1. **CLI commands & flags:** `packages/cli/nulweld.mjs` and `packages/cli/lib/{init,dev-server,builder,runner,generate,db,audit}.mjs`.
 2. **Packages & exports:** all `packages/*/package.json` (`name`, `exports`, `bin`, `peerDependencies`) and `packages/*/index.d.ts`.
-3. **UI component count & names:** `packages/ui/index.js` and `packages/ui/components/`.
+3. **UI component count & names:** `packages/components/index.js` and `packages/components/components/`.
 4. **Workspace layout & scripts:** `package.json`, `nulweld.json`, `apps/*/project.json`, `libs/*/project.json`.
 5. **Realtime / Auth endpoints:** `apps/erp-api/` (`?ticket=` vs `?token=`, ports, default flags).
 

@@ -464,7 +464,61 @@ function registerPackageExports(pkgName, realPkgDir, realNodeModules, pkgJson, i
             hasDisabledSubpath = true;
             continue;
           }
-          if (!subKey.startsWith('./') || subKey.includes('*')) continue;
+          if (!subKey.startsWith('./')) continue;
+          if (subKey.includes('*')) {
+            // Support directory prefix wildcards such as `"./components/*": "./components/*"`
+            if (subKey.endsWith('/*') && subKey.indexOf('*') === subKey.length - 1) {
+              const staticPrefix = subKey.slice(0, -2);
+              if (!isValidExportSubpathKey(staticPrefix)) {
+                warnings.push(`Skipped unsafe export subpath "${subKey}" in package "${pkgName}".`);
+                continue;
+              }
+              const subPrefix = subKey.slice(2, -1); // e.g. "components/"
+              const wcRes = resolveExportCondition(subVal, {
+                isModuleType: isModuleType || typeof subVal === 'string',
+              });
+              if (
+                wcRes.target &&
+                typeof wcRes.target === 'string' &&
+                wcRes.target.endsWith('/*') &&
+                wcRes.target.indexOf('*') === wcRes.target.length - 1 &&
+                !wcRes.target.includes('\0') &&
+                !wcRes.target.includes('\\') &&
+                !isCjsExtension(wcRes.target)
+              ) {
+                const dirRel = wcRes.target.slice(0, -2) || '.';
+                const absDir = path.resolve(realPkgDir, dirRel);
+                try {
+                  if (isInsideDir(absDir, realPkgDir)) {
+                    const realSubDir = fs.realpathSync(absDir);
+                    if (
+                      isInsideDir(realSubDir, realPkgDir) &&
+                      isInsideDir(realSubDir, realNodeModules) &&
+                      fs.statSync(realSubDir).isDirectory()
+                    ) {
+                      const relDirPosix = path.relative(realPkgDir, realSubDir).split(path.sep).join('/');
+                      if (
+                        relDirPosix &&
+                        relDirPosix
+                          .split('/')
+                          .some((seg) => !seg || seg === '.' || seg === '..' || seg.startsWith('.'))
+                      ) {
+                        continue;
+                      }
+                      const fullSpecPrefix = `${pkgName}/${subPrefix}`;
+                      if (!FORBIDDEN_KEYS.has(fullSpecPrefix)) {
+                        imports[fullSpecPrefix] = relDirPosix
+                          ? `${NPM_PREFIX}${pkgName}/${relDirPosix}/`
+                          : `${NPM_PREFIX}${pkgName}/`;
+                        registeredAny = true;
+                      }
+                    }
+                  }
+                } catch {}
+              }
+            }
+            continue;
+          }
           if (!isValidExportSubpathKey(subKey)) {
             warnings.push(`Skipped unsafe export subpath "${subKey}" in package "${pkgName}".`);
             continue;
@@ -671,6 +725,16 @@ export function discoverNpmImports(appDir, options = {}) {
         for (const childDep of Object.keys(pkgJson.dependencies)) {
           if (!visited.has(childDep)) {
             queue.push({ name: childDep, parentDir: realPkgDir, depth: depth + 1 });
+          }
+        }
+      }
+      // Also traverse installed peerDependencies (e.g. npm v7+ auto-installed @nulweld/web & @nulweld/styles)
+      if (pkgJson.peerDependencies && typeof pkgJson.peerDependencies === 'object') {
+        for (const peerDep of Object.keys(pkgJson.peerDependencies)) {
+          if (visited.has(peerDep) || !isValidPackageName(peerDep)) continue;
+          const peerDir = locatePackageDir(peerDep, realPkgDir, nodeModulesDir, realNodeModules);
+          if (peerDir) {
+            queue.push({ name: peerDep, parentDir: realPkgDir, depth: depth + 1 });
           }
         }
       }

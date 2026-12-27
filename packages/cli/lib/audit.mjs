@@ -47,7 +47,7 @@ function isClientSubdir(relPath) {
 /**
  * Determines whether a file is allowed to import `node:*` built-ins:
  * - Strictly FORBIDDEN in browser-only packages (`packages/core`, `router`, `i18n`, `http`, `schema`,
- *   `ui`, `styles` runtime, `demo/`, `demo-fullstack/web/`, and any `packages/∗/client/`).
+ *   `components`, `styles` runtime, `demo/`, `demo-fullstack/web/`, and any `packages/∗/client/`).
  * - ALLOWED in Node-side backend packages (`packages/orm/`, `packages/server/`, `packages/cli/`,
  *   `packages/devtools/` server files, `packages/admin/` server files, `demo-fullstack/server/`,
  *   `server/`, `tests/`), and standalone `.mjs`/`.mts`/`.cjs`/`.cts` Node scripts outside browser dirs.
@@ -177,7 +177,805 @@ function isMinimumNode24Range(range) {
   return Number(match[1]) >= 24;
 }
 
-function validateZeroDepPackageJson(fullPath, relPath, violations) {
+const OFFICIAL_FIRST_PARTY_NULWELD_PACKAGES = new Set([
+  'nulweld',
+  'create-nulweld',
+  '@nulweld/web',
+  '@nulweld/router',
+  '@nulweld/i18n',
+  '@nulweld/http',
+  '@nulweld/schema',
+  '@nulweld/orm',
+  '@nulweld/server',
+  '@nulweld/devtools',
+  '@nulweld/admin',
+  '@nulweld/styles',
+  '@nulweld/components',
+  '@nulweld/cli',
+]);
+
+const SEMVER_X = '(?:0|[1-9]\\d*|x|X|\\*)';
+const SEMVER_PRERELEASE =
+  '(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?';
+const SEMVER_BUILD = '(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?';
+const PLAIN_SEMVER_RE = new RegExp(
+  `^(?:\\*|[xX]|${SEMVER_X}(?:\\.${SEMVER_X}(?:\\.${SEMVER_X}${SEMVER_PRERELEASE}${SEMVER_BUILD})?)?)$`,
+);
+const SINGLE_SEMVER_COMPARATOR_RE = new RegExp(
+  `^(?:\\*|[xX]|(?:\\^|~|>=|<=|>|<|=)?${SEMVER_X}(?:\\.${SEMVER_X}(?:\\.${SEMVER_X}${SEMVER_PRERELEASE}${SEMVER_BUILD})?)?)$`,
+);
+const EXACT_SEMVER_RE = new RegExp(
+  `^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)${SEMVER_PRERELEASE}${SEMVER_BUILD}$`,
+);
+
+function isFirstPartyNulweldPackage(name) {
+  return typeof name === 'string' && OFFICIAL_FIRST_PARTY_NULWELD_PACKAGES.has(name);
+}
+
+function isValidExactSemver(version) {
+  return typeof version === 'string' && version.length <= 128 && EXACT_SEMVER_RE.test(version.trim());
+}
+
+function isValidCleanSemverRange(spec) {
+  if (typeof spec !== 'string') return false;
+  const trimmed = spec.trim();
+  if (!trimmed || trimmed.length > 128) return false;
+  if (/[:/\\@#?\0\r\n]/.test(trimmed)) return false;
+  const orParts = trimmed.split('||');
+  for (const rawBranch of orParts) {
+    const branch = rawBranch.trim();
+    if (!branch) return false;
+    if (/\s-\s/.test(branch)) {
+      const bounds = branch.split(/\s+-\s+/);
+      if (bounds.length !== 2) return false;
+      if (!PLAIN_SEMVER_RE.test(bounds[0].trim()) || !PLAIN_SEMVER_RE.test(bounds[1].trim())) {
+        return false;
+      }
+      continue;
+    }
+    const tokens = branch.split(/\s+/);
+    for (const tok of tokens) {
+      if (!SINGLE_SEMVER_COMPARATOR_RE.test(tok)) return false;
+    }
+  }
+  return true;
+}
+
+function isAllowedLockfileResolvedUrl(expectedPkgName, resolved) {
+  if (typeof resolved !== 'string' || !resolved.trim()) return false;
+  let parsed;
+  try {
+    parsed = new URL(resolved);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(parsed.pathname);
+  } catch {
+    return false;
+  }
+  if (decodedPath.includes('..') || decodedPath.includes('\\') || decodedPath.includes('\0')) {
+    return false;
+  }
+  const shortName = expectedPkgName.startsWith('@nulweld/')
+    ? expectedPkgName.slice('@nulweld/'.length)
+    : expectedPkgName;
+  const marker = '/-/';
+  const markerIdx = decodedPath.lastIndexOf(marker);
+  if (markerIdx === -1) return false;
+  const beforeMarker = decodedPath.slice(0, markerIdx);
+  const fileName = decodedPath.slice(markerIdx + marker.length);
+  if (fileName.includes('/') || !fileName.endsWith('.tgz')) return false;
+  const expectedPrefix = `${shortName}-`;
+  if (!fileName.startsWith(expectedPrefix)) return false;
+  const verPart = fileName.slice(expectedPrefix.length, -4);
+  if (!isValidExactSemver(verPart)) return false;
+  if (!beforeMarker.endsWith(`/${expectedPkgName}`)) return false;
+  return true;
+}
+
+const CMD_SHIM_RE =
+  /^@ECHO off\r?\nGOTO start\r?\n:find_dp0\r?\nSET dp0=%~dp0\r?\nEXIT \/b\r?\n:start\r?\nSETLOCAL\r?\nCALL :find_dp0\r?\n(?:(?:\r?\n|IF EXIST "%dp0%\\node\.exe" \(\r?\n|  SET "_prog=%dp0%\\node\.exe"\r?\n|\) ELSE \(\r?\n|  SET "_prog=node"\r?\n|  SET PATHEXT=%PATHEXT:;\.JS;=;%\r?\n|\)\r?\n)*)endLocal & goto #_undefined_# 2>NUL \|\| title %COMSPEC% & "%_prog%"\s+"%dp0%\\([^"\r\n]+)"\s+%\*\r?\n?$/;
+const PS1_SHIM_RE =
+  /^#!\/usr\/bin\/env pwsh\r?\n\$basedir=Split-Path \$MyInvocation\.MyCommand\.Definition -Parent\r?\n[\r\n]+\$exe=""\r?\nif \(\$PSVersionTable\.PSVersion -lt "6\.0" -or \$IsWindows\) \{\r?\n(?:  #[^\r\n]*\r?\n)*  \$exe="\.exe"\r?\n\}\r?\n\$ret=0\r?\nif \(Test-Path "\$basedir\/node(?:\$exe|\.exe)?"\) \{\r?\n(?:  #[^\r\n]*\r?\n)*  if \(\$MyInvocation\.ExpectingInput\) \{\r?\n    \$input \| & "\$basedir\/node(?:\$exe|\.exe)?"\s+"\$basedir\/([^"\r\n]+)" \$args\r?\n  \} else \{\r?\n    & "\$basedir\/node(?:\$exe|\.exe)?"\s+"\$basedir\/([^"\r\n]+)" \$args\r?\n  \}\r?\n  \$ret=\$LASTEXITCODE\r?\n\} else \{\r?\n(?:  #[^\r\n]*\r?\n)*  if \(\$MyInvocation\.ExpectingInput\) \{\r?\n    \$input \| & "node(?:\$exe|\.exe)?"\s+"\$basedir\/([^"\r\n]+)" \$args\r?\n  \} else \{\r?\n    & "node(?:\$exe|\.exe)?"\s+"\$basedir\/([^"\r\n]+)" \$args\r?\n  \}\r?\n  \$ret=\$LASTEXITCODE\r?\n\}\r?\nexit \$ret\r?\n?$/;
+const SH_SHIM_RE =
+  /^#!\/bin\/sh\r?\nbasedir=\$\(dirname "\$\(echo "\$0" \| sed -e 's,\\\\,\/,g'\)"\)\r?\n\r?\ncase `uname` in\r?\n    \*CYGWIN\*\|\*MINGW\*\|\*MSYS\*\)\r?\n        if command -v cygpath > \/dev\/null 2>&1; then\r?\n            basedir=`cygpath -w "\$basedir"`\r?\n        fi\r?\n    ;;\r?\nesac\r?\n\r?\nif \[ -x "\$basedir\/node(?:\.exe)?" \]; then\r?\n  exec "\$basedir\/node(?:\.exe)?"\s+"\$basedir\/([^"\r\n]+)" "\$@"\r?\nelse ?\r?\n  exec node\s+"\$basedir\/([^"\r\n]+)" "\$@"\r?\nfi\r?\n?$/;
+
+function isForbiddenBooleanBundleField(field, val) {
+  return val === true && (field === 'bundledDependencies' || field === 'bundleDependencies');
+}
+
+function validatePeerDependenciesMap(peerDeps, filePath, violations, contextPrefix = '') {
+  if (!peerDeps || typeof peerDeps !== 'object' || Array.isArray(peerDeps)) return;
+  for (const [peer, peerRange] of Object.entries(peerDeps)) {
+    if (!peer.startsWith('@nulweld/') || !isFirstPartyNulweldPackage(peer)) {
+      violations.push({
+        type: 'external_peer_dependency',
+        file: filePath,
+        specifier: peer,
+        message: `Non-official peerDependency "${peer}" in ${contextPrefix}${filePath}`,
+      });
+    } else if (!isValidCleanSemverRange(peerRange)) {
+      violations.push({
+        type: 'external_peer_dependency',
+        file: filePath,
+        specifier: `${peer}@${typeof peerRange === 'string' ? peerRange : JSON.stringify(peerRange)}`,
+        message: `Forbidden non-semver peerDependency "${peer}": ${JSON.stringify(peerRange)} in ${contextPrefix}${filePath}`,
+      });
+    }
+  }
+}
+
+function validatePnpmOverrides(manifestObj, filePath, violations, contextPrefix = '') {
+  if (!manifestObj?.pnpm || typeof manifestObj.pnpm !== 'object' || Array.isArray(manifestObj.pnpm)) return;
+  const pnpmOverrides = manifestObj.pnpm.overrides;
+  if (pnpmOverrides && typeof pnpmOverrides === 'object' && !Array.isArray(pnpmOverrides) && Object.keys(pnpmOverrides).length > 0) {
+    violations.push({
+      type: 'external_dependency',
+      file: filePath,
+      field: 'pnpm.overrides',
+      message: `Forbidden non-empty "pnpm.overrides" (${Object.keys(pnpmOverrides).join(', ')}) in ${contextPrefix}${filePath}`,
+    });
+  }
+}
+
+function isInsideAuditedFirstPartyPackage(auditedPkgRealDirs, realTarget) {
+  for (const pkgRealDir of auditedPkgRealDirs) {
+    if (isPathInside(pkgRealDir, realTarget)) return true;
+  }
+  return false;
+}
+
+function extractNpmShimTargetRel(entryName, filePath) {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() || stat.size === 0 || stat.size > 4096) return null;
+  let content;
+  try {
+    content = fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+  const lower = entryName.toLowerCase();
+  if (lower.endsWith('.cmd')) {
+    const m = CMD_SHIM_RE.exec(content);
+    return m ? m[1].replace(/\\/g, '/') : null;
+  }
+  if (lower.endsWith('.ps1')) {
+    const m = PS1_SHIM_RE.exec(content);
+    if (!m) return null;
+    const targets = [m[1], m[2], m[3], m[4]].map((t) => t.replace(/\\/g, '/'));
+    return targets.every((t) => t === targets[0]) ? targets[0] : null;
+  }
+  if (!path.extname(entryName)) {
+    const m = SH_SHIM_RE.exec(content);
+    if (!m) return null;
+    const t1 = m[1].replace(/\\/g, '/');
+    const t2 = m[2].replace(/\\/g, '/');
+    return t1 === t2 ? t1 : null;
+  }
+  return null;
+}
+
+function auditNodeModulesBinDir(binDirPath, binRelPath, realNodeModules, auditedPkgRealDirs, violations) {
+  let realBinDir;
+  try {
+    realBinDir = fs.realpathSync(binDirPath);
+    if (!fs.statSync(realBinDir).isDirectory() || !isPathInside(realNodeModules, realBinDir)) {
+      violations.push({
+        type: 'node_modules',
+        file: binRelPath,
+        message: `Invalid or escaping node_modules/.bin directory at ${binRelPath}`,
+      });
+      return;
+    }
+  } catch {
+    violations.push({
+      type: 'node_modules',
+      file: binRelPath,
+      message: `Unreadable or broken node_modules/.bin directory at ${binRelPath}`,
+    });
+    return;
+  }
+
+  const binEntries = fs.readdirSync(realBinDir, { withFileTypes: true });
+  for (const entry of binEntries) {
+    const lowerName = entry.name.toLowerCase();
+    const childPath = path.join(realBinDir, entry.name);
+    const childRel = `${binRelPath}/${entry.name}`;
+
+    if (lowerName === 'node_modules') {
+      violations.push({
+        type: 'node_modules',
+        file: childRel,
+        message: `Forbidden nested node_modules found inside ${binRelPath} at ${childRel}`,
+      });
+      continue;
+    }
+
+    if (entry.isSymbolicLink()) {
+      let realTarget;
+      try {
+        realTarget = fs.realpathSync(childPath);
+      } catch {
+        violations.push({
+          type: 'node_modules',
+          file: childRel,
+          message: `Broken symlink found in ${binRelPath} at ${childRel}`,
+        });
+        continue;
+      }
+      if (!isPathInside(realNodeModules, realTarget)) {
+        violations.push({
+          type: 'node_modules',
+          file: childRel,
+          message: `Symlink in ${binRelPath} escapes node_modules boundary: ${childRel}`,
+        });
+        continue;
+      }
+      let targetIsFile = false;
+      try {
+        targetIsFile = fs.statSync(realTarget).isFile();
+      } catch {}
+      if (!targetIsFile || !isInsideAuditedFirstPartyPackage(auditedPkgRealDirs, realTarget)) {
+        violations.push({
+          type: 'node_modules',
+          file: childRel,
+          message: `Entry in ${binRelPath} does not resolve to an audited first-party Nulweld package: ${childRel}`,
+        });
+      }
+      continue;
+    }
+
+    if (entry.isDirectory()) {
+      violations.push({
+        type: 'node_modules',
+        file: childRel,
+        message: `Forbidden directory found inside ${binRelPath}: ${childRel}`,
+      });
+      continue;
+    }
+
+    if (entry.isFile()) {
+      const targetRel = extractNpmShimTargetRel(entry.name, childPath);
+      if (!targetRel) {
+        violations.push({
+          type: 'node_modules',
+          file: childRel,
+          message: `Unverified executable or non-shim file in ${binRelPath} does not target an audited first-party Nulweld package: ${childRel}`,
+        });
+        continue;
+      }
+      const candidateTarget = path.resolve(realBinDir, targetRel);
+      let realTarget;
+      try {
+        realTarget = fs.realpathSync(candidateTarget);
+      } catch {
+        violations.push({
+          type: 'node_modules',
+          file: childRel,
+          message: `Shim in ${binRelPath} points to missing target "${targetRel}": ${childRel}`,
+        });
+        continue;
+      }
+      if (!isPathInside(realNodeModules, realTarget)) {
+        violations.push({
+          type: 'node_modules',
+          file: childRel,
+          message: `Shim in ${binRelPath} escapes node_modules boundary: ${childRel}`,
+        });
+        continue;
+      }
+      let targetIsFile = false;
+      try {
+        targetIsFile = fs.statSync(realTarget).isFile();
+      } catch {}
+      if (!targetIsFile || !isInsideAuditedFirstPartyPackage(auditedPkgRealDirs, realTarget)) {
+        violations.push({
+          type: 'node_modules',
+          file: childRel,
+          message: `Shim in ${binRelPath} does not resolve inside an audited first-party Nulweld package: ${childRel}`,
+        });
+      }
+      continue;
+    }
+
+    violations.push({
+      type: 'node_modules',
+      file: childRel,
+      message: `Unsupported entry found inside ${binRelPath}: ${childRel}`,
+    });
+  }
+}
+
+function auditInstalledNulweldPackage(pkgDirPath, expectedPkgName, pkgRelPath, realNodeModules, violations) {
+  let realPkgDir;
+  try {
+    realPkgDir = fs.realpathSync(pkgDirPath);
+    if (!fs.statSync(realPkgDir).isDirectory()) {
+      violations.push({
+        type: 'node_modules',
+        file: pkgRelPath,
+        message: `Installed first-party entry "${pkgRelPath}" is not a directory`,
+      });
+      return null;
+    }
+  } catch {
+    violations.push({
+      type: 'node_modules',
+      file: pkgRelPath,
+      message: `Installed first-party entry "${pkgRelPath}" is unreadable or a broken symlink`,
+    });
+    return null;
+  }
+
+  if (!isPathInside(realNodeModules, realPkgDir)) {
+    violations.push({
+      type: 'node_modules',
+      file: pkgRelPath,
+      message: `Installed package "${pkgRelPath}" escapes workspace node_modules via symlink`,
+    });
+    return null;
+  }
+
+  const pkgJsonPath = path.join(realPkgDir, 'package.json');
+  const safePkgJsonPath = validateSafeDiskPath(realPkgDir, pkgJsonPath);
+  if (!safePkgJsonPath || !fs.existsSync(safePkgJsonPath) || !fs.statSync(safePkgJsonPath).isFile()) {
+    violations.push({
+      type: 'node_modules',
+      file: `${pkgRelPath}/package.json`,
+      message: `Installed package "${pkgRelPath}" is missing a valid package.json inside node_modules`,
+    });
+    return null;
+  }
+
+  let pkg;
+  try {
+    pkg = JSON.parse(fs.readFileSync(safePkgJsonPath, 'utf8'));
+  } catch (err) {
+    violations.push({
+      type: 'invalid_manifest',
+      file: `${pkgRelPath}/package.json`,
+      message: `Invalid JSON in ${pkgRelPath}/package.json: ${err.message}`,
+    });
+    return null;
+  }
+
+  if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
+    violations.push({
+      type: 'invalid_manifest',
+      file: `${pkgRelPath}/package.json`,
+      message: `Installed package.json must be a JSON object: ${pkgRelPath}/package.json`,
+    });
+    return null;
+  }
+
+  let isAuthenticFirstParty = true;
+  if (pkg.name !== expectedPkgName || !isFirstPartyNulweldPackage(pkg.name)) {
+    isAuthenticFirstParty = false;
+    violations.push({
+      type: 'node_modules',
+      file: `${pkgRelPath}/package.json`,
+      message: `Installed package at ${pkgRelPath} declares mismatched or non-first-party name ${JSON.stringify(pkg.name)} (expected "${expectedPkgName}")`,
+    });
+  }
+
+  for (const field of FORBIDDEN_DEP_FIELDS) {
+    const val = pkg[field];
+    if (isForbiddenBooleanBundleField(field, val)) {
+      violations.push({
+        type: 'external_dependency',
+        file: `${pkgRelPath}/package.json`,
+        field,
+        message: `Installed first-party package ${pkgRelPath} declares forbidden "${field}": true`,
+      });
+    } else if (Array.isArray(val) && val.length > 0) {
+      violations.push({
+        type: 'external_dependency',
+        file: `${pkgRelPath}/package.json`,
+        field,
+        message: `Installed first-party package ${pkgRelPath} declares forbidden "${field}" (${val.join(', ')})`,
+      });
+    } else if (val && typeof val === 'object' && Object.keys(val).length > 0) {
+      violations.push({
+        type: 'external_dependency',
+        file: `${pkgRelPath}/package.json`,
+        field,
+        message: `Installed first-party package ${pkgRelPath} declares forbidden "${field}" (${Object.keys(val).join(', ')})`,
+      });
+    }
+  }
+
+  validatePnpmOverrides(pkg, `${pkgRelPath}/package.json`, violations, 'installed package ');
+
+  if (pkg.scripts && typeof pkg.scripts === 'object') {
+    for (const scriptName of FORBIDDEN_INSTALL_SCRIPTS) {
+      if (Object.prototype.hasOwnProperty.call(pkg.scripts, scriptName)) {
+        violations.push({
+          type: 'forbidden_install_script',
+          file: `${pkgRelPath}/package.json`,
+          script: scriptName,
+          message: `Forbidden lifecycle install script "${scriptName}" in installed package ${pkgRelPath}/package.json`,
+        });
+      }
+    }
+  }
+
+  validatePeerDependenciesMap(pkg.peerDependencies, `${pkgRelPath}/package.json`, violations, 'installed package ');
+
+  const visitedRealDirs = new Set([realPkgDir]);
+  function inspectSubtree(currentDir) {
+    let entries;
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const lowerName = entry.name.toLowerCase();
+      const childPath = path.join(currentDir, entry.name);
+      const childRel = `${pkgRelPath}/${toPosix(path.relative(realPkgDir, childPath))}`;
+      if (lowerName === 'node_modules') {
+        violations.push({
+          type: 'node_modules',
+          file: childRel,
+          message: `Forbidden nested node_modules found inside installed package at ${childRel}`,
+        });
+        continue;
+      }
+      if (entry.isSymbolicLink()) {
+        let realTarget;
+        try {
+          realTarget = fs.realpathSync(childPath);
+        } catch {
+          violations.push({
+            type: 'node_modules',
+            file: childRel,
+            message: `Broken symlink found inside installed package at ${childRel}`,
+          });
+          continue;
+        }
+        if (!isPathInside(realPkgDir, realTarget) || !isPathInside(realNodeModules, realTarget)) {
+          violations.push({
+            type: 'node_modules',
+            file: childRel,
+            message: `Symlink escaping installed package boundary found at ${childRel}`,
+          });
+          continue;
+        }
+        try {
+          if (fs.statSync(realTarget).isDirectory() && !visitedRealDirs.has(realTarget)) {
+            visitedRealDirs.add(realTarget);
+            inspectSubtree(realTarget);
+          }
+        } catch {}
+        continue;
+      }
+      if (entry.isDirectory()) {
+        let realSub;
+        try {
+          realSub = fs.realpathSync(childPath);
+        } catch {
+          continue;
+        }
+        if (!visitedRealDirs.has(realSub)) {
+          visitedRealDirs.add(realSub);
+          inspectSubtree(realSub);
+        }
+      } else if (entry.isFile() && lowerName === 'package.json' && currentDir !== realPkgDir) {
+        let subPkg;
+        try {
+          subPkg = JSON.parse(fs.readFileSync(childPath, 'utf8'));
+        } catch (err) {
+          violations.push({
+            type: 'invalid_manifest',
+            file: childRel,
+            message: `Invalid JSON in nested manifest ${childRel}: ${err.message}`,
+          });
+          continue;
+        }
+        if (!subPkg || typeof subPkg !== 'object' || Array.isArray(subPkg)) {
+          violations.push({
+            type: 'invalid_manifest',
+            file: childRel,
+            message: `Nested manifest must be a JSON object: ${childRel}`,
+          });
+          continue;
+        }
+        if (subPkg.scripts && typeof subPkg.scripts === 'object') {
+          for (const scriptName of FORBIDDEN_INSTALL_SCRIPTS) {
+            if (Object.prototype.hasOwnProperty.call(subPkg.scripts, scriptName)) {
+              violations.push({
+                type: 'forbidden_install_script',
+                file: childRel,
+                script: scriptName,
+                message: `Forbidden lifecycle install script "${scriptName}" in ${childRel}`,
+              });
+            }
+          }
+        }
+        for (const field of FORBIDDEN_DEP_FIELDS) {
+          const val = subPkg[field];
+          const hasDeps =
+            isForbiddenBooleanBundleField(field, val) ||
+            (Array.isArray(val) && val.length > 0) ||
+            (val && typeof val === 'object' && Object.keys(val).length > 0);
+          if (hasDeps) {
+            violations.push({
+              type: 'external_dependency',
+              file: childRel,
+              field,
+              message: `Forbidden non-empty "${field}" in nested manifest ${childRel}`,
+            });
+          }
+        }
+        validatePnpmOverrides(subPkg, childRel, violations, 'nested manifest ');
+        validatePeerDependenciesMap(subPkg.peerDependencies, childRel, violations, 'nested manifest ');
+      }
+    }
+  }
+  inspectSubtree(realPkgDir);
+  return isAuthenticFirstParty ? realPkgDir : null;
+}
+
+function validateAllowedNpmPackageLock(fullPath, relPath, violations) {
+  let lockData;
+  try {
+    lockData = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+  } catch (err) {
+    violations.push({
+      type: 'forbidden_lockfile',
+      file: relPath,
+      message: `Invalid JSON in ${relPath}: ${err.message}`,
+    });
+    return;
+  }
+
+  if (!lockData || typeof lockData !== 'object' || Array.isArray(lockData)) {
+    violations.push({
+      type: 'forbidden_lockfile',
+      file: relPath,
+      message: `Invalid ${relPath}: expected a JSON object`,
+    });
+    return;
+  }
+
+  if (!lockData.packages || typeof lockData.packages !== 'object' || Array.isArray(lockData.packages)) {
+    violations.push({
+      type: 'forbidden_lockfile',
+      file: relPath,
+      message: `Invalid ${relPath}: expected a lockfileVersion 2/3 "packages" map under --allow-nulweld-npm`,
+    });
+    return;
+  }
+
+  for (const [pkgKey, entry] of Object.entries(lockData.packages)) {
+    if (pkgKey === '') {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        violations.push({
+          type: 'forbidden_lockfile',
+          file: relPath,
+          message: `Malformed root lockfile entry "" in ${relPath}`,
+        });
+        continue;
+      }
+      if (entry.hasInstallScript) {
+        violations.push({
+          type: 'forbidden_install_script',
+          file: relPath,
+          message: `Root entry in ${relPath} sets hasInstallScript: true`,
+        });
+      }
+      for (const depField of ['dependencies', 'devDependencies']) {
+        const deps = entry[depField];
+        if (deps && typeof deps === 'object' && !Array.isArray(deps)) {
+          for (const [depName, depSpec] of Object.entries(deps)) {
+            if (!isFirstPartyNulweldPackage(depName) || !isValidCleanSemverRange(depSpec)) {
+              violations.push({
+                type: 'forbidden_lockfile',
+                file: relPath,
+                specifier: depName,
+                message: `Disallowed root ${depField} entry "${depName}": ${JSON.stringify(depSpec)} in ${relPath}`,
+              });
+            }
+          }
+        }
+      }
+      for (const forbiddenField of ['optionalDependencies', 'bundledDependencies', 'bundleDependencies', 'overrides']) {
+        const val = entry[forbiddenField];
+        const hasDisallowed =
+          isForbiddenBooleanBundleField(forbiddenField, val) ||
+          (Array.isArray(val) && val.length > 0) ||
+          (val && typeof val === 'object' && Object.keys(val).length > 0);
+        if (hasDisallowed) {
+          violations.push({
+            type: 'external_dependency',
+            file: relPath,
+            field: forbiddenField,
+            message: `Root lockfile entry "" declares forbidden "${forbiddenField}" in ${relPath}`,
+          });
+        }
+      }
+      validatePnpmOverrides(entry, relPath, violations, 'root lockfile entry of ');
+      validatePeerDependenciesMap(entry.peerDependencies, relPath, violations, 'root lockfile entry of ');
+      continue;
+    }
+
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      violations.push({
+        type: 'forbidden_lockfile',
+        file: relPath,
+        message: `Malformed lockfile package entry "${pkgKey}" in ${relPath}`,
+      });
+      continue;
+    }
+
+    if (!pkgKey.startsWith('node_modules/')) {
+      violations.push({
+        type: 'forbidden_lockfile',
+        file: relPath,
+        message: `Disallowed non-node_modules lockfile package entry "${pkgKey}" in ${relPath}`,
+      });
+      continue;
+    }
+
+    const pathPkgName = pkgKey.slice('node_modules/'.length);
+    if (pathPkgName.includes('node_modules/') || !isFirstPartyNulweldPackage(pathPkgName)) {
+      violations.push({
+        type: 'forbidden_lockfile',
+        file: relPath,
+        specifier: pathPkgName,
+        message: `Forbidden third-party or nested package "${pkgKey}" in ${relPath} (--allow-nulweld-npm permits only official first-party Nulweld packages)`,
+      });
+      continue;
+    }
+
+    if (entry.name !== undefined && (typeof entry.name !== 'string' || entry.name !== pathPkgName || !isFirstPartyNulweldPackage(entry.name))) {
+      violations.push({
+        type: 'forbidden_lockfile',
+        file: relPath,
+        specifier: String(entry.name),
+        message: `Aliased or mismatched package name ${JSON.stringify(entry.name)} under "${pkgKey}" in ${relPath}`,
+      });
+    }
+
+    if (entry.hasInstallScript) {
+      violations.push({
+        type: 'forbidden_install_script',
+        file: relPath,
+        specifier: pathPkgName,
+        message: `Forbidden hasInstallScript: true on "${pkgKey}" in ${relPath}`,
+      });
+    }
+
+    if (entry.link) {
+      violations.push({
+        type: 'forbidden_lockfile',
+        file: relPath,
+        specifier: pathPkgName,
+        message: `Disallowed linked package entry "${pkgKey}" in ${relPath}`,
+      });
+    }
+
+    if (entry.version !== undefined && !isValidExactSemver(entry.version)) {
+      violations.push({
+        type: 'forbidden_lockfile',
+        file: relPath,
+        specifier: pathPkgName,
+        message: `Disallowed non-semver version ${JSON.stringify(entry.version)} on "${pkgKey}" in ${relPath}`,
+      });
+    }
+
+    if (entry.resolved !== undefined && !isAllowedLockfileResolvedUrl(pathPkgName, entry.resolved)) {
+      violations.push({
+        type: 'forbidden_lockfile',
+        file: relPath,
+        specifier: String(entry.resolved),
+        message: `Disallowed resolved URL ${JSON.stringify(entry.resolved)} for "${pkgKey}" in ${relPath}`,
+      });
+    }
+
+    for (const depField of ['dependencies', 'devDependencies', 'optionalDependencies', 'bundledDependencies', 'bundleDependencies', 'overrides']) {
+      const deps = entry[depField];
+      const hasDeps =
+        isForbiddenBooleanBundleField(depField, deps) ||
+        (Array.isArray(deps) && deps.length > 0) ||
+        (deps && typeof deps === 'object' && Object.keys(deps).length > 0);
+      if (hasDeps) {
+        violations.push({
+          type: 'external_dependency',
+          file: relPath,
+          field: depField,
+          specifier: pathPkgName,
+          message: `Lockfile entry "${pkgKey}" declares forbidden "${depField}" in ${relPath}`,
+        });
+      }
+    }
+
+    validatePnpmOverrides(entry, relPath, violations, `lockfile entry "${pkgKey}" in `);
+    validatePeerDependenciesMap(entry.peerDependencies, relPath, violations, `lockfile entry "${pkgKey}" in `);
+  }
+
+  if (lockData.dependencies && typeof lockData.dependencies === 'object' && !Array.isArray(lockData.dependencies)) {
+    for (const [depName, depEntry] of Object.entries(lockData.dependencies)) {
+      if (!isFirstPartyNulweldPackage(depName)) {
+        violations.push({
+          type: 'forbidden_lockfile',
+          file: relPath,
+          specifier: depName,
+          message: `Forbidden third-party dependency "${depName}" in ${relPath}`,
+        });
+        continue;
+      }
+      if (!depEntry || typeof depEntry !== 'object' || Array.isArray(depEntry)) continue;
+      if (depEntry.hasInstallScript) {
+        violations.push({
+          type: 'forbidden_install_script',
+          file: relPath,
+          specifier: depName,
+          message: `Forbidden hasInstallScript: true on "${depName}" in ${relPath}`,
+        });
+      }
+      if (depEntry.version !== undefined && !isValidExactSemver(depEntry.version)) {
+        violations.push({
+          type: 'forbidden_lockfile',
+          file: relPath,
+          specifier: depName,
+          message: `Disallowed version ${JSON.stringify(depEntry.version)} on "${depName}" in ${relPath}`,
+        });
+      }
+      if (depEntry.resolved !== undefined && !isAllowedLockfileResolvedUrl(depName, depEntry.resolved)) {
+        violations.push({
+          type: 'forbidden_lockfile',
+          file: relPath,
+          specifier: String(depEntry.resolved),
+          message: `Disallowed resolved URL ${JSON.stringify(depEntry.resolved)} on "${depName}" in ${relPath}`,
+        });
+      }
+      if (depEntry.dependencies && typeof depEntry.dependencies === 'object' && Object.keys(depEntry.dependencies).length > 0) {
+        violations.push({
+          type: 'external_dependency',
+          file: relPath,
+          specifier: depName,
+          message: `Nested dependencies under "${depName}" are not allowed in ${relPath}`,
+        });
+      }
+      if (depEntry.requires && typeof depEntry.requires === 'object' && !Array.isArray(depEntry.requires)) {
+        for (const [reqName, reqSpec] of Object.entries(depEntry.requires)) {
+          if (!isFirstPartyNulweldPackage(reqName) || !isValidCleanSemverRange(reqSpec)) {
+            violations.push({
+              type: 'external_dependency',
+              file: relPath,
+              field: 'requires',
+              specifier: reqName,
+              message: `Disallowed lockfile "requires" entry "${reqName}": ${JSON.stringify(reqSpec)} under "${depName}" in ${relPath}`,
+            });
+          }
+        }
+      }
+      for (const bField of ['bundledDependencies', 'bundleDependencies']) {
+        const bVal = depEntry[bField];
+        if (isForbiddenBooleanBundleField(bField, bVal) || (Array.isArray(bVal) && bVal.length > 0)) {
+          violations.push({
+            type: 'external_dependency',
+            file: relPath,
+            field: bField,
+            specifier: depName,
+            message: `Lockfile legacy entry "${depName}" declares forbidden "${bField}" in ${relPath}`,
+          });
+        }
+      }
+    }
+  }
+}
+
+function validateZeroDepPackageJson(fullPath, relPath, violations, { allowNulweldNpm = false } = {}) {
   let pkg;
   try {
     pkg = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
@@ -200,7 +998,7 @@ function validateZeroDepPackageJson(fullPath, relPath, violations) {
   }
 
   const isOfficialManifest =
-    (typeof pkg.name === 'string' && (pkg.name === 'nulweld' || pkg.name.startsWith('@nulweld/'))) ||
+    isFirstPartyNulweldPackage(pkg.name) ||
     (pkg.engines && typeof pkg.engines === 'object' && Object.prototype.hasOwnProperty.call(pkg.engines, 'node'));
   if (isOfficialManifest) {
     const nodeRange = pkg.engines && typeof pkg.engines === 'object' ? pkg.engines.node : undefined;
@@ -215,7 +1013,14 @@ function validateZeroDepPackageJson(fullPath, relPath, violations) {
 
   for (const field of FORBIDDEN_DEP_FIELDS) {
     const val = pkg[field];
-    if (Array.isArray(val) && val.length > 0) {
+    if (isForbiddenBooleanBundleField(field, val)) {
+      violations.push({
+        type: 'external_dependency',
+        file: relPath,
+        field,
+        message: `Forbidden "${field}": true in ${relPath}`,
+      });
+    } else if (Array.isArray(val) && val.length > 0) {
       violations.push({
         type: 'external_dependency',
         file: relPath,
@@ -223,12 +1028,41 @@ function validateZeroDepPackageJson(fullPath, relPath, violations) {
         message: `Forbidden non-empty "${field}" (${val.join(', ')}) in ${relPath}`,
       });
     } else if (val && typeof val === 'object' && Object.keys(val).length > 0) {
-      violations.push({
-        type: 'external_dependency',
-        file: relPath,
-        field,
-        message: `Forbidden non-empty "${field}" (${Object.keys(val).join(', ')}) in ${relPath}`,
-      });
+      if (allowNulweldNpm && (field === 'dependencies' || field === 'devDependencies')) {
+        const offending = [];
+        const invalidVersions = [];
+        for (const [k, v] of Object.entries(val)) {
+          if (!isFirstPartyNulweldPackage(k)) {
+            offending.push(k);
+          } else if (!isValidCleanSemverRange(v)) {
+            invalidVersions.push(`${k}@${typeof v === 'string' ? v : JSON.stringify(v)}`);
+          }
+        }
+        if (offending.length > 0) {
+          violations.push({
+            type: 'external_dependency',
+            file: relPath,
+            field,
+            message: `Forbidden non-empty "${field}" (${offending.join(', ')}) in ${relPath}`,
+          });
+        }
+        if (invalidVersions.length > 0) {
+          violations.push({
+            type: 'external_dependency',
+            file: relPath,
+            field,
+            message: `Forbidden non-semver dependency specifier (${invalidVersions.join(', ')}) in "${field}" of ${relPath}`,
+          });
+        }
+      } else {
+        const offending = Object.keys(val);
+        violations.push({
+          type: 'external_dependency',
+          file: relPath,
+          field,
+          message: `Forbidden non-empty "${field}" (${offending.join(', ')}) in ${relPath}`,
+        });
+      }
     }
   }
 
@@ -257,14 +1091,21 @@ function validateZeroDepPackageJson(fullPath, relPath, violations) {
     }
   }
 
-  if (pkg.peerDependencies && typeof pkg.peerDependencies === 'object') {
-    for (const peer of Object.keys(pkg.peerDependencies)) {
-      if (!peer.startsWith('@nulweld/')) {
+  if (pkg.peerDependencies && typeof pkg.peerDependencies === 'object' && !Array.isArray(pkg.peerDependencies)) {
+    for (const [peer, peerRange] of Object.entries(pkg.peerDependencies)) {
+      if (!peer.startsWith('@nulweld/') || !isFirstPartyNulweldPackage(peer)) {
         violations.push({
           type: 'external_peer_dependency',
           file: relPath,
           specifier: peer,
           message: `Non-@nulweld/* peerDependency "${peer}" is not allowed in ${relPath}`,
+        });
+      } else if (!isValidCleanSemverRange(peerRange)) {
+        violations.push({
+          type: 'external_peer_dependency',
+          file: relPath,
+          specifier: `${peer}@${typeof peerRange === 'string' ? peerRange : JSON.stringify(peerRange)}`,
+          message: `Forbidden non-semver peerDependency specifier "${peer}": ${JSON.stringify(peerRange)} in ${relPath}`,
         });
       }
     }
@@ -356,6 +1197,8 @@ function auditStylesheetFile(source, relPath, violations, enforceTokensOverride 
 
 const GLOBAL_SECURITY_OWNERS = new Set(['globalThis', 'window', 'self', 'global']);
 const FORBIDDEN_DOM_SINK_PROPS = new Set(['innerHTML', 'outerHTML', 'insertAdjacentHTML', 'srcdoc']);
+const FORBIDDEN_FUNCTION_INVOKERS = new Set(['call', 'apply', 'bind']);
+const EVAL_DECL_PREV_KEYWORDS = new Set(['function', 'class', 'const', 'let', 'var', 'as', 'catch', 'import']);
 const NON_EXPR_BEFORE_BRACKET = new Set([
   'return', 'throw', 'case', 'in', 'of', 'typeof', 'void', 'delete',
   'new', 'await', 'yield', 'else', 'const', 'let', 'var', 'export', 'default',
@@ -373,6 +1216,25 @@ function isBracketMemberPrev(prev) {
   return prev.type === 'punct' && (prev.value === ')' || prev.value === ']' || prev.value === '?.');
 }
 
+function unwrapEnclosingParens(tokens, idx) {
+  let wrapCount = 0;
+  while (
+    idx - 1 - wrapCount >= 0 &&
+    tokens[idx - 1 - wrapCount]?.type === 'punct' &&
+    tokens[idx - 1 - wrapCount].value === '(' &&
+    tokens[idx + 1 + wrapCount]?.type === 'punct' &&
+    tokens[idx + 1 + wrapCount].value === ')'
+  ) {
+    wrapCount++;
+  }
+  return {
+    wrapCount,
+    before: idx - 1 - wrapCount >= 0 ? tokens[idx - 1 - wrapCount] : null,
+    afterIdx: idx + 1 + wrapCount,
+    after: tokens[idx + 1 + wrapCount] || null,
+  };
+}
+
 function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
   const tokens = tokenizeJS(source);
   for (let i = 0; i < tokens.length; i++) {
@@ -380,7 +1242,7 @@ function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
     const tok = tokens[i];
     const next = tokens[i + 1];
 
-    // Direct eval(...), optional eval?.(...), and indirect (0, eval)
+    // Direct eval(...), optional eval?.(...), parenthesized (eval), indirect (0, eval), and value references (`const e = eval`, `[eval][0](...)`)
     if (tok.type === 'ident' && tok.value === 'eval' && !tok.isPropAccess) {
       if (
         (next?.type === 'punct' && next.value === '(') ||
@@ -394,7 +1256,14 @@ function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
         });
         continue;
       }
-      if (prev?.type === 'punct' && prev.value === ',' && next?.type === 'punct' && next.value === ')') {
+      const isDeclOrBinding =
+        prev?.type === 'ident' && !prev.isPropAccess && EVAL_DECL_PREV_KEYWORDS.has(prev.value);
+      const isPropertyKey =
+        prev?.type === 'punct' &&
+        (prev.value === '{' || prev.value === ',' || prev.value === ';') &&
+        next?.type === 'punct' &&
+        (next.value === ':' || (next.value === '?' && tokens[i + 2]?.type === 'punct' && tokens[i + 2].value === ':'));
+      if (!isDeclOrBinding && !isPropertyKey) {
         violations.push({
           type: 'forbidden_security_sink',
           file: relPath,
@@ -405,7 +1274,7 @@ function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
       }
     }
 
-    // globalThis/window/self .eval / .Function (dot, optional chain, or bracket access)
+    // globalThis/window/self/global .eval / .Function (dot, optional chain, or bracket access)
     if (tok.type === 'ident' && GLOBAL_SECURITY_OWNERS.has(tok.value) && !tok.isPropAccess) {
       const isDot = next?.type === 'punct' && (next.value === '.' || next.value === '?.');
       const dotMember = isDot ? tokens[i + 2] : null;
@@ -440,38 +1309,119 @@ function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
       }
     }
 
-    // new Function(...) / new globalThis.Function(...)
-    if (tok.type === 'ident' && tok.value === 'new' && !tok.isPropAccess) {
-      if (next?.type === 'ident' && next.value === 'Function' && tokens[i + 2]?.type === 'punct' && tokens[i + 2].value === '(') {
-        violations.push({
-          type: 'forbidden_security_sink',
-          file: relPath,
-          line: tok.line,
-          message: `Forbidden new Function() call at ${relPath}:${tok.line}`,
-        });
-        i += 1;
-        continue;
+    // Reflect.construct(Function, ...) / Reflect?.construct((Function), ...) / Reflect['construct'](Function, ...)
+    if (tok.type === 'ident' && tok.value === 'Reflect' && !tok.isPropAccess) {
+      let callOpenIdx = -1;
+      if (
+        next?.type === 'punct' &&
+        (next.value === '.' || next.value === '?.') &&
+        tokens[i + 2]?.type === 'ident' &&
+        tokens[i + 2].value === 'construct'
+      ) {
+        let p = i + 3;
+        if (tokens[p]?.type === 'punct' && tokens[p].value === '?.') p++;
+        if (tokens[p]?.type === 'punct' && tokens[p].value === '(') callOpenIdx = p;
+      } else {
+        let brIdx = i + 1;
+        if (tokens[brIdx]?.type === 'punct' && tokens[brIdx].value === '?.') brIdx++;
+        if (
+          tokens[brIdx]?.type === 'punct' &&
+          tokens[brIdx].value === '[' &&
+          isStaticStringToken(tokens[brIdx + 1]) &&
+          tokens[brIdx + 1].value === 'construct' &&
+          tokens[brIdx + 2]?.type === 'punct' &&
+          tokens[brIdx + 2].value === ']'
+        ) {
+          let p = brIdx + 3;
+          if (tokens[p]?.type === 'punct' && tokens[p].value === '?.') p++;
+          if (tokens[p]?.type === 'punct' && tokens[p].value === '(') callOpenIdx = p;
+        }
+      }
+      if (callOpenIdx !== -1) {
+        let argIdx = callOpenIdx + 1;
+        while (tokens[argIdx]?.type === 'punct' && tokens[argIdx].value === '(') argIdx++;
+        const firstArg = tokens[argIdx];
+        if (firstArg?.type === 'ident' && !firstArg.isPropAccess && firstArg.value === 'Function') {
+          violations.push({
+            type: 'forbidden_security_sink',
+            file: relPath,
+            line: tok.line,
+            message: `Forbidden Reflect.construct(Function, ...) usage at ${relPath}:${tok.line}`,
+          });
+          continue;
+        }
       }
     }
 
-    // Bare Function(...) / Function?.(...) (without `new`)
-    if (
-      tok.type === 'ident' &&
-      tok.value === 'Function' &&
-      !tok.isPropAccess &&
-      !(prev?.type === 'ident' && (prev.value === 'new' || prev.value === 'function' || prev.value === 'class'))
-    ) {
-      if (
-        (next?.type === 'punct' && next.value === '(') ||
-        (next?.type === 'punct' && next.value === '?.' && tokens[i + 2]?.type === 'punct' && tokens[i + 2].value === '(')
-      ) {
-        violations.push({
-          type: 'forbidden_security_sink',
-          file: relPath,
-          line: tok.line,
-          message: `Forbidden Function() call at ${relPath}:${tok.line}`,
-        });
-        continue;
+    // Function: `new Function(...)`, `new (Function)(...)`, `Function(...)`, `(Function)(...)`,
+    // `` Function`...` ``, and `Function.call`/`.apply`/`.bind` (dot, optional chain, or bracket)
+    if (tok.type === 'ident' && tok.value === 'Function' && !tok.isPropAccess) {
+      const { before, afterIdx, after } = unwrapEnclosingParens(tokens, i);
+      const isDeclaration =
+        before?.type === 'ident' && !before.isPropAccess && (before.value === 'function' || before.value === 'class');
+      if (!isDeclaration) {
+        if (before?.type === 'ident' && !before.isPropAccess && before.value === 'new') {
+          violations.push({
+            type: 'forbidden_security_sink',
+            file: relPath,
+            line: before.line,
+            message: `Forbidden new Function() call at ${relPath}:${before.line}`,
+          });
+          continue;
+        }
+        if (
+          (after?.type === 'punct' && after.value === '(') ||
+          (after?.type === 'punct' && after.value === '?.' && tokens[afterIdx + 1]?.type === 'punct' && tokens[afterIdx + 1].value === '(')
+        ) {
+          violations.push({
+            type: 'forbidden_security_sink',
+            file: relPath,
+            line: tok.line,
+            message: `Forbidden Function() call at ${relPath}:${tok.line}`,
+          });
+          continue;
+        }
+        if (after?.type === 'template') {
+          violations.push({
+            type: 'forbidden_security_sink',
+            file: relPath,
+            line: tok.line,
+            message: `Forbidden Function tagged template call at ${relPath}:${tok.line}`,
+          });
+          continue;
+        }
+        if (
+          after?.type === 'punct' &&
+          (after.value === '.' || after.value === '?.') &&
+          tokens[afterIdx + 1]?.type === 'ident' &&
+          FORBIDDEN_FUNCTION_INVOKERS.has(tokens[afterIdx + 1].value)
+        ) {
+          violations.push({
+            type: 'forbidden_security_sink',
+            file: relPath,
+            line: tok.line,
+            message: `Forbidden Function.${tokens[afterIdx + 1].value} usage at ${relPath}:${tok.line}`,
+          });
+          continue;
+        }
+        let brIdx = afterIdx;
+        if (tokens[brIdx]?.type === 'punct' && tokens[brIdx].value === '?.') brIdx++;
+        if (
+          tokens[brIdx]?.type === 'punct' &&
+          tokens[brIdx].value === '[' &&
+          isStaticStringToken(tokens[brIdx + 1]) &&
+          FORBIDDEN_FUNCTION_INVOKERS.has(tokens[brIdx + 1].value) &&
+          tokens[brIdx + 2]?.type === 'punct' &&
+          tokens[brIdx + 2].value === ']'
+        ) {
+          violations.push({
+            type: 'forbidden_security_sink',
+            file: relPath,
+            line: tok.line,
+            message: `Forbidden Function['${tokens[brIdx + 1].value}'] usage at ${relPath}:${tok.line}`,
+          });
+          continue;
+        }
       }
     }
 
@@ -911,7 +1861,15 @@ function getViolationHint(v) {
   return null;
 }
 
-export function auditProject({ dir = '.', silent = false, json = false, workspace = null, graph = null, projectName = null } = {}) {
+export function auditProject({
+  dir = '.',
+  silent = false,
+  json = false,
+  workspace = null,
+  graph = null,
+  projectName = null,
+  allowNulweldNpm = false,
+} = {}) {
   const targetDir = path.resolve(process.cwd(), dir);
   const detectedRoot = findWorkspaceRoot(targetDir);
   const workspaceRoot = isPathInside(detectedRoot, targetDir) ? detectedRoot : targetDir;
@@ -1058,6 +2016,89 @@ export function auditProject({ dir = '.', silent = false, json = false, workspac
 
       if (isDir) {
         if (lowerName === 'node_modules') {
+          if (allowNulweldNpm && relPath.toLowerCase() === 'node_modules') {
+            // In consumer npm mode, permit top-level node_modules ONLY if every installed package
+            // is an official first-party Nulweld package passing deep manifest & containment checks.
+            let realNodeModules;
+            try {
+              realNodeModules = fs.realpathSync(fullPath);
+            } catch {
+              violations.push({
+                type: 'node_modules',
+                file: relPath,
+                message: `Unable to resolve realpath of ${relPath}`,
+              });
+              continue;
+            }
+            const nmEntries = fs.readdirSync(fullPath, { withFileTypes: true });
+            const auditedPkgRealDirs = new Set();
+            let pendingBinDir = null;
+            for (const nmEntry of nmEntries) {
+              const nmName = nmEntry.name;
+              const nmChildPath = path.join(fullPath, nmName);
+              const nmChildRel = toPosix(path.join(relPath, nmName));
+              if (nmName === '.bin' && nmEntry.isDirectory() && !nmEntry.isSymbolicLink()) {
+                pendingBinDir = { path: nmChildPath, rel: nmChildRel };
+                continue;
+              }
+              if (nmName === '.package-lock.json' && nmEntry.isFile() && !nmEntry.isSymbolicLink()) {
+                validateAllowedNpmPackageLock(nmChildPath, nmChildRel, violations);
+                continue;
+              }
+              if (nmName === '@nulweld') {
+                let realScopeDir;
+                try {
+                  realScopeDir = fs.realpathSync(nmChildPath);
+                  if (!fs.statSync(realScopeDir).isDirectory() || !isPathInside(realNodeModules, realScopeDir)) {
+                    violations.push({
+                      type: 'node_modules',
+                      file: nmChildRel,
+                      message: `Invalid or escaping @nulweld scope directory at ${nmChildRel}`,
+                    });
+                    continue;
+                  }
+                } catch {
+                  violations.push({
+                    type: 'node_modules',
+                    file: nmChildRel,
+                    message: `Unreadable or broken @nulweld scope directory at ${nmChildRel}`,
+                  });
+                  continue;
+                }
+                const scopedEntries = fs.readdirSync(realScopeDir, { withFileTypes: true });
+                for (const scopedEntry of scopedEntries) {
+                  const expectedPkgName = `@nulweld/${scopedEntry.name}`;
+                  const scopedChildPath = path.join(realScopeDir, scopedEntry.name);
+                  const scopedChildRel = toPosix(path.join(nmChildRel, scopedEntry.name));
+                  if (!isFirstPartyNulweldPackage(expectedPkgName)) {
+                    violations.push({
+                      type: 'node_modules',
+                      file: scopedChildRel,
+                      message: `Forbidden unofficial package "${expectedPkgName}" found in ${relPath} (--allow-nulweld-npm permits only official first-party Nulweld packages)`,
+                    });
+                    continue;
+                  }
+                  const auditedDir = auditInstalledNulweldPackage(scopedChildPath, expectedPkgName, scopedChildRel, realNodeModules, violations);
+                  if (auditedDir) auditedPkgRealDirs.add(auditedDir);
+                }
+                continue;
+              }
+              if (nmName === 'nulweld' || nmName === 'create-nulweld') {
+                const auditedDir = auditInstalledNulweldPackage(nmChildPath, nmName, nmChildRel, realNodeModules, violations);
+                if (auditedDir) auditedPkgRealDirs.add(auditedDir);
+                continue;
+              }
+              violations.push({
+                type: 'node_modules',
+                file: nmChildRel,
+                message: `Forbidden third-party entry "${nmName}" found in ${relPath} (--allow-nulweld-npm permits only official first-party Nulweld packages)`,
+              });
+            }
+            if (pendingBinDir) {
+              auditNodeModulesBinDir(pendingBinDir.path, pendingBinDir.rel, realNodeModules, auditedPkgRealDirs, violations);
+            }
+            continue;
+          }
           violations.push({
             type: 'node_modules',
             file: relPath,
@@ -1078,17 +2119,21 @@ export function auditProject({ dir = '.', silent = false, json = false, workspac
       filesScanned++;
 
       if (FORBIDDEN_LOCKFILES.has(lowerName)) {
-        violations.push({
-          type: 'forbidden_lockfile',
-          file: relPath,
-          message: `Forbidden npm/yarn/pnpm lockfile found: ${relPath}`,
-        });
+        if (allowNulweldNpm && lowerName === 'package-lock.json' && relPath.toLowerCase() === 'package-lock.json') {
+          validateAllowedNpmPackageLock(fullPath, relPath, violations);
+        } else {
+          violations.push({
+            type: 'forbidden_lockfile',
+            file: relPath,
+            message: `Forbidden npm/yarn/pnpm lockfile found: ${relPath}`,
+          });
+        }
         continue;
       }
 
       if (lowerName === 'package.json') {
         manifestsChecked++;
-        validateZeroDepPackageJson(fullPath, relPath, violations);
+        validateZeroDepPackageJson(fullPath, relPath, violations, { allowNulweldNpm });
         continue;
       }
 

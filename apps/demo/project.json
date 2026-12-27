@@ -11,7 +11,11 @@
     },
     "build": {
       "executor": "nulweld:build",
-      "options": { "out": "dist/apps/demo" },
+      "options": {
+        "out": "dist/apps/demo",
+        "ssrEntry": "apps/demo/ssr.tsx",
+        "minify": true
+      },
       "outputs": ["dist/apps/demo"]
     },
     "test": {

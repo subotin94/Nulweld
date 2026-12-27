@@ -1,0 +1,122 @@
+/* Nulweld Components (@nulweld/styles): nc-input.css */
+@layer nc.reset, nc.tokens, nc.base, nc.components;
+
+@layer nc.components {
+  input.nc-input, textarea.nc-input {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+    font-family: var(--input-font-family);
+    font-weight: var(--input-font-weight);
+    font-size: var(--input-md-font-size);
+    color: var(--input-text-color);
+    background: var(--input-background-color);
+    border: 1.5px solid var(--input-border-color);
+    border-radius: var(--input-border-radius);
+    padding: var(--input-md-padding);
+    height: var(--input-md-height);
+    outline: none;
+    appearance: none;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    input.nc-input, textarea.nc-input {
+      transition: border-color var(--transition-duration-fast) var(--transition-timing), box-shadow var(--transition-duration-fast) var(--transition-timing), background var(--transition-duration-fast) var(--transition-timing);
+    }
+  }
+  input.nc-input::placeholder, textarea.nc-input::placeholder {
+    color: var(--input-placeholder-color);
+  }
+  input.nc-input:hover:not(:disabled), textarea.nc-input:hover:not(:disabled) {
+    border-color: var(--input-hover-border-color);
+  }
+  input.nc-input.nc-input-focused:not(:disabled), input.nc-input:focus:not(:disabled), textarea.nc-input.nc-input-focused:not(:disabled), textarea.nc-input:focus:not(:disabled) {
+    border-color: var(--input-focus-border-color);
+    box-shadow: var(--input-focus-shadow);
+  }
+  input.nc-input:disabled, textarea.nc-input:disabled {
+    background: var(--input-disabled-background-color);
+    border-color: var(--input-disabled-border-color);
+    color: var(--input-disabled-text-color);
+    cursor: not-allowed;
+    opacity: 0.7;
+  }
+  input.nc-input.nc-input-sm, textarea.nc-input.nc-input-sm {
+    font-size: var(--input-sm-font-size);
+    padding: var(--input-sm-padding);
+    height: var(--input-sm-height);
+  }
+  input.nc-input.nc-input-md, textarea.nc-input.nc-input-md {
+    font-size: var(--input-md-font-size);
+    padding: var(--input-md-padding);
+    height: var(--input-md-height);
+  }
+  input.nc-input.nc-input-lg, textarea.nc-input.nc-input-lg {
+    font-size: var(--input-lg-font-size);
+    padding: var(--input-lg-padding);
+    height: var(--input-lg-height);
+  }
+  input.nc-input.nc-input-success, textarea.nc-input.nc-input-success {
+    border-color: var(--input-success-border-color);
+  }
+  input.nc-input.nc-input-success.nc-input-focused, input.nc-input.nc-input-success:focus, textarea.nc-input.nc-input-success.nc-input-focused, textarea.nc-input.nc-input-success:focus {
+    box-shadow: var(--input-success-focus-shadow);
+  }
+  input.nc-input.nc-input-danger, textarea.nc-input.nc-input-danger {
+    border-color: var(--input-danger-border-color);
+  }
+  input.nc-input.nc-input-danger.nc-input-focused, input.nc-input.nc-input-danger:focus, textarea.nc-input.nc-input-danger.nc-input-focused, textarea.nc-input.nc-input-danger:focus {
+    box-shadow: var(--input-danger-focus-shadow);
+  }
+  input.nc-input.nc-input-warning, textarea.nc-input.nc-input-warning {
+    border-color: var(--input-warning-border-color);
+  }
+  input.nc-input.nc-input-warning.nc-input-focused, input.nc-input.nc-input-warning:focus, textarea.nc-input.nc-input-warning.nc-input-focused, textarea.nc-input.nc-input-warning:focus {
+    box-shadow: var(--input-warning-focus-shadow);
+  }
+  textarea.nc-input, input.nc-input.nc-input-textarea {
+    height: auto;
+    min-height: var(--textarea-min-height);
+    resize: var(--textarea-resize);
+    line-height: 1.6;
+  }
+  .nc-field {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+  }
+  .nc-field-label {
+    display: block;
+    font-size: var(--input-label-font-size);
+    font-weight: var(--input-label-font-weight);
+    color: var(--input-label-color);
+    margin-bottom: var(--input-label-gap);
+  }
+  .nc-field-required {
+    color: var(--input-danger-border-color);
+    margin-left: 2px;
+  }
+  .nc-field-hint {
+    display: block;
+    font-size: var(--input-hint-font-size);
+    color: var(--input-hint-color);
+    margin-top: var(--input-hint-gap);
+  }
+  .nc-field-error {
+    display: block;
+    font-size: var(--input-hint-font-size);
+    color: var(--input-danger-hint-color);
+    margin-top: var(--input-hint-gap);
+  }
+  .nc-field-success-hint {
+    display: block;
+    font-size: var(--input-hint-font-size);
+    color: var(--input-success-hint-color);
+    margin-top: var(--input-hint-gap);
+  }
+  .nc-field-warning-hint {
+    display: block;
+    font-size: var(--input-hint-font-size);
+    color: var(--input-warning-hint-color);
+    margin-top: var(--input-hint-gap);
+  }
+}

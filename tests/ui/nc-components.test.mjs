@@ -13,8 +13,13 @@ import {
   NcStepper,
   NcDivider,
   NcEmptyState,
-  RcButton,
-} from '../../packages/ui/index.js';
+  NcButton,
+  NcToggle,
+  NcLayout,
+  NcAccordion,
+  NcProgressBar,
+  createDialogService,
+} from '../../packages/components/index.js';
 import { withMockDOM } from './_mock-dom.mjs';
 
 test('NcDrawer: SSR renders open dialog with placement/size classes and handles Escape, backdrop, and close button', async () => {
@@ -142,7 +147,7 @@ test('NcPopover: uncontrolled/controlled open, outside-click & Escape close, and
       defaultOpen: true,
       title: 'Quick Info',
       placement: 'top',
-      trigger: h(RcButton, { size: 'sm' }, 'Info'),
+      trigger: h(NcButton, { size: 'sm' }, 'Info'),
       content: 'Anchored body',
     }),
   );
@@ -333,7 +338,7 @@ test('NcDivider & NcEmptyState: SSR structure, orientation, label alignment, and
         description: 'Run nulweld db:generate to scaffold your first migration.',
         compact: true,
       },
-      h(RcButton, { size: 'sm' }, 'Create Migration'),
+      h(NcButton, { size: 'sm' }, 'Create Migration'),
     ),
   );
   assert.ok(emptyHtml.includes('<nc-empty-state'));
@@ -477,9 +482,115 @@ test('Nc* audit regressions: Popover top placement/hover focus/disabled reset, S
       maxSig.value = 3;
       assert.ok(bcHost.querySelector('.nc-breadcrumb-ellipsis'), 'Re-enabling maxItems must re-collapse trail');
       render(null, bcHost);
+
+      // 8. NcPopover placement="left" clamps safely inside viewport (never x < 0)
+      const leftPopHost = document.createElement('div');
+      document.body.appendChild(leftPopHost);
+      render(
+        h(NcPopover, {
+          placement: 'left',
+          trigger: h('button', { type: 'button', class: 'left-trig' }, 'Left'),
+          content: 'Clamped left popover',
+        }),
+        leftPopHost,
+      );
+      const leftNcPop = leftPopHost.querySelector('nc-popover');
+      // Near left edge of 1280px viewport (left=60 < panel width 224)
+      leftNcPop.getBoundingClientRect = () => ({ top: 200, bottom: 240, left: 60, right: 180, width: 120, height: 40 });
+      leftPopHost.querySelector('.left-trig').dispatchEvent({ type: 'click' });
+      const leftPanel = leftPopHost.querySelector('.nc-popover-panel');
+      assert.ok(leftPanel, 'placement="left" popover must open');
+      assert.ok(leftPanel.classList.contains('nc-popover-fixed'), 'placement="left" must use fixed viewport positioning');
+      const computedLeft = Number.parseInt(leftPanel.style.getPropertyValue('left'), 10);
+      assert.ok(computedLeft >= 8, `placement="left" must never clip off left edge (got left=${computedLeft}px)`);
+      render(null, leftPopHost);
+
+      // 9. M-19 regression: placement="left" with ample left room anchors via `right` with `left: auto`
+      //    so popovers wider than 224px (e.g. 22rem / 352px) never overlap their own trigger.
+      const leftRoomHost = document.createElement('div');
+      document.body.appendChild(leftRoomHost);
+      render(
+        h(NcPopover, {
+          placement: 'left',
+          trigger: h('button', { type: 'button', class: 'left-room-trig' }, 'Anchor Left'),
+          content: 'Wide popover content anchored strictly to the left of its trigger',
+        }),
+        leftRoomHost,
+      );
+      const leftRoomPop = leftRoomHost.querySelector('nc-popover');
+      // 1280px viewport, trigger at x=600..720 -> spaceLeft=584 >= 224 -> placeLeft=true -> right = 1280 - 600 + 8 = 688px
+      leftRoomPop.getBoundingClientRect = () => ({ top: 200, bottom: 240, left: 600, right: 720, width: 120, height: 40 });
+      leftRoomHost.querySelector('.left-room-trig').dispatchEvent({ type: 'click' });
+      const leftRoomPanel = leftRoomHost.querySelector('.nc-popover-panel');
+      assert.ok(leftRoomPanel, 'placement="left" popover with room must open');
+      assert.equal(
+        leftRoomPanel.style.getPropertyValue('left'),
+        'auto',
+        'placement="left" with room must set left: auto so wide panels grow leftward instead of covering trigger',
+      );
+      assert.equal(
+        leftRoomPanel.style.getPropertyValue('right'),
+        '688px',
+        'placement="left" with room must anchor right edge at viewportW - rect.left + gap (688px)',
+      );
+      render(null, leftRoomHost);
     } finally {
       if (prevWin === undefined) delete globalThis.window;
       else globalThis.window = prevWin;
     }
+  });
+});
+
+test('UI workbench fixes: NcToggle aria-label, NcLayout embedded, NcAccordion multiple->single collapse, and dialog.confirm close flags', async () => {
+  // 1. NcToggle derives aria-label from string label when not explicitly provided
+  const toggleHtml = renderToString(h(NcToggle, { checked: true, label: 'closeOnEscape' }));
+  assert.ok(toggleHtml.includes('aria-label="closeOnEscape"'));
+
+  // 1b. NcProgressBar emits linear size class (sm/md/lg)
+  const progSm = renderToString(h(NcProgressBar, { value: 50, variant: 'linear', size: 'sm' }));
+  const progLg = renderToString(h(NcProgressBar, { value: 50, variant: 'linear', size: 'lg' }));
+  assert.ok(progSm.includes('nc-progress-bar-sm'));
+  assert.ok(progLg.includes('nc-progress-bar-lg'));
+
+  // 2. NcLayout embedded mode renders <div class="nc-layout-content"> (no nested <main>) and skips duplicate hosts
+  const embeddedHtml = renderToString(
+    h(NcLayout, { embedded: true, sidebar: h('span', null, 'Nav'), navbar: h('span', null, 'Bar') }, h('p', null, 'Body')),
+  );
+  assert.equal(embeddedHtml.includes('<main'), false, 'Embedded NcLayout must not emit nested <main>');
+  assert.equal(embeddedHtml.includes('<nc-toast-container'), false, 'Embedded NcLayout must not duplicate NcToastHost');
+  assert.ok(embeddedHtml.includes('nc-layout-embedded'));
+
+  // 3. dialog.confirm forwards closeOnBackdrop and closeOnEscape
+  const dlgSvc = createDialogService();
+  const confirmPromise = dlgSvc.confirm({
+    title: 'Locked Confirm',
+    message: 'Check flags',
+    size: 'xl',
+    closeOnBackdrop: false,
+    closeOnEscape: false,
+  });
+  assert.equal(dlgSvc.dialogs.value.length, 1);
+  assert.equal(dlgSvc.dialogs.value[0].size, 'xl');
+  assert.equal(dlgSvc.dialogs.value[0].closeOnBackdrop, false);
+  assert.equal(dlgSvc.dialogs.value[0].closeOnEscape, false);
+  dlgSvc.dialogs.value[0].close(true);
+  assert.equal(await confirmPromise, true);
+
+  // 4. NcAccordion collapses extra open panels when multiple flips true -> false
+  await withMockDOM(async ({ document }) => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const mult = signal(true);
+    const items = [
+      { id: 'a1', title: 'One', content: 'Body 1', expanded: true },
+      { id: 'a2', title: 'Two', content: 'Body 2', expanded: true },
+    ];
+    render(h(() => h(NcAccordion, { items, multiple: mult.value })), host);
+    const countExpanded = () =>
+      host.querySelectorAll('button.nc-accordion-header').filter((b) => b.getAttribute('aria-expanded') === 'true').length;
+    assert.equal(countExpanded(), 2, 'Multiple mode allows 2 panels open');
+    mult.value = false;
+    assert.equal(countExpanded(), 1, 'Switching multiple -> false must immediately trim to 1 open panel');
+    render(null, host);
   });
 });

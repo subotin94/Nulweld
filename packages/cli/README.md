@@ -39,7 +39,7 @@ node packages/cli/nulweld.mjs --help
 # Interactive wizard (TTY)
 npx nulweld init
 
-# Frontend app (TSX + Signals + Fluent @nulweld/ui + tokens-only SCSS)
+# Frontend app (TSX + Signals + Fluent @nulweld/components + tokens-only SCSS)
 npx nulweld init my-app --template frontend --yes
 
 # Full-stack app with single-port SSR (`--render ssr|spa|api-only`)

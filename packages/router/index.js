@@ -1,5 +1,5 @@
 // @ts-check
-import { signal, h, createToken, inject } from '../core/index.js';
+import { signal, effect, h, createToken, inject, HEAD_TOKEN } from '../core/index.js';
 
 export const ROUTER_TOKEN = createToken('@nulweld/router');
 
@@ -255,12 +255,29 @@ function hasBrowserHistory() {
 
 /**
  * Create a reactive, SSR-safe client/server router plugin for Nulweld.
- * @param {{ routes: any[], base?: string, mode?: 'history' | 'hash' | 'memory', fallback?: Function | null, initialPath?: string }} options
+ * @param {{
+ *   routes: any[],
+ *   base?: string,
+ *   mode?: 'history' | 'hash' | 'memory',
+ *   fallback?: Function | null,
+ *   fallbackHead?: any,
+ *   initialPath?: string,
+ *   viewTransitions?: boolean,
+ * }} options
  */
-export function createRouter({ routes = [], base = '', mode = 'history', fallback = null, initialPath } = {}) {
+export function createRouter({
+  routes = [],
+  base = '',
+  mode = 'history',
+  fallback = null,
+  fallbackHead = null,
+  initialPath,
+  viewTransitions = false,
+} = {}) {
   const normalizedBase = normalizeBase(base);
   const compiled = compileRoutes(routes).sort((a, b) => b.score - a.score);
   const lazyCache = new WeakMap();
+  const prefetchCache = new WeakMap();
 
   let navId = 0;
   let navAttemptId = 0;
@@ -271,6 +288,10 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
   /** @type {string | null} */
   let lastProgrammaticHash = null;
   let pendingHashEchoes = 0;
+  /** @type {any} */
+  let lastSyncedHead = null;
+  /** @type {any} */
+  let lastSyncedState = null;
 
   // In-memory history stack (used in memory mode / SSR / Node tests)
   /** @type {string[]} */
@@ -472,11 +493,192 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
   }
 
   /**
+   * Update `current` route signal, optionally using the View Transitions API on client navigations.
+   * Returns a Promise settling after `transition.updateCallbackDone` when animating, or the committed state synchronously.
+   * @param {any} nextState
+   * @param {number} myNavId
+   * @param {boolean} [animate]
+   * @returns {any}
+   */
+  function commitCurrentState(nextState, myNavId, animate = false) {
+    if (myNavId !== navId) {
+      return current.peek();
+    }
+    if (
+      animate &&
+      viewTransitions &&
+      mode !== 'memory' &&
+      hasBrowserWindow() &&
+      typeof document !== 'undefined' &&
+      typeof document.startViewTransition === 'function'
+    ) {
+      const reduced =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (!reduced) {
+        try {
+          let applied = false;
+          const transition = document.startViewTransition(() => {
+            if (myNavId !== navId) return;
+            applied = true;
+            current.value = nextState;
+          });
+          if (transition && typeof transition === 'object') {
+            if (transition.ready && typeof transition.ready.catch === 'function') {
+              transition.ready.catch(() => {});
+            }
+            if (transition.finished && typeof transition.finished.catch === 'function') {
+              transition.finished.catch(() => {});
+            }
+            if (transition.updateCallbackDone && typeof transition.updateCallbackDone.then === 'function') {
+              return transition.updateCallbackDone.then(
+                () => {
+                  if (!applied && myNavId === navId) {
+                    applied = true;
+                    current.value = nextState;
+                  }
+                  return current.peek();
+                },
+                () => {
+                  if (!applied && myNavId === navId) {
+                    applied = true;
+                    current.value = nextState;
+                  }
+                  return current.peek();
+                },
+              );
+            }
+          }
+          if (!applied && myNavId === navId) {
+            applied = true;
+            current.value = nextState;
+          }
+          return current.peek();
+        } catch {
+          // Fall back cleanly if View Transition is aborted or unsupported
+        }
+      }
+    }
+    if (myNavId === navId) {
+      current.value = nextState;
+    }
+    return current.peek();
+  }
+
+  /**
+   * Resolve and apply `route.head` (or `fallbackHead`) onto an installed `@nulweld/web` `HEAD_TOKEN`.
+   * Skips transient loading states so dynamic `route.head(r)` resolvers always see settled `r.data`.
+   * @param {any} headPlugin
+   * @param {any} state
+   */
+  function syncRouteHead(headPlugin, state) {
+    if (!headPlugin || typeof headPlugin.setRoute !== 'function' || !state || state.loading === true) {
+      return;
+    }
+    lastSyncedHead = headPlugin;
+    lastSyncedState = state;
+    let resolvedHead = null;
+    if (state.status === 404 && fallbackHead) {
+      if (typeof fallbackHead === 'function') {
+        try {
+          resolvedHead = fallbackHead(state);
+        } catch {
+          resolvedHead = null;
+        }
+      } else {
+        resolvedHead = fallbackHead;
+      }
+    } else if (Array.isArray(state.matched) && state.matched.length > 0) {
+      // Deepest matched route with a `head` descriptor wins
+      for (let i = state.matched.length - 1; i >= 0; i--) {
+        const rec = state.matched[i];
+        if (rec && rec.head !== undefined && rec.head !== null) {
+          if (typeof rec.head === 'function') {
+            try {
+              resolvedHead = rec.head(state);
+            } catch {
+              resolvedHead = null;
+            }
+          } else {
+            resolvedHead = rec.head;
+          }
+          break;
+        }
+      }
+    }
+    headPlugin.setRoute(resolvedHead || null);
+  }
+
+  /**
+   * Sync route head only if `(headPlugin, state)` has not already been synced.
+   * @param {any} headPlugin
+   * @param {any} state
+   */
+  function syncRouteHeadIfNeeded(headPlugin, state) {
+    if (!headPlugin || !state || state.loading === true) return;
+    if (headPlugin === lastSyncedHead && state === lastSyncedState) return;
+    syncRouteHead(headPlugin, state);
+  }
+
+  /**
+   * Start or reuse an in-flight lazy route loader promise so concurrent `prefetch()`
+   * and `finalizeAsync()` share a single `leaf.load()` invocation.
+   * @param {any} leaf
+   * @returns {{ raw: Promise<any>, safe: Promise<void> }}
+   */
+  function startLazyLoad(leaf) {
+    const inflight = prefetchCache.get(leaf);
+    if (inflight) return inflight;
+
+    const raw = Promise.resolve().then(() => leaf.load());
+    /** @type {{ raw: Promise<any>, safe: Promise<void> }} */
+    const entry = {
+      raw,
+      safe: Promise.resolve(),
+    };
+    entry.safe = raw
+      .then((mod) => {
+        const comp = unwrapComponent(mod);
+        if (comp) {
+          lazyCache.set(leaf, comp);
+        }
+      })
+      .catch(() => {
+        // Prefetch failures are non-fatal; actual navigation surfaces errors via `entry.raw`
+      })
+      .finally(() => {
+        if (prefetchCache.get(leaf) === entry) {
+          prefetchCache.delete(leaf);
+        }
+      });
+    prefetchCache.set(leaf, entry);
+    return entry;
+  }
+
+  /**
+   * Prefetch a lazy route's `load()` module so navigation feels instantaneous.
+   * Safe no-op for non-lazy routes, unknown routes, or repeated calls.
+   * @param {string} input
+   * @returns {Promise<void>}
+   */
+  function prefetch(input) {
+    if (!input || typeof input !== 'string') return Promise.resolve();
+    const resolved = resolve(input);
+    const leaf = resolved.route;
+    if (!leaf || typeof leaf.component === 'function' || typeof leaf.load !== 'function') {
+      return Promise.resolve();
+    }
+    if (lazyCache.has(leaf)) return Promise.resolve();
+    return startLazyLoad(leaf).safe;
+  }
+
+  /**
    * Execute lazy loaders and data loaders for a resolved match.
    * @param {ReturnType<typeof resolve>} resolved
    * @param {number} myNavId
+   * @param {boolean} [isInitial]
    */
-  async function finalizeAsync(resolved, myNavId) {
+  async function finalizeAsync(resolved, myNavId, isInitial = false) {
     const sync = getSyncRenderables(resolved);
     const leaf = resolved.route;
     const needsLazy = Boolean(leaf && !sync.component && typeof leaf.load === 'function');
@@ -516,8 +718,9 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
       const tasks = [];
 
       if (needsLazy && leaf) {
+        const entry = startLazyLoad(leaf);
         tasks.push(
-          Promise.resolve(leaf.load()).then((mod) => {
+          entry.raw.then((mod) => {
             const comp = unwrapComponent(mod);
             if (!comp) {
               throw new Error(`Lazy route "${resolved.path}" did not export a valid component function.`);
@@ -579,8 +782,7 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
         loading: false,
         error: null,
       });
-      current.value = doneState;
-      return doneState;
+      return await commitCurrentState(doneState, myNavId, !isInitial);
     } catch (err) {
       if (myNavId !== navId) return current.peek();
 
@@ -725,11 +927,15 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
           loading: false,
           error: null,
         });
-        current.value = nextState;
-        return Promise.resolve(nextState);
+        const committed = commitCurrentState(
+          nextState,
+          myNavId,
+          !isInitial && from !== null && from.path !== resolved.path,
+        );
+        return isThenable(committed) ? committed : Promise.resolve(committed);
       }
 
-      return finalizeAsync(resolved, myNavId);
+      return finalizeAsync(resolved, myNavId, isInitial);
     };
 
     if (guards.length === 0) {
@@ -876,15 +1082,67 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
     replace,
     back,
     resolve,
+    prefetch,
     isReady,
+    /** @internal */
+    _syncHead(headPlugin) {
+      syncRouteHeadIfNeeded(headPlugin, current.peek());
+    },
     /**
      * Install the router plugin into a Nulweld app instance.
      * @param {any} app
      */
     install(app) {
       app.provide(ROUTER_TOKEN, router);
+      app._router = router;
+
+      const resolveAppHead = () => app._head || (app.context ? app.context.get(HEAD_TOKEN) : null);
+
+      /** @type {(() => void) | null} */
+      let disposeHeadEffect = null;
+
+      // Sync initial settled route head once if HEAD_TOKEN is already installed
+      const initialHead = resolveAppHead();
+      if (initialHead) {
+        syncRouteHeadIfNeeded(initialHead, current.peek());
+      }
+
+      // Ensure route head is synced right before first render/SSR pass (covers reverse install or async isReady)
+      if (typeof app.onInit === 'function') {
+        app.onInit(() => {
+          const hp = resolveAppHead();
+          if (hp) {
+            syncRouteHeadIfNeeded(hp, current.peek());
+          }
+        });
+      }
+
+      // Attach reactive head sync ONLY on mount so SSR requests never leak effect subscriptions
+      if (typeof app.onMount === 'function') {
+        app.onMount(() => {
+          disposeHeadEffect = effect(() => {
+            const st = current.value;
+            const hp = resolveAppHead();
+            if (hp) {
+              syncRouteHeadIfNeeded(hp, st);
+            }
+          });
+          return () => {
+            if (disposeHeadEffect) {
+              disposeHeadEffect();
+              disposeHeadEffect = null;
+            }
+          };
+        });
+      }
 
       const abortPending = () => {
+        if (disposeHeadEffect) {
+          disposeHeadEffect();
+          disposeHeadEffect = null;
+        }
+        lastSyncedHead = null;
+        lastSyncedState = null;
         ++navAttemptId;
         ++navId;
         if (activeAbort) {
@@ -1014,7 +1272,10 @@ export function Link(props = {}) {
     activeClass = 'active',
     exact = false,
     replace = false,
+    prefetch = 'hover',
     onClick,
+    onMouseEnter,
+    onFocus,
     children,
     ...rest
   } = props;
@@ -1032,6 +1293,24 @@ export function Link(props = {}) {
 
   const baseClass = cls ?? className ?? '';
   const mergedClass = [baseClass, isActive ? activeClass : ''].filter(Boolean).join(' ');
+
+  const triggerPrefetch = () => {
+    if (prefetch === 'hover' && router.mode !== 'memory' && typeof router.prefetch === 'function') {
+      router.prefetch(to);
+    }
+  };
+
+  /** @param {any} e */
+  function handleMouseEnter(e) {
+    if (typeof onMouseEnter === 'function') onMouseEnter(e);
+    triggerPrefetch();
+  }
+
+  /** @param {any} e */
+  function handleFocus(e) {
+    if (typeof onFocus === 'function') onFocus(e);
+    triggerPrefetch();
+  }
 
   /** @param {any} e */
   function handleClick(e) {
@@ -1060,6 +1339,8 @@ export function Link(props = {}) {
     class: mergedClass || undefined,
     'aria-current': isActive ? 'page' : undefined,
     onClick: handleClick,
+    ...(prefetch === 'hover' || typeof onMouseEnter === 'function' ? { onMouseEnter: handleMouseEnter } : {}),
+    ...(prefetch === 'hover' || typeof onFocus === 'function' ? { onFocus: handleFocus } : {}),
   };
 
   if (Array.isArray(children)) {

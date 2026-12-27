@@ -1,10 +1,10 @@
 /* =============================================================================
- * @nulweld/styles — Base & Global Typography (Compiled from styles/_globals.scss)
+ * @nulweld/styles — Base & Global Typography (Nulweld Components)
  * ============================================================================= */
 
-@layer rc.reset, rc.tokens, rc.base, rc.components;
+@layer nc.reset, nc.tokens, nc.base, nc.components;
 
-@layer rc.base {
+@layer nc.base {
   *, *::before, *::after {
     box-sizing: border-box;
   }

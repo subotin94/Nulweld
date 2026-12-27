@@ -11,7 +11,7 @@ Generated directly from Nulweld source documentation and package `AGENTS.md` man
 
 Nulweld is a **zero-dependency, native-ESM, full-stack web application framework** for **Node.js 24 LTS** and modern browsers. Out of the box, it combines:
 
-- **Frontend:** Fine-grained Signals, VDOM, Class Components (`@Component`, `@Signal`, `@Computed`, `@Effect`, `inject()`), SSR/Hydration (`@nulweld/web`), SPA routing (`@nulweld/router`), i18n (`@nulweld/i18n`), typed RPC HTTP client (`@nulweld/http`), 30 Fluent UI components (`@nulweld/ui` + `@nulweld/styles`), and native `.tsx` + `.scss` compilers (`@nulweld/cli`).
+- **Frontend:** Fine-grained Signals, VDOM, Class Components (`@Component`, `@Signal`, `@Computed`, `@Effect`, `inject()`), SSR/Hydration (`@nulweld/web`), SPA routing (`@nulweld/router`), i18n (`@nulweld/i18n`), typed RPC HTTP client (`@nulweld/http`), 38 Nulweld Components (`Nc*`, `@nulweld/components` + `@nulweld/styles`), and native `.tsx` + `.scss` compilers (`@nulweld/cli`).
 - **Validation:** Isomorphic fluent validation, coercion, `Infer<T>`, Standard Schema v1 (`~standard`), introspection, and JSON Schema export (`@nulweld/schema`).
 - **Database:** Standalone TypeORM-inspired Data Mapper ORM (`@nulweld/orm`) with built-in zero-dependency SQLite (`node:sqlite`), PostgreSQL, and MySQL drivers.
 - **Backend:** NestJS-inspired DI/module server (`@nulweld/server`) with Radix/`URLPattern` routing, Guards/Interceptors/Pipes/Filters, Auth & RBAC, SSE, RFC 6455 WebSockets, Scheduler, Health, and optional zero-dep decorators.
@@ -97,7 +97,7 @@ apps/erp-web/
 ├── project.json         # runtime: browser, dev.options.apiProject: "erp-api"
 ├── index.html           # Import map + @nulweld/styles + /styles.scss + /app.tsx
 ├── api.ts               # createTypedClient<FullstackApiContracts>(), WS/SSE helper (imports @workspace/erp-shared)
-├── app.tsx              # Fluent TSX application using @nulweld/web Signals & @nulweld/ui components
+├── app.tsx              # Fluent TSX application using @nulweld/web Signals & @nulweld/components components
 └── styles.scss          # Theme-token SCSS using @nulweld/styles variables
 libs/erp-shared/
 ├── project.json         # runtime: isomorphic, importPath: "@workspace/erp-shared"
@@ -370,7 +370,7 @@ app.logger.info(`Server ready at ${info.url}`);
 ```tsx
 import { Component, Signal, createApp, inject } from '@nulweld/web';
 import { createTypedClient, HttpError } from '@nulweld/http';
-import { nulweldUI, RcButton, RcCard, RcInput, RcLayout, TOAST_TOKEN } from '@nulweld/ui';
+import { nulweldComponents, NcButton, NcCard, NcInput, NcLayout, TOAST_TOKEN } from '@nulweld/components';
 
 interface TaskDto {
   id: string;
@@ -448,38 +448,38 @@ class TasksPage extends Component {
 
   render() {
     return (
-      <RcLayout>
-        <RcCard title="Tasks">
+      <NcLayout>
+        <NcCard title="Tasks">
           <form onSubmit={this.addTask}>
-            <RcInput
+            <NcInput
               value={this.title}
               placeholder="New task title"
               onInput={(e: any) => { this.title = e.target.value; }}
             />
-            <RcButton type="submit" status="primary">Add</RcButton>
+            <NcButton type="submit" status="primary">Add</NcButton>
           </form>
           <ul>
             {this.tasks.map((t) => (
               <li key={t.id}>
                 {t.title} ({t.status})
-                <RcButton
+                <NcButton
                   size="sm"
                   variant="ghost"
                   status="danger"
                   onClick={() => api.tasks.remove({ params: { id: t.id } }).then(() => this.load())}
                 >
                   Delete
-                </RcButton>
+                </NcButton>
               </li>
             ))}
           </ul>
-        </RcCard>
-      </RcLayout>
+        </NcCard>
+      </NcLayout>
     );
   }
 }
 
-createApp(TasksPage).use(nulweldUI({ theme: 'default' })).mount('#app');
+createApp(TasksPage).use(nulweldComponents({ theme: 'default' })).mount('#app');
 ```
 
 ### Step 5 — Run & Test
@@ -524,33 +524,39 @@ node packages/cli/nulweld.mjs init [dir] \
   [--render ssr|spa|api-only] \
   [--name <pkg>] \
   [--scope <scope>] \
+  [--agents all|universal,claude,cursor,copilot] \
+  [--no-ai] \
+  [--no-mcp] \
+  [--strict-zero-dep] \
   [--yes] \
   [--force]
 ```
 
 - When invoked in an interactive TTY without `--yes` and missing `[dir]`, `--preset`, or fullstack `--render`, launches a zero-dependency readline wizard (`promptInitOptions`).
 - `--render ssr|spa|api-only` selects the full-stack hosting & rendering mode (and infers `--preset fullstack` if `--preset` is omitted).
+- By default, `init` scaffolds multi-agent AI rules and MCP configs (`--agents all|universal,claude,cursor,copilot`). Pass `--no-ai` to skip AI context files, `--no-mcp` to omit MCP config files, or `--strict-zero-dep` to enforce zero-dependency guidance.
 
 ---
 
 ### Workspace Commands (`generate|g`, `run`, `run-many`, `affected`, `graph`, `show`, `lint`, `reset`)
 
 ```bash
-node packages/cli/nulweld.mjs generate|g app <name> [--type frontend|backend|fullstack] [--render spa|ssr|api-only] [--scope <tag>] [--port 4200] [--api-port 3000]
-node packages/cli/nulweld.mjs generate|g lib <name> [--runtime isomorphic|browser|node] [--scope <tag>] [--import-path <alias>]
+node packages/cli/nulweld.mjs generate|g app <name> [--type frontend|backend|fullstack] [--render spa|ssr|api-only] [--scope <tag>] [--port 4200] [--api-port 3000] [--dry-run]
+node packages/cli/nulweld.mjs generate|g lib <name> [--runtime isomorphic|browser|node] [--scope <tag>] [--import-path <alias>] [--dry-run]
+node packages/cli/nulweld.mjs generate|g resource <name> [--project <api-app>] [--shared <isomorphic-lib>] [--dry-run] [--force]
 node packages/cli/nulweld.mjs run <project>:<target> [--skip-cache] [--parallel N]
 node packages/cli/nulweld.mjs run-many -t <build|test|lint|audit> [--projects a,b] [--exclude c] [--parallel N] [--skip-cache]
 node packages/cli/nulweld.mjs affected -t <build|test|lint|audit> [--base main] [--head HEAD] [--parallel N] [--skip-cache]
 node packages/cli/nulweld.mjs graph [--format text|json|mermaid|html] [--out <file>]
 node packages/cli/nulweld.mjs show projects [--affected] [--type app|lib] [--json]
 node packages/cli/nulweld.mjs show project <name> [--json]
-node packages/cli/nulweld.mjs lint [project] [--skip-cache]
+node packages/cli/nulweld.mjs lint [project] [--skip-cache] [--json]
 node packages/cli/nulweld.mjs reset
 ```
 
 | Command | Behavior |
 | --- | --- |
-| `generate\|g app\|lib <name>` | Scaffolds a new workspace app under `apps/<name>` or shared library under `libs/<name>`, configuring `project.json`, `tsconfig.json` path mappings, and boundary tags. |
+| `generate\|g app\|lib\|resource <name>` | Scaffolds a new workspace app under `apps/<name>`, a shared library under `libs/<name>`, or a full-stack CRUD vertical slice (`resource`: DTO, `@Entity`, Service, Controller, test) with `--dry-run` preview support. |
 | `run <project>:<target>` | Runs a single project target (`build`, `test`, `lint`, `audit`, `dev`, `server`) with topological dependency execution and `.nulweld/cache` caching. |
 | `run-many -t <target>` | Executes a target across multiple (or all) workspace projects in parallel respecting project graph dependencies. |
 | `affected -t <target>` | Computes git-changed projects (and transitive dependents) between `--base` and `--head` and runs `<target>` only on affected projects. |
@@ -558,6 +564,21 @@ node packages/cli/nulweld.mjs reset
 | `show projects` / `show project <name>` | Lists workspace projects (optionally filtered by `--affected` or `--type app\|lib`) or inspects one project's resolved configuration. |
 | `lint [project]` | Enforces workspace module boundaries, runtime containment, and theme-token rules across all projects or a single project. |
 | `reset` | Clears the local `.nulweld/cache` computation cache. |
+
+---
+
+### AI & Agent Tooling (`ai`, `mcp`)
+
+```bash
+node packages/cli/nulweld.mjs ai [init|sync] [--dir .] [--agents all|universal,claude,cursor,copilot] [--force] [--no-mcp] [--strict-zero-dep] [--json]
+node packages/cli/nulweld.mjs mcp [--dir .] [--allow-write]
+```
+
+| Command | Behavior |
+| --- | --- |
+| `ai init` | Adds missing multi-agent consumer AI context files (`AGENTS.md` + `.agents/` + `.mcp.json`, `CLAUDE.md`, `.cursor/rules/nulweld.mdc` + `.cursor/mcp.json`, `.github/copilot-instructions.md` + `.vscode/mcp.json`) without overwriting existing files unless `--force` is passed. |
+| `ai sync` | Refreshes existing Nulweld AI context files and merges the `nulweld` server entry into existing MCP configuration files. |
+| `mcp [--dir .] [--allow-write]` | Starts the zero-dependency stdio JSON-RPC 2.0 MCP server (`nulweld_workspace_graph`, `nulweld_docs`, `nulweld_ui_tokens`, `nulweld_audit`, `nulweld_db_status`, `nulweld_live_introspect`, `nulweld_generate`). File-writing generation requires both `apply: true` and `--allow-write`. |
 
 ---
 
@@ -757,7 +778,43 @@ CMD ["node", "dist/apps/erp-api/server/main.js"]
 
 ---
 
-## 3. Node.js 24 LTS Native Features Checklist
+## 3. Self-Hosted Website Deployment (PM2) & Azure DevOps CI/CD
+
+### Hosting the Nulweld Website (`apps/demo`) Locally or on a Server
+
+`npm run build` (`node packages/cli/nulweld.mjs build demo`) produces a content-hashed production SPA in `dist/apps/demo/`. Serve it with zero external dependencies via `@nulweld/server`:
+
+```bash
+# 1. Production build (Merkle-hashed JS/CSS + rewritten importmap + modulepreload)
+npm run build
+
+# 2. Serve with `@nulweld/server` (WebAppModule SPA fallback, CSP importmap hashes, /health/live & /health/ready)
+NODE_ENV=production PORT=4500 npm run start:prod
+```
+
+For production hosting on a Linux machine with PM2 (runtime defaults are configured directly in `ecosystem.config.cjs` and can be overridden via `PORT`, `HOST`, `PM2_APP_NAME`, or `NODE_BIN` environment variables):
+
+```bash
+# Stage minimal zero-dep runtime + dist/apps/demo into ~/apps/nulweld-demo, check PM2 port/name collisions,
+# reload PM2 under Node 24+, poll /health/ready, and automatically roll back on failure:
+bash scripts/deploy-demo.sh --deploy-dir "$HOME/apps/nulweld-demo" --skip-pull
+
+# Or deploy directly inside an on-server git checkout (pulls fast-forward, builds, reloads, health-checks):
+npm run deploy:demo
+```
+
+### Azure DevOps Pipeline (`.azure-pipelines/nulweld-deploy.yml`)
+
+Runs on self-hosted pool `'Default'` with Node 24 (`UseNode@1`, zero `npm install`):
+
+1. **Stage `Verify` (PRs & `main`)**: Runs `npm run audit`, `npm run lint`, `.d.ts` check, `npm test`, `nulweld run-many -t build --skip-cache`, and `npm run smoke:pack` (real offline `.tgz` consumer E2E test), and publishes `dist/apps/demo` as a pipeline artifact.
+2. **Stage `Release` (`main` only)**:
+   - **`PublishNpm`**: Uses `NPM_TOKEN` from variable group `npm-secrets` to publish all 12 `@nulweld/*` packages + `nulweld` + `create-nulweld` in topological order (`node scripts/publish-packages.mjs --publish --skip-existing --skip-smoke`). Already-published versions are skipped cleanly; cut a new release with `node scripts/publish-packages.mjs --bump <x.y.z>`.
+   - **`DeployDemo`**: Runs `scripts/deploy-demo.sh --deploy-dir "$HOME/apps/nulweld-demo" --skip-pull` with PM2 collision checking (`scripts/check-pm2-target.mjs`) and automatic `/health/ready` rollback.
+
+---
+
+## 4. Node.js 24 LTS Native Features Checklist
 
 Nulweld is designed from the ground up around Node 24 LTS standard-library APIs:
 
@@ -777,7 +834,7 @@ Nulweld is designed from the ground up around Node 24 LTS standard-library APIs:
 
 ---
 
-## 4. Production Security Hardening Checklist
+## 5. Production Security Hardening Checklist
 
 Before deploying to production, verify every item below:
 
@@ -821,7 +878,7 @@ This specification defines a full-stack, zero-dependency, NestJS-inspired backen
    - **Optional Decorator Layer:** A zero-dep TypeScript decorator & constructor-param-type compiler loaded via `module.registerHooks` (or lowered during `nulweld build`) that compiles `@Module`, `@Controller`, `@Get/@Post/...`, `@Injectable`, `@Entity`, `@Column`, `@ManyToOne`, and `constructor(private readonly svc: OrdersService)` straight into the exact same internal metadata registry.
 4. **Nulweld-Native Developer & Admin Experience (No Generic Swagger):**
    - `@nulweld/devtools` renders a Fluent Light/Dark **Nulweld UI API Explorer**, **ORM Entity/Relation Graph**, and **DI Module Inspector** directly from `@nulweld/schema`, `@nulweld/server`, and `@nulweld/orm` metadata.
-   - `@nulweld/admin` provides an opt-in, RBAC-protected, extendable **Admin Database Panel** built with `@nulweld/ui` and `@nulweld/styles`.
+   - `@nulweld/admin` provides an opt-in, RBAC-protected, extendable **Admin Database Panel** built with `@nulweld/components` and `@nulweld/styles`.
 5. **Security by Default:** Parameterized SQL everywhere (including an auto-parameterized `sql` tagged template), prototype-pollution key rejection, strict body/header limits, mandatory `authGuard` + explicit entity opt-in on `@nulweld/admin`, production safety guards on `synchronize` and `@nulweld/devtools`, and zero `eval` / `new Function` in compilers.
 
 ---
@@ -834,7 +891,7 @@ flowchart TB
         SCHEMA["@nulweld/schema<br/>packages/schema/"]
         WEB["@nulweld/web<br/>packages/core/"]
         HTTP["@nulweld/http<br/>packages/http/"]
-        UI["@nulweld/ui + @nulweld/styles"]
+        UI["@nulweld/components + @nulweld/styles"]
     end
 
     subgraph Backend["Node 24 Server & Data"]
@@ -1366,7 +1423,7 @@ DevToolsModule.forRoot({
 ### Architecture & Views
 
 - **Backend Introspection Endpoint (`/__devtools/api/manifest.json`):** Serializes live metadata directly from `@nulweld/server`'s `RouteRegistry`, `@nulweld/schema`'s `describeSchema()`, `@nulweld/orm`'s `DataSource.entities`, and the DI container's `ModuleGraph`.
-- **Frontend App (served at `/__devtools`):** Built directly with `@nulweld/web` + `@nulweld/ui` + `@nulweld/styles` (shared Light/Dark theme toggle, zero external assets!).
+- **Frontend App (served at `/__devtools`):** Built directly with `@nulweld/web` + `@nulweld/components` + `@nulweld/styles` (shared Light/Dark theme toggle, zero external assets!).
 - **Three Built-in Views:**
   1. **API Explorer:**
      - Left navigation grouped by Module -> Controller -> Route with color-coded HTTP method badges (`GET`, `POST`, `PATCH`, `DELETE`), auth lock indicators, and required permission pills.
@@ -1382,7 +1439,7 @@ DevToolsModule.forRoot({
 
 ## 9. `@nulweld/admin` Specification (`packages/admin/`)
 
-Opt-in, security-hardened, extendable **Admin Database Panel** built with `@nulweld/ui`, `@nulweld/orm`, and `@nulweld/schema`.
+Opt-in, security-hardened, extendable **Admin Database Panel** built with `@nulweld/components`, `@nulweld/orm`, and `@nulweld/schema`.
 
 ```ts
 AdminModule.forRoot({
@@ -1657,17 +1714,52 @@ export const MailerModule = {
 
 ### `inject()`, `forwardRef()`, `Scope`, `RequestContext` & `ModuleRef`
 
-- **`inject(Token, { optional?: true })`:** Valid inside class field initializers, class constructors, `defineService.setup()`, `defineController.setup()`, `defineGateway.setup()`, and `useFactory()`. Throws if called outside an active injection context.
+- **`inject(Token, { optional?: true, defaultValue? })`:** Valid inside class field initializers, class constructors, `defineService.setup()`, `defineController.setup()`, `defineGateway.setup()`, and `useFactory()`. Throws if called outside an active injection context.
+- **Decorator & Zero-Compile Injection Parity:** Combine `@Injectable({ scope })`, constructor parameter types, `@Inject(TOKEN)`, `@Optional()`, `static inject = [...]`, or `inject(TOKEN)` seamlessly across the same module graph.
 - **`forwardRef(() => Target)`:** Breaks intentional circular references between modules or providers. Non-deferred cycles fail fast with `CircularDependencyError` (`.cycle: string[]`).
 - **Scopes (`Scope.SINGLETON`, `Scope.TRANSIENT`, `Scope.REQUEST`):**
-  - `SINGLETON` (default): one instance per container.
-  - `TRANSIENT`: fresh instance on every injection.
-  - `REQUEST`: fresh instance per HTTP request stored inside `RequestContext`.
-  - **Best practice:** Prefer `Scope.SINGLETON` + `inject(RequestContext)` to avoid request-scope DI contagion and keep per-request allocations near zero.
+  - `SINGLETON` (default): one instance per container; participates in all 5 lifecycle hooks.
+  - `TRANSIENT`: fresh instance on every injection or `await moduleRef.resolve(Token)`.
+  - `REQUEST`: fresh instance per HTTP request stored inside `RequestContext` (`AsyncLocalStorage`), deduplicated across concurrent async resolves within the same request and automatically GC'd when the request ends.
+  - **Strict Scope-Contagion Protection:** Injecting a `Scope.REQUEST` provider directly into a `Scope.SINGLETON` service or controller fails fast with `DI Scope Error: Cannot inject REQUEST-scoped provider "<Token>" into SINGLETON "<Consumer>"`. From a `SINGLETON`, resolve `REQUEST`-scoped services per request via `await this.moduleRef.resolve(MyRequestService)` (or inject `RequestContext` directly). A `Scope.REQUEST` provider (or `@Injectable({ scope: Scope.REQUEST })` guard/interceptor/pipe) may directly inject other `Scope.REQUEST` providers.
+  - **Best practice:** Prefer `Scope.SINGLETON` + `inject(RequestContext)` to keep per-request allocations near zero.
 - **`RequestContext`:** Automatically populated via `AsyncLocalStorage` (`requestContextStorage`) on every request:
   - `requestId` (from incoming `X-Request-Id` or generated UUID)
   - `traceId`, `user`, `tenantId`, `signal` (`AbortSignal`), `startTime`, `store` (`Map`), plus `.get(key)` / `.set(key, val)`.
-- **`ModuleRef`:** Inject `ModuleRef` for dynamic runtime lookups via `moduleRef.get(Token, { strict?, optional? })` or `await moduleRef.resolve(Token)`.
+- **`ModuleRef`:** Inject `ModuleRef` for dynamic runtime lookups via `moduleRef.get(Token, { strict?, optional? })` (sync singletons, strict encapsulation by default) or `await moduleRef.resolve(Token, { optional? })` (`REQUEST`, `TRANSIENT`, and async `useFactory` providers).
+
+```ts
+import { Injectable, Controller, Get, Scope, ModuleRef, RequestContext, inject } from '@nulweld/server';
+
+@Injectable({ scope: Scope.REQUEST })
+export class RequestAuditBuffer {
+  private readonly reqCtx = inject(RequestContext);
+  private readonly entries: string[] = [];
+
+  record(event: string) {
+    this.entries.push(`${this.reqCtx.requestId}:${event}`);
+  }
+
+  snapshot() {
+    return { requestId: this.reqCtx.requestId, entries: [...this.entries] };
+  }
+}
+
+@Controller('/api/audit-demo')
+export class AuditDemoController {
+  constructor(private readonly moduleRef: ModuleRef) {}
+
+  @Get('/')
+  async run() {
+    // Both resolves within the same HTTP request return the exact same RequestAuditBuffer instance
+    const a = await this.moduleRef.resolve(RequestAuditBuffer);
+    const b = await this.moduleRef.resolve(RequestAuditBuffer);
+    a.record('step-1');
+    b.record('step-2');
+    return a.snapshot();
+  }
+}
+```
 
 ---
 
@@ -3463,7 +3555,7 @@ When enabled, `DevToolsModule` mounts four endpoints:
 | --- | --- |
 | `GET <path>` | Serves the XSS-safe HTML5 shell loading the Fluent Light/Dark SPA (`client/app.js`, `client/devtools.css`, `@nulweld/styles`). |
 | `GET <path>/api/manifest.json` | Live introspection JSON: `{ meta, personas, routes, routeGroups, orm, di }`. |
-| `GET <path>/assets/*` | Allowlisted static asset endpoint serving only web assets from `devtools/client`, `core`, `ui`, and `styles`. |
+| `GET <path>/assets/*` | Allowlisted static asset endpoint serving only web assets from `devtools/client`, `core`, `components`, and `styles`. |
 | `GET <path>/client/*` | Direct allowlisted mount for DevTools browser client modules (`app.js`, `schema-form.js`, `snippets.js`, `graph-layout.js`, `devtools.css`). |
 
 The manifest JSON powers all three portal views (and can also be fed into `createTypedClient({ manifest })` from `@nulweld/http` or generated programmatically via `buildDevToolsManifest()`):
@@ -4348,26 +4440,26 @@ Execution order: `RequestContext (ALS)` -> `Middleware` -> `Route Match` -> `Gua
 
 ---
 
-<!-- source: packages/ui/AGENTS.md (@nulweld/ui) -->
+<!-- source: packages/components/AGENTS.md (@nulweld/components) -->
 
-# `@nulweld/ui` — Agent Quick Reference
+# `@nulweld/components` — Nulweld Components Agent Quick Reference
 
-First-class 30/30 1:1 Resolve Components UI plugin for Nulweld (`@nulweld/web`). Zero external dependencies, browser-only (zero `node:*` imports), SSR-safe, styled 100% by the real compiled `@nulweld/styles` CSS synced from `@resolve-components/theme`.
+First-class **Nulweld Components** UI library (38 Fluent components) and plugin for Nulweld (`@nulweld/web`). Zero external dependencies, browser-only (zero `node:*` imports), SSR-safe, styled 100% by `@nulweld/styles` (775 Fluent Light/Dark design tokens).
 
 ## Plugin Setup
 
 ```tsx
 import { createApp } from '@nulweld/web';
-import { nulweldUI } from '@nulweld/ui';
+import { nulweldComponents } from '@nulweld/components';
 
 const app = createApp(App);
-app.use(nulweldUI({
+app.use(nulweldComponents({
   theme: 'default', // 'default' | 'dark'
   stylesHref: '/packages/styles/nulweld-styles.css', // set null to manage CSS manually
 }));
 ```
 
-`nulweldUI()` adopts `nulweld-styles.css`, toggles `.rc-theme-<theme>` on `document.documentElement`, and provides `THEME_TOKEN`, `DIALOG_TOKEN`, and `TOAST_TOKEN`.
+`nulweldComponents()` adopts `nulweld-styles.css`, toggles `.nc-theme-<theme>` on `document.documentElement`, and provides `THEME_TOKEN`, `DIALOG_TOKEN`, and `TOAST_TOKEN`.
 
 ## Services & DI Tokens (`services.js`)
 
@@ -4379,58 +4471,55 @@ Inject UI services via `inject(TOKEN)` from `@nulweld/web` (or `@Inject(TOKEN)` 
 
 ## Modular Layout (`components/*.js`)
 
-All 30 Resolve Components live in focused modules under `packages/ui/components/` (`shared.js` + 30 component modules). `basic-components.js` and `form-data-components.js` remain as backwards-compatible re-export shims.
+All 38 **Nulweld Components** (`Nc*`) live in focused modules under `packages/components/components/` (`shared.js` + 38 component modules). `basic-components.js` and `form-data-components.js` remain as backwards-compatible module path re-export shims.
 
-### Layout & Navigation (5)
-- `components/navbar.js` — `RcNavbar`, `RcNavbarBrand`, `RcNavbarSpacer`, `RcNavbarActions`, `RcNavbarRow`
-- `components/layout.js` — `RcLayout` (composes `<rc-navbar>`, `<rc-sidenav-container>`, `<rc-sidenav>`, `<RcDialogHost>`, `<RcToastHost>`)
-- `components/tabs.js` — `RcTabs`, `RcTab`
-- `components/accordion.js` — `RcAccordion`, `RcAccordionItem`
-- `components/menu.js` — `RcMenu`, `RcMenuItem`, `RcMenuSeparator`
-
-### Form Controls (10)
-- `components/button.js` — `RcButton` (`variant='filled'|'outline'|'ghost'`, `status`, `size`, `iconOnly?`, `loading?`, `disabled?`, `as='button'|'a'`)
-- `components/input.js` — `RcField`, `RcInput`
-- `components/select.js` — `RcSelect`, `RcOption` (searchable, multiple, keyboard nav, fixed overlay escape)
-- `components/autocomplete.js` — `RcAutocomplete` (async loading, debounce, custom `filterFn`/`renderOption`, clearable, keyboard combobox)
-- `components/datepicker.js` — `RcDatepicker` (`mode='date'|'datetime'|'time'`, days/months/years views, min/max/`disabledDate`, keyboard grid nav)
-- `components/checkbox.js` — `RcCheckbox`
-- `components/toggle.js` — `RcToggle`
-- `components/radio.js` — `RcRadioGroup`, `RcRadioButton`
-- `components/slider.js` — `RcSlider`
-- `components/file-upload.js` — `RcFileUpload` (drag-and-drop depth counter, `accept`/`maxFileSize`/`maxFiles`/`validateFile`, accessible file list)
-
-### Data Display & Performance (7)
-- `components/card.js` — `RcCard`
-- `components/table.js` — `RcTable`
-- `components/paginator.js` — `RcPaginator`, `buildPages`
-- `components/tree.js` — `RcTree` (WAI-ARIA roving tabindex, single/multiple select, optional checkboxes, custom `renderNode`)
-- `components/virtual-scroll.js` — `RcVirtualScroll` (O(1) fixed-height windowing, overscan, resize observer, deterministic SSR)
-- `components/infinite-scroll.js` — `RcInfiniteScroll` (`IntersectionObserver` + scroll fallback, async re-entrancy guard, SSR-safe)
-- `components/icon.js` — `RcIcon`, `RC_ICON_NAMES` (53 crisp zero-dep inline 24x24 SVG icons)
-
-### Feedback & Status (5)
-- `components/alert.js` — `RcAlert`
-- `components/badge.js` — `RcBadge`
-- `components/chip.js` — `RcChip`
-- `components/spinner.js` — `RcSpinner`
-- `components/progress-bar.js` — `RcProgressBar`, `getProductionProgressStatus`
-
-### Overlays (3)
-- `components/dialog.js` — `RcDialogHost` (native `<dialog class="rc-dialog-native">` wrapping `<rc-dialog-container class="rc-dialog">`)
-- `components/toast.js` — `RcToastHost` (`<rc-toast-container>` + `<rc-toast>`)
-- `components/tooltip.js` — `RcTooltip`
-
-### Nulweld-Native Components (`Nc*` — 8)
-Token-pure Nulweld components styled via `@nulweld/styles` (`bridge.css` / `nulweld-styles.css`) for Light & Dark parity:
-- `components/drawer.js` — `NcDrawer` (native `<dialog>` top-layer slide-over sheet: `right`/`left`/`top`/`bottom`, Escape & backdrop close)
+### Layout & Navigation (8)
+- `components/navbar.js` — `NcNavbar`, `NcNavbarBrand`, `NcNavbarSpacer`, `NcNavbarActions`, `NcNavbarRow`
+- `components/layout.js` — `NcLayout` (composes `<nc-navbar>`, `<nc-sidenav-container>`, `<nc-sidenav>`, `<NcDialogHost>`, `<NcToastHost>`)
+- `components/tabs.js` — `NcTabs`, `NcTab`
+- `components/accordion.js` — `NcAccordion`, `NcAccordionItem`
+- `components/menu.js` — `NcMenu`, `NcMenuItem`, `NcMenuSeparator`
 - `components/breadcrumb.js` — `NcBreadcrumb` (accessible `<nav><ol>` trail with icons, custom separator, `maxItems` overflow expand, `aria-current="page"`)
-- `components/popover.js` — `NcPopover` (anchored click/hover interactive card with outside-click & Escape close and fixed-overlay escape)
-- `components/skeleton.js` — `NcSkeleton` (`text`, `circle`, `rect`, `card` presets + `loading={false}` content wrapper)
-- `components/avatar.js` — `NcAvatar`, `NcAvatarGroup`, `extractInitials` (image + initials fallback on error, presence dot, stacked `+N` overflow)
 - `components/stepper.js` — `NcStepper` (horizontal/vertical multi-step progress & clickable/linear wizard with keyboard nav)
 - `components/divider.js` — `NcDivider` (horizontal/vertical `solid`/`dashed`/`dotted` separator with optional aligned label)
+
+### Form Controls (10)
+- `components/button.js` — `NcButton` (`variant='filled'|'outline'|'ghost'`, `status`, `size`, `iconOnly?`, `loading?`, `disabled?`, `as='button'|'a'`)
+- `components/input.js` — `NcField`, `NcInput`
+- `components/select.js` — `NcSelect`, `NcOption` (searchable, multiple, keyboard nav, fixed overlay escape)
+- `components/autocomplete.js` — `NcAutocomplete` (async loading, debounce, custom `filterFn`/`renderOption`, clearable, keyboard combobox)
+- `components/datepicker.js` — `NcDatepicker` (`mode='date'|'datetime'|'time'`, days/months/years views, min/max/`disabledDate`, keyboard grid nav)
+- `components/checkbox.js` — `NcCheckbox`
+- `components/toggle.js` — `NcToggle`
+- `components/radio.js` — `NcRadioGroup`, `NcRadioButton`
+- `components/slider.js` — `NcSlider`
+- `components/file-upload.js` — `NcFileUpload` (drag-and-drop depth counter, `accept`/`maxFileSize`/`maxFiles`/`validateFile`, accessible file list)
+
+### Data Display & Performance (8)
+- `components/card.js` — `NcCard`
+- `components/table.js` — `NcTable`
+- `components/paginator.js` — `NcPaginator`, `buildPages`
+- `components/tree.js` — `NcTree` (WAI-ARIA roving tabindex, single/multiple select, optional checkboxes, custom `renderNode`)
+- `components/virtual-scroll.js` — `NcVirtualScroll` (O(1) fixed-height windowing, overscan, resize observer, deterministic SSR)
+- `components/infinite-scroll.js` — `NcInfiniteScroll` (`IntersectionObserver` + scroll fallback, async re-entrancy guard, SSR-safe)
+- `components/icon.js` — `NcIcon`, `NC_ICON_NAMES` (53 crisp zero-dep inline 24x24 SVG icons)
+- `components/avatar.js` — `NcAvatar`, `NcAvatarGroup`, `extractInitials` (image + initials fallback on error, presence dot, stacked `+N` overflow)
+
+### Feedback & Status (7)
+- `components/alert.js` — `NcAlert`
+- `components/badge.js` — `NcBadge`
+- `components/chip.js` — `NcChip`
+- `components/spinner.js` — `NcSpinner`
+- `components/progress-bar.js` — `NcProgressBar`, `getProductionProgressStatus`
+- `components/skeleton.js` — `NcSkeleton` (`text`, `circle`, `rect`, `card` presets + `loading={false}` content wrapper)
 - `components/empty-state.js` — `NcEmptyState` (structured zero-data panel with semantic icon badge, title, description, and CTA slot)
+
+### Overlays (5)
+- `components/dialog.js` — `NcDialogHost` (native `<dialog class="nc-dialog-native">` wrapping `<nc-dialog-container class="nc-dialog">`)
+- `components/drawer.js` — `NcDrawer` (native `<dialog>` top-layer slide-over sheet: `right`/`left`/`top`/`bottom`, Escape & backdrop close)
+- `components/popover.js` — `NcPopover` (anchored click/hover interactive card with outside-click & Escape close and fixed-overlay escape)
+- `components/toast.js` — `NcToastHost` (`<nc-toast-container>` + `<nc-toast>`)
+- `components/tooltip.js` — `NcTooltip`
 
 ---
 
@@ -4438,37 +4527,37 @@ Token-pure Nulweld components styled via `@nulweld/styles` (`bridge.css` / `nulw
 
 # `@nulweld/styles` — Agent Quick Reference
 
-Zero-dependency pure native CSS design system **compiled directly from the real `@resolve-components/theme` SCSS source** via `sync-styles.mjs` + `packages/cli/scss-compiler.mjs` (zero hand-written component CSS!).
+Zero-dependency pure native CSS design system for **Nulweld Components**, compiled into CSS Cascade Layers (`@layer nc.reset, nc.tokens, nc.base, nc.components;`) via `sync-styles.mjs` + `packages/cli/scss-compiler.mjs`.
 
 ## Sync Pipeline (`sync-styles.mjs`)
 
-Regenerate all CSS and `sync-manifest.json` directly from `@resolve-components/theme` SCSS:
+Regenerate all CSS and `sync-manifest.json` from the theme SCSS source:
 ```bash
 npm run sync:styles
-# or custom source path (monorepo src/lib or npm-installed @resolve-components/theme):
+# or custom source path:
 node packages/styles/sync-styles.mjs --from <path>
 ```
 
 Outputs:
-- `tokens.css` — 775 CSS custom properties compiled from `styles/theming/_mapping.scss`, `styles/themes/_default.scss` (`:root, .rc-theme-default`), and `styles/themes/_dark.scss` (`.rc-theme-dark`).
-- `base.css` — Compiled from real `styles/_globals.scss` inside `@layer rc.base`.
-- `components/rc-*.css` & `components.css` — All 30 real Resolve Component stylesheets (`accordion`, `alert`, `autocomplete`, `badge`, `button`, `card`, `checkbox`, `chip`, `datepicker`, `dialog`, `file-upload`, `icon`, `infinite-scroll`, `input`, `menu`, `navbar`, `paginator`, `progress-bar`, `radio`, `select`, `sidenav`, `slider`, `spinner`, `table`, `tabs`, `toast`, `toggle`, `tooltip`, `tree`, `virtual-scroll`) compiled into `@layer rc.components`.
-- `bridge.css` — Minimal light-DOM host display + zero-CDK overlay bridge (`dialog.rc-dialog-native::backdrop`, fixed toast stack, select/menu/tooltip overlay anchoring, layout & card slots) driven 100% by `var(--*)` Resolve tokens.
+- `tokens.css` — 775 CSS custom properties (`:root, .nc-theme-default` for Light and `.nc-theme-dark` for Dark).
+- `base.css` — Global typography & base styles inside `@layer nc.base`.
+- `components/nc-*.css` & `components.css` — All 30 compiled Nulweld Component base stylesheets (`accordion`, `alert`, `autocomplete`, `badge`, `button`, `card`, `checkbox`, `chip`, `datepicker`, `dialog`, `file-upload`, `icon`, `infinite-scroll`, `input`, `menu`, `navbar`, `paginator`, `progress-bar`, `radio`, `select`, `sidenav`, `slider`, `spinner`, `table`, `tabs`, `toast`, `toggle`, `tooltip`, `tree`, `virtual-scroll`) compiled into `@layer nc.components`.
+- `bridge.css` — Light-DOM host defaults, zero-CDK overlay bridge (`dialog.nc-dialog-native::backdrop`, fixed toast stack, select/menu/tooltip overlay anchoring, layout & card slots), and styles for the 8 extended Nulweld Components (`NcDrawer`, `NcBreadcrumb`, `NcPopover`, `NcSkeleton`, `NcAvatar`, `NcStepper`, `NcDivider`, `NcEmptyState`), driven 100% by `var(--*)` Nulweld tokens.
 - `nulweld-styles.css` — Single zero-waterfall combined bundle (`tokens.css` + `base.css` + `components.css` + `bridge.css`).
 - `sync-manifest.json` — Deterministic provenance manifest with SHA-256 hashes of every source `.scss` file, selector map, and token count.
 
 ## Cascade Layers
 
 ```css
-@layer rc.reset, rc.tokens, rc.base, rc.components;
+@layer nc.reset, nc.tokens, nc.base, nc.components;
 ```
-Unlayered app CSS (`demo/styles.scss`) overrides layered library styles cleanly without `!important`.
+Unlayered app CSS (`apps/demo/styles.scss`) overrides layered library styles cleanly without `!important`.
 
 ## Themes
 
 Apply one theme class on `<html>` (`document.documentElement`) or any container:
-- `.rc-theme-default` (Light — default on `:root`, `color-scheme: light`)
-- `.rc-theme-dark` (Dark — `color-scheme: dark`, all dark semantic & component token aliases re-bound)
+- `.nc-theme-default` (Light — default on `:root`, `color-scheme: light`)
+- `.nc-theme-dark` (Dark — `color-scheme: dark`, all dark semantic & component token aliases re-bound)
 
 ---
 
@@ -4503,9 +4592,9 @@ export const AppModule = defineModule({
 
 | Method & Path | Purpose |
 |---|---|
-| `GET <path>` | Serves the XSS-safe HTML5 shell loading the Nulweld UI Fluent Light (`.rc-theme-default`) / Dark (`.rc-theme-dark`) Developer Portal (`client/app.js` + `client/devtools.css` + `@nulweld/styles`). |
+| `GET <path>` | Serves the XSS-safe HTML5 shell loading the Nulweld UI Fluent Light (`.nc-theme-default`) / Dark (`.nc-theme-dark`) Developer Portal (`client/app.js` + `client/devtools.css` + `@nulweld/styles`). |
 | `GET <path>/api/manifest.json` | Live introspection JSON containing `{ meta, personas, routes, routeGroups, orm, di }`. |
-| `GET <path>/assets/*` | Hardened static asset server exposing strictly allowlisted web files from `devtools/client`, `core`, `ui`, and `styles`. |
+| `GET <path>/assets/*` | Hardened static asset server exposing strictly allowlisted web files from `devtools/client`, `core`, `components`, and `styles`. |
 
 ## 3. Exports (`index.js`)
 
@@ -4628,7 +4717,7 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 - `packages/cli/lib/affected.mjs` — Git change detection & reverse-graph affected project computation (`getChangedFiles`, `computeAffectedProjects`).
 - `packages/cli/lib/runner.mjs` — Workspace DAG task runner (`runTarget`, `runMany`, `runAffected`, `discoverProjectTestFiles`) with bounded parallelism and `.nulweld/cache` integration.
 - `packages/cli/lib/generate.mjs` — Workspace project & CRUD vertical-slice generators (`generateProject`, `buildResourceFiles` for `app` [`frontend`/`backend`/`fullstack`], `lib` [`isomorphic`/`browser`/`node`], and `resource`, updating `tsconfig.json` `paths` automatically and supporting `--dry-run`).
-- `packages/cli/lib/ai.mjs` — Consumer AI & agent kit generator (`buildConsumerAiFiles`, `initConsumerAi`) scaffolding `AGENTS.md`, `.agents/{rules,agents,skills}`, `.mcp.json`, and optional strict zero-dep hooks into consumer workspaces.
+- `packages/cli/lib/ai.mjs` — Multi-agent consumer AI kit generator (`buildConsumerAiFiles`, `initConsumerAi`, `normalizeAiTargets`, `VALID_AI_TARGETS`) scaffolding `AGENTS.md` + `.agents/{rules,agents,skills}` + `.mcp.json` (Antigravity/Codex), `CLAUDE.md` (Claude Code), `.cursor/rules/nulweld.mdc` + `.cursor/mcp.json` (Cursor), `.github/copilot-instructions.md` + `.vscode/mcp.json` (VS Code / GitHub Copilot), non-destructive JSON config merging, and optional strict zero-dep hooks (`.agents/hooks.json` + `.claude/settings.json`).
 - `packages/cli/lib/mcp.mjs` — Built-in zero-dependency stdio JSON-RPC 2.0 MCP server (`createNulweldMcpHandler`, `startMcpServer`) exposing `nulweld_workspace_graph`, `nulweld_docs`, `nulweld_ui_tokens`, `nulweld_audit`, `nulweld_db_status`, `nulweld_live_introspect`, and `nulweld_generate`.
 - `packages/cli/lib/dev-server.mjs` — Backend server runner (`startBackendServer`), port probe (`checkPortAvailable`), graph-aware file watcher (`createWorkspaceWatcher`), origin-pinned HTTP & WebSocket TCP/TLS reverse proxy, and full-stack dev server (`startDevServer`) mounting `/packages/*`, `/libs/*`, `/vendor/*`, and `/__npm/*`.
 - `packages/cli/lib/watcher.mjs` — Multi-app workspace dev orchestrator (`startWorkspaceDev`, `parseDevTargetSpec`, `attachInteractiveShortcuts`) with `--all`, `project:port`, backend deduplication, port-collision warning+skip (no auto-port), unified startup card, multiplexed log prefixing, and Vite TTY keyboard shortcuts.
@@ -4643,12 +4732,12 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 
 ## CLI Commands
 
-- `nulweld init [dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--scope <scope>] [--no-ai] [--no-mcp] [--strict-zero-dep] [--yes] [--force]`
-  - Always scaffolds a structured zero-dependency `apps/` + `libs/` Nulweld workspace with `nulweld.json`, `project.json`, `tsconfig.json`, consumer AI kit (`AGENTS.md`, `.agents/`, `.mcp.json`), tokens-only SCSS, and collocated tests passing `auditProject` with 0 violations.
+- `nulweld init [dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--scope <scope>] [--agents all|universal,claude,cursor,copilot] [--no-ai] [--no-mcp] [--strict-zero-dep] [--yes] [--force]`
+  - Always scaffolds a structured zero-dependency `apps/` + `libs/` Nulweld workspace with `nulweld.json`, `project.json`, `tsconfig.json`, multi-agent consumer AI kit (`AGENTS.md`, `.agents/`, `CLAUDE.md`, `.cursor/`, `.github/copilot-instructions.md`, `.vscode/mcp.json`, `.mcp.json`), tokens-only SCSS, and collocated tests passing `auditProject` with 0 violations.
 - `nulweld generate|g app <name> [--type frontend|backend|fullstack] [--render spa|ssr|api-only] [--scope <tag>] [--port 4200] [--api-port 3000] [--dry-run] [--json]`
 - `nulweld generate|g lib <name> [--runtime isomorphic|browser|node] [--scope <tag>] [--import-path <alias>] [--dry-run] [--json]`
 - `nulweld generate|g resource <name> [--project <api-app>] [--shared <isomorphic-lib>] [--dry-run] [--force] [--json]`
-- `nulweld ai [init|sync] [--dir .] [--force] [--no-mcp] [--strict-zero-dep] [--json]`
+- `nulweld ai [init|sync] [--dir .] [--agents all|universal,claude,cursor,copilot] [--force] [--no-mcp] [--strict-zero-dep] [--json]`
 - `nulweld mcp [--dir .] [--allow-write]`
 - `nulweld run <project>:<target> [--skip-cache] [--parallel N]`
 - `nulweld run-many -t <target> [--projects a,b] [--exclude c] [--parallel N] [--skip-cache]`
@@ -4672,7 +4761,10 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 
 ## Programmatic Exports (`packages/cli/nulweld.mjs`)
 
-- `initProject({ dir, template, render, name, force, silent })` / `promptInitOptions(...)`
+- `initProject({ dir, preset, template, render, name, scope, ai, agents, mcp, strictZeroDep, force, silent })` / `promptInitOptions(...)`
+- `generateProject({ generator, name, appType, render, runtime, scope, importPath, project, shared, port, apiPort, dir, dryRun, force, silent })` / `buildResourceFiles({ resourceName, targetProject, sharedLib })`
+- `buildConsumerAiFiles({ pkgName, scope, preset, renderMode, projects, agents, targets, includeMcp, strictZeroDep })` / `initConsumerAi({ dir, agents, targets, force, includeMcp, strictZeroDep, silent })` / `normalizeAiTargets(raw)` / `VALID_AI_TARGETS`
+- `createNulweldMcpHandler({ cwd, allowWrite })` / `startMcpServer({ cwd, allowWrite, input, output })`
 - `startWorkspaceDev({ targets, all, host, port, apiPort, proxy, api, ssr, decorators, verbose, silent, interactive, workspaceRoot, cwd })`
 - `createWorkspaceWatcher({ workspaceRoot, frontends, backends, debounceMs, logger, prefixer, silent, verbose, onEvent })`
 - `checkPortAvailable(host, port)` / `parseDevTargetSpec(raw)`

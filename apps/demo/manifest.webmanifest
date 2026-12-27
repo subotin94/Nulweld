@@ -1,0 +1,17 @@
+{
+  "name": "Nulweld — Zero-Dependency Full-Stack Framework",
+  "short_name": "Nulweld",
+  "description": "100% zero-dependency full-stack web framework with native TSX & SCSS, fine-grained Signals, 38 Fluent Nulweld Components, isomorphic DTOs, Data Mapper ORM, and a NestJS-inspired Node 24 server kernel.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#201f1e",
+  "theme_color": "#5BA3E6",
+  "icons": [
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

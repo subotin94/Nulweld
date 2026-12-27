@@ -1,11 +1,19 @@
 # Build & verification outputs
 dist/
+dist.*.previous/
 .nulweld/
 .verify-dist/
 .verify-vendor/
 .verify-*/
 coverage/
 apps/erp-api/data/
+
+# Local environment secrets (track `.env.*.example` templates only)
+.env
+.env.local
+.env.dev
+.env.production
+.env.*.local
 
 # OS & editor files
 .DS_Store

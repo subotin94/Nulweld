@@ -9,11 +9,11 @@
  *   4. Minimal layout shell & convenience slot helpers driven 100% by var(--*)
  * ============================================================================= */
 
-@layer rc.reset, rc.tokens, rc.base, rc.components;
+@layer nc.reset, nc.tokens, nc.base, nc.components;
 
-@layer rc.components {
+@layer nc.components {
   /* ── Custom element host display defaults ─────────────────────────────── */
-  rc-layout {
+  nc-layout {
     display: flex;
     flex-direction: column;
     height: 100dvh;
@@ -22,25 +22,30 @@
     color: var(--text-basic-color);
   }
 
-  rc-navbar,
-  rc-card,
-  rc-alert,
-  rc-tabs,
-  rc-accordion,
-  rc-accordion-item,
-  rc-slider,
-  rc-progress-bar,
-  rc-paginator,
-  rc-table,
-  rc-sidenav-container,
-  rc-sidenav-content,
-  rc-dialog-container,
-  rc-toast,
-  rc-tree,
-  rc-file-upload,
-  rc-autocomplete,
-  rc-virtual-scroll-viewport,
-  rc-infinite-scroll,
+  nc-layout.nc-layout-embedded {
+    height: 100%;
+    min-height: 0;
+  }
+
+  nc-navbar,
+  nc-card,
+  nc-alert,
+  nc-tabs,
+  nc-accordion,
+  nc-accordion-item,
+  nc-slider,
+  nc-progress-bar,
+  nc-paginator,
+  nc-table,
+  nc-sidenav-container,
+  nc-sidenav-content,
+  nc-dialog-container,
+  nc-toast,
+  nc-tree,
+  nc-file-upload,
+  nc-autocomplete,
+  nc-virtual-scroll-viewport,
+  nc-infinite-scroll,
   nc-breadcrumb,
   nc-stepper,
   nc-divider,
@@ -48,13 +53,13 @@
     display: block;
   }
 
-  rc-badge,
-  rc-chip,
-  rc-toggle,
-  rc-checkbox,
-  rc-radio-button,
-  rc-spinner,
-  rc-datepicker,
+  nc-badge,
+  nc-chip,
+  nc-toggle,
+  nc-checkbox,
+  nc-radio-button,
+  nc-spinner,
+  nc-datepicker,
   nc-avatar,
   nc-avatar-group,
   nc-skeleton,
@@ -62,42 +67,42 @@
     display: inline-block;
   }
 
-  rc-radio-group {
+  nc-radio-group {
     display: flex;
     flex-direction: column;
   }
 
-  /* ── Layout shell slots (rc-layout + rc-sidenav-container) ────────────── */
-  .rc-layout-body {
+  /* ── Layout shell slots (nc-layout + nc-sidenav-container) ────────────── */
+  .nc-layout-body {
     flex: 1 1 auto;
     min-height: 0;
   }
 
-  .rc-layout-body .rc-sidenav.rc-sidenav-mode-side {
+  .nc-layout-body .nc-sidenav.nc-sidenav-mode-side {
     z-index: 10;
   }
 
-  .rc-layout-sidebar-inner {
+  .nc-layout-sidebar-inner {
     display: flex;
     flex-direction: column;
     gap: var(--spacing-xs);
     padding: var(--spacing-md);
   }
 
-  .rc-layout-main {
+  .nc-layout-main {
     flex: 1 1 auto;
     min-width: 0;
     padding: var(--spacing-lg);
     overflow-y: auto;
   }
 
-  .rc-layout-content {
+  .nc-layout-content {
     width: 100%;
     max-width: 1280px;
     margin: 0 auto;
   }
 
-  .rc-nav-link {
+  .nc-nav-link {
     display: flex;
     align-items: center;
     gap: var(--spacing-sm);
@@ -109,149 +114,149 @@
     text-decoration: none;
   }
 
-  .rc-nav-link:hover {
+  .nc-nav-link:hover {
     background: var(--background-basic-color-3);
     color: var(--text-basic-color);
     text-decoration: none;
   }
 
-  .rc-nav-link.rc-nav-link-active,
-  .rc-nav-link.active,
-  .rc-nav-link[aria-current='page'] {
+  .nc-nav-link.nc-nav-link-active,
+  .nc-nav-link.active,
+  .nc-nav-link[aria-current='page'] {
     background: var(--color-primary-transparent-default);
     color: var(--color-primary-default);
     font-weight: var(--font-weight-semibold);
   }
 
   @media (max-width: 768px) {
-    rc-layout {
+    nc-layout:not(.nc-layout-embedded) {
       height: auto;
       min-height: 100dvh;
       overflow: visible;
     }
 
-    .rc-layout-body.rc-sidenav-container {
+    .nc-layout-body.nc-sidenav-container {
       flex-direction: column;
     }
 
-    .rc-layout-body .rc-sidenav.rc-sidenav-mode-side.rc-sidenav-open {
+    .nc-layout-body .nc-sidenav.nc-sidenav-mode-side.nc-sidenav-open {
       width: 100%;
       border-right: none;
       border-bottom: 1px solid var(--sidenav-border-color);
     }
 
-    .rc-layout-body .rc-sidenav.rc-sidenav-mode-side:not(.rc-sidenav-open) {
+    .nc-layout-body .nc-sidenav.nc-sidenav-mode-side:not(.nc-sidenav-open) {
       width: 0;
       max-height: 0;
       border: none;
       overflow: hidden;
     }
 
-    .rc-layout-body .rc-sidenav-inner {
+    .nc-layout-body .nc-sidenav-inner {
       width: 100%;
     }
 
-    .rc-layout-sidebar-inner {
+    .nc-layout-sidebar-inner {
       flex-direction: row;
       flex-wrap: wrap;
       padding: var(--spacing-sm) var(--spacing-md);
     }
 
-    .rc-layout-main {
+    .nc-layout-main {
       padding: var(--spacing-md);
     }
   }
 
   /* ── Dark-theme button contrast (WCAG AA >= 4.5:1 across all states) ──── */
-  .rc-theme-dark [rcButton],
-  .rc-theme-dark [rcButton].rc-button-primary,
-  .rc-theme-dark [rcButton].rc-button-success,
-  .rc-theme-dark [rcButton].rc-button-warning,
-  .rc-theme-dark [rcButton].rc-button-danger,
-  .rc-theme-dark [rcButton].rc-button-info {
-    --rcb-text-on: var(--color-basic-1100);
+  .nc-theme-dark [ncButton],
+  .nc-theme-dark [ncButton].nc-button-primary,
+  .nc-theme-dark [ncButton].nc-button-success,
+  .nc-theme-dark [ncButton].nc-button-warning,
+  .nc-theme-dark [ncButton].nc-button-danger,
+  .nc-theme-dark [ncButton].nc-button-info {
+    --ncb-text-on: var(--color-basic-1100);
   }
 
-  .rc-theme-dark [rcButton].rc-button-secondary {
-    --rcb-color: var(--color-basic-700);
-    --rcb-color-hover: var(--color-basic-800);
-    --rcb-color-active: var(--color-basic-900);
-    --rcb-text-on: var(--color-control);
+  .nc-theme-dark [ncButton].nc-button-secondary {
+    --ncb-color: var(--color-basic-700);
+    --ncb-color-hover: var(--color-basic-800);
+    --ncb-color-active: var(--color-basic-900);
+    --ncb-text-on: var(--color-control);
   }
 
-  .rc-theme-dark [rcButton].rc-button-outline.rc-button-secondary,
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-secondary {
+  .nc-theme-dark [ncButton].nc-button-outline.nc-button-secondary,
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-secondary {
     color: var(--color-basic-300);
   }
 
-  .rc-theme-dark [rcButton].rc-button-outline.rc-button-secondary {
+  .nc-theme-dark [ncButton].nc-button-outline.nc-button-secondary {
     border-color: var(--border-basic-color-2);
   }
 
-  .rc-theme-dark [rcButton].rc-button-outline.rc-button-danger,
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-danger {
+  .nc-theme-dark [ncButton].nc-button-outline.nc-button-danger,
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-danger {
     color: var(--color-danger-300);
   }
 
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-primary:hover:not(:disabled):not([aria-disabled='true']):not(:active),
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-primary:focus-visible:not(:active) {
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-primary:hover:not(:disabled):not([aria-disabled='true']):not(:active),
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-primary:focus-visible:not(:active) {
     color: var(--color-primary-300);
   }
 
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-success:hover:not(:disabled):not([aria-disabled='true']):not(:active),
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-success:focus-visible:not(:active) {
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-success:hover:not(:disabled):not([aria-disabled='true']):not(:active),
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-success:focus-visible:not(:active) {
     color: var(--color-success-300);
   }
 
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-danger:hover:not(:disabled):not([aria-disabled='true']):not(:active),
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-danger:focus-visible:not(:active) {
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-danger:hover:not(:disabled):not([aria-disabled='true']):not(:active),
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-danger:focus-visible:not(:active) {
     color: var(--color-danger-300);
   }
 
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-info:hover:not(:disabled):not([aria-disabled='true']):not(:active),
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-info:focus-visible:not(:active) {
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-info:hover:not(:disabled):not([aria-disabled='true']):not(:active),
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-info:focus-visible:not(:active) {
     color: var(--color-info-300);
   }
 
-  .rc-theme-dark [rcButton].rc-button-outline.rc-button-secondary:hover:not(:disabled):not([aria-disabled='true']),
-  .rc-theme-dark [rcButton].rc-button-outline.rc-button-secondary:active:not(:disabled):not([aria-disabled='true']),
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-secondary:active:not(:disabled):not([aria-disabled='true']) {
+  .nc-theme-dark [ncButton].nc-button-outline.nc-button-secondary:hover:not(:disabled):not([aria-disabled='true']),
+  .nc-theme-dark [ncButton].nc-button-outline.nc-button-secondary:active:not(:disabled):not([aria-disabled='true']),
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-secondary:active:not(:disabled):not([aria-disabled='true']) {
     color: var(--color-control);
   }
 
-  .rc-theme-dark [rcButton].rc-button-outline.rc-button-danger:hover:not(:disabled):not([aria-disabled='true']),
-  .rc-theme-dark [rcButton].rc-button-outline.rc-button-danger:active:not(:disabled):not([aria-disabled='true']),
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-danger:active:not(:disabled):not([aria-disabled='true']) {
+  .nc-theme-dark [ncButton].nc-button-outline.nc-button-danger:hover:not(:disabled):not([aria-disabled='true']),
+  .nc-theme-dark [ncButton].nc-button-outline.nc-button-danger:active:not(:disabled):not([aria-disabled='true']),
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-danger:active:not(:disabled):not([aria-disabled='true']) {
     color: var(--color-basic-1100);
   }
 
-  /* ── Navbar ghost button contrast (.rc-button-ghost alignment) ────────── */
-  .rc-navbar.rc-navbar-color-default [rcButton].rc-button-ghost {
+  /* ── Navbar ghost button contrast (.nc-button-ghost alignment) ────────── */
+  .nc-navbar.nc-navbar-color-default [ncButton].nc-button-ghost {
     color: var(--navbar-default-text-color);
   }
 
-  .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost {
+  .nc-navbar.nc-navbar-color-primary [ncButton].nc-button-ghost {
     color: var(--navbar-primary-text-color);
   }
 
-  .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost:hover:not(:disabled):not([aria-disabled='true']),
-  .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost:active:not(:disabled):not([aria-disabled='true']) {
+  .nc-navbar.nc-navbar-color-primary [ncButton].nc-button-ghost:hover:not(:disabled):not([aria-disabled='true']),
+  .nc-navbar.nc-navbar-color-primary [ncButton].nc-button-ghost:active:not(:disabled):not([aria-disabled='true']) {
     background: var(--navbar-primary-btn-hover-background);
     color: var(--navbar-primary-text-color);
   }
 
-  .rc-theme-dark .rc-navbar.rc-navbar-color-primary,
-  .rc-theme-dark .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost,
-  .rc-theme-dark .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost:hover:not(:disabled):not([aria-disabled='true']),
-  .rc-theme-dark .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost:active:not(:disabled):not([aria-disabled='true']) {
+  .nc-theme-dark .nc-navbar.nc-navbar-color-primary,
+  .nc-theme-dark .nc-navbar.nc-navbar-color-primary [ncButton].nc-button-ghost,
+  .nc-theme-dark .nc-navbar.nc-navbar-color-primary [ncButton].nc-button-ghost:hover:not(:disabled):not([aria-disabled='true']),
+  .nc-theme-dark .nc-navbar.nc-navbar-color-primary [ncButton].nc-button-ghost:active:not(:disabled):not([aria-disabled='true']) {
     color: var(--color-basic-1100);
   }
 
   /* ── Card convenience slots & overlay escape ──────────────────────────── */
-  .rc-card {
+  .nc-card {
     overflow: visible;
   }
-  .rc-card-header {
+  .nc-card-header {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
@@ -261,14 +266,14 @@
     border-bottom: 1px solid var(--card-border-color);
   }
 
-  .rc-card-header-text {
+  .nc-card-header-text {
     display: flex;
     flex-direction: column;
     gap: var(--spacing-xs);
     min-width: 0;
   }
 
-  .rc-card-title {
+  .nc-card-title {
     margin: 0;
     font-size: var(--card-header-font-size);
     font-weight: var(--card-header-font-weight);
@@ -276,21 +281,21 @@
     line-height: 1.3;
   }
 
-  .rc-card-subtitle {
+  .nc-card-subtitle {
     margin: 0;
     font-size: var(--font-size-sm);
     color: var(--text-hint-color);
     line-height: 1.4;
   }
 
-  .rc-card-header-actions {
+  .nc-card-header-actions {
     display: flex;
     align-items: center;
     gap: var(--spacing-sm);
     flex-shrink: 0;
   }
 
-  .rc-card-footer {
+  .nc-card-footer {
     display: flex;
     align-items: center;
     justify-content: flex-end;
@@ -300,82 +305,93 @@
     border-top: 1px solid var(--card-border-color);
   }
 
-  .rc-card-status-primary {
+  .nc-card-status-primary {
     border-top: 3px solid var(--color-primary-default);
   }
-  .rc-card-status-success {
+  .nc-card-status-success {
     border-top: 3px solid var(--color-success-default);
   }
-  .rc-card-status-warning {
+  .nc-card-status-warning {
     border-top: 3px solid var(--color-warning-default);
   }
-  .rc-card-status-danger {
+  .nc-card-status-danger {
     border-top: 3px solid var(--color-danger-default);
   }
-  .rc-card-status-info {
+  .nc-card-status-info {
     border-top: 3px solid var(--color-info-default);
   }
 
   /* ── Badge extra semantic / outline modifiers ─────────────────────────── */
-  .rc-badge-info {
+  .nc-badge-info {
     background: var(--color-info-default);
     color: var(--color-control);
   }
-  .rc-badge-secondary {
+  .nc-badge-secondary {
     background: var(--color-basic-700);
     color: var(--color-control);
   }
-  .rc-badge-outline {
+  .nc-badge-outline {
     background: transparent;
     border: 1px solid currentColor;
   }
-  .rc-badge-outline.rc-badge-default {
+  .nc-badge-outline.nc-badge-default {
     color: var(--text-basic-color);
     border-color: var(--border-basic-color-2);
   }
-  .rc-badge-outline.rc-badge-primary {
+  .nc-badge-outline.nc-badge-primary {
     color: var(--color-primary-default);
   }
-  .rc-badge-outline.rc-badge-success {
+  .nc-badge-outline.nc-badge-success {
     color: var(--color-success-default);
   }
-  .rc-badge-outline.rc-badge-warning {
+  .nc-badge-outline.nc-badge-warning {
     color: var(--color-warning-700);
   }
-  .rc-badge-outline.rc-badge-danger {
+  .nc-badge-outline.nc-badge-danger {
     color: var(--color-danger-default);
   }
-  .rc-badge-outline.rc-badge-info {
+  .nc-badge-outline.nc-badge-info {
     color: var(--color-info-700);
   }
-  .rc-badge-outline.rc-badge-secondary {
+
+  /* ── Progress bar linear size modifiers ───────────────────────────────── */
+  .nc-progress-bar-sm .nc-progress-bar-track {
+    height: 0.25rem;
+  }
+  .nc-progress-bar-md .nc-progress-bar-track {
+    height: var(--progress-bar-height);
+  }
+  .nc-progress-bar-lg .nc-progress-bar-track {
+    height: 0.75rem;
+  }
+  .nc-badge-outline.nc-badge-secondary {
     color: var(--text-hint-color);
   }
-  .rc-theme-dark .rc-badge-outline.rc-badge-primary {
+  .nc-theme-dark .nc-badge-outline.nc-badge-primary {
     color: var(--color-primary-300);
   }
-  .rc-theme-dark .rc-badge-outline.rc-badge-success {
+  .nc-theme-dark .nc-badge-outline.nc-badge-success {
     color: var(--color-success-300);
   }
-  .rc-theme-dark .rc-badge-outline.rc-badge-warning {
+  .nc-theme-dark .nc-badge-outline.nc-badge-warning {
     color: var(--color-warning-300);
   }
-  .rc-theme-dark .rc-badge-outline.rc-badge-danger {
+  .nc-theme-dark .nc-badge-outline.nc-badge-danger {
     color: var(--color-danger-300);
   }
-  .rc-theme-dark .rc-badge-outline.rc-badge-info {
+  .nc-theme-dark .nc-badge-outline.nc-badge-info {
     color: var(--color-info-300);
   }
-  .rc-theme-dark .rc-badge-outline.rc-badge-secondary {
+  .nc-theme-dark .nc-badge-outline.nc-badge-secondary {
     color: var(--color-basic-400);
   }
 
   /* ── Table wrapper, sortable button, alignment & clickable rows ───────── */
-  .rc-table-wrapper {
+  .nc-table-wrapper {
     width: 100%;
     overflow-x: auto;
   }
-  .rc-sort-header-btn {
+  .nc-sort-header-btn {
     appearance: none;
     background: transparent;
     border: none;
@@ -388,23 +404,23 @@
     text-align: inherit;
     cursor: pointer;
   }
-  .rc-sort-header-btn:focus-visible {
+  .nc-sort-header-btn:focus-visible {
     outline: 2px solid var(--table-sort-active-color);
     outline-offset: 2px;
     border-radius: 2px;
   }
-  .rc-align-right {
+  .nc-align-right {
     text-align: right;
   }
-  .rc-align-center {
+  .nc-align-center {
     text-align: center;
   }
-  .rc-row-clickable {
+  .nc-row-clickable {
     cursor: pointer;
   }
 
-  /* ── Native <dialog> host wrapping <rc-dialog-container class="rc-dialog"> ─ */
-  dialog.rc-dialog-native {
+  /* ── Native <dialog> host wrapping <nc-dialog-container class="nc-dialog"> ─ */
+  dialog.nc-dialog-native {
     padding: 0;
     border: none;
     background: transparent;
@@ -415,26 +431,26 @@
     margin: auto;
   }
 
-  dialog.rc-dialog-native::backdrop {
+  dialog.nc-dialog-native::backdrop {
     background: var(--dialog-overlay-backdrop-color);
     backdrop-filter: blur(2px);
   }
 
-  dialog.rc-dialog-native.rc-dialog-sm .rc-dialog {
+  dialog.nc-dialog-native.nc-dialog-sm .nc-dialog {
     width: min(calc(100vw - 2rem), 26rem);
   }
-  dialog.rc-dialog-native.rc-dialog-md .rc-dialog {
+  dialog.nc-dialog-native.nc-dialog-md .nc-dialog {
     width: min(calc(100vw - 2rem), 36rem);
   }
-  dialog.rc-dialog-native.rc-dialog-lg .rc-dialog {
+  dialog.nc-dialog-native.nc-dialog-lg .nc-dialog {
     width: min(calc(100vw - 2rem), 52rem);
   }
-  dialog.rc-dialog-native.rc-dialog-xl .rc-dialog {
+  dialog.nc-dialog-native.nc-dialog-xl .nc-dialog {
     width: min(calc(100vw - 2rem), 68rem);
   }
 
   /* ── Zero-CDK Overlay positioning for Toast stack ─────────────────────── */
-  rc-toast-container.rc-toast-container {
+  nc-toast-container.nc-toast-container {
     position: fixed;
     z-index: 1100;
     top: var(--spacing-md);
@@ -442,30 +458,30 @@
     max-width: calc(100vw - 2rem);
   }
 
-  rc-toast-container.rc-toast-container-top-left {
+  nc-toast-container.nc-toast-container-top-left {
     left: var(--spacing-md);
     right: auto;
   }
 
-  rc-toast-container.rc-toast-container-top-center {
+  nc-toast-container.nc-toast-container-top-center {
     left: 50%;
     right: auto;
     transform: translateX(-50%);
   }
 
-  rc-toast-container.rc-toast-container-bottom-right {
+  nc-toast-container.nc-toast-container-bottom-right {
     top: auto;
     bottom: var(--spacing-md);
   }
 
-  rc-toast-container.rc-toast-container-bottom-left {
+  nc-toast-container.nc-toast-container-bottom-left {
     top: auto;
     bottom: var(--spacing-md);
     left: var(--spacing-md);
     right: auto;
   }
 
-  rc-toast-container.rc-toast-container-bottom-center {
+  nc-toast-container.nc-toast-container-bottom-center {
     top: auto;
     bottom: var(--spacing-md);
     left: 50%;
@@ -474,17 +490,17 @@
   }
 
   /* ── Zero-CDK Overlay positioning for Select, Autocomplete, Datepicker, Menu, Tooltip ── */
-  .rc-autocomplete.rc-autocomplete-loading input.rc-input {
+  .nc-autocomplete.nc-autocomplete-loading input.nc-input {
     padding-left: 2rem;
   }
 
-  .rc-select-host {
+  .nc-select-host {
     position: relative;
     display: block;
     width: 100%;
   }
 
-  .rc-select-overlay-panel {
+  .nc-select-overlay-panel {
     position: absolute;
     top: calc(100% + 4px);
     left: 0;
@@ -492,19 +508,19 @@
     z-index: 500;
   }
 
-  .rc-datepicker-overlay-panel {
+  .nc-datepicker-overlay-panel {
     position: absolute;
     top: calc(100% + 4px);
     left: 0;
     z-index: 500;
   }
 
-  .rc-menu-host {
+  .nc-menu-host {
     position: relative;
     display: inline-flex;
   }
 
-  .rc-menu-overlay {
+  .nc-menu-overlay {
     position: absolute;
     top: calc(100% + 4px);
     left: 0;
@@ -512,60 +528,60 @@
     z-index: 500;
   }
 
-  .rc-menu-overlay-end {
+  .nc-menu-overlay-end {
     left: auto;
     right: 0;
   }
 
-  .rc-select-overlay-panel.rc-overlay-fixed,
-  .rc-datepicker-overlay-panel.rc-overlay-fixed,
-  .rc-menu-overlay.rc-overlay-fixed {
+  .nc-select-overlay-panel.nc-overlay-fixed,
+  .nc-datepicker-overlay-panel.nc-overlay-fixed,
+  .nc-menu-overlay.nc-overlay-fixed {
     position: fixed;
     right: auto;
     z-index: 1200;
   }
 
   /* ── Datepicker editable input focus ring & Tree focus-visible row ring ─ */
-  .rc-datepicker:not(.rc-datepicker-disabled) .rc-datepicker-trigger:focus-within,
-  .rc-datepicker:not(.rc-datepicker-disabled) .rc-datepicker-trigger:has(.rc-datepicker-trigger-input:focus-visible) {
+  .nc-datepicker:not(.nc-datepicker-disabled) .nc-datepicker-trigger:focus-within,
+  .nc-datepicker:not(.nc-datepicker-disabled) .nc-datepicker-trigger:has(.nc-datepicker-trigger-input:focus-visible) {
     border-color: var(--datepicker-focus-border-color);
     box-shadow: var(--datepicker-focus-shadow);
   }
 
-  .rc-datepicker-success:not(.rc-datepicker-disabled) .rc-datepicker-trigger:focus-within,
-  .rc-datepicker-success:not(.rc-datepicker-disabled) .rc-datepicker-trigger:has(.rc-datepicker-trigger-input:focus-visible) {
+  .nc-datepicker-success:not(.nc-datepicker-disabled) .nc-datepicker-trigger:focus-within,
+  .nc-datepicker-success:not(.nc-datepicker-disabled) .nc-datepicker-trigger:has(.nc-datepicker-trigger-input:focus-visible) {
     border-color: var(--datepicker-success-border-color);
     box-shadow: var(--datepicker-success-focus-shadow);
   }
 
-  .rc-datepicker-warning:not(.rc-datepicker-disabled) .rc-datepicker-trigger:focus-within,
-  .rc-datepicker-warning:not(.rc-datepicker-disabled) .rc-datepicker-trigger:has(.rc-datepicker-trigger-input:focus-visible) {
+  .nc-datepicker-warning:not(.nc-datepicker-disabled) .nc-datepicker-trigger:focus-within,
+  .nc-datepicker-warning:not(.nc-datepicker-disabled) .nc-datepicker-trigger:has(.nc-datepicker-trigger-input:focus-visible) {
     border-color: var(--datepicker-warning-border-color);
     box-shadow: var(--datepicker-warning-focus-shadow);
   }
 
-  .rc-datepicker-danger:not(.rc-datepicker-disabled) .rc-datepicker-trigger:focus-within,
-  .rc-datepicker-danger:not(.rc-datepicker-disabled) .rc-datepicker-trigger:has(.rc-datepicker-trigger-input:focus-visible) {
+  .nc-datepicker-danger:not(.nc-datepicker-disabled) .nc-datepicker-trigger:focus-within,
+  .nc-datepicker-danger:not(.nc-datepicker-disabled) .nc-datepicker-trigger:has(.nc-datepicker-trigger-input:focus-visible) {
     border-color: var(--datepicker-danger-border-color);
     box-shadow: var(--datepicker-danger-focus-shadow);
   }
 
-  .rc-tree-node:focus-visible {
+  .nc-tree-node:focus-visible {
     outline: none;
   }
 
-  .rc-tree-node:focus-visible > .rc-tree-node-row {
+  .nc-tree-node:focus-visible > .nc-tree-node-row {
     outline: var(--focus-ring-width) solid var(--tree-focus-color);
     outline-offset: -1px;
   }
 
   /* ── Virtual scroll viewport positioning helpers ──────────────────────── */
-  .rc-virtual-scroll-spacer {
+  .nc-virtual-scroll-spacer {
     position: relative;
     width: 100%;
   }
 
-  .rc-virtual-scroll-content {
+  .nc-virtual-scroll-content {
     position: absolute;
     top: 0;
     left: 0;
@@ -573,13 +589,13 @@
     will-change: transform;
   }
 
-  .rc-tooltip-host {
+  .nc-tooltip-host {
     position: relative;
     display: inline-flex;
     align-items: center;
   }
 
-  .rc-tooltip-overlay {
+  .nc-tooltip-overlay {
     position: absolute;
     display: block;
     width: max-content;
@@ -589,25 +605,25 @@
     pointer-events: none;
   }
 
-  .rc-tooltip-overlay-top {
+  .nc-tooltip-overlay-top {
     bottom: calc(100% + 6px);
     left: 50%;
     transform: translateX(-50%);
   }
 
-  .rc-tooltip-overlay-bottom {
+  .nc-tooltip-overlay-bottom {
     top: calc(100% + 6px);
     left: 50%;
     transform: translateX(-50%);
   }
 
-  .rc-tooltip-overlay-left {
+  .nc-tooltip-overlay-left {
     right: calc(100% + 6px);
     top: 50%;
     transform: translateY(-50%);
   }
 
-  .rc-tooltip-overlay-right {
+  .nc-tooltip-overlay-right {
     left: calc(100% + 6px);
     top: 50%;
     transform: translateY(-50%);
@@ -624,7 +640,7 @@
     background: transparent;
     color: var(--text-basic-color);
     margin: 0;
-    max-width: 100vw;
+    max-width: 100%;
     max-height: 100dvh;
     overflow: visible;
     position: fixed;
@@ -645,14 +661,41 @@
     height: 100dvh;
   }
 
+  dialog.nc-drawer-native.nc-drawer-right.nc-drawer-sm,
+  dialog.nc-drawer-native.nc-drawer-left.nc-drawer-sm {
+    width: min(100%, 20rem);
+  }
+
+  dialog.nc-drawer-native.nc-drawer-right.nc-drawer-md,
+  dialog.nc-drawer-native.nc-drawer-left.nc-drawer-md {
+    width: min(100%, 28rem);
+  }
+
+  dialog.nc-drawer-native.nc-drawer-right.nc-drawer-lg,
+  dialog.nc-drawer-native.nc-drawer-left.nc-drawer-lg {
+    width: min(100%, 40rem);
+  }
+
+  dialog.nc-drawer-native.nc-drawer-right.nc-drawer-full,
+  dialog.nc-drawer-native.nc-drawer-left.nc-drawer-full {
+    width: 100%;
+  }
+
   dialog.nc-drawer-native.nc-drawer-top {
     inset: 0 0 auto 0;
-    width: 100vw;
+    width: 100%;
   }
 
   dialog.nc-drawer-native.nc-drawer-bottom {
     inset: auto 0 0 0;
-    width: 100vw;
+    width: 100%;
+  }
+
+  dialog.nc-drawer-native.nc-drawer-top.nc-drawer-full,
+  dialog.nc-drawer-native.nc-drawer-bottom.nc-drawer-full {
+    inset: 0;
+    width: 100%;
+    height: 100dvh;
   }
 
   .nc-drawer-panel {
@@ -678,23 +721,6 @@
   }
   dialog.nc-drawer-bottom .nc-drawer-panel {
     border-top: 1px solid var(--border-basic-color);
-  }
-
-  dialog.nc-drawer-right.nc-drawer-sm .nc-drawer-panel,
-  dialog.nc-drawer-left.nc-drawer-sm .nc-drawer-panel {
-    width: min(100vw, 20rem);
-  }
-  dialog.nc-drawer-right.nc-drawer-md .nc-drawer-panel,
-  dialog.nc-drawer-left.nc-drawer-md .nc-drawer-panel {
-    width: min(100vw, 28rem);
-  }
-  dialog.nc-drawer-right.nc-drawer-lg .nc-drawer-panel,
-  dialog.nc-drawer-left.nc-drawer-lg .nc-drawer-panel {
-    width: min(100vw, 40rem);
-  }
-  dialog.nc-drawer-right.nc-drawer-full .nc-drawer-panel,
-  dialog.nc-drawer-left.nc-drawer-full .nc-drawer-panel {
-    width: 100vw;
   }
 
   dialog.nc-drawer-top.nc-drawer-sm .nc-drawer-panel,
@@ -1127,10 +1153,10 @@
     border-color: var(--color-info-default);
   }
 
-  .rc-theme-dark .nc-avatar-primary,
-  .rc-theme-dark .nc-avatar-success,
-  .rc-theme-dark .nc-avatar-danger,
-  .rc-theme-dark .nc-avatar-info {
+  .nc-theme-dark .nc-avatar-primary,
+  .nc-theme-dark .nc-avatar-success,
+  .nc-theme-dark .nc-avatar-danger,
+  .nc-theme-dark .nc-avatar-info {
     color: var(--color-basic-1100);
   }
 
@@ -1333,9 +1359,9 @@
     color: var(--color-control);
   }
 
-  .rc-theme-dark .nc-step-active .nc-step-indicator,
-  .rc-theme-dark .nc-step-completed .nc-step-indicator,
-  .rc-theme-dark .nc-step-error .nc-step-indicator {
+  .nc-theme-dark .nc-step-active .nc-step-indicator,
+  .nc-theme-dark .nc-step-completed .nc-step-indicator,
+  .nc-theme-dark .nc-step-error .nc-step-indicator {
     color: var(--color-basic-1100);
   }
 
@@ -1362,7 +1388,7 @@
     color: var(--color-danger-default);
   }
 
-  .rc-theme-dark .nc-step-error .nc-step-title {
+  .nc-theme-dark .nc-step-error .nc-step-title {
     color: var(--color-danger-300);
   }
 
@@ -1519,7 +1545,7 @@
     border-color: var(--color-info-700);
   }
 
-  .rc-theme-dark .nc-empty-state-info .nc-empty-state-icon {
+  .nc-theme-dark .nc-empty-state-info .nc-empty-state-icon {
     color: var(--color-info-default);
     border-color: var(--color-info-default);
   }
@@ -1534,7 +1560,7 @@
     border-color: var(--color-warning-default);
   }
 
-  .rc-theme-dark .nc-empty-state-warning .nc-empty-state-icon {
+  .nc-theme-dark .nc-empty-state-warning .nc-empty-state-icon {
     color: var(--color-warning-300);
   }
 
@@ -1543,7 +1569,7 @@
     border-color: var(--color-danger-default);
   }
 
-  .rc-theme-dark .nc-empty-state-danger .nc-empty-state-icon {
+  .nc-theme-dark .nc-empty-state-danger .nc-empty-state-icon {
     color: var(--color-danger-300);
     border-color: var(--color-danger-300);
   }

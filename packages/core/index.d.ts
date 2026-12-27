@@ -220,9 +220,18 @@ export interface RenderToStringOptions {
   ssrState?: any;
 }
 
+export declare class HydrationMismatchError extends Error {
+  constructor(message: string);
+}
+
+export interface HydrateOptions {
+  strict?: boolean;
+  onMismatch?: (error: HydrationMismatchError) => void;
+}
+
 export function render(vnode: VNodeChild, container: Element): void;
 export function renderToString(vnode: VNodeChild | ResolveApp, options?: RenderToStringOptions): string;
-export function hydrate(vnode: VNodeChild, container: Element): void;
+export function hydrate(vnode: VNodeChild, container: Element, options?: HydrateOptions): void;
 
 // ---------------------------------------------------------------------------
 // Class Component & DI Decorators + Browser Decorator Runtime Helpers
@@ -326,8 +335,92 @@ export interface ResolvePlugin<Options = any> {
 }
 
 export interface MountOptions {
-  hydrate?: boolean;
+  hydrate?: boolean | 'auto';
 }
+
+export interface HeadMetaEntry {
+  name?: string;
+  property?: string;
+  httpEquiv?: string;
+  content: string;
+}
+
+export interface HeadLinkEntry {
+  rel: string;
+  href: string;
+  hreflang?: string;
+  type?: string;
+  sizes?: string;
+  as?: string;
+  crossorigin?: string;
+  media?: string;
+}
+
+export interface HeadInput {
+  title?: string;
+  titleTemplate?: string | ((title: string) => string);
+  rawTitle?: boolean;
+  description?: string;
+  canonical?: string;
+  robots?: string;
+  siteUrl?: string;
+  siteName?: string;
+  og?: {
+    title?: string;
+    description?: string;
+    type?: string;
+    url?: string;
+    image?: string;
+    imageAlt?: string;
+    siteName?: string;
+    locale?: string;
+  };
+  twitter?: {
+    card?: 'summary' | 'summary_large_image' | 'app' | 'player' | string;
+    title?: string;
+    description?: string;
+    image?: string;
+    imageAlt?: string;
+    site?: string;
+    creator?: string;
+  };
+  meta?: HeadMetaEntry[];
+  link?: HeadLinkEntry[];
+  jsonLd?: Record<string, any> | Array<Record<string, any>>;
+  htmlAttrs?: Record<string, string | undefined | null>;
+}
+
+export interface HeadPlugin extends ResolvePlugin {
+  readonly name: '@nulweld/head';
+  readonly version: string;
+  setDefaults(patch: HeadInput): void;
+  setRoute(patch: HeadInput | null): void;
+  set(patch: HeadInput | null): void;
+  reset(): void;
+  resolve(): {
+    title: string;
+    meta: HeadMetaEntry[];
+    link: HeadLinkEntry[];
+    jsonLd: Array<Record<string, any>>;
+    htmlAttrs: Record<string, string>;
+  };
+  renderToString(): string;
+  getHtmlAttrs(): Record<string, string>;
+  applyToDocument(doc?: Document | null): void;
+}
+
+export interface SsrDocumentResult {
+  html: string;
+  head: string;
+  htmlAttrs: Record<string, string>;
+  state: any;
+  status: number;
+}
+
+export declare const HEAD_TOKEN: InjectionToken<HeadPlugin>;
+export declare function createHead(defaults?: HeadInput): HeadPlugin;
+export declare function setHead(patch: HeadInput | null): void;
+export declare function serializeJsonLd(data: unknown): string | null;
 
 export interface ResolveApp {
   readonly plugins: readonly PluginDescriptor[];
@@ -345,6 +438,7 @@ export interface ResolveApp {
   mount(target: string | Element, options?: MountOptions): this;
   unmount(): void;
   renderToString(options?: RenderToStringOptions): string;
+  renderDocument(options?: RenderToStringOptions): Promise<SsrDocumentResult>;
 }
 
 export function createToken<T = unknown>(description?: string): InjectionToken<T>;

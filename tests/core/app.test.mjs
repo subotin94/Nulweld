@@ -125,7 +125,7 @@ describe('app — microkernel DI, plugin lifecycle, and idempotent style adoptio
     doc.body.appendChild(container2);
 
     const uiPlugin = {
-      name: '@nulweld/ui',
+      name: '@nulweld/components',
       version: '0.1.0',
       styles: [
         '/packages/styles/nulweld-styles.css',

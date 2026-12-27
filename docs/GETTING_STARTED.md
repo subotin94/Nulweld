@@ -2,7 +2,7 @@
 
 Nulweld is a **zero-dependency, native-ESM, full-stack web application framework** for **Node.js 24 LTS** and modern browsers. Out of the box, it combines:
 
-- **Frontend:** Fine-grained Signals, VDOM, Class Components (`@Component`, `@Signal`, `@Computed`, `@Effect`, `inject()`), SSR/Hydration (`@nulweld/web`), SPA routing (`@nulweld/router`), i18n (`@nulweld/i18n`), typed RPC HTTP client (`@nulweld/http`), 30 Fluent UI components (`@nulweld/ui` + `@nulweld/styles`), and native `.tsx` + `.scss` compilers (`@nulweld/cli`).
+- **Frontend:** Fine-grained Signals, VDOM, Class Components (`@Component`, `@Signal`, `@Computed`, `@Effect`, `inject()`), SSR/Hydration (`@nulweld/web`), SPA routing (`@nulweld/router`), i18n (`@nulweld/i18n`), typed RPC HTTP client (`@nulweld/http`), 38 Nulweld Components (`Nc*`, `@nulweld/components` + `@nulweld/styles`), and native `.tsx` + `.scss` compilers (`@nulweld/cli`).
 - **Validation:** Isomorphic fluent validation, coercion, `Infer<T>`, Standard Schema v1 (`~standard`), introspection, and JSON Schema export (`@nulweld/schema`).
 - **Database:** Standalone TypeORM-inspired Data Mapper ORM (`@nulweld/orm`) with built-in zero-dependency SQLite (`node:sqlite`), PostgreSQL, and MySQL drivers.
 - **Backend:** NestJS-inspired DI/module server (`@nulweld/server`) with Radix/`URLPattern` routing, Guards/Interceptors/Pipes/Filters, Auth & RBAC, SSE, RFC 6455 WebSockets, Scheduler, Health, and optional zero-dep decorators.
@@ -88,7 +88,7 @@ apps/erp-web/
 ├── project.json         # runtime: browser, dev.options.apiProject: "erp-api"
 ├── index.html           # Import map + @nulweld/styles + /styles.scss + /app.tsx
 ├── api.ts               # createTypedClient<FullstackApiContracts>(), WS/SSE helper (imports @workspace/erp-shared)
-├── app.tsx              # Fluent TSX application using @nulweld/web Signals & @nulweld/ui components
+├── app.tsx              # Fluent TSX application using @nulweld/web Signals & @nulweld/components components
 └── styles.scss          # Theme-token SCSS using @nulweld/styles variables
 libs/erp-shared/
 ├── project.json         # runtime: isomorphic, importPath: "@workspace/erp-shared"
@@ -361,7 +361,7 @@ app.logger.info(`Server ready at ${info.url}`);
 ```tsx
 import { Component, Signal, createApp, inject } from '@nulweld/web';
 import { createTypedClient, HttpError } from '@nulweld/http';
-import { nulweldUI, RcButton, RcCard, RcInput, RcLayout, TOAST_TOKEN } from '@nulweld/ui';
+import { nulweldComponents, NcButton, NcCard, NcInput, NcLayout, TOAST_TOKEN } from '@nulweld/components';
 
 interface TaskDto {
   id: string;
@@ -439,38 +439,38 @@ class TasksPage extends Component {
 
   render() {
     return (
-      <RcLayout>
-        <RcCard title="Tasks">
+      <NcLayout>
+        <NcCard title="Tasks">
           <form onSubmit={this.addTask}>
-            <RcInput
+            <NcInput
               value={this.title}
               placeholder="New task title"
               onInput={(e: any) => { this.title = e.target.value; }}
             />
-            <RcButton type="submit" status="primary">Add</RcButton>
+            <NcButton type="submit" status="primary">Add</NcButton>
           </form>
           <ul>
             {this.tasks.map((t) => (
               <li key={t.id}>
                 {t.title} ({t.status})
-                <RcButton
+                <NcButton
                   size="sm"
                   variant="ghost"
                   status="danger"
                   onClick={() => api.tasks.remove({ params: { id: t.id } }).then(() => this.load())}
                 >
                   Delete
-                </RcButton>
+                </NcButton>
               </li>
             ))}
           </ul>
-        </RcCard>
-      </RcLayout>
+        </NcCard>
+      </NcLayout>
     );
   }
 }
 
-createApp(TasksPage).use(nulweldUI({ theme: 'default' })).mount('#app');
+createApp(TasksPage).use(nulweldComponents({ theme: 'default' })).mount('#app');
 ```
 
 ### Step 5 — Run & Test

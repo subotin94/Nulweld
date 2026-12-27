@@ -1,0 +1,102 @@
+/* Nulweld Components (@nulweld/styles): nc-accordion.css */
+@layer nc.reset, nc.tokens, nc.base, nc.components;
+
+@layer nc.components {
+  .nc-accordion {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--accordion-border-color);
+    border-radius: var(--accordion-border-radius);
+    overflow: hidden;
+    font-family: var(--accordion-font-family);
+    background: var(--accordion-background);
+  }
+  .nc-accordion > .nc-accordion-item + .nc-accordion-item {
+    border-top: 1px solid var(--accordion-border-color);
+  }
+  .nc-accordion.nc-accordion-filled > .nc-accordion-item .nc-accordion-header {
+    background: var(--accordion-filled-header-background);
+  }
+  .nc-accordion.nc-accordion-filled > .nc-accordion-item .nc-accordion-header:hover:not(:disabled) {
+    background: var(--accordion-filled-header-hover-background);
+  }
+  .nc-accordion.nc-accordion-filled > .nc-accordion-item.nc-accordion-item-expanded .nc-accordion-header {
+    background: var(--accordion-filled-header-background);
+  }
+  .nc-accordion-item {
+    display: block;
+  }
+  .nc-accordion-item.nc-accordion-item-expanded .nc-accordion-body {
+    grid-template-rows: 1fr;
+  }
+  .nc-accordion-item.nc-accordion-item-expanded .nc-accordion-icon {
+    transform: rotate(180deg);
+  }
+  .nc-accordion-item.nc-accordion-item-disabled {
+    opacity: var(--accordion-disabled-opacity);
+  }
+  .nc-accordion-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    padding: var(--accordion-header-padding);
+    font-family: var(--accordion-font-family);
+    font-size: var(--accordion-header-font-size);
+    font-weight: var(--accordion-header-font-weight);
+    color: var(--accordion-header-text-color);
+    background: var(--accordion-header-background);
+    border: none;
+    cursor: pointer;
+    text-align: left;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-accordion-header {
+      transition: background var(--accordion-transition-duration) var(--accordion-transition-timing);
+    }
+  }
+  .nc-accordion-header:hover:not(:disabled) {
+    background: var(--accordion-header-hover-background);
+  }
+  .nc-accordion-header:focus-visible {
+    outline: 2px solid var(--accordion-focus-outline-color);
+    outline-offset: -2px;
+  }
+  .nc-accordion-header:disabled {
+    cursor: not-allowed;
+  }
+  .nc-accordion-title {
+    flex: 1;
+    min-width: 0;
+  }
+  .nc-accordion-icon {
+    flex-shrink: 0;
+    margin-left: 0.75rem;
+    color: var(--accordion-icon-color);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-accordion-icon {
+      transition: transform var(--accordion-transition-duration) var(--accordion-transition-timing);
+    }
+  }
+  .nc-accordion-body {
+    display: grid;
+    grid-template-rows: 0fr;
+    overflow: hidden;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-accordion-body {
+      transition: grid-template-rows var(--accordion-transition-duration) var(--accordion-transition-timing);
+    }
+  }
+  .nc-accordion-content {
+    overflow: hidden;
+    min-height: 0;
+  }
+  .nc-accordion-inner {
+    padding: var(--accordion-content-padding);
+    font-size: var(--accordion-content-font-size);
+    color: var(--accordion-content-text-color);
+    line-height: 1.6;
+  }
+}

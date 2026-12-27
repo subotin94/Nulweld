@@ -2,39 +2,39 @@ import { Component, Signal, inject, signal } from '@nulweld/web';
 import { Link, ROUTER_TOKEN } from '@nulweld/router';
 import { I18N_TOKEN } from '@nulweld/i18n';
 import {
-  RcAccordion,
-  RcAlert,
-  RcAutocomplete,
-  RcBadge,
-  RcButton,
-  RcCard,
-  RcCheckbox,
-  RcChip,
-  RcDatepicker,
-  RcField,
-  RcFileUpload,
-  RcIcon,
-  RC_ICON_NAMES,
-  RcInfiniteScroll,
-  RcInput,
-  RcLayout,
-  RcMenu,
-  RcNavbar,
-  RcNavbarActions,
-  RcNavbarBrand,
-  RcNavbarSpacer,
-  RcPaginator,
-  RcProgressBar,
-  RcRadioGroup,
-  RcSelect,
-  RcSlider,
-  RcSpinner,
-  RcTable,
-  RcTabs,
-  RcToggle,
-  RcTooltip,
-  RcTree,
-  RcVirtualScroll,
+  NcAccordion,
+  NcAlert,
+  NcAutocomplete,
+  NcBadge,
+  NcButton,
+  NcCard,
+  NcCheckbox,
+  NcChip,
+  NcDatepicker,
+  NcField,
+  NcFileUpload,
+  NcIcon,
+  NC_ICON_NAMES,
+  NcInfiniteScroll,
+  NcInput,
+  NcLayout,
+  NcMenu,
+  NcNavbar,
+  NcNavbarActions,
+  NcNavbarBrand,
+  NcNavbarSpacer,
+  NcPaginator,
+  NcProgressBar,
+  NcRadioGroup,
+  NcSelect,
+  NcSlider,
+  NcSpinner,
+  NcTable,
+  NcTabs,
+  NcToggle,
+  NcTooltip,
+  NcTree,
+  NcVirtualScroll,
   NcAvatar,
   NcAvatarGroup,
   NcBreadcrumb,
@@ -46,8 +46,10 @@ import {
   NcStepper,
   DIALOG_TOKEN,
   TOAST_TOKEN,
-} from '@nulweld/ui';
+} from '@nulweld/components';
 import { CodeBlock } from '../components/code-block.tsx';
+import { TOAST_POSITION_TOKEN } from '../data/ui-state.ts';
+import type { DemoToastPosition } from '../data/ui-state.ts';
 import {
   COMPONENTS_CATALOG,
   COMPONENT_CATEGORIES,
@@ -63,7 +65,7 @@ function readVal(ev: unknown): string {
 
 const AUTOCOMPLETE_OPTIONS = [
   { value: '@nulweld/web', label: '@nulweld/web — Signals, VDOM & SSR', icon: 'zap' },
-  { value: '@nulweld/ui', label: '@nulweld/ui — 38 Fluent Components', icon: 'cube' },
+  { value: '@nulweld/components', label: '@nulweld/components — 38 Fluent Components', icon: 'cube' },
   { value: '@nulweld/styles', label: '@nulweld/styles — 775 CSS Tokens', icon: 'palette' },
   { value: '@nulweld/schema', label: '@nulweld/schema — Isomorphic DTOs', icon: 'shield' },
   { value: '@nulweld/server', label: '@nulweld/server — Node 24 Kernel', icon: 'server' },
@@ -91,7 +93,7 @@ const SAMPLE_TREE_NODES = [
       },
       {
         id: 'pkg-ui',
-        label: 'ui/ (@nulweld/ui — 38 components)',
+        label: 'components/ (@nulweld/components — 38 components)',
         icon: 'cube',
         children: [
           { id: 'ui-auto', label: 'components/autocomplete.js', icon: 'file' },
@@ -137,7 +139,7 @@ const SAMPLE_UPLOAD_FILES = [
 
 const TABLE_SAMPLE_ROWS = [
   { id: 'core', pkg: '@nulweld/web', runtime: 'Browser + SSR', deps: 0 },
-  { id: 'ui', pkg: '@nulweld/ui', runtime: 'Browser + SSR', deps: 0 },
+  { id: 'components', pkg: '@nulweld/components', runtime: 'Browser + SSR', deps: 0 },
   { id: 'schema', pkg: '@nulweld/schema', runtime: 'Isomorphic', deps: 0 },
   { id: 'server', pkg: '@nulweld/server', runtime: 'Node 24+', deps: 0 },
   { id: 'orm', pkg: '@nulweld/orm', runtime: 'Node 24+', deps: 0 },
@@ -173,13 +175,13 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
   switch (slug) {
     case 'navbar':
       return (
-        <RcNavbar color="primary" position="static" class="nw-mini-navbar">
-          <RcNavbarBrand as="span">Nulweld</RcNavbarBrand>
-          <RcNavbarSpacer />
-          <RcNavbarActions>
-            <RcBadge status="default" size="sm">v0.1</RcBadge>
-          </RcNavbarActions>
-        </RcNavbar>
+        <NcNavbar color="primary" position="static" class="nw-mini-navbar">
+          <NcNavbarBrand as="span">Nulweld</NcNavbarBrand>
+          <NcNavbarSpacer />
+          <NcNavbarActions>
+            <NcBadge status="default" size="sm">v0.1</NcBadge>
+          </NcNavbarActions>
+        </NcNavbar>
       );
     case 'sidenav':
       return (
@@ -190,14 +192,14 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
             <span class="nw-mini-layout-dot" />
           </div>
           <div class="nw-mini-layout-body">
-            <RcBadge status="primary" variant="outline" size="sm">RcLayout</RcBadge>
+            <NcBadge status="primary" variant="outline" size="sm">NcLayout</NcBadge>
             <span class="nw-muted">Navbar + Sidenav + Main</span>
           </div>
         </div>
       );
     case 'tabs':
       return (
-        <RcTabs
+        <NcTabs
           size="sm"
           tabs={[
             { id: 'a', label: 'TSX', content: <span class="nw-muted">Reactive tab content</span> },
@@ -207,7 +209,7 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
       );
     case 'accordion':
       return (
-        <RcAccordion
+        <NcAccordion
           items={[
             { id: 'm1', title: 'Zero-Dep Runtime', content: 'Native ES Modules & Signals.', expanded: false },
           ]}
@@ -215,32 +217,32 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
       );
     case 'menu':
       return (
-        <RcMenu
+        <NcMenu
           items={[
             { label: 'Inspect Props', icon: 'code' },
             { label: 'Copy TSX', icon: 'copy' },
           ]}
           trigger={
-            <RcButton variant="outline" status="secondary" size="sm">
+            <NcButton variant="outline" status="secondary" size="sm">
               <span>Actions</span>
-              <RcIcon name="chevron-down" size="14px" />
-            </RcButton>
+              <NcIcon name="chevron-down" size="14px" />
+            </NcButton>
           }
         />
       );
     case 'button':
       return (
         <div class="nw-row">
-          <RcButton size="sm" status="primary">Primary</RcButton>
-          <RcButton size="sm" variant="outline" status="success">Outline</RcButton>
-          <RcButton size="sm" variant="ghost" status="secondary">Ghost</RcButton>
+          <NcButton size="sm" status="primary">Primary</NcButton>
+          <NcButton size="sm" variant="outline" status="success">Outline</NcButton>
+          <NcButton size="sm" variant="ghost" status="secondary">Ghost</NcButton>
         </div>
       );
     case 'input':
-      return <RcInput size="sm" value="nulweld" placeholder="Enter package..." readonly />;
+      return <NcInput size="sm" value="nulweld" placeholder="Enter package..." readonly />;
     case 'select':
       return (
-        <RcSelect
+        <NcSelect
           size="sm"
           value="fluent"
           options={[
@@ -251,7 +253,7 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
       );
     case 'autocomplete':
       return (
-        <RcAutocomplete
+        <NcAutocomplete
           size="sm"
           defaultValue="@nulweld/web"
           options={AUTOCOMPLETE_OPTIONS.slice(0, 4)}
@@ -259,24 +261,24 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
         />
       );
     case 'datepicker':
-      return <RcDatepicker size="sm" defaultValue="2026-07-01" placeholder="Pick a date" />;
+      return <NcDatepicker size="sm" defaultValue="2026-07-01" placeholder="Pick a date" />;
     case 'checkbox':
       return (
         <div class="nw-row">
-          <RcCheckbox size="sm" checked label="Strict ESM" />
-          <RcCheckbox size="sm" indeterminate label="Mixed" />
+          <NcCheckbox size="sm" checked label="Strict ESM" />
+          <NcCheckbox size="sm" indeterminate label="Mixed" />
         </div>
       );
     case 'toggle':
       return (
         <div class="nw-row">
-          <RcToggle size="sm" checked label="Signals" />
-          <RcToggle size="sm" checked={false} label="SSR" />
+          <NcToggle size="sm" checked label="Signals" />
+          <NcToggle size="sm" checked={false} label="SSR" />
         </div>
       );
     case 'radio':
       return (
-        <RcRadioGroup
+        <NcRadioGroup
           size="sm"
           name="mini-radio"
           value="sqlite"
@@ -287,10 +289,10 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
         />
       );
     case 'slider':
-      return <RcSlider size="sm" value={68} min={0} max={100} showValue unit="%" aria-label="Slider mini preview" />;
+      return <NcSlider size="sm" value={68} min={0} max={100} showValue unit="%" aria-label="Slider mini preview" />;
     case 'file-upload':
       return (
-        <RcFileUpload
+        <NcFileUpload
           title="Drop .tsx files"
           browseLabel="Browse"
           hint="Max 5 MB"
@@ -298,13 +300,13 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
       );
     case 'card':
       return (
-        <RcCard title="Zero-Dep Card" status="primary" bordered>
+        <NcCard title="Zero-Dep Card" status="primary" bordered>
           <span class="nw-muted">Fluent elevated surface</span>
-        </RcCard>
+        </NcCard>
       );
     case 'table':
       return (
-        <RcTable
+        <NcTable
           columns={[
             { key: 'pkg', label: 'Package' },
             { key: 'deps', label: 'Deps', align: 'right' },
@@ -314,10 +316,10 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
         />
       );
     case 'paginator':
-      return <RcPaginator length={40} pageIndex={0} pageSize={10} showFirstLast={false} />;
+      return <NcPaginator length={40} pageIndex={0} pageSize={10} showFirstLast={false} />;
     case 'tree':
       return (
-        <RcTree
+        <NcTree
           nodes={SAMPLE_TREE_NODES[0].children!.slice(0, 2)}
           defaultExpandedIds={['pkg-core']}
           defaultSelectedIds={['core-signals']}
@@ -326,7 +328,7 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
       );
     case 'virtual-scroll':
       return (
-        <RcVirtualScroll
+        <NcVirtualScroll
           items={MINI_VIRTUAL_ITEMS}
           itemHeight={28}
           height={86}
@@ -342,7 +344,7 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
       );
     case 'infinite-scroll':
       return (
-        <RcInfiniteScroll
+        <NcInfiniteScroll
           hasMore={false}
           loading={false}
           scrollable
@@ -350,53 +352,53 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
           endText="All items loaded"
           onLoadMore={() => {}}
         >
-          <div class="nw-vrow-mini"><span>Release #104</span><RcBadge size="sm" status="success">ok</RcBadge></div>
-          <div class="nw-vrow-mini"><span>Release #103</span><RcBadge size="sm" status="success">ok</RcBadge></div>
-        </RcInfiniteScroll>
+          <div class="nw-vrow-mini"><span>Release #104</span><NcBadge size="sm" status="success">ok</NcBadge></div>
+          <div class="nw-vrow-mini"><span>Release #103</span><NcBadge size="sm" status="success">ok</NcBadge></div>
+        </NcInfiniteScroll>
       );
     case 'icon':
       return (
         <div class="nw-row">
-          <RcIcon name="zap" size="18px" status="primary" />
-          <RcIcon name="shield" size="18px" status="success" />
-          <RcIcon name="database" size="18px" status="warning" />
-          <RcIcon name="calendar" size="18px" status="info" />
-          <RcIcon name="terminal" size="18px" />
-          <RcIcon name="palette" size="18px" status="danger" />
+          <NcIcon name="zap" size="18px" status="primary" />
+          <NcIcon name="shield" size="18px" status="success" />
+          <NcIcon name="database" size="18px" status="warning" />
+          <NcIcon name="calendar" size="18px" status="info" />
+          <NcIcon name="terminal" size="18px" />
+          <NcIcon name="palette" size="18px" status="danger" />
         </div>
       );
     case 'alert':
       return (
-        <RcAlert status="success" title="Audit Passed">
+        <NcAlert status="success" title="Audit Passed">
           0 external dependencies.
-        </RcAlert>
+        </NcAlert>
       );
     case 'badge':
       return (
         <div class="nw-row">
-          <RcBadge status="primary">Primary</RcBadge>
-          <RcBadge status="success" variant="outline">0 deps</RcBadge>
-          <RcBadge status="warning">Node 24</RcBadge>
+          <NcBadge status="primary">Primary</NcBadge>
+          <NcBadge status="success" variant="outline">0 deps</NcBadge>
+          <NcBadge status="warning">Node 24</NcBadge>
         </div>
       );
     case 'chip':
       return (
         <div class="nw-row">
-          <RcChip status="primary" selected icon="zap">Signals</RcChip>
-          <RcChip status="success" closeable>ESM</RcChip>
+          <NcChip status="primary" selected icon="zap">Signals</NcChip>
+          <NcChip status="success" closeable>ESM</NcChip>
         </div>
       );
     case 'spinner':
       return (
         <div class="nw-row">
-          <RcSpinner size="sm" status="primary" />
-          <RcSpinner size="md" status="info" message="Syncing..." />
+          <NcSpinner size="sm" status="primary" />
+          <NcSpinner size="md" status="info" message="Syncing..." />
         </div>
       );
     case 'progress-bar':
       return (
         <div class="nw-stack-sm" style={{ width: '100%' }}>
-          <RcProgressBar value={76} status="primary" showValue />
+          <NcProgressBar value={76} status="primary" showValue />
         </div>
       );
     case 'dialog':
@@ -404,19 +406,19 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
         <div class="nw-mini-overlay-frame">
           <div class="nw-mini-overlay-head">
             <strong>Confirm Deploy</strong>
-            <RcIcon name="close" size="12px" status="secondary" />
+            <NcIcon name="close" size="12px" status="secondary" />
           </div>
           <span class="nw-muted">Native &lt;dialog&gt; top layer</span>
           <div class="nw-mini-overlay-foot">
-            <RcBadge status="default" variant="outline" size="sm">Cancel</RcBadge>
-            <RcBadge status="primary" size="sm">Deploy</RcBadge>
+            <NcBadge status="default" variant="outline" size="sm">Cancel</NcBadge>
+            <NcBadge status="primary" size="sm">Deploy</NcBadge>
           </div>
         </div>
       );
     case 'toast':
       return (
         <div class="nw-mini-toast-pill">
-          <RcIcon name="checkmark-circle-2" size="15px" status="success" />
+          <NcIcon name="checkmark-circle-2" size="15px" status="success" />
           <div class="nw-mini-toast-copy">
             <strong>Audit Passed</strong>
             <span class="nw-muted">0 external deps</span>
@@ -427,7 +429,7 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
       return (
         <div class="nw-mini-tooltip-stack">
           <span class="nw-mini-tooltip-bubble">Accessible hint</span>
-          <RcButton size="sm" variant="outline" status="secondary">Hover Trigger</RcButton>
+          <NcButton size="sm" variant="outline" status="secondary">Hover Trigger</NcButton>
         </div>
       );
     case 'drawer':
@@ -437,7 +439,7 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
           <div class="nw-mini-drawer-sheet">
             <div class="nw-mini-drawer-head">
               <strong>Inspector</strong>
-              <RcIcon name="close" size="11px" status="secondary" />
+              <NcIcon name="close" size="11px" status="secondary" />
             </div>
             <span class="nw-mini-drawer-line" />
             <span class="nw-mini-drawer-line nw-mini-drawer-line--short" />
@@ -458,7 +460,7 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
     case 'popover':
       return (
         <div class="nw-mini-popover-stack">
-          <RcButton size="sm" variant="outline" status="primary">Inspect</RcButton>
+          <NcButton size="sm" variant="outline" status="primary">Inspect</NcButton>
           <div class="nw-mini-popover-card">
             <strong>Route Guard</strong>
             <span class="nw-muted">AuthGuard + RBAC</span>
@@ -538,15 +540,19 @@ function getInitialWorkbenchDefaults(slug: string) {
     modeVal:
       slug === 'datepicker'
         ? 'date'
-        : slug === 'tree'
-          ? 'single'
-          : slug === 'drawer'
-            ? 'right'
-            : slug === 'popover'
-              ? 'bottom'
-              : slug === 'stepper' || slug === 'divider'
-                ? 'horizontal'
-                : 'top',
+        : slug === 'navbar'
+          ? 'static'
+          : slug === 'tree'
+            ? 'single'
+            : slug === 'drawer'
+              ? 'right'
+              : slug === 'popover'
+                ? 'bottom'
+                : slug === 'stepper' || slug === 'divider'
+                  ? 'horizontal'
+                  : 'top',
+    selectedVal: slug === 'avatar' ? 'md' : slug === 'divider' ? 'center' : slug === 'dialog' ? 'md' : 'core',
+    flagC: slug === 'drawer' || slug === 'dialog' || slug === 'card',
   };
 }
 
@@ -554,6 +560,7 @@ function getInitialWorkbenchDefaults(slug: string) {
 class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
   private readonly i18n = inject(I18N_TOKEN);
   private readonly toast = inject(TOAST_TOKEN, { optional: true });
+  private readonly toastPos = inject(TOAST_POSITION_TOKEN, { optional: true });
   private readonly dialog = inject(DIALOG_TOKEN, { optional: true });
 
   private readonly variant = signal<string>('filled');
@@ -562,6 +569,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
   private readonly disabled = signal(false);
   private readonly flagA = signal(false);
   private readonly flagB = signal(true);
+  private readonly flagC = signal(false);
   private readonly alertDismissed = signal(false);
   private readonly textVal = signal('');
   private readonly numVal = signal(64);
@@ -570,6 +578,8 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
   private readonly multiSelectedVal = signal<string[]>(['core', 'pg']);
   private readonly drawerOpen = signal(false);
   private readonly stepperStep = signal(1);
+  private readonly activeTabId = signal('overview');
+  private readonly activeIconName = signal('calendar');
   private readonly tableSortKey = signal('pkg');
   private readonly tableSortDir = signal<'asc' | 'desc'>('asc');
   private readonly pageIndex = signal(0);
@@ -579,6 +589,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
   private readonly autoQuery = signal('@nulweld/web');
   private readonly dateVal = signal<string | null>('2026-07-15');
   private readonly uploadFiles = signal(SAMPLE_UPLOAD_FILES);
+  private nextUploadSimId = SAMPLE_UPLOAD_FILES.length;
   private readonly treeExpanded = signal<string[]>(['packages', 'pkg-core']);
   private readonly treeSelected = signal<string[]>(['core-signals']);
   private readonly treeChecked = signal<string[]>(['core-signals', 'ui-auto']);
@@ -601,14 +612,17 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
     this.disabled.value = false;
     this.flagA.value = false;
     this.flagB.value = true;
+    this.flagC.value = next.flagC;
     this.alertDismissed.value = false;
     this.textVal.value = next.textVal;
     this.numVal.value = 64;
     this.modeVal.value = next.modeVal;
-    this.selectedVal.value = 'core';
+    this.selectedVal.value = next.selectedVal;
     this.multiSelectedVal.value = ['core', 'pg'];
     this.drawerOpen.value = false;
     this.stepperStep.value = 1;
+    this.activeTabId.value = 'overview';
+    this.activeIconName.value = 'calendar';
   }
 
   onInit() {
@@ -631,7 +645,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
   }
 
   private loadMoreInf = () => {
-    if (this.infLoading.peek() || this.infItems.peek().length >= 36) return;
+    if (this.disabled.peek() || this.infLoading.peek() || this.infItems.peek().length >= 36) return;
     this.infLoading.value = true;
     if (this.infTimer !== null) clearTimeout(this.infTimer);
     this.infTimer = setTimeout(() => {
@@ -655,6 +669,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
     const { t } = this.i18n;
     const {
       toast,
+      toastPos,
       dialog,
       variant,
       status,
@@ -662,6 +677,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       disabled,
       flagA,
       flagB,
+      flagC,
       alertDismissed,
       textVal,
       numVal,
@@ -670,6 +686,8 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       multiSelectedVal,
       drawerOpen,
       stepperStep,
+      activeTabId,
+      activeIconName,
       tableSortKey,
       tableSortDir,
       pageIndex,
@@ -723,8 +741,8 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
     case 'autocomplete': {
       stageNode = (
         <div class="nw-stage-col">
-          <RcField label="Select a Nulweld Package" hint={`Current value: ${autoQuery.value || '(empty)'}`}>
-            <RcAutocomplete
+          <NcField label="Select a Nulweld Package" hint={`Current value: ${autoQuery.value || '(empty)'}`}>
+            <NcAutocomplete
               value={autoQuery.value}
               options={AUTOCOMPLETE_OPTIONS}
               placeholder="Type @nulweld/..."
@@ -746,23 +764,23 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
                 autoQuery.value = '';
               }}
             />
-          </RcField>
+          </NcField>
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="size">
-            <RcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
-          </RcField>
-          <RcField label="status">
-            <RcSelect size="sm" value={formStatus} options={formStatusOptions} onChange={(v: string) => { status.value = v; }} />
-          </RcField>
-          <RcToggle checked={flagA.value} label="loading" onChange={(v: boolean) => { flagA.value = v; }} />
-          <RcToggle checked={flagB.value} label="clearable" onChange={(v: boolean) => { flagB.value = v; }} />
-          <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
+          <NcField label="size">
+            <NcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
+          </NcField>
+          <NcField label="status">
+            <NcSelect size="sm" value={formStatus} options={formStatusOptions} onChange={(v: string) => { status.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagA.value} label="loading" onChange={(v: boolean) => { flagA.value = v; }} />
+          <NcToggle checked={flagB.value} label="clearable" onChange={(v: boolean) => { flagB.value = v; }} />
+          <NcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
         </div>
       );
-      generatedCode = `<RcAutocomplete
+      generatedCode = `<NcAutocomplete
   value={query}
   options={packages}
   placeholder="Type @nulweld/..."
@@ -780,8 +798,8 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
         | 'time';
       stageNode = (
         <div class="nw-stage-col">
-          <RcField label="Release Window" hint={`ISO Output: ${dateVal.value ?? 'null'}`}>
-            <RcDatepicker
+          <NcField label="Release Window" hint={`ISO Output: ${dateVal.value ?? 'null'}`}>
+            <NcDatepicker
               value={dateVal.value}
               mode={dpMode}
               size={size.value}
@@ -794,13 +812,13 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
                 dateVal.value = iso;
               }}
             />
-          </RcField>
+          </NcField>
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="mode">
-            <RcSelect
+          <NcField label="mode">
+            <NcSelect
               size="sm"
               value={dpMode}
               options={[
@@ -813,21 +831,22 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
                 dateVal.value = v === 'time' ? '14:30' : v === 'datetime' ? '2026-07-15T14:30' : '2026-07-15';
               }}
             />
-          </RcField>
-          <RcField label="size">
-            <RcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
-          </RcField>
-          <RcField label="status">
-            <RcSelect size="sm" value={formStatus} options={formStatusOptions} onChange={(v: string) => { status.value = v; }} />
-          </RcField>
-          <RcToggle checked={flagB.value} label="clearable" onChange={(v: boolean) => { flagB.value = v; }} />
-          <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
+          </NcField>
+          <NcField label="size">
+            <NcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
+          </NcField>
+          <NcField label="status">
+            <NcSelect size="sm" value={formStatus} options={formStatusOptions} onChange={(v: string) => { status.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagB.value} label="clearable" onChange={(v: boolean) => { flagB.value = v; }} />
+          <NcToggle checked={!flagA.value} label="showToday" onChange={(v: boolean) => { flagA.value = !v; }} />
+          <NcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
         </div>
       );
-      generatedCode = `<RcDatepicker
+      generatedCode = `<NcDatepicker
   value={releaseDate}
   mode="${dpMode}"
-  size="${size.value}"${formStatus !== 'default' ? `\n  status="${formStatus}"` : ''}${!flagB.value ? '\n  clearable={false}' : ''}${disabled.value ? '\n  disabled' : ''}
+  size="${size.value}"${formStatus !== 'default' ? `\n  status="${formStatus}"` : ''}${!flagB.value ? '\n  clearable={false}' : ''}${flagA.value ? '\n  showToday={false}' : ''}${disabled.value ? '\n  disabled' : ''}
   onChange={(iso, date) => { releaseDate.value = iso; }}
 />`;
       break;
@@ -843,7 +862,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
 
       stageNode = (
         <div class="nw-stage-col">
-          <RcFileUpload
+          <NcFileUpload
             files={shownFiles}
             accept=".ts,.tsx,.scss,.json"
             multiple={flagB.value}
@@ -868,12 +887,12 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
             }}
           />
           <div class="nw-row">
-            <RcButton
+            <NcButton
               size="sm"
               variant="outline"
               status="secondary"
               onClick={() => {
-                const idx = uploadFiles.value.length + 1;
+                const idx = ++this.nextUploadSimId;
                 uploadFiles.value = [
                   ...uploadFiles.value,
                   { id: `sim-${idx}`, name: `component-${idx}.tsx`, size: 3200 * idx, type: 'text/plain' },
@@ -881,8 +900,8 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               }}
             >
               + Add Simulated File
-            </RcButton>
-            <RcButton
+            </NcButton>
+            <NcButton
               size="sm"
               variant="ghost"
               status="secondary"
@@ -891,18 +910,18 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               }}
             >
               Reset List
-            </RcButton>
+            </NcButton>
           </div>
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcToggle checked={flagB.value} label="multiple" onChange={(v: boolean) => { flagB.value = v; }} />
-          <RcToggle checked={flagA.value} label="Simulate error state" onChange={(v: boolean) => { flagA.value = v; }} />
-          <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
+          <NcToggle checked={flagB.value} label="multiple" onChange={(v: boolean) => { flagB.value = v; }} />
+          <NcToggle checked={flagA.value} label="Simulate error state" onChange={(v: boolean) => { flagA.value = v; }} />
+          <NcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
         </div>
       );
-      generatedCode = `<RcFileUpload
+      generatedCode = `<NcFileUpload
   files={files}
   accept=".ts,.tsx,.scss,.json"
   multiple={${flagB.value}}
@@ -919,7 +938,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
         | 'none';
       stageNode = (
         <div class="nw-stage-col">
-          <RcTree
+          <NcTree
             nodes={SAMPLE_TREE_NODES}
             expandedIds={treeExpanded.value}
             selectedIds={treeSelected.value}
@@ -939,21 +958,21 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
             }}
           />
           <div class="nw-row">
-            <RcBadge status="primary" variant="outline" size="sm">
+            <NcBadge status="primary" variant="outline" size="sm">
               Selected: {treeSelected.value.join(', ') || 'none'}
-            </RcBadge>
+            </NcBadge>
             {flagA.value ? (
-              <RcBadge status="success" variant="outline" size="sm">
+              <NcBadge status="success" variant="outline" size="sm">
                 Checked: {treeChecked.value.length}
-              </RcBadge>
+              </NcBadge>
             ) : null}
           </div>
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="selectionMode">
-            <RcSelect
+          <NcField label="selectionMode">
+            <NcSelect
               size="sm"
               value={selMode}
               options={[
@@ -963,12 +982,12 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               ]}
               onChange={(v: string) => { modeVal.value = v; }}
             />
-          </RcField>
-          <RcToggle checked={flagA.value} label="checkable" onChange={(v: boolean) => { flagA.value = v; }} />
-          <RcToggle checked={flagB.value} label="expandOnClick" onChange={(v: boolean) => { flagB.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagA.value} label="checkable" onChange={(v: boolean) => { flagA.value = v; }} />
+          <NcToggle checked={flagB.value} label="expandOnClick" onChange={(v: boolean) => { flagB.value = v; }} />
         </div>
       );
-      generatedCode = `<RcTree
+      generatedCode = `<NcTree
   nodes={workspaceNodes}
   expandedIds={expandedIds}
   selectionMode="${selMode}"${flagA.value ? '\n  checkable' : ''}${flagB.value ? '\n  expandOnClick' : ''}
@@ -983,14 +1002,14 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       stageNode = (
         <div class="nw-stage-col">
           <div class="nw-row-between">
-            <RcBadge status="primary" variant="outline" size="sm">
+            <NcBadge status="primary" variant="outline" size="sm">
               Window: [{virtualRange.value.startIndex}..{virtualRange.value.endIndex})
-            </RcBadge>
-            <RcBadge status="success" variant="outline" size="sm">
-              {VIRTUAL_ITEMS.length.toLocaleString()} total rows · O(1) DOM
-            </RcBadge>
+            </NcBadge>
+            <NcBadge status="success" variant="outline" size="sm">
+              {this.i18n.formatNumber(VIRTUAL_ITEMS.length)} total rows · O(1) DOM
+            </NcBadge>
           </div>
-          <RcVirtualScroll
+          <NcVirtualScroll
             items={VIRTUAL_ITEMS}
             itemHeight={42}
             height={252}
@@ -1004,7 +1023,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               <div class="nw-vrow">
                 <span class="nw-mono nw-muted">#{String(row.id).padStart(5, '0')}</span>
                 <strong>{row.service}</strong>
-                <RcBadge size="sm" variant="outline" status="info">{row.region}</RcBadge>
+                <NcBadge size="sm" variant="outline" status="info">{row.region}</NcBadge>
                 <span class="nw-mono">{row.latencyMs}ms</span>
               </div>
             )}
@@ -1013,11 +1032,11 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcToggle checked={flagA.value} label="High overscan (12 vs 5)" onChange={(v: boolean) => { flagA.value = v; }} />
+          <NcToggle checked={flagA.value} label="High overscan (12 vs 5)" onChange={(v: boolean) => { flagA.value = v; }} />
           <p class="nw-muted">Scroll the viewport rapidly — only the visible window plus overscan buffer exists in the DOM.</p>
         </div>
       );
-      generatedCode = `<RcVirtualScroll
+      generatedCode = `<NcVirtualScroll
   items={telemetryRows} // 10,000 items
   itemHeight={42}
   height={252}
@@ -1033,14 +1052,14 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       stageNode = (
         <div class="nw-stage-col">
           <div class="nw-row-between">
-            <RcBadge status="primary" variant="outline" size="sm">
+            <NcBadge status="primary" variant="outline" size="sm">
               Loaded {infItems.value.length} / 36 builds
-            </RcBadge>
+            </NcBadge>
             <div class="nw-row">
-              <RcButton size="sm" variant="outline" status="primary" disabled={!hasMore || infLoading.value} onClick={loadMoreInf}>
+              <NcButton size="sm" variant="outline" status="primary" disabled={disabled.value || !hasMore || infLoading.value} onClick={loadMoreInf}>
                 Load Next Batch
-              </RcButton>
-              <RcButton
+              </NcButton>
+              <NcButton
                 size="sm"
                 variant="ghost"
                 status="secondary"
@@ -1049,11 +1068,11 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
                 }}
               >
                 Reset
-              </RcButton>
+              </NcButton>
             </div>
           </div>
 
-          <RcInfiniteScroll
+          <NcInfiniteScroll
             hasMore={hasMore}
             loading={infLoading.value}
             disabled={disabled.value}
@@ -1067,21 +1086,21 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
             {infItems.value.map((row) => (
               <div key={row.id} class="nw-vrow">
                 <strong>{row.title}</strong>
-                <RcBadge size="sm" variant="outline" status={row.status === 'production' ? 'success' : 'warning'}>
+                <NcBadge size="sm" variant="outline" status={row.status === 'production' ? 'success' : 'warning'}>
                   {row.status}
-                </RcBadge>
+                </NcBadge>
               </div>
             ))}
-          </RcInfiniteScroll>
+          </NcInfiniteScroll>
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
+          <NcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
           <p class="nw-muted">Scroll to the bottom of the container to fire IntersectionObserver / scroll fallback automatically.</p>
         </div>
       );
-      generatedCode = `<RcInfiniteScroll
+      generatedCode = `<NcInfiniteScroll
   hasMore={items.value.length < 36}
   loading={loading}
   scrollable
@@ -1091,33 +1110,66 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
   onLoadMore={fetchNextBatch}
 >
   {items.value.map((row) => <BuildRow key={row.id} row={row} />)}
-</RcInfiniteScroll>`;
+</NcInfiniteScroll>`;
       break;
     }
 
     // ── EXISTING 24 COMPONENTS ─────────────────────────────────────────────
     case 'navbar': {
       const navColor = (variant.value === 'primary' ? 'primary' : 'default') as 'default' | 'primary';
+      const navPos = (modeVal.value === 'sticky' || modeVal.value === 'fixed' ? modeVal.value : 'static') as
+        | 'static'
+        | 'sticky'
+        | 'fixed';
+      const stageBar = (
+        <NcNavbar color={navColor} position={navPos === 'fixed' ? 'sticky' : navPos}>
+          <NcNavbarBrand as="span">
+            <NcIcon name="cube" size="18px" />
+            <span>Nulweld Console</span>
+          </NcNavbarBrand>
+          <NcNavbarSpacer />
+          <NcNavbarActions>
+            <NcButton
+              variant="ghost"
+              size="sm"
+              onClick={() => toast?.show({ title: 'Navbar Action', message: 'Docs clicked', status: 'info', durationMs: 1600 })}
+            >
+              Docs
+            </NcButton>
+            <NcButton
+              variant="ghost"
+              size="sm"
+              onClick={() => toast?.show({ title: 'Navbar Action', message: 'API clicked', status: 'info', durationMs: 1600 })}
+            >
+              API
+            </NcButton>
+            <NcBadge status="success" size="sm">0 deps</NcBadge>
+          </NcNavbarActions>
+        </NcNavbar>
+      );
       stageNode = (
         <div class="nw-stage-col">
-          <RcNavbar color={navColor} position="static">
-            <RcNavbarBrand as="span">
-              <RcIcon name="cube" size="18px" />
-              <span>Nulweld Console</span>
-            </RcNavbarBrand>
-            <RcNavbarSpacer />
-            <RcNavbarActions>
-              <RcButton variant="ghost" size="sm">Docs</RcButton>
-              <RcButton variant="ghost" size="sm">API</RcButton>
-              <RcBadge status="success" size="sm">0 deps</RcBadge>
-            </RcNavbarActions>
-          </RcNavbar>
+          {navPos === 'static' ? (
+            stageBar
+          ) : (
+            <div class="nw-navbar-stage-frame">
+              {stageBar}
+              <div class="nw-navbar-stage-body">
+                <p class="nw-muted" style={{ margin: 0 }}>
+                  Scroll this preview frame to test <code>position="{navPos}"</code> pinning behavior safely inside the stage.
+                </p>
+                <p class="nw-muted" style={{ margin: 0 }}>
+                  In a full page, <code>position="{navPos}"</code> keeps the navbar pinned above scrolling content.
+                </p>
+              </div>
+            </div>
+          )}
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="color">
-            <RcSelect
+          <NcField label="color">
+            <NcSelect
               size="sm"
               value={navColor}
               options={[
@@ -1126,69 +1178,84 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               ]}
               onChange={(v: string) => { variant.value = v; }}
             />
-          </RcField>
+          </NcField>
+          <NcField label="position">
+            <NcSelect
+              size="sm"
+              value={navPos}
+              options={[
+                { value: 'static', label: 'static' },
+                { value: 'sticky', label: 'sticky' },
+                { value: 'fixed', label: 'fixed' },
+              ]}
+              onChange={(v: string) => { modeVal.value = v; }}
+            />
+          </NcField>
         </div>
       );
-      generatedCode = `<RcNavbar color="${navColor}" position="sticky">
-  <RcNavbarBrand>Nulweld Console</RcNavbarBrand>
-  <RcNavbarSpacer />
-  <RcNavbarActions>
-    <RcButton variant="ghost" size="sm">Docs</RcButton>
-  </RcNavbarActions>
-</RcNavbar>`;
+      generatedCode = `<NcNavbar color="${navColor}" position="${navPos}">
+  <NcNavbarBrand>Nulweld Console</NcNavbarBrand>
+  <NcNavbarSpacer />
+  <NcNavbarActions>
+    <NcButton variant="ghost" size="sm">Docs</NcButton>
+  </NcNavbarActions>
+</NcNavbar>`;
       break;
     }
 
     case 'sidenav': {
       stageNode = (
         <div class="nw-layout-stage-frame">
-          <RcLayout
+          <NcLayout
+            embedded
             sidebarOpen={flagB.value}
             navbarColor={flagA.value ? 'primary' : 'default'}
             navbar={
               <div class="nw-row-between" style={{ width: '100%' }}>
                 <strong>App Shell Preview</strong>
-                <RcButton size="sm" variant="ghost" onClick={() => { flagB.value = !flagB.value; }}>
+                <NcButton size="sm" variant="ghost" onClick={() => { flagB.value = !flagB.value; }}>
                   {flagB.value ? 'Collapse Sidenav' : 'Expand Sidenav'}
-                </RcButton>
+                </NcButton>
               </div>
             }
             sidebar={
               <div class="nw-stack-sm">
-                <span class="rc-nav-link rc-nav-link-active">Dashboard</span>
-                <span class="rc-nav-link">Deployments</span>
-                <span class="rc-nav-link">Audit Log</span>
+                <span class="nc-nav-link nc-nav-link-active">Dashboard</span>
+                <span class="nc-nav-link">Deployments</span>
+                <span class="nc-nav-link">Audit Log</span>
               </div>
             }
           >
-            <RcCard title="Main Content Slot" bordered>
-              <p class="nw-muted">Responsive RcLayout hosting RcNavbar + rc-sidenav + scrollable content.</p>
-            </RcCard>
-          </RcLayout>
+            <NcCard title="Main Content Slot" bordered>
+              <p class="nw-muted">Responsive NcLayout hosting NcNavbar + nc-sidenav + scrollable content.</p>
+            </NcCard>
+          </NcLayout>
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcToggle checked={flagB.value} label="sidebarOpen" onChange={(v: boolean) => { flagB.value = v; }} />
-          <RcToggle checked={flagA.value} label="Primary navbarColor" onChange={(v: boolean) => { flagA.value = v; }} />
+          <NcToggle checked={flagB.value} label="sidebarOpen" onChange={(v: boolean) => { flagB.value = v; }} />
+          <NcToggle checked={flagA.value} label="Primary navbarColor" onChange={(v: boolean) => { flagA.value = v; }} />
         </div>
       );
-      generatedCode = `<RcLayout
+      generatedCode = `<NcLayout
   sidebarOpen={${flagB.value}}
   navbarColor="${flagA.value ? 'primary' : 'default'}"
   navbar={<AppNavbar />}
   sidebar={<AppSidebar />}
 >
   <RouterView />
-</RcLayout>`;
+</NcLayout>`;
       break;
     }
 
     case 'tabs': {
       stageNode = (
         <div class="nw-stage-col">
-          <RcTabs
+          <NcTabs
             size={size.value}
+            activeId={activeTabId.value}
+            onChange={(id: string) => { activeTabId.value = id; }}
             tabs={[
               { id: 'overview', label: 'Overview', icon: 'cube', content: <p class="nw-doc-p">Tab 1 rendered with keyboard navigation.</p> },
               { id: 'signals', label: 'Signals', icon: 'zap', content: <p class="nw-doc-p">Tab 2 shares reactive state cleanly.</p> },
@@ -1199,16 +1266,22 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="size">
-            <RcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
-          </RcField>
+          <NcField label="size">
+            <NcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
+          </NcField>
+          <NcBadge status="primary" variant="outline" size="sm">
+            Active tab: {activeTabId.value}
+          </NcBadge>
         </div>
       );
-      generatedCode = `<RcTabs
+      generatedCode = `<NcTabs
   size="${size.value}"
+  activeId="${activeTabId.value}"
+  onChange={(id) => { activeTab.value = id; }}
   tabs={[
     { id: 'overview', label: 'Overview', icon: 'cube', content: <Overview /> },
     { id: 'signals', label: 'Signals', icon: 'zap', content: <Signals /> },
+    { id: 'disabled', label: 'Disabled', disabled: true, content: 'Disabled' },
   ]}
 />`;
       break;
@@ -1218,12 +1291,12 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       const accVar = (variant.value === 'filled' ? 'filled' : 'default') as 'default' | 'filled';
       stageNode = (
         <div class="nw-stage-col">
-          <RcAccordion
+          <NcAccordion
             multiple={flagA.value}
             variant={accVar}
             items={[
               { id: 'a1', title: 'How does zero-dep TSX work?', content: 'packages/cli/tsx-compiler.mjs lowers JSX + TypeScript decorators and strips types via Node 24.', expanded: true },
-              { id: 'a2', title: 'Are Light & Dark themes automatic?', content: 'Yes — all 30 components use verified CSS tokens from @nulweld/styles.' },
+              { id: 'a2', title: 'Are Light & Dark themes automatic?', content: 'Yes — all 38 components use verified CSS tokens from @nulweld/styles.' },
               { id: 'a3', title: 'Does SSR work out of the box?', content: 'Every component renders cleanly with app.renderToString() without browser globals.' },
             ]}
           />
@@ -1231,8 +1304,8 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="variant">
-            <RcSelect
+          <NcField label="variant">
+            <NcSelect
               size="sm"
               value={accVar}
               options={[
@@ -1241,11 +1314,11 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               ]}
               onChange={(v: string) => { variant.value = v; }}
             />
-          </RcField>
-          <RcToggle checked={flagA.value} label="multiple" onChange={(v: boolean) => { flagA.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagA.value} label="multiple" onChange={(v: boolean) => { flagA.value = v; }} />
         </div>
       );
-      generatedCode = `<RcAccordion
+      generatedCode = `<NcAccordion
   variant="${accVar}"${flagA.value ? '\n  multiple' : ''}
   items={faqItems}
 />`;
@@ -1255,7 +1328,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
     case 'menu': {
       const align = (flagA.value ? 'end' : 'start') as 'start' | 'end';
       stageNode = (
-        <RcMenu
+        <NcMenu
           align={align}
           disabled={disabled.value}
           items={[
@@ -1265,23 +1338,23 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
             { label: 'Delete Item', icon: 'trash', danger: true, onClick: () => toast?.show({ message: 'Danger action clicked', status: 'danger' }) },
           ]}
           trigger={
-            <RcButton variant="outline" status="secondary" disabled={disabled.value}>
+            <NcButton variant="outline" status="secondary" disabled={disabled.value}>
               <span>Open Action Menu</span>
-              <RcIcon name="chevron-down" size="15px" />
-            </RcButton>
+              <NcIcon name="chevron-down" size="15px" />
+            </NcButton>
           }
         />
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcToggle checked={flagA.value} label="align='end'" onChange={(v: boolean) => { flagA.value = v; }} />
-          <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
+          <NcToggle checked={flagA.value} label="align='end'" onChange={(v: boolean) => { flagA.value = v; }} />
+          <NcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
         </div>
       );
-      generatedCode = `<RcMenu
+      generatedCode = `<NcMenu
   align="${align}"${disabled.value ? '\n  disabled' : ''}
   items={menuItems}
-  trigger={<RcButton variant="outline">Open Action Menu</RcButton>}
+  trigger={<NcButton variant="outline">Open Action Menu</NcButton>}
 />`;
       break;
     }
@@ -1293,23 +1366,25 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
         | 'ghost';
       stageNode = (
         <div class="nw-row">
-          <RcButton
+          <NcButton
             variant={btnVar}
             status={status.value as any}
             size={size.value}
+            iconOnly={flagC.value}
             loading={flagA.value}
             disabled={disabled.value}
-            onClick={() => toast?.show({ title: 'Button Clicked', message: `${btnVar} / ${status.value}`, status: 'info', durationMs: 1800 })}
+            aria-label={flagC.value ? 'Deploy Service' : undefined}
+            onClick={() => toast?.show({ title: 'Button Clicked', message: `${btnVar} / ${status.value}${flagC.value ? ' / iconOnly' : ''}`, status: 'info', durationMs: 1800 })}
           >
-            <RcIcon name="zap" size="15px" />
-            <span>Deploy Service</span>
-          </RcButton>
+            <NcIcon name="zap" size="15px" />
+            {flagC.value ? null : <span>Deploy Service</span>}
+          </NcButton>
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="variant">
-            <RcSelect
+          <NcField label="variant">
+            <NcSelect
               size="sm"
               value={btnVar}
               options={[
@@ -1319,40 +1394,45 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               ]}
               onChange={(v: string) => { variant.value = v; }}
             />
-          </RcField>
-          <RcField label="status">
-            <RcSelect size="sm" value={status.value} options={semanticStatusOptions} onChange={(v: string) => { status.value = v; }} />
-          </RcField>
-          <RcField label="size">
-            <RcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
-          </RcField>
-          <RcToggle checked={flagA.value} label="loading" onChange={(v: boolean) => { flagA.value = v; }} />
-          <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
+          </NcField>
+          <NcField label="status">
+            <NcSelect size="sm" value={status.value} options={semanticStatusOptions} onChange={(v: string) => { status.value = v; }} />
+          </NcField>
+          <NcField label="size">
+            <NcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagC.value} label="iconOnly" onChange={(v: boolean) => { flagC.value = v; }} />
+          <NcToggle checked={flagA.value} label="loading" onChange={(v: boolean) => { flagA.value = v; }} />
+          <NcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
         </div>
       );
-      generatedCode = `<RcButton
+      generatedCode = `<NcButton
   variant="${btnVar}"
   status="${status.value}"
-  size="${size.value}"${flagA.value ? '\n  loading' : ''}${disabled.value ? '\n  disabled' : ''}
+  size="${size.value}"${flagC.value ? '\n  iconOnly\n  aria-label="Deploy Service"' : ''}${flagA.value ? '\n  loading' : ''}${disabled.value ? '\n  disabled' : ''}
 >
-  <RcIcon name="zap" size="15px" />
-  <span>Deploy Service</span>
-</RcButton>`;
+  <NcIcon name="zap" size="15px" />${flagC.value ? '' : '\n  <span>Deploy Service</span>'}
+</NcButton>`;
       break;
     }
 
     case 'input': {
+      const trimmedLen = textVal.value.trim().length;
+      const dangerMsg =
+        trimmedLen < 3
+          ? 'Slug must be at least 3 characters.'
+          : `Simulated validation error for "${textVal.value.trim()}".`;
       stageNode = (
         <div class="nw-stage-col">
-          <RcField
+          <NcField
             label="Workspace Slug"
             required
             hint={formStatus === 'default' ? 'Lowercase letters, numbers, and hyphens.' : undefined}
-            error={formStatus === 'danger' ? 'Slug must be at least 3 characters.' : undefined}
-            successHint={formStatus === 'success' ? 'Slug is available.' : undefined}
+            error={formStatus === 'danger' ? dangerMsg : undefined}
+            successHint={formStatus === 'success' ? `Slug "${textVal.value.trim() || 'nulweld'}" is available.` : undefined}
             warningHint={formStatus === 'warning' ? 'Consider adding an environment suffix.' : undefined}
           >
-            <RcInput
+            <NcInput
               value={textVal.value}
               size={size.value}
               status={formStatus}
@@ -1361,28 +1441,28 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               placeholder="my-zero-dep-app"
               onInput={(ev: Event) => { textVal.value = readVal(ev); }}
             />
-          </RcField>
+          </NcField>
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="size">
-            <RcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
-          </RcField>
-          <RcField label="status">
-            <RcSelect size="sm" value={formStatus} options={formStatusOptions} onChange={(v: string) => { status.value = v; }} />
-          </RcField>
-          <RcToggle checked={flagA.value} label="multiline (textarea)" onChange={(v: boolean) => { flagA.value = v; }} />
-          <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
+          <NcField label="size">
+            <NcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
+          </NcField>
+          <NcField label="status">
+            <NcSelect size="sm" value={formStatus} options={formStatusOptions} onChange={(v: string) => { status.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagA.value} label="multiline (textarea)" onChange={(v: boolean) => { flagA.value = v; }} />
+          <NcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
         </div>
       );
-      generatedCode = `<RcField label="Workspace Slug" required>
-  <RcInput
+      generatedCode = `<NcField label="Workspace Slug" required>
+  <NcInput
     value={slug}
     size="${size.value}"${formStatus !== 'default' ? `\n    status="${formStatus}"` : ''}${flagA.value ? '\n    multiline' : ''}${disabled.value ? '\n    disabled' : ''}
     placeholder="my-zero-dep-app"
   />
-</RcField>`;
+</NcField>`;
       break;
     }
 
@@ -1390,8 +1470,8 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       const isMulti = !flagB.value;
       stageNode = (
         <div class="nw-stage-col">
-          <RcField label={isMulti ? 'Database Drivers (multiple)' : 'Database Driver'}>
-            <RcSelect
+          <NcField label={isMulti ? 'Database Drivers (multiple)' : 'Database Driver'}>
+            <NcSelect
               value={isMulti ? multiSelectedVal.value : selectedVal.value}
               size={size.value}
               status={formStatus}
@@ -1408,23 +1488,23 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
                 else selectedVal.value = String(v);
               }}
             />
-          </RcField>
+          </NcField>
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="size">
-            <RcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
-          </RcField>
-          <RcField label="status">
-            <RcSelect size="sm" value={formStatus} options={formStatusOptions} onChange={(v: string) => { status.value = v; }} />
-          </RcField>
-          <RcToggle checked={flagA.value} label="searchable" onChange={(v: boolean) => { flagA.value = v; }} />
-          <RcToggle checked={isMulti} label="multiple" onChange={(v: boolean) => { flagB.value = !v; }} />
-          <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
+          <NcField label="size">
+            <NcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
+          </NcField>
+          <NcField label="status">
+            <NcSelect size="sm" value={formStatus} options={formStatusOptions} onChange={(v: string) => { status.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagA.value} label="searchable" onChange={(v: boolean) => { flagA.value = v; }} />
+          <NcToggle checked={isMulti} label="multiple" onChange={(v: boolean) => { flagB.value = !v; }} />
+          <NcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
         </div>
       );
-      generatedCode = `<RcSelect
+      generatedCode = `<NcSelect
   value={${isMulti ? 'drivers' : 'driver'}}
   size="${size.value}"${formStatus !== 'default' ? `\n  status="${formStatus}"` : ''}${flagA.value ? '\n  searchable' : ''}${isMulti ? '\n  multiple' : ''}${disabled.value ? '\n  disabled' : ''}
   options={driverOptions}
@@ -1435,7 +1515,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
 
     case 'checkbox': {
       stageNode = (
-        <RcCheckbox
+        <NcCheckbox
           checked={flagB.value}
           indeterminate={flagA.value}
           size={size.value}
@@ -1450,17 +1530,24 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="size">
-            <RcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
-          </RcField>
-          <RcField label="status">
-            <RcSelect size="sm" value={formStatus} options={formStatusOptions} onChange={(v: string) => { status.value = v; }} />
-          </RcField>
-          <RcToggle checked={flagA.value} label="indeterminate" onChange={(v: boolean) => { flagA.value = v; }} />
-          <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
+          <NcField label="size">
+            <NcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
+          </NcField>
+          <NcField label="status">
+            <NcSelect size="sm" value={formStatus} options={formStatusOptions} onChange={(v: string) => { status.value = v; }} />
+          </NcField>
+          <NcToggle
+            checked={flagA.value}
+            label="indeterminate"
+            onChange={(v: boolean) => {
+              flagA.value = v;
+              if (v) flagB.value = false;
+            }}
+          />
+          <NcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
         </div>
       );
-      generatedCode = `<RcCheckbox
+      generatedCode = `<NcCheckbox
   checked={${flagB.value}}${flagA.value ? '\n  indeterminate' : ''}
   size="${size.value}"${formStatus !== 'default' ? `\n  status="${formStatus}"` : ''}${disabled.value ? '\n  disabled' : ''}
   label="Enforce zero external dependencies in CI"
@@ -1470,7 +1557,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
 
     case 'toggle': {
       stageNode = (
-        <RcToggle
+        <NcToggle
           checked={flagB.value}
           size={size.value}
           labelPosition={flagA.value ? 'left' : 'right'}
@@ -1481,14 +1568,14 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="size">
-            <RcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
-          </RcField>
-          <RcToggle checked={flagA.value} label="labelPosition='left'" onChange={(v: boolean) => { flagA.value = v; }} />
-          <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
+          <NcField label="size">
+            <NcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagA.value} label="labelPosition='left'" onChange={(v: boolean) => { flagA.value = v; }} />
+          <NcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
         </div>
       );
-      generatedCode = `<RcToggle
+      generatedCode = `<NcToggle
   checked={strictMode}
   size="${size.value}"${flagA.value ? '\n  labelPosition="left"' : ''}${disabled.value ? '\n  disabled' : ''}
   label="Production strict mode"
@@ -1499,7 +1586,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
     case 'radio': {
       const rSize = size.value === 'sm' ? 'sm' : 'md';
       stageNode = (
-        <RcRadioGroup
+        <NcRadioGroup
           name="workbench-radio"
           value={selectedVal.value}
           size={rSize}
@@ -1514,8 +1601,8 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="size">
-            <RcSelect
+          <NcField label="size">
+            <NcSelect
               size="sm"
               value={rSize}
               options={[
@@ -1524,12 +1611,12 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               ]}
               onChange={(v: any) => { size.value = v; }}
             />
-          </RcField>
-          <RcToggle checked={flagA.value} label="Disable 3rd option" onChange={(v: boolean) => { flagA.value = v; }} />
-          <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagA.value} label="Disable 3rd option" onChange={(v: boolean) => { flagA.value = v; }} />
+          <NcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
         </div>
       );
-      generatedCode = `<RcRadioGroup
+      generatedCode = `<NcRadioGroup
   name="template"
   value={template}
   size="${rSize}"${disabled.value ? '\n  disabled' : ''}
@@ -1542,7 +1629,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
     case 'slider': {
       stageNode = (
         <div class="nw-stage-col">
-          <RcSlider
+          <NcSlider
             value={numVal.value}
             min={0}
             max={100}
@@ -1560,8 +1647,8 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="status">
-            <RcSelect
+          <NcField label="status">
+            <NcSelect
               size="sm"
               value={status.value}
               options={[
@@ -1572,16 +1659,16 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               ]}
               onChange={(v: string) => { status.value = v; }}
             />
-          </RcField>
-          <RcField label="size">
-            <RcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
-          </RcField>
-          <RcToggle checked={flagB.value} label="showValue" onChange={(v: boolean) => { flagB.value = v; }} />
-          <RcToggle checked={flagA.value} label="showTicks (step=10)" onChange={(v: boolean) => { flagA.value = v; }} />
-          <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
+          </NcField>
+          <NcField label="size">
+            <NcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagB.value} label="showValue" onChange={(v: boolean) => { flagB.value = v; }} />
+          <NcToggle checked={flagA.value} label="showTicks (step=10)" onChange={(v: boolean) => { flagA.value = v; }} />
+          <NcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
         </div>
       );
-      generatedCode = `<RcSlider
+      generatedCode = `<NcSlider
   value={${numVal.value}}
   min={0}
   max={100}
@@ -1596,23 +1683,32 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
     case 'card': {
       stageNode = (
         <div class="nw-stage-col">
-          <RcCard
+          <NcCard
             title="Zero-Dep Runtime Status"
             subtitle="Compiled via native TSX & SCSS"
             status={status.value as any}
             bordered={flagB.value}
             shadow={flagA.value}
-            headerActions={<RcBadge status="success" size="sm">Healthy</RcBadge>}
-            footer={<RcButton size="sm" variant="outline">Inspect</RcButton>}
+            padding={flagC.value}
+            headerActions={<NcBadge status="success" size="sm">Healthy</NcBadge>}
+            footer={
+              <NcButton
+                size="sm"
+                variant="outline"
+                onClick={() => toast?.show({ title: 'Card Action', message: 'Inspecting Zero-Dep Runtime Status', status: 'info', durationMs: 1800 })}
+              >
+                Inspect
+              </NcButton>
+            }
           >
             <p class="nw-doc-p">Cards adapt automatically to Fluent Light and Dark surface tokens.</p>
-          </RcCard>
+          </NcCard>
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="status">
-            <RcSelect
+          <NcField label="status">
+            <NcSelect
               size="sm"
               value={status.value}
               options={[
@@ -1624,18 +1720,19 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               ]}
               onChange={(v: string) => { status.value = v; }}
             />
-          </RcField>
-          <RcToggle checked={flagB.value} label="bordered" onChange={(v: boolean) => { flagB.value = v; }} />
-          <RcToggle checked={flagA.value} label="shadow" onChange={(v: boolean) => { flagA.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagB.value} label="bordered" onChange={(v: boolean) => { flagB.value = v; }} />
+          <NcToggle checked={flagA.value} label="shadow" onChange={(v: boolean) => { flagA.value = v; }} />
+          <NcToggle checked={flagC.value} label="padding" onChange={(v: boolean) => { flagC.value = v; }} />
         </div>
       );
-      generatedCode = `<RcCard
+      generatedCode = `<NcCard
   title="Zero-Dep Runtime Status"
   subtitle="Compiled via native TSX & SCSS"
-  status="${status.value}"${flagB.value ? '\n  bordered' : '\n  bordered={false}'}${flagA.value ? '\n  shadow' : ''}
+  status="${status.value}"${flagB.value ? '\n  bordered' : '\n  bordered={false}'}${flagA.value ? '\n  shadow' : ''}${!flagC.value ? '\n  padding={false}' : ''}
 >
   <p>Cards adapt automatically to Fluent Light and Dark surface tokens.</p>
-</RcCard>`;
+</NcCard>`;
       break;
     }
 
@@ -1648,7 +1745,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       });
       stageNode = (
         <div class="nw-stage-col">
-          <RcTable
+          <NcTable
             columns={[
               { key: 'pkg', label: 'Package', sortable: true },
               { key: 'runtime', label: 'Runtime Boundary', sortable: true },
@@ -1656,7 +1753,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
                 key: 'deps',
                 label: 'External Deps',
                 align: 'right',
-                render: (row: { deps: number }) => <RcBadge status="success" size="sm">{row.deps}</RcBadge>,
+                render: (row: { deps: number }) => <NcBadge status="success" size="sm">{row.deps}</NcBadge>,
               },
             ]}
             rows={sortedRows}
@@ -1676,12 +1773,12 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       controlsNode = (
         <div class="nw-controls-stack">
           <p class="nw-muted">Click column headers to toggle ascending/descending sort, or click any row.</p>
-          <RcBadge status="primary" variant="outline" size="sm">
+          <NcBadge status="primary" variant="outline" size="sm">
             Sort: {tableSortKey.value} ({tableSortDir.value})
-          </RcBadge>
+          </NcBadge>
         </div>
       );
-      generatedCode = `<RcTable
+      generatedCode = `<NcTable
   columns={columns}
   rows={rows}
   rowKey="id"
@@ -1695,7 +1792,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
     case 'paginator': {
       stageNode = (
         <div class="nw-stage-col">
-          <RcPaginator
+          <NcPaginator
             length={142}
             pageIndex={pageIndex.value}
             pageSize={pageSize.value}
@@ -1710,13 +1807,13 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcToggle checked={flagB.value} label="showFirstLast" onChange={(v: boolean) => { flagB.value = v; }} />
-          <RcBadge status="info" variant="outline" size="sm">
+          <NcToggle checked={flagB.value} label="showFirstLast" onChange={(v: boolean) => { flagB.value = v; }} />
+          <NcBadge status="info" variant="outline" size="sm">
             Page {pageIndex.value + 1} · {pageSize.value}/page
-          </RcBadge>
+          </NcBadge>
         </div>
       );
-      generatedCode = `<RcPaginator
+      generatedCode = `<NcPaginator
   length={142}
   pageIndex={${pageIndex.value}}
   pageSize={${pageSize.value}}
@@ -1729,16 +1826,18 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
     case 'icon': {
       stageNode = (
         <div class="nw-icon-gallery">
-          {RC_ICON_NAMES.map((name) => (
+          {NC_ICON_NAMES.map((name) => (
             <button
               key={name}
               type="button"
               class="nw-icon-tile"
+              aria-pressed={activeIconName.value === name ? 'true' : 'false'}
               onClick={() => {
-                toast?.show({ title: 'Icon Name', message: `<RcIcon name="${name}" />`, status: 'info', durationMs: 1800 });
+                activeIconName.value = name;
+                toast?.show({ title: 'Icon Name', message: `<NcIcon name="${name}" />`, status: 'info', durationMs: 1800 });
               }}
             >
-              <RcIcon name={name} size={size.value} status={status.value as any} />
+              <NcIcon name={name} size={size.value} status={status.value as any} />
               <span class="nw-icon-tile-name">{name}</span>
             </button>
           ))}
@@ -1746,20 +1845,20 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="status">
-            <RcSelect
+          <NcField label="status">
+            <NcSelect
               size="sm"
               value={status.value}
               options={[{ value: 'basic', label: 'basic' }, ...semanticStatusOptions]}
               onChange={(v: string) => { status.value = v; }}
             />
-          </RcField>
-          <RcField label="size">
-            <RcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
-          </RcField>
+          </NcField>
+          <NcField label="size">
+            <NcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
+          </NcField>
         </div>
       );
-      generatedCode = `<RcIcon name="calendar" size="${size.value}" status="${status.value}" />`;
+      generatedCode = `<NcIcon name="${activeIconName.value}" size="${size.value}" status="${status.value}" />`;
       break;
     }
 
@@ -1778,7 +1877,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
           {alertDismissed.value ? (
             <div class="nw-row">
               <span class="nw-muted">Alert dismissed.</span>
-              <RcButton
+              <NcButton
                 size="sm"
                 variant="outline"
                 status="primary"
@@ -1787,10 +1886,10 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
                 }}
               >
                 Restore Alert
-              </RcButton>
+              </NcButton>
             </div>
           ) : (
-            <RcAlert
+            <NcAlert
               status={alertStat}
               variant={alertVar}
               title="Zero-Dependency Security Check"
@@ -1806,14 +1905,14 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               }}
             >
               All imports verified against browser Import Maps with zero external packages.
-            </RcAlert>
+            </NcAlert>
           )}
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="status">
-            <RcSelect
+          <NcField label="status">
+            <NcSelect
               size="sm"
               value={alertStat}
               options={[
@@ -1824,9 +1923,9 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               ]}
               onChange={(v: string) => { status.value = v; }}
             />
-          </RcField>
-          <RcField label="variant">
-            <RcSelect
+          </NcField>
+          <NcField label="variant">
+            <NcSelect
               size="sm"
               value={alertVar}
               options={[
@@ -1836,13 +1935,13 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               ]}
               onChange={(v: string) => { variant.value = v; }}
             />
-          </RcField>
-          <RcToggle checked={flagA.value} label="closable" onChange={(v: boolean) => { flagA.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagA.value} label="closable" onChange={(v: boolean) => { flagA.value = v; }} />
         </div>
       );
-      generatedCode = `<RcAlert status="${alertStat}" variant="${alertVar}" title="Zero-Dependency Security Check"${flagA.value ? ' closable' : ''}>
+      generatedCode = `<NcAlert status="${alertStat}" variant="${alertVar}" title="Zero-Dependency Security Check"${flagA.value ? ' closable' : ''}>
   All imports verified against browser Import Maps.
-</RcAlert>`;
+</NcAlert>`;
       break;
     }
 
@@ -1851,17 +1950,17 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       const badgeSize = size.value === 'sm' ? 'sm' : 'md';
       stageNode = (
         <div class="nw-row">
-          <RcBadge status={status.value as any} variant={badgeVar} size={badgeSize}>
+          <NcBadge status={status.value as any} variant={badgeVar} size={badgeSize}>
             {status.value}
-          </RcBadge>
-          <RcBadge status="success" variant={badgeVar} size={badgeSize}>0 deps</RcBadge>
-          <RcBadge status="info" variant={badgeVar} size={badgeSize}>Node 24+</RcBadge>
+          </NcBadge>
+          <NcBadge status="success" variant={badgeVar} size={badgeSize}>0 deps</NcBadge>
+          <NcBadge status="info" variant={badgeVar} size={badgeSize}>Node 24+</NcBadge>
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="variant">
-            <RcSelect
+          <NcField label="variant">
+            <NcSelect
               size="sm"
               value={badgeVar}
               options={[
@@ -1870,17 +1969,17 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               ]}
               onChange={(v: string) => { variant.value = v; }}
             />
-          </RcField>
-          <RcField label="status">
-            <RcSelect
+          </NcField>
+          <NcField label="status">
+            <NcSelect
               size="sm"
               value={status.value}
               options={[{ value: 'default', label: 'default' }, ...semanticStatusOptions]}
               onChange={(v: string) => { status.value = v; }}
             />
-          </RcField>
-          <RcField label="size">
-            <RcSelect
+          </NcField>
+          <NcField label="size">
+            <NcSelect
               size="sm"
               value={badgeSize}
               options={[
@@ -1889,12 +1988,12 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               ]}
               onChange={(v: any) => { size.value = v; }}
             />
-          </RcField>
+          </NcField>
         </div>
       );
-      generatedCode = `<RcBadge status="${status.value}" variant="${badgeVar}" size="${badgeSize}">
+      generatedCode = `<NcBadge status="${status.value}" variant="${badgeVar}" size="${badgeSize}">
   ${status.value}
-</RcBadge>`;
+</NcBadge>`;
       break;
     }
 
@@ -1902,24 +2001,41 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       const chipSize = size.value === 'sm' ? 'sm' : 'md';
       stageNode = (
         <div class="nw-row">
-          <RcChip
-            status={status.value as any}
-            size={chipSize}
-            selected={flagB.value}
-            closeable={flagA.value}
-            disabled={disabled.value}
-            icon="zap"
-            onClick={() => { flagB.value = !flagB.value; }}
-            onClose={() => toast?.show({ message: 'Chip close triggered', status: 'info', durationMs: 1500 })}
-          >
-            Signals Reactive
-          </RcChip>
+          {flagC.value ? (
+            <div class="nw-row">
+              <span class="nw-muted">Chip removed.</span>
+              <NcButton
+                size="sm"
+                variant="outline"
+                status="primary"
+                onClick={() => { flagC.value = false; }}
+              >
+                Restore Chip
+              </NcButton>
+            </div>
+          ) : (
+            <NcChip
+              status={status.value as any}
+              size={chipSize}
+              selected={flagB.value}
+              closeable={flagA.value}
+              disabled={disabled.value}
+              icon="zap"
+              onClick={() => { flagB.value = !flagB.value; }}
+              onClose={() => {
+                flagC.value = true;
+                toast?.show({ message: 'Chip close triggered', status: 'info', durationMs: 1500 });
+              }}
+            >
+              Signals Reactive
+            </NcChip>
+          )}
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="status">
-            <RcSelect
+          <NcField label="status">
+            <NcSelect
               size="sm"
               value={status.value}
               options={[
@@ -1932,25 +2048,36 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               ]}
               onChange={(v: string) => { status.value = v; }}
             />
-          </RcField>
-          <RcToggle checked={flagB.value} label="selected" onChange={(v: boolean) => { flagB.value = v; }} />
-          <RcToggle checked={flagA.value} label="closeable" onChange={(v: boolean) => { flagA.value = v; }} />
-          <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
+          </NcField>
+          <NcField label="size">
+            <NcSelect
+              size="sm"
+              value={chipSize}
+              options={[
+                { value: 'sm', label: 'sm' },
+                { value: 'md', label: 'md' },
+              ]}
+              onChange={(v: any) => { size.value = v; }}
+            />
+          </NcField>
+          <NcToggle checked={flagB.value} label="selected" onChange={(v: boolean) => { flagB.value = v; }} />
+          <NcToggle checked={flagA.value} label="closeable" onChange={(v: boolean) => { flagA.value = v; }} />
+          <NcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
         </div>
       );
-      generatedCode = `<RcChip
+      generatedCode = `<NcChip
   status="${status.value}"
   size="${chipSize}"
   icon="zap"${flagB.value ? '\n  selected' : ''}${flagA.value ? '\n  closeable' : ''}${disabled.value ? '\n  disabled' : ''}
 >
   Signals Reactive
-</RcChip>`;
+</NcChip>`;
       break;
     }
 
     case 'spinner': {
       stageNode = (
-        <RcSpinner
+        <NcSpinner
           size={size.value}
           status={status.value as any}
           message={flagB.value ? 'Compiling TSX modules...' : undefined}
@@ -1958,8 +2085,8 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="status">
-            <RcSelect
+          <NcField label="status">
+            <NcSelect
               size="sm"
               value={status.value}
               options={[
@@ -1972,14 +2099,14 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               ]}
               onChange={(v: string) => { status.value = v; }}
             />
-          </RcField>
-          <RcField label="size">
-            <RcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
-          </RcField>
-          <RcToggle checked={flagB.value} label="Show message" onChange={(v: boolean) => { flagB.value = v; }} />
+          </NcField>
+          <NcField label="size">
+            <NcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagB.value} label="Show message" onChange={(v: boolean) => { flagB.value = v; }} />
         </div>
       );
-      generatedCode = `<RcSpinner size="${size.value}" status="${status.value}"${flagB.value ? ' message="Compiling TSX modules..."' : ''} />`;
+      generatedCode = `<NcSpinner size="${size.value}" status="${status.value}"${flagB.value ? ' message="Compiling TSX modules..."' : ''} />`;
       break;
     }
 
@@ -1987,7 +2114,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       const pVar = (variant.value === 'circular' ? 'circular' : 'linear') as 'linear' | 'circular';
       stageNode = (
         <div class="nw-stage-col">
-          <RcProgressBar
+          <NcProgressBar
             value={numVal.value}
             variant={pVar}
             status={status.value as any}
@@ -1996,7 +2123,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
             indeterminate={flagA.value}
             striped={disabled.value}
           />
-          <RcSlider
+          <NcSlider
             value={numVal.value}
             min={0}
             max={100}
@@ -2008,8 +2135,8 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="variant">
-            <RcSelect
+          <NcField label="variant">
+            <NcSelect
               size="sm"
               value={pVar}
               options={[
@@ -2018,9 +2145,9 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               ]}
               onChange={(v: string) => { variant.value = v; }}
             />
-          </RcField>
-          <RcField label="status">
-            <RcSelect
+          </NcField>
+          <NcField label="status">
+            <NcSelect
               size="sm"
               value={status.value}
               options={[
@@ -2032,24 +2159,35 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               ]}
               onChange={(v: string) => { status.value = v; }}
             />
-          </RcField>
-          <RcToggle checked={flagB.value} label="showValue" onChange={(v: boolean) => { flagB.value = v; }} />
-          <RcToggle checked={flagA.value} label="indeterminate" onChange={(v: boolean) => { flagA.value = v; }} />
-          <RcToggle checked={disabled.value} label="striped" onChange={(v: boolean) => { disabled.value = v; }} />
+          </NcField>
+          <NcField label="size">
+            <NcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagB.value} label="showValue" onChange={(v: boolean) => { flagB.value = v; }} />
+          <NcToggle checked={flagA.value} label="indeterminate" onChange={(v: boolean) => { flagA.value = v; }} />
+          <NcToggle checked={disabled.value} label="striped" onChange={(v: boolean) => { disabled.value = v; }} />
         </div>
       );
-      generatedCode = `<RcProgressBar
+      generatedCode = `<NcProgressBar
   value={${numVal.value}}
   variant="${pVar}"
-  status="${status.value}"${flagB.value ? '\n  showValue' : ''}${flagA.value ? '\n  indeterminate' : ''}${disabled.value ? '\n  striped' : ''}
+  size="${size.value}"
+  status="${status.value}"${!flagB.value ? '\n  showValue={false}' : ''}${flagA.value ? '\n  indeterminate' : ''}${disabled.value ? '\n  striped' : ''}
 />`;
       break;
     }
 
     case 'dialog': {
+      const dlgSize = (['sm', 'md', 'lg', 'xl'].includes(selectedVal.value) ? selectedVal.value : 'md') as
+        | 'sm'
+        | 'md'
+        | 'lg'
+        | 'xl';
+      const closeOnBackdrop = flagB.value;
+      const closeOnEscape = flagC.value;
       stageNode = (
         <div class="nw-row">
-          <RcButton
+          <NcButton
             status="primary"
             onClick={async () => {
               if (!dialog) return;
@@ -2058,7 +2196,9 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
                 message: 'This modal runs in the native browser <dialog> top layer with automatic focus trapping.',
                 confirmText: 'Deploy',
                 cancelText: 'Cancel',
-                size: size.value,
+                size: dlgSize,
+                closeOnBackdrop,
+                closeOnEscape,
               });
               toast?.show({
                 title: 'Dialog Result',
@@ -2067,22 +2207,62 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
               });
             }}
           >
-            Open Confirm Dialog ({size.value})
-          </RcButton>
+            Open Confirm Dialog ({dlgSize})
+          </NcButton>
+          <NcButton
+            variant="outline"
+            status="secondary"
+            onClick={() => {
+              if (!dialog) return;
+              dialog.open({
+                title: 'Custom Modal Content',
+                size: dlgSize,
+                closeOnBackdrop,
+                closeOnEscape,
+                content: () => (
+                  <div class="nw-stack-sm">
+                    <p style={{ margin: 0 }}>
+                      Imperative <code>dialog.open()</code> renders arbitrary VNodes with full top-layer focus trapping.
+                    </p>
+                    <NcBadge status="success" variant="outline" size="sm">size=&quot;{dlgSize}&quot;</NcBadge>
+                  </div>
+                ),
+                footer: ({ close }) => (
+                  <NcButton size="sm" status="primary" onClick={() => close('done')}>
+                    Done
+                  </NcButton>
+                ),
+              });
+            }}
+          >
+            Open Custom Modal
+          </NcButton>
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="size">
-            <RcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
-          </RcField>
+          <NcField label="size">
+            <NcSelect
+              size="sm"
+              value={dlgSize}
+              options={[
+                { value: 'sm', label: 'sm' },
+                { value: 'md', label: 'md' },
+                { value: 'lg', label: 'lg' },
+                { value: 'xl', label: 'xl' },
+              ]}
+              onChange={(v: string) => { selectedVal.value = v; }}
+            />
+          </NcField>
+          <NcToggle checked={closeOnBackdrop} label="closeOnBackdrop" onChange={(v: boolean) => { flagB.value = v; }} />
+          <NcToggle checked={closeOnEscape} label="closeOnEscape" onChange={(v: boolean) => { flagC.value = v; }} />
         </div>
       );
       generatedCode = `const dialog = inject(DIALOG_TOKEN);
 const confirmed = await dialog.confirm({
   title: 'Deploy Production Build?',
   message: 'Runs in the native browser <dialog> top layer.',
-  size: '${size.value}',
+  size: '${dlgSize}',${!closeOnBackdrop ? '\n  closeOnBackdrop: false,' : ''}${!closeOnEscape ? '\n  closeOnEscape: false,' : ''}
 });`;
       break;
     }
@@ -2093,27 +2273,35 @@ const confirmed = await dialog.confirm({
         | 'success'
         | 'warning'
         | 'danger';
+      const currentPos: DemoToastPosition = toastPos ? toastPos.value : 'bottom-right';
       stageNode = (
         <div class="nw-row">
-          <RcButton
+          <NcButton
             status={tStat === 'info' ? 'primary' : tStat}
             onClick={() => {
               toast?.show({
                 title: `Toast (${tStat})`,
-                message: 'Zero-dependency reactive notification dispatched via inject(TOAST_TOKEN).',
+                message: `Dispatched at ${currentPos} via inject(TOAST_TOKEN).`,
                 status: tStat,
-                durationMs: 3000,
+                durationMs: 3500,
               });
             }}
           >
             Dispatch {tStat} Toast
-          </RcButton>
+          </NcButton>
+          <NcButton
+            variant="outline"
+            status="secondary"
+            onClick={() => toast?.clear()}
+          >
+            Clear All
+          </NcButton>
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="status">
-            <RcSelect
+          <NcField label="status">
+            <NcSelect
               size="sm"
               value={tStat}
               options={[
@@ -2124,15 +2312,34 @@ const confirmed = await dialog.confirm({
               ]}
               onChange={(v: string) => { status.value = v; }}
             />
-          </RcField>
+          </NcField>
+          <NcField label="position (Host)">
+            <NcSelect
+              size="sm"
+              value={currentPos}
+              options={[
+                { value: 'top-right', label: 'top-right' },
+                { value: 'top-left', label: 'top-left' },
+                { value: 'top-center', label: 'top-center' },
+                { value: 'bottom-right', label: 'bottom-right' },
+                { value: 'bottom-left', label: 'bottom-left' },
+                { value: 'bottom-center', label: 'bottom-center' },
+              ]}
+              onChange={(v: string) => {
+                if (toastPos) toastPos.value = v as DemoToastPosition;
+              }}
+            />
+          </NcField>
         </div>
       );
-      generatedCode = `const toast = inject(TOAST_TOKEN);
+      generatedCode = `<NcToastHost position="${currentPos}" />
+
+const toast = inject(TOAST_TOKEN);
 toast.show({
   title: 'Notification',
   message: 'Zero-dependency reactive notification.',
   status: '${tStat}',
-  durationMs: 3000,
+  durationMs: 3500,
 });`;
       break;
     }
@@ -2144,14 +2351,14 @@ toast.show({
         | 'left'
         | 'right';
       stageNode = (
-        <RcTooltip text={`Tooltip anchored on ${pos}`} position={pos} disabled={disabled.value}>
-          <RcButton variant="outline" status="primary">Hover or Focus Me</RcButton>
-        </RcTooltip>
+        <NcTooltip text={`Tooltip anchored on ${pos}`} position={pos} disabled={disabled.value}>
+          <NcButton variant="outline" status="primary">Hover or Focus Me</NcButton>
+        </NcTooltip>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="position">
-            <RcSelect
+          <NcField label="position">
+            <NcSelect
               size="sm"
               value={pos}
               options={[
@@ -2162,13 +2369,13 @@ toast.show({
               ]}
               onChange={(v: string) => { modeVal.value = v; }}
             />
-          </RcField>
-          <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
+          </NcField>
+          <NcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
         </div>
       );
-      generatedCode = `<RcTooltip text="Tooltip anchored on ${pos}" position="${pos}"${disabled.value ? ' disabled' : ''}>
-  <RcButton variant="outline">Hover or Focus Me</RcButton>
-</RcTooltip>`;
+      generatedCode = `<NcTooltip text="Tooltip anchored on ${pos}" position="${pos}"${disabled.value ? ' disabled' : ''}>
+  <NcButton variant="outline">Hover or Focus Me</NcButton>
+</NcTooltip>`;
       break;
     }
 
@@ -2182,14 +2389,14 @@ toast.show({
       const drawerSize = (variant.value === 'full' ? 'full' : size.value) as 'sm' | 'md' | 'lg' | 'full';
       stageNode = (
         <div class="nw-row">
-          <RcButton
+          <NcButton
             status="primary"
             onClick={() => {
               drawerOpen.value = true;
             }}
           >
             Open {placement} Drawer ({drawerSize})
-          </RcButton>
+          </NcButton>
           <NcDrawer
             open={drawerOpen}
             placement={placement}
@@ -2198,13 +2405,14 @@ toast.show({
             subtitle="Slides in over the browser native <dialog> top layer"
             closable={flagB.value}
             closeOnBackdrop={!flagA.value}
+            closeOnEscape={flagC.value}
             onClose={() => {
               drawerOpen.value = false;
             }}
             footer={({ close }) => (
               <div class="nw-row">
-                <RcButton variant="ghost" status="secondary" size="sm" onClick={close}>Cancel</RcButton>
-                <RcButton
+                <NcButton variant="ghost" status="secondary" size="sm" onClick={close}>Cancel</NcButton>
+                <NcButton
                   status="primary"
                   size="sm"
                   onClick={() => {
@@ -2213,25 +2421,25 @@ toast.show({
                   }}
                 >
                   Apply Rules
-                </RcButton>
+                </NcButton>
               </div>
             )}
           >
             <div class="nw-stack">
-              <RcAlert status="info" title="Top-Layer Focus Trapping">
+              <NcAlert status="info" title="Top-Layer Focus Trapping">
                 NcDrawer uses native &lt;dialog&gt; showModal() so keyboard Tab focus stays trapped cleanly and Escape closes automatically.
-              </RcAlert>
-              <RcField label="Active Guard">
-                <RcInput value="AuthGuard -> TenantHeaderGuard" readonly />
-              </RcField>
+              </NcAlert>
+              <NcField label="Active Guard">
+                <NcInput value="AuthGuard -> TenantHeaderGuard" readonly />
+              </NcField>
             </div>
           </NcDrawer>
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="placement">
-            <RcSelect
+          <NcField label="placement">
+            <NcSelect
               size="sm"
               value={placement}
               options={[
@@ -2242,9 +2450,9 @@ toast.show({
               ]}
               onChange={(v: string) => { modeVal.value = v; }}
             />
-          </RcField>
-          <RcField label="size">
-            <RcSelect
+          </NcField>
+          <NcField label="size">
+            <NcSelect
               size="sm"
               value={drawerSize}
               options={[
@@ -2261,16 +2469,17 @@ toast.show({
                 }
               }}
             />
-          </RcField>
-          <RcToggle checked={flagB.value} label="closable" onChange={(v: boolean) => { flagB.value = v; }} />
-          <RcToggle checked={!flagA.value} label="closeOnBackdrop" onChange={(v: boolean) => { flagA.value = !v; }} />
+          </NcField>
+          <NcToggle checked={flagB.value} label="closable" onChange={(v: boolean) => { flagB.value = v; }} />
+          <NcToggle checked={!flagA.value} label="closeOnBackdrop" onChange={(v: boolean) => { flagA.value = !v; }} />
+          <NcToggle checked={flagC.value} label="closeOnEscape" onChange={(v: boolean) => { flagC.value = v; }} />
         </div>
       );
       generatedCode = `<NcDrawer
   open={drawerOpen}
   placement="${placement}"
   size="${drawerSize}"
-  title="Route & Guard Inspector"${!flagB.value ? '\n  closable={false}' : ''}${flagA.value ? '\n  closeOnBackdrop={false}' : ''}
+  title="Route & Guard Inspector"${!flagB.value ? '\n  closable={false}' : ''}${flagA.value ? '\n  closeOnBackdrop={false}' : ''}${!flagC.value ? '\n  closeOnEscape={false}' : ''}
   onClose={() => { drawerOpen.value = false; }}
 >
   <p>Slide-over panel content...</p>
@@ -2294,8 +2503,8 @@ toast.show({
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="separator">
-            <RcSelect
+          <NcField label="separator">
+            <NcSelect
               size="sm"
               value={sep}
               options={[
@@ -2305,8 +2514,8 @@ toast.show({
               ]}
               onChange={(v: string) => { variant.value = v; }}
             />
-          </RcField>
-          <RcToggle checked={flagA.value} label="Collapse middle (maxItems=3)" onChange={(v: boolean) => { flagA.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagA.value} label="Collapse middle (maxItems=3)" onChange={(v: boolean) => { flagA.value = v; }} />
         </div>
       );
       generatedCode = `<NcBreadcrumb
@@ -2331,10 +2540,10 @@ toast.show({
           disabled={disabled.value}
           title="Quick Guard Rules"
           trigger={
-            <RcButton variant="outline" status="primary" disabled={disabled.value}>
-              <RcIcon name="shield" size="15px" />
+            <NcButton variant="outline" status="primary" disabled={disabled.value}>
+              <NcIcon name="shield" size="15px" />
               <span>{triggerMode === 'hover' ? 'Hover for Popover' : 'Click to Toggle Popover'}</span>
-            </RcButton>
+            </NcButton>
           }
           content={({ close }) => (
             <div class="nw-stack-sm">
@@ -2342,7 +2551,7 @@ toast.show({
                 Interactive popover content supports inputs, links, and explicit close() buttons.
               </p>
               <div class="nw-row">
-                <RcButton
+                <NcButton
                   size="sm"
                   status="primary"
                   onClick={() => {
@@ -2351,10 +2560,10 @@ toast.show({
                   }}
                 >
                   Apply
-                </RcButton>
-                <RcButton size="sm" variant="ghost" status="secondary" onClick={close}>
+                </NcButton>
+                <NcButton size="sm" variant="ghost" status="secondary" onClick={close}>
                   Close
-                </RcButton>
+                </NcButton>
               </div>
             </div>
           )}
@@ -2362,8 +2571,8 @@ toast.show({
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="placement">
-            <RcSelect
+          <NcField label="placement">
+            <NcSelect
               size="sm"
               value={placement}
               options={[
@@ -2374,17 +2583,17 @@ toast.show({
               ]}
               onChange={(v: string) => { modeVal.value = v; }}
             />
-          </RcField>
-          <RcToggle checked={flagA.value} label="triggerMode='hover'" onChange={(v: boolean) => { flagA.value = v; }} />
-          <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagA.value} label="triggerMode='hover'" onChange={(v: boolean) => { flagA.value = v; }} />
+          <NcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
         </div>
       );
       generatedCode = `<NcPopover
   placement="${placement}"
   triggerMode="${triggerMode}"
   title="Quick Guard Rules"${disabled.value ? '\n  disabled' : ''}
-  trigger={<RcButton variant="outline">Inspect</RcButton>}
-  content={({ close }) => <RcButton size="sm" onClick={close}>Done</RcButton>}
+  trigger={<NcButton variant="outline">Inspect</NcButton>}
+  content={({ close }) => <NcButton size="sm" onClick={close}>Done</NcButton>}
 />`;
       break;
     }
@@ -2405,16 +2614,16 @@ toast.show({
             width={skVar === 'circle' ? 56 : undefined}
             height={skVar === 'circle' ? 56 : skVar === 'rect' ? 110 : undefined}
           >
-            <RcCard title="Loaded Order Telemetry" subtitle="Real content appears seamlessly when loading={false}" status="success" bordered>
+            <NcCard title="Loaded Order Telemetry" subtitle="Real content appears seamlessly when loading={false}" status="success" bordered>
               <p class="nw-doc-p">Latency 4.2ms · 0 external dependencies · SQLite WAL active.</p>
-            </RcCard>
+            </NcCard>
           </NcSkeleton>
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="variant">
-            <RcSelect
+          <NcField label="variant">
+            <NcSelect
               size="sm"
               value={skVar}
               options={[
@@ -2425,9 +2634,9 @@ toast.show({
               ]}
               onChange={(v: string) => { variant.value = v; }}
             />
-          </RcField>
-          <RcToggle checked={!flagA.value} label="loading" onChange={(v: boolean) => { flagA.value = !v; }} />
-          <RcToggle checked={flagB.value} label="animated" onChange={(v: boolean) => { flagB.value = v; }} />
+          </NcField>
+          <NcToggle checked={!flagA.value} label="loading" onChange={(v: boolean) => { flagA.value = !v; }} />
+          <NcToggle checked={flagB.value} label="animated" onChange={(v: boolean) => { flagB.value = v; }} />
         </div>
       );
       generatedCode = `<NcSkeleton
@@ -2471,8 +2680,8 @@ toast.show({
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="size">
-            <RcSelect
+          <NcField label="size">
+            <NcSelect
               size="sm"
               value={avSize}
               options={[
@@ -2484,9 +2693,9 @@ toast.show({
               ]}
               onChange={(v: string) => { selectedVal.value = v; }}
             />
-          </RcField>
-          <RcField label="shape">
-            <RcSelect
+          </NcField>
+          <NcField label="shape">
+            <NcSelect
               size="sm"
               value={shape}
               options={[
@@ -2496,17 +2705,17 @@ toast.show({
               ]}
               onChange={(v: string) => { variant.value = v; }}
             />
-          </RcField>
-          <RcField label="status">
-            <RcSelect
+          </NcField>
+          <NcField label="status">
+            <NcSelect
               size="sm"
               value={status.value}
               options={[{ value: 'default', label: 'default' }, ...semanticStatusOptions.filter((o) => o.value !== 'secondary')]}
               onChange={(v: string) => { status.value = v; }}
             />
-          </RcField>
-          <RcToggle checked={!flagA.value} label="Show presence dot" onChange={(v: boolean) => { flagA.value = !v; }} />
-          <RcToggle checked={flagB.value} label="Presence online (vs away)" onChange={(v: boolean) => { flagB.value = v; }} />
+          </NcField>
+          <NcToggle checked={!flagA.value} label="Show presence dot" onChange={(v: boolean) => { flagA.value = !v; }} />
+          <NcToggle checked={flagB.value} label="Presence online (vs away)" onChange={(v: boolean) => { flagB.value = v; }} />
         </div>
       );
       generatedCode = `<NcAvatar
@@ -2537,7 +2746,7 @@ toast.show({
             }}
           />
           <div class="nw-row" style={{ marginTop: '0.5rem' }}>
-            <RcButton
+            <NcButton
               size="sm"
               variant="outline"
               status="secondary"
@@ -2545,22 +2754,47 @@ toast.show({
               onClick={() => { stepperStep.value = Math.max(0, stepperStep.value - 1); }}
             >
               Previous
-            </RcButton>
-            <RcButton
-              size="sm"
-              status="primary"
-              disabled={stepperStep.value >= SAMPLE_STEPS.length}
-              onClick={() => { stepperStep.value = Math.min(SAMPLE_STEPS.length, stepperStep.value + 1); }}
-            >
-              {stepperStep.value >= SAMPLE_STEPS.length - 1 ? 'Finish' : 'Next Step'}
-            </RcButton>
+            </NcButton>
+            {stepperStep.value >= SAMPLE_STEPS.length ? (
+              <NcButton
+                size="sm"
+                status="success"
+                onClick={() => {
+                  stepperStep.value = 0;
+                }}
+              >
+                Reset Wizard
+              </NcButton>
+            ) : (
+              <NcButton
+                size="sm"
+                status="primary"
+                onClick={() => {
+                  const next = Math.min(SAMPLE_STEPS.length, stepperStep.value + 1);
+                  stepperStep.value = next;
+                  if (next === SAMPLE_STEPS.length) {
+                    toast?.show({
+                      title: 'Workflow Completed',
+                      message: 'All 3 steps finished cleanly.',
+                      status: 'success',
+                      durationMs: 2200,
+                    });
+                  }
+                }}
+              >
+                {stepperStep.value >= SAMPLE_STEPS.length - 1 ? 'Finish' : 'Next Step'}
+              </NcButton>
+            )}
+            {stepperStep.value >= SAMPLE_STEPS.length ? (
+              <NcBadge status="success" variant="outline" size="sm">Completed</NcBadge>
+            ) : null}
           </div>
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="orientation">
-            <RcSelect
+          <NcField label="orientation">
+            <NcSelect
               size="sm"
               value={orientation}
               options={[
@@ -2569,10 +2803,10 @@ toast.show({
               ]}
               onChange={(v: string) => { modeVal.value = v; }}
             />
-          </RcField>
-          <RcToggle checked={flagB.value} label="clickable" onChange={(v: boolean) => { flagB.value = v; }} />
-          <RcToggle checked={disabled.value} label="linear" onChange={(v: boolean) => { disabled.value = v; }} />
-          <RcToggle checked={flagA.value} label="Simulate error on step 2" onChange={(v: boolean) => { flagA.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagB.value} label="clickable" onChange={(v: boolean) => { flagB.value = v; }} />
+          <NcToggle checked={disabled.value} label="linear" onChange={(v: boolean) => { disabled.value = v; }} />
+          <NcToggle checked={flagA.value} label="Simulate error on step 2" onChange={(v: boolean) => { flagA.value = v; }} />
         </div>
       );
       generatedCode = `<NcStepper
@@ -2597,11 +2831,11 @@ toast.show({
       stageNode =
         orientation === 'vertical' ? (
           <div class="nw-row" style={{ alignItems: 'stretch', minHeight: '2.25rem' }}>
-            <RcBadge status="primary" variant="outline">Middleware</RcBadge>
+            <NcBadge status="primary" variant="outline">Middleware</NcBadge>
             <NcDivider orientation="vertical" variant={lineVar} spacing={size.value} />
-            <RcBadge status="success" variant="outline">Guards</RcBadge>
+            <NcBadge status="success" variant="outline">Guards</NcBadge>
             <NcDivider orientation="vertical" variant={lineVar} spacing={size.value} />
-            <RcBadge status="info" variant="outline">Handler</RcBadge>
+            <NcBadge status="info" variant="outline">Handler</NcBadge>
           </div>
         ) : (
           <div class="nw-stage-col">
@@ -2618,8 +2852,8 @@ toast.show({
         );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="orientation">
-            <RcSelect
+          <NcField label="orientation">
+            <NcSelect
               size="sm"
               value={orientation}
               options={[
@@ -2628,9 +2862,9 @@ toast.show({
               ]}
               onChange={(v: string) => { modeVal.value = v; }}
             />
-          </RcField>
-          <RcField label="variant">
-            <RcSelect
+          </NcField>
+          <NcField label="variant">
+            <NcSelect
               size="sm"
               value={lineVar}
               options={[
@@ -2640,20 +2874,31 @@ toast.show({
               ]}
               onChange={(v: string) => { variant.value = v; }}
             />
-          </RcField>
-          <RcField label="labelAlign">
-            <RcSelect
-              size="sm"
-              value={align}
-              options={[
-                { value: 'start', label: 'start' },
-                { value: 'center', label: 'center' },
-                { value: 'end', label: 'end' },
-              ]}
-              onChange={(v: string) => { selectedVal.value = v; }}
-            />
-          </RcField>
-          <RcToggle checked={flagB.value} label="Show label" onChange={(v: boolean) => { flagB.value = v; }} />
+          </NcField>
+          <NcField label="spacing">
+            <NcSelect size="sm" value={size.value} options={sizeOptions} onChange={(v: any) => { size.value = v; }} />
+          </NcField>
+          {orientation === 'horizontal' ? (
+            <>
+              <NcField label="labelAlign">
+                <NcSelect
+                  size="sm"
+                  value={align}
+                  options={[
+                    { value: 'start', label: 'start' },
+                    { value: 'center', label: 'center' },
+                    { value: 'end', label: 'end' },
+                  ]}
+                  onChange={(v: string) => { selectedVal.value = v; }}
+                />
+              </NcField>
+              <NcToggle checked={flagB.value} label="Show label" onChange={(v: boolean) => { flagB.value = v; }} />
+            </>
+          ) : (
+            <p class="nw-muted" style={{ margin: 0 }}>
+              Vertical dividers omit inline labels and stretch between sibling flex items.
+            </p>
+          )}
         </div>
       );
       generatedCode = `<NcDivider
@@ -2677,22 +2922,22 @@ toast.show({
             title="No database migrations yet"
             description="Generate your first deterministic ORM migration directly from your @Entity classes."
             actions={
-              <RcButton
+              <NcButton
                 size="sm"
                 status="primary"
                 onClick={() => toast?.show({ title: 'CLI Command', message: 'nulweld db:generate init', status: 'info', durationMs: 2000 })}
               >
-                <RcIcon name="terminal" size="14px" />
+                <NcIcon name="terminal" size="14px" />
                 <span>Generate Migration</span>
-              </RcButton>
+              </NcButton>
             }
           />
         </div>
       );
       controlsNode = (
         <div class="nw-controls-stack">
-          <RcField label="status">
-            <RcSelect
+          <NcField label="status">
+            <NcSelect
               size="sm"
               value={emptyStat}
               options={[
@@ -2705,8 +2950,8 @@ toast.show({
               ]}
               onChange={(v: string) => { status.value = v; }}
             />
-          </RcField>
-          <RcToggle checked={flagA.value} label="compact" onChange={(v: boolean) => { flagA.value = v; }} />
+          </NcField>
+          <NcToggle checked={flagA.value} label="compact" onChange={(v: boolean) => { flagA.value = v; }} />
         </div>
       );
       generatedCode = `<NcEmptyState
@@ -2715,7 +2960,7 @@ toast.show({
   title="No database migrations yet"
   description="Generate your first deterministic ORM migration."
 >
-  <RcButton size="sm" status="primary">Generate Migration</RcButton>
+  <NcButton size="sm" status="primary">Generate Migration</NcButton>
 </NcEmptyState>`;
       break;
     }
@@ -2757,9 +3002,9 @@ toast.show({
 
       <header class="nw-docs-header">
         <div class="nw-row">
-          <RcBadge status="primary" variant="outline" size="sm">{item.symbol}</RcBadge>
-          {item.isNew ? <RcBadge status="success" size="sm">{t('COMPONENTS.NEW_BADGE')}</RcBadge> : null}
-          <RcBadge status="default" variant="outline" size="sm">{item.stylesheet}</RcBadge>
+          <NcBadge status="primary" variant="outline" size="sm">{item.symbol}</NcBadge>
+          {item.isNew ? <NcBadge status="success" size="sm">{t('COMPONENTS.NEW_BADGE')}</NcBadge> : null}
+          <NcBadge status="default" variant="outline" size="sm">{item.stylesheet}</NcBadge>
         </div>
         <h1 class="nw-docs-title">{item.title}</h1>
         <p class="nw-docs-lead">{item.summary}</p>
@@ -2775,13 +3020,13 @@ toast.show({
 
       {/* Interactive Stage + Controls */}
       <div class="nw-workbench-grid">
-        <RcCard title={t('COMPONENTS.INTERACTIVE_STAGE')} bordered shadow class="nw-workbench-stage-card">
+        <NcCard title={t('COMPONENTS.INTERACTIVE_STAGE')} bordered shadow class="nw-workbench-stage-card">
           <div class="nw-workbench-stage">{stageNode}</div>
-        </RcCard>
+        </NcCard>
 
-        <RcCard title={t('COMPONENTS.CONTROLS_TITLE')} bordered class="nw-workbench-controls-card">
+        <NcCard title={t('COMPONENTS.CONTROLS_TITLE')} bordered class="nw-workbench-controls-card">
           {controlsNode}
-        </RcCard>
+        </NcCard>
       </div>
 
       {/* Live Generated TSX */}
@@ -2793,7 +3038,7 @@ toast.show({
       {/* Full Props API Table */}
       <section class="nw-stack-sm">
         <h2 class="nw-doc-h2">{t('COMPONENTS.PROPS_API_TITLE')}</h2>
-        <RcTable columns={propColumns} rows={item.propsApi} rowKey="prop" />
+        <NcTable columns={propColumns} rows={item.propsApi} rowKey="prop" />
       </section>
 
       <nav class="nw-doc-pager" aria-label="Component pagination">
@@ -2850,11 +3095,12 @@ export class ComponentsPage extends Component {
       return (
         <div class="nw-container nw-comp-detail-shell">
           <div class="nw-docs-mobile-nav">
-            <label class="nw-eyebrow-sm" for="nw-mobile-comp-select">
+            <span id="nw-mobile-comp-select-label" class="nw-eyebrow-sm">
               {t('COMPONENTS.BACK_TO_ALL')}
-            </label>
-            <RcSelect
+            </span>
+            <NcSelect
               id="nw-mobile-comp-select"
+              aria-labelledby="nw-mobile-comp-select-label"
               size="sm"
               value={activeComponent.slug}
               options={COMPONENTS_CATALOG.map((c) => ({
@@ -2871,7 +3117,7 @@ export class ComponentsPage extends Component {
             <aside class="nw-docs-sidebar" aria-label={`All ${COMPONENTS_CATALOG.length} components`}>
               <div class="nw-docs-sidebar-sticky">
                 <div class="nw-sidebar-search">
-                  <RcInput
+                  <NcInput
                     size="sm"
                     value={this.sidebarFilter}
                     placeholder={`Filter ${COMPONENTS_CATALOG.length} components...`}
@@ -2904,7 +3150,7 @@ export class ComponentsPage extends Component {
                             >
                               <span>{comp.title}</span>
                               {comp.isNew ? (
-                                <RcBadge status="success" size="sm">{t('COMPONENTS.NEW_BADGE')}</RcBadge>
+                                <NcBadge status="success" size="sm">{t('COMPONENTS.NEW_BADGE')}</NcBadge>
                               ) : null}
                             </Link>
                           );
@@ -2924,10 +3170,10 @@ export class ComponentsPage extends Component {
 
     // ── Overview Gallery (/components) ─────────────────────────────────────
     const q = this.search.trim().toLowerCase();
-    const ncCount = COMPONENTS_CATALOG.filter((c) => c.origin === 'nulweld').length;
+    const newCount = COMPONENTS_CATALOG.filter((c) => c.isNew).length;
     const filtered = COMPONENTS_CATALOG.filter((c) => {
       if (this.category !== 'all' && c.category !== this.category) return false;
-      if (this.newOnly && c.origin !== 'nulweld') return false;
+      if (this.newOnly && !c.isNew) return false;
       if (q) {
         return (
           c.title.toLowerCase().includes(q) ||
@@ -2943,9 +3189,9 @@ export class ComponentsPage extends Component {
       <div class="nw-container nw-page">
         <header class="nw-page-header">
           <div class="nw-row">
-            <RcBadge status="primary" variant="outline" size="sm">{COMPONENTS_CATALOG.length} Components</RcBadge>
-            <RcBadge status="success" variant="outline" size="sm">{ncCount} New Nc* Native</RcBadge>
-            <RcBadge status="info" variant="outline" size="sm">775 Fluent Tokens</RcBadge>
+            <NcBadge status="primary" variant="outline" size="sm">{COMPONENTS_CATALOG.length} Nulweld Components</NcBadge>
+            <NcBadge status="success" variant="outline" size="sm">{newCount} New</NcBadge>
+            <NcBadge status="info" variant="outline" size="sm">775 Fluent Tokens</NcBadge>
           </div>
           <h1 class="nw-page-title">{t('COMPONENTS.TITLE')}</h1>
           <p class="nw-page-subtitle">{t('COMPONENTS.SUBTITLE')}</p>
@@ -2953,7 +3199,7 @@ export class ComponentsPage extends Component {
 
         <div class="nw-comp-toolbar">
           <div class="nw-comp-search-wrap">
-            <RcInput
+            <NcInput
               value={this.search}
               placeholder={t('COMPONENTS.SEARCH_PLACEHOLDER')}
               aria-label={t('COMPONENTS.SEARCH_PLACEHOLDER')}
@@ -2962,9 +3208,9 @@ export class ComponentsPage extends Component {
               }}
             />
           </div>
-          <RcToggle
+          <NcToggle
             checked={this.newOnly}
-            label={t('COMPONENTS.NEW_ONLY')}
+            label={t('COMPONENTS.NEW_ONLY', { count: newCount })}
             onChange={(checked: boolean) => {
               this.newOnly = checked;
             }}
@@ -3004,9 +3250,9 @@ export class ComponentsPage extends Component {
             icon="search"
             status="primary"
             title={t('COMPONENTS.EMPTY_SEARCH')}
-            description="Try a different component name, prefix (Rc / Nc), or reset category filters."
+            description="Try a different component name, symbol (Nc*), or reset category filters."
             actions={
-              <RcButton
+              <NcButton
                 variant="outline"
                 status="primary"
                 size="sm"
@@ -3017,7 +3263,7 @@ export class ComponentsPage extends Component {
                 }}
               >
                 {t('COMPONENTS.RESET_FILTERS')}
-              </RcButton>
+              </NcButton>
             }
           />
         ) : (
@@ -3030,7 +3276,7 @@ export class ComponentsPage extends Component {
                   </div>
                   <span class="nw-comp-card-hover-cta">
                     <span>Open Workbench</span>
-                    <RcIcon name="arrow-forward" size="13px" />
+                    <NcIcon name="arrow-forward" size="13px" />
                   </span>
                 </div>
                 <div class="nw-comp-card-body">
@@ -3039,10 +3285,8 @@ export class ComponentsPage extends Component {
                       {comp.title}
                     </Link>
                     <div class="nw-row">
-                      {comp.origin === 'nulweld' ? (
-                        <RcBadge status="success" size="sm">Nc*</RcBadge>
-                      ) : comp.isNew ? (
-                        <RcBadge status="info" variant="outline" size="sm">{t('COMPONENTS.NEW_BADGE')}</RcBadge>
+                      {comp.isNew ? (
+                        <NcBadge status="success" size="sm">{t('COMPONENTS.NEW_BADGE')}</NcBadge>
                       ) : null}
                       <code class="nw-inline-code">{comp.symbol.split(' ')[0]}</code>
                     </div>
@@ -3052,7 +3296,7 @@ export class ComponentsPage extends Component {
                     <span class="nw-mono nw-muted">{comp.hostSelector.split(',')[0]}</span>
                     <span class="nw-comp-card-link" aria-hidden="true">
                       <span>Workbench</span>
-                      <RcIcon name="chevron-right" size="14px" />
+                      <NcIcon name="chevron-right" size="14px" />
                     </span>
                   </div>
                 </div>

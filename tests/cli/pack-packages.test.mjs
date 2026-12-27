@@ -3,12 +3,24 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   extractRequireAndCreateRequireSpecifiers,
   packPackages,
+  validateStagedPackage,
 } from '../../scripts/pack-packages.mjs';
+import {
+  TOPOLOGICAL_PUBLISH_ORDER,
+  bumpWorkspaceVersions,
+  sortForPublish,
+  validatePublishablePackages,
+} from '../../scripts/publish-packages.mjs';
 import { extractImportSpecifiers } from '../../packages/cli/lib/lexer.mjs';
+import { auditProject, initProject } from '../../packages/cli/nulweld.mjs';
+import { filterShadowedPackageImports, resolveOfficialPackageAsset } from '../../packages/cli/lib/utils.mjs';
+import { discoverNpmImports } from '../../packages/cli/npm-resolver.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -58,6 +70,7 @@ describe('Publishable Package Staging (scripts/pack-packages.mjs)', () => {
       assert.deepEqual(stagedNames, [
         '@nulweld/admin',
         '@nulweld/cli',
+        '@nulweld/components',
         '@nulweld/devtools',
         '@nulweld/http',
         '@nulweld/i18n',
@@ -66,20 +79,19 @@ describe('Publishable Package Staging (scripts/pack-packages.mjs)', () => {
         '@nulweld/schema',
         '@nulweld/server',
         '@nulweld/styles',
-        '@nulweld/ui',
         '@nulweld/web',
       ]);
 
       // 1. Verify specific high-signal rewrites
-      const stagedButton = fs.readFileSync(path.join(tmpOut, 'ui', 'components', 'button.js'), 'utf8');
+      const stagedButton = fs.readFileSync(path.join(tmpOut, 'components', 'components', 'button.js'), 'utf8');
       assert.ok(
         stagedButton.includes("'@nulweld/web'") || stagedButton.includes('"@nulweld/web"'),
-        'packages/ui/components/button.js should rewrite ../../core/index.js to @nulweld/web',
+        'packages/components/components/button.js should rewrite ../../core/index.js to @nulweld/web',
       );
       assert.equal(
         stagedButton.includes('../../core/index.js'),
         false,
-        'packages/ui/components/button.js must not retain ../../core/index.js',
+        'packages/components/components/button.js must not retain ../../core/index.js',
       );
 
       const stagedTsxCompiler = fs.readFileSync(path.join(tmpOut, 'cli', 'tsx-compiler.mjs'), 'utf8');
@@ -106,7 +118,7 @@ describe('Publishable Package Staging (scripts/pack-packages.mjs)', () => {
 
       const stagedDevToolsClient = fs.readFileSync(path.join(tmpOut, 'devtools', 'client', 'app.js'), 'utf8');
       assert.ok(stagedDevToolsClient.includes('@nulweld/web'));
-      assert.ok(stagedDevToolsClient.includes('@nulweld/ui'));
+      assert.ok(stagedDevToolsClient.includes('@nulweld/components'));
 
       // Non-import data literals (like INTERNAL_PACKAGE_REWRITES in cli/lib/constants.mjs) must stay intact
       const stagedCliConstants = fs.readFileSync(path.join(tmpOut, 'cli', 'lib', 'constants.mjs'), 'utf8');
@@ -343,6 +355,578 @@ describe('Publishable Package Staging (scripts/pack-packages.mjs)', () => {
       );
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('stages unscoped wrappers (nulweld + create-nulweld), bundles root LICENSE, validates publish metadata, and supports lockstep bumping', () => {
+    const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-pack-wrappers-'));
+    const tmpBump = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-bump-test-'));
+    try {
+      const staged = packPackages({
+        rootDir: REPO_ROOT,
+        outDir: tmpOut,
+        includeWrappers: true,
+        silent: true,
+      });
+
+      assert.equal(staged.packages.length, 12);
+      assert.equal(staged.wrappers.length, 2);
+      assert.deepEqual(staged.wrappers.map((w) => w.name).sort(), ['create-nulweld', 'nulweld']);
+
+      const allStaged = [...staged.packages, ...staged.wrappers];
+      for (const rec of allStaged) {
+        assert.ok(fs.existsSync(path.join(rec.outDir, 'LICENSE')), `${rec.name} must bundle MIT LICENSE`);
+        assert.ok(fs.existsSync(path.join(rec.outDir, 'README.md')), `${rec.name} must bundle README.md`);
+      }
+
+      const validation = validatePublishablePackages(allStaged);
+      assert.equal(validation.ok, true, `Expected valid publishable manifests, got: ${validation.errors.join('; ')}`);
+
+      const ordered = sortForPublish(allStaged);
+      assert.deepEqual(
+        ordered.map((r) => r.name),
+        [...TOPOLOGICAL_PUBLISH_ORDER],
+      );
+
+      // Verify atomic lockstep version bump on synthetic repo copy
+      fs.writeFileSync(path.join(tmpBump, 'package.json'), JSON.stringify({ name: 'root', version: '0.1.0' }), 'utf8');
+      fs.writeFileSync(path.join(tmpBump, 'nulweld.json'), JSON.stringify({ name: 'root', version: '0.1.0' }), 'utf8');
+      fs.mkdirSync(path.join(tmpBump, 'packages', 'components'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpBump, 'packages', 'components', 'package.json'),
+        JSON.stringify({ name: '@nulweld/components', version: '0.1.0', peerDependencies: { '@nulweld/web': '^0.1.0' } }),
+        'utf8',
+      );
+      fs.mkdirSync(path.join(tmpBump, 'npm', 'nulweld'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpBump, 'npm', 'nulweld', 'package.json'),
+        JSON.stringify({ name: 'nulweld', version: '0.1.0', peerDependencies: { '@nulweld/cli': '^0.1.0' } }),
+        'utf8',
+      );
+
+      const bumped = bumpWorkspaceVersions('0.2.0-rc.1', { rootDir: tmpBump, silent: true });
+      assert.equal(bumped.version, '0.2.0-rc.1');
+      assert.equal(bumped.peerRange, '^0.2.0-rc.1');
+      const uiPkg = JSON.parse(fs.readFileSync(path.join(tmpBump, 'packages', 'components', 'package.json'), 'utf8'));
+      assert.equal(uiPkg.version, '0.2.0-rc.1');
+      assert.equal(uiPkg.peerDependencies['@nulweld/web'], '^0.2.0-rc.1');
+      const wrapPkg = JSON.parse(fs.readFileSync(path.join(tmpBump, 'npm', 'nulweld', 'package.json'), 'utf8'));
+      assert.equal(wrapPkg.version, '0.2.0-rc.1');
+      assert.equal(wrapPkg.peerDependencies['@nulweld/cli'], '^0.2.0-rc.1');
+    } finally {
+      fs.rmSync(tmpOut, { recursive: true, force: true });
+      fs.rmSync(tmpBump, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves consumer node_modules/@nulweld/* peers, /packages/core->@nulweld/web fallback, init --npm, and audit --allow-nulweld-npm', async () => {
+    const tmpConsumer = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-consumer-npm-'));
+    try {
+      // 1. initProject({ npm: true }) scaffolds first-party @nulweld/* deps and passes audit --allow-nulweld-npm
+      const appRoot = path.join(tmpConsumer, 'shop');
+      await initProject({
+        dir: appRoot,
+        preset: 'frontend',
+        npm: true,
+        ai: false,
+        silent: true,
+      });
+
+      const appPkg = JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8'));
+      assert.ok(appPkg.dependencies['@nulweld/web']);
+      assert.ok(appPkg.dependencies['@nulweld/components']);
+      assert.ok(appPkg.dependencies['@nulweld/styles']);
+      assert.ok(appPkg.devDependencies['@nulweld/cli']);
+
+      // Populate synthetic node_modules/@nulweld/{web,components,styles} where components declares peerDependencies
+      const writeJson = (rel, obj) => {
+        const full = path.join(appRoot, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, JSON.stringify(obj, null, 2), 'utf8');
+      };
+      const writeFile = (rel, text) => {
+        const full = path.join(appRoot, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, text, 'utf8');
+      };
+
+      writeJson('node_modules/@nulweld/web/package.json', {
+        name: '@nulweld/web',
+        version: '0.1.0',
+        type: 'module',
+        exports: { '.': './index.js' },
+      });
+      writeFile('node_modules/@nulweld/web/index.js', 'export const ok = true;\n');
+
+      writeJson('node_modules/@nulweld/styles/package.json', {
+        name: '@nulweld/styles',
+        version: '0.1.0',
+        type: 'module',
+        exports: {
+          '.': './nulweld-styles.css',
+          './nulweld-styles.css': './nulweld-styles.css',
+          './components/*': './components/*',
+        },
+      });
+      writeFile('node_modules/@nulweld/styles/nulweld-styles.css', ':root {}\n');
+      writeFile('node_modules/@nulweld/styles/components/nc-button.css', '.nc-button {}\n');
+
+      writeJson('node_modules/@nulweld/components/package.json', {
+        name: '@nulweld/components',
+        version: '0.1.0',
+        type: 'module',
+        exports: { '.': './index.js' },
+        peerDependencies: { '@nulweld/web': '^0.1.0', '@nulweld/styles': '^0.1.0' },
+      });
+      writeFile('node_modules/@nulweld/components/index.js', 'export const NcButton = () => null;\n');
+
+      // 2. discoverNpmImports walks peerDependencies and wildcard directory exports
+      writeJson('package.json', {
+        ...appPkg,
+        dependencies: { '@nulweld/components': '^0.1.0' },
+      });
+      const npmInfo = discoverNpmImports(appRoot);
+      assert.equal(npmInfo.imports['@nulweld/components'], '/__npm/@nulweld/components/index.js');
+      assert.equal(npmInfo.imports['@nulweld/web'], '/__npm/@nulweld/web/index.js');
+      assert.equal(npmInfo.imports['@nulweld/styles/components/'], '/__npm/@nulweld/styles/components/');
+
+      // 3. filterShadowedPackageImports lets npmInfo win when local packages/core does not exist
+      const fakePackagesDir = path.join(appRoot, 'packages');
+      const filtered = filterShadowedPackageImports(
+        { '@nulweld/web': '/packages/core/index.js', '@nulweld/router': '/packages/router/index.js' },
+        npmInfo.imports,
+        fakePackagesDir,
+      );
+      assert.equal(filtered['@nulweld/web'], undefined);
+      assert.equal(filtered['@nulweld/router'], '/packages/router/index.js');
+
+      // 4. resolveOfficialPackageAsset maps /packages/core/index.js -> node_modules/@nulweld/web/index.js and blocks traversal
+      const coreHit = resolveOfficialPackageAsset(fakePackagesDir, '/core/index.js', {
+        npmBaseDir: appRoot,
+        packageDirs: npmInfo.packageDirs,
+      });
+      assert.equal(coreHit.blocked, false);
+      assert.ok(coreHit.disk && coreHit.disk.endsWith(path.join('@nulweld', 'web', 'index.js')));
+
+      const stylesHit = resolveOfficialPackageAsset(fakePackagesDir, '/styles/nulweld-styles.css', {
+        npmBaseDir: appRoot,
+        packageDirs: npmInfo.packageDirs,
+      });
+      assert.equal(stylesHit.blocked, false);
+      assert.ok(stylesHit.disk && stylesHit.disk.endsWith(path.join('@nulweld', 'styles', 'nulweld-styles.css')));
+
+      const traversalHit = resolveOfficialPackageAsset(fakePackagesDir, '/core/../../package.json', {
+        npmBaseDir: appRoot,
+        packageDirs: npmInfo.packageDirs,
+      });
+      assert.equal(traversalHit.blocked, true);
+
+      // 5. auditProject with allowNulweldNpm allows @nulweld/* deps/node_modules, but still blocks third-party deps
+      const okAudit = auditProject({ dir: appRoot, allowNulweldNpm: true, silent: true });
+      assert.equal(okAudit.ok, true, `Expected consumer @nulweld/* audit to pass, got: ${JSON.stringify(okAudit.violations)}`);
+
+      // Strict default audit still flags node_modules
+      const strictAudit = auditProject({ dir: appRoot, silent: true });
+      assert.equal(strictAudit.ok, false);
+
+      // Adding a third-party package in node_modules must STILL fail even with allowNulweldNpm: true
+      writeJson('node_modules/left-pad/package.json', { name: 'left-pad', version: '1.0.0' });
+      const dirtyAudit = auditProject({ dir: appRoot, allowNulweldNpm: true, silent: true });
+      assert.equal(dirtyAudit.ok, false);
+      assert.ok(dirtyAudit.violations.some((v) => v.file.includes('left-pad')));
+    } finally {
+      fs.rmSync(tmpConsumer, { recursive: true, force: true });
+    }
+  });
+
+  it('M-1: guards npm/ wrappers directory and wrapper/package dirName collisions before touching disk', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-pack-m1-'));
+    try {
+      const writeFile = (rel, content) => {
+        const full = path.join(tmpRoot, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content, 'utf8');
+      };
+
+      writeFile(
+        'packages/alpha/package.json',
+        JSON.stringify(
+          {
+            name: '@nulweld/alpha',
+            version: '0.1.0',
+            type: 'module',
+            main: './index.js',
+            exports: { '.': './index.js', './package.json': './package.json' },
+            files: ['index.js'],
+          },
+          null,
+          2,
+        ),
+      );
+      writeFile('packages/alpha/index.js', 'export const a = 1;\n');
+
+      writeFile(
+        'npm/nulweld/package.json',
+        JSON.stringify(
+          {
+            name: 'nulweld',
+            version: '0.1.0',
+            type: 'module',
+            bin: { nulweld: './bin.mjs' },
+            files: ['bin.mjs'],
+          },
+          null,
+          2,
+        ),
+      );
+      writeFile('npm/nulweld/bin.mjs', 'console.log("source-intact");\n');
+
+      // 1. --out targeting npm/ or npm/nulweld MUST throw before deleting npm/nulweld/bin.mjs
+      assert.throws(
+        () => packPackages({ rootDir: tmpRoot, outDir: path.join(tmpRoot, 'npm'), includeWrappers: true, silent: true }),
+        /Refusing to clear output directory|overlaps|wrappers directory/i,
+      );
+      assert.throws(
+        () => packPackages({ rootDir: tmpRoot, outDir: path.join(tmpRoot, 'npm', 'nulweld'), includeWrappers: true, silent: true }),
+        /inside wrappers directory/i,
+      );
+      // Confirm source files in npm/nulweld were NOT deleted
+      assert.equal(
+        fs.readFileSync(path.join(tmpRoot, 'npm', 'nulweld', 'bin.mjs'), 'utf8'),
+        'console.log("source-intact");\n',
+      );
+
+      // 2. Wrapper dirName colliding with packages/<dirName> MUST throw before staging
+      writeFile(
+        'npm/alpha/package.json',
+        JSON.stringify({ name: 'alpha-wrapper', version: '0.1.0', type: 'module', files: [] }, null, 2),
+      );
+      assert.throws(
+        () => packPackages({ rootDir: tmpRoot, outDir: path.join(tmpRoot, 'dist-collision'), includeWrappers: true, silent: true }),
+        /collides with package directory/i,
+      );
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('M-15 & L-3: keeps bumpWorkspaceVersions atomic on parse failure, rejects unknown --only, and checks engines.node & dep fields', () => {
+    const tmpBump = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-bump-atomic-'));
+    const tmpVal = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-val-l3-'));
+    try {
+      // 1. Two-phase bumpWorkspaceVersions leaves all earlier manifests untouched if a later manifest is malformed
+      fs.writeFileSync(path.join(tmpBump, 'package.json'), JSON.stringify({ name: 'root', version: '0.1.0' }, null, 2) + '\n', 'utf8');
+      fs.writeFileSync(path.join(tmpBump, 'nulweld.json'), JSON.stringify({ name: 'root', version: '0.1.0' }, null, 2) + '\n', 'utf8');
+      fs.mkdirSync(path.join(tmpBump, 'packages', 'core'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpBump, 'packages', 'core', 'package.json'),
+        JSON.stringify({ name: '@nulweld/web', version: '0.1.0' }, null, 2) + '\n',
+        'utf8',
+      );
+      fs.mkdirSync(path.join(tmpBump, 'npm', 'nulweld'), { recursive: true });
+      fs.writeFileSync(path.join(tmpBump, 'npm', 'nulweld', 'package.json'), '{ invalid json', 'utf8');
+
+      assert.throws(
+        () => bumpWorkspaceVersions('0.2.0', { rootDir: tmpBump, silent: true }),
+        /Failed to parse JSON manifest/i,
+      );
+      assert.equal(JSON.parse(fs.readFileSync(path.join(tmpBump, 'package.json'), 'utf8')).version, '0.1.0');
+      assert.equal(JSON.parse(fs.readFileSync(path.join(tmpBump, 'nulweld.json'), 'utf8')).version, '0.1.0');
+      assert.equal(
+        JSON.parse(fs.readFileSync(path.join(tmpBump, 'packages', 'core', 'package.json'), 'utf8')).version,
+        '0.1.0',
+      );
+
+      // 2. sortForPublish rejects unknown package names or empty --only set
+      const sampleRecords = [
+        { name: '@nulweld/web', outDir: tmpVal },
+        { name: '@nulweld/components', outDir: tmpVal },
+      ];
+      assert.throws(
+        () => sortForPublish(sampleRecords, new Set(['@nulweld/typo'])),
+        /Unknown package name\(s\) in --only: @nulweld\/typo/,
+      );
+      assert.throws(
+        () => sortForPublish(sampleRecords, new Set()),
+        /--only requires at least one package name/i,
+      );
+
+      // 3. L-3: validatePublishablePackages checks engines.node >= 24 and optional/bundled/bundle/overrides
+      const makePkgDir = (sub, manifest) => {
+        const dir = path.join(tmpVal, sub);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'LICENSE'), 'MIT\n', 'utf8');
+        fs.writeFileSync(path.join(dir, 'README.md'), '# Test\n', 'utf8');
+        fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+        return dir;
+      };
+      const baseValid = {
+        name: '@nulweld/sample',
+        version: '0.1.0',
+        license: 'MIT',
+        homepage: 'https://nulweld.dev',
+        repository: { type: 'git', url: 'https://example.test/repo.git' },
+        bugs: { url: 'https://example.test/issues' },
+        publishConfig: { access: 'public' },
+        engines: { node: '>=24.0.0' },
+        dependencies: {},
+        devDependencies: {},
+      };
+
+      const oldNodeDir = makePkgDir('old-node', { ...baseValid, engines: { node: '>=22.0.0' } });
+      const oldNodeRes = validatePublishablePackages([{ name: '@nulweld/sample', outDir: oldNodeDir }]);
+      assert.equal(oldNodeRes.ok, false);
+      assert.ok(oldNodeRes.errors.some((e) => /engines\.node.*>= 24/i.test(e)));
+
+      const optDepDir = makePkgDir('opt-dep', {
+        ...baseValid,
+        optionalDependencies: { fsevents: '^2.0.0' },
+        bundledDependencies: ['foo'],
+        bundleDependencies: true,
+        overrides: { bar: '1.0.0' },
+      });
+      const optDepRes = validatePublishablePackages([{ name: '@nulweld/sample', outDir: optDepDir }]);
+      assert.equal(optDepRes.ok, false);
+      assert.ok(optDepRes.errors.some((e) => /optionalDependencies/.test(e)));
+      assert.ok(optDepRes.errors.some((e) => /bundledDependencies/.test(e)));
+      assert.ok(optDepRes.errors.some((e) => /bundleDependencies/.test(e)));
+      assert.ok(optDepRes.errors.some((e) => /overrides/.test(e)));
+    } finally {
+      fs.rmSync(tmpBump, { recursive: true, force: true });
+      fs.rmSync(tmpVal, { recursive: true, force: true });
+    }
+  });
+
+  it('M-16: exports "./package.json" in all 12 packages/*/package.json manifests and resolves via createRequire', () => {
+    const tmpNm = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-m16-exports-'));
+    try {
+      const pkgFolders = [
+        'core',
+        'router',
+        'i18n',
+        'http',
+        'schema',
+        'orm',
+        'server',
+        'devtools',
+        'admin',
+        'styles',
+        'components',
+        'cli',
+      ];
+      const names = [];
+      for (const folder of pkgFolders) {
+        const manifestPath = path.join(REPO_ROOT, 'packages', folder, 'package.json');
+        const pkg = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        assert.equal(
+          pkg.exports?.['./package.json'],
+          './package.json',
+          `packages/${folder}/package.json must export "./package.json": "./package.json"`,
+        );
+        names.push(pkg.name);
+        // Copy manifest into synthetic node_modules/@nulweld/<subname>/package.json
+        const destDir = path.join(tmpNm, 'node_modules', ...pkg.name.split('/'));
+        fs.mkdirSync(destDir, { recursive: true });
+        fs.writeFileSync(path.join(destDir, 'package.json'), JSON.stringify(pkg, null, 2) + '\n', 'utf8');
+      }
+
+      const consumerAnchor = path.join(tmpNm, 'app.mjs');
+      fs.writeFileSync(consumerAnchor, 'export {};\n', 'utf8');
+      const req = createRequire(consumerAnchor);
+      for (const pkgName of names) {
+        const resolved = req.resolve(`${pkgName}/package.json`);
+        assert.ok(resolved.endsWith('package.json'), `Expected ${pkgName}/package.json to resolve`);
+      }
+    } finally {
+      fs.rmSync(tmpNm, { recursive: true, force: true });
+    }
+  });
+
+  it('M-12, L-6 & wrapper READMEs: wrapper bins propagate signal/non-zero exit codes, pack --help documents --include-wrappers, and READMEs note peerDependencies', () => {
+    // 1. M-12: Test both npm/nulweld/bin.mjs and npm/create-nulweld/bin.mjs with a child that exits non-zero or by signal
+    const tmpBin = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-m12-bin-'));
+    try {
+      const fakeCliDir = path.join(tmpBin, 'node_modules', '@nulweld', 'cli');
+      fs.mkdirSync(fakeCliDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(fakeCliDir, 'package.json'),
+        JSON.stringify({ name: '@nulweld/cli', version: '0.1.0', type: 'module', exports: { './nulweld.mjs': './nulweld.mjs' } }),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(fakeCliDir, 'nulweld.mjs'),
+        `if (process.argv.includes('--kill-self')) { process.kill(process.pid, 'SIGTERM'); } else { process.exit(7); }\n`,
+        'utf8',
+      );
+
+      for (const relBin of ['npm/nulweld/bin.mjs', 'npm/create-nulweld/bin.mjs']) {
+        const destBin = path.join(tmpBin, path.basename(path.dirname(relBin)) + '-bin.mjs');
+        fs.copyFileSync(path.join(REPO_ROOT, relBin), destBin);
+
+        // Non-zero exit propagation
+        const exitRes = spawnSync(process.execPath, [destBin, '--help'], { cwd: tmpBin, encoding: 'utf8' });
+        assert.equal(exitRes.status, 7, `${relBin} must propagate non-zero child exit code`);
+
+        // Signal termination MUST NEVER exit 0
+        const sigRes = spawnSync(process.execPath, [destBin, '--kill-self'], { cwd: tmpBin, encoding: 'utf8' });
+        assert.notEqual(sigRes.status, 0, `${relBin} must NOT exit 0 when child terminates via SIGTERM`);
+        if (process.platform !== 'win32') {
+          assert.equal(sigRes.status, 128 + os.constants.signals.SIGTERM);
+        }
+
+        // Source code explicitly maps res.signal -> 128 + os.constants.signals[res.signal] and defaults res.status ?? 1
+        const binSrc = fs.readFileSync(path.join(REPO_ROOT, relBin), 'utf8');
+        assert.match(binSrc, /if\s*\(\s*res\.signal\s*\)/);
+        assert.match(binSrc, /128\s*\+\s*\(os\.constants\.signals\[res\.signal\]\s*\?\?\s*1\)/);
+        assert.match(binSrc, /res\.status\s*\?\?\s*1/);
+      }
+    } finally {
+      fs.rmSync(tmpBin, { recursive: true, force: true });
+    }
+
+    // 2. L-6: pack-packages.mjs --help includes --include-wrappers
+    const helpRes = spawnSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'pack-packages.mjs'), '--help'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+    });
+    assert.equal(helpRes.status, 0);
+    assert.match(helpRes.stdout, /--include-wrappers/);
+
+    // 3. Wrapper READMEs document yarn/pnpm/--legacy-peer-deps and npx @nulweld/cli
+    for (const relReadme of ['npm/nulweld/README.md', 'npm/create-nulweld/README.md']) {
+      const readme = fs.readFileSync(path.join(REPO_ROOT, relReadme), 'utf8');
+      assert.match(readme, /yarn/i, `${relReadme} should mention yarn`);
+      assert.match(readme, /pnpm/i, `${relReadme} should mention pnpm`);
+      assert.match(readme, /--legacy-peer-deps/, `${relReadme} should mention --legacy-peer-deps`);
+      assert.match(readme, /npx @nulweld\/cli/, `${relReadme} should mention npx @nulweld/cli`);
+    }
+
+    // 4. H-1 smoke-test part: publish-packages.mjs verifies DevTools portal HTML + served JS assets
+    const publishSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'publish-packages.mjs'), 'utf8');
+    assert.match(publishSrc, /renderDevToolsHtml/);
+    assert.match(publishSrc, /serveDevToolsAssetResponse/);
+    assert.match(publishSrc, /devtools\/client\/app\.js/);
+    assert.match(publishSrc, /components\/services\.js/);
+    assert.match(publishSrc, /components\/components\/button\.js/);
+  });
+
+  it('H-11 & L-10: validateStagedPackage rejects missing local relative imports, accepts .d.ts -> .js/.d.ts, ignores __unresolved_peer__ sentinel, imports staged @nulweld/* entrypoints, and bumps plugin manifests', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-h11-l10-'));
+    try {
+      const writeFile = (rel, content) => {
+        const full = path.join(tmp, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, typeof content === 'string' ? content : JSON.stringify(content, null, 2) + '\n', 'utf8');
+      };
+
+      // 1. Missing local ./missing.js import in staged JS file MUST be rejected
+      const brokenJsDir = path.join(tmp, 'broken-js');
+      writeFile('broken-js/package.json', {
+        name: '@nulweld/broken',
+        version: '0.1.0',
+        type: 'module',
+        main: './index.js',
+        exports: { '.': './index.js' },
+      });
+      writeFile('broken-js/index.js', `export { x } from './missing.js';\n`);
+      const brokenJsErrors = validateStagedPackage(
+        { dirName: 'broken', name: '@nulweld/broken', pkg: {} },
+        brokenJsDir,
+      );
+      assert.ok(
+        brokenJsErrors.some((e) => /missing local relative specifier "\.\/missing\.js"/i.test(e)),
+        `Expected missing local ./missing.js error, got: ${JSON.stringify(brokenJsErrors)}`,
+      );
+
+      // 2. Missing local import in staged .d.ts file MUST be rejected, while .d.ts importing ./types-only.js
+      //    when ./types-only.d.ts exists AND synthetic __unresolved_peer__ sentinel MUST pass
+      const dtsDir = path.join(tmp, 'dts-check');
+      writeFile('dts-check/package.json', {
+        name: '@nulweld/dts-ok',
+        version: '0.1.0',
+        type: 'module',
+        main: './index.js',
+        types: './index.d.ts',
+        exports: { '.': { types: './index.d.ts', default: './index.js' } },
+      });
+      writeFile(
+        'dts-check/index.js',
+        `export const sentinel = (() => { try { return new URL(import.meta.resolve("@nulweld/web")); } catch { return new URL("./__unresolved_peer__", import.meta.url); } })();\n`,
+      );
+      writeFile('dts-check/types-only.d.ts', 'export interface Foo { id: string; }\n');
+      writeFile('dts-check/index.d.ts', `export type { Foo } from './types-only.js';\n`);
+      const dtsOkErrors = validateStagedPackage(
+        { dirName: 'dts-ok', name: '@nulweld/dts-ok', pkg: {} },
+        dtsDir,
+      );
+      assert.deepEqual(dtsOkErrors, [], `Expected valid .d.ts + __unresolved_peer__ sentinel to pass, got: ${JSON.stringify(dtsOkErrors)}`);
+
+      writeFile('dts-check/index.d.ts', `export type { Ghost } from './ghost.js';\n`);
+      const dtsMissingErrors = validateStagedPackage(
+        { dirName: 'dts-ok', name: '@nulweld/dts-ok', pkg: {} },
+        dtsDir,
+      );
+      assert.ok(
+        dtsMissingErrors.some((e) => /missing local relative specifier "\.\/ghost\.js"/i.test(e)),
+        `Expected missing .d.ts import error, got: ${JSON.stringify(dtsMissingErrors)}`,
+      );
+
+      // 3. Stage all 12 real packages into isolated node_modules/@nulweld/* and import entrypoints natively
+      const stageOut = path.join(tmp, 'staged-all');
+      const staged = packPackages({ rootDir: REPO_ROOT, outDir: stageOut, silent: true });
+      assert.equal(staged.ok, true);
+      const nmRoot = path.join(tmp, 'import-probe');
+      for (const rec of staged.packages) {
+        const dest = path.join(nmRoot, 'node_modules', ...rec.name.split('/'));
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.cpSync(rec.outDir, dest, { recursive: true });
+      }
+      const probeScript = `
+        const checks = [
+          ['@nulweld/web', 'signal'],
+          ['@nulweld/web', 'HEAD_TOKEN'],
+          ['@nulweld/schema', 's'],
+          ['@nulweld/router', 'createRouter'],
+          ['@nulweld/i18n', 'createI18n'],
+          ['@nulweld/http', 'createTypedClient'],
+          ['@nulweld/orm', 'DataSource'],
+          ['@nulweld/server', 'createServer'],
+          ['@nulweld/server', 'compress'],
+          ['@nulweld/components', 'NcButton'],
+        ];
+        for (const [spec, sym] of checks) {
+          const mod = await import(spec);
+          if (!(sym in mod)) throw new Error('Missing export ' + sym + ' in ' + spec);
+        }
+        console.log('STAGED_IMPORTS_OK');
+      `;
+      const probeRes = spawnSync(process.execPath, ['--input-type=module', '-e', probeScript], {
+        cwd: nmRoot,
+        encoding: 'utf8',
+      });
+      assert.equal(probeRes.status, 0, `Staged @nulweld/* ESM import failed:\n${probeRes.stderr}\n${probeRes.stdout}`);
+      assert.ok(probeRes.stdout.includes('STAGED_IMPORTS_OK'));
+
+      // 4. L-10: bumpWorkspaceVersions updates plugins/nulweld/plugin.json & .claude-plugin/plugin.json
+      const bumpRoot = path.join(tmp, 'bump-plugins');
+      writeFile('bump-plugins/package.json', { name: 'root', version: '0.1.0' });
+      writeFile('bump-plugins/nulweld.json', { name: 'root', version: '0.1.0' });
+      writeFile('bump-plugins/plugins/nulweld/plugin.json', { name: 'nulweld', version: '0.1.0' });
+      writeFile('bump-plugins/plugins/nulweld/.claude-plugin/plugin.json', { name: 'nulweld', version: '0.1.0' });
+
+      const bumpRes = bumpWorkspaceVersions('0.3.0', { rootDir: bumpRoot, silent: true });
+      assert.ok(bumpRes.updatedFiles.includes('plugins/nulweld/plugin.json'));
+      assert.ok(bumpRes.updatedFiles.includes('plugins/nulweld/.claude-plugin/plugin.json'));
+      assert.equal(
+        JSON.parse(fs.readFileSync(path.join(bumpRoot, 'plugins', 'nulweld', 'plugin.json'), 'utf8')).version,
+        '0.3.0',
+      );
+      assert.equal(
+        JSON.parse(fs.readFileSync(path.join(bumpRoot, 'plugins', 'nulweld', '.claude-plugin', 'plugin.json'), 'utf8')).version,
+        '0.3.0',
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

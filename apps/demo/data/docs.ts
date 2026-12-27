@@ -110,25 +110,28 @@ npm run dev:all           # Multi-app workspace dev watcher (all apps + shared l
         code: {
           title: 'app.tsx',
           language: 'tsx',
-          source: `import { createApp } from '@nulweld/web';
+          source: `import { Component, createApp } from '@nulweld/web';
 import { createRouter, RouterView } from '@nulweld/router';
 import { createI18n } from '@nulweld/i18n';
-import { nulweldUI, RcDialogHost, RcToastHost } from '@nulweld/ui';
+import { nulweldComponents, NcDialogHost, NcToastHost } from '@nulweld/components';
 
-function App() {
-  return (
-    <div class="app-shell">
-      <RouterView />
-      <RcDialogHost />
-      <RcToastHost position="bottom-right" />
-    </div>
-  );
+@Component()
+class App extends Component {
+  render() {
+    return (
+      <div class="app-shell">
+        <RouterView />
+        <NcDialogHost />
+        <NcToastHost position="bottom-right" />
+      </div>
+    );
+  }
 }
 
 createApp(App)
   .use(createI18n({ locale: 'en', messages }))
   .use(createRouter({ mode: 'history', routes }))
-  .use(nulweldUI({ theme: 'default' }))
+  .use(nulweldComponents({ theme: 'default' }))
   .mount('#app');`,
         },
         demoId: 'ui-overlays',
@@ -195,7 +198,7 @@ unsub();`,
           title: 'capacity-card.tsx',
           language: 'tsx',
           source: `import { Component, Signal, Computed, Effect } from '@nulweld/web';
-import { RcButton, RcProgressBar } from '@nulweld/ui';
+import { NcButton, NcProgressBar } from '@nulweld/components';
 
 @Component()
 export class CapacityCard extends Component<{ max?: number }> {
@@ -216,8 +219,8 @@ export class CapacityCard extends Component<{ max?: number }> {
   render() {
     return (
       <div>
-        <RcButton onClick={() => this.replicas++}>Scale +1 ({this.replicas})</RcButton>
-        <RcProgressBar value={this.utilization} showValue />
+        <NcButton onClick={() => this.replicas++}>Scale +1 ({this.replicas})</NcButton>
+        <NcProgressBar value={this.utilization} showValue />
       </div>
     );
   }
@@ -281,7 +284,7 @@ export class CapacityCard extends Component<{ max?: number }> {
           title: 'primitives.tsx',
           language: 'tsx',
           source: `import { Component, Signal, ErrorBoundary, Show, For, Portal, createId } from '@nulweld/web';
-import { RcAlert, RcButton } from '@nulweld/ui';
+import { NcAlert, NcButton } from '@nulweld/components';
 
 @Component()
 class SafeWidget extends Component<{ items: readonly { id: string; label: string }[] }> {
@@ -297,10 +300,10 @@ class SafeWidget extends Component<{ items: readonly { id: string; label: string
     return (
       <ErrorBoundary
         fallback={(err, reset) => (
-          <RcAlert status="danger" title="Recovered from render error">
+          <NcAlert status="danger" title="Recovered from render error">
             <span>{String(err)}</span>
-            <RcButton size="sm" onClick={reset}>Retry</RcButton>
-          </RcAlert>
+            <NcButton size="sm" onClick={reset}>Retry</NcButton>
+          </NcAlert>
         )}
       >
         <label for={this.inputId}>Items</label>
@@ -419,7 +422,7 @@ createApp(CartBadge).provide(CURRENCY_TOKEN, 'USD').mount('#app');`,
         id: 'context-providers',
         heading: 'Scoped Subtrees with createContext() & getContext()',
         paragraphs: [
-          'When state should be scoped to a specific component subtree (such as `FieldContext` inside `RcField`, or a nested wizard/tenant density setting) instead of the global app container, use `createContext(defaultValue)` and `<Ctx.Provider value={...}>`.',
+          'When state should be scoped to a specific component subtree (such as `FieldContext` inside `NcField`, or a nested wizard/tenant density setting) instead of the global app container, use `createContext(defaultValue)` and `<Ctx.Provider value={...}>`.',
           'Descendant components read the nearest ancestor value via `getContext(Ctx)` — or even `inject(Ctx)` since `inject()` resolves both DI tokens and Context objects uniformly.',
         ],
         code: {
@@ -634,18 +637,18 @@ try {
   {
     slug: 'ui-design-system',
     category: 'Frontend',
-    title: 'UI Library, Nc* Components & Fluent Tokens',
+    title: 'Nulweld Components (Nc*) & Fluent Tokens',
     summary:
-      'Use all 38 zero-dependency UI components (30 Resolve Rc* + 8 Nulweld-native Nc*), Signal prop unwrapping, FieldContext form wiring, and 775 Light/Dark CSS custom properties.',
+      'Use all 38 zero-dependency Nulweld Components (Nc*), Signal prop unwrapping, FieldContext form wiring, and 775 Light/Dark CSS custom properties.',
     icon: 'palette',
-    badge: '@nulweld/ui · styles',
+    badge: '@nulweld/components · styles',
     playgroundTab: 'tokens',
     sections: [
       {
         id: 'component-families',
-        heading: '30 Resolve (Rc*) + 8 Nulweld-Native (Nc*) Components',
+        heading: '38 Zero-Dependency Nulweld Components (Nc*)',
         paragraphs: [
-          '`@nulweld/ui` combines 1:1 parity for all 30 Resolve Fluent Components (`RcButton`, `RcInput`, `RcSelect`, `RcAutocomplete`, `RcDatepicker`, `RcFileUpload`, `RcTable`, `RcTree`, `RcVirtualScroll`, `RcInfiniteScroll`, `RcDialogHost`, `RcToastHost`, etc.) with 8 Nulweld-native `Nc*` components built directly on the same 775 Fluent Light/Dark design tokens.',
+          '`@nulweld/components` ships the complete **Nulweld Components** library — 38 Fluent `Nc*` components covering Layout & Navigation (`NcNavbar`, `NcLayout`, `NcTabs`, `NcAccordion`, `NcMenu`, `NcBreadcrumb`, `NcStepper`, `NcDivider`), Form Controls (`NcButton`, `NcField`, `NcInput`, `NcSelect`, `NcAutocomplete`, `NcDatepicker`, `NcCheckbox`, `NcToggle`, `NcRadioGroup`, `NcSlider`, `NcFileUpload`), Data & Performance (`NcCard`, `NcTable`, `NcPaginator`, `NcTree`, `NcVirtualScroll`, `NcInfiniteScroll`, `NcIcon`, `NcAvatar`), Feedback (`NcAlert`, `NcBadge`, `NcChip`, `NcSpinner`, `NcProgressBar`, `NcSkeleton`, `NcEmptyState`), and Overlays (`NcDialogHost`, `NcDrawer`, `NcPopover`, `NcToastHost`, `NcTooltip`) — all built directly on the same 775 Fluent Light/Dark design tokens.',
           'Every component is browser-safe, SSR-safe (`renderToString` works in Node 24 without a DOM), unwraps reactive `Signal` props directly, and generates hydration-deterministic ARIA IDs via `createId()`.',
         ],
         apiTable: [
@@ -663,16 +666,16 @@ try {
         id: 'forms-and-tokens',
         heading: 'FieldContext Forms, CSS @layer Cascade & Theme Switching',
         paragraphs: [
-          'Wrap any input, select, autocomplete, or datepicker in `<RcField label="..." required error={...}>` and `FieldContext` automatically wires `aria-labelledby`, `aria-describedby`, and `aria-invalid` with zero manual ID plumbing.',
-          'All `@nulweld/styles` rules live inside `@layer rc.reset, rc.tokens, rc.base, rc.components;`, so unlayered app `.scss` overrides them cleanly without `!important`. Reference `var(--...)` tokens from `tokens.css` so Light (`.rc-theme-default`) and Dark (`.rc-theme-dark`) modes stay 100% consistent.',
+          'Wrap any input, select, autocomplete, or datepicker in `<NcField label="..." required error={...}>` and `FieldContext` automatically wires `aria-labelledby`, `aria-describedby`, and `aria-invalid` with zero manual ID plumbing.',
+          'All `@nulweld/styles` rules live inside `@layer nc.reset, nc.tokens, nc.base, nc.components;`, so unlayered app `.scss` overrides them cleanly without `!important`. Reference `var(--...)` tokens from `tokens.css` so Light (`.nc-theme-default`) and Dark (`.nc-theme-dark`) modes stay 100% consistent.',
         ],
         code: {
           title: 'profile-drawer.tsx',
           language: 'tsx',
           source: `import { Component, Signal, inject } from '@nulweld/web';
 import {
-  RcButton, RcField, RcInput, NcDrawer, NcAvatar, NcDivider, THEME_TOKEN,
-} from '@nulweld/ui';
+  NcButton, NcField, NcInput, NcDrawer, NcAvatar, NcDivider, THEME_TOKEN,
+} from '@nulweld/components';
 
 @Component()
 export class ProfileDrawer extends Component {
@@ -683,23 +686,23 @@ export class ProfileDrawer extends Component {
   render() {
     return (
       <>
-        <RcButton variant="outline" onClick={() => { this.open = true; }}>
+        <NcButton variant="outline" onClick={() => { this.open = true; }}>
           <NcAvatar name={this.displayName} size="xs" presence="online" />
           <span>Edit Profile</span>
-        </RcButton>
+        </NcButton>
 
         <NcDrawer
           open={this.open}
           title="Profile Settings"
           onClose={() => { this.open = false; }}
         >
-          <RcField label="Display Name" required>
-            <RcInput value={this.displayName} onInput={(e: any) => { this.displayName = e.target.value; }} />
-          </RcField>
+          <NcField label="Display Name" required>
+            <NcInput value={this.displayName} onInput={(e: any) => { this.displayName = e.target.value; }} />
+          </NcField>
           <NcDivider label="Appearance" spacing="md" />
-          <RcButton size="sm" variant="outline" onClick={() => this.theme.toggleTheme()}>
+          <NcButton size="sm" variant="outline" onClick={() => this.theme.toggleTheme()}>
             Current theme: {this.theme.theme.value}
-          </RcButton>
+          </NcButton>
         </NcDrawer>
       </>
     );
@@ -934,7 +937,386 @@ export class AppModule implements OnModuleInit, OnApplicationShutdown {
   },
 
   // =========================================================================
-  // 8. Middleware, Custom Guards, Interceptors, Pipes & Exception Filters (NEW!)
+  // 8. Backend Services, Providers & Scopes
+  // =========================================================================
+  {
+    slug: 'backend-services-di',
+    category: 'Full-Stack',
+    title: 'Backend Services, Providers & Scopes',
+    summary:
+      'Complete guide to @nulweld/server services and dependency injection: @Injectable(), constructor DI vs inject(), Scope.SINGLETON / TRANSIENT / REQUEST, scope-contagion rules, RequestContext ALS, custom providers, ModuleRef, forwardRef(), and testing overrides.',
+    icon: 'layers',
+    badge: 'Services & DI',
+    sections: [
+      {
+        id: 'authoring-services',
+        heading: 'Authoring Services (@Injectable, Constructor DI, inject() & defineService)',
+        paragraphs: [
+          'Backend services encapsulate domain logic, repository coordination, external API calls, and shared business rules. Register any service class inside a module’s `providers` array and expose it to importing modules via `exports`.',
+          '`@nulweld/server` supports **four interoperable injection styles** with zero `reflect-metadata`: TypeScript constructor parameter-type DI (lowered automatically by `@nulweld/server/register` and AOT builds), explicit `@Inject(TOKEN)` + `@Optional()` decorators, Angular-style synchronous `inject(Token, { optional?, defaultValue? })` in field initializers/constructors, and zero-compile `static inject = [...]` or `defineService()`.',
+        ],
+        code: {
+          title: 'server/billing.service.ts',
+          language: 'ts',
+          source: `import {
+  Injectable, Inject, Optional, Logger, ConfigService,
+  createToken, defineService, inject,
+} from '@nulweld/server';
+import { getRepositoryToken, type Repository } from '@nulweld/orm';
+import { InvoiceEntity } from './invoice.entity.ts';
+
+export const STRIPE_KEY = createToken<string>('STRIPE_KEY');
+export const TELEMETRY_CLIENT = createToken<{ track(ev: string): void }>('TELEMETRY_CLIENT');
+
+// 1. Class service combining constructor DI, @Inject/@Optional, and inject()
+@Injectable()
+export class BillingService {
+  private readonly logger = inject(Logger).child('BillingService');
+  private readonly config = inject(ConfigService);
+
+  constructor(
+    @Inject(getRepositoryToken(InvoiceEntity))
+    private readonly invoices: Repository<InvoiceEntity>,
+    @Inject(STRIPE_KEY)
+    private readonly stripeKey: string,
+    @Optional() @Inject(TELEMETRY_CLIENT)
+    private readonly telemetry?: { track(ev: string): void },
+  ) {}
+
+  async createInvoice(customerId: string, amountCents: number) {
+    const invoice = await this.invoices.save({
+      customerId,
+      amountCents,
+      currency: this.config.get('DEFAULT_CURRENCY') ?? 'EUR',
+    });
+    this.logger.info('Invoice created', { invoiceId: invoice.id, hasKey: Boolean(this.stripeKey) });
+    this.telemetry?.track('invoice.created');
+    return invoice;
+  }
+}
+
+// 2. Zero-compile functional factory service via defineService()
+export const ClockService = defineService({
+  name: 'ClockService',
+  setup() {
+    return { nowIso: () => new Date().toISOString() };
+  },
+});`,
+        },
+      },
+      {
+        id: 'provider-scopes',
+        heading: 'Provider Scopes: SINGLETON, TRANSIENT & REQUEST',
+        paragraphs: [
+          'Every provider in `@nulweld/server` has an explicit lifecycle scope configured via `@Injectable({ scope })`, `defineService({ scope, ... })`, or `{ provide, useClass/useFactory, scope }`.',
+          '`Scope.SINGLETON` (the default) creates one shared instance per application container and participates in all 5 module lifecycle hooks. `Scope.TRANSIENT` constructs a brand-new instance on every injection or `moduleRef.resolve()` call. `Scope.REQUEST` creates **one isolated instance per incoming HTTP request**, cached inside Node’s `AsyncLocalStorage` (`RequestContext`) and garbage-collected automatically when the request completes.',
+        ],
+        apiTable: [
+          {
+            api: 'Scope.SINGLETON',
+            signature: '@Injectable() (default)',
+            notes: 'One instance per container; runs onModuleInit -> onApplicationShutdown; zero per-request allocation.',
+          },
+          {
+            api: 'Scope.TRANSIENT',
+            signature: '@Injectable({ scope: Scope.TRANSIENT })',
+            notes: 'Fresh instance on every injection or await moduleRef.resolve(Token); never cached.',
+          },
+          {
+            api: 'Scope.REQUEST',
+            signature: '@Injectable({ scope: Scope.REQUEST })',
+            notes: 'One instance per HTTP request stored in RequestContext ALS; deduplicates concurrent async resolves in the same request.',
+          },
+          {
+            api: 'RequestContext (ALS)',
+            signature: 'inject(RequestContext) inside SINGLETON',
+            notes: 'Recommended anti-contagion alternative: O(1) per-request state inside stateless SINGLETON services.',
+          },
+        ],
+        callout: {
+          status: 'warning',
+          title: 'Strict Request-Scope Contagion Protection',
+          body: 'Injecting a `Scope.REQUEST` provider directly into a `Scope.SINGLETON` service or controller fails fast with `DI Scope Error` instead of silently leaking request state across users. From a `SINGLETON`, resolve per-request providers explicitly via `await this.moduleRef.resolve(MyRequestService)` (or use `RequestContext` ALS). A `Scope.REQUEST` provider or `@Injectable({ scope: Scope.REQUEST })` guard/interceptor/pipe can inject other `Scope.REQUEST` providers directly.',
+        },
+        code: {
+          title: 'server/request-scope.service.ts',
+          language: 'ts',
+          source: `import {
+  Injectable, Controller, Get, Scope, ModuleRef, RequestContext, inject,
+} from '@nulweld/server';
+
+// Fresh instance created on EVERY injection / resolve()
+@Injectable({ scope: Scope.TRANSIENT })
+export class CorrelationNonce {
+  readonly id = crypto.randomUUID();
+}
+
+// One isolated instance per HTTP request (cached in AsyncLocalStorage)
+@Injectable({ scope: Scope.REQUEST })
+export class RequestAuditBuffer {
+  private readonly reqCtx = inject(RequestContext);
+  private readonly events: string[] = [];
+
+  record(action: string) {
+    this.events.push(\`[\${this.reqCtx.requestId}] \${action}\`);
+  }
+
+  flush() {
+    return {
+      requestId: this.reqCtx.requestId,
+      tenantId: this.reqCtx.tenantId,
+      events: [...this.events],
+    };
+  }
+}
+
+// Another REQUEST-scoped provider CAN directly inject RequestAuditBuffer
+@Injectable({ scope: Scope.REQUEST })
+export class RequestCheckoutUnit {
+  constructor(private readonly audit: RequestAuditBuffer) {}
+
+  step(name: string) {
+    this.audit.record(name);
+    return this.audit.flush();
+  }
+}
+
+// SINGLETON controller resolves REQUEST / TRANSIENT providers cleanly via ModuleRef
+@Controller('/api/checkout')
+export class CheckoutController {
+  constructor(private readonly moduleRef: ModuleRef) {}
+
+  @Get('/trace')
+  async trace() {
+    const n1 = await this.moduleRef.resolve(CorrelationNonce);
+    const n2 = await this.moduleRef.resolve(CorrelationNonce); // n1.id !== n2.id
+
+    // Both resolves within the same HTTP request return the EXACT same RequestAuditBuffer!
+    const unit = await this.moduleRef.resolve(RequestCheckoutUnit);
+    const audit = await this.moduleRef.resolve(RequestAuditBuffer);
+    audit.record('controller.enter');
+
+    return {
+      transientDistinct: n1.id !== n2.id,
+      audit: unit.step('unit.complete'),
+    };
+  }
+}`,
+        },
+      },
+      {
+        id: 'request-context-als',
+        heading: 'Anti-Contagion Per-Request State with RequestContext (ALS)',
+        paragraphs: [
+          'In high-throughput APIs, keeping services `Scope.SINGLETON` and injecting the globally provided `RequestContext` avoids creating a fresh DI subgraph on every request. `RequestContext` wraps Node’s built-in `AsyncLocalStorage`, so every awaited database query, `EventBus` listener, and `Logger` call inside the same request automatically sees the exact same request metadata.',
+        ],
+        apiTable: [
+          {
+            api: 'reqCtx.requestId / traceId',
+            signature: 'readonly string | undefined',
+            notes: 'Propagated from X-Request-Id (or generated UUID) and automatically attached to logs & RFC 9457 errors.',
+          },
+          {
+            api: 'reqCtx.user / tenantId',
+            signature: 'getter / setter',
+            notes: 'Populated by AuthGuard or custom tenant guards; read safely anywhere downstream.',
+          },
+          {
+            api: 'reqCtx.signal',
+            signature: 'readonly AbortSignal | undefined',
+            notes: 'Aborts automatically if the client disconnects — forward straight into downstream fetch() or SQL calls.',
+          },
+          {
+            api: 'reqCtx.get(k) / set(k, v)',
+            signature: '(key: any, value?: any)',
+            notes: 'Per-request scratchpad Map (reqCtx.store) for caching decoded headers, flags, or request-local state.',
+          },
+        ],
+        code: {
+          title: 'server/tenant-context.service.ts',
+          language: 'ts',
+          source: `import { Injectable, RequestContext, Logger, inject } from '@nulweld/server';
+
+const FEATURE_FLAGS_KEY = Symbol('request.featureFlags');
+
+@Injectable() // Scope.SINGLETON — zero per-request allocation!
+export class UpstreamProxyService {
+  private readonly reqCtx = inject(RequestContext);
+  private readonly logger = inject(Logger).child('UpstreamProxy');
+
+  setFlags(flags: Set<string>) {
+    this.reqCtx.set(FEATURE_FLAGS_KEY, flags);
+  }
+
+  async fetchProfile(endpoint: string) {
+    const flags = this.reqCtx.get<Set<string>>(FEATURE_FLAGS_KEY);
+    this.logger.info('Calling upstream', {
+      tenantId: this.reqCtx.tenantId,
+      actor: this.reqCtx.user?.id,
+      betaEnabled: Boolean(flags?.has('beta')),
+    });
+
+    // Forward per-request AbortSignal so client disconnects cancel upstream I/O
+    const res = await fetch(endpoint, {
+      signal: this.reqCtx.signal,
+      headers: { 'X-Request-Id': this.reqCtx.requestId ?? '' },
+    });
+    return res.json();
+  }
+}`,
+        },
+      },
+      {
+        id: 'custom-providers',
+        heading: 'Custom Providers, Tokens & Dynamic Modules (forRoot / forRootAsync)',
+        paragraphs: [
+          'When wiring interfaces, configuration objects, async SDK clients, or swappable implementations, register custom providers behind a typed `createToken<T>()` Symbol. Modules stay strictly encapsulated: only tokens listed in `exports` (or declared in a `@Global()` module) are visible to consumers.',
+        ],
+        apiTable: [
+          {
+            api: 'Class shorthand',
+            signature: 'providers: [OrdersService]',
+            notes: 'Registers class under its own constructor token using its @Injectable({ scope }) metadata.',
+          },
+          {
+            api: 'ClassProvider',
+            signature: '{ provide: TOKEN, useClass: Impl, scope? }',
+            notes: 'Binds an implementation class behind an abstract class or Symbol token; supports per-registration scope override.',
+          },
+          {
+            api: 'ValueProvider',
+            signature: '{ provide: TOKEN, useValue: value }',
+            notes: 'Injects a static configuration object, constant, or pre-built mock instance.',
+          },
+          {
+            api: 'FactoryProvider',
+            signature: '{ provide: TOKEN, inject?, useFactory, scope? }',
+            notes: 'Supports sync or async factories, { token, optional: true } deps, and synchronous inject() inside useFactory.',
+          },
+          {
+            api: 'ExistingProvider',
+            signature: '{ provide: ALIAS, useExisting: TARGET }',
+            notes: 'Zero-overhead alias pointing to another visible provider token (cycle-checked at boot).',
+          },
+        ],
+        code: {
+          title: 'server/mailer.module.ts',
+          language: 'ts',
+          source: `import {
+  Module, Injectable, Inject, ConfigService, Scope, createToken,
+  type DynamicModule,
+} from '@nulweld/server';
+
+export interface MailerConfig { from: string; apiKey: string; }
+export const MAILER_CONFIG = createToken<MailerConfig>('MAILER_CONFIG');
+export const MAILER_TRANSPORT = createToken<{ send(to: string, body: string): Promise<void> }>('MAILER_TRANSPORT');
+export const AUDIT_HOOK = createToken<(msg: string) => void>('AUDIT_HOOK');
+export const PRIMARY_MAILER = createToken<MailerService>('PRIMARY_MAILER');
+
+@Injectable()
+export class MailerService {
+  constructor(
+    @Inject(MAILER_CONFIG) private readonly cfg: MailerConfig,
+    @Inject(MAILER_TRANSPORT) private readonly transport: { send(to: string, body: string): Promise<void> },
+  ) {}
+
+  sendWelcome(email: string) {
+    return this.transport.send(email, \`Welcome from \${this.cfg.from}\`);
+  }
+}
+
+@Module({})
+export class MailerModule {
+  static forRootAsync(opts: {
+    imports?: any[];
+    inject?: any[];
+    useFactory: (...args: any[]) => MailerConfig | Promise<MailerConfig>;
+    global?: boolean;
+  }): DynamicModule {
+    return {
+      module: MailerModule,
+      global: opts.global,
+      imports: opts.imports ?? [],
+      providers: [
+        { provide: MAILER_CONFIG, inject: opts.inject ?? [], useFactory: opts.useFactory },
+        {
+          provide: MAILER_TRANSPORT,
+          scope: Scope.SINGLETON,
+          inject: [MAILER_CONFIG, { token: AUDIT_HOOK, optional: true }],
+          useFactory: async (cfg: MailerConfig, audit?: (msg: string) => void) => ({
+            async send(to: string, body: string) {
+              audit?.(\`mail:\${cfg.from}->\${to}:\${body.length}b\`);
+            },
+          }),
+        },
+        MailerService,
+        { provide: PRIMARY_MAILER, useExisting: MailerService },
+      ],
+      // MAILER_CONFIG stays private to MailerModule!
+      exports: [MailerService, PRIMARY_MAILER],
+    };
+  }
+}`,
+        },
+      },
+      {
+        id: 'module-ref-cycles-testing',
+        heading: 'ModuleRef, forwardRef() Circular Dependencies & Testing Overrides',
+        paragraphs: [
+          'Use `ModuleRef` for dynamic runtime lookups: `moduleRef.get(Token, { strict?, optional? })` retrieves an already-initialized singleton synchronously (strictly respecting module encapsulation by default), whereas `await moduleRef.resolve(Token)` handles `Scope.REQUEST`, `Scope.TRANSIENT`, and async `useFactory` providers.',
+          'Break intentional circular references between two services (or two modules) with `forwardRef(() => Target)` — non-deferred cycles fail fast at boot with `CircularDependencyError`. In tests, swap any real service or token cleanly using `createTestingModule().overrideProvider(Token).useValue/useClass/useFactory(...)` without opening TCP ports.',
+        ],
+        code: {
+          title: 'server/services-advanced.test.ts',
+          language: 'ts',
+          source: `import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { Injectable, Inject, forwardRef, Scope, ModuleRef } from '@nulweld/server';
+import { createTestingModule } from '@nulweld/server/testing';
+
+// 1. Breaking a mutual circular dependency with forwardRef()
+@Injectable()
+export class AccountsService {
+  constructor(@Inject(forwardRef(() => BillingLedgerService)) private readonly ledger: BillingLedgerService) {}
+  tier(id: string) { return id.startsWith('ent_') ? 'enterprise' : 'standard'; }
+  balance(id: string) { return this.ledger.computeFor(id); }
+}
+
+@Injectable()
+export class BillingLedgerService {
+  constructor(@Inject(forwardRef(() => AccountsService)) private readonly accounts: AccountsService) {}
+  computeFor(id: string) { return this.accounts.tier(id) === 'enterprise' ? 5000 : 100; }
+}
+
+// 2. Socketless provider override & REQUEST-scope verification in node:test
+@Injectable({ scope: Scope.REQUEST })
+export class RequestTag {
+  readonly id = crypto.randomUUID();
+}
+
+describe('Backend Services & Scopes', () => {
+  it('resolves forwardRef cycles and overrides providers cleanly', async () => {
+    await using mod = await createTestingModule({
+      providers: [AccountsService, BillingLedgerService, RequestTag],
+    })
+      .overrideProvider(BillingLedgerService)
+      .useValue({ computeFor: () => 9999 })
+      .compile();
+
+    assert.equal(mod.get(AccountsService).balance('ent_1'), 9999);
+
+    const ref = mod.get(ModuleRef);
+    const t1 = await ref.resolve(RequestTag);
+    assert.ok(t1.id.length > 0);
+  });
+});`,
+        },
+      },
+    ],
+  },
+
+  // =========================================================================
+  // 9. Middleware, Custom Guards, Interceptors, Pipes & Exception Filters
   // =========================================================================
   {
     slug: 'middleware-guards-pipeline',
@@ -1535,8 +1917,8 @@ export const AdminConfig = AdminModule.forRoot({
         apiTable: [
           {
             api: 'nulweld init [dir]',
-            signature: '[--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--yes]',
-            notes: 'Scaffolds audit-clean apps/ + libs/ workspaces with nulweld.json, tsconfig.json, and consumer AI kit.',
+            signature: '[--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--agents all|universal,claude,cursor,copilot] [--yes]',
+            notes: 'Scaffolds audit-clean apps/ + libs/ workspaces with nulweld.json, tsconfig.json, and multi-agent consumer AI kit.',
           },
           {
             api: 'nulweld generate|g <app|lib|resource> <name>',
@@ -1623,26 +2005,35 @@ node packages/cli/nulweld.mjs build erp-api`,
           '`@nulweld/cli` embeds a complete JSON-RPC 2.0 Model Context Protocol server (`nulweld mcp`) with zero external SDKs. Agents query your live workspace graph, search documentation, look up all 775 `@nulweld/styles` design tokens, run security/boundary audits, check ORM migration status, and inspect running `/__devtools` API manifests directly.',
         ],
         apiTable: [
-          { api: 'nulweld_workspace_graph', signature: 'Read-only', notes: 'Returns projects, runtime tags, dependencies, and workspace boundary rules.' },
-          { api: 'nulweld_docs', signature: '{ query?, package? }', notes: 'Searches package AGENTS.md manuals and framework developer guides offline.' },
-          { api: 'nulweld_ui_tokens', signature: '{ query?, category? }', notes: 'Resolves exact Light & Dark CSS custom properties from @nulweld/styles/tokens.css.' },
-          { api: 'nulweld_audit', signature: '{ dir? }', notes: 'Runs zero-dependency, security, and browser/Node boundary audit returning structured JSON.' },
+          { api: 'nulweld_workspace_graph', signature: '{ affected?, base?, head? }', notes: 'Returns projects, runtime tags, dependencies, affected projects, and workspace boundary rules.' },
+          { api: 'nulweld_docs', signature: '{ topic?, includeTypes?, query? }', notes: 'Reads root/package AGENTS.md manuals (and optional index.d.ts declarations via includeTypes) offline.' },
+          { api: 'nulweld_ui_tokens', signature: '{ query?, kind?, limit? }', notes: 'Resolves all 38 @nulweld/components Nulweld Components (Nc*) with exact props and all 775 Light & Dark CSS tokens.' },
+          { api: 'nulweld_audit', signature: '{ project?, dir? }', notes: 'Runs zero-dependency, security, and browser/Node boundary audit returning structured JSON.' },
           { api: 'nulweld_db_status', signature: '{ config? }', notes: 'Reports applied and pending @nulweld/orm database migrations.' },
-          { api: 'nulweld_live_introspect', signature: '{ url? }', notes: 'Fetches live /__devtools/api/manifest.json (routes, schemas, ORM ER graph, DI modules).' },
-          { api: 'nulweld_generate', signature: 'Requires --allow-write', notes: 'Scaffolds apps, libs, or full-stack CRUD resources with --dry-run preview support.' },
+          { api: 'nulweld_live_introspect', signature: '{ url?, path?, section?, bearerToken? }', notes: 'Fetches live loopback /__devtools/api/manifest.json (routes, schemas, ORM ER graph, DI modules).' },
+          { api: 'nulweld_generate', signature: '{ generator, name, type?, render?, runtime?, project?, shared?, apply? }', notes: 'Dry-run preview by default (apply: false); setting apply: true writes scaffolded files and requires starting the MCP server with --allow-write.' },
         ],
       },
       {
         id: 'ai-kit-llms',
-        heading: 'Consumer AI Kit & Offline llms.txt Reference',
+        heading: 'Multi-Agent Consumer AI Kit & Offline llms.txt Reference',
         paragraphs: [
-          'Every project created by `nulweld init` includes `AGENTS.md`, `.agents/{rules,agents,skills}`, and `.mcp.json` pre-wired to `nulweld mcp`. Refresh existing projects anytime with `nulweld ai sync`, or regenerate this portal\'s machine-readable `/llms.txt` and `/llms-full.txt` bundles via `npm run sync:llms`.',
+          'Every project created by `nulweld init` scaffolds native rules and MCP configs for **all major coding agents** — `AGENTS.md` + `.agents/` + `.mcp.json` (Antigravity & Codex), `CLAUDE.md` + `.mcp.json` (Claude Code), `.cursor/rules/nulweld.mdc` + `.cursor/mcp.json` (Cursor), and `.github/copilot-instructions.md` + `.vscode/mcp.json` (VS Code / GitHub Copilot). Customize targets anytime with `--agents`, refresh existing files with `nulweld ai sync`, or regenerate `/llms.txt` and `/llms-full.txt` via `npm run sync:llms`.',
         ],
         code: {
           title: 'Terminal',
           language: 'bash',
-          source: `# Add or refresh consumer AI context (AGENTS.md, .agents/, .mcp.json)
+          source: `# Add missing multi-agent consumer AI context (Antigravity, Claude Code, Cursor, Copilot, Codex)
 npx nulweld ai init --strict-zero-dep
+
+# Or target specific coding agents only
+npx nulweld ai init --agents claude,cursor
+
+# Refresh existing AI context files & merge nulweld MCP config
+npx nulweld ai sync
+
+# Load the reusable multi-agent plugin bundle directly in Claude Code
+claude --plugin-dir ./plugins/nulweld
 
 # Start the zero-dependency stdio MCP server (opt-in --allow-write for generators)
 npx nulweld mcp --dir . --allow-write

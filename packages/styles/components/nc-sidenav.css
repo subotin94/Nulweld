@@ -1,0 +1,123 @@
+/* Nulweld Components (@nulweld/styles): nc-sidenav.css */
+@layer nc.reset, nc.tokens, nc.base, nc.components;
+
+@layer nc.components {
+  .nc-sidenav-container {
+    position: relative;
+    display: flex;
+    flex-direction: row;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    box-sizing: border-box;
+  }
+  .nc-sidenav-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: var(--sidenav-backdrop-z-index);
+    background: var(--sidenav-backdrop-color);
+    pointer-events: auto;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-sidenav-backdrop {
+      animation: nc-sidenav-backdrop-in var(--sidenav-transition-duration) var(--sidenav-transition-timing) both;
+    }
+  }
+  @keyframes nc-sidenav-backdrop-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  .nc-sidenav {
+    background: var(--sidenav-background);
+    color: var(--sidenav-text-color);
+    box-shadow: var(--sidenav-shadow);
+    overflow-y: hidden;
+    overflow-x: hidden;
+    box-sizing: border-box;
+    will-change: transform;
+    z-index: var(--sidenav-z-index);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-sidenav {
+      transition: transform var(--sidenav-transition-duration) var(--sidenav-transition-timing), width var(--sidenav-transition-duration) var(--sidenav-transition-timing);
+    }
+  }
+  .nc-sidenav-inner {
+    width: var(--nc-sidenav-width, var(--sidenav-width));
+    height: 100%;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-sidenav-inner {
+      transition: transform var(--sidenav-transition-duration) var(--sidenav-transition-timing);
+    }
+  }
+  .nc-sidenav.nc-sidenav-mode-side.nc-sidenav-start:not(.nc-sidenav-open) .nc-sidenav-inner {
+    transform: translateX(-100%);
+  }
+  .nc-sidenav.nc-sidenav-mode-side.nc-sidenav-end:not(.nc-sidenav-open) .nc-sidenav-inner {
+    transform: translateX(100%);
+  }
+  .nc-sidenav.nc-sidenav-mode-over, .nc-sidenav.nc-sidenav-mode-push {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: var(--sidenav-z-index);
+    width: var(--nc-sidenav-width, var(--sidenav-width));
+    flex: none;
+  }
+  .nc-sidenav.nc-sidenav-mode-over.nc-sidenav-start, .nc-sidenav.nc-sidenav-mode-push.nc-sidenav-start {
+    left: 0;
+    transform: translateX(-100%);
+    border-right: 1px solid var(--sidenav-border-color);
+  }
+  .nc-sidenav.nc-sidenav-mode-over.nc-sidenav-end, .nc-sidenav.nc-sidenav-mode-push.nc-sidenav-end {
+    right: 0;
+    transform: translateX(100%);
+    border-left: 1px solid var(--sidenav-border-color);
+  }
+  .nc-sidenav.nc-sidenav-mode-over.nc-sidenav-open, .nc-sidenav.nc-sidenav-mode-push.nc-sidenav-open {
+    transform: translateX(0);
+    box-shadow: var(--sidenav-shadow);
+  }
+  .nc-sidenav.nc-sidenav-mode-side {
+    position: relative;
+    flex: 0 0 auto;
+    width: var(--nc-sidenav-width, var(--sidenav-width));
+    overflow: hidden;
+  }
+  .nc-sidenav.nc-sidenav-mode-side.nc-sidenav-start {
+    order: 0;
+    border-right: 1px solid var(--sidenav-border-color);
+  }
+  .nc-sidenav.nc-sidenav-mode-side.nc-sidenav-end {
+    order: 2;
+    border-left: 1px solid var(--sidenav-border-color);
+  }
+  .nc-sidenav.nc-sidenav-mode-side:not(.nc-sidenav-open) {
+    width: 0;
+    border-color: transparent;
+  }
+  .nc-sidenav-content {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: auto;
+    order: 1;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-sidenav-content {
+      transition: margin-left var(--sidenav-transition-duration) var(--sidenav-transition-timing), margin-right var(--sidenav-transition-duration) var(--sidenav-transition-timing);
+    }
+  }
+  .nc-sidenav-container-push-open.nc-sidenav-container-push-start .nc-sidenav-content, .nc-sidenav-container-push-open.nc-sidenav-container-push-start > *:not(nc-sidenav):not(.nc-sidenav-backdrop) {
+    margin-left: var(--nc-sidenav-push-width, var(--sidenav-width));
+  }
+  .nc-sidenav-container-push-open.nc-sidenav-container-push-end .nc-sidenav-content, .nc-sidenav-container-push-open.nc-sidenav-container-push-end > *:not(nc-sidenav):not(.nc-sidenav-backdrop) {
+    margin-right: var(--nc-sidenav-push-width, var(--sidenav-width));
+  }
+}

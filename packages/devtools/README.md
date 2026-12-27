@@ -5,14 +5,14 @@
 - **0 External Dependencies** (`dependencies: {}`, `devDependencies: {}`, `engines.node >= 24.0.0`)
 - **Live Full-Stack Introspection** — reads real `@nulweld/server` routes, `@nulweld/schema` descriptors, `@nulweld/orm` entities & migrations, and the `ModuleContainer` DI graph directly at runtime
 - **Production-Safe by Default** — mounts zero controllers, zero routes, and zero middleware when `NODE_ENV === 'production'`
-- **Fluent Light & Dark Themes** — styled purely with `@nulweld/styles` CSS tokens (`.rc-theme-default` / `.rc-theme-dark`) and zero external CDNs
+- **Fluent Light & Dark Themes** — styled purely with `@nulweld/styles` CSS tokens (`.nc-theme-default` / `.nc-theme-dark`) and zero external CDNs
 
 ---
 
 ## Installation
 
 ```bash
-npm install @nulweld/devtools @nulweld/server @nulweld/web @nulweld/ui @nulweld/styles
+npm install @nulweld/devtools @nulweld/server @nulweld/web @nulweld/components @nulweld/styles
 # Optional peers (auto-discovered when installed):
 npm install @nulweld/orm @nulweld/schema
 ```
@@ -75,7 +75,7 @@ export const AppModule = defineModule({
 | --- | --- |
 | `GET <path>` | Serves the XSS-safe HTML5 shell loading the Nulweld UI Fluent Light/Dark Developer Portal (`client/app.js`, `client/devtools.css`, `@nulweld/styles`). |
 | `GET <path>/api/manifest.json` | Live introspection JSON returning `{ meta, personas, routes, routeGroups, orm, di }`. |
-| `GET <path>/assets/*` & `GET <path>/client/*` | Hardened static asset server exposing strictly allowlisted web files from `devtools/client`, `core`, `ui`, and `styles`. |
+| `GET <path>/assets/*` & `GET <path>/client/*` | Hardened static asset server exposing strictly allowlisted web files from `devtools/client`, `core`, `components`, and `styles`. |
 
 ---
 

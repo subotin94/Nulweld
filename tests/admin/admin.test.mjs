@@ -1403,8 +1403,8 @@ describe('@nulweld/admin — Fluent SPA HTML, Assets & Package Purity', () => {
       const tokensRes = await mod.request('/ops-admin/assets/tokens.css');
       assert.equal(tokensRes.status, 200);
       assert.match(tokensRes.headers.get('content-type') || '', /text\/css/);
-      assert.ok(tokensRes.text.includes('.rc-theme-default'));
-      assert.ok(tokensRes.text.includes('.rc-theme-dark'));
+      assert.ok(tokensRes.text.includes('.nc-theme-default'));
+      assert.ok(tokensRes.text.includes('.nc-theme-dark'));
       assert.ok(tokensRes.text.includes('--color-primary-default'));
 
       // Admin CSS

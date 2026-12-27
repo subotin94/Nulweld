@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { findWorkspaceRoot, resolveWorkspacePackageFile } from './utils.mjs';
+import { findWorkspaceRoot, isPathInside, resolveWorkspacePackageFile, validateSafeDiskPath } from './utils.mjs';
 import {
   GLYPHS,
   createStyler,
@@ -71,10 +71,13 @@ async function discoverModuleFiles(dirPath) {
     .sort((a, b) => path.basename(a).localeCompare(path.basename(b)));
 }
 
-async function loadMigrationsFromDir(migrationsDir) {
+async function loadMigrationsFromDir(migrationsDir, containmentRoot = null) {
   const files = await discoverModuleFiles(migrationsDir);
   const loaded = [];
   for (const file of files) {
+    if (containmentRoot && !validateSafeDiskPath(containmentRoot, file)) {
+      throw new Error(`Refusing migration file escaping workspace root: ${file}`);
+    }
     const mod = await importFreshModule(file);
     const stem = path.basename(file, path.extname(file));
     if (mod.default && typeof mod.default.up === 'function') {
@@ -92,10 +95,13 @@ async function loadMigrationsFromDir(migrationsDir) {
   return loaded;
 }
 
-async function loadSeedersFromDir(seedersDir) {
+async function loadSeedersFromDir(seedersDir, containmentRoot = null) {
   const files = await discoverModuleFiles(seedersDir);
   const loaded = [];
   for (const file of files) {
+    if (containmentRoot && !validateSafeDiskPath(containmentRoot, file)) {
+      throw new Error(`Refusing seeder file escaping workspace root: ${file}`);
+    }
     const mod = await importFreshModule(file);
     const stem = path.basename(file, path.extname(file));
     if (Array.isArray(mod.default)) {
@@ -128,15 +134,30 @@ async function loadOrmConfig({
   loadMigrations = true,
   loadSeeders = true,
 } = {}) {
+  const resolvedCwd = path.resolve(cwd);
+  const resolvedWsRoot = workspaceRoot ? path.resolve(workspaceRoot) : null;
+  const containmentRoot =
+    resolvedWsRoot && isPathInside(resolvedWsRoot, resolvedCwd)
+      ? resolvedWsRoot
+      : resolvedWsRoot
+        ? resolvedCwd
+        : null;
+
   let configPath = null;
   if (config) {
-    configPath = path.resolve(cwd, config);
+    configPath = path.resolve(resolvedCwd, config);
+    if (containmentRoot && !validateSafeDiskPath(containmentRoot, configPath)) {
+      throw new Error(`Refusing ORM config path escaping workspace root: ${config}`);
+    }
     if (!fs.existsSync(configPath) || !fs.statSync(configPath).isFile()) {
       throw new Error(`ORM config file does not exist: ${configPath}`);
     }
   } else {
     for (const candidate of DEFAULT_ORM_CONFIG_FILES) {
-      const full = path.resolve(cwd, candidate);
+      const full = path.resolve(resolvedCwd, candidate);
+      if (containmentRoot && !validateSafeDiskPath(containmentRoot, full)) {
+        continue;
+      }
       if (fs.existsSync(full) && fs.statSync(full).isFile()) {
         configPath = full;
         break;
@@ -151,7 +172,7 @@ async function loadOrmConfig({
   }
 
   const configDir = path.dirname(configPath);
-  const rootDir = workspaceRoot ? path.resolve(workspaceRoot) : findWorkspaceRoot(configDir);
+  const rootDir = resolvedWsRoot || findWorkspaceRoot(configDir);
   const registerPath = resolveWorkspacePackageFile(rootDir, 'server', 'register.mjs');
   if (registerPath && fs.existsSync(registerPath)) {
     await import(pathToFileURL(registerPath).href);
@@ -202,6 +223,17 @@ async function loadOrmConfig({
   const migrationsDir = resolveRel(meta.migrationsDir, path.join(configDir, 'migrations'));
   const snapshotPath = resolveRel(meta.snapshotPath, path.join(configDir, '.nulweld-orm-snapshot.json'));
   const seedersDir = resolveRel(meta.seedersDir, path.join(configDir, 'seeders'));
+  if (containmentRoot) {
+    if (!validateSafeDiskPath(containmentRoot, migrationsDir)) {
+      throw new Error(`Refusing migrationsDir escaping workspace root: ${migrationsDir}`);
+    }
+    if (!validateSafeDiskPath(containmentRoot, snapshotPath)) {
+      throw new Error(`Refusing snapshotPath escaping workspace root: ${snapshotPath}`);
+    }
+    if (!validateSafeDiskPath(containmentRoot, seedersDir)) {
+      throw new Error(`Refusing seedersDir escaping workspace root: ${seedersDir}`);
+    }
+  }
   const entities = Array.isArray(meta.entities) ? meta.entities : dataSource.entities || [];
 
   const migrations = [];
@@ -211,7 +243,7 @@ async function loadOrmConfig({
       : Array.isArray(dataSource.migrations)
         ? dataSource.migrations
         : [];
-    const dirMigrations = await loadMigrationsFromDir(migrationsDir);
+    const dirMigrations = await loadMigrationsFromDir(migrationsDir, containmentRoot);
     const seenMigNames = new Set();
     for (const m of [...inlineMigrations, ...dirMigrations]) {
       if (!m || !m.name || seenMigNames.has(m.name)) continue;
@@ -224,7 +256,7 @@ async function loadOrmConfig({
   let seeders = [];
   if (loadSeeders) {
     const inlineSeeders = Array.isArray(meta.seeders) ? meta.seeders : [];
-    const dirSeeders = await loadSeedersFromDir(seedersDir);
+    const dirSeeders = await loadSeedersFromDir(seedersDir, containmentRoot);
     seeders = [...inlineSeeders, ...dirSeeders];
   }
 

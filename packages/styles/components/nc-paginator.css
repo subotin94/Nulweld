@@ -1,0 +1,71 @@
+/* Nulweld Components (@nulweld/styles): nc-paginator.css */
+@layer nc.reset, nc.tokens, nc.base, nc.components;
+
+@layer nc.components {
+  .nc-paginator {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    width: 100%;
+    gap: var(--paginator-gap);
+    padding: var(--paginator-padding);
+    font-family: var(--paginator-font-family);
+    font-size: var(--paginator-font-size);
+    background: var(--paginator-background);
+    border-top: 1px solid var(--paginator-border-color);
+  }
+  .nc-paginator-size {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-right: auto;
+  }
+  .nc-paginator-size-label {
+    color: var(--paginator-size-label-color);
+    white-space: nowrap;
+  }
+  .nc-paginator-range {
+    color: var(--paginator-range-color);
+    white-space: nowrap;
+  }
+  .nc-paginator-nav {
+    display: flex;
+    align-items: center;
+    gap: 0.125rem;
+    margin-left: auto;
+  }
+  .nc-paginator-ellipsis {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2rem;
+    height: 2rem;
+    color: var(--paginator-ellipsis-color);
+    pointer-events: none;
+    user-select: none;
+  }
+  @media (max-width: 600px) {
+    .nc-paginator {
+      justify-content: center;
+      row-gap: 0.5rem;
+    }
+    .nc-paginator-size {
+      flex-basis: 100%;
+      justify-content: center;
+      margin-right: 0;
+    }
+    .nc-paginator-size-label {
+      display: none;
+    }
+    .nc-paginator-range {
+      flex-basis: 100%;
+      text-align: center;
+    }
+    .nc-paginator-nav {
+      margin-left: 0;
+      overflow-x: auto;
+      max-width: 100%;
+      scrollbar-width: thin;
+    }
+  }
+}

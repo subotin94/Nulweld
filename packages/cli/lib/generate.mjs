@@ -44,7 +44,7 @@ export const BASE_BROWSER_IMPORTS = Object.freeze({
   '@nulweld/i18n': '/packages/i18n/index.js',
   '@nulweld/http': '/packages/http/index.js',
   '@nulweld/schema': '/packages/schema/index.js',
-  '@nulweld/ui': '/packages/ui/index.js',
+  '@nulweld/components': '/packages/components/index.js',
   '@nulweld/styles/': '/packages/styles/',
 });
 
@@ -124,7 +124,7 @@ export function buildFrontendAppFiles({
   };
 
   const indexHtml = `<!DOCTYPE html>
-<html lang="en" class="rc-theme-default">
+<html lang="en" class="nc-theme-default">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -215,21 +215,21 @@ body {
 
   const appTsx = `import { Component, Computed, Signal, createApp, inject } from '@nulweld/web';
 import {
-  RcBadge,
-  RcButton,
-  RcCard,
-  RcField,
-  RcInput,
-  RcLayout,
-  RcNavbar,
-  RcNavbarActions,
-  RcNavbarBrand,
-  RcNavbarSpacer,
-  RcToastHost,
+  NcBadge,
+  NcButton,
+  NcCard,
+  NcField,
+  NcInput,
+  NcLayout,
+  NcNavbar,
+  NcNavbarActions,
+  NcNavbarBrand,
+  NcNavbarSpacer,
+  NcToastHost,
   THEME_TOKEN,
   TOAST_TOKEN,
-  nulweldUI,
-} from '@nulweld/ui';
+  nulweldComponents,
+} from '@nulweld/components';
 
 function readValue(ev: unknown): string {
   if (typeof ev === 'string') return ev;
@@ -254,19 +254,19 @@ export class App extends Component {
     const { theme, toggleTheme } = this.themeSvc;
 
     return (
-      <RcLayout class="app-shell">
-        <RcNavbar>
-          <RcNavbarBrand>
+      <NcLayout class="app-shell">
+        <NcNavbar>
+          <NcNavbarBrand>
             <strong>${appName}</strong>
-          </RcNavbarBrand>
-          <RcNavbarSpacer />
-          <RcNavbarActions>
-            <RcBadge status="primary">Zero-Dep</RcBadge>
-            <RcButton variant="ghost" size="sm" onClick={() => toggleTheme()}>
+          </NcNavbarBrand>
+          <NcNavbarSpacer />
+          <NcNavbarActions>
+            <NcBadge status="primary">Zero-Dep</NcBadge>
+            <NcButton variant="ghost" size="sm" onClick={() => toggleTheme()}>
               {theme.value === 'dark' ? 'Light Theme' : 'Dark Theme'}
-            </RcButton>
-          </RcNavbarActions>
-        </RcNavbar>
+            </NcButton>
+          </NcNavbarActions>
+        </NcNavbar>
 
         <main class="app-main">
           <div class="hero-header">
@@ -274,21 +274,21 @@ export class App extends Component {
               <h1>Hello, {this.greetingName || 'Developer'}</h1>
               <p>Native .tsx, .scss, fine-grained Signals, and Fluent UI with zero dependencies.</p>
             </div>
-            <RcBadge status="success">Theme: {theme.value}</RcBadge>
+            <NcBadge status="success">Theme: {theme.value}</NcBadge>
           </div>
 
-          <RcCard title="Interactive Signals Counter">
+          <NcCard title="Interactive Signals Counter">
             <p>Edit the greeting or increment the signal counter to observe instant fine-grained updates.</p>
 
-            <RcField label="Greeting Name">
-              <RcInput
+            <NcField label="Greeting Name">
+              <NcInput
                 value={this.greetingName}
                 placeholder="Enter your name"
                 onInput={(ev: unknown) => {
                   this.greetingName = readValue(ev);
                 }}
               />
-            </RcField>
+            </NcField>
 
             <div class="counter-row">
               <span class="stat-pill">
@@ -297,7 +297,7 @@ export class App extends Component {
               <span class="stat-pill">
                 Doubled: <strong>{this.doubled}</strong>
               </span>
-              <RcButton
+              <NcButton
                 status="primary"
                 onClick={() => {
                   this.count += 1;
@@ -308,21 +308,21 @@ export class App extends Component {
                 }}
               >
                 Increment
-              </RcButton>
-              <RcButton
+              </NcButton>
+              <NcButton
                 variant="outline"
                 onClick={() => {
                   this.count = 0;
                 }}
               >
                 Reset
-              </RcButton>
+              </NcButton>
             </div>
-          </RcCard>
+          </NcCard>
         </main>
 
-        <RcToastHost />
-      </RcLayout>
+        <NcToastHost />
+      </NcLayout>
     );
   }
 }
@@ -331,7 +331,7 @@ if (typeof document !== 'undefined') {
   const mountEl = document.querySelector('#app');
   if (mountEl) {
     createApp(App)
-      .use(nulweldUI({ theme: 'default' }))
+      .use(nulweldComponents({ theme: 'default' }))
       .mount(mountEl);
   }
 }
@@ -340,11 +340,11 @@ if (typeof document !== 'undefined') {
   const testTs = `import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '@nulweld/web';
-import { nulweldUI } from '@nulweld/ui';
+import { nulweldComponents } from '@nulweld/components';
 import { App } from './app.tsx';
 
 test('${appName}: renders root component via SSR', () => {
-  const html = createApp(App).use(nulweldUI({ theme: 'default' })).renderToString();
+  const html = createApp(App).use(nulweldComponents({ theme: 'default' })).renderToString();
   assert.ok(html.includes('Hello, Nulweld'));
   assert.ok(html.includes('Interactive Signals Counter'));
 });
@@ -688,7 +688,7 @@ export class TaskEntity {
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from '@nulweld/web';
-import { nulweldUI } from '@nulweld/ui';
+import { nulweldComponents } from '@nulweld/components';
 `
     : isSpa
       ? `import fs from 'node:fs';
@@ -738,7 +738,7 @@ import { fileURLToPath } from 'node:url';
             }));
             const state = { tasks: serialized, initialPath: ctx.pathname };
             const html = createApp(FullstackApp)
-              .use(nulweldUI({ theme: 'default' }))
+              .use(nulweldComponents({ theme: 'default' }))
               .renderToString({ ssrState: state });
             return { html, state };
           },
@@ -1039,7 +1039,7 @@ export function buildFullstackWebAppFiles({
   };
 
   const indexHtml = `<!DOCTYPE html>
-<html lang="en" class="rc-theme-default">
+<html lang="en" class="nc-theme-default">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -1139,24 +1139,24 @@ body {
 } from '@nulweld/web';
 import { createTypedClient, HttpError } from '@nulweld/http';
 import {
-  RcAlert,
-  RcBadge,
-  RcButton,
-  RcCard,
-  RcCheckbox,
-  RcField,
-  RcInput,
-  RcLayout,
-  RcNavbar,
-  RcNavbarActions,
-  RcNavbarBrand,
-  RcNavbarSpacer,
-  RcSpinner,
-  RcToastHost,
+  NcAlert,
+  NcBadge,
+  NcButton,
+  NcCard,
+  NcCheckbox,
+  NcField,
+  NcInput,
+  NcLayout,
+  NcNavbar,
+  NcNavbarActions,
+  NcNavbarBrand,
+  NcNavbarSpacer,
+  NcSpinner,
+  NcToastHost,
   THEME_TOKEN,
   TOAST_TOKEN,
-  nulweldUI,
-} from '@nulweld/ui';
+  nulweldComponents,
+} from '@nulweld/components';
 import {
   CreateTaskSchema,
   type CreateTaskInput,
@@ -1280,78 +1280,78 @@ export class FullstackApp extends Component {
     const { theme, toggleTheme } = this.themeSvc;
 
     return (
-      <RcLayout class="fs-shell">
-        <RcNavbar>
-          <RcNavbarBrand>
+      <NcLayout class="fs-shell">
+        <NcNavbar>
+          <NcNavbarBrand>
             <strong>${webName}</strong>
-          </RcNavbarBrand>
-          <RcNavbarSpacer />
-          <RcNavbarActions>
-            <RcBadge status="primary">
+          </NcNavbarBrand>
+          <NcNavbarSpacer />
+          <NcNavbarActions>
+            <NcBadge status="primary">
               {this.completedCount}/{this.tasks.length} Done
-            </RcBadge>
-            <RcButton as="a" href="/__devtools" target="_blank" rel="noopener noreferrer" variant="ghost" size="sm">
+            </NcBadge>
+            <NcButton as="a" href="/__devtools" target="_blank" rel="noopener noreferrer" variant="ghost" size="sm">
               DevTools
-            </RcButton>
-            <RcButton variant="ghost" size="sm" onClick={() => toggleTheme()}>
+            </NcButton>
+            <NcButton variant="ghost" size="sm" onClick={() => toggleTheme()}>
               {theme.value === 'dark' ? 'Light' : 'Dark'}
-            </RcButton>
-          </RcNavbarActions>
-        </RcNavbar>
+            </NcButton>
+          </NcNavbarActions>
+        </NcNavbar>
 
         <main class="fs-main">
           {this.errorMessage ? (
-            <RcAlert status="danger" title="Request Error">
+            <NcAlert status="danger" title="Request Error">
               {this.errorMessage}
-            </RcAlert>
+            </NcAlert>
           ) : null}
 
-          <RcCard title="New Task">
+          <NcCard title="New Task">
             <form class="fs-form" onSubmit={this.handleCreate}>
               <div class="fs-form-input">
-                <RcField label="Task Title">
-                  <RcInput
+                <NcField label="Task Title">
+                  <NcInput
                     value={this.newTitle}
                     placeholder="Ship zero-dependency full-stack feature"
                     onInput={(ev: unknown) => {
                       this.newTitle = readValue(ev);
                     }}
                   />
-                </RcField>
+                </NcField>
               </div>
-              <RcButton type="submit" status="primary">
+              <NcButton type="submit" status="primary">
                 Add Task
-              </RcButton>
+              </NcButton>
             </form>
-          </RcCard>
+          </NcCard>
 
-          <RcCard title="Tasks">
+          <NcCard title="Tasks">
             {this.loading ? (
-              <RcSpinner message="Loading tasks..." />
+              <NcSpinner message="Loading tasks..." />
             ) : this.tasks.length === 0 ? (
               <p class="fs-empty">No tasks yet. Create your first task above.</p>
             ) : (
               <ul class="fs-task-list">
                 {this.tasks.map((task) => (
                   <li key={task.id} class={task.completed ? 'fs-task-row is-done' : 'fs-task-row'}>
-                    <RcCheckbox
+                    <NcCheckbox
                       checked={task.completed}
                       onChange={() => this.handleToggle(task)}
                     >
                       <span class="fs-task-title">{task.title}</span>
-                    </RcCheckbox>
-                    <RcButton variant="ghost" status="danger" size="sm" onClick={() => this.handleDelete(task)}>
+                    </NcCheckbox>
+                    <NcButton variant="ghost" status="danger" size="sm" onClick={() => this.handleDelete(task)}>
                       Delete
-                    </RcButton>
+                    </NcButton>
                   </li>
                 ))}
               </ul>
             )}
-          </RcCard>
+          </NcCard>
         </main>
 
-        <RcToastHost />
-      </RcLayout>
+        <NcToastHost />
+      </NcLayout>
     );
   }
 }
@@ -1360,7 +1360,7 @@ if (typeof document !== 'undefined') {
   const mountEl = document.querySelector('#app');
   if (mountEl) {
     createApp(FullstackApp)
-      .use(nulweldUI({ theme: 'default' }))
+      .use(nulweldComponents({ theme: 'default' }))
       .mount(mountEl, { hydrate: Boolean(getSsrState(undefined)) });
   }
 }
@@ -1369,12 +1369,12 @@ if (typeof document !== 'undefined') {
   const testTs = `import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '@nulweld/web';
-import { nulweldUI } from '@nulweld/ui';
+import { nulweldComponents } from '@nulweld/components';
 import { FullstackApp } from './app.tsx';
 
 test('${webName}: renders SSR state from shared contract', () => {
   const html = createApp(FullstackApp)
-    .use(nulweldUI({ theme: 'default' }))
+    .use(nulweldComponents({ theme: 'default' }))
     .renderToString({
       ssrState: {
         tasks: [{ id: '1', title: 'Workspace Task', completed: false, createdAt: '', updatedAt: '' }],
@@ -1421,15 +1421,20 @@ function assertNoSymlinkSegments(rootDir, targetPath) {
  */
 export function upsertTsconfigPaths(workspaceRoot, entries, { silent = false } = {}) {
   const tsconfigPath = path.join(workspaceRoot, 'tsconfig.json');
-  if (!fs.existsSync(tsconfigPath)) return false;
+  assertNoSymlinkSegments(workspaceRoot, tsconfigPath);
+  const safeTsconfigPath = validateSafeDiskPath(workspaceRoot, tsconfigPath);
+  if (!safeTsconfigPath) {
+    throw new Error(`Refusing to update tsconfig.json outside workspace root: ${tsconfigPath}`);
+  }
+  if (!fs.existsSync(safeTsconfigPath)) return false;
   let parsed;
   try {
-    parsed = JSON.parse(fs.readFileSync(tsconfigPath, 'utf8'));
+    parsed = JSON.parse(fs.readFileSync(safeTsconfigPath, 'utf8'));
   } catch (err) {
     if (!silent) {
       const aliases = Object.keys(entries || {}).join(', ');
       console.warn(
-        `[nulweld] Warning: Could not update ${toPosix(path.relative(workspaceRoot, tsconfigPath) || 'tsconfig.json')} automatically (${err.message} — JSONC comments or trailing commas are not auto-rewritten). Add path mappings manually${aliases ? ` for: ${aliases}` : ''}.`,
+        `[nulweld] Warning: Could not update ${toPosix(path.relative(workspaceRoot, safeTsconfigPath) || 'tsconfig.json')} automatically (${err.message} — JSONC comments or trailing commas are not auto-rewritten). Add path mappings manually${aliases ? ` for: ${aliases}` : ''}.`,
       );
     }
     return false;
@@ -1447,7 +1452,18 @@ export function upsertTsconfigPaths(workspaceRoot, entries, { silent = false } =
   for (const [alias, targets] of Object.entries(entries)) {
     parsed.compilerOptions.paths[alias] = targets;
   }
-  fs.writeFileSync(tsconfigPath, JSON.stringify(parsed, null, 2) + '\n', 'utf8');
+  assertNoSymlinkSegments(workspaceRoot, safeTsconfigPath);
+  const serialized = JSON.stringify(parsed, null, 2) + '\n';
+  const tmpPath = `${safeTsconfigPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    fs.writeFileSync(tmpPath, serialized, 'utf8');
+    fs.renameSync(tmpPath, safeTsconfigPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
   return true;
 }
 

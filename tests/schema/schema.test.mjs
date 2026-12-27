@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   s,
   SchemaValidationError,
@@ -1190,6 +1191,19 @@ describe('@nulweld/schema — Regression Tests (Verifier Audit Fixes)', () => {
     const strJs2 = s.string().min(2).max(10).length(5).toJsonSchema();
     assert.equal(strJs2.minLength, 5);
     assert.equal(strJs2.maxLength, 5);
+  });
+
+  it('index.d.ts has no ambient definite assignment assertions (TS1255)', () => {
+    const dtsSource = readFileSync(new URL('../../packages/schema/index.d.ts', import.meta.url), 'utf8');
+    const withoutComments = dtsSource
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\r\n]*/g, '');
+    const matches = withoutComments.match(/!\s*:/g) ?? [];
+    assert.deepEqual(
+      matches,
+      [],
+      'packages/schema/index.d.ts must not contain ambient definite assignment assertions (!:)',
+    );
   });
 });
 

@@ -1,0 +1,103 @@
+/* Nulweld Components (@nulweld/styles): nc-dialog.css */
+@layer nc.reset, nc.tokens, nc.base, nc.components;
+
+@layer nc.components {
+  .nc-dialog-backdrop {
+    background: var(--dialog-overlay-backdrop-color);
+  }
+  .nc-dialog {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    min-width: 20rem;
+    max-height: 85vh;
+    outline: none;
+    overflow: hidden;
+    background: var(--dialog-background);
+    color: var(--dialog-text-color);
+    border-radius: var(--dialog-border-radius);
+    box-shadow: var(--dialog-shadow);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-dialog {
+      animation: nc-dialog-enter var(--transition-duration-normal) cubic-bezier(0, 0, 0.2, 1);
+    }
+  }
+  @keyframes nc-dialog-enter {
+    from {
+      opacity: 0;
+      transform: scale(0.96) translateY(-12px);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1) translateY(0);
+    }
+  }
+  .nc-dialog-close-btn {
+    position: absolute;
+    top: 0.875rem;
+    right: 0.875rem;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 2rem;
+    height: 2rem;
+    padding: 0;
+    background: transparent;
+    border: none;
+    border-radius: var(--radius-md);
+    cursor: pointer;
+    color: var(--dialog-close-color);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-dialog-close-btn {
+      transition: background var(--transition-duration-fast) var(--transition-timing), color var(--transition-duration-fast) var(--transition-timing);
+    }
+  }
+  .nc-dialog-close-btn:hover {
+    background: var(--dialog-close-hover-background);
+    color: var(--dialog-close-hover-color);
+  }
+  .nc-dialog-close-btn:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: var(--focus-ring-offset);
+  }
+  .nc-dialog > *:not(.nc-dialog-close-btn) {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
+  }
+  [ncDialogTitle], .nc-dialog-title {
+    display: block;
+    padding: var(--dialog-header-padding);
+    padding-right: 3.25rem;
+    font-size: var(--dialog-title-font-size);
+    font-weight: var(--dialog-title-font-weight);
+    color: var(--dialog-text-color);
+    margin: 0;
+    border-bottom: 1px solid var(--dialog-border-color);
+    line-height: 1.4;
+  }
+  [ncDialogContent], .nc-dialog-content {
+    display: block;
+    padding: var(--dialog-body-padding);
+    overflow-y: auto;
+    flex: 1 1 auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  [ncDialogActions], .nc-dialog-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--spacing-sm);
+    padding: var(--dialog-actions-padding);
+    border-top: 1px solid var(--dialog-border-color);
+    flex-shrink: 0;
+  }
+  [ncDialogActions].nc-dialog-actions-start, .nc-dialog-actions.nc-dialog-actions-start {
+    justify-content: flex-start;
+  }
+}

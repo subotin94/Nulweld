@@ -1,23 +1,24 @@
 # Nulweld v0.1.0
 
-> 100% zero-dependency, native-ESM full-stack web application framework for Node 24+ and modern browsers: native .tsx & .scss, Signals & class decorators, 38 Fluent UI components (30 Rc* + 8 Nc*), isomorphic schema + class-validator DTOs, standalone Data Mapper ORM, NestJS-inspired backend, DevTools, Admin panel, Nx-class workspace CLI, and built-in MCP server (`nulweld mcp`).
+> 100% zero-dependency, native-ESM full-stack web application framework for Node 24+ and modern browsers: native .tsx & .scss, Signals & class decorators, 38 Nulweld Components (Nc*), isomorphic schema + class-validator DTOs, standalone Data Mapper ORM, NestJS-inspired backend, DevTools, Admin panel, Nx-class workspace CLI, and built-in MCP server (`nulweld mcp`).
 
 ## Key Principles for AI Agents
 
 - **Zero external dependencies** in core packages; use `@nulweld/*` packages directly instead of React, NestJS, TypeORM, Zod, Axios, or Tailwind.
 - **Frontend ergonomics:** Use `@Component()`, `@Signal()`, `@Computed()`, `@Effect()` or `signal()`/`computed()`/`effect()` from `@nulweld/web` (never React-style `use*` prefixes).
-- **Styling:** Use the 38 `@nulweld/ui` components (30 Resolve `Rc*` + 8 Nulweld-native `Nc*`) and `var(--...)` tokens from `@nulweld/styles/tokens.css` in `.scss` for automatic Light/Dark theme parity.
+- **Styling:** Use the 38 Nulweld Components (`Nc*`) from `@nulweld/components` and `var(--...)` tokens from `@nulweld/styles/tokens.css` in `.scss` for automatic Light/Dark theme parity.
 - **Runtime boundaries:** Browser apps (`runtime: browser`, `.tsx`) never import `node:*` or `@nulweld/{orm,server,admin,devtools}`; shared DTOs belong in `runtime: isomorphic` libraries under `libs/`.
-- **Live Agent Tooling:** Run `nulweld mcp` (stdio MCP server), `nulweld audit --json`, `nulweld lint --json`, `nulweld graph --format json`, `nulweld db:status --json`, and `nulweld ai init` inside consumer workspaces.
+- **Live Agent Tooling:** Run `nulweld mcp` (stdio MCP server), `nulweld audit --json`, `nulweld lint --json`, `nulweld graph --format json`, `nulweld db:status --json`, and `nulweld ai init` / `nulweld ai sync` inside consumer workspaces.
 
 ## Essential Commands
 
 ```bash
-nulweld init my-app --preset fullstack --render ssr   # Scaffolds workspace + AGENTS.md + .agents/ + .mcp.json
+nulweld init my-app --preset fullstack --render ssr   # Scaffolds workspace + multi-agent AI configs (--agents all|universal,claude,cursor,copilot)
 nulweld g app <name> --type fullstack|frontend|backend
 nulweld g lib <name> --runtime isomorphic|browser|node
 nulweld g resource <name> --project <api-project>     # Full-stack vertical slice (DTO, @Entity, Service, Controller, Test)
-nulweld ai init                                       # Add or refresh consumer AI agent context in an existing workspace
+nulweld ai init [--agents claude,cursor]              # Add missing multi-agent AI context files (AGENTS.md, CLAUDE.md, .cursor/, Copilot, MCP)
+nulweld ai sync                                       # Refresh existing AI context files & merge nulweld MCP config
 nulweld mcp                                           # Start built-in zero-dep MCP server (docs, tokens, graph, audit, DevTools)
 nulweld audit --json                                  # Machine-readable security, token & boundary verification
 nulweld db:generate <name> && nulweld db:migrate
@@ -29,9 +30,10 @@ nulweld db:generate <name> && nulweld db:migrate
 - [Core Signals, Components & Primitives](/docs/core-signals)
 - [Frontend DI, Context & Custom Plugins](/docs/frontend-di-plugins)
 - [Router Guards, i18n & Typed HTTP RPC](/docs/router-i18n-http)
-- [UI Library, Nc* Components & Fluent Tokens](/docs/ui-design-system)
+- [Nulweld Components (Nc*) & Fluent Tokens](/docs/ui-design-system)
 - [Isomorphic Schema & DTO Validation](/docs/schema-validation)
 - [Backend Server Kernel & DI Modules](/docs/server-kernel)
+- [Backend Services, Providers & Scopes](/docs/backend-services-di)
 - [Middleware, Custom Guards, Pipes & Filters](/docs/middleware-guards-pipeline)
 - [Auth, Security, Realtime & Testing](/docs/auth-security-realtime)
 - [Data Mapper ORM, Scopes & Migrations](/docs/orm-database)
@@ -48,7 +50,7 @@ nulweld db:generate <name> && nulweld db:migrate
 - **@nulweld/schema** (`packages/schema/AGENTS.md`): Isomorphic fluent schemas + class-validator / class-transformer DTOs + Standard Schema v1
 - **@nulweld/orm** (`packages/orm/AGENTS.md`): Data Mapper ORM (@Entity, Repository, QueryBuilder, Migrations, SQLite/PG/MySQL drivers)
 - **@nulweld/server** (`packages/server/AGENTS.md`): NestJS-inspired Node 24 DI/Modules, Auth, RBAC, WebSockets, SSE, WebAppModule SSR/SPA
-- **@nulweld/ui** (`packages/ui/AGENTS.md`): 38 Fluent UI components (30 Resolve Rc* + 8 Nulweld-native Nc*) styled by @nulweld/styles
+- **@nulweld/components** (`packages/components/AGENTS.md`): 38 Fluent Nulweld Components (Nc*) styled by @nulweld/styles
 - **@nulweld/styles** (`packages/styles/AGENTS.md`): 775 Fluent Light/Dark design tokens & 30 component stylesheets
 - **@nulweld/devtools** (`packages/devtools/AGENTS.md`): Opt-in API Explorer, ORM Entity Graph & DI Inspector (/__devtools)
 - **@nulweld/admin** (`packages/admin/AGENTS.md`): Opt-in RBAC-protected Fluent Admin Panel (/admin)

@@ -17,7 +17,7 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 - `packages/cli/lib/affected.mjs` — Git change detection & reverse-graph affected project computation (`getChangedFiles`, `computeAffectedProjects`).
 - `packages/cli/lib/runner.mjs` — Workspace DAG task runner (`runTarget`, `runMany`, `runAffected`, `discoverProjectTestFiles`) with bounded parallelism and `.nulweld/cache` integration.
 - `packages/cli/lib/generate.mjs` — Workspace project & CRUD vertical-slice generators (`generateProject`, `buildResourceFiles` for `app` [`frontend`/`backend`/`fullstack`], `lib` [`isomorphic`/`browser`/`node`], and `resource`, updating `tsconfig.json` `paths` automatically and supporting `--dry-run`).
-- `packages/cli/lib/ai.mjs` — Consumer AI & agent kit generator (`buildConsumerAiFiles`, `initConsumerAi`) scaffolding `AGENTS.md`, `.agents/{rules,agents,skills}`, `.mcp.json`, and optional strict zero-dep hooks into consumer workspaces.
+- `packages/cli/lib/ai.mjs` — Multi-agent consumer AI kit generator (`buildConsumerAiFiles`, `initConsumerAi`, `normalizeAiTargets`, `VALID_AI_TARGETS`) scaffolding `AGENTS.md` + `.agents/{rules,agents,skills}` + `.mcp.json` (Antigravity/Codex), `CLAUDE.md` (Claude Code), `.cursor/rules/nulweld.mdc` + `.cursor/mcp.json` (Cursor), `.github/copilot-instructions.md` + `.vscode/mcp.json` (VS Code / GitHub Copilot), non-destructive JSON config merging, and optional strict zero-dep hooks (`.agents/hooks.json` + `.claude/settings.json`).
 - `packages/cli/lib/mcp.mjs` — Built-in zero-dependency stdio JSON-RPC 2.0 MCP server (`createNulweldMcpHandler`, `startMcpServer`) exposing `nulweld_workspace_graph`, `nulweld_docs`, `nulweld_ui_tokens`, `nulweld_audit`, `nulweld_db_status`, `nulweld_live_introspect`, and `nulweld_generate`.
 - `packages/cli/lib/dev-server.mjs` — Backend server runner (`startBackendServer`), port probe (`checkPortAvailable`), graph-aware file watcher (`createWorkspaceWatcher`), origin-pinned HTTP & WebSocket TCP/TLS reverse proxy, and full-stack dev server (`startDevServer`) mounting `/packages/*`, `/libs/*`, `/vendor/*`, and `/__npm/*`.
 - `packages/cli/lib/watcher.mjs` — Multi-app workspace dev orchestrator (`startWorkspaceDev`, `parseDevTargetSpec`, `attachInteractiveShortcuts`) with `--all`, `project:port`, backend deduplication, port-collision warning+skip (no auto-port), unified startup card, multiplexed log prefixing, and Vite TTY keyboard shortcuts.
@@ -32,12 +32,12 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 
 ## CLI Commands
 
-- `nulweld init [dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--scope <scope>] [--no-ai] [--no-mcp] [--strict-zero-dep] [--yes] [--force]`
-  - Always scaffolds a structured zero-dependency `apps/` + `libs/` Nulweld workspace with `nulweld.json`, `project.json`, `tsconfig.json`, consumer AI kit (`AGENTS.md`, `.agents/`, `.mcp.json`), tokens-only SCSS, and collocated tests passing `auditProject` with 0 violations.
+- `nulweld init [dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--scope <scope>] [--agents all|universal,claude,cursor,copilot] [--no-ai] [--no-mcp] [--strict-zero-dep] [--yes] [--force]`
+  - Always scaffolds a structured zero-dependency `apps/` + `libs/` Nulweld workspace with `nulweld.json`, `project.json`, `tsconfig.json`, multi-agent consumer AI kit (`AGENTS.md`, `.agents/`, `CLAUDE.md`, `.cursor/`, `.github/copilot-instructions.md`, `.vscode/mcp.json`, `.mcp.json`), tokens-only SCSS, and collocated tests passing `auditProject` with 0 violations.
 - `nulweld generate|g app <name> [--type frontend|backend|fullstack] [--render spa|ssr|api-only] [--scope <tag>] [--port 4200] [--api-port 3000] [--dry-run] [--json]`
 - `nulweld generate|g lib <name> [--runtime isomorphic|browser|node] [--scope <tag>] [--import-path <alias>] [--dry-run] [--json]`
 - `nulweld generate|g resource <name> [--project <api-app>] [--shared <isomorphic-lib>] [--dry-run] [--force] [--json]`
-- `nulweld ai [init|sync] [--dir .] [--force] [--no-mcp] [--strict-zero-dep] [--json]`
+- `nulweld ai [init|sync] [--dir .] [--agents all|universal,claude,cursor,copilot] [--force] [--no-mcp] [--strict-zero-dep] [--json]`
 - `nulweld mcp [--dir .] [--allow-write]`
 - `nulweld run <project>:<target> [--skip-cache] [--parallel N]`
 - `nulweld run-many -t <target> [--projects a,b] [--exclude c] [--parallel N] [--skip-cache]`
@@ -61,7 +61,10 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 
 ## Programmatic Exports (`packages/cli/nulweld.mjs`)
 
-- `initProject({ dir, template, render, name, force, silent })` / `promptInitOptions(...)`
+- `initProject({ dir, preset, template, render, name, scope, ai, agents, mcp, strictZeroDep, force, silent })` / `promptInitOptions(...)`
+- `generateProject({ generator, name, appType, render, runtime, scope, importPath, project, shared, port, apiPort, dir, dryRun, force, silent })` / `buildResourceFiles({ resourceName, targetProject, sharedLib })`
+- `buildConsumerAiFiles({ pkgName, scope, preset, renderMode, projects, agents, targets, includeMcp, strictZeroDep })` / `initConsumerAi({ dir, agents, targets, force, includeMcp, strictZeroDep, silent })` / `normalizeAiTargets(raw)` / `VALID_AI_TARGETS`
+- `createNulweldMcpHandler({ cwd, allowWrite })` / `startMcpServer({ cwd, allowWrite, input, output })`
 - `startWorkspaceDev({ targets, all, host, port, apiPort, proxy, api, ssr, decorators, verbose, silent, interactive, workspaceRoot, cwd })`
 - `createWorkspaceWatcher({ workspaceRoot, frontends, backends, debounceMs, logger, prefixer, silent, verbose, onEvent })`
 - `checkPortAvailable(host, port)` / `parseDevTargetSpec(raw)`

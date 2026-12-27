@@ -13,7 +13,8 @@
       "default": "./index.js"
     },
     "./README.md": "./README.md",
-    "./AGENTS.md": "./AGENTS.md"
+    "./AGENTS.md": "./AGENTS.md",
+    "./package.json": "./package.json"
   },
   "files": [
     "index.js",
@@ -28,6 +29,18 @@
   "devDependencies": {},
   "peerDependencies": {
     "@nulweld/web": "^0.1.0"
+  },
+  "homepage": "https://nulweld.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_git/Nulweld",
+    "directory": "packages/router"
+  },
+  "bugs": {
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_workitems"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "keywords": [
     "nulweld",

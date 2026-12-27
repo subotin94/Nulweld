@@ -44,7 +44,8 @@ const DOC_TOPICS = Object.freeze(
     schema: { folder: 'schema', npmName: 'schema', title: '@nulweld/schema (Fluent & class-validator DTOs)' },
     orm: { folder: 'orm', npmName: 'orm', title: '@nulweld/orm (Data Mapper ORM, QueryBuilder, Migrations)' },
     server: { folder: 'server', npmName: 'server', title: '@nulweld/server (NestJS-inspired Node 24 Server)' },
-    ui: { folder: 'ui', npmName: 'ui', title: '@nulweld/ui (30 Fluent UI Components)' },
+    components: { folder: 'components', npmName: 'components', title: '@nulweld/components (38 Fluent Nulweld Components)' },
+    ui: { folder: 'components', npmName: 'components', title: '@nulweld/components (38 Fluent Nulweld Components)' },
     styles: { folder: 'styles', npmName: 'styles', title: '@nulweld/styles (775 Fluent Tokens & CSS)' },
     admin: { folder: 'admin', npmName: 'admin', title: '@nulweld/admin (RBAC Admin Panel)' },
     devtools: { folder: 'devtools', npmName: 'devtools', title: '@nulweld/devtools (Live API/ORM/DI Explorer)' },
@@ -61,30 +62,59 @@ const CANONICAL_TOPICS = [
   'schema',
   'orm',
   'server',
-  'ui',
+  'components',
   'styles',
   'admin',
   'devtools',
   'cli',
 ];
 
+function hasAnyEntryOnDisk(diskPath) {
+  try {
+    fs.lstatSync(diskPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function resolveNulweldPackageDir(workspaceRoot, folder, npmName) {
   const candidates = [];
   if (workspaceRoot) {
-    if (folder) candidates.push(path.join(workspaceRoot, 'packages', folder));
-    if (npmName) candidates.push(path.join(workspaceRoot, 'node_modules', '@nulweld', npmName));
+    if (folder) candidates.push({ dir: path.join(workspaceRoot, 'packages', folder), anchorRoot: workspaceRoot, isWorkspaceAnchored: true });
+    if (npmName) candidates.push({ dir: path.join(workspaceRoot, 'node_modules', '@nulweld', npmName), anchorRoot: workspaceRoot, isWorkspaceAnchored: true });
   }
-  if (folder) candidates.push(path.join(CLI_PACKAGES_DIR, folder));
-  if (npmName) candidates.push(path.resolve(CLI_PACKAGE_DIR, '..', npmName));
+  if (folder) candidates.push({ dir: path.join(CLI_PACKAGES_DIR, folder), anchorRoot: CLI_PACKAGES_DIR, isWorkspaceAnchored: false });
+  if (npmName) candidates.push({ dir: path.resolve(CLI_PACKAGE_DIR, '..', npmName), anchorRoot: path.resolve(CLI_PACKAGE_DIR, '..'), isWorkspaceAnchored: false });
 
-  for (const dir of candidates) {
+  for (const { dir, anchorRoot, isWorkspaceAnchored } of candidates) {
+    if (!hasAnyEntryOnDisk(dir)) continue;
+    const safeDir = validateSafeDiskPath(anchorRoot, dir);
+    if (!safeDir) {
+      if (isWorkspaceAnchored) {
+        return { pkgDir: null, blocked: true };
+      }
+      continue;
+    }
     try {
-      if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
-        return dir;
+      if (fs.existsSync(safeDir) && fs.statSync(safeDir).isDirectory()) {
+        return { pkgDir: safeDir, blocked: false };
       }
     } catch {}
   }
-  return null;
+  return { pkgDir: null, blocked: false };
+}
+
+function readSafeDocFile(anchorRoot, filePath) {
+  if (!hasAnyEntryOnDisk(filePath)) return { found: false, blocked: false, content: '' };
+  const safePath = validateSafeDiskPath(anchorRoot, filePath);
+  if (!safePath) return { found: false, blocked: true, content: '' };
+  try {
+    if (!fs.statSync(safePath).isFile()) return { found: false, blocked: false, content: '' };
+    return { found: true, blocked: false, path: safePath, content: fs.readFileSync(safePath, 'utf8') };
+  } catch {
+    return { found: false, blocked: false, content: '' };
+  }
 }
 
 function readPackageDoc(workspaceRoot, topicRaw, { includeTypes = false, query = '' } = {}) {
@@ -102,39 +132,63 @@ function readPackageDoc(workspaceRoot, topicRaw, { includeTypes = false, query =
 
   if (topicKey === 'overview') {
     const candidates = [
-      workspaceRoot ? path.join(workspaceRoot, 'AGENTS.md') : null,
-      path.resolve(CLI_PACKAGES_DIR, '..', 'AGENTS.md'),
-      path.join(CLI_PACKAGE_DIR, 'AGENTS.md'),
+      workspaceRoot ? { file: path.join(workspaceRoot, 'AGENTS.md'), anchorRoot: workspaceRoot, isWorkspaceAnchored: true } : null,
+      { file: path.resolve(CLI_PACKAGES_DIR, '..', 'AGENTS.md'), anchorRoot: path.resolve(CLI_PACKAGES_DIR, '..'), isWorkspaceAnchored: false },
+      { file: path.join(CLI_PACKAGE_DIR, 'AGENTS.md'), anchorRoot: CLI_PACKAGE_DIR, isWorkspaceAnchored: false },
     ].filter(Boolean);
-    for (const p of candidates) {
-      if (fs.existsSync(p)) {
-        sourcePath = p;
-        content = fs.readFileSync(p, 'utf8');
+    for (const { file, anchorRoot, isWorkspaceAnchored } of candidates) {
+      const readRes = readSafeDocFile(anchorRoot, file);
+      if (readRes.blocked) {
+        if (isWorkspaceAnchored) {
+          return { ok: false, error: 'Refusing documentation path escaping workspace root.' };
+        }
+        continue;
+      }
+      if (readRes.found) {
+        sourcePath = readRes.path;
+        content = readRes.content;
         break;
       }
     }
   } else {
-    const pkgDir = resolveNulweldPackageDir(workspaceRoot, entry.folder, entry.npmName);
+    const resolved = resolveNulweldPackageDir(workspaceRoot, entry.folder, entry.npmName);
+    if (resolved.blocked) {
+      return {
+        ok: false,
+        error: `Refusing documentation package directory escaping workspace root for topic "${topicKey}".`,
+      };
+    }
+    const pkgDir = resolved.pkgDir;
     if (!pkgDir) {
       return {
         ok: false,
         error: `Package directory for topic "${topicKey}" not found locally or in node_modules/@nulweld/.`,
       };
     }
-    const agentsPath = path.join(pkgDir, 'AGENTS.md');
-    const readmePath = path.join(pkgDir, 'README.md');
-    if (fs.existsSync(agentsPath)) {
-      sourcePath = agentsPath;
-      content = fs.readFileSync(agentsPath, 'utf8');
-    } else if (fs.existsSync(readmePath)) {
-      sourcePath = readmePath;
-      content = fs.readFileSync(readmePath, 'utf8');
+    const agentsRead = readSafeDocFile(pkgDir, path.join(pkgDir, 'AGENTS.md'));
+    if (agentsRead.blocked) {
+      return { ok: false, error: `Refusing documentation file escaping package root for topic "${topicKey}".` };
+    }
+    if (agentsRead.found) {
+      sourcePath = agentsRead.path;
+      content = agentsRead.content;
+    } else {
+      const readmeRead = readSafeDocFile(pkgDir, path.join(pkgDir, 'README.md'));
+      if (readmeRead.blocked) {
+        return { ok: false, error: `Refusing documentation file escaping package root for topic "${topicKey}".` };
+      }
+      if (readmeRead.found) {
+        sourcePath = readmeRead.path;
+        content = readmeRead.content;
+      }
     }
     if (includeTypes) {
-      const dtsPath = path.join(pkgDir, 'index.d.ts');
-      if (fs.existsSync(dtsPath)) {
-        const dts = fs.readFileSync(dtsPath, 'utf8');
-        content += `\n\n---\n\n## TypeScript Declarations (index.d.ts)\n\n\`\`\`ts\n${dts}\n\`\`\`\n`;
+      const dtsRead = readSafeDocFile(pkgDir, path.join(pkgDir, 'index.d.ts'));
+      if (dtsRead.blocked) {
+        return { ok: false, error: `Refusing type declaration file escaping package root for topic "${topicKey}".` };
+      }
+      if (dtsRead.found) {
+        content += `\n\n---\n\n## TypeScript Declarations (index.d.ts)\n\n\`\`\`ts\n${dtsRead.content}\n\`\`\`\n`;
       }
     }
   }
@@ -176,32 +230,329 @@ function readPackageDoc(workspaceRoot, topicRaw, { includeTypes = false, query =
   };
 }
 
+function skipDtsString(src, pos) {
+  const quote = src[pos];
+  pos++;
+  while (pos < src.length) {
+    const ch = src[pos];
+    if (ch === '\\') {
+      pos += 2;
+      continue;
+    }
+    pos++;
+    if (ch === quote) break;
+  }
+  return pos;
+}
+
+function skipDtsTrivia(src, pos) {
+  while (pos < src.length) {
+    const ch = src[pos];
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      pos++;
+      continue;
+    }
+    if (ch === '/' && src[pos + 1] === '/') {
+      pos += 2;
+      while (pos < src.length && src[pos] !== '\n') pos++;
+      continue;
+    }
+    if (ch === '/' && src[pos + 1] === '*') {
+      pos += 2;
+      while (pos < src.length && !(src[pos] === '*' && src[pos + 1] === '/')) pos++;
+      if (pos < src.length) pos += 2;
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
+
+function skipDtsBalanced(src, pos, openCh, closeCh) {
+  if (src[pos] !== openCh) return -1;
+  let depth = 1;
+  pos++;
+  while (pos < src.length && depth > 0) {
+    const ch = src[pos];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      pos = skipDtsString(src, pos);
+      continue;
+    }
+    if (ch === '/' && (src[pos + 1] === '/' || src[pos + 1] === '*')) {
+      pos = skipDtsTrivia(src, pos);
+      continue;
+    }
+    if (openCh === '<' && ch === '=' && src[pos + 1] === '>') {
+      pos += 2;
+      continue;
+    }
+    if (ch === openCh) depth++;
+    else if (ch === closeCh) depth--;
+    pos++;
+  }
+  return depth === 0 ? pos : -1;
+}
+
+function readDtsIdent(src, pos) {
+  const start = pos;
+  if (pos < src.length && /[A-Za-z_$]/.test(src[pos])) {
+    pos++;
+    while (pos < src.length && /[A-Za-z0-9_$]/.test(src[pos])) pos++;
+  }
+  return { value: src.slice(start, pos), next: pos };
+}
+
+function extractTopLevelInterfaceProps(body) {
+  const props = [];
+  let pos = 0;
+  const len = body.length;
+
+  while (pos < len) {
+    pos = skipDtsTrivia(body, pos);
+    while (pos < len && (body[pos] === ';' || body[pos] === ',')) {
+      pos++;
+      pos = skipDtsTrivia(body, pos);
+    }
+    if (pos >= len) break;
+
+    // Skip index signatures (`[key: string]: any`) and call signatures (`(...): ...`)
+    if (body[pos] !== '[' && body[pos] !== '(') {
+      let scan = pos;
+      let ident = readDtsIdent(body, scan);
+      if (ident.value === 'readonly') {
+        const afterRo = skipDtsTrivia(body, ident.next);
+        if (afterRo > ident.next && body[afterRo] !== ':' && body[afterRo] !== '?') {
+          scan = afterRo;
+          ident = readDtsIdent(body, scan);
+        }
+      }
+
+      let propName = null;
+      let afterName = scan;
+      if (ident.value) {
+        propName = ident.value;
+        afterName = ident.next;
+      } else if (body[scan] === "'" || body[scan] === '"') {
+        const strEnd = skipDtsString(body, scan);
+        propName = body.slice(scan + 1, strEnd - 1);
+        afterName = strEnd;
+      }
+
+      if (propName) {
+        let p = skipDtsTrivia(body, afterName);
+        if (body[p] === '?') {
+          p = skipDtsTrivia(body, p + 1);
+        }
+        const isConstructSig = propName === 'new' && (body[p] === '(' || body[p] === '<');
+        if (!isConstructSig && (body[p] === ':' || body[p] === '(' || body[p] === '<')) {
+          props.push(propName);
+          pos = p;
+        }
+      }
+    }
+
+    // Advance past the remainder of this member only terminating at nesting depth 0
+    let braceDepth = 0;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let angleDepth = 0;
+    let lastNonWs = '';
+
+    while (pos < len) {
+      const ch = body[pos];
+      if (ch === "'" || ch === '"' || ch === '`') {
+        pos = skipDtsString(body, pos);
+        lastNonWs = 'str';
+        continue;
+      }
+      if (ch === '/' && (body[pos + 1] === '/' || body[pos + 1] === '*')) {
+        pos = skipDtsTrivia(body, pos);
+        continue;
+      }
+      if (ch === '=' && body[pos + 1] === '>') {
+        pos += 2;
+        lastNonWs = '=>';
+        continue;
+      }
+      if (ch === '{') {
+        braceDepth++;
+        pos++;
+        lastNonWs = '{';
+        continue;
+      }
+      if (ch === '}') {
+        if (braceDepth > 0) braceDepth--;
+        pos++;
+        lastNonWs = '}';
+        continue;
+      }
+      if (ch === '(') {
+        parenDepth++;
+        pos++;
+        lastNonWs = '(';
+        continue;
+      }
+      if (ch === ')') {
+        if (parenDepth > 0) parenDepth--;
+        pos++;
+        lastNonWs = ')';
+        continue;
+      }
+      if (ch === '[') {
+        bracketDepth++;
+        pos++;
+        lastNonWs = '[';
+        continue;
+      }
+      if (ch === ']') {
+        if (bracketDepth > 0) bracketDepth--;
+        pos++;
+        lastNonWs = ']';
+        continue;
+      }
+      if (ch === '<') {
+        angleDepth++;
+        pos++;
+        lastNonWs = '<';
+        continue;
+      }
+      if (ch === '>') {
+        if (angleDepth > 0) angleDepth--;
+        pos++;
+        lastNonWs = '>';
+        continue;
+      }
+
+      const atTop = braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && angleDepth === 0;
+      if (atTop && (ch === ';' || ch === ',')) {
+        pos++;
+        break;
+      }
+      if (atTop && ch === '\n') {
+        const nextPos = skipDtsTrivia(body, pos + 1);
+        const rest = body.slice(nextPos);
+        const continues =
+          lastNonWs === ':' ||
+          lastNonWs === '|' ||
+          lastNonWs === '&' ||
+          lastNonWs === '=>' ||
+          lastNonWs === '=' ||
+          lastNonWs === '?' ||
+          /^(?:\||&|=>|:|\?)/.test(rest);
+        if (
+          !continues &&
+          /^(?:(?:readonly\s+)?[A-Za-z_$][A-Za-z0-9_$]*\s*\??\s*(?::|\(|<)|\[)/.test(rest)
+        ) {
+          pos = nextPos;
+          break;
+        }
+      }
+      if (!/\s/.test(ch)) {
+        lastNonWs = ch;
+      }
+      pos++;
+    }
+  }
+
+  return props;
+}
+
+function extractUiInterfaceProps(dts) {
+  const propsByName = new Map();
+  const len = dts.length;
+  let pos = 0;
+
+  while (pos < len) {
+    const ch = dts[pos];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      pos = skipDtsString(dts, pos);
+      continue;
+    }
+    if (ch === '/' && (dts[pos + 1] === '/' || dts[pos + 1] === '*')) {
+      pos = skipDtsTrivia(dts, pos);
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const kw = readDtsIdent(dts, pos);
+      pos = kw.next;
+      if (kw.value !== 'export') continue;
+
+      let p = skipDtsTrivia(dts, pos);
+      const kw2 = readDtsIdent(dts, p);
+      if (kw2.value !== 'interface') continue;
+
+      p = skipDtsTrivia(dts, kw2.next);
+      const ifaceIdent = readDtsIdent(dts, p);
+      if (!/^(?:Rc|Nc)[A-Za-z0-9_]+Props$/.test(ifaceIdent.value)) continue;
+
+      p = skipDtsTrivia(dts, ifaceIdent.next);
+      if (dts[p] === '<') {
+        const afterGeneric = skipDtsBalanced(dts, p, '<', '>');
+        if (afterGeneric === -1) continue;
+        p = skipDtsTrivia(dts, afterGeneric);
+      }
+
+      let angleDepth = 0;
+      let parenDepth = 0;
+      let bracketDepth = 0;
+      while (p < len) {
+        const c = dts[p];
+        if (c === "'" || c === '"' || c === '`') {
+          p = skipDtsString(dts, p);
+          continue;
+        }
+        if (c === '/' && (dts[p + 1] === '/' || dts[p + 1] === '*')) {
+          p = skipDtsTrivia(dts, p);
+          continue;
+        }
+        if (c === '=' && dts[p + 1] === '>') {
+          p += 2;
+          continue;
+        }
+        if (c === '<') angleDepth++;
+        else if (c === '>' && angleDepth > 0) angleDepth--;
+        else if (c === '(') parenDepth++;
+        else if (c === ')' && parenDepth > 0) parenDepth--;
+        else if (c === '[') bracketDepth++;
+        else if (c === ']' && bracketDepth > 0) bracketDepth--;
+        else if ((c === '{' || c === ';') && angleDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+          break;
+        }
+        p++;
+      }
+
+      if (dts[p] !== '{') continue;
+      const bodyEnd = skipDtsBalanced(dts, p, '{', '}');
+      if (bodyEnd === -1) continue;
+
+      const body = dts.slice(p + 1, bodyEnd - 1);
+      propsByName.set(ifaceIdent.value, extractTopLevelInterfaceProps(body));
+      pos = bodyEnd;
+      continue;
+    }
+    pos++;
+  }
+
+  return propsByName;
+}
+
 function parseUiComponentsAndTokens(workspaceRoot, { query = '', kind = 'all', limit = 60 } = {}) {
   const q = typeof query === 'string' ? query.trim().toLowerCase() : '';
   const maxItems = Math.max(1, Math.min(200, Number.isFinite(Number(limit)) ? Number(limit) : 60));
   const result = { query: q || null, components: [], tokens: [], totals: { components: 0, tokens: 0 } };
 
   if (kind === 'all' || kind === 'components') {
-    const uiDir = resolveNulweldPackageDir(workspaceRoot, 'ui', 'ui');
+    const uiResolved = resolveNulweldPackageDir(workspaceRoot, 'components', 'components');
+    const uiDir = uiResolved.pkgDir;
     if (uiDir) {
-      const dtsPath = path.join(uiDir, 'index.d.ts');
-      if (fs.existsSync(dtsPath)) {
-        const dts = fs.readFileSync(dtsPath, 'utf8');
-        const propsByName = new Map();
-        const ifaceRe = /export\s+interface\s+(Rc[A-Za-z0-9_]+Props)\s*(?:extends[^{]+)?\{([\s\S]*?)\n\}/g;
-        let m;
-        while ((m = ifaceRe.exec(dts)) !== null) {
-          const propNames = [];
-          const propRe = /^\s*(?:readonly\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\??\s*:/gm;
-          let pm;
-          while ((pm = propRe.exec(m[2])) !== null) {
-            propNames.push(pm[1]);
-          }
-          propsByName.set(m[1], propNames);
-        }
+      const dtsRead = readSafeDocFile(uiDir, path.join(uiDir, 'index.d.ts'));
+      if (dtsRead.found) {
+        const dts = dtsRead.content;
+        const propsByName = extractUiInterfaceProps(dts);
 
         const compNames = new Set();
-        const compRe = /export\s+(?:declare\s+)?(?:const|function|class)\s+(Rc[A-Za-z0-9_]+)\b/g;
+        const compRe = /export\s+(?:declare\s+)?(?:const|function|class)\s+(Nc[A-Za-z0-9_]+)\b/g;
+        let m;
         while ((m = compRe.exec(dts)) !== null) {
           compNames.add(m[1]);
         }
@@ -227,13 +578,14 @@ function parseUiComponentsAndTokens(workspaceRoot, { query = '', kind = 'all', l
   }
 
   if (kind === 'all' || kind === 'tokens') {
-    const stylesDir = resolveNulweldPackageDir(workspaceRoot, 'styles', 'styles');
+    const stylesResolved = resolveNulweldPackageDir(workspaceRoot, 'styles', 'styles');
+    const stylesDir = stylesResolved.pkgDir;
     if (stylesDir) {
-      const tokensPath = path.join(stylesDir, 'tokens.css');
-      if (fs.existsSync(tokensPath)) {
-        const css = fs.readFileSync(tokensPath, 'utf8');
+      const tokensRead = readSafeDocFile(stylesDir, path.join(stylesDir, 'tokens.css'));
+      if (tokensRead.found) {
+        const css = tokensRead.content;
         const tokenMap = new Map();
-        const darkIdx = css.indexOf('.rc-theme-dark');
+        const darkIdx = css.indexOf('.nc-theme-dark');
         const lightChunk = darkIdx !== -1 ? css.slice(0, darkIdx) : css;
         const darkChunk = darkIdx !== -1 ? css.slice(darkIdx) : '';
 
@@ -458,7 +810,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'nulweld_ui_tokens',
     description:
-      'Search all 30 @nulweld/ui Fluent components (with exact prop names from index.d.ts) and all 775 @nulweld/styles CSS custom property tokens (Light & Dark values).',
+      'Search all 38 @nulweld/components Nulweld Components (Nc*, with exact prop names from index.d.ts) and all 775 @nulweld/styles CSS custom property tokens (Light & Dark values).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -483,7 +835,8 @@ const TOOL_DEFINITIONS = [
   {
     name: 'nulweld_db_status',
     description:
-      'Checks @nulweld/orm migration status (applied vs pending migrations) for the workspace or a specified ORM config file.',
+      'Checks @nulweld/orm migration status (applied vs pending migrations) for the workspace or a specified ORM config file. Executes workspace ORM config/migration code and initializes the database connection, so it requires starting the MCP server with `--allow-write`.',
+    annotations: { readOnlyHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -641,6 +994,15 @@ export function createNulweldMcpHandler({ cwd = process.cwd(), allowWrite = fals
       }
 
       case 'nulweld_db_status': {
+        if (!allowWrite) {
+          return jsonToolResult(
+            {
+              error:
+                'nulweld_db_status executes workspace ORM config/migration code and initializes the database, so it is disabled in read-only MCP mode. Start the server with `nulweld mcp --allow-write` or run `nulweld db:status --json` in your shell.',
+            },
+            true,
+          );
+        }
         const ws = getWorkspace();
         let configPath = null;
         if (typeof args.config === 'string' && args.config.trim()) {
@@ -716,20 +1078,30 @@ export function createNulweldMcpHandler({ cwd = process.cwd(), allowWrite = fals
   }
 
   async function handleMessage(msg) {
-    if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0') {
       return {
         jsonrpc: '2.0',
-        id: msg?.id ?? null,
+        id: msg && typeof msg === 'object' && !Array.isArray(msg) && msg.id !== undefined ? msg.id : null,
         error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request.' },
       };
     }
 
     const { id, method, params } = msg;
+    if (typeof method !== 'string' || !method) {
+      return {
+        jsonrpc: '2.0',
+        id: id !== undefined ? id : null,
+        error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request: "method" must be a non-empty string.' },
+      };
+    }
+
     const isNotification = id === undefined;
 
     if (method === 'notifications/initialized' || method === 'notifications/cancelled') {
       return null;
     }
+
+    const finalize = (payload) => (isNotification ? null : payload);
 
     try {
       switch (method) {
@@ -738,7 +1110,7 @@ export function createNulweldMcpHandler({ cwd = process.cwd(), allowWrite = fals
           const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(clientVer)
             ? clientVer
             : DEFAULT_PROTOCOL_VERSION;
-          return {
+          return finalize({
             jsonrpc: '2.0',
             id,
             result: {
@@ -754,26 +1126,26 @@ export function createNulweldMcpHandler({ cwd = process.cwd(), allowWrite = fals
               instructions:
                 'Nulweld local workspace MCP server. Use nulweld_docs and nulweld_ui_tokens before writing Nulweld code, nulweld_workspace_graph to inspect projects, nulweld_live_introspect for running DevTools metadata, and nulweld_audit to verify zero-dep and runtime boundaries.',
             },
-          };
+          });
         }
 
         case 'ping':
-          return { jsonrpc: '2.0', id, result: {} };
+          return finalize({ jsonrpc: '2.0', id, result: {} });
 
         case 'tools/list':
-          return { jsonrpc: '2.0', id, result: { tools: TOOL_DEFINITIONS } };
+          return finalize({ jsonrpc: '2.0', id, result: { tools: TOOL_DEFINITIONS } });
 
         case 'tools/call': {
           const toolName = params?.name;
           if (typeof toolName !== 'string' || !toolName) {
-            return {
+            return finalize({
               jsonrpc: '2.0',
               id,
               error: { code: -32602, message: 'Missing required parameter "name".' },
-            };
+            });
           }
           const result = await callTool(toolName, params?.arguments);
-          return { jsonrpc: '2.0', id, result };
+          return finalize({ jsonrpc: '2.0', id, result });
         }
 
         case 'resources/list': {
@@ -791,7 +1163,7 @@ export function createNulweldMcpHandler({ cwd = process.cwd(), allowWrite = fals
               mimeType: 'text/markdown',
             })),
           ];
-          return { jsonrpc: '2.0', id, result: { resources } };
+          return finalize({ jsonrpc: '2.0', id, result: { resources } });
         }
 
         case 'resources/read': {
@@ -799,7 +1171,7 @@ export function createNulweldMcpHandler({ cwd = process.cwd(), allowWrite = fals
           if (uri === 'nulweld://workspace/graph') {
             const ws = getWorkspace();
             const graph = buildProjectGraph(ws);
-            return {
+            return finalize({
               jsonrpc: '2.0',
               id,
               result: {
@@ -821,37 +1193,36 @@ export function createNulweldMcpHandler({ cwd = process.cwd(), allowWrite = fals
                   },
                 ],
               },
-            };
+            });
           }
           if (uri.startsWith('nulweld://docs/')) {
             const topic = uri.slice('nulweld://docs/'.length);
             const ws = getWorkspace();
             const doc = readPackageDoc(ws.rootDir, topic);
             if (!doc.ok) {
-              return { jsonrpc: '2.0', id, error: { code: -32002, message: doc.error } };
+              return finalize({ jsonrpc: '2.0', id, error: { code: -32002, message: doc.error } });
             }
-            return {
+            return finalize({
               jsonrpc: '2.0',
               id,
               result: {
                 contents: [{ uri, mimeType: 'text/markdown', text: doc.content }],
               },
-            };
+            });
           }
-          return {
+          return finalize({
             jsonrpc: '2.0',
             id,
             error: { code: -32002, message: `Unknown resource URI "${uri}".` },
-          };
+          });
         }
 
         default:
-          if (isNotification) return null;
-          return {
+          return finalize({
             jsonrpc: '2.0',
             id,
             error: { code: -32601, message: `Method not found: "${method}"` },
-          };
+          });
       }
     } catch (err) {
       if (isNotification) return null;
@@ -884,8 +1255,14 @@ export function startMcpServer({
   output = process.stdout,
 } = {}) {
   const handler = createNulweldMcpHandler({ cwd, allowWrite });
+  const MAX_PENDING_DISPATCHES = 16;
+  const RESUME_DISPATCH_WATERMARK = 8;
   let buffer = Buffer.alloc(0);
   let useContentLengthFraming = false;
+  let discardBytesRemaining = 0;
+  let pendingDispatches = 0;
+  let inputPaused = false;
+  let inputEnded = false;
   let closed = false;
   let dispatchChain = Promise.resolve();
 
@@ -904,7 +1281,28 @@ export function startMcpServer({
     }
   }
 
+  function flushTrailingOnEnd() {
+    if (!inputEnded || closed || inputPaused || useContentLengthFraming || buffer.length === 0) return;
+    if (buffer.length > MAX_MESSAGE_BYTES) {
+      buffer = Buffer.alloc(0);
+      writeResponse({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Message exceeds maximum permitted byte length.' },
+      });
+      return;
+    }
+    const rem = buffer.toString('utf8');
+    buffer = Buffer.alloc(0);
+    enqueueRawJson(rem);
+  }
+
   function enqueueRawJson(raw) {
+    pendingDispatches++;
+    if (!inputPaused && pendingDispatches >= MAX_PENDING_DISPATCHES && typeof input?.pause === 'function') {
+      inputPaused = true;
+      input.pause();
+    }
     dispatchChain = dispatchChain
       .then(async () => {
         if (closed) return;
@@ -924,11 +1322,34 @@ export function startMcpServer({
         const resp = await handler.handleMessage(parsed);
         if (resp) writeResponse(resp);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        pendingDispatches = Math.max(0, pendingDispatches - 1);
+        if (!closed && inputPaused && pendingDispatches < RESUME_DISPATCH_WATERMARK) {
+          inputPaused = false;
+          if (buffer.length > 0) {
+            processBuffer();
+          }
+          flushTrailingOnEnd();
+          if (!inputPaused && !closed && typeof input?.resume === 'function') {
+            input.resume();
+          }
+        }
+      });
   }
 
   function processBuffer() {
-    while (buffer.length > 0) {
+    while (buffer.length > 0 && !inputPaused && !closed) {
+      if (discardBytesRemaining > 0) {
+        if (buffer.length <= discardBytesRemaining) {
+          discardBytesRemaining -= buffer.length;
+          buffer = Buffer.alloc(0);
+          break;
+        }
+        buffer = buffer.subarray(discardBytesRemaining);
+        discardBytesRemaining = 0;
+      }
+
       // Skip leading whitespace before checking framing
       let start = 0;
       while (start < buffer.length && (buffer[start] === 0x20 || buffer[start] === 0x09 || buffer[start] === 0x0d || buffer[start] === 0x0a)) {
@@ -939,8 +1360,10 @@ export function startMcpServer({
       }
       if (buffer.length === 0) break;
 
-      const headSlice = buffer.subarray(0, Math.min(64, buffer.length)).toString('ascii');
-      if (useContentLengthFraming || /^(?:Content-Length|Content-Type):/i.test(headSlice)) {
+      const firstByte = buffer[0];
+      const isJsonStart = firstByte === 0x7b /* '{' */ || firstByte === 0x5b /* '[' */;
+      const headSlice = buffer.subarray(0, Math.min(128, buffer.length)).toString('ascii');
+      if (useContentLengthFraming || (!isJsonStart && /^[A-Za-z0-9-]+:\s/.test(headSlice))) {
         useContentLengthFraming = true;
         const headerEnd = buffer.indexOf('\r\n\r\n');
         const sepLen = 4;
@@ -976,13 +1399,28 @@ export function startMcpServer({
           continue;
         }
         const contentLen = Number(lenMatch[1]);
-        if (!Number.isSafeInteger(contentLen) || contentLen < 0 || contentLen > MAX_MESSAGE_BYTES) {
+        if (!Number.isSafeInteger(contentLen) || contentLen < 0) {
           buffer = Buffer.alloc(0);
+          writeResponse({
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32600, message: 'Invalid Content-Length header.' },
+          });
+          break;
+        }
+        if (contentLen > MAX_MESSAGE_BYTES) {
+          const afterHeader = buffer.subarray(headerEnd + sepLen);
           writeResponse({
             jsonrpc: '2.0',
             id: null,
             error: { code: -32600, message: 'Message exceeds maximum permitted byte length.' },
           });
+          if (afterHeader.length >= contentLen) {
+            buffer = afterHeader.subarray(contentLen);
+            continue;
+          }
+          discardBytesRemaining = contentLen - afterHeader.length;
+          buffer = Buffer.alloc(0);
           break;
         }
         const totalNeeded = headerEnd + sepLen + contentLen;
@@ -1019,7 +1457,16 @@ export function startMcpServer({
   }
 
   const onData = (chunk) => {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+    if (closed) return;
+    let buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+    if (discardBytesRemaining > 0) {
+      if (buf.length <= discardBytesRemaining) {
+        discardBytesRemaining -= buf.length;
+        return;
+      }
+      buf = buf.subarray(discardBytesRemaining);
+      discardBytesRemaining = 0;
+    }
     if (buffer.length + buf.length > MAX_MESSAGE_BYTES * 2) {
       buffer = Buffer.alloc(0);
       writeResponse({
@@ -1034,25 +1481,23 @@ export function startMcpServer({
   };
 
   const onEnd = () => {
-    if (buffer.length > 0 && !useContentLengthFraming) {
-      if (buffer.length > MAX_MESSAGE_BYTES) {
-        buffer = Buffer.alloc(0);
-        writeResponse({
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32600, message: 'Message exceeds maximum permitted byte length.' },
-        });
-        return;
-      }
-      const rem = buffer.toString('utf8');
-      buffer = Buffer.alloc(0);
-      enqueueRawJson(rem);
-    }
+    inputEnded = true;
+    flushTrailingOnEnd();
   };
 
-  input.on('data', onData);
-  input.on('end', onEnd);
-  if (typeof input.resume === 'function') {
+  const onStreamError = () => {
+    closed = true;
+  };
+
+  if (typeof input?.on === 'function') {
+    input.on('data', onData);
+    input.on('end', onEnd);
+    input.on('error', onStreamError);
+  }
+  if (typeof output?.on === 'function') {
+    output.on('error', onStreamError);
+  }
+  if (typeof input?.resume === 'function') {
     input.resume();
   }
 
@@ -1060,8 +1505,14 @@ export function startMcpServer({
     handler,
     close() {
       closed = true;
-      input.off('data', onData);
-      input.off('end', onEnd);
+      if (typeof input?.off === 'function') {
+        input.off('data', onData);
+        input.off('end', onEnd);
+        input.off('error', onStreamError);
+      }
+      if (typeof output?.off === 'function') {
+        output.off('error', onStreamError);
+      }
     },
   };
 }

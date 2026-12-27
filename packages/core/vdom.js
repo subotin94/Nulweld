@@ -54,5 +54,5 @@ export {
 } from './primitives.js';
 
 export { render } from './reconciler.js';
-export { hydrate } from './hydrate.js';
+export { hydrate, HydrationMismatchError } from './hydrate.js';
 export { renderToString, serializeStyle, neutralizeRawText } from './ssr.js';

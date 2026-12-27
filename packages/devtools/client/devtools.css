@@ -1,5 +1,5 @@
 /* =============================================================================
- * @nulweld/devtools — Fluent Light (.rc-theme-default) & Dark (.rc-theme-dark)
+ * @nulweld/devtools — Fluent Light (.nc-theme-default) & Dark (.nc-theme-dark)
  * Developer Portal Stylesheet
  * Built 100% on @nulweld/styles CSS custom properties (var(--...)).
  * Zero external assets or CDN URLs.
@@ -174,7 +174,7 @@ body.dt-body {
   max-width: 480px;
 }
 
-.dt-auth-input-wrap .rc-input {
+.dt-auth-input-wrap .nc-input {
   width: 100%;
   font-family: var(--font-family-mono);
   font-size: var(--font-size-xs);
@@ -422,33 +422,33 @@ body.dt-body {
   border: 1px solid var(--color-info-300);
 }
 
-.rc-theme-dark .dt-method-GET {
+.nc-theme-dark .dt-method-GET {
   background-color: color-mix(in srgb, var(--color-primary-default) 22%, transparent);
   color: var(--color-primary-300);
   border-color: color-mix(in srgb, var(--color-primary-300) 40%, transparent);
 }
 
-.rc-theme-dark .dt-method-POST {
+.nc-theme-dark .dt-method-POST {
   background-color: color-mix(in srgb, var(--color-success-default) 24%, transparent);
   color: var(--color-success-300);
   border-color: color-mix(in srgb, var(--color-success-300) 40%, transparent);
 }
 
-.rc-theme-dark .dt-method-PUT,
-.rc-theme-dark .dt-method-PATCH {
+.nc-theme-dark .dt-method-PUT,
+.nc-theme-dark .dt-method-PATCH {
   background-color: color-mix(in srgb, var(--color-warning-default) 20%, transparent);
   color: var(--color-warning-300);
   border-color: color-mix(in srgb, var(--color-warning-300) 40%, transparent);
 }
 
-.rc-theme-dark .dt-method-DELETE {
+.nc-theme-dark .dt-method-DELETE {
   background-color: color-mix(in srgb, var(--color-danger-default) 24%, transparent);
   color: var(--color-danger-300);
   border-color: color-mix(in srgb, var(--color-danger-300) 42%, transparent);
 }
 
-.rc-theme-dark .dt-method-HEAD,
-.rc-theme-dark .dt-method-OPTIONS {
+.nc-theme-dark .dt-method-HEAD,
+.nc-theme-dark .dt-method-OPTIONS {
   background-color: color-mix(in srgb, var(--color-info-default) 20%, transparent);
   color: var(--color-info-300);
   border-color: color-mix(in srgb, var(--color-info-300) 40%, transparent);
@@ -549,6 +549,77 @@ body.dt-body {
   outline: none;
   border-color: var(--color-primary-default);
   box-shadow: var(--input-focus-shadow);
+}
+
+select.nc-input {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  font-family: var(--input-font-family);
+  font-weight: var(--input-font-weight);
+  font-size: var(--input-md-font-size);
+  line-height: var(--line-height-sm);
+  color: var(--input-text-color);
+  background-color: var(--input-background-color);
+  border: 1.5px solid var(--input-border-color);
+  border-radius: var(--input-border-radius);
+  padding: var(--input-md-padding);
+  height: var(--input-md-height);
+  outline: none;
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  select.nc-input {
+    transition: border-color var(--transition-duration-fast) var(--transition-timing),
+      box-shadow var(--transition-duration-fast) var(--transition-timing),
+      background-color var(--transition-duration-fast) var(--transition-timing);
+  }
+}
+
+select.nc-input:hover:not(:disabled) {
+  border-color: var(--input-hover-border-color);
+}
+
+select.nc-input:focus:not(:disabled),
+select.nc-input:focus-visible:not(:disabled) {
+  outline: none;
+  border-color: var(--input-focus-border-color);
+  box-shadow: var(--input-focus-shadow);
+}
+
+select.nc-input:disabled {
+  background-color: var(--input-disabled-background-color);
+  border-color: var(--input-disabled-border-color);
+  color: var(--input-disabled-text-color);
+  cursor: not-allowed;
+  opacity: 0.7;
+}
+
+select.nc-input.nc-input-sm {
+  font-size: var(--input-sm-font-size);
+  padding: var(--input-sm-padding);
+  height: var(--input-sm-height);
+}
+
+select.nc-input.nc-input-danger,
+select.nc-input.nc-input-danger:hover:not(:disabled),
+select.nc-input[aria-invalid="true"],
+select.nc-input[aria-invalid="true"]:hover:not(:disabled) {
+  border-color: var(--input-danger-border-color);
+}
+
+select.nc-input.nc-input-danger:focus:not(:disabled),
+select.nc-input.nc-input-danger:focus-visible:not(:disabled),
+select.nc-input[aria-invalid="true"]:focus:not(:disabled),
+select.nc-input[aria-invalid="true"]:focus-visible:not(:disabled) {
+  border-color: var(--input-danger-border-color);
+  box-shadow: var(--input-danger-focus-shadow);
+}
+
+select.nc-input option {
+  background-color: var(--select-panel-background);
+  color: var(--select-option-text-color);
 }
 
 .dt-url-preview {

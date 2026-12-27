@@ -4,11 +4,11 @@
 
 # Nulweld
 
-**A zero-dependency, native-ESM, full-stack web application framework for Node.js 24 LTS & modern browsers — combining built-in `.tsx` & `.scss` compilers, fine-grained Signals, a 30-component Fluent design system, isomorphic schema validation, a TypeORM-inspired Data Mapper ORM (SQLite/PostgreSQL/MySQL), a NestJS-inspired backend server, Nulweld UI DevTools & Admin panels, and end-to-end typed RPC.**
+**A zero-dependency, native-ESM, full-stack web application framework for Node.js 24 LTS & modern browsers — combining built-in `.tsx` & `.scss` compilers, fine-grained Signals, the 38-component Nulweld Components Fluent design system, isomorphic schema validation, a TypeORM-inspired Data Mapper ORM (SQLite/PostgreSQL/MySQL), a NestJS-inspired backend server, Nulweld UI DevTools & Admin panels, and end-to-end typed RPC.**
 
 - **0 External Dependencies** (0 `dependencies`, 0 `devDependencies`, 0 `node_modules`, 0 lockfiles, 0 `reflect-metadata` across all 12 `@nulweld/*` packages!)
 - **First-Class Classes & Decorators end-to-end** — `@Component`, `@Signal`, `@Computed`, `@Effect`, `@Injectable`, `@Inject` on the frontend; `class-validator` / `class-transformer` DTOs (`@IsString`, `@MinLength`, `@Min`, `@IsEnum`, `@ValidateNested`, `plainToInstance`, `validate`, `classToSchema`); TypeORM-style `@Entity` / `@Column` / `@ManyToOne`; and NestJS-style `@Module` / `@Controller` / `@Get` / `@Post` / `@Body(CreateOrderDto)` / `@RequirePermissions` on the backend!
-- **Complete Reactive Core & 30/30 Fluent UI Components** — `@nulweld/web` includes Class Components (`@Component`, `@Signal`, `@Computed`, `@Effect`, `@Inject`), unified frontend/backend `inject()`, `ErrorBoundary`, `Portal`, `Show`, `For`, `createId`, `ssrSignal`, `onInit`/`afterViewInit`/`onDestroy`, `onMount`, and `onCleanup`; `@nulweld/ui` ships all 30 Resolve Components (`RcAutocomplete`, `RcDatepicker`, `RcFileUpload`, `RcInfiniteScroll`, `RcTree`, `RcVirtualScroll`, and 24 more) in modular `components/*.js` files!
+- **Complete Reactive Core & 38 Nulweld Components (`Nc*`)** — `@nulweld/web` includes Class Components (`@Component`, `@Signal`, `@Computed`, `@Effect`, `@Inject`), unified frontend/backend `inject()`, `ErrorBoundary`, `Portal`, `Show`, `For`, `createId`, `ssrSignal`, `onInit`/`afterViewInit`/`onDestroy`, `onMount`, and `onCleanup`; `@nulweld/components` ships all 38 **Nulweld Components** (`NcButton`, `NcAutocomplete`, `NcDatepicker`, `NcFileUpload`, `NcInfiniteScroll`, `NcTree`, `NcVirtualScroll`, `NcDrawer`, `NcBreadcrumb`, `NcPopover`, `NcSkeleton`, `NcAvatar`, `NcStepper`, `NcDivider`, `NcEmptyState`, and 23 more) in modular `components/*.js` files!
 - **`npm start` & `npm run start:fullstack` work out of the box** — zero `npm install` step required! `npm start` launches the official Nulweld framework website & interactive docs portal (`apps/demo/`); `npm run start:fullstack` launches the full-stack ERP Orders workspace apps (`apps/erp-web/` + `apps/erp-api/` + `libs/erp-shared/`).
 - **Native Nx-Class Zero-Dep Workspace & Scaffolding** — `nulweld init [dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--yes]` always scaffolds a structured `apps/` + `libs/` workspace with `nulweld generate|g app|lib`, project dependency graph (`nulweld graph`), task runner (`nulweld run` / `run-many`), local computation cache (`.nulweld/cache`), git `affected`, and enforced tag-based module boundaries!
 - **Publishable `@nulweld/*` npm packages** with 0 transitive dependencies and optional consumer `node_modules` ESM auto-resolution.
@@ -33,7 +33,7 @@ Modern full-stack apps should not require 1,400 transitive npm packages just to 
 Baseline: **Node.js `>=24.0.0` LTS** (also tested on Node v22.21.1+). **No `npm install` step exists.**
 
 ```bash
-# 1. Start the Nulweld official framework website, docs portal & 30-component gallery (port 4200)
+# 1. Start the Nulweld official framework website, docs portal & 38-component Nulweld Components gallery (port 4200)
 npm start
 
 # 2. Start the full-stack ERP Orders demo (frontend dev server + backend watcher + HTTP/WS proxy)
@@ -55,7 +55,7 @@ npm run audit
 # 7. Create a content-hashed production build (or build all workspace apps via npm run build:all)
 npm run build
 
-# 8. Re-sync & recompile all 30 real Resolve Components stylesheets from @resolve-components/theme SCSS
+# 8. Re-sync & recompile Nulweld Components stylesheets & 775 Fluent design tokens
 npm run sync:styles
 
 # 9. Stage all 12 publishable @nulweld/* npm packages into .nulweld/pack/ with bare specifier rewrites
@@ -69,7 +69,7 @@ npm run pack:packages
 - **`apps/demo/` — Official Nulweld Framework Website & Interactive Documentation Portal (`npm start`):**
   - `/` **Home** — Framework hero, zero-dependency metrics, interactive Signals & Fluent UI showcase, architecture overview, and package matrix.
   - `/docs` & `/docs/:slug` **Interactive Documentation** — Full guides covering Getting Started, Signals & Class Components, Primitives (`ErrorBoundary`, `Portal`, `Show`, `For`), Router/i18n/HTTP, Schema, ORM, Server, DevTools/Admin, and CLI.
-  - `/components` **30-Component Gallery** — Live interactive demos for all 30 `@nulweld/ui` components (including `RcAutocomplete`, `RcDatepicker`, `RcFileUpload`, `RcInfiniteScroll`, `RcTree`, `RcVirtualScroll`) with Light/Dark theme switching.
+  - `/components` **38-Component Nulweld Components Gallery** — Live interactive demos for all 38 `@nulweld/components` **Nulweld Components** (`NcButton`, `NcAutocomplete`, `NcDatepicker`, `NcFileUpload`, `NcInfiniteScroll`, `NcTree`, `NcVirtualScroll`, `NcDrawer`, `NcBreadcrumb`, `NcPopover`, `NcSkeleton`, `NcAvatar`, `NcStepper`, `NcDivider`, `NcEmptyState`, and more) with Light/Dark theme switching.
   - `/playground` **Interactive Labs** — Live reactive Signals, Schema validation, and UI state experiments, plus global `Ctrl+K` Quick Search across docs and components.
 - **`apps/erp-web/` + `apps/erp-api/` + `libs/erp-shared/` — Flagship Full-Stack ERP Orders Workspace Showcase (`npm run start:fullstack`):**
   - Shared isomorphic DTOs, schemas & types in `libs/erp-shared` (`@workspace/erp-shared`), Fluent Light/Dark SPA in `apps/erp-web`, and NestJS-style SQLite ORM, JWT Auth + RBAC, RFC 6455 WebSockets & SSE, `@nulweld/devtools` (`/__devtools`), and `@nulweld/admin` (`/admin`) in `apps/erp-api`.
@@ -100,8 +100,8 @@ npm run pack:packages
 - [`@nulweld/server`](packages/server/README.md) — NestJS-inspired Node 24 backend framework with optional zero-dep decorators
 - [`@nulweld/devtools`](packages/devtools/README.md) — Opt-in Fluent Light/Dark Developer Portal (`/__devtools`)
 - [`@nulweld/admin`](packages/admin/README.md) — Opt-in RBAC-protected, extendable Admin Database Panel (`/admin`)
-- [`@nulweld/ui`](packages/ui/README.md) — 30/30 modular Resolve Fluent UI components (`components/*.js`) + Theme, Dialog & Toast services
-- [`@nulweld/styles`](packages/styles/README.md) — 775 Fluent Light/Dark CSS tokens and 30 compiled Resolve Components stylesheets
+- [`@nulweld/components`](packages/components/README.md) — **Nulweld Components**: 38 modular Fluent UI components (`Nc*`, `components/*.js`) + Theme, Dialog & Toast services
+- [`@nulweld/styles`](packages/styles/README.md) — 775 Fluent Light/Dark CSS tokens and cascade-layered `@layer nc.*` stylesheets for Nulweld Components
 - [`@nulweld/cli`](packages/cli/README.md) — Modular zero-dep `nulweld` CLI (`init`, `dev`, `server`, `build`, `db:*`, `add`, `test`, `audit`) + TSX, SCSS & npm-ESM compilers
 
 ---
@@ -121,8 +121,8 @@ Every package under `packages/` is ready to publish to npm with `dependencies: {
 | [`@nulweld/server`](packages/server/README.md) | `packages/server/` | Node 22/24 | NestJS-inspired DI/module kernel (`@Module`, `@Controller`, `@Injectable`, `@Get`/`@Post`, `@Body(DtoClass)`, `@RequirePermissions`), Radix + `URLPattern` router, HTTP/1.1 & HTTP/2, Guards/Interceptors/Pipes/Filters, Auth, Security, SSE, RFC 6455 WebSockets, Scheduler, Health, Logger, `OrmModule`, zero-dep decorator compiler (`@nulweld/server/register`), testing utilities |
 | [`@nulweld/devtools`](packages/devtools/README.md) | `packages/devtools/` | Node 24 + Browser UI | Opt-in Fluent Light/Dark API Explorer, ORM Entity/Relation Graph & DI Module Inspector (`/__devtools`) |
 | [`@nulweld/admin`](packages/admin/README.md) | `packages/admin/` | Node 24 + Browser UI | Opt-in RBAC-protected, extendable Admin Database Panel (`/admin`) with mandatory `authGuard`, `hiddenFields`/`readOnlyFields` enforcement, soft-delete trash, and custom TSX widgets/actions |
-| [`@nulweld/ui`](packages/ui/README.md) | `packages/ui/` | Browser + Node SSR | 30/30 modular 1:1 Resolve Components (`packages/ui/components/*.js` — Button, Card, Table, Paginator, Select, Autocomplete, Datepicker, FileUpload, InfiniteScroll, Tree, VirtualScroll, Chip, Accordion, Slider, ProgressBar, Radio, Menu, Tooltip, Dialog, Toast, Layout, etc.) styled purely by `@nulweld/styles` |
-| [`@nulweld/styles`](packages/styles/README.md) | `packages/styles/` | Browser | Real compiled `@resolve-components/theme` SCSS (775 Fluent Light/Dark CSS tokens, 30 component stylesheets, `nulweld-styles.css`) |
+| [`@nulweld/components`](packages/components/README.md) | `packages/components/` | Browser + Node SSR | **Nulweld Components**: 38 modular Fluent UI components (`packages/components/components/*.js` — `NcButton`, `NcCard`, `NcTable`, `NcPaginator`, `NcSelect`, `NcAutocomplete`, `NcDatepicker`, `NcFileUpload`, `NcInfiniteScroll`, `NcTree`, `NcVirtualScroll`, `NcDrawer`, `NcBreadcrumb`, `NcPopover`, `NcSkeleton`, `NcAvatar`, `NcStepper`, `NcDivider`, `NcEmptyState`, `NcDialogHost`, `NcToastHost`, `NcLayout`, etc.) styled purely by `@nulweld/styles` |
+| [`@nulweld/styles`](packages/styles/README.md) | `packages/styles/` | Browser | Pure native CSS design system for Nulweld Components (775 Fluent Light/Dark CSS tokens, `@layer nc.*`, 30 component stylesheets + bridge, `nulweld-styles.css`) |
 | [`@nulweld/cli`](packages/cli/README.md) | `packages/cli/` | Node 24 | Modular zero-dep `nulweld` CLI (`packages/cli/lib/*.mjs`: `init`, `dev`, `server`, `build`, `db:*`, `add`, `test`, `audit`) + TSX, SCSS & npm-ESM compilers |
 
 ---
@@ -134,7 +134,7 @@ Every package under `packages/` is ready to publish to npm with `dependencies: {
 In your own app directory, scaffold with `nulweld init` and run 100% zero-dependency via `nulweld.json` / `nulweld add`, OR install ESM packages via npm and let `@nulweld/cli` serve & build them automatically:
 
 ```bash
-npm install @nulweld/web @nulweld/router @nulweld/i18n @nulweld/http @nulweld/schema @nulweld/ui @nulweld/styles @nulweld/cli
+npm install @nulweld/web @nulweld/router @nulweld/i18n @nulweld/http @nulweld/schema @nulweld/components @nulweld/styles @nulweld/cli
 npx nulweld init my-app --preset frontend
 npx nulweld dev my-app --port 4200
 npx nulweld build my-app --out dist
@@ -200,7 +200,7 @@ import {
 import { IsString, MinLength, IsNumber, Min, plainToInstance, validate } from '@nulweld/schema';
 import { createRouter, RouterView } from '@nulweld/router';
 import { createI18n, I18N_TOKEN } from '@nulweld/i18n';
-import { nulweldUI, RcLayout, RcButton, TOAST_TOKEN } from '@nulweld/ui';
+import { nulweldComponents, NcLayout, NcButton, TOAST_TOKEN } from '@nulweld/components';
 
 class CreateOrderDto {
   @IsString() @MinLength(2) customer!: string;
@@ -227,7 +227,7 @@ class CounterPage extends Component {
         <h2>{t('APP.TITLE')}</h2>
         <p>Count: {this.store.count} (x2 = {this.store.doubled})</p>
         <Show when={this.store.count > 0}>
-          <RcButton
+          <NcButton
             status="primary"
             onClick={async () => {
               this.store.increment();
@@ -237,7 +237,7 @@ class CounterPage extends Component {
             }}
           >
             Increment
-          </RcButton>
+          </NcButton>
         </Show>
       </section>
     );
@@ -245,16 +245,16 @@ class CounterPage extends Component {
 }
 
 createApp(() => (
-  <RcLayout>
-    <ErrorBoundary fallback={(err, reset) => <RcButton onClick={reset}>Retry: {err.message}</RcButton>}>
+  <NcLayout>
+    <ErrorBoundary fallback={(err, reset) => <NcButton onClick={reset}>Retry: {err.message}</NcButton>}>
       <RouterView />
     </ErrorBoundary>
-  </RcLayout>
+  </NcLayout>
 ))
   .provide(CounterStore)
   .use(createI18n({ locale: 'en', messages: { en: { APP: { TITLE: 'Hello Nulweld' } } } }))
   .use(createRouter({ routes: [{ path: '/', component: CounterPage }] }))
-  .use(nulweldUI({ theme: 'default' }))
+  .use(nulweldComponents({ theme: 'default' }))
   .mount('#app');
 ```
 
@@ -284,7 +284,7 @@ createApp(() => (
 | `node packages/cli/nulweld.mjs db:seed [name] [--config <file>]` | Runs idempotent database seeders with `DataSource` and repository access. |
 | `node packages/cli/nulweld.mjs add <pathOrHttpsUrl> --as <specifier> [--dir .]` | Vendors a local folder/file or HTTPS module into `<dir>/vendor/<safeName>/` with atomic temp staging, manual HTTPS redirect checks, size caps, and SHA-256 `nulweld.lock.json` integrity hashes. Zero scripts executed. |
 | `npm test` / `node packages/cli/nulweld.mjs test [project\|filter]` | Discovers root `tests/**/*.test.mjs` and collocated `apps/*` / `libs/*` `*.test.ts` (and `*.spec.*`) test files cross-platform, preloading `@nulweld/server/register` automatically for TypeScript decorator/SSR/alias resolution and executing with `node --test`. |
-| `npm run sync:styles` / `node packages/styles/sync-styles.mjs [--from <path>]` | Compiles all 30 real Resolve Components `.scss` stylesheets & 775 tokens directly from `@resolve-components/theme`. |
+| `npm run sync:styles` / `node packages/styles/sync-styles.mjs [--from <path>]` | Compiles Nulweld Components stylesheets & 775 Fluent design tokens (`@layer nc.*`, `.nc-theme-*`). |
 | `npm run pack:packages` / `node scripts/pack-packages.mjs [--out .nulweld/pack]` | Stages all 12 `@nulweld/*` packages for npm publication, rewriting intra-repo relative imports into canonical bare `@nulweld/*` specifiers and validating every manifest export target. |
 | `npm run audit` / `node packages/cli/nulweld.mjs audit [project\|dir=.]` | Verifies zero external deps & zero install scripts in every `package.json`, zero `node_modules/`, zero lockfiles, zero external CDN URLs, and strict workspace/runtime `node:*` import boundaries. |
 

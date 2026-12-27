@@ -25,7 +25,8 @@
     "./npm-resolver.mjs": "./npm-resolver.mjs",
     "./lib/*": "./lib/*",
     "./README.md": "./README.md",
-    "./AGENTS.md": "./AGENTS.md"
+    "./AGENTS.md": "./AGENTS.md",
+    "./package.json": "./package.json"
   },
   "files": [
     "nulweld.mjs",
@@ -54,5 +55,29 @@
     }
   },
   "dependencies": {},
-  "devDependencies": {}
+  "devDependencies": {},
+  "homepage": "https://nulweld.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_git/Nulweld",
+    "directory": "packages/cli"
+  },
+  "bugs": {
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_workitems"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "nulweld",
+    "cli",
+    "tsx",
+    "scss",
+    "workspace",
+    "dev-server",
+    "mcp",
+    "zero-dependency",
+    "esm",
+    "node24"
+  ]
 }

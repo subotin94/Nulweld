@@ -5,7 +5,7 @@
  * Mounts:
  * - `GET <path>`                     Nulweld UI Fluent Interactive Developer Portal HTML shell
  * - `GET <path>/api/manifest.json`   Live introspection JSON (Routes + Schemas + ORM + DI Graph)
- * - `GET <path>/assets/*`            Hardened static asset server (`devtools/client`, `core`, `ui`, `styles`)
+ * - `GET <path>/assets/*`            Hardened static asset server (`devtools/client`, `core`, `components`, `styles`)
  *
  * Disabled by default in production (`NODE_ENV === 'production'`) unless `enabled: true` is passed.
  * Pure ES Modules. Zero external dependencies.

@@ -1,0 +1,86 @@
+/* Nulweld Components (@nulweld/styles): nc-spinner.css */
+@layer nc.reset, nc.tokens, nc.base, nc.components;
+
+@layer nc.components {
+  .nc-spinner-container {
+    position: relative;
+  }
+  .nc-spinner-container > .nc-spinner {
+    position: absolute;
+    inset: 0;
+    z-index: 9;
+    border-radius: inherit;
+    overflow: hidden;
+  }
+  .nc-spinner-container > .nc-spinner::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: var(--spinner-overlay-background);
+    opacity: 0.88;
+  }
+  .nc-spinner {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--spinner-gap);
+  }
+  .nc-spinner-icon {
+    position: relative;
+    z-index: 1;
+    flex-shrink: 0;
+    border-radius: 50%;
+    border-style: solid;
+    border-color: transparent;
+    border-top-color: currentColor;
+    animation: nc-spin 0.75s linear infinite;
+  }
+  .nc-spinner-message {
+    position: relative;
+    z-index: 1;
+    font-family: var(--spinner-font-family);
+    font-size: var(--spinner-message-font-size);
+    color: var(--spinner-message-color);
+    line-height: 1.4;
+    text-align: center;
+  }
+  .nc-spinner-sm .nc-spinner-icon {
+    width: var(--spinner-sm-size);
+    height: var(--spinner-sm-size);
+    border-width: var(--spinner-sm-border-width);
+  }
+  .nc-spinner-md .nc-spinner-icon {
+    width: var(--spinner-md-size);
+    height: var(--spinner-md-size);
+    border-width: var(--spinner-md-border-width);
+  }
+  .nc-spinner-lg .nc-spinner-icon {
+    width: var(--spinner-lg-size);
+    height: var(--spinner-lg-size);
+    border-width: var(--spinner-lg-border-width);
+  }
+  .nc-spinner-primary {
+    color: var(--spinner-primary-color);
+  }
+  .nc-spinner-info {
+    color: var(--spinner-info-color);
+  }
+  .nc-spinner-success {
+    color: var(--spinner-success-color);
+  }
+  .nc-spinner-warning {
+    color: var(--spinner-warning-color);
+  }
+  .nc-spinner-danger {
+    color: var(--spinner-danger-color);
+  }
+  .nc-spinner-basic {
+    color: var(--spinner-basic-color);
+  }
+  @keyframes nc-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+}

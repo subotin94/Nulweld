@@ -27,9 +27,9 @@ export const AppModule = defineModule({
 
 | Method & Path | Purpose |
 |---|---|
-| `GET <path>` | Serves the XSS-safe HTML5 shell loading the Nulweld UI Fluent Light (`.rc-theme-default`) / Dark (`.rc-theme-dark`) Developer Portal (`client/app.js` + `client/devtools.css` + `@nulweld/styles`). |
+| `GET <path>` | Serves the XSS-safe HTML5 shell loading the Nulweld UI Fluent Light (`.nc-theme-default`) / Dark (`.nc-theme-dark`) Developer Portal (`client/app.js` + `client/devtools.css` + `@nulweld/styles`). |
 | `GET <path>/api/manifest.json` | Live introspection JSON containing `{ meta, personas, routes, routeGroups, orm, di }`. |
-| `GET <path>/assets/*` | Hardened static asset server exposing strictly allowlisted web files from `devtools/client`, `core`, `ui`, and `styles`. |
+| `GET <path>/assets/*` | Hardened static asset server exposing strictly allowlisted web files from `devtools/client`, `core`, `components`, and `styles`. |
 
 ## 3. Exports (`index.js`)
 

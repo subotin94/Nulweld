@@ -18,21 +18,21 @@ import {
   validate,
 } from '@nulweld/schema';
 import {
-  RcAlert,
-  RcBadge,
-  RcButton,
-  RcCard,
-  RcField,
-  RcIcon,
-  RcInput,
-  RcPaginator,
-  RcSelect,
-  RcSlider,
-  RcTabs,
-  RcToggle,
+  NcAlert,
+  NcBadge,
+  NcButton,
+  NcCard,
+  NcField,
+  NcIcon,
+  NcInput,
+  NcPaginator,
+  NcSelect,
+  NcSlider,
+  NcTabs,
+  NcToggle,
   THEME_TOKEN,
   TOAST_TOKEN,
-} from '@nulweld/ui';
+} from '@nulweld/components';
 import { CodeBlock } from '../components/code-block.tsx';
 import { LinkButton } from '../components/link-button.tsx';
 import { PipelineSimulatorLab } from '../components/live-demos.tsx';
@@ -181,14 +181,14 @@ class SignalsDagLab extends Component {
     return (
       <div class="nw-lab-stack">
         <div class="nw-lab-grid-2">
-          <RcCard
+          <NcCard
             title="Reactive Signal Sources"
             subtitle="Adjust inputs or run a 3-write bundle with batch() enabled vs disabled."
             bordered
           >
             <div class="nw-stack">
-              <RcField label={`price = €${this.priceView}`}>
-                <RcSlider
+              <NcField label={`price = €${this.priceView}`}>
+                <NcSlider
                   value={this.priceView}
                   min={20}
                   max={300}
@@ -198,10 +198,10 @@ class SignalsDagLab extends Component {
                   aria-label="Unit price signal"
                   onInput={(v: number) => this.updateSingle('price', v)}
                 />
-              </RcField>
+              </NcField>
 
-              <RcField label={`qty = ${this.qtyView}`}>
-                <RcSlider
+              <NcField label={`qty = ${this.qtyView}`}>
+                <NcSlider
                   value={this.qtyView}
                   min={1}
                   max={20}
@@ -211,10 +211,10 @@ class SignalsDagLab extends Component {
                   aria-label="Quantity signal"
                   onInput={(v: number) => this.updateSingle('qty', v)}
                 />
-              </RcField>
+              </NcField>
 
-              <RcField label={`taxRate = ${this.taxRateView}%`}>
-                <RcSlider
+              <NcField label={`taxRate = ${this.taxRateView}%`}>
+                <NcSlider
                   value={this.taxRateView}
                   min={0}
                   max={30}
@@ -224,11 +224,11 @@ class SignalsDagLab extends Component {
                   aria-label="Tax rate signal"
                   onInput={(v: number) => this.updateSingle('taxRate', v)}
                 />
-              </RcField>
+              </NcField>
 
               <div class="nw-divider" />
 
-              <RcToggle
+              <NcToggle
                 checked={this.batching}
                 label={t('PLAYGROUND.SIGNALS_BATCH')}
                 onChange={(checked: boolean) => {
@@ -237,22 +237,22 @@ class SignalsDagLab extends Component {
               />
 
               <div class="nw-row">
-                <RcButton status="primary" size="sm" onClick={this.runBundleUpdate}>
-                  <RcIcon name="zap" size="14px" />
+                <NcButton status="primary" size="sm" onClick={this.runBundleUpdate}>
+                  <NcIcon name="zap" size="14px" />
                   <span>{t('PLAYGROUND.SIGNALS_PROMO')}</span>
-                </RcButton>
-                <RcButton variant="outline" status="secondary" size="sm" onClick={this.resetCounters}>
+                </NcButton>
+                <NcButton variant="outline" status="secondary" size="sm" onClick={this.resetCounters}>
                   {t('PLAYGROUND.SIGNALS_RESET')}
-                </RcButton>
+                </NcButton>
               </div>
 
-              <RcAlert status="info" title={this.batching ? 'batch() ON -> 1 effect flush' : 'batch() OFF -> 3 sequential effect flushes'}>
+              <NcAlert status="info" title={this.batching ? 'batch() ON -> 1 effect flush' : 'batch() OFF -> 3 sequential effect flushes'}>
                 Toggle batch() and click "{t('PLAYGROUND.SIGNALS_PROMO')}" to watch the effect() run counter compare coalesced vs eager propagation.
-              </RcAlert>
+              </NcAlert>
             </div>
-          </RcCard>
+          </NcCard>
 
-          <RcCard
+          <NcCard
             title="Diamond Dependency Graph (Inline SVG)"
             subtitle="Glitch-free topological propagation from signals -> computed() -> effect()."
             bordered
@@ -322,7 +322,7 @@ class SignalsDagLab extends Component {
             <div class="nw-dag-log">
               <div class="nw-row-between">
                 <span class="nw-eyebrow-sm">Effect Execution Log</span>
-                <RcButton
+                <NcButton
                   variant="ghost"
                   status="secondary"
                   size="sm"
@@ -331,7 +331,7 @@ class SignalsDagLab extends Component {
                   }}
                 >
                   {t('PLAYGROUND.SIGNALS_CLEAR_LOG')}
-                </RcButton>
+                </NcButton>
               </div>
               <ul class="nw-log-list">
                 {this.logs.length === 0 ? (
@@ -345,7 +345,7 @@ class SignalsDagLab extends Component {
                 )}
               </ul>
             </div>
-          </RcCard>
+          </NcCard>
         </div>
       </div>
     );
@@ -457,45 +457,45 @@ class SchemaValidatorLab extends Component {
 
     return (
       <div class="nw-lab-grid-2">
-        <RcCard
+        <NcCard
           title="DTO Payload Input"
           subtitle="Validated live in the browser using @nulweld/schema plainToInstance() + validate()."
           bordered
         >
           <div class="nw-stack">
             <div class="nw-row">
-              <RcButton size="sm" variant="outline" status="success" onClick={() => this.applyPreset('valid')}>
+              <NcButton size="sm" variant="outline" status="success" onClick={() => this.applyPreset('valid')}>
                 {t('PLAYGROUND.SCHEMA_PRESET_VALID')}
-              </RcButton>
-              <RcButton size="sm" variant="outline" status="danger" onClick={() => this.applyPreset('invalid')}>
+              </NcButton>
+              <NcButton size="sm" variant="outline" status="danger" onClick={() => this.applyPreset('invalid')}>
                 {t('PLAYGROUND.SCHEMA_PRESET_INVALID')}
-              </RcButton>
-              <RcButton size="sm" variant="outline" status="info" onClick={() => this.applyPreset('coerce')}>
+              </NcButton>
+              <NcButton size="sm" variant="outline" status="info" onClick={() => this.applyPreset('coerce')}>
                 {t('PLAYGROUND.SCHEMA_PRESET_COERCE')}
-              </RcButton>
+              </NcButton>
             </div>
 
-            <RcField label="serviceName (@Trim @IsString @MinLength(3))">
-              <RcInput
+            <NcField label="serviceName (@Trim @IsString @MinLength(3))">
+              <NcInput
                 value={this.serviceName}
                 onInput={(ev: Event) => {
                   this.serviceName = readEventValue(ev);
                 }}
               />
-            </RcField>
+            </NcField>
 
-            <RcField label="ownerEmail (@Trim @IsEmail)">
-              <RcInput
+            <NcField label="ownerEmail (@Trim @IsEmail)">
+              <NcInput
                 value={this.ownerEmail}
                 onInput={(ev: Event) => {
                   this.ownerEmail = readEventValue(ev);
                 }}
               />
-            </RcField>
+            </NcField>
 
             <div class="nw-form-grid-2">
-              <RcField label="tier (@IsEnum)">
-                <RcSelect
+              <NcField label="tier (@IsEnum)">
+                <NcSelect
                   value={this.tier}
                   options={[
                     ...DEPLOY_TIERS.map((v) => ({ value: v, label: v })),
@@ -505,37 +505,37 @@ class SchemaValidatorLab extends Component {
                     this.tier = val;
                   }}
                 />
-              </RcField>
+              </NcField>
 
-              <RcField label="replicas (@ToNumber @IsInt @Min(1) @Max(64))">
-                <RcInput
+              <NcField label="replicas (@ToNumber @IsInt @Min(1) @Max(64))">
+                <NcInput
                   value={this.replicas}
                   onInput={(ev: Event) => {
                     this.replicas = readEventValue(ev);
                   }}
                 />
-              </RcField>
+              </NcField>
             </div>
 
-            <RcField label="webhookUrl (@IsOptional @IsUrl)">
-              <RcInput
+            <NcField label="webhookUrl (@IsOptional @IsUrl)">
+              <NcInput
                 value={this.webhookUrl}
                 placeholder="https://hooks.nulweld.dev/deploy"
                 onInput={(ev: Event) => {
                   this.webhookUrl = readEventValue(ev);
                 }}
               />
-            </RcField>
+            </NcField>
 
-            <RcButton status="primary" onClick={this.runValidation}>
-              <RcIcon name="shield" size="15px" />
+            <NcButton status="primary" onClick={this.runValidation}>
+              <NcIcon name="shield" size="15px" />
               <span>{t('PLAYGROUND.SCHEMA_VALIDATE')}</span>
-            </RcButton>
+            </NcButton>
           </div>
-        </RcCard>
+        </NcCard>
 
         <div class="nw-stack">
-          <RcCard
+          <NcCard
             title="Validation Diagnostics & Coerced Instance"
             subtitle="Exact ClassValidationError diagnostics returned by validate(dto)."
             bordered
@@ -543,9 +543,9 @@ class SchemaValidatorLab extends Component {
             {this.result ? (
               this.result.ok ? (
                 <div class="nw-stack">
-                  <RcAlert status="success" title="0 Validation Issues">
+                  <NcAlert status="success" title="0 Validation Issues">
                     Payload transformed cleanly into a typed DeploymentSpecDto instance.
-                  </RcAlert>
+                  </NcAlert>
                   <CodeBlock
                     compact
                     title="Coerced DeploymentSpecDto"
@@ -555,13 +555,13 @@ class SchemaValidatorLab extends Component {
                 </div>
               ) : (
                 <div class="nw-stack">
-                  <RcAlert status="danger" title={`${this.result.errors.length} Property Violation(s)`}>
+                  <NcAlert status="danger" title={`${this.result.errors.length} Property Violation(s)`}>
                     Fix the highlighted fields or try a valid preset.
-                  </RcAlert>
+                  </NcAlert>
                   <div class="nw-error-list">
                     {this.result.errors.map((err) => (
                       <div key={err.property} class="nw-error-row">
-                        <RcBadge status="danger" size="sm">{err.property}</RcBadge>
+                        <NcBadge status="danger" size="sm">{err.property}</NcBadge>
                         <span>{err.constraints.join(' · ')}</span>
                       </div>
                     ))}
@@ -569,7 +569,7 @@ class SchemaValidatorLab extends Component {
                 </div>
               )
             ) : null}
-          </RcCard>
+          </NcCard>
 
           <CodeBlock
             compact
@@ -652,7 +652,7 @@ function classifyToken(name: string): Exclude<TokenCategory, 'all'> {
 }
 
 function parseTokensCss(cssText: string): TokenItem[] {
-  const darkIdx = cssText.indexOf('.rc-theme-dark');
+  const darkIdx = cssText.indexOf('.nc-theme-dark');
   const lightBlock = darkIdx >= 0 ? cssText.slice(0, darkIdx) : cssText;
   const darkBlock = darkIdx >= 0 ? cssText.slice(darkIdx) : '';
 
@@ -760,7 +760,7 @@ class TokenExplorerLab extends Component {
       <div class="nw-lab-stack">
         <div class="nw-token-toolbar">
           <div class="nw-token-search-wrap">
-            <RcInput
+            <NcInput
               value={this.query}
               placeholder={t('PLAYGROUND.TOKENS_SEARCH')}
               aria-label="Search CSS tokens"
@@ -771,13 +771,13 @@ class TokenExplorerLab extends Component {
             />
           </div>
           <div class="nw-row">
-            <RcBadge status="primary" variant="outline">
+            <NcBadge status="primary" variant="outline">
               {filtered.length} / {this.loadedFull ? this.tokens.length : 775} tokens
-            </RcBadge>
-            <RcButton variant="outline" status="secondary" size="sm" onClick={() => toggleTheme()}>
-              <RcIcon name={isDark ? 'sun' : 'moon'} size="14px" />
+            </NcBadge>
+            <NcButton variant="outline" status="secondary" size="sm" onClick={() => toggleTheme()}>
+              <NcIcon name={isDark ? 'sun' : 'moon'} size="14px" />
               <span>{isDark ? 'Preview Light' : 'Preview Dark'}</span>
-            </RcButton>
+            </NcButton>
           </div>
         </div>
 
@@ -809,9 +809,9 @@ class TokenExplorerLab extends Component {
         </div>
 
         {this.loadNote ? (
-          <RcAlert status="info" title="Fallback Token Snapshot">
+          <NcAlert status="info" title="Fallback Token Snapshot">
             {this.loadNote}
-          </RcAlert>
+          </NcAlert>
         ) : null}
 
         <p class="nw-muted">{t('PLAYGROUND.TOKENS_CLICK_COPY')}</p>
@@ -855,7 +855,7 @@ class TokenExplorerLab extends Component {
         </div>
 
         {filtered.length > this.pageSize ? (
-          <RcPaginator
+          <NcPaginator
             length={filtered.length}
             pageIndex={safePage}
             pageSize={this.pageSize}
@@ -930,10 +930,10 @@ class ArchitectureGraphLab extends Component {
                           this.selectedId = pkg.id;
                         }}
                       >
-                        <RcIcon name={pkg.icon} size="16px" status={isSelected ? 'primary' : 'secondary'} />
+                        <NcIcon name={pkg.icon} size="16px" status={isSelected ? 'primary' : 'secondary'} />
                         <span class="nw-arch-node-name">{pkg.name}</span>
-                        {isUp ? <RcBadge size="sm" status="warning" variant="outline">dep</RcBadge> : null}
-                        {isDown ? <RcBadge size="sm" status="info" variant="outline">consumer</RcBadge> : null}
+                        {isUp ? <NcBadge size="sm" status="warning" variant="outline">dep</NcBadge> : null}
+                        {isDown ? <NcBadge size="sm" status="info" variant="outline">consumer</NcBadge> : null}
                       </button>
                     );
                   })}
@@ -943,7 +943,7 @@ class ArchitectureGraphLab extends Component {
           })}
         </div>
 
-        <RcCard
+        <NcCard
           title={selectedPkg.name}
           subtitle={`${selectedPkg.dir} · ${selectedPkg.runtime}`}
           status={selectedPkg.badgeStatus}
@@ -953,8 +953,8 @@ class ArchitectureGraphLab extends Component {
         >
           <div class="nw-stack">
             <div class="nw-row">
-              <RcBadge status="success" variant="outline" size="sm">0 External Deps</RcBadge>
-              <RcBadge status={selectedPkg.badgeStatus} variant="outline" size="sm">{selectedPkg.runtime}</RcBadge>
+              <NcBadge status="success" variant="outline" size="sm">0 External Deps</NcBadge>
+              <NcBadge status={selectedPkg.badgeStatus} variant="outline" size="sm">{selectedPkg.runtime}</NcBadge>
             </div>
 
             <p class="nw-doc-p">{selectedPkg.summary}</p>
@@ -968,7 +968,7 @@ class ArchitectureGraphLab extends Component {
                   selectedPkg.dependsOn.map((depId) => {
                     const dep = NULWELD_PACKAGES.find((p) => p.id === depId);
                     return (
-                      <RcButton
+                      <NcButton
                         key={depId}
                         size="sm"
                         variant="outline"
@@ -978,7 +978,7 @@ class ArchitectureGraphLab extends Component {
                         }}
                       >
                         {dep?.name ?? depId}
-                      </RcButton>
+                      </NcButton>
                     );
                   })
                 )}
@@ -994,7 +994,7 @@ class ArchitectureGraphLab extends Component {
                   [...downstreamSet].map((cid) => {
                     const consumer = NULWELD_PACKAGES.find((p) => p.id === cid);
                     return (
-                      <RcButton
+                      <NcButton
                         key={cid}
                         size="sm"
                         variant="outline"
@@ -1004,7 +1004,7 @@ class ArchitectureGraphLab extends Component {
                         }}
                       >
                         {consumer?.name ?? cid}
-                      </RcButton>
+                      </NcButton>
                     );
                   })
                 )}
@@ -1022,7 +1022,7 @@ class ArchitectureGraphLab extends Component {
 
             <div class="nw-row">
               <LinkButton to={`/docs/${selectedPkg.docSlug}`} status="primary" size="sm">
-                <RcIcon name="book" size="14px" />
+                <NcIcon name="book" size="14px" />
                 <span>Read Documentation</span>
               </LinkButton>
               {selectedPkg.routeLink ? (
@@ -1032,7 +1032,7 @@ class ArchitectureGraphLab extends Component {
               ) : null}
             </div>
           </div>
-        </RcCard>
+        </NcCard>
       </div>
     );
   }
@@ -1107,14 +1107,14 @@ export class PlaygroundPage extends Component {
       <div class="nw-container nw-page">
         <header class="nw-page-header">
           <div class="nw-row">
-            <RcBadge status="primary" variant="outline" size="sm">Interactive Labs</RcBadge>
-            <RcBadge status="success" variant="outline" size="sm">Runs 100% in Browser</RcBadge>
+            <NcBadge status="primary" variant="outline" size="sm">Interactive Labs</NcBadge>
+            <NcBadge status="success" variant="outline" size="sm">Runs 100% in Browser</NcBadge>
           </div>
           <h1 class="nw-page-title">{t('PLAYGROUND.TITLE')}</h1>
           <p class="nw-page-subtitle">{t('PLAYGROUND.SUBTITLE')}</p>
         </header>
 
-        <RcTabs
+        <NcTabs
           tabs={tabs}
           activeId={this.activeTab}
           size="md"

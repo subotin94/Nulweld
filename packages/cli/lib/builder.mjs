@@ -12,6 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { CLI_PACKAGES_DIR } from './constants.mjs';
 import {
   assertSafeOutDir,
+  filterShadowedPackageImports,
   findWorkspaceRoot,
   formatBytes,
   isExcludedBuildFile,
@@ -19,6 +20,7 @@ import {
   isScssPartialPath,
   loadConsumerNpm,
   readNulweldConfig,
+  resolveOfficialPackageAsset,
   resolveSafePath,
   resolveWorkspacePackageFile,
   sha256Hex,
@@ -43,6 +45,7 @@ import {
 import { compileTsx, compileTs, collectTopLevelBindings } from '../tsx-compiler.mjs';
 import { compileScss } from '../scss-compiler.mjs';
 import { resolveNpmRequest } from '../npm-resolver.mjs';
+import { minifyCss, minifyJs } from './minify.mjs';
 import { hasWorkspaceConfig, isBrowserAccessibleLibFile, loadWorkspace, resolveWorkspaceLibSpecifier } from './workspace.mjs';
 import {
   GLYPHS,
@@ -227,6 +230,7 @@ export async function compileServerProject({
   outDir,
   packagesDir = null,
   workspaceRoot = null,
+  onlyCode = false,
   silent = false,
 } = {}) {
   if (!entry) throw new Error('compileServerProject() requires an `entry` file path.');
@@ -269,7 +273,9 @@ export async function compileServerProject({
     : resolveWorkspacePackageFile(rootDir, 'server', 'decorators.js');
   const webRuntimePath = fs.existsSync(path.join(resolvedPackagesDir, 'core', 'index.js'))
     ? path.join(resolvedPackagesDir, 'core', 'index.js')
-    : resolveWorkspacePackageFile(rootDir, 'core', 'index.js');
+    : fs.existsSync(path.join(resolvedPackagesDir, 'web', 'index.js'))
+      ? path.join(resolvedPackagesDir, 'web', 'index.js')
+      : resolveWorkspacePackageFile(rootDir, 'core', 'index.js');
 
   const { transformDecoratorsDetailed, hasCodeDecorator } = await import(pathToFileURL(compilerPath).href);
 
@@ -307,6 +313,12 @@ export async function compileServerProject({
     }
     const relFromServer = toPosix(path.relative(serverRootDir, diskPath));
     const ext = path.extname(diskPath).toLowerCase();
+    if (
+      onlyCode &&
+      !['.ts', '.mts', '.tsx', '.jsx', '.js', '.mjs', '.cjs', '.json'].includes(ext)
+    ) {
+      continue;
+    }
     let outRel = relFromServer;
     if (ext === '.ts') outRel = relFromServer.slice(0, -3) + '.js';
     else if (ext === '.mts') outRel = relFromServer.slice(0, -4) + '.mjs';
@@ -617,6 +629,8 @@ export async function buildProject({
   dir = 'demo',
   out = 'dist',
   api = null,
+  ssrEntry = null,
+  minify = false,
   workspaceRoot = null,
   silent = false,
 } = {}) {
@@ -641,19 +655,26 @@ export async function buildProject({
     workspace = null;
     workspaceLoadFailed = true;
   }
-  const packagesDir = fs.existsSync(path.join(appDir, 'packages'))
-    ? path.join(appDir, 'packages')
-    : fs.existsSync(path.join(rootDir, 'packages'))
-      ? path.join(rootDir, 'packages')
+  const appPackagesDir = path.join(appDir, 'packages');
+  const rootPackagesDir = path.join(rootDir, 'packages');
+  const hasAppPackagesDir = fs.existsSync(appPackagesDir) && fs.statSync(appPackagesDir).isDirectory();
+  const hasRootPackagesDir = fs.existsSync(rootPackagesDir) && fs.statSync(rootPackagesDir).isDirectory();
+  const hasLocalPackagesDir = hasAppPackagesDir || hasRootPackagesDir;
+  const packagesDir = hasAppPackagesDir
+    ? appPackagesDir
+    : hasRootPackagesDir
+      ? rootPackagesDir
       : CLI_PACKAGES_DIR;
   const libsDir = workspace?.libsDir || path.join(rootDir, 'libs');
   const appVendorDir = path.join(appDir, 'vendor');
   const rootVendorDir = path.join(rootDir, 'vendor');
 
   const { config } = readNulweldConfig(appDir, rootDir);
-  const resolveImports = { ...(config?.imports || {}) };
-  const workspaceLibImports = { ...(workspace?.browserLibImports || {}) };
   const npmInfo = loadConsumerNpm(appDir, rootDir);
+  const resolveImports = filterShadowedPackageImports(config?.imports || {}, npmInfo.imports, packagesDir, {
+    hasLocalPackagesDir,
+  });
+  const workspaceLibImports = { ...(workspace?.browserLibImports || {}) };
   const baseImports = { ...npmInfo.imports, ...workspaceLibImports, ...resolveImports };
 
   function webPathToDisk(webPath) {
@@ -663,7 +684,11 @@ export async function buildProject({
       return { disk, root: path.join(npmInfo.npmBaseDir, 'node_modules') };
     }
     if (clean.startsWith('/packages/')) {
-      return { disk: resolveSafePath(packagesDir, clean.slice('/packages'.length)), root: packagesDir };
+      const hit = resolveOfficialPackageAsset(packagesDir, clean.slice('/packages'.length), {
+        npmBaseDir: npmInfo.npmBaseDir,
+        packageDirs: npmInfo.packageDirs,
+      });
+      return { disk: hit.blocked ? null : hit.disk, root: hit.root };
     }
     if (clean.startsWith('/libs/')) {
       if (workspaceLoadFailed) {
@@ -804,12 +829,38 @@ export async function buildProject({
     return outWebPath;
   }
 
-  // 1. Enqueue all files in appDir (excluding dotfiles, secrets/DBs/logs, manifests, .d.*ts, _*.scss partials, tests, and outDir)
+  // Resolve optional standalone SSR entry file (excluded from public client assets)
+  let resolvedSsrEntry = null;
+  if (ssrEntry && typeof ssrEntry === 'string') {
+    const candidates = [
+      path.resolve(rootDir, ssrEntry),
+      path.resolve(appDir, ssrEntry),
+      path.resolve(process.cwd(), ssrEntry),
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+        resolvedSsrEntry = c;
+        break;
+      }
+    }
+    if (!resolvedSsrEntry) {
+      throw new Error(`SSR entry file does not exist: ${ssrEntry}`);
+    }
+  }
+  const ssrEntryNormKey = resolvedSsrEntry
+    ? (process.platform === 'win32' ? resolvedSsrEntry.toLowerCase() : resolvedSsrEntry)
+    : null;
+
+  // 1. Enqueue all files in appDir (excluding dotfiles, secrets/DBs/logs, manifests, .d.*ts, _*.scss partials, tests, SSR entry, and outDir)
   const buildIgnorePaths = new Set([outDir]);
   if (workspace?.distDir) buildIgnorePaths.add(path.resolve(workspace.distDir));
   for (const file of walkFiles(appDir, new Set(['.git', 'node_modules', 'dist', '.nulweld']), buildIgnorePaths)) {
     if (isExcludedBuildFile(appDir, file)) {
       continue;
+    }
+    if (ssrEntryNormKey) {
+      const fKey = process.platform === 'win32' ? path.resolve(file).toLowerCase() : path.resolve(file);
+      if (fKey === ssrEntryNormKey) continue;
     }
     const rel = toPosix(path.relative(appDir, file));
     enqueueWebPath('/' + rel);
@@ -893,10 +944,21 @@ export async function buildProject({
     }
   }
 
-  // 4. Compute Merkle SHA-256 8-char hashes for every hashable .js / .css asset
+  // 4. Compute Merkle SHA-256 8-char hashes for every hashable .js / .css asset.
+  // Include minify mode, minifier version salt, and minified output in the hash seed so
+  // toggling `--minify` or changing minifier output never reuses an immutable hashed filename.
+  const MINIFIER_HASH_SALT = 'minify:v2';
   const rawHashes = new Map();
   for (const [webPath, rec] of assets.entries()) {
-    rawHashes.set(webPath, sha256Hex(rec.content));
+    let hashInput = rec.content;
+    if (minify && typeof hashInput === 'string') {
+      if (rec.ext === '.js' || rec.ext === '.mjs') {
+        hashInput = minifyJs(hashInput);
+      } else if (rec.ext === '.css') {
+        hashInput = minifyCss(hashInput);
+      }
+    }
+    rawHashes.set(webPath, sha256Hex(hashInput));
   }
 
   function collectTransitiveDeps(startWebPath) {
@@ -916,6 +978,7 @@ export async function buildProject({
     return [...visited].sort();
   }
 
+  const minifySeed = minify ? `${MINIFIER_HASH_SALT}|` : 'minify:off|';
   const webPathToHashed = new Map();
   for (const [webPath, rec] of assets.entries()) {
     if (!rec.hashable) {
@@ -923,7 +986,7 @@ export async function buildProject({
       continue;
     }
     const deps = collectTransitiveDeps(webPath);
-    const combined = deps.map((d) => `${d}:${rawHashes.get(d) || ''}`).join('|');
+    const combined = minifySeed + deps.map((d) => `${d}:${rawHashes.get(d) || ''}`).join('|');
     const hash8 = sha256Hex(combined).slice(0, 8);
     const ext = path.posix.extname(webPath);
     const base = webPath.slice(0, -ext.length);
@@ -1087,11 +1150,6 @@ export async function buildProject({
     for (const dep of htmlRec.staticJsDeps) {
       visitJs(dep);
     }
-    for (const target of Object.values(resolveImports)) {
-      if (typeof target === 'string' && !target.endsWith('/')) {
-        visitJs(normalizeOutputWebPath(path.posix.normalize(target)));
-      }
-    }
 
     return [...preloads]
       .map((w) => webPathToHashed.get(w))
@@ -1118,6 +1176,9 @@ export async function buildProject({
         }
       }
       outputData = applyTextReplacements(outputData, reps);
+      if (minify) {
+        outputData = minifyJs(outputData);
+      }
     } else if (rec.ext === '.css') {
       outputData = outputData
         .replace(
@@ -1128,6 +1189,9 @@ export async function buildProject({
           /(url\(\s*)(['"]?)([^'")]+)\2(\s*\))/g,
           (_m, prefix, quote, ref, suffix) => `${prefix}${quote}${mapRef(webPath, ref, { allowBareRelative: true })}${quote}${suffix}`
         );
+      if (minify) {
+        outputData = minifyCss(outputData);
+      }
     } else if (rec.ext === '.html' || rec.ext === '.htm') {
       // Rewrite inline `<script type="module">` import specifiers first (using exact tag spans)
       const inlineReps = [];
@@ -1327,6 +1391,33 @@ export async function buildProject({
           clientDir: '../client',
           entryHtml: 'index.html',
           serverEntry: serverBuild.entryRel,
+          imports: prodImports,
+          manifest,
+        },
+        null,
+        2,
+      ) + '\n',
+      'utf8',
+    );
+  } else if (resolvedSsrEntry) {
+    const ssrOutDir = path.join(outDir, '.ssr');
+    serverBuild = await compileServerProject({
+      entry: resolvedSsrEntry,
+      outDir: ssrOutDir,
+      packagesDir,
+      workspaceRoot: rootDir,
+      onlyCode: true,
+      silent,
+    });
+    ssrManifestPath = path.join(ssrOutDir, 'ssr-manifest.json');
+    fs.writeFileSync(
+      ssrManifestPath,
+      JSON.stringify(
+        {
+          mode: 'ssr',
+          clientDir: '..',
+          entryHtml: 'index.html',
+          ssrEntry: serverBuild.entryRel,
           imports: prodImports,
           manifest,
         },

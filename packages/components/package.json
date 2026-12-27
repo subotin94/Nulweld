@@ -1,0 +1,62 @@
+{
+  "name": "@nulweld/components",
+  "version": "0.1.0",
+  "description": "Zero-dependency Nulweld Components UI library (38 Fluent components), theming, native dialog, and toast plugin for Nulweld.",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./components/*": "./components/*",
+    "./basic-components.js": "./basic-components.js",
+    "./form-data-components.js": "./form-data-components.js",
+    "./services.js": "./services.js",
+    "./README.md": "./README.md",
+    "./AGENTS.md": "./AGENTS.md",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "services.js",
+    "basic-components.js",
+    "form-data-components.js",
+    "components",
+    "README.md",
+    "AGENTS.md"
+  ],
+  "keywords": [
+    "nulweld",
+    "nulweld-components",
+    "ui",
+    "components",
+    "fluent",
+    "zero-dependency"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {},
+  "homepage": "https://nulweld.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_git/Nulweld",
+    "directory": "packages/components"
+  },
+  "bugs": {
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_workitems"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@nulweld/web": "^0.1.0",
+    "@nulweld/styles": "^0.1.0"
+  }
+}

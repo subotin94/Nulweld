@@ -10,6 +10,8 @@ export type AppType = 'frontend' | 'backend' | 'fullstack';
 export type LibRuntime = 'isomorphic' | 'browser' | 'node';
 export type ProjectType = 'application' | 'library';
 export type GraphFormat = 'text' | 'json' | 'mermaid' | 'html';
+export type AiAgentTarget = 'universal' | 'claude' | 'cursor' | 'copilot';
+export type AiAgentTargetInput = 'all' | AiAgentTarget | string | readonly string[];
 
 export interface ImportSpecifierMatch {
   specifier: string;
@@ -214,6 +216,7 @@ export interface CompileServerProjectOptions {
   outDir: string;
   packagesDir?: string | null;
   workspaceRoot?: string | null;
+  onlyCode?: boolean;
   silent?: boolean;
 }
 
@@ -229,6 +232,8 @@ export interface BuildProjectOptions {
   dir?: string;
   out?: string;
   api?: string | null;
+  ssrEntry?: string | null;
+  minify?: boolean;
   workspaceRoot?: string | null;
   silent?: boolean;
 }
@@ -336,6 +341,7 @@ export interface AuditProjectOptions {
   workspace?: Workspace | null;
   graph?: ProjectGraph | null;
   projectName?: string | null;
+  allowNulweldNpm?: boolean;
 }
 
 export interface AuditProjectResult {
@@ -353,8 +359,10 @@ export interface InitProjectOptions {
   name?: string;
   scope?: string;
   ai?: boolean;
+  agents?: AiAgentTargetInput;
   mcp?: boolean;
   strictZeroDep?: boolean;
+  npm?: boolean;
   force?: boolean;
   silent?: boolean;
 }
@@ -425,12 +433,16 @@ export interface BuildConsumerAiFilesOptions {
     rootRel: string;
     importPath?: string | null;
   }>;
+  agents?: AiAgentTargetInput;
+  targets?: AiAgentTargetInput;
   includeMcp?: boolean;
   strictZeroDep?: boolean;
 }
 
 export interface InitConsumerAiOptions {
   dir?: string;
+  agents?: AiAgentTargetInput;
+  targets?: AiAgentTargetInput;
   force?: boolean;
   includeMcp?: boolean;
   strictZeroDep?: boolean;
@@ -441,6 +453,7 @@ export interface InitConsumerAiResult {
   rootDir: string;
   preset: InitTemplate;
   renderMode: RenderMode;
+  agents: AiAgentTarget[];
   written: string[];
   skipped: string[];
 }
@@ -453,6 +466,7 @@ export interface McpHandlerOptions {
 export interface McpToolDefinition {
   name: string;
   description: string;
+  annotations?: Record<string, unknown>;
   inputSchema: Record<string, unknown>;
 }
 
@@ -465,11 +479,14 @@ export interface McpHandler {
 export interface McpReadableStream {
   on(event: string, listener: (...args: any[]) => void): unknown;
   off(event: string, listener: (...args: any[]) => void): unknown;
+  pause?: () => unknown;
   resume?: () => unknown;
 }
 
 export interface McpWritableStream {
   write(chunk: string | Uint8Array): unknown;
+  on?(event: string, listener: (...args: any[]) => void): unknown;
+  off?(event: string, listener: (...args: any[]) => void): unknown;
 }
 
 export interface StartMcpServerOptions extends McpHandlerOptions {
@@ -605,6 +622,7 @@ export declare const VALID_RENDER_MODES: readonly RenderMode[];
 export declare const VALID_GENERATORS: readonly GeneratorKind[];
 export declare const VALID_APP_TYPES: readonly AppType[];
 export declare const VALID_LIB_RUNTIMES: readonly LibRuntime[];
+export declare const VALID_AI_TARGETS: readonly AiAgentTarget[];
 
 export declare function hasUnsafeRawPath(rawUrl: string, options?: { allowColon?: boolean }): boolean;
 export declare function resolveSafePath(rootDir: string, rawUrlPath: string): string | null;
@@ -633,6 +651,7 @@ export declare function generateProject(options: GenerateProjectOptions): Promis
 export declare function buildResourceFiles(options: BuildResourceFilesOptions): BuildResourceFilesResult;
 export declare function buildConsumerAiFiles(options?: BuildConsumerAiFilesOptions): Record<string, string>;
 export declare function initConsumerAi(options?: InitConsumerAiOptions): InitConsumerAiResult;
+export declare function normalizeAiTargets(raw?: AiAgentTargetInput): AiAgentTarget[];
 export declare function createNulweldMcpHandler(options?: McpHandlerOptions): McpHandler;
 export declare function startMcpServer(options?: StartMcpServerOptions): McpServerHandle;
 export declare function loadWorkspace(startDir?: string, options?: { rootDir?: string }): Workspace;

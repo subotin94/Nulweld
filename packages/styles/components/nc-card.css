@@ -1,0 +1,30 @@
+/* Nulweld Components (@nulweld/styles): nc-card.css */
+@layer nc.reset, nc.tokens, nc.base, nc.components;
+
+@layer nc.components {
+  nc-card {
+    display: block;
+  }
+  .nc-card {
+    display: block;
+    font-family: var(--card-header-font-family);
+    background: var(--card-background-color);
+    color: var(--card-text-color);
+    border-radius: var(--card-border-radius);
+    overflow: hidden;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-card {
+      transition: box-shadow var(--transition-duration-fast) var(--transition-timing);
+    }
+  }
+  .nc-card-padded {
+    padding: var(--card-padding);
+  }
+  .nc-card-bordered {
+    border: 1px solid var(--card-border-color);
+  }
+  .nc-card-shadow {
+    box-shadow: var(--card-shadow);
+  }
+}

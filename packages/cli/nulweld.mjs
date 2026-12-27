@@ -52,7 +52,7 @@ import {
   VALID_APP_TYPES,
   VALID_LIB_RUNTIMES,
 } from './lib/generate.mjs';
-import { buildConsumerAiFiles, initConsumerAi } from './lib/ai.mjs';
+import { buildConsumerAiFiles, initConsumerAi, normalizeAiTargets, VALID_AI_TARGETS } from './lib/ai.mjs';
 import { createNulweldMcpHandler, startMcpServer } from './lib/mcp.mjs';
 import {
   loadWorkspace,
@@ -110,6 +110,8 @@ export {
   buildResourceFiles,
   buildConsumerAiFiles,
   initConsumerAi,
+  normalizeAiTargets,
+  VALID_AI_TARGETS,
   createNulweldMcpHandler,
   startMcpServer,
   VALID_GENERATORS,
@@ -316,12 +318,12 @@ function printHelp() {
       }) +
       [
         section('Workspace Scaffolding & Generators'),
-        `    ${cmd('nulweld init')} ${opt('[dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--scope <scope>] [--no-ai] [--no-mcp] [--strict-zero-dep] [--yes] [--force]')}`,
+        `    ${cmd('nulweld init')} ${opt('[dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--scope <scope>] [--agents all|universal,claude,cursor,copilot] [--no-ai] [--no-mcp] [--strict-zero-dep] [--yes] [--force]')}`,
         `    ${cmd('nulweld generate|g app')} ${opt('<name> [--type frontend|backend|fullstack] [--render spa|ssr|api-only] [--scope <tag>] [--port 4200] [--api-port 3000] [--dry-run]')}`,
         `    ${cmd('nulweld generate|g lib')} ${opt('<name> [--runtime isomorphic|browser|node] [--scope <tag>] [--import-path <alias>] [--dry-run]')}`,
         `    ${cmd('nulweld generate|g resource')} ${opt('<name> [--project <api-app>] [--shared <isomorphic-lib>] [--dry-run] [--force]')}`,
         section('AI & Agent Tooling'),
-        `    ${cmd('nulweld ai')} ${opt('[init|sync] [--dir .] [--force] [--no-mcp] [--strict-zero-dep] [--json]')}`,
+        `    ${cmd('nulweld ai')} ${opt('[init|sync] [--dir .] [--agents all|universal,claude,cursor,copilot] [--force] [--no-mcp] [--strict-zero-dep] [--json]')}`,
         `    ${cmd('nulweld mcp')} ${opt('[--dir .] [--allow-write]   (zero-dep stdio MCP server: docs, UI tokens, graph, audit, DevTools)')}`,
         section('Dev Watcher & Servers'),
         `    ${cmd('nulweld dev')} ${opt('[project[:port]...] [--all] [--port 4200] [--api-port 3000] [--host 127.0.0.1] [--allowed-hosts a,b] [--proxy http://...] [--api <entry>] [--ssr] [--verbose]')}`,
@@ -423,8 +425,10 @@ async function main() {
         name,
         scope,
         ai: flags['no-ai'] ? false : flags.ai !== undefined ? Boolean(flags.ai) : true,
+        agents: flags.agents !== undefined ? flags.agents : flags.targets,
         mcp: flags['no-mcp'] ? false : flags.mcp !== undefined ? Boolean(flags.mcp) : true,
         strictZeroDep: Boolean(flags['strict-zero-dep']),
+        npm: flags['no-npm'] ? false : flags.npm !== undefined ? Boolean(flags.npm) : undefined,
         force,
         silent,
       });
@@ -434,10 +438,14 @@ async function main() {
     case 'ai': {
       const sub = (positionals[1] || 'init').trim().toLowerCase();
       if (sub !== 'init' && sub !== 'sync') {
-        throw new Error(`Unknown "ai" subcommand "${sub}". Usage: nulweld ai [init|sync] [--dir .] [--force] [--no-mcp] [--strict-zero-dep] [--json]`);
+        throw new Error(`Unknown "ai" subcommand "${sub}". Usage: nulweld ai [init|sync] [--dir .] [--agents all|universal,claude,cursor,copilot] [--force] [--no-mcp] [--strict-zero-dep] [--json]`);
+      }
+      if (flags.dir !== undefined && (typeof flags.dir !== 'string' || !flags.dir.trim())) {
+        throw new Error('Invalid --dir value: expected a directory path.');
       }
       const res = initConsumerAi({
-        dir: typeof flags.dir === 'string' ? flags.dir : process.cwd(),
+        dir: flags.dir !== undefined ? flags.dir : process.cwd(),
+        agents: flags.agents !== undefined ? flags.agents : flags.targets,
         force: sub === 'sync' || Boolean(flags.force),
         includeMcp: flags['no-mcp'] ? false : flags.mcp !== undefined ? Boolean(flags.mcp) : true,
         strictZeroDep: Boolean(flags['strict-zero-dep']),
@@ -450,7 +458,10 @@ async function main() {
     }
 
     case 'mcp': {
-      const cwd = typeof flags.dir === 'string' ? path.resolve(process.cwd(), flags.dir) : process.cwd();
+      if (flags.dir !== undefined && (typeof flags.dir !== 'string' || !flags.dir.trim())) {
+        throw new Error('Invalid --dir value: expected a directory path.');
+      }
+      const cwd = flags.dir !== undefined ? path.resolve(process.cwd(), flags.dir) : process.cwd();
       const srv = startMcpServer({
         cwd,
         allowWrite: Boolean(flags['allow-write']),
@@ -749,6 +760,21 @@ async function main() {
         }
         const cliOptions = {};
         if (typeof flags.out === 'string') cliOptions.out = path.resolve(process.cwd(), flags.out);
+        if (typeof flags['ssr-entry'] === 'string') {
+          const fromCwd = path.resolve(process.cwd(), flags['ssr-entry']);
+          const fromProj = path.resolve(resolved.dir, flags['ssr-entry']);
+          cliOptions.ssrEntry = fs.existsSync(fromCwd) ? fromCwd : (fs.existsSync(fromProj) ? fromProj : fromCwd);
+        } else if (flags.ssr) {
+          for (const cand of ['ssr.tsx', 'ssr.ts', 'entry-server.tsx', 'entry-server.ts']) {
+            const full = path.join(resolved.dir, cand);
+            if (fs.existsSync(full)) {
+              cliOptions.ssrEntry = full;
+              break;
+            }
+          }
+        }
+        if (flags['no-minify']) cliOptions.minify = false;
+        else if (flags.minify) cliOptions.minify = true;
         const res = await runTarget({
           workspace,
           projectName: resolved.project.name,
@@ -762,7 +788,18 @@ async function main() {
 
       const out = typeof flags.out === 'string' ? flags.out : 'dist';
       const api = typeof flags.api === 'string' ? flags.api : null;
-      await buildProject({ dir: resolved.dir, out, api });
+      let ssrEntry = typeof flags['ssr-entry'] === 'string' ? flags['ssr-entry'] : null;
+      if (!ssrEntry && flags.ssr) {
+        for (const cand of ['ssr.tsx', 'ssr.ts', 'entry-server.tsx', 'entry-server.ts']) {
+          const full = path.join(resolved.dir, cand);
+          if (fs.existsSync(full)) {
+            ssrEntry = full;
+            break;
+          }
+        }
+      }
+      const minify = flags['no-minify'] ? false : Boolean(flags.minify);
+      await buildProject({ dir: resolved.dir, out, api, ssrEntry, minify });
       break;
     }
 
@@ -909,23 +946,21 @@ async function main() {
       } catch {
         workspace = null;
       }
+      const isWorkspaceProject = Boolean(arg && arg !== '.' && workspace?.projects && Object.hasOwn(workspace.projects, arg));
       if (flags.json) {
-        let dir = arg;
-        let projectName = null;
-        if (arg && arg !== '.' && workspace?.projects?.[arg]) {
-          dir = workspace.projects[arg].rootDir;
-          projectName = arg;
-        }
+        const dir = isWorkspaceProject ? workspace.projects[arg].rootDir : arg;
+        const projectName = isWorkspaceProject ? arg : null;
         const res = auditProject({
           dir,
           projectName,
           workspace: projectName ? workspace : null,
           json: true,
           silent: Boolean(flags.silent),
+          allowNulweldNpm: Boolean(flags['allow-nulweld-npm']),
         });
         process.exit(res.ok ? 0 : 1);
       }
-      if (arg && arg !== '.' && workspace?.projects?.[arg]) {
+      if (isWorkspaceProject && !flags['allow-nulweld-npm']) {
         const res = await runTarget({
           workspace,
           projectName: arg,
@@ -935,7 +970,15 @@ async function main() {
         });
         process.exit(res.exitCode ?? (res.ok ? 0 : 1));
       }
-      const res = auditProject({ dir: arg });
+      const dir = isWorkspaceProject ? workspace.projects[arg].rootDir : arg;
+      const projectName = isWorkspaceProject ? arg : null;
+      const res = auditProject({
+        dir,
+        projectName,
+        workspace: projectName ? workspace : null,
+        silent: Boolean(flags.silent),
+        allowNulweldNpm: Boolean(flags['allow-nulweld-npm']),
+      });
       process.exit(res.ok ? 0 : 1);
       break;
     }

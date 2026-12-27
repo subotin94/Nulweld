@@ -1,5 +1,5 @@
 {
-  "sourcePackage": "@resolve-components/theme",
+  "sourcePackage": "@nulweld/theme",
   "sourceVersion": "1.10.2",
   "themes": [
     "default",
@@ -19,163 +19,163 @@
     "color-danger-focus": "color-danger-default",
     "checkbox-icon-color": "checkbox-checked-icon-color",
     "input-focus-shadow-color": "color-primary-transparent-active",
-    "rcb-color": "button-filled-primary-background-color",
-    "rcb-color-hover": "button-filled-primary-hover-background-color",
-    "rcb-color-active": "button-filled-primary-active-background-color",
-    "rcb-text-on": "button-filled-primary-text-color",
-    "rc-sidenav-width": "sidenav-width",
-    "rc-sidenav-push-width": "sidenav-width"
+    "ncb-color": "button-filled-primary-background-color",
+    "ncb-color-hover": "button-filled-primary-hover-background-color",
+    "ncb-color-active": "button-filled-primary-active-background-color",
+    "ncb-text-on": "button-filled-primary-text-color",
+    "nc-sidenav-width": "sidenav-width",
+    "nc-sidenav-push-width": "sidenav-width"
   },
   "selectors": [
     {
       "component": "accordion",
-      "output": "components/rc-accordion.css",
-      "selector": "rc-accordion"
+      "output": "components/nc-accordion.css",
+      "selector": "nc-accordion"
     },
     {
       "component": "alert",
-      "output": "components/rc-alert.css",
-      "selector": "rc-alert"
+      "output": "components/nc-alert.css",
+      "selector": "nc-alert"
     },
     {
       "component": "autocomplete",
-      "output": "components/rc-autocomplete.css",
-      "selector": "rc-autocomplete"
+      "output": "components/nc-autocomplete.css",
+      "selector": "nc-autocomplete"
     },
     {
       "component": "badge",
-      "output": "components/rc-badge.css",
-      "selector": "rc-badge"
+      "output": "components/nc-badge.css",
+      "selector": "nc-badge"
     },
     {
       "component": "button",
-      "output": "components/rc-button.css",
-      "selector": "button[rcButton], a[rcButton], input[type=submit][rcButton], input[type=button][rcButton], input[type=reset][rcButton]"
+      "output": "components/nc-button.css",
+      "selector": "button[ncButton], a[ncButton], input[type=submit][ncButton], input[type=button][ncButton], input[type=reset][ncButton]"
     },
     {
       "component": "card",
-      "output": "components/rc-card.css",
-      "selector": "rc-card"
+      "output": "components/nc-card.css",
+      "selector": "nc-card"
     },
     {
       "component": "checkbox",
-      "output": "components/rc-checkbox.css",
-      "selector": "rc-checkbox"
+      "output": "components/nc-checkbox.css",
+      "selector": "nc-checkbox"
     },
     {
       "component": "chip",
-      "output": "components/rc-chip.css",
-      "selector": "rc-chip"
+      "output": "components/nc-chip.css",
+      "selector": "nc-chip"
     },
     {
       "component": "datepicker",
-      "output": "components/rc-datepicker.css",
-      "selector": "rc-datepicker"
+      "output": "components/nc-datepicker.css",
+      "selector": "nc-datepicker"
     },
     {
       "component": "dialog",
-      "output": "components/rc-dialog.css",
-      "selector": "rc-dialog"
+      "output": "components/nc-dialog.css",
+      "selector": "nc-dialog"
     },
     {
       "component": "file-upload",
-      "output": "components/rc-file-upload.css",
-      "selector": "rc-file-upload"
+      "output": "components/nc-file-upload.css",
+      "selector": "nc-file-upload"
     },
     {
       "component": "icon",
-      "output": "components/rc-icon.css",
-      "selector": "rc-icon"
+      "output": "components/nc-icon.css",
+      "selector": "nc-icon"
     },
     {
       "component": "infinite-scroll",
-      "output": "components/rc-infinite-scroll.css",
-      "selector": "rc-infinite-scroll"
+      "output": "components/nc-infinite-scroll.css",
+      "selector": "nc-infinite-scroll"
     },
     {
       "component": "input",
-      "output": "components/rc-input.css",
-      "selector": "input[rcInput], textarea[rcInput]"
+      "output": "components/nc-input.css",
+      "selector": "input[ncInput], textarea[ncInput]"
     },
     {
       "component": "menu",
-      "output": "components/rc-menu.css",
-      "selector": "rc-menu"
+      "output": "components/nc-menu.css",
+      "selector": "nc-menu"
     },
     {
       "component": "navbar",
-      "output": "components/rc-navbar.css",
-      "selector": "rc-navbar"
+      "output": "components/nc-navbar.css",
+      "selector": "nc-navbar"
     },
     {
       "component": "paginator",
-      "output": "components/rc-paginator.css",
-      "selector": "rc-paginator"
+      "output": "components/nc-paginator.css",
+      "selector": "nc-paginator"
     },
     {
       "component": "progress-bar",
-      "output": "components/rc-progress-bar.css",
-      "selector": "rc-progress-bar"
+      "output": "components/nc-progress-bar.css",
+      "selector": "nc-progress-bar"
     },
     {
       "component": "radio",
-      "output": "components/rc-radio.css",
-      "selector": "rc-radio-group"
+      "output": "components/nc-radio.css",
+      "selector": "nc-radio-group"
     },
     {
       "component": "select",
-      "output": "components/rc-select.css",
-      "selector": "rc-select"
+      "output": "components/nc-select.css",
+      "selector": "nc-select"
     },
     {
       "component": "sidenav",
-      "output": "components/rc-sidenav.css",
-      "selector": "rc-sidenav"
+      "output": "components/nc-sidenav.css",
+      "selector": "nc-sidenav"
     },
     {
       "component": "slider",
-      "output": "components/rc-slider.css",
-      "selector": "rc-slider"
+      "output": "components/nc-slider.css",
+      "selector": "nc-slider"
     },
     {
       "component": "spinner",
-      "output": "components/rc-spinner.css",
-      "selector": "rc-spinner"
+      "output": "components/nc-spinner.css",
+      "selector": "nc-spinner"
     },
     {
       "component": "table",
-      "output": "components/rc-table.css",
-      "selector": "rc-table, table[rcTable]"
+      "output": "components/nc-table.css",
+      "selector": "nc-table, table[ncTable]"
     },
     {
       "component": "tabs",
-      "output": "components/rc-tabs.css",
-      "selector": "rc-tabs"
+      "output": "components/nc-tabs.css",
+      "selector": "nc-tabs"
     },
     {
       "component": "toast",
-      "output": "components/rc-toast.css",
-      "selector": "rc-toast"
+      "output": "components/nc-toast.css",
+      "selector": "nc-toast"
     },
     {
       "component": "toggle",
-      "output": "components/rc-toggle.css",
-      "selector": "rc-toggle"
+      "output": "components/nc-toggle.css",
+      "selector": "nc-toggle"
     },
     {
       "component": "tooltip",
-      "output": "components/rc-tooltip.css",
-      "selector": "rc-tooltip-overlay"
+      "output": "components/nc-tooltip.css",
+      "selector": "nc-tooltip-overlay"
     },
     {
       "component": "tree",
-      "output": "components/rc-tree.css",
-      "selector": "rc-tree"
+      "output": "components/nc-tree.css",
+      "selector": "nc-tree"
     },
     {
       "component": "virtual-scroll",
-      "output": "components/rc-virtual-scroll.css",
-      "selector": "rc-virtual-scroll-viewport"
+      "output": "components/nc-virtual-scroll.css",
+      "selector": "nc-virtual-scroll-viewport"
     }
   ],
   "sources": [
@@ -191,7 +191,7 @@
       "id": "theme:default",
       "kind": "theme",
       "file": "styles/themes/_default.scss",
-      "selector": ":root, .rc-theme-default",
+      "selector": ":root, .nc-theme-default",
       "sha256": "5ec5762fcd97baae444c39e4314d2e50e738eddc572a41a813fb95363ccd3ae9",
       "bytes": 17916
     },
@@ -199,7 +199,7 @@
       "id": "theme:dark",
       "kind": "theme",
       "file": "styles/themes/_dark.scss",
-      "selector": ".rc-theme-dark",
+      "selector": ".nc-theme-dark",
       "sha256": "0566231f1ae31addf6237751afcb0835187760a44c8571cc410ef67046afba4f",
       "bytes": 6070
     },
@@ -215,7 +215,7 @@
       "id": "component:accordion",
       "kind": "component",
       "file": "accordion/rc-accordion.scss",
-      "selector": "rc-accordion",
+      "selector": "nc-accordion",
       "sha256": "338beaf1d15b6d65f0625a4c7173189531ce7275ccb377dfe0a570fb5f4be584",
       "bytes": 5743
     },
@@ -223,7 +223,7 @@
       "id": "component:alert",
       "kind": "component",
       "file": "alert/rc-alert.scss",
-      "selector": "rc-alert",
+      "selector": "nc-alert",
       "sha256": "5c33a26d0781efa36482b10a9e6dc3d02429d81ab69cfec1d45af2f4f843eb56",
       "bytes": 5031
     },
@@ -231,7 +231,7 @@
       "id": "component:autocomplete",
       "kind": "component",
       "file": "autocomplete/rc-autocomplete.scss",
-      "selector": "rc-autocomplete",
+      "selector": "nc-autocomplete",
       "sha256": "418406a6e6d0386deae412d9534a464abd97e05cd2c9743a2a8cdb06eebeee4d",
       "bytes": 3294
     },
@@ -239,7 +239,7 @@
       "id": "component:badge",
       "kind": "component",
       "file": "badge/rc-badge.scss",
-      "selector": "rc-badge",
+      "selector": "nc-badge",
       "sha256": "a8f72a552ba3bad0ad554faca1ffeb9d727d36a5bdc3b79e12c9588b511b086f",
       "bytes": 1593
     },
@@ -247,7 +247,7 @@
       "id": "component:button",
       "kind": "component",
       "file": "button/rc-button.scss",
-      "selector": "button[rcButton], a[rcButton], input[type=submit][rcButton], input[type=button][rcButton], input[type=reset][rcButton]",
+      "selector": "button[ncButton], a[ncButton], input[type=submit][ncButton], input[type=button][ncButton], input[type=reset][ncButton]",
       "sha256": "f8c9100378e5257cdafdc23f94f9355bb9c129f19e68c46f7099563f58b50eae",
       "bytes": 8702
     },
@@ -255,7 +255,7 @@
       "id": "component:card",
       "kind": "component",
       "file": "card/rc-card.scss",
-      "selector": "rc-card",
+      "selector": "nc-card",
       "sha256": "6936762cffde1f8fc7d0f0dd52d21e329f26cd4e0a38d6977ef88d141dc6395c",
       "bytes": 944
     },
@@ -263,7 +263,7 @@
       "id": "component:checkbox",
       "kind": "component",
       "file": "checkbox/rc-checkbox.scss",
-      "selector": "rc-checkbox",
+      "selector": "nc-checkbox",
       "sha256": "034154255a259de414f81cb985d94fad5b22c5ab8bf415ba7fbf4608bf58e469",
       "bytes": 7010
     },
@@ -271,7 +271,7 @@
       "id": "component:chip",
       "kind": "component",
       "file": "chip/rc-chip.scss",
-      "selector": "rc-chip",
+      "selector": "nc-chip",
       "sha256": "26130d28e27e1a33588530c8b0b11d78d01337a7079840c63896977b3b367b0b",
       "bytes": 5482
     },
@@ -279,7 +279,7 @@
       "id": "component:datepicker",
       "kind": "component",
       "file": "datepicker/rc-datepicker.scss",
-      "selector": "rc-datepicker",
+      "selector": "nc-datepicker",
       "sha256": "ab574794a4d5736d9fdffbbc00d95b231b3015eeb6fdcf2f132962ad03d6ab8f",
       "bytes": 11766
     },
@@ -287,7 +287,7 @@
       "id": "component:dialog",
       "kind": "component",
       "file": "dialog/rc-dialog.scss",
-      "selector": "rc-dialog",
+      "selector": "nc-dialog",
       "sha256": "c9452658b15a22df84e2d4cc0fe5f30c0399714cc7af9745c873ee6b9101743d",
       "bytes": 4230
     },
@@ -295,7 +295,7 @@
       "id": "component:file-upload",
       "kind": "component",
       "file": "file-upload/rc-file-upload.scss",
-      "selector": "rc-file-upload",
+      "selector": "nc-file-upload",
       "sha256": "89299f020a22bf64d98e8ddda93fafcb6c1a3b9daae38614ecfbd4003a6b63e0",
       "bytes": 4174
     },
@@ -303,7 +303,7 @@
       "id": "component:icon",
       "kind": "component",
       "file": "icon/rc-icon.scss",
-      "selector": "rc-icon",
+      "selector": "nc-icon",
       "sha256": "30c68d5c1c44b27e26ae08f1ca40430ae0941792479621b0ca54f6e125856bd3",
       "bytes": 1182
     },
@@ -311,7 +311,7 @@
       "id": "component:infinite-scroll",
       "kind": "component",
       "file": "infinite-scroll/rc-infinite-scroll.scss",
-      "selector": "rc-infinite-scroll",
+      "selector": "nc-infinite-scroll",
       "sha256": "c438afd53bbbaf68ac7b481f0dee8218893bbb44d8e109626d272e9cdb656b62",
       "bytes": 2280
     },
@@ -319,7 +319,7 @@
       "id": "component:input",
       "kind": "component",
       "file": "input/rc-input.scss",
-      "selector": "input[rcInput], textarea[rcInput]",
+      "selector": "input[ncInput], textarea[ncInput]",
       "sha256": "51d2f64dfaaa80a974627cf7222a086fa7035cb5a5907f3193f94775416547a3",
       "bytes": 5309
     },
@@ -327,7 +327,7 @@
       "id": "component:menu",
       "kind": "component",
       "file": "menu/rc-menu.scss",
-      "selector": "rc-menu",
+      "selector": "nc-menu",
       "sha256": "06dca09f64959e1ae84cda6b581358f32b72ac9f33952acbba999d0953484cbf",
       "bytes": 2230
     },
@@ -335,7 +335,7 @@
       "id": "component:navbar",
       "kind": "component",
       "file": "navbar/rc-navbar.scss",
-      "selector": "rc-navbar",
+      "selector": "nc-navbar",
       "sha256": "b2f1d9196953acbc7ab2e2a6447c439227ccde776fc58afbe58a74467804fd33",
       "bytes": 4340
     },
@@ -343,7 +343,7 @@
       "id": "component:paginator",
       "kind": "component",
       "file": "paginator/rc-paginator.scss",
-      "selector": "rc-paginator",
+      "selector": "nc-paginator",
       "sha256": "6a95f3b46e4f996ced3ec07b628fb2b5e312abb68cf9af04e83a14de2708374d",
       "bytes": 2227
     },
@@ -351,7 +351,7 @@
       "id": "component:progress-bar",
       "kind": "component",
       "file": "progress-bar/rc-progress-bar.scss",
-      "selector": "rc-progress-bar",
+      "selector": "nc-progress-bar",
       "sha256": "b9e7e74347a65918438ced5e4f9b232ce7871a7a905b8e57641998b52e764ce8",
       "bytes": 5233
     },
@@ -359,7 +359,7 @@
       "id": "component:radio",
       "kind": "component",
       "file": "radio/rc-radio.scss",
-      "selector": "rc-radio-group",
+      "selector": "nc-radio-group",
       "sha256": "8f2bd5079aa5c6a5c64bd03a8405cc8faa31ce00ce1f6c2a77c339ca72bc70b2",
       "bytes": 4169
     },
@@ -367,7 +367,7 @@
       "id": "component:select",
       "kind": "component",
       "file": "select/rc-select.scss",
-      "selector": "rc-select",
+      "selector": "nc-select",
       "sha256": "377ae66b6b099a3c753a478e48ccc15b4395d0cda7b3fa39d46f16b6a74b1b07",
       "bytes": 10092
     },
@@ -375,7 +375,7 @@
       "id": "component:sidenav",
       "kind": "component",
       "file": "sidenav/rc-sidenav.scss",
-      "selector": "rc-sidenav",
+      "selector": "nc-sidenav",
       "sha256": "2fd86115a37cc1a09f7c60dd3cf6ba7ee7cf91ed140af6853bf5acdcf4eb0490",
       "bytes": 6614
     },
@@ -383,7 +383,7 @@
       "id": "component:slider",
       "kind": "component",
       "file": "slider/rc-slider.scss",
-      "selector": "rc-slider",
+      "selector": "nc-slider",
       "sha256": "7bc8756647527fbdbb1532b584d7d7d8b6e33448c79f623bd84591ac25778bbe",
       "bytes": 11277
     },
@@ -391,7 +391,7 @@
       "id": "component:spinner",
       "kind": "component",
       "file": "spinner/rc-spinner.scss",
-      "selector": "rc-spinner",
+      "selector": "nc-spinner",
       "sha256": "20de4488499c9def15f4466031532e7de87013051f5d65d693695d944c2dcf7a",
       "bytes": 3802
     },
@@ -399,7 +399,7 @@
       "id": "component:table",
       "kind": "component",
       "file": "table/rc-table.scss",
-      "selector": "rc-table, table[rcTable]",
+      "selector": "nc-table, table[ncTable]",
       "sha256": "308c9056a45d2c44befc231f35b5cc15328209225dae839837c0fee26c6a69c0",
       "bytes": 4915
     },
@@ -407,7 +407,7 @@
       "id": "component:tabs",
       "kind": "component",
       "file": "tabs/rc-tabs.scss",
-      "selector": "rc-tabs",
+      "selector": "nc-tabs",
       "sha256": "0992f2a4355181fd8f03ba2a23083990af80785ce68760801461ad4d26a0020d",
       "bytes": 5540
     },
@@ -415,7 +415,7 @@
       "id": "component:toast",
       "kind": "component",
       "file": "toast/rc-toast.scss",
-      "selector": "rc-toast",
+      "selector": "nc-toast",
       "sha256": "c1d842d8fd5462384815d62ea8945c28720553bef82e971301045d6d681b6d64",
       "bytes": 6884
     },
@@ -423,7 +423,7 @@
       "id": "component:toggle",
       "kind": "component",
       "file": "toggle/rc-toggle.scss",
-      "selector": "rc-toggle",
+      "selector": "nc-toggle",
       "sha256": "d788ab3a490e7b374e049a7832688919bd6cb7ed171a41b06fad1b3e0405ace8",
       "bytes": 4877
     },
@@ -431,7 +431,7 @@
       "id": "component:tooltip",
       "kind": "component",
       "file": "tooltip/rc-tooltip.scss",
-      "selector": "rc-tooltip-overlay",
+      "selector": "nc-tooltip-overlay",
       "sha256": "8d906ab3d56f6bb2537cf93bc90ee25e44c0d74f020b99907a942968850f2bc4",
       "bytes": 899
     },
@@ -439,7 +439,7 @@
       "id": "component:tree",
       "kind": "component",
       "file": "tree/rc-tree.scss",
-      "selector": "rc-tree",
+      "selector": "nc-tree",
       "sha256": "f89d698e1fbdf8da032be62d35202d1922a6107bdc50abba79004ba018613fb5",
       "bytes": 4660
     },
@@ -447,7 +447,7 @@
       "id": "component:virtual-scroll",
       "kind": "component",
       "file": "virtual-scroll/rc-virtual-scroll.scss",
-      "selector": "rc-virtual-scroll-viewport",
+      "selector": "nc-virtual-scroll-viewport",
       "sha256": "36254c27dcb4c0a9c5b2f4716337ba984b6b3806d32f00a7a37be3f66b93687c",
       "bytes": 964
     }

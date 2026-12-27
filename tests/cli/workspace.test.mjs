@@ -91,7 +91,7 @@ describe('Nulweld Workspace Registry & Dependency Graph (Repo Dogfooding)', () =
     assert.equal(graph.dependencies['erp-web'].has('erp-api'), false, 'erp-web must not form a compile-time cycle with erp-api');
 
     // UI test discovery excludes demo-smoke and styles-tokens to prevent duplicate runs
-    const uiTestBasenames = discoverProjectTestFiles(ws, ws.projects.ui).map((f) => path.basename(f));
+    const uiTestBasenames = discoverProjectTestFiles(ws, ws.projects.components).map((f) => path.basename(f));
     assert.equal(uiTestBasenames.includes('demo-smoke.test.mjs'), false);
     assert.equal(uiTestBasenames.includes('styles-tokens.test.mjs'), false);
     assert.equal(uiTestBasenames.includes('basic-components.test.mjs'), true);

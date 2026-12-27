@@ -1,6 +1,6 @@
 import { Component, Signal, inject } from '@nulweld/web';
 import { I18N_TOKEN } from '@nulweld/i18n';
-import { RcButton, RcIcon, TOAST_TOKEN } from '@nulweld/ui';
+import { NcButton, NcIcon, TOAST_TOKEN } from '@nulweld/components';
 
 export type CodeLanguage = 'tsx' | 'ts' | 'scss' | 'bash' | 'json' | 'html';
 
@@ -144,7 +144,7 @@ export function tokenizeCode(source: string, lang: CodeLanguage): CodeToken[] {
       continue;
     }
 
-    // JSX / HTML tags (<Component, </div, <RcButton)
+    // JSX / HTML tags (<Component, </div, <NcButton)
     if ((lang === 'tsx' || lang === 'html') && ch === '<') {
       const isClose = next === '/';
       const tagStart = isClose ? i + 2 : i + 1;
@@ -209,11 +209,32 @@ export function tokenizeCode(source: string, lang: CodeLanguage): CodeToken[] {
   return tokens;
 }
 
+/** Split flat token stream into per-line token arrays for crisp line-numbered rendering. */
+function splitTokensByLine(tokens: CodeToken[]): CodeToken[][] {
+  const lines: CodeToken[][] = [[]];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok.text.includes('\n')) {
+      lines[lines.length - 1].push(tok);
+      continue;
+    }
+    const parts = tok.text.split('\n');
+    for (let p = 0; p < parts.length; p++) {
+      if (p > 0) lines.push([]);
+      if (parts[p]) {
+        lines[lines.length - 1].push({ kind: tok.kind, text: parts[p] });
+      }
+    }
+  }
+  return lines;
+}
+
 export interface CodeBlockProps {
   readonly code: string;
   readonly language?: CodeLanguage;
   readonly title?: string;
   readonly compact?: boolean;
+  readonly lineNumbers?: boolean;
   readonly class?: string;
 }
 
@@ -224,6 +245,7 @@ export class CodeBlock extends Component<CodeBlockProps> {
   private timer: ReturnType<typeof setTimeout> | null = null;
 
   @Signal() copied = false;
+  @Signal() wrapped = false;
 
   onDestroy() {
     if (this.timer !== null) {
@@ -260,13 +282,26 @@ export class CodeBlock extends Component<CodeBlockProps> {
       language = 'tsx',
       title,
       compact = false,
+      lineNumbers,
       class: extraClass,
     } = this.props;
     const { t } = this.i18n;
     const tokens = tokenizeCode(code, language);
+    const lines = splitTokensByLine(tokens);
+    const showLineNumbers = lineNumbers !== undefined ? lineNumbers : !compact && lines.length >= 4;
 
     return (
-      <div class={['nw-code', compact ? 'nw-code--compact' : '', extraClass || ''].filter(Boolean).join(' ')}>
+      <div
+        class={[
+          'nw-code',
+          compact ? 'nw-code--compact' : '',
+          this.wrapped ? 'nw-code--wrap' : '',
+          showLineNumbers ? 'nw-code--numbered' : '',
+          extraClass || '',
+        ]
+          .filter(Boolean)
+          .join(' ')}
+      >
         <div class="nw-code-header">
           <div class="nw-code-meta">
             <span class="nw-code-dots" aria-hidden="true">
@@ -277,28 +312,66 @@ export class CodeBlock extends Component<CodeBlockProps> {
             {title ? <span class="nw-code-title">{title}</span> : null}
             <span class="nw-code-lang">{language}</span>
           </div>
-          <RcButton
-            variant="ghost"
-            status="secondary"
-            size="sm"
-            onClick={this.handleCopy}
-            aria-label={`${t('SITE.COPY')} ${title || language}`}
-          >
-            <RcIcon name={this.copied ? 'checkmark' : 'copy'} size="14px" />
-            <span>{this.copied ? t('SITE.COPIED') : t('SITE.COPY')}</span>
-          </RcButton>
+
+          <div class="nw-code-actions">
+            {lines.length >= 4 && !compact ? (
+              <button
+                type="button"
+                class={this.wrapped ? 'nw-code-tool-btn nw-code-tool-btn--active' : 'nw-code-tool-btn'}
+                aria-pressed={this.wrapped ? 'true' : 'false'}
+                onClick={() => {
+                  this.wrapped = !this.wrapped;
+                }}
+              >
+                {this.wrapped ? t('DOCS.NOWRAP_CODE') : t('DOCS.WRAP_CODE')}
+              </button>
+            ) : null}
+            <NcButton
+              variant="ghost"
+              status={this.copied ? 'success' : 'secondary'}
+              size="sm"
+              onClick={this.handleCopy}
+              aria-label={`${t('SITE.COPY')} ${title || language}`}
+            >
+              <NcIcon name={this.copied ? 'checkmark' : 'copy'} size="14px" />
+              <span>{this.copied ? t('SITE.COPIED') : t('SITE.COPY')}</span>
+            </NcButton>
+          </div>
         </div>
+
         <pre class="nw-code-pre">
           <code class="nw-code-inner">
-            {tokens.map((tok, idx) =>
-              tok.kind === 'plain' ? (
-                tok.text
-              ) : (
-                <span key={idx} class={`nw-tok-${tok.kind}`}>
-                  {tok.text}
-                </span>
-              ),
-            )}
+            {showLineNumbers
+              ? lines.map((lineToks, lineIdx) => (
+                  <span key={lineIdx} class="nw-code-line">
+                    <span class="nw-code-ln" aria-hidden="true">
+                      {lineIdx + 1}
+                    </span>
+                    <span class="nw-code-line-text">
+                      {lineToks.length === 0
+                        ? '\u00A0'
+                        : lineToks.map((tok, tIdx) =>
+                            tok.kind === 'plain' ? (
+                              tok.text
+                            ) : (
+                              <span key={tIdx} class={`nw-tok-${tok.kind}`}>
+                                {tok.text}
+                              </span>
+                            ),
+                          )}
+                    </span>
+                    {lineIdx < lines.length - 1 ? '\n' : ''}
+                  </span>
+                ))
+              : tokens.map((tok, idx) =>
+                  tok.kind === 'plain' ? (
+                    tok.text
+                  ) : (
+                    <span key={idx} class={`nw-tok-${tok.kind}`}>
+                      {tok.text}
+                    </span>
+                  ),
+                )}
           </code>
         </pre>
       </div>

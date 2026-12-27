@@ -157,7 +157,7 @@ function loadTsxCompiler() {
 
 /**
  * Discover sibling `@nulweld/*` packages under `packages/` so Node SSR can import
- * `@nulweld/web`, `@nulweld/ui`, `@nulweld/router`, `@nulweld/schema`, etc. with zero `node_modules`.
+ * `@nulweld/web`, `@nulweld/components`, `@nulweld/router`, `@nulweld/schema`, etc. with zero `node_modules`.
  */
 function getWorkspacePackageMap() {
   if (cachedWorkspaceMap) return cachedWorkspaceMap;

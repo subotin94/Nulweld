@@ -3,10 +3,9 @@
 /**
  * Zero-dependency Nulweld Styles Sync & Compiler Pipeline.
  *
- * Compiles REAL design tokens, global base styles, and ALL component SCSS
- * stylesheets directly from `@resolve-components/theme` (`libs/resolve-components/src/lib/`
- * or an npm-installed `@resolve-components/theme` package) using only Node 22 built-ins
- * and `packages/cli/scss-compiler.mjs`.
+ * Compiles design tokens, global base styles, and ALL component SCSS
+ * stylesheets from a Nulweld theme SCSS source directory (`--from <path>` or
+ * `NULWELD_THEME_DIR`) using only Node.js built-ins and `packages/cli/scss-compiler.mjs`.
  *
  * Usage:
  *   node packages/styles/sync-styles.mjs [--from <path>]
@@ -21,12 +20,9 @@ import { compileScss } from '../cli/scss-compiler.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const FALLBACK_SIBLING_SOURCE_DIR = path.resolve(
-  __dirname,
-  '../../../resolve-components/libs/resolve-components/src/lib',
-);
-const LAYER_HEADER = '@layer rc.reset, rc.tokens, rc.base, rc.components;';
+const LAYER_HEADER = '@layer nc.reset, nc.tokens, nc.base, nc.components;';
 const SAFE_IDENT_RE = /^[a-zA-Z0-9_-]+$/;
+const SAFE_SELECTOR_RE = /^[a-zA-Z0-9_\s,.*#:\[\]="'>+~()-]+$/;
 
 /**
  * Enforce `/^[a-zA-Z0-9_-]+$/` on theme/component identifiers to prevent path traversal
@@ -40,6 +36,27 @@ function assertSafeIdentifier(value, label) {
     throw new Error(`Invalid ${label}: "${value}" (expected /^[a-zA-Z0-9_-]+$/)`);
   }
   return value;
+}
+
+/**
+ * Enforce a strict CSS selector allowlist on component host selectors to prevent
+ * CSS block breakout, comment injection, and `$` replacement-pattern expansion.
+ * @param {string} value
+ * @param {string} [label]
+ * @returns {string}
+ */
+export function assertSafeSelector(value, label = 'component selector') {
+  if (
+    typeof value !== 'string' ||
+    !value.trim() ||
+    value.includes('/*') ||
+    value.includes('*/') ||
+    /[\r\n\f\v{};]/.test(value) ||
+    !SAFE_SELECTOR_RE.test(value)
+  ) {
+    throw new Error(`Invalid ${label}: "${String(value)}"`);
+  }
+  return value.trim();
 }
 
 /**
@@ -60,31 +77,27 @@ function assertPathInside(rootDir, targetPath, label) {
 }
 
 /**
- * Resolve the `@resolve-components/theme` SCSS source directory using:
+ * Resolve the theme SCSS source directory using:
  *   1. Explicit `--from` / `options.fromDir`
- *   2. `RESOLVE_COMPONENTS_DIR` environment variable
- *   3. Co-located sibling monorepo path (only if present on disk)
+ *   2. `NULWELD_THEME_DIR` environment variable
  *
  * @param {string} [explicitFromDir]
  * @returns {string}
  */
 export function resolveSourceDir(explicitFromDir) {
-  const configured = explicitFromDir || process.env.RESOLVE_COMPONENTS_DIR || '';
+  const configured = explicitFromDir || process.env.NULWELD_THEME_DIR || '';
   if (configured) {
     return path.resolve(configured);
   }
-  if (fs.existsSync(FALLBACK_SIBLING_SOURCE_DIR)) {
-    return FALLBACK_SIBLING_SOURCE_DIR;
-  }
   throw new Error(
-    'Could not locate @resolve-components/theme SCSS source. ' +
-      'Pass --from <path> or set RESOLVE_COMPONENTS_DIR=<path-to-theme-src-lib> ' +
+    'Could not locate theme SCSS source. ' +
+      'Pass --from <path> or set NULWELD_THEME_DIR=<path-to-theme-src-lib> ' +
       '(expected styles/theming/_mapping.scss).',
   );
 }
 
 /**
- * Known upstream Resolve SCSS token aliases for minor upstream naming inconsistencies
+ * Known upstream SCSS token aliases for minor upstream naming inconsistencies
  * (e.g. `rc-checkbox.scss` referencing `checkbox-icon-color`, `_mapping.scss` referencing
  * `border-radius-lg` / `color-success-focus`, and `rc-button.scss` / `rc-sidenav.scss`
  * scoped custom properties). Only emitted when referenced and missing from upstream maps.
@@ -104,13 +117,29 @@ const COMPAT_TOKEN_ALIASES = {
   'color-info-focus': 'color-info-default',
   'checkbox-icon-color': 'checkbox-checked-icon-color',
   'input-focus-shadow-color': 'color-primary-transparent-active',
-  'rcb-color': 'button-filled-primary-background-color',
-  'rcb-color-hover': 'button-filled-primary-hover-background-color',
-  'rcb-color-active': 'button-filled-primary-active-background-color',
-  'rcb-text-on': 'button-filled-primary-text-color',
-  'rc-sidenav-width': 'sidenav-width',
-  'rc-sidenav-push-width': 'sidenav-width',
+  'ncb-color': 'button-filled-primary-background-color',
+  'ncb-color-hover': 'button-filled-primary-hover-background-color',
+  'ncb-color-active': 'button-filled-primary-active-background-color',
+  'ncb-text-on': 'button-filled-primary-text-color',
+  'nc-sidenav-width': 'sidenav-width',
+  'nc-sidenav-push-width': 'sidenav-width',
 };
+
+/**
+ * Nulweld default-theme token overrides applied when assembling the `default` theme map
+ * so `syncNulweldStyles()` reproducibly emits WCAG-AA light hint contrast and the
+ * Nulweld Fluent/mono font stacks without drift across `tokens.css` and `nulweld-styles.css`.
+ * @type {Readonly<Record<string, string>>}
+ */
+export const DEFAULT_THEME_TOKEN_OVERRIDES = Object.freeze({
+  'text-hint-color': 'color-basic-700',
+  'font-family-primary':
+    "'Segoe UI Variable', 'Segoe UI', ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Inter', 'Roboto', 'Helvetica Neue', sans-serif",
+  'font-family-secondary':
+    "'Segoe UI Variable', 'Segoe UI', ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Inter', 'Roboto', 'Helvetica Neue', sans-serif",
+  'font-family-mono':
+    "'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, 'SFMono-Regular', 'Consolas', monospace",
+});
 
 /** @param {string} text */
 function sha256(text) {
@@ -307,8 +336,8 @@ function deepResolveValue(themeMap, value, seen = new Set()) {
 }
 
 /**
- * Resolve source layout for either the Resolve monorepo (`src/lib`) or an npm-installed
- * `@resolve-components/theme` package directory.
+ * Resolve source layout for either a theme `src/lib` directory or a packaged
+ * theme directory.
  * @param {string} fromDir
  */
 function resolveSourceLayout(fromDir) {
@@ -324,9 +353,9 @@ function resolveSourceLayout(fromDir) {
     return { libRoot: path.join(abs, 'src', 'lib'), pkgRoot: abs };
   }
   throw new Error(
-    `Could not locate @resolve-components/theme SCSS source at "${abs}". ` +
+    `Could not locate theme SCSS source at "${abs}". ` +
       'Expected styles/theming/_mapping.scss (or src/lib/styles/theming/_mapping.scss). ' +
-      'Pass --from <path> or set RESOLVE_COMPONENTS_DIR=<path>.',
+      'Pass --from <path> or set NULWELD_THEME_DIR=<path>.',
   );
 }
 
@@ -396,7 +425,7 @@ function readComponentSelectorFromTs(tsFile, folder) {
 
 /**
  * Discover all component folders, SCSS files, and real selectors from `src/index.ts`
- * (or `ai-index/components.md` when syncing from a published npm `@resolve-components/theme` pkg).
+ * (or `ai-index/components.md` when syncing from a packaged theme directory).
  * Zero directory scanning (`Get-ChildItem`) required.
  * @param {string} libRoot
  * @param {string} pkgRoot
@@ -405,14 +434,14 @@ function discoverComponentStyles(libRoot, pkgRoot) {
   /** @type {Map<string, { folder: string, scssFile: string, selector: string }>} */
   const found = new Map();
 
-  // Primary: parse `src/index.ts` exports (monorepo)
+  // Primary: parse `src/index.ts` exports (source workspace)
   const srcIndex = path.join(pkgRoot, 'src', 'index.ts');
   if (fs.existsSync(srcIndex)) {
     const indexSrc = fs.readFileSync(srcIndex, 'utf8');
     for (const m of indexSrc.matchAll(/from\s+['"]\.\/lib\/([^/'"]+)\/([^'"]+)['"]/g)) {
       const folder = m[1];
       const tsStem = m[2];
-      if (folder === 'styles' || folder === 'theme' || folder === 'security' || folder === 'resolve-components') {
+      if (folder === 'styles' || folder === 'theme' || folder === 'security') {
         continue;
       }
       assertSafeIdentifier(folder, 'component folder');
@@ -443,11 +472,13 @@ function discoverComponentStyles(libRoot, pkgRoot) {
         found.set(folder, {
           folder,
           scssFile,
-          selector: selector || `rc-${folder}`,
+          selector: assertSafeSelector(selector || `rc-${folder}`, `component selector "${folder}"`),
         });
       } else if (selector && (selector === `rc-${folder}` || selector.includes(`rc-${folder}`))) {
         const entry = found.get(folder);
-        if (entry && entry.selector !== `rc-${folder}`) entry.selector = selector;
+        if (entry && entry.selector !== `rc-${folder}`) {
+          entry.selector = assertSafeSelector(selector, `component selector "${folder}"`);
+        }
       }
     }
   }
@@ -472,7 +503,10 @@ function discoverComponentStyles(libRoot, pkgRoot) {
         found.set(folder, {
           folder,
           scssFile,
-          selector: selMatch ? selMatch[1].trim() : `rc-${folder}`,
+          selector: assertSafeSelector(
+            selMatch ? selMatch[1].trim() : `rc-${folder}`,
+            `component selector "${folder}"`,
+          ),
         });
       }
     }
@@ -717,11 +751,12 @@ function expandBalancedHostPseudo(src, pseudoPrefix, combineFn) {
  * @param {string} hostSelector
  */
 export function rewriteAngularHostSelectors(src, hostSelector) {
+  const safeHostSelector = assertSafeSelector(hostSelector, 'host selector');
   let out = src;
-  const hosts = splitTopLevelCommas(hostSelector)
+  const hosts = splitTopLevelCommas(safeHostSelector)
     .map((h) => h.trim())
     .filter(Boolean);
-  const hostList = hosts.length > 0 ? hosts : [hostSelector.trim()];
+  const hostList = hosts.length > 0 ? hosts : [safeHostSelector];
 
   // Strip `::ng-deep`
   out = out.replace(/::ng-deep\s*/g, '');
@@ -752,7 +787,7 @@ export function rewriteAngularHostSelectors(src, hostSelector) {
 
   // Bare `:host` -> `<hostSelector>` (distribute across enclosing segment when hostSelector has commas)
   if (hostList.length === 1) {
-    out = out.replace(/:host(?![a-zA-Z0-9_-])/g, hostList[0]);
+    out = out.replace(/:host(?![a-zA-Z0-9_-])/g, () => hostList[0]);
   } else {
     out = expandBalancedHostPseudo(out, ':host', () => hostList);
   }
@@ -770,15 +805,30 @@ export function dedupeCompoundAncestorSelectors(css) {
 }
 
 /**
- * Preprocess a real Resolve Components SCSS file into pure standalone SCSS ready for
+ * Normalize compiled CSS selectors, custom properties, keyframes, attribute directives,
+ * and cascade layers from upstream `rc-*` syntax into Nulweld Components (`nc-*`) syntax.
+ * @param {string} css
+ * @returns {string}
+ */
+export function rewriteRcCssToNc(css) {
+  return css
+    .replace(/@layer\s+([^;{\n]+)/g, (match) => match.replace(/\brc\./g, 'nc.'))
+    .replace(/\[rc([A-Z][a-zA-Z0-9]*)\b/g, '[nc$1')
+    .replace(/--rcb-/g, '--ncb-')
+    .replace(/--rc-/g, '--nc-')
+    .replace(/(?<![a-zA-Z0-9_-])rc-(?=[a-z0-9])/g, 'nc-');
+}
+
+/**
+ * Preprocess an upstream theme SCSS file into pure standalone SCSS ready for
  * `packages/cli/scss-compiler.mjs`.
  * @param {string} rawSource
  * @param {string} hostSelector
  */
-export function preprocessResolveScss(rawSource, hostSelector) {
+export function preprocessThemeScss(rawSource, hostSelector) {
   let s = stripSassComments(rawSource);
 
-  // Strip Resolve theming/sass-builtin `@use` statements (expanded directly below)
+  // Strip theme/sass-builtin `@use` statements (expanded directly below)
   s = s.replace(/@use\s+['"](?:sass:[^'"]+|\.\.\/styles\/theming[^'"]*|theming\/[^'"]+)['"][^;]*;/g, '');
 
   // Expand `#{rc-theme('key')}` and `rc-theme('key')` -> `var(--key)`
@@ -791,7 +841,7 @@ export function preprocessResolveScss(rawSource, hostSelector) {
   // Unwrap `@include rc-install-component()` and `@include rc-for-theme()`
   s = expandThemeBlockMixins(s);
 
-  // Rewrite Angular `:host` / `::ng-deep` to real Resolve element selector
+  // Rewrite Angular `:host` / `::ng-deep` to the real component host selector
   s = rewriteAngularHostSelectors(s, hostSelector);
 
   return s;
@@ -802,7 +852,7 @@ export function preprocessResolveScss(rawSource, hostSelector) {
  * Contains ZERO hand-written component look-and-feel — strictly custom-element display
  * defaults, native `<dialog>` top-layer `::backdrop`, zero-CDK overlay anchoring
  * (toast stack, select panel, menu panel, tooltip bubble), and layout shell helpers
- * driven 100% by compiled Resolve `var(--*)` design tokens.
+ * driven 100% by compiled Nulweld `var(--*)` design tokens.
  */
 function generateBridgeCss() {
   return `/* =============================================================================
@@ -818,9 +868,9 @@ function generateBridgeCss() {
 
 ${LAYER_HEADER}
 
-@layer rc.components {
+@layer nc.components {
   /* ── Custom element host display defaults ─────────────────────────────── */
-  rc-layout {
+  nc-layout {
     display: flex;
     flex-direction: column;
     height: 100dvh;
@@ -829,25 +879,30 @@ ${LAYER_HEADER}
     color: var(--text-basic-color);
   }
 
-  rc-navbar,
-  rc-card,
-  rc-alert,
-  rc-tabs,
-  rc-accordion,
-  rc-accordion-item,
-  rc-slider,
-  rc-progress-bar,
-  rc-paginator,
-  rc-table,
-  rc-sidenav-container,
-  rc-sidenav-content,
-  rc-dialog-container,
-  rc-toast,
-  rc-tree,
-  rc-file-upload,
-  rc-autocomplete,
-  rc-virtual-scroll-viewport,
-  rc-infinite-scroll,
+  nc-layout.nc-layout-embedded {
+    height: 100%;
+    min-height: 0;
+  }
+
+  nc-navbar,
+  nc-card,
+  nc-alert,
+  nc-tabs,
+  nc-accordion,
+  nc-accordion-item,
+  nc-slider,
+  nc-progress-bar,
+  nc-paginator,
+  nc-table,
+  nc-sidenav-container,
+  nc-sidenav-content,
+  nc-dialog-container,
+  nc-toast,
+  nc-tree,
+  nc-file-upload,
+  nc-autocomplete,
+  nc-virtual-scroll-viewport,
+  nc-infinite-scroll,
   nc-breadcrumb,
   nc-stepper,
   nc-divider,
@@ -855,13 +910,13 @@ ${LAYER_HEADER}
     display: block;
   }
 
-  rc-badge,
-  rc-chip,
-  rc-toggle,
-  rc-checkbox,
-  rc-radio-button,
-  rc-spinner,
-  rc-datepicker,
+  nc-badge,
+  nc-chip,
+  nc-toggle,
+  nc-checkbox,
+  nc-radio-button,
+  nc-spinner,
+  nc-datepicker,
   nc-avatar,
   nc-avatar-group,
   nc-skeleton,
@@ -869,42 +924,42 @@ ${LAYER_HEADER}
     display: inline-block;
   }
 
-  rc-radio-group {
+  nc-radio-group {
     display: flex;
     flex-direction: column;
   }
 
-  /* ── Layout shell slots (rc-layout + rc-sidenav-container) ────────────── */
-  .rc-layout-body {
+  /* ── Layout shell slots (nc-layout + nc-sidenav-container) ────────────── */
+  .nc-layout-body {
     flex: 1 1 auto;
     min-height: 0;
   }
 
-  .rc-layout-body .rc-sidenav.rc-sidenav-mode-side {
+  .nc-layout-body .nc-sidenav.nc-sidenav-mode-side {
     z-index: 10;
   }
 
-  .rc-layout-sidebar-inner {
+  .nc-layout-sidebar-inner {
     display: flex;
     flex-direction: column;
     gap: var(--spacing-xs);
     padding: var(--spacing-md);
   }
 
-  .rc-layout-main {
+  .nc-layout-main {
     flex: 1 1 auto;
     min-width: 0;
     padding: var(--spacing-lg);
     overflow-y: auto;
   }
 
-  .rc-layout-content {
+  .nc-layout-content {
     width: 100%;
     max-width: 1280px;
     margin: 0 auto;
   }
 
-  .rc-nav-link {
+  .nc-nav-link {
     display: flex;
     align-items: center;
     gap: var(--spacing-sm);
@@ -916,149 +971,149 @@ ${LAYER_HEADER}
     text-decoration: none;
   }
 
-  .rc-nav-link:hover {
+  .nc-nav-link:hover {
     background: var(--background-basic-color-3);
     color: var(--text-basic-color);
     text-decoration: none;
   }
 
-  .rc-nav-link.rc-nav-link-active,
-  .rc-nav-link.active,
-  .rc-nav-link[aria-current='page'] {
+  .nc-nav-link.nc-nav-link-active,
+  .nc-nav-link.active,
+  .nc-nav-link[aria-current='page'] {
     background: var(--color-primary-transparent-default);
     color: var(--color-primary-default);
     font-weight: var(--font-weight-semibold);
   }
 
   @media (max-width: 768px) {
-    rc-layout {
+    nc-layout:not(.nc-layout-embedded) {
       height: auto;
       min-height: 100dvh;
       overflow: visible;
     }
 
-    .rc-layout-body.rc-sidenav-container {
+    .nc-layout-body.nc-sidenav-container {
       flex-direction: column;
     }
 
-    .rc-layout-body .rc-sidenav.rc-sidenav-mode-side.rc-sidenav-open {
+    .nc-layout-body .nc-sidenav.nc-sidenav-mode-side.nc-sidenav-open {
       width: 100%;
       border-right: none;
       border-bottom: 1px solid var(--sidenav-border-color);
     }
 
-    .rc-layout-body .rc-sidenav.rc-sidenav-mode-side:not(.rc-sidenav-open) {
+    .nc-layout-body .nc-sidenav.nc-sidenav-mode-side:not(.nc-sidenav-open) {
       width: 0;
       max-height: 0;
       border: none;
       overflow: hidden;
     }
 
-    .rc-layout-body .rc-sidenav-inner {
+    .nc-layout-body .nc-sidenav-inner {
       width: 100%;
     }
 
-    .rc-layout-sidebar-inner {
+    .nc-layout-sidebar-inner {
       flex-direction: row;
       flex-wrap: wrap;
       padding: var(--spacing-sm) var(--spacing-md);
     }
 
-    .rc-layout-main {
+    .nc-layout-main {
       padding: var(--spacing-md);
     }
   }
 
   /* ── Dark-theme button contrast (WCAG AA >= 4.5:1 across all states) ──── */
-  .rc-theme-dark [rcButton],
-  .rc-theme-dark [rcButton].rc-button-primary,
-  .rc-theme-dark [rcButton].rc-button-success,
-  .rc-theme-dark [rcButton].rc-button-warning,
-  .rc-theme-dark [rcButton].rc-button-danger,
-  .rc-theme-dark [rcButton].rc-button-info {
-    --rcb-text-on: var(--color-basic-1100);
+  .nc-theme-dark [ncButton],
+  .nc-theme-dark [ncButton].nc-button-primary,
+  .nc-theme-dark [ncButton].nc-button-success,
+  .nc-theme-dark [ncButton].nc-button-warning,
+  .nc-theme-dark [ncButton].nc-button-danger,
+  .nc-theme-dark [ncButton].nc-button-info {
+    --ncb-text-on: var(--color-basic-1100);
   }
 
-  .rc-theme-dark [rcButton].rc-button-secondary {
-    --rcb-color: var(--color-basic-700);
-    --rcb-color-hover: var(--color-basic-800);
-    --rcb-color-active: var(--color-basic-900);
-    --rcb-text-on: var(--color-control);
+  .nc-theme-dark [ncButton].nc-button-secondary {
+    --ncb-color: var(--color-basic-700);
+    --ncb-color-hover: var(--color-basic-800);
+    --ncb-color-active: var(--color-basic-900);
+    --ncb-text-on: var(--color-control);
   }
 
-  .rc-theme-dark [rcButton].rc-button-outline.rc-button-secondary,
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-secondary {
+  .nc-theme-dark [ncButton].nc-button-outline.nc-button-secondary,
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-secondary {
     color: var(--color-basic-300);
   }
 
-  .rc-theme-dark [rcButton].rc-button-outline.rc-button-secondary {
+  .nc-theme-dark [ncButton].nc-button-outline.nc-button-secondary {
     border-color: var(--border-basic-color-2);
   }
 
-  .rc-theme-dark [rcButton].rc-button-outline.rc-button-danger,
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-danger {
+  .nc-theme-dark [ncButton].nc-button-outline.nc-button-danger,
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-danger {
     color: var(--color-danger-300);
   }
 
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-primary:hover:not(:disabled):not([aria-disabled='true']):not(:active),
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-primary:focus-visible:not(:active) {
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-primary:hover:not(:disabled):not([aria-disabled='true']):not(:active),
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-primary:focus-visible:not(:active) {
     color: var(--color-primary-300);
   }
 
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-success:hover:not(:disabled):not([aria-disabled='true']):not(:active),
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-success:focus-visible:not(:active) {
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-success:hover:not(:disabled):not([aria-disabled='true']):not(:active),
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-success:focus-visible:not(:active) {
     color: var(--color-success-300);
   }
 
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-danger:hover:not(:disabled):not([aria-disabled='true']):not(:active),
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-danger:focus-visible:not(:active) {
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-danger:hover:not(:disabled):not([aria-disabled='true']):not(:active),
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-danger:focus-visible:not(:active) {
     color: var(--color-danger-300);
   }
 
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-info:hover:not(:disabled):not([aria-disabled='true']):not(:active),
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-info:focus-visible:not(:active) {
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-info:hover:not(:disabled):not([aria-disabled='true']):not(:active),
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-info:focus-visible:not(:active) {
     color: var(--color-info-300);
   }
 
-  .rc-theme-dark [rcButton].rc-button-outline.rc-button-secondary:hover:not(:disabled):not([aria-disabled='true']),
-  .rc-theme-dark [rcButton].rc-button-outline.rc-button-secondary:active:not(:disabled):not([aria-disabled='true']),
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-secondary:active:not(:disabled):not([aria-disabled='true']) {
+  .nc-theme-dark [ncButton].nc-button-outline.nc-button-secondary:hover:not(:disabled):not([aria-disabled='true']),
+  .nc-theme-dark [ncButton].nc-button-outline.nc-button-secondary:active:not(:disabled):not([aria-disabled='true']),
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-secondary:active:not(:disabled):not([aria-disabled='true']) {
     color: var(--color-control);
   }
 
-  .rc-theme-dark [rcButton].rc-button-outline.rc-button-danger:hover:not(:disabled):not([aria-disabled='true']),
-  .rc-theme-dark [rcButton].rc-button-outline.rc-button-danger:active:not(:disabled):not([aria-disabled='true']),
-  .rc-theme-dark [rcButton].rc-button-ghost.rc-button-danger:active:not(:disabled):not([aria-disabled='true']) {
+  .nc-theme-dark [ncButton].nc-button-outline.nc-button-danger:hover:not(:disabled):not([aria-disabled='true']),
+  .nc-theme-dark [ncButton].nc-button-outline.nc-button-danger:active:not(:disabled):not([aria-disabled='true']),
+  .nc-theme-dark [ncButton].nc-button-ghost.nc-button-danger:active:not(:disabled):not([aria-disabled='true']) {
     color: var(--color-basic-1100);
   }
 
-  /* ── Navbar ghost button contrast (.rc-button-ghost alignment) ────────── */
-  .rc-navbar.rc-navbar-color-default [rcButton].rc-button-ghost {
+  /* ── Navbar ghost button contrast (.nc-button-ghost alignment) ────────── */
+  .nc-navbar.nc-navbar-color-default [ncButton].nc-button-ghost {
     color: var(--navbar-default-text-color);
   }
 
-  .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost {
+  .nc-navbar.nc-navbar-color-primary [ncButton].nc-button-ghost {
     color: var(--navbar-primary-text-color);
   }
 
-  .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost:hover:not(:disabled):not([aria-disabled='true']),
-  .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost:active:not(:disabled):not([aria-disabled='true']) {
+  .nc-navbar.nc-navbar-color-primary [ncButton].nc-button-ghost:hover:not(:disabled):not([aria-disabled='true']),
+  .nc-navbar.nc-navbar-color-primary [ncButton].nc-button-ghost:active:not(:disabled):not([aria-disabled='true']) {
     background: var(--navbar-primary-btn-hover-background);
     color: var(--navbar-primary-text-color);
   }
 
-  .rc-theme-dark .rc-navbar.rc-navbar-color-primary,
-  .rc-theme-dark .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost,
-  .rc-theme-dark .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost:hover:not(:disabled):not([aria-disabled='true']),
-  .rc-theme-dark .rc-navbar.rc-navbar-color-primary [rcButton].rc-button-ghost:active:not(:disabled):not([aria-disabled='true']) {
+  .nc-theme-dark .nc-navbar.nc-navbar-color-primary,
+  .nc-theme-dark .nc-navbar.nc-navbar-color-primary [ncButton].nc-button-ghost,
+  .nc-theme-dark .nc-navbar.nc-navbar-color-primary [ncButton].nc-button-ghost:hover:not(:disabled):not([aria-disabled='true']),
+  .nc-theme-dark .nc-navbar.nc-navbar-color-primary [ncButton].nc-button-ghost:active:not(:disabled):not([aria-disabled='true']) {
     color: var(--color-basic-1100);
   }
 
   /* ── Card convenience slots & overlay escape ──────────────────────────── */
-  .rc-card {
+  .nc-card {
     overflow: visible;
   }
-  .rc-card-header {
+  .nc-card-header {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
@@ -1068,14 +1123,14 @@ ${LAYER_HEADER}
     border-bottom: 1px solid var(--card-border-color);
   }
 
-  .rc-card-header-text {
+  .nc-card-header-text {
     display: flex;
     flex-direction: column;
     gap: var(--spacing-xs);
     min-width: 0;
   }
 
-  .rc-card-title {
+  .nc-card-title {
     margin: 0;
     font-size: var(--card-header-font-size);
     font-weight: var(--card-header-font-weight);
@@ -1083,21 +1138,21 @@ ${LAYER_HEADER}
     line-height: 1.3;
   }
 
-  .rc-card-subtitle {
+  .nc-card-subtitle {
     margin: 0;
     font-size: var(--font-size-sm);
     color: var(--text-hint-color);
     line-height: 1.4;
   }
 
-  .rc-card-header-actions {
+  .nc-card-header-actions {
     display: flex;
     align-items: center;
     gap: var(--spacing-sm);
     flex-shrink: 0;
   }
 
-  .rc-card-footer {
+  .nc-card-footer {
     display: flex;
     align-items: center;
     justify-content: flex-end;
@@ -1107,82 +1162,93 @@ ${LAYER_HEADER}
     border-top: 1px solid var(--card-border-color);
   }
 
-  .rc-card-status-primary {
+  .nc-card-status-primary {
     border-top: 3px solid var(--color-primary-default);
   }
-  .rc-card-status-success {
+  .nc-card-status-success {
     border-top: 3px solid var(--color-success-default);
   }
-  .rc-card-status-warning {
+  .nc-card-status-warning {
     border-top: 3px solid var(--color-warning-default);
   }
-  .rc-card-status-danger {
+  .nc-card-status-danger {
     border-top: 3px solid var(--color-danger-default);
   }
-  .rc-card-status-info {
+  .nc-card-status-info {
     border-top: 3px solid var(--color-info-default);
   }
 
   /* ── Badge extra semantic / outline modifiers ─────────────────────────── */
-  .rc-badge-info {
+  .nc-badge-info {
     background: var(--color-info-default);
     color: var(--color-control);
   }
-  .rc-badge-secondary {
+  .nc-badge-secondary {
     background: var(--color-basic-700);
     color: var(--color-control);
   }
-  .rc-badge-outline {
+  .nc-badge-outline {
     background: transparent;
     border: 1px solid currentColor;
   }
-  .rc-badge-outline.rc-badge-default {
+  .nc-badge-outline.nc-badge-default {
     color: var(--text-basic-color);
     border-color: var(--border-basic-color-2);
   }
-  .rc-badge-outline.rc-badge-primary {
+  .nc-badge-outline.nc-badge-primary {
     color: var(--color-primary-default);
   }
-  .rc-badge-outline.rc-badge-success {
+  .nc-badge-outline.nc-badge-success {
     color: var(--color-success-default);
   }
-  .rc-badge-outline.rc-badge-warning {
+  .nc-badge-outline.nc-badge-warning {
     color: var(--color-warning-700);
   }
-  .rc-badge-outline.rc-badge-danger {
+  .nc-badge-outline.nc-badge-danger {
     color: var(--color-danger-default);
   }
-  .rc-badge-outline.rc-badge-info {
+  .nc-badge-outline.nc-badge-info {
     color: var(--color-info-700);
   }
-  .rc-badge-outline.rc-badge-secondary {
+
+  /* ── Progress bar linear size modifiers ───────────────────────────────── */
+  .nc-progress-bar-sm .nc-progress-bar-track {
+    height: 0.25rem;
+  }
+  .nc-progress-bar-md .nc-progress-bar-track {
+    height: var(--progress-bar-height);
+  }
+  .nc-progress-bar-lg .nc-progress-bar-track {
+    height: 0.75rem;
+  }
+  .nc-badge-outline.nc-badge-secondary {
     color: var(--text-hint-color);
   }
-  .rc-theme-dark .rc-badge-outline.rc-badge-primary {
+  .nc-theme-dark .nc-badge-outline.nc-badge-primary {
     color: var(--color-primary-300);
   }
-  .rc-theme-dark .rc-badge-outline.rc-badge-success {
+  .nc-theme-dark .nc-badge-outline.nc-badge-success {
     color: var(--color-success-300);
   }
-  .rc-theme-dark .rc-badge-outline.rc-badge-warning {
+  .nc-theme-dark .nc-badge-outline.nc-badge-warning {
     color: var(--color-warning-300);
   }
-  .rc-theme-dark .rc-badge-outline.rc-badge-danger {
+  .nc-theme-dark .nc-badge-outline.nc-badge-danger {
     color: var(--color-danger-300);
   }
-  .rc-theme-dark .rc-badge-outline.rc-badge-info {
+  .nc-theme-dark .nc-badge-outline.nc-badge-info {
     color: var(--color-info-300);
   }
-  .rc-theme-dark .rc-badge-outline.rc-badge-secondary {
+  .nc-theme-dark .nc-badge-outline.nc-badge-secondary {
     color: var(--color-basic-400);
   }
 
   /* ── Table wrapper, sortable button, alignment & clickable rows ───────── */
-  .rc-table-wrapper {
+  .nc-table-wrapper {
     width: 100%;
     overflow-x: auto;
   }
-  .rc-sort-header-btn {
+  .nc-sort-header-btn {
     appearance: none;
     background: transparent;
     border: none;
@@ -1195,23 +1261,23 @@ ${LAYER_HEADER}
     text-align: inherit;
     cursor: pointer;
   }
-  .rc-sort-header-btn:focus-visible {
+  .nc-sort-header-btn:focus-visible {
     outline: 2px solid var(--table-sort-active-color);
     outline-offset: 2px;
     border-radius: 2px;
   }
-  .rc-align-right {
+  .nc-align-right {
     text-align: right;
   }
-  .rc-align-center {
+  .nc-align-center {
     text-align: center;
   }
-  .rc-row-clickable {
+  .nc-row-clickable {
     cursor: pointer;
   }
 
-  /* ── Native <dialog> host wrapping <rc-dialog-container class="rc-dialog"> ─ */
-  dialog.rc-dialog-native {
+  /* ── Native <dialog> host wrapping <nc-dialog-container class="nc-dialog"> ─ */
+  dialog.nc-dialog-native {
     padding: 0;
     border: none;
     background: transparent;
@@ -1222,26 +1288,26 @@ ${LAYER_HEADER}
     margin: auto;
   }
 
-  dialog.rc-dialog-native::backdrop {
+  dialog.nc-dialog-native::backdrop {
     background: var(--dialog-overlay-backdrop-color);
     backdrop-filter: blur(2px);
   }
 
-  dialog.rc-dialog-native.rc-dialog-sm .rc-dialog {
+  dialog.nc-dialog-native.nc-dialog-sm .nc-dialog {
     width: min(calc(100vw - 2rem), 26rem);
   }
-  dialog.rc-dialog-native.rc-dialog-md .rc-dialog {
+  dialog.nc-dialog-native.nc-dialog-md .nc-dialog {
     width: min(calc(100vw - 2rem), 36rem);
   }
-  dialog.rc-dialog-native.rc-dialog-lg .rc-dialog {
+  dialog.nc-dialog-native.nc-dialog-lg .nc-dialog {
     width: min(calc(100vw - 2rem), 52rem);
   }
-  dialog.rc-dialog-native.rc-dialog-xl .rc-dialog {
+  dialog.nc-dialog-native.nc-dialog-xl .nc-dialog {
     width: min(calc(100vw - 2rem), 68rem);
   }
 
   /* ── Zero-CDK Overlay positioning for Toast stack ─────────────────────── */
-  rc-toast-container.rc-toast-container {
+  nc-toast-container.nc-toast-container {
     position: fixed;
     z-index: 1100;
     top: var(--spacing-md);
@@ -1249,30 +1315,30 @@ ${LAYER_HEADER}
     max-width: calc(100vw - 2rem);
   }
 
-  rc-toast-container.rc-toast-container-top-left {
+  nc-toast-container.nc-toast-container-top-left {
     left: var(--spacing-md);
     right: auto;
   }
 
-  rc-toast-container.rc-toast-container-top-center {
+  nc-toast-container.nc-toast-container-top-center {
     left: 50%;
     right: auto;
     transform: translateX(-50%);
   }
 
-  rc-toast-container.rc-toast-container-bottom-right {
+  nc-toast-container.nc-toast-container-bottom-right {
     top: auto;
     bottom: var(--spacing-md);
   }
 
-  rc-toast-container.rc-toast-container-bottom-left {
+  nc-toast-container.nc-toast-container-bottom-left {
     top: auto;
     bottom: var(--spacing-md);
     left: var(--spacing-md);
     right: auto;
   }
 
-  rc-toast-container.rc-toast-container-bottom-center {
+  nc-toast-container.nc-toast-container-bottom-center {
     top: auto;
     bottom: var(--spacing-md);
     left: 50%;
@@ -1281,17 +1347,17 @@ ${LAYER_HEADER}
   }
 
   /* ── Zero-CDK Overlay positioning for Select, Autocomplete, Datepicker, Menu, Tooltip ── */
-  .rc-autocomplete.rc-autocomplete-loading input.rc-input {
+  .nc-autocomplete.nc-autocomplete-loading input.nc-input {
     padding-left: 2rem;
   }
 
-  .rc-select-host {
+  .nc-select-host {
     position: relative;
     display: block;
     width: 100%;
   }
 
-  .rc-select-overlay-panel {
+  .nc-select-overlay-panel {
     position: absolute;
     top: calc(100% + 4px);
     left: 0;
@@ -1299,19 +1365,19 @@ ${LAYER_HEADER}
     z-index: 500;
   }
 
-  .rc-datepicker-overlay-panel {
+  .nc-datepicker-overlay-panel {
     position: absolute;
     top: calc(100% + 4px);
     left: 0;
     z-index: 500;
   }
 
-  .rc-menu-host {
+  .nc-menu-host {
     position: relative;
     display: inline-flex;
   }
 
-  .rc-menu-overlay {
+  .nc-menu-overlay {
     position: absolute;
     top: calc(100% + 4px);
     left: 0;
@@ -1319,60 +1385,60 @@ ${LAYER_HEADER}
     z-index: 500;
   }
 
-  .rc-menu-overlay-end {
+  .nc-menu-overlay-end {
     left: auto;
     right: 0;
   }
 
-  .rc-select-overlay-panel.rc-overlay-fixed,
-  .rc-datepicker-overlay-panel.rc-overlay-fixed,
-  .rc-menu-overlay.rc-overlay-fixed {
+  .nc-select-overlay-panel.nc-overlay-fixed,
+  .nc-datepicker-overlay-panel.nc-overlay-fixed,
+  .nc-menu-overlay.nc-overlay-fixed {
     position: fixed;
     right: auto;
     z-index: 1200;
   }
 
   /* ── Datepicker editable input focus ring & Tree focus-visible row ring ─ */
-  .rc-datepicker:not(.rc-datepicker-disabled) .rc-datepicker-trigger:focus-within,
-  .rc-datepicker:not(.rc-datepicker-disabled) .rc-datepicker-trigger:has(.rc-datepicker-trigger-input:focus-visible) {
+  .nc-datepicker:not(.nc-datepicker-disabled) .nc-datepicker-trigger:focus-within,
+  .nc-datepicker:not(.nc-datepicker-disabled) .nc-datepicker-trigger:has(.nc-datepicker-trigger-input:focus-visible) {
     border-color: var(--datepicker-focus-border-color);
     box-shadow: var(--datepicker-focus-shadow);
   }
 
-  .rc-datepicker-success:not(.rc-datepicker-disabled) .rc-datepicker-trigger:focus-within,
-  .rc-datepicker-success:not(.rc-datepicker-disabled) .rc-datepicker-trigger:has(.rc-datepicker-trigger-input:focus-visible) {
+  .nc-datepicker-success:not(.nc-datepicker-disabled) .nc-datepicker-trigger:focus-within,
+  .nc-datepicker-success:not(.nc-datepicker-disabled) .nc-datepicker-trigger:has(.nc-datepicker-trigger-input:focus-visible) {
     border-color: var(--datepicker-success-border-color);
     box-shadow: var(--datepicker-success-focus-shadow);
   }
 
-  .rc-datepicker-warning:not(.rc-datepicker-disabled) .rc-datepicker-trigger:focus-within,
-  .rc-datepicker-warning:not(.rc-datepicker-disabled) .rc-datepicker-trigger:has(.rc-datepicker-trigger-input:focus-visible) {
+  .nc-datepicker-warning:not(.nc-datepicker-disabled) .nc-datepicker-trigger:focus-within,
+  .nc-datepicker-warning:not(.nc-datepicker-disabled) .nc-datepicker-trigger:has(.nc-datepicker-trigger-input:focus-visible) {
     border-color: var(--datepicker-warning-border-color);
     box-shadow: var(--datepicker-warning-focus-shadow);
   }
 
-  .rc-datepicker-danger:not(.rc-datepicker-disabled) .rc-datepicker-trigger:focus-within,
-  .rc-datepicker-danger:not(.rc-datepicker-disabled) .rc-datepicker-trigger:has(.rc-datepicker-trigger-input:focus-visible) {
+  .nc-datepicker-danger:not(.nc-datepicker-disabled) .nc-datepicker-trigger:focus-within,
+  .nc-datepicker-danger:not(.nc-datepicker-disabled) .nc-datepicker-trigger:has(.nc-datepicker-trigger-input:focus-visible) {
     border-color: var(--datepicker-danger-border-color);
     box-shadow: var(--datepicker-danger-focus-shadow);
   }
 
-  .rc-tree-node:focus-visible {
+  .nc-tree-node:focus-visible {
     outline: none;
   }
 
-  .rc-tree-node:focus-visible > .rc-tree-node-row {
+  .nc-tree-node:focus-visible > .nc-tree-node-row {
     outline: var(--focus-ring-width) solid var(--tree-focus-color);
     outline-offset: -1px;
   }
 
   /* ── Virtual scroll viewport positioning helpers ──────────────────────── */
-  .rc-virtual-scroll-spacer {
+  .nc-virtual-scroll-spacer {
     position: relative;
     width: 100%;
   }
 
-  .rc-virtual-scroll-content {
+  .nc-virtual-scroll-content {
     position: absolute;
     top: 0;
     left: 0;
@@ -1380,13 +1446,13 @@ ${LAYER_HEADER}
     will-change: transform;
   }
 
-  .rc-tooltip-host {
+  .nc-tooltip-host {
     position: relative;
     display: inline-flex;
     align-items: center;
   }
 
-  .rc-tooltip-overlay {
+  .nc-tooltip-overlay {
     position: absolute;
     display: block;
     width: max-content;
@@ -1396,25 +1462,25 @@ ${LAYER_HEADER}
     pointer-events: none;
   }
 
-  .rc-tooltip-overlay-top {
+  .nc-tooltip-overlay-top {
     bottom: calc(100% + 6px);
     left: 50%;
     transform: translateX(-50%);
   }
 
-  .rc-tooltip-overlay-bottom {
+  .nc-tooltip-overlay-bottom {
     top: calc(100% + 6px);
     left: 50%;
     transform: translateX(-50%);
   }
 
-  .rc-tooltip-overlay-left {
+  .nc-tooltip-overlay-left {
     right: calc(100% + 6px);
     top: 50%;
     transform: translateY(-50%);
   }
 
-  .rc-tooltip-overlay-right {
+  .nc-tooltip-overlay-right {
     left: calc(100% + 6px);
     top: 50%;
     transform: translateY(-50%);
@@ -1431,7 +1497,7 @@ ${LAYER_HEADER}
     background: transparent;
     color: var(--text-basic-color);
     margin: 0;
-    max-width: 100vw;
+    max-width: 100%;
     max-height: 100dvh;
     overflow: visible;
     position: fixed;
@@ -1452,14 +1518,41 @@ ${LAYER_HEADER}
     height: 100dvh;
   }
 
+  dialog.nc-drawer-native.nc-drawer-right.nc-drawer-sm,
+  dialog.nc-drawer-native.nc-drawer-left.nc-drawer-sm {
+    width: min(100%, 20rem);
+  }
+
+  dialog.nc-drawer-native.nc-drawer-right.nc-drawer-md,
+  dialog.nc-drawer-native.nc-drawer-left.nc-drawer-md {
+    width: min(100%, 28rem);
+  }
+
+  dialog.nc-drawer-native.nc-drawer-right.nc-drawer-lg,
+  dialog.nc-drawer-native.nc-drawer-left.nc-drawer-lg {
+    width: min(100%, 40rem);
+  }
+
+  dialog.nc-drawer-native.nc-drawer-right.nc-drawer-full,
+  dialog.nc-drawer-native.nc-drawer-left.nc-drawer-full {
+    width: 100%;
+  }
+
   dialog.nc-drawer-native.nc-drawer-top {
     inset: 0 0 auto 0;
-    width: 100vw;
+    width: 100%;
   }
 
   dialog.nc-drawer-native.nc-drawer-bottom {
     inset: auto 0 0 0;
-    width: 100vw;
+    width: 100%;
+  }
+
+  dialog.nc-drawer-native.nc-drawer-top.nc-drawer-full,
+  dialog.nc-drawer-native.nc-drawer-bottom.nc-drawer-full {
+    inset: 0;
+    width: 100%;
+    height: 100dvh;
   }
 
   .nc-drawer-panel {
@@ -1485,23 +1578,6 @@ ${LAYER_HEADER}
   }
   dialog.nc-drawer-bottom .nc-drawer-panel {
     border-top: 1px solid var(--border-basic-color);
-  }
-
-  dialog.nc-drawer-right.nc-drawer-sm .nc-drawer-panel,
-  dialog.nc-drawer-left.nc-drawer-sm .nc-drawer-panel {
-    width: min(100vw, 20rem);
-  }
-  dialog.nc-drawer-right.nc-drawer-md .nc-drawer-panel,
-  dialog.nc-drawer-left.nc-drawer-md .nc-drawer-panel {
-    width: min(100vw, 28rem);
-  }
-  dialog.nc-drawer-right.nc-drawer-lg .nc-drawer-panel,
-  dialog.nc-drawer-left.nc-drawer-lg .nc-drawer-panel {
-    width: min(100vw, 40rem);
-  }
-  dialog.nc-drawer-right.nc-drawer-full .nc-drawer-panel,
-  dialog.nc-drawer-left.nc-drawer-full .nc-drawer-panel {
-    width: 100vw;
   }
 
   dialog.nc-drawer-top.nc-drawer-sm .nc-drawer-panel,
@@ -1934,10 +2010,10 @@ ${LAYER_HEADER}
     border-color: var(--color-info-default);
   }
 
-  .rc-theme-dark .nc-avatar-primary,
-  .rc-theme-dark .nc-avatar-success,
-  .rc-theme-dark .nc-avatar-danger,
-  .rc-theme-dark .nc-avatar-info {
+  .nc-theme-dark .nc-avatar-primary,
+  .nc-theme-dark .nc-avatar-success,
+  .nc-theme-dark .nc-avatar-danger,
+  .nc-theme-dark .nc-avatar-info {
     color: var(--color-basic-1100);
   }
 
@@ -2140,9 +2216,9 @@ ${LAYER_HEADER}
     color: var(--color-control);
   }
 
-  .rc-theme-dark .nc-step-active .nc-step-indicator,
-  .rc-theme-dark .nc-step-completed .nc-step-indicator,
-  .rc-theme-dark .nc-step-error .nc-step-indicator {
+  .nc-theme-dark .nc-step-active .nc-step-indicator,
+  .nc-theme-dark .nc-step-completed .nc-step-indicator,
+  .nc-theme-dark .nc-step-error .nc-step-indicator {
     color: var(--color-basic-1100);
   }
 
@@ -2169,7 +2245,7 @@ ${LAYER_HEADER}
     color: var(--color-danger-default);
   }
 
-  .rc-theme-dark .nc-step-error .nc-step-title {
+  .nc-theme-dark .nc-step-error .nc-step-title {
     color: var(--color-danger-300);
   }
 
@@ -2326,7 +2402,7 @@ ${LAYER_HEADER}
     border-color: var(--color-info-700);
   }
 
-  .rc-theme-dark .nc-empty-state-info .nc-empty-state-icon {
+  .nc-theme-dark .nc-empty-state-info .nc-empty-state-icon {
     color: var(--color-info-default);
     border-color: var(--color-info-default);
   }
@@ -2341,7 +2417,7 @@ ${LAYER_HEADER}
     border-color: var(--color-warning-default);
   }
 
-  .rc-theme-dark .nc-empty-state-warning .nc-empty-state-icon {
+  .nc-theme-dark .nc-empty-state-warning .nc-empty-state-icon {
     color: var(--color-warning-300);
   }
 
@@ -2350,7 +2426,7 @@ ${LAYER_HEADER}
     border-color: var(--color-danger-default);
   }
 
-  .rc-theme-dark .nc-empty-state-danger .nc-empty-state-icon {
+  .nc-theme-dark .nc-empty-state-danger .nc-empty-state-icon {
     color: var(--color-danger-300);
     border-color: var(--color-danger-300);
   }
@@ -2387,7 +2463,7 @@ ${LAYER_HEADER}
  * @param {string} css
  */
 function stripLayerHeader(css) {
-  return css.replace(/^@layer\s+rc\.reset,\s*rc\.tokens,\s*rc\.base,\s*rc\.components;\r?\n*/m, '');
+  return css.replace(/^@layer\s+(?:rc|nc)\.reset,\s*(?:rc|nc)\.tokens,\s*(?:rc|nc)\.base,\s*(?:rc|nc)\.components;\r?\n*/m, '');
 }
 
 /**
@@ -2409,7 +2485,7 @@ function extractVarDefs(css) {
 }
 
 /**
- * Sync and compile all real Resolve Components tokens, base styles, and component SCSS
+ * Sync and compile all Nulweld Components tokens, base styles, and component SCSS
  * stylesheets into `outDir`.
  *
  * @param {{ fromDir?: string, outDir?: string }} [options]
@@ -2419,12 +2495,14 @@ export function syncNulweldStyles(options = {}) {
   const outDir = path.resolve(options.outDir || __dirname);
   const { libRoot, pkgRoot } = resolveSourceLayout(fromDir);
 
-  let sourcePackage = '@resolve-components/theme';
+  let sourcePackage = '@nulweld/theme';
   let sourceVersion = 'unknown';
   const pkgJsonPath = path.join(pkgRoot, 'package.json');
   if (fs.existsSync(pkgJsonPath)) {
     const pkgMeta = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
-    if (pkgMeta.name) sourcePackage = pkgMeta.name;
+    if (typeof pkgMeta.name === 'string' && pkgMeta.name.startsWith('@nulweld/')) {
+      sourcePackage = pkgMeta.name;
+    }
     if (pkgMeta.version) sourceVersion = pkgMeta.version;
   }
 
@@ -2458,7 +2536,7 @@ export function syncNulweldStyles(options = {}) {
       id: `theme:${t.name}`,
       kind: 'theme',
       file: path.relative(libRoot, t.file).replace(/\\/g, '/'),
-      selector: t.name === 'default' ? ':root, .rc-theme-default' : `.rc-theme-${t.name}`,
+      selector: t.name === 'default' ? ':root, .nc-theme-default' : `.nc-theme-${t.name}`,
       sha256: sha256(t.raw),
       bytes: Buffer.byteLength(t.raw, 'utf8'),
     });
@@ -2471,6 +2549,11 @@ export function syncNulweldStyles(options = {}) {
     }
     for (const [k, v] of t.map) {
       merged.set(k, v);
+    }
+    if (t.name === 'default') {
+      for (const [k, v] of Object.entries(DEFAULT_THEME_TOKEN_OVERRIDES)) {
+        merged.set(k, v);
+      }
     }
     registeredThemes.set(t.name, merged);
   }
@@ -2486,15 +2569,17 @@ export function syncNulweldStyles(options = {}) {
     sha256: sha256(globalsRaw),
     bytes: Buffer.byteLength(globalsRaw, 'utf8'),
   });
-  const globalsPreprocessed = preprocessResolveScss(globalsRaw, ':root');
-  const globalsCompiled = compileScss(globalsPreprocessed, globalsFile, { rootDir: libRoot }).css.trim();
+  const globalsPreprocessed = preprocessThemeScss(globalsRaw, ':root');
+  const globalsCompiled = rewriteRcCssToNc(
+    compileScss(globalsPreprocessed, globalsFile, { rootDir: libRoot }).css.trim(),
+  );
   const baseCss = `/* =============================================================================
- * @nulweld/styles — Base & Global Typography (Compiled from styles/_globals.scss)
+ * @nulweld/styles — Base & Global Typography (Nulweld Components)
  * ============================================================================= */
 
 ${LAYER_HEADER}
 
-@layer rc.base {
+@layer nc.base {
 ${globalsCompiled
   .split('\n')
   .map((l) => (l ? `  ${l}` : ''))
@@ -2502,7 +2587,7 @@ ${globalsCompiled
 }
 `;
 
-  // ── 3. Compile ALL real component stylesheets `*/rc-*.scss` (buffered in memory) ─
+  // ── 3. Compile ALL component stylesheets (buffered in memory) ──────────────
   const discoveredComponents = discoverComponentStyles(libRoot, pkgRoot);
   const componentsOutDir = path.join(outDir, 'components');
 
@@ -2511,43 +2596,45 @@ ${globalsCompiled
 
   for (const comp of discoveredComponents) {
     assertSafeIdentifier(comp.folder, 'component folder');
+    const safeSelector = assertSafeSelector(comp.selector, `component selector "${comp.folder}"`);
     const safeScssFile = assertPathInside(libRoot, comp.scssFile, `component stylesheet "${comp.folder}"`);
     const raw = fs.readFileSync(safeScssFile, 'utf8');
-    const preprocessed = preprocessResolveScss(raw, comp.selector);
+    const preprocessed = preprocessThemeScss(raw, safeSelector);
     const { css } = compileScss(preprocessed, safeScssFile, { rootDir: libRoot });
-    const trimmedCss = dedupeCompoundAncestorSelectors(css.trim());
+    const trimmedCss = rewriteRcCssToNc(dedupeCompoundAncestorSelectors(css.trim()));
+    const ncSelector = rewriteRcCssToNc(safeSelector);
 
     sources.push({
       id: `component:${comp.folder}`,
       kind: 'component',
       file: path.relative(libRoot, safeScssFile).replace(/\\/g, '/'),
-      selector: comp.selector,
+      selector: ncSelector,
       sha256: sha256(raw),
       bytes: Buffer.byteLength(raw, 'utf8'),
     });
 
-    const perFileCss = `/* Compiled from ${sourcePackage}: ${path.relative(libRoot, safeScssFile).replace(/\\/g, '/')} */\n${LAYER_HEADER}\n\n@layer rc.components {\n${trimmedCss
+    const perFileCss = `/* Nulweld Components (@nulweld/styles): nc-${comp.folder}.css */\n${LAYER_HEADER}\n\n@layer nc.components {\n${trimmedCss
       .split('\n')
       .map((l) => (l ? `  ${l}` : ''))
       .join('\n')}\n}\n`;
 
-    compiledComponents.push({ folder: comp.folder, selector: comp.selector, css: trimmedCss, perFileCss });
+    compiledComponents.push({ folder: comp.folder, selector: ncSelector, css: trimmedCss, perFileCss });
   }
 
   const componentsCss = `/* =============================================================================
- * @nulweld/styles — Compiled Component Styles (${compiledComponents.length} Resolve Components)
+ * @nulweld/styles — Compiled Component Styles (${compiledComponents.length} Nulweld Components)
  * =============================================================================
- * Automatically compiled from ${sourcePackage}@${sourceVersion} SCSS source.
+ * Automatically generated by \`sync-styles.mjs\`.
  * Do NOT hand-edit — run \`npm run sync:styles\` to regenerate.
  * ============================================================================= */
 
 ${LAYER_HEADER}
 
-@layer rc.components {
+@layer nc.components {
 ${compiledComponents
   .map(
     (c) =>
-      `  /* ── rc-${c.folder} (${c.selector}) ───────────────────────────────────── */\n` +
+      `  /* ── nc-${c.folder} (${c.selector}) ───────────────────────────────────── */\n` +
       c.css
         .split('\n')
         .map((l) => (l ? `  ${l}` : ''))
@@ -2596,10 +2683,10 @@ ${compiledComponents
   /** @type {string[]} */
   const tokenBlocks = [];
 
-  // Default (light) theme block on `:root, .rc-theme-default`
+  // Default (light) theme block on `:root, .nc-theme-default`
   {
     /** @type {string[]} */
-    const lines = ['  :root,', '  .rc-theme-default {'];
+    const lines = ['  :root,', '  .nc-theme-default {'];
     for (const [key, value] of defaultTheme) {
       if (key.startsWith('_')) {
         lines.push(`    ${key.slice(1)}: ${value};`);
@@ -2613,7 +2700,7 @@ ${compiledComponents
     tokenBlocks.push(lines.join('\n'));
   }
 
-  // Non-default themes (e.g., `.rc-theme-dark`): emit direct `_` props, overridden keys,
+  // Non-default themes (e.g., `.nc-theme-dark`): emit direct `_` props, overridden keys,
   // and any alias whose resolved terminal value differs from `default` (so nested theme subtrees work!).
   for (const t of rawThemes) {
     if (t.name === 'default') continue;
@@ -2621,7 +2708,7 @@ ${compiledComponents
     const merged = registeredThemes.get(t.name);
     if (!merged) continue;
     /** @type {string[]} */
-    const lines = [`  .rc-theme-${t.name} {`];
+    const lines = [`  .nc-theme-${t.name} {`];
     for (const [key, value] of merged) {
       if (key.startsWith('_')) {
         lines.push(`    ${key.slice(1)}: ${value};`);
@@ -2643,27 +2730,24 @@ ${compiledComponents
   }
 
   const tokensCss = `/* =============================================================================
- * @nulweld/styles — Design Tokens (Compiled from ${sourcePackage}@${sourceVersion})
+ * @nulweld/styles — Design Tokens (Nulweld Components Fluent Theme)
  * =============================================================================
- * Automatically generated from:
- *   - styles/theming/_mapping.scss
- *   - ${rawThemes.map((t) => `styles/themes/_${t.name}.scss`).join(', ')}
+ * Automatically generated by \`sync-styles.mjs\`.
  * Do NOT hand-edit — run \`npm run sync:styles\` to regenerate.
  * ============================================================================= */
 
 ${LAYER_HEADER}
 
-@layer rc.tokens {
+@layer nc.tokens {
 ${tokenBlocks.join('\n\n')}
 }
 `;
 
   // ── 6. Combine into zero-waterfall `nulweld-styles.css` ────────────────────
-  const resolveStylesCss = `/* =============================================================================
- * @nulweld/styles — Combined Zero-Waterfall Stylesheet
+  const nulweldStylesCss = `/* =============================================================================
+ * @nulweld/styles — Combined Zero-Waterfall Stylesheet (Nulweld Components)
  * =============================================================================
- * Compiled directly from ${sourcePackage}@${sourceVersion} SCSS source
- * (${compiledComponents.length} real Resolve Components + ${rawThemes.length} themes).
+ * Compiled for Nulweld Components (${compiledComponents.length} component stylesheets + bridge + ${rawThemes.length} themes).
  * ============================================================================= */
 
 ${LAYER_HEADER}
@@ -2680,17 +2764,32 @@ ${stripLayerHeader(bridgeCss)}`;
     'base.css': baseCss,
     'components.css': componentsCss,
     'bridge.css': bridgeCss,
-    'nulweld-styles.css': resolveStylesCss,
+    'nulweld-styles.css': nulweldStylesCss,
   };
   for (const c of compiledComponents) {
-    emittedMap[`components/rc-${c.folder}.css`] = c.perFileCss;
+    emittedMap[`components/nc-${c.folder}.css`] = c.perFileCss;
   }
 
   for (const [name, content] of Object.entries(emittedMap)) {
-    for (const forbidden of ['rc-theme(', '@include rc-', ':host', '::ng-deep']) {
+    for (const forbidden of [
+      'rc-theme(',
+      '@include rc-',
+      ':host',
+      '::ng-deep',
+      '@layer rc.',
+      '[rcButton]',
+      '[rcInput]',
+      '[rcTable]',
+      '[rcDialog',
+      '--rc-',
+      '--rcb-',
+    ]) {
       if (content.includes(forbidden)) {
         throw new Error(`Sync verification failed: "${forbidden}" leaked into ${name}`);
       }
+    }
+    if (/(?<![a-zA-Z0-9_-])rc-[a-z0-9]/.test(content)) {
+      throw new Error(`Sync verification failed: legacy "rc-*" identifier leaked into ${name}`);
     }
   }
 
@@ -2715,7 +2814,7 @@ ${stripLayerHeader(bridgeCss)}`;
   const expectedComponentFiles = new Set();
   for (const c of compiledComponents) {
     assertSafeIdentifier(c.folder, 'component folder');
-    const fileName = `rc-${c.folder}.css`;
+    const fileName = `nc-${c.folder}.css`;
     expectedComponentFiles.add(fileName);
     const outFile = assertPathInside(
       componentsOutDir,
@@ -2726,7 +2825,7 @@ ${stripLayerHeader(bridgeCss)}`;
   }
 
   for (const entry of fs.readdirSync(componentsOutDir, { withFileTypes: true })) {
-    if (entry.isFile() && /^rc-.*\.css$/.test(entry.name) && !expectedComponentFiles.has(entry.name)) {
+    if (entry.isFile() && /^(?:rc|nc)-.*\.css$/.test(entry.name) && !expectedComponentFiles.has(entry.name)) {
       const stalePath = assertPathInside(
         componentsOutDir,
         path.join(componentsOutDir, entry.name),
@@ -2740,7 +2839,7 @@ ${stripLayerHeader(bridgeCss)}`;
   fs.writeFileSync(assertPathInside(outDir, path.join(outDir, 'base.css'), 'base.css'), baseCss, 'utf8');
   fs.writeFileSync(assertPathInside(outDir, path.join(outDir, 'components.css'), 'components.css'), componentsCss, 'utf8');
   fs.writeFileSync(assertPathInside(outDir, path.join(outDir, 'bridge.css'), 'bridge.css'), bridgeCss, 'utf8');
-  fs.writeFileSync(assertPathInside(outDir, path.join(outDir, 'nulweld-styles.css'), 'nulweld-styles.css'), resolveStylesCss, 'utf8');
+  fs.writeFileSync(assertPathInside(outDir, path.join(outDir, 'nulweld-styles.css'), 'nulweld-styles.css'), nulweldStylesCss, 'utf8');
 
   const manifest = {
     sourcePackage,
@@ -2751,7 +2850,7 @@ ${stripLayerHeader(bridgeCss)}`;
     compatAliases: Object.fromEntries(compatEntries),
     selectors: compiledComponents.map((c) => ({
       component: c.folder,
-      output: `components/rc-${c.folder}.css`,
+      output: `components/nc-${c.folder}.css`,
       selector: c.selector,
     })),
     sources,
@@ -2783,6 +2882,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
 
   const manifest = syncNulweldStyles({ fromDir, outDir });
   console.log(
-    `[sync-styles] Compiled ${manifest.componentCount} real Resolve Components + ${manifest.themes.length} themes (${manifest.tokenCount} CSS tokens, 0 missing refs) from ${manifest.sourcePackage}@${manifest.sourceVersion}`,
+    `[sync-styles] Compiled ${manifest.componentCount} Nulweld Components + ${manifest.themes.length} themes (${manifest.tokenCount} CSS tokens, 0 missing refs)`,
   );
 }

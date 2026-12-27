@@ -7,7 +7,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { CLI_REPO_ROOT, FORBIDDEN_LOCKFILES } from './constants.mjs';
+import { createRequire } from 'node:module';
+import { CLI_PACKAGES_DIR, CLI_REPO_ROOT, FORBIDDEN_LOCKFILES } from './constants.mjs';
 import { discoverNpmImports } from '../npm-resolver.mjs';
 
 const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -239,6 +240,14 @@ export function assertSafeOutDir(outDir, protectedDirs = []) {
  * without re-parsing URL query/fragment delimiters (`#`/`?`) or percent-encodings.
  */
 export function validateSafeDiskPath(rootDir, candidateDiskPath) {
+  if (
+    typeof rootDir !== 'string' ||
+    typeof candidateDiskPath !== 'string' ||
+    rootDir.includes('\0') ||
+    candidateDiskPath.includes('\0')
+  ) {
+    return null;
+  }
   const rootResolved = path.resolve(rootDir);
   const resolved = path.resolve(candidateDiskPath);
 
@@ -372,51 +381,223 @@ export function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-const PACKAGE_DIR_TO_NULWELD_NAME = Object.freeze({
-  core: '@nulweld/web',
-  router: '@nulweld/router',
-  i18n: '@nulweld/i18n',
-  http: '@nulweld/http',
-  schema: '@nulweld/schema',
-  orm: '@nulweld/orm',
-  server: '@nulweld/server',
-  devtools: '@nulweld/devtools',
-  admin: '@nulweld/admin',
-  ui: '@nulweld/ui',
-  styles: '@nulweld/styles',
-  cli: '@nulweld/cli',
-});
+const PACKAGE_DIR_TO_NULWELD_NAME = Object.freeze(
+  Object.assign(Object.create(null), {
+    core: '@nulweld/web',
+    web: '@nulweld/web',
+    router: '@nulweld/router',
+    i18n: '@nulweld/i18n',
+    http: '@nulweld/http',
+    schema: '@nulweld/schema',
+    orm: '@nulweld/orm',
+    server: '@nulweld/server',
+    devtools: '@nulweld/devtools',
+    admin: '@nulweld/admin',
+    components: '@nulweld/components',
+    styles: '@nulweld/styles',
+    cli: '@nulweld/cli',
+  }),
+);
+
+function resolveInstalledNulweldPackageDir(pkgName, baseDir = null) {
+  if (typeof pkgName !== 'string' || !pkgName.startsWith('@nulweld/')) return null;
+  const subName = pkgName.slice('@nulweld/'.length);
+  const directCandidates = [
+    baseDir ? path.join(baseDir, 'node_modules', '@nulweld', subName) : null,
+    path.join(CLI_PACKAGES_DIR, subName),
+  ].filter(Boolean);
+  for (const cand of directCandidates) {
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isDirectory()) {
+        return fs.realpathSync(cand);
+      }
+    } catch {}
+  }
+
+  // Try Node module resolution anchored at consumer workspace first (handles global/npx CLI)
+  if (baseDir) {
+    try {
+      const req = createRequire(path.join(path.resolve(baseDir), 'package.json'));
+      const resolvedPkgJson = req.resolve(`${pkgName}/package.json`);
+      if (resolvedPkgJson && fs.existsSync(resolvedPkgJson)) {
+        return fs.realpathSync(path.dirname(resolvedPkgJson));
+      }
+    } catch {}
+  }
+
+  // Fall back to ESM resolver relative to @nulweld/cli
+  if (typeof import.meta.resolve === 'function') {
+    const probeSpecifiers =
+      pkgName === '@nulweld/styles'
+        ? [`${pkgName}/tokens.css`, pkgName]
+        : [pkgName];
+    for (const spec of probeSpecifiers) {
+      try {
+        const resolvedUrl = import.meta.resolve(spec);
+        if (resolvedUrl && resolvedUrl.startsWith('file:')) {
+          const filePath = fileURLToPath(resolvedUrl);
+          const dir = path.dirname(filePath);
+          if (fs.existsSync(dir)) return fs.realpathSync(dir);
+        }
+      } catch {}
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve a `/packages/<subPath>` browser asset request safely.
+ * Prefers direct files inside `packagesDir` (monorepo `packages/` or custom local fixtures),
+ * then falls back cleanly to installed `node_modules/@nulweld/*` packages (mapping legacy
+ * monorepo folder `/packages/core/*` -> `@nulweld/web` and `/packages/styles/*` -> `@nulweld/styles`).
+ */
+export function resolveOfficialPackageAsset(
+  packagesDir,
+  subPath,
+  { npmBaseDir = null, packageDirs = null } = {},
+) {
+  const direct = resolveSafePath(packagesDir, subPath);
+  if (direct === null) {
+    return { disk: null, root: packagesDir, blocked: true };
+  }
+  if (fs.existsSync(direct)) {
+    return { disk: direct, root: packagesDir, blocked: false };
+  }
+
+  const relPosix = toPosix(path.relative(packagesDir, direct));
+  const slashIdx = relPosix.indexOf('/');
+  const firstSeg = slashIdx === -1 ? relPosix : relPosix.slice(0, slashIdx);
+  const restRel = slashIdx === -1 ? '' : relPosix.slice(slashIdx + 1);
+  const pkgName = PACKAGE_DIR_TO_NULWELD_NAME[firstSeg];
+  if (!pkgName) {
+    return { disk: direct, root: packagesDir, blocked: false };
+  }
+
+  const candidateRoots = [];
+  if (packageDirs && typeof packageDirs === 'object' && typeof packageDirs[pkgName] === 'string') {
+    candidateRoots.push(packageDirs[pkgName]);
+  }
+  const installedRoot = resolveInstalledNulweldPackageDir(pkgName, npmBaseDir);
+  if (installedRoot && !candidateRoots.includes(installedRoot)) {
+    candidateRoots.push(installedRoot);
+  }
+
+  for (const root of candidateRoots) {
+    if (!restRel) {
+      if (fs.existsSync(root) && fs.statSync(root).isDirectory()) {
+        return { disk: root, root, blocked: false };
+      }
+      continue;
+    }
+    const candDisk = resolveSafePath(root, '/' + restRel);
+    if (candDisk === null) {
+      return { disk: null, root, blocked: true };
+    }
+    if (fs.existsSync(candDisk)) {
+      return { disk: candDisk, root, blocked: false };
+    }
+  }
+
+  return { disk: direct, root: packagesDir, blocked: false };
+}
+
+function isInsideNodeModulesPath(dirPath) {
+  if (typeof dirPath !== 'string' || !dirPath) return false;
+  return path.resolve(dirPath).split(path.sep).some((seg) => seg.toLowerCase() === 'node_modules');
+}
+
+/**
+ * Filter `nulweld.json` `/packages/*` entries when an identical bare specifier is already
+ * provided by consumer `node_modules/@nulweld/*` (`npmImports`) and no real local workspace
+ * `packages/` directory provides a direct override. Preserves local overrides & monorepo mode
+ * while preventing `CLI_PACKAGES_DIR` inside `node_modules/@nulweld` from splitting module graphs.
+ */
+export function filterShadowedPackageImports(
+  resolveImports,
+  npmImports,
+  packagesDir,
+  { hasLocalPackagesDir = undefined } = {},
+) {
+  const out = {};
+  if (!resolveImports || typeof resolveImports !== 'object') return out;
+  const hasNpm = npmImports && typeof npmImports === 'object';
+  const canOverrideLocally =
+    hasLocalPackagesDir !== undefined
+      ? Boolean(hasLocalPackagesDir) && !isInsideNodeModulesPath(packagesDir)
+      : Boolean(packagesDir) && !isInsideNodeModulesPath(packagesDir);
+  for (const [spec, target] of Object.entries(resolveImports)) {
+    if (
+      hasNpm &&
+      Object.prototype.hasOwnProperty.call(npmImports, spec) &&
+      typeof target === 'string' &&
+      target.startsWith('/packages/')
+    ) {
+      if (!canOverrideLocally) {
+        continue;
+      }
+      const subPath = target.slice('/packages'.length);
+      const localCheck = resolveSafePath(packagesDir, subPath);
+      if (!localCheck || !fs.existsSync(localCheck)) {
+        continue;
+      }
+    }
+    out[spec] = target;
+  }
+  return out;
+}
 
 export function resolveWorkspacePackageFile(workspaceRoot, ...segments) {
+  const pkgDirSeg = segments.length >= 1 ? String(segments[0]) : '';
+  const pkgName = PACKAGE_DIR_TO_NULWELD_NAME[pkgDirSeg] || (pkgDirSeg ? `@nulweld/${pkgDirSeg}` : '');
+  const npmSubFolder = pkgName.startsWith('@nulweld/') ? pkgName.slice('@nulweld/'.length) : pkgDirSeg;
+  const restSegs = segments.slice(1);
+
   const candidates = [
     workspaceRoot ? path.join(workspaceRoot, 'packages', ...segments) : null,
     path.join(CLI_REPO_ROOT, 'packages', ...segments),
+    workspaceRoot && npmSubFolder
+      ? path.join(workspaceRoot, 'node_modules', '@nulweld', npmSubFolder, ...restSegs)
+      : null,
+    npmSubFolder ? path.join(CLI_PACKAGES_DIR, npmSubFolder, ...restSegs) : null,
   ].filter(Boolean);
   for (const cand of candidates) {
     if (fs.existsSync(cand)) return cand;
   }
 
-  // Fallback for standalone npm installs outside the monorepo using Node's ESM resolver
-  if (segments.length >= 1 && typeof import.meta.resolve === 'function') {
+  // Fallback for standalone npm installs outside the monorepo using Node's resolver
+  if (segments.length >= 1) {
     const pkgDir = String(segments[0]);
-    const pkgName = PACKAGE_DIR_TO_NULWELD_NAME[pkgDir] || `@nulweld/${pkgDir}`;
-    const rest = segments.slice(1).join('/');
+    const resolvedPkgName = PACKAGE_DIR_TO_NULWELD_NAME[pkgDir] || `@nulweld/${pkgDir}`;
+    const rest = restSegs.join('/');
     const specifiers = [];
     if (!rest || rest === 'index.js' || rest === 'index.mjs' || rest === 'nulweld.mjs') {
-      specifiers.push(pkgName);
+      specifiers.push(resolvedPkgName);
     } else {
       const noExt = rest.replace(/\.(?:m?js|cjs)$/i, '');
-      if (noExt !== rest) specifiers.push(`${pkgName}/${noExt}`);
-      specifiers.push(`${pkgName}/${rest}`);
+      if (noExt !== rest) specifiers.push(`${resolvedPkgName}/${noExt}`);
+      specifiers.push(`${resolvedPkgName}/${rest}`);
     }
-    for (const spec of specifiers) {
+    if (workspaceRoot) {
       try {
-        const resolvedUrl = import.meta.resolve(spec);
-        if (resolvedUrl && resolvedUrl.startsWith('file:')) {
-          const resolvedPath = fileURLToPath(resolvedUrl);
-          if (fs.existsSync(resolvedPath)) return resolvedPath;
+        const req = createRequire(path.join(path.resolve(workspaceRoot), 'package.json'));
+        for (const spec of specifiers) {
+          try {
+            const hit = req.resolve(spec);
+            if (hit && fs.existsSync(hit)) return hit;
+          } catch {}
         }
       } catch {}
+    }
+    if (typeof import.meta.resolve === 'function') {
+      for (const spec of specifiers) {
+        try {
+          const resolvedUrl = import.meta.resolve(spec);
+          if (resolvedUrl && resolvedUrl.startsWith('file:')) {
+            const resolvedPath = fileURLToPath(resolvedUrl);
+            if (fs.existsSync(resolvedPath)) return resolvedPath;
+          }
+        } catch {}
+      }
     }
   }
 

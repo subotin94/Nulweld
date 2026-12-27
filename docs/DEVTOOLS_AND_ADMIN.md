@@ -69,7 +69,7 @@ When enabled, `DevToolsModule` mounts four endpoints:
 | --- | --- |
 | `GET <path>` | Serves the XSS-safe HTML5 shell loading the Fluent Light/Dark SPA (`client/app.js`, `client/devtools.css`, `@nulweld/styles`). |
 | `GET <path>/api/manifest.json` | Live introspection JSON: `{ meta, personas, routes, routeGroups, orm, di }`. |
-| `GET <path>/assets/*` | Allowlisted static asset endpoint serving only web assets from `devtools/client`, `core`, `ui`, and `styles`. |
+| `GET <path>/assets/*` | Allowlisted static asset endpoint serving only web assets from `devtools/client`, `core`, `components`, and `styles`. |
 | `GET <path>/client/*` | Direct allowlisted mount for DevTools browser client modules (`app.js`, `schema-form.js`, `snippets.js`, `graph-layout.js`, `devtools.css`). |
 
 The manifest JSON powers all three portal views (and can also be fed into `createTypedClient({ manifest })` from `@nulweld/http` or generated programmatically via `buildDevToolsManifest()`):

@@ -455,8 +455,10 @@ export function createApp(RootComponent) {
 
     /**
      * Mount the application into a DOM element or CSS selector.
+     * - `hydrate: true` strictly hydrates server-rendered DOM (throws on mismatch).
+     * - `hydrate: 'auto'` hydrates when server-rendered children exist, falling back cleanly to `render()` on mismatch.
      * @param {string | any} target
-     * @param {{ hydrate?: boolean }} [options]
+     * @param {{ hydrate?: boolean | 'auto' }} [options]
      */
     mount(target, options) {
       let container = target;
@@ -482,6 +484,7 @@ export function createApp(RootComponent) {
         } finally {
           if (prevDoc && prevDoc !== doc) {
             mountedDocument = null;
+            app._document = null;
             releaseStylesheets(prevDoc, adoptedHrefs);
           }
         }
@@ -494,6 +497,7 @@ export function createApp(RootComponent) {
       const pendingDeferred = deferredServiceEffects.splice(0);
       mountedContainer = container;
       mountedDocument = doc;
+      app._document = doc;
       viewMounted = false;
 
       try {
@@ -515,8 +519,36 @@ export function createApp(RootComponent) {
         }
 
         const rootVNode = createRootVNode();
-        if (options && options.hydrate) {
-          hydrate(rootVNode, container);
+        const hydrateOpt = options && options.hydrate;
+        if (hydrateOpt === true) {
+          hydrate(rootVNode, container, { strict: true });
+        } else if (hydrateOpt === 'auto') {
+          let hasSsrContent = false;
+          const nodes = container.childNodes;
+          if (nodes && nodes.length > 0) {
+            for (let i = 0; i < nodes.length; i++) {
+              const n = nodes[i];
+              if (n.nodeType === 1 || (n.nodeType === 3 && String(n.nodeValue || '').trim() !== '')) {
+                hasSsrContent = true;
+                break;
+              }
+            }
+          }
+          if (hasSsrContent) {
+            hydrate(rootVNode, container, {
+              strict: false,
+              onMismatch(hydrateErr) {
+                if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+                  console.warn(
+                    '[nulweld] Hydration mismatch detected; falling back to clean client render:',
+                    hydrateErr instanceof Error ? hydrateErr.message : hydrateErr,
+                  );
+                }
+              },
+            });
+          } else {
+            render(rootVNode, container);
+          }
         } else {
           render(rootVNode, container);
         }
@@ -548,6 +580,7 @@ export function createApp(RootComponent) {
         }
         mountedContainer = null;
         mountedDocument = null;
+        app._document = null;
         viewMounted = false;
         throw err;
       }
@@ -592,6 +625,7 @@ export function createApp(RootComponent) {
       if (mountedDocument) {
         const prevDoc = mountedDocument;
         mountedDocument = null;
+        app._document = null;
         safeRun(() => releaseStylesheets(prevDoc, adoptedHrefs));
       }
       while (destroyHooks.length > 0) {
@@ -629,6 +663,46 @@ export function createApp(RootComponent) {
       return renderToString(app, options);
     },
 
+    /**
+     * Full SSR document render helper: awaits installed router readiness (`isReady()`),
+     * renders HTML via `renderToString()`, and collects `<head>` tags, `<html>` attributes,
+     * hydration state, and HTTP status (`200` / `404`) for `@nulweld/server` `WebAppModule`.
+     * @param {{ ssrState?: any }} [options]
+     * @returns {Promise<{ html: string, head: string, htmlAttrs: Record<string, string>, state: any, status: number }>}
+     */
+    async renderDocument(options) {
+      if (app._router && typeof app._router.isReady === 'function') {
+        await app._router.isReady();
+      }
+      if (app._router && typeof app._router._syncHead === 'function' && app._head) {
+        app._router._syncHead(app._head);
+      }
+      const html = renderToString(app, options);
+      const head = app._head && typeof app._head.renderToString === 'function'
+        ? app._head.renderToString()
+        : '';
+      const htmlAttrs = app._head && typeof app._head.getHtmlAttrs === 'function'
+        ? app._head.getHtmlAttrs()
+        : {};
+      const status =
+        app._router && app._router.current && typeof app._router.current.value?.status === 'number'
+          ? app._router.current.value.status
+          : 200;
+      return {
+        html,
+        head,
+        htmlAttrs,
+        state: options?.ssrState,
+        status,
+      };
+    },
+
+    /** @internal */
+    _router: /** @type {any} */ (null),
+    /** @internal */
+    _head: /** @type {any} */ (null),
+    /** @internal */
+    _document: /** @type {any} */ (null),
     /** @internal */
     _createRootVNode: createRootVNode,
     /** @internal */

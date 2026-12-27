@@ -5,7 +5,7 @@ import * as webPkg from '../../packages/core/index.js';
 import * as routerPkg from '../../packages/router/index.js';
 import * as i18nPkg from '../../packages/i18n/index.js';
 import * as httpPkg from '../../packages/http/index.js';
-import * as uiPkg from '../../packages/ui/index.js';
+import * as uiPkg from '../../packages/components/index.js';
 import * as serverPkg from '../../packages/server/index.js';
 import { MockDocument, parseSsrHtmlInto } from './_mock-dom.mjs';
 
@@ -240,13 +240,13 @@ describe('Unified inject() across @nulweld/web & @nulweld/server and zero use* h
     app.unmount();
   });
 
-  it('exports ZERO frontend use* hooks across @nulweld/web, @nulweld/router, @nulweld/i18n, @nulweld/http, and @nulweld/ui', () => {
+  it('exports ZERO frontend use* hooks across @nulweld/web, @nulweld/router, @nulweld/i18n, @nulweld/http, and @nulweld/components', () => {
     const packagesToAudit = [
       ['@nulweld/web', webPkg],
       ['@nulweld/router', routerPkg],
       ['@nulweld/i18n', i18nPkg],
       ['@nulweld/http', httpPkg],
-      ['@nulweld/ui', uiPkg],
+      ['@nulweld/components', uiPkg],
     ];
 
     for (const [pkgName, mod] of packagesToAudit) {

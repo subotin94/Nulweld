@@ -12,7 +12,7 @@ import { ForbiddenException, NotFoundException, hasUnsafePath, normalizePath } f
 import { extractRawPathname } from './security.js';
 
 const FALLBACK_TOKENS_CSS = `
-:root, .rc-theme-default {
+:root, .nc-theme-default {
   color-scheme: light;
   --color-primary-default: #0078d4;
   --color-primary-hover: #106ebe;
@@ -55,7 +55,7 @@ const FALLBACK_TOKENS_CSS = `
   --shadow: 0 1.6px 3.6px rgba(0, 0, 0, 0.132), 0 0.3px 0.9px rgba(0, 0, 0, 0.108);
   --shadow-lg: 0 6.4px 14.4px rgba(0, 0, 0, 0.132), 0 1.2px 3.6px rgba(0, 0, 0, 0.108);
 }
-.rc-theme-dark {
+.nc-theme-dark {
   color-scheme: dark;
   --color-primary-default: #5ba3e6;
   --color-primary-hover: #b4d6fa;
@@ -182,7 +182,7 @@ export function renderAdminHtml(options = {}) {
   });
 
   return `<!doctype html>
-<html lang="en" class="rc-theme-default">
+<html lang="en" class="nc-theme-default">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />

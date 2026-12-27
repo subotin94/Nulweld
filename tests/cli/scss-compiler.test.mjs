@@ -298,7 +298,7 @@ test('scss: expands nested rules, & parent selectors, comma lists, and preserves
     content: '';
   }
 
-  .rc-theme-dark & {
+  .nc-theme-dark & {
     border-color: var(--border-basic-color-2);
   }
 
@@ -312,7 +312,7 @@ test('scss: expands nested rules, & parent selectors, comma lists, and preserves
   assert.match(css, /\.btn:hover, \.btn:focus-visible, \.chip:hover, \.chip:focus-visible\s*\{/);
   assert.match(css, /\.btn--active, \.chip--active\s*\{/);
   assert.match(css, /\.btn::after, \.chip::after\s*\{/);
-  assert.match(css, /\.rc-theme-dark \.btn, \.rc-theme-dark \.chip\s*\{/);
+  assert.match(css, /\.nc-theme-dark \.btn, \.nc-theme-dark \.chip\s*\{/);
   assert.match(css, /\.btn:has\(\.icon, \.badge\) > span, \.chip:has\(\.icon, \.badge\) > span\s*\{/);
 });
 
@@ -322,11 +322,11 @@ test('scss: expands nested rules, & parent selectors, comma lists, and preserves
 
 test('scss: bubbles @media/@supports/@container/@layer and preserves @keyframes and @layer statements', () => {
   const src = `
-@layer rc.reset, rc.tokens, rc.components;
+@layer nc.reset, nc.tokens, nc.components;
 
 $fade-name: fade-in;
 
-@layer rc.components {
+@layer nc.components {
   .card {
     display: grid;
 
@@ -352,8 +352,8 @@ $fade-name: fade-in;
 }
 `;
   const { css } = compileScss(src, 'at-rules.scss');
-  assert.match(css, /@layer rc\.reset, rc\.tokens, rc\.components;/);
-  assert.match(css, /@layer rc\.components\s*\{[\s\S]*?\.card\s*\{\s*display:\s*grid;\s*\}/);
+  assert.match(css, /@layer nc\.reset, nc\.tokens, nc\.components;/);
+  assert.match(css, /@layer nc\.components\s*\{[\s\S]*?\.card\s*\{\s*display:\s*grid;\s*\}/);
   assert.match(css, /@supports \(container-type: inline-size\)\s*\{\s*\.card\s*\{\s*container-type:\s*inline-size;\s*\}\s*\}/);
   assert.match(css, /@media screen and \(min-width: 900px\)\s*\{\s*\.card\s*\{\s*grid-template-columns:\s*1fr 1fr;\s*\}\s*\}/);
   assert.match(css, /@keyframes fade-in\s*\{\s*0%, 100%\s*\{\s*opacity:\s*0;\s*\}\s*50%\s*\{\s*opacity:\s*1;\s*\}\s*\}/);
@@ -407,7 +407,7 @@ test('scss: transitive @use lexical closure, parent-dir partial inside rootDir, 
 
 test('scss: supports #{&} selector interpolation, @each, and @for loops', () => {
   const src = `
-.rc-tabs-tab {
+.nc-tabs-tab {
   @each $status in primary, success, danger {
     &-active#{&}-#{$status} {
       color: var(--color-#{$status}-default);
@@ -422,9 +422,9 @@ test('scss: supports #{&} selector interpolation, @each, and @for loops', () => 
 }
 `;
   const { css } = compileScss(src, 'loops.scss');
-  assert.match(css, /\.rc-tabs-tab-active\.rc-tabs-tab-primary\s*\{\s*color:\s*var\(--color-primary-default\);\s*\}/);
-  assert.match(css, /\.rc-tabs-tab-active\.rc-tabs-tab-success\s*\{\s*color:\s*var\(--color-success-default\);\s*\}/);
-  assert.match(css, /\.rc-tabs-tab-active\.rc-tabs-tab-danger\s*\{\s*color:\s*var\(--color-danger-default\);\s*\}/);
+  assert.match(css, /\.nc-tabs-tab-active\.nc-tabs-tab-primary\s*\{\s*color:\s*var\(--color-primary-default\);\s*\}/);
+  assert.match(css, /\.nc-tabs-tab-active\.nc-tabs-tab-success\s*\{\s*color:\s*var\(--color-success-default\);\s*\}/);
+  assert.match(css, /\.nc-tabs-tab-active\.nc-tabs-tab-danger\s*\{\s*color:\s*var\(--color-danger-default\);\s*\}/);
   assert.match(css, /\.col-1\s*\{\s*order:\s*1;\s*\}/);
   assert.match(css, /\.col-2\s*\{\s*order:\s*2;\s*\}/);
   assert.match(css, /\.col-3\s*\{\s*order:\s*3;\s*\}/);

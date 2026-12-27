@@ -25,6 +25,7 @@ import {
   WS_PROXY_PREFIXES,
 } from './constants.mjs';
 import {
+  filterShadowedPackageImports,
   formatHostForUrl,
   hasUnsafeRawPath,
   isPathInside,
@@ -33,6 +34,7 @@ import {
   loadConsumerNpm,
   parsePortOption,
   readNulweldConfig,
+  resolveOfficialPackageAsset,
   resolveSafePath,
   resolveWorkspacePackageFile,
   shouldIgnoreWatchPath,
@@ -2216,10 +2218,15 @@ export async function startDevServer({
     workspace = null;
     workspaceLoadFailed = true;
   }
-  const packagesDir = fs.existsSync(path.join(appDir, 'packages'))
-    ? path.join(appDir, 'packages')
-    : fs.existsSync(path.join(rootDir, 'packages'))
-      ? path.join(rootDir, 'packages')
+  const appPackagesDir = path.join(appDir, 'packages');
+  const rootPackagesDir = path.join(rootDir, 'packages');
+  const hasAppPackagesDir = fs.existsSync(appPackagesDir) && fs.statSync(appPackagesDir).isDirectory();
+  const hasRootPackagesDir = fs.existsSync(rootPackagesDir) && fs.statSync(rootPackagesDir).isDirectory();
+  const hasLocalPackagesDir = hasAppPackagesDir || hasRootPackagesDir;
+  const packagesDir = hasAppPackagesDir
+    ? appPackagesDir
+    : hasRootPackagesDir
+      ? rootPackagesDir
       : CLI_PACKAGES_DIR;
   const libsDir = workspace?.libsDir || path.join(rootDir, 'libs');
 
@@ -2260,7 +2267,10 @@ export async function startDevServer({
     const { config } = readNulweldConfig(appDir, rootDir);
     const { workspace: activeWs } = getWorkspaceState();
     const libImports = activeWs?.browserLibImports || {};
-    return { ...libImports, ...(config?.imports || {}) };
+    const filteredCfgImports = filterShadowedPackageImports(config?.imports || {}, npmInfo.imports, packagesDir, {
+      hasLocalPackagesDir,
+    });
+    return { ...libImports, ...filteredCfgImports };
   }
 
   const sseClients = new Set();
@@ -2763,10 +2773,14 @@ export async function startDevServer({
       }
     } else if (pathname.startsWith('/packages/')) {
       isSpecialMount = true;
-      activeMountRoot = packagesDir;
       const subPath = pathname.slice('/packages'.length);
-      resolved = resolveSafePath(packagesDir, subPath);
-      if (resolved === null || isBlockedDevFilePath(packagesDir, resolved)) {
+      const pkgHit = resolveOfficialPackageAsset(packagesDir, subPath, {
+        npmBaseDir: npmInfo.npmBaseDir,
+        packageDirs: npmInfo.packageDirs,
+      });
+      activeMountRoot = pkgHit.root;
+      resolved = pkgHit.disk;
+      if (pkgHit.blocked || resolved === null || isBlockedDevFilePath(activeMountRoot, resolved)) {
         res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('403 Forbidden');
         return;

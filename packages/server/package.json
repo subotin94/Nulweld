@@ -30,7 +30,8 @@
     },
     "./decorator-compiler.mjs": "./decorator-compiler.mjs",
     "./README.md": "./README.md",
-    "./AGENTS.md": "./AGENTS.md"
+    "./AGENTS.md": "./AGENTS.md",
+    "./package.json": "./package.json"
   },
   "files": [
     "index.js",
@@ -40,6 +41,7 @@
     "app.js",
     "auth.js",
     "compat.js",
+    "compress.js",
     "config.js",
     "controller.js",
     "di.js",
@@ -88,6 +90,18 @@
     "@nulweld/cli": {
       "optional": true
     }
+  },
+  "homepage": "https://nulweld.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_git/Nulweld",
+    "directory": "packages/server"
+  },
+  "bugs": {
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_workitems"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "keywords": [
     "nulweld",

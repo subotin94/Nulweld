@@ -12,6 +12,7 @@ import {
 } from '../../packages/core/index.js';
 
 import {
+  nulweldComponents,
   nulweldUI,
   THEME_TOKEN,
   DIALOG_TOKEN,
@@ -20,33 +21,33 @@ import {
   createThemeService,
   createDialogService,
   createToastService,
-  RcLayout,
-  RcButton,
-  RcCard,
-  RcField,
-  RcInput,
-  RcSelect,
-  RcBadge,
-  RcAlert,
-  RcToggle,
-  RcCheckbox,
-  RcSpinner,
-  RcTabs,
-  RcTable,
-  RcDialogHost,
-  RcToastHost,
-  RcChip,
-  RcAccordion,
-  RcProgressBar,
-  RcSlider,
-  RcRadioGroup,
-  RcPaginator,
-  RcTooltip,
-  RcIcon,
-  RcMenu,
-  RcNavbar,
-  RcInfiniteScroll,
-} from '../../packages/ui/index.js';
+  NcLayout,
+  NcButton,
+  NcCard,
+  NcField,
+  NcInput,
+  NcSelect,
+  NcBadge,
+  NcAlert,
+  NcToggle,
+  NcCheckbox,
+  NcSpinner,
+  NcTabs,
+  NcTable,
+  NcDialogHost,
+  NcToastHost,
+  NcChip,
+  NcAccordion,
+  NcProgressBar,
+  NcSlider,
+  NcRadioGroup,
+  NcPaginator,
+  NcTooltip,
+  NcIcon,
+  NcMenu,
+  NcNavbar,
+  NcInfiniteScroll,
+} from '../../packages/components/index.js';
 
 import { createMockDOM, withMockDOM } from './_mock-dom.mjs';
 
@@ -54,52 +55,52 @@ import { createMockDOM, withMockDOM } from './_mock-dom.mjs';
 // 1. SSR Rendering Tests for All 15 Nulweld UI Components
 // ---------------------------------------------------------------------------
 
-test('SSR: RcLayout renders navbar, sidebar, main content, and works standalone without crashing', () => {
+test('SSR: NcLayout renders navbar, sidebar, main content, and works standalone without crashing', () => {
   const html = renderToString(
     h(
-      RcLayout,
+      NcLayout,
       {
         title: 'Nulweld',
         navbar: h('span', null, 'Nav Actions'),
-        sidebar: h('a', { href: '/orders', class: 'rc-nav-link' }, 'Orders'),
+        sidebar: h('a', { href: '/orders', class: 'nc-nav-link' }, 'Orders'),
       },
       h('h1', null, 'Dashboard'),
     ),
   );
 
-  assert.match(html, /class="rc-layout"/);
+  assert.match(html, /class="nc-layout"/);
   assert.match(html, /Nulweld/);
   assert.match(html, /Nav Actions/);
-  assert.match(html, /rc-layout-sidebar/);
+  assert.match(html, /nc-layout-sidebar/);
   assert.match(html, /Orders/);
   assert.match(html, /Dashboard/);
 });
 
-test('SSR: RcButton renders variant, status, size, loading spinner, and escapes XSS text', () => {
+test('SSR: NcButton renders variant, status, size, loading spinner, and escapes XSS text', () => {
   const primary = renderToString(
-    h(RcButton, { variant: 'outline', status: 'danger', size: 'lg' }, 'Delete <script>x</script>'),
+    h(NcButton, { variant: 'outline', status: 'danger', size: 'lg' }, 'Delete <script>x</script>'),
   );
-  assert.match(primary, /<button\b[^>]*rcButton=""/);
-  assert.match(primary, /rc-button rc-button-outline rc-button-danger rc-button-lg/);
+  assert.match(primary, /<button\b[^>]*ncButton=""/);
+  assert.match(primary, /nc-button nc-button-outline nc-button-danger nc-button-lg/);
   assert.match(primary, /&lt;script&gt;x&lt;\/script&gt;/);
   assert.doesNotMatch(primary, /<script>/);
 
-  const loading = renderToString(h(RcButton, { loading: true }, 'Saving'));
-  assert.match(loading, /rc-button-loading/);
-  assert.match(loading, /rc-button-spinner/);
+  const loading = renderToString(h(NcButton, { loading: true }, 'Saving'));
+  assert.match(loading, /nc-button-loading/);
+  assert.match(loading, /nc-button-spinner/);
   assert.match(loading, /aria-busy="true"/);
   assert.match(loading, /disabled/);
 });
 
-test('SSR: RcCard renders title, subtitle, headerActions, status accent, body, and footer', () => {
+test('SSR: NcCard renders title, subtitle, headerActions, status accent, body, and footer', () => {
   const html = renderToString(
     h(
-      RcCard,
+      NcCard,
       {
         title: 'Revenue',
         subtitle: 'Q4 Summary',
-        headerActions: h(RcBadge, { status: 'success' }, '+18%'),
-        footer: h(RcButton, { size: 'sm' }, 'Export'),
+        headerActions: h(NcBadge, { status: 'success' }, '+18%'),
+        footer: h(NcButton, { size: 'sm' }, 'Export'),
         status: 'primary',
         shadow: true,
         size: 'lg',
@@ -107,8 +108,8 @@ test('SSR: RcCard renders title, subtitle, headerActions, status accent, body, a
       h('p', null, 'Card body content'),
     ),
   );
-  assert.match(html, /<rc-card\b/);
-  assert.match(html, /rc-card rc-card-padded rc-card-shadow rc-card-bordered rc-card-lg rc-card-status-primary/);
+  assert.match(html, /<nc-card\b/);
+  assert.match(html, /nc-card nc-card-padded nc-card-shadow nc-card-bordered nc-card-lg nc-card-status-primary/);
   assert.match(html, /Revenue/);
   assert.match(html, /Q4 Summary/);
   assert.match(html, /\+18%/);
@@ -116,46 +117,46 @@ test('SSR: RcCard renders title, subtitle, headerActions, status accent, body, a
   assert.match(html, /Export/);
 });
 
-test('SSR: RcField renders golden Resolve form-field pattern with hint and error precedence', () => {
+test('SSR: NcField renders golden Resolve form-field pattern with hint and error precedence', () => {
   const withHint = renderToString(
     h(
-      RcField,
+      NcField,
       { label: 'Order Number', forId: 'ord-num', hint: 'Format: ORD-001', required: true },
-      h(RcInput, { id: 'ord-num', value: 'ORD-100', placeholder: 'Enter order' }),
+      h(NcInput, { id: 'ord-num', value: 'ORD-100', placeholder: 'Enter order' }),
     ),
   );
-  assert.match(withHint, /class="rc-field"/);
-  assert.match(withHint, /class="rc-field-label"[^>]*for="ord-num"/);
-  assert.match(withHint, /rc-field-required/);
-  assert.match(withHint, /class="rc-field-hint">Format: ORD-001/);
+  assert.match(withHint, /class="nc-field"/);
+  assert.match(withHint, /class="nc-field-label"[^>]*for="ord-num"/);
+  assert.match(withHint, /nc-field-required/);
+  assert.match(withHint, /class="nc-field-hint">Format: ORD-001/);
 
   const withError = renderToString(
     h(
-      RcField,
+      NcField,
       { label: 'Amount', forId: 'amt', hint: 'Numeric', error: 'Amount is required' },
-      h(RcInput, { id: 'amt', status: 'danger', value: '' }),
+      h(NcInput, { id: 'amt', status: 'danger', value: '' }),
     ),
   );
-  assert.match(withError, /class="rc-field-error"[^>]*role="alert">Amount is required/);
-  assert.doesNotMatch(withError, /rc-field-hint/);
+  assert.match(withError, /class="nc-field-error"[^>]*role="alert">Amount is required/);
+  assert.doesNotMatch(withError, /nc-field-hint/);
   assert.match(withError, /aria-invalid="true"/);
 });
 
-test('SSR: RcInput supports text, textarea, sizes, statuses, and Signal values', () => {
+test('SSR: NcInput supports text, textarea, sizes, statuses, and Signal values', () => {
   const valSig = signal('Acme Corp');
   const inputHtml = renderToString(
-    h(RcInput, { id: 'cust', value: valSig, size: 'sm', status: 'success', placeholder: 'Customer' }),
+    h(NcInput, { id: 'cust', value: valSig, size: 'sm', status: 'success', placeholder: 'Customer' }),
   );
-  assert.match(inputHtml, /rc-input rc-input-sm rc-input-success/);
+  assert.match(inputHtml, /nc-input nc-input-sm nc-input-success/);
   assert.match(inputHtml, /value="Acme Corp"/);
 
-  const areaHtml = renderToString(h(RcInput, { type: 'textarea', value: 'Notes here' }));
-  assert.match(areaHtml, /<textarea[^>]*rc-input[^>]*>Notes here<\/textarea>/);
+  const areaHtml = renderToString(h(NcInput, { type: 'textarea', value: 'Notes here' }));
+  assert.match(areaHtml, /<textarea[^>]*nc-input[^>]*>Notes here<\/textarea>/);
 });
 
-test('SSR: RcSelect renders 1:1 <rc-select> trigger and displays selected label', () => {
+test('SSR: NcSelect renders 1:1 <nc-select> trigger and displays selected label', () => {
   const html = renderToString(
-    h(RcSelect, {
+    h(NcSelect, {
       id: 'status-select',
       value: 'shipped',
       placeholder: 'All statuses',
@@ -165,52 +166,52 @@ test('SSR: RcSelect renders 1:1 <rc-select> trigger and displays selected label'
       ],
     }),
   );
-  assert.match(html, /rc-select-host/);
-  assert.match(html, /<rc-select\b[^>]*id="status-select"/);
+  assert.match(html, /nc-select-host/);
+  assert.match(html, /<nc-select\b[^>]*id="status-select"/);
   assert.match(html, /Shipped/);
 });
 
-test('SSR: RcBadge, RcAlert, RcToggle, RcCheckbox, RcSpinner render 1:1 Resolve Components DOM', () => {
+test('SSR: NcBadge, NcAlert, NcToggle, NcCheckbox, NcSpinner render Nulweld Components DOM', () => {
   const badgeHtml = renderToString(
-    h(RcBadge, { status: 'warning', variant: 'outline', size: 'sm' }, 'Pending'),
+    h(NcBadge, { status: 'warning', variant: 'outline', size: 'sm' }, 'Pending'),
   );
-  assert.match(badgeHtml, /<rc-badge>/);
-  assert.match(badgeHtml, /rc-badge rc-badge-warning rc-badge-sm rc-badge-outline/);
+  assert.match(badgeHtml, /<nc-badge>/);
+  assert.match(badgeHtml, /nc-badge nc-badge-warning nc-badge-sm nc-badge-outline/);
   assert.match(badgeHtml, /Pending/);
 
   const alertHtml = renderToString(
-    h(RcAlert, { status: 'danger', title: 'Sync Failed', closable: true }, 'Retry later'),
+    h(NcAlert, { status: 'danger', title: 'Sync Failed', closable: true }, 'Retry later'),
   );
-  assert.match(alertHtml, /<rc-alert>/);
+  assert.match(alertHtml, /<nc-alert>/);
   assert.match(alertHtml, /role="alert"/);
-  assert.match(alertHtml, /rc-alert rc-alert-danger rc-alert-subtle/);
+  assert.match(alertHtml, /nc-alert nc-alert-danger nc-alert-subtle/);
   assert.match(alertHtml, /Sync Failed/);
-  assert.match(alertHtml, /rc-alert-close/);
+  assert.match(alertHtml, /nc-alert-close/);
 
-  const toggleHtml = renderToString(h(RcToggle, { checked: true, label: 'Dark Mode' }));
-  assert.match(toggleHtml, /<rc-toggle\b/);
-  assert.match(toggleHtml, /rc-toggle rc-toggle-md rc-toggle-checked/);
+  const toggleHtml = renderToString(h(NcToggle, { checked: true, label: 'Dark Mode' }));
+  assert.match(toggleHtml, /<nc-toggle\b/);
+  assert.match(toggleHtml, /nc-toggle nc-toggle-md nc-toggle-checked/);
   assert.match(toggleHtml, /role="switch"/);
   assert.match(toggleHtml, /aria-checked="true"/);
   assert.match(toggleHtml, /Dark Mode/);
 
   const checkHtml = renderToString(
-    h(RcCheckbox, { checked: true, label: 'Accept terms', status: 'success' }),
+    h(NcCheckbox, { checked: true, label: 'Accept terms', status: 'success' }),
   );
-  assert.match(checkHtml, /<rc-checkbox>/);
-  assert.match(checkHtml, /rc-checkbox rc-checkbox-md rc-checkbox-checked rc-checkbox-success/);
-  assert.match(checkHtml, /rc-checkbox-icon/);
+  assert.match(checkHtml, /<nc-checkbox>/);
+  assert.match(checkHtml, /nc-checkbox nc-checkbox-md nc-checkbox-checked nc-checkbox-success/);
+  assert.match(checkHtml, /nc-checkbox-icon/);
 
-  const spinHtml = renderToString(h(RcSpinner, { size: 'lg', status: 'info', message: 'Loading orders' }));
-  assert.match(spinHtml, /<rc-spinner\b/);
+  const spinHtml = renderToString(h(NcSpinner, { size: 'lg', status: 'info', message: 'Loading orders' }));
+  assert.match(spinHtml, /<nc-spinner\b/);
   assert.match(spinHtml, /role="status"/);
-  assert.match(spinHtml, /rc-spinner rc-spinner-lg rc-spinner-info/);
+  assert.match(spinHtml, /nc-spinner nc-spinner-lg nc-spinner-info/);
   assert.match(spinHtml, /Loading orders/);
 });
 
-test('SSR: RcTabs renders tablist, active tab, and active tabpanel content', () => {
+test('SSR: NcTabs renders tablist, active tab, and active tabpanel content', () => {
   const html = renderToString(
-    h(RcTabs, {
+    h(NcTabs, {
       id: 'prod-tabs',
       activeId: 'specs',
       onChange: () => {},
@@ -227,9 +228,9 @@ test('SSR: RcTabs renders tablist, active tab, and active tabpanel content', () 
   assert.doesNotMatch(html, /Overview body/);
 });
 
-test('SSR: RcTable renders columns, sort aria-sort, custom renderers, and empty state', () => {
+test('SSR: NcTable renders columns, sort aria-sort, custom renderers, and empty state', () => {
   const html = renderToString(
-    h(RcTable, {
+    h(NcTable, {
       columns: [
         { key: 'id', label: 'ID', sortable: true },
         { key: 'total', label: 'Total', align: 'right', render: (r) => `$${r.total}` },
@@ -241,18 +242,18 @@ test('SSR: RcTable renders columns, sort aria-sort, custom renderers, and empty 
     }),
   );
   assert.match(html, /aria-sort="descending"/);
-  assert.match(html, /rc-sort-header-active/);
-  assert.match(html, /rc-align-right/);
+  assert.match(html, /nc-sort-header-active/);
+  assert.match(html, /nc-align-right/);
   assert.match(html, /\$420/);
 
   const emptyHtml = renderToString(
-    h(RcTable, {
+    h(NcTable, {
       columns: [{ key: 'id', label: 'ID' }],
       rows: [],
       emptyText: 'No orders match filter',
     }),
   );
-  assert.match(emptyHtml, /rc-table-no-data-row/);
+  assert.match(emptyHtml, /nc-table-no-data-row/);
   assert.match(emptyHtml, /No orders match filter/);
 });
 
@@ -260,13 +261,14 @@ test('SSR: RcTable renders columns, sort aria-sort, custom renderers, and empty 
 // 2. Service & Plugin Unit Tests (Theme, Dialog, Toast)
 // ---------------------------------------------------------------------------
 
-test('nulweldUI plugin: metadata, default & custom stylesHref, and DI provisioning', async () => {
-  const plugin = nulweldUI();
-  assert.equal(plugin.name, '@nulweld/ui');
+test('nulweldComponents plugin: metadata, default & custom stylesHref, DI provisioning, and deprecated nulweldUI alias', async () => {
+  assert.strictEqual(nulweldUI, nulweldComponents, 'Deprecated nulweldUI alias must remain strictly equal to nulweldComponents');
+  const plugin = nulweldComponents();
+  assert.equal(plugin.name, '@nulweld/components');
   assert.equal(plugin.version, '0.1.0');
   assert.deepEqual(plugin.styles, ['/packages/styles/nulweld-styles.css']);
 
-  const noCssPlugin = nulweldUI({ stylesHref: null });
+  const noCssPlugin = nulweldComponents({ stylesHref: null });
   assert.deepEqual(noCssPlugin.styles, []);
 
   await withMockDOM(({ document, documentElement, head }) => {
@@ -274,7 +276,7 @@ test('nulweldUI plugin: metadata, default & custom stylesHref, and DI provisioni
     document.body.appendChild(rootEl);
 
     const app = createApp(() => h('div', null, 'root'));
-    app.use(nulweldUI({ theme: 'default' }));
+    app.use(nulweldComponents({ theme: 'default' }));
     app.mount(rootEl);
 
     // Stylesheet link adopted into document.head
@@ -291,16 +293,16 @@ test('nulweldUI plugin: metadata, default & custom stylesHref, and DI provisioni
     assert.ok(dialogSvc);
     assert.ok(toastSvc);
     assert.equal(themeSvc.theme.value, 'default');
-    assert.equal(documentElement.classList.contains('rc-theme-default'), true);
+    assert.equal(documentElement.classList.contains('nc-theme-default'), true);
 
     themeSvc.toggleTheme();
     assert.equal(themeSvc.theme.value, 'dark');
-    assert.equal(documentElement.classList.contains('rc-theme-dark'), true);
-    assert.equal(documentElement.classList.contains('rc-theme-default'), false);
+    assert.equal(documentElement.classList.contains('nc-theme-dark'), true);
+    assert.equal(documentElement.classList.contains('nc-theme-default'), false);
 
     themeSvc.setTheme('default');
-    assert.equal(documentElement.classList.contains('rc-theme-default'), true);
-    assert.equal(documentElement.classList.contains('rc-theme-dark'), false);
+    assert.equal(documentElement.classList.contains('nc-theme-default'), true);
+    assert.equal(documentElement.classList.contains('nc-theme-dark'), false);
 
     app.unmount();
     assert.equal(
@@ -319,7 +321,7 @@ test('Dialog service: open/close idempotency, render fn, confirm() true/false, S
   const ref = svc.open({
     title: 'Create Order',
     size: 'lg',
-    content: ({ close }) => h(RcButton, { onClick: () => close('saved') }, 'Save'),
+    content: ({ close }) => h(NcButton, { onClick: () => close('saved') }, 'Save'),
     onClose: (res) => {
       closeCalls++;
       lastResult = res;
@@ -328,11 +330,11 @@ test('Dialog service: open/close idempotency, render fn, confirm() true/false, S
 
   assert.equal(svc.dialogs.value.length, 1);
 
-  // SSR render of open dialog via RcDialogHost
-  const ssrHtml = renderToString(h(RcDialogHost, { service: svc }));
+  // SSR render of open dialog via NcDialogHost
+  const ssrHtml = renderToString(h(NcDialogHost, { service: svc }));
   assert.match(ssrHtml, /<dialog\b[^>]*\bopen\b/);
-  assert.match(ssrHtml, /class="rc-dialog-native rc-dialog-lg"/);
-  assert.match(ssrHtml, /<rc-dialog-container\b[^>]*class="rc-dialog"/);
+  assert.match(ssrHtml, /class="nc-dialog-native nc-dialog-lg"/);
+  assert.match(ssrHtml, /<nc-dialog-container\b[^>]*class="nc-dialog"/);
   assert.match(ssrHtml, /Create Order/);
   assert.match(ssrHtml, /Save/);
 
@@ -362,9 +364,9 @@ test('Toast service: show, string shorthand, dismiss, auto-dismiss timer, SSR ho
   assert.equal(svc.toasts.value.length, 2);
   assert.equal(svc.toasts.value[1].status, 'info');
 
-  const ssrHtml = renderToString(h(RcToastHost, { service: svc }));
-  assert.match(ssrHtml, /rc-toast-container/);
-  assert.match(ssrHtml, /rc-toast-success/);
+  const ssrHtml = renderToString(h(NcToastHost, { service: svc }));
+  assert.match(ssrHtml, /nc-toast-container/);
+  assert.match(ssrHtml, /nc-toast-success/);
   assert.match(ssrHtml, /Order ORD-42 created/);
   assert.match(ssrHtml, /Quick note/);
 
@@ -386,7 +388,7 @@ test('Toast service: show, string shorthand, dismiss, auto-dismiss timer, SSR ho
 // 3. Interactive DOM Integration Tests (with Mock DOM)
 // ---------------------------------------------------------------------------
 
-test('Interactive DOM: createApp + nulweldUI mounts theme, dialogs, toasts, and user interactions', async () => {
+test('Interactive DOM: createApp + nulweldComponents mounts theme, dialogs, toasts, and user interactions', async () => {
   await withMockDOM(async ({ document, documentElement }) => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -411,10 +413,10 @@ test('Interactive DOM: createApp + nulweldUI mounts theme, dialogs, toasts, and 
       capturedToast = toast;
 
       return h(
-        RcLayout,
+        NcLayout,
         { title: 'App' },
         h(
-          RcAlert,
+          NcAlert,
           {
             status: 'info',
             title: 'Notice',
@@ -425,7 +427,7 @@ test('Interactive DOM: createApp + nulweldUI mounts theme, dialogs, toasts, and 
           },
           'Dismissible alert',
         ),
-        h(RcSelect, {
+        h(NcSelect, {
           id: 'sel',
           value: 'a',
           options: [
@@ -436,21 +438,21 @@ test('Interactive DOM: createApp + nulweldUI mounts theme, dialogs, toasts, and 
             selectVal = val;
           },
         }),
-        h(RcToggle, {
+        h(NcToggle, {
           checked: false,
           label: 'Auto-sync',
           onChange: (checked) => {
             toggleVal = checked;
           },
         }),
-        h(RcCheckbox, {
+        h(NcCheckbox, {
           checked: false,
           label: 'Confirm',
           onChange: (checked) => {
             checkboxVal = checked;
           },
         }),
-        h(RcTabs, {
+        h(NcTabs, {
           tabs: [
             { id: 'one', label: 'First', content: 'Panel One' },
             { id: 'two', label: 'Second', content: 'Panel Two' },
@@ -459,7 +461,7 @@ test('Interactive DOM: createApp + nulweldUI mounts theme, dialogs, toasts, and 
             activeTab = id;
           },
         }),
-        h(RcTable, {
+        h(NcTable, {
           columns: [{ key: 'name', label: 'Name', sortable: true }],
           rows: [{ id: '1', name: 'Widget' }],
           sortKey: 'name',
@@ -475,17 +477,17 @@ test('Interactive DOM: createApp + nulweldUI mounts theme, dialogs, toasts, and 
     }
 
     const app = createApp(DemoRoot);
-    app.use(nulweldUI({ theme: 'default' }));
+    app.use(nulweldComponents({ theme: 'default' }));
     app.mount(container);
 
-    assert.equal(documentElement.classList.contains('rc-theme-default'), true);
+    assert.equal(documentElement.classList.contains('nc-theme-default'), true);
 
     // Select open + option pick -> passes (value, event)
-    const selectTrigger = container.querySelector((el) => el.localName === 'rc-select');
-    assert.ok(selectTrigger, 'Expected <rc-select> trigger');
+    const selectTrigger = container.querySelector((el) => el.localName === 'nc-select');
+    assert.ok(selectTrigger, 'Expected <nc-select> trigger');
     selectTrigger.dispatchEvent({ type: 'click' });
     const betaOption = container
-      .querySelectorAll((el) => el.classList.contains('rc-select-option'))
+      .querySelectorAll((el) => el.classList.contains('nc-select-option'))
       .find((opt) => opt.textContent.includes('Beta'));
     assert.ok(betaOption, 'Expected Beta option in open dropdown');
     betaOption.dispatchEvent({ type: 'click' });
@@ -498,7 +500,7 @@ test('Interactive DOM: createApp + nulweldUI mounts theme, dialogs, toasts, and 
     assert.equal(toggleVal, true);
 
     // Checkbox change -> passes (checked, event)
-    const cbEl = container.querySelector((el) => el.classList.contains('rc-checkbox-input'));
+    const cbEl = container.querySelector((el) => el.classList.contains('nc-checkbox-input'));
     assert.ok(cbEl);
     cbEl.checked = true;
     cbEl.dispatchEvent({ type: 'change' });
@@ -514,20 +516,20 @@ test('Interactive DOM: createApp + nulweldUI mounts theme, dialogs, toasts, and 
     assert.match(container.textContent, /Panel Two/);
 
     // Table sort header button click & row click
-    const th = container.querySelector((el) => el.classList.contains('rc-sort-header'));
+    const th = container.querySelector((el) => el.classList.contains('nc-sort-header'));
     assert.ok(th);
     const sortBtn = th.querySelector((el) => el.localName === 'button');
     assert.ok(sortBtn);
     sortBtn.dispatchEvent({ type: 'click' });
     assert.deepEqual(sortedArgs, ['name', 'desc']);
 
-    const row = container.querySelector((el) => el.classList.contains('rc-row-clickable'));
+    const row = container.querySelector((el) => el.classList.contains('nc-row-clickable'));
     assert.ok(row);
     row.dispatchEvent({ type: 'click' });
     assert.deepEqual(clickedRow, { id: '1', name: 'Widget' });
 
     // Alert dismiss button triggers controlled onClose callback
-    const alertCloseBtn = container.querySelector((el) => el.classList.contains('rc-alert-close'));
+    const alertCloseBtn = container.querySelector((el) => el.classList.contains('nc-alert-close'));
     assert.ok(alertCloseBtn);
     alertCloseBtn.dispatchEvent({ type: 'click' });
     assert.equal(alertClosed, true);
@@ -535,7 +537,7 @@ test('Interactive DOM: createApp + nulweldUI mounts theme, dialogs, toasts, and 
     // Dialog open -> native <dialog> showModal() called & Escape cancel closes
     capturedDialog.open({ title: 'Modal Test', content: 'Hello dialog' });
     const dlg = container.querySelector((el) => el.localName === 'dialog');
-    assert.ok(dlg, 'Expected <dialog> to mount in RcDialogHost');
+    assert.ok(dlg, 'Expected <dialog> to mount in NcDialogHost');
     assert.equal(dlg.open, true, 'Expected showModal() to open native <dialog>');
 
     dlg.dispatchEvent({ type: 'cancel' });
@@ -564,14 +566,14 @@ test('Interactive DOM: createApp + nulweldUI mounts theme, dialogs, toasts, and 
     // Toast show + dismiss button click
     capturedToast.show({ title: 'Done', message: 'Saved successfully', status: 'success', durationMs: 0 });
     assert.equal(capturedToast.toasts.value.length, 1);
-    const toastClose = container.querySelector((el) => el.classList.contains('rc-toast-close'));
+    const toastClose = container.querySelector((el) => el.classList.contains('nc-toast-close'));
     assert.ok(toastClose, 'Expected toast close button');
     toastClose.dispatchEvent({ type: 'click' });
     assert.equal(capturedToast.toasts.value.length, 0);
 
     // Theme toggle updates documentElement class
     capturedTheme.toggleTheme();
-    assert.equal(documentElement.classList.contains('rc-theme-dark'), true);
+    assert.equal(documentElement.classList.contains('nc-theme-dark'), true);
 
     app.unmount();
   });
@@ -583,13 +585,13 @@ test('applyThemeClass validates theme names against whitespace/injection and avo
     assert.throws(() => documentElement.classList.add('bad class'), /InvalidCharacterError|space/i);
 
     applyThemeClass('dark mode');
-    assert.equal(documentElement.classList.contains('rc-theme-default'), true);
-    assert.equal(documentElement.dataset.rcTheme, 'default');
+    assert.equal(documentElement.classList.contains('nc-theme-default'), true);
+    assert.equal(documentElement.dataset.ncTheme, 'default');
 
     applyThemeClass('valid_theme-2');
-    assert.equal(documentElement.classList.contains('rc-theme-valid_theme-2'), true);
+    assert.equal(documentElement.classList.contains('nc-theme-valid_theme-2'), true);
 
-    // Track classList.add invocations during nulweldUI mount + setTheme
+    // Track classList.add invocations during nulweldComponents mount + setTheme
     let addCalls = 0;
     const origAdd = documentElement.classList.add.bind(documentElement.classList);
     documentElement.classList.add = (...tokens) => {
@@ -600,19 +602,19 @@ test('applyThemeClass validates theme names against whitespace/injection and avo
     const rootEl = document.createElement('div');
     document.body.appendChild(rootEl);
     const app = createApp(() => h('div', null, 'root'));
-    app.use(nulweldUI({ theme: 'default', stylesHref: null }));
+    app.use(nulweldComponents({ theme: 'default', stylesHref: null }));
     app.mount(rootEl);
 
-    assert.equal(addCalls, 1, 'nulweldUI mount must apply theme class exactly once');
+    assert.equal(addCalls, 1, 'nulweldComponents mount must apply theme class exactly once');
 
     const themeSvc = app.inject(THEME_TOKEN);
     themeSvc.setTheme('dark');
     assert.equal(addCalls, 2, 'setTheme() must apply theme class once (not twice via effect + direct call)');
-    assert.equal(documentElement.classList.contains('rc-theme-dark'), true);
+    assert.equal(documentElement.classList.contains('nc-theme-dark'), true);
 
     themeSvc.setTheme('invalid theme name!');
     assert.equal(themeSvc.theme.value, 'default');
-    assert.equal(documentElement.classList.contains('rc-theme-default'), true);
+    assert.equal(documentElement.classList.contains('nc-theme-default'), true);
 
     app.unmount();
   });
@@ -629,12 +631,12 @@ test('createThemeService works standalone in SSR without document', () => {
 
 test('html tagged template integration renders Nulweld UI components cleanly', () => {
   const rendered = renderToString(html`
-    <${RcLayout} title="Nulweld" navbar=${html`<${RcBadge} status="success">0 Dependencies<//>`}>
-      <${RcCard} title="Quick Order" subtitle="Create an order">
-        <${RcField} label="Customer" forId="cust-name" required=${true}>
-          <${RcInput} id="cust-name" value="Contoso" placeholder="Customer name" />
+    <${NcLayout} title="Nulweld" navbar=${html`<${NcBadge} status="success">0 Dependencies<//>`}>
+      <${NcCard} title="Quick Order" subtitle="Create an order">
+        <${NcField} label="Customer" forId="cust-name" required=${true}>
+          <${NcInput} id="cust-name" value="Contoso" placeholder="Customer name" />
         <//>
-        <${RcButton} variant="filled" status="primary">Submit<//>
+        <${NcButton} variant="filled" status="primary">Submit<//>
       <//>
     <//>
   `);
@@ -645,41 +647,41 @@ test('html tagged template integration renders Nulweld UI components cleanly', (
   assert.match(rendered, /Submit/);
 });
 
-test('barrel export smoke test: all newly aligned Resolve Components render cleanly from @nulweld/ui', () => {
+test('barrel export smoke test: all newly aligned Nulweld Components render cleanly from @nulweld/components', () => {
   const rendered = renderToString(html`
     <div>
-      <${RcNavbar}><span>Nav</span><//>
-      <${RcChip} status="primary" closeable=${true}>Tag<//>
-      <${RcIcon} name="checkmark" status="success" />
-      <${RcProgressBar} value=${72} showValue=${true} label="Build" />
-      <${RcTooltip} text="Helpful tip"><button rcButton="">Hover</button><//>
-      <${RcRadioGroup}
+      <${NcNavbar}><span>Nav</span><//>
+      <${NcChip} status="primary" closeable=${true}>Tag<//>
+      <${NcIcon} name="checkmark" status="success" />
+      <${NcProgressBar} value=${72} showValue=${true} label="Build" />
+      <${NcTooltip} text="Helpful tip"><button ncButton="">Hover</button><//>
+      <${NcRadioGroup}
         value="a"
         options=${[{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }]}
       />
-      <${RcSlider} value=${40} min=${0} max=${100} showValue=${true} unit="%" />
-      <${RcAccordion} items=${[{ id: '1', title: 'FAQ', content: 'Answer' }]} />
-      <${RcPaginator} length=${50} pageSize=${10} pageIndex=${0} />
-      <${RcMenu} trigger=${h(RcButton, null, 'Actions')} items=${[{ label: 'Edit' }]} />
+      <${NcSlider} value=${40} min=${0} max=${100} showValue=${true} unit="%" />
+      <${NcAccordion} items=${[{ id: '1', title: 'FAQ', content: 'Answer' }]} />
+      <${NcPaginator} length=${50} pageSize=${10} pageIndex=${0} />
+      <${NcMenu} trigger=${h(NcButton, null, 'Actions')} items=${[{ label: 'Edit' }]} />
     </div>
   `);
   for (const tag of [
-    '<rc-navbar',
-    '<rc-chip',
-    '<rc-icon',
-    '<rc-progress-bar',
-    'rc-tooltip-host',
-    '<rc-radio-group',
-    '<rc-slider',
-    '<rc-accordion',
-    '<rc-paginator',
-    'rc-menu-host',
+    '<nc-navbar',
+    '<nc-chip',
+    '<nc-icon',
+    '<nc-progress-bar',
+    'nc-tooltip-host',
+    '<nc-radio-group',
+    '<nc-slider',
+    '<nc-accordion',
+    '<nc-paginator',
+    'nc-menu-host',
   ]) {
     assert.ok(rendered.includes(tag), `Expected barrel SSR output to include ${tag}`);
   }
 });
 
-test('Interactive DOM: RcInfiniteScroll and RcSelect effects do not churn observers or double-render on unrelated parent updates', async () => {
+test('Interactive DOM: NcInfiniteScroll and NcSelect effects do not churn observers or double-render on unrelated parent updates', async () => {
   await withMockDOM(async ({ document }) => {
     const prevWindow = globalThis.window;
     const prevIO = globalThis.IntersectionObserver;
@@ -704,9 +706,9 @@ test('Interactive DOM: RcInfiniteScroll and RcSelect effects do not churn observ
       }
     );
 
-    const origRender = RcSelect.prototype.render;
+    const origRender = NcSelect.prototype.render;
     let selectRenders = 0;
-    RcSelect.prototype.render = function (...args) {
+    NcSelect.prototype.render = function (...args) {
       selectRenders++;
       return origRender.apply(this, args);
     };
@@ -722,11 +724,11 @@ test('Interactive DOM: RcInfiniteScroll and RcSelect effects do not churn observ
           'div',
           { 'data-tick': String(tick.value) },
           h(
-            RcInfiniteScroll,
+            NcInfiniteScroll,
             { hasMore: hasMore.value, loading: false, onLoadMore: () => {} },
             h('p', null, `tick-${tick.value}`),
           ),
-          h(RcSelect, {
+          h(NcSelect, {
             value: 'a',
             options: [
               { value: 'a', label: 'Alpha' },
@@ -740,9 +742,9 @@ test('Interactive DOM: RcInfiniteScroll and RcSelect effects do not churn observ
       assert.equal(obsConstructs, 1);
       assert.equal(obsDisconnects, 0);
 
-      // Open RcSelect and attach a bounding-rect spy
+      // Open NcSelect and attach a bounding-rect spy
       let rectCalls = 0;
-      const trigger = container.querySelector((el) => el.localName === 'rc-select');
+      const trigger = container.querySelector((el) => el.localName === 'nc-select');
       assert.ok(trigger);
       trigger.getBoundingClientRect = () => {
         rectCalls++;
@@ -751,16 +753,16 @@ test('Interactive DOM: RcInfiniteScroll and RcSelect effects do not churn observ
       trigger.dispatchEvent({ type: 'click' });
       assert.equal(rectCalls, 1);
 
-      // Unrelated parent updates must NOT recreate IntersectionObserver, re-measure rect, or double-render RcSelect
+      // Unrelated parent updates must NOT recreate IntersectionObserver, re-measure rect, or double-render NcSelect
       selectRenders = 0;
       rectCalls = 0;
       tick.value = 1;
       tick.value = 2;
       tick.value = 3;
-      assert.equal(obsConstructs, 1, 'RcInfiniteScroll must not recreate IntersectionObserver on unrelated parent renders');
-      assert.equal(obsDisconnects, 0, 'RcInfiniteScroll must not disconnect IntersectionObserver on unrelated parent renders');
-      assert.equal(rectCalls, 0, 'RcSelect must not re-measure overlay geometry on unrelated parent renders');
-      assert.equal(selectRenders, 3, 'RcSelect must render exactly once per parent update (no overlayStyle double-render)');
+      assert.equal(obsConstructs, 1, 'NcInfiniteScroll must not recreate IntersectionObserver on unrelated parent renders');
+      assert.equal(obsDisconnects, 0, 'NcInfiniteScroll must not disconnect IntersectionObserver on unrelated parent renders');
+      assert.equal(rectCalls, 0, 'NcSelect must not re-measure overlay geometry on unrelated parent renders');
+      assert.equal(selectRenders, 3, 'NcSelect must render exactly once per parent update (no overlayStyle double-render)');
 
       // Actually changing hasMore DOES disconnect the observer cleanly
       hasMore.value = false;
@@ -768,7 +770,7 @@ test('Interactive DOM: RcInfiniteScroll and RcSelect effects do not churn observ
 
       render(null, container);
     } finally {
-      RcSelect.prototype.render = origRender;
+      NcSelect.prototype.render = origRender;
       if (prevWindow === undefined) delete globalThis.window;
       else globalThis.window = prevWindow;
       if (prevIO === undefined) delete globalThis.IntersectionObserver;

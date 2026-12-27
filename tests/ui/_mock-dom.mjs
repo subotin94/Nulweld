@@ -1,4 +1,4 @@
-// Zero-dependency consolidated Mock DOM for @nulweld/ui interactive & hydration tests.
+// Zero-dependency consolidated Mock DOM for @nulweld/components interactive & hydration tests.
 // Features: event bubbling, activeElement tracking, disabled control click suppression,
 // strict DOMTokenList whitespace validation, native <dialog> showModal()/close()/:modal
 // semantics, and dual CSS-selector + predicate querying.

@@ -14,7 +14,8 @@
     },
     "./client/*": "./client/*",
     "./AGENTS.md": "./AGENTS.md",
-    "./README.md": "./README.md"
+    "./README.md": "./README.md",
+    "./package.json": "./package.json"
   },
   "files": [
     "index.js",
@@ -35,7 +36,7 @@
     "@nulweld/schema": "^0.1.0",
     "@nulweld/orm": "^0.1.0",
     "@nulweld/web": "^0.1.0",
-    "@nulweld/ui": "^0.1.0",
+    "@nulweld/components": "^0.1.0",
     "@nulweld/styles": "^0.1.0"
   },
   "peerDependenciesMeta": {
@@ -45,6 +46,18 @@
     "@nulweld/schema": {
       "optional": true
     }
+  },
+  "homepage": "https://nulweld.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_git/Nulweld",
+    "directory": "packages/devtools"
+  },
+  "bugs": {
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_workitems"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "keywords": [
     "nulweld",

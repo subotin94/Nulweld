@@ -140,17 +140,52 @@ export const MailerModule = {
 
 ### `inject()`, `forwardRef()`, `Scope`, `RequestContext` & `ModuleRef`
 
-- **`inject(Token, { optional?: true })`:** Valid inside class field initializers, class constructors, `defineService.setup()`, `defineController.setup()`, `defineGateway.setup()`, and `useFactory()`. Throws if called outside an active injection context.
+- **`inject(Token, { optional?: true, defaultValue? })`:** Valid inside class field initializers, class constructors, `defineService.setup()`, `defineController.setup()`, `defineGateway.setup()`, and `useFactory()`. Throws if called outside an active injection context.
+- **Decorator & Zero-Compile Injection Parity:** Combine `@Injectable({ scope })`, constructor parameter types, `@Inject(TOKEN)`, `@Optional()`, `static inject = [...]`, or `inject(TOKEN)` seamlessly across the same module graph.
 - **`forwardRef(() => Target)`:** Breaks intentional circular references between modules or providers. Non-deferred cycles fail fast with `CircularDependencyError` (`.cycle: string[]`).
 - **Scopes (`Scope.SINGLETON`, `Scope.TRANSIENT`, `Scope.REQUEST`):**
-  - `SINGLETON` (default): one instance per container.
-  - `TRANSIENT`: fresh instance on every injection.
-  - `REQUEST`: fresh instance per HTTP request stored inside `RequestContext`.
-  - **Best practice:** Prefer `Scope.SINGLETON` + `inject(RequestContext)` to avoid request-scope DI contagion and keep per-request allocations near zero.
+  - `SINGLETON` (default): one instance per container; participates in all 5 lifecycle hooks.
+  - `TRANSIENT`: fresh instance on every injection or `await moduleRef.resolve(Token)`.
+  - `REQUEST`: fresh instance per HTTP request stored inside `RequestContext` (`AsyncLocalStorage`), deduplicated across concurrent async resolves within the same request and automatically GC'd when the request ends.
+  - **Strict Scope-Contagion Protection:** Injecting a `Scope.REQUEST` provider directly into a `Scope.SINGLETON` service or controller fails fast with `DI Scope Error: Cannot inject REQUEST-scoped provider "<Token>" into SINGLETON "<Consumer>"`. From a `SINGLETON`, resolve `REQUEST`-scoped services per request via `await this.moduleRef.resolve(MyRequestService)` (or inject `RequestContext` directly). A `Scope.REQUEST` provider (or `@Injectable({ scope: Scope.REQUEST })` guard/interceptor/pipe) may directly inject other `Scope.REQUEST` providers.
+  - **Best practice:** Prefer `Scope.SINGLETON` + `inject(RequestContext)` to keep per-request allocations near zero.
 - **`RequestContext`:** Automatically populated via `AsyncLocalStorage` (`requestContextStorage`) on every request:
   - `requestId` (from incoming `X-Request-Id` or generated UUID)
   - `traceId`, `user`, `tenantId`, `signal` (`AbortSignal`), `startTime`, `store` (`Map`), plus `.get(key)` / `.set(key, val)`.
-- **`ModuleRef`:** Inject `ModuleRef` for dynamic runtime lookups via `moduleRef.get(Token, { strict?, optional? })` or `await moduleRef.resolve(Token)`.
+- **`ModuleRef`:** Inject `ModuleRef` for dynamic runtime lookups via `moduleRef.get(Token, { strict?, optional? })` (sync singletons, strict encapsulation by default) or `await moduleRef.resolve(Token, { optional? })` (`REQUEST`, `TRANSIENT`, and async `useFactory` providers).
+
+```ts
+import { Injectable, Controller, Get, Scope, ModuleRef, RequestContext, inject } from '@nulweld/server';
+
+@Injectable({ scope: Scope.REQUEST })
+export class RequestAuditBuffer {
+  private readonly reqCtx = inject(RequestContext);
+  private readonly entries: string[] = [];
+
+  record(event: string) {
+    this.entries.push(`${this.reqCtx.requestId}:${event}`);
+  }
+
+  snapshot() {
+    return { requestId: this.reqCtx.requestId, entries: [...this.entries] };
+  }
+}
+
+@Controller('/api/audit-demo')
+export class AuditDemoController {
+  constructor(private readonly moduleRef: ModuleRef) {}
+
+  @Get('/')
+  async run() {
+    // Both resolves within the same HTTP request return the exact same RequestAuditBuffer instance
+    const a = await this.moduleRef.resolve(RequestAuditBuffer);
+    const b = await this.moduleRef.resolve(RequestAuditBuffer);
+    a.record('step-1');
+    b.record('step-2');
+    return a.snapshot();
+  }
+}
+```
 
 ---
 

@@ -1,0 +1,86 @@
+/* Nulweld Components (@nulweld/styles): nc-navbar.css */
+@layer nc.reset, nc.tokens, nc.base, nc.components;
+
+@layer nc.components {
+  .nc-navbar {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    width: 100%;
+    min-height: var(--navbar-height);
+    padding: var(--navbar-padding);
+    box-sizing: border-box;
+    gap: var(--navbar-gap);
+    font-family: var(--navbar-font-family);
+    font-size: var(--navbar-font-size);
+    font-weight: var(--navbar-font-weight);
+    flex-shrink: 0;
+    z-index: var(--navbar-z-index);
+  }
+  .nc-navbar:has(nc-navbar-row) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    padding: 0;
+  }
+  .nc-navbar.nc-navbar-color-default {
+    background: var(--navbar-default-background);
+    color: var(--navbar-default-text-color);
+    border-bottom: 1px solid var(--navbar-default-border-color);
+  }
+  .nc-navbar.nc-navbar-color-default .nc-btn-ghost {
+    color: var(--navbar-default-text-color);
+  }
+  .nc-navbar.nc-navbar-color-primary {
+    background: var(--navbar-primary-background);
+    color: var(--navbar-primary-text-color);
+    border-bottom: none;
+    box-shadow: var(--navbar-primary-shadow);
+  }
+  .nc-navbar.nc-navbar-color-primary .nc-btn-ghost {
+    color: var(--navbar-primary-text-color);
+  }
+  .nc-navbar.nc-navbar-color-primary .nc-btn-ghost:hover {
+    background: var(--navbar-primary-btn-hover-background);
+  }
+  .nc-navbar.nc-navbar-position-sticky {
+    position: sticky;
+    top: 0;
+  }
+  .nc-navbar.nc-navbar-position-fixed {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+  }
+  .nc-navbar-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    min-height: var(--navbar-height);
+    padding: var(--navbar-padding);
+    box-sizing: border-box;
+    gap: var(--navbar-gap);
+    width: 100%;
+  }
+  .nc-navbar-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: var(--navbar-brand-font-size);
+    font-weight: var(--navbar-brand-font-weight);
+    text-decoration: none;
+    color: inherit;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .nc-navbar-spacer {
+    flex: 1 1 auto;
+  }
+  .nc-navbar-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    flex-shrink: 0;
+  }
+}

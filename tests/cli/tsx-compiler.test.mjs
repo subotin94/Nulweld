@@ -383,7 +383,7 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
         };
       }
 
-      @Component({ tag: 'rc-counter' })
+      @Component({ tag: 'nc-counter' })
       export class Counter {
         @Signal()
         count: number = 2;
@@ -451,8 +451,8 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
     const { mod, js } = await importCompiledTsx(withInlineHelpers, 'counter-exec.tsx');
     // Inline helpers already bound -> must NOT re-import __apply*Decorators
     assert.ok(!js.includes('__applyClassDecorators } from'));
-    assert.equal(mod.Counter.__tag, 'rc-counter');
-    assert.deepEqual(mod.log, ['field:count', 'getter:doubled:function', 'param:0:API', 'class:rc-counter:Counter']);
+    assert.equal(mod.Counter.__tag, 'nc-counter');
+    assert.deepEqual(mod.log, ['field:count', 'getter:doubled:function', 'param:0:API', 'class:nc-counter:Counter']);
     const inst = new mod.Counter({ prefix: 'N' });
     assert.equal(renderToString(inst.render()), '<div class="counter-box">N:2:4</div>');
   });
@@ -794,13 +794,13 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
     );
 
     // 3. Regex literal containing `)` inside generic arrow parameter default (`scanBalanced`)
-    //    and whitespace before generic JSX type args (`<RcTable <Order> />`)
+    //    and whitespace before generic JSX type args (`<NcTable <Order> />`)
     const rawReCompiled = compileTsx('export const f = <T,>(re = /)/) => re;', 'raw-re.tsx');
     assert.ok(rawReCompiled.includes('re = /)/'), `Expected regex /)/ preserved, got:\n${rawReCompiled}`);
 
     const regexDefaultSrc = `
       interface Order { id: number }
-      function RcTable<T>({ items }: { items: T[] }) {
+      function NcTable<T>({ items }: { items: T[] }) {
         return <ul>{items.length}</ul>;
       }
       export const f = <T,>(re = /\\)/, re2 = /[)]/g, ratio = 10 / 2) => ({ re, re2, ratio });
@@ -808,7 +808,7 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
         const res = f<number>();
         return (
           <div>
-            <RcTable <Order> items={[{ id: 1 }]} />
+            <NcTable <Order> items={[{ id: 1 }]} />
             <span>{String(res.re.test(')'))}:{String(res.re2.test(')'))}:{res.ratio}</span>
           </div>
         );

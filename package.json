@@ -10,11 +10,13 @@
   },
   "scripts": {
     "start": "node packages/cli/nulweld.mjs dev demo --port 4200",
+    "start:prod": "node scripts/serve-demo.mjs",
     "start:fullstack": "node packages/cli/nulweld.mjs dev erp-web --port 4200 --api-port 3000",
     "dev": "node packages/cli/nulweld.mjs dev demo --port 4200",
     "dev:all": "node packages/cli/nulweld.mjs dev --all",
     "build": "node packages/cli/nulweld.mjs build demo",
     "build:all": "node packages/cli/nulweld.mjs run-many -t build",
+    "deploy:demo": "bash scripts/deploy-demo.sh",
     "test": "node packages/cli/nulweld.mjs test",
     "lint": "node packages/cli/nulweld.mjs lint",
     "audit": "node packages/cli/nulweld.mjs audit",
@@ -22,7 +24,9 @@
     "affected:test": "node packages/cli/nulweld.mjs affected -t test",
     "sync:styles": "node packages/styles/sync-styles.mjs",
     "sync:llms": "node scripts/generate-llms-txt.mjs",
-    "pack:packages": "node scripts/pack-packages.mjs"
+    "pack:packages": "node scripts/pack-packages.mjs",
+    "publish:dry": "node scripts/publish-packages.mjs --dry-run",
+    "smoke:pack": "node scripts/publish-packages.mjs --smoke-only"
   },
   "dependencies": {},
   "devDependencies": {}

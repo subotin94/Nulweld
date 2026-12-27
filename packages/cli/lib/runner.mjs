@@ -233,15 +233,33 @@ async function executeTarget({
     if (!api && typeof opts.apiProject === 'string' && opts.apiProject) {
       api = resolveApiEntryFromProject(workspace, opts.apiProject).entry;
     }
+    let ssrEntry = null;
+    if (opts.ssrEntry) {
+      const fromWs = path.resolve(workspace.rootDir, opts.ssrEntry);
+      const fromDir = path.resolve(dir, opts.ssrEntry);
+      ssrEntry = fs.existsSync(fromWs) ? fromWs : (fs.existsSync(fromDir) ? fromDir : fromWs);
+    } else if (opts.ssr) {
+      for (const cand of ['ssr.tsx', 'ssr.ts', 'entry-server.tsx', 'entry-server.ts']) {
+        const full = path.join(dir, cand);
+        if (fs.existsSync(full)) {
+          ssrEntry = full;
+          break;
+        }
+      }
+    }
+    const minify = opts.minify !== undefined ? Boolean(opts.minify) : false;
     const res = await buildProject({
       dir,
       out,
       api,
+      ssrEntry,
+      minify,
       workspaceRoot: workspace.rootDir,
       silent: true,
     });
     const outRel = toPosix(path.relative(workspace.rootDir, res.outDir));
-    const summary = `Built ${project.name} -> ${outRel} (${res.files.length} files, ${res.totalBytes} B)\n`;
+    const ssrSuffix = res.ssrManifestPath ? ' + SSR' : '';
+    const summary = `Built ${project.name}${ssrSuffix} -> ${outRel} (${res.files.length} files, ${res.totalBytes} B)\n`;
     if (!silent) process.stdout.write(`${prefix}${summary}`);
     return { ok: true, exitCode: 0, stdout: summary, stderr: '', result: res };
   }

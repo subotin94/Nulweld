@@ -1,0 +1,44 @@
+{
+  "name": "create-nulweld",
+  "version": "0.1.0",
+  "description": "Scaffold a new zero-dependency Nulweld full-stack, frontend, backend, or empty workspace via `npm create nulweld@latest`.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "create-nulweld": "./bin.mjs"
+  },
+  "files": [
+    "bin.mjs",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "homepage": "https://nulweld.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_git/Nulweld",
+    "directory": "npm/create-nulweld"
+  },
+  "bugs": {
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_workitems"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "nulweld",
+    "create-nulweld",
+    "scaffold",
+    "starter",
+    "zero-dependency",
+    "fullstack",
+    "esm",
+    "node24"
+  ],
+  "dependencies": {},
+  "devDependencies": {},
+  "peerDependencies": {
+    "@nulweld/cli": "^0.1.0"
+  }
+}

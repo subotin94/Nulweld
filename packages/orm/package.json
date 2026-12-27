@@ -13,7 +13,8 @@
       "default": "./index.js"
     },
     "./AGENTS.md": "./AGENTS.md",
-    "./README.md": "./README.md"
+    "./README.md": "./README.md",
+    "./package.json": "./package.json"
   },
   "files": [
     "index.js",
@@ -45,6 +46,30 @@
   },
   "dependencies": {},
   "devDependencies": {},
+  "homepage": "https://nulweld.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_git/Nulweld",
+    "directory": "packages/orm"
+  },
+  "bugs": {
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_workitems"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "nulweld",
+    "orm",
+    "data-mapper",
+    "sqlite",
+    "postgresql",
+    "mysql",
+    "migrations",
+    "zero-dependency",
+    "esm",
+    "node24"
+  ],
   "peerDependencies": {
     "@nulweld/schema": "^0.1.0"
   }

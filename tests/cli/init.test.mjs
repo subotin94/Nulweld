@@ -218,7 +218,7 @@ describe('CLI `init` workspace-first scaffolder (`initProject` & `nulweld init`)
     const appSource = fs.readFileSync(path.join(appDir, 'app.tsx'), 'utf8');
     const compiledJs = compileTsx(appSource, path.join(appDir, 'app.tsx'));
     assert.ok(compiledJs.includes('createApp'), 'Compiled TSX should contain createApp');
-    assert.ok(compiledJs.includes('nulweldUI'), 'Compiled TSX should contain nulweldUI');
+    assert.ok(compiledJs.includes('nulweldComponents'), 'Compiled TSX should contain nulweldComponents');
 
     const scssSource = fs.readFileSync(path.join(appDir, 'styles.scss'), 'utf8');
     const { css } = compileScss(scssSource, path.join(appDir, 'styles.scss'), { rootDir: appDir });
@@ -670,5 +670,17 @@ describe('CLI `init` workspace-first scaffolder (`initProject` & `nulweld init`)
     );
     assert.equal(inferredRun.status, 0, `Expected exit 0, stderr: ${inferredRun.stderr}`);
     assert.equal(fs.existsSync(path.join(inferredTarget, 'apps', 'inferred-ssr-api', 'app.module.ts')), true);
+
+    // L-8: --no-npm is recognized as a boolean flag and forces zero-dep mode (dependencies: {})
+    const noNpmTarget = path.join(ws, 'no-npm-app');
+    const noNpmRun = spawnSync(
+      process.execPath,
+      [CLI_ENTRY, 'init', '--no-npm', noNpmTarget, '--preset', 'frontend', '--no-ai', '--yes'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(noNpmRun.status, 0, `Expected --no-npm init exit 0, stderr: ${noNpmRun.stderr}`);
+    const noNpmPkg = JSON.parse(fs.readFileSync(path.join(noNpmTarget, 'package.json'), 'utf8'));
+    assert.deepEqual(noNpmPkg.dependencies, {});
+    assert.deepEqual(noNpmPkg.devDependencies, {});
   });
 });

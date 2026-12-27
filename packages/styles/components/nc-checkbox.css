@@ -1,0 +1,118 @@
+/* Nulweld Components (@nulweld/styles): nc-checkbox.css */
+@layer nc.reset, nc.tokens, nc.base, nc.components;
+
+@layer nc.components {
+  .nc-checkbox {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--checkbox-gap);
+    cursor: pointer;
+    user-select: none;
+    font-family: var(--checkbox-font-family);
+    font-size: var(--checkbox-md-font-size);
+    color: var(--checkbox-text-color);
+    position: relative;
+  }
+  .nc-checkbox.nc-checkbox-sm {
+    font-size: var(--checkbox-sm-font-size);
+  }
+  .nc-checkbox.nc-checkbox-sm .nc-checkbox-box {
+    width: var(--checkbox-sm-size);
+    height: var(--checkbox-sm-size);
+  }
+  .nc-checkbox.nc-checkbox-md {
+    font-size: var(--checkbox-md-font-size);
+  }
+  .nc-checkbox.nc-checkbox-md .nc-checkbox-box {
+    width: var(--checkbox-md-size);
+    height: var(--checkbox-md-size);
+  }
+  .nc-checkbox.nc-checkbox-lg {
+    font-size: var(--checkbox-lg-font-size);
+  }
+  .nc-checkbox.nc-checkbox-lg .nc-checkbox-box {
+    width: var(--checkbox-lg-size);
+    height: var(--checkbox-lg-size);
+  }
+  .nc-checkbox:not(.nc-checkbox-disabled):hover .nc-checkbox-box {
+    border-color: var(--checkbox-hover-border-color);
+    background: var(--checkbox-hover-background);
+  }
+  .nc-checkbox.nc-checkbox-checked .nc-checkbox-box, .nc-checkbox.nc-checkbox-indeterminate .nc-checkbox-box {
+    background: var(--checkbox-checked-background);
+    border-color: var(--checkbox-checked-border-color);
+    color: var(--checkbox-checked-icon-color);
+  }
+  .nc-checkbox.nc-checkbox-checked:not(.nc-checkbox-disabled):hover .nc-checkbox-box, .nc-checkbox.nc-checkbox-indeterminate:not(.nc-checkbox-disabled):hover .nc-checkbox-box {
+    background: var(--checkbox-checked-hover-background);
+    border-color: var(--checkbox-checked-hover-background);
+  }
+  .nc-checkbox.nc-checkbox-disabled {
+    cursor: not-allowed;
+    opacity: var(--checkbox-disabled-opacity);
+  }
+  .nc-checkbox.nc-checkbox-success .nc-checkbox-box {
+    border-color: var(--checkbox-success-border-color);
+  }
+  .nc-checkbox.nc-checkbox-success.nc-checkbox-checked .nc-checkbox-box, .nc-checkbox.nc-checkbox-success.nc-checkbox-indeterminate .nc-checkbox-box {
+    background: var(--checkbox-success-checked-background);
+    border-color: var(--checkbox-success-checked-background);
+  }
+  .nc-checkbox.nc-checkbox-warning .nc-checkbox-box {
+    border-color: var(--checkbox-warning-border-color);
+  }
+  .nc-checkbox.nc-checkbox-warning.nc-checkbox-checked .nc-checkbox-box, .nc-checkbox.nc-checkbox-warning.nc-checkbox-indeterminate .nc-checkbox-box {
+    background: var(--checkbox-warning-checked-background);
+    border-color: var(--checkbox-warning-checked-background);
+    color: var(--checkbox-warning-icon-color);
+  }
+  .nc-checkbox.nc-checkbox-danger .nc-checkbox-box {
+    border-color: var(--checkbox-danger-border-color);
+  }
+  .nc-checkbox.nc-checkbox-danger.nc-checkbox-checked .nc-checkbox-box, .nc-checkbox.nc-checkbox-danger.nc-checkbox-indeterminate .nc-checkbox-box {
+    background: var(--checkbox-danger-checked-background);
+    border-color: var(--checkbox-danger-checked-background);
+  }
+  .nc-checkbox:has(.nc-checkbox-input:focus-visible) .nc-checkbox-box {
+    outline: 2px solid var(--checkbox-focus-outline-color);
+    outline-offset: 2px;
+  }
+  .nc-checkbox.nc-checkbox-label-left {
+    flex-direction: row-reverse;
+  }
+  .nc-checkbox-box {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1.5px solid var(--checkbox-border-color);
+    border-radius: var(--checkbox-border-radius);
+    background: var(--checkbox-background);
+    color: var(--checkbox-icon-color);
+    width: var(--checkbox-md-size);
+    height: var(--checkbox-md-size);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-checkbox-box {
+      transition: background var(--transition-duration-fast) var(--transition-timing), border-color var(--transition-duration-fast) var(--transition-timing);
+    }
+  }
+  .nc-checkbox-icon {
+    display: block;
+    flex-shrink: 0;
+  }
+  .nc-checkbox-label {
+    line-height: 1.5;
+  }
+  .nc-checkbox-input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    margin: 0;
+    padding: 0;
+    cursor: inherit;
+    z-index: 1;
+  }
+}

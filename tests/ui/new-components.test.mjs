@@ -3,23 +3,23 @@ import assert from 'node:assert/strict';
 
 import { h, render, renderToString, signal } from '../../packages/core/index.js';
 import {
-  RcAutocomplete,
-  RcDatepicker,
-  RcFileUpload,
-  RcInfiniteScroll,
-  RcTree,
-  RcVirtualScroll,
-  RcField,
-  RcInput,
-  RcSelect,
-  RcTabs,
-  RcMenu,
-  RcTable,
-  RcIcon,
-  RC_ICON_NAMES,
-} from '../../packages/ui/index.js';
-import * as basicShim from '../../packages/ui/basic-components.js';
-import * as formDataShim from '../../packages/ui/form-data-components.js';
+  NcAutocomplete,
+  NcDatepicker,
+  NcFileUpload,
+  NcInfiniteScroll,
+  NcTree,
+  NcVirtualScroll,
+  NcField,
+  NcInput,
+  NcSelect,
+  NcTabs,
+  NcMenu,
+  NcTable,
+  NcIcon,
+  NC_ICON_NAMES,
+} from '../../packages/components/index.js';
+import * as basicShim from '../../packages/components/basic-components.js';
+import * as formDataShim from '../../packages/components/form-data-components.js';
 import { withMockDOM } from './_mock-dom.mjs';
 
 /**
@@ -59,20 +59,20 @@ async function withMockBrowser(fn) {
 // 0. Exports, Shims & New Icons
 // ---------------------------------------------------------------------------
 
-test('resolve-ui exports all 6 new components, preserves shims, and includes 12 new RcIcon names', () => {
-  assert.equal(typeof RcAutocomplete, 'function');
-  assert.equal(typeof RcDatepicker, 'function');
-  assert.equal(typeof RcFileUpload, 'function');
-  assert.equal(typeof RcInfiniteScroll, 'function');
-  assert.equal(typeof RcTree, 'function');
-  assert.equal(typeof RcVirtualScroll, 'function');
+test('@nulweld/components exports all 6 new components, preserves shims, and includes 12 new NcIcon names', () => {
+  assert.equal(typeof NcAutocomplete, 'function');
+  assert.equal(typeof NcDatepicker, 'function');
+  assert.equal(typeof NcFileUpload, 'function');
+  assert.equal(typeof NcInfiniteScroll, 'function');
+  assert.equal(typeof NcTree, 'function');
+  assert.equal(typeof NcVirtualScroll, 'function');
 
   // Backwards-compatible shims remain intact
-  assert.equal(typeof basicShim.RcButton, 'function');
-  assert.equal(typeof basicShim.RcLayout, 'function');
-  assert.equal(typeof formDataShim.RcSelect, 'function');
-  assert.equal(formDataShim.RcAutocomplete, RcAutocomplete);
-  assert.equal(formDataShim.RcTree, RcTree);
+  assert.equal(typeof basicShim.NcButton, 'function');
+  assert.equal(typeof basicShim.NcLayout, 'function');
+  assert.equal(typeof formDataShim.NcSelect, 'function');
+  assert.equal(formDataShim.NcAutocomplete, NcAutocomplete);
+  assert.equal(formDataShim.NcTree, NcTree);
 
   const newIcons = [
     'calendar',
@@ -89,25 +89,25 @@ test('resolve-ui exports all 6 new components, preserves shims, and includes 12 
     'palette',
   ];
   for (const name of newIcons) {
-    assert.ok(RC_ICON_NAMES.includes(name), `Expected RC_ICON_NAMES to include "${name}"`);
-    const html = renderToString(h(RcIcon, { name }));
-    assert.match(html, /<rc-icon[^>]*class="rc-icon[^"]*"/);
+    assert.ok(NC_ICON_NAMES.includes(name), `Expected NC_ICON_NAMES to include "${name}"`);
+    const html = renderToString(h(NcIcon, { name }));
+    assert.match(html, /<nc-icon[^>]*class="nc-icon[^"]*"/);
     assert.match(html, /<svg[^>]*viewBox="0 0 24 24"/);
   }
-  assert.equal(RC_ICON_NAMES.length, 53);
+  assert.equal(NC_ICON_NAMES.length, 53);
 });
 
 // ---------------------------------------------------------------------------
-// 1. RcAutocomplete
+// 1. NcAutocomplete
 // ---------------------------------------------------------------------------
 
-test('RcAutocomplete: SSR markup, FieldContext wiring, and Signal value', () => {
+test('NcAutocomplete: SSR markup, FieldContext wiring, and Signal value', () => {
   const query = signal('Resolve');
   const html = renderToString(
     h(
-      RcField,
+      NcField,
       { label: 'Framework', error: 'Selection required' },
-      h(RcAutocomplete, {
+      h(NcAutocomplete, {
         value: query,
         options: ['Nulweld', 'Nulweld UI'],
         placeholder: 'Search...',
@@ -115,18 +115,18 @@ test('RcAutocomplete: SSR markup, FieldContext wiring, and Signal value', () => 
       }),
     ),
   );
-  assert.match(html, /<rc-autocomplete[^>]*class="rc-autocomplete rc-autocomplete-has-value rc-autocomplete-loading"/);
+  assert.match(html, /<nc-autocomplete[^>]*class="nc-autocomplete nc-autocomplete-has-value nc-autocomplete-loading"/);
   assert.match(html, /role="combobox"/);
   assert.match(html, /aria-autocomplete="list"/);
   assert.match(html, /aria-haspopup="listbox"/);
   assert.match(html, /aria-expanded="false"/);
   assert.match(html, /aria-invalid="true"/);
-  assert.match(html, /rc-input-danger/);
-  assert.match(html, /rc-autocomplete-inline-spinner/);
-  assert.match(html, /rc-autocomplete-clear/);
+  assert.match(html, /nc-input-danger/);
+  assert.match(html, /nc-autocomplete-inline-spinner/);
+  assert.match(html, /nc-autocomplete-clear/);
 });
 
-test('RcAutocomplete: interactive filter, keyboard navigation skipping disabled, select, clear, Escape, outside click', async () => {
+test('NcAutocomplete: interactive filter, keyboard navigation skipping disabled, select, clear, Escape, outside click', async () => {
   await withMockBrowser(({ root, document }) => {
     const selected = [];
     const changes = [];
@@ -135,12 +135,12 @@ test('RcAutocomplete: interactive filter, keyboard navigation skipping disabled,
     const options = [
       { value: 'core', label: '@nulweld/web', icon: 'zap' },
       { value: 'disabled-pkg', label: '@nulweld/disabled', disabled: true },
-      { value: 'ui', label: '@nulweld/ui', icon: 'palette' },
+      { value: 'components', label: '@nulweld/components', icon: 'palette' },
       { value: 'orm', label: '@nulweld/orm', icon: 'database' },
     ];
 
     render(
-      h(RcAutocomplete, {
+      h(NcAutocomplete, {
         options,
         placeholder: 'Pick package',
         onSelect: (opt) => selected.push(opt),
@@ -150,34 +150,34 @@ test('RcAutocomplete: interactive filter, keyboard navigation skipping disabled,
       root,
     );
 
-    const input = root.querySelector('input.rc-input');
+    const input = root.querySelector('input.nc-input');
     assert.ok(input);
     assert.equal(input.getAttribute('aria-expanded'), 'false');
 
     // Focus opens panel (openOnFocus defaults to true)
     input.dispatchEvent({ type: 'focus' });
     assert.equal(input.getAttribute('aria-expanded'), 'true');
-    const panel = root.querySelector('.rc-autocomplete-panel');
+    const panel = root.querySelector('.nc-autocomplete-panel');
     assert.ok(panel);
     assert.equal(panel.getAttribute('role'), 'listbox');
     assert.equal(input.getAttribute('aria-controls'), panel.getAttribute('id'));
 
-    // First enabled option is active (index 0); ArrowDown skips disabled index 1 -> jumps to index 2 (@nulweld/ui)
+    // First enabled option is active (index 0); ArrowDown skips disabled index 1 -> jumps to index 2 (@nulweld/components)
     input.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
-    let activeOpt = root.querySelector('.rc-select-option-active');
+    let activeOpt = root.querySelector('.nc-select-option-active');
     assert.ok(activeOpt);
-    assert.equal(activeOpt.textContent, '@nulweld/ui');
+    assert.equal(activeOpt.textContent, '@nulweld/components');
     assert.equal(input.getAttribute('aria-activedescendant'), activeOpt.getAttribute('id'));
 
     // End jumps to last enabled (@nulweld/orm); Home jumps back to first enabled (@nulweld/web)
     input.dispatchEvent({ type: 'keydown', key: 'End' });
-    assert.equal(root.querySelector('.rc-select-option-active')?.textContent, '@nulweld/orm');
+    assert.equal(root.querySelector('.nc-select-option-active')?.textContent, '@nulweld/orm');
     input.dispatchEvent({ type: 'keydown', key: 'Home' });
-    assert.equal(root.querySelector('.rc-select-option-active')?.textContent, '@nulweld/web');
+    assert.equal(root.querySelector('.nc-select-option-active')?.textContent, '@nulweld/web');
 
     // ArrowUp wraps around to last enabled (@nulweld/orm)
     input.dispatchEvent({ type: 'keydown', key: 'ArrowUp' });
-    assert.equal(root.querySelector('.rc-select-option-active')?.textContent, '@nulweld/orm');
+    assert.equal(root.querySelector('.nc-select-option-active')?.textContent, '@nulweld/orm');
 
     // Enter selects active option and closes panel
     input.dispatchEvent({ type: 'keydown', key: 'Enter' });
@@ -185,42 +185,42 @@ test('RcAutocomplete: interactive filter, keyboard navigation skipping disabled,
     assert.equal(selected[0].value, 'orm');
     assert.deepEqual(changes.at(-1), ['orm', 'orm']);
     assert.equal(input.value, '@nulweld/orm');
-    assert.equal(root.querySelector('.rc-autocomplete-panel'), null);
+    assert.equal(root.querySelector('.nc-autocomplete-panel'), null);
 
     // Clear button resets value and fires onClear
-    const clearBtn = root.querySelector('.rc-autocomplete-clear');
+    const clearBtn = root.querySelector('.nc-autocomplete-clear');
     assert.ok(clearBtn);
     clearBtn.dispatchEvent({ type: 'click' });
     assert.equal(cleared, 1);
     assert.equal(input.value, '');
 
     // Local filtering narrows options
-    input.value = 'ui';
+    input.value = 'components';
     input.dispatchEvent({ type: 'input', target: input });
-    const filteredOpts = root.querySelectorAll('.rc-select-option');
+    const filteredOpts = root.querySelectorAll('.nc-select-option');
     assert.equal(filteredOpts.length, 1);
-    assert.equal(filteredOpts[0].textContent, '@nulweld/ui');
+    assert.equal(filteredOpts[0].textContent, '@nulweld/components');
 
     // Escape closes panel
     input.dispatchEvent({ type: 'keydown', key: 'Escape' });
-    assert.equal(root.querySelector('.rc-autocomplete-panel'), null);
+    assert.equal(root.querySelector('.nc-autocomplete-panel'), null);
 
     // Outside mousedown closes panel
     input.dispatchEvent({ type: 'focus' });
-    assert.ok(root.querySelector('.rc-autocomplete-panel'));
+    assert.ok(root.querySelector('.nc-autocomplete-panel'));
     document.dispatchEvent({ type: 'mousedown', target: document.body });
-    assert.equal(root.querySelector('.rc-autocomplete-panel'), null);
+    assert.equal(root.querySelector('.nc-autocomplete-panel'), null);
 
     render(null, root);
   });
 });
 
-test('RcAutocomplete: filterFn=null async mode, loading indicator, minChars, debounceMs + unmount cleanup', async () => {
+test('NcAutocomplete: filterFn=null async mode, loading indicator, minChars, debounceMs + unmount cleanup', async () => {
   await withMockBrowser(async ({ root }) => {
     const searches = [];
     const loading = signal(false);
     render(
-      h(RcAutocomplete, {
+      h(NcAutocomplete, {
         options: ['Remote A', 'Remote B'],
         filterFn: null,
         loading,
@@ -232,21 +232,21 @@ test('RcAutocomplete: filterFn=null async mode, loading indicator, minChars, deb
       root,
     );
 
-    const input = root.querySelector('input.rc-input');
+    const input = root.querySelector('input.nc-input');
     // 1 char is below minChars=2 -> panel stays closed
     input.value = 'x';
     input.dispatchEvent({ type: 'input', target: input });
-    assert.equal(root.querySelector('.rc-autocomplete-panel'), null);
+    assert.equal(root.querySelector('.nc-autocomplete-panel'), null);
 
     // 2 chars opens panel; filterFn=null keeps all remote options visible
     input.value = 'zz';
     input.dispatchEvent({ type: 'input', target: input });
-    assert.equal(root.querySelectorAll('.rc-select-option').length, 2);
+    assert.equal(root.querySelectorAll('.nc-select-option').length, 2);
     assert.equal(searches.length, 0); // debounced
 
     // Loading signal shows dropdown loading indicator
     loading.value = true;
-    const loadingEl = root.querySelector('.rc-autocomplete-loading-indicator');
+    const loadingEl = root.querySelector('.nc-autocomplete-loading-indicator');
     assert.ok(loadingEl);
     assert.match(loadingEl.textContent, /Fetching/);
 
@@ -263,28 +263,28 @@ test('RcAutocomplete: filterFn=null async mode, loading indicator, minChars, deb
 });
 
 // ---------------------------------------------------------------------------
-// 2. RcDatepicker
+// 2. NcDatepicker
 // ---------------------------------------------------------------------------
 
-test('RcDatepicker: SSR renders date, datetime, and time modes cleanly', () => {
-  const dateHtml = renderToString(h(RcDatepicker, { value: '2026-06-15' }));
-  assert.match(dateHtml, /<rc-datepicker[^>]*class="rc-datepicker rc-datepicker-md"/);
+test('NcDatepicker: SSR renders date, datetime, and time modes cleanly', () => {
+  const dateHtml = renderToString(h(NcDatepicker, { value: '2026-06-15' }));
+  assert.match(dateHtml, /<nc-datepicker[^>]*class="nc-datepicker nc-datepicker-md"/);
   assert.match(dateHtml, /role="combobox"/);
   assert.match(dateHtml, /aria-haspopup="dialog"/);
   assert.match(dateHtml, /value="2026-06-15"/);
 
-  const timeHtml = renderToString(h(RcDatepicker, { mode: 'time', value: '14:30', editable: false }));
+  const timeHtml = renderToString(h(NcDatepicker, { mode: 'time', value: '14:30', editable: false }));
   assert.match(timeHtml, /14:30/);
-  assert.doesNotMatch(timeHtml, /rc-datepicker-trigger-input/);
+  assert.doesNotMatch(timeHtml, /nc-datepicker-trigger-input/);
 });
 
-test('RcDatepicker: calendar day selection, min/max/disabledDate, view cycling, keyboard nav, and datetime spinners', async () => {
+test('NcDatepicker: calendar day selection, min/max/disabledDate, view cycling, keyboard nav, and datetime spinners', async () => {
   await withMockBrowser(async ({ root, document }) => {
     const emitted = [];
     const valSig = signal('2026-05-15');
 
     render(
-      h(RcDatepicker, {
+      h(NcDatepicker, {
         value: valSig,
         min: '2026-05-10',
         max: '2026-05-20',
@@ -298,19 +298,19 @@ test('RcDatepicker: calendar day selection, min/max/disabledDate, view cycling, 
       root,
     );
 
-    const trigger = root.querySelector('.rc-datepicker-trigger');
+    const trigger = root.querySelector('.nc-datepicker-trigger');
     assert.ok(trigger);
     trigger.dispatchEvent({ type: 'click' });
 
-    const panel = root.querySelector('.rc-datepicker-panel');
+    const panel = root.querySelector('.nc-datepicker-panel');
     assert.ok(panel);
     assert.equal(panel.getAttribute('role'), 'dialog');
 
     // 7 weekday headers starting with Mo (firstDayOfWeek=1) and 42 day cells
-    const weekdays = root.querySelectorAll('.rc-datepicker-weekday');
+    const weekdays = root.querySelectorAll('.nc-datepicker-weekday');
     assert.equal(weekdays.length, 7);
     assert.equal(weekdays[0].textContent, 'Mo');
-    const days = root.querySelectorAll('.rc-datepicker-day');
+    const days = root.querySelectorAll('.nc-datepicker-day');
     assert.equal(days.length, 42);
 
     // Out-of-range & disabledDate cells are disabled
@@ -322,18 +322,18 @@ test('RcDatepicker: calendar day selection, min/max/disabledDate, view cycling, 
     assert.equal(may18.disabled, false);
 
     // Cycle days -> months -> years -> select 2027 -> select Feb -> back to days
-    const viewBtn = root.querySelector('.rc-datepicker-month-label');
+    const viewBtn = root.querySelector('.nc-datepicker-month-label');
     assert.ok(viewBtn);
     viewBtn.dispatchEvent({ type: 'click' });
-    assert.equal(root.querySelectorAll('.rc-datepicker-month-cell').length, 12);
-    root.querySelector('.rc-datepicker-month-label').dispatchEvent({ type: 'click' });
-    assert.equal(root.querySelectorAll('.rc-datepicker-year-cell').length, 12);
+    assert.equal(root.querySelectorAll('.nc-datepicker-month-cell').length, 12);
+    root.querySelector('.nc-datepicker-month-label').dispatchEvent({ type: 'click' });
+    assert.equal(root.querySelectorAll('.nc-datepicker-year-cell').length, 12);
     // Cycle back to days view
-    root.querySelector('.rc-datepicker-month-label').dispatchEvent({ type: 'click' });
-    assert.equal(root.querySelectorAll('.rc-datepicker-day').length, 42);
+    root.querySelector('.nc-datepicker-month-label').dispatchEvent({ type: 'click' });
+    assert.equal(root.querySelectorAll('.nc-datepicker-day').length, 42);
 
     // Keyboard nav on grid: ArrowRight from May 15 -> May 16 (disabled) -> ArrowRight -> May 17 -> Enter selects May 17
-    const grid = root.querySelector('.rc-datepicker-days');
+    const grid = root.querySelector('.nc-datepicker-days');
     grid.dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
     grid.dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
     await Promise.resolve();
@@ -342,10 +342,10 @@ test('RcDatepicker: calendar day selection, min/max/disabledDate, view cycling, 
     assert.equal(valSig.value, '2026-05-17');
     assert.deepEqual(emitted.at(-1), ['2026-05-17', 17]);
     // Closes panel after day selection in date mode
-    assert.equal(root.querySelector('.rc-datepicker-panel'), null);
+    assert.equal(root.querySelector('.nc-datepicker-panel'), null);
 
     // Clear button resets to null
-    const clearBtn = root.querySelector('.rc-datepicker-clear');
+    const clearBtn = root.querySelector('.nc-datepicker-clear');
     assert.ok(clearBtn);
     clearBtn.dispatchEvent({ type: 'click' });
     assert.equal(valSig.value, null);
@@ -353,19 +353,19 @@ test('RcDatepicker: calendar day selection, min/max/disabledDate, view cycling, 
 
     // Outside click closes panel
     trigger.dispatchEvent({ type: 'click' });
-    assert.ok(root.querySelector('.rc-datepicker-panel'));
+    assert.ok(root.querySelector('.nc-datepicker-panel'));
     document.dispatchEvent({ type: 'mousedown', target: document.body });
-    assert.equal(root.querySelector('.rc-datepicker-panel'), null);
+    assert.equal(root.querySelector('.nc-datepicker-panel'), null);
 
     render(null, root);
   });
 });
 
-test('RcDatepicker: datetime & time modes with minuteStep spinners and Escape close', async () => {
+test('NcDatepicker: datetime & time modes with minuteStep spinners and Escape close', async () => {
   await withMockBrowser(({ root }) => {
     const dtVal = signal('2026-05-15T23:45');
     render(
-      h(RcDatepicker, {
+      h(NcDatepicker, {
         mode: 'datetime',
         value: dtVal,
         minuteStep: 15,
@@ -374,8 +374,8 @@ test('RcDatepicker: datetime & time modes with minuteStep spinners and Escape cl
       root,
     );
 
-    root.querySelector('.rc-datepicker-trigger').dispatchEvent({ type: 'click' });
-    assert.ok(root.querySelector('.rc-datepicker-time-picker'));
+    root.querySelector('.nc-datepicker-trigger').dispatchEvent({ type: 'click' });
+    assert.ok(root.querySelector('.nc-datepicker-time-picker'));
 
     // Increase hour wraps 23 -> 00; increase minute wraps 45 + 15 -> 00
     root.querySelector('[aria-label="Increase hour"]').dispatchEvent({ type: 'click' });
@@ -384,13 +384,13 @@ test('RcDatepicker: datetime & time modes with minuteStep spinners and Escape cl
     assert.equal(dtVal.value, '2026-05-15T00:00');
 
     // Escape closes panel and restores focus to input
-    root.querySelector('.rc-datepicker-panel').dispatchEvent({ type: 'keydown', key: 'Escape' });
-    assert.equal(root.querySelector('.rc-datepicker-panel'), null);
+    root.querySelector('.nc-datepicker-panel').dispatchEvent({ type: 'keydown', key: 'Escape' });
+    assert.equal(root.querySelector('.nc-datepicker-panel'), null);
 
     // PageDown from Jan 31 clamps cleanly to Feb 28 (never overflows into March)
     dtVal.value = '2026-01-31T10:00';
-    root.querySelector('.rc-datepicker-trigger').dispatchEvent({ type: 'click' });
-    const grid = root.querySelector('.rc-datepicker-days');
+    root.querySelector('.nc-datepicker-trigger').dispatchEvent({ type: 'click' });
+    const grid = root.querySelector('.nc-datepicker-days');
     grid.dispatchEvent({ type: 'keydown', key: 'PageDown' });
     grid.dispatchEvent({ type: 'keydown', key: 'Enter' });
     assert.equal(dtVal.value, '2026-02-28T10:00');
@@ -410,13 +410,13 @@ test('RcDatepicker: datetime & time modes with minuteStep spinners and Escape cl
   });
 });
 
-test('RcDatepicker: Prev/Next month keeps roving tabindex & keyboard focus in view, rejects HH:mm in date mode, and Clear prevents blur-commit', async () => {
+test('NcDatepicker: Prev/Next month keeps roving tabindex & keyboard focus in view, rejects HH:mm in date mode, and Clear prevents blur-commit', async () => {
   await withMockBrowser(({ root }) => {
     const emitted = [];
     const valSig = signal('2026-01-15');
 
     render(
-      h(RcDatepicker, {
+      h(NcDatepicker, {
         value: valSig,
         onChange: (iso) => {
           emitted.push(iso);
@@ -427,7 +427,7 @@ test('RcDatepicker: Prev/Next month keeps roving tabindex & keyboard focus in vi
     );
 
     // Typing bare HH:mm into date mode must NOT parse as 2000-01-01
-    const input = root.querySelector('.rc-datepicker-trigger-input');
+    const input = root.querySelector('.nc-datepicker-trigger-input');
     input.value = '14:30';
     input.dispatchEvent({ type: 'input', target: input });
     input.dispatchEvent({ type: 'keydown', key: 'Enter', target: input });
@@ -437,7 +437,7 @@ test('RcDatepicker: Prev/Next month keeps roving tabindex & keyboard focus in vi
     // Clear button prevents mousedown default so blur-commit never fires before click
     input.value = '2026-03-20';
     input.dispatchEvent({ type: 'input', target: input });
-    const clearBtn = root.querySelector('.rc-datepicker-clear');
+    const clearBtn = root.querySelector('.nc-datepicker-clear');
     let mousedownPrevented = false;
     clearBtn.dispatchEvent({
       type: 'mousedown',
@@ -452,18 +452,18 @@ test('RcDatepicker: Prev/Next month keeps roving tabindex & keyboard focus in vi
 
     // Reset to 2026-01-15, open calendar, navigate Next month twice -> March 2026
     valSig.value = '2026-01-15';
-    root.querySelector('.rc-datepicker-trigger').dispatchEvent({ type: 'click' });
+    root.querySelector('.nc-datepicker-trigger').dispatchEvent({ type: 'click' });
     root.querySelector('[aria-label="Next month"]').dispatchEvent({ type: 'click' });
     root.querySelector('[aria-label="Next month"]').dispatchEvent({ type: 'click' });
 
     const tabbableDays = root
-      .querySelectorAll('.rc-datepicker-day')
+      .querySelectorAll('.nc-datepicker-day')
       .filter((el) => el.getAttribute('tabindex') === '0');
     assert.equal(tabbableDays.length, 1);
     assert.equal(tabbableDays[0].getAttribute('data-date'), '2026-03-15');
 
     // ArrowRight steps to 2026-03-16 inside March (does NOT teleport back to January)
-    const grid = root.querySelector('.rc-datepicker-days');
+    const grid = root.querySelector('.nc-datepicker-days');
     grid.dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
     grid.dispatchEvent({ type: 'keydown', key: 'Enter' });
     assert.equal(valSig.value, '2026-03-16');
@@ -473,12 +473,12 @@ test('RcDatepicker: Prev/Next month keeps roving tabindex & keyboard focus in vi
 });
 
 // ---------------------------------------------------------------------------
-// 3. RcFileUpload
+// 3. NcFileUpload
 // ---------------------------------------------------------------------------
 
-test('RcFileUpload: SSR renders dropzone, file list, sizes, and item error alert', () => {
+test('NcFileUpload: SSR renders dropzone, file list, sizes, and item error alert', () => {
   const html = renderToString(
-    h(RcFileUpload, {
+    h(NcFileUpload, {
       hint: 'PDF or PNG up to 5 MB',
       files: [
         { id: 'f1', name: 'spec.pdf', size: 2048 },
@@ -486,16 +486,16 @@ test('RcFileUpload: SSR renders dropzone, file list, sizes, and item error alert
       ],
     }),
   );
-  assert.match(html, /<rc-file-upload[^>]*class="rc-file-upload"/);
-  assert.match(html, /rc-file-upload-zone/);
-  assert.match(html, /rc-file-upload-list/);
+  assert.match(html, /<nc-file-upload[^>]*class="nc-file-upload"/);
+  assert.match(html, /nc-file-upload-zone/);
+  assert.match(html, /nc-file-upload-list/);
   assert.match(html, /spec\.pdf/);
   assert.match(html, /2\.0 KB/);
-  assert.match(html, /rc-file-upload-item-error/);
+  assert.match(html, /nc-file-upload-item-error/);
   assert.match(html, /role="alert"[^>]*>Unsupported format/);
 });
 
-test('RcFileUpload: drag-depth flicker guard, accept/maxFileSize/maxFiles/validateFile validation, remove, keyboard', async () => {
+test('NcFileUpload: drag-depth flicker guard, accept/maxFileSize/maxFiles/validateFile validation, remove, keyboard', async () => {
   await withMockBrowser(({ root }) => {
     const addedBatches = [];
     const removed = [];
@@ -503,7 +503,7 @@ test('RcFileUpload: drag-depth flicker guard, accept/maxFileSize/maxFiles/valida
     let currentFiles = [];
 
     render(
-      h(RcFileUpload, {
+      h(NcFileUpload, {
         accept: '.pdf,image/*',
         maxFileSize: 1000,
         maxFiles: 2,
@@ -516,8 +516,8 @@ test('RcFileUpload: drag-depth flicker guard, accept/maxFileSize/maxFiles/valida
       root,
     );
 
-    const zone = root.querySelector('.rc-file-upload-zone');
-    const hiddenInput = root.querySelector('input.rc-file-upload-input');
+    const zone = root.querySelector('.nc-file-upload-zone');
+    const hiddenInput = root.querySelector('input.nc-file-upload-input');
     let pickerClicks = 0;
     hiddenInput.click = () => pickerClicks++;
 
@@ -529,11 +529,11 @@ test('RcFileUpload: drag-depth flicker guard, accept/maxFileSize/maxFiles/valida
     // Drag enter depth counter (nested child enter + leave keeps zone active until depth hits 0)
     zone.dispatchEvent({ type: 'dragenter' });
     zone.dispatchEvent({ type: 'dragenter' });
-    assert.equal(zone.classList.contains('rc-file-upload-zone-active'), true);
+    assert.equal(zone.classList.contains('nc-file-upload-zone-active'), true);
     zone.dispatchEvent({ type: 'dragleave' });
-    assert.equal(zone.classList.contains('rc-file-upload-zone-active'), true);
+    assert.equal(zone.classList.contains('nc-file-upload-zone-active'), true);
     zone.dispatchEvent({ type: 'dragleave' });
-    assert.equal(zone.classList.contains('rc-file-upload-zone-active'), false);
+    assert.equal(zone.classList.contains('nc-file-upload-zone-active'), false);
 
     // Drop mix of valid & invalid files
     zone.dispatchEvent({
@@ -562,7 +562,7 @@ test('RcFileUpload: drag-depth flicker guard, accept/maxFileSize/maxFiles/valida
     assert.match(errorBatches[0][1].reason, /maximum size/i);
     assert.equal(errorBatches[0][2].reason, 'Blocked filename');
     assert.match(errorBatches[0][3].reason, /Maximum of 2/);
-    assert.equal(zone.classList.contains('rc-file-upload-zone-error'), true);
+    assert.equal(zone.classList.contains('nc-file-upload-zone-error'), true);
     // Built-in validation reason is visibly surfaced in an alert element
     const alertEl = zone.querySelector('[role="alert"]');
     assert.ok(alertEl);
@@ -582,26 +582,26 @@ test('RcFileUpload: drag-depth flicker guard, accept/maxFileSize/maxFiles/valida
 });
 
 // ---------------------------------------------------------------------------
-// 4. RcInfiniteScroll
+// 4. NcInfiniteScroll
 // ---------------------------------------------------------------------------
 
-test('RcInfiniteScroll: SSR renders children, sentinel, loader, and end marker cleanly', () => {
+test('NcInfiniteScroll: SSR renders children, sentinel, loader, and end marker cleanly', () => {
   const loadingHtml = renderToString(
     h(
-      RcInfiniteScroll,
+      NcInfiniteScroll,
       { hasMore: true, loading: true, loadingText: 'Fetching rows...', onLoadMore: () => {} },
       h('div', null, 'Row 1'),
     ),
   );
-  assert.match(loadingHtml, /<rc-infinite-scroll[^>]*class="rc-infinite-scroll"/);
-  assert.match(loadingHtml, /rc-infinite-scroll-sentinel/);
-  assert.match(loadingHtml, /rc-infinite-scroll-loader/);
+  assert.match(loadingHtml, /<nc-infinite-scroll[^>]*class="nc-infinite-scroll"/);
+  assert.match(loadingHtml, /nc-infinite-scroll-sentinel/);
+  assert.match(loadingHtml, /nc-infinite-scroll-loader/);
   assert.match(loadingHtml, /Fetching rows\.\.\./);
-  assert.doesNotMatch(loadingHtml, /rc-infinite-scroll-end/);
+  assert.doesNotMatch(loadingHtml, /nc-infinite-scroll-end/);
 
   const endHtml = renderToString(
     h(
-      RcInfiniteScroll,
+      NcInfiniteScroll,
       {
         hasMore: false,
         loading: false,
@@ -613,14 +613,14 @@ test('RcInfiniteScroll: SSR renders children, sentinel, loader, and end marker c
       h('div', null, 'Row 1'),
     ),
   );
-  assert.match(endHtml, /rc-infinite-scroll-end/);
+  assert.match(endHtml, /nc-infinite-scroll-end/);
   assert.match(endHtml, /All caught up/);
   // Preserves string style prop alongside numeric height
   assert.match(endHtml, /border:\s*1px solid var\(--border-basic-color-3\)/);
   assert.match(endHtml, /height:\s*240px/);
 });
 
-test('RcInfiniteScroll: IntersectionObserver triggers onLoadMore with async re-entrancy guard & cleanup', async () => {
+test('NcInfiniteScroll: IntersectionObserver triggers onLoadMore with async re-entrancy guard & cleanup', async () => {
   await withMockBrowser(async ({ root }) => {
     const prevIO = globalThis.IntersectionObserver;
     const observers = [];
@@ -646,7 +646,7 @@ test('RcInfiniteScroll: IntersectionObserver triggers onLoadMore with async re-e
       let resolvePending;
       render(
         h(
-          RcInfiniteScroll,
+          NcInfiniteScroll,
           {
             hasMore,
             scrollable: true,
@@ -666,7 +666,7 @@ test('RcInfiniteScroll: IntersectionObserver triggers onLoadMore with async re-e
 
       assert.equal(observers.length, 1);
       assert.equal(observers[0].opts.rootMargin, '0px 0px 80px 0px');
-      assert.equal(observers[0].opts.root, root.querySelector('rc-infinite-scroll'));
+      assert.equal(observers[0].opts.root, root.querySelector('nc-infinite-scroll'));
 
       // Trigger twice while first Promise is pending -> re-entrancy guard blocks second call
       observers[0].cb([{ isIntersecting: true }]);
@@ -685,7 +685,7 @@ test('RcInfiniteScroll: IntersectionObserver triggers onLoadMore with async re-e
       // Flipping hasMore to false disconnects observer and renders end marker
       hasMore.value = false;
       assert.equal(observers[0].disconnected, true);
-      assert.ok(root.querySelector('.rc-infinite-scroll-end'));
+      assert.ok(root.querySelector('.nc-infinite-scroll-end'));
 
       render(null, root);
     } finally {
@@ -695,7 +695,7 @@ test('RcInfiniteScroll: IntersectionObserver triggers onLoadMore with async re-e
   });
 });
 
-test('RcInfiniteScroll: scroll-event fallback when IntersectionObserver is unavailable', async () => {
+test('NcInfiniteScroll: scroll-event fallback when IntersectionObserver is unavailable', async () => {
   await withMockBrowser(async ({ root }) => {
     const prevIO = globalThis.IntersectionObserver;
     delete globalThis.IntersectionObserver;
@@ -703,7 +703,7 @@ test('RcInfiniteScroll: scroll-event fallback when IntersectionObserver is unava
       let calls = 0;
       render(
         h(
-          RcInfiniteScroll,
+          NcInfiniteScroll,
           {
             hasMore: true,
             scrollable: true,
@@ -717,7 +717,7 @@ test('RcInfiniteScroll: scroll-event fallback when IntersectionObserver is unava
         root,
       );
 
-      const host = root.querySelector('rc-infinite-scroll');
+      const host = root.querySelector('nc-infinite-scroll');
       host.scrollHeight = 1000;
       host.clientHeight = 300;
       host.scrollTop = 620; // remaining = 80 <= 100
@@ -732,7 +732,7 @@ test('RcInfiniteScroll: scroll-event fallback when IntersectionObserver is unava
 });
 
 // ---------------------------------------------------------------------------
-// 5. RcTree
+// 5. NcTree
 // ---------------------------------------------------------------------------
 
 const SAMPLE_TREE = [
@@ -754,32 +754,32 @@ const SAMPLE_TREE = [
   { id: 'readme', label: 'README.md', icon: 'book' },
 ];
 
-test('RcTree: SSR renders role="tree", treeitem levels, expand button, and leaf spacer', () => {
+test('NcTree: SSR renders role="tree", treeitem levels, expand button, and leaf spacer', () => {
   const html = renderToString(
-    h(RcTree, {
+    h(NcTree, {
       nodes: SAMPLE_TREE,
       defaultExpandedIds: ['packages'],
       defaultSelectedIds: ['core'],
       ariaLabel: 'Workspace files',
     }),
   );
-  assert.match(html, /<rc-tree[^>]*role="tree"[^>]*aria-label="Workspace files"/);
+  assert.match(html, /<nc-tree[^>]*role="tree"[^>]*aria-label="Workspace files"/);
   assert.match(html, /role="treeitem"[^>]*aria-expanded="true"[^>]*aria-level="1"/);
   assert.match(html, /role="group"/);
-  assert.match(html, /rc-tree-chevron-open/);
-  assert.match(html, /rc-tree-node-leaf-spacer/);
-  assert.match(html, /rc-tree-node-selected/);
+  assert.match(html, /nc-tree-chevron-open/);
+  assert.match(html, /nc-tree-node-leaf-spacer/);
+  assert.match(html, /nc-tree-node-selected/);
   assert.match(html, /aria-disabled="true"/);
 });
 
-test('RcTree: WAI-ARIA roving tabindex keyboard nav, selection, and checkable mode', async () => {
+test('NcTree: WAI-ARIA roving tabindex keyboard nav, selection, and checkable mode', async () => {
   await withMockBrowser(({ root, document }) => {
     const toggled = [];
     const selectedEvents = [];
     const checkedEvents = [];
 
     render(
-      h(RcTree, {
+      h(NcTree, {
         nodes: SAMPLE_TREE,
         selectionMode: 'multiple',
         checkable: true,
@@ -790,7 +790,7 @@ test('RcTree: WAI-ARIA roving tabindex keyboard nav, selection, and checkable mo
       root,
     );
 
-    const tree = root.querySelector('rc-tree');
+    const tree = root.querySelector('nc-tree');
     assert.equal(tree.getAttribute('aria-multiselectable'), 'true');
 
     // Initially only 2 root nodes visible; first row has tabindex=0
@@ -839,13 +839,13 @@ test('RcTree: WAI-ARIA roving tabindex keyboard nav, selection, and checkable mo
 });
 
 // ---------------------------------------------------------------------------
-// 6. RcVirtualScroll
+// 6. NcVirtualScroll
 // ---------------------------------------------------------------------------
 
-test('RcVirtualScroll: SSR deterministically slices initial window for 10,000 items', () => {
+test('NcVirtualScroll: SSR deterministically slices initial window for 10,000 items', () => {
   const bigList = Array.from({ length: 10000 }, (_, i) => ({ id: i, title: `Row #${i}` }));
   const html = renderToString(
-    h(RcVirtualScroll, {
+    h(NcVirtualScroll, {
       items: bigList,
       itemHeight: 40,
       height: 200, // 5 visible + 5 overscan = 10 items rendered
@@ -855,8 +855,8 @@ test('RcVirtualScroll: SSR deterministically slices initial window for 10,000 it
     }),
   );
 
-  assert.match(html, /<rc-virtual-scroll-viewport[^>]*class="rc-virtual-scroll-viewport"/);
-  assert.match(html, /class="rc-virtual-scroll-inner"[^>]*role="list"[^>]*aria-label="Audit log"/);
+  assert.match(html, /<nc-virtual-scroll-viewport[^>]*class="nc-virtual-scroll-viewport"/);
+  assert.match(html, /class="nc-virtual-scroll-inner"[^>]*role="list"[^>]*aria-label="Audit log"/);
   assert.match(html, /height:\s*400000px/);
   assert.match(html, /translateY\(0px\)/);
   assert.match(html, /Row #0/);
@@ -865,13 +865,13 @@ test('RcVirtualScroll: SSR deterministically slices initial window for 10,000 it
   assert.doesNotMatch(html, /Row #9999/);
 });
 
-test('RcVirtualScroll: O(1) scroll windowing, translateY offset, onRangeChange, and emptyText', async () => {
+test('NcVirtualScroll: O(1) scroll windowing, translateY offset, onRangeChange, and emptyText', async () => {
   await withMockBrowser(({ root }) => {
     const ranges = [];
     const itemsSig = signal(Array.from({ length: 1000 }, (_, i) => `Item-${i}`));
 
     render(
-      h(RcVirtualScroll, {
+      h(NcVirtualScroll, {
         items: itemsSig,
         itemHeight: 40,
         height: 200, // 5 visible
@@ -888,12 +888,12 @@ test('RcVirtualScroll: O(1) scroll windowing, translateY offset, onRangeChange, 
     assert.equal(root.querySelectorAll('.vs-row').length, 7);
 
     // Scroll to 4000px (rawStart = 100 -> startIndex = 98, endIndex = 107, offset = 3920px)
-    const inner = root.querySelector('.rc-virtual-scroll-inner');
+    const inner = root.querySelector('.nc-virtual-scroll-inner');
     inner.scrollTop = 4000;
     inner.dispatchEvent({ type: 'scroll', currentTarget: inner });
 
     assert.deepEqual(ranges.at(-1), { startIndex: 98, endIndex: 107, total: 1000 });
-    const content = root.querySelector('.rc-virtual-scroll-content');
+    const content = root.querySelector('.nc-virtual-scroll-content');
     assert.equal(content.style.getPropertyValue('transform'), 'translateY(3920px)');
     const renderedTexts = root.querySelectorAll('.vs-row').map((el) => el.textContent);
     assert.equal(renderedTexts[0], 'Item-98');
@@ -912,7 +912,7 @@ test('RcVirtualScroll: O(1) scroll windowing, translateY offset, onRangeChange, 
     // Regrowing back to 500 items renders from index 0 at translateY(0px), NOT stale 4000px offset
     itemsSig.value = Array.from({ length: 500 }, (_, i) => `Regrown-${i}`);
     assert.deepEqual(ranges.at(-1), { startIndex: 0, endIndex: 7, total: 500 });
-    assert.equal(root.querySelector('.rc-virtual-scroll-content').style.getPropertyValue('transform'), 'translateY(0px)');
+    assert.equal(root.querySelector('.nc-virtual-scroll-content').style.getPropertyValue('transform'), 'translateY(0px)');
     assert.equal(root.querySelectorAll('.vs-row')[0].textContent, 'Regrown-0');
 
     // Emptying Signal list renders emptyText
@@ -927,43 +927,43 @@ test('RcVirtualScroll: O(1) scroll windowing, translateY offset, onRangeChange, 
 // 7. SSR Hydration Determinism, FieldContext, A11y & Widget Regressions
 // ---------------------------------------------------------------------------
 
-test('UI SSR determinism: repeated renderToString() calls emit identical IDs across RcTabs, RcField, RcSelect, RcDatepicker', () => {
+test('UI SSR determinism: repeated renderToString() calls emit identical IDs across NcTabs, NcField, NcSelect, NcDatepicker', () => {
   const renderPage = () =>
     renderToString(
       h(
         'div',
         null,
-        h(RcTabs, {
+        h(NcTabs, {
           items: [
             { value: 'a', label: 'Tab A', content: h('p', null, 'Panel A') },
             { value: 'b', label: 'Tab B', content: h('p', null, 'Panel B') },
           ],
         }),
-        h(RcField, { label: 'Email', error: 'Required' }, h(RcInput, { placeholder: 'name@example.com' })),
-        h(RcField, { label: 'Role', error: 'Pick one' }, h(RcSelect, { options: [{ value: 'a', label: 'Admin' }] })),
-        h(RcDatepicker, { label: 'Start date', value: '2026-05-15' }),
+        h(NcField, { label: 'Email', error: 'Required' }, h(NcInput, { placeholder: 'name@example.com' })),
+        h(NcField, { label: 'Role', error: 'Pick one' }, h(NcSelect, { options: [{ value: 'a', label: 'Admin' }] })),
+        h(NcDatepicker, { label: 'Start date', value: '2026-05-15' }),
       ),
     );
 
   const req1 = renderPage();
   const req2 = renderPage();
   assert.equal(req1, req2, 'Consecutive SSR requests must produce byte-identical deterministic IDs');
-  // FieldContext wires id, aria-describedby, aria-invalid, and danger class onto RcInput & RcSelect
-  assert.match(req1, /<input[^>]*class="[^"]*rc-input-danger[^"]*"[^>]*aria-describedby="[^"]+"[^>]*aria-invalid="true"/);
-  assert.match(req1, /<rc-select[^>]*aria-describedby="[^"]+"[^>]*aria-invalid="true"[^>]*class="[^"]*rc-select-danger[^"]*"/);
+  // FieldContext wires id, aria-describedby, aria-invalid, and danger class onto NcInput & NcSelect
+  assert.match(req1, /<input[^>]*class="[^"]*nc-input-danger[^"]*"[^>]*aria-describedby="[^"]+"[^>]*aria-invalid="true"/);
+  assert.match(req1, /<nc-select[^>]*aria-describedby="[^"]+"[^>]*aria-invalid="true"[^>]*class="[^"]*nc-select-danger[^"]*"/);
 });
 
-test('UI A11y regressions: RcSelect shrinking options, RcAutocomplete loading Enter guard, RcTree aria-checked, RcTable button click, RcMenu Escape', async () => {
+test('UI A11y regressions: NcSelect shrinking options, NcAutocomplete loading Enter guard, NcTree aria-checked, NcTable button click, NcMenu Escape', async () => {
   await withMockBrowser(({ root }) => {
-    // 1. RcSelect handles shrinking options without breaking keyboard selection
+    // 1. NcSelect handles shrinking options without breaking keyboard selection
     const opts = signal([
       { value: 'a', label: 'Alpha' },
       { value: 'b', label: 'Beta' },
       { value: 'c', label: 'Gamma' },
     ]);
     let picked = null;
-    render(h(RcSelect, { options: opts, onChange: (v) => { picked = v; } }), root);
-    const trigger = root.querySelector('.rc-select');
+    render(h(NcSelect, { options: opts, onChange: (v) => { picked = v; } }), root);
+    const trigger = root.querySelector('.nc-select');
     trigger.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
     trigger.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
     trigger.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
@@ -973,10 +973,10 @@ test('UI A11y regressions: RcSelect shrinking options, RcAutocomplete loading En
     assert.equal(picked, 'only');
     render(null, root);
 
-    // 2. RcAutocomplete ignores Enter selection while loading=true
+    // 2. NcAutocomplete ignores Enter selection while loading=true
     let acPicked = null;
     render(
-      h(RcAutocomplete, {
+      h(NcAutocomplete, {
         options: [{ value: '1', label: 'One' }],
         loading: true,
         onSelect: (o) => { acPicked = o; },
@@ -989,9 +989,9 @@ test('UI A11y regressions: RcSelect shrinking options, RcAutocomplete loading En
     assert.equal(acPicked, null);
     render(null, root);
 
-    // 3. RcTree emits aria-checked on role="treeitem" when checkable=true
+    // 3. NcTree emits aria-checked on role="treeitem" when checkable=true
     render(
-      h(RcTree, {
+      h(NcTree, {
         nodes: [{ id: 'n1', label: 'Node 1' }],
         checkable: true,
         defaultCheckedIds: ['n1'],
@@ -1003,11 +1003,11 @@ test('UI A11y regressions: RcSelect shrinking options, RcAutocomplete loading En
     assert.equal(treeItem.getAttribute('tabindex'), '0');
     render(null, root);
 
-    // 4. RcTable ignores onRowClick when clicking an interactive button inside a row
+    // 4. NcTable ignores onRowClick when clicking an interactive button inside a row
     let rowClicks = 0;
     let btnClicks = 0;
     render(
-      h(RcTable, {
+      h(NcTable, {
         columns: [
           { key: 'name', label: 'Name' },
           {
@@ -1022,22 +1022,22 @@ test('UI A11y regressions: RcSelect shrinking options, RcAutocomplete loading En
       root,
     );
     const rowBtn = root.querySelector('.row-act');
-    const tr = root.querySelector('.rc-row-clickable');
+    const tr = root.querySelector('.nc-row-clickable');
     tr.dispatchEvent({ type: 'click', target: rowBtn });
     assert.equal(rowClicks, 0, 'Clicking nested button must not fire onRowClick');
     rowBtn.dispatchEvent({ type: 'click' });
     assert.equal(btnClicks, 1);
     render(null, root);
 
-    // 5. RcMenu Escape calls preventDefault & stopPropagation
+    // 5. NcMenu Escape calls preventDefault & stopPropagation
     render(
-      h(RcMenu, {
+      h(NcMenu, {
         trigger: h('button', { type: 'button' }, 'Open'),
         items: [{ id: 'i1', label: 'Item 1' }],
       }),
       root,
     );
-    const menuTrigger = root.querySelector('.rc-menu-trigger');
+    const menuTrigger = root.querySelector('.nc-menu-trigger');
     menuTrigger.dispatchEvent({ type: 'click' });
     let stopped = false;
     let prevented = false;
@@ -1053,7 +1053,7 @@ test('UI A11y regressions: RcSelect shrinking options, RcAutocomplete loading En
   });
 });
 
-test('RcInfiniteScroll: rejected onLoadMore prevents retry storm, invokes onError, and loading true->false triggers recheck', async () => {
+test('NcInfiniteScroll: rejected onLoadMore prevents retry storm, invokes onError, and loading true->false triggers recheck', async () => {
   await withMockBrowser(async ({ root }) => {
     const prevIO = globalThis.IntersectionObserver;
     const observers = [];
@@ -1083,7 +1083,7 @@ test('RcInfiniteScroll: rejected onLoadMore prevents retry storm, invokes onErro
 
       render(
         h(
-          RcInfiniteScroll,
+          NcInfiniteScroll,
           {
             hasMore: true,
             loading: loadingSig,
@@ -1117,7 +1117,7 @@ test('RcInfiniteScroll: rejected onLoadMore prevents retry storm, invokes onErro
       const loading2 = signal(false);
       render(
         h(
-          RcInfiniteScroll,
+          NcInfiniteScroll,
           {
             hasMore: true,
             loading: loading2,
@@ -1149,7 +1149,7 @@ test('RcInfiniteScroll: rejected onLoadMore prevents retry storm, invokes onErro
   });
 });
 
-test('RcTree: handles cyclic node graphs and null entries safely, and marks visual checkbox aria-hidden="true"', async () => {
+test('NcTree: handles cyclic node graphs and null entries safely, and marks visual checkbox aria-hidden="true"', async () => {
   await withMockBrowser(({ root }) => {
     const nodeA = { id: 'a', label: 'Node A', children: [] };
     const nodeB = { id: 'b', label: 'Node B', disabled: false, children: [nodeA, null] };
@@ -1157,7 +1157,7 @@ test('RcTree: handles cyclic node graphs and null entries safely, and marks visu
 
     const cyclicNodes = [null, nodeA];
     const ssr = renderToString(
-      h(RcTree, {
+      h(NcTree, {
         nodes: cyclicNodes,
         defaultExpandedIds: ['a', 'b'],
         checkable: true,
@@ -1168,7 +1168,7 @@ test('RcTree: handles cyclic node graphs and null entries safely, and marks visu
 
     // Interactive render + ArrowLeft cycle guard + aria-hidden visual checkbox
     render(
-      h(RcTree, {
+      h(NcTree, {
         nodes: cyclicNodes,
         defaultExpandedIds: ['a', 'b'],
         checkable: true,
@@ -1185,7 +1185,7 @@ test('RcTree: handles cyclic node graphs and null entries safely, and marks visu
     rowB.dispatchEvent({ type: 'keydown', key: 'ArrowLeft' });
     assert.equal(globalThis.document.activeElement, root.querySelector('[data-tree-node-id="a"]'));
 
-    const rcCheckboxes = root.querySelectorAll('rc-checkbox');
+    const rcCheckboxes = root.querySelectorAll('nc-checkbox');
     assert.equal(rcCheckboxes.length, 2);
     for (const cb of rcCheckboxes) {
       assert.equal(cb.getAttribute('aria-hidden'), 'true');
@@ -1197,7 +1197,7 @@ test('RcTree: handles cyclic node graphs and null entries safely, and marks visu
   });
 });
 
-test('RcAutocomplete: controlled typing preserves user input when matching option value, and clears debounce timer on select/Escape/outside-click', async () => {
+test('NcAutocomplete: controlled typing preserves user input when matching option value, and clears debounce timer on select/Escape/outside-click', async () => {
   await withMockBrowser(async ({ root, document }) => {
     const val = signal('');
     const searches = [];
@@ -1208,7 +1208,7 @@ test('RcAutocomplete: controlled typing preserves user input when matching optio
     ];
 
     render(
-      h(RcAutocomplete, {
+      h(NcAutocomplete, {
         value: val,
         options,
         debounceMs: 30,
@@ -1220,7 +1220,7 @@ test('RcAutocomplete: controlled typing preserves user input when matching optio
       root,
     );
 
-    const input = root.querySelector('input.rc-input');
+    const input = root.querySelector('input.nc-input');
     input.dispatchEvent({ type: 'focus' });
 
     // Typing 'ca' matches option value 'ca' — must NOT overwrite input with 'Canada'
@@ -1229,7 +1229,7 @@ test('RcAutocomplete: controlled typing preserves user input when matching optio
     assert.equal(input.value, 'ca', 'controlled typing must not be overwritten by matching option label');
 
     // Selecting option immediately cancels pending debounced search
-    const firstOpt = root.querySelector('.rc-select-option');
+    const firstOpt = root.querySelector('.nc-select-option');
     assert.ok(firstOpt);
     firstOpt.dispatchEvent({ type: 'click' });
     await new Promise((r) => setTimeout(r, 50));
@@ -1257,12 +1257,12 @@ test('RcAutocomplete: controlled typing preserves user input when matching optio
   });
 });
 
-test('RcDatepicker: enforces time/datetime min/max, proper ARIA grid rows, forwards aria/required, and clamps overlay to right edge', async () => {
+test('NcDatepicker: enforces time/datetime min/max, proper ARIA grid rows, forwards aria/required, and clamps overlay to right edge', async () => {
   await withMockBrowser(({ root }, win) => {
     // 1. mode="time" min/max enforcement (typed + spinner)
     const timeSig = signal('10:00');
     render(
-      h(RcDatepicker, {
+      h(NcDatepicker, {
         mode: 'time',
         value: timeSig,
         min: '09:00',
@@ -1273,7 +1273,7 @@ test('RcDatepicker: enforces time/datetime min/max, proper ARIA grid rows, forwa
       }),
       root,
     );
-    const timeInput = root.querySelector('.rc-datepicker-trigger-input');
+    const timeInput = root.querySelector('.nc-datepicker-trigger-input');
     timeInput.value = '08:30';
     timeInput.dispatchEvent({ type: 'input', target: timeInput });
     timeInput.dispatchEvent({ type: 'keydown', key: 'Enter', target: timeInput });
@@ -1290,7 +1290,7 @@ test('RcDatepicker: enforces time/datetime min/max, proper ARIA grid rows, forwa
     assert.equal(timeSig.value, '17:30', 'time at exact max must be accepted');
 
     // Spinner increment beyond max is rejected and input resets
-    root.querySelector('.rc-datepicker-trigger').dispatchEvent({ type: 'click' });
+    root.querySelector('.nc-datepicker-trigger').dispatchEvent({ type: 'click' });
     root.querySelector('[aria-label="Increase hour"]').dispatchEvent({ type: 'click' });
     assert.equal(timeSig.value, '17:30');
     const hourSpin = root.querySelector('[aria-label="Hour"]');
@@ -1303,7 +1303,7 @@ test('RcDatepicker: enforces time/datetime min/max, proper ARIA grid rows, forwa
     // 2. mode="datetime" boundary day timestamp comparison
     const dtSig = signal('2026-05-12T12:00');
     render(
-      h(RcDatepicker, {
+      h(NcDatepicker, {
         mode: 'datetime',
         value: dtSig,
         min: '2026-05-10T09:30',
@@ -1314,7 +1314,7 @@ test('RcDatepicker: enforces time/datetime min/max, proper ARIA grid rows, forwa
       }),
       root,
     );
-    const dtInput = root.querySelector('.rc-datepicker-trigger-input');
+    const dtInput = root.querySelector('.nc-datepicker-trigger-input');
     dtInput.value = '2026-05-10 08:00';
     dtInput.dispatchEvent({ type: 'input', target: dtInput });
     dtInput.dispatchEvent({ type: 'keydown', key: 'Enter', target: dtInput });
@@ -1334,7 +1334,7 @@ test('RcDatepicker: enforces time/datetime min/max, proper ARIA grid rows, forwa
     // 3. ARIA grid ownership (days, months, years), aria/required forwarding, and right-edge overlay clamping
     win.innerWidth = 1280;
     render(
-      h(RcDatepicker, {
+      h(NcDatepicker, {
         value: '2026-05-15',
         required: true,
         'aria-label': 'Delivery date',
@@ -1342,19 +1342,19 @@ test('RcDatepicker: enforces time/datetime min/max, proper ARIA grid rows, forwa
       }),
       root,
     );
-    const host = root.querySelector('rc-datepicker');
+    const host = root.querySelector('nc-datepicker');
     const combobox = root.querySelector('input[role="combobox"]');
-    assert.equal(host.getAttribute('aria-label'), null, 'aria-label must not stay on <rc-datepicker>');
-    assert.equal(host.getAttribute('required'), null, 'required must not stay on <rc-datepicker>');
+    assert.equal(host.getAttribute('aria-label'), null, 'aria-label must not stay on <nc-datepicker>');
+    assert.equal(host.getAttribute('required'), null, 'required must not stay on <nc-datepicker>');
     assert.equal(combobox.getAttribute('aria-label'), 'Delivery date');
     assert.equal(combobox.getAttribute('aria-describedby'), 'delivery-hint');
     assert.equal(combobox.hasAttribute('required'), true);
 
     // Position trigger near right edge of 1280px viewport -> panel left clamped to 1280 - 256 - 4 = 1020px
-    const trigger = root.querySelector('.rc-datepicker-trigger');
+    const trigger = root.querySelector('.nc-datepicker-trigger');
     trigger.getBoundingClientRect = () => ({ top: 100, bottom: 140, left: 1150, right: 1270, width: 120, height: 40 });
     trigger.dispatchEvent({ type: 'click' });
-    const panel = root.querySelector('.rc-datepicker-panel');
+    const panel = root.querySelector('.nc-datepicker-panel');
     assert.equal(panel.style.getPropertyValue('left'), '1020px', 'datepicker fixed overlay must clamp to viewport right edge');
 
     // Single role="grid" owns 1 weekday row + 6 week rows = 7 rows
@@ -1368,14 +1368,14 @@ test('RcDatepicker: enforces time/datetime min/max, proper ARIA grid rows, forwa
     }
 
     // Months view: 3 rows x 4 gridcells
-    root.querySelector('.rc-datepicker-month-label').dispatchEvent({ type: 'click' });
-    const monthGrid = panel.querySelector('.rc-datepicker-month-grid');
+    root.querySelector('.nc-datepicker-month-label').dispatchEvent({ type: 'click' });
+    const monthGrid = panel.querySelector('.nc-datepicker-month-grid');
     assert.equal(monthGrid.querySelectorAll('[role="row"]').length, 3);
     assert.equal(monthGrid.querySelectorAll('[role="gridcell"]').length, 12);
 
     // Years view: 3 rows x 4 gridcells
-    root.querySelector('.rc-datepicker-month-label').dispatchEvent({ type: 'click' });
-    const yearGrid = panel.querySelector('.rc-datepicker-year-grid');
+    root.querySelector('.nc-datepicker-month-label').dispatchEvent({ type: 'click' });
+    const yearGrid = panel.querySelector('.nc-datepicker-year-grid');
     assert.equal(yearGrid.querySelectorAll('[role="row"]').length, 3);
     assert.equal(yearGrid.querySelectorAll('[role="gridcell"]').length, 12);
 
@@ -1383,12 +1383,12 @@ test('RcDatepicker: enforces time/datetime min/max, proper ARIA grid rows, forwa
   });
 });
 
-test('RcVirtualScroll: fixes partial-row endIndex off-by-one, validates itemHeight, and emits listitem ARIA attributes', async () => {
+test('NcVirtualScroll: fixes partial-row endIndex off-by-one, validates itemHeight, and emits listitem ARIA attributes', async () => {
   await withMockBrowser(({ root }) => {
     const items = Array.from({ length: 50 }, (_, i) => `Row-${i}`);
     const ranges = [];
     render(
-      h(RcVirtualScroll, {
+      h(NcVirtualScroll, {
         items,
         itemHeight: 40,
         height: 200,
@@ -1400,13 +1400,13 @@ test('RcVirtualScroll: fixes partial-row endIndex off-by-one, validates itemHeig
     );
 
     // Scroll by half a row (20px): viewport [20, 220) overlaps rows 0..5 -> endIndex must be 6, NOT 5
-    const inner = root.querySelector('.rc-virtual-scroll-inner');
+    const inner = root.querySelector('.nc-virtual-scroll-inner');
     inner.scrollTop = 20;
     inner.dispatchEvent({ type: 'scroll', currentTarget: inner });
     assert.deepEqual(ranges.at(-1), { startIndex: 0, endIndex: 6, total: 50 });
 
-    const spacer = root.querySelector('.rc-virtual-scroll-spacer');
-    const content = root.querySelector('.rc-virtual-scroll-content');
+    const spacer = root.querySelector('.nc-virtual-scroll-spacer');
+    const content = root.querySelector('.nc-virtual-scroll-content');
     assert.equal(spacer.getAttribute('role'), 'none');
     assert.equal(content.getAttribute('role'), 'none');
 
@@ -1419,7 +1419,7 @@ test('RcVirtualScroll: fixes partial-row endIndex off-by-one, validates itemHeig
 
     // Invalid itemHeight (Infinity / negative) safely falls back to 36px
     const infHtml = renderToString(
-      h(RcVirtualScroll, {
+      h(NcVirtualScroll, {
         items: ['A', 'B'],
         itemHeight: Infinity,
         height: 200,
@@ -1431,12 +1431,12 @@ test('RcVirtualScroll: fixes partial-row endIndex off-by-one, validates itemHeig
   });
 });
 
-test('RcFileUpload: strips MIME parameters in accept matching', async () => {
+test('NcFileUpload: strips MIME parameters in accept matching', async () => {
   await withMockBrowser(({ root }) => {
     const added = [];
     const errors = [];
     render(
-      h(RcFileUpload, {
+      h(NcFileUpload, {
         accept: 'text/csv, application/json; charset=UTF-8',
         onFilesAdded: (list) => added.push(...list),
         onError: (errs) => errors.push(...errs),
@@ -1444,7 +1444,7 @@ test('RcFileUpload: strips MIME parameters in accept matching', async () => {
       root,
     );
 
-    const zone = root.querySelector('.rc-file-upload-zone');
+    const zone = root.querySelector('.nc-file-upload-zone');
     zone.dispatchEvent({
       type: 'drop',
       dataTransfer: {
@@ -1465,12 +1465,12 @@ test('RcFileUpload: strips MIME parameters in accept matching', async () => {
   });
 });
 
-test('RcDatepicker: updateTime initializes null values at midnight (not wall-clock) and respects minDate (M-41)', async () => {
+test('NcDatepicker: updateTime initializes null values at midnight (not wall-clock) and respects minDate (M-41)', async () => {
   await withMockBrowser(({ root }) => {
     // 1. time mode with null value: increasing hour yields 01:00 (minutes stay 00 regardless of wall-clock time)
     const timeVal = signal(null);
     render(
-      h(RcDatepicker, {
+      h(NcDatepicker, {
         mode: 'time',
         value: timeVal,
         minuteStep: 15,
@@ -1478,7 +1478,7 @@ test('RcDatepicker: updateTime initializes null values at midnight (not wall-clo
       }),
       root,
     );
-    root.querySelector('.rc-datepicker-trigger').dispatchEvent({ type: 'click' });
+    root.querySelector('.nc-datepicker-trigger').dispatchEvent({ type: 'click' });
     root.querySelector('[aria-label="Increase hour"]').dispatchEvent({ type: 'click' });
     assert.equal(timeVal.value, '01:00', 'Null time +1 hour must initialize at 00:00 and emit 01:00');
     render(null, root);
@@ -1486,7 +1486,7 @@ test('RcDatepicker: updateTime initializes null values at midnight (not wall-clo
     // 2. time mode with null value: increasing minute yields 00:15 (hours stay 00 regardless of wall-clock time)
     const minOnlyVal = signal(null);
     render(
-      h(RcDatepicker, {
+      h(NcDatepicker, {
         mode: 'time',
         value: minOnlyVal,
         minuteStep: 15,
@@ -1494,7 +1494,7 @@ test('RcDatepicker: updateTime initializes null values at midnight (not wall-clo
       }),
       root,
     );
-    root.querySelector('.rc-datepicker-trigger').dispatchEvent({ type: 'click' });
+    root.querySelector('.nc-datepicker-trigger').dispatchEvent({ type: 'click' });
     root.querySelector('[aria-label="Increase minute"]').dispatchEvent({ type: 'click' });
     assert.equal(minOnlyVal.value, '00:15', 'Null time +15 minutes must initialize at 00:00 and emit 00:15');
     render(null, root);
@@ -1502,7 +1502,7 @@ test('RcDatepicker: updateTime initializes null values at midnight (not wall-clo
     // 3. datetime mode with null value and active future min bound: initializes at minDate midnight
     const dtMinVal = signal(null);
     render(
-      h(RcDatepicker, {
+      h(NcDatepicker, {
         mode: 'datetime',
         value: dtMinVal,
         min: '2099-05-10',
@@ -1510,19 +1510,19 @@ test('RcDatepicker: updateTime initializes null values at midnight (not wall-clo
       }),
       root,
     );
-    root.querySelector('.rc-datepicker-trigger').dispatchEvent({ type: 'click' });
+    root.querySelector('.nc-datepicker-trigger').dispatchEvent({ type: 'click' });
     root.querySelector('[aria-label="Increase hour"]').dispatchEvent({ type: 'click' });
     assert.equal(dtMinVal.value, '2099-05-10T01:00', 'Null datetime with future min must seed from minDate midnight');
     render(null, root);
   });
 });
 
-test('RcTree: handleRowKeyDown ignores keyboard events from interactive controls inside renderNode (M-43)', async () => {
+test('NcTree: handleRowKeyDown ignores keyboard events from interactive controls inside renderNode (M-43)', async () => {
   await withMockBrowser(({ root, document }) => {
     const selected = [];
     const checked = [];
     render(
-      h(RcTree, {
+      h(NcTree, {
         checkable: true,
         nodes: [
           { id: 'n1', label: 'Node 1' },
@@ -1559,7 +1559,7 @@ test('RcTree: handleRowKeyDown ignores keyboard events from interactive controls
       assert.ok(el);
       for (const key of ['ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'Enter', ' ']) {
         const notPrevented = el.dispatchEvent({ type: 'keydown', key });
-        assert.equal(notPrevented, true, `RcTree must not preventDefault "${key}" from ${el.className}`);
+        assert.equal(notPrevented, true, `NcTree must not preventDefault "${key}" from ${el.className}`);
       }
     }
     assert.equal(selected.length, 0);
@@ -1574,28 +1574,28 @@ test('RcTree: handleRowKeyDown ignores keyboard events from interactive controls
   });
 });
 
-test('RcAutocomplete: inherits field.required and coerces non-string option descriptions safely', async () => {
+test('NcAutocomplete: inherits field.required and coerces non-string option descriptions safely', async () => {
   const inheritedSsr = renderToString(
     h(
-      RcField,
+      NcField,
       { label: 'Region', required: true },
-      h(RcAutocomplete, { options: [{ value: 'eu', label: 'Europe', description: 42 }] }),
+      h(NcAutocomplete, { options: [{ value: 'eu', label: 'Europe', description: 42 }] }),
     ),
   );
   assert.match(inheritedSsr, /<input[^>]*required/);
 
   const overriddenSsr = renderToString(
     h(
-      RcField,
+      NcField,
       { label: 'Region', required: true },
-      h(RcAutocomplete, { required: false, options: ['Europe'] }),
+      h(NcAutocomplete, { required: false, options: ['Europe'] }),
     ),
   );
   assert.doesNotMatch(overriddenSsr, /<input[^>]*\brequired\b/);
 
   await withMockBrowser(({ root }) => {
     render(
-      h(RcAutocomplete, {
+      h(NcAutocomplete, {
         options: [
           { value: 'a', label: 'Alpha', description: 404 },
           { value: 'b', label: 'Beta', description: 0 },
@@ -1604,10 +1604,10 @@ test('RcAutocomplete: inherits field.required and coerces non-string option desc
       }),
       root,
     );
-    const input = root.querySelector('input.rc-input');
+    const input = root.querySelector('input.nc-input');
     input.value = '404';
     input.dispatchEvent({ type: 'input', target: input });
-    const opts = root.querySelectorAll('.rc-select-option');
+    const opts = root.querySelectorAll('.nc-select-option');
     assert.equal(opts.length, 1);
     assert.equal(opts[0].textContent, 'Alpha');
     render(null, root);

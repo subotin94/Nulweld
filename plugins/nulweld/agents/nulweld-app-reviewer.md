@@ -9,6 +9,21 @@ subagent: true
 tools:
   - read_file
   - run_command
+  - Read
+  - Grep
+  - Glob
+  - Bash
+  - mcp__nulweld__nulweld_docs
+  - mcp__nulweld__nulweld_ui_tokens
+  - mcp__nulweld__nulweld_workspace_graph
+  - mcp__nulweld__nulweld_audit
+  - mcp__nulweld__nulweld_live_introspect
+disallowedTools:
+  - write_file
+  - edit_file
+  - Write
+  - Edit
+  - NotebookEdit
 ---
 
 # Nulweld Application Reviewer (`nulweld-app-reviewer`)

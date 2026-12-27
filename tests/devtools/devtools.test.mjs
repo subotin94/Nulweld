@@ -847,7 +847,7 @@ describe('DevToolsModule — Live Introspection Manifest (/api/manifest.json)', 
     const app = await createServer(AppModule, { logger: { level: 'silent' } });
     try {
       const html = await (await app.fetch('/__devtools')).text();
-      assert.match(html, /class="rc-theme-dark"/);
+      assert.match(html, /class="nc-theme-dark"/);
 
       const manifest = await (await app.fetch('/__devtools/api/manifest.json')).json();
       assert.ok(manifest.routes.some((r) => r.controller === 'DevToolsController'));
@@ -878,7 +878,7 @@ describe('DevToolsModule — HTML Shell, Nulweld UI Assets & Path-Traversal Secu
       assert.match(csp, /frame-ancestors 'self'/);
 
       const html = await htmlRes.text();
-      assert.match(html, /class="rc-theme-default"/);
+      assert.match(html, /class="nc-theme-default"/);
       assert.match(html, /styles\/nulweld-styles\.css/);
       assert.match(html, /devtools\/client\/devtools\.css/);
       assert.match(html, /devtools\/client\/app\.js/);
@@ -891,24 +891,24 @@ describe('DevToolsModule — HTML Shell, Nulweld UI Assets & Path-Traversal Secu
       assert.equal(stylesRes.status, 200);
       assert.match(stylesRes.headers.get('content-type') || '', /text\/css/);
       const stylesCss = await stylesRes.text();
-      assert.ok(stylesCss.includes('.rc-theme-default'));
-      assert.ok(stylesCss.includes('.rc-theme-dark'));
+      assert.ok(stylesCss.includes('.nc-theme-default'));
+      assert.ok(stylesCss.includes('.nc-theme-dark'));
 
       // DevTools stylesheet uses CSS custom properties
       const dtCssRes = await app.fetch('/__devtools/assets/devtools/client/devtools.css');
       assert.equal(dtCssRes.status, 200);
       const dtCss = await dtCssRes.text();
       assert.ok(dtCss.includes('var(--background-basic-color-1)'));
-      assert.ok(dtCss.includes('.rc-theme-dark'));
+      assert.ok(dtCss.includes('.nc-theme-dark'));
 
-      // Client ESM modules & sibling @nulweld/web / @nulweld/ui
+      // Client ESM modules & sibling @nulweld/web / @nulweld/components
       for (const assetPath of [
         '/__devtools/assets/devtools/client/app.js',
         '/__devtools/assets/devtools/client/schema-form.js',
         '/__devtools/assets/devtools/client/snippets.js',
         '/__devtools/assets/devtools/client/graph-layout.js',
         '/__devtools/assets/core/index.js',
-        '/__devtools/assets/ui/index.js',
+        '/__devtools/assets/components/index.js',
         '/__devtools/client/app.js',
       ]) {
         const r = await app.fetch(assetPath);
@@ -2075,5 +2075,711 @@ describe('DevTools — Security & Client Hardening Regressions', () => {
     // 6. DevToolsService constructor accepts optional 3rd parameter `runtimeState?: { disabled: boolean }` in index.d.ts
     const dts = fs.readFileSync(path.join(DEVTOOLS_PKG_DIR, 'index.d.ts'), 'utf8');
     assert.match(dts, /constructor\([\s\S]*?runtimeState\?:\s*\{\s*disabled:\s*boolean\s*\}/);
+  });
+
+  it('[H-1] rewrites bare @nulweld/web and @nulweld/components ES module specifiers in served JS/MJS assets for standalone npm installs with exact GET/HEAD Content-Length and ETag', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-dt-h1-'));
+    const clientDir = path.join(tmpRoot, 'devtools-client');
+    const uiDir = path.join(tmpRoot, 'components');
+    const uiComponentsDir = path.join(uiDir, 'components');
+    const uiDeepDir = path.join(uiComponentsDir, 'deep');
+    const coreDir = path.join(tmpRoot, 'core');
+
+    fs.mkdirSync(clientDir, { recursive: true });
+    fs.mkdirSync(uiDeepDir, { recursive: true });
+    fs.mkdirSync(coreDir, { recursive: true });
+
+    // Simulated packed devtools/client/app.js (single/double quotes, static/re-export/side-effect/dynamic,
+    // comments, template/string literals, regex literals, and multi-byte UTF-8 glyphs)
+    const packedAppJs = [
+      `// Comment mentioning import { fake } from '@nulweld/web' must stay untouched`,
+      `/* Block comment: export * from "@nulweld/components" */`,
+      `import {`,
+      `  h,`,
+      `  createApp,`,
+      `} from '@nulweld/web';`,
+      `import {`,
+      `  NcButton,`,
+      `  NcInput,`,
+      `} from "@nulweld/components";`,
+      `import { signal } from '@nulweld/web/signals.js';`,
+      `import { nulweldComponents } from "@nulweld/components/services.js";`,
+      `import '@nulweld/web';`,
+      `export { NcButton } from '@nulweld/components';`,
+      `export * from "@nulweld/web";`,
+      `import { helper } from './schema-form.js';`,
+      `const re = /'/; import { computed } from '@nulweld/web';`,
+      `export const loadLazy = () => Promise.all([import('@nulweld/components'), import("@nulweld/web"), import(\`@nulweld/web\`)]);`,
+      `export const notDynamic = (obj) => obj.import('@nulweld/web');`,
+      `export const snippet = \`import { h } from '@nulweld/web';\\nimport { NcButton } from "@nulweld/components";\`;`,
+      `export const label = "Loading Nulweld Developer Portal… → from '@nulweld/web'";`,
+      '',
+    ].join('\n');
+
+    const packedUiIndex = `export * from './services.js';\nexport { h } from '@nulweld/web';\n`;
+    const packedUiServices = `import { signal, effect, createToken, inject } from '@nulweld/web';\nexport const ok = true;\n`;
+    const packedUiBasic = `export { signal } from "@nulweld/web";\n`;
+    const packedUiForm = `import { h } from '@nulweld/web';\nexport const Form = () => h('form');\n`;
+    const packedUiButton = `import { h } from '@nulweld/web';\nexport const NcButton = () => h('button', null, 'OK…');\n`;
+    const packedUiDeep = `import { h } from '@nulweld/web';\nexport const Deep = () => h('div');\n`;
+    const packedCoreIndex = `export const h = () => null;\n`;
+    const packedCoreVdom = `export { h } from '@nulweld/web';\n`;
+
+    fs.writeFileSync(path.join(clientDir, 'app.js'), packedAppJs, 'utf8');
+    fs.writeFileSync(path.join(uiDir, 'index.js'), packedUiIndex, 'utf8');
+    fs.writeFileSync(path.join(uiDir, 'services.js'), packedUiServices, 'utf8');
+    fs.writeFileSync(path.join(uiDir, 'basic-components.js'), packedUiBasic, 'utf8');
+    fs.writeFileSync(path.join(uiDir, 'form-data-components.js'), packedUiForm, 'utf8');
+    fs.writeFileSync(path.join(uiComponentsDir, 'button.js'), packedUiButton, 'utf8');
+    fs.writeFileSync(path.join(uiDeepDir, 'nested.mjs'), packedUiDeep, 'utf8');
+    fs.writeFileSync(path.join(coreDir, 'index.js'), packedCoreIndex, 'utf8');
+    fs.writeFileSync(path.join(coreDir, 'vdom.js'), packedCoreVdom, 'utf8');
+
+    const scopeMap = {
+      'devtools/client': clientDir,
+      client: clientDir,
+      components: uiDir,
+      core: coreDir,
+    };
+
+    try {
+      const fetchAsset = (rawUrl, subPath, method = 'GET', extraHeaders = {}) =>
+        serveDevToolsAssetResponse(
+          {
+            rawUrl,
+            url: new URL(rawUrl, 'http://localhost'),
+            method,
+            request: { headers: new Headers(extraHeaders) },
+          },
+          subPath,
+          scopeMap,
+        );
+
+      // 1. Canonical devtools/client/app.js under default & globalPrefix mounts
+      for (const reqUrl of [
+        '/__devtools/assets/devtools/client/app.js',
+        '/v2/__devtools/assets/devtools/client/app.js',
+        '/assets/devtools/client/app.js',
+      ]) {
+        const getRes = await fetchAsset(reqUrl, 'devtools/client/app.js', 'GET');
+        assert.equal(getRes.status, 200);
+        const body = await getRes.text();
+        const expectedLen = Buffer.byteLength(body, 'utf8');
+        assert.equal(Number(getRes.headers.get('content-length')), expectedLen);
+        assert.notEqual(expectedLen, Buffer.byteLength(packedAppJs, 'utf8'), 'Rewritten length must differ from raw disk size');
+
+        const headRes = await fetchAsset(reqUrl, 'devtools/client/app.js', 'HEAD');
+        assert.equal(headRes.status, 200);
+        assert.equal(await headRes.text(), '');
+        assert.equal(Number(headRes.headers.get('content-length')), expectedLen, 'HEAD Content-Length must match rewritten UTF-8 byte length');
+        assert.equal(headRes.headers.get('etag'), getRes.headers.get('etag'), 'HEAD and GET ETag must match');
+
+        // Conditional 304 matches rewritten ETag
+        const etag = getRes.headers.get('etag') || '';
+        const res304 = await fetchAsset(reqUrl, 'devtools/client/app.js', 'GET', { 'if-none-match': etag });
+        assert.equal(res304.status, 304);
+
+        // Verify all real ESM imports/re-exports/dynamic imports were rewritten
+        assert.ok(body.includes(`} from '../../core/index.js';`), 'Single-quoted static @nulweld/web must rewrite');
+        assert.ok(body.includes(`} from "../../components/index.js";`), 'Double-quoted static @nulweld/components must rewrite');
+        assert.ok(body.includes(`from '../../core/signals.js';`), 'Subpath @nulweld/web/* must rewrite');
+        assert.ok(body.includes(`from "../../components/services.js";`), 'Subpath @nulweld/components/* must rewrite');
+        assert.ok(body.includes(`import '../../core/index.js';`), 'Side-effect import must rewrite');
+        assert.ok(body.includes(`export { NcButton } from '../../components/index.js';`), 'Named re-export must rewrite');
+        assert.ok(body.includes(`export * from "../../core/index.js";`), 'Star re-export must rewrite');
+        assert.ok(body.includes(`const re = /'/; import { computed } from '../../core/index.js';`), 'Import after regex literal must rewrite');
+        assert.ok(
+          body.includes(`import('../../components/index.js'), import("../../core/index.js"), import(\`../../core/index.js\`)`),
+          'Dynamic import(...) with single/double/backtick quotes must rewrite',
+        );
+        assert.ok(body.includes(`import { helper } from './schema-form.js';`), 'Intra-package relative import must stay unchanged');
+
+        // Comments, strings, template literals, and method calls MUST NOT be corrupted
+        assert.ok(body.includes(`// Comment mentioning import { fake } from '@nulweld/web' must stay untouched`));
+        assert.ok(body.includes(`/* Block comment: export * from "@nulweld/components" */`));
+        assert.ok(body.includes(`obj.import('@nulweld/web')`));
+        assert.ok(body.includes(`const snippet = \`import { h } from '@nulweld/web';\\nimport { NcButton } from "@nulweld/components";\`;`));
+        assert.ok(body.includes(`"Loading Nulweld Developer Portal… → from '@nulweld/web'"`));
+
+        // Verify resolved browser URLs point to valid asset paths for this mount prefix
+        const baseAssetPrefix = reqUrl.slice(0, reqUrl.indexOf('/devtools/client/app.js'));
+        assert.equal(new URL('../../core/index.js', `http://localhost${reqUrl}`).pathname, `${baseAssetPrefix}/core/index.js`);
+        assert.equal(new URL('../../components/index.js', `http://localhost${reqUrl}`).pathname, `${baseAssetPrefix}/components/index.js`);
+      }
+
+      // 2. Legacy alias `/<basePath>/client/app.js` rewrites to `../assets/core/index.js` & `../assets/components/index.js`
+      const legacyGet = await fetchAsset('/__devtools/client/app.js', 'client/app.js', 'GET');
+      const legacyBody = await legacyGet.text();
+      const legacyLen = Buffer.byteLength(legacyBody, 'utf8');
+      assert.equal(legacyGet.status, 200);
+      assert.equal(Number(legacyGet.headers.get('content-length')), legacyLen);
+      assert.ok(legacyBody.includes(`} from '../assets/core/index.js';`));
+      assert.ok(legacyBody.includes(`} from "../assets/components/index.js";`));
+      assert.equal(new URL('../assets/core/index.js', 'http://localhost/__devtools/client/app.js').pathname, '/__devtools/assets/core/index.js');
+      assert.equal(new URL('../assets/components/index.js', 'http://localhost/__devtools/client/app.js').pathname, '/__devtools/assets/components/index.js');
+
+      const legacyHead = await fetchAsset('/__devtools/client/app.js', 'client/app.js', 'HEAD');
+      assert.equal(legacyHead.status, 200);
+      assert.equal(Number(legacyHead.headers.get('content-length')), legacyLen);
+      assert.equal(legacyHead.headers.get('etag'), legacyGet.headers.get('etag'));
+
+      // Direct /assets/client/app.js resolves within /assets/ -> ../core/index.js
+      const assetsClientGet = await fetchAsset('/__devtools/assets/client/app.js', 'client/app.js', 'GET');
+      const assetsClientBody = await assetsClientGet.text();
+      assert.ok(assetsClientBody.includes(`} from '../core/index.js';`));
+      assert.ok(assetsClientBody.includes(`} from "../components/index.js";`));
+      assert.notEqual(assetsClientGet.headers.get('etag'), legacyGet.headers.get('etag'));
+
+      // 3. @nulweld/components root files -> ../core/index.js
+      for (const uiFile of ['components/index.js', 'components/services.js', 'components/basic-components.js', 'components/form-data-components.js']) {
+        const res = await fetchAsset(`/__devtools/assets/${uiFile}`, uiFile, 'GET');
+        assert.equal(res.status, 200);
+        const text = await res.text();
+        assert.ok(
+          text.includes(`'../core/index.js'`) || text.includes(`"../core/index.js"`),
+          `Expected ${uiFile} to rewrite @nulweld/web -> ../core/index.js`,
+        );
+        assert.equal(text.includes('@nulweld/web'), false, `Zero bare @nulweld/web should remain in ${uiFile}`);
+        const head = await fetchAsset(`/__devtools/assets/${uiFile}`, uiFile, 'HEAD');
+        assert.equal(Number(head.headers.get('content-length')), Buffer.byteLength(text, 'utf8'));
+      }
+
+      // 4. @nulweld/components/components/*.js -> ../../core/index.js (and deeper nested .mjs -> ../../../core/index.js)
+      const btnGet = await fetchAsset('/__devtools/assets/components/components/button.js', 'components/components/button.js', 'GET');
+      const btnText = await btnGet.text();
+      assert.equal(btnGet.status, 200);
+      assert.ok(btnText.includes(`from '../../core/index.js';`));
+      assert.equal(Number(btnGet.headers.get('content-length')), Buffer.byteLength(btnText, 'utf8'));
+      const btnHead = await fetchAsset('/__devtools/assets/components/components/button.js', 'components/components/button.js', 'HEAD');
+      assert.equal(Number(btnHead.headers.get('content-length')), Buffer.byteLength(btnText, 'utf8'));
+
+      const deepGet = await fetchAsset('/__devtools/assets/components/components/deep/nested.mjs', 'components/components/deep/nested.mjs', 'GET');
+      const deepText = await deepGet.text();
+      assert.equal(deepGet.status, 200);
+      assert.ok(deepText.includes(`from '../../../core/index.js';`));
+
+      // 5. Same-directory core/vdom.js -> ./index.js (valid browser relative URL, never bare "index.js")
+      const coreVdomGet = await fetchAsset('/__devtools/assets/core/vdom.js', 'core/vdom.js', 'GET');
+      const coreVdomText = await coreVdomGet.text();
+      assert.ok(coreVdomText.includes(`from './index.js';`));
+
+      // 6. Strict CSP & zero inline scripts invariant remains intact
+      const html = renderDevToolsHtml({ basePath: '/__devtools' });
+      assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>/i);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('[M-18] styles select.nc-input and select.nc-input.nc-input-sm using only @nulweld/styles tokens with zero hardcoded colors and danger error state', () => {
+    const devtoolsCss = fs.readFileSync(path.join(DEVTOOLS_PKG_DIR, 'client/devtools.css'), 'utf8');
+    const tokensCss = fs.readFileSync(path.resolve(DEVTOOLS_PKG_DIR, '../styles/tokens.css'), 'utf8');
+
+    // Collect every CSS custom property defined in @nulweld/styles/tokens.css
+    const definedTokens = new Set();
+    for (const m of tokensCss.matchAll(/(--[a-zA-Z0-9-]+)\s*:/g)) {
+      definedTokens.add(m[1]);
+    }
+    assert.ok(definedTokens.size > 500, 'Expected tokens.css to define design tokens');
+
+    // Strip CSS comments before checking rules & color literals
+    const strippedCss = devtoolsCss.replace(/\/\*[\s\S]*?\*\//g, '');
+
+    // Must define rules for select.nc-input, .nc-input-sm, focus/focus-visible, and danger error state
+    assert.match(strippedCss, /select\.nc-input\s*\{/);
+    assert.match(strippedCss, /select\.nc-input\.nc-input-sm\s*\{/);
+    assert.match(strippedCss, /select\.nc-input:focus(?::not\(:disabled\))?/);
+    assert.match(strippedCss, /select\.nc-input:focus-visible(?::not\(:disabled\))?/);
+    assert.match(strippedCss, /select\.nc-input\.nc-input-danger\b/);
+
+    // Every var(--...) token referenced in devtools.css must exist in tokens.css
+    const missingTokens = [];
+    for (const m of strippedCss.matchAll(/var\(\s*(--[a-zA-Z0-9-]+)\s*(?:,|\))/g)) {
+      if (!definedTokens.has(m[1])) {
+        missingTokens.push(m[1]);
+      }
+    }
+    assert.deepEqual(missingTokens, [], `devtools.css references undefined tokens: ${missingTokens.join(', ')}`);
+
+    // Zero hardcoded hex/rgb/rgba/hsl/hsla color literals in devtools.css
+    assert.doesNotMatch(
+      strippedCss,
+      /#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(|\bhsla?\s*\(/i,
+      'devtools.css must use ONLY @nulweld/styles CSS custom properties (zero hardcoded colors)',
+    );
+
+    // SchemaFieldControl renders <select> with nc-input-danger & aria-invalid="true" when error is present,
+    // and clean nc-input nc-input-sm when valid
+    const selectSchemaManifest = {
+      meta: { title: 'Select Styling Test', basePath: '/__devtools', environment: 'test' },
+      personas: [],
+      routes: [
+        {
+          id: 'GET:/api/select-test',
+          module: 'AppModule',
+          controller: 'SelectController',
+          handler: 'list',
+          method: 'GET',
+          path: '/',
+          fullPath: '/api/select-test',
+          status: 200,
+          isPublic: true,
+          roles: [],
+          permissions: [],
+          anyPermissions: [],
+          guards: [],
+          interceptors: [],
+          pipes: [],
+          filters: [],
+          tags: [],
+          schemas: {
+            params: null,
+            query: s
+              .object({
+                requiredStatus: s.enum(['draft', 'paid']),
+                requiredActive: s.boolean(),
+                optionalMode: s.enum(['fast', 'slow']).optional(),
+              })
+              .describeSchema(),
+            body: null,
+            headers: null,
+            response: null,
+          },
+        },
+      ],
+      routeGroups: [],
+      orm: { connected: false, entities: [], relations: [], migrations: { available: false, applied: [], pending: [], total: 0, upToDate: true } },
+      di: { rootModule: 'AppModule', modules: [], edges: [], summary: { moduleCount: 0, globalModuleCount: 0, providerCount: 0, controllerCount: 0, scopes: {} } },
+    };
+
+    const rendered = renderToString(h(DevToolsApp, { initialManifest: selectSchemaManifest, initialTab: 'api' }));
+    const selectTags = rendered.match(/<select\b[^>]*>/g) || [];
+    assert.equal(selectTags.length, 3, `Expected 3 <select> controls (2 required errored + 1 optional valid), got ${selectTags.length}`);
+    assert.match(selectTags[0], /class="nc-input nc-input-sm nc-input-danger"/);
+    assert.match(selectTags[0], /aria-invalid="true"/);
+    assert.match(selectTags[1], /class="nc-input nc-input-sm nc-input-danger"/);
+    assert.match(selectTags[1], /aria-invalid="true"/);
+    assert.match(selectTags[2], /class="nc-input nc-input-sm"/);
+    assert.doesNotMatch(selectTags[2], /nc-input-danger/);
+    assert.doesNotMatch(selectTags[2], /aria-invalid="true"/);
+  });
+
+  it('[M-20] caches rewritten JS/MJS assets with bounded LRU eviction and handles readFile ENOENT TOCTOU as 404', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-dt-m20-'));
+    const clientDir = path.join(tmpRoot, 'client');
+    const coreDir = path.join(tmpRoot, 'core');
+    fs.mkdirSync(clientDir, { recursive: true });
+    fs.mkdirSync(coreDir, { recursive: true });
+
+    const appFile = path.join(clientDir, 'cached-app.js');
+    const cssFile = path.join(clientDir, 'cached.css');
+    fs.writeFileSync(appFile, `import { h } from '@nulweld/web';\nexport const v = 1;\n`, 'utf8');
+    fs.writeFileSync(cssFile, `.dt-test { color: var(--text-basic-color); }\n`, 'utf8');
+    fs.writeFileSync(path.join(coreDir, 'index.js'), 'export const h = () => null;\n', 'utf8');
+
+    const scopeMap = {
+      'devtools/client': clientDir,
+      client: clientDir,
+      core: coreDir,
+    };
+
+    const fetchAsset = (rawUrl, subPath, method = 'GET', extraHeaders = {}) =>
+      serveDevToolsAssetResponse(
+        {
+          rawUrl,
+          url: new URL(rawUrl, 'http://localhost'),
+          method,
+          request: { headers: new Headers(extraHeaders) },
+        },
+        subPath,
+        scopeMap,
+      );
+
+    const origReadFile = fs.promises.readFile;
+    /** @type {Map<string, number>} */
+    const readCounts = new Map();
+    let forceEnoentFor = /** @type {string | null} */ (null);
+
+    try {
+      fs.promises.readFile = async function patchedReadFile(filePath, ...rest) {
+        const key = String(filePath);
+        if (forceEnoentFor && key === forceEnoentFor) {
+          const err = /** @type {any} */ (new Error(`ENOENT: ${key}`));
+          err.code = 'ENOENT';
+          throw err;
+        }
+        readCounts.set(key, (readCounts.get(key) || 0) + 1);
+        return origReadFile.call(this, filePath, ...rest);
+      };
+
+      const reqUrl = '/__devtools/assets/devtools/client/cached-app.js';
+      const subPath = 'devtools/client/cached-app.js';
+
+      // 1. Cold GET reads once and rewrites
+      const r1 = await fetchAsset(reqUrl, subPath, 'GET');
+      assert.equal(r1.status, 200);
+      const body1 = await r1.text();
+      const etag1 = r1.headers.get('etag') || '';
+      assert.ok(body1.includes(`from '../../core/index.js';`));
+      assert.ok(etag1.startsWith('W/"'));
+      assert.equal(readCounts.get(appFile), 1, 'Initial cold GET should read file once');
+
+      // 2. Warm GET, HEAD, and conditional 304 must hit cache with 0 extra readFile calls
+      const r2 = await fetchAsset(reqUrl, subPath, 'GET');
+      assert.equal(r2.status, 200);
+      assert.equal(await r2.text(), body1);
+      assert.equal(r2.headers.get('etag'), etag1);
+      assert.equal(Number(r2.headers.get('content-length')), Buffer.byteLength(body1, 'utf8'));
+
+      const rHead = await fetchAsset(reqUrl, subPath, 'HEAD');
+      assert.equal(rHead.status, 200);
+      assert.equal(await rHead.text(), '');
+      assert.equal(rHead.headers.get('etag'), etag1);
+      assert.equal(Number(rHead.headers.get('content-length')), Buffer.byteLength(body1, 'utf8'));
+
+      const r304 = await fetchAsset(reqUrl, subPath, 'GET', { 'if-none-match': etag1 });
+      assert.equal(r304.status, 304);
+      assert.equal(r304.headers.get('etag'), etag1);
+
+      assert.equal(readCounts.get(appFile), 1, 'Warm GET/HEAD/304 must skip readFile and rewrite/hash');
+
+      // 3. Updating file size/mtime invalidates cache entry cleanly
+      const updatedSrc = `import { h } from '@nulweld/web';\nexport const v = 2222;\n`;
+      fs.writeFileSync(appFile, updatedSrc, 'utf8');
+      const rUpdated = await fetchAsset(reqUrl, subPath, 'GET');
+      assert.equal(rUpdated.status, 200);
+      const bodyUpdated = await rUpdated.text();
+      assert.ok(bodyUpdated.includes('export const v = 2222;'));
+      assert.notEqual(rUpdated.headers.get('etag'), etag1);
+      assert.equal(readCounts.get(appFile), 2, 'Modified file must invalidate cache and re-read');
+
+      // 4. Bounded eviction: serving 130 distinct JS files evicts oldest entry (`cached-app.js`)
+      for (let i = 0; i < 130; i++) {
+        const name = `evict-${i}.js`;
+        fs.writeFileSync(path.join(clientDir, name), `import { h } from '@nulweld/web';\nexport const n = ${i};\n`, 'utf8');
+        const res = await fetchAsset(`/__devtools/assets/devtools/client/${name}`, `devtools/client/${name}`, 'GET');
+        assert.equal(res.status, 200);
+      }
+      const rAfterEvict = await fetchAsset(reqUrl, subPath, 'GET');
+      assert.equal(rAfterEvict.status, 200);
+      assert.equal(readCounts.get(appFile), 3, 'Oldest entry must be evicted once cache exceeds max entries');
+
+      // 5. TOCTOU ENOENT between stat() and readFile() returns 404 (not 500) for both JS and non-JS assets
+      const toctouJs = path.join(clientDir, 'toctou.js');
+      fs.writeFileSync(toctouJs, `import { h } from '@nulweld/web';\n`, 'utf8');
+      forceEnoentFor = toctouJs;
+      const js404 = await fetchAsset('/__devtools/assets/devtools/client/toctou.js', 'devtools/client/toctou.js', 'GET');
+      assert.equal(js404.status, 404);
+      assert.equal(js404.headers.get('x-content-type-options'), 'nosniff');
+
+      forceEnoentFor = cssFile;
+      const css404 = await fetchAsset('/__devtools/assets/devtools/client/cached.css', 'devtools/client/cached.css', 'GET');
+      assert.equal(css404.status, 404);
+      assert.equal(css404.headers.get('x-content-type-options'), 'nosniff');
+    } finally {
+      fs.promises.readFile = origReadFile;
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('[M-21] tokenizes regex literals starting template interpolations, ignores non-import object/export keys, and rewrites `import from from`', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-dt-m21-'));
+    const clientDir = path.join(tmpRoot, 'client');
+    const coreDir = path.join(tmpRoot, 'core');
+    const compDir = path.join(tmpRoot, 'components');
+    fs.mkdirSync(clientDir, { recursive: true });
+    fs.mkdirSync(coreDir, { recursive: true });
+    fs.mkdirSync(compDir, { recursive: true });
+
+    const edgeCaseJs = [
+      // 1. Regex literals starting template interpolations (quotes, backticks, braces, char classes)
+      `const tplRegexes = \`\${/'/} \${/"/} \${/\`/} \${/}/} \${/[/]/}\`;`,
+      `import { h } from '@nulweld/web';`,
+      `const divAfterTpl = \`\${1}\` / 2;`,
+      // 2. Object property `import:` + adjacent template interpolations must NOT falsely match static import
+      `const obj = { import: \`\${from} \${'@nulweld/web'}\` };`,
+      `const keepObj = { import: \`\${from} \${"@nulweld/components"}\` };`,
+      // 3. Export clause mentioning `import` followed by newline (ASI) + interpolated template must NOT corrupt string
+      `export { import as exportedImport }`,
+      `const afterExport = \`\${from} \${'@nulweld/web'}\`;`,
+      // 4. Default/namespace bindings named `from` must rewrite cleanly
+      `import from from '@nulweld/web';`,
+      `import from, { signal } from '@nulweld/web';`,
+      `import * as from from '@nulweld/components';`,
+      // 5. Dynamic import with interpolated template stays untouched while static template & nested dynamic import rewrite
+      `const dynSkip = (x) => import(\`@nulweld/\${x}\`);`,
+      `const dynStatic = () => import(\`@nulweld/web\`);`,
+      `const dynNested = async () => \`\${await import('@nulweld/components')}\`;`,
+      '',
+    ].join('\n');
+
+    fs.writeFileSync(path.join(clientDir, 'edge.js'), edgeCaseJs, 'utf8');
+    fs.writeFileSync(path.join(coreDir, 'index.js'), 'export const h = () => null;\n', 'utf8');
+    fs.writeFileSync(path.join(compDir, 'index.js'), 'export const NcButton = () => null;\n', 'utf8');
+
+    const scopeMap = {
+      'devtools/client': clientDir,
+      core: coreDir,
+      components: compDir,
+    };
+
+    try {
+      const res = await serveDevToolsAssetResponse(
+        {
+          rawUrl: '/__devtools/assets/devtools/client/edge.js',
+          url: new URL('http://localhost/__devtools/assets/devtools/client/edge.js'),
+          method: 'GET',
+          request: { headers: new Headers() },
+        },
+        'devtools/client/edge.js',
+        scopeMap,
+      );
+      assert.equal(res.status, 200);
+      const out = await res.text();
+
+      // Regex starting `${/.../}` did not desync subsequent static import
+      assert.ok(out.includes(`const tplRegexes = \`\${/'/} \${/"/} \${/\`/} \${/}/} \${/[/]/}\`;`));
+      assert.ok(out.includes(`import { h } from '../../core/index.js';`));
+      assert.ok(out.includes(`const divAfterTpl = \`\${1}\` / 2;`));
+
+      // Runtime strings inside `{ import: `${from} ${'@nulweld/web'}` }` and after `export { import as ... }` preserved untouched
+      assert.ok(out.includes(`const obj = { import: \`\${from} \${'@nulweld/web'}\` };`), 'Object literal `import:` template data string must not be corrupted');
+      assert.ok(out.includes(`const keepObj = { import: \`\${from} \${"@nulweld/components"}\` };`), 'Double-quoted template data string must not be corrupted');
+      assert.ok(out.includes(`const afterExport = \`\${from} \${'@nulweld/web'}\`;`), 'Template after export { import as ... } must not be corrupted');
+
+      // `import from from ...` variants all rewritten cleanly
+      assert.ok(out.includes(`import from from '../../core/index.js';`), '`import from from` must rewrite');
+      assert.ok(out.includes(`import from, { signal } from '../../core/index.js';`), '`import from, { signal } from` must rewrite');
+      assert.ok(out.includes(`import * as from from '../../components/index.js';`), '`import * as from from` must rewrite');
+
+      // Dynamic import template handling preserved
+      assert.ok(out.includes(`const dynSkip = (x) => import(\`@nulweld/\${x}\`);`), 'Interpolated dynamic import must not rewrite');
+      assert.ok(out.includes(`const dynStatic = () => import(\`../../core/index.js\`);`), 'Static template dynamic import must rewrite');
+      assert.ok(out.includes(`const dynNested = async () => \`\${await import('../../components/index.js')}\`;`), 'Dynamic import inside template interpolation must rewrite');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('[L-11] rewrites \\x/\\u-escaped bare specifiers and escapes CR/LF/LS/PS line terminators when re-emitting rewritten specifiers', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-dt-l11-'));
+    const clientDir = path.join(tmpRoot, 'client');
+    const coreDir = path.join(tmpRoot, 'core');
+    const compDir = path.join(tmpRoot, 'components');
+    fs.mkdirSync(clientDir, { recursive: true });
+    fs.mkdirSync(coreDir, { recursive: true });
+    fs.mkdirSync(compDir, { recursive: true });
+
+    // File 1: Contains NO literal `@nulweld/web` or `@nulweld/components` — only `\x` / `\u` escaped specifiers
+    const escapedSpecJs = [
+      `import { h } from '@nulweld/\\x77eb';`,
+      `import { NcButton } from "@nulweld/\\u0063omponents";`,
+      `import { signal } from '\\x40nulweld/\\u{77}eb';`,
+      `export const lazy = () => import(\`@nulweld/\\x77eb\`);`,
+      '',
+    ].join('\n');
+
+    // File 2: Specifier query/hash suffixes containing decoded CR, LF, U+2028, U+2029 escapes
+    const lineTermJs = [
+      `import { a } from '@nulweld/web?v=1\\r\\n2\\u20283\\u20294';`,
+      `import { b } from "@nulweld/components#s=1\\r\\n2\\u20283\\u20294";`,
+      `export const c = () => import(\`@nulweld/web?t=1\\r\\n2\\u20283\\u20294\`);`,
+      '',
+    ].join('\n');
+
+    fs.writeFileSync(path.join(clientDir, 'escaped.js'), escapedSpecJs, 'utf8');
+    fs.writeFileSync(path.join(clientDir, 'lineterm.js'), lineTermJs, 'utf8');
+    fs.writeFileSync(path.join(coreDir, 'index.js'), 'export const h = () => null;\n', 'utf8');
+    fs.writeFileSync(path.join(compDir, 'index.js'), 'export const NcButton = () => null;\n', 'utf8');
+
+    const scopeMap = {
+      'devtools/client': clientDir,
+      core: coreDir,
+      components: compDir,
+    };
+
+    try {
+      const resEsc = await serveDevToolsAssetResponse(
+        {
+          rawUrl: '/__devtools/assets/devtools/client/escaped.js',
+          url: new URL('http://localhost/__devtools/assets/devtools/client/escaped.js'),
+          method: 'GET',
+          request: { headers: new Headers() },
+        },
+        'devtools/client/escaped.js',
+        scopeMap,
+      );
+      assert.equal(resEsc.status, 200);
+      const outEsc = await resEsc.text();
+      assert.ok(outEsc.includes(`import { h } from '../../core/index.js';`), '\\x-escaped @nulweld/web must rewrite');
+      assert.ok(outEsc.includes(`import { NcButton } from "../../components/index.js";`), '\\u-escaped @nulweld/components must rewrite');
+      assert.ok(outEsc.includes(`import { signal } from '../../core/index.js';`), 'Leading \\x40 + \\u{77} specifier must rewrite');
+      assert.ok(outEsc.includes(`import(\`../../core/index.js\`)`), 'Template \\x-escaped dynamic import must rewrite');
+
+      const resLt = await serveDevToolsAssetResponse(
+        {
+          rawUrl: '/__devtools/assets/devtools/client/lineterm.js',
+          url: new URL('http://localhost/__devtools/assets/devtools/client/lineterm.js'),
+          method: 'GET',
+          request: { headers: new Headers() },
+        },
+        'devtools/client/lineterm.js',
+        scopeMap,
+      );
+      assert.equal(resLt.status, 200);
+      const outLt = await resLt.text();
+      assert.ok(outLt.includes(`import { a } from '../../core/index.js?v=1\\r\\n2\\u20283\\u20294';`));
+      assert.ok(outLt.includes(`import { b } from "../../components/index.js#s=1\\r\\n2\\u20283\\u20294";`));
+      assert.ok(outLt.includes(`import(\`../../core/index.js?t=1\\r\\n2\\u20283\\u20294\`)`));
+      // Zero unescaped CR, U+2028, or U+2029 emitted anywhere, and exact line count preserved (3 statements + trailing newline)
+      assert.equal(outLt.includes('\r'), false, 'No raw CR may be emitted in rewritten JS');
+      assert.equal(outLt.includes('\u2028'), false, 'No raw U+2028 may be emitted in rewritten JS');
+      assert.equal(outLt.includes('\u2029'), false, 'No raw U+2029 may be emitted in rewritten JS');
+      assert.equal(outLt.split('\n').length, 4, 'No raw LF may break single-line import statements');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('[L-12] rejects trailing slashes and repeated slashes in DevTools asset paths with 404', async () => {
+    // 1. Direct resolveDevToolsAsset rejections
+    for (const badSubPath of [
+      'devtools/client/app.js/',
+      'devtools/client//app.js',
+      'devtools/client/sub//app.js',
+      '//devtools/client/app.js',
+      'client/app.js/',
+      'client//app.js',
+    ]) {
+      const res = resolveDevToolsAsset(badSubPath);
+      assert.equal(res.ok, false, `Expected resolveDevToolsAsset("${badSubPath}") to fail`);
+      assert.equal(res.status, 404, `Expected 404 for "${badSubPath}", got ${res.status}`);
+    }
+
+    // 2. Direct serveDevToolsAssetResponse rejections
+    const directSlash = await serveDevToolsAssetResponse(
+      { rawUrl: '/__devtools/assets/devtools/client/app.js/', method: 'GET', request: { headers: new Headers() } },
+      'devtools/client/app.js/',
+    );
+    assert.equal(directSlash.status, 404);
+
+    const directDouble = await serveDevToolsAssetResponse(
+      { rawUrl: '/__devtools/assets/devtools/client//app.js', method: 'GET', request: { headers: new Headers() } },
+      'devtools/client//app.js',
+    );
+    assert.equal(directDouble.status, 404);
+
+    // 3. Full HTTP router end-to-end (must return 404 even after router normalizePath collapses slashes)
+    const AppModule = buildSampleAppModule({ enabled: true });
+    const app = await createServer(AppModule, { logger: { level: 'silent' } });
+    try {
+      for (const badUrl of [
+        '/__devtools/assets/devtools/client/app.js/',
+        '/__devtools/assets/devtools/client//app.js',
+        '/__devtools/assets//devtools/client/app.js',
+        '/__devtools/client/app.js/',
+        '/__devtools/client//app.js',
+        '/__devtools/assets/devtools/client/app.js/?v=1',
+      ]) {
+        const res = await app.fetch(badUrl);
+        assert.equal(res.status, 404, `Expected 404 for non-canonical URL "${badUrl}", got ${res.status}`);
+      }
+
+      // Canonical URLs continue returning 200 OK
+      assert.equal((await app.fetch('/__devtools/assets/devtools/client/app.js')).status, 200);
+      assert.equal((await app.fetch('/__devtools/client/app.js')).status, 200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('[L-13] wires deterministic id/forId, required, and aria-describedby on SchemaFieldControl native <select> elements', () => {
+    const a11yManifest = {
+      meta: { title: 'A11y Select Test', basePath: '/__devtools', environment: 'test' },
+      personas: [],
+      routes: [
+        {
+          id: 'POST:/api/a11y-select',
+          module: 'AppModule',
+          controller: 'A11yController',
+          handler: 'create',
+          method: 'POST',
+          path: '/',
+          fullPath: '/api/a11y-select',
+          status: 201,
+          isPublic: true,
+          roles: [],
+          permissions: [],
+          anyPermissions: [],
+          guards: [],
+          interceptors: [],
+          pipes: [],
+          filters: [],
+          tags: [],
+          schemas: {
+            params: null,
+            query: s
+              .object({
+                status: s.enum(['draft', 'paid']),
+                active: s.boolean(),
+                hintedMode: s.enum(['fast', 'slow']).optional().describe('Execution speed'),
+                bareFlag: s.boolean().optional(),
+              })
+              .describeSchema(),
+            body: s
+              .object({
+                status: s.enum(['draft', 'paid']).default('draft'),
+              })
+              .describeSchema(),
+            headers: null,
+            response: null,
+          },
+        },
+      ],
+      routeGroups: [],
+      orm: { connected: false, entities: [], relations: [], migrations: { available: false, applied: [], pending: [], total: 0, upToDate: true } },
+      di: { rootModule: 'AppModule', modules: [], edges: [], summary: { moduleCount: 0, globalModuleCount: 0, providerCount: 0, controllerCount: 0, scopes: {} } },
+    };
+
+    const html = renderToString(h(DevToolsApp, { initialManifest: a11yManifest, initialTab: 'api' }));
+    const selectTags = html.match(/<select\b[^>]*>/g) || [];
+    assert.equal(selectTags.length, 5, `Expected 5 <select> elements (4 query + 1 body), got ${selectTags.length}`);
+
+    // 1. Required errored enum select (`query.status`)
+    assert.match(selectTags[0], /\bid="dt-field-query-status"/);
+    assert.match(selectTags[0], /\brequired\b/);
+    assert.match(selectTags[0], /\baria-invalid="true"/);
+    assert.match(selectTags[0], /\baria-describedby="dt-field-query-status-error"/);
+    assert.ok(html.includes('for="dt-field-query-status"'), 'Label for must match enum select id');
+    assert.ok(html.includes('id="dt-field-query-status-error"'), 'Error span id must match aria-describedby');
+
+    // 2. Required errored boolean select (`query.active`)
+    assert.match(selectTags[1], /\bid="dt-field-query-active"/);
+    assert.match(selectTags[1], /\brequired\b/);
+    assert.match(selectTags[1], /\baria-invalid="true"/);
+    assert.match(selectTags[1], /\baria-describedby="dt-field-query-active-error"/);
+    assert.ok(html.includes('for="dt-field-query-active"'), 'Label for must match boolean select id');
+    assert.ok(html.includes('id="dt-field-query-active-error"'), 'Boolean error span id must match aria-describedby');
+
+    // 3. Optional valid enum select with hint (`query.hintedMode`)
+    assert.match(selectTags[2], /\bid="dt-field-query-hintedMode"/);
+    assert.doesNotMatch(selectTags[2], /\brequired\b/);
+    assert.doesNotMatch(selectTags[2], /\baria-invalid=/);
+    assert.match(selectTags[2], /\baria-describedby="dt-field-query-hintedMode-hint"/);
+    assert.ok(html.includes('for="dt-field-query-hintedMode"'));
+    assert.ok(html.includes('id="dt-field-query-hintedMode-hint"'));
+
+    // 4. Optional valid boolean select without hint (`query.bareFlag`) -> no dangling aria-describedby
+    assert.match(selectTags[3], /\bid="dt-field-query-bareFlag"/);
+    assert.doesNotMatch(selectTags[3], /\brequired\b/);
+    assert.doesNotMatch(selectTags[3], /\baria-describedby=/);
+    assert.ok(html.includes('for="dt-field-query-bareFlag"'));
+
+    // 5. Same field name `status` in `body` section gets a distinct id (`dt-field-body-status`) + default hint
+    assert.match(selectTags[4], /\bid="dt-field-body-status"/);
+    assert.doesNotMatch(selectTags[4], /\brequired\b/);
+    assert.match(selectTags[4], /\baria-describedby="dt-field-body-status-hint"/);
+    assert.ok(html.includes('for="dt-field-body-status"'));
+    assert.ok(html.includes('id="dt-field-body-status-hint"'));
   });
 });

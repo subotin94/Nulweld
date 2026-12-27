@@ -244,7 +244,7 @@ describe('TypeScript Declaration (.d.ts) Integrity & Export Parity', () => {
       'packages/server/decorators.d.ts',
       'packages/server/testing.d.ts',
       'packages/server/metadata.d.ts',
-      'packages/ui/index.d.ts',
+      'packages/components/index.d.ts',
       'packages/devtools/index.d.ts',
       'packages/admin/index.d.ts',
       'packages/cli/index.d.ts',

@@ -22,7 +22,7 @@ Group all findings into non-overlapping file fences so parallel subagents never 
 | `server` | `Server Framework Fixer` | `packages/server/*`, `tests/server/*` |
 | `cli` | `CLI & Packaging Fixer` | `packages/cli/*`, `scripts/pack-packages.mjs`, `tests/cli/*` |
 | `admin-devtools` | `Admin & DevTools Fixer` | `packages/admin/*`, `packages/devtools/*`, `tests/admin/*`, `tests/devtools/*` |
-| `ui-apps` | `UI & Apps Fixer` | `packages/ui/*`, `packages/styles/*`, `apps/*`, `libs/*`, `tests/ui/*`, `tests/fullstack/*` |
+| `ui-apps` | `UI & Apps Fixer` | `packages/components/*`, `packages/styles/*`, `apps/*`, `libs/*`, `tests/ui/*`, `tests/fullstack/*` |
 
 - Spawn subagents **only** for buckets that have findings.
 - If a fix has a cross-bucket dependency (for example, a new `packages/server` API consumed by `apps/erp-api` or `packages/cli`), run the provider bucket in **Wave 1** and the consumer bucket in **Wave 2** (or finish the cross-bucket glue yourself once Wave 1 completes).

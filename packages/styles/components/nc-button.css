@@ -1,0 +1,165 @@
+/* Nulweld Components (@nulweld/styles): nc-button.css */
+@layer nc.reset, nc.tokens, nc.base, nc.components;
+
+@layer nc.components {
+  [ncButton] {
+    --ncb-color: var(--button-filled-primary-background-color);
+    --ncb-color-hover: var(--button-filled-primary-hover-background-color);
+    --ncb-color-active: var(--button-filled-primary-active-background-color);
+    --ncb-text-on: var(--button-filled-primary-text-color);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--spacing-xs);
+    font-family: var(--button-font-family);
+    font-weight: var(--button-font-weight);
+    border: 1px solid transparent;
+    border-radius: var(--button-border-radius);
+    cursor: pointer;
+    text-decoration: none;
+    line-height: 1;
+    white-space: nowrap;
+    user-select: none;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    [ncButton] {
+      transition: background-color var(--transition-duration-fast) var(--transition-timing), border-color var(--transition-duration-fast) var(--transition-timing), box-shadow var(--transition-duration-fast) var(--transition-timing), color var(--transition-duration-fast) var(--transition-timing);
+    }
+  }
+  [ncButton]:focus-visible {
+    outline: var(--focus-ring-width) solid var(--button-focus-outline-color);
+    outline-offset: var(--focus-ring-offset);
+  }
+  [ncButton]:disabled, [ncButton][aria-disabled='true'] {
+    opacity: var(--button-disabled-opacity);
+    cursor: not-allowed;
+    pointer-events: none;
+  }
+  [ncButton].nc-button-loading {
+    cursor: progress;
+    pointer-events: none;
+  }
+  [ncButton].nc-button-loading:disabled {
+    opacity: 1;
+  }
+  [ncButton].nc-button-loading > nc-icon:first-of-type {
+    display: none;
+  }
+  [ncButton] .nc-button-spinner {
+    flex: none;
+    box-sizing: border-box;
+    width: 16px;
+    height: 16px;
+    margin: 2px;
+    border-radius: 50%;
+    border: 2px solid color-mix(in srgb, currentColor 25%, transparent);
+    border-top-color: currentColor;
+    animation: nc-button-spin 0.7s linear infinite;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    [ncButton] .nc-button-spinner {
+      animation-duration: 1.6s;
+    }
+  }
+  [ncButton] nc-spinner {
+    color: inherit;
+  }
+  [ncButton].nc-button-sm {
+    font-size: var(--button-sm-font-size);
+    padding: var(--button-sm-padding);
+    height: var(--button-sm-height);
+  }
+  [ncButton].nc-button-md {
+    font-size: var(--button-md-font-size);
+    padding: var(--button-md-padding);
+    height: var(--button-md-height);
+  }
+  [ncButton].nc-button-lg {
+    font-size: var(--button-lg-font-size);
+    padding: var(--button-lg-padding);
+    height: var(--button-lg-height);
+  }
+  [ncButton].nc-button-icon-only {
+    padding: 0;
+    aspect-ratio: 1;
+  }
+  [ncButton].nc-button-primary {
+    --ncb-color: var(--button-filled-primary-background-color);
+    --ncb-color-hover: var(--button-filled-primary-hover-background-color);
+    --ncb-color-active: var(--button-filled-primary-active-background-color);
+    --ncb-text-on: var(--button-filled-primary-text-color);
+  }
+  [ncButton].nc-button-secondary {
+    --ncb-color: var(--button-filled-secondary-background-color);
+    --ncb-color-hover: var(--button-filled-secondary-hover-background-color);
+    --ncb-color-active: var(--button-filled-secondary-active-background-color);
+    --ncb-text-on: var(--button-filled-secondary-text-color);
+  }
+  [ncButton].nc-button-danger {
+    --ncb-color: var(--button-filled-danger-background-color);
+    --ncb-color-hover: var(--button-filled-danger-hover-background-color);
+    --ncb-color-active: var(--button-filled-danger-active-background-color);
+    --ncb-text-on: var(--button-filled-danger-text-color);
+  }
+  [ncButton].nc-button-info {
+    --ncb-color: var(--button-filled-info-background-color);
+    --ncb-color-hover: var(--button-filled-info-hover-background-color);
+    --ncb-color-active: var(--button-filled-info-active-background-color);
+    --ncb-text-on: var(--button-filled-info-text-color);
+  }
+  [ncButton].nc-button-success {
+    --ncb-color: var(--button-filled-success-background-color);
+    --ncb-color-hover: var(--button-filled-success-hover-background-color);
+    --ncb-color-active: var(--button-filled-success-active-background-color);
+    --ncb-text-on: var(--button-filled-success-text-color);
+  }
+  [ncButton].nc-button-warning {
+    --ncb-color: var(--button-filled-warning-background-color);
+    --ncb-color-hover: var(--button-filled-warning-hover-background-color);
+    --ncb-color-active: var(--button-filled-warning-active-background-color);
+    --ncb-text-on: var(--button-filled-warning-text-color);
+  }
+  [ncButton].nc-button-filled {
+    background: var(--ncb-color);
+    color: var(--ncb-text-on);
+    border-color: transparent;
+  }
+  [ncButton].nc-button-filled:hover:not(:disabled):not([aria-disabled='true']) {
+    background: var(--ncb-color-hover);
+  }
+  [ncButton].nc-button-filled:active:not(:disabled):not([aria-disabled='true']) {
+    background: var(--ncb-color-active);
+  }
+  [ncButton].nc-button-outline {
+    background: transparent;
+    color: var(--ncb-color);
+    border-color: var(--ncb-color);
+  }
+  [ncButton].nc-button-outline:hover:not(:disabled):not([aria-disabled='true']) {
+    background: var(--ncb-color);
+    color: var(--ncb-text-on);
+    border-color: var(--ncb-color);
+  }
+  [ncButton].nc-button-outline:active:not(:disabled):not([aria-disabled='true']) {
+    background: var(--ncb-color-active);
+    color: var(--ncb-text-on);
+    border-color: var(--ncb-color-active);
+  }
+  [ncButton].nc-button-ghost {
+    background: transparent;
+    color: var(--ncb-color);
+    border-color: transparent;
+  }
+  [ncButton].nc-button-ghost:hover:not(:disabled):not([aria-disabled='true']) {
+    background: var(--button-ghost-hover-background-color);
+  }
+  [ncButton].nc-button-ghost:active:not(:disabled):not([aria-disabled='true']) {
+    background: var(--ncb-color);
+    color: var(--ncb-text-on);
+  }
+  @keyframes nc-button-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+}

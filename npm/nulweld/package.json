@@ -1,0 +1,47 @@
+{
+  "name": "nulweld",
+  "version": "0.1.0",
+  "description": "Zero-dependency, native-ESM full-stack web application framework CLI launcher (`npx nulweld ...`).",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "nulweld": "./bin.mjs"
+  },
+  "files": [
+    "bin.mjs",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "homepage": "https://nulweld.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_git/Nulweld",
+    "directory": "npm/nulweld"
+  },
+  "bugs": {
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_workitems"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "nulweld",
+    "framework",
+    "fullstack",
+    "signals",
+    "tsx",
+    "scss",
+    "orm",
+    "cli",
+    "zero-dependency",
+    "esm",
+    "node24"
+  ],
+  "dependencies": {},
+  "devDependencies": {},
+  "peerDependencies": {
+    "@nulweld/cli": "^0.1.0"
+  }
+}

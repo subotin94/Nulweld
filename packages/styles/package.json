@@ -1,7 +1,7 @@
 {
   "name": "@nulweld/styles",
   "version": "0.1.0",
-  "description": "Zero-dependency pure native CSS design system compiled directly from @resolve-components/theme SCSS source.",
+  "description": "Zero-dependency pure native CSS design system for Nulweld Components (775 Fluent Light & Dark tokens and cascade-layered stylesheets).",
   "type": "module",
   "license": "MIT",
   "sideEffects": [
@@ -19,7 +19,8 @@
     "./sync-manifest.json": "./sync-manifest.json",
     "./sync-styles.mjs": "./sync-styles.mjs",
     "./AGENTS.md": "./AGENTS.md",
-    "./README.md": "./README.md"
+    "./README.md": "./README.md",
+    "./package.json": "./package.json"
   },
   "files": [
     "nulweld-styles.css",
@@ -34,9 +35,8 @@
     "README.md"
   ],
   "keywords": [
-    "resolve",
     "nulweld",
-    "resolve-components",
+    "nulweld-components",
     "design-tokens",
     "css",
     "fluent",
@@ -47,6 +47,18 @@
   },
   "dependencies": {},
   "devDependencies": {},
+  "homepage": "https://nulweld.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_git/Nulweld",
+    "directory": "packages/styles"
+  },
+  "bugs": {
+    "url": "https://dev.azure.com/renie-tech/Nulweld/_workitems"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "peerDependencies": {
     "@nulweld/cli": "^0.1.0"
   },

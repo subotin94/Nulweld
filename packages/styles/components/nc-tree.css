@@ -1,0 +1,86 @@
+/* Nulweld Components (@nulweld/styles): nc-tree.css */
+@layer nc.reset, nc.tokens, nc.base, nc.components;
+
+@layer nc.components {
+  .nc-tree {
+    display: flex;
+    flex-direction: column;
+    font-family: var(--tree-font-family);
+    font-size: var(--tree-font-size);
+    color: var(--tree-text-color);
+    background: var(--tree-background);
+    border: 1px solid var(--tree-border-color);
+    border-radius: var(--tree-border-radius);
+    padding: var(--tree-padding);
+    overflow: hidden;
+  }
+  .nc-tree-node {
+    display: flex;
+    flex-direction: column;
+  }
+  .nc-tree-node-row {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+    min-height: var(--tree-row-height);
+    padding-top: 0.125rem;
+    padding-bottom: 0.125rem;
+    padding-right: 0.5rem;
+    border-radius: var(--tree-row-border-radius);
+    cursor: pointer;
+    user-select: none;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-tree-node-row {
+      transition: background var(--tree-transition-duration) var(--tree-transition-timing);
+    }
+  }
+  .nc-tree-node-row:hover:not(.nc-tree-node-disabled) {
+    background: var(--tree-row-hover-background);
+  }
+  .nc-tree-node-row:focus-visible {
+    outline: 2px solid var(--tree-focus-color);
+    outline-offset: -1px;
+  }
+  .nc-tree-node-selected {
+    background: var(--tree-row-selected-background) !important;
+    color: var(--tree-row-selected-color);
+  }
+  .nc-tree-node-disabled {
+    opacity: var(--tree-disabled-opacity);
+    cursor: not-allowed;
+    pointer-events: none;
+  }
+  .nc-tree-expand-btn {
+    flex-shrink: 0;
+  }
+  .nc-tree-node-leaf-spacer {
+    display: inline-flex;
+    flex-shrink: 0;
+    width: 2rem;
+    height: 2rem;
+  }
+  .nc-tree-chevron {
+    transform: rotate(-90deg);
+    color: var(--tree-icon-color);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .nc-tree-chevron {
+      transition: transform var(--tree-transition-duration) var(--tree-transition-timing);
+    }
+  }
+  .nc-tree-chevron-open {
+    transform: rotate(0deg);
+  }
+  .nc-tree-node-label {
+    flex: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 1.4;
+  }
+  .nc-tree-node-children {
+    display: flex;
+    flex-direction: column;
+  }
+}

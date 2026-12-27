@@ -1,0 +1,38 @@
+/* Nulweld Components (@nulweld/styles): nc-icon.css */
+@layer nc.reset, nc.tokens, nc.base, nc.components;
+
+@layer nc.components {
+  nc-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+    vertical-align: middle;
+    line-height: 1;
+  }
+  nc-icon svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  nc-icon.nc-icon-primary {
+    color: var(--color-primary-default);
+  }
+  nc-icon.nc-icon-secondary {
+    color: var(--button-filled-secondary-background-color);
+  }
+  nc-icon.nc-icon-success {
+    color: var(--color-success-default);
+  }
+  nc-icon.nc-icon-warning {
+    color: var(--color-warning-default);
+  }
+  nc-icon.nc-icon-danger {
+    color: var(--color-danger-default);
+  }
+  nc-icon.nc-icon-info {
+    color: var(--color-info-default);
+  }
+}

@@ -5,6 +5,7 @@ import type {
   ResolveApp,
   AnchorHTMLAttributes,
   ComponentType,
+  HeadInput,
   VNode,
   VNodeChild,
 } from '../core/index.js';
@@ -72,6 +73,8 @@ export type RouteGuard = (
   from: RouteState | null,
 ) => boolean | string | void | Promise<boolean | string | void>;
 
+export type RouteHeadResolver = HeadInput | ((route: RouteState) => HeadInput | null | undefined);
+
 export interface RouteConfig {
   path: string;
   name?: string;
@@ -82,6 +85,7 @@ export interface RouteConfig {
   beforeEnter?: RouteGuard;
   children?: RouteConfig[];
   meta?: Record<string, any>;
+  head?: RouteHeadResolver;
 }
 
 export interface RouterOptions {
@@ -89,7 +93,9 @@ export interface RouterOptions {
   base?: string;
   mode?: RouterMode;
   fallback?: ComponentType<any> | null;
+  fallbackHead?: RouteHeadResolver | null;
   initialPath?: string;
+  viewTransitions?: boolean;
 }
 
 export interface RouterPlugin extends ResolvePlugin {
@@ -105,6 +111,7 @@ export interface RouterPlugin extends ResolvePlugin {
   replace(path: string): Promise<RouteState>;
   back(): Promise<RouteState> | void;
   resolve(path: string): RouteMatch;
+  prefetch(path: string): Promise<void>;
   isReady(): Promise<RouteState>;
 }
 
@@ -121,6 +128,7 @@ export interface LinkProps extends Omit<AnchorHTMLAttributes, 'href' | 'children
   activeClass?: string;
   exact?: boolean;
   replace?: boolean;
+  prefetch?: 'hover' | 'none';
   children?: any;
   [attr: string]: any;
 }

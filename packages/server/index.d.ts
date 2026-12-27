@@ -1130,12 +1130,69 @@ export declare const StaticAssetsModule: {
   forRoot(options: Parameters<typeof createStaticAssetsMiddleware>[0]): DynamicModule;
 };
 
+export interface CompressOptions {
+  threshold?: number;
+  brotli?: boolean;
+  gzip?: boolean;
+  brotliQuality?: number;
+  gzipLevel?: number;
+  filter?: (ctx: ExecutionContext, response: Response) => boolean;
+}
+export declare function compress(options?: CompressOptions): MiddlewareFn;
+export declare function negotiateEncoding(
+  header: string | null | undefined,
+  supported: { brotli: boolean; gzip: boolean },
+): 'br' | 'gzip' | null;
+export declare function isCompressibleContentType(contentType?: string | null): boolean;
+
+export interface SitemapRouteEntry {
+  path: string;
+  lastmod?: string;
+  changefreq?: 'always' | 'hourly' | 'daily' | 'weekly' | 'monthly' | 'yearly' | 'never' | string;
+  priority?: number;
+}
+
+export interface WebAppRobotsOptions {
+  allow?: string[];
+  disallow?: string[];
+  sitemap?: boolean | string;
+}
+
+export interface WebAppSeoOptions {
+  siteUrl?: string;
+  sitemap?:
+    | false
+    | {
+        routes:
+          | Array<string | SitemapRouteEntry>
+          | ((ctx: ExecutionContext) => Array<string | SitemapRouteEntry> | Promise<Array<string | SitemapRouteEntry>>);
+      };
+  robots?: false | WebAppRobotsOptions;
+}
+
+export interface WebAppSsrCacheOptions {
+  ttlMs?: number;
+  maxEntries?: number;
+  varyByCookies?: string[];
+  varyByHeaders?: string[];
+}
+
+export declare function buildSitemapXml(
+  siteUrl: string,
+  routes: Array<string | SitemapRouteEntry>,
+): string;
+export declare function buildRobotsTxt(
+  siteUrl: string,
+  options?: WebAppRobotsOptions,
+): string;
+
 export declare const SSR_OPTIONS: InjectionToken<SsrModuleOptions>;
 export declare const WEB_APP_OPTIONS: InjectionToken<WebAppModuleOptions>;
 
 export interface SsrRenderResult {
   html: string;
   head?: string;
+  htmlAttrs?: Record<string, string | null | undefined>;
   state?: any;
   status?: number;
   headers?: Record<string, string>;
@@ -1143,6 +1200,7 @@ export interface SsrRenderResult {
 
 export type SsrRenderFn = (
   ctx: ExecutionContext,
+  meta?: { siteUrl: string },
 ) => string | SsrRenderResult | Response | null | undefined | Promise<string | SsrRenderResult | Response | null | undefined>;
 
 export interface SsrModuleOptions {
@@ -1156,6 +1214,8 @@ export interface SsrModuleOptions {
   path?: any;
   exclude?: any[];
   headers?: Record<string, string>;
+  seo?: { siteUrl?: string };
+  trustProxy?: boolean;
 }
 
 export interface SsrModuleAsyncOptions {
@@ -1181,12 +1241,16 @@ export interface WebAppModuleOptions {
   dotfiles?: 'deny' | 'ignore';
   headers?: Record<string, string>;
   render?: SsrRenderFn;
+  ssrEntry?: string;
   template?: string;
   templatePath?: string;
   cacheTemplate?: boolean;
   ssrStateKey?: string;
   ssrStateMode?: 'script' | 'json';
   ssrHeaders?: Record<string, string>;
+  seo?: WebAppSeoOptions;
+  ssrCache?: boolean | WebAppSsrCacheOptions;
+  trustProxy?: boolean;
 }
 
 export interface WebAppModuleAsyncOptions {

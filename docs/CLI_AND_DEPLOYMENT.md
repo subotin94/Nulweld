@@ -16,33 +16,39 @@ node packages/cli/nulweld.mjs init [dir] \
   [--render ssr|spa|api-only] \
   [--name <pkg>] \
   [--scope <scope>] \
+  [--agents all|universal,claude,cursor,copilot] \
+  [--no-ai] \
+  [--no-mcp] \
+  [--strict-zero-dep] \
   [--yes] \
   [--force]
 ```
 
 - When invoked in an interactive TTY without `--yes` and missing `[dir]`, `--preset`, or fullstack `--render`, launches a zero-dependency readline wizard (`promptInitOptions`).
 - `--render ssr|spa|api-only` selects the full-stack hosting & rendering mode (and infers `--preset fullstack` if `--preset` is omitted).
+- By default, `init` scaffolds multi-agent AI rules and MCP configs (`--agents all|universal,claude,cursor,copilot`). Pass `--no-ai` to skip AI context files, `--no-mcp` to omit MCP config files, or `--strict-zero-dep` to enforce zero-dependency guidance.
 
 ---
 
 ### Workspace Commands (`generate|g`, `run`, `run-many`, `affected`, `graph`, `show`, `lint`, `reset`)
 
 ```bash
-node packages/cli/nulweld.mjs generate|g app <name> [--type frontend|backend|fullstack] [--render spa|ssr|api-only] [--scope <tag>] [--port 4200] [--api-port 3000]
-node packages/cli/nulweld.mjs generate|g lib <name> [--runtime isomorphic|browser|node] [--scope <tag>] [--import-path <alias>]
+node packages/cli/nulweld.mjs generate|g app <name> [--type frontend|backend|fullstack] [--render spa|ssr|api-only] [--scope <tag>] [--port 4200] [--api-port 3000] [--dry-run]
+node packages/cli/nulweld.mjs generate|g lib <name> [--runtime isomorphic|browser|node] [--scope <tag>] [--import-path <alias>] [--dry-run]
+node packages/cli/nulweld.mjs generate|g resource <name> [--project <api-app>] [--shared <isomorphic-lib>] [--dry-run] [--force]
 node packages/cli/nulweld.mjs run <project>:<target> [--skip-cache] [--parallel N]
 node packages/cli/nulweld.mjs run-many -t <build|test|lint|audit> [--projects a,b] [--exclude c] [--parallel N] [--skip-cache]
 node packages/cli/nulweld.mjs affected -t <build|test|lint|audit> [--base main] [--head HEAD] [--parallel N] [--skip-cache]
 node packages/cli/nulweld.mjs graph [--format text|json|mermaid|html] [--out <file>]
 node packages/cli/nulweld.mjs show projects [--affected] [--type app|lib] [--json]
 node packages/cli/nulweld.mjs show project <name> [--json]
-node packages/cli/nulweld.mjs lint [project] [--skip-cache]
+node packages/cli/nulweld.mjs lint [project] [--skip-cache] [--json]
 node packages/cli/nulweld.mjs reset
 ```
 
 | Command | Behavior |
 | --- | --- |
-| `generate\|g app\|lib <name>` | Scaffolds a new workspace app under `apps/<name>` or shared library under `libs/<name>`, configuring `project.json`, `tsconfig.json` path mappings, and boundary tags. |
+| `generate\|g app\|lib\|resource <name>` | Scaffolds a new workspace app under `apps/<name>`, a shared library under `libs/<name>`, or a full-stack CRUD vertical slice (`resource`: DTO, `@Entity`, Service, Controller, test) with `--dry-run` preview support. |
 | `run <project>:<target>` | Runs a single project target (`build`, `test`, `lint`, `audit`, `dev`, `server`) with topological dependency execution and `.nulweld/cache` caching. |
 | `run-many -t <target>` | Executes a target across multiple (or all) workspace projects in parallel respecting project graph dependencies. |
 | `affected -t <target>` | Computes git-changed projects (and transitive dependents) between `--base` and `--head` and runs `<target>` only on affected projects. |
@@ -50,6 +56,21 @@ node packages/cli/nulweld.mjs reset
 | `show projects` / `show project <name>` | Lists workspace projects (optionally filtered by `--affected` or `--type app\|lib`) or inspects one project's resolved configuration. |
 | `lint [project]` | Enforces workspace module boundaries, runtime containment, and theme-token rules across all projects or a single project. |
 | `reset` | Clears the local `.nulweld/cache` computation cache. |
+
+---
+
+### AI & Agent Tooling (`ai`, `mcp`)
+
+```bash
+node packages/cli/nulweld.mjs ai [init|sync] [--dir .] [--agents all|universal,claude,cursor,copilot] [--force] [--no-mcp] [--strict-zero-dep] [--json]
+node packages/cli/nulweld.mjs mcp [--dir .] [--allow-write]
+```
+
+| Command | Behavior |
+| --- | --- |
+| `ai init` | Adds missing multi-agent consumer AI context files (`AGENTS.md` + `.agents/` + `.mcp.json`, `CLAUDE.md`, `.cursor/rules/nulweld.mdc` + `.cursor/mcp.json`, `.github/copilot-instructions.md` + `.vscode/mcp.json`) without overwriting existing files unless `--force` is passed. |
+| `ai sync` | Refreshes existing Nulweld AI context files and merges the `nulweld` server entry into existing MCP configuration files. |
+| `mcp [--dir .] [--allow-write]` | Starts the zero-dependency stdio JSON-RPC 2.0 MCP server (`nulweld_workspace_graph`, `nulweld_docs`, `nulweld_ui_tokens`, `nulweld_audit`, `nulweld_db_status`, `nulweld_live_introspect`, `nulweld_generate`). File-writing generation requires both `apply: true` and `--allow-write`. |
 
 ---
 
@@ -249,7 +270,43 @@ CMD ["node", "dist/apps/erp-api/server/main.js"]
 
 ---
 
-## 3. Node.js 24 LTS Native Features Checklist
+## 3. Self-Hosted Website Deployment (PM2) & Azure DevOps CI/CD
+
+### Hosting the Nulweld Website (`apps/demo`) Locally or on a Server
+
+`npm run build` (`node packages/cli/nulweld.mjs build demo`) produces a content-hashed production SPA in `dist/apps/demo/`. Serve it with zero external dependencies via `@nulweld/server`:
+
+```bash
+# 1. Production build (Merkle-hashed JS/CSS + rewritten importmap + modulepreload)
+npm run build
+
+# 2. Serve with `@nulweld/server` (WebAppModule SPA fallback, CSP importmap hashes, /health/live & /health/ready)
+NODE_ENV=production PORT=4500 npm run start:prod
+```
+
+For production hosting on a Linux machine with PM2 (runtime defaults are configured directly in `ecosystem.config.cjs` and can be overridden via `PORT`, `HOST`, `PM2_APP_NAME`, or `NODE_BIN` environment variables):
+
+```bash
+# Stage minimal zero-dep runtime + dist/apps/demo into ~/apps/nulweld-demo, check PM2 port/name collisions,
+# reload PM2 under Node 24+, poll /health/ready, and automatically roll back on failure:
+bash scripts/deploy-demo.sh --deploy-dir "$HOME/apps/nulweld-demo" --skip-pull
+
+# Or deploy directly inside an on-server git checkout (pulls fast-forward, builds, reloads, health-checks):
+npm run deploy:demo
+```
+
+### Azure DevOps Pipeline (`.azure-pipelines/nulweld-deploy.yml`)
+
+Runs on self-hosted pool `'Default'` with Node 24 (`UseNode@1`, zero `npm install`):
+
+1. **Stage `Verify` (PRs & `main`)**: Runs `npm run audit`, `npm run lint`, `.d.ts` check, `npm test`, `nulweld run-many -t build --skip-cache`, and `npm run smoke:pack` (real offline `.tgz` consumer E2E test), and publishes `dist/apps/demo` as a pipeline artifact.
+2. **Stage `Release` (`main` only)**:
+   - **`PublishNpm`**: Uses `NPM_TOKEN` from variable group `npm-secrets` to publish all 12 `@nulweld/*` packages + `nulweld` + `create-nulweld` in topological order (`node scripts/publish-packages.mjs --publish --skip-existing --skip-smoke`). Already-published versions are skipped cleanly; cut a new release with `node scripts/publish-packages.mjs --bump <x.y.z>`.
+   - **`DeployDemo`**: Runs `scripts/deploy-demo.sh --deploy-dir "$HOME/apps/nulweld-demo" --skip-pull` with PM2 collision checking (`scripts/check-pm2-target.mjs`) and automatic `/health/ready` rollback.
+
+---
+
+## 4. Node.js 24 LTS Native Features Checklist
 
 Nulweld is designed from the ground up around Node 24 LTS standard-library APIs:
 
@@ -269,7 +326,7 @@ Nulweld is designed from the ground up around Node 24 LTS standard-library APIs:
 
 ---
 
-## 4. Production Security Hardening Checklist
+## 5. Production Security Hardening Checklist
 
 Before deploying to production, verify every item below:
 
