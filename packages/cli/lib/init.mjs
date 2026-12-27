@@ -18,6 +18,7 @@ import {
   buildSharedTasksLibFiles,
   sanitizeProjectName,
 } from './generate.mjs';
+import { buildConsumerAiFiles } from './ai.mjs';
 import {
   GLYPHS,
   createStyler,
@@ -58,6 +59,14 @@ export function sanitizePackageName(rawName, { fallback = 'nulweld-app', strict 
 
   if (input.startsWith('@') && input.includes('/')) {
     const slashIdx = input.indexOf('/');
+    const rawScope = input.slice(1, slashIdx).trim().toLowerCase();
+    const rawPkg = input.slice(slashIdx + 1).trim().toLowerCase();
+    if (FORBIDDEN_PACKAGE_KEYS.has(rawScope) || FORBIDDEN_PACKAGE_KEYS.has(rawPkg)) {
+      if (strict) {
+        throw new Error(`Invalid scoped --name value "${rawName}": reserved JavaScript prototype key is not allowed.`);
+      }
+      return fallback;
+    }
     const scope = cleanSegment(input.slice(1, slashIdx));
     const pkg = cleanSegment(input.slice(slashIdx + 1));
     if (scope && pkg && !FORBIDDEN_PACKAGE_KEYS.has(scope) && !FORBIDDEN_PACKAGE_KEYS.has(pkg)) {
@@ -69,6 +78,12 @@ export function sanitizePackageName(rawName, { fallback = 'nulweld-app', strict 
     return pkg && !FORBIDDEN_PACKAGE_KEYS.has(pkg) ? pkg : fallback;
   }
 
+  if (FORBIDDEN_PACKAGE_KEYS.has(input.toLowerCase())) {
+    if (strict) {
+      throw new Error(`Invalid --name value "${rawName}": reserved JavaScript prototype key is not allowed.`);
+    }
+    return fallback;
+  }
   const cleaned = cleanSegment(input);
   if (!cleaned || FORBIDDEN_PACKAGE_KEYS.has(cleaned)) {
     if (strict) {
@@ -98,7 +113,7 @@ function deriveBaseAppName(pkgName) {
   return sanitizeProjectName(raw, { fallback: 'app' });
 }
 
-function buildWorkspaceFiles({ pkgName, scope, preset, renderMode }) {
+function buildWorkspaceFiles({ pkgName, scope, preset, renderMode, ai = true, mcp = true, strictZeroDep = false }) {
   const baseApp = deriveBaseAppName(pkgName);
   const files = {};
   const tsconfigPaths = {};
@@ -306,6 +321,21 @@ npx nulweld audit .
   files['.gitignore'] = gitignore;
   files['README.md'] = readmeMd;
 
+  if (ai) {
+    Object.assign(
+      files,
+      buildConsumerAiFiles({
+        pkgName,
+        scope,
+        preset,
+        renderMode,
+        projects: createdProjects,
+        includeMcp: Boolean(mcp),
+        strictZeroDep: Boolean(strictZeroDep),
+      }),
+    );
+  }
+
   return { files, createdProjects };
 }
 
@@ -465,6 +495,9 @@ export async function initProject({
   render = 'spa',
   name = undefined,
   scope = undefined,
+  ai = true,
+  mcp = true,
+  strictZeroDep = false,
   force = false,
   silent = false,
 } = {}) {
@@ -538,6 +571,9 @@ export async function initProject({
     scope: resolvedScope,
     preset: normalizedTemplate,
     renderMode: normalizedRender,
+    ai,
+    mcp,
+    strictZeroDep,
   });
 
   const assertSafeScaffoldTarget = (relPosix) => {

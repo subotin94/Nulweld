@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import {
   BeforeApplicationShutdown,
   Injectable,
+  MemoryRateLimitStore,
   OnApplicationBootstrap,
   OnApplicationShutdown,
   OnDestroy,
@@ -16,12 +17,17 @@ import {
   OnModuleInit,
   SsrModule,
   WebAppModule,
+  computeImportMapCspHashes,
   createServer,
   createToken,
   defineController,
+  defineGateway,
   defineModule,
   defineService,
   inject,
+  mergeCspScriptHashes,
+  rateLimit,
+  resolveStaticSafePath,
   route,
 } from '../../packages/server/index.js';
 import { createApp, h, ssrSignal } from '../../packages/core/index.js';
@@ -452,7 +458,11 @@ export class GreetingCard extends Component<{ env: string }> {
       assert.match(pageRes.headers.get('content-type') || '', /text\/html/);
       const html = await pageRes.text();
       assert.ok(html.includes('Nulweld Full-Stack'), 'Expected server-rendered FullstackApp markup');
-      assert.ok(html.includes('window.__NULWELD_SSR_STATE__='), 'Expected serialized SSR hydration state');
+      assert.ok(
+        html.includes('<script id="__NULWELD_SSR_STATE__" type="application/json">') ||
+          html.includes('window.__NULWELD_SSR_STATE__='),
+        'Expected serialized SSR hydration state',
+      );
 
       const healthRes = await app.fetch('/health/ready');
       assert.equal(healthRes.status, 200);
@@ -609,5 +619,186 @@ export class GreetingCard extends Component<{ env: string }> {
     const resolvedEntry = await import(`${pathToFileURL(path.join(resDir, 'entry.ts')).href}?t=${Date.now()}`);
     assert.equal(resolvedEntry.ORDER_TAG, 'dotted-ok');
     assert.equal(typeof resolvedEntry.Widget, 'function');
+  });
+
+  it('supports CSP-safe ssrStateMode: "json", computeImportMapCspHashes / mergeCspScriptHashes [H-3], broken symlink ancestor rejection [M-5], partial init & rateLimit cleanup [M-6], and decoded extname check', async () => {
+    // 1. [H-3] ssrStateMode: 'json' on SsrModule & WebAppModule (XSS-safe JSON, non-JSON -> null, invalid mode throws)
+    assert.throws(
+      () => SsrModule.forRoot({ render: () => '<p/>', ssrStateMode: /** @type {any} */ ('evil') }),
+      TypeError,
+    );
+    assert.throws(
+      () => WebAppModule.forRoot({ mode: 'ssr', render: () => '<p/>', ssrStateMode: /** @type {any} */ ('evil') }),
+      TypeError,
+    );
+
+    const ssrJsonApp = await createServer(
+      defineModule({
+        name: 'SsrJsonApp',
+        imports: [
+          SsrModule.forRoot({
+            ssrStateMode: 'json',
+            ssrStateKey: '__CUSTOM_STATE__',
+            afterRoutes: true,
+            render: (ctx) => {
+              if (ctx.pathname === '/fn-state') {
+                return { html: '<p>fn</p>', state: () => {} };
+              }
+              return {
+                html: '<main>CSP Safe</main>',
+                state: { title: 'Hello </script><script>alert(1)</script> & friends', count: 3 },
+              };
+            },
+          }),
+        ],
+      }),
+      { accessLog: false },
+    );
+
+    try {
+      const res = await ssrJsonApp.fetch('/dashboard');
+      assert.equal(res.status, 200);
+      const html = await res.text();
+      assert.ok(!html.includes('window.__CUSTOM_STATE__='), 'json mode must NOT emit executable inline JS assignment');
+      const m = html.match(/<script id="__CUSTOM_STATE__" type="application\/json">([\s\S]*?)<\/script>/);
+      assert.ok(m, `Expected application/json SSR state tag in: ${html}`);
+      assert.ok(!m[1].includes('</script>'), 'Must escape </script> inside JSON state');
+      assert.deepEqual(JSON.parse(m[1]), {
+        title: 'Hello </script><script>alert(1)</script> & friends',
+        count: 3,
+      });
+
+      // Non-JSON-serializable state serializes as valid JSON `null` (not `undefined`)
+      const fnRes = await ssrJsonApp.fetch('/fn-state');
+      const fnHtml = await fnRes.text();
+      assert.ok(fnHtml.includes('<script id="__CUSTOM_STATE__" type="application/json">null</script>'));
+
+      // Low: createSsrMiddleware afterRoutes checks decoded path.extname(checkPath) so /missing%2Ejs returns 404
+      const encodedExtRes = await ssrJsonApp.fetch('/missing%2Ejs');
+      assert.equal(encodedExtRes.status, 404);
+    } finally {
+      await ssrJsonApp.close();
+    }
+
+    // Also verify WebAppModule forwards ssrStateMode: 'json'
+    const webAppDir = makeTempDir('nulweld-webapp-json-state-');
+    fs.writeFileSync(
+      path.join(webAppDir, 'index.html'),
+      '<!doctype html><html><head><script type="importmap">{"imports":{"@nulweld/web":"/packages/core/index.js"}}</script></head><body><div id="app"><!--ssr-outlet--></div><!--ssr-state--></body></html>',
+      'utf8',
+    );
+    const webJsonApp = await createServer(
+      defineModule({
+        name: 'WebJsonStateApp',
+        imports: [
+          WebAppModule.forRoot({
+            mode: 'ssr',
+            root: webAppDir,
+            ssrStateMode: 'json',
+            render: () => ({ html: '<h1>WebApp JSON</h1>', state: { ok: true } }),
+          }),
+        ],
+      }),
+      { accessLog: false },
+    );
+    try {
+      const res = await webJsonApp.fetch('/');
+      assert.equal(res.status, 200);
+      const html = await res.text();
+      assert.ok(html.includes('<script id="__NULWELD_SSR_STATE__" type="application/json">{"ok":true}</script>'));
+
+      // 2. [H-3] computeImportMapCspHashes & mergeCspScriptHashes
+      const htmlWithComment =
+        '<!-- <script type="importmap">{"imports":{"ignored":"/x.js"}}</script> -->' +
+        html +
+        '<script type="module">console.log(1)</script>' +
+        '<script data-type="importmap">{"ignored":true}</script>';
+      const hashes = computeImportMapCspHashes(htmlWithComment);
+      assert.equal(hashes.length, 1);
+      assert.match(hashes[0], /^'sha256-[A-Za-z0-9+/=]+'$/);
+
+      const mergedStr = mergeCspScriptHashes("default-src 'self'; script-src 'self'; object-src 'none'", hashes);
+      assert.equal(mergedStr, `default-src 'self'; script-src 'self' ${hashes[0]}; object-src 'none'`);
+      // Idempotent merge
+      assert.equal(mergeCspScriptHashes(mergedStr, hashes), mergedStr);
+
+      // Inherits default-src when script-src is absent & strips 'none'
+      const mergedFromDefault = mergeCspScriptHashes("default-src 'self'; object-src 'none'", hashes);
+      assert.equal(mergedFromDefault, `default-src 'self'; object-src 'none'; script-src 'self' ${hashes[0]}`);
+      const mergedFromNone = mergeCspScriptHashes("default-src 'none'", hashes);
+      assert.equal(mergedFromNone, `default-src 'none'; script-src ${hashes[0]}`);
+
+      // Record directive object support
+      const mergedObj = mergeCspScriptHashes({ 'default-src': ["'self'"], 'script-src': ["'none'"] }, hashes);
+      assert.deepEqual(mergedObj['script-src'], [hashes[0]]);
+    } finally {
+      await webJsonApp.close();
+    }
+
+    // 3. [M-5] resolveStaticSafePath rejects broken directory symlink ancestors instead of skipping via existsSync
+    const symRoot = makeTempDir('nulweld-broken-sym-');
+    const missingTarget = path.join(os.tmpdir(), `nulweld-nonexistent-target-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    const brokenLink = path.join(symRoot, 'broken-dir');
+    let linkCreated = false;
+    try {
+      fs.symlinkSync(missingTarget, brokenLink, process.platform === 'win32' ? 'junction' : 'dir');
+      linkCreated = true;
+    } catch {
+      try {
+        fs.symlinkSync(missingTarget, brokenLink);
+        linkCreated = true;
+      } catch {
+        linkCreated = false;
+      }
+    }
+    if (linkCreated) {
+      assert.equal(resolveStaticSafePath(symRoot, '/broken-dir/nonexistent.js'), null);
+      assert.equal(resolveStaticSafePath(symRoot, '/broken-dir/nested/deep.js'), null);
+    }
+
+    // 4. [M-6] Partial createServer() init failure cleans up initialized services & gateways; app.close() closes owned rateLimit() timers
+    const cleanupEvents = [];
+    let leakedGatewayClosed = false;
+    class GoodInitSvc {
+      onModuleInit() { cleanupEvents.push('good:init'); }
+      onModuleDestroy() { cleanupEvents.push('good:destroy'); }
+    }
+    class FailingBootSvc {
+      onApplicationBootstrap() { throw new Error('bootstrap-kaboom'); }
+    }
+    const LeakGw = defineGateway('/ws/leak-check', {
+      heartbeatIntervalMs: 60_000,
+      onDestroy() { leakedGatewayClosed = true; },
+    });
+
+    await assert.rejects(
+      () =>
+        createServer(
+          defineModule({
+            name: 'FailInitApp',
+            providers: [GoodInitSvc, FailingBootSvc],
+            gateways: [LeakGw],
+          }),
+          { accessLog: false },
+        ),
+      /bootstrap-kaboom/,
+    );
+    assert.deepEqual(cleanupEvents, ['good:init', 'good:destroy']);
+    assert.equal(leakedGatewayClosed, true);
+
+    // Owned rateLimit() store timer is cleared on app.close(), while externally passed shared store stays open
+    const ownedRl = rateLimit({ windowMs: 60_000, max: 10 });
+    const sharedStore = new MemoryRateLimitStore({ cleanupIntervalMs: 60_000 });
+    const sharedRl = rateLimit({ windowMs: 60_000, max: 10, store: sharedStore });
+    assert.ok(ownedRl.store._timer !== null);
+    assert.ok(sharedStore._timer !== null);
+
+    const rlApp = await createServer(defineModule({ name: 'RlCleanupApp' }), { accessLog: false });
+    rlApp.use(ownedRl);
+    rlApp.use(sharedRl);
+    await rlApp.close();
+    assert.equal(ownedRl.store._timer, null, 'Internally owned rateLimit() store timer must be cleared on app.close()');
+    assert.ok(sharedStore._timer !== null, 'Externally passed shared store must NOT be closed by app.close()');
+    sharedStore.close();
   });
 });

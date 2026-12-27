@@ -451,11 +451,18 @@ export function mountAdminApp(rootEl, config) {
   };
 
   let toastSeq = 0;
+  /** @type {Map<number, ReturnType<typeof setTimeout>>} */
+  const toastTimers = new Map();
   let searchTimer = null;
   let listRequestSeq = 0;
   let metaRequestSeq = 0;
+  let drawerRequestSeq = 0;
   /** @type {AbortController | null} */
   let listAbortController = null;
+  /** @type {AbortController | null} */
+  let drawerAbortController = null;
+  /** @type {Set<AbortController>} */
+  const relationAbortControllers = new Set();
   let disposed = false;
 
   // Mounted resource DOM slots so list updates & theme toggles NEVER destroy search focus or open drawer edits
@@ -467,6 +474,43 @@ export function mountAdminApp(rootEl, config) {
   let resourceSubtitleEl = null;
   /** @type {HTMLButtonElement | null} */
   let themeToggleBtn = null;
+
+  function clearRelationPickerControllers() {
+    for (const ctrl of relationAbortControllers) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore
+      }
+    }
+    relationAbortControllers.clear();
+  }
+
+  function clearPendingDrawerWork() {
+    if (drawerAbortController) {
+      try {
+        drawerAbortController.abort();
+      } catch {
+        // ignore
+      }
+      drawerAbortController = null;
+    }
+    drawerRequestSeq += 1;
+    clearRelationPickerControllers();
+  }
+
+  function clearAllToastTimers() {
+    for (const timer of toastTimers.values()) {
+      clearTimeout(timer);
+    }
+    toastTimers.clear();
+  }
+
+  function closeDrawer() {
+    clearPendingDrawerWork();
+    state.drawer = null;
+    renderOverlays();
+  }
 
   function clearPendingListWork() {
     if (searchTimer) {
@@ -482,6 +526,7 @@ export function mountAdminApp(rootEl, config) {
       listAbortController = null;
     }
     listRequestSeq += 1;
+    clearPendingDrawerWork();
   }
 
   function resetUserState(authMessage = null) {
@@ -519,15 +564,28 @@ export function mountAdminApp(rootEl, config) {
   }
   applyTheme();
 
+  function dismissToast(id) {
+    const timer = toastTimers.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      toastTimers.delete(id);
+    }
+    state.toasts = state.toasts.filter((t) => t.id !== id);
+    renderToasts();
+  }
+
   function addToast(message, variant = 'info') {
+    if (disposed) return;
     const id = ++toastSeq;
     state.toasts.push({ id, message: String(message), variant });
     renderToasts();
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      toastTimers.delete(id);
       if (disposed) return;
       state.toasts = state.toasts.filter((t) => t.id !== id);
       renderToasts();
     }, 4500);
+    toastTimers.set(id, timer);
   }
 
   function getActiveResource() {
@@ -631,7 +689,7 @@ export function mountAdminApp(rootEl, config) {
     render();
   }
 
-  async function loadList() {
+  async function loadList(allowPageRetry = true) {
     const res = getActiveResource();
     if (!res) return;
 
@@ -649,6 +707,8 @@ export function mountAdminApp(rootEl, config) {
     state.loading = true;
     state.selectedIds.clear();
     updateResourceDataView();
+
+    let shouldRefetchClampedPage = false;
 
     try {
       /** @type {Record<string, any>} */
@@ -673,6 +733,14 @@ export function mountAdminApp(rootEl, config) {
         const maxPage = Math.max(1, nextData.totalPages);
         if (state.page > maxPage) {
           state.page = maxPage;
+          if (
+            allowPageRetry &&
+            Array.isArray(nextData.items) &&
+            nextData.items.length === 0 &&
+            Number(nextData.total) > 0
+          ) {
+            shouldRefetchClampedPage = true;
+          }
         }
       }
     } catch (err) {
@@ -684,8 +752,14 @@ export function mountAdminApp(rootEl, config) {
           listAbortController = null;
         }
         state.loading = false;
-        updateResourceDataView();
+        if (!shouldRefetchClampedPage) {
+          updateResourceDataView();
+        }
       }
+    }
+
+    if (shouldRefetchClampedPage && !disposed && seq === listRequestSeq) {
+      await loadList(false);
     }
   }
 
@@ -758,8 +832,7 @@ export function mountAdminApp(rootEl, config) {
             className: 'ra-btn ra-btn-ghost ra-btn-sm',
             textContent: '×',
             onClick: () => {
-              state.toasts = state.toasts.filter((item) => item.id !== t.id);
-              renderToasts();
+              dismissToast(t.id);
             },
           })
         )
@@ -935,9 +1008,14 @@ export function mountAdminApp(rootEl, config) {
         if (initialVal !== null && initialVal !== undefined && initialVal !== '') {
           selectEl.appendChild(el('option', { value: String(initialVal), textContent: initialRelLabel, selected: true }));
         }
+        const relController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        if (relController) {
+          relationAbortControllers.add(relController);
+        }
         api
-          .list(col.relation.targetSlug, { pageSize: 100 })
+          .list(col.relation.targetSlug, { pageSize: 100 }, relController ? { signal: relController.signal } : {})
           .then((relRes) => {
+            if (disposed || relController?.signal?.aborted || !state.drawer) return;
             const targetResMeta = (state.meta?.resources || []).find((r) => r.slug === col.relation.targetSlug);
             const targetPk = targetResMeta?.primaryKey || (relRes.items?.[0] ? Object.keys(relRes.items[0])[0] : 'id');
             const displayField = col.relation.targetDisplayField || targetResMeta?.displayField || targetPk;
@@ -975,7 +1053,10 @@ export function mountAdminApp(rootEl, config) {
               })
             );
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => {
+            if (relController) relationAbortControllers.delete(relController);
+          });
         inputEl = selectEl;
       } else if (col.widget === 'checkbox') {
         const cb = el('input', {
@@ -996,7 +1077,13 @@ export function mountAdminApp(rootEl, config) {
             className: 'ra-select',
             disabled: isDisabled,
             onChange: (e) => {
-              formValues[col.name] = e.target.value === '' ? (col.nullable ? null : '') : e.target.value;
+              const rawSelected = e.target.value;
+              if (rawSelected === '') {
+                formValues[col.name] = col.nullable ? null : '';
+              } else {
+                const matchedOpt = col.options.find((opt) => String(opt.value) === rawSelected);
+                formValues[col.name] = matchedOpt !== undefined ? matchedOpt.value : rawSelected;
+              }
               dirtyFields.add(col.name);
             },
           },
@@ -1132,6 +1219,23 @@ export function mountAdminApp(rootEl, config) {
                   hasClientErrors = true;
                 }
               }
+            } else if (col.kind === 'boolean') {
+              if (typeof rawVal === 'boolean') {
+                payload[col.name] = rawVal;
+              } else if (rawVal === '' || rawVal === null) {
+                if (col.nullable) payload[col.name] = null;
+              } else {
+                const lower = String(rawVal).trim().toLowerCase();
+                if (lower === 'true' || lower === '1') {
+                  payload[col.name] = true;
+                } else if (lower === 'false' || lower === '0') {
+                  payload[col.name] = false;
+                } else {
+                  const node = errorNodes.get(col.name);
+                  if (node) node.textContent = 'Must be true or false';
+                  hasClientErrors = true;
+                }
+              }
             } else if (col.kind === 'int' || col.kind === 'float') {
               if (rawVal === '') continue;
               const num = Number(rawVal);
@@ -1171,8 +1275,7 @@ export function mountAdminApp(rootEl, config) {
               await api.update(res.slug, record[res.primaryKey], payload);
               addToast(`${res.singularLabel} updated`, 'success');
             }
-            state.drawer = null;
-            renderOverlays();
+            closeDrawer();
             await loadList();
           } catch (err) {
             const issues = /** @type {any} */ (err)?.issues || [];
@@ -1203,8 +1306,7 @@ export function mountAdminApp(rootEl, config) {
           className: 'ra-btn ra-btn-ghost ra-btn-sm',
           textContent: '×',
           onClick: () => {
-            state.drawer = null;
-            renderOverlays();
+            closeDrawer();
           },
         })
       ),
@@ -1217,8 +1319,7 @@ export function mountAdminApp(rootEl, config) {
           className: 'ra-btn',
           textContent: 'Cancel',
           onClick: () => {
-            state.drawer = null;
-            renderOverlays();
+            closeDrawer();
           },
         }),
         submitBtn
@@ -1231,8 +1332,7 @@ export function mountAdminApp(rootEl, config) {
         className: 'ra-backdrop',
         onClick: (e) => {
           if (e.target === e.currentTarget) {
-            state.drawer = null;
-            renderOverlays();
+            closeDrawer();
           }
         },
       },
@@ -1291,6 +1391,7 @@ export function mountAdminApp(rootEl, config) {
   }
 
   function renderOverlays() {
+    clearRelationPickerControllers();
     overlayHost.replaceChildren(renderDrawer() || document.createComment('no-drawer'), renderConfirmModal() || document.createComment('no-modal'));
   }
 
@@ -1486,12 +1587,44 @@ export function mountAdminApp(rootEl, config) {
                         className: 'ra-btn ra-btn-sm',
                         textContent: 'Edit',
                         onClick: async () => {
+                          clearPendingDrawerWork();
+                          const seq = ++drawerRequestSeq;
+                          const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                          drawerAbortController = controller;
                           try {
-                            const detail = await api.getOne(res.slug, pkVal);
+                            const detail = await api.getOne(
+                              res.slug,
+                              pkVal,
+                              false,
+                              controller ? { signal: controller.signal } : {}
+                            );
+                            if (
+                              disposed ||
+                              !state.meta ||
+                              state.activeType !== 'resource' ||
+                              state.activeId !== res.slug ||
+                              seq !== drawerRequestSeq
+                            ) {
+                              return;
+                            }
                             state.drawer = { mode: 'edit', record: detail.data, relationLabels: detail.relationLabels || {} };
                             renderOverlays();
                           } catch (err) {
+                            if (
+                              disposed ||
+                              !state.meta ||
+                              state.activeType !== 'resource' ||
+                              state.activeId !== res.slug ||
+                              seq !== drawerRequestSeq ||
+                              /** @type {any} */ (err)?.name === 'AbortError'
+                            ) {
+                              return;
+                            }
                             addToast(err.message || 'Failed to load record', 'danger');
+                          } finally {
+                            if (drawerAbortController === controller) {
+                              drawerAbortController = null;
+                            }
                           }
                         },
                       })
@@ -1630,6 +1763,7 @@ export function mountAdminApp(rootEl, config) {
               className: 'ra-btn ra-btn-primary',
               textContent: `+ New ${res.singularLabel}`,
               onClick: () => {
+                clearPendingDrawerWork();
                 state.drawer = { mode: 'create', record: null };
                 renderOverlays();
               },
@@ -1892,8 +2026,7 @@ export function mountAdminApp(rootEl, config) {
         state.confirmModal = null;
         renderOverlays();
       } else if (state.drawer) {
-        state.drawer = null;
-        renderOverlays();
+        closeDrawer();
       }
     }
   }
@@ -1911,6 +2044,7 @@ export function mountAdminApp(rootEl, config) {
     destroy() {
       disposed = true;
       clearPendingListWork();
+      clearAllToastTimers();
       document.removeEventListener('keydown', onKeyDown);
     },
   };

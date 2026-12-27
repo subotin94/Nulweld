@@ -35,6 +35,40 @@ function defineSafeProperty(target, key, value) {
   });
 }
 
+function writeFileAtomic(filePath, content) {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  const tmpPath = path.join(
+    dir,
+    `.${base}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+  );
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try { fs.rmSync(tmpPath, { force: true }); } catch {}
+    throw err;
+  }
+}
+
+function readExistingJsonObject(filePath, label) {
+  if (!fs.existsSync(filePath)) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (err) {
+    throw new Error(
+      `Refusing to overwrite corrupt ${label} at "${filePath}" (${err.message}). Fix or remove the malformed JSON file before running "nulweld add".`,
+    );
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(
+      `Refusing to overwrite invalid ${label} at "${filePath}": expected a top-level JSON object.`,
+    );
+  }
+  return cloneSafeJsonValue(parsed);
+}
+
 function assertSafeSpecifier(specifier) {
   if (typeof specifier !== 'string' || !specifier.trim()) {
     throw new Error('Missing `--as <specifier>` for `nulweld add`');
@@ -587,6 +621,12 @@ export async function addPackage({
       }
     }
 
+    // Validate existing manifests BEFORE swapping staged files so corrupt JSON never causes partial state or config wipe
+    const lockPath = path.join(targetDir, 'nulweld.lock.json');
+    const resolveJsonPath = path.join(targetDir, 'nulweld.json');
+    const existingLock = readExistingJsonObject(lockPath, 'nulweld.lock.json');
+    const existingConfig = readExistingJsonObject(resolveJsonPath, 'nulweld.json');
+
     // Atomically swap staged directory into destDir (preserving existing destDir on any failure)
     let backupDir = null;
     if (fs.existsSync(destDir)) {
@@ -604,101 +644,87 @@ export async function addPackage({
       }
       throw swapErr;
     }
-  } catch (err) {
-    try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {}
-    throw err;
-  }
 
-  const relNames = writtenFiles.map((f) => f.rel);
-  const entryRel =
-    relNames.find((n) => n === 'index.js') ||
-    relNames.find((n) => n === 'index.mjs') ||
-    relNames.find((n) => n === 'index.ts') ||
-    relNames.find((n) => n === 'index.tsx') ||
-    relNames.find((n) => /\.(js|mjs|ts|tsx)$/i.test(n)) ||
-    relNames[0];
+    const relNames = writtenFiles.map((f) => f.rel);
+    const entryRel =
+      relNames.find((n) => n === 'index.js') ||
+      relNames.find((n) => n === 'index.mjs') ||
+      relNames.find((n) => n === 'index.ts') ||
+      relNames.find((n) => n === 'index.tsx') ||
+      relNames.find((n) => /\.(js|mjs|ts|tsx)$/i.test(n)) ||
+      relNames[0];
 
-  const entryImportPath = `/vendor/${safeName}/${entryRel}`;
+    const entryImportPath = `/vendor/${safeName}/${entryRel}`;
 
-  const lockPath = path.join(targetDir, 'nulweld.lock.json');
-  let lockData = { lockfileVersion: 1, packages: Object.create(null) };
-  if (fs.existsSync(lockPath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-      const safe = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? cloneSafeJsonValue(parsed) : {};
+    let lockData = { lockfileVersion: 1, packages: Object.create(null) };
+    if (existingLock) {
       const safePackages = Object.create(null);
-      if (safe.packages && typeof safe.packages === 'object' && !Array.isArray(safe.packages)) {
-        for (const [k, v] of Object.entries(safe.packages)) {
+      if (existingLock.packages && typeof existingLock.packages === 'object' && !Array.isArray(existingLock.packages)) {
+        for (const [k, v] of Object.entries(existingLock.packages)) {
           if (!FORBIDDEN_SPECIFIER_KEYS.has(k.toLowerCase())) {
             defineSafeProperty(safePackages, k, v);
           }
         }
       }
-      lockData = { lockfileVersion: safe.lockfileVersion || 1, ...safe, packages: safePackages };
-    } catch {
-      lockData = { lockfileVersion: 1, packages: Object.create(null) };
+      lockData = { lockfileVersion: existingLock.lockfileVersion || 1, ...existingLock, packages: safePackages };
     }
-  }
 
-  const lockEntry = {
-    source,
-    vendorDir: `vendor/${safeName}`,
-    entry: entryImportPath,
-    installedAt: new Date().toISOString(),
-    integrity: combinedIntegrity,
-    files: fileHashes,
-  };
-  defineSafeProperty(lockData.packages, specifier, lockEntry);
-  fs.writeFileSync(lockPath, JSON.stringify(lockData, null, 2) + '\n', 'utf8');
+    const lockEntry = {
+      source,
+      vendorDir: `vendor/${safeName}`,
+      entry: entryImportPath,
+      installedAt: new Date().toISOString(),
+      integrity: combinedIntegrity,
+      files: fileHashes,
+    };
+    defineSafeProperty(lockData.packages, specifier, lockEntry);
+    writeFileAtomic(lockPath, JSON.stringify(lockData, null, 2) + '\n');
 
-  const resolveJsonPath = path.join(targetDir, 'nulweld.json');
-  let resolveConfig = { name: path.basename(targetDir), imports: Object.create(null) };
-  if (fs.existsSync(resolveJsonPath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(resolveJsonPath, 'utf8'));
-      const safe = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? cloneSafeJsonValue(parsed) : {};
+    let resolveConfig = { name: path.basename(targetDir), imports: Object.create(null) };
+    if (existingConfig) {
       const safeImports = Object.create(null);
-      if (safe.imports && typeof safe.imports === 'object' && !Array.isArray(safe.imports)) {
-        for (const [k, v] of Object.entries(safe.imports)) {
+      if (existingConfig.imports && typeof existingConfig.imports === 'object' && !Array.isArray(existingConfig.imports)) {
+        for (const [k, v] of Object.entries(existingConfig.imports)) {
           if (!FORBIDDEN_SPECIFIER_KEYS.has(k.toLowerCase())) {
             defineSafeProperty(safeImports, k, v);
           }
         }
       }
-      resolveConfig = { name: path.basename(targetDir), ...safe, imports: safeImports };
-    } catch {
-      resolveConfig = { name: path.basename(targetDir), imports: Object.create(null) };
+      resolveConfig = { name: path.basename(targetDir), ...existingConfig, imports: safeImports };
     }
-  }
-  defineSafeProperty(resolveConfig.imports, specifier, entryImportPath);
-  fs.writeFileSync(resolveJsonPath, JSON.stringify(resolveConfig, null, 2) + '\n', 'utf8');
+    defineSafeProperty(resolveConfig.imports, specifier, entryImportPath);
+    writeFileAtomic(resolveJsonPath, JSON.stringify(resolveConfig, null, 2) + '\n');
 
-  if (!silent) {
-    const c = createStyler();
-    console.log(
-      '\n' +
-        formatCard({
-          title: `NULWELD v${getNulweldVersion()}`,
-          subtitle: 'add',
-          lines: [
-            '',
-            `  ${c.green(GLYPHS.ok)} ${c.bold(`Vendored ${specifier}`)} ${c.gray(GLYPHS.arrow)} ${c.cyan(entryImportPath)}`,
-            `  ${c.dim('Files'.padEnd(11))} ${c.white(String(writtenFiles.length))} ${c.dim('(0 scripts executed · 0 node_modules)')}`,
-            `  ${c.dim('Integrity'.padEnd(11))} ${c.dim(combinedIntegrity.slice(0, 44) + '…')}`,
-            `  ${c.dim('Lockfile'.padEnd(11))} ${c.white(lockPath)}`,
-            '',
-          ],
-        }) +
-        '\n',
-    );
-  }
+    if (!silent) {
+      const c = createStyler();
+      console.log(
+        '\n' +
+          formatCard({
+            title: `NULWELD v${getNulweldVersion()}`,
+            subtitle: 'add',
+            lines: [
+              '',
+              `  ${c.green(GLYPHS.ok)} ${c.bold(`Vendored ${specifier}`)} ${c.gray(GLYPHS.arrow)} ${c.cyan(entryImportPath)}`,
+              `  ${c.dim('Files'.padEnd(11))} ${c.white(String(writtenFiles.length))} ${c.dim('(0 scripts executed · 0 node_modules)')}`,
+              `  ${c.dim('Integrity'.padEnd(11))} ${c.dim(combinedIntegrity.slice(0, 44) + '…')}`,
+              `  ${c.dim('Lockfile'.padEnd(11))} ${c.white(lockPath)}`,
+              '',
+            ],
+          }) +
+          '\n',
+      );
+    }
 
-  return {
-    specifier,
-    vendorDir: destDir,
-    entry: entryImportPath,
-    lockEntry,
-    resolveJsonPath,
-    lockPath,
-  };
+    return {
+      specifier,
+      vendorDir: destDir,
+      entry: entryImportPath,
+      lockEntry,
+      resolveJsonPath,
+      lockPath,
+    };
+  } catch (err) {
+    try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {}
+    throw err;
+  }
 }

@@ -47,10 +47,13 @@ import {
 } from './lib/init.mjs';
 import {
   generateProject,
+  buildResourceFiles,
   VALID_GENERATORS,
   VALID_APP_TYPES,
   VALID_LIB_RUNTIMES,
 } from './lib/generate.mjs';
+import { buildConsumerAiFiles, initConsumerAi } from './lib/ai.mjs';
+import { createNulweldMcpHandler, startMcpServer } from './lib/mcp.mjs';
 import {
   loadWorkspace,
   hasWorkspaceConfig,
@@ -104,6 +107,11 @@ export {
   VALID_INIT_PRESETS,
   VALID_RENDER_MODES,
   generateProject,
+  buildResourceFiles,
+  buildConsumerAiFiles,
+  initConsumerAi,
+  createNulweldMcpHandler,
+  startMcpServer,
   VALID_GENERATORS,
   VALID_APP_TYPES,
   VALID_LIB_RUNTIMES,
@@ -308,11 +316,15 @@ function printHelp() {
       }) +
       [
         section('Workspace Scaffolding & Generators'),
-        `    ${cmd('nulweld init')} ${opt('[dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--scope <scope>] [--yes] [--force]')}`,
-        `    ${cmd('nulweld generate|g app')} ${opt('<name> [--type frontend|backend|fullstack] [--render spa|ssr|api-only] [--scope <tag>] [--port 4200] [--api-port 3000]')}`,
-        `    ${cmd('nulweld generate|g lib')} ${opt('<name> [--runtime isomorphic|browser|node] [--scope <tag>] [--import-path <alias>]')}`,
+        `    ${cmd('nulweld init')} ${opt('[dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--scope <scope>] [--no-ai] [--no-mcp] [--strict-zero-dep] [--yes] [--force]')}`,
+        `    ${cmd('nulweld generate|g app')} ${opt('<name> [--type frontend|backend|fullstack] [--render spa|ssr|api-only] [--scope <tag>] [--port 4200] [--api-port 3000] [--dry-run]')}`,
+        `    ${cmd('nulweld generate|g lib')} ${opt('<name> [--runtime isomorphic|browser|node] [--scope <tag>] [--import-path <alias>] [--dry-run]')}`,
+        `    ${cmd('nulweld generate|g resource')} ${opt('<name> [--project <api-app>] [--shared <isomorphic-lib>] [--dry-run] [--force]')}`,
+        section('AI & Agent Tooling'),
+        `    ${cmd('nulweld ai')} ${opt('[init|sync] [--dir .] [--force] [--no-mcp] [--strict-zero-dep] [--json]')}`,
+        `    ${cmd('nulweld mcp')} ${opt('[--dir .] [--allow-write]   (zero-dep stdio MCP server: docs, UI tokens, graph, audit, DevTools)')}`,
         section('Dev Watcher & Servers'),
-        `    ${cmd('nulweld dev')} ${opt('[project[:port]...] [--all] [--port 4200] [--api-port 3000] [--host 127.0.0.1] [--proxy http://...] [--api <entry>] [--ssr] [--verbose]')}`,
+        `    ${cmd('nulweld dev')} ${opt('[project[:port]...] [--all] [--port 4200] [--api-port 3000] [--host 127.0.0.1] [--allowed-hosts a,b] [--proxy http://...] [--api <entry>] [--ssr] [--verbose]')}`,
         `    ${cmd('nulweld server')} ${opt('<project|entry> [--watch] [--port 3000] [--host 127.0.0.1] [--decorators|--no-decorators] [--verbose]')}`,
         section('Workspace Orchestration (Nx-style)'),
         `    ${cmd('nulweld run')} ${opt('<project>:<target> [--skip-cache] [--parallel N]')}`,
@@ -325,10 +337,10 @@ function printHelp() {
         section('Build, Test, Audit & ORM'),
         `    ${cmd('nulweld build')} ${opt('[project|dir=demo] [--out dist] [--api <entry>] [--skip-cache]')}`,
         `    ${cmd('nulweld test')} ${opt('[project|filter] [--skip-cache]')}`,
-        `    ${cmd('nulweld lint')} ${opt('[project] [--skip-cache]')}`,
-        `    ${cmd('nulweld audit')} ${opt('[project|dir=.] [--skip-cache]')}`,
+        `    ${cmd('nulweld lint')} ${opt('[project] [--skip-cache] [--json]')}`,
+        `    ${cmd('nulweld audit')} ${opt('[project|dir=.] [--skip-cache] [--json]')}`,
         `    ${cmd('nulweld db:generate')} ${opt('<name> [--config <file>] [--from-db] [--out <dir>] [--format ts|js|mjs]')}`,
-        `    ${cmd('nulweld db:migrate|db:revert|db:status|db:seed')} ${opt('[--config <file>]')}`,
+        `    ${cmd('nulweld db:migrate|db:revert|db:status|db:seed')} ${opt('[--config <file>] [--json]')}`,
         `    ${cmd('nulweld add')} ${opt('<localPathOrHttpsUrl> --as <specifier> [--dir .] [--integrity sha256-...]')}`,
         '',
       ].join('\n')
@@ -410,8 +422,46 @@ async function main() {
         render: render !== undefined ? render : 'spa',
         name,
         scope,
+        ai: flags['no-ai'] ? false : flags.ai !== undefined ? Boolean(flags.ai) : true,
+        mcp: flags['no-mcp'] ? false : flags.mcp !== undefined ? Boolean(flags.mcp) : true,
+        strictZeroDep: Boolean(flags['strict-zero-dep']),
         force,
         silent,
+      });
+      break;
+    }
+
+    case 'ai': {
+      const sub = (positionals[1] || 'init').trim().toLowerCase();
+      if (sub !== 'init' && sub !== 'sync') {
+        throw new Error(`Unknown "ai" subcommand "${sub}". Usage: nulweld ai [init|sync] [--dir .] [--force] [--no-mcp] [--strict-zero-dep] [--json]`);
+      }
+      const res = initConsumerAi({
+        dir: typeof flags.dir === 'string' ? flags.dir : process.cwd(),
+        force: sub === 'sync' || Boolean(flags.force),
+        includeMcp: flags['no-mcp'] ? false : flags.mcp !== undefined ? Boolean(flags.mcp) : true,
+        strictZeroDep: Boolean(flags['strict-zero-dep']),
+        silent: Boolean(flags.silent || flags.json),
+      });
+      if (flags.json) {
+        process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+      }
+      break;
+    }
+
+    case 'mcp': {
+      const cwd = typeof flags.dir === 'string' ? path.resolve(process.cwd(), flags.dir) : process.cwd();
+      const srv = startMcpServer({
+        cwd,
+        allowWrite: Boolean(flags['allow-write']),
+      });
+      process.once('SIGINT', () => {
+        srv.close();
+        process.exit(0);
+      });
+      process.once('SIGTERM', () => {
+        srv.close();
+        process.exit(0);
       });
       break;
     }
@@ -420,7 +470,7 @@ async function main() {
     case 'g': {
       const generator = positionals[1];
       const name = positionals[2];
-      await generateProject({
+      const res = await generateProject({
         generator,
         name,
         appType: typeof flags.type === 'string' ? flags.type : 'frontend',
@@ -428,12 +478,18 @@ async function main() {
         runtime: typeof flags.runtime === 'string' ? flags.runtime : 'isomorphic',
         scope: typeof flags.scope === 'string' ? flags.scope : null,
         importPath: typeof flags['import-path'] === 'string' ? flags['import-path'] : null,
+        project: typeof flags.project === 'string' ? flags.project : null,
+        shared: typeof flags.shared === 'string' ? flags.shared : null,
         port: flags.port !== undefined ? parsePortOption(flags.port, 'port') : undefined,
         apiPort: flags['api-port'] !== undefined ? parsePortOption(flags['api-port'], 'api-port') : undefined,
         dir: typeof flags.dir === 'string' ? flags.dir : process.cwd(),
+        dryRun: Boolean(flags['dry-run']),
         force: Boolean(flags.force),
-        silent: Boolean(flags.silent),
+        silent: Boolean(flags.silent || flags.json),
       });
+      if (flags.json) {
+        process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+      }
       break;
     }
 
@@ -450,6 +506,7 @@ async function main() {
       if (flags.port !== undefined) cliOptions.port = parsePortOption(flags.port, 'port');
       if (flags['api-port'] !== undefined) cliOptions.apiPort = parsePortOption(flags['api-port'], 'api-port');
       if (typeof flags.host === 'string') cliOptions.host = flags.host;
+      if (typeof flags['allowed-hosts'] === 'string') cliOptions.allowedHosts = parseListFlag(flags['allowed-hosts']) || [];
       if (typeof flags.out === 'string') cliOptions.out = path.resolve(process.cwd(), flags.out);
       if (typeof flags.api === 'string') cliOptions.api = path.resolve(process.cwd(), flags.api);
       if (flags.ssr) cliOptions.ssr = true;
@@ -614,6 +671,7 @@ async function main() {
       const port = flags.port !== undefined ? parsePortOption(flags.port, 'port') : undefined;
       const apiPort = flags['api-port'] !== undefined ? parsePortOption(flags['api-port'], 'api-port') : undefined;
       const host = typeof flags.host === 'string' ? flags.host : '127.0.0.1';
+      const allowedHosts = parseListFlag(flags['allowed-hosts']) || [];
       const proxy = typeof flags.proxy === 'string' ? flags.proxy : null;
       const api = typeof flags.api === 'string' ? flags.api : null;
       const decorators = flags['no-decorators'] ? false : (flags.decorators ? true : 'auto');
@@ -627,6 +685,7 @@ async function main() {
         targets: targetArgs,
         all,
         host,
+        allowedHosts,
         port,
         apiPort,
         proxy,
@@ -734,7 +793,21 @@ async function main() {
 
     case 'db:status': {
       const config = typeof flags.config === 'string' ? flags.config : null;
-      await dbStatus({ config });
+      const status = await dbStatus({ config, silent: Boolean(flags.silent || flags.json) });
+      if (flags.json) {
+        process.stdout.write(
+          JSON.stringify(
+            {
+              appliedCount: status.applied.length,
+              pendingCount: status.pending.length,
+              applied: status.applied,
+              pending: status.pending,
+            },
+            null,
+            2,
+          ) + '\n',
+        );
+      }
       break;
     }
 
@@ -777,6 +850,31 @@ async function main() {
     case 'lint': {
       const arg = positionals[1] || null;
       const workspace = loadWorkspace(process.cwd());
+      if (flags.json) {
+        let projects = null;
+        if (arg) {
+          const resolved = resolveProjectOrDir(workspace, arg);
+          if (resolved.kind !== 'project') {
+            const avail = workspace.projectList.map((p) => p.name).join(', ') || '(none)';
+            throw new Error(`Unknown workspace project "${arg}". Available projects: ${avail}`);
+          }
+          projects = [resolved.project.name];
+        }
+        const boundaryRes = checkWorkspaceBoundaries(workspace, { projects });
+        process.stdout.write(
+          JSON.stringify(
+            {
+              ok: boundaryRes.ok,
+              projectsChecked: projects || workspace.projectList.map((p) => p.name),
+              violationCount: boundaryRes.violations.length,
+              violations: boundaryRes.violations,
+            },
+            null,
+            2,
+          ) + '\n',
+        );
+        process.exit(boundaryRes.ok ? 0 : 1);
+      }
       if (arg) {
         const resolved = resolveProjectOrDir(workspace, arg);
         if (resolved.kind !== 'project') {
@@ -805,8 +903,29 @@ async function main() {
 
     case 'audit': {
       const arg = positionals[1] || '.';
-      const workspace = loadWorkspace(process.cwd());
-      if (arg && arg !== '.' && workspace.projects?.[arg]) {
+      let workspace = null;
+      try {
+        workspace = loadWorkspace(process.cwd());
+      } catch {
+        workspace = null;
+      }
+      if (flags.json) {
+        let dir = arg;
+        let projectName = null;
+        if (arg && arg !== '.' && workspace?.projects?.[arg]) {
+          dir = workspace.projects[arg].rootDir;
+          projectName = arg;
+        }
+        const res = auditProject({
+          dir,
+          projectName,
+          workspace: projectName ? workspace : null,
+          json: true,
+          silent: Boolean(flags.silent),
+        });
+        process.exit(res.ok ? 0 : 1);
+      }
+      if (arg && arg !== '.' && workspace?.projects?.[arg]) {
         const res = await runTarget({
           workspace,
           projectName: arg,

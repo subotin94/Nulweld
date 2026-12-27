@@ -11,12 +11,17 @@ import {
   index,
   sql,
   SchemaBuilder,
+  buildColumnDdl,
+  buildSnapshotFromEntities,
+  diffSnapshots,
+  synchronizeSchema,
   MigrationRunner,
   generateMigration,
   runSeeders,
   introspectDatabase,
   ProductionSyncError,
   MigrationError,
+  SqliteDialect,
   MysqlDialect,
   PostgresDialect,
   adaptMysql2Pool,
@@ -572,9 +577,19 @@ describe('@nulweld/orm — Synchronize, SchemaBuilder, Migrations, Hybrid Diff G
             rowCount: 1,
           };
         }
-        if (text.includes("constraint_type = 'FOREIGN KEY'")) {
+        if (text.includes("c.contype = 'f'")) {
           return {
-            rows: [{ column_name: 'org_id', ref_table: 'orgs', ref_column: 'id', delete_rule: 'CASCADE', update_rule: 'NO ACTION' }],
+            rows: [
+              {
+                constraint_name: 'fk_items_org',
+                column_name: 'org_id',
+                ref_schema: 'public',
+                ref_table: 'orgs',
+                ref_column: 'id',
+                on_delete: 'CASCADE',
+                on_update: 'NO ACTION',
+              },
+            ],
             rowCount: 1,
           };
         }
@@ -1041,5 +1056,355 @@ describe('@nulweld/orm — Synchronize, SchemaBuilder, Migrations, Hybrid Diff G
     assert.equal(mySnap.tables.orders.indexes.email, undefined);
     assert.equal(mySnap.tables.orders.indexes.orders_ibfk_1, undefined);
     assert.ok(mySnap.tables.orders.indexes.idx_orders_custom);
+  });
+
+  it('[H-19][M-14][Low] orders dropped tables child-before-parent, passes entity schemas to fromDb introspection, formats Date/MySQL JSON defaults, drops indexes before columns & wraps DDL in tx, diffs column/index alterations, and aligns PG composite FKs + refSchema', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nulweld-mig-h19-'));
+    try {
+      // 1. [H-19] generateMigration drops child tables BEFORE parent tables in up(), and recreates parent BEFORE child in down()
+      const ParentE = defineEntity({
+        name: 'DropParent',
+        table: 'drop_parents',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          name: col.varchar(64).notNull(),
+        },
+      });
+      const ChildE = defineEntity({
+        name: 'DropChild',
+        table: 'drop_children',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+        },
+        relations: (r) => ({
+          parent: r.manyToOne(() => ParentE, { foreignKey: 'parentId', onDelete: 'RESTRICT' }),
+        }),
+      });
+
+      const snapPath = path.join(tmpDir, 'snapshot.json');
+      const migDir = path.join(tmpDir, 'migrations');
+      const sqDialect = new SqliteDialect();
+      const gen1 = await generateMigration({
+        name: 'init_fk',
+        entities: [ChildE, ParentE],
+        dialect: sqDialect,
+        outputDir: migDir,
+        snapshotPath: snapPath,
+      });
+      assert.equal(gen1.hasChanges, true);
+
+      // Now drop BOTH parent and child tables!
+      const gen2 = await generateMigration({
+        name: 'drop_both_fk',
+        entities: [],
+        dialect: sqDialect,
+        outputDir: migDir,
+        snapshotPath: snapPath,
+      });
+      assert.equal(gen2.hasChanges, true);
+
+      const dropChildPos = gen2.code.indexOf('schema.dropTable("drop_children")');
+      const dropParentPos = gen2.code.indexOf('schema.dropTable("drop_parents")');
+      assert.ok(dropChildPos > 0 && dropParentPos > 0, `Unexpected drop migration code:\n${gen2.code}`);
+      assert.ok(dropChildPos < dropParentPos, 'up() must drop child table BEFORE parent table');
+
+      const downSection = gen2.code.slice(gen2.code.indexOf('async down'));
+      const createParentPos = downSection.indexOf('schema.createTable("drop_parents"');
+      const createChildPos = downSection.indexOf('schema.createTable("drop_children"');
+      assert.ok(createParentPos > 0 && createChildPos > 0, `Unexpected down code:\n${downSection}`);
+      assert.ok(createParentPos < createChildPos, 'down() must recreate parent table BEFORE child table');
+
+      // Execute up() and down() live on SQLite with PRAGMA foreign_keys = ON!
+      const m1Mod = await import(pathToFileURL(gen1.filePath).href);
+      const m2Mod = await import(pathToFileURL(gen2.filePath).href);
+      const fkDs = new DataSource({
+        type: 'sqlite',
+        database: ':memory:',
+        entities: [ParentE, ChildE],
+        migrations: [m1Mod.default, m2Mod.default],
+      });
+      await fkDs.initialize();
+      try {
+        await fkDs.driver.execute('PRAGMA foreign_keys = ON');
+        const runner = new MigrationRunner(fkDs, [
+          { ...m1Mod.default, name: '20260101000001_init_fk' },
+          { ...m2Mod.default, name: '20260101000002_drop_both_fk' },
+        ]);
+        const { applied } = await runner.up();
+        assert.equal(applied.length, 2);
+        // Revert drop_both_fk -> runs down() creating parent BEFORE child under foreign_keys=ON!
+        const { reverted } = await runner.down({ steps: 1 });
+        assert.equal(reverted.length, 1);
+        await fkDs.driver.execute("INSERT INTO drop_parents (name) VALUES ('p1')");
+        await fkDs.driver.execute('INSERT INTO drop_children (parent_id) VALUES (1)');
+      } finally {
+        await fkDs.destroy();
+      }
+
+      // 2. [H-19] generateMigration({ fromDb: true }) passes extra schemas from schema-qualified entities to introspectDatabase()
+      const AuditEntity = defineEntity({
+        name: 'AuditLog',
+        table: 'audit_logs',
+        schema: 'audit',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          msg: col.varchar(64).notNull(),
+        },
+      });
+      const introspectSchemasSeen = [];
+      const fromDbDs = new DataSource({
+        type: 'custom',
+        driver: adaptPgPool({
+          async query(text, params) {
+            if (text.includes('information_schema.tables')) {
+              introspectSchemasSeen.push(...(params || []));
+              return { rows: [], rowCount: 0 };
+            }
+            return { rows: [], rowCount: 0 };
+          },
+        }),
+        entities: [AuditEntity],
+      });
+      const fromDbGen = await generateMigration({
+        name: 'audit_from_db',
+        fromDb: true,
+        dataSource: fromDbDs,
+        entities: [AuditEntity],
+        outputDir: path.join(tmpDir, 'm-fromdb'),
+        snapshotPath: path.join(tmpDir, 'snap-fromdb.json'),
+      });
+      assert.equal(fromDbGen.hasChanges, true);
+      assert.ok(introspectSchemasSeen.includes('audit'), 'fromDb introspection must pass entity schemas to introspectDatabase');
+
+      // 3. [H-19] formatDefaultClause: Date ISO default & MySQL parenthesized json/text/blob defaults
+      const sqd = new SqliteDialect();
+      const myd = new MysqlDialect();
+      const dateDdl = buildColumnDdl(
+        {
+          ...col.timestamp().notNull().default(new Date('2026-01-01T00:00:00.000Z')).toConfig(),
+          columnName: 'occurred_at',
+        },
+        sqd
+      );
+      assert.ok(dateDdl.includes("DEFAULT '2026-01-01T00:00:00.000Z'"), `Unexpected Date DDL: ${dateDdl}`);
+
+      const myJsonDdl = buildColumnDdl(
+        { ...col.json().notNull().default({}).toConfig(), columnName: 'meta' },
+        myd
+      );
+      assert.ok(myJsonDdl.includes("DEFAULT ('{}')"), `MySQL JSON default must be parenthesized: ${myJsonDdl}`);
+
+      const myTextDdl = buildColumnDdl(
+        { ...col.text().notNull().default('hello').toConfig(), columnName: 'bio' },
+        myd
+      );
+      assert.ok(myTextDdl.includes("DEFAULT ('hello')"), `MySQL TEXT default must be parenthesized: ${myTextDdl}`);
+
+      // 4. [H-19] synchronizeSchema drops indexes referencing dropped columns BEFORE dropColumn (live on SQLite)
+      //    and wraps DDL in transaction when supportsTransactionalDdl is true
+      const SyncV1 = defineEntity({
+        name: 'SyncDropCol',
+        table: 'sync_drop_cols',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          keep: col.varchar(32).notNull(),
+          legacy: col.varchar(32).nullable(),
+        },
+        indexes: [index('idx_sync_legacy', ['legacy'])],
+      });
+      const SyncV2 = defineEntity({
+        name: 'SyncDropCol',
+        table: 'sync_drop_cols',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          keep: col.varchar(32).notNull(),
+        },
+      });
+      const syncDs = new DataSource({
+        type: 'sqlite',
+        database: ':memory:',
+        entities: [SyncV1],
+        synchronize: true,
+      });
+      await syncDs.initialize();
+      try {
+        // Now synchronize with SyncV2 + dropUnusedColumns: true on SQLite (which fails ALTER TABLE DROP COLUMN if index still exists!)
+        const syncDsV2 = new DataSource({
+          type: 'custom',
+          driver: syncDs.driver,
+          entities: [SyncV2],
+        });
+        const { diff } = await synchronizeSchema(syncDsV2, { dropUnusedColumns: true });
+        assert.ok(diff.indexesToDrop.some((i) => i.indexName === 'idx_sync_legacy'));
+        assert.ok(diff.columnsToDrop.some((c) => c.columnName === 'legacy'));
+        const afterSnap = await introspectDatabase(syncDs.driver);
+        assert.equal(afterSnap.tables.sync_drop_cols.columns.legacy, undefined);
+        assert.equal(afterSnap.tables.sync_drop_cols.indexes.idx_sync_legacy, undefined);
+      } finally {
+        await syncDs.destroy();
+      }
+
+      // Transactional DDL wrapping when supportsTransactionalDdl is true: rollback on 2nd DDL failure
+      const txLog = [];
+      let txQueries = 0;
+      const failPgClient = {
+        async query(text) {
+          txLog.push(text);
+          if (text.startsWith('BEGIN') || text.startsWith('ROLLBACK') || text.startsWith('COMMIT')) {
+            return { rows: [], rowCount: 0 };
+          }
+          if (text.includes('CREATE TABLE')) {
+            txQueries++;
+            if (txQueries === 2) throw new Error('simulated second DDL failure');
+          }
+          return { rows: [], rowCount: 0 };
+        },
+        release() {},
+      };
+      const txPgDs = new DataSource({
+        type: 'custom',
+        driver: adaptPgPool({
+          async query(text) {
+            if (text.includes('information_schema.tables')) return { rows: [], rowCount: 0 };
+            return { rows: [], rowCount: 0 };
+          },
+          async connect() {
+            return failPgClient;
+          },
+        }),
+        entities: [ParentE, ChildE],
+      });
+      await assert.rejects(() => synchronizeSchema(txPgDs), /simulated second DDL failure/);
+      assert.ok(txLog.some((q) => q.startsWith('BEGIN')), 'Transactional DDL dialect must wrap synchronizeSchema in BEGIN');
+      assert.ok(txLog.some((q) => q.startsWith('ROLLBACK')), 'Failed transactional DDL must ROLLBACK');
+
+      // 5. [M-14] diffSnapshots detects columnsToAlter and indexesToAlter while keeping backwards-compatible fields
+      const E1 = defineEntity({
+        name: 'AlterTarget',
+        table: 'alter_targets',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          title: col.varchar(50).notNull(),
+          status: col.varchar(20).notNull().default('draft'),
+        },
+        indexes: [index('idx_alter_title', ['title'], { unique: false })],
+      });
+      const E2 = defineEntity({
+        name: 'AlterTarget',
+        table: 'alter_targets',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          title: col.varchar(120).nullable(),
+          status: col.varchar(20).notNull().default('open'),
+        },
+        indexes: [index('idx_alter_title', ['title', 'status'], { unique: true })],
+      });
+      const snap1 = buildSnapshotFromEntities([E1], sqd);
+      const snap2 = buildSnapshotFromEntities([E2], sqd);
+      const alterDiff = diffSnapshots(snap1, snap2);
+      assert.equal(alterDiff.hasChanges, true);
+      assert.equal(alterDiff.columnsToAlter.length, 2);
+      const titleAlter = alterDiff.columnsToAlter.find((c) => c.columnName === 'title');
+      assert.ok(titleAlter);
+      assert.ok(titleAlter.changes.includes('type'));
+      assert.ok(titleAlter.changes.includes('nullable'));
+      const statusAlter = alterDiff.columnsToAlter.find((c) => c.columnName === 'status');
+      assert.ok(statusAlter);
+      assert.ok(statusAlter.changes.includes('default'));
+      assert.equal(alterDiff.indexesToAlter.length, 1);
+      assert.equal(alterDiff.indexesToAlter[0].indexName, 'idx_alter_title');
+      assert.deepEqual(alterDiff.indexesToAlter[0].index.columns, ['title', 'status']);
+      assert.equal(alterDiff.indexesToAlter[0].index.unique, true);
+
+      // Identical snapshots report hasChanges: false and empty alter arrays
+      const sameDiff = diffSnapshots(snap2, snap2);
+      assert.equal(sameDiff.hasChanges, false);
+      assert.deepEqual(sameDiff.columnsToAlter, []);
+      assert.deepEqual(sameDiff.indexesToAlter, []);
+
+      // 6. [Low] Postgres composite FK query uses pg_constraint + unnest(conkey, confkey) WITH ORDINALITY & captures refSchema,
+      //    and MySQL introspectDatabase captures refSchema
+      const pgFkSql = [];
+      const pgCompSnap = await introspectDatabase(
+        adaptPgPool({
+          async query(text) {
+            pgFkSql.push(text);
+            if (text.includes('information_schema.tables')) return { rows: [{ name: 'order_lines' }], rowCount: 1 };
+            if (text.includes('information_schema.columns')) {
+              return {
+                rows: [
+                  { column_name: 'tenant_id', data_type: 'character varying', is_nullable: 'NO', column_default: null },
+                  { column_name: 'order_no', data_type: 'integer', is_nullable: 'NO', column_default: null },
+                ],
+                rowCount: 2,
+              };
+            }
+            if (text.includes("c.contype = 'f'")) {
+              return {
+                rows: [
+                  {
+                    constraint_name: 'fk_lines_order',
+                    column_name: 'tenant_id',
+                    ref_schema: 'sales',
+                    ref_table: 'orders',
+                    ref_column: 'tenant_id',
+                    on_delete: 'CASCADE',
+                    on_update: 'NO ACTION',
+                  },
+                  {
+                    constraint_name: 'fk_lines_order',
+                    column_name: 'order_no',
+                    ref_schema: 'sales',
+                    ref_table: 'orders',
+                    ref_column: 'order_no',
+                    on_delete: 'CASCADE',
+                    on_update: 'NO ACTION',
+                  },
+                ],
+                rowCount: 2,
+              };
+            }
+            return { rows: [], rowCount: 0 };
+          },
+        })
+      );
+      const fkQuery = pgFkSql.find((q) => q.includes("c.contype = 'f'"));
+      assert.ok(fkQuery, 'PG introspection must query pg_constraint');
+      assert.ok(fkQuery.includes('unnest(c.conkey, c.confkey) WITH ORDINALITY'), 'PG FK query must align composite keys via WITH ORDINALITY');
+      assert.equal(pgCompSnap.tables.order_lines.foreignKeys.length, 2);
+      assert.equal(pgCompSnap.tables.order_lines.foreignKeys[0].refSchema, 'sales');
+      assert.equal(pgCompSnap.tables.order_lines.foreignKeys[0].column, 'tenant_id');
+      assert.equal(pgCompSnap.tables.order_lines.foreignKeys[0].refColumn, 'tenant_id');
+      assert.equal(pgCompSnap.tables.order_lines.foreignKeys[1].column, 'order_no');
+      assert.equal(pgCompSnap.tables.order_lines.foreignKeys[1].refColumn, 'order_no');
+
+      const myRefSnap = await introspectDatabase(
+        adaptMysql2Pool({
+          async execute(text) {
+            if (text.includes('information_schema.tables')) return [[{ name: 'shipments' }], []];
+            if (text.includes('information_schema.columns')) {
+              return [[{ COLUMN_NAME: 'order_id', COLUMN_TYPE: 'int', IS_NULLABLE: 'NO', COLUMN_KEY: 'MUL', COLUMN_DEFAULT: null }], []];
+            }
+            if (text.includes('information_schema.key_column_usage')) {
+              return [[
+                {
+                  CONSTRAINT_NAME: 'fk_ship_order',
+                  COLUMN_NAME: 'order_id',
+                  ref_schema: 'erp_prod',
+                  ref_table: 'orders',
+                  ref_column: 'id',
+                  on_delete: 'RESTRICT',
+                  on_update: 'CASCADE',
+                },
+              ], []];
+            }
+            return [[], []];
+          },
+        })
+      );
+      assert.equal(myRefSnap.tables.shipments.foreignKeys[0].refSchema, 'erp_prod');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

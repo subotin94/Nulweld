@@ -226,7 +226,7 @@ export function serializePkPart(v) {
 }
 
 const SAFE_NATIVE_TYPE_RE =
-  /^[A-Za-z][A-Za-z0-9_ ]*(?:\([A-Za-z0-9_, ]+\))?(?:\s+[A-Za-z][A-Za-z0-9_ ]*)*(?:\[\d*\])*$/;
+  /^[A-Za-z][A-Za-z0-9_]*(?:\s+[A-Za-z][A-Za-z0-9_]*)*(?:\([A-Za-z0-9_, ]+\)(?:\s+[A-Za-z][A-Za-z0-9_]*)*)?(?:\[\d*\])*$/;
 const UNSAFE_NATIVE_TYPE_KEYWORDS_RE =
   /\b(DROP|DELETE|INSERT|UPDATE|SELECT|UNION|ALTER|CREATE|EXEC|EXECUTE|REFERENCES|CHECK|DEFAULT|CONSTRAINT|PRIMARY|FOREIGN|UNIQUE|NULL|NOT)\b/i;
 

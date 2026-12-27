@@ -1227,7 +1227,8 @@ export default { dataSource: ds, migrations: [], seeders: [] };
       assert.ok(non101Res.includes('Denied'));
       assert.equal(receivedAfterHeaders, '', 'Non-101 upgrade must NEVER forward head/smuggled bytes to upstream');
       assert.equal(/x-hop-secret/i.test(lastWsRaw), false, 'Connection-nominated hop header must be stripped');
-      assert.equal(/x-forwarded-for/i.test(lastWsRaw), false, 'Client X-Forwarded-For must be stripped from WS upgrade');
+      assert.equal(/9\.9\.9\.9/.test(lastWsRaw), false, 'Spoofed client X-Forwarded-For must be stripped from WS upgrade');
+      assert.match(lastWsRaw, /X-Forwarded-For:\s*(?:127\.0\.0\.1|::ffff:127\.0\.0\.1|::1)/i, 'WS upgrade must forward authentic client X-Forwarded-For');
       assert.equal(/keep-alive|proxy-authorization|content-length|transfer-encoding/i.test(lastWsRaw), false);
     } finally {
       await devWs.close();
@@ -1426,5 +1427,115 @@ export default { dataSource: globalThis.__nulweldTestKeepOpenDs, migrations: [],
 
     const compiledMod = await import(pathToFileURL(built.serverBuild.entry).href);
     assert.equal(compiledMod.run(), '[hi world:7]');
+  });
+
+  it('M-23 & Low dev-server: allows colons on proxied /api/* & /ws/* routes while blocking static colons, and broadcasts Backend Crash overlay via SSE', async () => {
+    const ws = makeTempDir('dev-colon-crash-');
+    const webDir = path.join(ws, 'web');
+    const apiDir = path.join(ws, 'api');
+    fs.mkdirSync(webDir, { recursive: true });
+    fs.mkdirSync(apiDir, { recursive: true });
+    fs.writeFileSync(path.join(webDir, 'index.html'), '<!DOCTYPE html><html><body>ok</body></html>', 'utf8');
+
+    // 1. Proxied /api/orders/ORD:123 succeeds while static /index.html:Zone.Identifier returns 403
+    const mockApi = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ url: req.url }));
+    });
+    await new Promise((r) => mockApi.listen(0, '127.0.0.1', r));
+    const mockPort = mockApi.address().port;
+
+    const devProxy = await startDevServer({
+      dir: webDir,
+      port: 0,
+      host: '127.0.0.1',
+      proxy: `http://127.0.0.1:${mockPort}`,
+      workspaceRoot: ws,
+      silent: true,
+    });
+    try {
+      const apiColonRes = await fetch(`${devProxy.url}/api/orders/ORD:123?mode=a:b`);
+      assert.equal(apiColonRes.status, 200);
+      const apiBody = await apiColonRes.json();
+      assert.equal(apiBody.url, '/api/orders/ORD:123?mode=a:b');
+
+      const staticColonRes = await fetch(`${devProxy.url}/index.html:Zone.Identifier`);
+      assert.equal(staticColonRes.status, 403);
+    } finally {
+      await devProxy.close();
+      await new Promise((r) => mockApi.close(() => r()));
+    }
+
+    // 2. Post-startup backend crash broadcasts `event: error` with kind "Backend Crash" over /__nulweld_hmr SSE
+    const crashEntry = path.join(apiDir, 'main.mjs');
+    fs.writeFileSync(
+      crashEntry,
+      `import http from 'node:http';
+const port = Number(process.env.PORT || 0);
+const srv = http.createServer((req, res) => {
+  if (req.url === '/api/crash-now') {
+    res.writeHead(200);
+    res.end('crashing');
+    setTimeout(() => {
+      console.error('Simulated post-startup backend failure');
+      process.exit(2);
+    }, 30);
+    return;
+  }
+  res.writeHead(200);
+  res.end('ok');
+});
+srv.listen(port, process.env.HOST || '127.0.0.1');
+`,
+      'utf8',
+    );
+
+    const devCrash = await startDevServer({
+      dir: webDir,
+      port: 0,
+      host: '127.0.0.1',
+      api: crashEntry,
+      apiPort: 0,
+      decorators: false,
+      apiStdio: 'pipe',
+      workspaceRoot: ws,
+      silent: true,
+    });
+
+    try {
+      let sseChunks = '';
+      const ssePromise = new Promise((resolve, reject) => {
+        const req = http.get(`${devCrash.url}/__nulweld_hmr`, (res) => {
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            sseChunks += chunk;
+            if (sseChunks.includes('event: error') && sseChunks.includes('Backend Crash')) {
+              req.destroy();
+              resolve(sseChunks);
+            }
+          });
+          res.on('error', () => resolve(sseChunks));
+        });
+        req.on('error', (err) => {
+          if (sseChunks.includes('Backend Crash')) resolve(sseChunks);
+          else reject(err);
+        });
+        setTimeout(() => {
+          req.destroy();
+          resolve(sseChunks);
+        }, 4000);
+      });
+
+      // Wait briefly for SSE subscription, then trigger post-startup backend crash
+      await new Promise((r) => setTimeout(r, 120));
+      const trig = await fetch(`${devCrash.url}/api/crash-now`);
+      assert.equal(trig.status, 200);
+
+      const received = await ssePromise;
+      assert.ok(received.includes('event: error'), `Expected SSE error event on backend crash, got: ${received}`);
+      assert.ok(received.includes('Backend Crash'), `Expected Backend Crash overlay payload, got: ${received}`);
+    } finally {
+      await devCrash.close();
+    }
   });
 });

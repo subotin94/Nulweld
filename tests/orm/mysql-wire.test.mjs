@@ -21,6 +21,7 @@ import {
   encryptCachingSha2Password,
 } from '../../packages/orm/drivers/mysql-driver.js';
 import { adaptMysql2Pool } from '../../packages/orm/drivers/adapters.js';
+import { DataSource, defineEntity, col, ScopeError } from '../../packages/orm/index.js';
 
 // ---------------------------------------------------------------------------
 // Minimal Pure-JS Self-Signed X.509 Certificate Builder (Zero External Deps)
@@ -2091,5 +2092,62 @@ describe('MysqlDriver binary prepared statements, result decoding, errors, trans
     await connSlow[Symbol.asyncDispose]();
     const after = calls.slice(startIdx).map((c) => c.method);
     assert.deepEqual(after, ['rollback', 'release']);
+  });
+
+  it('[H-17][Low] MySQL upsert() enforces built-in softDelete scope protection and DataSource forwards timezone/socketPath/acquireTimeoutMs', async () => {
+    const SoftItem = defineEntity({
+      name: 'MySoftItem',
+      table: 'my_soft_items',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        sku: col.varchar(32).notNull().unique(),
+        title: col.varchar(64).notNull(),
+        deletedAt: col.deletedAt(),
+      },
+    });
+
+    const executed = [];
+    const ds = new DataSource({
+      type: 'custom',
+      driver: adaptMysql2Pool({
+        async execute(text, params) {
+          executed.push({ text, params });
+          return [{ affectedRows: 1, insertId: 1 }, []];
+        },
+        async query(text, params) {
+          executed.push({ text, params });
+          return [{ affectedRows: 1, insertId: 1 }, []];
+        },
+      }),
+      entities: [SoftItem],
+    });
+    const repo = ds.getRepository(SoftItem);
+
+    // Must reject unsafe MySQL upsert on soft-deletable entity when softDelete scope is active
+    await assert.rejects(
+      () => repo.upsert({ sku: 'SKU-1', title: 'Active' }, ['sku']),
+      (err) => err instanceof ScopeError && err.scopeName === 'softDelete'
+    );
+
+    // Allowed with withDeleted: true
+    await repo.upsert({ sku: 'SKU-1', title: 'Active' }, ['sku'], { withDeleted: true });
+    const upsertSql = executed.find((q) => q.text.includes('ON DUPLICATE KEY UPDATE'));
+    assert.ok(upsertSql, 'Expected MySQL ON DUPLICATE KEY UPDATE');
+    assert.ok(!upsertSql.text.includes('`deleted_at` = VALUES(`deleted_at`)'), 'deleted_at must not be overwritten');
+
+    // Also allowed with explicit withoutScopes: ['softDelete']
+    await repo.upsert({ sku: 'SKU-2', title: 'Active 2' }, ['sku'], { withoutScopes: ['softDelete'] });
+    assert.equal(executed.filter((q) => q.text.includes('ON DUPLICATE KEY UPDATE')).length, 2);
+
+    // DataSource forwards timezone, socketPath, and acquireTimeoutMs to MysqlDriver
+    const myDs = new DataSource({
+      type: 'mysql',
+      timezone: '+02:00',
+      socketPath: '/tmp/nulweld-test.sock',
+      acquireTimeoutMs: 4321,
+    });
+    assert.equal(myDs.driver.config.timezone, '+02:00');
+    assert.equal(myDs.driver.config.socketPath, '/tmp/nulweld-test.sock');
+    assert.equal(myDs.driver.config.acquireTimeoutMs, 4321);
   });
 });

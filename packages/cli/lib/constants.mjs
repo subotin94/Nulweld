@@ -198,6 +198,13 @@ export const BOOLEAN_CLI_FLAGS = new Set([
   'fix',
   'all',
   'verbose',
+  'ai',
+  'no-ai',
+  'mcp',
+  'no-mcp',
+  'strict-zero-dep',
+  'allow-write',
+  'dry-run',
 ]);
 
 export const HMR_CLIENT_SCRIPT = `<script type="module" id="__nulweld_hmr_client">
@@ -312,12 +319,22 @@ export const HMR_CLIENT_SCRIPT = `<script type="module" id="__nulweld_hmr_client
     (document.body || document.documentElement).appendChild(host);
   }
 
+  const pendingSwaps = new WeakMap();
+  let swapSeq = 0;
+
   function swapStylesheets(files, shouldClearError = true) {
     if (shouldClearError !== false) clearOverlay();
     const list = Array.isArray(files) ? files : [];
-    const links = Array.from(document.querySelectorAll('link[rel="stylesheet"]'));
+    const links = Array.from(document.querySelectorAll('link[rel="stylesheet"]:not([data-nulweld-hmr-pending])'));
     if (links.length === 0) return false;
-    const stamp = String(Date.now());
+    const stamp = String(Date.now()) + '-' + String(++swapSeq);
+    const decodePath = (p) => {
+      try {
+        return decodeURIComponent(p);
+      } catch {
+        return p;
+      }
+    };
     const parseSameOrigin = (href) => {
       try {
         const u = new URL(href, location.href);
@@ -327,28 +344,50 @@ export const HMR_CLIENT_SCRIPT = `<script type="module" id="__nulweld_hmr_client
         return null;
       }
     };
-    const targets = new Set(list.map((f) => String(f || '').replace(/\\.(scss|css)$/i, '')));
+    const targets = new Set(list.map((f) => decodePath(String(f || '')).replace(/\\.(scss|css)$/i, '')));
     let matched = 0;
     for (const link of links) {
       const href = link.getAttribute('href') || '';
       if (!href || href.startsWith('data:')) continue;
       const url = parseSameOrigin(href);
       if (!url) continue;
-      const stem = url.pathname.replace(/\\.(scss|css)$/i, '');
+      const stem = decodePath(url.pathname).replace(/\\.(scss|css)$/i, '');
       if (targets.size === 0 || targets.has(stem)) {
         matched++;
+        const prevPending = pendingSwaps.get(link);
+        if (prevPending) {
+          prevPending.cancel();
+        }
         url.searchParams.set('_hmr', stamp);
         const clone = link.cloneNode(true);
+        clone.setAttribute('data-nulweld-hmr-pending', '1');
         clone.setAttribute('href', url.pathname + url.search);
-        let removed = false;
-        const cleanup = () => {
-          if (removed) return;
-          removed = true;
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (pendingSwaps.get(link)?.clone === clone) {
+            pendingSwaps.delete(link);
+          }
+          clone.removeAttribute('data-nulweld-hmr-pending');
           if (link.parentNode) link.remove();
         };
-        clone.addEventListener('load', cleanup, { once: true });
-        clone.addEventListener('error', cleanup, { once: true });
-        setTimeout(cleanup, 2000);
+        const cancel = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          clone.removeEventListener('load', finish);
+          clone.removeEventListener('error', finish);
+          if (pendingSwaps.get(link)?.clone === clone) {
+            pendingSwaps.delete(link);
+          }
+          if (clone.parentNode) clone.remove();
+        };
+        const timer = setTimeout(finish, 2000);
+        clone.addEventListener('load', finish, { once: true });
+        clone.addEventListener('error', finish, { once: true });
+        pendingSwaps.set(link, { clone, cancel });
         link.after(clone);
       }
     }

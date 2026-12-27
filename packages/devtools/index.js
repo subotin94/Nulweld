@@ -56,6 +56,60 @@ const HTML_SECURITY_HEADERS = Object.freeze({
 });
 
 /**
+ * Check whether an incoming request pathname targets any route owned by `DevToolsModule`
+ * (used to short-circuit all HTTP methods cleanly to `404 Not Found` before guards/405 dispatch
+ * if `NODE_ENV` transitions to production after `forRoot()`).
+ * @param {string} rawPath
+ * @param {string} basePath
+ * @param {string} [explicitGlobalPrefix='']
+ * @returns {boolean}
+ */
+function matchesDevToolsMountPath(rawPath, basePath, explicitGlobalPrefix = '') {
+  const pathOnly = String(rawPath || '/').split(/[?#]/, 1)[0].replace(/^https?:\/\/[^/?#]+/i, '') || '/';
+  const normPath = normalizePath(pathOnly);
+  const normGlobal =
+    explicitGlobalPrefix && explicitGlobalPrefix !== '/'
+      ? normalizePath(explicitGlobalPrefix)
+      : '';
+
+  if (basePath === '/') {
+    if (!normGlobal) {
+      return (
+        normPath === '/' ||
+        normPath === '/api/manifest.json' ||
+        normPath === '/assets' ||
+        normPath.startsWith('/assets/') ||
+        normPath === '/client' ||
+        normPath.startsWith('/client/')
+      );
+    }
+    if (normPath === normGlobal) return true;
+    if (!normPath.startsWith(`${normGlobal}/`)) return false;
+    const rest = normPath.slice(normGlobal.length);
+    return (
+      rest === '/api/manifest.json' ||
+      rest === '/assets' ||
+      rest.startsWith('/assets/') ||
+      rest === '/client' ||
+      rest.startsWith('/client/')
+    );
+  }
+
+  const effectiveBase = normGlobal ? `${normGlobal}${basePath}` : basePath;
+  if (normPath === effectiveBase || normPath.startsWith(`${effectiveBase}/`)) {
+    return true;
+  }
+  if (!normGlobal) {
+    const escaped = basePath.slice(1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const prefixedRe = new RegExp(`^\\/(?:[A-Za-z0-9_-]+\\/){1,4}${escaped}(?:\\/.*|$)`);
+    if (prefixedRe.test(normPath)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Infer any `globalPrefix` configured on `ResolveServerApp` from the live matched route path.
  * Handles both named mount paths (e.g. `'/__devtools'`) and root mount path (`'/'`).
  * @param {any} ctx
@@ -299,6 +353,15 @@ export const DevToolsModule = {
       };
     }
 
+    if (isProductionEnv() && customGuards.length === 0) {
+      const guardContext = isPublicRoute
+        ? 'with `public: true` and no `guards`'
+        : 'without explicit `guards`';
+      console.warn(
+        `[@nulweld/devtools] Security warning: DevToolsModule is explicitly enabled in production ${guardContext} at "${basePath}". Configure authentication/RBAC \`guards\` or disable DevTools in production.`
+      );
+    }
+
     const runtimeState = { disabled: false };
     const uiGuards = protectUi ? customGuards : [];
     const uiPublic = protectUi ? isPublicRoute : true;
@@ -378,6 +441,8 @@ export const DevToolsModule = {
 
     // Middleware strictly blocks raw traversal/unsafe paths BEFORE URL normalization collapses `..`,
     // while clean asset requests always flow through DevToolsController so global & module guards apply.
+    // When runtime-disabled (e.g. late `NODE_ENV=production`), short-circuit ALL HTTP methods targeting
+    // DevTools routes directly to `404 Not Found` before guards/router 405 dispatch so no 405/401 oracle exists.
     const innerAssetMiddleware = createDevToolsAssetMiddleware({
       basePath,
       globalPrefix: options.globalPrefix,
@@ -385,6 +450,21 @@ export const DevToolsModule = {
     });
     const assetMiddleware = (ctx, next) => {
       if (runtimeState.disabled || (!explicitEnabled && isProductionEnv())) {
+        runtimeState.disabled = true;
+        const pathname = String(ctx?.url?.pathname || '');
+        const rawUrl = String(ctx?.rawUrl || ctx?.request?.url || '');
+        if (
+          matchesDevToolsMountPath(pathname, basePath, options.globalPrefix || '') ||
+          (rawUrl && matchesDevToolsMountPath(rawUrl, basePath, options.globalPrefix || ''))
+        ) {
+          return new Response('Not Found', {
+            status: 404,
+            headers: {
+              'content-type': 'text/plain; charset=utf-8',
+              'x-content-type-options': 'nosniff',
+            },
+          });
+        }
         return next();
       }
       return innerAssetMiddleware(ctx, next);

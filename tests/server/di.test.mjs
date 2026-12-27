@@ -413,4 +413,93 @@ describe('@nulweld/server DI Container & Module System', () => {
       await mod[ASYNC_DISPOSE]();
     }
   });
+
+  it('re-exports imported DynamicModules by module class/descriptor and resolves concurrent mutual forwardRef without deadlocking', async () => {
+    // 1. DynamicModule re-export by base module class (`imports: [FeatureModule.forRoot(...)], exports: [FeatureModule]`)
+    const FEATURE_TOKEN = createToken('FEATURE_DYN_TOK');
+    class FeatureModule {
+      static forRoot(val) {
+        return {
+          module: FeatureModule,
+          providers: [{ provide: FEATURE_TOKEN, useValue: val }],
+          exports: [FEATURE_TOKEN],
+        };
+      }
+    }
+    const WrapperModule = defineModule({
+      name: 'WrapperModule',
+      imports: [FeatureModule.forRoot('from-dynamic-reexport')],
+      exports: [FeatureModule],
+    });
+
+    class ConsumerSvc {
+      val = inject(FEATURE_TOKEN);
+    }
+    const RootReExportMod = defineModule({
+      name: 'RootReExportMod',
+      imports: [WrapperModule],
+      providers: [ConsumerSvc],
+    });
+    const reApp = await createServer(RootReExportMod, { accessLog: false });
+    try {
+      assert.equal(reApp.get(ConsumerSvc).val, 'from-dynamic-reexport');
+    } finally {
+      await reApp.close();
+    }
+
+    // 2. Concurrent top-level `resolveAsync` mutual `forwardRef` resolves cleanly without deadlocking (single instantiation!)
+    const SLOW_DEP = createToken('CONC_SLOW_DEP');
+    const TOK_A = createToken('CONC_FWD_A');
+    const TOK_B = createToken('CONC_FWD_B');
+    let countA = 0;
+    let countB = 0;
+
+    const ConcMod = defineModule({
+      name: 'ConcurrentForwardRefMod',
+      providers: [
+        {
+          provide: SLOW_DEP,
+          useFactory: async () => {
+            await new Promise((r) => setTimeout(r, 15));
+            return 'slow-ready';
+          },
+        },
+        {
+          provide: TOK_A,
+          inject: [SLOW_DEP, forwardRef(() => TOK_B)],
+          useFactory: async (slow, b) => {
+            countA += 1;
+            return { name: 'A', slow, peer: b, peerName: () => b.name };
+          },
+        },
+        {
+          provide: TOK_B,
+          inject: [SLOW_DEP, forwardRef(() => TOK_A)],
+          useFactory: async (slow, a) => {
+            countB += 1;
+            return { name: 'B', slow, peer: a, peerName: () => a.name };
+          },
+        },
+      ],
+    });
+
+    const concApp = await createServer(ConcMod, { autoInit: false, accessLog: false });
+    try {
+      await concApp.container._registerModuleRecursive(ConcMod);
+      concApp.container.rootModule = concApp.container.modules[0];
+      concApp.container._linkModuleImportsAndExports();
+      const [instA, instB] = await Promise.all([
+        concApp.resolve(TOK_A),
+        concApp.resolve(TOK_B),
+      ]);
+      assert.equal(countA, 1, 'Service A must be instantiated exactly once');
+      assert.equal(countB, 1, 'Service B must be instantiated exactly once');
+      assert.equal(instA.name, 'A');
+      assert.equal(instB.name, 'B');
+      assert.equal(instA.peerName(), 'B');
+      assert.equal(instB.peerName(), 'A');
+    } finally {
+      await concApp.close();
+    }
+  });
 });

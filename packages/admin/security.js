@@ -256,38 +256,50 @@ export function resolveEffectiveBasePath(ctx, fallbackBasePath, routeSuffix = ''
  * Match a raw request pathname cleanly against an Admin mount `basePath` (either directly at
  * the start of the path or immediately after a clean static `globalPrefix` like `/v1`),
  * never matching arbitrary substrings in unrelated app routes.
+ * When `prefix === ''` (root mount), only enforces root-relative `/assets` or `/api` unless an
+ * explicit `globalPrefix` is configured so unrelated `/v1/assets/item:123` routes are untouched.
  *
  * @param {string} rawPathOnly
  * @param {string} prefix Normalized basePath (`''` for `'/'`, otherwise `'/admin'`)
+ * @param {string} [explicitGlobalPrefix='']
  * @returns {{ afterPrefix: string, isAsset: boolean, isApi: boolean } | null}
  */
-function matchAdminMountPath(rawPathOnly, prefix) {
+function matchAdminMountPath(rawPathOnly, prefix, explicitGlobalPrefix = '') {
+  const normGlobal =
+    explicitGlobalPrefix && explicitGlobalPrefix !== '/'
+      ? normalizePath(explicitGlobalPrefix)
+      : '';
+
   if (prefix === '') {
-    if (rawPathOnly === '/assets' || rawPathOnly.startsWith('/assets/')) {
-      return { afterPrefix: rawPathOnly, isAsset: true, isApi: false };
+    if (normGlobal === '') {
+      if (rawPathOnly === '/assets' || rawPathOnly.startsWith('/assets/')) {
+        return { afterPrefix: rawPathOnly, isAsset: true, isApi: false };
+      }
+      if (rawPathOnly === '/api' || rawPathOnly.startsWith('/api/')) {
+        return { afterPrefix: rawPathOnly, isAsset: false, isApi: true };
+      }
+      return null;
     }
-    if (rawPathOnly === '/api' || rawPathOnly.startsWith('/api/')) {
-      return { afterPrefix: rawPathOnly, isAsset: false, isApi: true };
+    if (rawPathOnly === normGlobal) {
+      return { afterPrefix: '/', isAsset: false, isApi: false };
     }
-    const prefixedRoot = /^\/(?:[A-Za-z0-9_-]+\/){1,4}(assets|api)(?:\/.*|$)/.exec(rawPathOnly);
-    if (prefixedRoot) {
-      const marker = `/${prefixedRoot[1]}`;
-      const idx = rawPathOnly.indexOf(marker);
-      const afterPrefix = rawPathOnly.slice(idx);
+    if (rawPathOnly.startsWith(`${normGlobal}/`)) {
+      const afterPrefix = rawPathOnly.slice(normGlobal.length);
       return {
         afterPrefix,
-        isAsset: prefixedRoot[1] === 'assets',
-        isApi: prefixedRoot[1] === 'api',
+        isAsset: afterPrefix === '/assets' || afterPrefix.startsWith('/assets/'),
+        isApi: afterPrefix === '/api' || afterPrefix.startsWith('/api/'),
       };
     }
     return null;
   }
 
-  if (rawPathOnly === prefix) {
+  const effectivePrefix = normGlobal ? `${normGlobal}${prefix}` : prefix;
+  if (rawPathOnly === effectivePrefix) {
     return { afterPrefix: '/', isAsset: false, isApi: false };
   }
-  if (rawPathOnly.startsWith(`${prefix}/`)) {
-    const afterPrefix = rawPathOnly.slice(prefix.length);
+  if (rawPathOnly.startsWith(`${effectivePrefix}/`)) {
+    const afterPrefix = rawPathOnly.slice(effectivePrefix.length);
     return {
       afterPrefix,
       isAsset: afterPrefix === '/assets' || afterPrefix.startsWith('/assets/'),
@@ -295,17 +307,19 @@ function matchAdminMountPath(rawPathOnly, prefix) {
     };
   }
 
-  // Support apps mounted with a clean leading static `globalPrefix` (e.g. `/v1/admin/assets/...`, `/v1/admin/api/...`)
-  const escaped = prefix.slice(1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const prefixedRe = new RegExp(`^\\/(?:[A-Za-z0-9_-]+\\/){1,4}${escaped}(\\/(?:assets|api)(?:\\/.*|$)|\\/(?:\\.{2}|%2e).*|$)`, 'i');
-  const m = prefixedRe.exec(rawPathOnly);
-  if (m) {
-    const afterPrefix = m[1] || '/';
-    return {
-      afterPrefix,
-      isAsset: afterPrefix === '/assets' || afterPrefix.startsWith('/assets/'),
-      isApi: afterPrefix === '/api' || afterPrefix.startsWith('/api/'),
-    };
+  if (!normGlobal) {
+    // Support apps mounted with a clean leading static `globalPrefix` (e.g. `/v1/admin/assets/...`, `/v1/admin/api/...`)
+    const escaped = prefix.slice(1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const prefixedRe = new RegExp(`^\\/(?:[A-Za-z0-9_-]+\\/){1,4}${escaped}(\\/(?:assets|api)(?:\\/.*|$)|\\/(?:\\.{2}|%2e).*|$)`, 'i');
+    const m = prefixedRe.exec(rawPathOnly);
+    if (m) {
+      const afterPrefix = m[1] || '/';
+      return {
+        afterPrefix,
+        isAsset: afterPrefix === '/assets' || afterPrefix.startsWith('/assets/'),
+        isApi: afterPrefix === '/api' || afterPrefix.startsWith('/api/'),
+      };
+    }
   }
   return null;
 }
@@ -321,13 +335,18 @@ function matchAdminMountPath(rawPathOnly, prefix) {
  * (`/api/orders/42:cancel`) work cleanly.
  *
  * @param {string} basePath
+ * @param {{ globalPrefix?: string }} [options]
  */
-export function createAdminPathSafetyMiddleware(basePath) {
+export function createAdminPathSafetyMiddleware(basePath, options = {}) {
   const prefix = basePath === '/' ? '' : normalizePath(basePath);
+  const explicitGlobalPrefix =
+    typeof options?.globalPrefix === 'string' && options.globalPrefix.trim()
+      ? normalizePath(options.globalPrefix)
+      : '';
 
   return async function adminPathSafetyMiddleware(ctx, next) {
     const rawPathOnly = extractRawPathname(ctx.rawUrl || ctx.request?.url || ctx.url?.pathname || '');
-    const matched = matchAdminMountPath(rawPathOnly, prefix);
+    const matched = matchAdminMountPath(rawPathOnly, prefix, explicitGlobalPrefix);
     if (!matched) {
       return next();
     }

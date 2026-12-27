@@ -565,7 +565,19 @@ export class RcDatepicker extends Component {
      * @returns {boolean}
      */
     const updateTime = (unit, nextVal) => {
-      const base = selectedDate ? new Date(selectedDate.getTime()) : new Date();
+      let base;
+      if (selectedDate) {
+        base = new Date(selectedDate.getTime());
+      } else {
+        const today = new Date();
+        const seed =
+          minDate && compareDay(today, minDate) < 0
+            ? minDate
+            : maxDate && compareDay(today, maxDate) > 0
+              ? (minDate || maxDate)
+              : today;
+        base = new Date(seed.getFullYear(), seed.getMonth(), seed.getDate(), 0, 0, 0, 0);
+      }
       if (unit === 'hour') {
         base.setHours(((nextVal % 24) + 24) % 24);
       } else {

@@ -531,4 +531,139 @@ describe('@nulweld/web — Angular-inspired Frontend Lifecycle Hooks & SSR State
     assert.strictEqual(sig.value.self, sig.value);
     assert.equal(sig.value.polluted, undefined);
   });
+
+  it('hydrates CSP-safe JSON <script type="application/json"> SSR state with sanitization and consume semantics', () => {
+    const dom = installMockDom();
+    cleanupDom = dom.cleanup;
+
+    // 1. Primary id #__NULWELD_SSR_STATE__ with prototype-pollution payload and per-key + root consume
+    const scriptEl = dom.document.createElement('script');
+    scriptEl.setAttribute('id', SSR_STATE_KEY);
+    scriptEl.setAttribute('type', '  Application/JSON  ');
+    scriptEl.textContent =
+      '{"user":"ada","count":42,"nested":{"__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2},"ok":true},"__proto__":{"rootPolluted":true}}';
+    dom.document.head.appendChild(scriptEl);
+
+    assert.equal(getSsrState('fb', { key: '__proto__' }), 'fb');
+    assert.equal(getSsrState('fb', { key: 'constructor' }), 'fb');
+    const nested = getSsrState(null, { key: 'nested' });
+    assert.equal(nested.ok, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(nested, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(nested, 'constructor'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(nested, 'prototype'), false);
+    assert.equal(({}).polluted, undefined);
+    assert.equal(({}).rootPolluted, undefined);
+
+    // ssrSignal reads from JSON script seamlessly
+    const countSig = ssrSignal('count', 0);
+    assert.equal(countSig.value, 42);
+
+    // Per-key consume mutates cached object so subsequent read returns fallback (does not re-parse DOM text)
+    assert.equal(getSsrState('missing', { key: 'user', consume: true }), 'ada');
+    assert.equal(getSsrState('missing', { key: 'user' }), 'missing');
+
+    // Root consume clears cached state so subsequent reads do not re-read stale JSON script
+    const full = getSsrState(null, { consume: true });
+    assert.equal(full.count, 42);
+    assert.equal(getSsrState('gone'), 'gone');
+    assert.equal(getSsrState('gone', { key: 'count' }), 'gone');
+
+    // 2. Fallback id #__nulweld_ssr_state works when primary id is absent (or non-JSON/non-script)
+    dom.document.head.removeChild(scriptEl);
+    const badPrimary = dom.document.createElement('script');
+    badPrimary.setAttribute('id', SSR_STATE_KEY);
+    badPrimary.setAttribute('type', 'text/javascript');
+    badPrimary.textContent = '{"ignored":true}';
+    dom.document.head.appendChild(badPrimary);
+
+    const fallbackScript = dom.document.createElement('script');
+    fallbackScript.setAttribute('id', '__nulweld_ssr_state');
+    fallbackScript.setAttribute('type', 'application/json');
+    fallbackScript.textContent = '{"theme":"dark"}';
+    dom.document.head.appendChild(fallbackScript);
+
+    assert.equal(getSsrState('light', { key: 'theme' }), 'dark');
+
+    // 3. window[SSR_STATE_KEY] takes precedence over JSON script (100% backwards compatibility)
+    globalThis.window[SSR_STATE_KEY] = { theme: 'high-contrast' };
+    assert.equal(getSsrState('light', { key: 'theme' }), 'high-contrast');
+    delete globalThis.window[SSR_STATE_KEY];
+
+    // 4. Malformed JSON or non-script element gracefully falls back
+    dom.document.head.removeChild(badPrimary);
+    dom.document.head.removeChild(fallbackScript);
+    const brokenScript = dom.document.createElement('script');
+    brokenScript.setAttribute('id', SSR_STATE_KEY);
+    brokenScript.setAttribute('type', 'application/json');
+    brokenScript.textContent = '{not-valid-json';
+    dom.document.head.appendChild(brokenScript);
+    assert.equal(getSsrState('safe-fallback'), 'safe-fallback');
+  });
+
+  it('completes all mount/afterViewInit hooks before running onUpdate when child onMount writes a parent-read signal (render + hydrate)', () => {
+    const dom = installMockDom();
+    cleanupDom = dom.cleanup;
+
+    for (const mode of ['render', 'hydrate']) {
+      const log = [];
+      const shared = signal('initial');
+
+      class ChildComp extends Component {
+        onMount() {
+          log.push('Child.onMount');
+          shared.value = 'from-child';
+        }
+        afterViewInit() {
+          log.push('Child.afterViewInit');
+        }
+        render() {
+          return h('span', null, 'child');
+        }
+      }
+
+      class ParentComp extends Component {
+        onMount() {
+          log.push('Parent.onMount');
+        }
+        afterViewInit() {
+          log.push('Parent.afterViewInit');
+        }
+        onUpdate() {
+          log.push(`Parent.onUpdate:${shared.peek()}`);
+        }
+        render() {
+          return h('div', null, h('em', null, shared.value), h(ChildComp));
+        }
+      }
+
+      const container = dom.document.createElement('div');
+      if (mode === 'hydrate') {
+        const div = dom.document.createElement('div');
+        const em = dom.document.createElement('em');
+        em.appendChild(dom.document.createTextNode('initial'));
+        const span = dom.document.createElement('span');
+        span.appendChild(dom.document.createTextNode('child'));
+        div.appendChild(em);
+        div.appendChild(span);
+        container.appendChild(div);
+        hydrate(h(ParentComp), container);
+      } else {
+        render(h(ParentComp), container);
+      }
+
+      assert.equal(container.querySelector('em').textContent, 'from-child');
+      assert.deepEqual(
+        log,
+        [
+          'Child.onMount',
+          'Child.afterViewInit',
+          'Parent.onMount',
+          'Parent.afterViewInit',
+          'Parent.onUpdate:from-child',
+        ],
+        `Lifecycle hooks must not invert during ${mode}()`,
+      );
+      render(null, container);
+    }
+  });
 });

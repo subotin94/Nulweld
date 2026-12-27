@@ -185,6 +185,30 @@ const created = await api.createRelease({
   body: { service: 'payments-api', ownerEmail: 'ops@nulweld.dev', channel: 'canary', replicas: 4 },
 });`;
 
+const SHOWCASE_GUARDS = `import {
+  Injectable, SetMetadata, ForbiddenException, inject, ConfigService,
+  type CanActivate, type ResolveInterceptor, type ExecutionContext,
+} from '@nulweld/server';
+
+export const RequireFeature = (flag: string) => SetMetadata('featureFlag', flag);
+
+@Injectable()
+export class TenantHeaderGuard implements CanActivate {
+  canActivate(ctx: ExecutionContext): boolean {
+    const tenantId = ctx.getHeader('x-tenant-id')?.trim();
+    if (!tenantId) throw new ForbiddenException('Missing X-Tenant-Id header');
+    ctx.tenantId = tenantId;
+    return true;
+  }
+}
+
+export class EnvelopeInterceptor implements ResolveInterceptor {
+  async intercept(ctx: ExecutionContext, next: () => Promise<unknown>) {
+    const data = await next();
+    return data instanceof Response ? data : { data, requestId: ctx.requestId };
+  }
+}`;
+
 const QUICKSTART_COMMANDS = {
   scaffold: 'npx nulweld init my-app --preset fullstack',
   demo: 'npm start',
@@ -289,6 +313,14 @@ export class HomePage extends Component {
         icon: 'globe',
         content: () => (
           <CodeBlock title="web/api.ts" language="ts" code={SHOWCASE_RPC} />
+        ),
+      },
+      {
+        id: 'guards',
+        label: t('HOME.TAB_GUARDS'),
+        icon: 'shield',
+        content: () => (
+          <CodeBlock title="server/tenant.guard.ts" language="ts" code={SHOWCASE_GUARDS} />
         ),
       },
     ];

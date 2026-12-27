@@ -22,6 +22,7 @@ import {
   WebAppModule,
   cors,
   createServer,
+  defineModule,
   rateLimit,
   securityHeaders,
   type LoggerOptions,
@@ -32,7 +33,13 @@ import {
   type ResolveServerApp,
 } from '@nulweld/server';
 import { nulweldUI } from '@nulweld/ui';
-import { ALL_PERMISSIONS } from '@workspace/erp-shared';
+import {
+  ALL_PERMISSIONS,
+  MAX_ORDER_TOTAL_AMOUNT,
+  ORDER_CURRENCIES,
+  ORDER_STATUSES,
+  type OrderRealtimeEvent,
+} from '@workspace/erp-shared';
 import { FullstackApp } from '../erp-web/app.tsx';
 import {
   AdminAuthGuard,
@@ -50,7 +57,11 @@ import {
   VIEWER_PERMISSIONS,
 } from './entities.ts';
 import { isProductionPosture, parseOriginList, toConnectSrcOrigins } from './env.ts';
-import { ORDER_CHANGED_EVENT } from './orders.gateway.ts';
+import {
+  ORDER_CHANGED_EVENT,
+  OrdersRealtimeHub,
+  REALTIME_LIMITS_TOKEN,
+} from './orders.gateway.ts';
 import { OrdersModule } from './orders.module.ts';
 import { seedDemoDatabase, type SeedResult } from './seed.ts';
 
@@ -60,7 +71,102 @@ const DEFAULT_DEV_JWT_SECRET = 'nulweld-fullstack-demo-dev-secret-hs256-32bytes!
 const MIN_PROD_JWT_SECRET_LENGTH = 32;
 const ALLOWED_DEV_CORS_ORIGINS = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
 const ALLOWED_PERMISSION_SET = new Set<string>(ALL_PERMISSIONS);
+const ALLOWED_ORDER_STATUS_SET = new Set<string>(ORDER_STATUSES);
+const ALLOWED_ORDER_CURRENCY_SET = new Set<string>(ORDER_CURRENCIES);
+const ALLOWED_ORDER_STATUS_TRANSITIONS: Record<string, ReadonlySet<string>> = Object.freeze({
+  draft: new Set(['draft', 'confirmed', 'cancelled']),
+  confirmed: new Set(['confirmed', 'shipped', 'cancelled']),
+  shipped: new Set(['shipped']),
+  cancelled: new Set(['cancelled']),
+});
+const MAX_ADMIN_ORDER_TOTAL_CENTS = Math.round(MAX_ORDER_TOTAL_AMOUNT * 100);
 const BASIC_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const SCRIPT_TAG_RE = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+const IMPORTMAP_TYPE_RE = /\btype\s*=\s*(?:"importmap"|'importmap'|importmap(?:\s|$|>))/i;
+
+function formatOrderCents(cents: number): string {
+  const whole = Math.floor(cents / 100);
+  const frac = String(cents % 100).padStart(2, '0');
+  return `${whole}.${frac}`;
+}
+
+function validateAndFormatAdminOrderTotal(raw: unknown): string {
+  if (typeof raw !== 'number' && typeof raw !== 'string') {
+    throw new BadRequestException('totalAmount must be a finite non-negative number.');
+  }
+  const str = typeof raw === 'string' ? raw.trim() : String(raw);
+  if (!str) {
+    throw new BadRequestException('totalAmount must be a finite non-negative number.');
+  }
+  const parsed = Number(str);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > MAX_ORDER_TOTAL_AMOUNT) {
+    throw new BadRequestException(
+      `totalAmount must be a finite number between 0 and ${MAX_ORDER_TOTAL_AMOUNT.toFixed(2)}.`,
+    );
+  }
+  const cents = Math.round(parsed * 100);
+  if (!Number.isSafeInteger(cents) || cents < 0 || cents > MAX_ADMIN_ORDER_TOTAL_CENTS) {
+    throw new BadRequestException('totalAmount is out of range.');
+  }
+  return formatOrderCents(cents);
+}
+
+/**
+ * Extract exact CSP `'sha256-...'` hashes for every `<script type="importmap">...</script>` block
+ * in an HTML document (normalizing CRLF -> LF per HTML5 §13.2.3.5 preprocessing rules).
+ */
+export function extractImportMapScriptHashes(html: string): string[] {
+  const hashes = new Set<string>();
+  SCRIPT_TAG_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = SCRIPT_TAG_RE.exec(html)) !== null) {
+    const attrs = match[1] || '';
+    if (!IMPORTMAP_TYPE_RE.test(attrs)) continue;
+    const normalizedBody = (match[2] ?? '').replace(/\r\n?/g, '\n');
+    const digest = crypto.createHash('sha256').update(normalizedBody, 'utf8').digest('base64');
+    hashes.add(`'sha256-${digest}'`);
+  }
+  return [...hashes];
+}
+
+function resolveWebHostingPaths(opts: CreateFullstackAppOptions) {
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const envMode = String(process.env.NULWELD_RENDER_MODE || '').trim().toLowerCase();
+  const builtWebDir = fs.existsSync(path.resolve(moduleDir, '../client/index.html'))
+    ? path.resolve(moduleDir, '../client')
+    : null;
+  const resolvedRenderMode: 'spa' | 'ssr' | 'api-only' =
+    opts.renderMode ??
+    (envMode === 'ssr' || envMode === 'spa' || envMode === 'api-only'
+      ? envMode
+      : builtWebDir
+        ? 'spa'
+        : 'api-only');
+  const explicitWebDir = String(opts.webRoot ?? opts.webDir ?? process.env.NULWELD_WEB_DIR ?? '').trim() || null;
+  const resolvedWebRoot = explicitWebDir ?? builtWebDir;
+  const explicitTemplate = String(opts.ssrTemplatePath ?? '').trim() || null;
+  const resolvedTemplatePath =
+    explicitTemplate ??
+    (resolvedWebRoot ? path.join(resolvedWebRoot, 'index.html') : path.resolve(moduleDir, '../erp-web/index.html'));
+  return {
+    resolvedRenderMode,
+    resolvedWebRoot,
+    resolvedTemplatePath,
+  };
+}
+
+function computeImportMapCspHashes(opts: CreateFullstackAppOptions): string[] {
+  const { resolvedTemplatePath } = resolveWebHostingPaths(opts);
+  try {
+    if (resolvedTemplatePath && fs.existsSync(resolvedTemplatePath)) {
+      const html = fs.readFileSync(resolvedTemplatePath, 'utf8');
+      return extractImportMapScriptHashes(html);
+    }
+  } catch {
+    // Ignore unreadable HTML template during CSP hash discovery
+  }
+  return [];
+}
 
 function normalizeAdminUserEmail(rawEmail: unknown): string {
   if (typeof rawEmail !== 'string') {
@@ -133,6 +239,8 @@ export interface CreateFullstackAppOptions {
   loginRateLimitWindowMs?: number;
   realtimeRateLimitMax?: number;
   realtimeRateLimitWindowMs?: number;
+  maxWsClients?: number;
+  maxWsClientsPerUser?: number;
   corsOrigins?: string | readonly string[];
   publicOrigin?: string;
   allowedRealtimeOrigins?: string | readonly string[];
@@ -143,6 +251,7 @@ export interface CreateFullstackAppOptions {
   renderMode?: 'spa' | 'ssr' | 'api-only';
   webRoot?: string;
   webDir?: string;
+  ssrTemplatePath?: string;
 }
 
 /**
@@ -175,6 +284,8 @@ export function createAppModule(
     auditLog?: AdminAuditEntry[];
     eventBusRef?: { current: EventBus | null };
     dataSourceRef?: { current: DataSource | null };
+    realtimeHubRef?: { current: OrdersRealtimeHub | null };
+    realtimeRateLimitStore?: MemoryRateLimitStore;
     rateLimitStore?: MemoryRateLimitStore;
     rateLimitStores?: MemoryRateLimitStore[];
   } = {},
@@ -187,30 +298,18 @@ export function createAppModule(
   const auditLog = runtimeHooks.auditLog ?? [];
   const eventBusRef = runtimeHooks.eventBusRef ?? { current: null };
   const dataSourceRef = runtimeHooks.dataSourceRef ?? { current: null };
+  const realtimeHubRef = runtimeHooks.realtimeHubRef ?? { current: null };
   const rateLimitStores: MemoryRateLimitStore[] = [
     ...(runtimeHooks.rateLimitStore ? [runtimeHooks.rateLimitStore] : []),
     ...(runtimeHooks.rateLimitStores ?? []),
   ];
   const adminPasswordService = new PasswordService();
 
-  const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const isProd = isProductionPosture();
-  const envMode = String(process.env.NULWELD_RENDER_MODE || '').trim().toLowerCase();
-  const builtWebDir = fs.existsSync(path.resolve(__dirname, '../client/index.html'))
-    ? path.resolve(__dirname, '../client')
-    : null;
-  const resolvedRenderMode: 'spa' | 'ssr' | 'api-only' =
-    opts.renderMode ??
-    (envMode === 'ssr' || envMode === 'spa' || envMode === 'api-only'
-      ? envMode
-      : builtWebDir
-        ? 'spa'
-        : 'api-only');
-  const explicitWebDir = String(opts.webRoot ?? opts.webDir ?? process.env.NULWELD_WEB_DIR ?? '').trim() || null;
-  const resolvedWebRoot = explicitWebDir ?? builtWebDir;
+  const { resolvedRenderMode, resolvedWebRoot, resolvedTemplatePath } = resolveWebHostingPaths(opts);
 
   if (resolvedRenderMode === 'ssr') {
-    if (!resolvedWebRoot || !fs.existsSync(path.join(resolvedWebRoot, 'index.html'))) {
+    if (!resolvedWebRoot || !fs.existsSync(resolvedTemplatePath)) {
       throw new Error(
         'SSR configuration error: renderMode="ssr" requires a compiled web root containing index.html ' +
           '(pass options.webDir/webRoot, set NULWELD_WEB_DIR, or build the client bundle via `node packages/cli/nulweld.mjs build erp-api`).',
@@ -224,16 +323,45 @@ export function createAppModule(
     opts.allowedRealtimeOrigins ?? process.env.ALLOWED_REALTIME_ORIGINS,
   );
 
+  const realtimeLimitsConfig = {
+    maxWsClients: opts.maxWsClients,
+    maxWsClientsPerUser: opts.maxWsClientsPerUser,
+    wsRateLimitStore: runtimeHooks.realtimeRateLimitStore,
+    wsRateLimitMax: opts.realtimeRateLimitMax ?? (isProd ? 30 : 120),
+    wsRateLimitWindowMs: opts.realtimeRateLimitWindowMs ?? 60_000,
+  };
+
+  const RealtimeLimitsModule = defineModule({
+    name: 'RealtimeLimitsModule',
+    global: true,
+    providers: [{ provide: REALTIME_LIMITS_TOKEN, useValue: realtimeLimitsConfig }],
+    exports: [REALTIME_LIMITS_TOKEN],
+  });
+
+  const emitAdminOrderChanged = (type: OrderRealtimeEvent['type'], record: any): void => {
+    if (!eventBusRef.current || !record?.id) return;
+    eventBusRef.current.emit(ORDER_CHANGED_EVENT, {
+      type,
+      orderId: record.id,
+      orderNumber: record.orderNumber,
+      status: record.status,
+      version: record.version,
+      timestamp: new Date().toISOString(),
+    });
+  };
+
   @Injectable()
   class RuntimeLifecycleHook implements OnModuleInit, OnApplicationBootstrap, OnModuleDestroy, OnApplicationShutdown {
     constructor(
       private readonly ds: DataSource,
       private readonly eventBus: EventBus,
+      private readonly realtimeHub: OrdersRealtimeHub,
     ) {}
 
     onModuleInit(): void {
       dataSourceRef.current = this.ds;
       eventBusRef.current = this.eventBus;
+      realtimeHubRef.current = this.realtimeHub;
     }
 
     onApplicationBootstrap(): void {
@@ -243,6 +371,7 @@ export function createAppModule(
     onModuleDestroy(): void {
       dataSourceRef.current = null;
       eventBusRef.current = null;
+      realtimeHubRef.current = null;
       for (const store of rateLimitStores) {
         store.close();
       }
@@ -296,6 +425,7 @@ export function createAppModule(
         path: '/health',
       }),
       DemoAuthModule,
+      RealtimeLimitsModule,
       CustomersModule,
       OrdersModule,
       DevToolsModule.forRoot({
@@ -325,6 +455,71 @@ export function createAppModule(
               canEdit: (ctx) => userHasPermission(ctx.user, 'admin.orders.write'),
               canDelete: (ctx) => userHasPermission(ctx.user, 'admin.orders.delete'),
               canRestore: (ctx) => userHasPermission(ctx.user, 'admin.orders.write'),
+            },
+            hooks: {
+              beforeCreate: async (data) => {
+                const next = { ...data };
+                if (next.status !== undefined && next.status !== null && next.status !== 'draft') {
+                  throw new BadRequestException(
+                    `New orders must start in "draft" status (received "${String(next.status)}").`,
+                  );
+                }
+                if (next.currency !== undefined && next.currency !== null) {
+                  if (!ALLOWED_ORDER_CURRENCY_SET.has(String(next.currency))) {
+                    throw new BadRequestException(`Invalid order currency "${String(next.currency)}".`);
+                  }
+                }
+                if (next.totalAmount !== undefined && next.totalAmount !== null) {
+                  next.totalAmount = validateAndFormatAdminOrderTotal(next.totalAmount);
+                }
+                return next;
+              },
+              beforeUpdate: async (patch, _ctx, before) => {
+                const nextPatch = { ...patch };
+                if (Object.prototype.hasOwnProperty.call(nextPatch, 'status') && nextPatch.status !== undefined) {
+                  const requestedStatus = String(nextPatch.status);
+                  if (!ALLOWED_ORDER_STATUS_SET.has(requestedStatus)) {
+                    throw new BadRequestException(`Invalid order status "${requestedStatus}".`);
+                  }
+                  const prevStatus = String(before?.status || 'draft');
+                  const allowedNext = ALLOWED_ORDER_STATUS_TRANSITIONS[prevStatus];
+                  if (!allowedNext || !allowedNext.has(requestedStatus)) {
+                    throw new BadRequestException(
+                      `Invalid order status transition from "${prevStatus}" to "${requestedStatus}".`,
+                    );
+                  }
+                }
+                if (Object.prototype.hasOwnProperty.call(nextPatch, 'currency') && nextPatch.currency !== undefined) {
+                  const requestedCurrency = String(nextPatch.currency);
+                  if (!ALLOWED_ORDER_CURRENCY_SET.has(requestedCurrency)) {
+                    throw new BadRequestException(`Invalid order currency "${requestedCurrency}".`);
+                  }
+                  if (requestedCurrency !== before?.currency && before?.status !== 'draft') {
+                    throw new BadRequestException(
+                      `Cannot change currency on a "${String(before?.status)}" order; currency may only be updated while in "draft" status.`,
+                    );
+                  }
+                }
+                if (
+                  Object.prototype.hasOwnProperty.call(nextPatch, 'totalAmount') &&
+                  nextPatch.totalAmount !== undefined
+                ) {
+                  nextPatch.totalAmount = validateAndFormatAdminOrderTotal(nextPatch.totalAmount);
+                }
+                return nextPatch;
+              },
+              afterCreate: async (record) => {
+                emitAdminOrderChanged('order.created', record);
+              },
+              afterUpdate: async (record) => {
+                emitAdminOrderChanged('order.updated', record);
+              },
+              afterDelete: async (record) => {
+                emitAdminOrderChanged('order.deleted', record);
+              },
+              afterRestore: async (record) => {
+                emitAdminOrderChanged('order.restored', record);
+              },
             },
             actions: [
               {
@@ -452,6 +647,16 @@ export function createAppModule(
                 }
                 return nextPatch;
               },
+              afterUpdate: async (record) => {
+                if (!record?.id) return;
+                if (record.active === false || !userHasPermission(record, 'orders.read')) {
+                  realtimeHubRef.current?.revokeUser(String(record.id));
+                }
+              },
+              afterDelete: async (record) => {
+                if (!record?.id) return;
+                realtimeHubRef.current?.revokeUser(String(record.id));
+              },
             },
             fields: {
               role: { widget: 'select', options: ['ADMIN', 'VIEWER'] },
@@ -466,7 +671,8 @@ export function createAppModule(
               useFactory: (_ds: DataSource) => ({
                 mode: 'ssr',
                 root: resolvedWebRoot,
-                templatePath: path.join(resolvedWebRoot, 'index.html'),
+                templatePath: resolvedTemplatePath,
+                ssrStateMode: 'json',
                 render: async (ctx) => {
                   const state = {
                     demoMode: !isProd,
@@ -492,6 +698,7 @@ export function createAppModule(
                 root: resolvedWebRoot,
                 prefix: '/',
                 index: 'index.html',
+                ssrStateMode: 'json',
               }),
             ]
           : []),
@@ -527,6 +734,7 @@ export async function createFullstackApp(
   const auditLog: AdminAuditEntry[] = [];
   const eventBusRef: { current: EventBus | null } = { current: null };
   const dataSourceRef: { current: DataSource | null } = { current: null };
+  const realtimeHubRef: { current: OrdersRealtimeHub | null } = { current: null };
   const loginRateLimitStore = new MemoryRateLimitStore();
   const realtimeRateLimitStore = new MemoryRateLimitStore();
 
@@ -546,11 +754,14 @@ export async function createFullstackApp(
     ...explicitCorsOrigins,
   ]);
   const cspConnectOrigins = toConnectSrcOrigins(publicAndRealtimeOrigins);
+  const importMapScriptHashes = computeImportMapCspHashes(opts);
 
   const RootModule = createAppModule(opts, {
     auditLog,
     eventBusRef,
     dataSourceRef,
+    realtimeHubRef,
+    realtimeRateLimitStore,
     rateLimitStores: [loginRateLimitStore, realtimeRateLimitStore],
   });
   const app = await createServer(RootModule, {
@@ -565,7 +776,7 @@ export async function createFullstackApp(
       frameOptions: 'SAMEORIGIN',
       contentSecurityPolicy: {
         'default-src': ["'self'"],
-        'script-src': ["'self'"],
+        'script-src': ["'self'", ...importMapScriptHashes],
         'style-src': ["'self'", "'unsafe-inline'"],
         'img-src': ["'self'", 'data:'],
         'font-src': ["'self'", 'data:'],

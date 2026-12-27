@@ -68,16 +68,38 @@ export class RcRadioGroup extends Component {
         }
       }
     }
-    for (const child of flatChildren) {
-      if (child && typeof child === 'object' && child.type === RcRadioButton) {
-        allRadios.push({
-          value: child.props?.value,
-          disabled: isDisabled || Boolean(unwrap(child.props?.disabled)),
-        });
+    /**
+     * Recursively traverse child VNode subtrees to discover static `<RcRadioButton>` descriptors,
+     * skipping nested `<RcRadioGroup>` boundaries.
+     * @param {any} node
+     */
+    const collectRadioVNodes = (node) => {
+      if (node === null || node === undefined || typeof node === 'boolean') return;
+      if (Array.isArray(node)) {
+        for (const item of node) collectRadioVNodes(item);
+        return;
       }
-    }
+      if (typeof node !== 'object') return;
+      if (node.type === RcRadioGroup) return;
+      if (node.type === RcRadioButton) {
+        allRadios.push({
+          value: node.props?.value,
+          disabled: isDisabled || Boolean(unwrap(node.props?.disabled)),
+        });
+        return;
+      }
+      const nested =
+        Array.isArray(node.children) && node.children.length > 0
+          ? node.children
+          : node.props?.children;
+      if (nested !== undefined && nested !== null) {
+        collectRadioVNodes(nested);
+      }
+    };
+    collectRadioVNodes(flatChildren);
 
     const enabledRadios = allRadios.filter((r) => !r.disabled);
+    const hasDiscoveredRadios = allRadios.length > 0;
     const hasCheckedEnabled = enabledRadios.some((r) => valuesEqual(r.value, resolvedValue));
     const firstEnabledValue = enabledRadios.length > 0 ? enabledRadios[0].value : undefined;
 
@@ -86,6 +108,7 @@ export class RcRadioGroup extends Component {
       value: resolvedValue,
       disabled: isDisabled,
       size,
+      hasDiscoveredRadios,
       hasCheckedEnabled,
       firstEnabledValue,
       /**
@@ -240,7 +263,10 @@ export class RcRadioButton extends Component {
 
     const isTabStop =
       !isDisabled &&
-      (!group || isChecked || (!group.hasCheckedEnabled && valuesEqual(group.firstEnabledValue, value)));
+      (!group ||
+        isChecked ||
+        !group.hasDiscoveredRadios ||
+        (!group.hasCheckedEnabled && valuesEqual(group.firstEnabledValue, value)));
 
     /** @param {any} event */
     const handleSelect = (event) => {

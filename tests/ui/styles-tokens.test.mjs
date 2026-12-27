@@ -261,6 +261,15 @@ test('styles: preserves official Resolve Fluent design tokens, cascade layers, a
     '.rc-infinite-scroll',
     '.rc-tree',
     '.rc-virtual-scroll-viewport',
+    '.nc-drawer-native',
+    '.nc-breadcrumb-list',
+    '.nc-popover-panel',
+    '.nc-skeleton-block',
+    '.nc-avatar',
+    '.nc-avatar-group',
+    '.nc-stepper-list',
+    '.nc-divider',
+    '.nc-empty-state',
   ]) {
     assert.ok(bundleCss.includes(selector), `Expected nulweld-styles.css to include ${selector}`);
   }

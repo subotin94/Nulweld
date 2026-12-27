@@ -59,6 +59,9 @@ export function RcChip(props = {}) {
   /** @param {any} e */
   const handleKeyDown = (e) => {
     if (isDisabled || !isClickable) return;
+    if (e?.target?.closest?.('.rc-chip-close') || (e?.currentTarget && e.target !== e.currentTarget)) {
+      return;
+    }
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       onClick(e);

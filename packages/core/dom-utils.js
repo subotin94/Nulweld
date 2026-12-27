@@ -104,6 +104,9 @@ export const FORBIDDEN_PROPS_LOWER = new Set([
   'innerhtml',
   'outerhtml',
   'srcdoc',
+  '__proto__',
+  'constructor',
+  'prototype',
 ]);
 
 export const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,/i;
@@ -123,6 +126,10 @@ export const UNITLESS_CSS_PROPS = new Set([
   'zIndex', 'zoom', 'fillOpacity', 'floodOpacity', 'stopOpacity', 'strokeDasharray',
   'strokeDashoffset', 'strokeMiterlimit', 'strokeOpacity', 'strokeWidth',
 ]);
+
+const UNITLESS_CSS_PROPS_KEBAB = new Set(
+  Array.from(UNITLESS_CSS_PROPS, (p) => p.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())),
+);
 
 export const VALID_TAG_RE = /^[a-zA-Z][a-zA-Z0-9:-]*$/;
 export const VALID_ATTR_RE = /^[a-zA-Z_:][a-zA-Z0-9_.:-]*$/;
@@ -310,7 +317,7 @@ export function formatCssValue(prop, val) {
   if (val === null || val === undefined || val === false) return '';
   if (typeof val === 'number') {
     if (!Number.isFinite(val)) return '';
-    if (val === 0 || prop.startsWith('--') || UNITLESS_CSS_PROPS.has(prop)) {
+    if (val === 0 || prop.startsWith('--') || UNITLESS_CSS_PROPS_KEBAB.has(toCssPropName(prop))) {
       return String(val);
     }
     return `${val}px`;
@@ -735,8 +742,10 @@ export function setSingleProp(el, tagLower, rawName, nextVal, prevVal) {
  * @param {Record<string, any>} nextProps
  */
 export function patchProps(el, tagLower, prevProps, nextProps) {
+  const hasOwn = Object.prototype.hasOwnProperty;
   let hasNextStyle = false;
   for (const key in nextProps) {
+    if (!hasOwn.call(nextProps, key)) continue;
     if (key.toLowerCase() === 'style') {
       hasNextStyle = true;
       break;
@@ -747,25 +756,27 @@ export function patchProps(el, tagLower, prevProps, nextProps) {
   let hasPrevStyle = false;
 
   for (const key in prevProps) {
+    if (!hasOwn.call(prevProps, key)) continue;
     if (isForbiddenProp(key)) continue;
     const isStyle = key.toLowerCase() === 'style';
     if (isStyle) {
       prevStyleVal = prevProps[key];
       hasPrevStyle = true;
     }
-    if (!(key in nextProps)) {
-      if (key === 'class' && 'className' in nextProps) continue;
-      if (key === 'className' && 'class' in nextProps) continue;
+    if (!hasOwn.call(nextProps, key)) {
+      if (key === 'class' && hasOwn.call(nextProps, 'className')) continue;
+      if (key === 'className' && hasOwn.call(nextProps, 'class')) continue;
       if (isStyle && hasNextStyle) continue;
       setSingleProp(el, tagLower, key, undefined, prevProps[key]);
     }
   }
   for (const key in nextProps) {
+    if (!hasOwn.call(nextProps, key)) continue;
     if (isForbiddenProp(key)) continue;
     const nextVal = nextProps[key];
     const prevVal = key.toLowerCase() === 'style'
-      ? (key in prevProps ? prevProps[key] : (hasPrevStyle ? prevStyleVal : undefined))
-      : prevProps[key];
+      ? (hasOwn.call(prevProps, key) ? prevProps[key] : (hasPrevStyle ? prevStyleVal : undefined))
+      : (hasOwn.call(prevProps, key) ? prevProps[key] : undefined);
     const isControlledSync =
       (key === 'value' && nextVal !== undefined && (tagLower === 'input' || tagLower === 'textarea' || tagLower === 'select')) ||
       (key === 'checked' && nextVal !== undefined);

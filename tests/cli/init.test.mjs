@@ -504,7 +504,7 @@ describe('CLI `init` workspace-first scaffolder (`initProject` & `nulweld init`)
       assert.equal(htmlRes.status, 200);
       const html = await htmlRes.text();
       assert.ok(html.includes('Nulweld Full-Stack'), 'Expected SSR HTML from backend via dev --ssr');
-      assert.ok(html.includes('window.__NULWELD_SSR_STATE__='), 'Expected SSR state script');
+      assert.ok(html.includes('__NULWELD_SSR_STATE__'), 'Expected SSR state script');
       assert.ok(html.includes('/__nulweld_hmr'), 'Expected dev HMR script injected into SSR HTML');
       assert.ok(html.includes('@workspace/erp-shared'), 'Expected @workspace/erp-shared auto-merged into dev importmap');
 
@@ -525,7 +525,7 @@ describe('CLI `init` workspace-first scaffolder (`initProject` & `nulweld init`)
         headers: { Accept: 'application/json, */*' },
       });
       const jsonBody = await jsonAcceptRes.text();
-      assert.equal(jsonBody.includes('window.__NULWELD_SSR_STATE__='), false);
+      assert.equal(jsonBody.includes('__NULWELD_SSR_STATE__'), false);
     } finally {
       await dev.close();
     }
@@ -568,7 +568,7 @@ describe('CLI `init` workspace-first scaffolder (`initProject` & `nulweld init`)
         const homeRes = await app.fetch('/');
         assert.equal(homeRes.status, 200);
         const homeHtml = await homeRes.text();
-        assert.ok(homeHtml.includes('window.__NULWELD_SSR_STATE__='), 'Compiled server must render SSR state');
+        assert.ok(homeHtml.includes('__NULWELD_SSR_STATE__'), 'Compiled server must render SSR state');
 
         const createRes = await app.fetch('/api/tasks', {
           method: 'POST',

@@ -21,6 +21,7 @@
     "graph": "node packages/cli/nulweld.mjs graph",
     "affected:test": "node packages/cli/nulweld.mjs affected -t test",
     "sync:styles": "node packages/styles/sync-styles.mjs",
+    "sync:llms": "node scripts/generate-llms-txt.mjs",
     "pack:packages": "node scripts/pack-packages.mjs"
   },
   "dependencies": {},

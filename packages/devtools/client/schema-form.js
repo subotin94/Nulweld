@@ -13,13 +13,42 @@ const ISO_DATETIME_RE =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 /**
- * Extract `:param` and `*wildcard` segment names from a route path.
- * @param {string} fullPath
- * @returns {string[]}
+ * Advance past a balanced `(...)` regex constraint starting at `str[startIdx] === '('`.
+ * @param {string} str
+ * @param {number} startIdx
+ * @returns {number}
  */
-export function extractPathParamNames(fullPath) {
+function skipBalancedParens(str, startIdx) {
+  if (str[startIdx] !== '(') return startIdx;
+  let depth = 0;
+  let escaped = false;
+  for (let i = startIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return startIdx;
+}
+
+/**
+ * Extract `:param` (including optional `:param?` / `:param(...)?`) and `*wildcard` segment descriptors from a route path.
+ * @param {string} fullPath
+ * @returns {Array<{ name: string, optional: boolean, wildcard: boolean }>}
+ */
+export function extractPathParams(fullPath) {
   if (typeof fullPath !== 'string' || !fullPath) return [];
-  /** @type {string[]} */
+  /** @type {Array<{ name: string, optional: boolean, wildcard: boolean }>} */
   const out = [];
   const seen = new Set();
   for (const seg of fullPath.split('/')) {
@@ -27,18 +56,48 @@ export function extractPathParamNames(fullPath) {
     if (seg.startsWith(':')) {
       const m = /^:([A-Za-z0-9_$]+)/.exec(seg);
       if (m && !seen.has(m[1])) {
+        let pos = m[0].length;
+        if (seg[pos] === '(') {
+          pos = skipBalancedParens(seg, pos);
+        }
+        let isOptional = false;
+        if (seg[pos] === '?') {
+          isOptional = true;
+          pos += 1;
+        }
+        const suffix = seg.slice(pos).replace(/\\:/g, ':');
         seen.add(m[1]);
-        out.push(m[1]);
+        out.push({ name: m[1], optional: isOptional && !suffix, wildcard: false });
       }
     } else if (seg.startsWith('*')) {
-      const name = seg.length > 1 ? seg.slice(1).replace(/[^A-Za-z0-9_$].*$/, '') : 'wildcard';
+      const m = /^\*([A-Za-z0-9_$]*)/.exec(seg);
+      const name = m && m[1] ? m[1] : 'wildcard';
+      let pos = m ? m[0].length : 1;
+      if (seg[pos] === '(') {
+        pos = skipBalancedParens(seg, pos);
+      }
+      let isOptional = false;
+      if (seg[pos] === '?') {
+        isOptional = true;
+        pos += 1;
+      }
+      const suffix = seg.slice(pos).replace(/\\:/g, ':');
       if (name && !seen.has(name)) {
         seen.add(name);
-        out.push(name);
+        out.push({ name, optional: isOptional && !suffix, wildcard: true });
       }
     }
   }
   return out;
+}
+
+/**
+ * Extract `:param` and `*wildcard` segment names from a route path.
+ * @param {string} fullPath
+ * @returns {string[]}
+ */
+export function extractPathParamNames(fullPath) {
+  return extractPathParams(fullPath).map((p) => p.name);
 }
 
 /**

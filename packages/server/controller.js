@@ -477,10 +477,26 @@ export class RouteRegistry {
           handler: routeDef.handler,
         };
 
-        this.routes.push(compiledRoute);
-        this.router.add(compiledRoute.method, compiledRoute.fullPath, compiledRoute);
+        this._upsertRoute(compiledRoute);
       }
     }
+  }
+
+  /**
+   * Insert or replace an existing compiled route with the same `METHOD + fullPath`
+   * so `this.routes`, `getRouteManifest()`, and `this.router` stay deduplicated.
+   * @param {any} compiledRoute
+   */
+  _upsertRoute(compiledRoute) {
+    const existingIdx = this.routes.findIndex(
+      (r) => r.method === compiledRoute.method && r.fullPath === compiledRoute.fullPath
+    );
+    if (existingIdx !== -1) {
+      this.routes[existingIdx] = compiledRoute;
+    } else {
+      this.routes.push(compiledRoute);
+    }
+    this.router.add(compiledRoute.method, compiledRoute.fullPath, compiledRoute);
   }
 
   /**
@@ -516,6 +532,8 @@ export class RouteRegistry {
     const ctrlOptFilters = [];
     /** @type {Record<string, any>} */
     let ctrlOptMeta = {};
+    /** @type {any} */
+    let ctrlOptVersion = undefined;
     for (const cls of ctorChain) {
       const ownCtrl = getOwnMeta(cls, CONTROLLER_META);
       if (!ownCtrl || typeof ownCtrl !== 'object') continue;
@@ -523,6 +541,7 @@ export class RouteRegistry {
       if (Array.isArray(ownCtrl.interceptors)) ctrlOptInterceptors.push(...ownCtrl.interceptors);
       if (Array.isArray(ownCtrl.pipes)) ctrlOptPipes.push(...ownCtrl.pipes);
       if (Array.isArray(ownCtrl.filters)) ctrlOptFilters.push(...ownCtrl.filters);
+      if (ownCtrl.version !== undefined) ctrlOptVersion = ownCtrl.version;
       if (ownCtrl.meta && typeof ownCtrl.meta === 'object') {
         ctrlOptMeta = mergeClassAndMethodMeta(ctrlOptMeta, ownCtrl.meta);
       }
@@ -549,7 +568,6 @@ export class RouteRegistry {
 
     for (const r of routesMeta) {
       const propertyKey = r.propertyKey;
-      const customMeta = getRouteCustomMeta(ControllerClass, propertyKey);
       const methodCustomMeta = getMethodRouteCustomMeta(ControllerClass, propertyKey);
       const paramBindings = getRouteParamsMetadata(ControllerClass, propertyKey);
 
@@ -570,7 +588,7 @@ export class RouteRegistry {
       const methodLevelMeta = mergeGuardMetadata(methodGuards, methodCustomMeta);
       const combinedMeta = mergeClassAndMethodMeta(classLevelMeta, methodLevelMeta);
 
-      const version = r.version ?? customMeta[ROUTE_META_KEYS.VERSION] ?? ctrlMeta.version;
+      const version = r.version ?? combinedMeta[ROUTE_META_KEYS.VERSION] ?? ctrlOptVersion ?? ctrlMeta.version;
       const versionPrefixes = resolveVersionPrefixes(version, this.versionPrefix);
 
       const methodFn = instance?.[propertyKey];
@@ -595,9 +613,9 @@ export class RouteRegistry {
           summary: r.summary || `${controllerName}.${String(propertyKey)}`,
           description: r.description || '',
           tags: combinedTags,
-          status: r.status ?? customMeta[ROUTE_META_KEYS.STATUS] ?? 200,
+          status: r.status ?? combinedMeta[ROUTE_META_KEYS.STATUS] ?? 200,
           headers: {
-            ...(customMeta[ROUTE_META_KEYS.HEADERS] || {}),
+            ...(combinedMeta[ROUTE_META_KEYS.HEADERS] || {}),
             ...(r.headers || {}),
           },
           guards: combinedGuards,
@@ -621,8 +639,7 @@ export class RouteRegistry {
           },
         };
 
-        this.routes.push(compiledRoute);
-        this.router.add(compiledRoute.method, compiledRoute.fullPath, compiledRoute);
+        this._upsertRoute(compiledRoute);
       }
     }
   }
@@ -657,8 +674,7 @@ export class RouteRegistry {
       paramBindings: null,
       handler: routeDef.handler,
     };
-    this.routes.push(compiled);
-    this.router.add(compiled.method, compiled.fullPath, compiled);
+    this._upsertRoute(compiled);
   }
 
   /**

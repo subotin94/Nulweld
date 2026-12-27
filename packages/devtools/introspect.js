@@ -16,6 +16,22 @@ export const DEVTOOLS_INTERNAL_CONTROLLER = Symbol.for('nulweld.devtools.interna
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const SENSITIVE_META_KEY_RE =
   /(?:pass(?:word|wd)?|secret|token|api[_-]?key|private[_-]?key|credential|auth(?:orization)?|cookie|session|jwt|salt|hash)/i;
+const LOCAL_DEV_ENVS = Object.freeze(new Set(['development', 'dev', 'test', 'local']));
+const DEFAULT_MAX_JSON_DEPTH = 24;
+const DEFAULT_MAX_JSON_NODES = 25_000;
+
+/**
+ * Create a mutable node/depth budget shared across a single recursive sanitization traversal.
+ * @param {number} [maxDepth]
+ * @param {number} [maxNodes]
+ */
+function createSanitizeBudget(maxDepth = DEFAULT_MAX_JSON_DEPTH, maxNodes = DEFAULT_MAX_JSON_NODES) {
+  return {
+    nodes: 0,
+    maxDepth,
+    maxNodes,
+  };
+}
 
 /** @type {Record<string, '1:1' | 'N:1' | '1:N' | 'N:M'>} */
 const RELATION_CARDINALITY = Object.freeze({
@@ -65,12 +81,30 @@ try {
 /**
  * Recursively convert any value into a safe, circular-free, prototype-pollution-free
  * JSON-serializable snapshot so `/api/manifest.json` never crashes on unusual metadata.
+ * Enforces depth & node budgets to prevent stack overflows and DAG expansion DoS,
+ * serializes binary buffers compactly, and tolerates throwing getters cleanly.
  * @param {any} value
  * @param {WeakSet<object>} [seen]
- * @param {{ redactSensitive?: boolean }} [opts]
+ * @param {{
+ *   redactSensitive?: boolean,
+ *   depth?: number,
+ *   maxDepth?: number,
+ *   maxNodes?: number,
+ *   budget?: { nodes: number, maxDepth: number, maxNodes: number },
+ * }} [opts]
  * @returns {any}
  */
 export function sanitizeForJson(value, seen = new WeakSet(), opts = {}) {
+  const depth = typeof opts?.depth === 'number' ? opts.depth : 0;
+  const maxDepth = typeof opts?.maxDepth === 'number' ? opts.maxDepth : DEFAULT_MAX_JSON_DEPTH;
+  const maxNodes = typeof opts?.maxNodes === 'number' ? opts.maxNodes : DEFAULT_MAX_JSON_NODES;
+  const budget = opts?.budget || createSanitizeBudget(maxDepth, maxNodes);
+
+  if (budget.nodes >= budget.maxNodes) {
+    return '[Truncated]';
+  }
+  budget.nodes += 1;
+
   if (value === null || value === undefined) return value === undefined ? null : null;
   const t = typeof value;
   if (t === 'string' || t === 'boolean') return value;
@@ -88,20 +122,56 @@ export function sanitizeForJson(value, seen = new WeakSet(), opts = {}) {
   if (value instanceof Error) {
     return { name: value.name, message: value.message };
   }
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
+    return `[Binary: ${value.byteLength} bytes]`;
+  }
+  if (ArrayBuffer.isView(value)) {
+    return `[Binary: ${value.byteLength} bytes]`;
+  }
+  if (value instanceof ArrayBuffer) {
+    return `[Binary: ${value.byteLength} bytes]`;
+  }
 
   if (seen.has(value)) {
     return '[Circular]';
   }
+  if (depth >= budget.maxDepth) {
+    return '[MaxDepth]';
+  }
   seen.add(value);
 
   const redact = Boolean(opts?.redactSensitive);
+  const childOpts = { redactSensitive: redact, depth: depth + 1, budget };
 
   try {
     if (Array.isArray(value)) {
-      return value.map((item) => sanitizeForJson(item, seen, opts));
+      const arr = [];
+      for (let i = 0; i < value.length; i++) {
+        if (budget.nodes >= budget.maxNodes) {
+          arr.push('[Truncated]');
+          break;
+        }
+        let item;
+        try {
+          item = value[i];
+        } catch {
+          arr.push('[Unreadable]');
+          continue;
+        }
+        arr.push(sanitizeForJson(item, seen, childOpts));
+      }
+      return arr;
     }
     if (value instanceof Set) {
-      return Array.from(value, (item) => sanitizeForJson(item, seen, opts));
+      const arr = [];
+      for (const item of value) {
+        if (budget.nodes >= budget.maxNodes) {
+          arr.push('[Truncated]');
+          break;
+        }
+        arr.push(sanitizeForJson(item, seen, childOpts));
+      }
+      return arr;
     }
     if (value instanceof Map) {
       /** @type {Record<string, any>} */
@@ -109,22 +179,183 @@ export function sanitizeForJson(value, seen = new WeakSet(), opts = {}) {
       for (const [k, v] of value.entries()) {
         const key = String(k);
         if (FORBIDDEN_KEYS.has(key)) continue;
-        out[key] = redact && SENSITIVE_META_KEY_RE.test(key) ? '[REDACTED]' : sanitizeForJson(v, seen, opts);
+        if (budget.nodes >= budget.maxNodes) {
+          out[key] = '[Truncated]';
+          break;
+        }
+        out[key] = redact && SENSITIVE_META_KEY_RE.test(key) ? '[REDACTED]' : sanitizeForJson(v, seen, childOpts);
       }
       return out;
     }
 
     /** @type {Record<string, any>} */
     const out = {};
-    for (const key of Object.keys(value)) {
+    let keys;
+    try {
+      keys = Object.keys(value);
+    } catch {
+      return '[Unreadable]';
+    }
+    for (const key of keys) {
       if (FORBIDDEN_KEYS.has(key)) continue;
-      const v = value[key];
+      if (budget.nodes >= budget.maxNodes) {
+        out[key] = '[Truncated]';
+        break;
+      }
+      let v;
+      try {
+        v = value[key];
+      } catch {
+        out[key] = '[Unreadable]';
+        continue;
+      }
       if (v === undefined) continue;
-      out[key] = redact && SENSITIVE_META_KEY_RE.test(key) ? '[REDACTED]' : sanitizeForJson(v, seen, opts);
+      out[key] = redact && SENSITIVE_META_KEY_RE.test(key) ? '[REDACTED]' : sanitizeForJson(v, seen, childOpts);
     }
     return out;
   } finally {
     seen.delete(value);
+  }
+}
+
+/**
+ * Recursively walk a serialized route schema descriptor (`params`, `query`, `body`, `headers`, `response`),
+ * redacting `default`, `example`, `examples`, and nested `meta` values with `'[REDACTED]'` whenever
+ * a field key or meta key matches `SENSITIVE_META_KEY_RE`.
+ * @param {any} desc
+ * @param {boolean} [isSensitiveField=false]
+ * @param {WeakSet<object>} [seen]
+ * @param {number} [depth=0]
+ * @param {{ nodes: number, maxDepth: number, maxNodes: number }} [budget]
+ * @returns {any}
+ */
+function sanitizeSchemaDescriptor(
+  desc,
+  isSensitiveField = false,
+  seen = new WeakSet(),
+  depth = 0,
+  budget = createSanitizeBudget()
+) {
+  if (desc === null || desc === undefined || typeof desc !== 'object') {
+    return sanitizeForJson(desc, seen, { depth, budget });
+  }
+  if (seen.has(desc)) return '[Circular]';
+  if (depth >= budget.maxDepth) return '[MaxDepth]';
+  if (budget.nodes >= budget.maxNodes) return '[Truncated]';
+  budget.nodes += 1;
+  seen.add(desc);
+
+  try {
+    if (Array.isArray(desc)) {
+      const arr = [];
+      for (let i = 0; i < desc.length; i++) {
+        if (budget.nodes >= budget.maxNodes) {
+          arr.push('[Truncated]');
+          break;
+        }
+        let item;
+        try {
+          item = desc[i];
+        } catch {
+          arr.push('[Unreadable]');
+          continue;
+        }
+        arr.push(sanitizeSchemaDescriptor(item, isSensitiveField, seen, depth + 1, budget));
+      }
+      return arr;
+    }
+
+    /** @type {Record<string, any>} */
+    const out = {};
+    let keys;
+    try {
+      keys = Object.keys(desc);
+    } catch {
+      return '[Unreadable]';
+    }
+    for (const key of keys) {
+      if (FORBIDDEN_KEYS.has(key)) continue;
+      if (budget.nodes >= budget.maxNodes) {
+        out[key] = '[Truncated]';
+        break;
+      }
+      let v;
+      try {
+        v = desc[key];
+      } catch {
+        out[key] = '[Unreadable]';
+        continue;
+      }
+      if (v === undefined) continue;
+
+      if (key === 'default' || key === 'example') {
+        out[key] = isSensitiveField
+          ? '[REDACTED]'
+          : sanitizeForJson(v, seen, { redactSensitive: true, depth: depth + 1, budget });
+      } else if (key === 'examples') {
+        if (isSensitiveField) {
+          out[key] = Array.isArray(v) ? v.map(() => '[REDACTED]') : '[REDACTED]';
+        } else {
+          out[key] = sanitizeForJson(v, seen, { redactSensitive: true, depth: depth + 1, budget });
+        }
+      } else if (key === 'meta') {
+        out[key] = isSensitiveField
+          ? '[REDACTED]'
+          : sanitizeForJson(v, seen, { redactSensitive: true, depth: depth + 1, budget });
+      } else if ((key === 'fields' || key === 'properties') && v && typeof v === 'object' && !Array.isArray(v)) {
+        /** @type {Record<string, any>} */
+        const mappedFields = {};
+        let fieldKeys;
+        try {
+          fieldKeys = Object.keys(v);
+        } catch {
+          out[key] = '[Unreadable]';
+          continue;
+        }
+        for (const fieldKey of fieldKeys) {
+          if (FORBIDDEN_KEYS.has(fieldKey)) continue;
+          if (budget.nodes >= budget.maxNodes) {
+            mappedFields[fieldKey] = '[Truncated]';
+            break;
+          }
+          let fieldDesc;
+          try {
+            fieldDesc = v[fieldKey];
+          } catch {
+            mappedFields[fieldKey] = '[Unreadable]';
+            continue;
+          }
+          const childSensitive = isSensitiveField || SENSITIVE_META_KEY_RE.test(fieldKey);
+          mappedFields[fieldKey] = sanitizeSchemaDescriptor(fieldDesc, childSensitive, seen, depth + 1, budget);
+        }
+        out[key] = mappedFields;
+      } else if (
+        key === 'item' ||
+        key === 'items' ||
+        key === 'rest' ||
+        key === 'key' ||
+        key === 'options' ||
+        key === 'left' ||
+        key === 'right' ||
+        key === 'oneOf' ||
+        key === 'anyOf' ||
+        key === 'allOf' ||
+        key === 'additionalProperties'
+      ) {
+        out[key] = sanitizeSchemaDescriptor(v, isSensitiveField, seen, depth + 1, budget);
+      } else if (key === 'value' && v && typeof v === 'object') {
+        out[key] = sanitizeSchemaDescriptor(v, isSensitiveField, seen, depth + 1, budget);
+      } else {
+        out[key] = sanitizeForJson(v, seen, {
+          redactSensitive: isSensitiveField || SENSITIVE_META_KEY_RE.test(key),
+          depth: depth + 1,
+          budget,
+        });
+      }
+    }
+    return out;
+  } finally {
+    seen.delete(desc);
   }
 }
 
@@ -514,8 +745,30 @@ export function collectRouteManifest(container, options = {}) {
 
   const routes = filtered.map((r) => {
     const sanitized = sanitizeForJson(r);
-    if (sanitized && typeof sanitized === 'object' && r && r.meta && typeof r.meta === 'object') {
-      sanitized.meta = sanitizeForJson(r.meta, new WeakSet(), { redactSensitive: true });
+    if (sanitized && typeof sanitized === 'object' && r && typeof r === 'object') {
+      if (r.meta && typeof r.meta === 'object') {
+        sanitized.meta = sanitizeForJson(r.meta, new WeakSet(), { redactSensitive: true });
+      }
+      if (r.schemas && typeof r.schemas === 'object') {
+        /** @type {Record<string, any>} */
+        const safeSchemas = {};
+        for (const slot of ['params', 'query', 'body', 'headers', 'response']) {
+          if (Object.prototype.hasOwnProperty.call(r.schemas, slot)) {
+            safeSchemas[slot] = r.schemas[slot]
+              ? sanitizeSchemaDescriptor(r.schemas[slot])
+              : null;
+          }
+        }
+        for (const extraSlot of Object.keys(r.schemas)) {
+          if (FORBIDDEN_KEYS.has(extraSlot) || Object.prototype.hasOwnProperty.call(safeSchemas, extraSlot)) {
+            continue;
+          }
+          safeSchemas[extraSlot] = r.schemas[extraSlot]
+            ? sanitizeSchemaDescriptor(r.schemas[extraSlot])
+            : null;
+        }
+        sanitized.schemas = safeSchemas;
+      }
     }
     return sanitized;
   });
@@ -628,7 +881,7 @@ export async function buildDevToolsManifest(options = {}) {
   const di = collectDiGraph(container);
 
   const normalizedEnv = getNormalizedNodeEnv();
-  const redactPersonas = isProductionEnv() || normalizedEnv === 'staging' || normalizedEnv === 'uat';
+  const redactPersonas = !LOCAL_DEV_ENVS.has(normalizedEnv);
 
   const personas = Array.isArray(options.personas)
     ? options.personas

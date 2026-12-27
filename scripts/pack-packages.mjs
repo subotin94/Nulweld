@@ -23,8 +23,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   applyTextReplacements,
   extractImportSpecifiers,
+  extractRequireSpecifiers,
   tokenizeJS,
 } from '../packages/cli/lib/lexer.mjs';
+import { assertSafeOutDir } from '../packages/cli/lib/utils.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -32,6 +34,7 @@ const DEFAULT_ROOT_DIR = path.resolve(__dirname, '..');
 
 const REWRITABLE_FILE_RE = /\.(?:m?js|cjs|mts|d\.ts|d\.mts)$/i;
 const SKIP_COPY_NAMES = new Set(['.DS_Store', 'Thumbs.db']);
+const PACK_EXCLUDED_TEST_RE = /\.(?:test|spec)\.(?:mjs|js|ts|mts|cts|cjs|tsx|jsx)$/i;
 
 /**
  * Normalize path separators to POSIX forward slashes.
@@ -207,34 +210,65 @@ export function buildPackageCatalog(rootDir) {
  * @param {string} absTargetPath
  * @returns {string}
  */
-export function resolveBarePackageSpecifier(targetPkg, absTargetPath) {
+export function resolveBarePackageSpecifier(targetPkg, absTargetPath, { sourcePkg = null, verify = false } = {}) {
   const relPosix = normalizeManifestRel(path.relative(targetPkg.pkgDir, absTargetPath));
+  let resolvedSpec = null;
+  let matchedExport = false;
+
   if (relPosix === './' || relPosix === './.') {
-    return targetPkg.name;
-  }
-
-  const exactHit = targetPkg.exactTargets.get(relPosix);
-  if (exactHit) return exactHit;
-
-  for (const rule of targetPkg.wildcardTargets) {
-    if (
-      relPosix.startsWith(rule.filePrefix) &&
-      relPosix.endsWith(rule.fileSuffix) &&
-      relPosix.length >= rule.filePrefix.length + rule.fileSuffix.length
-    ) {
-      const matched = relPosix.slice(
-        rule.filePrefix.length,
-        rule.fileSuffix.length > 0 ? relPosix.length - rule.fileSuffix.length : undefined,
-      );
-      return `${rule.specPrefix}${matched}${rule.specSuffix}`;
+    resolvedSpec = targetPkg.name;
+    matchedExport = true;
+  } else {
+    const exactHit = targetPkg.exactTargets.get(relPosix);
+    if (exactHit) {
+      resolvedSpec = exactHit;
+      matchedExport = true;
+    } else {
+      for (const rule of targetPkg.wildcardTargets) {
+        if (
+          relPosix.startsWith(rule.filePrefix) &&
+          relPosix.endsWith(rule.fileSuffix) &&
+          relPosix.length >= rule.filePrefix.length + rule.fileSuffix.length
+        ) {
+          const matched = relPosix.slice(
+            rule.filePrefix.length,
+            rule.fileSuffix.length > 0 ? relPosix.length - rule.fileSuffix.length : undefined,
+          );
+          resolvedSpec = `${rule.specPrefix}${matched}${rule.specSuffix}`;
+          matchedExport = true;
+          break;
+        }
+      }
     }
   }
 
-  if (relPosix === './index.js' || relPosix === './index.mjs' || relPosix === './index.d.ts') {
-    return targetPkg.name;
+  if (!resolvedSpec) {
+    if (relPosix === './index.js' || relPosix === './index.mjs' || relPosix === './index.d.ts') {
+      resolvedSpec = targetPkg.name;
+      matchedExport = !targetPkg.pkg?.exports;
+    } else {
+      resolvedSpec = `${targetPkg.name}/${relPosix.slice(2)}`;
+      matchedExport = !targetPkg.pkg?.exports;
+    }
   }
 
-  return `${targetPkg.name}/${relPosix.slice(2)}`;
+  if (verify) {
+    if (targetPkg.pkg?.exports && !matchedExport) {
+      throw new Error(
+        `Rewritten specifier "${resolvedSpec}" targets "${relPosix}" which is not exported by ${targetPkg.name}/package.json "exports"`,
+      );
+    }
+    if (sourcePkg && sourcePkg.name !== targetPkg.name) {
+      const peers = sourcePkg.pkg?.peerDependencies;
+      if (!peers || !Object.prototype.hasOwnProperty.call(peers, targetPkg.name)) {
+        throw new Error(
+          `${sourcePkg.name} references "${resolvedSpec}" (${targetPkg.name}) which is missing from ${sourcePkg.name}/package.json "peerDependencies"`,
+        );
+      }
+    }
+  }
+
+  return resolvedSpec;
 }
 
 /**
@@ -311,42 +345,81 @@ function extractSingleCallStringArg(tokens, openParenIdx) {
  * @param {string} source
  */
 export function extractRequireAndCreateRequireSpecifiers(source) {
+  return extractRequireSpecifiers(source);
+}
+
+/**
+ * Extract `new URL('<relative>', import.meta.url)` expressions using `tokenizeJS` so
+ * cross-package relative URL references (e.g. `new URL('../core/index.js', import.meta.url)`)
+ * can be rewritten to `import.meta.resolve(...)` and validated in staged packages.
+ *
+ * @param {string} source
+ */
+export function extractMetaUrlSpecifiers(source) {
   const tokens = tokenizeJS(source);
-  const requireCallees = new Set(['require']);
-
-  // Detect `<ident> = createRequire(...)` or `<ident> = <mod>.createRequire(...)`
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i];
-    if (tok.type !== 'ident' || tok.value !== 'createRequire') continue;
-    if (tokens[i + 1]?.type !== 'punct' || tokens[i + 1].value !== '(') continue;
-
-    // Walk back across optional `module.` member chain to `=`
-    let eqIdx = i - 1;
-    while (
-      eqIdx >= 1 &&
-      tokens[eqIdx]?.type === 'punct' &&
-      (tokens[eqIdx].value === '.' || tokens[eqIdx].value === '?.') &&
-      tokens[eqIdx - 1]?.type === 'ident'
-    ) {
-      eqIdx -= 2;
-    }
-    if (tokens[eqIdx]?.type === 'punct' && tokens[eqIdx].value === '=') {
-      const lhs = tokens[eqIdx - 1];
-      if (lhs?.type === 'ident' && !lhs.isPropAccess) {
-        requireCallees.add(lhs.value);
-      }
-    }
-  }
-
   const results = [];
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
-    if (tok.type !== 'ident' || tok.isPropAccess || !requireCallees.has(tok.value)) continue;
-    const next = tokens[i + 1];
-    if (!next || next.type !== 'punct' || next.value !== '(') continue;
-    const argSpec = extractSingleCallStringArg(tokens, i + 1);
-    if (argSpec) {
-      results.push({ ...argSpec, kind: 'require' });
+    if (tok.type !== 'ident' || tok.isPropAccess || tok.value !== 'new') continue;
+    const urlTok = tokens[i + 1];
+    const openTok = tokens[i + 2];
+    if (!urlTok || urlTok.type !== 'ident' || urlTok.value !== 'URL') continue;
+    if (!openTok || openTok.type !== 'punct' || openTok.value !== '(') continue;
+
+    // First argument: static string or expressionless template literal (optional parens)
+    let argIdx = i + 3;
+    let extraParens = 0;
+    while (tokens[argIdx]?.type === 'punct' && tokens[argIdx].value === '(') {
+      extraParens++;
+      argIdx++;
+    }
+    const specTok = tokens[argIdx];
+    if (!specTok) continue;
+    let specifier = null;
+    if (specTok.type === 'string') {
+      specifier = specTok.value;
+    } else if (specTok.type === 'template' && !specTok.hasExpressions) {
+      specifier = specTok.value;
+    } else {
+      continue;
+    }
+
+    let k = argIdx + 1;
+    let validParens = true;
+    for (let p = 0; p < extraParens; p++) {
+      if (tokens[k]?.type !== 'punct' || tokens[k].value !== ')') {
+        validParens = false;
+        break;
+      }
+      k++;
+    }
+    if (!validParens) continue;
+
+    // Expect `, import.meta.url )`
+    if (tokens[k]?.type !== 'punct' || tokens[k].value !== ',') continue;
+    if (
+      tokens[k + 1]?.type === 'ident' &&
+      tokens[k + 1].value === 'import' &&
+      tokens[k + 2]?.type === 'punct' &&
+      tokens[k + 2].value === '.' &&
+      tokens[k + 3]?.type === 'ident' &&
+      tokens[k + 3].value === 'meta' &&
+      tokens[k + 4]?.type === 'punct' &&
+      tokens[k + 4].value === '.' &&
+      tokens[k + 5]?.type === 'ident' &&
+      tokens[k + 5].value === 'url' &&
+      tokens[k + 6]?.type === 'punct' &&
+      tokens[k + 6].value === ')'
+    ) {
+      results.push({
+        specifier,
+        start: tok.start,
+        end: tokens[k + 6].end,
+        specStart: specTok.start,
+        specEnd: specTok.end,
+        line: tok.line,
+        kind: 'meta-url',
+      });
     }
   }
   return results;
@@ -385,9 +458,12 @@ function extractAllModuleSpecifiers(source) {
  */
 export function rewritePackageSource(source, { sourceAbsFile, sourcePkg, catalog }) {
   const specs = extractAllModuleSpecifiers(source);
+  const metaUrls = extractMetaUrlSpecifiers(source);
   const replacements = [];
   const rewrites = [];
+  const errors = [];
   const sourceDir = path.dirname(sourceAbsFile);
+  const relSource = toPosix(path.relative(sourcePkg.pkgDir, sourceAbsFile));
 
   for (const entry of specs) {
     if (entry.rewritable === false) continue;
@@ -408,7 +484,14 @@ export function rewritePackageSource(source, { sourceAbsFile, sourcePkg, catalog
       continue;
     }
 
-    const bareSpec = resolveBarePackageSpecifier(targetPkg, absTarget) + suffix;
+    let bareBase;
+    try {
+      bareBase = resolveBarePackageSpecifier(targetPkg, absTarget, { sourcePkg, verify: true });
+    } catch (err) {
+      errors.push(`${sourcePkg.name} (${sourcePkg.dirName}) at ${relSource}:${entry.line}: ${err.message}`);
+      bareBase = resolveBarePackageSpecifier(targetPkg, absTarget);
+    }
+    const bareSpec = bareBase + suffix;
     if (bareSpec !== rawSpec) {
       replacements.push({
         start: entry.start,
@@ -424,21 +507,64 @@ export function rewritePackageSource(source, { sourceAbsFile, sourcePkg, catalog
     }
   }
 
+  for (const entry of metaUrls) {
+    const rawSpec = entry.specifier;
+    if (!rawSpec.startsWith('./') && !rawSpec.startsWith('../')) continue;
+
+    const suffixIdx = rawSpec.search(/[?#]/);
+    const cleanSpec = suffixIdx === -1 ? rawSpec : rawSpec.slice(0, suffixIdx);
+    const suffix = suffixIdx === -1 ? '' : rawSpec.slice(suffixIdx);
+
+    const absTarget = path.resolve(sourceDir, cleanSpec);
+    if (isPathInside(sourcePkg.pkgDir, absTarget)) {
+      continue;
+    }
+
+    const targetPkg = catalog.packages.find((pkg) => isPathInside(pkg.pkgDir, absTarget));
+    if (!targetPkg) {
+      continue;
+    }
+
+    let bareBase;
+    try {
+      bareBase = resolveBarePackageSpecifier(targetPkg, absTarget, { sourcePkg, verify: true });
+    } catch (err) {
+      errors.push(`${sourcePkg.name} (${sourcePkg.dirName}) at ${relSource}:${entry.line}: ${err.message}`);
+      bareBase = resolveBarePackageSpecifier(targetPkg, absTarget);
+    }
+    const bareSpec = bareBase + suffix;
+    const replacement = `(() => { try { return new URL(import.meta.resolve(${JSON.stringify(bareSpec)})); } catch { return new URL("./__unresolved_peer__", import.meta.url); } })()`;
+    replacements.push({
+      start: entry.start,
+      end: entry.end,
+      replacement,
+    });
+    rewrites.push({
+      from: rawSpec,
+      to: bareSpec,
+      line: entry.line,
+      kind: 'meta-url',
+    });
+  }
+
   return {
     code: applyTextReplacements(source, replacements),
     rewrites,
+    errors,
   };
 }
 
 /**
  * Recursively copy a file or directory from `srcPath` to `destPath`, keeping all sources
- * strictly within `pkgDir`.
+ * strictly within `pkgDir`, guarding against directory symlink cycles, and skipping dotfiles
+ * and test/spec files.
  * @param {string} pkgDir
  * @param {string} srcPath
  * @param {string} destPath
  * @param {Array<{ src: string, dest: string }>} copied
+ * @param {Set<string>} [visitedRealDirs]
  */
-function copyEntrySafe(pkgDir, srcPath, destPath, copied) {
+function copyEntrySafe(pkgDir, srcPath, destPath, copied, visitedRealDirs = new Set()) {
   const resolvedSrc = path.resolve(srcPath);
   if (!isPathInside(pkgDir, resolvedSrc)) {
     throw new Error(`Refusing to copy path escaping package directory: ${srcPath}`);
@@ -451,18 +577,43 @@ function copyEntrySafe(pkgDir, srcPath, destPath, copied) {
 
   const stat = fs.statSync(resolvedSrc);
   if (stat.isDirectory()) {
-    fs.mkdirSync(destPath, { recursive: true });
-    const children = fs
-      .readdirSync(resolvedSrc, { withFileTypes: true })
-      .sort((a, b) => a.name.localeCompare(b.name));
-    for (const child of children) {
-      if (SKIP_COPY_NAMES.has(child.name)) continue;
-      copyEntrySafe(pkgDir, path.join(resolvedSrc, child.name), path.join(destPath, child.name), copied);
+    const dirKey = process.platform === 'win32' ? realSrc.toLowerCase() : realSrc;
+    if (visitedRealDirs.has(dirKey)) {
+      return;
+    }
+    visitedRealDirs.add(dirKey);
+    try {
+      fs.mkdirSync(destPath, { recursive: true });
+      const children = fs
+        .readdirSync(resolvedSrc, { withFileTypes: true })
+        .sort((a, b) => a.name.localeCompare(b.name));
+      for (const child of children) {
+        if (
+          SKIP_COPY_NAMES.has(child.name) ||
+          child.name.startsWith('.') ||
+          PACK_EXCLUDED_TEST_RE.test(child.name)
+        ) {
+          continue;
+        }
+        copyEntrySafe(
+          pkgDir,
+          path.join(resolvedSrc, child.name),
+          path.join(destPath, child.name),
+          copied,
+          visitedRealDirs,
+        );
+      }
+    } finally {
+      visitedRealDirs.delete(dirKey);
     }
     return;
   }
 
   if (stat.isFile()) {
+    const base = path.basename(resolvedSrc);
+    if (SKIP_COPY_NAMES.has(base) || base.startsWith('.') || PACK_EXCLUDED_TEST_RE.test(base)) {
+      return;
+    }
     fs.mkdirSync(path.dirname(destPath), { recursive: true });
     fs.copyFileSync(resolvedSrc, destPath);
     copied.push({ src: resolvedSrc, dest: path.resolve(destPath) });
@@ -506,7 +657,10 @@ export function validateStagedPackage(pkgEntry, stagedPkgDir) {
     if (!REWRITABLE_FILE_RE.test(stagedFile)) continue;
     const relFile = toPosix(path.relative(stagedPkgDir, stagedFile));
     const content = fs.readFileSync(stagedFile, 'utf8');
-    const specs = extractAllModuleSpecifiers(content);
+    const specs = [
+      ...extractAllModuleSpecifiers(content),
+      ...extractMetaUrlSpecifiers(content),
+    ];
     for (const entry of specs) {
       const spec = entry.specifier;
       if (!spec.startsWith('./') && !spec.startsWith('../')) continue;
@@ -514,7 +668,7 @@ export function validateStagedPackage(pkgEntry, stagedPkgDir) {
       const resolved = path.resolve(path.dirname(stagedFile), cleanSpec);
       if (!isPathInside(stagedPkgDir, resolved)) {
         errors.push(
-          `${pkgLabel}: escaping relative specifier "${spec}" at ${relFile}:${entry.line}`,
+          `${pkgLabel}: escaping relative ${entry.kind === 'meta-url' ? 'new URL(..., import.meta.url)' : 'specifier'} "${spec}" at ${relFile}:${entry.line}`,
         );
       }
     }
@@ -612,6 +766,14 @@ export function packPackages({
     throw new Error(`No @nulweld/* packages discovered under ${catalog.packagesDir}`);
   }
 
+  // Guard against destructive `--out` targeting packages/, repo root, cwd, or a subdirectory of packages/
+  assertSafeOutDir(resolvedOut, [catalog.packagesDir, resolvedRoot, process.cwd()]);
+  if (isPathInside(catalog.packagesDir, resolvedOut)) {
+    throw new Error(
+      `Refusing to use output directory "${resolvedOut}" inside packages directory "${catalog.packagesDir}".`,
+    );
+  }
+
   fs.mkdirSync(resolvedOut, { recursive: true });
 
   const results = [];
@@ -677,11 +839,14 @@ export function packPackages({
     for (const pair of uniqueCopied) {
       if (!REWRITABLE_FILE_RE.test(pair.dest)) continue;
       const original = fs.readFileSync(pair.dest, 'utf8');
-      const { code, rewrites } = rewritePackageSource(original, {
+      const { code, rewrites, errors: rewriteErrors } = rewritePackageSource(original, {
         sourceAbsFile: pair.src,
         sourcePkg: pkgEntry,
         catalog,
       });
+      if (rewriteErrors && rewriteErrors.length > 0) {
+        allErrors.push(...rewriteErrors);
+      }
       if (rewrites.length > 0) {
         fs.writeFileSync(pair.dest, code, 'utf8');
         const relFile = toPosix(path.relative(stagedPkgDir, pair.dest));

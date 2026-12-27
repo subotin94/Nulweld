@@ -494,4 +494,106 @@ describe('app — microkernel DI, plugin lifecycle, and idempotent style adoptio
     app.unmount();
     assert.deepEqual(calls, ['init-1', 'init-2', 'init-2', 'init-3', 'cleanup-2', 'cleanup-1']);
   });
+
+  it('disposes replaced singleton @Effect()s on app.provide() and untracks lazy service construction during render (M-17)', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    // 1. Replacing an active singleton service via app.provide() disposes its @Effect()s immediately
+    //    and removes them from serviceCleanups so unmount does not double-dispose
+    const watched = signal(1);
+    let effectRuns = 0;
+    let effectCleanups = 0;
+
+    class StoreBase {
+      watch() {
+        void watched.value;
+        effectRuns++;
+        return () => {
+          effectCleanups++;
+        };
+      }
+    }
+    __applyMemberDecorators(
+      [Effect()],
+      StoreBase.prototype,
+      'watch',
+      Object.getOwnPropertyDescriptor(StoreBase.prototype, 'watch'),
+    );
+    const Store = __applyClassDecorators([Injectable()], StoreBase);
+
+    const app = createApp(() => {
+      inject(Store);
+      return h('div', null, 'ok');
+    }).provide(Store);
+
+    app.mount(container);
+    assert.equal(effectRuns, 1);
+    assert.equal(effectCleanups, 0);
+    assert.equal(watched._subs.size, 1);
+
+    // Replace Store with a plain mock value -> old singleton @Effect() MUST be disposed immediately!
+    app.provide(Store, { mock: true });
+    assert.equal(effectCleanups, 1, 'replaced singleton @Effect() cleanup must run immediately on app.provide()');
+    assert.equal(watched._subs.size, 0, 'replaced singleton @Effect() must unsubscribe from signals');
+    watched.value = 2;
+    assert.equal(effectRuns, 1, 'replaced singleton @Effect() must not fire after replacement');
+
+    app.unmount();
+    assert.equal(effectCleanups, 1, 'app.unmount() must not double-dispose already-replaced singleton @Effect()');
+
+    // Also test replacing via app.provide(Store) class reset after unmount + remount
+    app.provide(Store);
+    app.mount(container);
+    assert.equal(effectRuns, 2);
+    app.unmount();
+    assert.equal(effectCleanups, 2);
+    app.mount(container);
+    assert.equal(effectRuns, 3);
+    // Replace with fresh class provider while mounted -> disposes restarted effect!
+    app.provide(Store);
+    assert.equal(effectCleanups, 3);
+    assert.equal(watched._subs.size, 0);
+    app.unmount();
+    assert.equal(effectCleanups, 3);
+
+    // 2. Lazy @Injectable() service construction inside component render() must NOT leak signal tracking
+    const ctorSig = signal('init');
+    const depSig = signal('dep-init');
+    let renderCount = 0;
+
+    class DepSvcBase {
+      constructor() {
+        this.snap = depSig.value;
+      }
+    }
+    const DepSvc = __applyClassDecorators([Injectable()], DepSvcBase);
+
+    class LazySvcBase {
+      constructor() {
+        this.dep = inject(DepSvc);
+        this.ctorSnap = ctorSig.value;
+      }
+    }
+    const LazySvc = __applyClassDecorators([Injectable()], LazySvcBase);
+
+    function Consumer() {
+      renderCount++;
+      const svc = inject(LazySvc);
+      return h('span', null, `${svc.ctorSnap}:${svc.dep.snap}`);
+    }
+
+    const app2 = createApp(Consumer).provide(DepSvc).provide(LazySvc);
+    app2.mount(container);
+    assert.equal(renderCount, 1);
+    assert.equal(container.textContent, 'init:dep-init');
+    assert.equal(ctorSig._subs.size, 0, 'lazy service constructor signal read must not subscribe rendering component');
+    assert.equal(depSig._subs.size, 0, 'transitive lazy dependency signal read must not subscribe rendering component');
+
+    ctorSig.value = 'changed';
+    depSig.value = 'dep-changed';
+    assert.equal(renderCount, 1, 'updating signals read only during lazy service construction must not re-render component');
+    app2.unmount();
+  });
 });

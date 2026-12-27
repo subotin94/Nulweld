@@ -12,15 +12,72 @@ import { GATEWAY_META, setOwnMeta } from './metadata.js';
 import { Scope, requestContextStorage, runInInjectionContext } from './di.js';
 import { ExecutionContext, parseCookies, sanitizeRequestId } from './pipeline.js';
 import { safeParseSearchParams } from './security.js';
-import { matchPathPattern, normalizePath } from './router.js';
+import { normalizePath } from './router.js';
 import { createURLPattern } from './compat.js';
 
 export const wsMessageChannel = diagnostics_channel.channel('nulweld:ws:message');
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const GATEWAY_DESCRIPTOR_BRAND = Symbol.for('nulweld.gatewayDescriptor');
+const UPGRADE_ERROR_GUARD = Symbol.for('nulweld.ws.upgradeErrorGuard');
 const WS_KEY_B64_RE = /^[A-Za-z0-9+/]{22}==$/;
 const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * Attach a defensive pre-connect `'error'` listener to an upgrade socket so
+ * client disconnects/resets (`ECONNRESET`, `EPIPE`) during handshake/guards
+ * never crash Node.js before steady-state handlers take over.
+ * @param {import('node:net').Socket} socket
+ */
+function attachUpgradeErrorGuard(socket) {
+  if (!socket || typeof socket.on !== 'function') return;
+  if (typeof (/** @type {any} */ (socket))[UPGRADE_ERROR_GUARD] === 'function') return;
+  const onPreConnectError = () => {
+    try {
+      if (!socket.destroyed) socket.destroy();
+    } catch {
+      // ignore
+    }
+  };
+  (/** @type {any} */ (socket))[UPGRADE_ERROR_GUARD] = onPreConnectError;
+  socket.on('error', onPreConnectError);
+}
+
+/**
+ * Remove the temporary pre-connect `'error'` guard once steady-state error
+ * handling is attached.
+ * @param {import('node:net').Socket} socket
+ */
+function detachUpgradeErrorGuard(socket) {
+  if (!socket || typeof socket.off !== 'function') return;
+  const guard = (/** @type {any} */ (socket))[UPGRADE_ERROR_GUARD];
+  if (typeof guard === 'function') {
+    socket.off('error', guard);
+    delete (/** @type {any} */ (socket))[UPGRADE_ERROR_GUARD];
+  }
+}
+
+/**
+ * Safely reject an HTTP upgrade socket with a status line without throwing if
+ * the socket is already closed, unwritable, or destroyed.
+ * @param {import('node:net').Socket} socket
+ * @param {string} statusLine
+ */
+function safeRejectSocket(socket, statusLine) {
+  if (!socket || socket.destroyed) return;
+  try {
+    if (socket.writable !== false) {
+      socket.write(`HTTP/1.1 ${statusLine}\r\nConnection: close\r\n\r\n`);
+    }
+  } catch {
+    // Socket closed or errored concurrently
+  }
+  try {
+    if (!socket.destroyed) socket.destroy();
+  } catch {
+    // ignore
+  }
+}
 
 /**
  * Strictly decode UTF-8 bytes per RFC 6455 §8.1; returns `null` on invalid UTF-8 sequences.
@@ -455,7 +512,8 @@ export class WebSocketConnection {
     this.user = init.user;
     this.maxPayloadBytes = init.maxPayloadBytes;
     this.maxFragments = init.maxFragments ?? 128;
-    this.maxBufferedBytes = init.maxBufferedBytes ?? 1024 * 1024;
+    const defaultMaxBuffered = Math.max(1024 * 1024, (init.maxPayloadBytes ?? 1024 * 1024) * 2);
+    this.maxBufferedBytes = init.maxBufferedBytes ?? defaultMaxBuffered;
     /** @type {Set<string>} */
     this.rooms = new Set();
     this.isAlive = true;
@@ -492,14 +550,18 @@ export class WebSocketConnection {
    * @returns {boolean}
    */
   _writeFrame(frame) {
-    if (this.readyState !== 1 || this.socket.destroyed) return false;
+    if (this.readyState !== 1 || this.socket.destroyed || this.socket.writable === false) return false;
     const queued = typeof this.socket.writableLength === 'number' ? this.socket.writableLength : 0;
     if (queued + frame.length > this.maxBufferedBytes) {
       this.close(1008, 'Write buffer limit exceeded', { destroy: true });
       return false;
     }
-    this.socket.write(frame);
-    return true;
+    try {
+      this.socket.write(frame);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -908,6 +970,8 @@ export function defineGateway(path, options) {
   if (!options || typeof options !== 'object') {
     throw new TypeError('defineGateway(path, options) requires an options object.');
   }
+  const maxPayloadBytes = options.maxPayloadBytes ?? 1024 * 1024; // 1 MB default
+  const maxBufferedBytes = options.maxBufferedBytes ?? Math.max(1024 * 1024, maxPayloadBytes * 2);
   const descriptor = {
     [GATEWAY_DESCRIPTOR_BRAND]: true,
     path: normalizePath(path || '/ws'),
@@ -915,9 +979,9 @@ export function defineGateway(path, options) {
     guards: Array.isArray(options.guards) ? [...options.guards] : [],
     allowedOrigins: options.allowedOrigins,
     trustProxy: Boolean(options.trustProxy),
-    maxPayloadBytes: options.maxPayloadBytes ?? 1024 * 1024, // 1 MB default
+    maxPayloadBytes,
     maxFragments: options.maxFragments ?? 128,
-    maxBufferedBytes: options.maxBufferedBytes ?? 1024 * 1024,
+    maxBufferedBytes,
     heartbeatIntervalMs: options.heartbeatIntervalMs ?? 30_000,
     setup: options.setup,
     onConnect: options.onConnect,
@@ -956,7 +1020,7 @@ export class WebSocketGatewayRuntime {
     this.trustProxy = Boolean(definition.trustProxy);
     this.maxPayloadBytes = definition.maxPayloadBytes ?? 1024 * 1024;
     this.maxFragments = definition.maxFragments ?? 128;
-    this.maxBufferedBytes = definition.maxBufferedBytes ?? 1024 * 1024;
+    this.maxBufferedBytes = definition.maxBufferedBytes ?? Math.max(1024 * 1024, this.maxPayloadBytes * 2);
     this.heartbeatIntervalMs = definition.heartbeatIntervalMs ?? 30_000;
     this._pattern = createURLPattern({ pathname: this.path });
 
@@ -990,14 +1054,22 @@ export class WebSocketGatewayRuntime {
     const norm = normalizePath(pathname);
     const res = this._pattern.exec({ pathname: norm });
     if (!res) {
-      return matchPathPattern(this.path, norm) && !this.path.includes(':') ? {} : null;
+      return null;
     }
     const groups = res.pathname?.groups || {};
     /** @type {Record<string, string>} */
     const params = Object.create(null);
     for (const [k, v] of Object.entries(groups)) {
       if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype' && v !== undefined) {
-        params[k] = v;
+        if (v.includes('%')) {
+          try {
+            params[k] = decodeURIComponent(v);
+          } catch {
+            return null;
+          }
+        } else {
+          params[k] = v;
+        }
       }
     }
     return params;
@@ -1104,6 +1176,9 @@ export class WebSocketGatewayRuntime {
    * @param {Record<string, string>} params
    */
   async handleUpgrade(req, socket, head, params) {
+    attachUpgradeErrorGuard(socket);
+    if (!socket || socket.destroyed) return;
+
     const method = String(req.method || '').toUpperCase();
     const upgradeTokens = String(req.headers.upgrade || '')
       .toLowerCase()
@@ -1129,22 +1204,19 @@ export class WebSocketGatewayRuntime {
       wsVersion !== '13' ||
       !validKey
     ) {
-      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-      socket.destroy();
+      safeRejectSocket(socket, '400 Bad Request');
       return;
     }
 
     const host = String(req.headers.host || '127.0.0.1').trim();
     if (!host || /[\s/\\?#@]/.test(host)) {
-      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-      socket.destroy();
+      safeRejectSocket(socket, '400 Bad Request');
       return;
     }
 
     const originHeader = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
     if (!isWsOriginAllowed(originHeader, host, this.allowedOrigins, req, this.trustProxy)) {
-      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-      socket.destroy();
+      safeRejectSocket(socket, '403 Forbidden');
       return;
     }
 
@@ -1183,8 +1255,7 @@ export class WebSocketGatewayRuntime {
       }
       webRequest = new Request(url.href, { method: 'GET', headers });
     } catch {
-      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-      socket.destroy();
+      safeRejectSocket(socket, '400 Bad Request');
       return;
     }
 
@@ -1194,12 +1265,22 @@ export class WebSocketGatewayRuntime {
     try {
       query = safeParseSearchParams(url.searchParams, 'websocket query');
     } catch {
-      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-      socket.destroy();
+      safeRejectSocket(socket, '400 Bad Request');
       return;
     }
 
     const abortController = new AbortController();
+    const onPreConnectAbort = () => {
+      if (!abortController.signal.aborted) {
+        abortController.abort(new Error('WebSocket client disconnected during upgrade'));
+      }
+    };
+    socket.once('close', onPreConnectAbort);
+    socket.once('error', onPreConnectAbort);
+    if (socket.destroyed) {
+      onPreConnectAbort();
+    }
+
     const ctx = new ExecutionContext({
       request: webRequest,
       url,
@@ -1228,6 +1309,7 @@ export class WebSocketGatewayRuntime {
     try {
       const guardPassed = await requestContextStorage.run(contextState, async () => {
         for (const rawGuard of this.guards) {
+          if (socket.destroyed) return false;
           const guard = this.container.resolvePipelineComponent(rawGuard, this.moduleNode);
           if (!guard) return false;
           let ok;
@@ -1243,34 +1325,43 @@ export class WebSocketGatewayRuntime {
         return true;
       });
       if (!guardPassed) {
-        if (!socket.destroyed && socket.writable) {
-          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-        }
-        if (!socket.destroyed) socket.destroy();
+        safeRejectSocket(socket, '403 Forbidden');
         return;
       }
     } catch (err) {
       const status = /** @type {any} */ (err)?.status === 401 ? '401 Unauthorized' : '403 Forbidden';
-      if (!socket.destroyed && socket.writable) {
-        socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
-      }
-      if (!socket.destroyed) socket.destroy();
+      safeRejectSocket(socket, status);
       return;
+    } finally {
+      socket.off('close', onPreConnectAbort);
+      socket.off('error', onPreConnectAbort);
     }
 
-    if (socket.destroyed || !socket.writable) {
+    if (socket.destroyed || socket.writable === false) {
       return;
     }
 
     // Complete RFC 6455 handshake
     const acceptKey = computeWebSocketAccept(wsKey);
-    socket.write(
-      'HTTP/1.1 101 Switching Protocols\r\n' +
-        'Upgrade: websocket\r\n' +
-        'Connection: Upgrade\r\n' +
-        `Sec-WebSocket-Accept: ${acceptKey}\r\n` +
-        '\r\n'
-    );
+    try {
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\n' +
+          'Upgrade: websocket\r\n' +
+          'Connection: Upgrade\r\n' +
+          `Sec-WebSocket-Accept: ${acceptKey}\r\n` +
+          '\r\n'
+      );
+    } catch {
+      try {
+        if (!socket.destroyed) socket.destroy();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (socket.destroyed) {
+      return;
+    }
 
     if (typeof socket.setNoDelay === 'function') socket.setNoDelay(true);
 
@@ -1341,10 +1432,13 @@ export class WebSocketGatewayRuntime {
     };
     socket.on('data', bufferPreConnectData);
 
+    // Attach steady-state error listener BEFORE detaching the pre-connect guard so
+    // there is never a window with zero `'error'` listeners.
     socket.on('error', (err) => {
       invokeOnError(err);
       notifyDisconnect(1006, err.message);
     });
+    detachUpgradeErrorGuard(socket);
 
     socket.once('close', () => {
       notifyDisconnect(1006, 'Connection closed');
@@ -1421,12 +1515,10 @@ export class WebSocketServer {
    * @returns {boolean}
    */
   handleUpgrade(req, socket, head) {
+    attachUpgradeErrorGuard(socket);
     const rawUrl = req.url || '/';
     if (rawUrl.startsWith('//')) {
-      if (!socket.destroyed && socket.writable) {
-        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-      }
-      if (!socket.destroyed) socket.destroy();
+      safeRejectSocket(socket, '400 Bad Request');
       return true;
     }
     let pathname;

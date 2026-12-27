@@ -185,6 +185,18 @@ export declare function __applyParamDecorators(
 // Server Module & Dependency Injection Decorators
 // ---------------------------------------------------------------------------
 
+/**
+ * Declares a NestJS-inspired Nulweld server module wiring imports, controllers, providers, and exports.
+ * @example
+ * ```ts
+ * @Module({
+ *   imports: [OrmModule.forFeature([TaskEntity])],
+ *   controllers: [TasksController],
+ *   providers: [TasksService],
+ * })
+ * export class TasksModule {}
+ * ```
+ */
 export declare function Module(metadata?: ModuleDecoratorMetadata): ClassDecorator;
 
 export declare function Global(): ClassDecorator;
@@ -206,6 +218,20 @@ export declare function Optional(
 // Server Controller, Route & Response Decorators
 // ---------------------------------------------------------------------------
 
+/**
+ * Marks a class as an HTTP route controller with an optional route prefix.
+ * @example
+ * ```ts
+ * @Controller('/api/tasks')
+ * export class TasksController {
+ *   constructor(@Inject(TasksService) private readonly tasks: TasksService) {}
+ *   @Get() list() { return this.tasks.findAll(); }
+ *   @Post() create(@Body(new ValidationPipe({ transform: true })) dto: CreateTaskDto) {
+ *     return this.tasks.create(dto);
+ *   }
+ * }
+ * ```
+ */
 export declare function Controller(prefixOrOptions?: string | ControllerDecoratorOptions): ClassDecorator;
 export declare function Controller(target: Function): void;
 

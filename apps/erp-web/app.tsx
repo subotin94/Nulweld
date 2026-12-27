@@ -401,15 +401,22 @@ export class FullstackApp extends Component {
 
     const seq = ++this.dataReqSeq;
     const authSeq = this.authReqSeq;
+    const canReadCustomers = hasPerm(this.currentUser, 'customers.read');
+    const canViewDeleted =
+      hasPerm(this.currentUser, 'orders.delete') || hasPerm(this.currentUser, 'orders.write');
+    const effectiveIncludeDeleted = includeDeleted && canViewDeleted;
     this.loadingData = true;
     this.apiError = '';
 
     const run = (async () => {
       try {
-        const [ordersRes, customersRes] = await Promise.all([
-          api.orders.list({ query: { page: 1, pageSize: 50, withDeleted: includeDeleted } }),
-          api.customers.list(),
-        ]);
+        const ordersPromise = api.orders.list({
+          query: { page: 1, pageSize: 50, withDeleted: effectiveIncludeDeleted },
+        });
+        const customersPromise = canReadCustomers
+          ? api.customers.list().catch(() => ({ items: [] as CustomerSummary[], total: 0 }))
+          : Promise.resolve({ items: [] as CustomerSummary[], total: 0 });
+        const [ordersRes, customersRes] = await Promise.all([ordersPromise, customersPromise]);
         if (seq !== this.dataReqSeq || authSeq !== this.authReqSeq) return;
         this.orders = ordersRes.items;
         this.customers = customersRes.items;
@@ -588,11 +595,13 @@ export class FullstackApp extends Component {
     this.refreshInFlight = null;
     this.pendingRefresh = false;
     this.disconnectRealtime();
+    this.dialog.closeAll();
     setAuthToken(null);
     batch(() => {
       this.currentUser = null;
       this.authLoading = false;
       this.loadingData = false;
+      this.showDeleted = false;
       this.orders = [];
       this.customers = [];
       this.liveEvents = [];
@@ -1066,6 +1075,7 @@ export class FullstackApp extends Component {
                 <div class="fs-row">
                   <RcToggle
                     checked={this.showDeleted}
+                    disabled={!canWrite && !canDelete}
                     label="Show Deleted"
                     onChange={(checked: boolean) => {
                       this.showDeleted = Boolean(checked);

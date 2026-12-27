@@ -16,6 +16,8 @@ import { WebSocketGatewayRuntime, WebSocketServer } from './realtime.js';
 import { EventBus } from './events.js';
 import { Logger } from './logger.js';
 
+const MIDDLEWARE_CLOSE = Symbol.for('nulweld.middleware.close');
+
 /**
  * Full Nulweld Server application instance.
  * Supports socketless `app.fetch(request)`, live `app.listen(port)`, graceful shutdown,
@@ -433,6 +435,23 @@ export class ResolveServerApp {
         } catch (err) {
           this.logger.error('Error closing transport adapter during shutdown', { err });
         }
+        try {
+          await this.pipeline.close();
+          if (!this._wired && Array.isArray(this.container.moduleMiddlewares)) {
+            for (const entry of this.container.moduleMiddlewares) {
+              const hook = entry?.middleware?.[MIDDLEWARE_CLOSE];
+              if (typeof hook === 'function') {
+                try {
+                  await hook();
+                } catch (err) {
+                  this.logger.error('Error closing module middleware resource during shutdown', { err });
+                }
+              }
+            }
+          }
+        } catch (err) {
+          this.logger.error('Error closing pipeline middlewares during shutdown', { err });
+        }
         await this.container.shutdown(signal);
       } finally {
         this.url = null;
@@ -460,7 +479,12 @@ export class ResolveServerApp {
 export async function createServer(AppModule, options = {}) {
   const app = new ResolveServerApp(AppModule, options);
   if (options.autoInit !== false) {
-    await app.init();
+    try {
+      await app.init();
+    } catch (err) {
+      await app.close('init-failed').catch(() => {});
+      throw err;
+    }
   }
   return app;
 }

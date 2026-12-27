@@ -1,10 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import crypto from 'node:crypto';
 import diagnostics_channel from 'node:diagnostics_channel';
 import {
   EventBus,
+  NodeHttpAdapter,
   RequestContext,
   SchedulerModule,
   SchedulerService,
@@ -440,5 +442,219 @@ describe('@nulweld/server Realtime (SSE & RFC 6455 WebSockets), EventBus & Sched
     await firstRun;
     assert.equal(abortedOnShutdown, true);
     assert.ok(typeof releaseSlowJob === 'function');
+  });
+
+  it('handles WS upgrade socket errors (ECONNRESET during async guard, unwritable pre-101 write) [C-1], 503 during shutdown & async upgrade rejections [M-2], exact gateway matching & param decoding [M-3], and maxPayload echo', async () => {
+    // 1. [C-1] Socket error (ECONNRESET) during async guard aborts ctx.signal and never crashes Node
+    let releaseGuard;
+    let observedAborted = false;
+    let guardEntered;
+    const guardEnteredPromise = new Promise((r) => { guardEntered = r; });
+
+    const FaultGw = defineGateway('/ws/fault', {
+      heartbeatIntervalMs: 0,
+      guards: [
+        async (ctx) => {
+          guardEntered();
+          await new Promise((resolve) => {
+            releaseGuard = resolve;
+            ctx.signal.addEventListener('abort', () => {
+              observedAborted = true;
+              resolve();
+            }, { once: true });
+          });
+          return true;
+        },
+      ],
+    });
+
+    // 2. [M-3] Static /ws must NOT shadow /ws/admin; param gateway decodes URI components & rejects malformed %
+    const RootWsGw = defineGateway('/ws', {
+      heartbeatIntervalMs: 0,
+      onConnect(client) { client.send('root-ws'); },
+    });
+    const AdminWsGw = defineGateway('/ws/admin', {
+      heartbeatIntervalMs: 0,
+      onConnect(client) { client.send('admin-ws'); },
+    });
+    const RoomWsGw = defineGateway('/ws/rooms/:room', {
+      heartbeatIntervalMs: 0,
+      maxPayloadBytes: 4096,
+      onMessage(client, data) {
+        client.send(data); // Echo valid maxPayloadBytes frame without 1008
+      },
+      onConnect(client) {
+        client.send(`room:${client.params.room}`);
+      },
+    });
+
+    const app = await createServer(
+      defineModule({
+        name: 'WsHardeningApp',
+        gateways: [FaultGw, RootWsGw, AdminWsGw, RoomWsGw],
+      }),
+      { accessLog: false },
+    );
+    const info = await app.listen(0, '127.0.0.1');
+
+    try {
+      const validKey = crypto.randomBytes(16).toString('base64');
+
+      class MockUpgradeSocket extends EventEmitter {
+        constructor() {
+          super();
+          this.destroyed = false;
+          this.writable = true;
+          this.chunks = [];
+        }
+        write(d) {
+          if (this.destroyed || !this.writable) {
+            throw new Error('EPIPE: write after end');
+          }
+          this.chunks.push(String(d));
+          return true;
+        }
+        destroy() {
+          if (!this.destroyed) {
+            this.destroyed = true;
+            this.writable = false;
+            this.emit('close');
+          }
+        }
+      }
+
+      // 1a. Emit ECONNRESET during async guard execution -> no uncaught exception, ctx.signal aborted
+      const faultSock = new MockUpgradeSocket();
+      const handled = app.wsServer.handleUpgrade(
+        /** @type {any} */ ({
+          method: 'GET',
+          url: '/ws/fault',
+          headers: {
+            host: `127.0.0.1:${info.port}`,
+            upgrade: 'websocket',
+            connection: 'Upgrade',
+            'sec-websocket-key': validKey,
+            'sec-websocket-version': '13',
+          },
+        }),
+        /** @type {any} */ (faultSock),
+        Buffer.alloc(0),
+      );
+      assert.equal(handled, true);
+      await guardEnteredPromise;
+
+      const resetErr = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+      assert.doesNotThrow(() => faultSock.emit('error', resetErr));
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(observedAborted, true);
+      assert.equal(faultSock.destroyed, true);
+      if (releaseGuard) releaseGuard();
+
+      // 1b. Pre-101 write rejection on a throwing socket does not crash Node
+      const badWriteSock = new MockUpgradeSocket();
+      badWriteSock.write = () => {
+        throw new Error('EPIPE simulated');
+      };
+      app.wsServer.handleUpgrade(
+        /** @type {any} */ ({
+          method: 'GET',
+          url: '/ws/fault',
+          headers: {
+            host: `127.0.0.1:${info.port}`,
+            upgrade: 'websocket',
+            connection: 'keep-alive', // triggers 400 rejection write
+            'sec-websocket-key': validKey,
+            'sec-websocket-version': '13',
+          },
+        }),
+        /** @type {any} */ (badWriteSock),
+        Buffer.alloc(0),
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(badWriteSock.destroyed, true);
+
+      // 3. [M-3] Verify /ws does not shadow /ws/admin and /ws/rooms/:room decodes params & rejects malformed %
+      assert.deepEqual({ ...app.wsServer.gateways[1].match('/ws') }, {});
+      assert.equal(app.wsServer.gateways[1].match('/ws/admin'), null);
+      assert.deepEqual({ ...app.wsServer.gateways[2].match('/ws/admin') }, {});
+      assert.deepEqual({ ...app.wsServer.gateways[3].match('/ws/rooms/team%20alpha') }, { room: 'team alpha' });
+      assert.equal(app.wsServer.gateways[3].match('/ws/rooms/%ZZ'), null);
+
+      const adminConn = await connectRawWs({ port: info.port, path: '/ws/admin' });
+      const adminFrame = await adminConn.nextFrame();
+      assert.equal(adminFrame.text, 'admin-ws');
+      adminConn.socket.destroy();
+
+      // 4. [Low maxBufferedBytes] Echoing a valid maxPayloadBytes (4096B) frame on default maxBufferedBytes succeeds
+      const roomConn = await connectRawWs({ port: info.port, path: '/ws/rooms/room%201' });
+      const greeting = await roomConn.nextFrame();
+      assert.equal(greeting.text, 'room:room 1');
+      const maxPayload = 'Z'.repeat(4096);
+      roomConn.sendText(maxPayload);
+      const echoed = await roomConn.nextFrame();
+      assert.equal(echoed.text, maxPayload);
+      roomConn.socket.destroy();
+
+      // 5. [M-2] NodeHttpAdapter rejects upgrades with 503 during graceful shutdown & handles async upgrade rejections cleanly
+      const adapter = new NodeHttpAdapter();
+      let asyncFallbackCalled = false;
+      adapter.onUpgrade(async (req) => {
+        if (req.url === '/async-throw') {
+          throw new Error('async upgrade boom');
+        }
+        if (req.url === '/async-decline') {
+          return false;
+        }
+        return false;
+      });
+      adapter.onUpgrade((req, socket) => {
+        if (req.url === '/async-decline') {
+          asyncFallbackCalled = true;
+          socket.write('HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return true;
+        }
+        return false;
+      });
+      const adapterInfo = await adapter.listen(async () => new Response('ok'), { port: 0, host: '127.0.0.1' });
+      try {
+        const rawUpgrade = (reqPath) =>
+          new Promise((resolve, reject) => {
+            const sock = net.createConnection({ port: adapterInfo.port, host: '127.0.0.1' }, () => {
+              sock.write(
+                `GET ${reqPath} HTTP/1.1\r\n` +
+                  `Host: 127.0.0.1:${adapterInfo.port}\r\n` +
+                  'Upgrade: websocket\r\n' +
+                  'Connection: Upgrade\r\n' +
+                  `Sec-WebSocket-Key: ${validKey}\r\n` +
+                  'Sec-WebSocket-Version: 13\r\n\r\n',
+              );
+            });
+            let out = '';
+            sock.on('data', (c) => { out += c.toString('utf8'); });
+            sock.on('close', () => resolve(out));
+            sock.on('error', (err) => {
+              if (out) resolve(out);
+              else reject(err);
+            });
+          });
+
+        const errRes = await rawUpgrade('/async-throw');
+        assert.match(errRes, /^HTTP\/1\.1 500 Internal Server Error/);
+
+        const decRes = await rawUpgrade('/async-decline');
+        assert.equal(asyncFallbackCalled, true);
+        assert.match(decRes, /^HTTP\/1\.1 200 OK/);
+
+        adapter._closing = true;
+        const closingRes = await rawUpgrade('/async-decline');
+        assert.match(closingRes, /^HTTP\/1\.1 503 Service Unavailable/);
+        adapter._closing = false;
+      } finally {
+        await adapter.close();
+      }
+    } finally {
+      await app.close();
+    }
   });
 });

@@ -1,4 +1,4 @@
-import type { Signal, InjectionToken, ResolvePlugin, ResolveApp } from '../core/index.js';
+import type { ReadonlySignal, InjectionToken, ResolvePlugin, ResolveApp } from '../core/index.js';
 
 export type MessageDictionary = {
   readonly [key: string]: string | number | boolean | MessageDictionary;
@@ -13,7 +13,7 @@ export interface I18nOptions {
 export interface I18nPlugin extends ResolvePlugin {
   readonly name: '@nulweld/i18n';
   readonly version: string;
-  readonly locale: Signal<string>;
+  readonly locale: ReadonlySignal<string>;
   readonly availableLocales: string[];
   install(app: ResolveApp): void;
   setLocale(code: string): void;

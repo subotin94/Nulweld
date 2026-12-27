@@ -68,3 +68,14 @@ All 30 Resolve Components live in focused modules under `packages/ui/components/
 - `components/dialog.js` — `RcDialogHost` (native `<dialog class="rc-dialog-native">` wrapping `<rc-dialog-container class="rc-dialog">`)
 - `components/toast.js` — `RcToastHost` (`<rc-toast-container>` + `<rc-toast>`)
 - `components/tooltip.js` — `RcTooltip`
+
+### Nulweld-Native Components (`Nc*` — 8)
+Token-pure Nulweld components styled via `@nulweld/styles` (`bridge.css` / `nulweld-styles.css`) for Light & Dark parity:
+- `components/drawer.js` — `NcDrawer` (native `<dialog>` top-layer slide-over sheet: `right`/`left`/`top`/`bottom`, Escape & backdrop close)
+- `components/breadcrumb.js` — `NcBreadcrumb` (accessible `<nav><ol>` trail with icons, custom separator, `maxItems` overflow expand, `aria-current="page"`)
+- `components/popover.js` — `NcPopover` (anchored click/hover interactive card with outside-click & Escape close and fixed-overlay escape)
+- `components/skeleton.js` — `NcSkeleton` (`text`, `circle`, `rect`, `card` presets + `loading={false}` content wrapper)
+- `components/avatar.js` — `NcAvatar`, `NcAvatarGroup`, `extractInitials` (image + initials fallback on error, presence dot, stacked `+N` overflow)
+- `components/stepper.js` — `NcStepper` (horizontal/vertical multi-step progress & clickable/linear wizard with keyboard nav)
+- `components/divider.js` — `NcDivider` (horizontal/vertical `solid`/`dashed`/`dotted` separator with optional aligned label)
+- `components/empty-state.js` — `NcEmptyState` (structured zero-data panel with semantic icon badge, title, description, and CTA slot)

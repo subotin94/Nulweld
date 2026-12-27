@@ -12,6 +12,34 @@ import { RcIcon } from './icon.js';
 import { RcButton } from './button.js';
 import { RcCheckbox } from './checkbox.js';
 
+const INTERACTIVE_TREE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON']);
+
+/**
+ * Returns true when `target` (or an ancestor before `boundary`) is an interactive HTML element
+ * whose keyboard interactions must not be hijacked by treeitem row navigation.
+ * @param {any} target
+ * @param {any} boundary
+ * @returns {boolean}
+ */
+function isInteractiveTreeDescendant(target, boundary) {
+  let node = target;
+  while (node && node !== boundary) {
+    const tag = typeof node.tagName === 'string' ? node.tagName.toUpperCase() : '';
+    if (INTERACTIVE_TREE_TAGS.has(tag)) return true;
+    if (tag === 'A' && typeof node.hasAttribute === 'function' && node.hasAttribute('href')) {
+      return true;
+    }
+    if (typeof node.getAttribute === 'function') {
+      const ce = node.getAttribute('contenteditable');
+      if (ce === 'true' || ce === '') return true;
+    } else if (node.isContentEditable) {
+      return true;
+    }
+    node = node.parentNode;
+  }
+  return false;
+}
+
 /**
  * Flatten currently visible tree nodes in visual order for keyboard navigation.
  * Guards against null/non-object entries and cyclic node graphs via ancestor tracking.
@@ -239,6 +267,13 @@ export class RcTree extends Component {
      */
     const handleRowKeyDown = (e, node) => {
       if (node.disabled) return;
+      if (
+        e?.currentTarget &&
+        e.target !== e.currentTarget &&
+        isInteractiveTreeDescendant(e.target, e.currentTarget)
+      ) {
+        return;
+      }
       const id = String(node.id);
       const enabledEntries = visibleEntries.filter((x) => !x.disabled);
       const pos = enabledEntries.findIndex((x) => String(x.node.id) === id);

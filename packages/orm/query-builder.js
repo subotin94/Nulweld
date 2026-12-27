@@ -2,7 +2,12 @@
 import { isSqlFragment, compileSql } from './sql-tag.js';
 import { compileWhere } from './where-compiler.js';
 import { collectScopeWhereEntries } from './scopes.js';
-import { hydrateColumnValue, hydrateEntityRow, extractDecodedJsonFields } from './entity.js';
+import {
+  hydrateColumnValue,
+  hydrateEntityRow,
+  extractDecodedJsonFields,
+  serializeColumnValue,
+} from './entity.js';
 import { QueryError, ScopeError } from './errors.js';
 import {
   assertSafeIdentifier,
@@ -887,7 +892,13 @@ export class QueryBuilder {
 
   /**
    * Builds JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT/OFFSET SQL fragments.
-   * @param {{ countOnly?: boolean, rawMode?: boolean, takeOverride?: number | null }} [opts]
+   * @param {{
+   *   countOnly?: boolean,
+   *   rawMode?: boolean,
+   *   takeOverride?: number | null,
+   *   pkPageOnly?: boolean,
+   *   pkFilter?: unknown[][],
+   * }} [opts]
    */
   _buildSql(opts = {}) {
     const d = this._dialect;
@@ -897,7 +908,8 @@ export class QueryBuilder {
     const scopeOpts = { withDeleted: this._withDeleted, unscoped: this._unscoped };
 
     // Compile SELECT list first so any SqlFragment parameters keep exact lexical order ($1, $2, ...)
-    const selectCols = opts.countOnly ? [] : this._buildSelectList(Boolean(opts.rawMode), params, state);
+    const selectCols =
+      opts.countOnly || opts.pkPageOnly ? [] : this._buildSelectList(Boolean(opts.rawMode), params, state);
 
     // FROM
     const fromClause = `FROM ${quoteTableName(d, this._entityMeta.table, this._entityMeta.schema)} AS ${d.quoteIdent(this._alias)}`;
@@ -1037,6 +1049,28 @@ export class QueryBuilder {
 
     const allWhereParts = [...scopeSqlParts];
     if (userWhereSql) allWhereParts.push(userWhereSql);
+    if (Array.isArray(opts.pkFilter) && opts.pkFilter.length > 0) {
+      const pkCols = this._entityMeta.getPrimaryColumns();
+      if (pkCols.length === 1) {
+        const pkCol = pkCols[0];
+        const phs = opts.pkFilter.map((tuple) => {
+          params.push(serializeColumnValue(pkCol, tuple[0], d));
+          return d.placeholder(state.idx++);
+        });
+        allWhereParts.push(
+          `${d.quoteIdent(this._alias)}.${d.quoteIdent(pkCol.columnName)} IN (${phs.join(', ')})`
+        );
+      } else if (pkCols.length > 1) {
+        const orParts = opts.pkFilter.map((tuple) => {
+          const andParts = pkCols.map((pkCol, i) => {
+            params.push(serializeColumnValue(pkCol, tuple[i], d));
+            return `${d.quoteIdent(this._alias)}.${d.quoteIdent(pkCol.columnName)} = ${d.placeholder(state.idx++)}`;
+          });
+          return `(${andParts.join(' AND ')})`;
+        });
+        allWhereParts.push(`(${orParts.join(' OR ')})`);
+      }
+    }
     const whereClause = allWhereParts.length > 0 ? `WHERE ${allWhereParts.join(' AND ')}` : '';
 
     const groupClause =
@@ -1095,6 +1129,68 @@ export class QueryBuilder {
       return { sql, params };
     }
 
+    if (opts.pkPageOnly) {
+      const pkCols = this._entityMeta.getPrimaryColumns();
+      const pkSelectList = pkCols
+        .map((pk, i) => `${d.quoteIdent(this._alias)}.${d.quoteIdent(pk.columnName)} AS ${d.quoteIdent(`__pk_${i}`)}`)
+        .join(', ');
+      /** @type {string[]} */
+      const groupByExprs = pkCols.map((pk) => `${d.quoteIdent(this._alias)}.${d.quoteIdent(pk.columnName)}`);
+      const groupBySet = new Set(groupByExprs);
+
+      /** @type {Set<string>} */
+      const toOneAliases = new Set([this._alias]);
+      for (const join of this._joins) {
+        if (
+          toOneAliases.has(join.parentAlias) &&
+          (join.resolved.kind === 'manyToOne' || join.resolved.kind === 'oneToOne')
+        ) {
+          toOneAliases.add(join.alias);
+        }
+      }
+
+      let pkOrderClause = '';
+      if (this._orderBys.length > 0) {
+        const orderExprs = this._orderBys.map((o) => {
+          const expr = this._resolveFieldRef(o.field, params, state);
+          let isToOneField = false;
+          if (typeof o.field === 'string') {
+            if (!o.field.includes('.')) {
+              isToOneField = true;
+            } else {
+              const aliasPart = o.field.split('.')[0];
+              if (toOneAliases.has(aliasPart)) isToOneField = true;
+            }
+          }
+          if (isToOneField) {
+            if (!groupBySet.has(expr)) {
+              groupBySet.add(expr);
+              groupByExprs.push(expr);
+            }
+            return `${expr} ${o.direction}`;
+          }
+          const aggFn = o.direction === 'DESC' ? 'MAX' : 'MIN';
+          return `${aggFn}(${expr}) ${o.direction}`;
+        });
+        pkOrderClause = `ORDER BY ${orderExprs.join(', ')}`;
+      }
+
+      const effectiveTake = opts.takeOverride !== undefined ? opts.takeOverride : this._take;
+      const pkLimitClause = d.limitOffset(effectiveTake, this._skip);
+      const sql = [
+        `SELECT ${pkSelectList}`,
+        fromClause,
+        ...joinClauses,
+        whereClause,
+        `GROUP BY ${groupByExprs.join(', ')}`,
+        pkOrderClause,
+        pkLimitClause,
+      ]
+        .filter(Boolean)
+        .join(' ');
+      return { sql, params, hasToManyJoin: true };
+    }
+
     const selectClause = `SELECT ${selectCols.join(', ')}`;
 
     const orderClause =
@@ -1109,8 +1205,9 @@ export class QueryBuilder {
     const effectiveTake = opts.takeOverride !== undefined ? opts.takeOverride : this._take;
 
     // If there are no to-many joins (or in rawMode), apply SQL LIMIT/OFFSET directly;
-    // with to-many joins in entity mode, we honor pagination accurately on deduplicated root entities!
-    const limitClause = opts.rawMode || !hasToManyJoin ? d.limitOffset(effectiveTake, this._skip) : '';
+    // with to-many joins in entity mode, two-phase pagination applies LIMIT/OFFSET in phase 1!
+    const limitClause =
+      opts.rawMode || (!hasToManyJoin && !opts.pkFilter) ? d.limitOffset(effectiveTake, this._skip) : '';
 
     const sql = [
       selectClause,
@@ -1167,8 +1264,15 @@ export class QueryBuilder {
    * @param {boolean} hasToManyJoin
    * @param {number | null | undefined} [takeOverride]
    * @param {Set<string> | null} [decodedJsonFields]
+   * @param {{ skipPaginationSlice?: boolean, pkOrderMap?: Map<string, number> }} [hydrateOpts]
    */
-  async _hydrateJoinedRows(rawRows, hasToManyJoin, takeOverride, decodedJsonFields = null) {
+  async _hydrateJoinedRows(
+    rawRows,
+    hasToManyJoin,
+    takeOverride,
+    decodedJsonFields = null,
+    hydrateOpts = {}
+  ) {
     const rootPrefix = `${this._alias}__`;
     /** @type {Map<unknown, any>} */
     const rootMap = new Map();
@@ -1272,8 +1376,18 @@ export class QueryBuilder {
     }
 
     let entities = Array.from(rootMap.values());
+    if (hydrateOpts.pkOrderMap && hydrateOpts.pkOrderMap.size > 0) {
+      const orderMap = hydrateOpts.pkOrderMap;
+      entities.sort((a, b) => {
+        const ka = extractEntityPkKey(this._entityMeta, a);
+        const kb = extractEntityPkKey(this._entityMeta, b);
+        const ia = orderMap.has(ka) ? /** @type {number} */ (orderMap.get(ka)) : Number.MAX_SAFE_INTEGER;
+        const ib = orderMap.has(kb) ? /** @type {number} */ (orderMap.get(kb)) : Number.MAX_SAFE_INTEGER;
+        return ia - ib;
+      });
+    }
     const effectiveTake = takeOverride !== undefined ? takeOverride : this._take;
-    if (hasToManyJoin && (this._skip !== null || effectiveTake !== null)) {
+    if (!hydrateOpts.skipPaginationSlice && hasToManyJoin && (this._skip !== null || effectiveTake !== null)) {
       const start = this._skip ?? 0;
       const end = effectiveTake !== null ? start + effectiveTake : undefined;
       entities = entities.slice(start, end);
@@ -1293,9 +1407,93 @@ export class QueryBuilder {
   }
 
   /**
+   * Checks whether two-phase PK pagination should be used for a to-many joined query.
+   * @param {number | null} effectiveTake
+   * @returns {boolean}
+   */
+  _shouldUseTwoPhasePagination(effectiveTake) {
+    const hasToManyJoin = this._joins.some(
+      (j) => j.resolved.kind === 'oneToMany' || j.resolved.kind === 'manyToMany'
+    );
+    return (
+      hasToManyJoin &&
+      (this._skip !== null || effectiveTake !== null) &&
+      this._entityMeta.getPrimaryColumns().length > 0 &&
+      this._groupBys.length === 0 &&
+      this._havings.length === 0
+    );
+  }
+
+  /**
+   * Executes two-phase pagination for to-many joins:
+   * Phase 1 fetches only the paginated page of distinct root PKs using SQL LIMIT/OFFSET.
+   * Phase 2 fetches joined rows solely for those root PKs, preserving Phase 1 ordering.
+   * @param {number | null} effectiveTake
+   * @param {string} operation
+   */
+  async _executePaginatedToMany(effectiveTake, operation) {
+    if (effectiveTake !== null && effectiveTake <= 0) {
+      return [];
+    }
+    const pkCols = this._entityMeta.getPrimaryColumns();
+    const phase1 = this._buildSql({ rawMode: false, pkPageOnly: true, takeOverride: effectiveTake });
+    const pkRes = await this._manager._execQuery(phase1.sql, phase1.params, {
+      entity: this._entityMeta.name,
+      operation: `${operation}.pageIds`,
+    });
+    if (pkRes.rows.length === 0) {
+      return [];
+    }
+
+    /** @type {unknown[][]} */
+    const pkTuples = [];
+    /** @type {Map<string, number>} */
+    const pkOrderMap = new Map();
+    for (let i = 0; i < pkRes.rows.length; i += 1) {
+      const row = pkRes.rows[i];
+      const tuple = pkCols.map((pkCol, idx) => hydrateColumnValue(pkCol, row[`__pk_${idx}`]));
+      const parts = tuple.map((v) => serializePkPart(v));
+      const key = parts.length === 1 ? parts[0] : parts.join('\u001f');
+      if (!pkOrderMap.has(key)) {
+        pkOrderMap.set(key, pkTuples.length);
+        pkTuples.push(tuple);
+      }
+    }
+
+    const chunkSize = pkCols.length > 1 ? Math.max(1, Math.floor(400 / pkCols.length)) : 400;
+    /** @type {Record<string, unknown>[]} */
+    const allRows = [];
+    /** @type {Set<string> | null} */
+    let decodedJsonFields = null;
+
+    for (let start = 0; start < pkTuples.length; start += chunkSize) {
+      const chunk = pkTuples.slice(start, start + chunkSize);
+      const phase2 = this._buildSql({ rawMode: false, pkFilter: chunk });
+      const res = await this._manager._execQuery(phase2.sql, phase2.params, {
+        entity: this._entityMeta.name,
+        operation,
+      });
+      if (!decodedJsonFields) {
+        decodedJsonFields = extractDecodedJsonFields(res.fields);
+      }
+      for (const r of res.rows) {
+        allRows.push(r);
+      }
+    }
+
+    return this._hydrateJoinedRows(allRows, true, effectiveTake, decodedJsonFields, {
+      skipPaginationSlice: true,
+      pkOrderMap,
+    });
+  }
+
+  /**
    * Executes the query and returns hydrated entities.
    */
   async getMany() {
+    if (this._shouldUseTwoPhasePagination(this._take)) {
+      return this._executePaginatedToMany(this._take, 'queryBuilder.getMany');
+    }
     const { sql, params, hasToManyJoin } = this._buildSql({ rawMode: false });
     const res = await this._manager._execQuery(sql, params, {
       entity: this._entityMeta.name,
@@ -1309,6 +1507,10 @@ export class QueryBuilder {
    */
   async getOne() {
     const effectiveTake = this._take !== null ? Math.min(this._take, 1) : 1;
+    if (this._shouldUseTwoPhasePagination(effectiveTake)) {
+      const items = await this._executePaginatedToMany(effectiveTake, 'queryBuilder.getOne');
+      return items[0] ?? null;
+    }
     const { sql, params, hasToManyJoin } = this._buildSql({ rawMode: false, takeOverride: effectiveTake });
     const res = await this._manager._execQuery(sql, params, {
       entity: this._entityMeta.name,

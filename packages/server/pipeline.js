@@ -33,6 +33,91 @@ const COOKIE_ATTR_UNSAFE_RE = /[\r\n;\x00-\x1f\x7f]/;
 const COOKIE_DOMAIN_UNSAFE_RE = /[\r\n;\s\x00-\x1f\x7f]/;
 const SAFE_REQUEST_ID_RE = /^[A-Za-z0-9._:@/-]{1,128}$/;
 const SAFE_TRACE_ID_RE = /^[A-Za-z0-9._:@/-]{1,256}$/;
+const MIDDLEWARE_CLOSE = Symbol.for('nulweld.middleware.close');
+
+/**
+ * Resolve `.` and `..` path segments in a POSIX pathname without filesystem access.
+ * @param {string} p
+ * @returns {string}
+ */
+function normalizePosixPathname(p) {
+  const parts = String(p || '/').split('/');
+  /** @type {string[]} */
+  const stack = [];
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i];
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length > 0) stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  return '/' + stack.join('/');
+}
+
+/**
+ * Safely inspect raw and percent-decoded pathname variants for middleware `path` / `exclude` matching.
+ * - Malformed `%` encodings fail CLOSED (`decodeOk: false`, `safeForExclude: false`).
+ * - Encoded slashes (`%2f`/`%5c`) or `..` traversal never satisfy `exclude`.
+ * @param {string} rawPathname
+ */
+function analyzeMiddlewarePathname(rawPathname) {
+  const raw = String(rawPathname || '/');
+  const hasEncodedSlash = /%(?:2f|5c)/i.test(raw);
+  const hasRawDotDot = raw.split('/').some((seg) => {
+    const lower = seg.toLowerCase();
+    return lower === '..' || lower === '%2e%2e' || lower === '.%2e' || lower === '%2e.';
+  });
+  let decoded;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return {
+      raw,
+      decoded: /** @type {string | null} */ (null),
+      normalizedDecoded: /** @type {string | null} */ (null),
+      decodeOk: false,
+      safeForExclude: false,
+    };
+  }
+  const normalizedDecoded = normalizePosixPathname(decoded);
+  const hasDecodedDotDot = decoded.split('/').some((seg) => seg === '..');
+  const safeForExclude =
+    !hasEncodedSlash &&
+    !hasRawDotDot &&
+    !hasDecodedDotDot &&
+    !decoded.includes('\\') &&
+    !decoded.includes('\0');
+  return {
+    raw,
+    decoded,
+    normalizedDecoded,
+    decodeOk: true,
+    safeForExclude,
+  };
+}
+
+/**
+ * Merge effective `ValidationPipe` options across an ordered list of resolved pipes
+ * (`global -> controller -> route -> parameter-binding`) for a given target schema.
+ * @param {any[]} resolvedPipes
+ * @param {any} targetSchema
+ * @returns {{ whitelist?: boolean, forbidNonWhitelisted?: boolean, groups?: readonly string[] } | undefined}
+ */
+function mergeValidationPipeOptionsForTarget(resolvedPipes, targetSchema) {
+  /** @type {Record<string, any> | undefined} */
+  let merged;
+  for (let i = 0; i < resolvedPipes.length; i++) {
+    const rp = resolvedPipes[i];
+    if (!(rp instanceof ValidationPipe)) continue;
+    if (rp.schema && targetSchema && rp.schema !== targetSchema) continue;
+    if (rp.options && typeof rp.options === 'object') {
+      merged = { ...(merged || {}), ...rp.options };
+    }
+  }
+  return merged;
+}
 
 /**
  * Validate/sanitize an incoming `x-request-id` header value against CRLF/ANSI injection.
@@ -788,7 +873,7 @@ export class RequestPipeline {
     this.accessLog = options.accessLog !== false;
     this.bodyOptions = options.bodyOptions || {};
 
-    /** @type {Array<{ fn: Function, path?: any, exclude?: any }>} */
+    /** @type {Array<{ fn: Function, path?: any, exclude?: any, close?: (() => any) | null }>} */
     this.middlewares = [];
     /** @type {any[]} */
     this.globalGuards = [];
@@ -809,8 +894,12 @@ export class RequestPipeline {
    * @param {{ path?: any, exclude?: any }} [opts]
    */
   useMiddleware(middleware, opts = {}) {
+    const closeHook =
+      typeof (/** @type {any} */ (middleware))?.[MIDDLEWARE_CLOSE] === 'function'
+        ? /** @type {any} */ (middleware)[MIDDLEWARE_CLOSE]
+        : null;
     if (typeof middleware === 'function') {
-      this.middlewares.push({ fn: middleware, path: opts.path, exclude: opts.exclude });
+      this.middlewares.push({ fn: middleware, path: opts.path, exclude: opts.exclude, close: closeHook });
       return;
     }
     if (middleware && typeof middleware === 'object' && typeof middleware.use === 'function') {
@@ -818,10 +907,30 @@ export class RequestPipeline {
         fn: (ctx, next) => middleware.use(ctx, next),
         path: opts.path ?? middleware.path,
         exclude: opts.exclude ?? middleware.exclude,
+        close: closeHook,
       });
       return;
     }
     throw new TypeError('use() expects a middleware function `(ctx, next) => ...` or `{ use(ctx, next) }`.');
+  }
+
+  /**
+   * Invoke cleanup hooks registered by internally-owned middleware resources (e.g. `rateLimit()` stores).
+   */
+  async close() {
+    /** @type {Set<Function>} */
+    const closed = new Set();
+    for (let i = this.middlewares.length - 1; i >= 0; i--) {
+      const hook = this.middlewares[i].close;
+      if (typeof hook === 'function' && !closed.has(hook)) {
+        closed.add(hook);
+        try {
+          await hook();
+        } catch (err) {
+          this.logger.error('Error closing middleware resource during shutdown', { err });
+        }
+      }
+    }
   }
 
   /**
@@ -884,12 +993,35 @@ export class RequestPipeline {
           let response;
 
           try {
-            ctx.query = safeParseSearchParams(url.searchParams, 'query string');
+            // Parse query string safely; defer throwing query-validation errors (e.g. prototype-pollution keys)
+            // until inside the middleware onion so outer `securityHeaders()` / `cors()` still apply to 400 responses.
+            /** @type {any} */
+            let queryError = null;
+            try {
+              ctx.query = safeParseSearchParams(url.searchParams, 'query string');
+            } catch (err) {
+              queryError = err;
+            }
 
-            // Build middleware onion matching this pathname
+            // Build middleware onion matching this pathname (safe against percent-encoding & traversal bypasses)
+            const pathInfo = analyzeMiddlewarePathname(url.pathname);
             const activeMiddlewares = this.middlewares.filter((mw) => {
-              if (mw.path && !matchPathPattern(mw.path, url.pathname)) return false;
-              if (mw.exclude && matchPathPattern(mw.exclude, url.pathname, { exactRoot: true })) return false;
+              if (mw.path) {
+                const matchesPath =
+                  !pathInfo.decodeOk ||
+                  matchPathPattern(mw.path, pathInfo.raw) ||
+                  matchPathPattern(mw.path, /** @type {string} */ (pathInfo.decoded)) ||
+                  matchPathPattern(mw.path, /** @type {string} */ (pathInfo.normalizedDecoded));
+                if (!matchesPath) return false;
+              }
+              if (mw.exclude) {
+                const matchesExclude =
+                  pathInfo.safeForExclude &&
+                  matchPathPattern(mw.exclude, pathInfo.raw, { exactRoot: true }) &&
+                  matchPathPattern(mw.exclude, /** @type {string} */ (pathInfo.decoded), { exactRoot: true }) &&
+                  matchPathPattern(mw.exclude, /** @type {string} */ (pathInfo.normalizedDecoded), { exactRoot: true });
+                if (matchesExclude) return false;
+              }
               return true;
             });
 
@@ -902,6 +1034,9 @@ export class RequestPipeline {
               try {
                 if (i < activeMiddlewares.length) {
                   return await activeMiddlewares[i].fn(ctx, () => dispatchMiddleware(i + 1));
+                }
+                if (queryError) {
+                  throw queryError;
                 }
                 return await this._executeRoutePipeline(ctx);
               } catch (err) {
@@ -1005,43 +1140,54 @@ export class RequestPipeline {
         }
 
         const routePipes = [...this.globalPipes, ...(route.pipes || [])];
+        const resolvePipeEntry = (pipe) => (
+          pipe &&
+          typeof pipe.safeParse !== 'function' &&
+          pipe['~standard']?.version !== 1 &&
+          !isDtoClass(pipe)
+        )
+          ? this.container.resolvePipelineComponent(pipe, route.moduleNode)
+          : null;
+        const resolvedRoutePipes = routePipes.map(resolvePipeEntry);
 
-        // Collect active ValidationPipe options (global -> controller -> route) BEFORE validating
-        // route-level schemas so `forbidNonWhitelisted`, `groups`, `whitelist: false` apply on `defineController` routes too.
-        /** @type {{ whitelist?: boolean, forbidNonWhitelisted?: boolean, groups?: readonly string[] } | undefined} */
-        let validationPipeOptions;
-        for (const pipe of routePipes) {
-          if (
-            !pipe ||
-            typeof pipe.safeParse === 'function' ||
-            pipe['~standard']?.version === 1 ||
-            isDtoClass(pipe)
-          ) {
-            continue;
+        // Compute effective ValidationPipe options (global -> controller -> route -> whole-target param binding)
+        // before running route-level schema validation so stricter binding-level `forbidNonWhitelisted: true`
+        // runs on the original unstripped input rather than after a looser global strip pass.
+        const getRouteSchemaValidationOptions = (bindingType, targetSchema) => {
+          const combinedResolved = [...resolvedRoutePipes];
+          if (Array.isArray(route.paramBindings)) {
+            for (const b of route.paramBindings) {
+              if (b && b.type === bindingType && !b.data && Array.isArray(b.pipes)) {
+                for (const p of b.pipes) {
+                  combinedResolved.push(resolvePipeEntry(p));
+                }
+              }
+            }
           }
-          const resolvedPipe = this.container.resolvePipelineComponent(pipe, route.moduleNode);
-          if (resolvedPipe instanceof ValidationPipe && resolvedPipe.options && typeof resolvedPipe.options === 'object') {
-            validationPipeOptions = { ...(validationPipeOptions || {}), ...resolvedPipe.options };
-          }
-        }
+          return mergeValidationPipeOptionsForTarget(combinedResolved, targetSchema);
+        };
 
         // Validate route-level schemas (`defineController` style)
         /** @type {Set<any>} */
         const alreadyValidatedSchemas = new Set();
         if (route.schemas?.params) {
-          ctx.params = await validateWithSchema(route.schemas.params, ctx.params, 'params', validationPipeOptions);
+          const opts = getRouteSchemaValidationOptions('param', route.schemas.params);
+          ctx.params = await validateWithSchema(route.schemas.params, ctx.params, 'params', opts);
           alreadyValidatedSchemas.add(route.schemas.params);
         }
         if (route.schemas?.query) {
-          ctx.query = await validateWithSchema(route.schemas.query, ctx.query, 'query', validationPipeOptions);
+          const opts = getRouteSchemaValidationOptions('query', route.schemas.query);
+          ctx.query = await validateWithSchema(route.schemas.query, ctx.query, 'query', opts);
           alreadyValidatedSchemas.add(route.schemas.query);
         }
         if (route.schemas?.headers) {
-          ctx.headers = await validateWithSchema(route.schemas.headers, ctx.headers, 'headers', validationPipeOptions);
+          const opts = getRouteSchemaValidationOptions('headers', route.schemas.headers);
+          ctx.headers = await validateWithSchema(route.schemas.headers, ctx.headers, 'headers', opts);
           alreadyValidatedSchemas.add(route.schemas.headers);
         }
         if (route.schemas?.body) {
-          ctx.body = await validateWithSchema(route.schemas.body, ctx.body, 'body', validationPipeOptions);
+          const opts = getRouteSchemaValidationOptions('body', route.schemas.body);
+          ctx.body = await validateWithSchema(route.schemas.body, ctx.body, 'body', opts);
           alreadyValidatedSchemas.add(route.schemas.body);
         }
 
@@ -1092,28 +1238,33 @@ export class RequestPipeline {
                 metatype: resolvedMetatype,
               };
               const pipesToRun = [...routePipes, ...(binding.pipes || [])];
-              const bindingPipesSet = new Set(binding.pipes || []);
+              const resolvedBindingPipes = [
+                ...resolvedRoutePipes,
+                ...(binding.pipes || []).map(resolvePipeEntry),
+              ];
               /** @type {Set<any>} */
               const validatedTargets = new Set(alreadyValidatedSchemas);
-              for (const pipe of pipesToRun) {
+              for (let i = 0; i < pipesToRun.length; i++) {
+                const pipe = pipesToRun[i];
                 if (validatedTargets.has(pipe)) continue;
-                const resolvedPipe = (
-                  pipe &&
-                  typeof pipe.safeParse !== 'function' &&
-                  pipe['~standard']?.version !== 1 &&
-                  !isDtoClass(pipe)
-                )
-                  ? this.container.resolvePipelineComponent(pipe, route.moduleNode)
-                  : null;
+                const resolvedPipe = resolvedBindingPipes[i];
                 if (resolvedPipe instanceof ValidationPipe) {
                   const usedTarget = resolvedPipe.schema || pipeMeta.schema || (isDtoClass(pipeMeta.metatype) ? pipeMeta.metatype : null);
-                  const isCustomBindingValidation = bindingPipesSet.has(pipe) && Boolean(resolvedPipe.options);
-                  if (usedTarget && validatedTargets.has(usedTarget) && !isCustomBindingValidation) continue;
-                  val = await applyPipe(pipe, val, pipeMeta, this.container, route.moduleNode);
-                  if (usedTarget) validatedTargets.add(usedTarget);
+                  if (!usedTarget) continue;
+                  if (validatedTargets.has(usedTarget)) continue;
+                  const mergedOpts = mergeValidationPipeOptionsForTarget(resolvedBindingPipes, usedTarget);
+                  if (resolvedPipe.transform === ValidationPipe.prototype.transform) {
+                    val = await validateWithSchema(usedTarget, val, pipeMeta.type || 'input', mergedOpts);
+                  } else {
+                    val = await resolvedPipe.transform(val, pipeMeta);
+                  }
+                  validatedTargets.add(usedTarget);
                   continue;
                 }
                 val = await applyPipe(pipe, val, pipeMeta, this.container, route.moduleNode);
+                if (pipe && (isDtoClass(pipe) || typeof pipe.safeParse === 'function' || pipe['~standard']?.version === 1)) {
+                  validatedTargets.add(pipe);
+                }
               }
             }
             args[binding.index] = val;
@@ -1133,21 +1284,21 @@ export class RequestPipeline {
           };
           /** @type {Set<any>} */
           const validatedBodyTargets = new Set(alreadyValidatedSchemas);
-          for (const pipe of routePipes) {
+          for (let i = 0; i < routePipes.length; i++) {
+            const pipe = routePipes[i];
             if (validatedBodyTargets.has(pipe)) continue;
-            const resolvedPipe = (
-              pipe &&
-              typeof pipe.safeParse !== 'function' &&
-              pipe['~standard']?.version !== 1 &&
-              !isDtoClass(pipe)
-            )
-              ? this.container.resolvePipelineComponent(pipe, route.moduleNode)
-              : null;
+            const resolvedPipe = resolvedRoutePipes[i];
             if (resolvedPipe instanceof ValidationPipe) {
               const usedTarget = resolvedPipe.schema || bodyMeta.schema || (isDtoClass(bodyMeta.metatype) ? bodyMeta.metatype : null);
-              if (usedTarget && validatedBodyTargets.has(usedTarget)) continue;
-              ctx.body = await applyPipe(pipe, ctx.body, bodyMeta, this.container, route.moduleNode);
-              if (usedTarget) validatedBodyTargets.add(usedTarget);
+              if (!usedTarget) continue;
+              if (validatedBodyTargets.has(usedTarget)) continue;
+              const mergedOpts = mergeValidationPipeOptionsForTarget(resolvedRoutePipes, usedTarget);
+              if (resolvedPipe.transform === ValidationPipe.prototype.transform) {
+                ctx.body = await validateWithSchema(usedTarget, ctx.body, 'body', mergedOpts);
+              } else {
+                ctx.body = await resolvedPipe.transform(ctx.body, bodyMeta);
+              }
+              validatedBodyTargets.add(usedTarget);
               continue;
             }
             ctx.body = await applyPipe(pipe, ctx.body, bodyMeta, this.container, route.moduleNode);

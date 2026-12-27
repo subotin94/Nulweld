@@ -382,4 +382,73 @@ describe('@nulweld/orm — TypeORM-style Decorators (End-to-End with SQLite)', (
     const loadedCountry = await cRepo.findOne({ where: { isoCode: 'JP' }, relations: { cities: true } });
     assert.deepEqual(loadedCountry.cities.map((c) => c.name).sort(), ['Osaka', 'Tokyo']);
   });
+
+  it('[H-18] subclass decorators merge with inherited parent column and relation metadata without overwriting or mutating parent', async () => {
+    class BaseOrg {}
+    Entity('base_orgs')(BaseOrg);
+    PrimaryGeneratedColumn('increment')(BaseOrg.prototype, 'id');
+    Column('varchar', { length: 80 })(BaseOrg.prototype, 'name');
+
+    class BaseDoc {}
+    PrimaryGeneratedColumn('increment')(BaseDoc.prototype, 'id');
+    Column('varchar', { length: 100, nullable: false })(BaseDoc.prototype, 'code');
+    Column(col.varchar(80).nullable())(BaseDoc.prototype, 'tag');
+    ManyToOne(() => BaseOrg, { onDelete: 'CASCADE' })(BaseDoc.prototype, 'org');
+
+    class SubDoc extends BaseDoc {}
+    Entity('sub_docs')(SubDoc);
+    // Subclass adds @Unique() to inherited varchar(100) column and @Column override to builder column
+    Unique()(SubDoc.prototype, 'code');
+    Unique()(SubDoc.prototype, 'tag');
+    // Subclass customizes @JoinColumn on inherited @ManyToOne relation
+    JoinColumn({ name: 'custom_org_id' })(SubDoc.prototype, 'org');
+
+    // Also resolve a sibling subclass to prove BaseDoc metadata was NOT mutated
+    class PlainSubDoc extends BaseDoc {}
+    Entity('plain_sub_docs')(PlainSubDoc);
+
+    const subMeta = resolveEntityMetadata(SubDoc);
+    const plainMeta = resolveEntityMetadata(PlainSubDoc);
+
+    // SubDoc preserves parent column kind/length AND gains unique: true
+    const subCode = subMeta.getColumn('code');
+    assert.equal(subCode.kind, 'varchar');
+    assert.equal(subCode.length, 100);
+    assert.equal(subCode.nullable, false);
+    assert.equal(subCode.unique, true);
+
+    const subTag = subMeta.getColumn('tag');
+    assert.equal(subTag.kind, 'varchar');
+    assert.equal(subTag.length, 80);
+    assert.equal(subTag.nullable, true);
+    assert.equal(subTag.unique, true);
+
+    // SubDoc preserves inherited ManyToOne kind/target/onDelete AND gains custom joinColumnName
+    const subOrgRel = subMeta.resolveRelation('org');
+    assert.equal(subOrgRel.kind, 'manyToOne');
+    assert.equal(subOrgRel.targetMeta.target, BaseOrg);
+    assert.equal(subOrgRel.onDelete, 'CASCADE');
+    assert.equal(subOrgRel.fkCol.columnName, 'custom_org_id');
+
+    // Parent metadata untouched on sibling subclass
+    assert.equal(plainMeta.getColumn('code').unique, false);
+    assert.equal(plainMeta.getColumn('tag').unique, false);
+    assert.equal(plainMeta.resolveRelation('org').fkCol.columnName, 'org_id');
+
+    // End-to-end persistence smoke check on SQLite
+    ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [BaseOrg, SubDoc],
+      synchronize: true,
+    });
+    await ds.initialize();
+    const org = await ds.getRepository(BaseOrg).save({ name: 'Acme' });
+    const doc = await ds.getRepository(SubDoc).save({ code: 'DOC-1', tag: 'alpha', org });
+    const fetched = await ds.getRepository(SubDoc).findOne({ where: { id: doc.id }, relations: { org: true } });
+    assert.equal(fetched.code, 'DOC-1');
+    assert.equal(fetched.org.name, 'Acme');
+    // Unique constraint on code is active in SQLite DDL
+    await assert.rejects(() => ds.getRepository(SubDoc).save({ code: 'DOC-1', tag: 'beta', org }));
+  });
 });

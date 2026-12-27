@@ -559,4 +559,71 @@ describe('npm-resolver — zero-dep consumer node_modules ESM discovery & secure
       fx.cleanup();
     }
   });
+
+  it('Low npm-resolver: rejects CJS-only wildcard exports and skips dependencies of skipped CJS/browser:false packages', () => {
+    const fx = createFixture({
+      'package.json': {
+        name: 'low-npm-app',
+        dependencies: {
+          'cjs-wildcard-pkg': '1.0.0',
+          'browser-false-parent': '1.0.0',
+          'cjs-parent': '1.0.0',
+        },
+      },
+      // ESM main entry, but wildcard "./*" only targets CJS `"require"` -> MUST NOT emit `cjs-wildcard-pkg/` prefix
+      'node_modules/cjs-wildcard-pkg/package.json': {
+        name: 'cjs-wildcard-pkg',
+        exports: {
+          '.': { import: './esm/index.mjs', require: './cjs/index.cjs' },
+          './*': { require: './cjs/*.cjs' },
+        },
+      },
+      'node_modules/cjs-wildcard-pkg/esm/index.mjs': 'export const ok = 1;\n',
+      'node_modules/cjs-wildcard-pkg/cjs/sub.cjs': 'module.exports = { sub: 1 };\n',
+
+      // Skipped "browser": false package whose dependency MUST NOT be enqueued
+      'node_modules/browser-false-parent/package.json': {
+        name: 'browser-false-parent',
+        browser: false,
+        type: 'module',
+        main: './index.js',
+        dependencies: { 'ghost-dep-from-browser-false': '1.0.0' },
+      },
+      'node_modules/browser-false-parent/index.js': 'export const hidden = 1;\n',
+      'node_modules/ghost-dep-from-browser-false/package.json': {
+        name: 'ghost-dep-from-browser-false',
+        type: 'module',
+        main: './index.js',
+      },
+      'node_modules/ghost-dep-from-browser-false/index.js': 'export const ghost = 1;\n',
+
+      // Skipped CJS-only package whose dependency MUST NOT be enqueued
+      'node_modules/cjs-parent/package.json': {
+        name: 'cjs-parent',
+        main: './index.cjs',
+        dependencies: { 'ghost-dep-from-cjs': '1.0.0' },
+      },
+      'node_modules/cjs-parent/index.cjs': 'module.exports = {};\n',
+      'node_modules/ghost-dep-from-cjs/package.json': {
+        name: 'ghost-dep-from-cjs',
+        type: 'module',
+        main: './index.js',
+      },
+      'node_modules/ghost-dep-from-cjs/index.js': 'export const ghost2 = 1;\n',
+    });
+
+    try {
+      const res = discoverNpmImports(fx.dir);
+      assert.equal(res.imports['cjs-wildcard-pkg'], '/__npm/cjs-wildcard-pkg/esm/index.mjs');
+      assert.equal(res.imports['cjs-wildcard-pkg/'], undefined, 'CJS-only wildcard export must NOT register prefix');
+      assert.equal(res.imports['browser-false-parent'], undefined);
+      assert.equal(res.imports['ghost-dep-from-browser-false'], undefined, 'Deps of browser:false pkg must not be registered');
+      assert.equal(res.packageDirs['ghost-dep-from-browser-false'], undefined);
+      assert.equal(res.imports['cjs-parent'], undefined);
+      assert.equal(res.imports['ghost-dep-from-cjs'], undefined, 'Deps of skipped CJS pkg must not be registered');
+      assert.equal(res.packageDirs['ghost-dep-from-cjs'], undefined);
+    } finally {
+      fx.cleanup();
+    }
+  });
 });

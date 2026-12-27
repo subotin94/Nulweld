@@ -42,11 +42,12 @@ export class RcAccordion extends Component {
     });
     /** @type {string[]} */
     const ids = [];
-    if (Array.isArray(resolvedItems)) {
-      resolvedItems.forEach((item, i) => {
-        if (item?.expanded) ids.push(item.id !== undefined ? String(item.id) : `item-${i}`);
-      });
-    }
+    const validItems = Array.isArray(resolvedItems)
+      ? resolvedItems.filter((item) => item && typeof item === 'object')
+      : [];
+    validItems.forEach((item, i) => {
+      if (item.expanded) ids.push(item.id !== undefined ? String(item.id) : `item-${i}`);
+    });
     for (const child of normalizedChildren) {
       if (child && typeof child === 'object' && child.type === RcAccordionItem) {
         const childExpandedProp = child.props?.expanded;
@@ -104,20 +105,22 @@ export class RcAccordion extends Component {
     };
 
     const renderedItems = Array.isArray(resolvedItems)
-      ? resolvedItems.map((item, i) => {
-          const itemId = item?.id !== undefined ? String(item.id) : `item-${i}`;
-          const content = typeof item.content === 'function' ? item.content() : item.content;
-          return h(
-            RcAccordionItem,
-            {
-              key: itemId,
-              id: itemId,
-              title: item.title,
-              disabled: item.disabled,
-            },
-            content,
-          );
-        })
+      ? resolvedItems
+          .filter((item) => item && typeof item === 'object')
+          .map((item, i) => {
+            const itemId = item.id !== undefined ? String(item.id) : `item-${i}`;
+            const content = typeof item.content === 'function' ? item.content() : item.content;
+            return h(
+              RcAccordionItem,
+              {
+                key: itemId,
+                id: itemId,
+                title: item.title,
+                disabled: item.disabled,
+              },
+              content,
+            );
+          })
       : [];
 
     return h(

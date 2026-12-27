@@ -35,6 +35,15 @@ import {
   RcTooltip,
   RcTree,
   RcVirtualScroll,
+  NcAvatar,
+  NcAvatarGroup,
+  NcBreadcrumb,
+  NcDivider,
+  NcDrawer,
+  NcEmptyState,
+  NcPopover,
+  NcSkeleton,
+  NcStepper,
   DIALOG_TOKEN,
   TOAST_TOKEN,
 } from '@nulweld/ui';
@@ -54,7 +63,7 @@ function readVal(ev: unknown): string {
 
 const AUTOCOMPLETE_OPTIONS = [
   { value: '@nulweld/web', label: '@nulweld/web — Signals, VDOM & SSR', icon: 'zap' },
-  { value: '@nulweld/ui', label: '@nulweld/ui — 30 Fluent Components', icon: 'cube' },
+  { value: '@nulweld/ui', label: '@nulweld/ui — 38 Fluent Components', icon: 'cube' },
   { value: '@nulweld/styles', label: '@nulweld/styles — 775 CSS Tokens', icon: 'palette' },
   { value: '@nulweld/schema', label: '@nulweld/schema — Isomorphic DTOs', icon: 'shield' },
   { value: '@nulweld/server', label: '@nulweld/server — Node 24 Kernel', icon: 'server' },
@@ -82,7 +91,7 @@ const SAMPLE_TREE_NODES = [
       },
       {
         id: 'pkg-ui',
-        label: 'ui/ (@nulweld/ui — 30 components)',
+        label: 'ui/ (@nulweld/ui — 38 components)',
         icon: 'cube',
         children: [
           { id: 'ui-auto', label: 'components/autocomplete.js', icon: 'file' },
@@ -134,8 +143,30 @@ const TABLE_SAMPLE_ROWS = [
   { id: 'orm', pkg: '@nulweld/orm', runtime: 'Node 24+', deps: 0 },
 ];
 
+const SAMPLE_BREADCRUMBS = [
+  { id: 'home', label: 'Workspace', href: '/docs', icon: 'home' },
+  { id: 'apps', label: 'apps/', href: '/docs/cli-deployment' },
+  { id: 'api', label: 'erp-api', href: '/docs/server-kernel' },
+  { id: 'guards', label: 'auth.guard.ts', href: '/docs/middleware-guards-pipeline' },
+  { id: 'detail', label: 'TenantHeaderGuard' },
+];
+
+const SAMPLE_AVATAR_TEAM = [
+  { id: 'u1', name: 'Ada Lovelace', status: 'primary' as const, presence: 'online' as const },
+  { id: 'u2', name: 'Grace Hopper', status: 'success' as const, presence: 'online' as const },
+  { id: 'u3', name: 'Alan Turing', status: 'info' as const, presence: 'away' as const },
+  { id: 'u4', name: 'Margaret Hamilton', status: 'warning' as const, presence: 'busy' as const },
+  { id: 'u5', name: 'Linus Torvalds', status: 'danger' as const, presence: 'offline' as const },
+];
+
+const SAMPLE_STEPS = [
+  { id: 'schema', title: 'DTO Schema', description: '@nulweld/schema' },
+  { id: 'guards', title: 'Guards & Pipes', description: 'Auth + RBAC' },
+  { id: 'deploy', title: 'Build & Audit', description: '0 external deps' },
+];
+
 // ============================================================================
-// Live Compact Mini-Previews for the 30-Component Overview Grid
+// Non-Interactive Visual Specimens for the 38-Component Overview Grid
 // ============================================================================
 
 function ComponentMiniPreview({ slug }: { slug: string }) {
@@ -370,23 +401,100 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
       );
     case 'dialog':
       return (
-        <div class="nw-row">
-          <RcBadge status="primary" variant="outline">Native &lt;dialog&gt;</RcBadge>
-          <span class="nw-muted">showModal() top layer</span>
+        <div class="nw-mini-overlay-frame">
+          <div class="nw-mini-overlay-head">
+            <strong>Confirm Deploy</strong>
+            <RcIcon name="close" size="12px" status="secondary" />
+          </div>
+          <span class="nw-muted">Native &lt;dialog&gt; top layer</span>
+          <div class="nw-mini-overlay-foot">
+            <RcBadge status="default" variant="outline" size="sm">Cancel</RcBadge>
+            <RcBadge status="primary" size="sm">Deploy</RcBadge>
+          </div>
         </div>
       );
     case 'toast':
       return (
-        <div class="nw-row">
-          <RcBadge status="success" variant="outline">inject(TOAST_TOKEN)</RcBadge>
-          <span class="nw-muted">6 viewport positions</span>
+        <div class="nw-mini-toast-pill">
+          <RcIcon name="checkmark-circle-2" size="15px" status="success" />
+          <div class="nw-mini-toast-copy">
+            <strong>Audit Passed</strong>
+            <span class="nw-muted">0 external deps</span>
+          </div>
         </div>
       );
     case 'tooltip':
       return (
-        <RcTooltip text="Accessible keyboard + hover hint" position="top">
-          <RcButton size="sm" variant="outline" status="secondary">Hover or Focus</RcButton>
-        </RcTooltip>
+        <div class="nw-mini-tooltip-stack">
+          <span class="nw-mini-tooltip-bubble">Accessible hint</span>
+          <RcButton size="sm" variant="outline" status="secondary">Hover Trigger</RcButton>
+        </div>
+      );
+    case 'drawer':
+      return (
+        <div class="nw-mini-drawer-preview">
+          <div class="nw-mini-drawer-backdrop" />
+          <div class="nw-mini-drawer-sheet">
+            <div class="nw-mini-drawer-head">
+              <strong>Inspector</strong>
+              <RcIcon name="close" size="11px" status="secondary" />
+            </div>
+            <span class="nw-mini-drawer-line" />
+            <span class="nw-mini-drawer-line nw-mini-drawer-line--short" />
+          </div>
+        </div>
+      );
+    case 'breadcrumb':
+      return (
+        <NcBreadcrumb
+          separator="chevron"
+          items={[
+            { label: 'Workspace', href: '#', icon: 'home' },
+            { label: 'server', href: '#' },
+            { label: 'guards.ts' },
+          ]}
+        />
+      );
+    case 'popover':
+      return (
+        <div class="nw-mini-popover-stack">
+          <RcButton size="sm" variant="outline" status="primary">Inspect</RcButton>
+          <div class="nw-mini-popover-card">
+            <strong>Route Guard</strong>
+            <span class="nw-muted">AuthGuard + RBAC</span>
+          </div>
+        </div>
+      );
+    case 'skeleton':
+      return <NcSkeleton variant="card" lines={2} animated={false} />;
+    case 'avatar':
+      return <NcAvatarGroup items={SAMPLE_AVATAR_TEAM} max={3} size="sm" />;
+    case 'stepper':
+      return (
+        <NcStepper
+          activeStep={1}
+          steps={[
+            { id: 'a', title: 'Schema' },
+            { id: 'b', title: 'Guards' },
+            { id: 'c', title: 'Ship' },
+          ]}
+        />
+      );
+    case 'divider':
+      return (
+        <div style={{ width: '100%' }}>
+          <NcDivider label="OR" variant="dashed" spacing="sm" />
+        </div>
+      );
+    case 'empty-state':
+      return (
+        <NcEmptyState
+          compact
+          icon="database"
+          status="primary"
+          title="No migrations"
+          description="Run db:generate to scaffold one."
+        />
       );
     default:
       return null;
@@ -394,7 +502,7 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
 }
 
 // ============================================================================
-// Interactive Detail Workbench for Every One of the 30 Components
+// Interactive Detail Workbench for Every One of the 38 Components
 // ============================================================================
 
 const FORM_STATUS_SLUGS = new Set(['input', 'select', 'autocomplete', 'datepicker', 'checkbox']);
@@ -409,7 +517,15 @@ function getInitialWorkbenchDefaults(slug: string) {
           ? 'linear'
           : slug === 'navbar' || slug === 'accordion'
             ? 'default'
-            : 'filled',
+            : slug === 'skeleton'
+              ? 'card'
+              : slug === 'avatar'
+                ? 'circle'
+                : slug === 'divider'
+                  ? 'solid'
+                  : slug === 'breadcrumb'
+                    ? 'chevron'
+                    : 'filled',
     status:
       slug === 'alert'
         ? 'info'
@@ -419,7 +535,18 @@ function getInitialWorkbenchDefaults(slug: string) {
             ? 'success'
             : 'primary',
     textVal: slug === 'input' ? 'nulweld' : '',
-    modeVal: slug === 'datepicker' ? 'date' : slug === 'tree' ? 'single' : 'top',
+    modeVal:
+      slug === 'datepicker'
+        ? 'date'
+        : slug === 'tree'
+          ? 'single'
+          : slug === 'drawer'
+            ? 'right'
+            : slug === 'popover'
+              ? 'bottom'
+              : slug === 'stepper' || slug === 'divider'
+                ? 'horizontal'
+                : 'top',
   };
 }
 
@@ -440,6 +567,9 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
   private readonly numVal = signal(64);
   private readonly modeVal = signal('top');
   private readonly selectedVal = signal<string>('core');
+  private readonly multiSelectedVal = signal<string[]>(['core', 'pg']);
+  private readonly drawerOpen = signal(false);
+  private readonly stepperStep = signal(1);
   private readonly tableSortKey = signal('pkg');
   private readonly tableSortDir = signal<'asc' | 'desc'>('asc');
   private readonly pageIndex = signal(0);
@@ -476,6 +606,9 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
     this.numVal.value = 64;
     this.modeVal.value = next.modeVal;
     this.selectedVal.value = 'core';
+    this.multiSelectedVal.value = ['core', 'pg'];
+    this.drawerOpen.value = false;
+    this.stepperStep.value = 1;
   }
 
   onInit() {
@@ -534,6 +667,9 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
       numVal,
       modeVal,
       selectedVal,
+      multiSelectedVal,
+      drawerOpen,
+      stepperStep,
       tableSortKey,
       tableSortDir,
       pageIndex,
@@ -1251,21 +1387,26 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
     }
 
     case 'select': {
+      const isMulti = !flagB.value;
       stageNode = (
         <div class="nw-stage-col">
-          <RcField label="Database Driver">
+          <RcField label={isMulti ? 'Database Drivers (multiple)' : 'Database Driver'}>
             <RcSelect
-              value={selectedVal.value}
+              value={isMulti ? multiSelectedVal.value : selectedVal.value}
               size={size.value}
               status={formStatus}
               searchable={flagA.value}
+              multiple={isMulti}
               disabled={disabled.value}
               options={[
                 { value: 'core', label: 'Node 24 Built-in SQLite (node:sqlite)' },
                 { value: 'pg', label: 'PostgreSQL Wire Driver' },
                 { value: 'mysql', label: 'MySQL Protocol Driver' },
               ]}
-              onChange={(v: string) => { selectedVal.value = v; }}
+              onChange={(v: any) => {
+                if (isMulti) multiSelectedVal.value = Array.isArray(v) ? v : [v];
+                else selectedVal.value = String(v);
+              }}
             />
           </RcField>
         </div>
@@ -1279,14 +1420,15 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
             <RcSelect size="sm" value={formStatus} options={formStatusOptions} onChange={(v: string) => { status.value = v; }} />
           </RcField>
           <RcToggle checked={flagA.value} label="searchable" onChange={(v: boolean) => { flagA.value = v; }} />
+          <RcToggle checked={isMulti} label="multiple" onChange={(v: boolean) => { flagB.value = !v; }} />
           <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
         </div>
       );
       generatedCode = `<RcSelect
-  value={driver}
-  size="${size.value}"${formStatus !== 'default' ? `\n  status="${formStatus}"` : ''}${flagA.value ? '\n  searchable' : ''}${disabled.value ? '\n  disabled' : ''}
+  value={${isMulti ? 'drivers' : 'driver'}}
+  size="${size.value}"${formStatus !== 'default' ? `\n  status="${formStatus}"` : ''}${flagA.value ? '\n  searchable' : ''}${isMulti ? '\n  multiple' : ''}${disabled.value ? '\n  disabled' : ''}
   options={driverOptions}
-  onChange={(v) => { driver.value = v; }}
+  onChange={(v) => { ${isMulti ? 'drivers' : 'driver'}.value = v; }}
 />`;
       break;
     }
@@ -2029,6 +2171,554 @@ toast.show({
 </RcTooltip>`;
       break;
     }
+
+    // ── 8 NEW NULWELD-NATIVE COMPONENTS (Nc*) ──────────────────────────────
+    case 'drawer': {
+      const placement = (['right', 'left', 'top', 'bottom'].includes(modeVal.value) ? modeVal.value : 'right') as
+        | 'right'
+        | 'left'
+        | 'top'
+        | 'bottom';
+      const drawerSize = (variant.value === 'full' ? 'full' : size.value) as 'sm' | 'md' | 'lg' | 'full';
+      stageNode = (
+        <div class="nw-row">
+          <RcButton
+            status="primary"
+            onClick={() => {
+              drawerOpen.value = true;
+            }}
+          >
+            Open {placement} Drawer ({drawerSize})
+          </RcButton>
+          <NcDrawer
+            open={drawerOpen}
+            placement={placement}
+            size={drawerSize}
+            title="Route & Guard Inspector"
+            subtitle="Slides in over the browser native <dialog> top layer"
+            closable={flagB.value}
+            closeOnBackdrop={!flagA.value}
+            onClose={() => {
+              drawerOpen.value = false;
+            }}
+            footer={({ close }) => (
+              <div class="nw-row">
+                <RcButton variant="ghost" status="secondary" size="sm" onClick={close}>Cancel</RcButton>
+                <RcButton
+                  status="primary"
+                  size="sm"
+                  onClick={() => {
+                    close();
+                    toast?.show({ title: 'Changes Saved', message: 'Drawer action applied.', status: 'success', durationMs: 2000 });
+                  }}
+                >
+                  Apply Rules
+                </RcButton>
+              </div>
+            )}
+          >
+            <div class="nw-stack">
+              <RcAlert status="info" title="Top-Layer Focus Trapping">
+                NcDrawer uses native &lt;dialog&gt; showModal() so keyboard Tab focus stays trapped cleanly and Escape closes automatically.
+              </RcAlert>
+              <RcField label="Active Guard">
+                <RcInput value="AuthGuard -> TenantHeaderGuard" readonly />
+              </RcField>
+            </div>
+          </NcDrawer>
+        </div>
+      );
+      controlsNode = (
+        <div class="nw-controls-stack">
+          <RcField label="placement">
+            <RcSelect
+              size="sm"
+              value={placement}
+              options={[
+                { value: 'right', label: 'right' },
+                { value: 'left', label: 'left' },
+                { value: 'top', label: 'top' },
+                { value: 'bottom', label: 'bottom' },
+              ]}
+              onChange={(v: string) => { modeVal.value = v; }}
+            />
+          </RcField>
+          <RcField label="size">
+            <RcSelect
+              size="sm"
+              value={drawerSize}
+              options={[
+                { value: 'sm', label: 'sm' },
+                { value: 'md', label: 'md' },
+                { value: 'lg', label: 'lg' },
+                { value: 'full', label: 'full' },
+              ]}
+              onChange={(v: string) => {
+                if (v === 'full') variant.value = 'full';
+                else {
+                  variant.value = 'filled';
+                  size.value = v as 'sm' | 'md' | 'lg';
+                }
+              }}
+            />
+          </RcField>
+          <RcToggle checked={flagB.value} label="closable" onChange={(v: boolean) => { flagB.value = v; }} />
+          <RcToggle checked={!flagA.value} label="closeOnBackdrop" onChange={(v: boolean) => { flagA.value = !v; }} />
+        </div>
+      );
+      generatedCode = `<NcDrawer
+  open={drawerOpen}
+  placement="${placement}"
+  size="${drawerSize}"
+  title="Route & Guard Inspector"${!flagB.value ? '\n  closable={false}' : ''}${flagA.value ? '\n  closeOnBackdrop={false}' : ''}
+  onClose={() => { drawerOpen.value = false; }}
+>
+  <p>Slide-over panel content...</p>
+</NcDrawer>`;
+      break;
+    }
+
+    case 'breadcrumb': {
+      const sep = variant.value === '/' || variant.value === '>' ? variant.value : 'chevron';
+      stageNode = (
+        <div class="nw-stage-col">
+          <NcBreadcrumb
+            items={SAMPLE_BREADCRUMBS}
+            separator={sep}
+            maxItems={flagA.value ? 3 : undefined}
+            onNavigate={(crumb) => {
+              toast?.show({ title: 'Breadcrumb Navigate', message: String(crumb.label), status: 'info', durationMs: 1800 });
+            }}
+          />
+        </div>
+      );
+      controlsNode = (
+        <div class="nw-controls-stack">
+          <RcField label="separator">
+            <RcSelect
+              size="sm"
+              value={sep}
+              options={[
+                { value: 'chevron', label: 'chevron (icon)' },
+                { value: '/', label: '/' },
+                { value: '>', label: '>' },
+              ]}
+              onChange={(v: string) => { variant.value = v; }}
+            />
+          </RcField>
+          <RcToggle checked={flagA.value} label="Collapse middle (maxItems=3)" onChange={(v: boolean) => { flagA.value = v; }} />
+        </div>
+      );
+      generatedCode = `<NcBreadcrumb
+  separator="${sep}"${flagA.value ? '\n  maxItems={3}' : ''}
+  items={breadcrumbs}
+  onNavigate={(item) => router.push(item.href)}
+/>`;
+      break;
+    }
+
+    case 'popover': {
+      const placement = (['bottom', 'top', 'left', 'right'].includes(modeVal.value) ? modeVal.value : 'bottom') as
+        | 'bottom'
+        | 'top'
+        | 'left'
+        | 'right';
+      const triggerMode = (flagA.value ? 'hover' : 'click') as 'click' | 'hover';
+      stageNode = (
+        <NcPopover
+          placement={placement}
+          triggerMode={triggerMode}
+          disabled={disabled.value}
+          title="Quick Guard Rules"
+          trigger={
+            <RcButton variant="outline" status="primary" disabled={disabled.value}>
+              <RcIcon name="shield" size="15px" />
+              <span>{triggerMode === 'hover' ? 'Hover for Popover' : 'Click to Toggle Popover'}</span>
+            </RcButton>
+          }
+          content={({ close }) => (
+            <div class="nw-stack-sm">
+              <p class="nw-muted" style={{ margin: 0 }}>
+                Interactive popover content supports inputs, links, and explicit close() buttons.
+              </p>
+              <div class="nw-row">
+                <RcButton
+                  size="sm"
+                  status="primary"
+                  onClick={() => {
+                    toast?.show({ title: 'Popover Action', message: 'Guard rule applied.', status: 'success', durationMs: 1800 });
+                    close();
+                  }}
+                >
+                  Apply
+                </RcButton>
+                <RcButton size="sm" variant="ghost" status="secondary" onClick={close}>
+                  Close
+                </RcButton>
+              </div>
+            </div>
+          )}
+        />
+      );
+      controlsNode = (
+        <div class="nw-controls-stack">
+          <RcField label="placement">
+            <RcSelect
+              size="sm"
+              value={placement}
+              options={[
+                { value: 'bottom', label: 'bottom' },
+                { value: 'top', label: 'top' },
+                { value: 'left', label: 'left' },
+                { value: 'right', label: 'right' },
+              ]}
+              onChange={(v: string) => { modeVal.value = v; }}
+            />
+          </RcField>
+          <RcToggle checked={flagA.value} label="triggerMode='hover'" onChange={(v: boolean) => { flagA.value = v; }} />
+          <RcToggle checked={disabled.value} label="disabled" onChange={(v: boolean) => { disabled.value = v; }} />
+        </div>
+      );
+      generatedCode = `<NcPopover
+  placement="${placement}"
+  triggerMode="${triggerMode}"
+  title="Quick Guard Rules"${disabled.value ? '\n  disabled' : ''}
+  trigger={<RcButton variant="outline">Inspect</RcButton>}
+  content={({ close }) => <RcButton size="sm" onClick={close}>Done</RcButton>}
+/>`;
+      break;
+    }
+
+    case 'skeleton': {
+      const skVar = (['text', 'circle', 'rect', 'card'].includes(variant.value) ? variant.value : 'card') as
+        | 'text'
+        | 'circle'
+        | 'rect'
+        | 'card';
+      stageNode = (
+        <div class="nw-stage-col">
+          <NcSkeleton
+            variant={skVar}
+            lines={3}
+            animated={flagB.value}
+            loading={!flagA.value}
+            width={skVar === 'circle' ? 56 : undefined}
+            height={skVar === 'circle' ? 56 : skVar === 'rect' ? 110 : undefined}
+          >
+            <RcCard title="Loaded Order Telemetry" subtitle="Real content appears seamlessly when loading={false}" status="success" bordered>
+              <p class="nw-doc-p">Latency 4.2ms · 0 external dependencies · SQLite WAL active.</p>
+            </RcCard>
+          </NcSkeleton>
+        </div>
+      );
+      controlsNode = (
+        <div class="nw-controls-stack">
+          <RcField label="variant">
+            <RcSelect
+              size="sm"
+              value={skVar}
+              options={[
+                { value: 'card', label: 'card' },
+                { value: 'text', label: 'text (3 lines)' },
+                { value: 'circle', label: 'circle' },
+                { value: 'rect', label: 'rect' },
+              ]}
+              onChange={(v: string) => { variant.value = v; }}
+            />
+          </RcField>
+          <RcToggle checked={!flagA.value} label="loading" onChange={(v: boolean) => { flagA.value = !v; }} />
+          <RcToggle checked={flagB.value} label="animated" onChange={(v: boolean) => { flagB.value = v; }} />
+        </div>
+      );
+      generatedCode = `<NcSkeleton
+  variant="${skVar}"${skVar === 'text' || skVar === 'card' ? '\n  lines={3}' : ''}
+  loading={${!flagA.value}}${!flagB.value ? '\n  animated={false}' : ''}
+>
+  <OrderTelemetryCard />
+</NcSkeleton>`;
+      break;
+    }
+
+    case 'avatar': {
+      const shape = (['circle', 'rounded', 'square'].includes(variant.value) ? variant.value : 'circle') as
+        | 'circle'
+        | 'rounded'
+        | 'square';
+      const avSize = (['xs', 'sm', 'md', 'lg', 'xl'].includes(selectedVal.value) ? selectedVal.value : 'md') as
+        | 'xs'
+        | 'sm'
+        | 'md'
+        | 'lg'
+        | 'xl';
+      const presence = (flagB.value ? 'online' : 'away') as 'online' | 'away';
+      stageNode = (
+        <div class="nw-stage-col" style={{ alignItems: 'center' }}>
+          <div class="nw-row">
+            <NcAvatar
+              name="Ada Lovelace"
+              size={avSize}
+              shape={shape}
+              status={status.value as any}
+              presence={flagA.value ? undefined : presence}
+              onClick={() => toast?.show({ title: 'Avatar Clicked', message: 'Ada Lovelace', status: 'info', durationMs: 1600 })}
+            />
+            <NcAvatar name="Grace Hopper" size={avSize} shape={shape} status="success" presence={flagA.value ? undefined : 'online'} />
+            <NcAvatar icon="shield" size={avSize} shape={shape} status="info" />
+          </div>
+          <NcDivider label="NcAvatarGroup (max=3)" spacing="sm" />
+          <NcAvatarGroup items={SAMPLE_AVATAR_TEAM} max={3} size={avSize} shape={shape} />
+        </div>
+      );
+      controlsNode = (
+        <div class="nw-controls-stack">
+          <RcField label="size">
+            <RcSelect
+              size="sm"
+              value={avSize}
+              options={[
+                { value: 'xs', label: 'xs' },
+                { value: 'sm', label: 'sm' },
+                { value: 'md', label: 'md' },
+                { value: 'lg', label: 'lg' },
+                { value: 'xl', label: 'xl' },
+              ]}
+              onChange={(v: string) => { selectedVal.value = v; }}
+            />
+          </RcField>
+          <RcField label="shape">
+            <RcSelect
+              size="sm"
+              value={shape}
+              options={[
+                { value: 'circle', label: 'circle' },
+                { value: 'rounded', label: 'rounded' },
+                { value: 'square', label: 'square' },
+              ]}
+              onChange={(v: string) => { variant.value = v; }}
+            />
+          </RcField>
+          <RcField label="status">
+            <RcSelect
+              size="sm"
+              value={status.value}
+              options={[{ value: 'default', label: 'default' }, ...semanticStatusOptions.filter((o) => o.value !== 'secondary')]}
+              onChange={(v: string) => { status.value = v; }}
+            />
+          </RcField>
+          <RcToggle checked={!flagA.value} label="Show presence dot" onChange={(v: boolean) => { flagA.value = !v; }} />
+          <RcToggle checked={flagB.value} label="Presence online (vs away)" onChange={(v: boolean) => { flagB.value = v; }} />
+        </div>
+      );
+      generatedCode = `<NcAvatar
+  name="Ada Lovelace"
+  size="${avSize}"
+  shape="${shape}"
+  status="${status.value}"${!flagA.value ? `\n  presence="${presence}"` : ''}
+/>
+<NcAvatarGroup items={teamMembers} max={3} size="${avSize}" shape="${shape}" />`;
+      break;
+    }
+
+    case 'stepper': {
+      const orientation = (modeVal.value === 'vertical' ? 'vertical' : 'horizontal') as 'horizontal' | 'vertical';
+      const stepsWithState = SAMPLE_STEPS.map((s, i) =>
+        flagA.value && i === 1 ? { ...s, status: 'error' as const, description: 'Missing X-Tenant-Id header' } : s,
+      );
+      stageNode = (
+        <div class="nw-stage-col">
+          <NcStepper
+            steps={stepsWithState}
+            activeStep={stepperStep}
+            orientation={orientation}
+            clickable={flagB.value}
+            linear={disabled.value}
+            onStepChange={(idx) => {
+              stepperStep.value = idx;
+            }}
+          />
+          <div class="nw-row" style={{ marginTop: '0.5rem' }}>
+            <RcButton
+              size="sm"
+              variant="outline"
+              status="secondary"
+              disabled={stepperStep.value <= 0}
+              onClick={() => { stepperStep.value = Math.max(0, stepperStep.value - 1); }}
+            >
+              Previous
+            </RcButton>
+            <RcButton
+              size="sm"
+              status="primary"
+              disabled={stepperStep.value >= SAMPLE_STEPS.length}
+              onClick={() => { stepperStep.value = Math.min(SAMPLE_STEPS.length, stepperStep.value + 1); }}
+            >
+              {stepperStep.value >= SAMPLE_STEPS.length - 1 ? 'Finish' : 'Next Step'}
+            </RcButton>
+          </div>
+        </div>
+      );
+      controlsNode = (
+        <div class="nw-controls-stack">
+          <RcField label="orientation">
+            <RcSelect
+              size="sm"
+              value={orientation}
+              options={[
+                { value: 'horizontal', label: 'horizontal' },
+                { value: 'vertical', label: 'vertical' },
+              ]}
+              onChange={(v: string) => { modeVal.value = v; }}
+            />
+          </RcField>
+          <RcToggle checked={flagB.value} label="clickable" onChange={(v: boolean) => { flagB.value = v; }} />
+          <RcToggle checked={disabled.value} label="linear" onChange={(v: boolean) => { disabled.value = v; }} />
+          <RcToggle checked={flagA.value} label="Simulate error on step 2" onChange={(v: boolean) => { flagA.value = v; }} />
+        </div>
+      );
+      generatedCode = `<NcStepper
+  steps={steps}
+  activeStep={${stepperStep.value}}
+  orientation="${orientation}"${flagB.value ? '\n  clickable' : ''}${disabled.value ? '\n  linear' : ''}
+  onStepChange={(idx) => { activeStep.value = idx; }}
+/>`;
+      break;
+    }
+
+    case 'divider': {
+      const orientation = (modeVal.value === 'vertical' ? 'vertical' : 'horizontal') as 'horizontal' | 'vertical';
+      const lineVar = (['solid', 'dashed', 'dotted'].includes(variant.value) ? variant.value : 'solid') as
+        | 'solid'
+        | 'dashed'
+        | 'dotted';
+      const align = (['start', 'center', 'end'].includes(selectedVal.value) ? selectedVal.value : 'center') as
+        | 'start'
+        | 'center'
+        | 'end';
+      stageNode =
+        orientation === 'vertical' ? (
+          <div class="nw-row" style={{ alignItems: 'stretch', minHeight: '2.25rem' }}>
+            <RcBadge status="primary" variant="outline">Middleware</RcBadge>
+            <NcDivider orientation="vertical" variant={lineVar} spacing={size.value} />
+            <RcBadge status="success" variant="outline">Guards</RcBadge>
+            <NcDivider orientation="vertical" variant={lineVar} spacing={size.value} />
+            <RcBadge status="info" variant="outline">Handler</RcBadge>
+          </div>
+        ) : (
+          <div class="nw-stage-col">
+            <span class="nw-muted">Section A — Authentication</span>
+            <NcDivider
+              orientation="horizontal"
+              variant={lineVar}
+              label={flagB.value ? 'OR CONTINUE WITH' : undefined}
+              labelAlign={align}
+              spacing={size.value}
+            />
+            <span class="nw-muted">Section B — RBAC Permissions</span>
+          </div>
+        );
+      controlsNode = (
+        <div class="nw-controls-stack">
+          <RcField label="orientation">
+            <RcSelect
+              size="sm"
+              value={orientation}
+              options={[
+                { value: 'horizontal', label: 'horizontal' },
+                { value: 'vertical', label: 'vertical' },
+              ]}
+              onChange={(v: string) => { modeVal.value = v; }}
+            />
+          </RcField>
+          <RcField label="variant">
+            <RcSelect
+              size="sm"
+              value={lineVar}
+              options={[
+                { value: 'solid', label: 'solid' },
+                { value: 'dashed', label: 'dashed' },
+                { value: 'dotted', label: 'dotted' },
+              ]}
+              onChange={(v: string) => { variant.value = v; }}
+            />
+          </RcField>
+          <RcField label="labelAlign">
+            <RcSelect
+              size="sm"
+              value={align}
+              options={[
+                { value: 'start', label: 'start' },
+                { value: 'center', label: 'center' },
+                { value: 'end', label: 'end' },
+              ]}
+              onChange={(v: string) => { selectedVal.value = v; }}
+            />
+          </RcField>
+          <RcToggle checked={flagB.value} label="Show label" onChange={(v: boolean) => { flagB.value = v; }} />
+        </div>
+      );
+      generatedCode = `<NcDivider
+  orientation="${orientation}"
+  variant="${lineVar}"${orientation === 'horizontal' && flagB.value ? `\n  label="OR CONTINUE WITH"\n  labelAlign="${align}"` : ''}
+  spacing="${size.value}"
+/>`;
+      break;
+    }
+
+    case 'empty-state': {
+      const emptyStat = (['default', 'primary', 'info', 'success', 'warning', 'danger'].includes(status.value)
+        ? status.value
+        : 'primary') as 'default' | 'primary' | 'info' | 'success' | 'warning' | 'danger';
+      stageNode = (
+        <div class="nw-stage-col">
+          <NcEmptyState
+            icon="database"
+            status={emptyStat}
+            compact={flagA.value}
+            title="No database migrations yet"
+            description="Generate your first deterministic ORM migration directly from your @Entity classes."
+            actions={
+              <RcButton
+                size="sm"
+                status="primary"
+                onClick={() => toast?.show({ title: 'CLI Command', message: 'nulweld db:generate init', status: 'info', durationMs: 2000 })}
+              >
+                <RcIcon name="terminal" size="14px" />
+                <span>Generate Migration</span>
+              </RcButton>
+            }
+          />
+        </div>
+      );
+      controlsNode = (
+        <div class="nw-controls-stack">
+          <RcField label="status">
+            <RcSelect
+              size="sm"
+              value={emptyStat}
+              options={[
+                { value: 'default', label: 'default' },
+                { value: 'primary', label: 'primary' },
+                { value: 'info', label: 'info' },
+                { value: 'success', label: 'success' },
+                { value: 'warning', label: 'warning' },
+                { value: 'danger', label: 'danger' },
+              ]}
+              onChange={(v: string) => { status.value = v; }}
+            />
+          </RcField>
+          <RcToggle checked={flagA.value} label="compact" onChange={(v: boolean) => { flagA.value = v; }} />
+        </div>
+      );
+      generatedCode = `<NcEmptyState
+  icon="database"
+  status="${emptyStat}"${flagA.value ? '\n  compact' : ''}
+  title="No database migrations yet"
+  description="Generate your first deterministic ORM migration."
+>
+  <RcButton size="sm" status="primary">Generate Migration</RcButton>
+</NcEmptyState>`;
+      break;
+    }
   }
 
   const propColumns = [
@@ -2178,13 +2868,13 @@ export class ComponentsPage extends Component {
           </div>
 
           <div class="nw-comp-detail-grid">
-            <aside class="nw-docs-sidebar" aria-label="All 30 components">
+            <aside class="nw-docs-sidebar" aria-label={`All ${COMPONENTS_CATALOG.length} components`}>
               <div class="nw-docs-sidebar-sticky">
                 <div class="nw-sidebar-search">
                   <RcInput
                     size="sm"
                     value={this.sidebarFilter}
-                    placeholder="Filter 30 components..."
+                    placeholder={`Filter ${COMPONENTS_CATALOG.length} components...`}
                     aria-label="Filter component sidebar"
                     onInput={(ev: Event) => {
                       this.sidebarFilter = readVal(ev);
@@ -2234,9 +2924,10 @@ export class ComponentsPage extends Component {
 
     // ── Overview Gallery (/components) ─────────────────────────────────────
     const q = this.search.trim().toLowerCase();
+    const ncCount = COMPONENTS_CATALOG.filter((c) => c.origin === 'nulweld').length;
     const filtered = COMPONENTS_CATALOG.filter((c) => {
       if (this.category !== 'all' && c.category !== this.category) return false;
-      if (this.newOnly && !c.isNew) return false;
+      if (this.newOnly && c.origin !== 'nulweld') return false;
       if (q) {
         return (
           c.title.toLowerCase().includes(q) ||
@@ -2252,8 +2943,8 @@ export class ComponentsPage extends Component {
       <div class="nw-container nw-page">
         <header class="nw-page-header">
           <div class="nw-row">
-            <RcBadge status="primary" variant="outline" size="sm">30 / 30 Parity</RcBadge>
-            <RcBadge status="success" variant="outline" size="sm">6 New Components</RcBadge>
+            <RcBadge status="primary" variant="outline" size="sm">{COMPONENTS_CATALOG.length} Components</RcBadge>
+            <RcBadge status="success" variant="outline" size="sm">{ncCount} New Nc* Native</RcBadge>
             <RcBadge status="info" variant="outline" size="sm">775 Fluent Tokens</RcBadge>
           </div>
           <h1 class="nw-page-title">{t('COMPONENTS.TITLE')}</h1>
@@ -2309,48 +3000,63 @@ export class ComponentsPage extends Component {
         </div>
 
         {filtered.length === 0 ? (
-          <div class="nw-empty-state">
-            <p class="nw-muted">{t('COMPONENTS.EMPTY_SEARCH')}</p>
-            <RcButton
-              variant="outline"
-              status="primary"
-              size="sm"
-              onClick={() => {
-                this.search = '';
-                this.category = 'all';
-                this.newOnly = false;
-              }}
-            >
-              {t('COMPONENTS.RESET_FILTERS')}
-            </RcButton>
-          </div>
+          <NcEmptyState
+            icon="search"
+            status="primary"
+            title={t('COMPONENTS.EMPTY_SEARCH')}
+            description="Try a different component name, prefix (Rc / Nc), or reset category filters."
+            actions={
+              <RcButton
+                variant="outline"
+                status="primary"
+                size="sm"
+                onClick={() => {
+                  this.search = '';
+                  this.category = 'all';
+                  this.newOnly = false;
+                }}
+              >
+                {t('COMPONENTS.RESET_FILTERS')}
+              </RcButton>
+            }
+          />
         ) : (
           <div class="nw-comp-grid">
             {filtered.map((comp) => (
-              <div key={comp.slug} class="nw-comp-card">
-                <div class="nw-comp-card-preview">
-                  <ComponentMiniPreview slug={comp.slug} />
+              <article key={comp.slug} class="nw-comp-card">
+                <div class="nw-comp-card-preview" aria-hidden="true" inert>
+                  <div class="nw-comp-card-preview-stage">
+                    <ComponentMiniPreview slug={comp.slug} />
+                  </div>
+                  <span class="nw-comp-card-hover-cta">
+                    <span>Open Workbench</span>
+                    <RcIcon name="arrow-forward" size="13px" />
+                  </span>
                 </div>
                 <div class="nw-comp-card-body">
                   <div class="nw-comp-card-top">
-                    <Link to={`/components/${comp.slug}`} class="nw-comp-card-title">
+                    <Link to={`/components/${comp.slug}`} class="nw-comp-card-title nw-stretched-link">
                       {comp.title}
                     </Link>
                     <div class="nw-row">
-                      {comp.isNew ? <RcBadge status="success" size="sm">{t('COMPONENTS.NEW_BADGE')}</RcBadge> : null}
+                      {comp.origin === 'nulweld' ? (
+                        <RcBadge status="success" size="sm">Nc*</RcBadge>
+                      ) : comp.isNew ? (
+                        <RcBadge status="info" variant="outline" size="sm">{t('COMPONENTS.NEW_BADGE')}</RcBadge>
+                      ) : null}
                       <code class="nw-inline-code">{comp.symbol.split(' ')[0]}</code>
                     </div>
                   </div>
                   <p class="nw-comp-card-summary">{comp.summary}</p>
                   <div class="nw-comp-card-foot">
                     <span class="nw-mono nw-muted">{comp.hostSelector.split(',')[0]}</span>
-                    <Link to={`/components/${comp.slug}`} class="nw-comp-card-link">
+                    <span class="nw-comp-card-link" aria-hidden="true">
                       <span>Workbench</span>
                       <RcIcon name="chevron-right" size="14px" />
-                    </Link>
+                    </span>
                   </div>
                 </div>
-              </div>
+              </article>
             ))}
           </div>
         )}

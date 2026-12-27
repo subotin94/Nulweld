@@ -164,6 +164,7 @@ function extractModuleDefinition(rawMod) {
     return {
       key: mod, // distinct per dynamic module instance so multiple forFeature() calls coexist
       moduleClass: typeof mod.module === 'function' ? mod.module : base.moduleClass,
+      moduleRef: mod.module,
       descriptorHooks: mergedHooksList.length > 0 ? mergedHooksList : null,
       name: mod.name || base.name,
       global: Boolean(mod.global ?? base.global),
@@ -404,6 +405,8 @@ export class ModuleContainer {
     this._shutDown = false;
     /** @type {Promise<void> | null} */
     this._shutdownPromise = null;
+    /** @type {Map<any, Set<any>>} */
+    this._singletonWaitGraph = new Map();
   }
 
   /**
@@ -741,6 +744,7 @@ export class ModuleContainer {
       name: def.name,
       global: def.global,
       moduleClass: def.moduleClass,
+      moduleRef: def.moduleRef || null,
       descriptorHooks: def.descriptorHooks || null,
       moduleInstance: null,
       rawImports: def.imports,
@@ -799,6 +803,17 @@ export class ModuleContainer {
         if (maybeMod) {
           if (modNode.imports.includes(maybeMod)) {
             modNode.exportedModules.add(maybeMod);
+          }
+          continue;
+        }
+        // Also match imported DynamicModule nodes whose base module class or descriptor equals `exp`
+        // (e.g. `imports: [FeatureModule.forRoot(...)]`, `exports: [FeatureModule]`).
+        const matchingDynImports = modNode.imports.filter(
+          (imp) => (imp.moduleClass && imp.moduleClass === exp) || (imp.moduleRef && imp.moduleRef === exp)
+        );
+        if (matchingDynImports.length > 0) {
+          for (const imp of matchingDynImports) {
+            modNode.exportedModules.add(imp);
           }
           continue;
         }
@@ -1223,23 +1238,109 @@ export class ModuleContainer {
       throw new CircularDependencyError(cycle);
     }
 
-    // Deduplicate concurrent async SINGLETON / REQUEST instantiations (checked after cycle detection)
+    // Deduplicate concurrent async SINGLETON / REQUEST instantiations (checked after cycle detection).
+    // Guard against concurrent mutual `resolveAsync` deadlocks via a wait-for graph cycle check.
+    const wouldDeadlockPending = (waitGraph, targetRec) => {
+      if (!waitGraph || resolvingStack.length === 0) return false;
+      const callerRecs = new Set();
+      for (let i = 0; i < resolvingStack.length; i++) {
+        if (/** @type {any} */ (resolvingStack[i]).rec) {
+          callerRecs.add(/** @type {any} */ (resolvingStack[i]).rec);
+        }
+      }
+      if (callerRecs.size === 0) return false;
+      /** @type {Set<any>} */
+      const visited = new Set([targetRec]);
+      const queue = [targetRec];
+      while (queue.length > 0) {
+        const cur = queue.shift();
+        const deps = waitGraph.get(cur);
+        if (!deps) continue;
+        for (const next of deps) {
+          if (callerRecs.has(next)) return true;
+          if (!visited.has(next)) {
+            visited.add(next);
+            queue.push(next);
+          }
+        }
+      }
+      return false;
+    };
+
+    const awaitWithWaitEdge = async (waitGraph, promise) => {
+      const waiterRec = resolvingStack.length > 0
+        ? /** @type {any} */ (resolvingStack[resolvingStack.length - 1]).rec
+        : null;
+      if (!waiterRec || !waitGraph) {
+        return promise;
+      }
+      let set = waitGraph.get(waiterRec);
+      if (!set) {
+        set = new Set();
+        waitGraph.set(waiterRec, set);
+      }
+      set.add(rec);
+      try {
+        return await promise;
+      } finally {
+        set.delete(rec);
+        if (set.size === 0) {
+          waitGraph.delete(waiterRec);
+        }
+      }
+    };
+
     if (rec.scope === Scope.SINGLETON && rec.initPromise) {
-      return rec.initPromise;
+      if (wouldDeadlockPending(this._singletonWaitGraph, rec)) {
+        if (deferred) {
+          if (!rec._pendingForwardBox) {
+            const box = { target: undefined, proxy: null };
+            box.proxy = createForwardRefProxy(box);
+            rec._pendingForwardBox = box;
+          }
+          return rec._pendingForwardBox.proxy;
+        }
+        throw new CircularDependencyError([
+          ...resolvingStack.map((e) => e.name),
+          tokenToString(rec.token),
+        ]);
+      }
+      return awaitWithWaitEdge(this._singletonWaitGraph, rec.initPromise);
     }
     if (rec.scope === Scope.REQUEST && reqStore) {
       if (!reqStore.requestScopedPending) {
         reqStore.requestScopedPending = new Map();
       }
+      if (!reqStore.requestWaitGraph) {
+        reqStore.requestWaitGraph = new Map();
+      }
       const pending = reqStore.requestScopedPending.get(rec);
       if (pending) {
-        return pending;
+        if (wouldDeadlockPending(reqStore.requestWaitGraph, rec)) {
+          if (deferred) {
+            if (!reqStore.requestForwardBoxes) {
+              reqStore.requestForwardBoxes = new Map();
+            }
+            let box = reqStore.requestForwardBoxes.get(rec);
+            if (!box) {
+              box = { target: undefined, proxy: null };
+              box.proxy = createForwardRefProxy(box);
+              reqStore.requestForwardBoxes.set(rec, box);
+            }
+            return box.proxy;
+          }
+          throw new CircularDependencyError([
+            ...resolvingStack.map((e) => e.name),
+            tokenToString(rec.token),
+          ]);
+        }
+        return awaitWithWaitEdge(reqStore.requestWaitGraph, pending);
       }
     }
 
     const nextStack = [
       ...resolvingStack,
-      { token: rec.token, name: tokenToString(rec.token), scope: rec.scope },
+      { token: rec.token, name: tokenToString(rec.token), scope: rec.scope, rec },
     ];
     let settled = false;
     /** @type {Promise<any>} */
@@ -1273,9 +1374,15 @@ export class ModuleContainer {
         forwardBoxes.delete(rec);
         if (rec.scope === Scope.SINGLETON && rec.initPromise === createPromise) {
           rec.initPromise = null;
+          if (!rec.initialized) {
+            rec._pendingForwardBox = null;
+          }
         }
         if (rec.scope === Scope.REQUEST && reqStore?.requestScopedPending?.get(rec) === createPromise) {
           reqStore.requestScopedPending.delete(rec);
+          if (!reqStore.requestScopedInstances.has(rec)) {
+            reqStore.requestForwardBoxes?.delete(rec);
+          }
         }
       }
 
@@ -1308,6 +1415,10 @@ export class ModuleContainer {
     }
 
     if (rec.scope === Scope.SINGLETON) {
+      if (rec._pendingForwardBox) {
+        rec._pendingForwardBox.target = instance;
+        rec._pendingForwardBox = null;
+      }
       rec.instance = instance;
       rec.initialized = true;
       this._trackLifecycleInstance(rec.moduleNode, instance);
@@ -1317,6 +1428,11 @@ export class ModuleContainer {
     } else if (rec.scope === Scope.REQUEST) {
       const reqStore = requestContextStorage.getStore();
       if (reqStore) {
+        const reqBox = reqStore.requestForwardBoxes?.get(rec);
+        if (reqBox) {
+          reqBox.target = instance;
+          reqStore.requestForwardBoxes.delete(rec);
+        }
         reqStore.requestScopedInstances.set(rec, instance);
       }
     }

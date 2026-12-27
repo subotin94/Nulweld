@@ -1402,7 +1402,8 @@ describe('@nulweld/orm — Core Entity Modeling, CRUD, Operators, Scopes & Subsc
     assert.ok(!pgSql[0].text.includes('"tenant_id" = EXCLUDED."tenant_id"'));
     assert.ok(pgSql[0].text.includes('WHERE ("scoped_docs"."deleted_at" IS NULL) AND ("scoped_docs"."tenant_id" = $'));
 
-    // 4. MySQL scoped upsert rejects missing tenant_id in conflictPaths, allows when included or unscoped/withoutScopes
+    // 4. MySQL scoped upsert rejects missing tenant_id in conflictPaths, rejects active built-in softDelete scope,
+    //    and allows when tenantId is included + withDeleted: true or unscoped/withoutScopes
     const mySqlLog = [];
     const myDs = new DataSource({
       type: 'custom',
@@ -1423,11 +1424,17 @@ describe('@nulweld/orm — Core Entity Modeling, CRUD, Operators, Scopes & Subsc
     });
     const myRepo = myDs.getRepository(ScopedDoc);
     await assert.rejects(() => myRepo.upsert({ code: 'M-1', body: 'hi' }, ['code']), ScopeError);
-    // Allowed when tenantId is included in conflictPaths (and tenant_id excluded from UPDATE SET)
-    await myRepo.upsert({ code: 'M-1', body: 'hi' }, ['tenantId', 'code']);
+    // Built-in softDelete scope also blocks unsafe MySQL upsert unless withDeleted / withoutScopes opts out
+    await assert.rejects(
+      () => myRepo.upsert({ code: 'M-1', body: 'hi' }, ['tenantId', 'code']),
+      (err) => err instanceof ScopeError && err.scopeName === 'softDelete'
+    );
+    // Allowed when tenantId is included in conflictPaths AND withDeleted: true (and tenant_id/deleted_at excluded from UPDATE SET)
+    await myRepo.upsert({ code: 'M-1', body: 'hi' }, ['tenantId', 'code'], { withDeleted: true });
     const myUpsertSql = mySqlLog.find((e) => e.text.includes('ON DUPLICATE KEY UPDATE'));
     assert.ok(myUpsertSql);
     assert.ok(!myUpsertSql.text.includes('`tenant_id` = VALUES(`tenant_id`)'));
+    assert.ok(!myUpsertSql.text.includes('`deleted_at` = VALUES(`deleted_at`)'));
     // Allowed when explicitly unscoped or withoutScopes
     await myRepo.upsert({ tenantId: 'my-t1', code: 'M-2', body: 'hi' }, ['code'], { withoutScopes: true });
   });
@@ -1753,5 +1760,169 @@ describe('@nulweld/orm — Core Entity Modeling, CRUD, Operators, Scopes & Subsc
     assert.equal(new MigrationError('m', { migrationName: 'x' }).migrationName, 'x');
     assert.equal(new TransactionError('t').code, 'TRANSACTION_ERROR');
     assert.equal(new ProductionSyncError().code, 'PRODUCTION_SYNC_BLOCKED');
+  });
+
+  it('[H-15][H-17][M-8][Low] honors withoutScopes in findAndCount/save/update, handles DO NOTHING upsert safely, blocks ReDoS nativeType, and forwards driver options', async () => {
+    let activeTenant = 't1';
+    const afterInsertIds = [];
+
+    const VersionedDoc = defineEntity({
+      name: 'VersionedDoc',
+      table: 'versioned_docs',
+      columns: {
+        id: col.uuid().primaryKey().generated('uuidv7'),
+        tenantId: col.varchar(32).notNull(),
+        title: col.varchar(64).notNull(),
+        version: col.version(),
+        deletedAt: col.deletedAt(),
+      },
+    });
+
+    const KeyOnlyTag = defineEntity({
+      name: 'KeyOnlyTag',
+      table: 'key_only_tags',
+      columns: {
+        id: col.uuid().primaryKey().generated('uuidv7'),
+        tenantId: col.varchar(32).notNull(),
+        code: col.varchar(32).notNull().unique(),
+        deletedAt: col.deletedAt(),
+      },
+    });
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [VersionedDoc, KeyOnlyTag],
+      synchronize: true,
+      subscribers: [
+        {
+          listenTo: () => KeyOnlyTag,
+          afterInsert({ entity }) {
+            afterInsertIds.push(entity.id);
+          },
+        },
+      ],
+      scopes: {
+        tenant: {
+          appliesTo: (meta) => meta.hasColumn('tenantId'),
+          where: () => ({ tenantId: activeTenant }),
+          beforeInsert: (row) => (row.tenantId ? row : { ...row, tenantId: activeTenant }),
+        },
+      },
+    });
+    await ds.initialize();
+
+    try {
+      const docRepo = ds.getRepository(VersionedDoc);
+      const tagRepo = ds.getRepository(KeyOnlyTag);
+
+      // Seed rows across two tenants
+      activeTenant = 't1';
+      const d1 = await docRepo.save({ title: 'T1-Doc' });
+      activeTenant = 't2';
+      const d2 = await docRepo.save({ title: 'T2-Doc' });
+      const d2Soft = await docRepo.save({ title: 'T2-Soft' });
+      await docRepo.softDelete(d2Soft.id);
+
+      // 1. [H-15] withoutScopes: ['tenant'] in findAndCount() keeps softDelete active while disabling tenant scope
+      activeTenant = 't1';
+      const [allActive, totalActive] = await docRepo.findAndCount({ withoutScopes: ['tenant'] });
+      assert.equal(allActive.length, 2);
+      assert.equal(totalActive, 2, 'findAndCount count must honor withoutScopes: ["tenant"]');
+
+      // [H-15] withoutScopes: ['tenant'] in save() existsCheck & optimistic-lock recheck
+      // Updating d2 from activeTenant='t1' with withoutScopes: ['tenant'] must find d2 and update it (not attempt INSERT!)
+      const updatedD2 = await docRepo.save(
+        { id: d2.id, tenantId: 't2', title: 'T2-Updated', version: d2.version },
+        { withoutScopes: ['tenant'] }
+      );
+      assert.equal(updatedD2.title, 'T2-Updated');
+      assert.equal(updatedD2.version, d2.version + 1);
+
+      // Stale version on d2 with withoutScopes: ['tenant'] must trigger OptimisticLockError (recheck sees d2!)
+      await assert.rejects(
+        () => docRepo.save({ id: d2.id, tenantId: 't2', title: 'Stale', version: d2.version }, { withoutScopes: ['tenant'] }),
+        OptimisticLockError
+      );
+
+      // [H-15] withoutScopes: ['tenant'] in update() optimistic-lock recheck
+      await assert.rejects(
+        () => docRepo.update(d2.id, { title: 'StaleUpdate', version: d2.version }, { withoutScopes: ['tenant'] }),
+        OptimisticLockError
+      );
+      const okUpdate = await docRepo.update(
+        d2.id,
+        { title: 'FreshUpdate', version: updatedD2.version },
+        { withoutScopes: ['tenant'] }
+      );
+      assert.equal(okUpdate.affected, 1);
+
+      // 2. [H-17] ON CONFLICT DO NOTHING (updateCols.length === 0) must NOT fabricate entity or fire afterInsert
+      activeTenant = 't1';
+      afterInsertIds.length = 0;
+      const firstTag = await tagRepo.upsert({ code: 'TAG-A' }, ['code']);
+      assert.ok(firstTag?.id);
+      assert.equal(afterInsertIds.length, 1);
+      assert.equal(afterInsertIds[0], firstTag.id);
+
+      // Conflict on same tenant: updateCols is empty -> DO NOTHING -> returns REAL existing row, NO afterInsert!
+      const dupTag = await tagRepo.upsert({ code: 'TAG-A' }, ['code']);
+      assert.equal(dupTag?.id, firstTag.id, 'DO NOTHING conflict must return original persisted entity ID, not a fresh UUID');
+      assert.equal(afterInsertIds.length, 1, 'DO NOTHING conflict must NOT emit afterInsert');
+
+      // Conflict on DIFFERENT tenant: existing row is outside active tenant scope -> returns null, NO afterInsert!
+      activeTenant = 't2';
+      const crossTenantDup = await tagRepo.upsert({ code: 'TAG-A' }, ['code']);
+      assert.equal(crossTenantDup, null, 'DO NOTHING conflict on row outside active scope must return null');
+      assert.equal(afterInsertIds.length, 1, 'Scope-filtered DO NOTHING conflict must NOT emit afterInsert');
+
+      // Conflict on soft-deleted row: filtered out by softDelete scope -> returns null
+      activeTenant = 't1';
+      await tagRepo.softDelete(firstTag.id);
+      const deletedDup = await tagRepo.upsert({ code: 'TAG-A' }, ['code']);
+      assert.equal(deletedDup, null, 'DO NOTHING conflict on soft-deleted row must return null');
+      const deletedDupWithDeleted = await tagRepo.upsert({ code: 'TAG-A' }, ['code'], { withDeleted: true });
+      assert.equal(deletedDupWithDeleted?.id, firstTag.id);
+
+      // 3. [M-8] Linear-time nativeType validation (ReDoS proof)
+      const pgd = new PostgresDialect();
+      const validTypes = [
+        'DOUBLE PRECISION',
+        'CHARACTER VARYING(64)',
+        'BIGINT UNSIGNED',
+        'TIMESTAMP WITH TIME ZONE',
+        'NUMERIC(10, 2)',
+        'TEXT[]',
+        'INTEGER[3]',
+      ];
+      for (const nt of validTypes) {
+        assert.equal(pgd.mapColumnType({ nativeType: nt }), nt);
+      }
+      const evilNativeType = 'A' + ' '.repeat(60) + '!';
+      const t0 = performance.now();
+      assert.throws(() => pgd.mapColumnType({ nativeType: evilNativeType }), RangeError);
+      const elapsedMs = performance.now() - t0;
+      assert.ok(elapsedMs < 50, `Expected linear-time rejection (<50ms), got ${elapsedMs.toFixed(2)}ms`);
+
+      // 4. [Low] DataSource forwards acquireTimeoutMs, socketPath, cancelGraceMs, timezone
+      const pgOptsDs = new DataSource({
+        type: 'postgres',
+        socketPath: '/var/run/postgresql/.s.PGSQL.5432',
+        cancelGraceMs: 1500,
+        acquireTimeoutMs: 7500,
+      });
+      assert.equal(pgOptsDs.driver.config.socketPath, '/var/run/postgresql/.s.PGSQL.5432');
+      assert.equal(pgOptsDs.driver.config.cancelGraceMs, 1500);
+      assert.equal(pgOptsDs.driver.config.acquireTimeoutMs, 7500);
+
+      const sqOptsDs = new DataSource({
+        type: 'sqlite',
+        database: ':memory:',
+        acquireTimeoutMs: 3210,
+      });
+      assert.equal(sqOptsDs.driver.options.acquireTimeoutMs, 3210);
+    } finally {
+      await ds.destroy();
+    }
   });
 });

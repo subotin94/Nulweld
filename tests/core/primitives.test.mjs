@@ -823,4 +823,69 @@ describe('@nulweld/web — declarative primitives (Show, For, Portal, ErrorBound
     render(null, container);
     assert.equal(val._subs.size, 0);
   });
+
+  it('does not leave ROOTS in half-hydrated state and rolls back components + portals on uncaught Portal error during hydrate() (M-19)', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const portalTarget1 = doc.createElement('div');
+    const portalTarget2 = doc.createElement('div');
+    doc.body.appendChild(container);
+    doc.body.appendChild(portalTarget1);
+    doc.body.appendChild(portalTarget2);
+
+    const liveSig = signal('v1');
+    let initCleaned = 0;
+    let portalSig = signal('p1');
+
+    function HydratedComp() {
+      onInit(() => () => {
+        initCleaned++;
+      });
+      return h('span', { id: 'inner' }, liveSig.value);
+    }
+    function HealthyPortalChild() {
+      return h('em', null, portalSig.value);
+    }
+    function BoomPortalChild() {
+      throw new Error('uncaught-portal-hydrate-boom');
+    }
+
+    const ssr = renderToString(h('div', null, h(HydratedComp)));
+    assert.equal(ssr, '<div><span id="inner">v1</span></div>');
+    parseSsrHtmlInto(container, ssr);
+    const originalDiv = container.firstChild;
+
+    assert.throws(() => {
+      hydrate(
+        h(
+          'div',
+          null,
+          h(HydratedComp),
+          h(Portal, { target: portalTarget1 }, h(HealthyPortalChild)),
+          h(Portal, { target: portalTarget2 }, h('b', null, 'partial'), h(BoomPortalChild)),
+        ),
+        container,
+      );
+    }, /uncaught-portal-hydrate-boom/);
+
+    // Components and mounted portals must be rolled back completely
+    assert.equal(liveSig._subs.size, 0, 'hydrated component scope must be disposed on uncaught portal error');
+    assert.equal(portalSig._subs.size, 0, 'earlier portal component scope must be disposed on uncaught portal error');
+    assert.equal(initCleaned, 1, 'hydrated component onInit cleanup must run on rollback');
+    assert.equal(portalTarget1.childNodes.length, 0, 'earlier mounted portal DOM must be removed on rollback');
+    assert.equal(portalTarget2.childNodes.length, 0, 'partial throwing portal DOM must be removed on rollback');
+
+    // ROOTS must NOT be committed in half-hydrated state: a subsequent clean hydrate() reuses SSR DOM & attaches listeners!
+    let clicks = 0;
+    hydrate(
+      h('div', { onClick: () => { clicks++; } }, h(HydratedComp)),
+      container,
+    );
+    assert.strictEqual(container.firstChild, originalDiv, 'clean retry hydrate() must reuse existing SSR DOM in place');
+    originalDiv.dispatchEvent('click');
+    assert.equal(clicks, 1, 'event listener must attach cleanly on retry hydrate()');
+
+    render(null, container);
+    assert.equal(liveSig._subs.size, 0);
+  });
 });

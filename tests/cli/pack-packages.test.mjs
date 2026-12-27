@@ -179,8 +179,170 @@ describe('Publishable Package Staging (scripts/pack-packages.mjs)', () => {
       // 4. Verify orm & schema README.md manifest alignment was staged cleanly
       assert.ok(fs.existsSync(path.join(tmpOut, 'orm', 'README.md')));
       assert.ok(fs.existsSync(path.join(tmpOut, 'schema', 'README.md')));
+
+      // 5. Verify `packages/server/register.mjs` rewrote `new URL('../core/index.js', import.meta.url)`
+      const stagedRegister = fs.readFileSync(path.join(tmpOut, 'server', 'register.mjs'), 'utf8');
+      assert.equal(
+        stagedRegister.includes('../core/index.js'),
+        false,
+        'register.mjs must rewrite new URL("../core/index.js", import.meta.url) to import.meta.resolve("@nulweld/web")',
+      );
+      assert.ok(stagedRegister.includes('import.meta.resolve("@nulweld/web")'));
     } finally {
       fs.rmSync(tmpOut, { recursive: true, force: true });
+    }
+  });
+
+  it('H-21: guards --out against packages/root, validates exports/peerDependencies/meta-URLs, and hardens copyEntrySafe', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-pack-h21-'));
+    try {
+      const writeFile = (rel, content) => {
+        const full = path.join(tmpRoot, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content, 'utf8');
+      };
+
+      // Minimal valid 2-package workspace
+      writeFile(
+        'packages/alpha/package.json',
+        JSON.stringify(
+          {
+            name: '@nulweld/alpha',
+            version: '0.1.0',
+            type: 'module',
+            main: './index.js',
+            exports: { '.': './index.js' },
+            files: ['index.js', 'lib'],
+          },
+          null,
+          2,
+        ),
+      );
+      writeFile('packages/alpha/index.js', 'export const alpha = 1;\n');
+      writeFile('packages/alpha/lib/helper.js', 'export const h = 2;\n');
+      writeFile('packages/alpha/lib/.env', 'SECRET=1\n');
+      writeFile('packages/alpha/lib/helper.test.js', 'export const t = 1;\n');
+      writeFile('packages/alpha/lib/helper.spec.mjs', 'export const s = 1;\n');
+
+      writeFile(
+        'packages/beta/package.json',
+        JSON.stringify(
+          {
+            name: '@nulweld/beta',
+            version: '0.1.0',
+            type: 'module',
+            main: './index.js',
+            exports: { '.': './index.js' },
+            peerDependencies: { '@nulweld/alpha': '^0.1.0' },
+            files: ['index.js'],
+          },
+          null,
+          2,
+        ),
+      );
+      writeFile(
+        'packages/beta/index.js',
+        `import { alpha } from '../alpha/index.js';\nexport const u = new URL('../alpha/index.js', import.meta.url);\nexport const val = alpha;\n`,
+      );
+
+      // 1. --out targeting packages/, packages/alpha, or rootDir MUST throw before touching disk
+      assert.throws(
+        () => packPackages({ rootDir: tmpRoot, outDir: path.join(tmpRoot, 'packages'), silent: true }),
+        /Refusing to clear output directory|overlaps/i,
+      );
+      assert.throws(
+        () => packPackages({ rootDir: tmpRoot, outDir: path.join(tmpRoot, 'packages', 'alpha'), silent: true }),
+        /inside packages directory/i,
+      );
+      assert.throws(
+        () => packPackages({ rootDir: tmpRoot, outDir: tmpRoot, silent: true }),
+        /Refusing to clear output directory|overlaps/i,
+      );
+      // Confirm source files were NOT deleted
+      assert.ok(fs.existsSync(path.join(tmpRoot, 'packages', 'alpha', 'index.js')));
+
+      // 2. Valid pack skips dotfiles and *.test.*/*.spec.*, rewrites meta-URL cleanly, and handles symlink cycles
+      const cycleLink = path.join(tmpRoot, 'packages', 'alpha', 'lib', 'loop');
+      let symlinkCreated = false;
+      try {
+        fs.symlinkSync(path.join(tmpRoot, 'packages', 'alpha', 'lib'), cycleLink, process.platform === 'win32' ? 'junction' : 'dir');
+        symlinkCreated = true;
+      } catch {}
+
+      const outOk = path.join(tmpRoot, 'dist-pack');
+      const okRes = packPackages({ rootDir: tmpRoot, outDir: outOk, silent: true });
+      assert.equal(okRes.ok, true);
+      assert.equal(fs.existsSync(path.join(outOk, 'alpha', 'lib', '.env')), false, 'Dotfiles must not be copied');
+      assert.equal(fs.existsSync(path.join(outOk, 'alpha', 'lib', 'helper.test.js')), false, '*.test.js must not be copied');
+      assert.equal(fs.existsSync(path.join(outOk, 'alpha', 'lib', 'helper.spec.mjs')), false, '*.spec.mjs must not be copied');
+      assert.ok(fs.existsSync(path.join(outOk, 'alpha', 'lib', 'helper.js')));
+      const stagedBeta = fs.readFileSync(path.join(outOk, 'beta', 'index.js'), 'utf8');
+      assert.ok(stagedBeta.includes("'@nulweld/alpha'"));
+      assert.ok(stagedBeta.includes('import.meta.resolve("@nulweld/alpha")'));
+      assert.equal(stagedBeta.includes('../alpha/index.js'), false);
+      if (symlinkCreated) {
+        fs.rmSync(cycleLink, { recursive: true, force: true });
+      }
+
+      // 3. Unexported subpath in target `exports` MUST fail validation
+      writeFile(
+        'packages/beta/index.js',
+        `import { h } from '../alpha/lib/helper.js';\nexport const val = h;\n`,
+      );
+      assert.throws(
+        () => packPackages({ rootDir: tmpRoot, outDir: path.join(tmpRoot, 'dist-unexported'), silent: true }),
+        /not exported by @nulweld\/alpha\/package\.json/i,
+      );
+
+      // 4. Missing `peerDependencies` entry MUST fail validation
+      writeFile('packages/beta/index.js', `import { alpha } from '../alpha/index.js';\nexport const val = alpha;\n`);
+      writeFile(
+        'packages/beta/package.json',
+        JSON.stringify(
+          {
+            name: '@nulweld/beta',
+            version: '0.1.0',
+            type: 'module',
+            main: './index.js',
+            exports: { '.': './index.js' },
+            files: ['index.js'],
+          },
+          null,
+          2,
+        ),
+      );
+      assert.throws(
+        () => packPackages({ rootDir: tmpRoot, outDir: path.join(tmpRoot, 'dist-missing-peer'), silent: true }),
+        /missing from @nulweld\/beta\/package\.json "peerDependencies"/i,
+      );
+
+      // 5. Unrewritable escaping `new URL('../outside/secret.txt', import.meta.url)` MUST fail validation
+      writeFile(
+        'packages/beta/package.json',
+        JSON.stringify(
+          {
+            name: '@nulweld/beta',
+            version: '0.1.0',
+            type: 'module',
+            main: './index.js',
+            exports: { '.': './index.js' },
+            peerDependencies: { '@nulweld/alpha': '^0.1.0' },
+            files: ['index.js'],
+          },
+          null,
+          2,
+        ),
+      );
+      writeFile(
+        'packages/beta/index.js',
+        `export const badUrl = new URL('../outside/secret.txt', import.meta.url);\n`,
+      );
+      assert.throws(
+        () => packPackages({ rootDir: tmpRoot, outDir: path.join(tmpRoot, 'dist-bad-url'), silent: true }),
+        /escaping relative new URL\(\.\.\., import\.meta\.url\)/i,
+      );
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

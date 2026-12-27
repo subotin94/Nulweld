@@ -270,7 +270,7 @@ export class SqliteDriver {
     this._stmtCache = new Map();
     /** @type {boolean} */
     this._locked = false;
-    /** @type {Array<{ resolve: () => void, reject: (err: Error) => void, timer: ReturnType<typeof setTimeout> | null, cleanupSignal?: () => void, settled: boolean }>} */
+    /** @type {Array<{ resolve: (conn: SqliteConnection) => void, reject: (err: Error) => void, timer: ReturnType<typeof setTimeout> | null, cleanupSignal?: () => void, signal?: AbortSignal, settled: boolean }>} */
     this._waitQueue = [];
   }
 
@@ -532,23 +532,33 @@ export class SqliteDriver {
   }
 
   /**
-   * Wake the next unsettled queued waiter when the lock is free.
+   * Hands off lock ownership directly to the next unsettled queued waiter in FIFO order,
+   * preventing synchronous lock-barging/starvation. Clears `_locked` only when no waiter remains.
    */
   _wakeNextWaiter() {
-    if (this._locked) return;
     while (this._waitQueue.length > 0) {
       const next = this._waitQueue.shift();
       if (!next || next.settled) continue;
       next.settled = true;
       if (next.timer) clearTimeout(next.timer);
       next.cleanupSignal?.();
-      next.resolve();
+      if (!this._db) {
+        next.reject(new QueryError('SqliteDriver has been closed.'));
+        continue;
+      }
+      if (next.signal?.aborted) {
+        next.reject(toSqliteAbortError(next.signal));
+        continue;
+      }
+      this._locked = true;
+      next.resolve(new SqliteConnection(this));
       return;
     }
+    this._locked = false;
   }
 
   /**
-   * Acquires exclusive access to the SQLite connection (serializing concurrent transactions cleanly).
+   * Acquires exclusive access to the SQLite connection (serializing concurrent transactions in FIFO order).
    * @param {{ signal?: AbortSignal, acquireTimeoutMs?: number }} [opts]
    * @returns {Promise<SqliteConnection>}
    */
@@ -563,64 +573,59 @@ export class SqliteDriver {
     if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
       throw new RangeError(`Invalid SQLite acquireTimeoutMs: ${timeoutMs}`);
     }
-    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : Number.POSITIVE_INFINITY;
 
-    while (this._locked) {
-      this._requireDb();
-      if (signal?.aborted) {
-        throw toSqliteAbortError(signal);
-      }
-      const remaining = deadline === Number.POSITIVE_INFINITY ? 0 : deadline - Date.now();
-      if (deadline !== Number.POSITIVE_INFINITY && remaining <= 0) {
-        throw new QueryError(`SQLite connection acquire timed out after ${timeoutMs}ms`);
-      }
-
-      await new Promise((resolve, reject) => {
-        /** @type {{ resolve: () => void, reject: (err: Error) => void, timer: ReturnType<typeof setTimeout> | null, cleanupSignal?: () => void, settled: boolean }} */
-        const waiter = {
-          resolve: () => resolve(undefined),
-          reject,
-          timer: null,
-          settled: false,
-        };
-        if (deadline !== Number.POSITIVE_INFINITY) {
-          waiter.timer = setTimeout(() => {
-            if (waiter.settled) return;
-            waiter.settled = true;
-            waiter.cleanupSignal?.();
-            const idx = this._waitQueue.indexOf(waiter);
-            if (idx !== -1) this._waitQueue.splice(idx, 1);
-            reject(new QueryError(`SQLite connection acquire timed out after ${timeoutMs}ms`));
-          }, remaining);
-        }
-        if (signal) {
-          const onAbort = () => {
-            if (waiter.settled) return;
-            waiter.settled = true;
-            if (waiter.timer) clearTimeout(waiter.timer);
-            const idx = this._waitQueue.indexOf(waiter);
-            if (idx !== -1) this._waitQueue.splice(idx, 1);
-            reject(toSqliteAbortError(signal));
-          };
-          signal.addEventListener('abort', onAbort, { once: true });
-          waiter.cleanupSignal = () => signal.removeEventListener('abort', onAbort);
-        }
-        this._waitQueue.push(waiter);
-      });
-
-      this._requireDb();
-      if (signal?.aborted) {
-        this._wakeNextWaiter();
-        throw toSqliteAbortError(signal);
-      }
+    if (!this._locked) {
+      this._locked = true;
+      return new SqliteConnection(this);
     }
 
-    this._locked = true;
-    return new SqliteConnection(this);
+    const conn = await new Promise((resolve, reject) => {
+      /** @type {{ resolve: (conn: SqliteConnection) => void, reject: (err: Error) => void, timer: ReturnType<typeof setTimeout> | null, cleanupSignal?: () => void, signal?: AbortSignal, settled: boolean }} */
+      const waiter = {
+        resolve,
+        reject,
+        timer: null,
+        signal,
+        settled: false,
+      };
+      if (timeoutMs > 0) {
+        waiter.timer = setTimeout(() => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          waiter.cleanupSignal?.();
+          const idx = this._waitQueue.indexOf(waiter);
+          if (idx !== -1) this._waitQueue.splice(idx, 1);
+          reject(new QueryError(`SQLite connection acquire timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }
+      if (signal) {
+        const onAbort = () => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          if (waiter.timer) clearTimeout(waiter.timer);
+          const idx = this._waitQueue.indexOf(waiter);
+          if (idx !== -1) this._waitQueue.splice(idx, 1);
+          reject(toSqliteAbortError(signal));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        waiter.cleanupSignal = () => signal.removeEventListener('abort', onAbort);
+      }
+      this._waitQueue.push(waiter);
+    });
+
+    if (!this._db) {
+      this.releaseConnection(conn);
+      this._requireDb();
+    }
+    if (signal?.aborted) {
+      this.releaseConnection(conn);
+      throw toSqliteAbortError(signal);
+    }
+    return conn;
   }
 
   /**
-   * Releases an acquired connection and wakes the next queued waiter.
+   * Releases an acquired connection and hands off lock ownership directly to the next FIFO waiter.
    * @param {SqliteConnection} conn
    */
   releaseConnection(conn) {
@@ -636,7 +641,6 @@ export class SqliteDriver {
       }
     }
     conn._released = true;
-    this._locked = false;
     this._wakeNextWaiter();
   }
 

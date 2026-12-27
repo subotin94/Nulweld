@@ -36,7 +36,7 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
     `;
 
     const { mod, js } = await importCompiledTsx(source, 'hero.tsx');
-    assert.ok(js.startsWith(`import { h } from ${JSON.stringify(CORE_URL)};`));
+    assert.ok(js.includes(`import { h } from ${JSON.stringify(CORE_URL)};`));
     assert.ok(!js.includes('Fragment')); // Fragment not used -> not imported
 
     const htmlOut = renderToString(h(mod.Hero, { id: 'main', label: 'Orders' }));
@@ -239,17 +239,18 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
   });
 
   it('auto-imports only missing JSX identifiers and skips when already imported, aliased, or unused', () => {
-    // 1. Neither imported, only h used
+    // 1. Neither imported, only h used (appended as hoisted EOF import before //# sourceURL=)
     const c1 = compileTsx('export const el = <div />;', 'a.tsx');
-    assert.ok(c1.startsWith('import { h } from "@nulweld/web";\n'));
+    assert.ok(c1.includes('import { h } from "@nulweld/web";\n'));
+    assert.ok(!c1.startsWith('import { h }'), 'Factory import should be hoisted at EOF to preserve line 1');
 
     // 2. Neither imported, both h and Fragment used
     const c2 = compileTsx('export const el = <><span /></>;', 'b.tsx');
-    assert.ok(c2.startsWith('import { h, Fragment } from "@nulweld/web";\n'));
+    assert.ok(c2.includes('import { h, Fragment } from "@nulweld/web";\n'));
 
     // 3. h already imported, Fragment missing -> injects ONLY Fragment
     const c3 = compileTsx('import { h } from "@nulweld/web";\nexport const el = <><span /></>;', 'c.tsx');
-    assert.ok(c3.startsWith('import { Fragment } from "@nulweld/web";\n'));
+    assert.ok(c3.includes('import { Fragment } from "@nulweld/web";\n'));
 
     // 4. Both already imported (with type import alongside) -> injects NOTHING (still only 1 import statement)
     const c4 = compileTsx('import { h, Fragment, type VNode } from "@nulweld/web";\nexport const el: VNode = <><span /></>;', 'd.tsx');
@@ -265,15 +266,19 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
 
     // 7. Only `import type { h }` -> stripped by TS, so real value `h` MUST still be auto-imported!
     const c7 = compileTsx('import type { h } from "./types.ts";\nexport const el = <div />;', 'type-only.tsx');
-    assert.ok(c7.startsWith('import { h } from "@nulweld/web";\n'));
+    assert.ok(c7.includes('import { h } from "@nulweld/web";\n'));
 
     // 8. Local `const h = 1` inside a function does NOT suppress top-level auto-import
     const c8 = compileTsx('function helper() { const h = 1; return h; }\nexport const el = <div />;', 'local.tsx');
-    assert.ok(c8.startsWith('import { h } from "@nulweld/web";\n'));
+    assert.ok(c8.includes('import { h } from "@nulweld/web";\n'));
 
     // 9. Custom importSource option
     const c9 = compileTsx('export const el = <div />;', 'custom.tsx', { importSource: '../core/index.js' });
-    assert.ok(c9.startsWith('import { h } from "../core/index.js";\n'));
+    assert.ok(c9.includes('import { h } from "../core/index.js";\n'));
+
+    // 10. ES2022 string import alias `import { "h" as h }` suppresses duplicate auto-import
+    const c10 = compileTsx('import { "h" as h, "Fragment" as Fragment } from "./custom.js";\nexport const el = <><div /></>;', 'str-alias.tsx');
+    assert.ok(!c10.includes('@nulweld/web'));
   });
 
   it('handles generic arrow functions returning JSX, TS as/satisfies, bitwise ops, division+regex, empty fragments, and JSX inside template expressions', async () => {
@@ -475,7 +480,7 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
     `;
 
     const js = compileTs(dtoSource, 'order.dto.ts');
-    assert.ok(js.startsWith('import { __applyMemberDecorators } from "@nulweld/web";\n'));
+    assert.ok(js.includes('import { __applyMemberDecorators } from "@nulweld/web";\n'));
     assert.ok(!js.includes('@nulweld/server'));
     assert.ok(!js.includes('@IsString'));
     assert.ok(!js.includes('@Min'));
@@ -602,14 +607,14 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
       'const obj: any = {}; const arr: any[] = [];\nconst { x = h } = obj, [y = Fragment] = arr;\nexport const el = <><span />{x}{y}</>;',
       'defaults.tsx',
     );
-    assert.ok(c2.startsWith('import { h, Fragment } from "@nulweld/web";\n'));
+    assert.ok(c2.includes('import { h, Fragment } from "@nulweld/web";\n'));
 
     // Named function/class expressions do NOT bind outer h/Fragment -> MUST auto-import!
     const c3 = compileTsx(
       'const f = function h() { return 1; };\nconst C = class Fragment {};\nexport const el = <><div />{f()}{Boolean(C)}</>;',
       'named-expr.tsx',
     );
-    assert.ok(c3.startsWith('import { h, Fragment } from "@nulweld/web";\n'));
+    assert.ok(c3.includes('import { h, Fragment } from "@nulweld/web";\n'));
 
     // Top-level export default function h() {} DOES bind h -> should NOT auto-import h
     const c4 = compileTsx('export default function h(t: any) { return t; }\nexport const el = <div />;', 'def-fn.tsx');
@@ -813,6 +818,100 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
     assert.equal(
       renderToString(h(reMod.View)),
       '<div><ul>1</ul><span>true:true:5</span></div>',
+    );
+  });
+
+  it('H-20: handles arrow-function generic constraints/defaults and comments/strings containing </T>', async () => {
+    const source = `
+      type FnWithLineComment = <T>(x: T) => T;
+      // </T>
+      type FnWithBlockComment = <U>(x: U) => U; /* </U> */
+      type FnWithString = <V>(x: V) => V;
+      const note = "end </V> here";
+      type FnWithTemplate = <W>(x: W) => W;
+      const tpl = \`end </W> here\`;
+
+      const runExtends = <T extends () => void>(x: T) => x;
+      const runDefault = <T = () => void>(x: T) => x;
+      const runNested = <T extends (a: () => number) => () => string>(x: T) => x;
+
+      export function Check() {
+        const f1: FnWithLineComment = (v) => v;
+        const f2: FnWithBlockComment = (v) => v;
+        const f3: FnWithString = (v) => v;
+        const f4: FnWithTemplate = (v) => v;
+        let called = false;
+        const cb = runExtends(() => { called = true; });
+        cb();
+        const defCb = runDefault(() => 'ok');
+        const nested = runNested((g) => () => String(g()));
+        const hexPlusJsx = String(0x1e) + ':' + (0x1e + 1);
+        return (
+          <div data-called={String(called)} data-note={note} data-tpl={tpl} data-hex={hexPlusJsx}>
+            <span>{f1('a')}:{f2('b')}:{f3('c')}:{f4('d')}:{nested(() => 42)()}:{typeof defCb}</span>
+            <p>(x) => it's fine</p>
+          </div>
+        );
+      }
+    `;
+    const { mod } = await importCompiledTsx(source, 'h20-generics.tsx');
+    const htmlOut = renderToString(h(mod.Check));
+    assert.equal(
+      htmlOut,
+      '<div data-called="true" data-note="end &lt;/V&gt; here" data-tpl="end &lt;/W&gt; here" data-hex="30:31"><span>a:b:c:d:42:function</span><p>(x) =&gt; it&#39;s fine</p></div>',
+    );
+
+    // Non-decimal hex/binary/octal literals followed by `+<div />` must NOT eat `+` as scientific exponent
+    const hexJsx = transformJsx('const a = 0x1e+<div />; const b = 0b10+<span />; const c = 1e+5;');
+    assert.equal(hexJsx, 'const a = 0x1e+h("div", null); const b = 0b10+h("span", null); const c = 1e+5;');
+  });
+
+  it('M-30: preserves 1:1 source line numbers across multiline JSX and appends hoisted imports before //# sourceURL=', async () => {
+    const source = [
+      'export function MultilineCard({ title }: { title: string }) {', // line 1
+      '  return (',                                                     // line 2
+      '    <section',                                                   // line 3
+      '      class="card"',                                             // line 4
+      '      data-title={title}',                                       // line 5
+      '    >',                                                          // line 6
+      '      <h1>{title}</h1>',                                         // line 7
+      '      <p>',                                                      // line 8
+      '        {/* dropped comment',                                    // line 9
+      '            spanning lines */}',                                 // line 10
+      '        <span>{getBody()}</span>',                               // line 11
+      '      </p>',                                                     // line 12
+      '    </section>',                                                 // line 13
+      '  );',                                                           // line 14
+      '}',                                                              // line 15
+      'function getBody(): string {',                                   // line 16
+      '  return "LINE_17_MARKER";',                                     // line 17
+      '}',                                                              // line 18
+      'export function boom(): never {',                                // line 19
+      '  throw new Error("LINE_20_BOOM");',                             // line 20
+      '}',                                                              // line 21
+    ].join('\n');
+
+    const js = compileTsx(source, 'multiline-card.tsx');
+    const lines = js.split('\n');
+
+    // Line 17 & line 20 MUST remain at exact 1-based line indices 17 & 20!
+    assert.ok(lines[16].includes('LINE_17_MARKER'), `Expected LINE_17_MARKER on line 17, got:\n${lines.map((l, i) => `${i + 1}: ${l}`).join('\n')}`);
+    assert.ok(lines[19].includes('LINE_20_BOOM'), `Expected LINE_20_BOOM on line 20, got:\n${lines.map((l, i) => `${i + 1}: ${l}`).join('\n')}`);
+    assert.ok(lines[10].includes('getBody()'), `Expected getBody() on line 11, got line 11="${lines[10]}"`);
+
+    // Factory import must be appended before //# sourceURL=
+    const impIdx = js.indexOf('import { h } from "@nulweld/web";');
+    const srcUrlIdx = js.indexOf('//# sourceURL=');
+    assert.ok(impIdx > js.indexOf('LINE_20_BOOM'), 'Hoisted import should be appended after user code');
+    if (srcUrlIdx !== -1) {
+      assert.ok(impIdx < srcUrlIdx, 'Hoisted import must appear BEFORE //# sourceURL=');
+    }
+
+    // Runtime execution & HTML output still exact
+    const { mod } = await importCompiledTsx(source, 'multiline-card.tsx');
+    assert.equal(
+      renderToString(h(mod.MultilineCard, { title: 'Hello' })),
+      '<section class="card" data-title="Hello"><h1>Hello</h1><p><span>LINE_17_MARKER</span></p></section>',
     );
   });
 });

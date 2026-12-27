@@ -205,6 +205,8 @@ export {
   createWebAppMiddleware,
   hasUnsafePath,
   resolveStaticSafePath,
+  computeImportMapCspHashes,
+  mergeCspScriptHashes,
 } from './static-ssr.js';
 
 // First-Class NestJS-Style Server Decorators

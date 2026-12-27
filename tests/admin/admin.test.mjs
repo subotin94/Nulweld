@@ -11,6 +11,8 @@ import {
   renderAdminHtml,
   safeInlineJson,
 } from '../../packages/admin/index.js';
+import { sanitizeActionResult, serializeJsonValue } from '../../packages/admin/resource.js';
+import { createAdminAssetResponse } from '../../packages/admin/ui.js';
 import {
   createAdminApiClient,
   fromDateTimeLocalValue,
@@ -3605,5 +3607,891 @@ describe('@nulweld/admin — Code-Review Hardening Regressions', () => {
       globalThis.document = prevDoc;
       globalThis.fetch = prevFetch;
     }
+  });
+});
+
+// ============================================================================
+// 12. Code-Review Finding Regressions (H-5, M-31..M-35, & Low Fixes)
+// ============================================================================
+
+describe('@nulweld/admin — Review Findings Regressions (H-5, M-31..M-35, & Lows)', () => {
+  it('[H-5] throws AdminSecurityError at config time on misconfigured action.permission and fails closed at runtime', async () => {
+    for (const badPerm of ['canEdit', 123, {}, [], null]) {
+      assert.throws(
+        () =>
+          AdminModule.forRoot({
+            allowUnauthenticatedDevOnly: true,
+            resources: [
+              defineAdminResource(TagEntity, {
+                actions: [
+                  {
+                    id: 'bad-act',
+                    label: 'Bad Action',
+                    permission: /** @type {any} */ (badPerm),
+                    handler: () => ({ ok: true }),
+                  },
+                ],
+              }),
+            ],
+          }),
+        (err) => err instanceof AdminSecurityError && err.code === 'ADMIN_INVALID_ACTION_PERMISSION',
+        `Expected ADMIN_INVALID_ACTION_PERMISSION for permission=${JSON.stringify(badPerm)}`
+      );
+    }
+
+    // Valid boolean/function/undefined action permissions work and runtime mutation fails closed
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [
+            defineAdminResource(TagEntity, {
+              actions: [
+                { id: 'bool-deny', label: 'Bool Deny', permission: false, handler: () => ({ ok: true }) },
+                { id: 'bool-allow', label: 'Bool Allow', permission: true, handler: () => ({ ok: true }) },
+              ],
+            }),
+          ],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      const t = await ds.getRepository(TagEntity).insert({ name: 'T1' });
+      assert.equal(
+        (await mod.request('/admin/api/resources/tags/actions/bool-deny', { method: 'POST', json: { id: t.id } })).status,
+        403
+      );
+      assert.equal(
+        (await mod.request('/admin/api/resources/tags/actions/bool-allow', { method: 'POST', json: { id: t.id } })).status,
+        200
+      );
+
+      // Mutating action.permission to an unexpected type at runtime still fails closed
+      const svc = mod.get(AdminService);
+      svc.resourcesBySlug.get('tags').actionsById.get('bool-allow').permission = /** @type {any} */ ('unexpected');
+      assert.equal(
+        (await mod.request('/admin/api/resources/tags/actions/bool-allow', { method: 'POST', json: { id: t.id } })).status,
+        403
+      );
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('[M-31] treats empty permissions: {} as fail-closed and rejects invalid permission configs/keys/types at config time', async () => {
+    // Reject non-plain-object permissions
+    for (const badPerms of [null, [], 'all', 42, true]) {
+      assert.throws(
+        () =>
+          AdminModule.forRoot({
+            allowUnauthenticatedDevOnly: true,
+            resources: [defineAdminResource(TagEntity, { permissions: /** @type {any} */ (badPerms) })],
+          }),
+        (err) => err instanceof AdminSecurityError && err.code === 'ADMIN_INVALID_PERMISSIONS'
+      );
+    }
+
+    // Reject unknown permission keys (typos like canRead)
+    assert.throws(
+      () =>
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [
+            defineAdminResource(TagEntity, {
+              permissions: /** @type {any} */ ({ canRead: () => true }),
+            }),
+          ],
+        }),
+      (err) => err instanceof AdminSecurityError && err.code === 'ADMIN_INVALID_PERMISSIONS'
+    );
+
+    // Reject non-boolean/non-function permission values
+    for (const badVal of ['true', 1, {}, [], null]) {
+      assert.throws(
+        () =>
+          AdminModule.forRoot({
+            allowUnauthenticatedDevOnly: true,
+            resources: [
+              defineAdminResource(TagEntity, {
+                permissions: /** @type {any} */ ({ canView: badVal }),
+              }),
+            ],
+          }),
+        (err) => err instanceof AdminSecurityError && err.code === 'ADMIN_INVALID_PERMISSIONS'
+      );
+    }
+
+    // Empty `permissions: {}` MUST fail CLOSED across every operation and omit resource from /api/meta
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [UserEntity] }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [defineAdminResource(UserEntity, { permissions: {} })],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      const u = await ds.getRepository(UserEntity).insert({ email: 'closed@nulweld.dev', fullName: 'Closed' });
+
+      const meta = await mod.request('/admin/api/meta');
+      assert.equal(meta.status, 200);
+      assert.equal(meta.json.resources.length, 0, 'permissions: {} must fail closed and omit resource from meta');
+
+      assert.equal((await mod.request('/admin/api/resources/users')).status, 403);
+      assert.equal((await mod.request(`/admin/api/resources/users/${u.id}`)).status, 403);
+      assert.equal(
+        (await mod.request('/admin/api/resources/users', {
+          method: 'POST',
+          json: { email: 'x@nulweld.dev', fullName: 'X' },
+        })).status,
+        403
+      );
+      assert.equal(
+        (await mod.request(`/admin/api/resources/users/${u.id}`, {
+          method: 'PATCH',
+          json: { fullName: 'Mutated' },
+        })).status,
+        403
+      );
+      assert.equal((await mod.request(`/admin/api/resources/users/${u.id}`, { method: 'DELETE' })).status, 403);
+      assert.equal((await mod.request(`/admin/api/resources/users/${u.id}/restore`, { method: 'POST' })).status, 403);
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('[M-32] emits onAudit before throwing after* hooks, isolates snapshots from hook mutation, and audits soft: true when deletedAt is hidden', async () => {
+    /** @type {any[]} */
+    const auditLog = [];
+    let shouldThrowAfter = false;
+
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [UserEntity] }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          onAudit: (entry) => auditLog.push(entry),
+          resources: [
+            defineAdminResource(UserEntity, {
+              slug: 'users-normal',
+              hiddenFields: ['passwordHash'],
+              hooks: {
+                beforeUpdate: (_data, _ctx, before) => {
+                  before.fullName = 'TAMPERED_BEFORE_UPDATE';
+                },
+                afterCreate: (record) => {
+                  record.fullName = 'TAMPERED_AFTER_CREATE';
+                  if (shouldThrowAfter) throw new Error('afterCreate boom');
+                },
+                afterUpdate: (record, _ctx, before) => {
+                  record.fullName = 'TAMPERED_AFTER_UPDATE';
+                  before.fullName = 'TAMPERED_AFTER_UPDATE_BEFORE';
+                  if (shouldThrowAfter) throw new Error('afterUpdate boom');
+                },
+                afterDelete: (record) => {
+                  record.fullName = 'TAMPERED_AFTER_DELETE';
+                  if (shouldThrowAfter) throw new Error('afterDelete boom');
+                },
+                afterRestore: (record) => {
+                  record.fullName = 'TAMPERED_AFTER_RESTORE';
+                  if (shouldThrowAfter) throw new Error('afterRestore boom');
+                },
+              },
+            }),
+            defineAdminResource(UserEntity, {
+              slug: 'users-hidden-del',
+              hiddenFields: ['passwordHash', 'deletedAt'],
+            }),
+          ],
+        }),
+      ],
+    }).compile();
+
+    try {
+      // 1. Snapshot mutation inside hooks never alters audit entry OR HTTP response body
+      const c1 = await mod.request('/admin/api/resources/users-normal', {
+        method: 'POST',
+        json: { email: 'm32a@nulweld.dev', fullName: 'Clean Create' },
+      });
+      assert.equal(c1.status, 201);
+      assert.equal(c1.json.data.fullName, 'Clean Create');
+      assert.equal(auditLog[0].action, 'create');
+      assert.equal(auditLog[0].after.fullName, 'Clean Create');
+
+      const u1 = await mod.request(`/admin/api/resources/users-normal/${c1.json.data.id}`, {
+        method: 'PATCH',
+        json: { fullName: 'Clean Update' },
+      });
+      assert.equal(u1.status, 200);
+      assert.equal(u1.json.data.fullName, 'Clean Update');
+      assert.equal(auditLog[1].action, 'update');
+      assert.equal(auditLog[1].before.fullName, 'Clean Create');
+      assert.equal(auditLog[1].after.fullName, 'Clean Update');
+
+      // 2. Throwing afterCreate/afterUpdate/afterDelete/afterRestore hooks STILL record audit entries!
+      shouldThrowAfter = true;
+      const cThrow = await mod.request('/admin/api/resources/users-normal', {
+        method: 'POST',
+        json: { email: 'm32b@nulweld.dev', fullName: 'Throw Create' },
+      });
+      assert.equal(cThrow.status, 500);
+      assert.equal(auditLog.length, 3);
+      assert.equal(auditLog[2].action, 'create');
+      assert.equal(auditLog[2].after.fullName, 'Throw Create');
+      const createdId = auditLog[2].recordId;
+
+      const uThrow = await mod.request(`/admin/api/resources/users-normal/${createdId}`, {
+        method: 'PATCH',
+        json: { fullName: 'Throw Update' },
+      });
+      assert.equal(uThrow.status, 500);
+      assert.equal(auditLog.length, 4);
+      assert.equal(auditLog[3].action, 'update');
+      assert.equal(auditLog[3].after.fullName, 'Throw Update');
+
+      const dThrow = await mod.request(`/admin/api/resources/users-normal/${createdId}`, { method: 'DELETE' });
+      assert.equal(dThrow.status, 500);
+      assert.equal(auditLog.length, 5);
+      assert.equal(auditLog[4].action, 'delete');
+      assert.equal(auditLog[4].soft, true);
+
+      const rThrow = await mod.request(`/admin/api/resources/users-normal/${createdId}/restore`, { method: 'POST' });
+      assert.equal(rThrow.status, 500);
+      assert.equal(auditLog.length, 6);
+      assert.equal(auditLog[5].action, 'restore');
+      assert.equal(auditLog[5].after.deletedAt, null);
+
+      // 3. remove() when deletedAt is hidden: audit logs soft: true, HTTP response returns soft: false & data: null
+      shouldThrowAfter = false;
+      const dHidden = await mod.request(`/admin/api/resources/users-hidden-del/${c1.json.data.id}`, {
+        method: 'DELETE',
+      });
+      assert.equal(dHidden.status, 200);
+      assert.equal(dHidden.json.soft, false, 'HTTP response must hide soft-delete when deletedAt is hidden');
+      assert.equal(dHidden.json.data, null);
+      assert.equal(auditLog.length, 7);
+      assert.equal(auditLog[6].action, 'delete');
+      assert.equal(auditLog[6].soft, true, 'Audit entry must accurately record soft: true when DB soft-deleted');
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('[M-33] _resolveRelationLabels hides soft-deleted target rows when target deletedAt is hidden', async () => {
+    const SoftTarget = defineEntity({
+      name: 'SoftTarget',
+      table: 'soft_targets',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        name: col.varchar(80).notNull(),
+        deletedAt: col.deletedAt(),
+      },
+    });
+    const ChildItem = defineEntity({
+      name: 'ChildItem',
+      table: 'child_items',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        label: col.varchar(80).notNull(),
+      },
+      relations: (r) => ({
+        target: r.manyToOne(() => SoftTarget, { foreignKey: 'targetId' }),
+      }),
+    });
+
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [SoftTarget, ChildItem] }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [
+            defineAdminResource(SoftTarget, { hiddenFields: ['deletedAt'] }),
+            ChildItem,
+          ],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      const activeTarget = await ds.getRepository(SoftTarget).insert({ name: 'Active Target' });
+      const deletedTarget = await ds.getRepository(SoftTarget).insert({ name: 'Secret Deleted Target' });
+      await ds.getRepository(SoftTarget).softDelete(deletedTarget.id);
+
+      await ds.getRepository(ChildItem).insert({ label: 'C1', targetId: activeTarget.id });
+      await ds.getRepository(ChildItem).insert({ label: 'C2', targetId: deletedTarget.id });
+
+      const listRes = await mod.request('/admin/api/resources/child_items');
+      assert.equal(listRes.status, 200);
+      assert.equal(listRes.json.relationLabels.targetId[String(activeTarget.id)].label, 'Active Target');
+      assert.equal(
+        listRes.json.relationLabels.targetId[String(deletedTarget.id)],
+        undefined,
+        'Soft-deleted target row must NOT be exposed in relationLabels when target deletedAt is hidden'
+      );
+      assert.equal(listRes.text.includes('Secret Deleted Target'), false);
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('[M-34] serializeJsonValue and sanitizeActionResult cap maxDepth and shared DAG node budgets without leaking hidden fields', () => {
+    // Deep nesting > 32
+    let deep = /** @type {any} */ ({ leaf: 'ok' });
+    for (let i = 0; i < 45; i++) {
+      deep = { child: deep };
+    }
+    const serializedDeep = serializeJsonValue(deep);
+    let cur = serializedDeep;
+    for (let i = 0; i < 32; i++) cur = cur.child;
+    assert.equal(cur, '[MaxDepth]');
+
+    const fakeRes = { hiddenFields: new Set(['secretKey']), hiddenColumnNames: new Set(['secret_key']) };
+    const sanitizedDeep = sanitizeActionResult(fakeRes, deep);
+    let curAct = sanitizedDeep;
+    for (let i = 0; i < 32; i++) curAct = curAct.child;
+    assert.equal(curAct, '[MaxDepth]');
+
+    // Exponential shared DAG (2^22 > 4M virtual nodes if uncapped) completes rapidly and truncates cleanly
+    let dag = /** @type {any} */ ({ leaf: 1, secretKey: 'LEAK_FORBIDDEN' });
+    for (let i = 0; i < 22; i++) {
+      dag = { left: dag, right: dag };
+    }
+    const t0 = Date.now();
+    const serDag = serializeJsonValue(dag);
+    const actDag = sanitizeActionResult(fakeRes, dag);
+    assert.ok(Date.now() - t0 < 2000, 'DAG serialization must be bounded by node budget');
+
+    const serText = JSON.stringify(serDag);
+    const actText = JSON.stringify(actDag);
+    assert.ok(serText.includes('[Truncated]'), 'Expected [Truncated] marker in capped DAG serialization');
+    assert.ok(actText.includes('[Truncated]'), 'Expected [Truncated] marker in capped action DAG sanitization');
+    assert.equal(actText.includes('secretKey'), false, 'Hidden field key must never leak even under truncation');
+    assert.equal(actText.includes('LEAK_FORBIDDEN'), false, 'Hidden field value must never leak');
+  });
+
+  it('[M-35 & Client Lows] cancels stale Edit getOne on switch/Sign Out/destroy, re-fetches clamped page after delete, coerces boolean/typed selects, and aborts relation pickers & toast timers', async () => {
+    class MockClassList {
+      constructor() { this.set = new Set(); }
+      toggle(name, force) {
+        if (force === true) this.set.add(name);
+        else if (force === false) this.set.delete(name);
+        else if (this.set.has(name)) this.set.delete(name);
+        else this.set.add(name);
+      }
+    }
+    class MockNode {
+      constructor(nodeType, tagName = '') {
+        this.nodeType = nodeType;
+        this.tagName = tagName.toUpperCase();
+        this.children = [];
+        this.attributes = new Map();
+        this.dataset = {};
+        this.listeners = new Map();
+        this.className = '';
+        this.value = '';
+        this.checked = false;
+        this.disabled = false;
+        this.selected = false;
+        this._textContent = '';
+        this.classList = new MockClassList();
+      }
+      get textContent() { return this.children.length === 0 ? this._textContent : this.children.map((c) => c.textContent).join(''); }
+      set textContent(v) { this.children = []; this._textContent = String(v ?? ''); }
+      appendChild(c) { this.children.push(c); return c; }
+      replaceChildren(...ns) { this.children = []; this._textContent = ''; ns.forEach((n) => n && this.appendChild(n)); }
+      setAttribute(k, v) { this.attributes.set(k, String(v)); if (k === 'class') this.className = String(v); }
+      getAttribute(k) { return this.attributes.get(k) ?? null; }
+      addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, new Set()); this.listeners.get(t).add(fn); }
+      removeEventListener(t, fn) { this.listeners.get(t)?.delete(fn); }
+      dispatch(t, evt = {}) { for (const fn of this.listeners.get(t) || []) fn({ target: this, currentTarget: this, preventDefault() {}, ...evt }); }
+      findAll(pred, acc = []) { if (pred(this)) acc.push(this); for (const c of this.children) c.findAll(pred, acc); return acc; }
+    }
+    const store = new Map([['nulweld-admin-bearer-token', 'tok']]);
+    const doc = {
+      documentElement: new MockNode(1, 'html'),
+      createElement: (tag) => new MockNode(1, tag),
+      createTextNode: (t) => { const n = new MockNode(3); n._textContent = String(t ?? ''); return n; },
+      createComment: (t) => { const n = new MockNode(8); n._textContent = String(t ?? ''); return n; },
+      getElementById: () => null,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const rootEl = new MockNode(1, 'div');
+
+    const prevDoc = globalThis.document;
+    const prevSession = globalThis.sessionStorage;
+    const prevFetch = globalThis.fetch;
+    globalThis.document = /** @type {any} */ (doc);
+    globalThis.sessionStorage = /** @type {any} */ ({
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    });
+
+    const meta = {
+      title: 'Cancel & Coerce Test',
+      basePath: '/admin',
+      defaultPageSize: 1,
+      maxPageSize: 25,
+      user: { email: 'a@b.dev' },
+      pages: [{ id: 'dash', label: 'Dash', component: '/custom/dash.js' }],
+      resources: [
+        {
+          slug: 'tasks',
+          name: 'Task',
+          table: 'tasks',
+          label: 'Tasks',
+          singularLabel: 'Task',
+          primaryKey: 'id',
+          displayField: 'title',
+          softDelete: false,
+          deletedAtField: null,
+          versioned: false,
+          listColumns: ['id', 'title', 'enabled', 'priority'],
+          searchableFields: [],
+          readOnlyFields: ['id'],
+          defaultSort: { field: 'id', dir: 'ASC' },
+          columns: [
+            { name: 'id', label: 'ID', kind: 'int', primary: true, readOnly: true, nullable: false, widget: 'readonly' },
+            { name: 'title', label: 'Title', kind: 'varchar', primary: false, readOnly: false, nullable: false, widget: 'text' },
+            {
+              name: 'enabled',
+              label: 'Enabled',
+              kind: 'boolean',
+              primary: false,
+              readOnly: false,
+              nullable: false,
+              widget: 'select',
+              options: [{ label: 'Yes', value: true }, { label: 'No', value: false }],
+            },
+            {
+              name: 'priority',
+              label: 'Priority',
+              kind: 'int',
+              primary: false,
+              readOnly: false,
+              nullable: false,
+              widget: 'select',
+              options: [{ label: 'Low', value: 1 }, { label: 'High', value: 2 }],
+            },
+            {
+              name: 'ownerId',
+              label: 'Owner',
+              kind: 'int',
+              primary: false,
+              readOnly: false,
+              nullable: true,
+              widget: 'relation',
+              relation: { targetSlug: 'owners', targetLabel: 'Owners', targetDisplayField: 'name' },
+            },
+          ],
+          relations: [],
+          fields: {},
+          schema: { create: { required: ['title'] }, update: {} },
+          permissions: { canView: true, canCreate: true, canEdit: true, canDelete: true, canRestore: false },
+          actions: [],
+        },
+        {
+          slug: 'owners',
+          name: 'Owner',
+          table: 'owners',
+          label: 'Owners',
+          singularLabel: 'Owner',
+          primaryKey: 'id',
+          displayField: 'name',
+          softDelete: false,
+          deletedAtField: null,
+          versioned: false,
+          listColumns: ['id', 'name'],
+          searchableFields: [],
+          readOnlyFields: ['id'],
+          defaultSort: { field: 'id', dir: 'ASC' },
+          columns: [
+            { name: 'id', label: 'ID', kind: 'int', primary: true, readOnly: true, widget: 'readonly' },
+            { name: 'name', label: 'Name', kind: 'varchar', primary: false, readOnly: false, widget: 'text' },
+          ],
+          relations: [],
+          fields: {},
+          schema: { create: {}, update: {} },
+          permissions: { canView: true, canCreate: false, canEdit: false, canDelete: false, canRestore: false },
+          actions: [],
+        },
+      ],
+    };
+
+    /** @type {Array<{ resolve: Function, signal?: AbortSignal }>} */
+    const deferredGetOnes = [];
+    /** @type {Array<AbortSignal | undefined>} */
+    const relationSignals = [];
+    /** @type {any[]} */
+    const submittedBodies = [];
+    /** @type {number[]} */
+    const fetchedPages = [];
+
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/api/meta')) return new Response(JSON.stringify(meta), { status: 200 });
+      if (u.includes('/api/resources/owners')) {
+        relationSignals.push(init?.signal);
+        return new Promise(() => {}); // intentionally pending to test abort on drawer close!
+      }
+      if (/\/api\/resources\/tasks\/\d+$/.test(u) && (init?.method || 'GET') === 'GET') {
+        const id = Number(u.split('/').pop());
+        return new Promise((resolve) => {
+          deferredGetOnes.push({
+            signal: init?.signal,
+            resolve: () =>
+              resolve(
+                new Response(
+                  JSON.stringify({
+                    data: { id, title: `Row ${id}`, enabled: true, priority: 1, ownerId: null },
+                    relationLabels: {},
+                  }),
+                  { status: 200 }
+                )
+              ),
+          });
+        });
+      }
+      if (u.includes('/api/resources/tasks') && init?.method === 'POST') {
+        submittedBodies.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({ data: { id: 9, ...JSON.parse(String(init.body)) }, relationLabels: {} }), { status: 201 });
+      }
+      if (u.includes('/api/resources/tasks')) {
+        const parsed = new URL(u, 'http://localhost');
+        const page = Number(parsed.searchParams.get('page') || 1);
+        fetchedPages.push(page);
+        if (page === 2) {
+          // Simulate page 2 now empty after deleting last item on page 2 while total=1 remains on page 1
+          return new Response(
+            JSON.stringify({ items: [], total: 1, page: 2, pageSize: 1, totalPages: 1, relationLabels: {} }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            items: [
+              { id: 1, title: 'Row 1', enabled: true, priority: 1, ownerId: null },
+              { id: 2, title: 'Row 2', enabled: false, priority: 2, ownerId: null },
+            ],
+            total: 2,
+            page: 1,
+            pageSize: 1,
+            totalPages: 2,
+            relationLabels: {},
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const app = mountAdminApp(/** @type {any} */ (rootEl), { title: 'Test', basePath: '/admin' });
+    try {
+      await new Promise((r) => setTimeout(r, 20));
+      app.selectResource('tasks');
+      await new Promise((r) => setTimeout(r, 20));
+
+      // 1. [M-35] Click Edit on Row 1 (slow), then click Edit on Row 2 (faster) -> Row 1 aborted & ignored!
+      const editBtns = rootEl.findAll((n) => n.tagName === 'BUTTON' && n.textContent === 'Edit');
+      assert.equal(editBtns.length, 2);
+      editBtns[0].dispatch('click');
+      editBtns[1].dispatch('click');
+      assert.equal(deferredGetOnes.length, 2);
+      assert.equal(deferredGetOnes[0].signal?.aborted, true, 'Superseded Edit getOne must be aborted');
+      assert.equal(deferredGetOnes[1].signal?.aborted, false);
+      // Resolve Row 2 first, then stale Row 1
+      deferredGetOnes[1].resolve();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(app.state.drawer?.record?.id, 2);
+      deferredGetOnes[0].resolve();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(app.state.drawer?.record?.id, 2, 'Stale Row 1 getOne must not overwrite Row 2 drawer');
+
+      // Closing the drawer MUST abort the in-flight relation-picker fetch!
+      assert.ok(relationSignals.length >= 1);
+      const latestRelSignal = relationSignals[relationSignals.length - 1];
+      assert.equal(latestRelSignal?.aborted, false);
+      const cancelBtn = rootEl.findAll((n) => n.tagName === 'BUTTON' && n.textContent === 'Cancel')[0];
+      cancelBtn.dispatch('click');
+      assert.equal(latestRelSignal?.aborted, true, 'Closing drawer must abort in-flight relation-picker fetch');
+
+      // 2. [M-35] Click Edit then Sign Out -> in-flight getOne aborted and drawer stays closed!
+      const editBtnAgain = rootEl.findAll((n) => n.tagName === 'BUTTON' && n.textContent === 'Edit')[0];
+      editBtnAgain.dispatch('click');
+      const thirdGetOne = deferredGetOnes[2];
+      const signOutBtn = rootEl.findAll((n) => n.tagName === 'BUTTON' && n.textContent === 'Sign Out')[0];
+      signOutBtn.dispatch('click');
+      assert.equal(thirdGetOne.signal?.aborted, true, 'Sign Out must abort in-flight Edit getOne');
+      thirdGetOne.resolve();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(app.state.drawer, null, 'Stale getOne resolving after Sign Out must NOT reopen drawer');
+
+      // Re-login to test page clamping re-fetch and boolean/typed select coercion
+      store.set('nulweld-admin-bearer-token', 'tok');
+      await app.reload();
+      app.selectResource('tasks');
+      await new Promise((r) => setTimeout(r, 20));
+
+      // 3. [Client Low] Clamped page re-fetch: when state.page (2) > maxPage (1) and items is empty, re-fetches page 1 once!
+      fetchedPages.length = 0;
+      app.state.page = 2;
+      await app.loadList();
+      assert.deepEqual(fetchedPages, [2, 1], 'Deleting last item on page 2 must trigger a single bounded re-fetch of page 1');
+      assert.equal(app.state.page, 1);
+      assert.equal(app.state.listData.items.length, 2);
+
+      // 4. [Client Low] <select> coerces boolean & typed int option values on submit
+      const newBtn = rootEl.findAll((n) => n.tagName === 'BUTTON' && n.textContent.includes('+ New Task'))[0];
+      newBtn.dispatch('click');
+      const form = rootEl.findAll((n) => n.tagName === 'FORM' && n.className.includes('ra-drawer'))[0];
+      const titleInput = form.findAll((n) => n.tagName === 'INPUT' && n.getAttribute('type') === 'text')[0];
+      titleInput.value = 'Typed Select Task';
+      titleInput.dispatch('input', { target: titleInput });
+      const selects = form.findAll((n) => n.tagName === 'SELECT');
+      // selects[0] = enabled (boolean select), selects[1] = priority (int select)
+      selects[0].value = 'false';
+      selects[0].dispatch('change', { target: selects[0] });
+      selects[1].value = '2';
+      selects[1].dispatch('change', { target: selects[1] });
+      form.dispatch('submit');
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(submittedBodies.length, 1);
+      assert.strictEqual(submittedBodies[0].enabled, false, 'Boolean <select> must submit boolean false, not string "false"');
+      assert.strictEqual(submittedBodies[0].priority, 2, 'Typed <select> must submit number 2, not string "2"');
+    } finally {
+      app.destroy();
+      globalThis.document = prevDoc;
+      globalThis.sessionStorage = prevSession;
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  it('[Admin Lows] omits unauthorized non-owning relations, supports multi-slug/multi-schema lookup, tightens root mount path safety, extracts raw pathname in ui.js, rejects boolean/blank version locks, and exports complete types', async () => {
+    // 1. Non-owning relations targeting unregistered or unauthorized entities are omitted from getMeta
+    const ParentEntity = defineEntity({
+      name: 'ParentRec',
+      table: 'parent_recs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        name: col.varchar(80).notNull(),
+      },
+      relations: (r) => ({
+        hiddenChildren: r.oneToMany(() => UnregChildEntity, { mappedBy: 'parent' }),
+        restrictedChildren: r.oneToMany(() => RestrictedChildEntity, { mappedBy: 'parent' }),
+        visibleChildren: r.oneToMany(() => VisibleChildEntity, { mappedBy: 'parent' }),
+      }),
+    });
+    const UnregChildEntity = defineEntity({
+      name: 'UnregChild',
+      table: 'unreg_children',
+      columns: { id: col.int().primaryKey().autoIncrement() },
+      relations: (r) => ({ parent: r.manyToOne(() => ParentEntity, { foreignKey: 'parentId' }) }),
+    });
+    const RestrictedChildEntity = defineEntity({
+      name: 'RestrictedChild',
+      table: 'restricted_children',
+      columns: { id: col.int().primaryKey().autoIncrement() },
+      relations: (r) => ({ parent: r.manyToOne(() => ParentEntity, { foreignKey: 'parentId' }) }),
+    });
+    const VisibleChildEntity = defineEntity({
+      name: 'VisibleChild',
+      table: 'visible_children',
+      columns: { id: col.int().primaryKey().autoIncrement() },
+      relations: (r) => ({ parent: r.manyToOne(() => ParentEntity, { foreignKey: 'parentId' }) }),
+    });
+
+    // 2. Multi-slug registration of the same target entity (different canView predicates)
+    const MultiTarget = defineEntity({
+      name: 'Account',
+      table: 'accounts',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        name: col.varchar(80).notNull(),
+      },
+    });
+    const MultiChild = defineEntity({
+      name: 'Ledger',
+      table: 'ledgers',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        memo: col.varchar(80).notNull(),
+      },
+      relations: (r) => ({
+        account: r.manyToOne(() => MultiTarget, { foreignKey: 'accountId' }),
+      }),
+    });
+
+    // 3. Optimistic-lock entity for boolean/blank version check
+    const VerEntity = defineEntity({
+      name: 'VerItem',
+      table: 'ver_items',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        title: col.varchar(80).notNull(),
+        version: col.version(),
+      },
+    });
+
+    // 4. Unrelated app route `/v1/assets/item:123` under root-mounted Admin (`path: '/'`)
+    const UnrelatedCtrl = defineController('/v1/assets', {
+      name: 'UnrelatedAssetsCtrl',
+      setup: () => ({
+        getItem: route.get('/:item', {
+          handler: ({ params }) => ({ item: params.item }),
+        }),
+      }),
+    });
+
+    const mod = await createTestingModule({
+      imports: [
+        AuthModule.forRoot({ jwt: { secret: JWT_SECRET, algorithm: 'HS256', expiresIn: '1h' } }),
+        OrmModule.forRoot({
+          type: 'sqlite',
+          database: ':memory:',
+          synchronize: true,
+          entities: [
+            ParentEntity,
+            UnregChildEntity,
+            RestrictedChildEntity,
+            VisibleChildEntity,
+            MultiTarget,
+            MultiChild,
+            VerEntity,
+          ],
+        }),
+        AdminModule.forRoot({
+          path: '/',
+          authGuard: AuthGuard,
+          resources: [
+            ParentEntity,
+            defineAdminResource(RestrictedChildEntity, { permissions: { canView: false } }),
+            VisibleChildEntity,
+            defineAdminResource(MultiTarget, {
+              slug: 'accounts-admin',
+              permissions: { canView: (ctx) => ctx.user?.role === 'ADMIN' },
+            }),
+            defineAdminResource(MultiTarget, {
+              slug: 'accounts-support',
+              permissions: { canView: (ctx) => ctx.user?.role === 'SUPPORT' },
+            }),
+            MultiChild,
+            VerEntity,
+          ],
+        }),
+      ],
+      controllers: [UnrelatedCtrl],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      const jwt = mod.get(JwtService);
+      const adminTok = `Bearer ${jwt.sign({ id: 'a1', role: 'ADMIN' })}`;
+      const supportTok = `Bearer ${jwt.sign({ id: 's1', role: 'SUPPORT' })}`;
+
+      // Non-owning relations to unregistered/unauthorized targets omitted from getMeta
+      const meta = await mod.request('/api/meta', { headers: { authorization: adminTok } });
+      assert.equal(meta.status, 200);
+      const parentMeta = meta.json.resources.find((r) => r.slug === 'parent_recs');
+      const relNames = parentMeta.relations.map((r) => r.name);
+      assert.equal(relNames.includes('hiddenChildren'), false, 'Unregistered non-owning relation must be omitted');
+      assert.equal(relNames.includes('restrictedChildren'), false, 'Unauthorized non-owning relation must be omitted');
+      assert.equal(relNames.includes('visibleChildren'), true, 'Authorized non-owning relation must be preserved');
+
+      // Multi-slug candidate selection resolves relation labels for BOTH ADMIN and SUPPORT!
+      const acct = await ds.getRepository(MultiTarget).insert({ name: 'Treasury' });
+      const ledger = await ds.getRepository(MultiChild).insert({ memo: 'Q1', accountId: acct.id });
+
+      const adminLedger = await mod.request(`/api/resources/ledgers/${ledger.id}`, {
+        headers: { authorization: adminTok },
+      });
+      assert.equal(adminLedger.status, 200);
+      assert.equal(adminLedger.json.relationLabels.accountId[String(acct.id)].slug, 'accounts-admin');
+
+      const supportLedger = await mod.request(`/api/resources/ledgers/${ledger.id}`, {
+        headers: { authorization: supportTok },
+      });
+      assert.equal(supportLedger.status, 200);
+      assert.equal(supportLedger.json.relationLabels.accountId[String(acct.id)].slug, 'accounts-support');
+
+      // Schema-qualified keys prevent multi-schema collision in AdminService.resourcesByTable
+      const svc = mod.get(AdminService);
+      assert.ok(svc.resourcesByTable.has('.accounts'));
+      assert.equal(svc.resourcesByTable.get('.accounts').length, 2);
+
+      // Root-mounted Admin does NOT falsely reject unrelated `/v1/assets/item:123` with 403
+      const unrelatedRes = await mod.request('/v1/assets/item:123');
+      assert.equal(unrelatedRes.status, 200);
+      assert.equal(unrelatedRes.json.item, 'item:123');
+      // Root `/assets/...` STILL blocks colons with 403
+      assert.equal((await mod.request('/assets/tokens.css:stream')).status, 403);
+
+      // createAdminAssetResponse handles full http:// URL in ctx.rawUrl without false 403 on `http:` colon
+      const directAsset = createAdminAssetResponse('tokens.css', {
+        rawUrl: 'http://nulweld.local/admin/assets/tokens.css',
+      });
+      assert.equal(directAsset.status, 200);
+
+      // Optimistic-lock version rejects booleans, empty/whitespace strings, and arrays with 400
+      const vRow = await ds.getRepository(VerEntity).insert({ title: 'V1' });
+      for (const badVersion of [true, false, '', '   ', [1]]) {
+        const badPatch = await mod.request(`/api/resources/ver_items/${vRow.id}`, {
+          method: 'PATCH',
+          headers: { authorization: adminTok },
+          json: { title: 'Updated', version: badVersion },
+        });
+        assert.equal(badPatch.status, 400, `Expected 400 for version=${JSON.stringify(badVersion)}`);
+      }
+    } finally {
+      await mod.close();
+    }
+
+    // Verify multi-schema resources do not collide in resourcesByTable
+    const SchemaA = defineEntity({
+      name: 'InvoiceA',
+      table: 'invoices',
+      schema: 'sales',
+      columns: { id: col.int().primaryKey().autoIncrement(), code: col.varchar(32).notNull() },
+    });
+    const SchemaB = defineEntity({
+      name: 'InvoiceB',
+      table: 'invoices',
+      schema: 'archive',
+      columns: { id: col.int().primaryKey().autoIncrement(), code: col.varchar(32).notNull() },
+    });
+    const multiSchemaMod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: false, entities: [SchemaA, SchemaB] }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [
+            defineAdminResource(SchemaA, { slug: 'sales-invoices' }),
+            defineAdminResource(SchemaB, { slug: 'archive-invoices' }),
+          ],
+        }),
+      ],
+    }).compile();
+    try {
+      const msSvc = multiSchemaMod.get(AdminService);
+      assert.equal(msSvc.resourcesByTable.get('sales.invoices')?.[0]?.slug, 'sales-invoices');
+      assert.equal(msSvc.resourcesByTable.get('archive.invoices')?.[0]?.slug, 'archive-invoices');
+    } finally {
+      await multiSchemaMod.close();
+    }
+
+    // Verify packages/admin/index.d.ts declarations
+    const dts = fs.readFileSync(new URL('../../packages/admin/index.d.ts', import.meta.url), 'utf8');
+    assert.ok(dts.includes('resourcesByTable: Map<string, NormalizedAdminResource[]>'));
+    assert.ok(dts.includes('resourcesByEntityName: Map<string, NormalizedAdminResource[]>'));
+    assert.ok(dts.includes('readonly onAudit:'));
+    assert.ok(dts.includes('after: any;'));
+    assert.ok(dts.includes('escapeHtml(value: unknown): string'));
   });
 });

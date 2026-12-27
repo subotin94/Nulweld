@@ -6,6 +6,7 @@
  * Zero external dependencies.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -220,16 +221,26 @@ export function resolveStaticSafePath(rootDir, rawUrlPath, options = {}) {
         if (!options.allowDotfiles && hasDotSegment(realRel)) return null;
         return realTarget;
       }
-      // Verify nearest existing ancestor cannot escape root via directory symlink
+      // Verify nearest existing ancestor (including broken symlinks via lstatSync) cannot escape root
       let ancestor = path.dirname(resolved);
-      while (ancestor && ancestor !== path.dirname(ancestor) && !fs.existsSync(ancestor)) {
-        ancestor = path.dirname(ancestor);
-      }
-      if (fs.existsSync(ancestor)) {
-        const realAncestor = fs.realpathSync(ancestor);
-        const ancRel = path.relative(realRoot, realAncestor);
-        if (isEscapingRelative(ancRel)) return null;
-        if (!options.allowDotfiles && hasDotSegment(ancRel)) return null;
+      while (ancestor) {
+        let ancStat = null;
+        try {
+          ancStat = fs.lstatSync(ancestor);
+        } catch {
+          ancStat = null;
+        }
+        if (ancStat) {
+          // Resolves regular directories and valid symlinks; broken symlinks throw ENOENT -> caught -> returns null.
+          const realAncestor = fs.realpathSync(ancestor);
+          const ancRel = path.relative(realRoot, realAncestor);
+          if (isEscapingRelative(ancRel)) return null;
+          if (!options.allowDotfiles && hasDotSegment(ancRel)) return null;
+          break;
+        }
+        const parent = path.dirname(ancestor);
+        if (parent === ancestor) return null;
+        ancestor = parent;
       }
     } catch {
       return null;
@@ -534,17 +545,153 @@ export const StaticAssetsModule = {
   },
 };
 
+const SCRIPT_OR_COMMENT_RE = /<!--[\s\S]*?-->|<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
+const IMPORTMAP_TYPE_RE = /(?:^|\s)type\s*=\s*(?:"\s*importmap\s*"|'\s*importmap\s*'|importmap(?=\s|$|\/))/i;
+
 /**
- * Safely serialize initial SSR hydration state for inline `<script>` embedding.
+ * Compute CSP Level 3 `'sha256-...'` hashes for every `<script type="importmap">...</script>`
+ * block in an HTML document (ignoring HTML comments and hashing exact script text content).
+ * @param {string} html
+ * @returns {string[]}
+ */
+export function computeImportMapCspHashes(html) {
+  if (typeof html !== 'string' || !html) return [];
+  /** @type {string[]} */
+  const hashes = [];
+  /** @type {Set<string>} */
+  const seen = new Set();
+  SCRIPT_OR_COMMENT_RE.lastIndex = 0;
+  let match;
+  while ((match = SCRIPT_OR_COMMENT_RE.exec(html)) !== null) {
+    const attrs = match[1];
+    if (attrs === undefined) continue; // HTML comment match
+    if (!IMPORTMAP_TYPE_RE.test(attrs)) continue;
+    const content = match[2] ?? '';
+    const digest = crypto.createHash('sha256').update(content, 'utf8').digest('base64');
+    const token = `'sha256-${digest}'`;
+    if (!seen.has(token)) {
+      seen.add(token);
+      hashes.push(token);
+    }
+  }
+  return hashes;
+}
+
+/**
+ * Normalize CSP hash tokens (ensuring `'sha256-...'` quoting when given bare hashes) and deduplicate.
+ * @param {readonly string[]} hashes
+ * @returns {string[]}
+ */
+function normalizeCspHashTokens(hashes) {
+  if (!Array.isArray(hashes) || hashes.length === 0) return [];
+  /** @type {string[]} */
+  const out = [];
+  /** @type {Set<string>} */
+  const seen = new Set();
+  for (let i = 0; i < hashes.length; i++) {
+    const raw = hashes[i];
+    if (typeof raw !== 'string') continue;
+    let tok = raw.trim();
+    if (!tok) continue;
+    if (/^sha(?:256|384|512)-[A-Za-z0-9+/=_-]+$/i.test(tok)) {
+      tok = `'${tok}'`;
+    }
+    if (!seen.has(tok)) {
+      seen.add(tok);
+      out.push(tok);
+    }
+  }
+  return out;
+}
+
+/**
+ * Merge CSP script hash tokens (e.g. from `computeImportMapCspHashes(html)`) into a
+ * Content-Security-Policy string or directive object under `script-src`.
+ * Preserves existing `script-src` sources, inherits `default-src` when `script-src` is absent,
+ * strips `'none'` when adding hashes, and deduplicates tokens idempotently.
+ * @template {string | Record<string, string | string[] | boolean>} T
+ * @param {T} csp
+ * @param {readonly string[]} hashes
+ * @returns {T}
+ */
+export function mergeCspScriptHashes(csp, hashes) {
+  const cleanHashes = normalizeCspHashTokens(hashes);
+  if (cleanHashes.length === 0) return csp;
+
+  if (csp && typeof csp === 'object') {
+    /** @type {Record<string, any>} */
+    const next = { ...csp };
+    const existingKey = Object.keys(next).find((k) => k.toLowerCase() === 'script-src');
+    const defaultKey = Object.keys(next).find((k) => k.toLowerCase() === 'default-src');
+    const toTokens = (val) => {
+      if (Array.isArray(val)) {
+        return val.flatMap((v) => String(v).trim().split(/\s+/)).filter(Boolean);
+      }
+      if (typeof val === 'string') {
+        return val.trim().split(/\s+/).filter(Boolean);
+      }
+      return [];
+    };
+    const baseTokens = existingKey
+      ? toTokens(next[existingKey])
+      : (defaultKey ? toTokens(next[defaultKey]) : []);
+    const filtered = baseTokens.filter((t) => t.toLowerCase() !== "'none'");
+    for (const h of cleanHashes) {
+      if (!filtered.includes(h)) filtered.push(h);
+    }
+    next[existingKey || 'script-src'] = filtered;
+    return /** @type {T} */ (next);
+  }
+
+  const raw = typeof csp === 'string' ? csp.trim() : '';
+  const directives = raw
+    ? raw.split(';').map((d) => d.trim()).filter(Boolean)
+    : [];
+
+  let scriptSrcIdx = -1;
+  let defaultSrcTokens = /** @type {string[]} */ ([]);
+  for (let i = 0; i < directives.length; i++) {
+    const parts = directives[i].split(/\s+/).filter(Boolean);
+    if (parts.length === 0) continue;
+    const name = parts[0].toLowerCase();
+    if (name === 'script-src' && scriptSrcIdx === -1) {
+      scriptSrcIdx = i;
+    } else if (name === 'default-src' && defaultSrcTokens.length === 0) {
+      defaultSrcTokens = parts.slice(1);
+    }
+  }
+
+  if (scriptSrcIdx !== -1) {
+    const parts = directives[scriptSrcIdx].split(/\s+/).filter(Boolean);
+    const name = parts[0];
+    const tokens = parts.slice(1).filter((t) => t.toLowerCase() !== "'none'");
+    for (const h of cleanHashes) {
+      if (!tokens.includes(h)) tokens.push(h);
+    }
+    directives[scriptSrcIdx] = `${name} ${tokens.join(' ')}`;
+  } else {
+    const tokens = defaultSrcTokens.filter((t) => t.toLowerCase() !== "'none'");
+    for (const h of cleanHashes) {
+      if (!tokens.includes(h)) tokens.push(h);
+    }
+    directives.push(`script-src ${tokens.join(' ')}`);
+  }
+
+  return /** @type {T} */ (directives.join('; '));
+}
+
+/**
+ * Safely serialize initial SSR hydration state for inline `<script>` or `<script type="application/json">` embedding.
  * Escapes `<`, `>`, `&`, `\u2028`, `\u2029` to prevent `</script>` injection.
  * Handles non-JSON-serializable values (`JSON.stringify(state) === undefined`) safely.
  * @param {any} state
+ * @param {{ json?: boolean }} [opts]
  * @returns {string}
  */
-function safeSerializeSsrState(state) {
+function safeSerializeSsrState(state, opts = undefined) {
   const json = JSON.stringify(state);
   if (json === undefined) {
-    return 'undefined';
+    return opts?.json ? 'null' : 'undefined';
   }
   return json
     .replace(/</g, '\\u003c')
@@ -563,6 +710,7 @@ function safeSerializeSsrState(state) {
  *   templatePath?: string,
  *   cacheTemplate?: boolean,
  *   ssrStateKey?: string,
+ *   ssrStateMode?: 'script' | 'json',
  *   headers?: Record<string, string>,
  * }} options
  * @param {{ loaded: boolean, value: string | null }} templateCache
@@ -597,12 +745,18 @@ async function buildSsrResponse(ctx, rendered, options, templateCache) {
     !FORBIDDEN_SSR_STATE_KEYS.has(options.ssrStateKey)
       ? options.ssrStateKey
       : '__NULWELD_SSR_STATE__';
+  const stateMode = options.ssrStateMode === 'json' ? 'json' : 'script';
 
   const htmlBody = typeof rendered === 'string' ? rendered : String(rendered.html || '');
   const headExtra = typeof rendered === 'object' && rendered.head ? String(rendered.head) : '';
-  const stateScript = typeof rendered === 'object' && rendered.state !== undefined
-    ? `<script>window.${stateKey}=${safeSerializeSsrState(rendered.state)};</script>`
-    : '';
+  let stateScript = '';
+  if (typeof rendered === 'object' && rendered.state !== undefined) {
+    if (stateMode === 'json') {
+      stateScript = `<script id="${stateKey}" type="application/json">${safeSerializeSsrState(rendered.state, { json: true })}</script>`;
+    } else {
+      stateScript = `<script>window.${stateKey}=${safeSerializeSsrState(rendered.state)};</script>`;
+    }
+  }
   const status = typeof rendered === 'object' && typeof rendered.status === 'number' ? rendered.status : 200;
 
   // Single-pass template replacement with a function replacer:
@@ -691,6 +845,7 @@ async function buildSsrResponse(ctx, rendered, options, templateCache) {
  *   templatePath?: string,
  *   cacheTemplate?: boolean,
  *   ssrStateKey?: string,
+ *   ssrStateMode?: 'script' | 'json',
  *   afterRoutes?: boolean,
  *   path?: any,
  *   exclude?: any[],
@@ -709,6 +864,9 @@ export function createSsrMiddleware(options) {
     ) {
       throw new TypeError(`Invalid ssrStateKey: ${String(options.ssrStateKey)}`);
     }
+  }
+  if (options.ssrStateMode !== undefined && options.ssrStateMode !== 'script' && options.ssrStateMode !== 'json') {
+    throw new TypeError(`Invalid ssrStateMode: ${String(options.ssrStateMode)}. Expected 'script' or 'json'.`);
   }
 
   const excludePatterns = Array.isArray(options.exclude)
@@ -733,7 +891,7 @@ export function createSsrMiddleware(options) {
       if (!(downstream instanceof Response) || downstream.status !== 404) {
         return downstream;
       }
-      if (path.extname(ctx.pathname)) {
+      if (path.extname(checkPath)) {
         return downstream;
       }
       const rendered = await options.render(ctx);
@@ -845,6 +1003,7 @@ export const SsrModule = {
  *   templatePath?: string,
  *   cacheTemplate?: boolean,
  *   ssrStateKey?: string,
+ *   ssrStateMode?: 'script' | 'json',
  *   ssrHeaders?: Record<string, string>,
  * }} options
  */
@@ -873,6 +1032,9 @@ export function createWebAppMiddleware(options) {
       throw new TypeError(`Invalid ssrStateKey: ${String(options.ssrStateKey)}`);
     }
   }
+  if (options.ssrStateMode !== undefined && options.ssrStateMode !== 'script' && options.ssrStateMode !== 'json') {
+    throw new TypeError(`Invalid ssrStateMode: ${String(options.ssrStateMode)}. Expected 'script' or 'json'.`);
+  }
 
   const rootDir = options.root ? path.resolve(options.root) : null;
   const prefix = normalizePath(options.prefix || '/');
@@ -889,6 +1051,7 @@ export function createWebAppMiddleware(options) {
     templatePath: options.templatePath ?? (rootDir ? path.join(rootDir, indexFile) : undefined),
     cacheTemplate: options.cacheTemplate,
     ssrStateKey: options.ssrStateKey,
+    ssrStateMode: options.ssrStateMode,
     headers: options.ssrHeaders,
   };
 

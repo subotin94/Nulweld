@@ -249,4 +249,69 @@ describe('@nulweld/orm — SqliteDialect & SqliteDriver', () => {
       await dLock.close();
     }
   });
+
+  it('[M-12] guarantees strict FIFO waiter handoff with zero lock-barging under contention', async () => {
+    const driver = createSqliteDriver({ database: ':memory:', acquireTimeoutMs: 2000 });
+    await driver.connect();
+    try {
+      const order = [];
+      const c1 = await driver.acquireConnection();
+
+      // Queue waiters w1, w2, w3 while c1 holds the lock
+      const w1 = driver.acquireConnection().then((conn) => {
+        order.push('w1');
+        return conn;
+      });
+      const w2 = driver.acquireConnection().then((conn) => {
+        order.push('w2');
+        return conn;
+      });
+      const w3 = driver.acquireConnection().then((conn) => {
+        order.push('w3');
+        return conn;
+      });
+
+      // Release c1 and IMMEDIATELY call acquireConnection() synchronously (before microtasks flush).
+      // Without direct lock handoff, w4 would barge ahead of w1!
+      driver.releaseConnection(c1);
+      const w4 = driver.acquireConnection().then((conn) => {
+        order.push('w4');
+        return conn;
+      });
+
+      const conn1 = await w1;
+      // Another synchronous barge attempt while handing off from w1 -> w2
+      driver.releaseConnection(conn1);
+      const w5 = driver.acquireConnection().then((conn) => {
+        order.push('w5');
+        return conn;
+      });
+
+      const conn2 = await w2;
+      driver.releaseConnection(conn2);
+      const conn3 = await w3;
+      driver.releaseConnection(conn3);
+      const conn4 = await w4;
+      driver.releaseConnection(conn4);
+      const conn5 = await w5;
+      driver.releaseConnection(conn5);
+
+      assert.deepEqual(order, ['w1', 'w2', 'w3', 'w4', 'w5']);
+
+      // Verify aborted queued waiter is skipped cleanly during handoff without losing lock
+      const holder = await driver.acquireConnection();
+      const ac = new AbortController();
+      const aborted = driver.acquireConnection({ signal: ac.signal });
+      const survivor = driver.acquireConnection();
+      ac.abort(new Error('cancel-middle'));
+      await assert.rejects(() => aborted, /cancel-middle/);
+      driver.releaseConnection(holder);
+      const survivorConn = await survivor;
+      const pingRes = await survivorConn.query('SELECT 1 AS ok');
+      assert.equal(pingRes.rows[0].ok, 1);
+      driver.releaseConnection(survivorConn);
+    } finally {
+      await driver.close();
+    }
+  });
 });

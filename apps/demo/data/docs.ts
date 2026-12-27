@@ -3,9 +3,11 @@ export type DocCategory = 'Start' | 'Frontend' | 'Full-Stack' | 'Operations';
 export type DocDemoId =
   | 'signals-counter'
   | 'core-primitives'
+  | 'frontend-di'
   | 'schema-dto'
   | 'i18n-intl'
-  | 'ui-overlays';
+  | 'ui-overlays'
+  | 'pipeline-simulator';
 
 export interface DocCodeBlock {
   readonly title: string;
@@ -42,19 +44,22 @@ export interface DocArticle {
   readonly summary: string;
   readonly icon: string;
   readonly badge: string;
-  readonly playgroundTab?: 'signals' | 'schema' | 'tokens' | 'architecture';
+  readonly playgroundTab?: 'signals' | 'schema' | 'pipeline' | 'tokens' | 'architecture';
   readonly sections: readonly DocSection[];
 }
 
 export const DOC_CATEGORIES: readonly DocCategory[] = ['Start', 'Frontend', 'Full-Stack', 'Operations'];
 
 export const DOC_ARTICLES: readonly DocArticle[] = [
+  // =========================================================================
+  // 1. Getting Started
+  // =========================================================================
   {
     slug: 'getting-started',
     category: 'Start',
     title: 'Getting Started',
     summary:
-      'Scaffold a zero-dependency frontend or full-stack app in seconds with native browser Import Maps, on-the-fly TSX & SCSS compilation, and Node 24+.',
+      'Scaffold a zero-dependency frontend or full-stack workspace in seconds with native browser Import Maps, on-the-fly TSX & SCSS compilation, and Node 24+.',
     icon: 'zap',
     badge: 'Quickstart',
     playgroundTab: 'architecture',
@@ -74,21 +79,24 @@ export const DOC_ARTICLES: readonly DocArticle[] = [
       },
       {
         id: 'scaffold',
-        heading: 'Create a New Project',
+        heading: 'Create a New Workspace',
         paragraphs: [
-          'Use the built-in zero-dependency CLI scaffolder to bootstrap either a static TSX + SCSS frontend app or a full-stack application with SQLite ORM, NestJS-style backend, DevTools, and shared DTOs.',
+          'Use the built-in zero-dependency CLI scaffolder to bootstrap an `apps/` + `libs/` workspace with either a static TSX + SCSS frontend app, a Node 24 API backend, or a complete full-stack application with SQLite ORM, NestJS-style controllers, DevTools, and shared DTOs.',
         ],
         code: {
           title: 'Terminal',
           language: 'bash',
-          source: `# Scaffold a zero-dep frontend app (TSX + Signals + Nulweld UI)
+          source: `# Scaffold a zero-dep frontend workspace (TSX + Signals + Nulweld UI)
 npx nulweld init my-app --preset frontend
 
-# Or scaffold a complete full-stack app (Server + ORM + Shared DTO + Web)
-npx nulweld init my-saas --preset fullstack
+# Or scaffold a complete full-stack workspace (Server + ORM + Shared DTO + Web)
+npx nulweld init my-saas --preset fullstack --render ssr
+
+# Generate a full-stack vertical slice (DTO + @Entity + Service + Controller + Test)
+npx nulweld g resource invoices --project api
 
 # Inside this monorepo, start immediately with zero npm install:
-npm start                 # Flagship docs & component showcase on :4200
+npm start                 # Flagship docs & 38-component showcase on :4200
 npm run start:fullstack   # Full-stack ERP demo (:4200) + API/WS proxy (:3000)
 npm run dev:all           # Multi-app workspace dev watcher (all apps + shared libs)`,
         },
@@ -97,7 +105,7 @@ npm run dev:all           # Multi-app workspace dev watcher (all apps + shared l
         id: 'import-maps',
         heading: 'Browser Import Maps & Microkernel Bootstrap',
         paragraphs: [
-          'Browser applications resolve bare @nulweld/* specifiers using a standard <script type="importmap"> declared in nulweld.json and index.html. Plugins attach cleanly to createApp() via Symbol DI tokens.',
+          'Browser applications resolve bare `@nulweld/*` and `@workspace/*` specifiers using a standard `<script type="importmap">` declared in `nulweld.json` and `index.html`. Plugins attach cleanly to `createApp()` via Symbol DI tokens.',
         ],
         code: {
           title: 'app.tsx',
@@ -127,34 +135,44 @@ createApp(App)
       },
     ],
   },
+
+  // =========================================================================
+  // 2. Core Signals, Components & Primitives
+  // =========================================================================
   {
     slug: 'core-signals',
     category: 'Frontend',
     title: 'Core Signals, Components & Primitives',
     summary:
-      'Fine-grained reactivity with signal(), computed(), effect(), batch(), Class Components (@Component, @Signal, @Computed, @Effect), unified inject(), declarative control-flow primitives, lifecycle hooks, and SSR hydration.',
+      'Fine-grained reactivity with signal(), computed(), effect(), batch(), untrack(), Class Components (@Component, @Signal, @Computed, @Effect), control-flow primitives, lifecycle hooks, html`` templates, and SSR hydration.',
     icon: 'cube',
     badge: '@nulweld/web',
     playgroundTab: 'signals',
     sections: [
       {
         id: 'signals-reactivity',
-        heading: 'Fine-Grained Signals & Batching',
+        heading: 'Fine-Grained Signals, Subscriptions & Batching',
         paragraphs: [
-          'Signals track reads dynamically inside computed() derivations, effect() reactions, and component render passes. Diamond dependencies evaluate glitch-free, and batch() coalesces multiple writes into a single flush.',
-          'Create standalone reactive stores with signal() and computed(), or decorate class properties with @Signal and @Computed inside @Component classes — with zero React-style use* hooks or hook-order rules.',
+          'Signals track reads dynamically inside `computed()` derivations, `effect()` reactions, and component render passes. Diamond dependencies evaluate glitch-free, `batch()` coalesces multiple writes into a single flush, and `untrack()` reads a signal without subscribing.',
+          'Create standalone reactive stores with `signal()` and `computed()`, subscribe directly via `sig.subscribe((next, prev) => ...)`, or decorate class fields with `@Signal` and `@Computed` inside `@Component` classes — with zero React-style `use*` hooks or hook-order rules.',
         ],
         code: {
           title: 'counter.tsx',
           language: 'tsx',
-          source: `import { signal, computed, effect, batch } from '@nulweld/web';
+          source: `import { signal, computed, effect, batch, untrack } from '@nulweld/web';
 
 const price = signal(49);
 const qty = signal(3);
+const auditTag = signal('v1');
 const total = computed(() => price.value * qty.value);
 
-const stop = effect(() => {
-  console.log('Total updated:', total.value);
+const stopEffect = effect(() => {
+  const tag = untrack(() => auditTag.value); // read without tracking
+  console.log(\`[\${tag}] Total updated:\`, total.value);
+});
+
+const unsub = total.subscribe((next, prev) => {
+  console.debug('Delta:', next - prev);
 });
 
 // Single flush even though two signals change
@@ -162,7 +180,8 @@ batch(() => {
   price.value = 59;
   qty.value = 5;
 });
-stop();`,
+stopEffect();
+unsub();`,
         },
         demoId: 'signals-counter',
       },
@@ -170,7 +189,7 @@ stop();`,
         id: 'class-components',
         heading: 'First-Class Decorated Class Components',
         paragraphs: [
-          'Prefer object-oriented architecture with dependency injection? Nulweld natively compiles @Component, @Signal, @Computed, @Effect, @Injectable, and @Inject in browser .tsx files without reflect-metadata.',
+          'Prefer object-oriented architecture with dependency injection? Nulweld natively compiles `@Component`, `@Signal`, `@Computed`, `@Effect`, `@Injectable`, and `@Inject` in browser `.tsx` files without `reflect-metadata`. `@Component({ styles: [...] })` can also adopt component stylesheets idempotently.',
         ],
         code: {
           title: 'capacity-card.tsx',
@@ -191,6 +210,7 @@ export class CapacityCard extends Component<{ max?: number }> {
   @Effect()
   logScaling() {
     if (this.replicas > 10) console.info('High capacity mode:', this.replicas);
+    return () => { /* optional cleanup before next re-run or unmount */ };
   }
 
   render() {
@@ -206,9 +226,9 @@ export class CapacityCard extends Component<{ max?: number }> {
       },
       {
         id: 'declarative-primitives',
-        heading: 'Control Flow, Portals, ErrorBoundary, DI & Lifecycle',
+        heading: 'Control Flow, Portals, ErrorBoundary & Lifecycle',
         paragraphs: [
-          '@nulweld/web provides ergonomic declarative primitives, unified inject() DI (shared with @nulweld/server), and lifecycle hooks that work seamlessly across client rendering, SSR (renderToString), and hydration:',
+          '`@nulweld/web` ships ergonomic declarative primitives and Angular-inspired lifecycle hooks that work seamlessly across client rendering, SSR (`renderToString`), and hydration:',
         ],
         apiTable: [
           {
@@ -219,7 +239,7 @@ export class CapacityCard extends Component<{ max?: number }> {
           {
             api: '<For each={items} keyFn={...}>',
             signature: 'each: readonly T[] | ReadonlySignal<...>',
-            notes: 'Keyed list renderer with automatic empty fallback support.',
+            notes: 'Keyed LIS list renderer with automatic empty fallback support.',
           },
           {
             api: '<Portal target={el}>',
@@ -232,29 +252,29 @@ export class CapacityCard extends Component<{ max?: number }> {
             notes: 'Catches sync throws during mount, update, signal rerender, and SSR with resetKeys support.',
           },
           {
-            api: 'inject(token, options?)',
-            signature: '<T>(token, { optional?, defaultValue? }) => T',
-            notes: 'Unified Angular-style DI resolver for tokens, @Injectable services, and Context objects — identical API in @nulweld/web and @nulweld/server.',
-          },
-          {
             api: 'createId()',
             signature: '() => string',
             notes: 'Returns hydration-deterministic ":r<n>:" IDs for accessible label/control wiring in Class Component fields.',
           },
           {
-            api: 'onInit / onChanges / afterViewInit / afterViewChecked / onDestroy',
-            signature: 'Angular-inspired component & app lifecycle methods/hooks',
-            notes: 'Works as Class Component methods and standalone lifecycle hooks (plus app.onInit/afterViewInit/onDestroy); onInit & onChanges run in SSR and client while view/destroy hooks run post-commit on client.',
+            api: 'inject(token, options?)',
+            signature: '<T>(token, { optional?, defaultValue? }) => T',
+            notes: 'Unified Angular-style DI resolver for tokens, @Injectable services, and Context objects (see Frontend DI guide).',
           },
           {
-            api: 'onMount / onCleanup',
-            signature: 'Mount & unmount lifecycle aliases',
-            notes: 'Ergonomic aliases for afterViewInit/onDestroy (SSR no-ops).',
+            api: 'onChanges / onInit / afterViewInit / afterViewChecked / onDestroy',
+            signature: 'Component methods & standalone hooks',
+            notes: 'onInit & onChanges run in both SSR and client; view & destroy hooks run post-commit on client.',
+          },
+          {
+            api: 'html`...`',
+            signature: 'Cached htm-style tagged template',
+            notes: 'Zero-build alternative to TSX supporting spreads, dynamic tags, fragments, and comment stripping.',
           },
           {
             api: 'getSsrState / ssrSignal / isServer / isBrowser',
             signature: 'SSR state transfer & runtime guards',
-            notes: 'Hydrates signals cleanly from window.__NULWELD_SSR_STATE__ on the client or renderToString(..., { ssrState }) on the server.',
+            notes: 'Hydrates signals cleanly from window.__NULWELD_SSR_STATE__ on the client or renderToString({ ssrState }).',
           },
         ],
         code: {
@@ -267,6 +287,7 @@ import { RcAlert, RcButton } from '@nulweld/ui';
 class SafeWidget extends Component<{ items: readonly { id: string; label: string }[] }> {
   private readonly inputId = createId();
   @Signal() visible: boolean = true;
+  @Signal() showOverlay: boolean = false;
 
   onDestroy() {
     console.debug('SafeWidget unmounted');
@@ -288,6 +309,11 @@ class SafeWidget extends Component<{ items: readonly { id: string; label: string
             {(item) => <div>{item.label}</div>}
           </For>
         </Show>
+        <Show when={this.showOverlay}>
+          <Portal target="body">
+            <div class="floating-banner">Mounted directly into document.body with Context intact</div>
+          </Portal>
+        </Show>
       </ErrorBoundary>
     );
   }
@@ -297,20 +323,15 @@ class SafeWidget extends Component<{ items: readonly { id: string; label: string
       },
       {
         id: 'ssr-hydration',
-        heading: 'SSR, Hydration & Single-Port Backend Hosting',
+        heading: 'SSR, Hydration & Single-Port Hosting',
         paragraphs: [
-          'Call app.renderToString({ ssrState }) on Node 24 to emit XSS-escaped HTML with deterministic createId() sequences and hydrated ssrSignal() / getSsrState() state, then attach interactivity on the client via app.mount("#app", { hydrate: true }).',
-          'Mount WebAppModule.forRoot({ mode: "spa", root }) or WebAppModule.forRootAsync({ inject: [...], useFactory: (...) => ({ mode: "ssr", root, render }) }) in @nulweld/server to serve hashed assets and SPA/SSR pages on a single port alongside your API routes.',
+          'Call `app.renderToString({ ssrState })` on Node 24 to emit XSS-escaped HTML with deterministic `createId()` sequences and hydrated `ssrSignal()` / `getSsrState()` state, then attach interactivity on the client via `app.mount("#app", { hydrate: true })`.',
+          'Mount `WebAppModule.forRoot({ mode: "spa", root })` or `WebAppModule.forRootAsync(...)` in `@nulweld/server` to serve hashed assets and SPA/SSR pages on a single port alongside your API routes.',
         ],
         code: {
           title: 'lifecycle-and-ssr.tsx',
           language: 'tsx',
-          source: `import {
-  Component,
-  ssrSignal,
-  createApp,
-  getSsrState,
-} from '@nulweld/web';
+          source: `import { Component, ssrSignal, createApp, getSsrState } from '@nulweld/web';
 
 @Component()
 export class OrdersView extends Component<{ tenant: string }> {
@@ -336,48 +357,209 @@ if (typeof document !== 'undefined') {
       },
     ],
   },
+
+  // =========================================================================
+  // 3. Frontend DI, Context & Microkernel Plugins (NEW!)
+  // =========================================================================
+  {
+    slug: 'frontend-di-plugins',
+    category: 'Frontend',
+    title: 'Frontend DI, Context & Custom Plugins',
+    summary:
+      'Share reactive @Injectable() stores across components via unified inject(), scope subtree values with createContext()/getContext(), and package reusable capabilities as microkernel plugins.',
+    icon: 'layers',
+    badge: '@nulweld/web DI',
+    sections: [
+      {
+        id: 'injectable-stores',
+        heading: 'Unified inject(), @Injectable() Stores & createToken()',
+        paragraphs: [
+          '`@nulweld/web` and `@nulweld/server` share the exact same synchronous DI stack (`Symbol.for("nulweld.di.injectorStack")`). Mark any frontend store class with `@Injectable()` to use lazy singletons, or bind custom configuration values using `createToken<T>()` + `app.provide()`.',
+          'Inside Class Components, resolve dependencies cleanly via field initializers (`private readonly store = inject(CartStore)`) or `@Inject(CartStore)` decorators. Optional dependencies never crash when you pass `{ optional: true, defaultValue }`.',
+        ],
+        code: {
+          title: 'stores/cart.store.tsx',
+          language: 'tsx',
+          source: `import {
+  Component, Injectable, Inject, Signal, Computed, createToken, inject, createApp,
+} from '@nulweld/web';
+
+export const CURRENCY_TOKEN = createToken<string>('app.currency');
+
+@Injectable()
+export class CartStore {
+  private readonly currency = inject(CURRENCY_TOKEN, { optional: true, defaultValue: 'EUR' });
+  @Signal() items: Array<{ sku: string; price: number }> = [];
+
+  @Computed()
+  get totalFormatted(): string {
+    const sum = this.items.reduce((acc, item) => acc + item.price, 0);
+    return \`\${sum.toFixed(2)} \${this.currency}\`;
+  }
+
+  add(sku: string, price: number) {
+    this.items = [...this.items, { sku, price }];
+  }
+}
+
+@Component()
+export class CartBadge extends Component {
+  @Inject(CartStore) private readonly cart!: CartStore;
+
+  render() {
+    return <span>{this.cart.items.length} items · {this.cart.totalFormatted}</span>;
+  }
+}
+
+createApp(CartBadge).provide(CURRENCY_TOKEN, 'USD').mount('#app');`,
+        },
+        demoId: 'frontend-di',
+      },
+      {
+        id: 'context-providers',
+        heading: 'Scoped Subtrees with createContext() & getContext()',
+        paragraphs: [
+          'When state should be scoped to a specific component subtree (such as `FieldContext` inside `RcField`, or a nested wizard/tenant density setting) instead of the global app container, use `createContext(defaultValue)` and `<Ctx.Provider value={...}>`.',
+          'Descendant components read the nearest ancestor value via `getContext(Ctx)` — or even `inject(Ctx)` since `inject()` resolves both DI tokens and Context objects uniformly.',
+        ],
+        code: {
+          title: 'density-context.tsx',
+          language: 'tsx',
+          source: `import { createContext, getContext, Component } from '@nulweld/web';
+
+export const DensityContext = createContext<'comfortable' | 'compact'>('comfortable');
+
+@Component()
+class ToolbarItem extends Component {
+  render() {
+    const density = getContext(DensityContext);
+    return <span class={\`toolbar-item--\${density}\`}>Density: {density}</span>;
+  }
+}
+
+export function CompactPanel() {
+  return (
+    <DensityContext.Provider value="compact">
+      <ToolbarItem />
+    </DensityContext.Provider>
+  );
+}`,
+        },
+      },
+      {
+        id: 'custom-plugins',
+        heading: 'Authoring Microkernel Plugins & UI Services',
+        paragraphs: [
+          'A Nulweld plugin is a plain object `{ name, version?, styles?, install(app, options) }` passed to `app.use(plugin, options)`. Stylesheets declared in `styles` are adopted idempotently, and any function returned from `install()` automatically runs as teardown during `app.unmount()`.',
+          'Use `runInInjectionContext(resolver, fn)` whenever you need to run helper factories outside a component render pass.',
+        ],
+        code: {
+          title: 'plugins/analytics.plugin.ts',
+          language: 'ts',
+          source: `import { createToken, type ResolvePlugin } from '@nulweld/web';
+
+export interface AnalyticsService {
+  track(event: string, payload?: Record<string, unknown>): void;
+}
+
+export const ANALYTICS_TOKEN = createToken<AnalyticsService>('app.analytics');
+
+export function createAnalyticsPlugin(opts: { endpoint: string }): ResolvePlugin {
+  return {
+    name: 'my-app-analytics',
+    version: '1.0.0',
+    install(app) {
+      const queue: unknown[] = [];
+      const timer = setInterval(() => { queue.length = 0; }, 10_000);
+
+      app.provide(ANALYTICS_TOKEN, {
+        track(event, payload) {
+          queue.push({ event, payload, at: Date.now(), endpoint: opts.endpoint });
+        },
+      });
+
+      // Automatically invoked on app.unmount()
+      return () => clearInterval(timer);
+    },
+  };
+}`,
+        },
+      },
+    ],
+  },
+
+  // =========================================================================
+  // 4. Router, i18n & Typed HTTP RPC
+  // =========================================================================
   {
     slug: 'router-i18n-http',
     category: 'Frontend',
-    title: 'Router, i18n & Typed HTTP RPC',
+    title: 'Router Guards, i18n & Typed HTTP RPC',
     summary:
-      'Build multi-page SPAs with lazy route loaders, reactive native Intl localization, and end-to-end typed RPC calls powered purely by browser Fetch.',
+      'Build multi-page SPAs with nested layouts, frontend beforeEnter navigation guards, abortable loaders, reactive native Intl localization, HTTP interceptors, and end-to-end typed RPC.',
     icon: 'globe',
     badge: '@nulweld/router · i18n · http',
     sections: [
       {
         id: 'spa-router',
-        heading: 'Signal-Reactive SPA Router',
+        heading: 'Nested Layouts, Route Guards (beforeEnter) & Abortable Loaders',
         paragraphs: [
-          '@nulweld/router supports history, hash, and SSR memory modes. Routes can declare lazy ES Module imports, abortable data loaders, nested layouts, and async beforeEnter guards.',
+          '`@nulweld/router` supports `history`, `hash`, and SSR `memory` modes. Routes can nest `children` inside shared `layout` wrappers, lazy-load ES Modules via `load: () => import(...)`, merge `meta` objects from parent to child, and attach abortable `loader({ params, signal })` functions that automatically cancel superseded navigations.',
+          'Protect client routes with synchronous or async `beforeEnter(to, from)` guards: return `true`/`undefined` to allow, `false` to cancel navigation, or a path string (e.g. `"/login"`) to redirect cleanly.',
         ],
         code: {
           title: 'router.ts',
           language: 'ts',
           source: `import { createRouter } from '@nulweld/router';
+import { authStore } from './stores/auth.ts';
+import { AppShellLayout } from './layouts/app-shell.tsx';
+
+const requireAuth = (to: { fullPath: string }) => {
+  if (!authStore.isAuthenticated.peek()) {
+    return \`/login?next=\${encodeURIComponent(to.fullPath)}\`;
+  }
+  return true;
+};
 
 export const router = createRouter({
   mode: 'history',
   routes: [
-    { path: '/', load: () => import('./pages/home.tsx') },
+    { path: '/login', load: () => import('./pages/login.tsx') },
     {
-      path: '/projects/:id',
-      beforeEnter: (to) => (to.params.id ? true : '/'),
-      loader: async ({ params, signal }) => {
-        const res = await fetch(\`/api/projects/\${params.id}\`, { signal });
-        return res.json();
-      },
-      load: () => import('./pages/project-detail.tsx'),
+      path: '/workspace',
+      layout: AppShellLayout,
+      beforeEnter: requireAuth,
+      meta: { section: 'workspace' },
+      children: [
+        { path: '', load: () => import('./pages/dashboard.tsx') },
+        {
+          path: 'projects/:id',
+          meta: { requiresAdmin: true },
+          beforeEnter: (to) => (authStore.hasRole('ADMIN') ? true : '/workspace'),
+          loader: async ({ params, signal }) => {
+            const res = await fetch(\`/api/projects/\${params.id}\`, { signal });
+            if (!res.ok) throw new Error(\`HTTP \${res.status}\`);
+            return res.json();
+          },
+          load: () => import('./pages/project-detail.tsx'),
+        },
+      ],
     },
   ],
 });`,
         },
+        apiTable: [
+          { api: 'beforeEnter(to, from)', signature: 'boolean | string | void | Promise<...>', notes: 'Runs parent-to-child; false cancels navigation, string redirects.' },
+          { api: 'loader({ params, query, signal })', signature: 'Promise<T>', notes: 'Auto-aborted via AbortSignal if a newer navigation supersedes it; exposes route.data/loading/error.' },
+          { api: 'layout + children', signature: 'Nested shell composition', notes: 'Wraps matched child components inside persistent parent layouts.' },
+          { api: '<Link to activeClass exact>', signature: 'Accessible SPA anchor', notes: 'Sets aria-current="page" when active; preserves Ctrl/Cmd/middle-click.' },
+        ],
       },
       {
         id: 'reactive-i18n',
         heading: 'Zero-Bundle Reactive i18n',
         paragraphs: [
-          '@nulweld/i18n stores the active locale in a Signal and delegates date, number, and currency formatting to the platform Intl API — zero moment.js or locale data bloat.',
+          '`@nulweld/i18n` stores the active locale in a Signal and delegates date, number, and currency formatting to the platform `Intl` API — zero moment.js or locale data bloat.',
         ],
         code: {
           title: 'i18n-example.tsx',
@@ -399,31 +581,138 @@ function PriceSummary({ amount }: { amount: number }) {
       },
       {
         id: 'typed-http',
-        heading: 'Native Fetch & Typed Full-Stack RPC Client',
+        heading: 'HTTP Interceptors, HttpError & Typed Full-Stack RPC',
         paragraphs: [
-          'createTypedClient<AppRoutes>() wraps the browser Fetch API with path parameter interpolation, AbortController timeouts, auth interceptors, and structured HttpError handling.',
+          '`createHttpClient()` wraps native browser `fetch` with `AbortController` timeouts, `onRequest` auth header injection, `onError` telemetry hooks, and structured `HttpError` instances that automatically extract RFC 9457 `detail`/`title` messages.',
+          '`createTypedClient<AppRoutes>()` layers a zero-dep RPC proxy on top supporting explicit route maps, live `@nulweld/server` `getRouteManifest()` introspection, or zero-config `import type { AppRoutes }` contracts.',
         ],
         code: {
           title: 'api-client.ts',
           language: 'ts',
-          source: `import { createTypedClient } from '@nulweld/http';
+          source: `import { createHttpClient, createTypedClient, HttpError } from '@nulweld/http';
+import type { CreateOrderDto } from '@workspace/erp-shared';
 
-const api = createTypedClient({
+export const http = createHttpClient({
   baseUrl: '/api',
-  timeoutMs: 8000,
-  routes: {
-    listProjects: 'GET /projects',
-    getProject: 'GET /projects/:id',
-    createProject: 'POST /projects',
+  timeoutMs: 10_000,
+  onRequest(config) {
+    const token = sessionStorage.getItem('jwt');
+    if (token) config.headers['Authorization'] = \`Bearer \${token}\`;
+  },
+  onError(err, config) {
+    console.warn(\`[HTTP \${err.status}] \${config.method} \${err.url}\`, err.message);
   },
 });
 
-const project = await api.getProject({ params: { id: 'proj_42' } });
-const created = await api.createProject({ body: { name: 'Edge Runtime' } });`,
+export const api = createTypedClient({
+  client: http,
+  routes: {
+    orders: {
+      list: 'GET /orders',
+      getOne: 'GET /orders/:id',
+      create: { method: 'POST', path: '/orders', body: {} as CreateOrderDto },
+    },
+  },
+});
+
+try {
+  const order = await api.orders.getOne({ params: { id: 'ord_42' }, query: { expand: 'items' } });
+  console.log(order);
+} catch (err) {
+  if (err instanceof HttpError && err.status === 401) {
+    // Redirect to login or refresh session
+  }
+}`,
         },
       },
     ],
   },
+
+  // =========================================================================
+  // 5. UI Design System & 38 Components (NEW!)
+  // =========================================================================
+  {
+    slug: 'ui-design-system',
+    category: 'Frontend',
+    title: 'UI Library, Nc* Components & Fluent Tokens',
+    summary:
+      'Use all 38 zero-dependency UI components (30 Resolve Rc* + 8 Nulweld-native Nc*), Signal prop unwrapping, FieldContext form wiring, and 775 Light/Dark CSS custom properties.',
+    icon: 'palette',
+    badge: '@nulweld/ui · styles',
+    playgroundTab: 'tokens',
+    sections: [
+      {
+        id: 'component-families',
+        heading: '30 Resolve (Rc*) + 8 Nulweld-Native (Nc*) Components',
+        paragraphs: [
+          '`@nulweld/ui` combines 1:1 parity for all 30 Resolve Fluent Components (`RcButton`, `RcInput`, `RcSelect`, `RcAutocomplete`, `RcDatepicker`, `RcFileUpload`, `RcTable`, `RcTree`, `RcVirtualScroll`, `RcInfiniteScroll`, `RcDialogHost`, `RcToastHost`, etc.) with 8 Nulweld-native `Nc*` components built directly on the same 775 Fluent Light/Dark design tokens.',
+          'Every component is browser-safe, SSR-safe (`renderToString` works in Node 24 without a DOM), unwraps reactive `Signal` props directly, and generates hydration-deterministic ARIA IDs via `createId()`.',
+        ],
+        apiTable: [
+          { api: 'NcDrawer', signature: 'placement: right|left|top|bottom, size: sm|md|lg|full', notes: 'Native <dialog> top-layer slide-over panel with focus trap, Escape & backdrop close.' },
+          { api: 'NcBreadcrumb', signature: 'items, separator, maxItems, onNavigate', notes: 'Semantic <nav><ol> trail with URL sanitization, collapse ellipsis & aria-current="page".' },
+          { api: 'NcPopover', signature: 'trigger, title, content, placement, triggerMode', notes: 'Interactive anchored card with click/hover trigger, fixed-overlay escape & render-prop close().' },
+          { api: 'NcSkeleton', signature: 'variant: text|circle|rect|card, lines, loading', notes: 'Reduced-motion-aware shimmer placeholders with loading={false} content passthrough.' },
+          { api: 'NcAvatar / NcAvatarGroup', signature: 'name, src, size, shape, status, presence, max', notes: 'Auto-initials derivation, broken-image fallback, presence indicator & +N overflow stack.' },
+          { api: 'NcStepper', signature: 'steps, activeStep, orientation, clickable, linear', notes: 'Horizontal/vertical multi-step progress & wizard with keyboard navigation & error state.' },
+          { api: 'NcDivider', signature: 'orientation, variant, label, labelAlign, spacing', notes: 'Horizontal or vertical solid/dashed/dotted separator with role="separator".' },
+          { api: 'NcEmptyState', signature: 'icon, title, description, status, compact, actions', notes: 'Structured zero-data / empty-search panel with semantic icon ring and CTA slot.' },
+        ],
+      },
+      {
+        id: 'forms-and-tokens',
+        heading: 'FieldContext Forms, CSS @layer Cascade & Theme Switching',
+        paragraphs: [
+          'Wrap any input, select, autocomplete, or datepicker in `<RcField label="..." required error={...}>` and `FieldContext` automatically wires `aria-labelledby`, `aria-describedby`, and `aria-invalid` with zero manual ID plumbing.',
+          'All `@nulweld/styles` rules live inside `@layer rc.reset, rc.tokens, rc.base, rc.components;`, so unlayered app `.scss` overrides them cleanly without `!important`. Reference `var(--...)` tokens from `tokens.css` so Light (`.rc-theme-default`) and Dark (`.rc-theme-dark`) modes stay 100% consistent.',
+        ],
+        code: {
+          title: 'profile-drawer.tsx',
+          language: 'tsx',
+          source: `import { Component, Signal, inject } from '@nulweld/web';
+import {
+  RcButton, RcField, RcInput, NcDrawer, NcAvatar, NcDivider, THEME_TOKEN,
+} from '@nulweld/ui';
+
+@Component()
+export class ProfileDrawer extends Component {
+  private readonly theme = inject(THEME_TOKEN);
+  @Signal() open: boolean = false;
+  @Signal() displayName: string = 'Ada Lovelace';
+
+  render() {
+    return (
+      <>
+        <RcButton variant="outline" onClick={() => { this.open = true; }}>
+          <NcAvatar name={this.displayName} size="xs" presence="online" />
+          <span>Edit Profile</span>
+        </RcButton>
+
+        <NcDrawer
+          open={this.open}
+          title="Profile Settings"
+          onClose={() => { this.open = false; }}
+        >
+          <RcField label="Display Name" required>
+            <RcInput value={this.displayName} onInput={(e: any) => { this.displayName = e.target.value; }} />
+          </RcField>
+          <NcDivider label="Appearance" spacing="md" />
+          <RcButton size="sm" variant="outline" onClick={() => this.theme.toggleTheme()}>
+            Current theme: {this.theme.theme.value}
+          </RcButton>
+        </NcDrawer>
+      </>
+    );
+  }
+}`,
+        },
+      },
+    ],
+  },
+
+  // =========================================================================
+  // 6. Isomorphic Schema & DTO Validation
+  // =========================================================================
   {
     slug: 'schema-validation',
     category: 'Full-Stack',
@@ -436,18 +725,23 @@ const created = await api.createProject({ body: { name: 'Edge Runtime' } });`,
     sections: [
       {
         id: 'dto-decorators',
-        heading: 'Class-Validator & Transformer DTOs',
+        heading: 'Class-Validator & Class-Transformer DTOs',
         paragraphs: [
-          'Author a single TypeScript DTO class with @IsString, @MinLength, @IsEmail, @IsEnum, @ToNumber, @Trim, and @ValidateNested. Use plainToInstance() and validate() identically in browser TSX forms and @nulweld/server controllers.',
-          'Prototype-polluting keys (__proto__, constructor, prototype) are stripped automatically during coercion and parsing.',
+          'Author a single TypeScript DTO class inside `libs/` with `@Trim`, `@IsString`, `@MinLength`, `@IsEmail`, `@IsEnum`, `@ToNumber`, `@Default`, `@ValidateNested`, `@Type`, `@Expose`, and `@Exclude`. Use `plainToInstance()`, `validate()`, and `instanceToPlain()` identically in browser TSX forms and `@nulweld/server` controllers.',
+          'Prototype-polluting keys (`__proto__`, `constructor`, `prototype`) are stripped/rejected automatically across all modes (`strip`, `strict`, `passthrough`).',
         ],
         code: {
-          title: 'shared/release.dto.ts',
+          title: 'libs/shared/release.dto.ts',
           language: 'ts',
           source: `import {
   IsString, MinLength, IsEmail, IsEnum, ToNumber, IsInt, Min, Max, Trim,
-  plainToInstance, validate, classToSchema,
+  ValidateNested, Type, Exclude, plainToInstance, instanceToPlain, validate, classToSchema,
 } from '@nulweld/schema';
+
+export class MetadataDto {
+  @Trim() @IsString() @MinLength(2)
+  region!: string;
+}
 
 export class ReleaseDto {
   @Trim() @IsString() @MinLength(3)
@@ -461,57 +755,117 @@ export class ReleaseDto {
 
   @ToNumber() @IsInt() @Min(1) @Max(64)
   replicas: number = 2;
+
+  @ValidateNested() @Type(() => MetadataDto)
+  meta?: MetadataDto;
+
+  @Exclude()
+  internalSecret?: string;
 }
 
 const dto = plainToInstance(ReleaseDto, payload);
 const errors = await validate(dto);
+const safeWireJson = instanceToPlain(dto); // omits internalSecret
 const jsonSchema = classToSchema(ReleaseDto).toJsonSchema();`,
         },
         demoId: 'schema-dto',
       },
       {
         id: 'fluent-schemas',
-        heading: 'Fluent s.* Schemas & Standard Schema v1',
+        heading: 'Fluent s.* Builders, Refinements & Standard Schema v1',
         paragraphs: [
-          'Every fluent schema (s.object, s.string, s.coerce.number, s.discriminatedUnion, etc.) implements Standard Schema v1 (~standard) and exports Draft 2020-12 JSON Schema for DevTools Try-It-Out forms and OpenAPI generation.',
+          'Every fluent schema (`s.object`, `s.string`, `s.coerce.number`, `s.discriminatedUnion`, `.refine()`, `.superRefine()`, `.pipe()`) implements **Standard Schema v1** (`~standard`) and exports Draft 2020-12 JSON Schema / OpenAPI 3.1 for DevTools Try-It-Out forms.',
         ],
         code: {
           title: 'config.schema.ts',
           language: 'ts',
           source: `import { s } from '@nulweld/schema';
 
+export const WebhookEventSchema = s.discriminatedUnion('type', [
+  s.object({ type: s.literal('deploy.started'), releaseId: s.string().uuid() }),
+  s.object({ type: s.literal('deploy.failed'), releaseId: s.string().uuid(), reason: s.string().min(1) }),
+]);
+
 export const EnvSchema = s.object({
-  NODE_ENV: s.enum(['development', 'test', 'production']).default('development'),
+  NODE_ENV: s.enum(['development', 'test', 'production'] as const).default('development'),
   PORT: s.coerce.number().int().min(1).max(65535).default(3000),
   DATABASE_PATH: s.string().min(1).default('./data/app.sqlite'),
-});
+}).strict();
 
 const parsed = EnvSchema.safeParse(process.env);`,
         },
       },
     ],
   },
+
+  // =========================================================================
+  // 7. Backend Server Kernel (DI, Modules, Controllers, Config & Lifecycle)
+  // =========================================================================
   {
     slug: 'server-kernel',
     category: 'Full-Stack',
-    title: 'Backend Server Kernel',
+    title: 'Backend Server Kernel & DI Modules',
     summary:
-      'NestJS-inspired Node 24 backend framework featuring DI modules, Radix+URLPattern routing, Guards, Pipes, Interceptors, JWT/RBAC auth, SSE, RFC 6455 WebSockets, and built-in security middleware.',
+      'NestJS-inspired Node 24 backend framework featuring strict DI encapsulation, provider scopes, RequestContext ALS, Radix+URLPattern routing, ConfigModule, 5-phase lifecycle, and WebAppModule SSR/SPA hosting.',
     icon: 'server',
     badge: '@nulweld/server',
     sections: [
       {
-        id: 'modules-controllers',
-        heading: 'DI Modules, Controllers & Parameter Decorators',
+        id: 'di-encapsulation',
+        heading: 'Strict DI Encapsulation, Scopes & RequestContext',
         paragraphs: [
-          '@nulweld/server brings familiar @Module, @Controller, @Injectable, @Get/@Post/@Patch/@Delete, @Body, @Param, @Query, and @UseGuards ergonomics to Node 24 LTS with zero external runtime packages.',
-          'Validation pipes automatically inspect @nulweld/schema DTOs and return structured HTTP 400 diagnostics on invalid input.',
+          '`@nulweld/server` enforces strict module encapsulation at boot: a module can only inject providers declared in its own `providers`, exported by directly imported modules, or exported by `@Global()` modules — violations fail fast with `DiEncapsulationError`.',
+          'Prefer `Scope.SINGLETON` providers combined with `inject(RequestContext)` (`AsyncLocalStorage` exposing `requestId`, `traceId`, `user`, `tenantId`, `signal`, `startTime`, `store`) to avoid `Scope.REQUEST` contagion. Use `forwardRef(() => Target)` for legitimate circular module/provider references.',
+        ],
+        code: {
+          title: 'server/orders.module.ts',
+          language: 'ts',
+          source: `import {
+  Module, Injectable, Scope, inject, RequestContext, ConfigModule, ConfigService,
+} from '@nulweld/server';
+import { s } from '@nulweld/schema';
+
+const EnvSchema = s.object({
+  PORT: s.coerce.number().int().default(3000),
+  JWT_SECRET: s.string().min(32),
+});
+
+@Injectable({ scope: Scope.SINGLETON })
+export class AuditContextService {
+  private readonly reqCtx = inject(RequestContext);
+  private readonly config = inject(ConfigService);
+
+  snapshot() {
+    return {
+      requestId: this.reqCtx.requestId,
+      tenantId: this.reqCtx.tenantId,
+      actor: this.reqCtx.user?.id ?? 'anonymous',
+      port: this.config.getOrThrow('PORT'),
+    };
+  }
+}
+
+@Module({
+  imports: [ConfigModule.forRoot({ schema: EnvSchema, global: true })],
+  providers: [AuditContextService],
+  exports: [AuditContextService],
+})
+export class AuditModule {}`,
+        },
+      },
+      {
+        id: 'modules-controllers',
+        heading: 'Controllers, Parameter Decorators & Zero-Compile Parity',
+        paragraphs: [
+          'Author endpoints using NestJS-style `@Controller`, `@Get`/`@Post`/`@Patch`/`@Delete`, `@Param`, `@Query`, `@Body`, `@Headers`, `@Req`, `@Ctx`, `@HttpCode`, `@Header`, and `@Version` decorators — OR use zero-compile `defineController()` + `route.get()`/`route.post()` with identical runtime metadata.',
+          'The router combines a per-method Radix tree with `URLPattern` for regex constraints, automatic `404` / `405` + `Allow` headers, and automatic `HEAD -> GET` fallback.',
         ],
         code: {
           title: 'server/projects.controller.ts',
           language: 'ts',
           source: `import {
-  Controller, Get, Post, Param, Body, UseGuards, AuthGuard, RequirePermissions,
+  Controller, Get, Post, Param, Query, Body, HttpCode, Header, Version,
+  UseGuards, AuthGuard, RequirePermissions, UuidPipe, ParseIntPipe, DefaultValuePipe,
 } from '@nulweld/server';
 import { ReleaseDto } from '../shared/release.dto.ts';
 
@@ -519,11 +873,19 @@ import { ReleaseDto } from '../shared/release.dto.ts';
 @UseGuards(AuthGuard)
 export class ReleasesController {
   @Get('/')
-  list() {
-    return { items: [], total: 0 };
+  @Version('1')
+  list(@Query('limit', new DefaultValuePipe(20), ParseIntPipe) limit: number) {
+    return { items: [], limit };
+  }
+
+  @Get('/:id')
+  getOne(@Param('id', UuidPipe) id: string) {
+    return { id };
   }
 
   @Post('/')
+  @HttpCode(201)
+  @Header('X-Release-Queue', 'enabled')
   @RequirePermissions('releases.write')
   create(@Body(ReleaseDto) dto: ReleaseDto) {
     return { status: 'queued', release: dto };
@@ -535,18 +897,15 @@ export class ReleasesController {
         id: 'lifecycle-ssr-hosting',
         heading: '5-Phase Backend Lifecycle & WebAppModule (SPA / SSR)',
         paragraphs: [
-          'Providers, controllers, modules, and gateways participate in a deterministic 5-phase lifecycle: onModuleInit() (or onInit()) → onApplicationBootstrap() → traffic → beforeApplicationShutdown(signal) → onModuleDestroy() (or onDestroy()) → onApplicationShutdown(signal), supported via interfaces, @OnModuleInit/@OnApplicationBootstrap/@OnApplicationShutdown decorators, defineModule/defineController/defineService options, and fluent app.* hooks.',
-          'Use WebAppModule (forRoot / forRootAsync) to serve hashed frontend assets together with either SPA index fallback or DI-powered .tsx SSR on the same Node port — with zero index.html or API route shadowing.',
+          'Providers, controllers, modules, and gateways participate in a deterministic 5-phase lifecycle: `onModuleInit()` -> `onApplicationBootstrap()` -> traffic -> `beforeApplicationShutdown(signal)` -> `onModuleDestroy()` -> `onApplicationShutdown(signal)` (in reverse topological order).',
+          'Mount `WebAppModule.forRoot()` or `WebAppModule.forRootAsync()` to serve hashed static assets together with SPA index fallback or DI-powered `.tsx` SSR on a single Node port without shadowing API routes.',
         ],
         code: {
           title: 'server/app.module.ts',
           language: 'ts',
           source: `import { createApp } from '@nulweld/web';
 import {
-  Module,
-  WebAppModule,
-  OnModuleInit,
-  OnApplicationShutdown,
+  Module, WebAppModule, OnModuleInit, OnApplicationShutdown,
 } from '@nulweld/server';
 import { OrdersView } from '../web/orders.tsx';
 
@@ -566,54 +925,406 @@ import { OrdersView } from '../web/orders.tsx';
   ],
 })
 export class AppModule implements OnModuleInit, OnApplicationShutdown {
-  onModuleInit() { /* runs before routes start */ }
-  onApplicationShutdown(signal?: string) { /* final teardown after draining */ }
+  onModuleInit() { /* warm caches or check connections before listening */ }
+  onApplicationShutdown(signal?: string) { /* final teardown after in-flight drain */ }
 }`,
-        },
-      },
-      {
-        id: 'realtime-security',
-        heading: 'WebSockets, SSE, Health & Security Middleware',
-        paragraphs: [
-          'Ship real-time streams with native RFC 6455 WebSocket gateways and Server-Sent Events without ws or socket.io. Protect every endpoint with built-in securityHeaders(), cors(), rateLimit(), and /health/live + /health/ready probes.',
-        ],
-        code: {
-          title: 'server/main.ts',
-          language: 'ts',
-          source: `import { createServer, securityHeaders, cors, rateLimit } from '@nulweld/server';
-import { AppModule } from './app.module.ts';
-
-const server = await createServer(AppModule, { autoInit: false });
-server.use(securityHeaders());
-server.use(cors({ origin: ['http://localhost:4200'] }));
-server.use(rateLimit({ windowMs: 60_000, max: 120 }));
-await server.init();
-
-await server.listen({ port: 3000, host: '127.0.0.1' });`,
         },
       },
     ],
   },
+
+  // =========================================================================
+  // 8. Middleware, Custom Guards, Interceptors, Pipes & Exception Filters (NEW!)
+  // =========================================================================
+  {
+    slug: 'middleware-guards-pipeline',
+    category: 'Full-Stack',
+    title: 'Middleware, Custom Guards, Pipes & Filters',
+    summary:
+      'Master the complete 7-stage @nulweld/server request pipeline: global & module middleware, custom CanActivate guards with @SetMetadata & DI, async onion interceptors, built-in/custom pipes, and RFC 9457 exception filters.',
+    icon: 'shield',
+    badge: 'Request Pipeline',
+    playgroundTab: 'pipeline',
+    sections: [
+      {
+        id: 'pipeline-overview',
+        heading: 'The 7-Stage Request Execution Pipeline',
+        paragraphs: [
+          'Every incoming HTTP request (live socket OR socketless `app.fetch()`) flows through a deterministic 7-stage pipeline: `1. RequestContext (ALS)` -> `2. Middleware` -> `3. Route Match (404/405)` -> `4. Guards (global -> controller -> route)` -> `5. Interceptors (before)` -> `6. Pipes & Schema Validation` -> `7. Handler -> Interceptors (after)`.',
+          'Any thrown error in stages 2–7 routes cleanly through Exception Filters (`route -> controller -> global -> DefaultExceptionFilter`) and serializes as **RFC 9457 `application/problem+json`** with `requestId` and `instance`.',
+        ],
+        demoId: 'pipeline-simulator',
+      },
+      {
+        id: 'middleware',
+        heading: 'Global & Module-Scoped Middleware',
+        paragraphs: [
+          'Middleware uses pure async `(ctx: ExecutionContext, next: () => Promise<any>)` signatures and supports `path` and `exclude` patterns (strings, wildcards, RegExp, or arrays). Register middleware globally via `app.use(fn, opts)` or scope it inside `@Module({ middleware: [...] })` / `defineModule({ middleware })`.',
+        ],
+        code: {
+          title: 'server/timing.middleware.ts',
+          language: 'ts',
+          source: `import { Module, createServer, type ExecutionContext } from '@nulweld/server';
+
+export async function responseTimeMiddleware(ctx: ExecutionContext, next: () => Promise<unknown>) {
+  const start = performance.now();
+  const res = await next();
+  ctx.setHeader('X-Response-Time', \`\${(performance.now() - start).toFixed(1)}ms\`);
+  ctx.setHeader('X-Request-Id', ctx.requestId);
+  return res;
+}
+
+// 1. Global registration with path/exclude filtering:
+const server = await createServer(AppModule, { autoInit: false });
+server.use(responseTimeMiddleware, { path: '/api/*', exclude: ['/api/health/*'] });
+
+// 2. Or module-scoped middleware declared directly in @Module:
+@Module({
+  middleware: [
+    { use: responseTimeMiddleware, path: '/api/orders/*', exclude: ['/api/orders/public'] },
+  ],
+  controllers: [OrdersController],
+})
+export class OrdersModule {}`,
+        },
+      },
+      {
+        id: 'custom-guards',
+        heading: 'Custom Guards (CanActivate), @SetMetadata & RBAC',
+        paragraphs: [
+          'Guards decide whether a request may reach the route handler. Return `true` to allow, `false` to auto-throw `403 ForbiddenException`, or throw a specific `HttpException` (such as `401 UnauthorizedException`).',
+          'Combine `@Injectable()` class guards (with full DI access via `inject()`), `@SetMetadata(key, value)` + `ctx.getMetadata(key)` for declarative custom policies (tenant isolation, API keys, feature flags, ownership checks), and built-in `AuthGuard` + `@Public()` / `@RequireRoles()` / `@RequirePermissions()` / `@RequireAnyPermission()`. Attach guards via `app.useGlobalGuards(...)`, controller `@UseGuards(...)`, or route-level `@UseGuards(...)`.',
+        ],
+        code: {
+          title: 'server/custom-guards.ts',
+          language: 'ts',
+          source: `import {
+  Injectable, Controller, Get, Post, UseGuards, SetMetadata, Public,
+  AuthGuard, RequirePermissions, ForbiddenException, UnauthorizedException,
+  inject, ConfigService, type CanActivate, type ExecutionContext,
+} from '@nulweld/server';
+
+// 1. Custom metadata decorator + DI-enabled Feature Flag Guard
+export const RequireFeature = (flag: string) => SetMetadata('featureFlag', flag);
+
+@Injectable()
+export class FeatureFlagGuard implements CanActivate {
+  private readonly config = inject(ConfigService);
+
+  canActivate(ctx: ExecutionContext): boolean {
+    const requiredFlag = ctx.getMetadata<string>('featureFlag');
+    if (!requiredFlag) return true;
+    if (this.config.get(\`FEATURE_\${requiredFlag.toUpperCase()}\`) !== 'true') {
+      throw new ForbiddenException(\`Feature "\${requiredFlag}" is disabled for this environment\`);
+    }
+    return true;
+  }
+}
+
+// 2. Custom Tenant Header Guard (populates ctx.tenantId for ORM tenant scopes!)
+@Injectable()
+export class TenantHeaderGuard implements CanActivate {
+  canActivate(ctx: ExecutionContext): boolean {
+    const tenantId = ctx.getHeader('x-tenant-id')?.trim();
+    if (!tenantId) throw new ForbiddenException('Missing required X-Tenant-Id header');
+    ctx.tenantId = tenantId;
+    return true;
+  }
+}
+
+// 3. Lightweight functional API-Key guard
+export const apiKeyGuard = (ctx: ExecutionContext) => {
+  if (ctx.getHeader('x-api-key') !== process.env.WEBHOOK_API_KEY) {
+    throw new UnauthorizedException('Invalid X-Api-Key');
+  }
+  return true;
+};
+
+@Controller('/api/billing')
+@UseGuards(AuthGuard, TenantHeaderGuard, FeatureFlagGuard)
+export class BillingController {
+  @Get('/status')
+  @Public() // bypasses AuthGuard while keeping route explicit
+  status() { return { ok: true }; }
+
+  @Post('/charge')
+  @RequirePermissions('billing.write')
+  @RequireFeature('instant_billing')
+  charge() { return { charged: true }; }
+}`,
+        },
+        callout: {
+          status: 'info',
+          title: 'Guard Execution Order',
+          body: 'Guards execute strictly in `global -> controller -> route` order. If any guard returns `false` or throws, downstream guards, interceptors, pipes, and the handler never execute.',
+        },
+      },
+      {
+        id: 'interceptors-pipes',
+        heading: 'Async Onion Interceptors & Built-in / Custom Pipes',
+        paragraphs: [
+          'Interceptors wrap route execution using pure `async`/`await` (zero RxJS required): run logic before `await next()`, inspect or wrap the returned value, or add response headers afterward. Attach with `@UseInterceptors(...)` or `app.useGlobalInterceptors(...)`.',
+          'Pipes validate and transform incoming parameters, queries, and bodies (`@UsePipes(...)`, `app.useGlobalPipes(...)`, or inline inside `@Param("id", UuidPipe)`).',
+        ],
+        apiTable: [
+          { api: 'ValidationPipe', signature: 'new ValidationPipe(schemaOrDto)', notes: 'Validates @nulweld/schema, class-validator DTOs, or Standard Schema v1 (~standard) -> 400 with issues.' },
+          { api: 'UuidPipe', signature: '@Param("id", UuidPipe)', notes: 'Enforces RFC UUID format; throws 400 BadRequestException otherwise.' },
+          { api: 'ParseIntPipe / ParseFloatPipe', signature: '@Query("page", ParseIntPipe)', notes: 'Strict numeric coercion rejecting NaN, Infinity, or trailing garbage.' },
+          { api: 'ParseBoolPipe', signature: '@Query("active", ParseBoolPipe)', notes: 'Coerces true/false/1/0 strictly; rejects arbitrary strings with 400.' },
+          { api: 'DefaultValuePipe(val)', signature: 'new DefaultValuePipe(20)', notes: 'Substitutes default value when input is undefined or null before downstream pipes run.' },
+        ],
+        code: {
+          title: 'server/interceptors-and-pipes.ts',
+          language: 'ts',
+          source: `import {
+  BadRequestException, type ResolveInterceptor, type PipeTransform, type ExecutionContext,
+} from '@nulweld/server';
+
+// Async Onion Interceptor: wraps JSON payloads in a uniform envelope
+export class EnvelopeInterceptor implements ResolveInterceptor {
+  async intercept(ctx: ExecutionContext, next: () => Promise<unknown>) {
+    const start = performance.now();
+    const data = await next();
+    if (data instanceof Response) return data;
+    return {
+      data,
+      meta: { requestId: ctx.requestId, durationMs: Number((performance.now() - start).toFixed(2)) },
+    };
+  }
+}
+
+// Custom Pipe: trims and enforces lowercase URL-safe slugs
+export class SlugPipe implements PipeTransform<unknown, string> {
+  transform(value: unknown): string {
+    const slug = String(value ?? '').trim().toLowerCase();
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
+      throw new BadRequestException(\`Invalid slug "\${slug}" (use lowercase letters, digits, and hyphens)\`);
+    }
+    return slug;
+  }
+}`,
+        },
+      },
+      {
+        id: 'exception-filters',
+        heading: 'Exception Filters & RFC 9457 Problem Details',
+        paragraphs: [
+          'Every unhandled error passes through registered filters (`route -> controller -> global -> DefaultExceptionFilter`). Built-in exceptions serialize to RFC 9457 `application/problem+json` automatically, and `@nulweld/server` auto-maps `SchemaValidationError` -> `400`, `EntityNotFoundError` -> `404`, and `OptimisticLockError` -> `409`.',
+        ],
+        apiTable: [
+          { api: 'BadRequestException / UnprocessableEntityException', signature: '400 / 422', notes: 'Validation or domain invariant errors (carries structured issues array).' },
+          { api: 'UnauthorizedException / ForbiddenException', signature: '401 / 403', notes: 'AuthGuard failure (401) vs RBAC/Custom Guard/ScopeError denial (403).' },
+          { api: 'NotFoundException / ConflictException', signature: '404 / 409', notes: 'Auto-mapped from ORM EntityNotFoundError (404) & OptimisticLockError (409).' },
+          { api: 'PayloadTooLargeException / UnsupportedMediaTypeException', signature: '413 / 415', notes: 'Enforced by bodyParser() streaming limits and allowedContentTypes.' },
+          { api: 'TooManyRequestsException', signature: '429 (retryAfterSec)', notes: 'Emits standard Retry-After header; used by rateLimit().' },
+          { api: 'InternalServerErrorException / ServiceUnavailableException', signature: '500 / 503', notes: 'Hides internal stack details in production; 503 returned by /health/ready on failure.' },
+        ],
+        code: {
+          title: 'server/domain-exception.filter.ts',
+          language: 'ts',
+          source: `import {
+  UseFilters, HttpException, type ExceptionFilter, type ExecutionContext,
+} from '@nulweld/server';
+
+export class DomainErrorFilter implements ExceptionFilter {
+  catch(error: unknown, ctx: ExecutionContext): Response | null {
+    if (error instanceof Error && error.name === 'InsufficientStockError') {
+      const httpErr = new HttpException(409, error.message, {
+        type: 'https://nulweld.dev/errors/insufficient-stock',
+      });
+      return Response.json(
+        { ...httpErr.toProblemDetails(ctx.pathname, ctx.requestId), retryable: true },
+        { status: 409, headers: { 'Content-Type': 'application/problem+json' } },
+      );
+    }
+    return null; // delegate unhandled errors to DefaultExceptionFilter
+  }
+}`,
+        },
+      },
+    ],
+  },
+
+  // =========================================================================
+  // 9. Auth, Security, Realtime, Events, Scheduler & Testing (NEW!)
+  // =========================================================================
+  {
+    slug: 'auth-security-realtime',
+    category: 'Full-Stack',
+    title: 'Auth, Security, Realtime & Testing',
+    summary:
+      'Harden APIs with securityHeaders(), cors(), csrf(), bodyParser(), rateLimit(), AuthModule (HS256/RS256/EdDSA JWT + scrypt), ship SSE & native RFC 6455 WebSockets, EventBus, cron jobs, health probes, and socketless tests.',
+    icon: 'zap',
+    badge: '@nulweld/server',
+    sections: [
+      {
+        id: 'security-middleware',
+        heading: 'Built-In Security Middleware Suite',
+        paragraphs: [
+          '`@nulweld/server` ships five pure Web-Standard security middlewares out of the box: `securityHeaders()`, `cors()`, `csrf()` (Fetch Metadata `Sec-Fetch-Site` + `Origin`/`Referer` + optional HMAC-SHA256 signed double-submit cookie), `bodyParser()` (strict streaming byte limits + recursive `__proto__`/`constructor`/`prototype` rejection), and `rateLimit()` (with pluggable `RateLimitStore`).',
+        ],
+        code: {
+          title: 'server/main.ts',
+          language: 'ts',
+          source: `import {
+  createServer, securityHeaders, cors, csrf, bodyParser, rateLimit, MemoryRateLimitStore,
+} from '@nulweld/server';
+import { AppModule } from './app.module.ts';
+
+const server = await createServer(AppModule, { autoInit: false });
+server.use(securityHeaders({ frameOptions: 'DENY', referrerPolicy: 'no-referrer' }));
+server.use(cors({ origin: ['https://app.example.com'], credentials: true }));
+server.use(csrf({
+  secret: process.env.CSRF_SECRET,
+  allowedOrigins: ['https://app.example.com'],
+  skip: (ctx) => ctx.pathname.startsWith('/health'),
+}));
+server.use(bodyParser({ maxBytes: 1024 * 1024 }));
+server.use(rateLimit({
+  windowMs: 60_000,
+  limit: 120,
+  store: new MemoryRateLimitStore(), // swap for Redis/SQLite via RateLimitStore interface
+  keyGenerator: (ctx) => ctx.user?.id || ctx.ip,
+}));
+await server.init();
+await server.listen({ port: 3000, host: '127.0.0.1' });`,
+        },
+      },
+      {
+        id: 'auth-jwt-cookies',
+        heading: 'AuthModule, JWT (HS256 / RS256 / EdDSA), Scrypt & Signed Cookies',
+        paragraphs: [
+          '`AuthModule.forRootAsync()` wires `JwtService` (strict `algorithms` allowlist immune to `alg:none` and key-confusion attacks), `PasswordService` (`crypto.scrypt` + `timingSafeEqual`), and HMAC-signed `HttpOnly` cookie helpers (`setSignedCookie` / `getSignedCookie`) — all built purely on `node:crypto`.',
+        ],
+        code: {
+          title: 'server/auth.setup.ts',
+          language: 'ts',
+          source: `import {
+  AuthModule, ConfigService, PasswordService, JwtService, setSignedCookie, inject,
+} from '@nulweld/server';
+
+export const AuthConfig = AuthModule.forRootAsync({
+  global: true,
+  inject: [ConfigService],
+  useFactory: (config: ConfigService) => ({
+    jwt: {
+      algorithm: 'HS256',         // also supports 'RS256' and 'EdDSA'
+      algorithms: ['HS256'],      // strict verification allowlist
+      secret: config.getOrThrow('JWT_SECRET'),
+      expiresIn: '8h',
+    },
+    cookieName: 'session_jwt',
+    cookieSecret: config.get('COOKIE_SECRET'),
+    validateUser: (payload) => ({
+      ...payload,
+      id: payload.sub,
+      hasRole: (r: string) => payload.role === r,
+      hasPermission: (p: string) => payload.permissions?.includes(p),
+    }),
+  }),
+});
+
+// Inside LoginController:
+// const ok = await inject(PasswordService).verify(plainPassword, user.passwordHash);
+// const token = await inject(JwtService).sign({ sub: user.id, role: user.role });
+// setSignedCookie(ctx, 'session_jwt', token, cookieSecret, { httpOnly: true, sameSite: 'Lax' });`,
+        },
+      },
+      {
+        id: 'realtime-sse-ws',
+        heading: 'Realtime: Server-Sent Events & Native RFC 6455 WebSockets',
+        paragraphs: [
+          'Stream live updates with `sse(asyncGenerator)` or mount full bidirectional RFC 6455 WebSocket gateways with `defineGateway()` supporting rooms, broadcast, upgrade guards, heartbeats, and `maxPayloadBytes` — zero `ws` or `socket.io`.',
+        ],
+        code: {
+          title: 'server/realtime.ts',
+          language: 'ts',
+          source: `import { Controller, Get, sse, defineGateway, AuthGuard } from '@nulweld/server';
+
+@Controller('/api/stream')
+export class StreamController {
+  @Get('/metrics')
+  metrics() {
+    return sse(async function* (signal) {
+      let tick = 0;
+      while (!signal.aborted) {
+        yield { event: 'metric', id: String(++tick), data: { cpu: 14, tick } };
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }, { heartbeatMs: 15_000 });
+  }
+}
+
+export const OrdersGateway = defineGateway('/ws/orders', {
+  guards: [AuthGuard],
+  maxPayloadBytes: 64 * 1024,
+  onConnect(client, _gw) {
+    client.join(\`tenant:\${client.user?.tenantId ?? 'default'}\`);
+    client.sendJson({ type: 'welcome', userId: client.user?.id });
+  },
+  onMessage(client, msg, gw) {
+    gw.broadcastToRoom(\`tenant:\${client.user?.tenantId ?? 'default'}\`, { type: 'echo', msg });
+  },
+});`,
+        },
+      },
+      {
+        id: 'events-scheduler-testing',
+        heading: 'EventBus, SchedulerModule, HealthModule & Socketless Testing',
+        paragraphs: [
+          'Decouple modules with ALS-preserving `EventBus`, run non-overlapping intervals or 5-field cron jobs via `SchedulerModule`, expose Kubernetes `/health/live` & `/health/ready` probes via `HealthModule`, and execute fast socketless integration tests with `@nulweld/server/testing` (`createTestingModule()` + `app.fetch()` — zero open TCP ports!).',
+        ],
+        code: {
+          title: 'server/orders.test.ts',
+          language: 'ts',
+          source: `import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createTestingModule } from '@nulweld/server/testing';
+import { OrdersModule, OrdersService } from './orders.module.ts';
+
+test('POST /api/orders returns 403 when TenantHeaderGuard rejects missing header', async () => {
+  await using app = await createTestingModule({ imports: [OrdersModule] })
+    .overrideProvider(OrdersService)
+    .useValue({ list: async () => [{ id: 'ord-1' }] })
+    .compile();
+
+  // Executes the full 7-stage pipeline in-memory with zero TCP sockets
+  const res = await app.fetch('/api/orders', { method: 'GET' });
+  assert.equal(res.status, 403);
+  const problem = await res.json();
+  assert.equal(problem.status, 403);
+  assert.ok(problem.requestId);
+});`,
+        },
+      },
+    ],
+  },
+
+  // =========================================================================
+  // 10. Data Mapper ORM
+  // =========================================================================
   {
     slug: 'orm-database',
     category: 'Full-Stack',
-    title: 'Data Mapper ORM',
+    title: 'Data Mapper ORM, Scopes & Migrations',
     summary:
-      'Standalone TypeORM-inspired Data Mapper ORM for Node 24 with @Entity/@Column/@ManyToOne/@OneToMany decorators, QueryBuilder, parameterized sql tag, ALS transactions, migrations, and SQLite/PostgreSQL/MySQL.',
+      'Standalone TypeORM-inspired Data Mapper ORM for Node 24 with @Entity decorators, typed operators, batched relations, QueryBuilder, ALS transactions & SAVEPOINTs, optimistic locking, fail-closed tenant scopes, subscribers, and SQLite/PG/MySQL drivers.',
     icon: 'database',
     badge: '@nulweld/orm',
     sections: [
       {
         id: 'entities-relations',
-        heading: 'Entities, Indexes & Relations',
+        heading: 'Entities, Indexes, Relations, Soft Deletes & Optimistic Locking',
         paragraphs: [
-          'Define strongly typed database schemas using @Entity, @PrimaryGeneratedColumn, @Column, @Index, @ManyToOne, @OneToMany, @CreateDateColumn, and @DeleteDateColumn. On Node 24, SQLite works out of the box via built-in node:sqlite with zero native addons.',
+          'Define database schemas with `@Entity`, `@PrimaryGeneratedColumn`, `@Column`, `@Index`, `@ManyToOne`, `@OneToMany`, `@ManyToMany`, `@CreateDateColumn`, `@DeleteDateColumn` (soft deletes), and `@VersionColumn` (automatic optimistic locking throwing `OptimisticLockError` -> HTTP `409`).',
+          'Prefer zero-compile declarations? `defineEntity({ name, columns: { id: col.uuid().primaryKey(), ... }, relations })` emits the exact same `EntityMetadata` and converts cleanly to a `@nulweld/schema` validator via `entity.toSchema()`.',
         ],
         code: {
           title: 'server/entities.ts',
           language: 'ts',
           source: `import {
-  Entity, PrimaryGeneratedColumn, Column, Index, ManyToOne, OneToMany, CreateDateColumn,
+  Entity, PrimaryGeneratedColumn, Column, Index, ManyToOne, OneToMany,
+  CreateDateColumn, DeleteDateColumn, VersionColumn,
 } from '@nulweld/orm';
 
 @Entity({ name: 'Workspace', table: 'workspaces' })
@@ -624,53 +1335,112 @@ export class WorkspaceEntity {
 }
 
 @Entity({ name: 'Deployment', table: 'deployments' })
-@Index('idx_deployments_status', ['status'])
+@Index('idx_deployments_tenant_status', ['tenantId', 'status'])
 export class DeploymentEntity {
   @PrimaryGeneratedColumn('uuid') id!: string;
+  @Column('varchar', { length: 64 }) tenantId!: string;
   @Column('varchar', { length: 32, default: 'queued' }) status!: string;
+  @Column('text', { select: false, nullable: true }) internalAuditNote?: string;
   @ManyToOne(() => WorkspaceEntity, (w) => w.deployments) workspace!: WorkspaceEntity;
+  @VersionColumn() version!: number;
   @CreateDateColumn() createdAt!: Date;
+  @DeleteDateColumn() deletedAt?: Date | null;
 }`,
         },
       },
       {
         id: 'transactions-queries',
-        heading: 'Parameterized QueryBuilder & ALS Transactions',
+        heading: 'Typed Operators, Batched Relations, QueryBuilder & ALS Transactions',
         paragraphs: [
-          'Every repository call, QueryBuilder predicate, and `sql` tagged template is strictly parameterized against SQL injection. AsyncLocalStorage transactions propagate seamlessly across nested service methods.',
+          'Every repository query, typed filter operator (`eq`, `ne`, `gt`, `inList`, `ilike`, `between`, `or`, `and`), `QueryBuilder` predicate, and `sql` tagged template is strictly parameterized. Explicit `relations: { workspace: true }` uses batched `WHERE fk IN (...)` loading with zero N+1 queries.',
+          '`AsyncLocalStorage` transactions propagate automatically across nested services, nested `transaction()` calls create SQL `SAVEPOINT`s, and `await using tx = await ds.beginTransaction()` auto-rolls back on exception.',
         ],
         code: {
           title: 'server/deploy.service.ts',
           language: 'ts',
-          source: `import { DataSource, eq, sql } from '@nulweld/orm';
+          source: `import { DataSource, eq, inList, ilike, sql } from '@nulweld/orm';
 import { DeploymentEntity } from './entities.ts';
 
 export async function promoteDeployment(ds: DataSource, id: string) {
   return ds.transaction(async () => {
     const repo = ds.getRepository(DeploymentEntity);
-    const current = await repo.findOne({ where: { id: eq(id) } });
+    const current = await repo.findOne({
+      where: { id: eq(id), status: inList(['queued', 'canary']) },
+      relations: { workspace: true }, // batched IN (...) load — zero N+1
+    });
     if (!current) return null;
     current.status = 'active';
-    await repo.save(current);
-    // Safe parameterized raw SQL when needed:
-    return ds.query(sql\`SELECT count(*) AS total FROM deployments WHERE status = \${'active'}\`);
+    await repo.save(current); // auto-checks & increments @VersionColumn
+
+    // Or build complex aggregations with QueryBuilder:
+    const recent = await repo
+      .createQueryBuilder('d')
+      .where({ status: ilike('act%') })
+      .orderBy('d.createdAt', 'DESC')
+      .take(10)
+      .getMany();
+
+    // Safe auto-parameterized raw SQL when needed:
+    const counts = await ds.query(sql\`SELECT count(*) AS total FROM deployments WHERE status = \${'active'}\`);
+    return { current, recent, counts };
   });
 }`,
+        },
+      },
+      {
+        id: 'scopes-subscribers-drivers',
+        heading: 'Fail-Closed Multi-Tenant Scopes, Entity Subscribers & Drivers',
+        paragraphs: [
+          'Attach automatic **Query Scopes** (like built-in `softDelete` or a custom `tenant` scope reading `RequestContext.tenantId`) so every query automatically appends `WHERE tenant_id = ?` and fails closed with `ScopeError` (HTTP `403`) if tenant context is missing. Bypass explicitly only via `{ unscoped: ["tenant"] }`.',
+          'Hook into entity lifecycles with **Entity Subscribers** (`beforeInsert`, `afterUpdate`, `afterSoftRemove`, `afterLoad`). Run zero-dep built-in drivers (`SqliteDriver` via `node:sqlite`, `PostgresDriver` v3 wire protocol, `MysqlDriver`) or plug external pools via `adaptPgPool()` / `adaptMysql2Pool()`.',
+        ],
+        code: {
+          title: 'server/orm.config.ts',
+          language: 'ts',
+          source: `import { DataSource, ScopeError, eq } from '@nulweld/orm';
+import { requestContextStorage } from '@nulweld/server';
+import { DeploymentEntity, WorkspaceEntity } from './entities.ts';
+
+export const dataSource = new DataSource({
+  type: 'sqlite', // or 'postgres' | 'mysql'
+  database: './data/app.sqlite',
+  entities: [WorkspaceEntity, DeploymentEntity],
+  scopes: {
+    tenant: {
+      appliesTo: (meta) => meta.hasColumn('tenantId'),
+      where: () => {
+        const tenantId = requestContextStorage.getStore()?.tenantId;
+        if (!tenantId) throw new ScopeError('tenant', 'Missing tenant context');
+        return { tenantId: eq(tenantId) };
+      },
+    },
+  },
+  subscribers: [
+    {
+      listenTo: () => DeploymentEntity,
+      afterInsert: ({ entity }) => console.info('[ORM] Deployment created:', entity.id),
+    },
+  ],
+});`,
         },
         callout: {
           status: 'warning',
           title: 'Production Safety',
-          body: 'Schema auto-synchronization (`synchronize: true`) is disabled in production by default. Generate and run deterministic migrations via `db:generate` and `db:migrate`.',
+          body: 'Schema auto-synchronization (`synchronize: true`) is hard-blocked when `NODE_ENV === "production"` (`ProductionSyncError`). Generate and run checksum-verified migrations via `nulweld db:generate` and `nulweld db:migrate`.',
         },
       },
     ],
   },
+
+  // =========================================================================
+  // 11. DevTools & RBAC Admin Panel
+  // =========================================================================
   {
     slug: 'devtools-admin',
     category: 'Operations',
     title: 'DevTools & RBAC Admin Panel',
     summary:
-      'Inspect live HTTP routes, ORM entity graphs, and DI containers at /__devtools, and mount a security-hardened Fluent Admin CRUD panel at /admin.',
+      'Inspect live HTTP routes, ORM entity graphs, and DI containers at /__devtools, and mount a security-hardened, extendable Fluent Admin CRUD panel at /admin.',
     icon: 'settings',
     badge: '@nulweld/devtools · admin',
     sections: [
@@ -678,11 +1448,11 @@ export async function promoteDeployment(ds: DataSource, id: string) {
         id: 'devtools-portal',
         heading: 'Interactive DevTools Portal (/__devtools)',
         paragraphs: [
-          'Register DevToolsModule in your @nulweld/server application to unlock a zero-dependency Nulweld UI Fluent Light/Dark developer portal featuring a schema-driven API Explorer with live Try-It-Out forms, an interactive ORM Entity & Relation Graph, and a DI Module Inspector.',
-          'DevToolsModule automatically disables itself when NODE_ENV === "production" unless explicitly opted in.',
+          'Register `DevToolsModule` in your `@nulweld/server` application to unlock a zero-dependency Nulweld UI Fluent Light/Dark developer portal featuring a schema-driven **API Explorer** with live Try-It-Out forms & persona switching, an interactive **ORM Entity & Relation Graph**, and a **DI Module Inspector**.',
+          '`DevToolsModule` mounts zero routes when `NODE_ENV === "production"` unless explicitly enabled, and respects global `AuthGuard` by default (`public: false`).',
         ],
         code: {
-          title: 'server/app.module.ts',
+          title: 'server/devtools.config.ts',
           language: 'ts',
           source: `import { Module } from '@nulweld/server';
 import { DevToolsModule } from '@nulweld/devtools';
@@ -691,7 +1461,9 @@ import { DevToolsModule } from '@nulweld/devtools';
   imports: [
     DevToolsModule.forRoot({
       path: '/__devtools',
+      title: 'Orders API DevTools',
       enabled: process.env.NODE_ENV !== 'production',
+      protectUi: false, // keep /api/manifest.json guarded while allowing Bearer login UI
     }),
   ],
 })
@@ -700,25 +1472,39 @@ export class AppModule {}`,
       },
       {
         id: 'admin-panel',
-        heading: 'RBAC-Hardened Admin Database Panel (/admin)',
+        heading: 'RBAC-Hardened & Extendable Admin Panel (/admin)',
         paragraphs: [
-          'AdminModule provides full CRUD views, search, sorting, pagination, and custom actions built on Nulweld UI. Security invariants are enforced at the server boundary: authGuard is mandatory, hiddenFields (such as passwordHash) are redacted before serialization, readOnlyFields cannot be mutated, and every write triggers your onAudit hook.',
+          '`AdminModule` generates full CRUD tables, search, filtering, sorting, pagination, soft-delete restore, custom row/bulk `actions`, lifecycle `hooks`, and custom same-origin `cellComponent` / `inputComponent` / `pages` modules.',
+          'Security invariants are enforced strictly at the server boundary: `authGuard` is mandatory (`AdminSecurityError` if omitted), `hiddenFields` are omitted from SQL `SELECT` projections and responses, `readOnlyFields` are stripped before validation, and every mutation invokes `onAudit`.',
         ],
         code: {
           title: 'server/admin.config.ts',
           language: 'ts',
           source: `import { AdminModule, defineAdminResource } from '@nulweld/admin';
+import { AuthGuard } from '@nulweld/server';
 import { UserEntity } from './entities.ts';
-import { AdminAuthGuard } from './auth.guard.ts';
 
 export const AdminConfig = AdminModule.forRoot({
   path: '/admin',
-  authGuard: AdminAuthGuard,
+  authGuard: AuthGuard,
   resources: [
     defineAdminResource(UserEntity, {
       hiddenFields: ['passwordHash'],
       readOnlyFields: ['id', 'createdAt', 'updatedAt'],
       searchableFields: ['email', 'fullName'],
+      permissions: {
+        canView: (ctx) => Boolean(ctx.user?.hasRole?.('ADMIN')),
+        canDelete: (ctx) => Boolean(ctx.user?.hasPermission?.('users.delete')),
+      },
+      actions: [
+        {
+          id: 'reset-sessions',
+          label: 'Revoke Sessions',
+          scope: 'row',
+          confirm: 'Revoke all active sessions for this user?',
+          handler: async ({ record }) => ({ revokedFor: record.id }),
+        },
+      ],
     }),
   ],
   onAudit: (entry) => console.info('[AUDIT]', entry.action, entry.resource, entry.recordId),
@@ -727,12 +1513,16 @@ export const AdminConfig = AdminModule.forRoot({
       },
     ],
   },
+
+  // =========================================================================
+  // 12. CLI, Workspace & Production Builds
+  // =========================================================================
   {
     slug: 'cli-deployment',
     category: 'Operations',
-    title: 'CLI, Compilers & Production Builds',
+    title: 'CLI, Workspace Graph & Production Builds',
     summary:
-      'Master every @nulweld/cli command — from project scaffolding and hot-reloading full-stack dev to ahead-of-time production builds, database migrations, and zero-dep auditing.',
+      'Master every @nulweld/cli command — workspace generators, affected task caching, multi-app dev watcher with code frames & CSS hot-swap, ahead-of-time builds, migrations, and zero-dep auditing.',
     icon: 'terminal',
     badge: '@nulweld/cli',
     sections: [
@@ -740,53 +1530,53 @@ export const AdminConfig = AdminModule.forRoot({
         id: 'cli-commands',
         heading: 'Unified Zero-Dependency CLI Reference',
         paragraphs: [
-          'All tooling runs directly on Node 24 built-in modules via node packages/cli/nulweld.mjs (or the nulweld bin).',
+          'All tooling runs directly on Node 24 built-in modules via `node packages/cli/nulweld.mjs` (or the `nulweld` bin). Machine-readable `--json` output is supported across `audit`, `lint`, `graph`, `show`, `db:status`, `generate`, and `ai`.',
         ],
         apiTable: [
           {
             api: 'nulweld init [dir]',
-            signature: '[--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--yes] [--force]',
-            notes: 'Interactive TTY wizard (or scripted flags) scaffolding audit-clean fullstack, frontend, backend, or empty workspace projects.',
+            signature: '[--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--yes]',
+            notes: 'Scaffolds audit-clean apps/ + libs/ workspaces with nulweld.json, tsconfig.json, and consumer AI kit.',
           },
           {
-            api: 'nulweld generate|g <app|lib> <name>',
-            signature: '[--type frontend|backend|fullstack] [--runtime isomorphic|browser|node]',
-            notes: 'Generates new workspace applications and shared libraries wired into nulweld.json and tsconfig.json.',
+            api: 'nulweld generate|g <app|lib|resource> <name>',
+            signature: '[--type frontend|backend|fullstack] [--runtime isomorphic|browser|node] [--project <api>]',
+            notes: 'Generates workspace apps, shared libs, or full CRUD vertical slices (DTO + @Entity + Service + Controller + Test).',
           },
           {
             api: 'nulweld run / run-many / affected',
-            signature: '<project>:<target> | -t <build|test|lint|audit> [--projects a,b] [--base main] [--parallel N]',
-            notes: 'Cached workspace task runner with dependency-graph ordering and git-diff affected project filtering.',
+            signature: '<project>:<target> | -t <build|test|lint|audit> [--base main] [--parallel N]',
+            notes: 'Content-addressed cached task runner (.nulweld/cache) with dependency-graph ordering and git-diff filtering.',
           },
           {
-            api: 'nulweld graph',
-            signature: '[--format text|json|mermaid|html] [--out <file>]',
-            notes: 'Visualizes workspace project dependencies and runtime boundaries in text, JSON, Mermaid, or HTML.',
+            api: 'nulweld graph / show projects',
+            signature: '[--format text|json|mermaid|html] [--affected]',
+            notes: 'Visualizes project dependencies and verifies runtime boundaries across apps and shared libs.',
           },
           {
             api: 'nulweld dev [project[:port]...]',
-            signature: '[--all] [--port 4200] [--api <entry>] [--api-port 3000] [--ssr] [--proxy <url>] [--verbose]',
-            notes: 'Workspace-graph multi-app dev watcher with compile-on-save code frames, CSS hot-swap, browser error overlay, and interactive TTY shortcuts.',
+            signature: '[--all] [--port 4200] [--api <entry>] [--api-port 3000] [--ssr] [--verbose]',
+            notes: 'Graph-aware multi-app watcher with terminal code frames, Shadow DOM error overlay, CSS hot-swap, and Vite TTY shortcuts.',
           },
           {
             api: 'nulweld server <project|entry>',
-            signature: '[--watch] [--port 3000] [--decorators] [--verbose]',
+            signature: '[--watch] [--port 3000] [--decorators]',
             notes: 'Runs a @nulweld/server backend with auto-loaded TypeScript decorator lowering and graph-aware watch restarts.',
           },
           {
-            api: 'nulweld build [dir]',
+            api: 'nulweld build [project|dir]',
             signature: '[--out dist] [--api <entry>]',
-            notes: 'Emits standalone production ESM, compiled CSS, rewritten Import Maps, and optional lowered API bundle.',
+            notes: 'Emits Merkle-hashed production ESM, compiled CSS, rewritten Import Maps, and AOT-lowered backend JS.',
           },
           {
             api: 'nulweld db:*',
-            signature: 'db:generate | db:migrate | db:revert | db:status | db:seed',
-            notes: 'Zero-dep ORM migration generator, runner, status checker, and seeder CLI.',
+            signature: 'db:generate | db:migrate | db:revert | db:status | db:seed [--from-db]',
+            notes: 'Zero-dep ORM migration generator (snapshot or live DB diff), runner, status checker, and seeder CLI.',
           },
           {
             api: 'nulweld audit [dir]',
-            signature: 'Exit code 0 on pass, 1 on violations',
-            notes: 'Enforces 0 external deps, 0 node_modules, 0 lockfiles, and strict Browser/Node runtime boundaries.',
+            signature: '[--json] (exit code 0 on pass, 1 on violations)',
+            notes: 'Enforces 0 external deps, 0 node_modules, 0 lockfiles, strict Browser/Node & workspace module boundaries.',
           },
         ],
       },
@@ -794,20 +1584,71 @@ export const AdminConfig = AdminModule.forRoot({
         id: 'production-build',
         heading: 'Production Static & Full-Stack Deployment',
         paragraphs: [
-          'Running build compiles every .tsx, .ts, and .scss file ahead of time, vendors local @nulweld/* runtime modules into dist/, verifies zero broken imports, and optionally lowers your backend TypeScript decorators into pure Node 24 JavaScript.',
+          'Running `build` compiles every `.tsx`, `.ts`, and `.scss` file ahead of time, vendors local `@nulweld/*` runtime modules into `dist/`, verifies zero broken imports, and lowers backend TypeScript decorators into plain Node 24 JavaScript that starts with zero transpilers.',
         ],
         code: {
           title: 'Production Workflow',
           language: 'bash',
-          source: `# 1. Verify zero-dep invariants and runtime boundaries
+          source: `# 1. Verify zero-dep invariants and workspace boundaries
 npm run audit
 
-# 2. Run the entire zero-dep node:test suite
+# 2. Run the entire zero-dep node:test suite (or affected tests only)
 npm test
+node packages/cli/nulweld.mjs affected -t test --base main
 
-# 3. Build static frontend + lowered backend API into dist/apps/*
+# 3. Build static frontend + AOT-lowered single-port backend into dist/
 node packages/cli/nulweld.mjs build demo
 node packages/cli/nulweld.mjs build erp-api`,
+        },
+      },
+    ],
+  },
+
+  // =========================================================================
+  // 13. AI Agents, Built-In MCP Server & llms.txt (NEW!)
+  // =========================================================================
+  {
+    slug: 'ai-mcp-workflows',
+    category: 'Operations',
+    title: 'AI Tooling, Built-In MCP Server & llms.txt',
+    summary:
+      'Equip coding agents with first-class Nulweld context using nulweld ai init, the zero-dependency stdio MCP server (nulweld mcp), live DevTools introspection, and generated llms.txt / llms-full.txt manuals.',
+    icon: 'code',
+    badge: 'AI & MCP',
+    sections: [
+      {
+        id: 'mcp-server',
+        heading: 'Zero-Dependency Stdio MCP Server (nulweld mcp)',
+        paragraphs: [
+          '`@nulweld/cli` embeds a complete JSON-RPC 2.0 Model Context Protocol server (`nulweld mcp`) with zero external SDKs. Agents query your live workspace graph, search documentation, look up all 775 `@nulweld/styles` design tokens, run security/boundary audits, check ORM migration status, and inspect running `/__devtools` API manifests directly.',
+        ],
+        apiTable: [
+          { api: 'nulweld_workspace_graph', signature: 'Read-only', notes: 'Returns projects, runtime tags, dependencies, and workspace boundary rules.' },
+          { api: 'nulweld_docs', signature: '{ query?, package? }', notes: 'Searches package AGENTS.md manuals and framework developer guides offline.' },
+          { api: 'nulweld_ui_tokens', signature: '{ query?, category? }', notes: 'Resolves exact Light & Dark CSS custom properties from @nulweld/styles/tokens.css.' },
+          { api: 'nulweld_audit', signature: '{ dir? }', notes: 'Runs zero-dependency, security, and browser/Node boundary audit returning structured JSON.' },
+          { api: 'nulweld_db_status', signature: '{ config? }', notes: 'Reports applied and pending @nulweld/orm database migrations.' },
+          { api: 'nulweld_live_introspect', signature: '{ url? }', notes: 'Fetches live /__devtools/api/manifest.json (routes, schemas, ORM ER graph, DI modules).' },
+          { api: 'nulweld_generate', signature: 'Requires --allow-write', notes: 'Scaffolds apps, libs, or full-stack CRUD resources with --dry-run preview support.' },
+        ],
+      },
+      {
+        id: 'ai-kit-llms',
+        heading: 'Consumer AI Kit & Offline llms.txt Reference',
+        paragraphs: [
+          'Every project created by `nulweld init` includes `AGENTS.md`, `.agents/{rules,agents,skills}`, and `.mcp.json` pre-wired to `nulweld mcp`. Refresh existing projects anytime with `nulweld ai sync`, or regenerate this portal\'s machine-readable `/llms.txt` and `/llms-full.txt` bundles via `npm run sync:llms`.',
+        ],
+        code: {
+          title: 'Terminal',
+          language: 'bash',
+          source: `# Add or refresh consumer AI context (AGENTS.md, .agents/, .mcp.json)
+npx nulweld ai init --strict-zero-dep
+
+# Start the zero-dependency stdio MCP server (opt-in --allow-write for generators)
+npx nulweld mcp --dir . --allow-write
+
+# Regenerate /llms.txt and /llms-full.txt from docs/*.md + all 12 packages/*/AGENTS.md
+npm run sync:llms`,
         },
       },
     ],

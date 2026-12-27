@@ -17,8 +17,14 @@ import {
   OFFICIAL_NULWELD_BACKEND_PACKAGES,
 } from './constants.mjs';
 import { findWorkspaceRoot, isPathInside, sha256Hex, toPosix, validateSafeDiskPath } from './utils.mjs';
-import { extractImportSpecifiers, extractRequireSpecifiers, tokenizeJS } from './lexer.mjs';
-import { parseHtmlTagAttrs } from './html.mjs';
+import {
+  extractBoundDynamicImportSpecifiers,
+  extractImportSpecifiers,
+  extractRequireSpecifiers,
+  stripStyleCommentsPreserveStringsAndUrls,
+  tokenizeJS,
+} from './lexer.mjs';
+import { parseHtmlTagAttrs, scanHtmlTags } from './html.mjs';
 import { transformJsx } from '../tsx-compiler.mjs';
 import { loadWorkspace, resolveWorkspaceLibSpecifier, sameDiskPath } from './workspace.mjs';
 import {
@@ -127,6 +133,9 @@ function isAllowedImportSpecifier(
   isTypeOnly = false,
   workspace = null
 ) {
+  if (isExternalCdnUrl(spec)) {
+    return false;
+  }
   if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('/')) {
     return true;
   }
@@ -300,10 +309,7 @@ function stripCssVarCalls(css) {
 
 function auditStylesheetFile(source, relPath, violations, enforceTokensOverride = null) {
   const posix = toPosix(relPath);
-  // Strip block comments and SCSS line comments without breaking `https://` or `url(//...)`
-  const cleaned = source
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/(^|[\s;{}])\/\/[^\r\n]*/gm, '$1');
+  const cleaned = stripStyleCommentsPreserveStringsAndUrls(source);
 
   const importRe = /@import\s+(?:url\(\s*)?(['"])([^'"]+)\1/gi;
   let m;
@@ -348,7 +354,7 @@ function auditStylesheetFile(source, relPath, violations, enforceTokensOverride 
   }
 }
 
-const GLOBAL_SECURITY_OWNERS = new Set(['globalThis', 'window', 'self']);
+const GLOBAL_SECURITY_OWNERS = new Set(['globalThis', 'window', 'self', 'global']);
 const FORBIDDEN_DOM_SINK_PROPS = new Set(['innerHTML', 'outerHTML', 'insertAdjacentHTML', 'srcdoc']);
 const NON_EXPR_BEFORE_BRACKET = new Set([
   'return', 'throw', 'case', 'in', 'of', 'typeof', 'void', 'delete',
@@ -680,98 +686,99 @@ function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
 }
 
 function auditHtmlFile(html, relPath, importsMap, workspacePkgs, violations, workspace = null) {
-  const stripped = html.replace(/<!--[\s\S]*?-->/g, '');
+  for (const tag of scanHtmlTags(html)) {
+    if (tag.isClose) continue;
 
-  // 1. Audit all <script> tags: external src, importmap URLs, module & classic dynamic imports
-  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
-  let m;
-  while ((m = scriptRe.exec(stripped)) !== null) {
-    const attrs = parseHtmlTagAttrs(m[1]);
-    const inlineBody = m[2];
+    // 1. Audit all <script> tags: external src, importmap URLs, module & classic dynamic imports
+    if (tag.name === 'script') {
+      const attrs = parseHtmlTagAttrs(tag.rawAttrs);
+      const inlineBody = html.slice(tag.bodyStart, tag.bodyEnd);
 
-    if (attrs.src && isExternalCdnUrl(attrs.src)) {
-      violations.push({
-        type: 'external_cdn_asset',
-        file: relPath,
-        specifier: attrs.src,
-        message: `External CDN <script src="${attrs.src}"> is forbidden in ${relPath}`,
-      });
-    }
+      if (attrs.src && isExternalCdnUrl(attrs.src)) {
+        violations.push({
+          type: 'external_cdn_asset',
+          file: relPath,
+          specifier: attrs.src,
+          message: `External CDN <script src="${attrs.src}"> is forbidden in ${relPath}`,
+        });
+      }
 
-    const scriptType = (attrs.type || '').trim().toLowerCase();
-    if (scriptType === 'importmap') {
-      if (!inlineBody.trim()) continue;
-      try {
-        const parsed = JSON.parse(inlineBody);
-        const checkMap = (mapObj) => {
-          if (!mapObj || typeof mapObj !== 'object') return;
-          for (const target of Object.values(mapObj)) {
-            if (isExternalCdnUrl(target)) {
-              violations.push({
-                type: 'external_importmap_url',
-                file: relPath,
-                specifier: target,
-                message: `External CDN importmap URL "${target}" is forbidden in ${relPath}`,
-              });
+      const scriptType = (attrs.type || '').trim().toLowerCase();
+      if (scriptType === 'importmap') {
+        if (!inlineBody.trim()) continue;
+        try {
+          const parsed = JSON.parse(inlineBody);
+          const checkMap = (mapObj) => {
+            if (!mapObj || typeof mapObj !== 'object') return;
+            for (const target of Object.values(mapObj)) {
+              if (isExternalCdnUrl(target)) {
+                violations.push({
+                  type: 'external_importmap_url',
+                  file: relPath,
+                  specifier: target,
+                  message: `External CDN importmap URL "${target}" is forbidden in ${relPath}`,
+                });
+              }
+            }
+          };
+          checkMap(parsed?.imports);
+          if (parsed?.scopes && typeof parsed.scopes === 'object') {
+            for (const scopeMap of Object.values(parsed.scopes)) {
+              checkMap(scopeMap);
             }
           }
-        };
-        checkMap(parsed?.imports);
-        if (parsed?.scopes && typeof parsed.scopes === 'object') {
-          for (const scopeMap of Object.values(parsed.scopes)) {
-            checkMap(scopeMap);
+        } catch {
+          // Malformed importmap JSON ignored here
+        }
+        continue;
+      }
+
+      if (!inlineBody.trim()) continue;
+
+      const isModuleScript = scriptType === 'module';
+      const isClassicJsScript =
+        scriptType === '' ||
+        scriptType === 'text/javascript' ||
+        scriptType === 'application/javascript' ||
+        scriptType === 'text/ecmascript' ||
+        scriptType === 'application/ecmascript';
+
+      if (isModuleScript || isClassicJsScript) {
+        const specs = [
+          ...extractImportSpecifiers(inlineBody),
+          ...extractRequireSpecifiers(inlineBody),
+          ...extractBoundDynamicImportSpecifiers(inlineBody),
+        ];
+        for (const s of specs) {
+          if (!isAllowedImportSpecifier(s.specifier, importsMap, false, workspacePkgs, false, workspace)) {
+            violations.push({
+              type: 'unmapped_import',
+              file: relPath,
+              line: s.line,
+              specifier: s.specifier,
+              message: `Unmapped inline ${isModuleScript ? 'module' : 'script'} import "${s.specifier}" in ${relPath}`,
+            });
           }
         }
-      } catch {
-        // Malformed importmap JSON ignored here
+        auditJsSecurityTokens(inlineBody, relPath, false, violations);
       }
       continue;
     }
 
-    if (!inlineBody.trim()) continue;
-
-    const isModuleScript = scriptType === 'module';
-    const isClassicJsScript =
-      scriptType === '' ||
-      scriptType === 'text/javascript' ||
-      scriptType === 'application/javascript' ||
-      scriptType === 'text/ecmascript' ||
-      scriptType === 'application/ecmascript';
-
-    if (isModuleScript || isClassicJsScript) {
-      const specs = [
-        ...extractImportSpecifiers(inlineBody),
-        ...extractRequireSpecifiers(inlineBody),
-      ];
-      for (const s of specs) {
-        if (!isAllowedImportSpecifier(s.specifier, importsMap, false, workspacePkgs, false, workspace)) {
-          violations.push({
-            type: 'unmapped_import',
-            file: relPath,
-            line: s.line,
-            specifier: s.specifier,
-            message: `Unmapped inline ${isModuleScript ? 'module' : 'script'} import "${s.specifier}" in ${relPath}`,
-          });
-        }
-      }
-      auditJsSecurityTokens(inlineBody, relPath, false, violations);
+    // 2. Audit all <link> tags for external CDN hrefs
+    if (tag.name === 'link') {
+      const attrs = parseHtmlTagAttrs(tag.rawAttrs);
+      if (!attrs.href || !isExternalCdnUrl(attrs.href)) continue;
+      const relTokens = (attrs.rel || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+      const isNonResource = relTokens.length > 0 && relTokens.every((r) => NON_RESOURCE_LINK_RELS.has(r));
+      if (isNonResource) continue;
+      violations.push({
+        type: 'external_cdn_asset',
+        file: relPath,
+        specifier: attrs.href,
+        message: `External CDN <link href="${attrs.href}"> is forbidden in ${relPath}`,
+      });
     }
-  }
-
-  // 2. Audit all <link> tags for external CDN hrefs
-  const linkRe = /<link\b([^>]*)>/gi;
-  while ((m = linkRe.exec(stripped)) !== null) {
-    const attrs = parseHtmlTagAttrs(m[1]);
-    if (!attrs.href || !isExternalCdnUrl(attrs.href)) continue;
-    const relTokens = (attrs.rel || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const isNonResource = relTokens.length > 0 && relTokens.every((r) => NON_RESOURCE_LINK_RELS.has(r));
-    if (isNonResource) continue;
-    violations.push({
-      type: 'external_cdn_asset',
-      file: relPath,
-      specifier: attrs.href,
-      message: `External CDN <link href="${attrs.href}"> is forbidden in ${relPath}`,
-    });
   }
 }
 
@@ -865,7 +872,46 @@ function verifyVendoredLockfile(lockPath, lockRelPath, violations) {
   }
 }
 
-export function auditProject({ dir = '.', silent = false, workspace = null, graph = null, projectName = null } = {}) {
+function getViolationHint(v) {
+  if (!v || typeof v !== 'object') return null;
+  if (v.hint) return v.hint;
+  const spec = typeof v.specifier === 'string' ? v.specifier : '';
+  if (v.type === 'unmapped_import') {
+    if (spec === 'react' || spec === 'react-dom' || spec.startsWith('react/')) {
+      return 'Nulweld uses @nulweld/web (@Component, @Signal, @Computed, @Effect) instead of React.';
+    }
+    if (spec === 'zod' || spec === 'yup' || spec === 'class-validator' || spec === 'class-transformer') {
+      return 'Use @nulweld/schema (s.* and built-in class-validator/class-transformer decorators) instead.';
+    }
+    if (spec === 'typeorm' || spec === 'prisma' || spec === '@prisma/client' || spec === 'drizzle-orm') {
+      return 'Use @nulweld/orm (@Entity, @Column, DataSource, Repository, QueryBuilder) instead.';
+    }
+    if (spec.startsWith('@nestjs/')) {
+      return 'Use @nulweld/server (@Module, @Controller, @Injectable, @Get/@Post) instead of @nestjs/*.';
+    }
+    if (spec === 'axios') {
+      return 'Use createTypedClient() or createHttpClient() from @nulweld/http instead of axios.';
+    }
+    if (spec.startsWith('node:') || spec === '@nulweld/orm' || spec === '@nulweld/server' || spec === '@nulweld/admin' || spec === '@nulweld/devtools') {
+      return 'Browser/isomorphic files cannot import Node-only modules. Move shared DTOs/contracts to a runtime:isomorphic library in libs/.';
+    }
+    if (spec && !spec.startsWith('.') && !spec.startsWith('/')) {
+      return `Map "${spec}" in nulweld.json "imports" or vendor it with: nulweld add <source> --as ${spec}`;
+    }
+  }
+  if (v.type === 'boundary_app_to_app') {
+    return 'Extract shared DTOs, types, or utilities into a library with: nulweld g lib <name> --runtime isomorphic';
+  }
+  if (v.type === 'node_modules' || v.type === 'forbidden_lockfile') {
+    return 'Remove node_modules and external lockfiles; use zero-dep @nulweld/* APIs or "nulweld add" for SHA-256 vendoring.';
+  }
+  if (v.type === 'hardcoded_color' || v.type === 'raw_color') {
+    return 'Replace hardcoded colors with var(--...) tokens from @nulweld/styles/tokens.css so Light and Dark themes stay in sync.';
+  }
+  return null;
+}
+
+export function auditProject({ dir = '.', silent = false, json = false, workspace = null, graph = null, projectName = null } = {}) {
   const targetDir = path.resolve(process.cwd(), dir);
   const detectedRoot = findWorkspaceRoot(targetDir);
   const workspaceRoot = isPathInside(detectedRoot, targetDir) ? detectedRoot : targetDir;
@@ -885,17 +931,53 @@ export function auditProject({ dir = '.', silent = false, workspace = null, grap
     }
   }
 
-  let importsMap = {};
+  const importsMap = Object.create(null);
   const configCandidates = [path.join(workspaceRoot, 'nulweld.json')];
   if (!sameDiskPath(targetDir, workspaceRoot)) {
     configCandidates.push(path.join(targetDir, 'nulweld.json'));
   }
   for (const cfgPath of configCandidates) {
     if (fs.existsSync(cfgPath)) {
+      const cfgRel = toPosix(path.relative(workspaceRoot, cfgPath)) || 'nulweld.json';
       try {
         const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-        if (cfg?.imports && typeof cfg.imports === 'object') {
-          importsMap = { ...importsMap, ...cfg.imports };
+        if (cfg?.imports && typeof cfg.imports === 'object' && !Array.isArray(cfg.imports)) {
+          for (const [specKey, target] of Object.entries(cfg.imports)) {
+            if (specKey === '__proto__' || specKey === 'constructor' || specKey === 'prototype') continue;
+            if (isExternalCdnUrl(target)) {
+              violations.push({
+                type: 'external_importmap_url',
+                file: cfgRel,
+                specifier: target,
+                message: `External CDN importmap URL "${target}" for "${specKey}" is forbidden in ${cfgRel}`,
+              });
+              continue;
+            }
+            importsMap[specKey] = target;
+          }
+        }
+        if (cfg?.scopes && typeof cfg.scopes === 'object' && !Array.isArray(cfg.scopes)) {
+          for (const [scopeKey, scopeMap] of Object.entries(cfg.scopes)) {
+            if (isExternalCdnUrl(scopeKey)) {
+              violations.push({
+                type: 'external_importmap_url',
+                file: cfgRel,
+                specifier: scopeKey,
+                message: `External CDN importmap scope "${scopeKey}" is forbidden in ${cfgRel}`,
+              });
+            }
+            if (!scopeMap || typeof scopeMap !== 'object' || Array.isArray(scopeMap)) continue;
+            for (const [specKey, target] of Object.entries(scopeMap)) {
+              if (isExternalCdnUrl(target)) {
+                violations.push({
+                  type: 'external_importmap_url',
+                  file: cfgRel,
+                  specifier: target,
+                  message: `External CDN scoped importmap URL "${target}" for "${specKey}" is forbidden in ${cfgRel}`,
+                });
+              }
+            }
+          }
         }
       } catch {
         // Malformed nulweld.json already reported above via loadWorkspace
@@ -1037,8 +1119,11 @@ export function auditProject({ dir = '.', silent = false, workspace = null, grap
             scanSource = rawSource;
           }
         }
-        const specs = extractImportSpecifiers(scanSource);
-        specs.push(...extractRequireSpecifiers(scanSource));
+        const specs = [
+          ...extractImportSpecifiers(scanSource),
+          ...extractRequireSpecifiers(scanSource),
+          ...extractBoundDynamicImportSpecifiers(scanSource),
+        ];
         const isOfficialPackageRuntimeFile =
           /^packages\/[^/]+\//.test(relPath) &&
           !isClientSubdir(relPath) &&
@@ -1048,6 +1133,7 @@ export function auditProject({ dir = '.', silent = false, workspace = null, grap
           if (
             isOfficialPackageRuntimeFile &&
             !s.typeOnly &&
+            !(s.boundFrom && isNodeFile) &&
             s.specifier.startsWith('@nulweld/') &&
             !(relPath === 'packages/server/register.mjs' && s.specifier === '@nulweld/cli/tsx-compiler.mjs')
           ) {
@@ -1105,8 +1191,29 @@ export function auditProject({ dir = '.', silent = false, workspace = null, grap
     }
   }
 
+  for (const v of violations) {
+    const hint = getViolationHint(v);
+    if (hint && !v.hint) {
+      v.hint = hint;
+    }
+  }
+
   const ok = violations.length === 0;
-  if (!silent) {
+  if (json && !silent) {
+    process.stdout.write(
+      JSON.stringify(
+        {
+          ok,
+          filesScanned,
+          manifestsChecked,
+          violationCount: violations.length,
+          violations,
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+  } else if (!silent) {
     if (ok) {
       const c = createStyler(supportsColor({ stream: process.stdout }));
       console.log(
@@ -1145,6 +1252,9 @@ export function auditProject({ dir = '.', silent = false, workspace = null, grap
       );
       for (const v of violations) {
         console.error(`  ${c.red(GLYPHS.err)} ${c.yellow(`[${v.type}]`)} ${v.message}`);
+        if (v.hint) {
+          console.error(`    ${c.dim(GLYPHS.arrow)} ${c.cyan(v.hint)}`);
+        }
       }
       console.error('');
     }

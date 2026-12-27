@@ -86,7 +86,7 @@ export class SiteHeader extends Component {
                 </Link>
                 <Link to="/components" class="nw-nav-link" activeClass="nw-nav-link--active">
                   <span>{t('SITE.NAV_COMPONENTS')}</span>
-                  <RcBadge status="primary" variant="outline" size="sm">30</RcBadge>
+                  <RcBadge status="primary" variant="outline" size="sm">38</RcBadge>
                 </Link>
                 <Link to="/playground" class="nw-nav-link" activeClass="nw-nav-link--active">
                   <span>{t('SITE.NAV_PLAYGROUND')}</span>
@@ -187,7 +187,7 @@ export class SiteHeader extends Component {
                 <Link to="/components" class="nw-mobile-link" activeClass="nw-mobile-link--active">
                   <RcIcon name="cube" size="16px" />
                   <span>{t('SITE.NAV_COMPONENTS')}</span>
-                  <RcBadge status="primary" size="sm">30</RcBadge>
+                  <RcBadge status="primary" size="sm">38</RcBadge>
                 </Link>
                 <Link to="/playground" class="nw-mobile-link" activeClass="nw-mobile-link--active">
                   <RcIcon name="zap" size="16px" />

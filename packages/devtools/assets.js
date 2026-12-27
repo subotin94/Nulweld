@@ -123,10 +123,40 @@ export function safeSerializeJson(value) {
  */
 function extractRawPathOnly(rawUrl) {
   const s = String(rawUrl || '').split(/[?#]/, 1)[0];
-  if (s.startsWith('http://') || s.startsWith('https://')) {
-    return s.replace(/^https?:\/\/[^/?#]+/, '') || '/';
+  if (/^https?:\/\//i.test(s)) {
+    return s.replace(/^https?:\/\/[^/?#]+/i, '') || '/';
   }
   return s;
+}
+
+/**
+ * Evaluate RFC 9110 §13.1.2 `If-None-Match` weak comparison against `currentEtag`
+ * (supporting `*`, weak `W/"..."`, strong `"..."`, and comma-separated ETag lists).
+ * @param {string | null | undefined} ifNoneMatchHeader
+ * @param {string} currentEtag
+ * @returns {boolean}
+ */
+function matchesIfNoneMatch(ifNoneMatchHeader, currentEtag) {
+  if (!ifNoneMatchHeader || typeof ifNoneMatchHeader !== 'string') return false;
+  const trimmed = ifNoneMatchHeader.trim();
+  if (!trimmed) return false;
+  if (trimmed === '*') return true;
+  const currentOpaque = currentEtag.replace(/^W\//, '');
+  let start = 0;
+  let inQuotes = false;
+  for (let i = 0; i <= trimmed.length; i++) {
+    const ch = i < trimmed.length ? trimmed[i] : ',';
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (ch === ',' && !inQuotes) {
+      const token = trimmed.slice(start, i).trim();
+      start = i + 1;
+      if (/^(?:W\/)?"[^"]*"$/.test(token) && token.replace(/^W\//, '') === currentOpaque) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -430,7 +460,7 @@ export async function serveDevToolsAssetResponse(ctx, rawSubPath, scopeMap = ASS
   headers.set('x-content-type-options', 'nosniff');
 
   const ifNoneMatch = ctx?.request?.headers?.get?.('if-none-match');
-  if (ifNoneMatch && ifNoneMatch === etag) {
+  if (matchesIfNoneMatch(ifNoneMatch, etag)) {
     return new Response(null, { status: 304, headers });
   }
 

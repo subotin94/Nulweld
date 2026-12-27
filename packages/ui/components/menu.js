@@ -20,6 +20,23 @@ import { RcIcon } from './icon.js';
 const MenuCloseContext = createContext(/** @type {(() => void) | null} */ (null));
 
 /**
+ * Parse a numeric or pixel-length `minWidth` prop for overlay viewport clamping.
+ * @param {any} raw
+ * @returns {number}
+ */
+function parseOverlayMinWidth(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return raw;
+  if (typeof raw === 'string') {
+    const m = /^(\d+(?:\.\d+)?)(?:px)?$/i.exec(raw.trim());
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n >= 0) return n;
+    }
+  }
+  return 160;
+}
+
+/**
  * 1:1 Resolve `<rc-menu-separator>` horizontal divider.
  */
 export function RcMenuSeparator(props = {}) {
@@ -130,6 +147,7 @@ export class RcMenu extends Component {
   isDisabledSignal = computed(() => this._isDisabled());
   isOpenSignal = computed(() => this.open.value && !this.isDisabledSignal.value);
   alignSignal = computed(() => (this.props || {}).align ?? 'start');
+  minWidthSignal = computed(() => parseOverlayMinWidth((this.props || {}).minWidth ?? 160));
 
   _isDisabled() {
     const props = this.props || {};
@@ -207,12 +225,16 @@ export class RcMenu extends Component {
     });
     const disposePosition = effect(() => {
       const align = this.alignSignal.value;
+      const minW = this.minWidthSignal.value;
       if (!this.isOpenSignal.value) {
         this.overlayStyle.value = null;
         return;
       }
       const updatePos = () => {
-        this.overlayStyle.value = computeFixedOverlayStyle(this.triggerWrapRef.current, { align });
+        this.overlayStyle.value = computeFixedOverlayStyle(this.triggerWrapRef.current, {
+          align,
+          minWidth: minW,
+        });
       };
       updatePos();
       if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -356,6 +378,7 @@ export class RcMenu extends Component {
           'aria-haspopup': 'menu',
           'aria-expanded': isOpen ? 'true' : 'false',
           'aria-controls': isOpen ? menuPanelId : undefined,
+          ...(isDisabled ? { disabled: true, 'aria-disabled': 'true' } : {}),
         })
       : trigger;
 

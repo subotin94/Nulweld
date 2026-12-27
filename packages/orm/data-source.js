@@ -112,27 +112,32 @@ export class DataSource {
           foreignKeys: options.foreignKeys,
           busyTimeoutMs: options.busyTimeoutMs,
           maxCachedStatements: options.maxCachedStatements,
+          acquireTimeoutMs: options.acquireTimeoutMs ?? options.pool?.acquireTimeoutMs,
         });
       case 'postgres':
         return createPostgresDriver({
           url: options.url,
           host: options.host,
           port: options.port,
+          socketPath: options.socketPath,
           database: options.database,
           user: options.user ?? options.username,
           password: options.password,
           ssl: options.ssl,
           connectTimeoutMs: options.connectTimeoutMs,
+          cancelGraceMs: options.cancelGraceMs,
           applicationName: options.applicationName,
           typeParsers: options.typeParsers,
           keepAlive: options.keepAlive,
           ...(options.pool || {}),
+          acquireTimeoutMs: options.pool?.acquireTimeoutMs ?? options.acquireTimeoutMs,
         });
       case 'mysql':
         return createMysqlDriver({
           url: options.url,
           host: options.host,
           port: options.port,
+          socketPath: options.socketPath,
           database: options.database,
           user: options.user ?? options.username,
           password: options.password,
@@ -140,8 +145,10 @@ export class DataSource {
           connectTimeoutMs: options.connectTimeoutMs,
           allowPublicKeyRetrieval: options.allowPublicKeyRetrieval,
           charset: options.charset,
+          timezone: options.timezone,
           keepAlive: options.keepAlive,
           ...(options.pool || {}),
+          acquireTimeoutMs: options.pool?.acquireTimeoutMs ?? options.acquireTimeoutMs,
         });
       case 'custom':
         throw new OrmError('DataSource with type: "custom" requires a `driver` instance.');

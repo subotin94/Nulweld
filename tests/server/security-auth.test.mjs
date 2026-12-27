@@ -15,6 +15,7 @@ import {
   bodyParser,
   cors,
   createServer,
+  csrf,
   defineController,
   defineModule,
   getSignedCookie,
@@ -343,6 +344,177 @@ describe('@nulweld/server Security Middleware & AuthModule', () => {
       assert.equal((await app.fetch('/api/secured/nuke', { method: 'DELETE', headers })).status, 403);
     } finally {
       await app.close();
+    }
+  });
+
+  it('enforces csrf() fail-closed default requireOrigin, lazy _csrf form/JSON body parsing, and schemeful allowSameSite [H-2]', async () => {
+    const FormCtrl = defineController('/csrf', {
+      setup() {
+        return {
+          get: route.get('/', () => ({ ok: true })),
+          post: route.post('/submit', (ctx) => ({ ok: true, body: ctx.body })),
+        };
+      },
+    });
+
+    // 1. Default csrf() without secret fails CLOSED when Origin/Referer/Sec-Fetch-Site are all absent
+    const defaultApp = await createServer(defineModule({ name: 'CsrfDefaultApp', controllers: [FormCtrl] }), { accessLog: false });
+    defaultApp.use(csrf());
+    try {
+      const noOrigin = await defaultApp.fetch('https://api.example.com/csrf/submit', { method: 'POST', json: { a: 1 } });
+      assert.equal(noOrigin.status, 403);
+
+      const sameOrigin = await defaultApp.fetch('https://api.example.com/csrf/submit', {
+        method: 'POST',
+        headers: { origin: 'https://api.example.com' },
+        json: { a: 1 },
+      });
+      assert.equal(sameOrigin.status, 200);
+
+      const sameOriginFetchSite = await defaultApp.fetch('https://api.example.com/csrf/submit', {
+        method: 'POST',
+        headers: { 'sec-fetch-site': 'same-origin' },
+        json: { a: 1 },
+      });
+      assert.equal(sameOriginFetchSite.status, 200);
+    } finally {
+      await defaultApp.close();
+    }
+
+    // 2. csrf({ secret }) lazily parses _csrf from urlencoded form AND JSON bodies without prior bodyParser()
+    const secret = 'super-secret-csrf-hmac-key-0123456789';
+    const csrfTokenMw = csrf({ secret });
+    const tokenApp = await createServer(defineModule({ name: 'CsrfTokenApp', controllers: [FormCtrl] }), { accessLog: false });
+    tokenApp.use(csrfTokenMw);
+    try {
+      const token = csrfTokenMw.generateToken();
+
+      // URL-encoded form body with _csrf
+      const formOk = await tokenApp.fetch('https://api.example.com/csrf/submit', {
+        method: 'POST',
+        headers: {
+          origin: 'https://api.example.com',
+          cookie: `csrf-token=${encodeURIComponent(token)}`,
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({ _csrf: token, title: 'Quarterly Report' }).toString(),
+      });
+      assert.equal(formOk.status, 200);
+      assert.deepEqual(await formOk.json(), {
+        ok: true,
+        body: { _csrf: token, title: 'Quarterly Report' },
+      });
+
+      // JSON body with _csrf (and cached ctx.body passed to handler)
+      const jsonOk = await tokenApp.fetch('https://api.example.com/csrf/submit', {
+        method: 'POST',
+        headers: {
+          origin: 'https://api.example.com',
+          cookie: `csrf-token=${encodeURIComponent(token)}`,
+        },
+        json: { _csrf: token, count: 5 },
+      });
+      assert.equal(jsonOk.status, 200);
+      assert.deepEqual(await jsonOk.json(), { ok: true, body: { _csrf: token, count: 5 } });
+
+      // Wrong _csrf in form body -> 403
+      const formBad = await tokenApp.fetch('https://api.example.com/csrf/submit', {
+        method: 'POST',
+        headers: {
+          origin: 'https://api.example.com',
+          cookie: `csrf-token=${encodeURIComponent(token)}`,
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({ _csrf: 'forged.token', title: 'Evil' }).toString(),
+      });
+      assert.equal(formBad.status, 403);
+
+      // Malformed JSON body -> 400 cleanly (never unhandled 500)
+      const malformedJson = await tokenApp.fetch('https://api.example.com/csrf/submit', {
+        method: 'POST',
+        headers: {
+          origin: 'https://api.example.com',
+          cookie: `csrf-token=${encodeURIComponent(token)}`,
+          'content-type': 'application/json',
+        },
+        body: '{invalid-json',
+      });
+      assert.equal(malformedJson.status, 400);
+    } finally {
+      await tokenApp.close();
+    }
+
+    // 3. csrf({ allowSameSite: true }) works with real browser Origin + Sec-Fetch-Site: same-site while blocking downgrade/null/spoof
+    const sameSiteApp = await createServer(defineModule({ name: 'CsrfSameSiteApp', controllers: [FormCtrl] }), { accessLog: false });
+    sameSiteApp.use(csrf({ allowSameSite: true }));
+    try {
+      // Valid same-site subdomain over matching https: scheme -> 200
+      const validSubdomain = await sameSiteApp.fetch('https://api.example.com/csrf/submit', {
+        method: 'POST',
+        headers: {
+          origin: 'https://app.example.com',
+          'sec-fetch-site': 'same-site',
+        },
+        json: { ok: 1 },
+      });
+      assert.equal(validSubdomain.status, 200);
+
+      // Valid same-site different port on localhost over matching http: scheme -> 200
+      const validPort = await sameSiteApp.fetch('http://localhost:3000/csrf/submit', {
+        method: 'POST',
+        headers: {
+          origin: 'http://localhost:4200',
+          'sec-fetch-site': 'same-site',
+        },
+        json: { ok: 2 },
+      });
+      assert.equal(validPort.status, 200);
+
+      // Scheme downgrade http: -> https: MUST be rejected -> 403
+      const schemeDowngrade = await sameSiteApp.fetch('https://api.example.com/csrf/submit', {
+        method: 'POST',
+        headers: {
+          origin: 'http://app.example.com',
+          'sec-fetch-site': 'same-site',
+        },
+        json: { ok: 3 },
+      });
+      assert.equal(schemeDowngrade.status, 403);
+
+      // Origin: null MUST be rejected even with Sec-Fetch-Site: same-site -> 403
+      const nullOrigin = await sameSiteApp.fetch('https://api.example.com/csrf/submit', {
+        method: 'POST',
+        headers: {
+          origin: 'null',
+          'sec-fetch-site': 'same-site',
+        },
+        json: { ok: 4 },
+      });
+      assert.equal(nullOrigin.status, 403);
+
+      // Referer with null origin (data:) MUST be rejected -> 403
+      const nullReferer = await sameSiteApp.fetch('https://api.example.com/csrf/submit', {
+        method: 'POST',
+        headers: {
+          referer: 'data:text/html,hi',
+          'sec-fetch-site': 'same-site',
+        },
+        json: { ok: 5 },
+      });
+      assert.equal(nullReferer.status, 403);
+
+      // Cross-site Origin spoofed with Sec-Fetch-Site: same-site MUST be rejected -> 403
+      const spoofedDomain = await sameSiteApp.fetch('https://api.example.com/csrf/submit', {
+        method: 'POST',
+        headers: {
+          origin: 'https://evil.org',
+          'sec-fetch-site': 'same-site',
+        },
+        json: { ok: 6 },
+      });
+      assert.equal(spoofedDomain.status, 403);
+    } finally {
+      await sameSiteApp.close();
     }
   });
 });

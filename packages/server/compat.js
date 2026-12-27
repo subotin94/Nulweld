@@ -112,28 +112,91 @@ function hasUnboundedQuantifier(raw) {
 }
 
 /**
+ * Parse a single regex atom (literal char or escape) for slash-match analysis.
+ * @param {string} raw
+ * @param {number} idx
+ * @returns {{ code: number, nextIdx: number, isSlashClass: boolean }}
+ */
+function parseRegexAtom(raw, idx) {
+  if (raw[idx] === '\\' && idx + 1 < raw.length) {
+    const esc = raw[idx + 1];
+    if (esc === 'x' && idx + 3 < raw.length && /^[0-9a-fA-F]{2}$/.test(raw.slice(idx + 2, idx + 4))) {
+      return { code: parseInt(raw.slice(idx + 2, idx + 4), 16), nextIdx: idx + 4, isSlashClass: false };
+    }
+    if (esc === 'u' && idx + 5 < raw.length && /^[0-9a-fA-F]{4}$/.test(raw.slice(idx + 2, idx + 6))) {
+      return { code: parseInt(raw.slice(idx + 2, idx + 6), 16), nextIdx: idx + 6, isSlashClass: false };
+    }
+    if (esc === 'S' || esc === 'D' || esc === 'W') {
+      return { code: -1, nextIdx: idx + 2, isSlashClass: true };
+    }
+    if (esc === 's' || esc === 'd' || esc === 'w') {
+      return { code: -1, nextIdx: idx + 2, isSlashClass: false };
+    }
+    return { code: esc.charCodeAt(0), nextIdx: idx + 2, isSlashClass: false };
+  }
+  return { code: raw.charCodeAt(idx), nextIdx: idx + 1, isSlashClass: false };
+}
+
+/**
  * Detect whether a custom regex fragment could match `/` (making slash-delimited repetition unsafe).
+ * Inspects character classes (`[a/]`, `[.-0]`, `[^a]`), shorthand classes (`\S`, `\D`, `\W`),
+ * hex/unicode escapes (`\x2f`, `\u002f`), `.`, and literal `/`.
  * @param {string} raw
  * @returns {boolean}
  */
 function canPatternMatchSlash(raw) {
-  let inCharClass = false;
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
     if (ch === '\\' && i + 1 < raw.length) {
-      if (raw[i + 1] === '/') return true;
-      i++;
+      const atom = parseRegexAtom(raw, i);
+      if (atom.code === 47 || atom.isSlashClass) return true;
+      i = atom.nextIdx - 1;
       continue;
     }
-    if (ch === '[' && !inCharClass) {
-      inCharClass = true;
+    if (ch === '[') {
+      let j = i + 1;
+      let negated = false;
+      if (j < raw.length && raw[j] === '^') {
+        negated = true;
+        j++;
+      }
+      let mentionsSlash = false;
+      let closed = false;
+      while (j < raw.length) {
+        if (raw[j] === ']') {
+          closed = true;
+          break;
+        }
+        const atom = parseRegexAtom(raw, j);
+        if (atom.code === 47 || atom.isSlashClass) {
+          mentionsSlash = true;
+        }
+        if (
+          atom.code !== -1 &&
+          raw[atom.nextIdx] === '-' &&
+          atom.nextIdx + 1 < raw.length &&
+          raw[atom.nextIdx + 1] !== ']'
+        ) {
+          const endAtom = parseRegexAtom(raw, atom.nextIdx + 1);
+          if (endAtom.code !== -1 && atom.code <= 47 && endAtom.code >= 47) {
+            mentionsSlash = true;
+          }
+          if (endAtom.isSlashClass) {
+            mentionsSlash = true;
+          }
+          j = endAtom.nextIdx;
+        } else {
+          j = atom.nextIdx;
+        }
+      }
+      if (!closed) return true;
+      if (negated ? !mentionsSlash : mentionsSlash) {
+        return true;
+      }
+      i = j;
       continue;
     }
-    if (ch === ']' && inCharClass) {
-      inCharClass = false;
-      continue;
-    }
-    if (!inCharClass && (ch === '.' || ch === '/')) {
+    if (ch === '.' || ch === '/') {
       return true;
     }
   }
@@ -181,6 +244,9 @@ function compilePathnamePattern(pathnamePattern) {
         i++;
         while (i < src.length && depth > 0) {
           if (src[i] === '\\') {
+            if (i + 1 >= src.length) {
+              throw new TypeError(`Unterminated escape in URLPattern: "${pathnamePattern}"`);
+            }
             i += 2;
             continue;
           }
@@ -189,6 +255,9 @@ function compilePathnamePattern(pathnamePattern) {
           else if (!inCharClass && src[i] === '(') depth++;
           else if (!inCharClass && src[i] === ')') depth--;
           i++;
+        }
+        if (depth !== 0) {
+          throw new TypeError(`Unclosed "(" in URLPattern: "${pathnamePattern}"`);
         }
         pattern = toNonCapturingGroups(src.slice(start, i - 1));
         isCustom = true;
@@ -265,6 +334,9 @@ function compilePathnamePattern(pathnamePattern) {
       i++;
       while (i < src.length && depth > 0) {
         if (src[i] === '\\') {
+          if (i + 1 >= src.length) {
+            throw new TypeError(`Unterminated escape in URLPattern: "${pathnamePattern}"`);
+          }
           i += 2;
           continue;
         }
@@ -273,6 +345,9 @@ function compilePathnamePattern(pathnamePattern) {
         else if (!inCharClass && src[i] === '(') depth++;
         else if (!inCharClass && src[i] === ')') depth--;
         i++;
+      }
+      if (depth !== 0) {
+        throw new TypeError(`Unclosed "(" in URLPattern: "${pathnamePattern}"`);
       }
       const inner = toNonCapturingGroups(src.slice(start, i - 1));
       groups.push(String(wildcardCount++));

@@ -996,4 +996,235 @@ describe('@nulweld/schema — class-validator / class-transformer DTOs', () => {
     assert.equal(bothRes.city, 'Berlin');
     assert.equal(bothRes.handle, 'alice');
   });
+
+  it('[H-8] strips/rejects nested forbidden keys in plainToInstance & validateSync, enforces forbidNonWhitelisted on @Exclude() nested DTOs, and resists forged own constructor', async () => {
+    // 1. Direct plainToInstance strips nested __proto__/constructor/prototype in @IsObject() & untyped arrays/objects by default
+    const poisonedMeta = JSON.parse('{"nested":{"__proto__":{"polluted":true},"ok":1},"arr":[{"constructor":{"bad":1},"x":2}]}');
+    const dto = plainToInstance(CreateOrderDto, validOrderPayload({ metadata: poisonedMeta }));
+    assert.equal(({}).polluted, undefined);
+    assert.equal(Object.prototype.hasOwnProperty.call(dto.metadata.nested, '__proto__'), false);
+    assert.equal(dto.metadata.nested.ok, 1);
+    assert.equal(Object.prototype.hasOwnProperty.call(dto.metadata.arr[0], 'constructor'), false);
+    assert.equal(dto.metadata.arr[0].x, 2);
+
+    // Direct plainToInstance with forbidNonWhitelisted: true throws forbidden_key with exact nested path
+    assert.throws(
+      () =>
+        plainToInstance(
+          CreateOrderDto,
+          validOrderPayload({ metadata: JSON.parse('{"deep":{"__proto__":{"p":1}}}') }),
+          { forbidNonWhitelisted: true },
+        ),
+      (err) =>
+        err instanceof SchemaValidationError &&
+        err.issues.some((i) => i.code === 'forbidden_key' && i.path.join('.') === 'metadata.deep.__proto__'),
+    );
+
+    // 2. Direct validateSync / validateOrReject reports forbidden_key on nested plain objects/arrays (e.g. @IsObject() / @IsArray())
+    const directOrder = plainToInstance(CreateOrderDto, validOrderPayload());
+    directOrder.metadata = JSON.parse('{"nested":{"__proto__":{"p":1}}}');
+    directOrder.tags = [JSON.parse('{"prototype":{"p":1}}')];
+    await assert.rejects(
+      () => validateOrReject(directOrder),
+      (err) => {
+        assert.ok(err instanceof SchemaValidationError);
+        assert.ok(
+          err.issues.some((i) => i.code === 'forbidden_key' && i.path.join('.') === 'metadata.nested.__proto__'),
+          `expected metadata.nested.__proto__, got ${JSON.stringify(err.issues)}`,
+        );
+        assert.ok(
+          err.issues.some((i) => i.code === 'forbidden_key' && i.path.join('.') === 'tags.0.prototype'),
+          `expected tags.0.prototype, got ${JSON.stringify(err.issues)}`,
+        );
+        return true;
+      },
+    );
+
+    // 3. forbidNonWhitelisted: true is NOT bypassed on @ValidateNested() when child DTO has class-level @Exclude()
+    class EnvelopeDto {
+      user;
+      users;
+    }
+    ValidateNested()(EnvelopeDto.prototype, 'user');
+    Type(() => PublicUserDto)(EnvelopeDto.prototype, 'user');
+    IsOptional()(EnvelopeDto.prototype, 'users');
+    ValidateNested({ each: true })(EnvelopeDto.prototype, 'users');
+    Type(() => PublicUserDto)(EnvelopeDto.prototype, 'users');
+
+    const env = new EnvelopeDto();
+    env.user = {
+      id: '550e8400-e29b-41d4-a716-446655440000',
+      user_email: 'alice@example.com',
+      rogueKey: 'injected',
+      passwordHash: 'should-not-pass',
+    };
+    env.users = [
+      {
+        id: '550e8400-e29b-41d4-a716-446655440000',
+        user_email: 'bob@example.com',
+        extraItemKey: 123,
+      },
+    ];
+
+    const envErrs = validateSync(env, { forbidNonWhitelisted: true });
+    const userErr = envErrs.find((e) => e.property === 'user');
+    assert.ok(userErr, 'expected nested user whitelist errors');
+    assert.ok(userErr.children.some((c) => c.property === 'rogueKey' && c.constraints.whitelistValidation));
+    assert.ok(userErr.children.some((c) => c.property === 'passwordHash' && c.constraints.whitelistValidation));
+
+    const usersErr = envErrs.find((e) => e.property === 'users');
+    assert.ok(usersErr, 'expected nested users whitelist errors');
+    assert.ok(
+      usersErr.children[0]?.children.some((c) => c.property === 'extraItemKey' && c.constraints.whitelistValidation),
+    );
+
+    // Valid nested @Exclude() DTO with @Expose({ name: 'user_email' }) passes forbidNonWhitelisted: true
+    const cleanEnv = new EnvelopeDto();
+    cleanEnv.user = { id: '550e8400-e29b-41d4-a716-446655440000', user_email: 'alice@example.com' };
+    assert.deepEqual(validateSync(cleanEnv, { forbidNonWhitelisted: true }), []);
+
+    // 4. Forged own `constructor` property cannot hijack DTO metadata in instanceToPlain() or validateSync()
+    const secret = new SecretHolderDto();
+    secret.username = 'alice';
+    secret.password = 'top-secret';
+    secret.apiSecret = 'sk_live_secret';
+    Object.defineProperty(secret, 'constructor', { value: Object, enumerable: true, configurable: true });
+
+    const serialized = instanceToPlain(secret);
+    assert.equal(serialized.username, 'alice');
+    assert.equal('password' in serialized, false, 'forged own constructor must not leak @Exclude() password');
+    assert.equal('apiSecret' in serialized, false, 'forged own constructor must not leak @Exclude(toPlainOnly) apiSecret');
+    assert.equal(Object.prototype.hasOwnProperty.call(serialized, 'constructor'), false);
+
+    // validateSync still resolves SecretHolderDto via Object.getPrototypeOf() AND reports forbidden_key for constructor
+    const badSecret = new SecretHolderDto();
+    badSecret.username = 12345;
+    Object.defineProperty(badSecret, 'constructor', { value: Object, enumerable: true, configurable: true });
+    const forgedErrs = validateSync(badSecret);
+    assert.ok(forgedErrs.some((e) => e.property === 'constructor' && e.constraints.forbidden_key));
+    assert.ok(forgedErrs.some((e) => e.property === 'username' && e.constraints.isString));
+  });
+
+  it('[M-13] respects @Exclude in classToSchema/validateSync/forbidNonWhitelisted, subclass @IsOptional override, @Expose aliases in pick/omit/partial, and strict @IsUUID versions', () => {
+    // 1. @Exclude() respected in classToSchema shape/toJsonSchema, allowedKeys, and validateSync
+    const pubSchema = classToSchema(PublicUserDto);
+    assert.deepEqual(Object.keys(pubSchema.shape).sort(), ['email', 'id']);
+    const pubJs = pubSchema.toJsonSchema();
+    assert.equal('passwordHash' in pubJs.properties, false);
+    assert.equal('role' in pubJs.properties, false);
+    assert.deepEqual([...pubJs.required].sort(), ['email', 'id']);
+
+    // Parsing valid PublicUserDto succeeds without supplying excluded passwordHash or group-only role
+    const pubParsed = pubSchema.parse({
+      id: '550e8400-e29b-41d4-a716-446655440000',
+      user_email: '  Alice@Example.com ',
+    });
+    assert.ok(pubParsed instanceof PublicUserDto);
+    assert.equal(pubParsed.email, 'alice@example.com');
+    assert.equal(pubParsed.passwordHash, undefined);
+
+    // Strict mode rejects excluded fields (`passwordHash`, `role` outside admin group)
+    assert.equal(
+      pubSchema.strict().safeParse({
+        id: '550e8400-e29b-41d4-a716-446655440000',
+        user_email: 'alice@example.com',
+        passwordHash: 'evil',
+      }).ok,
+      false,
+    );
+
+    // With groups: ['admin'], role is included in shape/toJsonSchema while passwordHash stays excluded
+    const pubAdminSchema = classToSchema(PublicUserDto, { groups: ['admin'] });
+    assert.deepEqual(Object.keys(pubAdminSchema.shape).sort(), ['email', 'id', 'role']);
+
+    // Property-level @Exclude() on SecretHolderDto excluded from shape & validateSync, while toPlainOnly stays included
+    const secretSchema = classToSchema(SecretHolderDto);
+    assert.equal('password' in secretSchema.shape, false);
+    assert.equal('apiSecret' in secretSchema.shape, true);
+    const secretParsed = secretSchema.parse({ username: 'alice', apiSecret: 'sk_123' });
+    assert.equal(secretParsed.username, 'alice');
+    assert.equal(secretParsed.apiSecret, 'sk_123');
+    assert.equal(secretSchema.strict().safeParse({ username: 'alice', password: 'raw' }).ok, false);
+
+    // 2. Unconditional subclass @IsOptional() clears inherited parent @IsDefined()
+    class ParentDefinedDto {
+      code;
+    }
+    IsDefined()(ParentDefinedDto.prototype, 'code');
+    IsString()(ParentDefinedDto.prototype, 'code');
+
+    class ChildOptionalDto extends ParentDefinedDto {}
+    IsOptional()(ChildOptionalDto.prototype, 'code');
+
+    assert.equal(validateSync(plainToInstance(ParentDefinedDto, {})).length, 1);
+    assert.deepEqual(validateSync(plainToInstance(ChildOptionalDto, {})), []);
+    assert.equal(classToSchema(ChildOptionalDto).safeParse({}).ok, true);
+    assert.equal(classToSchema(ChildOptionalDto).toJsonSchema().required?.includes('code') ?? false, false);
+    // Parent metadata untouched
+    assert.equal(classToSchema(ParentDefinedDto).safeParse({}).ok, false);
+
+    // 3. ClassObjectSchema.pick()/omit()/partial()/required() resolve @Expose({ name }) aliases in this.shape
+    const pickedByAlias = pubSchema.pick(['user_email']);
+    assert.deepEqual(Object.keys(pickedByAlias.shape), ['email']);
+    assert.deepEqual(Object.keys(pickedByAlias.toJsonSchema().properties), ['email']);
+    assert.equal(pickedByAlias.parse({ user_email: 'a@b.com' }).email, 'a@b.com');
+
+    const omittedByAlias = pubSchema.omit(['user_email']);
+    assert.deepEqual(Object.keys(omittedByAlias.shape), ['id']);
+    assert.equal('email' in omittedByAlias.toJsonSchema().properties, false);
+
+    const partialByAlias = pubSchema.partial(['user_email']);
+    assert.equal(partialByAlias.shape.email.isOptional(), true);
+    assert.equal(partialByAlias.shape.id.isOptional(), false);
+    assert.equal(partialByAlias.toJsonSchema().required.includes('email'), false);
+    assert.equal(partialByAlias.required(['user_email']).shape.email.isOptional(), false);
+
+    // 4. @IsUUID supports versions '1'..'8' & 'all' and throws RangeError on invalid versions
+    class UuidVersionsDto {
+      v1;
+      v6;
+      v8;
+    }
+    IsUUID('1')(UuidVersionsDto.prototype, 'v1');
+    IsUUID(6)(UuidVersionsDto.prototype, 'v6');
+    IsUUID('8')(UuidVersionsDto.prototype, 'v8');
+    assert.deepEqual(
+      validateSync(
+        plainToInstance(UuidVersionsDto, {
+          v1: '6ba7b810-9dad-11d1-80b4-00c04fd430c8',
+          v6: '1ec9414c-232a-6b00-b3c8-9f6bdeced846',
+          v8: '320c3d4d-cc00-875b-8ec9-32d5f69181c0',
+        }),
+      ),
+      [],
+    );
+    assert.equal(
+      validateSync(
+        plainToInstance(UuidVersionsDto, {
+          v1: '550e8400-e29b-41d4-a716-446655440000', // v4, not v1
+          v6: '550e8400-e29b-41d4-a716-446655440000',
+          v8: '550e8400-e29b-41d4-a716-446655440000',
+        }),
+      ).length,
+      3,
+    );
+    assert.throws(() => IsUUID('9'), RangeError);
+    assert.throws(() => IsUUID('v4'), RangeError);
+
+    // 5. @IsUrl rejects IPv4/IPv6 under require_tld: true and enforces protocols under require_protocol: false
+    class StrictUrlDto {
+      host;
+      httpsOnly;
+    }
+    IsOptional()(StrictUrlDto.prototype, 'host');
+    IsUrl({ require_tld: true })(StrictUrlDto.prototype, 'host');
+    IsOptional()(StrictUrlDto.prototype, 'httpsOnly');
+    IsUrl({ protocols: ['https'], require_protocol: false })(StrictUrlDto.prototype, 'httpsOnly');
+
+    assert.equal(validateSync(plainToInstance(StrictUrlDto, { host: 'https://169.254.169.254/latest' })).length, 1);
+    assert.equal(validateSync(plainToInstance(StrictUrlDto, { host: 'https://[::1]/admin' })).length, 1);
+    assert.equal(validateSync(plainToInstance(StrictUrlDto, { host: 'https://example.xn--p1ai/' })).length, 0);
+    assert.equal(validateSync(plainToInstance(StrictUrlDto, { httpsOnly: 'example.com' })).length, 1);
+    assert.equal(validateSync(plainToInstance(StrictUrlDto, { httpsOnly: 'https://example.com' })).length, 0);
+  });
 });

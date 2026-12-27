@@ -312,6 +312,18 @@ export interface TypedClientOptions<Routes extends RouteMap = RouteMap> extends 
   token?: InjectionToken<any>;
 }
 
+/**
+ * Creates a zero-dependency typed RPC HTTP client with automatic path interpolation,
+ * cross-origin auth-header stripping, and DI plugin support (`TYPED_HTTP_TOKEN`).
+ * @example
+ * ```ts
+ * const api = createTypedClient<AppRoutes>({
+ *   baseUrl: '/api',
+ *   routes: { tasks: { list: { method: 'GET', path: '/tasks' }, create: { method: 'POST', path: '/tasks' } } },
+ * });
+ * const tasks = await api.tasks.list();
+ * ```
+ */
 export declare function createTypedClient<
   Routes extends Record<string, any> = Record<string, any>,
 >(options?: TypedClientOptions<any>): TypedHttpClient<Routes>;

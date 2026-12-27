@@ -412,6 +412,21 @@ export class MockDocument {
     return new MockCommentNode(text, this);
   }
 
+  getElementById(id) {
+    const target = String(id);
+    const walk = (node) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType === 1) {
+          if (child.getAttribute('id') === target) return child;
+          const found = walk(child);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+    return walk(this.documentElement);
+  }
+
   querySelector(selector) {
     return this.documentElement.querySelector(selector);
   }

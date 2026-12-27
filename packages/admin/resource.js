@@ -17,6 +17,12 @@ import {
 
 export const ADMIN_RESOURCE_BRAND = Symbol.for('nulweld.admin.resource');
 
+const VALID_PERMISSION_KEYS = Object.freeze(
+  new Set(['canView', 'canCreate', 'canEdit', 'canDelete', 'canRestore'])
+);
+const DEFAULT_MAX_SERIALIZE_DEPTH = 32;
+const DEFAULT_MAX_SERIALIZE_NODES = 10_000;
+
 const DISPLAY_FIELD_CANDIDATES = [
   'name',
   'fullName',
@@ -509,6 +515,16 @@ export function normalizeAdminResource(rawResource) {
       if (typeof rawAct.handler !== 'function') {
         throw new TypeError(`Admin action "${id}" on resource "${slug}" requires a handler function.`);
       }
+      if (
+        rawAct.permission !== undefined &&
+        typeof rawAct.permission !== 'boolean' &&
+        typeof rawAct.permission !== 'function'
+      ) {
+        throw new AdminSecurityError(
+          `Invalid permission on admin action "${id}" of resource "${slug}": expected a boolean or function.`,
+          'ADMIN_INVALID_ACTION_PERMISSION'
+        );
+      }
       const scope = rawAct.scope === 'bulk' ? 'bulk' : 'row';
       const normalizedAction = {
         id,
@@ -519,7 +535,7 @@ export function normalizeAdminResource(rawResource) {
         confirm: rawAct.confirm === true ? `Are you sure you want to run "${rawAct.label || id}"?` : (rawAct.confirm ? String(rawAct.confirm) : null),
         allowDeleted: Boolean(rawAct.allowDeleted),
         maxBulkIds: rawAct.maxBulkIds !== undefined ? Math.max(1, Math.min(10_000, Number(rawAct.maxBulkIds) || 100)) : null,
-        permission: typeof rawAct.permission === 'function' || typeof rawAct.permission === 'boolean' ? rawAct.permission : null,
+        permission: rawAct.permission === undefined ? null : rawAct.permission,
         handler: rawAct.handler,
       };
       actions.push(normalizedAction);
@@ -540,8 +556,36 @@ export function normalizeAdminResource(rawResource) {
 
   // Visible read-only field list (never includes hidden fields!)
   const visibleReadOnlyFields = [...readOnlyFields].filter((f) => visibleColumnSet.has(f));
-  const rawPermissions = cfg.permissions && typeof cfg.permissions === 'object' ? { ...cfg.permissions } : {};
-  const hasPermissionsConfig = Object.keys(rawPermissions).length > 0;
+  /** @type {Record<string, any>} */
+  const rawPermissions = {};
+  const hasPermissionsConfig = cfg.permissions !== undefined;
+  if (hasPermissionsConfig) {
+    if (!cfg.permissions || typeof cfg.permissions !== 'object' || Array.isArray(cfg.permissions)) {
+      throw new AdminSecurityError(
+        `Invalid permissions configuration on admin resource "${slug}": expected a plain object.`,
+        'ADMIN_INVALID_PERMISSIONS'
+      );
+    }
+    assertNoPrototypePollution(cfg.permissions, `permissions on "${slug}"`);
+    for (const permKey of Object.getOwnPropertyNames(cfg.permissions)) {
+      if (!VALID_PERMISSION_KEYS.has(permKey)) {
+        throw new AdminSecurityError(
+          `Invalid permission key "${permKey}" on admin resource "${slug}". Allowed keys: canView, canCreate, canEdit, canDelete, canRestore.`,
+          'ADMIN_INVALID_PERMISSIONS'
+        );
+      }
+      const permVal = cfg.permissions[permKey];
+      if (permVal !== undefined && typeof permVal !== 'boolean' && typeof permVal !== 'function') {
+        throw new AdminSecurityError(
+          `Invalid permission "${permKey}" on admin resource "${slug}": expected a boolean or function.`,
+          'ADMIN_INVALID_PERMISSIONS'
+        );
+      }
+      if (permVal !== undefined) {
+        rawPermissions[permKey] = permVal;
+      }
+    }
+  }
 
   const deletedAtHidden = Boolean(deletedAtCol && hiddenFields.has(deletedAtCol.propertyName));
 
@@ -551,6 +595,7 @@ export function normalizeAdminResource(rawResource) {
     slug,
     name: entityMeta.name,
     table: entityMeta.table,
+    schema: entityMeta.schema ?? null,
     label,
     singularLabel,
     icon,
@@ -611,11 +656,23 @@ export function sanitizeRecordForResponse(resource, record) {
 }
 
 /**
- * Recursively convert JS values into JSON-safe representations (handling BigInt, Date, Buffer).
+ * Recursively convert JS values into JSON-safe representations (handling BigInt, Date, Buffer)
+ * with bounded depth and node budgets to prevent stack overflows and DAG expansion DoS.
  * @param {any} val
+ * @param {WeakSet<object>} [seen]
+ * @param {number} [depth=0]
+ * @param {{ nodes: number, maxDepth: number, maxNodes: number }} [budget]
  * @returns {any}
  */
-export function serializeJsonValue(val, seen = new WeakSet()) {
+export function serializeJsonValue(
+  val,
+  seen = new WeakSet(),
+  depth = 0,
+  budget = { nodes: 0, maxDepth: DEFAULT_MAX_SERIALIZE_DEPTH, maxNodes: DEFAULT_MAX_SERIALIZE_NODES }
+) {
+  if (budget.nodes >= budget.maxNodes) return '[Truncated]';
+  budget.nodes += 1;
+
   if (val === null || val === undefined) return val;
   if (typeof val === 'bigint') return val.toString();
   if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : val.toISOString();
@@ -623,14 +680,49 @@ export function serializeJsonValue(val, seen = new WeakSet()) {
   if (val instanceof Uint8Array) return Buffer.from(val).toString('base64');
   if (typeof val === 'object') {
     if (seen.has(val)) return '[Circular]';
+    if (depth >= budget.maxDepth) return '[MaxDepth]';
     seen.add(val);
     try {
-      if (Array.isArray(val)) return val.map((item) => serializeJsonValue(item, seen));
+      if (Array.isArray(val)) {
+        const out = [];
+        for (let i = 0; i < val.length; i++) {
+          if (budget.nodes >= budget.maxNodes) {
+            out.push('[Truncated]');
+            break;
+          }
+          let item;
+          try {
+            item = val[i];
+          } catch {
+            out.push('[Unreadable]');
+            continue;
+          }
+          out.push(serializeJsonValue(item, seen, depth + 1, budget));
+        }
+        return out;
+      }
       /** @type {Record<string, any>} */
       const copy = {};
-      for (const key of Object.keys(val)) {
+      let keys;
+      try {
+        keys = Object.keys(val);
+      } catch {
+        return '[Unreadable]';
+      }
+      for (const key of keys) {
         if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
-        copy[key] = serializeJsonValue(val[key], seen);
+        if (budget.nodes >= budget.maxNodes) {
+          copy[key] = '[Truncated]';
+          break;
+        }
+        let child;
+        try {
+          child = val[key];
+        } catch {
+          copy[key] = '[Unreadable]';
+          continue;
+        }
+        copy[key] = serializeJsonValue(child, seen, depth + 1, budget);
       }
       return copy;
     } finally {
@@ -643,14 +735,26 @@ export function serializeJsonValue(val, seen = new WeakSet()) {
 /**
  * Recursively sanitize an arbitrary custom action result, stripping any keys matching
  * the resource's `hiddenFields` or `hiddenColumnNames` (so returning raw ORM entity objects
- * from an action handler can never leak sensitive columns into JSON responses or audit logs).
+ * from an action handler can never leak sensitive columns into JSON responses or audit logs),
+ * with bounded depth and node budgets.
  *
  * @param {any} resource
  * @param {any} val
  * @param {WeakSet<object>} [seen]
+ * @param {number} [depth=0]
+ * @param {{ nodes: number, maxDepth: number, maxNodes: number }} [budget]
  * @returns {any}
  */
-export function sanitizeActionResult(resource, val, seen = new WeakSet()) {
+export function sanitizeActionResult(
+  resource,
+  val,
+  seen = new WeakSet(),
+  depth = 0,
+  budget = { nodes: 0, maxDepth: DEFAULT_MAX_SERIALIZE_DEPTH, maxNodes: DEFAULT_MAX_SERIALIZE_NODES }
+) {
+  if (budget.nodes >= budget.maxNodes) return '[Truncated]';
+  budget.nodes += 1;
+
   if (val === null || val === undefined) return val === undefined ? null : null;
   if (typeof val === 'bigint') return val.toString();
   if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : val.toISOString();
@@ -658,17 +762,50 @@ export function sanitizeActionResult(resource, val, seen = new WeakSet()) {
   if (val instanceof Uint8Array) return Buffer.from(val).toString('base64');
   if (typeof val === 'object') {
     if (seen.has(val)) return '[Circular]';
+    if (depth >= budget.maxDepth) return '[MaxDepth]';
     seen.add(val);
     try {
       if (Array.isArray(val)) {
-        return val.map((item) => sanitizeActionResult(resource, item, seen));
+        const out = [];
+        for (let i = 0; i < val.length; i++) {
+          if (budget.nodes >= budget.maxNodes) {
+            out.push('[Truncated]');
+            break;
+          }
+          let item;
+          try {
+            item = val[i];
+          } catch {
+            out.push('[Unreadable]');
+            continue;
+          }
+          out.push(sanitizeActionResult(resource, item, seen, depth + 1, budget));
+        }
+        return out;
       }
       /** @type {Record<string, any>} */
       const copy = {};
-      for (const key of Object.keys(val)) {
+      let keys;
+      try {
+        keys = Object.keys(val);
+      } catch {
+        return '[Unreadable]';
+      }
+      for (const key of keys) {
         if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
         if (resource?.hiddenFields?.has(key) || resource?.hiddenColumnNames?.has(key)) continue;
-        copy[key] = sanitizeActionResult(resource, val[key], seen);
+        if (budget.nodes >= budget.maxNodes) {
+          copy[key] = '[Truncated]';
+          break;
+        }
+        let child;
+        try {
+          child = val[key];
+        } catch {
+          copy[key] = '[Unreadable]';
+          continue;
+        }
+        copy[key] = sanitizeActionResult(resource, child, seen, depth + 1, budget);
       }
       return copy;
     } finally {

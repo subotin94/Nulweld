@@ -29,6 +29,19 @@ import { assertSafeKey, toSafePlainObject, quoteTableName, serializePkPart } fro
 const IN_CHUNK_SIZE = 400;
 
 /**
+ * Extracts scope-override options (`unscoped` and `withoutScopes`) so internal follow-up queries
+ * never silently drop caller-requested scope bypasses.
+ * @param {Record<string, any> | undefined} options
+ */
+function pickScopeOpts(options) {
+  /** @type {Record<string, any>} */
+  const out = {};
+  if (options?.unscoped !== undefined) out.unscoped = options.unscoped;
+  if (options?.withoutScopes !== undefined) out.withoutScopes = options.withoutScopes;
+  return out;
+}
+
+/**
  * Strips columns marked `select: false` from a returned entity object so hidden columns
  * (e.g. `passwordHash`) never leak from `insert()`, `save()`, or `upsert()` on any dialect.
  * @param {any} entityMeta
@@ -674,7 +687,7 @@ export class Repository {
 
     const scopeOpts = {
       withDeleted: parentOptions.withDeleted,
-      unscoped: parentOptions.unscoped,
+      ...pickScopeOpts(parentOptions),
     };
 
     for (const [relName, subSpec] of Object.entries(relTree)) {
@@ -982,7 +995,7 @@ export class Repository {
     const total = await this.count({
       where: options.where,
       withDeleted: options.withDeleted,
-      unscoped: options.unscoped,
+      ...pickScopeOpts(options),
     });
     return [items, total];
   }
@@ -1036,7 +1049,7 @@ export class Repository {
       const alreadyExists = await targetRepo.exists({
         where: pkWhere,
         withDeleted: true,
-        unscoped: options.unscoped,
+        ...pickScopeOpts(options),
       });
       if (!alreadyExists) {
         return { cascaded: true, entity: await targetRepo.insert(obj, options) };
@@ -1050,7 +1063,7 @@ export class Repository {
       const alreadyExists = await targetRepo.exists({
         where: pkWhere,
         withDeleted: true,
-        unscoped: options.unscoped,
+        ...pickScopeOpts(options),
       });
       if (alreadyExists) {
         return { cascaded: true, entity: await targetRepo.save(obj, options) };
@@ -1077,12 +1090,50 @@ export class Repository {
   }
 
   /**
+   * Checks whether `rawInput` contains relation payloads that trigger cascading writes
+   * (or ManyToMany join-table sync) so multi-statement writes execute atomically in a transaction/savepoint.
+   * @param {Record<string, any>} rawInput
+   * @param {'insert' | 'update' | 'save'} mode
+   * @returns {boolean}
+   */
+  _hasCascadablePayload(rawInput, mode) {
+    if (!rawInput || typeof rawInput !== 'object') return false;
+    for (const [relName, rel] of Object.entries(this.metadata.relations)) {
+      if (!Object.prototype.hasOwnProperty.call(rawInput, relName)) continue;
+      const val = rawInput[relName];
+      if (val === undefined || val === null) continue;
+      if (rel.kind === 'manyToMany' && Array.isArray(val)) {
+        return true;
+      }
+      if (!rel.cascade || rel.cascade.size === 0) continue;
+      const cascadeMatches =
+        mode === 'save'
+          ? rel.cascade.has('insert') || rel.cascade.has('update')
+          : rel.cascade.has(mode);
+      if (!cascadeMatches) continue;
+      if (rel.kind === 'oneToMany' && Array.isArray(val) && val.length > 0) {
+        return true;
+      }
+      if ((rel.kind === 'manyToOne' || rel.kind === 'oneToOne') && typeof val === 'object') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Internal single-row INSERT implementation with scope hooks, subscribers, UUIDv7/default generation,
    * and RETURNING / insertId hydration.
    * @param {Record<string, any>} rawInput
    * @param {Record<string, any>} options
    */
   async _insertOne(rawInput, options = {}) {
+    if (!options._inCascadeTx && this._hasCascadablePayload(rawInput, 'insert')) {
+      return this.manager.transaction((txMgr) =>
+        txMgr.getRepository(this.metadata)._insertOne(rawInput, { ...options, _inCascadeTx: true })
+      );
+    }
+
     const d = this.dialect;
     const tableSql = quoteTableName(d, this.metadata.table, this.metadata.schema);
     const now = new Date();
@@ -1090,9 +1141,17 @@ export class Repository {
 
     // Handle owning relation objects (manyToOne / owning oneToOne)
     for (const [relName, rel] of Object.entries(this.metadata.relations)) {
-      if ((rel.kind === 'manyToOne' || (rel.kind === 'oneToOne' && rel.isOwning)) && payload[relName] && typeof payload[relName] === 'object') {
+      if (rel.kind !== 'manyToOne' && !(rel.kind === 'oneToOne' && rel.isOwning)) continue;
+      if (!Object.prototype.hasOwnProperty.call(payload, relName)) continue;
+      const relVal = payload[relName];
+      if (relVal === null) {
         const resolved = this.metadata.resolveRelation(relName);
-        const relObj = payload[relName];
+        if (resolved?.fkCol?.nullable && payload[resolved.fkCol.propertyName] === undefined) {
+          payload[resolved.fkCol.propertyName] = null;
+        }
+      } else if (relVal && typeof relVal === 'object') {
+        const resolved = this.metadata.resolveRelation(relName);
+        const relObj = relVal;
         const targetPkProp = resolved.targetPk.propertyName;
         const targetRepo = this.manager.getRepository(resolved.targetMeta);
         const { cascaded, entity: savedTarget } = await this._cascadeRelatedEntity(
@@ -1226,6 +1285,12 @@ export class Repository {
    * @param {Record<string, any>} options
    */
   async _saveOne(rawInput, options = {}) {
+    if (!options._inCascadeTx && this._hasCascadablePayload(rawInput, 'save')) {
+      return this.manager.transaction((txMgr) =>
+        txMgr.getRepository(this.metadata)._saveOne(rawInput, { ...options, _inCascadeTx: true })
+      );
+    }
+
     const pkCols = this.metadata.getPrimaryColumns();
     if (pkCols.length === 0) {
       return this._insertOne(rawInput, options);
@@ -1248,7 +1313,7 @@ export class Repository {
       this.dataSource,
       this.metadata,
       pkWhere,
-      { withDeleted: true, unscoped: options.unscoped },
+      { withDeleted: true, ...pickScopeOpts(options) },
       1
     );
     const checkSql = `SELECT ${checkColNames.join(', ')} FROM ${tableSql} ${whereBuilt.sql}`;
@@ -1267,11 +1332,19 @@ export class Repository {
     }
     let payload = toSafePlainObject(rawInput);
 
-    // Handle owning relation objects on update
+    // Handle owning relation objects (and explicit null unlinking) on update
     for (const [relName, rel] of Object.entries(this.metadata.relations)) {
-      if ((rel.kind === 'manyToOne' || (rel.kind === 'oneToOne' && rel.isOwning)) && payload[relName] && typeof payload[relName] === 'object') {
+      if (rel.kind !== 'manyToOne' && !(rel.kind === 'oneToOne' && rel.isOwning)) continue;
+      if (!Object.prototype.hasOwnProperty.call(payload, relName)) continue;
+      const relVal = payload[relName];
+      if (relVal === null) {
         const resolved = this.metadata.resolveRelation(relName);
-        const relObj = payload[relName];
+        if (resolved?.fkCol?.nullable) {
+          payload[resolved.fkCol.propertyName] = null;
+        }
+      } else if (relVal && typeof relVal === 'object') {
+        const resolved = this.metadata.resolveRelation(relName);
+        const relObj = relVal;
         const targetPkProp = resolved.targetPk.propertyName;
         const targetRepo = this.manager.getRepository(resolved.targetMeta);
         const { cascaded, entity: savedTarget } = await this._cascadeRelatedEntity(
@@ -1284,7 +1357,7 @@ export class Repository {
         if (cascaded) {
           payload[resolved.fkCol.propertyName] = savedTarget[targetPkProp];
           payload[relName] = savedTarget;
-        } else if (relObj[targetPkProp] !== undefined && payload[resolved.fkCol.propertyName] === undefined) {
+        } else if (relObj[targetPkProp] !== undefined) {
           payload[resolved.fkCol.propertyName] = relObj[targetPkProp];
         }
       }
@@ -1385,7 +1458,7 @@ export class Repository {
         this.dataSource,
         this.metadata,
         pkWhere,
-        { withDeleted: true, unscoped: options.unscoped },
+        { withDeleted: true, ...pickScopeOpts(options) },
         1
       );
       const recheckSql = `SELECT ${checkColNames.join(', ')} FROM ${tableSql} ${recheckWhere.sql}`;
@@ -1703,7 +1776,7 @@ export class Repository {
       const existing = await this.findOne({
         where: checkWhere,
         withDeleted: options.withDeleted,
-        unscoped: options.unscoped,
+        ...pickScopeOpts(options),
       });
       if (existing) {
         throw new OptimisticLockError(
@@ -1752,17 +1825,22 @@ export class Repository {
     const versionCol = this.metadata.getVersionColumn();
     const results = [];
 
-    // Resolve and validate active automatic scopes for upsert conflict protection
+    // Resolve and validate active automatic scopes (including built-in soft-delete) for upsert conflict protection
     const activeScopeEntries = collectScopeWhereEntries(this.dataSource.scopes, this.metadata, options);
     /** @type {Set<string>} */
     const scopeProtectedCols = new Set();
     for (const sc of activeScopeEntries) {
-      if (sc.builtIn) continue;
       const info = inspectScopeConditionColumns(sc.condition, this.metadata);
       for (const colName of info.referencedColumns) {
         scopeProtectedCols.add(colName);
       }
       if (d.name === 'mysql') {
+        if (sc.builtIn) {
+          throw new ScopeError(
+            sc.scopeName,
+            `MySQL upsert() on "${this.metadata.name}" cannot safely enforce built-in scope "${sc.scopeName}" (e.g. soft-delete); pass { withDeleted: true } or disable the scope explicitly via unscoped/withoutScopes.`
+          );
+        }
         const allEqInConflict =
           !info.hasComplexPredicate &&
           info.eqColumns.size > 0 &&
@@ -1875,9 +1953,25 @@ export class Repository {
         } else if (hasScopeConflictGuard) {
           results.push(null);
         } else {
-          const fallback = stripHiddenColumns(this.metadata, this.create(/** @type {any} */ (payload)));
-          await this.dataSource._emitSubscriber('afterInsert', this.metadata, fallback, this.manager);
-          results.push(fallback);
+          // ON CONFLICT DO NOTHING returned 0 rows: fetch existing row with active scopes applied
+          // (returning null if scope-filtered) without fabricating an entity or emitting afterInsert.
+          /** @type {Record<string, any>} */
+          const lookupWhere = {};
+          let hasAllConflictKeys = true;
+          for (const p of conflictProps) {
+            const c = this.metadata.getColumn(p);
+            const val = payload[c.propertyName];
+            if (val === undefined) {
+              hasAllConflictKeys = false;
+            } else {
+              lookupWhere[c.propertyName] = val === null ? isNull() : eq(val);
+            }
+          }
+          const existing =
+            hasAllConflictKeys && Object.keys(lookupWhere).length > 0
+              ? await this.findOne({ where: lookupWhere, ...options })
+              : null;
+          results.push(existing);
         }
       } else {
         const sql = `INSERT INTO ${tableSql} (${colNamesSql}) VALUES (${placeholdersSql}) ${conflictClause}`;

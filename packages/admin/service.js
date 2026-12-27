@@ -88,6 +88,24 @@ const MAX_FILTER_ARRAY_ITEMS = 200;
 const MAX_SEARCH_LENGTH = 200;
 
 /**
+ * Create an isolated deep clone of a sanitized JSON-safe record snapshot so lifecycle hooks
+ * or audit callbacks cannot mutate audit entries or HTTP response bodies.
+ * @template T
+ * @param {T} snapshot
+ * @returns {T}
+ */
+function cloneSnapshot(snapshot) {
+  if (snapshot === null || snapshot === undefined || typeof snapshot !== 'object') {
+    return snapshot;
+  }
+  try {
+    return structuredClone(snapshot);
+  } catch {
+    return serializeJsonValue(snapshot);
+  }
+}
+
+/**
  * Coerce a single filter value to match a column's ORM kind.
  * Strictly rejects non-primitive objects/functions/symbols and malformed typed scalars with `400 BadRequestException`.
  * @param {any} colDef
@@ -263,9 +281,9 @@ export class AdminService {
     this.resources = [];
     /** @type {Map<string, any>} */
     this.resourcesBySlug = new Map();
-    /** @type {Map<string, any>} */
+    /** @type {Map<string, Array<any>>} */
     this.resourcesByTable = new Map();
-    /** @type {Map<string, any>} */
+    /** @type {Map<string, Array<any>>} */
     this.resourcesByEntityName = new Map();
 
     const rawResources = Array.isArray(this.options.resources) ? this.options.resources : [];
@@ -279,11 +297,75 @@ export class AdminService {
       }
       this.resources.push(normalized);
       this.resourcesBySlug.set(normalized.slug, normalized);
-      this.resourcesByTable.set(normalized.table, normalized);
-      this.resourcesByEntityName.set(normalized.name, normalized);
+
+      const tblKey = this._tableKey(normalized.entityMeta);
+      const tblList = this.resourcesByTable.get(tblKey) || [];
+      tblList.push(normalized);
+      this.resourcesByTable.set(tblKey, tblList);
+
+      const nameList = this.resourcesByEntityName.get(normalized.name) || [];
+      nameList.push(normalized);
+      this.resourcesByEntityName.set(normalized.name, nameList);
     }
 
     this.pages = normalizeAdminPages(this.options.pages || []);
+  }
+
+  /**
+   * Build the schema-qualified table key (`${schema || ''}.${table}`) used to index resources
+   * without multi-schema collisions.
+   * @param {any} entityMeta
+   * @returns {string}
+   */
+  _tableKey(entityMeta) {
+    return `${entityMeta?.schema || ''}.${entityMeta?.table || ''}`;
+  }
+
+  /**
+   * Resolve candidate registered Admin resources matching `targetMeta` (checking schema-qualified
+   * table first, then entity name within the same schema) and select the first candidate permitted
+   * by `canView` for `ctx`.
+   * @param {any} targetMeta
+   * @param {any} ctx
+   * @returns {Promise<any | null>}
+   */
+  async _resolveViewableTargetResource(targetMeta, ctx) {
+    if (!targetMeta) return null;
+    /** @type {Array<any>} */
+    const candidates = [];
+    /** @type {Set<any>} */
+    const seen = new Set();
+
+    const byTable = this.resourcesByTable.get(this._tableKey(targetMeta));
+    if (Array.isArray(byTable)) {
+      for (const res of byTable) {
+        if (!seen.has(res)) {
+          seen.add(res);
+          candidates.push(res);
+        }
+      }
+    }
+
+    const targetSchema = targetMeta.schema || '';
+    const byName = this.resourcesByEntityName.get(targetMeta.name);
+    if (Array.isArray(byName)) {
+      for (const res of byName) {
+        const resSchema = res.entityMeta?.schema || '';
+        if (resSchema !== targetSchema) continue;
+        if (targetMeta.table && res.table && res.table !== targetMeta.table) continue;
+        if (!seen.has(res)) {
+          seen.add(res);
+          candidates.push(res);
+        }
+      }
+    }
+
+    for (const candidate of candidates) {
+      if (await this.evaluatePermission(candidate, 'canView', ctx)) {
+        return candidate;
+      }
+    }
+    return null;
   }
 
   /**
@@ -369,15 +451,15 @@ export class AdminService {
   async evaluatePermission(resource, permKey, ctx) {
     const perms = resource.permissions || {};
     const hasConfig = Boolean(resource.hasPermissionsConfig || Object.keys(perms).length > 0);
-    const check = perms[permKey];
+    const check = Object.prototype.hasOwnProperty.call(perms, permKey) ? perms[permKey] : undefined;
 
     if (check === undefined) {
       if (!hasConfig) return true;
       if (permKey === 'canRestore') {
-        if (perms.canEdit !== undefined) {
+        if (Object.prototype.hasOwnProperty.call(perms, 'canEdit') && perms.canEdit !== undefined) {
           return this.evaluatePermission(resource, 'canEdit', ctx);
         }
-        if (perms.canDelete !== undefined) {
+        if (Object.prototype.hasOwnProperty.call(perms, 'canDelete') && perms.canDelete !== undefined) {
           return this.evaluatePermission(resource, 'canDelete', ctx);
         }
       }
@@ -407,6 +489,7 @@ export class AdminService {
    * Evaluate permission for a custom action:
    * - Requires `canView` on the resource so unviewable records cannot be accessed via custom actions.
    * - Uses `action.permission` if provided, else falls back to `canEdit`.
+   * - Fails closed on unexpected runtime permission types.
    * @param {any} resource
    * @param {any} action
    * @param {any} ctx
@@ -415,13 +498,16 @@ export class AdminService {
   async evaluateActionPermission(resource, action, ctx) {
     const canView = await this.evaluatePermission(resource, 'canView', ctx);
     if (!canView) return false;
+    if (action.permission === null || action.permission === undefined) {
+      return this.evaluatePermission(resource, 'canEdit', ctx);
+    }
     if (typeof action.permission === 'boolean') {
       return action.permission;
     }
     if (typeof action.permission === 'function') {
       return Boolean(await action.permission(ctx));
     }
-    return this.evaluatePermission(resource, 'canEdit', ctx);
+    return false;
   }
 
   /**
@@ -483,16 +569,9 @@ export class AdminService {
       const fkProp = resolved.fkCol.propertyName;
       if (resource.hiddenFields.has(fkProp)) continue;
 
-      // Only resolve labels for target entities explicitly registered in Admin resources
-      const targetResource =
-        this.resourcesByTable.get(resolved.targetMeta.table) ||
-        this.resourcesByEntityName.get(resolved.targetMeta.name) ||
-        null;
+      // Only resolve labels for target entities explicitly registered in Admin resources and permitted by `canView`
+      const targetResource = await this._resolveViewableTargetResource(resolved.targetMeta, ctx);
       if (!targetResource) continue;
-
-      // Enforce target resource RBAC (`canView`) so unauthorized tables are never queried via relations
-      const canViewTarget = await this.evaluatePermission(targetResource, 'canView', ctx);
-      if (!canViewTarget) continue;
 
       const fkValues = [
         ...new Set(
@@ -511,7 +590,7 @@ export class AdminService {
       const targetRows = await targetRepo.find({
         select: selectProps,
         where: { [targetPkProp]: inList(fkValues) },
-        withDeleted: true,
+        withDeleted: !targetResource.deletedAtHidden,
       });
 
       /** @type {Record<string, { id: any, label: string, slug: string, relation: string }>} */
@@ -590,10 +669,15 @@ export class AdminService {
 
         const targetMeta = resolved?.targetMeta || null;
         const targetRes = targetMeta
-          ? (this.resourcesByTable.get(targetMeta.table) || this.resourcesByEntityName.get(targetMeta.name) || null)
+          ? await this._resolveViewableTargetResource(targetMeta, ctx)
           : null;
+        const targetCanView = Boolean(targetRes);
 
-        const targetCanView = targetRes ? await this.evaluatePermission(targetRes, 'canView', ctx) : false;
+        const isOwningFk = Boolean(fkProp && (rel.kind === 'manyToOne' || (rel.kind === 'oneToOne' && rel.isOwning)));
+        // Omit non-owning relations targeting unregistered or unauthorized entities to avoid leaking relation metadata
+        if (!isOwningFk && !targetCanView) {
+          continue;
+        }
 
         const relDescriptor = {
           name: rel.propertyName,
@@ -606,7 +690,7 @@ export class AdminService {
           targetDisplayField: targetRes && targetCanView ? targetRes.displayField : null,
         };
         relations.push(relDescriptor);
-        if (fkProp && (rel.kind === 'manyToOne' || (rel.kind === 'oneToOne' && rel.isOwning))) {
+        if (isOwningFk) {
           relationByFk.set(fkProp, relDescriptor);
         }
       }
@@ -1084,11 +1168,6 @@ export class AdminService {
     }
 
     const safeCreated = sanitizeRecordForResponse(resource, safeRaw);
-    const relationLabels = await this._resolveRelationLabels(resource, safeRaw ? [safeRaw] : [], ctx);
-
-    if (typeof resource.hooks.afterCreate === 'function') {
-      await resource.hooks.afterCreate(safeCreated, ctx);
-    }
 
     await this._emitAudit({
       ctx,
@@ -1096,8 +1175,14 @@ export class AdminService {
       action: 'create',
       recordId: safeCreated?.[pkProp] ?? pkVal,
       before: null,
-      after: safeCreated,
+      after: cloneSnapshot(safeCreated),
     });
+
+    if (typeof resource.hooks.afterCreate === 'function') {
+      await resource.hooks.afterCreate(cloneSnapshot(safeCreated), ctx);
+    }
+
+    const relationLabels = await this._resolveRelationLabels(resource, safeRaw ? [safeRaw] : [], ctx);
 
     ctx.setStatus(201);
     return {
@@ -1140,7 +1225,14 @@ export class AdminService {
       ctx.body[versionProp] !== undefined &&
       ctx.body[versionProp] !== null
     ) {
-      const parsedVer = Number(ctx.body[versionProp]);
+      const rawVer = ctx.body[versionProp];
+      if (
+        (typeof rawVer !== 'number' && typeof rawVer !== 'string') ||
+        (typeof rawVer === 'string' && rawVer.trim() === '')
+      ) {
+        throw new BadRequestException(`Invalid optimistic lock "${versionProp}" value.`);
+      }
+      const parsedVer = typeof rawVer === 'number' ? rawVer : Number(rawVer.trim());
       if (!Number.isSafeInteger(parsedVer) || parsedVer < 1) {
         throw new BadRequestException(`Invalid optimistic lock "${versionProp}" value.`);
       }
@@ -1179,7 +1271,7 @@ export class AdminService {
 
     // Run `hooks.beforeUpdate`
     if (typeof resource.hooks.beforeUpdate === 'function') {
-      const hookResult = await resource.hooks.beforeUpdate(patch, ctx, beforeSnapshot);
+      const hookResult = await resource.hooks.beforeUpdate(patch, ctx, cloneSnapshot(beforeSnapshot));
       if (hookResult !== undefined) {
         if (!hookResult || typeof hookResult !== 'object' || Array.isArray(hookResult)) {
           throw new InternalServerErrorException(`hooks.beforeUpdate on "${resource.slug}" must return an object.`);
@@ -1224,20 +1316,21 @@ export class AdminService {
       throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
     }
     const afterSnapshot = sanitizeRecordForResponse(resource, updatedRaw);
-    const relationLabels = await this._resolveRelationLabels(resource, [updatedRaw], ctx);
-
-    if (typeof resource.hooks.afterUpdate === 'function') {
-      await resource.hooks.afterUpdate(afterSnapshot, ctx, beforeSnapshot);
-    }
 
     await this._emitAudit({
       ctx,
       resource,
       action: 'update',
       recordId: id,
-      before: beforeSnapshot,
-      after: afterSnapshot,
+      before: cloneSnapshot(beforeSnapshot),
+      after: cloneSnapshot(afterSnapshot),
     });
+
+    if (typeof resource.hooks.afterUpdate === 'function') {
+      await resource.hooks.afterUpdate(cloneSnapshot(afterSnapshot), ctx, cloneSnapshot(beforeSnapshot));
+    }
+
+    const relationLabels = await this._resolveRelationLabels(resource, [updatedRaw], ctx);
 
     return {
       data: afterSnapshot,
@@ -1277,7 +1370,7 @@ export class AdminService {
     const beforeSnapshot = sanitizeRecordForResponse(resource, existingRaw);
 
     if (typeof resource.hooks.beforeDelete === 'function') {
-      await resource.hooks.beforeDelete(beforeSnapshot, ctx);
+      await resource.hooks.beforeDelete(cloneSnapshot(beforeSnapshot), ctx);
     }
 
     const publicSoftDelete = Boolean(resource.softDelete && !resource.deletedAtHidden);
@@ -1306,19 +1399,19 @@ export class AdminService {
       rethrowMappedDatabaseError(err, resource);
     }
 
-    if (typeof resource.hooks.afterDelete === 'function') {
-      await resource.hooks.afterDelete(beforeSnapshot, ctx);
-    }
-
     await this._emitAudit({
       ctx,
       resource,
       action: 'delete',
-      soft: publicSoftDelete,
+      soft: resource.softDelete,
       recordId: id,
-      before: beforeSnapshot,
-      after: afterSnapshot,
+      before: cloneSnapshot(beforeSnapshot),
+      after: cloneSnapshot(afterSnapshot),
     });
+
+    if (typeof resource.hooks.afterDelete === 'function') {
+      await resource.hooks.afterDelete(cloneSnapshot(beforeSnapshot), ctx);
+    }
 
     return {
       deleted: true,
@@ -1369,7 +1462,7 @@ export class AdminService {
     const beforeSnapshot = sanitizeRecordForResponse(resource, existingRaw);
 
     if (typeof resource.hooks.beforeRestore === 'function') {
-      await resource.hooks.beforeRestore(beforeSnapshot, ctx);
+      await resource.hooks.beforeRestore(cloneSnapshot(beforeSnapshot), ctx);
     }
 
     let restoreResult;
@@ -1392,18 +1485,18 @@ export class AdminService {
     }
     const afterSnapshot = sanitizeRecordForResponse(resource, restoredRaw);
 
-    if (typeof resource.hooks.afterRestore === 'function') {
-      await resource.hooks.afterRestore(afterSnapshot, ctx);
-    }
-
     await this._emitAudit({
       ctx,
       resource,
       action: 'restore',
       recordId: id,
-      before: beforeSnapshot,
-      after: afterSnapshot,
+      before: cloneSnapshot(beforeSnapshot),
+      after: cloneSnapshot(afterSnapshot),
     });
+
+    if (typeof resource.hooks.afterRestore === 'function') {
+      await resource.hooks.afterRestore(cloneSnapshot(afterSnapshot), ctx);
+    }
 
     return {
       restored: true,
@@ -1491,8 +1584,8 @@ export class AdminService {
       let result;
       try {
         result = await action.handler({
-          ids: matchedIds,
-          records,
+          ids: matchedIds.slice(),
+          records: cloneSnapshot(records),
           payload: body.payload,
           ctx,
           dataSource: ds,
@@ -1510,8 +1603,8 @@ export class AdminService {
         resource,
         action: `action:${action.id}`,
         recordId: matchedIds,
-        before: records,
-        after: safeResult,
+        before: cloneSnapshot(records),
+        after: cloneSnapshot(safeResult),
       });
 
       return {
@@ -1544,7 +1637,7 @@ export class AdminService {
     try {
       result = await action.handler({
         id,
-        record,
+        record: cloneSnapshot(record),
         payload: body.payload,
         ctx,
         dataSource: ds,
@@ -1562,8 +1655,8 @@ export class AdminService {
       resource,
       action: `action:${action.id}`,
       recordId: id,
-      before: record,
-      after: safeResult,
+      before: cloneSnapshot(record),
+      after: cloneSnapshot(safeResult),
     });
 
     return {

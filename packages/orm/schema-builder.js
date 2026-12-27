@@ -113,10 +113,20 @@ function formatDefaultClause(colDef, dialect) {
   if (typeof v === 'bigint') {
     return `DEFAULT ${v}`;
   }
-  if (typeof v === 'string') {
-    return `DEFAULT '${escapeDefaultString(v, dialect)}'`;
+  if (v instanceof Date) {
+    if (Number.isNaN(v.getTime())) {
+      throw new RangeError('Invalid Date default value');
+    }
+    return `DEFAULT '${escapeDefaultString(v.toISOString(), dialect)}'`;
   }
-  return `DEFAULT '${escapeDefaultString(JSON.stringify(v), dialect)}'`;
+  const isMysqlExprDefaultType =
+    dialect.name === 'mysql' &&
+    /\b(JSON|TEXT|TINYTEXT|MEDIUMTEXT|LONGTEXT|BLOB|TINYBLOB|MEDIUMBLOB|LONGBLOB)\b/i.test(
+      String(colDef.nativeType || dialect.mapColumnType(colDef) || colDef.kind || colDef.type || '')
+    );
+  const rawLiteral = typeof v === 'string' ? v : JSON.stringify(v);
+  const escaped = escapeDefaultString(rawLiteral, dialect);
+  return isMysqlExprDefaultType ? `DEFAULT ('${escaped}')` : `DEFAULT '${escaped}'`;
 }
 
 /**
@@ -775,18 +785,23 @@ export async function introspectDatabase(driver, opts = {}) {
           indexes[idxName].columns.push(String(idxRow.column_name));
         }
 
-        // Introspect foreign keys
+        // Introspect foreign keys (ordinal-aligned via pg_constraint + pg_attribute so composite FKs never cartesian-multiply)
         const fkRes = await driver.query(
-          `SELECT kcu.column_name, ccu.table_name AS ref_table, ccu.column_name AS ref_column, rc.delete_rule AS on_delete, rc.update_rule AS on_update FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema JOIN information_schema.referential_constraints rc ON tc.constraint_name = rc.constraint_name AND tc.constraint_schema = rc.constraint_schema JOIN information_schema.constraint_column_usage ccu ON rc.unique_constraint_name = ccu.constraint_name AND rc.unique_constraint_schema = ccu.constraint_schema WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = ${schemaFilterSql} AND tc.table_name = $1 ORDER BY kcu.ordinal_position`,
+          `SELECT src_att.attname AS column_name, ref_ns.nspname AS ref_schema, ref_rel.relname AS ref_table, ref_att.attname AS ref_column, CASE c.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' WHEN 'r' THEN 'RESTRICT' ELSE 'NO ACTION' END AS on_delete, CASE c.confupdtype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' WHEN 'r' THEN 'RESTRICT' ELSE 'NO ACTION' END AS on_update FROM pg_constraint c JOIN pg_class src_rel ON src_rel.oid = c.conrelid JOIN pg_namespace src_ns ON src_ns.oid = src_rel.relnamespace JOIN pg_class ref_rel ON ref_rel.oid = c.confrelid JOIN pg_namespace ref_ns ON ref_ns.oid = ref_rel.relnamespace JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY AS cols(src_attnum, ref_attnum, ord) ON true JOIN pg_attribute src_att ON src_att.attrelid = c.conrelid AND src_att.attnum = cols.src_attnum JOIN pg_attribute ref_att ON ref_att.attrelid = c.confrelid AND ref_att.attnum = cols.ref_attnum WHERE c.contype = 'f' AND src_ns.nspname = ${schemaFilterSql} AND src_rel.relname = $1 ORDER BY c.conname, cols.ord`,
           qParams
         );
-        const foreignKeys = fkRes.rows.map((f) => ({
-          column: String(f.column_name),
-          refTable: String(f.ref_table),
-          refColumn: String(f.ref_column),
-          onDelete: f.on_delete && String(f.on_delete).toUpperCase() !== 'NO ACTION' ? String(f.on_delete) : null,
-          onUpdate: f.on_update && String(f.on_update).toUpperCase() !== 'NO ACTION' ? String(f.on_update) : null,
-        }));
+        const foreignKeys = fkRes.rows.map((f) => {
+          const onDel = f.on_delete ?? f.delete_rule ?? null;
+          const onUpd = f.on_update ?? f.update_rule ?? null;
+          return {
+            column: String(f.column_name),
+            refSchema: f.ref_schema ? String(f.ref_schema) : null,
+            refTable: String(f.ref_table),
+            refColumn: String(f.ref_column),
+            onDelete: onDel && String(onDel).toUpperCase() !== 'NO ACTION' ? String(onDel) : null,
+            onUpdate: onUpd && String(onUpd).toUpperCase() !== 'NO ACTION' ? String(onUpd) : null,
+          };
+        });
 
         const tblKey = assertSafeKey(getTableSnapshotKey(tableName, targetSchema));
         snapshot.tables[tblKey] = { name: tableName, schema: targetSchema, columns, indexes, foreignKeys };
@@ -831,7 +846,7 @@ export async function introspectDatabase(driver, opts = {}) {
           const colKey = String(c.column_key ?? c.COLUMN_KEY ?? '');
           columns[colName] = {
             columnName: colName,
-            sqlType: String(c.column_type ?? c.COLUMN_TYPE ?? 'TEXT').toUpperCase(),
+            sqlType: String(c.column_type ?? c.COLUMN_TYPE ?? c.data_type ?? c.DATA_TYPE ?? 'TEXT').toUpperCase(),
             nullable: String(c.is_nullable ?? c.IS_NULLABLE).toUpperCase() === 'YES',
             primary: colKey === 'PRI',
             unique: colKey === 'UNI',
@@ -860,9 +875,9 @@ export async function introspectDatabase(driver, opts = {}) {
           rawIndexes[idxName].columns.push(idxCol);
         }
 
-        // Introspect foreign keys (including constraint_name so InnoDB auto-FK indexes are excluded cleanly)
+        // Introspect foreign keys (including constraint_name and ref_schema so InnoDB auto-FK indexes are excluded cleanly)
         const fkRes = await driver.query(
-          `SELECT kcu.constraint_name, kcu.column_name, kcu.referenced_table_name AS ref_table, kcu.referenced_column_name AS ref_column, rc.delete_rule AS on_delete, rc.update_rule AS on_update FROM information_schema.key_column_usage kcu JOIN information_schema.referential_constraints rc ON kcu.constraint_name = rc.constraint_name AND kcu.table_schema = rc.constraint_schema WHERE kcu.table_schema = ${schemaExpr} AND kcu.table_name = ? AND kcu.referenced_table_name IS NOT NULL ORDER BY kcu.ordinal_position`,
+          `SELECT kcu.constraint_name, kcu.column_name, kcu.referenced_table_schema AS ref_schema, kcu.referenced_table_name AS ref_table, kcu.referenced_column_name AS ref_column, rc.delete_rule AS on_delete, rc.update_rule AS on_update FROM information_schema.key_column_usage kcu JOIN information_schema.referential_constraints rc ON kcu.constraint_name = rc.constraint_name AND kcu.table_schema = rc.constraint_schema WHERE kcu.table_schema = ${schemaExpr} AND kcu.table_name = ? AND kcu.referenced_table_name IS NOT NULL ORDER BY kcu.ordinal_position`,
           qParams
         );
         /** @type {Set<string>} */
@@ -876,8 +891,10 @@ export async function introspectDatabase(driver, opts = {}) {
           fkColumns.add(col);
           const onDel = f.on_delete ?? f.DELETE_RULE ?? null;
           const onUpd = f.on_update ?? f.UPDATE_RULE ?? null;
+          const refSchemaRaw = f.ref_schema ?? f.REFERENCED_TABLE_SCHEMA ?? null;
           return {
             column: col,
+            refSchema: refSchemaRaw ? String(refSchemaRaw) : null,
             refTable: String(f.ref_table ?? f.REFERENCED_TABLE_NAME),
             refColumn: String(f.ref_column ?? f.REFERENCED_COLUMN_NAME),
             onDelete: onDel && String(onDel).toUpperCase() !== 'NO ACTION' ? String(onDel) : null,
@@ -1014,6 +1031,7 @@ export function buildSnapshotFromEntities(entities, dialect, namingStrategy = 's
       if (colDef.references) {
         foreignKeys.push({
           column: colName,
+          refSchema: colDef.references.schema ?? null,
           refTable: colDef.references.table,
           refColumn: colDef.references.column,
           onDelete: colDef.references.onDelete,
@@ -1115,6 +1133,7 @@ export function buildSnapshotFromEntities(entities, dialect, namingStrategy = 's
         foreignKeys: [
           {
             column: resolved.joinColumn,
+            refSchema: meta.schema ?? null,
             refTable: meta.table,
             refColumn: srcPk.columnName,
             onDelete,
@@ -1122,6 +1141,7 @@ export function buildSnapshotFromEntities(entities, dialect, namingStrategy = 's
           },
           {
             column: resolved.inverseJoinColumn,
+            refSchema: resolved.targetMeta.schema ?? null,
             refTable: resolved.targetMeta.table,
             refColumn: tgtPk.columnName,
             onDelete,
@@ -1133,6 +1153,150 @@ export function buildSnapshotFromEntities(entities, dialect, namingStrategy = 's
   }
 
   return snapshot;
+}
+
+/**
+ * Normalizes a SQL type string for structural diff comparison across snapshots & live databases.
+ * @param {unknown} rawSqlType
+ * @param {boolean} [stripParams=false]
+ * @returns {string}
+ */
+function normalizeComparableSqlType(rawSqlType, stripParams = false) {
+  let t = String(rawSqlType || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, ' ')
+    .replace(/\s*\(\s*/g, '(')
+    .replace(/\s*,\s*/g, ',')
+    .replace(/\s*\)/g, ')');
+  if (t === 'CHARACTER VARYING') t = 'VARCHAR';
+  else if (t.startsWith('CHARACTER VARYING(')) t = 'VARCHAR' + t.slice('CHARACTER VARYING'.length);
+  else if (t === 'CHARACTER') t = 'CHAR';
+  else if (t.startsWith('CHARACTER(')) t = 'CHAR' + t.slice('CHARACTER'.length);
+  else if (t === 'INT4' || t === 'INTEGER' || t === 'SERIAL') t = 'INT';
+  else if (t === 'INT8' || t === 'BIGSERIAL') t = 'BIGINT';
+  else if (t === 'INT2' || t === 'SMALLSERIAL') t = 'SMALLINT';
+  else if (t === 'BOOL' || t === 'TINYINT(1)') t = 'BOOLEAN';
+  else if (t === 'DOUBLE PRECISION' || t === 'FLOAT8') t = 'DOUBLE';
+  else if (t === 'REAL' || t === 'FLOAT4') t = 'FLOAT';
+  else if (t === 'TIMESTAMP WITH TIME ZONE') t = 'TIMESTAMPTZ';
+  else if (t === 'TIMESTAMP WITHOUT TIME ZONE') t = 'TIMESTAMP';
+  else if (t === 'NUMERIC') t = 'DECIMAL';
+  else if (t.startsWith('NUMERIC(')) t = 'DECIMAL' + t.slice('NUMERIC'.length);
+  t = t.replace(/^(TINYINT|SMALLINT|MEDIUMINT|INT|BIGINT)\(\d+\)$/, '$1');
+  if (stripParams) {
+    t = t.replace(/\([^)]*\)$/, '');
+  }
+  return t;
+}
+
+/**
+ * Serializes a column default metadata value deterministically for snapshot comparison.
+ * @param {any} col
+ * @returns {string}
+ */
+function serializeComparableDefault(col) {
+  if (col.generated === 'now' || col.isCreatedAt || col.isUpdatedAt) {
+    return '__NOW__';
+  }
+  if (!col.hasDefault) return '__NONE__';
+  const v = col.defaultValue;
+  if (v === undefined) return '__NONE__';
+  if (v === null) return '__NULL__';
+  if (v instanceof Date) return `date:${v.toISOString()}`;
+  if (typeof v === 'bigint') return `bigint:${v.toString()}`;
+  return JSON.stringify(v);
+}
+
+/**
+ * Serializes a column foreign-key reference deterministically for snapshot comparison.
+ * @param {any} ref
+ * @returns {string}
+ */
+function serializeComparableRef(ref) {
+  if (!ref || !ref.table) return '';
+  return JSON.stringify({
+    schema: ref.schema ?? null,
+    table: ref.table,
+    column: ref.column ?? 'id',
+    onDelete: ref.onDelete ? String(ref.onDelete).toUpperCase() : null,
+    onUpdate: ref.onUpdate ? String(ref.onUpdate).toUpperCase() : null,
+  });
+}
+
+/**
+ * Detects structural alterations between a previous and next snapshot column definition.
+ * Safely accounts for partial metadata returned by live database introspection (`prevCol.kind === undefined`).
+ * @param {any} prevCol
+ * @param {any} nextCol
+ * @returns {string[]}
+ */
+function detectColumnChanges(prevCol, nextCol) {
+  /** @type {string[]} */
+  const changes = [];
+  const isLivePrev = prevCol.kind === undefined;
+
+  if (prevCol.sqlType !== undefined && nextCol.sqlType !== undefined) {
+    const stripParams = isLivePrev && !String(prevCol.sqlType).includes('(');
+    const prevType = normalizeComparableSqlType(prevCol.sqlType, stripParams);
+    const nextType = normalizeComparableSqlType(nextCol.sqlType, stripParams);
+    if (prevType !== nextType) {
+      changes.push('type');
+    }
+  } else if (!isLivePrev && prevCol.kind !== nextCol.kind) {
+    changes.push('type');
+  }
+
+  if (Boolean(prevCol.nullable) !== Boolean(nextCol.nullable)) {
+    changes.push('nullable');
+  }
+
+  if (Boolean(prevCol.primary) !== Boolean(nextCol.primary)) {
+    changes.push('primary');
+  }
+
+  if (!isLivePrev) {
+    if (
+      (prevCol.length ?? null) !== (nextCol.length ?? null) ||
+      (prevCol.precision ?? null) !== (nextCol.precision ?? null) ||
+      (prevCol.scale ?? null) !== (nextCol.scale ?? null) ||
+      (prevCol.nativeType ?? null) !== (nextCol.nativeType ?? null) ||
+      JSON.stringify(prevCol.enumValues ?? null) !== JSON.stringify(nextCol.enumValues ?? null)
+    ) {
+      if (!changes.includes('type')) changes.push('type');
+    }
+    if (Boolean(prevCol.unique) !== Boolean(nextCol.unique)) {
+      changes.push('unique');
+    }
+    if (serializeComparableDefault(prevCol) !== serializeComparableDefault(nextCol)) {
+      changes.push('default');
+    }
+    if (serializeComparableRef(prevCol.references) !== serializeComparableRef(nextCol.references)) {
+      changes.push('references');
+    }
+  }
+
+  return changes;
+}
+
+/**
+ * Detects whether an existing index definition changed columns, uniqueness, or partial WHERE predicate.
+ * @param {any} prevIdx
+ * @param {any} nextIdx
+ * @returns {boolean}
+ */
+function hasIndexChanged(prevIdx, nextIdx) {
+  if (Boolean(prevIdx.unique) !== Boolean(nextIdx.unique)) return true;
+  const prevCols = Array.isArray(prevIdx.columns) ? prevIdx.columns : [];
+  const nextCols = Array.isArray(nextIdx.columns) ? nextIdx.columns : [];
+  if (prevCols.length !== nextCols.length) return true;
+  for (let i = 0; i < prevCols.length; i += 1) {
+    if (prevCols[i] !== nextCols[i]) return true;
+  }
+  if (prevIdx.where !== undefined && (prevIdx.where ?? null) !== (nextIdx.where ?? null)) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -1172,10 +1336,14 @@ export function diffSnapshots(fromSnapshot, toSnapshot) {
   const columnsToAdd = [];
   /** @type {Array<{ table: string, tableKey: string, schema: string | null, columnName: string }>} */
   const columnsToDrop = [];
+  /** @type {Array<{ table: string, tableKey: string, schema: string | null, columnName: string, previous: any, column: any, changes: string[] }>} */
+  const columnsToAlter = [];
   /** @type {Array<{ table: string, tableKey: string, schema: string | null, index: any }>} */
   const indexesToAdd = [];
   /** @type {Array<{ table: string, tableKey: string, schema: string | null, indexName: string }>} */
   const indexesToDrop = [];
+  /** @type {Array<{ table: string, tableKey: string, schema: string | null, indexName: string, previous: any, index: any }>} */
+  const indexesToAlter = [];
 
   for (const [tableKey, nextTable] of Object.entries(nextTables)) {
     const tableName = nextTable.name ?? tableKey;
@@ -1191,6 +1359,19 @@ export function diffSnapshots(fromSnapshot, toSnapshot) {
     for (const [colName, nextCol] of Object.entries(nextCols)) {
       if (!Object.hasOwn(prevCols, colName)) {
         columnsToAdd.push({ table: tableName, tableKey, schema: tblSchema, column: nextCol });
+      } else {
+        const changes = detectColumnChanges(prevCols[colName], nextCol);
+        if (changes.length > 0) {
+          columnsToAlter.push({
+            table: tableName,
+            tableKey,
+            schema: tblSchema,
+            columnName: colName,
+            previous: prevCols[colName],
+            column: nextCol,
+            changes,
+          });
+        }
       }
     }
 
@@ -1205,6 +1386,15 @@ export function diffSnapshots(fromSnapshot, toSnapshot) {
     for (const [idxName, nextIdx] of Object.entries(nextIndexes)) {
       if (!Object.hasOwn(prevIndexes, idxName)) {
         indexesToAdd.push({ table: tableName, tableKey, schema: tblSchema, index: nextIdx });
+      } else if (hasIndexChanged(prevIndexes[idxName], nextIdx)) {
+        indexesToAlter.push({
+          table: tableName,
+          tableKey,
+          schema: tblSchema,
+          indexName: idxName,
+          previous: prevIndexes[idxName],
+          index: nextIdx,
+        });
       }
     }
     for (const idxName of Object.keys(prevIndexes)) {
@@ -1225,8 +1415,10 @@ export function diffSnapshots(fromSnapshot, toSnapshot) {
     tablesToDrop.length > 0 ||
     columnsToAdd.length > 0 ||
     columnsToDrop.length > 0 ||
+    columnsToAlter.length > 0 ||
     indexesToAdd.length > 0 ||
-    indexesToDrop.length > 0;
+    indexesToDrop.length > 0 ||
+    indexesToAlter.length > 0;
 
   return {
     hasChanges,
@@ -1234,8 +1426,10 @@ export function diffSnapshots(fromSnapshot, toSnapshot) {
     tablesToDrop,
     columnsToAdd,
     columnsToDrop,
+    columnsToAlter,
     indexesToAdd,
     indexesToDrop,
+    indexesToAlter,
   };
 }
 
@@ -1300,6 +1494,34 @@ export async function synchronizeSchema(dataSource, options = {}) {
   }
 
   if (options.dropUnusedColumns) {
+    /** @type {Set<string>} */
+    const droppedIdxKeys = new Set();
+    for (const { table, tableKey, schema, indexName } of diff.indexesToDrop) {
+      builder.dropIndex(indexName, table, schema ? { schema } : {});
+      droppedIdxKeys.add(`${tableKey}\0${indexName}`);
+    }
+    // Also drop any remaining live index referencing a column about to be dropped
+    /** @type {Map<string, Set<string>>} */
+    const droppedColsByTable = new Map();
+    for (const { tableKey, columnName } of diff.columnsToDrop) {
+      let set = droppedColsByTable.get(tableKey);
+      if (!set) {
+        set = new Set();
+        droppedColsByTable.set(tableKey, set);
+      }
+      set.add(columnName);
+    }
+    for (const [tableKey, colSet] of droppedColsByTable.entries()) {
+      const liveTbl = Object.hasOwn(liveSnapshot.tables, tableKey) ? liveSnapshot.tables[tableKey] : null;
+      if (!liveTbl?.indexes) continue;
+      for (const [idxName, idx] of Object.entries(liveTbl.indexes)) {
+        if (droppedIdxKeys.has(`${tableKey}\0${idxName}`)) continue;
+        if (Array.isArray(idx.columns) && idx.columns.some((c) => colSet.has(c))) {
+          builder.dropIndex(idxName, liveTbl.name ?? tableKey, liveTbl.schema ? { schema: liveTbl.schema } : {});
+          droppedIdxKeys.add(`${tableKey}\0${idxName}`);
+        }
+      }
+    }
     for (const { table, schema, columnName } of diff.columnsToDrop) {
       builder.dropColumn(table, columnName, schema ? { schema } : {});
     }
@@ -1313,7 +1535,14 @@ export async function synchronizeSchema(dataSource, options = {}) {
     });
   }
 
-  const count = await builder.execute(dataSource);
+  let count = 0;
+  if (builder.toSql().length > 0) {
+    if (dataSource.dialect.supportsTransactionalDdl && !dataSource.isInTransaction) {
+      count = await dataSource.transaction(async (txMgr) => builder.execute(txMgr));
+    } else {
+      count = await builder.execute(dataSource);
+    }
+  }
   if (typeof dataSource.driver.clearStatementCache === 'function') {
     dataSource.driver.clearStatementCache();
   }

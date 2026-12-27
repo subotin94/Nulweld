@@ -430,9 +430,33 @@ export class RcSelect extends Component {
       }
 
       if (key === 'Tab' && isOpen) {
+        if (isSearchTarget) {
+          focusTrigger();
+        }
         closePanel(false);
       }
     };
+
+    const hiddenInputs = name
+      ? multiple && Array.isArray(resolvedValue)
+        ? resolvedValue.map((v, idx) =>
+            h('input', {
+              key: `hidden-${idx}-${String(v ?? '')}`,
+              type: 'hidden',
+              name,
+              value: v === null || v === undefined ? '' : String(v),
+              disabled: isDisabled,
+            }),
+          )
+        : [
+            h('input', {
+              type: 'hidden',
+              name,
+              value: resolvedValue === null || resolvedValue === undefined ? '' : String(resolvedValue),
+              disabled: isDisabled,
+            }),
+          ]
+      : [];
 
     return h(
       'div',
@@ -441,6 +465,7 @@ export class RcSelect extends Component {
         class: cx('rc-select-host', isOpen && 'rc-select-host-open', cls, className),
         onKeyDown: handleKeyDown,
       },
+      ...hiddenInputs,
       h(
         'rc-select',
         {

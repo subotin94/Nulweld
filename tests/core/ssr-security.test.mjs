@@ -385,16 +385,20 @@ describe('renderToString — SSR & XSS security', () => {
     assert.ok(!mathStyleSsr.includes('<script>'), 'MathML <style> must escape raw <script>');
     assert.ok(mathStyleSsr.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
 
-    // 2. HTML integration points (<foreignObject> and MathML mi/mo/mn/ms/mtext/annotation-xml) reset to HTML raw text mode
-    const foStyleSsr = renderToString(
-      h('svg', null, h('foreignObject', null, h('style', null, '.a > .b { content: "</style>"; }'))),
-    );
-    assert.equal(
-      foStyleSsr,
-      '<svg><foreignObject><style>.a > .b { content: "<\\/style>"; }</style></foreignObject></svg>',
-    );
+    // 2. Spec-compliant HTML integration points switch to HTML raw text mode:
+    //    - In SVG: ONLY <foreignObject>, <desc>, <title>
+    //    - In MathML: <mi>, <mo>, <mn>, <ms>, <mtext>, and <annotation-xml> ONLY with encoding="text/html" | "application/xhtml+xml"
+    for (const svgIntegrationTag of ['foreignObject', 'desc', 'title']) {
+      const svgIntegrationSsr = renderToString(
+        h('svg', null, h(svgIntegrationTag, null, h('style', null, '.a > .b { content: "</style>"; }'))),
+      );
+      assert.equal(
+        svgIntegrationSsr,
+        `<svg><${svgIntegrationTag}><style>.a > .b { content: "<\\/style>"; }</style></${svgIntegrationTag}></svg>`,
+      );
+    }
 
-    for (const integrationTag of ['mi', 'mo', 'mn', 'ms', 'mtext', 'annotation-xml']) {
+    for (const integrationTag of ['mi', 'mo', 'mn', 'ms', 'mtext']) {
       const mathIntegrationSsr = renderToString(
         h('math', null, h(integrationTag, null, h('style', null, '.a > .b { content: "</style>"; }'))),
       );
@@ -402,6 +406,43 @@ describe('renderToString — SSR & XSS security', () => {
         mathIntegrationSsr,
         `<math><${integrationTag}><style>.a > .b { content: "<\\/style>"; }</style></${integrationTag}></math>`,
       );
+    }
+
+    for (const htmlEncoding of ['text/html', 'application/xhtml+xml', '  TEXT/HTML  ', ' Application/XHTML+XML ']) {
+      const annotSsr = renderToString(
+        h(
+          'math',
+          null,
+          h('annotation-xml', { encoding: htmlEncoding }, h('style', null, '.a > .b { content: "</style>"; }')),
+        ),
+      );
+      assert.equal(
+        annotSsr,
+        `<math><annotation-xml encoding="${htmlEncoding}"><style>.a > .b { content: "<\\/style>"; }</style></annotation-xml></math>`,
+      );
+    }
+
+    // 2b. Non-spec foreign content tags MUST NOT switch to HTML raw text mode (prevents mXSS):
+    //     - <math><annotation-xml> without valid HTML encoding
+    //     - <math><foreignObject> (foreignObject is an SVG integration point, NOT MathML)
+    //     - <svg><mi> / <svg><mtext> (mi/mtext are MathML integration points, NOT SVG)
+    //     - <math><svg><desc> (nested <svg> directly inside <math> stays in MathML namespace)
+    const nonSpecCases = [
+      h('math', null, h('annotation-xml', null, h('style', null, '<img src=x onerror=alert(1)>'))),
+      h(
+        'math',
+        null,
+        h('annotation-xml', { encoding: 'application/mathml+xml' }, h('style', null, '<img src=x onerror=alert(1)>')),
+      ),
+      h('math', null, h('foreignObject', null, h('style', null, '<img src=x onerror=alert(1)>'))),
+      h('svg', null, h('mi', null, h('style', null, '<img src=x onerror=alert(1)>'))),
+      h('svg', null, h('mtext', null, h('style', null, '<img src=x onerror=alert(1)>'))),
+      h('math', null, h('svg', null, h('desc', null, h('style', null, '<img src=x onerror=alert(1)>')))),
+    ];
+    for (const vnode of nonSpecCases) {
+      const out = renderToString(vnode);
+      assert.ok(!out.includes('<img'), `Non-spec foreign integration point must escape raw HTML tags: ${out}`);
+      assert.ok(out.includes('&lt;img src=x onerror=alert(1)&gt;'), `Expected escaped payload in: ${out}`);
     }
 
     // 3. Re-entering <svg> inside <foreignObject> restores foreign-content escaping

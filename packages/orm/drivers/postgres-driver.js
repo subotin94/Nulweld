@@ -1510,10 +1510,16 @@ class PostgresWireClient extends EventEmitter {
         if (settled || chunk.length === 0) return;
         settled = true;
         cleanup();
-        const byte = chunk[0];
-        if (chunk.length > 1) {
-          sock.unshift(chunk.subarray(1));
+        if (chunk.length > 1 || sock.readableLength > 0) {
+          sock.destroy();
+          reject(
+            new Error(
+              'PostgreSQL STARTTLS security violation: unsolicited pre-TLS plaintext data received after SSLRequest response'
+            )
+          );
+          return;
         }
+        const byte = chunk[0];
         if (byte === 0x53 /* 'S' */) {
           resolve(true);
         } else if (byte === 0x4e /* 'N' */) {
@@ -1757,6 +1763,10 @@ class PostgresWireClient extends EventEmitter {
         return;
       case 0x43: { // 'C' CommandComplete
         if (this._active) {
+          if (this._active.commandTag !== null) {
+            this._active.fields = [];
+            this._active.rows = [];
+          }
           const nul = payload.indexOf(0);
           this._active.commandTag = payload.subarray(0, nul === -1 ? payload.length : nul).toString('utf8');
         }
@@ -2175,22 +2185,69 @@ class PostgresWireClient extends EventEmitter {
     if (!this.backendProcessId && !this.backendSecretKey) {
       throw new Error('PostgreSQL backend cancel key is not available');
     }
-    const cancelSock = await this._openTcpSocket(undefined, this.config.connectTimeoutMs);
+    const cfg = this.config;
+    /** @type {net.Socket | null} */
+    let rawCancelSock = null;
+    /** @type {net.Socket | tls.TLSSocket | null} */
+    let cancelSock = null;
+    let timedOut = false;
+    const timeoutErr = new Error(`PostgreSQL CancelRequest timed out after ${cfg.connectTimeoutMs}ms`);
+    const connectTimer = setTimeout(() => {
+      timedOut = true;
+      if (cancelSock && !cancelSock.destroyed) cancelSock.destroy();
+      if (rawCancelSock && !rawCancelSock.destroyed) rawCancelSock.destroy();
+    }, cfg.connectTimeoutMs);
+    if (typeof connectTimer.unref === 'function') connectTimer.unref();
+
     try {
+      rawCancelSock = await this._openTcpSocket((s) => {
+        rawCancelSock = s;
+      }, cfg.connectTimeoutMs);
+      if (timedOut) throw timeoutErr;
+      cancelSock = rawCancelSock;
+
+      if (cfg.sslMode) {
+        const accepted = await this._negotiateSsl(rawCancelSock);
+        if (timedOut) throw timeoutErr;
+        if (accepted) {
+          cancelSock = await this._upgradeTls(rawCancelSock, (ts) => {
+            cancelSock = ts;
+          });
+          if (timedOut) throw timeoutErr;
+          ensureFallbackErrorListener(rawCancelSock);
+        } else if (cfg.sslMode === 'require') {
+          throw new Error('PostgreSQL server rejected SSL/TLS upgrade for CancelRequest');
+        }
+      }
+
+      clearTimeout(connectTimer);
+      const activeSock = cancelSock;
       const packet = buildCancelRequest(this.backendProcessId, this.backendSecretKey);
       await new Promise((resolve) => {
         let done = false;
         const finish = () => {
           if (done) return;
           done = true;
+          clearTimeout(closeTimer);
+          activeSock.removeListener('end', finish);
+          activeSock.removeListener('close', finish);
+          activeSock.removeListener('error', finish);
           resolve(undefined);
         };
-        cancelSock.once('error', finish);
-        cancelSock.once('close', finish);
-        cancelSock.end(packet, finish);
+        const closeTimer = setTimeout(finish, 500);
+        if (typeof closeTimer.unref === 'function') closeTimer.unref();
+        activeSock.once('end', finish);
+        activeSock.once('close', finish);
+        activeSock.once('error', finish);
+        activeSock.resume();
+        activeSock.end(packet);
       });
     } finally {
-      cancelSock.destroy();
+      clearTimeout(connectTimer);
+      if (cancelSock && !cancelSock.destroyed) cancelSock.destroy();
+      if (rawCancelSock && rawCancelSock !== cancelSock && !rawCancelSock.destroyed) {
+        rawCancelSock.destroy();
+      }
     }
   }
 

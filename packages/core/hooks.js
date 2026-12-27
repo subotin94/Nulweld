@@ -7,7 +7,7 @@
  * Zero external dependencies. Zero `node:*` imports.
  */
 
-import { signal, untrack, flushPending } from './signals.js';
+import { signal, untrack, flushPending, beginCommitBatch, endCommitBatch } from './signals.js';
 import {
   initInstanceSignals,
   initInstanceProps,
@@ -411,8 +411,9 @@ export function flushCommitEffects() {
   /** @type {unknown} */
   let firstError = undefined;
   let hasError = false;
+  beginCommitBatch();
   try {
-    if (renderState.commitEffects.length > 0) {
+    while (renderState.commitEffects.length > 0) {
       const queue = renderState.commitEffects;
       renderState.commitEffects = [];
       for (let i = 0; i < queue.length; i++) {
@@ -427,6 +428,7 @@ export function flushCommitEffects() {
       }
     }
   } finally {
+    endCommitBatch();
     try {
       flushPending();
     } catch (err) {
@@ -549,6 +551,51 @@ export function createId() {
  * for safe server-to-client hydration state transfer.
  */
 export const SSR_STATE_KEY = '__NULWELD_SSR_STATE__';
+const SSR_STATE_SCRIPT_FALLBACK_ID = '__nulweld_ssr_state';
+
+/** @type {WeakMap<object, { state: any, consumed: boolean }>} */
+const parsedSsrScriptState = new WeakMap();
+
+/**
+ * Check whether a DOM node is a CSP-safe `<script type="application/json">` element.
+ * @param {any} el
+ * @returns {boolean}
+ */
+function isJsonScriptElement(el) {
+  if (!el || typeof el !== 'object') return false;
+  const tag = String(el.tagName || el.localName || '').toLowerCase();
+  if (tag !== 'script') return false;
+  const typeAttr = typeof el.getAttribute === 'function' ? el.getAttribute('type') : el.type;
+  return typeof typeAttr === 'string' && typeAttr.trim().toLowerCase() === 'application/json';
+}
+
+/**
+ * Locate and parse/cache CSP-safe `<script id="__NULWELD_SSR_STATE__" type="application/json">`
+ * (or fallback id `__nulweld_ssr_state`) on the client when `window.__NULWELD_SSR_STATE__` is absent.
+ * @returns {{ state: any, consumed: boolean } | null}
+ */
+function readSsrStateFromScript() {
+  const doc = /** @type {any} */ (globalThis).document;
+  if (!doc || typeof doc.getElementById !== 'function') return null;
+  let el = doc.getElementById(SSR_STATE_KEY);
+  if (!isJsonScriptElement(el)) {
+    el = doc.getElementById(SSR_STATE_SCRIPT_FALLBACK_ID);
+    if (!isJsonScriptElement(el)) return null;
+  }
+  const cached = parsedSsrScriptState.get(el);
+  if (cached) return cached;
+  const raw = typeof el.textContent === 'string' ? el.textContent.trim() : '';
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    const sanitized = cloneSsrStateValue(parsed);
+    const entry = { state: sanitized, consumed: false };
+    parsedSsrScriptState.set(el, entry);
+    return entry;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Returns `true` during `renderToString()` or in a non-browser/Node runtime without `window`/`document`.
@@ -567,8 +614,9 @@ export function isBrowser() {
 }
 
 /**
- * Read initial SSR state serialized into `window.__NULWELD_SSR_STATE__` (on the client)
- * or passed via `renderToString(vnode, { ssrState })` (on the server).
+ * Read initial SSR state serialized into `window.__NULWELD_SSR_STATE__` (or a CSP-safe
+ * `<script id="__NULWELD_SSR_STATE__" type="application/json">` / `#__nulweld_ssr_state` element
+ * on the client) or passed via `renderToString(vnode, { ssrState })` (on the server).
  * Rejects prototype-pollution keys (`__proto__`, `constructor`, `prototype`).
  * @template T
  * @param {T} [fallback]
@@ -583,13 +631,20 @@ export function getSsrState(fallback, options) {
 
   let rootState = undefined;
   let fromWindow = false;
+  /** @type {{ state: any, consumed: boolean } | null} */
+  let scriptEntry = null;
   if (renderState.isSSR) {
     rootState = renderState.ssrState;
   } else if (typeof globalThis !== 'undefined') {
     const win = /** @type {any} */ (globalThis).window;
-    if (win && Object.prototype.hasOwnProperty.call(win, SSR_STATE_KEY)) {
+    if (win && Object.prototype.hasOwnProperty.call(win, SSR_STATE_KEY) && win[SSR_STATE_KEY] !== undefined) {
       rootState = win[SSR_STATE_KEY];
       fromWindow = true;
+    } else {
+      scriptEntry = readSsrStateFromScript();
+      if (scriptEntry && !scriptEntry.consumed) {
+        rootState = scriptEntry.state;
+      }
     }
   }
 
@@ -605,7 +660,7 @@ export function getSsrState(fallback, options) {
       rootState[key] !== undefined
     ) {
       const value = rootState[key];
-      if (fromWindow && options?.consume) {
+      if ((fromWindow || scriptEntry) && options?.consume) {
         try {
           delete rootState[key];
         } catch {}
@@ -615,17 +670,22 @@ export function getSsrState(fallback, options) {
     return /** @type {T} */ (fallback);
   }
 
-  if (fromWindow && options?.consume) {
-    try {
-      delete (/** @type {any} */ (globalThis).window)[SSR_STATE_KEY];
-    } catch {}
+  if (options?.consume) {
+    if (fromWindow) {
+      try {
+        delete (/** @type {any} */ (globalThis).window)[SSR_STATE_KEY];
+      } catch {}
+    } else if (scriptEntry) {
+      scriptEntry.consumed = true;
+      scriptEntry.state = undefined;
+    }
   }
   return options?.clone ? cloneSsrStateValue(rootState) : rootState;
 }
 
 /**
- * Clone plain SSR state values so client mutations do not corrupt `window.__NULWELD_SSR_STATE__`
- * across remounts or sibling consumers.
+ * Clone plain SSR state values safely (always stripping `__proto__`, `constructor`, and `prototype`
+ * on plain objects, preserving cyclic graphs, and cloning non-plain built-ins via `structuredClone`).
  * @template T
  * @param {T} value
  * @param {WeakMap<object, any>} [seen]
@@ -633,11 +693,6 @@ export function getSsrState(fallback, options) {
  */
 function cloneSsrStateValue(value, seen) {
   if (value === null || typeof value !== 'object') return value;
-  if (!seen && typeof structuredClone === 'function') {
-    try {
-      return structuredClone(value);
-    } catch {}
-  }
   const visited = seen || new WeakMap();
   if (visited.has(value)) {
     return visited.get(value);
@@ -663,6 +718,13 @@ function cloneSsrStateValue(value, seen) {
       out[k] = cloneSsrStateValue(/** @type {any} */ (value)[k], visited);
     }
     return /** @type {T} */ (out);
+  }
+  if (typeof structuredClone === 'function') {
+    try {
+      const cloned = structuredClone(value);
+      visited.set(value, cloned);
+      return cloned;
+    } catch {}
   }
   return value;
 }

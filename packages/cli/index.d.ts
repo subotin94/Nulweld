@@ -5,7 +5,7 @@
 
 export type InitTemplate = 'fullstack' | 'frontend' | 'backend' | 'empty';
 export type RenderMode = 'ssr' | 'spa' | 'api-only';
-export type GeneratorKind = 'app' | 'lib';
+export type GeneratorKind = 'app' | 'lib' | 'resource';
 export type AppType = 'frontend' | 'backend' | 'fullstack';
 export type LibRuntime = 'isomorphic' | 'browser' | 'node';
 export type ProjectType = 'application' | 'library';
@@ -79,6 +79,7 @@ export interface StartDevServerOptions {
   projectName?: string | null;
   port?: number;
   host?: string;
+  allowedHosts?: string[] | string;
   proxy?: string | null;
   api?: string | null;
   apiPort?: number;
@@ -165,6 +166,7 @@ export interface StartWorkspaceDevOptions {
   targets?: Array<string | DevTargetSpec>;
   all?: boolean;
   host?: string;
+  allowedHosts?: string[] | string;
   port?: number;
   apiPort?: number;
   proxy?: string | null;
@@ -176,13 +178,14 @@ export interface StartWorkspaceDevOptions {
   interactive?: boolean;
   cwd?: string;
   workspaceRoot?: string | null;
+  onEvent?: (event: Record<string, unknown>) => void;
   onQuit?: () => void;
 }
 
 export interface WorkspaceDevHandle {
   frontends: DevServerHandle[];
   backends: BackendServerHandle[];
-  skipped: Array<{ name: string; port: number; reason: string }>;
+  skipped: Array<{ name: string; kind: 'frontend' | 'backend'; port: number; reason: string }>;
   watcher: WorkspaceWatcherHandle;
   url: string | null;
   port: number | null;
@@ -322,12 +325,14 @@ export interface AuditViolation {
   script?: string;
   specifier?: string;
   message: string;
+  hint?: string;
   [key: string]: unknown;
 }
 
 export interface AuditProjectOptions {
   dir?: string;
   silent?: boolean;
+  json?: boolean;
   workspace?: Workspace | null;
   graph?: ProjectGraph | null;
   projectName?: string | null;
@@ -347,6 +352,9 @@ export interface InitProjectOptions {
   render?: RenderMode;
   name?: string;
   scope?: string;
+  ai?: boolean;
+  mcp?: boolean;
+  strictZeroDep?: boolean;
   force?: boolean;
   silent?: boolean;
 }
@@ -382,11 +390,96 @@ export interface GenerateProjectOptions {
   runtime?: LibRuntime;
   scope?: string | null;
   importPath?: string | null;
+  project?: string | null;
+  shared?: string | null;
   port?: number;
   apiPort?: number;
   dir?: string;
+  dryRun?: boolean;
   force?: boolean;
   silent?: boolean;
+}
+
+export interface BuildResourceFilesOptions {
+  resourceName: string;
+  targetProject: Pick<WorkspaceProject, 'name' | 'rootRel'>;
+  sharedLib?: Pick<WorkspaceProject, 'name' | 'rootRel' | 'importPath'> | null;
+}
+
+export interface BuildResourceFilesResult {
+  files: Record<string, string>;
+  slug: string;
+  pascal: string;
+  baseDir: string;
+}
+
+export interface BuildConsumerAiFilesOptions {
+  pkgName?: string;
+  scope?: string;
+  preset?: InitTemplate;
+  renderMode?: RenderMode;
+  projects?: Array<{
+    name: string;
+    projectType: ProjectType | string;
+    runtime: LibRuntime | string;
+    rootRel: string;
+    importPath?: string | null;
+  }>;
+  includeMcp?: boolean;
+  strictZeroDep?: boolean;
+}
+
+export interface InitConsumerAiOptions {
+  dir?: string;
+  force?: boolean;
+  includeMcp?: boolean;
+  strictZeroDep?: boolean;
+  silent?: boolean;
+}
+
+export interface InitConsumerAiResult {
+  rootDir: string;
+  preset: InitTemplate;
+  renderMode: RenderMode;
+  written: string[];
+  skipped: string[];
+}
+
+export interface McpHandlerOptions {
+  cwd?: string;
+  allowWrite?: boolean;
+}
+
+export interface McpToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface McpHandler {
+  handleMessage(message: Record<string, unknown>): Promise<Record<string, unknown> | null>;
+  callTool(name: string, args?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  tools: McpToolDefinition[];
+}
+
+export interface McpReadableStream {
+  on(event: string, listener: (...args: any[]) => void): unknown;
+  off(event: string, listener: (...args: any[]) => void): unknown;
+  resume?: () => unknown;
+}
+
+export interface McpWritableStream {
+  write(chunk: string | Uint8Array): unknown;
+}
+
+export interface StartMcpServerOptions extends McpHandlerOptions {
+  input?: McpReadableStream;
+  output?: McpWritableStream;
+}
+
+export interface McpServerHandle {
+  handler: McpHandler;
+  close(): void;
 }
 
 export interface WorkspaceProject {
@@ -420,13 +513,75 @@ export interface Workspace {
   boundaries: { enforce: boolean; rules: Array<Record<string, unknown>> };
   projects: Record<string, WorkspaceProject>;
   projectList: WorkspaceProject[];
+  libsByImportPath: Record<string, WorkspaceProject>;
   browserLibImports: Record<string, string>;
+  allLibImports: Record<string, string>;
+}
+
+export interface WorkspaceLibImportsResult {
+  browserImports: Record<string, string>;
+  allLibImports: Record<string, string>;
+  libsByImportPath: Record<string, WorkspaceProject>;
+}
+
+export interface ProjectGraphNode {
+  name: string;
+  projectType: ProjectType;
+  runtime: LibRuntime;
+  rootRel: string;
+  tags: string[];
+  importPath: string | null;
+  targets: string[];
+}
+
+export interface ProjectGraphEdge {
+  source: string;
+  target: string;
+  type: string;
+}
+
+export interface ProjectImportEdge {
+  source: string;
+  target: string;
+  file: string;
+  line: number;
+  specifier: string;
+  resolvedPath: string | null;
+  viaImportPath: boolean;
+  typeOnly: boolean;
+  kind: string;
 }
 
 export interface ProjectGraph {
-  nodes: Record<string, WorkspaceProject>;
-  dependencies: Record<string, Array<{ target: string; type?: string; sourceFile?: string; specifier?: string }>>;
-  dependents: Record<string, string[]>;
+  nodes: Record<string, ProjectGraphNode>;
+  dependencies: Record<string, Set<string>>;
+  dependents: Record<string, Set<string>>;
+  edges: ProjectGraphEdge[];
+  importEdges: ProjectImportEdge[];
+}
+
+export interface TaskGraphNode {
+  id: string;
+  projectName: string;
+  targetName: string;
+  project: WorkspaceProject;
+  target: Record<string, unknown>;
+  deps: Set<string>;
+}
+
+export interface ChangedFilesResult {
+  isGitRepo: boolean;
+  fallbackAll: boolean;
+  base: string | null;
+  head: string;
+  files: string[];
+  warning: string | null;
+}
+
+export interface AffectedProjectsResult extends ChangedFilesResult {
+  affectsAll: boolean;
+  touchedProjects: string[];
+  affectedProjects: string[];
 }
 
 export interface BoundaryCheckResult {
@@ -451,7 +606,7 @@ export declare const VALID_GENERATORS: readonly GeneratorKind[];
 export declare const VALID_APP_TYPES: readonly AppType[];
 export declare const VALID_LIB_RUNTIMES: readonly LibRuntime[];
 
-export declare function hasUnsafeRawPath(rawUrl: string): boolean;
+export declare function hasUnsafeRawPath(rawUrl: string, options?: { allowColon?: boolean }): boolean;
 export declare function resolveSafePath(rootDir: string, rawUrlPath: string): string | null;
 export declare function extractImportSpecifiers(source: string): ImportSpecifierMatch[];
 export declare function checkPortAvailable(host?: string, port?: number): Promise<PortAvailabilityResult>;
@@ -475,14 +630,19 @@ export declare function auditProject(options?: AuditProjectOptions): AuditProjec
 export declare function initProject(options: InitProjectOptions): Promise<InitProjectResult>;
 export declare function promptInitOptions(options?: PromptInitOptions): Promise<InitProjectOptions>;
 export declare function generateProject(options: GenerateProjectOptions): Promise<Record<string, unknown>>;
+export declare function buildResourceFiles(options: BuildResourceFilesOptions): BuildResourceFilesResult;
+export declare function buildConsumerAiFiles(options?: BuildConsumerAiFilesOptions): Record<string, string>;
+export declare function initConsumerAi(options?: InitConsumerAiOptions): InitConsumerAiResult;
+export declare function createNulweldMcpHandler(options?: McpHandlerOptions): McpHandler;
+export declare function startMcpServer(options?: StartMcpServerOptions): McpServerHandle;
 export declare function loadWorkspace(startDir?: string, options?: { rootDir?: string }): Workspace;
-export declare function hasWorkspaceConfig(dir: string): boolean;
-export declare function buildWorkspaceLibImports(workspace: Workspace): Record<string, string>;
+export declare function hasWorkspaceConfig(rootDir: string): boolean;
+export declare function buildWorkspaceLibImports(workspace: Workspace | null): WorkspaceLibImportsResult;
 export declare function resolveWorkspaceLibSpecifier(
   workspace: Workspace | null,
   specifier: string
 ): { project: WorkspaceProject; diskPath: string; subPath?: string } | null;
-export declare function isBrowserAccessibleLibFile(workspace: Workspace, diskPath: string): boolean;
+export declare function isBrowserAccessibleLibFile(workspace: Workspace, absFilePath: string): boolean;
 export declare function resolveProjectOrDir(
   workspace: Workspace,
   targetArg: string,
@@ -491,16 +651,20 @@ export declare function resolveProjectOrDir(
 export declare function findOwningProject(workspace: Workspace, filePath: string): WorkspaceProject | null;
 export declare function resolveProjectTarget(
   workspace: Workspace,
-  project: WorkspaceProject,
+  projectName: string,
   targetName: string
-): Record<string, unknown> | null;
+): { project: WorkspaceProject; target: Record<string, unknown> };
 export declare function buildProjectGraph(workspace: Workspace): ProjectGraph;
-export declare function topoSortProjects(projectNames: string[], graph: ProjectGraph): string[];
+export declare function topoSortProjects(
+  graph: ProjectGraph,
+  projectNames?: string[] | null,
+  opts?: { allowCycles?: boolean }
+): string[];
 export declare function buildTaskGraph(
   workspace: Workspace,
   graph: ProjectGraph,
-  initialTasks: Array<{ projectName: string; targetName: string }>
-): Record<string, unknown>;
+  rootTasks: Array<{ projectName: string; targetName: string }>
+): Map<string, TaskGraphNode>;
 export declare function formatProjectGraph(
   graph: ProjectGraph,
   format?: GraphFormat,
@@ -512,32 +676,44 @@ export declare function checkWorkspaceBoundaries(
 ): BoundaryCheckResult;
 export declare function isNodeAllowedByWorkspace(
   workspace: Workspace | null,
-  fullPath: string,
+  absFilePath: string,
   relPath: string,
   ext: string
 ): boolean | null;
 export declare function isTokenEnforcedByWorkspace(
   workspace: Workspace | null,
-  fullPath: string,
+  absFilePath: string,
   relPath: string
 ): boolean | null;
 export declare function computeTaskHash(
   workspace: Workspace,
   graph: ProjectGraph,
-  projectName: string,
-  targetName: string,
-  options?: Record<string, unknown>
+  opts: {
+    projectName: string;
+    targetName: string;
+    target?: Record<string, unknown>;
+    cliOptions?: Record<string, unknown>;
+  }
 ): string;
-export declare function resetCache(workspace: Workspace, options?: { silent?: boolean }): boolean;
-export declare function getChangedFiles(
+export declare function resetCache(
   workspace: Workspace,
-  options?: { base?: string | null; head?: string; files?: string[] | null }
-): string[];
+  options?: { silent?: boolean }
+): { cleared: boolean; cacheDir: string };
+export declare function getChangedFiles(
+  workspaceRoot: string,
+  options?: {
+    base?: string | null;
+    head?: string;
+    files?: string[] | null;
+    explicitBase?: boolean;
+    explicitHead?: boolean;
+  }
+): ChangedFilesResult;
 export declare function computeAffectedProjects(
   workspace: Workspace,
   graph: ProjectGraph,
   options?: { base?: string | null; head?: string; files?: string[] | null }
-): { changedFiles: string[]; directlyAffected: string[]; affectedProjects: string[]; allAffected?: boolean };
+): AffectedProjectsResult;
 export declare function runTarget(options: Record<string, unknown>): Promise<Record<string, unknown>>;
 export declare function runMany(options: Record<string, unknown>): Promise<Record<string, unknown>>;
 export declare function runAffected(options: Record<string, unknown>): Promise<Record<string, unknown>>;

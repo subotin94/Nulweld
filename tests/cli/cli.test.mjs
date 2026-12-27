@@ -19,6 +19,8 @@ import {
   extractImportSpecifiers,
 } from '../../packages/cli/nulweld.mjs';
 import { compileTsx } from '../../packages/cli/tsx-compiler.mjs';
+import { HMR_CLIENT_SCRIPT } from '../../packages/cli/lib/constants.mjs';
+import { buildAllowedHostnames } from '../../packages/cli/lib/dev-server.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1596,5 +1598,344 @@ describe('CLI regression suite — symlink escapes, XSS escaping, add hardening,
     const falseBool = spawnSync(process.execPath, [CLI_ENTRY, 'audit', '--help=false', ws], { encoding: 'utf8' });
     assert.equal(falseBool.status, 0, falseBool.stderr);
     assert.ok(falseBool.stdout.includes('Nulweld Audit PASSED'));
+  });
+
+  it('H-11, M-25, M-26: buildProject excludes dotfiles/secrets/DBs/.d.mts/*.test.tsx, safely rewrites HTML tags/head, and keeps prefix .mjs modules', async () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-build-h11-'));
+    tempDirs.push(ws);
+    const appDir = path.join(ws, 'app');
+    const outDir = path.join(ws, 'dist');
+    const write = (rel, content) => {
+      const full = path.join(ws, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    };
+
+    write(
+      'nulweld.json',
+      JSON.stringify({
+        name: 'h11-app',
+        imports: {
+          '@nulweld/web': '/packages/core/index.js',
+          'my-prefix/': '/vendor/my-prefix/',
+        },
+      }),
+    );
+    write('packages/core/index.js', 'export const core = 1;\n');
+    write('vendor/my-prefix/mod.mjs', 'export const prefMod = 42;\n');
+    write('vendor/my-prefix/sync-styles.mjs', 'export const tooling = true;\n');
+    write('vendor/my-prefix/mod.test.mjs', 'export const t = true;\n');
+    write('vendor/my-prefix/.env', 'VENDOR_SECRET=1\n');
+
+    // Public app files + sensitive/hidden/test/declaration files that MUST be excluded
+    write('app/main.tsx', 'export const app = <div>ok</div>;\n');
+    write('app/styles.css', 'body { color: inherit; }\n');
+    write('app/.well-known/security.txt', 'Contact: mailto:sec@example.com\n');
+    write('app/.env', 'DB_PASS=secret\n');
+    write('app/.env.production', 'API_KEY=secret\n');
+    write('app/.hidden/leak.js', 'export const secret = 1;\n');
+    write('app/cert.pem', 'PRIVATE\n');
+    write('app/private.key', 'KEY\n');
+    write('app/ca.crt', 'CERT\n');
+    write('app/store.sqlite', 'SQLITE\n');
+    write('app/store.db', 'DB\n');
+    write('app/debug.log', 'LOG\n');
+    write('app/types.d.mts', 'export declare const x: number;\n');
+    write('app/types.d.cts', 'export declare const y: number;\n');
+    write('app/widget.test.tsx', 'export const testA = 1;\n');
+    write('app/widget.spec.jsx', 'export const specB = 2;\n');
+
+    // M-25: HTML with commented-out <script>/ </head> and inline script strings mentioning <script src=...> and </head>
+    write(
+      'app/index.html',
+      [
+        '<!DOCTYPE html>',
+        '<html>',
+        '<head>',
+        '  <title>H11</title>',
+        '  <!-- <link rel="stylesheet" href="./styles.css"> </head> -->',
+        '  <link rel="stylesheet" href="./styles.css">',
+        '  <script>const sample = "<script src=\\"./main.tsx\\"></script></head>";</script>',
+        '</head>',
+        '<body>',
+        '  <script type="module" src="./main.tsx"></script>',
+        '</body>',
+        '</html>',
+      ].join('\n'),
+    );
+
+    const built = await buildProject({ dir: appDir, out: outDir, workspaceRoot: ws, silent: true });
+    const emittedSet = new Set(built.files.map((f) => f.original));
+
+    // H-11: sensitive/hidden/test/declaration files MUST NOT be emitted into dist/
+    for (const forbidden of [
+      '/.env',
+      '/.env.production',
+      '/.hidden/leak.js',
+      '/cert.pem',
+      '/private.key',
+      '/ca.crt',
+      '/store.sqlite',
+      '/store.db',
+      '/debug.log',
+      '/types.d.mts',
+      '/types.d.cts',
+      '/widget.test.tsx',
+      '/widget.spec.jsx',
+      '/vendor/my-prefix/.env',
+      '/vendor/my-prefix/mod.test.mjs',
+      '/vendor/my-prefix/sync-styles.mjs',
+    ]) {
+      assert.equal(emittedSet.has(forbidden), false, `Forbidden file leaked into dist: ${forbidden}`);
+      assert.equal(fs.existsSync(path.join(outDir, forbidden.slice(1))), false, `Forbidden file written on disk: ${forbidden}`);
+    }
+
+    // /.well-known/security.txt IS preserved
+    assert.ok(fs.existsSync(path.join(outDir, '.well-known', 'security.txt')));
+
+    // M-26: `.mjs` inside prefix dir IS preserved and hashed
+    assert.ok(emittedSet.has('/vendor/my-prefix/mod.mjs'), 'Prefix directory .mjs module must be emitted');
+    assert.match(built.prodImports['my-prefix/mod.mjs'], /^\/vendor\/my-prefix\/mod\.[0-9a-f]{8}\.mjs$/);
+
+    // M-25: HTML comment and inline script string MUST remain untouched, and modulepreload must be before the REAL </head>
+    const outHtml = fs.readFileSync(path.join(outDir, 'index.html'), 'utf8');
+    assert.ok(
+      outHtml.includes('<!-- <link rel="stylesheet" href="./styles.css"> </head> -->'),
+      'HTML comment must NOT have href rewritten or preload injected inside comment',
+    );
+    assert.ok(
+      outHtml.includes('const sample = "<script src=\\"./main.tsx\\"></script></head>";'),
+      'Inline script string literal must NOT be corrupted by HTML attr or </head> rewriting',
+    );
+    const realHeadCloseIdx = outHtml.lastIndexOf('</head>');
+    const preloadIdx = outHtml.indexOf('<link rel="modulepreload"');
+    assert.ok(preloadIdx > outHtml.indexOf('const sample ='), 'modulepreload must be injected after inline script');
+    assert.ok(preloadIdx < realHeadCloseIdx, 'modulepreload must be injected before the real </head>');
+  });
+
+  it('H-12 & Low audit: blocks nulweld.json CDN URLs, createRequire aliases, </script > whitespace, bound dynamic import(ident), CSS string comments, and global.eval', () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-audit-h12-'));
+    tempDirs.push(ws);
+    const write = (rel, content) => {
+      const full = path.join(ws, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    };
+
+    // 1. nulweld.json CDN URL bypass in both `imports` and `scopes`
+    write(
+      'nulweld.json',
+      JSON.stringify({
+        name: 'audit-h12',
+        imports: {
+          'evil-cdn': 'https://esm.sh/lodash',
+          'evil-proto-rel': '//cdn.evil.example/a.js',
+          'local-ok': '/vendor/ok.js',
+        },
+        scopes: {
+          '/app/': {
+            'scoped-cdn': 'https://unpkg.com/pkg/index.js',
+          },
+        },
+      }),
+    );
+
+    // 2. Browser file using the CDN alias (must fail unmapped_import too since CDN entry was refused!)
+    //    AND bound dynamic import(ident) for node:*, CDN, and protocol-relative URLs
+    //    AND global.eval / global.Function
+    write(
+      'src/browser-bypasses.js',
+      [
+        "import x from 'evil-cdn';",
+        "const modName = 'node:fs';",
+        'const cdnUrl = "https://esm.sh/react";',
+        'let protoUrl = `//cdn.evil.example/lib.js`;',
+        'export async function bad(runtimeParam) {',
+        '  await import(modName);',
+        '  await import(cdnUrl);',
+        '  await import(protoUrl);',
+        '  global.eval("1");',
+        '  global.Function("return 1")();',
+        '  return import(runtimeParam);',
+        '}',
+        'export { x };',
+      ].join('\n'),
+    );
+
+    // Legitimate browser file using runtime parameter `import(url)` AND shadowed param must NOT false-positive
+    write(
+      'src/browser-legit.js',
+      [
+        'const UNRELATED_URL = "https://example.com/docs";',
+        'export async function loadExt(url) {',
+        '  return import(url);',
+        '}',
+        'export const loadArrow = (UNRELATED_URL) => import(UNRELATED_URL);',
+        'export const docs = UNRELATED_URL;',
+      ].join('\n'),
+    );
+
+    // 3. Node file using createRequire alias bypass + direct chained createRequire()()
+    write(
+      'scripts/req-bypass.mjs',
+      [
+        "import { createRequire as makeReq } from 'node:module';",
+        'const req = makeReq(import.meta.url);',
+        "export const a = req('left-pad');",
+        "export const b = makeReq(import.meta.url)('is-odd');",
+      ].join('\n'),
+    );
+
+    // 4. HTML </script > whitespace closing-tag bypass
+    write(
+      'src/index.html',
+      [
+        '<!DOCTYPE html><html><head>',
+        '<script src="https://evil.cdn/x.js"></script >',
+        '<script>document.write("xss")</script   >',
+        '</head><body></body></html>',
+      ].join('\n'),
+    );
+
+    // 5. CSS string-contained `/*` hiding external CDN url(...)
+    write(
+      'src/style.css',
+      `a::before { content: "/*"; } b { background: url(https://evil.cdn/bg.png); } c::after { content: "*/"; }\n`,
+    );
+
+    const res = auditProject({ dir: ws, silent: true });
+    assert.equal(res.ok, false);
+
+    const byFile = new Map();
+    for (const v of res.violations) {
+      if (!byFile.has(v.file)) byFile.set(v.file, []);
+      byFile.get(v.file).push(v);
+    }
+
+    // Legit file with runtime param & shadowed arrow param must have ZERO violations
+    assert.equal(byFile.has('src/browser-legit.js'), false, `Unexpected violations: ${JSON.stringify(byFile.get('src/browser-legit.js'))}`);
+
+    // 1. nulweld.json CDN violations
+    const cfgViolations = byFile.get('nulweld.json') || [];
+    assert.ok(cfgViolations.some((v) => v.type === 'external_importmap_url' && v.specifier === 'https://esm.sh/lodash'));
+    assert.ok(cfgViolations.some((v) => v.type === 'external_importmap_url' && v.specifier === '//cdn.evil.example/a.js'));
+    assert.ok(cfgViolations.some((v) => v.type === 'external_importmap_url' && v.specifier === 'https://unpkg.com/pkg/index.js'));
+
+    // 2. Browser bound dynamic imports + refused CDN alias + global.eval/Function
+    const brViolations = byFile.get('src/browser-bypasses.js') || [];
+    assert.ok(brViolations.some((v) => v.type === 'unmapped_import' && v.specifier === 'evil-cdn'));
+    assert.ok(brViolations.some((v) => v.type === 'unmapped_import' && v.specifier === 'node:fs'));
+    assert.ok(brViolations.some((v) => v.type === 'unmapped_import' && v.specifier === 'https://esm.sh/react'));
+    assert.ok(brViolations.some((v) => v.type === 'unmapped_import' && v.specifier === '//cdn.evil.example/lib.js'));
+    assert.ok(brViolations.some((v) => v.type === 'forbidden_security_sink' && /global\.eval/.test(v.message)));
+    assert.ok(brViolations.some((v) => v.type === 'forbidden_security_sink' && /global\.Function/.test(v.message)));
+
+    // 3. createRequire aliases caught
+    const reqViolations = byFile.get('scripts/req-bypass.mjs') || [];
+    assert.ok(reqViolations.some((v) => v.type === 'unmapped_import' && v.specifier === 'left-pad'));
+    assert.ok(reqViolations.some((v) => v.type === 'unmapped_import' && v.specifier === 'is-odd'));
+
+    // 4. HTML </script > whitespace caught
+    const htmlViolations = byFile.get('src/index.html') || [];
+    assert.ok(htmlViolations.some((v) => v.type === 'external_cdn_asset' && v.specifier === 'https://evil.cdn/x.js'));
+    assert.ok(htmlViolations.some((v) => v.type === 'forbidden_security_sink' && /document\.write/.test(v.message)));
+
+    // 5. CSS string-aware comment stripping catches hidden CDN url()
+    const cssViolations = byFile.get('src/style.css') || [];
+    assert.ok(cssViolations.some((v) => v.type === 'external_cdn_asset' && v.specifier === 'https://evil.cdn/bg.png'));
+  });
+
+  it('M-23, M-24, M-27, M-29: allowColon option, buildAllowedHostnames + --allowed-hosts, corrupt vendor manifest refusal, and HMR pending clone guard', async () => {
+    // M-23: hasUnsafeRawPath blocks colons by default, allows when { allowColon: true }, still blocks traversal
+    assert.equal(hasUnsafeRawPath('/api/orders/ORD:123'), true);
+    assert.equal(hasUnsafeRawPath('/api/orders/ORD%3A123'), true);
+    assert.equal(hasUnsafeRawPath('/api/orders/ORD:123', { allowColon: true }), false);
+    assert.equal(hasUnsafeRawPath('/api/orders/ORD%3A123', { allowColon: true }), false);
+    assert.equal(hasUnsafeRawPath('/api/../secret:1', { allowColon: true }), true);
+    assert.equal(hasUnsafeRawPath('/api/%5csecret:1', { allowColon: true }), true);
+
+    // M-24: buildAllowedHostnames includes local interface IPs on 0.0.0.0 / :: and custom allowedHosts
+    const allowWildcard = buildAllowedHostnames('0.0.0.0', ['my-lan.local', 'PREVIEW.EXAMPLE']);
+    assert.ok(allowWildcard.has('localhost'));
+    assert.ok(allowWildcard.has('127.0.0.1'));
+    assert.ok(allowWildcard.has('my-lan.local'));
+    assert.ok(allowWildcard.has('preview.example'));
+
+    const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-allowed-host-'));
+    tempDirs.push(appDir);
+    fs.writeFileSync(path.join(appDir, 'index.html'), '<!DOCTYPE html><html><body>ok</body></html>', 'utf8');
+    const dev = await startDevServer({
+      dir: appDir,
+      port: 0,
+      host: '127.0.0.1',
+      allowedHosts: ['dev-alias.local'],
+      workspaceRoot: appDir,
+      silent: true,
+    });
+    try {
+      const okRes = await new Promise((resolve, reject) => {
+        const req = http.request(
+          { host: '127.0.0.1', port: dev.port, path: '/', headers: { Host: `dev-alias.local:${dev.port}` } },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(okRes, 200, 'Custom allowedHosts entry must be accepted');
+
+      const colonStaticRes = await new Promise((resolve, reject) => {
+        const req = http.request(
+          { host: '127.0.0.1', port: dev.port, path: '/index.html:Zone.Identifier' },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(colonStaticRes, 403, 'Static disk path containing colon must still return 403');
+    } finally {
+      await dev.close();
+    }
+
+    // M-27: addPackage refuses to overwrite corrupt nulweld.json or nulweld.lock.json
+    const vendorWs = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-vendor-corrupt-'));
+    tempDirs.push(vendorWs);
+    const srcLib = path.join(vendorWs, 'sample-lib.js');
+    fs.writeFileSync(srcLib, 'export const ok = 1;\n', 'utf8');
+    const corruptJson = '{ "name": "important-workspace", BROKEN ';
+    fs.writeFileSync(path.join(vendorWs, 'nulweld.json'), corruptJson, 'utf8');
+    await assert.rejects(
+      () => addPackage({ source: srcLib, as: 'sample-lib', dir: vendorWs, silent: true }),
+      /Refusing to overwrite corrupt nulweld\.json/i,
+    );
+    assert.equal(
+      fs.readFileSync(path.join(vendorWs, 'nulweld.json'), 'utf8'),
+      corruptJson,
+      'Corrupt nulweld.json must remain untouched on failure',
+    );
+    assert.equal(fs.existsSync(path.join(vendorWs, 'vendor', 'sample-lib')), false, 'Vendor dir must not be swapped on corrupt manifest');
+
+    fs.writeFileSync(path.join(vendorWs, 'nulweld.json'), JSON.stringify({ name: 'valid', imports: {} }), 'utf8');
+    const corruptLock = '{ invalid lock';
+    fs.writeFileSync(path.join(vendorWs, 'nulweld.lock.json'), corruptLock, 'utf8');
+    await assert.rejects(
+      () => addPackage({ source: srcLib, as: 'sample-lib', dir: vendorWs, silent: true }),
+      /Refusing to overwrite corrupt nulweld\.lock\.json/i,
+    );
+    assert.equal(
+      fs.readFileSync(path.join(vendorWs, 'nulweld.lock.json'), 'utf8'),
+      corruptLock,
+      'Corrupt nulweld.lock.json must remain untouched on failure',
+    );
+
+    // M-29: HMR CSS hot-swap tags pending clones and decodes URI pathnames
+    assert.ok(HMR_CLIENT_SCRIPT.includes('data-nulweld-hmr-pending'));
+    assert.ok(HMR_CLIENT_SCRIPT.includes('pendingSwaps'));
+    assert.ok(HMR_CLIENT_SCRIPT.includes('decodeURIComponent'));
   });
 });

@@ -3744,8 +3744,8 @@ class DecoratorTransformer {
         // Disambiguate modifier vs member name using next non-ws token
         const afterWord = skipWsAndComments(src, p + word.length, bodyEnd);
         if (afterWord >= bodyEnd) break;
-        // Per ECMAScript / TS grammar, `accessor` has `[no LineTerminator here]` before the property name
-        if (word === 'accessor' && hasNewlineBetween(src, p + word.length, afterWord)) {
+        // Per ECMAScript / TS grammar, `accessor` and `async` have `[no LineTerminator here]` before the property name
+        if ((word === 'accessor' || word === 'async') && hasNewlineBetween(src, p + word.length, afterWord)) {
           break;
         }
         const nc = src.charCodeAt(afterWord);

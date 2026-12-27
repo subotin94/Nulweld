@@ -521,6 +521,17 @@ export declare class ExecutionContext<
   readonly state: Map<any, any>;
   user: any;
   tenantId: string | undefined;
+  constructor(init: {
+    request: Request;
+    url: URL;
+    rawUrl?: string;
+    requestId: string;
+    traceId?: string;
+    signal: AbortSignal;
+    ip?: string;
+    query: Query;
+    cookies: Record<string, string>;
+  });
   getHeader(name: string): string | null;
   setHeader(name: string, value: string): this;
   appendHeader(name: string, value: string): this;
@@ -616,6 +627,7 @@ export declare class RequestPipeline {
     bodyOptions?: BodyParserOptions;
   });
   useMiddleware(middleware: MiddlewareInput, opts?: { path?: any; exclude?: any }): void;
+  close(): Promise<void>;
   handle(request: Request, transportMeta?: { ip?: string; rawUrl?: string }): Promise<Response>;
 }
 
@@ -738,7 +750,7 @@ export declare class NodeHttpAdapter {
   server: Server | HttpsServer | null;
   protocol: 'http' | 'https';
   constructor(options?: { tls?: TlsOptions; keepAliveTimeout?: number; headersTimeout?: number; requestTimeout?: number; maxHeaderSize?: number });
-  onUpgrade(handler: (req: IncomingMessage, socket: Socket, head: Buffer) => boolean | void): void;
+  onUpgrade(handler: (req: IncomingMessage, socket: Socket, head: Buffer) => boolean | void | Promise<boolean | void>): void;
   listen(handler: (request: Request, meta: { ip: string; rawUrl?: string }) => Promise<Response>, opts?: { port?: number; host?: string }): Promise<ListenInfo>;
   close(opts?: { drainTimeoutMs?: number }): Promise<void>;
 }
@@ -752,7 +764,7 @@ export declare class NodeHttp2Adapter {
 }
 
 export declare function incomingMessageToWebRequest(req: IncomingMessage, protocol?: string, res?: ServerResponse): { request: Request; abortController: AbortController; ip: string };
-export declare function writeWebResponseToNode(webResponse: Response, res: ServerResponse): Promise<void>;
+export declare function writeWebResponseToNode(webResponse: Response, res: ServerResponse, options?: { closeConnection?: boolean }): Promise<void>;
 
 // ============================================================================
 // Config, Security, Auth, Realtime, Events, Scheduler, Health, ORM, Static/SSR
@@ -766,6 +778,7 @@ export declare class ConfigService<T extends Record<string, any> = Record<string
   getOrThrow<K extends keyof T>(key: K): NonNullable<T[K]>;
   getAll(): Readonly<T>;
   has(key: string): boolean;
+  toJSON(): { keys: string[] };
 }
 export declare const ConfigModule: {
   forRoot(options?: {
@@ -835,14 +848,14 @@ export type CsrfMiddleware = MiddlewareFn & {
 };
 export declare function csrf(options?: CsrfOptions): CsrfMiddleware;
 export interface RateLimitStore {
-  increment(key: string, windowMs: number, limit?: number): { count: number; resetTime: number } | Promise<{ count: number; resetTime: number }>;
+  increment(key: string, windowMs: number, limit?: number): { count: number; resetTime: number; saturated?: boolean } | Promise<{ count: number; resetTime: number; saturated?: boolean }>;
   close?(): void;
 }
 export declare class MemoryRateLimitStore implements RateLimitStore {
   maxKeys: number;
   maxKeyLength: number;
-  constructor(options?: { cleanupIntervalMs?: number; pruneIntervalMs?: number; maxKeys?: number; maxEntries?: number; maxKeyLength?: number });
-  increment(key: string, windowMs: number, limit?: number): { count: number; resetTime: number };
+  constructor(options?: { cleanupIntervalMs?: number; maxKeys?: number; maxEntries?: number; maxKeyLength?: number; limit?: number });
+  increment(key: string, windowMs: number, limit?: number): { count: number; resetTime: number; saturated?: boolean };
   resetKey(key: string): void;
   prune(): void;
   close(): void;
@@ -894,6 +907,10 @@ export declare function getSignedCookie(ctx: ExecutionContext, name: string, sec
 export interface GuardAndDecorator extends CanActivate {
   (target: any, propertyKey?: string | symbol, descriptor?: PropertyDescriptor): void;
   displayName?: string;
+  isPublic?: boolean;
+  requiredRoles?: string[];
+  requiredPermissions?: string[];
+  requiredAnyPermissions?: string[];
 }
 export declare function Public(): GuardAndDecorator;
 export declare function Public(target: any, propertyKey?: string | symbol, descriptor?: PropertyDescriptor): void;
@@ -955,8 +972,8 @@ export declare class WebSocketConnection {
   readyState: number;
   send(data: string | Buffer | Uint8Array | Record<string, any>): void;
   sendJson(obj: any): void;
-  ping(payload?: string | Buffer): void;
-  pong(payload?: string | Buffer): void;
+  ping(payload?: string | Buffer | Uint8Array): void;
+  pong(payload?: string | Buffer | Uint8Array): void;
   join(room: string): void;
   leave(room: string): void;
   close(code?: number, reason?: string, options?: { destroy?: boolean; closeTimeoutMs?: number }): void;
@@ -967,7 +984,8 @@ export declare class WebSocketGatewayRuntime {
   readonly name: string;
   readonly clients: Set<WebSocketConnection>;
   readonly rooms: Map<string, Set<WebSocketConnection>>;
-  constructor(gatewayDef: GatewayDescriptor, container: ModuleContainer, logger: Logger, precomputedHandlers?: any);
+  constructor(definition: GatewayDescriptor, moduleNode: any, container: ModuleContainer, precomputedHandlers?: any);
+  match(pathname: string): Record<string, string> | null;
   join(client: WebSocketConnection, room: string): void;
   leave(client: WebSocketConnection, room: string): void;
   broadcast(data: any, opts?: { exclude?: WebSocketConnection }): void;
@@ -1080,6 +1098,7 @@ export declare function getOrmRepositoryToken(entity: any, dataSourceName?: stri
 export declare const OrmModule: {
   forRoot(options?: Record<string, any>): DynamicModule;
   forRootAsync(options: {
+    name?: string;
     imports?: ModuleRefType[];
     inject?: Token[];
     useFactory: (...args: any[]) => Record<string, any> | Promise<Record<string, any>>;
@@ -1091,6 +1110,12 @@ export declare const OrmModule: {
 
 export declare function hasUnsafePath(rawUrlPath: string): boolean;
 export declare function resolveStaticSafePath(rootDir: string, rawUrlPath: string, options?: { allowDotfiles?: boolean }): string | null;
+export declare function computeImportMapCspHashes(html: string): string[];
+export declare function mergeCspScriptHashes(csp: string, hashes: readonly string[]): string;
+export declare function mergeCspScriptHashes(
+  csp: Record<string, string | string[] | boolean>,
+  hashes: readonly string[],
+): Record<string, string | string[] | boolean>;
 export declare function createStaticAssetsMiddleware(options: {
   root: string;
   prefix?: string;
@@ -1126,6 +1151,7 @@ export interface SsrModuleOptions {
   templatePath?: string;
   cacheTemplate?: boolean;
   ssrStateKey?: string;
+  ssrStateMode?: 'script' | 'json';
   afterRoutes?: boolean;
   path?: any;
   exclude?: any[];
@@ -1159,6 +1185,7 @@ export interface WebAppModuleOptions {
   templatePath?: string;
   cacheTemplate?: boolean;
   ssrStateKey?: string;
+  ssrStateMode?: 'script' | 'json';
   ssrHeaders?: Record<string, string>;
 }
 
@@ -1169,6 +1196,17 @@ export interface WebAppModuleAsyncOptions {
 }
 
 export declare function createWebAppMiddleware(options: WebAppModuleOptions): MiddlewareFn;
+/**
+ * Hosts a Nulweld SPA or SSR frontend on the same port as `@nulweld/server`.
+ * @example
+ * ```ts
+ * WebAppModule.forRoot({
+ *   mode: 'ssr',
+ *   root: './dist/client',
+ *   render: async (ctx) => ({ html: await renderToString(h(App, {})), state: { user: ctx.user } }),
+ * })
+ * ```
+ */
 export declare const WebAppModule: {
   forRoot(options: WebAppModuleOptions): DynamicModule;
   forRootAsync(options: WebAppModuleAsyncOptions): DynamicModule;
@@ -1194,6 +1232,7 @@ export interface CreateServerOptions {
   bodyOptions?: BodyParserOptions;
   shutdownHooks?: boolean;
   drainTimeoutMs?: number;
+  overrides?: Map<any, any>;
   autoInit?: boolean;
 }
 

@@ -380,14 +380,15 @@ async function startMockPgServer(opts = {}) {
             // CancelRequest
             const targetPid = pkt.readInt32BE(8);
             const targetSecret = pkt.readInt32BE(12);
-            cancelRequests.push({ pid: targetPid, secretKey: targetSecret });
+            const overTls = sock instanceof tls.TLSSocket;
+            cancelRequests.push({ pid: targetPid, secretKey: targetSecret, overTls });
             const target = activeBackends.get(targetPid);
             if (target && target.secretKey === targetSecret && target.cancelFn) {
               const fn = target.cancelFn;
               target.cancelFn = null;
               fn();
             }
-            if (onCancel) onCancel({ pid: targetPid, secretKey: targetSecret });
+            if (onCancel) onCancel({ pid: targetPid, secretKey: targetSecret, overTls });
             if (resetCancelSocket && typeof /** @type {any} */ (sock).resetAndDestroy === 'function') {
               /** @type {any} */ (sock).resetAndDestroy();
             } else {
@@ -1850,5 +1851,202 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
     const afterEvents = events.slice(lenBefore);
     assert.ok(afterEvents.some((e) => e.sql === 'ROLLBACK'));
     assert.ok(afterEvents.some((e) => e.released === true && e.destroy === false));
+  });
+
+  it('[H-10][M-9][Low] negotiates TLS on CancelRequest with graceful FIN, blocks pre-TLS plaintext injection, and clears stale rows on multi-statement CommandComplete', async () => {
+    const tlsCreds = generateSelfSignedCert();
+
+    // 1. [H-10] CancelRequest over ssl: { rejectUnauthorized: false } MUST negotiate SSLRequest + TLS
+    //    (never transmit CancelRequest in cleartext) and close gracefully without premature RST
+    let cancelReceivedOverTls = false;
+    const tlsSrv = await startMockPgServer({
+      tlsCreds,
+      onCancel({ overTls }) {
+        cancelReceivedOverTls = overTls;
+      },
+      onQuery({ sql, send, txStatus, registerCancel }) {
+        if (sql.includes('slow_tls_cancel')) {
+          registerCancel(() => {
+            send(Buffer.concat([pgError({ S: 'ERROR', C: '57014', M: 'canceling statement due to user request' }), pgReady(txStatus)]));
+          });
+          return true;
+        }
+        return false;
+      },
+    });
+    const tlsDriver = createPostgresDriver({
+      host: tlsSrv.host,
+      port: tlsSrv.port,
+      max: 1,
+      ssl: { rejectUnauthorized: false },
+    });
+    try {
+      const ac = new AbortController();
+      const q = tlsDriver.query('SELECT slow_tls_cancel($1)', [1], { signal: ac.signal });
+      setTimeout(() => ac.abort(), 30);
+      await assert.rejects(() => q, (err) => err instanceof PostgresError && err.code === '57014');
+      assert.equal(cancelReceivedOverTls, true, 'CancelRequest MUST be sent over TLS when ssl is enabled');
+      assert.equal(tlsSrv.cancelRequests.length, 1);
+      assert.equal(tlsSrv.cancelRequests[0].overTls, true);
+      assert.equal(await tlsDriver.ping(), true);
+    } finally {
+      await tlsDriver.close();
+      await tlsSrv.close();
+    }
+
+    // 2. [H-10] Under sslMode: 'require', if server refuses SSL ('N') on the cancel socket,
+    //    client MUST NOT send cleartext CancelRequest bytes!
+    let sawCleartextCancelAfterSslDeny = false;
+    let cancelSslRefusals = 0;
+    const denyCancelTlsSockets = new Set();
+    let connIdx = 0;
+    const denyCancelSrv = net.createServer((sock) => {
+      denyCancelTlsSockets.add(sock);
+      const myIdx = ++connIdx;
+      let buf = Buffer.alloc(0);
+      let upgraded = false;
+      let started = false;
+      /** @type {net.Socket | tls.TLSSocket} */
+      let active = sock;
+
+      const onData = (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (true) {
+          if (!started) {
+            if (buf.length < 8) return;
+            const len = buf.readInt32BE(0);
+            if (buf.length < len) return;
+            const pkt = buf.subarray(0, len);
+            buf = buf.subarray(len);
+            const code = pkt.readInt32BE(4);
+            if (code === 80877103 /* SSLRequest */) {
+              if (myIdx === 1) {
+                // Accept TLS on main query connection
+                active.write(Buffer.from('S', 'ascii'));
+                active.removeListener('data', onData);
+                const tlsSock = new tls.TLSSocket(/** @type {net.Socket} */ (active), {
+                  isServer: true,
+                  key: tlsCreds.key,
+                  cert: tlsCreds.cert,
+                });
+                denyCancelTlsSockets.add(tlsSock);
+                active = tlsSock;
+                upgraded = true;
+                tlsSock.on('data', onData);
+                tlsSock.on('error', () => {});
+                return;
+              }
+              // Refuse TLS on cancel socket!
+              cancelSslRefusals++;
+              active.write(Buffer.from('N', 'ascii'));
+              continue;
+            }
+            if (code === 80877102 /* CancelRequest */ && !upgraded) {
+              sawCleartextCancelAfterSslDeny = true;
+              active.end();
+              return;
+            }
+            started = true;
+            active.write(
+              Buffer.concat([
+                pgFrame(0x52, [i32(0)]),
+                pgFrame(0x4b, [i32(7777), i32(8888)]),
+                pgReady('I'),
+              ])
+            );
+            continue;
+          }
+          // Swallow extended query frames to keep query in-flight until cancelGraceMs fires
+          return;
+        }
+      };
+      active.on('data', onData);
+      active.on('error', () => {});
+    });
+    await new Promise((r) => denyCancelSrv.listen(0, '127.0.0.1', () => r(undefined)));
+    const denyAddr = /** @type {net.AddressInfo} */ (denyCancelSrv.address());
+    const denyDriver = createPostgresDriver({
+      host: '127.0.0.1',
+      port: denyAddr.port,
+      max: 1,
+      ssl: { rejectUnauthorized: false },
+      cancelGraceMs: 120,
+    });
+    try {
+      const ac = new AbortController();
+      const q = denyDriver.query('SELECT slow_refuse_tls($1)', [1], { signal: ac.signal });
+      setTimeout(() => ac.abort(), 30);
+      await assert.rejects(() => q, /aborted/i);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(cancelSslRefusals, 1, 'Cancel socket must have sent SSLRequest');
+      assert.equal(
+        sawCleartextCancelAfterSslDeny,
+        false,
+        'CancelRequest MUST NEVER be sent in cleartext after server rejects SSL under sslMode=require'
+      );
+    } finally {
+      await denyDriver.close();
+      for (const s of denyCancelTlsSockets) s.destroy();
+      await new Promise((r) => denyCancelSrv.close(() => r(undefined)));
+    }
+
+    // 3. [M-9] Pre-TLS plaintext injection guard in _negotiateSsl() (both 'S' + trailing and 'N' + trailing)
+    for (const injectedReply of ['Sinjected-plaintext', 'Ninjected-plaintext']) {
+      const injSockets = new Set();
+      const injSrv = net.createServer((sock) => {
+        injSockets.add(sock);
+        sock.once('data', () => {
+          sock.write(Buffer.from(injectedReply, 'ascii'));
+        });
+        sock.on('error', () => {});
+      });
+      await new Promise((r) => injSrv.listen(0, '127.0.0.1', () => r(undefined)));
+      const injAddr = /** @type {net.AddressInfo} */ (injSrv.address());
+      const injDriver = createPostgresDriver({
+        host: '127.0.0.1',
+        port: injAddr.port,
+        max: 1,
+        ssl: { mode: 'prefer', rejectUnauthorized: false },
+      });
+      try {
+        await assert.rejects(
+          () => injDriver.connect(),
+          /STARTTLS security violation|unsolicited trailing/i
+        );
+      } finally {
+        await injDriver.close();
+        for (const s of injSockets) s.destroy();
+        await new Promise((r) => injSrv.close(() => r(undefined)));
+      }
+    }
+
+    // 4. [Low] Simple multi-statement query clears stale fields/rows on subsequent non-row CommandComplete
+    const multiSrv = await startMockPgServer({
+      onQuery({ sql, send, txStatus }) {
+        if (sql.includes('MULTI_STMT_CLEAR')) {
+          send(
+            Buffer.concat([
+              pgRowDesc([{ name: 'stale_col', oid: 23 }]),
+              pgDataRow(['42']),
+              pgCommandComplete('SELECT 1'),
+              pgCommandComplete('UPDATE 3'),
+              pgReady(txStatus),
+            ])
+          );
+          return true;
+        }
+        return false;
+      },
+    });
+    const multiDriver = createPostgresDriver({ host: multiSrv.host, port: multiSrv.port, max: 1 });
+    try {
+      const res = await multiDriver.query('SELECT 42; UPDATE t SET x = 1 -- MULTI_STMT_CLEAR');
+      assert.deepEqual(res.rows, []);
+      assert.deepEqual(res.fields, []);
+      assert.equal(res.rowCount, 3);
+    } finally {
+      await multiDriver.close();
+      await multiSrv.close();
+    }
   });
 });

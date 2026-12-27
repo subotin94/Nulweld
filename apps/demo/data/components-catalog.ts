@@ -12,6 +12,7 @@ export interface ComponentCatalogItem {
   readonly symbol: string;
   readonly title: string;
   readonly category: ComponentCategory;
+  readonly origin?: 'resolve' | 'nulweld';
   readonly isNew?: boolean;
   readonly hostSelector: string;
   readonly stylesheet: string;
@@ -20,12 +21,12 @@ export interface ComponentCatalogItem {
   readonly propsApi: readonly ComponentPropRow[];
 }
 
-export const COMPONENT_CATEGORIES: readonly { id: ComponentCategory; labelKey: string; count: number }[] = [
-  { id: 'layout', labelKey: 'COMPONENTS.CAT_LAYOUT', count: 5 },
-  { id: 'form', labelKey: 'COMPONENTS.CAT_FORM', count: 10 },
-  { id: 'data', labelKey: 'COMPONENTS.CAT_DATA', count: 7 },
-  { id: 'feedback', labelKey: 'COMPONENTS.CAT_FEEDBACK', count: 5 },
-  { id: 'overlays', labelKey: 'COMPONENTS.CAT_OVERLAYS', count: 3 },
+const RAW_COMPONENT_CATEGORIES: readonly { id: ComponentCategory; labelKey: string }[] = [
+  { id: 'layout', labelKey: 'COMPONENTS.CAT_LAYOUT' },
+  { id: 'form', labelKey: 'COMPONENTS.CAT_FORM' },
+  { id: 'data', labelKey: 'COMPONENTS.CAT_DATA' },
+  { id: 'feedback', labelKey: 'COMPONENTS.CAT_FEEDBACK' },
+  { id: 'overlays', labelKey: 'COMPONENTS.CAT_OVERLAYS' },
 ];
 
 export const COMPONENTS_CATALOG: readonly ComponentCatalogItem[] = [
@@ -106,6 +107,62 @@ export const COMPONENTS_CATALOG: readonly ComponentCatalogItem[] = [
       { prop: 'items', type: 'RcMenuItemData[] | ReadonlySignal<...>', defaultVal: '—', description: 'Menu items with label, icon, danger, disabled, separator, and onClick.' },
       { prop: 'align', type: "'start' | 'end'", defaultVal: "'start'", description: 'Horizontal alignment relative to the trigger.' },
       { prop: 'disabled', type: 'boolean | ReadonlySignal<boolean>', defaultVal: 'false', description: 'Disables opening the menu.' },
+    ],
+  },
+  {
+    slug: 'breadcrumb',
+    symbol: 'NcBreadcrumb',
+    title: 'Breadcrumb',
+    category: 'layout',
+    origin: 'nulweld',
+    isNew: true,
+    hostSelector: 'nc-breadcrumb',
+    stylesheet: 'bridge.css (Nc*)',
+    summary: 'Nulweld-native hierarchical navigation trail with icons, customizable separators, overflow collapse, and URL sanitization.',
+    a11y: 'Semantic <nav aria-label="Breadcrumb"><ol> landmark marking the active leaf with aria-current="page" and accessible expand trigger.',
+    propsApi: [
+      { prop: 'items', type: 'NcBreadcrumbItem[] | Signal', defaultVal: '[]', description: 'Ordered trail items ({ label, href?, icon?, disabled?, onClick? }).' },
+      { prop: 'separator', type: "VNodeChild | 'chevron'", defaultVal: "'/'", description: 'Text, icon, or "chevron" separator between items.' },
+      { prop: 'maxItems', type: 'number', defaultVal: '—', description: 'Collapses intermediate levels behind an interactive ellipsis button.' },
+      { prop: 'onNavigate', type: '(item, index, ev) => void', defaultVal: '—', description: 'Intercepts breadcrumb link navigation (ideal for SPA router.push).' },
+    ],
+  },
+  {
+    slug: 'stepper',
+    symbol: 'NcStepper',
+    title: 'Stepper',
+    category: 'layout',
+    origin: 'nulweld',
+    isNew: true,
+    hostSelector: 'nc-stepper',
+    stylesheet: 'bridge.css (Nc*)',
+    summary: 'Horizontal or vertical multi-step workflow progress indicator and interactive wizard controller with linear and error states.',
+    a11y: 'Sets aria-current="step" on the active step and supports ArrowLeft/Right/Up/Down, Home, and End keyboard navigation when clickable.',
+    propsApi: [
+      { prop: 'steps', type: 'NcStepItem[] | Signal', defaultVal: '[]', description: 'Ordered steps ({ id?, title, description?, icon?, status?, disabled? }).' },
+      { prop: 'activeStep / defaultActiveStep', type: 'number | Signal', defaultVal: '0', description: 'Zero-based controlled or initial active step index.' },
+      { prop: 'orientation', type: "'horizontal' | 'vertical'", defaultVal: "'horizontal'", description: 'Layout axis for step headers and connectors.' },
+      { prop: 'clickable / linear', type: 'boolean', defaultVal: 'false / false', description: 'Allows step activation and optionally restricts jumping ahead.' },
+      { prop: 'onStepChange', type: '(index: number, step: NcStepItem) => void', defaultVal: '—', description: 'Fires when the user selects a step.' },
+    ],
+  },
+  {
+    slug: 'divider',
+    symbol: 'NcDivider',
+    title: 'Divider',
+    category: 'layout',
+    origin: 'nulweld',
+    isNew: true,
+    hostSelector: 'nc-divider',
+    stylesheet: 'bridge.css (Nc*)',
+    summary: 'Token-styled horizontal or vertical separator line supporting solid, dashed, and dotted strokes with optional aligned labels.',
+    a11y: 'Emits role="separator" and accurate aria-orientation="horizontal|vertical" for assistive technologies.',
+    propsApi: [
+      { prop: 'orientation', type: "'horizontal' | 'vertical'", defaultVal: "'horizontal'", description: 'Separator axis.' },
+      { prop: 'variant', type: "'solid' | 'dashed' | 'dotted'", defaultVal: "'solid'", description: 'Border stroke style.' },
+      { prop: 'label', type: 'VNodeChild', defaultVal: '—', description: 'Optional inline text or badge placed along a horizontal divider.' },
+      { prop: 'labelAlign', type: "'start' | 'center' | 'end'", defaultVal: "'center'", description: 'Horizontal alignment of the label.' },
+      { prop: 'spacing', type: "'sm' | 'md' | 'lg'", defaultVal: "'md'", description: 'Outer margin rhythm.' },
     ],
   },
 
@@ -414,6 +471,44 @@ export const COMPONENTS_CATALOG: readonly ComponentCatalogItem[] = [
       { prop: 'size', type: "'sm' | 'md' | 'lg' | string | number", defaultVal: "'md'", description: 'Preset or explicit CSS dimension.' },
     ],
   },
+  {
+    slug: 'avatar',
+    symbol: 'NcAvatar / NcAvatarGroup',
+    title: 'Avatar & Group',
+    category: 'data',
+    origin: 'nulweld',
+    isNew: true,
+    hostSelector: 'nc-avatar, nc-avatar-group',
+    stylesheet: 'bridge.css (Nc*)',
+    summary: 'User and service avatars supporting photos with automatic broken-image initials fallback, presence dots, shapes, and stacked +N groups.',
+    a11y: 'Provides role="img" (or role="button" + Enter/Space when clickable) with combined name and presence aria-label.',
+    propsApi: [
+      { prop: 'name / initials', type: 'string | Signal', defaultVal: "''", description: 'Full name used to derive 2-letter initials automatically.' },
+      { prop: 'src / alt', type: 'string | Signal', defaultVal: '—', description: 'Image URL; automatically falls back to initials/icon on load error.' },
+      { prop: 'size / shape', type: "'xs'|'sm'|'md'|'lg'|'xl' / 'circle'|'rounded'|'square'", defaultVal: "'md' / 'circle'", description: 'Avatar dimensions and corner geometry.' },
+      { prop: 'status / presence', type: 'semantic status / online|away|busy|offline', defaultVal: "'default' / —", description: 'Background tint and live presence indicator dot.' },
+      { prop: 'max (Group)', type: 'number', defaultVal: '4', description: 'Maximum visible avatars in NcAvatarGroup before showing a +N badge.' },
+    ],
+  },
+  {
+    slug: 'empty-state',
+    symbol: 'NcEmptyState',
+    title: 'Empty State',
+    category: 'data',
+    origin: 'nulweld',
+    isNew: true,
+    hostSelector: 'nc-empty-state',
+    stylesheet: 'bridge.css (Nc*)',
+    summary: 'Structured zero-data and no-results placeholder panel with semantic icon badge, title, helper description, and CTA action slot.',
+    a11y: 'Uses role="status" with decorative aria-hidden icon container and clear heading hierarchy.',
+    propsApi: [
+      { prop: 'icon', type: 'string | VNodeChild | false', defaultVal: "'search'", description: 'RcIcon name or custom node displayed in the icon ring.' },
+      { prop: 'title / description', type: 'VNodeChild', defaultVal: "'No results found'", description: 'Primary empty-state heading and supporting guidance.' },
+      { prop: 'status', type: "'default' | 'primary' | 'info' | 'success' | 'warning' | 'danger'", defaultVal: "'default'", description: 'Accent color for the icon badge.' },
+      { prop: 'compact', type: 'boolean', defaultVal: 'false', description: 'Reduces vertical padding for inline cards and side panels.' },
+      { prop: 'actions / children', type: 'VNodeChild', defaultVal: '—', description: 'Action buttons rendered below the description.' },
+    ],
+  },
 
   // ── Feedback & Status (5) ──────────────────────────────────────────────────
   {
@@ -496,6 +591,25 @@ export const COMPONENTS_CATALOG: readonly ComponentCatalogItem[] = [
       { prop: 'indeterminate / striped', type: 'boolean', defaultVal: 'false', description: 'Animated unknown-duration or striped fill.' },
     ],
   },
+  {
+    slug: 'skeleton',
+    symbol: 'NcSkeleton',
+    title: 'Skeleton',
+    category: 'feedback',
+    origin: 'nulweld',
+    isNew: true,
+    hostSelector: 'nc-skeleton',
+    stylesheet: 'bridge.css (Nc*)',
+    summary: 'Animated loading placeholder supporting text lines, circular avatars, rectangles, full card presets, and loading={false} content passthrough.',
+    a11y: 'Announces loading with role="status", aria-busy="true", aria-live="polite", and respects prefers-reduced-motion automatically.',
+    propsApi: [
+      { prop: 'variant', type: "'text' | 'circle' | 'rect' | 'card'", defaultVal: "'text'", description: 'Placeholder geometry or composite card preset.' },
+      { prop: 'lines', type: 'number', defaultVal: '1 (3 for card)', description: 'Number of shimmer text lines to render.' },
+      { prop: 'width / height', type: 'number | string', defaultVal: 'auto', description: 'Validated CSS dimensions (injection-safe).' },
+      { prop: 'animated', type: 'boolean', defaultVal: 'true', description: 'Enables gentle pulse animation.' },
+      { prop: 'loading', type: 'boolean | ReadonlySignal<boolean>', defaultVal: 'true', description: 'When false, renders wrapped children directly.' },
+    ],
+  },
 
   // ── Overlays (3) ───────────────────────────────────────────────────────────
   {
@@ -543,7 +657,52 @@ export const COMPONENTS_CATALOG: readonly ComponentCatalogItem[] = [
       { prop: 'disabled', type: 'boolean | ReadonlySignal<boolean>', defaultVal: 'false', description: 'Suppresses tooltip display.' },
     ],
   },
+  {
+    slug: 'drawer',
+    symbol: 'NcDrawer',
+    title: 'Drawer',
+    category: 'overlays',
+    origin: 'nulweld',
+    isNew: true,
+    hostSelector: 'dialog.nc-drawer-native, nc-drawer',
+    stylesheet: 'bridge.css (Nc*)',
+    summary: 'Native <dialog> top-layer slide-over side sheet anchoring to right, left, top, or bottom with header, scrollable body, and footer slots.',
+    a11y: 'Uses native showModal() focus trapping, ::backdrop dimming, aria-modal="true", aria-labelledby, and Escape dismissal.',
+    propsApi: [
+      { prop: 'open', type: 'boolean | ReadonlySignal<boolean>', defaultVal: 'false', description: 'Controls visibility of the drawer.' },
+      { prop: 'placement', type: "'right' | 'left' | 'top' | 'bottom'", defaultVal: "'right'", description: 'Viewport edge from which the sheet slides in.' },
+      { prop: 'size', type: "'sm' | 'md' | 'lg' | 'full'", defaultVal: "'md'", description: 'Drawer width (left/right) or max-height (top/bottom).' },
+      { prop: 'title / subtitle / footer', type: 'VNodeChild | ({ close }) => VNodeChild', defaultVal: '—', description: 'Header copy and bottom action bar.' },
+      { prop: 'closable / closeOnBackdrop / closeOnEscape', type: 'boolean', defaultVal: 'true', description: 'Dismissal behavior toggles.' },
+      { prop: 'onClose', type: '() => void', defaultVal: '—', description: 'Invoked when the user dismisses the drawer.' },
+    ],
+  },
+  {
+    slug: 'popover',
+    symbol: 'NcPopover',
+    title: 'Popover',
+    category: 'overlays',
+    origin: 'nulweld',
+    isNew: true,
+    hostSelector: 'nc-popover',
+    stylesheet: 'bridge.css (Nc*)',
+    summary: 'Interactive anchored floating card supporting click or hover triggers, rich controls, fixed-overlay escape, and render-prop close().',
+    a11y: 'Links trigger via aria-expanded, aria-controls, and aria-haspopup="dialog" with Escape and outside-click dismissal.',
+    propsApi: [
+      { prop: 'trigger', type: 'VNodeChild', defaultVal: 'required', description: 'Element that anchors and toggles the popover.' },
+      { prop: 'title / content', type: 'VNodeChild | ({ close }) => VNodeChild', defaultVal: '—', description: 'Header title and interactive body content.' },
+      { prop: 'placement', type: "'top' | 'bottom' | 'left' | 'right'", defaultVal: "'bottom'", description: 'Preferred anchor side.' },
+      { prop: 'triggerMode', type: "'click' | 'hover'", defaultVal: "'click'", description: 'Interaction mode to toggle the popover.' },
+      { prop: 'open / defaultOpen / onOpenChange', type: 'controlled / uncontrolled', defaultVal: 'false', description: 'Supports both Signal-controlled and local open state.' },
+    ],
+  },
 ];
+
+export const COMPONENT_CATEGORIES: readonly { id: ComponentCategory; labelKey: string; count: number }[] =
+  RAW_COMPONENT_CATEGORIES.map((cat) => ({
+    ...cat,
+    count: COMPONENTS_CATALOG.filter((c) => c.category === cat.id).length,
+  }));
 
 export function getComponentBySlug(slug: string | undefined): ComponentCatalogItem | undefined {
   if (!slug) return undefined;

@@ -1,4 +1,4 @@
-import { Component, Signal, createToken, inject, signal } from '@nulweld/web';
+import { Component, createToken, inject, signal } from '@nulweld/web';
 import type { Signal as SignalState } from '@nulweld/web';
 import { ROUTER_TOKEN } from '@nulweld/router';
 import { I18N_TOKEN } from '@nulweld/i18n';
@@ -10,6 +10,7 @@ import { NULWELD_PACKAGES } from '../data/packages.ts';
 export interface SearchService {
   readonly open: SignalState<boolean>;
   readonly query: SignalState<string>;
+  readonly activeIdx: SignalState<number>;
   openSearch: () => void;
   closeSearch: () => void;
   toggleSearch: () => void;
@@ -20,24 +21,52 @@ export const SEARCH_TOKEN = createToken<SearchService>('nulweld.demo.search');
 export function createSearchService(): SearchService {
   const open = signal(false);
   const query = signal('');
+  const activeIdx = signal(0);
+  let previousActiveEl: HTMLElement | null = null;
+
+  const openSearch = () => {
+    if (!open.peek() && typeof document !== 'undefined') {
+      const current = document.activeElement as HTMLElement | null;
+      previousActiveEl = current && current !== document.body ? current : null;
+    }
+    activeIdx.value = 0;
+    open.value = true;
+  };
+
+  const closeSearch = () => {
+    const wasOpen = open.peek();
+    const restoreTarget = previousActiveEl;
+    previousActiveEl = null;
+    open.value = false;
+    query.value = '';
+    activeIdx.value = 0;
+    if (wasOpen && restoreTarget && typeof restoreTarget.focus === 'function') {
+      const stillAttached =
+        typeof document === 'undefined' ||
+        !document.documentElement ||
+        typeof document.documentElement.contains !== 'function' ||
+        document.documentElement.contains(restoreTarget);
+      if (stillAttached) {
+        restoreTarget.focus();
+      }
+    }
+  };
+
+  const toggleSearch = () => {
+    if (open.peek()) {
+      closeSearch();
+    } else {
+      openSearch();
+    }
+  };
+
   return {
     open,
     query,
-    openSearch() {
-      open.value = true;
-    },
-    closeSearch() {
-      open.value = false;
-      query.value = '';
-    },
-    toggleSearch() {
-      if (open.value) {
-        open.value = false;
-        query.value = '';
-      } else {
-        open.value = true;
-      }
-    },
+    activeIdx,
+    openSearch,
+    closeSearch,
+    toggleSearch,
   };
 }
 
@@ -72,6 +101,16 @@ const PLAYGROUND_ENTRIES: readonly SearchEntry[] = [
     icon: 'shield',
     badge: 'Lab',
     keywords: 'schema dto validator class-validator json schema standard schema',
+  },
+  {
+    id: 'lab-pipeline',
+    group: 'Playground',
+    title: 'Request Pipeline & Custom Guards Simulator',
+    subtitle: 'Test Middleware, AuthGuard, TenantHeaderGuard, FeatureFlagGuard, Interceptors, Pipes & RFC 9457 live',
+    to: '/playground?tab=pipeline',
+    icon: 'server',
+    badge: 'Lab',
+    keywords: 'middleware guards custom guard rbac interceptors pipes filters rfc9457 pipeline simulator',
   },
   {
     id: 'lab-tokens',
@@ -163,8 +202,12 @@ export function filterSearchEntries(rawQuery: string): SearchEntry[] {
   if (!q) {
     // Curated starter set across all 4 groups
     return [
-      ...SEARCH_INDEX.filter((e) => e.id === 'doc-getting-started' || e.id === 'doc-core-signals'),
-      ...SEARCH_INDEX.filter((e) => e.id === 'comp-autocomplete' || e.id === 'comp-datepicker' || e.id === 'comp-tree' || e.id === 'comp-virtual-scroll'),
+      ...SEARCH_INDEX.filter(
+        (e) => e.id === 'doc-getting-started' || e.id === 'doc-middleware-guards-pipeline' || e.id === 'doc-frontend-di-plugins',
+      ),
+      ...SEARCH_INDEX.filter(
+        (e) => e.id === 'comp-drawer' || e.id === 'comp-popover' || e.id === 'comp-stepper' || e.id === 'comp-breadcrumb',
+      ),
       ...PLAYGROUND_ENTRIES,
     ];
   }
@@ -189,15 +232,39 @@ export function filterSearchEntries(rawQuery: string): SearchEntry[] {
   return scored.slice(0, 14).map((s) => s.entry);
 }
 
+const FOCUSABLE_MODAL_TAGS = new Set(['INPUT', 'BUTTON', 'SELECT', 'TEXTAREA']);
+
+function collectFocusableElements(root: any, out: any[] = []): any[] {
+  if (!root || !root.childNodes) return out;
+  for (const child of root.childNodes) {
+    if (child && child.nodeType === 1) {
+      const tag = typeof child.tagName === 'string' ? child.tagName.toUpperCase() : '';
+      const tabAttr = typeof child.getAttribute === 'function' ? child.getAttribute('tabindex') : null;
+      const ariaDisabled = typeof child.getAttribute === 'function' ? child.getAttribute('aria-disabled') : null;
+      const isDisabled = Boolean(child.disabled) || ariaDisabled === 'true';
+      const isFocusable =
+        !isDisabled &&
+        tabAttr !== '-1' &&
+        (FOCUSABLE_MODAL_TAGS.has(tag) ||
+          (tag === 'A' && typeof child.hasAttribute === 'function' && child.hasAttribute('href')) ||
+          (tabAttr !== null && tabAttr !== '' && Number(tabAttr) >= 0));
+      if (isFocusable) {
+        out.push(child);
+      }
+      collectFocusableElements(child, out);
+    }
+  }
+  return out;
+}
+
 @Component()
 export class SearchModal extends Component {
   private readonly search = inject(SEARCH_TOKEN);
   private readonly router = inject(ROUTER_TOKEN);
   private readonly i18n = inject(I18N_TOKEN);
 
-  @Signal() activeIdx: number = 0;
-
   private inputRef: { current: HTMLInputElement | null } = { current: null };
+  private modalRef: { current: HTMLElement | null } = { current: null };
   private scrollTimer: ReturnType<typeof setTimeout> | null = null;
   private wasOpen: boolean = false;
   private destroyed: boolean = false;
@@ -227,7 +294,6 @@ export class SearchModal extends Component {
     const isOpen = this.search.open.peek();
     if (isOpen && !this.wasOpen) {
       this.wasOpen = true;
-      this.activeIdx = 0;
       const el = this.inputRef.current;
       if (el && typeof el.focus === 'function') {
         el.focus();
@@ -249,25 +315,33 @@ export class SearchModal extends Component {
     }
   }
 
+  private scrollResultIntoView(entry: SearchEntry | undefined) {
+    if (!entry || typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const el = document.getElementById(`nw-sr-${entry.id}`);
+    el?.scrollIntoView?.({ block: 'nearest' });
+  }
+
   private selectEntry(entry: SearchEntry) {
     this.search.closeSearch();
     const [, hashPart] = entry.to.split('#');
-    void Promise.resolve(this.router.push(entry.to)).then(() => {
-      if (this.destroyed) return;
-      if (hashPart && typeof document !== 'undefined') {
-        if (this.scrollTimer !== null) {
-          clearTimeout(this.scrollTimer);
-        }
-        this.scrollTimer = setTimeout(() => {
-          this.scrollTimer = null;
-          if (this.destroyed) return;
-          const target = document.getElementById(hashPart);
-          if (target && typeof target.scrollIntoView === 'function') {
-            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    void Promise.resolve(this.router.push(entry.to))
+      .then(() => {
+        if (this.destroyed) return;
+        if (hashPart && typeof document !== 'undefined') {
+          if (this.scrollTimer !== null) {
+            clearTimeout(this.scrollTimer);
           }
-        }, 60);
-      }
-    });
+          this.scrollTimer = setTimeout(() => {
+            this.scrollTimer = null;
+            if (this.destroyed) return;
+            const target = document.getElementById(hashPart);
+            if (target && typeof target.scrollIntoView === 'function') {
+              target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+          }, 60);
+        }
+      })
+      .catch(() => {});
   }
 
   render() {
@@ -275,7 +349,37 @@ export class SearchModal extends Component {
 
     const { t } = this.i18n;
     const results = filterSearchEntries(this.search.query.value);
-    const safeIdx = results.length > 0 ? Math.min(this.activeIdx, results.length - 1) : -1;
+    const activeIdx = this.search.activeIdx.value;
+    const safeIdx = results.length > 0 ? Math.min(activeIdx, results.length - 1) : -1;
+
+    const handleModalKeyDown = (ev: KeyboardEvent) => {
+      const key = ev.key || '';
+      if (key === 'Escape') {
+        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        this.search.closeSearch();
+        return;
+      }
+      if (key === 'Tab') {
+        const modalEl = this.modalRef.current;
+        if (!modalEl) return;
+        const focusables = collectFocusableElements(modalEl);
+        if (focusables.length === 0) {
+          if (typeof ev.preventDefault === 'function') ev.preventDefault();
+          return;
+        }
+        const active = typeof document !== 'undefined' ? document.activeElement : null;
+        const currentIdx = focusables.indexOf(active);
+        if (ev.shiftKey) {
+          if (currentIdx <= 0) {
+            if (typeof ev.preventDefault === 'function') ev.preventDefault();
+            focusables[focusables.length - 1]?.focus?.();
+          }
+        } else if (currentIdx === -1 || currentIdx === focusables.length - 1) {
+          if (typeof ev.preventDefault === 'function') ev.preventDefault();
+          focusables[0]?.focus?.();
+        }
+      }
+    };
 
     const handleInputKeyDown = (ev: KeyboardEvent) => {
       const key = ev.key || '';
@@ -284,10 +388,14 @@ export class SearchModal extends Component {
         this.search.closeSearch();
       } else if (key === 'ArrowDown' && results.length > 0) {
         if (typeof ev.preventDefault === 'function') ev.preventDefault();
-        this.activeIdx = (safeIdx + 1) % results.length;
+        const nextIdx = (safeIdx + 1) % results.length;
+        this.search.activeIdx.value = nextIdx;
+        this.scrollResultIntoView(results[nextIdx]);
       } else if (key === 'ArrowUp' && results.length > 0) {
         if (typeof ev.preventDefault === 'function') ev.preventDefault();
-        this.activeIdx = (safeIdx - 1 + results.length) % results.length;
+        const nextIdx = (safeIdx - 1 + results.length) % results.length;
+        this.search.activeIdx.value = nextIdx;
+        this.scrollResultIntoView(results[nextIdx]);
       } else if (key === 'Enter' && safeIdx >= 0 && results[safeIdx]) {
         if (typeof ev.preventDefault === 'function') ev.preventDefault();
         this.selectEntry(results[safeIdx]);
@@ -303,16 +411,21 @@ export class SearchModal extends Component {
         }}
       >
         <div
+          ref={this.modalRef}
           class="nw-search-modal"
           role="dialog"
           aria-modal="true"
           aria-label={t('SITE.SEARCH_TITLE')}
+          onKeyDown={handleModalKeyDown}
         >
           <div class="nw-search-input-row">
             <RcIcon name="search" size="18px" status="secondary" />
             <input
               ref={this.inputRef}
               type="search"
+              role="combobox"
+              aria-expanded="true"
+              aria-autocomplete="list"
               class="nw-search-input"
               value={this.search.query.value}
               placeholder={t('SITE.SEARCH_PLACEHOLDER')}
@@ -322,7 +435,7 @@ export class SearchModal extends Component {
               onInput={(ev: Event) => {
                 const target = ev.target as { value?: string } | null;
                 this.search.query.value = target?.value ?? '';
-                this.activeIdx = 0;
+                this.search.activeIdx.value = 0;
               }}
               onKeyDown={handleInputKeyDown}
             />
@@ -351,7 +464,7 @@ export class SearchModal extends Component {
                     aria-selected={isActive ? 'true' : 'false'}
                     class={isActive ? 'nw-search-item nw-search-item--active' : 'nw-search-item'}
                     onMouseEnter={() => {
-                      this.activeIdx = idx;
+                      this.search.activeIdx.value = idx;
                     }}
                     onClick={() => this.selectEntry(item)}
                   >

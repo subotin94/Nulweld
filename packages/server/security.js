@@ -13,10 +13,75 @@ import crypto from 'node:crypto';
 import {
   BadRequestException,
   ForbiddenException,
+  HttpException,
   PayloadTooLargeException,
   TooManyRequestsException,
   UnsupportedMediaTypeException,
 } from './exceptions.js';
+
+const MIDDLEWARE_CLOSE = Symbol.for('nulweld.middleware.close');
+
+const COMMON_TWO_LABEL_PUBLIC_SUFFIXES = new Set([
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'net.uk', 'me.uk',
+  'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au',
+  'co.nz', 'net.nz', 'org.nz', 'govt.nz',
+  'co.jp', 'ne.jp', 'or.jp', 'ac.jp', 'go.jp',
+  'com.br', 'net.br', 'org.br', 'gov.br',
+  'co.in', 'net.in', 'org.in', 'gov.in',
+  'com.cn', 'net.cn', 'org.cn', 'gov.cn',
+  'co.kr', 'or.kr', 'go.kr', 'co.za', 'com.mx', 'com.sg', 'com.hk', 'com.tw',
+]);
+
+/**
+ * Determine whether `candidateOrigin` and `expectedOrigin` are schemefully same-site
+ * (matching `http:`/`https:` scheme and same registrable site / host).
+ * Blocks scheme downgrades (`http:` <-> `https:`), `null` origins, distinct IPs, and cross-site domains.
+ * @param {string} candidateOrigin
+ * @param {string} expectedOrigin
+ * @returns {boolean}
+ */
+function isSameSiteOrigin(candidateOrigin, expectedOrigin) {
+  if (!candidateOrigin || !expectedOrigin) return false;
+  if (candidateOrigin.toLowerCase() === 'null' || expectedOrigin.toLowerCase() === 'null') return false;
+  let candUrl;
+  let expUrl;
+  try {
+    candUrl = new URL(candidateOrigin);
+    expUrl = new URL(expectedOrigin);
+  } catch {
+    return false;
+  }
+  const candProto = candUrl.protocol.toLowerCase();
+  const expProto = expUrl.protocol.toLowerCase();
+  if ((candProto !== 'http:' && candProto !== 'https:') || candProto !== expProto) {
+    return false;
+  }
+  const candHost = candUrl.hostname.toLowerCase().replace(/\.$/, '');
+  const expHost = expUrl.hostname.toLowerCase().replace(/\.$/, '');
+  if (!candHost || !expHost) return false;
+  if (candHost === expHost) return true;
+
+  // Distinct IPv4/IPv6 literals or single-label hosts are never same-site
+  const isIp = (h) => /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) || h.includes(':');
+  if (isIp(candHost) || isIp(expHost)) return false;
+  if (!candHost.includes('.') || !expHost.includes('.')) return false;
+
+  const candLabels = candHost.split('.');
+  const expLabels = expHost.split('.');
+  const tld = candLabels[candLabels.length - 1];
+  if (tld !== expLabels[expLabels.length - 1]) return false;
+
+  const candSld = `${candLabels[candLabels.length - 2]}.${tld}`;
+  const expSld = `${expLabels[expLabels.length - 2]}.${tld}`;
+  if (candSld !== expSld) return false;
+
+  if (COMMON_TWO_LABEL_PUBLIC_SUFFIXES.has(candSld)) {
+    if (candLabels.length < 3 || expLabels.length < 3) return false;
+    return candLabels[candLabels.length - 3] === expLabels[expLabels.length - 3];
+  }
+
+  return true;
+}
 
 export const DANGEROUS_KEYS = Object.freeze(new Set(['__proto__', 'constructor', 'prototype']));
 
@@ -133,6 +198,9 @@ export async function readBoundedBody(request, maxBytes) {
   if (clHeader !== null) {
     const declared = Number(clHeader);
     if (Number.isFinite(declared) && declared > maxBytes) {
+      if (request.body && !request.body.locked) {
+        await request.body.cancel('PayloadTooLarge').catch(() => {});
+      }
       throw new PayloadTooLargeException(
         `Request payload size ${declared} bytes exceeds maximum allowed ${maxBytes} bytes.`
       );
@@ -690,7 +758,10 @@ export class MemoryRateLimitStore {
   }
 
   close() {
-    clearInterval(this._timer);
+    if (this._timer) {
+      clearInterval(this._timer);
+      this._timer = null;
+    }
     this._hits.clear();
     this._evictableKeys.clear();
   }
@@ -758,6 +829,7 @@ export function rateLimit(options = {}) {
   if (typeof max !== 'number' || !Number.isFinite(max) || max < 0) {
     throw new RangeError(`Invalid rateLimit max/limit: ${String(max)}. Must be a non-negative finite number.`);
   }
+  const ownsStore = !options.store;
   const store = options.store || new MemoryRateLimitStore({
     maxKeys: options.maxKeys,
     maxKeyLength: options.maxKeyLength,
@@ -816,6 +888,11 @@ export function rateLimit(options = {}) {
       /** @type {any} */ (store).close();
     }
   };
+  if (ownsStore) {
+    rateLimitMiddleware[MIDDLEWARE_CLOSE] = () => {
+      rateLimitMiddleware.close();
+    };
+  }
   return rateLimitMiddleware;
 }
 
@@ -861,9 +938,9 @@ export function csrf(options = {}) {
   const headerName = String(options.headerName || 'x-csrf-token').toLowerCase();
   const bodyField = options.bodyField || '_csrf';
   const allowSameSite = Boolean(options.allowSameSite);
-  const requireOrigin = Boolean(options.requireOrigin);
-  const trustProxy = Boolean(options.trustProxy);
   const secret = options.secret;
+  const requireOrigin = options.requireOrigin ?? (secret === undefined);
+  const trustProxy = Boolean(options.trustProxy);
 
   if (secret !== undefined) {
     const isEmptySecret =
@@ -997,8 +1074,13 @@ export function csrf(options = {}) {
       candidateOrigin = rawOrigin;
     } else if (rawReferer) {
       try {
-        candidateOrigin = new URL(rawReferer).origin;
-      } catch {
+        const parsedRef = new URL(rawReferer);
+        if (!parsedRef.origin || parsedRef.origin.toLowerCase() === 'null') {
+          throw new ForbiddenException('CSRF validation failed: null Referer origin rejected');
+        }
+        candidateOrigin = parsedRef.origin;
+      } catch (err) {
+        if (err instanceof ForbiddenException) throw err;
         throw new ForbiddenException('CSRF validation failed: malformed Referer header');
       }
     }
@@ -1019,7 +1101,13 @@ export function csrf(options = {}) {
 
     if (candidateOrigin) {
       const sameOrigin = Boolean(expectedOrigin && candidateOrigin.toLowerCase() === expectedOrigin.toLowerCase());
-      if (!sameOrigin && !(await isOriginExplicitlyAllowed(candidateOrigin, ctx))) {
+      const sameSiteAllowed = Boolean(
+        allowSameSite &&
+        secFetchSite === 'same-site' &&
+        expectedOrigin &&
+        isSameSiteOrigin(candidateOrigin, expectedOrigin)
+      );
+      if (!sameOrigin && !sameSiteAllowed && !(await isOriginExplicitlyAllowed(candidateOrigin, ctx))) {
         throw new ForbiddenException('CSRF validation failed: origin mismatch');
       }
     } else if (requireOrigin && !secFetchSite) {
@@ -1030,8 +1118,31 @@ export function csrf(options = {}) {
     if (secret !== undefined) {
       const cookieToken = ctx.cookies?.[cookieName];
       const headerToken = ctx.request.headers.get(headerName);
+      if (cookieToken && !headerToken && !ctx._bodyParsed) {
+        const contentType = (ctx.request.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
+        if (
+          contentType === 'application/x-www-form-urlencoded' ||
+          contentType === 'application/json' ||
+          contentType.endsWith('+json') ||
+          contentType === 'multipart/form-data'
+        ) {
+          try {
+            ctx.body = await parseRequestBody(ctx.request);
+            ctx._bodyParsed = true;
+          } catch (err) {
+            if (err instanceof HttpException) {
+              throw err;
+            }
+            throw new ForbiddenException('CSRF validation failed: unable to parse request body for CSRF token');
+          }
+        }
+      }
       const bodyToken =
-        !headerToken && ctx.body && typeof ctx.body === 'object' && typeof ctx.body[bodyField] === 'string'
+        !headerToken &&
+        ctx.body &&
+        typeof ctx.body === 'object' &&
+        Object.prototype.hasOwnProperty.call(ctx.body, bodyField) &&
+        typeof ctx.body[bodyField] === 'string'
           ? ctx.body[bodyField]
           : null;
       const submittedToken = headerToken || bodyToken;

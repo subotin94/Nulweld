@@ -640,25 +640,133 @@ const STATEMENT_START_KEYWORDS = new Set([
   'interface', 'type', 'enum', 'return', 'if', 'for', 'while', 'switch', 'try',
 ]);
 
+function countNewlines(src, start = 0, end = src.length) {
+  let n = 0;
+  for (let i = start; i < end; i++) {
+    if (src.charCodeAt(i) === 10) n++;
+  }
+  return n;
+}
+
+function isStatementStartKeywordAt(src, pos) {
+  const len = src.length;
+  if (pos >= len || !isIdentStart(src.charCodeAt(pos))) return false;
+  let wEnd = pos + 1;
+  while (wEnd < len && isIdentPart(src.charCodeAt(wEnd))) wEnd++;
+  const word = src.slice(pos, wEnd);
+  if (!STATEMENT_START_KEYWORDS.has(word)) return false;
+  if (wEnd >= len) return false;
+  const after = src.charCodeAt(wEnd);
+  return isWhitespace(after) || after === 40 || after === 123 || after === 42 || after === 34 || after === 39;
+}
+
 /**
  * Scan forward from `startPos` (inside a candidate `<tagName>...</tagName>` body) to determine
  * whether a matching JSX closing tag `</tagName>` exists at nesting depth 0 before an unmatched `}`.
- * Tracks nested `<tagName ...>` / `</tagName>` pairs and skips balanced `{...}` JSX expression containers.
+ * Tracks nested `<tagName ...>` / `</tagName>` pairs, skips balanced `{...}` JSX expression containers,
+ * ignores `//` and `/* *\/` comments, single/double quoted strings, and template literals,
+ * and bails out cleanly when a JS statement boundary is crossed after an arrow return type.
  * @param {string} src
  * @param {number} startPos
  * @param {string} tagName
+ * @param {{ checkStmtBoundary?: boolean }} [options]
  * @returns {boolean}
  */
-function hasMatchingJsxCloseTag(src, startPos, tagName) {
+function hasMatchingJsxCloseTag(src, startPos, tagName, options = {}) {
+  const checkStmtBoundary = Boolean(options.checkStmtBoundary);
   const len = src.length;
   let k = startPos;
   let tagDepth = 1;
+  let hasBodyToken = false;
+  let sawNewlineAfterToken = false;
 
   while (k < len) {
     const ch = src.charCodeAt(k);
+    if (isWhitespace(ch)) {
+      if ((ch === 10 || ch === 13) && hasBodyToken && tagDepth === 1) {
+        sawNewlineAfterToken = true;
+      }
+      k++;
+      continue;
+    }
+    // Skip `//` line comments (avoiding URL schemes like `http://`)
+    if (ch === 47 && k + 1 < len && src.charCodeAt(k + 1) === 47) {
+      const prevCh = k > 0 ? src.charCodeAt(k - 1) : -1;
+      if (prevCh !== 58) { // not `://`
+        k += 2;
+        while (k < len && src.charCodeAt(k) !== 10 && src.charCodeAt(k) !== 13) k++;
+        if (hasBodyToken && tagDepth === 1) sawNewlineAfterToken = true;
+        continue;
+      }
+    }
+    // Skip `/* ... */` block comments when properly closed
+    if (ch === 47 && k + 1 < len && src.charCodeAt(k + 1) === 42) {
+      const closeComment = src.indexOf('*/', k + 2);
+      if (closeComment !== -1) {
+        if (hasBodyToken && tagDepth === 1 && src.slice(k, closeComment + 2).includes('\n')) {
+          sawNewlineAfterToken = true;
+        }
+        k = closeComment + 2;
+        continue;
+      }
+    }
+    // Skip single/double quoted strings (preserving apostrophes like `it's` in JSX text)
+    if (ch === 34 || ch === 39) {
+      const prevCh = k > 0 ? src.charCodeAt(k - 1) : -1;
+      if (!isIdentPart(prevCh)) {
+        let s = k + 1;
+        let closed = false;
+        while (s < len) {
+          const sc = src.charCodeAt(s);
+          if (sc === 92) { // `\`
+            s += 2;
+            continue;
+          }
+          if (sc === ch) {
+            closed = true;
+            s++;
+            break;
+          }
+          if (sc === 10 || sc === 13) break;
+          s++;
+        }
+        if (closed) {
+          hasBodyToken = true;
+          sawNewlineAfterToken = false;
+          k = s;
+          continue;
+        }
+      }
+    }
+    // Skip balanced template literals `` `...` ``
+    if (ch === 96) {
+      const afterTpl = skipTemplateLiteral(src, k);
+      if (afterTpl > k + 1 && src.charCodeAt(afterTpl - 1) === 96) {
+        hasBodyToken = true;
+        sawNewlineAfterToken = false;
+        k = afterTpl;
+        continue;
+      }
+    }
+    if (checkStmtBoundary && tagDepth === 1) {
+      if (ch === 59) { // `;`
+        const afterSemi = skipWsAndComments(src, k + 1);
+        if (afterSemi >= len || isStatementStartKeywordAt(src, afterSemi)) {
+          return false;
+        }
+        const between = src.slice(k + 1, afterSemi);
+        if (between.includes('\n') && !matchesJsxCloseTag(src, afterSemi, tagName)) {
+          return false;
+        }
+      } else if (sawNewlineAfterToken && isStatementStartKeywordAt(src, k)) {
+        return false;
+      }
+    }
     if (ch === 123) { // `{` — balanced JSX expression container
       const afterBrace = scanBalanced(src, k, 123, 125);
       if (afterBrace === -1) return false;
+      hasBodyToken = true;
+      sawNewlineAfterToken = false;
       k = afterBrace;
       continue;
     }
@@ -726,12 +834,16 @@ function hasMatchingJsxCloseTag(src, startPos, tagName) {
           }
           if (closedOpen) {
             if (!selfClosing) tagDepth++;
+            hasBodyToken = true;
+            sawNewlineAfterToken = false;
             k = p;
             continue;
           }
         }
       }
     }
+    hasBodyToken = true;
+    sawNewlineAfterToken = false;
     k++;
   }
   return false;
@@ -976,7 +1088,7 @@ function isTsGenericTypeParams(src, ltPos, options = {}) {
     return !hasMatchingJsxCloseTag(src, signatureEnd, singleIdent);
   }
 
-  if (hasMatchingJsxCloseTag(src, signatureEnd, singleIdent)) {
+  if (hasMatchingJsxCloseTag(src, signatureEnd, singleIdent, { checkStmtBoundary: true })) {
     return false;
   }
 
@@ -1090,9 +1202,14 @@ function skipTypeExprUntil(src, p) {
       p = skipWsAndComments(src, p);
       continue;
     }
+    // Handle `=>` as an atomic 2-char token BEFORE depth-0 `>` exit checks
+    if (ch === 61 && p + 1 < len && src.charCodeAt(p + 1) === 62) {
+      p += 2;
+      continue;
+    }
     if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) {
       if (ch === 44 || ch === 62) return p; // `,` or `>`
-      if (ch === 61 && src.charCodeAt(p + 1) !== 62) return p; // `=` (not `=>`)
+      if (ch === 61) return p; // `=`
       if (ch === 59) return -1; // `;` unexpected
     }
     if (ch === 60) angle++;
@@ -1426,12 +1543,20 @@ class TsxTransformer {
       // Number literal
       if ((ch >= 48 && ch <= 57) || (ch === 46 && this.pos + 1 < len && src.charCodeAt(this.pos + 1) >= 48 && src.charCodeAt(this.pos + 1) <= 57)) {
         hasTokens = true;
+        const nextCh = this.pos + 1 < len ? src.charCodeAt(this.pos + 1) : -1;
+        const isNonDecimal =
+          ch === 48 &&
+          (nextCh === 120 || nextCh === 88 || nextCh === 98 || nextCh === 66 || nextCh === 111 || nextCh === 79);
         this.pos++;
         while (this.pos < len) {
           const nc = src.charCodeAt(this.pos);
           if (isIdentPart(nc) || nc === 46) {
-            // Handle scientific notation exponent sign (e.g. `1e-5`)
-            if ((nc === 101 || nc === 69) && (src.charCodeAt(this.pos + 1) === 43 || src.charCodeAt(this.pos + 1) === 45)) {
+            // Handle scientific notation exponent sign (e.g. `1e-5`) ONLY on decimal literals (never 0x1e+...)
+            if (
+              !isNonDecimal &&
+              (nc === 101 || nc === 69) &&
+              (src.charCodeAt(this.pos + 1) === 43 || src.charCodeAt(this.pos + 1) === 45)
+            ) {
               this.pos += 2;
               continue;
             }
@@ -1683,7 +1808,8 @@ class TsxTransformer {
   }
 
   /**
-   * Parse a JSX element or fragment (`<>...</>` or `<Tag ...>...</Tag>` or `<Tag ... />`).
+   * Parse a JSX element or fragment (`<>...</>` or `<Tag ...>...</Tag>` or `<Tag ... />`),
+   * preserving exact newline counts & line alignment for multiline JSX elements.
    * @returns {string}
    */
   parseJsxElement() {
@@ -1691,16 +1817,34 @@ class TsxTransformer {
     this.pos++; // consume `<`
     this.skipTagWs(); // allow whitespace/comments in `< >` and `< Tag>`
 
+    const formatChildren = (header, children, endPos) => {
+      let out = header;
+      let emittedNl = countNewlines(out);
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i];
+        const wantedNl = countNewlines(this.src, openPos, child.pos);
+        if (wantedNl > emittedNl) {
+          out += ',' + '\n'.repeat(wantedNl - emittedNl) + child.code;
+          emittedNl = wantedNl + countNewlines(child.code);
+        } else {
+          out += ', ' + child.code;
+          emittedNl += countNewlines(child.code);
+        }
+      }
+      const totalWanted = countNewlines(this.src, openPos, endPos);
+      if (totalWanted > emittedNl) {
+        out += '\n'.repeat(totalWanted - emittedNl);
+      }
+      return `${out})`;
+    };
+
     // Fragment shorthand `<>...</>` or `< >...</>`
     if (this.pos < this.len && this.src.charCodeAt(this.pos) === 62) {
       this.pos++; // consume `>`
       this.usesH = true;
       this.usesFragment = true;
       const children = this.parseJsxChildren('', openPos);
-      if (children.length === 0) {
-        return `${this.factory}(${this.fragmentFactory}, null)`;
-      }
-      return `${this.factory}(${this.fragmentFactory}, null, ${children.join(', ')})`;
+      return formatChildren(`${this.factory}(${this.fragmentFactory}, null`, children, this.pos);
     }
 
     const tagName = this.parseJsxTagName();
@@ -1727,14 +1871,17 @@ class TsxTransformer {
     const tagExpr = isIntrinsic ? JSON.stringify(tagName) : tagName;
 
     if (selfClosing) {
-      return `${this.factory}(${tagExpr}, ${propsCode})`;
+      let out = `${this.factory}(${tagExpr}, ${propsCode}`;
+      const totalWanted = countNewlines(this.src, openPos, this.pos);
+      const emittedNl = countNewlines(out);
+      if (totalWanted > emittedNl) {
+        out += '\n'.repeat(totalWanted - emittedNl);
+      }
+      return `${out})`;
     }
 
     const children = this.parseJsxChildren(tagName, openPos);
-    if (children.length === 0) {
-      return `${this.factory}(${tagExpr}, ${propsCode})`;
-    }
-    return `${this.factory}(${tagExpr}, ${propsCode}, ${children.join(', ')})`;
+    return formatChildren(`${this.factory}(${tagExpr}, ${propsCode}`, children, this.pos);
   }
 
   /**
@@ -1744,7 +1891,7 @@ class TsxTransformer {
    * @returns {{ propsCode: string, selfClosing: boolean }}
    */
   parseJsxAttributes(tagName, openPos) {
-    /** @type {Array<{ kind: 'prop', name: string, value: string } | { kind: 'spread', expr: string }>} */
+    /** @type {Array<{ kind: 'prop', name: string, value: string, pos: number, valuePos: number } | { kind: 'spread', expr: string, pos: number }>} */
     const entries = [];
     let hasSpread = false;
 
@@ -1758,15 +1905,17 @@ class TsxTransformer {
 
       // End of opening tag `>`
       if (ch === 62) {
+        const endPos = this.pos;
         this.pos++;
-        return { propsCode: this.emitProps(entries, hasSpread), selfClosing: false };
+        return { propsCode: this.emitProps(entries, hasSpread, openPos, endPos), selfClosing: false };
       }
 
       // Self-closing `/>`
       if (ch === 47) {
         if (this.pos + 1 < this.len && this.src.charCodeAt(this.pos + 1) === 62) {
+          const endPos = this.pos;
           this.pos += 2;
-          return { propsCode: this.emitProps(entries, hasSpread), selfClosing: true };
+          return { propsCode: this.emitProps(entries, hasSpread, openPos, endPos), selfClosing: true };
         }
         this.syntaxError(`Unexpected '/' in opening tag <${tagName}>`);
       }
@@ -1780,6 +1929,7 @@ class TsxTransformer {
           this.syntaxError(`Expected spread attribute '{...expr}' in <${tagName}>`, braceStart);
         }
         this.pos += 3;
+        const exprStartPos = skipWsAndComments(this.src, this.pos);
         const { code: spreadExpr, hasTokens, endsWithLineComment } = this.scanCode(true);
         if (!hasTokens) {
           this.syntaxError(`Empty spread attribute in <${tagName}>`, braceStart);
@@ -1789,6 +1939,7 @@ class TsxTransformer {
         entries.push({
           kind: 'spread',
           expr: endsWithLineComment ? `${trimmedSpread}\n` : trimmedSpread,
+          pos: exprStartPos,
         });
         continue;
       }
@@ -1825,11 +1976,18 @@ class TsxTransformer {
           }
           const rawStr = this.src.slice(this.pos, closeIdx);
           this.pos = closeIdx + 1;
-          entries.push({ kind: 'prop', name: attrName, value: JSON.stringify(decodeHtmlEntities(rawStr)) });
+          entries.push({
+            kind: 'prop',
+            name: attrName,
+            value: JSON.stringify(decodeHtmlEntities(rawStr)),
+            pos: attrStart,
+            valuePos: quotePos,
+          });
         } else if (valChar === 123) {
           // Expression attribute `{expr}`
           const exprStart = this.pos;
           this.pos++; // consume `{`
+          const innerTokenPos = skipWsAndComments(this.src, this.pos);
           const { code: exprCode, hasTokens, endsWithLineComment } = this.scanCode(true);
           if (!hasTokens) {
             this.syntaxError(`Empty expression for attribute '${attrName}' on <${tagName}>`, exprStart);
@@ -1839,16 +1997,19 @@ class TsxTransformer {
             kind: 'prop',
             name: attrName,
             value: endsWithLineComment ? `${trimmedExpr}\n` : trimmedExpr,
+            pos: attrStart,
+            valuePos: innerTokenPos,
           });
         } else if (valChar === 60) {
           // JSX element directly as attribute value (`prop=<Icon />`)
-          entries.push({ kind: 'prop', name: attrName, value: this.parseJsxElement() });
+          const jsxPos = this.pos;
+          entries.push({ kind: 'prop', name: attrName, value: this.parseJsxElement(), pos: attrStart, valuePos: jsxPos });
         } else {
           this.syntaxError(`Expected string or '{expr}' for attribute '${attrName}' on <${tagName}>`);
         }
       } else {
         // Boolean attribute
-        entries.push({ kind: 'prop', name: attrName, value: 'true' });
+        entries.push({ kind: 'prop', name: attrName, value: 'true', pos: attrStart, valuePos: attrStart });
       }
     }
 
@@ -1856,60 +2017,129 @@ class TsxTransformer {
   }
 
   /**
-   * Emit JSX attributes as `null`, `{ ... }`, or `Object.assign(...)` preserving exact order.
-   * @param {Array<{ kind: 'prop', name: string, value: string } | { kind: 'spread', expr: string }>} entries
+   * Emit JSX attributes as `null`, `{ ... }`, or `Object.assign(...)` preserving exact order
+   * and line alignment for multiline opening tags.
+   * @param {Array<{ kind: 'prop', name: string, value: string, pos: number, valuePos: number } | { kind: 'spread', expr: string, pos: number }>} entries
    * @param {boolean} hasSpread
+   * @param {number} openPos
+   * @param {number} endPos
    * @returns {string}
    */
-  emitProps(entries, hasSpread) {
+  emitProps(entries, hasSpread, openPos, endPos) {
     if (entries.length === 0) return 'null';
-    if (!hasSpread) {
-      const pairs = entries.map((e) => {
-        const p = /** @type {{ kind: 'prop', name: string, value: string }} */ (e);
-        return `${formatPropKey(p.name)}: ${p.value}`;
-      });
-      return `{ ${pairs.join(', ')} }`;
+    const isMultiline = countNewlines(this.src, openPos, endPos) > 0;
+    if (!isMultiline) {
+      if (!hasSpread) {
+        const pairs = entries.map((e) => {
+          const p = /** @type {{ kind: 'prop', name: string, value: string }} */ (e);
+          return `${formatPropKey(p.name)}: ${p.value}`;
+        });
+        return `{ ${pairs.join(', ')} }`;
+      }
+      /** @type {string[]} */
+      const args = [];
+      /** @type {string[]} */
+      let currentObj = [];
+      const flushObj = () => {
+        if (currentObj.length > 0) {
+          args.push(`{ ${currentObj.join(', ')} }`);
+          currentObj = [];
+        }
+      };
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (entry.kind === 'prop') {
+          currentObj.push(`${formatPropKey(entry.name)}: ${entry.value}`);
+        } else {
+          flushObj();
+          args.push(entry.expr);
+        }
+      }
+      flushObj();
+      if (entries[0].kind === 'spread') {
+        args.unshift('{}');
+      }
+      return `Object.assign(${args.join(', ')})`;
     }
 
-    /** @type {string[]} */
-    const args = [];
-    /** @type {string[]} */
-    let currentObj = [];
-
-    const flushObj = () => {
-      if (currentObj.length > 0) {
-        args.push(`{ ${currentObj.join(', ')} }`);
-        currentObj = [];
+    let emittedNl = 0;
+    const padTo = (targetPos, fallbackSep = ' ') => {
+      const wanted = countNewlines(this.src, openPos, targetPos);
+      if (wanted > emittedNl) {
+        const nl = '\n'.repeat(wanted - emittedNl);
+        emittedNl = wanted;
+        return nl;
       }
+      return fallbackSep;
     };
 
+    const formatProp = (p) => {
+      const keyPart = `${formatPropKey(p.name)}:`;
+      const valSep = padTo(p.valuePos, ' ');
+      emittedNl += countNewlines(p.value);
+      return `${keyPart}${valSep}${p.value}`;
+    };
+
+    if (!hasSpread) {
+      let out = '{';
+      for (let i = 0; i < entries.length; i++) {
+        const p = /** @type {{ kind: 'prop', name: string, value: string, pos: number, valuePos: number }} */ (entries[i]);
+        const sep = padTo(p.pos, ' ');
+        out += (i > 0 ? ',' : '') + sep + formatProp(p);
+      }
+      out += padTo(endPos, ' ') + '}';
+      return out;
+    }
+
+    let out = 'Object.assign(';
+    let argCount = 0;
+    let inObj = false;
+    let objPropCount = 0;
+    if (entries[0].kind === 'spread') {
+      out += '{}';
+      argCount = 1;
+    }
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
       if (entry.kind === 'prop') {
-        currentObj.push(`${formatPropKey(entry.name)}: ${entry.value}`);
+        if (!inObj) {
+          const sep = padTo(entry.pos, argCount > 0 ? ' ' : '');
+          out += (argCount > 0 ? ',' : '') + sep + '{ ';
+          inObj = true;
+          objPropCount = 0;
+          argCount++;
+        } else {
+          out += ',' + padTo(entry.pos, ' ');
+        }
+        out += formatProp(entry);
+        objPropCount++;
       } else {
-        flushObj();
-        args.push(entry.expr);
+        if (inObj) {
+          out += ' }';
+          inObj = false;
+        }
+        const sep = padTo(entry.pos, argCount > 0 ? ' ' : '');
+        out += (argCount > 0 ? ',' : '') + sep + entry.expr;
+        emittedNl += countNewlines(entry.expr);
+        argCount++;
       }
     }
-    flushObj();
-
-    // Always lead with `{}` if first arg is a spread so spreads never mutate the user object
-    // and null/undefined spreads remain safe.
-    if (entries[0].kind === 'spread') {
-      args.unshift('{}');
+    if (inObj) {
+      out += padTo(endPos, ' ') + '}';
+    } else {
+      out += padTo(endPos, '');
     }
-    return `Object.assign(${args.join(', ')})`;
+    return out + ')';
   }
 
   /**
    * Parse JSX children until matching closing tag `</openTagName>` (or `</>` when `openTagName === ''`).
    * @param {string} openTagName
    * @param {number} openPos
-   * @returns {string[]}
+   * @returns {Array<{ code: string, pos: number }>}
    */
   parseJsxChildren(openTagName, openPos) {
-    /** @type {string[]} */
+    /** @type {Array<{ code: string, pos: number }>} */
     const children = [];
     const src = this.src;
     const len = this.len;
@@ -1944,18 +2174,23 @@ class TsxTransformer {
         }
 
         // Nested JSX element / fragment
-        children.push(this.parseJsxElement());
+        const childPos = this.pos;
+        children.push({ code: this.parseJsxElement(), pos: childPos });
         continue;
       }
 
       // JSX expression container `{...}` (skip comment-only `{/* ... */}`)
       if (ch === 123) {
         this.pos++; // consume `{`
+        const innerTokenPos = skipWsAndComments(src, this.pos);
         const { code: exprCode, hasTokens, endsWithLineComment } = this.scanCode(true);
         if (hasTokens) {
           const trimmed = exprCode.trim();
           if (trimmed.length > 0) {
-            children.push(endsWithLineComment ? `${trimmed}\n` : trimmed);
+            children.push({
+              code: endsWithLineComment ? `${trimmed}\n` : trimmed,
+              pos: innerTokenPos,
+            });
           }
         }
         continue;
@@ -1971,7 +2206,10 @@ class TsxTransformer {
       const rawText = src.slice(textStart, this.pos);
       const normalized = normalizeJsxText(rawText);
       if (normalized.length > 0) {
-        children.push(JSON.stringify(decodeHtmlEntities(normalized)));
+        // Point to first non-whitespace char of text run for accurate line alignment
+        let firstCharPos = textStart;
+        while (firstCharPos < this.pos && isWhitespace(src.charCodeAt(firstCharPos))) firstCharPos++;
+        children.push({ code: JSON.stringify(decodeHtmlEntities(normalized)), pos: firstCharPos });
       }
     }
 
@@ -2816,14 +3054,17 @@ export function collectTopLevelBindings(jsCode) {
         } else if (t.value === '{') {
           j++;
           while (j < tokens.length && tokens[j].value !== '}') {
-            if (tokens[j].type === 'ident') {
+            if (tokens[j].type === 'ident' || tokens[j].type === 'string') {
+              const tokType = tokens[j].type;
               const name = tokens[j].value;
               if (tokens[j + 1]?.value === 'as' && tokens[j + 2]?.type === 'ident') {
                 bindings.add(tokens[j + 2].value);
                 j += 3;
                 continue;
               }
-              bindings.add(name);
+              if (tokType === 'ident') {
+                bindings.add(name);
+              }
             }
             j++;
           }
@@ -2889,8 +3130,9 @@ export function collectTopLevelBindings(jsCode) {
 }
 
 /**
- * Inject an ESM import statement for missing JSX factory identifiers,
- * preserving any leading shebang (`#!...`).
+ * Append hoisted ESM import statement for missing JSX factory / decorator runtime helpers
+ * at EOF (right before `//# sourceURL=`, matching `decorator-compiler.mjs`) so line numbers
+ * of original user source remain 1:1 aligned from line 1.
  * @param {string} code
  * @param {string[]} names
  * @param {string} importSource
@@ -2899,13 +3141,18 @@ export function collectTopLevelBindings(jsCode) {
 function injectFactoryImports(code, names, importSource) {
   if (names.length === 0) return code;
   const importLine = `import { ${names.join(', ')} } from ${JSON.stringify(importSource)};\n`;
-  if (code.startsWith('#!')) {
-    const nl = code.indexOf('\n');
-    if (nl !== -1) {
-      return code.slice(0, nl + 1) + importLine + code.slice(nl + 1);
-    }
+  const sourceUrlIdx = code.lastIndexOf('\n//# sourceURL=');
+  if (sourceUrlIdx !== -1) {
+    const before = code.slice(0, sourceUrlIdx);
+    const after = code.slice(sourceUrlIdx);
+    const sep = before.endsWith('\n') ? '' : '\n';
+    return `${before}${sep}${importLine}${after}`;
   }
-  return importLine + code;
+  if (code.startsWith('//# sourceURL=')) {
+    return `${importLine}${code}`;
+  }
+  const sep = code.length === 0 || code.endsWith('\n') ? '' : '\n';
+  return `${code}${sep}${importLine}`;
 }
 
 // ---------------------------------------------------------------------------

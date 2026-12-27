@@ -1321,6 +1321,20 @@ describe('@nulweld/server Review Fixes — Medium & Low (Items 16–34)', () => 
 
     assert.throws(() => new URLPatternCompat('/a/*/*/*/*/*/z'), TypeError);
 
+    // [M-7] URLPatternCompat ReDoS slash-class bypasses & unclosed `(` rejection
+    assert.throws(() => new URLPatternCompat('/files/:p([a/]+)+'), TypeError);
+    assert.throws(() => new URLPatternCompat('/files/:p([a\\/]+)*'), TypeError);
+    assert.throws(() => new URLPatternCompat('/files/:p([^a]+)+'), TypeError);
+    assert.throws(() => new URLPatternCompat('/files/:p([.-0]+)+'), TypeError);
+    assert.throws(() => new URLPatternCompat('/files/:p(\\S+)+'), TypeError);
+    assert.throws(() => new URLPatternCompat('/users/:id([0-9]+'), TypeError);
+    assert.throws(() => new URLPatternCompat('/users/([0-9]+'), TypeError);
+    // Safe non-slash character classes remain allowed
+    const pSafeNeg = new URLPatternCompat('/files/:p([^/]+)+');
+    assert.equal(pSafeNeg.test('/files/a/b/c'), true);
+    const pSafeAlpha = new URLPatternCompat('/tags/:t([a-z]+)+');
+    assert.equal(pSafeAlpha.test('/tags/foo/bar'), true);
+
     // loadEnvFileSafe directory check & inline # comment stripping
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nw-env-'));
     const envFile = path.join(tmpDir, 'test.env');
@@ -1436,8 +1450,40 @@ describe('@nulweld/server Review Fixes — Medium & Low (Items 16–34)', () => 
         },
       });
       assert.equal(rBadTok.status, 403);
+
+      // [H-2] Form body `_csrf` parsed lazily without prior bodyParser()
+      const rFormTok = await csrfApp.fetch('http://localhost/sec24', {
+        method: 'POST',
+        headers: {
+          Origin: 'http://localhost',
+          Cookie: `csrf-token=${encodeURIComponent(token)}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: `_csrf=${encodeURIComponent(token)}`,
+      });
+      assert.equal(rFormTok.status, 200);
     } finally {
       await csrfApp.close();
+    }
+
+    // [H-2] Default csrf() fails closed without Origin/Referer/Sec-Fetch-Site, and allowSameSite allows schemeful same-site Origin
+    const csrfOriginApp = await createServer(defineModule({ name: 'CsrfOriginApp', controllers: [Ctrl] }), { accessLog: false });
+    csrfOriginApp.use(csrf({ allowSameSite: true }));
+    try {
+      const missingHdrs = await csrfOriginApp.fetch('https://api.example.test/sec24', { method: 'POST' });
+      assert.equal(missingHdrs.status, 403);
+      const sameSiteOk = await csrfOriginApp.fetch('https://api.example.test/sec24', {
+        method: 'POST',
+        headers: { Origin: 'https://web.example.test', 'Sec-Fetch-Site': 'same-site' },
+      });
+      assert.equal(sameSiteOk.status, 200);
+      const downgradeBlocked = await csrfOriginApp.fetch('https://api.example.test/sec24', {
+        method: 'POST',
+        headers: { Origin: 'http://web.example.test', 'Sec-Fetch-Site': 'same-site' },
+      });
+      assert.equal(downgradeBlocked.status, 403);
+    } finally {
+      await csrfOriginApp.close();
     }
   });
 
@@ -1696,6 +1742,57 @@ describe('@nulweld/server Review Fixes — Medium & Low (Items 16–34)', () => 
       assert.equal(ready.headers.get('cache-control'), 'no-store');
     } finally {
       await healthApp.close();
+    }
+
+    // Low: decorator-compiler enforces ECMAScript [no LineTerminator here] for `async` class fields
+    const asyncFieldSrc = `
+      function FieldDec(target: any, key: string) { target.__fields = (target.__fields || []).concat(key); }
+      export class AsyncFieldCls {
+        @FieldDec
+        async
+        syncMethod() { return 42; }
+      }
+    `;
+    const { mod: asyncFieldMod } = await importCompiledTs(asyncFieldSrc);
+    const asyncFieldInst = new asyncFieldMod.AsyncFieldCls();
+    assert.deepEqual(asyncFieldMod.AsyncFieldCls.prototype.__fields, ['async']);
+    assert.equal(asyncFieldInst.syncMethod(), 42);
+    assert.equal(asyncFieldInst.syncMethod.constructor.name, 'Function');
+
+    // Low #13: register.mjs usesWebDecoratorsOnly ignores comments/strings & treats @nulweld/orm/@nulweld/schema as non-web
+    const tmpWebDet = fs.mkdtempSync(path.join(os.tmpdir(), 'nw-webdet-'));
+    try {
+      const commentWebFile = path.join(tmpWebDet, 'comment-web.ts');
+      fs.writeFileSync(
+        commentWebFile,
+        `// import { Component } from '@nulweld/web'\n` +
+        `const doc = "import { Signal } from '@nulweld/web'";\n` +
+        `import { Injectable } from '@nulweld/server';\n` +
+        `@Injectable()\n` +
+        `export class RealServerSvc { tag = doc; }\n`,
+        'utf8',
+      );
+      const mixedOrmWebFile = path.join(tmpWebDet, 'mixed-orm.ts');
+      fs.writeFileSync(
+        mixedOrmWebFile,
+        `import { h } from '@nulweld/web';\n` +
+        `import { Entity, PrimaryColumn } from '@nulweld/orm';\n` +
+        `@Entity('mixed_items')\n` +
+        `export class MixedItem {\n` +
+        `  @PrimaryColumn()\n` +
+        `  id!: string;\n` +
+        `  render() { return h('span', null, this.id); }\n` +
+        `}\n`,
+        'utf8',
+      );
+      const modA = await import(`${pathToFileURL(commentWebFile).href}?t=${Date.now()}`);
+      assert.equal(typeof modA.RealServerSvc, 'function');
+      assert.ok(modA.RealServerSvc[Symbol.for('nulweld.injectable')], 'Comments/strings mentioning @nulweld/web must NOT hijack server decorator lowering');
+      const modB = await import(`${pathToFileURL(mixedOrmWebFile).href}?t=${Date.now()}`);
+      assert.equal(typeof modB.MixedItem, 'function');
+      assert.ok(modB.MixedItem[Symbol.for('nulweld.entity')], 'Mixed @nulweld/web + @nulweld/orm file must lower with server/ORM runtime');
+    } finally {
+      fs.rmSync(tmpWebDet, { recursive: true, force: true });
     }
   });
 });

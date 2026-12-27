@@ -489,10 +489,25 @@ export function mountPortalChildrenSafe(inst, portalChildren, context, depth) {
   const targetIsSvg = String(inst.targetDom.namespaceURI || '') === SVG_NS;
   const boundary = findNearestErrorBoundary(inst);
   if (!boundary) {
-    for (let i = 0; i < portalChildren.length; i++) {
-      inst.children.push(
-        mountInstance(portalChildren[i], inst.targetDom, null, context, targetIsSvg, depth, inst, true),
-      );
+    /** @type {any[]} */
+    const created = [];
+    boundaryTrackStack.push(created);
+    let failed = false;
+    try {
+      for (let i = 0; i < portalChildren.length; i++) {
+        inst.children.push(
+          mountInstance(portalChildren[i], inst.targetDom, null, context, targetIsSvg, depth, inst, true),
+        );
+      }
+    } catch (err) {
+      failed = true;
+      throw err;
+    } finally {
+      boundaryTrackStack.pop();
+      if (failed) {
+        rollbackCreated(created);
+        inst.children.length = 0;
+      }
     }
     return;
   }
@@ -616,11 +631,9 @@ export function rerenderComponent(inst) {
   if (inst.unmounted) return;
   const savedEffectsLen = renderState.commitEffects.length;
   const boundary = findNearestErrorBoundary(inst);
-  /** @type {any[] | null} */
-  const created = boundary ? [] : null;
-  if (created) {
-    boundaryTrackStack.push(created);
-  }
+  /** @type {any[]} */
+  const created = [];
+  boundaryTrackStack.push(created);
 
   let committed = false;
   renderState.commitDepth++;
@@ -678,10 +691,10 @@ export function rerenderComponent(inst) {
     queueComponentEffects(inst);
     committed = true;
   } catch (err) {
-    if (created) {
+    if (boundaryTrackStack[boundaryTrackStack.length - 1] === created) {
       boundaryTrackStack.pop();
-      rollbackCreated(created);
     }
+    rollbackCreated(created);
     if (boundary && !boundary.unmounted) {
       renderState.commitEffects.length = savedEffectsLen;
       escalateBoundaryError(boundary, err, 'update', savedEffectsLen);
@@ -690,7 +703,7 @@ export function rerenderComponent(inst) {
     }
     throw err;
   } finally {
-    if (created && boundaryTrackStack[boundaryTrackStack.length - 1] === created) {
+    if (boundaryTrackStack[boundaryTrackStack.length - 1] === created) {
       boundaryTrackStack.pop();
     }
     renderState.commitDepth--;
@@ -1835,7 +1848,21 @@ export function render(vnode, container) {
   try {
     const emptyCtx = new Map();
     if (existing) {
-      existing.instance = patchInstance(existing.instance, normalized, container, null, emptyCtx, false, 0, null);
+      /** @type {any[]} */
+      const created = [];
+      boundaryTrackStack.push(created);
+      let patchFailed = false;
+      try {
+        existing.instance = patchInstance(existing.instance, normalized, container, null, emptyCtx, false, 0, null);
+      } catch (err) {
+        patchFailed = true;
+        throw err;
+      } finally {
+        boundaryTrackStack.pop();
+        if (patchFailed) {
+          rollbackCreated(created);
+        }
+      }
     } else {
       while (container.firstChild) {
         container.removeChild(container.firstChild);

@@ -721,3 +721,99 @@ $gap: 8px;
     },
   );
 });
+
+test('scss M-21 & M-22: AST-first @if conditions, quote/unit comparisons, !default !global, CSS custom props, unclosed @mixin (, and spaceless flags', () => {
+  // 1. AST-first @if evaluation: $var containing `or true` cannot inject operators, short-circuiting works,
+  //    `"false" == false` is false (and `"false"` is truthy), convertible units compare accurately,
+  //    spaceless `!default`/`!global`, `!default !global` checks root scope, and `--*` preserves bare `$tokens`.
+  const src = `
+$expr-like: a or true;
+$quoted-false: "false";
+$unquoted-false: false;
+$gap: 12px;
+$spaceless: 10px!default;
+$spaceless: 99px!default;
+$quoted-flag: "keep!default";
+$after-quote: "val"!default;
+$after-quote: "override"!default;
+
+.local-global-default {
+  $root-only: local-shadow;
+  $root-only: global-default!default!global;
+  color: $root-only;
+}
+
+.check {
+  --currency: $USD;
+  --interpolated: #{$gap};
+  padding: $spaceless;
+  content: $quoted-flag;
+  --after-quote: #{$after-quote};
+  border-color: $root-only;
+
+  @if $expr-like == other {
+    --injected-op: fail;
+  } @else {
+    --injected-op: pass;
+  }
+
+  @if $quoted-false == false {
+    --quote-eq: fail;
+  } @else {
+    --quote-eq: pass;
+  }
+
+  @if $quoted-false {
+    --quote-truthy: pass;
+  }
+
+  @if $unquoted-false == false and 1in == 96px and 1000ms == 1s and 20px > 10px {
+    --unit-eq: pass;
+  }
+
+  @if 10px == 2rem {
+    --incompat-eq: fail;
+  } @else {
+    --incompat-eq: pass;
+  }
+
+  @if false and $never-defined == 1 {
+    --short-circuit: fail;
+  } @else {
+    --short-circuit: pass;
+  }
+}
+`;
+  const { css } = compileScss(src, 'm21-m22.scss');
+  assert.match(css, /\.local-global-default\s*\{\s*color:\s*local-shadow;\s*\}/);
+  assert.match(css, /--currency:\s*\$USD;/);
+  assert.match(css, /--interpolated:\s*12px;/);
+  assert.match(css, /padding:\s*10px;/);
+  assert.match(css, /content:\s*"keep!default";/);
+  assert.match(css, /--after-quote:\s*val;/);
+  assert.match(css, /border-color:\s*global-default;/);
+  assert.match(css, /--injected-op:\s*pass;/);
+  assert.doesNotMatch(css, /--injected-op:\s*fail/);
+  assert.match(css, /--quote-eq:\s*pass;/);
+  assert.doesNotMatch(css, /--quote-eq:\s*fail/);
+  assert.match(css, /--quote-truthy:\s*pass;/);
+  assert.match(css, /--unit-eq:\s*pass;/);
+  assert.match(css, /--incompat-eq:\s*pass;/);
+  assert.match(css, /--short-circuit:\s*pass;/);
+
+  // 2. Incompatible units in relational comparison (`10px > 2rem`) MUST throw
+  assert.throws(
+    () => compileScss(`@if 10px > 2rem { .x { color: red; } }`, 'incompat-unit.scss'),
+    /Incompatible units "px" and "rem"/i,
+  );
+
+  // 3. Unclosed `(` in `@mixin` parameter list MUST throw SyntaxError
+  assert.throws(
+    () => compileScss(`@mixin broken($a: 10px { .x { padding: $a; } }`, 'bad-mixin.scss'),
+    (err) => err instanceof SyntaxError && /Unclosed '\(' in @mixin/i.test(err.message),
+  );
+  assert.throws(
+    () => compileScss(`@mixin broken-q($a: "a)b" { .x { content: $a; } }`, 'bad-mixin-q.scss'),
+    (err) => err instanceof SyntaxError && /Unclosed '\(' in @mixin/i.test(err.message),
+  );
+});

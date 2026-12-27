@@ -6,7 +6,12 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { extractImportSpecifiers, extractRequireSpecifiers } from './lexer.mjs';
+import {
+  extractBoundDynamicImportSpecifiers,
+  extractImportSpecifiers,
+  extractRequireSpecifiers,
+  stripStyleCommentsPreserveStringsAndUrls,
+} from './lexer.mjs';
 import { escapeHtmlAttr, parseHtmlTagAttrs, serializeJsonForScript } from './html.mjs';
 import { toPosix, validateSafeDiskPath, walkFiles } from './utils.mjs';
 import { findOwningProject, resolveWorkspaceLibSpecifier } from './workspace.mjs';
@@ -20,26 +25,69 @@ const WALK_IGNORE_DIRS = new Set(['.git', 'node_modules', 'dist', '.nulweld', 'c
 const TOOLING_ONLY_FILES = new Set(['packages/styles/sync-styles.mjs']);
 const TEST_OR_SPEC_FILE_RE = /\.(?:test|spec)\.(?:mjs|js|ts|mts|cjs|tsx|jsx)$/i;
 
-function resolveRelativeDiskTarget(fromFile, spec) {
+function mapRealPathIntoWorkspace(realPath, workspaceRoot) {
+  if (!workspaceRoot || !realPath) return realPath;
+  try {
+    const realRoot = fs.realpathSync(workspaceRoot);
+    const rel = path.relative(realRoot, realPath);
+    if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+      return path.resolve(workspaceRoot, rel);
+    }
+  } catch {}
+  return realPath;
+}
+
+function resolveRelativeDiskTarget(fromFile, spec, workspaceRoot = null) {
   const base = path.resolve(path.dirname(fromFile), spec);
-  if (fs.existsSync(base) && fs.statSync(base).isFile()) {
-    return base;
+  const probeFile = (candidate) => {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        const real = fs.realpathSync(candidate);
+        return mapRealPathIntoWorkspace(real, workspaceRoot);
+      }
+    } catch {}
+    return null;
+  };
+
+  const direct = probeFile(base);
+  if (direct) return direct;
+
+  // TypeScript ESM extension substitution (`./foo.js` -> `./foo.ts`/`.tsx`/`.mts`/`.jsx`, `./foo.mjs` -> `./foo.mts`/`.ts`)
+  const lowerBase = base.toLowerCase();
+  if (lowerBase.endsWith('.js')) {
+    const stem = base.slice(0, -3);
+    for (const ext of ['.ts', '.tsx', '.mts', '.jsx']) {
+      const hit = probeFile(stem + ext);
+      if (hit) return hit;
+    }
+  } else if (lowerBase.endsWith('.mjs')) {
+    const stem = base.slice(0, -4);
+    for (const ext of ['.mts', '.ts']) {
+      const hit = probeFile(stem + ext);
+      if (hit) return hit;
+    }
+  } else if (lowerBase.endsWith('.cjs')) {
+    const stem = base.slice(0, -4);
+    const hit = probeFile(stem + '.cts');
+    if (hit) return hit;
   }
+
   const probeExts = ['.ts', '.tsx', '.js', '.mjs', '.jsx', '.mts', '.cjs'];
   for (const ext of probeExts) {
-    if (fs.existsSync(base + ext) && fs.statSync(base + ext).isFile()) {
-      return base + ext;
-    }
+    const hit = probeFile(base + ext);
+    if (hit) return hit;
   }
   if (fs.existsSync(base) && fs.statSync(base).isDirectory()) {
     for (const ext of probeExts) {
-      const idx = path.join(base, 'index' + ext);
-      if (fs.existsSync(idx) && fs.statSync(idx).isFile()) {
-        return idx;
-      }
+      const hit = probeFile(path.join(base, 'index' + ext));
+      if (hit) return hit;
     }
   }
-  return base;
+  try {
+    return mapRealPathIntoWorkspace(fs.realpathSync(base), workspaceRoot);
+  } catch {
+    return base;
+  }
 }
 
 function resolveOfficialPackageProject(workspace, specifier) {
@@ -88,83 +136,6 @@ function extractHtmlProjectRefs(html) {
     refs.push({ specifier: ref, line });
   }
   return refs;
-}
-
-function stripStyleCommentsPreserveStringsAndUrls(source) {
-  let out = '';
-  const len = source.length;
-  let i = 0;
-  while (i < len) {
-    const ch = source[i];
-    // Preserve quoted strings
-    if (ch === '"' || ch === "'") {
-      const q = ch;
-      out += ch;
-      i++;
-      while (i < len) {
-        const c = source[i++];
-        out += c;
-        if (c === '\\' && i < len) {
-          out += source[i++];
-          continue;
-        }
-        if (c === q) break;
-      }
-      continue;
-    }
-    // Preserve url(...) verbatim (including unquoted url(//...) or url(https://...))
-    if (
-      (ch === 'u' || ch === 'U') &&
-      source.slice(i, i + 4).toLowerCase() === 'url(' &&
-      (i === 0 || !/[a-zA-Z0-9_-]/.test(source[i - 1]))
-    ) {
-      out += source.slice(i, i + 4);
-      i += 4;
-      let depth = 1;
-      let q = null;
-      while (i < len && depth > 0) {
-        const c = source[i++];
-        out += c;
-        if (q) {
-          if (c === '\\' && i < len) out += source[i++];
-          else if (c === q) q = null;
-        } else if (c === '"' || c === "'") {
-          q = c;
-        } else if (c === '(') {
-          depth++;
-        } else if (c === ')') {
-          depth--;
-        }
-      }
-      continue;
-    }
-    // Block comment /* ... */ (preserve newlines)
-    if (ch === '/' && source[i + 1] === '*') {
-      out += '  ';
-      i += 2;
-      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
-        out += source[i] === '\n' ? '\n' : ' ';
-        i++;
-      }
-      if (i < len) {
-        out += '  ';
-        i += 2;
-      }
-      continue;
-    }
-    // Single-line SCSS comment // ...
-    if (ch === '/' && source[i + 1] === '/') {
-      i += 2;
-      while (i < len && source[i] !== '\n') {
-        out += ' ';
-        i++;
-      }
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-  return out;
 }
 
 function extractStyleProjectRefs(source) {
@@ -280,7 +251,7 @@ export function buildProjectGraph(workspace) {
             resolvedPath = mountHit.diskPath;
             viaImportPath = mountHit.viaImportPath;
           } else if (spec.startsWith('./') || spec.startsWith('../')) {
-            resolvedPath = resolveRelativeDiskTarget(file, spec);
+            resolvedPath = resolveRelativeDiskTarget(file, spec, workspace.rootDir);
             targetProject = findOwningProject(workspace, resolvedPath);
           } else {
             const libHit = resolveWorkspaceLibSpecifier(workspace, spec);
@@ -336,6 +307,7 @@ export function buildProjectGraph(workspace) {
       const specs = [
         ...extractImportSpecifiers(scanSource),
         ...extractRequireSpecifiers(scanSource),
+        ...extractBoundDynamicImportSpecifiers(scanSource),
       ];
 
       for (const s of specs) {
@@ -363,7 +335,7 @@ export function buildProjectGraph(workspace) {
           normSpec.startsWith('./') ||
           normSpec.startsWith('../')
         ) {
-          resolvedPath = resolveRelativeDiskTarget(file, normSpec);
+          resolvedPath = resolveRelativeDiskTarget(file, normSpec, workspace.rootDir);
           targetProject = findOwningProject(workspace, resolvedPath);
         } else {
           const libHit = resolveWorkspaceLibSpecifier(workspace, normSpec);

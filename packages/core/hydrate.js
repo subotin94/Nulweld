@@ -52,6 +52,7 @@ import {
   ROOTS,
   getFirstDom,
   mountPortalChildrenSafe,
+  unmountInstance,
   scheduleComponentUpdate,
   rerenderComponent,
   rerenderBoundaryChildren,
@@ -127,7 +128,7 @@ function disposeHydratedComponents(components) {
  * @param {any} parentInst
  * @param {any[]} createdComponents
  * @param {Array<{ ref: any, dom: any, inst?: any }>} hydratedRefs
- * @param {Array<() => void>} hydratedPortals
+ * @param {Array<{ inst: any, mount: () => void }>} hydratedPortals
  * @param {Array<{ dom: any, key: string, val: unknown, inst: any }>} [hydratedEvents]
  * @returns {any}
  */
@@ -230,8 +231,11 @@ export function hydrateNode(
       unmounted: false,
     };
     const portalChildren = item.children;
-    hydratedPortals.push(() => {
-      mountPortalChildrenSafe(inst, portalChildren, context, depth);
+    hydratedPortals.push({
+      inst,
+      mount: () => {
+        mountPortalChildrenSafe(inst, portalChildren, context, depth);
+      },
     });
     return inst;
   }
@@ -537,6 +541,7 @@ export function hydrateNode(
   };
 
   for (const key in item.props) {
+    if (!Object.prototype.hasOwnProperty.call(item.props, key)) continue;
     if (isForbiddenProp(key)) {
       if (key.toLowerCase() === 'srcdoc') {
         dom.removeAttribute('srcdoc');
@@ -647,7 +652,7 @@ export function hydrate(vnode, container) {
   const createdComponents = [];
   /** @type {Array<{ ref: any, dom: any, inst?: any }>} */
   const hydratedRefs = [];
-  /** @type {Array<() => void>} */
+  /** @type {Array<{ inst: any, mount: () => void }>} */
   const hydratedPortals = [];
   /** @type {Array<{ dom: any, key: string, val: unknown, inst: any }>} */
   const hydratedEvents = [];
@@ -711,24 +716,30 @@ export function hydrate(vnode, container) {
     return;
   }
 
-  ROOTS.set(container, { instance: hydratedInstance });
-
   /** @type {Array<() => void>} */
   let pending = [];
+  let committedRoot = false;
+  /** @type {any[]} */
+  const mountedPortals = [];
   try {
-    // Mount deferred portals cleanly now that hydration succeeded (with enclosing ErrorBoundary protection)
+    // Mount deferred portals BEFORE committing ROOTS so uncaught portal errors roll back cleanly
     if (hydratedPortals.length > 0) {
       renderState.commitDepth++;
       beginCommitBatch();
       try {
         for (let i = 0; i < hydratedPortals.length; i++) {
-          hydratedPortals[i]();
+          const entry = hydratedPortals[i];
+          mountedPortals.push(entry.inst);
+          entry.mount();
         }
       } finally {
         renderState.commitDepth--;
         endCommitBatch();
       }
     }
+
+    ROOTS.set(container, { instance: hydratedInstance });
+    committedRoot = true;
 
     for (let i = 0; i < hydratedEvents.length; i++) {
       const entry = hydratedEvents[i];
@@ -742,6 +753,16 @@ export function hydrate(vnode, container) {
       applyRef(entry.ref, entry.dom);
     }
     pending = renderState.commitEffects;
+  } catch (err) {
+    if (!committedRoot) {
+      for (let i = mountedPortals.length - 1; i >= 0; i--) {
+        try {
+          unmountInstance(mountedPortals[i], true);
+        } catch {}
+      }
+      disposeHydratedComponents(createdComponents);
+    }
+    throw err;
   } finally {
     renderState.commitEffects = savedCommitEffects;
   }
@@ -749,6 +770,7 @@ export function hydrate(vnode, container) {
   /** @type {unknown} */
   let firstError = undefined;
   let hasError = false;
+  beginCommitBatch();
   try {
     for (let i = 0; i < pending.length; i++) {
       try {
@@ -761,6 +783,7 @@ export function hydrate(vnode, container) {
       }
     }
   } finally {
+    endCommitBatch();
     try {
       flushPending();
     } catch (err) {

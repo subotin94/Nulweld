@@ -16,9 +16,9 @@ import {
   formatRailLine,
   formatRailStart,
 } from './terminal.mjs';
-import { isPathInside, toPosix, validateSafeDiskPath } from './utils.mjs';
+import { findWorkspaceRoot, isPathInside, toPosix, validateSafeDiskPath } from './utils.mjs';
 
-export const VALID_GENERATORS = Object.freeze(['app', 'lib']);
+export const VALID_GENERATORS = Object.freeze(['app', 'lib', 'resource']);
 export const VALID_APP_TYPES = Object.freeze(['frontend', 'backend', 'fullstack']);
 export const VALID_LIB_RUNTIMES = Object.freeze(['isomorphic', 'browser', 'node']);
 export const VALID_RENDER_MODES = Object.freeze(['ssr', 'spa', 'api-only']);
@@ -52,6 +52,12 @@ export function sanitizeProjectName(rawName, { fallback = 'app', strict = false 
   const input = typeof rawName === 'string' ? rawName.trim() : '';
   if (!input) {
     if (strict) throw new Error('Invalid project name: cannot be empty.');
+    return fallback;
+  }
+  if (FORBIDDEN_IMPORT_KEYS.has(input.toLowerCase())) {
+    if (strict) {
+      throw new Error(`Invalid project name "${rawName}": reserved JavaScript prototype key is not allowed.`);
+    }
     return fallback;
   }
   const cleaned = input
@@ -1387,19 +1393,48 @@ test('${webName}: renders SSR state from shared contract', () => {
   };
 }
 
+function assertNoSymlinkSegments(rootDir, targetPath) {
+  const absRoot = path.resolve(rootDir);
+  const absTarget = path.resolve(targetPath);
+  const rel = path.relative(absRoot, absTarget);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return;
+  let cur = absRoot;
+  for (const seg of rel.split(path.sep)) {
+    if (!seg || seg === '.') continue;
+    cur = path.join(cur, seg);
+    let st = null;
+    try {
+      st = fs.lstatSync(cur);
+    } catch {
+      break;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(
+        `Refusing to write through symlink "${toPosix(path.relative(absRoot, cur))}" inside workspace.`,
+      );
+    }
+  }
+}
+
 /**
  * Adds workspace library path mappings into root `tsconfig.json` without losing existing settings.
  */
-export function upsertTsconfigPaths(workspaceRoot, entries) {
+export function upsertTsconfigPaths(workspaceRoot, entries, { silent = false } = {}) {
   const tsconfigPath = path.join(workspaceRoot, 'tsconfig.json');
   if (!fs.existsSync(tsconfigPath)) return false;
   let parsed;
   try {
     parsed = JSON.parse(fs.readFileSync(tsconfigPath, 'utf8'));
-  } catch {
+  } catch (err) {
+    if (!silent) {
+      const aliases = Object.keys(entries || {}).join(', ');
+      console.warn(
+        `[nulweld] Warning: Could not update ${toPosix(path.relative(workspaceRoot, tsconfigPath) || 'tsconfig.json')} automatically (${err.message} — JSONC comments or trailing commas are not auto-rewritten). Add path mappings manually${aliases ? ` for: ${aliases}` : ''}.`,
+      );
+    }
     return false;
   }
-  if (!parsed || typeof parsed !== 'object') return false;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
   if (!parsed.compilerOptions || typeof parsed.compilerOptions !== 'object') {
     parsed.compilerOptions = {};
   }
@@ -1416,9 +1451,308 @@ export function upsertTsconfigPaths(workspaceRoot, entries) {
   return true;
 }
 
+function toPascalCase(slug) {
+  return String(slug || '')
+    .split(/[^a-zA-Z0-9]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join('');
+}
+
 /**
- * Scaffolds a new `app` (`frontend`, `backend`, or `fullstack`) or `lib` (`isomorphic`, `browser`, `node`)
- * inside an existing Nulweld workspace (`nulweld generate` / `nulweld g`).
+ * Generates an idiomatic Nulweld full-stack CRUD vertical slice (`DTO`, `@Entity`,
+ * `@Injectable` Service, `@Controller`, `@Module`, and runnable SQLite CRUD test).
+ */
+export function buildResourceFiles({
+  resourceName,
+  targetProject,
+  sharedLib = null,
+}) {
+  const slug = sanitizeProjectName(resourceName, { strict: true });
+  if (!/^[a-z]/.test(slug)) {
+    throw new Error(
+      `Invalid resource name "${resourceName}": resource names must start with an ASCII letter (a-z) so generated TypeScript classes and constants are valid identifiers.`,
+    );
+  }
+  const pascal = toPascalCase(slug) || 'Resource';
+  const tableName = slug.replace(/-/g, '_');
+  const baseDir = `${targetProject.rootRel}/${slug}`;
+  const files = {};
+
+  const dtoContent = `import {
+  IsIn,
+  IsOptional,
+  IsString,
+  MaxLength,
+  MinLength,
+  Trim,
+  classToSchema,
+} from '@nulweld/schema';
+
+export const ${pascal.toUpperCase()}_STATUSES = ['draft', 'active', 'archived'] as const;
+export type ${pascal}Status = (typeof ${pascal.toUpperCase()}_STATUSES)[number];
+
+export class Create${pascal}Dto {
+  @Trim()
+  @IsString()
+  @MinLength(2)
+  @MaxLength(120)
+  name!: string;
+
+  @IsOptional()
+  @IsIn(${pascal.toUpperCase()}_STATUSES)
+  status?: ${pascal}Status;
+}
+
+export class Update${pascal}Dto {
+  @IsOptional()
+  @Trim()
+  @IsString()
+  @MinLength(2)
+  @MaxLength(120)
+  name?: string;
+
+  @IsOptional()
+  @IsIn(${pascal.toUpperCase()}_STATUSES)
+  status?: ${pascal}Status;
+}
+
+export const Create${pascal}Schema = classToSchema(Create${pascal}Dto);
+export const Update${pascal}Schema = classToSchema(Update${pascal}Dto);
+
+export interface ${pascal}Record {
+  id: string;
+  name: string;
+  status: ${pascal}Status;
+  createdAt: string | Date;
+  updatedAt: string | Date;
+}
+`;
+
+  let dtoImportSpecifier = `./${slug}.dto.ts`;
+  if (sharedLib && sharedLib.importPath) {
+    files[`${sharedLib.rootRel}/${slug}.dto.ts`] = dtoContent;
+    dtoImportSpecifier = `${sharedLib.importPath}/${slug}.dto.ts`;
+  } else {
+    files[`${baseDir}/${slug}.dto.ts`] = dtoContent;
+  }
+
+  files[`${baseDir}/${slug}.entity.ts`] = `import {
+  Column,
+  CreateDateColumn,
+  Entity,
+  PrimaryGeneratedColumn,
+  UpdateDateColumn,
+} from '@nulweld/orm';
+
+@Entity({ name: '${tableName}' })
+export class ${pascal}Entity {
+  @PrimaryGeneratedColumn('uuidv7')
+  id!: string;
+
+  @Column('varchar', { length: 120 })
+  name!: string;
+
+  @Column('varchar', { length: 32, default: 'draft' })
+  status!: string;
+
+  @CreateDateColumn()
+  createdAt!: Date;
+
+  @UpdateDateColumn()
+  updatedAt!: Date;
+}
+`;
+
+  files[`${baseDir}/${slug}.service.ts`] = `import { eq, getRepositoryToken, type Repository } from '@nulweld/orm';
+import { Inject, Injectable, NotFoundException } from '@nulweld/server';
+import type { Create${pascal}Dto, Update${pascal}Dto } from '${dtoImportSpecifier}';
+import { ${pascal}Entity } from './${slug}.entity.ts';
+
+@Injectable()
+export class ${pascal}Service {
+  constructor(
+    @Inject(getRepositoryToken(${pascal}Entity))
+    private readonly repo: Repository<${pascal}Entity>,
+  ) {}
+
+  async findAll(): Promise<${pascal}Entity[]> {
+    return this.repo.find({
+      order: { createdAt: 'DESC' },
+    });
+  }
+
+  async findOne(id: string): Promise<${pascal}Entity> {
+    const record = await this.repo.findOneBy({ id: eq(id) });
+    if (!record) {
+      throw new NotFoundException(\`${pascal} "\${id}" not found\`);
+    }
+    return record;
+  }
+
+  async create(dto: Create${pascal}Dto): Promise<${pascal}Entity> {
+    return this.repo.save({
+      name: dto.name,
+      status: dto.status ?? 'draft',
+    });
+  }
+
+  async update(id: string, dto: Update${pascal}Dto): Promise<${pascal}Entity> {
+    const existing = await this.findOne(id);
+    return this.repo.save({
+      ...existing,
+      name: dto.name !== undefined ? dto.name : existing.name,
+      status: dto.status !== undefined ? dto.status : existing.status,
+    });
+  }
+
+  async remove(id: string): Promise<{ deleted: true; id: string }> {
+    await this.findOne(id);
+    await this.repo.delete({ id: eq(id) });
+    return { deleted: true, id };
+  }
+}
+`;
+
+  files[`${baseDir}/${slug}.controller.ts`] = `import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  HttpCode,
+  Inject,
+  Param,
+  Patch,
+  Post,
+} from '@nulweld/server';
+import { Create${pascal}Dto, Update${pascal}Dto } from '${dtoImportSpecifier}';
+import { ${pascal}Service } from './${slug}.service.ts';
+
+@Controller('/api/${slug}')
+export class ${pascal}Controller {
+  constructor(@Inject(${pascal}Service) private readonly service: ${pascal}Service) {}
+
+  @Get('/')
+  list() {
+    return this.service.findAll();
+  }
+
+  @Get('/:id')
+  getOne(@Param('id') id: string) {
+    return this.service.findOne(id);
+  }
+
+  @Post('/')
+  @HttpCode(201)
+  create(@Body(Create${pascal}Dto) body: Create${pascal}Dto) {
+    return this.service.create(body);
+  }
+
+  @Patch('/:id')
+  update(@Param('id') id: string, @Body(Update${pascal}Dto) body: Update${pascal}Dto) {
+    return this.service.update(id, body);
+  }
+
+  @Delete('/:id')
+  remove(@Param('id') id: string) {
+    return this.service.remove(id);
+  }
+}
+`;
+
+  files[`${baseDir}/${slug}.module.ts`] = `import { Module, OrmModule } from '@nulweld/server';
+import { ${pascal}Entity } from './${slug}.entity.ts';
+import { ${pascal}Service } from './${slug}.service.ts';
+import { ${pascal}Controller } from './${slug}.controller.ts';
+
+@Module({
+  imports: [OrmModule.forFeature([${pascal}Entity])],
+  controllers: [${pascal}Controller],
+  providers: [${pascal}Service],
+  exports: [${pascal}Service],
+})
+export class ${pascal}Module {}
+`;
+
+  files[`${baseDir}/${slug}.test.ts`] = `import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { Module, OrmModule, bodyParser, createServer } from '@nulweld/server';
+import { Create${pascal}Schema } from '${dtoImportSpecifier}';
+import { ${pascal}Entity } from './${slug}.entity.ts';
+import { ${pascal}Module } from './${slug}.module.ts';
+
+@Module({
+  imports: [
+    OrmModule.forRoot({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [${pascal}Entity],
+      synchronize: true,
+    }),
+    ${pascal}Module,
+  ],
+})
+class Test${pascal}AppModule {}
+
+describe('${pascal} CRUD Resource', () => {
+  it('validates Create${pascal}Dto and completes full CRUD lifecycle via HTTP', async () => {
+    assert.equal(Create${pascal}Schema.safeParse({ name: 'x' }).ok, false);
+    assert.equal(Create${pascal}Schema.safeParse({ name: 'Alpha', status: 'active' }).ok, true);
+
+    const app = await createServer(Test${pascal}AppModule, { autoInit: false });
+    app.use(bodyParser());
+    await app.init();
+    try {
+      const createRes = await app.fetch(
+        new Request('http://localhost/api/${slug}', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name: 'First ${pascal}', status: 'active' }),
+        }),
+      );
+      assert.equal(createRes.status, 201);
+      const created = await createRes.json();
+      assert.equal(created.name, 'First ${pascal}');
+      assert.equal(created.status, 'active');
+
+      const listRes = await app.fetch(new Request('http://localhost/api/${slug}'));
+      assert.equal(listRes.status, 200);
+      const list = await listRes.json();
+      assert.equal(list.length, 1);
+
+      const patchRes = await app.fetch(
+        new Request(\`http://localhost/api/${slug}/\${created.id}\`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ status: 'archived' }),
+        }),
+      );
+      assert.equal(patchRes.status, 200);
+      const updated = await patchRes.json();
+      assert.equal(updated.status, 'archived');
+
+      const delRes = await app.fetch(
+        new Request(\`http://localhost/api/${slug}/\${created.id}\`, { method: 'DELETE' }),
+      );
+      assert.equal(delRes.status, 200);
+
+      const missingRes = await app.fetch(
+        new Request(\`http://localhost/api/${slug}/\${created.id}\`),
+      );
+      assert.equal(missingRes.status, 404);
+    } finally {
+      await app.close();
+    }
+  });
+});
+`;
+
+  return { files, slug, pascal, baseDir };
+}
+
+/**
+ * Scaffolds a new `app` (`frontend`, `backend`, or `fullstack`), `lib` (`isomorphic`, `browser`, `node`),
+ * or CRUD `resource` inside an existing Nulweld workspace (`nulweld generate` / `nulweld g`).
  */
 export async function generateProject({
   generator,
@@ -1428,9 +1762,12 @@ export async function generateProject({
   runtime = 'isomorphic',
   scope = null,
   importPath = null,
+  project = null,
+  shared = null,
   port = undefined,
   apiPort = undefined,
   dir = process.cwd(),
+  dryRun = false,
   force = false,
   silent = false,
 } = {}) {
@@ -1444,7 +1781,10 @@ export async function generateProject({
     typeof scope === 'string' && scope.trim()
       ? sanitizeProjectName(scope.trim(), { strict: true })
       : null;
-  const workspace = loadWorkspace(dir);
+  const targetBaseDir = path.resolve(process.cwd(), dir);
+  const detectedRoot = findWorkspaceRoot(targetBaseDir);
+  const effectiveRoot = isPathInside(detectedRoot, targetBaseDir) ? detectedRoot : targetBaseDir;
+  const workspace = loadWorkspace(targetBaseDir, { rootDir: effectiveRoot });
   if (!workspace.configPath) {
     throw new Error(
       `No nulweld.json workspace root found from "${dir}". Run "nulweld init <dir>" to create a workspace first.`
@@ -1457,7 +1797,58 @@ export async function generateProject({
   const createdProjects = [];
   const targetDirs = [];
 
-  if (gen === 'lib') {
+  if (gen === 'resource') {
+    const nodeApps = workspace.projectList.filter(
+      (p) => p.projectType === 'application' && p.runtime === 'node',
+    );
+    let targetProj = null;
+    if (typeof project === 'string' && project.trim()) {
+      targetProj = workspace.projects?.[project.trim()] || null;
+      if (!targetProj) {
+        const avail = nodeApps.map((p) => p.name).join(', ') || '(none)';
+        throw new Error(`Unknown backend project "${project}". Available Node apps: ${avail}`);
+      }
+      if (targetProj.projectType !== 'application' || targetProj.runtime !== 'node') {
+        throw new Error(
+          `Project "${targetProj.name}" (${targetProj.projectType}, runtime "${targetProj.runtime}") cannot host resources; resources require a runtime:node backend application.`,
+        );
+      }
+    } else if (nodeApps.length === 1) {
+      targetProj = nodeApps[0];
+    } else {
+      const avail = nodeApps.map((p) => p.name).join(', ') || '(none)';
+      throw new Error(
+        nodeApps.length === 0
+          ? 'No backend (runtime:node) application found in workspace. Create one first with "nulweld g app api --type backend".'
+          : `Multiple backend applications found (${avail}). Specify one with "--project <name>".`,
+      );
+    }
+
+    let sharedProj = null;
+    if (typeof shared === 'string' && shared.trim()) {
+      sharedProj = workspace.projects?.[shared.trim()] || null;
+      if (!sharedProj || sharedProj.projectType !== 'library' || sharedProj.runtime !== 'isomorphic') {
+        throw new Error(
+          `Shared library "${shared}" must be an existing runtime:isomorphic library in this workspace.`,
+        );
+      }
+    }
+
+    const resData = buildResourceFiles({
+      resourceName: cleanName,
+      targetProject: targetProj,
+      sharedLib: sharedProj,
+    });
+    Object.assign(fileMap, resData.files);
+    targetDirs.push(resData.baseDir);
+    createdProjects.push({
+      name: `${targetProj.name}/${resData.slug}`,
+      projectType: 'resource',
+      runtime: 'node',
+      rootRel: resData.baseDir,
+      importPath: sharedProj?.importPath || null,
+    });
+  } else if (gen === 'lib') {
     const rt = typeof runtime === 'string' ? runtime.trim().toLowerCase() : 'isomorphic';
     if (!VALID_LIB_RUNTIMES.includes(rt)) {
       throw new Error(`Unknown library runtime "${runtime}". Supported runtimes: ${VALID_LIB_RUNTIMES.join(', ')}.`);
@@ -1579,15 +1970,17 @@ export async function generateProject({
   }
 
   // Validate project name collisions against existing workspace projects
-  for (const proj of createdProjects) {
-    const existing = workspace.projects?.[proj.name];
-    if (
-      existing &&
-      (!force || !sameDiskPath(existing.rootDir, path.resolve(workspace.rootDir, proj.rootRel)))
-    ) {
-      throw new Error(
-        `Project "${proj.name}" already exists in workspace at "${existing.rootRel}". Choose another name or pass --force.`
-      );
+  if (gen !== 'resource') {
+    for (const proj of createdProjects) {
+      const existing = workspace.projects?.[proj.name];
+      if (
+        existing &&
+        (!force || !sameDiskPath(existing.rootDir, path.resolve(workspace.rootDir, proj.rootRel)))
+      ) {
+        throw new Error(
+          `Project "${proj.name}" already exists in workspace at "${existing.rootRel}". Choose another name or pass --force.`
+        );
+      }
     }
   }
 
@@ -1597,6 +1990,7 @@ export async function generateProject({
     if (!absDir || !isPathInside(workspace.rootDir, absDir)) {
       throw new Error(`Refusing to generate project outside workspace root: ${relDir}`);
     }
+    assertNoSymlinkSegments(workspace.rootDir, absDir);
     if (fs.existsSync(absDir)) {
       const stat = fs.statSync(absDir);
       if (!stat.isDirectory()) {
@@ -1608,12 +2002,41 @@ export async function generateProject({
     }
   }
 
-  const writtenFiles = [];
+  const resolvedFilePlan = [];
   for (const [relPosix, content] of Object.entries(fileMap)) {
     const absFile = validateSafeDiskPath(workspace.rootDir, path.resolve(workspace.rootDir, ...relPosix.split('/')));
     if (!absFile) {
       throw new Error(`Refusing to write unsafe path "${relPosix}".`);
     }
+    assertNoSymlinkSegments(workspace.rootDir, absFile);
+    if (fs.existsSync(absFile)) {
+      const st = fs.statSync(absFile);
+      if (st.isDirectory()) {
+        throw new Error(`Target file path "${relPosix}" already exists as a directory.`);
+      }
+      if (!force) {
+        throw new Error(`Target file "${relPosix}" already exists. Pass --force to overwrite.`);
+      }
+    }
+    resolvedFilePlan.push({ relPosix, absFile, content });
+  }
+
+  const writtenFiles = [];
+  if (dryRun) {
+    for (const { relPosix } of resolvedFilePlan) {
+      writtenFiles.push(toPosix(relPosix));
+    }
+    writtenFiles.sort();
+    return {
+      workspaceRoot: workspace.rootDir,
+      generator: gen,
+      dryRun: true,
+      projects: createdProjects,
+      files: writtenFiles,
+    };
+  }
+
+  for (const { relPosix, absFile, content } of resolvedFilePlan) {
     fs.mkdirSync(path.dirname(absFile), { recursive: true });
     fs.writeFileSync(absFile, content, 'utf8');
     writtenFiles.push(toPosix(relPosix));
@@ -1621,7 +2044,7 @@ export async function generateProject({
   writtenFiles.sort();
 
   if (Object.keys(tsconfigPaths).length > 0) {
-    upsertTsconfigPaths(workspace.rootDir, tsconfigPaths);
+    upsertTsconfigPaths(workspace.rootDir, tsconfigPaths, { silent });
   }
 
   if (!silent) {

@@ -36,10 +36,12 @@ import {
   DevToolsService,
   buildDevToolsManifest,
   escapeHtml,
+  isUnsafeAssetPath,
   renderDevToolsHtml,
   resolveDevToolsAsset,
   safeSerializeJson,
   sanitizeForJson,
+  serveDevToolsAssetResponse,
 } from '../../packages/devtools/index.js';
 import {
   DevToolsApp,
@@ -51,6 +53,7 @@ import {
   buildExampleValue,
   coerceFormInput,
   extractPathParamNames,
+  extractPathParams,
   formatSchemaType,
   validateDescriptorValue,
 } from '../../packages/devtools/client/schema-form.js';
@@ -1671,5 +1674,406 @@ describe('DevTools — Security & Client Hardening Regressions', () => {
     const dts = fs.readFileSync(path.join(DEVTOOLS_PKG_DIR, 'index.d.ts'), 'utf8');
     assert.equal(dts.includes(`from '@nulweld/server'`), false);
     assert.ok(dts.includes(`from '../server/index.js'`));
+  });
+
+  it('[H-6] recursively redacts sensitive defaults, examples, and meta inside r.schemas (params, query, body, headers, response)', async () => {
+    const SensitiveBody = s.object({
+      username: s.string().default('alice').example('alice').meta({ label: 'Login', apiKey: 'LEAK_META_API_KEY' }),
+      password: s.string().default('LEAK_BODY_PW_DEFAULT').example('LEAK_BODY_PW_EXAMPLE').meta({ hint: 'LEAK_PW_META' }),
+      nested: s.object({
+        token: s.string().default('LEAK_NESTED_TOKEN').example('LEAK_NESTED_TOKEN_EX'),
+        safeNote: s.string().example('visible-note'),
+      }),
+      settings: s.object({ mode: s.string() }).default({ mode: 'fast', secretKey: 'LEAK_OBJ_DEFAULT_SECRET' }),
+    });
+    const SensitiveQuery = s.object({
+      accessToken: s.string().default('LEAK_QUERY_TOKEN').example('LEAK_QUERY_EX'),
+      page: s.number().default(1),
+    });
+    const SensitiveHeaders = s.object({
+      authorization: s.string().example('Bearer LEAK_AUTH_HEADER'),
+      'x-api-key': s.string().default('LEAK_X_API_KEY'),
+      'x-tenant-id': s.string().example('tenant-visible'),
+    });
+    const SensitiveParams = s.object({
+      sessionId: s.string().example('LEAK_SESSION_PARAM'),
+    });
+    const SensitiveResponse = s.object({
+      refreshSecret: s.string().example('LEAK_RESP_SECRET'),
+      status: s.string().example('ok'),
+    });
+
+    const SecretSchemaCtrl = defineController('/api/auth-demo', {
+      name: 'SecretSchemaCtrl',
+      setup: () => ({
+        login: route.post('/:sessionId', {
+          params: SensitiveParams,
+          query: SensitiveQuery,
+          body: SensitiveBody,
+          headersSchema: SensitiveHeaders,
+          response: SensitiveResponse,
+          handler: () => ({ ok: true }),
+        }),
+      }),
+    });
+
+    const AppMod = defineModule({
+      name: 'SchemaRedactApp',
+      imports: [DevToolsModule.forRoot({ enabled: true })],
+      controllers: [SecretSchemaCtrl],
+    });
+    const app = await createServer(AppMod, { logger: { level: 'silent' } });
+    try {
+      const res = await app.fetch('/__devtools/api/manifest.json');
+      assert.equal(res.status, 200);
+      const raw = await res.text();
+      for (const secret of [
+        'LEAK_META_API_KEY',
+        'LEAK_BODY_PW_DEFAULT',
+        'LEAK_BODY_PW_EXAMPLE',
+        'LEAK_PW_META',
+        'LEAK_NESTED_TOKEN',
+        'LEAK_NESTED_TOKEN_EX',
+        'LEAK_OBJ_DEFAULT_SECRET',
+        'LEAK_QUERY_TOKEN',
+        'LEAK_QUERY_EX',
+        'LEAK_AUTH_HEADER',
+        'LEAK_X_API_KEY',
+        'LEAK_SESSION_PARAM',
+        'LEAK_RESP_SECRET',
+      ]) {
+        assert.equal(raw.includes(secret), false, `Secret "${secret}" leaked into manifest schemas!`);
+      }
+
+      const manifest = JSON.parse(raw);
+      const r = manifest.routes.find((x) => x.controller === 'SecretSchemaCtrl');
+      assert.equal(r.schemas.body.fields.username.default, 'alice');
+      assert.equal(r.schemas.body.fields.username.example, 'alice');
+      assert.equal(r.schemas.body.fields.username.meta.label, 'Login');
+      assert.equal(r.schemas.body.fields.username.meta.apiKey, '[REDACTED]');
+      assert.equal(r.schemas.body.fields.password.default, '[REDACTED]');
+      assert.equal(r.schemas.body.fields.password.example, '[REDACTED]');
+      assert.equal(r.schemas.body.fields.password.meta, '[REDACTED]');
+      assert.equal(r.schemas.body.fields.nested.fields.token.default, '[REDACTED]');
+      assert.equal(r.schemas.body.fields.nested.fields.token.example, '[REDACTED]');
+      assert.equal(r.schemas.body.fields.nested.fields.safeNote.example, 'visible-note');
+      assert.equal(r.schemas.body.fields.settings.default.secretKey, '[REDACTED]');
+      assert.equal(r.schemas.body.fields.settings.default.mode, 'fast');
+      assert.equal(r.schemas.query.fields.accessToken.default, '[REDACTED]');
+      assert.equal(r.schemas.query.fields.page.default, 1);
+      assert.equal(r.schemas.headers.fields.authorization.example, '[REDACTED]');
+      assert.equal(r.schemas.headers.fields['x-api-key'].default, '[REDACTED]');
+      assert.equal(r.schemas.headers.fields['x-tenant-id'].example, 'tenant-visible');
+      assert.equal(r.schemas.params.fields.sessionId.example, '[REDACTED]');
+      assert.equal(r.schemas.response.fields.refreshSecret.example, '[REDACTED]');
+      assert.equal(r.schemas.response.fields.status.example, 'ok');
+
+      // Also verify `examples` array on sensitive fields & nested JSON Schema `properties` via custom RouteRegistry
+      const customManifest = await buildDevToolsManifest({
+        routeRegistry: {
+          getRouteManifest: () => [
+            {
+              id: 'POST:/api/custom',
+              module: 'M',
+              controller: 'C',
+              handler: 'h',
+              method: 'POST',
+              path: '/api/custom',
+              fullPath: '/api/custom',
+              schemas: {
+                body: {
+                  type: 'object',
+                  properties: {
+                    secretToken: {
+                      type: 'string',
+                      default: 'LEAK_PROP_DEFAULT',
+                      example: 'LEAK_PROP_EXAMPLE',
+                      examples: ['LEAK_EX_1', 'LEAK_EX_2'],
+                    },
+                    label: {
+                      type: 'string',
+                      examples: ['safe-1', 'safe-2'],
+                    },
+                  },
+                },
+              },
+            },
+          ],
+        },
+      });
+      const customRaw = JSON.stringify(customManifest);
+      assert.equal(customRaw.includes('LEAK_PROP_DEFAULT'), false);
+      assert.equal(customRaw.includes('LEAK_PROP_EXAMPLE'), false);
+      assert.equal(customRaw.includes('LEAK_EX_1'), false);
+      assert.equal(customRaw.includes('LEAK_EX_2'), false);
+      assert.deepEqual(customManifest.routes[0].schemas.body.properties.secretToken.examples, ['[REDACTED]', '[REDACTED]']);
+      assert.deepEqual(customManifest.routes[0].schemas.body.properties.label.examples, ['safe-1', 'safe-2']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('[H-7] bounds sanitizeForJson depth & DAG node budget, compacts Buffer/Uint8Array, and tolerates throwing getters', () => {
+    // 1. Deep nesting (> 24) stops at [MaxDepth] without stack overflow
+    let deep = /** @type {any} */ ({ ok: true });
+    for (let i = 0; i < 40; i++) deep = { next: deep };
+    const safeDeep = sanitizeForJson(deep);
+    let cur = safeDeep;
+    for (let i = 0; i < 24; i++) cur = cur.next;
+    assert.equal(cur, '[MaxDepth]');
+
+    // 2. Exponential shared DAG (2^24 virtual nodes) is capped cleanly by maxNodes budget
+    let dag = /** @type {any} */ ({ v: 1 });
+    for (let i = 0; i < 24; i++) dag = { a: dag, b: dag };
+    const t0 = Date.now();
+    const safeDag = sanitizeForJson(dag);
+    assert.ok(Date.now() - t0 < 2000, 'Exponential DAG sanitization must stay bounded');
+    assert.ok(JSON.stringify(safeDag).includes('[Truncated]'));
+
+    // 3. Buffer / Uint8Array / ArrayBuffer serialize compactly
+    const binOut = sanitizeForJson({
+      buf: Buffer.alloc(128, 0x41),
+      u8: new Uint8Array(64),
+      ab: new ArrayBuffer(16),
+    });
+    assert.equal(binOut.buf, '[Binary: 128 bytes]');
+    assert.equal(binOut.u8, '[Binary: 64 bytes]');
+    assert.equal(binOut.ab, '[Binary: 16 bytes]');
+
+    // 4. Throwing getters return [Unreadable] instead of crashing manifest generation
+    const hostile = {
+      ok: 'fine',
+      get exploding() {
+        throw new Error('getter explosion');
+      },
+    };
+    const safeHostile = sanitizeForJson(hostile);
+    assert.equal(safeHostile.ok, 'fine');
+    assert.equal(safeHostile.exploding, '[Unreadable]');
+  });
+
+  it('[M-36] redacts persona secrets outside explicit local-dev allowlist and warns on unguarded enabled: true in production', async () => {
+    const prevEnv = process.env.NODE_ENV;
+    const prevWarn = console.warn;
+    /** @type {string[]} */
+    const warnings = [];
+    console.warn = (...args) => warnings.push(args.map(String).join(' '));
+
+    try {
+      // Non-dev environments (including qa, preprod, preview, canary, staging, uat, production, unset) MUST redact!
+      for (const envVal of [undefined, '', 'qa', 'preprod', 'preview', 'canary', 'staging', 'uat', 'production', 'prod']) {
+        if (envVal === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = envVal;
+        const m = await buildDevToolsManifest({
+          personas: [
+            {
+              label: 'Operator',
+              token: 'secret-jwt-123',
+              headers: { Authorization: 'Bearer secret', 'X-Api-Key': 'k1', 'X-Tenant-Id': 't1' },
+            },
+          ],
+        });
+        assert.equal(m.personas[0].token, '', `Expected token redacted for NODE_ENV=${JSON.stringify(envVal)}`);
+        assert.deepEqual(m.personas[0].headers, { 'X-Tenant-Id': 't1' });
+      }
+
+      // Explicit local-dev allowlist preserves persona tokens & headers
+      for (const devEnv of ['development', 'dev', 'test', 'local', ' DEVELOPMENT ']) {
+        process.env.NODE_ENV = devEnv;
+        const m = await buildDevToolsManifest({
+          personas: [
+            {
+              label: 'Local Dev',
+              token: 'local-dev-jwt',
+              headers: { 'X-Api-Key': 'dev-key', 'X-Tenant-Id': 't1' },
+            },
+          ],
+        });
+        assert.equal(m.personas[0].token, 'local-dev-jwt', `Expected token preserved for NODE_ENV=${JSON.stringify(devEnv)}`);
+        assert.deepEqual(m.personas[0].headers, { 'X-Api-Key': 'dev-key', 'X-Tenant-Id': 't1' });
+      }
+
+      // Production warning when enabled: true without guards (and with public: true), suppressed when guards are supplied
+      process.env.NODE_ENV = 'production';
+      warnings.length = 0;
+      DevToolsModule.forRoot({ enabled: true, public: true });
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /Security warning/i);
+      assert.match(warnings[0], /production/i);
+
+      warnings.length = 0;
+      DevToolsModule.forRoot({ enabled: true, guards: [AuthGuard] });
+      assert.equal(warnings.length, 0, 'No unguarded warning expected when explicit guards are configured');
+    } finally {
+      console.warn = prevWarn;
+      if (prevEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  it('[M-37] short-circuits ALL HTTP methods and guarded DevTools routes directly to 404 after late NODE_ENV=production flip', async () => {
+    const prevEnv = process.env.NODE_ENV;
+    try {
+      process.env.NODE_ENV = 'development';
+      const AppModule = buildSampleAppModule({
+        guards: [AuthGuard],
+      });
+      process.env.NODE_ENV = 'production';
+      const app = await createServer(AppModule, { logger: { level: 'silent' } });
+      try {
+        // Non-GET HTTP methods must return 404 (NOT 405 Method Not Allowed oracle!)
+        assert.equal((await app.fetch('/__devtools', { method: 'POST' })).status, 404);
+        assert.equal((await app.fetch('/__devtools/api/manifest.json', { method: 'DELETE' })).status, 404);
+        assert.equal((await app.fetch('/__devtools', { method: 'OPTIONS' })).status, 404);
+
+        // Guarded DevTools routes must return 404 BEFORE AuthGuard runs (NOT 401 oracle!)
+        assert.equal((await app.fetch('/__devtools')).status, 404);
+        assert.equal((await app.fetch('/__devtools/api/manifest.json')).status, 404);
+        assert.equal((await app.fetch('/__devtools/assets/devtools/client/app.js')).status, 404);
+
+        // Unrelated user routes continue working normally
+        assert.equal((await app.fetch('/api/status/ping')).status, 200);
+      } finally {
+        await app.close();
+      }
+    } finally {
+      if (prevEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  it('[M-38] fixes http.delete(url, { body }) & http.request body, strips C1/BiDi controls, and encodes ./.. path params', () => {
+    // 1. http.delete with body uses options object `{ body: ... }` matching @nulweld/http signature
+    const delSnippet = generateNulweldHttpSnippet({
+      method: 'DELETE',
+      pathWithQuery: '/api/items',
+      bodyText: JSON.stringify({ ids: [1, 2] }),
+    });
+    assert.match(delSnippet, /http\.delete\("\/api\/items", \{\s*body:/);
+
+    // Custom method fallback with body includes `body`
+    const propfindSnippet = generateNulweldHttpSnippet({
+      method: 'PROPFIND',
+      pathWithQuery: '/api/dav',
+      bodyText: JSON.stringify({ depth: 1 }),
+    });
+    assert.match(propfindSnippet, /http\.request\("\/api\/dav", \{\s*method: "PROPFIND",\s*body:/);
+
+    // 2. C1 controls (\u0080-\u009f, including 8-bit CSI \u009b) and BiDi controls stripped in headers, URL, JSON & non-JSON curl bodies
+    const curlJson = generateCurlSnippet({
+      method: 'POST',
+      fullUrl: 'http://localhost:4000/api/items\u202e\u009b31m',
+      headers: { 'X-Test': 'ok\u009b31m\u202e\u2066\u200fval' },
+      bodyText: JSON.stringify({ note: 'hi\u009b31m\u202e\u2066\u200fthere' }),
+    });
+    assert.equal(/[\u0080-\u009f\u200e-\u200f\u202a-\u202e\u2066-\u2069]/.test(curlJson), false);
+    assert.ok(curlJson.includes(`'X-Test: okval'`));
+
+    const curlRaw = generateCurlSnippet({
+      method: 'POST',
+      fullUrl: 'http://localhost:4000/api/raw',
+      bodyText: 'hello\u009b31mRED\u009b0m\u202e\u2067world\u0085end',
+    });
+    assert.equal(/[\u0080-\u009f\u200e-\u200f\u202a-\u202e\u2066-\u2069]/.test(curlRaw), false);
+    assert.ok(curlRaw.includes(`--data-raw 'helloREDworldend'`));
+
+    // 3. buildResolvedUrl percent-encodes `.` (%2e) and `..` (%2e%2e) in :param and *wildcard segments
+    const dotParam = buildResolvedUrl({ fullPath: '/api/orders/:id', params: { id: '.' } });
+    assert.equal(dotParam.pathWithQuery, '/api/orders/%2e');
+    const dotDotParam = buildResolvedUrl({ fullPath: '/api/orders/:id', params: { id: '..' } });
+    assert.equal(dotDotParam.pathWithQuery, '/api/orders/%2e%2e');
+    const wildDots = buildResolvedUrl({ fullPath: '/files/*path', params: { path: 'a/../b/./c' } });
+    assert.equal(wildDots.pathWithQuery, '/files/a/%2e%2e/b/%2e/c');
+  });
+
+  it('[DevTools Lows] validates header names, clears copyTimer, supports optional :param? validation, handles case-insensitive HTTP URLs & RFC 9110 If-None-Match, and types DevToolsService runtimeState', async () => {
+    // 1. mergeHeadersCaseInsensitive rejects invalid RFC 9110 header names
+    const merged = mergeHeadersCaseInsensitive({
+      'X-Valid-Header': 'ok',
+      'Bad Header': 'drop',
+      'Bad:Name': 'drop',
+      'X\tTab': 'drop',
+    });
+    assert.deepEqual(merged, { 'X-Valid-Header': 'ok' });
+
+    // 2. extractPathParams preserves optionality for :param? and :param(...)? and RouteInspector validates cleanly when empty
+    const parsedParams = extractPathParams('/api/orders/:id?/items/:code([0-9]+)?/:reqId\\:cancel');
+    assert.deepEqual(parsedParams, [
+      { name: 'id', optional: true, wildcard: false },
+      { name: 'code', optional: true, wildcard: false },
+      { name: 'reqId', optional: false, wildcard: false },
+    ]);
+
+    const optionalRouteManifest = {
+      meta: { title: 'Opt Param Test', basePath: '/__devtools', environment: 'test' },
+      personas: [],
+      routes: [
+        {
+          id: 'GET:/api/reports/:year?',
+          module: 'AppModule',
+          controller: 'ReportsController',
+          handler: 'get',
+          method: 'GET',
+          path: '/:year?',
+          fullPath: '/api/reports/:year?',
+          status: 200,
+          isPublic: true,
+          roles: [],
+          permissions: [],
+          anyPermissions: [],
+          guards: [],
+          interceptors: [],
+          pipes: [],
+          filters: [],
+          tags: [],
+          schemas: { params: null, query: null, body: null, headers: null, response: null },
+        },
+      ],
+      routeGroups: [],
+      orm: { connected: false, entities: [], relations: [], migrations: { available: false, applied: [], pending: [], total: 0, upToDate: true } },
+      di: { rootModule: 'AppModule', modules: [], edges: [], summary: { moduleCount: 0, globalModuleCount: 0, providerCount: 0, controllerCount: 0, scopes: {} } },
+    };
+    const renderedOpt = renderToString(h(DevToolsApp, { initialManifest: optionalRouteManifest, initialTab: 'api' }));
+    assert.equal(
+      renderedOpt.includes('Path parameter is required'),
+      false,
+      'Empty optional :year? path param must pass validation without error'
+    );
+
+    // 3. copyTimer tracked and cleared in RouteInspector._abortPending() / onDestroy()
+    const appSrc = fs.readFileSync(path.join(DEVTOOLS_PKG_DIR, 'client/app.js'), 'utf8');
+    assert.ok(appSrc.includes('copyTimer = null;'));
+    assert.ok(appSrc.includes('clearTimeout(this.copyTimer);'));
+
+    // 4. Case-insensitive HTTP:// URL in extractRawPathOnly (isUnsafeAssetPath + serveDevToolsAssetResponse)
+    assert.equal(isUnsafeAssetPath('HTTP://NULWELD.LOCAL/__devtools/assets/devtools/client/app.js'), false);
+    assert.equal(isUnsafeAssetPath('HTTPS://NULWELD.LOCAL/__devtools/assets/../../etc/passwd'), true);
+
+    const upperUrlRes = await serveDevToolsAssetResponse(
+      { rawUrl: 'HTTP://NULWELD.LOCAL/__devtools/assets/devtools/client/snippets.js', method: 'GET', request: { headers: new Headers() } },
+      'devtools/client/snippets.js'
+    );
+    assert.equal(upperUrlRes.status, 200);
+    const etag = upperUrlRes.headers.get('etag') || '';
+    assert.ok(etag.startsWith('W/"'));
+    const strongTag = etag.replace(/^W\//, '');
+
+    // 5. RFC 9110 If-None-Match: `*`, strong tag matching weak tag, and comma-separated list -> 304; lowercase `w/` -> 200
+    for (const inm of ['*', strongTag, `"other", ${etag}, "third"`, `"a,b", ${strongTag}`]) {
+      const r304 = await serveDevToolsAssetResponse(
+        { rawUrl: '/__devtools/assets/devtools/client/snippets.js', method: 'GET', request: { headers: new Headers({ 'if-none-match': inm }) } },
+        'devtools/client/snippets.js'
+      );
+      assert.equal(r304.status, 304, `Expected 304 Not Modified for If-None-Match: ${inm}`);
+    }
+    const rBadWeak = await serveDevToolsAssetResponse(
+      { rawUrl: '/__devtools/assets/devtools/client/snippets.js', method: 'GET', request: { headers: new Headers({ 'if-none-match': `w/${strongTag}` }) } },
+      'devtools/client/snippets.js'
+    );
+    assert.equal(rBadWeak.status, 200, 'Malformed lowercase w/ ETag must not match');
+
+    // 6. DevToolsService constructor accepts optional 3rd parameter `runtimeState?: { disabled: boolean }` in index.d.ts
+    const dts = fs.readFileSync(path.join(DEVTOOLS_PKG_DIR, 'index.d.ts'), 'utf8');
+    assert.match(dts, /constructor\([\s\S]*?runtimeState\?:\s*\{\s*disabled:\s*boolean\s*\}/);
   });
 });

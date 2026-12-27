@@ -662,4 +662,349 @@ describe('@nulweld/orm — Explicit Batched Relations, Cascades, ManyToMany & Qu
       await ds.destroy();
     }
   });
+
+  it('[H-15][H-16][M-10] forwards withoutScopes in relation batching/cascades, updates reassigned/nulled owning relations on save(), and rolls back failed cascades atomically', async () => {
+    let activeTenant = 't1';
+
+    const OrgEntity = defineEntity({
+      name: 'RelOrg',
+      table: 'rel_orgs',
+      columns: {
+        id: col.uuid().primaryKey().generated('uuidv7'),
+        tenantId: col.varchar(32).notNull(),
+        name: col.varchar(64).notNull(),
+      },
+      relations: (r) => ({
+        tickets: r.oneToMany(() => TicketEntity, { mappedBy: 'org' }),
+      }),
+    });
+
+    const TicketEntity = defineEntity({
+      name: 'RelTicket',
+      table: 'rel_tickets',
+      columns: {
+        id: col.uuid().primaryKey().generated('uuidv7'),
+        tenantId: col.varchar(32).notNull(),
+        code: col.varchar(32).notNull().unique(),
+      },
+      relations: (r) => ({
+        org: r.manyToOne(() => OrgEntity, {
+          foreignKey: 'orgId',
+          nullable: true,
+          cascade: ['insert', 'update'],
+        }),
+        entries: r.oneToMany(() => TicketEntryEntity, {
+          mappedBy: 'ticket',
+          cascade: ['insert', 'update'],
+        }),
+      }),
+    });
+
+    const TicketEntryEntity = defineEntity({
+      name: 'RelTicketEntry',
+      table: 'rel_ticket_entries',
+      columns: {
+        id: col.uuid().primaryKey().generated('uuidv7'),
+        tenantId: col.varchar(32).notNull(),
+        seq: col.varchar(32).notNull().unique(),
+      },
+      relations: (r) => ({
+        ticket: r.manyToOne(() => TicketEntity, { foreignKey: 'ticketId' }),
+      }),
+    });
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [OrgEntity, TicketEntity, TicketEntryEntity],
+      synchronize: true,
+      scopes: {
+        tenant: {
+          appliesTo: (meta) => meta.hasColumn('tenantId'),
+          where: () => ({ tenantId: activeTenant }),
+          beforeInsert: (row) => (row.tenantId ? row : { ...row, tenantId: activeTenant }),
+        },
+      },
+    });
+    await ds.initialize();
+
+    try {
+      const orgRepo = ds.getRepository(OrgEntity);
+      const ticketRepo = ds.getRepository(TicketEntity);
+      const entryRepo = ds.getRepository(TicketEntryEntity);
+
+      // 1. [H-16] Reassigning owning relation on loaded entity updates FK, and assigning null clears nullable FK
+      activeTenant = 't1';
+      const org1 = await orgRepo.save({ name: 'Org One' });
+      const org2 = await orgRepo.save({ name: 'Org Two' });
+      const t1 = await ticketRepo.save({ code: 'TK-1', org: org1 });
+      assert.equal(t1.orgId, org1.id);
+
+      // Reload entity so both tLoaded.orgId (org1.id) and tLoaded.org exist
+      const tLoaded = await ticketRepo.findOne({ where: { id: t1.id }, relations: { org: true } });
+      assert.equal(tLoaded.orgId, org1.id);
+      tLoaded.org = org2;
+      await ticketRepo.save(tLoaded);
+      const afterReassign = await ticketRepo.findOne({ where: { id: t1.id }, relations: { org: true } });
+      assert.equal(afterReassign.orgId, org2.id, 'save() must update FK when owning relation is reassigned');
+      assert.equal(afterReassign.org.name, 'Org Two');
+
+      // Explicitly nulling nullable owning relation clears FK to null
+      afterReassign.org = null;
+      await ticketRepo.save(afterReassign);
+      const afterNull = await ticketRepo.findOne({ where: { id: t1.id }, relations: { org: true } });
+      assert.equal(afterNull.orgId, null, 'save() must clear nullable FK when owning relation is set to null');
+      assert.equal(afterNull.org, null);
+
+      // 2. [H-15] withoutScopes: ['tenant'] forwarded in _loadRelationsBatch and _cascadeRelatedEntity
+      activeTenant = 't2';
+      const orgT2 = await orgRepo.save({ name: 'CrossTenant Org' });
+      // Save a ticket in t1 referencing orgT2 with withoutScopes: ['tenant'] (cascade existsCheck sees orgT2 and updates it!)
+      activeTenant = 't1';
+      const crossTicket = await ticketRepo.save(
+        { code: 'TK-CROSS', tenantId: 't1', org: { id: orgT2.id, tenantId: 't2', name: 'CrossTenant Org Updated' } },
+        { withoutScopes: ['tenant'] }
+      );
+      assert.equal(crossTicket.orgId, orgT2.id);
+
+      // Without withoutScopes: ['tenant'], t1 cannot load orgT2
+      const scopedLoad = await ticketRepo.findOne({ where: { id: crossTicket.id }, relations: { org: true } });
+      assert.equal(scopedLoad.org, null);
+      // With withoutScopes: ['tenant'], _loadRelationsBatch loads orgT2 cleanly
+      const crossLoad = await ticketRepo.findOne({
+        where: { id: crossTicket.id },
+        relations: { org: true },
+        withoutScopes: ['tenant'],
+      });
+      assert.equal(crossLoad.org?.id, orgT2.id);
+      assert.equal(crossLoad.org?.name, 'CrossTenant Org Updated');
+
+      // 3. [M-10] Atomic cascade rollback on insert() and save() (both standalone and nested inside outer transaction)
+      // Pre-seed unique entry seq 'DUP-SEQ' to force the 2nd cascaded child to fail!
+      const baseTicket = await ticketRepo.save({ code: 'TK-BASE', entries: [{ seq: 'DUP-SEQ' }] });
+      assert.equal(await entryRepo.count(), 1);
+      const ticketsBefore = await ticketRepo.count();
+
+      // Failing cascade in insert() MUST roll back parent ticket AND first child entry
+      await assert.rejects(() =>
+        ticketRepo.insert({
+          code: 'TK-FAIL-INSERT',
+          entries: [{ seq: 'OK-BEFORE-FAIL-1' }, { seq: 'DUP-SEQ' }],
+        })
+      );
+      assert.equal(await ticketRepo.count(), ticketsBefore, 'Failed insert() cascade must roll back parent row');
+      assert.equal(await entryRepo.findOne({ where: { seq: 'OK-BEFORE-FAIL-1' } }), null);
+
+      // Failing cascade in save() MUST roll back parent update AND first child entry
+      await assert.rejects(() =>
+        ticketRepo.save({
+          id: baseTicket.id,
+          code: 'TK-BASE-SHOULD-ROLLBACK',
+          entries: [{ seq: 'OK-BEFORE-FAIL-2' }, { seq: 'DUP-SEQ' }],
+        })
+      );
+      const unchangedBase = await ticketRepo.findOne({ where: { id: baseTicket.id } });
+      assert.equal(unchangedBase.code, 'TK-BASE', 'Failed save() cascade must roll back parent mutation');
+      assert.equal(await entryRepo.findOne({ where: { seq: 'OK-BEFORE-FAIL-2' } }), null);
+
+      // Nested inside outer ds.transaction(): failing cascade rolls back its savepoint cleanly without poisoning outer tx
+      await ds.transaction(async (em) => {
+        const txTicketRepo = em.getRepository(TicketEntity);
+        await txTicketRepo.insert({ code: 'TK-OUTER-OK' });
+        await assert.rejects(() =>
+          txTicketRepo.save({
+            code: 'TK-INNER-FAIL',
+            entries: [{ seq: 'INNER-CHILD-1' }, { seq: 'DUP-SEQ' }],
+          })
+        );
+      });
+      assert.ok(await ticketRepo.findOne({ where: { code: 'TK-OUTER-OK' } }), 'Outer transaction row must survive inner savepoint rollback');
+      assert.equal(await ticketRepo.findOne({ where: { code: 'TK-INNER-FAIL' } }), null);
+      assert.equal(await entryRepo.findOne({ where: { seq: 'INNER-CHILD-1' } }), null);
+    } finally {
+      await ds.destroy();
+    }
+  });
+
+  it('[M-11] uses two-phase bounded PK pagination for QueryBuilder take()/skip()/getOne() with to-many joins', async () => {
+    const AuthorEntity = defineEntity({
+      name: 'PgAuthor',
+      table: 'pg_authors',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        name: col.varchar(64).notNull(),
+      },
+    });
+
+    const PostEntity = defineEntity({
+      name: 'PgPost',
+      table: 'pg_posts',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        rank: col.int().notNull(),
+        title: col.varchar(64).notNull(),
+      },
+      relations: (r) => ({
+        author: r.manyToOne(() => AuthorEntity, { foreignKey: 'authorId' }),
+        comments: r.oneToMany(() => CommentEntity, { mappedBy: 'post', cascade: ['insert'] }),
+      }),
+    });
+
+    const CommentEntity = defineEntity({
+      name: 'PgComment',
+      table: 'pg_comments',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        score: col.int().notNull(),
+        body: col.varchar(64).notNull(),
+      },
+      relations: (r) => ({
+        post: r.manyToOne(() => PostEntity, { foreignKey: 'postId' }),
+      }),
+    });
+
+    // Composite PK root with to-many join
+    const CompOrder = defineEntity({
+      name: 'PgCompOrder',
+      table: 'pg_comp_orders',
+      columns: {
+        tenant: col.varchar(16).primaryKey(),
+        num: col.int().primaryKey(),
+        label: col.varchar(32).notNull(),
+      },
+      relations: (r) => ({
+        items: r.oneToMany(() => CompItem, { mappedBy: 'order' }),
+      }),
+    });
+
+    const CompItem = defineEntity({
+      name: 'PgCompItem',
+      table: 'pg_comp_items',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        orderTenant: col.varchar(16).notNull(),
+        orderNum: col.int().notNull(),
+        sku: col.varchar(32).notNull(),
+      },
+      relations: (r) => ({
+        order: r.manyToOne(() => CompOrder, { foreignKey: 'orderNum', referencedColumnName: 'num' }),
+      }),
+    });
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [AuthorEntity, PostEntity, CommentEntity, CompOrder, CompItem],
+      synchronize: true,
+    });
+    await ds.initialize();
+
+    try {
+      const authorRepo = ds.getRepository(AuthorEntity);
+      const postRepo = ds.getRepository(PostEntity);
+      const aB = await authorRepo.save({ name: 'Bravo' });
+      const aA = await authorRepo.save({ name: 'Alpha' });
+
+      // Insert 6 posts, each with 3 comments (18 child rows total)
+      for (let i = 1; i <= 6; i++) {
+        await postRepo.save({
+          rank: i,
+          title: `Post-${i}`,
+          author: i % 2 === 0 ? aA : aB,
+          comments: [
+            { score: i * 10 + 1, body: `P${i}-C1` },
+            { score: i * 10 + 2, body: `P${i}-C2` },
+            { score: i * 10 + 3, body: `P${i}-C3` },
+          ],
+        });
+      }
+
+      const loggedSql = [];
+      const unsub = subscribeOrmQueries((ev) => loggedSql.push(ev.sql));
+      try {
+        // 1. skip(1).take(2) ordered by root column: must issue Phase 1 bounded PK query + Phase 2 IN (...)
+        loggedSql.length = 0;
+        const page = await postRepo
+          .createQueryBuilder('p')
+          .leftJoinAndSelect('p.comments', 'c')
+          .orderBy('p.rank', 'ASC')
+          .skip(1)
+          .take(2)
+          .getMany();
+
+        assert.deepEqual(page.map((p) => p.title), ['Post-2', 'Post-3']);
+        assert.equal(page[0].comments.length, 3);
+        assert.equal(page[1].comments.length, 3);
+        assert.equal(loggedSql.length, 2, 'Expected exactly 2 queries (Phase 1 PK page + Phase 2 hydration)');
+        assert.ok(loggedSql[0].includes('LIMIT 2 OFFSET 1'), 'Phase 1 must bound root PK fetch with LIMIT/OFFSET');
+        assert.ok(loggedSql[1].includes('IN ('), 'Phase 2 must fetch only the selected root PKs via IN (...)');
+
+        // 2. getOne() with to-many join must ALSO use bounded LIMIT 1 two-phase pagination (never full-table scan!)
+        loggedSql.length = 0;
+        const one = await postRepo
+          .createQueryBuilder('p')
+          .leftJoinAndSelect('p.comments', 'c')
+          .orderBy('p.rank', 'DESC')
+          .getOne();
+        assert.equal(one.title, 'Post-6');
+        assert.equal(one.comments.length, 3);
+        assert.equal(loggedSql.length, 2);
+        assert.ok(loggedSql[0].includes('LIMIT 1'));
+
+        // 3. Ordering by joined to-one column (author.name) + tie-break on root column
+        const byAuthor = await postRepo
+          .createQueryBuilder('p')
+          .innerJoinAndSelect('p.author', 'a')
+          .leftJoinAndSelect('p.comments', 'c')
+          .orderBy('a.name', 'ASC')
+          .addOrderBy('p.rank', 'ASC')
+          .skip(1)
+          .take(2)
+          .getMany();
+        // Alpha posts are 2, 4, 6; skipping 1 -> Post-4, Post-6
+        assert.deepEqual(byAuthor.map((p) => p.title), ['Post-4', 'Post-6']);
+        assert.equal(byAuthor[0].author.name, 'Alpha');
+        assert.equal(byAuthor[0].comments.length, 3);
+
+        // 4. Ordering by joined to-many column (c.score DESC)
+        const byCommentScore = await postRepo
+          .createQueryBuilder('p')
+          .leftJoinAndSelect('p.comments', 'c')
+          .orderBy('c.score', 'DESC')
+          .take(2)
+          .getMany();
+        assert.deepEqual(byCommentScore.map((p) => p.title), ['Post-6', 'Post-5']);
+        assert.equal(byCommentScore[0].comments.length, 3);
+
+        // 5. getManyAndCount() with two-phase pagination
+        const [pagedRows, totalCount] = await postRepo
+          .createQueryBuilder('p')
+          .leftJoinAndSelect('p.comments', 'c')
+          .where('p.rank >= :min', { min: 3 })
+          .orderBy('p.rank', 'ASC')
+          .skip(1)
+          .take(2)
+          .getManyAndCount();
+        assert.equal(totalCount, 4);
+        assert.deepEqual(pagedRows.map((p) => p.title), ['Post-4', 'Post-5']);
+        assert.equal(pagedRows[0].comments.length, 3);
+
+        // 6. Empty page (skip beyond total) short-circuits Phase 2 (only 1 SQL query!)
+        loggedSql.length = 0;
+        const emptyPage = await postRepo
+          .createQueryBuilder('p')
+          .leftJoinAndSelect('p.comments', 'c')
+          .orderBy('p.rank', 'ASC')
+          .skip(50)
+          .take(2)
+          .getMany();
+        assert.deepEqual(emptyPage, []);
+        assert.equal(loggedSql.length, 1, 'Empty Phase 1 page must short-circuit Phase 2');
+      } finally {
+        unsub();
+      }
+    } finally {
+      await ds.destroy();
+    }
+  });
 });

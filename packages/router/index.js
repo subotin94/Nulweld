@@ -206,16 +206,16 @@ function matchSegments(patternSegs, pathSegs) {
       }
       return { ...params };
     }
+    if (seg.startsWith(':') && seg.endsWith('*')) {
+      const cleanName = seg.slice(1, -1);
+      if (cleanName && !FORBIDDEN_KEYS.has(cleanName)) {
+        params[cleanName] = pathSegs.slice(i).map(decodeSegment).join('/');
+      }
+      return { ...params };
+    }
     if (i >= pathSegs.length) return null;
     if (seg.startsWith(':')) {
       const name = seg.slice(1);
-      if (name.endsWith('*')) {
-        const cleanName = name.slice(0, -1);
-        if (!FORBIDDEN_KEYS.has(cleanName)) {
-          params[cleanName] = pathSegs.slice(i).map(decodeSegment).join('/');
-        }
-        return { ...params };
-      }
       if (!FORBIDDEN_KEYS.has(name)) {
         params[name] = decodeSegment(pathSegs[i]);
       }
@@ -604,7 +604,7 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
    * Core navigation pipeline: resolve -> guards -> history -> lazy load & loader -> state update.
    * Runs synchronously when there are no async guards, lazy loads, or data loaders.
    * @param {string} targetPath
-   * @param {{ replace?: boolean, fromPopstate?: boolean, redirectDepth?: number, isInitial?: boolean, targetMemoryIndex?: number }} [opts]
+   * @param {{ replace?: boolean, fromPopstate?: boolean, redirectDepth?: number, isInitial?: boolean, targetMemoryIndex?: number, _rootPendingNav?: Promise<any> }} [opts]
    */
   function navigate(targetPath, opts = {}) {
     const {
@@ -613,9 +613,11 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
       redirectDepth = 0,
       isInitial = false,
       targetMemoryIndex = -1,
+      _rootPendingNav = undefined,
     } = opts;
 
     const from = isInitial ? null : current.peek();
+    const initialPendingNav = _rootPendingNav !== undefined ? _rootPendingNav : pendingNav;
 
     if (redirectDepth > 10) {
       if (activeAbort) {
@@ -736,6 +738,8 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
     }
 
     // Run guards sequentially (staying synchronous if every guard returns synchronously)
+    let wasCancelled = false;
+    let isAsyncGuard = false;
     const runGuardsFrom = (index) => {
       for (let i = index; i < guards.length; i++) {
         let res;
@@ -751,16 +755,21 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
         }
 
         if (isThenable(res)) {
+          isAsyncGuard = true;
           return Promise.resolve(res).then(
             (asyncRes) => {
               if (myAttemptId !== navAttemptId) return current.peek();
-              if (asyncRes === false) return handleCancel();
+              if (asyncRes === false) {
+                wasCancelled = true;
+                return handleCancel();
+              }
               if (typeof asyncRes === 'string') {
                 return navigate(asyncRes, {
                   replace: replace || fromPopstate,
                   fromPopstate: false,
                   redirectDepth: redirectDepth + 1,
                   isInitial,
+                  _rootPendingNav: initialPendingNav,
                 });
               }
               return runGuardsFrom(i + 1);
@@ -773,6 +782,7 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
         }
 
         if (res === false) {
+          wasCancelled = true;
           return Promise.resolve(handleCancel());
         }
         if (typeof res === 'string') {
@@ -781,6 +791,7 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
             fromPopstate: false,
             redirectDepth: redirectDepth + 1,
             isInitial,
+            _rootPendingNav: initialPendingNav,
           });
         }
       }
@@ -789,7 +800,28 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
 
     const guardResult = runGuardsFrom(0);
     if (myAttemptId === navAttemptId) {
-      pendingNav = guardResult;
+      if (wasCancelled && from !== null) {
+        if (_rootPendingNav !== undefined) {
+          pendingNav = initialPendingNav;
+        }
+      } else if (isAsyncGuard) {
+        /** @type {Promise<any>} */
+        const myPending = guardResult.then((state) => {
+          if (wasCancelled && from !== null) {
+            if (pendingNav === myPending) {
+              pendingNav = initialPendingNav;
+            }
+            return pendingNav;
+          }
+          if (pendingNav !== myPending) {
+            return pendingNav;
+          }
+          return state;
+        });
+        pendingNav = myPending;
+      } else {
+        pendingNav = guardResult;
+      }
     }
     return guardResult;
   }

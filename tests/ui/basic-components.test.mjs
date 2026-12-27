@@ -433,4 +433,46 @@ describe('resolve-ui/basic-components — 1:1 Resolve Components DOM & interacti
     const badgeSsr = renderToString(h(RcBadge, { status: statusSig }, 'Critical'));
     assert.ok(badgeSsr.includes('rc-badge-danger'));
   });
+
+  it('RcChip keyboard handler does not hijack Enter/Space on .rc-chip-close or nested elements (M-42)', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    let clicks = 0;
+
+    render(
+      h(
+        RcChip,
+        {
+          closeable: true,
+          onClick: () => {
+            clicks++;
+          },
+          onClose: () => {},
+        },
+        'Filter',
+      ),
+      container,
+    );
+
+    const chip = container.querySelector('.rc-chip');
+    const closeBtn = container.querySelector('.rc-chip-close');
+    const closeIcon = closeBtn.querySelector('rc-icon');
+    assert.ok(chip && closeBtn && closeIcon);
+
+    // Enter & Space on .rc-chip-close (and its child icon) must NOT preventDefault or fire chip onClick
+    const closeEnterNotPrevented = closeBtn.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    const closeSpaceNotPrevented = closeBtn.dispatchEvent({ type: 'keydown', key: ' ' });
+    const iconEnterNotPrevented = closeIcon.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    assert.equal(closeEnterNotPrevented, true, 'Enter on .rc-chip-close must not be preventDefault()ed');
+    assert.equal(closeSpaceNotPrevented, true, 'Space on .rc-chip-close must not be preventDefault()ed');
+    assert.equal(iconEnterNotPrevented, true, 'Enter on nested icon inside .rc-chip-close must not be preventDefault()ed');
+    assert.equal(clicks, 0, 'Keydown on .rc-chip-close must not invoke chip onClick');
+
+    // Enter & Space directly on .rc-chip itself STILL invoke onClick and preventDefault
+    const chipEnterNotPrevented = chip.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    const chipSpaceNotPrevented = chip.dispatchEvent({ type: 'keydown', key: ' ' });
+    assert.equal(chipEnterNotPrevented, false);
+    assert.equal(chipSpaceNotPrevented, false);
+    assert.equal(clicks, 2);
+  });
 });

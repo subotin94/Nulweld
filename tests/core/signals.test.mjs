@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { signal, computed, effect, batch, untrack } from '../../packages/core/index.js';
+import { createReactiveScope } from '../../packages/core/signals.js';
 
 describe('signals — fine-grained reactivity', () => {
   it('reads, writes, peeks, and uses Object.is equality', () => {
@@ -530,5 +531,94 @@ describe('signals — fine-grained reactivity', () => {
 
     dispose();
     assert.equal(num._subs.size, 0);
+  });
+
+  it('does not leak signal subscriptions on dynamic computed cycles (H-13) and rolls back reconcileDeps on _addSub error', () => {
+    const flag = signal(false);
+    const newDep = signal(1);
+
+    const a = computed(() => {
+      if (!flag.value) return 0;
+      void newDep.value;
+      return b.value + 1;
+    });
+    const b = computed(() => {
+      if (!flag.value) return 0;
+      return a.value + 1;
+    });
+
+    // 1. Effect reading flag + catching dynamic cycle in `a` must NEVER leak `newDep._subs`
+    const seen = [];
+    const dispose = effect(() => {
+      void flag.value;
+      try {
+        seen.push(a.value);
+      } catch (err) {
+        seen.push(`err:${err.message}`);
+      }
+    });
+    assert.deepEqual(seen, [0]);
+    assert.equal(newDep._subs.size, 0);
+
+    flag.value = true;
+    assert.equal(seen.length, 2);
+    assert.match(seen[1], /Cycle detected/);
+    assert.equal(newDep._subs.size, 0, 'newDep must not retain leaked subscription after dynamic cycle');
+
+    // Breaking the cycle recovers cleanly
+    flag.value = false;
+    assert.equal(seen[seen.length - 1], 0);
+    assert.equal(a.value, 0);
+
+    // Re-enter cycle then dispose -> zero subscriptions anywhere
+    flag.value = true;
+    dispose();
+    assert.equal(newDep._subs.size, 0, 'newDep._subs.size must be 0 after effect disposal');
+    assert.equal(flag._subs.size, 0, 'flag._subs.size must be 0 after effect disposal');
+    assert.equal(a._subs.size, 0);
+    assert.equal(b._subs.size, 0);
+
+    // 2. Effect reading ONLY `a.value` (uncaught dynamic cycle) also leaves zero leaked subscriptions on newDep
+    flag.value = false;
+    const disposeUncaught = effect(() => {
+      void a.value;
+    });
+    assert.throws(() => {
+      flag.value = true;
+    }, /Cycle detected/);
+    assert.equal(newDep._subs.size, 0, 'uncaught dynamic cycle must not leak newDep subscription');
+    disposeUncaught();
+    assert.equal(newDep._subs.size, 0);
+    assert.equal(flag._subs.size, 0);
+    assert.equal(a._subs.size, 0);
+    assert.equal(b._subs.size, 0);
+
+    // 3. After cycle cleared, `a` still computes cleanly without corruption
+    flag.value = false;
+    assert.equal(a.value, 0);
+  });
+
+  it('detects newly-read signal mutations inside ReactiveScopeNode.run() even when scope started CLEAN', () => {
+    const s = signal('v1');
+    let invalidations = 0;
+    const scope = createReactiveScope(() => {
+      invalidations++;
+    }, 1);
+
+    // During initial run(), `scope` is CLEAN and not yet in `s._subs`.
+    // Mutating `s` after reading it must still be detected by `hasDepsChanged(this._deps)`!
+    let sawDuringRun = '';
+    batch(() => {
+      scope.run(() => {
+        sawDuringRun = s.value;
+        s.value = 'v2';
+      });
+    });
+
+    assert.equal(sawDuringRun, 'v1');
+    assert.equal(invalidations, 1, 'ReactiveScopeNode.run() must schedule rerun when a newly-read signal changes mid-run');
+
+    scope.dispose();
+    assert.equal(s._subs.size, 0);
   });
 });

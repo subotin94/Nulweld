@@ -15,6 +15,21 @@ export function shellQuote(value) {
 
 const SAFE_HTTP_METHOD_RE = /^[A-Z][A-Z0-9-]{0,15}$/;
 const SAFE_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const ANSI_CSI_RE = /(?:\x1b\[|\u009b)[0-9;?]*[ -/]*[@-~]/g;
+const ANSI_OSC_RE = /(?:\x1b\]|\u009d)[^\x07\x1b\u009c]*(?:\x07|\x1b\\|\u009c)/g;
+const C1_AND_BIDI_RE = /[\u0080-\u009f\u200e-\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/**
+ * Percent-encode a single URL path segment, explicitly encoding exact `.` (`%2e`)
+ * and `..` (`%2e%2e`) so dot-segment normalization cannot cause path traversal.
+ * @param {string} part
+ * @returns {string}
+ */
+function encodePathSegment(part) {
+  if (part === '.') return '%2e';
+  if (part === '..') return '%2e%2e';
+  return encodeURIComponent(part);
+}
 
 /**
  * Normalize an HTTP method string against RFC 9110 safe token characters.
@@ -27,15 +42,17 @@ function sanitizeHttpMethod(method) {
 }
 
 /**
- * Strip CR, LF, ANSI escape sequences, and ASCII control characters from header values and URLs.
+ * Strip CR, LF, ANSI escape sequences (7-bit & 8-bit C1), ASCII/C1 control characters,
+ * and Unicode BiDi control characters from header values and URLs.
  * @param {string} val
  * @returns {string}
  */
 function stripHeaderControlChars(val) {
   return String(val ?? '')
-    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(ANSI_CSI_RE, '')
+    .replace(ANSI_OSC_RE, '')
     .replace(/[\r\n\x00-\x1f\x7f]+/g, '')
+    .replace(C1_AND_BIDI_RE, '')
     .trim();
 }
 
@@ -117,7 +134,7 @@ export function buildResolvedUrl({ fullPath, params = {}, query = {}, origin = '
         resolvedSegments.push(seg);
         continue;
       }
-      resolvedSegments.push(`${encodeURIComponent(String(rawVal))}${suffix}`);
+      resolvedSegments.push(`${encodePathSegment(String(rawVal))}${suffix}`);
     } else if (seg.startsWith('*')) {
       const m = /^\*([A-Za-z0-9_$]*)/.exec(seg);
       const rawName = m ? m[1] : '';
@@ -142,7 +159,7 @@ export function buildResolvedUrl({ fullPath, params = {}, query = {}, origin = '
       const encodedWild = stripped
         .split('/')
         .filter((part) => part.length > 0)
-        .map((part) => encodeURIComponent(part))
+        .map((part) => encodePathSegment(part))
         .join('/');
       resolvedSegments.push(`${encodedWild}${suffix}`);
     } else {
@@ -218,15 +235,28 @@ export function generateNulweldHttpSnippet({ method, pathWithQuery, origin = 'ht
     ``,
   ];
 
+  const bodyArgStr = hasBody ? JSON.stringify(parsedBody, null, 2) : '';
+  const bodyPropStr = hasBody ? bodyArgStr.replace(/\n/g, '\n  ') : '';
+
   const supportsShorthand = ['get', 'post', 'put', 'patch', 'delete'].includes(lower);
   if (supportsShorthand) {
     if (hasBody) {
-      lines.push(
-        `const data = await http.${lower}(${JSON.stringify(pathWithQuery)}, ${JSON.stringify(parsedBody, null, 2)});`
-      );
+      if (lower === 'delete') {
+        lines.push(
+          `const data = await http.delete(${JSON.stringify(pathWithQuery)}, {\n  body: ${bodyPropStr},\n});`
+        );
+      } else {
+        lines.push(
+          `const data = await http.${lower}(${JSON.stringify(pathWithQuery)}, ${bodyArgStr});`
+        );
+      }
     } else {
       lines.push(`const data = await http.${lower}(${JSON.stringify(pathWithQuery)});`);
     }
+  } else if (hasBody) {
+    lines.push(
+      `const data = await http.request(${JSON.stringify(pathWithQuery)}, {\n  method: ${JSON.stringify(upper)},\n  body: ${bodyPropStr},\n});`
+    );
   } else {
     lines.push(
       `const data = await http.request(${JSON.stringify(pathWithQuery)}, { method: ${JSON.stringify(upper)} });`
@@ -316,15 +346,18 @@ export function generateCurlSnippet({ method, fullUrl, headers = {}, bodyText = 
     }
     let compactBody = bodyText.trim().replace(/\0/g, '');
     try {
-      compactBody = JSON.stringify(JSON.parse(compactBody)).replace(/\x7f/g, '\\u007f');
+      compactBody = JSON.stringify(JSON.parse(compactBody))
+        .replace(/\x7f/g, '\\u007f')
+        .replace(C1_AND_BIDI_RE, '');
     } catch {
-      // Strip ANSI escape sequences and escape/remove CR, LF, and control characters
+      // Strip 7-bit/8-bit ANSI escape sequences, C1/BiDi controls, and escape/remove CR, LF, and ASCII controls
       compactBody = compactBody
-        .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
-        .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+        .replace(ANSI_CSI_RE, '')
+        .replace(ANSI_OSC_RE, '')
         .replace(/\r/g, '\\r')
         .replace(/\n/g, '\\n')
-        .replace(/[\x00-\x1f\x7f]/g, '');
+        .replace(/[\x00-\x1f\x7f]/g, '')
+        .replace(C1_AND_BIDI_RE, '');
     }
     flagParts.push(`  --data-raw ${shellQuote(compactBody)}`);
   }

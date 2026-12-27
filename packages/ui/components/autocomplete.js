@@ -38,7 +38,7 @@ function normalizeOptions(raw) {
         label: item.label !== undefined ? String(item.label) : String(item.value ?? ''),
         disabled: Boolean(item.disabled),
         icon: item.icon,
-        description: item.description,
+        description: item.description != null ? String(item.description) : undefined,
       });
     }
   }
@@ -239,7 +239,7 @@ export class RcAutocomplete extends Component {
       status = 'default',
       disabled = false,
       readonly = false,
-      required = false,
+      required,
       loading = false,
       loadingText = 'Loading...',
       emptyText = 'No results found',
@@ -268,6 +268,7 @@ export class RcAutocomplete extends Component {
 
     const resolvedOptions = normalizeOptions(unwrap(options));
     const isDisabled = Boolean(unwrap(disabled));
+    const isRequired = required !== undefined ? Boolean(unwrap(required)) : Boolean(field?.required);
     const isLoading = Boolean(unwrap(loading));
     const isSignalValue = isSignalLike(value);
     const isControlled =
@@ -585,7 +586,7 @@ export class RcAutocomplete extends Component {
         placeholder,
         disabled: isDisabled,
         readOnly: readonly,
-        required,
+        required: isRequired || undefined,
         onInput: handleInput,
         onKeyDown: handleKeyDown,
         onFocus: (/** @type {any} */ e) => {

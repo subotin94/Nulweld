@@ -151,13 +151,86 @@ export function incomingMessageToWebRequest(req, protocol = 'http', res = undefi
   };
 }
 
+const UPGRADE_ERROR_GUARD = Symbol.for('nulweld.ws.upgradeErrorGuard');
+
+/**
+ * Attach a defensive pre-connect `'error'` listener to an upgrade socket so
+ * client resets (`ECONNRESET`, `EPIPE`, etc.) never crash Node before WebSocket
+ * takeover or rejection.
+ * @param {import('node:stream').Duplex} socket
+ */
+function attachPreConnectErrorGuard(socket) {
+  if (!socket || typeof socket.on !== 'function') return;
+  if (typeof (/** @type {any} */ (socket))[UPGRADE_ERROR_GUARD] === 'function') return;
+  const onUpgradeSocketError = () => {
+    try {
+      if (!socket.destroyed) socket.destroy();
+    } catch {
+      // ignore
+    }
+  };
+  (/** @type {any} */ (socket))[UPGRADE_ERROR_GUARD] = onUpgradeSocketError;
+  socket.on('error', onUpgradeSocketError);
+}
+
+/**
+ * Safely reject an HTTP upgrade socket with a status line without throwing if
+ * the socket is already closed, unwritable, or destroyed.
+ * @param {import('node:stream').Duplex} socket
+ * @param {string} statusLine
+ */
+function safeRejectUpgradeSocket(socket, statusLine) {
+  if (!socket || socket.destroyed) return;
+  try {
+    if (socket.writable !== false) {
+      socket.write(`HTTP/1.1 ${statusLine}\r\nConnection: close\r\n\r\n`);
+    }
+  } catch {
+    // Socket may have errored or closed concurrently
+  }
+  try {
+    if (!socket.destroyed) socket.destroy();
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Stream a standard Web `Response` back onto a Node `http.ServerResponse`.
  * Preserves multi-value `Set-Cookie` headers and streams SSE/chunks without buffering.
  * @param {Response} webResponse
  * @param {http.ServerResponse} res
+ * @param {{ closeConnection?: boolean }} [options]
  */
-export async function writeWebResponseToNode(webResponse, res) {
+export async function writeWebResponseToNode(webResponse, res, options = {}) {
+  const closeConnection = Boolean(options?.closeConnection || webResponse.status === 413);
+  const closeSocketAfterFlush = () => {
+    if (!closeConnection) return;
+    const sock = res.socket;
+    if (!sock || sock.destroyed) return;
+    const closeNow = () => {
+      try {
+        if (!sock.destroyed && sock.writable) sock.end();
+      } catch {
+        // ignore
+      }
+      const timer = setTimeout(() => {
+        try {
+          if (!sock.destroyed) sock.destroy();
+        } catch {
+          // ignore
+        }
+      }, 50);
+      timer.unref();
+      sock.once('close', () => clearTimeout(timer));
+    };
+    if (res.writableFinished) {
+      closeNow();
+    } else {
+      res.once('finish', closeNow);
+    }
+  };
+
   if (res.writableEnded || res.destroyed) {
     webResponse.body?.cancel().catch(() => {});
     return;
@@ -177,6 +250,9 @@ export async function writeWebResponseToNode(webResponse, res) {
   if (setCookies.length > 0) {
     outHeaders['set-cookie'] = setCookies;
   }
+  if (closeConnection) {
+    outHeaders['connection'] = 'close';
+  }
 
   try {
     res.writeHead(webResponse.status, webResponse.statusText || undefined, outHeaders);
@@ -188,6 +264,7 @@ export async function writeWebResponseToNode(webResponse, res) {
 
   if (!webResponse.body) {
     try {
+      closeSocketAfterFlush();
       if (!res.writableEnded && !res.destroyed) res.end();
     } catch {
       // Response stream already closed
@@ -233,6 +310,7 @@ export async function writeWebResponseToNode(webResponse, res) {
     reader.releaseLock();
     if (!res.writableEnded && !res.destroyed) {
       try {
+        closeSocketAfterFlush();
         res.end();
       } catch {
         // Response stream already closed
@@ -263,7 +341,7 @@ export class NodeHttpAdapter {
     this._sockets = new Set();
     /** @type {Set<Promise<any>>} */
     this._inFlight = new Set();
-    /** @type {Array<(req: http.IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => boolean | void>} */
+    /** @type {Array<(req: http.IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => boolean | void | Promise<boolean | void>>} */
     this._upgradeHandlers = [];
     this._closing = false;
     /** @type {Promise<void> | null} */
@@ -272,7 +350,7 @@ export class NodeHttpAdapter {
 
   /**
    * Register an HTTP `upgrade` listener (used by zero-dep RFC 6455 WebSocket gateways).
-   * @param {(req: http.IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => boolean | void} handler
+   * @param {(req: http.IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => boolean | void | Promise<boolean | void>} handler
    */
   onUpgrade(handler) {
     this._upgradeHandlers.push(handler);
@@ -307,16 +385,29 @@ export class NodeHttpAdapter {
       }
 
       const task = (async () => {
+        /** @type {Request | null} */
+        let webRequest = null;
         try {
           const { request, ip } = incomingMessageToWebRequest(req, this.protocol, res);
+          webRequest = request;
           const origRawUrl = req.url || '/';
           const safeRawUrl = /^https?:\/\//i.test(origRawUrl)
             ? origRawUrl.replace(/^https?:\/\/[^/?#]+/i, '') || '/'
             : origRawUrl;
           const webResponse = await handler(request, { ip, rawUrl: safeRawUrl });
-          await writeWebResponseToNode(webResponse, res);
+          const hasPotentialBody =
+            Boolean(req.headers['transfer-encoding']) ||
+            (req.headers['content-length'] !== undefined && Number(req.headers['content-length']) !== 0);
+          const closeConnection = webResponse.status === 413 || (!req.complete && hasPotentialBody);
+          if (closeConnection && request.body && !request.body.locked) {
+            await request.body.cancel().catch(() => {});
+          }
+          await writeWebResponseToNode(webResponse, res, { closeConnection });
         } catch (err) {
           try {
+            if (webRequest?.body && !webRequest.body.locked) {
+              await webRequest.body.cancel().catch(() => {});
+            }
             if (!res.headersSent && !res.destroyed) {
               const isBadReq = /** @type {any} */ (err)?.status === 400;
               const status = isBadReq ? 400 : 500;
@@ -324,7 +415,11 @@ export class NodeHttpAdapter {
               const detail = isBadReq
                 ? (/** @type {Error} */ (err)?.message || 'Bad Request')
                 : 'Unhandled server error';
-              res.writeHead(status, { 'Content-Type': 'application/problem+json; charset=utf-8' });
+              const outHeaders = { 'Content-Type': 'application/problem+json; charset=utf-8' };
+              if (!req.complete) {
+                outHeaders.Connection = 'close';
+              }
+              res.writeHead(status, outHeaders);
               res.end(JSON.stringify({ status, title, detail }));
             } else if (!res.writableEnded && !res.destroyed) {
               res.end();
@@ -364,19 +459,46 @@ export class NodeHttpAdapter {
     });
 
     this.server.on('upgrade', (req, socket, head) => {
-      if (this._upgradeHandlers.length === 0) {
-        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
-        socket.destroy();
+      attachPreConnectErrorGuard(socket);
+
+      if (this._closing) {
+        safeRejectUpgradeSocket(socket, '503 Service Unavailable');
         return;
       }
-      for (const fn of this._upgradeHandlers) {
-        const handled = fn(req, socket, head);
-        if (handled) return;
+
+      if (this._upgradeHandlers.length === 0) {
+        safeRejectUpgradeSocket(socket, '404 Not Found');
+        return;
       }
-      if (!socket.destroyed) {
-        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
-        socket.destroy();
-      }
+
+      const dispatchUpgrades = async () => {
+        for (const fn of this._upgradeHandlers) {
+          let handled;
+          try {
+            handled = fn(req, socket, head);
+          } catch {
+            safeRejectUpgradeSocket(socket, '500 Internal Server Error');
+            return;
+          }
+          if (handled && typeof (/** @type {any} */ (handled)).then === 'function') {
+            let asyncResult;
+            try {
+              asyncResult = await handled;
+            } catch {
+              safeRejectUpgradeSocket(socket, '500 Internal Server Error');
+              return;
+            }
+            if (asyncResult !== false) return;
+            continue;
+          }
+          if (handled) return;
+        }
+        safeRejectUpgradeSocket(socket, '404 Not Found');
+      };
+
+      dispatchUpgrades().catch(() => {
+        safeRejectUpgradeSocket(socket, '500 Internal Server Error');
+      });
     });
 
     await new Promise((resolve, reject) => {

@@ -822,3 +822,169 @@ export declare class RcTree<T = unknown> extends Component<RcTreeProps<T>> {
 export declare class RcVirtualScroll<T = any> extends Component<RcVirtualScrollProps<T>> {
   constructor(props: RcVirtualScrollProps<T>);
 }
+
+// ============================================================================
+// Nulweld-Native Components (Nc*)
+// ============================================================================
+
+export type NcDrawerPlacement = 'right' | 'left' | 'top' | 'bottom';
+export type NcDrawerSize = 'sm' | 'md' | 'lg' | 'full';
+
+export interface NcDrawerProps extends RcBaseProps {
+  open?: boolean | ReadonlySignal<boolean>;
+  placement?: NcDrawerPlacement | ReadonlySignal<NcDrawerPlacement>;
+  size?: NcDrawerSize | ReadonlySignal<NcDrawerSize>;
+  title?: VNodeChild;
+  subtitle?: VNodeChild;
+  footer?: VNodeChild | ((ctx: { close: () => void }) => VNodeChild);
+  closable?: boolean;
+  closeOnBackdrop?: boolean;
+  closeOnEscape?: boolean;
+  closeLabel?: string;
+  onClose?: () => void;
+  children?: any;
+  [key: string]: any;
+}
+
+export interface NcBreadcrumbItem {
+  id?: string | number;
+  label: VNodeChild;
+  href?: string;
+  icon?: string;
+  disabled?: boolean;
+  onClick?: (event: MouseEvent) => void;
+}
+
+export interface NcBreadcrumbProps extends RcBaseProps {
+  items: readonly NcBreadcrumbItem[] | ReadonlySignal<readonly NcBreadcrumbItem[]>;
+  separator?: VNodeChild;
+  maxItems?: number;
+  ariaLabel?: string;
+  onNavigate?: (item: NcBreadcrumbItem, index: number, event: MouseEvent) => void;
+  [key: string]: any;
+}
+
+export type NcPopoverPlacement = 'top' | 'bottom' | 'left' | 'right';
+export type NcPopoverTriggerMode = 'click' | 'hover';
+
+export interface NcPopoverProps extends RcBaseProps {
+  open?: boolean | ReadonlySignal<boolean>;
+  defaultOpen?: boolean;
+  trigger: VNodeChild;
+  title?: VNodeChild;
+  content?: VNodeChild | ((ctx: { close: () => void }) => VNodeChild);
+  placement?: NcPopoverPlacement | ReadonlySignal<NcPopoverPlacement>;
+  triggerMode?: NcPopoverTriggerMode;
+  disabled?: boolean | ReadonlySignal<boolean>;
+  closeOnOutsideClick?: boolean;
+  closeOnEscape?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  children?: any;
+  [key: string]: any;
+}
+
+export type NcSkeletonVariant = 'text' | 'circle' | 'rect' | 'card';
+
+export interface NcSkeletonProps extends RcBaseProps {
+  variant?: NcSkeletonVariant | ReadonlySignal<NcSkeletonVariant>;
+  width?: number | string | ReadonlySignal<number | string | undefined>;
+  height?: number | string | ReadonlySignal<number | string | undefined>;
+  lines?: number;
+  animated?: boolean | ReadonlySignal<boolean>;
+  loading?: boolean | ReadonlySignal<boolean>;
+  ariaLabel?: string;
+  children?: any;
+  [key: string]: any;
+}
+
+export type NcAvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
+export type NcAvatarShape = 'circle' | 'rounded' | 'square';
+export type NcAvatarStatus = 'default' | 'primary' | 'success' | 'warning' | 'danger' | 'info';
+export type NcAvatarPresence = 'online' | 'away' | 'busy' | 'offline';
+
+export interface NcAvatarProps extends RcBaseProps {
+  name?: string | ReadonlySignal<string>;
+  src?: string | ReadonlySignal<string>;
+  alt?: string;
+  initials?: string;
+  icon?: string;
+  size?: NcAvatarSize | ReadonlySignal<NcAvatarSize>;
+  shape?: NcAvatarShape | ReadonlySignal<NcAvatarShape>;
+  status?: NcAvatarStatus | ReadonlySignal<NcAvatarStatus>;
+  presence?: NcAvatarPresence | ReadonlySignal<NcAvatarPresence>;
+  onClick?: (event: MouseEvent | KeyboardEvent) => void;
+  [key: string]: any;
+}
+
+export interface NcAvatarGroupProps extends RcBaseProps {
+  items?: readonly (NcAvatarProps & { id?: string | number })[] | ReadonlySignal<readonly (NcAvatarProps & { id?: string | number })[]>;
+  max?: number;
+  size?: NcAvatarSize | ReadonlySignal<NcAvatarSize>;
+  shape?: NcAvatarShape | ReadonlySignal<NcAvatarShape>;
+  ariaLabel?: string;
+  children?: any;
+  [key: string]: any;
+}
+
+export interface NcStepItem {
+  id?: string | number;
+  title: VNodeChild;
+  description?: VNodeChild;
+  icon?: string;
+  status?: 'pending' | 'active' | 'completed' | 'error';
+  disabled?: boolean;
+}
+
+export interface NcStepperProps extends RcBaseProps {
+  steps: readonly NcStepItem[] | ReadonlySignal<readonly NcStepItem[]>;
+  activeStep?: number | ReadonlySignal<number>;
+  defaultActiveStep?: number;
+  orientation?: 'horizontal' | 'vertical' | ReadonlySignal<'horizontal' | 'vertical'>;
+  clickable?: boolean;
+  linear?: boolean;
+  ariaLabel?: string;
+  onStepChange?: (index: number, step: NcStepItem) => void;
+  [key: string]: any;
+}
+
+export interface NcDividerProps extends RcBaseProps {
+  orientation?: 'horizontal' | 'vertical' | ReadonlySignal<'horizontal' | 'vertical'>;
+  variant?: 'solid' | 'dashed' | 'dotted' | ReadonlySignal<'solid' | 'dashed' | 'dotted'>;
+  label?: VNodeChild;
+  labelAlign?: 'start' | 'center' | 'end' | ReadonlySignal<'start' | 'center' | 'end'>;
+  spacing?: 'sm' | 'md' | 'lg' | ReadonlySignal<'sm' | 'md' | 'lg'>;
+  children?: any;
+  [key: string]: any;
+}
+
+export interface NcEmptyStateProps extends RcBaseProps {
+  icon?: string | VNodeChild | false | null;
+  title?: VNodeChild;
+  description?: VNodeChild;
+  status?: 'default' | 'primary' | 'info' | 'success' | 'warning' | 'danger' | ReadonlySignal<string>;
+  compact?: boolean | ReadonlySignal<boolean>;
+  actions?: VNodeChild;
+  children?: any;
+  [key: string]: any;
+}
+
+export declare function extractInitials(name: string): string;
+export declare class NcDrawer extends Component<NcDrawerProps> {
+  constructor(props?: NcDrawerProps);
+}
+export declare class NcBreadcrumb extends Component<NcBreadcrumbProps> {
+  constructor(props: NcBreadcrumbProps);
+}
+export declare class NcPopover extends Component<NcPopoverProps> {
+  constructor(props: NcPopoverProps);
+}
+export declare function NcSkeleton(props?: NcSkeletonProps): VNode;
+export declare class NcAvatar extends Component<NcAvatarProps> {
+  constructor(props?: NcAvatarProps);
+}
+export declare function NcAvatarGroup(props?: NcAvatarGroupProps): VNode;
+export declare class NcStepper extends Component<NcStepperProps> {
+  constructor(props: NcStepperProps);
+}
+export declare function NcDivider(props?: NcDividerProps): VNode;
+export declare function NcEmptyState(props?: NcEmptyStateProps): VNode;

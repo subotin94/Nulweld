@@ -1,0 +1,12 @@
+{
+  "name": "nulweld",
+  "displayName": "Nulweld Framework",
+  "version": "0.1.0",
+  "description": "Official AI agent plugin for building full-stack Nulweld apps: connects to the built-in nulweld mcp server, enforces idiomatic Signals/decorators/tokens, and ships feature, migration, UI, debugging, and upgrade workflows.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Build a new full-stack CRUD resource with shared DTOs, ORM migration, and Fluent UI page",
+    "Review my Nulweld app for RBAC, ORM scope, SSR hydration, and design-token issues",
+    "Inspect my running Nulweld app routes, ORM entities, and workspace boundaries"
+  ]
+}

@@ -45,6 +45,7 @@ import {
 } from '../../ui/index.js';
 import {
   extractPathParamNames,
+  extractPathParams,
   formatSchemaType,
   buildExampleValue,
   coerceFormInput,
@@ -64,6 +65,7 @@ import {
 const AUTH_TOKEN_KEY = 'nulweld-devtools:auth-token';
 const AUTH_HEADERS_KEY = 'nulweld-devtools:auth-headers';
 const THEME_STORAGE_KEY = 'nulweld-devtools:theme';
+const SAFE_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 /**
  * @param {string} key
@@ -151,7 +153,7 @@ export function mergeHeadersCaseInsensitive(...sources) {
     if (!src || typeof src !== 'object') continue;
     for (const [rawKey, rawVal] of Object.entries(src)) {
       const name = String(rawKey || '').trim();
-      if (!name || name === '__proto__' || name === 'constructor' || name === 'prototype') continue;
+      if (!name || !SAFE_HEADER_NAME_RE.test(name) || name === '__proto__' || name === 'constructor' || name === 'prototype') continue;
       if (rawVal === undefined || rawVal === null) continue;
       const value = String(rawVal).replace(/[\r\n\0]+/g, '').trim();
       if (!value) continue;
@@ -581,6 +583,8 @@ class RouteInspector extends Component {
   copiedLabel = signal('');
   /** @type {AbortController | null} */
   abortController = null;
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  copyTimer = null;
   requestSeq = 0;
 
   _abortPending() {
@@ -592,6 +596,10 @@ class RouteInspector extends Component {
       }
       this.abortController = null;
     }
+    if (this.copyTimer !== null) {
+      clearTimeout(this.copyTimer);
+      this.copyTimer = null;
+    }
     this.requestSeq += 1;
   }
 
@@ -599,7 +607,9 @@ class RouteInspector extends Component {
   _resetForRoute(route) {
     this._abortPending();
 
-    const fromPath = extractPathParamNames(route?.fullPath || '');
+    const parsedPathParams = extractPathParams(route?.fullPath || '');
+    const optionalPathParams = new Set(parsedPathParams.filter((p) => p.optional).map((p) => p.name));
+    const fromPath = parsedPathParams.map((p) => p.name);
     const fromSchema =
       route?.schemas?.params?.kind === 'object' && route.schemas.params.fields
         ? Object.keys(route.schemas.params.fields)
@@ -703,7 +713,9 @@ class RouteInspector extends Component {
   render() {
     const { route, authToken, globalHeaders } = this.props;
 
-    const fromPath = extractPathParamNames(route?.fullPath || '');
+    const parsedPathParams = extractPathParams(route?.fullPath || '');
+    const optionalPathParams = new Set(parsedPathParams.filter((p) => p.optional).map((p) => p.name));
+    const fromPath = parsedPathParams.map((p) => p.name);
     const fromSchema =
       route?.schemas?.params?.kind === 'object' && route.schemas.params.fields
         ? Object.keys(route.schemas.params.fields)
@@ -796,9 +808,12 @@ class RouteInspector extends Component {
       for (const key of pathParamNames) {
         const rawVal = paramValues[key];
         const fd = paramSchemaFields[key];
+        const isOptionalParam = optionalPathParams.has(key) || Boolean(fd?.optional || fd?.hasDefault);
         if (rawVal === undefined || String(rawVal).trim() === '') {
-          paramErrors[key] = 'Path parameter is required';
-          allIssues.push({ section: 'params', path: key, message: 'Path parameter is required' });
+          if (!isOptionalParam) {
+            paramErrors[key] = 'Path parameter is required';
+            allIssues.push({ section: 'params', path: key, message: 'Path parameter is required' });
+          }
         } else if (fd) {
           const coerced = coerceFormInput(rawVal, fd);
           const res = validateDescriptorValue(fd, coerced, [key]);
@@ -1010,10 +1025,17 @@ class RouteInspector extends Component {
      * @param {string} label
      */
     const handleCopy = async (text, label) => {
+      const seq = this.requestSeq;
       const ok = await copyToClipboard(text);
+      if (seq !== this.requestSeq) return;
       this.copiedLabel.value = ok ? label : 'Copy unavailable';
+      if (this.copyTimer !== null) {
+        clearTimeout(this.copyTimer);
+        this.copyTimer = null;
+      }
       if (typeof setTimeout === 'function') {
-        setTimeout(() => {
+        this.copyTimer = setTimeout(() => {
+          this.copyTimer = null;
           this.copiedLabel.value = '';
         }, 1800);
       }
@@ -1091,18 +1113,23 @@ class RouteInspector extends Component {
                 'div',
                 { class: 'dt-form-group' },
                 h('div', { class: 'dt-form-group-title' }, 'Path Parameters'),
-                ...pathParamNames.map((key) =>
-                  h(SchemaFieldControl, {
+                ...pathParamNames.map((key) => {
+                  const baseDesc = route?.schemas?.params?.fields?.[key];
+                  const isOpt = optionalPathParams.has(key);
+                  const effectiveDesc = baseDesc
+                    ? (isOpt && !baseDesc.optional ? { ...baseDesc, optional: true } : baseDesc)
+                    : { kind: 'string', optional: isOpt };
+                  return h(SchemaFieldControl, {
                     key: `param-${key}`,
                     fieldKey: key,
-                    desc: route?.schemas?.params?.fields?.[key] || { kind: 'string', optional: false },
+                    desc: effectiveDesc,
                     value: paramValues[key] ?? '',
                     error: validation.paramErrors[key],
                     onChange: (val) => {
                       this.paramValues.value = { ...this.paramValues.peek(), [key]: val };
                     },
-                  }),
-                ),
+                  });
+                }),
               )
             : null,
 

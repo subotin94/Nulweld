@@ -132,7 +132,7 @@ test('demo/: legacy Order Ops files removed; all .tsx/.ts/.scss compile cleanly 
   assert.doesNotMatch(cssWithoutComments, /\.nw-site\s*\{[^}]*overflow(?:-x)?:\s*hidden/i);
 });
 
-test('demo/: SSR renders Home, all 8 Docs, all 30 Components (including 6 new), and Playground cleanly', async () => {
+test('demo/: SSR renders Home, all 13 Docs, all 38 Components (30 Rc* + 8 Nc*), and all 5 Playground labs cleanly', async () => {
   const mirrorDir = buildCompiledDemoMirror();
   try {
     const appMod = await import(pathToFileURL(path.join(mirrorDir, 'app.mjs')).href);
@@ -142,8 +142,8 @@ test('demo/: SSR renders Home, all 8 Docs, all 30 Components (including 6 new), 
     const playgroundMod = await import(pathToFileURL(path.join(mirrorDir, 'pages/playground.mjs')).href);
 
     assert.equal(pkgsMod.NULWELD_PACKAGES.length, 12, 'Must document all 12 official packages');
-    assert.equal(docsMod.DOC_ARTICLES.length, 8, 'Must include all 8 documentation guides');
-    assert.equal(compsMod.COMPONENTS_CATALOG.length, 30, 'Must showcase all 30 Nulweld UI components');
+    assert.equal(docsMod.DOC_ARTICLES.length, 13, 'Must include all 13 documentation guides');
+    assert.equal(compsMod.COMPONENTS_CATALOG.length, 38, 'Must showcase all 38 Nulweld UI components (30 Rc* + 8 Nc*)');
 
     // 1. Home (`/`)
     const homeHtml = appMod.createDemoApp({ mode: 'memory', initialPath: '/', stylesHref: null }).renderToString();
@@ -192,12 +192,34 @@ test('demo/: SSR renders Home, all 8 Docs, all 30 Components (including 6 new), 
     assert.ok(coreDocHtml.includes('<Show'), 'core-signals doc must cover Show');
     assert.ok(coreDocHtml.includes('<For'), 'core-signals doc must cover For');
 
-    // 3. Components overview (`/components`) + ALL 30 detail routes
-    const compsOverviewHtml = decodeBasicEntities(
+    // Verify Middleware, Custom Guards, Pipes & Exception Filters guide + embedded simulator
+    const pipelineDocHtml = decodeBasicEntities(
       appMod
-        .createDemoApp({ mode: 'memory', initialPath: '/components', stylesHref: null })
+        .createDemoApp({ mode: 'memory', initialPath: '/docs/middleware-guards-pipeline', stylesHref: null })
         .renderToString(),
     );
+    assert.ok(pipelineDocHtml.includes('TenantHeaderGuard'), 'Pipeline doc must cover custom TenantHeaderGuard');
+    assert.ok(pipelineDocHtml.includes('FeatureFlagGuard'), 'Pipeline doc must cover custom FeatureFlagGuard');
+    assert.ok(pipelineDocHtml.includes('EnvelopeInterceptor'), 'Pipeline doc must cover async onion interceptors');
+    assert.ok(pipelineDocHtml.includes('7-Stage Execution Trace'), 'Pipeline doc must embed live PipelineSimulatorLab');
+
+    const diDocHtml = decodeBasicEntities(
+      appMod
+        .createDemoApp({ mode: 'memory', initialPath: '/docs/frontend-di-plugins', stylesHref: null })
+        .renderToString(),
+    );
+    assert.ok(diDocHtml.includes('CartStore'), 'frontend-di-plugins doc must cover @Injectable() stores');
+    assert.ok(diDocHtml.includes('createContext'), 'frontend-di-plugins doc must cover createContext()');
+    assert.ok(diDocHtml.includes('Scoped createContext() / getContext() Live'), 'frontend-di-plugins doc must embed FrontendDiMiniDemo');
+
+    // 3. Components overview (`/components`) + ALL 38 detail routes (non-interactive overview cards, zero nested button-in-a)
+    const rawOverviewHtml = appMod
+      .createDemoApp({ mode: 'memory', initialPath: '/components', stylesHref: null })
+      .renderToString();
+    assert.doesNotMatch(rawOverviewHtml, /<a\b[^>]*>\s*<button\b/i, '/components overview must not nest <button> inside <a>');
+    assert.ok(rawOverviewHtml.includes('nw-stretched-link'), '/components cards must stretch the card link over the whole card');
+    assert.ok(rawOverviewHtml.includes('inert'), '/components preview stages must be non-interactive (inert)');
+    const compsOverviewHtml = decodeBasicEntities(rawOverviewHtml);
     assert.ok(compsOverviewHtml.includes('Nulweld UI Components'));
     for (const comp of compsMod.COMPONENTS_CATALOG) {
       assert.ok(
@@ -213,17 +235,23 @@ test('demo/: SSR renders Home, all 8 Docs, all 30 Components (including 6 new), 
       assert.ok(detailHtml.includes('Props & Events API'), `Props API table missing on /components/${comp.slug}`);
     }
 
-    // 4. All 6 NEW component detail pages render their exact host custom element tags in SSR
-    //    and form controls + alert emit exact initial SSR classes (zero rc-*-primary / wrong default flash)
-    const sixNewHosts = [
+    // 4. All 6 newer Rc* + all 8 new Nc* component detail pages render their exact host tags in SSR
+    const expectedHosts = [
       ['autocomplete', '<rc-autocomplete'],
       ['datepicker', '<rc-datepicker'],
       ['file-upload', '<rc-file-upload'],
       ['infinite-scroll', '<rc-infinite-scroll'],
       ['tree', '<rc-tree'],
       ['virtual-scroll', '<rc-virtual-scroll-viewport'],
+      ['breadcrumb', '<nc-breadcrumb'],
+      ['popover', '<nc-popover'],
+      ['skeleton', '<nc-skeleton'],
+      ['avatar', '<nc-avatar'],
+      ['stepper', '<nc-stepper'],
+      ['divider', '<nc-divider'],
+      ['empty-state', '<nc-empty-state'],
     ];
-    for (const [slug, hostTag] of sixNewHosts) {
+    for (const [slug, hostTag] of expectedHosts) {
       const html = appMod
         .createDemoApp({ mode: 'memory', initialPath: `/components/${slug}`, stylesHref: null })
         .renderToString();
@@ -248,10 +276,11 @@ test('demo/: SSR renders Home, all 8 Docs, all 30 Components (including 6 new), 
     assert.ok(alertSsrHtml.includes('rc-alert-subtle'), '/components/alert SSR must emit default subtle variant');
     assert.ok(alertSsrHtml.includes('rc-alert-info'), '/components/alert SSR must emit default info status');
 
-    // 5. Playground (`/playground` across all 4 tabs) & real @nulweld/schema DTO validation
+    // 5. Playground (`/playground` across all 5 tabs) & real @nulweld/schema DTO validation
     for (const [tab, expectedText] of [
       ['signals', '<svg'],
       ['schema', 'DeploymentSpecDto'],
+      ['pipeline', '7-Stage Execution Trace'],
       ['tokens', '--color-primary-default'],
       ['architecture', '@nulweld/server'],
     ]) {
@@ -371,7 +400,7 @@ test('demo/: Mock-DOM verifies EN/DE/HR aria-pressed switcher, Light/Dark theme 
 
         assert.equal(getShowcaseState().codeTitle, 'web/release-workbench.tsx');
         const showcaseTabs = appRoot.querySelector('.nw-showcase-card').querySelectorAll('button[role="tab"]');
-        assert.equal(showcaseTabs.length, 5, 'Home showcase must render all 5 full-stack tabs');
+        assert.equal(showcaseTabs.length, 6, 'Home showcase must render all 6 full-stack tabs');
         showcaseTabs[2].dispatchEvent({ type: 'click' });
 
         let showcaseState = getShowcaseState();
@@ -441,8 +470,13 @@ test('demo/: Mock-DOM verifies EN/DE/HR aria-pressed switcher, Light/Dark theme 
         assert.equal(showcaseState.backendSelected, 'true', 'Returning to / must preserve Backend Controller tab');
         assert.equal(showcaseState.codeTitle, 'server/releases.controller.ts');
 
-        // 4. Ctrl+K Quick Search modal opens, filters, navigates via keyboard, and closes on Escape
+        // 4. Ctrl+K Quick Search modal opens, filters, traps focus, restores focus, scrolls active option, and closes cleanly (M-45)
         assert.equal(appRoot.querySelector('.nw-search-modal'), null, 'Search modal should start closed');
+        const triggerBtn = appRoot.querySelector('.nw-search-trigger');
+        assert.ok(triggerBtn, 'Header Quick Search trigger button must exist');
+        triggerBtn.focus();
+        assert.equal(document.activeElement, triggerBtn);
+
         globalThis.window.dispatchEvent({
           type: 'keydown',
           key: 'k',
@@ -454,6 +488,33 @@ test('demo/: Mock-DOM verifies EN/DE/HR aria-pressed switcher, Light/Dark theme 
 
         const searchInput = modal.querySelector('.nw-search-input');
         assert.ok(searchInput, 'Quick Search input must be rendered');
+        assert.equal(searchInput.getAttribute('role'), 'combobox');
+        assert.equal(searchInput.getAttribute('aria-expanded'), 'true');
+        assert.equal(searchInput.getAttribute('aria-autocomplete'), 'list');
+        assert.equal(document.activeElement, searchInput, 'Opening Quick Search must focus the search input');
+
+        // ArrowDown / ArrowUp calls scrollIntoView({ block: 'nearest' }) on active result
+        const initialResults = modal.querySelectorAll('.nw-search-item');
+        assert.ok(initialResults.length >= 2, 'Starter results must include at least 2 items');
+        const scrolledItems = [];
+        for (const el of initialResults) {
+          el.scrollIntoView = (opts) => scrolledItems.push({ id: el.getAttribute('id'), opts });
+        }
+        searchInput.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+        assert.equal(scrolledItems.length, 1);
+        assert.equal(scrolledItems[0].id, initialResults[1].getAttribute('id'));
+        assert.deepEqual(scrolledItems[0].opts, { block: 'nearest' });
+
+        // Tab / Shift+Tab focus trapping inside modal dialog
+        const lastResult = initialResults[initialResults.length - 1];
+        lastResult.focus();
+        assert.equal(document.activeElement, lastResult);
+        lastResult.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: false });
+        assert.equal(document.activeElement, searchInput, 'Tab on last modal focusable must wrap to first focusable');
+
+        searchInput.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: true });
+        assert.equal(document.activeElement, lastResult, 'Shift+Tab on first modal focusable must wrap to last focusable');
+
         searchInput.value = 'datepicker';
         searchInput.dispatchEvent({ type: 'input', target: searchInput });
 
@@ -461,13 +522,28 @@ test('demo/: Mock-DOM verifies EN/DE/HR aria-pressed switcher, Light/Dark theme 
         assert.ok(items.length >= 1, 'Filtering by "datepicker" must yield matching results');
         assert.ok(items[0].textContent.includes('Datepicker'));
 
-        // Escape closes modal
+        // Escape closes modal and restores focus to previously focused trigger button
         searchInput.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {} });
         assert.equal(appRoot.querySelector('.nw-search-modal'), null, 'Escape must close Quick Search modal');
+        assert.equal(document.activeElement, triggerBtn, 'Closing via Escape must restore focus to trigger');
 
-        // Open again via header trigger button and navigate with Enter
-        const triggerBtn = appRoot.querySelector('.nw-search-trigger');
-        assert.ok(triggerBtn, 'Header Quick Search trigger button must exist');
+        // Backdrop click closes modal and restores focus
+        triggerBtn.dispatchEvent({ type: 'click' });
+        const backdrop = appRoot.querySelector('.nw-search-backdrop');
+        assert.ok(backdrop);
+        backdrop.dispatchEvent({ type: 'click', target: backdrop });
+        assert.equal(appRoot.querySelector('.nw-search-modal'), null, 'Backdrop click must close modal');
+        assert.equal(document.activeElement, triggerBtn, 'Closing via backdrop click must restore focus to trigger');
+
+        // Close ESC button closes modal and restores focus
+        triggerBtn.dispatchEvent({ type: 'click' });
+        const escBtn = appRoot.querySelector('.nw-search-esc');
+        assert.ok(escBtn);
+        escBtn.dispatchEvent({ type: 'click' });
+        assert.equal(appRoot.querySelector('.nw-search-modal'), null, 'ESC button must close modal');
+        assert.equal(document.activeElement, triggerBtn, 'Closing via ESC button must restore focus to trigger');
+
+        // Open again via header trigger button and navigate with Enter (activeIdx reset to 0 in openSearch)
         triggerBtn.dispatchEvent({ type: 'click' });
         const modal2 = appRoot.querySelector('.nw-search-modal');
         assert.ok(modal2, 'Clicking Quick Search trigger must open modal');
@@ -476,6 +552,15 @@ test('demo/: Mock-DOM verifies EN/DE/HR aria-pressed switcher, Light/Dark theme 
         input2.dispatchEvent({ type: 'input', target: input2 });
         input2.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault() {} });
         assert.equal(appRoot.querySelector('.nw-search-modal'), null, 'Enter must navigate and close modal');
+
+        // Rejected router.push() inside SearchModal.selectEntry must NOT produce an unhandledRejection
+        const searchModalSrc = fs.readFileSync(path.join(DEMO_DIR, 'components', 'search-modal.tsx'), 'utf8');
+        assert.match(searchModalSrc, /\.catch\(\(\)\s*=>\s*\{\}\)/, 'SearchModal router.push promise must attach .catch()');
+        assert.doesNotMatch(
+          searchModalSrc,
+          /afterViewChecked\s*\(\)\s*\{[^}]*activeIdx\s*=/,
+          'afterViewChecked() must not write activeIdx signal',
+        );
 
         app.unmount();
 
@@ -533,7 +618,37 @@ test('demo/: Mock-DOM verifies EN/DE/HR aria-pressed switcher, Light/Dark theme 
         await new Promise((r) => setTimeout(r, 15));
         assert.equal(schemaTab.getAttribute('aria-selected'), 'true', 'Switching to Schema tab must stay selected');
         assert.ok(pgRoot.textContent.includes('DeploymentSpecDto'), 'Schema tab content must render after switching');
+
+        // Switch to Pipeline & Guards Simulator tab and verify interactive guard blocking
+        const pipeTab = pgRoot
+          .querySelectorAll('button')
+          .find((b) => b.getAttribute('role') === 'tab' && b.textContent.includes('Pipeline'));
+        assert.ok(pipeTab, 'Playground Pipeline tab button must exist');
+        pipeTab.dispatchEvent({ type: 'click' });
+        await new Promise((r) => setTimeout(r, 15));
+        assert.ok(pgRoot.textContent.includes('HTTP 201 Created'), 'Default valid charge preset must succeed with 201');
+        // Toggle FeatureFlagGuard OFF -> must block with 403 Forbidden RFC 9457
+        const pipeToggles = pgRoot.querySelectorAll('rc-toggle');
+        assert.ok(pipeToggles.length >= 2, 'Pipeline simulator must expose feature flag and envelope toggles');
+        pipeToggles[0].dispatchEvent({ type: 'click' });
+        assert.ok(pgRoot.textContent.includes('HTTP 403 Forbidden'), 'Disabling FeatureFlagGuard must trigger 403 Forbidden');
         pgApp.unmount();
+
+        // 8. NcDrawer detail workbench opens native <dialog.nc-drawer-native> on click and closes cleanly
+        const drRoot = document.createElement('div');
+        document.body.appendChild(drRoot);
+        const drApp = appMod.createDemoApp({ mode: 'memory', initialPath: '/components/drawer', stylesHref: null });
+        drApp.mount(drRoot);
+        assert.equal(drRoot.querySelector('dialog.nc-drawer-native'), null);
+        const openDrawerBtn = drRoot.querySelectorAll('button').find((b) => b.textContent.includes('Open right Drawer'));
+        assert.ok(openDrawerBtn, 'NcDrawer workbench must render Open button');
+        openDrawerBtn.dispatchEvent({ type: 'click' });
+        assert.ok(drRoot.querySelector('dialog.nc-drawer-native'), 'Clicking Open button must mount NcDrawer dialog');
+        const closeDrawerBtn = drRoot.querySelector('.nc-drawer-close-btn');
+        assert.ok(closeDrawerBtn);
+        closeDrawerBtn.dispatchEvent({ type: 'click' });
+        assert.equal(drRoot.querySelector('dialog.nc-drawer-native'), null, 'Clicking close button must dismiss NcDrawer');
+        drApp.unmount();
       } finally {
         if (prevWindow === undefined) delete globalThis.window;
         else globalThis.window = prevWindow;

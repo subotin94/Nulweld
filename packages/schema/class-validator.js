@@ -8,7 +8,6 @@
 
 import {
   BaseSchema,
-  NullableSchema,
   OptionalSchema,
   PARSE_FAIL,
   cloneMeta,
@@ -24,7 +23,7 @@ import {
   hasOwn,
   isForbiddenKey,
 } from './compat.js';
-import { ArraySchema, ObjectSchema } from './composites.js';
+import { ArraySchema, ObjectSchema, unwrapOptional } from './composites.js';
 import { SchemaValidationError } from './errors.js';
 import {
   BooleanSchema,
@@ -56,10 +55,14 @@ const EMAIL_RE =
 
 const UUID_ALL_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const UUID_VERSION_RES = Object.freeze({
+  '1': /^[0-9a-f]{8}-[0-9a-f]{4}-1[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+  '2': /^[0-9a-f]{8}-[0-9a-f]{4}-2[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
   '3': /^[0-9a-f]{8}-[0-9a-f]{4}-3[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
   '4': /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
   '5': /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+  '6': /^[0-9a-f]{8}-[0-9a-f]{4}-6[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
   '7': /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+  '8': /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
 });
 
 const TRUTHY_STRINGS = new Set(['true', '1', 'yes', 'on']);
@@ -237,6 +240,9 @@ function findNestedForbiddenKey(value, seen = new Set(), depth = 0) {
   seen.add(value);
   try {
     if (Array.isArray(value)) {
+      for (const fk of FORBIDDEN_KEYS) {
+        if (hasOwn(value, fk)) return { kind: 'forbidden_key', path: [fk] };
+      }
       for (let i = 0; i < value.length; i++) {
         const sub = findNestedForbiddenKey(value[i], seen, depth + 1);
         if (sub) return { kind: sub.kind, path: [String(i), ...sub.path] };
@@ -255,6 +261,65 @@ function findNestedForbiddenKey(value, seen = new Set(), depth = 0) {
   } finally {
     seen.delete(value);
   }
+}
+
+/**
+ * Deeply clones plain objects/arrays (preserving prototypes on class instances) while
+ * stripping all own forbidden prototype-pollution keys (`__proto__`, `constructor`, `prototype`).
+ * @param {unknown} value
+ * @param {number} [depth=0]
+ * @param {Map<object, unknown>} [seen]
+ * @returns {unknown}
+ */
+function stripForbiddenKeysDeep(value, depth = 0, seen = new Map()) {
+  if (value === null || typeof value !== 'object') return value;
+  if (depth > MAX_NESTING_DEPTH) {
+    throw new SchemaValidationError([
+      {
+        path: [],
+        code: 'max_depth',
+        message: `Maximum nesting depth (${MAX_NESTING_DEPTH}) exceeded`,
+      },
+    ]);
+  }
+  if (seen.has(value)) return seen.get(value);
+  if (
+    value instanceof Date ||
+    value instanceof RegExp ||
+    value instanceof Map ||
+    value instanceof Set ||
+    value instanceof WeakMap ||
+    value instanceof WeakSet ||
+    value instanceof Error ||
+    value instanceof Promise ||
+    ArrayBuffer.isView(value) ||
+    value instanceof ArrayBuffer
+  ) {
+    return value;
+  }
+  if (typeof URL !== 'undefined' && value instanceof URL) return value;
+  if (typeof URLSearchParams !== 'undefined' && value instanceof URLSearchParams) return value;
+
+  if (Array.isArray(value)) {
+    /** @type {unknown[]} */
+    const out = [];
+    seen.set(value, out);
+    for (let i = 0; i < value.length; i++) {
+      out.push(stripForbiddenKeysDeep(value[i], depth + 1, seen));
+    }
+    return out;
+  }
+
+  const proto = Object.getPrototypeOf(value);
+  /** @type {Record<string, unknown>} */
+  const out = proto === Object.prototype ? {} : Object.create(proto);
+  seen.set(value, out);
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (isForbiddenKey(key)) continue;
+    if (!Object.prototype.propertyIsEnumerable.call(value, key)) continue;
+    defineSafeProperty(out, key, stripForbiddenKeysDeep(/** @type {any} */ (value)[key], depth + 1, seen));
+  }
+  return out;
 }
 
 /**
@@ -301,6 +366,7 @@ function isValidEmail(val) {
 const URL_UNSAFE_CHARS_RE = /[\s\x00-\x1f\x7f]/;
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const HOST_PORT_RE = /^(?:localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+):\d+(?:[/?#]|$)/i;
+const URL_TLD_RE = /^(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$/i;
 
 /**
  * Safe URL validator defaulting to `http:` / `https:` (blocking `javascript:`, `data:`, `file:`).
@@ -338,16 +404,23 @@ function isValidSafeUrl(val, opts = {}) {
     return false;
   }
   const proto = parsed.protocol.toLowerCase();
-  if (hasExplicitScheme && !allowedProtocols.includes(proto)) {
+  if (!allowedProtocols.includes(proto)) {
     return false;
   }
   if ((proto === 'http:' || proto === 'https:') && !parsed.hostname) {
     return false;
   }
   if (opts.require_tld === true) {
+    if (parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')) {
+      return false;
+    }
     const host = parsed.hostname.endsWith('.') ? parsed.hostname.slice(0, -1) : parsed.hostname;
     const parts = host.split('.');
-    if (parts.length < 2 || parts.some((p) => p.length === 0) || parts[parts.length - 1].length < 2) {
+    if (
+      parts.length < 2 ||
+      parts.some((p) => p.length === 0) ||
+      !URL_TLD_RE.test(parts[parts.length - 1])
+    ) {
       return false;
     }
   }
@@ -558,6 +631,20 @@ function getResolvedClassMeta(ctor) {
           validateNested: src.validateNested ? { ...src.validateNested } : null,
         };
       } else {
+        const hasUnconditionalDefined =
+          src.defined &&
+          (src.definedEntries.length === 0 ||
+            src.definedEntries.some((e) => !e.groups || e.groups.length === 0 || e.always));
+        const hasUnconditionalOptional =
+          src.optional &&
+          !hasUnconditionalDefined &&
+          (src.optionalEntries.length === 0 ||
+            src.optionalEntries.some((e) => !e.groups || e.groups.length === 0 || e.always));
+        if (hasUnconditionalOptional) {
+          existing.defined = false;
+          existing.definedEntries = [];
+          existing.rules = existing.rules.filter((r) => r.kind !== 'isDefined');
+        }
         existing.rules = existing.rules.concat(src.rules);
         existing.transforms = existing.transforms.concat(src.transforms);
         if (src.typeFn) existing.typeFn = src.typeFn;
@@ -587,7 +674,7 @@ function getResolvedClassMeta(ctor) {
               always: e.always,
             })),
           );
-          if (src.definedEntries.some((e) => !e.groups || e.groups.length === 0 || e.always)) {
+          if (hasUnconditionalDefined) {
             existing.optional = false;
             existing.optionalEntries = [];
           }
@@ -624,6 +711,44 @@ function getResolvedClassMeta(ctor) {
     exposeClass,
     propertyNames: Object.keys(properties),
   };
+}
+
+/**
+ * Checks whether class-level `@Exclude()` applies during plain-to-class hydration & validation.
+ * @param {{ excludeClass: boolean, excludeClassToPlainOnly: boolean, excludeClassToClassOnly: boolean }} resolved
+ * @returns {boolean}
+ */
+function isClassExcludedForClass(resolved) {
+  return Boolean(
+    resolved.excludeClass && (!resolved.excludeClassToPlainOnly || resolved.excludeClassToClassOnly),
+  );
+}
+
+/**
+ * Checks whether a DTO property is excluded from plain-to-class hydration, schema compilation,
+ * whitelist allowance, and class validation under the given `activeGroups`.
+ * @param {ReturnType<typeof getResolvedClassMeta>} resolved
+ * @param {string} propName
+ * @param {readonly string[] | undefined} activeGroups
+ * @returns {boolean}
+ */
+function isPropertyExcludedForClass(resolved, propName, activeGroups) {
+  const pm = resolved.properties[propName];
+  if (!pm) return true;
+  if (
+    pm.exclude &&
+    (!pm.excludeToPlainOnly || pm.excludeToClassOnly) &&
+    matchesGroups(pm.excludeGroups, false, activeGroups)
+  ) {
+    return true;
+  }
+  if (isClassExcludedForClass(resolved)) {
+    if (!pm.expose) return true;
+    if (pm.exposeGroups && !matchesGroups(pm.exposeGroups, false, activeGroups)) return true;
+  } else if (pm.expose && pm.exposeGroups && !matchesGroups(pm.exposeGroups, false, activeGroups)) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -1025,6 +1150,11 @@ export function IsUUID(...args) {
     return;
   }
   const version = typeof args[0] === 'string' || typeof args[0] === 'number' ? String(args[0]) : 'all';
+  if (version !== 'all' && !Object.prototype.hasOwnProperty.call(UUID_VERSION_RES, version)) {
+    throw new RangeError(
+      `@IsUUID() unsupported UUID version "${version}". Expected "1".."8" or "all"`,
+    );
+  }
   const opts =
     typeof args[0] === 'object' && args[0] !== null
       ? args[0]
@@ -1041,10 +1171,16 @@ export function IsUUID(...args) {
  * @param {ValidationDecoratorOptions} opts
  */
 function registerIsUuid(target, propertyKey, version, opts) {
-  const re =
-    version !== 'all' && Object.prototype.hasOwnProperty.call(UUID_VERSION_RES, version)
-      ? /** @type {Record<string, RegExp>} */ (UUID_VERSION_RES)[version]
-      : UUID_ALL_RE;
+  let re;
+  if (version === 'all') {
+    re = UUID_ALL_RE;
+  } else if (Object.prototype.hasOwnProperty.call(UUID_VERSION_RES, version)) {
+    re = /** @type {Record<string, RegExp>} */ (UUID_VERSION_RES)[version];
+  } else {
+    throw new RangeError(
+      `@IsUUID() unsupported UUID version "${version}". Expected "1".."8" or "all"`,
+    );
+  }
   addRule(target, propertyKey, {
     name: 'isUuid',
     kind: 'isUuid',
@@ -1565,26 +1701,28 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
 
   const whitelist = Boolean(opts.whitelist || opts.forbidNonWhitelisted);
   const forbidNonWhitelisted = Boolean(opts.forbidNonWhitelisted);
+  const preserveExtraneousForValidation = Boolean(opts.preserveExtraneousForValidation);
   const activeGroups = opts.groups;
   const allowedProps = opts.allowedProperties instanceof Set ? opts.allowedProperties : null;
   const extraKeys = opts.extraKeys instanceof Set ? opts.extraKeys : null;
   const dtoPropList = allowedProps
     ? resolved.propertyNames.filter((p) => allowedProps.has(p))
     : resolved.propertyNames;
+  const activeDtoProps = dtoPropList.filter((p) => !isPropertyExcludedForClass(resolved, p, activeGroups));
 
   // Build map from exposeName -> propertyName so renamed incoming keys work too
   /** @type {Map<string, string>} */
   const aliasToProp = new Map();
-  for (const propName of dtoPropList) {
+  for (const propName of activeDtoProps) {
     const pm = resolved.properties[propName];
     if (pm.exposeName) {
       aliasToProp.set(pm.exposeName, propName);
     }
   }
 
-  // Whitelisted keys are strictly decorated DTO properties (and their @Expose({ name }) aliases)
-  // — undecorated class fields are never mass-assignable when whitelist is enabled.
-  const allowedKeys = new Set(dtoPropList);
+  // Whitelisted keys are strictly active (non-excluded) decorated DTO properties
+  // (and their @Expose({ name }) aliases) — excluded and undecorated fields are never mass-assignable.
+  const allowedKeys = new Set(activeDtoProps);
   for (const alias of aliasToProp.keys()) {
     allowedKeys.add(alias);
   }
@@ -1595,40 +1733,70 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
   // Build a prototype-pollution-free plain view for @Transform({ obj })
   /** @type {Record<string, unknown>} */
   const safePlain = {};
-  /** @type {string[]} */
-  const extraneousKeys = [];
+  /** @type {import('./errors.js').SchemaIssue[]} */
+  const strictIssues = [];
   for (const key of Object.getOwnPropertyNames(plain)) {
     if (isForbiddenKey(key)) {
       if (forbidNonWhitelisted) {
-        extraneousKeys.push(key);
+        strictIssues.push({
+          path: path.concat(key),
+          code: 'forbidden_key',
+          message: `Forbidden property key "${key}" is not allowed`,
+        });
       }
       continue;
     }
     if (!Object.prototype.propertyIsEnumerable.call(plain, key)) continue;
-    defineSafeProperty(safePlain, key, plain[key]);
-    if (!allowedKeys.has(key)) {
-      extraneousKeys.push(key);
+    let rawVal = /** @type {any} */ (plain)[key];
+    if (!opts.skipNestedForbiddenCheck && rawVal !== null && typeof rawVal === 'object') {
+      const scan = findNestedForbiddenKey(rawVal, new Set(), depth + 1);
+      if (scan) {
+        if (scan.kind === 'max_depth') {
+          throw new SchemaValidationError([
+            {
+              path: path.concat(key, ...scan.path),
+              code: 'max_depth',
+              message: `Maximum nesting depth (${MAX_NESTING_DEPTH}) exceeded`,
+            },
+          ]);
+        }
+        if (forbidNonWhitelisted) {
+          const badKey = scan.path[scan.path.length - 1];
+          strictIssues.push({
+            path: path.concat(key, ...scan.path),
+            code: 'forbidden_key',
+            message: `Forbidden property key "${badKey}" is not allowed`,
+          });
+        } else {
+          rawVal = stripForbiddenKeysDeep(rawVal, depth + 1);
+        }
+      }
+    }
+    defineSafeProperty(safePlain, key, rawVal);
+    if (!allowedKeys.has(key) && forbidNonWhitelisted) {
+      strictIssues.push({
+        path: path.concat(key),
+        code: 'whitelistValidation',
+        message: `property ${key} should not exist`,
+      });
     }
   }
 
-  if (forbidNonWhitelisted && extraneousKeys.length > 0) {
-    throw new SchemaValidationError(
-      extraneousKeys.map((k) => ({
-        path: path.concat(k),
-        code: isForbiddenKey(k) ? 'forbidden_key' : 'whitelistValidation',
-        message: isForbiddenKey(k)
-          ? `Forbidden property key "${k}" is not allowed`
-          : `property ${k} should not exist`,
-      })),
-    );
+  if (forbidNonWhitelisted && strictIssues.length > 0) {
+    throw new SchemaValidationError(strictIssues);
   }
 
-  const excludeClassForClass = Boolean(
-    resolved.excludeClass && (!resolved.excludeClassToPlainOnly || resolved.excludeClassToClassOnly),
-  );
+  const excludeClassForClass = isClassExcludedForClass(resolved);
 
-  // Copy non-decorated properties when whitelist is false and class is not excluded
-  if (!whitelist && !excludeClassForClass) {
+  // Preserve extraneous keys when hydrating a nested plain object for forbidNonWhitelisted validation
+  // (even when the child DTO class has class-level @Exclude()), or copy non-decorated keys when not whitelisting.
+  if (preserveExtraneousForValidation) {
+    for (const key of Object.keys(safePlain)) {
+      if (!allowedKeys.has(key)) {
+        defineSafeProperty(/** @type {any} */ (instance), key, safePlain[key]);
+      }
+    }
+  } else if (!whitelist && !excludeClassForClass) {
     for (const key of Object.keys(safePlain)) {
       if (!hasOwn(resolved.properties, key) && !aliasToProp.has(key)) {
         defineSafeProperty(/** @type {any} */ (instance), key, safePlain[key]);
@@ -1637,21 +1805,8 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
   }
 
   // Process all active DTO properties
-  for (const propName of dtoPropList) {
+  for (const propName of activeDtoProps) {
     const pm = resolved.properties[propName];
-    if (
-      pm.exclude &&
-      (!pm.excludeToPlainOnly || pm.excludeToClassOnly) &&
-      matchesGroups(pm.excludeGroups, false, activeGroups)
-    ) {
-      continue;
-    }
-    if (excludeClassForClass) {
-      if (!pm.expose) continue;
-      if (pm.exposeGroups && !matchesGroups(pm.exposeGroups, false, activeGroups)) continue;
-    } else if (pm.expose && pm.exposeGroups && !matchesGroups(pm.exposeGroups, false, activeGroups)) {
-      continue;
-    }
 
     const sourceKey =
       hasOwn(safePlain, propName)
@@ -1766,7 +1921,8 @@ function instanceToPlainInternal(value, options, activeAncestors, depth) {
     }
   }
 
-  const ctor = value.constructor;
+  const proto = Object.getPrototypeOf(value);
+  const ctor = proto ? proto.constructor : undefined;
   const hasMeta = typeof ctor === 'function' && isDtoClass(ctor);
   const resolved = hasMeta ? getResolvedClassMeta(ctor) : null;
   const excludeClassForPlain = Boolean(
@@ -1857,6 +2013,107 @@ export class ClassValidationError {
 }
 
 /**
+ * Recursively collects `ClassValidationError` trees for own/nested forbidden prototype-pollution keys
+ * or excessive nesting depth inside arbitrary plain objects/arrays.
+ * @param {unknown} value
+ * @param {Set<unknown>} seen
+ * @param {number} depth
+ * @returns {ClassValidationError[]}
+ */
+function collectNestedForbiddenErrors(value, seen, depth) {
+  if (value === null || typeof value !== 'object') return [];
+  if (depth > MAX_NESTING_DEPTH) {
+    return [
+      new ClassValidationError({
+        property: '',
+        value,
+        constraints: { maxDepth: `Maximum validation nesting depth (${MAX_NESTING_DEPTH}) exceeded` },
+      }),
+    ];
+  }
+  if (seen.has(value)) return [];
+
+  /** @type {ClassValidationError[]} */
+  const found = [];
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+    for (const fk of FORBIDDEN_KEYS) {
+      if (hasOwn(value, fk)) {
+        found.push(
+          new ClassValidationError({
+            target: value,
+            property: fk,
+            value: /** @type {any} */ (value)[fk],
+            constraints: { forbidden_key: `Forbidden property key "${fk}" is not allowed` },
+          }),
+        );
+      }
+    }
+    return found;
+  }
+
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (const fk of FORBIDDEN_KEYS) {
+        if (hasOwn(value, fk)) {
+          found.push(
+            new ClassValidationError({
+              target: value,
+              property: fk,
+              value: /** @type {any} */ (value)[fk],
+              constraints: { forbidden_key: `Forbidden property key "${fk}" is not allowed` },
+            }),
+          );
+        }
+      }
+      for (let i = 0; i < value.length; i++) {
+        const sub = collectNestedForbiddenErrors(value[i], seen, depth + 1);
+        if (sub.length > 0) {
+          found.push(
+            new ClassValidationError({
+              target: value,
+              property: String(i),
+              value: value[i],
+              children: sub,
+            }),
+          );
+        }
+      }
+      return found;
+    }
+
+    for (const key of Object.getOwnPropertyNames(value)) {
+      if (isForbiddenKey(key)) {
+        found.push(
+          new ClassValidationError({
+            target: value,
+            property: key,
+            value: /** @type {any} */ (value)[key],
+            constraints: { forbidden_key: `Forbidden property key "${key}" is not allowed` },
+          }),
+        );
+        continue;
+      }
+      if (!Object.prototype.propertyIsEnumerable.call(value, key)) continue;
+      const sub = collectNestedForbiddenErrors(/** @type {any} */ (value)[key], seen, depth + 1);
+      if (sub.length > 0) {
+        found.push(
+          new ClassValidationError({
+            target: value,
+            property: key,
+            value: /** @type {any} */ (value)[key],
+            children: sub,
+          }),
+        );
+      }
+    }
+    return found;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
  * Internal recursive validation of a DTO instance.
  * @param {any} instance
  * @param {{
@@ -1894,7 +2151,8 @@ function validateInstanceInternal(instance, opts, seen, depth) {
   }
   seen.add(instance);
   try {
-    const ctor = instance.constructor;
+    const proto = Object.getPrototypeOf(instance);
+    const ctor = proto ? proto.constructor : undefined;
     const resolved = typeof ctor === 'function' ? getResolvedClassMeta(ctor) : null;
     /** @type {ClassValidationError[]} */
     const errors = [];
@@ -1914,6 +2172,20 @@ function validateInstanceInternal(instance, opts, seen, depth) {
     }
 
     if (!resolved) {
+      for (const key of Object.keys(instance)) {
+        if (isForbiddenKey(key)) continue;
+        const sub = collectNestedForbiddenErrors(instance[key], seen, depth + 1);
+        if (sub.length > 0) {
+          errors.push(
+            new ClassValidationError({
+              target: instance,
+              property: key,
+              value: instance[key],
+              children: sub,
+            }),
+          );
+        }
+      }
       return errors;
     }
 
@@ -1928,15 +2200,40 @@ function validateInstanceInternal(instance, opts, seen, depth) {
     const dtoPropList = allowedProps
       ? resolved.propertyNames.filter((p) => allowedProps.has(p))
       : resolved.propertyNames;
+    const activeDtoProps = dtoPropList.filter((p) => !isPropertyExcludedForClass(resolved, p, activeGroups));
+    const activeDtoPropSet = new Set(activeDtoProps);
+
+    // Scan own enumerable non-active properties for nested forbidden keys before optional whitelist stripping
+    for (const key of Object.keys(instance)) {
+      if (isForbiddenKey(key) || activeDtoPropSet.has(key)) continue;
+      const val = instance[key];
+      if (val !== null && typeof val === 'object') {
+        const sub = collectNestedForbiddenErrors(val, seen, depth + 1);
+        if (sub.length > 0) {
+          errors.push(
+            new ClassValidationError({
+              target: instance,
+              property: key,
+              value: val,
+              children: sub,
+            }),
+          );
+        }
+      }
+    }
 
     if (!opts.skipRootWhitelistCheck && (opts.whitelist || opts.forbidNonWhitelisted)) {
-      const allowed = new Set(dtoPropList);
+      const allowed = new Set(activeDtoProps);
       if (extraKeys) {
         for (const ek of extraKeys) allowed.add(ek);
       }
       for (const key of Object.keys(instance)) {
         if (isForbiddenKey(key)) continue;
         if (!allowed.has(key)) {
+          // Skip uninitialized `undefined` class fields declared on the DTO (e.g. excluded/group-filtered properties)
+          if (hasOwn(resolved.properties, key) && instance[key] === undefined) {
+            continue;
+          }
           if (opts.forbidNonWhitelisted) {
             errors.push(
               new ClassValidationError({
@@ -1954,7 +2251,7 @@ function validateInstanceInternal(instance, opts, seen, depth) {
     }
 
     const nestedHydrateOpts = {
-      whitelist: Boolean(opts.whitelist && !opts.forbidNonWhitelisted),
+      whitelist: Boolean(opts.whitelist || opts.forbidNonWhitelisted),
       forbidNonWhitelisted: false,
       groups: activeGroups,
       skipNestedDtoHydration: true,
@@ -1968,46 +2265,69 @@ function validateInstanceInternal(instance, opts, seen, depth) {
       stopAtFirstError: opts.stopAtFirstError,
     };
 
+    const hydratedChildValidateOpts = {
+      ...childValidateOpts,
+      skipRootWhitelistCheck: true,
+    };
+
     /**
-     * Scans a nested plain object for own forbidden prototype-pollution keys and,
-     * when `whitelist` is enabled without `forbidNonWhitelisted`, strips non-whitelisted keys in place.
+     * Scans a nested plain object recursively for forbidden prototype-pollution keys and
+     * enforces `forbidNonWhitelisted` / `whitelist` against the target DTO's active (non-excluded) keys.
      * @param {any} rawObj
      * @param {Function} ExpectedCtor
      * @returns {ClassValidationError[]}
      */
     const inspectNestedPlainObject = (rawObj, ExpectedCtor) => {
-      /** @type {ClassValidationError[]} */
-      const forbiddenErrors = [];
-      for (const k of Object.getOwnPropertyNames(rawObj)) {
-        if (isForbiddenKey(k)) {
-          forbiddenErrors.push(
-            new ClassValidationError({
-              target: rawObj,
-              property: k,
-              value: rawObj[k],
-              constraints: { forbidden_key: `Forbidden property key "${k}" is not allowed` },
-            }),
-          );
-        }
-      }
-      if (opts.whitelist && !opts.forbidNonWhitelisted) {
+      const nestedErrors = collectNestedForbiddenErrors(rawObj, seen, depth + 1);
+      if (opts.whitelist || opts.forbidNonWhitelisted) {
         const childResolved = getResolvedClassMeta(ExpectedCtor);
-        const childAllowed = new Set(childResolved.propertyNames);
+        const childAllowed = new Set();
         for (const p of childResolved.propertyNames) {
+          if (isPropertyExcludedForClass(childResolved, p, activeGroups)) continue;
+          childAllowed.add(p);
           const alias = childResolved.properties[p]?.exposeName;
           if (alias) childAllowed.add(alias);
         }
         for (const k of Object.keys(rawObj)) {
           if (isForbiddenKey(k)) continue;
           if (!childAllowed.has(k)) {
-            delete rawObj[k];
+            if (opts.forbidNonWhitelisted) {
+              nestedErrors.push(
+                new ClassValidationError({
+                  target: rawObj,
+                  property: k,
+                  value: rawObj[k],
+                  constraints: { whitelistValidation: `property ${k} should not exist` },
+                }),
+              );
+            } else if (opts.whitelist) {
+              delete rawObj[k];
+            }
           }
         }
       }
-      return forbiddenErrors;
+      return nestedErrors;
     };
 
-    for (const propName of dtoPropList) {
+    /**
+     * Hydrates a nested plain object for validation, gracefully absorbing max_depth errors
+     * already reported by `inspectNestedPlainObject`.
+     * @param {any} ExpectedCtor
+     * @param {any} rawObj
+     * @returns {any}
+     */
+    const hydrateNestedForValidation = (ExpectedCtor, rawObj) => {
+      try {
+        return plainToInstanceInternal(ExpectedCtor, rawObj, nestedHydrateOpts, depth + 1);
+      } catch (err) {
+        if (err instanceof SchemaValidationError) {
+          return new ExpectedCtor();
+        }
+        throw err;
+      }
+    };
+
+    for (const propName of activeDtoProps) {
       const pm = resolved.properties[propName];
       const value = instance[propName];
 
@@ -2071,12 +2391,14 @@ function validateInstanceInternal(instance, opts, seen, depth) {
         }
       }
 
-      // Handle @ValidateNested()
-      if (
+      const ranValidateNested = Boolean(
         pm.validateNested &&
-        matchesGroups(pm.validateNested.groups, pm.validateNested.always, activeGroups)
-      ) {
-        const vn = pm.validateNested;
+        matchesGroups(pm.validateNested.groups, pm.validateNested.always, activeGroups),
+      );
+
+      // Handle @ValidateNested()
+      if (ranValidateNested) {
+        const vn = /** @type {NonNullable<PropertyMeta['validateNested']>} */ (pm.validateNested);
         const ExpectedCtor = pm.typeFn ? pm.typeFn() : null;
 
         if (vn.each) {
@@ -2085,10 +2407,31 @@ function validateInstanceInternal(instance, opts, seen, depth) {
               typeof vn.message === 'string'
                 ? vn.message
                 : `${propName} must be an array of nested objects`;
+            if (value !== null && typeof value === 'object') {
+              for (const fe of collectNestedForbiddenErrors(value, seen, depth + 1)) {
+                children.push(fe);
+              }
+            }
           } else {
+            for (const fk of FORBIDDEN_KEYS) {
+              if (hasOwn(value, fk)) {
+                children.push(
+                  new ClassValidationError({
+                    target: value,
+                    property: fk,
+                    value: /** @type {any} */ (value)[fk],
+                    constraints: { forbidden_key: `Forbidden property key "${fk}" is not allowed` },
+                  }),
+                );
+              }
+            }
             for (let i = 0; i < value.length; i++) {
               const elem = value[i];
               if (!isDtoOrPlainObject(elem)) {
+                const elemForbidden =
+                  elem !== null && typeof elem === 'object'
+                    ? collectNestedForbiddenErrors(elem, seen, depth + 1)
+                    : [];
                 children.push(
                   new ClassValidationError({
                     target: instance,
@@ -2100,6 +2443,7 @@ function validateInstanceInternal(instance, opts, seen, depth) {
                           ? vn.message
                           : `each value in nested property ${propName} must be an object`,
                     },
+                    children: elemForbidden,
                   }),
                 );
                 continue;
@@ -2107,11 +2451,16 @@ function validateInstanceInternal(instance, opts, seen, depth) {
               const needsHydrate = Boolean(ExpectedCtor && isDtoClass(ExpectedCtor) && !(elem instanceof ExpectedCtor));
               const forbiddenErrors = needsHydrate ? inspectNestedPlainObject(elem, ExpectedCtor) : [];
               const targetElem = needsHydrate
-                ? plainToInstanceInternal(ExpectedCtor, elem, nestedHydrateOpts, depth + 1)
+                ? hydrateNestedForValidation(ExpectedCtor, elem)
                 : elem;
               const elemErrors = [
                 ...forbiddenErrors,
-                ...validateInstanceInternal(targetElem, childValidateOpts, seen, depth + 1),
+                ...validateInstanceInternal(
+                  targetElem,
+                  needsHydrate ? hydratedChildValidateOpts : childValidateOpts,
+                  seen,
+                  depth + 1,
+                ),
               ];
               if (elemErrors.length > 0) {
                 children.push(
@@ -2131,20 +2480,36 @@ function validateInstanceInternal(instance, opts, seen, depth) {
               typeof vn.message === 'string'
                 ? vn.message
                 : `nested property ${propName} must be an object`;
+            if (value !== null && typeof value === 'object') {
+              for (const fe of collectNestedForbiddenErrors(value, seen, depth + 1)) {
+                children.push(fe);
+              }
+            }
           } else {
             const needsHydrate = Boolean(ExpectedCtor && isDtoClass(ExpectedCtor) && !(value instanceof ExpectedCtor));
             const forbiddenErrors = needsHydrate ? inspectNestedPlainObject(value, ExpectedCtor) : [];
             const targetObj = needsHydrate
-              ? plainToInstanceInternal(ExpectedCtor, value, nestedHydrateOpts, depth + 1)
+              ? hydrateNestedForValidation(ExpectedCtor, value)
               : value;
             for (const fe of forbiddenErrors) {
               children.push(fe);
             }
-            const nestedErrors = validateInstanceInternal(targetObj, childValidateOpts, seen, depth + 1);
+            const nestedErrors = validateInstanceInternal(
+              targetObj,
+              needsHydrate ? hydratedChildValidateOpts : childValidateOpts,
+              seen,
+              depth + 1,
+            );
             for (const ne of nestedErrors) {
               children.push(ne);
             }
           }
+        }
+      } else if (value !== null && typeof value === 'object') {
+        // Scan nested plain objects/arrays on non-@ValidateNested fields (e.g., @IsObject(), @IsArray())
+        const nestedForbidden = collectNestedForbiddenErrors(value, seen, depth + 1);
+        for (const fe of nestedForbidden) {
+          children.push(fe);
         }
       }
 
@@ -2460,21 +2825,17 @@ function normalizeClassKeySelection(keysOrMask) {
 }
 
 /**
- * Recursively removes `OptionalSchema` wrappers, including through `NullableSchema`.
- * @param {BaseSchema<any, any>} schema
- * @returns {BaseSchema<any, any>}
+ * Resolves a key selection (which may contain either JS property names or `@Expose({ name })` aliases)
+ * against a shape key using the class's resolved metadata.
+ * @param {Set<string>} selected
+ * @param {string} shapeKey
+ * @param {ReturnType<typeof getResolvedClassMeta>} resolved
+ * @returns {boolean}
  */
-function unwrapClassOptional(schema) {
-  if (schema instanceof OptionalSchema) {
-    return unwrapClassOptional(schema.unwrap());
-  }
-  if (schema instanceof NullableSchema) {
-    const inner = unwrapClassOptional(schema.unwrap());
-    return inner === schema.unwrap()
-      ? schema
-      : new NullableSchema(inner, cloneMeta(schema._meta));
-  }
-  return schema;
+function matchesSelectedShapeKey(selected, shapeKey, resolved) {
+  if (selected.has(shapeKey)) return true;
+  const alias = resolved.properties[shapeKey]?.exposeName;
+  return Boolean(alias && selected.has(alias));
 }
 
 /**
@@ -2588,7 +2949,7 @@ export class ClassObjectSchema extends ObjectSchema {
     const nextShape = {};
     for (const key of Object.keys(this.shape)) {
       const field = this.shape[key];
-      const shouldWrap = selected === null || selected.has(key);
+      const shouldWrap = selected === null || matchesSelectedShapeKey(selected, key, resolved);
       defineSafeProperty(
         nextShape,
         key,
@@ -2652,8 +3013,8 @@ export class ClassObjectSchema extends ObjectSchema {
     const nextShape = {};
     for (const key of Object.keys(this.shape)) {
       let field = this.shape[key];
-      if (selected === null || selected.has(key)) {
-        field = unwrapClassOptional(field);
+      if (selected === null || matchesSelectedShapeKey(selected, key, resolved)) {
+        field = unwrapOptional(field);
       }
       defineSafeProperty(nextShape, key, field);
     }
@@ -2665,7 +3026,7 @@ export class ClassObjectSchema extends ObjectSchema {
       for (const key of Object.keys(this._extraShape)) {
         let field = this._extraShape[key];
         if (selected === null || selected.has(key)) {
-          field = unwrapClassOptional(field);
+          field = unwrapOptional(field);
         }
         defineSafeProperty(nextExtra, key, field);
       }
@@ -2710,7 +3071,9 @@ export class ClassObjectSchema extends ObjectSchema {
     /** @type {Record<string, BaseSchema<any, any>>} */
     const nextShape = {};
     for (const key of Object.keys(this.shape)) {
-      if (selected.has(key)) defineSafeProperty(nextShape, key, this.shape[key]);
+      if (matchesSelectedShapeKey(selected, key, resolved)) {
+        defineSafeProperty(nextShape, key, this.shape[key]);
+      }
     }
     /** @type {Record<string, BaseSchema<any, any>> | null} */
     let nextExtra = null;
@@ -2761,7 +3124,9 @@ export class ClassObjectSchema extends ObjectSchema {
     /** @type {Record<string, BaseSchema<any, any>>} */
     const nextShape = {};
     for (const key of Object.keys(this.shape)) {
-      if (!omitted.has(key)) defineSafeProperty(nextShape, key, this.shape[key]);
+      if (!matchesSelectedShapeKey(omitted, key, resolved)) {
+        defineSafeProperty(nextShape, key, this.shape[key]);
+      }
     }
     /** @type {Record<string, BaseSchema<any, any>> | null} */
     let nextExtra = null;
@@ -2884,6 +3249,7 @@ export class ClassObjectSchema extends ObjectSchema {
         {
           whitelist: isStrip || isStrict,
           forbidNonWhitelisted: isStrict,
+          skipNestedForbiddenCheck: true,
           groups: this._groups,
           partial: this._partial,
           partialProperties: this._partialProps,
@@ -2974,6 +3340,7 @@ function compileClassSchemaInternal(DtoClass, opts, building) {
   /** @type {Record<string, BaseSchema<any, any>>} */
   const shape = {};
   for (const propName of resolved.propertyNames) {
+    if (isPropertyExcludedForClass(resolved, propName, opts.groups)) continue;
     defineSafeProperty(shape, propName, buildFieldSchema(resolved.properties[propName], building, opts));
   }
 

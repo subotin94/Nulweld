@@ -1089,5 +1089,107 @@ describe('@nulweld/schema — Regression Tests (Verifier Audit Fixes)', () => {
     assert.equal('prefixItems' in emptyRestTupleJs, false);
     assert.deepEqual(emptyRestTupleJs, { type: 'array', minItems: 0, items: { type: 'string' } });
   });
+
+  it('hardens url() TLD/protocol checks, unwrapOptional through wrappers, UnionSchema optional/nullable, intersection depth/cycle guards, and min/max bound intersections', () => {
+    // 1. url() require_tld rejects IPv4 & IPv6 literals, accepts ASCII & punycode TLDs
+    const tldUrl = s.string().url({ require_tld: true });
+    assert.equal(tldUrl.safeParse('http://169.254.169.254/latest/meta-data/').ok, false);
+    assert.equal(tldUrl.safeParse('http://127.0.0.1:8080/').ok, false);
+    assert.equal(tldUrl.safeParse('http://[::1]/').ok, false);
+    assert.equal(tldUrl.safeParse('https://example.xn--p1ai/path').ok, true);
+    assert.equal(tldUrl.safeParse('https://example.com/path').ok, true);
+
+    // url() with require_protocol: false still validates allowed protocols
+    const httpsNoProto = s.string().url({ protocols: ['https'], require_protocol: false });
+    assert.equal(httpsNoProto.safeParse('https://example.com').ok, true);
+    assert.equal(httpsNoProto.safeParse('example.com').ok, false);
+    assert.equal(httpsNoProto.safeParse('http://example.com').ok, false);
+
+    // 2. unwrapOptional recurses through RefineSchema, SuperRefineSchema, TransformSchema, PipelineSchema
+    const WrappedObj = s.object({
+      refined: s.string().optional().refine((v) => v !== 'bad'),
+      transformed: s.string().optional().transform((v) => (v ? v.toUpperCase() : v)),
+      piped: s.string().optional().pipe(s.string().optional()),
+    });
+    const RequiredWrapped = WrappedObj.required();
+    assert.equal(RequiredWrapped.shape.refined.isOptional(), false);
+    assert.equal(RequiredWrapped.shape.transformed.isOptional(), false);
+    assert.equal(RequiredWrapped.shape.piped.isOptional(), false);
+    assert.equal(RequiredWrapped.safeParse({}).ok, false);
+    assert.deepEqual(RequiredWrapped.parse({ refined: 'ok', transformed: 'hi', piped: 'yes' }), {
+      refined: 'ok',
+      transformed: 'HI',
+      piped: 'yes',
+    });
+
+    // 3. UnionSchema implements isOptional() and isNullable()
+    const optUnion = s.union([s.string(), s.void()]);
+    const nullUnion = s.union([s.string(), s.literal(null)]);
+    const strictUnion = s.union([s.string(), s.number()]);
+    assert.equal(optUnion.isOptional(), true);
+    assert.equal(optUnion.isNullable(), false);
+    assert.equal(optUnion.describeSchema().optional, true);
+    assert.equal(nullUnion.isOptional(), false);
+    assert.equal(nullUnion.isNullable(), true);
+    assert.equal(nullUnion.describeSchema().nullable, true);
+    assert.equal(strictUnion.isOptional(), false);
+    assert.equal(strictUnion.isNullable(), false);
+    const unionContainer = s.object({ a: optUnion, b: nullUnion, c: strictUnion });
+    assert.deepEqual(unionContainer.toJsonSchema().required, ['b', 'c']);
+
+    // 4. mergeIntersectionValues guards excessive depth and handles cycles without stack overflow
+    const deepA = {};
+    const deepB = {};
+    let curA = deepA;
+    let curB = deepB;
+    for (let i = 0; i < 80; i++) {
+      curA.next = {};
+      curB.next = {};
+      curA = curA.next;
+      curB = curB.next;
+    }
+    const DeepIntersection = s.intersection(
+      s.unknown().transform(() => deepA),
+      s.unknown().transform(() => deepB),
+    );
+    const deepRes = DeepIntersection.safeParse(null);
+    assert.equal(deepRes.ok, false);
+    assert.equal(deepRes.issues[0].code, 'invalid_intersection');
+
+    const cycA = { a: 1 };
+    cycA.self = cycA;
+    const cycB = { b: 2 };
+    cycB.self = cycB;
+    const CyclicIntersection = s.intersection(
+      s.unknown().transform(() => cycA),
+      s.unknown().transform(() => cycB),
+    );
+    const cycRes = CyclicIntersection.parse(null);
+    assert.equal(cycRes.a, 1);
+    assert.equal(cycRes.b, 2);
+    assert.equal(cycRes.self, cycRes);
+
+    // 5. Intersect min/max properly in BigIntSchema._describe, DateSchema._describe, and StringSchema._toJsonSchema
+    const bigDesc = s.bigint().min(10n).min(5n).nonnegative().max(20n).max(50n).describeSchema();
+    assert.equal(bigDesc.constraints.min, '10');
+    assert.equal(bigDesc.constraints.max, '20');
+
+    const dateDesc = s
+      .date()
+      .min('2026-06-01T00:00:00.000Z')
+      .min('2026-01-01T00:00:00.000Z')
+      .max('2026-08-01T00:00:00.000Z')
+      .max('2026-12-31T00:00:00.000Z')
+      .describeSchema();
+    assert.equal(dateDesc.constraints.min, '2026-06-01T00:00:00.000Z');
+    assert.equal(dateDesc.constraints.max, '2026-08-01T00:00:00.000Z');
+
+    const strJs = s.string().min(5).max(2).length(3).toJsonSchema();
+    assert.equal(strJs.minLength, 5);
+    assert.equal(strJs.maxLength, 2);
+    const strJs2 = s.string().min(2).max(10).length(5).toJsonSchema();
+    assert.equal(strJs2.minLength, 5);
+    assert.equal(strJs2.maxLength, 5);
+  });
 });
 

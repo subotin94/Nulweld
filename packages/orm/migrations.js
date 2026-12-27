@@ -7,6 +7,7 @@ import {
   buildSnapshotFromEntities,
   diffSnapshots,
 } from './schema-builder.js';
+import { resolveEntityMetadata } from './entity.js';
 import { EntityManager } from './repository.js';
 import { isSqlFragment, compileSql } from './sql-tag.js';
 import { MigrationError } from './errors.js';
@@ -664,6 +665,67 @@ function emitCreateTableLines(tbl, dialect, lines) {
  *   timestamp?: string,
  * }} options
  */
+/**
+ * Topologically orders dropped tables in reverse FK order (children before parents) so `up()`
+ * drops dependent tables safely and `down()` (reversing the array) recreates parents before children.
+ * @param {readonly string[]} tableKeys
+ * @param {Record<string, any>} prevTableMap
+ * @returns {string[]}
+ */
+function sortTablesToDrop(tableKeys, prevTableMap) {
+  const keySet = new Set(tableKeys);
+  /** @type {Set<string>} */
+  const visited = new Set();
+  /** @type {Set<string>} */
+  const visiting = new Set();
+  /** @type {string[]} */
+  const parentsFirst = [];
+
+  /** @param {string} tblKey */
+  function visit(tblKey) {
+    if (visited.has(tblKey) || visiting.has(tblKey)) return;
+    visiting.add(tblKey);
+    const tbl = Object.hasOwn(prevTableMap, tblKey) ? prevTableMap[tblKey] : null;
+    if (tbl) {
+      /** @type {Array<{ table: string, schema: string | null }>} */
+      const refs = [];
+      if (Array.isArray(tbl.foreignKeys)) {
+        for (const fk of tbl.foreignKeys) {
+          if (fk?.refTable) {
+            refs.push({ table: fk.refTable, schema: fk.refSchema ?? null });
+          }
+        }
+      }
+      if (tbl.columns && typeof tbl.columns === 'object') {
+        for (const col of Object.values(tbl.columns)) {
+          if (col?.references?.table) {
+            refs.push({ table: col.references.table, schema: col.references.schema ?? null });
+          }
+        }
+      }
+      for (const ref of refs) {
+        const candidates = [
+          ref.schema ? `${ref.schema}.${ref.table}` : ref.table,
+          tbl.schema ? `${tbl.schema}.${ref.table}` : ref.table,
+          ref.table,
+        ];
+        for (const cand of candidates) {
+          if (cand !== tblKey && keySet.has(cand)) {
+            visit(cand);
+            break;
+          }
+        }
+      }
+    }
+    visiting.delete(tblKey);
+    visited.add(tblKey);
+    parentsFirst.push(tblKey);
+  }
+
+  for (const k of tableKeys) visit(k);
+  return parentsFirst.reverse();
+}
+
 export async function generateMigration(options) {
   if (!options || !options.name) {
     throw new MigrationError('generateMigration() requires a migration `name`.');
@@ -682,7 +744,23 @@ export async function generateMigration(options) {
       if (!options.dataSource) {
         throw new MigrationError('generateMigration({ fromDb: true }) requires `dataSource`.');
       }
-      prevSnapshot = await introspectDatabase(options.dataSource.driver);
+      const extraSchemas = Array.from(
+        new Set(
+          entities
+            .map((e) => {
+              try {
+                return resolveEntityMetadata(e, namingStrategy).schema;
+              } catch {
+                return e?.schema ?? null;
+              }
+            })
+            .filter((s) => typeof s === 'string' && s.length > 0)
+        )
+      );
+      prevSnapshot = await introspectDatabase(
+        options.dataSource.driver,
+        extraSchemas.length > 0 ? { schemas: extraSchemas } : {}
+      );
     } else if (options.snapshotPath) {
       try {
         const raw = await fs.readFile(options.snapshotPath, 'utf8');
@@ -767,7 +845,30 @@ export async function generateMigration(options) {
     upLines.push(`    schema.dropColumn(${JSON.stringify(table)}, ${JSON.stringify(columnName)}${schemaOpt});`);
   }
 
-  for (const tableKey of diff.tablesToDrop) {
+  const sortedTablesToDrop = sortTablesToDrop(diff.tablesToDrop, prevTableMap);
+
+  for (const { table, schema, indexName, index } of diff.indexesToAlter ?? []) {
+    const dropSchemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
+    upLines.push(`    schema.dropIndex(${JSON.stringify(indexName)}, ${JSON.stringify(table)}${dropSchemaOpt});`);
+    /** @type {Record<string, any>} */
+    const idxOpts = {};
+    if (index.unique) idxOpts.unique = true;
+    const whereStr = serializeIndexWhere(index.where, dialect);
+    if (whereStr) idxOpts.where = whereStr;
+    if (schema) idxOpts.schema = schema;
+    const optStr = Object.keys(idxOpts).length > 0 ? `, ${JSON.stringify(idxOpts)}` : '';
+    upLines.push(
+      `    schema.addIndex(${JSON.stringify(table)}, ${JSON.stringify(index.name ?? indexName)}, ${JSON.stringify(index.columns)}${optStr});`
+    );
+  }
+
+  for (const { table, columnName, changes } of diff.columnsToAlter ?? []) {
+    upLines.push(
+      `    // TODO: alter column ${JSON.stringify(table)}.${JSON.stringify(columnName)} (${changes.join(', ')})`
+    );
+  }
+
+  for (const tableKey of sortedTablesToDrop) {
     const prevTbl = Object.hasOwn(prevTableMap, tableKey) ? prevTableMap[tableKey] : null;
     const tableName = prevTbl?.name ?? tableKey;
     const tblSchema = prevTbl?.schema ?? null;
@@ -776,10 +877,31 @@ export async function generateMigration(options) {
   }
 
   // Reverse operations for down(schema) in exact reverse order of up(schema)
-  for (const tableKey of diff.tablesToDrop.slice().reverse()) {
+  for (const tableKey of sortedTablesToDrop.slice().reverse()) {
     const prevTbl = Object.hasOwn(prevTableMap, tableKey) ? prevTableMap[tableKey] : null;
     if (prevTbl) {
       emitCreateTableLines(prevTbl, dialect, downLines);
+    }
+  }
+  for (const { table, columnName, changes } of (diff.columnsToAlter ?? []).slice().reverse()) {
+    downLines.push(
+      `    // TODO: revert column ${JSON.stringify(table)}.${JSON.stringify(columnName)} (${changes.join(', ')})`
+    );
+  }
+  for (const { table, schema, indexName, previous } of (diff.indexesToAlter ?? []).slice().reverse()) {
+    const dropSchemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
+    downLines.push(`    schema.dropIndex(${JSON.stringify(indexName)}, ${JSON.stringify(table)}${dropSchemaOpt});`);
+    if (previous) {
+      /** @type {Record<string, any>} */
+      const idxOpts = {};
+      if (previous.unique) idxOpts.unique = true;
+      const whereStr = serializeIndexWhere(previous.where, dialect);
+      if (whereStr) idxOpts.where = whereStr;
+      if (schema) idxOpts.schema = schema;
+      const optStr = Object.keys(idxOpts).length > 0 ? `, ${JSON.stringify(idxOpts)}` : '';
+      downLines.push(
+        `    schema.addIndex(${JSON.stringify(table)}, ${JSON.stringify(previous.name ?? indexName)}, ${JSON.stringify(previous.columns)}${optStr});`
+      );
     }
   }
   for (const { table, tableKey, schema, columnName } of diff.columnsToDrop.slice().reverse()) {

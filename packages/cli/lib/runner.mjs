@@ -191,6 +191,7 @@ async function executeTarget({
       projectName: project.name,
       port: opts.port ?? 4200,
       host: opts.host ?? '127.0.0.1',
+      allowedHosts: opts.allowedHosts ?? opts['allowed-hosts'] ?? [],
       proxy: opts.proxy ?? null,
       api,
       apiPort,

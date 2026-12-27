@@ -212,6 +212,7 @@ export async function startWorkspaceDev({
   targets = [],
   all = false,
   host = '127.0.0.1',
+  allowedHosts = [],
   port = undefined,
   apiPort = undefined,
   proxy = null,
@@ -519,6 +520,40 @@ export async function startWorkspaceDev({
         verbose,
         silent,
         waitForReady: true,
+        onCrash: ({ projectName: crashedName, code, signal, stderr }) => {
+          const stderrText = String(stderr || '').trim();
+          const entryRel = toPosix(path.relative(rootDir, plan.entry));
+          const exitDesc = signal ? `terminated by signal ${signal}` : `exited with code ${code}`;
+          const frame = logger.codeFrame(
+            {
+              kind: 'Backend Crash',
+              message: stderrText || `Backend "${crashedName}" ${exitDesc}`,
+              detail: stderrText || `Backend "${crashedName}" ${exitDesc}`,
+              file: entryRel,
+            },
+            {
+              filePath: plan.entry,
+              displayPath: entryRel,
+              rootDir,
+              project: crashedName,
+            },
+          );
+          const crashedSrv = runningBackendsByKey.get(plan.key);
+          for (const fe of runningFrontends) {
+            if (crashedSrv && fe.backendRef === crashedSrv) {
+              fe.broadcastError?.(frame.structured);
+            }
+          }
+          if (typeof onEvent === 'function') {
+            onEvent({
+              type: 'backend-crash',
+              projectName: crashedName,
+              code,
+              signal,
+              error: frame.structured,
+            });
+          }
+        },
       });
       runningBackends.push(srv);
       runningBackendsByKey.set(plan.key, srv);
@@ -554,6 +589,7 @@ export async function startWorkspaceDev({
         projectName: plan.name,
         port: plan.port,
         host,
+        allowedHosts,
         proxy: plan.proxy || (linkedBackend ? linkedBackend.url : null),
         api: null,
         decorators: plan.decorators,

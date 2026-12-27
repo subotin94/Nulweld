@@ -85,8 +85,13 @@ export class RcTabs extends Component {
     const props = this.props || {};
     const resolvedTabs = this._collectTabs(props);
     const resolvedActiveProp = unwrap(props.activeId);
+    const validActiveProp =
+      resolvedActiveProp !== undefined &&
+      resolvedTabs.some((t) => t.id === resolvedActiveProp && !t.disabled)
+        ? resolvedActiveProp
+        : undefined;
     const firstEnabledId = resolvedTabs.find((t) => !t.disabled)?.id ?? resolvedTabs[0]?.id ?? '';
-    this.internalId.value = resolvedActiveProp ?? firstEnabledId;
+    this.internalId.value = validActiveProp ?? firstEnabledId;
   }
 
   render() {
@@ -112,7 +117,7 @@ export class RcTabs extends Component {
       resolvedActiveProp !== undefined && (typeof onChange === 'function' || isSignalLike(activeId));
     const currentId = isControlled ? resolvedActiveProp : this.internalId.value || firstEnabledId;
     const activeTab =
-      resolvedTabs.find((t) => t.id === currentId) ??
+      resolvedTabs.find((t) => t.id === currentId && !t.disabled) ??
       resolvedTabs.find((t) => !t.disabled) ??
       resolvedTabs[0] ??
       null;
@@ -185,7 +190,7 @@ export class RcTabs extends Component {
                 role: 'tab',
                 'aria-selected': isActive ? 'true' : 'false',
                 'aria-controls': isActive ? panelDomId : undefined,
-                tabindex: isActive ? 0 : -1,
+                tabindex: isActive && !tab.disabled ? 0 : -1,
                 disabled: Boolean(tab.disabled),
                 class: cx(
                   'rc-tabs-tab',

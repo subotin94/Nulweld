@@ -199,10 +199,20 @@ function trackRead(source) {
 function reconcileDeps(consumer, nextDeps) {
   const prevDeps = consumer._deps;
   if (consumer._active) {
-    for (const source of nextDeps.keys()) {
-      if (!prevDeps.has(source)) {
-        source._addSub(consumer);
+    /** @type {Array<SignalNode<any> | ComputedNode<any>>} */
+    const addedSources = [];
+    try {
+      for (const source of nextDeps.keys()) {
+        if (!prevDeps.has(source)) {
+          source._addSub(consumer);
+          addedSources.push(source);
+        }
       }
+    } catch (err) {
+      for (let i = addedSources.length - 1; i >= 0; i--) {
+        addedSources[i]._removeSub(consumer);
+      }
+      throw err;
     }
     for (const source of prevDeps.keys()) {
       if (!nextDeps.has(source)) {
@@ -367,13 +377,8 @@ class ComputedNode {
 
   /** @returns {T} */
   get value() {
-    try {
-      this._refresh();
-    } finally {
-      if (!this._computing) {
-        trackRead(this);
-      }
-    }
+    this._refresh();
+    trackRead(this);
     if (this._hasError) {
       throw this._error;
     }
@@ -445,12 +450,14 @@ class ComputedNode {
 
     let nextValue;
     let threw = false;
+    let threwCycle = false;
     /** @type {unknown} */
     let thrownError = undefined;
     try {
       nextValue = this._fn();
     } catch (err) {
       if (err && typeof err === 'object' && /** @type {any} */ (err)[CYCLE_ERROR]) {
+        threwCycle = true;
         throw err;
       }
       threw = true;
@@ -458,7 +465,9 @@ class ComputedNode {
     } finally {
       this._computing = false;
       activeConsumer = prevConsumer;
-      reconcileDeps(this, nextDeps);
+      if (!threwCycle) {
+        reconcileDeps(this, nextDeps);
+      }
     }
 
     if (threw) {
@@ -702,21 +711,26 @@ class ReactiveScopeNode {
     activeConsumer = this;
     this._state = CLEAN;
 
+    let threw = false;
     try {
       return fn();
+    } catch (err) {
+      threw = true;
+      throw err;
     } finally {
       activeConsumer = prevConsumer;
       if (!this._disposed) {
         reconcileDeps(this, nextDeps);
-        if (this._state !== CLEAN) {
-          let needsRerun = true;
+        if (!threw) {
+          let changed = false;
           try {
-            needsRerun = hasDepsChanged(this._deps);
+            changed = hasDepsChanged(this._deps);
           } catch {
-            needsRerun = true;
+            changed = this._state !== CLEAN;
           }
-          if (needsRerun) {
+          if (changed) {
             this._state = DIRTY;
+            pendingQueue.add(this);
           } else {
             this._state = CLEAN;
             pendingQueue.delete(this);

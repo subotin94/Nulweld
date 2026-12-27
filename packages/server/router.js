@@ -182,7 +182,12 @@ export class Router {
   add(method, rawPath, routeRecord) {
     const m = String(method || 'GET').toUpperCase();
     const path = normalizePath(rawPath);
-    this._allRoutes.push({ method: m, path, route: routeRecord });
+    const allIdx = this._allRoutes.findIndex((r) => r.method === m && r.path === path);
+    if (allIdx !== -1) {
+      this._allRoutes[allIdx] = { method: m, path, route: routeRecord };
+    } else {
+      this._allRoutes.push({ method: m, path, route: routeRecord });
+    }
 
     if (requiresURLPattern(path)) {
       let list = this._patternRoutes.get(m);
@@ -190,11 +195,17 @@ export class Router {
         list = [];
         this._patternRoutes.set(m, list);
       }
-      list.push({
+      const entry = {
         pattern: createURLPattern({ pathname: path }),
         rawPath: path,
         route: routeRecord,
-      });
+      };
+      const patIdx = list.findIndex((e) => e.rawPath === path);
+      if (patIdx !== -1) {
+        list[patIdx] = entry;
+      } else {
+        list.push(entry);
+      }
       return;
     }
 

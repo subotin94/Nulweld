@@ -1331,3 +1331,260 @@ test('RcTable ignores Object.prototype properties and RcMenu focuses items on Ar
     globalThis.document = prevDoc;
   }
 });
+
+test('RcRadioGroup preserves Tab stop for wrapped <RcRadioButton> children, skips nested groups, and handles opaque wrappers (M-44)', () => {
+  // 1. Radios wrapped in nested <div>s with no checked value -> first enabled gets tabindex="0", skips nested RcRadioGroup
+  const wrappedSsr = renderToString(
+    h(
+      RcRadioGroup,
+      { name: 'outer', value: '' },
+      h('div', { class: 'row' }, h(RcRadioButton, { value: 'disabled-a', disabled: true }, 'Disabled A')),
+      h(
+        'div',
+        { class: 'row' },
+        h(
+          RcRadioGroup,
+          { name: 'inner', value: 'inner-1' },
+          h(RcRadioButton, { value: 'inner-1' }, 'Inner 1'),
+        ),
+      ),
+      h('div', { class: 'row' }, h(RcRadioButton, { value: 'first-enabled' }, 'First Enabled')),
+      h('div', { class: 'row' }, h(RcRadioButton, { value: 'second-enabled' }, 'Second Enabled')),
+    ),
+  );
+  // First enabled in outer group must have tabindex="0"; second must have tabindex="-1"
+  assert.match(wrappedSsr, /tabindex="0"[^>]*>(?:(?!<\/rc-radio-button>).)*First Enabled/);
+  assert.match(wrappedSsr, /tabindex="-1"[^>]*>(?:(?!<\/rc-radio-button>).)*Second Enabled/);
+
+  // 2. Opaque custom component wrapper (static VNode traversal finds 0 RcRadioButtons) -> enabled radios default to tabindex="0"
+  function OpaqueRadios() {
+    return h(
+      'div',
+      null,
+      h(RcRadioButton, { value: 'x' }, 'Option X'),
+      h(RcRadioButton, { value: 'y', disabled: true }, 'Option Y'),
+    );
+  }
+  const opaqueSsr = renderToString(h(RcRadioGroup, { name: 'opaque', value: '' }, h(OpaqueRadios, null)));
+  assert.match(opaqueSsr, /tabindex="0"[^>]*>(?:(?!<\/rc-radio-button>).)*Option X/);
+  assert.doesNotMatch(opaqueSsr, /tabindex="0"[^>]*>(?:(?!<\/rc-radio-button>).)*Option Y/);
+});
+
+test('RcSelect emits hidden input(s) for name prop and restores focus to trigger on Tab from searchable input', async () => {
+  // Hidden input in single and multiple modes
+  const singleSsr = renderToString(
+    h(RcSelect, {
+      name: 'country',
+      value: 'de',
+      options: [
+        { value: 'en', label: 'UK' },
+        { value: 'de', label: 'Germany' },
+      ],
+    }),
+  );
+  assert.match(singleSsr, /<input[^>]*type="hidden"[^>]*name="country"[^>]*value="de"/);
+
+  const multiSsr = renderToString(
+    h(RcSelect, {
+      name: 'tags',
+      multiple: true,
+      value: ['alpha', 'beta'],
+      options: [
+        { value: 'alpha', label: 'Alpha' },
+        { value: 'beta', label: 'Beta' },
+      ],
+    }),
+  );
+  assert.match(multiSsr, /<input[^>]*type="hidden"[^>]*name="tags"[^>]*value="alpha"/);
+  assert.match(multiSsr, /<input[^>]*type="hidden"[^>]*name="tags"[^>]*value="beta"/);
+
+  // Tab from searchable input restores focus to trigger before closing panel without preventDefault
+  const { doc, root } = createMockDOM();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  try {
+    render(
+      h(RcSelect, {
+        searchable: true,
+        value: 'en',
+        options: [
+          { value: 'en', label: 'English' },
+          { value: 'de', label: 'Deutsch' },
+        ],
+      }),
+      root,
+    );
+
+    const trigger = root.findOne((el) => el.tagName === 'RC-SELECT');
+    trigger.dispatchEvent({ type: 'click' });
+    await flush();
+    const searchInput = root.findOne((el) => el.className.includes('rc-select-search-input'));
+    assert.ok(searchInput);
+    searchInput.focus();
+    assert.equal(doc.activeElement, searchInput);
+
+    const tabNotPrevented = searchInput.dispatchEvent({ type: 'keydown', key: 'Tab' });
+    await flush();
+    assert.equal(tabNotPrevented, true, 'Tab must not preventDefault so native focus traversal continues');
+    assert.equal(root.findOne((el) => el.className.includes('rc-select-panel')), null, 'Panel must close on Tab');
+    assert.equal(
+      doc.activeElement,
+      trigger,
+      'Focus must restore to trigger before closing searchable panel instead of dropping to body/null',
+    );
+  } finally {
+    render(null, root);
+    globalThis.document = prevDoc;
+  }
+});
+
+test('RcTable skips onRowClick for combobox/option/radio/menuitem/textbox interactive roles', () => {
+  const { doc, root } = createMockDOM();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  try {
+    const clickedRows = [];
+    const roles = ['combobox', 'option', 'radio', 'menuitem', 'textbox'];
+    render(
+      h(RcTable, {
+        columns: [
+          {
+            key: 'controls',
+            label: 'Controls',
+            render: () =>
+              h(
+                'div',
+                null,
+                ...roles.map((r) => h('span', { role: r, 'data-role-probe': r }, h('em', null, r))),
+                h('span', { class: 'plain-text' }, 'Plain'),
+              ),
+          },
+        ],
+        rows: [{ id: 1 }],
+        onRowClick: (row) => clickedRows.push(row.id),
+      }),
+      root,
+    );
+
+    for (const r of roles) {
+      const probe = root.findOne((el) => el.getAttribute('data-role-probe') === r);
+      const inner = probe.findOne((el) => el.tagName === 'EM');
+      inner.dispatchEvent({ type: 'click' });
+    }
+    assert.equal(clickedRows.length, 0, 'Interactive ARIA roles inside cell must not trigger onRowClick');
+
+    root.findOne((el) => el.className === 'plain-text').dispatchEvent({ type: 'click' });
+    assert.deepEqual(clickedRows, [1]);
+  } finally {
+    render(null, root);
+    globalThis.document = prevDoc;
+  }
+});
+
+test('RcTabs ignores disabled activeId and assigns tabindex="0" to first enabled tab', () => {
+  const ssr = renderToString(
+    h(RcTabs, {
+      id: 'disabled-active-tabs',
+      activeId: 'tab-disabled',
+      tabs: [
+        { id: 'tab-disabled', label: 'Locked', disabled: true, content: 'Locked Body' },
+        { id: 'tab-open', label: 'Open', content: 'Open Body' },
+      ],
+    }),
+  );
+  assert.match(ssr, /id="disabled-active-tabs-tab-tab-open"[^>]*aria-selected="true"[^>]*tabindex="0"/);
+  assert.match(ssr, /id="disabled-active-tabs-tab-tab-disabled"[^>]*aria-selected="false"[^>]*tabindex="-1"/);
+  assert.ok(ssr.includes('Open Body'));
+
+  // When all tabs are disabled, none receives tabindex="0"
+  const allDisabledSsr = renderToString(
+    h(RcTabs, {
+      id: 'all-disabled-tabs',
+      activeId: 'd1',
+      tabs: [
+        { id: 'd1', label: 'D1', disabled: true, content: 'One' },
+        { id: 'd2', label: 'D2', disabled: true, content: 'Two' },
+      ],
+    }),
+  );
+  assert.doesNotMatch(allDisabledSsr, /tabindex="0"/);
+});
+
+test('RcAccordion filters non-object entries in items without throwing', () => {
+  const ssr = renderToString(
+    h(RcAccordion, {
+      items: /** @type {any} */ ([
+        null,
+        undefined,
+        'invalid-string',
+        123,
+        { title: 'Valid Section', content: 'Safe Content', expanded: true },
+      ]),
+    }),
+  );
+  assert.ok(ssr.includes('Valid Section'));
+  assert.ok(ssr.includes('Safe Content'));
+  assert.ok(ssr.includes('rc-accordion-item-expanded'));
+});
+
+test('RcMenu clamps overlay using numeric minWidth and propagates disabled/aria-disabled to cloned trigger', async () => {
+  // Disabled propagation on cloned VNode trigger
+  const disabledSsr = renderToString(
+    h(RcMenu, {
+      disabled: true,
+      trigger: h('button', { type: 'button', class: 'menu-trig' }, 'Actions'),
+      items: [{ label: 'Edit' }],
+    }),
+  );
+  assert.match(disabledSsr, /<button[^>]*\bdisabled\b[^>]*aria-disabled="true"/);
+
+  // Numeric minWidth passed to computeFixedOverlayStyle clamps left edge inside viewport
+  const { doc, root } = createMockDOM();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.document = doc;
+  globalThis.window = /** @type {any} */ ({
+    innerWidth: 500,
+    innerHeight: 800,
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  try {
+    render(
+      h(RcMenu, {
+        minWidth: '260px',
+        trigger: h('button', { type: 'button', id: 'edge-menu-btn' }, 'Menu'),
+        items: [{ label: 'Action' }],
+      }),
+      root,
+    );
+    const wrap = root.findOne((el) => el.className === 'rc-menu-trigger');
+    wrap.getBoundingClientRect = () => ({ left: 420, right: 480, top: 40, bottom: 72, width: 60, height: 32 });
+
+    const btn = doc.getElementById('edge-menu-btn');
+    btn.dispatchEvent({ type: 'click' });
+    await flush();
+
+    const panel = root.findOne((el) => el.className.includes('rc-menu-panel'));
+    assert.ok(panel);
+    // viewportW (500) - minWidth (260) - 4 = 236px
+    assert.equal(panel.style.getPropertyValue('left'), '236px');
+  } finally {
+    render(null, root);
+    globalThis.document = prevDoc;
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+});
+
+test('RcSlider wires field.forId onto <input type="range"> when id is omitted', () => {
+  const inheritedSsr = renderToString(
+    h(RcField, { label: 'Gain', forId: 'gain-slider' }, h(RcSlider, { value: 50 })),
+  );
+  assert.match(inheritedSsr, /<input[^>]*id="gain-slider"[^>]*type="range"/);
+
+  const explicitSsr = renderToString(
+    h(RcField, { label: 'Gain', forId: 'gain-slider' }, h(RcSlider, { id: 'custom-slider', value: 50 })),
+  );
+  assert.match(explicitSsr, /<input[^>]*id="custom-slider"[^>]*type="range"/);
+});

@@ -767,10 +767,46 @@ function parseBlock(src, start, end, filename) {
         if (atName === 'mixin') {
           const parenIdx = atParams.indexOf('(');
           const name = (parenIdx === -1 ? atParams : atParams.slice(0, parenIdx)).trim();
-          const paramsRaw =
-            parenIdx === -1
-              ? ''
-              : atParams.slice(parenIdx + 1, atParams.lastIndexOf(')'));
+          let paramsRaw = '';
+          if (parenIdx !== -1) {
+            let pDepth = 0;
+            let closeParenIdx = -1;
+            let q = null;
+            for (let k = parenIdx; k < atParams.length; k++) {
+              const ch = atParams[k];
+              if (q) {
+                if (ch === '\\') {
+                  k++;
+                  continue;
+                }
+                if (ch === q) q = null;
+              } else if (ch === '"' || ch === "'") {
+                q = ch;
+              } else if (ch === '(') {
+                pDepth++;
+              } else if (ch === ')') {
+                pDepth--;
+                if (pDepth === 0) {
+                  closeParenIdx = k;
+                  break;
+                }
+              }
+            }
+            if (closeParenIdx === -1) {
+              const { line, col } = getLineCol(src, stmtStart);
+              throw new SyntaxError(
+                `Unclosed '(' in @mixin "${name || atParams}" parameter list in ${filename}:${line}:${col}`,
+              );
+            }
+            const trailingAfterParams = atParams.slice(closeParenIdx + 1).trim();
+            if (trailingAfterParams) {
+              const { line, col } = getLineCol(src, stmtStart);
+              throw new SyntaxError(
+                `Unexpected trailing syntax "${trailingAfterParams}" after @mixin "${name}" parameter list in ${filename}:${line}:${col}`,
+              );
+            }
+            paramsRaw = atParams.slice(parenIdx + 1, closeParenIdx);
+          }
           if (!name) {
             const { line, col } = getLineCol(src, stmtStart);
             throw new SyntaxError(`Missing @mixin name in ${filename}:${line}:${col}`);
@@ -916,6 +952,36 @@ function parseBlock(src, start, end, filename) {
       // Statement at-rule (terminated by `;` or end of block)
       i = delim === ';' ? next + 1 : next;
 
+      if (atName === 'mixin') {
+        const { line, col } = getLineCol(src, stmtStart);
+        const parenIdx = atParams.indexOf('(');
+        if (parenIdx !== -1) {
+          let pDepth = 0;
+          let q = null;
+          for (let k = parenIdx; k < atParams.length; k++) {
+            const ch = atParams[k];
+            if (q) {
+              if (ch === '\\') { k++; continue; }
+              if (ch === q) q = null;
+            } else if (ch === '"' || ch === "'") {
+              q = ch;
+            } else if (ch === '(') {
+              pDepth++;
+            } else if (ch === ')') {
+              pDepth--;
+              if (pDepth === 0) break;
+            }
+          }
+          if (pDepth !== 0) {
+            const name = atParams.slice(0, parenIdx).trim();
+            throw new SyntaxError(
+              `Unclosed '(' in @mixin "${name || atParams}" parameter list in ${filename}:${line}:${col}`,
+            );
+          }
+        }
+        throw new SyntaxError(`Missing '{' block for @mixin "${atParams}" in ${filename}:${line}:${col}`);
+      }
+
       if (atName === 'forward') {
         const { line, col } = getLineCol(src, stmtStart);
         throw new Error(
@@ -1017,17 +1083,42 @@ function parseBlock(src, start, end, filename) {
       let isDefault = false;
       let isGlobal = false;
 
-      // Strip trailing Sass flags (!default / !global) in any order
-      while (true) {
-        if (/\s+!default$/i.test(rawVal) || /^!default$/i.test(rawVal)) {
-          isDefault = true;
-          rawVal = rawVal.replace(/\s*!default$/i, '').trim();
-        } else if (/\s+!global$/i.test(rawVal) || /^!global$/i.test(rawVal)) {
-          isGlobal = true;
-          rawVal = rawVal.replace(/\s*!global$/i, '').trim();
-        } else {
-          break;
+      // Strip trailing Sass flags (!default / !global) in any order (including spaceless `10px!default`, outside quotes/parens)
+      const isUnquotedTailIndex = (str, targetIdx) => {
+        let q = null;
+        let paren = 0;
+        for (let k = 0; k < targetIdx; k++) {
+          const ch = str[k];
+          if (q) {
+            if (ch === '\\') {
+              k++;
+              continue;
+            }
+            if (ch === q) q = null;
+          } else if (ch === '"' || ch === "'") {
+            q = ch;
+          } else if (ch === '(') {
+            paren++;
+          } else if (ch === ')' && paren > 0) {
+            paren--;
+          }
         }
+        return q === null && paren === 0;
+      };
+      while (true) {
+        const defaultMatch = /!default$/i.exec(rawVal);
+        if (defaultMatch && isUnquotedTailIndex(rawVal, defaultMatch.index)) {
+          isDefault = true;
+          rawVal = rawVal.slice(0, defaultMatch.index).trim();
+          continue;
+        }
+        const globalMatch = /!global$/i.exec(rawVal);
+        if (globalMatch && isUnquotedTailIndex(rawVal, globalMatch.index)) {
+          isGlobal = true;
+          rawVal = rawVal.slice(0, globalMatch.index).trim();
+          continue;
+        }
+        break;
       }
 
       nodes.push({
@@ -1321,17 +1412,119 @@ function evalValue(raw, scope, filename) {
   return out;
 }
 
+const SASS_UNIT_CONVERSIONS = Object.freeze({
+  // Absolute lengths -> px
+  px: { group: 'length', factor: 1 },
+  pt: { group: 'length', factor: 96 / 72 },
+  pc: { group: 'length', factor: 16 },
+  in: { group: 'length', factor: 96 },
+  cm: { group: 'length', factor: 96 / 2.54 },
+  mm: { group: 'length', factor: 96 / 25.4 },
+  q: { group: 'length', factor: 96 / 101.6 },
+  // Angles -> deg
+  deg: { group: 'angle', factor: 1 },
+  rad: { group: 'angle', factor: 180 / Math.PI },
+  grad: { group: 'angle', factor: 0.9 },
+  turn: { group: 'angle', factor: 360 },
+  // Time -> s
+  s: { group: 'time', factor: 1 },
+  ms: { group: 'time', factor: 0.001 },
+  // Frequency -> hz
+  hz: { group: 'freq', factor: 1 },
+  khz: { group: 'freq', factor: 1000 },
+});
+
+const SASS_NUMBER_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-z%][a-z0-9_-]*)?$/i;
+
+/**
+ * Determine whether `str` is a single complete quoted string literal (`"..."` or `'...'`).
+ * @param {string} str
+ */
+function isSingleQuotedString(str) {
+  if (str.length < 2) return false;
+  const q = str[0];
+  if ((q !== '"' && q !== "'") || str[str.length - 1] !== q) return false;
+  for (let i = 1; i < str.length - 1; i++) {
+    if (str[i] === '\\') {
+      i++;
+      continue;
+    }
+    if (str[i] === q) return false;
+  }
+  return true;
+}
+
+/**
+ * Classify an evaluated Sass value preserving quote, boolean, null, and numeric unit types.
+ * @param {string} rawEvaluated
+ */
+function classifySassScalar(rawEvaluated) {
+  const trimmed = rawEvaluated.trim();
+  if (isSingleQuotedString(trimmed)) {
+    return { kind: 'string', quoted: true, value: unquote(trimmed) };
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'true') return { kind: 'bool', value: true };
+  if (lower === 'false') return { kind: 'bool', value: false };
+  if (lower === 'null') return { kind: 'null', value: null };
+  const numMatch = SASS_NUMBER_RE.exec(trimmed);
+  if (numMatch) {
+    return { kind: 'number', value: Number(numMatch[1]), unit: (numMatch[2] || '').toLowerCase() };
+  }
+  return { kind: 'unquoted', quoted: false, value: trimmed };
+}
+
+/**
+ * Normalize two numeric Sass values into a common unit when compatible.
+ * Returns `{ ok: true, a, b }` or `{ ok: false }` when units are incompatible (e.g. `px` vs `rem`).
+ * @param {{ value: number, unit: string }} lhs
+ * @param {{ value: number, unit: string }} rhs
+ */
+function normalizeComparableNumbers(lhs, rhs) {
+  if (lhs.unit === rhs.unit || lhs.unit === '' || rhs.unit === '') {
+    return { ok: true, a: lhs.value, b: rhs.value };
+  }
+  const lu = SASS_UNIT_CONVERSIONS[lhs.unit];
+  const ru = SASS_UNIT_CONVERSIONS[rhs.unit];
+  if (lu && ru && lu.group === ru.group) {
+    return { ok: true, a: lhs.value * lu.factor, b: rhs.value * ru.factor };
+  }
+  return { ok: false, a: lhs.value, b: rhs.value };
+}
+
+/**
+ * Evaluate Sass `==` equality preserving quote/type distinctions (`"false" == false` is `false`,
+ * `"10px" == 10px` is `false`, `10px == 2rem` is `false`, `"foo" == 'foo'` is `true`).
+ * @param {ReturnType<typeof classifySassScalar>} lhs
+ * @param {ReturnType<typeof classifySassScalar>} rhs
+ */
+function sassValuesEqual(lhs, rhs) {
+  if (lhs.kind === 'bool' || rhs.kind === 'bool') {
+    return lhs.kind === 'bool' && rhs.kind === 'bool' && lhs.value === rhs.value;
+  }
+  if (lhs.kind === 'null' || rhs.kind === 'null') {
+    return lhs.kind === 'null' && rhs.kind === 'null';
+  }
+  if (lhs.kind === 'number' || rhs.kind === 'number') {
+    if (lhs.kind !== 'number' || rhs.kind !== 'number') return false;
+    const norm = normalizeComparableNumbers(lhs, rhs);
+    if (!norm.ok) return false;
+    return Math.abs(norm.a - norm.b) <= 1e-9;
+  }
+  return lhs.value === rhs.value;
+}
+
 /**
  * Evaluate a Sass boolean condition for `@if` / `@else if`.
- * Supports `or`, `and`, `not`, `==`, `!=`, `<`, `<=`, `>`, `>=`, parentheses, and Sass truthiness.
+ * Parses boolean (`or`, `and`, `not`) and comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) AST
+ * BEFORE substituting `$var` operands via `evalValue` so variable values can never inject operators.
  * @param {string} rawCond
  * @param {any} scope
  * @param {string} filename
  * @returns {boolean}
  */
 function evalCondition(rawCond, scope, filename) {
-  const expr = evalValue(rawCond.trim(), scope, filename).trim();
-  return evalBoolExpr(expr);
+  return evalBoolExpr(rawCond.trim(), scope, filename);
 }
 
 /** @param {string} expr */
@@ -1346,52 +1539,76 @@ function hasBooleanOp(expr) {
   return false;
 }
 
-/** @param {string} rawPart */
-function evalComparisonOperand(rawPart) {
+/**
+ * Evaluate a single comparison operand (recursively evaluating nested boolean expressions,
+ * otherwise substituting `$var` via `evalValue` and classifying the resulting Sass value).
+ * @param {string} rawPart
+ * @param {any} scope
+ * @param {string} filename
+ */
+function evalComparisonOperand(rawPart, scope, filename) {
   const inner = stripOuterParens(rawPart.trim());
   if (hasBooleanOp(inner)) {
-    return evalBoolExpr(inner) ? 'true' : 'false';
+    return { kind: 'bool', value: evalBoolExpr(inner, scope, filename) };
   }
-  return unquote(inner);
+  const evaluated = evalValue(inner, scope, filename).trim();
+  return classifySassScalar(evaluated);
 }
 
-/** @param {string} expr */
-function evalBoolExpr(expr) {
+/**
+ * @param {string} expr
+ * @param {any} scope
+ * @param {string} filename
+ */
+function evalBoolExpr(expr, scope, filename) {
   const s = stripOuterParens(expr);
 
-  // Lowest precedence: ` or `
+  // Lowest precedence: ` or ` (lazy short-circuit before evaluating RHS `$var`s)
   const orParts = splitKeywordOp(s, 'or');
-  if (orParts.length > 1) return orParts.some((p) => evalBoolExpr(p));
+  if (orParts.length > 1) return orParts.some((p) => evalBoolExpr(p, scope, filename));
 
-  // Next: ` and `
+  // Next: ` and ` (lazy short-circuit before evaluating RHS `$var`s)
   const andParts = splitKeywordOp(s, 'and');
-  if (andParts.length > 1) return andParts.every((p) => evalBoolExpr(p));
+  if (andParts.length > 1) return andParts.every((p) => evalBoolExpr(p, scope, filename));
 
   // Unary `not ` or `not(...)`
   if (/^not(?:\s+|\()/i.test(s)) {
-    return !evalBoolExpr(s.slice(3).trim());
+    return !evalBoolExpr(s.slice(3).trim(), scope, filename);
   }
 
-  // Binary comparisons (recursively evaluating parenthesized sub-expressions on LHS/RHS)
+  // Binary comparisons (evaluate each side independently AFTER operator split)
   for (const op of ['==', '!=', '<=', '>=', '<', '>']) {
     const idx = findTopLevelOp(s, op);
     if (idx !== -1) {
-      const lhs = evalComparisonOperand(s.slice(0, idx));
-      const rhs = evalComparisonOperand(s.slice(idx + op.length));
-      if (op === '==') return lhs === rhs;
-      if (op === '!=') return lhs !== rhs;
-      const ln = parseFloat(lhs);
-      const rn = parseFloat(rhs);
-      if (op === '<=') return ln <= rn;
-      if (op === '>=') return ln >= rn;
-      if (op === '<') return ln < rn;
-      if (op === '>') return ln > rn;
+      const lhs = evalComparisonOperand(s.slice(0, idx), scope, filename);
+      const rhs = evalComparisonOperand(s.slice(idx + op.length), scope, filename);
+      if (op === '==') return sassValuesEqual(lhs, rhs);
+      if (op === '!=') return !sassValuesEqual(lhs, rhs);
+      if (lhs.kind !== 'number' || rhs.kind !== 'number') {
+        throw new Error(
+          `Cannot apply numeric comparison "${op}" to non-numeric operands in "${filename}"`,
+        );
+      }
+      const norm = normalizeComparableNumbers(lhs, rhs);
+      if (!norm.ok) {
+        throw new Error(
+          `Incompatible units "${lhs.unit}" and "${rhs.unit}" in SCSS comparison "${op}" in "${filename}"`,
+        );
+      }
+      if (op === '<=') return norm.a <= norm.b;
+      if (op === '>=') return norm.a >= norm.b;
+      if (op === '<') return norm.a < norm.b;
+      if (op === '>') return norm.a > norm.b;
     }
   }
 
-  // Sass truthiness: only `false` and `null` (or empty) are falsy
-  const lower = s.toLowerCase();
-  if (lower === '' || lower === 'false' || lower === 'null') return false;
+  // Leaf expression: evaluate `$var` / interpolations and apply Sass truthiness
+  // (only unquoted `false`, `null`, or empty value are falsy; quoted `"false"` is truthy)
+  const evaluated = evalValue(s, scope, filename).trim();
+  const scalar = classifySassScalar(evaluated);
+  if (scalar.kind === 'bool') return scalar.value;
+  if (scalar.kind === 'null') return false;
+  if (scalar.kind === 'unquoted' && scalar.value === '') return false;
   return true;
 }
 
@@ -1814,7 +2031,11 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
    */
   function assignVar(node, scope, curFile) {
     const val = evalValue(node.value, scope, curFile).trim();
-    const existing = lookupVar(scope, node.name);
+    const existing = node.isGlobal
+      ? scope.root.vars.has(node.name)
+        ? { found: true, value: scope.root.vars.get(node.name), owner: scope.root }
+        : { found: false, value: undefined, owner: null }
+      : lookupVar(scope, node.name);
     if (node.isDefault && existing.found && existing.value.toLowerCase() !== 'null') {
       return;
     }
@@ -2116,7 +2337,12 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
 
         case 'decl': {
           const prop = evalInterpolations(node.prop, scope, curFile).trim();
-          const val = evalValue(node.value, scope, curFile).replace(/\s*\r?\n\s*/g, ' ').trim();
+          // Per Sass spec, CSS custom properties (`--*`) only evaluate `#{$var}` interpolations,
+          // preserving bare `$tokens` like `--currency: $USD` verbatim.
+          const evaluatedVal = prop.startsWith('--')
+            ? evalInterpolations(node.value, scope, curFile)
+            : evalValue(node.value, scope, curFile);
+          const val = evaluatedVal.replace(/\s*\r?\n\s*/g, ' ').trim();
           if (ownRule) {
             ownRule.decls.push({ prop, value: val });
           } else {

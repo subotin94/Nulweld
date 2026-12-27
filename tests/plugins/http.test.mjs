@@ -494,4 +494,181 @@ describe('@nulweld/http — requests, JSON, interceptors & errors', () => {
     );
     assert.equal(signalAbortedDuringOnError, false, 'timeout & external abort listener must be detached before onError');
   });
+
+  it('rejects whitespace/control-char obfuscated protocol-relative route paths (H-9) and honors globalThis.location in isCrossOriginUrl', async () => {
+    const client = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      fetch: async () => makeResponse({ ok: true }),
+    });
+
+    const badPaths = [
+      ' //evil.example/steal',
+      '\t//evil.example/steal',
+      '/\t/evil.example/steal',
+      '/\r\n/evil.example/steal',
+      '\x00//evil.example/steal',
+      '\x1f/safe',
+      '\x7f/safe',
+      ' /\\evil.example/steal',
+      ' \\evil.example/steal',
+    ];
+    for (const bad of badPaths) {
+      await assert.rejects(
+        () => client.request(bad, { _fromRouteTemplate: true }),
+        /Protocol-relative/i,
+        `buildUrl must reject obfuscated path ${JSON.stringify(bad)}`,
+      );
+    }
+
+    // globalThis.location.origin works even when globalThis.window is absent (Node/Worker)
+    const prevLoc = globalThis.location;
+    const prevWin = globalThis.window;
+    delete globalThis.window;
+    globalThis.location = /** @type {any} */ ({ origin: 'https://worker.example.test' });
+    try {
+      const seen = [];
+      const workerClient = createHttpClient({
+        baseUrl: '',
+        headers: { Authorization: 'Bearer worker-secret' },
+        credentials: 'include',
+        fetch: async (url, init) => {
+          seen.push({ url, headers: init.headers, credentials: init.credentials });
+          return makeResponse({ ok: true });
+        },
+      });
+      await workerClient.get('https://worker.example.test/api/data');
+      assert.equal(seen[0].headers['Authorization'], 'Bearer worker-secret');
+      assert.equal(seen[0].credentials, 'include');
+
+      await workerClient.get('https://other.example.test/api/data');
+      assert.equal('Authorization' in seen[1].headers, false);
+      assert.equal(seen[1].credentials, undefined);
+    } finally {
+      if (prevLoc === undefined) delete globalThis.location;
+      else globalThis.location = prevLoc;
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+    }
+  });
+
+  it('preserves external AbortSignal cancellation for responseType:"raw" streams while clearing timeout timer (M-16)', async () => {
+    let capturedSignal = null;
+    let streamCancelled = false;
+    const extAc = new AbortController();
+
+    const client = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      timeoutMs: 25,
+      fetch: async (_url, init) => {
+        capturedSignal = init.signal;
+        const stream = new ReadableStream({
+          start(controller) {
+            init.signal.addEventListener('abort', () => {
+              streamCancelled = true;
+              controller.error(init.signal.reason ?? new Error('aborted'));
+            });
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      },
+    });
+
+    const rawRes = await client.get('/events', { responseType: 'raw', signal: extAc.signal });
+    assert.ok(rawRes instanceof Response);
+    assert.ok(capturedSignal);
+    assert.equal(capturedSignal.aborted, false);
+
+    // Waiting past timeoutMs must NOT abort the live stream (timeout timer cleared in finally)
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(capturedSignal.aborted, false, 'timeout timer must be cleared once raw response resolves');
+    assert.equal(streamCancelled, false);
+
+    // Aborting external AbortSignal AFTER raw response returned MUST still abort fetch signal & cancel stream!
+    const reason = new Error('user-closed-stream');
+    extAc.abort(reason);
+    assert.equal(capturedSignal.aborted, true, 'external AbortSignal must remain wired for raw responses');
+    assert.strictEqual(capturedSignal.reason, reason);
+    assert.equal(streamCancelled, true);
+
+    const reader = rawRes.body.getReader();
+    await assert.rejects(() => reader.read(), /user-closed-stream/);
+  });
+
+  it('parses JSON/text error bodies on non-OK binary responseTypes and preserves config.url on JSON parse HttpError (M-20)', async () => {
+    // 1. Non-OK responseType:'blob' with application/problem+json preserves structured JSON error details
+    const blobErrClient = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      fetch: async () =>
+        new Response(JSON.stringify({ title: 'Not Found', detail: 'Report #42 does not exist' }), {
+          status: 404,
+          statusText: 'Not Found',
+          headers: { 'content-type': 'application/problem+json' },
+        }),
+    });
+    await assert.rejects(
+      () => blobErrClient.get('/reports/42.pdf', { responseType: 'blob' }),
+      (err) => {
+        assert.ok(err instanceof HttpError);
+        assert.equal(err.status, 404);
+        assert.equal(err.message, 'Report #42 does not exist');
+        assert.deepEqual(err.body, { title: 'Not Found', detail: 'Report #42 does not exist' });
+        assert.equal(err.url, 'https://api.example.test/reports/42.pdf');
+        return true;
+      },
+    );
+
+    // 2. Non-OK responseType:'arrayBuffer' with text/plain parses text error body instead of opaque ArrayBuffer
+    const bufErrClient = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      fetch: async () =>
+        new Response('Forbidden resource', {
+          status: 403,
+          statusText: 'Forbidden',
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+        }),
+    });
+    await assert.rejects(
+      () => bufErrClient.get('/files/secret.bin', { responseType: 'arrayBuffer' }),
+      (err) => {
+        assert.ok(err instanceof HttpError);
+        assert.equal(err.status, 403);
+        assert.equal(err.body, 'Forbidden resource');
+        return true;
+      },
+    );
+
+    // OK binary responses still return Blob / ArrayBuffer normally
+    const okBinaryClient = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      fetch: async () => new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'application/octet-stream' } }),
+    });
+    const blob = await okBinaryClient.get('/ok.bin', { responseType: 'blob' });
+    assert.ok(blob instanceof Blob);
+    assert.equal(blob.size, 3);
+    const buf = await okBinaryClient.get('/ok.bin', { responseType: 'arrayBuffer' });
+    assert.ok(buf instanceof ArrayBuffer);
+    assert.equal(buf.byteLength, 3);
+
+    // 3. Invalid JSON on 200 OK response (where response.url is '') preserves config.url on HttpError
+    const badJsonClient = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      fetch: async () =>
+        new Response('{invalid-json', {
+          status: 200,
+          statusText: 'OK',
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+    await assert.rejects(
+      () => badJsonClient.get('/broken-json'),
+      (err) => {
+        assert.ok(err instanceof HttpError);
+        assert.equal(err.status, 200);
+        assert.equal(err.url, 'https://api.example.test/broken-json');
+        assert.ok(err.message.includes('https://api.example.test/broken-json'));
+        assert.equal(err.body, '{invalid-json');
+        return true;
+      },
+    );
+  });
 });

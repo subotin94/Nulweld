@@ -32,7 +32,7 @@ export type SafeParseSuccess<Output> = {
 export type SafeParseFailure = {
   readonly ok: false;
   readonly issues: readonly SchemaIssue[];
-  readonly error?: SchemaValidationError;
+  readonly error: SchemaValidationError;
 };
 
 export type SafeParseResult<Output> = SafeParseSuccess<Output> | SafeParseFailure;
@@ -380,8 +380,8 @@ export class BigIntSchema<Input = bigint> extends BaseSchema<bigint, Input> {
 export class BooleanSchema<Input = boolean> extends BaseSchema<boolean, Input> {}
 
 export class DateSchema<Input = Date> extends BaseSchema<Date, Input> {
-  min(date: Date, message?: string): DateSchema<Input>;
-  max(date: Date, message?: string): DateSchema<Input>;
+  min(date: Date | string | number, message?: string): DateSchema<Input>;
+  max(date: Date | string | number, message?: string): DateSchema<Input>;
 }
 
 export type LiteralValue = string | number | boolean | bigint | null | undefined;
@@ -821,7 +821,25 @@ export function IsUrl(
 export function IsUrl(target: object, propertyKey: string | symbol): void;
 
 export function IsUUID(
-  versionOrOptions?: '3' | '4' | '5' | '7' | 'all' | 3 | 4 | 5 | 7 | ValidationDecoratorOptions,
+  versionOrOptions?:
+    | '1'
+    | '2'
+    | '3'
+    | '4'
+    | '5'
+    | '6'
+    | '7'
+    | '8'
+    | 'all'
+    | 1
+    | 2
+    | 3
+    | 4
+    | 5
+    | 6
+    | 7
+    | 8
+    | ValidationDecoratorOptions,
   options?: ValidationDecoratorOptions,
 ): PropertyDecorator;
 export function IsUUID(target: object, propertyKey: string | symbol): void;
@@ -920,6 +938,18 @@ export function validateOrReject(
   options?: ClassValidateOptions,
 ): Promise<void>;
 
+/**
+ * Compiles a `class-validator` decorated DTO class into a full `@nulweld/schema` ObjectSchema
+ * with Standard Schema v1 (`~standard`) and JSON Schema introspection support.
+ * @example
+ * ```ts
+ * class CreateTaskDto {
+ *   @Trim() @IsString() @MinLength(2) title!: string;
+ * }
+ * const CreateTaskSchema = classToSchema(CreateTaskDto);
+ * const parsed = CreateTaskSchema.safeParse({ title: 'Ship v1' });
+ * ```
+ */
 export function classToSchema<T>(
   DtoClass: new (...args: any[]) => T,
   options?: ClassToSchemaOptions,

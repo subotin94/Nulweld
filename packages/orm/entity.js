@@ -1036,6 +1036,47 @@ export function defineEntity(config) {
 }
 
 /**
+ * Merges a subclass column/relation metadata entry onto an inherited parent entry without
+ * wiping parent column types, lengths, or relation kinds/targets.
+ * @param {any} prev
+ * @param {any} next
+ */
+function mergeDecoratedEntry(prev, next) {
+  if (!prev || typeof prev !== 'object' || !next || typeof next !== 'object') {
+    return next;
+  }
+  const prevCfg = isColumnBuilder(prev)
+    ? prev.toConfig()
+    : isRelationBuilder(prev) && typeof prev.toConfig === 'function'
+      ? prev.toConfig()
+      : prev;
+  if (isColumnBuilder(next)) {
+    const nextCfg = next.toConfig();
+    const explicit = /** @type {Set<string> | undefined} */ (/** @type {any} */ (next)._explicit);
+    const merged = { ...prevCfg, ...nextCfg };
+    if (prevCfg.unique && !explicit?.has('unique')) merged.unique = true;
+    if (prevCfg.primary && !explicit?.has('primary')) {
+      merged.primary = true;
+      merged.nullable = false;
+    }
+    if (prevCfg.autoIncrement && !explicit?.has('autoIncrement')) merged.autoIncrement = true;
+    if (prevCfg.generated && !explicit?.has('generated')) merged.generated = prevCfg.generated;
+    if (prevCfg.nullable !== undefined && !explicit?.has('nullable')) merged.nullable = prevCfg.nullable;
+    if (prevCfg.select === false && !explicit?.has('select')) merged.select = false;
+    if (prevCfg.columnName && !explicit?.has('columnName')) merged.columnName = prevCfg.columnName;
+    if (prevCfg.hasDefault && !explicit?.has('defaultValue')) {
+      merged.hasDefault = true;
+      merged.defaultValue = prevCfg.defaultValue;
+    }
+    if (prevCfg.comment !== undefined && !explicit?.has('comment')) merged.comment = prevCfg.comment;
+    return merged;
+  }
+  const nextCfg =
+    isRelationBuilder(next) && typeof next.toConfig === 'function' ? next.toConfig() : next;
+  return { ...prevCfg, ...nextCfg };
+}
+
+/**
  * Collects metadata stored via Symbol across a class and its prototype chain (base -> derived).
  * @param {Function} ctor
  * @param {symbol} sym
@@ -1061,19 +1102,19 @@ function collectDecoratedMap(ctor, sym) {
       if (src instanceof Map) {
         for (const [k, v] of src.entries()) {
           const key = assertSafeKey(String(k));
-          merged[key] = v;
+          merged[key] = merged[key] !== undefined ? mergeDecoratedEntry(merged[key], v) : v;
         }
       } else if (Array.isArray(src)) {
         for (const item of src) {
           if (item && (item.propertyName || item.propertyKey || item.name)) {
             const key = assertSafeKey(String(item.propertyName ?? item.propertyKey ?? item.name));
-            merged[key] = item;
+            merged[key] = merged[key] !== undefined ? mergeDecoratedEntry(merged[key], item) : item;
           }
         }
       } else if (typeof src === 'object') {
         for (const [k, v] of Object.entries(src)) {
           const key = assertSafeKey(k);
-          merged[key] = v;
+          merged[key] = merged[key] !== undefined ? mergeDecoratedEntry(merged[key], v) : v;
         }
       }
     }

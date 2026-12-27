@@ -8,6 +8,7 @@ import {
   Ctx,
   Delete,
   EventBus,
+  ForbiddenException,
   Get,
   HttpCode,
   HttpException,
@@ -313,6 +314,10 @@ export class OrdersService {
   }
 
   async update(id: string, dto: UpdateOrderDto, user?: any) {
+    if (dto.currency === undefined && dto.notes === undefined) {
+      throw new BadRequestException('Update payload must specify at least one mutable field (currency or notes).');
+    }
+
     const existing = await this.ordersRepo.findOne({
       where: { id: eq(id) },
     });
@@ -455,6 +460,13 @@ export class OrdersController {
   @Get('/', { summary: 'List paginated orders with line-item relations (and customer when customers.read is granted)' })
   @RequirePermissions('orders.read')
   list(@Query(ListOrdersQueryDto) query: ListOrdersQueryDto, @Ctx() ctx: ExecutionContext) {
+    if (
+      query.withDeleted &&
+      !userHasPermission(ctx.user, 'orders.delete') &&
+      !userHasPermission(ctx.user, 'orders.write')
+    ) {
+      throw new ForbiddenException('Viewing soft-deleted orders requires orders.write or orders.delete permission');
+    }
     return this.ordersService.list(
       {
         page: query.page,

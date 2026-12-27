@@ -948,4 +948,101 @@ describe('@nulweld/router — plugin DI, nested layouts, RouterView & Link', () 
       else globalThis.window = prevWindow;
     }
   });
+
+  it('keeps router.isReady() pending until in-flight loader finishes when a guard cancels a concurrent nav (M-18) and matches zero-segment :name* wildcards', async () => {
+    // 1. M-18: cancelled navigation during in-flight loader must NOT resolve isReady() prematurely with loading:true
+    let resolveSlow;
+    let resolveAsyncGuard;
+    const router = createRouter({
+      mode: 'memory',
+      routes: [
+        { path: '/', component: () => h('div', null, 'Home') },
+        {
+          path: '/slow',
+          component: () => h('div', null, 'Slow'),
+          loader: () => new Promise((r) => { resolveSlow = r; }),
+        },
+        {
+          path: '/sync-blocked',
+          component: () => h('div', null, 'Blocked'),
+          beforeEnter: () => false,
+        },
+        {
+          path: '/redir-to-blocked',
+          component: () => h('div', null, 'Redir'),
+          beforeEnter: () => '/sync-blocked',
+        },
+        {
+          path: '/async-blocked',
+          component: () => h('div', null, 'AsyncBlocked'),
+          beforeEnter: () => new Promise((r) => { resolveAsyncGuard = r; }),
+        },
+        { path: '/a/*', component: () => h('div', null, 'StarA') },
+        { path: '/b/:rest*', component: () => h('div', null, 'StarB') },
+      ],
+    });
+
+    const slowNav = router.push('/slow');
+    await Promise.resolve();
+    assert.equal(router.current.value.loading, true);
+
+    // Sync guard cancellation while /slow is loading
+    await router.push('/sync-blocked');
+    let readySettled = false;
+    const readyAfterSyncCancel = router.isReady().then((s) => {
+      readySettled = true;
+      return s;
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(readySettled, false, 'isReady() must stay pending after sync guard cancel during in-flight loader');
+
+    // Sync redirect -> blocked while /slow is loading
+    await router.push('/redir-to-blocked');
+    let readyRedirSettled = false;
+    const readyAfterRedirCancel = router.isReady().then((s) => {
+      readyRedirSettled = true;
+      return s;
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(readyRedirSettled, false, 'isReady() must stay pending after redirected guard cancel during in-flight loader');
+
+    // Async guard cancellation while /slow is loading
+    const asyncCancelPush = router.push('/async-blocked');
+    let readyAsyncSettled = false;
+    const readyDuringAsyncCancel = router.isReady().then((s) => {
+      readyAsyncSettled = true;
+      return s;
+    });
+    resolveAsyncGuard(false);
+    await asyncCancelPush;
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(readyAsyncSettled, false, 'isReady() must stay pending after async guard cancel during in-flight loader');
+
+    // Now finish /slow loader -> all isReady() callers settle cleanly with loading: false!
+    resolveSlow({ ok: true });
+    const [s1, s2, s3, s4] = await Promise.all([
+      slowNav,
+      readyAfterSyncCancel,
+      readyAfterRedirCancel,
+      readyDuringAsyncCancel,
+    ]);
+    for (const state of [s1, s2, s3, s4]) {
+      assert.equal(state.path, '/slow');
+      assert.equal(state.loading, false);
+      assert.deepEqual(state.data, { ok: true });
+    }
+
+    // 2. Zero-segment `:name*` wildcard matches `/b` with `params.rest === ''` (matching `/a/*`)
+    const matchA = router.resolve('/a');
+    assert.equal(matchA.status, 200);
+    assert.equal(matchA.params['*'], '');
+
+    const matchBEmpty = router.resolve('/b');
+    assert.equal(matchBEmpty.status, 200);
+    assert.equal(matchBEmpty.params.rest, '');
+
+    const matchBNested = router.resolve('/b/foo/bar');
+    assert.equal(matchBNested.status, 200);
+    assert.equal(matchBNested.params.rest, 'foo/bar');
+  });
 });

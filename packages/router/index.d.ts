@@ -1,5 +1,5 @@
 import type {
-  Signal,
+  ReadonlySignal,
   InjectionToken,
   ResolvePlugin,
   ResolveApp,
@@ -99,7 +99,7 @@ export interface RouterPlugin extends ResolvePlugin {
   readonly base: string;
   readonly mode: RouterMode;
   readonly fallback: ComponentType<any> | null;
-  readonly current: Signal<RouteState>;
+  readonly current: ReadonlySignal<RouteState>;
   install(app: ResolveApp): void | (() => void);
   push(path: string): Promise<RouteState>;
   replace(path: string): Promise<RouteState>;
@@ -128,5 +128,5 @@ export interface LinkProps extends Omit<AnchorHTMLAttributes, 'href' | 'children
 export declare const ROUTER_TOKEN: InjectionToken<RouterPlugin>;
 
 export declare function createRouter(options: RouterOptions): RouterPlugin;
-export declare function RouterView(props?: RouterViewProps): VNode | null;
+export declare function RouterView(props?: RouterViewProps): VNodeChild;
 export declare function Link(props: LinkProps): VNode;

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "nulweld-mcp": {
+      "command": "nulweld",
+      "args": ["mcp"]
+    }
+  }
+}

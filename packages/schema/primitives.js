@@ -47,6 +47,7 @@ const DEFAULT_URL_PROTOCOLS = Object.freeze(['http:', 'https:']);
 const URL_UNSAFE_CHARS_RE = /[\s\x00-\x1f\x7f]/;
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const HOST_PORT_RE = /^(?:localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+):\d+(?:[/?#]|$)/i;
+const URL_TLD_RE = /^(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$/i;
 
 /**
  * Normalizes a protocol allowlist (accepting `'http'` or `'http:'`).
@@ -91,16 +92,23 @@ function isValidUrl(val, opts = {}) {
     return false;
   }
   const proto = parsed.protocol.toLowerCase();
-  if (hasExplicitScheme && !allowed.includes(proto)) {
+  if (!allowed.includes(proto)) {
     return false;
   }
   if ((proto === 'http:' || proto === 'https:') && !parsed.hostname) {
     return false;
   }
   if (opts.require_tld === true) {
+    if (parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')) {
+      return false;
+    }
     const host = parsed.hostname.endsWith('.') ? parsed.hostname.slice(0, -1) : parsed.hostname;
     const parts = host.split('.');
-    if (parts.length < 2 || parts.some((p) => p.length === 0) || parts[parts.length - 1].length < 2) {
+    if (
+      parts.length < 2 ||
+      parts.some((p) => p.length === 0) ||
+      !URL_TLD_RE.test(parts[parts.length - 1])
+    ) {
       return false;
     }
   }
@@ -533,8 +541,14 @@ export class StringSchema extends BaseSchema {
           break;
         case 'length':
           constraints.length = check.value;
-          constraints.minLength = check.value;
-          constraints.maxLength = check.value;
+          constraints.minLength =
+            typeof constraints.minLength === 'number'
+              ? Math.max(constraints.minLength, check.value)
+              : check.value;
+          constraints.maxLength =
+            typeof constraints.maxLength === 'number'
+              ? Math.min(constraints.maxLength, check.value)
+              : check.value;
           break;
         case 'email':
           constraints.format = 'email';
@@ -596,8 +610,10 @@ export class StringSchema extends BaseSchema {
             typeof js.maxLength === 'number' ? Math.min(js.maxLength, check.value) : check.value;
           break;
         case 'length':
-          js.minLength = check.value;
-          js.maxLength = check.value;
+          js.minLength =
+            typeof js.minLength === 'number' ? Math.max(js.minLength, check.value) : check.value;
+          js.maxLength =
+            typeof js.maxLength === 'number' ? Math.min(js.maxLength, check.value) : check.value;
           break;
         case 'email':
           js.format = 'email';
@@ -1231,15 +1247,29 @@ export class BigIntSchema extends BaseSchema {
   _describe() {
     /** @type {Record<string, unknown>} */
     const constraints = {};
+    /** @type {bigint | null} */
+    let minVal = null;
+    /** @type {bigint | null} */
+    let maxVal = null;
     for (const check of this._checks) {
-      if (check.kind === 'min') constraints.min = check.value.toString();
-      else if (check.kind === 'max') constraints.max = check.value.toString();
-      else if (check.kind === 'positive') constraints.exclusiveMin = '0';
-      else if (check.kind === 'nonnegative') constraints.min = '0';
-      else if (check.kind === 'negative') constraints.exclusiveMax = '0';
-      else if (check.kind === 'nonpositive') constraints.max = '0';
-      else if (check.kind === 'multipleOf') constraints.multipleOf = check.value.toString();
+      if (check.kind === 'min') {
+        minVal = minVal === null || check.value > minVal ? check.value : minVal;
+      } else if (check.kind === 'max') {
+        maxVal = maxVal === null || check.value < maxVal ? check.value : maxVal;
+      } else if (check.kind === 'positive') {
+        constraints.exclusiveMin = '0';
+      } else if (check.kind === 'nonnegative') {
+        minVal = minVal === null || 0n > minVal ? 0n : minVal;
+      } else if (check.kind === 'negative') {
+        constraints.exclusiveMax = '0';
+      } else if (check.kind === 'nonpositive') {
+        maxVal = maxVal === null || 0n < maxVal ? 0n : maxVal;
+      } else if (check.kind === 'multipleOf') {
+        constraints.multipleOf = check.value.toString();
+      }
     }
+    if (minVal !== null) constraints.min = minVal.toString();
+    if (maxVal !== null) constraints.max = maxVal.toString();
     /** @type {Record<string, unknown>} */
     const desc = {
       kind: 'bigint',
@@ -1433,7 +1463,7 @@ export class DateSchema extends BaseSchema {
   }
 
   /**
-   * @param {Date} date
+   * @param {Date | string | number} date
    * @param {string} [message]
    */
   min(date, message) {
@@ -1445,7 +1475,7 @@ export class DateSchema extends BaseSchema {
   }
 
   /**
-   * @param {Date} date
+   * @param {Date | string | number} date
    * @param {string} [message]
    */
   max(date, message) {
@@ -1526,10 +1556,23 @@ export class DateSchema extends BaseSchema {
   _describe() {
     /** @type {Record<string, unknown>} */
     const constraints = {};
+    /** @type {Date | null} */
+    let minDate = null;
+    /** @type {Date | null} */
+    let maxDate = null;
     for (const check of this._checks) {
-      if (check.kind === 'min') constraints.min = check.value.toISOString();
-      else if (check.kind === 'max') constraints.max = check.value.toISOString();
+      if (check.kind === 'min') {
+        if (minDate === null || check.value.getTime() > minDate.getTime()) {
+          minDate = check.value;
+        }
+      } else if (check.kind === 'max') {
+        if (maxDate === null || check.value.getTime() < maxDate.getTime()) {
+          maxDate = check.value;
+        }
+      }
     }
+    if (minDate !== null) constraints.min = minDate.toISOString();
+    if (maxDate !== null) constraints.max = maxDate.toISOString();
     /** @type {Record<string, unknown>} */
     const desc = {
       kind: 'date',

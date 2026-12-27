@@ -706,9 +706,10 @@ export class Logger {
    * @param {{ method: string, path: string, status: number, durationMs: number, requestId?: string, bytes?: number }} info
    */
   http(info) {
-    if (!this.isLevelEnabled('info')) return;
+    const level = info.status >= 500 ? 'error' : info.status >= 400 ? 'warn' : 'info';
+    if (!this.isLevelEnabled(level)) return;
     if (this.format === 'json') {
-      this._emit('info', `${info.method} ${info.path} ${info.status}`, {
+      this._emit(level, `${info.method} ${info.path} ${info.status}`, {
         method: info.method,
         path: info.path,
         status: info.status,
@@ -724,7 +725,7 @@ export class Logger {
     const ambient = ambientContextGetter();
     const requestId = info.requestId || ambient?.requestId;
     const ts = c ? `${ANSI.dim}${formatShortTime(now)}${ANSI.reset}` : formatShortTime(now);
-    const badge = formatLevelBadge(info.status >= 500 ? 'error' : info.status >= 400 ? 'warn' : 'info', c);
+    const badge = formatLevelBadge(level, c);
     const ctxBadge = c ? `${ANSI.cyan}[HTTP]${ANSI.reset}` : '[HTTP]';
     const safeReqId = requestId ? sanitizeLogText(String(requestId)).slice(0, 8) : '';
     const reqHash = safeReqId

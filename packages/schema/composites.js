@@ -9,6 +9,10 @@ import {
   NullableSchema,
   OptionalSchema,
   PARSE_FAIL,
+  PipelineSchema,
+  RefineSchema,
+  SuperRefineSchema,
+  TransformSchema,
   cloneMeta,
   createChildContext,
   createScopedContext,
@@ -33,12 +37,13 @@ import { EnumSchema, LiteralSchema, StringSchema } from './primitives.js';
  */
 
 /**
- * Recursively removes `OptionalSchema` wrappers, including through `NullableSchema`
+ * Recursively removes `OptionalSchema` wrappers, including through `NullableSchema`,
+ * `RefineSchema`, `SuperRefineSchema`, `TransformSchema`, and `PipelineSchema`
  * (e.g. `s.string().optional().nullable()` becomes `s.string().nullable()`).
  * @param {BaseSchema<any, any>} schema
  * @returns {BaseSchema<any, any>}
  */
-function unwrapOptional(schema) {
+export function unwrapOptional(schema) {
   if (schema instanceof OptionalSchema) {
     return unwrapOptional(schema.unwrap());
   }
@@ -47,6 +52,30 @@ function unwrapOptional(schema) {
     return inner === schema.unwrap()
       ? schema
       : new NullableSchema(inner, cloneMeta(schema._meta));
+  }
+  if (schema instanceof RefineSchema) {
+    const inner = unwrapOptional(schema.inner);
+    return inner === schema.inner
+      ? schema
+      : new RefineSchema(inner, schema._predicate, schema._messageOrOptions, cloneMeta(schema._meta));
+  }
+  if (schema instanceof SuperRefineSchema) {
+    const inner = unwrapOptional(schema.inner);
+    return inner === schema.inner
+      ? schema
+      : new SuperRefineSchema(inner, schema._fn, cloneMeta(schema._meta));
+  }
+  if (schema instanceof TransformSchema) {
+    const inner = unwrapOptional(schema.inner);
+    return inner === schema.inner
+      ? schema
+      : new TransformSchema(inner, schema._fn, cloneMeta(schema._meta));
+  }
+  if (schema instanceof PipelineSchema) {
+    const inNext = unwrapOptional(schema.inSchema);
+    return inNext === schema.inSchema
+      ? schema
+      : new PipelineSchema(inNext, schema.outSchema, cloneMeta(schema._meta));
   }
   return schema;
 }
@@ -663,8 +692,14 @@ export class ArraySchema extends BaseSchema {
             : check.value;
       } else if (check.kind === 'length') {
         constraints.length = check.value;
-        constraints.minItems = check.value;
-        constraints.maxItems = check.value;
+        constraints.minItems =
+          typeof constraints.minItems === 'number'
+            ? Math.max(constraints.minItems, check.value)
+            : check.value;
+        constraints.maxItems =
+          typeof constraints.maxItems === 'number'
+            ? Math.min(constraints.maxItems, check.value)
+            : check.value;
       }
     }
     /** @type {Record<string, unknown>} */
@@ -693,8 +728,10 @@ export class ArraySchema extends BaseSchema {
         js.maxItems =
           typeof js.maxItems === 'number' ? Math.min(js.maxItems, check.value) : check.value;
       } else if (check.kind === 'length') {
-        js.minItems = check.value;
-        js.maxItems = check.value;
+        js.minItems =
+          typeof js.minItems === 'number' ? Math.max(js.minItems, check.value) : check.value;
+        js.maxItems =
+          typeof js.maxItems === 'number' ? Math.min(js.maxItems, check.value) : check.value;
       }
     }
     return js;
@@ -964,6 +1001,16 @@ export class UnionSchema extends BaseSchema {
     this.options = Object.freeze(options.slice());
   }
 
+  /** @override */
+  isOptional() {
+    return this.options.some((o) => o.isOptional());
+  }
+
+  /** @override */
+  isNullable() {
+    return this.options.some((o) => o.isNullable());
+  }
+
   /**
    * @override
    * @param {SchemaMeta} nextMeta
@@ -1005,8 +1052,8 @@ export class UnionSchema extends BaseSchema {
   _describe() {
     return {
       kind: 'union',
-      optional: false,
-      nullable: false,
+      optional: this.isOptional(),
+      nullable: this.isNullable(),
       options: this.options.map((o) => o.describeSchema()),
     };
   }
@@ -1160,14 +1207,21 @@ export class DiscriminatedUnionSchema extends BaseSchema {
 // IntersectionSchema
 // ---------------------------------------------------------------------------
 
+const MAX_INTERSECTION_DEPTH = 64;
+
 /**
- * Recursively merges two intersection outputs.
- * Returns `{ ok: true, data }` or `{ ok: false }` on irreconcilable conflict.
+ * Recursively merges two intersection outputs with depth and cycle guards.
+ * Returns `{ ok: true, data }` or `{ ok: false }` on irreconcilable conflict or depth overflow.
  * @param {unknown} a
  * @param {unknown} b
+ * @param {number} [depth=0]
+ * @param {WeakMap<object, WeakMap<object, unknown>>} [seen]
  * @returns {{ ok: true, data: unknown } | { ok: false }}
  */
-function mergeIntersectionValues(a, b) {
+function mergeIntersectionValues(a, b, depth = 0, seen = new WeakMap()) {
+  if (depth > MAX_INTERSECTION_DEPTH) {
+    return { ok: false };
+  }
   if (Object.is(a, b)) {
     return { ok: true, data: a };
   }
@@ -1176,18 +1230,36 @@ function mergeIntersectionValues(a, b) {
   }
   if (Array.isArray(a) && Array.isArray(b)) {
     if (a.length !== b.length) return { ok: false };
+    let bMap = seen.get(a);
+    if (bMap && bMap.has(b)) {
+      return { ok: true, data: bMap.get(b) };
+    }
+    if (!bMap) {
+      bMap = new WeakMap();
+      seen.set(a, bMap);
+    }
     /** @type {unknown[]} */
     const merged = new Array(a.length);
+    bMap.set(b, merged);
     for (let i = 0; i < a.length; i++) {
-      const res = mergeIntersectionValues(a[i], b[i]);
+      const res = mergeIntersectionValues(a[i], b[i], depth + 1, seen);
       if (!res.ok) return { ok: false };
       merged[i] = res.data;
     }
     return { ok: true, data: merged };
   }
   if (isRecordObject(a) && isRecordObject(b)) {
+    let bMap = seen.get(a);
+    if (bMap && bMap.has(b)) {
+      return { ok: true, data: bMap.get(b) };
+    }
+    if (!bMap) {
+      bMap = new WeakMap();
+      seen.set(a, bMap);
+    }
     /** @type {Record<string, unknown>} */
     const out = {};
+    bMap.set(b, out);
     for (const key of Object.keys(a)) {
       if (isForbiddenKey(key)) return { ok: false };
       defineSafeProperty(out, key, a[key]);
@@ -1195,7 +1267,7 @@ function mergeIntersectionValues(a, b) {
     for (const key of Object.keys(b)) {
       if (isForbiddenKey(key)) return { ok: false };
       if (hasOwn(out, key)) {
-        const res = mergeIntersectionValues(out[key], b[key]);
+        const res = mergeIntersectionValues(out[key], b[key], depth + 1, seen);
         if (!res.ok) return { ok: false };
         defineSafeProperty(out, key, res.data);
       } else {

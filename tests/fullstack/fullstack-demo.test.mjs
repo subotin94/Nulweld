@@ -18,6 +18,8 @@ import { parsePort } from '../../apps/erp-api/main.ts';
 import {
   MAX_SSE_SUBSCRIBERS_PER_USER,
   MAX_TICKETS_PER_USER,
+  MAX_WS_CLIENTS,
+  MAX_WS_CLIENTS_PER_USER,
   ORDER_CHANGED_EVENT,
   OrdersRealtimeHub,
 } from '../../apps/erp-api/orders.gateway.ts';
@@ -51,6 +53,17 @@ async function connectRawWebSocket({ host, port, pathWithQuery, headers = {} }) 
     let recvBuf = Buffer.alloc(0);
     const messages = [];
     const waiters = [];
+    let closeInfo = null;
+    const closeWaiters = [];
+
+    const notifyClosed = (info) => {
+      if (closeInfo !== null) return;
+      closeInfo = info;
+      while (closeWaiters.length > 0) {
+        const w = closeWaiters.shift();
+        w.resolve(closeInfo);
+      }
+    };
 
     const flushWaiters = () => {
       while (waiters.length > 0 && messages.length > 0) {
@@ -89,9 +102,17 @@ async function connectRawWebSocket({ host, port, pathWithQuery, headers = {} }) 
           flushWaiters();
         } else if (opcode === WS_OPCODES.PING) {
           socket.write(encodeWsFrame(WS_OPCODES.PONG, payload, { mask: true }));
+        } else if (opcode === WS_OPCODES.CLOSE) {
+          const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005;
+          const reason = payload.length > 2 ? payload.subarray(2).toString('utf8') : '';
+          notifyClosed({ code, reason });
         }
       }
     };
+
+    socket.once('close', () => {
+      notifyClosed({ code: 1006, reason: '' });
+    });
 
     socket.once('error', (err) => {
       if (!upgraded) reject(err);
@@ -166,6 +187,25 @@ async function connectRawWebSocket({ host, port, pathWithQuery, headers = {} }) 
                 },
               };
               waiters.push(entry);
+            });
+          },
+          waitForClose(timeoutMs = 3000) {
+            if (closeInfo !== null) {
+              return Promise.resolve(closeInfo);
+            }
+            return new Promise((res, rej) => {
+              const timer = setTimeout(() => {
+                const idxC = closeWaiters.indexOf(entry);
+                if (idxC !== -1) closeWaiters.splice(idxC, 1);
+                rej(new Error(`Timed out waiting for WS close after ${timeoutMs}ms`));
+              }, timeoutMs);
+              const entry = {
+                resolve: (info) => {
+                  clearTimeout(timer);
+                  res(info);
+                },
+              };
+              closeWaiters.push(entry);
             });
           },
           close() {
@@ -1731,5 +1771,510 @@ test('demo-fullstack: regression suite — per-user ticket/SSE caps, SSE ticket 
     }
   } finally {
     await directApp.close();
+  }
+});
+
+test('demo-fullstack: H-3 single-port CSP allows exact importmap SHA-256 hashes and emits zero unauthorized inline scripts (SPA + SSR)', async () => {
+  const realWebIndexPath = path.join(REPO_ROOT, 'apps', 'erp-web', 'index.html');
+  const realIndexHtml = fs.readFileSync(realWebIndexPath, 'utf8');
+  const tmpWebDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-csp-web-'));
+
+  const parseScriptSrcTokens = (cspHeader) => {
+    const directives = String(cspHeader || '')
+      .split(';')
+      .map((d) => d.trim())
+      .filter(Boolean);
+    const scriptDirective = directives.find((d) => d.toLowerCase().startsWith('script-src'));
+    assert.ok(scriptDirective, `CSP header must contain script-src directive, got: ${cspHeader}`);
+    return scriptDirective.split(/\s+/).slice(1);
+  };
+
+  const inspectReturnedHtmlAgainstCsp = (html, cspHeader, modeLabel) => {
+    const scriptTokens = parseScriptSrcTokens(cspHeader);
+    assert.equal(scriptTokens.includes("'self'"), true, `${modeLabel}: script-src must include 'self'`);
+    assert.equal(scriptTokens.includes("'unsafe-inline'"), false, `${modeLabel}: script-src must NEVER allow 'unsafe-inline'`);
+    assert.equal(scriptTokens.includes("'unsafe-eval'"), false, `${modeLabel}: script-src must NEVER allow 'unsafe-eval'`);
+
+    const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+    let importMapCount = 0;
+    let jsonStateCount = 0;
+    let match;
+    while ((match = scriptRe.exec(html)) !== null) {
+      const attrs = match[1] || '';
+      const body = match[2] || '';
+      const hasSrc = /\bsrc\s*=/i.test(attrs);
+      const typeMatch = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+      const scriptType = (typeMatch?.[1] ?? typeMatch?.[2] ?? typeMatch?.[3] ?? '').trim().toLowerCase();
+
+      if (hasSrc) {
+        continue;
+      }
+      if (scriptType === 'importmap') {
+        importMapCount += 1;
+        const normalized = body.replace(/\r\n?/g, '\n');
+        const expectedHash = `'sha256-${crypto.createHash('sha256').update(normalized, 'utf8').digest('base64')}'`;
+        assert.ok(
+          scriptTokens.includes(expectedHash),
+          `${modeLabel}: script-src must include SHA-256 hash ${expectedHash} for <script type="importmap"> (got: ${scriptTokens.join(' ')})`,
+        );
+      } else if (scriptType === 'application/json') {
+        jsonStateCount += 1;
+        assert.doesNotThrow(() => JSON.parse(body), `${modeLabel}: JSON state script must contain valid JSON`);
+      } else {
+        assert.fail(
+          `${modeLabel}: Found unauthorized executable inline <script${attrs}> in single-port HTML under strict CSP`,
+        );
+      }
+    }
+
+    assert.ok(importMapCount >= 1, `${modeLabel}: Expected at least one <script type="importmap"> block`);
+    return { importMapCount, jsonStateCount };
+  };
+
+  try {
+    fs.writeFileSync(path.join(tmpWebDir, 'index.html'), realIndexHtml, 'utf8');
+
+    // 1. Single-port SPA mode
+    const { app: spaApp } = await createFullstackApp({
+      database: ':memory:',
+      renderMode: 'spa',
+      webDir: tmpWebDir,
+      logger: { level: 'silent' },
+    });
+    try {
+      const spaRes = await spaApp.fetch('/');
+      assert.equal(spaRes.status, 200);
+      const spaHtml = await spaRes.text();
+      inspectReturnedHtmlAgainstCsp(spaHtml, spaRes.headers.get('content-security-policy'), 'SPA');
+    } finally {
+      await spaApp.close();
+    }
+
+    // 2. Single-port SSR mode (ssrStateMode: 'json')
+    const { app: ssrApp } = await createFullstackApp({
+      database: ':memory:',
+      renderMode: 'ssr',
+      webDir: tmpWebDir,
+      logger: { level: 'silent' },
+    });
+    try {
+      const ssrRes = await ssrApp.fetch('/');
+      assert.equal(ssrRes.status, 200);
+      const ssrHtml = await ssrRes.text();
+      const { jsonStateCount } = inspectReturnedHtmlAgainstCsp(
+        ssrHtml,
+        ssrRes.headers.get('content-security-policy'),
+        'SSR',
+      );
+      assert.ok(
+        jsonStateCount >= 1 && ssrHtml.includes('type="application/json"'),
+        'SSR mode must serialize hydration state inside <script type="application/json">',
+      );
+    } finally {
+      await ssrApp.close();
+    }
+  } finally {
+    fs.rmSync(tmpWebDir, { recursive: true, force: true });
+  }
+});
+
+test('demo-fullstack: H-4 WebSocket global/per-user caps, disconnect cleanup, and Bearer upgrade rate limiting', async () => {
+  assert.equal(MAX_WS_CLIENTS, 200);
+  assert.equal(MAX_WS_CLIENTS_PER_USER, 5);
+
+  // 1. Per-user (2) and global (3) WS caps + disconnect cleanup
+  const { app } = await createFullstackApp({
+    database: ':memory:',
+    maxWsClients: 3,
+    maxWsClientsPerUser: 2,
+    realtimeRateLimitMax: 50,
+    logger: { level: 'silent' },
+  });
+  const info = await app.listen({ port: 0, host: '127.0.0.1' });
+  const openSockets = [];
+
+  try {
+    const admin = await loginToken(app, DEMO_CREDENTIALS.admin.email, DEMO_CREDENTIALS.admin.password);
+    const viewer = await loginToken(app, DEMO_CREDENTIALS.viewer.email, DEMO_CREDENTIALS.viewer.password);
+    const adminHeaders = { Authorization: `Bearer ${admin.accessToken}` };
+    const viewerHeaders = { Authorization: `Bearer ${viewer.accessToken}` };
+    const hub = app.get(OrdersRealtimeHub);
+
+    const a1 = await connectRawWebSocket({ host: '127.0.0.1', port: info.port, pathWithQuery: '/ws/orders', headers: adminHeaders });
+    const a2 = await connectRawWebSocket({ host: '127.0.0.1', port: info.port, pathWithQuery: '/ws/orders', headers: adminHeaders });
+    openSockets.push(a1, a2);
+    assert.equal(a1.upgraded, true);
+    assert.equal(a2.upgraded, true);
+    await a1.nextMessage(2000);
+    await a2.nextMessage(2000);
+    assert.equal(hub.getActiveWsClientCount(admin.user.id), 2);
+
+    // 3rd concurrent WS connection for Admin exceeds maxWsClientsPerUser (2)
+    const a3 = await connectRawWebSocket({ host: '127.0.0.1', port: info.port, pathWithQuery: '/ws/orders', headers: adminHeaders });
+    assert.equal(a3.upgraded, false, 'Exceeding per-user WS cap must reject upgrade');
+    assert.ok(a3.statusCode === 429 || a3.statusCode === 403, `Expected 429 or 403, got ${a3.statusCode}`);
+    assert.throws(() => hub.assertWsCapacity(admin.user.id), /Maximum concurrent WebSocket connections per user/);
+
+    // Viewer opens 1st connection -> brings global total to 3 (maxWsClients)
+    const v1 = await connectRawWebSocket({ host: '127.0.0.1', port: info.port, pathWithQuery: '/ws/orders', headers: viewerHeaders });
+    openSockets.push(v1);
+    assert.equal(v1.upgraded, true);
+    await v1.nextMessage(2000);
+    assert.equal(hub.getActiveWsClientCount(), 3);
+
+    // Viewer's 2nd connection exceeds global maxWsClients (3) even though viewer has only 1 (< 2)
+    const v2 = await connectRawWebSocket({ host: '127.0.0.1', port: info.port, pathWithQuery: '/ws/orders', headers: viewerHeaders });
+    assert.equal(v2.upgraded, false, 'Exceeding global WS cap must reject upgrade');
+    assert.ok(v2.statusCode === 503 || v2.statusCode === 403, `Expected 503 or 403, got ${v2.statusCode}`);
+    assert.throws(() => hub.assertWsCapacity(viewer.user.id), /Maximum concurrent WebSocket client limit/);
+
+    // Closing one Admin socket frees the slot cleanly in onDisconnect
+    a1.close();
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(hub.getActiveWsClientCount(admin.user.id), 1);
+    assert.equal(hub.getActiveWsClientCount(), 2);
+
+    const v2Retry = await connectRawWebSocket({ host: '127.0.0.1', port: info.port, pathWithQuery: '/ws/orders', headers: viewerHeaders });
+    openSockets.push(v2Retry);
+    assert.equal(v2Retry.upgraded, true, 'Closing a socket must free WS capacity for new connections');
+  } finally {
+    for (const ws of openSockets) {
+      try { ws.close(); } catch {}
+    }
+    await app.close();
+  }
+
+  // 2. Bearer WebSocket upgrade handshakes cannot bypass realtime rate limiting
+  const { app: rlApp } = await createFullstackApp({
+    database: ':memory:',
+    realtimeRateLimitMax: 2,
+    maxWsClientsPerUser: 10,
+    logger: { level: 'silent' },
+  });
+  const rlInfo = await rlApp.listen({ port: 0, host: '127.0.0.1' });
+  const rlSockets = [];
+  try {
+    const admin = await loginToken(rlApp, DEMO_CREDENTIALS.admin.email, DEMO_CREDENTIALS.admin.password);
+    const headers = { Authorization: `Bearer ${admin.accessToken}` };
+
+    const ws1 = await connectRawWebSocket({ host: '127.0.0.1', port: rlInfo.port, pathWithQuery: '/ws/orders', headers });
+    const ws2 = await connectRawWebSocket({ host: '127.0.0.1', port: rlInfo.port, pathWithQuery: '/ws/orders', headers });
+    rlSockets.push(ws1, ws2);
+    assert.equal(ws1.upgraded, true);
+    assert.equal(ws2.upgraded, true);
+
+    const ws3 = await connectRawWebSocket({ host: '127.0.0.1', port: rlInfo.port, pathWithQuery: '/ws/orders', headers });
+    assert.equal(ws3.upgraded, false, '3rd Bearer WS upgrade must be rate limited');
+    assert.ok(ws3.statusCode === 429 || ws3.statusCode === 403, `Expected 429 or 403, got ${ws3.statusCode}`);
+  } finally {
+    for (const ws of rlSockets) {
+      try { ws.close(); } catch {}
+    }
+    await rlApp.close();
+  }
+});
+
+test('demo-fullstack: M-39 Admin user deactivation, permission downgrade, and deletion immediately revoke live WS, SSE, and pending tickets', async () => {
+  const { app, dataSource } = await createFullstackApp({
+    database: ':memory:',
+    logger: { level: 'silent' },
+  });
+  const info = await app.listen({ port: 0, host: '127.0.0.1' });
+  const baseUrl = `http://127.0.0.1:${info.port}`;
+  const openSockets = [];
+  const sseAborts = [];
+
+  try {
+    const admin = await loginToken(app, DEMO_CREDENTIALS.admin.email, DEMO_CREDENTIALS.admin.password);
+    const viewer = await loginToken(app, DEMO_CREDENTIALS.viewer.email, DEMO_CREDENTIALS.viewer.password);
+    const adminHeaders = { Authorization: `Bearer ${admin.accessToken}` };
+    const viewerHeaders = { Authorization: `Bearer ${viewer.accessToken}` };
+
+    // 1. Open live WS + live SSE + pending ticket for Viewer
+    const viewerWs = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: '/ws/orders',
+      headers: viewerHeaders,
+    });
+    openSockets.push(viewerWs);
+    assert.equal(viewerWs.upgraded, true);
+    await viewerWs.nextMessage(2000);
+
+    const viewerSseAbort = new AbortController();
+    sseAborts.push(viewerSseAbort);
+    const viewerSseRes = await fetch(`${baseUrl}/api/orders/stream`, {
+      headers: viewerHeaders,
+      signal: viewerSseAbort.signal,
+    });
+    assert.equal(viewerSseRes.status, 200);
+    const sseReader = viewerSseRes.body.getReader();
+    const firstChunk = await sseReader.read();
+    assert.equal(firstChunk.done, false);
+
+    const ticketRes = await fetch(`${baseUrl}/api/orders/realtime-ticket`, {
+      method: 'POST',
+      headers: viewerHeaders,
+    });
+    assert.equal(ticketRes.status, 200);
+    const { ticket: pendingTicket } = await ticketRes.json();
+
+    // Admin deactivates Viewer via /admin/api/resources/users/:id
+    const deactivateRes = await app.fetch(`/admin/api/resources/users/${viewer.user.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      json: { active: false },
+    });
+    assert.equal(deactivateRes.status, 200);
+
+    // Live WS must close with code 4001 ('Session revoked')
+    const closeInfo = await viewerWs.waitForClose(2000);
+    assert.equal(closeInfo.code, 4001);
+    assert.equal(closeInfo.reason, 'Session revoked');
+
+    // Live SSE stream must terminate cleanly (done === true)
+    const endRead = await Promise.race([
+      sseReader.read(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('SSE stream did not terminate after revocation')), 2000)),
+    ]);
+    assert.equal(endRead.done, true, 'SSE stream must close immediately when user is deactivated via Admin');
+
+    // Pending ticket must have been invalidated
+    const hub = app.get(OrdersRealtimeHub);
+    assert.equal(hub.consumeTicket(pendingTicket), null, 'Pending tickets must be revoked on user deactivation');
+
+    // 2. Permission downgrade (removing orders.read) via Admin also revokes live WS
+    const pw = app.get(PasswordService);
+    const jwt = app.get(JwtService);
+    const tempUser = await dataSource.getRepository(UserEntity).insert({
+      email: 'downgrade-me@nulweld.dev',
+      fullName: 'Downgrade User',
+      role: 'VIEWER',
+      permissions: ['orders.read', 'customers.read'],
+      passwordHash: await pw.hash('TempPass123!'),
+      active: true,
+    });
+    const tempToken = jwt.sign({ sub: tempUser.id, email: tempUser.email, role: 'VIEWER' });
+    const tempWs = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: '/ws/orders',
+      headers: { Authorization: `Bearer ${tempToken}` },
+    });
+    openSockets.push(tempWs);
+    assert.equal(tempWs.upgraded, true);
+    await tempWs.nextMessage(2000);
+
+    const downgradeRes = await app.fetch(`/admin/api/resources/users/${tempUser.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      json: { permissions: ['customers.read'] },
+    });
+    assert.equal(downgradeRes.status, 200);
+    const downgradeClose = await tempWs.waitForClose(2000);
+    assert.equal(downgradeClose.code, 4001);
+
+    // 3. Re-grant orders.read, connect WS, then DELETE user via Admin -> revokes live WS
+    await app.fetch(`/admin/api/resources/users/${tempUser.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      json: { permissions: ['orders.read'] },
+    });
+    const tempWs2 = await connectRawWebSocket({
+      host: '127.0.0.1',
+      port: info.port,
+      pathWithQuery: '/ws/orders',
+      headers: { Authorization: `Bearer ${tempToken}` },
+    });
+    openSockets.push(tempWs2);
+    assert.equal(tempWs2.upgraded, true);
+    await tempWs2.nextMessage(2000);
+
+    const delRes = await app.fetch(`/admin/api/resources/users/${tempUser.id}`, {
+      method: 'DELETE',
+      headers: adminHeaders,
+    });
+    assert.equal(delRes.status, 200);
+    const delClose = await tempWs2.waitForClose(2000);
+    assert.equal(delClose.code, 4001);
+  } finally {
+    for (const ac of sseAborts) ac.abort();
+    for (const ws of openSockets) {
+      try { ws.close(); } catch {}
+    }
+    await app.close();
+  }
+});
+
+test('demo-fullstack: M-40 Admin OrderEntity enforces domain invariants & broadcasts realtime events; Apps Low rejects empty PATCH & gates withDeleted', async () => {
+  const { app } = await createFullstackApp({
+    database: ':memory:',
+    logger: { level: 'silent' },
+  });
+
+  try {
+    const admin = await loginToken(app, DEMO_CREDENTIALS.admin.email, DEMO_CREDENTIALS.admin.password);
+    const viewer = await loginToken(app, DEMO_CREDENTIALS.viewer.email, DEMO_CREDENTIALS.viewer.password);
+    const adminHeaders = { Authorization: `Bearer ${admin.accessToken}` };
+    const viewerHeaders = { Authorization: `Bearer ${viewer.accessToken}` };
+
+    const { items: customers } = await (await app.fetch('/api/customers', { headers: adminHeaders })).json();
+    const customer = customers[0];
+
+    const emitted = [];
+    const unsub = app.eventBus.on(ORDER_CHANGED_EVENT, (evt) => emitted.push(evt));
+
+    try {
+      // 1. Admin OrderEntity beforeCreate rejects non-draft status and negative/oversized totalAmount
+      const badStatusCreate = await app.fetch('/admin/api/resources/orders', {
+        method: 'POST',
+        headers: adminHeaders,
+        json: {
+          orderNumber: 'ORD-ADMIN-BAD-STATUS',
+          customerId: customer.id,
+          status: 'shipped',
+          totalAmount: '100.00',
+          currency: 'EUR',
+        },
+      });
+      assert.equal(badStatusCreate.status, 400);
+
+      const negTotalCreate = await app.fetch('/admin/api/resources/orders', {
+        method: 'POST',
+        headers: adminHeaders,
+        json: {
+          orderNumber: 'ORD-ADMIN-NEG',
+          customerId: customer.id,
+          status: 'draft',
+          totalAmount: '-25.00',
+          currency: 'EUR',
+        },
+      });
+      assert.equal(negTotalCreate.status, 400);
+
+      const overTotalCreate = await app.fetch('/admin/api/resources/orders', {
+        method: 'POST',
+        headers: adminHeaders,
+        json: {
+          orderNumber: 'ORD-ADMIN-OVER',
+          customerId: customer.id,
+          status: 'draft',
+          totalAmount: '1000000000.00',
+          currency: 'EUR',
+        },
+      });
+      assert.equal(overTotalCreate.status, 400);
+
+      // Valid Admin create succeeds and emits order.created
+      const createRes = await app.fetch('/admin/api/resources/orders', {
+        method: 'POST',
+        headers: adminHeaders,
+        json: {
+          orderNumber: 'ORD-ADMIN-LIVE-1',
+          customerId: customer.id,
+          status: 'draft',
+          totalAmount: '250.5',
+          currency: 'EUR',
+        },
+      });
+      assert.equal(createRes.status, 201);
+      const created = (await createRes.json()).data;
+      assert.equal(created.totalAmount, '250.50');
+      assert.equal(emitted.at(-1)?.type, 'order.created');
+      assert.equal(emitted.at(-1)?.orderId, created.id);
+
+      // 2. Admin OrderEntity beforeUpdate rejects invalid transitions (draft -> shipped), negative total, and currency change on non-draft
+      const skipToShipped = await app.fetch(`/admin/api/resources/orders/${created.id}`, {
+        method: 'PATCH',
+        headers: adminHeaders,
+        json: { status: 'shipped' },
+      });
+      assert.equal(skipToShipped.status, 400);
+
+      const negPatch = await app.fetch(`/admin/api/resources/orders/${created.id}`, {
+        method: 'PATCH',
+        headers: adminHeaders,
+        json: { totalAmount: '-1.00' },
+      });
+      assert.equal(negPatch.status, 400);
+
+      // Valid draft -> confirmed update succeeds and emits order.updated
+      const confirmPatch = await app.fetch(`/admin/api/resources/orders/${created.id}`, {
+        method: 'PATCH',
+        headers: adminHeaders,
+        json: { status: 'confirmed' },
+      });
+      assert.equal(confirmPatch.status, 200);
+      assert.equal(emitted.at(-1)?.type, 'order.updated');
+      assert.equal(emitted.at(-1)?.status, 'confirmed');
+
+      // Cannot downgrade confirmed -> draft or change currency once confirmed
+      const downgradeDraft = await app.fetch(`/admin/api/resources/orders/${created.id}`, {
+        method: 'PATCH',
+        headers: adminHeaders,
+        json: { status: 'draft' },
+      });
+      assert.equal(downgradeDraft.status, 400);
+
+      const changeCurrOnConfirmed = await app.fetch(`/admin/api/resources/orders/${created.id}`, {
+        method: 'PATCH',
+        headers: adminHeaders,
+        json: { currency: 'USD' },
+      });
+      assert.equal(changeCurrOnConfirmed.status, 400);
+
+      // 3. Admin soft-delete emits order.deleted, and restore emits order.restored
+      const delRes = await app.fetch(`/admin/api/resources/orders/${created.id}`, {
+        method: 'DELETE',
+        headers: adminHeaders,
+      });
+      assert.equal(delRes.status, 200);
+      assert.equal(emitted.at(-1)?.type, 'order.deleted');
+      assert.equal(emitted.at(-1)?.orderId, created.id);
+
+      const restoreRes = await app.fetch(`/admin/api/resources/orders/${created.id}/restore`, {
+        method: 'POST',
+        headers: adminHeaders,
+      });
+      assert.equal(restoreRes.status, 200);
+      assert.equal(emitted.at(-1)?.type, 'order.restored');
+      assert.equal(emitted.at(-1)?.orderId, created.id);
+
+      // 4. Apps Low: OrdersService.update rejects empty PATCH payloads ({} and { version }) without version bump or event
+      const beforeEmptyGet = await (await app.fetch(`/api/orders/${created.id}`, { headers: adminHeaders })).json();
+      const eventsBeforeEmpty = emitted.length;
+
+      const emptyPatch1 = await app.fetch(`/api/orders/${created.id}`, {
+        method: 'PATCH',
+        headers: adminHeaders,
+        json: {},
+      });
+      assert.equal(emptyPatch1.status, 400);
+
+      const emptyPatch2 = await app.fetch(`/api/orders/${created.id}`, {
+        method: 'PATCH',
+        headers: adminHeaders,
+        json: { version: beforeEmptyGet.version },
+      });
+      assert.equal(emptyPatch2.status, 400);
+
+      const afterEmptyGet = await (await app.fetch(`/api/orders/${created.id}`, { headers: adminHeaders })).json();
+      assert.equal(afterEmptyGet.version, beforeEmptyGet.version, 'Empty PATCH must not bump optimistic lock version');
+      assert.equal(emitted.length, eventsBeforeEmpty, 'Empty PATCH must not emit a spurious order.updated event');
+
+      // 5. Apps Low: GET /api/orders?withDeleted=true is gated behind orders.write or orders.delete
+      const viewerWithDeleted = await app.fetch('/api/orders?withDeleted=true', { headers: viewerHeaders });
+      assert.equal(viewerWithDeleted.status, 403, 'Viewer without orders.write/orders.delete must get 403 on withDeleted=true');
+
+      const viewerActiveOnly = await app.fetch('/api/orders?withDeleted=false', { headers: viewerHeaders });
+      assert.equal(viewerActiveOnly.status, 200);
+
+      const adminWithDeleted = await app.fetch('/api/orders?withDeleted=true', { headers: adminHeaders });
+      assert.equal(adminWithDeleted.status, 200);
+    } finally {
+      unsub();
+    }
+  } finally {
+    await app.close();
   }
 });

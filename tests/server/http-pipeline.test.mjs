@@ -10,10 +10,13 @@ import { createApp, h } from '../../packages/core/index.js';
 import {
   ASYNC_DISPOSE,
   BadRequestException,
+  Body,
   CONTROLLER_META,
   ConfigModule,
   ConfigService,
+  Controller,
   GUARDS_META,
+  Get,
   HealthModule,
   HealthService,
   Logger,
@@ -21,6 +24,7 @@ import {
   NotFoundException,
   ParseBoolPipe,
   ParseIntPipe,
+  Post,
   ROUTES_META,
   ROUTE_META,
   ROUTE_PARAMS_META,
@@ -28,12 +32,15 @@ import {
   StaticAssetsModule,
   UuidPipe,
   ValidationPipe,
+  cors,
   createServer,
   defineController,
   defineModule,
   inject,
   route,
+  securityHeaders,
 } from '../../packages/server/index.js';
+import { IsString } from '../../packages/schema/index.js';
 import { createTestingModule } from '../../packages/server/testing.js';
 
 describe('@nulweld/server Routing, Pipeline, Adapters, Logger, Config, Health & Static/SSR', () => {
@@ -602,5 +609,180 @@ describe('@nulweld/server Routing, Pipeline, Adapters, Logger, Config, Health & 
       await app.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('prevents percent-encoded path-scoped middleware bypass [H-1], merges parameter ValidationPipe options before stripping [M-4], deduplicates routes, honors combinedMeta, logs JSON HTTP 4xx/5xx levels, and keeps outer headers on 400 query errors', async () => {
+    // 1. [H-1] Path-scoped middleware cannot be bypassed via percent-encoding (/%61dmin/data) or exclude traversal
+    const AdminCtrl = defineController('/admin', {
+      setup() {
+        return {
+          data: route.get('/data', () => ({ secret: true })),
+        };
+      },
+    });
+    const PublicCtrl = defineController('/public', {
+      setup() {
+        return {
+          info: route.get('/info', () => ({ ok: true })),
+        };
+      },
+    });
+
+    const mwHits = [];
+    const mwApp = await createServer(
+      defineModule({ name: 'MwBypassApp', controllers: [AdminCtrl, PublicCtrl] }),
+      { accessLog: false },
+    );
+    mwApp.use(securityHeaders());
+    mwApp.use(cors({ origin: 'https://client.example' }));
+    mwApp.use(
+      (ctx, next) => {
+        mwHits.push(`admin:${ctx.pathname}`);
+        return next();
+      },
+      { path: '/admin/*' },
+    );
+    mwApp.use(
+      (ctx, next) => {
+        mwHits.push(`guard:${ctx.pathname}`);
+        return next();
+      },
+      { exclude: '/public/*' },
+    );
+
+    try {
+      // Encoded /%61dmin/data MUST trigger `{ path: '/admin/*' }`
+      await mwApp.fetch('/%61dmin/data');
+      assert.ok(mwHits.includes('admin:/%61dmin/data'), `Expected /%61dmin/data to trigger /admin/* middleware: ${JSON.stringify(mwHits)}`);
+
+      // Encoded traversal /public%2f..%2fadmin/data (where WHATWG URL keeps %2f uncollapsed!) MUST trigger BOTH /admin/* AND non-excluded guard
+      await mwApp.fetch('/public%2f..%2fadmin/data');
+      assert.ok(mwHits.includes('admin:/public%2f..%2fadmin/data'));
+      assert.ok(mwHits.includes('guard:/public%2f..%2fadmin/data'));
+
+      // Encoded exclude /%70ublic/info or /public%2Finfo MUST NOT match `exclude: '/public/*'`
+      await mwApp.fetch('/%70ublic/info');
+      assert.ok(mwHits.includes('guard:/%70ublic/info'));
+      await mwApp.fetch('/public%2Finfo');
+      assert.ok(mwHits.includes('guard:/public%2Finfo'));
+
+      // Malformed % encoding fails closed (included in path-scoped mw, never excluded)
+      await mwApp.fetch('/%ZZ/bad');
+      assert.ok(mwHits.includes('admin:/%ZZ/bad'));
+      assert.ok(mwHits.includes('guard:/%ZZ/bad'));
+
+      // Legitimate /public/info IS excluded cleanly
+      const beforePublic = mwHits.length;
+      const pubRes = await mwApp.fetch('/public/info');
+      assert.equal(pubRes.status, 200);
+      assert.equal(mwHits.length, beforePublic);
+
+      // Low: 400 prototype-pollution query error still receives outer securityHeaders() & cors() headers
+      const protoRes = await mwApp.fetch('/public/info?__proto__=polluted', {
+        headers: { origin: 'https://client.example' },
+      });
+      assert.equal(protoRes.status, 400);
+      assert.equal(protoRes.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(protoRes.headers.get('access-control-allow-origin'), 'https://client.example');
+    } finally {
+      await mwApp.close();
+    }
+
+    // 2. [M-4] Parameter-level ValidationPipe({ forbidNonWhitelisted: true }) is NOT bypassed by looser global ValidationPipe({ whitelist: true })
+    class CreateWidgetDto {
+      name;
+    }
+    IsString()(CreateWidgetDto.prototype, 'name');
+
+    class WidgetCtrl {
+      strictA(dto) {
+        return { name: dto.name, isDto: dto instanceof CreateWidgetDto };
+      }
+      strictB(dto) {
+        return { name: dto.name, isDto: dto instanceof CreateWidgetDto };
+      }
+      loose(dto) {
+        return { name: dto.name, keys: Object.keys(dto) };
+      }
+    }
+    Controller({
+      prefix: '/widgets',
+      meta: { version: '2', status: 201, headers: { 'x-ctrl-meta': 'from-combined' } },
+    })(WidgetCtrl);
+    Post('/strict-a')(WidgetCtrl.prototype, 'strictA', Object.getOwnPropertyDescriptor(WidgetCtrl.prototype, 'strictA'));
+    Body(CreateWidgetDto, new ValidationPipe({ forbidNonWhitelisted: true }))(WidgetCtrl.prototype, 'strictA', 0);
+    Post('/strict-b')(WidgetCtrl.prototype, 'strictB', Object.getOwnPropertyDescriptor(WidgetCtrl.prototype, 'strictB'));
+    Body(new ValidationPipe(CreateWidgetDto, { forbidNonWhitelisted: true }))(WidgetCtrl.prototype, 'strictB', 0);
+    Post('/loose')(WidgetCtrl.prototype, 'loose', Object.getOwnPropertyDescriptor(WidgetCtrl.prototype, 'loose'));
+    Body(CreateWidgetDto)(WidgetCtrl.prototype, 'loose', 0);
+
+    // Re-register duplicate GET route to test RouteRegistry/Router deduplication
+    const DupCtrlA = defineController('/dup', {
+      setup: () => ({ get: route.get('/item', () => ({ version: 'first' })) }),
+    });
+    const DupCtrlB = defineController('/dup', {
+      setup: () => ({ get: route.get('/item', () => ({ version: 'second' })) }),
+    });
+
+    const valApp = await createServer(
+      defineModule({ name: 'ValMergeApp', controllers: [WidgetCtrl, DupCtrlA, DupCtrlB] }),
+      { accessLog: false },
+    );
+    valApp.useGlobalPipes(new ValidationPipe({ whitelist: true }));
+
+    try {
+      // Low: decorated controller reads version, status, headers from combinedMeta
+      const okA = await valApp.fetch('/v2/widgets/strict-a', { method: 'POST', json: { name: 'bolt' } });
+      assert.equal(okA.status, 201);
+      assert.equal(okA.headers.get('x-ctrl-meta'), 'from-combined');
+      assert.deepEqual(await okA.json(), { name: 'bolt', isDto: true });
+
+      // Unknown property rejected with 400 (NOT silently stripped by global whitelist pipe!)
+      const rejA = await valApp.fetch('/v2/widgets/strict-a', {
+        method: 'POST',
+        json: { name: 'bolt', extraForbidden: true },
+      });
+      assert.equal(rejA.status, 400);
+
+      const rejB = await valApp.fetch('/v2/widgets/strict-b', {
+        method: 'POST',
+        json: { name: 'nut', extraForbidden: true },
+      });
+      assert.equal(rejB.status, 400);
+
+      // Loose endpoint still strips unknown properties via global whitelist pipe
+      const looseRes = await valApp.fetch('/v2/widgets/loose', {
+        method: 'POST',
+        json: { name: 'washer', extraStripped: true },
+      });
+      assert.equal(looseRes.status, 201);
+      assert.deepEqual(await looseRes.json(), { name: 'washer', keys: ['name'] });
+
+      // Low: re-registered METHOD + path is deduplicated in routes, manifest, and router._allRoutes
+      const dupRes = await valApp.fetch('/dup/item');
+      assert.equal(dupRes.status, 200);
+      assert.deepEqual(await dupRes.json(), { version: 'second' });
+      const manifestDups = valApp.getRouteManifest().filter((r) => r.method === 'GET' && r.fullPath === '/dup/item');
+      assert.equal(manifestDups.length, 1);
+      const routerDups = valApp.routeRegistry.router._allRoutes.filter((r) => r.method === 'GET' && r.path === '/dup/item');
+      assert.equal(routerDups.length, 1);
+    } finally {
+      await valApp.close();
+    }
+
+    // 3. Low: JSON mode Logger.http() emits 5xx at 'error', 4xx at 'warn', 2xx at 'info'
+    const jsonLines = [];
+    const jsonLogger = new Logger({
+      format: 'json',
+      level: 'info',
+      write: (line, lvl) => jsonLines.push({ parsed: JSON.parse(line), lvl }),
+    });
+    jsonLogger.http({ method: 'GET', path: '/ok', status: 200, durationMs: 2 });
+    jsonLogger.http({ method: 'GET', path: '/missing', status: 404, durationMs: 3 });
+    jsonLogger.http({ method: 'POST', path: '/boom', status: 500, durationMs: 5 });
+    assert.equal(jsonLines[0].parsed.level, 'info');
+    assert.equal(jsonLines[1].parsed.level, 'warn');
+    assert.equal(jsonLines[2].parsed.level, 'error');
+    assert.equal(jsonLines[2].lvl, 'error');
   });
 });

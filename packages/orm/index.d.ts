@@ -46,6 +46,7 @@ export interface ColumnMetadata {
     onUpdate: string | null;
   } | null;
   comment?: string;
+  nativeType?: string;
 }
 
 export interface SqlDialect {
@@ -95,6 +96,7 @@ export interface DriverConnection {
 
 export interface AcquireConnectionOptions {
   signal?: AbortSignal;
+  acquireTimeoutMs?: number;
 }
 
 export interface DatabaseDriver {
@@ -314,6 +316,7 @@ export interface EntityDecoratorOptions {
   name?: string;
   table?: string;
   schema?: string;
+  namingStrategy?: 'snake_case' | 'asis';
 }
 
 export interface ColumnDecoratorOptions {
@@ -336,6 +339,7 @@ export interface ColumnDecoratorOptions {
   enum?: readonly string[];
   enumValues?: readonly string[];
   comment?: string;
+  nativeType?: string;
 }
 
 export interface JoinColumnOptions {
@@ -385,9 +389,9 @@ export declare function VersionColumn(options?: ColumnDecoratorOptions): Propert
 export declare function VersionColumn(target: object, propertyKey: string | symbol): void;
 
 export declare function Index(
-  nameOrColumnsOrOptions?: string | string[] | { name?: string; unique?: boolean; where?: string | null },
-  columnsOrOptions?: string[] | { name?: string; unique?: boolean; where?: string | null },
-  extraOptions?: { unique?: boolean; where?: string | null },
+  nameOrColumnsOrOptions?: string | string[] | { name?: string; unique?: boolean; where?: string | SqlFragment | null },
+  columnsOrOptions?: string[] | { name?: string; unique?: boolean; where?: string | SqlFragment | null },
+  extraOptions?: { unique?: boolean; where?: string | SqlFragment | null },
 ): ClassDecorator & PropertyDecorator;
 export declare function Index(target: object, propertyKey: string | symbol): void;
 
@@ -505,7 +509,7 @@ export interface QueryScope {
 }
 
 export declare const SOFT_DELETE_SCOPE: QueryScope;
-export declare function isScopeDisabled(scopeName: string, options?: { withDeleted?: boolean; unscoped?: boolean | string[] }): boolean;
+export declare function isScopeDisabled(scopeName: string, options?: ScopeOptions): boolean;
 
 export interface SubscriberEvent<T = Record<string, any>> {
   entity: T;
@@ -600,15 +604,15 @@ export declare class Repository<T = Record<string, any>> {
   findOneBy(where: WhereCondition<T>, options?: Omit<FindOptions<T>, 'where'>): Promise<T | null>;
   findOneOrFail(options?: FindOptions<T>): Promise<T>;
   findAndCount(options?: FindOptions<T>): Promise<[T[], number]>;
-  count(options?: Pick<FindOptions<T>, 'where' | 'withDeleted' | 'unscoped'>): Promise<number>;
-  exists(options?: Pick<FindOptions<T>, 'where' | 'withDeleted' | 'unscoped'>): Promise<boolean>;
+  count(options?: Pick<FindOptions<T>, 'where' | 'withDeleted' | 'unscoped' | 'withoutScopes'>): Promise<number>;
+  exists(options?: Pick<FindOptions<T>, 'where' | 'withDeleted' | 'unscoped' | 'withoutScopes'>): Promise<boolean>;
   save(entity: Partial<T>, options?: ScopeOptions): Promise<T>;
   save(entities: Array<Partial<T>>, options?: ScopeOptions): Promise<T[]>;
   insert(entity: Partial<T>, options?: ScopeOptions): Promise<T>;
   insert(entities: Array<Partial<T>>, options?: ScopeOptions): Promise<T[]>;
   update(criteria: string | number | bigint | Array<string | number | bigint> | WhereCondition<T>, partial: Partial<T>, options?: MutationOptions): Promise<{ affected: number }>;
-  upsert(entity: Partial<T>, conflictPathsOrOpts: string[] | { conflictPaths: string[] }, options?: ScopeOptions): Promise<T>;
-  upsert(entities: Array<Partial<T>>, conflictPathsOrOpts: string[] | { conflictPaths: string[] }, options?: ScopeOptions): Promise<T[]>;
+  upsert(entity: Partial<T>, conflictPathsOrOpts: string[] | { conflictPaths: string[] }, options?: ScopeOptions): Promise<T | null>;
+  upsert(entities: Array<Partial<T>>, conflictPathsOrOpts: string[] | { conflictPaths: string[] }, options?: ScopeOptions): Promise<Array<T | null>>;
   delete(criteria: string | number | bigint | Array<string | number | bigint> | WhereCondition<T>, options?: MutationOptions): Promise<{ affected: number }>;
   softDelete(criteria: string | number | bigint | Array<string | number | bigint> | WhereCondition<T>, options?: MutationOptions): Promise<{ affected: number }>;
   restore(criteria: string | number | bigint | Array<string | number | bigint> | WhereCondition<T>, options?: MutationOptions): Promise<{ affected: number }>;
@@ -666,15 +670,19 @@ export interface DataSourceOptions {
   url?: string;
   host?: string;
   port?: number;
+  socketPath?: string;
   user?: string;
   username?: string;
   password?: string;
   ssl?: boolean | Record<string, unknown>;
   connectTimeoutMs?: number;
+  acquireTimeoutMs?: number;
+  cancelGraceMs?: number;
   allowPublicKeyRetrieval?: boolean;
   applicationName?: string;
   typeParsers?: Record<number, (raw: Buffer, formatCode: number) => any>;
   charset?: string | number;
+  timezone?: string;
   keepAlive?: boolean;
   pool?: Record<string, unknown>;
   wal?: boolean;
@@ -732,6 +740,19 @@ export declare class DataSource {
   [Symbol.dispose](): void;
 }
 
+/**
+ * Creates a DataSource connecting SQLite, PostgreSQL, or MySQL with zero external dependencies.
+ * @example
+ * ```ts
+ * const ds = createDataSource({
+ *   type: 'sqlite',
+ *   database: './data/app.sqlite',
+ *   entities: [TaskEntity],
+ *   synchronize: process.env.NODE_ENV !== 'production',
+ * });
+ * await ds.initialize();
+ * ```
+ */
 export declare function createDataSource(options: DataSourceOptions): DataSource;
 
 // ============================================================================
@@ -790,6 +811,58 @@ export interface SqliteDriverOptions {
   foreignKeys?: boolean;
   busyTimeoutMs?: number;
   maxCachedStatements?: number;
+  acquireTimeoutMs?: number;
+}
+
+export interface DriverPoolStats {
+  total: number;
+  idle: number;
+  active: number;
+  waiting: number;
+}
+
+export interface PostgresDriverOptions {
+  url?: string;
+  host?: string;
+  port?: number;
+  socketPath?: string;
+  database?: string;
+  user?: string;
+  username?: string;
+  password?: string;
+  ssl?: boolean | Record<string, unknown>;
+  applicationName?: string;
+  typeParsers?: Record<number, (raw: Buffer, formatCode: number) => any>;
+  min?: number;
+  max?: number;
+  idleTimeoutMs?: number;
+  acquireTimeoutMs?: number;
+  connectTimeoutMs?: number;
+  cancelGraceMs?: number;
+  keepAlive?: boolean;
+  [key: string]: unknown;
+}
+
+export interface MysqlDriverOptions {
+  url?: string;
+  host?: string;
+  port?: number;
+  socketPath?: string;
+  database?: string;
+  user?: string;
+  username?: string;
+  password?: string;
+  ssl?: boolean | Record<string, unknown>;
+  allowPublicKeyRetrieval?: boolean;
+  charset?: string | number;
+  timezone?: string;
+  min?: number;
+  max?: number;
+  idleTimeoutMs?: number;
+  acquireTimeoutMs?: number;
+  connectTimeoutMs?: number;
+  keepAlive?: boolean;
+  [key: string]: unknown;
 }
 
 export declare class SqliteDriver implements DatabaseDriver {
@@ -812,7 +885,9 @@ export declare function createSqliteDriver(options?: SqliteDriverOptions): Sqlit
 
 export declare class PostgresDriver implements DatabaseDriver {
   readonly dialect: PostgresDialect;
-  constructor(options?: Record<string, unknown>);
+  readonly isConnected: boolean;
+  readonly poolStats: DriverPoolStats;
+  constructor(options?: string | PostgresDriverOptions);
   connect(): Promise<void>;
   close(): Promise<void>;
   query<TRow = Record<string, unknown>>(sql: string, params?: unknown[], opts?: QueryOptions): Promise<QueryResult<TRow>>;
@@ -822,11 +897,13 @@ export declare class PostgresDriver implements DatabaseDriver {
   ping(): Promise<boolean>;
   [Symbol.asyncDispose](): Promise<void>;
 }
-export declare function createPostgresDriver(options?: Record<string, unknown>): PostgresDriver;
+export declare function createPostgresDriver(options?: string | PostgresDriverOptions): PostgresDriver;
 
 export declare class MysqlDriver implements DatabaseDriver {
   readonly dialect: MysqlDialect;
-  constructor(options?: Record<string, unknown>);
+  readonly isConnected: boolean;
+  readonly poolStats: DriverPoolStats;
+  constructor(options?: string | MysqlDriverOptions);
   connect(): Promise<void>;
   close(): Promise<void>;
   query<TRow = Record<string, unknown>>(sql: string, params?: unknown[], opts?: QueryOptions): Promise<QueryResult<TRow>>;
@@ -836,7 +913,7 @@ export declare class MysqlDriver implements DatabaseDriver {
   ping(): Promise<boolean>;
   [Symbol.asyncDispose](): Promise<void>;
 }
-export declare function createMysqlDriver(options?: Record<string, unknown>): MysqlDriver;
+export declare function createMysqlDriver(options?: string | MysqlDriverOptions): MysqlDriver;
 
 export declare function adaptPgPool(pool: any, options?: { dialect?: SqlDialect }): DatabaseDriver;
 export declare const createPgPoolDriver: typeof adaptPgPool;
@@ -897,14 +974,31 @@ export interface SchemaDiff {
   hasChanges: boolean;
   tablesToCreate: any[];
   tablesToDrop: string[];
-  columnsToAdd: Array<{ table: string; column: any }>;
-  columnsToDrop: Array<{ table: string; columnName: string }>;
-  indexesToAdd: Array<{ table: string; index: any }>;
-  indexesToDrop: Array<{ table: string; indexName: string }>;
+  columnsToAdd: Array<{ table: string; tableKey: string; schema: string | null; column: any }>;
+  columnsToDrop: Array<{ table: string; tableKey: string; schema: string | null; columnName: string }>;
+  columnsToAlter: Array<{
+    table: string;
+    tableKey: string;
+    schema: string | null;
+    columnName: string;
+    previous: any;
+    column: any;
+    changes: string[];
+  }>;
+  indexesToAdd: Array<{ table: string; tableKey: string; schema: string | null; index: any }>;
+  indexesToDrop: Array<{ table: string; tableKey: string; schema: string | null; indexName: string }>;
+  indexesToAlter: Array<{
+    table: string;
+    tableKey: string;
+    schema: string | null;
+    indexName: string;
+    previous: any;
+    index: any;
+  }>;
 }
 
 export declare function buildColumnDdl(colDef: any, dialect: SqlDialect, opts?: { compositePk?: boolean; isAlter?: boolean }): string;
-export declare function introspectDatabase(driver: DatabaseDriver): Promise<SchemaSnapshot>;
+export declare function introspectDatabase(driver: DatabaseDriver, opts?: { schemas?: string[] }): Promise<SchemaSnapshot>;
 export declare function buildSnapshotFromEntities(entities: EntityTarget[], dialect: SqlDialect, namingStrategy?: 'snake_case' | 'asis'): SchemaSnapshot;
 export declare function diffSnapshots(fromSnapshot: SchemaSnapshot, toSnapshot: SchemaSnapshot): SchemaDiff;
 export declare function synchronizeSchema(dataSource: DataSource, options?: { dropUnusedColumns?: boolean }): Promise<{ executedStatements: number; diff: SchemaDiff }>;

@@ -12,12 +12,14 @@ import {
   Injectable,
   JwtService,
   Logger,
+  MemoryRateLimitStore,
   Post,
   RequirePermissions,
   ServiceUnavailableException,
   TooManyRequestsException,
   UnauthorizedException,
   UseGuards,
+  createToken,
   defineGateway,
   inject,
   sse,
@@ -26,6 +28,7 @@ import {
   type OnModuleDestroy,
   type OnModuleInit,
   type SseEvent,
+  type WebSocketConnection,
   type WebSocketGatewayRuntime,
 } from '@nulweld/server';
 import type { OrderRealtimeEvent } from '@workspace/erp-shared';
@@ -38,6 +41,18 @@ export const ORDER_CHANGED_EVENT = 'orders.changed';
 export const ORDERS_WS_ROOM = 'orders';
 export const MAX_TICKETS_PER_USER = 10;
 export const MAX_SSE_SUBSCRIBERS_PER_USER = 5;
+export const MAX_WS_CLIENTS = 200;
+export const MAX_WS_CLIENTS_PER_USER = 5;
+
+export interface RealtimeLimitsConfig {
+  maxWsClients?: number;
+  maxWsClientsPerUser?: number;
+  wsRateLimitStore?: MemoryRateLimitStore;
+  wsRateLimitMax?: number;
+  wsRateLimitWindowMs?: number;
+}
+
+export const REALTIME_LIMITS_TOKEN = createToken<RealtimeLimitsConfig>('erp.orders.realtimeLimits');
 
 const ALLOWED_WS_ROOMS = Object.freeze(new Set<string>([ORDERS_WS_ROOM]));
 const MAX_ROOMS_PER_CLIENT = 4;
@@ -80,6 +95,7 @@ interface SseSubscriber {
   userId: string;
   queue: Array<OrderRealtimeEvent & { seq: number }>;
   notify: (() => void) | null;
+  release: (() => void) | null;
   closed: boolean;
 }
 
@@ -92,7 +108,8 @@ interface RealtimeTicketRecord {
  * Coordinates live push updates from `EventBus` to both:
  * 1. Connected RFC 6455 WebSocket clients in the `orders` room (`/ws/orders`)
  * 2. Active Server-Sent Events streams (`GET /api/orders/stream`)
- * Also manages short-lived single-use opaque tickets so JWTs are never placed in URLs.
+ * Also manages short-lived single-use opaque tickets, connection caps, WS upgrade throttling,
+ * and immediate session revocation when a user is deactivated or downgraded.
  */
 @Injectable()
 export class OrdersRealtimeHub implements OnModuleInit, OnModuleDestroy {
@@ -100,16 +117,56 @@ export class OrdersRealtimeHub implements OnModuleInit, OnModuleDestroy {
   private gateway: WebSocketGatewayRuntime | null = null;
   private readonly sseSubscribers = new Set<SseSubscriber>();
   private readonly sseSubscribersByUser = new Map<string, Set<SseSubscriber>>();
+  private readonly wsClients = new Set<WebSocketConnection>();
+  private readonly wsClientsByUser = new Map<string, Set<WebSocketConnection>>();
+  private readonly wsClientUser = new WeakMap<WebSocketConnection, string>();
   private readonly tickets = new Map<string, RealtimeTicketRecord>();
   private readonly ticketsByUser = new Map<string, Set<string>>();
   private unsubscribeBus: (() => void) | null = null;
   private eventSeq = 0;
+
+  readonly maxWsClients: number;
+  readonly maxWsClientsPerUser: number;
+  private readonly wsRateLimitStore: MemoryRateLimitStore;
+  private readonly ownsWsRateLimitStore: boolean;
+  private readonly wsRateLimitMax: number;
+  private readonly wsRateLimitWindowMs: number;
 
   constructor(
     private readonly eventBus: EventBus,
     logger: Logger,
   ) {
     this.logger = logger.child('OrdersRealtimeHub');
+    const limits = inject(REALTIME_LIMITS_TOKEN, { optional: true }) ?? null;
+    this.maxWsClients =
+      typeof limits?.maxWsClients === 'number' && Number.isFinite(limits.maxWsClients) && limits.maxWsClients >= 1
+        ? Math.floor(limits.maxWsClients)
+        : MAX_WS_CLIENTS;
+    this.maxWsClientsPerUser =
+      typeof limits?.maxWsClientsPerUser === 'number' &&
+      Number.isFinite(limits.maxWsClientsPerUser) &&
+      limits.maxWsClientsPerUser >= 1
+        ? Math.floor(limits.maxWsClientsPerUser)
+        : MAX_WS_CLIENTS_PER_USER;
+    this.wsRateLimitMax =
+      typeof limits?.wsRateLimitMax === 'number' && Number.isFinite(limits.wsRateLimitMax) && limits.wsRateLimitMax >= 1
+        ? Math.floor(limits.wsRateLimitMax)
+        : isProductionPosture()
+          ? 30
+          : 120;
+    this.wsRateLimitWindowMs =
+      typeof limits?.wsRateLimitWindowMs === 'number' &&
+      Number.isFinite(limits.wsRateLimitWindowMs) &&
+      limits.wsRateLimitWindowMs > 0
+        ? Math.floor(limits.wsRateLimitWindowMs)
+        : 60_000;
+    if (limits?.wsRateLimitStore) {
+      this.wsRateLimitStore = limits.wsRateLimitStore;
+      this.ownsWsRateLimitStore = false;
+    } else {
+      this.wsRateLimitStore = new MemoryRateLimitStore({ limit: this.wsRateLimitMax });
+      this.ownsWsRateLimitStore = true;
+    }
   }
 
   onModuleInit(): void {
@@ -123,23 +180,194 @@ export class OrdersRealtimeHub implements OnModuleInit, OnModuleDestroy {
       this.unsubscribeBus();
       this.unsubscribeBus = null;
     }
-    for (const sub of this.sseSubscribers) {
-      sub.closed = true;
-      if (sub.notify) {
-        const fn = sub.notify;
-        sub.notify = null;
-        fn();
+    for (const sub of [...this.sseSubscribers]) {
+      if (sub.release) {
+        sub.release();
+      } else {
+        sub.closed = true;
+        if (sub.notify) {
+          const fn = sub.notify;
+          sub.notify = null;
+          fn();
+        }
       }
     }
     this.sseSubscribers.clear();
     this.sseSubscribersByUser.clear();
+    for (const client of [...this.wsClients]) {
+      try {
+        client.close(1001, 'Server shutting down');
+      } catch {
+        // ignore close errors during teardown
+      }
+    }
+    this.wsClients.clear();
+    this.wsClientsByUser.clear();
     this.tickets.clear();
     this.ticketsByUser.clear();
+    if (this.ownsWsRateLimitStore) {
+      this.wsRateLimitStore.close();
+    }
     this.gateway = null;
   }
 
   attachGateway(gateway: WebSocketGatewayRuntime): void {
     this.gateway = gateway;
+  }
+
+  /**
+   * Enforce sliding/fixed-window rate limiting on `/ws/orders` upgrade handshakes
+   * so Bearer-authenticated WebSocket upgrades cannot bypass HTTP realtime rate limits.
+   */
+  consumeWsUpgradeRateLimit(key: string): void {
+    const res = this.wsRateLimitStore.increment(key, this.wsRateLimitWindowMs, this.wsRateLimitMax);
+    if (res.count > this.wsRateLimitMax) {
+      const retryAfter = Math.max(1, Math.ceil((res.resetTime - Date.now()) / 1000));
+      throw new TooManyRequestsException('Too many realtime connection requests. Please try again later.', {
+        headers: {
+          'Retry-After': String(retryAfter),
+        },
+      });
+    }
+  }
+
+  /**
+   * Pre-upgrade capacity check for global and per-user WebSocket client caps.
+   */
+  assertWsCapacity(userId: string): void {
+    if (this.wsClients.size >= this.maxWsClients) {
+      throw new ServiceUnavailableException('Maximum concurrent WebSocket client limit reached');
+    }
+    const existing = this.wsClientsByUser.get(userId);
+    if (existing && existing.size >= this.maxWsClientsPerUser) {
+      throw new TooManyRequestsException(
+        `Maximum concurrent WebSocket connections per user (${this.maxWsClientsPerUser}) reached`,
+      );
+    }
+  }
+
+  /**
+   * Atomically register a newly upgraded WebSocket client under global & per-user limits.
+   */
+  registerWsClient(
+    userId: string,
+    client: WebSocketConnection,
+  ): { ok: true } | { ok: false; code: number; reason: string } {
+    const uid = String(userId || '').trim();
+    if (!uid) {
+      return { ok: false, code: 4001, reason: 'Unauthenticated WebSocket session' };
+    }
+    if (this.wsClients.size >= this.maxWsClients) {
+      return { ok: false, code: 1013, reason: 'Maximum WebSocket connections reached' };
+    }
+    let userBucket = this.wsClientsByUser.get(uid);
+    if (userBucket && userBucket.size >= this.maxWsClientsPerUser) {
+      return { ok: false, code: 4008, reason: 'Maximum WebSocket connections per user reached' };
+    }
+    this.wsClients.add(client);
+    if (!userBucket) {
+      userBucket = new Set<WebSocketConnection>();
+      this.wsClientsByUser.set(uid, userBucket);
+    }
+    userBucket.add(client);
+    this.wsClientUser.set(client, uid);
+    return { ok: true };
+  }
+
+  /**
+   * Remove a disconnected or closed WebSocket client from global & per-user tracking sets.
+   */
+  unregisterWsClient(client: WebSocketConnection): void {
+    this.wsClients.delete(client);
+    const uid = this.wsClientUser.get(client);
+    if (!uid) return;
+    this.wsClientUser.delete(client);
+    const bucket = this.wsClientsByUser.get(uid);
+    if (bucket) {
+      bucket.delete(client);
+      if (bucket.size === 0) {
+        this.wsClientsByUser.delete(uid);
+      }
+    }
+  }
+
+  /**
+   * Inspect active WebSocket client counts (global or for a specific user).
+   */
+  getActiveWsClientCount(userId?: string): number {
+    if (userId !== undefined) {
+      return this.wsClientsByUser.get(userId)?.size ?? 0;
+    }
+    return this.wsClients.size;
+  }
+
+  /**
+   * Immediately terminate all live SSE streams and WebSocket connections for `userId`
+   * and invalidate any pending single-use realtime tickets for that user.
+   */
+  revokeUser(userId: string): { closedWs: number; closedSse: number; revokedTickets: number } {
+    const uid = String(userId || '').trim();
+    if (!uid) return { closedWs: 0, closedSse: 0, revokedTickets: 0 };
+
+    let revokedTickets = 0;
+    const ticketBucket = this.ticketsByUser.get(uid);
+    if (ticketBucket) {
+      for (const ticket of ticketBucket) {
+        if (this.tickets.delete(ticket)) {
+          revokedTickets += 1;
+        }
+      }
+      this.ticketsByUser.delete(uid);
+    }
+
+    let closedSse = 0;
+    const sseBucket = this.sseSubscribersByUser.get(uid);
+    if (sseBucket) {
+      const subs = [...sseBucket];
+      this.sseSubscribersByUser.delete(uid);
+      for (const sub of subs) {
+        closedSse += 1;
+        if (sub.release) {
+          sub.release();
+        } else {
+          sub.closed = true;
+          this.sseSubscribers.delete(sub);
+          if (sub.notify) {
+            const wake = sub.notify;
+            sub.notify = null;
+            wake();
+          }
+        }
+      }
+    }
+
+    let closedWs = 0;
+    const wsBucket = this.wsClientsByUser.get(uid);
+    if (wsBucket) {
+      const clients = [...wsBucket];
+      this.wsClientsByUser.delete(uid);
+      for (const client of clients) {
+        this.wsClients.delete(client);
+        this.wsClientUser.delete(client);
+        closedWs += 1;
+        try {
+          client.close(4001, 'Session revoked');
+        } catch {
+          // ignore already-closed sockets
+        }
+      }
+    }
+
+    if (closedWs > 0 || closedSse > 0 || revokedTickets > 0) {
+      this.logger.info('Revoked realtime sessions for user', {
+        userId: uid,
+        closedWs,
+        closedSse,
+        revokedTickets,
+      });
+    }
+
+    return { closedWs, closedSse, revokedTickets };
   }
 
   private removeTicketFromUserBucket(userId: string, ticket: string): void {
@@ -268,6 +496,7 @@ export class OrdersRealtimeHub implements OnModuleInit, OnModuleDestroy {
       userId,
       queue: [],
       notify: null,
+      release: null,
       closed: false,
     };
     this.sseSubscribers.add(subscriber);
@@ -285,6 +514,7 @@ export class OrdersRealtimeHub implements OnModuleInit, OnModuleDestroy {
       if (cleanedUp) return;
       cleanedUp = true;
       subscriber.closed = true;
+      subscriber.release = null;
       subscribers.delete(subscriber);
       const bucket = subscribersByUser.get(userId);
       if (bucket) {
@@ -302,6 +532,7 @@ export class OrdersRealtimeHub implements OnModuleInit, OnModuleDestroy {
         requestSignal.removeEventListener('abort', onReqAbort);
       }
     };
+    subscriber.release = release;
 
     const onReqAbort = () => {
       release();
@@ -401,6 +632,12 @@ export class RealtimeAuthGuard implements CanActivate {
   }
 
   async canActivate(ctx: ExecutionContext): Promise<boolean> {
+    const isWsUpgrade =
+      /\bwebsocket\b/i.test(ctx.getHeader('upgrade') || '') || ctx.pathname === '/ws/orders';
+    if (isWsUpgrade) {
+      this.hub.consumeWsUpgradeRateLimit(ctx.ip || '127.0.0.1');
+    }
+
     const originHeader = ctx.getHeader('origin');
     if (originHeader !== null && originHeader !== undefined && originHeader !== '') {
       const expectedOrigin = ctx.url?.origin && ctx.url.origin !== 'null' ? ctx.url.origin : '';
@@ -440,6 +677,12 @@ export class RealtimeAuthGuard implements CanActivate {
     if (!userHasPermission(user, 'orders.read')) {
       throw new ForbiddenException('Missing required permission(s): orders.read');
     }
+
+    if (isWsUpgrade) {
+      this.hub.consumeWsUpgradeRateLimit(`ws-user:${user.id}`);
+      this.hub.assertWsCapacity(String(user.id));
+    }
+
     return true;
   }
 }
@@ -462,6 +705,12 @@ export const OrdersGateway = defineGateway('/ws/orders', {
 
     return {
       onConnect(client, gw) {
+        const userId = String(client.user?.id || client.user?.sub || '');
+        const registration = hub.registerWsClient(userId, client);
+        if (!registration.ok) {
+          client.close(registration.code, registration.reason, { destroy: true });
+          return;
+        }
         hub.attachGateway(gw);
         client.join(ORDERS_WS_ROOM);
         client.sendJson({
@@ -511,6 +760,7 @@ export const OrdersGateway = defineGateway('/ws/orders', {
       },
 
       onDisconnect(client, info) {
+        hub.unregisterWsClient(client);
         logger.debug('WebSocket client disconnected', {
           clientId: client.id,
           code: info.code,

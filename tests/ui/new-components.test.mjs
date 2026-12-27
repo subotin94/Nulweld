@@ -1464,3 +1464,152 @@ test('RcFileUpload: strips MIME parameters in accept matching', async () => {
     render(null, root);
   });
 });
+
+test('RcDatepicker: updateTime initializes null values at midnight (not wall-clock) and respects minDate (M-41)', async () => {
+  await withMockBrowser(({ root }) => {
+    // 1. time mode with null value: increasing hour yields 01:00 (minutes stay 00 regardless of wall-clock time)
+    const timeVal = signal(null);
+    render(
+      h(RcDatepicker, {
+        mode: 'time',
+        value: timeVal,
+        minuteStep: 15,
+        onChange: (iso) => (timeVal.value = iso),
+      }),
+      root,
+    );
+    root.querySelector('.rc-datepicker-trigger').dispatchEvent({ type: 'click' });
+    root.querySelector('[aria-label="Increase hour"]').dispatchEvent({ type: 'click' });
+    assert.equal(timeVal.value, '01:00', 'Null time +1 hour must initialize at 00:00 and emit 01:00');
+    render(null, root);
+
+    // 2. time mode with null value: increasing minute yields 00:15 (hours stay 00 regardless of wall-clock time)
+    const minOnlyVal = signal(null);
+    render(
+      h(RcDatepicker, {
+        mode: 'time',
+        value: minOnlyVal,
+        minuteStep: 15,
+        onChange: (iso) => (minOnlyVal.value = iso),
+      }),
+      root,
+    );
+    root.querySelector('.rc-datepicker-trigger').dispatchEvent({ type: 'click' });
+    root.querySelector('[aria-label="Increase minute"]').dispatchEvent({ type: 'click' });
+    assert.equal(minOnlyVal.value, '00:15', 'Null time +15 minutes must initialize at 00:00 and emit 00:15');
+    render(null, root);
+
+    // 3. datetime mode with null value and active future min bound: initializes at minDate midnight
+    const dtMinVal = signal(null);
+    render(
+      h(RcDatepicker, {
+        mode: 'datetime',
+        value: dtMinVal,
+        min: '2099-05-10',
+        onChange: (iso) => (dtMinVal.value = iso),
+      }),
+      root,
+    );
+    root.querySelector('.rc-datepicker-trigger').dispatchEvent({ type: 'click' });
+    root.querySelector('[aria-label="Increase hour"]').dispatchEvent({ type: 'click' });
+    assert.equal(dtMinVal.value, '2099-05-10T01:00', 'Null datetime with future min must seed from minDate midnight');
+    render(null, root);
+  });
+});
+
+test('RcTree: handleRowKeyDown ignores keyboard events from interactive controls inside renderNode (M-43)', async () => {
+  await withMockBrowser(({ root, document }) => {
+    const selected = [];
+    const checked = [];
+    render(
+      h(RcTree, {
+        checkable: true,
+        nodes: [
+          { id: 'n1', label: 'Node 1' },
+          { id: 'n2', label: 'Node 2' },
+        ],
+        onSelect: (node) => selected.push(node.id),
+        onCheck: (ids) => checked.push(ids),
+        renderNode: (node) =>
+          node.id === 'n1'
+            ? h(
+                'div',
+                { class: 'custom-node-controls' },
+                h('input', { type: 'text', class: 'tree-inline-input', value: 'abc' }),
+                h('textarea', { class: 'tree-inline-textarea' }),
+                h('select', { class: 'tree-inline-select' }),
+                h('button', { type: 'button', class: 'tree-inline-btn' }, h('span', { class: 'btn-inner' }, 'Edit')),
+                h('a', { href: '/docs', class: 'tree-inline-link' }, 'Open'),
+                h('div', { contenteditable: 'true', class: 'tree-inline-ce' }, 'Editable'),
+              )
+            : node.label,
+      }),
+      root,
+    );
+
+    const interactiveEls = [
+      root.querySelector('.tree-inline-input'),
+      root.querySelector('.tree-inline-textarea'),
+      root.querySelector('.tree-inline-select'),
+      root.querySelector('.btn-inner'),
+      root.querySelector('.tree-inline-link'),
+      root.querySelector('.tree-inline-ce'),
+    ];
+    for (const el of interactiveEls) {
+      assert.ok(el);
+      for (const key of ['ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'Enter', ' ']) {
+        const notPrevented = el.dispatchEvent({ type: 'keydown', key });
+        assert.equal(notPrevented, true, `RcTree must not preventDefault "${key}" from ${el.className}`);
+      }
+    }
+    assert.equal(selected.length, 0);
+    assert.equal(checked.length, 0);
+
+    // Direct keydown on the treeitem row itself STILL navigates focus to n2
+    const rows = root.querySelectorAll('[role="treeitem"]');
+    rows[0].focus();
+    rows[0].dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+    assert.equal(document.activeElement, rows[1]);
+    render(null, root);
+  });
+});
+
+test('RcAutocomplete: inherits field.required and coerces non-string option descriptions safely', async () => {
+  const inheritedSsr = renderToString(
+    h(
+      RcField,
+      { label: 'Region', required: true },
+      h(RcAutocomplete, { options: [{ value: 'eu', label: 'Europe', description: 42 }] }),
+    ),
+  );
+  assert.match(inheritedSsr, /<input[^>]*required/);
+
+  const overriddenSsr = renderToString(
+    h(
+      RcField,
+      { label: 'Region', required: true },
+      h(RcAutocomplete, { required: false, options: ['Europe'] }),
+    ),
+  );
+  assert.doesNotMatch(overriddenSsr, /<input[^>]*\brequired\b/);
+
+  await withMockBrowser(({ root }) => {
+    render(
+      h(RcAutocomplete, {
+        options: [
+          { value: 'a', label: 'Alpha', description: 404 },
+          { value: 'b', label: 'Beta', description: 0 },
+          { value: 'c', label: 'Gamma', description: null },
+        ],
+      }),
+      root,
+    );
+    const input = root.querySelector('input.rc-input');
+    input.value = '404';
+    input.dispatchEvent({ type: 'input', target: input });
+    const opts = root.querySelectorAll('.rc-select-option');
+    assert.equal(opts.length, 1);
+    assert.equal(opts[0].textContent, 'Alpha');
+    render(null, root);
+  });
+});

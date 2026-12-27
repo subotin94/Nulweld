@@ -7,7 +7,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { CLI_REPO_ROOT } from './constants.mjs';
+import { CLI_PACKAGE_DIR, CLI_REPO_ROOT } from './constants.mjs';
 import { isPathInside, validateSafeDiskPath } from './utils.mjs';
 
 export const ANSI = Object.freeze({
@@ -66,9 +66,13 @@ let cachedVersion = null;
 
 export function getNulweldVersion() {
   if (cachedVersion) return cachedVersion;
-  for (const rel of ['nulweld.json', 'package.json']) {
+  const candidates = [
+    path.join(CLI_PACKAGE_DIR, 'package.json'),
+    path.join(CLI_REPO_ROOT, 'nulweld.json'),
+    path.join(CLI_REPO_ROOT, 'package.json'),
+  ];
+  for (const p of candidates) {
     try {
-      const p = path.join(CLI_REPO_ROOT, rel);
       if (fs.existsSync(p)) {
         const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
         if (typeof parsed?.version === 'string' && parsed.version.trim()) {

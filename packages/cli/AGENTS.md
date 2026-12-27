@@ -16,7 +16,9 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 - `packages/cli/lib/cache.mjs` — Local content-addressed task computation cache (`.nulweld/cache`: `computeTaskHash`, `readCacheEntry`, `writeCacheEntry`, `restoreCacheOutputs`, `resetCache`).
 - `packages/cli/lib/affected.mjs` — Git change detection & reverse-graph affected project computation (`getChangedFiles`, `computeAffectedProjects`).
 - `packages/cli/lib/runner.mjs` — Workspace DAG task runner (`runTarget`, `runMany`, `runAffected`, `discoverProjectTestFiles`) with bounded parallelism and `.nulweld/cache` integration.
-- `packages/cli/lib/generate.mjs` — Workspace project generators (`generateProject` for `app` [`frontend`/`backend`/`fullstack`] and `lib` [`isomorphic`/`browser`/`node`], updating `tsconfig.json` `paths` automatically).
+- `packages/cli/lib/generate.mjs` — Workspace project & CRUD vertical-slice generators (`generateProject`, `buildResourceFiles` for `app` [`frontend`/`backend`/`fullstack`], `lib` [`isomorphic`/`browser`/`node`], and `resource`, updating `tsconfig.json` `paths` automatically and supporting `--dry-run`).
+- `packages/cli/lib/ai.mjs` — Consumer AI & agent kit generator (`buildConsumerAiFiles`, `initConsumerAi`) scaffolding `AGENTS.md`, `.agents/{rules,agents,skills}`, `.mcp.json`, and optional strict zero-dep hooks into consumer workspaces.
+- `packages/cli/lib/mcp.mjs` — Built-in zero-dependency stdio JSON-RPC 2.0 MCP server (`createNulweldMcpHandler`, `startMcpServer`) exposing `nulweld_workspace_graph`, `nulweld_docs`, `nulweld_ui_tokens`, `nulweld_audit`, `nulweld_db_status`, `nulweld_live_introspect`, and `nulweld_generate`.
 - `packages/cli/lib/dev-server.mjs` — Backend server runner (`startBackendServer`), port probe (`checkPortAvailable`), graph-aware file watcher (`createWorkspaceWatcher`), origin-pinned HTTP & WebSocket TCP/TLS reverse proxy, and full-stack dev server (`startDevServer`) mounting `/packages/*`, `/libs/*`, `/vendor/*`, and `/__npm/*`.
 - `packages/cli/lib/watcher.mjs` — Multi-app workspace dev orchestrator (`startWorkspaceDev`, `parseDevTargetSpec`, `attachInteractiveShortcuts`) with `--all`, `project:port`, backend deduplication, port-collision warning+skip (no auto-port), unified startup card, multiplexed log prefixing, and Vite TTY keyboard shortcuts.
 - `packages/cli/lib/builder.mjs` — Ahead-of-time server decorator/TS compiler (`compileServerProject`) with external local & workspace `libs/*` bundling and static Merkle-hashed frontend builder (`buildProject`).
@@ -30,10 +32,13 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 
 ## CLI Commands
 
-- `nulweld init [dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--scope <scope>] [--yes] [--force]`
-  - Always scaffolds a structured zero-dependency `apps/` + `libs/` Nulweld workspace with `nulweld.json`, `project.json`, `tsconfig.json`, tokens-only SCSS, and collocated tests passing `auditProject` with 0 violations.
-- `nulweld generate|g app <name> [--type frontend|backend|fullstack] [--render spa|ssr|api-only] [--scope <tag>] [--port 4200] [--api-port 3000]`
-- `nulweld generate|g lib <name> [--runtime isomorphic|browser|node] [--scope <tag>] [--import-path <alias>]`
+- `nulweld init [dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--scope <scope>] [--no-ai] [--no-mcp] [--strict-zero-dep] [--yes] [--force]`
+  - Always scaffolds a structured zero-dependency `apps/` + `libs/` Nulweld workspace with `nulweld.json`, `project.json`, `tsconfig.json`, consumer AI kit (`AGENTS.md`, `.agents/`, `.mcp.json`), tokens-only SCSS, and collocated tests passing `auditProject` with 0 violations.
+- `nulweld generate|g app <name> [--type frontend|backend|fullstack] [--render spa|ssr|api-only] [--scope <tag>] [--port 4200] [--api-port 3000] [--dry-run] [--json]`
+- `nulweld generate|g lib <name> [--runtime isomorphic|browser|node] [--scope <tag>] [--import-path <alias>] [--dry-run] [--json]`
+- `nulweld generate|g resource <name> [--project <api-app>] [--shared <isomorphic-lib>] [--dry-run] [--force] [--json]`
+- `nulweld ai [init|sync] [--dir .] [--force] [--no-mcp] [--strict-zero-dep] [--json]`
+- `nulweld mcp [--dir .] [--allow-write]`
 - `nulweld run <project>:<target> [--skip-cache] [--parallel N]`
 - `nulweld run-many -t <target> [--projects a,b] [--exclude c] [--parallel N] [--skip-cache]`
 - `nulweld affected -t <target> [--base main] [--head HEAD] [--parallel N] [--skip-cache]`
@@ -44,15 +49,15 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
   - Orchestrates one or many workspace projects (`--all`, `demo erp-web`, `demo:4200`) under a shared graph-aware watcher; warns & skips conflicting ports (never auto-ports); compiles `.tsx`/`.ts`/`.scss` on save with terminal code-frame errors + browser Shadow DOM error overlay + CSS hot-swap; restarts affected backends and waits for readiness before reloading affected browsers; supports Vite TTY shortcuts (`r`, `s`, `o`, `c`, `g`, `v`, `h`, `q`).
 - `nulweld server <project|entry> [--watch] [--port 3000] [--host 127.0.0.1] [--decorators|--no-decorators] [--verbose]`
 - `npm run build` / `nulweld build [project|dir=demo] [--out dist] [--api <serverEntry>] [--skip-cache]`
-- `nulweld lint [project] [--skip-cache]`
+- `nulweld lint [project] [--skip-cache] [--json]`
 - `nulweld db:generate <name> [--config <file>] [--from-db] [--out <dir>] [--format ts|js|mjs]`
 - `nulweld db:migrate [--config <file>] [--to <name>]`
 - `nulweld db:revert [--config <file>] [--steps 1]`
-- `nulweld db:status [--config <file>]`
+- `nulweld db:status [--config <file>] [--json]`
 - `nulweld db:seed [name] [--config <file>]`
 - `nulweld add <localPathOrHttpsUrl> --as <specifier> [--dir .]`
 - `npm test` / `nulweld test [filter]`
-- `npm run audit` / `nulweld audit [dir=.]`
+- `npm run audit` / `nulweld audit [dir=.] [--json]`
 
 ## Programmatic Exports (`packages/cli/nulweld.mjs`)
 

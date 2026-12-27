@@ -603,23 +603,705 @@ export function extractImportSpecifiers(source) {
   return results;
 }
 
+function findMatchingParen(tokens, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type === 'punct' && t.value === '(') depth++;
+    else if (t.type === 'punct' && t.value === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
 export function extractRequireSpecifiers(source) {
   const tokens = tokenizeJS(source);
-  const results = [];
+  const createRequireNames = new Set(['createRequire']);
+
+  // Pass 1: track aliases of `createRequire` (imports, destructuring, variable aliasing)
   for (let idx = 0; idx < tokens.length; idx++) {
     const tok = tokens[idx];
-    const prev = idx > 0 ? tokens[idx - 1] : null;
-    if (tok.type !== 'ident' || tok.value !== 'require') continue;
-    if (prev && prev.type === 'punct' && (prev.value === '.' || prev.value === '?.')) continue;
-    const next = tokens[idx + 1];
-    if (next && next.type === 'punct' && next.value === '(') {
-      const argSpec = extractCallArgSpecifier(tokens, idx + 1);
-      if (argSpec) {
-        results.push({ ...argSpec, kind: 'require' });
+    if (tok.type !== 'ident' || !createRequireNames.has(tok.value)) continue;
+    // `import { createRequire as cr } from 'node:module'`
+    if (
+      tokens[idx + 1]?.type === 'ident' &&
+      tokens[idx + 1].value === 'as' &&
+      tokens[idx + 2]?.type === 'ident'
+    ) {
+      createRequireNames.add(tokens[idx + 2].value);
+    }
+    // `const { createRequire: cr } = ...`
+    if (
+      tokens[idx + 1]?.type === 'punct' &&
+      tokens[idx + 1].value === ':' &&
+      tokens[idx + 2]?.type === 'ident'
+    ) {
+      createRequireNames.add(tokens[idx + 2].value);
+    }
+    // `const cr = createRequire` or `const cr = mod.createRequire` (not immediately called)
+    if (tokens[idx + 1]?.type !== 'punct' || tokens[idx + 1].value !== '(') {
+      let eqIdx = idx - 1;
+      while (
+        eqIdx >= 1 &&
+        tokens[eqIdx]?.type === 'punct' &&
+        (tokens[eqIdx].value === '.' || tokens[eqIdx].value === '?.') &&
+        tokens[eqIdx - 1]?.type === 'ident'
+      ) {
+        eqIdx -= 2;
+      }
+      if (tokens[eqIdx]?.type === 'punct' && tokens[eqIdx].value === '=') {
+        const lhs = tokens[eqIdx - 1];
+        if (lhs?.type === 'ident' && !lhs.isPropAccess) {
+          createRequireNames.add(lhs.value);
+        }
       }
     }
   }
+
+  // Pass 2: track local bindings initialized from `createRequire(...)` & direct chained calls
+  const requireCallees = new Set(['require']);
+  const results = [];
+  const seenSpans = new Set();
+  const pushSpec = (argSpec) => {
+    if (!argSpec) return;
+    const key = `${argSpec.start}:${argSpec.end}`;
+    if (seenSpans.has(key)) return;
+    seenSpans.add(key);
+    results.push({ ...argSpec, kind: 'require' });
+  };
+
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const tok = tokens[idx];
+    if (tok.type !== 'ident' || !createRequireNames.has(tok.value)) continue;
+    if (tokens[idx + 1]?.type !== 'punct' || tokens[idx + 1].value !== '(') continue;
+
+    // Walk back across optional `mod.` / `mod?.` member chain (and optional TS type annotation) to `=`
+    let eqIdx = idx - 1;
+    while (
+      eqIdx >= 1 &&
+      tokens[eqIdx]?.type === 'punct' &&
+      (tokens[eqIdx].value === '.' || tokens[eqIdx].value === '?.') &&
+      tokens[eqIdx - 1]?.type === 'ident'
+    ) {
+      eqIdx -= 2;
+    }
+    if (tokens[eqIdx]?.type === 'punct' && tokens[eqIdx].value === '=') {
+      // Handle optional TS type annotation: `const req: NodeRequire = createRequire(...)`
+      let lhsIdx = eqIdx - 1;
+      let typeDepth = 0;
+      while (lhsIdx > 0) {
+        const t = tokens[lhsIdx];
+        if (t.type === 'punct' && (t.value === ')' || t.value === ']' || t.value === '}' || t.value === '>')) {
+          typeDepth++;
+          lhsIdx--;
+          continue;
+        }
+        if (t.type === 'punct' && (t.value === '(' || t.value === '[' || t.value === '{' || t.value === '<')) {
+          typeDepth = Math.max(0, typeDepth - 1);
+          lhsIdx--;
+          continue;
+        }
+        if (typeDepth === 0 && t.type === 'punct' && t.value === ':') {
+          lhsIdx--;
+          break;
+        }
+        if (typeDepth === 0 && t.type === 'punct' && (t.value === ';' || t.value === ',' || t.value === '=')) {
+          lhsIdx = eqIdx - 1;
+          break;
+        }
+        if (typeDepth === 0 && t.type === 'ident' && lhsIdx === eqIdx - 1) {
+          break;
+        }
+        lhsIdx--;
+      }
+      const lhs = tokens[lhsIdx];
+      if (lhs?.type === 'ident' && !lhs.isPropAccess) {
+        requireCallees.add(lhs.value);
+      }
+    }
+
+    // Direct chained call: `createRequire(import.meta.url)('specifier')`
+    const closeParen = findMatchingParen(tokens, idx + 1);
+    if (closeParen !== -1) {
+      let callOpen = closeParen + 1;
+      if (tokens[callOpen]?.type === 'punct' && tokens[callOpen].value === '?.') callOpen++;
+      if (tokens[callOpen]?.type === 'punct' && tokens[callOpen].value === '(') {
+        pushSpec(extractCallArgSpecifier(tokens, callOpen));
+      }
+    }
+  }
+
+  // Pass 3: extract calls to `require(...)` and any tracked `createRequire` aliases
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const tok = tokens[idx];
+    if (tok.type !== 'ident' || tok.isPropAccess || !requireCallees.has(tok.value)) continue;
+    let callOpen = idx + 1;
+    if (tokens[callOpen]?.type === 'punct' && tokens[callOpen].value === '?.') callOpen++;
+    if (tokens[callOpen]?.type === 'punct' && tokens[callOpen].value === '(') {
+      pushSpec(extractCallArgSpecifier(tokens, callOpen));
+    }
+  }
+
   return results;
+}
+
+const BINDING_STOP_KEYWORDS = new Set([
+  'const', 'let', 'var', 'function', 'class', 'import', 'export',
+  'return', 'if', 'else', 'for', 'while', 'do', 'switch', 'try', 'catch', 'finally', 'throw', 'break', 'continue',
+]);
+
+function collectParamNamesFromParen(tokens, openIdx, closeIdx) {
+  const names = [];
+  let depth = 0;
+  let inTypeOrDefault = false;
+  for (let i = openIdx + 1; i < closeIdx; i++) {
+    const t = tokens[i];
+    if (t.type === 'punct' && (t.value === '(' || t.value === '[' || t.value === '{' || t.value === '<')) {
+      depth++;
+      continue;
+    }
+    if (t.type === 'punct' && (t.value === ')' || t.value === ']' || t.value === '}' || t.value === '>')) {
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+    if (depth === 0) {
+      if (t.type === 'punct' && t.value === ',') {
+        inTypeOrDefault = false;
+        continue;
+      }
+      if (t.type === 'punct' && (t.value === ':' || t.value === '=')) {
+        inTypeOrDefault = true;
+        continue;
+      }
+      if (!inTypeOrDefault && t.type === 'ident' && !t.isPropAccess) {
+        names.push(t.value);
+      }
+    }
+  }
+  return names;
+}
+
+function stripOuterParensAndTsCasts(exprTokens) {
+  let list = exprTokens;
+  while (list.length >= 2) {
+    // Strip trailing `as <Type>` / `satisfies <Type>` at depth 0
+    let depth = 0;
+    let castIdx = -1;
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      if (t.type === 'punct' && (t.value === '(' || t.value === '[' || t.value === '{')) depth++;
+      else if (t.type === 'punct' && (t.value === ')' || t.value === ']' || t.value === '}')) depth = Math.max(0, depth - 1);
+      else if (depth === 0 && t.type === 'ident' && !t.isPropAccess && (t.value === 'as' || t.value === 'satisfies')) {
+        castIdx = i;
+        break;
+      }
+    }
+    if (castIdx > 0) {
+      list = list.slice(0, castIdx);
+      continue;
+    }
+    if (list[0].type === 'punct' && list[0].value === '(' && list[list.length - 1].type === 'punct' && list[list.length - 1].value === ')') {
+      let d = 0;
+      let wrapsAll = true;
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].type === 'punct' && list[i].value === '(') d++;
+        else if (list[i].type === 'punct' && list[i].value === ')') {
+          d--;
+          if (d === 0 && i < list.length - 1) {
+            wrapsAll = false;
+            break;
+          }
+        }
+      }
+      if (wrapsAll) {
+        list = list.slice(1, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return list;
+}
+
+function evalStaticStringExprTokens(exprTokens, resolveIdent) {
+  const list = stripOuterParensAndTsCasts(exprTokens);
+  if (list.length === 0) return null;
+
+  // Split by depth-0 `+`
+  const parts = [];
+  let cur = [];
+  let depth = 0;
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
+    if (t.type === 'punct' && (t.value === '(' || t.value === '[' || t.value === '{')) depth++;
+    else if (t.type === 'punct' && (t.value === ')' || t.value === ']' || t.value === '}')) depth = Math.max(0, depth - 1);
+    else if (depth === 0 && t.type === 'punct' && t.value === '+') {
+      if (cur.length === 0) return null;
+      parts.push(cur);
+      cur = [];
+      continue;
+    }
+    cur.push(t);
+  }
+  if (cur.length > 0) parts.push(cur);
+
+  if (parts.length > 1) {
+    let acc = [''];
+    for (const part of parts) {
+      const vals = evalStaticStringExprTokens(part, resolveIdent);
+      if (!vals || vals.size === 0) return null;
+      const nextAcc = [];
+      for (const prefix of acc) {
+        for (const suffix of vals) {
+          nextAcc.push(prefix + suffix);
+          if (nextAcc.length >= 16) break;
+        }
+        if (nextAcc.length >= 16) break;
+      }
+      acc = nextAcc;
+    }
+    return new Set(acc);
+  }
+
+  if (list.length === 1) {
+    const tok = list[0];
+    if (tok.type === 'string') return new Set([tok.value]);
+    if (tok.type === 'template' && !tok.hasExpressions) return new Set([tok.value]);
+    if (tok.type === 'ident' && !tok.isPropAccess) {
+      const bound = resolveIdent(tok.value);
+      return bound && bound.size > 0 ? new Set(bound) : null;
+    }
+  }
+  return null;
+}
+
+function collectExprUntilBoundary(tokens, startIdx, { stopAtComma = true } = {}) {
+  const expr = [];
+  let depth = 0;
+  let i = startIdx;
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (depth === 0) {
+      if (t.type === 'punct' && (t.value === ';' || t.value === '}' || (stopAtComma && t.value === ','))) {
+        break;
+      }
+      if (expr.length > 0) {
+        const prev = expr[expr.length - 1];
+        if (t.line > prev.line) {
+          const prevContinues =
+            (prev.type === 'punct' && (prev.value === '+' || prev.value === '.' || prev.value === '?.' || prev.value === '(')) ||
+            (prev.type === 'ident' && (prev.value === 'as' || prev.value === 'satisfies'));
+          const curContinues =
+            (t.type === 'punct' && (t.value === '+' || t.value === '.' || t.value === '?.')) ||
+            (t.type === 'ident' && (t.value === 'as' || t.value === 'satisfies'));
+          if (!prevContinues && !curContinues) {
+            break;
+          }
+        }
+      }
+    }
+    if (t.type === 'punct' && (t.value === '(' || t.value === '[' || t.value === '{')) depth++;
+    else if (t.type === 'punct' && (t.value === ')' || t.value === ']' || t.value === '}')) {
+      if (depth === 0) break;
+      depth--;
+    }
+    expr.push(t);
+    i++;
+  }
+  return { expr, nextIndex: i };
+}
+
+function skipTypeAnnotationToInit(tokens, idx) {
+  let i = idx;
+  let depth = 0;
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (t.type === 'punct' && (t.value === '(' || t.value === '[' || t.value === '{' || t.value === '<')) {
+      depth++;
+    } else if (t.type === 'punct' && (t.value === ')' || t.value === ']' || t.value === '}' || t.value === '>')) {
+      if (depth === 0) break;
+      depth--;
+    } else if (depth === 0 && t.type === 'punct' && (t.value === '=' || t.value === ',' || t.value === ';')) {
+      break;
+    } else if (depth === 0 && t.type === 'ident' && BINDING_STOP_KEYWORDS.has(t.value)) {
+      break;
+    }
+    i++;
+  }
+  return i;
+}
+
+/**
+ * Resolves same-file `const`/`let`/`var` bindings (and string-concat / alias chains)
+ * passed into `import(ident)` while leaving runtime parameters & non-literal values untouched.
+ */
+export function extractBoundDynamicImportSpecifiers(source) {
+  const tokens = tokenizeJS(source);
+
+  // Pass 1: collect top-level (brace depth 0) static string bindings for hoisted references
+  const topBindings = new Map();
+  const lookupTop = (name) => {
+    const v = topBindings.get(name);
+    return v instanceof Set ? v : null;
+  };
+  for (let pass = 0; pass < 2; pass++) {
+    let braceDepth = 0;
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.type === 'punct' && tok.value === '{') { braceDepth++; continue; }
+      if (tok.type === 'punct' && tok.value === '}') { braceDepth = Math.max(0, braceDepth - 1); continue; }
+      if (braceDepth !== 0) continue;
+      if (tok.type === 'ident' && !tok.isPropAccess && (tok.value === 'const' || tok.value === 'let' || tok.value === 'var')) {
+        let j = i + 1;
+        while (j < tokens.length) {
+          const nameTok = tokens[j];
+          if (!nameTok || nameTok.type !== 'ident' || nameTok.isPropAccess) break;
+          let k = j + 1;
+          if (tokens[k]?.type === 'punct' && tokens[k].value === '!') k++;
+          if (tokens[k]?.type === 'punct' && tokens[k].value === ':') {
+            k = skipTypeAnnotationToInit(tokens, k + 1);
+          }
+          if (tokens[k]?.type === 'punct' && tokens[k].value === '=') {
+            const { expr, nextIndex } = collectExprUntilBoundary(tokens, k + 1, { stopAtComma: true });
+            const vals = evalStaticStringExprTokens(expr, lookupTop);
+            if (vals && vals.size > 0) {
+              const prev = topBindings.get(nameTok.value);
+              const merged = prev instanceof Set ? new Set([...prev, ...vals]) : vals;
+              topBindings.set(nameTok.value, merged);
+            } else if (!topBindings.has(nameTok.value)) {
+              topBindings.set(nameTok.value, null);
+            }
+            j = nextIndex;
+          } else {
+            j = k;
+          }
+          if (tokens[j]?.type === 'punct' && tokens[j].value === ',') {
+            j++;
+            continue;
+          }
+          break;
+        }
+        i = Math.max(i, j - 1);
+      }
+    }
+  }
+
+  // Pass 2: scoped walk tracking function params, inner declarations, reassignments, and `import(ident)`
+  const scopes = [new Map(topBindings)];
+  const lookupScope = (name, extraShadowed = null) => {
+    if (extraShadowed && extraShadowed.has(name)) return null;
+    for (let s = scopes.length - 1; s >= 0; s--) {
+      if (scopes[s].has(name)) {
+        const entry = scopes[s].get(name);
+        return entry instanceof Set ? entry : null;
+      }
+    }
+    return null;
+  };
+  const assignToScope = (name, vals) => {
+    for (let s = scopes.length - 1; s >= 0; s--) {
+      if (scopes[s].has(name)) {
+        const prev = scopes[s].get(name);
+        if (prev instanceof Set) {
+          for (const v of vals) prev.add(v);
+        } else {
+          scopes[s].set(name, new Set(vals));
+        }
+        return;
+      }
+    }
+    scopes[scopes.length - 1].set(name, new Set(vals));
+  };
+
+  let pendingBlockParams = null;
+  let conciseArrowShadow = null;
+  let conciseArrowDepth = 0;
+  let conciseArrowBodyStartIdx = -1;
+  const results = [];
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const prev = i > 0 ? tokens[i - 1] : null;
+    const next = tokens[i + 1];
+
+    // Clear single-expression arrow parameter shadow when the arrow body expression finishes
+    if (conciseArrowShadow && i >= conciseArrowBodyStartIdx && tok.type === 'punct') {
+      if (tok.value === '(' || tok.value === '[' || tok.value === '{') {
+        conciseArrowDepth++;
+      } else if (tok.value === ')' || tok.value === ']' || tok.value === '}') {
+        if (conciseArrowDepth === 0) {
+          conciseArrowShadow = null;
+          conciseArrowBodyStartIdx = -1;
+        } else {
+          conciseArrowDepth--;
+        }
+      } else if (conciseArrowDepth === 0 && (tok.value === ';' || tok.value === ',')) {
+        conciseArrowShadow = null;
+        conciseArrowBodyStartIdx = -1;
+      }
+    }
+
+    // Track `function [name](params)` parameter list
+    if (tok.type === 'ident' && !tok.isPropAccess && tok.value === 'function') {
+      let p = i + 1;
+      if (tokens[p]?.type === 'punct' && tokens[p].value === '*') p++;
+      if (tokens[p]?.type === 'ident') p++;
+      if (tokens[p]?.type === 'punct' && tokens[p].value === '<') {
+        let d = 1;
+        p++;
+        while (p < tokens.length && d > 0) {
+          if (tokens[p].type === 'punct' && tokens[p].value === '<') d++;
+          else if (tokens[p].type === 'punct' && tokens[p].value === '>') d--;
+          p++;
+        }
+      }
+      if (tokens[p]?.type === 'punct' && tokens[p].value === '(') {
+        const closeP = findMatchingParen(tokens, p);
+        if (closeP !== -1) {
+          pendingBlockParams = collectParamNamesFromParen(tokens, p, closeP);
+        }
+      }
+      continue;
+    }
+
+    // Track arrow function `(params) => ...` or `param => ...`
+    if (tok.type === 'punct' && tok.value === '(') {
+      const closeP = findMatchingParen(tokens, i);
+      if (closeP !== -1) {
+        // Check if followed by optional `: returnType` and `=>`
+        let afterP = closeP + 1;
+        if (tokens[afterP]?.type === 'punct' && tokens[afterP].value === ':') {
+          let td = 0;
+          afterP++;
+          while (afterP < tokens.length) {
+            const tt = tokens[afterP];
+            if (tt.type === 'punct' && (tt.value === '(' || tt.value === '[' || tt.value === '{' || tt.value === '<')) td++;
+            else if (tt.type === 'punct' && (tt.value === ')' || tt.value === ']' || tt.value === '}' || tt.value === '>')) td = Math.max(0, td - 1);
+            else if (td === 0 && tt.type === 'punct' && (tt.value === '=>' || tt.value === '{' || tt.value === ';')) break;
+            afterP++;
+          }
+        }
+        if (tokens[afterP]?.type === 'punct' && tokens[afterP].value === '=>') {
+          const params = collectParamNamesFromParen(tokens, i, closeP);
+          if (tokens[afterP + 1]?.type === 'punct' && tokens[afterP + 1].value === '{') {
+            pendingBlockParams = params;
+          } else {
+            conciseArrowShadow = new Set(params);
+            conciseArrowDepth = 0;
+            conciseArrowBodyStartIdx = afterP + 1;
+          }
+        }
+      }
+    } else if (
+      tok.type === 'ident' &&
+      !tok.isPropAccess &&
+      next?.type === 'punct' &&
+      next.value === '=>'
+    ) {
+      if (tokens[i + 2]?.type === 'punct' && tokens[i + 2].value === '{') {
+        pendingBlockParams = [tok.value];
+      } else {
+        conciseArrowShadow = new Set([tok.value]);
+        conciseArrowDepth = 0;
+        conciseArrowBodyStartIdx = i + 2;
+      }
+    }
+
+    if (tok.type === 'punct' && tok.value === '{') {
+      const frame = new Map();
+      if (pendingBlockParams) {
+        for (const pName of pendingBlockParams) {
+          frame.set(pName, null);
+        }
+        pendingBlockParams = null;
+      }
+      scopes.push(frame);
+      continue;
+    }
+
+    if (tok.type === 'punct' && tok.value === '}') {
+      if (scopes.length > 1) scopes.pop();
+      continue;
+    }
+
+    // Track `const`/`let`/`var` bindings in current scope
+    if (tok.type === 'ident' && !tok.isPropAccess && (tok.value === 'const' || tok.value === 'let' || tok.value === 'var')) {
+      const curFrame = scopes[scopes.length - 1];
+      let j = i + 1;
+      while (j < tokens.length) {
+        const nameTok = tokens[j];
+        if (!nameTok || nameTok.type !== 'ident' || nameTok.isPropAccess) break;
+        let k = j + 1;
+        if (tokens[k]?.type === 'punct' && tokens[k].value === '!') k++;
+        if (tokens[k]?.type === 'punct' && tokens[k].value === ':') {
+          k = skipTypeAnnotationToInit(tokens, k + 1);
+        }
+        if (tokens[k]?.type === 'punct' && tokens[k].value === '=') {
+          const { expr, nextIndex } = collectExprUntilBoundary(tokens, k + 1, { stopAtComma: true });
+          const vals = evalStaticStringExprTokens(expr, (n) => lookupScope(n, conciseArrowShadow));
+          if (vals && vals.size > 0) {
+            const existing = curFrame.get(nameTok.value);
+            curFrame.set(
+              nameTok.value,
+              existing instanceof Set ? new Set([...existing, ...vals]) : vals,
+            );
+          } else {
+            curFrame.set(nameTok.value, null);
+          }
+          j = nextIndex;
+        } else {
+          if (!curFrame.has(nameTok.value)) curFrame.set(nameTok.value, new Set());
+          j = k;
+        }
+        if (tokens[j]?.type === 'punct' && tokens[j].value === ',') {
+          j++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+
+    // Track reassignments `ident = <static-string-expr>`
+    if (
+      tok.type === 'ident' &&
+      !tok.isPropAccess &&
+      next?.type === 'punct' &&
+      next.value === '=' &&
+      !(prev?.type === 'ident' && (prev.value === 'const' || prev.value === 'let' || prev.value === 'var'))
+    ) {
+      const { expr } = collectExprUntilBoundary(tokens, i + 2, { stopAtComma: true });
+      const vals = evalStaticStringExprTokens(expr, (n) => lookupScope(n, conciseArrowShadow));
+      if (vals && vals.size > 0) {
+        assignToScope(tok.value, vals);
+      }
+      continue;
+    }
+
+    // Resolve `import(ident)` when `ident` has static string binding(s) in scope
+    if (
+      tok.type === 'ident' &&
+      tok.value === 'import' &&
+      !tok.isPropAccess &&
+      next?.type === 'punct' &&
+      next.value === '('
+    ) {
+      let depth = 1;
+      let k = i + 2;
+      const argTokens = [];
+      while (k < tokens.length && depth > 0) {
+        const t = tokens[k];
+        if (t.type === 'punct' && t.value === '(') depth++;
+        else if (t.type === 'punct' && t.value === ')') {
+          depth--;
+          if (depth === 0) break;
+        } else if (depth === 1 && t.type === 'punct' && t.value === ',') {
+          break;
+        }
+        argTokens.push(t);
+        k++;
+      }
+      const core = stripOuterParensAndTsCasts(argTokens);
+      if (core.length === 1 && core[0].type === 'ident' && !core[0].isPropAccess) {
+        const bound = lookupScope(core[0].value, conciseArrowShadow);
+        if (bound && bound.size > 0) {
+          for (const specValue of bound) {
+            results.push({
+              specifier: specValue,
+              start: core[0].start,
+              end: core[0].end,
+              quote: '',
+              line: tok.line,
+              kind: 'dynamic',
+              rewritable: false,
+              boundFrom: core[0].value,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Strip CSS block comments and SCSS `//` comments while preserving quoted strings
+ * and `url(...)` values (including unquoted `url(//...)` and `url(https://...)`).
+ */
+export function stripStyleCommentsPreserveStringsAndUrls(source) {
+  let out = '';
+  const len = source.length;
+  let i = 0;
+  while (i < len) {
+    const ch = source[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      out += ch;
+      i++;
+      while (i < len) {
+        const c = source[i++];
+        out += c;
+        if (c === '\\' && i < len) {
+          out += source[i++];
+          continue;
+        }
+        if (c === q) break;
+      }
+      continue;
+    }
+    if (
+      (ch === 'u' || ch === 'U') &&
+      source.slice(i, i + 4).toLowerCase() === 'url(' &&
+      (i === 0 || !/[a-zA-Z0-9_-]/.test(source[i - 1]))
+    ) {
+      out += source.slice(i, i + 4);
+      i += 4;
+      let depth = 1;
+      let q = null;
+      while (i < len && depth > 0) {
+        const c = source[i++];
+        out += c;
+        if (q) {
+          if (c === '\\' && i < len) out += source[i++];
+          else if (c === q) q = null;
+        } else if (c === '"' || c === "'") {
+          q = c;
+        } else if (c === '(') {
+          depth++;
+        } else if (c === ')') {
+          depth--;
+        }
+      }
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      out += '  ';
+      i += 2;
+      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
+        out += source[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      if (i < len) {
+        out += '  ';
+        i += 2;
+      }
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      i += 2;
+      while (i < len && source[i] !== '\n') {
+        out += ' ';
+        i++;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
 }
 
 export function extractAssetStringTokens(source) {

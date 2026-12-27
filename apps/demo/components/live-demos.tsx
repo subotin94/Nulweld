@@ -5,6 +5,8 @@ import {
   ErrorBoundary,
   Show,
   For,
+  createContext,
+  getContext,
   createId,
   inject,
 } from '@nulweld/web';
@@ -21,20 +23,25 @@ import {
   Trim,
   plainToInstance,
   validate,
+  s,
 } from '@nulweld/schema';
 import {
   RcAlert,
   RcBadge,
   RcButton,
+  RcCard,
   RcField,
   RcIcon,
   RcInput,
   RcProgressBar,
   RcSelect,
   RcSlider,
+  RcToggle,
+  NcDivider,
   DIALOG_TOKEN,
   TOAST_TOKEN,
 } from '@nulweld/ui';
+import { CodeBlock } from './code-block.tsx';
 import type { DocDemoId } from '../data/docs.ts';
 
 // ---------------------------------------------------------------------------
@@ -568,18 +575,571 @@ export class OverlaysMiniDemo extends Component {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 6. Frontend DI & createContext() / getContext() Mini-Demo
+// ---------------------------------------------------------------------------
+
+const DemoDensityCtx = createContext<'comfortable' | 'compact'>('comfortable');
+
+function DensityConsumerBadge({ label }: { label: string }) {
+  const density = getContext(DemoDensityCtx);
+  return (
+    <RcBadge status={density === 'compact' ? 'warning' : 'primary'} variant="outline" size={density === 'compact' ? 'sm' : 'md'}>
+      {label}: {density}
+    </RcBadge>
+  );
+}
+
+@Component()
+export class FrontendDiMiniDemo extends Component {
+  @Signal() density: 'comfortable' | 'compact' = 'comfortable';
+
+  render() {
+    return (
+      <div class="nw-demo-box">
+        <div class="nw-demo-box-header">
+          <div class="nw-demo-box-title">
+            <RcIcon name="layers" size="16px" status="primary" />
+            <span>Scoped createContext() / getContext() Live</span>
+          </div>
+          <div class="nw-pill-toggle" role="group" aria-label="Context density">
+            <button
+              type="button"
+              class={this.density === 'comfortable' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
+              aria-pressed={this.density === 'comfortable' ? 'true' : 'false'}
+              onClick={() => { this.density = 'comfortable'; }}
+            >
+              comfortable
+            </button>
+            <button
+              type="button"
+              class={this.density === 'compact' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
+              aria-pressed={this.density === 'compact' ? 'true' : 'false'}
+              onClick={() => { this.density = 'compact'; }}
+            >
+              compact
+            </button>
+          </div>
+        </div>
+
+        <div class="nw-row">
+          <DensityConsumerBadge label="Default root" />
+          <DemoDensityCtx.Provider value={this.density}>
+            <DensityConsumerBadge label="Scoped subtree" />
+          </DemoDensityCtx.Provider>
+        </div>
+      </div>
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Interactive 7-Stage Server Request Pipeline & Custom Guards Simulator
+// ---------------------------------------------------------------------------
+
+const ChargeSchema = s.object({
+  amountCents: s.coerce.number().int().min(100).max(500_000),
+  currency: s.enum(['EUR', 'USD', 'GBP'] as const),
+});
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+interface PipelineStageTrace {
+  readonly id: string;
+  readonly stage: string;
+  readonly status: 'pass' | 'skip' | 'block' | 'filter';
+  readonly detail: string;
+}
+
+interface PipelineSimResult {
+  readonly httpStatus: number;
+  readonly statusText: string;
+  readonly headers: Record<string, string>;
+  readonly body: Record<string, unknown>;
+  readonly stages: readonly PipelineStageTrace[];
+}
+
+type RoutePresetId = 'charge' | 'status' | 'order-by-id' | 'method-405';
+type PersonaId = 'anonymous' | 'viewer' | 'editor' | 'admin';
+
+const PERSONAS: Record<PersonaId, { label: string; sub?: string; role?: string; permissions: readonly string[] }> = {
+  anonymous: { label: 'Anonymous (no Bearer JWT)', permissions: [] },
+  viewer: { label: 'Viewer (read-only)', sub: 'usr_viewer', role: 'VIEWER', permissions: ['orders.read'] },
+  editor: { label: 'Editor (billing.write)', sub: 'usr_editor', role: 'EDITOR', permissions: ['orders.read', 'billing.write'] },
+  admin: { label: 'Admin (all permissions)', sub: 'usr_admin', role: 'ADMIN', permissions: ['orders.read', 'billing.write', 'admin.*'] },
+};
+
+function runPipelineSimulation(input: {
+  preset: RoutePresetId;
+  persona: PersonaId;
+  tenantId: string;
+  featureEnabled: boolean;
+  envelopeEnabled: boolean;
+  amountCents: string;
+  currency: string;
+  orderId: string;
+}): PipelineSimResult {
+  const reqId = 'req_9f42c1a8';
+  const stages: PipelineStageTrace[] = [];
+  const baseHeaders: Record<string, string> = {
+    'X-Request-Id': reqId,
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+  };
+
+  const routeMeta =
+    input.preset === 'charge'
+      ? { method: 'POST', path: '/api/billing/charge', isPublic: false, requiresTenant: true, permission: 'billing.write', feature: 'instant_billing' }
+      : input.preset === 'status'
+        ? { method: 'GET', path: '/api/billing/status', isPublic: true, requiresTenant: false, permission: null, feature: null }
+        : input.preset === 'order-by-id'
+          ? { method: 'GET', path: `/api/orders/${input.orderId || 'not-a-uuid'}`, isPublic: false, requiresTenant: true, permission: 'orders.read', feature: null }
+          : { method: 'DELETE', path: '/api/billing/charge', isPublic: false, requiresTenant: false, permission: null, feature: null };
+
+  const failWithProblem = (
+    status: number,
+    statusText: string,
+    typeSlug: string,
+    detail: string,
+    extraHeaders: Record<string, string> = {},
+    issues?: Array<{ path: (string | number)[]; code: string; message: string }>,
+  ): PipelineSimResult => {
+    stages.push({
+      id: 'filter',
+      stage: 'Exception Filter (RFC 9457)',
+      status: 'filter',
+      detail: `DefaultExceptionFilter serialized HTTP ${status} application/problem+json`,
+    });
+    return {
+      httpStatus: status,
+      statusText,
+      headers: {
+        ...baseHeaders,
+        'Content-Type': 'application/problem+json',
+        'X-Response-Time': '1.4ms',
+        ...extraHeaders,
+      },
+      body: {
+        type: `https://nulweld.dev/errors/${typeSlug}`,
+        title: statusText,
+        status,
+        detail,
+        instance: routeMeta.path,
+        requestId: reqId,
+        ...(issues ? { issues } : {}),
+      },
+      stages,
+    };
+  };
+
+  // Stage 1: RequestContext (ALS)
+  stages.push({
+    id: 'als',
+    stage: '1. RequestContext (ALS)',
+    status: 'pass',
+    detail: `Initialized AsyncLocalStorage store with requestId=${reqId}`,
+  });
+
+  // Stage 2: Middleware
+  stages.push({
+    id: 'mw',
+    stage: '2. Middleware',
+    status: 'pass',
+    detail: 'securityHeaders() + timingMiddleware matched /api/* (set X-Request-Id & X-Response-Time)',
+  });
+
+  // Stage 3: Radix + URLPattern Router
+  if (input.preset === 'method-405') {
+    stages.push({
+      id: 'router',
+      stage: '3. Radix + URLPattern Router',
+      status: 'block',
+      detail: 'Path /api/billing/charge exists for POST only -> threw 405 MethodNotAllowedException',
+    });
+    return failWithProblem(
+      405,
+      'Method Not Allowed',
+      'method-not-allowed',
+      'Method DELETE is not allowed on /api/billing/charge',
+      { Allow: 'POST' },
+    );
+  }
+  stages.push({
+    id: 'router',
+    stage: '3. Radix + URLPattern Router',
+    status: 'pass',
+    detail: `Matched ${routeMeta.method} ${routeMeta.path}`,
+  });
+
+  // Stage 4: Guards (AuthGuard -> Custom TenantHeaderGuard -> RBAC -> Custom FeatureFlagGuard)
+  const caller = PERSONAS[input.persona];
+  if (routeMeta.isPublic) {
+    stages.push({
+      id: 'guards',
+      stage: '4. Guards (CanActivate)',
+      status: 'skip',
+      detail: '@Public() metadata detected — AuthGuard and RBAC bypassed cleanly',
+    });
+  } else {
+    if (!caller.sub) {
+      stages.push({
+        id: 'guards',
+        stage: '4. Guards (AuthGuard)',
+        status: 'block',
+        detail: 'Missing Authorization: Bearer <jwt> -> threw 401 UnauthorizedException',
+      });
+      return failWithProblem(401, 'Unauthorized', 'unauthorized', 'Missing or invalid Bearer token');
+    }
+    const cleanTenant = input.tenantId.trim();
+    if (routeMeta.requiresTenant && !cleanTenant) {
+      stages.push({
+        id: 'guards',
+        stage: '4. Guards (Custom TenantHeaderGuard)',
+        status: 'block',
+        detail: 'Custom guard rejected missing X-Tenant-Id header -> threw 403 ForbiddenException',
+      });
+      return failWithProblem(403, 'Forbidden', 'forbidden', 'Missing required X-Tenant-Id header');
+    }
+    if (routeMeta.permission && !caller.permissions.includes(routeMeta.permission) && caller.role !== 'ADMIN') {
+      stages.push({
+        id: 'guards',
+        stage: '4. Guards (@RequirePermissions)',
+        status: 'block',
+        detail: `User "${caller.sub}" lacks permission "${routeMeta.permission}" -> threw 403 ForbiddenException`,
+      });
+      return failWithProblem(
+        403,
+        'Forbidden',
+        'forbidden',
+        `Missing required permission: ${routeMeta.permission}`,
+      );
+    }
+    if (routeMeta.feature && !input.featureEnabled) {
+      stages.push({
+        id: 'guards',
+        stage: '4. Guards (Custom FeatureFlagGuard)',
+        status: 'block',
+        detail: `@SetMetadata("featureFlag", "${routeMeta.feature}") disabled in ConfigService -> 403 ForbiddenException`,
+      });
+      return failWithProblem(
+        403,
+        'Forbidden',
+        'forbidden',
+        `Feature "${routeMeta.feature}" is disabled for this environment`,
+      );
+    }
+    stages.push({
+      id: 'guards',
+      stage: '4. Guards (Auth + Custom + RBAC)',
+      status: 'pass',
+      detail: `AuthGuard (${caller.sub}) -> TenantHeaderGuard (${cleanTenant}) -> RBAC (${routeMeta.permission ?? 'ok'})${routeMeta.feature ? ' -> FeatureFlagGuard (enabled)' : ''}`,
+    });
+  }
+
+  // Stage 5: Interceptors (before)
+  stages.push({
+    id: 'interceptor-pre',
+    stage: '5. Interceptors (before)',
+    status: input.envelopeEnabled ? 'pass' : 'skip',
+    detail: input.envelopeEnabled
+      ? 'EnvelopeInterceptor entered async onion wrapper (timer started)'
+      : 'EnvelopeInterceptor disabled — returning raw handler payload',
+  });
+
+  // Stage 6: Pipes & @nulweld/schema Validation
+  let validatedData: Record<string, unknown> = {};
+  if (input.preset === 'charge') {
+    const parsed = ChargeSchema.safeParse({
+      amountCents: input.amountCents,
+      currency: input.currency,
+    });
+    if (!parsed.ok) {
+      stages.push({
+        id: 'pipes',
+        stage: '6. Pipes (ValidationPipe)',
+        status: 'block',
+        detail: `@nulweld/schema ValidationPipe failed with ${parsed.issues.length} issue(s) -> 400 BadRequestException`,
+      });
+      return failWithProblem(
+        400,
+        'Bad Request',
+        'bad-request',
+        'Validation failed for body',
+        {},
+        parsed.issues.map((i) => ({ path: [...i.path], code: i.code, message: i.message })),
+      );
+    }
+    validatedData = parsed.data;
+    stages.push({
+      id: 'pipes',
+      stage: '6. Pipes (ValidationPipe)',
+      status: 'pass',
+      detail: `Coerced & validated ChargeDto (${parsed.data.amountCents} ${parsed.data.currency})`,
+    });
+  } else if (input.preset === 'order-by-id') {
+    if (!UUID_RE.test(input.orderId.trim())) {
+      stages.push({
+        id: 'pipes',
+        stage: '6. Pipes (UuidPipe)',
+        status: 'block',
+        detail: `UuidPipe rejected param ":id" ("${input.orderId}") -> 400 BadRequestException`,
+      });
+      return failWithProblem(
+        400,
+        'Bad Request',
+        'bad-request',
+        `Invalid UUID parameter: "${input.orderId}"`,
+      );
+    }
+    validatedData = { id: input.orderId.trim() };
+    stages.push({
+      id: 'pipes',
+      stage: '6. Pipes (UuidPipe)',
+      status: 'pass',
+      detail: `UuidPipe verified param :id=${input.orderId.trim()}`,
+    });
+  } else {
+    stages.push({
+      id: 'pipes',
+      stage: '6. Pipes & Validation',
+      status: 'skip',
+      detail: 'No body/param pipes declared on GET /api/billing/status',
+    });
+  }
+
+  // Stage 7: Handler + Interceptors (after)
+  const rawPayload =
+    input.preset === 'charge'
+      ? {
+          charged: true,
+          tenantId: input.tenantId.trim(),
+          actor: caller.sub,
+          ...validatedData,
+        }
+      : input.preset === 'order-by-id'
+        ? {
+            id: validatedData.id,
+            tenantId: input.tenantId.trim(),
+            status: 'confirmed',
+          }
+        : { ok: true, service: 'billing', zeroDeps: true };
+
+  stages.push({
+    id: 'handler',
+    stage: '7. Handler -> Interceptors (after)',
+    status: 'pass',
+    detail: input.envelopeEnabled
+      ? 'Handler resolved; EnvelopeInterceptor wrapped payload in { data, meta }'
+      : 'Handler resolved directly to JSON Web Response',
+  });
+
+  const httpStatus = input.preset === 'charge' ? 201 : 200;
+  return {
+    httpStatus,
+    statusText: httpStatus === 201 ? 'Created' : 'OK',
+    headers: {
+      ...baseHeaders,
+      'Content-Type': 'application/json',
+      'X-Response-Time': '2.1ms',
+    },
+    body: input.envelopeEnabled
+      ? { data: rawPayload, meta: { requestId: reqId, durationMs: 2.1 } }
+      : rawPayload,
+    stages,
+  };
+}
+
+@Component()
+export class PipelineSimulatorLab extends Component<{ compact?: boolean }> {
+  @Signal() preset: RoutePresetId = 'charge';
+  @Signal() persona: PersonaId = 'editor';
+  @Signal() tenantId: string = 'tenant_acme';
+  @Signal() featureEnabled: boolean = true;
+  @Signal() envelopeEnabled: boolean = true;
+  @Signal() amountCents: string = '4900';
+  @Signal() currency: string = 'EUR';
+  @Signal() orderId: string = '550e8400-e29b-41d4-a716-446655440000';
+
+  render() {
+    const sim = runPipelineSimulation({
+      preset: this.preset,
+      persona: this.persona,
+      tenantId: this.tenantId,
+      featureEnabled: this.featureEnabled,
+      envelopeEnabled: this.envelopeEnabled,
+      amountCents: this.amountCents,
+      currency: this.currency,
+      orderId: this.orderId,
+    });
+
+    const statusBadge =
+      sim.httpStatus < 300 ? 'success' : sim.httpStatus === 400 ? 'warning' : 'danger';
+
+    return (
+      <div class="nw-lab-grid-2">
+        <RcCard
+          title="Simulated Request & Guard Context"
+          subtitle="Toggle headers, RBAC persona, custom guards, pipes, and interceptors."
+          bordered
+        >
+          <div class="nw-stack">
+            <RcField label="Target Endpoint">
+              <RcSelect
+                size="sm"
+                value={this.preset}
+                options={[
+                  { value: 'charge', label: 'POST /api/billing/charge (Auth + Tenant + RBAC + Feature + DTO)' },
+                  { value: 'status', label: 'GET /api/billing/status (@Public())' },
+                  { value: 'order-by-id', label: 'GET /api/orders/:id (Auth + Tenant + UuidPipe)' },
+                  { value: 'method-405', label: 'DELETE /api/billing/charge (405 Method Not Allowed)' },
+                ]}
+                onChange={(v: string) => { this.preset = v as RoutePresetId; }}
+              />
+            </RcField>
+
+            <RcField label="Caller Identity (AuthGuard + RBAC)">
+              <RcSelect
+                size="sm"
+                value={this.persona}
+                options={[
+                  { value: 'anonymous', label: PERSONAS.anonymous.label },
+                  { value: 'viewer', label: PERSONAS.viewer.label },
+                  { value: 'editor', label: PERSONAS.editor.label },
+                  { value: 'admin', label: PERSONAS.admin.label },
+                ]}
+                onChange={(v: string) => { this.persona = v as PersonaId; }}
+              />
+            </RcField>
+
+            <RcField label="X-Tenant-Id Header (Custom TenantHeaderGuard)" hint="Clear to trigger 403 ForbiddenException">
+              <RcInput
+                size="sm"
+                value={this.tenantId}
+                placeholder="Empty -> blocked by TenantHeaderGuard"
+                onInput={(ev: Event) => { this.tenantId = readEvVal(ev); }}
+              />
+            </RcField>
+
+            {this.preset === 'charge' ? (
+              <div class="nw-form-grid-2">
+                <RcField label="amountCents (@nulweld/schema min 100)">
+                  <RcInput
+                    size="sm"
+                    value={this.amountCents}
+                    onInput={(ev: Event) => { this.amountCents = readEvVal(ev); }}
+                  />
+                </RcField>
+                <RcField label="currency (EUR | USD | GBP)">
+                  <RcSelect
+                    size="sm"
+                    value={this.currency}
+                    options={[
+                      { value: 'EUR', label: 'EUR' },
+                      { value: 'USD', label: 'USD' },
+                      { value: 'GBP', label: 'GBP' },
+                      { value: 'INVALID', label: 'INVALID (trigger 400)' },
+                    ]}
+                    onChange={(v: string) => { this.currency = v; }}
+                  />
+                </RcField>
+              </div>
+            ) : null}
+
+            {this.preset === 'order-by-id' ? (
+              <RcField label=":id Route Param (UuidPipe)" hint="Edit to a non-UUID value to trigger 400 BadRequestException">
+                <RcInput
+                  size="sm"
+                  value={this.orderId}
+                  onInput={(ev: Event) => { this.orderId = readEvVal(ev); }}
+                />
+              </RcField>
+            ) : null}
+
+            <NcDivider spacing="sm" />
+
+            <RcToggle
+              checked={this.featureEnabled}
+              label='FeatureFlagGuard: FEATURE_INSTANT_BILLING="true"'
+              onChange={(v: boolean) => { this.featureEnabled = v; }}
+            />
+            <RcToggle
+              checked={this.envelopeEnabled}
+              label="EnvelopeInterceptor (wrap payload in { data, meta })"
+              onChange={(v: boolean) => { this.envelopeEnabled = v; }}
+            />
+          </div>
+        </RcCard>
+
+        <div class="nw-stack">
+          <RcCard
+            title="7-Stage Execution Trace"
+            subtitle="Deterministic pipeline matching @nulweld/server RequestPipeline."
+            headerActions={
+              <RcBadge status={statusBadge} size="sm">
+                HTTP {sim.httpStatus} {sim.statusText}
+              </RcBadge>
+            }
+            bordered
+          >
+            <div class="nw-pipeline-trace">
+              {sim.stages.map((st) => {
+                const badgeStatus =
+                  st.status === 'pass'
+                    ? 'success'
+                    : st.status === 'skip'
+                      ? 'default'
+                      : st.status === 'filter'
+                        ? 'warning'
+                        : 'danger';
+                const badgeText =
+                  st.status === 'pass'
+                    ? 'PASS'
+                    : st.status === 'skip'
+                      ? 'SKIP'
+                      : st.status === 'filter'
+                        ? 'FILTER'
+                        : 'BLOCK';
+                return (
+                  <div key={st.id} class={`nw-pipeline-row nw-pipeline-row--${st.status}`}>
+                    <div class="nw-row-between">
+                      <strong class="nw-pipeline-stage">{st.stage}</strong>
+                      <RcBadge status={badgeStatus} variant="outline" size="sm">{badgeText}</RcBadge>
+                    </div>
+                    <span class="nw-pipeline-detail">{st.detail}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </RcCard>
+
+          <CodeBlock
+            compact
+            title={`HTTP ${sim.httpStatus} · ${sim.headers['Content-Type']}`}
+            language="json"
+            code={JSON.stringify({ headers: sim.headers, body: sim.body }, null, 2)}
+          />
+        </div>
+      </div>
+    );
+  }
+}
+
 export function DocEmbeddedDemo({ demoId }: { demoId: DocDemoId }) {
   switch (demoId) {
     case 'signals-counter':
       return <SignalsMiniDemo />;
     case 'core-primitives':
       return <PrimitivesMiniDemo />;
+    case 'frontend-di':
+      return <FrontendDiMiniDemo />;
     case 'schema-dto':
       return <SchemaMiniDemo />;
     case 'i18n-intl':
       return <I18nMiniDemo />;
     case 'ui-overlays':
       return <OverlaysMiniDemo />;
+    case 'pipeline-simulator':
+      return <PipelineSimulatorLab compact />;
     default:
       return null;
   }

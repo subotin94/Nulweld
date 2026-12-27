@@ -1140,5 +1140,146 @@ describe('vdom — mount, patch, props, Class Components, auto-tracking signals,
     const agentsMd = fs.readFileSync(new URL('../../packages/core/AGENTS.md', import.meta.url), 'utf8');
     assert.ok(agentsMd.includes('Node 24 `stripTypeScriptTypes`'));
     assert.ok(!agentsMd.includes('Node 22'));
+
+    // 5. Verify DOMEventAttributes & router/i18n .d.ts declarations
+    for (const evtProp of [
+      'onGotPointerCapture',
+      'onLostPointerCapture',
+      'onContextMenu',
+      'onDragStart',
+      'onDrop',
+      'onCopy',
+      'onPaste',
+      'onAnimationEnd',
+      'onTransitionEnd',
+    ]) {
+      assert.ok(dts.includes(`${evtProp}?:`), `packages/core/index.d.ts missing ${evtProp}`);
+    }
+    const routerDts = fs.readFileSync(new URL('../../packages/router/index.d.ts', import.meta.url), 'utf8');
+    assert.ok(routerDts.includes('readonly current: ReadonlySignal<RouteState>;'));
+    assert.ok(routerDts.includes('export declare function RouterView(props?: RouterViewProps): VNodeChild;'));
+    const i18nDts = fs.readFileSync(new URL('../../packages/i18n/index.d.ts', import.meta.url), 'utf8');
+    assert.ok(i18nDts.includes('readonly locale: ReadonlySignal<string>;'));
+  });
+
+  it('rolls back newly created sibling reactive scopes, stylesheets, portals, and onInit cleanups on uncaught update-time throws without ErrorBoundary (M-15)', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const portalTarget = doc.createElement('div');
+    doc.body.appendChild(container);
+    doc.body.appendChild(portalTarget);
+
+    const trigger = signal(false);
+    const leakedSig = signal('v1');
+    let initCleaned = 0;
+
+    class NewSiblingBase extends Component {
+      onInit() {
+        return () => {
+          initCleaned++;
+        };
+      }
+      render() {
+        return h('span', null, leakedSig.value);
+      }
+    }
+    const NewSibling = __applyClassDecorators([Component({ styles: ['/update-rollback.css'] })], NewSiblingBase);
+
+    function BoomOnUpdate() {
+      throw new Error('update-child-boom');
+    }
+
+    // 1. Signal-triggered rerenderComponent() without ErrorBoundary
+    function ReactiveHost() {
+      if (!trigger.value) {
+        return h('p', null, 'idle');
+      }
+      return h(
+        Fragment,
+        null,
+        h(NewSibling),
+        h(Portal, { target: portalTarget }, h('b', null, 'portaled')),
+        h(BoomOnUpdate),
+      );
+    }
+
+    render(h(ReactiveHost), container);
+    assert.equal(container.textContent, 'idle');
+    assert.equal(leakedSig._subs.size, 0);
+
+    assert.throws(() => {
+      trigger.value = true;
+    }, /update-child-boom/);
+
+    assert.equal(leakedSig._subs.size, 0, 'newly created sibling reactive scope must be rolled back on uncaught rerenderComponent throw');
+    assert.equal(initCleaned, 1, 'newly created sibling onInit cleanup must run on rollback');
+    assert.equal(portalTarget.childNodes.length, 0, 'newly created portal children must be rolled back');
+    assert.equal(doc.head.querySelectorAll('link').length, 0, 'newly adopted stylesheets must be released on rollback');
+    render(null, container);
+
+    // 2. Root render() update (patching existing root) without ErrorBoundary
+    initCleaned = 0;
+    const root2 = doc.createElement('div');
+    doc.body.appendChild(root2);
+    render(h('div', null, h('p', null, 'v1')), root2);
+    assert.throws(() => {
+      render(
+        h('div', null, h(NewSibling), h(Portal, { target: portalTarget }, h('i', null, 'p2')), h(BoomOnUpdate)),
+        root2,
+      );
+    }, /update-child-boom/);
+
+    assert.equal(leakedSig._subs.size, 0, 'newly created sibling scope must be rolled back on uncaught root render() update throw');
+    assert.equal(initCleaned, 1);
+    assert.equal(portalTarget.childNodes.length, 0);
+    assert.equal(doc.head.querySelectorAll('link').length, 0);
+    render(null, root2);
+  });
+
+  it('keeps kebab-case unitless CSS props unitless, uses hasOwnProperty in patchProps, and blocks prototype keys', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    // Kebab-case unitless CSS props stay unitless in BOTH DOM and SSR
+    const styleObj = {
+      'z-index': 10,
+      'line-height': 1.5,
+      'font-weight': 700,
+      'flex-grow': 2,
+      'margin-top': 12,
+    };
+    const ssr = renderToString(h('div', { style: styleObj }, 'css'));
+    assert.equal(
+      ssr,
+      '<div style="z-index:10;line-height:1.5;font-weight:700;flex-grow:2;margin-top:12px">css</div>',
+    );
+
+    render(h('div', { style: styleObj }, 'css'), container);
+    const styled = container.firstChild;
+    assert.equal(styled.style.getPropertyValue('z-index'), '10');
+    assert.equal(styled.style.getPropertyValue('line-height'), '1.5');
+    assert.equal(styled.style.getPropertyValue('font-weight'), '700');
+    assert.equal(styled.style.getPropertyValue('flex-grow'), '2');
+    assert.equal(styled.style.getPropertyValue('margin-top'), '12px');
+
+    // Forbidden __proto__ / constructor / prototype keys are blocked in DOM & SSR, and inherited prototype props are ignored
+    const hostileProps = JSON.parse('{"__proto__":"bad","constructor":"bad","prototype":"bad","data-ok":"yes"}');
+    const ssrSafe = renderToString(h('div', hostileProps, 'safe'));
+    assert.equal(ssrSafe, '<div data-ok="yes">safe</div>');
+
+    render(h('div', hostileProps, 'safe'), container);
+    assert.equal(container.firstChild.getAttribute('data-ok'), 'yes');
+    assert.equal(container.firstChild.hasAttribute('__proto__'), false);
+    assert.equal(container.firstChild.hasAttribute('constructor'), false);
+    assert.equal(container.firstChild.hasAttribute('prototype'), false);
+
+    // Patching with an inherited-prototype prop object ignores non-own keys
+    const protoParent = { 'data-inherited': 'nope' };
+    const childProps = Object.create(protoParent);
+    childProps['data-own'] = 'ok';
+    render(h('div', childProps, 'own'), container);
+    assert.equal(container.firstChild.getAttribute('data-own'), 'ok');
+    assert.equal(container.firstChild.hasAttribute('data-inherited'), false);
+    render(null, container);
   });
 });

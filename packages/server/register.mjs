@@ -33,7 +33,17 @@ const DEFAULT_EXTENSIONS = ['.ts', '.mts'];
 const TSX_EXTENSIONS = ['.tsx', '.jsx'];
 const STYLE_EXTENSIONS = ['.css', '.scss'];
 const DEFAULT_RUNTIME_IMPORT = new URL('./decorators.js', import.meta.url).href;
-const DEFAULT_WEB_RUNTIME_IMPORT = new URL('../core/index.js', import.meta.url).href;
+const MONOREPO_WEB_RUNTIME_URL = new URL('../core/index.js', import.meta.url);
+let DEFAULT_WEB_RUNTIME_IMPORT;
+if (fs.existsSync(fileURLToPath(MONOREPO_WEB_RUNTIME_URL))) {
+  DEFAULT_WEB_RUNTIME_IMPORT = MONOREPO_WEB_RUNTIME_URL.href;
+} else {
+  try {
+    DEFAULT_WEB_RUNTIME_IMPORT = import.meta.resolve('@nulweld/web');
+  } catch {
+    DEFAULT_WEB_RUNTIME_IMPORT = '@nulweld/web';
+  }
+}
 const PACKAGES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const requireFromHere = createRequire(import.meta.url);
 
@@ -45,11 +55,10 @@ let cachedTsxCompiler = null;
 
 // Preload `tsx-compiler.mjs` once during `--import @nulweld/server/register` startup so
 // synchronous `load()` hooks never race with user graphs that also statically import `tsx-compiler.mjs`.
-try {
-  cachedTsxCompiler = await import('../cli/tsx-compiler.mjs');
-} catch {
+for (const specifier of ['../cli/tsx-compiler.mjs', '@nulweld/cli/tsx-compiler', '@nulweld/cli/tsx-compiler.mjs']) {
   try {
-    cachedTsxCompiler = await import('@nulweld/cli/tsx-compiler.mjs');
+    cachedTsxCompiler = await import(specifier);
+    break;
   } catch {
     cachedTsxCompiler = null;
   }
@@ -131,19 +140,19 @@ function validateSafeDiskPath(rootDir, candidateDiskPath) {
  */
 function loadTsxCompiler() {
   if (cachedTsxCompiler) return cachedTsxCompiler;
-  try {
-    cachedTsxCompiler = requireFromHere('../cli/tsx-compiler.mjs');
-    return cachedTsxCompiler;
-  } catch (err) {
+  /** @type {any} */
+  let lastErr = null;
+  for (const specifier of ['../cli/tsx-compiler.mjs', '@nulweld/cli/tsx-compiler', '@nulweld/cli/tsx-compiler.mjs']) {
     try {
-      cachedTsxCompiler = requireFromHere('@nulweld/cli/tsx-compiler.mjs');
+      cachedTsxCompiler = requireFromHere(specifier);
       return cachedTsxCompiler;
-    } catch {
-      throw new Error(
-        `Failed to load Nulweld TSX compiler for Node SSR: ${/** @type {any} */ (err)?.message || err}`,
-      );
+    } catch (err) {
+      lastErr = err;
     }
   }
+  throw new Error(
+    `Failed to load Nulweld TSX compiler for Node SSR: ${lastErr?.message || lastErr}`,
+  );
 }
 
 /**
@@ -485,16 +494,126 @@ function matchesExtension(pathname, extensions) {
   return false;
 }
 
+const WEB_RUNTIME_SPECIFIER_RE = /^(?:@nulweld\/web|\.\.?\/[^'"]*core\/index\.js)$/;
+const NON_WEB_RUNTIME_SPECIFIER_RE =
+  /^(?:@nulweld\/(?:server(?:\/decorators)?|orm|schema)|\.\.?\/[^'"]*(?:server\/(?:index|decorators)|orm\/index|schema\/index)\.js)$/;
+
+/**
+ * Extract static ES module `from '...'` specifiers while skipping comments, strings, and template literals.
+ * @param {string} source
+ * @returns {string[]}
+ */
+function extractImportFromSpecifiers(source) {
+  /** @type {string[]} */
+  const specifiers = [];
+  const len = source.length;
+  let i = 0;
+  let lastWord = '';
+  let wordPrecededByDot = false;
+  let lastPunct = '';
+
+  while (i < len) {
+    const ch = source[i];
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      i++;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      i += 2;
+      while (i < len && source[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      i += 2;
+      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      let j = i + 1;
+      let val = '';
+      while (j < len && source[j] !== quote && source[j] !== '\n') {
+        if (source[j] === '\\' && j + 1 < len) {
+          val += source[j + 1];
+          j += 2;
+          continue;
+        }
+        val += source[j];
+        j++;
+      }
+      if (lastWord === 'from' && !wordPrecededByDot) {
+        specifiers.push(val);
+      }
+      lastWord = '';
+      wordPrecededByDot = false;
+      lastPunct = quote;
+      i = j < len ? j + 1 : len;
+      continue;
+    }
+    if (ch === '`') {
+      i++;
+      let exprDepth = 0;
+      while (i < len) {
+        if (source[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (exprDepth === 0) {
+          if (source[i] === '`') {
+            i++;
+            break;
+          }
+          if (source[i] === '$' && source[i + 1] === '{') {
+            exprDepth = 1;
+            i += 2;
+            continue;
+          }
+        } else {
+          if (source[i] === '{') exprDepth++;
+          else if (source[i] === '}') exprDepth--;
+        }
+        i++;
+      }
+      lastWord = '';
+      wordPrecededByDot = false;
+      lastPunct = '`';
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < len && /[A-Za-z0-9_$]/.test(source[j])) j++;
+      wordPrecededByDot = lastPunct === '.';
+      lastWord = source.slice(i, j);
+      lastPunct = '';
+      i = j;
+      continue;
+    }
+    lastWord = '';
+    wordPrecededByDot = false;
+    lastPunct = ch;
+    i++;
+  }
+  return specifiers;
+}
+
 /**
  * Detect whether a decorated `.ts`/`.mts` module imports frontend `@nulweld/web` decorators
- * (`@Component`, `@Signal`, `@Computed`, `@Effect`) rather than `@nulweld/server` decorators.
+ * (`@Component`, `@Signal`, `@Computed`, `@Effect`) exclusively (and does not import
+ * `@nulweld/server`, `@nulweld/orm`, or `@nulweld/schema`).
  * @param {string} source
  * @returns {boolean}
  */
 function usesWebDecoratorsOnly(source) {
-  const importsWeb = /from\s+['"](?:@nulweld\/web|\.\.?\/[^'"]*core\/index\.js)['"]/.test(source);
-  const importsServer = /from\s+['"](?:@nulweld\/server(?:\/decorators)?|\.\.?\/[^'"]*server\/(?:index|decorators)\.js)['"]/.test(source);
-  return importsWeb && !importsServer;
+  const specifiers = extractImportFromSpecifiers(source);
+  let importsWeb = false;
+  let importsNonWeb = false;
+  for (let i = 0; i < specifiers.length; i++) {
+    const spec = specifiers[i];
+    if (WEB_RUNTIME_SPECIFIER_RE.test(spec)) importsWeb = true;
+    if (NON_WEB_RUNTIME_SPECIFIER_RE.test(spec)) importsNonWeb = true;
+  }
+  return importsWeb && !importsNonWeb;
 }
 
 /**

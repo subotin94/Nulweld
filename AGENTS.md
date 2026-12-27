@@ -47,7 +47,8 @@ This repository (`nulweld`) is a **100% zero-dependency** open-source **full-sta
 | `packages/admin/` | `@nulweld/admin` — Opt-in RBAC-protected, extendable Nulweld UI Admin Database Panel (`/admin`) | `packages/admin/AGENTS.md` |
 | `packages/styles/` | `@nulweld/styles` — Compiled `@resolve-components/theme` SCSS (775 Fluent tokens, 30 component stylesheets, `nulweld-styles.css`) | `packages/styles/AGENTS.md` |
 | `packages/ui/` | `@nulweld/ui` — 30/30 modular 1:1 Resolve Components (`components/*.js`, including `RcAutocomplete`, `RcDatepicker`, `RcFileUpload`, `RcInfiniteScroll`, `RcTree`, `RcVirtualScroll`) styled purely by `@nulweld/styles` | `packages/ui/AGENTS.md` |
-| `packages/cli/` | `@nulweld/cli` — Modular Nx-class workspace CLI (`nulweld.mjs` facade + `lib/{constants,utils,lexer,html,terminal,workspace,graph,boundaries,cache,affected,runner,generate,dev-server,watcher,builder,vendor,db,audit,init}.mjs`) supporting `init`, `generate`/`g`, `run`, `run-many`, `affected`, `graph`, `show`, `reset`, `dev` (multi-app graph-aware watcher + CSS hot-swap + error overlay + TTY shortcuts), `server`, `build`, `db:*`, `add`, `test`, `lint`, `audit` + TSX, SCSS & npm-ESM compilers | `packages/cli/AGENTS.md` |
+| `packages/cli/` | `@nulweld/cli` — Modular Nx-class workspace CLI (`nulweld.mjs` facade + `lib/{constants,utils,lexer,html,terminal,workspace,graph,boundaries,cache,affected,runner,generate,ai,mcp,dev-server,watcher,builder,vendor,db,audit,init}.mjs`) supporting `init`, `generate`/`g` (`app`, `lib`, `resource`), `ai` (`init`/`sync`), `mcp` (zero-dep stdio MCP server), `run`, `run-many`, `affected`, `graph`, `show`, `reset`, `dev`, `server`, `build`, `db:*`, `add`, `test`, `lint`, `audit` (`--json` agent output) + TSX, SCSS & npm-ESM compilers | `packages/cli/AGENTS.md` |
+| `plugins/nulweld/` | Official Antigravity consumer plugin (`plugin.json`, `mcp_config.json`, flat `#5BA3E6` `assets/logo.svg`, `rules/AGENTS.md`, `agents/`, `skills/`) for developers building apps on Nulweld | `plugins/nulweld/README.md` |
 | `apps/demo/` | Official Nulweld Framework Website, Interactive Documentation Portal, 30-Component Gallery & Playground Labs (`/` Home, `/docs`, `/components`, `/playground`, `Ctrl+K` Quick Search) | — |
 | `apps/erp-web/` | Flagship full-stack ERP Orders frontend SPA (`apiProject: "erp-api"`, consumes `@workspace/erp-shared`) | — |
 | `apps/erp-api/` | Flagship full-stack ERP Orders Node 24 backend (`ssr: erp-web`, ORM, Auth, WS, SSE, DevTools, Admin, consumes `@workspace/erp-shared`) | `apps/erp-api/README.md` |
@@ -60,8 +61,11 @@ This repository (`nulweld`) is a **100% zero-dependency** open-source **full-sta
 npm start                                                      # Zero-install official Nulweld website & docs portal (apps/demo on port 4200)
 npm run start:fullstack                                        # Full-stack ERP Orders dev server (apps/erp-web :4200 + apps/erp-api :3000 + libs/erp-shared)
 npm run dev:all                                                # Multi-app workspace dev watcher (demo :4200 + erp-web :4201 + erp-api :3000)
-node packages/cli/nulweld.mjs init [dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--yes] [--force]
-node packages/cli/nulweld.mjs generate|g app|lib <name> [--type frontend|backend|fullstack] [--runtime isomorphic|browser|node]
+node packages/cli/nulweld.mjs init [dir] [--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--no-ai] [--yes] [--force]
+node packages/cli/nulweld.mjs generate|g app|lib|resource <name> [--type frontend|backend|fullstack] [--runtime isomorphic|browser|node] [--project <api>] [--shared <lib>] [--dry-run]
+node packages/cli/nulweld.mjs ai [init|sync] [--dir .] [--force] [--no-mcp] [--strict-zero-dep] [--json]
+node packages/cli/nulweld.mjs mcp [--dir .] [--allow-write]    # Zero-dep stdio MCP server (docs, UI tokens, graph, audit, DevTools)
+npm run sync:llms                                              # Regenerate apps/demo/llms.txt & llms-full.txt
 node packages/cli/nulweld.mjs run <project>:<target> [--skip-cache]
 node packages/cli/nulweld.mjs run-many -t <build|test|lint|audit> [--projects a,b] [--parallel N]
 node packages/cli/nulweld.mjs affected -t <build|test|lint|audit> [--base main] [--head HEAD]

@@ -132,7 +132,7 @@ export interface AdminAuditEntry {
   action: 'create' | 'update' | 'delete' | 'restore' | `action:${string}`;
   recordId: any;
   before: Record<string, any> | Array<Record<string, any>> | null;
-  after: Record<string, any> | Array<Record<string, any>> | null;
+  after: any;
   soft?: boolean;
   timestamp: string;
   requestId: string | null;
@@ -159,6 +159,7 @@ export interface AdminModuleOptions {
   maxBulkIds?: number;
   allowedOrigins?: string[];
   trustProxy?: boolean;
+  globalPrefix?: string;
   imports?: any[];
   global?: boolean;
 }
@@ -169,6 +170,7 @@ export interface NormalizedAdminResource {
   slug: string;
   name: string;
   table: string;
+  schema: string | null;
   label: string;
   singularLabel: string;
   icon: string;
@@ -343,7 +345,7 @@ export declare function renderAdminHtml(options?: {
   basePath?: string;
 }): string;
 
-export declare function escapeHtml(value: string): string;
+export declare function escapeHtml(value: unknown): string;
 export declare function safeInlineJson(data: unknown): string;
 
 export declare function createAdminController(options?: {
@@ -362,8 +364,11 @@ export declare class AdminService {
   readonly maxPageSize: number;
   readonly maxPage: number;
   readonly maxBulkIds: number;
+  readonly onAudit: ((entry: AdminAuditEntry) => void | Promise<void>) | null;
   readonly resources: NormalizedAdminResource[];
   readonly resourcesBySlug: Map<string, NormalizedAdminResource>;
+  readonly resourcesByTable: Map<string, NormalizedAdminResource[]>;
+  readonly resourcesByEntityName: Map<string, NormalizedAdminResource[]>;
   readonly pages: Array<any>;
   onModuleInit(): void;
   getDataSource(): DataSource;
@@ -393,6 +398,18 @@ export declare class AdminService {
   executeAction(rawSlug: string, rawActionId: string, ctx: ExecutionContext): Promise<AdminActionResponse>;
 }
 
+/**
+ * Opt-in RBAC-protected Fluent Admin panel for `@nulweld/orm` entities.
+ * Always configure `authGuard` (mandatory in production) and `hiddenFields` / `readOnlyFields`.
+ * @example
+ * ```ts
+ * AdminModule.forRoot({
+ *   path: '/admin',
+ *   authGuard: JwtAuthGuard,
+ *   resources: [defineAdminResource(UserEntity, { hiddenFields: ['passwordHash'], readOnlyFields: ['id'] })],
+ * })
+ * ```
+ */
 export declare const AdminModule: {
   forRoot(options?: AdminModuleOptions): DynamicModule;
 };

@@ -517,9 +517,256 @@ export function getComponentMeta(ctor) {
   return /** @type {{ styles: string[], [key: string]: any }} */ (merged);
 }
 
+const REGEX_PREFIX_TOKENS = new Set([
+  '', '(', '[', '{', ',', ';', ':', '?', '=', '!', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>', '=>',
+  'return', 'throw', 'case', 'delete', 'void', 'typeof', 'in', 'instanceof', 'of', 'new', 'yield', 'await', 'do', 'else',
+]);
+const DISALLOWED_CTOR_PREV = new Set(['.', '?.', '#', 'static', 'get', 'set', 'async', '*', 'function', '=']);
+
+/**
+ * Advance past whitespace and JS line/block comments starting at `pos`.
+ * @param {string} src
+ * @param {number} pos
+ * @returns {number}
+ */
+function skipWsAndComments(src, pos) {
+  const len = src.length;
+  let i = pos;
+  while (i < len) {
+    const ch = src[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
+      i++;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '/') {
+      i += 2;
+      while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i < len - 1 && !(src[i] === '*' && src[i + 1] === '/')) i++;
+      i = i < len - 1 ? i + 2 : len;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+/**
+ * Scan a JS single/double quoted string literal starting at its opening quote.
+ * @param {string} src
+ * @param {number} start
+ * @returns {number}
+ */
+function scanQuotedString(src, start) {
+  const quote = src[start];
+  const len = src.length;
+  let i = start + 1;
+  while (i < len) {
+    const ch = src[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return i + 1;
+    }
+    i++;
+  }
+  return len;
+}
+
+/**
+ * Scan a JS regex literal starting at its opening `/` (respecting escapes and `[...]` classes).
+ * @param {string} src
+ * @param {number} start
+ * @returns {number}
+ */
+function scanRegexLiteral(src, start) {
+  const len = src.length;
+  let i = start + 1;
+  let inClass = false;
+  while (i < len) {
+    const ch = src[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      i++;
+      continue;
+    }
+    if (ch === ']' && inClass) {
+      inClass = false;
+      i++;
+      continue;
+    }
+    if (ch === '/' && !inClass) {
+      i++;
+      while (i < len && /[A-Za-z]/.test(src[i])) i++;
+      return i;
+    }
+    if (ch === '\n' || ch === '\r') {
+      return i;
+    }
+    i++;
+  }
+  return len;
+}
+
+/**
+ * Scan a template literal chunk starting right after `` ` `` or a closing `}` of `${...}`.
+ * @param {string} src
+ * @param {number} start
+ * @returns {{ nextIndex: number, openedExpr: boolean }}
+ */
+function scanTemplateChunk(src, start) {
+  const len = src.length;
+  let i = start;
+  while (i < len) {
+    const ch = src[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '`') {
+      return { nextIndex: i + 1, openedExpr: false };
+    }
+    if (ch === '$' && src[i + 1] === '{') {
+      return { nextIndex: i + 2, openedExpr: true };
+    }
+    i++;
+  }
+  return { nextIndex: len, openedExpr: false };
+}
+
+/**
+ * Given `openParenIdx` pointing at `(`, find the index immediately after its matching `)`,
+ * skipping comments, strings, regex literals, and nested template literals.
+ * @param {string} src
+ * @param {number} openParenIdx
+ * @returns {number}
+ */
+function findMatchingParen(src, openParenIdx) {
+  const len = src.length;
+  let i = openParenIdx + 1;
+  let parenDepth = 1;
+  let braceDepth = 0;
+  /** @type {number[]} */
+  const templateBraceStack = [];
+  let prevToken = '(';
+
+  while (i < len) {
+    i = skipWsAndComments(src, i);
+    if (i >= len) return -1;
+    const ch = src[i];
+
+    if (ch === "'" || ch === '"') {
+      i = scanQuotedString(src, i);
+      prevToken = 'string';
+      continue;
+    }
+    if (ch === '`') {
+      const res = scanTemplateChunk(src, i + 1);
+      i = res.nextIndex;
+      if (res.openedExpr) {
+        braceDepth++;
+        templateBraceStack.push(braceDepth);
+        prevToken = '{';
+      } else {
+        prevToken = 'string';
+      }
+      continue;
+    }
+    if (ch === '/' && REGEX_PREFIX_TOKENS.has(prevToken)) {
+      i = scanRegexLiteral(src, i);
+      prevToken = 'regex';
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      prevToken = '{';
+      i++;
+      continue;
+    }
+    if (ch === '}') {
+      if (templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === braceDepth) {
+        templateBraceStack.pop();
+        braceDepth--;
+        const res = scanTemplateChunk(src, i + 1);
+        i = res.nextIndex;
+        if (res.openedExpr) {
+          braceDepth++;
+          templateBraceStack.push(braceDepth);
+          prevToken = '{';
+        } else {
+          prevToken = 'string';
+        }
+        continue;
+      }
+      braceDepth--;
+      prevToken = '}';
+      i++;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth++;
+      prevToken = '(';
+      i++;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth--;
+      if (parenDepth === 0) {
+        return i + 1;
+      }
+      prevToken = ')';
+      i++;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < len && /[A-Za-z0-9_$]/.test(src[j])) j++;
+      prevToken = src.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < len && /[0-9a-zA-Z_.]/.test(src[j])) j++;
+      prevToken = 'number';
+      i = j;
+      continue;
+    }
+    if (ch === '=' && src[i + 1] === '>') {
+      prevToken = '=>';
+      i += 2;
+      continue;
+    }
+    if ((ch === '+' && src[i + 1] === '+') || (ch === '-' && src[i + 1] === '-')) {
+      prevToken = ch + ch;
+      i += 2;
+      continue;
+    }
+    if (ch === '?' && src[i + 1] === '.') {
+      prevToken = '?.';
+      i += 2;
+      continue;
+    }
+    prevToken = ch;
+    i++;
+  }
+  return -1;
+}
+
 /**
  * Detect whether a class constructor declares its own explicit `constructor(...)` method
  * rather than inheriting its superclass constructor.
+ * Properly skips comments, strings, regex literals, nested template `${...}` expressions,
+ * and ignores `static constructor()` or non-method calls like `field = constructor()`.
  * @param {Function} ctor
  * @returns {boolean}
  */
@@ -530,57 +777,153 @@ function hasExplicitClassConstructor(ctor) {
   } catch {
     return false;
   }
-  if (!src.startsWith('class')) {
+  if (!/^class(?:\s|\/|\{|$)/.test(src)) {
     return true;
   }
-  const openBrace = src.indexOf('{');
-  if (openBrace === -1) return false;
-  let depth = 0;
-  let i = openBrace;
+
   const len = src.length;
+  let i = 5; // after 'class'
+  let inBody = false;
+  let depth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  /** @type {number[]} */
+  const templateBraceStack = [];
+  let prevToken = 'class';
+
   while (i < len) {
+    i = skipWsAndComments(src, i);
+    if (i >= len) break;
     const ch = src[i];
-    const next = src[i + 1];
-    if (ch === '/' && next === '/') {
-      i += 2;
-      while (i < len && src[i] !== '\n') i++;
+
+    if (ch === "'" || ch === '"') {
+      i = scanQuotedString(src, i);
+      prevToken = 'string';
       continue;
     }
-    if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < len - 1 && !(src[i] === '*' && src[i + 1] === '/')) i++;
-      i += 2;
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      const quote = ch;
-      i++;
-      while (i < len && src[i] !== quote) {
-        if (src[i] === '\\') i += 2;
-        else i++;
+    if (ch === '`') {
+      const res = scanTemplateChunk(src, i + 1);
+      i = res.nextIndex;
+      if (res.openedExpr) {
+        depth++;
+        templateBraceStack.push(depth);
+        prevToken = '{';
+      } else {
+        prevToken = 'string';
       }
-      i++;
+      continue;
+    }
+    if (ch === '/' && REGEX_PREFIX_TOKENS.has(prevToken)) {
+      i = scanRegexLiteral(src, i);
+      prevToken = 'regex';
       continue;
     }
     if (ch === '{') {
-      depth++;
+      if (!inBody && parenDepth === 0 && bracketDepth === 0) {
+        inBody = true;
+        depth = 1;
+      } else {
+        depth++;
+      }
+      prevToken = '{';
       i++;
       continue;
     }
     if (ch === '}') {
+      if (templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === depth) {
+        templateBraceStack.pop();
+        depth--;
+        const res = scanTemplateChunk(src, i + 1);
+        i = res.nextIndex;
+        if (res.openedExpr) {
+          depth++;
+          templateBraceStack.push(depth);
+          prevToken = '{';
+        } else {
+          prevToken = 'string';
+        }
+        continue;
+      }
       depth--;
+      prevToken = '}';
+      i++;
+      if (inBody && depth === 0) break;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth++;
+      prevToken = '(';
       i++;
       continue;
     }
-    if (depth === 1 && src.startsWith('constructor', i)) {
-      const prev = i > 0 ? src[i - 1] : '';
-      const afterIdx = i + 11;
-      if (!/[A-Za-z0-9_$.]/.test(prev)) {
-        let j = afterIdx;
-        while (j < len && /\s/.test(src[j])) j++;
-        if (src[j] === '(') return true;
-      }
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth--;
+      prevToken = ')';
+      i++;
+      continue;
     }
+    if (ch === '[') {
+      bracketDepth++;
+      prevToken = '[';
+      i++;
+      continue;
+    }
+    if (ch === ']') {
+      if (bracketDepth > 0) bracketDepth--;
+      prevToken = ']';
+      i++;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < len && /[A-Za-z0-9_$]/.test(src[j])) j++;
+      const word = src.slice(i, j);
+      if (
+        inBody &&
+        depth === 1 &&
+        parenDepth === 0 &&
+        bracketDepth === 0 &&
+        word === 'constructor' &&
+        !DISALLOWED_CTOR_PREV.has(prevToken)
+      ) {
+        const afterWord = skipWsAndComments(src, j);
+        if (src[afterWord] === '(') {
+          const afterParams = findMatchingParen(src, afterWord);
+          if (afterParams !== -1) {
+            const afterClose = skipWsAndComments(src, afterParams);
+            if (src[afterClose] === '{') {
+              return true;
+            }
+          }
+        }
+      }
+      prevToken = word;
+      i = j;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < len && /[0-9a-zA-Z_.]/.test(src[j])) j++;
+      prevToken = 'number';
+      i = j;
+      continue;
+    }
+    if (ch === '=' && src[i + 1] === '>') {
+      prevToken = '=>';
+      i += 2;
+      continue;
+    }
+    if ((ch === '+' && src[i + 1] === '+') || (ch === '-' && src[i + 1] === '-')) {
+      prevToken = ch + ch;
+      i += 2;
+      continue;
+    }
+    if (ch === '?' && src[i + 1] === '.') {
+      prevToken = '?.';
+      i += 2;
+      continue;
+    }
+    prevToken = ch;
     i++;
   }
   return false;

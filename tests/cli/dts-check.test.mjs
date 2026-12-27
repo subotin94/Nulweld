@@ -281,4 +281,158 @@ describe('TypeScript Declaration (.d.ts) Integrity & Export Parity', () => {
       );
     }
   });
+
+  it('H-23: verifies @nulweld/cli index.d.ts function parameter counts, positional parameter names, and key return shapes match runtime implementations', async () => {
+    const cliMod = await import(pathToFileURL(path.join(PACKAGES_DIR, 'cli', 'nulweld.mjs')).href);
+    const cliDts = stripDtsComments(fs.readFileSync(path.join(PACKAGES_DIR, 'cli', 'index.d.ts'), 'utf8'));
+
+    function splitTopLevelParams(paramListStr) {
+      const parts = [];
+      let cur = '';
+      let paren = 0;
+      let brace = 0;
+      let bracket = 0;
+      let angle = 0;
+      let quote = null;
+      for (let i = 0; i < paramListStr.length; i++) {
+        const ch = paramListStr[i];
+        if (quote) {
+          cur += ch;
+          if (ch === '\\' && i + 1 < paramListStr.length) {
+            cur += paramListStr[++i];
+            continue;
+          }
+          if (ch === quote) quote = null;
+          continue;
+        }
+        if (ch === '"' || ch === "'" || ch === '`') {
+          quote = ch;
+          cur += ch;
+          continue;
+        }
+        if (ch === '=' && paramListStr[i + 1] === '>') {
+          cur += '=>';
+          i++;
+          continue;
+        }
+        if (ch === '(') paren++;
+        else if (ch === ')' && paren > 0) paren--;
+        else if (ch === '{') brace++;
+        else if (ch === '}' && brace > 0) brace--;
+        else if (ch === '[') bracket++;
+        else if (ch === ']' && bracket > 0) bracket--;
+        else if (ch === '<') angle++;
+        else if (ch === '>' && angle > 0) angle--;
+        else if (ch === ',' && paren === 0 && brace === 0 && bracket === 0 && angle === 0) {
+          if (cur.trim()) parts.push(cur.trim());
+          cur = '';
+          continue;
+        }
+        cur += ch;
+      }
+      if (cur.trim()) parts.push(cur.trim());
+      return parts;
+    }
+
+    function extractBalancedParen(src, openIdx) {
+      let depth = 0;
+      let quote = null;
+      for (let i = openIdx; i < src.length; i++) {
+        const ch = src[i];
+        if (quote) {
+          if (ch === '\\') { i++; continue; }
+          if (ch === quote) quote = null;
+          continue;
+        }
+        if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+        if (ch === '(') depth++;
+        else if (ch === ')') {
+          depth--;
+          if (depth === 0) return i;
+        }
+      }
+      return -1;
+    }
+
+    function parseRuntimeFnParams(fn) {
+      const raw = stripDtsComments(Function.prototype.toString.call(fn));
+      const openIdx = raw.indexOf('(');
+      assert.ok(openIdx !== -1, `Could not parse parameter list for ${fn.name}`);
+      const closeIdx = extractBalancedParen(raw, openIdx);
+      assert.ok(closeIdx !== -1, `Unclosed parameter list for ${fn.name}`);
+      const inner = raw.slice(openIdx + 1, closeIdx).trim();
+      if (!inner) return [];
+      return splitTopLevelParams(inner).map((rawParam) => {
+        const isRest = rawParam.startsWith('...');
+        const body = isRest ? rawParam.slice(3).trim() : rawParam;
+        const isDestructured = body.startsWith('{') || body.startsWith('[');
+        const nameMatch = isDestructured ? null : /^([A-Za-z_$][A-Za-z0-9_$]*)/.exec(body);
+        return {
+          name: nameMatch ? nameMatch[1] : null,
+          isDestructured,
+          isRest,
+        };
+      });
+    }
+
+    // Extract all `export declare function <name>(...)` declarations from packages/cli/index.d.ts
+    const dtsFns = new Map();
+    const fnDeclRe = /\bexport\s+declare\s+function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(/g;
+    let match;
+    while ((match = fnDeclRe.exec(cliDts)) !== null) {
+      const fnName = match[1];
+      const openIdx = match.index + match[0].length - 1;
+      const closeIdx = extractBalancedParen(cliDts, openIdx);
+      assert.ok(closeIdx !== -1, `Unclosed .d.ts parameter list for ${fnName}`);
+      const inner = cliDts.slice(openIdx + 1, closeIdx).trim();
+      const params = inner
+        ? splitTopLevelParams(inner).map((rawParam) => {
+            const isRest = rawParam.startsWith('...');
+            const body = isRest ? rawParam.slice(3).trim() : rawParam;
+            const nameMatch = /^([A-Za-z_$][A-Za-z0-9_$]*)/.exec(body);
+            return { name: nameMatch ? nameMatch[1] : null, isRest };
+          })
+        : [];
+      if (!dtsFns.has(fnName)) dtsFns.set(fnName, []);
+      dtsFns.get(fnName).push(params);
+    }
+
+    // Verify every exported runtime function in @nulweld/cli matches parameter count & positional parameter names
+    let checkedFunctions = 0;
+    for (const [exportName, val] of Object.entries(cliMod)) {
+      if (typeof val !== 'function') continue;
+      checkedFunctions++;
+      const overloads = dtsFns.get(exportName);
+      assert.ok(overloads && overloads.length > 0, `packages/cli/index.d.ts is missing function declaration for ${exportName}`);
+
+      const runtimeParams = parseRuntimeFnParams(val);
+      const anyMatches = overloads.some((dtsParams) => {
+        if (dtsParams.length !== runtimeParams.length) return false;
+        for (let i = 0; i < runtimeParams.length; i++) {
+          const rt = runtimeParams[i];
+          const dt = dtsParams[i];
+          if (rt.name && dt.name !== rt.name) return false;
+        }
+        return true;
+      });
+      assert.ok(
+        anyMatches,
+        `packages/cli/index.d.ts signature mismatch for "${exportName}": runtime=(${runtimeParams.map((p) => p.name || '{...}').join(', ')}) vs .d.ts=(${overloads.map((o) => o.map((p) => p.name).join(', ')).join(' | ')})`,
+      );
+    }
+    assert.ok(checkedFunctions >= 35, `Expected at least 35 @nulweld/cli functions checked, got ${checkedFunctions}`);
+
+    // Explicitly verify the 10 key type/return-shape fixes in packages/cli/index.d.ts
+    assert.match(cliDts, /export interface ProjectGraph\s*\{[\s\S]*?dependencies:\s*Record<string,\s*Set<string>>;/);
+    assert.match(cliDts, /export interface ProjectGraph\s*\{[\s\S]*?dependents:\s*Record<string,\s*Set<string>>;/);
+    assert.match(cliDts, /export interface ProjectGraph\s*\{[\s\S]*?edges:\s*ProjectGraphEdge\[\];/);
+    assert.match(cliDts, /export interface ProjectGraph\s*\{[\s\S]*?importEdges:\s*ProjectImportEdge\[\];/);
+    assert.match(cliDts, /buildTaskGraph\([\s\S]*?\):\s*Map<string,\s*TaskGraphNode>;/);
+    assert.match(cliDts, /resetCache\([\s\S]*?\):\s*\{\s*cleared:\s*boolean;\s*cacheDir:\s*string\s*\};/);
+    assert.match(cliDts, /resolveProjectTarget\([\s\S]*?projectName:\s*string[\s\S]*?\):\s*\{\s*project:\s*WorkspaceProject;\s*target:\s*Record<string,\s*unknown>\s*\};/);
+    assert.match(cliDts, /export interface StartWorkspaceDevOptions\s*\{[\s\S]*?onEvent\?:/);
+    assert.match(cliDts, /export interface WorkspaceDevHandle\s*\{[\s\S]*?skipped:\s*Array<\{\s*name:\s*string;\s*kind:\s*'frontend'\s*\|\s*'backend';\s*port:\s*number;\s*reason:\s*string\s*\}>;/);
+    assert.match(cliDts, /export interface AffectedProjectsResult\s+extends\s+ChangedFilesResult\s*\{[\s\S]*?affectsAll:\s*boolean;[\s\S]*?touchedProjects:\s*string\[\];[\s\S]*?affectedProjects:\s*string\[\];/);
+    assert.match(cliDts, /export interface WorkspaceLibImportsResult\s*\{[\s\S]*?browserImports:\s*Record<string,\s*string>;[\s\S]*?allLibImports:\s*Record<string,\s*string>;[\s\S]*?libsByImportPath:\s*Record<string,\s*WorkspaceProject>;/);
+  });
 });

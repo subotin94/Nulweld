@@ -193,7 +193,12 @@ export function RcTable(props = {}) {
                             role === 'button' ||
                             role === 'link' ||
                             role === 'checkbox' ||
-                            role === 'switch'
+                            role === 'switch' ||
+                            role === 'combobox' ||
+                            role === 'option' ||
+                            role === 'radio' ||
+                            role === 'menuitem' ||
+                            role === 'textbox'
                           ) {
                             return;
                           }

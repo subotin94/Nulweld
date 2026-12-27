@@ -9,6 +9,7 @@
 
 import fs from 'node:fs';
 import { ForbiddenException, NotFoundException, hasUnsafePath, normalizePath } from '../server/index.js';
+import { extractRawPathname } from './security.js';
 
 const FALLBACK_TOKENS_CSS = `
 :root, .rc-theme-default {
@@ -85,7 +86,7 @@ const FALLBACK_TOKENS_CSS = `
 
 /**
  * Escape HTML special characters to prevent XSS in server-rendered HTML templates.
- * @param {string} value
+ * @param {unknown} value
  * @returns {string}
  */
 export function escapeHtml(value) {
@@ -233,6 +234,7 @@ export function createAdminHtmlResponse(options) {
  */
 export function createAdminAssetResponse(rawAssetPath, ctx) {
   const rawUrl = String(ctx?.rawUrl || ctx?.url?.pathname || '');
+  const rawPathname = extractRawPathname(rawUrl);
   const assetStr = String(rawAssetPath || '');
   let decodedAsset = assetStr;
   try {
@@ -242,7 +244,7 @@ export function createAdminAssetResponse(rawAssetPath, ctx) {
   }
 
   if (
-    hasUnsafePath(rawUrl) ||
+    hasUnsafePath(rawPathname) ||
     hasUnsafePath(assetStr) ||
     hasUnsafePath(decodedAsset) ||
     assetStr.includes('/') ||

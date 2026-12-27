@@ -48,6 +48,15 @@ export function toChildren(children) {
 }
 
 /**
+ * Flattens children and drops null, undefined, and boolean placeholders from conditional JSX.
+ * @param {any} children
+ * @returns {any[]}
+ */
+export function toRenderableChildren(children) {
+  return toChildren(children).filter((c) => c !== null && c !== undefined && typeof c !== 'boolean');
+}
+
+/**
  * Loose equality helper supporting both string and numeric option values.
  * @param {any} a
  * @param {any} b
@@ -138,7 +147,7 @@ export function cloneVNodeWithProps(vnode, extraProps) {
  * Returns `null` in SSR or headless test DOMs without layout geometry.
  *
  * @param {any} anchorEl
- * @param {{ matchWidth?: boolean, align?: 'start' | 'end', minSpace?: number, minWidth?: number }} [opts]
+ * @param {{ matchWidth?: boolean, align?: 'start' | 'end', minSpace?: number, minWidth?: number, preferredSide?: 'bottom' | 'top' }} [opts]
  * @returns {Record<string, string | number> | null}
  */
 export function computeFixedOverlayStyle(anchorEl, opts = {}) {
@@ -157,7 +166,11 @@ export function computeFixedOverlayStyle(anchorEl, opts = {}) {
   const viewportW = window.innerWidth || 1280;
   const spaceBelow = viewportH - rect.bottom;
   const spaceAbove = rect.top;
-  const openAbove = spaceBelow < (opts.minSpace ?? 200) && spaceAbove > spaceBelow;
+  const minSpace = opts.minSpace ?? 200;
+  const openAbove =
+    opts.preferredSide === 'top'
+      ? spaceAbove >= minSpace || spaceAbove >= spaceBelow
+      : spaceBelow < minSpace && spaceAbove > spaceBelow;
 
   /** @type {Record<string, string | number>} */
   const pos = {

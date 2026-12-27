@@ -30,7 +30,8 @@ import {
   startDevServer,
   topoSortProjects,
 } from '../../packages/cli/nulweld.mjs';
-import { restoreCacheOutputs, writeCacheEntry } from '../../packages/cli/lib/cache.mjs';
+import { readCacheEntry, restoreCacheOutputs, writeCacheEntry } from '../../packages/cli/lib/cache.mjs';
+import { upsertTsconfigPaths } from '../../packages/cli/lib/generate.mjs';
 import { extractImportSpecifiers } from '../../packages/cli/lib/lexer.mjs';
 import { transformDevHtml, findImportMapTag, injectIntoHead, injectBeforeBodyClose } from '../../packages/cli/lib/html.mjs';
 import { resolveProjectTarget } from '../../packages/cli/lib/workspace.mjs';
@@ -751,18 +752,18 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
 
     // Unsafe cache outputs (`.` / `.nulweld` / project root) MUST throw without mutating disk
     assert.throws(
-      () => writeCacheEntry(ws, 'deadbeef01', { outputs: ['.'], protectedDirs: [ws.projects.web.rootDir] }),
+      () => writeCacheEntry(ws, 'deadbeef01'.padEnd(64, '0'), { outputs: ['.'], protectedDirs: [ws.projects.web.rootDir] }),
       /refusing/i
     );
     assert.throws(
-      () => writeCacheEntry(ws, 'deadbeef02', { outputs: ['.nulweld'], protectedDirs: [ws.projects.web.rootDir] }),
+      () => writeCacheEntry(ws, 'deadbeef02'.padEnd(64, '0'), { outputs: ['.nulweld'], protectedDirs: [ws.projects.web.rootDir] }),
       /refusing/i
     );
     assert.throws(
-      () => writeCacheEntry(ws, 'deadbeef03', { outputs: ['apps/web'], protectedDirs: [ws.projects.web.rootDir] }),
+      () => writeCacheEntry(ws, 'deadbeef03'.padEnd(64, '0'), { outputs: ['apps/web'], protectedDirs: [ws.projects.web.rootDir] }),
       /refusing/i
     );
-    const fakeEntryDir = path.join(dir, '.nulweld', 'cache', 'deadbeef04');
+    const fakeEntryDir = path.join(dir, '.nulweld', 'cache', 'deadbeef04'.padEnd(64, '0'));
     fs.mkdirSync(path.join(fakeEntryDir, 'outputs'), { recursive: true });
     assert.throws(
       () => restoreCacheOutputs(ws, { entryDir: fakeEntryDir }, ['.'], { protectedDirs: [ws.projects.web.rootDir] }),
@@ -1113,16 +1114,16 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
       else process.env.NODE_ENV = prevNodeEnv;
     }
     assert.equal(
-      writeCacheEntry(ws, 'missingout01', { outputs: ['dist/does-not-exist'] }),
+      writeCacheEntry(ws, '01'.repeat(32), { outputs: ['dist/does-not-exist'] }),
       false,
       'writeCacheEntry must refuse to publish when declared output is missing',
     );
     assert.throws(
-      () => writeCacheEntry(ws, 'badgit01', { outputs: ['.git/hooks'] }),
+      () => writeCacheEntry(ws, '02'.repeat(32), { outputs: ['.git/hooks'] }),
       /\.git|refusing/i,
     );
     assert.throws(
-      () => writeCacheEntry(ws, 'badsib01', { outputs: ['apps/web-b'] }),
+      () => writeCacheEntry(ws, '03'.repeat(32), { outputs: ['apps/web-b'] }),
       /overlaps project|refusing/i,
     );
 
@@ -1199,5 +1200,191 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
     const symGraph = buildProjectGraph(symWs);
     const symAff = computeAffectedProjects(symWs, symGraph, { base: 'main', head: 'HEAD' });
     assert.deepEqual(symAff.affectedProjects, ['one']);
+  });
+
+  it('H-12, H-22, M-28 & Low generate: symlink/.js->.ts/createRequire/bound-import boundaries, atomic cache & hash completeness, and generator symlink/JSONC safety', async () => {
+    const dir = makeTempDir('nulweld-h12-h22-m28-');
+    await initProject({ dir, preset: 'empty', name: 'hardened', scope: 'hardened', silent: true });
+    await generateProject({ generator: 'app', name: 'alpha', appType: 'frontend', dir, silent: true });
+    await generateProject({ generator: 'app', name: 'beta', appType: 'frontend', dir, silent: true });
+    await generateProject({ generator: 'app', name: 'api', appType: 'backend', dir, silent: true });
+
+    // 1. H-12: TS ESM `.js` -> `.ts` resolution, createRequire alias, bound dynamic import(ident), and intra-workspace symlink boundary checks
+    const betaSecretTs = path.join(dir, 'apps', 'beta', 'secret.ts');
+    fs.writeFileSync(betaSecretTs, 'export const secret = 42;\n', 'utf8');
+
+    // 1a. `.js` -> `.ts` relative cross-app import
+    const jsToTsFile = path.join(dir, 'apps', 'alpha', 'cross-js-ext.ts');
+    fs.writeFileSync(jsToTsFile, "import { secret } from '../beta/secret.js';\nexport const v = secret;\n", 'utf8');
+    // 1b. bound dynamic import(ident) cross-app import
+    const boundDynFile = path.join(dir, 'apps', 'alpha', 'cross-bound.ts');
+    fs.writeFileSync(boundDynFile, "const target = '../beta/secret.ts';\nexport const load = () => import(target);\n", 'utf8');
+    // 1c. createRequire alias in Node backend app crossing into frontend app
+    const reqAliasFile = path.join(dir, 'apps', 'api', 'cross-req.ts');
+    fs.writeFileSync(
+      reqAliasFile,
+      "import { createRequire } from 'node:module';\nconst req = createRequire(import.meta.url);\nexport const leaked = req('../beta/secret.js');\n",
+      'utf8',
+    );
+    // 1d. Intra-workspace symlink inside alpha pointing to beta/secret.ts
+    const symLinkInsideAlpha = path.join(dir, 'apps', 'alpha', 'local-alias.ts');
+    const symImporter = path.join(dir, 'apps', 'alpha', 'use-sym.ts');
+    let fileSymOk = false;
+    try {
+      fs.symlinkSync(betaSecretTs, symLinkInsideAlpha, 'file');
+      fs.writeFileSync(symImporter, "import { secret } from './local-alias.js';\nexport const s = secret;\n", 'utf8');
+      fileSymOk = true;
+    } catch {}
+
+    let ws = loadWorkspace(dir);
+    let graph = buildProjectGraph(ws);
+    const bounds = checkWorkspaceBoundaries(ws, { graph });
+    assert.equal(bounds.ok, false);
+
+    // Check resolvedPath for `.js` -> `.ts` points to actual `.ts` file
+    const jsEdge = graph.importEdges.find((e) => e.file.endsWith('cross-js-ext.ts') && e.target === 'beta');
+    assert.ok(jsEdge, 'TS ESM `.js` -> `.ts` cross-app import must create graph edge');
+    assert.ok(jsEdge.resolvedPath.endsWith('secret.ts'), `Expected resolvedPath to end with secret.ts, got ${jsEdge.resolvedPath}`);
+
+    const boundEdge = graph.importEdges.find((e) => e.file.endsWith('cross-bound.ts') && e.target === 'beta');
+    assert.ok(boundEdge, 'Bound dynamic import(ident) must create graph edge');
+
+    const reqEdge = graph.importEdges.find((e) => e.file.endsWith('cross-req.ts') && e.target === 'beta');
+    assert.ok(reqEdge, 'createRequire alias cross-app import must create graph edge');
+
+    if (fileSymOk) {
+      const symEdge = graph.importEdges.find((e) => e.file.endsWith('use-sym.ts') && e.target === 'beta');
+      assert.ok(symEdge, 'Intra-workspace file symlink pointing to another project must trip boundary graph');
+      assert.ok(
+        bounds.violations.some((v) => v.file.endsWith('use-sym.ts') && v.target === 'beta'),
+        'Intra-workspace symlink must record boundary violation',
+      );
+      fs.unlinkSync(symLinkInsideAlpha);
+      fs.unlinkSync(symImporter);
+    }
+    fs.unlinkSync(jsToTsFile);
+    fs.unlinkSync(boundDynFile);
+    fs.unlinkSync(reqAliasFile);
+
+    // 2. H-22: cache hash validation, atomic collision handling, and non-destructive restoreCacheOutputs
+    ws = loadWorkspace(dir);
+    assert.equal(readCacheEntry(ws, '../escape'), null, 'Invalid traversal hash must be rejected by readCacheEntry');
+    assert.equal(readCacheEntry(ws, 'short-hash'), null, 'Non-64-hex hash must be rejected by readCacheEntry');
+    assert.equal(writeCacheEntry(ws, '../escape', { meta: {}, stdout: '', stderr: '' }), false, 'Invalid hash must be rejected by writeCacheEntry');
+
+    const validHash = 'a'.repeat(64);
+    const outRel = 'dist/apps/alpha';
+    const outAbs = path.join(dir, outRel);
+    fs.mkdirSync(outAbs, { recursive: true });
+    fs.writeFileSync(path.join(outAbs, 'bundle.js'), 'export const v = 1;\n', 'utf8');
+
+    // Write valid complete cache entry
+    assert.equal(
+      writeCacheEntry(ws, validHash, { meta: { tag: 'first' }, stdout: 'first', stderr: '', outputs: [outRel] }),
+      true,
+    );
+    // Second concurrent write for the same content-addressed hash MUST preserve existing complete entry cleanly
+    assert.equal(
+      writeCacheEntry(ws, validHash, { meta: { tag: 'second' }, stdout: 'second', stderr: '', outputs: [outRel] }),
+      true,
+    );
+    const entry1 = readCacheEntry(ws, validHash);
+    assert.equal(entry1?.meta?.tag, 'first');
+
+    // Incomplete/corrupt leftover directory at finalDir MUST be atomically moved aside & replaced
+    const corruptHash = 'b'.repeat(64);
+    const corruptDir = path.join(dir, '.nulweld', 'cache', corruptHash);
+    fs.mkdirSync(corruptDir, { recursive: true });
+    fs.writeFileSync(path.join(corruptDir, 'meta.json'), '{ truncated', 'utf8');
+    assert.equal(
+      writeCacheEntry(ws, corruptHash, { meta: { tag: 'recovered' }, stdout: 'ok', stderr: '', outputs: [outRel] }),
+      true,
+    );
+    const entryRecovered = readCacheEntry(ws, corruptHash);
+    assert.equal(entryRecovered?.meta?.tag, 'recovered');
+
+    // Non-destructive restoreCacheOutputs: inject a nested symlink inside cached output;
+    // restore MUST fail and leave pre-existing destination files intact!
+    const poisonHash = 'c'.repeat(64);
+    assert.equal(
+      writeCacheEntry(ws, poisonHash, { meta: { tag: 'poison' }, stdout: '', stderr: '', outputs: [outRel] }),
+      true,
+    );
+    const poisonEntry = readCacheEntry(ws, poisonHash);
+    const cachedKeyDir = fs.readdirSync(path.join(poisonEntry.entryDir, 'outputs'))[0];
+    const nestedPoisonLink = path.join(poisonEntry.entryDir, 'outputs', cachedKeyDir, 'nested-evil.js');
+    let poisonSymOk = false;
+    try {
+      fs.symlinkSync(path.join(dir, 'nulweld.json'), nestedPoisonLink, 'file');
+      poisonSymOk = true;
+    } catch {}
+    if (poisonSymOk) {
+      fs.writeFileSync(path.join(outAbs, 'bundle.js'), 'export const precious = "keep-me";\n', 'utf8');
+      const restored = restoreCacheOutputs(ws, poisonEntry, [outRel]);
+      assert.equal(restored, false, 'Restore with nested symlink in cached tree must fail');
+      assert.equal(
+        fs.readFileSync(path.join(outAbs, 'bundle.js'), 'utf8'),
+        'export const precious = "keep-me";\n',
+        'Failed restoreCacheOutputs MUST NOT wipe pre-existing destination output',
+      );
+    }
+
+    // 3. M-28: computeTaskHash invalidates on nulweld.lock.json, root vendor/, and nulweld.json /packages/* edits
+    ws = loadWorkspace(dir);
+    graph = buildProjectGraph(ws);
+    const buildTarget = ws.projects.alpha.targets.build;
+    const h0 = computeTaskHash(ws, graph, { projectName: 'alpha', targetName: 'build', target: buildTarget });
+
+    fs.writeFileSync(path.join(dir, 'nulweld.lock.json'), JSON.stringify({ lockfileVersion: 1, packages: { a: { integrity: 'sha256-1' } } }), 'utf8');
+    const h1 = computeTaskHash(ws, graph, { projectName: 'alpha', targetName: 'build', target: buildTarget });
+    assert.notEqual(h1, h0, 'computeTaskHash must invalidate when nulweld.lock.json changes');
+
+    fs.mkdirSync(path.join(dir, 'vendor', 'chart'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'vendor', 'chart', 'index.js'), 'export const c = 1;\n', 'utf8');
+    const h2 = computeTaskHash(ws, graph, { projectName: 'alpha', targetName: 'build', target: buildTarget });
+    assert.notEqual(h2, h1, 'computeTaskHash must invalidate when root vendor/ changes');
+
+    fs.mkdirSync(path.join(dir, 'packages', 'theme'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'packages', 'theme', 'tokens.css'), ':root { --x: 1; }\n', 'utf8');
+    const cfgPath = path.join(dir, 'nulweld.json');
+    const cfgObj = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfgObj.imports = { ...(cfgObj.imports || {}), '@nulweld/theme/': '/packages/theme/' };
+    fs.writeFileSync(cfgPath, JSON.stringify(cfgObj, null, 2), 'utf8');
+    ws = loadWorkspace(dir);
+    graph = buildProjectGraph(ws);
+    const h3 = computeTaskHash(ws, graph, { projectName: 'alpha', targetName: 'build', target: ws.projects.alpha.targets.build });
+    fs.writeFileSync(path.join(dir, 'packages', 'theme', 'tokens.css'), ':root { --x: 2; }\n', 'utf8');
+    const h4 = computeTaskHash(ws, graph, { projectName: 'alpha', targetName: 'build', target: ws.projects.alpha.targets.build });
+    assert.notEqual(h4, h3, 'computeTaskHash must invalidate when nulweld.json-enqueued /packages/* asset changes');
+
+    // 4. Low generate: symlink refusal before --force AND JSONC warning in upsertTsconfigPaths
+    const symTargetFile = path.join(dir, 'outside-marker.txt');
+    fs.writeFileSync(symTargetFile, 'DO_NOT_OVERWRITE', 'utf8');
+    const symlinkedAppFile = path.join(dir, 'apps', 'beta', 'index.html');
+    let genSymOk = false;
+    try {
+      fs.unlinkSync(symlinkedAppFile);
+      fs.symlinkSync(symTargetFile, symlinkedAppFile, 'file');
+      genSymOk = true;
+    } catch {}
+    if (genSymOk) {
+      await assert.rejects(
+        () => generateProject({ generator: 'app', name: 'beta', appType: 'frontend', dir, force: true, silent: true }),
+        /Refusing to write through symlink/i,
+      );
+      assert.equal(fs.readFileSync(symTargetFile, 'utf8'), 'DO_NOT_OVERWRITE');
+    }
+
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), '{\n  // JSONC comment\n  "compilerOptions": {},\n}\n', 'utf8');
+    const warnMessages = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => warnMessages.push(args.join(' '));
+    try {
+      const updated = upsertTsconfigPaths(dir, { '@hardened/util': ['./libs/util/index.ts'] }, { silent: false });
+      assert.equal(updated, false);
+      assert.ok(warnMessages.some((m) => /JSONC|tsconfig\.json/i.test(m)), 'upsertTsconfigPaths must warn on JSONC');
+    } finally {
+      console.warn = origWarn;
+    }
   });
 });

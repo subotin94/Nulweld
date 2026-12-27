@@ -66,11 +66,42 @@ export function createApp(RootComponent) {
   /** @type {Array<() => void>} */
   const serviceCleanups = [];
 
-  /** @type {Array<{ instance: any, effectKeys: Array<string | symbol> }>} */
+  /** @type {Array<{ instance: any, effectKeys: Array<string | symbol>, disposers: Array<() => void> }>} */
   const deferredServiceEffects = [];
 
-  /** @type {Map<any, { instance: any, effectKeys: Array<string | symbol> }>} */
+  /** @type {Map<any, { instance: any, effectKeys: Array<string | symbol>, disposers: Array<() => void> }>} */
   const singletonServiceEffects = new Map();
+
+  /**
+   * Dispose active `@Effect()` disposers belonging to a singleton service entry
+   * and detach them from `serviceCleanups`.
+   * @param {{ instance: any, effectKeys: Array<string | symbol>, disposers: Array<() => void> }} entry
+   */
+  function disposeServiceEffectEntry(entry) {
+    const disposers = entry.disposers.splice(0);
+    for (let i = 0; i < disposers.length; i++) {
+      const idx = serviceCleanups.indexOf(disposers[i]);
+      if (idx !== -1) {
+        serviceCleanups.splice(idx, 1);
+      }
+    }
+    /** @type {unknown} */
+    let firstError = undefined;
+    let hasError = false;
+    for (let i = disposers.length - 1; i >= 0; i--) {
+      try {
+        untrack(disposers[i]);
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+      }
+    }
+    if (hasError) {
+      throw firstError;
+    }
+  }
 
   /** @type {Array<{ name: string, version: string, styles: string[] }>} */
   const plugins = [];
@@ -226,10 +257,13 @@ export function createApp(RootComponent) {
       if (arguments.length === 1 && typeof token === 'function') {
         classProviders.set(token, token);
         context.delete(token);
-        return app;
+      } else {
+        classProviders.delete(token);
+        context.set(token, value);
       }
-      classProviders.delete(token);
-      context.set(token, value);
+      if (prevEffectEntry) {
+        disposeServiceEffectEntry(prevEffectEntry);
+      }
       return app;
     },
 
@@ -262,80 +296,84 @@ export function createApp(RootComponent) {
         }
         resolvingStack.push(actualToken);
         try {
-          const injectMeta = getInjectMetadata(ServiceClass);
-          const paramTypes = getParamTypesMetadata(ServiceClass);
-          const paramKeys = Object.keys(injectMeta.params);
-          const serviceResolver = (depToken, opts) => {
-            const hasDef = Boolean(
-              opts && typeof opts === 'object' && Object.prototype.hasOwnProperty.call(opts, 'defaultValue'),
-            );
-            const isOpt = Boolean(opts?.optional || hasDef);
-            return isOpt
-              ? app.inject(depToken, hasDef ? opts.defaultValue : undefined)
-              : app.inject(depToken);
-          };
-          let instance;
-          if (paramKeys.length > 0 || paramTypes.some(Boolean)) {
-            const maxIdx = Math.max(paramTypes.length - 1, ...paramKeys.map((k) => Number(k)));
-            const args = new Array(maxIdx + 1);
-            for (let i = 0; i <= maxIdx; i++) {
-              const explicit = injectMeta.params[i];
-              const depTok = explicit ? explicit.token : paramTypes[i];
-              if (depTok !== undefined) {
-                args[i] = explicit?.optional ? app.inject(depTok, undefined) : app.inject(depTok);
+          return untrack(() => {
+            const injectMeta = getInjectMetadata(ServiceClass);
+            const paramTypes = getParamTypesMetadata(ServiceClass);
+            const paramKeys = Object.keys(injectMeta.params);
+            const serviceResolver = (depToken, opts) => {
+              const hasDef = Boolean(
+                opts && typeof opts === 'object' && Object.prototype.hasOwnProperty.call(opts, 'defaultValue'),
+              );
+              const isOpt = Boolean(opts?.optional || hasDef);
+              return isOpt
+                ? app.inject(depToken, hasDef ? opts.defaultValue : undefined)
+                : app.inject(depToken);
+            };
+            let instance;
+            if (paramKeys.length > 0 || paramTypes.some(Boolean)) {
+              const maxIdx = Math.max(paramTypes.length - 1, ...paramKeys.map((k) => Number(k)));
+              const args = new Array(maxIdx + 1);
+              for (let i = 0; i <= maxIdx; i++) {
+                const explicit = injectMeta.params[i];
+                const depTok = explicit ? explicit.token : paramTypes[i];
+                if (depTok !== undefined) {
+                  args[i] = explicit?.optional ? app.inject(depTok, undefined) : app.inject(depTok);
+                }
               }
-            }
-            instance = runInInjectionContext(serviceResolver, () => new ServiceClass(...args));
-          } else {
-            instance = runInInjectionContext(serviceResolver, () => new ServiceClass());
-          }
-
-          initInstanceSignals(instance);
-
-          for (const key of Reflect.ownKeys(injectMeta.properties)) {
-            const spec = injectMeta.properties[key];
-            if (!spec) continue;
-            instance[key] = spec.optional
-              ? app.inject(spec.token, undefined)
-              : app.inject(spec.token);
-          }
-
-          const effectKeys = getEffectsMeta(ServiceClass);
-          if (effectKeys.length > 0) {
-            const entry = { instance, effectKeys };
-            if (isRenderingSSR()) {
-              deferredServiceEffects.push(entry);
-              singletonServiceEffects.set(actualToken, entry);
+              instance = runInInjectionContext(serviceResolver, () => new ServiceClass(...args));
             } else {
-              /** @type {Array<() => void>} */
-              const ownDisposers = [];
-              try {
-                for (let i = 0; i < effectKeys.length; i++) {
-                  const methodKey = effectKeys[i];
-                  if (typeof instance[methodKey] === 'function') {
-                    ownDisposers.push(effect(() => instance[methodKey]()));
-                  }
-                }
-              } catch (err) {
-                while (ownDisposers.length > 0) {
-                  const dispose = ownDisposers.pop();
-                  if (dispose) {
-                    try {
-                      untrack(dispose);
-                    } catch {}
-                  }
-                }
-                throw err;
-              }
-              for (let i = 0; i < ownDisposers.length; i++) {
-                serviceCleanups.push(ownDisposers[i]);
-              }
-              singletonServiceEffects.set(actualToken, entry);
+              instance = runInInjectionContext(serviceResolver, () => new ServiceClass());
             }
-          }
 
-          context.set(actualToken, instance);
-          return instance;
+            initInstanceSignals(instance);
+
+            for (const key of Reflect.ownKeys(injectMeta.properties)) {
+              const spec = injectMeta.properties[key];
+              if (!spec) continue;
+              instance[key] = spec.optional
+                ? app.inject(spec.token, undefined)
+                : app.inject(spec.token);
+            }
+
+            const effectKeys = getEffectsMeta(ServiceClass);
+            if (effectKeys.length > 0) {
+              /** @type {{ instance: any, effectKeys: Array<string | symbol>, disposers: Array<() => void> }} */
+              const entry = { instance, effectKeys, disposers: [] };
+              if (isRenderingSSR()) {
+                deferredServiceEffects.push(entry);
+                singletonServiceEffects.set(actualToken, entry);
+              } else {
+                /** @type {Array<() => void>} */
+                const ownDisposers = [];
+                try {
+                  for (let i = 0; i < effectKeys.length; i++) {
+                    const methodKey = effectKeys[i];
+                    if (typeof instance[methodKey] === 'function') {
+                      ownDisposers.push(effect(() => instance[methodKey]()));
+                    }
+                  }
+                } catch (err) {
+                  while (ownDisposers.length > 0) {
+                    const dispose = ownDisposers.pop();
+                    if (dispose) {
+                      try {
+                        untrack(dispose);
+                      } catch {}
+                    }
+                  }
+                  throw err;
+                }
+                for (let i = 0; i < ownDisposers.length; i++) {
+                  entry.disposers.push(ownDisposers[i]);
+                  serviceCleanups.push(ownDisposers[i]);
+                }
+                singletonServiceEffects.set(actualToken, entry);
+              }
+            }
+
+            context.set(actualToken, instance);
+            return instance;
+          });
         } finally {
           resolvingStack.pop();
         }
@@ -463,11 +501,14 @@ export function createApp(RootComponent) {
 
         if (pendingDeferred.length > 0) {
           for (let i = 0; i < pendingDeferred.length; i++) {
-            const { instance, effectKeys } = pendingDeferred[i];
+            const entry = pendingDeferred[i];
+            const { instance, effectKeys } = entry;
             for (let j = 0; j < effectKeys.length; j++) {
               const methodKey = effectKeys[j];
               if (typeof instance[methodKey] === 'function') {
-                serviceCleanups.push(effect(() => instance[methodKey]()));
+                const dispose = effect(() => instance[methodKey]());
+                entry.disposers.push(dispose);
+                serviceCleanups.push(dispose);
               }
             }
           }
@@ -489,11 +530,17 @@ export function createApp(RootComponent) {
           }
         }
         if (pendingDeferred.length > 0) {
+          for (let i = 0; i < pendingDeferred.length; i++) {
+            pendingDeferred[i].disposers.length = 0;
+          }
           deferredServiceEffects.unshift(...pendingDeferred);
         }
         for (const [tok, entry] of singletonServiceEffects) {
-          if (!prevSingletonTokens.has(tok) && !deferredServiceEffects.includes(entry)) {
-            deferredServiceEffects.push(entry);
+          if (!prevSingletonTokens.has(tok)) {
+            entry.disposers.length = 0;
+            if (!deferredServiceEffects.includes(entry)) {
+              deferredServiceEffects.push(entry);
+            }
           }
         }
         if (doc && adoptedHrefs.size > 0) {
@@ -556,6 +603,7 @@ export function createApp(RootComponent) {
         if (fn) safeRun(() => untrack(fn));
       }
       for (const entry of singletonServiceEffects.values()) {
+        entry.disposers.length = 0;
         if (!deferredServiceEffects.includes(entry)) {
           deferredServiceEffects.push(entry);
         }

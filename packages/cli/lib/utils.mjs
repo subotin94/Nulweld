@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { CLI_REPO_ROOT } from './constants.mjs';
+import { CLI_REPO_ROOT, FORBIDDEN_LOCKFILES } from './constants.mjs';
 import { discoverNpmImports } from '../npm-resolver.mjs';
 
 const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -36,16 +36,86 @@ export function isScssPartialPath(filePath) {
   return ext === '.scss' && path.basename(filePath).startsWith('_');
 }
 
+const SENSITIVE_SECRET_OR_DB_EXT_RE =
+  /\.(?:pem|key|p12|pfx|crt|cer|jks|keystore|sqlite3?|sqlite[-_][a-z0-9]+|db3?|db[-_][a-z0-9]+)$/i;
+const BUILD_EXCLUDED_MANIFESTS = new Set([
+  'project.json',
+  'nulweld.json',
+  'nulweld.lock.json',
+  'nulweld.lint.mjs',
+  'tsconfig.json',
+]);
+const BUILD_EXCLUDED_TEST_RE = /\.(?:test|spec)\.(?:mjs|js|ts|mts|cts|cjs|tsx|jsx)$/i;
+const BUILD_EXCLUDED_DTS_RE = /\.d\.[mc]?ts$/i;
+
+/**
+ * Shared security check for hidden dotfiles/dotdirs (exempting root `/.well-known/`
+ * and valid non-traversal names starting with `..`) and sensitive key/cert/database/log files.
+ */
+export function isSensitiveOrHiddenPath(
+  rootDir,
+  targetPath,
+  { allowWellKnown = true, includeLogs = true } = {},
+) {
+  if (!rootDir || !targetPath) return true;
+  const rel = toPosix(path.relative(path.resolve(rootDir), path.resolve(targetPath)));
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith('../')) return false;
+  const segments = rel.split('/').filter(Boolean);
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const lower = seg.toLowerCase();
+    if (seg.startsWith('.') && !seg.startsWith('..')) {
+      if (allowWellKnown && i === 0 && lower === '.well-known') continue;
+      return true;
+    }
+  }
+  const base = segments[segments.length - 1].toLowerCase();
+  if (SENSITIVE_SECRET_OR_DB_EXT_RE.test(base)) return true;
+  if (includeLogs && /\.log$/i.test(base)) return true;
+  return false;
+}
+
+/**
+ * Shared exclusion filter for production client (`buildProject`) and server (`compileServerProject`)
+ * builds so dotfiles, secrets, databases, logs, manifests, declaration files (`.d.ts`/`.d.mts`/`.d.cts`),
+ * test/spec files (`.test.tsx`, `.spec.jsx`, etc.), and SCSS partials never leak into `dist/`.
+ */
+export function isExcludedBuildFile(
+  rootDir,
+  filePath,
+  { excludePackageJson = true, excludeScssPartials = true, allowWellKnown = true } = {},
+) {
+  if (isSensitiveOrHiddenPath(rootDir, filePath, { allowWellKnown, includeLogs: true })) {
+    return true;
+  }
+  const base = path.basename(filePath);
+  const lower = base.toLowerCase();
+  if (BUILD_EXCLUDED_MANIFESTS.has(lower) || FORBIDDEN_LOCKFILES.has(lower)) {
+    return true;
+  }
+  if (excludePackageJson && lower === 'package.json') {
+    return true;
+  }
+  if (BUILD_EXCLUDED_DTS_RE.test(lower) || BUILD_EXCLUDED_TEST_RE.test(lower)) {
+    return true;
+  }
+  if (excludeScssPartials && isScssPartialPath(filePath)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Inspects a raw HTTP request URL path BEFORE URL normalization so attempts
  * like /../secret, /%2e%2e/secret, /\..\secret, or null bytes are rejected.
+ * Set `allowColon: true` ONLY for reverse-proxied API/WS/SSR routes (never static disk paths).
  */
-export function hasUnsafeRawPath(rawUrl) {
+export function hasUnsafeRawPath(rawUrl, { allowColon = false } = {}) {
   if (typeof rawUrl !== 'string') return true;
   const rawPath = rawUrl.split(/[?#]/, 1)[0];
   if (/[\x00-\x1f\x7f]/.test(rawPath) || /%(?:0[0-9a-f]|1[0-9a-f]|7f)/i.test(rawPath)) return true;
   if (rawPath.includes('\\') || /%5c/i.test(rawPath)) return true;
-  if (rawPath.includes(':') || /%3a/i.test(rawPath)) return true;
+  if (!allowColon && (rawPath.includes(':') || /%3a/i.test(rawPath))) return true;
 
   const hasTraversalSegment = (p) => {
     for (const seg of p.split('/')) {
@@ -67,7 +137,7 @@ export function hasUnsafeRawPath(rawUrl) {
     } catch {
       return true;
     }
-    if (/[\x00-\x1f\x7f]/.test(next) || next.includes('\\') || next.includes(':')) return true;
+    if (/[\x00-\x1f\x7f]/.test(next) || next.includes('\\') || (!allowColon && next.includes(':'))) return true;
     if (hasTraversalSegment(next)) return true;
     if (next === current) return false;
     current = next;

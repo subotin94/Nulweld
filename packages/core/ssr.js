@@ -36,15 +36,39 @@ import {
   popInjectionFrame,
 } from './hooks.js';
 
-const FOREIGN_HTML_INTEGRATION_TAGS = new Set([
+const SVG_HTML_INTEGRATION_TAGS = new Set([
   'foreignobject',
+  'desc',
+  'title',
+]);
+
+const MATH_TEXT_INTEGRATION_TAGS = new Set([
   'mi',
   'mo',
   'mn',
   'ms',
   'mtext',
-  'annotation-xml',
 ]);
+
+/**
+ * Check whether a MathML `<annotation-xml>` element is an HTML integration point per the HTML5 spec
+ * (its `encoding` attribute matches `text/html` or `application/xhtml+xml` ASCII case-insensitively).
+ * @param {Record<string, any> | null | undefined} props
+ * @returns {boolean}
+ */
+function isMathAnnotationXmlHtmlIntegrationPoint(props) {
+  if (!props || typeof props !== 'object') return false;
+  for (const key in props) {
+    if (!Object.prototype.hasOwnProperty.call(props, key)) continue;
+    if (key.toLowerCase() !== 'encoding') continue;
+    const val = props[key];
+    if (val === null || val === undefined || val === false) continue;
+    if (typeof val !== 'string') return false;
+    const enc = val.trim().toLowerCase();
+    return enc === 'text/html' || enc === 'application/xhtml+xml';
+  }
+  return false;
+}
 
 /**
  * Neutralize raw text inside SSR `<style>` / `<script>` tags against closing-tag
@@ -136,7 +160,7 @@ function ssrCollectRawText(item, context) {
     }
     return ssrCollectRawText(rendered, context);
   }
-  return ssrRenderNode(item, context, null, false);
+  return ssrRenderNode(item, context, null, 'html');
 }
 
 /**
@@ -144,10 +168,10 @@ function ssrCollectRawText(item, context) {
  * @param {any} item
  * @param {Map<symbol, any>} context
  * @param {string | null} selectValue
- * @param {boolean} [inForeignContent=false]
+ * @param {'html' | 'svg' | 'math'} [namespace='html']
  * @returns {string}
  */
-export function ssrRenderNode(item, context, selectValue, inForeignContent = false) {
+export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
   if (isSignal(item)) {
     item = item.value;
   }
@@ -160,7 +184,7 @@ export function ssrRenderNode(item, context, selectValue, inForeignContent = fal
   if (Array.isArray(item)) {
     let out = '';
     for (let i = 0; i < item.length; i++) {
-      out += ssrRenderNode(item[i], context, selectValue, inForeignContent);
+      out += ssrRenderNode(item[i], context, selectValue, namespace);
     }
     return out;
   }
@@ -168,7 +192,7 @@ export function ssrRenderNode(item, context, selectValue, inForeignContent = fal
     if (typeof item._runInitHooks === 'function') {
       item._runInitHooks();
     }
-    return ssrRenderNode(item._createRootVNode(), context, selectValue, inForeignContent);
+    return ssrRenderNode(item._createRootVNode(), context, selectValue, namespace);
   }
   if (!isVNode(item)) {
     return escapeHtml(String(item));
@@ -185,7 +209,7 @@ export function ssrRenderNode(item, context, selectValue, inForeignContent = fal
     try {
       let out = '';
       for (let i = 0; i < item.children.length; i++) {
-        out += ssrRenderNode(item.children[i], context, selectValue, inForeignContent);
+        out += ssrRenderNode(item.children[i], context, selectValue, namespace);
       }
       return out;
     } catch (err) {
@@ -193,7 +217,7 @@ export function ssrRenderNode(item, context, selectValue, inForeignContent = fal
         untrack(() => onError(err, { phase: 'ssr' }));
       }
       const fbVNode = typeof fallback === 'function' ? fallback(err, () => {}) : fallback;
-      return ssrRenderNode(fbVNode, context, selectValue, inForeignContent);
+      return ssrRenderNode(fbVNode, context, selectValue, namespace);
     }
   }
 
@@ -201,7 +225,7 @@ export function ssrRenderNode(item, context, selectValue, inForeignContent = fal
   if (item.type === Fragment) {
     let out = '';
     for (let i = 0; i < item.children.length; i++) {
-      out += ssrRenderNode(item.children[i], context, selectValue, inForeignContent);
+      out += ssrRenderNode(item.children[i], context, selectValue, namespace);
     }
     return out;
   }
@@ -213,7 +237,7 @@ export function ssrRenderNode(item, context, selectValue, inForeignContent = fal
     childContext.set(ctxId, item.props.value);
     let out = '';
     for (let i = 0; i < item.children.length; i++) {
-      out += ssrRenderNode(item.children[i], childContext, selectValue, inForeignContent);
+      out += ssrRenderNode(item.children[i], childContext, selectValue, namespace);
     }
     return out;
   }
@@ -244,7 +268,7 @@ export function ssrRenderNode(item, context, selectValue, inForeignContent = fal
       renderState.currentContext = prevCtx;
       renderState.currentProps = prevProps;
     }
-    return ssrRenderNode(rendered, context, selectValue, inForeignContent);
+    return ssrRenderNode(rendered, context, selectValue, namespace);
   }
 
   // Host Element
@@ -253,11 +277,25 @@ export function ssrRenderNode(item, context, selectValue, inForeignContent = fal
     throw new Error(`Invalid HTML tag name: "${tag}"`);
   }
   const tagLower = tag.toLowerCase();
-  let childInForeignContent = inForeignContent;
-  if (tagLower === 'svg' || tagLower === 'math') {
-    childInForeignContent = true;
-  } else if (inForeignContent && FOREIGN_HTML_INTEGRATION_TAGS.has(tagLower)) {
-    childInForeignContent = false;
+  /** @type {'html' | 'svg' | 'math'} */
+  let childNamespace = namespace;
+  if (namespace === 'html') {
+    if (tagLower === 'svg') {
+      childNamespace = 'svg';
+    } else if (tagLower === 'math') {
+      childNamespace = 'math';
+    }
+  } else if (namespace === 'svg') {
+    if (SVG_HTML_INTEGRATION_TAGS.has(tagLower)) {
+      childNamespace = 'html';
+    }
+  } else if (namespace === 'math') {
+    if (
+      MATH_TEXT_INTEGRATION_TAGS.has(tagLower) ||
+      (tagLower === 'annotation-xml' && isMathAnnotationXmlHtmlIntegrationPoint(item.props))
+    ) {
+      childNamespace = 'html';
+    }
   }
 
   let attrs = '';
@@ -271,6 +309,7 @@ export function ssrRenderNode(item, context, selectValue, inForeignContent = fal
   let optionHasSelectedProp = false;
 
   for (const rawKey in item.props) {
+    if (!Object.prototype.hasOwnProperty.call(item.props, rawKey)) continue;
     if (isForbiddenProp(rawKey)) continue;
     if (isEventProp(rawKey)) continue;
 
@@ -355,7 +394,7 @@ export function ssrRenderNode(item, context, selectValue, inForeignContent = fal
   let body = '';
   if (tagLower === 'textarea' && textareaValue !== null && item.children.length === 0) {
     body = escapeHtml(textareaValue);
-  } else if (!inForeignContent && (tagLower === 'style' || tagLower === 'script')) {
+  } else if (namespace === 'html' && (tagLower === 'style' || tagLower === 'script')) {
     let rawBody = '';
     for (let i = 0; i < item.children.length; i++) {
       rawBody += ssrCollectRawText(item.children[i], context);
@@ -363,7 +402,7 @@ export function ssrRenderNode(item, context, selectValue, inForeignContent = fal
     body = neutralizeRawText(rawBody, tagLower);
   } else {
     for (let i = 0; i < item.children.length; i++) {
-      body += ssrRenderNode(item.children[i], context, nextSelectValue, childInForeignContent);
+      body += ssrRenderNode(item.children[i], context, nextSelectValue, childNamespace);
     }
   }
 
@@ -399,7 +438,7 @@ export function renderToString(vnode, options) {
     if (vnode && typeof vnode === 'object' && vnode[APP_BRAND] && typeof vnode._runInitHooks === 'function') {
       vnode._runInitHooks();
     }
-    return ssrRenderNode(vnode, renderState.currentContext, null, false);
+    return ssrRenderNode(vnode, renderState.currentContext, null, 'html');
   } finally {
     renderState.isSSR = prevSSR;
     renderState.currentComponent = prevComp;

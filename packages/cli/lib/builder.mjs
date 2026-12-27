@@ -9,11 +9,12 @@ import path from 'node:path';
 import { stripTypeScriptTypes } from 'node:module';
 import { gzipSync } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
-import { CLI_PACKAGES_DIR, FORBIDDEN_LOCKFILES } from './constants.mjs';
+import { CLI_PACKAGES_DIR } from './constants.mjs';
 import {
   assertSafeOutDir,
   findWorkspaceRoot,
   formatBytes,
+  isExcludedBuildFile,
   isPathInside,
   isScssPartialPath,
   loadConsumerNpm,
@@ -33,6 +34,7 @@ import {
 import {
   escapeHtmlAttr,
   findImportMapTag,
+  injectBeforeHeadClose,
   injectIntoHead,
   parseHtmlTagAttrs,
   scanHtmlTags,
@@ -294,20 +296,12 @@ export async function compileServerProject({
   };
 
   for (const diskPath of allFiles) {
-    const base = path.basename(diskPath);
-    const lowerBase = base.toLowerCase();
     if (
-      base.startsWith('.') ||
-      lowerBase === 'project.json' ||
-      lowerBase === 'tsconfig.json' ||
-      lowerBase === 'nulweld.json' ||
-      lowerBase === 'nulweld.lock.json' ||
-      lowerBase === 'nulweld.lint.mjs' ||
-      diskPath.endsWith('.d.ts') ||
-      diskPath.endsWith('.d.mts') ||
-      /\.(?:test|spec)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(base) ||
-      /\.(db|db-wal|db-shm|sqlite|sqlite3|sqlite-wal|sqlite-shm|pem|key|p12|pfx|crt|cer|jks|keystore|log)$/i.test(base) ||
-      FORBIDDEN_LOCKFILES.has(lowerBase)
+      isExcludedBuildFile(serverRootDir, diskPath, {
+        excludePackageJson: false,
+        excludeScssPartials: false,
+        allowWellKnown: false,
+      })
     ) {
       continue;
     }
@@ -736,13 +730,11 @@ export async function buildProject({
     const stat = fs.statSync(diskPath);
     if (stat.isDirectory()) {
       for (const file of walkFiles(diskPath, new Set(['.git', 'node_modules']))) {
-        const base = path.basename(file);
+        const base = path.basename(file).toLowerCase();
         if (
-          base === 'package.json' ||
-          file.endsWith('.d.ts') ||
-          file.endsWith('.md') ||
-          file.endsWith('.mjs') ||
-          isScssPartialPath(file)
+          isExcludedBuildFile(mountRoot, file) ||
+          base.endsWith('.md') ||
+          base === 'sync-styles.mjs'
         ) {
           continue;
         }
@@ -752,7 +744,7 @@ export async function buildProject({
       return null;
     }
 
-    if (path.basename(diskPath) === 'package.json' || diskPath.endsWith('.d.ts') || isScssPartialPath(diskPath)) {
+    if (isExcludedBuildFile(mountRoot, diskPath)) {
       return null;
     }
 
@@ -812,24 +804,13 @@ export async function buildProject({
     return outWebPath;
   }
 
-  // 1. Enqueue all files in appDir (excluding manifests, .d.ts, _*.scss partials, tests, and the actual outDir)
+  // 1. Enqueue all files in appDir (excluding dotfiles, secrets/DBs/logs, manifests, .d.*ts, _*.scss partials, tests, and outDir)
   const buildIgnorePaths = new Set([outDir]);
   if (workspace?.distDir) buildIgnorePaths.add(path.resolve(workspace.distDir));
   for (const file of walkFiles(appDir, new Set(['.git', 'node_modules', 'dist', '.nulweld']), buildIgnorePaths)) {
-    const base = path.basename(file);
-    if (
-      base === 'nulweld.json' ||
-      base === 'nulweld.lock.json' ||
-      base === 'nulweld.lint.mjs' ||
-      base === 'project.json' ||
-      base === 'tsconfig.json' ||
-      base === 'package.json' ||
-      /\.(?:test|spec)\.(?:mjs|js|ts|mts)$/i.test(base) ||
-      FORBIDDEN_LOCKFILES.has(base)
-    ) {
+    if (isExcludedBuildFile(appDir, file)) {
       continue;
     }
-    if (file.endsWith('.d.ts') || isScssPartialPath(file)) continue;
     const rel = toPosix(path.relative(appDir, file));
     enqueueWebPath('/' + rel);
   }
@@ -1165,11 +1146,50 @@ export async function buildProject({
         outputData = applyTextReplacements(outputData, inlineReps);
       }
 
-      // Rewrite `<script|link|img|source>` src/href attributes (supporting bare-relative URLs)
-      outputData = outputData.replace(
-        /(<(?:script|link|img|source)\b[^>]*?\b(?:src|href)\s*=\s*)(["'])([^"']+)\2/gi,
-        (_m, prefix, quote, ref) => `${prefix}${quote}${mapRef(webPath, ref, { allowBareRelative: true })}${quote}`
-      );
+      // Rewrite `<script|link|img|source>` src/href attributes via comment/rawtext-aware tag scanner
+      const attrReps = [];
+      const attrRe = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:(")([^"]*)"|(')([^']*)'|([^\s"'=<>`]+)))?/g;
+      for (const tag of scanHtmlTags(outputData)) {
+        if (tag.isClose) continue;
+        if (tag.name !== 'script' && tag.name !== 'link' && tag.name !== 'img' && tag.name !== 'source') {
+          continue;
+        }
+        attrRe.lastIndex = 0;
+        let m;
+        while ((m = attrRe.exec(tag.rawAttrs)) !== null) {
+          const attrName = m[1].toLowerCase();
+          if (attrName !== 'src' && attrName !== 'href') continue;
+          let rawVal;
+          let valStart;
+          let valEnd;
+          if (m[2] === '"') {
+            rawVal = m[3];
+            valStart = m.index + m[0].length - rawVal.length - 1;
+            valEnd = m.index + m[0].length - 1;
+          } else if (m[4] === "'") {
+            rawVal = m[5];
+            valStart = m.index + m[0].length - rawVal.length - 1;
+            valEnd = m.index + m[0].length - 1;
+          } else if (m[6] !== undefined) {
+            rawVal = m[6];
+            valStart = m.index + m[0].length - rawVal.length;
+            valEnd = m.index + m[0].length;
+          } else {
+            continue;
+          }
+          const mapped = mapRef(webPath, rawVal, { allowBareRelative: true });
+          if (mapped !== rawVal) {
+            attrReps.push({
+              start: tag.attrsStart + valStart,
+              end: tag.attrsStart + valEnd,
+              replacement: mapped,
+            });
+          }
+        }
+      }
+      if (attrReps.length > 0) {
+        outputData = applyTextReplacements(outputData, attrReps);
+      }
 
       // Merge existing `<script type="importmap">` (preserving opening tag attrs like `nonce`, custom imports & scopes)
       const existingMapTag = findImportMapTag(outputData);
@@ -1220,12 +1240,7 @@ export async function buildProject({
         const preloadTags = preloadPaths
           .map((href) => `  <link rel="modulepreload" href="${escapeHtmlAttr(href)}">`)
           .join('\n');
-        const headClose = outputData.search(/<\/head\s*>/i);
-        if (headClose !== -1) {
-          outputData = `${outputData.slice(0, headClose)}${preloadTags}\n${outputData.slice(headClose)}`;
-        } else {
-          outputData = `${outputData}\n${preloadTags}`;
-        }
+        outputData = injectBeforeHeadClose(outputData, preloadTags);
       }
     }
 

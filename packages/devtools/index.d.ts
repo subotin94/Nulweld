@@ -212,7 +212,11 @@ export declare const DEVTOOLS_INTERNAL_CONTROLLER: symbol;
 export declare class DevToolsService {
   readonly options: DevToolsModuleOptions;
   readonly container: ModuleContainer | null;
-  constructor(options: DevToolsModuleOptions, moduleRef?: ModuleRef | null);
+  constructor(
+    options: DevToolsModuleOptions,
+    moduleRef?: ModuleRef | null,
+    runtimeState?: { disabled: boolean }
+  );
   onModuleInit(): void;
   isRuntimeDisabled(): boolean;
   getManifest(ctx?: ExecutionContext | null): Promise<DevToolsManifest>;
@@ -254,7 +258,7 @@ export declare function formatRelationCardinality(kind: string): RelationCardina
 export declare function sanitizeForJson<T = unknown>(
   value: T,
   seen?: WeakSet<object>,
-  opts?: { redactSensitive?: boolean }
+  opts?: { redactSensitive?: boolean; maxDepth?: number; maxNodes?: number }
 ): any;
 
 export declare function escapeHtml(input: unknown): string;

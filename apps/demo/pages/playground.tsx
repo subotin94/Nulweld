@@ -35,6 +35,7 @@ import {
 } from '@nulweld/ui';
 import { CodeBlock } from '../components/code-block.tsx';
 import { LinkButton } from '../components/link-button.tsx';
+import { PipelineSimulatorLab } from '../components/live-demos.tsx';
 import { NULWELD_PACKAGES } from '../data/packages.ts';
 
 function readEventValue(ev: unknown): string {
@@ -1041,7 +1042,7 @@ class ArchitectureGraphLab extends Component {
 // Playground Page Wrapper
 // ============================================================================
 
-const VALID_TABS = new Set(['signals', 'schema', 'tokens', 'architecture']);
+const VALID_TABS = new Set(['signals', 'schema', 'pipeline', 'tokens', 'architecture']);
 
 function resolveTabFromQuery(query: Record<string, string | string[]> | undefined): string {
   const rawTab = Array.isArray(query?.tab) ? query.tab[0] : query?.tab;
@@ -1081,6 +1082,12 @@ export class PlaygroundPage extends Component {
         label: t('PLAYGROUND.TAB_SCHEMA'),
         icon: 'shield',
         content: () => <SchemaValidatorLab />,
+      },
+      {
+        id: 'pipeline',
+        label: t('PLAYGROUND.TAB_PIPELINE'),
+        icon: 'server',
+        content: () => <div class="nw-lab-stack"><PipelineSimulatorLab /></div>,
       },
       {
         id: 'tokens',

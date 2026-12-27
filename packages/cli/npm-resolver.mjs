@@ -449,7 +449,14 @@ function registerPackageExports(pkgName, realPkgDir, realNodeModules, pkgJson, i
           if (subKey === '.') continue;
           if (subKey === './*' || subKey === './') {
             if (subVal !== null && subVal !== false) {
-              hasWildcardExport = true;
+              const wcRes = resolveExportCondition(subVal, {
+                isModuleType: isModuleType || typeof subVal === 'string',
+              });
+              if (wcRes.explicitlyDisabled) {
+                hasDisabledSubpath = true;
+              } else if (wcRes.target && !isCjsExtension(wcRes.target)) {
+                hasWildcardExport = true;
+              }
             }
             continue;
           }
@@ -660,12 +667,11 @@ export function discoverNpmImports(appDir, options = {}) {
     const registered = registerPackageExports(name, realPkgDir, realNodeModules, pkgJson, imports, warnings);
     if (registered) {
       packageDirs[name] = realPkgDir;
-    }
-
-    if (pkgJson.dependencies && typeof pkgJson.dependencies === 'object') {
-      for (const childDep of Object.keys(pkgJson.dependencies)) {
-        if (!visited.has(childDep)) {
-          queue.push({ name: childDep, parentDir: realPkgDir, depth: depth + 1 });
+      if (pkgJson.dependencies && typeof pkgJson.dependencies === 'object') {
+        for (const childDep of Object.keys(pkgJson.dependencies)) {
+          if (!visited.has(childDep)) {
+            queue.push({ name: childDep, parentDir: realPkgDir, depth: depth + 1 });
+          }
         }
       }
     }

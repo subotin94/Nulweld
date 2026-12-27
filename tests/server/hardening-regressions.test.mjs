@@ -1384,4 +1384,118 @@ describe('@nulweld/server Hardening & Security Regressions', () => {
       await app.close();
     }
   });
+
+  it('13. closes HTTP/1.1 keep-alive socket with Connection: close on 413 Payload Too Large [M-1] and blocks percent-encoded middleware bypass [H-1]', async () => {
+    const UploadCtrl = defineController('/upload', {
+      setup() {
+        return {
+          post: route.post('/', (ctx) => ({ received: ctx.body })),
+        };
+      },
+    });
+    const AdminCtrl = defineController('/admin', {
+      setup() {
+        return {
+          data: route.get('/data', () => ({ ok: true })),
+        };
+      },
+    });
+
+    const app = await createServer(
+      defineModule({ name: 'PayloadCloseApp', controllers: [UploadCtrl, AdminCtrl] }),
+      { accessLog: false, bodyOptions: { maxBytes: 64 } },
+    );
+    app.use(
+      (ctx) => new Response('blocked-by-admin-mw', { status: 403 }),
+      { path: '/admin/*' },
+    );
+
+    const info = await app.listen(0, '127.0.0.1');
+    try {
+      // [H-1] /%61dmin/data MUST NOT bypass `{ path: '/admin/*' }`
+      const encodedAdminRes = await app.fetch('/%61dmin/data');
+      assert.equal(encodedAdminRes.status, 403);
+      assert.equal(await encodedAdminRes.text(), 'blocked-by-admin-mw');
+
+      // [M-1a] Content-Length > maxBytes over keep-alive TCP socket: returns 413 + Connection: close and closes socket cleanly
+      const clResult = await new Promise((resolve, reject) => {
+        const sock = net.createConnection({ port: info.port, host: '127.0.0.1' }, () => {
+          // Intentionally declare 100KB body and send only 512 bytes (unread body remains) with Connection: keep-alive
+          sock.write(
+            'POST /upload HTTP/1.1\r\n' +
+              `Host: 127.0.0.1:${info.port}\r\n` +
+              'Content-Type: application/json\r\n' +
+              'Content-Length: 100000\r\n' +
+              'Connection: keep-alive\r\n\r\n' +
+              '{"a":"' + 'x'.repeat(500),
+          );
+        });
+        let raw = '';
+        let closed = false;
+        const timer = setTimeout(() => {
+          sock.destroy();
+          resolve({ raw, closed });
+        }, 2000);
+        sock.on('data', (c) => { raw += c.toString('utf8'); });
+        sock.on('close', () => {
+          closed = true;
+          clearTimeout(timer);
+          resolve({ raw, closed });
+        });
+        sock.on('error', (err) => {
+          if (raw) {
+            clearTimeout(timer);
+            resolve({ raw, closed: true });
+          } else {
+            clearTimeout(timer);
+            reject(err);
+          }
+        });
+      });
+      assert.equal(clResult.closed, true, 'Keep-alive socket must close after 413 with unread Content-Length body');
+      assert.match(clResult.raw, /^HTTP\/1\.1 413 /);
+      assert.match(clResult.raw, /\r\nconnection:\s*close\r\n/i);
+
+      // [M-1b] Chunked body exceeding maxBytes mid-stream: returns 413 + Connection: close and closes socket cleanly
+      const chunkedResult = await new Promise((resolve, reject) => {
+        const sock = net.createConnection({ port: info.port, host: '127.0.0.1' }, () => {
+          const chunk = 'a'.repeat(256);
+          sock.write(
+            'POST /upload HTTP/1.1\r\n' +
+              `Host: 127.0.0.1:${info.port}\r\n` +
+              'Content-Type: text/plain\r\n' +
+              'Transfer-Encoding: chunked\r\n' +
+              'Connection: keep-alive\r\n\r\n' +
+              `${chunk.length.toString(16)}\r\n${chunk}\r\n`,
+          );
+        });
+        let raw = '';
+        let closed = false;
+        const timer = setTimeout(() => {
+          sock.destroy();
+          resolve({ raw, closed });
+        }, 2000);
+        sock.on('data', (c) => { raw += c.toString('utf8'); });
+        sock.on('close', () => {
+          closed = true;
+          clearTimeout(timer);
+          resolve({ raw, closed });
+        });
+        sock.on('error', (err) => {
+          if (raw) {
+            clearTimeout(timer);
+            resolve({ raw, closed: true });
+          } else {
+            clearTimeout(timer);
+            reject(err);
+          }
+        });
+      });
+      assert.equal(chunkedResult.closed, true, 'Keep-alive socket must close after chunked 413');
+      assert.match(chunkedResult.raw, /^HTTP\/1\.1 413 /);
+      assert.match(chunkedResult.raw, /\r\nconnection:\s*close\r\n/i);
+    } finally {
+      await app.close();
+    }
+  });
 });

@@ -78,6 +78,32 @@ function hasHeader(headers, lowerName) {
 const SYNTHETIC_ORIGIN = 'http://__nulweld_local_origin__.invalid';
 const SENSITIVE_HEADER_RE =
   /^(?:authorization|proxy-authorization|cookie|.*(?:api-?key|auth|token|secret|session|credential).*)$/i;
+const ASCII_CONTROL_RE = /[\x00-\x1f\x7f]/;
+const PROTOCOL_RELATIVE_RE = /^(?:\/\/|\/\\|\\)/;
+
+/**
+ * Detect protocol-relative URLs (`//`, `/\`, `\`) or ASCII control characters (`\x00-\x1f`, `\x7f`),
+ * even when obfuscated with leading/trailing ASCII whitespace or embedded control chars.
+ * @param {string} path
+ * @returns {boolean}
+ */
+function isProtocolRelativeOrControlPath(path) {
+  const str = String(path ?? '');
+  if (ASCII_CONTROL_RE.test(str)) return true;
+  return PROTOCOL_RELATIVE_RE.test(str.trim());
+}
+
+/**
+ * Reject protocol-relative paths or paths containing ASCII control characters.
+ * @param {string} path
+ * @param {string} [contextLabel]
+ */
+function assertSafeRelativePath(path, contextLabel) {
+  if (isProtocolRelativeOrControlPath(path)) {
+    const suffix = contextLabel ? ` for ${contextLabel}` : '';
+    throw new Error(`Protocol-relative route path "${path}" is not allowed${suffix}`);
+  }
+}
 
 /**
  * Resolve a URL string's origin relative to `fallbackOrigin`, returning `null` if opaque or unparseable.
@@ -103,12 +129,20 @@ function resolveOrigin(urlStr, fallbackOrigin) {
  * @returns {boolean}
  */
 function isCrossOriginUrl(baseUrl, resolvedUrl) {
+  const loc =
+    typeof globalThis !== 'undefined'
+      ? (/** @type {any} */ (globalThis).location ?? /** @type {any} */ (globalThis).window?.location)
+      : undefined;
   const pageOrigin =
-    typeof window !== 'undefined' && window.location && window.location.origin && window.location.origin !== 'null'
-      ? window.location.origin
+    loc && loc.origin && loc.origin !== 'null'
+      ? loc.origin
       : SYNTHETIC_ORIGIN;
   const baseOrigin = baseUrl ? resolveOrigin(baseUrl, pageOrigin) : pageOrigin;
-  const normalizedTarget = String(resolvedUrl ?? '').replace(/^\/\\+/, '//').replace(/^\\+/, '//');
+  const normalizedTarget = String(resolvedUrl ?? '')
+    .replace(/[\x00-\x1f\x7f]+/g, '')
+    .trim()
+    .replace(/^\/\\+/, '//')
+    .replace(/^\\+/, '//');
   const targetOrigin = resolveOrigin(normalizedTarget, pageOrigin);
   if (!baseOrigin || !targetOrigin) return true;
   return baseOrigin !== targetOrigin;
@@ -146,11 +180,12 @@ function stripSensitiveHeaders(defaultHeaders) {
  */
 function buildUrl(baseUrl, path, params, allowProtocolRelative = true) {
   const rawPath = String(path ?? '');
-  if (!allowProtocolRelative && /^\/\/|^\/\\|^\\/.test(rawPath)) {
-    throw new Error(`Protocol-relative route path "${rawPath}" is not allowed`);
+  if (!allowProtocolRelative) {
+    assertSafeRelativePath(rawPath);
   }
+  const trimmedPath = rawPath.trim();
   let url;
-  if (/^https?:\/\//i.test(rawPath) || rawPath.startsWith('//')) {
+  if (/^https?:\/\//i.test(trimmedPath) || trimmedPath.startsWith('//')) {
     url = rawPath;
   } else if (!baseUrl) {
     url = rawPath;
@@ -252,20 +287,42 @@ function isRawBody(body) {
 
 /**
  * Parse a Fetch Response body cleanly according to content-type / responseType.
+ * On non-OK binary (`blob`/`arrayBuffer`) responses with JSON or text error payloads,
+ * parses the structured error body instead of returning an opaque binary buffer.
  * @param {Response} response
  * @param {string} responseType
+ * @param {string} [fallbackUrl='']
  */
-async function parseResponseBody(response, responseType) {
+async function parseResponseBody(response, responseType, fallbackUrl = '') {
   if (responseType === 'raw') return response;
   if (response.status === 204 || response.status === 205) return null;
 
-  if (responseType === 'blob') return response.blob();
-  if (responseType === 'arrayBuffer') return response.arrayBuffer();
+  const contentType = (response.headers?.get?.('content-type') || '').toLowerCase();
+  const isJsonContentType =
+    contentType.includes('application/json') || contentType.includes('+json');
+  const isTextContentType =
+    contentType.startsWith('text/') ||
+    contentType.includes('application/xml') ||
+    contentType.includes('+xml');
+
+  if (responseType === 'blob' || responseType === 'arrayBuffer') {
+    if (!response.ok && (isJsonContentType || isTextContentType)) {
+      const text = await response.text();
+      if (!text) return null;
+      if (isJsonContentType) {
+        try {
+          return JSON.parse(text);
+        } catch {
+          return text;
+        }
+      }
+      return text;
+    }
+    return responseType === 'blob' ? response.blob() : response.arrayBuffer();
+  }
   if (responseType === 'text') return response.text();
 
-  const contentType = (response.headers?.get?.('content-type') || '').toLowerCase();
-  const expectsJson =
-    responseType === 'json' || contentType.includes('application/json') || contentType.includes('+json');
+  const expectsJson = responseType === 'json' || isJsonContentType;
 
   const text = await response.text();
   if (!text) return null;
@@ -277,12 +334,13 @@ async function parseResponseBody(response, responseType) {
       if (!response.ok) {
         return text;
       }
+      const errUrl = response.url || fallbackUrl || '';
       throw new HttpError({
-        message: `Failed to parse JSON response from ${response.url || ''}: ${err.message}`,
+        message: `Failed to parse JSON response from ${errUrl}: ${err.message}`,
         status: response.status,
         statusText: response.statusText,
         body: text,
-        url: response.url || '',
+        url: errUrl,
         cause: err,
       });
     }
@@ -394,17 +452,29 @@ export function createHttpClient({
     let timer = null;
 
     const externalSignal = config.signal;
+    const isRawResponse = config.responseType === 'raw';
+    const useSignalAny =
+      isRawResponse &&
+      Boolean(externalSignal) &&
+      typeof AbortSignal !== 'undefined' &&
+      typeof AbortSignal.any === 'function' &&
+      externalSignal instanceof AbortSignal;
+
     const onExternalAbort = () => {
       controller.abort(externalSignal?.reason);
     };
 
-    if (externalSignal) {
+    if (externalSignal && !useSignalAny) {
       if (externalSignal.aborted) {
         controller.abort(externalSignal.reason);
       } else {
         externalSignal.addEventListener('abort', onExternalAbort, { once: true });
       }
     }
+
+    const requestSignal = useSignalAny
+      ? AbortSignal.any([controller.signal, externalSignal])
+      : controller.signal;
 
     if (config.timeoutMs > 0 && Number.isFinite(config.timeoutMs)) {
       timer = setTimeout(() => {
@@ -413,12 +483,12 @@ export function createHttpClient({
       }, config.timeoutMs);
     }
 
-    const cleanupAbort = () => {
+    const cleanupAbort = (detachExternal = true) => {
       if (timer !== null) {
         clearTimeout(timer);
         timer = null;
       }
-      if (externalSignal) {
+      if (detachExternal && externalSignal && !useSignalAny) {
         externalSignal.removeEventListener('abort', onExternalAbort);
       }
     };
@@ -431,7 +501,7 @@ export function createHttpClient({
       const init = {
         method,
         headers: config.headers,
-        signal: controller.signal,
+        signal: requestSignal,
       };
       if (allowsBody && serializedBody !== undefined && serializedBody !== null) {
         init.body = serializedBody;
@@ -442,19 +512,19 @@ export function createHttpClient({
 
       response = await fetchFn(config.url, init);
 
-      if (config.responseType === 'raw') {
+      if (isRawResponse) {
         parsedBody = response;
       } else {
         parsedBody = await raceBodyWithAbort(
-          parseResponseBody(response, config.responseType),
-          controller.signal,
+          parseResponseBody(response, config.responseType, config.url),
+          requestSignal,
           response
         );
       }
     } catch (err) {
       const wasTimedOut = timedOut;
-      const wasAborted = controller.signal.aborted;
-      cleanupAbort();
+      const wasAborted = requestSignal.aborted;
+      cleanupAbort(true);
       const httpErr = wasTimedOut
         ? new HttpError({
             message: `Request timed out after ${config.timeoutMs}ms`,
@@ -489,7 +559,7 @@ export function createHttpClient({
       }
       throw httpErr;
     } finally {
-      cleanupAbort();
+      cleanupAbort(!(isRawResponse && Boolean(response)));
     }
 
     if (config.responseType !== 'raw' && !response.ok) {
@@ -647,11 +717,15 @@ function stripOverlappingBasePrefix(baseUrl, fullPath) {
 export function interpolatePath(pathTemplate, params, method = '') {
   const template = String(pathTemplate ?? '');
   const label = method ? `${method.toUpperCase()} ${template}` : template;
-  const isAbsoluteTemplate = /^https?:\/\//i.test(template);
+  const isAbsoluteTemplate = /^https?:\/\//i.test(template.trim());
+
+  if (ASCII_CONTROL_RE.test(template)) {
+    assertSafeRelativePath(template, label);
+  }
 
   if (!template.includes(':') && !template.includes('*')) {
-    if (!isAbsoluteTemplate && /^\/\/|^\/\\|^\\/.test(template)) {
-      throw new Error(`Protocol-relative route path "${template}" is not allowed for ${label}`);
+    if (!isAbsoluteTemplate) {
+      assertSafeRelativePath(template, label);
     }
     return template;
   }
@@ -721,8 +795,8 @@ export function interpolatePath(pathTemplate, params, method = '') {
 
   const joined = out.join('/');
   const result = joined || (template.startsWith('/') ? '/' : '');
-  if (!isAbsoluteTemplate && /^\/\/|^\/\\|^\\/.test(result)) {
-    throw new Error(`Protocol-relative route path "${result}" is not allowed for ${label}`);
+  if (!isAbsoluteTemplate) {
+    assertSafeRelativePath(result, label);
   }
   return result;
 }
@@ -843,6 +917,9 @@ function buildTreeFromManifest(manifest) {
 
     const ns = controllerNameToNamespace(entry.controller, rawPath);
     const handler = String(entry.handler || 'call');
+    if (BLOCKED_PROXY_KEYS.has(ns) || BLOCKED_PROXY_KEYS.has(handler)) {
+      continue;
+    }
     const leaf = {
       [ROUTE_LEAF_MARKER]: true,
       method: entry.method.toUpperCase(),
@@ -915,14 +992,14 @@ function resolveConventionRoute(pathSegments, input) {
 }
 
 let customTypedClientSeq = 0;
-/** @type {Map<any, string>} */
-const CUSTOM_TOKEN_PLUGIN_NAMES = new Map();
+/** @type {WeakMap<symbol | object, string>} */
+const CUSTOM_TOKEN_PLUGIN_NAMES = new WeakMap();
 
 /**
  * Derive a unique, stable plugin name for a typed client so multiple clients with distinct
- * custom DI tokens do not collide in `app.use()` deduplication.
+ * custom DI tokens do not collide in `app.use()` deduplication without strongly retaining dynamic tokens.
  * @param {string | undefined} explicitName
- * @param {symbol} token
+ * @param {any} token
  * @returns {string}
  */
 function resolveTypedPluginName(explicitName, token) {
@@ -932,13 +1009,29 @@ function resolveTypedPluginName(explicitName, token) {
   if (token === TYPED_HTTP_TOKEN) {
     return '@nulweld/http:typed';
   }
-  let derived = CUSTOM_TOKEN_PLUGIN_NAMES.get(token);
-  if (!derived) {
-    const desc = typeof token === 'symbol' && token.description ? token.description : 'custom';
-    derived = `@nulweld/http:typed:${desc}#${++customTypedClientSeq}`;
-    CUSTOM_TOKEN_PLUGIN_NAMES.set(token, derived);
+  if (typeof token === 'symbol') {
+    const regKey = Symbol.keyFor(token);
+    if (regKey !== undefined) {
+      return `@nulweld/http:typed:for:${regKey}`;
+    }
+    let derived = CUSTOM_TOKEN_PLUGIN_NAMES.get(token);
+    if (!derived) {
+      const desc = token.description || 'custom';
+      derived = `@nulweld/http:typed:${desc}#${++customTypedClientSeq}`;
+      CUSTOM_TOKEN_PLUGIN_NAMES.set(token, derived);
+    }
+    return derived;
   }
-  return derived;
+  if (token && (typeof token === 'object' || typeof token === 'function')) {
+    let derived = CUSTOM_TOKEN_PLUGIN_NAMES.get(token);
+    if (!derived) {
+      const desc = typeof token === 'function' && token.name ? token.name : 'custom';
+      derived = `@nulweld/http:typed:${desc}#${++customTypedClientSeq}`;
+      CUSTOM_TOKEN_PLUGIN_NAMES.set(token, derived);
+    }
+    return derived;
+  }
+  return `@nulweld/http:typed:${typeof token}:${String(token)}`;
 }
 
 /**
@@ -1019,10 +1112,13 @@ export function createTypedClient(options = {}) {
     const templatePath = leaf.fromManifest
       ? stripOverlappingBasePrefix(effectiveBaseUrl, leaf.path)
       : leaf.path;
-    const isAbsoluteTemplate = /^https?:\/\//i.test(templatePath);
+    const isAbsoluteTemplate = /^https?:\/\//i.test(templatePath.trim());
+    if (ASCII_CONTROL_RE.test(templatePath)) {
+      assertSafeRelativePath(templatePath, `${leaf.method} ${templatePath}`);
+    }
     const interpolated = interpolatePath(templatePath, callInput.params, leaf.method);
-    if (!isAbsoluteTemplate && /^\/\/|^\/\\|^\\/.test(interpolated)) {
-      throw new Error(`Protocol-relative route path "${interpolated}" is not allowed for ${leaf.method} ${templatePath}`);
+    if (!isAbsoluteTemplate) {
+      assertSafeRelativePath(interpolated, `${leaf.method} ${templatePath}`);
     }
     const mergedHeaders = leaf.headers
       ? (() => {

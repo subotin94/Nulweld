@@ -15,6 +15,16 @@ export interface Signal<T> extends ReadonlySignal<T> {
   value: T;
 }
 
+/**
+ * Creates a reactive writable signal.
+ * Do NOT use React-style `useSignal`; use `signal()` or the `@Signal()` class field decorator.
+ * @example
+ * ```ts
+ * const count = signal(0);
+ * const doubled = computed(() => count.value * 2);
+ * count.value++;
+ * ```
+ */
 export function signal<T>(initialValue: T): Signal<T>;
 export function computed<T>(fn: () => T): ReadonlySignal<T>;
 export function effect(fn: () => void | (() => void)): () => void;
@@ -226,6 +236,20 @@ export declare const INJECTABLE_META: unique symbol;
 export declare const INJECT_META: unique symbol;
 export declare const PARAM_TYPES_META: unique symbol;
 
+/**
+ * Class field decorator turning a component or service property into a reactive signal.
+ * @example
+ * ```tsx
+ * @Component()
+ * export class Counter extends Component {
+ *   @Signal() count = 0;
+ *   @Computed() get doubled() { return this.count * 2; }
+ *   render() {
+ *     return <button onClick={() => this.count++}>{this.count} ({this.doubled})</button>;
+ *   }
+ * }
+ * ```
+ */
 export declare function Signal(defaultValue?: unknown): PropertyDecorator;
 export declare function Signal(target: object, propertyKey: string | symbol): void;
 
@@ -356,26 +380,59 @@ export type EventHandler<E extends Event = Event> = (event: E) => void;
 export interface DOMEventAttributes {
   onClick?: EventHandler<MouseEvent>;
   onDoubleClick?: EventHandler<MouseEvent>;
+  onContextMenu?: EventHandler<MouseEvent>;
   onMouseDown?: EventHandler<MouseEvent>;
   onMouseUp?: EventHandler<MouseEvent>;
   onMouseEnter?: EventHandler<MouseEvent>;
   onMouseLeave?: EventHandler<MouseEvent>;
   onMouseMove?: EventHandler<MouseEvent>;
+  onMouseOver?: EventHandler<MouseEvent>;
+  onMouseOut?: EventHandler<MouseEvent>;
   onPointerDown?: EventHandler<PointerEvent>;
   onPointerUp?: EventHandler<PointerEvent>;
   onPointerMove?: EventHandler<PointerEvent>;
+  onPointerEnter?: EventHandler<PointerEvent>;
+  onPointerLeave?: EventHandler<PointerEvent>;
+  onPointerOver?: EventHandler<PointerEvent>;
+  onPointerOut?: EventHandler<PointerEvent>;
+  onPointerCancel?: EventHandler<PointerEvent>;
+  onGotPointerCapture?: EventHandler<PointerEvent>;
+  onLostPointerCapture?: EventHandler<PointerEvent>;
+  onGotPointerCaptureCapture?: EventHandler<PointerEvent>;
+  onLostPointerCaptureCapture?: EventHandler<PointerEvent>;
   onTouchStart?: EventHandler<TouchEvent>;
   onTouchEnd?: EventHandler<TouchEvent>;
   onTouchMove?: EventHandler<TouchEvent>;
+  onTouchCancel?: EventHandler<TouchEvent>;
   onInput?: EventHandler<Event>;
   onChange?: EventHandler<Event>;
   onSubmit?: EventHandler<SubmitEvent>;
   onReset?: EventHandler<Event>;
   onFocus?: EventHandler<FocusEvent>;
   onBlur?: EventHandler<FocusEvent>;
+  onFocusIn?: EventHandler<FocusEvent>;
+  onFocusOut?: EventHandler<FocusEvent>;
   onKeyDown?: EventHandler<KeyboardEvent>;
   onKeyUp?: EventHandler<KeyboardEvent>;
   onKeyPress?: EventHandler<KeyboardEvent>;
+  onDrag?: EventHandler<DragEvent>;
+  onDragStart?: EventHandler<DragEvent>;
+  onDragEnd?: EventHandler<DragEvent>;
+  onDragEnter?: EventHandler<DragEvent>;
+  onDragLeave?: EventHandler<DragEvent>;
+  onDragOver?: EventHandler<DragEvent>;
+  onDrop?: EventHandler<DragEvent>;
+  onCopy?: EventHandler<ClipboardEvent>;
+  onCut?: EventHandler<ClipboardEvent>;
+  onPaste?: EventHandler<ClipboardEvent>;
+  onAnimationStart?: EventHandler<AnimationEvent>;
+  onAnimationEnd?: EventHandler<AnimationEvent>;
+  onAnimationIteration?: EventHandler<AnimationEvent>;
+  onAnimationCancel?: EventHandler<AnimationEvent>;
+  onTransitionStart?: EventHandler<TransitionEvent>;
+  onTransitionRun?: EventHandler<TransitionEvent>;
+  onTransitionEnd?: EventHandler<TransitionEvent>;
+  onTransitionCancel?: EventHandler<TransitionEvent>;
   onScroll?: EventHandler<Event>;
   onWheel?: EventHandler<WheelEvent>;
   onClose?: EventHandler<Event>;

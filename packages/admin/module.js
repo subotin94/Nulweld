@@ -47,6 +47,7 @@ export const AdminModule = {
    *   maxBulkIds?: number,
    *   allowedOrigins?: string[],
    *   trustProxy?: boolean,
+   *   globalPrefix?: string,
    *   imports?: any[],
    *   global?: boolean,
    * }} [options]
@@ -99,6 +100,7 @@ export const AdminModule = {
       maxBulkIds: options.maxBulkIds,
       allowedOrigins: normalizedAllowedOrigins,
       trustProxy: Boolean(options.trustProxy),
+      globalPrefix: typeof options.globalPrefix === 'string' ? options.globalPrefix : undefined,
     };
 
     // Fail fast at config time if any resource or page config has invalid slugs, component URLs, or hidden PK
@@ -113,7 +115,9 @@ export const AdminModule = {
     normalizeAdminPages(normalizedOptions.pages);
 
     const adminController = createAdminController(normalizedOptions);
-    const pathSafetyMiddleware = createAdminPathSafetyMiddleware(normalizedOptions.path);
+    const pathSafetyMiddleware = createAdminPathSafetyMiddleware(normalizedOptions.path, {
+      globalPrefix: normalizedOptions.globalPrefix,
+    });
     const isGlobal = Boolean(options.global);
 
     return {

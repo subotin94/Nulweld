@@ -127,6 +127,8 @@ export class RcSlider extends Component {
       }
     }
 
+    const resolvedId = inputExtraProps.id ?? field?.forId;
+
     return h(
       'rc-slider',
       null,
@@ -179,11 +181,12 @@ export class RcSlider extends Component {
             'aria-valuenow': currentVal,
             'aria-valuetext': `${currentVal}${unit}`,
             'aria-labelledby':
-              !inputExtraProps['aria-label'] && !inputExtraProps['aria-labelledby'] && !inputExtraProps.id
+              !inputExtraProps['aria-label'] && !inputExtraProps['aria-labelledby'] && !resolvedId
                 ? field?.labelId
                 : undefined,
             'aria-describedby': field?.describedById,
             ...inputExtraProps,
+            id: resolvedId,
             class: 'rc-slider-input',
             type: 'range',
             min: minNum,

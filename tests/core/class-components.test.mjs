@@ -851,5 +851,41 @@ describe('@nulweld/web Class Components, Reactive Decorators, DI & jsx-runtime',
     const appWithDepA = createApp(() => h('div', null, 'ok')).provide(DepA, depA);
     const inhInst = appWithDepA.inject(InheritedCtorSvc);
     assert.strictEqual(inhInst.a, depA);
+
+    // Hardened hasExplicitClassConstructor edge cases:
+    // a) static constructor() is NOT an instance constructor -> still inherits BaseSvc DepA!
+    class StaticCtorSvc extends BaseSvc {
+      static constructor() {
+        return 'static-only';
+      }
+    }
+    assert.strictEqual(appWithDepA.inject(StaticCtorSvc).a, depA);
+
+    // b) field initializer calling constructor() / containing regex or nested template with "constructor()" -> still inherits DepA!
+    const constructor = () => 'val';
+    class FieldTrapSvc extends BaseSvc {
+      re = /constructor() {}/;
+      tmpl = `prefix ${{ k: 1 }} constructor() {}`;
+      // Literal non-method call expression to `constructor()`
+      x = constructor();
+      static check() {
+        return this.constructor();
+      }
+    }
+    const trapInst = appWithDepA.inject(FieldTrapSvc);
+    assert.strictEqual(trapInst.a, depA);
+    assert.equal(trapInst.x, 'val');
+
+    // c) regex literal containing } or " BEFORE a real explicit constructor -> still detects explicit constructor!
+    class RegexBeforeCtorSvc extends BaseSvc {
+      braceRe = /}/;
+      quoteRe = /"/;
+      tmplWithBrace = `${{ nested: `a}b` }}`;
+      constructor(re = /[)]/, t = `${{ a: 1 }}`) {
+        super(`regex-ok:${re.source}:${t}`);
+      }
+    }
+    const regexInst = appNoDepA.inject(RegexBeforeCtorSvc);
+    assert.equal(regexInst.a, 'regex-ok:[)]:[object Object]');
   });
 });

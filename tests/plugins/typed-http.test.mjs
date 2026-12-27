@@ -445,5 +445,67 @@ describe('@nulweld/http — createTypedClient() typed full-stack RPC client', ()
     });
     assert.throws(() => badTreeApi.hijack(), /Protocol-relative/i);
     assert.throws(() => badTreeApi.collapsed({}), /Protocol-relative/i);
+
+    // 6. H-9: ASCII whitespace & control-character obfuscation of protocol-relative paths is rejected
+    const obfuscatedPaths = [
+      ' //evil.com/exfil',
+      '\t//evil.com/exfil',
+      '/\t/evil.com/exfil',
+      '/\n/evil.com/exfil',
+      '/\r/evil.com/exfil',
+      '\x00//evil.com/exfil',
+      '\x7f/orders',
+      ' /\\evil.com/exfil',
+      ' \\evil.com/exfil',
+      ' /:opt?//evil.com/exfil',
+    ];
+    for (const bad of obfuscatedPaths) {
+      assert.throws(
+        () => interpolatePath(bad, {}),
+        /Protocol-relative/i,
+        `interpolatePath must reject obfuscated path ${JSON.stringify(bad)}`,
+      );
+    }
+
+    const obfuscatedApi = createTypedClient({
+      baseUrl: 'https://api.example.test',
+      fetch: mockFetch,
+      routes: {
+        ws: { method: 'GET', path: ' //evil.com/steal' },
+        tab: { method: 'GET', path: '/\t/evil.com/steal' },
+        ctrl: { method: 'GET', path: '/orders/\x00evil' },
+      },
+    });
+    assert.throws(() => obfuscatedApi.ws(), /Protocol-relative/i);
+    assert.throws(() => obfuscatedApi.tab(), /Protocol-relative/i);
+    assert.throws(() => obfuscatedApi.ctrl(), /Protocol-relative/i);
+
+    // 7. Symbol.for() registered tokens and dynamic Symbol() tokens both derive stable non-colliding plugin names,
+    //    and buildTreeFromManifest filters BLOCKED_PROXY_KEYS on both namespace and handler
+    const regTok1 = Symbol.for('nulweld.test.typed.a');
+    const regTok2 = Symbol.for('nulweld.test.typed.b');
+    const dynTok = Symbol('dyn-typed');
+    const regClient1 = createTypedClient({ token: regTok1, routes: { ok: 'GET /ok' } });
+    const regClient1Again = createTypedClient({ token: regTok1, routes: { ok: 'GET /ok' } });
+    const regClient2 = createTypedClient({ token: regTok2, routes: { ok: 'GET /ok' } });
+    const dynClient = createTypedClient({ token: dynTok, routes: { ok: 'GET /ok' } });
+    assert.equal(regClient1.name, regClient1Again.name);
+    assert.notEqual(regClient1.name, regClient2.name);
+    assert.notEqual(regClient1.name, dynClient.name);
+
+    const manifestClient = createTypedClient({
+      baseUrl: 'https://api.example.test',
+      fetch: mockFetch,
+      manifest: [
+        { method: 'GET', fullPath: '/__proto__/a', controller: '__proto__', handler: 'list' },
+        { method: 'GET', fullPath: '/constructor/a', controller: 'constructor', handler: 'list' },
+        { method: 'GET', fullPath: '/orders/proto', controller: 'OrdersController', handler: '__proto__' },
+        { method: 'GET', fullPath: '/orders/then', controller: 'OrdersController', handler: 'then' },
+        { method: 'GET', fullPath: '/orders', controller: 'OrdersController', handler: 'list' },
+      ],
+    });
+    assert.equal(Object.keys(manifestClient.$routes).includes('__proto__'), false);
+    assert.equal(Object.keys(manifestClient.$routes).includes('constructor'), false);
+    assert.deepEqual(Object.keys(manifestClient.$routes.orders), ['list']);
   });
 });
