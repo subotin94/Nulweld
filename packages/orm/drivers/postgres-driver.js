@@ -95,6 +95,7 @@ export class PostgresError extends Error {
  * @typedef {object} PostgresDriverConfig
  * @property {string} host
  * @property {number} port
+ * @property {string} [socketPath]
  * @property {string} user
  * @property {string} password
  * @property {string} database
@@ -106,9 +107,51 @@ export class PostgresError extends Error {
  * @property {number} idleTimeoutMs
  * @property {number} acquireTimeoutMs
  * @property {number} connectTimeoutMs
+ * @property {number} cancelGraceMs
  * @property {boolean} keepAlive
  * @property {Record<number, (raw: Buffer, formatCode: number) => any>} [typeParsers]
  */
+
+/**
+ * Redact embedded credentials (`user:pass@`) from a connection URI before formatting error messages.
+ * @param {unknown} uri
+ * @returns {string}
+ */
+function redactConnectionUri(uri) {
+  return String(uri).replace(/:\/\/[^@]*@/g, '://***@');
+}
+
+/**
+ * Validate a finite integer option within `[minVal, maxVal]`.
+ * @param {string} name
+ * @param {unknown} val
+ * @param {number} minVal
+ * @param {number} [maxVal]
+ * @returns {number}
+ */
+function requireFiniteInt(name, val, minVal, maxVal = Number.MAX_SAFE_INTEGER) {
+  const n = Number(val);
+  if (typeof val === 'boolean' || !Number.isFinite(n) || !Number.isInteger(n) || n < minVal || n > maxVal) {
+    throw new RangeError(`Invalid PostgreSQL option "${name}": ${val}`);
+  }
+  return n;
+}
+
+/**
+ * Validate a finite numeric option within `[minVal, maxVal]`.
+ * @param {string} name
+ * @param {unknown} val
+ * @param {number} minVal
+ * @param {number} [maxVal]
+ * @returns {number}
+ */
+function requireFiniteNumber(name, val, minVal, maxVal = Number.MAX_SAFE_INTEGER) {
+  const n = Number(val);
+  if (typeof val === 'boolean' || !Number.isFinite(n) || n < minVal || n > maxVal) {
+    throw new RangeError(`Invalid PostgreSQL option "${name}": ${val}`);
+  }
+  return n;
+}
 
 /**
  * Parse a `postgres://` or `postgresql://` connection string into config fields.
@@ -116,13 +159,24 @@ export class PostgresError extends Error {
  * @returns {Partial<PostgresDriverConfig>}
  */
 export function parsePostgresConnectionString(uri) {
-  const url = new URL(uri);
+  /** @type {URL} */
+  let url;
+  try {
+    url = new URL(uri);
+  } catch {
+    throw new TypeError(`Invalid PostgreSQL connection URL: ${redactConnectionUri(uri)}`);
+  }
   if (url.protocol !== 'postgres:' && url.protocol !== 'postgresql:') {
     throw new Error(`Unsupported PostgreSQL connection URL protocol: ${url.protocol}`);
   }
   /** @type {Partial<PostgresDriverConfig>} */
   const out = {};
-  if (url.hostname) out.host = url.hostname;
+  if (url.hostname) {
+    out.host =
+      url.hostname.startsWith('[') && url.hostname.endsWith(']')
+        ? url.hostname.slice(1, -1)
+        : url.hostname;
+  }
   if (url.port) {
     const parsedPort = Number.parseInt(url.port, 10);
     if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
@@ -137,7 +191,7 @@ export function parsePostgresConnectionString(uri) {
 
   const sslmode = url.searchParams.get('sslmode');
   const sslParam = url.searchParams.get('ssl');
-  if (sslmode) {
+  if (sslmode !== null) {
     const mode = sslmode.toLowerCase();
     if (mode === 'disable') {
       out.sslMode = false;
@@ -150,13 +204,18 @@ export function parsePostgresConnectionString(uri) {
     } else if (mode === 'verify-ca' || mode === 'verify-full') {
       out.sslMode = 'require';
       out.sslOptions = { rejectUnauthorized: true };
+    } else {
+      throw new Error(`Unsupported PostgreSQL sslmode value: ${sslmode}`);
     }
   } else if (sslParam !== null) {
-    if (sslParam === 'true' || sslParam === '1') {
+    const v = sslParam.toLowerCase();
+    if (v === 'true' || v === '1') {
       out.sslMode = 'require';
       out.sslOptions = { rejectUnauthorized: true };
-    } else if (sslParam === 'false' || sslParam === '0') {
+    } else if (v === 'false' || v === '0') {
       out.sslMode = false;
+    } else {
+      throw new Error(`Unsupported PostgreSQL ssl parameter value: ${sslParam}`);
     }
   }
 
@@ -206,17 +265,31 @@ function normalizeConfig(options = {}) {
     sslMode = false;
     sslOptions = {};
   } else if (opts.ssl && typeof opts.ssl === 'object') {
+    if (opts.ssl.mode !== undefined && opts.ssl.mode !== 'prefer' && opts.ssl.mode !== 'require') {
+      throw new Error(`Unsupported PostgreSQL ssl.mode value: ${opts.ssl.mode}`);
+    }
     sslMode = opts.ssl.mode === 'prefer' ? 'prefer' : 'require';
-    sslOptions = { ...sslOptions, ...opts.ssl };
+    sslOptions = {
+      ...sslOptions,
+      ...opts.ssl,
+      rejectUnauthorized: opts.ssl.rejectUnauthorized !== undefined ? opts.ssl.rejectUnauthorized : true,
+    };
     delete sslOptions.mode;
   }
 
-  const max = Math.max(1, Number(opts.max ?? pool.max ?? parsed.max ?? 10));
-  const min = Math.max(0, Math.min(max, Number(opts.min ?? pool.min ?? parsed.min ?? 0)));
+  const port = requireFiniteInt('port', opts.port ?? parsed.port ?? 5432, 1, 65535);
+  const max = requireFiniteInt('max', opts.max ?? pool.max ?? parsed.max ?? 10, 1);
+  const rawMin = requireFiniteInt('min', opts.min ?? pool.min ?? parsed.min ?? 0, 0);
+  const min = Math.min(max, rawMin);
+  const idleTimeoutMs = requireFiniteNumber('idleTimeoutMs', opts.idleTimeoutMs ?? pool.idleTimeoutMs ?? 30_000, 0);
+  const acquireTimeoutMs = requireFiniteNumber('acquireTimeoutMs', opts.acquireTimeoutMs ?? pool.acquireTimeoutMs ?? 10_000, 1);
+  const connectTimeoutMs = requireFiniteNumber('connectTimeoutMs', opts.connectTimeoutMs ?? parsed.connectTimeoutMs ?? 10_000, 1);
+  const cancelGraceMs = requireFiniteNumber('cancelGraceMs', opts.cancelGraceMs ?? 2_000, 1);
 
   return {
     host: String(opts.host ?? parsed.host ?? '127.0.0.1'),
-    port: Number(opts.port ?? parsed.port ?? 5432),
+    port,
+    socketPath: opts.socketPath ? String(opts.socketPath) : undefined,
     user: String(opts.user ?? opts.username ?? parsed.user ?? 'postgres'),
     password: String(opts.password ?? parsed.password ?? ''),
     database: String(opts.database ?? parsed.database ?? opts.user ?? opts.username ?? parsed.user ?? 'postgres'),
@@ -225,9 +298,10 @@ function normalizeConfig(options = {}) {
     sslOptions,
     min,
     max,
-    idleTimeoutMs: Math.max(0, Number(opts.idleTimeoutMs ?? pool.idleTimeoutMs ?? 30_000)),
-    acquireTimeoutMs: Math.max(1, Number(opts.acquireTimeoutMs ?? pool.acquireTimeoutMs ?? 10_000)),
-    connectTimeoutMs: Math.max(1, Number(opts.connectTimeoutMs ?? parsed.connectTimeoutMs ?? 10_000)),
+    idleTimeoutMs,
+    acquireTimeoutMs,
+    connectTimeoutMs,
+    cancelGraceMs,
     keepAlive: opts.keepAlive !== false,
     typeParsers: opts.typeParsers,
   };
@@ -271,18 +345,47 @@ function xorBuffers(a, b) {
 }
 
 /**
- * Parse comma-separated `k=v` SCRAM attributes.
+ * Strictly decode canonical base64, rejecting invalid characters or non-canonical padding.
+ * @param {string} b64
+ * @returns {Buffer | null}
+ */
+function decodeStrictBase64(b64) {
+  if (typeof b64 !== 'string' || b64.length === 0 || b64.length % 4 !== 0) {
+    return null;
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+    return null;
+  }
+  const buf = Buffer.from(b64, 'base64');
+  if (buf.toString('base64') !== b64) {
+    return null;
+  }
+  return buf;
+}
+
+/**
+ * Parse comma-separated `k=v` SCRAM attributes strictly (RFC 5802).
+ * Rejects mandatory extensions (`m=`), duplicate keys, and malformed attributes.
  * @param {string} msg
  * @returns {Record<string, string>}
  */
 function parseScramAttributes(msg) {
   /** @type {Record<string, string>} */
   const out = Object.create(null);
+  if (!msg) return out;
   for (const part of msg.split(',')) {
     const eq = part.indexOf('=');
-    if (eq > 0) {
-      out[part.slice(0, eq)] = part.slice(eq + 1);
+    if (eq !== 1 || !/^[A-Za-z]$/.test(part[0])) {
+      throw new Error(`Malformed SCRAM-SHA-256 attribute: ${part}`);
     }
+    const key = part[0];
+    if (key === 'm') {
+      throw new Error('SCRAM-SHA-256 mandatory extension (m=) is not supported');
+    }
+    if (Object.prototype.hasOwnProperty.call(out, key)) {
+      throw new Error(`Duplicate SCRAM-SHA-256 attribute: ${key}`);
+    }
+    out[key] = part.slice(2);
   }
   return out;
 }
@@ -369,6 +472,7 @@ function decodeBinaryUuid(buf) {
 
 /**
  * Parse a PostgreSQL `date`, `timestamp`, or `timestamptz` string into a JS `Date`.
+ * Supports years < 100, `BC` suffixes, and sub-minute LMT timezone offsets (`+HH:MM:SS`).
  * @param {string} str
  * @param {boolean} isDateOnly
  * @returns {Date | number}
@@ -376,39 +480,61 @@ function decodeBinaryUuid(buf) {
 function decodePgDate(str, isDateOnly) {
   if (str === 'infinity') return Infinity;
   if (str === '-infinity') return -Infinity;
-  if (isDateOnly) {
-    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(str);
-    if (m) {
-      return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
-    }
+
+  let s = str.trim();
+  let isBc = false;
+  if (/\s+BC$/i.test(s)) {
+    isBc = true;
+    s = s.replace(/\s+BC$/i, '');
+  }
+
+  const m =
+    /^(\d{1,6})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?)?(?:(Z)|([+-])(\d{2})(?::?(\d{2})(?::(\d{2}))?)?)?$/i.exec(
+      s
+    );
+  if (!m) {
     return new Date(str);
   }
-  // Normalize space separator to 'T'
-  let iso = str.replace(' ', 'T');
-  // Truncate sub-millisecond fractional digits (e.g. .123456 -> .123)
-  iso = iso.replace(/(\.\d{3})\d+/, '$1');
-  // Normalize short timezone offsets like +00 or -05 to +00:00 / -05:00
-  if (/[+-]\d{2}$/.test(iso)) {
-    iso += ':00';
-  } else if (/[+-]\d{4}$/.test(iso)) {
-    iso = iso.slice(0, -2) + ':' + iso.slice(-2);
-  } else if (!/(Z|[+-]\d{2}:\d{2})$/i.test(iso)) {
-    // Timestamp without time zone: interpret consistently as UTC
-    iso += 'Z';
+
+  let year = Number(m[1]);
+  if (isBc) {
+    year = 1 - year;
   }
-  return new Date(iso);
+  const month = Number(m[2]) - 1;
+  const day = Number(m[3]);
+  const hour = isDateOnly || !m[4] ? 0 : Number(m[4]);
+  const min = isDateOnly || !m[5] ? 0 : Number(m[5]);
+  const sec = isDateOnly || !m[6] ? 0 : Number(m[6]);
+  const ms = isDateOnly || !m[7] ? 0 : Number(m[7].padEnd(3, '0').slice(0, 3));
+
+  const d = new Date(0);
+  d.setUTCFullYear(year, month, day);
+  d.setUTCHours(hour, min, sec, ms);
+
+  if (!isDateOnly && m[9]) {
+    const sign = m[9] === '-' ? -1 : 1;
+    const tzH = Number(m[10]);
+    const tzM = m[11] ? Number(m[11]) : 0;
+    const tzS = m[12] ? Number(m[12]) : 0;
+    const offsetMs = sign * (tzH * 3600 + tzM * 60 + tzS) * 1000;
+    d.setTime(d.getTime() - offsetMs);
+  }
+  return d;
 }
 
+const MAX_PG_ARRAY_DEPTH = 64;
+
 /**
- * Parse a PostgreSQL 1D array text literal (e.g. `{1,2,NULL,4}` or `{"a,b","c\"d",NULL}`).
+ * Parse a PostgreSQL 1D or multi-dimensional nested array text literal
+ * (e.g. `{1,2,NULL,4}`, `{"a,b","c\"d",NULL}`, or `{{1,2},{3,NULL}}`).
  * @template T
  * @param {string} text
  * @param {(item: string) => T} parseElem
- * @returns {(T | null)[]}
+ * @returns {any[]}
  */
 export function parsePgArray(text, parseElem) {
   let src = text;
-  // Strip optional explicit lower-bound prefix like `[1:3]={...}`
+  // Strip optional explicit lower-bound prefix like `[1:3]={...}` or `[1:2][1:3]={{...}}`
   if (src.startsWith('[')) {
     const eqIdx = src.indexOf('=');
     if (eqIdx !== -1) src = src.slice(eqIdx + 1);
@@ -416,47 +542,91 @@ export function parsePgArray(text, parseElem) {
   if (!src.startsWith('{') || !src.endsWith('}')) {
     throw new Error(`Invalid PostgreSQL array literal: ${text}`);
   }
-  const inner = src.slice(1, -1);
-  if (inner.length === 0) return [];
 
-  /** @type {(T | null)[]} */
-  const out = [];
-  let i = 0;
-  while (i < inner.length) {
-    if (inner[i] === '"') {
-      i++; // opening quote
-      let val = '';
-      while (i < inner.length) {
-        const ch = inner[i];
-        if (ch === '\\') {
-          i++;
-          if (i < inner.length) val += inner[i];
-          i++;
-        } else if (ch === '"') {
-          i++; // closing quote
-          break;
+  /**
+   * @param {number} pos
+   * @param {number} depth
+   * @returns {{ value: any[], nextPos: number }}
+   */
+  const parseLevel = (pos, depth) => {
+    if (depth > MAX_PG_ARRAY_DEPTH) {
+      throw new Error('PostgreSQL array nesting depth exceeded maximum limit');
+    }
+    if (src[pos] !== '{') {
+      throw new Error(`Invalid PostgreSQL array literal: ${text}`);
+    }
+    pos++; // skip '{'
+    /** @type {any[]} */
+    const out = [];
+    if (src[pos] === '}') {
+      return { value: out, nextPos: pos + 1 };
+    }
+
+    while (pos < src.length) {
+      if (src[pos] === '{') {
+        const sub = parseLevel(pos, depth + 1);
+        out.push(sub.value);
+        pos = sub.nextPos;
+      } else if (src[pos] === '"') {
+        pos++; // opening quote
+        let val = '';
+        let closed = false;
+        while (pos < src.length) {
+          const ch = src[pos];
+          if (ch === '\\') {
+            pos++;
+            if (pos >= src.length) {
+              throw new Error(`Invalid PostgreSQL array literal: ${text}`);
+            }
+            val += src[pos++];
+          } else if (ch === '"') {
+            pos++; // closing quote
+            closed = true;
+            break;
+          } else {
+            val += ch;
+            pos++;
+          }
+        }
+        if (!closed) {
+          throw new Error(`Invalid PostgreSQL array literal: ${text}`);
+        }
+        out.push(parseElem(val));
+      } else {
+        const start = pos;
+        while (pos < src.length && src[pos] !== ',' && src[pos] !== '}') {
+          pos++;
+        }
+        const token = src.slice(start, pos);
+        if (token.length === 0) {
+          throw new Error(`Invalid PostgreSQL array literal: ${text}`);
+        }
+        if (token.toUpperCase() === 'NULL') {
+          out.push(null);
         } else {
-          val += ch;
-          i++;
+          out.push(parseElem(token));
         }
       }
-      out.push(parseElem(val));
-      if (inner[i] === ',') i++;
-    } else {
-      let start = i;
-      while (i < inner.length && inner[i] !== ',') {
-        i++;
-      }
-      const token = inner.slice(start, i);
-      if (token.toUpperCase() === 'NULL') {
-        out.push(null);
+
+      if (src[pos] === ',') {
+        pos++;
+        if (pos >= src.length || src[pos] === '}') {
+          throw new Error(`Invalid PostgreSQL array literal: ${text}`);
+        }
+      } else if (src[pos] === '}') {
+        return { value: out, nextPos: pos + 1 };
       } else {
-        out.push(parseElem(token));
+        throw new Error(`Invalid PostgreSQL array literal: ${text}`);
       }
-      if (inner[i] === ',') i++;
     }
+    throw new Error(`Invalid PostgreSQL array literal: ${text}`);
+  };
+
+  const parsed = parseLevel(0, 0);
+  if (parsed.nextPos !== src.length) {
+    throw new Error(`Invalid PostgreSQL array literal: ${text}`);
   }
-  return out;
+  return parsed.value;
 }
 
 /**
@@ -567,13 +737,31 @@ export function decodePgValue(oid, raw, formatCode, customParsers) {
 // ---------------------------------------------------------------------------
 
 /**
- * Format a JS array into a PostgreSQL 1D array text literal.
+ * Recursively check whether an array contains any plain non-Array/non-Date object element.
+ * @param {any[]} arr
+ * @returns {boolean}
+ */
+function containsPlainObject(arr) {
+  for (const item of arr) {
+    if (item === null || item === undefined || item instanceof Date) continue;
+    if (Array.isArray(item)) {
+      if (containsPlainObject(item)) return true;
+    } else if (typeof item === 'object') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Format a JS array (1D or nested multidimensional) into a PostgreSQL array text literal.
  * @param {any[]} arr
  * @returns {string}
  */
 function formatPgArrayParam(arr) {
   const parts = arr.map((item) => {
     if (item === null || item === undefined) return 'NULL';
+    if (Array.isArray(item)) return formatPgArrayParam(item);
     if (item instanceof Date) return '"' + item.toISOString() + '"';
     if (typeof item === 'boolean') return item ? 'true' : 'false';
     if (typeof item === 'number' || typeof item === 'bigint') return String(item);
@@ -614,10 +802,7 @@ function encodePgParameter(value) {
     return { isNull: false, oid: 0, format: 0, bytes: Buffer.from(value.toISOString(), 'utf8') };
   }
   if (Array.isArray(value)) {
-    const hasPlainObject = value.some(
-      (item) => item !== null && typeof item === 'object' && !(item instanceof Date)
-    );
-    const encoded = hasPlainObject ? JSON.stringify(value) : formatPgArrayParam(value);
+    const encoded = containsPlainObject(value) ? JSON.stringify(value) : formatPgArrayParam(value);
     return { isNull: false, oid: 0, format: 0, bytes: Buffer.from(encoded, 'utf8') };
   }
   if (typeof value === 'object') {
@@ -652,6 +837,12 @@ function buildMessage(typeByte, chunks) {
  * @returns {Buffer}
  */
 function cstring(str) {
+  if (typeof str !== 'string') {
+    throw new TypeError('PostgreSQL wire string must be a string');
+  }
+  if (str.includes('\0')) {
+    throw new TypeError('PostgreSQL wire string must not contain NUL (\\0) bytes');
+  }
   const strBuf = Buffer.from(str, 'utf8');
   const out = Buffer.allocUnsafe(strBuf.length + 1);
   strBuf.copy(out, 0);
@@ -955,6 +1146,133 @@ function toAbortError(signal) {
 // Single Wire Connection (`PostgresWireClient`) + Pool Wrapper (`PostgresConnection`)
 // ---------------------------------------------------------------------------
 
+const FALLBACK_ERROR_HANDLER = Symbol('pgFallbackError');
+
+/**
+ * O(1)-append chunk queue eliminating O(N²) `Buffer.concat` reallocations across fragmented reads.
+ */
+class ByteQueue {
+  constructor() {
+    /** @type {Buffer[]} */
+    this._chunks = [];
+    this._head = 0;
+    this._offset = 0;
+    this.length = 0;
+  }
+
+  /** @param {Buffer} chunk */
+  push(chunk) {
+    if (!chunk || chunk.length === 0) return;
+    this._chunks.push(chunk);
+    this.length += chunk.length;
+  }
+
+  /**
+   * Copy `n` bytes from the front of the queue without consuming them.
+   * Caller must ensure `this.length >= n`.
+   * @param {Buffer} target
+   * @param {number} n
+   */
+  peekInto(target, n) {
+    let written = 0;
+    let idx = this._head;
+    let off = this._offset;
+    while (written < n) {
+      const c = this._chunks[idx];
+      const take = Math.min(c.length - off, n - written);
+      c.copy(target, written, off, off + take);
+      written += take;
+      idx++;
+      off = 0;
+    }
+  }
+
+  /**
+   * Consume and return `n` bytes from the front of the queue.
+   * @param {number} n
+   * @returns {Buffer}
+   */
+  consume(n) {
+    if (n === 0) return Buffer.alloc(0);
+    const first = this._chunks[this._head];
+    if (first.length - this._offset >= n) {
+      const slice = first.subarray(this._offset, this._offset + n);
+      this._offset += n;
+      this.length -= n;
+      if (this._offset === first.length) {
+        this._chunks[this._head] = /** @type {any} */ (undefined);
+        this._head++;
+        this._offset = 0;
+        this._compact();
+      }
+      return slice;
+    }
+    const out = Buffer.allocUnsafe(n);
+    let written = 0;
+    while (written < n) {
+      const c = this._chunks[this._head];
+      const take = Math.min(c.length - this._offset, n - written);
+      c.copy(out, written, this._offset, this._offset + take);
+      written += take;
+      this._offset += take;
+      this.length -= take;
+      if (this._offset === c.length) {
+        this._chunks[this._head] = /** @type {any} */ (undefined);
+        this._head++;
+        this._offset = 0;
+      }
+    }
+    this._compact();
+    return out;
+  }
+
+  clear() {
+    this._chunks = [];
+    this._head = 0;
+    this._offset = 0;
+    this.length = 0;
+  }
+
+  _compact() {
+    if (this._head >= this._chunks.length) {
+      this._chunks = [];
+      this._head = 0;
+      this._offset = 0;
+    } else if (this._head > 64 && this._head * 2 >= this._chunks.length) {
+      this._chunks = this._chunks.slice(this._head);
+      this._head = 0;
+    }
+  }
+}
+
+/**
+ * Attach a persistent fallback `'error'` listener on a socket if not already present.
+ * @param {net.Socket | tls.TLSSocket} sock
+ * @param {(err: Error) => void} [onErr]
+ */
+function ensureFallbackErrorListener(sock, onErr) {
+  const existing = /** @type {any} */ (sock)[FALLBACK_ERROR_HANDLER];
+  if (existing) return;
+  /** @param {Error} err */
+  const handler = (err) => {
+    if (onErr) onErr(err);
+  };
+  /** @type {any} */ (sock)[FALLBACK_ERROR_HANDLER] = handler;
+  sock.on('error', handler);
+}
+
+/**
+ * Remove the temporary fallback `'error'` listener once permanent error listeners are attached.
+ * @param {net.Socket | tls.TLSSocket} sock
+ */
+function removeFallbackErrorListener(sock) {
+  const existing = /** @type {any} */ (sock)[FALLBACK_ERROR_HANDLER];
+  if (existing) {
+    sock.removeListener('error', existing);
+    delete /** @type {any} */ (sock)[FALLBACK_ERROR_HANDLER];
+  }
+}
+
 /**
  * Low-level single PostgreSQL v3.0 TCP/TLS wire connection.
  */
@@ -980,17 +1298,20 @@ class PostgresWireClient extends EventEmitter {
     /** @type {Map<string, string>} */
     this.serverParams = new Map();
 
-    // Streaming frame buffer
-    /** @type {Buffer} */
-    this._recvBuf = Buffer.alloc(0);
-    this._recvOffset = 0;
+    // Streaming frame buffer (chunk queue avoids O(N²) concat)
+    this._recvQueue = new ByteQueue();
+    this._headerBuf = Buffer.allocUnsafe(5);
+
+    // Track in-flight connect/TLS sockets so terminate() aborts handshakes immediately
+    /** @type {Set<net.Socket | tls.TLSSocket>} */
+    this._connectingSockets = new Set();
 
     // Startup handshake state
-    /** @type {{ resolve: () => void, reject: (err: Error) => void, scram: any } | null} */
+    /** @type {{ resolve: () => void, reject: (err: Error) => void, scram: any, authOk: boolean } | null} */
     this._startup = null;
 
     // Serialized query queue
-    /** @type {Array<{ sql: string, params: any[], opts?: QueryOptions, resolve: (r: QueryResult) => void, reject: (e: Error) => void }>} */
+    /** @type {Array<{ sql: string, params: any[], opts?: QueryOptions, resolve: (r: QueryResult) => void, reject: (e: Error) => void, cleanupQueuedAbort?: () => void }>} */
     this._queue = [];
     /** @type {{ fields: PostgresFieldInfo[], rows: Record<string, any>[], commandTag: string | null, error: Error | null, resolve: (r: QueryResult) => void, reject: (e: Error) => void, cleanupSignal?: () => void } | null} */
     this._active = null;
@@ -1003,38 +1324,59 @@ class PostgresWireClient extends EventEmitter {
   async connect() {
     const cfg = this.config;
     let timedOut = false;
+    /** @type {Error | null} */
+    let handoffError = null;
     /** @type {net.Socket | null} */
     let rawSocket = null;
     /** @type {tls.TLSSocket | null} */
     let activeTlsSocket = null;
     const timeoutErr = new Error(`PostgreSQL connection timed out after ${cfg.connectTimeoutMs}ms`);
+    const recordHandoffError = (/** @type {Error} */ err) => {
+      if (!handoffError) handoffError = err;
+    };
     const connectTimer = setTimeout(() => {
       timedOut = true;
       this.broken = true;
       this.closed = true;
       this._failPending(timeoutErr);
-      if (activeTlsSocket && !activeTlsSocket.destroyed) activeTlsSocket.destroy(timeoutErr);
-      if (this.socket && !this.socket.destroyed) this.socket.destroy(timeoutErr);
-      if (rawSocket && !rawSocket.destroyed) rawSocket.destroy(timeoutErr);
+      if (activeTlsSocket && !activeTlsSocket.destroyed) activeTlsSocket.destroy();
+      if (this.socket && !this.socket.destroyed) this.socket.destroy();
+      if (rawSocket && !rawSocket.destroyed) rawSocket.destroy();
     }, cfg.connectTimeoutMs);
     if (typeof connectTimer.unref === 'function') connectTimer.unref();
 
     try {
       rawSocket = await this._openTcpSocket((s) => {
         rawSocket = s;
+        this._connectingSockets.add(s);
+        ensureFallbackErrorListener(s, recordHandoffError);
       });
       if (timedOut) throw timeoutErr;
+      if (this.closed) throw new Error('PostgreSQL connection closed');
+      if (handoffError) throw handoffError;
 
       if (cfg.sslMode) {
         const accepted = await this._negotiateSsl(rawSocket);
         if (timedOut) throw timeoutErr;
+        if (this.closed) throw new Error('PostgreSQL connection closed');
+        if (handoffError) throw handoffError;
         if (accepted) {
           const tlsSock = await this._upgradeTls(rawSocket, (ts) => {
             activeTlsSocket = ts;
+            this._connectingSockets.add(ts);
+            ensureFallbackErrorListener(ts, recordHandoffError);
           });
           if (timedOut) {
             tlsSock.destroy();
             throw timeoutErr;
+          }
+          if (this.closed) {
+            tlsSock.destroy();
+            throw new Error('PostgreSQL connection closed');
+          }
+          if (handoffError) {
+            tlsSock.destroy();
+            throw handoffError;
           }
           this.socket = tlsSock;
           this.isTls = true;
@@ -1047,14 +1389,28 @@ class PostgresWireClient extends EventEmitter {
         this.socket = rawSocket;
       }
 
+      if (this.socket.destroyed) {
+        throw handoffError || new Error('PostgreSQL socket destroyed during handshake');
+      }
+
       this._attachSocketListeners(this.socket);
+      removeFallbackErrorListener(this.socket);
+      // Keep a no-op error listener on rawSocket if wrapped in TLS so late underlying errors never crash Node
+      if (this.isTls && rawSocket) {
+        removeFallbackErrorListener(rawSocket);
+        ensureFallbackErrorListener(rawSocket);
+      }
 
       await new Promise((resolve, reject) => {
         if (timedOut) {
           reject(timeoutErr);
           return;
         }
-        this._startup = { resolve: () => resolve(undefined), reject, scram: null };
+        if (this.closed || this.broken) {
+          reject(new Error('PostgreSQL connection closed'));
+          return;
+        }
+        this._startup = { resolve: () => resolve(undefined), reject, scram: null, authOk: false };
         const startupMsg = buildStartupMessage(cfg);
         /** @type {net.Socket} */ (this.socket).write(startupMsg);
       });
@@ -1071,6 +1427,8 @@ class PostgresWireClient extends EventEmitter {
       throw finalErr;
     } finally {
       clearTimeout(connectTimer);
+      if (rawSocket) this._connectingSockets.delete(rawSocket);
+      if (activeTlsSocket) this._connectingSockets.delete(activeTlsSocket);
     }
   }
 
@@ -1082,8 +1440,11 @@ class PostgresWireClient extends EventEmitter {
   _openTcpSocket(onSocket, timeoutMs) {
     const cfg = this.config;
     return new Promise((resolve, reject) => {
-      const sock = net.createConnection({ host: cfg.host, port: cfg.port });
+      const sock = cfg.socketPath
+        ? net.createConnection({ path: cfg.socketPath })
+        : net.createConnection({ host: cfg.host, port: cfg.port });
       if (onSocket) onSocket(sock);
+      ensureFallbackErrorListener(sock);
       let settled = false;
       /** @type {ReturnType<typeof setTimeout> | null} */
       let timer = null;
@@ -1108,8 +1469,10 @@ class PostgresWireClient extends EventEmitter {
         if (settled) return;
         settled = true;
         cleanup();
-        if (cfg.keepAlive) sock.setKeepAlive(true);
-        sock.setNoDelay(true);
+        if (!cfg.socketPath) {
+          if (cfg.keepAlive) sock.setKeepAlive(true);
+          sock.setNoDelay(true);
+        }
         resolve(sock);
       };
 
@@ -1196,11 +1559,12 @@ class PostgresWireClient extends EventEmitter {
       let settled = false;
       const tlsOpts = {
         socket: rawSocket,
-        servername: net.isIP(cfg.host) ? undefined : cfg.host,
+        servername: cfg.socketPath || net.isIP(cfg.host) ? undefined : cfg.host,
         ...cfg.sslOptions,
       };
       const tlsSock = tls.connect(tlsOpts);
       if (onTlsSocket) onTlsSocket(tlsSock);
+      ensureFallbackErrorListener(tlsSock);
 
       const onSecure = () => {
         if (settled) return;
@@ -1257,28 +1621,22 @@ class PostgresWireClient extends EventEmitter {
    * @param {Buffer} chunk
    */
   _onData(chunk) {
-    if (this._recvOffset === this._recvBuf.length) {
-      this._recvBuf = chunk;
-      this._recvOffset = 0;
-    } else {
-      const remaining = this._recvBuf.subarray(this._recvOffset);
-      this._recvBuf = Buffer.concat([remaining, chunk]);
-      this._recvOffset = 0;
-    }
+    this._recvQueue.push(chunk);
 
-    while (this._recvBuf.length - this._recvOffset >= 5) {
-      const type = this._recvBuf[this._recvOffset];
-      const msgLen = this._recvBuf.readInt32BE(this._recvOffset + 1);
+    while (this._recvQueue.length >= 5) {
+      this._recvQueue.peekInto(this._headerBuf, 5);
+      const type = this._headerBuf[0];
+      const msgLen = this._headerBuf.readInt32BE(1);
       if (msgLen < 4 || msgLen > MAX_MESSAGE_BYTES) {
         this._handleSocketFailure(new Error(`Invalid PostgreSQL message length: ${msgLen}`));
         return;
       }
       const totalLen = 1 + msgLen;
-      if (this._recvBuf.length - this._recvOffset < totalLen) {
+      if (this._recvQueue.length < totalLen) {
         break;
       }
-      const payload = this._recvBuf.subarray(this._recvOffset + 5, this._recvOffset + totalLen);
-      this._recvOffset += totalLen;
+      const frame = this._recvQueue.consume(totalLen);
+      const payload = frame.subarray(5);
       try {
         this._dispatchMessage(type, payload);
       } catch (err) {
@@ -1286,16 +1644,6 @@ class PostgresWireClient extends EventEmitter {
         return;
       }
       if (this.broken || this.closed) return;
-    }
-
-    if (this._recvOffset > 0) {
-      if (this._recvOffset === this._recvBuf.length) {
-        this._recvBuf = Buffer.alloc(0);
-        this._recvOffset = 0;
-      } else if (this._recvOffset > 65536) {
-        this._recvBuf = Buffer.from(this._recvBuf.subarray(this._recvOffset));
-        this._recvOffset = 0;
-      }
     }
   }
 
@@ -1336,6 +1684,12 @@ class PostgresWireClient extends EventEmitter {
         if (this._startup) {
           const st = this._startup;
           this._startup = null;
+          if (!st.authOk) {
+            const err = new Error('PostgreSQL protocol violation: ReadyForQuery received before AuthenticationOk');
+            this._handleSocketFailure(err);
+            st.reject(err);
+            return;
+          }
           if (st.scram && !st.scram.verified) {
             const err = new Error('SCRAM-SHA-256 authentication incomplete: server signature was not verified');
             this._handleSocketFailure(err);
@@ -1366,6 +1720,8 @@ class PostgresWireClient extends EventEmitter {
       }
       case 0x45: { // 'E' ErrorResponse
         const err = parseErrorResponse(payload);
+        const sev = (err.severityNonLocalized || err.severity || '').toUpperCase();
+        const isFatal = sev === 'FATAL' || sev === 'PANIC';
         if (this._startup) {
           const st = this._startup;
           this._startup = null;
@@ -1374,8 +1730,15 @@ class PostgresWireClient extends EventEmitter {
           st.reject(err);
           return;
         }
-        if (this._active) {
-          // Wait for ReadyForQuery ('Z') to reject so stream stays synchronized
+        if (!this._active || isFatal) {
+          if (this._active && !this._active.error) {
+            this._active.error = err;
+          }
+          this._handleSocketFailure(err);
+          return;
+        }
+        // Non-fatal error on active query: wait for ReadyForQuery ('Z') so stream stays synchronized
+        if (!this._active.error) {
           this._active.error = err;
         }
         return;
@@ -1383,6 +1746,8 @@ class PostgresWireClient extends EventEmitter {
       case 0x54: // 'T' RowDescription
         if (this._active) {
           this._active.fields = parseRowDescription(payload);
+          this._active.rows = [];
+          this._active.commandTag = null;
         }
         return;
       case 0x44: // 'D' DataRow
@@ -1397,6 +1762,11 @@ class PostgresWireClient extends EventEmitter {
         }
         return;
       }
+      case 0x47: // 'G' CopyInResponse
+      case 0x48: // 'H' CopyOutResponse
+      case 0x57: // 'W' CopyBothResponse
+        this._handleSocketFailure(new Error('PostgreSQL COPY protocol is not supported'));
+        return;
       case 0x31: // '1' ParseComplete
       case 0x32: // '2' BindComplete
       case 0x33: // '3' CloseComplete
@@ -1414,6 +1784,14 @@ class PostgresWireClient extends EventEmitter {
    * @param {Buffer} payload
    */
   _handleAuth(payload) {
+    if (!this._startup) {
+      this._handleSocketFailure(new Error('Unexpected PostgreSQL Authentication message after startup'));
+      return;
+    }
+    if (this._startup.authOk) {
+      this._failStartup(new Error('Unexpected PostgreSQL Authentication message after AuthenticationOk'));
+      return;
+    }
     if (payload.length < 4) {
       this._failStartup(new Error('Truncated PostgreSQL Authentication message'));
       return;
@@ -1424,9 +1802,19 @@ class PostgresWireClient extends EventEmitter {
 
     if (authType === 0) {
       // AuthenticationOk
-      if (this._startup?.scram && !this._startup.scram.verified) {
+      if (this._startup.scram && !this._startup.scram.verified) {
         this._failStartup(new Error('SCRAM-SHA-256 protocol violation: AuthenticationOk before server signature verification'));
+        return;
       }
+      this._startup.authOk = true;
+      return;
+    }
+
+    // Once SCRAM-SHA-256 has started, disallow downgrading or switching to non-SCRAM challenges
+    if (this._startup.scram && authType !== 11 && authType !== 12) {
+      this._failStartup(
+        new Error(`Unexpected PostgreSQL authentication challenge (${authType}) during SCRAM-SHA-256 handshake`)
+      );
       return;
     }
 
@@ -1473,16 +1861,14 @@ class PostgresWireClient extends EventEmitter {
       const clientFirstMessage = gs2Header + clientFirstMessageBare;
       const clientFirstBuf = Buffer.from(clientFirstMessage, 'utf8');
 
-      if (this._startup) {
-        this._startup.scram = {
-          stage: 'initial',
-          clientNonce,
-          gs2Header,
-          clientFirstMessageBare,
-          expectedServerSignature: null,
-          verified: false,
-        };
-      }
+      this._startup.scram = {
+        stage: 'initial',
+        clientNonce,
+        gs2Header,
+        clientFirstMessageBare,
+        expectedServerSignature: null,
+        verified: false,
+      };
 
       const saslInit = buildMessage(0x70 /* 'p' */, [
         cstring('SCRAM-SHA-256'),
@@ -1495,13 +1881,20 @@ class PostgresWireClient extends EventEmitter {
 
     if (authType === 11) {
       // AuthenticationSASLContinue
-      const scram = this._startup?.scram;
+      const scram = this._startup.scram;
       if (!scram || scram.stage !== 'initial') {
         this._failStartup(new Error('Unexpected AuthenticationSASLContinue message'));
         return;
       }
       const serverFirstMessage = payload.subarray(4).toString('utf8');
-      const attrs = parseScramAttributes(serverFirstMessage);
+      /** @type {Record<string, string>} */
+      let attrs;
+      try {
+        attrs = parseScramAttributes(serverFirstMessage);
+      } catch (err) {
+        this._failStartup(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
       const serverNonce = attrs.r;
       const saltB64 = attrs.s;
       const iterStr = attrs.i;
@@ -1514,45 +1907,69 @@ class PostgresWireClient extends EventEmitter {
         this._failStartup(new Error('SCRAM-SHA-256 missing salt'));
         return;
       }
+      const salt = decodeStrictBase64(saltB64);
+      if (!salt || salt.length < 8) {
+        this._failStartup(new Error('SCRAM-SHA-256 invalid or too-short salt'));
+        return;
+      }
       if (!iterStr || !/^\d+$/.test(iterStr)) {
         this._failStartup(new Error(`SCRAM-SHA-256 invalid iteration count: ${iterStr}`));
         return;
       }
       const iterations = Number.parseInt(iterStr, 10);
-      if (!Number.isInteger(iterations) || iterations < 1 || iterations > 1_000_000) {
-        this._failStartup(new Error(`SCRAM-SHA-256 invalid iteration count: ${iterStr}`));
+      if (!Number.isInteger(iterations) || iterations < 4096 || iterations > 250_000) {
+        this._failStartup(new Error(`SCRAM-SHA-256 iteration count out of bounds (4096..250000): ${iterStr}`));
         return;
       }
 
-      const salt = Buffer.from(saltB64, 'base64');
+      scram.stage = 'computing';
       const normalizedPwd = Buffer.from(this.config.password.normalize('NFKC'), 'utf8');
-      const saltedPassword = crypto.pbkdf2Sync(normalizedPwd, salt, iterations, 32, 'sha256');
-      const clientKey = hmacSha256(saltedPassword, 'Client Key');
-      const storedKey = sha256(clientKey);
-      const channelBinding = Buffer.from(scram.gs2Header, 'utf8').toString('base64');
-      const clientFinalWithoutProof = `c=${channelBinding},r=${serverNonce}`;
-      const authMessage = `${scram.clientFirstMessageBare},${serverFirstMessage},${clientFinalWithoutProof}`;
-      const clientSignature = hmacSha256(storedKey, authMessage);
-      const clientProof = xorBuffers(clientKey, clientSignature);
-      const serverKey = hmacSha256(saltedPassword, 'Server Key');
-      scram.expectedServerSignature = hmacSha256(serverKey, authMessage);
-      scram.stage = 'final';
+      crypto.pbkdf2(normalizedPwd, salt, iterations, 32, 'sha256', (err, saltedPassword) => {
+        if (this.broken || this.closed || !this._startup || this._startup.scram !== scram || !this.socket || this.socket.destroyed) {
+          return;
+        }
+        if (err) {
+          this._failStartup(err);
+          return;
+        }
+        try {
+          const clientKey = hmacSha256(saltedPassword, 'Client Key');
+          const storedKey = sha256(clientKey);
+          const channelBinding = Buffer.from(scram.gs2Header, 'utf8').toString('base64');
+          const clientFinalWithoutProof = `c=${channelBinding},r=${serverNonce}`;
+          const authMessage = `${scram.clientFirstMessageBare},${serverFirstMessage},${clientFinalWithoutProof}`;
+          const clientSignature = hmacSha256(storedKey, authMessage);
+          const clientProof = xorBuffers(clientKey, clientSignature);
+          const serverKey = hmacSha256(saltedPassword, 'Server Key');
+          scram.expectedServerSignature = hmacSha256(serverKey, authMessage);
+          scram.stage = 'final';
 
-      const clientFinalMessage = `${clientFinalWithoutProof},p=${clientProof.toString('base64')}`;
-      const saslResp = buildMessage(0x70 /* 'p' */, [Buffer.from(clientFinalMessage, 'utf8')]);
-      sock.write(saslResp);
+          const clientFinalMessage = `${clientFinalWithoutProof},p=${clientProof.toString('base64')}`;
+          const saslResp = buildMessage(0x70 /* 'p' */, [Buffer.from(clientFinalMessage, 'utf8')]);
+          this.socket.write(saslResp);
+        } catch (writeErr) {
+          this._failStartup(writeErr instanceof Error ? writeErr : new Error(String(writeErr)));
+        }
+      });
       return;
     }
 
     if (authType === 12) {
       // AuthenticationSASLFinal
-      const scram = this._startup?.scram;
+      const scram = this._startup.scram;
       if (!scram || scram.stage !== 'final' || !scram.expectedServerSignature) {
         this._failStartup(new Error('Unexpected AuthenticationSASLFinal message'));
         return;
       }
       const serverFinalMessage = payload.subarray(4).toString('utf8');
-      const attrs = parseScramAttributes(serverFinalMessage);
+      /** @type {Record<string, string>} */
+      let attrs;
+      try {
+        attrs = parseScramAttributes(serverFinalMessage);
+      } catch (err) {
+        this._failStartup(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
       if (attrs.e) {
         this._failStartup(new Error(`SCRAM-SHA-256 server error: ${attrs.e}`));
         return;
@@ -1561,9 +1978,9 @@ class PostgresWireClient extends EventEmitter {
         this._failStartup(new Error('SCRAM-SHA-256 missing server signature'));
         return;
       }
-      const receivedSig = Buffer.from(attrs.v, 'base64');
+      const receivedSig = decodeStrictBase64(attrs.v);
       const expectedSig = /** @type {Buffer} */ (scram.expectedServerSignature);
-      if (receivedSig.length !== expectedSig.length || !crypto.timingSafeEqual(receivedSig, expectedSig)) {
+      if (!receivedSig || receivedSig.length !== expectedSig.length || !crypto.timingSafeEqual(receivedSig, expectedSig)) {
         this._failStartup(new Error('SCRAM-SHA-256 server signature verification failed'));
         return;
       }
@@ -1615,6 +2032,7 @@ class PostgresWireClient extends EventEmitter {
     }
     while (this._queue.length > 0) {
       const item = this._queue.shift();
+      item?.cleanupQueuedAbort?.();
       item?.reject(err);
     }
   }
@@ -1636,7 +2054,27 @@ class PostgresWireClient extends EventEmitter {
     }
 
     return new Promise((resolve, reject) => {
-      this._queue.push({ sql, params: Array.isArray(params) ? params : [], opts, resolve, reject });
+      /** @type {{ sql: string, params: any[], opts?: QueryOptions, resolve: (r: QueryResult) => void, reject: (e: Error) => void, cleanupQueuedAbort?: () => void }} */
+      const entry = {
+        sql,
+        params: Array.isArray(params) ? params : [],
+        opts,
+        resolve,
+        reject,
+      };
+      const signal = opts?.signal;
+      if (signal) {
+        const onQueuedAbort = () => {
+          const idx = this._queue.indexOf(entry);
+          if (idx !== -1) {
+            this._queue.splice(idx, 1);
+            reject(toAbortError(signal));
+          }
+        };
+        signal.addEventListener('abort', onQueuedAbort, { once: true });
+        entry.cleanupQueuedAbort = () => signal.removeEventListener('abort', onQueuedAbort);
+      }
+      this._queue.push(entry);
       this._pumpQueue();
     });
   }
@@ -1652,6 +2090,7 @@ class PostgresWireClient extends EventEmitter {
     }
 
     const next = /** @type {NonNullable<typeof this._queue[0]>} */ (this._queue.shift());
+    next.cleanupQueuedAbort?.();
     const signal = next.opts?.signal;
     if (signal?.aborted) {
       next.reject(toAbortError(signal));
@@ -1675,12 +2114,40 @@ class PostgresWireClient extends EventEmitter {
     /** @type {() => void} */
     let cleanupSignal = () => {};
     if (signal) {
+      /** @type {ReturnType<typeof setTimeout> | null} */
+      let cancelTimer = null;
       const onAbort = () => {
-        // Send out-of-band CancelRequest to PostgreSQL backend
-        this._sendCancelRequest().catch(() => {});
+        const abortErr = toAbortError(signal);
+        if (!this.backendProcessId && !this.backendSecretKey) {
+          this._handleSocketFailure(abortErr);
+          return;
+        }
+        cancelTimer = setTimeout(() => {
+          if (this._active && this._active.cleanupSignal === cleanupSignal) {
+            this._handleSocketFailure(abortErr);
+          }
+        }, this.config.cancelGraceMs);
+        if (typeof cancelTimer.unref === 'function') cancelTimer.unref();
+
+        // Send out-of-band CancelRequest to PostgreSQL backend; destroy socket if cancel delivery fails
+        this._sendCancelRequest().catch(() => {
+          if (cancelTimer) {
+            clearTimeout(cancelTimer);
+            cancelTimer = null;
+          }
+          if (this._active && this._active.cleanupSignal === cleanupSignal) {
+            this._handleSocketFailure(abortErr);
+          }
+        });
       };
       signal.addEventListener('abort', onAbort, { once: true });
-      cleanupSignal = () => signal.removeEventListener('abort', onAbort);
+      cleanupSignal = () => {
+        signal.removeEventListener('abort', onAbort);
+        if (cancelTimer) {
+          clearTimeout(cancelTimer);
+          cancelTimer = null;
+        }
+      };
     }
 
     this._active = {
@@ -1705,9 +2172,10 @@ class PostgresWireClient extends EventEmitter {
    * @returns {Promise<void>}
    */
   async _sendCancelRequest() {
-    if (!this.backendProcessId && !this.backendSecretKey) return;
+    if (!this.backendProcessId && !this.backendSecretKey) {
+      throw new Error('PostgreSQL backend cancel key is not available');
+    }
     const cancelSock = await this._openTcpSocket(undefined, this.config.connectTimeoutMs);
-    cancelSock.on('error', () => {});
     try {
       const packet = buildCancelRequest(this.backendProcessId, this.backendSecretKey);
       await new Promise((resolve) => {
@@ -1731,23 +2199,34 @@ class PostgresWireClient extends EventEmitter {
    * @returns {Promise<void>}
    */
   async terminate() {
-    if (this.closed) return;
+    if (this.closed && !this.socket && this._connectingSockets.size === 0) return;
     this.closed = true;
     this.broken = true;
     this._failPending(new Error('PostgreSQL connection terminated'));
+    for (const s of this._connectingSockets) {
+      if (!s.destroyed) s.destroy();
+    }
+    this._connectingSockets.clear();
     const sock = this.socket;
     this.socket = null;
     if (sock && !sock.destroyed) {
       try {
         const term = buildMessage(0x58 /* 'X' */, []);
         await new Promise((resolve) => {
-          sock.once('close', resolve);
-          sock.end(term);
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(t);
+            resolve(undefined);
+          };
           const t = setTimeout(() => {
             sock.destroy();
-            resolve(undefined);
+            finish();
           }, 250);
           if (typeof t.unref === 'function') t.unref();
+          sock.once('close', finish);
+          sock.end(term);
         });
       } catch {
         sock.destroy();
@@ -1904,15 +2383,31 @@ export class PostgresDriver {
     this.dialect = new PostgresDialect();
     this._closed = false;
     this._connected = false;
+    /** @type {Promise<void> | null} */
+    this._closePromise = null;
 
     /** @type {Set<PostgresWireClient>} */
     this._allClients = new Set();
+    /** @type {Set<PostgresWireClient>} */
+    this._pendingClients = new Set();
+    /** @type {Set<Promise<void>>} */
+    this._closingPromises = new Set();
     /** @type {Array<{ client: PostgresWireClient, timer: ReturnType<typeof setTimeout> | null }>} */
     this._idle = [];
     /** @type {Array<{ resolve: (c: PostgresConnection) => void, reject: (e: Error) => void, timer: ReturnType<typeof setTimeout>, cleanupSignal?: () => void, settled: boolean }>} */
     this._waiters = [];
+    /** @type {Set<{ resolve: (c: PostgresConnection) => void, reject: (e: Error) => void, timer: ReturnType<typeof setTimeout>, cleanupSignal?: () => void, settled: boolean }>} */
+    this._pendingWaiters = new Set();
     /** @type {number} */
     this._creating = 0;
+  }
+
+  /**
+   * Whether the driver pool is currently connected and not closed.
+   * @returns {boolean}
+   */
+  get isConnected() {
+    return !this._closed && (this._connected || this._allClients.size > 0);
   }
 
   /**
@@ -1954,7 +2449,7 @@ export class PostgresDriver {
   async _createAndPoolIdle() {
     const client = await this._createWireClient();
     if (this._closed) {
-      await client.terminate();
+      this._evictClient(client);
       return;
     }
     this._returnIdleClient(client);
@@ -1965,18 +2460,72 @@ export class PostgresDriver {
    * @returns {Promise<PostgresWireClient>}
    */
   async _createWireClient() {
+    if (this._closed) {
+      throw new Error('PostgresDriver has been closed');
+    }
     this._creating++;
     const client = new PostgresWireClient(this.config);
+    this._pendingClients.add(client);
     try {
       await client.connect();
+      if (this._closed) {
+        const p = client.terminate().catch(() => {});
+        this._closingPromises.add(p);
+        p.finally(() => this._closingPromises.delete(p));
+        throw new Error('PostgresDriver has been closed');
+      }
       this._allClients.add(client);
       client.on('broken', () => {
         this._evictClient(client);
       });
       return client;
     } finally {
+      this._pendingClients.delete(client);
       this._creating--;
     }
+  }
+
+  /**
+   * Check whether a wire client is healthy and completely idle (no active/queued queries or open transaction).
+   * @param {PostgresWireClient} client
+   * @returns {boolean}
+   */
+  _isClientHealthyIdle(client) {
+    return (
+      !client.broken &&
+      !client.closed &&
+      client.txStatus === 'I' &&
+      client._active === null &&
+      client._queue.length === 0
+    );
+  }
+
+  /**
+   * Track an async client termination promise so `close()` awaits full teardown.
+   * @param {PostgresWireClient} client
+   */
+  _terminateTracked(client) {
+    const p = client.terminate().catch(() => {});
+    this._closingPromises.add(p);
+    p.finally(() => this._closingPromises.delete(p));
+  }
+
+  /**
+   * Pop a healthy idle client (LIFO), evicting any stale, broken, dirty, or busy clients.
+   * @returns {PostgresWireClient | null}
+   */
+  _popHealthyIdleClient() {
+    while (this._idle.length > 0) {
+      const entry = /** @type {NonNullable<typeof this._idle[0]>} */ (this._idle.pop());
+      if (entry.timer) clearTimeout(entry.timer);
+      if (!this._isClientHealthyIdle(entry.client)) {
+        this._allClients.delete(entry.client);
+        this._terminateTracked(entry.client);
+        continue;
+      }
+      return entry.client;
+    }
+    return null;
   }
 
   /**
@@ -1990,8 +2539,10 @@ export class PostgresDriver {
       if (entry.timer) clearTimeout(entry.timer);
     }
     this._allClients.delete(client);
-    client.terminate().catch(() => {});
-    this._fulfillWaiters();
+    this._terminateTracked(client);
+    if (!this._closed) {
+      this._fulfillWaiters();
+    }
   }
 
   /**
@@ -1999,7 +2550,7 @@ export class PostgresDriver {
    * @param {PostgresWireClient} client
    */
   _returnIdleClient(client) {
-    if (this._closed || client.broken || client.closed || client.txStatus !== 'I') {
+    if (this._closed || !this._isClientHealthyIdle(client)) {
       this._evictClient(client);
       return;
     }
@@ -2035,30 +2586,27 @@ export class PostgresDriver {
    */
   _fulfillWaiters() {
     while (this._waiters.length > 0 && !this._closed) {
-      if (this._idle.length > 0) {
-        const entry = /** @type {NonNullable<typeof this._idle[0]>} */ (this._idle.pop());
-        if (entry.timer) clearTimeout(entry.timer);
-        if (entry.client.broken || entry.client.closed) {
-          this._allClients.delete(entry.client);
-          continue;
-        }
+      const idleClient = this._popHealthyIdleClient();
+      if (idleClient) {
         const waiter = /** @type {NonNullable<typeof this._waiters[0]>} */ (this._waiters.shift());
         if (waiter.settled) {
-          this._returnIdleClient(entry.client);
+          this._returnIdleClient(idleClient);
           continue;
         }
         waiter.settled = true;
         clearTimeout(waiter.timer);
         waiter.cleanupSignal?.();
-        waiter.resolve(new PostgresConnection(this, entry.client));
+        waiter.resolve(new PostgresConnection(this, idleClient));
         continue;
       }
 
       if (this._allClients.size + this._creating < this.config.max) {
         const waiter = /** @type {NonNullable<typeof this._waiters[0]>} */ (this._waiters.shift());
         if (waiter.settled) continue;
+        this._pendingWaiters.add(waiter);
         this._createWireClient().then(
           (client) => {
+            this._pendingWaiters.delete(waiter);
             if (waiter.settled) {
               this._returnIdleClient(client);
               return;
@@ -2074,6 +2622,7 @@ export class PostgresDriver {
             }
           },
           (err) => {
+            this._pendingWaiters.delete(waiter);
             if (!waiter.settled) {
               waiter.settled = true;
               clearTimeout(waiter.timer);
@@ -2104,15 +2653,9 @@ export class PostgresDriver {
     }
 
     // Pop a healthy idle client (LIFO for cache warmth)
-    while (this._idle.length > 0) {
-      const entry = /** @type {NonNullable<typeof this._idle[0]>} */ (this._idle.pop());
-      if (entry.timer) clearTimeout(entry.timer);
-      if (entry.client.broken || entry.client.closed || entry.client.txStatus !== 'I') {
-        this._allClients.delete(entry.client);
-        entry.client.terminate().catch(() => {});
-        continue;
-      }
-      return new PostgresConnection(this, entry.client);
+    const idleClient = this._popHealthyIdleClient();
+    if (idleClient) {
+      return new PostgresConnection(this, idleClient);
     }
 
     // Open a new connection if below pool max
@@ -2166,6 +2709,7 @@ export class PostgresDriver {
           if (waiter.settled) return;
           waiter.settled = true;
           waiter.cleanupSignal?.();
+          this._pendingWaiters.delete(waiter);
           const idx = this._waiters.indexOf(waiter);
           if (idx !== -1) this._waiters.splice(idx, 1);
           reject(new Error(`PostgreSQL pool acquire timed out after ${this.config.acquireTimeoutMs}ms`));
@@ -2178,6 +2722,7 @@ export class PostgresDriver {
           if (waiter.settled) return;
           waiter.settled = true;
           clearTimeout(waiter.timer);
+          this._pendingWaiters.delete(waiter);
           const idx = this._waiters.indexOf(waiter);
           if (idx !== -1) this._waiters.splice(idx, 1);
           reject(toAbortError(signal));
@@ -2192,7 +2737,7 @@ export class PostgresDriver {
 
   /**
    * Release a borrowed `PostgresConnection` back to the pool.
-   * Connections left in a failed/open transaction state or with broken sockets are evicted.
+   * Connections left with in-flight work, in a failed/open transaction state, or with broken sockets are evicted.
    * @param {PostgresConnection} conn
    * @returns {Promise<void>}
    */
@@ -2200,7 +2745,13 @@ export class PostgresDriver {
     if (!conn || conn._released) return;
     conn._released = true;
     const client = conn._client;
-    if (this._closed || client.broken || client.closed) {
+    if (
+      this._closed ||
+      client.broken ||
+      client.closed ||
+      client._active !== null ||
+      client._queue.length > 0
+    ) {
       this._evictClient(client);
       return;
     }
@@ -2212,7 +2763,7 @@ export class PostgresDriver {
         this._evictClient(client);
         return;
       }
-      if (/** @type {string} */ (client.txStatus) !== 'I') {
+      if (!this._isClientHealthyIdle(client)) {
         this._evictClient(client);
         return;
       }
@@ -2266,31 +2817,47 @@ export class PostgresDriver {
   }
 
   /**
-   * Gracefully terminate all pooled connections and reject queued waiters.
+   * Gracefully terminate all pooled and in-flight connections and reject all queued/shifted waiters.
    * @returns {Promise<void>}
    */
   async close() {
-    if (this._closed) return;
-    this._closed = true;
+    if (this._closePromise) return this._closePromise;
+    this._closePromise = (async () => {
+      this._closed = true;
+      this._connected = false;
+      const closeErr = new Error('PostgresDriver closed');
 
-    while (this._waiters.length > 0) {
-      const w = this._waiters.shift();
-      if (w && !w.settled) {
-        w.settled = true;
-        clearTimeout(w.timer);
-        w.cleanupSignal?.();
-        w.reject(new Error('PostgresDriver closed'));
+      while (this._waiters.length > 0) {
+        const w = this._waiters.shift();
+        if (w && !w.settled) {
+          w.settled = true;
+          clearTimeout(w.timer);
+          w.cleanupSignal?.();
+          w.reject(closeErr);
+        }
       }
-    }
 
-    for (const entry of this._idle) {
-      if (entry.timer) clearTimeout(entry.timer);
-    }
-    this._idle = [];
+      for (const w of Array.from(this._pendingWaiters)) {
+        this._pendingWaiters.delete(w);
+        if (!w.settled) {
+          w.settled = true;
+          clearTimeout(w.timer);
+          w.cleanupSignal?.();
+          w.reject(closeErr);
+        }
+      }
 
-    const clients = Array.from(this._allClients);
-    this._allClients.clear();
-    await Promise.all(clients.map((c) => c.terminate()));
+      for (const entry of this._idle) {
+        if (entry.timer) clearTimeout(entry.timer);
+      }
+      this._idle = [];
+
+      const clients = new Set([...this._allClients, ...this._pendingClients]);
+      this._allClients.clear();
+      const teardowns = Array.from(clients, (c) => c.terminate().catch(() => {}));
+      await Promise.allSettled([...teardowns, ...this._closingPromises]);
+    })();
+    return this._closePromise;
   }
 
   /**

@@ -29,6 +29,7 @@ import {
   collectRouteManifest,
   formatRelationCardinality,
   groupRoutesByModuleAndController,
+  isProductionEnv,
   resolveDataSource,
   sanitizeForJson,
 } from './introspect.js';
@@ -110,24 +111,24 @@ export class DevToolsService {
   }
 
   /**
-   * Lifecycle hook: re-check `NODE_ENV === 'production'` at module init time
+   * Lifecycle hook: re-check production environment (`NODE_ENV` `'production'` / `'prod'`) at module init time
    * (catches late `.env` loads or `NODE_ENV` changes after `forRoot()` was called).
    */
   onModuleInit() {
-    if (!this.options.explicitEnabled && process.env.NODE_ENV === 'production') {
+    if (!this.options.explicitEnabled && isProductionEnv()) {
       this._runtimeState.disabled = true;
       this.options.enabled = false;
     }
   }
 
   /**
-   * Whether DevTools is currently disabled at runtime (e.g. `NODE_ENV` became `'production'`
+   * Whether DevTools is currently disabled at runtime (e.g. `NODE_ENV` became `'production'` / `'prod'`
    * after `forRoot()` without explicit `enabled: true`).
    * @returns {boolean}
    */
   isRuntimeDisabled() {
     if (this._runtimeState.disabled) return true;
-    if (!this.options.explicitEnabled && process.env.NODE_ENV === 'production') {
+    if (!this.options.explicitEnabled && isProductionEnv()) {
       this._runtimeState.disabled = true;
       return true;
     }
@@ -250,6 +251,7 @@ export const DevToolsModule = {
    *   defaultTheme?: 'default' | 'dark',
    *   guards?: any[],
    *   public?: boolean,
+   *   protectUi?: boolean,
    *   global?: boolean,
    * }} [options]
    */
@@ -258,12 +260,14 @@ export const DevToolsModule = {
     const explicitEnabled = options.enabled !== undefined;
     const enabled = explicitEnabled
       ? Boolean(options.enabled)
-      : process.env.NODE_ENV !== 'production';
+      : !isProductionEnv();
     const title = String(options.title || 'Nulweld API Explorer');
     const isGlobal = options.global ?? false;
     const customGuards = Array.isArray(options.guards) ? options.guards.filter(Boolean) : [];
     // Never implicitly bypass global AuthGuard; only mark routes public when explicitly opted in via `public: true`.
     const isPublicRoute = options.public === true;
+    // Default `true` protects UI shell/assets with guards too; set `false` for Bearer-only apps so the built-in auth screen can load while `/api/manifest.json` remains guarded.
+    const protectUi = options.protectUi !== false;
 
     const normalizedOptions = {
       path: basePath,
@@ -278,6 +282,7 @@ export const DevToolsModule = {
       personas: Array.isArray(options.personas) ? options.personas : [],
       defaultTheme: /** @type {'default' | 'dark'} */ (options.defaultTheme === 'dark' ? 'dark' : 'default'),
       public: isPublicRoute,
+      protectUi,
     };
 
     // Production safety guard: mount ZERO routes, controllers, or middleware when disabled.
@@ -295,19 +300,20 @@ export const DevToolsModule = {
     }
 
     const runtimeState = { disabled: false };
+    const uiGuards = protectUi ? customGuards : [];
+    const uiPublic = protectUi ? isPublicRoute : true;
 
     const DevToolsController = defineController(basePath, {
       name: 'DevToolsController',
       tags: ['DevTools'],
-      guards: customGuards,
-      meta: isPublicRoute ? { isPublic: true } : {},
       setup() {
         const service = inject(DevToolsService);
 
         return {
           portal: route.get('/', {
             summary: 'Nulweld Developer Portal UI',
-            public: isPublicRoute,
+            guards: uiGuards,
+            public: uiPublic,
             handler: (ctx) => {
               if (service.isRuntimeDisabled()) {
                 return new Response('Not Found', { status: 404 });
@@ -322,6 +328,7 @@ export const DevToolsModule = {
 
           manifest: route.get('/api/manifest.json', {
             summary: 'Live Nulweld Server, Schema, ORM, and DI Introspection Manifest',
+            guards: customGuards,
             public: isPublicRoute,
             handler: async (ctx) => {
               if (service.isRuntimeDisabled()) {
@@ -341,7 +348,8 @@ export const DevToolsModule = {
 
           assets: route.get('/assets/*filepath', {
             summary: 'DevTools static portal assets',
-            public: isPublicRoute,
+            guards: uiGuards,
+            public: uiPublic,
             handler: (ctx) => {
               if (service.isRuntimeDisabled()) {
                 return new Response('Not Found', { status: 404 });
@@ -352,7 +360,8 @@ export const DevToolsModule = {
 
           clientAssets: route.get('/client/*filepath', {
             summary: 'DevTools client portal assets',
-            public: isPublicRoute,
+            guards: uiGuards,
+            public: uiPublic,
             handler: (ctx) => {
               if (service.isRuntimeDisabled()) {
                 return new Response('Not Found', { status: 404 });
@@ -371,10 +380,11 @@ export const DevToolsModule = {
     // while clean asset requests always flow through DevToolsController so global & module guards apply.
     const innerAssetMiddleware = createDevToolsAssetMiddleware({
       basePath,
+      globalPrefix: options.globalPrefix,
       rejectTraversalOnly: true,
     });
     const assetMiddleware = (ctx, next) => {
-      if (runtimeState.disabled || (!explicitEnabled && process.env.NODE_ENV === 'production')) {
+      if (runtimeState.disabled || (!explicitEnabled && isProductionEnv())) {
         return next();
       }
       return innerAssetMiddleware(ctx, next);

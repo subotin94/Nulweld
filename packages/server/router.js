@@ -115,14 +115,16 @@ function getCachedURLPattern(pathname) {
 /**
  * Match a pathname against a middleware path pattern (string, RegExp, URLPattern, or array).
  * Trailing `/*` patterns (e.g. `'/prefix/*'`) match BOTH `'/prefix'` and `'/prefix/...'`.
+ * `'/*'` and `'*'` match all paths; `'/'` matches only `'/'` unless `{ exactRoot: false }` is passed.
  * @param {string | RegExp | { test: (x: any) => boolean } | Array<any>} pattern
  * @param {string} pathname
+ * @param {{ exactRoot?: boolean }} [opts]
  * @returns {boolean}
  */
-export function matchPathPattern(pattern, pathname) {
+export function matchPathPattern(pattern, pathname, opts = undefined) {
   if (!pattern) return true;
   if (Array.isArray(pattern)) {
-    return pattern.some((p) => matchPathPattern(p, pathname));
+    return pattern.some((p) => Boolean(p) && matchPathPattern(p, pathname, opts));
   }
   const normalized = normalizePath(pathname);
   if (pattern instanceof RegExp) {
@@ -136,13 +138,16 @@ export function matchPathPattern(pattern, pathname) {
   }
   if (typeof pattern === 'string') {
     const p = normalizePath(pattern);
-    if (p === '/' || p === '/*' || p === '*') return true;
-    if (!p.includes('*') && !p.includes(':') && !p.includes('(')) {
+    if (p === '/*' || p === '*') return true;
+    if (p === '/') {
+      return opts?.exactRoot === false ? true : normalized === '/';
+    }
+    if (!/[*:(?+]/.test(p)) {
       return normalized === p || normalized.startsWith(p + '/');
     }
     if (p.endsWith('/*')) {
       const base = p.slice(0, -2);
-      if (base && !base.includes('*') && !base.includes(':') && !base.includes('(')) {
+      if (base && !/[*:(?+]/.test(base)) {
         return normalized === base || normalized.startsWith(base + '/');
       }
       if (base && getCachedURLPattern(base).test({ pathname: normalized })) {

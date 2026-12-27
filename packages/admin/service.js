@@ -10,7 +10,7 @@
  * Zero external dependencies.
  */
 
-import { DataSource, and, eq, ilike, inList, isNotNull, isNull, or } from '../orm/index.js';
+import { DataSource, and, eq, inList, isNotNull, isNull, or, sql } from '../orm/index.js';
 import {
   BadRequestException,
   ConflictException,
@@ -36,6 +36,7 @@ import {
   assertRequestPathSafe,
   assertSafeAdminKey,
   assertSafeRouteSegment,
+  isProductionEnv,
   resolveEffectiveBasePath,
   sanitizeAndStripInput,
   sanitizeUserSummary,
@@ -49,6 +50,7 @@ import {
   sanitizeActionResult,
   sanitizeRecordForResponse,
   serializeJsonValue,
+  validateTypedColumnSyntax,
 } from './resource.js';
 
 export const ADMIN_OPTIONS = createToken('ADMIN_OPTIONS');
@@ -83,10 +85,11 @@ function parseQueryBool(value) {
 }
 
 const MAX_FILTER_ARRAY_ITEMS = 200;
+const MAX_SEARCH_LENGTH = 200;
 
 /**
  * Coerce a single filter value to match a column's ORM kind.
- * Strictly rejects non-primitive objects/functions/symbols with `400 BadRequestException`.
+ * Strictly rejects non-primitive objects/functions/symbols and malformed typed scalars with `400 BadRequestException`.
  * @param {any} colDef
  * @param {any} rawValue
  * @returns {any}
@@ -111,26 +114,44 @@ function coerceFilterScalar(colDef, rawValue) {
       throw new BadRequestException(`Invalid boolean filter value "${str}" for "${colDef.propertyName}"`);
     }
     case 'int': {
-      const n = Number(str.trim());
+      const trimmed = str.trim();
+      if (!trimmed) {
+        throw new BadRequestException(`Invalid integer filter value "${str}" for "${colDef.propertyName}"`);
+      }
+      const n = Number(trimmed);
       if (!Number.isSafeInteger(n)) {
         throw new BadRequestException(`Invalid integer filter value "${str}" for "${colDef.propertyName}"`);
       }
       return n;
     }
     case 'float': {
-      const n = Number(str.trim());
+      const trimmed = str.trim();
+      if (!trimmed) {
+        throw new BadRequestException(`Invalid numeric filter value "${str}" for "${colDef.propertyName}"`);
+      }
+      const n = Number(trimmed);
       if (!Number.isFinite(n)) {
         throw new BadRequestException(`Invalid numeric filter value "${str}" for "${colDef.propertyName}"`);
       }
       return n;
     }
     case 'bigint': {
+      const trimmed = str.trim();
+      if (!trimmed) {
+        throw new BadRequestException(`Invalid bigint filter value "${str}" for "${colDef.propertyName}"`);
+      }
       try {
-        return BigInt(str.trim());
+        return BigInt(trimmed);
       } catch {
         throw new BadRequestException(`Invalid bigint filter value "${str}" for "${colDef.propertyName}"`);
       }
     }
+    case 'uuid':
+    case 'decimal':
+    case 'date':
+    case 'datetime':
+    case 'timestamp':
+      return validateTypedColumnSyntax(colDef.kind, str, `filter value for "${colDef.propertyName}"`);
     default:
       return str;
   }
@@ -203,8 +224,9 @@ function rethrowMappedDatabaseError(err, resource) {
     }
 
     const isConstraint =
-      codes.some((c) => c === '23502' || c === '23514' || c === 'SQLITE_CONSTRAINT_NOTNULL' || c === 'SQLITE_CONSTRAINT_CHECK') ||
-      /\b(?:NOT NULL|CHECK)\s+constraint\s+failed\b/i.test(combinedMsg);
+      codes.some((c) => c === '23502' || c === '23514' || c === '22P02' || c === '22007' || c === '22003' || c === 'SQLITE_CONSTRAINT_NOTNULL' || c === 'SQLITE_CONSTRAINT_CHECK') ||
+      /\b(?:NOT NULL|CHECK)\s+constraint\s+failed\b/i.test(combinedMsg) ||
+      /\binvalid\s+input\s+syntax\s+for\s+type\b/i.test(combinedMsg);
 
     if (isConstraint) {
       throw new BadRequestException(`Database constraint validation failed on "${resource.slug}".`, {
@@ -275,6 +297,29 @@ export class AdminService {
         '@nulweld/admin running with allowUnauthenticatedDevOnly: true (development mode only — NEVER deploy without authGuard).'
       );
     }
+  }
+
+  /**
+   * Per-request production guard: strictly refuse unauthenticated dev-only mode if `NODE_ENV`
+   * transitions to `'production'` or `'prod'` after initialization.
+   */
+  _assertRuntimeAuthSafe() {
+    if (isProductionEnv() && !this.options.authGuard) {
+      throw new ForbiddenException(
+        '@nulweld/admin security violation: unauthenticated dev-only mode is forbidden in production.'
+      );
+    }
+  }
+
+  /**
+   * Enforce Admin CSRF & JSON media-type protection with configured proxy/origin options.
+   * @param {any} ctx
+   */
+  _assertCsrf(ctx) {
+    assertAdminMutationCsrf(ctx, {
+      allowedOrigins: this.options.allowedOrigins,
+      trustProxy: Boolean(this.options.trustProxy),
+    });
   }
 
   /**
@@ -493,6 +538,7 @@ export class AdminService {
    * @param {any} ctx
    */
   async getMeta(ctx) {
+    this._assertRuntimeAuthSafe();
     assertRequestPathSafe(ctx);
     assertQuerySafe(ctx);
 
@@ -504,11 +550,12 @@ export class AdminService {
         continue;
       }
 
+      const publicSoftDelete = Boolean(resource.softDelete && !resource.deletedAtHidden);
       const [canCreate, canEdit, canDelete, canRestore] = await Promise.all([
         this.evaluatePermission(resource, 'canCreate', ctx),
         this.evaluatePermission(resource, 'canEdit', ctx),
         this.evaluatePermission(resource, 'canDelete', ctx),
-        resource.softDelete ? this.evaluatePermission(resource, 'canRestore', ctx) : Promise.resolve(false),
+        publicSoftDelete ? this.evaluatePermission(resource, 'canRestore', ctx) : Promise.resolve(false),
       ]);
 
       // Evaluate action permissions (omit unauthorized actions from UI metadata)
@@ -618,8 +665,8 @@ export class AdminService {
         description: resource.description,
         primaryKey: resource.pkCol.propertyName,
         displayField: resource.displayField,
-        softDelete: resource.softDelete,
-        deletedAtField: resource.deletedAtCol ? resource.deletedAtCol.propertyName : null,
+        softDelete: publicSoftDelete,
+        deletedAtField: resource.deletedAtCol && !resource.deletedAtHidden ? resource.deletedAtCol.propertyName : null,
         versioned: resource.versioned,
         listColumns: [...resource.listColumns],
         searchableFields: [...resource.searchableFields],
@@ -645,8 +692,15 @@ export class AdminService {
 
     const allowedPages = [];
     for (const page of this.pages) {
-      if (page.permission) {
-        const ok = Boolean(await page.permission(ctx));
+      if (page.permission !== null && page.permission !== undefined) {
+        let ok = false;
+        if (typeof page.permission === 'boolean') {
+          ok = page.permission;
+        } else if (typeof page.permission === 'function') {
+          ok = Boolean(await page.permission(ctx));
+        } else {
+          ok = false;
+        }
         if (!ok) continue;
       }
       allowedPages.push({
@@ -676,6 +730,7 @@ export class AdminService {
    * @param {any} ctx
    */
   async list(rawSlug, ctx) {
+    this._assertRuntimeAuthSafe();
     assertRequestPathSafe(ctx);
     assertQuerySafe(ctx);
     const resource = this.getResourceOrFail(rawSlug);
@@ -683,6 +738,13 @@ export class AdminService {
 
     const query = ctx.query || {};
     assertNoPrototypePollution(query, 'admin list query');
+
+    // Reject repeated array query params on single-value reserved query parameters
+    for (const singleKey of ['filters', 'search', 'q', 'onlyDeleted', 'withDeleted']) {
+      if (Array.isArray(query[singleKey])) {
+        throw new BadRequestException(`Query parameter "${singleKey}" must not be repeated.`);
+      }
+    }
 
     // Pagination (bounded to prevent OFFSET overflow / 500 crashes)
     let page = 1;
@@ -724,13 +786,20 @@ export class AdminService {
       sortDir = dir;
     }
 
-    // Trash / soft-delete view
-    const onlyDeleted = resource.softDelete && parseQueryBool(query.onlyDeleted);
-    const withDeleted = resource.softDelete && (onlyDeleted || parseQueryBool(query.withDeleted));
+    // Trash / soft-delete view (uniformly rejected when soft-delete is absent or deletedAt is hidden)
+    const publicSoftDelete = Boolean(resource.softDelete && !resource.deletedAtHidden);
+    const reqOnlyDeleted = parseQueryBool(query.onlyDeleted);
+    const reqWithDeleted = parseQueryBool(query.withDeleted);
+    if ((reqOnlyDeleted || reqWithDeleted) && !publicSoftDelete) {
+      throw new BadRequestException(`Soft-delete filtering is not available on resource "${resource.slug}".`);
+    }
+    const onlyDeleted = publicSoftDelete && reqOnlyDeleted;
+    const withDeleted = publicSoftDelete && (onlyDeleted || reqWithDeleted);
 
     // Build WHERE conditions (column filters + onlyDeleted + search across searchableFields)
     /** @type {any[]} */
     const whereParts = [];
+    let forceEmptyResult = false;
 
     if (onlyDeleted && resource.deletedAtCol) {
       whereParts.push({ [resource.deletedAtCol.propertyName]: isNotNull() });
@@ -741,14 +810,19 @@ export class AdminService {
     /** @type {Map<string, any>} */
     const rawFilters = new Map();
 
-    if (typeof query.filters === 'string' && query.filters.trim() !== '') {
-      const parsedFilters = safeJsonParse(query.filters, 'filters query parameter');
-      if (!parsedFilters || typeof parsedFilters !== 'object' || Array.isArray(parsedFilters)) {
-        throw new BadRequestException('Query parameter "filters" must be a JSON object.');
+    if (query.filters !== undefined) {
+      if (typeof query.filters !== 'string') {
+        throw new BadRequestException('Query parameter "filters" must be a JSON object string.');
       }
-      for (const [k, v] of Object.entries(parsedFilters)) {
-        assertSafeAdminKey(k, 'filters');
-        rawFilters.set(k, v);
+      if (query.filters.trim() !== '') {
+        const parsedFilters = safeJsonParse(query.filters, 'filters query parameter');
+        if (!parsedFilters || typeof parsedFilters !== 'object' || Array.isArray(parsedFilters)) {
+          throw new BadRequestException('Query parameter "filters" must be a JSON object.');
+        }
+        for (const [k, v] of Object.entries(parsedFilters)) {
+          assertSafeAdminKey(k, 'filters');
+          rawFilters.set(k, v);
+        }
       }
     }
 
@@ -785,9 +859,26 @@ export class AdminService {
         if (filterVal.length > MAX_FILTER_ARRAY_ITEMS) {
           throw new BadRequestException(`Filter array for "${colDef.propertyName}" exceeds maximum length of ${MAX_FILTER_ARRAY_ITEMS}.`);
         }
-        const coercedList = filterVal.map((v) => coerceFilterScalar(colDef, v)).filter((v) => v !== null);
-        if (coercedList.length > 0) {
-          whereParts.push({ [colDef.propertyName]: inList(coercedList) });
+        if (filterVal.length === 0) {
+          forceEmptyResult = true;
+          continue;
+        }
+        const coercedAll = filterVal.map((v) => coerceFilterScalar(colDef, v));
+        const hasNull = coercedAll.some((v) => v === null);
+        const nonNulls = coercedAll.filter((v) => v !== null);
+        if (hasNull && nonNulls.length > 0) {
+          whereParts.push(
+            or([
+              { [colDef.propertyName]: inList(nonNulls) },
+              { [colDef.propertyName]: isNull() },
+            ])
+          );
+        } else if (hasNull) {
+          whereParts.push({ [colDef.propertyName]: isNull() });
+        } else if (nonNulls.length > 0) {
+          whereParts.push({ [colDef.propertyName]: inList(nonNulls) });
+        } else {
+          forceEmptyResult = true;
         }
       } else {
         const coerced = coerceFilterScalar(colDef, filterVal);
@@ -799,31 +890,77 @@ export class AdminService {
       }
     }
 
-    // Search across `searchableFields` (strictly visible columns)
+    // Search across `searchableFields` (strictly visible columns; length-capped and LIKE-wildcard escaped)
     const searchRaw = query.search ?? query.q ?? '';
-    const searchTerm = typeof searchRaw === 'string' ? searchRaw.trim() : '';
+    if (typeof searchRaw !== 'string') {
+      throw new BadRequestException('Search query must be a string.');
+    }
+    const searchTerm = searchRaw.trim();
+    if (searchTerm.length > MAX_SEARCH_LENGTH) {
+      throw new BadRequestException(`Search query exceeds maximum length of ${MAX_SEARCH_LENGTH} characters.`);
+    }
+
+    if (forceEmptyResult) {
+      return {
+        items: [],
+        total: 0,
+        page,
+        pageSize,
+        totalPages: 1,
+        sortBy,
+        sortDir,
+        withDeleted,
+        relationLabels: {},
+      };
+    }
+
+    const ds = this.getDataSource();
+    const repo = ds.getRepository(resource.entity);
+    const dialectName = String(ds.dialect?.name || ds.type || 'sqlite').toLowerCase();
+
     if (searchTerm && resource.searchableFields.length > 0) {
-      const pattern = `%${searchTerm}%`;
-      const searchConds = resource.searchableFields.map((prop) => ({
-        [prop]: ilike(pattern),
-      }));
-      whereParts.push(searchConds.length === 1 ? searchConds[0] : or(searchConds));
+      // Escape LIKE wildcards (`%`, `_`, and escape char `!`) uniformly across SQLite, Postgres, and MySQL
+      const escapedSearch = searchTerm.replace(/[!%_]/g, '!$&');
+      const pattern = `%${escapedSearch}%`;
+      const searchConds = [];
+      for (const prop of resource.searchableFields) {
+        const colDef = resource.entityMeta.getColumn(prop);
+        if (!colDef) continue;
+        const isTextCol = colDef.kind === 'varchar' || colDef.kind === 'text';
+        const colIdent = sql.ident(colDef.columnName);
+        if (dialectName === 'postgres') {
+          const colExpr = isTextCol ? colIdent : sql`CAST(${colIdent} AS TEXT)`;
+          searchConds.push(sql`${colExpr} ILIKE ${pattern} ESCAPE '!'`);
+        } else if (dialectName === 'mysql') {
+          const colExpr = isTextCol ? colIdent : sql`CAST(${colIdent} AS CHAR)`;
+          searchConds.push(sql`LOWER(${colExpr}) LIKE LOWER(${pattern}) ESCAPE '!'`);
+        } else {
+          const colExpr = isTextCol ? colIdent : sql`CAST(${colIdent} AS TEXT)`;
+          searchConds.push(sql`LOWER(${colExpr}) LIKE LOWER(${pattern}) ESCAPE '!'`);
+        }
+      }
+      if (searchConds.length > 0) {
+        whereParts.push(searchConds.length === 1 ? searchConds[0] : or(searchConds));
+      }
     }
 
     const where = whereParts.length === 0 ? undefined : (whereParts.length === 1 ? whereParts[0] : and(whereParts));
 
-    const ds = this.getDataSource();
-    const repo = ds.getRepository(resource.entity);
-
     // Explicit `select: resource.visibleColumnNames` guarantees SQL SELECT excludes all hiddenFields!
-    const [rawItems, total] = await repo.findAndCount({
-      select: resource.visibleColumnNames,
-      where,
-      order: { [sortBy]: sortDir },
-      skip: (page - 1) * pageSize,
-      take: pageSize,
-      withDeleted,
-    });
+    let rawItems;
+    let total;
+    try {
+      [rawItems, total] = await repo.findAndCount({
+        select: resource.visibleColumnNames,
+        where,
+        order: { [sortBy]: sortDir },
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+        withDeleted,
+      });
+    } catch (err) {
+      rethrowMappedDatabaseError(err, resource);
+    }
 
     const items = rawItems.map((row) => sanitizeRecordForResponse(resource, row));
     const relationLabels = await this._resolveRelationLabels(resource, rawItems, ctx);
@@ -848,6 +985,7 @@ export class AdminService {
    * @param {any} ctx
    */
   async getOne(rawSlug, rawId, ctx) {
+    this._assertRuntimeAuthSafe();
     assertRequestPathSafe(ctx);
     assertQuerySafe(ctx);
     const resource = this.getResourceOrFail(rawSlug);
@@ -855,17 +993,30 @@ export class AdminService {
 
     const safeIdStr = assertSafeRouteSegment(rawId, 'record id');
     const id = coercePrimaryKey(resource, safeIdStr);
-    const withDeleted = resource.softDelete && parseQueryBool(ctx.query?.withDeleted);
+    if (Array.isArray(ctx.query?.withDeleted)) {
+      throw new BadRequestException('Query parameter "withDeleted" must not be repeated.');
+    }
+    const publicSoftDelete = Boolean(resource.softDelete && !resource.deletedAtHidden);
+    const reqWithDeleted = parseQueryBool(ctx.query?.withDeleted);
+    if (reqWithDeleted && !publicSoftDelete) {
+      throw new BadRequestException(`Soft-delete filtering is not available on resource "${resource.slug}".`);
+    }
+    const withDeleted = publicSoftDelete && reqWithDeleted;
 
     const ds = this.getDataSource();
     const repo = ds.getRepository(resource.entity);
     const pkProp = resource.pkCol.propertyName;
 
-    const rawRecord = await repo.findOne({
-      select: resource.visibleColumnNames,
-      where: { [pkProp]: eq(id) },
-      withDeleted,
-    });
+    let rawRecord;
+    try {
+      rawRecord = await repo.findOne({
+        select: resource.visibleColumnNames,
+        where: { [pkProp]: eq(id) },
+        withDeleted,
+      });
+    } catch (err) {
+      rethrowMappedDatabaseError(err, resource);
+    }
     if (!rawRecord) {
       throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
     }
@@ -886,8 +1037,9 @@ export class AdminService {
    * @param {any} ctx
    */
   async create(rawSlug, ctx) {
+    this._assertRuntimeAuthSafe();
     assertRequestPathSafe(ctx);
-    assertAdminMutationCsrf(ctx);
+    this._assertCsrf(ctx);
     const resource = this.getResourceOrFail(rawSlug);
     await this.assertPermission(resource, 'canCreate', ctx);
 
@@ -962,8 +1114,9 @@ export class AdminService {
    * @param {any} ctx
    */
   async update(rawSlug, rawId, ctx) {
+    this._assertRuntimeAuthSafe();
     assertRequestPathSafe(ctx);
-    assertAdminMutationCsrf(ctx);
+    this._assertCsrf(ctx);
     const resource = this.getResourceOrFail(rawSlug);
     await this.assertPermission(resource, 'canView', ctx);
     await this.assertPermission(resource, 'canEdit', ctx);
@@ -1052,18 +1205,26 @@ export class AdminService {
       }
     }
 
+    let updateResult;
     try {
-      await repo.update(id, updatePayload);
+      updateResult = await repo.update(id, updatePayload);
     } catch (err) {
       rethrowMappedDatabaseError(err, resource);
+    }
+
+    if (updateResult && typeof updateResult.affected === 'number' && updateResult.affected === 0) {
+      throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
     }
 
     const updatedRaw = await repo.findOne({
       select: resource.visibleColumnNames,
       where: { [pkProp]: eq(id) },
     });
-    const afterSnapshot = sanitizeRecordForResponse(resource, updatedRaw || existingRaw);
-    const relationLabels = await this._resolveRelationLabels(resource, [updatedRaw || existingRaw], ctx);
+    if (!updatedRaw) {
+      throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
+    }
+    const afterSnapshot = sanitizeRecordForResponse(resource, updatedRaw);
+    const relationLabels = await this._resolveRelationLabels(resource, [updatedRaw], ctx);
 
     if (typeof resource.hooks.afterUpdate === 'function') {
       await resource.hooks.afterUpdate(afterSnapshot, ctx, beforeSnapshot);
@@ -1092,8 +1253,9 @@ export class AdminService {
    * @param {any} ctx
    */
   async remove(rawSlug, rawId, ctx) {
+    this._assertRuntimeAuthSafe();
     assertRequestPathSafe(ctx);
-    assertAdminMutationCsrf(ctx);
+    this._assertCsrf(ctx);
     const resource = this.getResourceOrFail(rawSlug);
     await this.assertPermission(resource, 'canView', ctx);
     await this.assertPermission(resource, 'canDelete', ctx);
@@ -1118,18 +1280,27 @@ export class AdminService {
       await resource.hooks.beforeDelete(beforeSnapshot, ctx);
     }
 
+    const publicSoftDelete = Boolean(resource.softDelete && !resource.deletedAtHidden);
     let afterSnapshot = null;
     try {
       if (resource.softDelete) {
-        await repo.softDelete(id);
-        const softDeletedRaw = await repo.findOne({
-          select: resource.visibleColumnNames,
-          where: { [pkProp]: eq(id) },
-          withDeleted: true,
-        });
-        afterSnapshot = sanitizeRecordForResponse(resource, softDeletedRaw);
+        const delResult = await repo.softDelete(id);
+        if (delResult && typeof delResult.affected === 'number' && delResult.affected === 0) {
+          throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
+        }
+        if (!resource.deletedAtHidden) {
+          const softDeletedRaw = await repo.findOne({
+            select: resource.visibleColumnNames,
+            where: { [pkProp]: eq(id) },
+            withDeleted: true,
+          });
+          afterSnapshot = sanitizeRecordForResponse(resource, softDeletedRaw);
+        }
       } else {
-        await repo.delete(id);
+        const delResult = await repo.delete(id);
+        if (delResult && typeof delResult.affected === 'number' && delResult.affected === 0) {
+          throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
+        }
       }
     } catch (err) {
       rethrowMappedDatabaseError(err, resource);
@@ -1143,7 +1314,7 @@ export class AdminService {
       ctx,
       resource,
       action: 'delete',
-      soft: resource.softDelete,
+      soft: publicSoftDelete,
       recordId: id,
       before: beforeSnapshot,
       after: afterSnapshot,
@@ -1151,7 +1322,7 @@ export class AdminService {
 
     return {
       deleted: true,
-      soft: resource.softDelete,
+      soft: publicSoftDelete,
       id: serializeJsonValue(id),
       data: afterSnapshot,
     };
@@ -1165,13 +1336,14 @@ export class AdminService {
    * @param {any} ctx
    */
   async restore(rawSlug, rawId, ctx) {
+    this._assertRuntimeAuthSafe();
     assertRequestPathSafe(ctx);
-    assertAdminMutationCsrf(ctx);
+    this._assertCsrf(ctx);
     const resource = this.getResourceOrFail(rawSlug);
     await this.assertPermission(resource, 'canView', ctx);
     await this.assertPermission(resource, 'canRestore', ctx);
 
-    if (!resource.softDelete) {
+    if (!resource.softDelete || resource.deletedAtHidden) {
       throw new BadRequestException(`Resource "${resource.slug}" does not support soft-delete / restore.`);
     }
 
@@ -1181,6 +1353,7 @@ export class AdminService {
     const ds = this.getDataSource();
     const repo = ds.getRepository(resource.entity);
     const pkProp = resource.pkCol.propertyName;
+    const deletedAtProp = resource.deletedAtCol.propertyName;
 
     const existingRaw = await repo.findOne({
       select: resource.visibleColumnNames,
@@ -1190,23 +1363,34 @@ export class AdminService {
     if (!existingRaw) {
       throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
     }
+    if (existingRaw[deletedAtProp] === null || existingRaw[deletedAtProp] === undefined) {
+      throw new BadRequestException(`Record "${String(id)}" in "${resource.slug}" is not soft-deleted.`);
+    }
     const beforeSnapshot = sanitizeRecordForResponse(resource, existingRaw);
 
     if (typeof resource.hooks.beforeRestore === 'function') {
       await resource.hooks.beforeRestore(beforeSnapshot, ctx);
     }
 
+    let restoreResult;
     try {
-      await repo.restore(id);
+      restoreResult = await repo.restore({ [pkProp]: eq(id), [deletedAtProp]: isNotNull() });
     } catch (err) {
       rethrowMappedDatabaseError(err, resource);
+    }
+
+    if (restoreResult && typeof restoreResult.affected === 'number' && restoreResult.affected === 0) {
+      throw new NotFoundException(`Record "${String(id)}" not found or not soft-deleted in "${resource.slug}".`);
     }
 
     const restoredRaw = await repo.findOne({
       select: resource.visibleColumnNames,
       where: { [pkProp]: eq(id) },
     });
-    const afterSnapshot = sanitizeRecordForResponse(resource, restoredRaw || existingRaw);
+    if (!restoredRaw) {
+      throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
+    }
+    const afterSnapshot = sanitizeRecordForResponse(resource, restoredRaw);
 
     if (typeof resource.hooks.afterRestore === 'function') {
       await resource.hooks.afterRestore(afterSnapshot, ctx);
@@ -1235,8 +1419,9 @@ export class AdminService {
    * @param {any} ctx
    */
   async executeAction(rawSlug, rawActionId, ctx) {
+    this._assertRuntimeAuthSafe();
     assertRequestPathSafe(ctx);
-    assertAdminMutationCsrf(ctx);
+    this._assertCsrf(ctx);
     const resource = this.getResourceOrFail(rawSlug);
     const actionId = assertSafeRouteSegment(rawActionId, 'action id');
 
@@ -1262,6 +1447,9 @@ export class AdminService {
 
     let withDeleted = false;
     if (Boolean(body.withDeleted)) {
+      if (resource.deletedAtHidden) {
+        throw new BadRequestException(`Soft-delete filtering is not available on resource "${resource.slug}".`);
+      }
       if (resource.softDelete) {
         if (!action.allowDeleted) {
           throw new ForbiddenException(
@@ -1286,18 +1474,24 @@ export class AdminService {
           `Bulk action "${action.id}" accepts at most ${maxBulkIds} IDs per request.`
         );
       }
-      const coercedIds = rawIds.map((rawId) => coercePrimaryKey(resource, rawId));
+      const coercedIds = [...new Set(rawIds.map((rawId) => coercePrimaryKey(resource, rawId)))];
       const rawRecords = await repo.find({
         select: resource.visibleColumnNames,
         where: { [pkProp]: inList(coercedIds) },
         withDeleted,
       });
+      const matchedIds = rawRecords.map((r) => r[pkProp]);
+      if (matchedIds.length === 0) {
+        throw new NotFoundException(
+          `No matching records found for bulk action "${action.id}" on resource "${resource.slug}".`
+        );
+      }
       const records = rawRecords.map((r) => sanitizeRecordForResponse(resource, r));
 
       let result;
       try {
         result = await action.handler({
-          ids: coercedIds,
+          ids: matchedIds,
           records,
           payload: body.payload,
           ctx,
@@ -1315,7 +1509,7 @@ export class AdminService {
         ctx,
         resource,
         action: `action:${action.id}`,
-        recordId: coercedIds,
+        recordId: matchedIds,
         before: records,
         after: safeResult,
       });
@@ -1324,7 +1518,7 @@ export class AdminService {
         ok: true,
         actionId: action.id,
         scope: 'bulk',
-        ids: coercedIds.map(serializeJsonValue),
+        ids: matchedIds.map(serializeJsonValue),
         count: records.length,
         result: safeResult,
       };

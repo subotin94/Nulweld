@@ -50,6 +50,7 @@ export function createAdminController(options = {}) {
           summary: 'Render Nulweld Admin Fluent SPA',
           guards: uiGuards,
           handler: (ctx) => {
+            adminService._assertRuntimeAuthSafe();
             assertRequestPathSafe(ctx, { status: 'forbidden' });
             const effectiveBasePath = resolveEffectiveBasePath(ctx, basePath, '/');
             return createAdminHtmlResponse({ title, basePath: effectiveBasePath });
@@ -59,7 +60,10 @@ export function createAdminController(options = {}) {
         assets: route.get('/assets/*assetPath', {
           summary: 'Serve allowlisted Nulweld Admin static assets',
           guards: uiGuards,
-          handler: (ctx) => createAdminAssetResponse(ctx.params.assetPath, ctx),
+          handler: (ctx) => {
+            adminService._assertRuntimeAuthSafe();
+            return createAdminAssetResponse(ctx.params.assetPath, ctx);
+          },
         }),
 
         // ------------------------------------------------------------------

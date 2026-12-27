@@ -9,7 +9,7 @@ import type {
   ModuleRef,
   RouteManifestEntry,
   RouteRegistry,
-} from '@nulweld/server';
+} from '../server/index.js';
 
 export interface DevToolsPersona {
   label: string;
@@ -46,6 +46,11 @@ export interface DevToolsModuleOptions {
   guards?: GuardInput[];
   /** Explicitly mark DevTools routes as public (`isPublic: true`) to bypass global `AuthGuard` (default: `false`). */
   public?: boolean;
+  /**
+   * Apply guards and global auth to the portal HTML shell & static assets (default: `true`).
+   * Set to `false` for Bearer-only apps so the built-in auth screen can load while `/api/manifest.json` remains guarded.
+   */
+  protectUi?: boolean;
   /** Register `DevToolsModule` as a global module (default: `false`). */
   global?: boolean;
 }
@@ -246,7 +251,11 @@ export declare function collectOrmMetadata(dataSource: any | null): Promise<DevT
 export declare function collectDiGraph(container: ModuleContainer | null): DevToolsDiManifest;
 export declare function resolveDataSource(container: ModuleContainer | null, explicitDataSource?: any): any | null;
 export declare function formatRelationCardinality(kind: string): RelationCardinality;
-export declare function sanitizeForJson<T = unknown>(value: T): any;
+export declare function sanitizeForJson<T = unknown>(
+  value: T,
+  seen?: WeakSet<object>,
+  opts?: { redactSensitive?: boolean }
+): any;
 
 export declare function escapeHtml(input: unknown): string;
 export declare function safeSerializeJson(value: unknown): string;
@@ -268,5 +277,6 @@ export declare function serveDevToolsAssetResponse(
 ): Promise<Response>;
 export declare function createDevToolsAssetMiddleware(options?: {
   basePath?: string;
+  globalPrefix?: string;
   rejectTraversalOnly?: boolean;
 }): MiddlewareFn;

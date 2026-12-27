@@ -4,6 +4,7 @@ import {
   DataSource,
   defineEntity,
   col,
+  sql,
   subscribeOrmQueries,
 } from '../../packages/orm/index.js';
 
@@ -438,6 +439,225 @@ describe('@nulweld/orm — Explicit Batched Relations, Cascades, ManyToMany & Qu
         ['express', 'fragile'],
         'Failed M2M sync must roll back DELETE and preserve previous links'
       );
+    } finally {
+      await ds.destroy();
+    }
+  });
+
+  it('parenthesizes JOIN ON extraCondition/scopes, supports SqlFragment joins, fixes 3-level shared intermediate hydration, filter-only to-many take(), afterLoad on joins, Buffer PKs, hidden FK/PK, and cascade remove', async () => {
+    const Addr = defineEntity({
+      name: 'Addr',
+      table: 'rel_addrs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        tenantId: col.varchar(16).notNull(),
+        city: col.varchar(64).notNull(),
+        customerId: col.int().notNull().select(false),
+      },
+      relations: (r) => ({
+        customer: r.manyToOne(() => Cust, { foreignKey: 'customerId' }),
+      }),
+    });
+    const Cust = defineEntity({
+      name: 'Cust',
+      table: 'rel_custs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        tenantId: col.varchar(16).notNull(),
+        name: col.varchar(64).notNull(),
+      },
+      relations: (r) => ({
+        addresses: r.oneToMany(() => Addr, { mappedBy: 'customer', cascade: ['remove'] }),
+        orders: r.oneToMany(() => Ord, { mappedBy: 'customer' }),
+      }),
+    });
+    const Ord = defineEntity({
+      name: 'Ord',
+      table: 'rel_ords',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        tenantId: col.varchar(16).notNull(),
+        code: col.varchar(32).notNull(),
+      },
+      relations: (r) => ({
+        customer: r.manyToOne(() => Cust, { foreignKey: 'customerId' }),
+        lines: r.oneToMany(() => Line, { mappedBy: 'order', cascade: ['insert', 'remove'] }),
+      }),
+    });
+    const Line = defineEntity({
+      name: 'Line',
+      table: 'rel_lines',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        tenantId: col.varchar(16).notNull(),
+        sku: col.varchar(32).notNull(),
+      },
+      relations: (r) => ({
+        order: r.manyToOne(() => Ord, { foreignKey: 'orderId' }),
+      }),
+    });
+
+    // Binary PK/FK entities for Buffer Map-key normalization
+    const BinParent = defineEntity({
+      name: 'BinParent',
+      table: 'bin_parents',
+      columns: {
+        id: col.blob().primaryKey(),
+        label: col.varchar(32).notNull(),
+      },
+      relations: (r) => ({
+        kids: r.oneToMany(() => BinChild, { mappedBy: 'parent' }),
+      }),
+    });
+    const BinChild = defineEntity({
+      name: 'BinChild',
+      table: 'bin_children',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        name: col.varchar(32).notNull(),
+        parentId: col.blob().notNull(),
+      },
+      relations: (r) => ({
+        parent: r.manyToOne(() => BinParent, { foreignKey: 'parentId' }),
+      }),
+    });
+
+    let activeTenant = 't1';
+    const loadedEvents = [];
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [Cust, Addr, Ord, Line, BinParent, BinChild],
+      scopes: {
+        tenant: {
+          appliesTo: (e) => e.hasColumn('tenantId'),
+          where: () => ({ tenantId: activeTenant }),
+          beforeInsert: (row) => ({ ...row, tenantId: activeTenant }),
+        },
+      },
+      subscribers: [
+        {
+          afterLoad({ entityMeta, entity }) {
+            loadedEvents.push(`${entityMeta.name}:${entity.name ?? entity.code ?? entity.city ?? entity.sku ?? ''}`);
+          },
+        },
+      ],
+      synchronize: true,
+    });
+    await ds.initialize();
+    try {
+      const custRepo = ds.getRepository(Cust);
+      const addrRepo = ds.getRepository(Addr);
+      const ordRepo = ds.getRepository(Ord);
+      const lineRepo = ds.getRepository(Line);
+
+      // Tenant 1 data: 1 shared customer with 2 addresses and 2 orders (each with 2 lines)
+      activeTenant = 't1';
+      const c1 = await custRepo.insert({ name: 'SharedCo' });
+      await addrRepo.insert([
+        { city: 'Berlin', customerId: c1.id },
+        { city: 'Munich', customerId: c1.id },
+      ]);
+      const o1 = await ordRepo.insert({
+        code: 'O-1',
+        customerId: c1.id,
+        lines: [{ sku: 'A' }, { sku: 'B' }],
+      });
+      const o2 = await ordRepo.insert({
+        code: 'O-2',
+        customerId: c1.id,
+        lines: [{ sku: 'A' }, { sku: 'C' }],
+      });
+
+      // Tenant 2 data that MUST NOT leak through unparenthesized OR in JOIN ON!
+      activeTenant = 't2';
+      const c2 = await custRepo.insert({ name: 'OtherTenantCo' });
+      await ordRepo.insert({ code: 'O-T2', customerId: c2.id, lines: [{ sku: 'SECRET' }] });
+
+      activeTenant = 't1';
+
+      // 1. JOIN extraCondition with `OR` MUST be parenthesized so it cannot bypass FK or tenant scope!
+      const joinOrBuilt = ordRepo
+        .createQueryBuilder('o')
+        .leftJoinAndSelect('o.lines', 'l', 'l.sku = :a OR l.sku = :b', { a: 'A', b: 'SECRET' })
+        .orderBy('o.id', 'ASC')
+        .getSqlAndParameters();
+      assert.ok(joinOrBuilt.sql.includes('AND ("l"."tenant_id" = ?) AND ("l"."sku" = ? OR "l"."sku" = ?)'));
+      const joinOrRows = await ordRepo
+        .createQueryBuilder('o')
+        .leftJoinAndSelect('o.lines', 'l', 'l.sku = :a OR l.sku = :b', { a: 'A', b: 'SECRET' })
+        .orderBy('o.id', 'ASC')
+        .getMany();
+      assert.equal(joinOrRows.length, 2);
+      assert.deepStrictEqual(joinOrRows[0].lines.map((l) => l.sku), ['A']);
+      assert.deepStrictEqual(joinOrRows[1].lines.map((l) => l.sku), ['A']);
+
+      // SqlFragment in JOIN extraCondition
+      const joinFragRows = await ordRepo
+        .createQueryBuilder('o')
+        .leftJoinAndSelect('o.lines', 'l', sql`${sql.ident('l', 'sku')} = ${'B'}`)
+        .where('o.id = :id', { id: o1.id })
+        .getMany();
+      assert.deepStrictEqual(joinFragRows[0].lines.map((l) => l.sku), ['B']);
+
+      // 2. 3-level join hydration: O1 and O2 share Customer c1 -> BOTH must get c1.addresses = [Berlin, Munich]!
+      loadedEvents.length = 0;
+      const threeLevel = await ordRepo
+        .createQueryBuilder('o')
+        .innerJoinAndSelect('o.customer', 'c')
+        .leftJoinAndSelect('c.addresses', 'a')
+        .orderBy('o.id', 'ASC')
+        .getMany();
+      assert.equal(threeLevel.length, 2);
+      assert.deepStrictEqual(threeLevel[0].customer.addresses.map((a) => a.city).sort(), ['Berlin', 'Munich']);
+      assert.deepStrictEqual(threeLevel[1].customer.addresses.map((a) => a.city).sort(), ['Berlin', 'Munich']);
+      // afterLoad emitted on joined entities too!
+      assert.ok(loadedEvents.includes('Cust:SharedCo'));
+      assert.ok(loadedEvents.includes('Addr:Berlin'));
+
+      // Duplicate addSelect on joined alias is deduplicated
+      const dedupQb = ordRepo
+        .createQueryBuilder('o')
+        .leftJoinAndSelect('o.customer', 'c')
+        .addSelect('c.name')
+        .addSelect('c.name')
+        .getSqlAndParameters();
+      const nameOccurrences = dedupQb.sql.split('"c"."name"').length - 1;
+      assert.equal(nameOccurrences, 1);
+
+      // 3. Filter-only to-many join (`innerJoin`, NOT `AndSelect`) respects `.take(2)` on deduplicated roots!
+      const filterOnlyTake = await ordRepo
+        .createQueryBuilder('o')
+        .innerJoin('o.lines', 'l')
+        .orderBy('o.id', 'ASC')
+        .take(2)
+        .getMany();
+      assert.equal(filterOnlyTake.length, 2);
+      assert.deepStrictEqual(filterOnlyTake.map((o) => o.code), ['O-1', 'O-2']);
+
+      // 4. Hidden inverse FK (`Addr.customerId` has `select: false`) still batches relations without leaking customerId
+      const custWithAddrs = await custRepo.findOne({ where: { id: c1.id }, relations: { addresses: true } });
+      assert.equal(custWithAddrs.addresses.length, 2);
+      assert.equal(custWithAddrs.addresses[0].customerId, undefined);
+
+      // 5. Buffer PK/FK batched relation loading via serializePkPart
+      const binId = Buffer.from([0xde, 0xad, 0xbe, 0xef]);
+      await ds.getRepository(BinParent).insert({ id: binId, label: 'BinRoot' });
+      await ds.getRepository(BinChild).insert({ name: 'BinKid', parentId: Buffer.from([0xde, 0xad, 0xbe, 0xef]) });
+      const loadedBin = await ds.getRepository(BinParent).find({ relations: { kids: true } });
+      assert.equal(loadedBin.length, 1);
+      assert.equal(loadedBin[0].kids.length, 1);
+      assert.equal(loadedBin[0].kids[0].name, 'BinKid');
+
+      // 6. cascade: ['remove'] deletes child Lines when deleting Order o1
+      assert.equal(await lineRepo.count(), 4);
+      await ordRepo.delete(o1.id);
+      assert.equal(await lineRepo.count(), 2);
+      assert.equal(await ordRepo.count(), 1);
+      // And deleting Cust c1 cascades remove to Addresses (o2 deleted first)
+      await ordRepo.delete(o2.id);
+      await custRepo.delete(c1.id);
+      assert.equal(await addrRepo.count(), 0);
     } finally {
       await ds.destroy();
     }

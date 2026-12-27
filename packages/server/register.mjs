@@ -184,6 +184,11 @@ function getWorkspacePackageMap() {
                   prefix: `${name}/${cleanSub.slice(0, -1)}`,
                   dir: path.resolve(pkgDir, rawTarget.slice(0, -1)),
                 });
+              } else if (cleanSub === '*' && (rawTarget === './*' || rawTarget === '*')) {
+                prefixes.push({
+                  prefix: `${name}/`,
+                  dir: path.resolve(pkgDir),
+                });
               } else {
                 exact.set(`${name}/${cleanSub}`, path.resolve(pkgDir, rawTarget));
               }
@@ -198,6 +203,7 @@ function getWorkspacePackageMap() {
     }
   }
 
+  prefixes.sort((a, b) => b.prefix.length - a.prefix.length);
   cachedWorkspaceMap = { exact, prefixes };
   return cachedWorkspaceMap;
 }
@@ -399,6 +405,7 @@ function loadWorkspaceLibMap(rootDir) {
   };
 
   scan(libsDir, 1);
+  prefixes.sort((a, b) => b.prefix.length - a.prefix.length);
   return { exact, prefixes, fingerprint, libsDir };
 }
 
@@ -583,35 +590,41 @@ export function registerDecoratorHooks(options = {}) {
           }
         }
 
-        // 2. Resolve extensionless relative imports (including dotted filenames like `./orders.service`
-        //    and directory `index.tsx` / `index.ts`) during SSR & decorated Node execution
+        // 2. Resolve extensionless relative imports (including dotted filenames like `./orders.service`,
+        //    query/hash suffixes like `./orders.service?v=1`, and directory `index.ts` / `index.tsx`)
+        //    regardless of whether TSX compilation is enabled.
         if (
-          enableTsx &&
           (specifier.startsWith('./') || specifier.startsWith('../')) &&
           context.parentURL &&
-          context.parentURL.startsWith('file:') &&
-          !KNOWN_RESOLVE_EXTENSIONS.has(path.posix.extname(specifier).toLowerCase())
+          context.parentURL.startsWith('file:')
         ) {
-          const parentDir = path.dirname(fileURLToPath(context.parentURL));
-          const probeExts = ['.tsx', '.ts', '.jsx', '.js', '.mjs'];
-          for (const ext of probeExts) {
-            const candidate = path.resolve(parentDir, specifier + ext);
-            if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-              return {
-                url: pathToFileURL(candidate).href,
-                shortCircuit: true,
-              };
-            }
-          }
-          const dirCandidate = path.resolve(parentDir, specifier);
-          if (fs.existsSync(dirCandidate) && fs.statSync(dirCandidate).isDirectory()) {
+          const suffixIdx = specifier.search(/[?#]/);
+          const specPath = suffixIdx === -1 ? specifier : specifier.slice(0, suffixIdx);
+          const specSuffix = suffixIdx === -1 ? '' : specifier.slice(suffixIdx);
+          if (!KNOWN_RESOLVE_EXTENSIONS.has(path.posix.extname(specPath).toLowerCase())) {
+            const parentDir = path.dirname(fileURLToPath(context.parentURL));
+            const probeExts = enableTsx
+              ? ['.tsx', '.ts', '.mts', '.jsx', '.js', '.mjs']
+              : ['.ts', '.mts', '.js', '.mjs'];
             for (const ext of probeExts) {
-              const indexCandidate = path.join(dirCandidate, 'index' + ext);
-              if (fs.existsSync(indexCandidate) && fs.statSync(indexCandidate).isFile()) {
+              const candidate = path.resolve(parentDir, specPath + ext);
+              if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
                 return {
-                  url: pathToFileURL(indexCandidate).href,
+                  url: pathToFileURL(candidate).href + specSuffix,
                   shortCircuit: true,
                 };
+              }
+            }
+            const dirCandidate = path.resolve(parentDir, specPath);
+            if (fs.existsSync(dirCandidate) && fs.statSync(dirCandidate).isDirectory()) {
+              for (const ext of probeExts) {
+                const indexCandidate = path.join(dirCandidate, 'index' + ext);
+                if (fs.existsSync(indexCandidate) && fs.statSync(indexCandidate).isFile()) {
+                  return {
+                    url: pathToFileURL(indexCandidate).href + specSuffix,
+                    shortCircuit: true,
+                  };
+                }
               }
             }
           }

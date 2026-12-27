@@ -3,14 +3,34 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createAppModule, createFullstackApp, resolveJwtSecret } from '../../apps/erp-api/app.module.ts';
-import { UserEntity, OrderEntity } from '../../apps/erp-api/entities.ts';
+import {
+  createAppModule,
+  createFullstackApp,
+  isProductionPosture,
+  resolveJwtSecret,
+} from '../../apps/erp-api/app.module.ts';
+import { UserEntity, OrderEntity, VIEWER_PERMISSIONS } from '../../apps/erp-api/entities.ts';
+import { parsePort } from '../../apps/erp-api/main.ts';
+import {
+  MAX_SSE_SUBSCRIBERS_PER_USER,
+  MAX_TICKETS_PER_USER,
+  ORDER_CHANGED_EVENT,
+  OrdersRealtimeHub,
+} from '../../apps/erp-api/orders.gateway.ts';
 import { DEMO_CREDENTIALS, seedDemoDatabase } from '../../apps/erp-api/seed.ts';
-import { eq } from '../../packages/orm/index.js';
-import { JwtService, PasswordService, computeWebSocketAccept, encodeWsFrame, WS_OPCODES } from '../../packages/server/index.js';
+import { DataSource, eq } from '../../packages/orm/index.js';
+import {
+  JwtService,
+  PasswordService,
+  computeWebSocketAccept,
+  createServer,
+  encodeWsFrame,
+  WS_OPCODES,
+} from '../../packages/server/index.js';
 import { compileTsx } from '../../packages/cli/tsx-compiler.mjs';
 import { compileScss } from '../../packages/cli/scss-compiler.mjs';
 
@@ -1152,5 +1172,564 @@ test('demo-fullstack: WS proxied Origin handling (dev loopback 101, prod cross-p
       } catch {}
     }
     await app.close();
+  }
+});
+
+test('demo-fullstack: regression suite — bounds, integer cents, empty order rejection, optimistic PATCH, idempotent restore, and cross-resource RBAC gating', async () => {
+  const { app, dataSource } = await createFullstackApp({
+    database: ':memory:',
+    logger: { level: 'silent' },
+  });
+
+  try {
+    const admin = await loginToken(app, DEMO_CREDENTIALS.admin.email, DEMO_CREDENTIALS.admin.password);
+    const adminHeaders = { Authorization: `Bearer ${admin.accessToken}` };
+    const { items: customers } = await (await app.fetch('/api/customers', { headers: adminHeaders })).json();
+    const customer = customers[0];
+
+    // 1. Empty CreateOrderDto (neither items nor totalAmount) is rejected with 400 (no silent $0.00 fabrication)
+    const emptyOrderRes = await app.fetch('/api/orders', {
+      method: 'POST',
+      headers: adminHeaders,
+      json: {
+        orderNumber: 'ORD-EMPTY-1',
+        customerId: customer.id,
+        currency: 'EUR',
+      },
+    });
+    assert.equal(emptyOrderRes.status, 400);
+
+    // 2. Non-existent customerId returns 404 inside transaction
+    const missingCustRes = await app.fetch('/api/orders', {
+      method: 'POST',
+      headers: adminHeaders,
+      json: {
+        orderNumber: 'ORD-NO-CUST-1',
+        customerId: '99999999-9999-4999-8999-999999999999',
+        currency: 'EUR',
+        totalAmount: 100,
+      },
+    });
+    assert.equal(missingCustRes.status, 404);
+
+    // 3. Upper bounds & computed total overflow (> 9_999_999_999.99) rejected with 400
+    const overQty = await app.fetch('/api/orders', {
+      method: 'POST',
+      headers: adminHeaders,
+      json: {
+        orderNumber: 'ORD-OVER-QTY',
+        customerId: customer.id,
+        items: [{ sku: 'SKU-1', description: 'Too many units', quantity: 1_000_001, unitPrice: 1 }],
+      },
+    });
+    assert.equal(overQty.status, 400);
+
+    const overPrice = await app.fetch('/api/orders', {
+      method: 'POST',
+      headers: adminHeaders,
+      json: {
+        orderNumber: 'ORD-OVER-PRICE',
+        customerId: customer.id,
+        items: [{ sku: 'SKU-1', description: 'Too pricey', quantity: 1, unitPrice: 10_000_001 }],
+      },
+    });
+    assert.equal(overPrice.status, 400);
+
+    const overTotal = await app.fetch('/api/orders', {
+      method: 'POST',
+      headers: adminHeaders,
+      json: {
+        orderNumber: 'ORD-OVER-TOTAL',
+        customerId: customer.id,
+        totalAmount: 1_000_000_000,
+      },
+    });
+    assert.equal(overTotal.status, 400);
+
+    const overComputed = await app.fetch('/api/orders', {
+      method: 'POST',
+      headers: adminHeaders,
+      json: {
+        orderNumber: 'ORD-OVER-COMP',
+        customerId: customer.id,
+        items: [{ sku: 'SKU-1', description: 'Exceeds max computed total', quantity: 100_000, unitPrice: 200_000 }],
+      },
+    });
+    assert.equal(overComputed.status, 400);
+
+    // 4. Exact integer-cent arithmetic (0.10 + 0.20 === '0.30', 19.99 * 3 === '59.97')
+    const centRes = await app.fetch('/api/orders', {
+      method: 'POST',
+      headers: adminHeaders,
+      json: {
+        orderNumber: 'ORD-CENTS-1',
+        customerId: customer.id,
+        currency: 'USD',
+        items: [
+          { sku: 'PEN-01', description: 'Ten cent washer', quantity: 1, unitPrice: 0.1 },
+          { sku: 'PEN-02', description: 'Twenty cent bolt', quantity: 1, unitPrice: 0.2 },
+          { sku: 'KIT-03', description: 'Three precision kits', quantity: 3, unitPrice: 19.99 },
+        ],
+      },
+    });
+    assert.equal(centRes.status, 201);
+    const centOrder = await centRes.json();
+    assert.equal(centOrder.totalAmount, '60.27');
+
+    // 5. Optimistic concurrency on PATCH /api/orders/:id
+    const patchOk = await app.fetch(`/api/orders/${centOrder.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      json: { notes: 'Versioned note', version: centOrder.version },
+    });
+    assert.equal(patchOk.status, 200);
+    const patched = await patchOk.json();
+    assert.equal(patched.version, centOrder.version + 1);
+    assert.equal(patched.notes, 'Versioned note');
+
+    const patchConflict = await app.fetch(`/api/orders/${centOrder.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      json: { notes: 'Stale write', version: centOrder.version },
+    });
+    assert.equal(patchConflict.status, 409);
+
+    // 6. OrdersService.restore() on active (non-deleted) order short-circuits without emitting order.restored
+    const busEvents = [];
+    const unsub = app.eventBus.on(ORDER_CHANGED_EVENT, (evt) => busEvents.push(evt));
+    try {
+      const noopRestore = await app.fetch(`/api/orders/${centOrder.id}/restore`, {
+        method: 'POST',
+        headers: adminHeaders,
+      });
+      assert.equal(noopRestore.status, 200);
+      assert.equal(
+        busEvents.some((e) => e.type === 'order.restored'),
+        false,
+        'Restoring an already active order must not emit a spurious order.restored event',
+      );
+    } finally {
+      unsub();
+    }
+
+    // 7. Cross-resource RBAC relation gating
+    const passwordService = app.get(PasswordService);
+    const jwtService = app.get(JwtService);
+    const usersRepo = dataSource.getRepository(UserEntity);
+
+    const ordersOnlyUser = await usersRepo.insert({
+      email: 'orders-only@nulweld.dev',
+      fullName: 'Orders Only',
+      role: 'VIEWER',
+      permissions: ['orders.read'],
+      passwordHash: await passwordService.hash('OrdersOnly123!'),
+      active: true,
+    });
+    const customersOnlyUser = await usersRepo.insert({
+      email: 'customers-only@nulweld.dev',
+      fullName: 'Customers Only',
+      role: 'VIEWER',
+      permissions: ['customers.read'],
+      passwordHash: await passwordService.hash('CustomersOnly123!'),
+      active: true,
+    });
+
+    const ordersOnlyHeaders = {
+      Authorization: `Bearer ${jwtService.sign({ sub: ordersOnlyUser.id, email: ordersOnlyUser.email, role: 'VIEWER' })}`,
+    };
+    const customersOnlyHeaders = {
+      Authorization: `Bearer ${jwtService.sign({ sub: customersOnlyUser.id, email: customersOnlyUser.email, role: 'VIEWER' })}`,
+    };
+
+    const restrictedList = await (await app.fetch('/api/orders', { headers: ordersOnlyHeaders })).json();
+    assert.ok(restrictedList.items.length > 0);
+    assert.equal(
+      restrictedList.items[0].customer,
+      undefined,
+      'User without customers.read must not receive embedded customer relation on GET /api/orders',
+    );
+    const restrictedOrderOne = await (
+      await app.fetch(`/api/orders/${centOrder.id}`, { headers: ordersOnlyHeaders })
+    ).json();
+    assert.equal(
+      restrictedOrderOne.customer,
+      undefined,
+      'User without customers.read must not receive embedded customer relation on GET /api/orders/:id',
+    );
+
+    const restrictedCustomerOne = await (
+      await app.fetch(`/api/customers/${customer.id}`, { headers: customersOnlyHeaders })
+    ).json();
+    assert.equal(
+      restrictedCustomerOne.orders,
+      undefined,
+      'User without orders.read must not receive embedded orders relation on GET /api/customers/:id',
+    );
+
+    // Admin (has both read permissions) still receives embedded orders on GET /api/customers/:id
+    const adminCustomerOne = await (
+      await app.fetch(`/api/customers/${customer.id}`, { headers: adminHeaders })
+    ).json();
+    assert.ok(Array.isArray(adminCustomerOne.orders), 'Admin with orders.read should receive customer.orders');
+  } finally {
+    await app.close();
+  }
+});
+
+test('demo-fullstack: regression suite — production posture (staging/PRODUCTION/non-loopback HOST), CORS allowlist, CSP/HSTS, PUBLIC_ORIGIN WS/SSE, and SSR fail-fast', async () => {
+  // 1. Centralized posture checks
+  assert.equal(isProductionPosture({ NODE_ENV: 'staging' }), true);
+  assert.equal(isProductionPosture({ NODE_ENV: '  PRODUCTION  ' }), true);
+  assert.equal(isProductionPosture({ NODE_ENV: 'prod' }), true);
+  assert.equal(isProductionPosture({ NODE_ENV: 'uat' }), true);
+  assert.equal(isProductionPosture({ HOST: '0.0.0.0' }), true);
+  assert.equal(isProductionPosture({ NODE_ENV: 'development', HOST: '0.0.0.0' }), false);
+  assert.equal(isProductionPosture({ NODE_ENV: 'test', HOST: '0.0.0.0' }), false);
+  assert.equal(isProductionPosture({}), false);
+  assert.equal(isProductionPosture({ HOST: '127.0.0.1' }), false);
+
+  // 2. PORT validation helper
+  assert.equal(parsePort(undefined), 3000);
+  assert.equal(parsePort('0'), 0);
+  assert.equal(parsePort('4000'), 4000);
+  assert.equal(parsePort('65535'), 65535);
+  for (const badPort of ['', '   ', 'abc', '-1', '65536', '3000.5', 'NaN']) {
+    assert.throws(() => parsePort(badPort), /Invalid PORT/);
+  }
+
+  // 3. SSR mode without compiled webDir/webRoot/NULWELD_WEB_DIR fails fast
+  const prevWebDir = process.env.NULWELD_WEB_DIR;
+  delete process.env.NULWELD_WEB_DIR;
+  try {
+    await assert.rejects(
+      () => createFullstackApp({ database: ':memory:', renderMode: 'ssr', logger: { level: 'silent' } }),
+      /SSR configuration error/i,
+    );
+
+    // Valid webDir with index.html succeeds and renders SSR HTML
+    const tmpWebDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-ssr-web-'));
+    try {
+      fs.writeFileSync(
+        path.join(tmpWebDir, 'index.html'),
+        '<!doctype html><html><body><div id="app"><!--ssr-outlet--></div><!--ssr-state--></body></html>',
+        'utf8',
+      );
+      const { app: ssrApp } = await createFullstackApp({
+        database: ':memory:',
+        renderMode: 'ssr',
+        webDir: tmpWebDir,
+        logger: { level: 'silent' },
+      });
+      try {
+        const ssrRes = await ssrApp.fetch('/');
+        assert.equal(ssrRes.status, 200);
+        const ssrHtml = await ssrRes.text();
+        assert.ok(ssrHtml.includes('Nulweld Full-Stack'));
+        assert.ok(ssrRes.headers.get('content-security-policy')?.includes("default-src 'self'"));
+      } finally {
+        await ssrApp.close();
+      }
+    } finally {
+      fs.rmSync(tmpWebDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevWebDir === undefined) delete process.env.NULWELD_WEB_DIR;
+    else process.env.NULWELD_WEB_DIR = prevWebDir;
+  }
+
+  // 4. Staging posture fails closed on JWT_SECRET, CORS, DevTools, HSTS, and supports PUBLIC_ORIGIN WS
+  const prevEnv = process.env.NODE_ENV;
+  const prevSecret = process.env.JWT_SECRET;
+  process.env.NODE_ENV = 'staging';
+  delete process.env.JWT_SECRET;
+
+  try {
+    assert.throws(() => resolveJwtSecret(), /JWT_SECRET/);
+
+    const strongSecret = 'staging-strong-hs256-secret-key-0123456789abcdef';
+    // Production posture with unset CORS_ORIGINS blocks localhost CORS reflection and enables HSTS + CSP
+    const { app: prodNoCors } = await createFullstackApp({
+      database: ':memory:',
+      jwtSecret: strongSecret,
+      logger: { level: 'silent' },
+    });
+    try {
+      const noCorsRes = await prodNoCors.fetch('/api/auth/personas', {
+        headers: { Origin: 'http://127.0.0.1:4200' },
+      });
+      assert.equal(noCorsRes.status, 200);
+      assert.equal(noCorsRes.headers.get('access-control-allow-origin'), null);
+      assert.match(noCorsRes.headers.get('strict-transport-security') || '', /max-age=/i);
+      assert.match(noCorsRes.headers.get('content-security-policy') || '', /default-src 'self'/i);
+      assert.equal((await prodNoCors.fetch('/__devtools')).status, 404);
+      assert.equal(
+        (await prodNoCors.fetch('/api/auth/demo-login', { method: 'POST', json: { persona: 'admin' } })).status,
+        403,
+      );
+    } finally {
+      await prodNoCors.close();
+    }
+
+    // Production posture with explicit CORS_ORIGINS & PUBLIC_ORIGIN allows only configured proxy origin
+    const { app: prodProxy, dataSource: prodDs } = await createFullstackApp({
+      database: ':memory:',
+      jwtSecret: strongSecret,
+      synchronize: true,
+      corsOrigins: ['https://erp.example.com'],
+      publicOrigin: 'https://erp.example.com',
+      logger: { level: 'silent' },
+    });
+    const info = await prodProxy.listen({ port: 0, host: '127.0.0.1' });
+    let wsConn = null;
+    try {
+      const allowCors = await prodProxy.fetch('/api/auth/personas', {
+        headers: { Origin: 'https://erp.example.com' },
+      });
+      assert.equal(allowCors.headers.get('access-control-allow-origin'), 'https://erp.example.com');
+      const denyLocalCors = await prodProxy.fetch('/api/auth/personas', {
+        headers: { Origin: 'http://localhost:4200' },
+      });
+      assert.equal(denyLocalCors.headers.get('access-control-allow-origin'), null);
+
+      // Seed an active user directly so we can test WS upgrade with PUBLIC_ORIGIN behind TLS reverse proxy
+      const pw = prodProxy.get(PasswordService);
+      const jwt = prodProxy.get(JwtService);
+      const user = await prodDs.getRepository(UserEntity).insert({
+        email: 'proxy-user@erp.example.com',
+        fullName: 'Proxy User',
+        role: 'ADMIN',
+        permissions: ['orders.read'],
+        passwordHash: await pw.hash('ProxyPass123!'),
+        active: true,
+      });
+      const token = jwt.sign({ sub: user.id, email: user.email, role: 'ADMIN' });
+
+      wsConn = await connectRawWebSocket({
+        host: '127.0.0.1',
+        port: info.port,
+        pathWithQuery: '/ws/orders',
+        headers: { Authorization: `Bearer ${token}`, Origin: 'https://erp.example.com' },
+      });
+      assert.equal(wsConn.upgraded, true, 'PUBLIC_ORIGIN must be accepted on WS upgrade in production posture');
+
+      const blockedWs = await connectRawWebSocket({
+        host: '127.0.0.1',
+        port: info.port,
+        pathWithQuery: '/ws/orders',
+        headers: { Authorization: `Bearer ${token}`, Origin: 'https://other.example.com' },
+      });
+      assert.equal(blockedWs.upgraded, false);
+      assert.equal(blockedWs.statusCode, 403);
+    } finally {
+      if (wsConn) wsConn.close();
+      await prodProxy.close();
+    }
+  } finally {
+    if (prevEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevEnv;
+    if (prevSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = prevSecret;
+  }
+});
+
+test('demo-fullstack: regression suite — per-user ticket/SSE caps, SSE ticket retry omission, realtime rateLimit, login password bounds/dummy verify, Admin User hooks, and direct createServer EventBus wiring', async () => {
+  const { app, dataSource } = await createFullstackApp({
+    database: ':memory:',
+    realtimeRateLimitMax: 40,
+    logger: { level: 'silent' },
+  });
+
+  try {
+    const admin = await loginToken(app, DEMO_CREDENTIALS.admin.email, DEMO_CREDENTIALS.admin.password);
+    const viewer = await loginToken(app, DEMO_CREDENTIALS.viewer.email, DEMO_CREDENTIALS.viewer.password);
+    const adminHeaders = { Authorization: `Bearer ${admin.accessToken}` };
+    const viewerHeaders = { Authorization: `Bearer ${viewer.accessToken}` };
+
+    // 1. Login max password length (128) rejected with 400
+    const longPwRes = await app.fetch('/api/auth/login', {
+      method: 'POST',
+      json: { email: DEMO_CREDENTIALS.admin.email, password: 'a'.repeat(129) },
+    });
+    assert.equal(longPwRes.status, 400);
+
+    // 2. Dummy scrypt verify runs for unknown email (timing equalization)
+    const passwordService = app.get(PasswordService);
+    const origVerify = passwordService.verify.bind(passwordService);
+    let verifyCount = 0;
+    passwordService.verify = async (...args) => {
+      verifyCount += 1;
+      return origVerify(...args);
+    };
+    try {
+      const unknownLogin = await app.fetch('/api/auth/login', {
+        method: 'POST',
+        json: { email: 'nonexistent@nulweld.dev', password: 'SomePassword123!' },
+      });
+      assert.equal(unknownLogin.status, 401);
+      assert.equal(verifyCount, 1, 'PasswordService.verify must run with dummy scrypt hash for unknown users');
+    } finally {
+      passwordService.verify = origVerify;
+    }
+
+    // 3. Per-user ticket cap evicts ONLY that user's own bucket, never another user's ticket
+    const hub = app.get(OrdersRealtimeHub);
+    const viewerTicket = hub.issueTicket(viewer.user.id).ticket;
+    const adminTickets = [];
+    for (let i = 0; i < MAX_TICKETS_PER_USER + 3; i++) {
+      adminTickets.push(hub.issueTicket(admin.user.id).ticket);
+    }
+    assert.equal(hub.consumeTicket(adminTickets[0]), null, 'Oldest ticket in user own bucket should be evicted');
+    assert.equal(hub.consumeTicket(adminTickets[adminTickets.length - 1]), admin.user.id);
+    assert.equal(
+      hub.consumeTicket(viewerTicket),
+      viewer.user.id,
+      'Another user ticket must NEVER be evicted by a different user issuing tickets',
+    );
+
+    // 4. Ticket-authenticated SSE omits `retry:` while Bearer SSE includes `retry: 3000`,
+    //    and per-user SSE subscriber cap (MAX_SSE_SUBSCRIBERS_PER_USER) returns 429 on excess streams
+    const adminStreams = [];
+    const aborts = [];
+    try {
+      for (let i = 0; i < MAX_SSE_SUBSCRIBERS_PER_USER; i++) {
+        const tRes = await app.fetch('/api/orders/realtime-ticket', { method: 'POST', headers: adminHeaders });
+        assert.equal(tRes.status, 200);
+        const { ticket } = await tRes.json();
+        const ac = new AbortController();
+        aborts.push(ac);
+        const sRes = await app.fetch(`/api/orders/stream?ticket=${encodeURIComponent(ticket)}`, {
+          signal: ac.signal,
+        });
+        assert.equal(sRes.status, 200);
+        const reader = sRes.body.getReader();
+        const firstChunk = await reader.read();
+        const text = new TextDecoder().decode(firstChunk.value || new Uint8Array());
+        if (i === 0) {
+          assert.equal(text.includes('retry:'), false, 'Single-use ticket SSE must NOT emit retry directive');
+        }
+        adminStreams.push(reader);
+      }
+
+      // 6th concurrent SSE stream for Admin must return 429 Too Many Requests
+      const excessRes = await app.fetch('/api/orders/stream', { headers: adminHeaders });
+      assert.equal(excessRes.status, 429);
+
+      // Viewer (different user) can still open a Bearer SSE stream (and receives retry: 3000)
+      const viewerAbort = new AbortController();
+      aborts.push(viewerAbort);
+      const viewerSse = await app.fetch('/api/orders/stream', {
+        headers: viewerHeaders,
+        signal: viewerAbort.signal,
+      });
+      assert.equal(viewerSse.status, 200);
+      const vReader = viewerSse.body.getReader();
+      const vChunk = await vReader.read();
+      const vText = new TextDecoder().decode(vChunk.value || new Uint8Array());
+      assert.match(vText, /retry:\s*3000/, 'Bearer-authenticated SSE should still include retry: 3000');
+      await vReader.cancel().catch(() => {});
+    } finally {
+      for (const ac of aborts) ac.abort();
+      for (const r of adminStreams) await r.cancel().catch(() => {});
+    }
+
+    // 5. Admin UserEntity beforeCreate & beforeUpdate hooks: normalize email, reject unknown permissions, sync role permissions
+    const badPermCreate = await app.fetch('/admin/api/resources/users', {
+      method: 'POST',
+      headers: adminHeaders,
+      json: {
+        email: '  BadPerms@Nulweld.DEV ',
+        fullName: 'Bad Perm User',
+        role: 'VIEWER',
+        permissions: ['super.root.everything'],
+        active: true,
+      },
+    });
+    assert.equal(badPermCreate.status, 400);
+
+    const normCreate = await app.fetch('/admin/api/resources/users', {
+      method: 'POST',
+      headers: adminHeaders,
+      json: {
+        email: '  Promoted@Nulweld.DEV  ',
+        fullName: 'Role Sync User',
+        role: 'ADMIN',
+        active: true,
+      },
+    });
+    assert.equal(normCreate.status, 201);
+    const createdUser = (await normCreate.json()).data;
+    assert.equal(createdUser.email, 'promoted@nulweld.dev');
+    assert.ok(createdUser.permissions.includes('orders.delete'));
+
+    // Demoting ADMIN -> VIEWER without explicit permissions automatically syncs to VIEWER_PERMISSIONS
+    const demoteRes = await app.fetch(`/admin/api/resources/users/${createdUser.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      json: {
+        email: '  DEMOTED@Nulweld.DEV ',
+        role: 'VIEWER',
+      },
+    });
+    assert.equal(demoteRes.status, 200);
+    const demotedUser = (await demoteRes.json()).data;
+    assert.equal(demotedUser.email, 'demoted@nulweld.dev');
+    assert.deepEqual([...demotedUser.permissions].sort(), [...VIEWER_PERMISSIONS].sort());
+
+    const badPermPatch = await app.fetch(`/admin/api/resources/users/${createdUser.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      json: { permissions: ['not.a.real.permission'] },
+    });
+    assert.equal(badPermPatch.status, 400);
+  } finally {
+    await app.close();
+  }
+
+  // 6. Rate-limiting on /api/orders/realtime-ticket returns 429
+  const { app: rlApp } = await createFullstackApp({
+    database: ':memory:',
+    realtimeRateLimitMax: 2,
+    logger: { level: 'silent' },
+  });
+  try {
+    const admin = await loginToken(rlApp, DEMO_CREDENTIALS.admin.email, DEMO_CREDENTIALS.admin.password);
+    const headers = { Authorization: `Bearer ${admin.accessToken}` };
+    assert.equal((await rlApp.fetch('/api/orders/realtime-ticket', { method: 'POST', headers })).status, 200);
+    assert.equal((await rlApp.fetch('/api/orders/realtime-ticket', { method: 'POST', headers })).status, 200);
+    assert.equal((await rlApp.fetch('/api/orders/realtime-ticket', { method: 'POST', headers })).status, 429);
+  } finally {
+    await rlApp.close();
+  }
+
+  // 7. Direct createServer(createAppModule(...)) wires EventBus in RuntimeLifecycleHook for Admin confirm-order broadcasts
+  const DirectModule = createAppModule({ database: ':memory:' });
+  const directApp = await createServer(DirectModule, { logger: { level: 'silent' } });
+  try {
+    const ds = directApp.get(DataSource);
+    const pw = directApp.get(PasswordService);
+    await seedDemoDatabase(ds, pw);
+    const admin = await loginToken(directApp, DEMO_CREDENTIALS.admin.email, DEMO_CREDENTIALS.admin.password);
+    const headers = { Authorization: `Bearer ${admin.accessToken}` };
+    const orders = (await (await directApp.fetch('/admin/api/resources/orders', { headers })).json()).items;
+    const draft = orders.find((o) => o.status === 'draft');
+    assert.ok(draft);
+
+    const emitted = [];
+    const unsub = directApp.eventBus.on(ORDER_CHANGED_EVENT, (evt) => emitted.push(evt));
+    try {
+      const res = await directApp.fetch('/admin/api/resources/orders/actions/confirm-order', {
+        method: 'POST',
+        headers,
+        json: { id: draft.id },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(emitted.length, 1, 'Direct createServer(AppModule) must wire EventBus for Admin confirm-order');
+      assert.equal(emitted[0].type, 'order.confirmed');
+      assert.equal(emitted[0].orderId, draft.id);
+    } finally {
+      unsub();
+    }
+  } finally {
+    await directApp.close();
   }
 });

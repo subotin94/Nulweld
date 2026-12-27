@@ -63,11 +63,15 @@ function mergeHeaders(baseHeaders, overrideHeaders) {
 }
 
 /**
- * @param {Record<string, string>} headers
+ * @param {Record<string, string> | Headers | null | undefined} headers
  * @param {string} lowerName
  * @returns {boolean}
  */
 function hasHeader(headers, lowerName) {
+  if (!headers) return false;
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+    return headers.has(lowerName);
+  }
   return Object.keys(headers).some((k) => k.toLowerCase() === lowerName);
 }
 
@@ -137,10 +141,14 @@ function stripSensitiveHeaders(defaultHeaders) {
  * @param {string} baseUrl
  * @param {string} path
  * @param {Record<string, any>} [params]
+ * @param {boolean} [allowProtocolRelative=true]
  * @returns {string}
  */
-function buildUrl(baseUrl, path, params) {
+function buildUrl(baseUrl, path, params, allowProtocolRelative = true) {
   const rawPath = String(path ?? '');
+  if (!allowProtocolRelative && /^\/\/|^\/\\|^\\/.test(rawPath)) {
+    throw new Error(`Protocol-relative route path "${rawPath}" is not allowed`);
+  }
   let url;
   if (/^https?:\/\//i.test(rawPath) || rawPath.startsWith('//')) {
     url = rawPath;
@@ -309,7 +317,7 @@ export function createHttpClient({
    * @param {any} [opts]
    */
   async function request(path, opts = {}) {
-    const resolvedUrl = buildUrl(baseUrl, path, opts.params ?? opts.query);
+    const resolvedUrl = buildUrl(baseUrl, path, opts.params ?? opts.query, !opts._fromRouteTemplate);
     const fetchFn = customFetch || globalThis.fetch;
     if (typeof fetchFn !== 'function') {
       throw new HttpError({
@@ -322,7 +330,8 @@ export function createHttpClient({
 
     const crossOrigin = isCrossOriginUrl(baseUrl, resolvedUrl);
     const effectiveDefaults = crossOrigin ? stripSensitiveHeaders(defaultHeaders) : defaultHeaders;
-    const effectiveCredentials = crossOrigin ? undefined : (opts.credentials ?? defaultCredentials);
+    const effectiveCredentials =
+      opts.credentials !== undefined ? opts.credentials : (crossOrigin ? undefined : defaultCredentials);
 
     /** @type {Set<string>} */
     const explicitOptHeaderKeys = new Set();
@@ -331,8 +340,10 @@ export function createHttpClient({
         typeof Headers !== 'undefined' && opts.headers instanceof Headers
           ? Array.from(opts.headers.entries())
           : Object.entries(opts.headers);
-      for (const [k] of optEntries) {
-        explicitOptHeaderKeys.add(k.toLowerCase());
+      for (const [k, v] of optEntries) {
+        if (v !== undefined && v !== null) {
+          explicitOptHeaderKeys.add(k.toLowerCase());
+        }
       }
     }
 
@@ -352,12 +363,11 @@ export function createHttpClient({
       if (updated && typeof updated === 'object') {
         config = updated;
       }
-      if (!crossOrigin && config.url !== resolvedUrl && isCrossOriginUrl(baseUrl, config.url)) {
-        if (config.headers && typeof config.headers === 'object') {
-          for (const k of Object.keys(config.headers)) {
-            if (SENSITIVE_HEADER_RE.test(k) && !explicitOptHeaderKeys.has(k.toLowerCase())) {
-              delete config.headers[k];
-            }
+      config.headers = mergeHeaders(config.headers);
+      if (isCrossOriginUrl(baseUrl, config.url)) {
+        for (const k of Object.keys(config.headers)) {
+          if (SENSITIVE_HEADER_RE.test(k) && !explicitOptHeaderKeys.has(k.toLowerCase())) {
+            delete config.headers[k];
           }
         }
         if (opts.credentials === undefined) {
@@ -366,8 +376,12 @@ export function createHttpClient({
       }
     }
 
-    let serializedBody = config.body;
-    if (serializedBody !== undefined && serializedBody !== null && !isRawBody(serializedBody)) {
+    const method = String(config.method || 'GET').toUpperCase();
+    config.method = method;
+    const allowsBody = method !== 'GET' && method !== 'HEAD';
+
+    let serializedBody = allowsBody ? config.body : undefined;
+    if (allowsBody && serializedBody !== undefined && serializedBody !== null && !isRawBody(serializedBody)) {
       serializedBody = JSON.stringify(serializedBody);
       if (!hasHeader(config.headers, 'content-type')) {
         config.headers['Content-Type'] = 'application/json';
@@ -399,17 +413,27 @@ export function createHttpClient({
       }, config.timeoutMs);
     }
 
+    const cleanupAbort = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    };
+
     /** @type {Response | undefined} */
     let response;
     let parsedBody;
     try {
       /** @type {RequestInit} */
       const init = {
-        method: config.method,
+        method,
         headers: config.headers,
         signal: controller.signal,
       };
-      if (serializedBody !== undefined && serializedBody !== null && config.method !== 'GET' && config.method !== 'HEAD') {
+      if (allowsBody && serializedBody !== undefined && serializedBody !== null) {
         init.body = serializedBody;
       }
       if (config.credentials !== undefined) {
@@ -428,7 +452,10 @@ export function createHttpClient({
         );
       }
     } catch (err) {
-      const httpErr = timedOut
+      const wasTimedOut = timedOut;
+      const wasAborted = controller.signal.aborted;
+      cleanupAbort();
+      const httpErr = wasTimedOut
         ? new HttpError({
             message: `Request timed out after ${config.timeoutMs}ms`,
             status: 408,
@@ -439,7 +466,7 @@ export function createHttpClient({
           })
         : err instanceof HttpError
           ? err
-          : !response || controller.signal.aborted
+          : !response || wasAborted
             ? new HttpError({
                 message: err?.message || 'Network Error',
                 status: 0,
@@ -462,8 +489,7 @@ export function createHttpClient({
       }
       throw httpErr;
     } finally {
-      if (timer !== null) clearTimeout(timer);
-      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+      cleanupAbort();
     }
 
     if (config.responseType !== 'raw' && !response.ok) {
@@ -620,13 +646,18 @@ function stripOverlappingBasePrefix(baseUrl, fullPath) {
  */
 export function interpolatePath(pathTemplate, params, method = '') {
   const template = String(pathTemplate ?? '');
+  const label = method ? `${method.toUpperCase()} ${template}` : template;
+  const isAbsoluteTemplate = /^https?:\/\//i.test(template);
+
   if (!template.includes(':') && !template.includes('*')) {
+    if (!isAbsoluteTemplate && /^\/\/|^\/\\|^\\/.test(template)) {
+      throw new Error(`Protocol-relative route path "${template}" is not allowed for ${label}`);
+    }
     return template;
   }
 
   const paramBag = params && typeof params === 'object' ? params : null;
   const hasOwn = (key) => Boolean(paramBag && Object.prototype.hasOwnProperty.call(paramBag, key));
-  const label = method ? `${method.toUpperCase()} ${template}` : template;
 
   const segments = template.split('/');
   /** @type {string[]} */
@@ -647,6 +678,10 @@ export function interpolatePath(pathTemplate, params, method = '') {
         throw new Error(`Missing required route parameter ":${name}" for ${label}`);
       }
       const strVal = String(paramBag[name]);
+      if (strVal.length === 0) {
+        if (optional) continue;
+        throw new Error(`Empty required route parameter ":${name}" for ${label}`);
+      }
       if (strVal === '.' || strVal === '..') {
         throw new Error(`Invalid path traversal parameter ":${name}" ("${strVal}") for ${label}`);
       }
@@ -664,9 +699,11 @@ export function interpolatePath(pathTemplate, params, method = '') {
       if (val === undefined || val === null) {
         continue;
       }
-      const rawParts = String(val)
-        .replace(/^\/+/, '')
-        .split('/');
+      const stripped = String(val).replace(/^\/+/, '');
+      if (stripped.length === 0) {
+        continue;
+      }
+      const rawParts = stripped.split('/');
       const encodedParts = [];
       for (let j = 0; j < rawParts.length; j++) {
         const part = rawParts[j];
@@ -683,7 +720,11 @@ export function interpolatePath(pathTemplate, params, method = '') {
   }
 
   const joined = out.join('/');
-  return joined || (template.startsWith('/') ? '/' : '');
+  const result = joined || (template.startsWith('/') ? '/' : '');
+  if (!isAbsoluteTemplate && /^\/\/|^\/\\|^\\/.test(result)) {
+    throw new Error(`Protocol-relative route path "${result}" is not allowed for ${label}`);
+  }
+  return result;
 }
 
 /**
@@ -830,20 +871,20 @@ function buildTreeFromManifest(manifest) {
 function resolveConventionRoute(pathSegments, input) {
   const action = pathSegments[pathSegments.length - 1] || '';
   const resourceSegs = pathSegments.slice(0, -1);
-  const resourcePath = '/' + resourceSegs.map(encodeURIComponent).join('/');
+  const resourcePath = resourceSegs.length > 0 ? '/' + resourceSegs.map(encodeURIComponent).join('/') : '';
   const params = input?.params && typeof input.params === 'object' ? input.params : null;
   const paramKeys = params ? Object.keys(params).filter((k) => params[k] !== undefined && params[k] !== null) : [];
   const paramSuffix = paramKeys.length > 0 ? '/' + paramKeys.map((k) => `:${k}`).join('/') : '';
 
   if (input?.method) {
-    return { method: String(input.method).toUpperCase(), path: resourcePath + paramSuffix };
+    return { method: String(input.method).toUpperCase(), path: resourcePath + paramSuffix || '/' };
   }
 
   switch (action) {
     case 'list':
     case 'findAll':
     case 'index':
-      return { method: 'GET', path: resourcePath + paramSuffix };
+      return { method: 'GET', path: resourcePath + paramSuffix || '/' };
     case 'get':
     case 'getOne':
     case 'findOne':
@@ -853,12 +894,12 @@ function resolveConventionRoute(pathSegments, input) {
       return { method: 'GET', path: resourcePath + (paramSuffix || '/:id') };
     case 'create':
     case 'add':
-      return { method: 'POST', path: resourcePath + paramSuffix };
+      return { method: 'POST', path: resourcePath + paramSuffix || '/' };
     case 'update':
     case 'replace':
-      return { method: 'PUT', path: resourcePath + (paramSuffix || (params ? '' : '/:id')) };
+      return { method: 'PUT', path: resourcePath + (paramSuffix || (params ? '' : '/:id')) || '/' };
     case 'patch':
-      return { method: 'PATCH', path: resourcePath + (paramSuffix || (params ? '' : '/:id')) };
+      return { method: 'PATCH', path: resourcePath + (paramSuffix || (params ? '' : '/:id')) || '/' };
     case 'delete':
     case 'remove':
     case 'destroy':
@@ -978,7 +1019,11 @@ export function createTypedClient(options = {}) {
     const templatePath = leaf.fromManifest
       ? stripOverlappingBasePrefix(effectiveBaseUrl, leaf.path)
       : leaf.path;
+    const isAbsoluteTemplate = /^https?:\/\//i.test(templatePath);
     const interpolated = interpolatePath(templatePath, callInput.params, leaf.method);
+    if (!isAbsoluteTemplate && /^\/\/|^\/\\|^\\/.test(interpolated)) {
+      throw new Error(`Protocol-relative route path "${interpolated}" is not allowed for ${leaf.method} ${templatePath}`);
+    }
     const mergedHeaders = leaf.headers
       ? (() => {
           /** @type {Map<string, [string, string | undefined | null]>} */
@@ -1013,6 +1058,7 @@ export function createTypedClient(options = {}) {
       responseType: callInput.responseType ?? leaf.responseType,
       signal: callInput.signal,
       credentials: callInput.credentials,
+      _fromRouteTemplate: !isAbsoluteTemplate,
     });
   }
 

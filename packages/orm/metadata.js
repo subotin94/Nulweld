@@ -39,7 +39,10 @@ export function isEntityTarget(value) {
   if (!value) return false;
   if (typeof value === 'object' && /** @type {any} */ (value)[ENTITY_DEF_BRAND] === true) return true;
   if (typeof value === 'function') {
-    return Boolean(/** @type {any} */ (value)[ENTITY_META] || /** @type {any} */ (value).prototype?.[ENTITY_META]);
+    return Boolean(
+      (Object.hasOwn(value, ENTITY_META) && /** @type {any} */ (value)[ENTITY_META]) ||
+        (value.prototype && Object.hasOwn(value.prototype, ENTITY_META) && /** @type {any} */ (value).prototype[ENTITY_META])
+    );
   }
   return false;
 }

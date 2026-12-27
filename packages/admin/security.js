@@ -12,7 +12,9 @@ import {
   BadRequestException,
   DANGEROUS_KEYS,
   ForbiddenException,
+  INJECTABLE_META,
   ModuleRef,
+  Scope,
   UnsupportedMediaTypeException,
   assertNoPrototypePollution,
   hasUnsafePath,
@@ -26,6 +28,54 @@ const SENSITIVE_KEY_RE = /(?:pass(?:word|wd)?|secret|token|hash|salt|private[_-]
 const PROTO_KEY_PATH_RE = /(?:^|[.\[\]])(?:__proto__|constructor|prototype)(?:$|[.\[\]])/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const ENCODED_UNSAFE_RE = /%(?:2e|2f|5c|00|25)/i;
+
+/**
+ * Determine whether the current process is running in a production environment
+ * (`NODE_ENV` normalized to `'production'` or `'prod'`).
+ * @returns {boolean}
+ */
+export function isProductionEnv() {
+  const env = typeof process !== 'undefined' ? String(process.env?.NODE_ENV || '').trim().toLowerCase() : '';
+  return env === 'production' || env === 'prod';
+}
+
+/**
+ * Check whether an API URL path or route segment contains dot-segment traversal (`..`, `%2e`),
+ * encoded/raw path separators (`%2f`, `%5c`, `\`), null bytes (`\0`, `%00`), or control chars.
+ * Unlike filesystem `hasUnsafePath()`, permits colons (`:`) so URN IDs (`urn:order:123`)
+ * and custom-verb API routes (`/api/orders/42:cancel`) work cleanly.
+ * @param {string} rawUrlPath
+ * @returns {boolean}
+ */
+export function hasUnsafeApiPath(rawUrlPath) {
+  if (typeof rawUrlPath !== 'string') return true;
+  const raw = rawUrlPath.split(/[?#]/, 1)[0];
+  if (CONTROL_CHAR_RE.test(raw) || /%00/i.test(raw)) return true;
+  if (raw.includes('\\') || /%5c/i.test(raw) || /%2f/i.test(raw)) return true;
+
+  for (const seg of raw.split('/')) {
+    if (seg === '..') return true;
+    const lower = seg.toLowerCase();
+    if (lower === '%2e%2e' || lower === '.%2e' || lower === '%2e.') return true;
+  }
+
+  let cur = raw;
+  for (let pass = 0; pass < 4; pass++) {
+    let next;
+    try {
+      next = decodeURIComponent(cur);
+    } catch {
+      return true;
+    }
+    if (CONTROL_CHAR_RE.test(next) || next.includes('\\')) return true;
+    for (const seg of next.split('/')) {
+      if (seg === '..') return true;
+    }
+    if (next === cur) break;
+    cur = next;
+  }
+  return false;
+}
 
 /**
  * Thrown at bootstrap when `@nulweld/admin` security invariants are violated
@@ -100,7 +150,7 @@ export function assertSafeRouteSegment(segment, label = 'parameter') {
     segment.includes('/') ||
     segment.includes('\\') ||
     segment.includes('\0') ||
-    hasUnsafePath(segment)
+    hasUnsafeApiPath(segment)
   ) {
     throw new BadRequestException(`Unsafe ${label} rejected`);
   }
@@ -109,13 +159,18 @@ export function assertSafeRouteSegment(segment, label = 'parameter') {
 
 /**
  * Guard an incoming `ExecutionContext` against raw URL path traversal (`..`, `%2e%2e`, `\`, `\0`).
+ * Reserves strict colon (`:`) blocking for filesystem/HTML asset routes (`status === 'forbidden'`),
+ * permitting colon-containing IDs (`urn:order:123`) on Admin API routes.
  * @param {any} ctx
  * @param {{ status?: 'badRequest' | 'forbidden' }} [opts]
  */
 export function assertRequestPathSafe(ctx, opts = {}) {
   const raw = String(ctx?.rawUrl || ctx?.url?.pathname || '');
   const pathname = String(ctx?.pathname || ctx?.url?.pathname || '');
-  if (hasUnsafePath(raw) || hasUnsafePath(pathname)) {
+  const isUnsafe = opts.status === 'forbidden'
+    ? (hasUnsafePath(extractRawPathname(raw)) || hasUnsafePath(pathname))
+    : (hasUnsafeApiPath(extractRawPathname(raw)) || hasUnsafeApiPath(pathname));
+  if (isUnsafe) {
     if (opts.status === 'forbidden') {
       throw new ForbiddenException('Path traversal rejected');
     }
@@ -198,10 +253,72 @@ export function resolveEffectiveBasePath(ctx, fallbackBasePath, routeSuffix = ''
 }
 
 /**
+ * Match a raw request pathname cleanly against an Admin mount `basePath` (either directly at
+ * the start of the path or immediately after a clean static `globalPrefix` like `/v1`),
+ * never matching arbitrary substrings in unrelated app routes.
+ *
+ * @param {string} rawPathOnly
+ * @param {string} prefix Normalized basePath (`''` for `'/'`, otherwise `'/admin'`)
+ * @returns {{ afterPrefix: string, isAsset: boolean, isApi: boolean } | null}
+ */
+function matchAdminMountPath(rawPathOnly, prefix) {
+  if (prefix === '') {
+    if (rawPathOnly === '/assets' || rawPathOnly.startsWith('/assets/')) {
+      return { afterPrefix: rawPathOnly, isAsset: true, isApi: false };
+    }
+    if (rawPathOnly === '/api' || rawPathOnly.startsWith('/api/')) {
+      return { afterPrefix: rawPathOnly, isAsset: false, isApi: true };
+    }
+    const prefixedRoot = /^\/(?:[A-Za-z0-9_-]+\/){1,4}(assets|api)(?:\/.*|$)/.exec(rawPathOnly);
+    if (prefixedRoot) {
+      const marker = `/${prefixedRoot[1]}`;
+      const idx = rawPathOnly.indexOf(marker);
+      const afterPrefix = rawPathOnly.slice(idx);
+      return {
+        afterPrefix,
+        isAsset: prefixedRoot[1] === 'assets',
+        isApi: prefixedRoot[1] === 'api',
+      };
+    }
+    return null;
+  }
+
+  if (rawPathOnly === prefix) {
+    return { afterPrefix: '/', isAsset: false, isApi: false };
+  }
+  if (rawPathOnly.startsWith(`${prefix}/`)) {
+    const afterPrefix = rawPathOnly.slice(prefix.length);
+    return {
+      afterPrefix,
+      isAsset: afterPrefix === '/assets' || afterPrefix.startsWith('/assets/'),
+      isApi: afterPrefix === '/api' || afterPrefix.startsWith('/api/'),
+    };
+  }
+
+  // Support apps mounted with a clean leading static `globalPrefix` (e.g. `/v1/admin/assets/...`, `/v1/admin/api/...`)
+  const escaped = prefix.slice(1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const prefixedRe = new RegExp(`^\\/(?:[A-Za-z0-9_-]+\\/){1,4}${escaped}(\\/(?:assets|api)(?:\\/.*|$)|\\/(?:\\.{2}|%2e).*|$)`, 'i');
+  const m = prefixedRe.exec(rawPathOnly);
+  if (m) {
+    const afterPrefix = m[1] || '/';
+    return {
+      afterPrefix,
+      isAsset: afterPrefix === '/assets' || afterPrefix.startsWith('/assets/'),
+      isApi: afterPrefix === '/api' || afterPrefix.startsWith('/api/'),
+    };
+  }
+  return null;
+}
+
+/**
  * Middleware mounted by `AdminModule` that inspects raw request URLs targeting `basePath`
  * (including full `Request` URLs with scheme/origin AND apps mounted under a `globalPrefix`)
  * BEFORE WHATWG URL dot-segment normalization can rewrite traversal sequences like
  * `/admin/assets/%2e%2e/package.json` or `/v1/admin/assets/../../../package.json`.
+ *
+ * Scopes strict colon (`:`) blocking strictly to filesystem asset paths (`/assets/*`)
+ * so colon-containing record IDs (`urn:order:123`) and unrelated custom-verb routes
+ * (`/api/orders/42:cancel`) work cleanly.
  *
  * @param {string} basePath
  */
@@ -210,33 +327,26 @@ export function createAdminPathSafetyMiddleware(basePath) {
 
   return async function adminPathSafetyMiddleware(ctx, next) {
     const rawPathOnly = extractRawPathname(ctx.rawUrl || ctx.request?.url || ctx.url?.pathname || '');
-    if (!hasUnsafePath(rawPathOnly)) {
+    const matched = matchAdminMountPath(rawPathOnly, prefix);
+    if (!matched) {
       return next();
     }
 
-    let afterPrefix = null;
-    if (prefix === '') {
-      if (rawPathOnly.startsWith('/')) {
-        afterPrefix = rawPathOnly;
+    if (matched.isAsset) {
+      if (hasUnsafePath(matched.afterPrefix)) {
+        throw new ForbiddenException('Path traversal rejected');
       }
-    } else if (rawPathOnly === prefix) {
-      afterPrefix = '/';
-    } else if (rawPathOnly.startsWith(`${prefix}/`)) {
-      afterPrefix = rawPathOnly.slice(prefix.length);
-    } else {
-      // Support apps mounted with a `globalPrefix` (e.g. `/v1/admin/...`) at a clean segment boundary
-      const idx = rawPathOnly.indexOf(`${prefix}/`);
-      if (idx > 0) {
-        afterPrefix = rawPathOnly.slice(idx + prefix.length);
-      } else if (rawPathOnly.endsWith(prefix) && rawPathOnly.length > prefix.length) {
-        afterPrefix = '/';
-      }
+      return next();
     }
 
-    if (afterPrefix !== null) {
-      if (afterPrefix === '/api' || afterPrefix.startsWith('/api/') || afterPrefix.includes('/api/')) {
+    if (matched.isApi) {
+      if (hasUnsafeApiPath(matched.afterPrefix)) {
         throw new BadRequestException('Path traversal rejected');
       }
+      return next();
+    }
+
+    if (hasUnsafeApiPath(matched.afterPrefix)) {
       throw new ForbiddenException('Path traversal rejected');
     }
     return next();
@@ -342,13 +452,13 @@ function isValidGuardLike(guard) {
 export function assertAdminAuthConfig(options) {
   const authGuard = options?.authGuard;
   const allowDev = options?.allowUnauthenticatedDevOnly === true;
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd = isProductionEnv();
 
   if (authGuard === undefined || authGuard === null) {
     if (allowDev) {
       if (isProd) {
         throw new AdminSecurityError(
-          '@nulweld/admin security violation: `allowUnauthenticatedDevOnly: true` is strictly forbidden when NODE_ENV === "production". Provide an explicit `authGuard`.',
+          '@nulweld/admin security violation: `allowUnauthenticatedDevOnly: true` is strictly forbidden in production (`NODE_ENV=production|prod`). Provide an explicit `authGuard`.',
           'ADMIN_PROD_UNAUTHENTICATED_FORBIDDEN'
         );
       }
@@ -379,10 +489,26 @@ export function assertAdminAuthConfig(options) {
 }
 
 /**
+ * Determine the DI scope of a guard class from its `INJECTABLE_META` (defaults to `Scope.SINGLETON`).
+ * @param {any} target
+ * @returns {'SINGLETON' | 'TRANSIENT' | 'REQUEST'}
+ */
+function getGuardClassScope(target) {
+  if (!target || typeof target !== 'function') return Scope.SINGLETON;
+  const meta = Object.prototype.hasOwnProperty.call(target, INJECTABLE_META)
+    ? /** @type {any} */ (target)[INJECTABLE_META]
+    : undefined;
+  if (meta && (meta.scope === Scope.SINGLETON || meta.scope === Scope.TRANSIENT || meta.scope === Scope.REQUEST)) {
+    return meta.scope;
+  }
+  return Scope.SINGLETON;
+}
+
+/**
  * Wrap one or more user-supplied guards into a DI-aware `@nulweld/server` guard class
  * that seamlessly supports:
  * - DI-registered guard classes (e.g. `AuthGuard`, custom `AdminAuthGuard` in any module, `overrideGuard` in tests)
- * - Standalone guard classes (instantiated with container injection context)
+ * - Standalone guard classes (instantiated with container injection context; only `SINGLETON` scope is cached)
  * - Callable guard decorators (`RequireRoles('ADMIN')`, `RequirePermissions(...)`)
  * - Plain functions / arrow functions `(ctx) => boolean | Promise<boolean>`
  * - Guard object instances `{ canActivate(ctx) }`
@@ -423,7 +549,9 @@ export function buildAdminRouteGuards(rawAuthGuard) {
           // Class constructor: look up in DI container first (supports AuthGuard, AppModule guards, and test overrides)
           let instance = this.moduleRef.get(candidate, { strict: false, optional: true });
           if (!instance) {
-            instance = adHocInstances.get(candidate);
+            const scope = getGuardClassScope(candidate);
+            const cacheable = scope === Scope.SINGLETON;
+            instance = cacheable ? adHocInstances.get(candidate) : null;
             if (!instance) {
               const container = /** @type {any} */ (this.moduleRef)._container;
               const defaultMod = /** @type {any} */ (this.moduleRef)._defaultModule || null;
@@ -440,13 +568,15 @@ export function buildAdminRouteGuards(rawAuthGuard) {
                 }
               } else if (container) {
                 instance = runInInjectionContext(
-                  (tok, opts) => container.get(tok, { optional: opts?.optional }),
+                  (tok, opts) => container.get(tok, { strict: false, optional: opts?.optional }),
                   () => new candidate()
                 );
               } else {
                 instance = new candidate();
               }
-              adHocInstances.set(candidate, instance);
+              if (cacheable) {
+                adHocInstances.set(candidate, instance);
+              }
             }
           }
           result = await instance.canActivate(ctx);
@@ -537,11 +667,56 @@ export function sanitizeUserSummary(user) {
 }
 
 /**
- * Resolve the expected same-origin (`scheme://host[:port]`) for an incoming Admin request.
- * @param {any} ctx
+ * Normalize an HTTP(S) origin string (`scheme://host[:port]`) in lowercase; rejects `'null'` and non-HTTP(S) schemes.
+ * @param {unknown} raw
  * @returns {string}
  */
-function resolveExpectedOrigin(ctx) {
+export function normalizeOriginString(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.origin.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Extract the first comma-delimited value from a reverse-proxy header (`X-Forwarded-*`).
+ * @param {unknown} value
+ * @returns {string}
+ */
+function firstForwardedValue(value) {
+  return String(value || '')
+    .split(',', 1)[0]
+    .trim();
+}
+
+/**
+ * Resolve the expected same-origin (`scheme://host[:port]`) for an incoming Admin request.
+ * Only consults `X-Forwarded-Proto` / `X-Forwarded-Host` when `options.trustProxy === true`.
+ * @param {any} ctx
+ * @param {{ trustProxy?: boolean }} [options]
+ * @returns {string}
+ */
+function resolveExpectedOrigin(ctx, options = {}) {
+  if (options?.trustProxy === true) {
+    const rawProto = firstForwardedValue(ctx?.getHeader?.('x-forwarded-proto')).toLowerCase();
+    const rawHost =
+      firstForwardedValue(ctx?.getHeader?.('x-forwarded-host')) ||
+      firstForwardedValue(ctx?.getHeader?.('host'));
+    if (rawHost && !/[\s/?#\\]/.test(rawHost)) {
+      const proto =
+        rawProto === 'http' || rawProto === 'https'
+          ? rawProto
+          : String(ctx?.url?.protocol || 'http:').replace(/:$/, '').toLowerCase();
+      const candidate = normalizeOriginString(`${proto}://${rawHost}`);
+      if (candidate) return candidate;
+    }
+  }
   const urlOrigin = ctx?.url?.origin;
   if (typeof urlOrigin === 'string' && urlOrigin && urlOrigin !== 'null') {
     return urlOrigin.toLowerCase();
@@ -553,20 +728,24 @@ function resolveExpectedOrigin(ctx) {
 }
 
 /**
- * Verify whether an `Origin` header strictly matches `expectedOrigin` (rejecting `'null'`).
+ * Verify whether an `Origin` header matches `expectedOrigin` or an explicitly configured `allowedOrigins` entry.
+ * Rejects `'null'` and malformed origins.
  * @param {string} originHeader
  * @param {string} expectedOrigin
+ * @param {string[]} [allowedOrigins]
  * @returns {boolean}
  */
-function isSameOriginHeader(originHeader, expectedOrigin) {
-  if (!originHeader || !expectedOrigin) return false;
-  const trimmed = originHeader.trim();
-  if (!trimmed || trimmed.toLowerCase() === 'null') return false;
-  try {
-    return new URL(trimmed).origin.toLowerCase() === expectedOrigin;
-  } catch {
-    return false;
+function isAllowedOriginHeader(originHeader, expectedOrigin, allowedOrigins) {
+  const normalized = normalizeOriginString(originHeader);
+  if (!normalized) return false;
+  if (expectedOrigin && normalized === expectedOrigin) return true;
+  if (Array.isArray(allowedOrigins) && allowedOrigins.length > 0) {
+    for (const allowed of allowedOrigins) {
+      const normAllowed = normalizeOriginString(allowed);
+      if (normAllowed && normalized === normAllowed) return true;
+    }
   }
+  return false;
 }
 
 /**
@@ -575,16 +754,18 @@ function isSameOriginHeader(originHeader, expectedOrigin) {
  * 1. Rejects non-`application/json` request bodies (including `application/x-www-form-urlencoded`,
  *    `multipart/form-data`, `text/plain`, and headerless non-empty bodies) with `415 Unsupported Media Type`.
  * 2. Blocks explicit cross-site / cross-origin browser requests (`Sec-Fetch-Site`, mismatched `Origin`)
- *    when authenticated via cookies or without a Bearer token.
+ *    when authenticated via cookies or without a Bearer token, honoring optional `allowedOrigins` and
+ *    `trustProxy` (for TLS-terminating reverse proxies).
  * 3. For cookie-authenticated requests (without Bearer auth), requires either the custom
- *    `X-Nulweld-Admin: 1` header or verified same-origin `Origin` / `Sec-Fetch-Site: same-origin`.
+ *    `X-Nulweld-Admin: 1` header or verified same-origin / allowed `Origin` / `Sec-Fetch-Site: same-origin`.
  *
  * Programmatic API callers using `Authorization: Bearer <token>` and `Content-Type: application/json`
  * continue to work seamlessly.
  *
  * @param {any} ctx
+ * @param {{ allowedOrigins?: string[], trustProxy?: boolean }} [options]
  */
-export function assertAdminMutationCsrf(ctx) {
+export function assertAdminMutationCsrf(ctx, options = {}) {
   const method = String(ctx?.method || ctx?.request?.method || 'POST').toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
     return;
@@ -620,21 +801,27 @@ export function assertAdminMutationCsrf(ctx) {
   const hasAdminHeader = String(ctx?.getHeader?.('x-nulweld-admin') || '').trim() === '1';
   const originHeader = String(ctx?.getHeader?.('origin') || '').trim();
   const secFetchSite = String(ctx?.getHeader?.('sec-fetch-site') || '').trim().toLowerCase();
-  const expectedOrigin = resolveExpectedOrigin(ctx);
+  const allowedOrigins = Array.isArray(options?.allowedOrigins) ? options.allowedOrigins : [];
+  const expectedOrigin = resolveExpectedOrigin(ctx, { trustProxy: Boolean(options?.trustProxy) });
+  const originMatches = Boolean(originHeader) && isAllowedOriginHeader(originHeader, expectedOrigin, allowedOrigins);
+  const explicitAllowedOriginMatch =
+    Boolean(originHeader) && allowedOrigins.length > 0 && isAllowedOriginHeader(originHeader, '', allowedOrigins);
 
   // If cookies are present OR caller is not using Bearer token auth, block cross-site / cross-origin requests
   if (hasCookieHeader || !hasBearerAuth) {
     if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
-      throw new ForbiddenException('Cross-site admin mutation rejected by CSRF protection.');
+      if (!explicitAllowedOriginMatch) {
+        throw new ForbiddenException('Cross-site admin mutation rejected by CSRF protection.');
+      }
     }
-    if (originHeader && !isSameOriginHeader(originHeader, expectedOrigin)) {
+    if (originHeader && !originMatches) {
       throw new ForbiddenException('Cross-origin admin mutation rejected by CSRF protection.');
     }
   }
 
-  // Cookie-authenticated requests (without Bearer auth) must prove same-origin or send X-Nulweld-Admin: 1
+  // Cookie-authenticated requests (without Bearer auth) must prove same-origin (or allowedOrigin) or send X-Nulweld-Admin: 1
   if (hasCookieHeader && !hasBearerAuth) {
-    const originVerified = Boolean(originHeader) && isSameOriginHeader(originHeader, expectedOrigin);
+    const originVerified = originMatches;
     const fetchSiteVerified = secFetchSite === 'same-origin';
     if (!hasAdminHeader && !originVerified && !fetchSiteVerified) {
       throw new ForbiddenException(

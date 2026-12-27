@@ -410,21 +410,23 @@ export async function createBuiltApp() {
   });
 
   it('rebases decorator runtime helper import exactly once across nested workspace depths (regression)', async () => {
-    const nestedWs = fs.mkdtempSync(path.join(REPO_ROOT, '.verify-cli-depth-'));
-    tempDirs.push(nestedWs);
-    const webDir = path.join(nestedWs, 'web');
-    const serverDir = path.join(nestedWs, 'server');
-    const outDir = path.join(nestedWs, 'dist');
-    fs.mkdirSync(webDir, { recursive: true });
-    fs.mkdirSync(serverDir, { recursive: true });
+    const tmpBase = path.join(REPO_ROOT, '.nulweld', 'tmp');
+    fs.mkdirSync(tmpBase, { recursive: true });
+    const nestedWs = fs.mkdtempSync(path.join(tmpBase, 'verify-cli-depth-'));
+    try {
+      const webDir = path.join(nestedWs, 'web');
+      const serverDir = path.join(nestedWs, 'server');
+      const outDir = path.join(nestedWs, 'dist');
+      fs.mkdirSync(webDir, { recursive: true });
+      fs.mkdirSync(serverDir, { recursive: true });
 
-    fs.writeFileSync(path.join(webDir, 'index.html'), '<!DOCTYPE html><html><body>ok</body></html>', 'utf8');
-    const serverEntry = path.join(serverDir, 'main.ts');
-    // Relative imports matching a real workspace subdir (depth 2 from repo root -> compiled to depth 3 in dist/server/)
-    fs.writeFileSync(
-      serverEntry,
-      `import { createServer } from '../../packages/server/index.js';
-import { Module, Controller, Get, Injectable } from '../../packages/server/decorators.js';
+      fs.writeFileSync(path.join(webDir, 'index.html'), '<!DOCTYPE html><html><body>ok</body></html>', 'utf8');
+      const serverEntry = path.join(serverDir, 'main.ts');
+      // Relative imports from <repo>/.nulweld/tmp/verify-cli-depth-xxx/server/main.ts (depth 4 -> compiled to depth 5 in dist/server/)
+      fs.writeFileSync(
+        serverEntry,
+        `import { createServer } from '../../../../packages/server/index.js';
+import { Module, Controller, Get, Injectable } from '../../../../packages/server/decorators.js';
 
 @Injectable()
 class DepthService {
@@ -443,33 +445,36 @@ export class DepthModule {}
 
 export const boot = () => createServer(DepthModule, { logger: false });
 `,
-      'utf8'
-    );
+        'utf8'
+      );
 
-    const built = await buildProject({
-      dir: webDir,
-      out: outDir,
-      api: serverEntry,
-      workspaceRoot: REPO_ROOT,
-      silent: true,
-    });
+      const built = await buildProject({
+        dir: webDir,
+        out: outDir,
+        api: serverEntry,
+        workspaceRoot: REPO_ROOT,
+        silent: true,
+      });
 
-    const compiledCode = fs.readFileSync(built.serverBuild.entry, 'utf8');
-    // Output is at <repo>/.verify-cli-depth-xxx/dist/server/main.js -> packages/server/decorators.js is ../../../packages/server/decorators.js
-    assert.ok(
-      compiledCode.includes('../../../packages/server/decorators.js'),
-      `Expected single-rebased ../../../packages/server/decorators.js, got:\n${compiledCode}`
-    );
-    assert.ok(!compiledCode.includes('../../../../packages/server/decorators.js'));
+      const compiledCode = fs.readFileSync(built.serverBuild.entry, 'utf8');
+      // Output is at <repo>/.nulweld/tmp/verify-cli-depth-xxx/dist/server/main.js -> packages/server/decorators.js is ../../../../../packages/server/decorators.js
+      assert.ok(
+        compiledCode.includes('../../../../../packages/server/decorators.js'),
+        `Expected single-rebased ../../../../../packages/server/decorators.js, got:\n${compiledCode}`
+      );
+      assert.ok(!compiledCode.includes('../../../../../../packages/server/decorators.js'));
 
-    const mod = await import(pathToFileURL(built.serverBuild.entry).href);
-    const app = await mod.boot();
-    try {
-      const res = await app.fetch('/api/depth');
-      assert.equal(res.status, 200);
-      assert.deepEqual(await res.json(), { status: 'depth-ok' });
+      const mod = await import(pathToFileURL(built.serverBuild.entry).href);
+      const app = await mod.boot();
+      try {
+        const res = await app.fetch('/api/depth');
+        assert.equal(res.status, 200);
+        assert.deepEqual(await res.json(), { status: 'depth-ok' });
+      } finally {
+        await app.close();
+      }
     } finally {
-      await app.close();
+      fs.rmSync(nestedWs, { recursive: true, force: true });
     }
   });
 });
@@ -1091,7 +1096,7 @@ export default { dataSource: ds, migrations: [], seeders: [] };
       /Seeder "missing-seeder" not found/i
     );
 
-    // Subprocess db:status with pre-initialized DataSource must destroy DataSource and exit cleanly without hanging
+    // Subprocess db:status with pre-initialized DataSource must exit cleanly without hanging
     const cliRes = spawnSync(
       process.execPath,
       [CLI_ENTRY, 'db:status', '--config', configPath],
@@ -1099,5 +1104,327 @@ export default { dataSource: ds, migrations: [], seeders: [] };
     );
     assert.equal(cliRes.status, 0, cliRes.stderr);
     assert.equal(cliRes.signal, null);
+  });
+
+  it('CRITICAL/HIGH: hardens WS upgrade (method/upgrade/key/hop-by-hop/101-gate/Origin/Host) and HTTP proxy (hop-by-hop/XFF/body-cap/upstream-reset)', async () => {
+    const ws = makeTempDir('ws-http-proxy-hardened-');
+    const webDir = path.join(ws, 'web');
+    fs.mkdirSync(webDir, { recursive: true });
+    fs.writeFileSync(path.join(webDir, 'index.html'), '<!DOCTYPE html><html><body>ok</body></html>', 'utf8');
+
+    // 1. Raw TCP mock upstream for WS upgrade tests (captures forwarded headers and smuggled head bytes)
+    let lastWsRaw = '';
+    let receivedAfterHeaders = '';
+    let wsMode = 'reject-401';
+    const rawWsUpstream = net.createServer((sock) => {
+      sock.on('error', () => {});
+      let buf = '';
+      let responded = false;
+      sock.on('data', (chunk) => {
+        const text = chunk.toString('utf8');
+        if (!responded) {
+          buf += text;
+          const idx = buf.indexOf('\r\n\r\n');
+          if (idx !== -1) {
+            responded = true;
+            lastWsRaw = buf.slice(0, idx);
+            receivedAfterHeaders = buf.slice(idx + 4);
+            if (wsMode === 'reject-401') {
+              sock.write('HTTP/1.1 401 Unauthorized\r\nContent-Length: 6\r\nConnection: close\r\n\r\nDenied');
+              sock.end();
+            } else {
+              sock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+            }
+          }
+        } else {
+          receivedAfterHeaders += text;
+        }
+      });
+    });
+    await new Promise((r) => rawWsUpstream.listen(0, '127.0.0.1', r));
+    const wsUpPort = rawWsUpstream.address().port;
+
+    const devWs = await startDevServer({
+      dir: webDir,
+      port: 0,
+      host: '127.0.0.1',
+      proxy: `http://127.0.0.1:${wsUpPort}`,
+      workspaceRoot: ws,
+      silent: true,
+    });
+
+    const sendRawSocket = (port, payload) =>
+      new Promise((resolve, reject) => {
+        const sock = net.connect({ host: '127.0.0.1', port }, () => {
+          sock.write(payload);
+        });
+        const chunks = [];
+        sock.on('data', (c) => chunks.push(c));
+        sock.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        sock.on('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        sock.on('error', reject);
+      });
+
+    try {
+      const validKey = crypto.randomBytes(16).toString('base64');
+
+      // Non-GET upgrade -> 400 Bad Request
+      const postUp = await sendRawSocket(
+        devWs.port,
+        `POST /ws/echo HTTP/1.1\r\nHost: 127.0.0.1:${devWs.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${validKey}\r\n\r\n`,
+      );
+      assert.match(postUp, /^HTTP\/1\.1 400 Bad Request/i);
+
+      // Non-websocket Upgrade header -> 400 Bad Request
+      const h2cUp = await sendRawSocket(
+        devWs.port,
+        `GET /ws/echo HTTP/1.1\r\nHost: 127.0.0.1:${devWs.port}\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${validKey}\r\n\r\n`,
+      );
+      assert.match(h2cUp, /^HTTP\/1\.1 400 Bad Request/i);
+
+      // Missing/invalid Sec-WebSocket-Key -> 400 Bad Request
+      const badKeyUp = await sendRawSocket(
+        devWs.port,
+        `GET /ws/echo HTTP/1.1\r\nHost: 127.0.0.1:${devWs.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: not-a-key\r\n\r\n`,
+      );
+      assert.match(badKeyUp, /^HTTP\/1\.1 400 Bad Request/i);
+
+      // Cross-origin Origin & invalid Host on WS upgrade -> 403 Forbidden
+      const badOriginUp = await sendRawSocket(
+        devWs.port,
+        `GET /ws/echo HTTP/1.1\r\nHost: 127.0.0.1:${devWs.port}\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${validKey}\r\n\r\n`,
+      );
+      assert.match(badOriginUp, /^HTTP\/1\.1 403 Forbidden/i);
+
+      const badHostUp = await sendRawSocket(
+        devWs.port,
+        `GET /ws/echo HTTP/1.1\r\nHost: evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${validKey}\r\n\r\n`,
+      );
+      assert.match(badHostUp, /^HTTP\/1\.1 403 Forbidden/i);
+
+      // Non-101 upstream response (401): smuggled `head` bytes MUST NOT reach upstream, and hop-by-hop/XFF/CL/TE headers MUST be stripped
+      wsMode = 'reject-401';
+      lastWsRaw = '';
+      receivedAfterHeaders = '';
+      const non101Res = await sendRawSocket(
+        devWs.port,
+        [
+          'GET /ws/echo HTTP/1.1',
+          `Host: 127.0.0.1:${devWs.port}`,
+          `Origin: http://127.0.0.1:${devWs.port}`,
+          'Upgrade: websocket',
+          'Connection: Upgrade, X-Hop-Secret',
+          `Sec-WebSocket-Key: ${validKey}`,
+          'X-Hop-Secret: leak-me',
+          'X-Forwarded-For: 9.9.9.9',
+          'Keep-Alive: timeout=5',
+          'Proxy-Authorization: secret',
+          '',
+          'SMUGGLED_HEAD_PAYLOAD',
+        ].join('\r\n'),
+      );
+      assert.match(non101Res, /^HTTP\/1\.1 401 Unauthorized/i);
+      assert.ok(non101Res.includes('Denied'));
+      assert.equal(receivedAfterHeaders, '', 'Non-101 upgrade must NEVER forward head/smuggled bytes to upstream');
+      assert.equal(/x-hop-secret/i.test(lastWsRaw), false, 'Connection-nominated hop header must be stripped');
+      assert.equal(/x-forwarded-for/i.test(lastWsRaw), false, 'Client X-Forwarded-For must be stripped from WS upgrade');
+      assert.equal(/keep-alive|proxy-authorization|content-length|transfer-encoding/i.test(lastWsRaw), false);
+    } finally {
+      await devWs.close();
+      await new Promise((r) => rawWsUpstream.close(() => r()));
+    }
+
+    // 2. HTTP proxy hardening: hop-by-hop stripping on req & res, XFF overwrite, body cap 413, and upstream crash resilience
+    let capturedReqHeaders = null;
+    const httpUp = http.createServer((req, res) => {
+      if (req.url === '/api/headers') {
+        capturedReqHeaders = { ...req.headers };
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          Connection: 'keep-alive, x-res-hop',
+          'Keep-Alive': 'timeout=999',
+          'Proxy-Authenticate': 'Basic realm="upstream"',
+          'X-Res-Hop': 'strip-from-response',
+          'X-Safe-Header': 'kept',
+        });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url === '/api/reset') {
+        res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': '1000' });
+        res.write('partial');
+        setTimeout(() => req.socket.destroy(), 15);
+        return;
+      }
+      res.writeHead(200);
+      res.end('ok');
+    });
+    await new Promise((r) => httpUp.listen(0, '127.0.0.1', r));
+    const httpUpPort = httpUp.address().port;
+
+    const devHttp = await startDevServer({
+      dir: webDir,
+      port: 0,
+      host: '127.0.0.1',
+      proxy: `http://127.0.0.1:${httpUpPort}`,
+      workspaceRoot: ws,
+      silent: true,
+    });
+    try {
+      const hdrRes = await rawHttpRequest(devHttp.port, '/api/headers', {
+        headers: {
+          Connection: 'keep-alive, x-req-hop',
+          'X-Req-Hop': 'must-be-stripped',
+          'Keep-Alive': 'timeout=999',
+          'Proxy-Authorization': 'Basic c2VjcmV0',
+          'X-Forwarded-For': '8.8.8.8',
+          'X-Client-Safe': 'preserved',
+        },
+      });
+      assert.equal(hdrRes.status, 200);
+      assert.equal(capturedReqHeaders['x-req-hop'], undefined);
+      assert.equal(capturedReqHeaders['keep-alive'], undefined);
+      assert.equal(capturedReqHeaders['proxy-authorization'], undefined);
+      assert.equal(capturedReqHeaders['x-client-safe'], 'preserved');
+      assert.equal(capturedReqHeaders['x-forwarded-for'] !== '8.8.8.8', true);
+      assert.match(String(capturedReqHeaders['x-forwarded-for']), /127\.0\.0\.1|::1/);
+      assert.equal(hdrRes.headers['x-res-hop'], undefined);
+      assert.equal(hdrRes.headers['proxy-authenticate'], undefined);
+      assert.notEqual(hdrRes.headers['keep-alive'], 'timeout=999');
+      assert.equal(hdrRes.headers['x-safe-header'], 'kept');
+
+      // Oversized Content-Length rejected with 413 Payload Too Large
+      const tooBigRes = await rawHttpRequest(devHttp.port, '/api/headers', {
+        method: 'POST',
+        headers: { 'Content-Length': String(30 * 1024 * 1024) },
+      });
+      assert.equal(tooBigRes.status, 413);
+
+      // Abrupt upstream reset mid-response must NOT crash dev server
+      await rawHttpRequest(devHttp.port, '/api/reset').catch(() => {});
+      const stillAlive = await rawHttpRequest(devHttp.port, '/');
+      assert.equal(stillAlive.status, 200);
+    } finally {
+      await devHttp.close();
+      await new Promise((r) => httpUp.close(() => r()));
+    }
+  });
+
+  it('HIGH: db CLI validates --format, preserves pre-initialized DataSource, and loads migrations/seeders selectively; compileServerProject resolves extensionless/.js->.ts and excludes tests/manifests', async () => {
+    const workDir = makeTempDir('orm-selective-');
+    const dbPath = path.join(workDir, 'sel.sqlite');
+    const migDir = path.join(workDir, 'migrations');
+    const seedDir = path.join(workDir, 'seeders');
+    fs.mkdirSync(migDir, { recursive: true });
+    fs.mkdirSync(seedDir, { recursive: true });
+
+    // Broken seeder file should NOT crash dbStatus/dbMigrate/dbGenerate!
+    fs.writeFileSync(path.join(seedDir, '99_broken.ts'), 'throw new Error("SEEDER_SHOULD_NOT_LOAD");\n', 'utf8');
+    const ds = new DataSource({ type: 'sqlite', database: dbPath });
+    await ds.initialize();
+    const cfgPath = path.join(workDir, 'orm.config.mjs');
+    fs.writeFileSync(
+      cfgPath,
+      `import { DataSource, defineEntity, col } from ${JSON.stringify(ORM_IMPORT)};
+export const Item = defineEntity({ name: 'Item', table: 'items', columns: { id: col.int().primaryKey().autoIncrement() } });
+export const sharedDs = new DataSource({ type: 'sqlite', database: ${JSON.stringify(dbPath)}, entities: [Item] });
+await sharedDs.initialize();
+export default { dataSource: sharedDs, entities: [Item], migrationsDir: './migrations', seedersDir: './seeders' };
+`,
+      'utf8',
+    );
+    await ds.destroy();
+
+    // 1. Invalid --format rejected
+    for (const badFmt of ['py', 'sql', '', true]) {
+      await assert.rejects(
+        () => dbGenerate({ name: 'bad_fmt', config: cfgPath, format: badFmt, cwd: workDir, workspaceRoot: REPO_ROOT, silent: true }),
+        /Invalid --format/i,
+      );
+    }
+
+    // 2. dbGenerate & dbStatus succeed without loading broken seeder file, and support format: 'mjs'
+    const genMjs = await dbGenerate({
+      name: 'init_items',
+      config: cfgPath,
+      format: 'mjs',
+      cwd: workDir,
+      workspaceRoot: REPO_ROOT,
+      silent: true,
+    });
+    assert.equal(genMjs.hasChanges, true);
+    assert.ok(genMjs.filePath.endsWith('.mjs'));
+
+    const status = await dbStatus({ config: cfgPath, cwd: workDir, workspaceRoot: REPO_ROOT, silent: true });
+    assert.equal(status.pending.length, 1);
+
+    // 3. Pre-initialized DataSource stays initialized when dbStatus finishes
+    const keepOpenCfg = path.join(workDir, 'keep-open.mjs');
+    fs.writeFileSync(
+      keepOpenCfg,
+      `import { DataSource } from ${JSON.stringify(ORM_IMPORT)};
+globalThis.__nulweldTestKeepOpenDs = new DataSource({ type: 'sqlite', database: ${JSON.stringify(dbPath)} });
+await globalThis.__nulweldTestKeepOpenDs.initialize();
+export default { dataSource: globalThis.__nulweldTestKeepOpenDs, migrations: [], seeders: [] };
+`,
+      'utf8',
+    );
+    try {
+      await dbStatus({ config: keepOpenCfg, cwd: workDir, workspaceRoot: REPO_ROOT, silent: true });
+      assert.equal(globalThis.__nulweldTestKeepOpenDs.isInitialized, true, 'Pre-initialized DataSource must not be destroyed');
+    } finally {
+      if (globalThis.__nulweldTestKeepOpenDs?.isInitialized) {
+        await globalThis.__nulweldTestKeepOpenDs.destroy();
+      }
+      delete globalThis.__nulweldTestKeepOpenDs;
+    }
+
+    // 4. Broken migration file does NOT crash dbSeed
+    fs.writeFileSync(path.join(migDir, '99_broken_mig.ts'), 'throw new Error("MIG_SHOULD_NOT_LOAD");\n', 'utf8');
+    fs.writeFileSync(
+      path.join(seedDir, '99_broken.ts'),
+      'export default { name: "ok-seed", async run() {} };\n',
+      'utf8',
+    );
+    const seedRes = await dbSeed({ config: cfgPath, cwd: workDir, workspaceRoot: REPO_ROOT, silent: true });
+    assert.deepEqual(seedRes.executed, ['ok-seed']);
+
+    // 5. compileServerProject resolves extensionless + .js->.ts imports and excludes tests & manifests
+    const srvWs = makeTempDir('srv-extless-');
+    const webDir = path.join(srvWs, 'web');
+    const sharedDir = path.join(srvWs, 'shared', 'utils');
+    const srvDir = path.join(srvWs, 'server');
+    const outDir = path.join(srvWs, 'dist');
+    fs.mkdirSync(webDir, { recursive: true });
+    fs.mkdirSync(sharedDir, { recursive: true });
+    fs.mkdirSync(srvDir, { recursive: true });
+    fs.writeFileSync(path.join(webDir, 'index.html'), '<!DOCTYPE html><html><body>ok</body></html>', 'utf8');
+    fs.writeFileSync(path.join(sharedDir, 'index.ts'), 'export const tag = (s: string): string => `[${s}]`;\n', 'utf8');
+    fs.writeFileSync(path.join(srvDir, 'helper.ts'), 'export const greet = (n: string): string => `hi ${n}`;\n', 'utf8');
+    fs.writeFileSync(path.join(srvDir, 'extra.ts'), 'export const num: number = 7;\n', 'utf8');
+    fs.writeFileSync(path.join(srvDir, 'helper.test.ts'), 'export const testOnly = true;\n', 'utf8');
+    fs.writeFileSync(path.join(srvDir, 'helper.spec.ts'), 'export const specOnly = true;\n', 'utf8');
+    fs.writeFileSync(path.join(srvDir, 'project.json'), '{"name":"srv"}\n', 'utf8');
+    fs.writeFileSync(path.join(srvDir, 'tsconfig.json'), '{}\n', 'utf8');
+    fs.writeFileSync(path.join(srvDir, 'nulweld.json'), '{}\n', 'utf8');
+    fs.writeFileSync(path.join(srvDir, 'nulweld.lock.json'), '{}\n', 'utf8');
+    const srvEntry = path.join(srvDir, 'main.ts');
+    fs.writeFileSync(
+      srvEntry,
+      `import { greet } from './helper';\nimport { num } from './extra.js';\nimport { tag } from '../shared/utils';\nexport const run = () => tag(greet('world') + ':' + num);\n`,
+      'utf8',
+    );
+
+    const built = await buildProject({ dir: webDir, out: outDir, api: srvEntry, workspaceRoot: srvWs, silent: true });
+    const outFiles = new Set(built.serverBuild.files.map((f) => f.output));
+    assert.equal(outFiles.has('helper.test.js'), false);
+    assert.equal(outFiles.has('helper.spec.js'), false);
+    assert.equal(outFiles.has('project.json'), false);
+    assert.equal(outFiles.has('tsconfig.json'), false);
+    assert.equal(outFiles.has('nulweld.json'), false);
+    assert.equal(outFiles.has('nulweld.lock.json'), false);
+
+    const compiledMod = await import(pathToFileURL(built.serverBuild.entry).href);
+    assert.equal(compiledMod.run(), '[hi world:7]');
   });
 });

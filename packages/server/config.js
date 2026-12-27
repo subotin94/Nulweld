@@ -10,20 +10,26 @@ import path from 'node:path';
 import { loadEnvFileSafe } from './compat.js';
 import { createToken } from './di.js';
 import { defineModule } from './module.js';
+import { isDtoClass, resolveDtoSchema } from './pipeline.js';
 
 export const CONFIG_OPTIONS = createToken('CONFIG_OPTIONS');
+const INSPECT_CUSTOM = Symbol.for('nodejs.util.inspect.custom');
 
 /**
  * Typed configuration service populated and validated during module bootstrap.
+ * Stores values behind a private field and redacts `toJSON()` / `util.inspect()` output
+ * so secret config values never leak into structured logs or serialized diagnostics.
  * @template {Record<string, any>} [T=Record<string, any>]
  */
 export class ConfigService {
+  /** @type {Readonly<T>} */
+  #values;
+
   /**
    * @param {T} values
    */
   constructor(values) {
-    /** @type {T} */
-    this._values = Object.freeze({ ...values });
+    this.#values = Object.freeze({ ...values });
   }
 
   /**
@@ -34,8 +40,8 @@ export class ConfigService {
    * @returns {T[K]}
    */
   get(key, defaultValue) {
-    if (Object.prototype.hasOwnProperty.call(this._values, key) && this._values[key] !== undefined) {
-      return this._values[key];
+    if (Object.prototype.hasOwnProperty.call(this.#values, key) && this.#values[key] !== undefined) {
+      return this.#values[key];
     }
     return /** @type {any} */ (defaultValue);
   }
@@ -59,7 +65,7 @@ export class ConfigService {
    * @returns {Readonly<T>}
    */
   getAll() {
-    return this._values;
+    return this.#values;
   }
 
   /**
@@ -68,19 +74,42 @@ export class ConfigService {
    * @returns {boolean}
    */
   has(key) {
-    return Object.prototype.hasOwnProperty.call(this._values, key) && this._values[key] !== undefined;
+    return Object.prototype.hasOwnProperty.call(this.#values, key) && this.#values[key] !== undefined;
+  }
+
+  /**
+   * Redacted JSON representation listing configured key names only (never values).
+   */
+  toJSON() {
+    return {
+      keys: Object.keys(this.#values),
+    };
+  }
+
+  /**
+   * Redacted `util.inspect()` representation listing configured key names only (never values).
+   */
+  [INSPECT_CUSTOM]() {
+    return `ConfigService { keys: [${Object.keys(this.#values).map((k) => JSON.stringify(k)).join(', ')}] }`;
   }
 }
 
 /**
- * Validate raw environment data against a `@nulweld/schema` or Standard Schema v1 schema.
- * Throws a clear boot-time diagnostic listing every failing key.
+ * Validate raw environment data against a `@nulweld/schema`, decorated DTO class,
+ * or Standard Schema v1 schema. Throws a clear boot-time diagnostic listing every failing key.
  * @param {any} schema
  * @param {Record<string, any>} rawEnv
  * @returns {Promise<Record<string, any>>}
  */
 async function validateConfigSchema(schema, rawEnv) {
-  if (!schema) return { ...rawEnv };
+  if (schema === undefined || schema === null) return { ...rawEnv };
+
+  if (isDtoClass(schema)) {
+    const compiled = resolveDtoSchema(schema);
+    if (compiled) {
+      schema = compiled;
+    }
+  }
 
   if (typeof schema.safeParse === 'function') {
     const res = await schema.safeParse(rawEnv);
@@ -119,7 +148,9 @@ async function validateConfigSchema(schema, rawEnv) {
     return schema.parse(rawEnv);
   }
 
-  return { ...rawEnv };
+  throw new TypeError(
+    'ConfigModule: unrecognized `schema` option. Expected a @nulweld/schema, Standard Schema v1 (`~standard`), decorated DTO class, or object with safeParse()/parse().'
+  );
 }
 
 /**

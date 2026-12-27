@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { CLI_REPO_ROOT } from './constants.mjs';
+import { isPathInside, validateSafeDiskPath } from './utils.mjs';
 
 export const ANSI = Object.freeze({
   reset: '\x1b[0m',
@@ -619,7 +620,9 @@ export function formatCodeFrame(
   let absFile = parsed.fileFromError && parsed.file ? parsed.file : (filePath || parsed.file);
   if (absFile && !path.isAbsolute(absFile) && rootDir) {
     const fromRoot = path.resolve(rootDir, absFile);
-    if (fs.existsSync(fromRoot)) absFile = fromRoot;
+    if (validateSafeDiskPath(rootDir, fromRoot) && fs.existsSync(fromRoot)) {
+      absFile = fromRoot;
+    }
   }
   const sameAsCaller =
     Boolean(resolvedCallerFile && absFile) &&
@@ -631,7 +634,7 @@ export function formatCodeFrame(
   if (sameAsCaller && displayPath) {
     shownFile = displayPath;
   } else if (parsed.fileFromError && absFile) {
-    if (rootDir && path.isAbsolute(absFile)) {
+    if (rootDir && path.isAbsolute(absFile) && isPathInside(rootDir, absFile)) {
       shownFile = path.relative(rootDir, absFile).split(path.sep).join('/');
     } else {
       shownFile = String(parsed.file).split(path.sep).join('/');
@@ -642,11 +645,18 @@ export function formatCodeFrame(
 
   let rawSource = typeof source === 'string' && (!parsed.fileFromError || sameAsCaller) ? source : null;
   if (rawSource === null && absFile) {
-    try {
-      if (fs.existsSync(absFile) && fs.statSync(absFile).isFile()) {
-        rawSource = fs.readFileSync(absFile, 'utf8');
-      }
-    } catch {}
+    let safeReadPath = absFile;
+    if (rootDir) {
+      const candidate = path.isAbsolute(absFile) ? absFile : path.resolve(rootDir, absFile);
+      safeReadPath = isPathInside(rootDir, candidate) ? validateSafeDiskPath(rootDir, candidate) : null;
+    }
+    if (safeReadPath) {
+      try {
+        if (fs.existsSync(safeReadPath) && fs.statSync(safeReadPath).isFile()) {
+          rawSource = fs.readFileSync(safeReadPath, 'utf8');
+        }
+      } catch {}
+    }
   }
 
   const useColor = supportsColor({ colors, stream });

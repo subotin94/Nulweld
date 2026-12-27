@@ -6,6 +6,8 @@
 import { h } from '../../core/index.js';
 import { cx, toChildren } from './shared.js';
 
+const ALLOWED_BRAND_TAGS = new Set(['a', 'div', 'span']);
+
 /**
  * `<rc-navbar>` — 1:1 Resolve Components top navigation bar.
  * @param {{
@@ -49,12 +51,12 @@ export function RcNavbar(props = {}) {
  */
 export function RcNavbarBrand(props = {}) {
   const { as, href, children, class: cls, className, ...rest } = props;
-  const tag = as || (href ? 'a' : 'div');
+  const tag = as && ALLOWED_BRAND_TAGS.has(as) ? as : href ? 'a' : 'div';
   return h(
     tag,
     {
       ...rest,
-      ...(href ? { href } : {}),
+      ...(tag === 'a' && href ? { href } : {}),
       rcNavbarBrand: '',
       class: cx('rc-navbar-brand', cls, className),
     },

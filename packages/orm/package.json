@@ -12,7 +12,8 @@
       "types": "./index.d.ts",
       "default": "./index.js"
     },
-    "./AGENTS.md": "./AGENTS.md"
+    "./AGENTS.md": "./AGENTS.md",
+    "./README.md": "./README.md"
   },
   "files": [
     "index.js",
@@ -36,7 +37,8 @@
     "where-compiler.js",
     "dialects/",
     "drivers/",
-    "AGENTS.md"
+    "AGENTS.md",
+    "README.md"
   ],
   "engines": {
     "node": ">=24.0.0"

@@ -1,5 +1,6 @@
 // @ts-check
-import { isNull } from './operators.js';
+import { isNull, isFilterOperator, isLogicalOperator } from './operators.js';
+import { isSqlFragment } from './sql-tag.js';
 import { ScopeError } from './errors.js';
 
 /**
@@ -21,9 +22,9 @@ export const SOFT_DELETE_SCOPE = Object.freeze({
 });
 
 /**
- * Checks whether a named scope is disabled by query options (`withDeleted`, `unscoped`).
+ * Checks whether a named scope is disabled by query options (`withDeleted`, `unscoped`, `withoutScopes`).
  * @param {string} scopeName
- * @param {{ withDeleted?: boolean, unscoped?: boolean | string[] }} [options]
+ * @param {{ withDeleted?: boolean, unscoped?: boolean | string[], withoutScopes?: boolean | string[] }} [options]
  * @returns {boolean}
  */
 export function isScopeDisabled(scopeName, options = {}) {
@@ -31,28 +32,196 @@ export function isScopeDisabled(scopeName, options = {}) {
   if (scopeName === 'softDelete' && options.withDeleted === true) {
     return true;
   }
-  if (options.unscoped === true) {
+  if (options.unscoped === true || options.withoutScopes === true) {
     return true;
   }
   if (Array.isArray(options.unscoped) && options.unscoped.includes(scopeName)) {
+    return true;
+  }
+  if (Array.isArray(options.withoutScopes) && options.withoutScopes.includes(scopeName)) {
     return true;
   }
   return false;
 }
 
 /**
- * Resolves all active automatic scope WHERE predicates for an entity & query options.
- * Enforces fail-closed semantics: if a non-built-in scope throws or returns an object with
- * `undefined` values (e.g. missing tenant context), throws `ScopeError`.
+ * Recursively validates a column predicate value inside a fail-closed scope condition.
+ * @param {string} scopeName
+ * @param {any} entityMeta
+ * @param {string} key
+ * @param {unknown} val
+ * @param {boolean} strict
+ */
+function validateScopeColumnValue(scopeName, entityMeta, key, val, strict) {
+  if (val === undefined || (strict && val === null)) {
+    throw new ScopeError(
+      scopeName,
+      `Scope "${scopeName}" failed closed: missing value for "${key}" on entity "${entityMeta.name}".`
+    );
+  }
+  if (isFilterOperator(val)) {
+    const opObj = /** @type {any} */ (val);
+    if (opObj.op === 'isNull' || opObj.op === 'isNotNull') {
+      return;
+    }
+    if (opObj.op === 'not') {
+      validateScopeColumnValue(scopeName, entityMeta, key, opObj.value, strict);
+      return;
+    }
+    if (opObj.op === 'between') {
+      if (
+        !Array.isArray(opObj.value) ||
+        opObj.value.length !== 2 ||
+        opObj.value[0] === undefined ||
+        opObj.value[1] === undefined ||
+        opObj.value[0] === null ||
+        opObj.value[1] === null
+      ) {
+        throw new ScopeError(
+          scopeName,
+          `Scope "${scopeName}" failed closed: missing bound value in "between" for "${key}" on entity "${entityMeta.name}".`
+        );
+      }
+      return;
+    }
+    if (opObj.op === 'in' || opObj.op === 'notIn') {
+      if (!Array.isArray(opObj.value)) {
+        throw new ScopeError(
+          scopeName,
+          `Scope "${scopeName}" failed closed: invalid list value for "${key}" on entity "${entityMeta.name}".`
+        );
+      }
+      for (const elem of opObj.value) {
+        if (elem === undefined || (strict && elem === null)) {
+          throw new ScopeError(
+            scopeName,
+            `Scope "${scopeName}" failed closed: missing list element for "${key}" on entity "${entityMeta.name}".`
+          );
+        }
+      }
+      return;
+    }
+    if (opObj.value === undefined || opObj.value === null) {
+      throw new ScopeError(
+        scopeName,
+        `Scope "${scopeName}" failed closed: missing value in "${opObj.op}" for "${key}" on entity "${entityMeta.name}".`
+      );
+    }
+  }
+}
+
+/**
+ * Recursively validates a fail-closed scope condition (objects, arrays, LogicalOperators,
+ * FilterOperators, SqlFragments) so missing context or empty predicates never fail open.
+ * @param {string} scopeName
+ * @param {any} entityMeta
+ * @param {any} cond
+ * @param {boolean} strict
+ */
+function validateScopeCondition(scopeName, entityMeta, cond, strict) {
+  if (cond === undefined || cond === null) {
+    throw new ScopeError(
+      scopeName,
+      `Scope "${scopeName}" failed closed: missing scope context for entity "${entityMeta.name}".`
+    );
+  }
+
+  if (isSqlFragment(cond)) {
+    let hasContent = false;
+    for (const seg of cond.segments) {
+      if (seg.type === 'raw') {
+        if (seg.text.trim().length > 0) hasContent = true;
+      } else if (seg.type === 'ident') {
+        hasContent = true;
+      } else if (seg.type === 'param') {
+        hasContent = true;
+        if (seg.value === undefined || (strict && seg.value === null)) {
+          throw new ScopeError(
+            scopeName,
+            `Scope "${scopeName}" failed closed: missing SqlFragment parameter for entity "${entityMeta.name}".`
+          );
+        }
+      }
+    }
+    if (!hasContent) {
+      throw new ScopeError(
+        scopeName,
+        `Scope "${scopeName}" failed closed: empty SqlFragment for entity "${entityMeta.name}".`
+      );
+    }
+    return;
+  }
+
+  if (Array.isArray(cond)) {
+    if (cond.length === 0) {
+      throw new ScopeError(
+        scopeName,
+        `Scope "${scopeName}" failed closed: empty condition array for entity "${entityMeta.name}".`
+      );
+    }
+    for (const item of cond) {
+      validateScopeCondition(scopeName, entityMeta, item, strict);
+    }
+    return;
+  }
+
+  if (isLogicalOperator(cond)) {
+    if (!Array.isArray(cond.conditions) || cond.conditions.length === 0) {
+      throw new ScopeError(
+        scopeName,
+        `Scope "${scopeName}" failed closed: empty ${cond.logic} condition for entity "${entityMeta.name}".`
+      );
+    }
+    for (const item of cond.conditions) {
+      validateScopeCondition(scopeName, entityMeta, item, strict);
+    }
+    return;
+  }
+
+  if (typeof cond !== 'object') {
+    throw new ScopeError(
+      scopeName,
+      `Scope "${scopeName}" failed closed: invalid condition for entity "${entityMeta.name}".`
+    );
+  }
+
+  const entries = Object.entries(cond);
+  if (entries.length === 0) {
+    throw new ScopeError(
+      scopeName,
+      `Scope "${scopeName}" failed closed: empty condition object for entity "${entityMeta.name}".`
+    );
+  }
+
+  for (const [k, v] of entries) {
+    if (k === '$or' || k === '$and') {
+      if (!Array.isArray(v) || v.length === 0) {
+        throw new ScopeError(
+          scopeName,
+          `Scope "${scopeName}" failed closed: empty "${k}" condition for entity "${entityMeta.name}".`
+        );
+      }
+      for (const item of v) {
+        validateScopeCondition(scopeName, entityMeta, item, strict);
+      }
+      continue;
+    }
+    validateScopeColumnValue(scopeName, entityMeta, k, v, strict);
+  }
+}
+
+/**
+ * Resolves all active automatic scope WHERE entries (preserving scope name, builtIn, and failClosed flags)
+ * for an entity & query options. Enforces recursive fail-closed validation.
  *
  * @param {Map<string, any>} scopesMap
  * @param {any} entityMeta
- * @param {{ withDeleted?: boolean, unscoped?: boolean | string[] }} [options]
- * @returns {any[]}
+ * @param {{ withDeleted?: boolean, unscoped?: boolean | string[], withoutScopes?: boolean | string[] }} [options]
+ * @returns {Array<{ scopeName: string, builtIn: boolean, failClosed: boolean, condition: any }>}
  */
-export function collectScopeWhereConditions(scopesMap, entityMeta, options = {}) {
-  /** @type {any[]} */
-  const conditions = [];
+export function collectScopeWhereEntries(scopesMap, entityMeta, options = {}) {
+  /** @type {Array<{ scopeName: string, builtIn: boolean, failClosed: boolean, condition: any }>} */
+  const entries = [];
 
   for (const [scopeName, scope] of scopesMap.entries()) {
     if (isScopeDisabled(scopeName, options)) continue;
@@ -71,7 +240,10 @@ export function collectScopeWhereConditions(scopesMap, entityMeta, options = {})
       );
     }
 
-    const failClosed = scope.failClosed !== false && !scope.builtIn;
+    const builtIn = Boolean(scope.builtIn);
+    const failClosed = scope.failClosed !== false && !builtIn;
+    const strict = scope.failClosed === 'strict';
+
     if (cond === undefined || cond === null) {
       if (failClosed) {
         throw new ScopeError(
@@ -82,21 +254,96 @@ export function collectScopeWhereConditions(scopesMap, entityMeta, options = {})
       continue;
     }
 
-    if (failClosed && typeof cond === 'object' && !Array.isArray(cond)) {
-      for (const [k, v] of Object.entries(cond)) {
-        if (v === undefined || (scope.failClosed === 'strict' && v === null)) {
-          throw new ScopeError(
-            scopeName,
-            `Scope "${scopeName}" failed closed: missing value for "${k}" on entity "${entityMeta.name}".`
-          );
-        }
-      }
+    if (failClosed) {
+      validateScopeCondition(scopeName, entityMeta, cond, strict);
     }
 
-    conditions.push(cond);
+    entries.push({ scopeName, builtIn, failClosed, condition: cond });
   }
 
-  return conditions;
+  return entries;
+}
+
+/**
+ * Resolves all active automatic scope WHERE predicates for an entity & query options.
+ * Enforces fail-closed semantics: if a non-built-in scope throws or returns an empty/undefined
+ * predicate (including arrays, LogicalOperators, empty objects, or FilterOperators), throws `ScopeError`.
+ *
+ * @param {Map<string, any>} scopesMap
+ * @param {any} entityMeta
+ * @param {{ withDeleted?: boolean, unscoped?: boolean | string[], withoutScopes?: boolean | string[] }} [options]
+ * @returns {any[]}
+ */
+export function collectScopeWhereConditions(scopesMap, entityMeta, options = {}) {
+  return collectScopeWhereEntries(scopesMap, entityMeta, options).map((e) => e.condition);
+}
+
+/**
+ * Extracts column names constrained by top-level/AND equality predicates from a scope WHERE condition,
+ * plus all columns referenced anywhere in the scope and whether non-equality/complex predicates exist.
+ *
+ * @param {any} cond
+ * @param {any} entityMeta
+ * @returns {{ eqColumns: Set<string>, referencedColumns: Set<string>, hasComplexPredicate: boolean }}
+ */
+export function inspectScopeConditionColumns(cond, entityMeta) {
+  /** @type {Set<string>} */
+  const eqColumns = new Set();
+  /** @type {Set<string>} */
+  const referencedColumns = new Set();
+  let hasComplexPredicate = false;
+
+  /**
+   * @param {any} node
+   * @param {boolean} underAndOnly
+   */
+  function visit(node, underAndOnly) {
+    if (!node) return;
+    if (isSqlFragment(node)) {
+      hasComplexPredicate = true;
+      return;
+    }
+    if (Array.isArray(node)) {
+      if (node.length !== 1) hasComplexPredicate = true;
+      for (const item of node) visit(item, underAndOnly && node.length === 1);
+      return;
+    }
+    if (isLogicalOperator(node)) {
+      const isAnd = node.logic === 'AND' || node.conditions.length === 1;
+      if (!isAnd) hasComplexPredicate = true;
+      for (const item of node.conditions) visit(item, underAndOnly && isAnd);
+      return;
+    }
+    if (typeof node !== 'object') {
+      hasComplexPredicate = true;
+      return;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (v === undefined) continue;
+      if (k === '$and' && Array.isArray(v)) {
+        for (const item of v) visit(item, underAndOnly);
+        continue;
+      }
+      if (k === '$or' && Array.isArray(v)) {
+        if (v.length !== 1) hasComplexPredicate = true;
+        for (const item of v) visit(item, underAndOnly && v.length === 1);
+        continue;
+      }
+      const colDef = entityMeta.getColumn(k);
+      if (!colDef) continue;
+      referencedColumns.add(colDef.columnName);
+      const isEquality =
+        !isFilterOperator(v) || (/** @type {any} */ (v).op === 'eq');
+      if (underAndOnly && isEquality && v !== null) {
+        eqColumns.add(colDef.columnName);
+      } else {
+        hasComplexPredicate = true;
+      }
+    }
+  }
+
+  visit(cond, true);
+  return { eqColumns, referencedColumns, hasComplexPredicate };
 }
 
 /**

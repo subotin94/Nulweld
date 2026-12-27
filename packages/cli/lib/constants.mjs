@@ -71,6 +71,9 @@ export const FORBIDDEN_LOCKFILES = new Set([
   'bun.lock',
   'bun.lockb',
   'npm-shrinkwrap.json',
+  '.pnp.cjs',
+  '.pnp.loader.mjs',
+  'deno.lock',
 ]);
 
 export const FORBIDDEN_VENDOR_FILES = new Set([
@@ -88,6 +91,8 @@ export const FORBIDDEN_DEP_FIELDS = [
   'optionalDependencies',
   'bundledDependencies',
   'bundleDependencies',
+  'overrides',
+  'resolutions',
 ];
 
 export const FORBIDDEN_INSTALL_SCRIPTS = [
@@ -113,15 +118,25 @@ export const NON_RESOURCE_LINK_RELS = new Set([
 
 export const INTERNAL_PACKAGE_REWRITES = new Map([
   ['../core/index.js', '@nulweld/web'],
+  ['../../core/index.js', '@nulweld/web'],
   ['../router/index.js', '@nulweld/router'],
+  ['../../router/index.js', '@nulweld/router'],
   ['../i18n/index.js', '@nulweld/i18n'],
+  ['../../i18n/index.js', '@nulweld/i18n'],
   ['../http/index.js', '@nulweld/http'],
+  ['../../http/index.js', '@nulweld/http'],
   ['../ui/index.js', '@nulweld/ui'],
+  ['../../ui/index.js', '@nulweld/ui'],
   ['../schema/index.js', '@nulweld/schema'],
+  ['../../schema/index.js', '@nulweld/schema'],
   ['../orm/index.js', '@nulweld/orm'],
+  ['../../orm/index.js', '@nulweld/orm'],
   ['../server/index.js', '@nulweld/server'],
+  ['../../server/index.js', '@nulweld/server'],
   ['../devtools/index.js', '@nulweld/devtools'],
+  ['../../devtools/index.js', '@nulweld/devtools'],
   ['../admin/index.js', '@nulweld/admin'],
+  ['../../admin/index.js', '@nulweld/admin'],
 ]);
 
 export const FULLSTACK_PROXY_PREFIXES = ['/api', '/__devtools', '/admin', '/health', '/ws'];
@@ -185,7 +200,7 @@ export const BOOLEAN_CLI_FLAGS = new Set([
   'verbose',
 ]);
 
-export const HMR_CLIENT_SCRIPT = `<script type="module">
+export const HMR_CLIENT_SCRIPT = `<script type="module" id="__nulweld_hmr_client">
 (() => {
   if (typeof EventSource === 'undefined') return;
   const OVERLAY_ID = '__nulweld_error_overlay';

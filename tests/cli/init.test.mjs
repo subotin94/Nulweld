@@ -532,70 +532,105 @@ describe('CLI `init` workspace-first scaffolder (`initProject` & `nulweld init`)
   });
 
   it('boots compiled dist/server/main.js from fullstack SSR workspace build, serves SSR + API, and blocks /server/* and ssr-manifest.json', async () => {
-    const ws = fs.mkdtempSync(path.join(REPO_ROOT, '.verify-init-ssr-prod-'));
-    tempDirs.push(ws);
-    const targetDir = path.join(ws, 'tasks-prod-ssr');
-    const outDir = path.join(ws, 'dist');
-
-    await initProject({
-      dir: targetDir,
-      template: 'fullstack',
-      render: 'ssr',
-      silent: true,
-    });
-
-    const webDir = path.join(targetDir, 'apps', 'tasks-prod-ssr-web');
-    const apiDir = path.join(targetDir, 'apps', 'tasks-prod-ssr-api');
-
-    const webAppSrc = fs.readFileSync(path.join(webDir, 'app.tsx'), 'utf8');
-    assert.ok(webAppSrc.includes('if (!parsed.ok)'), 'Scaffolded app.tsx must check parsed.ok');
-    assert.equal(webAppSrc.includes('parsed.success'), false, 'Scaffolded app.tsx must not use parsed.success');
-
-    const built = await buildProject({
-      dir: webDir,
-      out: outDir,
-      api: path.join(apiDir, 'main.ts'),
-      workspaceRoot: REPO_ROOT,
-      silent: true,
-    });
-
-    const appModPath = path.join(outDir, 'server', 'app.module.js');
-    const mod = await import(`${pathToFileURL(appModPath).href}?t=${Date.now()}`);
-    const app = await mod.createFullstackApp({ database: ':memory:', accessLog: false, shutdownHooks: false });
+    const tmpBase = path.join(REPO_ROOT, '.nulweld', 'tmp');
+    fs.mkdirSync(tmpBase, { recursive: true });
+    const ws = fs.mkdtempSync(path.join(tmpBase, 'verify-init-ssr-prod-'));
     try {
-      const homeRes = await app.fetch('/');
-      assert.equal(homeRes.status, 200);
-      const homeHtml = await homeRes.text();
-      assert.ok(homeHtml.includes('window.__NULWELD_SSR_STATE__='), 'Compiled server must render SSR state');
+      const targetDir = path.join(ws, 'tasks-prod-ssr');
+      const outDir = path.join(ws, 'dist');
 
-      const createRes = await app.fetch('/api/tasks', {
-        method: 'POST',
-        json: { title: 'Ship isolated dist/client' },
+      await initProject({
+        dir: targetDir,
+        template: 'fullstack',
+        render: 'ssr',
+        silent: true,
       });
-      assert.equal(createRes.status, 201);
-      const listRes = await app.fetch('/api/tasks');
-      assert.equal(listRes.status, 200);
-      const list = await listRes.json();
-      assert.equal(list.length, 1);
-      assert.equal(list[0].title, 'Ship isolated dist/client');
 
-      for (const secretPath of [
-        '/server/main.js',
-        '/server/app.module.js',
-        '/server/entities.js',
-        '/ssr-manifest.json',
-        '/server/ssr-manifest.json',
-      ]) {
-        const leakRes = await app.fetch(secretPath);
-        assert.equal(leakRes.status, 404, `Compiled server artifact ${secretPath} must return 404, got ${leakRes.status}`);
+      const webDir = path.join(targetDir, 'apps', 'tasks-prod-ssr-web');
+      const apiDir = path.join(targetDir, 'apps', 'tasks-prod-ssr-api');
+
+      const webAppSrc = fs.readFileSync(path.join(webDir, 'app.tsx'), 'utf8');
+      assert.ok(webAppSrc.includes('if (!parsed.ok)'), 'Scaffolded app.tsx must check parsed.ok');
+      assert.equal(webAppSrc.includes('parsed.success'), false, 'Scaffolded app.tsx must not use parsed.success');
+
+      const built = await buildProject({
+        dir: webDir,
+        out: outDir,
+        api: path.join(apiDir, 'main.ts'),
+        workspaceRoot: REPO_ROOT,
+        silent: true,
+      });
+
+      const appModPath = path.join(outDir, 'server', 'app.module.js');
+      const mod = await import(`${pathToFileURL(appModPath).href}?t=${Date.now()}`);
+      const app = await mod.createFullstackApp({ database: ':memory:', accessLog: false, shutdownHooks: false });
+      try {
+        const homeRes = await app.fetch('/');
+        assert.equal(homeRes.status, 200);
+        const homeHtml = await homeRes.text();
+        assert.ok(homeHtml.includes('window.__NULWELD_SSR_STATE__='), 'Compiled server must render SSR state');
+
+        const createRes = await app.fetch('/api/tasks', {
+          method: 'POST',
+          json: { title: 'Ship isolated dist/client' },
+        });
+        assert.equal(createRes.status, 201);
+        const listRes = await app.fetch('/api/tasks');
+        assert.equal(listRes.status, 200);
+        const list = await listRes.json();
+        assert.equal(list.length, 1);
+        assert.equal(list[0].title, 'Ship isolated dist/client');
+
+        for (const secretPath of [
+          '/server/main.js',
+          '/server/app.module.js',
+          '/server/entities.js',
+          '/ssr-manifest.json',
+          '/server/ssr-manifest.json',
+        ]) {
+          const leakRes = await app.fetch(secretPath);
+          assert.equal(leakRes.status, 404, `Compiled server artifact ${secretPath} must return 404, got ${leakRes.status}`);
+        }
+        const travRes = await app.fetch('/../server/main.js');
+        assert.ok(travRes.status === 403 || travRes.status === 404);
+      } finally {
+        await app.close();
       }
-      const travRes = await app.fetch('/../server/main.js');
-      assert.ok(travRes.status === 403 || travRes.status === 404);
-    } finally {
-      await app.close();
-    }
 
-    assert.ok(built.clientOutDir.endsWith('client'));
+      assert.ok(built.clientOutDir.endsWith('client'));
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses symlinked targetDir and symlinked subdirectories in initProject() even with --force', async () => {
+    const outer = makeTempDir('init-symlink-guard-');
+    const outsideVictim = path.join(outer, 'outside-victim');
+    fs.mkdirSync(outsideVictim, { recursive: true });
+    const markerFile = path.join(outsideVictim, 'keep.txt');
+    fs.writeFileSync(markerFile, 'ORIGINAL_OUTSIDE', 'utf8');
+
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+
+    // 1. Symlinked targetDir itself must be rejected even with force: true
+    const linkedTarget = path.join(outer, 'linked-target');
+    fs.symlinkSync(outsideVictim, linkedTarget, linkType);
+    await assert.rejects(
+      () => initProject({ dir: linkedTarget, template: 'frontend', force: true, silent: true }),
+      /symlink/i,
+    );
+    assert.equal(fs.existsSync(path.join(outsideVictim, 'package.json')), false);
+
+    // 2. Symlinked subdirectory (`apps/`) inside targetDir must be rejected even with force: true
+    const trapDir = path.join(outer, 'trap-ws');
+    fs.mkdirSync(trapDir, { recursive: true });
+    fs.symlinkSync(outsideVictim, path.join(trapDir, 'apps'), linkType);
+    await assert.rejects(
+      () => initProject({ dir: trapDir, template: 'frontend', name: 'trap-app', force: true, silent: true }),
+      /symlink|escap/i,
+    );
+    assert.equal(fs.existsSync(path.join(outsideVictim, 'trap-app')), false);
+    assert.equal(fs.readFileSync(markerFile, 'utf8'), 'ORIGINAL_OUTSIDE');
   });
 
   it('handles standalone build --api portable decorator imports, init EOF abort, and --render flag validation', async () => {

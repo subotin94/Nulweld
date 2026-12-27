@@ -157,9 +157,16 @@ export function RcTable(props = {}) {
               const key =
                 typeof rowKey === 'function'
                   ? rowKey(row, rowIndex)
-                  : typeof rowKey === 'string' && row?.[rowKey] !== undefined
+                  : typeof rowKey === 'string' &&
+                      row &&
+                      typeof row === 'object' &&
+                      Object.prototype.hasOwnProperty.call(row, rowKey) &&
+                      row[rowKey] !== undefined
                     ? row[rowKey]
-                    : row?.id !== undefined
+                    : row &&
+                        typeof row === 'object' &&
+                        Object.prototype.hasOwnProperty.call(row, 'id') &&
+                        row.id !== undefined
                       ? row.id
                       : rowIndex;
 
@@ -214,7 +221,11 @@ export function RcTable(props = {}) {
                   const cellContent =
                     typeof col.render === 'function'
                       ? col.render(row, rowIndex)
-                      : row?.[col.key] ?? '';
+                      : row &&
+                          typeof row === 'object' &&
+                          Object.prototype.hasOwnProperty.call(row, col.key)
+                        ? row[col.key] ?? ''
+                        : '';
                   return h(
                     'td',
                     {

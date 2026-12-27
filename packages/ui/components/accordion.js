@@ -5,7 +5,7 @@
  */
 
 import { h, Component, signal, createContext, getContext } from '../../core/index.js';
-import { cx, unwrap, toChildren, createUiId, cloneVNodeWithProps } from './shared.js';
+import { cx, unwrap, isSignalLike, toChildren, createUiId, cloneVNodeWithProps } from './shared.js';
 
 const AccordionContext = createContext(/** @type {any} */ (null));
 
@@ -48,13 +48,14 @@ export class RcAccordion extends Component {
       });
     }
     for (const child of normalizedChildren) {
-      if (
-        child &&
-        typeof child === 'object' &&
-        child.type === RcAccordionItem &&
-        unwrap(child.props?.expanded)
-      ) {
-        ids.push(String(child.props.id));
+      if (child && typeof child === 'object' && child.type === RcAccordionItem) {
+        const childExpandedProp = child.props?.expanded;
+        const isChildControlled =
+          childExpandedProp !== undefined &&
+          (isSignalLike(childExpandedProp) || typeof child.props?.onExpandedChange === 'function');
+        if (!isChildControlled && unwrap(childExpandedProp)) {
+          ids.push(String(child.props.id));
+        }
       }
     }
     this.openIds.value = multiple ? ids : ids.slice(0, 1);
@@ -157,7 +158,11 @@ export class RcAccordion extends Component {
  */
 export class RcAccordionItem extends Component {
   generatedItemId = createUiId('rc-acc-item');
-  localExpanded = signal(Boolean(unwrap(this.props?.expanded)));
+  localExpanded = signal(false);
+
+  onInit() {
+    this.localExpanded.value = Boolean(unwrap((this.props || {}).expanded));
+  }
 
   render() {
     const {
@@ -179,23 +184,24 @@ export class RcAccordionItem extends Component {
     const bodyId = `${scopePrefix}-body`;
 
     const isDisabled = Boolean(unwrap(disabled));
+    const isControlled =
+      expanded !== undefined && (isSignalLike(expanded) || typeof onExpandedChange === 'function');
 
-    const isExpanded =
-      accordion && expanded === undefined
+    const isExpanded = isControlled
+      ? Boolean(unwrap(expanded))
+      : accordion
         ? accordion.isOpen(itemId)
-        : expanded !== undefined && typeof onExpandedChange === 'function'
-          ? Boolean(unwrap(expanded))
-          : accordion
-            ? accordion.isOpen(itemId)
-            : this.localExpanded.value;
+        : this.localExpanded.value;
 
     const handleToggle = () => {
       if (isDisabled) return;
       const next = !isExpanded;
-      if (accordion) {
-        accordion.toggle(itemId);
-      } else {
-        this.localExpanded.value = next;
+      if (!isControlled) {
+        if (accordion) {
+          accordion.toggle(itemId);
+        } else {
+          this.localExpanded.value = next;
+        }
       }
       if (typeof onExpandedChange === 'function') {
         onExpandedChange(next);

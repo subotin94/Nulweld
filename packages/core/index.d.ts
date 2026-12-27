@@ -178,7 +178,7 @@ export interface ShowProps<T> {
 export function Show<T>(props: ShowProps<T>): VNodeChild;
 
 export interface ForProps<T> {
-  each: readonly T[] | null | undefined | ReadonlySignal<readonly T[] | null | undefined>;
+  each: readonly T[] | Iterable<T> | null | undefined | ReadonlySignal<readonly T[] | Iterable<T> | null | undefined>;
   keyFn?: (item: T, index: number) => string | number;
   fallback?: VNodeChild;
   children: (item: T, index: number) => VNodeChild;
@@ -191,7 +191,7 @@ export interface PortalProps {
   children?: VNodeChild;
 }
 
-export function Portal(props: PortalProps): VNode<any>;
+export function Portal(props?: PortalProps): VNode<any>;
 
 export interface ErrorBoundaryErrorInfo {
   phase: 'mount' | 'update' | 'ssr';
@@ -285,7 +285,8 @@ export type ProviderToken<T = unknown> =
   | InjectionToken<T>
   | Constructor<T>
   | AbstractConstructor<T>
-  | symbol;
+  | symbol
+  | { resolve(): ProviderToken<T> };
 
 export interface PluginDescriptor {
   readonly name: string;
@@ -526,6 +527,9 @@ export interface DialogHTMLAttributes extends HTMLAttributes<HTMLDialogElement> 
 
 export interface ImgHTMLAttributes extends HTMLAttributes<HTMLImageElement> {
   src?: string;
+  srcSet?: string;
+  srcset?: string;
+  sizes?: string;
   alt?: string;
   width?: string | number;
   height?: string | number;

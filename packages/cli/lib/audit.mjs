@@ -16,7 +16,7 @@ import {
   NON_RESOURCE_LINK_RELS,
   OFFICIAL_NULWELD_BACKEND_PACKAGES,
 } from './constants.mjs';
-import { findWorkspaceRoot, isPathInside, toPosix } from './utils.mjs';
+import { findWorkspaceRoot, isPathInside, sha256Hex, toPosix, validateSafeDiskPath } from './utils.mjs';
 import { extractImportSpecifiers, extractRequireSpecifiers, tokenizeJS } from './lexer.mjs';
 import { parseHtmlTagAttrs } from './html.mjs';
 import { transformJsx } from '../tsx-compiler.mjs';
@@ -223,6 +223,18 @@ function validateZeroDepPackageJson(fullPath, relPath, violations) {
     }
   }
 
+  if (pkg.pnpm && typeof pkg.pnpm === 'object' && !Array.isArray(pkg.pnpm)) {
+    const pnpmOverrides = pkg.pnpm.overrides;
+    if (pnpmOverrides && typeof pnpmOverrides === 'object' && !Array.isArray(pnpmOverrides) && Object.keys(pnpmOverrides).length > 0) {
+      violations.push({
+        type: 'external_dependency',
+        file: relPath,
+        field: 'pnpm.overrides',
+        message: `Forbidden non-empty "pnpm.overrides" (${Object.keys(pnpmOverrides).join(', ')}) in ${relPath}`,
+      });
+    }
+  }
+
   if (pkg.scripts && typeof pkg.scripts === 'object') {
     for (const scriptName of FORBIDDEN_INSTALL_SCRIPTS) {
       if (Object.prototype.hasOwnProperty.call(pkg.scripts, scriptName)) {
@@ -336,21 +348,90 @@ function auditStylesheetFile(source, relPath, violations, enforceTokensOverride 
   }
 }
 
+const GLOBAL_SECURITY_OWNERS = new Set(['globalThis', 'window', 'self']);
+const FORBIDDEN_DOM_SINK_PROPS = new Set(['innerHTML', 'outerHTML', 'insertAdjacentHTML', 'srcdoc']);
+const NON_EXPR_BEFORE_BRACKET = new Set([
+  'return', 'throw', 'case', 'in', 'of', 'typeof', 'void', 'delete',
+  'new', 'await', 'yield', 'else', 'const', 'let', 'var', 'export', 'default',
+]);
+
+function isStaticStringToken(tok) {
+  return Boolean(tok && (tok.type === 'string' || (tok.type === 'template' && !tok.hasExpressions)));
+}
+
+function isBracketMemberPrev(prev) {
+  if (!prev) return false;
+  if (prev.type === 'ident') {
+    return prev.isPropAccess || !NON_EXPR_BEFORE_BRACKET.has(prev.value);
+  }
+  return prev.type === 'punct' && (prev.value === ')' || prev.value === ']' || prev.value === '?.');
+}
+
 function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
   const tokens = tokenizeJS(source);
   for (let i = 0; i < tokens.length; i++) {
+    const prev = i > 0 ? tokens[i - 1] : null;
     const tok = tokens[i];
     const next = tokens[i + 1];
 
-    // Direct eval(...)
-    if (tok.type === 'ident' && tok.value === 'eval' && !tok.isPropAccess && next?.type === 'punct' && next.value === '(') {
-      violations.push({
-        type: 'forbidden_security_sink',
-        file: relPath,
-        line: tok.line,
-        message: `Forbidden eval() call at ${relPath}:${tok.line}`,
-      });
-      continue;
+    // Direct eval(...), optional eval?.(...), and indirect (0, eval)
+    if (tok.type === 'ident' && tok.value === 'eval' && !tok.isPropAccess) {
+      if (
+        (next?.type === 'punct' && next.value === '(') ||
+        (next?.type === 'punct' && next.value === '?.' && tokens[i + 2]?.type === 'punct' && tokens[i + 2].value === '(')
+      ) {
+        violations.push({
+          type: 'forbidden_security_sink',
+          file: relPath,
+          line: tok.line,
+          message: `Forbidden eval() call at ${relPath}:${tok.line}`,
+        });
+        continue;
+      }
+      if (prev?.type === 'punct' && prev.value === ',' && next?.type === 'punct' && next.value === ')') {
+        violations.push({
+          type: 'forbidden_security_sink',
+          file: relPath,
+          line: tok.line,
+          message: `Forbidden indirect eval usage at ${relPath}:${tok.line}`,
+        });
+        continue;
+      }
+    }
+
+    // globalThis/window/self .eval / .Function (dot, optional chain, or bracket access)
+    if (tok.type === 'ident' && GLOBAL_SECURITY_OWNERS.has(tok.value) && !tok.isPropAccess) {
+      const isDot = next?.type === 'punct' && (next.value === '.' || next.value === '?.');
+      const dotMember = isDot ? tokens[i + 2] : null;
+      if (dotMember?.type === 'ident' && (dotMember.value === 'eval' || dotMember.value === 'Function')) {
+        violations.push({
+          type: 'forbidden_security_sink',
+          file: relPath,
+          line: tok.line,
+          message: `Forbidden ${tok.value}.${dotMember.value} usage at ${relPath}:${tok.line}`,
+        });
+        i += 2;
+        continue;
+      }
+      let brIdx = i + 1;
+      if (tokens[brIdx]?.type === 'punct' && tokens[brIdx].value === '?.') brIdx++;
+      if (
+        tokens[brIdx]?.type === 'punct' &&
+        tokens[brIdx].value === '[' &&
+        isStaticStringToken(tokens[brIdx + 1]) &&
+        (tokens[brIdx + 1].value === 'eval' || tokens[brIdx + 1].value === 'Function') &&
+        tokens[brIdx + 2]?.type === 'punct' &&
+        tokens[brIdx + 2].value === ']'
+      ) {
+        violations.push({
+          type: 'forbidden_security_sink',
+          file: relPath,
+          line: tok.line,
+          message: `Forbidden ${tok.value}['${tokens[brIdx + 1].value}'] usage at ${relPath}:${tok.line}`,
+        });
+        i = brIdx + 2;
+        continue;
+      }
     }
 
     // new Function(...) / new globalThis.Function(...)
@@ -362,40 +443,99 @@ function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
           line: tok.line,
           message: `Forbidden new Function() call at ${relPath}:${tok.line}`,
         });
+        i += 1;
         continue;
       }
+    }
+
+    // Bare Function(...) / Function?.(...) (without `new`)
+    if (
+      tok.type === 'ident' &&
+      tok.value === 'Function' &&
+      !tok.isPropAccess &&
+      !(prev?.type === 'ident' && (prev.value === 'new' || prev.value === 'function' || prev.value === 'class'))
+    ) {
       if (
-        next?.type === 'ident' &&
-        (next.value === 'globalThis' || next.value === 'window' || next.value === 'self') &&
-        tokens[i + 2]?.type === 'punct' &&
-        tokens[i + 2].value === '.' &&
-        tokens[i + 3]?.type === 'ident' &&
-        tokens[i + 3].value === 'Function' &&
-        tokens[i + 4]?.type === 'punct' &&
-        tokens[i + 4].value === '('
+        (next?.type === 'punct' && next.value === '(') ||
+        (next?.type === 'punct' && next.value === '?.' && tokens[i + 2]?.type === 'punct' && tokens[i + 2].value === '(')
       ) {
         violations.push({
           type: 'forbidden_security_sink',
           file: relPath,
           line: tok.line,
-          message: `Forbidden new ${next.value}.Function() call at ${relPath}:${tok.line}`,
+          message: `Forbidden Function() call at ${relPath}:${tok.line}`,
         });
         continue;
       }
     }
 
-    // .innerHTML access
-    if (tok.type === 'ident' && tok.value === 'innerHTML' && tok.isPropAccess) {
+    // .innerHTML, .outerHTML, .insertAdjacentHTML, .srcdoc property access
+    if (tok.type === 'ident' && tok.isPropAccess && FORBIDDEN_DOM_SINK_PROPS.has(tok.value)) {
       violations.push({
         type: 'forbidden_security_sink',
         file: relPath,
         line: tok.line,
-        message: `Forbidden .innerHTML usage at ${relPath}:${tok.line}`,
+        message: `Forbidden .${tok.value} usage at ${relPath}:${tok.line}`,
       });
       continue;
     }
 
-    // Browser-side Node builtin bypass via process.getBuiltinModule
+    // Bracket DOM sink access: el['innerHTML'], el['outerHTML'], el['insertAdjacentHTML'], iframe['srcdoc']
+    if (
+      tok.type === 'punct' &&
+      tok.value === '[' &&
+      isBracketMemberPrev(prev) &&
+      isStaticStringToken(next) &&
+      FORBIDDEN_DOM_SINK_PROPS.has(next.value) &&
+      tokens[i + 2]?.type === 'punct' &&
+      tokens[i + 2].value === ']'
+    ) {
+      violations.push({
+        type: 'forbidden_security_sink',
+        file: relPath,
+        line: tok.line,
+        message: `Forbidden ['${next.value}'] DOM sink access at ${relPath}:${tok.line}`,
+      });
+      i += 2;
+      continue;
+    }
+
+    // document.write / document.writeln (dot, optional chain, or bracket access)
+    if (tok.type === 'ident' && tok.value === 'document' && !tok.isPropAccess) {
+      const isDot = next?.type === 'punct' && (next.value === '.' || next.value === '?.');
+      const dotMember = isDot ? tokens[i + 2] : null;
+      if (dotMember?.type === 'ident' && (dotMember.value === 'write' || dotMember.value === 'writeln')) {
+        violations.push({
+          type: 'forbidden_security_sink',
+          file: relPath,
+          line: tok.line,
+          message: `Forbidden document.${dotMember.value} usage at ${relPath}:${tok.line}`,
+        });
+        i += 2;
+        continue;
+      }
+      let brIdx = i + 1;
+      if (tokens[brIdx]?.type === 'punct' && tokens[brIdx].value === '?.') brIdx++;
+      if (
+        tokens[brIdx]?.type === 'punct' &&
+        tokens[brIdx].value === '[' &&
+        isStaticStringToken(tokens[brIdx + 1]) &&
+        (tokens[brIdx + 1].value === 'write' || tokens[brIdx + 1].value === 'writeln') &&
+        tokens[brIdx + 2]?.type === 'punct' &&
+        tokens[brIdx + 2].value === ']'
+      ) {
+        violations.push({
+          type: 'forbidden_security_sink',
+          file: relPath,
+          line: tok.line,
+          message: `Forbidden document['${tokens[brIdx + 1].value}'] usage at ${relPath}:${tok.line}`,
+        });
+        i = brIdx + 2;
+        continue;
+      }
+    }
+
+    // Browser-only guards: process.getBuiltinModule, member .require(...), non-literal dynamic import(...)
     if (!isNodeFile) {
       if (tok.type === 'ident' && tok.value === 'getBuiltinModule' && tok.isPropAccess) {
         violations.push({
@@ -409,18 +549,131 @@ function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
       if (
         tok.type === 'ident' &&
         tok.value === 'process' &&
-        !tok.isPropAccess &&
-        next?.type === 'punct' &&
-        next.value === '[' &&
-        tokens[i + 2]?.type === 'string' &&
-        tokens[i + 2].value === 'getBuiltinModule'
+        !tok.isPropAccess
+      ) {
+        let brIdx = i + 1;
+        if (tokens[brIdx]?.type === 'punct' && tokens[brIdx].value === '?.') brIdx++;
+        if (
+          tokens[brIdx]?.type === 'punct' &&
+          tokens[brIdx].value === '[' &&
+          isStaticStringToken(tokens[brIdx + 1]) &&
+          tokens[brIdx + 1].value === 'getBuiltinModule'
+        ) {
+          violations.push({
+            type: 'browser_node_builtin',
+            file: relPath,
+            line: tok.line,
+            message: `Forbidden process['getBuiltinModule'] usage in browser file at ${relPath}:${tok.line}`,
+          });
+          continue;
+        }
+      }
+
+      // Member .require(...) / ['require'](...) in browser-only files
+      if (
+        tok.type === 'ident' &&
+        tok.value === 'require' &&
+        tok.isPropAccess &&
+        ((next?.type === 'punct' && next.value === '(') ||
+          (next?.type === 'punct' && next.value === '?.' && tokens[i + 2]?.type === 'punct' && tokens[i + 2].value === '('))
       ) {
         violations.push({
           type: 'browser_node_builtin',
           file: relPath,
           line: tok.line,
-          message: `Forbidden process['getBuiltinModule'] usage in browser file at ${relPath}:${tok.line}`,
+          message: `Forbidden member .require() call in browser file at ${relPath}:${tok.line}`,
         });
+        continue;
+      }
+      if (
+        tok.type === 'punct' &&
+        tok.value === '[' &&
+        isBracketMemberPrev(prev) &&
+        isStaticStringToken(next) &&
+        next.value === 'require' &&
+        tokens[i + 2]?.type === 'punct' &&
+        tokens[i + 2].value === ']' &&
+        tokens[i + 3]?.type === 'punct' &&
+        (tokens[i + 3].value === '(' ||
+          (tokens[i + 3].value === '?.' && tokens[i + 4]?.type === 'punct' && tokens[i + 4].value === '('))
+      ) {
+        violations.push({
+          type: 'browser_node_builtin',
+          file: relPath,
+          line: tok.line,
+          message: `Forbidden ['require']() call in browser file at ${relPath}:${tok.line}`,
+        });
+        i += 2;
+        continue;
+      }
+
+      // Non-literal dynamic import(...) expressions (e.g. import('node:' + 'fs'), import(`${a}fs`), import(['node:','fs'].join('')))
+      // while allowing static string/template literals (checked by extractImportSpecifiers) and simple single-identifier calls (e.g. import(resolvedUrl)).
+      if (
+        tok.type === 'ident' &&
+        tok.value === 'import' &&
+        !tok.isPropAccess &&
+        next?.type === 'punct' &&
+        next.value === '('
+      ) {
+        let depth = 1;
+        let k = i + 2;
+        const argTokens = [];
+        while (k < tokens.length && depth > 0) {
+          const t = tokens[k];
+          if (t.type === 'punct' && t.value === '(') depth++;
+          else if (t.type === 'punct' && t.value === ')') {
+            depth--;
+            if (depth === 0) break;
+          } else if (depth === 1 && t.type === 'punct' && t.value === ',') {
+            break;
+          }
+          argTokens.push(t);
+          k++;
+        }
+        let startIdx = 0;
+        let endIdx = argTokens.length - 1;
+        while (
+          startIdx < endIdx &&
+          argTokens[startIdx]?.type === 'punct' &&
+          argTokens[startIdx].value === '(' &&
+          argTokens[endIdx]?.type === 'punct' &&
+          argTokens[endIdx].value === ')'
+        ) {
+          let d = 0;
+          let wrapsAll = true;
+          for (let p = startIdx; p <= endIdx; p++) {
+            if (argTokens[p].type === 'punct' && argTokens[p].value === '(') d++;
+            else if (argTokens[p].type === 'punct' && argTokens[p].value === ')') {
+              d--;
+              if (d === 0 && p < endIdx) {
+                wrapsAll = false;
+                break;
+              }
+            }
+          }
+          if (!wrapsAll) break;
+          startIdx++;
+          endIdx--;
+        }
+        const coreLen = endIdx - startIdx + 1;
+        const firstCore = argTokens[startIdx];
+        const isSafeStaticOrIdent =
+          coreLen === 1 &&
+          Boolean(
+            firstCore &&
+              (firstCore.type === 'string' ||
+                firstCore.type === 'ident' ||
+                (firstCore.type === 'template' && !firstCore.hasExpressions))
+          );
+        if (coreLen > 0 && !isSafeStaticOrIdent) {
+          violations.push({
+            type: 'forbidden_dynamic_import',
+            file: relPath,
+            line: tok.line,
+            message: `Forbidden non-literal dynamic import() expression in browser file at ${relPath}:${tok.line}`,
+          });
+        }
       }
     }
   }
@@ -486,7 +739,10 @@ function auditHtmlFile(html, relPath, importsMap, workspacePkgs, violations, wor
       scriptType === 'application/ecmascript';
 
     if (isModuleScript || isClassicJsScript) {
-      const specs = extractImportSpecifiers(inlineBody);
+      const specs = [
+        ...extractImportSpecifiers(inlineBody),
+        ...extractRequireSpecifiers(inlineBody),
+      ];
       for (const s of specs) {
         if (!isAllowedImportSpecifier(s.specifier, importsMap, false, workspacePkgs, false, workspace)) {
           violations.push({
@@ -498,6 +754,7 @@ function auditHtmlFile(html, relPath, importsMap, workspacePkgs, violations, wor
           });
         }
       }
+      auditJsSecurityTokens(inlineBody, relPath, false, violations);
     }
   }
 
@@ -515,6 +772,96 @@ function auditHtmlFile(html, relPath, importsMap, workspacePkgs, violations, wor
       specifier: attrs.href,
       message: `External CDN <link href="${attrs.href}"> is forbidden in ${relPath}`,
     });
+  }
+}
+
+function verifyVendoredLockfile(lockPath, lockRelPath, violations) {
+  let lockData;
+  try {
+    lockData = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  } catch (err) {
+    violations.push({
+      type: 'invalid_lockfile',
+      file: lockRelPath,
+      message: `Invalid JSON in ${lockRelPath}: ${err.message}`,
+    });
+    return;
+  }
+
+  if (!lockData || typeof lockData !== 'object' || Array.isArray(lockData) || !lockData.packages || typeof lockData.packages !== 'object' || Array.isArray(lockData.packages)) {
+    violations.push({
+      type: 'invalid_lockfile',
+      file: lockRelPath,
+      message: `Invalid nulweld.lock.json structure in ${lockRelPath}: expected object with "packages" map`,
+    });
+    return;
+  }
+
+  const baseDir = path.dirname(lockPath);
+  for (const [specifier, entry] of Object.entries(lockData.packages)) {
+    if (!entry || typeof entry !== 'object' || typeof entry.vendorDir !== 'string' || !entry.files || typeof entry.files !== 'object' || Array.isArray(entry.files)) {
+      violations.push({
+        type: 'integrity_mismatch',
+        file: lockRelPath,
+        specifier,
+        message: `Malformed lockfile entry for "${specifier}" in ${lockRelPath}`,
+      });
+      continue;
+    }
+
+    const vendorAbsDir = validateSafeDiskPath(baseDir, path.resolve(baseDir, entry.vendorDir));
+    if (!vendorAbsDir || !fs.existsSync(vendorAbsDir) || !fs.statSync(vendorAbsDir).isDirectory()) {
+      violations.push({
+        type: 'integrity_mismatch',
+        file: lockRelPath,
+        specifier,
+        message: `Vendored directory "${entry.vendorDir}" for "${specifier}" is missing or escapes project root`,
+      });
+      continue;
+    }
+
+    const sortedFiles = Object.keys(entry.files).sort((a, b) => a.localeCompare(b));
+    const actualHashes = [];
+    let allFilesValid = true;
+    for (const relFile of sortedFiles) {
+      const expectedHash = entry.files[relFile];
+      const fileDiskPath = validateSafeDiskPath(vendorAbsDir, path.resolve(vendorAbsDir, relFile));
+      if (!fileDiskPath || !fs.existsSync(fileDiskPath) || !fs.statSync(fileDiskPath).isFile()) {
+        allFilesValid = false;
+        violations.push({
+          type: 'integrity_mismatch',
+          file: lockRelPath,
+          specifier,
+          message: `Locked vendored file "${entry.vendorDir}/${relFile}" for "${specifier}" is missing or escapes vendor root`,
+        });
+        continue;
+      }
+      const actualHash = `sha256-${sha256Hex(fs.readFileSync(fileDiskPath))}`;
+      actualHashes.push([relFile, actualHash]);
+      if (actualHash !== expectedHash) {
+        allFilesValid = false;
+        violations.push({
+          type: 'integrity_mismatch',
+          file: lockRelPath,
+          specifier,
+          message: `SHA-256 integrity mismatch for "${entry.vendorDir}/${relFile}" (${specifier}): expected ${expectedHash}, got ${actualHash}`,
+        });
+      }
+    }
+
+    if (allFilesValid) {
+      const recomputedCombined = `sha256-${sha256Hex(
+        actualHashes.map(([k, v]) => `${k}:${v}`).join('\n')
+      )}`;
+      if (typeof entry.integrity !== 'string' || entry.integrity !== recomputedCombined) {
+        violations.push({
+          type: 'integrity_mismatch',
+          file: lockRelPath,
+          specifier,
+          message: `Combined SHA-256 integrity mismatch for "${specifier}" in ${lockRelPath}: expected ${String(entry.integrity)}, got ${recomputedCombined}`,
+        });
+      }
+    }
   }
 }
 
@@ -572,9 +919,14 @@ export function auditProject({ dir = '.', silent = false, workspace = null, grap
   function scanDir(currentDir) {
     const entries = fs.readdirSync(currentDir, { withFileTypes: true });
     for (const entry of entries) {
-      if (entry.name === '.git' || entry.name === '.nulweld') continue;
+      const lowerName = entry.name.toLowerCase();
+      if (lowerName === '.git') continue;
       const fullPath = path.join(currentDir, entry.name);
       const relPath = toPosix(path.relative(workspaceRoot, fullPath));
+      const relFromTarget = toPosix(path.relative(targetDir, fullPath));
+      if (lowerName === '.nulweld' && (relPath.toLowerCase() === '.nulweld' || relFromTarget.toLowerCase() === '.nulweld')) {
+        continue;
+      }
       if (relPath === distRel && entry.isDirectory()) continue;
 
       let isDir = entry.isDirectory();
@@ -582,8 +934,8 @@ export function auditProject({ dir = '.', silent = false, workspace = null, grap
       let resolvedDirRealPath = null;
 
       if (entry.isSymbolicLink()) {
-        // Flag symlinked node_modules or forbidden lockfiles even if dangling
-        if (entry.name === 'node_modules') {
+        // Flag symlinked node_modules or forbidden lockfiles even if dangling (case-insensitive)
+        if (lowerName === 'node_modules') {
           violations.push({
             type: 'node_modules',
             file: relPath,
@@ -591,7 +943,7 @@ export function auditProject({ dir = '.', silent = false, workspace = null, grap
           });
           continue;
         }
-        if (FORBIDDEN_LOCKFILES.has(entry.name)) {
+        if (FORBIDDEN_LOCKFILES.has(lowerName)) {
           violations.push({
             type: 'forbidden_lockfile',
             file: relPath,
@@ -613,7 +965,7 @@ export function auditProject({ dir = '.', silent = false, workspace = null, grap
           continue; // broken symlink
         }
       } else if (isDir) {
-        if (entry.name !== 'node_modules') {
+        if (lowerName !== 'node_modules') {
           try {
             const realDir = fs.realpathSync(fullPath);
             if (activeRealDirs.has(realDir)) continue;
@@ -623,7 +975,7 @@ export function auditProject({ dir = '.', silent = false, workspace = null, grap
       }
 
       if (isDir) {
-        if (entry.name === 'node_modules') {
+        if (lowerName === 'node_modules') {
           violations.push({
             type: 'node_modules',
             file: relPath,
@@ -643,7 +995,7 @@ export function auditProject({ dir = '.', silent = false, workspace = null, grap
       if (!isFile) continue;
       filesScanned++;
 
-      if (FORBIDDEN_LOCKFILES.has(entry.name)) {
+      if (FORBIDDEN_LOCKFILES.has(lowerName)) {
         violations.push({
           type: 'forbidden_lockfile',
           file: relPath,
@@ -652,9 +1004,14 @@ export function auditProject({ dir = '.', silent = false, workspace = null, grap
         continue;
       }
 
-      if (entry.name === 'package.json') {
+      if (lowerName === 'package.json') {
         manifestsChecked++;
         validateZeroDepPackageJson(fullPath, relPath, violations);
+        continue;
+      }
+
+      if (lowerName === 'nulweld.lock.json') {
+        verifyVendoredLockfile(fullPath, relPath, violations);
         continue;
       }
 

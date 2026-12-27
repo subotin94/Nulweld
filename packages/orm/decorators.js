@@ -122,7 +122,30 @@ function addOrmColumn(target, propertyKey, colDef) {
   const prev = map[key] && typeof map[key] === 'object' ? map[key] : null;
   const isBuilder = Boolean(/** @type {any} */ (colDef)[COLUMN_BUILDER_BRAND]);
   if (isBuilder) {
-    map[key] = colDef;
+    if (prev) {
+      const prevCfg = /** @type {any} */ (prev)[COLUMN_BUILDER_BRAND] ? prev.toConfig() : prev;
+      const nextCfg = colDef.toConfig();
+      const explicit = /** @type {Set<string> | undefined} */ (/** @type {any} */ (colDef)._explicit);
+      const merged = { ...nextCfg };
+      if (prevCfg.unique && !explicit?.has('unique')) merged.unique = true;
+      if (prevCfg.primary && !explicit?.has('primary')) {
+        merged.primary = true;
+        merged.nullable = false;
+      }
+      if (prevCfg.autoIncrement && !explicit?.has('autoIncrement')) merged.autoIncrement = true;
+      if (prevCfg.generated && !explicit?.has('generated')) merged.generated = prevCfg.generated;
+      if (prevCfg.nullable !== undefined && !explicit?.has('nullable')) merged.nullable = prevCfg.nullable;
+      if (prevCfg.select === false && !explicit?.has('select')) merged.select = false;
+      if (prevCfg.columnName && !explicit?.has('columnName')) merged.columnName = prevCfg.columnName;
+      if (prevCfg.hasDefault && !explicit?.has('defaultValue')) {
+        merged.hasDefault = true;
+        merged.defaultValue = prevCfg.defaultValue;
+      }
+      if (prevCfg.comment !== undefined && !explicit?.has('comment')) merged.comment = prevCfg.comment;
+      map[key] = merged;
+    } else {
+      map[key] = colDef;
+    }
   } else if (prev && /** @type {any} */ (prev)[COLUMN_BUILDER_BRAND]) {
     map[key] = { ...prev.toConfig(), ...colDef };
   } else if (prev) {
@@ -454,9 +477,9 @@ export function Index(nameOrColumnsOrOptions, columnsOrOptions, extraOptions) {
   if (isDirectDecoratorCall(Array.from(arguments), 'member')) {
     const target = arguments[0];
     const propertyKey = String(arguments[1]);
-    const ctor = resolveMetaTarget(target);
     addOrmIndex(target, {
-      name: `idx_${String(ctor.name || 'entity').toLowerCase()}_${propertyKey}`,
+      name: null,
+      autoName: true,
       columns: [propertyKey],
       unique: false,
       where: null,
@@ -465,12 +488,10 @@ export function Index(nameOrColumnsOrOptions, columnsOrOptions, extraOptions) {
   }
 
   return (/** @type {any} */ target, /** @type {string | symbol | undefined} */ propertyKey) => {
-    const ctor = resolveMetaTarget(target);
-    const entityTag = String(ctor.name || 'entity').toLowerCase();
-
     if (propertyKey !== undefined) {
       const prop = String(propertyKey);
-      let name = `idx_${entityTag}_${prop}`;
+      /** @type {string | null} */
+      let name = null;
       /** @type {Record<string, any>} */
       let opts = {};
       if (typeof nameOrColumnsOrOptions === 'string') {
@@ -478,9 +499,13 @@ export function Index(nameOrColumnsOrOptions, columnsOrOptions, extraOptions) {
         if (columnsOrOptions && typeof columnsOrOptions === 'object') opts = columnsOrOptions;
       } else if (nameOrColumnsOrOptions && typeof nameOrColumnsOrOptions === 'object') {
         opts = nameOrColumnsOrOptions;
+        if (typeof opts.name === 'string' && opts.name.length > 0) {
+          name = opts.name;
+        }
       }
       addOrmIndex(target, {
         name,
+        autoName: name === null,
         columns: [prop],
         unique: Boolean(opts.unique),
         where: opts.where ?? null,
@@ -488,7 +513,7 @@ export function Index(nameOrColumnsOrOptions, columnsOrOptions, extraOptions) {
       return;
     }
 
-    /** @type {string} */
+    /** @type {string | null} */
     let name;
     /** @type {string[]} */
     let columns;
@@ -502,13 +527,14 @@ export function Index(nameOrColumnsOrOptions, columnsOrOptions, extraOptions) {
     } else if (Array.isArray(nameOrColumnsOrOptions)) {
       columns = nameOrColumnsOrOptions.slice();
       opts = columnsOrOptions && typeof columnsOrOptions === 'object' ? columnsOrOptions : {};
-      name = opts.name ?? `idx_${entityTag}_${columns.join('_')}`;
+      name = typeof opts.name === 'string' && opts.name.length > 0 ? opts.name : null;
     } else {
       throw new TypeError('@Index() at class level requires a column list, e.g. @Index("idx_name", ["colA", "colB"])');
     }
 
     addOrmIndex(target, {
       name,
+      autoName: name === null,
       columns,
       unique: Boolean(opts.unique),
       where: opts.where ?? null,
@@ -528,35 +554,28 @@ export function Unique(nameOrColumns, maybeColumns) {
   if (isDirectDecoratorCall(Array.from(arguments), 'member')) {
     const target = arguments[0];
     const propertyKey = String(arguments[1]);
-    const ctor = resolveMetaTarget(target);
     addOrmColumn(target, propertyKey, { unique: true });
-    addOrmIndex(target, {
-      name: `uq_${String(ctor.name || 'entity').toLowerCase()}_${propertyKey}`,
-      columns: [propertyKey],
-      unique: true,
-      where: null,
-    });
     return;
   }
 
   return (/** @type {any} */ target, /** @type {string | symbol | undefined} */ propertyKey) => {
-    const ctor = resolveMetaTarget(target);
-    const entityTag = String(ctor.name || 'entity').toLowerCase();
-
     if (propertyKey !== undefined) {
       const prop = String(propertyKey);
-      const name = typeof nameOrColumns === 'string' ? nameOrColumns : `uq_${entityTag}_${prop}`;
-      addOrmColumn(target, prop, { unique: true });
-      addOrmIndex(target, {
-        name,
-        columns: [prop],
-        unique: true,
-        where: null,
-      });
+      if (typeof nameOrColumns === 'string' && nameOrColumns.length > 0) {
+        addOrmIndex(target, {
+          name: nameOrColumns,
+          autoName: false,
+          columns: [prop],
+          unique: true,
+          where: null,
+        });
+      } else {
+        addOrmColumn(target, prop, { unique: true });
+      }
       return;
     }
 
-    /** @type {string} */
+    /** @type {string | null} */
     let name;
     /** @type {string[]} */
     let columns;
@@ -566,13 +585,15 @@ export function Unique(nameOrColumns, maybeColumns) {
       columns = Array.isArray(maybeColumns) ? maybeColumns.slice() : [];
     } else if (Array.isArray(nameOrColumns)) {
       columns = nameOrColumns.slice();
-      name = `uq_${entityTag}_${columns.join('_')}`;
+      name = null;
     } else {
       throw new TypeError('@Unique() at class level requires a column list, e.g. @Unique("uq_name", ["tenantId", "code"])');
     }
 
     addOrmIndex(target, {
       name,
+      autoName: name === null,
+      autoPrefix: 'uq',
       columns,
       unique: true,
       where: null,
@@ -669,7 +690,7 @@ export function JoinColumn(nameOrOptions) {
  */
 export function JoinTable(nameOrOptions) {
   if (isDirectDecoratorCall(Array.from(arguments), 'member')) {
-    mergeOrmRelation(arguments[0], arguments[1], { owner: true });
+    mergeOrmRelation(arguments[0], arguments[1], { owner: true, joinTable: true });
     return;
   }
   return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {

@@ -17,6 +17,7 @@ import {
   NotFoundException,
   UnauthorizedException,
   exceptionToResponse,
+  normalizeToHttpException,
 } from './exceptions.js';
 import { ROUTE_META_KEYS } from './metadata.js';
 import { matchPathPattern } from './router.js';
@@ -57,6 +58,8 @@ function sanitizeTraceId(raw) {
   return SAFE_TRACE_ID_RE.test(trimmed) ? trimmed : undefined;
 }
 
+const SCHEMA_BARE_SPECIFIER = '@nulweld/schema';
+
 /**
  * Optional peer reference to `@nulweld/schema` for decorated DTO class validation
  * (`classToSchema`, `isDtoClass`). Falls back gracefully if `@nulweld/schema` is absent.
@@ -66,7 +69,11 @@ let cachedSchemaPeer = null;
 try {
   cachedSchemaPeer = await import('../schema/index.js');
 } catch {
-  cachedSchemaPeer = null;
+  try {
+    cachedSchemaPeer = await import(SCHEMA_BARE_SPECIFIER);
+  } catch {
+    cachedSchemaPeer = null;
+  }
 }
 
 /** @type {WeakMap<Function, any>} */
@@ -104,7 +111,7 @@ export function resolveDtoSchema(DtoClass, options) {
   if (!isDtoClass(DtoClass)) return null;
   if (!cachedSchemaPeer || typeof cachedSchemaPeer.classToSchema !== 'function') {
     throw new Error(
-      `DTO class "${DtoClass.name || 'AnonymousDto'}" validation requires @nulweld/schema ("../schema/index.js") to be available.`
+      `DTO class "${DtoClass.name || 'AnonymousDto'}" validation requires @nulweld/schema to be available.`
     );
   }
   const hasCustomOpts = Boolean(
@@ -139,7 +146,7 @@ export function resolveDtoSchema(DtoClass, options) {
  */
 export function parseCookies(cookieHeader) {
   /** @type {Record<string, string>} */
-  const out = {};
+  const out = Object.create(null);
   if (!cookieHeader) return out;
   const pairs = cookieHeader.split(';');
   for (let i = 0; i < pairs.length; i++) {
@@ -148,9 +155,13 @@ export function parseCookies(cookieHeader) {
     const eqIdx = part.indexOf('=');
     if (eqIdx <= 0) continue;
     const name = part.slice(0, eqIdx).trim();
-    if (name === '__proto__' || name === 'constructor' || name === 'prototype') continue;
+    if (!name || name === '__proto__' || name === 'constructor' || name === 'prototype') continue;
+    // RFC 6265: first occurrence wins (more-specific cookie paths come first)
+    if (name in out) continue;
     let val = part.slice(eqIdx + 1).trim();
-    if (val.startsWith('"') && val.endsWith('"')) val = val.slice(1, -1);
+    if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
+      val = val.slice(1, -1);
+    }
     try {
       out[name] = decodeURIComponent(val);
     } catch {
@@ -441,7 +452,7 @@ export class ExecutionContext {
     this._headersFinalized = false;
     this.rawHeaders = init.request.headers;
     /** @type {Record<string, string>} */
-    this.headers = {};
+    this.headers = Object.create(null);
     init.request.headers.forEach((v, k) => {
       const lower = k.toLowerCase();
       if (lower !== '__proto__' && lower !== 'constructor' && lower !== 'prototype') {
@@ -574,17 +585,28 @@ export function enforceRouteRbac(ctx) {
     return;
   }
 
-  const roleGroups = ctx.getMetadata(ROUTE_META_KEYS.ROLE_GROUPS);
-  const requiredRoles = ctx.getMetadata(ROUTE_META_KEYS.ROLES);
-  const requiredPerms = ctx.getMetadata(ROUTE_META_KEYS.PERMISSIONS);
-  const anyPermGroups = ctx.getMetadata(ROUTE_META_KEYS.ANY_PERMISSION_GROUPS);
-  const anyPerms = ctx.getMetadata(ROUTE_META_KEYS.ANY_PERMISSIONS);
+  const normList = (v) => {
+    const arr = Array.isArray(v) ? v.flat() : (typeof v === 'string' ? [v] : []);
+    return [...new Set(arr.filter((x) => typeof x === 'string').map((x) => x.trim()).filter(Boolean))];
+  };
 
-  const hasRoleGroups = Array.isArray(roleGroups) && roleGroups.some((g) => Array.isArray(g) && g.length > 0);
-  const hasRoles = !hasRoleGroups && Array.isArray(requiredRoles) && requiredRoles.length > 0;
-  const hasPerms = Array.isArray(requiredPerms) && requiredPerms.length > 0;
-  const hasAnyPermGroups = Array.isArray(anyPermGroups) && anyPermGroups.some((g) => Array.isArray(g) && g.length > 0);
-  const hasAnyPerms = !hasAnyPermGroups && Array.isArray(anyPerms) && anyPerms.length > 0;
+  const roleGroupsRaw = ctx.getMetadata(ROUTE_META_KEYS.ROLE_GROUPS);
+  const roleGroups = Array.isArray(roleGroupsRaw)
+    ? roleGroupsRaw.map(normList).filter((g) => g.length > 0)
+    : [];
+  const requiredRoles = normList(ctx.getMetadata(ROUTE_META_KEYS.ROLES));
+  const requiredPerms = normList(ctx.getMetadata(ROUTE_META_KEYS.PERMISSIONS));
+  const anyPermGroupsRaw = ctx.getMetadata(ROUTE_META_KEYS.ANY_PERMISSION_GROUPS);
+  const anyPermGroups = Array.isArray(anyPermGroupsRaw)
+    ? anyPermGroupsRaw.map(normList).filter((g) => g.length > 0)
+    : [];
+  const anyPerms = normList(ctx.getMetadata(ROUTE_META_KEYS.ANY_PERMISSIONS));
+
+  const hasRoleGroups = roleGroups.length > 0;
+  const hasRoles = !hasRoleGroups && requiredRoles.length > 0;
+  const hasPerms = requiredPerms.length > 0;
+  const hasAnyPermGroups = anyPermGroups.length > 0;
+  const hasAnyPerms = !hasAnyPermGroups && anyPerms.length > 0;
   if (!hasRoleGroups && !hasRoles && !hasPerms && !hasAnyPermGroups && !hasAnyPerms) {
     return;
   }
@@ -596,7 +618,7 @@ export function enforceRouteRbac(ctx) {
 
   if (hasRoleGroups) {
     for (const group of roleGroups) {
-      if (Array.isArray(group) && group.length > 0 && !group.some((r) => userHasRole(user, r))) {
+      if (!group.some((r) => userHasRole(user, r))) {
         throw new ForbiddenException(`Missing required role (one of: ${group.join(', ')})`);
       }
     }
@@ -613,7 +635,7 @@ export function enforceRouteRbac(ctx) {
 
   if (hasAnyPermGroups) {
     for (const group of anyPermGroups) {
-      if (Array.isArray(group) && group.length > 0 && !group.some((p) => userHasPermission(user, p))) {
+      if (!group.some((p) => userHasPermission(user, p))) {
         throw new ForbiddenException(`Missing required permission (any of: ${group.join(', ')})`);
       }
     }
@@ -662,6 +684,13 @@ async function applyPipe(pipeOrSchema, value, meta, container, moduleNode) {
 export function normalizeToResponse(result, ctx, route, isHeadFallback) {
   const defaultStatus = ctx.status ?? route?.status ?? 200;
   const isExplicitResponse = result instanceof Response;
+  const effectiveStatus = isExplicitResponse
+    ? result.status
+    : (result === undefined || result === null)
+      ? (ctx.status ?? route?.status ?? 204)
+      : defaultStatus;
+  const isNullBodyStatus = effectiveStatus === 204 || effectiveStatus === 205 || effectiveStatus === 304;
+  const dropBody = Boolean(isHeadFallback || ctx.method === 'HEAD' || isNullBodyStatus);
 
   /** @type {Response} */
   let response;
@@ -671,19 +700,21 @@ export function normalizeToResponse(result, ctx, route, isHeadFallback) {
   if (isExplicitResponse) {
     response = result;
   } else if (result === undefined || result === null) {
-    const status = ctx.status ?? route?.status ?? 204;
-    response = new Response(null, { status });
+    response = new Response(null, { status: effectiveStatus });
   } else if (typeof result === 'string') {
-    defaultContentType = 'text/plain; charset=utf-8';
-    response = new Response(result, { status: defaultStatus });
+    if (!isNullBodyStatus) defaultContentType = 'text/plain; charset=utf-8';
+    response = new Response(dropBody ? null : result, { status: effectiveStatus });
   } else if (result instanceof Uint8Array || result instanceof ArrayBuffer) {
-    defaultContentType = 'application/octet-stream';
-    response = new Response(/** @type {any} */ (result), { status: defaultStatus });
+    if (!isNullBodyStatus) defaultContentType = 'application/octet-stream';
+    response = new Response(dropBody ? null : /** @type {any} */ (result), { status: effectiveStatus });
   } else if (result instanceof ReadableStream) {
-    response = new Response(result, { status: defaultStatus });
+    if (dropBody) {
+      result.cancel().catch(() => {});
+    }
+    response = new Response(dropBody ? null : result, { status: effectiveStatus });
   } else {
-    defaultContentType = 'application/json; charset=utf-8';
-    response = new Response(JSON.stringify(result), { status: defaultStatus });
+    if (!isNullBodyStatus) defaultContentType = 'application/json; charset=utf-8';
+    response = new Response(dropBody ? null : JSON.stringify(result), { status: effectiveStatus });
   }
 
   // Merge headers:
@@ -723,7 +754,6 @@ export function normalizeToResponse(result, ctx, route, isHeadFallback) {
     merged.set('x-request-id', ctx.requestId);
   }
 
-  const dropBody = isHeadFallback || response.status === 204 || response.status === 304;
   if (dropBody && response.body) {
     response.body.cancel().catch(() => {});
   }
@@ -838,30 +868,28 @@ export class RequestPipeline {
           pathname: url.pathname,
         },
         async () => {
-          let query = {};
-          let ctx = null;
+          const cookies = parseCookies(request.headers.get('cookie'));
+          const ctx = new ExecutionContext({
+            request,
+            url,
+            rawUrl: transportMeta.rawUrl,
+            requestId,
+            traceId,
+            signal: abortController.signal,
+            ip: transportMeta.ip,
+            query: Object.create(null),
+            cookies,
+          });
           /** @type {Response} */
           let response;
 
           try {
-            query = safeParseSearchParams(url.searchParams, 'query string');
-            const cookies = parseCookies(request.headers.get('cookie'));
-            ctx = new ExecutionContext({
-              request,
-              url,
-              rawUrl: transportMeta.rawUrl,
-              requestId,
-              traceId,
-              signal: abortController.signal,
-              ip: transportMeta.ip,
-              query,
-              cookies,
-            });
+            ctx.query = safeParseSearchParams(url.searchParams, 'query string');
 
             // Build middleware onion matching this pathname
             const activeMiddlewares = this.middlewares.filter((mw) => {
               if (mw.path && !matchPathPattern(mw.path, url.pathname)) return false;
-              if (mw.exclude && matchPathPattern(mw.exclude, url.pathname)) return false;
+              if (mw.exclude && matchPathPattern(mw.exclude, url.pathname, { exactRoot: true })) return false;
               return true;
             });
 
@@ -884,7 +912,7 @@ export class RequestPipeline {
             const rawResult = await dispatchMiddleware(0);
             response = rawResult instanceof Response
               ? this._finalizeResponseHeaders(rawResult, ctx)
-              : normalizeToResponse(rawResult, ctx, ctx.route, false);
+              : normalizeToResponse(rawResult, ctx, ctx.route, ctx.method === 'HEAD');
           } catch (err) {
             response = await this._runExceptionFilters(err, ctx, url.pathname, requestId);
           }
@@ -976,27 +1004,46 @@ export class RequestPipeline {
           ctx._bodyParsed = true;
         }
 
+        const routePipes = [...this.globalPipes, ...(route.pipes || [])];
+
+        // Collect active ValidationPipe options (global -> controller -> route) BEFORE validating
+        // route-level schemas so `forbidNonWhitelisted`, `groups`, `whitelist: false` apply on `defineController` routes too.
+        /** @type {{ whitelist?: boolean, forbidNonWhitelisted?: boolean, groups?: readonly string[] } | undefined} */
+        let validationPipeOptions;
+        for (const pipe of routePipes) {
+          if (
+            !pipe ||
+            typeof pipe.safeParse === 'function' ||
+            pipe['~standard']?.version === 1 ||
+            isDtoClass(pipe)
+          ) {
+            continue;
+          }
+          const resolvedPipe = this.container.resolvePipelineComponent(pipe, route.moduleNode);
+          if (resolvedPipe instanceof ValidationPipe && resolvedPipe.options && typeof resolvedPipe.options === 'object') {
+            validationPipeOptions = { ...(validationPipeOptions || {}), ...resolvedPipe.options };
+          }
+        }
+
         // Validate route-level schemas (`defineController` style)
         /** @type {Set<any>} */
         const alreadyValidatedSchemas = new Set();
         if (route.schemas?.params) {
-          ctx.params = await validateWithSchema(route.schemas.params, ctx.params, 'params');
+          ctx.params = await validateWithSchema(route.schemas.params, ctx.params, 'params', validationPipeOptions);
           alreadyValidatedSchemas.add(route.schemas.params);
         }
         if (route.schemas?.query) {
-          ctx.query = await validateWithSchema(route.schemas.query, ctx.query, 'query');
+          ctx.query = await validateWithSchema(route.schemas.query, ctx.query, 'query', validationPipeOptions);
           alreadyValidatedSchemas.add(route.schemas.query);
         }
         if (route.schemas?.headers) {
-          ctx.headers = await validateWithSchema(route.schemas.headers, ctx.headers, 'headers');
+          ctx.headers = await validateWithSchema(route.schemas.headers, ctx.headers, 'headers', validationPipeOptions);
           alreadyValidatedSchemas.add(route.schemas.headers);
         }
         if (route.schemas?.body) {
-          ctx.body = await validateWithSchema(route.schemas.body, ctx.body, 'body');
+          ctx.body = await validateWithSchema(route.schemas.body, ctx.body, 'body', validationPipeOptions);
           alreadyValidatedSchemas.add(route.schemas.body);
         }
-
-        const routePipes = [...this.globalPipes, ...(route.pipes || [])];
 
         // Resolve decorated parameter bindings (`@Param`, `@Query`, `@Body`, `@Headers`, `@Req`, `@Ctx`)
         if (Array.isArray(route.paramBindings) && route.paramBindings.length > 0) {
@@ -1013,8 +1060,8 @@ export class RequestPipeline {
                 val = binding.data ? ctx.query?.[binding.data] : ctx.query;
                 break;
               case 'body':
-                val = binding.data && ctx.body && typeof ctx.body === 'object'
-                  ? ctx.body[binding.data]
+                val = binding.data
+                  ? (ctx.body && typeof ctx.body === 'object' ? ctx.body[binding.data] : undefined)
                   : ctx.body;
                 break;
               case 'headers':
@@ -1045,6 +1092,7 @@ export class RequestPipeline {
                 metatype: resolvedMetatype,
               };
               const pipesToRun = [...routePipes, ...(binding.pipes || [])];
+              const bindingPipesSet = new Set(binding.pipes || []);
               /** @type {Set<any>} */
               const validatedTargets = new Set(alreadyValidatedSchemas);
               for (const pipe of pipesToRun) {
@@ -1059,7 +1107,8 @@ export class RequestPipeline {
                   : null;
                 if (resolvedPipe instanceof ValidationPipe) {
                   const usedTarget = resolvedPipe.schema || pipeMeta.schema || (isDtoClass(pipeMeta.metatype) ? pipeMeta.metatype : null);
-                  if (usedTarget && validatedTargets.has(usedTarget)) continue;
+                  const isCustomBindingValidation = bindingPipesSet.has(pipe) && Boolean(resolvedPipe.options);
+                  if (usedTarget && validatedTargets.has(usedTarget) && !isCustomBindingValidation) continue;
                   val = await applyPipe(pipe, val, pipeMeta, this.container, route.moduleNode);
                   if (usedTarget) validatedTargets.add(usedTarget);
                   continue;
@@ -1108,7 +1157,7 @@ export class RequestPipeline {
         return route.handler(ctx);
       };
 
-      const dispatchInterceptor = (idx) => {
+      const dispatchInterceptor = async (idx) => {
         if (idx >= allInterceptors.length) {
           return executeHandler();
         }
@@ -1160,7 +1209,12 @@ export class RequestPipeline {
     if (ctx.requestId && !headers.has('x-request-id')) {
       headers.set('x-request-id', ctx.requestId);
     }
-    return new Response(response.body, {
+    const isNullBodyStatus = response.status === 204 || response.status === 205 || response.status === 304;
+    const dropBody = ctx.method === 'HEAD' || isNullBodyStatus;
+    if (dropBody && response.body) {
+      response.body.cancel().catch(() => {});
+    }
+    return new Response(dropBody ? null : response.body, {
       status: response.status,
       statusText: response.statusText,
       headers,
@@ -1202,18 +1256,24 @@ export class RequestPipeline {
           return ctx ? this._finalizeResponseHeaders(res, ctx) : res;
         }
         if (res !== undefined) {
-          return normalizeToResponse(res, ctx || new ExecutionContext({
+          const targetCtx = ctx || new ExecutionContext({
             request: new Request(`http://nulweld.local${pathname}`),
             url: new URL(pathname, 'http://nulweld.local'),
             requestId,
             signal: new AbortController().signal,
-            query: {},
-            cookies: {},
-          }), null, false);
+            query: Object.create(null),
+            cookies: Object.create(null),
+          });
+          return normalizeToResponse(res, targetCtx, null, targetCtx.method === 'HEAD');
         }
       } catch (filterErr) {
         this.logger.error('Exception filter threw an error', { err: filterErr });
-        activeErr = filterErr;
+        const activeHttp = normalizeToHttpException(activeErr, {
+          exposeInternalErrors: this.exposeInternalErrors,
+        });
+        if (activeHttp.status < 400 || activeHttp.status >= 500) {
+          activeErr = filterErr;
+        }
       }
     }
 

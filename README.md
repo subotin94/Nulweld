@@ -33,7 +33,7 @@ Modern full-stack apps should not require 1,400 transitive npm packages just to 
 Baseline: **Node.js `>=24.0.0` LTS** (also tested on Node v22.21.1+). **No `npm install` step exists.**
 
 ```bash
-# 1. Start the Nulweld official framework website, docs portal & 30-component gallery (port 3000)
+# 1. Start the Nulweld official framework website, docs portal & 30-component gallery (port 4200)
 npm start
 
 # 2. Start the full-stack ERP Orders demo (frontend dev server + backend watcher + HTTP/WS proxy)
@@ -55,8 +55,11 @@ npm run audit
 # 7. Create a content-hashed production build (or build all workspace apps via npm run build:all)
 npm run build
 
-# 7. Re-sync & recompile all 30 real Resolve Components stylesheets from @resolve-components/theme SCSS
+# 8. Re-sync & recompile all 30 real Resolve Components stylesheets from @resolve-components/theme SCSS
 npm run sync:styles
+
+# 9. Stage all 12 publishable @nulweld/* npm packages into .nulweld/pack/ with bare specifier rewrites
+npm run pack:packages
 ```
 
 ---
@@ -132,8 +135,8 @@ In your own app directory, scaffold with `nulweld init` and run 100% zero-depend
 
 ```bash
 npm install @nulweld/web @nulweld/router @nulweld/i18n @nulweld/http @nulweld/schema @nulweld/ui @nulweld/styles @nulweld/cli
-npx nulweld init my-app --template frontend
-npx nulweld dev my-app --port 3000
+npx nulweld init my-app --preset frontend
+npx nulweld dev my-app --port 4200
 npx nulweld build my-app --out dist
 ```
 
@@ -261,20 +264,29 @@ createApp(() => (
 
 | Command | Description |
 | --- | --- |
-| `node packages/cli/nulweld.mjs init [dir] [--template frontend\|fullstack] [--render ssr\|spa\|api-only] [--name <pkg>] [--yes] [--force]` | Interactive wizard or non-interactive scaffolder creating a zero-dependency `frontend` or `fullstack` (`ssr`/`spa`/`api-only`) project with tokens-only SCSS, `nulweld.json`, `tsconfig.json`, and audit-clean starter code. |
-| `npm start` / `node packages/cli/nulweld.mjs dev [dir=demo] [--port 3000] [--proxy http://...]` | Dev server compiling `.tsx`/`.ts` -> ESM and `.scss` -> CSS in memory, injecting import maps + SSE live reload (`/__nulweld_hmr`), SPA fallback, and strict symlink/traversal blocking. |
-| `npm run start:fullstack` / `node packages/cli/nulweld.mjs dev <dir> --api <serverEntry> [--ssr] [--port 3000] [--api-port 4000] [--decorators\|--no-decorators]` | Full-stack dev mode: launches frontend dev server + watched backend server child process (with optional `--ssr` live SSR + HMR proxy) and auto-proxies `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and WebSocket TCP upgrades (`/ws/*`). |
-| `node packages/cli/nulweld.mjs server <entry> [--watch] [--port 4000] [--host 127.0.0.1] [--decorators\|--no-decorators]` | Runs a `@nulweld/server` entry directly with Node (`--watch` auto-restarts on edits; auto-preloads `@nulweld/server/register` by default unless `--no-decorators` is passed). |
-| `npm run build` / `node packages/cli/nulweld.mjs build [dir=demo] [--out dist] [--api <serverEntry>]` | Static hashed frontend build (`<out>/`, or `<out>/client/` in `--api` mode) AND (with `--api`) ahead-of-time server compilation into `<out>/server/` (plus `<out>/server/ssr-manifest.json`) for isolated single-port production startup. |
+| `node packages/cli/nulweld.mjs init [dir] [--preset fullstack\|frontend\|backend\|empty] [--render ssr\|spa\|api-only] [--name <pkg>] [--scope <scope>] [--yes] [--force]` | Interactive wizard or non-interactive scaffolder creating a zero-dependency `apps/` + `libs/` workspace (`fullstack`, `frontend`, `backend`, or `empty` preset; `ssr`/`spa`/`api-only` render mode) with tokens-only SCSS, `nulweld.json`, `tsconfig.json`, and audit-clean starter code. |
+| `node packages/cli/nulweld.mjs generate\|g app\|lib <name> [--type frontend\|backend\|fullstack] [--runtime isomorphic\|browser\|node] [--scope <tag>]` | Generates a new workspace application (`apps/<name>`) or library (`libs/<name>`) wired into `nulweld.json`, `tsconfig.json`, and boundary tags. |
+| `npm start` / `node packages/cli/nulweld.mjs dev [project[:port]...] [--all] [--port 4200] [--proxy http://...]` | Graph-aware workspace dev server compiling `.tsx`/`.ts` -> ESM and `.scss` -> CSS in memory, injecting import maps + SSE live reload (`/__nulweld_hmr`), CSS hot-swap, SPA fallback, and strict symlink/traversal blocking. |
+| `npm run start:fullstack` / `node packages/cli/nulweld.mjs dev <project\|dir> [--api <serverEntry>] [--ssr] [--port 4200] [--api-port 3000] [--decorators\|--no-decorators]` | Full-stack dev mode: launches frontend dev server + watched backend server child process (with optional `--ssr` live SSR + HMR proxy) and auto-proxies `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and WebSocket TCP upgrades (`/ws/*`). |
+| `node packages/cli/nulweld.mjs server <project\|entry> [--watch] [--port 3000] [--host 127.0.0.1] [--decorators\|--no-decorators]` | Runs a `@nulweld/server` project or entry directly with Node (`--watch` auto-restarts on edits; auto-preloads `@nulweld/server/register` by default unless `--no-decorators` is passed). |
+| `node packages/cli/nulweld.mjs run <project>:<target> [--skip-cache] [--parallel N]` | Executes a workspace project target (`build`, `test`, `lint`, `audit`, `dev`, `server`) with topological dependency ordering and local `.nulweld/cache` caching. |
+| `node packages/cli/nulweld.mjs run-many -t <build\|test\|lint\|audit> [--projects a,b] [--exclude c] [--parallel N] [--skip-cache]` | Runs a target across multiple (or all) workspace projects in dependency order with parallel execution and caching. |
+| `node packages/cli/nulweld.mjs affected -t <build\|test\|lint\|audit> [--base main] [--head HEAD] [--parallel N] [--skip-cache]` | Runs a target only for projects affected by git changes between `--base` and `--head` (plus dependents). |
+| `node packages/cli/nulweld.mjs graph [--format text\|json\|mermaid\|html] [--out <file>]` | Visualizes or exports the workspace project dependency graph. |
+| `node packages/cli/nulweld.mjs show projects [--affected] [--type app\|lib] [--json]` / `show project <name>` | Inspects registered workspace projects, tags, targets, and affected status. |
+| `node packages/cli/nulweld.mjs lint [project] [--skip-cache]` | Runs workspace module-boundary, runtime-containment, and token linting across all projects or a single project. |
+| `node packages/cli/nulweld.mjs reset` | Clears the local task computation cache (`.nulweld/cache`). |
+| `npm run build` / `node packages/cli/nulweld.mjs build [project\|dir=demo] [--out dist] [--api <serverEntry>]` | Static hashed frontend build (`<out>/`, or `<out>/client/` in `--api` mode) AND (with `--api` or backend project) ahead-of-time server compilation into `<out>/server/` (plus `<out>/server/ssr-manifest.json`) for isolated single-port production startup. |
 | `node packages/cli/nulweld.mjs db:generate <name> [--config <file>] [--from-db]` | Diffs `@nulweld/orm` entities against `.nulweld-orm-snapshot.json` (or live DB with `--from-db`) and writes a timestamped TypeScript migration. |
 | `node packages/cli/nulweld.mjs db:migrate [--config <file>] [--to <name>]` | Applies pending migrations via `_nulweld_migrations` with checksum verification and locking. |
 | `node packages/cli/nulweld.mjs db:revert [--config <file>] [--steps 1]` | Reverts the last applied migration(s). |
 | `node packages/cli/nulweld.mjs db:status [--config <file>]` | Prints applied and pending migration status. |
 | `node packages/cli/nulweld.mjs db:seed [name] [--config <file>]` | Runs idempotent database seeders with `DataSource` and repository access. |
 | `node packages/cli/nulweld.mjs add <pathOrHttpsUrl> --as <specifier> [--dir .]` | Vendors a local folder/file or HTTPS module into `<dir>/vendor/<safeName>/` with atomic temp staging, manual HTTPS redirect checks, size caps, and SHA-256 `nulweld.lock.json` integrity hashes. Zero scripts executed. |
-| `npm test` / `node packages/cli/nulweld.mjs test [filter]` | Discovers all `tests/**/*.test.mjs` files cross-platform and runs them with `node --test`. |
+| `npm test` / `node packages/cli/nulweld.mjs test [project\|filter]` | Discovers root `tests/**/*.test.mjs` and collocated `apps/*` / `libs/*` `*.test.ts` (and `*.spec.*`) test files cross-platform, preloading `@nulweld/server/register` automatically for TypeScript decorator/SSR/alias resolution and executing with `node --test`. |
 | `npm run sync:styles` / `node packages/styles/sync-styles.mjs [--from <path>]` | Compiles all 30 real Resolve Components `.scss` stylesheets & 775 tokens directly from `@resolve-components/theme`. |
-| `npm run audit` / `node packages/cli/nulweld.mjs audit [dir=.]` | Verifies zero external deps & zero install scripts in every `package.json`, zero `node_modules/`, zero lockfiles, zero external CDN URLs, and strict browser-vs-Node `node:*` import boundaries. |
+| `npm run pack:packages` / `node scripts/pack-packages.mjs [--out .nulweld/pack]` | Stages all 12 `@nulweld/*` packages for npm publication, rewriting intra-repo relative imports into canonical bare `@nulweld/*` specifiers and validating every manifest export target. |
+| `npm run audit` / `node packages/cli/nulweld.mjs audit [project\|dir=.]` | Verifies zero external deps & zero install scripts in every `package.json`, zero `node_modules/`, zero lockfiles, zero external CDN URLs, and strict workspace/runtime `node:*` import boundaries. |
 
 ---
 

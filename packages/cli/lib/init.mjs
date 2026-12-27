@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { validateSafeDiskPath } from './utils.mjs';
 import {
   BASE_BROWSER_IMPORTS,
   VALID_RENDER_MODES,
@@ -507,9 +508,15 @@ export async function initProject({
   }
 
   const targetDir = path.resolve(process.cwd(), dir);
-  if (fs.existsSync(targetDir)) {
-    const stat = fs.statSync(targetDir);
-    if (!stat.isDirectory()) {
+  let targetLstat = null;
+  try {
+    targetLstat = fs.lstatSync(targetDir);
+  } catch {}
+  if (targetLstat) {
+    if (targetLstat.isSymbolicLink()) {
+      throw new Error(`Refusing to initialize into symlinked directory "${targetDir}".`);
+    }
+    if (!targetLstat.isDirectory()) {
       throw new Error(`Target path "${targetDir}" already exists and is not a directory.`);
     }
     const existing = fs.readdirSync(targetDir);
@@ -533,12 +540,47 @@ export async function initProject({
     renderMode: normalizedRender,
   });
 
+  const assertSafeScaffoldTarget = (relPosix) => {
+    const segments = relPosix.split('/').filter(Boolean);
+    if (segments.length === 0 || segments.some((s) => s === '.' || s === '..' || s.includes('\\') || s.includes('\0'))) {
+      throw new Error(`Refusing unsafe scaffold destination path "${relPosix}".`);
+    }
+    const diskPath = path.join(targetDir, ...segments);
+    // Walk every existing segment below targetDir and refuse symlinks even under --force
+    let cur = targetDir;
+    for (const seg of segments) {
+      cur = path.join(cur, seg);
+      let st = null;
+      try {
+        st = fs.lstatSync(cur);
+      } catch {}
+      if (st && st.isSymbolicLink()) {
+        throw new Error(`Refusing to write scaffold file through symlinked path "${relPosix}".`);
+      }
+    }
+    if (!validateSafeDiskPath(targetDir, diskPath)) {
+      throw new Error(`Refusing scaffold destination path escaping target directory: "${relPosix}".`);
+    }
+    return diskPath;
+  };
+
+  // Pre-validate every scaffold path before writing so symlink traps leave the filesystem untouched
+  const plannedWrites = [];
+  for (const [relPosix, content] of Object.entries(fileMap)) {
+    const diskPath = assertSafeScaffoldTarget(relPosix);
+    plannedWrites.push({ relPosix, content, diskPath });
+  }
+
   fs.mkdirSync(targetDir, { recursive: true });
 
   const writtenFiles = [];
-  for (const [relPosix, content] of Object.entries(fileMap)) {
-    const diskPath = path.join(targetDir, ...relPosix.split('/'));
+  for (const { relPosix, content } of plannedWrites) {
+    const diskPath = assertSafeScaffoldTarget(relPosix);
     fs.mkdirSync(path.dirname(diskPath), { recursive: true });
+    // Re-check destination immediately before writing
+    if (!validateSafeDiskPath(targetDir, diskPath)) {
+      throw new Error(`Refusing scaffold destination path escaping target directory: "${relPosix}".`);
+    }
     fs.writeFileSync(diskPath, content, 'utf8');
     writtenFiles.push(relPosix);
   }

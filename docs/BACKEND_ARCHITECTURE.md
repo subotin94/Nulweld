@@ -1,6 +1,8 @@
 # Nulweld Backend & ORM — Architecture & Implementation Specification
 
-> **Status:** Architecture Specification (Aligned via Design Interview)  
+> **Historical Note:** This document is the **original architecture specification** for the Nulweld backend and ORM ecosystem. The repository has since migrated to the Nx-class `apps/` + `libs/` workspace layout: `demo-fullstack/` moved to `apps/erp-web/`, `apps/erp-api/`, and `libs/erp-shared/` (`@workspace/erp-shared`), and the monolithic CLI auditor moved to `packages/cli/lib/audit.mjs`. For current day-to-day usage, see [Getting Started](./GETTING_STARTED.md), [Server Guide](./SERVER_GUIDE.md), [ORM Guide](./ORM_GUIDE.md), and [CLI & Deployment Guide](./CLI_AND_DEPLOYMENT.md).
+
+> **Status:** Original Architecture Specification (Aligned via Design Interview)  
 > **Repository:** `nulweld` (`packages/*`)  
 > **Runtime Baseline:** Node.js `>=24.0.0` LTS (strict)  
 > **Dependency Policy:** **0 external dependencies** across all `@nulweld/*` packages (must pass `npm run audit`), with pluggable consumer adapter interfaces for external database pools and Standard Schema validators.

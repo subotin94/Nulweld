@@ -1,22 +1,54 @@
 // @ts-check
 import { isSqlFragment, compileSql } from './sql-tag.js';
 import { compileWhere } from './where-compiler.js';
-import { collectScopeWhereConditions } from './scopes.js';
-import { hydrateColumnValue, hydrateEntityRow } from './entity.js';
-import { QueryError } from './errors.js';
-import { assertSafeIdentifier, assertSafeKey, quoteTableName } from './utils.js';
+import { collectScopeWhereEntries } from './scopes.js';
+import { hydrateColumnValue, hydrateEntityRow, extractDecodedJsonFields } from './entity.js';
+import { QueryError, ScopeError } from './errors.js';
+import {
+  assertSafeIdentifier,
+  assertSafeKey,
+  quoteTableName,
+  serializePkPart,
+  toSafePlainObject,
+} from './utils.js';
 
 const RAW_SELECT_BRAND = Symbol('nulweld.orm.rawSelect');
 
 const SAFE_AGGREGATE_SELECT_RE =
-  /^(COUNT|SUM|AVG|MIN|MAX)\(\s*(\*|(?:(DISTINCT)\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?)\s*\)(?:\s+AS\s+([A-Za-z_][A-Za-z0-9_]*))?$/i;
+  /^(COUNT|SUM|AVG|MIN|MAX)\(\s*(\*|(?:(DISTINCT)\s+)?([A-Za-z_][A-Za-z0-9_$]*)(?:\.([A-Za-z_][A-Za-z0-9_$]*))?)\s*\)(?:\s+AS\s+([A-Za-z_][A-Za-z0-9_$]*))?$/i;
 
 const SAFE_ALIASED_COL_RE =
-  /^([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?\s+AS\s+([A-Za-z_][A-Za-z0-9_]*)$/i;
+  /^([A-Za-z_][A-Za-z0-9_$]*)(?:\.([A-Za-z_][A-Za-z0-9_$]*))?\s+AS\s+([A-Za-z_][A-Za-z0-9_$]*)$/i;
+
+const IN_LHS_BOUNDARY_KEYWORDS = new Set([
+  'AND',
+  'OR',
+  'NOT',
+  'WHERE',
+  'ON',
+  'HAVING',
+  'WHEN',
+  'THEN',
+  'ELSE',
+]);
+
+/**
+ * Sanitizes an entity table name into a safe default QueryBuilder alias (e.g. `order-items` -> `order_items`).
+ * @param {string} tableName
+ * @returns {string}
+ */
+function sanitizeDefaultAlias(tableName) {
+  let cleaned = String(tableName || 't').replace(/[^A-Za-z0-9_$]/g, '_');
+  if (!/^[A-Za-z_]/.test(cleaned)) {
+    cleaned = `_${cleaned}`;
+  }
+  return assertSafeIdentifier(cleaned);
+}
 
 /**
  * Finds the start index of the LHS SQL expression immediately preceding `[NOT] IN (` in `str`.
- * Handles quoted identifiers (`"a"."b"`, `` `a`.`b` ``), casts (`::text`), and function calls (`LOWER("a"."b")`).
+ * Handles quoted identifiers (`"a"."b"`, `` `a`.`b` ``), casts (`::text`), function calls (`LOWER("a"."b")`),
+ * compound expressions (`a + b`, `a || b`), and `CASE ... END` expressions.
  * @param {string} str
  * @returns {number}
  */
@@ -25,6 +57,7 @@ function findInLhsStart(str) {
   while (end > 0 && /\s/.test(str[end - 1])) end -= 1;
   let pos = end;
   let depth = 0;
+  let caseDepth = 0;
 
   while (pos > 0) {
     const ch = str[pos - 1];
@@ -34,13 +67,9 @@ function findInLhsStart(str) {
       continue;
     }
     if (ch === '(') {
-      if (depth === 0) break;
-      depth -= 1;
+      if (depth === 0 && caseDepth === 0) break;
+      if (depth > 0) depth -= 1;
       pos -= 1;
-      // Consume function name directly before '(' if any
-      while (pos > 0 && /[A-Za-z0-9_.$]/.test(str[pos - 1])) {
-        pos -= 1;
-      }
       continue;
     }
     if (ch === '"' || ch === "'" || ch === '`') {
@@ -64,25 +93,45 @@ function findInLhsStart(str) {
       pos -= 1;
       continue;
     }
-    if (/[A-Za-z0-9_.$:]/.test(ch)) {
+    if (ch === ',' || ch === ';') {
+      if (caseDepth === 0) break;
       pos -= 1;
       continue;
     }
-    break;
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      let wordStart = pos;
+      while (wordStart > 0 && /[A-Za-z0-9_$]/.test(str[wordStart - 1])) {
+        wordStart -= 1;
+      }
+      const word = str.slice(wordStart, pos).toUpperCase();
+      const prevChar = wordStart > 0 ? str[wordStart - 1] : '';
+      const nextChar = pos < str.length ? str[pos] : '';
+      const isStandaloneWord =
+        prevChar !== '.' && nextChar !== '.' && prevChar !== ':' && !/[A-Za-z0-9_$]/.test(prevChar);
+      if (isStandaloneWord) {
+        if (word === 'END') {
+          caseDepth += 1;
+          pos = wordStart;
+          continue;
+        }
+        if (word === 'CASE') {
+          if (caseDepth > 0) caseDepth -= 1;
+          pos = wordStart;
+          continue;
+        }
+        if (caseDepth === 0 && IN_LHS_BOUNDARY_KEYWORDS.has(word)) {
+          let afterKw = pos;
+          while (afterKw < end && /\s/.test(str[afterKw])) afterKw += 1;
+          return afterKw;
+        }
+      }
+      pos = wordStart;
+      continue;
+    }
+    pos -= 1;
   }
+  while (pos < end && /\s/.test(str[pos])) pos += 1;
   return pos;
-}
-
-/**
- * Serializes a hydrated PK value part into a collision-free string key segment.
- * @param {unknown} v
- * @returns {string}
- */
-function serializePkPart(v) {
-  if (typeof v === 'bigint') return `bigint:${v.toString()}`;
-  if (v instanceof Date) return `date:${v.toISOString()}`;
-  if (Buffer.isBuffer(v) || v instanceof Uint8Array) return `bin:${Buffer.from(v).toString('hex')}`;
-  return `${typeof v}:${String(v)}`;
 }
 
 /**
@@ -213,7 +262,7 @@ function translateExpression(expr, aliasMap, paramsMap, dialect, outParams, stat
       const nameStart = isSpread ? i + 4 : i + 1;
       if (/[A-Za-z_]/.test(expr[nameStart] ?? '')) {
         let j = nameStart;
-        while (j < len && /[A-Za-z0-9_]/.test(expr[j])) j += 1;
+        while (j < len && /[A-Za-z0-9_$]/.test(expr[j])) j += 1;
         const paramName = expr.slice(nameStart, j);
         if (!Object.prototype.hasOwnProperty.call(paramsMap, paramName)) {
           throw new QueryError(
@@ -221,20 +270,43 @@ function translateExpression(expr, aliasMap, paramsMap, dialect, outParams, stat
           );
         }
         const val = paramsMap[paramName];
-        // Support array expansion for `IN (:...ids)` or `NOT IN (:...ids)`
-        if (Array.isArray(val)) {
+        const insideSoleInList =
+          /\s+(?:NOT\s+)?IN\s*\(\s*$/i.test(out) && /^\s*\)/.test(expr.slice(j));
+        const shouldExpand = isSpread || (Array.isArray(val) && insideSoleInList);
+        if (shouldExpand) {
+          if (!Array.isArray(val)) {
+            throw new QueryError(
+              `Spread parameter ":...${paramName}" requires an array value in expression: ${expr}`
+            );
+          }
           if (val.length === 0) {
+            // Case 1: preceded by comma in a multi-item IN (...) list -> strip trailing comma
+            const leadingCommaMatch = /,\s*$/.exec(out);
+            if (leadingCommaMatch) {
+              out = out.slice(0, leadingCommaMatch.index);
+              i = j;
+              continue;
+            }
+            // Case 2: followed by comma in a multi-item IN (...) list -> consume comma
+            const trailingCommaMatch = /^\s*,\s*/.exec(expr.slice(j));
+            if (trailingCommaMatch) {
+              i = j + trailingCommaMatch[0].length;
+              continue;
+            }
+            // Case 3: sole element in `[NOT] IN (:...ids)` -> collapse whole predicate
             const closeMatch = /^\s*\)/.exec(expr.slice(j));
             const inMatch = /\s+(NOT\s+)?IN\s*\(\s*$/i.exec(out);
             if (closeMatch && inMatch) {
               const isNotIn = Boolean(inMatch[1]);
               const beforeIn = out.slice(0, inMatch.index);
               const lhsStart = findInLhsStart(beforeIn);
-              out = beforeIn.slice(0, lhsStart) + (isNotIn ? '1 = 1' : '1 = 0');
+              out = beforeIn.slice(0, lhsStart) + (isNotIn ? '(1 = 1)' : '(1 = 0)');
               i = j + closeMatch[0].length;
               continue;
             }
-            out += 'NULL';
+            throw new QueryError(
+              `Empty array parameter ":${isSpread ? '...' : ''}${paramName}" can only be expanded inside an IN (...) list.`
+            );
           } else {
             const phs = val.map((item) => {
               outParams.push(item);
@@ -254,11 +326,11 @@ function translateExpression(expr, aliasMap, paramsMap, dialect, outParams, stat
     // Alias-qualified identifier `alias.propName`
     if (/[A-Za-z_]/.test(ch)) {
       let j = i;
-      while (j < len && /[A-Za-z0-9_]/.test(expr[j])) j += 1;
+      while (j < len && /[A-Za-z0-9_$]/.test(expr[j])) j += 1;
       const ident = expr.slice(i, j);
       if (expr[j] === '.' && /[A-Za-z_]/.test(expr[j + 1] ?? '') && aliasMap.has(ident)) {
         let k = j + 1;
-        while (k < len && /[A-Za-z0-9_]/.test(expr[k])) k += 1;
+        while (k < len && /[A-Za-z0-9_$]/.test(expr[k])) k += 1;
         const propOrCol = expr.slice(j + 1, k);
         const meta = aliasMap.get(ident);
         const colDef = meta.getColumn(propOrCol);
@@ -296,7 +368,9 @@ export class QueryBuilder {
     this._dialect = manager.dataSource.dialect;
     this._entityMeta = entityMeta;
     this._entityMeta.ensureRelationsFinalized();
-    this._alias = assertSafeIdentifier(alias || entityMeta.table);
+    this._alias = alias !== undefined && alias !== null && alias !== ''
+      ? assertSafeIdentifier(alias)
+      : sanitizeDefaultAlias(entityMeta.table);
 
     /** @type {Map<string, any>} */
     this._aliasMap = new Map([[this._alias, this._entityMeta]]);
@@ -384,6 +458,11 @@ export class QueryBuilder {
    */
   _addJoin(type, relationPath, alias, andSelect, condition = null, params = undefined) {
     const safeAlias = assertSafeIdentifier(alias);
+    if (this._aliasMap.has(safeAlias)) {
+      throw new QueryError(
+        `Duplicate QueryBuilder alias "${safeAlias}". Each joined relation must use a unique alias.`
+      );
+    }
     const parts = String(relationPath).split('.');
     const parentAlias = parts.length === 2 ? parts[0] : this._alias;
     const relationName = parts.length === 2 ? parts[1] : parts[0];
@@ -397,6 +476,7 @@ export class QueryBuilder {
       throw new QueryError(`Unknown relation "${relationName}" on entity "${parentMeta.name}".`);
     }
 
+    const safeParams = params !== undefined ? toSafePlainObject(params) : undefined;
     this._aliasMap.set(safeAlias, resolved.targetMeta);
     this._joins.push({
       type,
@@ -406,12 +486,8 @@ export class QueryBuilder {
       resolved,
       select: andSelect,
       extraCondition: condition,
-      extraParams: params,
+      extraParams: safeParams,
     });
-
-    if (params) {
-      this.setParameters(params);
-    }
     return this;
   }
 
@@ -438,8 +514,8 @@ export class QueryBuilder {
    * @param {Record<string, unknown>} [params]
    */
   where(condition, params) {
-    this._wheres = [{ connector: 'AND', condition, params }];
-    if (params) this.setParameters(params);
+    const safeParams = params !== undefined ? toSafePlainObject(params) : undefined;
+    this._wheres = [{ connector: 'AND', condition, params: safeParams }];
     return this;
   }
 
@@ -449,8 +525,8 @@ export class QueryBuilder {
    * @param {Record<string, unknown>} [params]
    */
   andWhere(condition, params) {
-    this._wheres.push({ connector: 'AND', condition, params });
-    if (params) this.setParameters(params);
+    const safeParams = params !== undefined ? toSafePlainObject(params) : undefined;
+    this._wheres.push({ connector: 'AND', condition, params: safeParams });
     return this;
   }
 
@@ -460,8 +536,8 @@ export class QueryBuilder {
    * @param {Record<string, unknown>} [params]
    */
   orWhere(condition, params) {
-    this._wheres.push({ connector: 'OR', condition, params });
-    if (params) this.setParameters(params);
+    const safeParams = params !== undefined ? toSafePlainObject(params) : undefined;
+    this._wheres.push({ connector: 'OR', condition, params: safeParams });
     return this;
   }
 
@@ -508,8 +584,8 @@ export class QueryBuilder {
    * @param {Record<string, unknown>} [params]
    */
   having(condition, params) {
-    this._havings.push({ condition, params });
-    if (params) this.setParameters(params);
+    const safeParams = params !== undefined ? toSafePlainObject(params) : undefined;
+    this._havings.push({ condition, params: safeParams });
     return this;
   }
 
@@ -636,7 +712,7 @@ export class QueryBuilder {
    * @param {{ idx: number }} state
    * @returns {string | null}
    */
-  _compileSelectEntry(expr, rawMode, includedRootCols, skipDuplicates, params, state) {
+  _compileSelectEntry(expr, rawMode, includedCols, skipDuplicates, params, state) {
     const d = this._dialect;
 
     if (isSqlFragment(expr)) {
@@ -724,13 +800,16 @@ export class QueryBuilder {
         const meta = this._aliasMap.get(tblAlias);
         const colDef = meta.getColumn(rawCol);
         const colName = colDef ? colDef.columnName : rawCol;
-        if (skipDuplicates && tblAlias === this._alias && colDef && includedRootCols.has(colDef.propertyName)) {
+        const colKey = `${tblAlias}:${colDef ? colDef.propertyName : colName}`;
+        if (skipDuplicates && includedCols.has(colKey)) {
           return null;
         }
-        const outAlias = rawMode ? colName : `${tblAlias}__${colName}`;
-        if (!skipDuplicates && tblAlias === this._alias && colDef) {
-          includedRootCols.add(colDef.propertyName);
-        }
+        const outAlias = rawMode
+          ? tblAlias === this._alias
+            ? colName
+            : `${tblAlias}_${colName}`
+          : `${tblAlias}__${colName}`;
+        includedCols.add(colKey);
         return `${d.quoteIdent(tblAlias)}.${d.quoteIdent(colName)} AS ${d.quoteIdent(outAlias)}`;
       }
       return `${d.quoteIdent(tblAlias)}.${d.quoteIdent(rawCol)}`;
@@ -740,13 +819,12 @@ export class QueryBuilder {
     const safeIdent = assertSafeIdentifier(trimmed);
     const colDef = this._entityMeta.getColumn(safeIdent);
     if (colDef) {
-      if (skipDuplicates && includedRootCols.has(colDef.propertyName)) {
+      const colKey = `${this._alias}:${colDef.propertyName}`;
+      if (skipDuplicates && includedCols.has(colKey)) {
         return null;
       }
       const outAlias = rawMode ? colDef.columnName : `${this._alias}__${colDef.columnName}`;
-      if (!skipDuplicates) {
-        includedRootCols.add(colDef.propertyName);
-      }
+      includedCols.add(colKey);
       return `${d.quoteIdent(this._alias)}.${d.quoteIdent(colDef.columnName)} AS ${d.quoteIdent(outAlias)}`;
     }
     return d.quoteIdent(safeIdent);
@@ -763,11 +841,11 @@ export class QueryBuilder {
     /** @type {string[]} */
     const selectParts = [];
     /** @type {Set<string>} */
-    const includedRootCols = new Set();
+    const includedCols = new Set();
 
     if (this._explicitSelects) {
       for (const expr of this._explicitSelects) {
-        const part = this._compileSelectEntry(expr, rawMode, includedRootCols, false, params, state);
+        const part = this._compileSelectEntry(expr, rawMode, includedCols, false, params, state);
         if (part) selectParts.push(part);
       }
     } else {
@@ -778,27 +856,30 @@ export class QueryBuilder {
         selectParts.push(
           `${d.quoteIdent(this._alias)}.${d.quoteIdent(colDef.columnName)} AS ${d.quoteIdent(outAlias)}`
         );
-        includedRootCols.add(colDef.propertyName);
+        includedCols.add(`${this._alias}:${colDef.propertyName}`);
       }
     }
 
-    // Add any explicit `addSelect(...)` columns (e.g. `select(false)` passwordHash!)
-    for (const expr of this._addedSelects) {
-      const part = this._compileSelectEntry(expr, rawMode, includedRootCols, true, params, state);
-      if (part) selectParts.push(part);
-    }
-
-    // Add columns for every `*JoinAndSelect` join
+    // Add columns for every `*JoinAndSelect` join (tracked in includedCols so addSelect deduplicates cleanly)
     for (const join of this._joins) {
       if (!join.select) continue;
       const targetMeta = join.resolved.targetMeta;
       for (const colDef of targetMeta.getColumns()) {
         if (colDef.select === false) continue;
+        const colKey = `${join.alias}:${colDef.propertyName}`;
+        if (includedCols.has(colKey)) continue;
         const outAlias = rawMode ? `${join.alias}_${colDef.columnName}` : `${join.alias}__${colDef.columnName}`;
         selectParts.push(
           `${d.quoteIdent(join.alias)}.${d.quoteIdent(colDef.columnName)} AS ${d.quoteIdent(outAlias)}`
         );
+        includedCols.add(colKey);
       }
+    }
+
+    // Add any explicit `addSelect(...)` columns (e.g. `select(false)` passwordHash on root or joined alias!)
+    for (const expr of this._addedSelects) {
+      const part = this._compileSelectEntry(expr, rawMode, includedCols, true, params, state);
+      if (part) selectParts.push(part);
     }
 
     return selectParts;
@@ -806,7 +887,7 @@ export class QueryBuilder {
 
   /**
    * Builds JOIN, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT/OFFSET SQL fragments.
-   * @param {{ countOnly?: boolean, rawMode?: boolean }} [opts]
+   * @param {{ countOnly?: boolean, rawMode?: boolean, takeOverride?: number | null }} [opts]
    */
   _buildSql(opts = {}) {
     const d = this._dialect;
@@ -833,29 +914,46 @@ export class QueryBuilder {
       const parentAlias = d.quoteIdent(join.parentAlias);
 
       // Collect soft-delete/tenant scopes for joined table to include in ON clause (safe for LEFT JOIN)
-      const joinedScopeConds = collectScopeWhereConditions(
+      const joinedScopeEntries = collectScopeWhereEntries(
         this._dataSource.scopes,
         r.targetMeta,
         scopeOpts
       );
       /** @type {string[]} */
       const extraOnParts = [];
-      for (const sc of joinedScopeConds) {
-        const compiled = compileWhere(sc, r.targetMeta, d, {
+      for (const sc of joinedScopeEntries) {
+        const compiled = compileWhere(sc.condition, r.targetMeta, d, {
           alias: join.alias,
           startIndex: state.idx,
         });
-        if (compiled.sql) {
-          extraOnParts.push(compiled.sql);
-          for (const p of compiled.params) params.push(p);
-          state.idx = compiled.nextIndex;
+        if (!compiled.sql) {
+          if (sc.failClosed) {
+            throw new ScopeError(
+              sc.scopeName,
+              `Scope "${sc.scopeName}" failed closed: compiled to empty SQL predicate for joined entity "${r.targetMeta.name}".`
+            );
+          }
+          continue;
         }
+        extraOnParts.push(`(${compiled.sql})`);
+        for (const p of compiled.params) params.push(p);
+        state.idx = compiled.nextIndex;
       }
       if (join.extraCondition) {
-        const merged = { ...this._parameters, ...(join.extraParams || {}) };
-        extraOnParts.push(
-          translateExpression(join.extraCondition, this._aliasMap, merged, d, params, state)
-        );
+        if (isSqlFragment(join.extraCondition)) {
+          const compiled = compileSql(join.extraCondition, d, state.idx);
+          if (compiled.text.trim()) {
+            extraOnParts.push(`(${compiled.text})`);
+            for (const p of compiled.params) params.push(p);
+            state.idx = compiled.nextIndex;
+          }
+        } else {
+          const merged = { ...this._parameters, ...(join.extraParams || {}) };
+          const translated = translateExpression(join.extraCondition, this._aliasMap, merged, d, params, state);
+          if (translated.trim()) {
+            extraOnParts.push(`(${translated})`);
+          }
+        }
       }
 
       if (r.kind === 'manyToOne' || (r.kind === 'oneToOne' && r.isOwning)) {
@@ -886,19 +984,26 @@ export class QueryBuilder {
     }
 
     // Automatic scopes on root entity
-    const scopeConds = collectScopeWhereConditions(this._dataSource.scopes, this._entityMeta, scopeOpts);
+    const scopeEntries = collectScopeWhereEntries(this._dataSource.scopes, this._entityMeta, scopeOpts);
     /** @type {string[]} */
     const scopeSqlParts = [];
-    for (const sc of scopeConds) {
-      const compiled = compileWhere(sc, this._entityMeta, d, {
+    for (const sc of scopeEntries) {
+      const compiled = compileWhere(sc.condition, this._entityMeta, d, {
         alias: this._alias,
         startIndex: state.idx,
       });
-      if (compiled.sql) {
-        scopeSqlParts.push(`(${compiled.sql})`);
-        for (const p of compiled.params) params.push(p);
-        state.idx = compiled.nextIndex;
+      if (!compiled.sql) {
+        if (sc.failClosed) {
+          throw new ScopeError(
+            sc.scopeName,
+            `Scope "${sc.scopeName}" failed closed: compiled to empty SQL predicate for entity "${this._entityMeta.name}".`
+          );
+        }
+        continue;
       }
+      scopeSqlParts.push(`(${compiled.sql})`);
+      for (const p of compiled.params) params.push(p);
+      state.idx = compiled.nextIndex;
     }
 
     // User WHERE clauses
@@ -934,7 +1039,41 @@ export class QueryBuilder {
     if (userWhereSql) allWhereParts.push(userWhereSql);
     const whereClause = allWhereParts.length > 0 ? `WHERE ${allWhereParts.join(' AND ')}` : '';
 
+    const groupClause =
+      this._groupBys.length > 0
+        ? `GROUP BY ${this._groupBys.map((f) => this._resolveFieldRef(f, params, state)).join(', ')}`
+        : '';
+
+    let havingClause = '';
+    if (this._havings.length > 0) {
+      const hParts = this._havings
+        .map((h) => {
+          let part = '';
+          if (typeof h.condition === 'string') {
+            const merged = { ...this._parameters, ...(h.params || {}) };
+            part = translateExpression(h.condition, this._aliasMap, merged, d, params, state);
+          } else if (isSqlFragment(h.condition)) {
+            const compiled = compileSql(h.condition, d, state.idx);
+            for (const p of compiled.params) params.push(p);
+            state.idx = compiled.nextIndex;
+            part = compiled.text;
+          }
+          return part.trim() ? `(${part})` : '';
+        })
+        .filter(Boolean);
+      if (hParts.length > 0) {
+        havingClause = `HAVING ${hParts.join(' AND ')}`;
+      }
+    }
+
     if (opts.countOnly) {
+      if (this._groupBys.length > 0 || this._havings.length > 0) {
+        const innerSql = ['SELECT 1', fromClause, ...joinClauses, whereClause, groupClause, havingClause]
+          .filter(Boolean)
+          .join(' ');
+        const sql = `SELECT COUNT(*) AS ${d.quoteIdent('cnt')} FROM (${innerSql}) AS ${d.quoteIdent('__cnt_sub')}`;
+        return { sql, params };
+      }
       const pkCols = this._entityMeta.getPrimaryColumns();
       if (this._joins.length > 0 && pkCols.length > 1) {
         const pkList = pkCols
@@ -958,38 +1097,20 @@ export class QueryBuilder {
 
     const selectClause = `SELECT ${selectCols.join(', ')}`;
 
-    const groupClause =
-      this._groupBys.length > 0
-        ? `GROUP BY ${this._groupBys.map((f) => this._resolveFieldRef(f, params, state)).join(', ')}`
-        : '';
-
-    let havingClause = '';
-    if (this._havings.length > 0) {
-      const hParts = this._havings.map((h) => {
-        if (typeof h.condition === 'string') {
-          const merged = { ...this._parameters, ...(h.params || {}) };
-          return translateExpression(h.condition, this._aliasMap, merged, d, params, state);
-        }
-        const compiled = compileSql(h.condition, d, state.idx);
-        for (const p of compiled.params) params.push(p);
-        state.idx = compiled.nextIndex;
-        return compiled.text;
-      });
-      havingClause = `HAVING ${hParts.join(' AND ')}`;
-    }
-
     const orderClause =
       this._orderBys.length > 0
         ? `ORDER BY ${this._orderBys.map((o) => `${this._resolveFieldRef(o.field, params, state)} ${o.direction}`).join(', ')}`
         : '';
 
     const hasToManyJoin = this._joins.some(
-      (j) => j.select && (j.resolved.kind === 'oneToMany' || j.resolved.kind === 'manyToMany')
+      (j) => j.resolved.kind === 'oneToMany' || j.resolved.kind === 'manyToMany'
     );
 
-    // If there are no to-many selected joins, apply SQL LIMIT/OFFSET directly;
-    // with to-many selected joins, we still honor pagination accurately on deduplicated root entities!
-    const limitClause = !hasToManyJoin ? d.limitOffset(this._take, this._skip) : '';
+    const effectiveTake = opts.takeOverride !== undefined ? opts.takeOverride : this._take;
+
+    // If there are no to-many joins (or in rawMode), apply SQL LIMIT/OFFSET directly;
+    // with to-many joins in entity mode, we honor pagination accurately on deduplicated root entities!
+    const limitClause = opts.rawMode || !hasToManyJoin ? d.limitOffset(effectiveTake, this._skip) : '';
 
     const sql = [
       selectClause,
@@ -1031,21 +1152,30 @@ export class QueryBuilder {
    * Executes the query and returns the first raw row or null.
    */
   async getRawOne() {
-    const rows = await this.getRawMany();
-    return rows[0] ?? null;
+    const effectiveTake = this._take !== null ? Math.min(this._take, 1) : 1;
+    const { sql, params } = this._buildSql({ rawMode: true, takeOverride: effectiveTake });
+    const res = await this._manager._execQuery(sql, params, {
+      entity: this._entityMeta.name,
+      operation: 'queryBuilder.getRawOne',
+    });
+    return res.rows[0] ?? null;
   }
 
   /**
    * Hydrates raw joined rows into deduplicated root entities with nested joined relations.
    * @param {Record<string, unknown>[]} rawRows
    * @param {boolean} hasToManyJoin
+   * @param {number | null | undefined} [takeOverride]
+   * @param {Set<string> | null} [decodedJsonFields]
    */
-  async _hydrateJoinedRows(rawRows, hasToManyJoin) {
+  async _hydrateJoinedRows(rawRows, hasToManyJoin, takeOverride, decodedJsonFields = null) {
     const rootPrefix = `${this._alias}__`;
     /** @type {Map<unknown, any>} */
     const rootMap = new Map();
-    /** @type {Map<string, Map<string, any>>} */
-    const childSeen = new Map();
+    /** @type {WeakMap<object, Map<string, Map<string, any>>>} */
+    const childSeen = new WeakMap();
+    /** @type {WeakMap<object, Array<{ meta: any, entity: any }>>} */
+    const rootJoinedEntities = new WeakMap();
 
     const selectedJoins = this._joins.filter((j) => j.select);
 
@@ -1056,7 +1186,10 @@ export class QueryBuilder {
       const rootKey = rootPkInfo.present && !rootPkInfo.nullPk ? rootPkInfo.key : Symbol(rowIndex);
       let root = rootMap.get(rootKey);
       if (!root) {
-        root = hydrateEntityRow(this._entityMeta, row, rootPrefix);
+        root = hydrateEntityRow(this._entityMeta, row, rootPrefix, {
+          allowAllNull: true,
+          decodedJsonFields,
+        });
         // Initialize joined relation slots
         for (const join of selectedJoins) {
           const isMany = join.resolved.kind === 'oneToMany' || join.resolved.kind === 'manyToMany';
@@ -1065,13 +1198,14 @@ export class QueryBuilder {
           }
         }
         rootMap.set(rootKey, root);
+        rootJoinedEntities.set(root, []);
       }
+
+      const joinedForRoot = rootJoinedEntities.get(root);
 
       // Hydrate joined entities for this row
       /** @type {Map<string, any>} */
       const aliasObjects = new Map([[this._alias, root]]);
-      /** @type {Map<string, string>} */
-      const aliasKeys = new Map([[this._alias, typeof rootKey === 'string' ? rootKey : `row:${rowIndex}`]]);
 
       for (const join of selectedJoins) {
         const parentObj = aliasObjects.get(join.parentAlias);
@@ -1087,55 +1221,72 @@ export class QueryBuilder {
           if (!Array.isArray(parentObj[join.relationName])) {
             parentObj[join.relationName] = [];
           }
-          const parentMeta = this._aliasMap.get(join.parentAlias);
-          const parentKey = aliasKeys.get(join.parentAlias) ?? extractEntityPkKey(parentMeta, parentObj);
-          const seenKey = `${join.alias}:${parentKey}`;
-          let seenMap = childSeen.get(seenKey);
+          let byAlias = childSeen.get(parentObj);
+          if (!byAlias) {
+            byAlias = new Map();
+            childSeen.set(parentObj, byAlias);
+          }
+          let seenMap = byAlias.get(join.alias);
           if (!seenMap) {
             seenMap = new Map();
-            childSeen.set(seenKey, seenMap);
+            byAlias.set(join.alias, seenMap);
           }
           let childObj = seenMap.get(childKey);
           if (!childObj) {
-            childObj = hydrateEntityRow(targetMeta, row, joinPrefix);
-            // Initialize nested relation slots for downstream joins rooted at this alias
-            for (const subJoin of selectedJoins) {
-              if (subJoin.parentAlias === join.alias) {
-                const subIsMany = subJoin.resolved.kind === 'oneToMany' || subJoin.resolved.kind === 'manyToMany';
-                childObj[subJoin.relationName] = subIsMany ? [] : null;
+            childObj = hydrateEntityRow(targetMeta, row, joinPrefix, { decodedJsonFields });
+            if (childObj) {
+              // Initialize nested relation slots for downstream joins rooted at this alias
+              for (const subJoin of selectedJoins) {
+                if (subJoin.parentAlias === join.alias) {
+                  const subIsMany = subJoin.resolved.kind === 'oneToMany' || subJoin.resolved.kind === 'manyToMany';
+                  childObj[subJoin.relationName] = subIsMany ? [] : null;
+                }
               }
+              seenMap.set(childKey, childObj);
+              parentObj[join.relationName].push(childObj);
+              joinedForRoot?.push({ meta: targetMeta, entity: childObj });
             }
-            seenMap.set(childKey, childObj);
-            parentObj[join.relationName].push(childObj);
           }
-          aliasObjects.set(join.alias, childObj);
-          aliasKeys.set(join.alias, childKey);
+          if (childObj) {
+            aliasObjects.set(join.alias, childObj);
+          }
         } else {
           if (!parentObj[join.relationName]) {
-            const childObj = hydrateEntityRow(targetMeta, row, joinPrefix);
-            for (const subJoin of selectedJoins) {
-              if (subJoin.parentAlias === join.alias) {
-                const subIsMany = subJoin.resolved.kind === 'oneToMany' || subJoin.resolved.kind === 'manyToMany';
-                childObj[subJoin.relationName] = subIsMany ? [] : null;
+            const childObj = hydrateEntityRow(targetMeta, row, joinPrefix, { decodedJsonFields });
+            if (childObj) {
+              for (const subJoin of selectedJoins) {
+                if (subJoin.parentAlias === join.alias) {
+                  const subIsMany = subJoin.resolved.kind === 'oneToMany' || subJoin.resolved.kind === 'manyToMany';
+                  childObj[subJoin.relationName] = subIsMany ? [] : null;
+                }
               }
+              parentObj[join.relationName] = childObj;
+              joinedForRoot?.push({ meta: targetMeta, entity: childObj });
             }
-            parentObj[join.relationName] = childObj;
           }
-          aliasObjects.set(join.alias, parentObj[join.relationName]);
-          aliasKeys.set(join.alias, childKey);
+          if (parentObj[join.relationName]) {
+            aliasObjects.set(join.alias, parentObj[join.relationName]);
+          }
         }
       }
     }
 
     let entities = Array.from(rootMap.values());
-    if (hasToManyJoin && (this._skip !== null || this._take !== null)) {
+    const effectiveTake = takeOverride !== undefined ? takeOverride : this._take;
+    if (hasToManyJoin && (this._skip !== null || effectiveTake !== null)) {
       const start = this._skip ?? 0;
-      const end = this._take !== null ? start + this._take : undefined;
+      const end = effectiveTake !== null ? start + effectiveTake : undefined;
       entities = entities.slice(start, end);
     }
 
-    // Trigger afterLoad subscribers on root entities
+    // Trigger afterLoad subscribers on joined entities and root entities
     for (const ent of entities) {
+      const joinedList = rootJoinedEntities.get(ent);
+      if (joinedList) {
+        for (const item of joinedList) {
+          await this._dataSource._emitSubscriber('afterLoad', item.meta, item.entity, this._manager);
+        }
+      }
       await this._dataSource._emitSubscriber('afterLoad', this._entityMeta, ent, this._manager);
     }
     return entities;
@@ -1150,26 +1301,26 @@ export class QueryBuilder {
       entity: this._entityMeta.name,
       operation: 'queryBuilder.getMany',
     });
-    return this._hydrateJoinedRows(res.rows, Boolean(hasToManyJoin));
+    return this._hydrateJoinedRows(res.rows, Boolean(hasToManyJoin), undefined, extractDecodedJsonFields(res.fields));
   }
 
   /**
    * Executes the query and returns the first hydrated entity or `null`.
    */
   async getOne() {
-    const prevTake = this._take;
-    const hasToManyJoin = this._joins.some(
-      (j) => j.select && (j.resolved.kind === 'oneToMany' || j.resolved.kind === 'manyToMany')
+    const effectiveTake = this._take !== null ? Math.min(this._take, 1) : 1;
+    const { sql, params, hasToManyJoin } = this._buildSql({ rawMode: false, takeOverride: effectiveTake });
+    const res = await this._manager._execQuery(sql, params, {
+      entity: this._entityMeta.name,
+      operation: 'queryBuilder.getOne',
+    });
+    const items = await this._hydrateJoinedRows(
+      res.rows,
+      Boolean(hasToManyJoin),
+      effectiveTake,
+      extractDecodedJsonFields(res.fields)
     );
-    if (!hasToManyJoin && this._take === null) {
-      this._take = 1;
-    }
-    try {
-      const items = await this.getMany();
-      return items[0] ?? null;
-    } finally {
-      this._take = prevTake;
-    }
+    return items[0] ?? null;
   }
 
   /**

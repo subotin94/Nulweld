@@ -28,6 +28,8 @@
       "types": "./metadata.d.ts",
       "default": "./metadata.js"
     },
+    "./decorator-compiler.mjs": "./decorator-compiler.mjs",
+    "./README.md": "./README.md",
     "./AGENTS.md": "./AGENTS.md"
   },
   "files": [
@@ -62,6 +64,7 @@
     "decorator-compiler.mjs",
     "register.mjs",
     "register.d.ts",
+    "README.md",
     "AGENTS.md"
   ],
   "engines": {

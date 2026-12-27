@@ -123,6 +123,9 @@ export class DataSource {
           password: options.password,
           ssl: options.ssl,
           connectTimeoutMs: options.connectTimeoutMs,
+          applicationName: options.applicationName,
+          typeParsers: options.typeParsers,
+          keepAlive: options.keepAlive,
           ...(options.pool || {}),
         });
       case 'mysql':
@@ -136,6 +139,8 @@ export class DataSource {
           ssl: options.ssl,
           connectTimeoutMs: options.connectTimeoutMs,
           allowPublicKeyRetrieval: options.allowPublicKeyRetrieval,
+          charset: options.charset,
+          keepAlive: options.keepAlive,
           ...(options.pool || {}),
         });
       case 'custom':
@@ -230,11 +235,10 @@ export class DataSource {
    */
   async destroy() {
     if (!this._initialized && !this.driver?.isConnected) {
-      await this.driver?.close?.();
       return;
     }
     this._initialized = false;
-    await this.driver.close();
+    await this.driver?.close?.();
   }
 
   /** Alias for `destroy()`. */
@@ -382,6 +386,37 @@ export class DataSource {
   }
 
   /**
+   * Executes `fn` inside a SQL SAVEPOINT on an already-open transaction state,
+   * releasing the savepoint on both commit and rollback to prevent savepoint stack leaks.
+   * @template R
+   * @param {{ conn: any, manager: EntityManager, savepointDepth: number }} state
+   * @param {(manager: EntityManager) => Promise<R>} fn
+   * @returns {Promise<R>}
+   */
+  async _runSavepoint(state, fn) {
+    state.savepointDepth += 1;
+    const spName = `sp_${state.savepointDepth}`;
+    await state.conn.savepoint(spName);
+    try {
+      const result = await fn(state.manager);
+      await state.conn.releaseSavepoint(spName);
+      return result;
+    } catch (err) {
+      try {
+        await state.conn.rollbackToSavepoint(spName);
+      } catch {
+        // ignore secondary rollback failure
+      }
+      try {
+        await state.conn.releaseSavepoint(spName);
+      } catch {
+        // ignore secondary releaseSavepoint failure
+      }
+      throw err;
+    }
+  }
+
+  /**
    * Runs `fn` inside an AsyncLocalStorage ambient transaction.
    * Nested `dataSource.transaction()` calls automatically use SQL `SAVEPOINT`s!
    * All nested repository/service calls automatically enlist in the active transaction.
@@ -395,33 +430,21 @@ export class DataSource {
     const existing = this._txStorage.getStore();
     if (existing) {
       // Nested transaction -> SAVEPOINT!
-      existing.savepointDepth += 1;
-      const spName = `sp_${existing.savepointDepth}`;
-      await existing.conn.savepoint(spName);
-      try {
-        const result = await fn(existing.manager);
-        await existing.conn.releaseSavepoint(spName);
-        return result;
-      } catch (err) {
-        try {
-          await existing.conn.rollbackToSavepoint(spName);
-        } catch {
-          // ignore secondary rollback failure
-        }
-        throw err;
-      }
+      return this._runSavepoint(existing, fn);
     }
 
     const conn = await this.driver.acquireConnection();
     const txManager = new EntityManager(this, conn);
     const state = { conn, manager: txManager, savepointDepth: 0 };
 
+    let txErr = null;
     try {
       await conn.begin(opts);
       const result = await this._txStorage.run(state, () => fn(txManager));
       await conn.commit();
       return result;
     } catch (err) {
+      txErr = err;
       try {
         await conn.rollback();
       } catch {
@@ -429,7 +452,12 @@ export class DataSource {
       }
       throw err;
     } finally {
-      await this.driver.releaseConnection(conn);
+      txManager._invalidate();
+      try {
+        await this.driver.releaseConnection(conn);
+      } catch (releaseErr) {
+        if (!txErr) throw releaseErr;
+      }
     }
   }
 

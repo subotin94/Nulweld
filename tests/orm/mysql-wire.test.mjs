@@ -4,6 +4,10 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+import fs from 'node:fs/promises';
+import { EventEmitter } from 'node:events';
 import { Buffer } from 'node:buffer';
 
 import { MysqlDialect, createMysqlDialect } from '../../packages/orm/dialects/mysql-dialect.js';
@@ -14,7 +18,9 @@ import {
   parseMysqlConnectionString,
   computeMysqlNativeAuth,
   computeCachingSha2Auth,
+  encryptCachingSha2Password,
 } from '../../packages/orm/drivers/mysql-driver.js';
+import { adaptMysql2Pool } from '../../packages/orm/drivers/adapters.js';
 
 // ---------------------------------------------------------------------------
 // Minimal Pure-JS Self-Signed X.509 Certificate Builder (Zero External Deps)
@@ -1429,5 +1435,661 @@ describe('MysqlDriver binary prepared statements, result decoding, errors, trans
       await driver.close();
       await srv.close();
     }
+  });
+
+  it('blocks STARTTLS pre-TLS plaintext response injection (complete packet and partial trailing bytes)', async () => {
+    const buildHsWithSsl = () => {
+      const scramble = Buffer.alloc(20, 0x41);
+      const caps =
+        CLIENT_PROTOCOL_41 |
+        CLIENT_SSL |
+        CLIENT_TRANSACTIONS |
+        CLIENT_SECURE_CONNECTION |
+        CLIENT_PLUGIN_AUTH |
+        CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA |
+        CLIENT_DEPRECATE_EOF;
+      return Buffer.concat([
+        Buffer.from([10]),
+        Buffer.from('8.0.36-mitm\0', 'utf8'),
+        Buffer.from([1, 0, 0, 0]),
+        scramble.subarray(0, 8),
+        Buffer.from([0x00]),
+        Buffer.from([caps & 0xff, (caps >>> 8) & 0xff]),
+        Buffer.from([45, 0x02, 0x00]),
+        Buffer.from([(caps >>> 16) & 0xff, (caps >>> 24) & 0xff]),
+        Buffer.from([21]),
+        Buffer.alloc(10),
+        scramble.subarray(8, 20),
+        Buffer.from([0x00]),
+        Buffer.from('mysql_native_password\0', 'utf8'),
+      ]);
+    };
+
+    for (const trailing of [mysqlFrame(okPacket(0, 0, SERVER_STATUS_AUTOCOMMIT), 1).buf, Buffer.from([0x05, 0x00])]) {
+      const sockets = new Set();
+      let receivedAfterHandshake = false;
+      const mitmServer = net.createServer((sock) => {
+        sockets.add(sock);
+        sock.on('error', () => {});
+        sock.on('close', () => sockets.delete(sock));
+        sock.on('data', () => {
+          receivedAfterHandshake = true;
+        });
+        const hsFrame = mysqlFrame(buildHsWithSsl(), 0).buf;
+        sock.write(Buffer.concat([hsFrame, trailing]));
+      });
+      await new Promise((r) => mitmServer.listen(0, '127.0.0.1', () => r(undefined)));
+      const port = /** @type {net.AddressInfo} */ (mitmServer.address()).port;
+      const driver = createMysqlDriver({
+        host: '127.0.0.1',
+        port,
+        user: 'u',
+        password: 'pw',
+        ssl: { rejectUnauthorized: false },
+      });
+      try {
+        await assert.rejects(() => driver.connect(), /STARTTLS/i);
+        assert.equal(receivedAfterHandshake, false, 'Must abort BEFORE sending SSLRequest');
+      } finally {
+        await driver.close();
+        for (const s of sockets) s.destroy();
+        await new Promise((r) => mitmServer.close(() => r(undefined)));
+      }
+    }
+  });
+
+  it('drains SERVER_MORE_RESULTS_EXISTS (0x0008) multi-result sets in text & prepared queries, enforces seqId validation, and evicts unread-packet connections on release', async () => {
+    const SERVER_MORE_RESULTS_EXISTS = 0x0008;
+    const srv = await startMockMysqlServer({
+      onQuery({ sql, sock, seq, statusFlags, clientDeprecateEof, sendPkt }) {
+        if (sql.includes('CALL_PROC_TEXT')) {
+          const moreFlags = statusFlags | SERVER_MORE_RESULTS_EXISTS;
+          let s = sendPkt(lenencInt(1), seq);
+          s = sendPkt(colDefPacket({ name: 'v', type: 0x03 }), s);
+          if (!clientDeprecateEof) s = sendPkt(eofPacket(moreFlags), s);
+          s = sendPkt(lenencStr('77'), s);
+          s = sendPkt(clientDeprecateEof ? okPacket(0, 0, moreFlags, 0xfe) : eofPacket(moreFlags), s);
+          // Trailing OK_Packet closing the stored procedure call (without MORE_RESULTS)
+          sendPkt(okPacket(0, 0, statusFlags, 0x00), s);
+          return true;
+        }
+        if (sql.includes('BAD_SEQ')) {
+          // Wrong sequence id (9 instead of 1)
+          sendPkt(okPacket(0, 0, statusFlags), 9);
+          return true;
+        }
+        if (sql.includes('UNSOLICITED_TRAILING')) {
+          let s = sendPkt(okPacket(0, 0, statusFlags), seq);
+          // Inject an unexpected trailing packet right behind OK_Packet
+          sendPkt(okPacket(0, 0, statusFlags), s);
+          return true;
+        }
+        return false;
+      },
+      onStmtExecute({ sql, seq, statusFlags, clientDeprecateEof, sendPkt }) {
+        if (sql.includes('CALL_PROC_BIN')) {
+          const moreFlags = statusFlags | SERVER_MORE_RESULTS_EXISTS;
+          let s = sendPkt(lenencInt(1), seq);
+          s = sendPkt(colDefPacket({ name: 'n', type: 0x03 }), s);
+          if (!clientDeprecateEof) s = sendPkt(eofPacket(moreFlags), s);
+          const row = Buffer.alloc(6);
+          row[0] = 0x00;
+          row[1] = 0x00;
+          row.writeInt32LE(88, 2);
+          s = sendPkt(row, s);
+          s = sendPkt(clientDeprecateEof ? okPacket(0, 0, moreFlags, 0xfe) : eofPacket(moreFlags), s);
+          // Trailing OK_Packet without MORE_RESULTS
+          sendPkt(okPacket(0, 0, statusFlags, 0x00), s);
+          return true;
+        }
+        return false;
+      },
+    });
+
+    const driver = createMysqlDriver({ host: srv.host, port: srv.port, user: 'u', password: 'secret', max: 1 });
+    try {
+      // 1. Multi-result text query drains trailing OK_Packet cleanly
+      const r1 = await driver.query('CALL my_proc() -- CALL_PROC_TEXT');
+      assert.deepEqual(r1.rows, [{ v: 77 }]);
+      assert.equal(await driver.ping(), true);
+      assert.equal(srv.totalConnections, 1);
+
+      // 2. Multi-result prepared statement drains trailing OK_Packet cleanly
+      const r2 = await driver.query('CALL my_proc(?) -- CALL_PROC_BIN', [1]);
+      assert.deepEqual(r2.rows, [{ n: 88 }]);
+      assert.equal(await driver.ping(), true);
+      assert.equal(srv.totalConnections, 1);
+
+      // 3. seqId mismatch rejects AND evicts poisoned socket
+      await assert.rejects(() => driver.query('SELECT BAD_SEQ'), /sequence mismatch/i);
+      assert.equal(await driver.ping(), true);
+      assert.equal(srv.totalConnections, 2);
+
+      // 4. releaseConnection evicts client with unsolicited buffered packets
+      const conn = await driver.acquireConnection();
+      await conn.query('SELECT UNSOLICITED_TRAILING');
+      await new Promise((r) => setTimeout(r, 20));
+      await driver.releaseConnection(conn);
+      assert.equal(driver.poolStats.total, 0, 'Connection with unread buffered packets must be evicted on release');
+      assert.equal(await driver.ping(), true);
+      assert.equal(srv.totalConnections, 3);
+    } finally {
+      await driver.close();
+      await srv.close();
+    }
+  });
+
+  it('hardens URL parsing, IPv6, fail-closed SSL, unverified TLS full-auth guard, NUL-byte rejection, AuthMoreData plugin guard, empty scramble guard, timezone & numeric validation', async () => {
+    // 1. IPv6 brackets stripped
+    const ipv6 = parseMysqlConnectionString('mysql://root:pw@[::1]:3307/shop');
+    assert.equal(ipv6.host, '::1');
+    assert.equal(ipv6.port, 3307);
+
+    // 2. Invalid URL throws sanitized TypeError without password or .input
+    assert.throws(
+      () => parseMysqlConnectionString('mysql://root:UltraSecret99@bad host:99999/db'),
+      (err) => {
+        assert.ok(err instanceof TypeError);
+        assert.ok(!err.message.includes('UltraSecret99'));
+        assert.ok(err.message.includes('***@'));
+        assert.equal('input' in err, false);
+        return true;
+      }
+    );
+
+    // 3. Fail closed on unrecognized ssl / ssl-mode / sslmode
+    assert.throws(() => parseMysqlConnectionString('mysql://u:p@127.0.0.1/db?ssl=bogus'), /ssl/i);
+    assert.throws(() => parseMysqlConnectionString('mysql://u:p@127.0.0.1/db?ssl-mode=nope'), /ssl/i);
+    assert.throws(() => parseMysqlConnectionString('mysql://u:p@127.0.0.1/db?sslmode=invalid'), /ssl/i);
+
+    // 4. Numeric & timezone validation
+    assert.throws(() => createMysqlDriver({ port: 0 }), RangeError);
+    assert.throws(() => createMysqlDriver({ port: 65536 }), RangeError);
+    assert.throws(() => createMysqlDriver({ max: Number.NaN }), RangeError);
+    assert.throws(() => createMysqlDriver({ min: -1 }), RangeError);
+    assert.throws(() => createMysqlDriver({ connectTimeoutMs: 0 }), RangeError);
+    assert.throws(() => createMysqlDriver({ acquireTimeoutMs: Number.POSITIVE_INFINITY }), RangeError);
+    assert.throws(() => createMysqlDriver({ idleTimeoutMs: -1 }), RangeError);
+    assert.throws(() => createMysqlDriver({ timezone: "'+00:00'; DROP TABLE x--" }), RangeError);
+
+    // 5. Empty scramble rejected in crypto helpers
+    assert.throws(() => computeMysqlNativeAuth('pw', Buffer.alloc(0)), /scramble/i);
+    assert.throws(() => computeCachingSha2Auth('pw', Buffer.alloc(0)), /scramble/i);
+    assert.throws(() => encryptCachingSha2Password('pw', Buffer.alloc(0), 'pem'), /scramble/i);
+
+    // 6. opts.ssl object defaults rejectUnauthorized: true over ?sslmode=require,
+    //    AND caching_sha2_password full-auth over unverified TLS refuses plaintext password unless opted in
+    const tlsCreds = generateSelfSignedCert();
+    const tlsSrv = await startMockMysqlServer({
+      authPlugin: 'caching_sha2_password',
+      cachingSha2FastAuth: false,
+      password: 'tls-secret',
+      tlsCreds,
+    });
+    const objSslDriver = createMysqlDriver({
+      connectionString: `mysql://u:tls-secret@127.0.0.1:${tlsSrv.port}/db?sslmode=require`,
+      ssl: { servername: 'localhost' }, // rejectUnauthorized omitted => defaults true -> rejects self-signed cert
+    });
+    const unverifiedTlsFullAuth = createMysqlDriver({
+      host: tlsSrv.host,
+      port: tlsSrv.port,
+      user: 'u',
+      password: 'tls-secret',
+      ssl: { rejectUnauthorized: false },
+    });
+    try {
+      await assert.rejects(() => objSslDriver.connect());
+      await assert.rejects(() => unverifiedTlsFullAuth.connect(), /unverified TLS/i);
+    } finally {
+      await objSslDriver.close();
+      await unverifiedTlsFullAuth.close();
+      await tlsSrv.close();
+    }
+
+    // 7. NUL-byte injection in user / database rejected with TypeError
+    const basicSrv = await startMockMysqlServer({
+      onQuery({ sql, sendPkt, seq, statusFlags }) {
+        if (sql.toUpperCase().startsWith('SET TIME_ZONE')) {
+          sendPkt(okPacket(0, 0, statusFlags), seq);
+          return true;
+        }
+        return false;
+      },
+    });
+    const nulUser = createMysqlDriver({ host: basicSrv.host, port: basicSrv.port, user: 'root\0evil', password: 'secret' });
+    const nulDb = createMysqlDriver({ host: basicSrv.host, port: basicSrv.port, user: 'root', database: 'app\0x', password: 'secret' });
+    const tzDriver = createMysqlDriver({
+      host: basicSrv.host,
+      port: basicSrv.port,
+      user: 'root',
+      password: 'secret',
+      timezone: 'Z',
+    });
+    try {
+      await assert.rejects(() => nulUser.connect(), TypeError);
+      await assert.rejects(() => nulDb.connect(), TypeError);
+
+      // 8. Optional timezone issues SET time_zone = '+00:00' after auth
+      await tzDriver.connect();
+      assert.equal(basicSrv.recordedQueries.length, 1);
+      assert.equal(basicSrv.recordedQueries[0].sql, "SET time_zone = '+00:00'");
+    } finally {
+      await nulUser.close();
+      await nulDb.close();
+      await tzDriver.close();
+      await basicSrv.close();
+    }
+
+    // 9. AuthMoreData (0x01) rejected when active plugin is mysql_native_password
+    const rogueSockets = new Set();
+    const rogueAuthSrv = net.createServer((sock) => {
+      rogueSockets.add(sock);
+      sock.on('error', () => {});
+      sock.on('close', () => rogueSockets.delete(sock));
+      const scramble = Buffer.alloc(20, 0x42);
+      const caps =
+        CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA;
+      const hsBody = Buffer.concat([
+        Buffer.from([10]),
+        Buffer.from('8.0.36-rogue\0', 'utf8'),
+        Buffer.from([1, 0, 0, 0]),
+        scramble.subarray(0, 8),
+        Buffer.from([0x00]),
+        Buffer.from([caps & 0xff, (caps >>> 8) & 0xff]),
+        Buffer.from([45, 0x02, 0x00]),
+        Buffer.from([(caps >>> 16) & 0xff, (caps >>> 24) & 0xff]),
+        Buffer.from([21]),
+        Buffer.alloc(10),
+        scramble.subarray(8, 20),
+        Buffer.from([0x00]),
+        Buffer.from('mysql_native_password\0', 'utf8'),
+      ]);
+      sock.write(mysqlFrame(hsBody, 0).buf);
+      sock.once('data', () => {
+        sock.write(mysqlFrame(Buffer.from([0x01, 0x04]), 2).buf);
+      });
+    });
+    await new Promise((r) => rogueAuthSrv.listen(0, '127.0.0.1', () => r(undefined)));
+    const roguePort = /** @type {net.AddressInfo} */ (rogueAuthSrv.address()).port;
+    const rogueDriver = createMysqlDriver({ host: '127.0.0.1', port: roguePort, user: 'u', password: 'pw' });
+    try {
+      await assert.rejects(() => rogueDriver.connect(), /AuthMoreData.*mysql_native_password/i);
+    } finally {
+      await rogueDriver.close();
+      for (const s of rogueSockets) s.destroy();
+      await new Promise((r) => rogueAuthSrv.close(() => r(undefined)));
+    }
+  });
+
+  it('rejects LOCAL INFILE (0xfb), huge colCount (>65535), truncated/malformed packets, and preserves years < 100 in text & binary dates', async () => {
+    const srv = await startMockMysqlServer({
+      onQuery({ sql, sendPkt, seq, sendResultSet }) {
+        if (sql.includes('LOCAL_INFILE')) {
+          sendPkt(Buffer.concat([Buffer.from([0xfb]), Buffer.from('/etc/passwd', 'utf8')]), seq);
+          return true;
+        }
+        if (sql.includes('HUGE_COLS')) {
+          sendPkt(lenencInt(70_000), seq);
+          return true;
+        }
+        if (sql.includes('TRUNC_COLDEF')) {
+          let s = sendPkt(lenencInt(1), seq);
+          sendPkt(Buffer.from([0x03, 0x64, 0x65, 0x66]), s); // truncated ColumnDefinition
+          return true;
+        }
+        if (sql.includes('EARLY_TEXT_DATE')) {
+          sendResultSet(
+            [{ name: 'd', type: 0x0c }],
+            [lenencStr('0050-06-15 08:09:10')]
+          );
+          return true;
+        }
+        return false;
+      },
+      onStmtExecute({ sql, sendResultSet }) {
+        if (sql.includes('BAD_BIN_DATE')) {
+          const cols = [{ name: 'd', type: 0x0c }];
+          // Invalid binary DATETIME length = 5 (only 0, 4, 7, 11 are valid!)
+          const badRow = Buffer.from([0x00, 0x00, 5, 0xea, 0x07, 1, 1, 0]);
+          sendResultSet(cols, [badRow]);
+          return true;
+        }
+        if (sql.includes('EARLY_BIN_DATE')) {
+          const cols = [{ name: 'd', type: 0x0a }];
+          const dt = Buffer.alloc(1 + 1 + 5);
+          dt[0] = 0x00; // binary row header
+          dt[1] = 0x00; // null bitmap
+          dt[2] = 4; // date length 4
+          dt.writeUInt16LE(50, 3); // year 50 AD
+          dt[5] = 6; // June
+          dt[6] = 15;
+          sendResultSet(cols, [dt]);
+          return true;
+        }
+        return false;
+      },
+    });
+
+    const driver = createMysqlDriver({ host: srv.host, port: srv.port, user: 'u', password: 'secret', max: 1 });
+    try {
+      await assert.rejects(() => driver.query('LOAD DATA LOCAL INFILE -- LOCAL_INFILE'), /LOCAL INFILE/i);
+      assert.equal(await driver.ping(), true);
+
+      await assert.rejects(() => driver.query('SELECT HUGE_COLS'), /column count/i);
+      assert.equal(await driver.ping(), true);
+
+      await assert.rejects(() => driver.query('SELECT TRUNC_COLDEF'), /Truncated/i);
+      assert.equal(await driver.ping(), true);
+
+      await assert.rejects(() => driver.query('SELECT ? -- BAD_BIN_DATE', [1]), /Invalid MySQL binary DATE/i);
+      assert.equal(await driver.ping(), true);
+
+      const textDateRes = await driver.query('SELECT EARLY_TEXT_DATE');
+      assert.equal(textDateRes.rows[0].d.getUTCFullYear(), 50);
+      assert.equal(textDateRes.rows[0].d.getUTCMonth(), 5);
+      assert.equal(textDateRes.rows[0].d.getUTCDate(), 15);
+
+      const binDateRes = await driver.query('SELECT ? -- EARLY_BIN_DATE', [1]);
+      assert.equal(binDateRes.rows[0].d.getUTCFullYear(), 50);
+      assert.equal(binDateRes.rows[0].d.getUTCMonth(), 5);
+      assert.equal(binDateRes.rows[0].d.getUTCDate(), 15);
+    } finally {
+      await driver.close();
+      await srv.close();
+    }
+
+    // Truncated HandshakeV10 (missing NUL terminator after version) fails cleanly without crashing
+    const badHsSockets = new Set();
+    const badHsSrv = net.createServer((sock) => {
+      badHsSockets.add(sock);
+      sock.on('error', () => {});
+      sock.on('close', () => badHsSockets.delete(sock));
+      sock.write(mysqlFrame(Buffer.from([10, 0x38, 0x2e, 0x30]), 0).buf);
+    });
+    await new Promise((r) => badHsSrv.listen(0, '127.0.0.1', () => r(undefined)));
+    const badHsPort = /** @type {net.AddressInfo} */ (badHsSrv.address()).port;
+    const badHsDriver = createMysqlDriver({ host: '127.0.0.1', port: badHsPort, user: 'u', password: 'pw' });
+    try {
+      await assert.rejects(() => badHsDriver.connect(), /missing server version NUL/i);
+    } finally {
+      await badHsDriver.close();
+      for (const s of badHsSockets) s.destroy();
+      await new Promise((r) => badHsSrv.close(() => r(undefined)));
+    }
+  });
+
+  it('aborts queued commands immediately, evicts busy connections on release, aborts handshakes on close(), tracks isConnected, and supports socketPath', async () => {
+    let finishSlowA = null;
+    const srv = await startMockMysqlServer({
+      onQuery({ sql, sendResultSet }) {
+        if (sql.includes('SLOW_A')) {
+          finishSlowA = () => sendResultSet([{ name: 'a', type: 0x03 }], [lenencStr('99')]);
+          return true;
+        }
+        if (sql.includes('BUSY_RELEASE')) {
+          return true;
+        }
+        return false;
+      },
+    });
+    const driver = createMysqlDriver({ host: srv.host, port: srv.port, user: 'u', password: 'secret', max: 1 });
+    try {
+      assert.equal(driver.isConnected, false);
+      await driver.connect();
+      assert.equal(driver.isConnected, true);
+
+      // 1. Queued query B aborts immediately while query A completes cleanly
+      const conn = await driver.acquireConnection();
+      const qA = conn.query('SELECT SLOW_A');
+      const acB = new AbortController();
+      const qB = conn.query('SELECT QUEUED_B', [], { signal: acB.signal });
+
+      const t0 = Date.now();
+      setTimeout(() => acB.abort(new Error('mysql-queued-aborted')), 15);
+      await assert.rejects(() => qB, /mysql-queued-aborted/);
+      assert.ok(Date.now() - t0 < 500, 'Queued MySQL query must reject immediately on abort');
+
+      assert.ok(finishSlowA);
+      finishSlowA();
+      const resA = await qA;
+      assert.equal(resA.rows[0].a, 99);
+      await driver.releaseConnection(conn);
+
+      // 2. Releasing connection with in-flight command evicts it cleanly
+      const conn2 = await driver.acquireConnection();
+      const dangling = conn2.query('SELECT BUSY_RELEASE');
+      const danglingRej = assert.rejects(() => dangling, /closed/i);
+      await driver.releaseConnection(conn2);
+      await danglingRej;
+      assert.equal(driver.poolStats.total, 0);
+      assert.equal(await driver.ping(), true);
+    } finally {
+      await driver.close();
+      assert.equal(driver.isConnected, false);
+      await srv.close();
+    }
+
+    // 3. close() aborts in-flight handshakes and rejects shifted waiters promptly
+    const stallSockets = new Set();
+    const stallSrv = net.createServer((s) => {
+      stallSockets.add(s);
+      s.on('error', () => {});
+      s.on('close', () => stallSockets.delete(s));
+    });
+    await new Promise((r) => stallSrv.listen(0, '127.0.0.1', () => r(undefined)));
+    const stallPort = /** @type {net.AddressInfo} */ (stallSrv.address()).port;
+    const dStall = createMysqlDriver({
+      host: '127.0.0.1',
+      port: stallPort,
+      max: 1,
+      connectTimeoutMs: 10_000,
+      acquireTimeoutMs: 10_000,
+    });
+    try {
+      const c1 = dStall.acquireConnection();
+      const w1 = dStall.acquireConnection();
+      const c1Rej = assert.rejects(() => c1, /closed/i);
+      const w1Rej = assert.rejects(() => w1, /closed/i);
+      await new Promise((r) => setTimeout(r, 25));
+      const t0 = Date.now();
+      await dStall.close();
+      await Promise.all([c1Rej, w1Rej]);
+      assert.ok(Date.now() - t0 < 1000);
+    } finally {
+      for (const s of stallSockets) s.destroy();
+      await new Promise((r) => stallSrv.close(() => r(undefined)));
+    }
+
+    // 3b. Timeout during MySQL TLS upgrade destroys rawSocket & tlsSocket cleanly without unhandled 'error' event
+    const tlsHangSockets = new Set();
+    const tlsHangSrv = net.createServer((sock) => {
+      tlsHangSockets.add(sock);
+      sock.on('error', () => {});
+      sock.on('close', () => tlsHangSockets.delete(sock));
+      const scramble = Buffer.alloc(20, 0x44);
+      const caps =
+        CLIENT_PROTOCOL_41 |
+        CLIENT_SSL |
+        CLIENT_SECURE_CONNECTION |
+        CLIENT_PLUGIN_AUTH |
+        CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA;
+      const hsBody = Buffer.concat([
+        Buffer.from([10]),
+        Buffer.from('8.0.36-tlshang\0', 'utf8'),
+        Buffer.from([1, 0, 0, 0]),
+        scramble.subarray(0, 8),
+        Buffer.from([0x00]),
+        Buffer.from([caps & 0xff, (caps >>> 8) & 0xff]),
+        Buffer.from([45, 0x02, 0x00]),
+        Buffer.from([(caps >>> 16) & 0xff, (caps >>> 24) & 0xff]),
+        Buffer.from([21]),
+        Buffer.alloc(10),
+        scramble.subarray(8, 20),
+        Buffer.from([0x00]),
+        Buffer.from('mysql_native_password\0', 'utf8'),
+      ]);
+      sock.write(mysqlFrame(hsBody, 0).buf);
+      // Accept SSLRequest and TLS ClientHello, never reply
+    });
+    await new Promise((r) => tlsHangSrv.listen(0, '127.0.0.1', () => r(undefined)));
+    const tlsHangPort = /** @type {net.AddressInfo} */ (tlsHangSrv.address()).port;
+    const dTlsHang = createMysqlDriver({
+      host: '127.0.0.1',
+      port: tlsHangPort,
+      user: 'u',
+      password: 'pw',
+      ssl: { rejectUnauthorized: false },
+      connectTimeoutMs: 60,
+    });
+    try {
+      await assert.rejects(() => dTlsHang.connect(), /timed out/i);
+      await new Promise((r) => setTimeout(r, 25));
+    } finally {
+      await dTlsHang.close();
+      for (const s of tlsHangSockets) s.destroy();
+      await new Promise((r) => tlsHangSrv.close(() => r(undefined)));
+    }
+
+    // 4. Unix domain socket / Windows named pipe (`socketPath`) support
+    const pipePath =
+      process.platform === 'win32'
+        ? `\\\\.\\pipe\\nulweld-mysql-test-${process.pid}-${Date.now()}`
+        : path.join(os.tmpdir(), `nulweld-mysql-test-${process.pid}-${Date.now()}.sock`);
+    const pipeSockets = new Set();
+    const pipeSrv = net.createServer((sock) => {
+      pipeSockets.add(sock);
+      sock.on('error', () => {});
+      sock.on('close', () => pipeSockets.delete(sock));
+      const scramble = Buffer.alloc(20, 0x43);
+      const caps =
+        CLIENT_PROTOCOL_41 |
+        CLIENT_TRANSACTIONS |
+        CLIENT_SECURE_CONNECTION |
+        CLIENT_PLUGIN_AUTH |
+        CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA |
+        CLIENT_DEPRECATE_EOF;
+      const hsBody = Buffer.concat([
+        Buffer.from([10]),
+        Buffer.from('8.0.36-pipe\0', 'utf8'),
+        Buffer.from([1, 0, 0, 0]),
+        scramble.subarray(0, 8),
+        Buffer.from([0x00]),
+        Buffer.from([caps & 0xff, (caps >>> 8) & 0xff]),
+        Buffer.from([45, 0x02, 0x00]),
+        Buffer.from([(caps >>> 16) & 0xff, (caps >>> 24) & 0xff]),
+        Buffer.from([21]),
+        Buffer.alloc(10),
+        scramble.subarray(8, 20),
+        Buffer.from([0x00]),
+        Buffer.from('mysql_native_password\0', 'utf8'),
+      ]);
+      sock.write(mysqlFrame(hsBody, 0).buf);
+      let authed = false;
+      sock.on('data', (chunk) => {
+        if (!authed) {
+          authed = true;
+          sock.write(mysqlFrame(okPacket(0, 0, SERVER_STATUS_AUTOCOMMIT), 2).buf);
+          return;
+        }
+        const cmd = chunk[4];
+        if (cmd === 0x01) {
+          sock.end();
+        } else if (cmd === 0x0e) {
+          sock.write(mysqlFrame(okPacket(0, 0, SERVER_STATUS_AUTOCOMMIT), 1).buf);
+        }
+      });
+    });
+    await new Promise((r) => pipeSrv.listen(pipePath, () => r(undefined)));
+    const pipeDriver = createMysqlDriver({ socketPath: pipePath, user: 'u', password: 'pw' });
+    try {
+      assert.equal(await pipeDriver.ping(), true);
+    } finally {
+      await pipeDriver.close();
+      for (const s of pipeSockets) s.destroy();
+      await new Promise((r) => pipeSrv.close(() => r(undefined)));
+      if (process.platform !== 'win32') {
+        await fs.rm(pipePath, { force: true }).catch(() => {});
+      }
+    }
+  });
+
+  it('hardens adaptMysql2Pool(): uses query() for 0-param and execute() for parameterized SQL, destroys on failed rollback/error, and awaits asyncDispose', async () => {
+    const calls = [];
+    const makeFakeConn = ({ failRollback = false, slowRollback = false } = {}) => {
+      const emitter = new EventEmitter();
+      return Object.assign(emitter, {
+        async query(sql, params) {
+          calls.push({ method: 'query', sql, params });
+          return [[{ via: 'query' }], []];
+        },
+        async execute(sql, params) {
+          calls.push({ method: 'execute', sql, params });
+          return [[{ via: 'execute' }], []];
+        },
+        async beginTransaction() {
+          calls.push({ method: 'beginTransaction' });
+        },
+        async rollback() {
+          calls.push({ method: 'rollback' });
+          if (slowRollback) await new Promise((r) => setTimeout(r, 25));
+          if (failRollback) throw new Error('mysql rollback failed');
+        },
+        release() {
+          calls.push({ method: 'release' });
+        },
+        destroy() {
+          calls.push({ method: 'destroy' });
+        },
+      });
+    };
+
+    // 1. Parameterless -> query(), parameterized -> execute()
+    const pool = {
+      async query(sql, params) {
+        calls.push({ method: 'pool.query', sql, params });
+        return [[{ ok: 1 }], []];
+      },
+      async execute(sql, params) {
+        calls.push({ method: 'pool.execute', sql, params });
+        return [[{ ok: 2 }], []];
+      },
+      async getConnection() {
+        return makeFakeConn();
+      },
+    };
+    const driver = adaptMysql2Pool(pool);
+    await driver.query('SELECT 1');
+    await driver.query('SELECT ?', [42]);
+    assert.equal(calls[0].method, 'pool.query');
+    assert.equal(calls[1].method, 'pool.execute');
+
+    // 2. Failed rollback marks _broken -> destroy() on release
+    const cFail = makeFakeConn({ failRollback: true });
+    const dFail = adaptMysql2Pool({ async query() { return [[], []]; }, async getConnection() { return cFail; } });
+    const connFail = await dFail.acquireConnection();
+    await connFail.begin();
+    await assert.rejects(() => connFail.rollback(), /mysql rollback failed/);
+    await dFail.releaseConnection(connFail);
+    assert.equal(calls[calls.length - 1].method, 'destroy');
+
+    // 3. Checked-out 'error' event sets _broken -> destroy() on release & detaches listener
+    const cErr = makeFakeConn();
+    const dErr = adaptMysql2Pool({ async query() { return [[], []]; }, async getConnection() { return cErr; } });
+    const connErr = await dErr.acquireConnection();
+    assert.equal(cErr.listenerCount('error'), 1);
+    cErr.emit('error', new Error('conn drop'));
+    await dErr.releaseConnection(connErr);
+    assert.equal(cErr.listenerCount('error'), 0);
+    assert.equal(calls[calls.length - 1].method, 'destroy');
+
+    // 4. [Symbol.asyncDispose]() awaits async rollback promise from releaseConnection()
+    const cSlow = makeFakeConn({ slowRollback: true });
+    const dSlow = adaptMysql2Pool({ async query() { return [[], []]; }, async getConnection() { return cSlow; } });
+    const connSlow = await dSlow.acquireConnection();
+    await connSlow.begin();
+    const startIdx = calls.length;
+    await connSlow[Symbol.asyncDispose]();
+    const after = calls.slice(startIdx).map((c) => c.method);
+    assert.deepEqual(after, ['rollback', 'release']);
   });
 });

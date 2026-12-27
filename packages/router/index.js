@@ -4,17 +4,41 @@ import { signal, h, createToken, inject } from '../core/index.js';
 export const ROUTER_TOKEN = createToken('@nulweld/router');
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/g;
 
 /**
- * Normalize base path: '' or '/sub' (leading slash, no trailing slash, no open-redirect `//` or `\`).
+ * Resolve `.` and `..` dot-segments using a root-clamped segment stack.
+ * @param {string} rawPath
+ * @returns {string}
+ */
+function normalizePathSegments(rawPath) {
+  const cleaned = String(rawPath || '/').replace(/\\/g, '/');
+  const rawSegments = cleaned.split('/');
+  /** @type {string[]} */
+  const stack = [];
+  for (let i = 0; i < rawSegments.length; i++) {
+    const seg = rawSegments[i];
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length > 0) stack.pop();
+      continue;
+    }
+    stack.push(seg);
+  }
+  return '/' + stack.join('/');
+}
+
+/**
+ * Normalize base path: '' or '/sub' (leading slash, no trailing slash, no open-redirect `//`, `\`, or control chars).
  * @param {string} base
  * @returns {string}
  */
 function normalizeBase(base) {
   if (!base || base === '/') return '';
-  let b = String(base).trim().replace(/\\/g, '/');
-  b = '/' + b.replace(/^\/+/, '');
-  return b.replace(/\/+$/, '');
+  const stripped = String(base).replace(CONTROL_CHARS_RE, '').trim();
+  if (!stripped || stripped === '/') return '';
+  const normalized = normalizePathSegments(stripped);
+  return normalized === '/' ? '' : normalized;
 }
 
 /**
@@ -87,7 +111,7 @@ function parseQuery(search) {
  * @param {string} base
  */
 function parseLocation(input, base) {
-  let raw = String(input ?? '/');
+  let raw = String(input ?? '/').replace(CONTROL_CHARS_RE, '');
   // Strip origin if a full http(s) URL is passed
   if (/^https?:\/\//i.test(raw)) {
     try {
@@ -109,13 +133,9 @@ function parseLocation(input, base) {
     search = raw.slice(qIdx + 1);
     raw = raw.slice(0, qIdx);
   }
-  let path = (raw || '/').replace(/\\/g, '/');
-  path = '/' + path.replace(/^\/+/, '');
+  let path = normalizePathSegments(raw || '/');
   if (base && (path === base || path.startsWith(base + '/'))) {
-    path = '/' + path.slice(base.length).replace(/^\/+/, '');
-  }
-  if (path.length > 1) {
-    path = path.replace(/\/+$/, '') || '/';
+    path = normalizePathSegments(path.slice(base.length) || '/');
   }
   const query = parseQuery(search);
   const fullPath = path + (search ? '?' + search : '') + hash;
@@ -423,18 +443,28 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
 
       if (mode === 'history' && hasBrowserHistory()) {
         const url = toHref(resolved.fullPath);
-        if (replace) {
-          window.history.replaceState({ path: resolved.fullPath }, '', url);
-        } else {
-          window.history.pushState({ path: resolved.fullPath }, '', url);
+        try {
+          if (replace) {
+            window.history.replaceState({ path: resolved.fullPath }, '', url);
+          } else {
+            window.history.pushState({ path: resolved.fullPath }, '', url);
+          }
+        } catch {
+          // Ignore SecurityError or restricted History API failures
         }
       } else if (mode === 'hash' && hasBrowserWindow()) {
         const targetHash = '#' + resolved.fullPath;
         if (replace && hasBrowserHistory()) {
-          window.history.replaceState({ path: resolved.fullPath }, '', targetHash);
+          pendingHashEchoes = 0;
+          lastProgrammaticHash = null;
+          try {
+            window.history.replaceState({ path: resolved.fullPath }, '', targetHash);
+          } catch {
+            // Ignore SecurityError or restricted History API failures
+          }
         } else if (window.location.hash !== targetHash) {
           lastProgrammaticHash = targetHash;
-          pendingHashEchoes++;
+          pendingHashEchoes = 1;
           window.location.hash = targetHash;
         }
       }
@@ -592,6 +622,7 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
         activeAbort.abort();
         activeAbort = null;
       }
+      ++navAttemptId;
       ++navId;
       const err = new Error(`Router redirect loop detected while navigating to "${targetPath}".`);
       const prev = from ?? current.peek();
@@ -602,7 +633,8 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
         loading: false,
         error: err,
       };
-      return Promise.resolve(current.peek());
+      pendingNav = Promise.resolve(current.peek());
+      return pendingNav;
     }
 
     const myAttemptId = ++navAttemptId;
@@ -624,14 +656,24 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
       if (fromPopstate && targetMemoryIndex === -1) {
         // Restore browser URL when a popstate/hashchange navigation is cancelled by a guard
         if (mode === 'history' && hasBrowserHistory()) {
-          window.history.pushState({ path: from.fullPath }, '', toHref(from.fullPath));
+          try {
+            window.history.pushState({ path: from.fullPath }, '', toHref(from.fullPath));
+          } catch {
+            // Ignore SecurityError or restricted History API failures
+          }
         } else if (mode === 'hash' && hasBrowserWindow()) {
           const restoreHash = '#' + from.fullPath;
           if (hasBrowserHistory()) {
-            window.history.pushState({ path: from.fullPath }, '', restoreHash);
+            pendingHashEchoes = 0;
+            lastProgrammaticHash = null;
+            try {
+              window.history.pushState({ path: from.fullPath }, '', restoreHash);
+            } catch {
+              // Ignore SecurityError or restricted History API failures
+            }
           } else if (window.location.hash !== restoreHash) {
             lastProgrammaticHash = restoreHash;
-            pendingHashEchoes++;
+            pendingHashEchoes = 1;
             window.location.hash = restoreHash;
           }
         }
@@ -704,6 +746,10 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
           return Promise.resolve(handleGuardError(err));
         }
 
+        if (myAttemptId !== navAttemptId) {
+          return Promise.resolve(current.peek());
+        }
+
         if (isThenable(res)) {
           return Promise.resolve(res).then(
             (asyncRes) => {
@@ -742,7 +788,7 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
     };
 
     const guardResult = runGuardsFrom(0);
-    if (!activeAbort) {
+    if (myAttemptId === navAttemptId) {
       pendingNav = guardResult;
     }
     return guardResult;
@@ -836,6 +882,9 @@ export function createRouter({ routes = [], base = '', mode = 'history', fallbac
           const rawHash = window.location.hash || '#/';
           if (pendingHashEchoes > 0 && rawHash === lastProgrammaticHash) {
             pendingHashEchoes--;
+            if (pendingHashEchoes === 0) {
+              lastProgrammaticHash = null;
+            }
             return;
           }
           pendingHashEchoes = 0;

@@ -58,13 +58,14 @@ export function RcToggle(props = {}) {
   }
 
   const field = getContext(FieldContext);
+  const resolvedId = id ?? field?.forId;
   const labelNodes = label !== undefined && label !== null && label !== false ? [label] : toChildren(children);
 
   return h(
     'rc-toggle',
     {
       ...rest,
-      id,
+      id: resolvedId,
       role: 'switch',
       'aria-checked': isChecked ? 'true' : 'false',
       'aria-disabled': isDisabled ? 'true' : undefined,

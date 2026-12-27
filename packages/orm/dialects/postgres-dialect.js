@@ -1,4 +1,5 @@
 // @ts-check
+import { assertSafeNativeType } from '../utils.js';
 
 /**
  * @typedef {object} ColumnTypeDef
@@ -39,8 +40,8 @@ function quotePgIdent(name) {
  * @returns {number}
  */
 function assertNonNegativeInt(value, label) {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-    throw new RangeError(`${label} must be a non-negative integer`);
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`${label} must be a non-negative safe integer`);
   }
   return value;
 }
@@ -73,8 +74,8 @@ export class PostgresDialect {
    * @returns {string}
    */
   placeholder(index1Based) {
-    if (typeof index1Based !== 'number' || !Number.isInteger(index1Based) || index1Based < 1) {
-      throw new RangeError('Placeholder index must be a positive integer (>= 1)');
+    if (typeof index1Based !== 'number' || !Number.isSafeInteger(index1Based) || index1Based < 1) {
+      throw new RangeError('Placeholder index must be a positive safe integer (>= 1)');
     }
     return `$${index1Based}`;
   }
@@ -87,8 +88,8 @@ export class PostgresDialect {
   mapColumnType(colDef) {
     /** @type {ColumnTypeDef} */
     const def = typeof colDef === 'string' ? { type: colDef } : (colDef || { type: 'text' });
-    if (def.nativeType && typeof def.nativeType === 'string') {
-      return def.nativeType;
+    if (def.nativeType !== undefined && def.nativeType !== null) {
+      return assertSafeNativeType(def.nativeType);
     }
 
     const type = String(def.kind ?? def.type ?? 'text').toLowerCase();
@@ -128,21 +129,21 @@ export class PostgresDialect {
         return 'DOUBLE PRECISION';
       case 'decimal':
       case 'numeric': {
-        const hasP = typeof def.precision === 'number' && Number.isInteger(def.precision) && def.precision > 0;
-        const hasS = typeof def.scale === 'number' && Number.isInteger(def.scale) && def.scale >= 0;
+        const hasP = typeof def.precision === 'number' && Number.isSafeInteger(def.precision) && def.precision > 0;
+        const hasS = typeof def.scale === 'number' && Number.isSafeInteger(def.scale) && def.scale >= 0;
         if (hasP && hasS) return `NUMERIC(${def.precision}, ${def.scale})`;
         if (hasP) return `NUMERIC(${def.precision})`;
         return 'NUMERIC';
       }
       case 'varchar':
       case 'string': {
-        const len = typeof def.length === 'number' && Number.isInteger(def.length) && def.length > 0
+        const len = typeof def.length === 'number' && Number.isSafeInteger(def.length) && def.length > 0
           ? def.length
           : 255;
         return `VARCHAR(${len})`;
       }
       case 'char': {
-        const len = typeof def.length === 'number' && Number.isInteger(def.length) && def.length > 0
+        const len = typeof def.length === 'number' && Number.isSafeInteger(def.length) && def.length > 0
           ? def.length
           : 1;
         return `CHAR(${len})`;
@@ -171,7 +172,7 @@ export class PostgresDialect {
       case 'deletedat':
         return 'TIMESTAMPTZ';
       case 'enum':
-        return typeof def.length === 'number' && Number.isInteger(def.length) && def.length > 0
+        return typeof def.length === 'number' && Number.isSafeInteger(def.length) && def.length > 0
           ? `VARCHAR(${def.length})`
           : 'TEXT';
       default:
@@ -204,8 +205,11 @@ export class PostgresDialect {
    */
   upsertClause(conflictCols, updateCols = []) {
     const conflicts = Array.isArray(conflictCols) ? conflictCols.map((c) => this.quoteIdent(c)) : [];
-    const target = conflicts.length > 0 ? `(${conflicts.join(', ')}) ` : '';
     const updates = Array.isArray(updateCols) ? updateCols : [];
+    if (conflicts.length === 0 && updates.length > 0) {
+      throw new RangeError('PostgreSQL upsertClause requires non-empty conflictCols when updateCols is non-empty');
+    }
+    const target = conflicts.length > 0 ? `(${conflicts.join(', ')}) ` : '';
     if (updates.length === 0) {
       return `ON CONFLICT ${target}DO NOTHING`;
     }

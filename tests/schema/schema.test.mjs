@@ -96,11 +96,20 @@ describe('@nulweld/schema — Primitives & String Refinements', () => {
     assert.equal(s.number().negative().parse(-1), -1);
     assert.equal(s.number().nonpositive().parse(0), 0);
 
-    assert.equal(s.number().parse(Infinity), Infinity);
-    const fin = s.number().finite();
+    // Infinity / -Infinity rejected by default unless .allowInfinity() opt-in is set
+    assert.equal(s.number().safeParse(Infinity).ok, false);
+    assert.equal(s.number().safeParse(Infinity).issues[0].code, 'not_finite');
+    assert.equal(s.number().safeParse(-Infinity).ok, false);
+    assert.equal(s.coerce.number().safeParse('Infinity').ok, false);
+    assert.equal(s.number().allowInfinity().parse(Infinity), Infinity);
+    assert.equal(s.number().allowInfinity().parse(-Infinity), -Infinity);
+    const fin = s.number().finite('Must be finite');
     assert.equal(fin.safeParse(Infinity).ok, false);
     assert.equal(fin.safeParse(-Infinity).ok, false);
+    assert.equal(fin.safeParse(Infinity).issues.length, 1);
     assert.equal(fin.safeParse(Infinity).issues[0].code, 'not_finite');
+    assert.equal(fin.safeParse(Infinity).issues[0].message, 'Must be finite');
+    assert.equal(s.number().allowInfinity().finite().safeParse(Infinity).ok, false);
 
     // Floating-point precision safe multipleOf
     const tenths = s.number().multipleOf(0.1);
@@ -989,6 +998,96 @@ describe('@nulweld/schema — Regression Tests (Verifier Audit Fixes)', () => {
     const bad = schema.safeParse(polluted);
     assert.equal(bad.ok, false);
     assert.equal(bad.issues[0].code, 'forbidden_key');
+  });
+
+  it('rejects C0 controls/whitespace in url(), enforces strict require_tld, and supports require_protocol: false safely', () => {
+    const basic = s.string().url();
+    for (const bad of [
+      'https://example.com/\tfoo',
+      'https://example.com/\nfoo',
+      'https://example.com/a b',
+      ' https://example.com',
+      'https://example.com/\x00',
+    ]) {
+      assert.equal(basic.safeParse(bad).ok, false, `expected url() to reject control/whitespace: ${JSON.stringify(bad)}`);
+    }
+
+    const withTld = s.string().url({ require_tld: true });
+    assert.equal(withTld.safeParse('https://example.com').ok, true);
+    assert.equal(withTld.safeParse('https://example.com.').ok, true);
+    assert.equal(withTld.safeParse('https://localhost').ok, false);
+    assert.equal(withTld.safeParse('https://localhost.').ok, false);
+    assert.equal(withTld.safeParse('https://example.c').ok, false);
+    assert.equal(withTld.safeParse('https://example.com..').ok, false);
+
+    const noProto = s.string().url({ require_protocol: false });
+    assert.equal(noProto.safeParse('example.com').ok, true);
+    assert.equal(noProto.safeParse('example.com/api?page=1').ok, true);
+    assert.equal(noProto.safeParse('example.com:8080/api').ok, true);
+    assert.equal(noProto.safeParse('https://example.com').ok, true);
+    assert.equal(noProto.safeParse('javascript:alert(1)').ok, false);
+    assert.equal(noProto.safeParse('javascript:80').ok, false);
+    assert.equal(noProto.safeParse('data:text/html,<script>').ok, false);
+    assert.equal(noProto.safeParse('ftp://example.com/file').ok, false);
+    assert.equal(noProto.safeParse('//evil.com/path').ok, false);
+    assert.equal(noProto.safeParse('/relative/path').ok, false);
+  });
+
+  it('throws TypeError when .refine() or .superRefine() returns a thenable/Promise', () => {
+    const asyncRefine = s.string().refine(async () => false, 'async fail');
+    assert.throws(
+      () => asyncRefine.safeParse('hello'),
+      (err) => err instanceof TypeError && /Async refinements are not supported/.test(err.message),
+    );
+    assert.throws(
+      () => asyncRefine.parse('hello'),
+      (err) => err instanceof TypeError && /Async refinements are not supported/.test(err.message),
+    );
+
+    const asyncSuperRefine = s.string().superRefine(async (_val, ctx) => {
+      ctx.addIssue({ message: 'async issue' });
+    });
+    assert.throws(
+      () => asyncSuperRefine.safeParse('hello'),
+      (err) => err instanceof TypeError && /Async refinements are not supported/.test(err.message),
+    );
+
+    const customThenable = s.number().refine(() => ({ then() {} }));
+    assert.throws(
+      () => customThenable.safeParse(1),
+      (err) => err instanceof TypeError && /Async refinements are not supported/.test(err.message),
+    );
+  });
+
+  it('wraps DefaultSchema in ObjectSchema.partial() so PATCH payloads do not inject defaults, and omits prefixItems on empty TupleSchema', () => {
+    const Order = s.object({
+      name: s.string(),
+      status: s.enum(['draft', 'confirmed']).default('draft'),
+      tags: s.array(s.string()).default(['default']),
+    });
+
+    const PatchOrder = Order.partial();
+    assert.deepEqual(PatchOrder.parse({ name: 'Updated' }), { name: 'Updated' });
+
+    const PartialStatus = Order.partial(['status']);
+    assert.deepEqual(PartialStatus.parse({ name: 'Updated' }), { name: 'Updated', tags: ['default'] });
+
+    // .partial().required() restores defaults
+    const Restored = PatchOrder.required();
+    assert.deepEqual(Restored.parse({ name: 'New' }), {
+      name: 'New',
+      status: 'draft',
+      tags: ['default'],
+    });
+
+    // Empty tuple omits prefixItems in JSON Schema 2020-12
+    const emptyTupleJs = s.tuple([]).toJsonSchema();
+    assert.equal('prefixItems' in emptyTupleJs, false);
+    assert.deepEqual(emptyTupleJs, { type: 'array', minItems: 0, maxItems: 0, items: false });
+
+    const emptyRestTupleJs = s.tuple([]).rest(s.string()).toJsonSchema();
+    assert.equal('prefixItems' in emptyRestTupleJs, false);
+    assert.deepEqual(emptyRestTupleJs, { type: 'array', minItems: 0, items: { type: 'string' } });
   });
 });
 

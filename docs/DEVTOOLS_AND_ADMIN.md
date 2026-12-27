@@ -54,7 +54,9 @@ export const AppModule = defineModule({
 | `includeInternalRoutes` | `boolean` | `false` | Include `/__devtools/**` routes in the manifest. |
 | `personas` | `DevToolsPersona[]` | `[]` | Preset auth personas (`{ label, token?, headers?, description? }`) selectable in the Global Auth bar. |
 | `defaultTheme` | `'default' \| 'dark'` | `'default'` | Initial Fluent Light/Dark theme. |
-| `guards` | `GuardInput[]` | `[]` | Optional guards protecting DevTools routes. |
+| `guards` | `GuardInput[]` | `[]` | Optional custom guards protecting DevTools routes (global guards still apply unless `public: true`). |
+| `public` | `boolean` | `false` | Explicitly marks DevTools routes public (`isPublic: true`) to bypass global `AuthGuard`. |
+| `protectUi` | `boolean` | `true` | Applies guards and global auth to the portal HTML shell and static assets. Set to `false` for Bearer-only apps so the built-in auth screen can load while `/api/manifest.json` stays guarded. |
 | `global` | `boolean` | `false` | Register `DevToolsService` globally. |
 
 ---
@@ -96,7 +98,9 @@ The manifest JSON powers all three portal views (and can also be fed into `creat
 | **Explicit Entity Opt-In** | Only entities listed in `resources: [...]` are accessible. Any request for an unregistered slug returns `404 Not Found`. Relation label resolution **never** queries unregistered or unauthorized tables. |
 | **Server-Side `hiddenFields`** | Automatically merged with ORM `col.*.select(false)` columns (e.g. `passwordHash`). Excluded from SQL `SELECT` projections (`repo.find({ select: visibleColumnNames })`), stripped from all JSON responses and audit snapshots, omitted from `/api/meta`, and rejected in `sortBy`, `search`, and filters. |
 | **Server-Side `readOnlyFields`** | Stripped server-side **before** schema validation and **before** `insert` / `update` (along with ORM primary keys on `PATCH` and timestamp columns). |
-| **Per-Resource & Action RBAC** | `permissions: { canView, canCreate, canEdit, canDelete, canRestore }` and `action.permission` are evaluated server-side on every request (`403 Forbidden` on denial) and reflected in `GET /admin/api/meta` so the UI hides unauthorized controls. |
+| **Per-Resource & Action RBAC** | `permissions: { canView, canCreate, canEdit, canDelete, canRestore }` and `action.permission` are evaluated server-side on every request (`403 Forbidden` on denial) and reflected in `GET /admin/api/meta` so the UI hides unauthorized controls. Actions reject `withDeleted: true` with `403 Forbidden` unless `action.allowDeleted: true` is explicitly configured. |
+| **Mutation CSRF & Content-Type Enforcement** | Every mutating Admin API request (`POST`, `PATCH`, `DELETE`, `PUT`) enforces strict `Content-Type: application/json` (rejecting non-JSON media types and headerless non-empty bodies with `415 Unsupported Media Type`). Cross-site / cross-origin browser mutations are blocked with `403 Forbidden`, and cookie-authenticated mutations (without `Authorization: Bearer <token>`) must supply either `X-Nulweld-Admin: 1` or verified same-origin `Origin` / `Sec-Fetch-Site: same-origin` (configurable via `allowedOrigins` and `trustProxy`). |
+| **Bounded Pagination & Bulk Action Caps** | List pagination rejects out-of-range `page` values above `maxPage` (default `100_000`, capped at `1_000_000`) to prevent SQL `OFFSET` overflow, and bulk actions reject `ids` arrays exceeding `maxBulkIds` (default `100`, capped at `10_000`, overridable per action). |
 | **Injection & Extension Safety** | Rejects `__proto__`/`constructor`/`prototype` in bodies, queries, slugs, and filters; blocks path traversal on assets; validates `cellComponent` / `inputComponent` / `pages[].component` URLs via `assertSafeComponentUrl()` to allow **same-origin relative paths (`/` or `./`) only** (blocks `https://`, `//`, `javascript:`, `data:`, and traversal). |
 
 ---
@@ -116,6 +120,10 @@ AdminModule.forRoot({
   protectUi: false,                      // set true to also guard GET /admin HTML & assets (cookie auth)
   defaultPageSize: 25,
   maxPageSize: 100,
+  maxPage: 100_000,                      // cap pagination page number (1..1_000_000) to prevent OFFSET overflow
+  maxBulkIds: 100,                       // max IDs per bulk action (1..10_000; overridable per action)
+  allowedOrigins: ['https://admin.example.com'], // optional explicit cross-origin allowlist for CSRF checks
+  trustProxy: false,                     // set true behind TLS-terminating reverse proxies (X-Forwarded-Proto/Host)
   onAudit: async (entry: AdminAuditEntry) => {
     // entry: { actor, resource, entity, action, recordId, before, after, soft?, timestamp, requestId }
     await auditLogger.write(entry);
@@ -169,6 +177,8 @@ AdminModule.forRoot({
           scope: 'bulk',
           variant: 'danger',
           confirm: 'Cancel all selected orders?',
+          allowDeleted: false,           // default: false; set true to permit `withDeleted: true` action payloads
+          maxBulkIds: 50,                // optional per-action override of AdminModuleOptions.maxBulkIds
           permission: (ctx) => userHasPermission(ctx.user, 'orders.delete'),
           handler: async ({ ids, repository }) => {
             for (const id of ids ?? []) {
@@ -222,18 +232,18 @@ AdminModule.forRoot({
 
 ### 3. Auto-Generated Admin REST API (`<path>/api/`)
 
-Every endpoint under `<path>/api/**` is protected by `authGuard` plus per-resource RBAC checks:
+Every endpoint under `<path>/api/**` is protected by `authGuard` plus per-resource RBAC checks. All mutating endpoints (`POST`, `PATCH`, `DELETE`) additionally enforce `Content-Type: application/json` (`415 Unsupported Media Type` otherwise) and CSRF verification (`X-Nulweld-Admin: 1` or same-origin / `allowedOrigins` `Origin` & `Sec-Fetch-Site: same-origin` for cookie-authenticated requests without Bearer auth; `403 Forbidden` on cross-site/cross-origin violations):
 
 | Method & Path | Query / Body | Response |
 | --- | --- | --- |
 | `GET <path>/api/meta` | — | `{ title, basePath, defaultPageSize, maxPageSize, user, resources, pages }` with evaluated `permissions`, visible schemas, and permitted actions (zero `hiddenFields`). |
-| `GET <path>/api/resources/:slug` | `page`, `pageSize`, `search`, `sortBy`, `sortDir` (`ASC\|DESC`), `filter[col]` / `filter.col` / `filters=<json>`, `withDeleted=true`, `onlyDeleted=true` | `{ items, total, page, pageSize, totalPages, sortBy, sortDir, withDeleted, relationLabels }` |
+| `GET <path>/api/resources/:slug` | `page` (`1..maxPage`), `pageSize`, `search`, `sortBy`, `sortDir` (`ASC\|DESC`), `filter[col]` / `filter.col` / `filters=<json>`, `withDeleted=true`, `onlyDeleted=true` | `{ items, total, page, pageSize, totalPages, sortBy, sortDir, withDeleted, relationLabels }` |
 | `GET <path>/api/resources/:slug/:id` | `withDeleted=true` (optional) | `{ data, relationLabels }` |
-| `POST <path>/api/resources/:slug` | JSON record body | `201 { data, relationLabels }` (strips `hiddenFields`/`readOnlyFields`, validates, runs `beforeCreate`/`afterCreate`, emits `onAudit`) |
-| `PATCH <path>/api/resources/:slug/:id` | Partial JSON body | `200 { data, relationLabels }` (strips `hiddenFields`/`readOnlyFields`/PK, validates partial schema, runs `beforeUpdate`/`afterUpdate`, emits `onAudit` with `before` & `after`) |
+| `POST <path>/api/resources/:slug` | JSON record body (`application/json`) | `201 { data, relationLabels }` (strips `hiddenFields`/`readOnlyFields`, validates, runs `beforeCreate`/`afterCreate`, emits `onAudit`) |
+| `PATCH <path>/api/resources/:slug/:id` | Partial JSON body (`application/json`) | `200 { data, relationLabels }` (strips `hiddenFields`/`readOnlyFields`/PK, validates partial schema, runs `beforeUpdate`/`afterUpdate`, emits `onAudit` with `before` & `after`) |
 | `DELETE <path>/api/resources/:slug/:id` | — | `200 { deleted: true, soft, id, data }` (soft-deletes if entity has `col.deletedAt()`, otherwise hard-deletes) |
 | `POST <path>/api/resources/:slug/:id/restore` | — | `200 { restored: true, id, data }` (requires `canRestore`, runs `beforeRestore`/`afterRestore`) |
-| `POST <path>/api/resources/:slug/actions/:actionId` | `{ id, payload? }` (row) or `{ ids: [...], payload? }` (bulk) | `200 { ok: true, actionId, scope, id?, ids?, count?, result }` (enforces `action.permission`, fallback `canEdit`) |
+| `POST <path>/api/resources/:slug/actions/:actionId` | `{ id, payload?, withDeleted? }` (row) or `{ ids: [...], payload?, withDeleted? }` (bulk, capped at `maxBulkIds`) | `200 { ok: true, actionId, scope, id?, ids?, count?, result }` (enforces `action.permission` / fallback `canEdit`, rejects `withDeleted: true` unless `action.allowDeleted: true`) |
 
 ---
 

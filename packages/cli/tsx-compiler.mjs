@@ -142,6 +142,15 @@ const EXPR_START_KEYWORDS = new Set([
   'in', 'instanceof', 'typeof', 'void', 'delete', 'new', 'extends',
 ]);
 
+/** Modifiers that can precede a class/object member or method name (e.g. `async delete<T>(...)`). */
+const METHOD_MODIFIER_KEYWORDS = new Set([
+  'async', 'static', 'public', 'private', 'protected',
+  'override', 'abstract', 'declare', 'readonly', 'accessor', 'get', 'set',
+]);
+
+/** Declaration keywords that cannot precede a statement label (`const x: { ... }` is a TS type, not a label). */
+const DECL_KEYWORDS = new Set(['const', 'let', 'var', 'function', 'class', 'interface', 'type', 'enum', 'import', 'export']);
+
 /** Control-flow keywords whose parenthesized header `(...)` can be followed by an expression/statement. */
 const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
@@ -374,8 +383,9 @@ function skipTemplateLiteral(src, p) {
 
 /**
  * Scan balanced delimiters (e.g. `(`..`)`, `<`..`>`, `{`..`}`, `[`..`]`) starting AT the opener.
- * Ignores `>` inside `=>` when scanning generic `<...>` arguments, and balances nested `${...}`
- * template literals. Returns index immediately after matching closer, or -1 if unbalanced.
+ * Ignores `>` inside `=>` when scanning generic `<...>` arguments, skips strings, regex literals,
+ * comments, and balances nested `${...}` template literals.
+ * Returns index immediately after matching closer, or -1 if unbalanced.
  * @param {string} src
  * @param {number} p
  * @param {number} openCode
@@ -386,39 +396,219 @@ function scanBalanced(src, p, openCode, closeCode) {
   const len = src.length;
   if (p >= len || src.charCodeAt(p) !== openCode) return -1;
   let depth = 0;
+  let canStartRegex = true;
+  let prevWasDot = false;
+  let prevWasControlKw = false;
+  /** @type {boolean[]} */
+  const parenCtrlStack = [];
+  /** @type {boolean[]} */
+  const braceBlockStack = [];
+  let prevTokenType = 'start'; // 'start' | 'punct' | 'ident' | 'keyword' | 'value'
+  let prevTokenVal = '';
+
   while (p < len) {
     const ch = src.charCodeAt(p);
+    if (isWhitespace(ch)) {
+      p++;
+      continue;
+    }
     if (ch === 34 || ch === 39) {
       p = skipString(src, p);
+      canStartRegex = false;
+      prevWasDot = false;
+      prevWasControlKw = false;
+      prevTokenType = 'value';
+      prevTokenVal = '';
       continue;
     }
     if (ch === 96) { // template literal (with nested `${...}`) inside balanced type/expr
       p = skipTemplateLiteral(src, p);
+      canStartRegex = false;
+      prevWasDot = false;
+      prevWasControlKw = false;
+      prevTokenType = 'value';
+      prevTokenVal = '';
       continue;
     }
-    if (ch === 47 && p + 1 < len) {
-      const next = src.charCodeAt(p + 1);
-      if (next === 47 || next === 42) {
-        p = skipWsAndComments(src, p);
-        continue;
+    if (ch === 47) {
+      if (p + 1 < len) {
+        const next = src.charCodeAt(p + 1);
+        if (next === 47 || next === 42) {
+          p = skipWsAndComments(src, p);
+          continue;
+        }
+      }
+      if (canStartRegex) {
+        // Attempt to scan a JS regex literal `/pattern/flags`
+        let rp = p + 1;
+        let inClass = false;
+        let closed = false;
+        while (rp < len) {
+          const rc = src.charCodeAt(rp);
+          if (rc === 92) { // backslash escape
+            rp += 2;
+            continue;
+          }
+          if (rc === 10 || rc === 13) break;
+          if (rc === 91) inClass = true;
+          else if (rc === 93) inClass = false;
+          else if (rc === 47 && !inClass) {
+            rp++;
+            while (rp < len && isIdentPart(src.charCodeAt(rp))) rp++;
+            closed = true;
+            break;
+          }
+          rp++;
+        }
+        if (closed) {
+          p = rp;
+          canStartRegex = false;
+          prevWasDot = false;
+          prevWasControlKw = false;
+          prevTokenType = 'value';
+          prevTokenVal = '';
+          continue;
+        }
       }
     }
     // Inside `<...>` generic type arguments, `=>` is a function-type arrow, NOT a closing `>`.
-    if (openCode === 60 && closeCode === 62 && ch === 61 && p + 1 < len && src.charCodeAt(p + 1) === 62) {
+    if (ch === 61 && p + 1 < len && src.charCodeAt(p + 1) === 62) {
       p += 2;
+      canStartRegex = true;
+      prevWasDot = false;
+      prevWasControlKw = false;
+      prevTokenType = 'punct';
+      prevTokenVal = '=>';
       continue;
     }
     if (ch === openCode) {
       depth++;
+      if (ch === 40) {
+        parenCtrlStack.push(prevWasControlKw);
+      } else if (ch === 123) {
+        const isBlock =
+          prevTokenType === 'start' ||
+          (prevTokenType === 'punct' && (prevTokenVal === ')' || prevTokenVal === '=>' || prevTokenVal === ';' || prevTokenVal === '}')) ||
+          (prevTokenType === 'keyword' && (prevTokenVal === 'else' || prevTokenVal === 'do')) ||
+          (prevTokenType === 'ident' && !EXPR_START_KEYWORDS.has(prevTokenVal));
+        braceBlockStack.push(isBlock);
+      }
       p++;
+      canStartRegex = true;
+      prevWasDot = false;
+      prevWasControlKw = false;
+      prevTokenType = 'punct';
+      prevTokenVal = src[p - 1];
       continue;
     }
     if (ch === closeCode) {
       depth--;
       p++;
       if (depth === 0) return p;
+      if (ch === 41) {
+        canStartRegex = Boolean(parenCtrlStack.length > 0 ? parenCtrlStack.pop() : false);
+      } else if (ch === 125) {
+        canStartRegex = Boolean(braceBlockStack.length > 0 ? braceBlockStack.pop() : false);
+      } else {
+        canStartRegex = false;
+      }
+      prevWasDot = false;
+      prevWasControlKw = false;
+      prevTokenType = 'punct';
+      prevTokenVal = src[p - 1];
       continue;
     }
+    // Identifier / keyword
+    if (isIdentStart(ch)) {
+      const idStart = p;
+      p++;
+      while (p < len && isIdentPart(src.charCodeAt(p))) p++;
+      const word = src.slice(idStart, p);
+      if (!prevWasDot && EXPR_START_KEYWORDS.has(word)) {
+        canStartRegex = true;
+        prevWasControlKw = false;
+        prevTokenType = 'keyword';
+      } else if (!prevWasDot && CONTROL_PAREN_KEYWORDS.has(word)) {
+        canStartRegex = false;
+        prevWasControlKw = true;
+        prevTokenType = 'keyword';
+      } else {
+        canStartRegex = false;
+        prevWasControlKw = false;
+        prevTokenType = 'ident';
+      }
+      prevTokenVal = word;
+      prevWasDot = false;
+      continue;
+    }
+    // Number literal
+    if (ch >= 48 && ch <= 57) {
+      p++;
+      while (p < len && (isIdentPart(src.charCodeAt(p)) || src.charCodeAt(p) === 46)) p++;
+      canStartRegex = false;
+      prevWasDot = false;
+      prevWasControlKw = false;
+      prevTokenType = 'value';
+      prevTokenVal = '';
+      continue;
+    }
+    // Track nested delimiters & punctuators for accurate regex vs division
+    if (ch === 40) { // `(`
+      parenCtrlStack.push(prevWasControlKw);
+      canStartRegex = true;
+      prevTokenVal = '(';
+    } else if (ch === 41) { // `)`
+      canStartRegex = Boolean(parenCtrlStack.length > 0 ? parenCtrlStack.pop() : false);
+      prevTokenVal = ')';
+    } else if (ch === 123) { // `{`
+      const isBlock =
+        prevTokenType === 'start' ||
+        (prevTokenType === 'punct' && (prevTokenVal === ')' || prevTokenVal === '=>' || prevTokenVal === ';' || prevTokenVal === '}')) ||
+        (prevTokenType === 'keyword' && (prevTokenVal === 'else' || prevTokenVal === 'do')) ||
+        (prevTokenType === 'ident' && !EXPR_START_KEYWORDS.has(prevTokenVal));
+      braceBlockStack.push(isBlock);
+      canStartRegex = true;
+      prevTokenVal = '{';
+    } else if (ch === 125) { // `}`
+      canStartRegex = Boolean(braceBlockStack.length > 0 ? braceBlockStack.pop() : false);
+      prevTokenVal = '}';
+    } else if (ch === 93) { // `]`
+      canStartRegex = false;
+      prevTokenVal = ']';
+    } else if (ch === 46) { // `.`
+      prevWasDot = true;
+      canStartRegex = false;
+      prevWasControlKw = false;
+      prevTokenType = 'punct';
+      prevTokenVal = '.';
+      p++;
+      continue;
+    } else if (ch === 63 && p + 1 < len && src.charCodeAt(p + 1) === 46) { // `?.`
+      prevWasDot = true;
+      canStartRegex = false;
+      prevWasControlKw = false;
+      prevTokenType = 'punct';
+      prevTokenVal = '?.';
+      p += 2;
+      continue;
+    } else if ((ch === 43 || ch === 45) && p + 1 < len && src.charCodeAt(p + 1) === ch) { // `++` / `--`
+      canStartRegex = false;
+      prevWasDot = false;
+      prevWasControlKw = false;
+      prevTokenType = 'punct';
+      prevTokenVal = ch === 43 ? '++' : '--';
+      p += 2;
+      continue;
+    } else if (ch === 33) { // `!` (postfix non-null if !canStartRegex)
+      prevTokenVal = '!';
+      // Leave canStartRegex unchanged: prefix `!` keeps true, postfix `!` keeps false
+    } else {
+      canStartRegex = true;
+      prevTokenVal = src[p];
+    }
+    prevWasDot = false;
+    prevWasControlKw = false;
+    prevTokenType = 'punct';
     p++;
   }
   return -1;
@@ -451,15 +641,114 @@ const STATEMENT_START_KEYWORDS = new Set([
 ]);
 
 /**
- * Bounded lookahead determining whether `<` at `ltPos` (in an expression-start position)
- * begins a TypeScript generic parameter list (`<T,>(x: T) => ...`, `<T extends Foo>(...) => ...`,
- * `<T = any>(...) => ...`, `<const T>(...) => ...`, or type-level `<T>(x: T) => R`)
- * rather than a JSX element (`<div>...</div>`, `<RcButton />`).
+ * Scan forward from `startPos` (inside a candidate `<tagName>...</tagName>` body) to determine
+ * whether a matching JSX closing tag `</tagName>` exists at nesting depth 0 before an unmatched `}`.
+ * Tracks nested `<tagName ...>` / `</tagName>` pairs and skips balanced `{...}` JSX expression containers.
  * @param {string} src
- * @param {number} ltPos
+ * @param {number} startPos
+ * @param {string} tagName
  * @returns {boolean}
  */
-function isTsGenericTypeParams(src, ltPos) {
+function hasMatchingJsxCloseTag(src, startPos, tagName) {
+  const len = src.length;
+  let k = startPos;
+  let tagDepth = 1;
+
+  while (k < len) {
+    const ch = src.charCodeAt(k);
+    if (ch === 123) { // `{` — balanced JSX expression container
+      const afterBrace = scanBalanced(src, k, 123, 125);
+      if (afterBrace === -1) return false;
+      k = afterBrace;
+      continue;
+    }
+    if (ch === 125) { // unmatched `}` — invalid in JSX text, means we exited an enclosing JS block
+      return false;
+    }
+    if (ch === 60) { // `<`
+      if (matchesJsxCloseTag(src, k, tagName)) {
+        // Compute end of closing tag to ignore quoted literal strings like `'</Box>'`
+        const closeEnd = src.indexOf('>', k) + 1;
+        const prevCh = k > 0 ? src.charCodeAt(k - 1) : -1;
+        const nextCh = closeEnd < len ? src.charCodeAt(closeEnd) : -1;
+        const isQuotedLiteral =
+          (prevCh === 39 || prevCh === 34 || prevCh === 96) && nextCh === prevCh;
+        if (!isQuotedLiteral) {
+          tagDepth--;
+          if (tagDepth === 0) return true;
+        }
+        k = closeEnd > k ? closeEnd : k + 1;
+        continue;
+      }
+      // Check for nested opening `<tagName ...>` (skipping self-closing `<tagName ... />`)
+      const afterLt = skipWsAndComments(src, k + 1);
+      if (src.startsWith(tagName, afterLt)) {
+        const nameEnd = afterLt + tagName.length;
+        const afterName = nameEnd < len ? src.charCodeAt(nameEnd) : -1;
+        if (afterName !== -1 && !isJsxNamePart(afterName) && afterName !== 46) {
+          let p = nameEnd;
+          let closedOpen = false;
+          let selfClosing = false;
+          let lastNonWs = -1;
+          while (p < len) {
+            const c = src.charCodeAt(p);
+            if (isWhitespace(c)) { p++; continue; }
+            if (c === 34 || c === 39) {
+              const closeQ = src.indexOf(src[p], p + 1);
+              if (closeQ === -1) break;
+              p = closeQ + 1;
+              lastNonWs = c;
+              continue;
+            }
+            if (c === 123) {
+              const afterExpr = scanBalanced(src, p, 123, 125);
+              if (afterExpr === -1) break;
+              p = afterExpr;
+              lastNonWs = 125;
+              continue;
+            }
+            if (c === 60 && p === skipWsAndComments(src, nameEnd)) {
+              const afterArgs = scanBalanced(src, p, 60, 62);
+              if (afterArgs === -1) break;
+              p = afterArgs;
+              lastNonWs = 62;
+              continue;
+            }
+            if (c === 62) { // `>`
+              closedOpen = true;
+              selfClosing = lastNonWs === 47;
+              p++;
+              break;
+            }
+            if (c === 59 || c === 125) break; // not a valid JSX opening tag
+            lastNonWs = c;
+            p++;
+          }
+          if (closedOpen) {
+            if (!selfClosing) tagDepth++;
+            k = p;
+            continue;
+          }
+        }
+      }
+    }
+    k++;
+  }
+  return false;
+}
+
+/**
+ * Bounded lookahead determining whether `<` at `ltPos` (in an expression-start position)
+ * begins a TypeScript generic parameter list (`<T,>(x: T) => ...`, `<T extends Foo>(...) => ...`,
+ * `<T = any>(...) => ...`, `<const T>(...) => ...`, generic method `<T>(...) { ... }` in method-name
+ * position, or type-level `<T>(x: T) => R`) rather than a JSX element (`<div>...</div>`, `<RcButton />`).
+ * @param {string} src
+ * @param {number} ltPos
+ * @param {{ allowMethodDef?: boolean }} [options]
+ * @returns {boolean}
+ */
+function isTsGenericTypeParams(src, ltPos, options = {}) {
+  const allowMethodDef = Boolean(options.allowMethodDef);
   const len = src.length;
   let p = skipWsAndComments(src, ltPos + 1);
   if (p >= len) return false;
@@ -563,7 +852,7 @@ function isTsGenericTypeParams(src, ltPos) {
   }
 
   // `p` is now right after the closing `>` of `<...>`.
-  // A TS generic arrow function / generic function type MUST be followed by `(...) ... =>`.
+  // A TS generic arrow function / function type / generic method MUST be followed by `(...)`.
   const afterGt = skipWsAndComments(src, p);
   if (afterGt >= len || src.charCodeAt(afterGt) !== 40) { // `(`
     return false;
@@ -576,25 +865,41 @@ function isTsGenericTypeParams(src, ltPos) {
   let foundFnSignature = false;
   let signatureEnd = -1;
   let matchedViaArrow = false;
+  let matchedViaMethodBody = false;
 
   if (src.startsWith('=>', q)) {
     foundFnSignature = true;
     matchedViaArrow = true;
     signatureEnd = q + 2;
+  } else if (allowMethodDef && q < len && src.charCodeAt(q) === 123) {
+    // Generic method definition without explicit return type: `delete<T>(id: string) { ... }`
+    foundFnSignature = true;
+    matchedViaMethodBody = true;
+    signatureEnd = q;
   } else if (q < len && src.charCodeAt(q) === 58) {
-    // Optional return type annotation `: ReturnType =>` OR interface call signature `<T>(x: T): T;`
+    // Optional return type annotation `: ReturnType =>`, `: ReturnType {` (method), or `: ReturnType;` (call/method sig)
     q = skipWsAndComments(src, q + 1);
     let angleDepth = 0;
     let parenDepth = 0;
     let braceDepth = 0;
     let bracketDepth = 0;
+    let sawTypeToken = false;
+    let prevNonWsCode = 58; // `:`
     while (q < len) {
       const ch = src.charCodeAt(q);
+      if (isWhitespace(ch)) {
+        q++;
+        continue;
+      }
       if (ch === 34 || ch === 39) {
+        sawTypeToken = true;
+        prevNonWsCode = ch;
         q = skipString(src, q);
         continue;
       }
       if (ch === 96) {
+        sawTypeToken = true;
+        prevNonWsCode = ch;
         q = skipTemplateLiteral(src, q);
         continue;
       }
@@ -609,13 +914,31 @@ function isTsGenericTypeParams(src, ltPos) {
           signatureEnd = q + 2;
           break;
         }
+        if (
+          allowMethodDef &&
+          ch === 123 &&
+          sawTypeToken &&
+          prevNonWsCode !== 38 && // `&` intersection type literal
+          prevNonWsCode !== 124 && // `|` union type literal
+          prevNonWsCode !== 58 && // `:`
+          prevNonWsCode !== 61 && // `=`
+          prevNonWsCode !== 63 // `?`
+        ) {
+          // Generic method definition with return type: `delete<T>(id: string): Promise<T> { ... }`
+          foundFnSignature = true;
+          matchedViaMethodBody = true;
+          signatureEnd = q;
+          break;
+        }
         if (ch === 59 || ch === 125) {
-          // Call signature inside interface/type literal: `<T>(x: T): ReturnType;`
+          // Call/method signature inside interface/type literal: `<T>(x: T): ReturnType;`
           foundFnSignature = true;
           signatureEnd = q + 1;
           break;
         }
       }
+      sawTypeToken = true;
+      prevNonWsCode = ch;
       if (ch === 60) angleDepth++;
       else if (ch === 62) {
         if (q > 0 && src.charCodeAt(q - 1) === 61) { // `=>` inside nested fn type
@@ -636,15 +959,25 @@ function isTsGenericTypeParams(src, ltPos) {
   if (!foundFnSignature) return false;
 
   // If we have an explicit TS generic marker (`<T,>`, `<T, U>`, `<T extends ...>`, `<T = ...>`, `<const T>`),
-  // it is unequivocally a TS generic arrow/function type.
+  // it is unequivocally a TS generic arrow/function/method.
   if (hasTsMarker) return true;
+
+  // Single bare `<Ident>(...) { ... }` in method-name position:
+  // confirm it is not JSX like `<Tag>(x) {y}</Tag>`.
+  if (matchedViaMethodBody) {
+    return !hasMatchingJsxCloseTag(src, signatureEnd, singleIdent);
+  }
 
   // Single bare `<Ident>(...) =>` or `<Ident>(...): ReturnType;`:
   // Distinguish type-level `<Box>(x: Box) => Box` (even if `<Box>...</Box>` appears later in the file!)
-  // from immediate JSX text like `<code>(x: number) => void</code>` or `<div>(x) => y</div >`.
+  // from JSX text like `<code>(a) => a, b</code>`, `<code>(a) => a; b</code>`, `<code>(a) => a = 1</code>`,
+  // or `<div>(x) => y</div >`.
   if (!matchedViaArrow) {
-    const afterCallSig = skipWsAndComments(src, signatureEnd);
-    return !matchesJsxCloseTag(src, afterCallSig, singleIdent);
+    return !hasMatchingJsxCloseTag(src, signatureEnd, singleIdent);
+  }
+
+  if (hasMatchingJsxCloseTag(src, signatureEnd, singleIdent)) {
+    return false;
   }
 
   // Scan the immediate return type/body expression after `=>` up to the first statement/type boundary.
@@ -840,17 +1173,23 @@ class TsxTransformer {
     let sawLineBreak = false;
     let lastNonWsWasLineComment = false;
 
-    /** @type {{ type: string, value: string, parenWasControl?: boolean, braceWasBlock?: boolean }} */
+    /** @type {{ type: string, value: string, parenWasControl?: boolean, braceWasBlock?: boolean, colonIsLabel?: boolean, isLabelCandidate?: boolean, maybeMethodName?: boolean }} */
     let prev = { type: 'start', value: '' };
 
     /** @type {Array<{ isControl: boolean, isForHeader: boolean, sawSemi: boolean }>} */
     const parenStack = [];
-    /** @type {boolean[]} */
-    const braceIsBlockStack = [];
+    /** @type {Array<{ isBlock: boolean, kind: 'block' | 'class' | 'object', parenDepth: number, bracketDepth: number, inCase: boolean, ternaryDepth: number }>} */
+    const braceStack = [];
+    const rootFrame = { isBlock: true, kind: /** @type {'block'} */ ('block'), parenDepth: 0, bracketDepth: 0, inCase: false, ternaryDepth: 0 };
+    /** @type {Array<{ parenDepth: number, bracketDepth: number }>} */
+    const pendingClassHeaders = [];
     /** @type {number[]} */
     const templateBraceDepthStack = [];
     let braceDepth = 0;
+    let bracketDepth = 0;
     let prevWasFor = false;
+
+    const currentFrame = () => (braceStack.length > 0 ? braceStack[braceStack.length - 1] : rootFrame);
 
     const canStartExpr = () => {
       if (prev.type === 'start') return true;
@@ -961,7 +1300,8 @@ class TsxTransformer {
           out += scanTemplateRemainder();
         } else {
           if (braceDepth > 0) braceDepth--;
-          const wasBlock = braceIsBlockStack.length > 0 ? braceIsBlockStack.pop() : true;
+          const frame = braceStack.length > 0 ? braceStack.pop() : null;
+          const wasBlock = frame ? frame.isBlock : true;
           prev = { type: 'punct', value: '}', braceWasBlock: wasBlock };
         }
         prevWasFor = false;
@@ -975,12 +1315,37 @@ class TsxTransformer {
       // Opening `{`
       if (ch === 123) {
         hasTokens = true;
+        const topClass = pendingClassHeaders.length > 0 ? pendingClassHeaders[pendingClassHeaders.length - 1] : null;
+        const isClassBody = Boolean(
+          topClass &&
+          topClass.parenDepth === parenStack.length &&
+          topClass.bracketDepth === bracketDepth &&
+          (prev.type === 'ident' || (prev.type === 'punct' && (prev.value === ')' || prev.value === '>')))
+        );
+        if (isClassBody) {
+          pendingClassHeaders.pop();
+        }
         const isBlock =
+          isClassBody ||
           prev.type === 'start' ||
-          (prev.type === 'punct' && (prev.value === ')' || prev.value === '=>' || prev.value === ';' || prev.value === '}')) ||
+          (prev.type === 'punct' && (
+            prev.value === ')' ||
+            prev.value === '=>' ||
+            prev.value === ';' ||
+            prev.value === '}' ||
+            (prev.value === ':' && Boolean(prev.colonIsLabel))
+          )) ||
           (prev.type === 'keyword' && (prev.value === 'else' || prev.value === 'do')) ||
           (prev.type === 'ident' && !EXPR_START_KEYWORDS.has(prev.value));
-        braceIsBlockStack.push(isBlock);
+        const kind = isClassBody ? 'class' : (isBlock ? 'block' : 'object');
+        braceStack.push({
+          isBlock,
+          kind,
+          parenDepth: parenStack.length,
+          bracketDepth,
+          inCase: false,
+          ternaryDepth: 0,
+        });
         braceDepth++;
         this.pos++;
         out += '{';
@@ -1046,7 +1411,11 @@ class TsxTransformer {
         const afterLt = skipWsAndComments(src, this.pos + 1);
         const nextChar = afterLt < len ? src.charCodeAt(afterLt) : -1;
         const looksLikeJsxStart = nextChar === 62 || isIdentStart(nextChar); // `<>`, `< >`, or `<Ident`
-        if (looksLikeJsxStart && !isTsGenericTypeParams(src, this.pos)) {
+        const curFrame = currentFrame();
+        const allowMethodDef =
+          prev.type === 'keyword' &&
+          (Boolean(prev.maybeMethodName) || curFrame.kind === 'class' || curFrame.kind === 'object');
+        if (looksLikeJsxStart && !isTsGenericTypeParams(src, this.pos, { allowMethodDef })) {
           hasTokens = true;
           out += this.parseJsxElement();
           prev = { type: 'ident', value: this.factory };
@@ -1085,6 +1454,11 @@ class TsxTransformer {
         out += word;
         const isPropAccess = prev.type === 'punct' && (prev.value === '.' || prev.value === '?.');
         const topParen = parenStack.length > 0 ? parenStack[parenStack.length - 1] : null;
+        const frame = currentFrame();
+        const atFrameTop = parenStack.length === frame.parenDepth && bracketDepth === frame.bracketDepth;
+        const nextNonWsIdx = skipWsAndComments(src, this.pos);
+        const nextNonWsCode = nextNonWsIdx < len ? src.charCodeAt(nextNonWsIdx) : -1;
+
         const isContextualOf =
           !isPropAccess &&
           word === 'of' &&
@@ -1096,10 +1470,90 @@ class TsxTransformer {
         } else {
           prevWasFor = false;
         }
-        if (isContextualOf || (!isPropAccess && (EXPR_START_KEYWORDS.has(word) || CONTROL_PAREN_KEYWORDS.has(word)))) {
-          prev = { type: 'keyword', value: word };
+
+        // Detect `class` declaration/expression headers so class bodies track member-name position
+        if (!isPropAccess && word === 'class' && (nextNonWsCode === 123 || isIdentStart(nextNonWsCode))) {
+          pendingClassHeaders.push({ parenDepth: parenStack.length, bracketDepth });
+        }
+
+        // Detect keyword used as a class/object method or property name (e.g. `delete<T>(...) {}`, `async delete<T>(...) {}`)
+        const isAfterMemberModifier =
+          !isPropAccess &&
+          !tokenHadLeadingLineBreak &&
+          prev.type === 'ident' &&
+          METHOD_MODIFIER_KEYWORDS.has(prev.value);
+        const isMemberDeclPos =
+          !isPropAccess &&
+          atFrameTop &&
+          (
+            (frame.kind === 'class' && (
+              (prev.type === 'punct' && (prev.value === '{' || prev.value === ';' || prev.value === '}' || prev.value === '*' || prev.value === ')')) ||
+              isAfterMemberModifier ||
+              (tokenHadLeadingLineBreak && (prev.type === 'ident' || prev.type === 'number' || prev.type === 'string' || prev.type === 'template' || prev.type === 'regex' || prev.type === 'postfix-bang' || (prev.type === 'punct' && prev.value === ']')))
+            )) ||
+            (frame.kind === 'object' && (
+              (prev.type === 'punct' && (prev.value === '{' || prev.value === ',' || prev.value === ';' || prev.value === '*')) ||
+              isAfterMemberModifier
+            ))
+          );
+        const followedByMemberSyntax =
+          nextNonWsCode === 60 || // `<` generic method
+          nextNonWsCode === 40 || // `(` method
+          nextNonWsCode === 58 || // `:` prop / type
+          nextNonWsCode === 63 || // `?` optional member
+          nextNonWsCode === 33 || // `!` definite assignment
+          nextNonWsCode === 61 || // `=` class field
+          nextNonWsCode === 59;   // `;` field decl
+        const isMethodOrMemberName =
+          (isMemberDeclPos && followedByMemberSyntax) ||
+          (isAfterMemberModifier && (
+            nextNonWsCode === 60 ||
+            nextNonWsCode === 40 ||
+            (word !== 'in' && word !== 'instanceof' && word !== 'extends')
+          ));
+
+        const isAtStatementStart =
+          !isPropAccess &&
+          frame.isBlock &&
+          frame.kind !== 'class' &&
+          atFrameTop &&
+          frame.ternaryDepth === 0 &&
+          (
+            prev.type === 'start' ||
+            (prev.type === 'punct' && (
+              prev.value === ';' ||
+              prev.value === '{' ||
+              (prev.value === '}' && Boolean(prev.braceWasBlock)) ||
+              (prev.value === ')' && Boolean(prev.parenWasControl)) ||
+              (prev.value === ':' && Boolean(prev.colonIsLabel))
+            )) ||
+            (prev.type === 'keyword' && (prev.value === 'else' || prev.value === 'do')) ||
+            (tokenHadLeadingLineBreak && (
+              (prev.type === 'ident' && !DECL_KEYWORDS.has(prev.value)) ||
+              prev.type === 'number' ||
+              prev.type === 'string' ||
+              prev.type === 'template' ||
+              prev.type === 'regex' ||
+              prev.type === 'postfix-bang' ||
+              (prev.type === 'punct' && (prev.value === ')' || prev.value === ']' || prev.value === '++' || prev.value === '--'))
+            ))
+          );
+
+        if (!isPropAccess && !isMethodOrMemberName && word === 'case' && frame.isBlock && atFrameTop) {
+          frame.inCase = true;
+        }
+
+        if (
+          !isMethodOrMemberName &&
+          (isContextualOf || (!isPropAccess && (EXPR_START_KEYWORDS.has(word) || CONTROL_PAREN_KEYWORDS.has(word))))
+        ) {
+          prev = { type: 'keyword', value: word, maybeMethodName: isMemberDeclPos };
         } else {
-          prev = { type: 'ident', value: word };
+          prev = {
+            type: 'ident',
+            value: word,
+            isLabelCandidate: isAtStatementStart && !DECL_KEYWORDS.has(word),
+          };
         }
         continue;
       }
@@ -1125,15 +1579,47 @@ class TsxTransformer {
       // Single-character punctuator
       const single = src[this.pos++];
       out += single;
+      const frame = currentFrame();
+      const atFrameTop = parenStack.length === frame.parenDepth && bracketDepth === frame.bracketDepth;
       if (single === '(') {
         const isControl = prevWasFor || (prev.type === 'keyword' && CONTROL_PAREN_KEYWORDS.has(prev.value));
         parenStack.push({ isControl, isForHeader: prevWasFor, sawSemi: false });
         prevWasFor = false;
         prev = { type: 'punct', value: '(' };
       } else if (single === ')') {
-        const frame = parenStack.length > 0 ? parenStack.pop() : null;
+        const parenFrame = parenStack.length > 0 ? parenStack.pop() : null;
         prevWasFor = false;
-        prev = { type: 'punct', value: ')', parenWasControl: Boolean(frame?.isControl) };
+        prev = { type: 'punct', value: ')', parenWasControl: Boolean(parenFrame?.isControl) };
+      } else if (single === '[') {
+        bracketDepth++;
+        prevWasFor = false;
+        prev = { type: 'punct', value: '[' };
+      } else if (single === ']') {
+        if (bracketDepth > 0) bracketDepth--;
+        prevWasFor = false;
+        prev = { type: 'punct', value: ']' };
+      } else if (single === '?') {
+        if (atFrameTop && this.pos < len && src.charCodeAt(this.pos) !== 58) { // ignore TS optional `?:`
+          frame.ternaryDepth++;
+        }
+        prevWasFor = false;
+        prev = { type: 'punct', value: '?' };
+      } else if (single === ':') {
+        let colonIsLabel = false;
+        if (atFrameTop) {
+          if (frame.ternaryDepth > 0) {
+            frame.ternaryDepth--;
+          } else if (frame.isBlock && frame.kind !== 'class') {
+            if (frame.inCase) {
+              frame.inCase = false;
+              colonIsLabel = true;
+            } else if ((prev.type === 'keyword' && prev.value === 'default') || Boolean(prev.isLabelCandidate)) {
+              colonIsLabel = true;
+            }
+          }
+        }
+        prevWasFor = false;
+        prev = { type: 'punct', value: ':', colonIsLabel };
       } else if (single === '!') {
         prevWasFor = false;
         // Distinguish TypeScript postfix non-null assertion (`o.fn!<T>(1)`, `a! < b`, `a! / b`)
@@ -1144,8 +1630,14 @@ class TsxTransformer {
           prev = { type: 'punct', value: '!' };
         }
       } else {
-        if (single === ';' && parenStack.length > 0 && parenStack[parenStack.length - 1].isForHeader) {
-          parenStack[parenStack.length - 1].sawSemi = true;
+        if (single === ';') {
+          if (parenStack.length > 0 && parenStack[parenStack.length - 1].isForHeader) {
+            parenStack[parenStack.length - 1].sawSemi = true;
+          }
+          if (atFrameTop) {
+            frame.ternaryDepth = 0;
+            frame.inCase = false;
+          }
         }
         prevWasFor = false;
         prev = { type: 'punct', value: single };
@@ -1213,11 +1705,12 @@ class TsxTransformer {
 
     const tagName = this.parseJsxTagName();
 
-    // Optional TS generic type arguments on component tag: `<RcTable<Order> ... />`
-    if (this.pos < this.len && this.src.charCodeAt(this.pos) === 60) {
-      const afterTypeArgs = scanBalanced(this.src, this.pos, 60, 62);
+    // Optional TS generic type arguments on component tag: `<RcTable<Order> ... />` or `<RcTable <Order> ... />`
+    const peekTypeArgs = skipWsAndComments(this.src, this.pos);
+    if (peekTypeArgs < this.len && this.src.charCodeAt(peekTypeArgs) === 60) {
+      const afterTypeArgs = scanBalanced(this.src, peekTypeArgs, 60, 62);
       if (afterTypeArgs === -1) {
-        this.syntaxError(`Unterminated type arguments on <${tagName}>`, this.pos);
+        this.syntaxError(`Unterminated type arguments on <${tagName}>`, peekTypeArgs);
       }
       this.pos = afterTypeArgs;
     }
@@ -1226,9 +1719,11 @@ class TsxTransformer {
 
     this.usesH = true;
     const isIntrinsic =
-      !tagName.includes('.') &&
-      tagName.charCodeAt(0) >= 97 &&
-      tagName.charCodeAt(0) <= 122;
+      tagName.includes(':') ||
+      tagName.includes('-') ||
+      (!tagName.includes('.') &&
+        tagName.charCodeAt(0) >= 97 &&
+        tagName.charCodeAt(0) <= 122);
     const tagExpr = isIntrinsic ? JSON.stringify(tagName) : tagName;
 
     if (selfClosing) {
@@ -1500,17 +1995,21 @@ export function hasCodeDecorator(source) {
 
   const len = source.length;
   let p = 0;
-  /** @type {{ type: string, value: string, parenWasControl?: boolean }} */
+  /** @type {{ type: string, value: string, parenWasControl?: boolean, colonIsLabel?: boolean, isLabelCandidate?: boolean }} */
   let prev = { type: 'start', value: '' };
   /** @type {Array<{ isControl: boolean, isForHeader: boolean, sawSemi: boolean }>} */
   const parenStack = [];
-  /** @type {boolean[]} */
-  const braceIsBlock = [];
+  /** @type {Array<{ isBlock: boolean, parenDepth: number, bracketDepth: number, inCase: boolean, ternaryDepth: number }>} */
+  const braceFrames = [];
+  const rootFrame = { isBlock: true, parenDepth: 0, bracketDepth: 0, inCase: false, ternaryDepth: 0 };
   /** @type {number[]} */
   const tplBraceStack = [];
   let braceDepth = 0;
+  let bracketDepth = 0;
   let sawLineBreak = false;
   let prevWasFor = false;
+
+  const currentFrame = () => (braceFrames.length > 0 ? braceFrames[braceFrames.length - 1] : rootFrame);
 
   const canStartRegex = () => {
     if (prev.type === 'start') return true;
@@ -1602,10 +2101,22 @@ export function hasCodeDecorator(source) {
     if (ch === 123) {
       const isBlock =
         prev.type === 'start' ||
-        (prev.type === 'punct' && (prev.value === ')' || prev.value === '=>' || prev.value === ';' || prev.value === '}')) ||
+        (prev.type === 'punct' && (
+          prev.value === ')' ||
+          prev.value === '=>' ||
+          prev.value === ';' ||
+          prev.value === '}' ||
+          (prev.value === ':' && Boolean(prev.colonIsLabel))
+        )) ||
         (prev.type === 'keyword' && (prev.value === 'else' || prev.value === 'do')) ||
         (prev.type === 'ident' && !EXPR_START_KEYWORDS.has(prev.value));
-      braceIsBlock.push(isBlock);
+      braceFrames.push({
+        isBlock,
+        parenDepth: parenStack.length,
+        bracketDepth,
+        inCase: false,
+        ternaryDepth: 0,
+      });
       braceDepth++;
       p++;
       prev = { type: 'punct', value: '{' };
@@ -1619,7 +2130,8 @@ export function hasCodeDecorator(source) {
         scanTemplateText();
       } else {
         if (braceDepth > 0) braceDepth--;
-        const wasBlock = braceIsBlock.length > 0 ? braceIsBlock.pop() : true;
+        const closedFrame = braceFrames.length > 0 ? braceFrames.pop() : null;
+        const wasBlock = closedFrame ? closedFrame.isBlock : true;
         prev = { type: 'punct', value: '}', parenWasControl: wasBlock };
       }
       continue;
@@ -1631,6 +2143,8 @@ export function hasCodeDecorator(source) {
       const word = source.slice(start, p);
       const isPropAccess = prev.type === 'punct' && (prev.value === '.' || prev.value === '?.');
       const topParen = parenStack.length > 0 ? parenStack[parenStack.length - 1] : null;
+      const frame = currentFrame();
+      const atFrameTop = parenStack.length === frame.parenDepth && bracketDepth === frame.bracketDepth;
       const isContextualOf =
         !isPropAccess &&
         word === 'of' &&
@@ -1638,10 +2152,38 @@ export function hasCodeDecorator(source) {
       if (!isPropAccess && word === 'for') prevWasFor = true;
       else if (!isPropAccess && word === 'await' && prevWasFor) prevWasFor = true;
       else prevWasFor = false;
+      const isAtStatementStart =
+        !isPropAccess &&
+        frame.isBlock &&
+        atFrameTop &&
+        frame.ternaryDepth === 0 &&
+        (
+          prev.type === 'start' ||
+          (prev.type === 'punct' && (
+            prev.value === ';' ||
+            prev.value === '{' ||
+            (prev.value === '}' && Boolean(prev.parenWasControl)) ||
+            (prev.value === ')' && Boolean(prev.parenWasControl)) ||
+            (prev.value === ':' && Boolean(prev.colonIsLabel))
+          )) ||
+          (prev.type === 'keyword' && (prev.value === 'else' || prev.value === 'do')) ||
+          (hadLineBreak && (
+            (prev.type === 'ident' && !DECL_KEYWORDS.has(prev.value)) ||
+            prev.type === 'number' ||
+            prev.type === 'string' ||
+            prev.type === 'template' ||
+            prev.type === 'regex' ||
+            prev.type === 'postfix-bang' ||
+            (prev.type === 'punct' && (prev.value === ')' || prev.value === ']' || prev.value === '++' || prev.value === '--'))
+          ))
+        );
+      if (!isPropAccess && word === 'case' && frame.isBlock && atFrameTop) {
+        frame.inCase = true;
+      }
       if (isContextualOf || (!isPropAccess && (EXPR_START_KEYWORDS.has(word) || CONTROL_PAREN_KEYWORDS.has(word)))) {
         prev = { type: 'keyword', value: word };
       } else {
-        prev = { type: 'ident', value: word };
+        prev = { type: 'ident', value: word, isLabelCandidate: isAtStatementStart && !DECL_KEYWORDS.has(word) };
       }
       continue;
     }
@@ -1667,21 +2209,59 @@ export function hasCodeDecorator(source) {
       continue;
     }
     const sym = source[p++];
+    const frame = currentFrame();
+    const atFrameTop = parenStack.length === frame.parenDepth && bracketDepth === frame.bracketDepth;
     if (sym === '(') {
       const isControl = prevWasFor || (prev.type === 'keyword' && CONTROL_PAREN_KEYWORDS.has(prev.value));
       parenStack.push({ isControl, isForHeader: prevWasFor, sawSemi: false });
       prevWasFor = false;
       prev = { type: 'punct', value: '(' };
     } else if (sym === ')') {
-      const frame = parenStack.length > 0 ? parenStack.pop() : null;
+      const parenFrame = parenStack.length > 0 ? parenStack.pop() : null;
       prevWasFor = false;
-      prev = { type: 'punct', value: ')', parenWasControl: Boolean(frame?.isControl) };
+      prev = { type: 'punct', value: ')', parenWasControl: Boolean(parenFrame?.isControl) };
+    } else if (sym === '[') {
+      bracketDepth++;
+      prevWasFor = false;
+      prev = { type: 'punct', value: '[' };
+    } else if (sym === ']') {
+      if (bracketDepth > 0) bracketDepth--;
+      prevWasFor = false;
+      prev = { type: 'punct', value: ']' };
+    } else if (sym === '?') {
+      if (atFrameTop && p < len && source.charCodeAt(p) !== 58) {
+        frame.ternaryDepth++;
+      }
+      prevWasFor = false;
+      prev = { type: 'punct', value: '?' };
+    } else if (sym === ':') {
+      let colonIsLabel = false;
+      if (atFrameTop) {
+        if (frame.ternaryDepth > 0) {
+          frame.ternaryDepth--;
+        } else if (frame.isBlock) {
+          if (frame.inCase) {
+            frame.inCase = false;
+            colonIsLabel = true;
+          } else if ((prev.type === 'keyword' && prev.value === 'default') || Boolean(prev.isLabelCandidate)) {
+            colonIsLabel = true;
+          }
+        }
+      }
+      prevWasFor = false;
+      prev = { type: 'punct', value: ':', colonIsLabel };
     } else if (sym === '!' && !hadLineBreak && !canStartRegex()) {
       prevWasFor = false;
       prev = { type: 'postfix-bang', value: '!' };
     } else {
-      if (sym === ';' && parenStack.length > 0 && parenStack[parenStack.length - 1].isForHeader) {
-        parenStack[parenStack.length - 1].sawSemi = true;
+      if (sym === ';') {
+        if (parenStack.length > 0 && parenStack[parenStack.length - 1].isForHeader) {
+          parenStack[parenStack.length - 1].sawSemi = true;
+        }
+        if (atFrameTop) {
+          frame.ternaryDepth = 0;
+          frame.inCase = false;
+        }
       }
       prevWasFor = false;
       prev = { type: 'punct', value: sym };
@@ -1894,12 +2474,15 @@ export function collectTopLevelBindings(jsCode) {
   const tplStack = [];
   /** @type {Array<{ isControl: boolean, isForHeader: boolean, sawSemi: boolean }>} */
   const parenStack = [];
-  /** @type {boolean[]} */
-  const braceIsBlock = [];
-  /** @type {{ type: string, value: string, parenWasControl?: boolean }} */
+  /** @type {Array<{ isBlock: boolean, parenDepth: number, bracketDepth: number, inCase: boolean, ternaryDepth: number }>} */
+  const braceFrames = [];
+  const rootFrame = { isBlock: true, parenDepth: 0, bracketDepth: 0, inCase: false, ternaryDepth: 0 };
+  /** @type {{ type: string, value: string, parenWasControl?: boolean, colonIsLabel?: boolean, isLabelCandidate?: boolean }} */
   let prev = { type: 'start', value: '' };
   let sawLineBreak = false;
   let prevWasFor = false;
+
+  const currentFrame = () => (braceFrames.length > 0 ? braceFrames[braceFrames.length - 1] : rootFrame);
 
   const canStartRegex = () => {
     if (prev.type === 'start') return true;
@@ -2019,11 +2602,23 @@ export function collectTopLevelBindings(jsCode) {
     if (ch === 123) {
       const isBlock =
         prev.type === 'start' ||
-        (prev.type === 'punct' && (prev.value === ')' || prev.value === '=>' || prev.value === ';' || prev.value === '}')) ||
+        (prev.type === 'punct' && (
+          prev.value === ')' ||
+          prev.value === '=>' ||
+          prev.value === ';' ||
+          prev.value === '}' ||
+          (prev.value === ':' && Boolean(prev.colonIsLabel))
+        )) ||
         (prev.type === 'keyword' && (prev.value === 'else' || prev.value === 'do')) ||
         (prev.type === 'ident' && !EXPR_START_KEYWORDS.has(prev.value));
       tokens.push({ type: 'punct', value: '{', braceDepth, parenDepth, bracketDepth, line });
-      braceIsBlock.push(isBlock);
+      braceFrames.push({
+        isBlock,
+        parenDepth: parenStack.length,
+        bracketDepth,
+        inCase: false,
+        ternaryDepth: 0,
+      });
       braceDepth++;
       pos++;
       prev = { type: 'punct', value: '{' };
@@ -2037,7 +2632,8 @@ export function collectTopLevelBindings(jsCode) {
         scanTemplateChunk();
       } else {
         if (braceDepth > 0) braceDepth--;
-        const wasBlock = braceIsBlock.length > 0 ? braceIsBlock.pop() : true;
+        const closedFrame = braceFrames.length > 0 ? braceFrames.pop() : null;
+        const wasBlock = closedFrame ? closedFrame.isBlock : true;
         tokens.push({ type: 'punct', value: '}', braceDepth, parenDepth, bracketDepth, line });
         prev = { type: 'punct', value: '}', parenWasControl: wasBlock };
       }
@@ -2051,6 +2647,8 @@ export function collectTopLevelBindings(jsCode) {
       tokens.push({ type: 'ident', value: word, braceDepth, parenDepth, bracketDepth, line });
       const isPropAccess = prev.type === 'punct' && (prev.value === '.' || prev.value === '?.');
       const topParen = parenStack.length > 0 ? parenStack[parenStack.length - 1] : null;
+      const frame = currentFrame();
+      const atFrameTop = parenStack.length === frame.parenDepth && bracketDepth === frame.bracketDepth;
       const isContextualOf =
         !isPropAccess &&
         word === 'of' &&
@@ -2058,10 +2656,38 @@ export function collectTopLevelBindings(jsCode) {
       if (!isPropAccess && word === 'for') prevWasFor = true;
       else if (!isPropAccess && word === 'await' && prevWasFor) prevWasFor = true;
       else prevWasFor = false;
+      const isAtStatementStart =
+        !isPropAccess &&
+        frame.isBlock &&
+        atFrameTop &&
+        frame.ternaryDepth === 0 &&
+        (
+          prev.type === 'start' ||
+          (prev.type === 'punct' && (
+            prev.value === ';' ||
+            prev.value === '{' ||
+            (prev.value === '}' && Boolean(prev.parenWasControl)) ||
+            (prev.value === ')' && Boolean(prev.parenWasControl)) ||
+            (prev.value === ':' && Boolean(prev.colonIsLabel))
+          )) ||
+          (prev.type === 'keyword' && (prev.value === 'else' || prev.value === 'do')) ||
+          (hadLineBreak && (
+            (prev.type === 'ident' && !DECL_KEYWORDS.has(prev.value)) ||
+            prev.type === 'number' ||
+            prev.type === 'string' ||
+            prev.type === 'template' ||
+            prev.type === 'regex' ||
+            prev.type === 'postfix-bang' ||
+            (prev.type === 'punct' && (prev.value === ')' || prev.value === ']' || prev.value === '++' || prev.value === '--'))
+          ))
+        );
+      if (!isPropAccess && word === 'case' && frame.isBlock && atFrameTop) {
+        frame.inCase = true;
+      }
       if (isContextualOf || (!isPropAccess && (EXPR_START_KEYWORDS.has(word) || CONTROL_PAREN_KEYWORDS.has(word)))) {
         prev = { type: 'keyword', value: word };
       } else {
-        prev = { type: 'ident', value: word };
+        prev = { type: 'ident', value: word, isLabelCandidate: isAtStatementStart && !DECL_KEYWORDS.has(word) };
       }
       continue;
     }
@@ -2090,6 +2716,8 @@ export function collectTopLevelBindings(jsCode) {
       continue;
     }
     const sym = jsCode[pos++];
+    const frame = currentFrame();
+    const atFrameTop = parenStack.length === frame.parenDepth && bracketDepth === frame.bracketDepth;
     if (sym === '(') {
       tokens.push({ type: 'punct', value: '(', braceDepth, parenDepth, bracketDepth, line });
       const isControl = prevWasFor || (prev.type === 'keyword' && CONTROL_PAREN_KEYWORDS.has(prev.value));
@@ -2100,9 +2728,9 @@ export function collectTopLevelBindings(jsCode) {
     } else if (sym === ')') {
       if (parenDepth > 0) parenDepth--;
       tokens.push({ type: 'punct', value: ')', braceDepth, parenDepth, bracketDepth, line });
-      const frame = parenStack.length > 0 ? parenStack.pop() : null;
+      const parenFrame = parenStack.length > 0 ? parenStack.pop() : null;
       prevWasFor = false;
-      prev = { type: 'punct', value: ')', parenWasControl: Boolean(frame?.isControl) };
+      prev = { type: 'punct', value: ')', parenWasControl: Boolean(parenFrame?.isControl) };
     } else if (sym === '[') {
       tokens.push({ type: 'punct', value: '[', braceDepth, parenDepth, bracketDepth, line });
       bracketDepth++;
@@ -2113,13 +2741,43 @@ export function collectTopLevelBindings(jsCode) {
       tokens.push({ type: 'punct', value: ']', braceDepth, parenDepth, bracketDepth, line });
       prevWasFor = false;
       prev = { type: 'punct', value: ']' };
+    } else if (sym === '?') {
+      tokens.push({ type: 'punct', value: '?', braceDepth, parenDepth, bracketDepth, line });
+      if (atFrameTop && pos < len && jsCode.charCodeAt(pos) !== 58) {
+        frame.ternaryDepth++;
+      }
+      prevWasFor = false;
+      prev = { type: 'punct', value: '?' };
+    } else if (sym === ':') {
+      tokens.push({ type: 'punct', value: ':', braceDepth, parenDepth, bracketDepth, line });
+      let colonIsLabel = false;
+      if (atFrameTop) {
+        if (frame.ternaryDepth > 0) {
+          frame.ternaryDepth--;
+        } else if (frame.isBlock) {
+          if (frame.inCase) {
+            frame.inCase = false;
+            colonIsLabel = true;
+          } else if ((prev.type === 'keyword' && prev.value === 'default') || Boolean(prev.isLabelCandidate)) {
+            colonIsLabel = true;
+          }
+        }
+      }
+      prevWasFor = false;
+      prev = { type: 'punct', value: ':', colonIsLabel };
     } else if (sym === '!' && !hadLineBreak && !canStartRegex()) {
       tokens.push({ type: 'punct', value: '!', braceDepth, parenDepth, bracketDepth, line });
       prevWasFor = false;
       prev = { type: 'postfix-bang', value: '!' };
     } else {
-      if (sym === ';' && parenStack.length > 0 && parenStack[parenStack.length - 1].isForHeader) {
-        parenStack[parenStack.length - 1].sawSemi = true;
+      if (sym === ';') {
+        if (parenStack.length > 0 && parenStack[parenStack.length - 1].isForHeader) {
+          parenStack[parenStack.length - 1].sawSemi = true;
+        }
+        if (atFrameTop) {
+          frame.ternaryDepth = 0;
+          frame.inCase = false;
+        }
       }
       tokens.push({ type: 'punct', value: sym, braceDepth, parenDepth, bracketDepth, line });
       prevWasFor = false;

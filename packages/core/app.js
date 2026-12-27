@@ -69,6 +69,9 @@ export function createApp(RootComponent) {
   /** @type {Array<{ instance: any, effectKeys: Array<string | symbol> }>} */
   const deferredServiceEffects = [];
 
+  /** @type {Map<any, { instance: any, effectKeys: Array<string | symbol> }>} */
+  const singletonServiceEffects = new Map();
+
   /** @type {Array<{ name: string, version: string, styles: string[] }>} */
   const plugins = [];
 
@@ -91,19 +94,23 @@ export function createApp(RootComponent) {
   const destroyHooks = [];
 
   let initHooksRan = false;
+  let completedInitCount = 0;
 
   /**
-   * Run registered `app.onInit(...)` callbacks once (idempotent across SSR & mount).
+   * Run registered `app.onInit(...)` callbacks once (idempotent across SSR & mount;
+   * tracks per-hook completion so a throwing hook can be retried without re-running prior hooks).
    */
   function runInitHooks() {
     if (initHooksRan) return;
-    initHooksRan = true;
-    for (let i = 0; i < initHooks.length; i++) {
-      const cleanup = untrack(initHooks[i]);
+    while (completedInitCount < initHooks.length) {
+      const hook = initHooks[completedInitCount];
+      const cleanup = untrack(hook);
+      completedInitCount++;
       if (typeof cleanup === 'function' && !isRenderingSSR()) {
         cleanups.push(cleanup);
       }
     }
+    initHooksRan = true;
   }
 
   /** @type {Array<{ pluginName: string, href: string }>} */
@@ -210,6 +217,12 @@ export function createApp(RootComponent) {
      * @param {T} [value]
      */
     provide(token, value) {
+      const prevEffectEntry = singletonServiceEffects.get(token);
+      if (prevEffectEntry) {
+        singletonServiceEffects.delete(token);
+        const idx = deferredServiceEffects.indexOf(prevEffectEntry);
+        if (idx !== -1) deferredServiceEffects.splice(idx, 1);
+      }
       if (arguments.length === 1 && typeof token === 'function') {
         classProviders.set(token, token);
         context.delete(token);
@@ -289,15 +302,35 @@ export function createApp(RootComponent) {
 
           const effectKeys = getEffectsMeta(ServiceClass);
           if (effectKeys.length > 0) {
+            const entry = { instance, effectKeys };
             if (isRenderingSSR()) {
-              deferredServiceEffects.push({ instance, effectKeys });
+              deferredServiceEffects.push(entry);
+              singletonServiceEffects.set(actualToken, entry);
             } else {
-              for (let i = 0; i < effectKeys.length; i++) {
-                const methodKey = effectKeys[i];
-                if (typeof instance[methodKey] === 'function') {
-                  serviceCleanups.push(effect(() => instance[methodKey]()));
+              /** @type {Array<() => void>} */
+              const ownDisposers = [];
+              try {
+                for (let i = 0; i < effectKeys.length; i++) {
+                  const methodKey = effectKeys[i];
+                  if (typeof instance[methodKey] === 'function') {
+                    ownDisposers.push(effect(() => instance[methodKey]()));
+                  }
                 }
+              } catch (err) {
+                while (ownDisposers.length > 0) {
+                  const dispose = ownDisposers.pop();
+                  if (dispose) {
+                    try {
+                      untrack(dispose);
+                    } catch {}
+                  }
+                }
+                throw err;
               }
+              for (let i = 0; i < ownDisposers.length; i++) {
+                serviceCleanups.push(ownDisposers[i]);
+              }
+              singletonServiceEffects.set(actualToken, entry);
             }
           }
 
@@ -399,10 +432,27 @@ export function createApp(RootComponent) {
         throw new Error(`Mount target not found: ${String(target)}`);
       }
 
+      const doc = container.ownerDocument || (typeof document !== 'undefined' ? document : null);
+
+      if (mountedContainer && mountedContainer !== container) {
+        const prevContainer = mountedContainer;
+        const prevDoc = mountedDocument;
+        mountedContainer = null;
+        viewMounted = false;
+        try {
+          render(null, prevContainer);
+        } finally {
+          if (prevDoc && prevDoc !== doc) {
+            mountedDocument = null;
+            releaseStylesheets(prevDoc, adoptedHrefs);
+          }
+        }
+      }
+
       runInitHooks();
 
-      const doc = container.ownerDocument || (typeof document !== 'undefined' ? document : null);
       const prevServiceCleanupsLen = serviceCleanups.length;
+      const prevSingletonTokens = new Set(singletonServiceEffects.keys());
       const pendingDeferred = deferredServiceEffects.splice(0);
       mountedContainer = container;
       mountedDocument = doc;
@@ -434,12 +484,17 @@ export function createApp(RootComponent) {
           const fn = serviceCleanups.pop();
           if (fn) {
             try {
-              fn();
+              untrack(fn);
             } catch {}
           }
         }
         if (pendingDeferred.length > 0) {
           deferredServiceEffects.unshift(...pendingDeferred);
+        }
+        for (const [tok, entry] of singletonServiceEffects) {
+          if (!prevSingletonTokens.has(tok) && !deferredServiceEffects.includes(entry)) {
+            deferredServiceEffects.push(entry);
+          }
         }
         if (doc && adoptedHrefs.size > 0) {
           releaseStylesheets(doc, adoptedHrefs);
@@ -467,27 +522,54 @@ export function createApp(RootComponent) {
      */
     unmount() {
       viewMounted = false;
+      /** @type {unknown} */
+      let firstError = undefined;
+      let hasError = false;
+      /** @param {() => void} fn */
+      const safeRun = (fn) => {
+        try {
+          fn();
+        } catch (err) {
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
+        }
+      };
+
       if (mountedContainer) {
-        render(null, mountedContainer);
+        const prevContainer = mountedContainer;
         mountedContainer = null;
+        safeRun(() => render(null, prevContainer));
       }
       if (mountedDocument) {
-        releaseStylesheets(mountedDocument, adoptedHrefs);
+        const prevDoc = mountedDocument;
         mountedDocument = null;
+        safeRun(() => releaseStylesheets(prevDoc, adoptedHrefs));
       }
       while (destroyHooks.length > 0) {
         const fn = destroyHooks.pop();
-        if (fn) untrack(fn);
+        if (fn) safeRun(() => untrack(fn));
       }
       while (serviceCleanups.length > 0) {
         const fn = serviceCleanups.pop();
-        if (fn) untrack(fn);
+        if (fn) safeRun(() => untrack(fn));
+      }
+      for (const entry of singletonServiceEffects.values()) {
+        if (!deferredServiceEffects.includes(entry)) {
+          deferredServiceEffects.push(entry);
+        }
       }
       while (cleanups.length > 0) {
         const fn = cleanups.pop();
-        if (fn) untrack(fn);
+        if (fn) safeRun(() => untrack(fn));
       }
       initHooksRan = false;
+      completedInitCount = 0;
+
+      if (hasError) {
+        throw firstError;
+      }
     },
 
     /**

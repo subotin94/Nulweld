@@ -3,6 +3,7 @@ dist/
 .nulweld/
 .verify-dist/
 .verify-vendor/
+.verify-*/
 coverage/
 apps/erp-api/data/
 

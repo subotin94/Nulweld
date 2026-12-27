@@ -408,14 +408,37 @@ export function depsChanged(prevDeps, nextDeps) {
  */
 export function flushCommitEffects() {
   if (renderState.commitDepth > 0) return;
-  if (renderState.commitEffects.length > 0) {
-    const queue = renderState.commitEffects;
-    renderState.commitEffects = [];
-    for (let i = 0; i < queue.length; i++) {
-      untrack(queue[i]);
+  /** @type {unknown} */
+  let firstError = undefined;
+  let hasError = false;
+  try {
+    if (renderState.commitEffects.length > 0) {
+      const queue = renderState.commitEffects;
+      renderState.commitEffects = [];
+      for (let i = 0; i < queue.length; i++) {
+        try {
+          untrack(queue[i]);
+        } catch (err) {
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
+        }
+      }
+    }
+  } finally {
+    try {
+      flushPending();
+    } catch (err) {
+      if (!hasError) {
+        hasError = true;
+        firstError = err;
+      }
     }
   }
-  flushPending();
+  if (hasError) {
+    throw firstError;
+  }
 }
 
 /**
@@ -605,25 +628,39 @@ export function getSsrState(fallback, options) {
  * across remounts or sibling consumers.
  * @template T
  * @param {T} value
+ * @param {WeakMap<object, any>} [seen]
  * @returns {T}
  */
-function cloneSsrStateValue(value) {
+function cloneSsrStateValue(value, seen) {
   if (value === null || typeof value !== 'object') return value;
-  if (typeof structuredClone === 'function') {
+  if (!seen && typeof structuredClone === 'function') {
     try {
       return structuredClone(value);
     } catch {}
   }
+  const visited = seen || new WeakMap();
+  if (visited.has(value)) {
+    return visited.get(value);
+  }
   if (Array.isArray(value)) {
-    return /** @type {any} */ (value.map((item) => cloneSsrStateValue(item)));
+    /** @type {any[]} */
+    const out = new Array(value.length);
+    visited.set(value, out);
+    for (let i = 0; i < value.length; i++) {
+      out[i] = cloneSsrStateValue(value[i], visited);
+    }
+    return /** @type {any} */ (out);
   }
   const proto = Object.getPrototypeOf(value);
   if (proto === Object.prototype || proto === null) {
     /** @type {Record<string, any>} */
     const out = proto === null ? Object.create(null) : {};
+    visited.set(value, out);
     const keys = Object.keys(value);
     for (let i = 0; i < keys.length; i++) {
-      out[keys[i]] = cloneSsrStateValue(/** @type {any} */ (value)[keys[i]]);
+      const k = keys[i];
+      if (FORBIDDEN_PROP_KEYS.has(k)) continue;
+      out[k] = cloneSsrStateValue(/** @type {any} */ (value)[k], visited);
     }
     return /** @type {T} */ (out);
   }

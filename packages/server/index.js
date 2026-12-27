@@ -143,6 +143,7 @@ export {
   bodyParser,
   securityHeaders,
   cors,
+  csrf,
   MemoryRateLimitStore,
   rateLimit,
 } from './security.js';

@@ -167,7 +167,7 @@ export interface RcButtonProps extends RcBaseProps {
 }
 
 export interface RcBadgeProps extends RcBaseProps {
-  status?: 'default' | RcStatus;
+  status?: 'default' | RcStatus | ReadonlySignal<'default' | RcStatus>;
   variant?: 'filled' | 'outline';
   size?: 'sm' | 'md';
   children?: any;
@@ -336,7 +336,7 @@ export interface RcSelectProps extends RcBaseProps {
   searchable?: boolean;
   searchPlaceholder?: string;
   multiple?: boolean;
-  loading?: boolean;
+  loading?: boolean | ReadonlySignal<boolean>;
   status?: 'default' | 'success' | 'warning' | 'danger';
   size?: RcSize;
   disabled?: boolean | ReadonlySignal<boolean>;
@@ -357,10 +357,12 @@ export interface RcOptionProps extends RcBaseProps {
 
 export interface RcCheckboxProps extends RcBaseProps {
   checked?: boolean | ReadonlySignal<boolean>;
+  defaultChecked?: boolean;
   indeterminate?: boolean | ReadonlySignal<boolean>;
   label?: VNodeChild;
   labelPosition?: 'right' | 'left';
   disabled?: boolean | ReadonlySignal<boolean>;
+  required?: boolean;
   status?: 'default' | 'success' | 'warning' | 'danger';
   size?: RcSize;
   id?: string;
@@ -695,6 +697,7 @@ export interface RcDatepickerProps extends RcBaseProps {
   size?: RcSize;
   status?: 'default' | 'success' | 'warning' | 'danger';
   disabled?: boolean | ReadonlySignal<boolean>;
+  required?: boolean;
   editable?: boolean;
   clearable?: boolean;
   showToday?: boolean;
@@ -739,6 +742,7 @@ export interface RcInfiniteScrollProps extends RcBaseProps {
   loading?: boolean | ReadonlySignal<boolean>;
   disabled?: boolean | ReadonlySignal<boolean>;
   onLoadMore: () => void | Promise<void>;
+  onError?: (error: unknown) => void;
   threshold?: number;
   scrollable?: boolean;
   height?: number | string;

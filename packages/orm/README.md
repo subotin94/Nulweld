@@ -3,7 +3,7 @@
 **Zero-dependency, TypeORM-inspired Data Mapper ORM for Node.js 24 LTS — fluent entities, batched N+1-free relations, `QueryBuilder`, auto-parameterized `sql` tag, `AsyncLocalStorage` ambient transactions with savepoints, migrations, seeders, and built-in SQLite, PostgreSQL & MySQL drivers.**
 
 - **0 External Dependencies** (`dependencies: {}`, `devDependencies: {}`, `engines.node >= 24.0.0`, peer `@nulweld/schema`)
-- **Zero-Compile Native TypeScript** — `defineEntity()` + `col.*` runs directly under Node type stripping (plus full opt-in decorator support via `@nulweld/server/decorators`)
+- **Zero-Compile Native TypeScript** — `defineEntity()` + `col.*` runs directly under Node type stripping (plus built-in TypeORM-style decorators exported directly from `@nulweld/orm` and re-exported by `@nulweld/server/decorators`)
 - **Built-in SQLite (`node:sqlite`), PostgreSQL (PG v3 wire protocol), & MySQL wire drivers** — plus zero-dep adapters for external `pg` and `mysql2/promise` pools
 - **Production Safety** — parameterized SQL everywhere, `select(false)` hidden columns, optimistic locking, fail-closed scopes, and `NODE_ENV=production` `synchronize` protection
 
@@ -376,7 +376,7 @@ await dataSource.runSeeders(
 
 ## Optional Decorator Support
 
-Prefer TypeORM-style decorated classes? `@nulweld/orm` reads shared `Symbol.for('nulweld.*')` metadata (`ENTITY_META`, `COLUMNS_META`, `RELATIONS_META`, `INDEXES_META`) written by `@nulweld/server/decorators` and normalizes them into identical `EntityMetadata` via `resolveEntityMetadata()`:
+Prefer TypeORM-style decorated classes? `@nulweld/orm` exports all entity, column, relation, and index decorators directly (and shares the same `Symbol.for('nulweld.*')` metadata with `@nulweld/server/decorators`), normalizing decorated classes into identical `EntityMetadata` via `resolveEntityMetadata()`:
 
 ```ts
 import {
@@ -386,7 +386,7 @@ import {
   CreateDateColumn,
   DeleteDateColumn,
   VersionColumn,
-} from '@nulweld/server/decorators';
+} from '@nulweld/orm';
 
 @Entity('orders')
 export class Order {

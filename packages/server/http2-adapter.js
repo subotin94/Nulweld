@@ -25,11 +25,28 @@ const HTTP2_FORBIDDEN_HEADERS = new Set([
  */
 function buildH2RequestUrl(protocol, rawAuthority, rawUrl) {
   if (/^https?:\/\//i.test(rawUrl)) {
+    const rawAuthorityPart = rawUrl.replace(/^https?:\/\//i, '').split(/[/?#]/, 1)[0];
+    if (rawAuthorityPart.includes('@')) {
+      const err = new Error('Userinfo in absolute request URL is not allowed');
+      /** @type {any} */ (err).status = 400;
+      throw err;
+    }
     let parsed;
     try {
       parsed = new URL(rawUrl);
     } catch {
       const err = new Error('Invalid absolute request URL');
+      /** @type {any} */ (err).status = 400;
+      throw err;
+    }
+    if (parsed.username || parsed.password) {
+      const err = new Error('Userinfo in absolute request URL is not allowed');
+      /** @type {any} */ (err).status = 400;
+      throw err;
+    }
+    const expectedScheme = `${String(protocol || 'http').toLowerCase()}:`;
+    if (parsed.protocol.toLowerCase() !== expectedScheme) {
+      const err = new Error('Absolute request URL scheme does not match transport protocol');
       /** @type {any} */ (err).status = 400;
       throw err;
     }
@@ -58,7 +75,7 @@ function buildH2RequestUrl(protocol, rawAuthority, rawUrl) {
     return parsed.href;
   }
   const authStr = Array.isArray(rawAuthority) ? rawAuthority[0] : rawAuthority;
-  const authority = String(authStr || '127.0.0.1').trim();
+  const authority = authStr === undefined ? '127.0.0.1' : String(authStr).trim();
   if (!authority || /[\s/\\?#@\x00-\x1f\x7f]/.test(authority)) {
     const err = new Error('Invalid :authority or Host header');
     /** @type {any} */ (err).status = 400;
@@ -83,7 +100,42 @@ function buildH2RequestUrl(protocol, rawAuthority, rawUrl) {
  * @returns {{ request: Request, ip: string }}
  */
 function h2RequestToWebRequest(req, protocol, res) {
-  const rawAuthority = req.headers[':authority'] || req.headers.host;
+  const rawAuthHeader = req.headers[':authority'];
+  const rawHostHeader = req.headers.host;
+  const authVal = Array.isArray(rawAuthHeader) ? rawAuthHeader[0] : rawAuthHeader;
+  const hostVal = Array.isArray(rawHostHeader) ? rawHostHeader[0] : rawHostHeader;
+
+  if (authVal !== undefined && hostVal !== undefined) {
+    const normAuth = String(authVal).trim();
+    const normHost = String(hostVal).trim();
+    if (
+      !normAuth ||
+      !normHost ||
+      /[\s/\\?#@\x00-\x1f\x7f]/.test(normAuth) ||
+      /[\s/\\?#@\x00-\x1f\x7f]/.test(normHost)
+    ) {
+      const err = new Error('Invalid :authority or Host header');
+      /** @type {any} */ (err).status = 400;
+      throw err;
+    }
+    let parsedAuthHost;
+    let parsedHostHost;
+    try {
+      parsedAuthHost = new URL(`${protocol}://${normAuth}`).host.toLowerCase();
+      parsedHostHost = new URL(`${protocol}://${normHost}`).host.toLowerCase();
+    } catch {
+      const err = new Error('Invalid :authority or Host header');
+      /** @type {any} */ (err).status = 400;
+      throw err;
+    }
+    if (parsedAuthHost !== parsedHostHost) {
+      const err = new Error('Conflicting :authority and Host headers');
+      /** @type {any} */ (err).status = 400;
+      throw err;
+    }
+  }
+
+  const rawAuthority = rawAuthHeader !== undefined ? rawAuthHeader : rawHostHeader;
   const rawUrl = req.url || '/';
   const fullUrl = buildH2RequestUrl(protocol, rawAuthority, rawUrl);
 
@@ -149,10 +201,14 @@ function h2RequestToWebRequest(req, protocol, res) {
  * @param {http2.Http2ServerResponse} res
  */
 async function writeWebResponseToH2(webResponse, res) {
-  if (res.writableEnded || res.destroyed) return;
+  const isClosed = () => Boolean(res.writableEnded || res.destroyed || res.stream?.closed || res.stream?.destroyed);
+  if (isClosed()) {
+    webResponse.body?.cancel().catch(() => {});
+    return;
+  }
 
   /** @type {Record<string, string | string[]>} */
-  const outHeaders = {};
+  const outHeaders = Object.create(null);
   const setCookies = typeof webResponse.headers.getSetCookie === 'function'
     ? webResponse.headers.getSetCookie()
     : [];
@@ -166,10 +222,20 @@ async function writeWebResponseToH2(webResponse, res) {
     outHeaders['set-cookie'] = setCookies;
   }
 
-  res.writeHead(webResponse.status, outHeaders);
+  try {
+    res.writeHead(webResponse.status, outHeaders);
+  } catch (err) {
+    webResponse.body?.cancel().catch(() => {});
+    if (isClosed()) return;
+    throw err;
+  }
 
   if (!webResponse.body) {
-    res.end();
+    try {
+      if (!isClosed()) res.end();
+    } catch {
+      // Stream already closed
+    }
     return;
   }
 
@@ -183,13 +249,13 @@ async function writeWebResponseToH2(webResponse, res) {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (res.writableEnded || res.destroyed) {
+      if (isClosed()) {
         await reader.cancel().catch(() => {});
         break;
       }
       if (value && value.byteLength > 0) {
         const ok = res.write(value);
-        if (!ok && !res.destroyed) {
+        if (!ok && !isClosed()) {
           await new Promise((resolve) => {
             const done = () => {
               res.off('drain', done);
@@ -209,8 +275,12 @@ async function writeWebResponseToH2(webResponse, res) {
   } finally {
     res.off('close', onClose);
     reader.releaseLock();
-    if (!res.writableEnded && !res.destroyed) {
-      res.end();
+    if (!isClosed()) {
+      try {
+        res.end();
+      } catch {
+        // Stream already closed
+      }
     }
   }
 }
@@ -232,9 +302,13 @@ export class NodeHttp2Adapter {
     this.server = null;
     /** @type {Set<http2.ServerHttp2Session>} */
     this._sessions = new Set();
+    /** @type {Set<import('node:net').Socket>} */
+    this._sockets = new Set();
     /** @type {Set<Promise<any>>} */
     this._inFlight = new Set();
     this._closing = false;
+    /** @type {Promise<void> | null} */
+    this._closePromise = null;
   }
 
   /**
@@ -245,37 +319,57 @@ export class NodeHttp2Adapter {
   async listen(handler, listenOpts = {}) {
     const port = listenOpts.port ?? 0;
     const host = listenOpts.host || '127.0.0.1';
+    this._closing = false;
+    this._closePromise = null;
 
     const requestListener = (req, res) => {
+      req.on('error', () => {});
+      res.on('error', () => {});
+      const streamClosed = () => Boolean(res.destroyed || res.stream?.closed || res.stream?.destroyed);
+
       if (this._closing) {
-        res.writeHead(503, { 'content-type': 'application/problem+json' });
-        res.end(JSON.stringify({ status: 503, title: 'Service Unavailable', detail: 'Server is shutting down' }));
+        try {
+          if (!res.headersSent && !res.writableEnded && !streamClosed()) {
+            res.writeHead(503, { 'content-type': 'application/problem+json' });
+            res.end(JSON.stringify({ status: 503, title: 'Service Unavailable', detail: 'Server is shutting down' }));
+          }
+        } catch {
+          // Stream closed before 503 could be written
+        }
         return;
       }
 
       const task = (async () => {
         try {
           const { request, ip } = h2RequestToWebRequest(req, this.protocol, res);
-          const webResponse = await handler(request, { ip, rawUrl: req.url || '/' });
+          const origRawUrl = req.url || '/';
+          const safeRawUrl = /^https?:\/\//i.test(origRawUrl)
+            ? origRawUrl.replace(/^https?:\/\/[^/?#]+/i, '') || '/'
+            : origRawUrl;
+          const webResponse = await handler(request, { ip, rawUrl: safeRawUrl });
           await writeWebResponseToH2(webResponse, res);
         } catch (err) {
-          if (!res.headersSent && !res.destroyed) {
-            const isBadReq = /** @type {any} */ (err)?.status === 400;
-            const status = isBadReq ? 400 : 500;
-            const title = isBadReq ? 'Bad Request' : 'Internal Server Error';
-            const detail = isBadReq
-              ? (/** @type {Error} */ (err)?.message || 'Bad Request')
-              : 'Unhandled server error';
-            res.writeHead(status, { 'content-type': 'application/problem+json; charset=utf-8' });
-            res.end(JSON.stringify({ status, title, detail }));
-          } else if (!res.writableEnded && !res.destroyed) {
-            res.end();
+          try {
+            if (!res.headersSent && !streamClosed()) {
+              const isBadReq = /** @type {any} */ (err)?.status === 400;
+              const status = isBadReq ? 400 : 500;
+              const title = isBadReq ? 'Bad Request' : 'Internal Server Error';
+              const detail = isBadReq
+                ? (/** @type {Error} */ (err)?.message || 'Bad Request')
+                : 'Unhandled server error';
+              res.writeHead(status, { 'content-type': 'application/problem+json; charset=utf-8' });
+              res.end(JSON.stringify({ status, title, detail }));
+            } else if (!res.writableEnded && !streamClosed()) {
+              res.end();
+            }
+          } catch {
+            // HTTP/2 stream already closed or reset
           }
         }
       })();
 
       this._inFlight.add(task);
-      task.finally(() => this._inFlight.delete(task));
+      task.finally(() => this._inFlight.delete(task)).catch(() => {});
     };
 
     this.server = this.options.tls
@@ -285,7 +379,16 @@ export class NodeHttp2Adapter {
         )
       : http2.createServer(requestListener);
 
+    const trackSocket = (socket) => {
+      this._sockets.add(socket);
+      socket.once('close', () => this._sockets.delete(socket));
+    };
+    this.server.on('connection', trackSocket);
+    this.server.on('secureConnection', trackSocket);
+
+    this.server.on('sessionError', () => {});
     this.server.on('session', (session) => {
+      session.on('error', () => {});
       this._sessions.add(session);
       session.once('close', () => this._sessions.delete(session));
     });
@@ -315,63 +418,103 @@ export class NodeHttp2Adapter {
    * @param {{ drainTimeoutMs?: number }} [opts]
    */
   async close(opts = {}) {
+    if (this._closePromise) return this._closePromise;
     if (!this.server) return;
     this._closing = true;
     const srv = this.server;
     const drainTimeoutMs = opts.drainTimeoutMs ?? 5000;
 
-    if (this._inFlight.size > 0) {
-      let timer;
-      await Promise.race([
-        Promise.allSettled([...this._inFlight]),
-        new Promise((resolve) => {
-          timer = setTimeout(resolve, drainTimeoutMs);
-          timer.unref();
-        }),
-      ]);
-      if (timer) clearTimeout(timer);
-    }
+    this._closePromise = (async () => {
+      // Stop accepting new connections immediately before draining in-flight streams
+      const serverClosed = new Promise((resolve) => {
+        try {
+          srv.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
 
-    // Send GOAWAY gracefully and give sessions a brief grace window to drain before forcing destroy
-    const sessionClosePromises = [];
-    for (const session of this._sessions) {
-      sessionClosePromises.push(
-        new Promise((resolve) => {
-          if (session.closed || session.destroyed) {
-            resolve();
-            return;
-          }
-          try {
-            session.close(() => resolve());
-          } catch {
-            session.destroy();
-            resolve();
-          }
-        })
-      );
-    }
-
-    if (sessionClosePromises.length > 0) {
-      const goawayGraceMs = Math.min(drainTimeoutMs, 500);
-      let goawayTimer;
-      await Promise.race([
-        Promise.allSettled(sessionClosePromises),
-        new Promise((resolve) => {
-          goawayTimer = setTimeout(resolve, goawayGraceMs);
-          goawayTimer.unref();
-        }),
-      ]);
-      if (goawayTimer) clearTimeout(goawayTimer);
-    }
-
-    await new Promise((resolve) => {
-      srv.close(() => resolve());
-      for (const session of this._sessions) {
-        if (!session.destroyed) session.destroy();
+      if (this._inFlight.size > 0) {
+        let timer;
+        await Promise.race([
+          Promise.allSettled([...this._inFlight]),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, drainTimeoutMs);
+            timer.unref();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
       }
-    });
 
-    this.server = null;
-    this._closing = false;
+      // Send GOAWAY gracefully and give sessions a brief grace window to drain before forcing destroy
+      const sessionClosePromises = [];
+      for (const session of this._sessions) {
+        sessionClosePromises.push(
+          new Promise((resolve) => {
+            if (session.closed || session.destroyed) {
+              resolve();
+              return;
+            }
+            try {
+              session.close(() => resolve());
+            } catch {
+              try {
+                session.destroy();
+              } catch {
+                // ignore
+              }
+              resolve();
+            }
+          })
+        );
+      }
+
+      if (sessionClosePromises.length > 0) {
+        const goawayGraceMs = Math.min(drainTimeoutMs, 500);
+        let goawayTimer;
+        await Promise.race([
+          Promise.allSettled(sessionClosePromises),
+          new Promise((resolve) => {
+            goawayTimer = setTimeout(resolve, goawayGraceMs);
+            goawayTimer.unref();
+          }),
+        ]);
+        if (goawayTimer) clearTimeout(goawayTimer);
+      }
+
+      for (const session of this._sessions) {
+        if (!session.destroyed) {
+          try {
+            session.destroy();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (typeof /** @type {any} */ (srv).closeIdleConnections === 'function') {
+        try {
+          /** @type {any} */ (srv).closeIdleConnections();
+        } catch {
+          // ignore
+        }
+      }
+      for (const sock of this._sockets) {
+        if (!sock.destroyed) {
+          try {
+            sock.destroy();
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      await serverClosed;
+
+      this.server = null;
+      this._closing = false;
+      this._closePromise = null;
+    })();
+
+    return this._closePromise;
   }
 }

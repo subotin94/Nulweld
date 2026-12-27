@@ -634,7 +634,13 @@ test('RcSelect searchable keyboard nav, ARIA linkage, disabled close, and multip
     const opts = root.findAll((el) => el.getAttribute('role') === 'option');
     assert.equal(doc.activeElement, searchInput, 'search input receives focus on open');
     assert.equal(selectEl.getAttribute('aria-controls'), listbox.getAttribute('id'));
-    assert.equal(selectEl.getAttribute('aria-activedescendant'), opts[1].getAttribute('id'));
+    assert.equal(
+      selectEl.getAttribute('aria-activedescendant'),
+      null,
+      '<rc-select> omits aria-activedescendant while focus is in search input',
+    );
+    assert.equal(searchInput.getAttribute('role'), 'combobox');
+    assert.equal(searchInput.getAttribute('aria-expanded'), 'true');
     assert.equal(searchInput.getAttribute('aria-activedescendant'), opts[1].getAttribute('id'));
     for (const opt of opts) {
       assert.equal(opt.getAttribute('tabindex'), null, 'options must not carry tabindex="0"');
@@ -1045,6 +1051,281 @@ test('RcMenu supports keyboard arrow nav, focus restore, trigger ARIA, disabled 
     await flush();
     assert.equal(root.findOne((el) => el.className.includes('rc-menu-panel')), null);
     assert.equal(doc.activeElement, triggerBtn);
+  } finally {
+    render(null, root);
+    globalThis.document = prevDoc;
+  }
+});
+
+test('RcCheckbox supports uncontrolled toggling, controlled decline restoration, and FieldContext wiring', async () => {
+  const { doc, root } = createMockDOM();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  try {
+    // 1. Uncontrolled checkbox toggles internally
+    render(h(RcCheckbox, { defaultChecked: false, label: 'Remember me' }), root);
+    const cbInput = root.findOne((el) => el.className.includes('rc-checkbox-input'));
+    assert.equal(cbInput.checked, false);
+    cbInput.checked = true;
+    cbInput.dispatchEvent({ type: 'change', target: cbInput });
+    await flush();
+    assert.ok(root.findOne((el) => el.className.includes('rc-checkbox-checked')));
+    assert.equal(cbInput.checked, true);
+    render(null, root);
+
+    // 2. Controlled checkbox where parent declines restores input.checked
+    const attempts = [];
+    render(
+      h(RcCheckbox, {
+        checked: false,
+        label: 'Locked off',
+        onChange: (next) => attempts.push(next),
+      }),
+      root,
+    );
+    const ctrlInput = root.findOne((el) => el.className.includes('rc-checkbox-input'));
+    ctrlInput.checked = true;
+    ctrlInput.dispatchEvent({ type: 'change', target: ctrlInput });
+    await flush();
+    assert.deepEqual(attempts, [true]);
+    assert.equal(ctrlInput.checked, false, 'controlled checkbox must restore DOM checked when parent declines');
+    assert.equal(root.findOne((el) => el.className.includes('rc-checkbox-checked')), null);
+    render(null, root);
+
+    // 3. FieldContext wiring onto RcCheckbox & RcToggle
+    const ssr = renderToString(
+      h(
+        'div',
+        null,
+        h(
+          RcField,
+          { label: 'Consent', forId: 'consent-cb', required: true, error: 'Consent is required' },
+          h(RcCheckbox, { label: 'I agree' }),
+        ),
+        h(
+          RcField,
+          { label: 'Dark mode', forId: 'dark-toggle' },
+          h(RcToggle, { checked: false }),
+        ),
+      ),
+    );
+    assert.match(ssr, /class="rc-checkbox[^"]*rc-checkbox-danger/);
+    assert.match(ssr, /<input[^>]*id="consent-cb"[^>]*required[^>]*aria-describedby="consent-cb-error"[^>]*aria-invalid="true"/);
+    assert.match(ssr, /<rc-toggle[^>]*id="dark-toggle"/);
+  } finally {
+    render(null, root);
+    globalThis.document = prevDoc;
+  }
+});
+
+test('RcAccordionItem supports Signal expanded and skips accordion.toggle when externally controlled', async () => {
+  const { doc, root } = createMockDOM();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  try {
+    const extOpen = signal(false);
+    const changes = [];
+    render(
+      h(
+        RcAccordion,
+        null,
+        h(RcAccordionItem, { id: 'uncontrolled', title: 'Uncontrolled', expanded: true }, 'Body U'),
+        h(
+          RcAccordionItem,
+          {
+            id: 'controlled',
+            title: 'Controlled',
+            expanded: extOpen,
+            onExpandedChange: (next) => changes.push(next),
+          },
+          'Body C',
+        ),
+      ),
+      root,
+    );
+
+    const items = root.findAll((el) => el.tagName === 'RC-ACCORDION-ITEM');
+    assert.ok(items[0].className.includes('rc-accordion-item-expanded'));
+    assert.ok(!items[1].className.includes('rc-accordion-item-expanded'));
+
+    // Signal update expands controlled item reactively without collapsing uncontrolled sibling
+    extOpen.value = true;
+    await flush();
+    assert.ok(items[0].className.includes('rc-accordion-item-expanded'));
+    assert.ok(items[1].className.includes('rc-accordion-item-expanded'));
+
+    // Clicking controlled header calls onExpandedChange(false) and does NOT toggle accordion openIds
+    const ctrlHeader = items[1].findOne((el) => el.className === 'rc-accordion-header');
+    ctrlHeader.dispatchEvent({ type: 'click' });
+    await flush();
+    assert.deepEqual(changes, [false]);
+    assert.ok(items[0].className.includes('rc-accordion-item-expanded'), 'uncontrolled sibling stays open');
+    assert.ok(items[1].className.includes('rc-accordion-item-expanded'), 'controlled item awaits external update');
+  } finally {
+    render(null, root);
+    globalThis.document = prevDoc;
+  }
+});
+
+test('RcSelect unwraps Signal loading, renders loading row, and maps required -> aria-required without leaking name/required', async () => {
+  const { doc, root } = createMockDOM();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  try {
+    const loadingSig = signal(true);
+    render(
+      h(RcSelect, {
+        id: 'async-sel',
+        name: 'country',
+        required: true,
+        loading: loadingSig,
+        options: [],
+      }),
+      root,
+    );
+
+    const selectEl = root.findOne((el) => el.tagName === 'RC-SELECT');
+    assert.equal(selectEl.getAttribute('aria-required'), 'true');
+    assert.equal(selectEl.getAttribute('name'), null, 'name must not leak onto <rc-select>');
+    assert.equal(selectEl.getAttribute('required'), null, 'required must not leak onto <rc-select>');
+
+    selectEl.dispatchEvent({ type: 'click' });
+    await flush();
+    const loadingRow = root.findOne((el) => el.className.includes('rc-select-loading'));
+    assert.ok(loadingRow, 'non-searchable loading select must render loading indicator row inside .rc-select-options');
+    assert.equal(loadingRow.getAttribute('role'), 'status');
+
+    loadingSig.value = false;
+    await flush();
+    assert.equal(root.findOne((el) => el.className.includes('rc-select-loading')), null);
+    assert.ok(root.findOne((el) => el.className.includes('rc-select-no-options')));
+  } finally {
+    render(null, root);
+    globalThis.document = prevDoc;
+  }
+});
+
+test('RcTabs falls back to first enabled tab and sets aria-controls only on active tab', () => {
+  const ssr = renderToString(
+    h(RcTabs, {
+      id: 'fallback-tabs',
+      activeId: 'missing-id',
+      tabs: [
+        { id: 'disabled-first', label: 'Disabled', disabled: true, content: 'Locked' },
+        { id: 'enabled-second', label: 'Enabled', content: 'Visible Body' },
+        { id: 'enabled-third', label: 'Third', content: 'Third Body' },
+      ],
+    }),
+  );
+  assert.match(ssr, /id="fallback-tabs-tab-enabled-second"[^>]*aria-selected="true"[^>]*aria-controls="fallback-tabs-tabpanel-enabled-second"/);
+  assert.doesNotMatch(ssr, /id="fallback-tabs-tab-disabled-first"[^>]*aria-controls=/);
+  assert.doesNotMatch(ssr, /id="fallback-tabs-tab-enabled-third"[^>]*aria-controls=/);
+  assert.ok(ssr.includes('Visible Body'));
+});
+
+test('RcDialogHost tracks mousedown for backdrop click, falls back to aria-label="Dialog", and closeAll closes all even on throwing onClose', async () => {
+  const { doc, root } = createMockDOM();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  try {
+    const svc = createDialogService();
+    svc.open({ content: 'Untitled modal' });
+    render(h(RcDialogHost, { service: svc }), root);
+    await flush();
+
+    const dlg = root.findOne((el) => el.tagName === 'DIALOG');
+    assert.equal(dlg.getAttribute('aria-labelledby'), null);
+    assert.equal(dlg.getAttribute('aria-label'), 'Dialog');
+
+    // Drag from inside dialog container to backdrop must NOT close dialog
+    const container = dlg.findOne((el) => el.tagName === 'RC-DIALOG-CONTAINER');
+    container.dispatchEvent({ type: 'mousedown', target: container });
+    dlg.dispatchEvent({ type: 'click', target: dlg, currentTarget: dlg });
+    await flush();
+    assert.equal(svc.dialogs.value.length, 1, 'dragging from inside dialog to backdrop must not close dialog');
+
+    // Direct mousedown + click on backdrop closes dialog
+    dlg.dispatchEvent({ type: 'mousedown', target: dlg, currentTarget: dlg });
+    dlg.dispatchEvent({ type: 'click', target: dlg, currentTarget: dlg });
+    await flush();
+    assert.equal(svc.dialogs.value.length, 0);
+
+    // closeAll() closes every dialog even if an earlier onClose throws, then re-throws first error
+    const closed = [];
+    const firstErr = new Error('first onClose failure');
+    svc.open({
+      title: 'D1',
+      onClose: () => {
+        closed.push('D1');
+        throw firstErr;
+      },
+    });
+    svc.open({
+      title: 'D2',
+      onClose: () => {
+        closed.push('D2');
+        throw new Error('second failure');
+      },
+    });
+    svc.open({
+      title: 'D3',
+      onClose: () => {
+        closed.push('D3');
+      },
+    });
+    assert.throws(() => svc.closeAll(), (err) => err === firstErr);
+    assert.deepEqual(closed, ['D1', 'D2', 'D3']);
+    assert.equal(svc.dialogs.value.length, 0);
+  } finally {
+    render(null, root);
+    globalThis.document = prevDoc;
+  }
+});
+
+test('RcTable ignores Object.prototype properties and RcMenu focuses items on ArrowDown/ArrowUp when already open', async () => {
+  const ssr = renderToString(
+    h(RcTable, {
+      columns: [
+        { key: 'name', label: 'Name' },
+        { key: 'constructor', label: 'Ctor' },
+        { key: 'toString', label: 'ToStr' },
+      ],
+      rows: [{ id: 1, name: 'Row 1' }],
+    }),
+  );
+  assert.ok(ssr.includes('Row 1'));
+  assert.ok(!ssr.includes('function Object'), 'must not read Object.prototype.constructor');
+  assert.ok(!ssr.includes('function toString'), 'must not read Object.prototype.toString');
+
+  const { doc, root } = createMockDOM();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  try {
+    render(
+      h(RcMenu, {
+        trigger: h('button', { type: 'button', id: 'reopen-menu-btn' }, 'Menu'),
+        items: [
+          { label: 'Alpha' },
+          { label: 'Omega' },
+        ],
+      }),
+      root,
+    );
+    const triggerBtn = doc.getElementById('reopen-menu-btn');
+    triggerBtn.dispatchEvent({ type: 'click' });
+    await flush();
+    const items = root.findAll((el) => el.getAttribute('role') === 'menuitem');
+    assert.equal(items.length, 2);
+
+    // Move focus back to trigger while menu stays open, then press ArrowUp -> focuses last item; ArrowDown -> first item
+    triggerBtn.focus();
+    assert.equal(doc.activeElement, triggerBtn);
+    triggerBtn.dispatchEvent({ type: 'keydown', key: 'ArrowUp' });
+    assert.equal(doc.activeElement, items[1], 'ArrowUp on open menu trigger must focus last enabled item');
+
+    triggerBtn.focus();
+    triggerBtn.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+    assert.equal(doc.activeElement, items[0], 'ArrowDown on open menu trigger must focus first enabled item');
   } finally {
     render(null, root);
     globalThis.document = prevDoc;

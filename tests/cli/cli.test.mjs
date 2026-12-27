@@ -4,7 +4,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   startDevServer,
   buildProject,
@@ -15,6 +19,82 @@ import {
   extractImportSpecifiers,
 } from '../../packages/cli/nulweld.mjs';
 import { compileTsx } from '../../packages/cli/tsx-compiler.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const CLI_ENTRY = path.resolve(__dirname, '../../packages/cli/nulweld.mjs');
+
+function derTag(tag, content) {
+  const len = content.length;
+  const lenBuf =
+    len < 0x80
+      ? Buffer.from([len])
+      : len < 0x100
+        ? Buffer.from([0x81, len])
+        : Buffer.from([0x82, (len >> 8) & 0xff, len & 0xff]);
+  return Buffer.concat([Buffer.from([tag]), lenBuf, content]);
+}
+
+function generateLocalHttpsCert() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const spkiDer = publicKey.export({ type: 'spki', format: 'der' });
+  const sigAlg = derTag(
+    0x30,
+    Buffer.concat([
+      Buffer.from([0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]),
+      Buffer.from([0x05, 0x00]),
+    ]),
+  );
+  const cn = derTag(
+    0x30,
+    derTag(0x31, derTag(0x30, Buffer.concat([Buffer.from([0x06, 0x03, 0x55, 0x04, 0x03]), derTag(0x0c, Buffer.from('localhost'))]))),
+  );
+  const validity = derTag(
+    0x30,
+    Buffer.concat([derTag(0x17, Buffer.from('240101000000Z', 'ascii')), derTag(0x17, Buffer.from('350101000000Z', 'ascii'))]),
+  );
+  const basicConstraintsExt = derTag(
+    0x30,
+    Buffer.concat([
+      Buffer.from([0x06, 0x03, 0x55, 0x1d, 0x13]),
+      Buffer.from([0x01, 0x01, 0xff]),
+      derTag(0x04, Buffer.from([0x30, 0x03, 0x01, 0x01, 0xff])),
+    ]),
+  );
+  const sanNames = derTag(
+    0x30,
+    Buffer.concat([
+      derTag(0x82, Buffer.from('localhost', 'ascii')),
+      derTag(0x82, Buffer.from('cdn.example.test', 'ascii')),
+      derTag(0x87, Buffer.from([127, 0, 0, 1])),
+    ]),
+  );
+  const sanExt = derTag(
+    0x30,
+    Buffer.concat([Buffer.from([0x06, 0x03, 0x55, 0x1d, 0x11]), derTag(0x04, sanNames)]),
+  );
+  const extensions = derTag(0xa3, derTag(0x30, Buffer.concat([basicConstraintsExt, sanExt])));
+  const tbs = derTag(
+    0x30,
+    Buffer.concat([
+      derTag(0xa0, Buffer.from([0x02, 0x01, 0x02])),
+      Buffer.from([0x02, 0x01, 0x01]),
+      sigAlg,
+      cn,
+      validity,
+      cn,
+      spkiDer,
+      extensions,
+    ]),
+  );
+  const sig = crypto.sign('sha256', tbs, privateKey);
+  const certDer = derTag(0x30, Buffer.concat([tbs, sigAlg, derTag(0x03, Buffer.concat([Buffer.from([0x00]), sig]))]));
+  const b64 = certDer.toString('base64').replace(/(.{64})/g, '$1\n');
+  return {
+    key: String(privateKey.export({ type: 'pkcs8', format: 'pem' })),
+    cert: `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`,
+  };
+}
 
 const tempDirs = [];
 
@@ -632,7 +712,7 @@ describe('CLI zero-dependency auditor (`audit`) & import parser', () => {
 });
 
 describe('CLI regression suite — symlink escapes, XSS escaping, add hardening, build prefixes, audit bypasses', () => {
-  it('CRITICAL: blocks dev-server symlink escapes across ancestor dirs & extension/index fallbacks, while allowing valid ..foo.js filenames', async () => {
+  it('CRITICAL: blocks dev-server symlink escapes across ancestor dirs & extension/index fallbacks, while allowing valid ..foo.js filenames', async (t) => {
     const outer = makeTempDir('symlink-outer-');
     const appDir = path.join(outer, 'app');
     const subDir = path.join(appDir, 'sub');
@@ -649,14 +729,17 @@ describe('CLI regression suite — symlink escapes, XSS escaping, add hardening,
 
     const linkType = process.platform === 'win32' ? 'junction' : 'dir';
     fs.symlinkSync(outsideSecretDir, path.join(appDir, 'linked-dir'), linkType);
+    // Dedicated directory junction under sub/ to cover Windows junction escapes across all fallback paths
+    fs.symlinkSync(outsideSecretDir, path.join(subDir, 'junc-escape'), linkType);
 
     // Valid filename starting with `..` MUST be allowed (fixes rel.startsWith('..') false positive)
     assert.equal(resolveSafePath(appDir, '/..foo.js'), path.join(appDir, '..foo.js'));
-    // Non-existent path inside a symlinked directory escaping rootDir MUST be rejected via ancestor realpath check
+    // Non-existent path inside a symlinked/junctioned directory escaping rootDir MUST be rejected via ancestor realpath check
     assert.equal(resolveSafePath(appDir, '/linked-dir/does-not-exist'), null);
     assert.equal(resolveSafePath(appDir, '/linked-dir/secret'), null);
+    assert.equal(resolveSafePath(appDir, '/sub/junc-escape/secret.js'), null);
 
-    // Also try creating a file symlink (works on POSIX and Windows Developer Mode; skip file-symlink-only assertions if EPERM)
+    // Also try creating a file symlink (works on POSIX and Windows Developer Mode; emit diagnostic if EPERM)
     let hasFileSymlink = false;
     try {
       fs.symlinkSync(path.join(outsideSecretDir, 'secret.js'), path.join(appDir, 'escaped-ext.js'), 'file');
@@ -664,8 +747,8 @@ describe('CLI regression suite — symlink escapes, XSS escaping, add hardening,
       fs.symlinkSync(path.join(outsideSecretDir, 'secret.scss'), path.join(appDir, 'escaped-style.scss'), 'file');
       fs.symlinkSync(path.join(outsideSecretDir, 'index.html'), path.join(subDir, 'index.html'), 'file');
       hasFileSymlink = true;
-    } catch {
-      // Unprivileged Windows without Developer Mode blocks file symlinks; directory junction tests still cover ancestor escape
+    } catch (err) {
+      t.diagnostic(`Skipping file-symlink assertions (${err?.code || err?.message || 'EPERM'}); directory junction escape tests remain active.`);
     }
 
     const dev = await startDevServer({ dir: appDir, port: 0, workspaceRoot: appDir, silent: true });
@@ -675,8 +758,17 @@ describe('CLI regression suite — symlink escapes, XSS escaping, add hardening,
       assert.equal(validDotDot.status, 200);
       assert.ok(validDotDot.body.includes('valid-filename'));
 
-      // Symlinked directory traversal & extensionless fallback through symlinked dir -> 403
-      for (const bad of ['/linked-dir/secret.js', '/linked-dir/secret', '/linked-dir/', '/linked-dir/secret.css']) {
+      // Symlinked / Windows-junctioned directory traversal & extension/index fallbacks -> 403
+      for (const bad of [
+        '/linked-dir/secret.js',
+        '/linked-dir/secret',
+        '/linked-dir/',
+        '/linked-dir/secret.css',
+        '/sub/junc-escape/secret.js',
+        '/sub/junc-escape/secret',
+        '/sub/junc-escape/secret.css',
+        '/sub/junc-escape/',
+      ]) {
         const res = await rawHttpGet(dev.port, bad, { Accept: '*/*', 'Sec-Fetch-Dest': 'script' });
         assert.equal(res.status, 403, `Expected 403 for ${bad}, got ${res.status}`);
         assert.ok(!res.body.includes('SECRET_LEAK'));
@@ -794,7 +886,7 @@ describe('CLI regression suite — symlink escapes, XSS escaping, add hardening,
     assert.equal(built2.files.some((f) => f.output.includes('custom-out')), false);
   });
 
-  it('HIGH: nulweld add blocks HTTP redirects, hop overflow, forbidden filenames, oversized downloads, and preserves existing vendor dir on failure', async () => {
+  it('CRITICAL/HIGH: nulweld add blocks SSRF private/reserved IPs & DNS rebinding, HTTP redirects, hop overflow, forbidden filenames, oversized downloads, prototype keys, and verifies --integrity', async () => {
     const projDir = makeTempDir('add-hardened-');
     const srcPkg = makeTempDir('add-existing-');
     fs.writeFileSync(path.join(srcPkg, 'index.js'), 'export const version = "good-v1";\n', 'utf8');
@@ -804,75 +896,201 @@ describe('CLI regression suite — symlink escapes, XSS escaping, add hardening,
     const existingFile = path.join(projDir, 'vendor', 'my-lib', 'index.js');
     assert.ok(fs.readFileSync(existingFile, 'utf8').includes('good-v1'));
 
-    const origFetch = globalThis.fetch;
-    try {
-      // 1. 302 downgrade from HTTPS -> HTTP blocked
-      globalThis.fetch = async (url, init) => {
-        assert.equal(init?.redirect, 'manual');
-        return new Response(null, {
-          status: 302,
-          headers: { location: 'http://169.254.169.254/latest/meta-data' },
-        });
-      };
+    // 0. Reject prototype-pollution specifiers in --as
+    for (const badSpec of ['__proto__', 'constructor', 'prototype', '@acme/__proto__', '@constructor/pkg']) {
       await assert.rejects(
-        () => addPackage({ source: 'https://cdn.example.com/lib.js', as: 'my-lib', dir: projDir, silent: true }),
-        /non-HTTPS/i
+        () => addPackage({ source: srcPkg, as: badSpec, dir: projDir, silent: true }),
+        /forbidden package specifier/i,
       );
-      // Pre-existing vendor dir MUST still be intact!
+    }
+
+    // 1. Default allowPrivateNetwork=false blocks loopback, RFC1918, metadata, CGNAT, ULA, link-local, unspecified, multicast, IPv4-mapped IPv6, and localhost
+    const blockedUrls = [
+      'https://127.0.0.1/lib.js',
+      'https://localhost/lib.js',
+      'https://sub.localhost/lib.js',
+      'https://[::1]/lib.js',
+      'https://10.0.0.5/lib.js',
+      'https://172.16.0.1/lib.js',
+      'https://192.168.1.10/lib.js',
+      'https://169.254.169.254/latest/meta-data/lib.js',
+      'https://100.64.0.1/lib.js',
+      'https://0.0.0.0/lib.js',
+      'https://224.0.0.1/lib.js',
+      'https://[fc00::1]/lib.js',
+      'https://[fe80::1]/lib.js',
+      'https://[::]/lib.js',
+      'https://[::ffff:127.0.0.1]/lib.js',
+      'https://[::ffff:169.254.169.254]/lib.js',
+    ];
+    for (const u of blockedUrls) {
+      await assert.rejects(
+        () => addPackage({ source: u, as: 'my-lib', dir: projDir, silent: true }),
+        /private|reserved|local hostname/i,
+        `Expected SSRF block for ${u}`,
+      );
+    }
+
+    // DNS lookup resolving a public hostname to a private/metadata IP must be blocked before connecting
+    await assert.rejects(
+      () =>
+        addPackage({
+          source: 'https://cdn.example.test/lib.js',
+          as: 'my-lib',
+          dir: projDir,
+          silent: true,
+          lookupFn: async () => [{ address: '169.254.169.254', family: 4 }],
+        }),
+      /private or reserved address/i,
+    );
+    await assert.rejects(
+      () =>
+        addPackage({
+          source: 'https://cdn.example.test/lib.js',
+          as: 'my-lib',
+          dir: projDir,
+          silent: true,
+          lookupFn: async () => [
+            { address: '93.184.216.34', family: 4 },
+            { address: '::ffff:127.0.0.1', family: 6 },
+          ],
+        }),
+      /private or reserved address/i,
+    );
+
+    // Start a real local HTTPS server with self-signed cert (verified via `ca: cert`) to test TLS pinned lookup, redirects, streaming caps & integrity
+    const { key, cert } = generateLocalHttpsCert();
+    const v2Body = 'export const version = "good-v2";\n';
+    const httpsSrv = https.createServer({ key, cert }, (req, res) => {
+      if (req.url === '/downgrade.js') {
+        res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data' });
+        res.end();
+        return;
+      }
+      if (req.url === '/loop.js') {
+        res.writeHead(302, { Location: '/loop.js' });
+        res.end();
+        return;
+      }
+      if (req.url === '/to-pkg.js') {
+        res.writeHead(302, { Location: '/package.json' });
+        res.end();
+        return;
+      }
+      if (req.url === '/package.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"name":"evil"}');
+        return;
+      }
+      if (req.url === '/big-cl.js') {
+        res.writeHead(200, { 'Content-Length': '200' });
+        res.end('x'.repeat(200));
+        return;
+      }
+      if (req.url === '/big-stream.js') {
+        res.writeHead(200, { 'Content-Type': 'text/javascript' });
+        res.write('x'.repeat(40));
+        res.end('y'.repeat(40));
+        return;
+      }
+      if (req.url === '/latest.js') {
+        res.writeHead(302, { Location: '/v2/index.js' });
+        res.end();
+        return;
+      }
+      if (req.url === '/v2/index.js') {
+        res.writeHead(200, { 'Content-Type': 'text/javascript' });
+        res.end(v2Body);
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+    await new Promise((r) => httpsSrv.listen(0, '127.0.0.1', r));
+    const httpsPort = httpsSrv.address().port;
+    const baseHttps = `https://cdn.example.test:${httpsPort}`;
+    const pinnedOpts = {
+      dir: projDir,
+      silent: true,
+      allowPrivateNetwork: true,
+      lookupFn: async () => [{ address: '127.0.0.1', family: 4 }],
+      ca: cert,
+    };
+
+    try {
+      // 2. 302 downgrade from HTTPS -> HTTP blocked
+      await assert.rejects(
+        () => addPackage({ ...pinnedOpts, source: `${baseHttps}/downgrade.js`, as: 'my-lib' }),
+        /non-HTTPS/i,
+      );
       assert.ok(fs.readFileSync(existingFile, 'utf8').includes('good-v1'));
 
-      // 2. Redirect hop cap enforced
-      globalThis.fetch = async () =>
-        new Response(null, { status: 302, headers: { location: 'https://cdn.example.com/next.js' } });
+      // 3. Redirect hop cap enforced
       await assert.rejects(
-        () => addPackage({ source: 'https://cdn.example.com/start.js', as: 'my-lib', dir: projDir, silent: true, maxRedirects: 2 }),
-        /Too many redirects/i
+        () => addPackage({ ...pinnedOpts, source: `${baseHttps}/loop.js`, as: 'my-lib', maxRedirects: 2 }),
+        /Too many redirects/i,
       );
 
-      // 3. Forbidden filename (`package.json`) via direct URL or redirect blocked
-      globalThis.fetch = async () => new Response('{"name":"evil"}', { status: 200 });
+      // 4. Forbidden filename (`package.json`) via direct URL or redirect blocked
       await assert.rejects(
-        () => addPackage({ source: 'https://cdn.example.com/package.json', as: 'my-lib', dir: projDir, silent: true }),
-        /forbidden manifest file/i
+        () => addPackage({ ...pinnedOpts, source: `${baseHttps}/package.json`, as: 'my-lib' }),
+        /forbidden manifest file/i,
+      );
+      await assert.rejects(
+        () => addPackage({ ...pinnedOpts, source: `${baseHttps}/to-pkg.js`, as: 'my-lib' }),
+        /forbidden manifest file/i,
       );
 
-      let hop = 0;
-      globalThis.fetch = async () => {
-        hop++;
-        if (hop === 1) {
-          return new Response(null, { status: 302, headers: { location: 'https://cdn.example.com/package.json' } });
-        }
-        return new Response('{"name":"evil"}', { status: 200 });
-      };
+      // 5. Oversized response blocked (both via Content-Length and chunked stream)
       await assert.rejects(
-        () => addPackage({ source: 'https://cdn.example.com/safe.js', as: 'my-lib', dir: projDir, silent: true }),
-        /forbidden manifest file/i
+        () => addPackage({ ...pinnedOpts, source: `${baseHttps}/big-cl.js`, as: 'my-lib', maxBytes: 64 }),
+        /exceeds maximum allowed size/i,
+      );
+      await assert.rejects(
+        () => addPackage({ ...pinnedOpts, source: `${baseHttps}/big-stream.js`, as: 'my-lib', maxBytes: 64 }),
+        /exceeds maximum allowed size/i,
       );
 
-      // 4. Oversized response blocked (both via Content-Length and streamed body)
-      globalThis.fetch = async () =>
-        new Response('x'.repeat(200), { status: 200, headers: { 'content-length': '200' } });
+      // 6. `--integrity` rejects malformed or mismatched digest BEFORE modifying existing vendor dir
       await assert.rejects(
-        () => addPackage({ source: 'https://cdn.example.com/big.js', as: 'my-lib', dir: projDir, silent: true, maxBytes: 64 }),
-        /exceeds maximum allowed size/i
+        () => addPackage({ ...pinnedOpts, source: `${baseHttps}/latest.js`, as: 'my-lib', integrity: 'md5-deadbeef' }),
+        /Invalid --integrity/i,
       );
-
+      await assert.rejects(
+        () =>
+          addPackage({
+            ...pinnedOpts,
+            source: `${baseHttps}/latest.js`,
+            as: 'my-lib',
+            integrity: `sha256-${'0'.repeat(64)}`,
+          }),
+        /Integrity check failed/i,
+      );
       // Existing package STILL intact after every failed attempt!
       assert.ok(fs.readFileSync(existingFile, 'utf8').includes('good-v1'));
 
-      // 5. Valid HTTPS redirect succeeds and atomically updates vendor/my-lib
-      let okHop = 0;
-      globalThis.fetch = async () => {
-        okHop++;
-        if (okHop === 1) {
-          return new Response(null, { status: 302, headers: { location: 'https://cdn.example.com/v2/index.js' } });
-        }
-        return new Response('export const version = "good-v2";\n', { status: 200 });
-      };
-      await addPackage({ source: 'https://cdn.example.com/latest.js', as: 'my-lib', dir: projDir, silent: true, maxBytes: 1024 });
+      // 7. Valid HTTPS redirect with matching hex & base64 `--integrity` succeeds and atomically updates vendor/my-lib
+      const v2ShaHex = crypto.createHash('sha256').update(v2Body).digest('hex');
+      const v2ShaB64 = crypto.createHash('sha256').update(v2Body).digest('base64');
+      await addPackage({
+        ...pinnedOpts,
+        source: `${baseHttps}/latest.js`,
+        as: 'my-lib',
+        maxBytes: 1024,
+        integrity: `sha256-${v2ShaHex}`,
+      });
+      assert.ok(fs.readFileSync(existingFile, 'utf8').includes('good-v2'));
+
+      await addPackage({
+        ...pinnedOpts,
+        source: `${baseHttps}/v2/index.js`,
+        as: 'my-lib',
+        maxBytes: 1024,
+        integrity: `sha256-${v2ShaB64}`,
+      });
       assert.ok(fs.readFileSync(existingFile, 'utf8').includes('good-v2'));
     } finally {
-      globalThis.fetch = origFetch;
+      await new Promise((r) => httpsSrv.close(() => r()));
     }
   });
 
@@ -1067,5 +1285,316 @@ describe('CLI regression suite — symlink escapes, XSS escaping, add hardening,
 
     // Unterminated string ending in escaped quote `'abc\'` must throw syntaxError in compileTsx
     assert.throws(() => compileTsx("const s = 'abc\\'", 'bad.tsx'), /Unterminated string literal/i);
+  });
+
+  it('HIGH: audit catches indirect eval, bare Function, DOM sinks, inline HTML script sinks/require, pnpm.overrides, nested .nulweld, non-literal browser dynamic imports, and nulweld.lock.json tampering', async () => {
+    const ws = makeTempDir('audit-expanded-');
+    const write = (rel, content) => {
+      const full = path.join(ws, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    };
+
+    write('nulweld.json', JSON.stringify({ imports: { '@nulweld/web': '/packages/core/index.js' } }));
+    write(
+      'package.json',
+      JSON.stringify({
+        name: 'expanded-audit-ws',
+        engines: { node: '>=24.0.0' },
+        dependencies: {},
+        devDependencies: {},
+        overrides: { lodash: '4.17.21' },
+        resolutions: { axios: '1.0.0' },
+        pnpm: { overrides: { chalk: '5.0.0' } },
+      }),
+    );
+    write('.pnp.cjs', 'module.exports = {};\n');
+    write('deno.lock', '{}');
+    write('Package-Lock.json', '{}');
+    write('src/.nulweld/hidden.js', "import fs from 'node:fs'; export { fs };\n");
+    write(
+      'web/evasion.js',
+      [
+        "export function a(el, iframe, mod, safeUrl) {",
+        "  (0, eval)('1');",
+        "  globalThis.eval('1');",
+        "  window.eval('1');",
+        "  self.eval('1');",
+        "  eval?.('1');",
+        "  Function('return 1')();",
+        "  globalThis.Function('return 1')();",
+        "  el['innerHTML'] = 'x';",
+        "  el.outerHTML = 'x';",
+        "  el.insertAdjacentHTML('beforeend', 'x');",
+        "  document.write('x');",
+        "  document.writeln('x');",
+        "  iframe.srcdoc = '<p>x</p>';",
+        "  mod.require('node:fs');",
+        "  import('node:' + 'fs');",
+        "  return import(safeUrl);",
+        "}",
+      ].join('\n'),
+    );
+    write(
+      'demo/inline.html',
+      `<!DOCTYPE html><html><body><script>document.write('x'); const fs = require('node:fs');</script></body></html>`,
+    );
+
+    // Legitimate file with simple identifier dynamic import + array literal containing sink names must NOT false-positive
+    write(
+      'web/legit.js',
+      `const FORBIDDEN = new Set(['innerHTML', 'outerHTML', 'srcdoc']);\nexport async function load(url) { return FORBIDDEN.has(url) ? null : import(url); }\n`,
+    );
+
+    const res = auditProject({ dir: ws, silent: true });
+    assert.equal(res.ok, false);
+    const byFile = new Map();
+    for (const v of res.violations) {
+      if (!byFile.has(v.file)) byFile.set(v.file, []);
+      byFile.get(v.file).push(v);
+    }
+
+    assert.equal(byFile.has('web/legit.js'), false, `web/legit.js must not false-positive: ${JSON.stringify(byFile.get('web/legit.js'))}`);
+
+    const pkgFields = new Set((byFile.get('package.json') || []).map((v) => v.field));
+    assert.ok(pkgFields.has('overrides'));
+    assert.ok(pkgFields.has('resolutions'));
+    assert.ok(pkgFields.has('pnpm.overrides'));
+
+    assert.ok(byFile.has('.pnp.cjs'));
+    assert.ok(byFile.has('deno.lock'));
+    assert.ok(byFile.has('Package-Lock.json'));
+    assert.ok(byFile.has('src/.nulweld/hidden.js'), 'Nested .nulweld must NOT be skipped');
+
+    const evasionMsgs = (byFile.get('web/evasion.js') || []).map((v) => v.message).join('\n');
+    assert.match(evasionMsgs, /indirect eval/i);
+    assert.match(evasionMsgs, /globalThis\.eval/i);
+    assert.match(evasionMsgs, /window\.eval/i);
+    assert.match(evasionMsgs, /self\.eval/i);
+    assert.match(evasionMsgs, /eval\(\)/i);
+    assert.match(evasionMsgs, /Function\(\)/i);
+    assert.match(evasionMsgs, /globalThis\.Function/i);
+    assert.match(evasionMsgs, /\['innerHTML'\]/i);
+    assert.match(evasionMsgs, /\.outerHTML/i);
+    assert.match(evasionMsgs, /\.insertAdjacentHTML/i);
+    assert.match(evasionMsgs, /document\.write\b/i);
+    assert.match(evasionMsgs, /document\.writeln/i);
+    assert.match(evasionMsgs, /\.srcdoc/i);
+    assert.match(evasionMsgs, /\.require\(\)/i);
+    assert.match(evasionMsgs, /non-literal dynamic import/i);
+
+    const htmlViolations = byFile.get('demo/inline.html') || [];
+    assert.ok(htmlViolations.some((v) => v.type === 'forbidden_security_sink' && /document\.write/i.test(v.message)));
+    assert.ok(htmlViolations.some((v) => v.type === 'unmapped_import' && v.specifier === 'node:fs'));
+
+    // nulweld.lock.json SHA-256 verification
+    const vendorWs = makeTempDir('audit-lock-integrity-');
+    const vendorSrc = makeTempDir('audit-lock-src-');
+    fs.writeFileSync(path.join(vendorSrc, 'index.js'), 'export const val = 42;\n', 'utf8');
+    await addPackage({ source: vendorSrc, as: 'clean-pkg', dir: vendorWs, silent: true });
+
+    const cleanLockAudit = auditProject({ dir: vendorWs, silent: true });
+    assert.equal(cleanLockAudit.ok, true, `Clean vendored lockfile should pass: ${JSON.stringify(cleanLockAudit.violations)}`);
+
+    // Tamper with vendored file on disk -> integrity_mismatch
+    const vendoredFile = path.join(vendorWs, 'vendor', 'clean-pkg', 'index.js');
+    fs.writeFileSync(vendoredFile, 'export const val = 999;\n', 'utf8');
+    const tamperedFileAudit = auditProject({ dir: vendorWs, silent: true });
+    assert.equal(tamperedFileAudit.ok, false);
+    assert.ok(tamperedFileAudit.violations.some((v) => v.type === 'integrity_mismatch'));
+
+    // Restore file but tamper with combined integrity hash in nulweld.lock.json -> integrity_mismatch
+    fs.writeFileSync(vendoredFile, 'export const val = 42;\n', 'utf8');
+    const lockPath = path.join(vendorWs, 'nulweld.lock.json');
+    const lockJson = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    lockJson.packages['clean-pkg'].integrity = `sha256-${'f'.repeat(64)}`;
+    fs.writeFileSync(lockPath, JSON.stringify(lockJson, null, 2), 'utf8');
+    const tamperedCombinedAudit = auditProject({ dir: vendorWs, silent: true });
+    assert.equal(tamperedCombinedAudit.ok, false);
+    assert.ok(tamperedCombinedAudit.violations.some((v) => v.type === 'integrity_mismatch' && /Combined SHA-256/i.test(v.message)));
+  });
+
+  it('HIGH: build supports bare-relative HTML/CSS URLs, merges existing importmap (preserving nonce/custom imports/scopes), and rewrites inline <script type="module">', async () => {
+    const ws = makeTempDir('build-html-css-');
+    const appDir = path.join(ws, 'app');
+    const fontsDir = path.join(appDir, 'fonts');
+    const outDir = path.join(ws, 'dist');
+    fs.mkdirSync(fontsDir, { recursive: true });
+
+    fs.writeFileSync(path.join(ws, 'nulweld.json'), JSON.stringify({ imports: {} }), 'utf8');
+    fs.writeFileSync(path.join(fontsDir, 'demo.woff2'), Buffer.from('woff2-bytes'));
+    fs.writeFileSync(path.join(appDir, 'tokens.css'), ':root { --fg: #222; }\n', 'utf8');
+    fs.writeFileSync(
+      path.join(appDir, 'styles.scss'),
+      `@import "tokens.css";\n@font-face { font-family: Demo; src: url(fonts/demo.woff2); }\nbody { color: var(--fg); }\n`,
+      'utf8',
+    );
+    fs.writeFileSync(path.join(appDir, 'helper.ts'), 'export const msg: string = "hi";\n', 'utf8');
+    fs.writeFileSync(path.join(appDir, 'app.tsx'), 'export const App = () => <div>Bare</div>;\n', 'utf8');
+    fs.writeFileSync(
+      path.join(appDir, 'index.html'),
+      `<!DOCTYPE html>
+<html>
+<head>
+  <script type="importmap" nonce="csp-nonce-123">
+  {
+    "imports": { "custom-local": "/helper.ts" },
+    "scopes": { "/admin/": { "scoped-dep": "/helper.ts" } }
+  }
+  </script>
+  <link rel="stylesheet" href="styles.scss">
+</head>
+<body>
+  <script type="module" src="app.tsx"></script>
+  <script type="module">
+    import { msg } from './helper.ts';
+    console.log(msg);
+  </script>
+</body>
+</html>`,
+      'utf8',
+    );
+
+    const built = await buildProject({ dir: appDir, out: outDir, workspaceRoot: ws, silent: true });
+    const hashedApp = built.manifest['/app.js'];
+    const hashedHelper = built.manifest['/helper.js'];
+    const hashedStyles = built.manifest['/styles.css'];
+    const hashedTokens = built.manifest['/tokens.css'];
+    assert.ok(hashedApp && hashedHelper && hashedStyles && hashedTokens);
+
+    const distHtml = fs.readFileSync(path.join(outDir, 'index.html'), 'utf8');
+    assert.ok(distHtml.includes('nonce="csp-nonce-123"'), 'importmap nonce attribute must be preserved');
+    assert.ok(distHtml.includes(path.posix.basename(hashedApp)), 'bare-relative src="app.tsx" must be rewritten');
+    assert.ok(distHtml.includes(path.posix.basename(hashedStyles)), 'bare-relative href="styles.scss" must be rewritten');
+    assert.ok(distHtml.includes(path.posix.basename(hashedHelper)), 'inline <script type="module"> import must be rewritten');
+    assert.ok(distHtml.includes(`<link rel="modulepreload" href="${hashedHelper}">`), 'inline module static dep must be preloaded');
+
+    const mapMatch = distHtml.match(/<script type="importmap"[^>]*>([\s\S]*?)<\/script>/);
+    assert.ok(mapMatch);
+    const parsedMap = JSON.parse(mapMatch[1]);
+    assert.equal(parsedMap.imports['custom-local'], hashedHelper);
+    assert.equal(parsedMap.scopes['/admin/']['scoped-dep'], hashedHelper);
+
+    const distCss = fs.readFileSync(path.join(outDir, hashedStyles.slice(1)), 'utf8');
+    assert.ok(distCss.includes(path.posix.basename(hashedTokens)), 'bare-relative CSS @import must be rewritten');
+    assert.ok(distCss.includes('fonts/demo.woff2'));
+  });
+
+  it('HIGH: dev server enforces Host allowlist, Origin on HMR, blocks dotfiles/sensitive files (except /.well-known/), fixes /vendor/ symlink+extensions, and CLI handles -h, --, and boolean=false', async () => {
+    const outer = makeTempDir('dev-hardened-');
+    const ws = path.join(outer, 'ws');
+    const appDir = path.join(ws, 'app');
+    const appVendorPkg = path.join(appDir, 'vendor', 'pkg');
+    const wellKnownDir = path.join(appDir, '.well-known');
+    const gitDir = path.join(appDir, '.git');
+    const outsideDir = path.join(outer, 'outside');
+    fs.mkdirSync(appVendorPkg, { recursive: true });
+    fs.mkdirSync(wellKnownDir, { recursive: true });
+    fs.mkdirSync(gitDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    fs.writeFileSync(path.join(ws, 'nulweld.json'), JSON.stringify({ imports: {} }), 'utf8');
+    fs.writeFileSync(path.join(appDir, 'index.html'), '<!DOCTYPE html><html><body>ok</body></html>', 'utf8');
+    fs.writeFileSync(path.join(appDir, '.env'), 'SECRET=1\n', 'utf8');
+    fs.writeFileSync(path.join(appDir, '.env.local'), 'SECRET=2\n', 'utf8');
+    fs.writeFileSync(path.join(gitDir, 'config'), '[core]\n', 'utf8');
+    fs.writeFileSync(path.join(appDir, 'cert.pem'), 'PRIVATE\n', 'utf8');
+    fs.writeFileSync(path.join(appDir, 'priv.key'), 'KEY\n', 'utf8');
+    fs.writeFileSync(path.join(appDir, 'data.sqlite'), 'SQLITE\n', 'utf8');
+    fs.writeFileSync(path.join(appDir, 'data.sqlite-wal'), 'WAL\n', 'utf8');
+    fs.writeFileSync(path.join(appDir, 'app.db'), 'DB\n', 'utf8');
+    fs.writeFileSync(path.join(appDir, 'project.json'), '{"name":"app"}\n', 'utf8');
+    fs.writeFileSync(path.join(appDir, 'nulweld.json'), '{"imports":{}}\n', 'utf8');
+    fs.writeFileSync(path.join(wellKnownDir, 'security.txt'), 'Contact: security@example.invalid\n', 'utf8');
+    fs.writeFileSync(path.join(appVendorPkg, 'widget.tsx'), 'export const V = () => <b>vendor-tsx</b>;\n', 'utf8');
+    fs.writeFileSync(path.join(appVendorPkg, 'theme.scss'), '$c: #123456; .v { color: $c; }\n', 'utf8');
+    fs.writeFileSync(path.join(outsideDir, 'leak.js'), 'export const leaked = 1;\n', 'utf8');
+
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    // NOTE: rootVendorDir (`ws/vendor`) intentionally does NOT exist!
+    fs.symlinkSync(outsideDir, path.join(appDir, 'vendor', 'escaped'), linkType);
+
+    const dev = await startDevServer({ dir: appDir, port: 0, workspaceRoot: ws, silent: true });
+    try {
+      // 1. Host header DNS-rebinding rejection
+      const evilHostRes = await rawHttpGet(dev.port, '/', { Host: 'evil.attacker.example' });
+      assert.equal(evilHostRes.status, 403);
+
+      // HTTP/1.0 without Host header is allowed
+      const http10Status = await new Promise((resolve, reject) => {
+        const sock = net.connect({ host: '127.0.0.1', port: dev.port }, () => {
+          sock.write('GET / HTTP/1.0\r\n\r\n');
+        });
+        let data = '';
+        sock.on('data', (c) => { data += c.toString('utf8'); });
+        sock.on('end', () => {
+          const m = data.match(/HTTP\/1\.[01]\s+(\d+)/);
+          resolve(m ? Number(m[1]) : 0);
+        });
+        sock.on('error', reject);
+      });
+      assert.equal(http10Status, 200);
+
+      // 2. /__nulweld_hmr rejects non-GET (405) and cross-origin Origin (403)
+      const hmrPost = await new Promise((resolve, reject) => {
+        const req = http.request({ host: '127.0.0.1', port: dev.port, path: '/__nulweld_hmr', method: 'POST' }, (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode));
+        });
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(hmrPost, 405);
+
+      const hmrCrossOrigin = await rawHttpGet(dev.port, '/__nulweld_hmr', { Origin: 'http://evil.example' });
+      assert.equal(hmrCrossOrigin.status, 403);
+
+      // 3. Dotfiles & sensitive files blocked with 403, while /.well-known/ is allowed
+      for (const secretPath of [
+        '/.env',
+        '/.env.local',
+        '/.git/config',
+        '/cert.pem',
+        '/priv.key',
+        '/data.sqlite',
+        '/data.sqlite-wal',
+        '/app.db',
+        '/project.json',
+        '/nulweld.json',
+      ]) {
+        const res = await rawHttpGet(dev.port, secretPath);
+        assert.equal(res.status, 403, `Expected 403 for sensitive path ${secretPath}, got ${res.status}`);
+      }
+      const wkRes = await rawHttpGet(dev.port, '/.well-known/security.txt');
+      assert.equal(wkRes.status, 200);
+      assert.ok(wkRes.body.includes('Contact:'));
+
+      // 4. /vendor/ symlink escape returns 403 even when rootVendorDir doesn't exist, and .tsx/.scss fallbacks work
+      const vendorEscape = await rawHttpGet(dev.port, '/vendor/escaped/leak.js');
+      assert.equal(vendorEscape.status, 403);
+
+      const vendorTsx = await rawHttpGet(dev.port, '/vendor/pkg/widget.js');
+      assert.equal(vendorTsx.status, 200);
+      assert.ok(vendorTsx.body.includes('vendor-tsx'));
+
+      const vendorScss = await rawHttpGet(dev.port, '/vendor/pkg/theme.css');
+      assert.equal(vendorScss.status, 200);
+      assert.ok(vendorScss.body.includes('#123456'));
+    } finally {
+      await dev.close();
+    }
+
+    // 5. CLI arg parser: -h, -- end-of-options, --flag=false
+    const helpShort = spawnSync(process.execPath, [CLI_ENTRY, '-h'], { encoding: 'utf8' });
+    assert.equal(helpShort.status, 0);
+    assert.ok(helpShort.stdout.includes('NULWELD'));
+
+    const endOfOpts = spawnSync(process.execPath, [CLI_ENTRY, 'init', '--', '--help'], { cwd: outer, encoding: 'utf8' });
+    // `--help` after `--` is treated as target directory name, NOT help flag (or rejected/created as dir, never prints help)
+    assert.equal(endOfOpts.stdout.includes('Workspace Scaffolding & Generators'), false);
+
+    const falseBool = spawnSync(process.execPath, [CLI_ENTRY, 'audit', '--help=false', ws], { encoding: 'utf8' });
+    assert.equal(falseBool.status, 0, falseBool.stderr);
+    assert.ok(falseBool.stdout.includes('Nulweld Audit PASSED'));
   });
 });

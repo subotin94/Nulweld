@@ -25,12 +25,35 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PACKAGES_DIR = path.resolve(__dirname, '..');
 
+/**
+ * Resolve a sibling Nulweld package directory, preferring the monorepo sibling path
+ * and falling back to `import.meta.resolve(pkgSpecifier)` when installed standalone.
+ * @param {string} siblingName
+ * @param {string} pkgSpecifier
+ * @returns {string}
+ */
+function resolveSiblingPackageDir(siblingName, pkgSpecifier) {
+  const monorepoDir = path.resolve(PACKAGES_DIR, siblingName);
+  if (fs.existsSync(monorepoDir)) {
+    return monorepoDir;
+  }
+  try {
+    const resolvedUrl = import.meta.resolve(pkgSpecifier);
+    if (resolvedUrl && resolvedUrl.startsWith('file:')) {
+      return path.dirname(fileURLToPath(resolvedUrl));
+    }
+  } catch {
+    // fallback to monorepo dir
+  }
+  return monorepoDir;
+}
+
 const ASSET_SCOPES = Object.freeze({
   'devtools/client': path.resolve(__dirname, 'client'),
   client: path.resolve(__dirname, 'client'),
-  core: path.resolve(PACKAGES_DIR, 'core'),
-  'ui': path.resolve(PACKAGES_DIR, 'ui'),
-  'styles': path.resolve(PACKAGES_DIR, 'styles'),
+  core: resolveSiblingPackageDir('core', '@nulweld/web'),
+  ui: resolveSiblingPackageDir('ui', '@nulweld/ui'),
+  styles: resolveSiblingPackageDir('styles', '@nulweld/styles/tokens.css'),
 });
 
 const ALLOWED_EXTENSIONS = Object.freeze(
@@ -85,7 +108,7 @@ export function escapeHtml(input) {
  * @returns {string}
  */
 export function safeSerializeJson(value) {
-  return JSON.stringify(value)
+  return (JSON.stringify(value) ?? 'null')
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
     .replace(/&/g, '\\u0026')
@@ -107,23 +130,26 @@ function extractRawPathOnly(rawUrl) {
 }
 
 /**
- * Extended unsafe-path detector covering raw and arbitrarily multi-encoded traversal
- * (`..`, `%2e%2e`, `%252e`, `%25252e`, etc.), encoded path separators (`%2f`, `%5c`),
- * null bytes, control characters, and backslashes via iterative decoding.
+ * Traversal-only path detector (blocks raw/multi-encoded `..`, `%2f`, `%5c`, `\`, `\0`, and control chars)
+ * without rejecting colons (`:`), so middleware pre-checks never interfere with unrelated custom-verb routes
+ * (e.g. `/api/orders/42:cancel`) while still blocking all traversal before URL normalization.
  * @param {string} rawInput
  * @returns {boolean}
  */
-export function isUnsafeAssetPath(rawInput) {
+function isUnsafeTraversalPath(rawInput) {
   if (typeof rawInput !== 'string') return true;
   const raw = extractRawPathOnly(rawInput);
 
   let cur = raw;
   for (let pass = 0; pass < 5; pass++) {
-    if (hasUnsafePath(cur)) return true;
     if (/[\u0000-\u001f\u007f]/.test(cur)) return true;
     if (cur.includes('\\')) return true;
     if (/%2f|%5c|%00/i.test(cur)) return true;
-    if (cur.split('/').some((seg) => seg === '..')) return true;
+    for (const seg of cur.split('/')) {
+      if (seg === '..') return true;
+      const lower = seg.toLowerCase();
+      if (lower === '%2e%2e' || lower === '.%2e' || lower === '%2e.') return true;
+    }
 
     let next;
     try {
@@ -137,8 +163,7 @@ export function isUnsafeAssetPath(rawInput) {
     cur = next;
   }
 
-  // Still changing after max decode passes or unsafe after final decode
-  if (hasUnsafePath(cur) || /[\u0000-\u001f\u007f]/.test(cur) || cur.includes('\\') || cur.split('/').some((seg) => seg === '..')) {
+  if (/[\u0000-\u001f\u007f]/.test(cur) || cur.includes('\\') || cur.split('/').some((seg) => seg === '..')) {
     return true;
   }
   try {
@@ -147,6 +172,35 @@ export function isUnsafeAssetPath(rawInput) {
     return true;
   }
   return false;
+}
+
+/**
+ * Extended unsafe-path detector for filesystem assets covering raw and arbitrarily multi-encoded
+ * traversal (`..`, `%2e%2e`, `%252e`, `%25252e`, etc.), encoded path separators (`%2f`, `%5c`),
+ * colons (`:`, `%3a`), null bytes, control characters, and backslashes via iterative decoding.
+ * @param {string} rawInput
+ * @returns {boolean}
+ */
+export function isUnsafeAssetPath(rawInput) {
+  if (typeof rawInput !== 'string') return true;
+  if (isUnsafeTraversalPath(rawInput)) return true;
+  const raw = extractRawPathOnly(rawInput);
+
+  let cur = raw;
+  for (let pass = 0; pass < 5; pass++) {
+    if (hasUnsafePath(cur)) return true;
+    let next;
+    try {
+      next = decodeURIComponent(cur);
+    } catch {
+      return true;
+    }
+    if (next === cur) {
+      return false;
+    }
+    cur = next;
+  }
+  return hasUnsafePath(cur);
 }
 
 /**
@@ -273,19 +327,44 @@ export function resolveDevToolsAsset(rawAssetSubpath, scopeMap = ASSET_SCOPES) {
     return { ok: false, status: 403, reason: `Disallowed asset extension "${ext || '(none)'}"` };
   }
 
-  const safePath = resolveStaticSafePath(matchedRoot, `/${relWithinScope}`);
+  // Canonicalize matchedRoot so symlinked deploy/repo roots compute clean relative paths
+  const resolvedRoot = path.resolve(matchedRoot);
+  let realRoot = resolvedRoot;
+  if (fs.existsSync(resolvedRoot)) {
+    try {
+      realRoot = fs.realpathSync(resolvedRoot);
+    } catch {
+      return { ok: false, status: 403, reason: 'Unable to canonicalize allowed asset root' };
+    }
+  }
+
+  const safePath = resolveStaticSafePath(realRoot, `/${relWithinScope}`);
   if (!safePath) {
     return { ok: false, status: 403, reason: 'Resolved path escaped allowed root' };
   }
 
-  // Re-verify resolved relative segments have no dotfile/traversal segments
-  const resolvedRel = path.relative(path.resolve(matchedRoot), safePath);
+  // Re-verify resolved relative segments against canonical realRoot have no dotfile/traversal segments
+  const resolvedRel = path.relative(realRoot, safePath);
+  if (!resolvedRel || resolvedRel.startsWith('..') || path.isAbsolute(resolvedRel)) {
+    return { ok: false, status: 403, reason: 'Resolved path escaped allowed root' };
+  }
   const resolvedParts = resolvedRel.split(/[\\/]+/).filter(Boolean);
   if (resolvedParts.some((seg) => seg.startsWith('.') || seg === '..')) {
     return { ok: false, status: 403, reason: 'Resolved dotfile segment rejected' };
   }
 
-  return { ok: true, filePath: safePath, ext };
+  // Re-validate filename, denied filenames, `.d.ts`, and extension AFTER symlink resolution
+  // so intra-scope symlinks (e.g. `alias.js -> package.json`) can never bypass allowlists
+  const resolvedFileName = path.basename(safePath).toLowerCase();
+  if (DENIED_FILENAMES.has(resolvedFileName) || resolvedFileName.endsWith('.d.ts')) {
+    return { ok: false, status: 403, reason: 'Disallowed resolved file type' };
+  }
+  const resolvedExt = path.extname(resolvedFileName);
+  if (!ALLOWED_EXTENSIONS.has(resolvedExt)) {
+    return { ok: false, status: 403, reason: `Disallowed resolved asset extension "${resolvedExt || '(none)'}"` };
+  }
+
+  return { ok: true, filePath: safePath, ext: resolvedExt };
 }
 
 /**
@@ -366,19 +445,58 @@ export async function serveDevToolsAssetResponse(ctx, rawSubPath, scopeMap = ASS
 }
 
 /**
+ * Match a raw request path cleanly at a leading or `globalPrefix` boundary for `<basePath>/assets/`
+ * or `<basePath>/client/` without arbitrary substring `.includes()` matching.
+ *
+ * @param {string} pathStr
+ * @param {string} assetsPrefix
+ * @param {string} clientPrefix
+ * @param {RegExp} prefixedAssetsRe
+ * @param {RegExp} prefixedClientRe
+ * @returns {{ kind: 'assets' | 'client', direct: boolean, subPath: string } | null}
+ */
+function matchDevToolsAssetPrefix(pathStr, assetsPrefix, clientPrefix, prefixedAssetsRe, prefixedClientRe) {
+  if (pathStr.startsWith(assetsPrefix)) {
+    return { kind: 'assets', direct: true, subPath: pathStr.slice(assetsPrefix.length) };
+  }
+  if (pathStr.startsWith(clientPrefix)) {
+    return { kind: 'client', direct: true, subPath: pathStr.slice(clientPrefix.length) };
+  }
+  const mAssets = prefixedAssetsRe.exec(pathStr);
+  if (mAssets) {
+    return { kind: 'assets', direct: false, subPath: mAssets[1] };
+  }
+  const mClient = prefixedClientRe.exec(pathStr);
+  if (mClient) {
+    return { kind: 'client', direct: false, subPath: mClient[1] };
+  }
+  return null;
+}
+
+/**
  * Create middleware inspecting raw unnormalized request URLs under `<basePath>/assets/*`
  * and `<basePath>/client/*` BEFORE URL normalization collapses `..` segments.
  *
  * @param {{
  *   basePath?: string,
+ *   globalPrefix?: string,
  *   rejectTraversalOnly?: boolean,
  * }} [options]
  */
 export function createDevToolsAssetMiddleware(options = {}) {
   const basePath = normalizePath(options.basePath || '/__devtools');
-  const assetsPrefix = basePath === '/' ? '/assets/' : `${basePath}/assets/`;
-  const clientPrefix = basePath === '/' ? '/client/' : `${basePath}/client/`;
+  const explicitGlobalPrefix = options.globalPrefix ? normalizePath(options.globalPrefix) : '';
+  const effectiveBase = explicitGlobalPrefix && explicitGlobalPrefix !== '/'
+    ? (basePath === '/' ? explicitGlobalPrefix : `${explicitGlobalPrefix}${basePath}`)
+    : basePath;
+  const assetsPrefix = effectiveBase === '/' ? '/assets/' : `${effectiveBase}/assets/`;
+  const clientPrefix = effectiveBase === '/' ? '/client/' : `${effectiveBase}/client/`;
   const rejectTraversalOnly = Boolean(options.rejectTraversalOnly);
+
+  const escAssets = assetsPrefix.slice(1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escClient = clientPrefix.slice(1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const prefixedAssetsRe = new RegExp(`^\\/(?:[A-Za-z0-9_-]+\\/){1,4}${escAssets}(.*)$`);
+  const prefixedClientRe = new RegExp(`^\\/(?:[A-Za-z0-9_-]+\\/){1,4}${escClient}(.*)$`);
 
   return async function devToolsAssetMiddleware(ctx, next) {
     if (ctx.method !== 'GET' && ctx.method !== 'HEAD') {
@@ -388,20 +506,22 @@ export function createDevToolsAssetMiddleware(options = {}) {
     const rawPathOnly = extractRawPathOnly(ctx.rawUrl || ctx.url?.pathname || '');
     const pathnameOnly = String(ctx.url?.pathname || '');
 
-    const matchesAssetsRaw = rawPathOnly.startsWith(assetsPrefix);
-    const matchesClientRaw = rawPathOnly.startsWith(clientPrefix);
-    const matchesAssetsNorm = pathnameOnly.startsWith(assetsPrefix);
-    const matchesClientNorm = pathnameOnly.startsWith(clientPrefix);
-    const matchesPrefixedRaw =
-      !matchesAssetsRaw &&
-      !matchesClientRaw &&
-      (rawPathOnly.includes(assetsPrefix) || rawPathOnly.includes(clientPrefix));
+    const rawMatch = matchDevToolsAssetPrefix(rawPathOnly, assetsPrefix, clientPrefix, prefixedAssetsRe, prefixedClientRe);
+    const normMatch = !rawMatch
+      ? matchDevToolsAssetPrefix(pathnameOnly, assetsPrefix, clientPrefix, prefixedAssetsRe, prefixedClientRe)
+      : null;
 
-    if (!matchesAssetsRaw && !matchesClientRaw && !matchesAssetsNorm && !matchesClientNorm && !matchesPrefixedRaw) {
+    if (!rawMatch && !normMatch) {
       return next();
     }
 
-    if (isUnsafeAssetPath(rawPathOnly)) {
+    // In traversal-only mode, block dot-segment/separator/null-byte traversal before URL normalization,
+    // letting clean paths (and unrelated colon-verb routes) proceed to routing where DevToolsController
+    // enforces full `isUnsafeAssetPath` (including colon rejection) on matched asset routes.
+    const unsafe = rejectTraversalOnly
+      ? isUnsafeTraversalPath(rawPathOnly)
+      : isUnsafeAssetPath(rawPathOnly);
+    if (unsafe) {
       return new Response('Forbidden', {
         status: 403,
         headers: {
@@ -411,18 +531,12 @@ export function createDevToolsAssetMiddleware(options = {}) {
       });
     }
 
-    if (rejectTraversalOnly || matchesPrefixedRaw) {
+    if (rejectTraversalOnly || (rawMatch && !rawMatch.direct) || (normMatch && !normMatch.direct)) {
       return next();
     }
 
-    const subPath = matchesAssetsRaw
-      ? rawPathOnly.slice(assetsPrefix.length)
-      : matchesClientRaw
-        ? `client/${rawPathOnly.slice(clientPrefix.length)}`
-        : matchesAssetsNorm
-          ? pathnameOnly.slice(assetsPrefix.length)
-          : `client/${pathnameOnly.slice(clientPrefix.length)}`;
-
+    const active = rawMatch || normMatch;
+    const subPath = active.kind === 'assets' ? active.subPath : `client/${active.subPath}`;
     return serveDevToolsAssetResponse(ctx, subPath);
   };
 }

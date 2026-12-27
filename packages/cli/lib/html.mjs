@@ -1,12 +1,14 @@
 /**
  * HTML helpers: import-map injection, XSS-safe script JSON & attribute escaping,
- * tag attribute parsing, and HMR script injection for `@nulweld/cli`.
- * Zero external dependencies.
+ * tag attribute parsing, comment/rawtext-aware tag scanning, and HMR script injection
+ * for `@nulweld/cli`. Zero external dependencies.
  */
 
 import { HMR_CLIENT_SCRIPT } from './constants.mjs';
 
-export const IMPORTMAP_TAG_RE = /<script\b[^>]*\btype\s*=\s*(?:["']importmap["']|importmap\b)[^>]*>([\s\S]*?)<\/script>/i;
+export const IMPORTMAP_TAG_RE = /<script\b([^>]*\btype\s*=\s*(?:["']importmap["']|importmap\b)[^>]*)>([\s\S]*?)<\/script\s*>/i;
+
+const HMR_SENTINEL_RE = /<script\b[^>]*\bid\s*=\s*(?:["']__nulweld_hmr_client["']|__nulweld_hmr_client\b)/i;
 
 export function serializeJsonForScript(data) {
   return JSON.stringify(data, null, 2)
@@ -38,23 +40,143 @@ export function parseHtmlTagAttrs(attrStr) {
   return attrs;
 }
 
+/**
+ * Scan HTML top-level tags while skipping HTML comments (`<!--...-->`) and rawtext bodies
+ * of `<script>...</script>` and `<style>...</style>`.
+ */
+export function scanHtmlTags(html) {
+  const tags = [];
+  const len = html.length;
+  let i = 0;
+
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) break;
+
+    // HTML comment `<!-- ... -->`
+    if (html.startsWith('<!--', lt)) {
+      const endComment = html.indexOf('-->', lt + 4);
+      i = endComment === -1 ? len : endComment + 3;
+      continue;
+    }
+
+    // Doctype / declaration / CDATA / processing instruction
+    const nextChar = html[lt + 1] || '';
+    if (nextChar === '!' || nextChar === '?') {
+      const gt = html.indexOf('>', lt + 2);
+      i = gt === -1 ? len : gt + 1;
+      continue;
+    }
+
+    const isClose = nextChar === '/';
+    let nameStart = lt + (isClose ? 2 : 1);
+    while (nameStart < len && /\s/.test(html[nameStart])) nameStart++;
+    let nameEnd = nameStart;
+    while (nameEnd < len && /[a-zA-Z0-9:_-]/.test(html[nameEnd])) nameEnd++;
+    if (nameEnd === nameStart) {
+      i = lt + 1;
+      continue;
+    }
+    const name = html.slice(nameStart, nameEnd).toLowerCase();
+
+    // Find closing `>` respecting quoted attribute values
+    let p = nameEnd;
+    let quote = null;
+    while (p < len) {
+      const c = html[p];
+      if (quote) {
+        if (c === quote) quote = null;
+      } else if (c === '"' || c === "'") {
+        quote = c;
+      } else if (c === '>') {
+        break;
+      }
+      p++;
+    }
+    if (p >= len) break;
+    const tagEnd = p + 1;
+    const rawAttrs = isClose ? '' : html.slice(nameEnd, p);
+
+    if (!isClose && (name === 'script' || name === 'style')) {
+      const closeRe = name === 'script' ? /<\/script\s*>/gi : /<\/style\s*>/gi;
+      closeRe.lastIndex = tagEnd;
+      const closeMatch = closeRe.exec(html);
+      const bodyEnd = closeMatch ? closeMatch.index : len;
+      const fullEnd = closeMatch ? closeMatch.index + closeMatch[0].length : len;
+      tags.push({
+        name,
+        isClose: false,
+        start: lt,
+        openEnd: tagEnd,
+        bodyStart: tagEnd,
+        bodyEnd,
+        end: fullEnd,
+        rawAttrs,
+        openTag: html.slice(lt, tagEnd),
+        closeTag: closeMatch ? closeMatch[0] : `</${name}>`,
+      });
+      i = fullEnd;
+      continue;
+    }
+
+    tags.push({
+      name,
+      isClose,
+      start: lt,
+      openEnd: tagEnd,
+      end: tagEnd,
+      rawAttrs,
+    });
+    i = tagEnd;
+  }
+
+  return tags;
+}
+
+export function findImportMapTag(html) {
+  for (const tag of scanHtmlTags(html)) {
+    if (tag.isClose || tag.name !== 'script') continue;
+    const attrs = parseHtmlTagAttrs(tag.rawAttrs);
+    if (String(attrs.type || '').trim().toLowerCase() === 'importmap') {
+      return tag;
+    }
+  }
+  return null;
+}
+
 export function hasImportMapTag(html) {
-  return /<script\b[^>]*\btype\s*=\s*(?:["']importmap["']|importmap\b)[^>]*>/i.test(html);
+  return findImportMapTag(html) !== null;
 }
 
 export function injectIntoHead(html, snippet) {
-  const headMatch = html.match(/<head\b[^>]*>/i);
-  if (headMatch) {
-    const insertPos = headMatch.index + headMatch[0].length;
-    return `${html.slice(0, insertPos)}\n  ${snippet}${html.slice(insertPos)}`;
+  const tags = scanHtmlTags(html);
+  const headOpen = tags.find((t) => !t.isClose && t.name === 'head');
+  if (headOpen) {
+    return `${html.slice(0, headOpen.end)}\n  ${snippet}${html.slice(headOpen.end)}`;
   }
   return `${snippet}\n${html}`;
 }
 
+export function injectBeforeHeadClose(html, snippet) {
+  const tags = scanHtmlTags(html);
+  let lastHeadClose = null;
+  for (const t of tags) {
+    if (t.isClose && t.name === 'head') lastHeadClose = t;
+  }
+  if (lastHeadClose) {
+    return `${html.slice(0, lastHeadClose.start)}${snippet}\n${html.slice(lastHeadClose.start)}`;
+  }
+  return `${html}\n${snippet}`;
+}
+
 export function injectBeforeBodyClose(html, snippet) {
-  const idx = html.search(/<\/body\s*>/i);
-  if (idx !== -1) {
-    return `${html.slice(0, idx)}${snippet}\n${html.slice(idx)}`;
+  const tags = scanHtmlTags(html);
+  let lastBodyClose = null;
+  for (const t of tags) {
+    if (t.isClose && t.name === 'body') lastBodyClose = t;
+  }
+  if (lastBodyClose) {
+    return `${html.slice(0, lastBodyClose.start)}${snippet}\n${html.slice(lastBodyClose.start)}`;
   }
   return `${html}\n${snippet}`;
 }
@@ -64,27 +186,33 @@ export function transformDevHtml(html, resolveImports, npmImports = {}) {
   const mergedImports = { ...(npmImports || {}), ...(resolveImports || {}) };
   const hasMerged = Object.keys(mergedImports).length > 0;
 
-  if (!hasImportMapTag(result)) {
+  const existingMapTag = findImportMapTag(result);
+  if (!existingMapTag) {
     if (hasMerged) {
       const importMapTag = `<script type="importmap">\n${serializeJsonForScript({ imports: mergedImports })}\n  </script>`;
       result = injectIntoHead(result, importMapTag);
     }
   } else if (hasMerged) {
     // Merge discovered workspace lib / nulweld.json / consumer npm imports into existing HTML importmap
-    // without overriding explicit entries declared in the HTML file.
-    result = result.replace(IMPORTMAP_TAG_RE, (fullMatch, body) => {
-      try {
-        const parsed = JSON.parse(body);
-        const existing = parsed && typeof parsed.imports === 'object' ? parsed.imports : {};
+    // without overriding explicit entries declared in the HTML file, preserving original tag attributes (e.g. nonce).
+    const body = result.slice(existingMapTag.bodyStart, existingMapTag.bodyEnd);
+    try {
+      const parsed = JSON.parse(body);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const existing =
+          parsed.imports && typeof parsed.imports === 'object' && !Array.isArray(parsed.imports)
+            ? parsed.imports
+            : {};
         const combined = { ...mergedImports, ...existing };
-        return `<script type="importmap">\n${serializeJsonForScript({ ...parsed, imports: combined })}\n  </script>`;
-      } catch {
-        return fullMatch;
+        const replacement = `${existingMapTag.openTag}\n${serializeJsonForScript({ ...parsed, imports: combined })}\n  ${existingMapTag.closeTag}`;
+        result = `${result.slice(0, existingMapTag.start)}${replacement}${result.slice(existingMapTag.end)}`;
       }
-    });
+    } catch {
+      // Preserve malformed importmap verbatim
+    }
   }
 
-  if (!result.includes('/__nulweld_hmr')) {
+  if (!HMR_SENTINEL_RE.test(result)) {
     result = injectBeforeBodyClose(result, HMR_CLIENT_SCRIPT);
   }
   return result;

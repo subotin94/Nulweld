@@ -98,7 +98,16 @@ export class RcAutocomplete extends Component {
   debounceTimer = null;
   typing = false;
   lastExternal = '';
+  /** @type {string | null} */
+  lastEmittedInput = null;
   uid = createUiId('rc-ac');
+
+  _clearDebounceTimer() {
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+  }
 
   internalText = signal('');
   selectedValue = signal(/** @type {string | number | undefined} */ (undefined));
@@ -140,7 +149,8 @@ export class RcAutocomplete extends Component {
       (isSignalValue || typeof props.onInput === 'function' || typeof props.onChange === 'function');
     const rawExt = isControlled ? unwrap(props.value) : undefined;
     const externalStr = rawExt === null || rawExt === undefined ? '' : String(rawExt);
-    const isTyping = this.typing && this.lastExternal === externalStr;
+    const isTyping =
+      this.typing && (this.lastExternal === externalStr || this.lastEmittedInput === externalStr);
     const matchedExternalOpt = isControlled && !isTyping
       ? resolvedOptions.find((o) => valuesEqual(o.value, externalStr))
       : null;
@@ -193,6 +203,8 @@ export class RcAutocomplete extends Component {
         const host = this.hostRef.current;
         if (host && typeof host.contains === 'function' && !host.contains(e.target)) {
           this.typing = false;
+          this.lastEmittedInput = null;
+          this._clearDebounceTimer();
           batch(() => {
             this.open.value = false;
             this.focused.value = false;
@@ -211,10 +223,7 @@ export class RcAutocomplete extends Component {
       disposeOutside();
       disposePos();
       disposeDisabled();
-      if (this.debounceTimer !== null) {
-        clearTimeout(this.debounceTimer);
-        this.debounceTimer = null;
-      }
+      this._clearDebounceTimer();
     };
   }
 
@@ -277,7 +286,12 @@ export class RcAutocomplete extends Component {
       rawExternalValue === null || rawExternalValue === undefined ? '' : String(rawExternalValue);
     if (this.lastExternal !== externalStr) {
       this.lastExternal = externalStr;
-      this.typing = false;
+      if (this.typing && this.lastEmittedInput === externalStr) {
+        this.lastEmittedInput = null;
+      } else {
+        this.typing = false;
+        this.lastEmittedInput = null;
+      }
     }
     const matchedExternalOpt = isControlled && !this.typing
       ? resolvedOptions.find((o) => valuesEqual(o.value, externalStr))
@@ -320,10 +334,7 @@ export class RcAutocomplete extends Component {
     /** @param {string} q */
     const scheduleSearch = (q) => {
       if (typeof onSearch !== 'function') return;
-      if (this.debounceTimer !== null) {
-        clearTimeout(this.debounceTimer);
-        this.debounceTimer = null;
-      }
+      this._clearDebounceTimer();
       const ms = Math.max(0, Number(debounceMs) || 0);
       if (ms > 0) {
         this.debounceTimer = setTimeout(() => {
@@ -357,6 +368,8 @@ export class RcAutocomplete extends Component {
     const selectOption = (opt) => {
       if (!opt || opt.disabled || isDisabled) return;
       this.typing = false;
+      this.lastEmittedInput = null;
+      this._clearDebounceTimer();
       batch(() => {
         if (!isControlled) {
           this.internalText.value = opt.label;
@@ -373,6 +386,7 @@ export class RcAutocomplete extends Component {
       if (isDisabled || readonly) return;
       const next = String(e?.target?.value ?? '');
       this.typing = true;
+      this.lastEmittedInput = next;
       batch(() => {
         if (!isControlled || (isSignalValue && typeof onInput !== 'function' && typeof onChange !== 'function')) {
           this.internalText.value = next;
@@ -395,10 +409,8 @@ export class RcAutocomplete extends Component {
       if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
       if (isDisabled || readonly) return;
       this.typing = false;
-      if (this.debounceTimer !== null) {
-        clearTimeout(this.debounceTimer);
-        this.debounceTimer = null;
-      }
+      this.lastEmittedInput = null;
+      this._clearDebounceTimer();
       batch(() => {
         if (!isControlled) {
           this.internalText.value = '';
@@ -475,6 +487,7 @@ export class RcAutocomplete extends Component {
         return;
       }
       if (key === 'Escape') {
+        this._clearDebounceTimer();
         if (isOpen) {
           e.preventDefault();
           this.open.value = false;
@@ -588,6 +601,7 @@ export class RcAutocomplete extends Component {
         onBlur: (/** @type {any} */ e) => {
           this.focused.value = false;
           this.typing = false;
+          this.lastEmittedInput = null;
           if (typeof onBlur === 'function') onBlur(e);
         },
       }),

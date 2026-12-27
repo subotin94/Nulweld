@@ -11,7 +11,8 @@ import {
 import { CodeBlock } from '../components/code-block.tsx';
 import { LinkButton } from '../components/link-button.tsx';
 import { DocEmbeddedDemo } from '../components/live-demos.tsx';
-import { DOC_ARTICLES, DOC_CATEGORIES, getDocBySlug } from '../data/docs.ts';
+import { DOC_ARTICLES, DOC_CATEGORIES, findDocBySlug } from '../data/docs.ts';
+import { NotFoundPage } from './not-found.tsx';
 
 /**
  * Pure VNode inline-code renderer: converts `` `code` `` segments into
@@ -38,7 +39,11 @@ export default function DocsPage() {
   const { t } = inject(I18N_TOKEN);
 
   const slug = route.params?.slug;
-  const article = getDocBySlug(slug);
+  const matched = slug ? findDocBySlug(slug) : DOC_ARTICLES[0];
+  if (!matched) {
+    return <NotFoundPage />;
+  }
+  const article = matched;
   const currentIndex = DOC_ARTICLES.findIndex((d) => d.slug === article.slug);
   const prevDoc = currentIndex > 0 ? DOC_ARTICLES[currentIndex - 1] : null;
   const nextDoc = currentIndex >= 0 && currentIndex < DOC_ARTICLES.length - 1 ? DOC_ARTICLES[currentIndex + 1] : null;

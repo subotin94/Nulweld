@@ -191,7 +191,7 @@ export declare function Global(): ClassDecorator;
 export declare function Global(target: Function): void;
 
 export declare function Injectable(options?: InjectableDecoratorOptions): ClassDecorator;
-export declare function Injectable(target: Function): void;
+export declare function Injectable<T extends Function>(target: T, options?: InjectableDecoratorOptions): T;
 
 export declare function Inject(token: any): ParameterDecorator & PropertyDecorator;
 
@@ -278,7 +278,7 @@ export declare function UseFilters(...filters: any[]): ClassOrMethodDecorator;
 export declare function SetMetadata(key: string, value: any): ClassOrMethodDecorator;
 
 export declare function Public(): PublicDecorator;
-export declare function Public(target: any, propertyKey?: string | symbol): void;
+export declare function Public(target: any, propertyKey?: string | symbol, descriptor?: PropertyDescriptor): void;
 
 export declare function RequireRoles(...roles: Array<string | string[]>): RolesDecorator;
 export declare function RequirePermissions(...permissions: Array<string | string[]>): PermissionsDecorator;

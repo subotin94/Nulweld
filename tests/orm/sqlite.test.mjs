@@ -165,4 +165,88 @@ describe('@nulweld/orm — SqliteDialect & SqliteDriver', () => {
       await driver.close();
     }
   });
+
+  it('rejects queued waiters on close(), honors acquireConnection signal/timeout/while-lock, validates options, strips SQL comments on DDL cache invalidation, detects mode=memory URIs, and normalizes safe insertId', async () => {
+    // 1. Validate numeric options (busyTimeoutMs, acquireTimeoutMs, maxCachedStatements)
+    assert.throws(() => createSqliteDriver({ busyTimeoutMs: Number.NaN }), RangeError);
+    assert.throws(() => createSqliteDriver({ busyTimeoutMs: -1 }), RangeError);
+    assert.throws(() => createSqliteDriver({ busyTimeoutMs: Number.POSITIVE_INFINITY }), RangeError);
+    assert.throws(() => createSqliteDriver({ acquireTimeoutMs: Number.NaN }), RangeError);
+    assert.throws(() => createSqliteDriver({ acquireTimeoutMs: -5 }), RangeError);
+    assert.throws(() => createSqliteDriver({ maxCachedStatements: 1.5 }), RangeError);
+
+    // 2. URI memory DB detection (`file:...?mode=memory`) skips WAL pragma cleanly
+    const uriMem = createSqliteDriver({ database: 'file:nulweld_uri_mem?mode=memory&cache=shared', wal: true });
+    await uriMem.connect();
+    try {
+      const mode = await uriMem.query('PRAGMA journal_mode');
+      assert.equal(String(mode.rows[0].journal_mode).toLowerCase(), 'memory');
+    } finally {
+      await uriMem.close();
+    }
+
+    // 3. _closeSync()/close() rejects queued acquireConnection() waiters instead of resolving them
+    const dClose = createSqliteDriver({ database: ':memory:' });
+    await dClose.connect();
+    const held = await dClose.acquireConnection();
+    const queuedWaiter = dClose.acquireConnection();
+    await dClose.close();
+    await assert.rejects(() => queuedWaiter, /closed/i);
+    dClose.releaseConnection(held);
+
+    // 4. acquireConnection honors AbortSignal and configurable acquireTimeoutMs without deadlocking
+    const dLock = createSqliteDriver({ database: ':memory:', acquireTimeoutMs: 60 });
+    await dLock.connect();
+    try {
+      const c1 = await dLock.acquireConnection();
+
+      // Abort while waiting
+      const ac = new AbortController();
+      const abortedWait = dLock.acquireConnection({ signal: ac.signal });
+      setTimeout(() => ac.abort(new Error('sqlite-wait-aborted')), 15);
+      await assert.rejects(() => abortedWait, /sqlite-wait-aborted/);
+
+      // Timeout while waiting
+      const t0 = Date.now();
+      await assert.rejects(() => dLock.acquireConnection(), /timed out/i);
+      assert.ok(Date.now() - t0 < 1000);
+
+      // Concurrent contention: while-loop guarantees strict mutual exclusion
+      let activeCount = 0;
+      let maxConcurrent = 0;
+      const runTask = async () => {
+        const c = await dLock.acquireConnection({ acquireTimeoutMs: 2000 });
+        activeCount++;
+        maxConcurrent = Math.max(maxConcurrent, activeCount);
+        await new Promise((r) => setTimeout(r, 10));
+        activeCount--;
+        dLock.releaseConnection(c);
+      };
+      const tasks = Promise.all([runTask(), runTask(), runTask()]);
+      dLock.releaseConnection(c1);
+      await tasks;
+      assert.equal(maxConcurrent, 1);
+
+      // 5. Comment-prefixed DDL & VACUUM invalidate prepared statement cache, and safe insertId is normalized to number
+      await dLock.execute('CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)');
+      const ins1 = await dLock.execute('INSERT INTO items (name) VALUES (?)', ['alpha']);
+      assert.equal(typeof ins1.insertId, 'number');
+      assert.equal(ins1.insertId, 1);
+      const ins2 = await dLock.query('INSERT INTO items (name) VALUES (?)', ['beta']);
+      assert.equal(typeof ins2.insertId, 'number');
+      assert.equal(ins2.insertId, 2);
+
+      await dLock.query('SELECT * FROM items');
+      assert.ok(dLock.statementCacheSize > 0);
+      await dLock.execute('/* comment */\n-- line comment\nALTER TABLE items ADD COLUMN extra TEXT');
+      assert.equal(dLock.statementCacheSize, 0);
+
+      await dLock.query('SELECT * FROM items');
+      assert.ok(dLock.statementCacheSize > 0);
+      await dLock.execute('-- cleanup\nVACUUM');
+      assert.equal(dLock.statementCacheSize, 0);
+    } finally {
+      await dLock.close();
+    }
+  });
 });

@@ -26,6 +26,38 @@ const FALLBACK_SIBLING_SOURCE_DIR = path.resolve(
   '../../../resolve-components/libs/resolve-components/src/lib',
 );
 const LAYER_HEADER = '@layer rc.reset, rc.tokens, rc.base, rc.components;';
+const SAFE_IDENT_RE = /^[a-zA-Z0-9_-]+$/;
+
+/**
+ * Enforce `/^[a-zA-Z0-9_-]+$/` on theme/component identifiers to prevent path traversal
+ * and CSS selector injection.
+ * @param {string} value
+ * @param {string} label
+ * @returns {string}
+ */
+function assertSafeIdentifier(value, label) {
+  if (typeof value !== 'string' || !SAFE_IDENT_RE.test(value)) {
+    throw new Error(`Invalid ${label}: "${value}" (expected /^[a-zA-Z0-9_-]+$/)`);
+  }
+  return value;
+}
+
+/**
+ * Verify that `targetPath` resolves strictly inside `rootDir`.
+ * @param {string} rootDir
+ * @param {string} targetPath
+ * @param {string} label
+ * @returns {string}
+ */
+function assertPathInside(rootDir, targetPath, label) {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const rel = path.relative(resolvedRoot, resolvedTarget);
+  if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Path traversal rejected for ${label}: "${targetPath}" escapes "${resolvedRoot}"`);
+  }
+  return resolvedTarget;
+}
 
 /**
  * Resolve the `@resolve-components/theme` SCSS source directory using:
@@ -303,22 +335,30 @@ function resolveSourceLayout(fromDir) {
  * @param {string} libRoot
  */
 function discoverThemes(libRoot) {
-  const themesEntry = path.join(libRoot, 'styles', '_themes.scss');
+  const themesEntry = assertPathInside(libRoot, path.join(libRoot, 'styles', '_themes.scss'), 'themes entry');
   const content = stripSassComments(fs.readFileSync(themesEntry, 'utf8'));
   /** @type {Array<{ name: string, parent: string | null, file: string, raw: string, map: Map<string, string> }>} */
   const themes = [];
 
   for (const m of content.matchAll(/@use\s+['"]themes\/([^'"]+)['"]\s*;/g)) {
     const stem = m[1].replace(/\.scss$/i, '').replace(/^_/, '');
-    const file = path.join(libRoot, 'styles', 'themes', `_${stem}.scss`);
+    assertSafeIdentifier(stem, 'theme stem');
+    const file = assertPathInside(
+      libRoot,
+      path.join(libRoot, 'styles', 'themes', `_${stem}.scss`),
+      `theme file "${stem}"`,
+    );
     if (!fs.existsSync(file)) continue;
     const raw = fs.readFileSync(file, 'utf8');
     const map = parseSassMap(raw, 'theme');
     const regMatch = stripSassComments(raw).match(
       /rc-register-theme\(\s*\$theme\s*,\s*([a-zA-Z0-9_-]+)(?:\s*,\s*([a-zA-Z0-9_-]+))?\s*\)/,
     );
-    const name = regMatch ? regMatch[1] : stem;
-    const parent = regMatch && regMatch[2] && regMatch[2] !== 'null' ? regMatch[2] : null;
+    const name = assertSafeIdentifier(regMatch ? regMatch[1] : stem, 'theme name');
+    const parent =
+      regMatch && regMatch[2] && regMatch[2] !== 'null'
+        ? assertSafeIdentifier(regMatch[2], 'parent theme name')
+        : null;
     themes.push({ name, parent, file, raw, map });
   }
 
@@ -375,10 +415,29 @@ function discoverComponentStyles(libRoot, pkgRoot) {
       if (folder === 'styles' || folder === 'theme' || folder === 'security' || folder === 'resolve-components') {
         continue;
       }
-      const scssFile = path.join(libRoot, folder, `rc-${folder}.scss`);
+      assertSafeIdentifier(folder, 'component folder');
+      if (
+        !tsStem ||
+        tsStem.includes('\\') ||
+        tsStem.startsWith('/') ||
+        /^[a-zA-Z]:/.test(tsStem) ||
+        path.isAbsolute(tsStem) ||
+        tsStem.split('/').some((seg) => !seg || seg === '.' || seg === '..')
+      ) {
+        throw new Error(`Invalid component module path "${tsStem}" in src/index.ts`);
+      }
+      const scssFile = assertPathInside(
+        libRoot,
+        path.join(libRoot, folder, `rc-${folder}.scss`),
+        `component stylesheet "${folder}"`,
+      );
       if (!fs.existsSync(scssFile)) continue;
 
-      const tsFile = path.join(libRoot, folder, `${tsStem}.ts`);
+      const tsFile = assertPathInside(
+        libRoot,
+        path.join(libRoot, folder, `${tsStem}.ts`),
+        `component source "${folder}/${tsStem}"`,
+      );
       const selector = readComponentSelectorFromTs(tsFile, folder);
       if (!found.has(folder)) {
         found.set(folder, {
@@ -402,8 +461,12 @@ function discoverComponentStyles(libRoot, pkgRoot) {
       const selMatch = block.match(/\*\*Selector:\*\*\s*`([^`]+)`/);
       const fileMatch = block.match(/\*\*File:\*\*\s*`?src\/lib\/([^/\s`]+)\//);
       if (!fileMatch) continue;
-      const folder = fileMatch[1];
-      const scssFile = path.join(libRoot, folder, `rc-${folder}.scss`);
+      const folder = assertSafeIdentifier(fileMatch[1], 'component folder');
+      const scssFile = assertPathInside(
+        libRoot,
+        path.join(libRoot, folder, `rc-${folder}.scss`),
+        `component stylesheet "${folder}"`,
+      );
       if (!fs.existsSync(scssFile)) continue;
       if (!found.has(folder)) {
         found.set(folder, {
@@ -511,7 +574,7 @@ function expandThemeBlockMixins(src) {
   // Translate `@include rc-for-theme('name') { ... }` -> `.rc-theme-name { ... }`
   const forThemeRe = /@include\s+rc-for-theme\(\s*['"]([^'"]+)['"]\s*\)\s*\{/g;
   while ((match = forThemeRe.exec(result)) !== null) {
-    const themeName = match[1];
+    const themeName = assertSafeIdentifier(match[1], 'theme name');
     const openIdx = match.index + match[0].length - 1;
     const closeIdx = findMatchingDelim(result, openIdx, '{', '}');
     const inner = result.slice(openIdx + 1, closeIdx);
@@ -525,7 +588,7 @@ function expandThemeBlockMixins(src) {
   // Translate `@include rc-except-theme('name') { ... }` -> `:root:not(.rc-theme-name) { ... }`
   const exceptThemeRe = /@include\s+rc-except-theme\(\s*['"]([^'"]+)['"]\s*\)\s*\{/g;
   while ((match = exceptThemeRe.exec(result)) !== null) {
-    const themeName = match[1];
+    const themeName = assertSafeIdentifier(match[1], 'theme name');
     const openIdx = match.index + match[0].length - 1;
     const closeIdx = findMatchingDelim(result, openIdx, '{', '}');
     const inner = result.slice(openIdx + 1, closeIdx);
@@ -624,9 +687,8 @@ function expandBalancedHostPseudo(src, pseudoPrefix, combineFn) {
       const leadingWs = leadingWsMatch ? leadingWsMatch[1] : '';
       const prefix = rawPrefix.slice(leadingWs.length);
       const rawSuffix = src.slice(closeIdx + 1, sufEnd);
-      const trailingWsMatch = rawSuffix.match(/(\s*)$/);
-      const trailingWs = trailingWsMatch ? trailingWsMatch[1] : '';
-      const suffix = rawSuffix.slice(0, rawSuffix.length - trailingWs.length);
+      const suffix = rawSuffix.trimEnd();
+      const trailingWs = rawSuffix.slice(suffix.length);
 
       const combined = expanded.map((part) => `${prefix}${part}${suffix}`).join(', ');
       out = out.slice(0, segStartOut) + leadingWs + combined + trailingWs;
@@ -1262,6 +1324,40 @@ ${LAYER_HEADER}
     z-index: 1200;
   }
 
+  /* ── Datepicker editable input focus ring & Tree focus-visible row ring ─ */
+  .rc-datepicker:not(.rc-datepicker-disabled) .rc-datepicker-trigger:focus-within,
+  .rc-datepicker:not(.rc-datepicker-disabled) .rc-datepicker-trigger:has(.rc-datepicker-trigger-input:focus-visible) {
+    border-color: var(--datepicker-focus-border-color);
+    box-shadow: var(--datepicker-focus-shadow);
+  }
+
+  .rc-datepicker-success:not(.rc-datepicker-disabled) .rc-datepicker-trigger:focus-within,
+  .rc-datepicker-success:not(.rc-datepicker-disabled) .rc-datepicker-trigger:has(.rc-datepicker-trigger-input:focus-visible) {
+    border-color: var(--datepicker-success-border-color);
+    box-shadow: var(--datepicker-success-focus-shadow);
+  }
+
+  .rc-datepicker-warning:not(.rc-datepicker-disabled) .rc-datepicker-trigger:focus-within,
+  .rc-datepicker-warning:not(.rc-datepicker-disabled) .rc-datepicker-trigger:has(.rc-datepicker-trigger-input:focus-visible) {
+    border-color: var(--datepicker-warning-border-color);
+    box-shadow: var(--datepicker-warning-focus-shadow);
+  }
+
+  .rc-datepicker-danger:not(.rc-datepicker-disabled) .rc-datepicker-trigger:focus-within,
+  .rc-datepicker-danger:not(.rc-datepicker-disabled) .rc-datepicker-trigger:has(.rc-datepicker-trigger-input:focus-visible) {
+    border-color: var(--datepicker-danger-border-color);
+    box-shadow: var(--datepicker-danger-focus-shadow);
+  }
+
+  .rc-tree-node:focus-visible {
+    outline: none;
+  }
+
+  .rc-tree-node:focus-visible > .rc-tree-node-row {
+    outline: var(--focus-ring-width) solid var(--tree-focus-color);
+    outline-offset: -1px;
+  }
+
   /* ── Virtual scroll viewport positioning helpers ──────────────────────── */
   .rc-virtual-scroll-spacer {
     position: relative;
@@ -1369,7 +1465,11 @@ export function syncNulweldStyles(options = {}) {
   const sources = [];
 
   // ── 1. Parse real `$rc-mapping` & themes (`_default.scss`, `_dark.scss`, ...) ─
-  const mappingFile = path.join(libRoot, 'styles', 'theming', '_mapping.scss');
+  const mappingFile = assertPathInside(
+    libRoot,
+    path.join(libRoot, 'styles', 'theming', '_mapping.scss'),
+    'mapping file',
+  );
   const mappingRaw = fs.readFileSync(mappingFile, 'utf8');
   const mappingMap = parseSassMap(mappingRaw, 'rc-mapping');
   sources.push({
@@ -1386,6 +1486,7 @@ export function syncNulweldStyles(options = {}) {
   const registeredThemes = new Map();
 
   for (const t of rawThemes) {
+    assertSafeIdentifier(t.name, 'theme name');
     sources.push({
       id: `theme:${t.name}`,
       kind: 'theme',
@@ -1408,7 +1509,7 @@ export function syncNulweldStyles(options = {}) {
   }
 
   // ── 2. Compile real `styles/_globals.scss` -> `base.css` ───────────────────
-  const globalsFile = path.join(libRoot, 'styles', '_globals.scss');
+  const globalsFile = assertPathInside(libRoot, path.join(libRoot, 'styles', '_globals.scss'), 'globals file');
   const globalsRaw = fs.readFileSync(globalsFile, 'utf8');
   sources.push({
     id: 'globals',
@@ -1434,36 +1535,36 @@ ${globalsCompiled
 }
 `;
 
-  // ── 3. Compile ALL real component stylesheets `*/rc-*.scss` ────────────────
+  // ── 3. Compile ALL real component stylesheets `*/rc-*.scss` (buffered in memory) ─
   const discoveredComponents = discoverComponentStyles(libRoot, pkgRoot);
   const componentsOutDir = path.join(outDir, 'components');
-  fs.mkdirSync(componentsOutDir, { recursive: true });
 
-  /** @type {Array<{ folder: string, selector: string, css: string }>} */
+  /** @type {Array<{ folder: string, selector: string, css: string, perFileCss: string }>} */
   const compiledComponents = [];
 
   for (const comp of discoveredComponents) {
-    const raw = fs.readFileSync(comp.scssFile, 'utf8');
+    assertSafeIdentifier(comp.folder, 'component folder');
+    const safeScssFile = assertPathInside(libRoot, comp.scssFile, `component stylesheet "${comp.folder}"`);
+    const raw = fs.readFileSync(safeScssFile, 'utf8');
     const preprocessed = preprocessResolveScss(raw, comp.selector);
-    const { css } = compileScss(preprocessed, comp.scssFile, { rootDir: libRoot });
+    const { css } = compileScss(preprocessed, safeScssFile, { rootDir: libRoot });
     const trimmedCss = dedupeCompoundAncestorSelectors(css.trim());
 
     sources.push({
       id: `component:${comp.folder}`,
       kind: 'component',
-      file: path.relative(libRoot, comp.scssFile).replace(/\\/g, '/'),
+      file: path.relative(libRoot, safeScssFile).replace(/\\/g, '/'),
       selector: comp.selector,
       sha256: sha256(raw),
       bytes: Buffer.byteLength(raw, 'utf8'),
     });
 
-    const perFileCss = `/* Compiled from ${sourcePackage}: ${path.relative(libRoot, comp.scssFile).replace(/\\/g, '/')} */\n${LAYER_HEADER}\n\n@layer rc.components {\n${trimmedCss
+    const perFileCss = `/* Compiled from ${sourcePackage}: ${path.relative(libRoot, safeScssFile).replace(/\\/g, '/')} */\n${LAYER_HEADER}\n\n@layer rc.components {\n${trimmedCss
       .split('\n')
       .map((l) => (l ? `  ${l}` : ''))
       .join('\n')}\n}\n`;
 
-    fs.writeFileSync(path.join(componentsOutDir, `rc-${comp.folder}.css`), perFileCss, 'utf8');
-    compiledComponents.push({ folder: comp.folder, selector: comp.selector, css: trimmedCss });
+    compiledComponents.push({ folder: comp.folder, selector: comp.selector, css: trimmedCss, perFileCss });
   }
 
   const componentsCss = `/* =============================================================================
@@ -1549,6 +1650,7 @@ ${compiledComponents
   // and any alias whose resolved terminal value differs from `default` (so nested theme subtrees work!).
   for (const t of rawThemes) {
     if (t.name === 'default') continue;
+    assertSafeIdentifier(t.name, 'theme name');
     const merged = registeredThemes.get(t.name);
     if (!merged) continue;
     /** @type {string[]} */
@@ -1605,6 +1707,7 @@ ${stripLayerHeader(componentsCss)}
 ${stripLayerHeader(bridgeCss)}`;
 
   // ── 7. Strict Quality & Token Parity Verification ──────────────────────────
+  /** @type {Record<string, string>} */
   const emittedMap = {
     'tokens.css': tokensCss,
     'base.css': baseCss,
@@ -1612,6 +1715,9 @@ ${stripLayerHeader(bridgeCss)}`;
     'bridge.css': bridgeCss,
     'nulweld-styles.css': resolveStylesCss,
   };
+  for (const c of compiledComponents) {
+    emittedMap[`components/rc-${c.folder}.css`] = c.perFileCss;
+  }
 
   for (const [name, content] of Object.entries(emittedMap)) {
     for (const forbidden of ['rc-theme(', '@include rc-', ':host', '::ng-deep']) {
@@ -1635,13 +1741,39 @@ ${stripLayerHeader(bridgeCss)}`;
     throw new Error(`Sync token parity failed — undefined CSS variables:\n${missingTokens.join('\n')}`);
   }
 
-  // ── 8. Write all artifacts + deterministic `sync-manifest.json` ────────────
+  // ── 8. Write all artifacts + prune stale component CSS + `sync-manifest.json` ─
   fs.mkdirSync(outDir, { recursive: true });
-  fs.writeFileSync(path.join(outDir, 'tokens.css'), tokensCss, 'utf8');
-  fs.writeFileSync(path.join(outDir, 'base.css'), baseCss, 'utf8');
-  fs.writeFileSync(path.join(outDir, 'components.css'), componentsCss, 'utf8');
-  fs.writeFileSync(path.join(outDir, 'bridge.css'), bridgeCss, 'utf8');
-  fs.writeFileSync(path.join(outDir, 'nulweld-styles.css'), resolveStylesCss, 'utf8');
+  fs.mkdirSync(componentsOutDir, { recursive: true });
+
+  const expectedComponentFiles = new Set();
+  for (const c of compiledComponents) {
+    assertSafeIdentifier(c.folder, 'component folder');
+    const fileName = `rc-${c.folder}.css`;
+    expectedComponentFiles.add(fileName);
+    const outFile = assertPathInside(
+      componentsOutDir,
+      path.join(componentsOutDir, fileName),
+      `component output "${c.folder}"`,
+    );
+    fs.writeFileSync(outFile, c.perFileCss, 'utf8');
+  }
+
+  for (const entry of fs.readdirSync(componentsOutDir, { withFileTypes: true })) {
+    if (entry.isFile() && /^rc-.*\.css$/.test(entry.name) && !expectedComponentFiles.has(entry.name)) {
+      const stalePath = assertPathInside(
+        componentsOutDir,
+        path.join(componentsOutDir, entry.name),
+        `stale component "${entry.name}"`,
+      );
+      fs.unlinkSync(stalePath);
+    }
+  }
+
+  fs.writeFileSync(assertPathInside(outDir, path.join(outDir, 'tokens.css'), 'tokens.css'), tokensCss, 'utf8');
+  fs.writeFileSync(assertPathInside(outDir, path.join(outDir, 'base.css'), 'base.css'), baseCss, 'utf8');
+  fs.writeFileSync(assertPathInside(outDir, path.join(outDir, 'components.css'), 'components.css'), componentsCss, 'utf8');
+  fs.writeFileSync(assertPathInside(outDir, path.join(outDir, 'bridge.css'), 'bridge.css'), bridgeCss, 'utf8');
+  fs.writeFileSync(assertPathInside(outDir, path.join(outDir, 'nulweld-styles.css'), 'nulweld-styles.css'), resolveStylesCss, 'utf8');
 
   const manifest = {
     sourcePackage,
@@ -1659,7 +1791,7 @@ ${stripLayerHeader(bridgeCss)}`;
   };
 
   fs.writeFileSync(
-    path.join(outDir, 'sync-manifest.json'),
+    assertPathInside(outDir, path.join(outDir, 'sync-manifest.json'), 'sync-manifest.json'),
     JSON.stringify(manifest, null, 2) + '\n',
     'utf8',
   );

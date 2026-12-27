@@ -14,7 +14,32 @@ import { sha256, toSnakeCase } from './utils.js';
 
 const MIGRATIONS_TABLE = '_nulweld_migrations';
 const SEEDS_TABLE = '_nulweld_seeds';
-const PG_ADVISORY_LOCK_KEY = 728194623;
+const ALLOWED_MIGRATION_FORMATS = new Set(['ts', 'js', 'mjs']);
+
+/**
+ * Computes deterministic database/schema-namespaced migration lock identifiers
+ * for PostgreSQL (`pg_advisory_lock` signed 64-bit integer) and MySQL (`GET_LOCK` <= 64 chars).
+ * @param {any} dataSource
+ * @returns {{ pgKey: string, mysqlKey: string }}
+ */
+function computeMigrationLockKeys(dataSource) {
+  const opts = dataSource?.options ?? {};
+  let dbIdent = opts.database ?? '';
+  if (!dbIdent && typeof opts.url === 'string' && opts.url.length > 0) {
+    try {
+      const parsed = new URL(opts.url);
+      dbIdent = `${parsed.hostname || ''}:${parsed.port || ''}/${parsed.pathname.replace(/^\/+/, '')}`;
+    } catch {
+      dbIdent = opts.url;
+    }
+  }
+  const schemaIdent = opts.schema ?? '';
+  const seed = `${dbIdent || dataSource?.name || 'default'}:${schemaIdent}:${MIGRATIONS_TABLE}`;
+  const digest = sha256(seed);
+  const pgKey = BigInt.asIntN(64, BigInt(`0x${digest.slice(0, 16)}`)).toString();
+  const mysqlKey = `nulweld_orm_mig_${digest.slice(0, 32)}`;
+  return { pgKey, mysqlKey };
+}
 
 /**
  * Computes a deterministic SHA-256 checksum for a migration object.
@@ -41,7 +66,11 @@ export class MigrationRunner {
    */
   constructor(dataSource, migrations = []) {
     this.dataSource = dataSource;
-    this.migrations = migrations.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    this.migrations = migrations.slice().sort((a, b) => {
+      const an = String(a.name);
+      const bn = String(b.name);
+      return an < bn ? -1 : an > bn ? 1 : 0;
+    });
   }
 
   /**
@@ -67,10 +96,11 @@ export class MigrationRunner {
    */
   async _acquireLock(conn) {
     const dialectName = this.dataSource.dialect.name;
+    const { pgKey, mysqlKey } = computeMigrationLockKeys(this.dataSource);
     if (dialectName === 'postgres') {
-      await conn.query(`SELECT pg_advisory_lock(${PG_ADVISORY_LOCK_KEY})`);
+      await conn.query(`SELECT pg_advisory_lock(${pgKey})`);
     } else if (dialectName === 'mysql') {
-      const res = await conn.query(`SELECT GET_LOCK('nulweld_orm_migrations', 30) AS acquired`);
+      const res = await conn.query(`SELECT GET_LOCK('${mysqlKey}', 30) AS acquired`);
       const acquired = Number(res.rows[0]?.acquired ?? 0);
       if (acquired !== 1) {
         throw new MigrationError('Failed to acquire MySQL migration lock within timeout.');
@@ -85,11 +115,12 @@ export class MigrationRunner {
    */
   async _releaseLock(conn) {
     const dialectName = this.dataSource.dialect.name;
+    const { pgKey, mysqlKey } = computeMigrationLockKeys(this.dataSource);
     try {
       if (dialectName === 'postgres') {
-        await conn.query(`SELECT pg_advisory_unlock(${PG_ADVISORY_LOCK_KEY})`);
+        await conn.query(`SELECT pg_advisory_unlock(${pgKey})`);
       } else if (dialectName === 'mysql') {
-        await conn.query(`SELECT RELEASE_LOCK('nulweld_orm_migrations')`);
+        await conn.query(`SELECT RELEASE_LOCK('${mysqlKey}')`);
       }
     } catch {
       // ignore unlock errors during cleanup
@@ -151,6 +182,16 @@ export class MigrationRunner {
    * @param {{ to?: string, skipChecksumValidation?: boolean }} [options]
    */
   async up(options = {}) {
+    if (options.to !== undefined) {
+      const targetExists = this.migrations.some((m) => m.name === options.to);
+      if (!targetExists) {
+        throw new MigrationError(
+          `Target migration "${options.to}" not found in registered migrations.`,
+          { migrationName: options.to }
+        );
+      }
+    }
+
     const d = this.dataSource.dialect;
     const conn = await this.dataSource.driver.acquireConnection();
     /** @type {Array<{ name: string, checksum: string, executionMs: number }>} */
@@ -166,13 +207,18 @@ export class MigrationRunner {
       }
 
       const appliedSet = new Set(appliedRows.map((r) => r.name));
+      if (options.to !== undefined && appliedSet.has(options.to)) {
+        return { applied: [] };
+      }
+
       const pending = this.migrations.filter((m) => !appliedSet.has(m.name));
 
       for (const mig of pending) {
         const checksum = computeMigrationChecksum(mig);
         const start = performance.now();
         const sb = new SchemaBuilder(d);
-        const txManager = new EntityManager(this.dataSource, conn);
+        const useTx = Boolean(d.supportsTransactionalDdl);
+        const txManager = new EntityManager(this.dataSource, conn, { inTransaction: useTx });
         const txState = { conn, manager: txManager, savepointDepth: 0 };
         const ctx = {
           dataSource: this.dataSource,
@@ -196,12 +242,33 @@ export class MigrationRunner {
           },
         };
 
-        const useTx = Boolean(d.supportsTransactionalDdl);
         if (useTx) {
           await conn.begin({ immediate: true });
         }
         try {
-          const executionMs = await this.dataSource._txStorage.run(txState, async () => {
+          if (d.name === 'sqlite') {
+            const recheck = await conn.query(
+              `SELECT ${d.quoteIdent('checksum')} FROM ${d.quoteIdent(MIGRATIONS_TABLE)} WHERE ${d.quoteIdent('name')} = ${d.placeholder(1)}`,
+              [mig.name]
+            );
+            if (recheck.rows.length > 0) {
+              if (!options.skipChecksumValidation && String(recheck.rows[0].checksum) !== checksum) {
+                throw new MigrationError(
+                  `Migration checksum mismatch for "${mig.name}": database has "${recheck.rows[0].checksum}", code has "${checksum}".`,
+                  { migrationName: mig.name }
+                );
+              }
+              if (useTx) {
+                await conn.commit();
+              }
+              if (options.to && mig.name === options.to) {
+                break;
+              }
+              continue;
+            }
+          }
+
+          const runBody = async () => {
             await mig.up(sb, ctx);
             await sb.execute(conn);
 
@@ -212,7 +279,11 @@ export class MigrationRunner {
               [mig.name, checksum, appliedAtParam, elapsed]
             );
             return elapsed;
-          });
+          };
+
+          const executionMs = useTx
+            ? await this.dataSource._txStorage.run(txState, runBody)
+            : await runBody();
 
           if (useTx) {
             await conn.commit();
@@ -226,10 +297,13 @@ export class MigrationRunner {
               // ignore secondary rollback failure
             }
           }
+          if (err instanceof MigrationError) throw err;
           throw new MigrationError(
             `Migration "${mig.name}" failed during up(): ${err instanceof Error ? err.message : String(err)}`,
             { migrationName: mig.name, cause: err }
           );
+        } finally {
+          txManager._invalidate();
         }
 
         if (options.to && mig.name === options.to) {
@@ -252,7 +326,13 @@ export class MigrationRunner {
    * @param {{ steps?: number }} [options]
    */
   async down(options = {}) {
-    const steps = Math.max(1, Math.trunc(options.steps ?? 1));
+    const rawSteps = options.steps === undefined ? 1 : options.steps;
+    if (typeof rawSteps !== 'number' || !Number.isSafeInteger(rawSteps) || rawSteps < 1) {
+      throw new MigrationError(
+        `Invalid migration revert steps (${rawSteps}): expected a positive safe integer.`
+      );
+    }
+    const steps = rawSteps;
     const d = this.dataSource.dialect;
     const conn = await this.dataSource.driver.acquireConnection();
     /** @type {Array<{ name: string, executionMs: number }>} */
@@ -281,7 +361,8 @@ export class MigrationRunner {
 
         const start = performance.now();
         const sb = new SchemaBuilder(d);
-        const txManager = new EntityManager(this.dataSource, conn);
+        const useTx = Boolean(d.supportsTransactionalDdl);
+        const txManager = new EntityManager(this.dataSource, conn, { inTransaction: useTx });
         const txState = { conn, manager: txManager, savepointDepth: 0 };
         const ctx = {
           dataSource: this.dataSource,
@@ -305,19 +386,38 @@ export class MigrationRunner {
           },
         };
 
-        const useTx = Boolean(d.supportsTransactionalDdl);
         if (useTx) {
           await conn.begin({ immediate: true });
         }
         try {
-          await this.dataSource._txStorage.run(txState, async () => {
+          if (d.name === 'sqlite') {
+            const recheck = await conn.query(
+              `SELECT 1 FROM ${d.quoteIdent(MIGRATIONS_TABLE)} WHERE ${d.quoteIdent('name')} = ${d.placeholder(1)}`,
+              [mig.name]
+            );
+            if (recheck.rows.length === 0) {
+              if (useTx) {
+                await conn.commit();
+              }
+              continue;
+            }
+          }
+
+          const runBody = async () => {
             await mig.down(sb, ctx);
             await sb.execute(conn);
             await conn.execute(
               `DELETE FROM ${d.quoteIdent(MIGRATIONS_TABLE)} WHERE ${d.quoteIdent('name')} = ${d.placeholder(1)}`,
               [mig.name]
             );
-          });
+          };
+
+          if (useTx) {
+            await this.dataSource._txStorage.run(txState, runBody);
+          } else {
+            await runBody();
+          }
+
           if (useTx) {
             await conn.commit();
           }
@@ -333,10 +433,13 @@ export class MigrationRunner {
               // ignore
             }
           }
+          if (err instanceof MigrationError) throw err;
           throw new MigrationError(
             `Migration "${mig.name}" failed during down(): ${err instanceof Error ? err.message : String(err)}`,
             { migrationName: mig.name, cause: err }
           );
+        } finally {
+          txManager._invalidate();
         }
       }
     } finally {
@@ -369,6 +472,57 @@ const KNOWN_TABLE_BUILDER_KINDS = new Set([
 ]);
 
 /**
+ * Serializes a JS value (including `BigInt` literals) into valid JS/TS source code without crashing `JSON.stringify`.
+ * @param {unknown} val
+ * @returns {string}
+ */
+function serializeJsLiteral(val) {
+  if (typeof val === 'bigint') return `${val.toString()}n`;
+  if (val === null || val === undefined) return 'null';
+  if (typeof val !== 'object') return JSON.stringify(val);
+  if (val instanceof Date) return JSON.stringify(val.toISOString());
+  if (Array.isArray(val)) {
+    return `[${val.map((item) => serializeJsLiteral(item)).join(',')}]`;
+  }
+  const parts = [];
+  for (const [k, v] of Object.entries(val)) {
+    if (v === undefined) continue;
+    parts.push(`${JSON.stringify(k)}:${serializeJsLiteral(v)}`);
+  }
+  return `{${parts.join(',')}}`;
+}
+
+/**
+ * JSON.stringify replacer that encodes BigInt values as decimal strings for snapshot persistence.
+ * @param {string} _key
+ * @param {unknown} value
+ */
+function jsonBigIntReplacer(_key, value) {
+  return typeof value === 'bigint' ? value.toString() : value;
+}
+
+/**
+ * Serializes a partial index WHERE condition (string or literal-only SqlFragment) to a plain SQL string.
+ * @param {unknown} where
+ * @param {any} dialect
+ * @returns {string | null}
+ */
+function serializeIndexWhere(where, dialect) {
+  if (where === null || where === undefined) return null;
+  if (isSqlFragment(where)) {
+    const compiled = compileSql(where, dialect, 1);
+    if (compiled.params.length > 0) {
+      throw new RangeError(
+        'Partial index WHERE clauses do not support bound parameters; use literal SQL expressions.'
+      );
+    }
+    return compiled.text.trim() || null;
+  }
+  const trimmed = String(where).trim();
+  return trimmed || null;
+}
+
+/**
  * Extracts serializable column metadata for `addColumn` / `t.column(...)` codegen.
  * @param {any} column
  */
@@ -395,6 +549,7 @@ function buildSerializableColumnConfig(column) {
   if (column.isDeletedAt) cfg.isDeletedAt = true;
   if (column.isVersion) cfg.isVersion = true;
   if (column.references) cfg.references = column.references;
+  if (column.nativeType) cfg.nativeType = column.nativeType;
   return cfg;
 }
 
@@ -420,7 +575,7 @@ function emitColumnCode(colDef) {
 
   const kind = colDef.kind || 'text';
   if (!KNOWN_TABLE_BUILDER_KINDS.has(kind)) {
-    return `t.column(${colName}, ${JSON.stringify(buildSerializableColumnConfig(colDef))})`;
+    return `t.column(${colName}, ${serializeJsLiteral(buildSerializableColumnConfig(colDef))})`;
   }
 
   let call;
@@ -445,7 +600,7 @@ function emitColumnCode(colDef) {
   if (colDef.nullable) call += '.nullable()';
   if (colDef.unique && !colDef.primary) call += '.unique()';
   if (colDef.hasDefault && colDef.defaultValue !== null && colDef.defaultValue !== undefined) {
-    call += `.default(${JSON.stringify(colDef.defaultValue)})`;
+    call += `.default(${serializeJsLiteral(colDef.defaultValue)})`;
   }
   if (colDef.references) {
     const refOpts = {};
@@ -456,6 +611,37 @@ function emitColumnCode(colDef) {
     call += `.references(${JSON.stringify(colDef.references.table)}, ${JSON.stringify(colDef.references.column)}${optStr})`;
   }
   return call;
+}
+
+/**
+ * Emits `schema.createTable(...)` lines for a snapshot table definition.
+ * @param {any} tbl
+ * @param {any} dialect
+ * @param {string[]} lines
+ */
+function emitCreateTableLines(tbl, dialect, lines) {
+  const schemaOpt = tbl.schema ? `, { schema: ${JSON.stringify(tbl.schema)} }` : '';
+  lines.push(`    schema.createTable(${JSON.stringify(tbl.name)}, (t) => {`);
+  const pkCols = [];
+  for (const colDef of Object.values(tbl.columns ?? {})) {
+    lines.push(`      ${emitColumnCode(colDef)};`);
+    if (colDef.primary) pkCols.push(colDef.columnName);
+  }
+  if (pkCols.length > 1) {
+    lines.push(`      t.primaryKey(${JSON.stringify(pkCols)});`);
+  }
+  for (const idx of Object.values(tbl.indexes ?? {})) {
+    /** @type {Record<string, any>} */
+    const idxOpts = {};
+    if (idx.unique) idxOpts.unique = true;
+    const whereStr = serializeIndexWhere(idx.where, dialect);
+    if (whereStr) idxOpts.where = whereStr;
+    const optStr = Object.keys(idxOpts).length > 0 ? `, ${JSON.stringify(idxOpts)}` : '';
+    lines.push(
+      `      t.index(${JSON.stringify(idx.name)}, ${JSON.stringify(idx.columns)}${optStr});`
+    );
+  }
+  lines.push(`    }${schemaOpt});`);
 }
 
 /**
@@ -517,9 +703,29 @@ export async function generateMigration(options) {
   const ts =
     options.timestamp ??
     new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
+  if (!/^[A-Za-z0-9_-]+$/.test(String(ts))) {
+    throw new MigrationError(`Invalid migration timestamp "${ts}".`);
+  }
   const migrationName = `${ts}_${safeSlug}`;
   const ext = options.format ?? 'ts';
+  if (typeof ext !== 'string' || !ALLOWED_MIGRATION_FORMATS.has(ext)) {
+    throw new MigrationError(
+      `Invalid migration format "${ext}". Expected one of: ts, js, mjs.`
+    );
+  }
   const filename = `${migrationName}.${ext}`;
+
+  // Normalize prevSnapshot lookup by canonical key (supporting legacy bare table keys too)
+  /** @type {Record<string, any>} */
+  const prevTableMap = Object.create(null);
+  if (prevSnapshot?.tables && typeof prevSnapshot.tables === 'object') {
+    for (const [rawKey, tbl] of Object.entries(prevSnapshot.tables)) {
+      if (!tbl || typeof tbl !== 'object') continue;
+      const tblName = tbl.name ?? rawKey;
+      const key = tbl.schema ? `${tbl.schema}.${tblName}` : tblName;
+      prevTableMap[key] = tbl;
+    }
+  }
 
   /** @type {string[]} */
   const upLines = [];
@@ -527,78 +733,88 @@ export async function generateMigration(options) {
   const downLines = [];
 
   for (const tbl of diff.tablesToCreate) {
-    const schemaOpt = tbl.schema ? `, { schema: ${JSON.stringify(tbl.schema)} }` : '';
-    upLines.push(`    schema.createTable(${JSON.stringify(tbl.name)}, (t) => {`);
-    const pkCols = [];
-    for (const colDef of Object.values(tbl.columns)) {
-      upLines.push(`      ${emitColumnCode(colDef)};`);
-      if (colDef.primary) pkCols.push(colDef.columnName);
-    }
-    if (pkCols.length > 1) {
-      upLines.push(`      t.primaryKey(${JSON.stringify(pkCols)});`);
-    }
-    for (const idx of Object.values(tbl.indexes ?? {})) {
-      /** @type {Record<string, any>} */
-      const idxOpts = {};
-      if (idx.unique) idxOpts.unique = true;
-      if (idx.where) idxOpts.where = idx.where;
-      const optStr = Object.keys(idxOpts).length > 0 ? `, ${JSON.stringify(idxOpts)}` : '';
-      upLines.push(
-        `      t.index(${JSON.stringify(idx.name)}, ${JSON.stringify(idx.columns)}${optStr});`
-      );
-    }
-    upLines.push(`    }${schemaOpt});`);
+    emitCreateTableLines(tbl, dialect, upLines);
   }
 
-  for (const { table, column } of diff.columnsToAdd) {
+  for (const { table, schema, column } of diff.columnsToAdd) {
     const colCfg = buildSerializableColumnConfig(column);
-    const tblSchema = nextSnapshot.tables[table]?.schema;
-    const schemaOpt = tblSchema ? `, { schema: ${JSON.stringify(tblSchema)} }` : '';
+    const schemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
     upLines.push(
-      `    schema.addColumn(${JSON.stringify(table)}, ${JSON.stringify(column.columnName)}, ${JSON.stringify(colCfg)}${schemaOpt});`
+      `    schema.addColumn(${JSON.stringify(table)}, ${JSON.stringify(column.columnName)}, ${serializeJsLiteral(colCfg)}${schemaOpt});`
     );
   }
 
-  for (const { table, index } of diff.indexesToAdd) {
+  for (const { table, schema, index } of diff.indexesToAdd) {
     /** @type {Record<string, any>} */
     const idxOpts = {};
     if (index.unique) idxOpts.unique = true;
-    if (index.where) idxOpts.where = index.where;
-    const tblSchema = nextSnapshot.tables[table]?.schema;
-    if (tblSchema) idxOpts.schema = tblSchema;
+    const whereStr = serializeIndexWhere(index.where, dialect);
+    if (whereStr) idxOpts.where = whereStr;
+    if (schema) idxOpts.schema = schema;
     const optStr = Object.keys(idxOpts).length > 0 ? `, ${JSON.stringify(idxOpts)}` : '';
     upLines.push(
       `    schema.addIndex(${JSON.stringify(table)}, ${JSON.stringify(index.name)}, ${JSON.stringify(index.columns)}${optStr});`
     );
   }
 
-  for (const { table, indexName } of diff.indexesToDrop) {
-    const tblSchema = prevSnapshot?.tables?.[table]?.schema;
-    const schemaOpt = tblSchema ? `, { schema: ${JSON.stringify(tblSchema)} }` : '';
+  for (const { table, schema, indexName } of diff.indexesToDrop) {
+    const schemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
     upLines.push(`    schema.dropIndex(${JSON.stringify(indexName)}, ${JSON.stringify(table)}${schemaOpt});`);
   }
 
-  for (const { table, columnName } of diff.columnsToDrop) {
-    const tblSchema = prevSnapshot?.tables?.[table]?.schema;
-    const schemaOpt = tblSchema ? `, { schema: ${JSON.stringify(tblSchema)} }` : '';
+  for (const { table, schema, columnName } of diff.columnsToDrop) {
+    const schemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
     upLines.push(`    schema.dropColumn(${JSON.stringify(table)}, ${JSON.stringify(columnName)}${schemaOpt});`);
   }
 
-  for (const tableName of diff.tablesToDrop) {
-    const tblSchema = prevSnapshot?.tables?.[tableName]?.schema;
+  for (const tableKey of diff.tablesToDrop) {
+    const prevTbl = Object.hasOwn(prevTableMap, tableKey) ? prevTableMap[tableKey] : null;
+    const tableName = prevTbl?.name ?? tableKey;
+    const tblSchema = prevTbl?.schema ?? null;
     const schemaOpt = tblSchema ? `, { schema: ${JSON.stringify(tblSchema)} }` : '';
     upLines.push(`    schema.dropTable(${JSON.stringify(tableName)}${schemaOpt});`);
   }
 
-  // Reverse operations for down(schema)
-  for (const { table, index } of diff.indexesToAdd.slice().reverse()) {
-    const tblSchema = nextSnapshot.tables[table]?.schema;
-    const schemaOpt = tblSchema ? `, { schema: ${JSON.stringify(tblSchema)} }` : '';
+  // Reverse operations for down(schema) in exact reverse order of up(schema)
+  for (const tableKey of diff.tablesToDrop.slice().reverse()) {
+    const prevTbl = Object.hasOwn(prevTableMap, tableKey) ? prevTableMap[tableKey] : null;
+    if (prevTbl) {
+      emitCreateTableLines(prevTbl, dialect, downLines);
+    }
+  }
+  for (const { table, tableKey, schema, columnName } of diff.columnsToDrop.slice().reverse()) {
+    const prevTbl = Object.hasOwn(prevTableMap, tableKey) ? prevTableMap[tableKey] : null;
+    const prevCol = prevTbl?.columns && Object.hasOwn(prevTbl.columns, columnName) ? prevTbl.columns[columnName] : null;
+    if (prevCol) {
+      const colCfg = buildSerializableColumnConfig(prevCol);
+      const schemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
+      downLines.push(
+        `    schema.addColumn(${JSON.stringify(table)}, ${JSON.stringify(prevCol.columnName ?? columnName)}, ${serializeJsLiteral(colCfg)}${schemaOpt});`
+      );
+    }
+  }
+  for (const { table, tableKey, schema, indexName } of diff.indexesToDrop.slice().reverse()) {
+    const prevTbl = Object.hasOwn(prevTableMap, tableKey) ? prevTableMap[tableKey] : null;
+    const prevIdx = prevTbl?.indexes && Object.hasOwn(prevTbl.indexes, indexName) ? prevTbl.indexes[indexName] : null;
+    if (prevIdx) {
+      /** @type {Record<string, any>} */
+      const idxOpts = {};
+      if (prevIdx.unique) idxOpts.unique = true;
+      const whereStr = serializeIndexWhere(prevIdx.where, dialect);
+      if (whereStr) idxOpts.where = whereStr;
+      if (schema) idxOpts.schema = schema;
+      const optStr = Object.keys(idxOpts).length > 0 ? `, ${JSON.stringify(idxOpts)}` : '';
+      downLines.push(
+        `    schema.addIndex(${JSON.stringify(table)}, ${JSON.stringify(prevIdx.name ?? indexName)}, ${JSON.stringify(prevIdx.columns)}${optStr});`
+      );
+    }
+  }
+  for (const { table, schema, index } of diff.indexesToAdd.slice().reverse()) {
+    const schemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
     downLines.push(`    schema.dropIndex(${JSON.stringify(index.name)}, ${JSON.stringify(table)}${schemaOpt});`);
   }
-  for (const { table, column } of diff.columnsToAdd.slice().reverse()) {
-    const tblSchema = nextSnapshot.tables[table]?.schema;
-    const schemaOpt = tblSchema ? `, { schema: ${JSON.stringify(tblSchema)} }` : '';
+  for (const { table, schema, column } of diff.columnsToAdd.slice().reverse()) {
+    const schemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
     downLines.push(`    schema.dropColumn(${JSON.stringify(table)}, ${JSON.stringify(column.columnName)}${schemaOpt});`);
   }
   for (const tbl of diff.tablesToCreate.slice().reverse()) {
@@ -630,7 +846,11 @@ ${downLines.length > 0 ? downLines.join('\n') : '    // No reverse operations'}
 
   if (options.snapshotPath && options.writeSnapshot !== false) {
     await fs.mkdir(path.dirname(options.snapshotPath), { recursive: true });
-    await fs.writeFile(options.snapshotPath, JSON.stringify(nextSnapshot, null, 2) + '\n', 'utf8');
+    await fs.writeFile(
+      options.snapshotPath,
+      JSON.stringify(nextSnapshot, jsonBigIntReplacer, 2) + '\n',
+      'utf8'
+    );
   }
 
   return {

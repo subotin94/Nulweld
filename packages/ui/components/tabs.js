@@ -111,7 +111,11 @@ export class RcTabs extends Component {
     const isControlled =
       resolvedActiveProp !== undefined && (typeof onChange === 'function' || isSignalLike(activeId));
     const currentId = isControlled ? resolvedActiveProp : this.internalId.value || firstEnabledId;
-    const activeTab = resolvedTabs.find((t) => t.id === currentId) ?? resolvedTabs[0] ?? null;
+    const activeTab =
+      resolvedTabs.find((t) => t.id === currentId) ??
+      resolvedTabs.find((t) => !t.disabled) ??
+      resolvedTabs[0] ??
+      null;
 
     /** @param {string} nextId */
     const selectTab = (nextId) => {
@@ -180,7 +184,7 @@ export class RcTabs extends Component {
                 type: 'button',
                 role: 'tab',
                 'aria-selected': isActive ? 'true' : 'false',
-                'aria-controls': panelDomId,
+                'aria-controls': isActive ? panelDomId : undefined,
                 tabindex: isActive ? 0 : -1,
                 disabled: Boolean(tab.disabled),
                 class: cx(

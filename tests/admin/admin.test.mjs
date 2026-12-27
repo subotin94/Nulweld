@@ -9,6 +9,7 @@ import {
   createAdminController,
   defineAdminResource,
   renderAdminHtml,
+  safeInlineJson,
 } from '../../packages/admin/index.js';
 import {
   createAdminApiClient,
@@ -16,17 +17,23 @@ import {
   loadExtensionModule,
   mountAdminApp,
   mountExtensionComponent,
+  resolveExtensionModuleUrl,
   sanitizeComponentUrl,
+  toDateInputValue,
   toDateTimeLocalValue,
 } from '../../packages/admin/client/admin-app.js';
 import {
   AuthGuard,
   AuthModule,
+  Injectable,
   JwtService,
   OrmModule,
   RequireRoles,
+  Scope,
   createServer,
+  defineController,
   defineModule,
+  route,
 } from '../../packages/server/index.js';
 import { createTestingModule } from '../../packages/server/testing.js';
 import {
@@ -2672,6 +2679,930 @@ describe('@nulweld/admin — Client SPA (admin-app.js) Smoke & Regression Tests'
       globalThis.document = prevDoc;
       globalThis.sessionStorage = prevSession;
       globalThis.localStorage = prevLocal;
+      globalThis.fetch = prevFetch;
+    }
+  });
+});
+
+// ============================================================================
+// 11. Code-Review Hardening Regressions (All Verified Findings)
+// ============================================================================
+
+describe('@nulweld/admin — Code-Review Hardening Regressions', () => {
+  it('normalizes NODE_ENV (production/prod/case/whitespace) and enforces per-request production guard', async () => {
+    const prevEnv = process.env.NODE_ENV;
+    try {
+      for (const prodVal of ['PRODUCTION', ' prod ', 'Prod', 'production']) {
+        process.env.NODE_ENV = prodVal;
+        assert.throws(
+          () => AdminModule.forRoot({ allowUnauthenticatedDevOnly: true, resources: [TagEntity] }),
+          (err) => err instanceof AdminSecurityError && err.code === 'ADMIN_PROD_UNAUTHENTICATED_FORBIDDEN',
+          `Expected prod guard to reject NODE_ENV=${JSON.stringify(prodVal)}`
+        );
+      }
+
+      // Start in development with allowUnauthenticatedDevOnly, then flip NODE_ENV to 'prod' at runtime
+      process.env.NODE_ENV = 'development';
+      const mod = await createTestingModule({
+        imports: [
+          OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+          AdminModule.forRoot({ allowUnauthenticatedDevOnly: true, resources: [TagEntity] }),
+        ],
+      }).compile();
+      try {
+        assert.equal((await mod.request('/admin/api/meta')).status, 200);
+
+        process.env.NODE_ENV = ' prod ';
+        assert.equal((await mod.request('/admin/api/meta')).status, 403);
+        assert.equal((await mod.request('/admin/api/resources/tags')).status, 403);
+        assert.equal((await mod.request('/admin')).status, 403);
+        assert.equal((await mod.request('/admin/assets/admin-app.js')).status, 403);
+      } finally {
+        await mod.close();
+      }
+    } finally {
+      if (prevEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  it('enforces fail-closed boolean/function RBAC on custom admin pages and rejects invalid permission types', async () => {
+    for (const badPerm of ['admin', 123, {}, []]) {
+      assert.throws(
+        () =>
+          AdminModule.forRoot({
+            allowUnauthenticatedDevOnly: true,
+            resources: [TagEntity],
+            pages: [{ id: 'p', label: 'P', component: '/custom/p.js', permission: /** @type {any} */ (badPerm) }],
+          }),
+        (err) => err instanceof AdminSecurityError && err.code === 'ADMIN_INVALID_PAGE_PERMISSION'
+      );
+    }
+
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [TagEntity],
+          pages: [
+            { id: 'hidden-bool', label: 'Hidden Bool', component: '/custom/hidden.js', permission: false },
+            { id: 'visible-bool', label: 'Visible Bool', component: '/custom/visible.js', permission: true },
+            { id: 'default-open', label: 'Default Open', component: '/custom/open.js' },
+          ],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const meta = await mod.request('/admin/api/meta');
+      assert.equal(meta.status, 200);
+      const ids = meta.json.pages.map((p) => p.id);
+      assert.equal(ids.includes('hidden-bool'), false, 'permission: false MUST fail closed and omit page');
+      assert.equal(ids.includes('visible-bool'), true);
+      assert.equal(ids.includes('default-open'), true);
+
+      // Mutating a page permission to an unexpected type at runtime still fails closed
+      const svc = mod.get(AdminService);
+      svc.pages[1].permission = /** @type {any} */ ('unexpected');
+      const meta2 = await mod.request('/admin/api/meta');
+      assert.equal(meta2.json.pages.some((p) => p.id === 'visible-bool'), false);
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('deduplicates bulk action IDs, passes only matchedIds to handler/audit/response, and throws 404 when 0 records match', async () => {
+    /** @type {any[]} */
+    const received = [];
+    const auditLog = [];
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [UserEntity] }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          onAudit: (e) => auditLog.push(e),
+          resources: [
+            defineAdminResource(UserEntity, {
+              actions: [
+                {
+                  id: 'bulk-flag',
+                  label: 'Bulk Flag',
+                  scope: 'bulk',
+                  handler: async ({ ids, records }) => {
+                    received.push({ ids, recordIds: records.map((r) => r.id) });
+                    return { matched: ids.length };
+                  },
+                },
+              ],
+            }),
+          ],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      const u1 = await ds.getRepository(UserEntity).insert({ email: 'b1@nulweld.dev', fullName: 'B1' });
+      const u2 = await ds.getRepository(UserEntity).insert({ email: 'b2@nulweld.dev', fullName: 'B2' });
+      await ds.getRepository(UserEntity).softDelete(u2.id);
+      const ghostUuid = '00000000-0000-4000-8000-000000000999';
+
+      // Duplicate + nonexistent + soft-deleted -> only u1 matches
+      const res1 = await mod.request('/admin/api/resources/users/actions/bulk-flag', {
+        method: 'POST',
+        json: { ids: [u1.id, u1.id, u2.id, ghostUuid] },
+      });
+      assert.equal(res1.status, 200);
+      assert.deepEqual(res1.json.ids, [u1.id]);
+      assert.equal(res1.json.count, 1);
+      assert.deepEqual(received[0], { ids: [u1.id], recordIds: [u1.id] });
+      assert.deepEqual(auditLog[0].recordId, [u1.id]);
+
+      // Zero matching records -> 404, handler NOT invoked, NO audit emitted
+      const resEmpty = await mod.request('/admin/api/resources/users/actions/bulk-flag', {
+        method: 'POST',
+        json: { ids: [ghostUuid, u2.id] },
+      });
+      assert.equal(resEmpty.status, 404);
+      assert.equal(received.length, 1);
+      assert.equal(auditLog.length, 1);
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('hides deletedAt metadata and rejects soft-delete queries/restore when deletedAt is in hiddenFields', async () => {
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [UserEntity] }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [
+            defineAdminResource(UserEntity, {
+              hiddenFields: ['deletedAt', 'passwordHash'],
+              actions: [
+                { id: 'act-del', label: 'Act Del', scope: 'row', allowDeleted: true, handler: () => ({ ok: true }) },
+              ],
+            }),
+          ],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      const u = await ds.getRepository(UserEntity).insert({ email: 'hd@nulweld.dev', fullName: 'Hidden Del' });
+
+      const meta = await mod.request('/admin/api/meta');
+      assert.equal(meta.status, 200);
+      const resMeta = meta.json.resources[0];
+      assert.equal(resMeta.softDelete, false);
+      assert.equal(resMeta.deletedAtField, null);
+      assert.equal(resMeta.permissions.canRestore, false);
+      assert.equal(resMeta.columns.some((c) => c.name === 'deletedAt' || c.isDeletedAt), false);
+      assert.equal(resMeta.listColumns.includes('deletedAt'), false);
+      assert.equal(resMeta.readOnlyFields.includes('deletedAt'), false);
+
+      assert.equal((await mod.request('/admin/api/resources/users?onlyDeleted=true')).status, 400);
+      assert.equal((await mod.request('/admin/api/resources/users?withDeleted=true')).status, 400);
+      assert.equal((await mod.request(`/admin/api/resources/users/${u.id}?withDeleted=true`)).status, 400);
+
+      // DELETE still soft-deletes in DB while presenting soft: false, data: null publicly
+      const del = await mod.request(`/admin/api/resources/users/${u.id}`, { method: 'DELETE' });
+      assert.equal(del.status, 200);
+      assert.equal(del.json.soft, false);
+      assert.equal(del.json.data, null);
+      const rawDb = await ds.query('SELECT deleted_at FROM users WHERE id = ?', [u.id]);
+      assert.ok(rawDb.rows[0].deleted_at, 'Row should still be soft-deleted in DB');
+
+      assert.equal((await mod.request(`/admin/api/resources/users/${u.id}/restore`, { method: 'POST' })).status, 400);
+      assert.equal(
+        (await mod.request('/admin/api/resources/users/actions/act-del', {
+          method: 'POST',
+          json: { id: u.id, withDeleted: true },
+        })).status,
+        400
+      );
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('fails fast with AdminSecurityError on composite primary key entities', () => {
+    const CompositeEntity = defineEntity({
+      name: 'Membership',
+      table: 'memberships',
+      columns: {
+        orgId: col.int().primaryKey(),
+        userId: col.int().primaryKey(),
+        role: col.varchar(32).default('member'),
+      },
+    });
+
+    assert.throws(
+      () => AdminModule.forRoot({ allowUnauthenticatedDevOnly: true, resources: [CompositeEntity] }),
+      (err) => err instanceof AdminSecurityError && err.code === 'ADMIN_UNSUPPORTED_PRIMARY_KEY'
+    );
+  });
+
+  it('supports allowedOrigins and trustProxy for reverse-proxy CSRF verification', async () => {
+    assert.throws(
+      () =>
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          allowedOrigins: ['*'],
+          resources: [TagEntity],
+        }),
+      (err) => err instanceof AdminSecurityError && err.code === 'ADMIN_INVALID_ALLOWED_ORIGINS'
+    );
+
+    // 1. Default trustProxy: false ignores X-Forwarded-Proto/Host
+    const noProxyMod = await createTestingModule({
+      imports: [
+        AuthModule.forRoot({ jwt: { secret: JWT_SECRET, algorithm: 'HS256', expiresIn: '1h' }, cookieName: 'sid' }),
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+        AdminModule.forRoot({ authGuard: AuthGuard, resources: [TagEntity] }),
+      ],
+    }).compile();
+    try {
+      const tok = noProxyMod.get(JwtService).sign({ id: 'a', role: 'ADMIN' });
+      const spoofed = await noProxyMod.fetch('http://internal.local/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: `sid=${encodeURIComponent(tok)}`,
+          'content-type': 'application/json',
+          'x-forwarded-proto': 'https',
+          'x-forwarded-host': 'admin.corp.example',
+          origin: 'https://admin.corp.example',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({ name: 'Spoofed' }),
+      });
+      assert.equal(spoofed.status, 403);
+    } finally {
+      await noProxyMod.close();
+    }
+
+    // 2. trustProxy: true honors X-Forwarded-Proto + X-Forwarded-Host behind TLS proxy
+    const proxyMod = await createTestingModule({
+      imports: [
+        AuthModule.forRoot({ jwt: { secret: JWT_SECRET, algorithm: 'HS256', expiresIn: '1h' }, cookieName: 'sid' }),
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+        AdminModule.forRoot({ authGuard: AuthGuard, trustProxy: true, resources: [TagEntity] }),
+      ],
+    }).compile();
+    try {
+      const tok = proxyMod.get(JwtService).sign({ id: 'a', role: 'ADMIN' });
+      const okProxy = await proxyMod.fetch('http://127.0.0.1:3000/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: `sid=${encodeURIComponent(tok)}`,
+          'content-type': 'application/json',
+          'x-forwarded-proto': 'https',
+          'x-forwarded-host': 'admin.corp.example',
+          origin: 'https://admin.corp.example',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({ name: 'ViaProxy' }),
+      });
+      assert.equal(okProxy.status, 201);
+
+      const evilProxy = await proxyMod.fetch('http://127.0.0.1:3000/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: `sid=${encodeURIComponent(tok)}`,
+          'content-type': 'application/json',
+          'x-forwarded-proto': 'https',
+          'x-forwarded-host': 'admin.corp.example',
+          origin: 'https://evil.example',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({ name: 'EvilProxy' }),
+      });
+      assert.equal(evilProxy.status, 403);
+    } finally {
+      await proxyMod.close();
+    }
+
+    // 3. allowedOrigins explicitly permits listed origin while rejecting others
+    const allowMod = await createTestingModule({
+      imports: [
+        AuthModule.forRoot({ jwt: { secret: JWT_SECRET, algorithm: 'HS256', expiresIn: '1h' }, cookieName: 'sid' }),
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+        AdminModule.forRoot({
+          authGuard: AuthGuard,
+          allowedOrigins: ['https://spa.corp.example'],
+          resources: [TagEntity],
+        }),
+      ],
+    }).compile();
+    try {
+      const tok = allowMod.get(JwtService).sign({ id: 'a', role: 'ADMIN' });
+      const okAllow = await allowMod.fetch('http://127.0.0.1:3000/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: `sid=${encodeURIComponent(tok)}`,
+          'content-type': 'application/json',
+          origin: 'https://spa.corp.example',
+        },
+        body: JSON.stringify({ name: 'ViaAllowedOrigin' }),
+      });
+      assert.equal(okAllow.status, 201);
+
+      const badAllow = await allowMod.fetch('http://127.0.0.1:3000/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: `sid=${encodeURIComponent(tok)}`,
+          'content-type': 'application/json',
+          origin: 'https://other.example',
+        },
+        body: JSON.stringify({ name: 'BlockedOrigin' }),
+      });
+      assert.equal(badAllow.status, 403);
+    } finally {
+      await allowMod.close();
+    }
+  });
+
+  it('permits colon-containing record IDs and unrelated custom-verb app routes while still blocking colons on asset paths', async () => {
+    const UrnEntity = defineEntity({
+      name: 'UrnItem',
+      table: 'urn_items',
+      columns: {
+        id: col.varchar(128).primaryKey(),
+        label: col.varchar(80).notNull(),
+      },
+    });
+
+    const CustomVerbCtrl = defineController('/api/orders', {
+      name: 'CustomVerbCtrl',
+      setup: () => ({
+        cancel: route.get('/:id\\:cancel', {
+          handler: ({ params }) => ({ cancelled: params.id }),
+        }),
+      }),
+    });
+
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [UrnEntity] }),
+        AdminModule.forRoot({ allowUnauthenticatedDevOnly: true, resources: [UrnEntity] }),
+      ],
+      controllers: [CustomVerbCtrl],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      await ds.getRepository(UrnEntity).insert({ id: 'urn:order:123', label: 'Colon PK' });
+
+      const getUrn = await mod.request('/admin/api/resources/urn_items/urn:order:123');
+      assert.equal(getUrn.status, 200);
+      assert.equal(getUrn.json.data.label, 'Colon PK');
+
+      const patchUrn = await mod.request('/admin/api/resources/urn_items/urn:order:123', {
+        method: 'PATCH',
+        json: { label: 'Colon PK Updated' },
+      });
+      assert.equal(patchUrn.status, 200);
+      assert.equal(patchUrn.json.data.label, 'Colon PK Updated');
+
+      // Unrelated custom-verb route with colon works untouched
+      const verbRes = await mod.request('/api/orders/42:cancel');
+      assert.equal(verbRes.status, 200);
+      assert.equal(verbRes.json.cancelled, '42');
+
+      // Filesystem asset route STILL blocks colons with 403
+      const colonAsset = await mod.request('/admin/assets/admin-app.js:stream');
+      assert.equal(colonAsset.status, 403);
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('rejects repeated query params, handles null/empty array filters, caps & escapes LIKE search, validates typed scalars, and maps SQLSTATE 22P02', async () => {
+    const TypedEntity = defineEntity({
+      name: 'TypedRow',
+      table: 'typed_rows',
+      columns: {
+        id: col.uuid().primaryKey().generated('uuidv7'),
+        code: col.varchar(64).notNull(),
+        status: col.enum(['open', 'closed']).default('open'),
+        amount: col.decimal(10, 2).default('0.00'),
+        dueDate: col.date().nullable(),
+        notes: col.text().nullable(),
+        createdAt: col.createdAt(),
+      },
+    });
+
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TypedEntity] }),
+        AdminModule.forRoot({ allowUnauthenticatedDevOnly: true, resources: [TypedEntity] }),
+      ],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      const repo = ds.getRepository(TypedEntity);
+      await repo.insert({ code: 'R-1', status: 'open', amount: '10.00', dueDate: '2026-06-15', notes: '100% cotton' });
+      await repo.insert({ code: 'R-2', status: 'closed', amount: '20.50', dueDate: '2026-07-01', notes: 'foo_bar' });
+      await repo.insert({ code: 'R-3', status: 'open', amount: '30.00', dueDate: null, notes: null });
+      await repo.insert({ code: 'R-4', status: 'open', amount: '40.00', dueDate: '2026-08-01', notes: 'bang!value' });
+
+      // Default searchableFields excludes enum `status` (text-only: code, notes)
+      const meta = await mod.request('/admin/api/meta');
+      assert.deepEqual(meta.json.resources[0].searchableFields.sort(), ['code', 'notes']);
+
+      // Repeated filters/search/q rejected with 400
+      assert.equal((await mod.request('/admin/api/resources/typed_rows?search=a&search=b')).status, 400);
+      assert.equal((await mod.request('/admin/api/resources/typed_rows?q=a&q=b')).status, 400);
+      assert.equal((await mod.request('/admin/api/resources/typed_rows?filters={}&filters={}')).status, 400);
+
+      // Array filter [] short-circuits to 0 rows; [null] matches NULL; ['foo_bar', null] matches both!
+      const emptyArr = await mod.request(
+        `/admin/api/resources/typed_rows?filters=${encodeURIComponent(JSON.stringify({ status: [] }))}`
+      );
+      assert.equal(emptyArr.status, 200);
+      assert.equal(emptyArr.json.total, 0);
+      assert.deepEqual(emptyArr.json.items, []);
+
+      const nullOnly = await mod.request(
+        `/admin/api/resources/typed_rows?filters=${encodeURIComponent(JSON.stringify({ notes: [null] }))}`
+      );
+      assert.equal(nullOnly.status, 200);
+      assert.equal(nullOnly.json.total, 1);
+      assert.equal(nullOnly.json.items[0].code, 'R-3');
+
+      const mixedNull = await mod.request(
+        `/admin/api/resources/typed_rows?filters=${encodeURIComponent(JSON.stringify({ notes: ['foo_bar', null] }))}`
+      );
+      assert.equal(mixedNull.status, 200);
+      assert.deepEqual(
+        mixedNull.json.items.map((r) => r.code).sort(),
+        ['R-2', 'R-3']
+      );
+
+      // Search length cap (>200 -> 400)
+      assert.equal((await mod.request(`/admin/api/resources/typed_rows?search=${'x'.repeat(201)}`)).status, 400);
+
+      // SQL LIKE wildcards (`%`, `_`, `!`) escaped cleanly
+      const pctSearch = await mod.request(`/admin/api/resources/typed_rows?search=${encodeURIComponent('%')}`);
+      assert.equal(pctSearch.status, 200);
+      assert.deepEqual(pctSearch.json.items.map((r) => r.code), ['R-1']);
+
+      const underSearch = await mod.request('/admin/api/resources/typed_rows?search=_');
+      assert.equal(underSearch.status, 200);
+      assert.deepEqual(underSearch.json.items.map((r) => r.code), ['R-2']);
+
+      const bangSearch = await mod.request('/admin/api/resources/typed_rows?search=!');
+      assert.equal(bangSearch.status, 200);
+      assert.deepEqual(bangSearch.json.items.map((r) => r.code), ['R-4']);
+
+      // Malformed uuid PK & decimal/date/datetime filters return 400
+      assert.equal((await mod.request('/admin/api/resources/typed_rows/not-a-valid-uuid')).status, 400);
+      assert.equal((await mod.request('/admin/api/resources/typed_rows?filter[id]=not-a-uuid')).status, 400);
+      assert.equal((await mod.request('/admin/api/resources/typed_rows?filter[amount]=abc')).status, 400);
+      assert.equal((await mod.request('/admin/api/resources/typed_rows?filter[dueDate]=2026-02-30')).status, 400);
+      assert.equal((await mod.request('/admin/api/resources/typed_rows?filter[createdAt]=not-a-timestamp')).status, 400);
+
+      // Valid decimal & date filters succeed
+      const validDec = await mod.request('/admin/api/resources/typed_rows?filter[amount]=20.50');
+      assert.equal(validDec.status, 200);
+      assert.equal(validDec.json.total, 1);
+
+      const validDate = await mod.request('/admin/api/resources/typed_rows?filter[dueDate]=2026-06-15');
+      assert.equal(validDate.status, 200);
+      assert.equal(validDate.json.total, 1);
+
+      // SQLSTATE 22P02 maps to 400 Bad Request
+      const origFind = repo.findAndCount.bind(repo);
+      const origGetRepo = ds.getRepository.bind(ds);
+      ds.getRepository = (ent) => {
+        const r = origGetRepo(ent);
+        r.findAndCount = async () => {
+          const err = new Error('invalid input syntax for type uuid');
+          /** @type {any} */ (err).code = '22P02';
+          throw err;
+        };
+        return r;
+      };
+      try {
+        const pgErrRes = await mod.request('/admin/api/resources/typed_rows');
+        assert.equal(pgErrRes.status, 400);
+      } finally {
+        ds.getRepository = origGetRepo;
+        void origFind;
+      }
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('throws 404 when affected === 0 on update/delete/restore without phantom audits, and rejects restoring active records', async () => {
+    const auditLog = [];
+    const afterHooks = [];
+    let deleteDuringBeforeUpdate = false;
+    let deleteDuringBeforeDelete = false;
+    let restoreDuringBeforeRestore = false;
+
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [UserEntity] }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          onAudit: (e) => auditLog.push(e),
+          resources: [
+            defineAdminResource(UserEntity, {
+              hooks: {
+                beforeUpdate: async (data, _ctx, existing) => {
+                  if (deleteDuringBeforeUpdate) {
+                    await mod.get(DataSource).getRepository(UserEntity).delete(existing.id);
+                  }
+                  return data;
+                },
+                afterUpdate: () => {
+                  afterHooks.push('afterUpdate');
+                },
+                beforeDelete: async (existing) => {
+                  if (deleteDuringBeforeDelete) {
+                    await mod.get(DataSource).getRepository(UserEntity).delete(existing.id);
+                  }
+                },
+                afterDelete: () => {
+                  afterHooks.push('afterDelete');
+                },
+                beforeRestore: async (existing) => {
+                  if (restoreDuringBeforeRestore) {
+                    await mod.get(DataSource).getRepository(UserEntity).restore(existing.id);
+                  }
+                },
+                afterRestore: () => {
+                  afterHooks.push('afterRestore');
+                },
+              },
+            }),
+          ],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      const repo = ds.getRepository(UserEntity);
+      const u1 = await repo.insert({ email: 'r1@nulweld.dev', fullName: 'Race 1' });
+      const u2 = await repo.insert({ email: 'r2@nulweld.dev', fullName: 'Race 2' });
+      const u3 = await repo.insert({ email: 'r3@nulweld.dev', fullName: 'Race 3' });
+
+      // 1. Restoring an active (non-deleted) record returns 400 and emits no audit/hooks
+      const activeRestore = await mod.request(`/admin/api/resources/users/${u1.id}/restore`, { method: 'POST' });
+      assert.equal(activeRestore.status, 400);
+      assert.equal(auditLog.length, 0);
+      assert.equal(afterHooks.length, 0);
+
+      // 2. Concurrent delete before repo.update -> affected === 0 -> 404, no afterUpdate, no audit
+      deleteDuringBeforeUpdate = true;
+      const raceUpdate = await mod.request(`/admin/api/resources/users/${u1.id}`, {
+        method: 'PATCH',
+        json: { fullName: 'Should Fail' },
+      });
+      deleteDuringBeforeUpdate = false;
+      assert.equal(raceUpdate.status, 404);
+      assert.equal(auditLog.length, 0);
+      assert.equal(afterHooks.length, 0);
+
+      // 3. Concurrent delete before repo.softDelete -> affected === 0 -> 404, no afterDelete, no audit
+      deleteDuringBeforeDelete = true;
+      const raceDelete = await mod.request(`/admin/api/resources/users/${u2.id}`, { method: 'DELETE' });
+      deleteDuringBeforeDelete = false;
+      assert.equal(raceDelete.status, 404);
+      assert.equal(auditLog.length, 0);
+      assert.equal(afterHooks.length, 0);
+
+      // 4. Concurrent restore before repo.restore -> affected === 0 -> 404, no afterRestore, no audit
+      await repo.softDelete(u3.id);
+      restoreDuringBeforeRestore = true;
+      const raceRestore = await mod.request(`/admin/api/resources/users/${u3.id}/restore`, { method: 'POST' });
+      restoreDuringBeforeRestore = false;
+      assert.equal(raceRestore.status, 404);
+      assert.equal(auditLog.length, 0);
+      assert.equal(afterHooks.length, 0);
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('caches only SINGLETON unregistered guard classes, tightens CSP, handles safeInlineJson(undefined), uses pure CSS tokens, and exports README.md', async () => {
+    let transientConstructions = 0;
+    let singletonConstructions = 0;
+
+    class TransientAdminGuard {
+      constructor() {
+        transientConstructions += 1;
+      }
+      canActivate() {
+        return true;
+      }
+    }
+    Injectable({ scope: Scope.TRANSIENT })(TransientAdminGuard);
+
+    class SingletonAdminGuard {
+      constructor() {
+        singletonConstructions += 1;
+      }
+      canActivate() {
+        return true;
+      }
+    }
+
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+        AdminModule.forRoot({
+          authGuard: [SingletonAdminGuard, TransientAdminGuard],
+          resources: [TagEntity],
+        }),
+      ],
+    }).compile();
+
+    try {
+      assert.equal((await mod.request('/admin/api/meta')).status, 200);
+      assert.equal((await mod.request('/admin/api/meta')).status, 200);
+      assert.equal(singletonConstructions, 1, 'SINGLETON unregistered guard should be cached');
+      assert.equal(transientConstructions, 2, 'TRANSIENT unregistered guard must NOT be cached');
+
+      // CSP includes object-src 'none' and base-uri 'self'
+      const htmlRes = await mod.request('/admin');
+      const csp = htmlRes.headers.get('content-security-policy') || '';
+      assert.match(csp, /object-src 'none'/);
+      assert.match(csp, /base-uri 'self'/);
+    } finally {
+      await mod.close();
+    }
+
+    // safeInlineJson(undefined) returns 'null' instead of throwing
+    assert.equal(safeInlineJson(undefined), 'null');
+
+    // admin.css uses pure var(--...) tokens (zero hardcoded rgba) and dark-mode-safe alert subtle tokens
+    const adminCss = fs.readFileSync(new URL('../../packages/admin/client/admin.css', import.meta.url), 'utf8');
+    assert.equal(/\brgba\s*\(/i.test(adminCss), false, 'admin.css must not contain hardcoded rgba() literals');
+    assert.ok(adminCss.includes('--alert-success-subtle-background'));
+    assert.ok(adminCss.includes('--alert-danger-subtle-background'));
+
+    // package.json exports and files include README.md
+    const pkg = JSON.parse(fs.readFileSync(new URL('../../packages/admin/package.json', import.meta.url), 'utf8'));
+    assert.ok(pkg.files.includes('README.md'));
+    assert.equal(pkg.exports['./README.md'], './README.md');
+  });
+
+  it('formats date inputs, preserves missing selected relation options, clamps paginator bounds/sizes, and resolves ./ extension URLs against basePath', async () => {
+    assert.equal(toDateInputValue('2026-06-15T00:00:00.000Z'), '2026-06-15');
+    assert.equal(toDateInputValue('2026-06-15'), '2026-06-15');
+    assert.equal(resolveExtensionModuleUrl('./widgets/chart.js', '/ops-admin'), '/ops-admin/widgets/chart.js');
+    assert.equal(resolveExtensionModuleUrl('/admin-custom/a.js', '/ops-admin'), '/admin-custom/a.js');
+
+    const prevWin = globalThis.window;
+    globalThis.window = /** @type {any} */ ({ location: { origin: 'https://admin.example.com' } });
+    try {
+      assert.equal(
+        resolveExtensionModuleUrl('./widgets/chart.js', '/ops-admin'),
+        'https://admin.example.com/ops-admin/widgets/chart.js'
+      );
+    } finally {
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+    }
+
+    // Test date formatting, preserved relation option, and paginator bounds/dynamic page sizes in mounted SPA
+    const env = (() => {
+      class MockClassList {
+        constructor() { this.set = new Set(); }
+        toggle(name, force) {
+          if (force === true) this.set.add(name);
+          else if (force === false) this.set.delete(name);
+          else if (this.set.has(name)) this.set.delete(name);
+          else this.set.add(name);
+        }
+      }
+      class MockNode {
+        constructor(nodeType, tagName = '') {
+          this.nodeType = nodeType;
+          this.tagName = tagName.toUpperCase();
+          this.children = [];
+          this.attributes = new Map();
+          this.dataset = {};
+          this.listeners = new Map();
+          this.className = '';
+          this.value = '';
+          this.checked = false;
+          this.disabled = false;
+          this.selected = false;
+          this._textContent = '';
+          this.classList = new MockClassList();
+        }
+        get textContent() {
+          return this.children.length === 0 ? this._textContent : this.children.map((c) => c.textContent).join('');
+        }
+        set textContent(v) { this.children = []; this._textContent = String(v ?? ''); }
+        appendChild(c) { this.children.push(c); return c; }
+        replaceChildren(...ns) { this.children = []; this._textContent = ''; ns.forEach((n) => n && this.appendChild(n)); }
+        setAttribute(k, v) { this.attributes.set(k, String(v)); if (k === 'class') this.className = String(v); }
+        getAttribute(k) { return this.attributes.get(k) ?? null; }
+        addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, new Set()); this.listeners.get(t).add(fn); }
+        removeEventListener(t, fn) { this.listeners.get(t)?.delete(fn); }
+        dispatch(t, evt = {}) { for (const fn of this.listeners.get(t) || []) fn({ target: this, currentTarget: this, preventDefault() {}, ...evt }); }
+        findAll(pred, acc = []) { if (pred(this)) acc.push(this); for (const c of this.children) c.findAll(pred, acc); return acc; }
+      }
+      const doc = {
+        documentElement: new MockNode(1, 'html'),
+        createElement: (tag) => new MockNode(1, tag),
+        createTextNode: (t) => { const n = new MockNode(3); n._textContent = String(t ?? ''); return n; },
+        createComment: (t) => { const n = new MockNode(8); n._textContent = String(t ?? ''); return n; },
+        getElementById: () => null,
+        addEventListener() {},
+        removeEventListener() {},
+      };
+      return { document: doc, rootEl: new MockNode(1, 'div') };
+    })();
+
+    const prevDoc = globalThis.document;
+    const prevFetch = globalThis.fetch;
+    globalThis.document = /** @type {any} */ (env.document);
+
+    const meta = {
+      title: 'SPA Bounds Test',
+      basePath: '/admin',
+      defaultPageSize: 15,
+      maxPageSize: 40,
+      user: { email: 'a@b.dev' },
+      pages: [],
+      resources: [
+        {
+          slug: 'orders',
+          name: 'Order',
+          table: 'orders',
+          label: 'Orders',
+          singularLabel: 'Order',
+          primaryKey: 'id',
+          displayField: 'code',
+          softDelete: false,
+          deletedAtField: null,
+          versioned: false,
+          listColumns: ['id', 'code', 'dueDate', 'customerId'],
+          searchableFields: [],
+          readOnlyFields: ['id'],
+          defaultSort: { field: 'id', dir: 'ASC' },
+          columns: [
+            { name: 'id', label: 'ID', kind: 'int', primary: true, readOnly: true, nullable: false, widget: 'readonly', sortable: true },
+            { name: 'code', label: 'Code', kind: 'varchar', primary: false, readOnly: false, nullable: false, widget: 'text', sortable: true },
+            { name: 'dueDate', label: 'Due Date', kind: 'date', primary: false, readOnly: false, nullable: true, widget: 'date', sortable: true },
+            {
+              name: 'customerId',
+              label: 'Customer',
+              kind: 'int',
+              primary: false,
+              readOnly: false,
+              nullable: true,
+              widget: 'relation',
+              relation: { targetSlug: 'customers', targetLabel: 'Customers', targetDisplayField: 'name' },
+            },
+          ],
+          relations: [],
+          fields: {},
+          schema: { create: { required: ['code'] }, update: {} },
+          permissions: { canView: true, canCreate: true, canEdit: true, canDelete: false, canRestore: false },
+          actions: [],
+        },
+        {
+          slug: 'customers',
+          name: 'Customer',
+          table: 'customers',
+          label: 'Customers',
+          singularLabel: 'Customer',
+          primaryKey: 'id',
+          displayField: 'name',
+          softDelete: false,
+          deletedAtField: null,
+          versioned: false,
+          listColumns: ['id', 'name'],
+          searchableFields: [],
+          readOnlyFields: ['id'],
+          defaultSort: { field: 'id', dir: 'ASC' },
+          columns: [
+            { name: 'id', label: 'ID', kind: 'int', primary: true, readOnly: true, widget: 'readonly' },
+            { name: 'name', label: 'Name', kind: 'varchar', primary: false, readOnly: false, widget: 'text' },
+          ],
+          relations: [],
+          fields: {},
+          schema: { create: {}, update: {} },
+          permissions: { canView: true, canCreate: false, canEdit: false, canDelete: false, canRestore: false },
+          actions: [],
+        },
+      ],
+    };
+
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith('/api/meta')) return new Response(JSON.stringify(meta), { status: 200 });
+      if (u.includes('/api/resources/orders/1')) {
+        return new Response(
+          JSON.stringify({
+            data: { id: 1, code: 'O-1', dueDate: '2026-06-15T00:00:00.000Z', customerId: 999 },
+            relationLabels: { customerId: { '999': { id: 999, label: 'Legacy Archived Customer', slug: 'customers', relation: 'customer' } } },
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('/api/resources/customers')) {
+        // Top-100 list does NOT include customerId 999!
+        return new Response(
+          JSON.stringify({ items: [{ id: 1, name: 'Active Cust' }], total: 1, page: 1, pageSize: 100, totalPages: 1, relationLabels: {} }),
+          { status: 200 }
+        );
+      }
+      // Return empty items on out-of-range page (e.g. total=15, page=2, totalPages=1)
+      return new Response(
+        JSON.stringify({
+          items: [],
+          total: 15,
+          page: 2,
+          pageSize: 15,
+          totalPages: 1,
+          relationLabels: {},
+        }),
+        { status: 200 }
+      );
+    };
+
+    const app = mountAdminApp(/** @type {any} */ (env.rootEl), { title: 'SPA Bounds Test', basePath: '/admin' });
+    try {
+      await new Promise((r) => setTimeout(r, 25));
+
+      // 1. Paginator clamps to 0–0 when items.length === 0 (never Showing 16–15) and clamps state.page to totalPages (1)
+      const paginatorText = env.rootEl.findAll((n) => n.className.includes('ra-paginator'))[0].textContent;
+      assert.ok(paginatorText.includes('Showing 0–0 of 15'), `Unexpected paginator text: ${paginatorText}`);
+      assert.equal(app.state.page, 1);
+
+      // 2. Dynamic page-size options bounded by maxPageSize (40) and include defaultPageSize (15)
+      const sizeSelect = env.rootEl.findAll((n) => n.tagName === 'SELECT' && n.getAttribute('aria-label') === 'Rows per page')[0];
+      const optionValues = sizeSelect.findAll((n) => n.tagName === 'OPTION').map((o) => Number(o.value));
+      assert.deepEqual(optionValues, [10, 15, 25, 40]);
+
+      // 3. Edit drawer formats date ISO string to YYYY-MM-DD & preserves relation option 999 absent from top-100!
+      app.state.drawer = {
+        mode: 'edit',
+        record: { id: 1, code: 'O-1', dueDate: '2026-06-15T00:00:00.000Z', customerId: 999 },
+        relationLabels: { customerId: { '999': { id: 999, label: 'Legacy Archived Customer', slug: 'customers', relation: 'customer' } } },
+      };
+      // Trigger overlay render via selectResource -> reopen? Actually open via Edit button by giving listData 1 item:
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.includes('/api/resources/orders/1')) {
+          return new Response(
+            JSON.stringify({
+              data: { id: 1, code: 'O-1', dueDate: '2026-06-15T00:00:00.000Z', customerId: 999 },
+              relationLabels: { customerId: { '999': { id: 999, label: 'Legacy Archived Customer', slug: 'customers', relation: 'customer' } } },
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.includes('/api/resources/customers')) {
+          return new Response(
+            JSON.stringify({ items: [{ id: 1, name: 'Active Cust' }], total: 1, page: 1, pageSize: 100, totalPages: 1, relationLabels: {} }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            items: [{ id: 1, code: 'O-1', dueDate: '2026-06-15T00:00:00.000Z', customerId: 999 }],
+            total: 1,
+            page: 1,
+            pageSize: 15,
+            totalPages: 1,
+            relationLabels: {},
+          }),
+          { status: 200 }
+        );
+      };
+      await app.loadList();
+      const editBtn = env.rootEl.findAll((n) => n.tagName === 'BUTTON' && n.textContent === 'Edit')[0];
+      editBtn.dispatch('click');
+      await new Promise((r) => setTimeout(r, 30));
+
+      const dateInput = env.rootEl.findAll((n) => n.tagName === 'INPUT' && n.getAttribute('type') === 'date')[0];
+      assert.ok(dateInput);
+      assert.equal(dateInput.value, '2026-06-15');
+
+      const relSelect = env.rootEl.findAll((n) => n.tagName === 'FORM' && n.className.includes('ra-drawer'))[0]
+        .findAll((n) => n.tagName === 'SELECT')[0];
+      const relOptions = relSelect.findAll((n) => n.tagName === 'OPTION');
+      const preserved = relOptions.find((o) => o.value === '999');
+      assert.ok(preserved, 'Current selected relation option 999 must be preserved when absent from top-100');
+      assert.equal(preserved.selected, true);
+      assert.equal(preserved.textContent, 'Legacy Archived Customer');
+    } finally {
+      app.destroy();
+      globalThis.document = prevDoc;
       globalThis.fetch = prevFetch;
     }
   });

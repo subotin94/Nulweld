@@ -1,13 +1,21 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  h,
   html,
   signal,
+  Component,
+  Signal,
+  Effect,
+  Injectable,
   createToken,
   createApp,
   inject,
   afterViewInit,
+  onDestroy,
   renderToString,
+  __applyClassDecorators,
+  __applyMemberDecorators,
 } from '../../packages/core/index.js';
 import { MockDocument, parseSsrHtmlInto } from './_mock-dom.mjs';
 
@@ -261,5 +269,229 @@ describe('app — microkernel DI, plugin lifecycle, and idempotent style adoptio
     assert.equal(doc.head.querySelectorAll('link').length, 1);
 
     app.unmount();
+  });
+
+  it('rolls back earlier @Effect() disposers when a later @Effect() throws inside app.inject()', () => {
+    const watched = signal(0);
+    let firstRuns = 0;
+    let firstCleanups = 0;
+
+    class BrokenServiceBase {
+      firstEffect() {
+        void watched.value;
+        firstRuns++;
+        return () => {
+          firstCleanups++;
+        };
+      }
+      secondEffect() {
+        throw new Error('service-effect-boom');
+      }
+    }
+    __applyMemberDecorators(
+      [Effect()],
+      BrokenServiceBase.prototype,
+      'firstEffect',
+      Object.getOwnPropertyDescriptor(BrokenServiceBase.prototype, 'firstEffect'),
+    );
+    __applyMemberDecorators(
+      [Effect()],
+      BrokenServiceBase.prototype,
+      'secondEffect',
+      Object.getOwnPropertyDescriptor(BrokenServiceBase.prototype, 'secondEffect'),
+    );
+    const BrokenService = __applyClassDecorators([Injectable()], BrokenServiceBase);
+
+    const app = createApp(() => h('div', null, 'ok')).provide(BrokenService);
+    assert.throws(() => app.inject(BrokenService), /service-effect-boom/);
+    assert.equal(firstRuns, 1);
+    assert.equal(firstCleanups, 1, 'first effect cleanup must run during rollback');
+    assert.equal(watched._subs.size, 0, 'rolled-back service effect must unsubscribe from signals');
+
+    // Signal update must not trigger rolled-back effect
+    watched.value = 1;
+    assert.equal(firstRuns, 1);
+  });
+
+  it('completes all teardown steps in app.unmount() even when multiple cleanups throw and rethrows first error', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+    const log = [];
+
+    class SvcBase {
+      watch() {
+        return () => {
+          log.push('service-cleanup');
+          throw new Error('service-cleanup-boom');
+        };
+      }
+    }
+    __applyMemberDecorators(
+      [Effect()],
+      SvcBase.prototype,
+      'watch',
+      Object.getOwnPropertyDescriptor(SvcBase.prototype, 'watch'),
+    );
+    const Svc = __applyClassDecorators([Injectable()], SvcBase);
+
+    const plugin = {
+      name: '@nulweld/teardown-plugin',
+      version: '1.0.0',
+      styles: ['/teardown.css'],
+      install() {
+        return () => {
+          log.push('plugin-cleanup');
+        };
+      },
+    };
+
+    function Root() {
+      inject(Svc);
+      onDestroy(() => {
+        log.push('comp-destroy');
+        throw new Error('comp-destroy-boom');
+      });
+      return h('div', null, 'live');
+    }
+
+    const app = createApp(Root)
+      .use(plugin)
+      .provide(Svc)
+      .onDestroy(() => {
+        log.push('app-destroy-1');
+      })
+      .onDestroy(() => {
+        log.push('app-destroy-2');
+        throw new Error('app-destroy-boom');
+      });
+
+    app.mount(container);
+    assert.equal(doc.head.querySelectorAll('link').length, 1);
+
+    assert.throws(() => app.unmount(), /comp-destroy-boom/);
+    assert.equal(container.childNodes.length, 0);
+    assert.equal(doc.head.querySelectorAll('link').length, 0, 'stylesheets must still be released');
+    assert.deepEqual(log, [
+      'comp-destroy',
+      'app-destroy-2',
+      'app-destroy-1',
+      'service-cleanup',
+      'plugin-cleanup',
+    ]);
+  });
+
+  it('unmounts previous container (and releases stylesheets across documents) on remount, and restarts cached singleton service @Effect() after unmount', () => {
+    const doc1 = new MockDocument();
+    const doc2 = new MockDocument();
+    const container1 = doc1.createElement('div');
+    const container2 = doc2.createElement('div');
+    doc1.body.appendChild(container1);
+    doc2.body.appendChild(container2);
+
+    const log = [];
+    let svcEffectRuns = 0;
+    let svcEffectCleanups = 0;
+
+    class CounterStoreBase {
+      count = 1;
+      track() {
+        const val = this.count;
+        svcEffectRuns++;
+        return () => {
+          void val;
+          svcEffectCleanups++;
+        };
+      }
+    }
+    __applyMemberDecorators([Signal()], CounterStoreBase.prototype, 'count', undefined);
+    __applyMemberDecorators(
+      [Effect()],
+      CounterStoreBase.prototype,
+      'track',
+      Object.getOwnPropertyDescriptor(CounterStoreBase.prototype, 'track'),
+    );
+    const CounterStore = __applyClassDecorators([Injectable()], CounterStoreBase);
+
+    const stylePlugin = {
+      name: '@nulweld/remount-styles',
+      version: '1.0.0',
+      styles: ['/remount.css'],
+      install() {},
+    };
+
+    function Root() {
+      const store = inject(CounterStore);
+      onDestroy(() => log.push('root-unmounted'));
+      return h('span', null, `val=${store.count}`);
+    }
+
+    const app = createApp(Root).use(stylePlugin).provide(CounterStore);
+
+    // 1. Mount on container1 (doc1)
+    app.mount(container1);
+    assert.equal(container1.textContent, 'val=1');
+    assert.equal(doc1.head.querySelectorAll('link').length, 1);
+    assert.equal(svcEffectRuns, 1);
+
+    // 2. Mount directly onto container2 (doc2) -> unmounts container1 & moves stylesheets to doc2
+    app.mount(container2);
+    assert.deepEqual(log, ['root-unmounted']);
+    assert.equal(container1.childNodes.length, 0);
+    assert.equal(doc1.head.querySelectorAll('link').length, 0);
+    assert.equal(container2.textContent, 'val=1');
+    assert.equal(doc2.head.querySelectorAll('link').length, 1);
+
+    // 3. Unmount disposes cached singleton service @Effect(), and remount restarts it!
+    app.unmount();
+    assert.equal(svcEffectCleanups, 1);
+    const store = app.inject(CounterStore);
+    store.count = 2; // while unmounted, effect is disposed -> no run
+    assert.equal(svcEffectRuns, 1);
+
+    app.mount(container2);
+    assert.equal(container2.textContent, 'val=2');
+    assert.equal(svcEffectRuns, 2, 'cached singleton service @Effect() must restart on remount');
+
+    store.count = 3;
+    assert.equal(container2.textContent, 'val=3');
+    assert.equal(svcEffectRuns, 3);
+    assert.equal(svcEffectCleanups, 2);
+
+    app.unmount();
+    assert.equal(svcEffectCleanups, 3);
+  });
+
+  it('tracks per-hook completion in app.onInit() so a throwing hook can be retried without re-running completed hooks', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const calls = [];
+    let failSecond = true;
+
+    const app = createApp(() => h('div', null, 'ready'))
+      .onInit(() => {
+        calls.push('init-1');
+        return () => calls.push('cleanup-1');
+      })
+      .onInit(() => {
+        calls.push('init-2');
+        if (failSecond) throw new Error('init-2-failed');
+        return () => calls.push('cleanup-2');
+      })
+      .onInit(() => {
+        calls.push('init-3');
+      });
+
+    assert.throws(() => app.mount(container), /init-2-failed/);
+    assert.deepEqual(calls, ['init-1', 'init-2']);
+
+    // Retry succeeds: init-1 is NOT re-run, init-2 retries, init-3 runs!
+    failSecond = false;
+    app.mount(container);
+    assert.deepEqual(calls, ['init-1', 'init-2', 'init-2', 'init-3']);
+    assert.equal(container.textContent, 'ready');
+
+    app.unmount();
+    assert.deepEqual(calls, ['init-1', 'init-2', 'init-2', 'init-3', 'cleanup-2', 'cleanup-1']);
   });
 });

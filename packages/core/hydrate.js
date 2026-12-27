@@ -126,8 +126,9 @@ function disposeHydratedComponents(components) {
  * @param {number} depth
  * @param {any} parentInst
  * @param {any[]} createdComponents
- * @param {Array<{ ref: any, dom: any }>} hydratedRefs
+ * @param {Array<{ ref: any, dom: any, inst?: any }>} hydratedRefs
  * @param {Array<() => void>} hydratedPortals
+ * @param {Array<{ dom: any, key: string, val: unknown, inst: any }>} [hydratedEvents]
  * @returns {any}
  */
 export function hydrateNode(
@@ -141,6 +142,7 @@ export function hydrateNode(
   createdComponents,
   hydratedRefs,
   hydratedPortals,
+  hydratedEvents = [],
 ) {
   if (item === null || item === undefined || typeof item === 'boolean') {
     return { kind: 'empty', key: null, parent: parentInst };
@@ -185,6 +187,7 @@ export function hydrateNode(
       createdComponents,
       hydratedRefs,
       hydratedPortals,
+      hydratedEvents,
     );
   }
 
@@ -205,6 +208,7 @@ export function hydrateNode(
           createdComponents,
           hydratedRefs,
           hydratedPortals,
+          hydratedEvents,
         ),
       );
     }
@@ -263,6 +267,7 @@ export function hydrateNode(
     const savedRefsLen = hydratedRefs.length;
     const savedEffectsLen = renderState.commitEffects.length;
     const savedPortalsLen = hydratedPortals.length;
+    const savedEventsLen = hydratedEvents.length;
     const savedCursorNode = cursor.node;
 
     try {
@@ -278,6 +283,7 @@ export function hydrateNode(
         createdComponents,
         hydratedRefs,
         hydratedPortals,
+        hydratedEvents,
       );
       return inst;
     } catch (err) {
@@ -292,6 +298,7 @@ export function hydrateNode(
       hydratedRefs.length = savedRefsLen;
       renderState.commitEffects.length = savedEffectsLen;
       hydratedPortals.length = savedPortalsLen;
+      hydratedEvents.length = savedEventsLen;
       cursor.node = savedCursorNode;
 
       inst.hasError = true;
@@ -315,6 +322,7 @@ export function hydrateNode(
         createdComponents,
         hydratedRefs,
         hydratedPortals,
+        hydratedEvents,
       );
       return inst;
     }
@@ -352,6 +360,7 @@ export function hydrateNode(
       createdComponents,
       hydratedRefs,
       hydratedPortals,
+      hydratedEvents,
     );
     return inst;
   }
@@ -432,6 +441,7 @@ export function hydrateNode(
       createdComponents,
       hydratedRefs,
       hydratedPortals,
+      hydratedEvents,
     );
     if (isClass) {
       const classInstance = inst.classInstance;
@@ -512,30 +522,6 @@ export function hydrateNode(
   const elemIsSvg = tagLower === 'svg' ? true : isSvg;
   const childIsSvg = tagLower === 'foreignobject' ? false : elemIsSvg;
 
-  for (const key in item.props) {
-    if (isForbiddenProp(key)) {
-      if (key.toLowerCase() === 'srcdoc') {
-        dom.removeAttribute('srcdoc');
-      }
-      continue;
-    }
-    const val = item.props[key];
-    if (isEventProp(key)) {
-      setEventProp(dom, key, val);
-    } else {
-      const attrName = normalizeAttrName(key);
-      const attrLower = attrName.toLowerCase();
-      if (isUrlAttr(tagLower, attrLower)) {
-        const strVal = val == null || val === false ? null : coerceAttrString(val);
-        if (strVal === null || isUnsafeUrlAttrValue(tagLower, attrLower, strVal)) {
-          removeDomAttr(dom, attrName);
-        }
-      } else if (attrLower === 'value' || attrLower === 'checked' || attrLower === 'selected') {
-        setSingleProp(dom, tagLower, key, val, undefined);
-      }
-    }
-  }
-
   /** @type {any} */
   const inst = {
     kind: 'element',
@@ -549,6 +535,30 @@ export function hydrateNode(
     parent: parentInst,
     unmounted: false,
   };
+
+  for (const key in item.props) {
+    if (isForbiddenProp(key)) {
+      if (key.toLowerCase() === 'srcdoc') {
+        dom.removeAttribute('srcdoc');
+      }
+      continue;
+    }
+    const val = item.props[key];
+    if (isEventProp(key)) {
+      hydratedEvents.push({ dom, key, val, inst });
+    } else {
+      const attrName = normalizeAttrName(key);
+      const attrLower = attrName.toLowerCase();
+      if (isUrlAttr(tagLower, attrLower)) {
+        const strVal = val == null || val === false ? null : coerceAttrString(val);
+        if (strVal === null || isUnsafeUrlAttrValue(tagLower, attrLower, strVal)) {
+          removeDomAttr(dom, attrName);
+        }
+      } else if (attrLower === 'value' || attrLower === 'checked' || attrLower === 'selected') {
+        setSingleProp(dom, tagLower, key, val, undefined);
+      }
+    }
+  }
 
   const isControlledTextarea =
     tagLower === 'textarea' &&
@@ -588,6 +598,7 @@ export function hydrateNode(
           createdComponents,
           hydratedRefs,
           hydratedPortals,
+          hydratedEvents,
         ),
       );
     }
@@ -634,10 +645,12 @@ export function hydrate(vnode, container) {
 
   /** @type {any[]} */
   const createdComponents = [];
-  /** @type {Array<{ ref: any, dom: any }>} */
+  /** @type {Array<{ ref: any, dom: any, inst?: any }>} */
   const hydratedRefs = [];
   /** @type {Array<() => void>} */
   const hydratedPortals = [];
+  /** @type {Array<{ dom: any, key: string, val: unknown, inst: any }>} */
+  const hydratedEvents = [];
   const savedCommitEffects = renderState.commitEffects;
   const prevDeterministic = renderState.inDeterministicIdPass;
   const prevHydrationIdCounter = renderState.hydrationIdCounter;
@@ -665,6 +678,7 @@ export function hydrate(vnode, container) {
       createdComponents,
       hydratedRefs,
       hydratedPortals,
+      hydratedEvents,
     );
     skipComments(cursor);
     if (cursor.node) {
@@ -716,6 +730,12 @@ export function hydrate(vnode, container) {
       }
     }
 
+    for (let i = 0; i < hydratedEvents.length; i++) {
+      const entry = hydratedEvents[i];
+      if (entry.inst && entry.inst.unmounted) continue;
+      setEventProp(entry.dom, entry.key, entry.val);
+    }
+
     for (let i = 0; i < hydratedRefs.length; i++) {
       const entry = hydratedRefs[i];
       if (entry.inst && entry.inst.unmounted) continue;
@@ -726,8 +746,31 @@ export function hydrate(vnode, container) {
     renderState.commitEffects = savedCommitEffects;
   }
 
-  for (let i = 0; i < pending.length; i++) {
-    untrack(pending[i]);
+  /** @type {unknown} */
+  let firstError = undefined;
+  let hasError = false;
+  try {
+    for (let i = 0; i < pending.length; i++) {
+      try {
+        untrack(pending[i]);
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+      }
+    }
+  } finally {
+    try {
+      flushPending();
+    } catch (err) {
+      if (!hasError) {
+        hasError = true;
+        firstError = err;
+      }
+    }
   }
-  flushPending();
+  if (hasError) {
+    throw firstError;
+  }
 }

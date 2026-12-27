@@ -19,11 +19,15 @@ function walkDtsFiles(dir, out = []) {
   return out;
 }
 
-function collectDeclaredExportNames(dtsSource) {
-  const names = new Set();
-  const stripped = dtsSource
+function stripDtsComments(dtsSource) {
+  return dtsSource
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/\/\/[^\r\n]*/g, '');
+}
+
+function collectDeclaredExportNames(dtsSource, baseDir = null, visited = new Set()) {
+  const names = new Set();
+  const stripped = stripDtsComments(dtsSource);
 
   const declRe =
     /\bexport\s+(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:const|let|var|function|class|interface|type|enum|namespace)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g;
@@ -42,6 +46,60 @@ function collectDeclaredExportNames(dtsSource) {
       else {
         const ident = /^([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(cleaned);
         if (ident) names.add(ident[1]);
+      }
+    }
+  }
+
+  if (baseDir) {
+    const starRe = /\bexport\s+\*\s+from\s+['"](\.[^'"]+)['"]/g;
+    while ((m = starRe.exec(stripped)) !== null) {
+      const subFile = path.resolve(baseDir, m[1].replace(/\.(?:m?js)$/, '.d.ts'));
+      if (fs.existsSync(subFile) && !visited.has(subFile)) {
+        visited.add(subFile);
+        for (const n of collectDeclaredExportNames(fs.readFileSync(subFile, 'utf8'), path.dirname(subFile), visited)) {
+          names.add(n);
+        }
+      }
+    }
+  }
+  return names;
+}
+
+function collectDeclaredRuntimeValueExportNames(dtsSource, baseDir = null, visited = new Set()) {
+  const names = new Set();
+  const stripped = stripDtsComments(dtsSource);
+
+  const valueDeclRe =
+    /\bexport\s+(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:const|let|var|function|class|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g;
+  let m;
+  while ((m = valueDeclRe.exec(stripped)) !== null) {
+    names.add(m[1]);
+  }
+
+  // Non-`export type { ... }` named export clauses declare runtime value exports (skipping inline `type Foo`)
+  const valueBraceRe = /\bexport\s+\{([^}]+)\}/g;
+  while ((m = valueBraceRe.exec(stripped)) !== null) {
+    for (const part of m[1].split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed || /^type\s+/.test(trimmed)) continue;
+      const asMatch = /\bas\s+([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(trimmed);
+      if (asMatch) names.add(asMatch[1]);
+      else {
+        const ident = /^([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(trimmed);
+        if (ident) names.add(ident[1]);
+      }
+    }
+  }
+
+  if (baseDir) {
+    const starRe = /\bexport\s+\*\s+from\s+['"](\.[^'"]+)['"]/g;
+    while ((m = starRe.exec(stripped)) !== null) {
+      const subFile = path.resolve(baseDir, m[1].replace(/\.(?:m?js)$/, '.d.ts'));
+      if (fs.existsSync(subFile) && !visited.has(subFile)) {
+        visited.add(subFile);
+        for (const n of collectDeclaredRuntimeValueExportNames(fs.readFileSync(subFile, 'utf8'), path.dirname(subFile), visited)) {
+          names.add(n);
+        }
       }
     }
   }
@@ -131,34 +189,95 @@ describe('TypeScript Declaration (.d.ts) Integrity & Export Parity', () => {
     );
   });
 
-  it('verifies runtime export parity against index.d.ts across official runtime packages', async () => {
-    const runtimePackages = ['core', 'router', 'i18n', 'http', 'schema', 'orm', 'server', 'ui', 'devtools', 'admin'];
-    for (const dirName of runtimePackages) {
-      const entryJs = path.join(PACKAGES_DIR, dirName, 'index.js');
-      const entryDts = path.join(PACKAGES_DIR, dirName, 'index.d.ts');
-      const mod = await import(pathToFileURL(entryJs).href);
-      let dtsText = fs.readFileSync(entryDts, 'utf8');
-      // Include `export * from './...'` targets in declaration set
-      const starRe = /\bexport\s+\*\s+from\s+['"](\.[^'"]+)['"]/g;
-      let m;
-      while ((m = starRe.exec(dtsText)) !== null) {
-        const subFile = path.resolve(path.dirname(entryDts), m[1].replace(/\.js$/, '.d.ts'));
-        if (fs.existsSync(subFile)) {
-          dtsText += '\n' + fs.readFileSync(subFile, 'utf8');
+  it('auto-discovers every types entry from every packages/*/package.json exports map and verifies bidirectional runtime-vs-declaration export parity', async () => {
+    const discovered = [];
+    const seenPairs = new Set();
+
+    for (const entry of fs.readdirSync(PACKAGES_DIR, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const pkgDir = path.join(PACKAGES_DIR, entry.name);
+      const pkgPath = path.join(pkgDir, 'package.json');
+      if (!fs.existsSync(pkgPath)) continue;
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+
+      const addPair = (subpath, relTypes, relJs) => {
+        if (typeof relTypes !== 'string' || typeof relJs !== 'string') return;
+        const absDts = path.resolve(pkgDir, relTypes);
+        const absJs = path.resolve(pkgDir, relJs);
+        const pairKey = `${absJs}::${absDts}`;
+        if (seenPairs.has(pairKey)) return;
+        seenPairs.add(pairKey);
+        discovered.push({
+          pkgName: pkg.name,
+          dirName: entry.name,
+          subpath,
+          absJs,
+          absDts,
+          relDts: path.relative(REPO_ROOT, absDts).split(path.sep).join('/'),
+        });
+      };
+
+      if (pkg.exports && typeof pkg.exports === 'object' && !Array.isArray(pkg.exports)) {
+        for (const [sub, target] of Object.entries(pkg.exports)) {
+          if (target && typeof target === 'object' && typeof target.types === 'string') {
+            const jsRel = target.default || target.import || target.node;
+            addPair(sub, target.types, jsRel);
+          }
         }
       }
-      const declared = collectDeclaredExportNames(dtsText);
-      const missing = [];
-      for (const key of Object.keys(mod)) {
-        if (key === 'default') continue;
-        if (!declared.has(key)) {
-          missing.push(key);
-        }
+      if (typeof pkg.types === 'string' && typeof pkg.main === 'string') {
+        addPair('.', pkg.types, pkg.main);
       }
+    }
+
+    const relDtsSet = new Set(discovered.map((d) => d.relDts));
+    for (const requiredDts of [
+      'packages/core/index.d.ts',
+      'packages/core/jsx-runtime.d.ts',
+      'packages/router/index.d.ts',
+      'packages/i18n/index.d.ts',
+      'packages/http/index.d.ts',
+      'packages/schema/index.d.ts',
+      'packages/orm/index.d.ts',
+      'packages/server/index.d.ts',
+      'packages/server/register.d.ts',
+      'packages/server/decorators.d.ts',
+      'packages/server/testing.d.ts',
+      'packages/server/metadata.d.ts',
+      'packages/ui/index.d.ts',
+      'packages/devtools/index.d.ts',
+      'packages/admin/index.d.ts',
+      'packages/cli/index.d.ts',
+    ]) {
+      assert.ok(relDtsSet.has(requiredDts), `Expected auto-discovery to cover ${requiredDts}`);
+    }
+
+    for (const target of discovered) {
+      assert.ok(fs.existsSync(target.absJs), `Missing runtime entry ${target.absJs} for ${target.pkgName} (${target.subpath})`);
+      assert.ok(fs.existsSync(target.absDts), `Missing declaration file ${target.absDts} for ${target.pkgName} (${target.subpath})`);
+
+      const mod = await import(pathToFileURL(target.absJs).href);
+      const runtimeKeys = new Set(Object.keys(mod).filter((k) => k !== 'default'));
+      const dtsText = fs.readFileSync(target.absDts, 'utf8');
+      const dtsDir = path.dirname(target.absDts);
+
+      const allDeclared = collectDeclaredExportNames(dtsText, dtsDir, new Set([target.absDts]));
+      const declaredValues = collectDeclaredRuntimeValueExportNames(dtsText, dtsDir, new Set([target.absDts]));
+
+      // Forward check: every runtime export must be declared in .d.ts
+      const missingInDts = [...runtimeKeys].filter((k) => !allDeclared.has(k));
       assert.deepEqual(
-        missing,
+        missingInDts,
         [],
-        `packages/${dirName}/index.d.ts is missing declarations for runtime exports: ${missing.join(', ')}`,
+        `${target.relDts} (${target.pkgName} ${target.subpath}) is missing declarations for runtime exports: ${missingInDts.join(', ')}`,
+      );
+
+      // Reverse check: every declared runtime value export in .d.ts must exist at runtime
+      const extraInDts = [...declaredValues].filter((k) => !runtimeKeys.has(k));
+      assert.deepEqual(
+        extraInDts,
+        [],
+        `${target.relDts} (${target.pkgName} ${target.subpath}) declares runtime exports missing from JS module: ${extraInDts.join(', ')}`,
       );
     }
   });

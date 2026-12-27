@@ -31,6 +31,9 @@ import {
   topoSortProjects,
 } from '../../packages/cli/nulweld.mjs';
 import { restoreCacheOutputs, writeCacheEntry } from '../../packages/cli/lib/cache.mjs';
+import { extractImportSpecifiers } from '../../packages/cli/lib/lexer.mjs';
+import { transformDevHtml, findImportMapTag, injectIntoHead, injectBeforeBodyClose } from '../../packages/cli/lib/html.mjs';
+import { resolveProjectTarget } from '../../packages/cli/lib/workspace.mjs';
 import { resolveWorkspaceLibSpecifier as resolveNodeWorkspaceLibSpecifier } from '../../packages/server/register.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -996,5 +999,205 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
       ),
       'Root nulweld.json must include scope:framework boundary rule'
     );
+  });
+
+  it('verifies runner.mjs (TEST_FILE_RE, numeric string parallel, serve rejection, SIGINT cleanup, cache protectedDirs) and lib fixes (lexer, html, graph, cache, affected, workspace)', async () => {
+    // 1. lexer.mjs: escape decoding in static/dynamic imports, interpolated dynamic import prefixes, and ASI export { local }
+    const lexSpecs = extractImportSpecifiers(
+      [
+        "import fs1 from '\\x6e\\x6f\\x64\\x65:fs';",
+        "import fs2 from '\\u006eode:path';",
+        "import fs3 from '\\u{6e}ode:os';",
+        "const dyn = import(`@acme/pkg/${name}`);",
+        "const dynRel = import(`./chunks/${name}`);",
+        "const local = 1;",
+        "export { local }",
+        "from('./not-a-reexport.js');",
+      ].join('\n'),
+    );
+    const specValues = lexSpecs.map((s) => s.specifier);
+    assert.ok(specValues.includes('node:fs'), `Expected decoded node:fs in ${JSON.stringify(specValues)}`);
+    assert.ok(specValues.includes('node:path'));
+    assert.ok(specValues.includes('node:os'));
+    assert.ok(specValues.includes('@acme/pkg/'));
+    assert.ok(specValues.includes('./chunks/'));
+    assert.equal(specValues.includes('./not-a-reexport.js'), false, 'ASI export { local }\\nfrom(...) must not be treated as re-export');
+
+    // 2. html.mjs: ignores comments & rawtext scripts/styles, preserves importmap attributes, and uses HMR sentinel id
+    const trickyHtml = [
+      '<!DOCTYPE html><html>',
+      '<!-- <head><script type="importmap">{"imports":{"fake":"/fake.js"}}</script></head><body></body> -->',
+      '<head>',
+      '<script type="importmap" nonce="n-123">{"imports":{"keep":"/keep.js"}}</script>',
+      '<script>const fake = "</head></body>/__nulweld_hmr";</script>',
+      '</head>',
+      '<body><main>App</main></body></html>',
+    ].join('\n');
+    const foundMap = findImportMapTag(trickyHtml);
+    assert.ok(foundMap && foundMap.openTag.includes('nonce="n-123"'));
+    const transformed = transformDevHtml(trickyHtml, { '@nulweld/web': '/packages/core/index.js' });
+    assert.ok(transformed.includes('<script type="importmap" nonce="n-123">'), 'Original importmap attributes must be preserved');
+    assert.ok(transformed.includes('"@nulweld/web": "/packages/core/index.js"'));
+    assert.ok(transformed.includes('"keep": "/keep.js"'));
+    assert.ok(transformed.includes('id="__nulweld_hmr_client"'), 'HMR script must still inject despite /__nulweld_hmr inside user script');
+    assert.ok(transformed.indexOf('id="__nulweld_hmr_client"') > transformed.indexOf('<main>App</main>'));
+    assert.ok(injectIntoHead(trickyHtml, '<meta name="x">').indexOf('<meta name="x">') > trickyHtml.indexOf('-->'));
+    assert.ok(injectBeforeBodyClose(trickyHtml, '<!-- tail -->').indexOf('<!-- tail -->') > trickyHtml.indexOf('<main>App</main>'));
+
+    // 3. Workspace + runner + graph + cache + affected regression suite
+    const dir = makeTempDir('nulweld-part1-reg-');
+    await initProject({ dir, preset: 'empty', name: 'reg', scope: 'reg', silent: true });
+    await generateProject({ generator: 'app', name: 'web-a', appType: 'frontend', dir, silent: true });
+    await generateProject({ generator: 'app', name: 'web-b', appType: 'frontend', dir, silent: true });
+    await generateProject({ generator: 'app', name: 'api-a', appType: 'backend', dir, silent: true });
+    await generateProject({ generator: 'lib', name: 'shared-a', runtime: 'isomorphic', dir, silent: true });
+
+    // 3a. runner.mjs TEST_FILE_RE discovers .test.tsx, .spec.jsx, .test.cjs
+    fs.writeFileSync(path.join(dir, 'apps', 'web-a', 'ui.test.tsx'), 'export {};\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'apps', 'web-a', 'ui.spec.jsx'), 'export {};\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'apps', 'web-a', 'legacy.test.cjs'), 'module.exports = {};\n', 'utf8');
+    let ws = loadWorkspace(dir);
+    const foundTests = discoverProjectTestFiles(ws, ws.projects['web-a']).map((f) => path.basename(f));
+    assert.ok(foundTests.includes('ui.test.tsx'));
+    assert.ok(foundTests.includes('ui.spec.jsx'));
+    assert.ok(foundTests.includes('legacy.test.cjs'));
+
+    // 3b. workspace.mjs: rejects prototype keys via resolveProjectTarget & colon paths in isBrowserAccessibleLibFile
+    assert.throws(() => resolveProjectTarget(ws, '__proto__', 'test'), /Unknown workspace project/i);
+    assert.throws(() => resolveProjectTarget(ws, 'web-a', 'toString'), /does not define target/i);
+    assert.equal(resolveProjectOrDir(ws, 'constructor').kind, 'dir');
+    assert.equal(isBrowserAccessibleLibFile(ws, path.join(dir, 'libs', 'shared-a', 'index.ts:stream')), false);
+    const badSrcProjDir = path.join(dir, 'apps', 'bad-src');
+    fs.mkdirSync(badSrcProjDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(badSrcProjDir, 'project.json'),
+      JSON.stringify({ name: 'bad-src', projectType: 'application', runtime: 'browser', sourceRoot: 'apps/web-a' }),
+      'utf8',
+    );
+    assert.throws(() => loadWorkspace(dir), /Unsafe sourceRoot/i);
+    fs.rmSync(badSrcProjDir, { recursive: true, force: true });
+
+    // 3c. graph.mjs: query/hash stripping, multi-item SCSS @import with comments/urls, and build apiProject edge
+    fs.writeFileSync(
+      path.join(dir, 'apps', 'web-a', 'extra.scss'),
+      [
+        '/* url(https://cdn.example.com/a.png) */',
+        ".bg { background: url(https://cdn.example.com/bg.png); }",
+        "@import './styles.scss', '../../libs/shared-a/index.ts?v=1#top';",
+      ].join('\n'),
+      'utf8',
+    );
+    const webAProjPath = path.join(dir, 'apps', 'web-a', 'project.json');
+    const webAProj = JSON.parse(fs.readFileSync(webAProjPath, 'utf8'));
+    webAProj.targets.build = {
+      ...(webAProj.targets.build || {}),
+      executor: 'nulweld:build',
+      options: { ...(webAProj.targets.build?.options || {}), apiProject: 'api-a' },
+    };
+    fs.writeFileSync(webAProjPath, JSON.stringify(webAProj, null, 2) + '\n', 'utf8');
+    ws = loadWorkspace(dir);
+    const graph = buildProjectGraph(ws);
+    assert.ok(graph.dependencies['web-a'].has('shared-a'), 'Query/hash-stripped SCSS @import must resolve project edge');
+    assert.ok(graph.dependencies['web-a'].has('api-a'), 'build.options.apiProject must add implicit-api graph edge');
+
+    // 3d. cache.mjs: NODE_ENV changes hash, missing outputs refuse to publish, .git & sibling project outputs rejected
+    const prevNodeEnv = process.env.NODE_ENV;
+    try {
+      process.env.NODE_ENV = 'development';
+      const hDev = computeTaskHash(ws, graph, { projectName: 'web-b', targetName: 'build', target: ws.projects['web-b'].targets.build });
+      process.env.NODE_ENV = 'production';
+      const hProd = computeTaskHash(ws, graph, { projectName: 'web-b', targetName: 'build', target: ws.projects['web-b'].targets.build });
+      assert.notEqual(hDev, hProd, 'NODE_ENV must affect task cache hash');
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+    }
+    assert.equal(
+      writeCacheEntry(ws, 'missingout01', { outputs: ['dist/does-not-exist'] }),
+      false,
+      'writeCacheEntry must refuse to publish when declared output is missing',
+    );
+    assert.throws(
+      () => writeCacheEntry(ws, 'badgit01', { outputs: ['.git/hooks'] }),
+      /\.git|refusing/i,
+    );
+    assert.throws(
+      () => writeCacheEntry(ws, 'badsib01', { outputs: ['apps/web-b'] }),
+      /overlaps project|refusing/i,
+    );
+
+    // 3e. runner.mjs: runMany rejects interactive serve targets cleanly (dev / server)
+    await assert.rejects(
+      () => runMany({ workspace: ws, targetName: 'dev', silent: true }),
+      /interactive serve target|run-many/i,
+    );
+
+    // 3f. runner.mjs: coerces numeric string `parallel` ("1") and kills active children + cleans up SIGINT listeners
+    const sleepProjDir = path.join(dir, 'apps', 'sig-test');
+    fs.mkdirSync(sleepProjDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sleepProjDir, 'project.json'),
+      JSON.stringify({
+        name: 'sig-test',
+        projectType: 'application',
+        runtime: 'node',
+        targets: {
+          quick: {
+            executor: 'nulweld:exec',
+            cache: false,
+            options: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+          },
+          hang: {
+            executor: 'nulweld:exec',
+            cache: false,
+            options: { command: process.execPath, args: ['-e', 'setTimeout(() => {}, 30000)'] },
+          },
+        },
+      }),
+      'utf8',
+    );
+    ws = loadWorkspace(dir);
+
+    const strParRes = await runMany({
+      workspace: ws,
+      targetName: 'quick',
+      projects: ['sig-test'],
+      parallel: '1',
+      silent: true,
+    });
+    assert.equal(strParRes.ok, true);
+
+    const sigIntBefore = process.listenerCount('SIGINT');
+    const sigTermBefore = process.listenerCount('SIGTERM');
+    const hangPromise = runTarget({ workspace: ws, projectName: 'sig-test', targetName: 'hang', silent: true });
+    setTimeout(() => process.emit('SIGINT'), 150);
+    const hangRes = await hangPromise;
+    assert.equal(hangRes.ok, false, 'Interrupted task must report failure');
+    assert.equal(process.listenerCount('SIGINT'), sigIntBefore, 'SIGINT handler must be cleaned up');
+    assert.equal(process.listenerCount('SIGTERM'), sigTermBefore, 'SIGTERM handler must be cleaned up');
+
+    // 3g. affected.mjs: resolves changed files accurately when workspace path traverses a symlink/junction
+    const realGitWs = makeTempDir('nulweld-sym-git-real-');
+    await initProject({ dir: realGitWs, preset: 'empty', name: 'symgit', scope: 'symgit', silent: true });
+    await generateProject({ generator: 'app', name: 'one', appType: 'frontend', dir: realGitWs, silent: true });
+    await generateProject({ generator: 'app', name: 'two', appType: 'frontend', dir: realGitWs, silent: true });
+    const runSymGit = (args) => spawnSync('git', args, { cwd: realGitWs, encoding: 'utf8', windowsHide: true });
+    if (runSymGit(['init', '-b', 'main']).status !== 0) {
+      runSymGit(['init']);
+      runSymGit(['checkout', '-b', 'main']);
+    }
+    runSymGit(['config', 'user.email', 'test@nulweld.dev']);
+    runSymGit(['config', 'user.name', 'Nulweld Test']);
+    runSymGit(['add', '.']);
+    assert.equal(runSymGit(['commit', '-m', 'init']).status, 0);
+    fs.appendFileSync(path.join(realGitWs, 'apps', 'one', 'styles.scss'), '\n/* changed */\n', 'utf8');
+
+    const linkHolder = makeTempDir('nulweld-sym-git-link-');
+    const linkedWsPath = path.join(linkHolder, 'linked-ws');
+    fs.symlinkSync(realGitWs, linkedWsPath, process.platform === 'win32' ? 'junction' : 'dir');
+    const symWs = loadWorkspace(linkedWsPath);
+    const symGraph = buildProjectGraph(symWs);
+    const symAff = computeAffectedProjects(symWs, symGraph, { base: 'main', head: 'HEAD' });
+    assert.deepEqual(symAff.affectedProjects, ['one']);
   });
 });

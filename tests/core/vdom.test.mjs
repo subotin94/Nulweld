@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -5,12 +6,16 @@ import {
   html,
   Fragment,
   Component,
+  Portal,
+  ErrorBoundary,
   Signal,
   Computed,
   Effect,
   signal,
   computed,
   batch,
+  onInit,
+  onDestroy,
   afterViewInit,
   createContext,
   getContext,
@@ -830,5 +835,310 @@ describe('vdom — mount, patch, props, Class Components, auto-tracking signals,
     assert.equal(attachedOnRef, true, 'callback ref in patchChildren must run after node is attached to parentDom');
     render(null, listContainer);
     render(null, container);
+  });
+
+  it('replaces single-child and root instances when key changes (canReuse checks key) and preserves shared refs across incompatible replacement', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const sharedRef = { current: null };
+    const refEvents = [];
+    let mounts = 0;
+    let destroys = 0;
+
+    function KeyedBox({ label }) {
+      onInit(() => {
+        mounts++;
+      });
+      onDestroy(() => {
+        destroys++;
+      });
+      return h('div', { ref: sharedRef }, label);
+    }
+
+    // 1. Key change on single root component must unmount old & mount fresh without clobbering shared ref to null
+    render(h(KeyedBox, { key: 'a', label: 'First' }), container);
+    const firstDiv = sharedRef.current;
+    assert.ok(firstDiv);
+    assert.equal(mounts, 1);
+    assert.equal(destroys, 0);
+
+    render(h(KeyedBox, { key: 'b', label: 'Second' }), container);
+    assert.equal(mounts, 2, 'changing key must mount a fresh component instance');
+    assert.equal(destroys, 1, 'changing key must unmount previous component instance');
+    assert.ok(sharedRef.current, 'shared ref must point to new DOM node, not be clobbered to null');
+    assert.notStrictEqual(sharedRef.current, firstDiv);
+    assert.equal(sharedRef.current.textContent, 'Second');
+
+    // 2. Incompatible tag replacement with shared callback ref clears old (null) BEFORE setting new element
+    const cbRef = (el) => refEvents.push(el ? el.localName : null);
+    render(h('div', { ref: cbRef }, 'd'), container);
+    render(h('span', { ref: cbRef }, 's'), container);
+    assert.deepEqual(refEvents, ['div', null, 'span']);
+
+    // 3. Key 0 vs unkeyed (null) must NOT reuse
+    const kContainer = doc.createElement('div');
+    render(h('input', { key: 0 }), kContainer);
+    const inputZero = kContainer.firstChild;
+    render(h('input', null), kContainer);
+    assert.notStrictEqual(kContainer.firstChild, inputZero);
+
+    render(null, kContainer);
+    render(null, container);
+  });
+
+  it('rolls back sibling scopes, stylesheets, portals, and onInit cleanups when initial render() throws without an ErrorBoundary', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const portalTarget = doc.createElement('div');
+    doc.body.appendChild(container);
+    doc.body.appendChild(portalTarget);
+
+    const liveSig = signal('v1');
+    let initCleaned = 0;
+
+    class StyledSiblingBase extends Component {
+      onInit() {
+        return () => {
+          initCleaned++;
+        };
+      }
+      render() {
+        return h('span', null, liveSig.value);
+      }
+    }
+    const StyledSibling = __applyClassDecorators([Component({ styles: ['/rollback-test.css'] })], StyledSiblingBase);
+
+    function Bomb() {
+      throw new Error('initial-render-boom');
+    }
+
+    assert.throws(() => {
+      render(
+        h(
+          Fragment,
+          null,
+          h(StyledSibling),
+          h(Portal, { target: portalTarget }, h('p', null, 'portaled')),
+          h(Bomb),
+        ),
+        container,
+      );
+    }, /initial-render-boom/);
+
+    assert.equal(container.childNodes.length, 0, 'container must be cleared on initial render failure');
+    assert.equal(portalTarget.childNodes.length, 0, 'portal children must be rolled back');
+    assert.equal(liveSig._subs.size, 0, 'sibling signal scopes must be disposed');
+    assert.equal(initCleaned, 1, 'sibling onInit cleanup must run');
+    assert.equal(doc.head.querySelectorAll('link').length, 0, 'adopted stylesheets must be released');
+
+    // Subsequent render into same container works cleanly
+    render(h('div', null, 'recovered'), container);
+    assert.equal(container.textContent, 'recovered');
+    render(null, container);
+  });
+
+  it('completes all teardown across element/fragment/portal unmount when a ref or child throws, and runs all commitEffects + flushPending on throw', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const portalTarget = doc.createElement('div');
+    doc.body.appendChild(container);
+    doc.body.appendChild(portalTarget);
+
+    // 1. Throwing element ref(null) still removes listeners, unmounts children, and detaches DOM
+    let childDestroyed = 0;
+    let clicks = 0;
+    function Child({ id }) {
+      onDestroy(() => {
+        childDestroyed++;
+        if (id === 1) throw new Error('child-1-destroy-boom');
+      });
+      return h('em', null, String(id));
+    }
+
+    const throwingRef = (el) => {
+      if (el === null) throw new Error('ref-null-boom');
+    };
+    render(
+      h('div', { ref: throwingRef, onClick: () => { clicks++; } }, h(Child, { id: 1 }), h(Child, { id: 2 })),
+      container,
+    );
+    const el = container.firstChild;
+    assert.equal(el.listenerCount, 1);
+
+    assert.throws(() => render(null, container), /ref-null-boom/);
+    assert.equal(el.listenerCount, 0, 'event listeners must still be removed');
+    assert.equal(childDestroyed, 2, 'all children must still be unmounted');
+    assert.equal(container.childNodes.length, 0, 'DOM must still be detached');
+    el.dispatchEvent('click');
+    assert.equal(clicks, 0);
+
+    // 2. Fragment and Portal unmount complete all remaining children before rethrowing first error
+    childDestroyed = 0;
+    render(
+      h(
+        Fragment,
+        null,
+        h(Child, { id: 1 }),
+        h(Child, { id: 2 }),
+        h(Portal, { target: portalTarget }, h(Child, { id: 1 }), h(Child, { id: 2 })),
+      ),
+      container,
+    );
+    assert.throws(() => render(null, container), /child-1-destroy-boom/);
+    assert.equal(childDestroyed, 4);
+    assert.equal(portalTarget.childNodes.length, 0);
+
+    // 3. flushCommitEffects runs remaining post-commit hooks and flushPending() even when an earlier hook throws
+    const reactiveSig = signal('initial');
+    let secondHookRan = false;
+    function FirstThrows() {
+      afterViewInit(() => {
+        throw new Error('commit-hook-boom');
+      });
+      return h('span', null, 'a');
+    }
+    function SecondUpdatesSignal() {
+      afterViewInit(() => {
+        secondHookRan = true;
+        reactiveSig.value = 'flushed';
+      });
+      return h('span', { id: 'sig-out' }, reactiveSig.value);
+    }
+    assert.throws(() => {
+      render(h('div', null, h(FirstThrows), h(SecondUpdatesSignal)), container);
+    }, /commit-hook-boom/);
+    assert.equal(secondHookRan, true, 'subsequent commit hooks must still execute');
+    assert.equal(container.querySelector('#sig-out').textContent, 'flushed', 'flushPending() must still run in finally');
+    render(null, container);
+  });
+
+  it('buffers hydration events so ErrorBoundary rollback and failed hydration leave zero zombie event listeners', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    // 1. ErrorBoundary rollback during hydrate must NOT leak normal-branch listener onto reused fallback DOM
+    let badClicks = 0;
+    let fallbackClicks = 0;
+    function BoomAfterButton() {
+      throw new Error('hydrate-boundary-boom');
+    }
+    function BoundaryTree() {
+      return h(
+        'div',
+        null,
+        h(
+          ErrorBoundary,
+          {
+            fallback: () => h('button', { id: 'btn', onClick: () => { fallbackClicks++; } }, 'Fallback'),
+          },
+          h('button', { id: 'btn', onClick: () => { badClicks++; } }, 'Fallback'),
+          h(BoomAfterButton),
+        ),
+      );
+    }
+
+    parseSsrHtmlInto(container, '<div><button id="btn">Fallback</button></div>');
+    const existingBtn = container.querySelector('#btn');
+    hydrate(h(BoundaryTree), container);
+    assert.strictEqual(container.querySelector('#btn'), existingBtn);
+    assert.equal(existingBtn.listenerCount, 1);
+    existingBtn.dispatchEvent('click');
+    assert.equal(badClicks, 0, 'rolled-back branch event handler must never be attached');
+    assert.equal(fallbackClicks, 1);
+    render(null, container);
+
+    // 2. Uncaught non-mismatch error during hydrate leaves 0 listeners on SSR DOM
+    const errContainer = doc.createElement('div');
+    parseSsrHtmlInto(errContainer, '<div><button id="b">Hi</button><span>x</span></div>');
+    const rawBtn = errContainer.querySelector('#b');
+    assert.throws(() => {
+      hydrate(
+        h('div', null, h('button', { id: 'b', onClick: () => {} }, 'Hi'), h(BoomAfterButton)),
+        errContainer,
+      );
+    }, /hydrate-boundary-boom/);
+    assert.equal(rawBtn.listenerCount, 0, 'failed hydrate must not leave event listeners on SSR DOM');
+  });
+
+  it('handles enumerated boolean attrs, pointercapture event names, case-insensitive STYLE patching, and index.d.ts/AGENTS.md contracts', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    // 1. Enumerated boolean attributes serialize true/false as "true"/"false" in DOM
+    render(
+      h('div', {
+        'aria-hidden': true,
+        'aria-expanded': false,
+        draggable: false,
+        spellcheck: true,
+        contentEditable: false,
+      }),
+      container,
+    );
+    const el = container.firstChild;
+    assert.equal(el.getAttribute('aria-hidden'), 'true');
+    assert.equal(el.getAttribute('aria-expanded'), 'false');
+    assert.equal(el.getAttribute('draggable'), 'false');
+    assert.equal(el.getAttribute('spellcheck'), 'true');
+    assert.equal(el.getAttribute('contenteditable'), 'false');
+
+    // null/undefined removes them
+    render(
+      h('div', {
+        'aria-hidden': null,
+        draggable: undefined,
+      }),
+      container,
+    );
+    assert.equal(el.hasAttribute('aria-hidden'), false);
+    assert.equal(el.hasAttribute('draggable'), false);
+
+    // 2. onGotPointerCapture / onLostPointerCapture keep full event name (non-capture), while *CaptureCapture sets capture: true
+    let gotBubble = 0;
+    let lostBubble = 0;
+    let gotCap = 0;
+    let lostCap = 0;
+    render(
+      h('div', {
+        onGotPointerCapture: () => { gotBubble++; },
+        onLostPointerCapture: () => { lostBubble++; },
+        onGotPointerCaptureCapture: () => { gotCap++; },
+        onLostPointerCaptureCapture: () => { lostCap++; },
+      }),
+      container,
+    );
+    const pEl = container.firstChild;
+    assert.ok(pEl._listeners.some((l) => l.type === 'gotpointercapture' && l.capture === false));
+    assert.ok(pEl._listeners.some((l) => l.type === 'lostpointercapture' && l.capture === false));
+    assert.ok(pEl._listeners.some((l) => l.type === 'gotpointercapture' && l.capture === true));
+    assert.ok(pEl._listeners.some((l) => l.type === 'lostpointercapture' && l.capture === true));
+    pEl.dispatchEvent('gotpointercapture');
+    pEl.dispatchEvent('lostpointercapture');
+    assert.equal(gotBubble, 1);
+    assert.equal(lostBubble, 1);
+    assert.equal(gotCap, 1);
+    assert.equal(lostCap, 1);
+
+    // 3. Case-insensitive STYLE -> style patching removes stale properties cleanly
+    render(h('div', { STYLE: { color: 'red', fontWeight: 'bold' } }), container);
+    assert.equal(container.firstChild.style.getPropertyValue('color'), 'red');
+    assert.equal(container.firstChild.style.getPropertyValue('font-weight'), 'bold');
+
+    render(h('div', { style: { color: 'blue' } }), container);
+    assert.equal(container.firstChild.style.getPropertyValue('color'), 'blue');
+    assert.equal(container.firstChild.style.getPropertyValue('font-weight'), '', 'stale font-weight from uppercase STYLE must be removed');
+
+    render(null, container);
+
+    // 4. Verify index.d.ts and packages/core/AGENTS.md declarations
+    const dts = fs.readFileSync(new URL('../../packages/core/index.d.ts', import.meta.url), 'utf8');
+    assert.ok(dts.includes('export function Portal(props?: PortalProps): VNode<any>;'));
+    assert.ok(dts.includes('Iterable<T>'));
+    assert.ok(dts.includes('{ resolve(): ProviderToken<T> }'));
+    assert.ok(dts.includes('srcSet?: string;') && dts.includes('srcset?: string;') && dts.includes('sizes?: string;'));
+
+    const agentsMd = fs.readFileSync(new URL('../../packages/core/AGENTS.md', import.meta.url), 'utf8');
+    assert.ok(agentsMd.includes('Node 24 `stripTypeScriptTypes`'));
+    assert.ok(!agentsMd.includes('Node 22'));
   });
 });

@@ -27,16 +27,51 @@ function sanitizeHttpMethod(method) {
 }
 
 /**
- * Strip CR, LF, and NUL characters from header values and URLs.
+ * Strip CR, LF, ANSI escape sequences, and ASCII control characters from header values and URLs.
  * @param {string} val
  * @returns {string}
  */
 function stripHeaderControlChars(val) {
-  return String(val ?? '').replace(/[\r\n\0]+/g, '').trim();
+  return String(val ?? '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/[\r\n\x00-\x1f\x7f]+/g, '')
+    .trim();
 }
 
 /**
- * Interpolate `:param` / `*wildcard` placeholders in `fullPath` and serialize non-empty query params.
+ * Advance past a balanced `(...)` regex constraint starting at `str[startIdx] === '('`.
+ * @param {string} str
+ * @param {number} startIdx
+ * @returns {number}
+ */
+function skipBalancedParens(str, startIdx) {
+  if (str[startIdx] !== '(') return startIdx;
+  let depth = 0;
+  let escaped = false;
+  for (let i = startIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return startIdx;
+}
+
+/**
+ * Interpolate segment-anchored `:param` (stripping optional `(...)` regex constraints) and `*wildcard`
+ * placeholders in `fullPath` without corrupting literal colons like `/orders/:id:cancel` or `/orders/42:cancel`,
+ * and serialize non-empty query params.
  * Strips leading slashes from wildcard params and collapses leading `//` so interpolated URLs
  * can never become protocol-relative cross-origin URLs (`//attacker.example`).
  * @param {{
@@ -50,27 +85,72 @@ function stripHeaderControlChars(val) {
 export function buildResolvedUrl({ fullPath, params = {}, query = {}, origin = '' }) {
   /** @type {string[]} */
   const missingParams = [];
-  const rawResolved = String(fullPath || '/').replace(/([:*])([A-Za-z0-9_$]*)/g, (_m, prefix, rawName) => {
-    const name = rawName || (prefix === '*' ? 'wildcard' : '');
-    const rawVal = name ? params[name] : undefined;
-    if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') {
-      if (name) missingParams.push(name);
-      return `${prefix}${rawName}`;
-    }
-    if (prefix === '*') {
+  const rawPathStr = String(fullPath || '/');
+  const rawSegments = rawPathStr.split('/');
+  /** @type {string[]} */
+  const resolvedSegments = [];
+
+  for (const seg of rawSegments) {
+    if (seg.startsWith(':')) {
+      const m = /^:([A-Za-z0-9_$]+)/.exec(seg);
+      if (!m) {
+        resolvedSegments.push(seg);
+        continue;
+      }
+      const name = m[1];
+      let pos = m[0].length;
+      if (seg[pos] === '(') {
+        pos = skipBalancedParens(seg, pos);
+      }
+      let isOptional = false;
+      if (seg[pos] === '?') {
+        isOptional = true;
+        pos += 1;
+      }
+      const suffix = seg.slice(pos).replace(/\\:/g, ':');
+      const rawVal = params[name];
+      if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') {
+        if (isOptional && !suffix) {
+          continue;
+        }
+        missingParams.push(name);
+        resolvedSegments.push(seg);
+        continue;
+      }
+      resolvedSegments.push(`${encodeURIComponent(String(rawVal))}${suffix}`);
+    } else if (seg.startsWith('*')) {
+      const m = /^\*([A-Za-z0-9_$]*)/.exec(seg);
+      const rawName = m ? m[1] : '';
+      const name = rawName || 'wildcard';
+      let pos = m ? m[0].length : 1;
+      if (seg[pos] === '(') {
+        pos = skipBalancedParens(seg, pos);
+      }
+      const suffix = seg.slice(pos).replace(/\\:/g, ':');
+      const rawVal = params[name];
+      if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') {
+        missingParams.push(name);
+        resolvedSegments.push(seg);
+        continue;
+      }
       const stripped = String(rawVal).replace(/^\/+/, '');
       if (!stripped) {
-        if (name) missingParams.push(name);
-        return `${prefix}${rawName}`;
+        missingParams.push(name);
+        resolvedSegments.push(seg);
+        continue;
       }
-      return stripped
+      const encodedWild = stripped
         .split('/')
-        .filter((seg) => seg.length > 0)
-        .map((seg) => encodeURIComponent(seg))
+        .filter((part) => part.length > 0)
+        .map((part) => encodeURIComponent(part))
         .join('/');
+      resolvedSegments.push(`${encodedWild}${suffix}`);
+    } else {
+      resolvedSegments.push(seg.replace(/\\:/g, ':'));
     }
-    return encodeURIComponent(String(rawVal));
-  });
+  }
+
+  const rawResolved = resolvedSegments.join('/');
 
   // Ensure path ALWAYS starts with a single `/` and can never start with `//` (protocol-relative redirect)
   const resolvedPath = '/' + rawResolved.replace(/^\/+/, '');
@@ -236,9 +316,15 @@ export function generateCurlSnippet({ method, fullUrl, headers = {}, bodyText = 
     }
     let compactBody = bodyText.trim().replace(/\0/g, '');
     try {
-      compactBody = JSON.stringify(JSON.parse(compactBody));
+      compactBody = JSON.stringify(JSON.parse(compactBody)).replace(/\x7f/g, '\\u007f');
     } catch {
-      // keep raw text
+      // Strip ANSI escape sequences and escape/remove CR, LF, and control characters
+      compactBody = compactBody
+        .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+        .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n')
+        .replace(/[\x00-\x1f\x7f]/g, '');
     }
     flagParts.push(`  --data-raw ${shellQuote(compactBody)}`);
   }

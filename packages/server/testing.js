@@ -5,6 +5,7 @@
  */
 
 import { ASYNC_DISPOSE } from './compat.js';
+import { isForwardRef } from './di.js';
 import { defineModule } from './module.js';
 import { ResolveServerApp } from './app.js';
 import { Logger } from './logger.js';
@@ -115,14 +116,20 @@ export class TestingModuleBuilder {
    * @param {any} moduleOrMetadata
    */
   constructor(moduleOrMetadata) {
-    this._rootModule =
+    const isExistingModule =
       typeof moduleOrMetadata === 'function' ||
-      (moduleOrMetadata && typeof moduleOrMetadata === 'object' && ('module' in moduleOrMetadata || Symbol.for('nulweld.moduleDescriptor') in moduleOrMetadata))
-        ? moduleOrMetadata
-        : defineModule({
-            name: moduleOrMetadata?.name || 'TestingRootModule',
-            ...moduleOrMetadata,
-          });
+      isForwardRef(moduleOrMetadata) ||
+      (moduleOrMetadata &&
+        typeof moduleOrMetadata === 'object' &&
+        (typeof moduleOrMetadata.then === 'function' ||
+          'module' in moduleOrMetadata ||
+          Symbol.for('nulweld.moduleDescriptor') in moduleOrMetadata));
+    this._rootModule = isExistingModule
+      ? moduleOrMetadata
+      : defineModule({
+          name: moduleOrMetadata?.name || 'TestingRootModule',
+          ...moduleOrMetadata,
+        });
     /** @type {Map<any, any>} */
     this._overrides = new Map();
     /** @type {Record<string, any>} */

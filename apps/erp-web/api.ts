@@ -3,6 +3,7 @@ import {
   CreateOrderFormSchema,
   type AuthUser,
   type CreateOrderFormValues,
+  type CustomerDto,
   type CustomerSummary,
   type CustomersListResponse,
   type LoginResponse,
@@ -21,6 +22,7 @@ export {
   CreateOrderFormSchema,
   type AuthUser,
   type CreateOrderFormValues,
+  type CustomerDto,
   type CustomerSummary,
   type CustomersListResponse,
   type LoginResponse,
@@ -120,7 +122,7 @@ export interface FullstackApiContracts {
       method: 'POST';
       path: '/api/customers';
       body: { name: string; email: string; company: string; tier: 'standard' | 'priority' | 'enterprise' };
-      response: CustomerSummary;
+      response: CustomerDto;
     };
   };
   health: {
@@ -224,7 +226,9 @@ export function connectOrdersRealtime(
   let ws: WebSocket | null = null;
   let es: EventSource | null = null;
   let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let wsAttempt = 0;
+  let sseAttempt = 0;
 
   async function fetchTicket(): Promise<string | null> {
     try {
@@ -248,6 +252,19 @@ export function connectOrdersRealtime(
       wsReconnectTimer = null;
       if (!disposed) {
         void openWebSocket();
+      }
+    }, baseDelay + jitter);
+  }
+
+  function scheduleSseReconnect(): void {
+    if (disposed || sseReconnectTimer !== null) return;
+    const baseDelay = Math.min(30_000, 1000 * Math.pow(2, sseAttempt));
+    const jitter = Math.floor(Math.random() * 250);
+    sseAttempt += 1;
+    sseReconnectTimer = setTimeout(() => {
+      sseReconnectTimer = null;
+      if (!disposed) {
+        void openSse();
       }
     }, baseDelay + jitter);
   }
@@ -322,11 +339,22 @@ export function connectOrdersRealtime(
       emitStatus();
       return;
     }
+
+    state.sse = 'connecting';
+    emitStatus();
+
     const ticket = await fetchTicket();
     if (disposed) return;
+    if (ticket === null) {
+      // Auth rejected (401/403); do not reconnect
+      state.sse = 'disconnected';
+      emitStatus();
+      return;
+    }
     if (!ticket) {
       state.sse = 'disconnected';
       emitStatus();
+      scheduleSseReconnect();
       return;
     }
     try {
@@ -334,6 +362,7 @@ export function connectOrdersRealtime(
       es = source;
       source.addEventListener('connected', () => {
         if (disposed || es !== source) return;
+        sseAttempt = 0;
         state.sse = 'connected';
         emitStatus();
       });
@@ -353,15 +382,18 @@ export function connectOrdersRealtime(
       }
       source.addEventListener('error', () => {
         if (disposed || es !== source) return;
-        // Close on error so native EventSource never replays an already-consumed single-use ticket
+        // Close on error so native EventSource never replays an already-consumed single-use ticket,
+        // then reconnect with exponential backoff and a freshly issued ticket.
         source.close();
         es = null;
         state.sse = 'disconnected';
         emitStatus();
+        scheduleSseReconnect();
       });
     } catch {
       state.sse = 'disconnected';
       emitStatus();
+      scheduleSseReconnect();
     }
   }
 
@@ -374,6 +406,10 @@ export function connectOrdersRealtime(
       if (wsReconnectTimer !== null) {
         clearTimeout(wsReconnectTimer);
         wsReconnectTimer = null;
+      }
+      if (sseReconnectTimer !== null) {
+        clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = null;
       }
       if (ws) {
         try {

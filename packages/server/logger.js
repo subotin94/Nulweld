@@ -49,14 +49,55 @@ const DEFAULT_REDACT_KEYS = Object.freeze([
   'idtoken',
   'secret',
   'apikey',
-  'api_key',
   'cookie',
-  'set-cookie',
+  'setcookie',
   'creditcard',
   'cvv',
   'ssn',
   'privatekey',
+  'databaseurl',
 ]);
+
+const DEFAULT_REDACT_SET = new Set(DEFAULT_REDACT_KEYS);
+
+const SENSITIVE_KEY_PATTERNS = Object.freeze([
+  'secret',
+  'password',
+  'passphrase',
+  'token',
+  'apikey',
+  'privatekey',
+  'authorization',
+  'cookie',
+  'databaseurl',
+]);
+
+const MAX_REDACT_DEPTH = 16;
+
+/**
+ * Normalize a key name for separator-insensitive redaction matching (`api_key`, `api-key` -> `apikey`).
+ * @param {string} key
+ * @returns {string}
+ */
+function normalizeRedactKey(key) {
+  return String(key).toLowerCase().replace(/[-_]/g, '');
+}
+
+/**
+ * Check whether an object key matches explicit redaction keys or sensitive patterns.
+ * @param {string} key
+ * @param {Set<string>} redactSet
+ * @returns {boolean}
+ */
+function isSensitiveKey(key, redactSet) {
+  const lower = String(key).toLowerCase();
+  const normalized = normalizeRedactKey(key);
+  if (redactSet && (redactSet.has(lower) || redactSet.has(normalized))) return true;
+  for (let i = 0; i < SENSITIVE_KEY_PATTERNS.length; i++) {
+    if (normalized.includes(SENSITIVE_KEY_PATTERNS[i])) return true;
+  }
+  return false;
+}
 
 /**
  * Optional ambient context provider (registered by `RequestContext` in `di.js`
@@ -85,7 +126,10 @@ const ANSI_ESCAPE_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\
 function sanitizeLogText(value, allowNewline = false) {
   let str = String(value ?? '').replace(ANSI_ESCAPE_RE, '');
   if (allowNewline) {
-    str = str.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
+    str = str
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '')
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
   } else {
     str = str.replace(/[\r\n]+/g, ' ').replace(/[\x00-\x1f\x7f-\x9f]/g, '');
   }
@@ -229,7 +273,13 @@ function formatMetaValue(value, useColor, depth = 0) {
   if (Array.isArray(value)) {
     if (value.length === 0) return useColor ? `${ANSI.gray}[]${ANSI.reset}` : '[]';
     if (depth >= 2) {
-      const safe = sanitizeLogText(JSON.stringify(value));
+      let jsonStr;
+      try {
+        jsonStr = JSON.stringify(value);
+      } catch {
+        jsonStr = '[Unserializable]';
+      }
+      const safe = sanitizeLogText(jsonStr);
       return useColor ? `${ANSI.dim}${safe}${ANSI.reset}` : safe;
     }
     const items = value.map((v) => formatMetaValue(v, useColor, depth + 1)).join(useColor ? `${ANSI.gray}, ${ANSI.reset}` : ', ');
@@ -239,7 +289,13 @@ function formatMetaValue(value, useColor, depth = 0) {
     const keys = Object.keys(value).filter((k) => value[k] !== undefined);
     if (keys.length === 0) return useColor ? `${ANSI.gray}{}${ANSI.reset}` : '{}';
     if (depth >= 2) {
-      const safe = sanitizeLogText(JSON.stringify(value));
+      let jsonStr;
+      try {
+        jsonStr = JSON.stringify(value);
+      } catch {
+        jsonStr = '[Unserializable]';
+      }
+      const safe = sanitizeLogText(jsonStr);
       return useColor ? `${ANSI.dim}${safe}${ANSI.reset}` : safe;
     }
     const inner = keys
@@ -314,37 +370,55 @@ function serializeError(err) {
 }
 
 /**
- * Recursively redact sensitive keys while protecting against circular references.
+ * Recursively redact sensitive keys while protecting against circular references,
+ * excessive nesting depth, DAG false-positives, and custom `toJSON`/function leaks.
  * @param {any} value
  * @param {Set<string>} redactSet
  * @param {WeakSet<object>} [seen]
+ * @param {number} [depth]
  * @returns {any}
  */
-export function redactSensitive(value, redactSet, seen = new WeakSet()) {
+export function redactSensitive(value, redactSet = DEFAULT_REDACT_SET, seen = new WeakSet(), depth = 0) {
   if (value === null || value === undefined) return value;
+  if (typeof value === 'function') return undefined;
   if (typeof value === 'bigint') return value.toString();
+  if (typeof value === 'symbol') return value.toString();
   if (typeof value !== 'object') return value;
   if (isError(value)) return serializeError(value);
-  if (value instanceof Date) return value.toISOString();
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString();
   if (Buffer.isBuffer(value)) return `<Buffer ${value.length}B>`;
+  if (depth > MAX_REDACT_DEPTH) return '[MaxDepth]';
   if (seen.has(value)) return '[Circular]';
+
   seen.add(value);
-
-  if (Array.isArray(value)) {
-    return value.map((item) => redactSensitive(item, redactSet, seen));
-  }
-
-  /** @type {Record<string, any>} */
-  const out = {};
-  for (const key of Object.keys(value)) {
-    const lower = key.toLowerCase();
-    if (redactSet.has(lower)) {
-      out[key] = '[REDACTED]';
-    } else {
-      out[key] = redactSensitive(value[key], redactSet, seen);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => redactSensitive(item, redactSet, seen, depth + 1));
     }
+
+    /** @type {Record<string, any>} */
+    const out = Object.create(null);
+    for (const key of Object.keys(value)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      if (isSensitiveKey(key, redactSet)) {
+        out[key] = '[REDACTED]';
+        continue;
+      }
+      let propVal;
+      try {
+        propVal = value[key];
+      } catch {
+        out[key] = '[Unreadable]';
+        continue;
+      }
+      if (typeof propVal === 'function') continue;
+      out[key] = redactSensitive(propVal, redactSet, seen, depth + 1);
+    }
+    return out;
+  } finally {
+    // Remove non-circular DAG node on stack exit so shared references are not misreported as circular
+    seen.delete(value);
   }
-  return out;
 }
 
 /**
@@ -385,10 +459,10 @@ export class Logger {
       this.colors = true;
     }
     this.slowSqlMs = typeof options.slowSqlMs === 'number' ? options.slowSqlMs : 100;
-    this._redactKeys = new Set([
-      ...DEFAULT_REDACT_KEYS,
-      ...(Array.isArray(options.redactKeys) ? options.redactKeys.map((k) => String(k).toLowerCase()) : []),
-    ]);
+    const extraRedact = Array.isArray(options.redactKeys)
+      ? options.redactKeys.flatMap((k) => [String(k).toLowerCase(), normalizeRedactKey(String(k))])
+      : [];
+    this._redactKeys = new Set([...DEFAULT_REDACT_KEYS, ...extraRedact]);
     this._write = typeof options.write === 'function'
       ? options.write
       : (line, lvl) => {
@@ -477,7 +551,21 @@ export class Logger {
           record[k] = v;
         }
       }
-      this._write(JSON.stringify(record), level);
+      let serialized;
+      try {
+        serialized = JSON.stringify(record);
+      } catch {
+        serialized = JSON.stringify({
+          timestamp: record.timestamp,
+          level: record.level,
+          context: record.context,
+          msg: record.msg,
+          ...(requestId ? { requestId } : {}),
+          ...(traceId ? { traceId } : {}),
+          serializationError: true,
+        });
+      }
+      this._write(serialized, level);
       return;
     }
 

@@ -744,4 +744,302 @@ describe('@nulweld/orm — Synchronize, SchemaBuilder, Migrations, Hybrid Diff G
     });
     assert.ok(customGen2.code.includes('t.column("vec"'));
   });
+
+  it('hardens MigrationRunner (options.to, options.steps, ASCII sort, namespaced locks, MySQL non-tx ALS, SQLite re-check, format validation)', async () => {
+    const ds = new DataSource({ type: 'sqlite', database: ':memory:' });
+    await ds.initialize();
+    try {
+      const mA = {
+        name: '2026_A_first',
+        async up(schema) {
+          schema.createTable('m_a', (t) => t.int('id').primaryKey());
+        },
+        async down(schema) {
+          schema.dropTable('m_a');
+        },
+      };
+      const mLower = {
+        name: '2026_a_second',
+        async up(schema) {
+          schema.createTable('m_b', (t) => t.int('id').primaryKey());
+        },
+        async down(schema) {
+          schema.dropTable('m_b');
+        },
+      };
+      const runner = new MigrationRunner(ds, [mLower, mA]);
+      // Deterministic ASCII code-unit sort: 'A' (65) < 'a' (97)
+      assert.deepStrictEqual(
+        runner.migrations.map((m) => m.name),
+        ['2026_A_first', '2026_a_second']
+      );
+
+      // Invalid `options.to` throws MigrationError before running anything
+      await assert.rejects(() => runner.up({ to: 'does_not_exist' }), MigrationError);
+      assert.equal((await runner.status()).applied.length, 0);
+
+      // Apply only up to mA
+      const firstRun = await runner.up({ to: '2026_A_first' });
+      assert.deepStrictEqual(firstRun.applied.map((a) => a.name), ['2026_A_first']);
+
+      // Re-running with already-applied `options.to` returns empty immediately without applying mLower!
+      const noopTo = await runner.up({ to: '2026_A_first' });
+      assert.deepStrictEqual(noopTo.applied, []);
+      assert.equal((await runner.status()).pending.length, 1);
+
+      // Invalid `options.steps` in down() rejected
+      await assert.rejects(() => runner.down({ steps: 0 }), MigrationError);
+      await assert.rejects(() => runner.down({ steps: -2 }), MigrationError);
+      await assert.rejects(() => runner.down({ steps: 1.5 }), MigrationError);
+      await assert.rejects(() => runner.down({ steps: Number.NaN }), MigrationError);
+
+      // Invalid `format` in generateMigration() rejected (blocks path traversal)
+      await assert.rejects(
+        () =>
+          generateMigration({
+            name: 'evil_fmt',
+            dataSource: ds,
+            entities: [],
+            format: /** @type {any} */ ('../evil.mjs'),
+          }),
+        MigrationError
+      );
+    } finally {
+      await ds.destroy();
+    }
+
+    // Namespaced Postgres/MySQL advisory lock keys differ across databases, and MySQL does NOT enter _txStorage
+    const locks1 = [];
+    const locks2 = [];
+    let mysqlInsideAmbientTx = null;
+    const makeMyMock = (log) => ({
+      async execute(text) {
+        log.push(text);
+        if (text.includes('GET_LOCK')) return [[{ acquired: 1 }], []];
+        return [[], []];
+      },
+      async getConnection() {
+        return {
+          execute: (t) => makeMyMock(log).execute(t),
+          query: (t) => makeMyMock(log).execute(t),
+          async beginTransaction() {},
+          async commit() {},
+          async rollback() {},
+          release() {},
+        };
+      },
+      async end() {},
+    });
+    const myDs1 = new DataSource({
+      type: 'custom',
+      database: 'db_alpha',
+      driver: adaptMysql2Pool(makeMyMock(locks1)),
+    });
+    const myDs2 = new DataSource({
+      type: 'custom',
+      database: 'db_beta',
+      driver: adaptMysql2Pool(makeMyMock(locks2)),
+    });
+    await myDs1.runMigrations({
+      migrations: [
+        {
+          name: '2026_mysql_check',
+          async up(_sb, ctx) {
+            mysqlInsideAmbientTx = ctx.dataSource.isInTransaction;
+          },
+        },
+      ],
+    });
+    await myDs2.runMigrations({ migrations: [] });
+    assert.equal(mysqlInsideAmbientTx, false, 'MySQL non-transactional DDL must not enter _txStorage');
+    const lock1 = locks1.find((s) => s.includes('GET_LOCK'));
+    const lock2 = locks2.find((s) => s.includes('GET_LOCK'));
+    assert.ok(lock1 && lock2 && lock1 !== lock2, 'Migration locks must be namespaced per database');
+  });
+
+  it('hardens SchemaBuilder & generateMigration (partial index safety, SQLite ALTER default, down() drop reversals, schema keys, BigInt defaults, NODE_ENV=prod, PG/MySQL introspection filters, MySQL DDL)', async () => {
+    // 1. Partial index WHERE validation: rejects bound params & injection, allows literal SqlFragment
+    const pgSb = new SchemaBuilder(new PostgresDialect());
+    assert.throws(
+      () => pgSb.addIndex('orders', 'idx_bad_param', ['status'], { where: sql`status = ${'open'}` }),
+      RangeError
+    );
+    assert.throws(
+      () => pgSb.addIndex('orders', 'idx_bad_inj', ['status'], { where: 'deleted_at IS NULL; DROP TABLE orders--' }),
+      RangeError
+    );
+    pgSb.addIndex('orders', 'idx_lit_frag', ['status'], { where: sql`${sql.ident('deleted_at')} IS NULL` });
+    assert.ok(pgSb.toSql()[0].sql.includes('WHERE "deleted_at" IS NULL'));
+
+    // 2. MySQL DDL: no parens around CURRENT_TIMESTAMP(3), dropIndex requires tableName
+    const mySb = new SchemaBuilder(new MysqlDialect());
+    mySb.createTable('events', (t) => {
+      t.int('id').primaryKey().autoIncrement();
+      t.createdAt('created_at');
+    });
+    assert.ok(mySb.toSql()[0].sql.includes('DEFAULT CURRENT_TIMESTAMP(3)'));
+    assert.ok(!mySb.toSql()[0].sql.includes('DEFAULT (CURRENT_TIMESTAMP(3))'));
+    assert.throws(() => mySb.dropIndex('idx_only_name'), RangeError);
+
+    // 3. SQLite addIndex with schema qualifies index name & ALTER ADD COLUMN keeps literal '(none)' default
+    const sqDs = new DataSource({ type: 'sqlite', database: ':memory:' });
+    await sqDs.initialize();
+    try {
+      const sqSb = new SchemaBuilder(sqDs.dialect);
+      sqSb.addIndex('orders', 'idx_att', ['status'], { schema: 'attached_db' });
+      assert.equal(
+        sqSb.toSql()[0].sql,
+        'CREATE INDEX IF NOT EXISTS "attached_db"."idx_att" ON "orders" ("status")'
+      );
+
+      sqSb.toSql().length = 0;
+      const alterSb = new SchemaBuilder(sqDs.dialect);
+      alterSb.createTable('notes_alter', (t) => {
+        t.int('id').primaryKey().autoIncrement();
+      });
+      alterSb.addColumn('notes_alter', 'label', col.varchar(32).default('(none)'));
+      alterSb.addColumn('notes_alter', 'created_at', col.createdAt().nullable());
+      const stmts = alterSb.toSql();
+      assert.ok(stmts[1].sql.includes("DEFAULT '(none)'"), `got: ${stmts[1].sql}`);
+      assert.ok(!stmts[2].sql.includes('DEFAULT (strftime'), `got: ${stmts[2].sql}`);
+      await alterSb.execute(sqDs);
+      await sqDs.execute('INSERT INTO "notes_alter" DEFAULT VALUES');
+      const row = (await sqDs.query('SELECT "label" FROM "notes_alter"')).rows[0];
+      assert.equal(row.label, '(none)');
+    } finally {
+      await sqDs.destroy();
+    }
+
+    // 4. Schema-qualified snapshot keying prevents same-name tables in different schemas from colliding,
+    //    BigInt defaults serialize cleanly, and down(schema) reverses dropped tables/columns/indexes!
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nulweld-orm-rev-'));
+    try {
+      const AnalyticsEvent = defineEntity({
+        name: 'AnalyticsEvent',
+        table: 'events',
+        schema: 'analytics',
+        columns: {
+          id: col.int().primaryKey(),
+          counter: col.bigint().default(0n),
+          legacyTag: col.varchar(32).nullable(),
+        },
+        indexes: () => [
+          index('idx_analytics_tag', ['legacyTag'], { where: sql`${sql.ident('legacy_tag')} IS NOT NULL` }),
+        ],
+      });
+      const AuditEvent = defineEntity({
+        name: 'AuditEvent',
+        table: 'events',
+        schema: 'audit',
+        columns: {
+          id: col.int().primaryKey(),
+          actor: col.varchar(64).notNull(),
+        },
+      });
+
+      const snapshotPath = path.join(tmpDir, 'snap.json');
+      const genV1 = await generateMigration({
+        name: 'multi_schema_bigint',
+        entities: [AnalyticsEvent, AuditEvent],
+        dialect: new PostgresDialect(),
+        snapshotPath,
+        format: 'mjs',
+        timestamp: '20260501000001',
+      });
+      assert.ok(genV1.snapshot.tables['analytics.events']);
+      assert.ok(genV1.snapshot.tables['audit.events']);
+      assert.ok(genV1.code.includes('.default(0n)'));
+      assert.ok(genV1.code.includes('"where":"\\"legacy_tag\\" IS NOT NULL"'));
+
+      // Now drop AuditEvent table, drop legacyTag column & idx_analytics_tag index -> down() MUST recreate ALL of them!
+      const AnalyticsEventV2 = defineEntity({
+        name: 'AnalyticsEvent',
+        table: 'events',
+        schema: 'analytics',
+        columns: {
+          id: col.int().primaryKey(),
+          counter: col.bigint().default(0n),
+        },
+      });
+      const genDrop = await generateMigration({
+        name: 'drop_stuff',
+        entities: [AnalyticsEventV2],
+        dialect: new PostgresDialect(),
+        previousSnapshot: genV1.snapshot,
+        format: 'mjs',
+        timestamp: '20260501000002',
+      });
+      assert.ok(genDrop.code.includes('schema.dropTable("events", { schema: "audit" })'));
+      const downSection = genDrop.code.slice(genDrop.code.indexOf('async down'));
+      assert.ok(downSection.includes('schema.createTable("events"'));
+      assert.ok(downSection.includes('{ schema: "audit" }'));
+      assert.ok(downSection.includes('schema.addColumn("events", "legacy_tag"'));
+      assert.ok(downSection.includes('schema.addIndex("events", "idx_analytics_tag"'));
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+
+    // 5. NODE_ENV normalization blocks 'PRODUCTION', ' production ', and 'prod'
+    const prevEnv = process.env.NODE_ENV;
+    try {
+      for (const prodVal of ['PRODUCTION', ' production ', 'prod', 'PROD']) {
+        process.env.NODE_ENV = prodVal;
+        const blockedDs = new DataSource({ type: 'sqlite', database: ':memory:', synchronize: true });
+        await assert.rejects(() => blockedDs.initialize(), ProductionSyncError);
+      }
+    } finally {
+      if (prevEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevEnv;
+    }
+
+    // 6. Postgres & MySQL introspectDatabase() filter implicit UNIQUE & auto-FK indexes
+    const pgIntroSql = [];
+    const pgSnap = await introspectDatabase(
+      adaptPgPool({
+        async query(text) {
+          pgIntroSql.push(text);
+          if (text.includes('information_schema.tables')) return { rows: [{ name: 'users' }], rowCount: 1 };
+          if (text.includes('information_schema.columns')) {
+            return { rows: [{ column_name: 'id', data_type: 'integer', is_nullable: 'NO', column_default: null }], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+      })
+    );
+    assert.ok(pgSnap.tables.users);
+    const pgIdxQuery = pgIntroSql.find((q) => q.includes('pg_index'));
+    assert.ok(pgIdxQuery.includes('LEFT JOIN pg_constraint con ON con.conindid = ix.indexrelid'));
+    assert.ok(pgIdxQuery.includes('con.oid IS NULL'));
+
+    const mySnap = await introspectDatabase(
+      adaptMysql2Pool({
+        async execute(text) {
+          if (text.includes('information_schema.tables')) return [[{ name: 'orders' }], []];
+          if (text.includes('information_schema.columns')) {
+            return [[
+              { COLUMN_NAME: 'id', COLUMN_TYPE: 'int', IS_NULLABLE: 'NO', COLUMN_KEY: 'PRI', COLUMN_DEFAULT: null },
+              { COLUMN_NAME: 'email', COLUMN_TYPE: 'varchar(120)', IS_NULLABLE: 'NO', COLUMN_KEY: 'UNI', COLUMN_DEFAULT: null },
+              { COLUMN_NAME: 'customer_id', COLUMN_TYPE: 'int', IS_NULLABLE: 'NO', COLUMN_KEY: 'MUL', COLUMN_DEFAULT: null },
+            ], []];
+          }
+          if (text.includes('information_schema.statistics')) {
+            return [[
+              { INDEX_NAME: 'email', COLUMN_NAME: 'email', NON_UNIQUE: 0, SEQ_IN_INDEX: 1 }, // implicit UNIQUE -> filter!
+              { INDEX_NAME: 'orders_ibfk_1', COLUMN_NAME: 'customer_id', NON_UNIQUE: 1, SEQ_IN_INDEX: 1 }, // auto FK -> filter!
+              { INDEX_NAME: 'idx_orders_custom', COLUMN_NAME: 'customer_id', NON_UNIQUE: 1, SEQ_IN_INDEX: 1 }, // explicit -> keep!
+            ], []];
+          }
+          if (text.includes('information_schema.key_column_usage')) {
+            return [[
+              { CONSTRAINT_NAME: 'orders_ibfk_1', COLUMN_NAME: 'customer_id', ref_table: 'customers', ref_column: 'id', on_delete: 'CASCADE', on_update: 'NO ACTION' },
+            ], []];
+          }
+          return [[], []];
+        },
+      })
+    );
+    assert.equal(mySnap.tables.orders.indexes.email, undefined);
+    assert.equal(mySnap.tables.orders.indexes.orders_ibfk_1, undefined);
+    assert.ok(mySnap.tables.orders.indexes.idx_orders_custom);
+  });
 });

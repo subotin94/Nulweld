@@ -37,7 +37,10 @@ Environment variables supported by `main.ts` / `app.module.ts`:
 | `PORT` | `3000` | Backend HTTP/WS listen port. |
 | `HOST` | `127.0.0.1` | Backend bind address. |
 | `DATABASE_PATH` | `apps/erp-api/data/nulweld-demo.sqlite` | SQLite file path (WAL mode) or `:memory:`. |
-| `JWT_SECRET` | Dev fallback (min 16 chars) | HS256 JWT signing secret. |
+| `JWT_SECRET` | Dev fallback (min 16 chars) | HS256 JWT signing secret (strictly required, >= 32 chars in production posture). |
+| `CORS_ORIGINS` | `""` (disabled in prod) | Comma-separated production CORS origin allowlist (`https://...`). |
+| `PUBLIC_ORIGIN` | `""` | Public external origin behind a TLS-terminating reverse proxy for WS/SSE origin checks. |
+| `ALLOWED_REALTIME_ORIGINS` | `""` | Additional comma-separated HTTP(S) origins allowed for `/ws/orders` and `/api/orders/stream`. |
 
 ---
 
@@ -51,14 +54,14 @@ Accessible through the frontend proxy (`http://127.0.0.1:4200`) or directly on t
 | `/__devtools` | `@nulweld/devtools` Fluent API Explorer, ORM Entity & Relation Graph, and DI Module Inspector (manifest at `/__devtools/api/manifest.json`). |
 | `/admin` | `@nulweld/admin` RBAC-protected Admin Panel (Orders, Customers, Users with `passwordHash` hidden + custom `confirm-order` row action + `onAudit` logging). |
 | `/health/ready` | Readiness probe including live `@nulweld/orm` SQLite `database` ping (liveness at `/health/live`). |
-| `/ws/orders` | RFC 6455 WebSocket gateway pushing live `order.created`, `order.confirmed`, `order.deleted`, and `order.restored` frames to the `orders` room (auth via `Authorization: Bearer` or `?token=<jwt>`). |
-| `/api/orders/stream` | Server-Sent Events (SSE) stream delivering the same real-time order lifecycle events. |
+| `/ws/orders` | RFC 6455 WebSocket gateway pushing live `order.created`, `order.updated`, `order.confirmed`, `order.deleted`, and `order.restored` frames to the `orders` room (auth via `Authorization: Bearer <jwt>` or a single-use `?ticket=<opaque>` issued by `POST /api/orders/realtime-ticket`; raw `?token=<jwt>` query strings are rejected). |
+| `/api/orders/stream` | Server-Sent Events (SSE) stream delivering the same real-time order lifecycle events (auth via `Authorization: Bearer <jwt>` or a single-use `?ticket=<opaque>` issued by `POST /api/orders/realtime-ticket`). |
 
 ### REST API Endpoints
 
-- **Auth:** `POST /api/auth/login`, `GET /api/auth/me`, `GET /api/auth/personas`
+- **Auth:** `POST /api/auth/login`, `POST /api/auth/demo-login` (non-production only), `GET /api/auth/me`, `GET /api/auth/personas`
 - **Customers:** `GET /api/customers`, `GET /api/customers/:id`, `POST /api/customers`
-- **Orders:** `GET /api/orders`, `GET /api/orders/:id`, `POST /api/orders`, `POST /api/orders/:id/confirm` (version-checked optimistic locking → `409 Conflict` on stale version), `DELETE /api/orders/:id` (soft-delete), `POST /api/orders/:id/restore`
+- **Orders:** `GET /api/orders`, `GET /api/orders/:id`, `POST /api/orders`, `PATCH /api/orders/:id` (optional `version` optimistic concurrency), `POST /api/orders/:id/confirm` (version-checked optimistic locking → `409 Conflict` on stale version), `DELETE /api/orders/:id` (soft-delete), `POST /api/orders/:id/restore`, `POST /api/orders/realtime-ticket`
 
 ---
 

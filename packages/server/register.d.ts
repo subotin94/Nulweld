@@ -79,6 +79,9 @@ export function registerSsrHooks(options?: RegisterDecoratorHooksOptions): Decor
 /** Resolve a bare `@nulweld/*` specifier against sibling workspace `packages/` (or `null` if absent). */
 export function resolveWorkspaceNulweldSpecifier(specifier: string): string | null;
 
+/** Resolve a bare workspace library specifier (e.g. `@workspace/erp-shared`) to a disk path (or `null` if absent). */
+export function resolveWorkspaceLibSpecifier(specifier: string, parentURL?: string): string | null;
+
 /** Unregister the currently active decorator loader hook, if any. */
 export function unregisterDecoratorHooks(): void;
 

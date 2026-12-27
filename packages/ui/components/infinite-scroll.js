@@ -27,6 +27,7 @@ function toCssLength(val) {
  *   loading?: boolean | { value: boolean, peek: () => boolean },
  *   disabled?: boolean | { value: boolean, peek: () => boolean },
  *   onLoadMore: () => void | Promise<void>,
+ *   onError?: (error: unknown) => void,
  *   threshold?: number,
  *   scrollable?: boolean,
  *   height?: number | string,
@@ -49,8 +50,10 @@ export class RcInfiniteScroll extends Component {
   /** @type {{ current: any }} */
   sentinelRef = { current: null };
   pending = false;
+  _lastLoadFailed = false;
   /** @type {(() => void) | null} */
   recheck = null;
+  loadingSignal = computed(() => Boolean(unwrap((this.props || {}).loading ?? false)));
   observerConfigKey = computed(() => {
     const props = this.props || {};
     const hasMoreVal = Boolean(unwrap(props.hasMore ?? false));
@@ -78,27 +81,43 @@ export class RcInfiniteScroll extends Component {
     if (typeof cur.onLoadMore !== 'function') return;
 
     this.pending = true;
-    const clearPending = () => {
+    this._lastLoadFailed = false;
+    const onFulfilled = () => {
       this.pending = false;
       if (typeof this.recheck === 'function') {
         this.recheck();
       }
     };
+    /** @param {unknown} err */
+    const onRejected = (err) => {
+      this._lastLoadFailed = true;
+      this.pending = false;
+      const onError = (this.props || {}).onError;
+      if (typeof onError === 'function') {
+        onError(err);
+      }
+    };
     try {
       const result = cur.onLoadMore();
       if (result && typeof result.then === 'function') {
-        result.then(clearPending, clearPending);
+        result.then(onFulfilled, onRejected);
       } else {
-        Promise.resolve().then(clearPending);
+        Promise.resolve().then(onFulfilled);
       }
     } catch (err) {
+      this._lastLoadFailed = true;
       this.pending = false;
-      throw err;
+      const onError = (this.props || {}).onError;
+      if (typeof onError === 'function') {
+        onError(err);
+      } else {
+        throw err;
+      }
     }
   }
 
   afterViewInit() {
-    return effect(() => {
+    const disposeObserver = effect(() => {
       const configKey = this.observerConfigKey.value;
       if (typeof window === 'undefined' || !configKey) return;
       const [scrollFlag, thresholdStr] = configKey.split(':');
@@ -176,6 +195,24 @@ export class RcInfiniteScroll extends Component {
         this.recheck = null;
       };
     });
+
+    let prevLoading = this.loadingSignal.peek();
+    const disposeLoading = effect(() => {
+      const isLoading = this.loadingSignal.value;
+      if (prevLoading && !isLoading) {
+        if (this._lastLoadFailed) {
+          this._lastLoadFailed = false;
+        } else if (typeof this.recheck === 'function') {
+          this.recheck();
+        }
+      }
+      prevLoading = isLoading;
+    });
+
+    return () => {
+      disposeLoading();
+      disposeObserver();
+    };
   }
 
   render() {
@@ -184,6 +221,7 @@ export class RcInfiniteScroll extends Component {
       loading = false,
       disabled = false,
       onLoadMore,
+      onError,
       threshold = 120,
       scrollable = false,
       height,

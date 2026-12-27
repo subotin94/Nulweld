@@ -111,6 +111,7 @@ function syncParamTypesMeta(target) {
   const ctor = resolveMetaTarget(target);
   if (
     ctor &&
+    Object.hasOwn(ctor, '__nulweldParamTypes') &&
     Array.isArray(ctor.__nulweldParamTypes) &&
     !getOwnMeta(ctor, PARAM_TYPES_META)
   ) {
@@ -334,20 +335,29 @@ export function Global(...args) {
 
 /**
  * Marks a class as DI-injectable (`Symbol.for('nulweld.injectable')`).
- * Works as `@Injectable()`, `@Injectable({ scope: 'REQUEST' })`, or bare `@Injectable`.
+ * Works as `@Injectable()`, `@Injectable({ scope: 'REQUEST' })`, bare `@Injectable`,
+ * or direct call `Injectable(MyService, { scope: 'REQUEST' })`.
  * @param {any} [optionsOrTarget]
+ * @param {{ scope?: 'SINGLETON' | 'TRANSIENT' | 'REQUEST' }} [maybeOptions]
  */
-export function Injectable(optionsOrTarget) {
-  if (typeof optionsOrTarget === 'function' && arguments.length === 1) {
-    mergeClassMeta(optionsOrTarget, INJECTABLE_META, { scope: 'SINGLETON' });
-    return;
-  }
-  const opts = optionsOrTarget && typeof optionsOrTarget === 'object' ? optionsOrTarget : {};
-  return (/** @type {any} */ target) => {
-    mergeClassMeta(target, INJECTABLE_META, {
+export function Injectable(optionsOrTarget, maybeOptions) {
+  if (typeof optionsOrTarget === 'function') {
+    const opts = maybeOptions && typeof maybeOptions === 'object' ? maybeOptions : {};
+    mergeClassMeta(optionsOrTarget, INJECTABLE_META, {
       ...opts,
       scope: opts.scope ?? 'SINGLETON',
     });
+    return optionsOrTarget;
+  }
+  const opts = optionsOrTarget && typeof optionsOrTarget === 'object' ? optionsOrTarget : {};
+  return (/** @type {any} */ target) => {
+    if (typeof target === 'function') {
+      mergeClassMeta(target, INJECTABLE_META, {
+        ...opts,
+        scope: opts.scope ?? 'SINGLETON',
+      });
+    }
+    return target;
   };
 }
 
@@ -657,13 +667,33 @@ export function Public(...args) {
 }
 
 /**
+ * Normalize and validate RBAC string arguments, throwing `TypeError` when zero valid strings are supplied.
+ * @param {string} fnName
+ * @param {any[]} args
+ * @returns {string[]}
+ */
+function normalizeRequiredRbacArgs(fnName, args) {
+  const flat = [...new Set(
+    args
+      .flat(Infinity)
+      .filter((x) => typeof x === 'string')
+      .map((x) => x.trim())
+      .filter(Boolean)
+  )];
+  if (flat.length === 0) {
+    throw new TypeError(`${fnName}() requires at least one non-empty string.`);
+  }
+  return flat;
+}
+
+/**
  * Requires the authenticated user to hold at least one of the given role(s).
  * Works both as `@RequireRoles(...)` decorator (enforced by `RequestPipeline` even with custom auth guards)
  * and as a guard entry in `guards: [RequireRoles(...)]`.
  * @param {...(string | string[])} roles
  */
 export function RequireRoles(...roles) {
-  const flat = roles.flat().filter(Boolean);
+  const flat = normalizeRequiredRbacArgs('RequireRoles', roles);
   /** @type {any} */
   const apply = (/** @type {any} */ target, /** @type {string | symbol | undefined} */ propertyKey) => {
     setRouteCustomMeta(target, ROUTE_META_KEYS.ROLES, flat, propertyKey);
@@ -689,7 +719,7 @@ export function RequireRoles(...roles) {
  * @param {...(string | string[])} permissions
  */
 export function RequirePermissions(...permissions) {
-  const flat = permissions.flat().filter(Boolean);
+  const flat = normalizeRequiredRbacArgs('RequirePermissions', permissions);
   /** @type {any} */
   const apply = (/** @type {any} */ target, /** @type {string | symbol | undefined} */ propertyKey) => {
     setRouteCustomMeta(target, ROUTE_META_KEYS.PERMISSIONS, flat, propertyKey);
@@ -716,7 +746,7 @@ export function RequirePermissions(...permissions) {
  * @param {...(string | string[])} permissions
  */
 export function RequireAnyPermission(...permissions) {
-  const flat = permissions.flat().filter(Boolean);
+  const flat = normalizeRequiredRbacArgs('RequireAnyPermission', permissions);
   /** @type {any} */
   const apply = (/** @type {any} */ target, /** @type {string | symbol | undefined} */ propertyKey) => {
     setRouteCustomMeta(target, ROUTE_META_KEYS.ANY_PERMISSIONS, flat, propertyKey);

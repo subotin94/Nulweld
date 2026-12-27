@@ -20,6 +20,8 @@ const FALLBACK_TOKENS_CSS = `
   --color-success-default: #107c10;
   --color-success-100: #dff6dd;
   --color-success-700: #094509;
+  --alert-success-subtle-background: #dff6dd;
+  --alert-success-subtle-color: #094509;
   --color-warning-default: #ffb900;
   --color-warning-100: #fff8e1;
   --color-warning-800: #997000;
@@ -27,6 +29,11 @@ const FALLBACK_TOKENS_CSS = `
   --color-danger-hover: #bc2f32;
   --color-danger-100: #fde7e9;
   --color-danger-700: #a4262c;
+  --alert-danger-subtle-background: #fde7e9;
+  --alert-danger-subtle-color: #a4262c;
+  --dialog-overlay-backdrop-color: rgba(0, 0, 0, 0.48);
+  --sidenav-backdrop-color: rgba(0, 0, 0, 0.38);
+  --input-focus-shadow: 0 0 0 3px rgba(0, 120, 212, 0.14);
   --color-info-default: #00b7c3;
   --color-control: #ffffff;
   --background-basic-color-1: #ffffff;
@@ -54,9 +61,13 @@ const FALLBACK_TOKENS_CSS = `
   --color-primary-active: #deecf9;
   --color-primary-transparent-default: rgba(91, 163, 230, 0.12);
   --color-success-default: #54b054;
+  --alert-success-subtle-background: rgba(16, 124, 16, 0.14);
+  --alert-success-subtle-color: #92d492;
   --color-warning-default: #ffd54f;
   --color-danger-default: #e74856;
   --color-danger-hover: #f3a3a6;
+  --alert-danger-subtle-background: rgba(209, 52, 56, 0.14);
+  --alert-danger-subtle-color: #f3a3a6;
   --color-info-default: #26c6da;
   --background-basic-color-1: #201f1e;
   --background-basic-color-2: #323130;
@@ -93,7 +104,7 @@ export function escapeHtml(value) {
  * @returns {string}
  */
 export function safeInlineJson(data) {
-  return JSON.stringify(data)
+  return (JSON.stringify(data) ?? 'null')
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
     .replace(/&/g, '\\u0026')
@@ -102,15 +113,27 @@ export function safeInlineJson(data) {
 }
 
 /**
- * Safely read a UTF-8 file relative to `import.meta.url`, returning `fallback` if unavailable.
+ * Safely read a UTF-8 file relative to `import.meta.url`, optionally falling back to
+ * `import.meta.resolve(pkgSpecifier)` for standalone installs, then `fallback` if unavailable.
  * @param {string} relUrl
  * @param {string} fallback
+ * @param {string | null} [pkgSpecifier=null]
  * @returns {string}
  */
-function readPackageFileSafe(relUrl, fallback) {
+function readPackageFileSafe(relUrl, fallback, pkgSpecifier = null) {
   try {
     return fs.readFileSync(new URL(relUrl, import.meta.url), 'utf8');
   } catch {
+    if (pkgSpecifier) {
+      try {
+        const resolvedUrl = import.meta.resolve(pkgSpecifier);
+        if (resolvedUrl && resolvedUrl.startsWith('file:')) {
+          return fs.readFileSync(new URL(resolvedUrl), 'utf8');
+        }
+      } catch {
+        // fall through to embedded fallback
+      }
+    }
     return fallback;
   }
 }
@@ -125,8 +148,8 @@ let assetCache = null;
 function getAssetRegistry() {
   if (assetCache) return assetCache;
 
-  const tokensCss = readPackageFileSafe('../styles/tokens.css', FALLBACK_TOKENS_CSS);
-  const baseCss = readPackageFileSafe('../styles/base.css', '');
+  const tokensCss = readPackageFileSafe('../styles/tokens.css', FALLBACK_TOKENS_CSS, '@nulweld/styles/tokens.css');
+  const baseCss = readPackageFileSafe('../styles/base.css', '', '@nulweld/styles/base.css');
   const adminCss = readPackageFileSafe('./client/admin.css', '');
   const adminAppJs = readPackageFileSafe('./client/admin-app.js', '');
 
@@ -195,7 +218,7 @@ export function createAdminHtmlResponse(options) {
       'X-Frame-Options': 'SAMEORIGIN',
       'Referrer-Policy': 'strict-origin-when-cross-origin',
       'Content-Security-Policy':
-        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'self'",
     },
   });
 }

@@ -262,15 +262,20 @@ describe('@nulweld/http — requests, JSON, interceptors & errors', () => {
     assert.equal(seen[2].credentials, undefined);
     assert.equal(seen[2].headers['X-App'], 'nulweld');
 
-    // 3. Scheme downgrade (http vs https) is cross-origin
-    await http.get('http://api.example.test/v1/orders', { credentials: 'include' });
+    // 3. Scheme downgrade (http vs https) is cross-origin (strips client-level defaultCredentials)
+    await http.get('http://api.example.test/v1/orders');
     assert.equal('Authorization' in seen[3].headers, false);
     assert.equal(seen[3].credentials, undefined);
 
-    // 4. Protocol-relative //evil.example is cross-origin
-    await http.get('//evil.example/steal', { credentials: 'include' });
+    // 4. Protocol-relative //evil.example is cross-origin (strips client-level defaultCredentials)
+    await http.get('//evil.example/steal');
     assert.equal('Authorization' in seen[4].headers, false);
     assert.equal(seen[4].credentials, undefined);
+
+    // 5. Explicit per-request opts.credentials is preserved on cross-origin requests
+    await http.get('https://cors.example/data', { credentials: 'include' });
+    assert.equal('Authorization' in seen[5].headers, false);
+    assert.equal(seen[5].credentials, 'include');
   });
 
   it('keeps timeout and external AbortSignal active while reading a stalled response body', async () => {
@@ -395,5 +400,98 @@ describe('@nulweld/http — requests, JSON, interceptors & errors', () => {
       if (prevLoc === undefined) delete globalThis.location;
       else globalThis.location = prevLoc;
     }
+  });
+
+  it('strips onRequest-injected sensitive headers on direct cross-origin calls, normalizes Headers instances, skips GET/HEAD body serialization, and clears timers before onError', async () => {
+    const seen = [];
+    const client = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      onRequest(cfg) {
+        cfg.headers['Authorization'] = 'Bearer client-secret';
+        cfg.headers['X-API-Key'] = 'secret-key';
+        cfg.headers['X-Trace'] = 'trace-1';
+      },
+      fetch: async (url, init) => {
+        seen.push({ url, method: init.method, headers: init.headers, body: init.body });
+        return makeResponse({ ok: true });
+      },
+    });
+
+    // Direct cross-origin strips onRequest-injected sensitive headers while keeping non-sensitive ones
+    await client.get('https://external.example/public');
+    assert.equal('Authorization' in seen[0].headers, false);
+    assert.equal('X-API-Key' in seen[0].headers, false);
+    assert.equal(seen[0].headers['X-Trace'], 'trace-1');
+
+    // Explicit per-request Authorization is preserved, while onRequest-injected X-API-Key is still stripped
+    await client.get('https://external.example/with-key', {
+      headers: { Authorization: 'Bearer third-party' },
+    });
+    assert.equal('Authorization' in seen[1].headers, true);
+    assert.equal('X-API-Key' in seen[1].headers, false);
+
+    // onRequest returning a Headers instance is normalized and cannot bypass cross-origin stripping
+    const hdrClient = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      onRequest(cfg) {
+        cfg.headers = new Headers({
+          Authorization: 'Bearer leaked-via-headers',
+          'X-Safe': 'yes',
+        });
+        return cfg;
+      },
+      fetch: async (url, init) => {
+        seen.push({ url, method: init.method, headers: init.headers, body: init.body });
+        return makeResponse({ ok: true });
+      },
+    });
+    await hdrClient.get('https://external.example/headers-bypass');
+    const hdrCall = seen[seen.length - 1];
+    assert.equal(hdrCall.headers instanceof Headers, false);
+    assert.equal(Object.keys(hdrCall.headers).some((k) => k.toLowerCase() === 'authorization'), false);
+    assert.equal(hdrCall.headers['x-safe'], 'yes');
+
+    // Same-origin POST with onRequest returning Headers still sets Content-Type properly
+    await hdrClient.post('/items', { name: 'A' });
+    const postCall = seen[seen.length - 1];
+    assert.equal(postCall.headers['Content-Type'], 'application/json');
+    assert.equal(postCall.body, '{"name":"A"}');
+
+    // GET/HEAD skip body serialization (even circular objects) and do NOT add Content-Type
+    const circular = {};
+    circular.self = circular;
+    await client.request('/ping', { method: 'GET', body: circular });
+    const getBodyCall = seen[seen.length - 1];
+    assert.equal(getBodyCall.body, undefined);
+    assert.equal('Content-Type' in getBodyCall.headers, false);
+
+    await client.request('/ping', { method: 'HEAD', body: { ignored: true } });
+    const headBodyCall = seen[seen.length - 1];
+    assert.equal(headBodyCall.body, undefined);
+    assert.equal('Content-Type' in headBodyCall.headers, false);
+
+    // Timeout timer & external abort listener are cleaned up BEFORE await onError(...)
+    let capturedSignal = null;
+    let signalAbortedDuringOnError = null;
+    const extAc = new AbortController();
+    const errClient = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      timeoutMs: 25,
+      fetch: async (_url, init) => {
+        capturedSignal = init.signal;
+        throw new TypeError('fast network failure');
+      },
+      onError: async () => {
+        // Wait past timeoutMs and trigger external abort while inside onError
+        await new Promise((r) => setTimeout(r, 50));
+        extAc.abort(new Error('late-external-abort'));
+        signalAbortedDuringOnError = capturedSignal.aborted;
+      },
+    });
+    await assert.rejects(
+      () => errClient.get('/fail-fast', { signal: extAc.signal }),
+      (err) => err instanceof HttpError && err.status === 0,
+    );
+    assert.equal(signalAbortedDuringOnError, false, 'timeout & external abort listener must be detached before onError');
   });
 });

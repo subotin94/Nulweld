@@ -324,12 +324,15 @@ export function RcIcon(props = { name: '' }) {
     }
   }
 
+  const hasAccessibleName = Boolean(rest['aria-label'] || rest['aria-labelledby']);
+
   return h(
     'rc-icon',
     {
       ...rest,
+      role: rest.role ?? (hasAccessibleName ? 'img' : undefined),
       'data-icon': resolvedName || undefined,
-      'aria-hidden': rest['aria-label'] ? undefined : 'true',
+      'aria-hidden': rest['aria-hidden'] ?? (hasAccessibleName ? undefined : 'true'),
       style: mergedStyle,
       class: cx(
         'rc-icon',

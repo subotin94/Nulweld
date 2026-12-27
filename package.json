@@ -20,7 +20,8 @@
     "audit": "node packages/cli/nulweld.mjs audit",
     "graph": "node packages/cli/nulweld.mjs graph",
     "affected:test": "node packages/cli/nulweld.mjs affected -t test",
-    "sync:styles": "node packages/styles/sync-styles.mjs"
+    "sync:styles": "node packages/styles/sync-styles.mjs",
+    "pack:packages": "node scripts/pack-packages.mjs"
   },
   "dependencies": {},
   "devDependencies": {}

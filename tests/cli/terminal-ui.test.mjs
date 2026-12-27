@@ -263,6 +263,55 @@ describe('Zero-Dep Vite/Clack Terminal UI (`packages/cli/lib/terminal.mjs`)', ()
     assert.equal(shouldShowBackendLogLine(dbgLine, { verbose: true }), true);
     assert.equal(shouldShowBackendLogLine(fastSqlLine, { verbose: true }), true);
   });
+
+  it('refuses to read source snippets outside rootDir or across symlink escapes in formatCodeFrame()', () => {
+    const outer = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-frame-guard-'));
+    try {
+      const rootDir = path.join(outer, 'workspace');
+      const outsideDir = path.join(outer, 'outside');
+      fs.mkdirSync(rootDir, { recursive: true });
+      fs.mkdirSync(outsideDir, { recursive: true });
+
+      const secretFile = path.join(outsideDir, 'secret.ts');
+      fs.writeFileSync(secretFile, 'export const SUPER_SECRET_TOKEN = "DO_NOT_LEAK";\n', 'utf8');
+      const insideFile = path.join(rootDir, 'app.ts');
+      fs.writeFileSync(insideFile, 'export const ok = 1;\n', 'utf8');
+
+      // Direct absolute path outside rootDir mentioned in error message must NOT be read
+      const directErr = new Error(`SyntaxError in ${secretFile}:1:1`);
+      const directFrame = formatCodeFrame(directErr, {
+        filePath: insideFile,
+        rootDir,
+        colors: false,
+      });
+      assert.equal(directFrame.structured.frame.length, 0);
+      assert.equal(directFrame.formatted.includes('DO_NOT_LEAK'), false);
+
+      // Relative traversal outside rootDir must NOT be read
+      const relErr = new Error('SyntaxError in ../outside/secret.ts:1:1');
+      const relFrame = formatCodeFrame(relErr, {
+        filePath: insideFile,
+        rootDir,
+        colors: false,
+      });
+      assert.equal(relFrame.structured.frame.length, 0);
+      assert.equal(relFrame.formatted.includes('DO_NOT_LEAK'), false);
+
+      // Symlink / junction directory escaping rootDir must NOT be read
+      const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+      fs.symlinkSync(outsideDir, path.join(rootDir, 'linked-outside'), linkType);
+      const symErr = new Error(`SyntaxError in ${path.join(rootDir, 'linked-outside', 'secret.ts')}:1:1`);
+      const symFrame = formatCodeFrame(symErr, {
+        filePath: insideFile,
+        rootDir,
+        colors: false,
+      });
+      assert.equal(symFrame.structured.frame.length, 0);
+      assert.equal(symFrame.formatted.includes('DO_NOT_LEAK'), false);
+    } finally {
+      fs.rmSync(outer, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Upgraded Vite-Style `@nulweld/server` Logger', () => {

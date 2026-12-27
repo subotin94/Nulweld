@@ -94,24 +94,73 @@ function waitForTcpPort(host, port, { timeoutMs = 6000, isExited = () => false }
   const connectHost = host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '::1' : host;
   return new Promise((resolve, reject) => {
     let retryTimer = null;
+    let activeSock = null;
+    let finished = false;
+
+    const cleanup = () => {
+      clearTimeout(deadlineTimer);
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (activeSock) {
+        try { activeSock.destroy(); } catch {}
+        activeSock = null;
+      }
+    };
+
+    const finishOk = () => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      resolve(true);
+    };
+
+    const finishErr = (err) => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      reject(err);
+    };
+
+    const deadlineTimer = setTimeout(() => {
+      finishErr(new Error(`Timed out waiting for backend server on ${formatHostForUrl(connectHost)}:${port}`));
+    }, Math.max(1, timeoutMs));
+    deadlineTimer.unref();
+
     function attempt() {
+      if (finished) return;
       if (isExited()) {
-        reject(new Error(`Backend server process exited before listening on ${formatHostForUrl(connectHost)}:${port}`));
+        finishErr(new Error(`Backend server process exited before listening on ${formatHostForUrl(connectHost)}:${port}`));
+        return;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        finishErr(new Error(`Timed out waiting for backend server on ${formatHostForUrl(connectHost)}:${port}`));
         return;
       }
       const sock = net.connect({ host: connectHost, port });
-      let settled = false;
+      activeSock = sock;
+      let attemptSettled = false;
+      sock.setTimeout(Math.min(Math.max(50, remaining), 1000));
+      sock.once('timeout', () => {
+        sock.destroy(new Error('TCP connect attempt timed out'));
+      });
       sock.once('connect', () => {
-        settled = true;
-        if (retryTimer) clearTimeout(retryTimer);
-        sock.destroy();
-        resolve(true);
+        attemptSettled = true;
+        finishOk();
       });
       sock.once('error', () => {
+        if (activeSock === sock) activeSock = null;
         sock.destroy();
-        if (settled) return;
+        if (finished || attemptSettled) return;
+        attemptSettled = true;
+        if (isExited()) {
+          finishErr(new Error(`Backend server process exited before listening on ${formatHostForUrl(connectHost)}:${port}`));
+          return;
+        }
         if (Date.now() >= deadline) {
-          reject(new Error(`Timed out waiting for backend server on ${formatHostForUrl(connectHost)}:${port}`));
+          finishErr(new Error(`Timed out waiting for backend server on ${formatHostForUrl(connectHost)}:${port}`));
           return;
         }
         retryTimer = setTimeout(attempt, 40);
@@ -397,6 +446,7 @@ export async function startBackendServer({
   async function close() {
     if (closePromise) return closePromise;
     closed = true;
+    pendingRestart = null;
     closePromise = (async () => {
       process.off('exit', onProcessExit);
       if (debounceTimer) clearTimeout(debounceTimer);
@@ -455,13 +505,25 @@ export async function startBackendServer({
       return restartInFlight;
     }
     restartInFlight = (async () => {
-      let lastRes = await runRestartOnce(reason, shouldWait);
-      while (!closed && pendingRestart) {
-        const next = pendingRestart;
+      let lastRes = null;
+      let lastErr = null;
+      let currentTask = { reason, waitForReady: shouldWait };
+      while (!closed && currentTask) {
+        try {
+          lastRes = await runRestartOnce(currentTask.reason, currentTask.waitForReady);
+          lastErr = null;
+        } catch (err) {
+          lastErr = err;
+        }
+        if (closed) {
+          pendingRestart = null;
+          break;
+        }
+        currentTask = pendingRestart;
         pendingRestart = null;
-        lastRes = await runRestartOnce(next.reason, next.waitForReady);
       }
-      return lastRes;
+      if (lastErr) throw lastErr;
+      return lastRes || { ok: false, durationMs: 0 };
     })().finally(() => {
       restartInFlight = null;
     });
@@ -651,6 +713,144 @@ function buildSafeProxyUrl(rawUrl, baseProxyUrl) {
   return targetUrl;
 }
 
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailers',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+const MAX_PROXY_REQUEST_BYTES = 25 * 1024 * 1024; // 25 MB
+const PROXY_UPSTREAM_TIMEOUT_MS = 30_000;
+const MAX_WS_UPGRADE_HEADER_BYTES = 16 * 1024; // 16 KB
+const WS_KEY_RE = /^[A-Za-z0-9+/]{22}==$/;
+
+function parseConnectionHeaderTokens(connHeader) {
+  const tokens = new Set();
+  if (!connHeader) return tokens;
+  const list = Array.isArray(connHeader) ? connHeader : [connHeader];
+  for (const item of list) {
+    for (const part of String(item).split(',')) {
+      const name = part.trim().toLowerCase();
+      if (name) tokens.add(name);
+    }
+  }
+  return tokens;
+}
+
+function stripHopByHopHeaders(rawHeaders, extraStrip = []) {
+  const drop = new Set(HOP_BY_HOP_HEADERS);
+  for (const name of parseConnectionHeaderTokens(rawHeaders?.connection)) {
+    drop.add(name);
+  }
+  for (const name of extraStrip) {
+    drop.add(String(name).toLowerCase());
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(rawHeaders || {})) {
+    if (drop.has(k.toLowerCase())) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function parseHostHeader(rawHost) {
+  if (typeof rawHost !== 'string') return null;
+  const trimmed = rawHost.trim();
+  if (!trimmed || /[\r\n\s/@\\]/.test(trimmed)) return null;
+  if (trimmed.startsWith('[')) {
+    const m = /^\[([^\]]+)\](?::(\d+))?$/.exec(trimmed);
+    if (!m) return null;
+    if (m[2] !== undefined) {
+      const p = Number(m[2]);
+      if (!Number.isInteger(p) || p < 1 || p > 65535) return null;
+    }
+    return { hostname: m[1].toLowerCase(), port: m[2] || null };
+  }
+  const m = /^([^:]+)(?::(\d+))?$/.exec(trimmed);
+  if (!m) return null;
+  if (m[2] !== undefined) {
+    const p = Number(m[2]);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return null;
+  }
+  return { hostname: m[1].toLowerCase(), port: m[2] || null };
+}
+
+function buildAllowedHostnames(configuredHost) {
+  const allowed = new Set(['localhost', '127.0.0.1', '::1']);
+  const norm = String(configuredHost || '').trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (norm && norm !== '0.0.0.0' && norm !== '::') {
+    allowed.add(norm);
+  }
+  return allowed;
+}
+
+function isAllowedRequestHost(req, allowedHostnames) {
+  const rawHost = req.headers.host;
+  if (rawHost === undefined) {
+    return req.httpVersionMajor === 1 && req.httpVersionMinor === 0;
+  }
+  const parsed = parseHostHeader(rawHost);
+  if (!parsed) return false;
+  return allowedHostnames.has(parsed.hostname);
+}
+
+function isAllowedSameOriginHeader(req, allowedHostnames, actualPort) {
+  const origin = req.headers.origin;
+  if (origin === undefined) return true;
+  if (typeof origin !== 'string' || !origin.trim() || origin.trim().toLowerCase() === 'null') {
+    return false;
+  }
+  let parsedOrigin;
+  try {
+    parsedOrigin = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsedOrigin.protocol !== 'http:') return false;
+  const originHost = parsedOrigin.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!allowedHostnames.has(originHost)) return false;
+  const originPort = parsedOrigin.port || '80';
+  const hostParsed = parseHostHeader(req.headers.host);
+  const expectedPort = hostParsed?.port || (actualPort ? String(actualPort) : '80');
+  if (originPort !== expectedPort) return false;
+  if (hostParsed && originHost !== hostParsed.hostname) return false;
+  return true;
+}
+
+const BLOCKED_SENSITIVE_FILENAMES = new Set([
+  'project.json',
+  'nulweld.json',
+  'nulweld.lock.json',
+]);
+
+function isBlockedDevFilePath(mountRoot, targetPath) {
+  if (!mountRoot || !targetPath) return true;
+  const rel = toPosix(path.relative(path.resolve(mountRoot), path.resolve(targetPath)));
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith('../')) return false;
+  const segments = rel.split('/').filter(Boolean);
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const lower = seg.toLowerCase();
+    // Block dotfiles & dotdirs (`.env*`, `.git`, `.nulweld`, etc.), exempting root `/.well-known/`
+    // and valid non-traversal filenames starting with `..` (e.g. `..foo.js`).
+    if (seg.startsWith('.') && !seg.startsWith('..')) {
+      if (i === 0 && lower === '.well-known') continue;
+      return true;
+    }
+  }
+  const base = segments[segments.length - 1].toLowerCase();
+  if (BLOCKED_SENSITIVE_FILENAMES.has(base)) return true;
+  if (/\.(?:pem|key|p12|pfx|jks|keystore)$/i.test(base)) return true;
+  if (/\.(?:sqlite3?|sqlite[-_][a-z0-9]+|db|db3|db[-_][a-z0-9]+)$/i.test(base)) return true;
+  return false;
+}
+
 function proxyRequest(req, res, baseProxyUrl) {
   const targetUrl = buildSafeProxyUrl(req.url || '/', baseProxyUrl);
   if (!targetUrl) {
@@ -659,44 +859,111 @@ function proxyRequest(req, res, baseProxyUrl) {
     return;
   }
 
+  const declaredLen = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_PROXY_REQUEST_BYTES) {
+    res.writeHead(413, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('413 Payload Too Large');
+    req.resume();
+    return;
+  }
+
   const transport = targetUrl.protocol === 'https:' ? https : http;
-  const origHost = req.headers.host || '';
-  const headers = { ...req.headers };
-  delete headers['x-forwarded-host'];
-  delete headers['x-forwarded-proto'];
+  const origHost = typeof req.headers.host === 'string' ? req.headers.host : '';
+  const headers = stripHopByHopHeaders(req.headers, ['x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-for']);
   headers.host = targetUrl.host;
   if (origHost) {
     headers['x-forwarded-host'] = origHost;
   }
   headers['x-forwarded-proto'] = 'http';
+  headers['x-forwarded-for'] = req.socket?.remoteAddress || '127.0.0.1';
+
+  let activeUpRes = null;
+  let aborted = false;
+
+  const failProxy = (status, message) => {
+    if (aborted) return;
+    aborted = true;
+    try { activeUpRes?.destroy(); } catch {}
+    try { upstream.destroy(); } catch {}
+    if (!res.headersSent && !res.destroyed) {
+      res.writeHead(status, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    }
+    if (!res.writableEnded && !res.destroyed) {
+      res.end(message);
+    }
+  };
+
   const upstream = transport.request(
     targetUrl,
     { method: req.method, headers },
     (upRes) => {
-      const outHeaders = { ...upRes.headers };
+      activeUpRes = upRes;
+      const contentType = String(upRes.headers['content-type'] || '').toLowerCase();
+      if (contentType.includes('text/event-stream')) {
+        upstream.setTimeout(0);
+      }
+
+      upRes.on('error', (err) => {
+        if (aborted) return;
+        aborted = true;
+        if (!res.headersSent && !res.destroyed) {
+          res.writeHead(502, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end(`Proxy response error: ${err.message}`);
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+      });
+      upRes.on('aborted', () => {
+        if (!res.writableEnded && !res.destroyed) {
+          res.destroy();
+        }
+      });
+
+      const outHeaders = stripHopByHopHeaders(upRes.headers);
       const existingLower = new Set(Object.keys(outHeaders).map((k) => k.toLowerCase()));
       for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
         if (!existingLower.has(k.toLowerCase())) {
           outHeaders[k] = v;
         }
       }
-      res.writeHead(upRes.statusCode || 502, outHeaders);
+      if (!res.headersSent && !res.destroyed) {
+        res.writeHead(upRes.statusCode || 502, outHeaders);
+      }
       upRes.pipe(res);
     },
   );
 
+  upstream.setTimeout(PROXY_UPSTREAM_TIMEOUT_MS, () => {
+    failProxy(504, '504 Gateway Timeout: Upstream proxy request timed out');
+  });
+
   upstream.on('error', (err) => {
-    if (!res.headersSent) {
-      res.writeHead(502, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
-    }
-    if (!res.writableEnded) {
-      res.end(`Proxy error: ${err.message}`);
+    failProxy(502, `Proxy error: ${err.message}`);
+  });
+
+  const tearDownUpstream = () => {
+    aborted = true;
+    try { activeUpRes?.destroy(); } catch {}
+    try { upstream.destroy(); } catch {}
+  };
+
+  req.on('error', tearDownUpstream);
+  req.on('aborted', tearDownUpstream);
+  res.on('error', tearDownUpstream);
+  res.on('close', () => {
+    if (!res.writableEnded || (activeUpRes && !activeUpRes.complete)) {
+      tearDownUpstream();
     }
   });
 
-  res.on('close', () => {
-    if (!res.writableEnded) {
-      upstream.destroy();
+  let reqBytes = 0;
+  req.on('data', (chunk) => {
+    if (aborted) return;
+    reqBytes += chunk.length;
+    if (reqBytes > MAX_PROXY_REQUEST_BYTES) {
+      req.unpipe(upstream);
+      failProxy(413, '413 Payload Too Large');
+      req.resume();
     }
   });
 
@@ -704,8 +971,8 @@ function proxyRequest(req, res, baseProxyUrl) {
 }
 
 /**
- * Raw TCP/TLS WebSocket Upgrade proxy for `/ws/*` paths with strict path-traversal,
- * origin-pinning, and CRLF header sanitization.
+ * Raw TCP/TLS WebSocket Upgrade proxy for `/ws/*` paths with strict method/upgrade/key validation,
+ * path-traversal, origin-pinning, hop-by-hop/header sanitization, and 101-gated response buffering.
  */
 function proxyWebSocketUpgrade(req, socket, head, baseProxyUrl, activeSockets) {
   const rawUrl = req.url || '/';
@@ -721,6 +988,19 @@ function proxyWebSocketUpgrade(req, socket, head, baseProxyUrl, activeSockets) {
   if (!matchesPathPrefix(targetUrl.pathname, WS_PROXY_PREFIXES)) {
     try {
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+    } catch {}
+    socket.destroy();
+    return;
+  }
+
+  const wsKey = typeof req.headers['sec-websocket-key'] === 'string' ? req.headers['sec-websocket-key'].trim() : '';
+  if (
+    req.method !== 'GET' ||
+    String(req.headers.upgrade || '').toLowerCase() !== 'websocket' ||
+    !WS_KEY_RE.test(wsKey)
+  ) {
+    try {
+      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
     } catch {}
     socket.destroy();
     return;
@@ -745,11 +1025,11 @@ function proxyWebSocketUpgrade(req, socket, head, baseProxyUrl, activeSockets) {
   activeSockets.add(upstream);
 
   let responseStarted = false;
-  upstream.once('data', () => {
-    responseStarted = true;
-  });
+  let cleanedUp = false;
 
   const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
     activeSockets.delete(socket);
     activeSockets.delete(upstream);
     if (!socket.destroyed) socket.destroy();
@@ -768,28 +1048,43 @@ function proxyWebSocketUpgrade(req, socket, head, baseProxyUrl, activeSockets) {
   });
   upstream.on('close', cleanup);
 
+  upstream.setTimeout(15000, () => {
+    if (!responseStarted && !socket.destroyed) {
+      try {
+        socket.write('HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n');
+      } catch {}
+    }
+    cleanup();
+  });
+
   const onConnect = () => {
     const reqPath = `${targetUrl.pathname}${targetUrl.search}`;
-    const lines = [`${req.method || 'GET'} ${reqPath} HTTP/1.1`];
+    const lines = [`GET ${reqPath} HTTP/1.1`];
     const rawHeaders = Array.isArray(req.rawHeaders) ? req.rawHeaders : [];
-    let hasHost = false;
     const origHost = typeof req.headers.host === 'string' ? req.headers.host : '';
+
+    const strippedHeaders = new Set([
+      ...HOP_BY_HOP_HEADERS,
+      ...parseConnectionHeaderTokens(req.headers.connection),
+      'content-length',
+      'transfer-encoding',
+      'x-forwarded-for',
+      'x-forwarded-host',
+      'x-forwarded-proto',
+      'host',
+    ]);
+
+    lines.push(`Host: ${targetUrl.host}`);
+    lines.push('Connection: Upgrade');
+    lines.push('Upgrade: websocket');
 
     for (let i = 0; i < rawHeaders.length; i += 2) {
       const name = String(rawHeaders[i] ?? '');
       const val = String(rawHeaders[i + 1] ?? '');
       if (/[\r\n]/.test(name) || /[\r\n]/.test(val) || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) continue;
       const lower = name.toLowerCase();
-      if (lower === 'x-forwarded-host' || lower === 'x-forwarded-proto') continue;
-      if (lower === 'host') {
-        lines.push(`Host: ${targetUrl.host}`);
-        hasHost = true;
-      } else {
-        lines.push(`${name}: ${val}`);
-      }
-    }
-    if (!hasHost) {
-      lines.push(`Host: ${targetUrl.host}`);
+      if (strippedHeaders.has(lower)) continue;
+      lines.push(`${name}: ${val}`);
     }
     if (origHost && !/[\r\n]/.test(origHost)) {
       lines.push(`X-Forwarded-Host: ${origHost}`);
@@ -797,12 +1092,104 @@ function proxyWebSocketUpgrade(req, socket, head, baseProxyUrl, activeSockets) {
     lines.push('X-Forwarded-Proto: http');
     lines.push('', '');
 
+    // Buffer upstream response headers until `\r\n\r\n` before forwarding `head` or piping client -> upstream
+    let respBuf = Buffer.alloc(0);
+    const onHandshakeData = (chunk) => {
+      respBuf = respBuf.length === 0 ? chunk : Buffer.concat([respBuf, chunk]);
+      const headerEnd = respBuf.indexOf('\r\n\r\n');
+      if (headerEnd === -1) {
+        if (respBuf.length > MAX_WS_UPGRADE_HEADER_BYTES) {
+          upstream.off('data', onHandshakeData);
+          if (!socket.destroyed) {
+            try {
+              socket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+            } catch {}
+          }
+          cleanup();
+        }
+        return;
+      }
+
+      upstream.off('data', onHandshakeData);
+      responseStarted = true;
+
+      const headBytes = respBuf.subarray(0, headerEnd + 4);
+      const restBytes = respBuf.subarray(headerEnd + 4);
+      const headerText = respBuf.subarray(0, headerEnd).toString('latin1');
+      const headerLines = headerText.split('\r\n');
+      const statusLine = headerLines[0] || '';
+
+      if (/^HTTP\/1\.1\s+101(?:\s|$)/i.test(statusLine)) {
+        upstream.setTimeout(0);
+        if (!socket.destroyed) {
+          socket.write(headBytes);
+          if (restBytes.length > 0) {
+            socket.write(restBytes);
+          }
+        }
+        if (head && head.length > 0 && !upstream.destroyed) {
+          upstream.write(head);
+        }
+        upstream.pipe(socket);
+        socket.pipe(upstream);
+        return;
+      }
+
+      // Non-101 upstream response: NEVER write `head` or pipe client bytes to upstream;
+      // forward upstream response cleanly to client and close both sockets.
+      let contentLength = null;
+      for (let i = 1; i < headerLines.length; i++) {
+        const colon = headerLines[i].indexOf(':');
+        if (colon === -1) continue;
+        const hName = headerLines[i].slice(0, colon).trim().toLowerCase();
+        if (hName === 'content-length') {
+          const parsedCl = Number(headerLines[i].slice(colon + 1).trim());
+          if (Number.isInteger(parsedCl) && parsedCl >= 0) {
+            contentLength = parsedCl;
+          }
+        }
+      }
+
+      if (!socket.destroyed) {
+        socket.write(headBytes);
+        if (restBytes.length > 0) {
+          socket.write(restBytes);
+        }
+      }
+
+      if (contentLength !== null && restBytes.length >= contentLength) {
+        upstream.destroy();
+        if (!socket.destroyed) {
+          socket.end(() => cleanup());
+        } else {
+          cleanup();
+        }
+        return;
+      }
+
+      upstream.setTimeout(5000, () => {
+        if (!socket.destroyed) socket.end(() => cleanup());
+        else cleanup();
+      });
+
+      let bodyBytes = restBytes.length;
+      upstream.on('data', (more) => {
+        if (!socket.destroyed) socket.write(more);
+        bodyBytes += more.length;
+        if (contentLength !== null && bodyBytes >= contentLength) {
+          upstream.destroy();
+          if (!socket.destroyed) socket.end(() => cleanup());
+          else cleanup();
+        }
+      });
+      upstream.on('end', () => {
+        if (!socket.destroyed) socket.end(() => cleanup());
+        else cleanup();
+      });
+    };
+
+    upstream.on('data', onHandshakeData);
     upstream.write(lines.join('\r\n'));
-    if (head && head.length > 0) {
-      upstream.write(head);
-    }
-    upstream.pipe(socket);
-    socket.pipe(upstream);
   };
 
   if (isSecure) {
@@ -830,28 +1217,46 @@ function proxySsrHtmlRequest(req, res, targetBaseUrl, getImports) {
     return;
   }
 
+  const declaredLen = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_PROXY_REQUEST_BYTES) {
+    if (!res.headersSent) {
+      res.writeHead(413, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    }
+    if (!res.writableEnded) {
+      res.end('413 Payload Too Large');
+    }
+    req.resume();
+    return;
+  }
+
   const client = upstreamUrl.protocol === 'https:' ? https : http;
-  const fwdHeaders = { ...req.headers };
-  const origHost = req.headers.host;
-  delete fwdHeaders['x-forwarded-host'];
-  delete fwdHeaders['x-forwarded-proto'];
+  const origHost = typeof req.headers.host === 'string' ? req.headers.host : '';
+  const fwdHeaders = stripHopByHopHeaders(req.headers, [
+    'x-forwarded-host',
+    'x-forwarded-proto',
+    'x-forwarded-for',
+    'accept-encoding',
+  ]);
   fwdHeaders.host = upstreamUrl.host;
   if (origHost) {
     fwdHeaders['x-forwarded-host'] = origHost;
   }
   fwdHeaders['x-forwarded-proto'] = 'http';
-  delete fwdHeaders['accept-encoding'];
+  fwdHeaders['x-forwarded-for'] = req.socket?.remoteAddress || '127.0.0.1';
 
   let totalBytes = 0;
   let aborted = false;
+  let activeProxyRes = null;
 
-  const sendGatewayError = (message) => {
+  const sendGatewayError = (message, status = 502) => {
     if (aborted) return;
     aborted = true;
-    if (!res.headersSent) {
-      res.writeHead(502, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    try { activeProxyRes?.destroy(); } catch {}
+    try { proxyReq.destroy(); } catch {}
+    if (!res.headersSent && !res.destroyed) {
+      res.writeHead(status, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
     }
-    if (!res.writableEnded) {
+    if (!res.writableEnded && !res.destroyed) {
       res.end(message);
     }
   };
@@ -866,6 +1271,7 @@ function proxySsrHtmlRequest(req, res, targetBaseUrl, getImports) {
       headers: fwdHeaders,
     },
     (proxyRes) => {
+      activeProxyRes = proxyRes;
       const contentType = String(proxyRes.headers['content-type'] || '');
       const status = proxyRes.statusCode || 200;
       const chunks = [];
@@ -873,13 +1279,14 @@ function proxySsrHtmlRequest(req, res, targetBaseUrl, getImports) {
       proxyRes.on('error', (err) => {
         sendGatewayError(`502 Bad Gateway (dev SSR proxy response failed: ${err.message})`);
       });
+      proxyRes.on('aborted', () => {
+        sendGatewayError('502 Bad Gateway (dev SSR proxy response aborted)');
+      });
 
       proxyRes.on('data', (c) => {
         if (aborted) return;
         totalBytes += c.length;
         if (totalBytes > MAX_SSR_PROXY_BYTES) {
-          proxyReq.destroy();
-          proxyRes.destroy();
           sendGatewayError('502 Bad Gateway (dev SSR HTML response exceeded size limit)');
           return;
         }
@@ -887,18 +1294,10 @@ function proxySsrHtmlRequest(req, res, targetBaseUrl, getImports) {
       });
 
       proxyRes.on('end', () => {
-        if (aborted || res.writableEnded) return;
+        if (aborted || res.writableEnded || res.destroyed) return;
         const rawBuf = Buffer.concat(chunks);
-        const outHeaders = {};
-        const existingLower = new Set();
-        for (const [k, v] of Object.entries(proxyRes.headers)) {
-          const lower = k.toLowerCase();
-          if (lower === 'content-length' || lower === 'transfer-encoding' || lower === 'cache-control') {
-            continue;
-          }
-          outHeaders[k] = v;
-          existingLower.add(lower);
-        }
+        const outHeaders = stripHopByHopHeaders(proxyRes.headers, ['content-length', 'cache-control']);
+        const existingLower = new Set(Object.keys(outHeaders).map((k) => k.toLowerCase()));
         for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
           if (!existingLower.has(k.toLowerCase())) {
             outHeaders[k] = v;
@@ -927,14 +1326,37 @@ function proxySsrHtmlRequest(req, res, targetBaseUrl, getImports) {
     },
   );
 
+  proxyReq.setTimeout(PROXY_UPSTREAM_TIMEOUT_MS, () => {
+    sendGatewayError('504 Gateway Timeout (dev SSR proxy timed out)', 504);
+  });
+
   proxyReq.on('error', (err) => {
     sendGatewayError(`502 Bad Gateway (dev SSR proxy to ${targetBaseUrl.origin} failed: ${err.message})`);
   });
 
+  const tearDownSsr = () => {
+    aborted = true;
+    try { activeProxyRes?.destroy(); } catch {}
+    try { proxyReq.destroy(); } catch {}
+  };
+
+  req.on('error', tearDownSsr);
+  req.on('aborted', tearDownSsr);
+  res.on('error', tearDownSsr);
   res.on('close', () => {
-    if (!res.writableEnded) {
-      aborted = true;
-      proxyReq.destroy();
+    if (!res.writableEnded || (activeProxyRes && !activeProxyRes.complete)) {
+      tearDownSsr();
+    }
+  });
+
+  let reqBytes = 0;
+  req.on('data', (chunk) => {
+    if (aborted) return;
+    reqBytes += chunk.length;
+    if (reqBytes > MAX_PROXY_REQUEST_BYTES) {
+      req.unpipe(proxyReq);
+      sendGatewayError('413 Payload Too Large', 413);
+      req.resume();
     }
   });
 
@@ -974,6 +1396,8 @@ export function createWorkspaceWatcher({
   const pendingFiles = new Set();
   // Map<normalizedPartialAbsPath, Set<entryAbsPath>>
   const scssPartialMap = new Map();
+  // Reverse index Map<normalizedEntryKey, { entryAbs: string, depKeys: Set<string> }>
+  const scssEntryToDeps = new Map();
 
   function refreshGraph() {
     try {
@@ -990,15 +1414,36 @@ export function createWorkspaceWatcher({
   }
 
   function recordScssDependencies(entryAbs, deps) {
-    if (!entryAbs || !Array.isArray(deps)) return;
+    if (!entryAbs) return;
     const normEntry = path.resolve(entryAbs);
+    const entryKey = normalizePathKey(normEntry);
+
+    // Prune stale edges previously recorded for this SCSS entry
+    const prev = scssEntryToDeps.get(entryKey);
+    if (prev) {
+      for (const oldKey of prev.depKeys) {
+        const set = scssPartialMap.get(oldKey);
+        if (set) {
+          set.delete(prev.entryAbs);
+          if (set.size === 0) scssPartialMap.delete(oldKey);
+        }
+      }
+      scssEntryToDeps.delete(entryKey);
+    }
+
+    if (!Array.isArray(deps) || deps.length === 0) return;
+    const nextDepKeys = new Set();
     for (const dep of deps) {
       if (!dep) continue;
       const key = normalizePathKey(dep);
+      nextDepKeys.add(key);
       if (!scssPartialMap.has(key)) {
         scssPartialMap.set(key, new Set());
       }
       scssPartialMap.get(key).add(normEntry);
+    }
+    if (nextDepKeys.size > 0) {
+      scssEntryToDeps.set(entryKey, { entryAbs: normEntry, depKeys: nextDepKeys });
     }
   }
 
@@ -1185,7 +1630,37 @@ export function createWorkspaceWatcher({
     return [...entries];
   }
 
-  function validateChangedFiles(absFiles, affectedFrontends) {
+  async function readFileForValidation(filePath, maxRetries = 4) {
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        return { ok: true, content: fs.readFileSync(filePath, 'utf8') };
+      } catch (err) {
+        const code = err?.code;
+        if (code === 'ENOENT') {
+          return { ok: false, missing: true };
+        }
+        if ((code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') && attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, 25 * (attempt + 1)));
+          continue;
+        }
+        throw err;
+      }
+    }
+    return { ok: false, missing: true };
+  }
+
+  function resolveCompileRootForFile(filePath, affectedFrontends) {
+    for (const fe of affectedFrontends) {
+      if (fe.appDir && isPathInside(fe.appDir, filePath)) return fe.appDir;
+      if (fe.libsDir && isPathInside(fe.libsDir, filePath)) return fe.libsDir;
+      if (fe.packagesDir && isPathInside(fe.packagesDir, filePath)) return fe.packagesDir;
+    }
+    if (workspace?.libsDir && isPathInside(workspace.libsDir, filePath)) return workspace.libsDir;
+    if (workspace?.packagesDir && isPathInside(workspace.packagesDir, filePath)) return workspace.packagesDir;
+    return path.dirname(filePath);
+  }
+
+  async function validateChangedFiles(absFiles, affectedFrontends) {
     // Map<frontend, Set<webCssPath>>
     const cssTargetsByFrontend = new Map();
     const validatedRelFiles = new Set();
@@ -1194,6 +1669,7 @@ export function createWorkspaceWatcher({
     }
 
     for (const absFile of absFiles) {
+      if (closed) break;
       if (!fs.existsSync(absFile)) continue;
       let stat;
       try {
@@ -1212,11 +1688,12 @@ export function createWorkspaceWatcher({
       if (ext === '.scss') {
         const entries = findScssEntriesForFile(absFile, affectedFrontends);
         for (const entryPath of entries) {
-          const entryFe = affectedFrontends.find((fe) => isPathInside(fe.appDir, entryPath));
-          const compileRoot = entryFe?.appDir || path.dirname(entryPath);
+          if (closed) break;
+          const compileRoot = resolveCompileRootForFile(entryPath, affectedFrontends);
           try {
-            const raw = fs.readFileSync(entryPath, 'utf8');
-            const { dependencies } = compileScss(raw, entryPath, { rootDir: compileRoot });
+            const readRes = await readFileForValidation(entryPath);
+            if (readRes.missing) continue;
+            const { dependencies } = compileScss(readRes.content, entryPath, { rootDir: compileRoot });
             recordScssDependencies(entryPath, dependencies);
             validatedRelFiles.add(relDisplay);
             validatedRelFiles.add(toPosix(path.relative(rootDir, entryPath)));
@@ -1259,11 +1736,12 @@ export function createWorkspaceWatcher({
           continue;
         }
         try {
-          const raw = fs.readFileSync(absFile, 'utf8');
+          const readRes = await readFileForValidation(absFile);
+          if (readRes.missing) continue;
           if (ext === '.tsx' || ext === '.jsx') {
-            compileTsx(raw, absFile);
+            compileTsx(readRes.content, absFile);
           } else {
-            compileTs(raw, absFile);
+            compileTs(readRes.content, absFile);
           }
           validatedRelFiles.add(relDisplay);
         } catch (err) {
@@ -1331,7 +1809,8 @@ export function createWorkspaceWatcher({
     }
 
     // Compile-on-save validation before restarting/reloading
-    const validation = validateChangedFiles(absFiles, impact.affectedFrontends);
+    const validation = await validateChangedFiles(absFiles, impact.affectedFrontends);
+    if (closed) return;
     if (!validation.ok) {
       if (typeof onEvent === 'function') {
         onEvent({ type: 'compile-error', files: relFiles, error: validation.error, impact });
@@ -1352,12 +1831,14 @@ export function createWorkspaceWatcher({
           }
           try {
             const res = await be.restart(primaryFile, { waitForReady: true });
+            if (closed) return;
             if (!silent) {
               process.stdout.write(
                 `${pref.formatLine(beName, `${c.green(GLYPHS.ok)} ready ${c.dim(`in ${formatDuration(res?.durationMs || 0)}`)}`)}\n`,
               );
             }
           } catch (err) {
+            if (closed) return;
             const stderrText = (err?.stderr || be.getLastErrorOutput?.() || '').trim();
             const entryRel = toPosix(path.relative(rootDir, be.entry));
             const frameInput = stderrText
@@ -1389,6 +1870,8 @@ export function createWorkspaceWatcher({
         }),
       );
     }
+
+    if (closed) return;
 
     if (failedBackends.length > 0) {
       if (typeof onEvent === 'function') {
@@ -1515,13 +1998,16 @@ export function createWorkspaceWatcher({
       }
     }
 
-    // Watch root `nulweld.json` for import map / workspace changes
+    // Watch rootDir non-recursively for `nulweld.json` changes so atomic save-and-rename editors keep firing
     const rootCfg = path.join(rootDir, 'nulweld.json');
-    if (fs.existsSync(rootCfg)) {
+    if (fs.existsSync(rootDir)) {
       try {
-        const w = fs.watch(rootCfg, () => {
+        const w = fs.watch(rootDir, { recursive: false }, (_eventType, filename) => {
           if (closed) return;
-          scheduleChange(rootCfg);
+          const base = filename ? path.basename(String(filename)).toLowerCase() : '';
+          if (base === 'nulweld.json' || (!base && fs.existsSync(rootCfg))) {
+            scheduleChange(rootCfg);
+          }
         });
         w.on('error', () => {});
         watchers.push(w);
@@ -1770,6 +2256,9 @@ export async function startDevServer({
   const sseClients = new Set();
   const activeErrors = new Map(); // normalizedFileKey -> structuredError
   const scssDepMap = new Map();
+  const scssEntryToDeps = new Map();
+  const allowedHostnames = buildAllowedHostnames(host);
+  let actualPort = validatedPort;
 
   function getLatestActiveError() {
     let latest = null;
@@ -1779,7 +2268,11 @@ export async function startDevServer({
 
   function writeSseEvent(eventName, payload) {
     const chunk = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
-    for (const client of sseClients) {
+    for (const client of [...sseClients]) {
+      if (client.destroyed || client.writableEnded || client.writableFinished) {
+        sseClients.delete(client);
+        continue;
+      }
       try {
         client.write(chunk);
       } catch {
@@ -1833,13 +2326,31 @@ export async function startDevServer({
   }
 
   function recordScssDeps(entryAbs, deps) {
-    if (!entryAbs || !Array.isArray(deps)) return;
+    if (!entryAbs) return;
     const normEntry = path.resolve(entryAbs);
+    const entryKey = normalizePathKey(normEntry);
+    const prev = scssEntryToDeps.get(entryKey);
+    if (prev) {
+      for (const oldKey of prev.depKeys) {
+        const set = scssDepMap.get(oldKey);
+        if (set) {
+          set.delete(prev.entryAbs);
+          if (set.size === 0) scssDepMap.delete(oldKey);
+        }
+      }
+      scssEntryToDeps.delete(entryKey);
+    }
+    if (!Array.isArray(deps) || deps.length === 0) return;
+    const nextDepKeys = new Set();
     for (const dep of deps) {
       if (!dep) continue;
       const key = normalizePathKey(dep);
+      nextDepKeys.add(key);
       if (!scssDepMap.has(key)) scssDepMap.set(key, new Set());
       scssDepMap.get(key).add(normEntry);
+    }
+    if (nextDepKeys.size > 0) {
+      scssEntryToDeps.set(entryKey, { entryAbs: normEntry, depKeys: nextDepKeys });
     }
   }
 
@@ -1858,7 +2369,11 @@ export async function startDevServer({
   }
 
   const heartbeat = setInterval(() => {
-    for (const client of sseClients) {
+    for (const client of [...sseClients]) {
+      if (client.destroyed || client.writableEnded || client.writableFinished) {
+        sseClients.delete(client);
+        continue;
+      }
       try {
         client.write(': ping\n\n');
       } catch {
@@ -1891,6 +2406,9 @@ export async function startDevServer({
     if (safe === null) {
       return { status: 'forbidden', path: null };
     }
+    if (isBlockedDevFilePath(mountRoot, safe)) {
+      return { status: 'forbidden', path: null };
+    }
     if (fs.existsSync(safe)) {
       let stat;
       try {
@@ -1909,6 +2427,9 @@ export async function startDevServer({
   }
 
   function sendFile(req, res, filePath, mountRoot) {
+    if (isBlockedDevFilePath(mountRoot, filePath)) {
+      throw new Error('Forbidden: access to sensitive or hidden file is not allowed');
+    }
     let realRoot;
     let realFile;
     try {
@@ -1919,6 +2440,9 @@ export async function startDevServer({
     }
     if (!isPathInside(realRoot, realFile)) {
       throw new Error('Forbidden: symlink escapes root directory');
+    }
+    if (isBlockedDevFilePath(realRoot, realFile)) {
+      throw new Error('Forbidden: access to sensitive or hidden file is not allowed');
     }
     const stat = fs.statSync(realFile);
     if (!stat.isFile()) {
@@ -2029,6 +2553,13 @@ export async function startDevServer({
   }
 
   const server = http.createServer((req, res) => {
+    // DNS rebinding guard: enforce Host allowlist
+    if (!isAllowedRequestHost(req, allowedHostnames)) {
+      res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('403 Forbidden: Invalid Host header');
+      return;
+    }
+
     const rawUrl = req.url || '/';
 
     if (!rawUrl.startsWith('/') || rawUrl.startsWith('//') || hasUnsafeRawPath(rawUrl)) {
@@ -2049,19 +2580,36 @@ export async function startDevServer({
 
     // SSE live-reload, CSS hot-swap, and error-overlay endpoint
     if (pathname === '/__nulweld_hmr') {
+      if (req.method !== 'GET') {
+        res.writeHead(405, { ...SECURITY_HEADERS, Allow: 'GET', 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('405 Method Not Allowed');
+        return;
+      }
+      if (!isAllowedSameOriginHeader(req, allowedHostnames, actualPort)) {
+        res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('403 Forbidden: Cross-origin HMR stream blocked');
+        return;
+      }
       res.writeHead(200, {
         ...SECURITY_HEADERS,
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
         Connection: 'keep-alive',
       });
-      res.write(': connected\n\n');
-      const currentErr = getLatestActiveError();
-      if (currentErr) {
-        res.write(`event: error\ndata: ${JSON.stringify(currentErr)}\n\n`);
+      const removeClient = () => sseClients.delete(res);
+      req.on('close', removeClient);
+      res.on('close', removeClient);
+      res.on('error', removeClient);
+      try {
+        res.write(': connected\n\n');
+        const currentErr = getLatestActiveError();
+        if (currentErr) {
+          res.write(`event: error\ndata: ${JSON.stringify(currentErr)}\n\n`);
+        }
+        sseClients.add(res);
+      } catch {
+        sseClients.delete(res);
       }
-      sseClients.add(res);
-      req.on('close', () => sseClients.delete(res));
       return;
     }
 
@@ -2106,6 +2654,7 @@ export async function startDevServer({
     let isLibsMount = false;
     let libsWsState = null;
     let activeMountRoot = appDir;
+    let extraCandidates = []; // [{ path, root }] for secondary mount fallback (e.g. rootVendorDir)
 
     if (pathname.startsWith('/__npm/')) {
       isSpecialMount = true;
@@ -2116,12 +2665,17 @@ export async function startDevServer({
         res.end('404 Not Found');
         return;
       }
+      if (isBlockedDevFilePath(activeMountRoot, resolved)) {
+        res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('403 Forbidden');
+        return;
+      }
     } else if (pathname.startsWith('/packages/')) {
       isSpecialMount = true;
       activeMountRoot = packagesDir;
       const subPath = pathname.slice('/packages'.length);
       resolved = resolveSafePath(packagesDir, subPath);
-      if (resolved === null) {
+      if (resolved === null || isBlockedDevFilePath(packagesDir, resolved)) {
         res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('403 Forbidden');
         return;
@@ -2132,7 +2686,7 @@ export async function startDevServer({
       activeMountRoot = libsDir;
       const subPath = pathname.slice('/libs'.length);
       resolved = resolveSafePath(libsDir, subPath);
-      if (resolved === null) {
+      if (resolved === null || isBlockedDevFilePath(libsDir, resolved)) {
         res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('403 Forbidden');
         return;
@@ -2146,24 +2700,49 @@ export async function startDevServer({
     } else if (pathname.startsWith('/vendor/')) {
       isSpecialMount = true;
       const subPath = pathname.slice('/vendor'.length);
+      const appVendorExists = fs.existsSync(appVendorDir);
+      const rootVendorExists = fs.existsSync(rootVendorDir);
       const fromApp = resolveSafePath(appVendorDir, subPath);
       const fromRoot = resolveSafePath(rootVendorDir, subPath);
-      if (fromApp === null && fromRoot === null) {
+      if (
+        (appVendorExists && fromApp === null) ||
+        (rootVendorExists && fromRoot === null) ||
+        (fromApp === null && fromRoot === null)
+      ) {
         res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('403 Forbidden');
         return;
       }
-      if (fromApp && fs.existsSync(fromApp) && fs.statSync(fromApp).isFile()) {
-        resolved = fromApp;
-        activeMountRoot = appVendorDir;
-      } else if (fromRoot && fs.existsSync(fromRoot) && fs.statSync(fromRoot).isFile()) {
-        resolved = fromRoot;
-        activeMountRoot = rootVendorDir;
+      if (
+        (fromApp && isBlockedDevFilePath(appVendorDir, fromApp)) ||
+        (fromRoot && isBlockedDevFilePath(rootVendorDir, fromRoot))
+      ) {
+        res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('403 Forbidden');
+        return;
+      }
+      const vendorMounts = [];
+      if (appVendorExists && fromApp) {
+        vendorMounts.push({ path: fromApp, root: appVendorDir });
+      }
+      if (rootVendorExists && fromRoot && normalizePathKey(rootVendorDir) !== normalizePathKey(appVendorDir)) {
+        vendorMounts.push({ path: fromRoot, root: rootVendorDir });
+      }
+      if (vendorMounts.length > 0) {
+        const directHit = vendorMounts.find((m) => fs.existsSync(m.path) && fs.statSync(m.path).isFile());
+        if (directHit) {
+          resolved = directHit.path;
+          activeMountRoot = directHit.root;
+        } else {
+          resolved = vendorMounts[0].path;
+          activeMountRoot = vendorMounts[0].root;
+          extraCandidates = vendorMounts.slice(1);
+        }
       }
     } else {
       activeMountRoot = appDir;
       resolved = resolveSafePath(appDir, pathname);
-      if (resolved === null) {
+      if (resolved === null || isBlockedDevFilePath(appDir, resolved)) {
         res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('403 Forbidden');
         return;
@@ -2171,55 +2750,62 @@ export async function startDevServer({
     }
 
     const fallbackOpts = { isLibsMount, wsState: libsWsState };
+    const candidateMounts = resolved ? [{ path: resolved, root: activeMountRoot }, ...extraCandidates] : [];
     try {
-      if (resolved && fs.existsSync(resolved)) {
-        const stat = fs.statSync(resolved);
-        if (stat.isFile()) {
-          sendFile(req, res, resolved, activeMountRoot);
-          return;
-        }
-        if (stat.isDirectory()) {
-          const check = validateFallbackCandidate(activeMountRoot, path.join(resolved, 'index.html'), fallbackOpts);
-          if (check.status === 'forbidden') {
-            res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
-            res.end('403 Forbidden');
+      for (const cand of candidateMounts) {
+        if (fs.existsSync(cand.path)) {
+          const stat = fs.statSync(cand.path);
+          if (stat.isFile()) {
+            sendFile(req, res, cand.path, cand.root);
             return;
           }
-          if (check.status === 'ok') {
-            sendFile(req, res, check.path, activeMountRoot);
-            return;
+          if (stat.isDirectory()) {
+            const check = validateFallbackCandidate(cand.root, path.join(cand.path, 'index.html'), fallbackOpts);
+            if (check.status === 'forbidden') {
+              res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+              res.end('403 Forbidden');
+              return;
+            }
+            if (check.status === 'ok') {
+              sendFile(req, res, check.path, cand.root);
+              return;
+            }
           }
         }
       }
 
       if (resolved && resolved.endsWith('.js')) {
-        const stem = resolved.slice(0, -3);
-        for (const ext of ['.tsx', '.ts']) {
-          const check = validateFallbackCandidate(activeMountRoot, stem + ext, fallbackOpts);
-          if (check.status === 'forbidden') {
-            res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
-            res.end('403 Forbidden');
-            return;
-          }
-          if (check.status === 'ok') {
-            sendFile(req, res, check.path, activeMountRoot);
-            return;
+        for (const cand of candidateMounts) {
+          const stem = cand.path.slice(0, -3);
+          for (const ext of ['.tsx', '.ts']) {
+            const check = validateFallbackCandidate(cand.root, stem + ext, fallbackOpts);
+            if (check.status === 'forbidden') {
+              res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+              res.end('403 Forbidden');
+              return;
+            }
+            if (check.status === 'ok') {
+              sendFile(req, res, check.path, cand.root);
+              return;
+            }
           }
         }
       }
 
       if (resolved && resolved.endsWith('.css')) {
-        const scssCandidate = resolved.slice(0, -4) + '.scss';
-        if (!isScssPartialPath(scssCandidate)) {
-          const check = validateFallbackCandidate(activeMountRoot, scssCandidate, fallbackOpts);
-          if (check.status === 'forbidden') {
-            res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
-            res.end('403 Forbidden');
-            return;
-          }
-          if (check.status === 'ok') {
-            sendFile(req, res, check.path, activeMountRoot);
-            return;
+        for (const cand of candidateMounts) {
+          const scssCandidate = cand.path.slice(0, -4) + '.scss';
+          if (!isScssPartialPath(scssCandidate)) {
+            const check = validateFallbackCandidate(cand.root, scssCandidate, fallbackOpts);
+            if (check.status === 'forbidden') {
+              res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+              res.end('403 Forbidden');
+              return;
+            }
+            if (check.status === 'ok') {
+              sendFile(req, res, check.path, cand.root);
+              return;
+            }
           }
         }
       }
@@ -2227,16 +2813,18 @@ export async function startDevServer({
       const acceptHeader = String(req.headers.accept || '');
       const wantsHtml = acceptHeader.includes('text/html') && req.headers['sec-fetch-dest'] !== 'script';
       if (resolved && path.extname(pathname) === '' && !wantsHtml) {
-        for (const ext of ['.tsx', '.ts', '.js', '.mjs']) {
-          const check = validateFallbackCandidate(activeMountRoot, resolved + ext, fallbackOpts);
-          if (check.status === 'forbidden') {
-            res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
-            res.end('403 Forbidden');
-            return;
-          }
-          if (check.status === 'ok') {
-            sendFile(req, res, check.path, activeMountRoot);
-            return;
+        for (const cand of candidateMounts) {
+          for (const ext of ['.tsx', '.ts', '.js', '.mjs']) {
+            const check = validateFallbackCandidate(cand.root, cand.path + ext, fallbackOpts);
+            if (check.status === 'forbidden') {
+              res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+              res.end('403 Forbidden');
+              return;
+            }
+            if (check.status === 'ok') {
+              sendFile(req, res, check.path, cand.root);
+              return;
+            }
           }
         }
       }
@@ -2265,6 +2853,20 @@ export async function startDevServer({
   });
 
   server.on('upgrade', (req, socket, head) => {
+    if (!isAllowedRequestHost(req, allowedHostnames)) {
+      try {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      } catch {}
+      socket.destroy();
+      return;
+    }
+    if (!isAllowedSameOriginHeader(req, allowedHostnames, actualPort)) {
+      try {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      } catch {}
+      socket.destroy();
+      return;
+    }
     if (!proxyBaseUrl) {
       try {
         socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
@@ -2281,6 +2883,8 @@ export async function startDevServer({
       server.once('error', onError);
       server.listen(validatedPort, host, () => {
         server.off('error', onError);
+        const listeningAddr = server.address();
+        actualPort = typeof listeningAddr === 'object' && listeningAddr ? listeningAddr.port : validatedPort;
         resolve();
       });
     });
@@ -2290,8 +2894,6 @@ export async function startDevServer({
     throw err;
   }
 
-  const addr = server.address();
-  const actualPort = typeof addr === 'object' && addr ? addr.port : validatedPort;
   const url = `http://${formatHostForUrl(host)}:${actualPort}`;
 
   const handle = {

@@ -92,6 +92,7 @@ function syncParamTypesMeta(target) {
   const ctor = resolveMetaTarget(target);
   if (
     ctor &&
+    Object.prototype.hasOwnProperty.call(ctor, '__nulweldParamTypes') &&
     Array.isArray(ctor.__nulweldParamTypes) &&
     !getOwnMeta(ctor, PARAM_TYPES_META)
   ) {
@@ -257,14 +258,34 @@ function ensureSignalStore(instance) {
 
 /**
  * Upgrade a single `@Signal()` property on `instance` into a per-instance fine-grained
- * Resolve signal backed by getter/setter (idempotent).
+ * Resolve signal backed by getter/setter (idempotent; restores reactivity when a subclass
+ * field initializer overwrites an inherited signal accessor with a plain data descriptor).
  * @param {any} instance
  * @param {string | symbol} key
  * @param {{ hasDefault: boolean, defaultValue: any }} entry
+ * @returns {boolean} True if the field was newly upgraded or restored from a data descriptor.
  */
 function upgradeSignalField(instance, key, entry) {
   const store = ensureSignalStore(instance);
-  if (store.has(key)) return;
+  if (store.has(key)) {
+    const desc = Object.getOwnPropertyDescriptor(instance, key);
+    if (desc && 'value' in desc) {
+      const existingSig = store.get(key);
+      existingSig.value = desc.value;
+      Object.defineProperty(instance, key, {
+        get() {
+          return existingSig.value;
+        },
+        set(next) {
+          existingSig.value = next;
+        },
+        enumerable: true,
+        configurable: true,
+      });
+      return true;
+    }
+    return false;
+  }
 
   let initialValue;
   if (Object.prototype.hasOwnProperty.call(instance, key)) {
@@ -286,6 +307,7 @@ function upgradeSignalField(instance, key, entry) {
     enumerable: true,
     configurable: true,
   });
+  return true;
 }
 
 /**
@@ -293,13 +315,43 @@ function upgradeSignalField(instance, key, entry) {
  * when called inside a class decorator wrapper right after `super()`).
  * @param {any} instance
  * @param {any} targetCtor
+ * @param {boolean} [invalidateComputeds=true]
+ * @returns {boolean}
  */
-function initOwnSignals(instance, targetCtor) {
+function initOwnSignals(instance, targetCtor, invalidateComputeds = true) {
   const ownMap = getOwnMeta(targetCtor, SIGNALS_META);
-  if (!ownMap || ownMap.size === 0) return;
+  if (!ownMap || ownMap.size === 0) return false;
+  let upgraded = false;
   for (const [key, entry] of ownMap) {
-    upgradeSignalField(instance, key, entry);
+    if (upgradeSignalField(instance, key, entry)) {
+      upgraded = true;
+    }
   }
+  if (upgraded && invalidateComputeds) {
+    invalidateInstanceComputeds(instance);
+  }
+  return upgraded;
+}
+
+/**
+ * Upgrade all `@Signal()` fields along `targetCtor`'s constructor chain (base -> `targetCtor`)
+ * and invalidate any `@Computed()` caches that may have been evaluated before signal upgrade.
+ * @param {any} instance
+ * @param {any} targetCtor
+ * @returns {boolean}
+ */
+function initSignalsUpTo(instance, targetCtor) {
+  const chain = getConstructorChain(targetCtor);
+  let upgraded = false;
+  for (let i = 0; i < chain.length; i++) {
+    if (initOwnSignals(instance, chain[i], false)) {
+      upgraded = true;
+    }
+  }
+  if (upgraded) {
+    invalidateInstanceComputeds(instance);
+  }
+  return upgraded;
 }
 
 /**
@@ -309,11 +361,7 @@ function initOwnSignals(instance, targetCtor) {
  */
 export function initInstanceSignals(instance) {
   if (!instance || typeof instance !== 'object') return;
-  const ctor = instance.constructor;
-  const chain = getConstructorChain(ctor);
-  for (let i = 0; i < chain.length; i++) {
-    initOwnSignals(instance, chain[i]);
-  }
+  initSignalsUpTo(instance, instance.constructor);
 }
 
 /**
@@ -581,17 +629,38 @@ export function getInjectMetadata(ctor) {
 }
 
 /**
- * Read constructor parameter type tokens emitted by `decorator-compiler.mjs`.
+ * Read constructor parameter type tokens emitted by `decorator-compiler.mjs`,
+ * resetting inherited parameter types whenever a subclass declares its own constructor.
  * @param {any} ctor
  * @returns {any[]}
  */
 export function getParamTypesMetadata(ctor) {
   if (!ctor) return [];
-  const own = getOwnMeta(ctor, PARAM_TYPES_META);
-  if (Array.isArray(own)) return own;
-  if (Array.isArray(ctor.__nulweldParamTypes)) return ctor.__nulweldParamTypes;
-  if (Array.isArray(ctor[PARAM_TYPES_META])) return ctor[PARAM_TYPES_META];
-  return [];
+  /** @type {any[]} */
+  let paramTypes = [];
+  const chain = getConstructorChain(ctor);
+  for (let i = 0; i < chain.length; i++) {
+    const cls = chain[i];
+    const isWrapped = Boolean(getOwnMeta(cls, WRAPPED_CLASS));
+    const ownMeta = getOwnMeta(cls, PARAM_TYPES_META);
+    const ownStatic =
+      Object.prototype.hasOwnProperty.call(cls, '__nulweldParamTypes') &&
+      Array.isArray(cls.__nulweldParamTypes)
+        ? cls.__nulweldParamTypes
+        : undefined;
+    const ownTypes = Array.isArray(ownMeta) ? ownMeta : ownStatic;
+    const ownInject = getOwnMeta(cls, INJECT_META);
+    const hasOwnParamsMeta = Boolean(
+      ownInject && typeof ownInject === 'object' && ownInject.params && Object.keys(ownInject.params).length > 0,
+    );
+    if (i > 0 && !isWrapped && (ownTypes !== undefined || hasOwnParamsMeta || hasExplicitClassConstructor(cls))) {
+      paramTypes = [];
+    }
+    if (ownTypes !== undefined) {
+      paramTypes = ownTypes;
+    }
+  }
+  return paramTypes;
 }
 
 /**
@@ -612,14 +681,13 @@ export function isInjectable(value) {
 function wrapClassForSignals(Target) {
   if (typeof Target !== 'function') return Target;
   if (getOwnMeta(Target, WRAPPED_CLASS)) return Target;
-  const ownSignals = getOwnMeta(Target, SIGNALS_META);
-  if (!ownSignals || ownSignals.size === 0) return Target;
+  if (getSignalsMeta(Target).size === 0) return Target;
 
   class ReactiveWrapped extends Target {
     /** @param {...any} args */
     constructor(...args) {
       super(...args);
-      initOwnSignals(this, Target);
+      initSignalsUpTo(this, Target);
     }
   }
 
@@ -638,7 +706,10 @@ function wrapClassForSignals(Target) {
       setOwnMeta(ReactiveWrapped, sym, val);
     }
   }
-  if (Array.isArray(Target.__nulweldParamTypes)) {
+  if (
+    Object.prototype.hasOwnProperty.call(Target, '__nulweldParamTypes') &&
+    Array.isArray(Target.__nulweldParamTypes)
+  ) {
     Object.defineProperty(ReactiveWrapped, '__nulweldParamTypes', {
       value: Target.__nulweldParamTypes,
       writable: true,

@@ -362,4 +362,108 @@ describe('renderToString — SSR & XSS security', () => {
     assert.equal(domContainer.firstChild.style.getPropertyValue('background-image'), '');
     assert.equal(domContainer.firstChild.style.getPropertyValue('width'), '');
   });
+
+  it('HTML-escapes <style>/<script> inside SVG/MathML foreign content while keeping raw text inside HTML integration points', () => {
+    // 1. Inside <svg>, <style> and <script> must HTML-escape <, >, & to prevent foreign-content XSS
+    const svgStyleSsr = renderToString(
+      h('svg', null, h('style', null, 'a > b { color: red; } <img src=x onerror=alert(1)> & "q"')),
+    );
+    assert.ok(!svgStyleSsr.includes('<img'), 'SVG <style> must not emit raw HTML tags');
+    assert.ok(svgStyleSsr.includes('&lt;img src=x onerror=alert(1)&gt;'));
+    assert.ok(svgStyleSsr.includes('a &gt; b'));
+    assert.ok(svgStyleSsr.includes('&amp;'));
+
+    const svgScriptSsr = renderToString(
+      h('svg', null, h('g', null, h('script', null, 'if (a < b && c > d) { alert("</script><img src=x>"); }'))),
+    );
+    assert.ok(!svgScriptSsr.includes('<img'), 'nested SVG <script> must escape raw tags');
+    assert.ok(svgScriptSsr.includes('a &lt; b &amp;&amp; c &gt; d'));
+
+    const mathStyleSsr = renderToString(
+      h('math', null, h('style', null, '<script>alert(1)</script>')),
+    );
+    assert.ok(!mathStyleSsr.includes('<script>'), 'MathML <style> must escape raw <script>');
+    assert.ok(mathStyleSsr.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+
+    // 2. HTML integration points (<foreignObject> and MathML mi/mo/mn/ms/mtext/annotation-xml) reset to HTML raw text mode
+    const foStyleSsr = renderToString(
+      h('svg', null, h('foreignObject', null, h('style', null, '.a > .b { content: "</style>"; }'))),
+    );
+    assert.equal(
+      foStyleSsr,
+      '<svg><foreignObject><style>.a > .b { content: "<\\/style>"; }</style></foreignObject></svg>',
+    );
+
+    for (const integrationTag of ['mi', 'mo', 'mn', 'ms', 'mtext', 'annotation-xml']) {
+      const mathIntegrationSsr = renderToString(
+        h('math', null, h(integrationTag, null, h('style', null, '.a > .b { content: "</style>"; }'))),
+      );
+      assert.equal(
+        mathIntegrationSsr,
+        `<math><${integrationTag}><style>.a > .b { content: "<\\/style>"; }</style></${integrationTag}></math>`,
+      );
+    }
+
+    // 3. Re-entering <svg> inside <foreignObject> restores foreign-content escaping
+    const nestedSvgSsr = renderToString(
+      h('svg', null, h('foreignObject', null, h('svg', null, h('style', null, '<img src=x>')))),
+    );
+    assert.equal(
+      nestedSvgSsr,
+      '<svg><foreignObject><svg><style>&lt;img src=x&gt;</style></svg></foreignObject></svg>',
+    );
+  });
+
+  it('blocks image-set(), -webkit-image-set(), image(), src(), behavior:, and -moz-binding: in SSR and DOM styles', () => {
+    const badStyles = [
+      { backgroundImage: 'image-set("https://evil.test/x.png" 1x)', color: 'red' },
+      { backgroundImage: '-webkit-image-set("https://evil.test/x.png" 1x)', color: 'red' },
+      { backgroundImage: 'image("https://evil.test/x.png")', color: 'red' },
+      { backgroundImage: 'src("https://evil.test/x.png")', color: 'red' },
+      { '--x': 'behavior: #default#time2', color: 'red' },
+      { '--y': '-moz-binding: #xbl', color: 'red' },
+      { behavior: '#default#VML', MozBinding: '#xbl', color: 'red' },
+    ];
+
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    for (const styleObj of badStyles) {
+      const ssr = renderToString(h('div', { style: styleObj }, 'ok'));
+      assert.equal(ssr, '<div style="color:red">ok</div>', `SSR leaked unsafe CSS for ${JSON.stringify(styleObj)}`);
+
+      render(h('div', { style: styleObj }, 'ok'), container);
+      const el = container.firstChild;
+      assert.equal(el.style.getPropertyValue('color'), 'red');
+      assert.equal(el.style.getPropertyValue('background-image'), '');
+      assert.equal(el.style.getPropertyValue('--x'), '');
+      assert.equal(el.style.getPropertyValue('--y'), '');
+      assert.equal(el.style.getPropertyValue('behavior'), '');
+      assert.equal(el.style.getPropertyValue('-moz-binding'), '');
+    }
+
+    const badStr =
+      'color: blue; background-image: image-set("https://evil.test/a.png" 1x); list-style-image: -webkit-image-set("x" 1x); content: image("x"); mask-image: src("x"); behavior: #default#time2; -moz-binding: #xbl; --v: behavior: x; padding: 4px';
+    assert.equal(renderToString(h('div', { style: badStr }, 's')), '<div style="color:blue;padding:4px">s</div>');
+    render(h('div', { style: badStr }, 's'), container);
+    assert.equal(container.firstChild.getAttribute('style'), 'color:blue;padding:4px');
+  });
+
+  it('serializes boolean aria-*, draggable, spellcheck, and contenteditable as "true"/"false" in SSR', () => {
+    const out = renderToString(
+      h('div', {
+        'aria-hidden': true,
+        'aria-expanded': false,
+        'aria-label': null,
+        draggable: false,
+        spellcheck: true,
+        contentEditable: false,
+        disabled: false,
+      }),
+    );
+    assert.equal(
+      out,
+      '<div aria-hidden="true" aria-expanded="false" draggable="false" spellcheck="true" contenteditable="false"></div>',
+    );
+  });
 });

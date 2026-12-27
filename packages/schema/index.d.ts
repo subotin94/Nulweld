@@ -363,6 +363,7 @@ export class NumberSchema<Input = number> extends BaseSchema<number, Input> {
   negative(message?: string): NumberSchema<Input>;
   nonpositive(message?: string): NumberSchema<Input>;
   finite(message?: string): NumberSchema<Input>;
+  allowInfinity(): NumberSchema<Input>;
   multipleOf(step: number, message?: string): NumberSchema<Input>;
 }
 
@@ -750,12 +751,12 @@ export class ClassObjectSchema<T = Record<string, any>> extends ObjectSchema<any
   strict(): ClassObjectSchema<T>;
   strip(): ClassObjectSchema<T>;
   passthrough(): ClassObjectSchema<T>;
-  partial(keysOrMask?: readonly string[] | Record<string, boolean>): ObjectSchema<any>;
-  required(keysOrMask?: readonly string[] | Record<string, boolean>): ObjectSchema<any>;
-  pick(keysOrMask: readonly string[] | Record<string, boolean>): ObjectSchema<any>;
-  omit(keysOrMask: readonly string[] | Record<string, boolean>): ObjectSchema<any>;
-  extend<Extra extends ObjectShape>(extraShape: Extra): ObjectSchema<any>;
-  merge<Other extends ObjectShape>(other: ObjectSchema<Other>): ObjectSchema<any>;
+  partial(keysOrMask?: readonly string[] | Record<string, boolean>): ClassObjectSchema<Partial<T>>;
+  required(keysOrMask?: readonly string[] | Record<string, boolean>): ClassObjectSchema<Required<T>>;
+  pick(keysOrMask: readonly string[] | Record<string, boolean>): ClassObjectSchema<Partial<T>>;
+  omit(keysOrMask: readonly string[] | Record<string, boolean>): ClassObjectSchema<Partial<T>>;
+  extend<Extra extends ObjectShape>(extraShape: Extra): ClassObjectSchema<T & ObjectOutput<Extra>>;
+  merge<Other extends ObjectShape>(other: ObjectSchema<Other>): ClassObjectSchema<T & ObjectOutput<Other>>;
   keyof(): EnumSchema<string>;
 }
 
@@ -856,19 +857,19 @@ export function Transform(
   options?: TransformDecoratorOptions,
 ): PropertyDecorator;
 
-export function Trim(options?: ValidationDecoratorOptions): PropertyDecorator;
+export function Trim(options?: TransformDecoratorOptions): PropertyDecorator;
 export function Trim(target: object, propertyKey: string | symbol): void;
 
-export function ToLowerCase(options?: ValidationDecoratorOptions): PropertyDecorator;
+export function ToLowerCase(options?: TransformDecoratorOptions): PropertyDecorator;
 export function ToLowerCase(target: object, propertyKey: string | symbol): void;
 
-export function ToNumber(options?: ValidationDecoratorOptions): PropertyDecorator;
+export function ToNumber(options?: TransformDecoratorOptions): PropertyDecorator;
 export function ToNumber(target: object, propertyKey: string | symbol): void;
 
-export function ToBoolean(options?: ValidationDecoratorOptions): PropertyDecorator;
+export function ToBoolean(options?: TransformDecoratorOptions): PropertyDecorator;
 export function ToBoolean(target: object, propertyKey: string | symbol): void;
 
-export function ToDate(options?: ValidationDecoratorOptions): PropertyDecorator;
+export function ToDate(options?: TransformDecoratorOptions): PropertyDecorator;
 export function ToDate(target: object, propertyKey: string | symbol): void;
 
 export function Default<T>(valueOrFactory: T | (() => T)): PropertyDecorator;

@@ -149,11 +149,14 @@ sql.join = function join(items, separator = ', ') {
   if (!Array.isArray(items)) {
     throw new TypeError('sql.join() requires an array');
   }
+  if (!isSqlFragment(separator) && typeof separator !== 'string') {
+    throw new TypeError('sql.join() separator must be a string or SqlFragment');
+  }
   /** @type {readonly SqlSegment[]} */
   const sepSegments = isSqlFragment(separator)
     ? separator.segments
     : separator.length > 0
-      ? [{ type: 'raw', text: String(separator) }]
+      ? [{ type: 'raw', text: separator }]
       : [];
 
   /** @type {SqlSegment[]} */

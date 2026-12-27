@@ -55,7 +55,7 @@ export class HttpException extends Error {
    * }} [options]
    */
   constructor(status, detail, options = {}) {
-    const statusCode = Number.isInteger(status) ? status : 500;
+    const statusCode = Number.isInteger(status) && status >= 200 && status <= 599 ? status : 500;
     const title = options.title || DEFAULT_TITLES[statusCode] || 'HTTP Error';
     const message = detail !== undefined && detail !== null ? String(detail) : title;
     super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
@@ -66,7 +66,7 @@ export class HttpException extends Error {
     this.detail = message;
     this.type = options.type || `${ERROR_TYPE_BASE}${DEFAULT_SLUGS[statusCode] || `http-${statusCode}`}`;
     this.issues = options.issues;
-    this.headers = options.headers ? { ...options.headers } : {};
+    this.headers = options.headers && typeof options.headers === 'object' ? { ...options.headers } : {};
     this.extensions = options.extensions;
   }
 
@@ -230,7 +230,7 @@ export function normalizeToHttpException(err, options = {}) {
         cause: err,
       });
     }
-    if (typeof anyErr.status === 'number' && anyErr.status >= 400 && anyErr.status < 600) {
+    if (Number.isInteger(anyErr.status) && anyErr.status >= 400 && anyErr.status <= 599) {
       const isServerError = anyErr.status >= 500;
       const expose = Boolean(options.exposeInternalErrors);
       const detail = isServerError && !expose
@@ -261,19 +261,58 @@ export function exceptionToResponse(err, meta = {}) {
   const httpErr = normalizeToHttpException(err, {
     exposeInternalErrors: meta.exposeInternalErrors,
   });
+  const status = Number.isInteger(httpErr.status) && httpErr.status >= 200 && httpErr.status <= 599
+    ? httpErr.status
+    : 500;
   const payload = httpErr.toProblemDetails({
     instance: meta.instance,
     requestId: meta.requestId,
   });
-  const headers = new Headers(httpErr.headers);
+  const headers = new Headers();
+  if (httpErr.headers && typeof httpErr.headers === 'object') {
+    for (const [k, v] of Object.entries(httpErr.headers)) {
+      if (v === undefined || v === null) continue;
+      try {
+        if (Array.isArray(v)) {
+          for (const item of v) {
+            if (item !== undefined && item !== null) headers.append(k, String(item));
+          }
+        } else {
+          headers.set(k, String(v));
+        }
+      } catch {
+        // Ignore invalid header entries so exception serialization never crashes
+      }
+    }
+  }
   if (!headers.has('content-type')) {
     headers.set('content-type', 'application/problem+json; charset=utf-8');
   }
   if (meta.requestId && !headers.has('x-request-id')) {
-    headers.set('x-request-id', meta.requestId);
+    try {
+      headers.set('x-request-id', String(meta.requestId));
+    } catch {
+      // Ignore invalid requestId header value
+    }
   }
-  return new Response(JSON.stringify(payload), {
-    status: httpErr.status,
+  const isNullBodyStatus = status === 204 || status === 205 || status === 304;
+  let body = null;
+  if (!isNullBodyStatus) {
+    try {
+      body = JSON.stringify(payload);
+    } catch {
+      body = JSON.stringify({
+        type: httpErr.type || `${ERROR_TYPE_BASE}internal-server-error`,
+        title: httpErr.title || DEFAULT_TITLES[status] || 'HTTP Error',
+        status,
+        detail: httpErr.detail || DEFAULT_TITLES[status] || 'Internal Server Error',
+        ...(meta.instance ? { instance: meta.instance } : {}),
+        ...(meta.requestId ? { requestId: meta.requestId } : {}),
+      });
+    }
+  }
+  return new Response(body, {
+    status,
     headers,
   });
 }

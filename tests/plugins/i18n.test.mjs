@@ -166,4 +166,59 @@ describe('@nulweld/i18n — translation, interpolation, fallback & reactivity', 
     assert.equal(i18n.t('constructor'), 'constructor');
     assert.equal(i18n.t('prototype'), 'prototype');
   });
+
+  it('avoids ReDoS in interpolate() and preserves empty/whitespace placeholders', () => {
+    const i18n = createI18n({
+      locale: 'en',
+      messages: {
+        en: {
+          EMPTY: 'A {{   }} B {  } C {{name}}',
+          HUGE_DOUBLE: '{{' + ' '.repeat(50000),
+          HUGE_SINGLE: '{' + ' '.repeat(50000),
+        },
+      },
+    });
+
+    assert.equal(i18n.t('EMPTY', { '': 'bad', name: 'ok' }), 'A {{   }} B {  } C ok');
+
+    const start = performance.now();
+    const out1 = i18n.t('HUGE_DOUBLE', { a: 1 });
+    const out2 = i18n.t('HUGE_SINGLE', { a: 1 });
+    const elapsed = performance.now() - start;
+
+    assert.equal(out1.length, 50002);
+    assert.equal(out2.length, 50001);
+    assert.ok(elapsed < 200, `interpolate() must run in linear time, took ${elapsed.toFixed(1)}ms`);
+  });
+
+  it('handles invalid locales, invalid Intl options, and invalid Dates safely without throwing', () => {
+    const i18n = createI18n({
+      locale: 'invalid_locale!',
+      fallbackLocale: 'de-DE',
+      messages: {},
+    });
+
+    // Invalid active locale falls back to fallbackLocale ('de-DE')
+    assert.equal(i18n.formatNumber(1234.5), new Intl.NumberFormat('de-DE').format(1234.5));
+    assert.equal(
+      i18n.formatCurrency(99.5, 'EUR'),
+      new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' }).format(99.5),
+    );
+    const dateOpts = { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: 'UTC' };
+    assert.equal(
+      i18n.formatDate('2026-06-15T00:00:00Z', dateOpts),
+      new Intl.DateTimeFormat('de-DE', dateOpts).format(new Date('2026-06-15T00:00:00Z')),
+    );
+
+    // Invalid active locale AND invalid fallbackLocale fall back to 'en'
+    const bothBad = createI18n({ locale: '!!!', fallbackLocale: '???' });
+    assert.equal(bothBad.formatNumber(1000), new Intl.NumberFormat('en').format(1000));
+
+    // Invalid currency option falls back to safe string without throwing RangeError
+    assert.equal(i18n.formatCurrency(42, 'NOT_A_CURRENCY'), '42 NOT_A_CURRENCY');
+
+    // Invalid Date returns '' safely without throwing RangeError
+    assert.equal(i18n.formatDate('not-a-valid-date'), '');
+    assert.equal(i18n.formatDate(new Date(Number.NaN)), '');
+  });
 });

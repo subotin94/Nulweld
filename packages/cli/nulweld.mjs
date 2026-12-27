@@ -12,7 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { BOOLEAN_CLI_FLAGS } from './lib/constants.mjs';
 import {
@@ -211,17 +211,31 @@ export function runTests({ root = process.cwd(), filter = null } = {}) {
 const SHORT_FLAG_ALIASES = Object.freeze({
   t: 'target',
   p: 'projects',
+  h: 'help',
 });
+
+function parseBooleanFlagValue(rawVal) {
+  const lower = String(rawVal).trim().toLowerCase();
+  if (lower === 'false' || lower === '0' || lower === 'no') return false;
+  if (lower === 'true' || lower === '1' || lower === 'yes' || lower === '') return true;
+  return rawVal;
+}
 
 function parseCliArgs(argv) {
   const positionals = [];
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (arg === '--') {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
     if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
       if (eq !== -1) {
-        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+        const key = arg.slice(2, eq);
+        const rawVal = arg.slice(eq + 1);
+        flags[key] = BOOLEAN_CLI_FLAGS.has(key) ? parseBooleanFlagValue(rawVal) : rawVal;
       } else {
         const key = arg.slice(2);
         if (BOOLEAN_CLI_FLAGS.has(key)) {
@@ -238,6 +252,10 @@ function parseCliArgs(argv) {
       }
     } else if (arg.startsWith('-') && arg.length === 2 && SHORT_FLAG_ALIASES[arg[1]]) {
       const key = SHORT_FLAG_ALIASES[arg[1]];
+      if (BOOLEAN_CLI_FLAGS.has(key)) {
+        flags[key] = true;
+        continue;
+      }
       const next = argv[i + 1];
       if (next !== undefined && !next.startsWith('-')) {
         flags[key] = next;
@@ -309,27 +327,36 @@ function printHelp() {
         `    ${cmd('nulweld test')} ${opt('[project|filter] [--skip-cache]')}`,
         `    ${cmd('nulweld lint')} ${opt('[project] [--skip-cache]')}`,
         `    ${cmd('nulweld audit')} ${opt('[project|dir=.] [--skip-cache]')}`,
-        `    ${cmd('nulweld db:generate')} ${opt('<name> [--config <file>] [--from-db] [--out <dir>] [--format ts|js]')}`,
+        `    ${cmd('nulweld db:generate')} ${opt('<name> [--config <file>] [--from-db] [--out <dir>] [--format ts|js|mjs]')}`,
         `    ${cmd('nulweld db:migrate|db:revert|db:status|db:seed')} ${opt('[--config <file>]')}`,
-        `    ${cmd('nulweld add')} ${opt('<localPathOrHttpsUrl> --as <specifier> [--dir .]')}`,
+        `    ${cmd('nulweld add')} ${opt('<localPathOrHttpsUrl> --as <specifier> [--dir .] [--integrity sha256-...]')}`,
         '',
       ].join('\n')
   );
 }
 
 function attachHandleShutdown(handle, { watch = true } = {}) {
+  let shuttingDown = false;
   const shutdown = async () => {
-    if (handle && typeof handle.close === 'function') {
-      await handle.close();
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      if (handle && typeof handle.close === 'function') {
+        await handle.close();
+      }
+    } finally {
+      process.exit(0);
     }
-    process.exit(0);
   };
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
   if (!watch && handle && typeof handle.getChild === 'function') {
     const child = handle.getChild();
     if (child) {
-      child.once('exit', (code) => process.exit(code ?? 0));
+      child.once('exit', (code) => {
+        if (shuttingDown) return;
+        process.exit(code === null ? 1 : code);
+      });
     }
   }
 }
@@ -686,7 +713,7 @@ async function main() {
       const fromDb = Boolean(flags['from-db']);
       const out = typeof flags.out === 'string' ? flags.out : null;
       const snapshot = typeof flags.snapshot === 'string' ? flags.snapshot : null;
-      const format = typeof flags.format === 'string' ? flags.format : 'ts';
+      const format = flags.format !== undefined ? flags.format : 'ts';
       await dbGenerate({ name, config, fromDb, out, snapshot, format });
       break;
     }
@@ -722,7 +749,8 @@ async function main() {
       const source = positionals[1];
       const as = typeof flags.as === 'string' ? flags.as : null;
       const dir = typeof flags.dir === 'string' ? flags.dir : '.';
-      await addPackage({ source, as, dir });
+      const integrity = typeof flags.integrity === 'string' ? flags.integrity : null;
+      await addPackage({ source, as, dir, integrity });
       break;
     }
 
@@ -800,9 +828,22 @@ async function main() {
   }
 }
 
-const isMain =
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  const invokedPath = path.resolve(process.argv[1]);
+  try {
+    const realSelf = fs.realpathSync(selfPath);
+    const realInvoked = fs.realpathSync(invokedPath);
+    return process.platform === 'win32'
+      ? realSelf.toLowerCase() === realInvoked.toLowerCase()
+      : realSelf === realInvoked;
+  } catch {
+    return import.meta.url === pathToFileURL(invokedPath).href;
+  }
+}
+
+const isMain = isExecutedDirectly();
 
 if (isMain) {
   main().catch((err) => {

@@ -50,6 +50,7 @@ export function RcOption(props = {}) {
 export class RcSelect extends Component {
   open = signal(false);
   focused = signal(false);
+  searchFocused = signal(false);
   activeIndex = signal(-1);
   searchQuery = signal('');
   overlayStyle = signal(/** @type {Record<string, string | number> | null} */ (null));
@@ -85,6 +86,7 @@ export class RcSelect extends Component {
       if (this.isDisabledSignal.value && this.open.value) {
         batch(() => {
           this.open.value = false;
+          this.searchFocused.value = false;
           this.searchQuery.value = '';
           this.activeIndex.value = -1;
         });
@@ -98,6 +100,7 @@ export class RcSelect extends Component {
         if (host && typeof host.contains === 'function' && !host.contains(e.target)) {
           batch(() => {
             this.open.value = false;
+            this.searchFocused.value = false;
             this.searchQuery.value = '';
             this.activeIndex.value = -1;
           });
@@ -144,6 +147,7 @@ export class RcSelect extends Component {
   render() {
     const {
       id,
+      name,
       value,
       options,
       placeholder = 'Select\u2026',
@@ -154,6 +158,7 @@ export class RcSelect extends Component {
       status = 'default',
       size = 'md',
       disabled = false,
+      required,
       onChange,
       onSearch,
       children,
@@ -165,11 +170,14 @@ export class RcSelect extends Component {
     const field = getContext(FieldContext);
     const open = this.open.value;
     const focused = this.focused.value;
+    const isSearchFocused = this.searchFocused.value;
     const activeIndex = this.activeIndex.value;
     const searchQuery = this.searchQuery.value;
     const overlayStyle = this.overlayStyle.value;
 
     const isDisabled = Boolean(unwrap(disabled));
+    const isLoading = Boolean(unwrap(loading));
+    const isRequired = required !== undefined ? Boolean(unwrap(required)) : Boolean(field?.required);
     const isOpen = open && !isDisabled;
     const resolvedValue = unwrap(value);
     const resolvedId = id ?? field?.forId;
@@ -270,6 +278,7 @@ export class RcSelect extends Component {
       batch(() => {
         this.activeIndex.value = selectedIdx >= 0 ? selectedIdx : firstEnabled;
         this.searchQuery.value = '';
+        this.searchFocused.value = Boolean(searchable);
         this.open.value = true;
       });
     };
@@ -279,6 +288,7 @@ export class RcSelect extends Component {
       if (!this.open.peek()) return;
       batch(() => {
         this.open.value = false;
+        this.searchFocused.value = false;
         this.searchQuery.value = '';
         this.activeIndex.value = -1;
       });
@@ -442,11 +452,12 @@ export class RcSelect extends Component {
           'aria-haspopup': 'listbox',
           'aria-expanded': isOpen ? 'true' : 'false',
           'aria-controls': isOpen ? listboxId : undefined,
-          'aria-activedescendant': isOpen ? activeOptionId : undefined,
+          'aria-activedescendant': isOpen && !(searchable && isSearchFocused) ? activeOptionId : undefined,
           'aria-labelledby':
             rest['aria-labelledby'] ?? (rest['aria-label'] ? undefined : field?.labelId),
           'aria-describedby': rest['aria-describedby'] ?? field?.describedById,
           'aria-disabled': isDisabled ? 'true' : undefined,
+          'aria-required': rest['aria-required'] ?? (isRequired ? 'true' : undefined),
           'aria-invalid':
             rest['aria-invalid'] ?? (effectiveStatus === 'danger' || field?.invalid ? 'true' : undefined),
           class: cx(
@@ -530,13 +541,21 @@ export class RcSelect extends Component {
                   h('input', {
                     ref: this.searchRef,
                     type: 'text',
+                    role: 'combobox',
                     class: 'rc-select-search-input',
                     placeholder: searchPlaceholder,
                     'aria-label': searchPlaceholder,
+                    'aria-expanded': 'true',
                     'aria-autocomplete': 'list',
                     'aria-controls': listboxId,
                     'aria-activedescendant': activeOptionId,
                     value: searchQuery,
+                    onFocus: () => {
+                      this.searchFocused.value = true;
+                    },
+                    onBlur: () => {
+                      this.searchFocused.value = false;
+                    },
                     onInput: (/** @type {any} */ e) => {
                       const q = String(e?.target?.value ?? '');
                       this.searchQuery.value = q;
@@ -548,7 +567,7 @@ export class RcSelect extends Component {
                     },
                     onClick: (/** @type {any} */ e) => e.stopPropagation(),
                   }),
-                  loading ? h('div', { class: 'rc-select-loading-spinner' }) : null,
+                  isLoading ? h('div', { class: 'rc-select-loading-spinner', 'aria-hidden': 'true' }) : null,
                 )
               : null,
             h(
@@ -627,7 +646,20 @@ export class RcSelect extends Component {
                   h('span', { class: 'rc-select-option-label' }, opt.label),
                 );
               }),
-              !loading && visibleOptions.length === 0
+              isLoading && (!searchable || visibleOptions.length === 0)
+                ? h(
+                    'div',
+                    {
+                      class: 'rc-select-no-options rc-select-loading',
+                      role: 'status',
+                      'aria-live': 'polite',
+                      style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem' },
+                    },
+                    h('span', { class: 'rc-select-loading-spinner', 'aria-hidden': 'true', style: { marginLeft: '0' } }),
+                    'Loading\u2026',
+                  )
+                : null,
+              !isLoading && visibleOptions.length === 0
                 ? h(
                     'div',
                     { class: 'rc-select-no-options' },

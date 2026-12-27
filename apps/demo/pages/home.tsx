@@ -186,7 +186,7 @@ const created = await api.createRelease({
 });`;
 
 const QUICKSTART_COMMANDS = {
-  scaffold: 'npx nulweld init my-app --template fullstack',
+  scaffold: 'npx nulweld init my-app --preset fullstack',
   demo: 'npm start',
 } as const;
 

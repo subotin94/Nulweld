@@ -4963,6 +4963,40 @@
     z-index: 1200;
   }
 
+  /* ── Datepicker editable input focus ring & Tree focus-visible row ring ─ */
+  .rc-datepicker:not(.rc-datepicker-disabled) .rc-datepicker-trigger:focus-within,
+  .rc-datepicker:not(.rc-datepicker-disabled) .rc-datepicker-trigger:has(.rc-datepicker-trigger-input:focus-visible) {
+    border-color: var(--datepicker-focus-border-color);
+    box-shadow: var(--datepicker-focus-shadow);
+  }
+
+  .rc-datepicker-success:not(.rc-datepicker-disabled) .rc-datepicker-trigger:focus-within,
+  .rc-datepicker-success:not(.rc-datepicker-disabled) .rc-datepicker-trigger:has(.rc-datepicker-trigger-input:focus-visible) {
+    border-color: var(--datepicker-success-border-color);
+    box-shadow: var(--datepicker-success-focus-shadow);
+  }
+
+  .rc-datepicker-warning:not(.rc-datepicker-disabled) .rc-datepicker-trigger:focus-within,
+  .rc-datepicker-warning:not(.rc-datepicker-disabled) .rc-datepicker-trigger:has(.rc-datepicker-trigger-input:focus-visible) {
+    border-color: var(--datepicker-warning-border-color);
+    box-shadow: var(--datepicker-warning-focus-shadow);
+  }
+
+  .rc-datepicker-danger:not(.rc-datepicker-disabled) .rc-datepicker-trigger:focus-within,
+  .rc-datepicker-danger:not(.rc-datepicker-disabled) .rc-datepicker-trigger:has(.rc-datepicker-trigger-input:focus-visible) {
+    border-color: var(--datepicker-danger-border-color);
+    box-shadow: var(--datepicker-danger-focus-shadow);
+  }
+
+  .rc-tree-node:focus-visible {
+    outline: none;
+  }
+
+  .rc-tree-node:focus-visible > .rc-tree-node-row {
+    outline: var(--focus-ring-width) solid var(--tree-focus-color);
+    outline-offset: -1px;
+  }
+
   /* ── Virtual scroll viewport positioning helpers ──────────────────────── */
   .rc-virtual-scroll-spacer {
     position: relative;

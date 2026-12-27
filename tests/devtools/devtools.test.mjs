@@ -825,11 +825,11 @@ describe('DevToolsModule — Live Introspection Manifest (/api/manifest.json)', 
       assert.equal(setupCalls, 1); // initial server RouteRegistry compile
       await app.fetch('/__devtools/api/manifest.json');
       const afterFirstPoll = setupCalls;
-      assert.equal(afterFirstPoll, 2); // compiled once for DevTools fallback cache
+      assert.equal(afterFirstPoll, 1); // reuses entry.setupResult — setup() is NEVER executed twice
       await app.fetch('/__devtools/api/manifest.json');
       await app.fetch('/__devtools/api/manifest.json');
       await app.fetch('/__devtools/api/manifest.json');
-      assert.equal(setupCalls, afterFirstPoll); // zero additional setup() executions across polls
+      assert.equal(setupCalls, 1); // zero additional setup() executions across polls
     } finally {
       await app.close();
     }
@@ -939,7 +939,7 @@ describe('DevToolsModule — HTML Shell, Nulweld UI Assets & Path-Traversal Secu
     }
   });
 
-  it('rejects all path-traversal, encoded traversal, null byte, dotfile, disallowed scope/extension, and symlink escapes with 403', async () => {
+  it('rejects all path-traversal, encoded traversal, null byte, dotfile, disallowed scope/extension, and symlink escapes with 403', async (t) => {
     const AppModule = buildSampleAppModule({ enabled: true });
     const app = await createServer(AppModule, { logger: { level: 'silent' } });
     try {
@@ -972,26 +972,39 @@ describe('DevToolsModule — HTML Shell, Nulweld UI Assets & Path-Traversal Secu
       await app.close();
     }
 
-    // Verify symlink escape detection in resolveDevToolsAsset
+    // Verify symlink & directory junction escape detection in resolveDevToolsAsset
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-dt-sym-'));
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-dt-outside-'));
     const outsideFile = path.join(os.tmpdir(), `nulweld-dt-secret-${Date.now()}.js`);
     fs.writeFileSync(outsideFile, 'export const secret = "nope";', 'utf8');
+    fs.writeFileSync(path.join(outsideDir, 'secret.js'), 'export const dirSecret = "nope";', 'utf8');
+    const dirLinkPath = path.join(tmpRoot, 'escape-dir');
     const linkPath = path.join(tmpRoot, 'escape.js');
     try {
-      let symlinkCreated = false;
+      // Directory symlink / Windows junction escape (works without Developer Mode / admin on Windows)
+      const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
+      fs.symlinkSync(outsideDir, dirLinkPath, dirLinkType);
+      const dirRes = resolveDevToolsAsset('client/escape-dir/secret.js', { client: tmpRoot });
+      assert.equal(dirRes.ok, false);
+      assert.equal(dirRes.status, 403);
+
+      let fileSymlinkCreated = false;
       try {
         fs.symlinkSync(outsideFile, linkPath);
-        symlinkCreated = true;
-      } catch {
-        // Windows without Developer Mode may forbid symlink creation; skip symlink assertion only then
+        fileSymlinkCreated = true;
+      } catch (err) {
+        t.diagnostic(
+          `File symlink creation unavailable (${err?.code || err?.message || err}); verified directory ${dirLinkType} escape instead`,
+        );
       }
-      if (symlinkCreated) {
+      if (fileSymlinkCreated) {
         const res = resolveDevToolsAsset('client/escape.js', { client: tmpRoot });
         assert.equal(res.ok, false);
         assert.equal(res.status, 403);
       }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
       fs.rmSync(outsideFile, { force: true });
     }
   });
@@ -1414,5 +1427,249 @@ describe('DevTools — Security & Client Hardening Regressions', () => {
     assert.equal(isSameOriginTarget('/api/orders', 'http://localhost:4000'), true);
     assert.equal(isSameOriginTarget('//evil.example/api', 'http://localhost:4000'), false);
     assert.equal(isSameOriginTarget('https://evil.example/api', 'http://localhost:4000'), false);
+  });
+
+  it('normalizes NODE_ENV (prod/PRODUCTION/whitespace) and redacts personas in prod, staging, and uat', async () => {
+    const prevEnv = process.env.NODE_ENV;
+    try {
+      for (const prodVal of ['prod', ' PRODUCTION ', 'Prod']) {
+        process.env.NODE_ENV = prodVal;
+        const AppModule = buildSampleAppModule();
+        const app = await createServer(AppModule, { logger: { level: 'silent' } });
+        try {
+          assert.equal((await app.fetch('/__devtools')).status, 404, `Expected 404 for NODE_ENV=${prodVal}`);
+        } finally {
+          await app.close();
+        }
+      }
+
+      // Redact persona Bearer tokens & sensitive headers in staging and uat too
+      for (const envVal of ['staging', 'uat', 'PROD']) {
+        process.env.NODE_ENV = envVal;
+        const manifest = await buildDevToolsManifest({
+          personas: [
+            {
+              label: 'Stage User',
+              token: 'secret-jwt-token',
+              headers: { Authorization: 'Bearer secret', 'X-Api-Key': 'k-secret', 'X-Tenant-Id': 't1' },
+            },
+          ],
+        });
+        assert.equal(manifest.personas[0].token, '', `Token must be redacted in ${envVal}`);
+        assert.deepEqual(manifest.personas[0].headers, { 'X-Tenant-Id': 't1' });
+      }
+    } finally {
+      if (prevEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  it('blocks intra-scope symlinks to denied files/extensions while allowing symlinked asset root directories', () => {
+    const baseTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-dt-sym2-'));
+    const realRoot = path.join(baseTmp, 'real-scope');
+    const symlinkedRoot = path.join(baseTmp, 'link-scope');
+    fs.mkdirSync(realRoot, { recursive: true });
+    fs.writeFileSync(path.join(realRoot, 'good.js'), 'export const ok = true;', 'utf8');
+    fs.writeFileSync(path.join(realRoot, 'package.json'), '{"secret":true}', 'utf8');
+    fs.writeFileSync(path.join(realRoot, 'types.d.ts'), 'export declare const x: number;', 'utf8');
+    fs.writeFileSync(path.join(realRoot, 'README.md'), '# internal', 'utf8');
+
+    try {
+      let symlinksSupported = false;
+      try {
+        fs.symlinkSync(path.join(realRoot, 'package.json'), path.join(realRoot, 'alias-pkg.js'));
+        fs.symlinkSync(path.join(realRoot, 'types.d.ts'), path.join(realRoot, 'alias-dts.js'));
+        fs.symlinkSync(path.join(realRoot, 'README.md'), path.join(realRoot, 'alias-md.js'));
+        fs.symlinkSync(realRoot, symlinkedRoot, 'junction');
+        symlinksSupported = true;
+      } catch {
+        // Windows without Developer Mode may disallow file symlinks; still verify directory junction if possible
+        try {
+          if (!fs.existsSync(symlinkedRoot)) {
+            fs.symlinkSync(realRoot, symlinkedRoot, 'junction');
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (fs.existsSync(symlinkedRoot)) {
+        const viaLinkedRoot = resolveDevToolsAsset('client/good.js', { client: symlinkedRoot });
+        assert.equal(viaLinkedRoot.ok, true, 'Valid asset under a symlinked deploy root must resolve cleanly');
+      }
+
+      if (symlinksSupported) {
+        for (const alias of ['client/alias-pkg.js', 'client/alias-dts.js', 'client/alias-md.js']) {
+          const res = resolveDevToolsAsset(alias, { client: realRoot });
+          assert.equal(res.ok, false, `Intra-scope symlink ${alias} must be rejected`);
+          assert.equal(res.status, 403);
+        }
+      }
+    } finally {
+      fs.rmSync(baseTmp, { recursive: true, force: true });
+    }
+  });
+
+  it('does not interfere with unrelated custom-verb colon routes while still blocking colons on DevTools asset routes', async () => {
+    const VerbController = defineController('/api', {
+      name: 'VerbController',
+      setup: () => ({
+        cancelOrder: route.get('/orders/:id\\:cancel', { handler: ({ params }) => ({ cancelled: params.id }) }),
+        cancelClient: route.get('/client/:id\\:cancel', { handler: ({ params }) => ({ client: params.id }) }),
+      }),
+    });
+
+    const AppModule = defineModule({
+      name: 'ColonVerbApp',
+      imports: [DevToolsModule.forRoot({ path: '/', enabled: true })],
+      controllers: [VerbController],
+    });
+    const app = await createServer(AppModule, { logger: { level: 'silent' } });
+    try {
+      const r1 = await app.fetch('/api/orders/42:cancel');
+      assert.equal(r1.status, 200);
+      assert.deepEqual(await r1.json(), { cancelled: '42' });
+
+      const r2 = await app.fetch('/api/client/99:cancel');
+      assert.equal(r2.status, 200);
+      assert.deepEqual(await r2.json(), { client: '99' });
+
+      const badAsset = await app.fetch('/assets/devtools/client/app.js:stream');
+      assert.equal(badAsset.status, 403);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('redacts ORM column defaultValue for select: false, sensitive column names, and nested JSON secret keys', async () => {
+    const CredEntity = defineEntity({
+      name: 'Credential',
+      table: 'credentials',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        hiddenFlag: col.varchar(64).default('hidden_default_secret').select(false),
+        passwordHash: col.varchar(128).default('pw_default_secret'),
+        settings: col.json().default({ apiKey: 'nested_key_secret', theme: 'dark' }),
+        publicLabel: col.varchar(64).default('visible_default'),
+      },
+    });
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [CredEntity],
+      synchronize: true,
+    });
+    await ds.initialize();
+    try {
+      const manifest = await buildDevToolsManifest({ dataSource: ds });
+      const raw = JSON.stringify(manifest);
+      assert.equal(raw.includes('hidden_default_secret'), false);
+      assert.equal(raw.includes('pw_default_secret'), false);
+      assert.equal(raw.includes('nested_key_secret'), false);
+
+      const cols = manifest.orm.entities[0].columns;
+      assert.equal(cols.find((c) => c.propertyName === 'hiddenFlag').defaultValue, '[REDACTED]');
+      assert.equal(cols.find((c) => c.propertyName === 'passwordHash').defaultValue, '[REDACTED]');
+      assert.deepEqual(cols.find((c) => c.propertyName === 'settings').defaultValue, {
+        apiKey: '[REDACTED]',
+        theme: 'dark',
+      });
+      assert.equal(cols.find((c) => c.propertyName === 'publicLabel').defaultValue, 'visible_default');
+    } finally {
+      await ds.destroy();
+    }
+  });
+
+  it('supports protectUi: false so Bearer-only apps load UI shell & assets while keeping /api/manifest.json guarded', async () => {
+    const AppModule = buildSampleAppModule({
+      enabled: true,
+      protectUi: false,
+    });
+    const app = await createServer(AppModule, { logger: { level: 'silent' }, autoInit: false });
+    app.useGlobalGuards(AuthGuard);
+    await app.init();
+
+    try {
+      assert.equal((await app.fetch('/__devtools')).status, 200);
+      assert.equal((await app.fetch('/__devtools/assets/devtools/client/app.js')).status, 200);
+      assert.equal((await app.fetch('/__devtools/client/app.js')).status, 200);
+      assert.equal((await app.fetch('/__devtools/api/manifest.json')).status, 401);
+
+      const jwt = app.get(JwtService);
+      const okManifest = await app.fetch('/__devtools/api/manifest.json', {
+        headers: { authorization: `Bearer ${jwt.sign({ sub: 'u1', role: 'ADMIN' })}` },
+      });
+      assert.equal(okManifest.status, 200);
+    } finally {
+      await app.close();
+    }
+
+    // Also verify custom guards still guard /api/manifest.json while allowing UI when protectUi: false
+    const CustomGuardApp = buildSampleAppModule({
+      enabled: true,
+      guards: [{ canActivate: () => false }],
+      protectUi: false,
+    });
+    const app2 = await createServer(CustomGuardApp, { logger: { level: 'silent' } });
+    try {
+      assert.equal((await app2.fetch('/__devtools')).status, 200);
+      assert.equal((await app2.fetch('/__devtools/assets/devtools/client/app.js')).status, 200);
+      assert.equal((await app2.fetch('/__devtools/api/manifest.json')).status, 403);
+    } finally {
+      await app2.close();
+    }
+  });
+
+  it('hardens curl non-JSON body control/ANSI stripping, safeSerializeJson(undefined), segment-anchored buildResolvedUrl, and package metadata', () => {
+    // 1. Non-JSON curl body strips ANSI/control chars and escapes CR/LF
+    const rawCurl = generateCurlSnippet({
+      method: 'POST',
+      fullUrl: 'http://localhost:4000/api/raw',
+      bodyText: 'line1\r\nline2\x1b[31mRED\x1b[0m\x07bell',
+    });
+    assert.equal(rawCurl.includes('\r'), false);
+    assert.equal(/[\x00-\x09\x0b-\x1f\x7f]/.test(rawCurl), false);
+    assert.ok(rawCurl.includes(`--data-raw 'line1\\r\\nline2REDbell'`));
+
+    // 2. safeSerializeJson(undefined) returns 'null'
+    assert.equal(safeSerializeJson(undefined), 'null');
+
+    // 3. buildResolvedUrl handles segment-anchored :param, regex constraints, optional params, and literal colons
+    const rVerb = buildResolvedUrl({
+      fullPath: '/orders/:id:cancel',
+      params: { id: '42', cancel: 'SHOULD_NOT_REPLACE' },
+    });
+    assert.equal(rVerb.pathWithQuery, '/orders/42:cancel');
+    assert.deepEqual(rVerb.missingParams, []);
+
+    const rRegexVerb = buildResolvedUrl({
+      fullPath: '/orders/:id(\\d+):cancel',
+      params: { id: '42' },
+    });
+    assert.equal(rRegexVerb.pathWithQuery, '/orders/42:cancel');
+    assert.deepEqual(rRegexVerb.missingParams, []);
+
+    const rStaticVerb = buildResolvedUrl({
+      fullPath: '/orders/42:cancel',
+      params: {},
+    });
+    assert.equal(rStaticVerb.pathWithQuery, '/orders/42:cancel');
+    assert.deepEqual(rStaticVerb.missingParams, []);
+
+    const rOptional = buildResolvedUrl({
+      fullPath: '/orders/:id([0-9]+)?',
+      params: {},
+    });
+    assert.equal(rOptional.pathWithQuery, '/orders');
+    assert.deepEqual(rOptional.missingParams, []);
+
+    // 4. package.json includes README.md and index.d.ts uses relative ../server/index.js import
+    const pkg = JSON.parse(fs.readFileSync(path.join(DEVTOOLS_PKG_DIR, 'package.json'), 'utf8'));
+    assert.ok(pkg.files.includes('README.md'));
+    assert.equal(pkg.exports['./README.md'], './README.md');
+
+    const dts = fs.readFileSync(path.join(DEVTOOLS_PKG_DIR, 'index.d.ts'), 'utf8');
+    assert.equal(dts.includes(`from '@nulweld/server'`), false);
+    assert.ok(dts.includes(`from '../server/index.js'`));
   });
 });

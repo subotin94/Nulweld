@@ -3,10 +3,20 @@
  * Zero external dependencies.
  */
 
+import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { isPathInside, toPosix } from './utils.mjs';
 import { findOwningProject } from './workspace.mjs';
+
+function safeRealpathOrResolve(p) {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
 
 const GLOBAL_AFFECT_ALL_FILES = new Set([
   'nulweld.json',
@@ -30,6 +40,7 @@ function runGit(cwd, args) {
     cwd,
     encoding: 'utf8',
     windowsHide: true,
+    maxBuffer: 64 * 1024 * 1024,
   });
 }
 
@@ -87,9 +98,9 @@ export function getChangedFiles(
   const topLevelRes = runGit(workspaceRoot, ['rev-parse', '--show-toplevel']);
   const gitTopLevel =
     topLevelRes.status === 0 && String(topLevelRes.stdout || '').trim()
-      ? path.resolve(String(topLevelRes.stdout).trim())
-      : path.resolve(workspaceRoot);
-  const absWorkspaceRoot = path.resolve(workspaceRoot);
+      ? safeRealpathOrResolve(String(topLevelRes.stdout).trim())
+      : safeRealpathOrResolve(workspaceRoot);
+  const absWorkspaceRoot = safeRealpathOrResolve(workspaceRoot);
 
   const changed = new Set();
   const addGitPath = (rawPath) => {
@@ -183,6 +194,9 @@ export function getChangedFiles(
           }
         }
       }
+    } else {
+      fallbackAll = true;
+      warning = 'Git status failed; treating all workspace projects as affected.';
     }
   }
 

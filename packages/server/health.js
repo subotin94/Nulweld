@@ -81,8 +81,13 @@ export class HealthService {
         try {
           const timeoutPromise = new Promise((_, reject) => {
             timer = setTimeout(() => {
-              ac.abort(new Error(`Health indicator "${name}" timed out after ${this.timeoutMs}ms`));
-              reject(new Error(`Health indicator "${name}" timed out after ${this.timeoutMs}ms`));
+              const timeoutErr = new Error(`Health indicator "${name}" timed out after ${this.timeoutMs}ms`);
+              reject(timeoutErr);
+              try {
+                ac.abort(timeoutErr);
+              } catch {
+                // Ignore synchronous errors thrown by user abort listeners
+              }
             }, this.timeoutMs);
             timer.unref();
           });
@@ -142,7 +147,10 @@ export const HealthModule = {
    *   livePath?: string,
    *   readyPath?: string,
    *   timeoutMs?: number,
+   *   exposeDetails?: boolean,
    *   indicators?: Array<{ name: string, check: (signal: AbortSignal) => any | Promise<any> }>,
+   *   guards?: any[],
+   *   public?: boolean,
    *   global?: boolean,
    * }} [options]
    */
@@ -151,27 +159,35 @@ export const HealthModule = {
     const livePath = options.livePath || '/live';
     const readyPath = options.readyPath || '/ready';
     const isGlobal = options.global ?? true;
+    const isPublic = options.public !== false;
+    const guards = Array.isArray(options.guards) ? [...options.guards] : [];
 
     const HealthController = defineController(basePath, {
       name: 'HealthController',
       tags: ['Health'],
-      meta: { isPublic: true },
+      guards,
+      meta: isPublic ? { isPublic: true } : {},
       setup() {
         const healthService = inject(HealthService);
         return {
           live: route.get(livePath, {
             summary: 'Liveness probe',
-            public: true,
+            public: isPublic,
+            headers: { 'cache-control': 'no-store' },
             handler: () => healthService.checkLiveness(),
           }),
           ready: route.get(readyPath, {
             summary: 'Readiness probe',
-            public: true,
+            public: isPublic,
+            headers: { 'cache-control': 'no-store' },
             handler: async () => {
               const res = await healthService.checkReadiness();
               return new Response(JSON.stringify(res.body), {
                 status: res.ok ? 200 : 503,
-                headers: { 'content-type': 'application/json; charset=utf-8' },
+                headers: {
+                  'content-type': 'application/json; charset=utf-8',
+                  'cache-control': 'no-store',
+                },
               });
             },
           }),

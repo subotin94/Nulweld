@@ -9,6 +9,7 @@ import {
   signal,
   computed,
   createId,
+  onInit,
   onMount,
   onCleanup,
   createContext,
@@ -779,5 +780,47 @@ describe('@nulweld/web — declarative primitives (Show, For, Portal, ErrorBound
     for (const key of removed) {
       assert.equal(key in vdomFacade, false, `vdom.js facade must not export removed hook: ${key}`);
     }
+  });
+
+  it('batches reactive updates inside createErrorBoundaryReset() without double-rendering or duplicating DOM', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const fail = signal(true);
+    const val = signal(0);
+    let resetFn = null;
+    let initRuns = 0;
+
+    function Recoverable() {
+      if (fail.value) throw new Error('fail-first');
+      onInit(() => {
+        initRuns++;
+        val.value = 99;
+      });
+      return h('span', { id: 'ok' }, String(val.value));
+    }
+
+    render(
+      h(
+        ErrorBoundary,
+        {
+          fallback: (_err, reset) => {
+            resetFn = reset;
+            return h('em', null, 'fallback');
+          },
+        },
+        h(Recoverable),
+      ),
+      container,
+    );
+    assert.equal(container.textContent, 'fallback');
+
+    fail.value = false;
+    resetFn();
+    assert.equal(initRuns, 1);
+    assert.equal(container.childNodes.length, 1);
+    assert.equal(container.querySelector('#ok').textContent, '99');
+
+    render(null, container);
+    assert.equal(val._subs.size, 0);
   });
 });

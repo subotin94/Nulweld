@@ -43,6 +43,55 @@ function getFreePort(host = '127.0.0.1') {
   });
 }
 
+function waitForCondition(predicate, { timeoutMs = 4000, intervalMs = 20, label = 'condition' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const check = () => {
+      try {
+        const res = predicate();
+        if (res) {
+          resolve(res);
+          return;
+        }
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      if (Date.now() >= deadline) {
+        reject(new Error(`Timed out waiting for ${label} after ${timeoutMs}ms`));
+        return;
+      }
+      const timer = setTimeout(check, intervalMs);
+      timer.unref();
+    };
+    check();
+  });
+}
+
+function waitForQuiet(getCount, { quietMs = 90, timeoutMs = 1500 } = {}) {
+  return new Promise((resolve) => {
+    let lastCount = getCount();
+    let lastChangedAt = Date.now();
+    const deadline = Date.now() + timeoutMs;
+    const tick = () => {
+      const cur = getCount();
+      const now = Date.now();
+      if (cur !== lastCount) {
+        lastCount = cur;
+        lastChangedAt = now;
+      }
+      if (now - lastChangedAt >= quietMs || now >= deadline) {
+        resolve(cur);
+        return;
+      }
+      const t = setTimeout(tick, 20);
+      t.unref();
+    };
+    const t = setTimeout(tick, 20);
+    t.unref();
+  });
+}
+
 function connectSse(baseUrl) {
   return new Promise((resolve, reject) => {
     const events = [];
@@ -355,11 +404,11 @@ describe('Workspace-Graph Multi-App Dev Watcher & Port Policies', () => {
       assert.equal(dev.backends.length, 1);
       assert.equal(dev.skipped.length, 0);
 
-      // Helper: pause briefly so OS fs.watch burst events from previous write settle before next assertion
-      const settle = (ms = 140) => new Promise((r) => setTimeout(r, ms));
+      // Wait until initial OS fs.watch bursts settle without relying on a rigid blind sleep
+      const waitQuietAll = () => waitForQuiet(() => sseA.events.length + sseB.events.length + sseIso.events.length);
 
       // 1. Saving common-ui reloads BOTH web-a AND web-b via live fs.watch, while isolated-app is untouched!
-      await settle();
+      await waitQuietAll();
       sseA.clear();
       sseB.clear();
       sseIso.clear();
@@ -372,7 +421,7 @@ describe('Workspace-Graph Multi-App Dev Watcher & Port Policies', () => {
       ]);
       assert.equal(evA1.event, 'reload');
       assert.equal(evB1.event, 'reload');
-      await settle();
+      await waitQuietAll();
       assert.equal(sseIso.events.length, 0, 'isolated-app should NOT reload when common-ui changes');
 
       // 2. Saving shared-domain restarts api-a first (waitForReady), then reloads web-a (NOT web-b or isolated-app)
@@ -386,7 +435,7 @@ describe('Workspace-Graph Multi-App Dev Watcher & Port Policies', () => {
       const evA2 = await sseA.waitForEvent((e) => e.event === 'reload');
       assert.equal(evA2.event, 'reload');
       assert.ok(dev.backends[0].getRestartCount() >= restartsBefore + 1);
-      await settle();
+      await waitQuietAll();
       assert.equal(sseB.events.length, 0, 'web-b does not depend on shared-domain');
       assert.equal(sseIso.events.length, 0, 'isolated-app does not depend on shared-domain');
 
@@ -411,7 +460,7 @@ describe('Workspace-Graph Multi-App Dev Watcher & Port Policies', () => {
       assert.equal(apiJson2.tag, 'api-v2');
 
       // 4. Saving an imported SCSS partial (_tokens.scss) emits `event: css` for parent `/styles.scss` (no full reload!)
-      await settle();
+      await waitQuietAll();
       sseA.clear();
       const partialFile = path.join(dirs.webADir, '_tokens.scss');
       fs.writeFileSync(partialFile, `$accent: #ff5500;\n`, 'utf8');
@@ -419,7 +468,7 @@ describe('Workspace-Graph Multi-App Dev Watcher & Port Policies', () => {
       const evCss = await sseA.waitForEvent((e) => e.event === 'css');
       assert.equal(evCss.event, 'css');
       assert.ok(evCss.data.files.includes('/styles.scss'), `Expected /styles.scss in ${JSON.stringify(evCss.data)}`);
-      await settle();
+      await waitQuietAll();
       assert.equal(sseA.events.some((e) => e.event === 'reload'), false);
 
       // 5. Saving a broken .tsx file pushes `event: error` with structured code frame (no reload); fixing emits reload
@@ -431,7 +480,7 @@ describe('Workspace-Graph Multi-App Dev Watcher & Port Policies', () => {
       assert.equal(evErr.event, 'error');
       assert.equal(evErr.data.project, 'web-a');
       assert.ok(evErr.data.message);
-      await settle();
+      await waitQuietAll();
       assert.equal(sseA.events.some((e) => e.event === 'reload'), false);
 
       sseA.clear();
@@ -444,7 +493,7 @@ describe('Workspace-Graph Multi-App Dev Watcher & Port Policies', () => {
       assert.equal(evRecovered.event, 'reload');
 
       // 6. Dynamic graph refresh: isolated-app adds an import to @acme/common-ui -> future edits to common-ui now reload isolated-app too!
-      await settle();
+      await waitQuietAll();
       sseIso.clear();
       const isoAppFile = path.join(dirs.isoDir, 'app.tsx');
       fs.writeFileSync(
@@ -454,7 +503,7 @@ describe('Workspace-Graph Multi-App Dev Watcher & Port Policies', () => {
       );
       await sseIso.waitForEvent((e) => e.event === 'reload');
 
-      await settle();
+      await waitQuietAll();
       sseIso.clear();
       fs.writeFileSync(commonFile, `export const UI_LABEL: string = 'Now Linked Everywhere';\n`, 'utf8');
       const evIsoNow = await sseIso.waitForEvent((e) => e.event === 'reload');
@@ -614,10 +663,10 @@ describe('Workspace-Graph Multi-App Dev Watcher & Port Policies', () => {
       interactive: false,
     });
     const sse = await connectSse(`http://127.0.0.1:${portWeb}`);
-    const settle = (ms = 140) => new Promise((r) => setTimeout(r, ms));
+    const waitQuiet = (quietMs = 90) => waitForQuiet(() => sse.events.length, { quietMs });
 
     try {
-      await settle();
+      await waitQuiet();
       const restarts0 = dev.backends[0].getRestartCount();
 
       // 1. Editing styles.scss in SPA mode MUST hot-swap CSS and MUST NOT restart SSR-linked `api`
@@ -627,7 +676,7 @@ describe('Workspace-Graph Multi-App Dev Watcher & Port Policies', () => {
       assert.equal(cssEv.event, 'css');
       assert.equal(cssEv.data.clearError, true);
       assert.equal(dev.backends[0].getRestartCount(), restarts0, 'CSS edit must NOT restart backend');
-      await settle();
+      await waitQuiet();
       assert.equal(sse.events.some((e) => e.event === 'reload'), false);
 
       // 2. Editing app.tsx in SPA mode reloads `web` without restarting `api`
@@ -637,10 +686,10 @@ describe('Workspace-Graph Multi-App Dev Watcher & Port Policies', () => {
       assert.equal(dev.backends[0].getRestartCount(), restarts0, 'SPA .tsx edit must NOT restart backend');
 
       // 3. Editing *.test.ts is ignored (neither reload nor backend restart)
-      await settle();
+      await waitQuiet();
       sse.clear();
       fs.writeFileSync(path.join(webDir, 'app.test.ts'), 'export const t = 1;\n', 'utf8');
-      await settle(250);
+      await waitQuiet(180);
       assert.equal(sse.events.length, 0, 'Test file edits should not trigger dev reload');
       assert.equal(dev.backends[0].getRestartCount(), restarts0);
 
@@ -649,7 +698,7 @@ describe('Workspace-Graph Multi-App Dev Watcher & Port Policies', () => {
       fs.writeFileSync(path.join(webDir, 'app.tsx'), 'export function App() { return <div><span>broken; }\n', 'utf8');
       await sse.waitForEvent((e) => e.event === 'error');
 
-      await settle();
+      await waitQuiet();
       sse.clear();
       fs.writeFileSync(path.join(webDir, 'styles.scss'), 'body { color: #333; }\n', 'utf8');
       const cssWhileBroken = await sse.waitForEvent((e) => e.event === 'css');
@@ -657,13 +706,13 @@ describe('Workspace-Graph Multi-App Dev Watcher & Port Policies', () => {
       assert.equal(sse.events.some((e) => e.event === 'clear-error'), false);
 
       // Fix app.tsx -> error clears and browser reloads
-      await settle();
+      await waitQuiet();
       sse.clear();
       fs.writeFileSync(path.join(webDir, 'app.tsx'), 'export function App() { return <div>Fixed</div>; }\n', 'utf8');
       await sse.waitForEvent((e) => e.event === 'reload');
 
       // 5. Backend syntax crash surfaces real SyntaxError headline & source frame over SSE overlay
-      await settle();
+      await waitQuiet();
       sse.clear();
       fs.writeFileSync(path.join(apiDir, 'main.ts'), 'const broken = (;\n', 'utf8');
       const beErr = await sse.waitForEvent((e) => e.event === 'error', 6000);
@@ -672,7 +721,7 @@ describe('Workspace-Graph Multi-App Dev Watcher & Port Policies', () => {
       assert.ok(beErr.data.file?.endsWith('main.ts'));
 
       // Restore valid backend -> recovers cleanly
-      await settle();
+      await waitQuiet();
       sse.clear();
       fs.writeFileSync(path.join(apiDir, 'main.ts'), validApiMain, 'utf8');
       await sse.waitForEvent((e) => e.event === 'reload', 6000);
@@ -781,5 +830,112 @@ server.listen(Number(process.env.PORT), process.env.HOST || '127.0.0.1');
     // Events after detach are ignored
     stdin.emit('data', Buffer.from('r'));
     assert.equal(events.length, 9);
+  });
+
+  it('HIGH: drains pendingRestart even after an earlier restart throws, prunes stale SCSS partial edges, and watches atomic root nulweld.json renames', async () => {
+    // 1. Drain pendingRestart after a failed runRestartOnce
+    const dir = makeTempDir('drain-after-throw');
+    const port = await getFreePort();
+    const entry = path.join(dir, 'server.mjs');
+    const validSrc = (tag) => `import http from 'node:http';
+const s = http.createServer((_req, res) => { res.writeHead(200); res.end(${JSON.stringify(tag)}); });
+s.listen(Number(process.env.PORT), process.env.HOST || '127.0.0.1');
+`;
+    fs.writeFileSync(entry, validSrc('v1'), 'utf8');
+    const backend = await startBackendServer({
+      entry,
+      port,
+      stdio: 'pipe',
+      silent: true,
+      waitForReady: true,
+      readyTimeoutMs: 2500,
+    });
+    try {
+      assert.equal(await (await fetch(`${backend.url}/`)).text(), 'v1');
+      // Write crashing entry and start restart #1, immediately fix entry and queue restart #2
+      fs.writeFileSync(entry, 'process.exit(1);\n', 'utf8');
+      const p1 = backend.restart('broken-first', { waitForReady: true });
+      fs.writeFileSync(entry, validSrc('recovered-v2'), 'utf8');
+      const p2 = backend.restart('fixed-second', { waitForReady: true });
+      await Promise.all([p1, p2]);
+
+      const body = await (await fetch(`${backend.url}/`)).text();
+      assert.equal(body, 'recovered-v2', 'Queued pendingRestart must drain and recover even when first restart failed');
+    } finally {
+      await backend.close();
+    }
+
+    // 2. Stale scssPartialMap edges are pruned & atomic root nulweld.json rename triggers reload
+    const wsDir = makeTempDir('scss-prune-atomic');
+    const webPort = await getFreePort();
+    const appDir = path.join(wsDir, 'apps', 'web');
+    fs.mkdirSync(appDir, { recursive: true });
+    const rootCfgPath = path.join(wsDir, 'nulweld.json');
+    fs.writeFileSync(
+      rootCfgPath,
+      JSON.stringify({ name: 'prune-ws', version: '0.1.0', imports: {}, workspace: { version: 1, scope: 'p' } }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(appDir, 'project.json'),
+      JSON.stringify({
+        name: 'web',
+        projectType: 'application',
+        runtime: 'browser',
+        targets: { dev: { executor: 'nulweld:dev', options: { port: webPort } } },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(path.join(appDir, 'index.html'), '<!DOCTYPE html><html><head><link rel="stylesheet" href="/a.scss"><link rel="stylesheet" href="/b.scss"></head><body>ok</body></html>', 'utf8');
+    const partialFile = path.join(appDir, '_old.scss');
+    const scssA = path.join(appDir, 'a.scss');
+    const scssB = path.join(appDir, 'b.scss');
+    fs.writeFileSync(partialFile, '$c: #111;\n', 'utf8');
+    fs.writeFileSync(scssA, "@use './old';\n.a { color: old.$c; }\n", 'utf8');
+    fs.writeFileSync(scssB, "@use './old';\n.b { color: old.$c; }\n", 'utf8');
+
+    const dev = await startWorkspaceDev({
+      targets: ['web'],
+      workspaceRoot: wsDir,
+      cwd: wsDir,
+      silent: true,
+      interactive: false,
+    });
+    const sse = await connectSse(`http://127.0.0.1:${webPort}`);
+    try {
+      await waitForQuiet(() => sse.events.length);
+
+      // Remove `@use './old'` from a.scss -> stale edge `_old.scss -> a.scss` must be pruned while `_old.scss -> b.scss` remains
+      sse.clear();
+      fs.writeFileSync(scssA, '.a { color: #222; }\n', 'utf8');
+      await sse.waitForEvent((e) => e.event === 'css');
+      await waitForQuiet(() => sse.events.length);
+
+      sse.clear();
+      fs.writeFileSync(partialFile, '$c: #333;\n', 'utf8');
+      const partialEv = await sse.waitForEvent((e) => e.event === 'css');
+      assert.ok(partialEv.data.files.includes('/b.scss'), 'b.scss still uses _old.scss');
+      assert.equal(
+        partialEv.data.files.includes('/a.scss'),
+        false,
+        `Stale edge to /a.scss must be pruned, got: ${JSON.stringify(partialEv.data.files)}`,
+      );
+
+      // Atomic temp-file + rename over root nulweld.json must still trigger reload via non-recursive rootDir watcher
+      await waitForQuiet(() => sse.events.length);
+      sse.clear();
+      const tmpCfg = path.join(wsDir, 'nulweld.json.tmp');
+      fs.writeFileSync(
+        tmpCfg,
+        JSON.stringify({ name: 'prune-ws', version: '0.1.0', imports: { '@demo/x': '/x.js' }, workspace: { version: 1, scope: 'p' } }),
+        'utf8',
+      );
+      fs.renameSync(tmpCfg, rootCfgPath);
+      const cfgReload = await sse.waitForEvent((e) => e.event === 'reload');
+      assert.equal(cfgReload.event, 'reload');
+    } finally {
+      sse.close();
+      await dev.close();
+    }
   });
 });

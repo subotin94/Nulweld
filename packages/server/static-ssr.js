@@ -49,6 +49,45 @@ const MIME_TYPES = Object.freeze({
 const DEFAULT_HASHED_RE = /[.-][a-f0-9]{8,}\.[a-z0-9]+$/i;
 
 /**
+ * Strip `http(s)://authority` origin prefix (if present) and query/hash suffix from a raw URL.
+ * Keeps non-origin colons (such as Windows drive letters `C:` or NTFS `::$DATA`) intact for rejection.
+ * @param {string} rawUrl
+ * @returns {string}
+ */
+function extractRawPathFromUrl(rawUrl) {
+  const str = String(rawUrl || '/');
+  const withoutOrigin = /^https?:\/\//i.test(str)
+    ? (str.replace(/^https?:\/\/[^/?#]+/i, '') || '/')
+    : str;
+  return withoutOrigin.split(/[?#]/, 1)[0];
+}
+
+/**
+ * Inspect an already-decoded path string for traversal, null bytes, backslashes, or colons
+ * without calling `decodeURIComponent` a second time (preserving literal `%` filenames like `discount-50%.png`).
+ * @param {string} decodedPath
+ * @returns {boolean}
+ */
+function hasUnsafeDecodedPath(decodedPath) {
+  if (typeof decodedPath !== 'string') return true;
+  if (decodedPath.includes('\0') || decodedPath.includes('\\') || decodedPath.includes(':')) return true;
+  for (const seg of decodedPath.split('/')) {
+    if (seg === '..') return true;
+  }
+  return false;
+}
+
+/**
+ * Check whether a `path.relative(root, target)` result escapes `root`
+ * without falsely flagging dot-prefixed filenames like `..foo.js`.
+ * @param {string} rel
+ * @returns {boolean}
+ */
+function isEscapingRelative(rel) {
+  return rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel);
+}
+
+/**
  * Inspect raw URL path for traversal, null bytes, backslashes, or encoded `..`.
  * @param {string} rawUrlPath
  * @returns {boolean}
@@ -72,11 +111,7 @@ export function hasUnsafePath(rawUrlPath) {
   } catch {
     return true;
   }
-  if (decoded.includes('\0') || decoded.includes('\\') || decoded.includes(':')) return true;
-  for (const seg of decoded.split('/')) {
-    if (seg === '..') return true;
-  }
-  return false;
+  return hasUnsafeDecodedPath(decoded);
 }
 
 /**
@@ -165,16 +200,23 @@ export function resolveStaticSafePath(rootDir, rawUrlPath, options = {}) {
   const relSegment = decoded.replace(/^\/+/, '');
   const resolved = path.resolve(rootResolved, relSegment);
   const rel = path.relative(rootResolved, resolved);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  if (isEscapingRelative(rel)) return null;
   if (!options.allowDotfiles && hasDotSegment(rel)) return null;
 
   if (fs.existsSync(rootResolved)) {
     try {
       const realRoot = fs.realpathSync(rootResolved);
-      if (fs.existsSync(resolved)) {
+      let lstat = null;
+      try {
+        lstat = fs.lstatSync(resolved);
+      } catch {
+        lstat = null;
+      }
+      if (lstat) {
+        // Resolves both regular entries and symlinks; broken symlinks throw ENOENT and return null safely.
         const realTarget = fs.realpathSync(resolved);
         const realRel = path.relative(realRoot, realTarget);
-        if (realRel.startsWith('..') || path.isAbsolute(realRel)) return null;
+        if (isEscapingRelative(realRel)) return null;
         if (!options.allowDotfiles && hasDotSegment(realRel)) return null;
         return realTarget;
       }
@@ -186,7 +228,7 @@ export function resolveStaticSafePath(rootDir, rawUrlPath, options = {}) {
       if (fs.existsSync(ancestor)) {
         const realAncestor = fs.realpathSync(ancestor);
         const ancRel = path.relative(realRoot, realAncestor);
-        if (ancRel.startsWith('..') || path.isAbsolute(ancRel)) return null;
+        if (isEscapingRelative(ancRel)) return null;
         if (!options.allowDotfiles && hasDotSegment(ancRel)) return null;
       }
     } catch {
@@ -201,16 +243,24 @@ export function resolveStaticSafePath(rootDir, rawUrlPath, options = {}) {
  * Distinguishes traversal/symlink escapes (`forbidden`), dotfiles (`dotfile`), missing (`missing`), and valid (`ok`).
  * @param {string} rootDir
  * @param {string} subPath
+ * @param {{ alreadyDecoded?: boolean }} [opts]
  * @returns {Promise<{ status: 'ok', realFile: string } | { status: 'dotfile' | 'forbidden' | 'missing' }>}
  */
-async function resolveStaticPathAsync(rootDir, subPath) {
-  if (hasUnsafePath(subPath)) return { status: 'forbidden' };
-  const raw = subPath.split(/[?#]/, 1)[0];
+async function resolveStaticPathAsync(rootDir, subPath, opts = undefined) {
+  let raw;
   let decoded;
-  try {
-    decoded = decodeURIComponent(raw);
-  } catch {
-    return { status: 'forbidden' };
+  if (opts?.alreadyDecoded) {
+    if (hasUnsafeDecodedPath(subPath)) return { status: 'forbidden' };
+    raw = subPath;
+    decoded = subPath;
+  } else {
+    if (hasUnsafePath(subPath)) return { status: 'forbidden' };
+    raw = subPath.split(/[?#]/, 1)[0];
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      return { status: 'forbidden' };
+    }
   }
 
   const rawSegments = raw.split('/').filter(Boolean);
@@ -225,7 +275,7 @@ async function resolveStaticPathAsync(rootDir, subPath) {
   const relSegment = decoded.replace(/^\/+/, '');
   const resolved = path.resolve(rootDir, relSegment);
   const rel = path.relative(rootDir, resolved);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+  if (isEscapingRelative(rel)) {
     return { status: 'forbidden' };
   }
   if (hasDotSegment(rel)) {
@@ -245,13 +295,19 @@ async function resolveStaticPathAsync(rootDir, subPath) {
   } catch (err) {
     const code = /** @type {NodeJS.ErrnoException} */ (err)?.code;
     if (code === 'ENOENT' || code === 'ENOTDIR') {
+      try {
+        const lstat = await fs.promises.lstat(resolved);
+        if (lstat.isSymbolicLink()) return { status: 'forbidden' };
+      } catch {
+        // Truly missing file
+      }
       return { status: 'missing' };
     }
     return { status: 'forbidden' };
   }
 
   const realRel = path.relative(realRoot, realTarget);
-  if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+  if (isEscapingRelative(realRel)) {
     return { status: 'forbidden' };
   }
   if (hasDotSegment(realRel)) {
@@ -362,7 +418,7 @@ export function createStaticAssetsMiddleware(options) {
       return next();
     }
 
-    const rawPathOnly = String(ctx.rawUrl || ctx.url.pathname).split(/[?#]/, 1)[0];
+    const rawPathOnly = extractRawPathFromUrl(ctx.rawUrl || ctx.url.pathname);
     const reqPathRaw = rawPathOnly.startsWith('/') ? rawPathOnly : ctx.url.pathname;
     if (hasUnsafePath(rawPathOnly)) {
       const candidatePath = normalizeDecodedPath(reqPathRaw);
@@ -381,11 +437,11 @@ export function createStaticAssetsMiddleware(options) {
     }
 
     const subPath = prefix === '/' ? decodedPath : (decodedPath.slice(prefix.length) || '/');
-    if (hasUnsafePath(subPath)) {
+    if (hasUnsafeDecodedPath(subPath)) {
       return forbiddenResponse();
     }
 
-    const resolved = await resolveStaticPathAsync(rootDir, subPath);
+    const resolved = await resolveStaticPathAsync(rootDir, subPath, { alreadyDecoded: true });
     if (resolved.status === 'forbidden') {
       return forbiddenResponse();
     }
@@ -416,7 +472,7 @@ export function createStaticAssetsMiddleware(options) {
       if (stat && stat.isFile()) {
         targetFile = resolved.realFile;
       } else if (stat && stat.isDirectory() && indexFile) {
-        const idxRes = await resolveStaticPathAsync(rootDir, path.posix.join(subPath, indexFile));
+        const idxRes = await resolveStaticPathAsync(rootDir, path.posix.join(subPath, indexFile), { alreadyDecoded: true });
         if (idxRes.status === 'ok') {
           try {
             const idxStat = await fs.promises.stat(idxRes.realFile);
@@ -444,7 +500,7 @@ export function createStaticAssetsMiddleware(options) {
       downstream instanceof Response &&
       downstream.status === 404
     ) {
-      const fallbackRes = await resolveStaticPathAsync(rootDir, `/${indexFile}`);
+      const fallbackRes = await resolveStaticPathAsync(rootDir, `/${indexFile}`, { alreadyDecoded: true });
       if (fallbackRes.status === 'ok') {
         const fallbackResponse = await serveStaticFile(fallbackRes.realFile, ctx, options, immutableRe, maxAge);
         if (fallbackResponse) {
@@ -668,7 +724,7 @@ export function createSsrMiddleware(options) {
     if (options.path && !matchPathPattern(options.path, checkPath)) {
       return next();
     }
-    if (excludePatterns.some((pat) => matchPathPattern(pat, checkPath))) {
+    if (excludePatterns.some((pat) => matchPathPattern(pat, checkPath, { exactRoot: true }))) {
       return next();
     }
 
@@ -808,6 +864,15 @@ export function createWebAppMiddleware(options) {
   if (effectiveMode === 'spa' && !options.root) {
     throw new TypeError('WebAppModule in "spa" mode requires a `root` directory path.');
   }
+  if (options.ssrStateKey !== undefined) {
+    if (
+      typeof options.ssrStateKey !== 'string' ||
+      !SAFE_JS_IDENT_RE.test(options.ssrStateKey) ||
+      FORBIDDEN_SSR_STATE_KEYS.has(options.ssrStateKey)
+    ) {
+      throw new TypeError(`Invalid ssrStateKey: ${String(options.ssrStateKey)}`);
+    }
+  }
 
   const rootDir = options.root ? path.resolve(options.root) : null;
   const prefix = normalizePath(options.prefix || '/');
@@ -827,18 +892,18 @@ export function createWebAppMiddleware(options) {
     headers: options.ssrHeaders,
   };
 
-  /** @type {{ resolved: boolean, realPath: string | null }} */
-  const rootIndexCache = { resolved: false, realPath: null };
+  /** @type {{ realPath: string | null }} */
+  const rootIndexCache = { realPath: null };
   async function getRootIndexRealPath() {
     if (!rootDir || !indexFile) return null;
-    if (rootIndexCache.resolved) return rootIndexCache.realPath;
+    if (rootIndexCache.realPath !== null) return rootIndexCache.realPath;
     try {
-      rootIndexCache.realPath = await fs.promises.realpath(path.join(rootDir, indexFile));
+      const resolved = await fs.promises.realpath(path.join(rootDir, indexFile));
+      rootIndexCache.realPath = resolved;
+      return resolved;
     } catch {
-      rootIndexCache.realPath = null;
+      return null;
     }
-    rootIndexCache.resolved = true;
-    return rootIndexCache.realPath;
   }
 
   const forbiddenResponse = () =>
@@ -849,7 +914,7 @@ export function createWebAppMiddleware(options) {
       return next();
     }
 
-    const rawPathOnly = String(ctx.rawUrl || ctx.url.pathname).split(/[?#]/, 1)[0];
+    const rawPathOnly = extractRawPathFromUrl(ctx.rawUrl || ctx.url.pathname);
     const reqPathRaw = rawPathOnly.startsWith('/') ? rawPathOnly : ctx.url.pathname;
     if (hasUnsafePath(rawPathOnly)) {
       const candidatePath = normalizeDecodedPath(reqPathRaw);
@@ -868,13 +933,13 @@ export function createWebAppMiddleware(options) {
     }
 
     const subPath = prefix === '/' ? decodedPath : (decodedPath.slice(prefix.length) || '/');
-    if (hasUnsafePath(subPath)) {
+    if (hasUnsafeDecodedPath(subPath)) {
       return forbiddenResponse();
     }
 
     // 1. Try exact static asset under `rootDir` (if configured)
     if (rootDir) {
-      const resolved = await resolveStaticPathAsync(rootDir, subPath);
+      const resolved = await resolveStaticPathAsync(rootDir, subPath, { alreadyDecoded: true });
       if (resolved.status === 'forbidden') {
         return forbiddenResponse();
       }
@@ -918,7 +983,7 @@ export function createWebAppMiddleware(options) {
             targetFile = resolved.realFile;
           }
         } else if (stat && stat.isDirectory() && effectiveMode === 'spa' && indexFile) {
-          const idxRes = await resolveStaticPathAsync(rootDir, path.posix.join(subPath, indexFile));
+          const idxRes = await resolveStaticPathAsync(rootDir, path.posix.join(subPath, indexFile), { alreadyDecoded: true });
           if (idxRes.status === 'ok') {
             try {
               const idxStat = await fs.promises.stat(idxRes.realFile);
@@ -943,7 +1008,7 @@ export function createWebAppMiddleware(options) {
     }
 
     // 3. Do not fallback for excluded backend prefixes or explicit file extensions
-    if (excludePatterns.some((pat) => matchPathPattern(pat, decodedPath))) {
+    if (excludePatterns.some((pat) => matchPathPattern(pat, decodedPath, { exactRoot: true }))) {
       return downstream;
     }
     if (path.extname(subPath)) {
@@ -963,7 +1028,7 @@ export function createWebAppMiddleware(options) {
 
     // SPA fallback to `<rootDir>/<indexFile>`
     if (rootDir && indexFile) {
-      const fallbackRes = await resolveStaticPathAsync(rootDir, `/${indexFile}`);
+      const fallbackRes = await resolveStaticPathAsync(rootDir, `/${indexFile}`, { alreadyDecoded: true });
       if (fallbackRes.status === 'ok') {
         const fallbackResponse = await serveStaticFile(fallbackRes.realFile, ctx, options, immutableRe, maxAge);
         if (fallbackResponse) {

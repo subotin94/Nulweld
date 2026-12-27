@@ -13,17 +13,23 @@ export const ORM_OPTIONS = createToken('ORM_OPTIONS');
 export const DATA_SOURCE_TOKEN = createToken('DATA_SOURCE');
 export const ENTITY_MANAGER_TOKEN = createToken('ENTITY_MANAGER');
 
+const ORM_BARE_SPECIFIER = '@nulweld/orm';
+
 /**
- * Attempt eager load of `@nulweld/orm` via relative intra-repo path so `DataSource`,
- * `EntityManager`, and `getRepositoryToken` match the exact symbols/classes imported by apps.
- * Falls back gracefully if `@nulweld/orm` is not installed.
+ * Attempt eager load of `@nulweld/orm` via relative intra-repo path (with bare `@nulweld/orm`
+ * fallback for standalone installs) so `DataSource`, `EntityManager`, and `getRepositoryToken`
+ * match the exact symbols/classes imported by apps.
  * @type {any}
  */
 let cachedOrmPeer = null;
 try {
   cachedOrmPeer = await import('../orm/index.js');
 } catch {
-  cachedOrmPeer = null;
+  try {
+    cachedOrmPeer = await import(ORM_BARE_SPECIFIER);
+  } catch {
+    cachedOrmPeer = null;
+  }
 }
 
 /**
@@ -35,36 +41,68 @@ async function ensureOrmPeer() {
   try {
     cachedOrmPeer = await import('../orm/index.js');
     return cachedOrmPeer;
-  } catch (err) {
-    throw new Error(
-      `OrmModule requires @nulweld/orm ("../orm/index.js") to be available: ${/** @type {Error} */ (err)?.message || err}`
-    );
+  } catch {
+    try {
+      cachedOrmPeer = await import(ORM_BARE_SPECIFIER);
+      return cachedOrmPeer;
+    } catch (err) {
+      throw new Error(
+        `OrmModule requires @nulweld/orm to be available: ${/** @type {Error} */ (err)?.message || err}`
+      );
+    }
   }
 }
 
 /**
- * Resolve a repository injection token matching `@nulweld/orm`'s `getRepositoryToken(entity)`.
+ * Resolve a named DataSource DI token (`DATA_SOURCE_TOKEN` for `'default'`, or scoped symbol otherwise).
+ * @param {string} [dataSourceName='default']
+ * @returns {symbol}
+ */
+function resolveDataSourceToken(dataSourceName = 'default') {
+  if (!dataSourceName || dataSourceName === 'default') return DATA_SOURCE_TOKEN;
+  return Symbol.for(`nulweld.orm.dataSource:${dataSourceName}`);
+}
+
+/**
+ * Resolve a repository injection token matching `@nulweld/orm`'s `getRepositoryToken(entity, dataSourceName)`.
  * @param {any} entity
+ * @param {string} [dataSourceName='default']
  * @returns {symbol | string}
  */
-export function getOrmRepositoryToken(entity) {
+export function getOrmRepositoryToken(entity, dataSourceName = 'default') {
   if (cachedOrmPeer && typeof cachedOrmPeer.getRepositoryToken === 'function') {
-    return cachedOrmPeer.getRepositoryToken(entity);
+    return cachedOrmPeer.getRepositoryToken(entity, dataSourceName);
   }
   const name = typeof entity === 'function'
     ? entity.name
     : (entity?.name || entity?.table || String(entity));
-  return Symbol.for(`nulweld.orm.repository:${name}`);
+  return Symbol.for(`nulweld.orm.repository:${dataSourceName}:${name}`);
 }
 
 /**
- * Lifecycle manager closing the `DataSource` pool cleanly during `onModuleDestroy()`
- * (in reverse topological order after services & controllers stop).
+ * Lifecycle manager initializing/synchronizing the `DataSource` during `onModuleInit()`
+ * (after all `OrmModule.forFeature()` entities have registered) and closing the pool
+ * cleanly during `onModuleDestroy()` in reverse topological order.
  */
 class OrmLifecycleManager {
-  /** @param {any} dataSource */
-  constructor(dataSource) {
+  /**
+   * @param {any} dataSource
+   * @param {any} [options]
+   */
+  constructor(dataSource, options = {}) {
     this.dataSource = dataSource;
+    this.options = options || {};
+  }
+
+  async onModuleInit() {
+    if (!this.dataSource) return;
+    if (
+      this.options.autoInitialize !== false &&
+      !this.dataSource.isInitialized &&
+      typeof this.dataSource.initialize === 'function'
+    ) {
+      await this.dataSource.initialize();
+    }
   }
 
   async onModuleDestroy() {
@@ -78,11 +116,13 @@ class OrmLifecycleManager {
 }
 
 /**
- * Build or initialize a `DataSource` from `OrmModule.forRoot` options.
+ * Build a `DataSource` instance from `OrmModule.forRoot` options without running
+ * `initialize()`/`synchronize()` yet (deferred to `OrmLifecycleManager.onModuleInit()`
+ * so `OrmModule.forFeature()` entities are registered before schema synchronization).
  * @param {any} options
  * @returns {Promise<any>}
  */
-async function initializeDataSource(options) {
+async function createDataSourceInstance(options) {
   let ds = options?.dataSource || null;
   if (!ds) {
     const orm = await ensureOrmPeer();
@@ -91,10 +131,6 @@ async function initializeDataSource(options) {
       throw new Error('OrmModule: @nulweld/orm does not export a DataSource constructor.');
     }
     ds = new DataSourceCtor(options);
-  }
-
-  if (options?.autoInitialize !== false && !ds.isInitialized && typeof ds.initialize === 'function') {
-    await ds.initialize();
   }
   return ds;
 }
@@ -106,6 +142,7 @@ export const OrmModule = {
   /**
    * Configure and initialize a root `@nulweld/orm` `DataSource` for the application.
    * @param {Record<string, any> & {
+   *   name?: string,
    *   dataSource?: any,
    *   DataSourceClass?: any,
    *   autoInitialize?: boolean,
@@ -114,54 +151,62 @@ export const OrmModule = {
    */
   forRoot(options = {}) {
     const isGlobal = options.global ?? true;
+    const dataSourceName = options.name || options.dataSource?.name || 'default';
+    const dsToken = resolveDataSourceToken(dataSourceName);
+    const isDefault = dsToken === DATA_SOURCE_TOKEN;
     const DataSourceCtor = options.DataSourceClass || options.dataSource?.constructor || cachedOrmPeer?.DataSource || null;
     const EntityManagerCtor = cachedOrmPeer?.EntityManager || null;
+    const lifecycleToken = isDefault ? OrmLifecycleManager : createToken(`OrmLifecycleManager:${dataSourceName}`);
 
     /** @type {any[]} */
     const providers = [
       { provide: ORM_OPTIONS, useValue: options },
       {
-        provide: DATA_SOURCE_TOKEN,
-        useFactory: () => initializeDataSource(options),
+        provide: dsToken,
+        useFactory: () => createDataSourceInstance(options),
       },
       {
-        provide: ENTITY_MANAGER_TOKEN,
-        inject: [DATA_SOURCE_TOKEN],
-        useFactory: (ds) => ds.manager,
-      },
-      {
-        provide: OrmLifecycleManager,
-        inject: [DATA_SOURCE_TOKEN],
-        useFactory: (ds) => new OrmLifecycleManager(ds),
+        provide: lifecycleToken,
+        inject: [dsToken],
+        useFactory: (ds) => new OrmLifecycleManager(ds, options),
       },
     ];
 
     /** @type {any[]} */
-    const exportsList = [ORM_OPTIONS, DATA_SOURCE_TOKEN, ENTITY_MANAGER_TOKEN];
+    const exportsList = [ORM_OPTIONS, dsToken];
 
-    if (DataSourceCtor) {
+    if (isDefault) {
       providers.push({
-        provide: DataSourceCtor,
-        useExisting: DATA_SOURCE_TOKEN,
+        provide: ENTITY_MANAGER_TOKEN,
+        inject: [dsToken],
+        useFactory: (ds) => ds.manager,
       });
-      exportsList.push(DataSourceCtor);
-    }
+      exportsList.push(ENTITY_MANAGER_TOKEN);
 
-    if (EntityManagerCtor) {
-      providers.push({
-        provide: EntityManagerCtor,
-        useExisting: ENTITY_MANAGER_TOKEN,
-      });
-      exportsList.push(EntityManagerCtor);
+      if (DataSourceCtor) {
+        providers.push({
+          provide: DataSourceCtor,
+          useExisting: dsToken,
+        });
+        exportsList.push(DataSourceCtor);
+      }
+
+      if (EntityManagerCtor) {
+        providers.push({
+          provide: EntityManagerCtor,
+          useExisting: ENTITY_MANAGER_TOKEN,
+        });
+        exportsList.push(EntityManagerCtor);
+      }
     }
 
     // Also register repositories for any entities declared directly in forRoot({ entities })
     if (Array.isArray(options.entities)) {
       for (const entity of options.entities) {
-        const repoToken = getOrmRepositoryToken(entity);
+        const repoToken = getOrmRepositoryToken(entity, dataSourceName);
         providers.push({
           provide: repoToken,
-          inject: [DATA_SOURCE_TOKEN],
+          inject: [dsToken],
           useFactory: (ds) => ds.getRepository(entity),
         });
         exportsList.push(repoToken);
@@ -169,7 +214,10 @@ export const OrmModule = {
     }
 
     return {
-      module: defineModule({ name: 'OrmModule', global: isGlobal }),
+      module: defineModule({
+        name: isDefault ? 'OrmModule' : `OrmModule(${dataSourceName})`,
+        global: isGlobal,
+      }),
       global: isGlobal,
       providers,
       exports: exportsList,
@@ -179,6 +227,7 @@ export const OrmModule = {
   /**
    * Asynchronously configure `OrmModule` using injected services (e.g. `ConfigService`).
    * @param {{
+   *   name?: string,
    *   imports?: any[],
    *   inject?: any[],
    *   useFactory: (...args: any[]) => Record<string, any> | Promise<Record<string, any>>,
@@ -188,8 +237,12 @@ export const OrmModule = {
    */
   forRootAsync(asyncOptions) {
     const isGlobal = asyncOptions.global ?? true;
+    const dataSourceName = asyncOptions.name || 'default';
+    const dsToken = resolveDataSourceToken(dataSourceName);
+    const isDefault = dsToken === DATA_SOURCE_TOKEN;
     const DataSourceCtor = asyncOptions.DataSourceClass || cachedOrmPeer?.DataSource || null;
     const EntityManagerCtor = cachedOrmPeer?.EntityManager || null;
+    const lifecycleToken = isDefault ? OrmLifecycleManager : createToken(`OrmLifecycleManager:${dataSourceName}`);
 
     /** @type {any[]} */
     const providers = [
@@ -199,36 +252,43 @@ export const OrmModule = {
         useFactory: asyncOptions.useFactory,
       },
       {
-        provide: DATA_SOURCE_TOKEN,
+        provide: dsToken,
         inject: [ORM_OPTIONS],
-        useFactory: (opts) => initializeDataSource(opts || {}),
+        useFactory: (opts) => createDataSourceInstance(opts || {}),
       },
       {
-        provide: ENTITY_MANAGER_TOKEN,
-        inject: [DATA_SOURCE_TOKEN],
-        useFactory: (ds) => ds.manager,
-      },
-      {
-        provide: OrmLifecycleManager,
-        inject: [DATA_SOURCE_TOKEN],
-        useFactory: (ds) => new OrmLifecycleManager(ds),
+        provide: lifecycleToken,
+        inject: [dsToken, ORM_OPTIONS],
+        useFactory: (ds, opts) => new OrmLifecycleManager(ds, opts || {}),
       },
     ];
 
     /** @type {any[]} */
-    const exportsList = [ORM_OPTIONS, DATA_SOURCE_TOKEN, ENTITY_MANAGER_TOKEN];
+    const exportsList = [ORM_OPTIONS, dsToken];
 
-    if (DataSourceCtor) {
-      providers.push({ provide: DataSourceCtor, useExisting: DATA_SOURCE_TOKEN });
-      exportsList.push(DataSourceCtor);
-    }
-    if (EntityManagerCtor) {
-      providers.push({ provide: EntityManagerCtor, useExisting: ENTITY_MANAGER_TOKEN });
-      exportsList.push(EntityManagerCtor);
+    if (isDefault) {
+      providers.push({
+        provide: ENTITY_MANAGER_TOKEN,
+        inject: [dsToken],
+        useFactory: (ds) => ds.manager,
+      });
+      exportsList.push(ENTITY_MANAGER_TOKEN);
+
+      if (DataSourceCtor) {
+        providers.push({ provide: DataSourceCtor, useExisting: dsToken });
+        exportsList.push(DataSourceCtor);
+      }
+      if (EntityManagerCtor) {
+        providers.push({ provide: EntityManagerCtor, useExisting: ENTITY_MANAGER_TOKEN });
+        exportsList.push(EntityManagerCtor);
+      }
     }
 
     return {
-      module: defineModule({ name: 'OrmModule', global: isGlobal }),
+      module: defineModule({
+        name: isDefault ? 'OrmModule' : `OrmModule(${dataSourceName})`,
+        global: isGlobal,
+      }),
       global: isGlobal,
       imports: asyncOptions.imports || [],
       providers,
@@ -237,28 +297,64 @@ export const OrmModule = {
   },
 
   /**
-   * Register entity repositories (`getRepositoryToken(Entity)`) scoped to a feature module.
+   * Register entity repositories (`getRepositoryToken(Entity, dataSourceName)`) scoped to a feature module.
+   * Optionally accepts a `dataSource` instance, a `dataSourceName` string, or `{ dataSource?, dataSourceName?, imports? }`.
    * @param {any[]} entities
+   * @param {string | Record<string, any>} [dataSourceOrOptions]
    */
-  forFeature(entities = []) {
+  forFeature(entities = [], dataSourceOrOptions = undefined) {
     const list = Array.isArray(entities) ? entities : [entities];
+    let explicitDataSource = null;
+    let dataSourceName = 'default';
+    /** @type {any[]} */
+    let extraImports = [];
+
+    if (typeof dataSourceOrOptions === 'string') {
+      dataSourceName = dataSourceOrOptions;
+    } else if (dataSourceOrOptions && typeof dataSourceOrOptions === 'object') {
+      if (typeof dataSourceOrOptions.getRepository === 'function') {
+        explicitDataSource = dataSourceOrOptions;
+        dataSourceName = dataSourceOrOptions.name || 'default';
+      } else {
+        explicitDataSource = dataSourceOrOptions.dataSource || null;
+        dataSourceName = dataSourceOrOptions.dataSourceName || dataSourceOrOptions.name || explicitDataSource?.name || 'default';
+        if (Array.isArray(dataSourceOrOptions.imports)) {
+          extraImports = [...dataSourceOrOptions.imports];
+        }
+      }
+    }
+
+    const dsToken = resolveDataSourceToken(dataSourceName);
+
     /** @type {any[]} */
     const providers = [];
     /** @type {any[]} */
     const exportsList = [];
 
     for (const entity of list) {
-      const repoToken = getOrmRepositoryToken(entity);
-      providers.push({
-        provide: repoToken,
-        inject: [DATA_SOURCE_TOKEN],
-        useFactory: (ds) => {
-          if (typeof ds.registerEntity === 'function') {
-            ds.registerEntity(entity);
-          }
-          return ds.getRepository(entity);
-        },
-      });
+      const repoToken = getOrmRepositoryToken(entity, dataSourceName);
+      providers.push(
+        explicitDataSource
+          ? {
+              provide: repoToken,
+              useFactory: () => {
+                if (typeof explicitDataSource.registerEntity === 'function') {
+                  explicitDataSource.registerEntity(entity);
+                }
+                return explicitDataSource.getRepository(entity);
+              },
+            }
+          : {
+              provide: repoToken,
+              inject: [dsToken],
+              useFactory: (ds) => {
+                if (typeof ds.registerEntity === 'function') {
+                  ds.registerEntity(entity);
+                }
+                return ds.getRepository(entity);
+              },
+            }
+      );
       exportsList.push(repoToken);
     }
 
@@ -266,6 +362,7 @@ export const OrmModule = {
       module: defineModule({
         name: `OrmFeatureModule(${list.map((e) => e?.name || 'Entity').join(',')})`,
       }),
+      ...(extraImports.length > 0 ? { imports: extraImports } : {}),
       providers,
       exports: exportsList,
     };

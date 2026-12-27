@@ -20,7 +20,6 @@ import {
   describeValueType,
   hasOwn,
   isForbiddenKey,
-  isPlainObject,
   isRecordObject,
   toSerializableValue,
 } from './compat.js';
@@ -200,7 +199,7 @@ export class ObjectSchema extends BaseSchema {
       defineSafeProperty(
         nextShape,
         key,
-        shouldWrap && !field.isOptional() ? field.optional() : field,
+        shouldWrap && !(field instanceof OptionalSchema) ? field.optional() : field,
       );
     }
     return new ObjectSchema(nextShape, {
@@ -819,9 +818,11 @@ export class TupleSchema extends BaseSchema {
     /** @type {Record<string, unknown>} */
     const js = {
       type: 'array',
-      prefixItems: this.items.map((item) => item.toJsonSchema()),
       minItems: this.items.length,
     };
+    if (this.items.length > 0) {
+      js.prefixItems = this.items.map((item) => item.toJsonSchema());
+    }
     if (this._rest) {
       js.items = this._rest.toJsonSchema();
     } else {
@@ -1184,7 +1185,7 @@ function mergeIntersectionValues(a, b) {
     }
     return { ok: true, data: merged };
   }
-  if (isPlainObject(a) && isPlainObject(b)) {
+  if (isRecordObject(a) && isRecordObject(b)) {
     /** @type {Record<string, unknown>} */
     const out = {};
     for (const key of Object.keys(a)) {

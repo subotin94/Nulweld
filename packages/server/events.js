@@ -12,9 +12,22 @@ import { requestContextStorage } from './di.js';
  * AsyncLocalStorage-preserving typed in-process EventBus.
  */
 export class EventBus {
-  constructor() {
+  /**
+   * @param {{ onError?: (err: unknown, event: string | symbol, payload: any) => void }} [options]
+   */
+  constructor(options = {}) {
     /** @type {Map<string | symbol, Set<{ handler: Function, once: boolean }>>} */
     this._listeners = new Map();
+    /** @type {((err: unknown, event: string | symbol, payload: any) => void) | null} */
+    this._onError = typeof options?.onError === 'function' ? options.onError : null;
+  }
+
+  /**
+   * Register or replace the fire-and-forget error handler invoked when an `emit()` listener fails.
+   * @param {((err: unknown, event: string | symbol, payload: any) => void) | null} handler
+   */
+  setErrorHandler(handler) {
+    this._onError = typeof handler === 'function' ? handler : null;
   }
 
   /**
@@ -37,7 +50,9 @@ export class EventBus {
     set.add(entry);
     return () => {
       set.delete(entry);
-      if (set.size === 0) this._listeners.delete(event);
+      if (set.size === 0 && this._listeners.get(event) === set) {
+        this._listeners.delete(event);
+      }
     };
   }
 
@@ -61,7 +76,9 @@ export class EventBus {
     set.add(entry);
     return () => {
       set.delete(entry);
-      if (set.size === 0) this._listeners.delete(event);
+      if (set.size === 0 && this._listeners.get(event) === set) {
+        this._listeners.delete(event);
+      }
     };
   }
 
@@ -82,7 +99,9 @@ export class EventBus {
         set.delete(entry);
       }
     }
-    if (set.size === 0) this._listeners.delete(event);
+    if (set.size === 0 && this._listeners.get(event) === set) {
+      this._listeners.delete(event);
+    }
   }
 
   /**
@@ -91,20 +110,24 @@ export class EventBus {
    * @template T
    * @param {string | symbol} event
    * @param {T} payload
+   * @param {{ onError?: (err: unknown, event: string | symbol, payload: T) => void }} [opts]
    * @returns {boolean} true if any listeners were invoked
    */
-  emit(event, payload) {
+  emit(event, payload, opts = undefined) {
     const set = this._listeners.get(event);
     if (!set || set.size === 0) return false;
 
     const snapshotStore = requestContextStorage.getStore();
     const bindAsync = AsyncResource.bind;
     const entries = [...set];
+    const errorHandler = typeof opts?.onError === 'function' ? opts.onError : this._onError;
 
     for (const entry of entries) {
       if (entry.once) {
         set.delete(entry);
-        if (set.size === 0) this._listeners.delete(event);
+        if (set.size === 0 && this._listeners.get(event) === set) {
+          this._listeners.delete(event);
+        }
       }
       const invoke = bindAsync(() => {
         if (snapshotStore !== undefined) {
@@ -115,8 +138,14 @@ export class EventBus {
 
       Promise.resolve()
         .then(() => invoke())
-        .catch(() => {
-          // Fire-and-forget emit swallows unhandled rejections safely; use emitAsync() to await errors
+        .catch((err) => {
+          if (typeof errorHandler === 'function') {
+            try {
+              errorHandler(err, event, payload);
+            } catch {
+              // Never allow error reporter to cause an unhandled rejection
+            }
+          }
         });
     }
     return true;
@@ -140,7 +169,9 @@ export class EventBus {
     for (const entry of entries) {
       if (entry.once) {
         set.delete(entry);
-        if (set.size === 0) this._listeners.delete(event);
+        if (set.size === 0 && this._listeners.get(event) === set) {
+          this._listeners.delete(event);
+        }
       }
       const res = snapshotStore !== undefined
         ? await requestContextStorage.run(snapshotStore, () => entry.handler(payload))

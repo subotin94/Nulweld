@@ -799,4 +799,201 @@ describe('@nulweld/schema — class-validator / class-transformer DTOs', () => {
     assert.equal(extRes.title, 'trimmed');
     assert.equal(extRes.extraFlag, true);
   });
+
+  it('preserves nested DTO hydration and validation across ClassObjectSchema.pick/omit/extend/merge/partial', () => {
+    const orderSchema = classToSchema(CreateOrderDto);
+
+    // 1. .pick(['shippingAddress']) must NOT erase AddressDto fields or bypass AddressDto validation
+    const pickedAddr = orderSchema.pick(['shippingAddress']);
+    const pickedOk = pickedAddr.parse({
+      shippingAddress: { street: '  123 Main St  ', city: 'Berlin', zip: '10115' },
+    });
+    assert.ok(pickedOk instanceof CreateOrderDto);
+    assert.ok(pickedOk.shippingAddress instanceof AddressDto);
+    assert.equal(pickedOk.shippingAddress.street, '123 Main St');
+    assert.equal(pickedOk.shippingAddress.city, 'Berlin');
+    assert.equal(pickedOk.shippingAddress.zip, '10115');
+
+    const pickedBad = pickedAddr.safeParse({
+      shippingAddress: { street: 'X', city: '' },
+    });
+    assert.equal(pickedBad.ok, false);
+    assert.ok(pickedBad.issues.some((i) => i.path.join('.') === 'shippingAddress.street'));
+    assert.ok(pickedBad.issues.some((i) => i.path.join('.') === 'shippingAddress.city'));
+
+    // .pick(['shippingAddress']).strict() accepts AddressDto fields and rejects unknown fields on root or AddressDto
+    assert.equal(
+      pickedAddr.strict().safeParse({ shippingAddress: { street: '123 Main St', city: 'Berlin' } }).ok,
+      true,
+    );
+    assert.equal(
+      pickedAddr.strict().safeParse({
+        email: 'buyer@example.com',
+        shippingAddress: { street: '123 Main St', city: 'Berlin' },
+      }).ok,
+      false,
+    );
+    assert.equal(
+      pickedAddr.strict().safeParse({ shippingAddress: { street: '123 Main St', city: 'Berlin', rogue: 1 } }).ok,
+      false,
+    );
+
+    // 2. .omit(['email']) preserves nested items & shippingAddress validation
+    const omitted = orderSchema.omit(['email']);
+    const omittedBad = omitted.safeParse({
+      customerName: 'Acme Corp',
+      shippingAddress: { street: '123 Main St', city: 'Berlin' },
+      items: [{ sku: 'BAD', quantity: -1, unitPrice: 10 }],
+    });
+    assert.equal(omittedBad.ok, false);
+    assert.ok(omittedBad.issues.some((i) => i.path.join('.') === 'items.0.sku'));
+
+    // 3. .extend()/.merge() extraKeys do NOT leak into nested DTO strict validation
+    const extendedStrict = orderSchema.extend({ extraRoot: s.string() }).strict();
+    const leakedExtra = extendedStrict.safeParse(
+      validOrderPayload({
+        extraRoot: 'ok',
+        shippingAddress: { street: '123 Main St', city: 'Berlin', extraRoot: 'should-fail' },
+      }),
+    );
+    assert.equal(leakedExtra.ok, false);
+    assert.ok(leakedExtra.issues.some((i) => i.path.join('.') === 'shippingAddress.extraRoot'));
+
+    // 4. .partial() is shallow — nested DTOs still enforce required fields & constraints, while omitted root @Default is skipped
+    const partialOrder = orderSchema.partial();
+    const partialOk = partialOrder.parse({ customerName: '  Acme Corp  ' });
+    assert.equal(partialOk.customerName, 'Acme Corp');
+    assert.equal(partialOk.status, undefined, 'partial() must skip @Default for omitted root properties');
+    assert.equal(partialOk.currency, undefined, 'partial() must skip @Default for omitted root properties');
+    assert.equal(partialOk.tags, undefined, 'partial() must skip @Default for omitted root properties');
+
+    const partialBadNested = partialOrder.safeParse({
+      shippingAddress: { street: '123 Main St' }, // missing required city!
+    });
+    assert.equal(partialBadNested.ok, false);
+    assert.ok(partialBadNested.issues.some((i) => i.path.join('.') === 'shippingAddress.city'));
+  });
+
+  it('detects own __proto__/constructor/prototype on nested plain objects in validateSync/validate/validateOrReject and strips non-whitelisted nested keys', async () => {
+    const order = plainToInstance(CreateOrderDto, validOrderPayload());
+    order.shippingAddress = JSON.parse('{"street":"123 Main St","city":"Berlin","__proto__":{"polluted":true}}');
+
+    const errs = validateSync(order);
+    const addrErr = errs.find((e) => e.property === 'shippingAddress');
+    assert.ok(addrErr);
+    assert.ok(addrErr.children.some((c) => c.property === '__proto__' && c.constraints.forbidden_key));
+
+    const asyncErrs = await validate(order);
+    assert.ok(asyncErrs.some((e) => e.property === 'shippingAddress'));
+
+    await assert.rejects(
+      () => validateOrReject(order),
+      (err) =>
+        err instanceof SchemaValidationError &&
+        err.issues.some((i) => i.path.join('.') === 'shippingAddress.__proto__' && i.code === 'forbidden_key'),
+    );
+
+    // Array element nested plain object with own constructor/prototype/__proto__
+    const orderArr = plainToInstance(CreateOrderDto, validOrderPayload());
+    orderArr.items = [
+      JSON.parse('{"sku":"AB-1001","quantity":2,"unitPrice":10,"constructor":{"bad":1}}'),
+    ];
+    await assert.rejects(
+      () => validateOrReject(orderArr),
+      (err) =>
+        err instanceof SchemaValidationError &&
+        err.issues.some((i) => i.path.join('.') === 'items.0.constructor' && i.code === 'forbidden_key'),
+    );
+
+    // whitelist: true (without forbidNonWhitelisted) strips extraneous keys on nested plain objects in place
+    const orderWhite = plainToInstance(CreateOrderDto, validOrderPayload());
+    orderWhite.shippingAddress = { street: '123 Main St', city: 'Berlin', rogueAddr: 'drop' };
+    orderWhite.items = [{ sku: 'AB-1001', quantity: 2, unitPrice: 10, rogueItem: 'drop' }];
+    assert.deepEqual(validateSync(orderWhite, { whitelist: true }), []);
+    assert.equal('rogueAddr' in orderWhite.shippingAddress, false);
+    assert.equal('rogueItem' in orderWhite.items[0], false);
+  });
+
+  it('supports selective ClassObjectSchema.partial(keysOrMask), ClassObjectSchema.required(keysOrMask), @IsUrl hardening, and s.intersection() with ClassObjectSchema', () => {
+    class ProfileDto {
+      id;
+      handle;
+      bio;
+      role;
+      website;
+    }
+    IsUUID('4')(ProfileDto.prototype, 'id');
+    Trim()(ProfileDto.prototype, 'handle');
+    IsString()(ProfileDto.prototype, 'handle');
+    MinLength(3)(ProfileDto.prototype, 'handle');
+    IsOptional()(ProfileDto.prototype, 'bio');
+    IsNullable()(ProfileDto.prototype, 'bio');
+    IsString()(ProfileDto.prototype, 'bio');
+    Default('member')(ProfileDto.prototype, 'role');
+    IsString()(ProfileDto.prototype, 'role');
+    IsOptional()(ProfileDto.prototype, 'website');
+    IsUrl({ require_tld: true, require_protocol: false })(ProfileDto.prototype, 'website');
+
+    const base = classToSchema(ProfileDto);
+
+    // Selective partial(['id', 'role']) keeps handle required and skips @Default on omitted role
+    const partialSubset = base.partial(['id', 'role']);
+    assert.ok(partialSubset instanceof ClassObjectSchema);
+    assert.equal(partialSubset.safeParse({}).ok, false);
+    const partialRes = partialSubset.parse({ handle: '  alice  ' });
+    assert.ok(partialRes instanceof ProfileDto);
+    assert.equal(partialRes.handle, 'alice');
+    assert.equal(partialRes.role, undefined);
+
+    // Selective partial with mask
+    const partialMask = base.partial({ id: true });
+    const maskRes = partialMask.parse({ handle: '  bob  ' });
+    assert.equal(maskRes.handle, 'bob');
+    assert.equal(maskRes.role, 'member');
+
+    // ClassObjectSchema.required() preserves ClassObjectSchema, transforms, and enforces @IsOptional fields
+    const reqAll = base.partial().required();
+    assert.ok(reqAll instanceof ClassObjectSchema);
+    assert.equal(
+      reqAll.safeParse({ id: '550e8400-e29b-41d4-a716-446655440000', handle: 'alice', website: 'example.com' }).ok,
+      false,
+      'required() must reject missing @IsOptional() bio',
+    );
+    const reqOk = reqAll.parse({
+      id: '550e8400-e29b-41d4-a716-446655440000',
+      handle: '  alice  ',
+      bio: null, // @IsNullable still allows null
+      website: 'example.com/profile',
+    });
+    assert.ok(reqOk instanceof ProfileDto);
+    assert.equal(reqOk.handle, 'alice');
+    assert.equal(reqOk.bio, null);
+    assert.equal(reqOk.role, 'member');
+
+    // Selective required(['bio']) on partial()
+    const reqBioOnly = base.partial().required(['bio']);
+    assert.equal(reqBioOnly.safeParse({}).ok, false);
+    assert.equal(reqBioOnly.safeParse({ bio: 'hi' }).ok, true);
+
+    // @IsUrl hardening (require_protocol: false, require_tld: true, reject controls/unsafe schemes)
+    assert.equal(base.partial().safeParse({ website: 'example.com/docs' }).ok, true);
+    assert.equal(base.partial().safeParse({ website: 'localhost.' }).ok, false);
+    assert.equal(base.partial().safeParse({ website: 'javascript:alert(1)' }).ok, false);
+    assert.equal(base.partial().safeParse({ website: 'https://example.com/\tbad' }).ok, false);
+
+    // s.intersection() merges ClassObjectSchema with plain ObjectSchema & another ClassObjectSchema
+    const addrSchema = classToSchema(AddressDto);
+    const intersected = s.intersection(addrSchema, s.object({ country: s.string().length(2) }));
+    const interRes = intersected.parse({ street: '  123 Main St  ', city: 'Berlin', zip: '10115', country: 'DE' });
+    assert.deepEqual(interRes, { street: '123 Main St', city: 'Berlin', zip: '10115', country: 'DE' });
+
+    const bothClasses = s.intersection(
+      classToSchema(AddressDto),
+      classToSchema(ProfileDto).pick(['handle']),
+    );
+    const bothRes = bothClasses.parse({ street: ' 123 Main St ', city: 'Berlin', handle: '  alice  ' });
+    assert.equal(bothRes.street, '123 Main St');
+    assert.equal(bothRes.city, 'Berlin');
+    assert.equal(bothRes.handle, 'alice');
+  });
 });

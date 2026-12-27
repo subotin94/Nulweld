@@ -6,6 +6,8 @@
 import { h } from '../../core/index.js';
 import { cx, unwrap, toChildren } from './shared.js';
 
+const ALLOWED_BUTTON_TAGS = new Set(['button', 'a']);
+
 /**
  * `<button rcButton>` — 1:1 Resolve Components button supporting filled/outline/ghost
  * variants, all 6 semantic statuses, sm/md/lg sizes, `iconOnly`, and `loading`.
@@ -48,7 +50,7 @@ export function RcButton(props = {}) {
   const isLoading = Boolean(unwrap(loading));
   const isDisabled = Boolean(unwrap(disabled));
   const isBlocked = isDisabled || isLoading;
-  const tag = as || (href ? 'a' : 'button');
+  const tag = as && ALLOWED_BUTTON_TAGS.has(as) ? as : href ? 'a' : 'button';
 
   /** @param {any} e */
   const handleClick = (e) => {

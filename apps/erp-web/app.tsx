@@ -137,12 +137,20 @@ class CreateOrderDialog extends Component<CreateOrderDialogProps> {
   @Signal() fieldErrors: Record<string, string> = {};
   @Signal() submitError: string = '';
 
+  private mounted: boolean = true;
+
   onInit() {
+    this.mounted = true;
     this.customerId = this.props.customers[0]?.id ?? '';
+  }
+
+  onDestroy() {
+    this.mounted = false;
   }
 
   private handleSubmit = async (ev: Event): Promise<void> => {
     if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+    if (this.submitting) return;
     this.submitError = '';
 
     const parsed = CreateOrderFormSchema.safeParse({
@@ -186,12 +194,16 @@ class CreateOrderDialog extends Component<CreateOrderDialogProps> {
           ],
         },
       });
+      if (!this.mounted) return;
       this.props.onCreated(created);
       this.props.onClose();
     } catch (err) {
+      if (!this.mounted) return;
       this.submitError = extractErrorMessage(err);
     } finally {
-      this.submitting = false;
+      if (this.mounted) {
+        this.submitting = false;
+      }
     }
   };
 
@@ -314,7 +326,7 @@ class CreateOrderDialog extends Component<CreateOrderDialogProps> {
           <RcButton type="button" variant="ghost" status="secondary" onClick={this.props.onClose}>
             Cancel
           </RcButton>
-          <RcButton type="submit" status="primary" loading={this.submitting}>
+          <RcButton type="submit" status="primary" disabled={this.submitting} loading={this.submitting}>
             Create Order
           </RcButton>
         </div>
@@ -344,12 +356,14 @@ export class FullstackApp extends Component {
     sse: 'connecting' | 'connected' | 'disconnected';
   } = { ws: 'disconnected', sse: 'disconnected' };
   @Signal() liveEvents: LiveLogItem[] = [];
+  @Signal() busyOrderIds: Record<string, boolean> = {};
 
   private realtimeHandle: RealtimeConnectionHandle | null = null;
   private authReqSeq: number = 0;
   private dataReqSeq: number = 0;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private refreshInFlight: { includeDeleted: boolean; promise: Promise<void> } | null = null;
+  private pendingRefresh: boolean = false;
   private lastRefreshAt: number = 0;
   private active: boolean = true;
 
@@ -410,6 +424,10 @@ export class FullstackApp extends Component {
         if (seq === this.dataReqSeq && authSeq === this.authReqSeq) {
           this.loadingData = false;
         }
+        if (this.pendingRefresh && this.active && this.currentUser && authSeq === this.authReqSeq) {
+          this.pendingRefresh = false;
+          void this.refreshData(this.showDeleted);
+        }
       }
     })();
 
@@ -419,11 +437,13 @@ export class FullstackApp extends Component {
 
   /**
    * Coalesced refresh triggered by realtime frames & mutations so a local mutation
-   * plus its matching WS/SSE echo only issues a single list fetch.
+   * plus its matching WS/SSE echo only issues a single list fetch, while never dropping
+   * events that arrive while a fetch is already in flight.
    */
-  private scheduleRefresh(includeDeleted: boolean = this.showDeleted): void {
+  private scheduleRefresh(_includeDeleted?: boolean): void {
     if (!this.currentUser) return;
-    if (this.refreshInFlight && this.refreshInFlight.includeDeleted === includeDeleted) {
+    if (this.refreshInFlight) {
+      this.pendingRefresh = true;
       return;
     }
     if (Date.now() - this.lastRefreshAt < 150 && this.refreshTimer === null) {
@@ -436,7 +456,7 @@ export class FullstackApp extends Component {
     if (this.refreshTimer !== null) return;
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = null;
-      void this.refreshData(includeDeleted);
+      void this.refreshData(this.showDeleted);
     }, 80);
   }
 
@@ -551,11 +571,22 @@ export class FullstackApp extends Component {
     }
   };
 
+  private setOrderBusy(orderId: string, busy: boolean): void {
+    if (busy) {
+      this.busyOrderIds = { ...this.busyOrderIds, [orderId]: true };
+    } else if (this.busyOrderIds[orderId]) {
+      const next = { ...this.busyOrderIds };
+      delete next[orderId];
+      this.busyOrderIds = next;
+    }
+  }
+
   private signOut = (): void => {
     this.authReqSeq += 1;
     this.dataReqSeq += 1;
     this.clearScheduledRefresh();
     this.refreshInFlight = null;
+    this.pendingRefresh = false;
     this.disconnectRealtime();
     setAuthToken(null);
     batch(() => {
@@ -565,16 +596,21 @@ export class FullstackApp extends Component {
       this.orders = [];
       this.customers = [];
       this.liveEvents = [];
+      this.busyOrderIds = {};
     });
     writeStoredToken(null);
   };
 
   private async handleConfirmOrder(order: OrderDto): Promise<void> {
+    if (this.busyOrderIds[order.id]) return;
+    const authSeq = this.authReqSeq;
+    this.setOrderBusy(order.id, true);
     try {
       const updated = await api.orders.confirm({
         params: { id: order.id },
         body: { version: order.version },
       });
+      if (!this.active || authSeq !== this.authReqSeq) return;
       this.toast.show({
         title: 'Order confirmed',
         message: `${updated.orderNumber} is now confirmed (v${updated.version}).`,
@@ -582,17 +618,26 @@ export class FullstackApp extends Component {
       });
       this.scheduleRefresh(this.showDeleted);
     } catch (err) {
+      if (!this.active || authSeq !== this.authReqSeq) return;
       this.toast.show({
         title: 'Confirm failed',
         message: extractErrorMessage(err),
         status: 'danger',
       });
+    } finally {
+      if (this.active && authSeq === this.authReqSeq) {
+        this.setOrderBusy(order.id, false);
+      }
     }
   }
 
   private async handleSoftDelete(order: OrderDto): Promise<void> {
+    if (this.busyOrderIds[order.id]) return;
+    const authSeq = this.authReqSeq;
+    this.setOrderBusy(order.id, true);
     try {
       await api.orders.remove({ params: { id: order.id } });
+      if (!this.active || authSeq !== this.authReqSeq) return;
       this.toast.show({
         title: 'Order moved to trash',
         message: `${order.orderNumber} soft-deleted (can be restored).`,
@@ -600,17 +645,26 @@ export class FullstackApp extends Component {
       });
       this.scheduleRefresh(this.showDeleted);
     } catch (err) {
+      if (!this.active || authSeq !== this.authReqSeq) return;
       this.toast.show({
         title: 'Delete denied',
         message: extractErrorMessage(err),
         status: 'danger',
       });
+    } finally {
+      if (this.active && authSeq === this.authReqSeq) {
+        this.setOrderBusy(order.id, false);
+      }
     }
   }
 
   private async handleRestore(order: OrderDto): Promise<void> {
+    if (this.busyOrderIds[order.id]) return;
+    const authSeq = this.authReqSeq;
+    this.setOrderBusy(order.id, true);
     try {
       const restored = await api.orders.restore({ params: { id: order.id } });
+      if (!this.active || authSeq !== this.authReqSeq) return;
       this.toast.show({
         title: 'Order restored',
         message: `${restored.orderNumber} is active again.`,
@@ -618,15 +672,21 @@ export class FullstackApp extends Component {
       });
       this.scheduleRefresh(this.showDeleted);
     } catch (err) {
+      if (!this.active || authSeq !== this.authReqSeq) return;
       this.toast.show({
         title: 'Restore failed',
         message: extractErrorMessage(err),
         status: 'danger',
       });
+    } finally {
+      if (this.active && authSeq === this.authReqSeq) {
+        this.setOrderBusy(order.id, false);
+      }
     }
   }
 
   private openCreateDialog = (): void => {
+    const authSeq = this.authReqSeq;
     this.dialog.open({
       title: 'Create New Order',
       size: 'md',
@@ -635,6 +695,7 @@ export class FullstackApp extends Component {
           customers={this.customers}
           onClose={close}
           onCreated={(created) => {
+            if (!this.active || authSeq !== this.authReqSeq) return;
             this.toast.show({
               title: 'Order created',
               message: `${created.orderNumber} saved via transactional ORM.`,
@@ -704,6 +765,7 @@ export class FullstackApp extends Component {
     this.active = false;
     this.authReqSeq += 1;
     this.dataReqSeq += 1;
+    this.pendingRefresh = false;
     this.clearScheduledRefresh();
     this.disconnectRealtime();
   }
@@ -773,45 +835,50 @@ export class FullstackApp extends Component {
         key: 'actions',
         label: 'Actions',
         align: 'right' as const,
-        render: (row: OrderDto) => (
-          <div class="fs-row" style="justify-content: flex-end;">
-            {row.deletedAt ? (
-              <RcButton
-                size="sm"
-                variant="outline"
-                status="success"
-                disabled={!canWrite}
-                onClick={() => this.handleRestore(row)}
-              >
-                Restore
-              </RcButton>
-            ) : (
-              <span class="fs-row">
-                {row.status === 'draft' ? (
-                  <RcButton
-                    size="sm"
-                    variant="outline"
-                    status="success"
-                    disabled={!canConfirm}
-                    onClick={() => this.handleConfirmOrder(row)}
-                  >
-                    Confirm
-                  </RcButton>
-                ) : null}
+        render: (row: OrderDto) => {
+          const isBusy = Boolean(this.busyOrderIds[row.id]);
+          return (
+            <div class="fs-row" style="justify-content: flex-end;">
+              {row.deletedAt ? (
                 <RcButton
                   size="sm"
-                  variant="ghost"
-                  status="danger"
-                  disabled={!canDelete}
-                  onClick={() => this.handleSoftDelete(row)}
+                  variant="outline"
+                  status="success"
+                  disabled={!canWrite || isBusy}
+                  loading={isBusy}
+                  onClick={() => this.handleRestore(row)}
                 >
-                  <RcIcon name="trash" size="14px" />
-                  <span>Delete</span>
+                  Restore
                 </RcButton>
-              </span>
-            )}
-          </div>
-        ),
+              ) : (
+                <span class="fs-row">
+                  {row.status === 'draft' ? (
+                    <RcButton
+                      size="sm"
+                      variant="outline"
+                      status="success"
+                      disabled={!canConfirm || isBusy}
+                      loading={isBusy}
+                      onClick={() => this.handleConfirmOrder(row)}
+                    >
+                      Confirm
+                    </RcButton>
+                  ) : null}
+                  <RcButton
+                    size="sm"
+                    variant="ghost"
+                    status="danger"
+                    disabled={!canDelete || isBusy}
+                    onClick={() => this.handleSoftDelete(row)}
+                  >
+                    <RcIcon name="trash" size="14px" />
+                    <span>Delete</span>
+                  </RcButton>
+                </span>
+              )}
+            </div>
+          );
+        },
       },
     ];
 
@@ -846,11 +913,13 @@ export class FullstackApp extends Component {
             <span>{liveLabel}</span>
           </span>
 
-          <a href="/__devtools" target="_blank" rel="noopener noreferrer" class="fs-ext-link">
-            <RcIcon name="code" size="14px" />
-            <span>API Explorer</span>
-            <RcIcon name="external-link" size="12px" />
-          </a>
+          {this.demoMode.value ? (
+            <a href="/__devtools" target="_blank" rel="noopener noreferrer" class="fs-ext-link">
+              <RcIcon name="code" size="14px" />
+              <span>API Explorer</span>
+              <RcIcon name="external-link" size="12px" />
+            </a>
+          ) : null}
 
           <a href="/admin" target="_blank" rel="noopener noreferrer" class="fs-ext-link">
             <RcIcon name="shield" size="14px" />

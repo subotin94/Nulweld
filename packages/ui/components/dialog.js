@@ -19,6 +19,8 @@ class RcDialogItem extends Component {
   /** @type {{ current: any }} */
   dialogRef = { current: null };
   suppressClose = false;
+  sawMouseDown = false;
+  backdropMouseDown = false;
 
   afterViewInit() {
     const el = this.dialogRef.current;
@@ -92,8 +94,17 @@ class RcDialogItem extends Component {
     };
 
     /** @param {any} event */
+    const handleMouseDown = (event) => {
+      this.sawMouseDown = true;
+      this.backdropMouseDown = event.target === event.currentTarget;
+    };
+
+    /** @param {any} event */
     const handleBackdropClick = (event) => {
-      if (entry.closeOnBackdrop !== false && event.target === event.currentTarget) {
+      const allowedByMouseDown = !this.sawMouseDown || this.backdropMouseDown;
+      this.sawMouseDown = false;
+      this.backdropMouseDown = false;
+      if (entry.closeOnBackdrop !== false && event.target === event.currentTarget && allowedByMouseDown) {
         entry.close(undefined);
       }
     };
@@ -154,8 +165,10 @@ class RcDialogItem extends Component {
         class: cx('rc-dialog-native', `rc-dialog-${entry.size || 'md'}`),
         'aria-modal': 'true',
         'aria-labelledby': entry.title ? titleId : undefined,
+        'aria-label': entry.title ? undefined : 'Dialog',
         onCancel: handleCancel,
         onClose: handleNativeClose,
+        onMouseDown: handleMouseDown,
         onClick: handleBackdropClick,
       },
       h(

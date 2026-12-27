@@ -78,6 +78,15 @@ function safeRealpath(p) {
 }
 
 /**
+ * Normalize a filesystem path for Map/Set deduplication (case-insensitive on Windows).
+ * @param {string} p
+ */
+function normalizePathKey(p) {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/**
  * Check whether `targetPath` lies strictly inside (or equals) `rootDir`.
  * Handles Windows case-insensitive drive letters cleanly.
  * @param {string} targetPath
@@ -631,7 +640,7 @@ function parseIncludeHeader(raw, filename, pos, src) {
       const colonIdx = indexOfTopLevel(s, ':');
       if (colonIdx !== -1) {
         const lhs = s.slice(0, colonIdx).trim();
-        if (/^\$[a-zA-Z_][a-zA-Z0-9_-]*$/.test(lhs)) {
+        if (/^\$[a-zA-Z_-][a-zA-Z0-9_-]*$/.test(lhs)) {
           args.push({
             name: canonName(lhs.slice(1)),
             expr: s.slice(colonIdx + 1).trim(),
@@ -803,7 +812,7 @@ function parseBlock(src, start, end, filename) {
         }
 
         if (atName === 'each') {
-          const eachMatch = atParams.match(/^(\$[a-zA-Z_][a-zA-Z0-9_-]*(?:\s*,\s*\$[a-zA-Z_][a-zA-Z0-9_-]*)*)\s+in\s+([\s\S]+)$/);
+          const eachMatch = atParams.match(/^(\$[a-zA-Z_-][a-zA-Z0-9_-]*(?:\s*,\s*\$[a-zA-Z_-][a-zA-Z0-9_-]*)*)\s+in\s+([\s\S]+)$/);
           if (!eachMatch) {
             const { line, col } = getLineCol(src, stmtStart);
             throw new SyntaxError(`Invalid @each syntax "${atParams}" in ${filename}:${line}:${col}`);
@@ -822,7 +831,7 @@ function parseBlock(src, start, end, filename) {
         }
 
         if (atName === 'for') {
-          const forMatch = atParams.match(/^\$([a-zA-Z_][a-zA-Z0-9_-]*)\s+from\s+(.+?)\s+(through|to)\s+(.+)$/);
+          const forMatch = atParams.match(/^\$([a-zA-Z_-][a-zA-Z0-9_-]*)\s+from\s+(.+?)\s+(through|to)\s+(.+)$/);
           if (!forMatch) {
             const { line, col } = getLineCol(src, stmtStart);
             throw new SyntaxError(`Invalid @for syntax "${atParams}" in ${filename}:${line}:${col}`);
@@ -877,6 +886,20 @@ function parseBlock(src, start, end, filename) {
             pos: stmtStart,
           });
           continue;
+        }
+
+        if (atName === 'function') {
+          const { line, col } = getLineCol(src, stmtStart);
+          throw new Error(
+            `Unsupported SCSS directive "@function" in ${filename}:${line}:${col} (use "@mixin" / "$variables" or native CSS "calc()" / "var()" instead)`,
+          );
+        }
+
+        if (atName === 'at-root') {
+          const { line, col } = getLineCol(src, stmtStart);
+          throw new Error(
+            `Unsupported SCSS directive "@at-root" in ${filename}:${line}:${col} (write top-level rules directly instead)`,
+          );
         }
 
         // Unknown at-rule with block: preserve cleanly
@@ -1261,11 +1284,13 @@ function evalValue(raw, scope, filename) {
       continue;
     }
 
-    // Namespaced variable: `alias.$var`
+    // Namespaced variable: `alias.$var` (allowing unary minus like `-tokens.$gap`)
     if (/[a-zA-Z_]/.test(ch)) {
       const prev = i > 0 ? raw[i - 1] : '';
-      if (!/[a-zA-Z0-9_-]/.test(prev)) {
-        const nsMatch = raw.slice(i).match(/^([a-zA-Z_][a-zA-Z0-9_-]*)\.\$([a-zA-Z_][a-zA-Z0-9_-]*)/);
+      const prevPrev = i > 1 ? raw[i - 2] : '';
+      const isUnaryMinus = prev === '-' && !/[a-zA-Z0-9_-]/.test(prevPrev);
+      if (!/[a-zA-Z0-9_-]/.test(prev) || isUnaryMinus) {
+        const nsMatch = raw.slice(i).match(/^([a-zA-Z_][a-zA-Z0-9_-]*)\.\$([a-zA-Z_-][a-zA-Z0-9_-]*)/);
         if (nsMatch) {
           const val = lookupNamespacedVar(scope, nsMatch[1], nsMatch[2]);
           out += val;
@@ -1275,9 +1300,9 @@ function evalValue(raw, scope, filename) {
       }
     }
 
-    // Local / scoped variable: `$var`
-    if (ch === '$' && i + 1 < len && /[a-zA-Z_]/.test(raw[i + 1])) {
-      const varMatch = raw.slice(i + 1).match(/^([a-zA-Z_][a-zA-Z0-9_-]*)/);
+    // Local / scoped variable: `$var` (including leading-hyphen private vars like `$-secret`)
+    if (ch === '$' && i + 1 < len && /[a-zA-Z_-]/.test(raw[i + 1])) {
+      const varMatch = raw.slice(i + 1).match(/^([a-zA-Z_-][a-zA-Z0-9_-]*)/);
       if (varMatch) {
         const res = lookupVar(scope, varMatch[1]);
         if (!res.found) {
@@ -1310,6 +1335,27 @@ function evalCondition(rawCond, scope, filename) {
 }
 
 /** @param {string} expr */
+function hasBooleanOp(expr) {
+  const inner = stripOuterParens(expr);
+  if (splitKeywordOp(inner, 'or').length > 1) return true;
+  if (splitKeywordOp(inner, 'and').length > 1) return true;
+  if (/^not(?:\s+|\()/i.test(inner)) return true;
+  for (const op of ['==', '!=', '<=', '>=', '<', '>']) {
+    if (findTopLevelOp(inner, op) !== -1) return true;
+  }
+  return false;
+}
+
+/** @param {string} rawPart */
+function evalComparisonOperand(rawPart) {
+  const inner = stripOuterParens(rawPart.trim());
+  if (hasBooleanOp(inner)) {
+    return evalBoolExpr(inner) ? 'true' : 'false';
+  }
+  return unquote(inner);
+}
+
+/** @param {string} expr */
 function evalBoolExpr(expr) {
   const s = stripOuterParens(expr);
 
@@ -1321,17 +1367,17 @@ function evalBoolExpr(expr) {
   const andParts = splitKeywordOp(s, 'and');
   if (andParts.length > 1) return andParts.every((p) => evalBoolExpr(p));
 
-  // Unary `not `
-  if (/^not\s+/i.test(s)) {
-    return !evalBoolExpr(s.replace(/^not\s+/i, ''));
+  // Unary `not ` or `not(...)`
+  if (/^not(?:\s+|\()/i.test(s)) {
+    return !evalBoolExpr(s.slice(3).trim());
   }
 
-  // Binary comparisons
+  // Binary comparisons (recursively evaluating parenthesized sub-expressions on LHS/RHS)
   for (const op of ['==', '!=', '<=', '>=', '<', '>']) {
     const idx = findTopLevelOp(s, op);
     if (idx !== -1) {
-      const lhs = unquote(s.slice(0, idx).trim());
-      const rhs = unquote(s.slice(idx + op.length).trim());
+      const lhs = evalComparisonOperand(s.slice(0, idx));
+      const rhs = evalComparisonOperand(s.slice(idx + op.length));
       if (op === '==') return lhs === rhs;
       if (op === '!=') return lhs !== rhs;
       const ln = parseFloat(lhs);
@@ -1578,10 +1624,23 @@ function resolvePartialPath(specifier, fromFile, rootDir) {
 
   const dir = path.dirname(targetBase);
   const base = path.basename(targetBase);
+  const isExplicitDirSpec =
+    normalizedSpec === '.' ||
+    normalizedSpec === '..' ||
+    normalizedSpec.endsWith('/') ||
+    normalizedSpec.endsWith('/.') ||
+    normalizedSpec.endsWith('/..');
+  const isTargetRoot =
+    normalizePathKey(targetBase) === normalizePathKey(rootDir) ||
+    normalizePathKey(safeRealpath(targetBase)) === normalizePathKey(realRoot);
 
   /** @type {string[]} */
   const candidates = [];
-  if (/\.scss$/i.test(base)) {
+  if (isExplicitDirSpec || isTargetRoot) {
+    // Directory reference (e.g. `@use "."` / `@use "./"` at rootDir): skip sibling stem candidates outside rootDir
+    candidates.push(path.join(targetBase, '_index.scss'));
+    candidates.push(path.join(targetBase, 'index.scss'));
+  } else if (/\.scss$/i.test(base)) {
     candidates.push(path.join(dir, base));
     if (!base.startsWith('_')) {
       candidates.push(path.join(dir, `_${base}`));
@@ -1594,8 +1653,8 @@ function resolvePartialPath(specifier, fromFile, rootDir) {
       candidates.push(path.join(dir, `_${base}.scss`));
     }
     candidates.push(path.join(dir, `${base}.css`));
-    candidates.push(path.join(dir, base, '_index.scss'));
-    candidates.push(path.join(dir, base, 'index.scss'));
+    candidates.push(path.join(targetBase, '_index.scss'));
+    candidates.push(path.join(targetBase, 'index.scss'));
   }
 
   for (const candidate of candidates) {
@@ -1733,14 +1792,17 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
   const maxDepth =
     typeof options.maxDepth === 'number' && options.maxDepth > 0 ? options.maxDepth : 20;
 
-  /** @type {Set<string>} */
-  const dependencies = new Set();
+  /** @type {Map<string, string>} */
+  const dependencies = new Map();
   /** @type {Map<string, { vars: Map<string, string>, mixins: Map<string, any> }>} */
   const moduleCache = new Map();
   /** @type {any[]} */
   const output = [];
+  const realEntry = safeRealpath(resolvedEntry);
   /** @type {string[]} */
-  const activeFiles = [safeRealpath(resolvedEntry)];
+  const activeFiles = [realEntry];
+  /** @type {string[]} */
+  const activeFileKeys = [normalizePathKey(realEntry)];
   /** @type {Array<{ nodes: any[], scope: any, filename: string } | null>} */
   const contentStack = [];
 
@@ -1892,27 +1954,32 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
       switch (node.type) {
         case 'use': {
           const targetFile = resolvePartialPath(node.specifier, curFile, rootDir);
-          if (activeFiles.includes(targetFile)) {
+          const targetKey = normalizePathKey(targetFile);
+          if (activeFileKeys.includes(targetKey)) {
             throw new Error(
               `Circular SCSS import detected: ${[...activeFiles, targetFile].join(' -> ')}`,
             );
           }
-          dependencies.add(targetFile);
+          if (!dependencies.has(targetKey)) {
+            dependencies.set(targetKey, targetFile);
+          }
 
-          let modExports = moduleCache.get(targetFile);
+          let modExports = moduleCache.get(targetKey);
           if (!modExports) {
             const partialSource = fs.readFileSync(targetFile, 'utf8');
             const cleaned = stripComments(partialSource, targetFile);
             const ast = parseBlock(cleaned, 0, cleaned.length, targetFile);
             const modScope = createScope(null);
             activeFiles.push(targetFile);
+            activeFileKeys.push(targetKey);
             try {
               evalNodes(ast, modScope, [], [], targetFile, depth + 1, null);
             } finally {
               activeFiles.pop();
+              activeFileKeys.pop();
             }
             modExports = { vars: modScope.vars, mixins: modScope.mixins };
-            moduleCache.set(targetFile, modExports);
+            moduleCache.set(targetKey, modExports);
           }
 
           if (node.alias === '*') {
@@ -1931,20 +1998,25 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
         case 'import': {
           for (const spec of node.specifiers) {
             const targetFile = resolvePartialPath(spec, curFile, rootDir);
-            if (activeFiles.includes(targetFile)) {
+            const targetKey = normalizePathKey(targetFile);
+            if (activeFileKeys.includes(targetKey)) {
               throw new Error(
                 `Circular SCSS import detected: ${[...activeFiles, targetFile].join(' -> ')}`,
               );
             }
-            dependencies.add(targetFile);
+            if (!dependencies.has(targetKey)) {
+              dependencies.set(targetKey, targetFile);
+            }
             const partialSource = fs.readFileSync(targetFile, 'utf8');
             const cleaned = stripComments(partialSource, targetFile);
             const ast = parseBlock(cleaned, 0, cleaned.length, targetFile);
             activeFiles.push(targetFile);
+            activeFileKeys.push(targetKey);
             try {
               evalNodes(ast, scope, selectors, atStack, targetFile, depth + 1, ownRule);
             } finally {
               activeFiles.pop();
+              activeFileKeys.pop();
             }
           }
           break;
@@ -2255,6 +2327,6 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
 
   return {
     css: formatOutput(nonEmptyOutput),
-    dependencies: Array.from(dependencies),
+    dependencies: Array.from(dependencies.values()),
   };
 }

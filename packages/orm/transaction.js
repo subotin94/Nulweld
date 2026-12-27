@@ -20,7 +20,7 @@ export class TransactionHandle {
     /** @type {any} */
     this.manager = manager;
     this._releaseFn = releaseFn;
-    /** @type {'active' | 'committed' | 'rolled_back'} */
+    /** @type {'active' | 'committing' | 'committed' | 'rolled_back'} */
     this._state = 'active';
   }
 
@@ -75,10 +75,13 @@ export class TransactionHandle {
     if (this._state !== 'active') {
       throw new TransactionError(`Cannot commit transaction: already ${this._state}.`);
     }
+    this._state = 'committing';
+    let commitErr = null;
     try {
       await this._conn.commit();
       this._state = 'committed';
     } catch (err) {
+      commitErr = err;
       this._state = 'rolled_back';
       try {
         await this._conn.rollback();
@@ -87,7 +90,12 @@ export class TransactionHandle {
       }
       throw err;
     } finally {
-      await this._releaseFn();
+      this.manager?._invalidate?.();
+      try {
+        await this._releaseFn();
+      } catch (releaseErr) {
+        if (!commitErr) throw releaseErr;
+      }
     }
   }
 
@@ -95,14 +103,26 @@ export class TransactionHandle {
    * Rolls back the transaction and releases the underlying driver connection.
    */
   async rollback() {
+    if (this._state === 'committing') {
+      throw new TransactionError('Cannot rollback transaction: commit is already in progress.');
+    }
     if (this._state !== 'active') {
       return;
     }
     this._state = 'rolled_back';
+    let rollbackErr = null;
     try {
       await this._conn.rollback();
+    } catch (err) {
+      rollbackErr = err;
+      throw err;
     } finally {
-      await this._releaseFn();
+      this.manager?._invalidate?.();
+      try {
+        await this._releaseFn();
+      } catch (releaseErr) {
+        if (!rollbackErr) throw releaseErr;
+      }
     }
   }
 
@@ -121,19 +141,29 @@ export class TransactionHandle {
   [Symbol.dispose]() {
     if (this._state === 'active') {
       this._state = 'rolled_back';
+      this.manager?._invalidate?.();
       try {
         const maybePromise = this._conn.rollback();
         if (maybePromise && typeof maybePromise.then === 'function') {
-          maybePromise.then(
-            () => this._releaseFn(),
-            () => this._releaseFn()
-          );
+          maybePromise
+            .then(
+              () => this._releaseFn(),
+              () => this._releaseFn()
+            )
+            .catch(() => {});
           return;
         }
       } catch {
         // ignore rollback error on sync dispose
       }
-      this._releaseFn();
+      try {
+        const rel = this._releaseFn();
+        if (rel && typeof rel.catch === 'function') {
+          rel.catch(() => {});
+        }
+      } catch {
+        // ignore release error on sync dispose
+      }
     }
   }
 }

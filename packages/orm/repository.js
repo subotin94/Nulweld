@@ -4,16 +4,27 @@ import {
   serializeColumnValue,
   hydrateColumnValue,
   hydrateEntityRow,
+  extractDecodedJsonFields,
   generateColumnDefault,
   cloneColumnDefault,
 } from './entity.js';
 import { isSqlFragment, compileSql } from './sql-tag.js';
 import { compileWhere } from './where-compiler.js';
-import { collectScopeWhereConditions, applyScopeMutationHook } from './scopes.js';
+import {
+  collectScopeWhereEntries,
+  applyScopeMutationHook,
+  inspectScopeConditionColumns,
+} from './scopes.js';
 import { QueryBuilder } from './query-builder.js';
-import { inList, eq, and, isNull, isLogicalOperator } from './operators.js';
-import { EntityNotFoundError, OptimisticLockError, QueryError } from './errors.js';
-import { assertSafeKey, toSafePlainObject, quoteTableName } from './utils.js';
+import { inList, eq, and, isNull, isLogicalOperator, isFilterOperator } from './operators.js';
+import {
+  EntityNotFoundError,
+  OptimisticLockError,
+  QueryError,
+  ScopeError,
+  TransactionError,
+} from './errors.js';
+import { assertSafeKey, toSafePlainObject, quoteTableName, serializePkPart } from './utils.js';
 
 const IN_CHUNK_SIZE = 400;
 
@@ -68,11 +79,13 @@ function chunkArray(arr, size) {
  * @returns {Record<string, any>}
  */
 function normalizeRelationsTree(relations) {
-  if (!relations) return {};
+  /** @type {Record<string, any>} */
+  const empty = Object.create(null);
+  if (!relations) return empty;
   if (Array.isArray(relations)) {
-    /** @type {Record<string, any>} */
-    const tree = {};
+    const tree = Object.create(null);
     for (const path of relations) {
+      if (!path) continue;
       const parts = String(path).split('.');
       let cur = tree;
       for (let i = 0; i < parts.length; i += 1) {
@@ -80,7 +93,7 @@ function normalizeRelationsTree(relations) {
         if (i === parts.length - 1) {
           if (!cur[seg]) cur[seg] = true;
         } else {
-          if (!cur[seg] || cur[seg] === true) cur[seg] = {};
+          if (!cur[seg] || cur[seg] === true) cur[seg] = Object.create(null);
           cur = cur[seg];
         }
       }
@@ -88,9 +101,21 @@ function normalizeRelationsTree(relations) {
     return tree;
   }
   if (typeof relations === 'object') {
-    return relations;
+    const tree = Object.create(null);
+    for (const key of Object.keys(relations)) {
+      assertSafeKey(key);
+      const val = relations[key];
+      if (!val) continue;
+      if (typeof val === 'object') {
+        const sub = normalizeRelationsTree(val);
+        tree[key] = Object.keys(sub).length > 0 ? sub : true;
+      } else {
+        tree[key] = true;
+      }
+    }
+    return tree;
   }
-  return {};
+  return empty;
 }
 
 /**
@@ -159,14 +184,21 @@ function buildScopedWhere(dataSource, entityMeta, userWhere, options = {}, start
   const params = [];
   let idx = startIndex;
 
-  const scopeConds = collectScopeWhereConditions(dataSource.scopes, entityMeta, options);
-  for (const sc of scopeConds) {
-    const compiled = compileWhere(sc, entityMeta, d, { startIndex: idx });
-    if (compiled.sql) {
-      parts.push(`(${compiled.sql})`);
-      for (const p of compiled.params) params.push(p);
-      idx = compiled.nextIndex;
+  const scopeEntries = collectScopeWhereEntries(dataSource.scopes, entityMeta, options);
+  for (const sc of scopeEntries) {
+    const compiled = compileWhere(sc.condition, entityMeta, d, { startIndex: idx });
+    if (!compiled.sql) {
+      if (sc.failClosed) {
+        throw new ScopeError(
+          sc.scopeName,
+          `Scope "${sc.scopeName}" failed closed: compiled to empty SQL predicate for entity "${entityMeta.name}".`
+        );
+      }
+      continue;
     }
+    parts.push(`(${compiled.sql})`);
+    for (const p of compiled.params) params.push(p);
+    idx = compiled.nextIndex;
   }
 
   let hasUserWhere = false;
@@ -277,13 +309,27 @@ export class EntityManager {
   /**
    * @param {any} dataSource
    * @param {any | null} [boundConnection=null]
+   * @param {{ inTransaction?: boolean }} [opts]
    */
-  constructor(dataSource, boundConnection = null) {
+  constructor(dataSource, boundConnection = null, opts = {}) {
     this.dataSource = dataSource;
     this._boundConnection = boundConnection;
+    this._boundInTransaction = Boolean(boundConnection && opts.inTransaction !== false);
     /** @type {Map<any, Repository<any>>} */
     this._repos = new Map();
     this._disposed = false;
+    this._invalidated = false;
+    this._savepointDepth = 0;
+  }
+
+  /**
+   * Invalidates this transaction-bound EntityManager after its transaction completes,
+   * preventing use-after-close queries on released pooled connections.
+   */
+  _invalidate() {
+    this._invalidated = true;
+    this._boundConnection = null;
+    this._boundInTransaction = false;
   }
 
   get dialect() {
@@ -341,6 +387,9 @@ export class EntityManager {
    * @param {Record<string, unknown>} [opts]
    */
   _execQuery(sql, params, opts = {}) {
+    if (this._invalidated) {
+      throw new TransactionError('Cannot execute query on a closed transaction EntityManager.');
+    }
     return this.dataSource._runQuery(sql, params, {
       ...opts,
       connection: this._boundConnection ?? undefined,
@@ -354,6 +403,9 @@ export class EntityManager {
    * @param {Record<string, unknown>} [opts]
    */
   _execStatement(sql, params, opts = {}) {
+    if (this._invalidated) {
+      throw new TransactionError('Cannot execute statement on a closed transaction EntityManager.');
+    }
     return this.dataSource._runExecute(sql, params, {
       ...opts,
       connection: this._boundConnection ?? undefined,
@@ -367,7 +419,28 @@ export class EntityManager {
    * @param {Record<string, unknown>} [opts]
    * @returns {Promise<R>}
    */
-  transaction(fn, opts) {
+  async transaction(fn, opts) {
+    if (this._invalidated) {
+      throw new TransactionError('Cannot start a transaction on a closed EntityManager.');
+    }
+    if (this._boundConnection && this._boundInTransaction) {
+      const existing = this.dataSource._txStorage.getStore();
+      if (existing && existing.conn === this._boundConnection) {
+        return this.dataSource._runSavepoint(existing, fn);
+      }
+      const state = {
+        conn: this._boundConnection,
+        manager: this,
+        savepointDepth: this._savepointDepth,
+      };
+      try {
+        return await this.dataSource._txStorage.run(state, () =>
+          this.dataSource._runSavepoint(state, fn)
+        );
+      } finally {
+        this._savepointDepth = Math.max(this._savepointDepth, state.savepointDepth);
+      }
+    }
     return this.dataSource.transaction(fn, opts);
   }
 
@@ -517,11 +590,20 @@ export class Repository {
         }
       }
       for (const relName of relNames) {
+        if (!relTree[relName]) continue;
         const rel = this.metadata.resolveRelation(relName);
-        if (rel && rel.fkCol && !selectedSet.has(rel.fkCol.propertyName)) {
+        if (!rel) {
+          throw new QueryError(`Unknown relation "${relName}" on entity "${this.metadata.name}".`);
+        }
+        if (rel.fkCol && !selectedSet.has(rel.fkCol.propertyName)) {
           selectCols.push(rel.fkCol);
           selectedSet.add(rel.fkCol.propertyName);
           internalOnlyProps.add(rel.fkCol.propertyName);
+        }
+        if (rel.sourcePk && !selectedSet.has(rel.sourcePk.propertyName)) {
+          selectCols.push(rel.sourcePk);
+          selectedSet.add(rel.sourcePk.propertyName);
+          internalOnlyProps.add(rel.sourcePk.propertyName);
         }
       }
     }
@@ -558,7 +640,8 @@ export class Repository {
       operation: 'find',
     });
 
-    const entities = res.rows.map((row) => hydrateEntityRow(this.metadata, row));
+    const decodedJsonFields = extractDecodedJsonFields(res.fields);
+    const entities = res.rows.map((row) => hydrateEntityRow(this.metadata, row, '', { decodedJsonFields }));
 
     if (relNames.length > 0 && entities.length > 0) {
       await this._loadRelationsBatch(entities, relTree, options);
@@ -609,27 +692,36 @@ export class Repository {
       if (resolved.kind === 'manyToOne' || (resolved.kind === 'oneToOne' && resolved.isOwning)) {
         const fkProp = resolved.fkCol.propertyName;
         const targetPkProp = resolved.targetPk.propertyName;
-        const fkValues = Array.from(
-          new Set(
-            entities
-              .map((e) => e[fkProp])
-              .filter((v) => v !== null && v !== undefined)
-          )
-        );
+        /** @type {Map<string, unknown>} */
+        const uniqueFks = new Map();
+        for (const e of entities) {
+          const v = e[fkProp];
+          if (v !== null && v !== undefined) {
+            const k = serializePkPart(v);
+            if (!uniqueFks.has(k)) uniqueFks.set(k, v);
+          }
+        }
+        const fkValues = Array.from(uniqueFks.values());
 
-        /** @type {Map<unknown, any>} */
+        /** @type {Map<string, any>} */
         const byPk = new Map();
         /** @type {any[]} */
         const allLoaded = [];
+        const needsHiddenTargetPk = resolved.targetPk.select === false;
 
         if (fkValues.length > 0) {
           for (const chunk of chunkArray(fkValues, IN_CHUNK_SIZE)) {
             const rows = await targetRepo.find({
               ...scopeOpts,
               where: { [targetPkProp]: inList(chunk) },
+              ...(needsHiddenTargetPk ? { addSelect: [targetPkProp] } : {}),
             });
             for (const row of rows) {
-              byPk.set(row[targetPkProp], row);
+              const key = serializePkPart(row[targetPkProp]);
+              if (needsHiddenTargetPk) {
+                delete row[targetPkProp];
+              }
+              byPk.set(key, row);
               allLoaded.push(row);
             }
           }
@@ -637,7 +729,7 @@ export class Repository {
 
         for (const ent of entities) {
           const fk = ent[fkProp];
-          ent[relName] = fk !== null && fk !== undefined ? (byPk.get(fk) ?? null) : null;
+          ent[relName] = fk !== null && fk !== undefined ? (byPk.get(serializePkPart(fk)) ?? null) : null;
         }
 
         if (nestedTree && allLoaded.length > 0) {
@@ -646,27 +738,35 @@ export class Repository {
       } else if (resolved.kind === 'oneToMany' || (resolved.kind === 'oneToOne' && !resolved.isOwning)) {
         const sourcePkProp = resolved.sourcePk.propertyName;
         const invFkProp = resolved.inverseFkCol.propertyName;
-        const pkValues = Array.from(
-          new Set(
-            entities
-              .map((e) => e[sourcePkProp])
-              .filter((v) => v !== null && v !== undefined)
-          )
-        );
+        /** @type {Map<string, unknown>} */
+        const uniquePks = new Map();
+        for (const e of entities) {
+          const v = e[sourcePkProp];
+          if (v !== null && v !== undefined) {
+            const k = serializePkPart(v);
+            if (!uniquePks.has(k)) uniquePks.set(k, v);
+          }
+        }
+        const pkValues = Array.from(uniquePks.values());
 
-        /** @type {Map<unknown, any[]>} */
+        /** @type {Map<string, any[]>} */
         const grouped = new Map();
         /** @type {any[]} */
         const allLoaded = [];
+        const needsHiddenInvFk = resolved.inverseFkCol.select === false;
 
         if (pkValues.length > 0) {
           for (const chunk of chunkArray(pkValues, IN_CHUNK_SIZE)) {
             const rows = await targetRepo.find({
               ...scopeOpts,
               where: { [invFkProp]: inList(chunk) },
+              ...(needsHiddenInvFk ? { addSelect: [invFkProp] } : {}),
             });
             for (const row of rows) {
-              const key = row[invFkProp];
+              const key = serializePkPart(row[invFkProp]);
+              if (needsHiddenInvFk) {
+                delete row[invFkProp];
+              }
               let list = grouped.get(key);
               if (!list) {
                 list = [];
@@ -680,7 +780,7 @@ export class Repository {
 
         for (const ent of entities) {
           const pk = ent[sourcePkProp];
-          const matches = grouped.get(pk) ?? [];
+          const matches = pk !== null && pk !== undefined ? (grouped.get(serializePkPart(pk)) ?? []) : [];
           ent[relName] = resolved.kind === 'oneToMany' ? matches : (matches[0] ?? null);
         }
 
@@ -689,22 +789,52 @@ export class Repository {
         }
       } else if (resolved.kind === 'manyToMany') {
         const sourcePkProp = resolved.sourcePk.propertyName;
-        const pkValues = Array.from(
-          new Set(
-            entities
-              .map((e) => e[sourcePkProp])
-              .filter((v) => v !== null && v !== undefined)
-          )
-        );
+        /** @type {Map<string, unknown>} */
+        const uniquePks = new Map();
+        for (const e of entities) {
+          const v = e[sourcePkProp];
+          if (v !== null && v !== undefined) {
+            const k = serializePkPart(v);
+            if (!uniquePks.has(k)) uniquePks.set(k, v);
+          }
+        }
+        const pkValues = Array.from(uniquePks.values());
 
-        /** @type {Map<unknown, any[]>} */
+        /** @type {Map<string, any[]>} */
         const grouped = new Map();
         /** @type {any[]} */
         const allLoaded = [];
 
+        /** @type {Set<string>} */
+        const internalHiddenTargetProps = new Set();
+
         if (pkValues.length > 0) {
           const d = this.dialect;
           const targetSelectCols = targetMeta.getColumns().filter((c) => c.select !== false);
+          if (nestedTree) {
+            const selSet = new Set(targetSelectCols.map((c) => c.propertyName));
+            for (const pkCol of targetMeta.getPrimaryColumns()) {
+              if (!selSet.has(pkCol.propertyName)) {
+                targetSelectCols.push(pkCol);
+                selSet.add(pkCol.propertyName);
+                internalHiddenTargetProps.add(pkCol.propertyName);
+              }
+            }
+            for (const nestedRelName of Object.keys(nestedTree)) {
+              if (!nestedTree[nestedRelName]) continue;
+              const nr = targetMeta.resolveRelation(nestedRelName);
+              if (nr?.fkCol && !selSet.has(nr.fkCol.propertyName)) {
+                targetSelectCols.push(nr.fkCol);
+                selSet.add(nr.fkCol.propertyName);
+                internalHiddenTargetProps.add(nr.fkCol.propertyName);
+              }
+              if (nr?.sourcePk && !selSet.has(nr.sourcePk.propertyName)) {
+                targetSelectCols.push(nr.sourcePk);
+                selSet.add(nr.sourcePk.propertyName);
+                internalHiddenTargetProps.add(nr.sourcePk.propertyName);
+              }
+            }
+          }
           const targetColSql = targetSelectCols
             .map((c) => `${d.quoteIdent('t')}.${d.quoteIdent(c.columnName)} AS ${d.quoteIdent(`t__${c.columnName}`)}`)
             .join(', ');
@@ -719,16 +849,23 @@ export class Repository {
             });
 
             // Apply target entity automatic scopes (softDelete, tenant)
-            const scopeConds = collectScopeWhereConditions(this.dataSource.scopes, targetMeta, scopeOpts);
+            const scopeEntries = collectScopeWhereEntries(this.dataSource.scopes, targetMeta, scopeOpts);
             /** @type {string[]} */
             const whereParts = [`${d.quoteIdent('jt')}.${d.quoteIdent(resolved.joinColumn)} IN (${phs.join(', ')})`];
-            for (const sc of scopeConds) {
-              const compiled = compileWhere(sc, targetMeta, d, { alias: 't', startIndex: idx });
-              if (compiled.sql) {
-                whereParts.push(`(${compiled.sql})`);
-                for (const p of compiled.params) params.push(p);
-                idx = compiled.nextIndex;
+            for (const sc of scopeEntries) {
+              const compiled = compileWhere(sc.condition, targetMeta, d, { alias: 't', startIndex: idx });
+              if (!compiled.sql) {
+                if (sc.failClosed) {
+                  throw new ScopeError(
+                    sc.scopeName,
+                    `Scope "${sc.scopeName}" failed closed: compiled to empty SQL predicate for entity "${targetMeta.name}".`
+                  );
+                }
+                continue;
               }
+              whereParts.push(`(${compiled.sql})`);
+              for (const p of compiled.params) params.push(p);
+              idx = compiled.nextIndex;
             }
 
             const jtTableSql = quoteTableName(d, resolved.joinTableName, resolved.joinTableSchema);
@@ -746,9 +883,10 @@ export class Repository {
               operation: 'loadRelation.manyToMany',
             });
 
+            const decodedJsonFields = extractDecodedJsonFields(res.fields);
             for (const row of res.rows) {
-              const srcKey = hydrateColumnValue(resolved.sourcePk, row.__source_pk);
-              const hydratedTarget = hydrateEntityRow(targetMeta, row, 't__');
+              const srcKey = serializePkPart(hydrateColumnValue(resolved.sourcePk, row.__source_pk));
+              const hydratedTarget = hydrateEntityRow(targetMeta, row, 't__', { decodedJsonFields });
               await this.dataSource._emitSubscriber('afterLoad', targetMeta, hydratedTarget, this.manager);
               let list = grouped.get(srcKey);
               if (!list) {
@@ -763,11 +901,19 @@ export class Repository {
 
         for (const ent of entities) {
           const pk = ent[sourcePkProp];
-          ent[relName] = grouped.get(pk) ?? [];
+          ent[relName] = pk !== null && pk !== undefined ? (grouped.get(serializePkPart(pk)) ?? []) : [];
         }
 
         if (nestedTree && allLoaded.length > 0) {
           await targetRepo._loadRelationsBatch(allLoaded, nestedTree, parentOptions);
+        }
+
+        if (internalHiddenTargetProps.size > 0) {
+          for (const targetEnt of allLoaded) {
+            for (const prop of internalHiddenTargetProps) {
+              delete targetEnt[prop];
+            }
+          }
         }
       }
     }
@@ -998,6 +1144,7 @@ export class Repository {
         if (colDef.nullable) {
           insertCols.push(colDef);
           params.push(null);
+          payload[colDef.propertyName] = null;
         }
         continue;
       }
@@ -1007,20 +1154,28 @@ export class Repository {
 
     const colNamesSql = insertCols.map((c) => d.quoteIdent(c.columnName)).join(', ');
     const placeholdersSql = insertCols.map((_, i) => d.placeholder(i + 1)).join(', ');
+    const valuesClause =
+      insertCols.length === 0
+        ? d.name === 'mysql'
+          ? '() VALUES ()'
+          : 'DEFAULT VALUES'
+        : `(${colNamesSql}) VALUES (${placeholdersSql})`;
     const returnColsSql = buildReturningColsSql(this.metadata, d);
 
     let hydrated;
     if (d.supportsReturning) {
-      const sql = `INSERT INTO ${tableSql} (${colNamesSql}) VALUES (${placeholdersSql}) RETURNING ${returnColsSql}`;
+      const sql = `INSERT INTO ${tableSql} ${valuesClause} RETURNING ${returnColsSql}`;
       const res = await this.manager._execQuery(sql, params, {
         entity: this.metadata.name,
         operation: 'insert',
       });
       hydrated = res.rows[0]
-        ? hydrateEntityRow(this.metadata, res.rows[0])
+        ? hydrateEntityRow(this.metadata, res.rows[0], '', {
+            decodedJsonFields: extractDecodedJsonFields(res.fields),
+          })
         : stripHiddenColumns(this.metadata, this.create(/** @type {any} */ (payload)));
     } else {
-      const sql = `INSERT INTO ${tableSql} (${colNamesSql}) VALUES (${placeholdersSql})`;
+      const sql = `INSERT INTO ${tableSql} ${valuesClause}`;
       const res = await this.manager._execStatement(sql, params, {
         entity: this.metadata.name,
         operation: 'insert',
@@ -1029,7 +1184,10 @@ export class Repository {
       if (autoIncPk && res.insertId !== undefined && payload[autoIncPk.propertyName] === undefined) {
         payload[autoIncPk.propertyName] = hydrateColumnValue(autoIncPk, res.insertId);
       }
-      hydrated = stripHiddenColumns(this.metadata, hydrateEntityRow(this.metadata, payload));
+      hydrated = stripHiddenColumns(
+        this.metadata,
+        hydrateEntityRow(this.metadata, payload, '', { skipJsonParse: true })
+      );
     }
 
     // Preserve attached owning relation objects
@@ -1147,6 +1305,11 @@ export class Repository {
       const providedVer = payload[versionCol.propertyName];
       const dbVer = Number(existingRow[versionCol.columnName]);
       expectedVersion = providedVer !== undefined && providedVer !== null ? Number(providedVer) : dbVer;
+      if (!Number.isFinite(expectedVersion)) {
+        throw new QueryError(
+          `Invalid version value for optimistic locking on "${this.metadata.name}": expected a finite number.`
+        );
+      }
       payload[versionCol.propertyName] = expectedVersion + 1;
     }
 
@@ -1169,12 +1332,13 @@ export class Repository {
     }
 
     if (setParts.length === 0) {
-      // Nothing to update on parent table; still handle cascade relations
+      // Nothing to update on parent table; still handle cascade relations and emit afterUpdate
       const current = await this.findOne({ where: pkWhere, ...options });
       if (!current) {
         throw new EntityNotFoundError(this.metadata.name, pkCriteriaPlain);
       }
       await this._persistCascadedRelations(current, payload, 'update', options);
+      await this.dataSource._emitSubscriber('afterUpdate', this.metadata, current, this.manager);
       return current;
     }
 
@@ -1199,7 +1363,9 @@ export class Repository {
       });
       affected = res.rows.length;
       if (res.rows[0]) {
-        hydrated = hydrateEntityRow(this.metadata, res.rows[0]);
+        hydrated = hydrateEntityRow(this.metadata, res.rows[0], '', {
+          decodedJsonFields: extractDecodedJsonFields(res.fields),
+        });
       }
     } else {
       const sql = `UPDATE ${tableSql} SET ${setParts.join(', ')} ${updWhere.sql}`;
@@ -1214,7 +1380,7 @@ export class Repository {
     }
 
     if (affected === 0) {
-      // Re-query current row to distinguish concurrent optimistic-lock mismatch from concurrent deletion
+      // Re-query current row to distinguish concurrent optimistic-lock mismatch, deletion, or MySQL no-op UPDATE
       const recheckWhere = buildScopedWhere(
         this.dataSource,
         this.metadata,
@@ -1233,9 +1399,20 @@ export class Repository {
       }
       if (versionCol && expectedVersion !== null) {
         const actualVer = Number(currentRow[versionCol.columnName]);
-        throw new OptimisticLockError(this.metadata.name, expectedVersion, actualVer);
+        if (actualVer !== expectedVersion) {
+          throw new OptimisticLockError(this.metadata.name, expectedVersion, actualVer);
+        }
       }
-      throw new EntityNotFoundError(this.metadata.name, pkCriteriaPlain);
+      if (!d.supportsReturning) {
+        // MySQL returns affectedRows = 0 when all updated columns already matched the stored values
+        hydrated = await this.findOne({ where: pkWhere, ...options });
+      } else {
+        if (versionCol && expectedVersion !== null) {
+          const actualVer = Number(currentRow[versionCol.columnName]);
+          throw new OptimisticLockError(this.metadata.name, expectedVersion, actualVer);
+        }
+        throw new EntityNotFoundError(this.metadata.name, pkCriteriaPlain);
+      }
     }
 
     if (!hydrated) {
@@ -1263,9 +1440,6 @@ export class Repository {
   async _persistCascadedRelations(parentEntity, payload, mode, options) {
     const pkCols = this.metadata.getPrimaryColumns();
     if (pkCols.length === 0) return;
-    const pkCol = pkCols[0];
-    const parentPk = parentEntity[pkCol.propertyName];
-    if (parentPk === undefined || parentPk === null) return;
 
     for (const [relName, rel] of Object.entries(this.metadata.relations)) {
       if (!Object.prototype.hasOwnProperty.call(payload, relName)) continue;
@@ -1277,11 +1451,13 @@ export class Repository {
           continue;
         }
         const resolved = this.metadata.resolveRelation(relName);
+        const parentKeyVal = parentEntity[resolved.sourcePk.propertyName];
+        if (parentKeyVal === undefined || parentKeyVal === null) continue;
         const childRepo = this.manager.getRepository(resolved.targetMeta);
         const invFkProp = resolved.inverseFkCol.propertyName;
         const savedChildren = [];
         for (const child of relVal) {
-          const childCopy = { ...child, [invFkProp]: parentPk };
+          const childCopy = { ...child, [invFkProp]: parentKeyVal };
           const { entity: savedChild } = await this._cascadeRelatedEntity(
             childRepo,
             childCopy,
@@ -1297,11 +1473,13 @@ export class Repository {
           continue;
         }
         const resolved = this.metadata.resolveRelation(relName);
+        const parentKeyVal = parentEntity[resolved.sourcePk.propertyName];
+        if (parentKeyVal === undefined || parentKeyVal === null) continue;
         const childRepo = this.manager.getRepository(resolved.targetMeta);
         const invFkProp = resolved.inverseFkCol.propertyName;
         const { entity: savedChild } = await this._cascadeRelatedEntity(
           childRepo,
-          { ...relVal, [invFkProp]: parentPk },
+          { ...relVal, [invFkProp]: parentKeyVal },
           rel.cascade,
           mode,
           options
@@ -1309,6 +1487,8 @@ export class Repository {
         parentEntity[relName] = savedChild;
       } else if (rel.kind === 'manyToMany' && Array.isArray(relVal)) {
         const resolved = this.metadata.resolveRelation(relName);
+        const parentKeyVal = parentEntity[resolved.sourcePk.propertyName];
+        if (parentKeyVal === undefined || parentKeyVal === null) continue;
         const targetRepo = this.manager.getRepository(resolved.targetMeta);
         const targetPkProp = resolved.targetPk.propertyName;
         const savedTargets = [];
@@ -1329,7 +1509,7 @@ export class Repository {
         // Atomically sync join table rows for this parentPk (DELETE + INSERT inside transaction/savepoint)
         const d = this.dialect;
         const jtTableSql = quoteTableName(d, resolved.joinTableName, resolved.joinTableSchema);
-        const serializedParentPk = serializeColumnValue(resolved.sourcePk, parentPk, d);
+        const serializedParentPk = serializeColumnValue(resolved.sourcePk, parentKeyVal, d);
 
         /** @param {EntityManager} mgr */
         const syncJoinRows = async (mgr) => {
@@ -1339,11 +1519,14 @@ export class Repository {
             { entity: this.metadata.name, operation: 'manyToMany.clear' }
           );
 
+          /** @type {Set<string>} */
           const seenTargetPks = new Set();
           for (const targetObj of savedTargets) {
             const tPk = targetObj[targetPkProp];
-            if (tPk === undefined || tPk === null || seenTargetPks.has(tPk)) continue;
-            seenTargetPks.add(tPk);
+            if (tPk === undefined || tPk === null) continue;
+            const tPkKey = serializePkPart(tPk);
+            if (seenTargetPks.has(tPkKey)) continue;
+            seenTargetPks.add(tPkKey);
             await mgr._execStatement(
               `INSERT INTO ${jtTableSql} (${d.quoteIdent(resolved.joinColumn)}, ${d.quoteIdent(resolved.inverseJoinColumn)}) VALUES (${d.placeholder(1)}, ${d.placeholder(2)})`,
               [serializedParentPk, serializeColumnValue(resolved.targetPk, tPk, d)],
@@ -1352,25 +1535,9 @@ export class Repository {
           }
         };
 
-        if (this.manager._boundConnection) {
-          const spName = `sp_m2m_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-          await this.manager._boundConnection.savepoint(spName);
-          try {
-            await syncJoinRows(this.manager);
-            await this.manager._boundConnection.releaseSavepoint(spName);
-          } catch (err) {
-            try {
-              await this.manager._boundConnection.rollbackToSavepoint(spName);
-            } catch {
-              // ignore secondary rollback failure
-            }
-            throw err;
-          }
-        } else {
-          await this.dataSource.transaction(async (txMgr) => {
-            await syncJoinRows(txMgr);
-          });
-        }
+        await this.manager.transaction(async (txMgr) => {
+          await syncJoinRows(txMgr);
+        });
 
         parentEntity[relName] = savedTargets;
       }
@@ -1394,6 +1561,54 @@ export class Repository {
     let payload = toSafePlainObject(partial);
     const whereObj = normalizeCriteria(this.metadata, criteria);
 
+    const versionCol = this.metadata.getVersionColumn();
+    /** @type {number | null} */
+    let expectedVersion = null;
+    let criteriaHasVersion = false;
+    const isPlainWhereObj =
+      Boolean(whereObj) &&
+      typeof whereObj === 'object' &&
+      !Array.isArray(whereObj) &&
+      !isLogicalOperator(whereObj) &&
+      !isSqlFragment(whereObj);
+
+    if (versionCol && isPlainWhereObj && whereObj[versionCol.propertyName] !== undefined) {
+      const wv = whereObj[versionCol.propertyName];
+      if (isFilterOperator(wv)) {
+        if (wv.op === 'eq') {
+          if (
+            wv.value === null ||
+            wv.value === undefined ||
+            typeof wv.value === 'boolean' ||
+            (typeof wv.value !== 'number' && typeof wv.value !== 'string') ||
+            wv.value === '' ||
+            !Number.isFinite(Number(wv.value))
+          ) {
+            throw new QueryError(
+              `Invalid version value for optimistic locking on "${this.metadata.name}": expected a finite number.`
+            );
+          }
+          expectedVersion = Number(wv.value);
+          criteriaHasVersion = true;
+        }
+        // Non-equality operators (e.g. gte, lt, inList) leave expectedVersion = null -> atomic `version = version + 1`
+      } else {
+        if (
+          wv === null ||
+          typeof wv === 'boolean' ||
+          (typeof wv !== 'number' && typeof wv !== 'string') ||
+          wv === '' ||
+          !Number.isFinite(Number(wv))
+        ) {
+          throw new QueryError(
+            `Invalid version value for optimistic locking on "${this.metadata.name}": expected a finite number.`
+          );
+        }
+        expectedVersion = Number(wv);
+        criteriaHasVersion = true;
+      }
+    }
+
     // Reject empty user WHERE predicates before invoking subscribers or executing UPDATE
     if (!options.allowEmptyCriteria) {
       const precheck = compileWhere(whereObj, this.metadata, d, { startIndex: 1 });
@@ -1411,25 +1626,20 @@ export class Repository {
       payload[updatedAtCol.propertyName] = new Date();
     }
 
-    const versionCol = this.metadata.getVersionColumn();
-    /** @type {number | null} */
-    let expectedVersion = null;
-    let criteriaHasVersion = false;
-    const isPlainWhereObj =
-      Boolean(whereObj) &&
-      typeof whereObj === 'object' &&
-      !Array.isArray(whereObj) &&
-      !isLogicalOperator(whereObj) &&
-      !isSqlFragment(whereObj);
-
-    if (versionCol) {
-      if (isPlainWhereObj && whereObj[versionCol.propertyName] !== undefined) {
-        const wv = whereObj[versionCol.propertyName];
-        expectedVersion = typeof wv === 'object' && wv !== null && 'value' in wv ? Number(wv.value) : Number(wv);
-        criteriaHasVersion = true;
-      } else if (payload[versionCol.propertyName] !== undefined) {
-        expectedVersion = Number(payload[versionCol.propertyName]);
+    if (versionCol && !criteriaHasVersion && payload[versionCol.propertyName] !== undefined) {
+      const pv = payload[versionCol.propertyName];
+      if (
+        pv === null ||
+        typeof pv === 'boolean' ||
+        (typeof pv !== 'number' && typeof pv !== 'string') ||
+        pv === '' ||
+        !Number.isFinite(Number(pv))
+      ) {
+        throw new QueryError(
+          `Invalid version value in update() payload on "${this.metadata.name}": expected a finite number.`
+        );
       }
+      expectedVersion = Number(pv);
     }
 
     await this.dataSource._emitSubscriber('beforeUpdate', this.metadata, payload, this.manager, whereObj);
@@ -1504,12 +1714,16 @@ export class Repository {
       }
     }
 
-    await this.dataSource._emitSubscriber('afterUpdate', this.metadata, payload, this.manager, whereObj);
+    if (res.rowCount > 0) {
+      await this.dataSource._emitSubscriber('afterUpdate', this.metadata, payload, this.manager, whereObj);
+    }
     return { affected: res.rowCount };
   }
 
   /**
    * Inserts or updates one or more rows on conflict using `dialect.upsertClause(conflictCols, updateCols)`.
+   * Enforces automatic scopes on conflict updates (table-qualified `WHERE` on SQLite/Postgres;
+   * conflict-key scope verification on MySQL) and prevents ownership columns from being overwritten.
    * @param {Partial<T> | Array<Partial<T>>} data
    * @param {string[] | { conflictPaths: string[] }} conflictPathsOrOpts
    * @param {Record<string, any>} [options]
@@ -1538,10 +1752,35 @@ export class Repository {
     const versionCol = this.metadata.getVersionColumn();
     const results = [];
 
+    // Resolve and validate active automatic scopes for upsert conflict protection
+    const activeScopeEntries = collectScopeWhereEntries(this.dataSource.scopes, this.metadata, options);
+    /** @type {Set<string>} */
+    const scopeProtectedCols = new Set();
+    for (const sc of activeScopeEntries) {
+      if (sc.builtIn) continue;
+      const info = inspectScopeConditionColumns(sc.condition, this.metadata);
+      for (const colName of info.referencedColumns) {
+        scopeProtectedCols.add(colName);
+      }
+      if (d.name === 'mysql') {
+        const allEqInConflict =
+          !info.hasComplexPredicate &&
+          info.eqColumns.size > 0 &&
+          Array.from(info.eqColumns).every((c) => conflictSet.has(c));
+        if (!allEqInConflict) {
+          throw new ScopeError(
+            sc.scopeName,
+            `MySQL upsert() on "${this.metadata.name}" cannot safely enforce scope "${sc.scopeName}" unless all scope equality columns are included in conflictPaths (or disable scope explicitly via unscoped/withoutScopes).`
+          );
+        }
+      }
+    }
+
     for (const rawItem of items) {
       const now = new Date();
       let payload = toSafePlainObject(rawItem);
       payload = applyScopeMutationHook(this.dataSource.scopes, this.metadata, 'beforeInsert', payload, options);
+      payload = applyScopeMutationHook(this.dataSource.scopes, this.metadata, 'beforeUpdate', payload, options);
 
       for (const colDef of this.metadata.getColumns()) {
         if (payload[colDef.propertyName] === undefined) {
@@ -1550,6 +1789,8 @@ export class Repository {
           if (generated !== undefined) payload[colDef.propertyName] = generated;
         }
       }
+
+      await this.dataSource._emitSubscriber('beforeInsert', this.metadata, payload, this.manager);
 
       /** @type {any[]} */
       const cols = [];
@@ -1563,7 +1804,14 @@ export class Repository {
       }
 
       const updateCols = cols
-        .filter((c) => !conflictSet.has(c.columnName) && !c.primary && !c.isCreatedAt && !c.isVersion)
+        .filter(
+          (c) =>
+            !conflictSet.has(c.columnName) &&
+            !scopeProtectedCols.has(c.columnName) &&
+            !c.primary &&
+            !c.isCreatedAt &&
+            !c.isVersion
+        )
         .map((c) => c.columnName);
 
       const colNamesSql = cols.map((c) => d.quoteIdent(c.columnName)).join(', ');
@@ -1578,6 +1826,38 @@ export class Repository {
           conflictClause = `${conflictClause}, ${vCol} = ${d.quoteIdent(this.metadata.table)}.${vCol} + 1`;
         }
       }
+
+      // On SQLite / Postgres, append active scope WHERE predicates to ON CONFLICT DO UPDATE
+      // so a conflicting row owned by another tenant (or soft-deleted) cannot be hijacked or mutated.
+      let hasScopeConflictGuard = false;
+      if (d.name !== 'mysql' && updateCols.length > 0 && activeScopeEntries.length > 0) {
+        /** @type {string[]} */
+        const scopeWhereParts = [];
+        let idx = params.length + 1;
+        for (const sc of activeScopeEntries) {
+          const compiled = compileWhere(sc.condition, this.metadata, d, {
+            alias: this.metadata.table,
+            startIndex: idx,
+          });
+          if (!compiled.sql) {
+            if (sc.failClosed) {
+              throw new ScopeError(
+                sc.scopeName,
+                `Scope "${sc.scopeName}" failed closed: compiled to empty SQL predicate during upsert() on "${this.metadata.name}".`
+              );
+            }
+            continue;
+          }
+          scopeWhereParts.push(`(${compiled.sql})`);
+          for (const p of compiled.params) params.push(p);
+          idx = compiled.nextIndex;
+        }
+        if (scopeWhereParts.length > 0) {
+          hasScopeConflictGuard = true;
+          conflictClause = `${conflictClause} WHERE ${scopeWhereParts.join(' AND ')}`;
+        }
+      }
+
       const returnColsSql = buildReturningColsSql(this.metadata, d);
 
       if (d.supportsReturning) {
@@ -1586,11 +1866,19 @@ export class Repository {
           entity: this.metadata.name,
           operation: 'upsert',
         });
-        results.push(
-          res.rows[0]
-            ? hydrateEntityRow(this.metadata, res.rows[0])
-            : stripHiddenColumns(this.metadata, this.create(/** @type {any} */ (payload)))
-        );
+        if (res.rows[0]) {
+          const hydrated = hydrateEntityRow(this.metadata, res.rows[0], '', {
+            decodedJsonFields: extractDecodedJsonFields(res.fields),
+          });
+          await this.dataSource._emitSubscriber('afterInsert', this.metadata, hydrated, this.manager);
+          results.push(hydrated);
+        } else if (hasScopeConflictGuard) {
+          results.push(null);
+        } else {
+          const fallback = stripHiddenColumns(this.metadata, this.create(/** @type {any} */ (payload)));
+          await this.dataSource._emitSubscriber('afterInsert', this.metadata, fallback, this.manager);
+          results.push(fallback);
+        }
       } else {
         const sql = `INSERT INTO ${tableSql} (${colNamesSql}) VALUES (${placeholdersSql}) ${conflictClause}`;
         const res = await this.manager._execStatement(sql, params, {
@@ -1635,7 +1923,9 @@ export class Repository {
             });
           }
         }
-        results.push(fetched ?? stripHiddenColumns(this.metadata, this.create(/** @type {any} */ (payload))));
+        const finalEnt = fetched ?? stripHiddenColumns(this.metadata, this.create(/** @type {any} */ (payload)));
+        await this.dataSource._emitSubscriber('afterInsert', this.metadata, finalEnt, this.manager);
+        results.push(finalEnt);
       }
     }
 
@@ -1644,6 +1934,7 @@ export class Repository {
 
   /**
    * Hard-deletes rows matching `criteria` (PK value, PK array, or WhereCondition).
+   * Honors `cascade: ['remove']` relations and emits `beforeRemove`/`afterRemove` subscribers.
    * @param {any} criteria
    * @param {Record<string, any>} [options]
    * @returns {Promise<{ affected: number }>}
@@ -1662,43 +1953,136 @@ export class Repository {
       {
         withDeleted: true,
         unscoped: options.unscoped,
+        withoutScopes: options.withoutScopes,
         requireUserWhere: !options.allowEmptyCriteria,
       },
       1
     );
 
-    const hasSubscribers = this.dataSource._hasSubscribersFor('beforeRemove', this.metadata) ||
+    const hasSubscribers =
+      this.dataSource._hasSubscribersFor('beforeRemove', this.metadata) ||
       this.dataSource._hasSubscribersFor('afterRemove', this.metadata);
 
-    let targets = null;
-    if (hasSubscribers) {
-      targets = await this.find({
-        where: whereObj,
-        withDeleted: true,
-        unscoped: options.unscoped,
+    const cascadeRemoveRels = Object.entries(this.metadata.relations).filter(
+      ([, rel]) => rel.cascade && rel.cascade.has('remove')
+    );
+
+    const execDelete = async (mgr) => {
+      const repo = mgr === this.manager ? this : mgr.getRepository(this.metadata);
+      let targets = null;
+      if (hasSubscribers || cascadeRemoveRels.length > 0) {
+        targets = await repo.find({
+          where: whereObj,
+          withDeleted: true,
+          unscoped: options.unscoped,
+          withoutScopes: options.withoutScopes,
+        });
+        if (hasSubscribers) {
+          for (const ent of targets) {
+            await this.dataSource._emitSubscriber('beforeRemove', this.metadata, ent, mgr, whereObj);
+          }
+        }
+      }
+
+      /** @type {Array<{ targetRepo: Repository<any>, pkProp: string, values: unknown[] }>} */
+      const postDeleteOwningTargets = [];
+
+      if (cascadeRemoveRels.length > 0 && targets && targets.length > 0) {
+        for (const [relName, rel] of cascadeRemoveRels) {
+          const resolved = this.metadata.resolveRelation(relName);
+          if (!resolved) continue;
+          const targetRepo = mgr.getRepository(resolved.targetMeta);
+
+          if (rel.kind === 'oneToMany' || (rel.kind === 'oneToOne' && !rel.isOwning)) {
+            const parentVals = Array.from(
+              new Map(
+                targets
+                  .map((t) => t[resolved.sourcePk.propertyName])
+                  .filter((v) => v !== null && v !== undefined)
+                  .map((v) => [serializePkPart(v), v])
+              ).values()
+            );
+            if (parentVals.length > 0) {
+              for (const chunk of chunkArray(parentVals, IN_CHUNK_SIZE)) {
+                await targetRepo.delete(
+                  { [resolved.inverseFkCol.propertyName]: inList(chunk) },
+                  { unscoped: options.unscoped, withoutScopes: options.withoutScopes }
+                );
+              }
+            }
+          } else if (rel.kind === 'manyToMany') {
+            const parentVals = Array.from(
+              new Map(
+                targets
+                  .map((t) => t[resolved.sourcePk.propertyName])
+                  .filter((v) => v !== null && v !== undefined)
+                  .map((v) => [serializePkPart(v), v])
+              ).values()
+            );
+            if (parentVals.length > 0) {
+              const jtTableSql = quoteTableName(d, resolved.joinTableName, resolved.joinTableSchema);
+              for (const chunk of chunkArray(parentVals, IN_CHUNK_SIZE)) {
+                const delParams = chunk.map((v) => serializeColumnValue(resolved.sourcePk, v, d));
+                const phs = delParams.map((_, i) => d.placeholder(i + 1)).join(', ');
+                await mgr._execStatement(
+                  `DELETE FROM ${jtTableSql} WHERE ${d.quoteIdent(resolved.joinColumn)} IN (${phs})`,
+                  delParams,
+                  { entity: this.metadata.name, operation: 'manyToMany.cascadeRemove' }
+                );
+              }
+            }
+          } else if (rel.kind === 'manyToOne' || (rel.kind === 'oneToOne' && rel.isOwning)) {
+            const fkVals = Array.from(
+              new Map(
+                targets
+                  .map((t) => t[resolved.fkCol.propertyName])
+                  .filter((v) => v !== null && v !== undefined)
+                  .map((v) => [serializePkPart(v), v])
+              ).values()
+            );
+            if (fkVals.length > 0) {
+              postDeleteOwningTargets.push({
+                targetRepo,
+                pkProp: resolved.targetPk.propertyName,
+                values: fkVals,
+              });
+            }
+          }
+        }
+      }
+
+      const sql = `DELETE FROM ${tableSql} ${whereBuilt.sql}`;
+      const res = await mgr._execStatement(sql, whereBuilt.params, {
+        entity: this.metadata.name,
+        operation: 'delete',
       });
-      for (const ent of targets) {
-        await this.dataSource._emitSubscriber('beforeRemove', this.metadata, ent, this.manager, whereObj);
+
+      for (const item of postDeleteOwningTargets) {
+        for (const chunk of chunkArray(item.values, IN_CHUNK_SIZE)) {
+          await item.targetRepo.delete(
+            { [item.pkProp]: inList(chunk) },
+            { unscoped: options.unscoped, withoutScopes: options.withoutScopes }
+          );
+        }
       }
-    }
 
-    const sql = `DELETE FROM ${tableSql} ${whereBuilt.sql}`;
-    const res = await this.manager._execStatement(sql, whereBuilt.params, {
-      entity: this.metadata.name,
-      operation: 'delete',
-    });
-
-    if (targets) {
-      for (const ent of targets) {
-        await this.dataSource._emitSubscriber('afterRemove', this.metadata, ent, this.manager, whereObj);
+      if (hasSubscribers && targets && res.rowCount > 0) {
+        for (const ent of targets) {
+          await this.dataSource._emitSubscriber('afterRemove', this.metadata, ent, mgr, whereObj);
+        }
       }
-    }
 
-    return { affected: res.rowCount };
+      return { affected: res.rowCount };
+    };
+
+    if (cascadeRemoveRels.length > 0) {
+      return this.manager.transaction(execDelete);
+    }
+    return execDelete(this.manager);
   }
 
   /**
-   * Soft-deletes rows matching `criteria` by setting `deletedAt = now`.
+   * Soft-deletes rows matching `criteria` by setting `deletedAt = now` (and incrementing `@VersionColumn` if present).
    * @param {any} criteria
    * @param {Record<string, any>} [options]
    * @returns {Promise<{ affected: number }>}
@@ -1728,7 +2112,8 @@ export class Repository {
       }
     }
 
-    const hasSoftSubs = this.dataSource._hasSubscribersFor('beforeSoftRemove', this.metadata) ||
+    const hasSoftSubs =
+      this.dataSource._hasSubscribersFor('beforeSoftRemove', this.metadata) ||
       this.dataSource._hasSubscribersFor('afterSoftRemove', this.metadata);
 
     let targets = null;
@@ -1752,6 +2137,11 @@ export class Repository {
       params.push(serializeColumnValue(updatedAtCol, now, d));
     }
 
+    const versionCol = this.metadata.getVersionColumn();
+    if (versionCol) {
+      setParts.push(`${d.quoteIdent(versionCol.columnName)} = ${d.quoteIdent(versionCol.columnName)} + 1`);
+    }
+
     const whereBuilt = buildScopedWhere(
       this.dataSource,
       this.metadata,
@@ -1767,9 +2157,13 @@ export class Repository {
       operation: 'softDelete',
     });
 
-    if (targets) {
+    if (targets && res.rowCount > 0) {
       for (const ent of targets) {
         ent[deletedAtCol.propertyName] = now;
+        if (updatedAtCol) ent[updatedAtCol.propertyName] = now;
+        if (versionCol && typeof ent[versionCol.propertyName] === 'number') {
+          ent[versionCol.propertyName] += 1;
+        }
         await this.dataSource._emitSubscriber('afterSoftRemove', this.metadata, ent, this.manager, whereObj);
       }
     }
@@ -1778,7 +2172,7 @@ export class Repository {
   }
 
   /**
-   * Restores soft-deleted rows matching `criteria` by setting `deletedAt = NULL`.
+   * Restores soft-deleted rows matching `criteria` by setting `deletedAt = NULL` (and incrementing `@VersionColumn` if present).
    * @param {any} criteria
    * @param {Record<string, any>} [options]
    * @returns {Promise<{ affected: number }>}
@@ -1809,6 +2203,11 @@ export class Repository {
     if (updatedAtCol) {
       setParts.push(`${d.quoteIdent(updatedAtCol.columnName)} = ${d.placeholder(idx++)}`);
       params.push(serializeColumnValue(updatedAtCol, now, d));
+    }
+
+    const versionCol = this.metadata.getVersionColumn();
+    if (versionCol) {
+      setParts.push(`${d.quoteIdent(versionCol.columnName)} = ${d.quoteIdent(versionCol.columnName)} + 1`);
     }
 
     const whereBuilt = buildScopedWhere(

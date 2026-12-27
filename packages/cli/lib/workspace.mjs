@@ -57,18 +57,22 @@ function isPlainObject(val) {
   return Boolean(val && typeof val === 'object' && !Array.isArray(val));
 }
 
+function cloneSafeValue(val) {
+  if (Array.isArray(val)) {
+    return val.map((item) => cloneSafeValue(item));
+  }
+  if (isPlainObject(val)) {
+    return cloneSafeObject(val);
+  }
+  return val;
+}
+
 function cloneSafeObject(obj) {
   if (!isPlainObject(obj)) return {};
   const out = {};
   for (const [k, v] of Object.entries(obj)) {
     if (FORBIDDEN_KEYS.has(k)) continue;
-    if (Array.isArray(v)) {
-      out[k] = v.map((item) => (isPlainObject(item) ? cloneSafeObject(item) : item));
-    } else if (isPlainObject(v)) {
-      out[k] = cloneSafeObject(v);
-    } else {
-      out[k] = v;
-    }
+    out[k] = cloneSafeValue(v);
   }
   return out;
 }
@@ -190,7 +194,7 @@ function synthesizeDefaultTargets(project, layout, targetDefaults, cacheableTarg
     options: {},
   };
 
-  const merged = {};
+  const merged = Object.create(null);
   const allTargetNames = new Set([
     ...Object.keys(defaults),
     ...Object.keys(project.rawTargets || {}),
@@ -198,9 +202,15 @@ function synthesizeDefaultTargets(project, layout, targetDefaults, cacheableTarg
 
   for (const targetName of allTargetNames) {
     if (FORBIDDEN_KEYS.has(targetName)) continue;
-    const base = defaults[targetName] || {};
-    const wsDefault = isPlainObject(targetDefaults?.[targetName]) ? targetDefaults[targetName] : {};
-    const explicit = isPlainObject(project.rawTargets?.[targetName]) ? project.rawTargets[targetName] : {};
+    const base = Object.hasOwn(defaults, targetName) ? defaults[targetName] : {};
+    const wsDefault =
+      targetDefaults && Object.hasOwn(targetDefaults, targetName) && isPlainObject(targetDefaults[targetName])
+        ? targetDefaults[targetName]
+        : {};
+    const explicit =
+      project.rawTargets && Object.hasOwn(project.rawTargets, targetName) && isPlainObject(project.rawTargets[targetName])
+        ? project.rawTargets[targetName]
+        : {};
 
     // Skip targets that have no executor (e.g. build on a pure library unless explicitly declared)
     const executor = explicit.executor || base.executor || wsDefault.executor || null;
@@ -410,9 +420,9 @@ export function loadWorkspace(startDir = process.cwd(), { rootDir: explicitRoot 
       typeof raw.sourceRoot === 'string' && raw.sourceRoot.trim()
         ? toPosix(raw.sourceRoot.trim()).replace(/^\/+|\/+$/g, '')
         : rootRel;
-    const sourceRootDir = validateSafeDiskPath(rootDir, path.resolve(rootDir, sourceRootRel));
+    const sourceRootDir = validateSafeDiskPath(projRootDir, path.resolve(rootDir, sourceRootRel));
     if (!sourceRootDir) {
-      throw new Error(`Unsafe sourceRoot "${raw.sourceRoot}" in ${rootRel}/project.json`);
+      throw new Error(`Unsafe sourceRoot "${raw.sourceRoot}" in ${rootRel}/project.json (must stay inside ${rootRel})`);
     }
 
     const tags = Array.isArray(raw.tags)
@@ -696,11 +706,11 @@ function resolveRealPathOrNearestAncestor(targetPath) {
 
 function hasDisallowedBrowserLibPath(libsRoot, targetPath) {
   const rel = toPosix(path.relative(libsRoot, targetPath));
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return true;
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.includes(':')) return true;
   const segments = rel.split('/').filter(Boolean);
   if (segments.length === 0) return true;
   for (const seg of segments) {
-    if (seg.startsWith('.')) return true;
+    if (seg.startsWith('.') || seg.includes(':')) return true;
   }
   const lower = segments[segments.length - 1].toLowerCase();
   return (
@@ -794,7 +804,8 @@ export function findOwningProject(workspace, filePath) {
         ? [testOpts.testDir]
         : [];
     for (const relTestDir of testDirs) {
-      const absTestDir = path.resolve(workspace.rootDir, relTestDir);
+      if (typeof relTestDir !== 'string' || !relTestDir.trim()) continue;
+      const absTestDir = path.resolve(workspace.rootDir, relTestDir.trim());
       if (isPathInside(absTestDir, abs) && absTestDir.length > bestTestDirLen) {
         bestTestDirOwner = project;
         bestTestDirLen = absTestDir.length;
@@ -809,12 +820,18 @@ export function findOwningProject(workspace, filePath) {
  * Looks up a specific project and target configuration, throwing a clear diagnostic if missing.
  */
 export function resolveProjectTarget(workspace, projectName, targetName) {
-  const project = workspace?.projects?.[projectName];
+  const project =
+    workspace?.projects && Object.hasOwn(workspace.projects, projectName)
+      ? workspace.projects[projectName]
+      : null;
   if (!project) {
     const avail = (workspace?.projectList || []).map((p) => p.name).join(', ') || '(none)';
     throw new Error(`Unknown workspace project "${projectName}". Available projects: ${avail}`);
   }
-  const target = project.targets?.[targetName];
+  const target =
+    project.targets && Object.hasOwn(project.targets, targetName)
+      ? project.targets[targetName]
+      : null;
   if (!target) {
     const availTargets = Object.keys(project.targets || {}).join(', ') || '(none)';
     throw new Error(

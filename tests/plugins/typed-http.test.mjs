@@ -391,4 +391,59 @@ describe('@nulweld/http — createTypedClient() typed full-stack RPC client', ()
     assert.deepEqual(Object.keys(convApi.orders), []);
     assert.deepEqual({ ...convApi.orders }, {});
   });
+
+  it('prevents SSRF/host hijack via empty :param, empty *wildcard, protocol-relative paths, and root-level convention routes', async () => {
+    // 1. Empty string for required :param is rejected
+    assert.throws(() => interpolatePath('/:tenant/evil.com', { tenant: '' }, 'GET'), /Empty required route parameter ":tenant"/);
+    assert.throws(() => interpolatePath('/orders/:id/items', { id: '' }, 'GET'), /Empty required route parameter ":id"/);
+
+    // Optional :param? with empty string is skipped cleanly (no leading //)
+    assert.equal(interpolatePath('/:opt?/orders', { opt: '' }), '/orders');
+
+    // 2. Empty leading *wildcard is skipped cleanly so joined path never collapses to //
+    assert.equal(interpolatePath('/*prefix/evil.com', { prefix: '' }), '/evil.com');
+    assert.equal(interpolatePath('/*prefix/evil.com', { prefix: '///' }), '/evil.com');
+    assert.equal(interpolatePath('/files/*rest', { rest: '' }), '/files');
+    assert.equal(interpolatePath('/*rest', { rest: '' }), '/');
+
+    // 3. Protocol-relative // or /\ templates / interpolated results are forbidden
+    assert.throws(() => interpolatePath('/:opt?//evil.com', {}), /Protocol-relative/i);
+    assert.throws(() => interpolatePath('//evil.com/steal'), /Protocol-relative/i);
+    assert.throws(() => interpolatePath('//evil.com/:id', { id: '1' }), /Protocol-relative/i);
+    assert.throws(() => interpolatePath('/\\evil.com/steal'), /Protocol-relative/i);
+
+    const seen = [];
+    const mockFetch = async (url, init) => {
+      seen.push({ url, method: init.method });
+      return makeJsonResponse({ ok: true });
+    };
+
+    // 4. Root-level convention routes never produce //host SSRF
+    const convApi = createTypedClient({
+      baseUrl: 'https://api.example.test',
+      fetch: mockFetch,
+    });
+    await convApi.get({ params: { id: 'evil.com' } });
+    await convApi.list();
+    await convApi.delete({ params: { id: 'evil.com' } });
+    await convApi.create({ body: { x: 1 } });
+    assert.deepEqual(seen, [
+      { url: 'https://api.example.test/evil.com', method: 'GET' },
+      { url: 'https://api.example.test/', method: 'GET' },
+      { url: 'https://api.example.test/evil.com', method: 'DELETE' },
+      { url: 'https://api.example.test/', method: 'POST' },
+    ]);
+
+    // 5. Explicit route tree rejects protocol-relative route paths at invoke time
+    const badTreeApi = createTypedClient({
+      baseUrl: 'https://api.example.test',
+      fetch: mockFetch,
+      routes: {
+        hijack: { method: 'GET', path: '//evil.com/exfil' },
+        collapsed: { method: 'GET', path: '/:opt?//evil.com/exfil' },
+      },
+    });
+    assert.throws(() => badTreeApi.hijack(), /Protocol-relative/i);
+    assert.throws(() => badTreeApi.collapsed({}), /Protocol-relative/i);
+  });
 });

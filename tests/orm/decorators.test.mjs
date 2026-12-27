@@ -6,6 +6,18 @@ import {
   COLUMNS_META,
   RELATIONS_META,
   INDEXES_META,
+  Entity,
+  PrimaryGeneratedColumn,
+  PrimaryColumn,
+  Column,
+  Index,
+  Unique,
+  ManyToOne,
+  OneToMany,
+  ManyToMany,
+  JoinColumn,
+  JoinTable,
+  col,
   isEntityTarget,
   resolveEntityMetadata,
   entityToSchema,
@@ -58,7 +70,7 @@ describe('@nulweld/orm — TypeORM-style Decorators (End-to-End with SQLite)', (
     assert.equal(new Set(custIdxNames).size, custIdxNames.length);
     assert.ok(custIdxNames.includes('idx_customers_country_name'));
     assert.ok(custIdxNames.includes('uq_customers_email'));
-    assert.ok(custIdxNames.includes('idx_customerentity_country'));
+    assert.ok(custIdxNames.includes('idx_customers_country'));
 
     // Explicit `@Column('uuid') customerId` + `@JoinColumn({ name: 'customer_id' })` produces ONE column, not two
     const orderMeta = resolveEntityMetadata(OrderEntity);
@@ -262,5 +274,112 @@ describe('@nulweld/orm — TypeORM-style Decorators (End-to-End with SQLite)', (
     assert.ok(jsonSchema.properties.totalAmount);
     assert.ok(jsonSchema.properties.customerId);
     assert.ok(jsonSchema.properties.createdAt);
+  });
+
+  it('handles bare @JoinTable, M2M non-owning guard, referencedColumnName, inherited @Index/@Unique, stacked @Column(col.*)+@Unique, and own-property @Entity detection', async () => {
+    // 1. Inherited unnamed @Index() and @Unique() compute per-subclass table-scoped names
+    class SharedBase {}
+    PrimaryGeneratedColumn('increment')(SharedBase.prototype, 'id');
+    Column('varchar', { length: 32 })(SharedBase.prototype, 'tenantId');
+    Index()(SharedBase.prototype, 'tenantId');
+    Column('varchar', { length: 64 })(SharedBase.prototype, 'code');
+    Unique(['tenantId', 'code'])(SharedBase);
+
+    class SubAlpha extends SharedBase {}
+    Entity('sub_alpha')(SubAlpha);
+    class SubBeta extends SharedBase {}
+    Entity('sub_beta')(SubBeta);
+
+    const alphaIdx = resolveEntityMetadata(SubAlpha).indexes.map((i) => i.name);
+    const betaIdx = resolveEntityMetadata(SubBeta).indexes.map((i) => i.name);
+    assert.ok(alphaIdx.includes('idx_sub_alpha_tenant_id'));
+    assert.ok(alphaIdx.includes('uq_sub_alpha_tenant_id_code'));
+    assert.ok(betaIdx.includes('idx_sub_beta_tenant_id'));
+    assert.ok(betaIdx.includes('uq_sub_beta_tenant_id_code'));
+
+    // 2. Undecorated subclass of @Entity() is NOT mistakenly detected as an entity
+    class PlainSubclass extends SubAlpha {}
+    assert.equal(isEntityTarget(PlainSubclass), false);
+    assert.throws(() => resolveEntityMetadata(PlainSubclass), TypeError);
+
+    // 3. @Column(col.varchar(64)) stacked ABOVE @Unique() preserves unique=true and emits no duplicate unique index
+    class StackedColEntity {}
+    Entity('stacked_cols')(StackedColEntity);
+    PrimaryGeneratedColumn('increment')(StackedColEntity.prototype, 'id');
+    // Bottom-up decorator evaluation order: @Unique() runs first, then @Column(col.varchar(64))
+    Unique()(StackedColEntity.prototype, 'email');
+    Column(col.varchar(64))(StackedColEntity.prototype, 'email');
+
+    const stackedMeta = resolveEntityMetadata(StackedColEntity);
+    assert.equal(stackedMeta.getColumn('email').unique, true);
+    assert.equal(stackedMeta.getColumn('email').length, 64);
+    assert.equal(stackedMeta.indexes.length, 0, 'Unnamed property @Unique() must not add a duplicate index');
+
+    // 4. Bare @JoinTable sets owner: true & joinTable: true; invalid double-inverse M2M throws cleanly (no stack overflow)
+    class BareLeft {}
+    class BareRight {}
+    Entity('bare_left')(BareLeft);
+    PrimaryGeneratedColumn('increment')(BareLeft.prototype, 'id');
+    ManyToMany(() => BareRight, 'lefts')(BareLeft.prototype, 'rights');
+    JoinTable(BareLeft.prototype, 'rights'); // bare @JoinTable!
+
+    Entity('bare_right')(BareRight);
+    PrimaryGeneratedColumn('increment')(BareRight.prototype, 'id');
+    ManyToMany(() => BareLeft, 'rights')(BareRight.prototype, 'lefts');
+
+    const leftRel = resolveEntityMetadata(BareLeft).resolveRelation('rights');
+    assert.equal(leftRel.isOwning, true);
+    assert.equal(leftRel.joinTableName, 'bare_left_bare_right');
+    const rightRel = resolveEntityMetadata(BareRight).resolveRelation('lefts');
+    assert.equal(rightRel.isOwning, false);
+    assert.equal(rightRel.joinTableName, 'bare_left_bare_right');
+
+    // Misconfigured M2M where BOTH sides have mappedBy and neither is owning -> clear Error, no RangeError stack overflow
+    class BadM2mA {}
+    class BadM2mB {}
+    Entity('bad_a')(BadM2mA);
+    PrimaryGeneratedColumn('increment')(BadM2mA.prototype, 'id');
+    ManyToMany(() => BadM2mB, { mappedBy: 'as', owner: false })(BadM2mA.prototype, 'bs');
+    Entity('bad_b')(BadM2mB);
+    PrimaryGeneratedColumn('increment')(BadM2mB.prototype, 'id');
+    ManyToMany(() => BadM2mA, { mappedBy: 'bs', owner: false })(BadM2mB.prototype, 'as');
+    assert.throws(() => resolveEntityMetadata(BadM2mA).resolveRelation('bs'), /not an owning ManyToMany side/i);
+
+    // 5. @JoinColumn({ referencedColumnName }) honored on both ManyToOne and inverse OneToMany end-to-end
+    class CountryRef {}
+    class CityRef {}
+    Entity('ref_countries')(CountryRef);
+    PrimaryGeneratedColumn('increment')(CountryRef.prototype, 'id');
+    Column('varchar', { length: 4, unique: true })(CountryRef.prototype, 'isoCode');
+    Column('varchar', { length: 64 })(CountryRef.prototype, 'name');
+    OneToMany(() => CityRef, 'country')(CountryRef.prototype, 'cities');
+
+    Entity('ref_cities')(CityRef);
+    PrimaryGeneratedColumn('increment')(CityRef.prototype, 'id');
+    Column('varchar', { length: 64 })(CityRef.prototype, 'name');
+    Column('varchar', { length: 4 })(CityRef.prototype, 'countryCode');
+    ManyToOne(() => CountryRef, 'cities')(CityRef.prototype, 'country');
+    JoinColumn({ name: 'country_code', foreignKey: 'countryCode', referencedColumnName: 'isoCode' })(
+      CityRef.prototype,
+      'country'
+    );
+
+    ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [CountryRef, CityRef],
+      synchronize: true,
+    });
+    await ds.initialize();
+    const cRepo = ds.getRepository(CountryRef);
+    const cityRepo = ds.getRepository(CityRef);
+    await cRepo.save({ isoCode: 'JP', name: 'Japan' });
+    await cityRepo.save({ name: 'Tokyo', countryCode: 'JP' });
+    await cityRepo.save({ name: 'Osaka', countryCode: 'JP' });
+
+    const loadedCity = await cityRepo.findOne({ where: { name: 'Tokyo' }, relations: { country: true } });
+    assert.equal(loadedCity.country.name, 'Japan');
+    const loadedCountry = await cRepo.findOne({ where: { isoCode: 'JP' }, relations: { cities: true } });
+    assert.deepEqual(loadedCountry.cities.map((c) => c.name).sort(), ['Osaka', 'Tokyo']);
   });
 });

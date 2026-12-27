@@ -28,6 +28,22 @@ export const BOOLEAN_ATTRS = new Set([
   'ismap', 'itemscope', 'nomodule', 'formnovalidate',
 ]);
 
+export const ENUMERATED_BOOL_ATTRS = new Set([
+  'draggable',
+  'spellcheck',
+  'contenteditable',
+]);
+
+/**
+ * Check whether an attribute (normalized lowercase) is an HTML/ARIA enumerated
+ * boolean attribute where JS booleans must serialize as `"true"` / `"false"`.
+ * @param {string} attrLower
+ * @returns {boolean}
+ */
+export function isEnumeratedBoolAttr(attrLower) {
+  return attrLower.startsWith('aria-') || ENUMERATED_BOOL_ATTRS.has(attrLower);
+}
+
 /** Map React-style prop aliases to standard HTML/SVG attribute names. */
 export const ATTR_ALIASES = new Map([
   ['className', 'class'],
@@ -92,7 +108,9 @@ export const FORBIDDEN_PROPS_LOWER = new Set([
 
 export const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,/i;
 export const VALID_CSS_PROP_RE = /^(?:--[a-zA-Z0-9_-]+|[a-z-]+)$/;
-export const UNSAFE_CSS_VALUE_RE = /[;{}\r\n\0\\]|url\s*\(|expression\s*\(|@import|javascript\s*:/i;
+export const UNSAFE_CSS_PROPS = new Set(['behavior', '-moz-binding']);
+export const UNSAFE_CSS_VALUE_RE =
+  /[;{}\r\n\0\\]|(?:url|expression|image-set|-webkit-image-set|image|src)\s*\(|@import|(?:javascript|behavior|-moz-binding)\s*:/i;
 export const IMPORTANT_RE = /\s*!important\s*$/i;
 
 export const UNITLESS_CSS_PROPS = new Set([
@@ -327,7 +345,13 @@ export function isEventProp(name) {
 export function parseEventProp(propName) {
   let raw = propName.slice(2);
   let capture = false;
-  if (raw.length > 7 && raw.endsWith('Capture')) {
+  const rawLower = raw.toLowerCase();
+  if (
+    raw.length > 7 &&
+    raw.endsWith('Capture') &&
+    rawLower !== 'gotpointercapture' &&
+    rawLower !== 'lostpointercapture'
+  ) {
     capture = true;
     raw = raw.slice(0, -7);
   }
@@ -493,7 +517,7 @@ export function serializeStyle(style) {
       if (colonIdx <= 0) continue;
       const prop = decl.slice(0, colonIdx).trim();
       const val = decl.slice(colonIdx + 1).trim();
-      if (!VALID_CSS_PROP_RE.test(prop) || !val || UNSAFE_CSS_VALUE_RE.test(val)) continue;
+      if (!VALID_CSS_PROP_RE.test(prop) || UNSAFE_CSS_PROPS.has(prop) || !val || UNSAFE_CSS_VALUE_RE.test(val)) continue;
       if (css.length > 0) css += ';';
       css += `${prop}:${val}`;
     }
@@ -508,7 +532,7 @@ export function serializeStyle(style) {
     const formatted = formatCssValue(key, val).trim();
     if (!formatted) continue;
     const cssProp = toCssPropName(key);
-    if (!VALID_CSS_PROP_RE.test(cssProp) || UNSAFE_CSS_VALUE_RE.test(formatted)) continue;
+    if (!VALID_CSS_PROP_RE.test(cssProp) || UNSAFE_CSS_PROPS.has(cssProp) || UNSAFE_CSS_VALUE_RE.test(formatted)) continue;
     if (css.length > 0) css += ';';
     css += `${cssProp}:${formatted}`;
   }
@@ -568,7 +592,7 @@ export function patchStyle(el, prevStyle, nextStyle) {
           : undefined;
       if (val === prevVal) continue;
       const cssName = toCssPropName(key);
-      if (!VALID_CSS_PROP_RE.test(cssName)) continue;
+      if (!VALID_CSS_PROP_RE.test(cssName) || UNSAFE_CSS_PROPS.has(cssName)) continue;
       const formatted = formatCssValue(key, val);
       const isUnsafe = formatted !== '' && UNSAFE_CSS_VALUE_RE.test(formatted);
       if (el.style && typeof el.style.setProperty === 'function') {
@@ -681,7 +705,19 @@ export function setSingleProp(el, tagLower, rawName, nextVal, prevVal) {
     return;
   }
 
-  // Standard HTML / SVG / data-* / aria-* attributes
+  // Enumerated boolean attributes (`aria-*`, `draggable`, `spellcheck`, `contenteditable`)
+  if (isEnumeratedBoolAttr(attrLower)) {
+    if (nextVal === null || nextVal === undefined) {
+      el.removeAttribute(attrName);
+    } else if (typeof nextVal === 'boolean') {
+      el.setAttribute(attrName, nextVal ? 'true' : 'false');
+    } else {
+      el.setAttribute(attrName, String(nextVal));
+    }
+    return;
+  }
+
+  // Standard HTML / SVG / data-* attributes
   if (nextVal === null || nextVal === undefined || nextVal === false) {
     el.removeAttribute(attrName);
   } else if (nextVal === true) {
@@ -699,19 +735,37 @@ export function setSingleProp(el, tagLower, rawName, nextVal, prevVal) {
  * @param {Record<string, any>} nextProps
  */
 export function patchProps(el, tagLower, prevProps, nextProps) {
+  let hasNextStyle = false;
+  for (const key in nextProps) {
+    if (key.toLowerCase() === 'style') {
+      hasNextStyle = true;
+      break;
+    }
+  }
+  /** @type {unknown} */
+  let prevStyleVal = undefined;
+  let hasPrevStyle = false;
+
   for (const key in prevProps) {
     if (isForbiddenProp(key)) continue;
+    const isStyle = key.toLowerCase() === 'style';
+    if (isStyle) {
+      prevStyleVal = prevProps[key];
+      hasPrevStyle = true;
+    }
     if (!(key in nextProps)) {
       if (key === 'class' && 'className' in nextProps) continue;
       if (key === 'className' && 'class' in nextProps) continue;
-      if (key.toLowerCase() === 'style' && Object.keys(nextProps).some((k) => k.toLowerCase() === 'style')) continue;
+      if (isStyle && hasNextStyle) continue;
       setSingleProp(el, tagLower, key, undefined, prevProps[key]);
     }
   }
   for (const key in nextProps) {
     if (isForbiddenProp(key)) continue;
     const nextVal = nextProps[key];
-    const prevVal = prevProps[key];
+    const prevVal = key.toLowerCase() === 'style'
+      ? (key in prevProps ? prevProps[key] : (hasPrevStyle ? prevStyleVal : undefined))
+      : prevProps[key];
     const isControlledSync =
       (key === 'value' && nextVal !== undefined && (tagLower === 'input' || tagLower === 'textarea' || tagLower === 'select')) ||
       (key === 'checked' && nextVal !== undefined);

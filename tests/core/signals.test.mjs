@@ -397,40 +397,138 @@ describe('signals — fine-grained reactivity', () => {
     d3();
   });
 
-  it('does not leak subscriber in ComputedNode._addSub when _refresh() throws', () => {
+  it('does not leak subscriber on throwing initial effect or cyclic _addSub, and allows catching consumers to recover from throwing computed', () => {
     const src = signal(0);
+    let computeCalls = 0;
     const risky = computed(() => {
+      computeCalls++;
       if (src.value === 0) throw new Error('initial-fail');
       return src.value * 3;
     });
 
+    // Uncaught throwing initial effect must auto-dispose (zero zombie subscriptions)
     assert.throws(() => {
       effect(() => {
         void risky.value;
       });
     }, /initial-fail/);
 
-    // Direct _addSub when _refresh() throws must leave zero leaked subscribers
+    assert.equal(risky._subs.size, 0, 'failed initial effect must not leak subscriber on computed');
+    assert.equal(risky._active, false);
+    assert.equal(src._subs.size, 0, 'failed initial effect must not leak upstream subscription');
+
+    // Cached error while clean: repeated reads do NOT recompute until upstream changes
+    const callsBeforeRepeat = computeCalls;
+    assert.throws(() => void risky.value, /initial-fail/);
+    assert.throws(() => void risky.peek(), /initial-fail/);
+    assert.equal(computeCalls, callsBeforeRepeat, 'clean errored computed must throw cached error without recomputing');
+
+    // Direct _addSub when _refresh() genuinely throws (cycle error) must leave zero leaked subscribers
+    const cyclic = computed(() => {
+      void src.value;
+      return cyclic.value + 1;
+    });
     const fakeSub = { _disposed: false, _state: 0, _isComputed: false, _notify() {} };
     assert.throws(() => {
-      risky._addSub(fakeSub);
-    }, /initial-fail/);
-
-    assert.equal(risky._subs.size, 0, 'failed _addSub must not leak subscriber');
-    assert.equal(risky._active, false);
+      cyclic._addSub(fakeSub);
+    }, /Cycle detected/);
+    assert.equal(cyclic._subs.size, 0, 'failed _addSub must not leak subscriber');
+    assert.equal(cyclic._active, false);
     assert.equal(src._subs.size, 0, 'failed _addSub must not leak upstream subscription');
+
+    // Consumer catching computed error on initial run stays subscribed, preserves cleanup, and recovers
+    const seen = [];
+    const cleanups = [];
+    const dispose = effect(() => {
+      try {
+        const val = risky.value;
+        seen.push(val);
+        return () => cleanups.push(`ok:${val}`);
+      } catch (err) {
+        seen.push(`err:${err.message}`);
+        return () => cleanups.push('err-cleanup');
+      }
+    });
+    assert.deepEqual(seen, ['err:initial-fail']);
 
     // Recover once underlying signal becomes valid
     src.value = 7;
-    assert.equal(risky.value, 21);
-    const seen = [];
-    const dispose = effect(() => {
-      seen.push(risky.value);
-    });
-    assert.deepEqual(seen, [21]);
+    assert.deepEqual(seen, ['err:initial-fail', 21]);
+    assert.deepEqual(cleanups, ['err-cleanup']);
+
+    // Transition back into error, then recover to the SAME value (21) -> must still notify!
+    src.value = 0;
+    assert.deepEqual(seen, ['err:initial-fail', 21, 'err:initial-fail']);
+    assert.deepEqual(cleanups, ['err-cleanup', 'ok:21']);
+
+    src.value = 7;
+    assert.deepEqual(seen, ['err:initial-fail', 21, 'err:initial-fail', 21]);
+    assert.deepEqual(cleanups, ['err-cleanup', 'ok:21', 'err-cleanup']);
+
     src.value = 8;
-    assert.deepEqual(seen, [21, 24]);
+    assert.deepEqual(seen, ['err:initial-fail', 21, 'err:initial-fail', 21, 24]);
+
     dispose();
     assert.equal(src._subs.size, 0);
+  });
+
+  it('disposes throwing initial effect immediately so future signal writes never re-invoke zombie effect', () => {
+    const count = signal(0);
+    let runs = 0;
+    assert.throws(() => {
+      effect(() => {
+        runs++;
+        void count.value;
+        throw new Error('effect-init-fail');
+      });
+    }, /effect-init-fail/);
+
+    assert.equal(runs, 1);
+    assert.equal(count._subs.size, 0, 'throwing initial effect must dispose its signal subscription');
+    count.value = 1;
+    count.value = 2;
+    assert.equal(runs, 1, 'disposed throwing initial effect must not run on later writes');
+
+    // Same for throwing subscribe() on a failing computed
+    const bad = computed(() => {
+      void count.value;
+      throw new Error('sub-init-fail');
+    });
+    assert.throws(() => bad.subscribe(() => {}), /sub-init-fail/);
+    assert.equal(bad._subs.size, 0);
+    assert.equal(count._subs.size, 0);
+  });
+
+  it('keeps consumer subscribed when an active computed throws uncaught during update and recovers on later write', () => {
+    const num = signal(2);
+    const derived = computed(() => {
+      if (num.value === 0) throw new Error('zero-error');
+      return 100 / num.value;
+    });
+    const chained = computed(() => derived.value + 1);
+    const log = [];
+    const dispose = effect(() => {
+      log.push(chained.value);
+    });
+    assert.deepEqual(log, [51]);
+
+    // Trigger uncaught computed error during update
+    assert.throws(() => {
+      num.value = 0;
+    }, /zero-error/);
+
+    // Consumer MUST still be subscribed and recover when num becomes valid again
+    num.value = 4;
+    assert.deepEqual(log, [51, 26]);
+
+    // Transitioning back to previous value (2 -> 51) after error also recovers
+    assert.throws(() => {
+      num.value = 0;
+    }, /zero-error/);
+    num.value = 2;
+    assert.deepEqual(log, [51, 26, 51]);
+
+    dispose();
+    assert.equal(num._subs.size, 0);
   });
 });

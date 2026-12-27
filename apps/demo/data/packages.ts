@@ -258,7 +258,16 @@ export const NULWELD_PACKAGES: readonly NulweldPackageMeta[] = [
     summary:
       'Unified zero-dep CLI: project scaffolder (init), native TSX/Decorator & SCSS compilers, dev server + WS/API proxy, production build, db:* migrations, test runner, and audit.',
     docSlug: 'cli-deployment',
-    keyExports: ['initProject', 'startDevServer', 'buildProject', 'auditProject', 'compileTsx', 'compileScss'],
+    keyExports: [
+      'initProject',
+      'generateProject',
+      'startDevServer',
+      'buildProject',
+      'auditProject',
+      'runMany',
+      'runAffected',
+      'buildProjectGraph',
+    ],
     dependsOn: ['core', 'server', 'orm'],
     highlights: ['Zero Vite/Webpack/esbuild', 'Native TSX & SCSS compilers', 'Strict zero-dep auditor'],
   },

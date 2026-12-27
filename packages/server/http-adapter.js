@@ -19,11 +19,28 @@ import { Readable } from 'node:stream';
  */
 function buildRequestUrl(protocol, rawHost, rawUrl) {
   if (/^https?:\/\//i.test(rawUrl)) {
+    const rawAuthorityPart = rawUrl.replace(/^https?:\/\//i, '').split(/[/?#]/, 1)[0];
+    if (rawAuthorityPart.includes('@')) {
+      const err = new Error('Userinfo in absolute request URL is not allowed');
+      /** @type {any} */ (err).status = 400;
+      throw err;
+    }
     let parsed;
     try {
       parsed = new URL(rawUrl);
     } catch {
       const err = new Error('Invalid absolute request URL');
+      /** @type {any} */ (err).status = 400;
+      throw err;
+    }
+    if (parsed.username || parsed.password) {
+      const err = new Error('Userinfo in absolute request URL is not allowed');
+      /** @type {any} */ (err).status = 400;
+      throw err;
+    }
+    const expectedScheme = `${String(protocol || 'http').toLowerCase()}:`;
+    if (parsed.protocol.toLowerCase() !== expectedScheme) {
+      const err = new Error('Absolute request URL scheme does not match transport protocol');
       /** @type {any} */ (err).status = 400;
       throw err;
     }
@@ -50,7 +67,7 @@ function buildRequestUrl(protocol, rawHost, rawUrl) {
     }
     return parsed.href;
   }
-  const host = String(rawHost || '127.0.0.1').trim();
+  const host = rawHost === undefined ? '127.0.0.1' : String(rawHost).trim();
   if (!host || /[\s/\\?#@\x00-\x1f\x7f]/.test(host)) {
     const err = new Error('Invalid Host header');
     /** @type {any} */ (err).status = 400;
@@ -141,10 +158,13 @@ export function incomingMessageToWebRequest(req, protocol = 'http', res = undefi
  * @param {http.ServerResponse} res
  */
 export async function writeWebResponseToNode(webResponse, res) {
-  if (res.writableEnded || res.destroyed) return;
+  if (res.writableEnded || res.destroyed) {
+    webResponse.body?.cancel().catch(() => {});
+    return;
+  }
 
   /** @type {Record<string, string | string[]>} */
-  const outHeaders = {};
+  const outHeaders = Object.create(null);
   const setCookies = typeof webResponse.headers.getSetCookie === 'function'
     ? webResponse.headers.getSetCookie()
     : [];
@@ -158,10 +178,20 @@ export async function writeWebResponseToNode(webResponse, res) {
     outHeaders['set-cookie'] = setCookies;
   }
 
-  res.writeHead(webResponse.status, webResponse.statusText || undefined, outHeaders);
+  try {
+    res.writeHead(webResponse.status, webResponse.statusText || undefined, outHeaders);
+  } catch (err) {
+    webResponse.body?.cancel().catch(() => {});
+    if (res.writableEnded || res.destroyed) return;
+    throw err;
+  }
 
   if (!webResponse.body) {
-    res.end();
+    try {
+      if (!res.writableEnded && !res.destroyed) res.end();
+    } catch {
+      // Response stream already closed
+    }
     return;
   }
 
@@ -202,7 +232,11 @@ export async function writeWebResponseToNode(webResponse, res) {
     res.off('close', onClose);
     reader.releaseLock();
     if (!res.writableEnded && !res.destroyed) {
-      res.end();
+      try {
+        res.end();
+      } catch {
+        // Response stream already closed
+      }
     }
   }
 }
@@ -232,6 +266,8 @@ export class NodeHttpAdapter {
     /** @type {Array<(req: http.IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => boolean | void>} */
     this._upgradeHandlers = [];
     this._closing = false;
+    /** @type {Promise<void> | null} */
+    this._closePromise = null;
   }
 
   /**
@@ -251,37 +287,56 @@ export class NodeHttpAdapter {
   async listen(handler, listenOpts = {}) {
     const port = listenOpts.port ?? 0;
     const host = listenOpts.host || '127.0.0.1';
+    this._closing = false;
+    this._closePromise = null;
 
     const requestListener = (req, res) => {
+      req.on('error', () => {});
+      res.on('error', () => {});
+
       if (this._closing) {
-        res.writeHead(503, { Connection: 'close', 'Content-Type': 'application/problem+json' });
-        res.end(JSON.stringify({ status: 503, title: 'Service Unavailable', detail: 'Server is shutting down' }));
+        try {
+          if (!res.headersSent && !res.destroyed) {
+            res.writeHead(503, { Connection: 'close', 'Content-Type': 'application/problem+json' });
+            res.end(JSON.stringify({ status: 503, title: 'Service Unavailable', detail: 'Server is shutting down' }));
+          }
+        } catch {
+          // Stream closed before 503 could be written
+        }
         return;
       }
 
       const task = (async () => {
         try {
           const { request, ip } = incomingMessageToWebRequest(req, this.protocol, res);
-          const webResponse = await handler(request, { ip, rawUrl: req.url || '/' });
+          const origRawUrl = req.url || '/';
+          const safeRawUrl = /^https?:\/\//i.test(origRawUrl)
+            ? origRawUrl.replace(/^https?:\/\/[^/?#]+/i, '') || '/'
+            : origRawUrl;
+          const webResponse = await handler(request, { ip, rawUrl: safeRawUrl });
           await writeWebResponseToNode(webResponse, res);
         } catch (err) {
-          if (!res.headersSent && !res.destroyed) {
-            const isBadReq = /** @type {any} */ (err)?.status === 400;
-            const status = isBadReq ? 400 : 500;
-            const title = isBadReq ? 'Bad Request' : 'Internal Server Error';
-            const detail = isBadReq
-              ? (/** @type {Error} */ (err)?.message || 'Bad Request')
-              : 'Unhandled server error';
-            res.writeHead(status, { 'Content-Type': 'application/problem+json; charset=utf-8' });
-            res.end(JSON.stringify({ status, title, detail }));
-          } else if (!res.writableEnded && !res.destroyed) {
-            res.end();
+          try {
+            if (!res.headersSent && !res.destroyed) {
+              const isBadReq = /** @type {any} */ (err)?.status === 400;
+              const status = isBadReq ? 400 : 500;
+              const title = isBadReq ? 'Bad Request' : 'Internal Server Error';
+              const detail = isBadReq
+                ? (/** @type {Error} */ (err)?.message || 'Bad Request')
+                : 'Unhandled server error';
+              res.writeHead(status, { 'Content-Type': 'application/problem+json; charset=utf-8' });
+              res.end(JSON.stringify({ status, title, detail }));
+            } else if (!res.writableEnded && !res.destroyed) {
+              res.end();
+            }
+          } catch {
+            // Response stream already closed or destroyed
           }
         }
       })();
 
       this._inFlight.add(task);
-      task.finally(() => this._inFlight.delete(task));
+      task.finally(() => this._inFlight.delete(task)).catch(() => {});
     };
 
     const serverOpts = {};
@@ -349,36 +404,66 @@ export class NodeHttpAdapter {
    * @param {{ drainTimeoutMs?: number }} [opts]
    */
   async close(opts = {}) {
+    if (this._closePromise) return this._closePromise;
     if (!this.server) return;
     this._closing = true;
     const srv = this.server;
     const drainTimeoutMs = opts.drainTimeoutMs ?? 5000;
 
-    // Wait for in-flight requests up to drainTimeoutMs
-    if (this._inFlight.size > 0) {
-      let timer;
-      await Promise.race([
-        Promise.allSettled([...this._inFlight]),
-        new Promise((resolve) => {
-          timer = setTimeout(resolve, drainTimeoutMs);
-          timer.unref();
-        }),
-      ]);
-      if (timer) clearTimeout(timer);
-    }
+    this._closePromise = (async () => {
+      // Stop accepting new connections immediately before draining in-flight requests
+      const serverClosed = new Promise((resolve) => {
+        try {
+          srv.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
 
-    await new Promise((resolve) => {
-      srv.close(() => resolve());
-      // Close idle keep-alive sockets so server.close finishes promptly
+      // Close idle keep-alive sockets immediately while allowing active requests to drain
       if (typeof srv.closeIdleConnections === 'function') {
-        srv.closeIdleConnections();
+        try {
+          srv.closeIdleConnections();
+        } catch {
+          // ignore
+        }
+      }
+
+      // Wait for in-flight requests up to drainTimeoutMs
+      if (this._inFlight.size > 0) {
+        let timer;
+        await Promise.race([
+          Promise.allSettled([...this._inFlight]),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, drainTimeoutMs);
+            timer.unref();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+      }
+
+      if (typeof srv.closeIdleConnections === 'function') {
+        try {
+          srv.closeIdleConnections();
+        } catch {
+          // ignore
+        }
       }
       for (const sock of this._sockets) {
-        sock.destroy();
+        try {
+          sock.destroy();
+        } catch {
+          // ignore
+        }
       }
-    });
 
-    this.server = null;
-    this._closing = false;
+      await serverClosed;
+
+      this.server = null;
+      this._closing = false;
+      this._closePromise = null;
+    })();
+
+    return this._closePromise;
   }
 }

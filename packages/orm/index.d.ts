@@ -125,8 +125,8 @@ export declare class ColumnBuilder<
   readonly _hasDefault?: THasDefault;
   readonly _select?: TSelect;
   primaryKey(): ColumnBuilder<TValue, false, THasDefault, TSelect>;
-  autoIncrement(): ColumnBuilder<TValue, false, true, TSelect>;
-  generated(strategy?: 'uuidv4' | 'uuidv7' | 'increment'): ColumnBuilder<TValue, false, true, TSelect>;
+  autoIncrement(): ColumnBuilder<TValue, TNullable, true, TSelect>;
+  generated(strategy?: 'uuidv4' | 'uuidv7' | 'increment'): ColumnBuilder<TValue, TNullable, true, TSelect>;
   nullable<F extends boolean = true>(flag?: F): ColumnBuilder<TValue, F, THasDefault, TSelect>;
   notNull(): ColumnBuilder<TValue, false, THasDefault, TSelect>;
   unique(flag?: boolean): ColumnBuilder<TValue, TNullable, THasDefault, TSelect>;
@@ -163,6 +163,7 @@ export type CascadeOption = boolean | Array<'insert' | 'update' | 'remove'>;
 export interface RelationOptions {
   foreignKey?: string;
   joinColumn?: string;
+  referencedColumnName?: string;
   mappedBy?: string;
   inverseSide?: string;
   owner?: boolean;
@@ -297,8 +298,13 @@ export declare function isColumnBuilder(value: unknown): value is ColumnBuilder<
 export declare function isRelationBuilder(value: unknown): value is RelationBuilder;
 export declare function isEntityTarget(value: unknown): boolean;
 export declare function serializeColumnValue(colDef: Partial<ColumnMetadata> & { kind: string }, value: unknown, dialect: Pick<SqlDialect, 'name'>): unknown;
-export declare function hydrateColumnValue(colDef: Partial<ColumnMetadata> & { kind: string }, rawValue: unknown): unknown;
-export declare function hydrateEntityRow(meta: EntityMetadata, row: Record<string, unknown>, prefix?: string): any;
+export declare function hydrateColumnValue(colDef: Partial<ColumnMetadata> & { kind: string }, rawValue: unknown, opts?: { skipJsonParse?: boolean }): unknown;
+export declare function hydrateEntityRow(
+  meta: EntityMetadata,
+  row: Record<string, unknown>,
+  prefix?: string,
+  opts?: { allowAllNull?: boolean; skipJsonParse?: boolean; decodedJsonFields?: Set<string> | null }
+): any;
 
 // ============================================================================
 // TypeORM-style Entity, Column, Relation & Index Decorators
@@ -528,6 +534,7 @@ export type RelationLoadSpec = Record<string, boolean | Record<string, any>> | s
 export interface ScopeOptions {
   withDeleted?: boolean;
   unscoped?: boolean | string[];
+  withoutScopes?: boolean | string[];
 }
 
 export interface MutationOptions extends ScopeOptions {
@@ -552,10 +559,10 @@ export declare class QueryBuilder<T = Record<string, any>> {
   addSelect(fields: string | SqlFragment | Array<string | SqlFragment>): this;
   selectRaw(exprs: string | SqlFragment | Array<string | SqlFragment>): this;
   addSelectRaw(exprs: string | SqlFragment | Array<string | SqlFragment>): this;
-  leftJoin(relationPath: string, alias: string, condition?: string | null, params?: Record<string, unknown>): this;
-  innerJoin(relationPath: string, alias: string, condition?: string | null, params?: Record<string, unknown>): this;
-  leftJoinAndSelect(relationPath: string, alias: string, condition?: string | null, params?: Record<string, unknown>): this;
-  innerJoinAndSelect(relationPath: string, alias: string, condition?: string | null, params?: Record<string, unknown>): this;
+  leftJoin(relationPath: string, alias: string, condition?: string | SqlFragment | null, params?: Record<string, unknown>): this;
+  innerJoin(relationPath: string, alias: string, condition?: string | SqlFragment | null, params?: Record<string, unknown>): this;
+  leftJoinAndSelect(relationPath: string, alias: string, condition?: string | SqlFragment | null, params?: Record<string, unknown>): this;
+  innerJoinAndSelect(relationPath: string, alias: string, condition?: string | SqlFragment | null, params?: Record<string, unknown>): this;
   where(condition: string | WhereCondition<T> | SqlFragment, params?: Record<string, unknown>): this;
   andWhere(condition: string | WhereCondition<T> | SqlFragment, params?: Record<string, unknown>): this;
   orWhere(condition: string | WhereCondition<T> | SqlFragment, params?: Record<string, unknown>): this;
@@ -639,7 +646,7 @@ export declare class EntityManager {
 export declare class TransactionHandle {
   readonly manager: EntityManager;
   readonly isActive: boolean;
-  readonly status: 'active' | 'committed' | 'rolled_back';
+  readonly status: 'active' | 'committing' | 'committed' | 'rolled_back';
   getRepository<TEntity extends EntityTarget>(entity: TEntity): Repository<InferEntity<TEntity>>;
   query<TRow = Record<string, unknown>>(sqlOrFragment: string | SqlFragment, params?: unknown[], opts?: QueryOptions): Promise<QueryResult<TRow>>;
   execute(sqlOrFragment: string | SqlFragment, params?: unknown[], opts?: QueryOptions): Promise<ExecuteResult>;
@@ -665,6 +672,10 @@ export interface DataSourceOptions {
   ssl?: boolean | Record<string, unknown>;
   connectTimeoutMs?: number;
   allowPublicKeyRetrieval?: boolean;
+  applicationName?: string;
+  typeParsers?: Record<number, (raw: Buffer, formatCode: number) => any>;
+  charset?: string | number;
+  keepAlive?: boolean;
   pool?: Record<string, unknown>;
   wal?: boolean;
   foreignKeys?: boolean;
@@ -685,6 +696,7 @@ export declare class DataSource {
   readonly name: string;
   readonly type: 'sqlite' | 'postgres' | 'mysql' | 'custom';
   readonly namingStrategy: 'snake_case' | 'asis';
+  logging: boolean | ((event: OrmQueryEvent) => void);
   readonly driver: DatabaseDriver;
   readonly dialect: SqlDialect;
   readonly manager: EntityManager;
@@ -996,26 +1008,37 @@ export declare class OrmError extends Error {
   readonly code: string;
   readonly status: number;
   readonly details?: Record<string, unknown>;
+  constructor(
+    message: string,
+    options?: { code?: string; status?: number; cause?: unknown; details?: Record<string, unknown> }
+  );
 }
 export declare class EntityNotFoundError extends OrmError {
   readonly entityName: string;
   readonly criteria?: unknown;
+  constructor(entityName: string, criteria?: unknown);
 }
 export declare class OptimisticLockError extends OrmError {
   readonly entityName: string;
   readonly expectedVersion: number;
   readonly actualVersion: number | null;
+  constructor(entityName: string, expectedVersion: number, actualVersion?: number | null);
 }
 export declare class QueryError extends OrmError {
   readonly sql: string;
   readonly params: unknown[];
+  constructor(message: string, options?: { sql?: string; params?: unknown[]; cause?: unknown });
 }
 export declare class MigrationError extends OrmError {
   readonly migrationName: string | null;
+  constructor(message: string, options?: { migrationName?: string; cause?: unknown });
 }
-export declare class TransactionError extends OrmError {}
+export declare class TransactionError extends OrmError {
+  constructor(message: string, options?: { cause?: unknown });
+}
 export declare class ScopeError extends OrmError {
   readonly scopeName: string;
+  constructor(scopeName: string, message: string, options?: { cause?: unknown });
 }
 export declare class PostgresError extends Error {
   readonly severity?: string;
@@ -1035,10 +1058,14 @@ export declare class PostgresError extends Error {
   readonly file?: string;
   readonly line?: string;
   readonly routine?: string;
+  constructor(message: string, fields?: Record<string, string | undefined>);
 }
 export declare class MysqlError extends Error {
   readonly errno: number;
   readonly code: string;
   readonly sqlState?: string;
+  constructor(message: string, info?: { errno?: number; sqlState?: string; code?: string });
 }
-export declare class ProductionSyncError extends OrmError {}
+export declare class ProductionSyncError extends OrmError {
+  constructor();
+}

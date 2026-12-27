@@ -31,17 +31,17 @@ import {
   rewriteImportSpecifiers,
 } from './lexer.mjs';
 import {
-  IMPORTMAP_TAG_RE,
   escapeHtmlAttr,
-  hasImportMapTag,
+  findImportMapTag,
   injectIntoHead,
   parseHtmlTagAttrs,
+  scanHtmlTags,
   serializeJsonForScript,
 } from './html.mjs';
 import { compileTsx, compileTs, collectTopLevelBindings } from '../tsx-compiler.mjs';
 import { compileScss } from '../scss-compiler.mjs';
 import { resolveNpmRequest } from '../npm-resolver.mjs';
-import { isBrowserAccessibleLibFile, loadWorkspace, resolveWorkspaceLibSpecifier } from './workspace.mjs';
+import { hasWorkspaceConfig, isBrowserAccessibleLibFile, loadWorkspace, resolveWorkspaceLibSpecifier } from './workspace.mjs';
 import {
   GLYPHS,
   createStyler,
@@ -51,14 +51,18 @@ import {
   getNulweldVersion,
 } from './terminal.mjs';
 
-function resolveWebReference(fromWebPath, ref) {
-  if (!ref || /^(https?:|data:|mailto:|tel:|blob:|#)/i.test(ref)) return null;
-  const cleanRef = ref.split(/[?#]/, 1)[0];
+function resolveWebReference(fromWebPath, ref, { allowBareRelative = false } = {}) {
+  if (!ref || /^(https?:|data:|mailto:|tel:|blob:|javascript:|vbscript:|\/\/|#)/i.test(ref)) return null;
+  const cleanRef = ref.split(/[?#]/, 1)[0].trim();
   if (!cleanRef) return null;
   if (cleanRef.startsWith('/')) {
     return path.posix.normalize(cleanRef);
   }
   if (cleanRef.startsWith('./') || cleanRef.startsWith('../')) {
+    const dir = path.posix.dirname(fromWebPath);
+    return path.posix.normalize(path.posix.join(dir, cleanRef));
+  }
+  if (allowBareRelative && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleanRef)) {
     const dir = path.posix.dirname(fromWebPath);
     return path.posix.normalize(path.posix.join(dir, cleanRef));
   }
@@ -82,10 +86,14 @@ function extractCssReferences(cssSource) {
 
 function extractHtmlReferences(htmlSource) {
   const refs = [];
-  const attrRe = /<(?:script|link|img|source)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["'][^>]*>/gi;
-  let m;
-  while ((m = attrRe.exec(htmlSource)) !== null) {
-    refs.push(m[1]);
+  for (const tag of scanHtmlTags(htmlSource)) {
+    if (tag.isClose) continue;
+    if (tag.name !== 'script' && tag.name !== 'link' && tag.name !== 'img' && tag.name !== 'source') {
+      continue;
+    }
+    const attrs = parseHtmlTagAttrs(tag.rawAttrs);
+    if (attrs.src) refs.push(attrs.src);
+    if (attrs.href) refs.push(attrs.href);
   }
   return refs;
 }
@@ -231,9 +239,13 @@ export async function compileServerProject({
   const rootDir = workspaceRoot ? path.resolve(workspaceRoot) : detectedServerWsRoot;
   assertSafeOutDir(serverOutDir, [serverRootDir, rootDir, process.cwd()]);
 
+  const effectiveServerWsRoot =
+    hasWorkspaceConfig(detectedServerWsRoot) && isPathInside(rootDir, detectedServerWsRoot)
+      ? detectedServerWsRoot
+      : rootDir;
   let workspace = null;
   try {
-    workspace = loadWorkspace(serverRootDir, { rootDir: detectedServerWsRoot });
+    workspace = loadWorkspace(serverRootDir, { rootDir: effectiveServerWsRoot });
   } catch {
     workspace = null;
   }
@@ -275,16 +287,27 @@ export async function compileServerProject({
   // Queue-based compilation so imported local `.ts`/`.mts`/`.tsx`/`.jsx` files outside `serverRootDir`
   // (e.g. shared DTOs and SSR views) are also compiled & bundled into `__external/`.
   const queue = [];
-  const queuedDiskPaths = new Map(); // absDiskPath -> outFile
+  const queuedDiskPaths = new Map(); // normalized absDiskPath -> outFile
+  const diskPathKey = (p) => {
+    const abs = path.resolve(p);
+    return process.platform === 'win32' ? abs.toLowerCase() : abs;
+  };
 
   for (const diskPath of allFiles) {
     const base = path.basename(diskPath);
+    const lowerBase = base.toLowerCase();
     if (
       base.startsWith('.') ||
+      lowerBase === 'project.json' ||
+      lowerBase === 'tsconfig.json' ||
+      lowerBase === 'nulweld.json' ||
+      lowerBase === 'nulweld.lock.json' ||
+      lowerBase === 'nulweld.lint.mjs' ||
       diskPath.endsWith('.d.ts') ||
       diskPath.endsWith('.d.mts') ||
+      /\.(?:test|spec)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(base) ||
       /\.(db|db-wal|db-shm|sqlite|sqlite3|sqlite-wal|sqlite-shm|pem|key|p12|pfx|crt|cer|jks|keystore|log)$/i.test(base) ||
-      FORBIDDEN_LOCKFILES.has(base)
+      FORBIDDEN_LOCKFILES.has(lowerBase)
     ) {
       continue;
     }
@@ -296,14 +319,54 @@ export async function compileServerProject({
     else if (ext === '.tsx' || ext === '.jsx') outRel = relFromServer.slice(0, -4) + '.js';
     const outFile = path.join(serverOutDir, outRel);
     const absDisk = path.resolve(diskPath);
-    queuedDiskPaths.set(absDisk, outFile);
+    queuedDiskPaths.set(diskPathKey(absDisk), outFile);
     queue.push({ diskPath: absDisk, outFile, outRel, original: relFromServer });
+  }
+
+  function resolveRelativeServerTarget(fromDiskPath, spec) {
+    const absRaw = path.resolve(path.dirname(fromDiskPath), spec);
+    const rawLower = absRaw.toLowerCase();
+    if (queuedDiskPaths.has(diskPathKey(absRaw))) return absRaw;
+    if (fs.existsSync(absRaw) && fs.statSync(absRaw).isFile()) return absRaw;
+    if (rawLower.endsWith('.scss') || rawLower.endsWith('.css')) return absRaw;
+
+    const candidates = [];
+    if (rawLower.endsWith('.js')) {
+      const stem = absRaw.slice(0, -3);
+      candidates.push(stem + '.ts', stem + '.tsx', stem + '.jsx');
+    } else if (rawLower.endsWith('.mjs')) {
+      const stem = absRaw.slice(0, -4);
+      candidates.push(stem + '.mts', stem + '.ts');
+    } else {
+      const ext = path.extname(absRaw).toLowerCase();
+      if (!ext || !['.ts', '.tsx', '.mts', '.jsx', '.js', '.mjs', '.cjs', '.json'].includes(ext)) {
+        candidates.push(
+          absRaw + '.ts',
+          absRaw + '.tsx',
+          absRaw + '.mts',
+          absRaw + '.js',
+          absRaw + '.mjs',
+          path.join(absRaw, 'index.ts'),
+          path.join(absRaw, 'index.tsx'),
+          path.join(absRaw, 'index.mts'),
+          path.join(absRaw, 'index.js'),
+          path.join(absRaw, 'index.mjs'),
+        );
+      }
+    }
+
+    for (const cand of candidates) {
+      if (queuedDiskPaths.has(diskPathKey(cand))) return cand;
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+    }
+    return absRaw;
   }
 
   function enqueueExternalModule(absTarget, kind = 'code') {
     const normAbs = path.resolve(absTarget);
-    if (queuedDiskPaths.has(normAbs)) {
-      return queuedDiskPaths.get(normAbs);
+    const key = diskPathKey(normAbs);
+    if (queuedDiskPaths.has(key)) {
+      return queuedDiskPaths.get(key);
     }
     const ext = path.extname(normAbs).toLowerCase();
     let extSubRel;
@@ -323,7 +386,7 @@ export async function compileServerProject({
     }
     const outRel = `__external/${extSubRel}`;
     const extOutFile = path.join(serverOutDir, outRel);
-    queuedDiskPaths.set(normAbs, extOutFile);
+    queuedDiskPaths.set(key, extOutFile);
     queue.push({
       diskPath: normAbs,
       outFile: extOutFile,
@@ -369,14 +432,15 @@ export async function compileServerProject({
           }
           return spec;
         }
-        const absTarget = path.resolve(path.dirname(diskPath), spec);
+        const absTarget = resolveRelativeServerTarget(diskPath, spec);
         const targetLower = absTarget.toLowerCase();
         if (targetLower.endsWith('.scss') || targetLower.endsWith('.css')) {
           const stubFile = enqueueExternalModule(absTarget, 'style');
           return computeModuleImportPath(outFile, stubFile);
         }
-        if (queuedDiskPaths.has(absTarget)) {
-          return computeModuleImportPath(outFile, queuedDiskPaths.get(absTarget));
+        const targetKey = diskPathKey(absTarget);
+        if (queuedDiskPaths.has(targetKey)) {
+          return computeModuleImportPath(outFile, queuedDiskPaths.get(targetKey));
         }
         const isTsOrJsx =
           (targetLower.endsWith('.ts') ||
@@ -453,22 +517,27 @@ export async function compileServerProject({
           }
           return spec;
         }
-        const absTarget = path.resolve(path.dirname(diskPath), spec);
+        const absTarget = resolveRelativeServerTarget(diskPath, spec);
         const targetLower = absTarget.toLowerCase();
         if (targetLower.endsWith('.scss') || targetLower.endsWith('.css')) {
           const stubFile = enqueueExternalModule(absTarget, 'style');
           return computeModuleImportPath(outFile, stubFile);
         }
 
+        const targetKey = diskPathKey(absTarget);
         const isInsideServerRoot = isPathInside(serverRootDir, absTarget);
         if (isInsideServerRoot) {
-          if (queuedDiskPaths.has(absTarget)) {
-            return computeModuleImportPath(outFile, queuedDiskPaths.get(absTarget));
+          if (queuedDiskPaths.has(targetKey)) {
+            return computeModuleImportPath(outFile, queuedDiskPaths.get(targetKey));
           }
           if (spec.endsWith('.ts')) return spec.slice(0, -3) + '.js';
           if (spec.endsWith('.mts')) return spec.slice(0, -4) + '.mjs';
           if (spec.endsWith('.tsx') || spec.endsWith('.jsx')) return spec.slice(0, -4) + '.js';
           return spec;
+        }
+
+        if (queuedDiskPaths.has(targetKey)) {
+          return computeModuleImportPath(outFile, queuedDiskPaths.get(targetKey));
         }
 
         const isTsOrJsx =
@@ -566,10 +635,14 @@ export async function buildProject({
   const detectedAppWsRoot = findWorkspaceRoot(appDir);
   const rootDir = workspaceRoot ? path.resolve(workspaceRoot) : detectedAppWsRoot;
   assertSafeOutDir(outDir, [appDir, rootDir, process.cwd()]);
+  const effectiveAppWsRoot =
+    hasWorkspaceConfig(detectedAppWsRoot) && isPathInside(rootDir, detectedAppWsRoot)
+      ? detectedAppWsRoot
+      : rootDir;
   let workspace = null;
   let workspaceLoadFailed = false;
   try {
-    workspace = loadWorkspace(appDir, { rootDir: detectedAppWsRoot });
+    workspace = loadWorkspace(appDir, { rootDir: effectiveAppWsRoot });
   } catch {
     workspace = null;
     workspaceLoadFailed = true;
@@ -798,7 +871,7 @@ export async function buildProject({
       }
     } else if (rec.ext === '.css') {
       for (const ref of extractCssReferences(rec.content)) {
-        const depWeb = resolveWebReference(rec.webPath, ref);
+        const depWeb = resolveWebReference(rec.webPath, ref, { allowBareRelative: true });
         if (depWeb) {
           const depOut = enqueueWebPath(depWeb);
           if (depOut && assets.has(depOut)) {
@@ -808,11 +881,31 @@ export async function buildProject({
       }
     } else if (rec.ext === '.html' || rec.ext === '.htm') {
       for (const ref of extractHtmlReferences(rec.content)) {
-        const depWeb = resolveWebReference(rec.webPath, ref);
+        const depWeb = resolveWebReference(rec.webPath, ref, { allowBareRelative: true });
         if (depWeb) {
           const depOut = enqueueWebPath(depWeb);
           if (depOut && assets.has(depOut)) {
             rec.deps.add(depOut);
+          }
+        }
+      }
+      // Scan inline `<script type="module">` blocks so their imports are enqueued & hashed
+      for (const tag of scanHtmlTags(rec.content)) {
+        if (tag.isClose || tag.name !== 'script') continue;
+        const attrs = parseHtmlTagAttrs(tag.rawAttrs);
+        if (String(attrs.type || '').trim().toLowerCase() !== 'module' || attrs.src) continue;
+        const inlineBody = rec.content.slice(tag.bodyStart, tag.bodyEnd);
+        if (!inlineBody.trim()) continue;
+        for (const s of extractImportSpecifiers(inlineBody)) {
+          const depWeb = resolveImportSpecifierToWebPath(rec.webPath, s.specifier);
+          if (depWeb) {
+            const depOut = enqueueWebPath(depWeb);
+            if (depOut && assets.has(depOut)) {
+              rec.deps.add(depOut);
+              if (s.kind !== 'dynamic' && (depOut.endsWith('.js') || depOut.endsWith('.mjs'))) {
+                rec.staticJsDeps.add(depOut);
+              }
+            }
           }
         }
       }
@@ -954,24 +1047,28 @@ export async function buildProject({
     return null;
   }
 
-  function mapRef(fromWebPath, rawRef) {
-    if (!rawRef || /^(https?:|data:|mailto:|tel:|blob:|#)/i.test(rawRef)) return rawRef;
+  function mapRef(fromWebPath, rawRef, { allowBareRelative = false } = {}) {
+    if (!rawRef || /^(https?:|data:|mailto:|tel:|blob:|javascript:|vbscript:|\/\/|#)/i.test(rawRef)) return rawRef;
     const suffixMatch = rawRef.match(/([?#].*)$/);
     const suffix = suffixMatch ? suffixMatch[1] : '';
     const cleanRef = suffix ? rawRef.slice(0, -suffix.length) : rawRef;
-    if (!cleanRef.startsWith('./') && !cleanRef.startsWith('../') && !cleanRef.startsWith('/')) {
+    const isExplicitRelative = cleanRef.startsWith('./') || cleanRef.startsWith('../');
+    const isRootRelative = cleanRef.startsWith('/');
+    if (!isExplicitRelative && !isRootRelative && !allowBareRelative) {
       return rawRef;
     }
-    const resolved = resolveWebReference(fromWebPath, cleanRef);
+    const resolved = resolveWebReference(fromWebPath, cleanRef, { allowBareRelative });
     if (!resolved) return rawRef;
     const hashed = lookupHashedPath(resolved);
     if (!hashed) return rawRef;
-    if (cleanRef.startsWith('/')) {
+    if (isRootRelative) {
       return hashed + suffix;
     }
     const fromDir = path.posix.dirname(webPathToHashed.get(fromWebPath) || fromWebPath);
     let rel = path.posix.relative(fromDir, hashed);
-    if (!rel.startsWith('.')) rel = './' + rel;
+    if (isExplicitRelative && !rel.startsWith('.')) {
+      rel = './' + rel;
+    }
     return rel + suffix;
   }
 
@@ -998,14 +1095,16 @@ export async function buildProject({
       }
     };
 
-    const scriptTagRe = /<script\b([^>]*)>/gi;
-    let m;
-    while ((m = scriptTagRe.exec(htmlRec.content)) !== null) {
-      const attrs = parseHtmlTagAttrs(m[1]);
+    for (const tag of scanHtmlTags(htmlRec.content)) {
+      if (tag.isClose || tag.name !== 'script') continue;
+      const attrs = parseHtmlTagAttrs(tag.rawAttrs);
       if (attrs.type && attrs.type.toLowerCase() === 'module' && attrs.src) {
-        const resolved = resolveWebReference(htmlRec.webPath, attrs.src);
+        const resolved = resolveWebReference(htmlRec.webPath, attrs.src, { allowBareRelative: true });
         if (resolved) visitJs(normalizeOutputWebPath(resolved));
       }
+    }
+    for (const dep of htmlRec.staticJsDeps) {
+      visitJs(dep);
     }
     for (const target of Object.values(resolveImports)) {
       if (typeof target === 'string' && !target.endsWith('/')) {
@@ -1042,22 +1141,77 @@ export async function buildProject({
       outputData = outputData
         .replace(
           /(@import\s+(?:url\(\s*)?)(['"])([^'"]+)\2/g,
-          (_m, prefix, quote, ref) => `${prefix}${quote}${mapRef(webPath, ref)}${quote}`
+          (_m, prefix, quote, ref) => `${prefix}${quote}${mapRef(webPath, ref, { allowBareRelative: true })}${quote}`
         )
         .replace(
           /(url\(\s*)(['"]?)([^'")]+)\2(\s*\))/g,
-          (_m, prefix, quote, ref, suffix) => `${prefix}${quote}${mapRef(webPath, ref)}${quote}${suffix}`
+          (_m, prefix, quote, ref, suffix) => `${prefix}${quote}${mapRef(webPath, ref, { allowBareRelative: true })}${quote}${suffix}`
         );
     } else if (rec.ext === '.html' || rec.ext === '.htm') {
+      // Rewrite inline `<script type="module">` import specifiers first (using exact tag spans)
+      const inlineReps = [];
+      for (const tag of scanHtmlTags(outputData)) {
+        if (tag.isClose || tag.name !== 'script') continue;
+        const attrs = parseHtmlTagAttrs(tag.rawAttrs);
+        if (String(attrs.type || '').trim().toLowerCase() !== 'module' || attrs.src) continue;
+        const body = outputData.slice(tag.bodyStart, tag.bodyEnd);
+        if (!body.trim()) continue;
+        const rewritten = rewriteImportSpecifiers(body, (spec) => mapRef(webPath, spec));
+        if (rewritten !== body) {
+          inlineReps.push({ start: tag.bodyStart, end: tag.bodyEnd, replacement: rewritten });
+        }
+      }
+      if (inlineReps.length > 0) {
+        outputData = applyTextReplacements(outputData, inlineReps);
+      }
+
+      // Rewrite `<script|link|img|source>` src/href attributes (supporting bare-relative URLs)
       outputData = outputData.replace(
         /(<(?:script|link|img|source)\b[^>]*?\b(?:src|href)\s*=\s*)(["'])([^"']+)\2/gi,
-        (_m, prefix, quote, ref) => `${prefix}${quote}${mapRef(webPath, ref)}${quote}`
+        (_m, prefix, quote, ref) => `${prefix}${quote}${mapRef(webPath, ref, { allowBareRelative: true })}${quote}`
       );
 
-      const importMapBlock = `<script type="importmap">\n${serializeJsonForScript({ imports: prodImports })}\n  </script>`;
-      if (hasImportMapTag(outputData)) {
-        outputData = outputData.replace(IMPORTMAP_TAG_RE, () => importMapBlock);
+      // Merge existing `<script type="importmap">` (preserving opening tag attrs like `nonce`, custom imports & scopes)
+      const existingMapTag = findImportMapTag(outputData);
+      if (existingMapTag) {
+        let mergedPayload = { imports: { ...prodImports } };
+        const existingBody = outputData.slice(existingMapTag.bodyStart, existingMapTag.bodyEnd);
+        try {
+          const parsed = JSON.parse(existingBody);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const mapImportEntries = (obj) => {
+              const out = {};
+              if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+              for (const [k, v] of Object.entries(obj)) {
+                if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+                out[k] = typeof v === 'string' && !v.endsWith('/') ? mapRef(webPath, v) : v;
+              }
+              return out;
+            };
+            const mergedImports = { ...mapImportEntries(parsed.imports), ...prodImports };
+            const rest = {};
+            for (const [k, v] of Object.entries(parsed)) {
+              if (k === '__proto__' || k === 'constructor' || k === 'prototype' || k === 'imports') continue;
+              if (k === 'scopes' && v && typeof v === 'object' && !Array.isArray(v)) {
+                const nextScopes = {};
+                for (const [scopeKey, scopeMap] of Object.entries(v)) {
+                  if (scopeKey === '__proto__' || scopeKey === 'constructor' || scopeKey === 'prototype') continue;
+                  nextScopes[scopeKey] = mapImportEntries(scopeMap);
+                }
+                rest.scopes = nextScopes;
+              } else {
+                rest[k] = v;
+              }
+            }
+            mergedPayload = { ...rest, imports: mergedImports };
+          }
+        } catch {
+          // Malformed existing importmap replaced with production imports while preserving opening tag attributes
+        }
+        const replacement = `${existingMapTag.openTag}\n${serializeJsonForScript(mergedPayload)}\n  ${existingMapTag.closeTag}`;
+        outputData = `${outputData.slice(0, existingMapTag.start)}${replacement}${outputData.slice(existingMapTag.end)}`;
       } else if (Object.keys(prodImports).length > 0) {
+        const importMapBlock = `<script type="importmap">\n${serializeJsonForScript({ imports: prodImports })}\n  </script>`;
         outputData = injectIntoHead(outputData, importMapBlock);
       }
 

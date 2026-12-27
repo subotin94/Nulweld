@@ -35,7 +35,7 @@ export const AppModule = defineModule({
 
 | Export | Behavior |
 |---|---|
-| `DevToolsModule.forRoot(options?)` | Dynamic module. Mounts **zero** routes/middleware when `enabled` is `false` (default when `NODE_ENV === 'production'`). Options: `path`, `enabled`, `title`, `dataSource`, `routeRegistry`, `globalPrefix`, `versionPrefix`, `includeInternalRoutes`, `personas`, `defaultTheme`, `guards`, `global`. |
+| `DevToolsModule.forRoot(options?)` | Dynamic module. Mounts **zero** routes/middleware when `enabled` is `false` (default when `NODE_ENV` is `'production'` or `'prod'`). Options: `path`, `enabled`, `title`, `dataSource`, `routeRegistry`, `globalPrefix`, `versionPrefix`, `includeInternalRoutes`, `personas`, `defaultTheme`, `guards`, `public` (`default: false` — never implicitly bypasses global `AuthGuard`), `protectUi` (`default: true` — set `false` so Bearer-only apps can load the built-in auth screen while keeping `/api/manifest.json` guarded), `global`. |
 | `DevToolsService` | Injectable service (`getManifest(ctx?)`, `renderHtml(ctx?)`). |
 | `DEVTOOLS_OPTIONS` | Injection token holding normalized options. |
 | `buildDevToolsManifest(opts?)` | Pure introspection builder assembling `routes`, `routeGroups`, `orm` (entities, PK/FK/unique/nullable/indexed/softDelete/version column flags, `1:1`/`N:1`/`1:N`/`N:M` relation edges, migration status), and `di` (`getModuleGraph()` + edges + scope summary). |

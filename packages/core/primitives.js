@@ -32,7 +32,7 @@ export function Show(props) {
  * Declarative keyed list rendering component.
  * Supports Signal `each` arrays, optional `keyFn` auto-keying, and `fallback` when empty.
  * @template T
- * @param {{ each: readonly T[] | null | undefined | { readonly value: readonly T[] | null | undefined }, keyFn?: (item: T, index: number) => string | number, fallback?: any, children: (item: T, index: number) => any }} props
+ * @param {{ each: readonly T[] | Iterable<T> | null | undefined | { readonly value: readonly T[] | Iterable<T> | null | undefined }, keyFn?: (item: T, index: number) => string | number, fallback?: any, children: (item: T, index: number) => any }} props
  * @returns {any}
  */
 export function For(props) {

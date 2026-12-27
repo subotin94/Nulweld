@@ -500,4 +500,35 @@ describe('@nulweld/web — Angular-inspired Frontend Lifecycle Hooks & SSR State
     const subInstance = diApp.inject(SubSvc);
     assert.equal(subInstance.a, 'own');
   });
+
+  it('handles cyclic graphs and skips forbidden prototype keys in cloneSsrStateValue() fallback', () => {
+    const dom = installMockDom();
+    cleanupDom = dom.cleanup;
+
+    // Include a function so structuredClone throws and triggers the fallback cloner
+    const cyclicObj = Object.assign(JSON.parse('{"label":"ok","__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2}}'), {
+      nonCloneable: () => 'fn',
+    });
+    cyclicObj.self = cyclicObj;
+    const cyclicArr = [() => 'arrFn'];
+    cyclicArr.push(cyclicArr);
+    cyclicObj.arr = cyclicArr;
+
+    globalThis.window[SSR_STATE_KEY] = { payload: cyclicObj };
+
+    const cloned = getSsrState(null, { key: 'payload', clone: true });
+    assert.notStrictEqual(cloned, cyclicObj);
+    assert.equal(cloned.label, 'ok');
+    assert.strictEqual(cloned.self, cloned, 'fallback cloner must preserve object cycles without stack overflow');
+    assert.strictEqual(cloned.arr[1], cloned.arr, 'fallback cloner must preserve array cycles without stack overflow');
+    assert.equal(Object.prototype.hasOwnProperty.call(cloned, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(cloned, 'constructor'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(cloned, 'prototype'), false);
+    assert.equal(({}).polluted, undefined);
+    assert.equal(cloned.polluted, undefined);
+
+    const sig = ssrSignal('payload', null);
+    assert.strictEqual(sig.value.self, sig.value);
+    assert.equal(sig.value.polluted, undefined);
+  });
 });

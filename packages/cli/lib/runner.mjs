@@ -33,7 +33,8 @@ import {
 } from './terminal.mjs';
 
 const TEST_WALK_IGNORE = new Set(['.git', 'node_modules', 'dist', '.nulweld', 'coverage', '.verify-dist']);
-const TEST_FILE_RE = /\.(?:test|spec)\.(?:mjs|js|ts|mts)$/i;
+const TEST_FILE_RE = /\.(?:test|spec)\.(?:mjs|js|ts|mts|cjs|tsx|jsx)$/i;
+const SERVE_EXECUTORS = new Set(['nulweld:dev', 'nulweld:server']);
 
 function isExcludedByTestOptions(workspaceRoot, absFile, opts) {
   if (!Array.isArray(opts?.exclude) || opts.exclude.length === 0) return false;
@@ -87,7 +88,7 @@ export function discoverProjectTestFiles(workspace, project) {
   return [...found].sort();
 }
 
-function spawnBuffered(cmd, args, { cwd, env, prefix = '', streamOutput = true } = {}) {
+function spawnBuffered(cmd, args, { cwd, env, prefix = '', streamOutput = true, activeChildren = null } = {}) {
   return new Promise((resolve) => {
     const child = spawn(cmd, args, {
       cwd,
@@ -95,8 +96,20 @@ function spawnBuffered(cmd, args, { cwd, env, prefix = '', streamOutput = true }
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    if (activeChildren) {
+      activeChildren.add(child);
+    }
     let stdout = '';
     let stderr = '';
+    let settled = false;
+    const finish = (status) => {
+      if (settled) return;
+      settled = true;
+      if (activeChildren) {
+        activeChildren.delete(child);
+      }
+      resolve({ status, stdout, stderr });
+    };
     child.stdout.on('data', (chunk) => {
       const text = chunk.toString('utf8');
       stdout += text;
@@ -114,10 +127,10 @@ function spawnBuffered(cmd, args, { cwd, env, prefix = '', streamOutput = true }
     child.on('error', (err) => {
       const msg = `${err.message}\n`;
       stderr += msg;
-      resolve({ status: 1, stdout, stderr });
+      finish(1);
     });
     child.on('close', (code) => {
-      resolve({ status: code ?? 1, stdout, stderr });
+      finish(code ?? 1);
     });
   });
 }
@@ -146,7 +159,17 @@ function resolveApiEntryFromProject(workspace, apiProjectName) {
 /**
  * Executes a single target executor without cache lookup (used internally by `runTaskNode`).
  */
-async function executeTarget({ workspace, graph, project, targetName, target, cliOptions = {}, silent = false, prefix = '' }) {
+async function executeTarget({
+  workspace,
+  graph,
+  project,
+  targetName,
+  target,
+  cliOptions = {},
+  silent = false,
+  prefix = '',
+  activeChildren = null,
+}) {
   const opts = { ...(target.options || {}), ...(cliOptions || {}) };
   const executor = target.executor;
 
@@ -278,6 +301,7 @@ async function executeTarget({ workspace, graph, project, targetName, target, cl
       cwd: workspace.rootDir,
       prefix,
       streamOutput: !silent,
+      activeChildren,
     });
     return {
       ok: res.status === 0,
@@ -341,6 +365,7 @@ async function executeTarget({ workspace, graph, project, targetName, target, cl
       cwd: execCwd,
       prefix,
       streamOutput: !silent,
+      activeChildren,
     });
     return { ok: res.status === 0, exitCode: res.status, stdout: res.stdout, stderr: res.stderr };
   }
@@ -371,10 +396,36 @@ function resolveEffectiveTaskOutputs(workspace, node, cliOptions = {}) {
   };
 }
 
+function collectProtectedCacheDirs(workspace, node) {
+  const dirs = new Set();
+  if (workspace?.rootDir) {
+    dirs.add(path.join(workspace.rootDir, '.git'));
+  }
+  if (node?.project?.rootDir) dirs.add(node.project.rootDir);
+  if (node?.project?.sourceRootDir) dirs.add(node.project.sourceRootDir);
+  const projList = Array.isArray(workspace?.projectList)
+    ? workspace.projectList
+    : Object.values(workspace?.projects || {});
+  for (const proj of projList) {
+    if (proj?.rootDir) dirs.add(proj.rootDir);
+    if (proj?.sourceRootDir) dirs.add(proj.sourceRootDir);
+  }
+  return [...dirs];
+}
+
 /**
  * Runs a single task node with optional `.nulweld/cache` lookup & write.
  */
-async function runTaskNode({ workspace, graph, node, cliOptions = {}, skipCache = false, silent = false, prefix = '' }) {
+async function runTaskNode({
+  workspace,
+  graph,
+  node,
+  cliOptions = {},
+  skipCache = false,
+  silent = false,
+  prefix = '',
+  activeChildren = null,
+}) {
   const startedAt = Date.now();
   const { cacheable: outputsCacheable, outputs: effectiveOutputs } = resolveEffectiveTaskOutputs(
     workspace,
@@ -386,11 +437,10 @@ async function runTaskNode({ workspace, graph, node, cliOptions = {}, skipCache 
     outputsCacheable &&
     workspace.cache?.enabled &&
     node.target.cache &&
-    node.target.executor !== 'nulweld:dev' &&
-    node.target.executor !== 'nulweld:server'
+    !SERVE_EXECUTORS.has(node.target.executor)
   );
 
-  const protectedDirs = [node.project.rootDir];
+  const protectedDirs = collectProtectedCacheDirs(workspace, node);
   let hash = null;
   if (canCache) {
     hash = computeTaskHash(workspace, graph, {
@@ -437,6 +487,7 @@ async function runTaskNode({ workspace, graph, node, cliOptions = {}, skipCache 
     cliOptions,
     silent,
     prefix,
+    activeChildren,
   });
 
   if (canCache && hash && execRes.ok) {
@@ -465,6 +516,17 @@ async function runTaskNode({ workspace, graph, node, cliOptions = {}, skipCache 
   };
 }
 
+function coerceParallel(parallel) {
+  if (typeof parallel === 'number' && Number.isInteger(parallel) && parallel > 0) {
+    return parallel;
+  }
+  if (typeof parallel === 'string' && /^\s*\d+\s*$/.test(parallel)) {
+    const parsed = Number.parseInt(parallel.trim(), 10);
+    if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  }
+  return Math.max(1, Math.min(4, os.cpus().length - 1));
+}
+
 /**
  * Executes a DAG of task nodes in dependency order with bounded parallelism.
  */
@@ -478,18 +540,41 @@ async function executeTaskDag({
   cliOptions = {},
   silent = false,
 }) {
-  const maxParallel = Math.max(
-    1,
-    Number.isInteger(parallel) && parallel > 0
-      ? parallel
-      : Math.max(1, Math.min(4, os.cpus().length - 1))
-  );
+  const serveNodes = [...taskMap.values()].filter((node) => SERVE_EXECUTORS.has(node.target.executor));
+  if (serveNodes.length > 0) {
+    const ids = serveNodes.map((n) => n.id).join(', ');
+    throw new Error(
+      `Interactive serve executor ("nulweld:dev" / "nulweld:server") cannot be executed inside a task DAG (${ids}). Use "nulweld dev" or "nulweld run <project>:<target>" instead.`
+    );
+  }
+
+  const maxParallel = Math.max(1, coerceParallel(parallel));
 
   const remaining = new Set(taskMap.keys());
   const completed = new Map(); // id -> result
   const inFlight = new Set();
+  const activeChildren = new Set();
   const multi = taskMap.size > 1;
   const startedAll = Date.now();
+  let aborted = false;
+
+  const terminateChildren = (signal) => {
+    aborted = true;
+    for (const child of activeChildren) {
+      try {
+        if (child && !child.killed && child.exitCode === null) {
+          const sent = child.kill(process.platform === 'win32' ? undefined : signal);
+          if (!sent) child.kill();
+        }
+      } catch {
+        try {
+          child.kill();
+        } catch {}
+      }
+    }
+  };
+  const onSigInt = () => terminateChildren('SIGINT');
+  const onSigTerm = () => terminateChildren('SIGTERM');
 
   function isReady(id) {
     const node = taskMap.get(id);
@@ -509,17 +594,117 @@ async function executeTaskDag({
     return false;
   }
 
-  await new Promise((resolve) => {
-    function schedule() {
-      // Fixpoint loop: transitively mark all tasks whose prerequisite (direct or indirect) failed
-      let markedAny = true;
-      while (markedAny) {
-        markedAny = false;
-        for (const id of [...remaining]) {
-          if (hasFailedDep(id)) {
+  process.on('SIGINT', onSigInt);
+  process.on('SIGTERM', onSigTerm);
+
+  try {
+    await new Promise((resolve) => {
+      function schedule() {
+        if (aborted) {
+          for (const id of [...remaining]) {
             remaining.delete(id);
-            markedAny = true;
             const node = taskMap.get(id);
+            completed.set(id, {
+              id,
+              projectName: node.projectName,
+              targetName: node.targetName,
+              ok: false,
+              exitCode: 130,
+              cached: false,
+              skipped: true,
+              durationMs: 0,
+              stdout: '',
+              stderr: `Skipped ${id} because execution was interrupted.\n`,
+            });
+          }
+          if (inFlight.size === 0) {
+            resolve();
+          }
+          return;
+        }
+
+        // Fixpoint loop: transitively mark all tasks whose prerequisite (direct or indirect) failed
+        let markedAny = true;
+        while (markedAny) {
+          markedAny = false;
+          for (const id of [...remaining]) {
+            if (hasFailedDep(id)) {
+              remaining.delete(id);
+              markedAny = true;
+              const node = taskMap.get(id);
+              completed.set(id, {
+                id,
+                projectName: node.projectName,
+                targetName: node.targetName,
+                ok: false,
+                exitCode: 1,
+                cached: false,
+                skipped: true,
+                durationMs: 0,
+                stdout: '',
+                stderr: `Skipped ${id} because a prerequisite task failed.\n`,
+              });
+            }
+          }
+        }
+
+        if (remaining.size === 0 && inFlight.size === 0) {
+          resolve();
+          return;
+        }
+
+        const readyIds = [...remaining].filter((id) => isReady(id)).sort();
+        for (const id of readyIds) {
+          if (inFlight.size >= maxParallel) break;
+          remaining.delete(id);
+          inFlight.add(id);
+          const node = taskMap.get(id);
+          const prefix = multi ? `[${id}] ` : '';
+          // Only apply caller-provided `cliOptions` (e.g. `--out`) to requested root tasks,
+          // never leaking them into transitive prerequisite dependencies.
+          const nodeCliOptions = !rootTaskIds || rootTaskIds.has(id) ? cliOptions : {};
+
+          runTaskNode({
+            workspace,
+            graph,
+            node,
+            cliOptions: nodeCliOptions,
+            skipCache,
+            silent,
+            prefix,
+            activeChildren,
+          })
+            .then((res) => {
+              completed.set(id, res);
+            })
+            .catch((err) => {
+              const msg = `${err?.message || err}\n`;
+              if (!silent) process.stderr.write(`${prefix}${msg}`);
+              completed.set(id, {
+                id,
+                projectName: node.projectName,
+                targetName: node.targetName,
+                ok: false,
+                exitCode: 1,
+                cached: false,
+                durationMs: 0,
+                stdout: '',
+                stderr: msg,
+              });
+            })
+            .finally(() => {
+              inFlight.delete(id);
+              schedule();
+            });
+        }
+
+        if (inFlight.size === 0 && remaining.size > 0) {
+          // Safety valve: mark any unrunnable tasks as failed so DAG execution never exits 0 on a stall
+          for (const id of [...remaining]) {
+            remaining.delete(id);
+            const node = taskMap.get(id);
+            const msg = `Task ${id} could not run because a prerequisite dependency was never satisfied.\n`;
+            if (!silent) process.stderr.write(`${multi ? `[${id}] ` : ''}${msg}`);
             completed.set(id, {
               id,
               projectName: node.projectName,
@@ -530,79 +715,19 @@ async function executeTaskDag({
               skipped: true,
               durationMs: 0,
               stdout: '',
-              stderr: `Skipped ${id} because a prerequisite task failed.\n`,
-            });
-          }
-        }
-      }
-
-      if (remaining.size === 0 && inFlight.size === 0) {
-        resolve();
-        return;
-      }
-
-      const readyIds = [...remaining].filter((id) => isReady(id)).sort();
-      for (const id of readyIds) {
-        if (inFlight.size >= maxParallel) break;
-        remaining.delete(id);
-        inFlight.add(id);
-        const node = taskMap.get(id);
-        const prefix = multi ? `[${id}] ` : '';
-        // Only apply caller-provided `cliOptions` (e.g. `--out`) to requested root tasks,
-        // never leaking them into transitive prerequisite dependencies.
-        const nodeCliOptions = !rootTaskIds || rootTaskIds.has(id) ? cliOptions : {};
-
-        runTaskNode({ workspace, graph, node, cliOptions: nodeCliOptions, skipCache, silent, prefix })
-          .then((res) => {
-            completed.set(id, res);
-          })
-          .catch((err) => {
-            const msg = `${err?.message || err}\n`;
-            if (!silent) process.stderr.write(`${prefix}${msg}`);
-            completed.set(id, {
-              id,
-              projectName: node.projectName,
-              targetName: node.targetName,
-              ok: false,
-              exitCode: 1,
-              cached: false,
-              durationMs: 0,
-              stdout: '',
               stderr: msg,
             });
-          })
-          .finally(() => {
-            inFlight.delete(id);
-            schedule();
-          });
-      }
-
-      if (inFlight.size === 0 && remaining.size > 0) {
-        // Safety valve: mark any unrunnable tasks as failed so DAG execution never exits 0 on a stall
-        for (const id of [...remaining]) {
-          remaining.delete(id);
-          const node = taskMap.get(id);
-          const msg = `Task ${id} could not run because a prerequisite dependency was never satisfied.\n`;
-          if (!silent) process.stderr.write(`${multi ? `[${id}] ` : ''}${msg}`);
-          completed.set(id, {
-            id,
-            projectName: node.projectName,
-            targetName: node.targetName,
-            ok: false,
-            exitCode: 1,
-            cached: false,
-            skipped: true,
-            durationMs: 0,
-            stdout: '',
-            stderr: msg,
-          });
+          }
+          resolve();
         }
-        resolve();
       }
-    }
 
-    schedule();
-  });
+      schedule();
+    });
+  } finally {
+    process.off('SIGINT', onSigInt);
+    process.off('SIGTERM', onSigTerm);
+  }
 
   const results = [...completed.values()];
   const failed = results.filter((r) => !r.ok);
@@ -735,6 +860,13 @@ export async function runMany({
   }
 
   const taskMap = buildTaskGraph(workspace, graph, rootTasks);
+  const serveNodes = [...taskMap.values()].filter((node) => SERVE_EXECUTORS.has(node.target.executor));
+  if (serveNodes.length > 0) {
+    const ids = serveNodes.map((n) => n.id).join(', ');
+    throw new Error(
+      `Cannot run interactive serve target "${targetName}" via run-many (${ids}). Use "nulweld dev --all" for multi-app development or "nulweld run <project>:${targetName}" for a single server.`
+    );
+  }
   return executeTaskDag({
     workspace,
     graph,

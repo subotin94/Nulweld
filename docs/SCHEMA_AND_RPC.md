@@ -306,7 +306,7 @@ const order = await api.orders.getOne({ params: { id: items[0].id } });
 ```ts
 // Works with app.getRouteManifest() or fetched /__devtools/api/manifest.json
 const client = createTypedClient({
-  baseUrl: 'http://127.0.0.1:4000',
+  baseUrl: 'http://127.0.0.1:3000',
   manifest: app.getRouteManifest(),
 });
 ```

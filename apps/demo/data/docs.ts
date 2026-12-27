@@ -82,10 +82,10 @@ export const DOC_ARTICLES: readonly DocArticle[] = [
           title: 'Terminal',
           language: 'bash',
           source: `# Scaffold a zero-dep frontend app (TSX + Signals + Nulweld UI)
-npx nulweld init my-app --template frontend
+npx nulweld init my-app --preset frontend
 
 # Or scaffold a complete full-stack app (Server + ORM + Shared DTO + Web)
-npx nulweld init my-saas --template fullstack
+npx nulweld init my-saas --preset fullstack
 
 # Inside this monorepo, start immediately with zero npm install:
 npm start                 # Flagship docs & component showcase on :4200
@@ -583,10 +583,11 @@ export class AppModule implements OnModuleInit, OnApplicationShutdown {
           source: `import { createServer, securityHeaders, cors, rateLimit } from '@nulweld/server';
 import { AppModule } from './app.module.ts';
 
-const server = await createServer(AppModule);
+const server = await createServer(AppModule, { autoInit: false });
 server.use(securityHeaders());
 server.use(cors({ origin: ['http://localhost:4200'] }));
 server.use(rateLimit({ windowMs: 60_000, max: 120 }));
+await server.init();
 
 await server.listen({ port: 3000, host: '127.0.0.1' });`,
         },
@@ -647,7 +648,7 @@ import { DeploymentEntity } from './entities.ts';
 export async function promoteDeployment(ds: DataSource, id: string) {
   return ds.transaction(async () => {
     const repo = ds.getRepository(DeploymentEntity);
-    const current = await repo.findOne({ where: eq('id', id) });
+    const current = await repo.findOne({ where: { id: eq(id) } });
     if (!current) return null;
     current.status = 'active';
     await repo.save(current);
@@ -744,8 +745,23 @@ export const AdminConfig = AdminModule.forRoot({
         apiTable: [
           {
             api: 'nulweld init [dir]',
-            signature: '[--template frontend|fullstack] [--render ssr|spa|api-only] [--name <pkg>] [--yes] [--force]',
-            notes: 'Interactive TTY wizard (or scripted flags) scaffolding audit-clean frontend or full-stack SSR/SPA/API projects.',
+            signature: '[--preset fullstack|frontend|backend|empty] [--render ssr|spa|api-only] [--name <pkg>] [--yes] [--force]',
+            notes: 'Interactive TTY wizard (or scripted flags) scaffolding audit-clean fullstack, frontend, backend, or empty workspace projects.',
+          },
+          {
+            api: 'nulweld generate|g <app|lib> <name>',
+            signature: '[--type frontend|backend|fullstack] [--runtime isomorphic|browser|node]',
+            notes: 'Generates new workspace applications and shared libraries wired into nulweld.json and tsconfig.json.',
+          },
+          {
+            api: 'nulweld run / run-many / affected',
+            signature: '<project>:<target> | -t <build|test|lint|audit> [--projects a,b] [--base main] [--parallel N]',
+            notes: 'Cached workspace task runner with dependency-graph ordering and git-diff affected project filtering.',
+          },
+          {
+            api: 'nulweld graph',
+            signature: '[--format text|json|mermaid|html] [--out <file>]',
+            notes: 'Visualizes workspace project dependencies and runtime boundaries in text, JSON, Mermaid, or HTML.',
           },
           {
             api: 'nulweld dev [project[:port]...]',
@@ -798,7 +814,12 @@ node packages/cli/nulweld.mjs build erp-api`,
   },
 ];
 
+export function findDocBySlug(slug: string | undefined): DocArticle | undefined {
+  if (!slug) return undefined;
+  return DOC_ARTICLES.find((d) => d.slug === slug);
+}
+
 export function getDocBySlug(slug: string | undefined): DocArticle {
   if (!slug) return DOC_ARTICLES[0];
-  return DOC_ARTICLES.find((d) => d.slug === slug) ?? DOC_ARTICLES[0];
+  return findDocBySlug(slug) ?? DOC_ARTICLES[0];
 }

@@ -14,6 +14,7 @@ import {
   ERROR_BOUNDARY_TYPE,
   VOID_ELEMENTS,
   BOOLEAN_ATTRS,
+  isEnumeratedBoolAttr,
   VALID_TAG_RE,
   VALID_ATTR_RE,
   isForbiddenProp,
@@ -34,6 +35,16 @@ import {
   pushContextInjectionFrame,
   popInjectionFrame,
 } from './hooks.js';
+
+const FOREIGN_HTML_INTEGRATION_TAGS = new Set([
+  'foreignobject',
+  'mi',
+  'mo',
+  'mn',
+  'ms',
+  'mtext',
+  'annotation-xml',
+]);
 
 /**
  * Neutralize raw text inside SSR `<style>` / `<script>` tags against closing-tag
@@ -125,7 +136,7 @@ function ssrCollectRawText(item, context) {
     }
     return ssrCollectRawText(rendered, context);
   }
-  return ssrRenderNode(item, context, null);
+  return ssrRenderNode(item, context, null, false);
 }
 
 /**
@@ -133,9 +144,10 @@ function ssrCollectRawText(item, context) {
  * @param {any} item
  * @param {Map<symbol, any>} context
  * @param {string | null} selectValue
+ * @param {boolean} [inForeignContent=false]
  * @returns {string}
  */
-export function ssrRenderNode(item, context, selectValue) {
+export function ssrRenderNode(item, context, selectValue, inForeignContent = false) {
   if (isSignal(item)) {
     item = item.value;
   }
@@ -148,7 +160,7 @@ export function ssrRenderNode(item, context, selectValue) {
   if (Array.isArray(item)) {
     let out = '';
     for (let i = 0; i < item.length; i++) {
-      out += ssrRenderNode(item[i], context, selectValue);
+      out += ssrRenderNode(item[i], context, selectValue, inForeignContent);
     }
     return out;
   }
@@ -156,7 +168,7 @@ export function ssrRenderNode(item, context, selectValue) {
     if (typeof item._runInitHooks === 'function') {
       item._runInitHooks();
     }
-    return ssrRenderNode(item._createRootVNode(), context, selectValue);
+    return ssrRenderNode(item._createRootVNode(), context, selectValue, inForeignContent);
   }
   if (!isVNode(item)) {
     return escapeHtml(String(item));
@@ -173,7 +185,7 @@ export function ssrRenderNode(item, context, selectValue) {
     try {
       let out = '';
       for (let i = 0; i < item.children.length; i++) {
-        out += ssrRenderNode(item.children[i], context, selectValue);
+        out += ssrRenderNode(item.children[i], context, selectValue, inForeignContent);
       }
       return out;
     } catch (err) {
@@ -181,7 +193,7 @@ export function ssrRenderNode(item, context, selectValue) {
         untrack(() => onError(err, { phase: 'ssr' }));
       }
       const fbVNode = typeof fallback === 'function' ? fallback(err, () => {}) : fallback;
-      return ssrRenderNode(fbVNode, context, selectValue);
+      return ssrRenderNode(fbVNode, context, selectValue, inForeignContent);
     }
   }
 
@@ -189,7 +201,7 @@ export function ssrRenderNode(item, context, selectValue) {
   if (item.type === Fragment) {
     let out = '';
     for (let i = 0; i < item.children.length; i++) {
-      out += ssrRenderNode(item.children[i], context, selectValue);
+      out += ssrRenderNode(item.children[i], context, selectValue, inForeignContent);
     }
     return out;
   }
@@ -201,7 +213,7 @@ export function ssrRenderNode(item, context, selectValue) {
     childContext.set(ctxId, item.props.value);
     let out = '';
     for (let i = 0; i < item.children.length; i++) {
-      out += ssrRenderNode(item.children[i], childContext, selectValue);
+      out += ssrRenderNode(item.children[i], childContext, selectValue, inForeignContent);
     }
     return out;
   }
@@ -232,7 +244,7 @@ export function ssrRenderNode(item, context, selectValue) {
       renderState.currentContext = prevCtx;
       renderState.currentProps = prevProps;
     }
-    return ssrRenderNode(rendered, context, selectValue);
+    return ssrRenderNode(rendered, context, selectValue, inForeignContent);
   }
 
   // Host Element
@@ -241,6 +253,12 @@ export function ssrRenderNode(item, context, selectValue) {
     throw new Error(`Invalid HTML tag name: "${tag}"`);
   }
   const tagLower = tag.toLowerCase();
+  let childInForeignContent = inForeignContent;
+  if (tagLower === 'svg' || tagLower === 'math') {
+    childInForeignContent = true;
+  } else if (inForeignContent && FOREIGN_HTML_INTEGRATION_TAGS.has(tagLower)) {
+    childInForeignContent = false;
+  }
 
   let attrs = '';
   let textareaValue = null;
@@ -257,9 +275,10 @@ export function ssrRenderNode(item, context, selectValue) {
     if (isEventProp(rawKey)) continue;
 
     const val = item.props[rawKey];
-    if (val === null || val === undefined || val === false) continue;
+    if (val === null || val === undefined) continue;
 
     if (rawKey.toLowerCase() === 'style') {
+      if (val === false) continue;
       const css = serializeStyle(val);
       if (css) {
         attrs += ` style="${escapeAttr(css)}"`;
@@ -273,6 +292,14 @@ export function ssrRenderNode(item, context, selectValue) {
     const attrLower = attrName.toLowerCase();
     if (isEventProp(attrLower)) continue;
     if (isForbiddenProp(attrLower)) continue;
+
+    if (isEnumeratedBoolAttr(attrLower)) {
+      const strVal = typeof val === 'boolean' ? (val ? 'true' : 'false') : String(val);
+      attrs += ` ${attrName}="${escapeAttr(strVal)}"`;
+      continue;
+    }
+
+    if (val === false) continue;
 
     // Security: block unsafe URL schemes (coerce once to prevent TOCTOU)
     if (isUrlAttr(tagLower, attrLower)) {
@@ -328,7 +355,7 @@ export function ssrRenderNode(item, context, selectValue) {
   let body = '';
   if (tagLower === 'textarea' && textareaValue !== null && item.children.length === 0) {
     body = escapeHtml(textareaValue);
-  } else if (tagLower === 'style' || tagLower === 'script') {
+  } else if (!inForeignContent && (tagLower === 'style' || tagLower === 'script')) {
     let rawBody = '';
     for (let i = 0; i < item.children.length; i++) {
       rawBody += ssrCollectRawText(item.children[i], context);
@@ -336,7 +363,7 @@ export function ssrRenderNode(item, context, selectValue) {
     body = neutralizeRawText(rawBody, tagLower);
   } else {
     for (let i = 0; i < item.children.length; i++) {
-      body += ssrRenderNode(item.children[i], context, nextSelectValue);
+      body += ssrRenderNode(item.children[i], context, nextSelectValue, childInForeignContent);
     }
   }
 
@@ -372,7 +399,7 @@ export function renderToString(vnode, options) {
     if (vnode && typeof vnode === 'object' && vnode[APP_BRAND] && typeof vnode._runInitHooks === 'function') {
       vnode._runInitHooks();
     }
-    return ssrRenderNode(vnode, renderState.currentContext, null);
+    return ssrRenderNode(vnode, renderState.currentContext, null, false);
   } finally {
     renderState.isSSR = prevSSR;
     renderState.currentComponent = prevComp;

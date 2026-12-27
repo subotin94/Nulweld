@@ -1,0 +1,787 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency publishable npm package stager for `@nulweld/*`.
+ *
+ * - Discovers all `@nulweld/*` packages under `packages/<pkg>/` using their `package.json`
+ *   (`"files"` allowlist + `package.json` + `README.md` / `LICENSE*` when present).
+ * - Stages each package into `<outDir>/<dirName>` (default `.nulweld/pack/<dirName>`).
+ * - Rewrites all cross-package relative specifiers (`../core/index.js`, `../../core/index.js`,
+ *   `../server/decorator-compiler.mjs`, `../cli/scss-compiler.mjs`, etc.) inside staged
+ *   `.js`, `.mjs`, `.cjs`, `.mts`, `.d.ts`, and `.d.mts` files into canonical bare `@nulweld/*`
+ *   specifiers using `@nulweld/cli`'s real tokenizer/specifier parser so comments and data strings
+ *   are never corrupted.
+ * - Validates every staged package after rewriting: asserts ZERO escaping relative imports and
+ *   verifies every `main`, `types`, `style`, `bin`, and `exports` target exists on disk.
+ *
+ * Usage:
+ *   node scripts/pack-packages.mjs [--out <dir>] [--root <dir>] [--silent]
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  applyTextReplacements,
+  extractImportSpecifiers,
+  tokenizeJS,
+} from '../packages/cli/lib/lexer.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DEFAULT_ROOT_DIR = path.resolve(__dirname, '..');
+
+const REWRITABLE_FILE_RE = /\.(?:m?js|cjs|mts|d\.ts|d\.mts)$/i;
+const SKIP_COPY_NAMES = new Set(['.DS_Store', 'Thumbs.db']);
+
+/**
+ * Normalize path separators to POSIX forward slashes.
+ * @param {string} value
+ * @returns {string}
+ */
+function toPosix(value) {
+  return value.split(path.sep).join('/');
+}
+
+/**
+ * Case-aware containment check verifying `targetPath` stays inside `rootDir`.
+ * @param {string} rootDir
+ * @param {string} targetPath
+ * @returns {boolean}
+ */
+function isPathInside(rootDir, targetPath) {
+  const normRoot = process.platform === 'win32' ? path.resolve(rootDir).toLowerCase() : path.resolve(rootDir);
+  const normTarget = process.platform === 'win32' ? path.resolve(targetPath).toLowerCase() : path.resolve(targetPath);
+  const rel = path.relative(normRoot, normTarget);
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
+/**
+ * Recursively collect string target paths from a `package.json` `exports` entry.
+ * @param {unknown} node
+ * @param {string[]} out
+ */
+function collectExportTargetStrings(node, out) {
+  if (typeof node === 'string') {
+    out.push(node);
+    return;
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectExportTargetStrings(item, out);
+    }
+    return;
+  }
+  if (node && typeof node === 'object') {
+    for (const val of Object.values(node)) {
+      collectExportTargetStrings(val, out);
+    }
+  }
+}
+
+/**
+ * Normalize a manifest relative path to `./<posix>` form.
+ * @param {string} rawPath
+ * @returns {string}
+ */
+function normalizeManifestRel(rawPath) {
+  const clean = toPosix(String(rawPath || '').trim()).replace(/^\.\//, '').replace(/^\/+/, '');
+  return `./${clean}`;
+}
+
+/**
+ * Discover all `@nulweld/*` packages under `<rootDir>/packages/<pkg>/` and build a reverse
+ * file-to-bare-specifier catalog driven directly by each package's `package.json`.
+ *
+ * @param {string} rootDir
+ */
+export function buildPackageCatalog(rootDir) {
+  const packagesDir = path.join(path.resolve(rootDir), 'packages');
+  if (!fs.existsSync(packagesDir) || !fs.statSync(packagesDir).isDirectory()) {
+    throw new Error(`Packages directory not found: ${packagesDir}`);
+  }
+
+  const entries = fs
+    .readdirSync(packagesDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const packages = [];
+  const byDirName = new Map();
+  const byPackageName = new Map();
+
+  for (const entry of entries) {
+    const pkgDir = path.join(packagesDir, entry.name);
+    const manifestPath = path.join(pkgDir, 'package.json');
+    if (!fs.existsSync(manifestPath)) continue;
+
+    const pkg = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    if (typeof pkg?.name !== 'string' || !pkg.name.startsWith('@nulweld/')) {
+      continue;
+    }
+
+    /** @type {Map<string, string>} */
+    const exactTargets = new Map();
+    /** @type {Array<{ filePrefix: string, fileSuffix: string, specPrefix: string, specSuffix: string }>} */
+    const wildcardTargets = [];
+
+    const registerExact = (relTarget, bareSpec) => {
+      if (typeof relTarget !== 'string' || !relTarget.startsWith('./')) return;
+      const norm = normalizeManifestRel(relTarget);
+      if (!exactTargets.has(norm)) {
+        exactTargets.set(norm, bareSpec);
+      }
+    };
+
+    // 1. Register root exports (`.`, `main`, `types`, `style`) first so root package specifiers win.
+    if (typeof pkg.exports === 'string') {
+      registerExact(pkg.exports, pkg.name);
+    } else if (pkg.exports && typeof pkg.exports === 'object' && !Array.isArray(pkg.exports)) {
+      if (Object.prototype.hasOwnProperty.call(pkg.exports, '.')) {
+        const rootTargets = [];
+        collectExportTargetStrings(pkg.exports['.'], rootTargets);
+        for (const t of rootTargets) {
+          registerExact(t, pkg.name);
+        }
+      }
+    }
+    if (typeof pkg.main === 'string') registerExact(pkg.main, pkg.name);
+    if (typeof pkg.types === 'string') registerExact(pkg.types, pkg.name);
+    if (typeof pkg.style === 'string') registerExact(pkg.style, pkg.name);
+
+    // 2. Register subpath exports and wildcard pattern exports.
+    if (pkg.exports && typeof pkg.exports === 'object' && !Array.isArray(pkg.exports)) {
+      for (const [subpath, targetNode] of Object.entries(pkg.exports)) {
+        if (subpath === '.' || !subpath.startsWith('./')) continue;
+        const targets = [];
+        collectExportTargetStrings(targetNode, targets);
+        const starIdx = subpath.indexOf('*');
+        if (starIdx !== -1) {
+          const specPrefix = `${pkg.name}/${subpath.slice(2, starIdx)}`;
+          const specSuffix = subpath.slice(starIdx + 1);
+          for (const t of targets) {
+            if (typeof t !== 'string' || !t.startsWith('./')) continue;
+            const normT = normalizeManifestRel(t);
+            const tStar = normT.indexOf('*');
+            if (tStar === -1) continue;
+            wildcardTargets.push({
+              filePrefix: normT.slice(0, tStar),
+              fileSuffix: normT.slice(tStar + 1),
+              specPrefix,
+              specSuffix,
+            });
+          }
+        } else {
+          const bareSpec = `${pkg.name}/${subpath.slice(2)}`;
+          for (const t of targets) {
+            registerExact(t, bareSpec);
+          }
+        }
+      }
+    }
+
+    wildcardTargets.sort((a, b) => b.filePrefix.length - a.filePrefix.length);
+
+    const record = {
+      dirName: entry.name,
+      name: pkg.name,
+      pkgDir,
+      manifestPath,
+      pkg,
+      exactTargets,
+      wildcardTargets,
+    };
+    packages.push(record);
+    byDirName.set(entry.name, record);
+    byPackageName.set(pkg.name, record);
+  }
+
+  return { packagesDir, packages, byDirName, byPackageName };
+}
+
+/**
+ * Resolve an absolute target path inside a sibling `@nulweld/*` package to its canonical
+ * bare package specifier (e.g. `packages/core/index.js` -> `@nulweld/web`,
+ * `packages/server/decorator-compiler.mjs` -> `@nulweld/server/decorator-compiler.mjs`).
+ *
+ * @param {ReturnType<typeof buildPackageCatalog>['packages'][number]} targetPkg
+ * @param {string} absTargetPath
+ * @returns {string}
+ */
+export function resolveBarePackageSpecifier(targetPkg, absTargetPath) {
+  const relPosix = normalizeManifestRel(path.relative(targetPkg.pkgDir, absTargetPath));
+  if (relPosix === './' || relPosix === './.') {
+    return targetPkg.name;
+  }
+
+  const exactHit = targetPkg.exactTargets.get(relPosix);
+  if (exactHit) return exactHit;
+
+  for (const rule of targetPkg.wildcardTargets) {
+    if (
+      relPosix.startsWith(rule.filePrefix) &&
+      relPosix.endsWith(rule.fileSuffix) &&
+      relPosix.length >= rule.filePrefix.length + rule.fileSuffix.length
+    ) {
+      const matched = relPosix.slice(
+        rule.filePrefix.length,
+        rule.fileSuffix.length > 0 ? relPosix.length - rule.fileSuffix.length : undefined,
+      );
+      return `${rule.specPrefix}${matched}${rule.specSuffix}`;
+    }
+  }
+
+  if (relPosix === './index.js' || relPosix === './index.mjs' || relPosix === './index.d.ts') {
+    return targetPkg.name;
+  }
+
+  return `${targetPkg.name}/${relPosix.slice(2)}`;
+}
+
+/**
+ * Extract string/template argument inside a call expression `fn(...)`, mirroring `lexer.mjs`
+ * handling of optional wrapping parentheses.
+ * @param {Array<any>} tokens
+ * @param {number} openParenIdx
+ */
+function extractSingleCallStringArg(tokens, openParenIdx) {
+  let argIdx = openParenIdx + 1;
+  let extraParens = 0;
+  while (tokens[argIdx]?.type === 'punct' && tokens[argIdx].value === '(') {
+    extraParens++;
+    argIdx++;
+  }
+  const arg = tokens[argIdx];
+  if (!arg) return null;
+
+  let closeIdx =
+    arg.type === 'template' && typeof arg.endTokenIndex === 'number'
+      ? arg.endTokenIndex
+      : argIdx + 1;
+  for (let p = 0; p < extraParens; p++) {
+    if (!(tokens[closeIdx]?.type === 'punct' && tokens[closeIdx].value === ')')) {
+      return null;
+    }
+    closeIdx++;
+  }
+  const afterArg = tokens[closeIdx];
+  if (!afterArg || afterArg.type !== 'punct' || (afterArg.value !== ')' && afterArg.value !== ',')) {
+    return null;
+  }
+
+  if (arg.type === 'string') {
+    return {
+      specifier: arg.value,
+      start: arg.start,
+      end: arg.end,
+      quote: arg.quote,
+      line: arg.line,
+      rewritable: true,
+    };
+  }
+  if (arg.type === 'template') {
+    if (!arg.hasExpressions) {
+      return {
+        specifier: arg.value,
+        start: arg.start,
+        end: arg.end,
+        quote: '`',
+        line: arg.line,
+        rewritable: true,
+      };
+    }
+    if (arg.firstQuasi && /^\.\.?\//.test(arg.firstQuasi)) {
+      return {
+        specifier: arg.firstQuasi,
+        start: arg.start,
+        end: arg.end,
+        quote: '`',
+        line: arg.line,
+        rewritable: false,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Extract all `require(...)` calls AND calls to local bindings created via `createRequire(...)`
+ * (e.g. `const requireFromHere = createRequire(import.meta.url); requireFromHere('../server/...')`).
+ * Uses `tokenizeJS` so comments, regexes, and non-call string literals are never misidentified.
+ *
+ * @param {string} source
+ */
+export function extractRequireAndCreateRequireSpecifiers(source) {
+  const tokens = tokenizeJS(source);
+  const requireCallees = new Set(['require']);
+
+  // Detect `<ident> = createRequire(...)` or `<ident> = <mod>.createRequire(...)`
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.type !== 'ident' || tok.value !== 'createRequire') continue;
+    if (tokens[i + 1]?.type !== 'punct' || tokens[i + 1].value !== '(') continue;
+
+    // Walk back across optional `module.` member chain to `=`
+    let eqIdx = i - 1;
+    while (
+      eqIdx >= 1 &&
+      tokens[eqIdx]?.type === 'punct' &&
+      (tokens[eqIdx].value === '.' || tokens[eqIdx].value === '?.') &&
+      tokens[eqIdx - 1]?.type === 'ident'
+    ) {
+      eqIdx -= 2;
+    }
+    if (tokens[eqIdx]?.type === 'punct' && tokens[eqIdx].value === '=') {
+      const lhs = tokens[eqIdx - 1];
+      if (lhs?.type === 'ident' && !lhs.isPropAccess) {
+        requireCallees.add(lhs.value);
+      }
+    }
+  }
+
+  const results = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.type !== 'ident' || tok.isPropAccess || !requireCallees.has(tok.value)) continue;
+    const next = tokens[i + 1];
+    if (!next || next.type !== 'punct' || next.value !== '(') continue;
+    const argSpec = extractSingleCallStringArg(tokens, i + 1);
+    if (argSpec) {
+      results.push({ ...argSpec, kind: 'require' });
+    }
+  }
+  return results;
+}
+
+/**
+ * Extract all ESM import/export specifiers and require/`createRequire` specifiers from JS/TS/d.ts source.
+ * @param {string} source
+ */
+function extractAllModuleSpecifiers(source) {
+  const combined = [
+    ...extractImportSpecifiers(source),
+    ...extractRequireAndCreateRequireSpecifiers(source),
+  ];
+  const seen = new Set();
+  const deduped = [];
+  for (const item of combined) {
+    const key = `${item.start}:${item.end}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(item);
+  }
+  return deduped;
+}
+
+/**
+ * Rewrite all cross-package relative specifiers inside a single staged source file
+ * to canonical bare `@nulweld/*` package specifiers.
+ *
+ * @param {string} source
+ * @param {{
+ *   sourceAbsFile: string,
+ *   sourcePkg: ReturnType<typeof buildPackageCatalog>['packages'][number],
+ *   catalog: ReturnType<typeof buildPackageCatalog>,
+ * }} context
+ */
+export function rewritePackageSource(source, { sourceAbsFile, sourcePkg, catalog }) {
+  const specs = extractAllModuleSpecifiers(source);
+  const replacements = [];
+  const rewrites = [];
+  const sourceDir = path.dirname(sourceAbsFile);
+
+  for (const entry of specs) {
+    if (entry.rewritable === false) continue;
+    const rawSpec = entry.specifier;
+    if (!rawSpec.startsWith('./') && !rawSpec.startsWith('../')) continue;
+
+    const suffixIdx = rawSpec.search(/[?#]/);
+    const cleanSpec = suffixIdx === -1 ? rawSpec : rawSpec.slice(0, suffixIdx);
+    const suffix = suffixIdx === -1 ? '' : rawSpec.slice(suffixIdx);
+
+    const absTarget = path.resolve(sourceDir, cleanSpec);
+    if (isPathInside(sourcePkg.pkgDir, absTarget)) {
+      continue;
+    }
+
+    const targetPkg = catalog.packages.find((pkg) => isPathInside(pkg.pkgDir, absTarget));
+    if (!targetPkg) {
+      continue;
+    }
+
+    const bareSpec = resolveBarePackageSpecifier(targetPkg, absTarget) + suffix;
+    if (bareSpec !== rawSpec) {
+      replacements.push({
+        start: entry.start,
+        end: entry.end,
+        replacement: `${entry.quote}${bareSpec}${entry.quote}`,
+      });
+      rewrites.push({
+        from: rawSpec,
+        to: bareSpec,
+        line: entry.line,
+        kind: entry.kind,
+      });
+    }
+  }
+
+  return {
+    code: applyTextReplacements(source, replacements),
+    rewrites,
+  };
+}
+
+/**
+ * Recursively copy a file or directory from `srcPath` to `destPath`, keeping all sources
+ * strictly within `pkgDir`.
+ * @param {string} pkgDir
+ * @param {string} srcPath
+ * @param {string} destPath
+ * @param {Array<{ src: string, dest: string }>} copied
+ */
+function copyEntrySafe(pkgDir, srcPath, destPath, copied) {
+  const resolvedSrc = path.resolve(srcPath);
+  if (!isPathInside(pkgDir, resolvedSrc)) {
+    throw new Error(`Refusing to copy path escaping package directory: ${srcPath}`);
+  }
+  const realRoot = fs.realpathSync(pkgDir);
+  const realSrc = fs.realpathSync(resolvedSrc);
+  if (!isPathInside(realRoot, realSrc)) {
+    throw new Error(`Refusing to follow symlink escaping package directory: ${srcPath}`);
+  }
+
+  const stat = fs.statSync(resolvedSrc);
+  if (stat.isDirectory()) {
+    fs.mkdirSync(destPath, { recursive: true });
+    const children = fs
+      .readdirSync(resolvedSrc, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const child of children) {
+      if (SKIP_COPY_NAMES.has(child.name)) continue;
+      copyEntrySafe(pkgDir, path.join(resolvedSrc, child.name), path.join(destPath, child.name), copied);
+    }
+    return;
+  }
+
+  if (stat.isFile()) {
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    fs.copyFileSync(resolvedSrc, destPath);
+    copied.push({ src: resolvedSrc, dest: path.resolve(destPath) });
+  }
+}
+
+/**
+ * Recursively list all files under `dir`.
+ * @param {string} dir
+ * @param {string[]} out
+ * @returns {string[]}
+ */
+function walkFiles(dir, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkFiles(full, out);
+    } else if (entry.isFile()) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+/**
+ * Validate a staged package directory:
+ * 1. Asserts ZERO escaping relative imports/requires in any staged `.js`/`.mjs`/`.cjs`/`.mts`/`.d.ts`/`.d.mts` file.
+ * 2. Asserts every `main`, `types`, `style`, `bin`, and `exports` target exists inside the staged package.
+ *
+ * @param {{ dirName: string, name: string, pkg: any }} pkgEntry
+ * @param {string} stagedPkgDir
+ * @returns {string[]} Validation errors (empty when valid).
+ */
+export function validateStagedPackage(pkgEntry, stagedPkgDir) {
+  const errors = [];
+  const pkgLabel = `${pkgEntry.name} (${pkgEntry.dirName})`;
+  const stagedFiles = walkFiles(stagedPkgDir);
+
+  // 1. Assert zero escaping relative imports/requires across all JS/MJS/DTS files
+  for (const stagedFile of stagedFiles) {
+    if (!REWRITABLE_FILE_RE.test(stagedFile)) continue;
+    const relFile = toPosix(path.relative(stagedPkgDir, stagedFile));
+    const content = fs.readFileSync(stagedFile, 'utf8');
+    const specs = extractAllModuleSpecifiers(content);
+    for (const entry of specs) {
+      const spec = entry.specifier;
+      if (!spec.startsWith('./') && !spec.startsWith('../')) continue;
+      const cleanSpec = spec.split(/[?#]/, 1)[0];
+      const resolved = path.resolve(path.dirname(stagedFile), cleanSpec);
+      if (!isPathInside(stagedPkgDir, resolved)) {
+        errors.push(
+          `${pkgLabel}: escaping relative specifier "${spec}" at ${relFile}:${entry.line}`,
+        );
+      }
+    }
+  }
+
+  // 2. Assert every manifest entrypoint target exists in the staged package
+  const manifestPath = path.join(stagedPkgDir, 'package.json');
+  if (!fs.existsSync(manifestPath)) {
+    errors.push(`${pkgLabel}: missing staged package.json`);
+    return errors;
+  }
+  const stagedPkg = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+
+  const checkTarget = (fieldLabel, targetRel) => {
+    if (typeof targetRel !== 'string' || !targetRel.trim()) {
+      errors.push(`${pkgLabel}: invalid empty ${fieldLabel} target`);
+      return;
+    }
+    const cleanRel = targetRel.trim();
+    const starIdx = cleanRel.indexOf('*');
+    if (starIdx !== -1) {
+      const prefix = cleanRel.slice(0, starIdx);
+      const suffix = cleanRel.slice(starIdx + 1);
+      const prefixDir = path.resolve(stagedPkgDir, prefix.replace(/\/$/, '') || '.');
+      if (!isPathInside(stagedPkgDir, prefixDir) || !fs.existsSync(prefixDir) || !fs.statSync(prefixDir).isDirectory()) {
+        errors.push(`${pkgLabel}: ${fieldLabel} wildcard target "${cleanRel}" directory missing in staged output`);
+        return;
+      }
+      const matching = walkFiles(prefixDir).filter((file) => {
+        const rel = normalizeManifestRel(path.relative(stagedPkgDir, file));
+        return rel.startsWith(normalizeManifestRel(prefix).replace(/\/$/, '')) && rel.endsWith(suffix);
+      });
+      if (matching.length === 0) {
+        errors.push(`${pkgLabel}: ${fieldLabel} wildcard target "${cleanRel}" matched 0 files in staged output`);
+      }
+      return;
+    }
+
+    const absTarget = path.resolve(stagedPkgDir, cleanRel);
+    if (!isPathInside(stagedPkgDir, absTarget)) {
+      errors.push(`${pkgLabel}: ${fieldLabel} target "${cleanRel}" escapes staged package directory`);
+      return;
+    }
+    if (!fs.existsSync(absTarget) || !fs.statSync(absTarget).isFile()) {
+      errors.push(`${pkgLabel}: ${fieldLabel} target "${cleanRel}" does not exist in staged package`);
+    }
+  };
+
+  if (typeof stagedPkg.main === 'string') checkTarget('main', stagedPkg.main);
+  if (typeof stagedPkg.types === 'string') checkTarget('types', stagedPkg.types);
+  if (typeof stagedPkg.style === 'string') checkTarget('style', stagedPkg.style);
+
+  if (typeof stagedPkg.bin === 'string') {
+    checkTarget('bin', stagedPkg.bin);
+  } else if (stagedPkg.bin && typeof stagedPkg.bin === 'object') {
+    for (const [binName, binTarget] of Object.entries(stagedPkg.bin)) {
+      checkTarget(`bin["${binName}"]`, binTarget);
+    }
+  }
+
+  if (typeof stagedPkg.exports === 'string') {
+    checkTarget('exports["."]', stagedPkg.exports);
+  } else if (stagedPkg.exports && typeof stagedPkg.exports === 'object' && !Array.isArray(stagedPkg.exports)) {
+    for (const [subpath, targetNode] of Object.entries(stagedPkg.exports)) {
+      const targets = [];
+      collectExportTargetStrings(targetNode, targets);
+      for (const target of targets) {
+        checkTarget(`exports["${subpath}"]`, target);
+      }
+    }
+  }
+
+  return errors;
+}
+
+/**
+ * Discover, stage, rewrite, and validate all `@nulweld/*` packages for npm publication.
+ *
+ * @param {{
+ *   rootDir?: string,
+ *   outDir?: string,
+ *   silent?: boolean,
+ * }} [options]
+ */
+export function packPackages({
+  rootDir = DEFAULT_ROOT_DIR,
+  outDir = null,
+  silent = false,
+} = {}) {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedOut = path.resolve(outDir || path.join(resolvedRoot, '.nulweld', 'pack'));
+  const catalog = buildPackageCatalog(resolvedRoot);
+
+  if (catalog.packages.length === 0) {
+    throw new Error(`No @nulweld/* packages discovered under ${catalog.packagesDir}`);
+  }
+
+  fs.mkdirSync(resolvedOut, { recursive: true });
+
+  const results = [];
+  const allErrors = [];
+  let totalFiles = 0;
+  let totalRewrites = 0;
+
+  for (const pkgEntry of catalog.packages) {
+    const stagedPkgDir = path.join(resolvedOut, pkgEntry.dirName);
+    fs.rmSync(stagedPkgDir, { recursive: true, force: true });
+    fs.mkdirSync(stagedPkgDir, { recursive: true });
+
+    /** @type {Array<{ src: string, dest: string }>} */
+    const copied = [];
+    const seenDest = new Set();
+
+    const copyAllowlisted = (relEntry) => {
+      const cleaned = toPosix(String(relEntry || '').trim()).replace(/^\.\//, '').replace(/\/+$/, '');
+      if (!cleaned) return;
+      const srcPath = path.resolve(pkgEntry.pkgDir, cleaned);
+      if (!fs.existsSync(srcPath)) {
+        allErrors.push(
+          `${pkgEntry.name} (${pkgEntry.dirName}): allowlisted entry "${relEntry}" does not exist`,
+        );
+        return;
+      }
+      const destPath = path.resolve(stagedPkgDir, cleaned);
+      const beforeCount = copied.length;
+      copyEntrySafe(pkgEntry.pkgDir, srcPath, destPath, copied);
+      for (let idx = beforeCount; idx < copied.length; idx++) {
+        seenDest.add(copied[idx].dest);
+      }
+    };
+
+    // Always include package.json
+    copyAllowlisted('package.json');
+
+    // Always include README.md and LICENSE* if present (standard npm pack behavior)
+    for (const autoFile of ['README.md', 'LICENSE', 'LICENSE.md']) {
+      if (fs.existsSync(path.join(pkgEntry.pkgDir, autoFile))) {
+        copyAllowlisted(autoFile);
+      }
+    }
+
+    // Copy every entry from `package.json`'s `"files"` allowlist
+    if (Array.isArray(pkgEntry.pkg.files)) {
+      for (const fileEntry of pkgEntry.pkg.files) {
+        copyAllowlisted(fileEntry);
+      }
+    }
+
+    // Deduplicate copied files (e.g. README.md listed in both auto-include and "files")
+    const uniqueCopied = [];
+    const uniqueSet = new Set();
+    for (const pair of copied) {
+      if (uniqueSet.has(pair.dest)) continue;
+      uniqueSet.add(pair.dest);
+      uniqueCopied.push(pair);
+    }
+
+    // Rewrite cross-package relative specifiers inside staged JS/MJS/DTS files
+    const pkgRewrites = [];
+    for (const pair of uniqueCopied) {
+      if (!REWRITABLE_FILE_RE.test(pair.dest)) continue;
+      const original = fs.readFileSync(pair.dest, 'utf8');
+      const { code, rewrites } = rewritePackageSource(original, {
+        sourceAbsFile: pair.src,
+        sourcePkg: pkgEntry,
+        catalog,
+      });
+      if (rewrites.length > 0) {
+        fs.writeFileSync(pair.dest, code, 'utf8');
+        const relFile = toPosix(path.relative(stagedPkgDir, pair.dest));
+        for (const rw of rewrites) {
+          pkgRewrites.push({ file: relFile, ...rw });
+        }
+      }
+    }
+
+    // Validate staged package
+    const pkgErrors = validateStagedPackage(pkgEntry, stagedPkgDir);
+    allErrors.push(...pkgErrors);
+
+    totalFiles += uniqueCopied.length;
+    totalRewrites += pkgRewrites.length;
+
+    results.push({
+      dirName: pkgEntry.dirName,
+      name: pkgEntry.name,
+      version: pkgEntry.pkg.version,
+      outDir: stagedPkgDir,
+      fileCount: uniqueCopied.length,
+      rewriteCount: pkgRewrites.length,
+      rewrites: pkgRewrites,
+      errors: pkgErrors,
+    });
+  }
+
+  if (allErrors.length > 0) {
+    throw new Error(
+      `Package staging validation failed with ${allErrors.length} error(s):\n  - ${allErrors.join('\n  - ')}`,
+    );
+  }
+
+  if (!silent) {
+    console.log(`\nStaged ${results.length} @nulweld/* packages into ${resolvedOut}:\n`);
+    for (const r of results) {
+      console.log(
+        `  OK  ${r.name.padEnd(20)} (${r.dirName.padEnd(8)})  ${String(r.fileCount).padStart(3)} files  ${String(r.rewriteCount).padStart(3)} rewritten imports`,
+      );
+    }
+    console.log(`\nTotal: ${results.length} packages, ${totalFiles} files, ${totalRewrites} rewritten imports (0 escaping relative imports).\n`);
+  }
+
+  return {
+    ok: true,
+    rootDir: resolvedRoot,
+    outDir: resolvedOut,
+    packages: results,
+    totalFiles,
+    totalRewrites,
+  };
+}
+
+function parseCliArgs(argv) {
+  const opts = { rootDir: DEFAULT_ROOT_DIR, outDir: null, silent: false, help: false };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') {
+      opts.help = true;
+    } else if (arg === '--silent' || arg === '-s') {
+      opts.silent = true;
+    } else if (arg === '--out' && argv[i + 1]) {
+      opts.outDir = path.resolve(process.cwd(), argv[++i]);
+    } else if (arg.startsWith('--out=')) {
+      opts.outDir = path.resolve(process.cwd(), arg.slice('--out='.length));
+    } else if (arg === '--root' && argv[i + 1]) {
+      opts.rootDir = path.resolve(process.cwd(), argv[++i]);
+    } else if (arg.startsWith('--root=')) {
+      opts.rootDir = path.resolve(process.cwd(), arg.slice('--root='.length));
+    }
+  }
+  return opts;
+}
+
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  const invokedPath = path.resolve(process.argv[1]);
+  try {
+    const realSelf = fs.realpathSync(selfPath);
+    const realInvoked = fs.realpathSync(invokedPath);
+    return process.platform === 'win32'
+      ? realSelf.toLowerCase() === realInvoked.toLowerCase()
+      : realSelf === realInvoked;
+  } catch {
+    return import.meta.url === pathToFileURL(invokedPath).href;
+  }
+}
+
+if (isExecutedDirectly()) {
+  const opts = parseCliArgs(process.argv.slice(2));
+  if (opts.help) {
+    console.log('Usage: node scripts/pack-packages.mjs [--out <dir>] [--root <dir>] [--silent]');
+    process.exit(0);
+  }
+  try {
+    packPackages(opts);
+  } catch (err) {
+    console.error(`\nError: ${err?.message || err}\n`);
+    process.exit(1);
+  }
+}

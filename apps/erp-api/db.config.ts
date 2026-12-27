@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DataSource, type DataSourceOptions } from '@nulweld/orm';
 import { DEMO_ENTITIES } from './entities.ts';
+import { isProductionPosture } from './env.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -51,7 +52,7 @@ export function createDbOptions(opts: DemoDbOptions = {}): DataSourceOptions {
     foreignKeys: true,
     busyTimeoutMs: 5000,
     entities: DEMO_ENTITIES,
-    synchronize: opts.synchronize ?? (process.env.NODE_ENV !== 'production'),
+    synchronize: opts.synchronize ?? !isProductionPosture(),
     logging: opts.logging ?? false,
   };
 }

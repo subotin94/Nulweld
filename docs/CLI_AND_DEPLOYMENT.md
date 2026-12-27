@@ -8,19 +8,48 @@
 
 Invoke via `node packages/cli/nulweld.mjs <command>` inside this repository, or `npx nulweld <command>` in a consumer project.
 
-### `init` — Interactive & Non-Interactive Project Scaffolder
+### `init` — Interactive & Non-Interactive Workspace Scaffolder
 
 ```bash
 node packages/cli/nulweld.mjs init [dir] \
-  [--template frontend|fullstack] \
+  [--preset fullstack|frontend|backend|empty] \
   [--render ssr|spa|api-only] \
   [--name <pkg>] \
+  [--scope <scope>] \
   [--yes] \
   [--force]
 ```
 
-- When invoked in an interactive TTY without `--yes` and missing `[dir]`, `--template`, or fullstack `--render`, launches a zero-dependency readline wizard (`promptInitOptions`).
-- `--render ssr|spa|api-only` selects the full-stack hosting & rendering mode (and infers `--template fullstack` if `--template` is omitted).
+- When invoked in an interactive TTY without `--yes` and missing `[dir]`, `--preset`, or fullstack `--render`, launches a zero-dependency readline wizard (`promptInitOptions`).
+- `--render ssr|spa|api-only` selects the full-stack hosting & rendering mode (and infers `--preset fullstack` if `--preset` is omitted).
+
+---
+
+### Workspace Commands (`generate|g`, `run`, `run-many`, `affected`, `graph`, `show`, `lint`, `reset`)
+
+```bash
+node packages/cli/nulweld.mjs generate|g app <name> [--type frontend|backend|fullstack] [--render spa|ssr|api-only] [--scope <tag>] [--port 4200] [--api-port 3000]
+node packages/cli/nulweld.mjs generate|g lib <name> [--runtime isomorphic|browser|node] [--scope <tag>] [--import-path <alias>]
+node packages/cli/nulweld.mjs run <project>:<target> [--skip-cache] [--parallel N]
+node packages/cli/nulweld.mjs run-many -t <build|test|lint|audit> [--projects a,b] [--exclude c] [--parallel N] [--skip-cache]
+node packages/cli/nulweld.mjs affected -t <build|test|lint|audit> [--base main] [--head HEAD] [--parallel N] [--skip-cache]
+node packages/cli/nulweld.mjs graph [--format text|json|mermaid|html] [--out <file>]
+node packages/cli/nulweld.mjs show projects [--affected] [--type app|lib] [--json]
+node packages/cli/nulweld.mjs show project <name> [--json]
+node packages/cli/nulweld.mjs lint [project] [--skip-cache]
+node packages/cli/nulweld.mjs reset
+```
+
+| Command | Behavior |
+| --- | --- |
+| `generate\|g app\|lib <name>` | Scaffolds a new workspace app under `apps/<name>` or shared library under `libs/<name>`, configuring `project.json`, `tsconfig.json` path mappings, and boundary tags. |
+| `run <project>:<target>` | Runs a single project target (`build`, `test`, `lint`, `audit`, `dev`, `server`) with topological dependency execution and `.nulweld/cache` caching. |
+| `run-many -t <target>` | Executes a target across multiple (or all) workspace projects in parallel respecting project graph dependencies. |
+| `affected -t <target>` | Computes git-changed projects (and transitive dependents) between `--base` and `--head` and runs `<target>` only on affected projects. |
+| `graph` | Prints or exports (`text`, `json`, `mermaid`, `html`) the workspace project dependency graph. |
+| `show projects` / `show project <name>` | Lists workspace projects (optionally filtered by `--affected` or `--type app\|lib`) or inspects one project's resolved configuration. |
+| `lint [project]` | Enforces workspace module boundaries, runtime containment, and theme-token rules across all projects or a single project. |
+| `reset` | Clears the local `.nulweld/cache` computation cache. |
 
 ---
 
@@ -128,13 +157,14 @@ export default new DataSource({
 
 ---
 
-### `add`, `test` & `audit`
+### `add`, `test`, `audit` & `pack:packages`
 
 | Command | Behavior |
 | --- | --- |
 | `node packages/cli/nulweld.mjs add <pathOrHttpsUrl> --as <specifier> [--dir .]` | Vendors a local folder/file or HTTPS ESM module into `<dir>/vendor/<safeName>/`, strips any source `package.json`/lockfiles, writes SHA-256 integrity hashes to `nulweld.lock.json`, and updates `nulweld.json` import map. Executes **zero** install scripts. |
-| `node packages/cli/nulweld.mjs test [filter]` | Recursively discovers `tests/**/*.test.mjs` cross-platform and runs them with `node --test`. Pass an optional case-insensitive path substring `filter` (e.g. `node packages/cli/nulweld.mjs test orm`). |
-| `node packages/cli/nulweld.mjs audit [dir=.]` | Fails non-zero if any `package.json` declares external `dependencies`/`devDependencies`/`optionalDependencies`/`bundledDependencies` or lifecycle install scripts (`preinstall`/`install`/`postinstall`/`prepare`), if any `node_modules/` or npm/yarn/pnpm/bun lockfile exists, if any browser-only file imports `node:*`, or if any unmapped bare specifier or remote URL is imported. |
+| `node packages/cli/nulweld.mjs test [project\|filter]` | Discovers root `tests/**/*.test.mjs` and collocated `apps/*` / `libs/*` `*.test.ts` (and `*.spec.*`) test files cross-platform, preloads `@nulweld/server/register` automatically for TypeScript decorator/SSR/workspace-alias support, and runs them with `node --test`. Pass a project name (e.g. `erp-shared`) or case-insensitive path substring `filter` (e.g. `orm`). |
+| `node packages/cli/nulweld.mjs audit [project\|dir=.]` | Fails non-zero if any `package.json` declares external `dependencies`/`devDependencies`/`optionalDependencies`/`bundledDependencies` or lifecycle install scripts (`preinstall`/`install`/`postinstall`/`prepare`), if any `node_modules/` or npm/yarn/pnpm/bun lockfile exists, if any browser-only file imports `node:*`, if workspace boundary rules are violated, or if any unmapped bare specifier or remote URL is imported. |
+| `npm run pack:packages` (`node scripts/pack-packages.mjs [--out .nulweld/pack]`) | Stages all 12 publishable `@nulweld/*` packages from `packages/*/` using their `package.json` `"files"` allowlists, rewrites all cross-package relative specifiers into canonical bare `@nulweld/*` specifiers, and validates zero escaping relative imports and complete manifest target coverage. |
 
 ---
 
@@ -214,7 +244,7 @@ COPY packages ./packages
 USER node
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- http://127.0.0.1:8080/health/ready || exit 1
-CMD ["node", "dist/server/main.js"]
+CMD ["node", "dist/apps/erp-api/server/main.js"]
 ```
 
 ---

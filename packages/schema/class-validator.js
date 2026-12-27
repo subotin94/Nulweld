@@ -8,6 +8,8 @@
 
 import {
   BaseSchema,
+  NullableSchema,
+  OptionalSchema,
   PARSE_FAIL,
   cloneMeta,
   createChildContext,
@@ -296,6 +298,10 @@ function isValidEmail(val) {
   return EMAIL_RE.test(val);
 }
 
+const URL_UNSAFE_CHARS_RE = /[\s\x00-\x1f\x7f]/;
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const HOST_PORT_RE = /^(?:localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+):\d+(?:[/?#]|$)/i;
+
 /**
  * Safe URL validator defaulting to `http:` / `https:` (blocking `javascript:`, `data:`, `file:`).
  * @param {string} val
@@ -303,6 +309,9 @@ function isValidEmail(val) {
  * @returns {boolean}
  */
 function isValidSafeUrl(val, opts = {}) {
+  if (typeof val !== 'string' || val.length === 0 || URL_UNSAFE_CHARS_RE.test(val)) {
+    return false;
+  }
   const allowedProtocols = Array.isArray(opts.protocols) && opts.protocols.length > 0
     ? opts.protocols.map((p) => {
         const lower = String(p).toLowerCase();
@@ -310,20 +319,37 @@ function isValidSafeUrl(val, opts = {}) {
       })
     : ['http:', 'https:'];
 
+  const hasExplicitScheme = URL_SCHEME_RE.test(val) && !HOST_PORT_RE.test(val);
+  let candidate = val;
+  if (!hasExplicitScheme) {
+    if (opts.require_protocol !== false) {
+      return false;
+    }
+    if (val.startsWith('/') || val.startsWith('\\')) {
+      return false;
+    }
+    candidate = 'http://' + val;
+  }
+
   let parsed;
   try {
-    parsed = new URL(val);
+    parsed = new URL(candidate);
   } catch {
     return false;
   }
-  if (!allowedProtocols.includes(parsed.protocol.toLowerCase())) {
+  const proto = parsed.protocol.toLowerCase();
+  if (hasExplicitScheme && !allowedProtocols.includes(proto)) {
     return false;
   }
-  if (opts.require_tld === true && !parsed.hostname.includes('.')) {
+  if ((proto === 'http:' || proto === 'https:') && !parsed.hostname) {
     return false;
   }
-  if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.hostname) {
-    return false;
+  if (opts.require_tld === true) {
+    const host = parsed.hostname.endsWith('.') ? parsed.hostname.slice(0, -1) : parsed.hostname;
+    const parts = host.split('.');
+    if (parts.length < 2 || parts.some((p) => p.length === 0) || parts[parts.length - 1].length < 2) {
+      return false;
+    }
   }
   return true;
 }
@@ -1500,8 +1526,13 @@ function convertWithTypeCtor(TypeCtor, val, opts, depth, path) {
     return val;
   }
   if (typeof TypeCtor === 'function' && isDtoOrPlainObject(val)) {
-    if (val instanceof TypeCtor) return val;
-    return plainToInstanceInternal(TypeCtor, val, opts, depth + 1, path);
+    if (val instanceof TypeCtor || opts.skipNestedDtoHydration) return val;
+    const childOpts = {
+      whitelist: opts.whitelist,
+      forbidNonWhitelisted: opts.forbidNonWhitelisted,
+      groups: opts.groups,
+    };
+    return plainToInstanceInternal(TypeCtor, val, childOpts, depth + 1, path);
   }
   return val;
 }
@@ -1629,8 +1660,12 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
 
     let val = sourceKey !== null ? safePlain[sourceKey] : /** @type {any} */ (instance)[propName];
 
-    // Apply @Default when undefined
-    if (val === undefined && pm.hasDefault) {
+    const isPartialProp = Boolean(
+      opts.partial || (opts.partialProperties instanceof Set && opts.partialProperties.has(propName)),
+    );
+
+    // Apply @Default when undefined (skipped for omitted properties in partial mode)
+    if (val === undefined && pm.hasDefault && !isPartialProp) {
       val =
         typeof pm.defaultValue === 'function'
           ? /** @type {() => unknown} */ (pm.defaultValue)()
@@ -1885,6 +1920,8 @@ function validateInstanceInternal(instance, opts, seen, depth) {
     const activeGroups = opts.groups;
     const skipMissing = Boolean(opts.skipMissingProperties);
     const partialMode = Boolean(opts.partial);
+    const partialProps = opts.partialProperties instanceof Set ? opts.partialProperties : null;
+    const requiredProps = opts.requiredProperties instanceof Set ? opts.requiredProperties : null;
     const stopAtFirst = Boolean(opts.stopAtFirstError);
     const allowedProps = opts.allowedProperties instanceof Set ? opts.allowedProperties : null;
     const extraKeys = opts.extraKeys instanceof Set ? opts.extraKeys : null;
@@ -1892,7 +1929,7 @@ function validateInstanceInternal(instance, opts, seen, depth) {
       ? resolved.propertyNames.filter((p) => allowedProps.has(p))
       : resolved.propertyNames;
 
-    if (opts.whitelist || opts.forbidNonWhitelisted) {
+    if (!opts.skipRootWhitelistCheck && (opts.whitelist || opts.forbidNonWhitelisted)) {
       const allowed = new Set(dtoPropList);
       if (extraKeys) {
         for (const ek of extraKeys) allowed.add(ek);
@@ -1920,6 +1957,54 @@ function validateInstanceInternal(instance, opts, seen, depth) {
       whitelist: Boolean(opts.whitelist && !opts.forbidNonWhitelisted),
       forbidNonWhitelisted: false,
       groups: activeGroups,
+      skipNestedDtoHydration: true,
+    };
+
+    const childValidateOpts = {
+      groups: activeGroups,
+      skipMissingProperties: opts.skipMissingProperties,
+      whitelist: opts.whitelist,
+      forbidNonWhitelisted: opts.forbidNonWhitelisted,
+      stopAtFirstError: opts.stopAtFirstError,
+    };
+
+    /**
+     * Scans a nested plain object for own forbidden prototype-pollution keys and,
+     * when `whitelist` is enabled without `forbidNonWhitelisted`, strips non-whitelisted keys in place.
+     * @param {any} rawObj
+     * @param {Function} ExpectedCtor
+     * @returns {ClassValidationError[]}
+     */
+    const inspectNestedPlainObject = (rawObj, ExpectedCtor) => {
+      /** @type {ClassValidationError[]} */
+      const forbiddenErrors = [];
+      for (const k of Object.getOwnPropertyNames(rawObj)) {
+        if (isForbiddenKey(k)) {
+          forbiddenErrors.push(
+            new ClassValidationError({
+              target: rawObj,
+              property: k,
+              value: rawObj[k],
+              constraints: { forbidden_key: `Forbidden property key "${k}" is not allowed` },
+            }),
+          );
+        }
+      }
+      if (opts.whitelist && !opts.forbidNonWhitelisted) {
+        const childResolved = getResolvedClassMeta(ExpectedCtor);
+        const childAllowed = new Set(childResolved.propertyNames);
+        for (const p of childResolved.propertyNames) {
+          const alias = childResolved.properties[p]?.exposeName;
+          if (alias) childAllowed.add(alias);
+        }
+        for (const k of Object.keys(rawObj)) {
+          if (isForbiddenKey(k)) continue;
+          if (!childAllowed.has(k)) {
+            delete rawObj[k];
+          }
+        }
+      }
+      return forbiddenErrors;
     };
 
     for (const propName of dtoPropList) {
@@ -1939,8 +2024,15 @@ function validateInstanceInternal(instance, opts, seen, depth) {
           ? pm.nullableEntries.some((e) => matchesGroups(e.groups, e.always, activeGroups))
           : pm.nullable;
 
+      const isPartialProp = Boolean(partialMode || (partialProps && partialProps.has(propName)));
+      const isForcedRequired = Boolean(requiredProps && requiredProps.has(propName));
+
       // Skip validation when partial / optional / nullable / skipMissingProperties
-      if (value === undefined && (partialMode || (!isDefinedActive && (isOptionalActive || skipMissing)))) {
+      if (
+        value === undefined &&
+        !isForcedRequired &&
+        (isPartialProp || (!isDefinedActive && (isOptionalActive || skipMissing)))
+      ) {
         continue;
       }
       if (value === null && !isDefinedActive && isNullableActive) {
@@ -2012,11 +2104,15 @@ function validateInstanceInternal(instance, opts, seen, depth) {
                 );
                 continue;
               }
-              const targetElem =
-                ExpectedCtor && isDtoClass(ExpectedCtor) && !(elem instanceof ExpectedCtor)
-                  ? plainToInstanceInternal(ExpectedCtor, elem, nestedHydrateOpts, depth + 1)
-                  : elem;
-              const elemErrors = validateInstanceInternal(targetElem, opts, seen, depth + 1);
+              const needsHydrate = Boolean(ExpectedCtor && isDtoClass(ExpectedCtor) && !(elem instanceof ExpectedCtor));
+              const forbiddenErrors = needsHydrate ? inspectNestedPlainObject(elem, ExpectedCtor) : [];
+              const targetElem = needsHydrate
+                ? plainToInstanceInternal(ExpectedCtor, elem, nestedHydrateOpts, depth + 1)
+                : elem;
+              const elemErrors = [
+                ...forbiddenErrors,
+                ...validateInstanceInternal(targetElem, childValidateOpts, seen, depth + 1),
+              ];
               if (elemErrors.length > 0) {
                 children.push(
                   new ClassValidationError({
@@ -2036,16 +2132,24 @@ function validateInstanceInternal(instance, opts, seen, depth) {
                 ? vn.message
                 : `nested property ${propName} must be an object`;
           } else {
-            const targetObj =
-              ExpectedCtor && isDtoClass(ExpectedCtor) && !(value instanceof ExpectedCtor)
-                ? plainToInstanceInternal(ExpectedCtor, value, nestedHydrateOpts, depth + 1)
-                : value;
-            const nestedErrors = validateInstanceInternal(targetObj, opts, seen, depth + 1);
+            const needsHydrate = Boolean(ExpectedCtor && isDtoClass(ExpectedCtor) && !(value instanceof ExpectedCtor));
+            const forbiddenErrors = needsHydrate ? inspectNestedPlainObject(value, ExpectedCtor) : [];
+            const targetObj = needsHydrate
+              ? plainToInstanceInternal(ExpectedCtor, value, nestedHydrateOpts, depth + 1)
+              : value;
+            for (const fe of forbiddenErrors) {
+              children.push(fe);
+            }
+            const nestedErrors = validateInstanceInternal(targetObj, childValidateOpts, seen, depth + 1);
             for (const ne of nestedErrors) {
               children.push(ne);
             }
           }
         }
+      }
+
+      if (value === undefined && isForcedRequired && Object.keys(constraints).length === 0 && children.length === 0) {
+        constraints.isDefined = `${propName} should not be undefined`;
       }
 
       if (Object.keys(constraints).length > 0 || children.length > 0) {
@@ -2242,7 +2346,8 @@ function buildFieldSchema(pm, building, compileOpts = {}) {
       let maxDecimalPlaces;
       for (const r of relevant) {
         if (r.kind === 'isNumber') {
-          if (!r.meta?.allowInfinity) num = /** @type {NumberSchema} */ (num).finite();
+          if (r.meta?.allowInfinity) num = /** @type {NumberSchema} */ (num).allowInfinity();
+          else num = /** @type {NumberSchema} */ (num).finite();
           if (typeof r.meta?.maxDecimalPlaces === 'number') {
             maxDecimalPlaces =
               maxDecimalPlaces === undefined
@@ -2331,8 +2436,50 @@ function buildFieldSchema(pm, building, compileOpts = {}) {
 }
 
 /**
+ * Normalizes a `keys` argument accepted as either `readonly string[]` or `Record<string, boolean>`.
+ * @param {readonly string[] | Record<string, boolean>} keysOrMask
+ * @returns {Set<string>}
+ */
+function normalizeClassKeySelection(keysOrMask) {
+  /** @type {Set<string>} */
+  const selected = new Set();
+  if (Array.isArray(keysOrMask)) {
+    for (const key of keysOrMask) {
+      if (typeof key === 'string') selected.add(key);
+    }
+    return selected;
+  }
+  if (keysOrMask && typeof keysOrMask === 'object') {
+    const mask = /** @type {Record<string, boolean>} */ (keysOrMask);
+    for (const key of Object.keys(mask)) {
+      if (mask[key] === true) selected.add(key);
+    }
+    return selected;
+  }
+  throw new TypeError('Expected an array of keys or a { [key]: true } mask object');
+}
+
+/**
+ * Recursively removes `OptionalSchema` wrappers, including through `NullableSchema`.
+ * @param {BaseSchema<any, any>} schema
+ * @returns {BaseSchema<any, any>}
+ */
+function unwrapClassOptional(schema) {
+  if (schema instanceof OptionalSchema) {
+    return unwrapClassOptional(schema.unwrap());
+  }
+  if (schema instanceof NullableSchema) {
+    const inner = unwrapClassOptional(schema.unwrap());
+    return inner === schema.unwrap()
+      ? schema
+      : new NullableSchema(inner, cloneMeta(schema._meta));
+  }
+  return schema;
+}
+
+/**
  * `ObjectSchema` subclass bound to a decorated DTO class.
- * - `instanceof ObjectSchema === true` (100% compatible with `~standard`, `toJsonSchema()`, `describeSchema()`, `.strict()`, `.strip()`, `.passthrough()`, `.pick()`, `.omit()`, `.partial()`).
+ * - `instanceof ObjectSchema === true` (100% compatible with `~standard`, `toJsonSchema()`, `describeSchema()`, `.strict()`, `.strip()`, `.passthrough()`, `.pick()`, `.omit()`, `.partial()`, `.required()`).
  * - `parse()` / `safeParse()` runs `plainToInstance()` + `validateSync()` and returns a genuine `instanceof DtoClass`.
  *
  * @template T
@@ -2347,6 +2494,8 @@ export class ClassObjectSchema extends ObjectSchema {
    *   explicitUnknownKeys?: boolean,
    *   groups?: readonly string[],
    *   partial?: boolean,
+   *   partialProps?: ReadonlySet<string> | null,
+   *   requiredProps?: ReadonlySet<string> | null,
    *   allowedDtoProps?: ReadonlySet<string> | null,
    *   extraShape?: Record<string, BaseSchema<any, any>> | null,
    *   meta?: import('./base.js').SchemaMeta,
@@ -2361,6 +2510,10 @@ export class ClassObjectSchema extends ObjectSchema {
     /** @type {boolean} */
     this._partial = Boolean(opts.partial);
     /** @type {Set<string> | null} */
+    this._partialProps = opts.partialProps ? new Set(opts.partialProps) : null;
+    /** @type {Set<string> | null} */
+    this._requiredProps = opts.requiredProps ? new Set(opts.requiredProps) : null;
+    /** @type {Set<string> | null} */
     this._allowedDtoProps = opts.allowedDtoProps ? new Set(opts.allowedDtoProps) : null;
     /** @type {Record<string, BaseSchema<any, any>> | null} */
     this._extraShape = opts.extraShape ? { ...opts.extraShape } : null;
@@ -2372,7 +2525,9 @@ export class ClassObjectSchema extends ObjectSchema {
       unknownKeys: overrides.unknownKeys ?? this._unknownKeys,
       explicitUnknownKeys: overrides.explicitUnknownKeys ?? this._explicitUnknownKeys,
       groups: this._groups,
-      partial: overrides.partial ?? this._partial,
+      partial: overrides.partial !== undefined ? overrides.partial : this._partial,
+      partialProps: overrides.partialProps !== undefined ? overrides.partialProps : this._partialProps,
+      requiredProps: overrides.requiredProps !== undefined ? overrides.requiredProps : this._requiredProps,
       allowedDtoProps:
         overrides.allowedDtoProps !== undefined ? overrides.allowedDtoProps : this._allowedDtoProps,
       extraShape: overrides.extraShape !== undefined ? overrides.extraShape : this._extraShape,
@@ -2400,22 +2555,128 @@ export class ClassObjectSchema extends ObjectSchema {
     return this._derive(this.shape, { unknownKeys: 'passthrough', explicitUnknownKeys: true });
   }
 
-  /** @override */
-  partial() {
+  /**
+   * @override
+   * @param {readonly string[] | Record<string, boolean>} [keysOrMask]
+   */
+  partial(keysOrMask) {
+    const selected = keysOrMask !== undefined ? normalizeClassKeySelection(keysOrMask) : null;
+    const resolved = getResolvedClassMeta(this.dtoClass);
+    const currentDtoProps = this._allowedDtoProps ?? new Set(resolved.propertyNames);
+
+    /** @type {Set<string>} */
+    const nextPartialProps = new Set(this._partial ? currentDtoProps : (this._partialProps ?? []));
+    /** @type {Set<string> | null} */
+    const nextRequiredProps = this._requiredProps ? new Set(this._requiredProps) : null;
+
+    if (selected === null) {
+      for (const p of currentDtoProps) {
+        nextPartialProps.add(p);
+      }
+      if (nextRequiredProps) nextRequiredProps.clear();
+    } else {
+      for (const p of currentDtoProps) {
+        const alias = resolved.properties[p]?.exposeName;
+        if (selected.has(p) || (alias && selected.has(alias))) {
+          nextPartialProps.add(p);
+          nextRequiredProps?.delete(p);
+        }
+      }
+    }
+
     /** @type {Record<string, BaseSchema<any, any>>} */
     const nextShape = {};
     for (const key of Object.keys(this.shape)) {
-      defineSafeProperty(nextShape, key, this.shape[key].optional());
+      const field = this.shape[key];
+      const shouldWrap = selected === null || selected.has(key);
+      defineSafeProperty(
+        nextShape,
+        key,
+        shouldWrap && !(field instanceof OptionalSchema) ? field.optional() : field,
+      );
     }
+
     /** @type {Record<string, BaseSchema<any, any>> | null} */
     let nextExtra = null;
     if (this._extraShape) {
       nextExtra = {};
       for (const key of Object.keys(this._extraShape)) {
-        defineSafeProperty(nextExtra, key, this._extraShape[key].optional());
+        const field = this._extraShape[key];
+        const shouldWrap = selected === null || selected.has(key);
+        defineSafeProperty(
+          nextExtra,
+          key,
+          shouldWrap && !(field instanceof OptionalSchema) ? field.optional() : field,
+        );
       }
     }
-    return this._derive(nextShape, { partial: true, extraShape: nextExtra });
+
+    return this._derive(nextShape, {
+      partial: selected === null ? true : this._partial,
+      partialProps: nextPartialProps.size > 0 ? nextPartialProps : null,
+      requiredProps: nextRequiredProps && nextRequiredProps.size > 0 ? nextRequiredProps : null,
+      extraShape: nextExtra,
+    });
+  }
+
+  /**
+   * @override
+   * @param {readonly string[] | Record<string, boolean>} [keysOrMask]
+   */
+  required(keysOrMask) {
+    const selected = keysOrMask !== undefined ? normalizeClassKeySelection(keysOrMask) : null;
+    const resolved = getResolvedClassMeta(this.dtoClass);
+    const currentDtoProps = this._allowedDtoProps ?? new Set(resolved.propertyNames);
+
+    /** @type {Set<string>} */
+    const nextPartialProps = new Set(this._partial ? currentDtoProps : (this._partialProps ?? []));
+    /** @type {Set<string>} */
+    const nextRequiredProps = new Set(this._requiredProps ?? []);
+
+    if (selected === null) {
+      nextPartialProps.clear();
+      for (const p of currentDtoProps) {
+        nextRequiredProps.add(p);
+      }
+    } else {
+      for (const p of currentDtoProps) {
+        const alias = resolved.properties[p]?.exposeName;
+        if (selected.has(p) || (alias && selected.has(alias))) {
+          nextPartialProps.delete(p);
+          nextRequiredProps.add(p);
+        }
+      }
+    }
+
+    /** @type {Record<string, BaseSchema<any, any>>} */
+    const nextShape = {};
+    for (const key of Object.keys(this.shape)) {
+      let field = this.shape[key];
+      if (selected === null || selected.has(key)) {
+        field = unwrapClassOptional(field);
+      }
+      defineSafeProperty(nextShape, key, field);
+    }
+
+    /** @type {Record<string, BaseSchema<any, any>> | null} */
+    let nextExtra = null;
+    if (this._extraShape) {
+      nextExtra = {};
+      for (const key of Object.keys(this._extraShape)) {
+        let field = this._extraShape[key];
+        if (selected === null || selected.has(key)) {
+          field = unwrapClassOptional(field);
+        }
+        defineSafeProperty(nextExtra, key, field);
+      }
+    }
+
+    return this._derive(nextShape, {
+      partial: false,
+      partialProps: nextPartialProps.size > 0 ? nextPartialProps : null,
+      requiredProps: nextRequiredProps.size > 0 ? nextRequiredProps : null,
+      extraShape: nextExtra,
+    });
   }
 
   /**
@@ -2423,9 +2684,7 @@ export class ClassObjectSchema extends ObjectSchema {
    * @param {readonly string[] | Record<string, boolean>} keysOrMask
    */
   pick(keysOrMask) {
-    const selected = Array.isArray(keysOrMask)
-      ? new Set(keysOrMask)
-      : new Set(Object.keys(keysOrMask || {}).filter((k) => Boolean(/** @type {any} */ (keysOrMask)[k])));
+    const selected = normalizeClassKeySelection(keysOrMask);
     const resolved = getResolvedClassMeta(this.dtoClass);
     const currentDtoProps = this._allowedDtoProps ?? new Set(resolved.propertyNames);
     /** @type {Set<string>} */
@@ -2435,6 +2694,18 @@ export class ClassObjectSchema extends ObjectSchema {
       if (selected.has(p) || (alias && selected.has(alias))) {
         nextDtoProps.add(p);
       }
+    }
+    /** @type {Set<string> | null} */
+    let nextPartialProps = null;
+    if (this._partialProps) {
+      const filtered = new Set([...this._partialProps].filter((p) => nextDtoProps.has(p)));
+      if (filtered.size > 0) nextPartialProps = filtered;
+    }
+    /** @type {Set<string> | null} */
+    let nextRequiredProps = null;
+    if (this._requiredProps) {
+      const filtered = new Set([...this._requiredProps].filter((p) => nextDtoProps.has(p)));
+      if (filtered.size > 0) nextRequiredProps = filtered;
     }
     /** @type {Record<string, BaseSchema<any, any>>} */
     const nextShape = {};
@@ -2451,7 +2722,12 @@ export class ClassObjectSchema extends ObjectSchema {
         }
       }
     }
-    return this._derive(nextShape, { allowedDtoProps: nextDtoProps, extraShape: nextExtra });
+    return this._derive(nextShape, {
+      allowedDtoProps: nextDtoProps,
+      partialProps: nextPartialProps,
+      requiredProps: nextRequiredProps,
+      extraShape: nextExtra,
+    });
   }
 
   /**
@@ -2459,9 +2735,7 @@ export class ClassObjectSchema extends ObjectSchema {
    * @param {readonly string[] | Record<string, boolean>} keysOrMask
    */
   omit(keysOrMask) {
-    const omitted = Array.isArray(keysOrMask)
-      ? new Set(keysOrMask)
-      : new Set(Object.keys(keysOrMask || {}).filter((k) => Boolean(/** @type {any} */ (keysOrMask)[k])));
+    const omitted = normalizeClassKeySelection(keysOrMask);
     const resolved = getResolvedClassMeta(this.dtoClass);
     const currentDtoProps = this._allowedDtoProps ?? new Set(resolved.propertyNames);
     /** @type {Set<string>} */
@@ -2471,6 +2745,18 @@ export class ClassObjectSchema extends ObjectSchema {
       if (!omitted.has(p) && !(alias && omitted.has(alias))) {
         nextDtoProps.add(p);
       }
+    }
+    /** @type {Set<string> | null} */
+    let nextPartialProps = null;
+    if (this._partialProps) {
+      const filtered = new Set([...this._partialProps].filter((p) => nextDtoProps.has(p)));
+      if (filtered.size > 0) nextPartialProps = filtered;
+    }
+    /** @type {Set<string> | null} */
+    let nextRequiredProps = null;
+    if (this._requiredProps) {
+      const filtered = new Set([...this._requiredProps].filter((p) => nextDtoProps.has(p)));
+      if (filtered.size > 0) nextRequiredProps = filtered;
     }
     /** @type {Record<string, BaseSchema<any, any>>} */
     const nextShape = {};
@@ -2487,7 +2773,12 @@ export class ClassObjectSchema extends ObjectSchema {
         }
       }
     }
-    return this._derive(nextShape, { allowedDtoProps: nextDtoProps, extraShape: nextExtra });
+    return this._derive(nextShape, {
+      allowedDtoProps: nextDtoProps,
+      partialProps: nextPartialProps,
+      requiredProps: nextRequiredProps,
+      extraShape: nextExtra,
+    });
   }
 
   /**
@@ -2500,6 +2791,10 @@ export class ClassObjectSchema extends ObjectSchema {
     }
     const resolved = getResolvedClassMeta(this.dtoClass);
     const currentDtoProps = new Set(this._allowedDtoProps ?? resolved.propertyNames);
+    /** @type {Set<string> | null} */
+    const nextPartialProps = this._partialProps ? new Set(this._partialProps) : null;
+    /** @type {Set<string> | null} */
+    const nextRequiredProps = this._requiredProps ? new Set(this._requiredProps) : null;
     /** @type {Record<string, BaseSchema<any, any>>} */
     const nextShape = { ...this.shape };
     /** @type {Record<string, BaseSchema<any, any>>} */
@@ -2512,8 +2807,15 @@ export class ClassObjectSchema extends ObjectSchema {
       defineSafeProperty(nextExtra, key, extraShape[key]);
       // Overridden DTO keys are validated via `extraShape` instead of the base DTO rule
       currentDtoProps.delete(key);
+      nextPartialProps?.delete(key);
+      nextRequiredProps?.delete(key);
     }
-    return this._derive(nextShape, { allowedDtoProps: currentDtoProps, extraShape: nextExtra });
+    return this._derive(nextShape, {
+      allowedDtoProps: currentDtoProps,
+      partialProps: nextPartialProps && nextPartialProps.size > 0 ? nextPartialProps : null,
+      requiredProps: nextRequiredProps && nextRequiredProps.size > 0 ? nextRequiredProps : null,
+      extraShape: nextExtra,
+    });
   }
 
   /**
@@ -2583,6 +2885,8 @@ export class ClassObjectSchema extends ObjectSchema {
           whitelist: isStrip || isStrict,
           forbidNonWhitelisted: isStrict,
           groups: this._groups,
+          partial: this._partial,
+          partialProperties: this._partialProps,
           allowedProperties: this._allowedDtoProps,
           extraKeys,
         },
@@ -2604,7 +2908,10 @@ export class ClassObjectSchema extends ObjectSchema {
         groups: this._groups,
         whitelist: isStrip,
         forbidNonWhitelisted: isStrict,
+        skipRootWhitelistCheck: true,
         partial: this._partial,
+        partialProperties: this._partialProps,
+        requiredProperties: this._requiredProps,
         allowedProperties: this._allowedDtoProps,
         extraKeys,
       },

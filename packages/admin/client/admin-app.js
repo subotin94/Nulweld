@@ -179,6 +179,23 @@ function safeLocalSet(key, val) {
 }
 
 /**
+ * Format an ISO/Date value into `YYYY-MM-DD` for `<input type="date">`.
+ * @param {any} value
+ * @returns {string}
+ */
+export function toDateInputValue(value) {
+  if (value === null || value === undefined || value === '') return '';
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const datePrefix = /^(\d{4}-\d{2}-\d{2})(?:$|[T ])/.exec(trimmed);
+    if (datePrefix) return datePrefix[1];
+  }
+  const dt = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(dt.getTime())) return '';
+  return dt.toISOString().slice(0, 10);
+}
+
+/**
  * Format an ISO/Date timestamp into a local `YYYY-MM-DDTHH:mm` string for `<input type="datetime-local">`.
  * @param {any} value
  * @returns {string}
@@ -206,25 +223,59 @@ export function fromDateTimeLocalValue(rawVal) {
 }
 
 /**
+ * Resolve a validated same-origin component URL (`/…` or `./…`) cleanly against `basePath`
+ * and `window.location.origin` so `./` extension modules resolve relative to the Admin mount path
+ * rather than `/assets/admin-app.js`.
+ * @param {string} rawUrl
+ * @param {string} [basePath='']
+ * @returns {string | null}
+ */
+export function resolveExtensionModuleUrl(rawUrl, basePath = '') {
+  const safeUrl = sanitizeComponentUrl(rawUrl);
+  if (!safeUrl) return null;
+  let resolvedPath = safeUrl;
+  if (safeUrl.startsWith('./')) {
+    const cleanBase = String(basePath || '').replace(/\/+$/, '');
+    resolvedPath = `${cleanBase}/${safeUrl.slice(2)}`.replace(/\/{2,}/g, '/');
+    if (!resolvedPath.startsWith('/')) resolvedPath = `/${resolvedPath}`;
+  }
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+      ? window.location.origin
+      : '';
+  if (origin) {
+    try {
+      const parsed = new URL(resolvedPath, origin);
+      if (parsed.origin !== origin) return null;
+      return parsed.href;
+    } catch {
+      return null;
+    }
+  }
+  return resolvedPath;
+}
+
+/**
  * Dynamically import an allowed custom cell/input/page module (cached; rejected imports are evicted so retries work).
  * @param {string} rawUrl
  * @param {(url: string) => Promise<any>} [importer]
+ * @param {string} [basePath='']
  */
-export async function loadExtensionModule(rawUrl, importer) {
-  const safeUrl = sanitizeComponentUrl(rawUrl);
-  if (!safeUrl) {
+export async function loadExtensionModule(rawUrl, importer, basePath = '') {
+  const resolvedUrl = resolveExtensionModuleUrl(rawUrl, basePath);
+  if (!resolvedUrl) {
     throw new Error(`Refused to load unsafe extension module URL: "${String(rawUrl)}"`);
   }
-  if (extensionModuleCache.has(safeUrl)) {
-    return extensionModuleCache.get(safeUrl);
+  if (extensionModuleCache.has(resolvedUrl)) {
+    return extensionModuleCache.get(resolvedUrl);
   }
   const loadPromise = Promise.resolve()
-    .then(() => (importer ? importer(safeUrl) : import(safeUrl)))
+    .then(() => (importer ? importer(resolvedUrl) : import(resolvedUrl)))
     .catch((err) => {
-      extensionModuleCache.delete(safeUrl);
+      extensionModuleCache.delete(resolvedUrl);
       throw err;
     });
-  extensionModuleCache.set(safeUrl, loadPromise);
+  extensionModuleCache.set(resolvedUrl, loadPromise);
   return loadPromise;
 }
 
@@ -238,9 +289,10 @@ export async function loadExtensionModule(rawUrl, importer) {
  * @param {string} moduleUrl
  * @param {Record<string, any>} props
  * @param {(url: string) => Promise<any>} [importer]
+ * @param {string} [basePath='']
  */
-export async function mountExtensionComponent(container, moduleUrl, props, importer) {
-  const mod = await loadExtensionModule(moduleUrl, importer);
+export async function mountExtensionComponent(container, moduleUrl, props, importer, basePath = '') {
+  const mod = await loadExtensionModule(moduleUrl, importer, basePath);
   let output;
   if (typeof mod?.default === 'function') {
     output = await mod.default(props, container);
@@ -617,6 +669,12 @@ export function mountAdminApp(rootEl, config) {
       const nextData = await api.list(res.slug, params, controller ? { signal: controller.signal } : {});
       if (disposed || seq !== listRequestSeq) return;
       state.listData = nextData;
+      if (nextData && typeof nextData.totalPages === 'number') {
+        const maxPage = Math.max(1, nextData.totalPages);
+        if (state.page > maxPage) {
+          state.page = maxPage;
+        }
+      }
     } catch (err) {
       if (disposed || seq !== listRequestSeq || /** @type {any} */ (err)?.name === 'AbortError') return;
       addToast(err.message || 'Failed to load records', 'danger');
@@ -824,19 +882,25 @@ export function mountAdminApp(rootEl, config) {
 
       if (col.inputComponent && !isDisabled) {
         const host = el('div', { className: 'ra-custom-input-host' });
-        mountExtensionComponent(host, col.inputComponent, {
-          name: col.name,
-          value: formValues[col.name],
-          column: col,
-          record,
-          resource: res,
-          mode,
-          disabled: isDisabled,
-          onChange: (nextVal) => {
-            formValues[col.name] = nextVal;
-            dirtyFields.add(col.name);
+        mountExtensionComponent(
+          host,
+          col.inputComponent,
+          {
+            name: col.name,
+            value: formValues[col.name],
+            column: col,
+            record,
+            resource: res,
+            mode,
+            disabled: isDisabled,
+            onChange: (nextVal) => {
+              formValues[col.name] = nextVal;
+              dirtyFields.add(col.name);
+            },
           },
-        }).catch(() => {
+          undefined,
+          state.meta?.basePath || basePath
+        ).catch(() => {
           host.replaceChildren(
             el('input', {
               type: 'text',
@@ -862,8 +926,14 @@ export function mountAdminApp(rootEl, config) {
           },
           el('option', { value: '', textContent: col.nullable ? '— None —' : `Select ${col.relation.targetLabel || col.name}…` })
         );
+        const initialRelLabel =
+          initialVal !== null && initialVal !== undefined && initialVal !== ''
+            ? (state.drawer?.relationLabels?.[col.name]?.[String(initialVal)]?.label ||
+              state.listData?.relationLabels?.[col.name]?.[String(initialVal)]?.label ||
+              String(initialVal))
+            : null;
         if (initialVal !== null && initialVal !== undefined && initialVal !== '') {
-          selectEl.appendChild(el('option', { value: String(initialVal), textContent: String(initialVal), selected: true }));
+          selectEl.appendChild(el('option', { value: String(initialVal), textContent: initialRelLabel, selected: true }));
         }
         api
           .list(col.relation.targetSlug, { pageSize: 100 })
@@ -872,9 +942,29 @@ export function mountAdminApp(rootEl, config) {
             const targetPk = targetResMeta?.primaryKey || (relRes.items?.[0] ? Object.keys(relRes.items[0])[0] : 'id');
             const displayField = col.relation.targetDisplayField || targetResMeta?.displayField || targetPk;
             const currentSelected = dirtyFields.has(col.name) ? formValues[col.name] : initialVal;
+            const hasCurrentSelected =
+              currentSelected !== null && currentSelected !== undefined && currentSelected !== '';
+            const relItems = relRes.items || [];
+            const foundCurrent =
+              hasCurrentSelected && relItems.some((item) => String(item[targetPk]) === String(currentSelected));
+            const preservedLabel =
+              hasCurrentSelected && !foundCurrent
+                ? (state.drawer?.relationLabels?.[col.name]?.[String(currentSelected)]?.label ||
+                  state.listData?.relationLabels?.[col.name]?.[String(currentSelected)]?.label ||
+                  String(currentSelected))
+                : null;
+            const preservedOption =
+              hasCurrentSelected && !foundCurrent
+                ? el('option', {
+                    value: String(currentSelected),
+                    textContent: preservedLabel,
+                    selected: true,
+                  })
+                : null;
             selectEl.replaceChildren(
               el('option', { value: '', textContent: col.nullable ? '— None —' : `Select ${col.relation.targetLabel || col.name}…` }),
-              ...(relRes.items || []).map((item) => {
+              ...(preservedOption ? [preservedOption] : []),
+              ...relItems.map((item) => {
                 const pkVal = item[targetPk];
                 const text = item[displayField] !== undefined ? String(item[displayField]) : String(pkVal);
                 return el('option', {
@@ -950,6 +1040,8 @@ export function mountAdminApp(rootEl, config) {
         let displayVal = initialVal ?? '';
         if (inputType === 'datetime-local' && displayVal) {
           displayVal = toDateTimeLocalValue(displayVal);
+        } else if (inputType === 'date' && displayVal) {
+          displayVal = toDateInputValue(displayVal);
         }
         inputEl = el('input', {
           type: inputType,
@@ -1330,13 +1422,19 @@ export function mountAdminApp(rootEl, config) {
 
             if (col.cellComponent) {
               td.textContent = formatDisplayValue(val, col);
-              mountExtensionComponent(td, col.cellComponent, {
-                value: val,
-                record: row,
-                column: col,
-                resource: res,
-                api,
-              }).catch(() => {});
+              mountExtensionComponent(
+                td,
+                col.cellComponent,
+                {
+                  value: val,
+                  record: row,
+                  column: col,
+                  resource: res,
+                  api,
+                },
+                undefined,
+                state.meta?.basePath || basePath
+              ).catch(() => {});
               return td;
             }
 
@@ -1390,7 +1488,7 @@ export function mountAdminApp(rootEl, config) {
                         onClick: async () => {
                           try {
                             const detail = await api.getOne(res.slug, pkVal);
-                            state.drawer = { mode: 'edit', record: detail.data };
+                            state.drawer = { mode: 'edit', record: detail.data, relationLabels: detail.relationLabels || {} };
                             renderOverlays();
                           } catch (err) {
                             addToast(err.message || 'Failed to load record', 'danger');
@@ -1430,8 +1528,24 @@ export function mountAdminApp(rootEl, config) {
       }
     }
 
-    const startIdx = data.total === 0 ? 0 : (data.page - 1) * data.pageSize + 1;
-    const endIdx = Math.min(data.total, data.page * data.pageSize);
+    const effectiveTotalPages = Math.max(1, Number(data.totalPages) || 1);
+    const safePage = Math.min(Math.max(1, Number(data.page) || 1), effectiveTotalPages);
+    const startIdx = data.total === 0 || items.length === 0 ? 0 : Math.min(data.total, (safePage - 1) * data.pageSize + 1);
+    const endIdx = data.total === 0 || items.length === 0 ? 0 : Math.min(data.total, startIdx + items.length - 1);
+
+    const maxPageSize = Math.max(1, Number(state.meta?.maxPageSize) || 100);
+    const defaultPageSize = Math.min(maxPageSize, Math.max(1, Number(state.meta?.defaultPageSize) || 25));
+    const boundedStandardSizes = [10, 25, 50, 100, 200, 500].filter((size) => size <= maxPageSize);
+    const pageSizeOptions = [
+      ...new Set([
+        ...boundedStandardSizes,
+        defaultPageSize,
+        Math.min(maxPageSize, Math.max(1, Number(state.pageSize) || defaultPageSize)),
+        maxPageSize,
+      ]),
+    ]
+      .filter((size) => Number.isSafeInteger(size) && size >= 1 && size <= maxPageSize)
+      .sort((a, b) => a - b);
 
     const paginator = el(
       'div',
@@ -1446,12 +1560,12 @@ export function mountAdminApp(rootEl, config) {
             className: 'ra-select',
             'aria-label': 'Rows per page',
             onChange: (e) => {
-              state.pageSize = Number(e.target.value) || 25;
+              state.pageSize = Math.min(maxPageSize, Math.max(1, Number(e.target.value) || defaultPageSize));
               state.page = 1;
               loadList();
             },
           },
-          ...[10, 25, 50, 100].map((size) =>
+          ...pageSizeOptions.map((size) =>
             el('option', { value: String(size), textContent: `${size} / page`, selected: state.pageSize === size })
           )
         ),
@@ -1459,20 +1573,20 @@ export function mountAdminApp(rootEl, config) {
           type: 'button',
           className: 'ra-btn ra-btn-sm',
           textContent: 'Previous',
-          disabled: data.page <= 1,
+          disabled: safePage <= 1,
           onClick: () => {
-            state.page = Math.max(1, state.page - 1);
+            state.page = Math.max(1, safePage - 1);
             loadList();
           },
         }),
-        el('span', { textContent: `Page ${data.page} / ${data.totalPages || 1}` }),
+        el('span', { textContent: `Page ${safePage} / ${effectiveTotalPages}` }),
         el('button', {
           type: 'button',
           className: 'ra-btn ra-btn-sm',
           textContent: 'Next',
-          disabled: data.page >= (data.totalPages || 1),
+          disabled: safePage >= effectiveTotalPages,
           onClick: () => {
-            state.page += 1;
+            state.page = Math.min(effectiveTotalPages, safePage + 1);
             loadList();
           },
         })
@@ -1625,14 +1739,20 @@ export function mountAdminApp(rootEl, config) {
 
   function renderCustomPageView(page) {
     const host = el('div', { className: 'ra-card ra-custom-page-host', textContent: `Loading ${page.label}…` });
-    mountExtensionComponent(host, page.component, {
-      page,
-      meta: state.meta,
-      api,
-      basePath,
-      navigateToResource: (slug) => selectResource(slug),
-      notify: (msg, variant) => addToast(msg, variant),
-    }).catch((err) => {
+    mountExtensionComponent(
+      host,
+      page.component,
+      {
+        page,
+        meta: state.meta,
+        api,
+        basePath,
+        navigateToResource: (slug) => selectResource(slug),
+        notify: (msg, variant) => addToast(msg, variant),
+      },
+      undefined,
+      state.meta?.basePath || basePath
+    ).catch((err) => {
       host.replaceChildren(
         el('div', { className: 'ra-empty' }, el('p', { textContent: `Custom page component "${page.component}" could not be loaded in browser.` }), el('p', { className: 'ra-mono', textContent: err?.message || '' }))
       );

@@ -14,7 +14,8 @@
     },
     "./client/admin-app.js": "./client/admin-app.js",
     "./client/admin.css": "./client/admin.css",
-    "./AGENTS.md": "./AGENTS.md"
+    "./AGENTS.md": "./AGENTS.md",
+    "./README.md": "./README.md"
   },
   "files": [
     "index.js",
@@ -26,7 +27,8 @@
     "module.js",
     "ui.js",
     "client/",
-    "AGENTS.md"
+    "AGENTS.md",
+    "README.md"
   ],
   "engines": {
     "node": ">=24.0.0"

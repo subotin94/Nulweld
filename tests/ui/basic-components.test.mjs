@@ -398,4 +398,39 @@ describe('resolve-ui/basic-components — 1:1 Resolve Components DOM & interacti
     assert.ok(!vnodeLabel.includes('aria-label='));
     assert.ok(vnodeLabel.includes('<strong>Upload</strong>'));
   });
+
+  it('RcButton & RcNavbarBrand enforce tag allowlist on `as` prop', () => {
+    const badBtn = renderToString(h(RcButton, { as: 'script' }, 'Safe'));
+    assert.ok(badBtn.startsWith('<button '), `Expected fallback <button>, got: ${badBtn}`);
+    assert.ok(!badBtn.includes('<script'));
+
+    const badBtnWithHref = renderToString(h(RcButton, { as: 'img', href: '/home' }, 'Link'));
+    assert.ok(badBtnWithHref.startsWith('<a '), `Expected fallback <a> when href provided, got: ${badBtnWithHref}`);
+
+    const badBrand = renderToString(h(RcNavbarBrand, { as: 'script' }, 'Nulweld'));
+    assert.ok(badBrand.startsWith('<div '), `Expected fallback <div>, got: ${badBrand}`);
+    assert.ok(!badBrand.includes('<script'));
+
+    const spanBrand = renderToString(h(RcNavbarBrand, { as: 'span' }, 'Nulweld'));
+    assert.ok(spanBrand.startsWith('<span '));
+  });
+
+  it('RcIcon sets role="img" and omits aria-hidden for aria-label / aria-labelledby, and RcBadge unwraps Signal status', () => {
+    const decorative = renderToString(h(RcIcon, { name: 'info' }));
+    assert.ok(decorative.includes('aria-hidden="true"'));
+    assert.ok(!decorative.includes('role="img"'));
+
+    const labeled = renderToString(h(RcIcon, { name: 'alert-circle', 'aria-label': 'Error status' }));
+    assert.ok(labeled.includes('role="img"'));
+    assert.ok(!labeled.includes('<rc-icon[^>]*aria-hidden'));
+    assert.doesNotMatch(labeled, /<rc-icon\b[^>]*aria-hidden="true"/);
+
+    const labelledBy = renderToString(h(RcIcon, { name: 'alert-circle', 'aria-labelledby': 'err-heading' }));
+    assert.ok(labelledBy.includes('role="img"'));
+    assert.doesNotMatch(labelledBy, /<rc-icon\b[^>]*aria-hidden="true"/);
+
+    const statusSig = signal('danger');
+    const badgeSsr = renderToString(h(RcBadge, { status: statusSig }, 'Critical'));
+    assert.ok(badgeSsr.includes('rc-badge-danger'));
+  });
 });

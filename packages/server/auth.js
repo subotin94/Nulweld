@@ -98,6 +98,56 @@ function safeEqualBuffers(a, b) {
 }
 
 /**
+ * Check whether an HMAC secret is a non-empty string, Buffer/Uint8Array, or KeyObject.
+ * Rejects 0-byte Buffers/Uint8Arrays and empty strings.
+ * @param {any} secret
+ * @returns {boolean}
+ */
+function isNonEmptySecret(secret) {
+  if (!secret) return false;
+  if (typeof secret === 'string') return secret.length > 0;
+  if (ArrayBuffer.isView(secret)) return secret.byteLength > 0;
+  if (typeof secret === 'object' && 'symmetricKeySize' in secret) {
+    return typeof secret.symmetricKeySize === 'number' && secret.symmetricKeySize > 0;
+  }
+  return true;
+}
+
+/**
+ * Resolve an asymmetric key input to a `crypto.KeyObject` and validate its `asymmetricKeyType`
+ * against the required JWT algorithm (`RS256` -> `rsa`/`rsa-pss`, `EdDSA` -> `ed25519`/`ed448`).
+ * @param {'RS256' | 'EdDSA'} alg
+ * @param {any} rawKey
+ * @param {boolean} isPrivate
+ * @returns {crypto.KeyObject}
+ */
+function validateAsymmetricJwtKey(alg, rawKey, isPrivate) {
+  /** @type {crypto.KeyObject} */
+  let keyObj;
+  if (rawKey instanceof crypto.KeyObject) {
+    keyObj = rawKey;
+  } else if (typeof rawKey === 'string' || Buffer.isBuffer(rawKey) || ArrayBuffer.isView(rawKey) || (rawKey && typeof rawKey === 'object' && 'key' in rawKey)) {
+    keyObj = isPrivate
+      ? crypto.createPrivateKey(rawKey)
+      : crypto.createPublicKey(rawKey);
+  } else {
+    throw new Error(`JwtService ${alg} requires a valid ${isPrivate ? 'privateKey' : 'publicKey'}.`);
+  }
+
+  const keyType = keyObj.asymmetricKeyType;
+  if (alg === 'RS256') {
+    if (keyType !== 'rsa' && keyType !== 'rsa-pss') {
+      throw new Error(`JwtService RS256 requires an RSA key (got "${String(keyType || keyObj.type)}").`);
+    }
+  } else if (alg === 'EdDSA') {
+    if (keyType !== 'ed25519' && keyType !== 'ed448') {
+      throw new Error(`JwtService EdDSA requires an Ed25519/Ed448 key (got "${String(keyType || keyObj.type)}").`);
+    }
+  }
+  return keyObj;
+}
+
+/**
  * Zero-dependency JWT Service built exclusively on `node:crypto`.
  * Enforces an explicit `algorithms` allowlist (`HS256`, `RS256`, `EdDSA`) on every verify call.
  */
@@ -133,13 +183,20 @@ export class JwtService {
             keyType = null;
           }
         }
-        inferredAlg = keyType === 'ed25519' ? 'EdDSA' : 'RS256';
+        inferredAlg = (keyType === 'ed25519' || keyType === 'ed448') ? 'EdDSA' : 'RS256';
       } else {
         inferredAlg = 'HS256';
       }
     }
     if (!SUPPORTED_ALGS.has(inferredAlg)) {
       throw new Error(`Unsupported JWT algorithm "${inferredAlg}". Allowed: HS256, RS256, EdDSA.`);
+    }
+    const tol = options.clockToleranceSec ?? 0;
+    if (typeof tol !== 'number' || !Number.isFinite(tol) || tol < 0) {
+      throw new RangeError(`Invalid clockToleranceSec: ${String(tol)}. Must be a non-negative finite number.`);
+    }
+    if (options.secret !== undefined && !isNonEmptySecret(options.secret)) {
+      throw new Error('JwtService `secret` must be non-empty.');
     }
     this.algorithm = inferredAlg;
     this.algorithms = Array.isArray(options.algorithms) && options.algorithms.length > 0
@@ -151,10 +208,18 @@ export class JwtService {
     this.secret = options.secret;
     this.privateKey = options.privateKey;
     this.publicKey = options.publicKey;
+    if (this.algorithm === 'RS256' || this.algorithm === 'EdDSA') {
+      if (this.privateKey !== undefined) {
+        validateAsymmetricJwtKey(this.algorithm, this.privateKey, true);
+      }
+      if (this.publicKey !== undefined) {
+        validateAsymmetricJwtKey(this.algorithm, this.publicKey, false);
+      }
+    }
     this.defaultExpiresIn = options.expiresIn;
     this.defaultIssuer = options.issuer;
     this.defaultAudience = options.audience;
-    this.clockToleranceSec = options.clockToleranceSec ?? 0;
+    this.clockToleranceSec = tol;
   }
 
   /**
@@ -214,16 +279,18 @@ export class JwtService {
 
     if (alg === 'HS256') {
       const secret = options.secret ?? this.secret;
-      if (!secret) throw new Error('JwtService HS256 signing requires a `secret`.');
-      sigBuf = crypto.createHmac('sha256', secret).update(signingInput).digest();
+      if (!isNonEmptySecret(secret)) throw new Error('JwtService HS256 signing requires a non-empty `secret`.');
+      sigBuf = crypto.createHmac('sha256', /** @type {any} */ (secret)).update(signingInput).digest();
     } else if (alg === 'RS256') {
       const priv = options.privateKey ?? this.privateKey;
       if (!priv) throw new Error('JwtService RS256 signing requires a `privateKey`.');
-      sigBuf = crypto.sign('sha256', Buffer.from(signingInput, 'utf8'), priv);
+      const keyObj = validateAsymmetricJwtKey('RS256', priv, true);
+      sigBuf = crypto.sign('sha256', Buffer.from(signingInput, 'utf8'), keyObj);
     } else if (alg === 'EdDSA') {
       const priv = options.privateKey ?? this.privateKey;
-      if (!priv) throw new Error('JwtService EdDSA signing requires a `privateKey` (Ed25519).');
-      sigBuf = crypto.sign(null, Buffer.from(signingInput, 'utf8'), priv);
+      if (!priv) throw new Error('JwtService EdDSA signing requires a `privateKey` (Ed25519/Ed448).');
+      const keyObj = validateAsymmetricJwtKey('EdDSA', priv, true);
+      sigBuf = crypto.sign(null, Buffer.from(signingInput, 'utf8'), keyObj);
     } else {
       throw new Error(`Unsupported JWT algorithm: ${alg}`);
     }
@@ -261,6 +328,9 @@ export class JwtService {
     if (!header || typeof header !== 'object' || typeof header.alg !== 'string') {
       throw new UnauthorizedException('Invalid JWT header');
     }
+    if (header.crit !== undefined) {
+      throw new UnauthorizedException('Unsupported critical JWT header parameter "crit"');
+    }
 
     // Explicitly block `alg: none` and enforce strict algorithm allowlist
     const alg = header.alg;
@@ -287,17 +357,19 @@ export class JwtService {
     try {
       if (alg === 'HS256') {
         const secret = options.secret ?? this.secret;
-        if (!secret) throw new UnauthorizedException('HS256 verification secret is not configured');
-        const expected = crypto.createHmac('sha256', secret).update(signingInput).digest();
+        if (!isNonEmptySecret(secret)) throw new UnauthorizedException('HS256 verification secret is not configured');
+        const expected = crypto.createHmac('sha256', /** @type {any} */ (secret)).update(signingInput).digest();
         valid = safeEqualBuffers(sigBuf, expected);
       } else if (alg === 'RS256') {
         const pub = options.publicKey ?? this.publicKey;
         if (!pub) throw new UnauthorizedException('RS256 verification publicKey is not configured');
-        valid = crypto.verify('sha256', Buffer.from(signingInput, 'utf8'), pub, sigBuf);
+        const keyObj = validateAsymmetricJwtKey('RS256', pub, false);
+        valid = crypto.verify('sha256', Buffer.from(signingInput, 'utf8'), keyObj, sigBuf);
       } else if (alg === 'EdDSA') {
         const pub = options.publicKey ?? this.publicKey;
         if (!pub) throw new UnauthorizedException('EdDSA verification publicKey is not configured');
-        valid = crypto.verify(null, Buffer.from(signingInput, 'utf8'), pub, sigBuf);
+        const keyObj = validateAsymmetricJwtKey('EdDSA', pub, false);
+        valid = crypto.verify(null, Buffer.from(signingInput, 'utf8'), keyObj, sigBuf);
       }
     } catch (err) {
       if (err instanceof UnauthorizedException) throw err;
@@ -315,15 +387,18 @@ export class JwtService {
 
     const nowSec = Math.floor(Date.now() / 1000);
     const tol = options.clockToleranceSec ?? this.clockToleranceSec;
+    if (typeof tol !== 'number' || !Number.isFinite(tol) || tol < 0) {
+      throw new RangeError(`Invalid clockToleranceSec: ${String(tol)}. Must be a non-negative finite number.`);
+    }
 
     if (!options.ignoreExpiration && payload.exp !== undefined) {
-      if (typeof payload.exp !== 'number' || nowSec >= payload.exp + tol) {
+      if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) || nowSec >= payload.exp + tol) {
         throw new UnauthorizedException('JWT token has expired');
       }
     }
 
     if (payload.nbf !== undefined) {
-      if (typeof payload.nbf !== 'number' || nowSec + tol < payload.nbf) {
+      if (typeof payload.nbf !== 'number' || !Number.isFinite(payload.nbf) || nowSec + tol < payload.nbf) {
         throw new UnauthorizedException('JWT token is not yet active');
       }
     }
@@ -380,12 +455,46 @@ export class PasswordService {
    * @param {{ N?: number, r?: number, p?: number, keyLength?: number, saltBytes?: number, maxmem?: number }} [options]
    */
   constructor(options = {}) {
-    this.N = options.N ?? 16384;
-    this.r = options.r ?? 8;
-    this.p = options.p ?? 1;
-    this.keyLength = options.keyLength ?? 64;
-    this.saltBytes = options.saltBytes ?? 16;
-    this.maxmem = options.maxmem ?? 256 * 1024 * 1024;
+    const N = options.N ?? 16384;
+    const r = options.r ?? 8;
+    const p = options.p ?? 1;
+    const keyLength = options.keyLength ?? 64;
+    const saltBytes = options.saltBytes ?? 16;
+    const maxmem = options.maxmem ?? 256 * 1024 * 1024;
+
+    if (!Number.isInteger(N) || N < MIN_SCRYPT_N || N > MAX_SCRYPT_N || (N & (N - 1)) !== 0) {
+      throw new RangeError(
+        `Invalid PasswordService scrypt parameter N (${String(N)}): must be a power of 2 in [${MIN_SCRYPT_N}, ${MAX_SCRYPT_N}].`
+      );
+    }
+    if (!Number.isInteger(r) || r < 1 || r > MAX_SCRYPT_R) {
+      throw new RangeError(`Invalid PasswordService scrypt parameter r (${String(r)}): must be an integer in [1, ${MAX_SCRYPT_R}].`);
+    }
+    if (!Number.isInteger(p) || p < 1 || p > MAX_SCRYPT_P) {
+      throw new RangeError(`Invalid PasswordService scrypt parameter p (${String(p)}): must be an integer in [1, ${MAX_SCRYPT_P}].`);
+    }
+    if (!Number.isInteger(keyLength) || keyLength < 16 || keyLength > 512) {
+      throw new RangeError(`Invalid PasswordService keyLength (${String(keyLength)}): must be an integer in [16, 512].`);
+    }
+    if (!Number.isInteger(saltBytes) || saltBytes < 8 || saltBytes > 256) {
+      throw new RangeError(`Invalid PasswordService saltBytes (${String(saltBytes)}): must be an integer in [8, 256].`);
+    }
+    if (typeof maxmem !== 'number' || !Number.isFinite(maxmem) || maxmem <= 0) {
+      throw new RangeError(`Invalid PasswordService maxmem (${String(maxmem)}): must be a positive finite number.`);
+    }
+    const requiredMem = 128 * r * (N + p + 2);
+    if (requiredMem > maxmem) {
+      throw new RangeError(
+        `PasswordService scrypt memory requirement (${requiredMem} bytes) exceeds configured maxmem (${maxmem} bytes).`
+      );
+    }
+
+    this.N = N;
+    this.r = r;
+    this.p = p;
+    this.keyLength = keyLength;
+    this.saltBytes = saltBytes;
+    this.maxmem = maxmem;
   }
 
   /**
@@ -481,38 +590,51 @@ export class PasswordService {
 
 /**
  * Sign a cookie value with HMAC-SHA256 (`<value>.<mac>`).
+ * When `cookieName` is provided, the cookie name is domain-separated into the MAC
+ * to prevent cross-cookie value replay attacks.
  * @param {string} value
  * @param {string | Buffer} secret
+ * @param {string} [cookieName]
  * @returns {string}
  */
-export function signCookieValue(value, secret) {
-  if (!secret) throw new Error('signCookieValue requires a non-empty secret.');
-  const mac = crypto.createHmac('sha256', secret).update(String(value)).digest('base64url');
-  return `${value}.${mac}`;
+export function signCookieValue(value, secret, cookieName = undefined) {
+  if (!isNonEmptySecret(secret)) throw new Error('signCookieValue requires a non-empty secret.');
+  const strVal = String(value);
+  const macInput = typeof cookieName === 'string' && cookieName.length > 0
+    ? `${cookieName}\0${strVal}`
+    : strVal;
+  const mac = crypto.createHmac('sha256', secret).update(macInput).digest('base64url');
+  return `${strVal}.${mac}`;
 }
 
 /**
  * Verify an HMAC-signed cookie value using `crypto.timingSafeEqual`.
+ * Supports empty cookie values (`""`) and optional cookie-name MAC binding.
  * Returns the original value if valid, or `null` if tampered/invalid.
  * @param {string | undefined} signedValue
  * @param {string | Buffer} secret
+ * @param {string} [cookieName]
  * @returns {string | null}
  */
-export function verifySignedCookie(signedValue, secret) {
-  if (typeof signedValue !== 'string' || !secret) return null;
+export function verifySignedCookie(signedValue, secret, cookieName = undefined) {
+  if (typeof signedValue !== 'string' || !isNonEmptySecret(secret)) return null;
   const lastDot = signedValue.lastIndexOf('.');
-  if (lastDot <= 0) return null;
+  if (lastDot < 0) return null;
   const rawVal = signedValue.slice(0, lastDot);
   const providedMac = signedValue.slice(lastDot + 1);
   if (!providedMac) return null;
-  const expectedMac = crypto.createHmac('sha256', secret).update(rawVal).digest('base64url');
+  const macInput = typeof cookieName === 'string' && cookieName.length > 0
+    ? `${cookieName}\0${rawVal}`
+    : rawVal;
+  const expectedMac = crypto.createHmac('sha256', secret).update(macInput).digest('base64url');
   const a = Buffer.from(providedMac, 'utf8');
   const b = Buffer.from(expectedMac, 'utf8');
   return safeEqualBuffers(a, b) ? rawVal : null;
 }
 
 /**
- * Set an HMAC-signed `HttpOnly; SameSite=Lax` cookie on an `ExecutionContext`.
+ * Set an HMAC-signed `HttpOnly; SameSite=Lax` cookie on an `ExecutionContext`
+ * with the cookie name bound into the MAC.
  * @param {import('./pipeline.js').ExecutionContext} ctx
  * @param {string} name
  * @param {string} value
@@ -520,7 +642,7 @@ export function verifySignedCookie(signedValue, secret) {
  * @param {Parameters<import('./pipeline.js').ExecutionContext['setCookie']>[2]} [options]
  */
 export function setSignedCookie(ctx, name, value, secret, options = {}) {
-  const signed = signCookieValue(value, secret);
+  const signed = signCookieValue(value, secret, name);
   ctx.setCookie(name, signed, {
     httpOnly: true,
     sameSite: 'Lax',
@@ -530,7 +652,7 @@ export function setSignedCookie(ctx, name, value, secret, options = {}) {
 }
 
 /**
- * Read and verify an HMAC-signed cookie from an `ExecutionContext`.
+ * Read and verify a name-bound HMAC-signed cookie from an `ExecutionContext`.
  * @param {import('./pipeline.js').ExecutionContext} ctx
  * @param {string} name
  * @param {string | Buffer} secret
@@ -538,7 +660,7 @@ export function setSignedCookie(ctx, name, value, secret, options = {}) {
  */
 export function getSignedCookie(ctx, name, secret) {
   const raw = ctx?.cookies?.[name];
-  return verifySignedCookie(raw, secret);
+  return verifySignedCookie(raw, secret, name);
 }
 
 // ============================================================================
@@ -609,12 +731,42 @@ export function Public(...args) {
 }
 
 /**
+ * Normalize and validate RBAC string arguments, throwing `TypeError` when 0 valid non-empty strings are given.
+ * @param {string} fnName
+ * @param {any[]} args
+ * @returns {string[]}
+ */
+function normalizeRbacArgList(fnName, args) {
+  const flat = [...new Set(
+    args
+      .flat(Infinity)
+      .filter((x) => typeof x === 'string')
+      .map((x) => x.trim())
+      .filter(Boolean)
+  )];
+  if (flat.length === 0) {
+    throw new TypeError(`${fnName}() requires at least one non-empty string.`);
+  }
+  return flat;
+}
+
+/**
+ * Normalize single-string or array RBAC metadata values to a non-empty string list.
+ * @param {any} value
+ * @returns {string[]}
+ */
+function normalizeRbacMetaList(value) {
+  const raw = Array.isArray(value) ? value.flat() : (typeof value === 'string' ? [value] : []);
+  return [...new Set(raw.filter((x) => typeof x === 'string').map((x) => x.trim()).filter(Boolean))];
+}
+
+/**
  * Require that the authenticated user has at least one of the listed roles.
  * Works both as `guards: [RequireRoles('ADMIN', 'MANAGER')]` AND as `@RequireRoles(...)` decorator.
  * @param {...string} roles
  */
 export function RequireRoles(...roles) {
-  const flatRoles = roles.flat().filter(Boolean);
+  const flatRoles = normalizeRbacArgList('RequireRoles', roles);
   function rolesGuardAndDecorator(target, propertyKey) {
     if (target && (typeof target === 'function' || typeof target === 'object')) {
       setRouteCustomMeta(target, ROUTE_META_KEYS.ROLES, flatRoles, propertyKey);
@@ -641,7 +793,7 @@ export function RequireRoles(...roles) {
  * @param {...string} permissions
  */
 export function RequirePermissions(...permissions) {
-  const flatPerms = permissions.flat().filter(Boolean);
+  const flatPerms = normalizeRbacArgList('RequirePermissions', permissions);
   function permsGuardAndDecorator(target, propertyKey) {
     if (target && (typeof target === 'function' || typeof target === 'object')) {
       setRouteCustomMeta(target, ROUTE_META_KEYS.PERMISSIONS, flatPerms, propertyKey);
@@ -668,7 +820,7 @@ export function RequirePermissions(...permissions) {
  * @param {...string} permissions
  */
 export function RequireAnyPermission(...permissions) {
-  const flatPerms = permissions.flat().filter(Boolean);
+  const flatPerms = normalizeRbacArgList('RequireAnyPermission', permissions);
   function anyPermsGuardAndDecorator(target, propertyKey) {
     if (target && (typeof target === 'function' || typeof target === 'object')) {
       setRouteCustomMeta(target, ROUTE_META_KEYS.ANY_PERMISSIONS, flatPerms, propertyKey);
@@ -717,7 +869,7 @@ export class AuthGuard {
     } else if (this.options.cookieName && ctx.cookies?.[this.options.cookieName]) {
       const rawCookie = ctx.cookies[this.options.cookieName];
       token = this.options.cookieSecret
-        ? verifySignedCookie(rawCookie, this.options.cookieSecret)
+        ? verifySignedCookie(rawCookie, this.options.cookieSecret, this.options.cookieName)
         : rawCookie;
     }
 
@@ -747,21 +899,22 @@ export class AuthGuard {
     const roleGroups = ctx.getMetadata(ROUTE_META_KEYS.ROLE_GROUPS);
     if (Array.isArray(roleGroups) && roleGroups.length > 0) {
       for (const group of roleGroups) {
-        if (Array.isArray(group) && group.length > 0 && !group.some((r) => userHasRole(user, r))) {
-          throw new ForbiddenException(`Missing required role (one of: ${group.join(', ')})`);
+        const normGroup = normalizeRbacMetaList(group);
+        if (normGroup.length > 0 && !normGroup.some((r) => userHasRole(user, r))) {
+          throw new ForbiddenException(`Missing required role (one of: ${normGroup.join(', ')})`);
         }
       }
     } else {
-      const requiredRoles = ctx.getMetadata(ROUTE_META_KEYS.ROLES);
-      if (Array.isArray(requiredRoles) && requiredRoles.length > 0) {
+      const requiredRoles = normalizeRbacMetaList(ctx.getMetadata(ROUTE_META_KEYS.ROLES));
+      if (requiredRoles.length > 0) {
         if (!requiredRoles.some((r) => userHasRole(user, r))) {
           throw new ForbiddenException(`Missing required role (one of: ${requiredRoles.join(', ')})`);
         }
       }
     }
 
-    const requiredPerms = ctx.getMetadata(ROUTE_META_KEYS.PERMISSIONS);
-    if (Array.isArray(requiredPerms) && requiredPerms.length > 0) {
+    const requiredPerms = normalizeRbacMetaList(ctx.getMetadata(ROUTE_META_KEYS.PERMISSIONS));
+    if (requiredPerms.length > 0) {
       const missing = requiredPerms.filter((p) => !userHasPermission(user, p));
       if (missing.length > 0) {
         throw new ForbiddenException(`Missing required permission(s): ${missing.join(', ')}`);
@@ -771,13 +924,14 @@ export class AuthGuard {
     const anyPermGroups = ctx.getMetadata(ROUTE_META_KEYS.ANY_PERMISSION_GROUPS);
     if (Array.isArray(anyPermGroups) && anyPermGroups.length > 0) {
       for (const group of anyPermGroups) {
-        if (Array.isArray(group) && group.length > 0 && !group.some((p) => userHasPermission(user, p))) {
-          throw new ForbiddenException(`Missing required permission (any of: ${group.join(', ')})`);
+        const normGroup = normalizeRbacMetaList(group);
+        if (normGroup.length > 0 && !normGroup.some((p) => userHasPermission(user, p))) {
+          throw new ForbiddenException(`Missing required permission (any of: ${normGroup.join(', ')})`);
         }
       }
     } else {
-      const anyPerms = ctx.getMetadata(ROUTE_META_KEYS.ANY_PERMISSIONS);
-      if (Array.isArray(anyPerms) && anyPerms.length > 0) {
+      const anyPerms = normalizeRbacMetaList(ctx.getMetadata(ROUTE_META_KEYS.ANY_PERMISSIONS));
+      if (anyPerms.length > 0) {
         if (!anyPerms.some((p) => userHasPermission(user, p))) {
           throw new ForbiddenException(`Missing required permission (any of: ${anyPerms.join(', ')})`);
         }

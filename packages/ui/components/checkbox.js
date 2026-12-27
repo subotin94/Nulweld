@@ -3,17 +3,19 @@
  * `<rc-checkbox>` — 1:1 Resolve Components checkbox with SVG checkmark/indeterminate dash.
  */
 
-import { h, Component } from '../../core/index.js';
-import { cx, unwrap, toChildren } from './shared.js';
+import { h, Component, signal, getContext } from '../../core/index.js';
+import { cx, unwrap, isSignalLike, toChildren, FieldContext } from './shared.js';
 
 /**
  * 1:1 Resolve `<rc-checkbox>` with SVG checkmark/indeterminate dash and hidden overlay `<input>`.
- * Calls `onChange(checked, event)`.
+ * Supports controlled (`checked` Signal or `checked` + `onChange`) and uncontrolled usage,
+ * plus automatic `FieldContext` wiring. Calls `onChange(checked, event)`.
  *
  * @param {{
- *   checked?: boolean,
- *   indeterminate?: boolean,
- *   disabled?: boolean,
+ *   checked?: boolean | { value: boolean, peek: () => boolean },
+ *   defaultChecked?: boolean,
+ *   indeterminate?: boolean | { value: boolean, peek: () => boolean },
+ *   disabled?: boolean | { value: boolean, peek: () => boolean },
  *   status?: 'default' | 'success' | 'warning' | 'danger',
  *   size?: 'sm' | 'md' | 'lg',
  *   label?: any,
@@ -31,7 +33,13 @@ import { cx, unwrap, toChildren } from './shared.js';
 export class RcCheckbox extends Component {
   /** @type {{ current: any }} */
   inputRef = { current: null };
+  internalChecked = signal(false);
   _indeterminate = false;
+
+  onInit() {
+    const props = this.props || {};
+    this.internalChecked.value = Boolean(unwrap(props.checked ?? props.defaultChecked ?? false));
+  }
 
   _syncIndeterminate() {
     if (this.inputRef.current) {
@@ -45,7 +53,8 @@ export class RcCheckbox extends Component {
 
   render() {
     const {
-      checked = false,
+      checked,
+      defaultChecked,
       indeterminate = false,
       disabled = false,
       status = 'default',
@@ -62,16 +71,38 @@ export class RcCheckbox extends Component {
       ...rest
     } = this.props || {};
 
-    const isChecked = Boolean(unwrap(checked));
+    const field = getContext(FieldContext);
+    const isControlled =
+      checked !== undefined && (isSignalLike(checked) || typeof onChange === 'function');
+    const isChecked = isControlled ? Boolean(unwrap(checked)) : this.internalChecked.value;
     const isIndeterminate = Boolean(unwrap(indeterminate)) && !isChecked;
     const isDisabled = Boolean(unwrap(disabled));
     this._indeterminate = isIndeterminate;
 
+    const resolvedId = id ?? field?.forId;
+    const effectiveStatus =
+      status && status !== 'default'
+        ? status
+        : field?.invalid || field?.error
+          ? 'danger'
+          : field?.warningHint
+            ? 'warning'
+            : field?.successHint
+              ? 'success'
+              : 'default';
+
     /** @param {any} event */
     const handleChange = (event) => {
       if (isDisabled) return;
+      const nextChecked = Boolean(event?.target?.checked);
+      if (!isControlled) {
+        this.internalChecked.value = nextChecked;
+      }
       if (typeof onChange === 'function') {
-        onChange(Boolean(event?.target?.checked), event);
+        onChange(nextChecked, event);
+      }
+      if (isControlled && event?.target) {
+        event.target.checked = Boolean(unwrap((this.props || {}).checked));
       }
     };
 
@@ -104,9 +135,22 @@ export class RcCheckbox extends Component {
       }
     }
 
+    const isRequired =
+      inputExtraProps.required !== undefined ? inputExtraProps.required : (field?.required || undefined);
+    const ariaDescribedBy = inputExtraProps['aria-describedby'] ?? field?.describedById;
+    const ariaInvalid =
+      inputExtraProps['aria-invalid'] ??
+      (effectiveStatus === 'danger' || field?.invalid ? 'true' : undefined);
+    const ariaLabelledBy =
+      inputExtraProps['aria-labelledby'] ??
+      (!inputExtraProps['aria-label'] && !ariaLabel && labelNodes.length === 0 && !resolvedId
+        ? field?.labelId
+        : undefined);
+    const hostProps = inputExtraProps['aria-hidden'] === 'true' ? { 'aria-hidden': 'true' } : null;
+
     return h(
       'rc-checkbox',
-      null,
+      hostProps,
       h(
         'label',
         {
@@ -117,7 +161,7 @@ export class RcCheckbox extends Component {
             isChecked && 'rc-checkbox-checked',
             isIndeterminate && 'rc-checkbox-indeterminate',
             isDisabled && 'rc-checkbox-disabled',
-            status && status !== 'default' && `rc-checkbox-${status}`,
+            effectiveStatus && effectiveStatus !== 'default' && `rc-checkbox-${effectiveStatus}`,
             labelPosition === 'left' && 'rc-checkbox-label-left',
             cls,
             className,
@@ -154,13 +198,17 @@ export class RcCheckbox extends Component {
         h('input', {
           ...inputExtraProps,
           ref: this.inputRef,
-          id,
+          id: resolvedId,
           name,
           type: 'checkbox',
           class: 'rc-checkbox-input',
           checked: isChecked,
           disabled: isDisabled,
+          required: isRequired,
           'aria-label': inputExtraProps['aria-label'] ?? (ariaLabel || undefined),
+          'aria-labelledby': ariaLabelledBy,
+          'aria-describedby': ariaDescribedBy,
+          'aria-invalid': ariaInvalid,
           onChange: handleChange,
         }),
         labelNodes.length > 0 ? h('span', { class: 'rc-checkbox-label' }, ...labelNodes) : null,

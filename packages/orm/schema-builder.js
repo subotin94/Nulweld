@@ -3,9 +3,47 @@ import { resolveEntityMetadata } from './entity.js';
 import { isColumnBuilder } from './metadata.js';
 import { isSqlFragment, compileSql } from './sql-tag.js';
 import { ProductionSyncError } from './errors.js';
-import { toSnakeCase, quoteTableName } from './utils.js';
+import { assertSafeKey, toSnakeCase, quoteTableName } from './utils.js';
 
 const INTERNAL_TABLES = new Set(['_nulweld_migrations', '_nulweld_seeds']);
+
+/**
+ * Builds a deterministic snapshot map key for a table (schema-qualified when `schema` is set).
+ * @param {string} tableName
+ * @param {string | null | undefined} [schema]
+ * @returns {string}
+ */
+export function getTableSnapshotKey(tableName, schema) {
+  return schema ? `${schema}.${tableName}` : tableName;
+}
+
+/**
+ * Normalizes and validates a partial-index WHERE predicate (literal-only SqlFragment or string).
+ * Rejects bound parameters and SQL statement-break/comment sequences (`;`, `--`, `/*`, `*\/`, NUL).
+ * @param {unknown} rawWhere
+ * @param {any} dialect
+ * @returns {string | null}
+ */
+function normalizeIndexWhere(rawWhere, dialect) {
+  if (rawWhere === null || rawWhere === undefined) return null;
+  let text = '';
+  if (isSqlFragment(rawWhere)) {
+    const compiled = compileSql(rawWhere, dialect, 1);
+    if (compiled.params.length > 0) {
+      throw new RangeError(
+        'Partial index WHERE clauses do not support bound parameters; use literal SQL expressions.'
+      );
+    }
+    text = compiled.text.trim();
+  } else {
+    text = String(rawWhere).trim();
+  }
+  if (!text) return null;
+  if (/[;\0]|--|\/\*|\*\//.test(text)) {
+    throw new RangeError(`Unsafe SQL in partial index WHERE clause: "${text}"`);
+  }
+  return text;
+}
 
 const ALLOWED_FK_ACTIONS = new Set([
   'CASCADE',
@@ -52,7 +90,11 @@ function escapeDefaultString(value, dialect) {
  */
 function formatDefaultClause(colDef, dialect) {
   if (colDef.generated === 'now' || colDef.isCreatedAt || colDef.isUpdatedAt) {
-    return `DEFAULT (${dialect.nowExpression()})`;
+    const nowExpr = dialect.nowExpression();
+    if (dialect.name === 'mysql') {
+      return `DEFAULT ${nowExpr}`;
+    }
+    return `DEFAULT (${nowExpr})`;
   }
   if (!colDef.hasDefault || colDef.defaultValue === undefined || typeof colDef.defaultValue === 'function') {
     return null;
@@ -115,8 +157,8 @@ export function buildColumnDdl(colDef, dialect, opts = {}) {
 
   const defSql = formatDefaultClause(colDef, dialect);
   if (defSql) {
-    // SQLite ALTER TABLE ADD COLUMN disallows non-constant expression defaults like strftime(...)
-    if (opts.isAlter && dialect.name === 'sqlite' && defSql.includes('(')) {
+    // SQLite ALTER TABLE ADD COLUMN disallows non-constant expression defaults like DEFAULT (strftime(...))
+    if (opts.isAlter && dialect.name === 'sqlite' && defSql.startsWith('DEFAULT (')) {
       // Skip expression default on SQLite ALTER TABLE; app layer populates timestamps
     } else {
       parts.push(defSql);
@@ -167,6 +209,7 @@ class TableColumnDef {
       isDeletedAt: Boolean(cfg.isDeletedAt),
       isVersion: Boolean(cfg.isVersion),
       references: cfg.references ?? null,
+      nativeType: cfg.nativeType ?? undefined,
     };
   }
 
@@ -512,27 +555,20 @@ export class SchemaBuilder {
     const uniqueSql = opts.unique ? 'UNIQUE ' : '';
     const ifNotExists = opts.ifNotExists !== false && d.name !== 'mysql' ? 'IF NOT EXISTS ' : '';
     const colList = columns.map((c) => d.quoteIdent(c)).join(', ');
-    const tableSql = quoteTableName(d, tableName, opts.schema);
-    let whereSql = '';
-    /** @type {unknown[]} */
-    let params = [];
-    if (opts.where && d.name !== 'mysql') {
-      if (isSqlFragment(opts.where)) {
-        const compiled = compileSql(opts.where, d, 1);
-        if (compiled.text.trim()) {
-          whereSql = ` WHERE ${compiled.text.trim()}`;
-          params = compiled.params;
-        }
-      } else {
-        const trimmed = String(opts.where).trim();
-        if (trimmed) {
-          whereSql = ` WHERE ${trimmed}`;
-        }
-      }
-    }
+    // SQLite requires `CREATE INDEX schema.idx ON tbl (...)`, whereas Postgres/MySQL use `ON schema.tbl (...)`
+    const indexSql =
+      d.name === 'sqlite' && opts.schema
+        ? quoteTableName(d, indexName, opts.schema)
+        : d.quoteIdent(indexName);
+    const tableSql =
+      d.name === 'sqlite' && opts.schema
+        ? d.quoteIdent(tableName)
+        : quoteTableName(d, tableName, opts.schema);
+    const validatedWhere = normalizeIndexWhere(opts.where, d);
+    const whereSql = validatedWhere && d.name !== 'mysql' ? ` WHERE ${validatedWhere}` : '';
     this._statements.push({
-      sql: `CREATE ${uniqueSql}INDEX ${ifNotExists}${d.quoteIdent(indexName)} ON ${tableSql} (${colList})${whereSql}`,
-      params,
+      sql: `CREATE ${uniqueSql}INDEX ${ifNotExists}${indexSql} ON ${tableSql} (${colList})${whereSql}`,
+      params: [],
     });
     return this;
   }
@@ -545,7 +581,10 @@ export class SchemaBuilder {
    */
   dropIndex(indexName, tableName, opts = {}) {
     const d = this.dialect;
-    if (d.name === 'mysql' && tableName) {
+    if (d.name === 'mysql') {
+      if (!tableName) {
+        throw new RangeError(`MySQL dropIndex("${indexName}") requires a tableName.`);
+      }
       const tableSql = quoteTableName(d, tableName, opts.schema);
       this._statements.push({
         sql: `DROP INDEX ${d.quoteIdent(indexName)} ON ${tableSql}`,
@@ -600,14 +639,15 @@ export class SchemaBuilder {
 /**
  * Introspects a live database into a normalized SchemaSnapshot.
  * @param {any} driver
+ * @param {{ schemas?: string[] }} [opts]
  */
-export async function introspectDatabase(driver) {
+export async function introspectDatabase(driver, opts = {}) {
   const dialect = driver.dialect;
   /** @type {{ version: number, dialect: string, tables: Record<string, any> }} */
   const snapshot = {
     version: 1,
     dialect: dialect.name,
-    tables: {},
+    tables: Object.create(null),
   };
 
   if (dialect.name === 'sqlite') {
@@ -615,12 +655,13 @@ export async function introspectDatabase(driver) {
     for (const row of tablesRes.rows) {
       const tableName = String(row.name);
       if (INTERNAL_TABLES.has(tableName)) continue;
+      assertSafeKey(tableName);
 
       const colsRes = await driver.query(`PRAGMA table_info(${dialect.quoteIdent(tableName)})`);
       /** @type {Record<string, any>} */
-      const columns = {};
+      const columns = Object.create(null);
       for (const c of colsRes.rows) {
-        const colName = String(c.name);
+        const colName = assertSafeKey(String(c.name));
         columns[colName] = {
           columnName: colName,
           sqlType: String(c.type || 'TEXT').toUpperCase(),
@@ -632,9 +673,9 @@ export async function introspectDatabase(driver) {
 
       const idxListRes = await driver.query(`PRAGMA index_list(${dialect.quoteIdent(tableName)})`);
       /** @type {Record<string, any>} */
-      const indexes = {};
+      const indexes = Object.create(null);
       for (const idx of idxListRes.rows) {
-        const idxName = String(idx.name);
+        const idxName = assertSafeKey(String(idx.name));
         if (idxName.startsWith('sqlite_autoindex_')) continue;
         const idxInfoRes = await driver.query(`PRAGMA index_info(${dialect.quoteIdent(idxName)})`);
         const idxCols = idxInfoRes.rows
@@ -656,147 +697,218 @@ export async function introspectDatabase(driver) {
         onUpdate: f.on_update && f.on_update !== 'NO ACTION' ? String(f.on_update) : null,
       }));
 
-      snapshot.tables[tableName] = { name: tableName, columns, indexes, foreignKeys };
+      snapshot.tables[tableName] = { name: tableName, schema: null, columns, indexes, foreignKeys };
     }
     return snapshot;
   }
 
   if (dialect.name === 'postgres') {
-    const tablesRes = await driver.query(
-      `SELECT table_name AS name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY table_name`
-    );
-    for (const row of tablesRes.rows) {
-      const tableName = String(row.name ?? row.table_name);
-      if (INTERNAL_TABLES.has(tableName)) continue;
-      const colsRes = await driver.query(
-        `SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 ORDER BY ordinal_position`,
-        [tableName]
-      );
-      /** @type {Record<string, any>} */
-      const columns = {};
-      for (const c of colsRes.rows) {
-        const colName = String(c.column_name);
-        columns[colName] = {
-          columnName: colName,
-          sqlType: String(c.data_type || 'TEXT').toUpperCase(),
-          nullable: String(c.is_nullable).toUpperCase() === 'YES',
-          primary: false,
-          defaultValue: c.column_default ?? null,
-        };
+    /** @type {Array<string | null>} */
+    const targetSchemas = [null];
+    if (Array.isArray(opts.schemas)) {
+      for (const s of opts.schemas) {
+        if (s && !targetSchemas.includes(s)) targetSchemas.push(s);
       }
+    }
 
-      // Introspect primary key columns
-      const pkRes = await driver.query(
-        `SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = current_schema() AND tc.table_name = $1 ORDER BY kcu.ordinal_position`,
-        [tableName]
-      );
-      for (const pkRow of pkRes.rows) {
-        const pkCol = String(pkRow.column_name);
-        if (columns[pkCol]) {
-          columns[pkCol].primary = true;
-        }
-      }
+    for (const targetSchema of targetSchemas) {
+      const tablesRes = targetSchema
+        ? await driver.query(
+            `SELECT table_name AS name FROM information_schema.tables WHERE table_schema = $1 AND table_type = 'BASE TABLE' ORDER BY table_name`,
+            [targetSchema]
+          )
+        : await driver.query(
+            `SELECT table_name AS name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY table_name`
+          );
 
-      // Introspect non-PK indexes
-      const idxRes = await driver.query(
-        `SELECT i.relname AS index_name, ix.indisunique AS is_unique, a.attname AS column_name, array_position(ix.indkey::int2[], a.attnum) AS seq FROM pg_class t JOIN pg_namespace ns ON ns.oid = t.relnamespace JOIN pg_index ix ON t.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) WHERE ns.nspname = current_schema() AND t.relname = $1 AND NOT ix.indisprimary ORDER BY i.relname, seq`,
-        [tableName]
-      );
-      /** @type {Record<string, { name: string, columns: string[], unique: boolean }>} */
-      const indexes = {};
-      for (const idxRow of idxRes.rows) {
-        const idxName = String(idxRow.index_name);
-        if (!indexes[idxName]) {
-          indexes[idxName] = {
-            name: idxName,
-            columns: [],
-            unique: Boolean(idxRow.is_unique),
+      for (const row of tablesRes.rows) {
+        const tableName = assertSafeKey(String(row.name ?? row.table_name));
+        if (INTERNAL_TABLES.has(tableName)) continue;
+        const schemaFilterSql = targetSchema ? '$2' : 'current_schema()';
+        const qParams = targetSchema ? [tableName, targetSchema] : [tableName];
+
+        const colsRes = await driver.query(
+          `SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = ${schemaFilterSql} AND table_name = $1 ORDER BY ordinal_position`,
+          qParams
+        );
+        /** @type {Record<string, any>} */
+        const columns = Object.create(null);
+        for (const c of colsRes.rows) {
+          const colName = assertSafeKey(String(c.column_name));
+          columns[colName] = {
+            columnName: colName,
+            sqlType: String(c.data_type || 'TEXT').toUpperCase(),
+            nullable: String(c.is_nullable).toUpperCase() === 'YES',
+            primary: false,
+            defaultValue: c.column_default ?? null,
           };
         }
-        indexes[idxName].columns.push(String(idxRow.column_name));
+
+        // Introspect primary key columns
+        const pkRes = await driver.query(
+          `SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = ${schemaFilterSql} AND tc.table_name = $1 ORDER BY kcu.ordinal_position`,
+          qParams
+        );
+        for (const pkRow of pkRes.rows) {
+          const pkCol = String(pkRow.column_name);
+          if (Object.hasOwn(columns, pkCol)) {
+            columns[pkCol].primary = true;
+          }
+        }
+
+        // Introspect explicit non-PK, non-constraint-backed indexes (excludes implicit UNIQUE constraint indexes)
+        const idxRes = await driver.query(
+          `SELECT i.relname AS index_name, ix.indisunique AS is_unique, a.attname AS column_name, array_position(ix.indkey::int2[], a.attnum) AS seq FROM pg_class t JOIN pg_namespace ns ON ns.oid = t.relnamespace JOIN pg_index ix ON t.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) LEFT JOIN pg_constraint con ON con.conindid = ix.indexrelid WHERE ns.nspname = ${schemaFilterSql} AND t.relname = $1 AND NOT ix.indisprimary AND con.oid IS NULL ORDER BY i.relname, seq`,
+          qParams
+        );
+        /** @type {Record<string, { name: string, columns: string[], unique: boolean }>} */
+        const indexes = Object.create(null);
+        for (const idxRow of idxRes.rows) {
+          const idxName = assertSafeKey(String(idxRow.index_name));
+          if (!Object.hasOwn(indexes, idxName)) {
+            indexes[idxName] = {
+              name: idxName,
+              columns: [],
+              unique: Boolean(idxRow.is_unique),
+            };
+          }
+          indexes[idxName].columns.push(String(idxRow.column_name));
+        }
+
+        // Introspect foreign keys
+        const fkRes = await driver.query(
+          `SELECT kcu.column_name, ccu.table_name AS ref_table, ccu.column_name AS ref_column, rc.delete_rule AS on_delete, rc.update_rule AS on_update FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema JOIN information_schema.referential_constraints rc ON tc.constraint_name = rc.constraint_name AND tc.constraint_schema = rc.constraint_schema JOIN information_schema.constraint_column_usage ccu ON rc.unique_constraint_name = ccu.constraint_name AND rc.unique_constraint_schema = ccu.constraint_schema WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = ${schemaFilterSql} AND tc.table_name = $1 ORDER BY kcu.ordinal_position`,
+          qParams
+        );
+        const foreignKeys = fkRes.rows.map((f) => ({
+          column: String(f.column_name),
+          refTable: String(f.ref_table),
+          refColumn: String(f.ref_column),
+          onDelete: f.on_delete && String(f.on_delete).toUpperCase() !== 'NO ACTION' ? String(f.on_delete) : null,
+          onUpdate: f.on_update && String(f.on_update).toUpperCase() !== 'NO ACTION' ? String(f.on_update) : null,
+        }));
+
+        const tblKey = assertSafeKey(getTableSnapshotKey(tableName, targetSchema));
+        snapshot.tables[tblKey] = { name: tableName, schema: targetSchema, columns, indexes, foreignKeys };
       }
-
-      // Introspect foreign keys
-      const fkRes = await driver.query(
-        `SELECT kcu.column_name, ccu.table_name AS ref_table, ccu.column_name AS ref_column, rc.delete_rule AS on_delete, rc.update_rule AS on_update FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema JOIN information_schema.referential_constraints rc ON tc.constraint_name = rc.constraint_name AND tc.constraint_schema = rc.constraint_schema JOIN information_schema.constraint_column_usage ccu ON rc.unique_constraint_name = ccu.constraint_name AND rc.unique_constraint_schema = ccu.constraint_schema WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = current_schema() AND tc.table_name = $1 ORDER BY kcu.ordinal_position`,
-        [tableName]
-      );
-      const foreignKeys = fkRes.rows.map((f) => ({
-        column: String(f.column_name),
-        refTable: String(f.ref_table),
-        refColumn: String(f.ref_column),
-        onDelete: f.on_delete && String(f.on_delete).toUpperCase() !== 'NO ACTION' ? String(f.on_delete) : null,
-        onUpdate: f.on_update && String(f.on_update).toUpperCase() !== 'NO ACTION' ? String(f.on_update) : null,
-      }));
-
-      snapshot.tables[tableName] = { name: tableName, columns, indexes, foreignKeys };
     }
     return snapshot;
   }
 
   if (dialect.name === 'mysql') {
-    const tablesRes = await driver.query(
-      `SELECT table_name AS name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' ORDER BY table_name`
-    );
-    for (const row of tablesRes.rows) {
-      const tableName = String(row.name ?? row.TABLE_NAME ?? row.table_name);
-      if (INTERNAL_TABLES.has(tableName)) continue;
-      const colsRes = await driver.query(
-        `SELECT column_name, column_type, is_nullable, column_key, column_default FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? ORDER BY ordinal_position`,
-        [tableName]
-      );
-      /** @type {Record<string, any>} */
-      const columns = {};
-      for (const c of colsRes.rows) {
-        const colName = String(c.column_name ?? c.COLUMN_NAME);
-        columns[colName] = {
-          columnName: colName,
-          sqlType: String(c.column_type ?? c.COLUMN_TYPE ?? 'TEXT').toUpperCase(),
-          nullable: String(c.is_nullable ?? c.IS_NULLABLE).toUpperCase() === 'YES',
-          primary: String(c.column_key ?? c.COLUMN_KEY) === 'PRI',
-          defaultValue: c.column_default ?? c.COLUMN_DEFAULT ?? null,
-        };
+    /** @type {Array<string | null>} */
+    const targetSchemas = [null];
+    if (Array.isArray(opts.schemas)) {
+      for (const s of opts.schemas) {
+        if (s && !targetSchemas.includes(s)) targetSchemas.push(s);
       }
+    }
 
-      // Introspect non-PRIMARY indexes
-      const idxRes = await driver.query(
-        `SELECT index_name, column_name, non_unique, seq_in_index FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name <> 'PRIMARY' ORDER BY index_name, seq_in_index`,
-        [tableName]
-      );
-      /** @type {Record<string, { name: string, columns: string[], unique: boolean }>} */
-      const indexes = {};
-      for (const idxRow of idxRes.rows) {
-        const idxName = String(idxRow.index_name ?? idxRow.INDEX_NAME);
-        const idxCol = String(idxRow.column_name ?? idxRow.COLUMN_NAME);
-        const nonUnique = Number(idxRow.non_unique ?? idxRow.NON_UNIQUE ?? 1);
-        if (!indexes[idxName]) {
-          indexes[idxName] = {
-            name: idxName,
-            columns: [],
-            unique: nonUnique === 0,
+    for (const targetSchema of targetSchemas) {
+      const tablesRes = targetSchema
+        ? await driver.query(
+            `SELECT table_name AS name FROM information_schema.tables WHERE table_schema = ? AND table_type = 'BASE TABLE' ORDER BY table_name`,
+            [targetSchema]
+          )
+        : await driver.query(
+            `SELECT table_name AS name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' ORDER BY table_name`
+          );
+
+      for (const row of tablesRes.rows) {
+        const tableName = assertSafeKey(String(row.name ?? row.TABLE_NAME ?? row.table_name));
+        if (INTERNAL_TABLES.has(tableName)) continue;
+        const schemaExpr = targetSchema ? '?' : 'DATABASE()';
+        const qParams = targetSchema ? [targetSchema, tableName] : [tableName];
+
+        const colsRes = await driver.query(
+          `SELECT column_name, column_type, is_nullable, column_key, column_default FROM information_schema.columns WHERE table_schema = ${schemaExpr} AND table_name = ? ORDER BY ordinal_position`,
+          qParams
+        );
+        /** @type {Record<string, any>} */
+        const columns = Object.create(null);
+        for (const c of colsRes.rows) {
+          const colName = assertSafeKey(String(c.column_name ?? c.COLUMN_NAME));
+          const colKey = String(c.column_key ?? c.COLUMN_KEY ?? '');
+          columns[colName] = {
+            columnName: colName,
+            sqlType: String(c.column_type ?? c.COLUMN_TYPE ?? 'TEXT').toUpperCase(),
+            nullable: String(c.is_nullable ?? c.IS_NULLABLE).toUpperCase() === 'YES',
+            primary: colKey === 'PRI',
+            unique: colKey === 'UNI',
+            defaultValue: c.column_default ?? c.COLUMN_DEFAULT ?? null,
           };
         }
-        indexes[idxName].columns.push(idxCol);
+
+        // Introspect non-PRIMARY indexes
+        const idxRes = await driver.query(
+          `SELECT index_name, column_name, non_unique, seq_in_index FROM information_schema.statistics WHERE table_schema = ${schemaExpr} AND table_name = ? AND index_name <> 'PRIMARY' ORDER BY index_name, seq_in_index`,
+          qParams
+        );
+        /** @type {Record<string, { name: string, columns: string[], unique: boolean }>} */
+        const rawIndexes = Object.create(null);
+        for (const idxRow of idxRes.rows) {
+          const idxName = assertSafeKey(String(idxRow.index_name ?? idxRow.INDEX_NAME));
+          const idxCol = String(idxRow.column_name ?? idxRow.COLUMN_NAME);
+          const nonUnique = Number(idxRow.non_unique ?? idxRow.NON_UNIQUE ?? 1);
+          if (!Object.hasOwn(rawIndexes, idxName)) {
+            rawIndexes[idxName] = {
+              name: idxName,
+              columns: [],
+              unique: nonUnique === 0,
+            };
+          }
+          rawIndexes[idxName].columns.push(idxCol);
+        }
+
+        // Introspect foreign keys (including constraint_name so InnoDB auto-FK indexes are excluded cleanly)
+        const fkRes = await driver.query(
+          `SELECT kcu.constraint_name, kcu.column_name, kcu.referenced_table_name AS ref_table, kcu.referenced_column_name AS ref_column, rc.delete_rule AS on_delete, rc.update_rule AS on_update FROM information_schema.key_column_usage kcu JOIN information_schema.referential_constraints rc ON kcu.constraint_name = rc.constraint_name AND kcu.table_schema = rc.constraint_schema WHERE kcu.table_schema = ${schemaExpr} AND kcu.table_name = ? AND kcu.referenced_table_name IS NOT NULL ORDER BY kcu.ordinal_position`,
+          qParams
+        );
+        /** @type {Set<string>} */
+        const fkConstraintNames = new Set();
+        /** @type {Set<string>} */
+        const fkColumns = new Set();
+        const foreignKeys = fkRes.rows.map((f) => {
+          const cName = f.constraint_name ?? f.CONSTRAINT_NAME;
+          const col = String(f.column_name ?? f.COLUMN_NAME);
+          if (cName) fkConstraintNames.add(String(cName));
+          fkColumns.add(col);
+          const onDel = f.on_delete ?? f.DELETE_RULE ?? null;
+          const onUpd = f.on_update ?? f.UPDATE_RULE ?? null;
+          return {
+            column: col,
+            refTable: String(f.ref_table ?? f.REFERENCED_TABLE_NAME),
+            refColumn: String(f.ref_column ?? f.REFERENCED_COLUMN_NAME),
+            onDelete: onDel && String(onDel).toUpperCase() !== 'NO ACTION' ? String(onDel) : null,
+            onUpdate: onUpd && String(onUpd).toUpperCase() !== 'NO ACTION' ? String(onUpd) : null,
+          };
+        });
+
+        // Filter out implicit single-column UNIQUE indexes and InnoDB auto-created FK support indexes
+        /** @type {Record<string, { name: string, columns: string[], unique: boolean }>} */
+        const indexes = Object.create(null);
+        for (const [idxName, idx] of Object.entries(rawIndexes)) {
+          if (idx.unique && idx.columns.length === 1 && idxName === idx.columns[0]) {
+            if (Object.hasOwn(columns, idx.columns[0])) {
+              columns[idx.columns[0]].unique = true;
+            }
+            continue;
+          }
+          if (
+            !idx.unique &&
+            idx.columns.length === 1 &&
+            fkColumns.has(idx.columns[0]) &&
+            (idxName === idx.columns[0] || fkConstraintNames.has(idxName) || /_ibfk_\d+$/i.test(idxName))
+          ) {
+            continue;
+          }
+          indexes[idxName] = idx;
+        }
+
+        const tblKey = assertSafeKey(getTableSnapshotKey(tableName, targetSchema));
+        snapshot.tables[tblKey] = { name: tableName, schema: targetSchema, columns, indexes, foreignKeys };
       }
-
-      // Introspect foreign keys
-      const fkRes = await driver.query(
-        `SELECT kcu.column_name, kcu.referenced_table_name AS ref_table, kcu.referenced_column_name AS ref_column, rc.delete_rule AS on_delete, rc.update_rule AS on_update FROM information_schema.key_column_usage kcu JOIN information_schema.referential_constraints rc ON kcu.constraint_name = rc.constraint_name AND kcu.table_schema = rc.constraint_schema WHERE kcu.table_schema = DATABASE() AND kcu.table_name = ? AND kcu.referenced_table_name IS NOT NULL ORDER BY kcu.ordinal_position`,
-        [tableName]
-      );
-      const foreignKeys = fkRes.rows.map((f) => {
-        const onDel = f.on_delete ?? f.DELETE_RULE ?? null;
-        const onUpd = f.on_update ?? f.UPDATE_RULE ?? null;
-        return {
-          column: String(f.column_name ?? f.COLUMN_NAME),
-          refTable: String(f.ref_table ?? f.REFERENCED_TABLE_NAME),
-          refColumn: String(f.ref_column ?? f.REFERENCED_COLUMN_NAME),
-          onDelete: onDel && String(onDel).toUpperCase() !== 'NO ACTION' ? String(onDel) : null,
-          onUpdate: onUpd && String(onUpd).toUpperCase() !== 'NO ACTION' ? String(onUpd) : null,
-        };
-      });
-
-      snapshot.tables[tableName] = { name: tableName, columns, indexes, foreignKeys };
     }
     return snapshot;
   }
@@ -806,10 +918,15 @@ export async function introspectDatabase(driver) {
 
 /**
  * Topologically sorts entity metadata so referenced parent tables come before dependent FK tables.
+ * Keys entities by schema+table so identically named tables in separate schemas never collide.
  * @param {any[]} metas
  */
 function topologicalSortEntities(metas) {
-  const byTable = new Map(metas.map((m) => [m.table, m]));
+  /** @type {Map<string, any>} */
+  const byKey = new Map();
+  for (const m of metas) {
+    byKey.set(getTableSnapshotKey(m.table, m.schema), m);
+  }
   /** @type {Set<string>} */
   const visited = new Set();
   /** @type {Set<string>} */
@@ -819,16 +936,21 @@ function topologicalSortEntities(metas) {
 
   /** @param {any} meta */
   function visit(meta) {
-    if (visited.has(meta.table) || visiting.has(meta.table)) return;
-    visiting.add(meta.table);
+    const key = getTableSnapshotKey(meta.table, meta.schema);
+    if (visited.has(key) || visiting.has(key)) return;
+    visiting.add(key);
     for (const colDef of meta.getColumns()) {
-      const refTable = colDef.references?.table;
-      if (refTable && refTable !== meta.table && byTable.has(refTable)) {
-        visit(byTable.get(refTable));
+      const ref = colDef.references;
+      if (ref?.table) {
+        const refKey = getTableSnapshotKey(ref.table, ref.schema ?? null);
+        const target = byKey.get(refKey) ?? byKey.get(getTableSnapshotKey(ref.table, meta.schema)) ?? byKey.get(ref.table);
+        if (target && getTableSnapshotKey(target.table, target.schema) !== key) {
+          visit(target);
+        }
       }
     }
-    visiting.delete(meta.table);
-    visited.add(meta.table);
+    visiting.delete(key);
+    visited.add(key);
     ordered.push(meta);
   }
 
@@ -855,19 +977,20 @@ export function buildSnapshotFromEntities(entities, dialect, namingStrategy = 's
   const snapshot = {
     version: 1,
     dialect: dialect.name,
-    tables: {},
+    tables: Object.create(null),
   };
 
   for (const meta of sortedMetas) {
     /** @type {Record<string, any>} */
-    const columns = {};
+    const columns = Object.create(null);
     /** @type {any[]} */
     const foreignKeys = [];
 
     for (const colDef of meta.getColumns()) {
-      columns[colDef.columnName] = {
+      const colName = assertSafeKey(colDef.columnName);
+      columns[colName] = {
         propertyName: colDef.propertyName,
-        columnName: colDef.columnName,
+        columnName: colName,
         kind: colDef.kind,
         sqlType: dialect.mapColumnType(colDef).toUpperCase(),
         primary: colDef.primary,
@@ -886,10 +1009,11 @@ export function buildSnapshotFromEntities(entities, dialect, namingStrategy = 's
         isDeletedAt: colDef.isDeletedAt,
         isVersion: colDef.isVersion,
         references: colDef.references,
+        nativeType: colDef.nativeType,
       };
       if (colDef.references) {
         foreignKeys.push({
-          column: colDef.columnName,
+          column: colName,
           refTable: colDef.references.table,
           refColumn: colDef.references.column,
           onDelete: colDef.references.onDelete,
@@ -899,17 +1023,19 @@ export function buildSnapshotFromEntities(entities, dialect, namingStrategy = 's
     }
 
     /** @type {Record<string, any>} */
-    const indexes = {};
+    const indexes = Object.create(null);
     for (const idx of meta.indexes) {
-      indexes[idx.name] = {
-        name: idx.name,
+      const idxName = assertSafeKey(idx.name);
+      indexes[idxName] = {
+        name: idxName,
         columns: idx.columnNames.slice(),
         unique: idx.unique,
-        where: idx.where ?? null,
+        where: normalizeIndexWhere(idx.where, dialect),
       };
     }
 
-    snapshot.tables[meta.table] = {
+    const tblKey = assertSafeKey(getTableSnapshotKey(meta.table, meta.schema));
+    snapshot.tables[tblKey] = {
       name: meta.table,
       schema: meta.schema ?? null,
       columns,
@@ -924,63 +1050,68 @@ export function buildSnapshotFromEntities(entities, dialect, namingStrategy = 's
       if (rel.kind !== 'manyToMany' || !rel.isOwning) continue;
       const resolved = meta.resolveRelation(rel.propertyName);
       const jtName = resolved.joinTableName;
-      if (snapshot.tables[jtName]) continue;
+      const jtSchema = resolved.joinTableSchema ?? meta.schema ?? null;
+      const jtKey = assertSafeKey(getTableSnapshotKey(jtName, jtSchema));
+      if (Object.hasOwn(snapshot.tables, jtKey)) continue;
 
       const srcPk = resolved.sourcePk;
       const tgtPk = resolved.targetPk;
       const onDelete = rel.onDelete || 'CASCADE';
 
-      snapshot.tables[jtName] = {
+      const jtCols = Object.create(null);
+      jtCols[assertSafeKey(resolved.joinColumn)] = {
+        columnName: resolved.joinColumn,
+        kind: srcPk.kind,
+        sqlType: dialect.mapColumnType(srcPk).toUpperCase(),
+        primary: true,
+        autoIncrement: false,
+        nullable: false,
+        unique: false,
+        hasDefault: false,
+        defaultValue: null,
+        length: srcPk.length,
+        references: {
+          table: meta.table,
+          schema: meta.schema ?? null,
+          column: srcPk.columnName,
+          onDelete,
+          onUpdate: rel.onUpdate,
+        },
+      };
+      jtCols[assertSafeKey(resolved.inverseJoinColumn)] = {
+        columnName: resolved.inverseJoinColumn,
+        kind: tgtPk.kind,
+        sqlType: dialect.mapColumnType(tgtPk).toUpperCase(),
+        primary: true,
+        autoIncrement: false,
+        nullable: false,
+        unique: false,
+        hasDefault: false,
+        defaultValue: null,
+        length: tgtPk.length,
+        references: {
+          table: resolved.targetMeta.table,
+          schema: resolved.targetMeta.schema ?? null,
+          column: tgtPk.columnName,
+          onDelete,
+          onUpdate: rel.onUpdate,
+        },
+      };
+
+      const jtIdxName = assertSafeKey(`idx_${toSnakeCase(jtName)}_${toSnakeCase(resolved.inverseJoinColumn)}`);
+      const jtIndexes = Object.create(null);
+      jtIndexes[jtIdxName] = {
+        name: jtIdxName,
+        columns: [resolved.inverseJoinColumn],
+        unique: false,
+      };
+
+      snapshot.tables[jtKey] = {
         name: jtName,
-        schema: resolved.joinTableSchema ?? meta.schema ?? null,
+        schema: jtSchema,
         isJoinTable: true,
-        columns: {
-          [resolved.joinColumn]: {
-            columnName: resolved.joinColumn,
-            kind: srcPk.kind,
-            sqlType: dialect.mapColumnType(srcPk).toUpperCase(),
-            primary: true,
-            autoIncrement: false,
-            nullable: false,
-            unique: false,
-            hasDefault: false,
-            defaultValue: null,
-            length: srcPk.length,
-            references: {
-              table: meta.table,
-              schema: meta.schema ?? null,
-              column: srcPk.columnName,
-              onDelete,
-              onUpdate: rel.onUpdate,
-            },
-          },
-          [resolved.inverseJoinColumn]: {
-            columnName: resolved.inverseJoinColumn,
-            kind: tgtPk.kind,
-            sqlType: dialect.mapColumnType(tgtPk).toUpperCase(),
-            primary: true,
-            autoIncrement: false,
-            nullable: false,
-            unique: false,
-            hasDefault: false,
-            defaultValue: null,
-            length: tgtPk.length,
-            references: {
-              table: resolved.targetMeta.table,
-              schema: resolved.targetMeta.schema ?? null,
-              column: tgtPk.columnName,
-              onDelete,
-              onUpdate: rel.onUpdate,
-            },
-          },
-        },
-        indexes: {
-          [`idx_${toSnakeCase(jtName)}_${toSnakeCase(resolved.inverseJoinColumn)}`]: {
-            name: `idx_${toSnakeCase(jtName)}_${toSnakeCase(resolved.inverseJoinColumn)}`,
-            columns: [resolved.inverseJoinColumn],
-            unique: false,
-          },
-        },
+        columns: jtCols,
+        indexes: jtIndexes,
         foreignKeys: [
           {
             column: resolved.joinColumn,
@@ -1006,62 +1137,86 @@ export function buildSnapshotFromEntities(entities, dialect, namingStrategy = 's
 
 /**
  * Computes structural diff between two SchemaSnapshots (`fromSnapshot` -> `toSnapshot`).
+ * Uses null-safe own-property checks and schema-qualified keys.
  * @param {any} fromSnapshot
  * @param {any} toSnapshot
  */
 export function diffSnapshots(fromSnapshot, toSnapshot) {
-  const prevTables = fromSnapshot?.tables ?? {};
-  const nextTables = toSnapshot?.tables ?? {};
+  /** @type {Record<string, any>} */
+  const prevTables = Object.create(null);
+  if (fromSnapshot?.tables && typeof fromSnapshot.tables === 'object') {
+    for (const [rawKey, tbl] of Object.entries(fromSnapshot.tables)) {
+      if (!tbl || typeof tbl !== 'object') continue;
+      const tblName = tbl.name ?? rawKey;
+      const canonicalKey = assertSafeKey(getTableSnapshotKey(tblName, tbl.schema ?? null));
+      prevTables[canonicalKey] = tbl;
+    }
+  }
+
+  /** @type {Record<string, any>} */
+  const nextTables = Object.create(null);
+  if (toSnapshot?.tables && typeof toSnapshot.tables === 'object') {
+    for (const [rawKey, tbl] of Object.entries(toSnapshot.tables)) {
+      if (!tbl || typeof tbl !== 'object') continue;
+      const tblName = tbl.name ?? rawKey;
+      const canonicalKey = assertSafeKey(getTableSnapshotKey(tblName, tbl.schema ?? null));
+      nextTables[canonicalKey] = tbl;
+    }
+  }
 
   /** @type {any[]} */
   const tablesToCreate = [];
   /** @type {string[]} */
   const tablesToDrop = [];
-  /** @type {Array<{ table: string, column: any }>} */
+  /** @type {Array<{ table: string, tableKey: string, schema: string | null, column: any }>} */
   const columnsToAdd = [];
-  /** @type {Array<{ table: string, columnName: string }>} */
+  /** @type {Array<{ table: string, tableKey: string, schema: string | null, columnName: string }>} */
   const columnsToDrop = [];
-  /** @type {Array<{ table: string, index: any }>} */
+  /** @type {Array<{ table: string, tableKey: string, schema: string | null, index: any }>} */
   const indexesToAdd = [];
-  /** @type {Array<{ table: string, indexName: string }>} */
+  /** @type {Array<{ table: string, tableKey: string, schema: string | null, indexName: string }>} */
   const indexesToDrop = [];
 
-  for (const [tableName, nextTable] of Object.entries(nextTables)) {
-    const prevTable = prevTables[tableName];
+  for (const [tableKey, nextTable] of Object.entries(nextTables)) {
+    const tableName = nextTable.name ?? tableKey;
+    const tblSchema = nextTable.schema ?? null;
+    const prevTable = Object.hasOwn(prevTables, tableKey) ? prevTables[tableKey] : null;
     if (!prevTable) {
       tablesToCreate.push(nextTable);
       continue;
     }
 
-    for (const [colName, nextCol] of Object.entries(nextTable.columns)) {
-      if (!prevTable.columns[colName]) {
-        columnsToAdd.push({ table: tableName, column: nextCol });
+    const prevCols = prevTable.columns ?? Object.create(null);
+    const nextCols = nextTable.columns ?? Object.create(null);
+    for (const [colName, nextCol] of Object.entries(nextCols)) {
+      if (!Object.hasOwn(prevCols, colName)) {
+        columnsToAdd.push({ table: tableName, tableKey, schema: tblSchema, column: nextCol });
       }
     }
 
-    for (const colName of Object.keys(prevTable.columns)) {
-      if (!nextTable.columns[colName]) {
-        columnsToDrop.push({ table: tableName, columnName: colName });
+    for (const colName of Object.keys(prevCols)) {
+      if (!Object.hasOwn(nextCols, colName)) {
+        columnsToDrop.push({ table: tableName, tableKey, schema: tblSchema, columnName: colName });
       }
     }
 
-    const prevIndexes = prevTable.indexes ?? {};
-    const nextIndexes = nextTable.indexes ?? {};
+    const prevIndexes = prevTable.indexes ?? Object.create(null);
+    const nextIndexes = nextTable.indexes ?? Object.create(null);
     for (const [idxName, nextIdx] of Object.entries(nextIndexes)) {
-      if (!prevIndexes[idxName]) {
-        indexesToAdd.push({ table: tableName, index: nextIdx });
+      if (!Object.hasOwn(prevIndexes, idxName)) {
+        indexesToAdd.push({ table: tableName, tableKey, schema: tblSchema, index: nextIdx });
       }
     }
     for (const idxName of Object.keys(prevIndexes)) {
-      if (!nextIndexes[idxName]) {
-        indexesToDrop.push({ table: tableName, indexName: idxName });
+      if (!Object.hasOwn(nextIndexes, idxName)) {
+        indexesToDrop.push({ table: tableName, tableKey, schema: tblSchema, indexName: idxName });
       }
     }
   }
 
-  for (const tableName of Object.keys(prevTables)) {
-    if (!nextTables[tableName]) {
-      tablesToDrop.push(tableName);
+  for (const tableKey of Object.keys(prevTables)) {
+    if (!Object.hasOwn(nextTables, tableKey)) {
+      tablesToDrop.push(tableKey);
     }
   }
 
@@ -1086,20 +1241,31 @@ export function diffSnapshots(fromSnapshot, toSnapshot) {
 
 /**
  * Synchronizes registered DataSource entities with the live database.
- * Hard-blocked when `NODE_ENV === 'production'` unless `allowUnsafeProductionSync: true` is explicitly passed.
+ * Hard-blocked when `NODE_ENV` normalizes to `'production'` or `'prod'` unless `allowUnsafeProductionSync: true` is explicitly passed.
  *
  * @param {any} dataSource
  * @param {{ dropUnusedColumns?: boolean }} [options]
  */
 export async function synchronizeSchema(dataSource, options = {}) {
+  const normalizedEnv = String(process.env.NODE_ENV ?? '').trim().toLowerCase();
   if (
-    process.env.NODE_ENV === 'production' &&
+    (normalizedEnv === 'production' || normalizedEnv === 'prod') &&
     dataSource.options?.allowUnsafeProductionSync !== true
   ) {
     throw new ProductionSyncError();
   }
 
-  const liveSnapshot = await introspectDatabase(dataSource.driver);
+  const extraSchemas = Array.from(
+    new Set(
+      dataSource.entities
+        .map((e) => e.schema)
+        .filter((s) => typeof s === 'string' && s.length > 0)
+    )
+  );
+  const liveSnapshot = await introspectDatabase(
+    dataSource.driver,
+    extraSchemas.length > 0 ? { schemas: extraSchemas } : {}
+  );
   const desiredSnapshot = buildSnapshotFromEntities(
     dataSource.entities,
     dataSource.dialect,
@@ -1129,24 +1295,21 @@ export async function synchronizeSchema(dataSource, options = {}) {
     );
   }
 
-  for (const { table, column } of diff.columnsToAdd) {
-    const schema = desiredSnapshot.tables[table]?.schema ?? null;
+  for (const { table, schema, column } of diff.columnsToAdd) {
     builder.addColumn(table, column.columnName, column, schema ? { schema } : {});
   }
 
   if (options.dropUnusedColumns) {
-    for (const { table, columnName } of diff.columnsToDrop) {
-      const schema = desiredSnapshot.tables[table]?.schema ?? null;
+    for (const { table, schema, columnName } of diff.columnsToDrop) {
       builder.dropColumn(table, columnName, schema ? { schema } : {});
     }
   }
 
-  for (const { table, index } of diff.indexesToAdd) {
-    const schema = desiredSnapshot.tables[table]?.schema ?? null;
+  for (const { table, schema, index } of diff.indexesToAdd) {
     builder.addIndex(table, index.name, index.columns, {
       unique: index.unique,
       where: index.where ?? null,
-      schema,
+      schema: schema ?? null,
     });
   }
 

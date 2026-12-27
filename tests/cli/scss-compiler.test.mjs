@@ -620,3 +620,104 @@ test('scss: throws clear errors on unsupported @forward, @extend, @use ... with,
     },
   );
 });
+
+test('scss: supports negative namespaced vars, leading-hyphen private vars, not(...), parenthesized boolean comparisons, @function/@at-root diagnostics, and @use "." at rootDir', async () => {
+  // 1. Leading-hyphen private vars, not(...), and recursive parenthesized boolean comparisons
+  const exprSrc = `
+$-secret: 12px;
+$a: 1;
+$disabled: false;
+
+.box {
+  padding: $-secret;
+  margin: -$-secret;
+  @if not($disabled) {
+    display: flex;
+  }
+  @if not($a == 2) {
+    position: relative;
+  }
+  @if ($a == 1) == true {
+    opacity: 1;
+  }
+  @if ($a == 2) == false {
+    z-index: 5;
+  }
+  @if ($a == 1) != ($a == 2) {
+    overflow: hidden;
+  }
+  @if ("a)b") == "a)b" {
+    visibility: visible;
+  }
+}
+`;
+  const { css: exprCss } = compileScss(exprSrc, 'expr.scss');
+  assert.match(exprCss, /padding:\s*12px;/);
+  assert.match(exprCss, /margin:\s*-12px;/);
+  assert.match(exprCss, /display:\s*flex;/);
+  assert.match(exprCss, /position:\s*relative;/);
+  assert.match(exprCss, /opacity:\s*1;/);
+  assert.match(exprCss, /z-index:\s*5;/);
+  assert.match(exprCss, /overflow:\s*hidden;/);
+  assert.match(exprCss, /visibility:\s*visible;/);
+
+  // 2. Unsupported @function and @at-root throw clear diagnostics instead of leaking invalid CSS
+  assert.throws(
+    () => compileScss(`@function dbl($n) { @return $n * 2; }\n.a { width: 10px; }`, 'fn.scss'),
+    /Unsupported SCSS directive "@function" in .*fn\.scss:1:1/i,
+  );
+  assert.throws(
+    () => compileScss(`.card {\n  @at-root .escaped { color: red; }\n}`, 'atroot.scss'),
+    /Unsupported SCSS directive "@at-root" in .*atroot\.scss:2:3/i,
+  );
+
+  // 3. Negative namespaced vars (-tokens.$gap), `@use "."` / `@use "./"` at rootDir, and Windows case-insensitive dedup
+  await withTempProject(
+    {
+      '_index.scss': `
+$gap: 16px;
+.from-root-index { display: grid; }
+`,
+      '_tokens.scss': `
+$gap: 8px;
+.from-tokens { color: blue; }
+`,
+      'app.scss': `
+@use '.' as rootIdx;
+@use './' as rootIdx2;
+@use './tokens' as tokens;
+@use './TOKENS' as tokensDup;
+
+.panel {
+  margin: -tokens.$gap;
+  padding: 0 -rootIdx.$gap;
+  transform: translateX(-tokens.$gap);
+  gap: rootIdx2.$gap;
+  border-width: tokensDup.$gap;
+}
+`,
+    },
+    (dir) => {
+      const entry = path.join(dir, 'app.scss');
+      const src = fs.readFileSync(entry, 'utf8');
+      // On POSIX (case-sensitive FS), skip the uppercase ./TOKENS line; on Windows, test case-insensitive dedup
+      const effectiveSrc = process.platform === 'win32'
+        ? src
+        : src.replace("@use './TOKENS' as tokensDup;\n", '').replace('  border-width: tokensDup.$gap;\n', '');
+      const { css, dependencies } = compileScss(effectiveSrc, entry, { rootDir: dir });
+
+      assert.match(css, /margin:\s*-8px;/);
+      assert.match(css, /padding:\s*0 -16px;/);
+      assert.match(css, /transform:\s*translateX\(-8px\);/);
+      assert.match(css, /gap:\s*16px;/);
+      if (process.platform === 'win32') {
+        assert.match(css, /border-width:\s*8px;/);
+      }
+
+      // Root _index.scss and _tokens.scss each emitted once & deduplicated in dependencies
+      assert.equal((css.match(/\.from-root-index\s*\{/g) || []).length, 1);
+      assert.equal((css.match(/\.from-tokens\s*\{/g) || []).length, 1);
+      assert.equal(dependencies.length, 2);
+    },
+  );
+});

@@ -79,7 +79,7 @@ const PARAM_PROP_MODIFIERS = new Set([
   'public', 'private', 'protected', 'readonly', 'override',
 ]);
 
-/** TypeScript primitives & non-runtime utility types excluded from `__nulweldParamTypes`. */
+/** TypeScript primitives & non-runtime utility/global interfaces excluded from `__nulweldParamTypes`. */
 const NON_RUNTIME_TYPES = new Set([
   // TS primitives & special types
   'string', 'number', 'boolean', 'bigint', 'symbol', 'void', 'never',
@@ -92,6 +92,20 @@ const NON_RUNTIME_TYPES = new Set([
   'PromiseLike', 'ArrayLike', 'Iterable', 'AsyncIterable', 'Iterator',
   'AsyncIterator', 'IterableIterator', 'AsyncIterableIterator', 'Generator',
   'AsyncGenerator', 'ReadonlyArray', 'ReadonlyMap', 'ReadonlySet', 'PropertyKey',
+  'IteratorResult', 'IteratorYieldResult', 'IteratorReturnResult',
+  'Disposable', 'AsyncDisposable', 'TemplateStringsArray', 'IArguments',
+  'ImportMeta', 'CallableFunction', 'NewableFunction', 'ConcatArray', 'FlatArray',
+  'PropertyDescriptor', 'PropertyDescriptorMap', 'TypedPropertyDescriptor',
+  'ClassDecorator', 'PropertyDecorator', 'MethodDecorator', 'ParameterDecorator',
+  'PromiseConstructorLike', 'ArrayBufferView', 'ArrayBufferLike', 'BufferSource',
+  // Standard Web / Fetch / Node global type-only interfaces (no runtime constructor)
+  'RequestInit', 'ResponseInit', 'HeadersInit', 'BodyInit', 'RequestInfo',
+  'ErrorOptions', 'EventInit', 'EventListener', 'EventListenerObject',
+  'EventListenerOrEventListenerObject', 'AddEventListenerOptions', 'EventListenerOptions',
+  'TextDecodeOptions', 'TextDecoderOptions', 'QueuingStrategy',
+  'UnderlyingSource', 'UnderlyingSink', 'Transformer', 'StreamPipeOptions',
+  'URLSearchParamsInit', 'CryptoKeyPair', 'JsonWebKey',
+  'RsaHashedKeyGenParams', 'EcKeyGenParams', 'KeyFormat', 'KeyUsage', 'AlgorithmIdentifier',
 ]);
 
 const VALID_TYPE_PATH_RE = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*$/;
@@ -1639,8 +1653,17 @@ function collapseInlineJs(expr) {
         p += 2;
         while (p + 1 < len && !(expr.charCodeAt(p) === 42 && expr.charCodeAt(p + 1) === 47)) p++;
         p = Math.min(p + 2, len);
-        if (hasNewlineBetween(expr, cStart, p)) lex.noteNewline();
-        if (!out.endsWith(' ')) out += ' ';
+        if (hasNewlineBetween(expr, cStart, p)) {
+          if (shouldInsertAsiSemi(p)) {
+            out += '; ';
+            lex.onPunct(';');
+          } else {
+            lex.noteNewline();
+            if (!out.endsWith(' ')) out += ' ';
+          }
+        } else if (!out.endsWith(' ')) {
+          out += ' ';
+        }
         continue;
       }
       if (lex.canStartRegex()) {
@@ -3317,42 +3340,109 @@ class DecoratorTransformer {
     let headerParen = 0;
     let headerBracket = 0;
     let headerBrace = 0;
+    const headerLex = new JsLexState('expr');
 
     while (p < end) {
       const ch = src.charCodeAt(p);
-      if (ch === 34 || ch === 39) { p = skipString(src, p, end); continue; }
-      if (ch === 96) { p = skipTemplate(src, p, end); continue; }
-      if (ch === 47 && p + 1 < end && (src.charCodeAt(p + 1) === 47 || src.charCodeAt(p + 1) === 42)) {
-        p = skipWsAndComments(src, p, end);
+      if (isWhitespace(ch)) {
+        if (isLineBreak(ch)) headerLex.noteNewline();
+        p++;
         continue;
+      }
+      if (ch === 34 || ch === 39) {
+        p = skipString(src, p, end);
+        headerLex.onLiteral('string');
+        continue;
+      }
+      if (ch === 96) {
+        p = skipTemplate(src, p, end);
+        headerLex.onLiteral('template');
+        continue;
+      }
+      if (ch === 47) {
+        if (p + 1 < end && (src.charCodeAt(p + 1) === 47 || src.charCodeAt(p + 1) === 42)) {
+          const cStart = p;
+          p = skipWsAndComments(src, p, end);
+          if (hasNewlineBetween(src, cStart, p)) headerLex.noteNewline();
+          continue;
+        }
+        if (headerAngle === 0 && headerLex.canStartRegex()) {
+          p = skipRegex(src, p, end);
+          headerLex.onLiteral('regex');
+          continue;
+        }
       }
       if (headerAngle === 0 && headerParen === 0 && headerBracket === 0 && headerBrace === 0) {
         if (ch === 123) break; // opening `{` of class body!
-        if (isIdentStart(ch)) {
-          const ws = p;
-          let q = p + 1;
-          while (q < end && isIdentPart(src.charCodeAt(q))) q++;
-          const w = src.slice(ws, q);
+      }
+      if (isIdentStart(ch)) {
+        const ws = p;
+        let q = p + 1;
+        while (q < end && isIdentPart(src.charCodeAt(q))) q++;
+        const w = src.slice(ws, q);
+        if (headerAngle === 0 && headerParen === 0 && headerBracket === 0 && headerBrace === 0) {
           if (w === 'extends') {
             hasSuperClass = true;
             extendsExprStart = q;
           } else if (w === 'implements' && hasSuperClass && extendsExprEnd === -1) {
             extendsExprEnd = ws;
           }
-          p = q;
+        }
+        const isProp = headerLex.prev.type === 'punct' && (headerLex.prev.value === '.' || headerLex.prev.value === '?.');
+        headerLex.onIdent(w, isProp);
+        p = q;
+        continue;
+      }
+      if (ch >= 48 && ch <= 57) {
+        p++;
+        while (p < end && (isIdentPart(src.charCodeAt(p)) || src.charCodeAt(p) === 46)) p++;
+        headerLex.onLiteral('number');
+        continue;
+      }
+      if (ch === 60) {
+        headerAngle++;
+        headerLex.onPunct('<');
+      } else if (ch === 62) {
+        if (p > 0 && src.charCodeAt(p - 1) === 61) {
+          headerLex.onPunct('=>');
+          p++;
           continue;
         }
-      }
-      if (ch === 60) headerAngle++;
-      else if (ch === 62) {
-        if (p > 0 && src.charCodeAt(p - 1) === 61) { p++; continue; }
         if (headerAngle > 0) headerAngle--;
-      } else if (ch === 40) headerParen++;
-      else if (ch === 41) { if (headerParen > 0) headerParen--; }
-      else if (ch === 91) headerBracket++;
-      else if (ch === 93) { if (headerBracket > 0) headerBracket--; }
-      else if (ch === 123) headerBrace++;
-      else if (ch === 125) { if (headerBrace > 0) headerBrace--; }
+        headerLex.onPunct('>');
+      } else if (ch === 40) {
+        headerParen++;
+        headerLex.onPunct('(');
+      } else if (ch === 41) {
+        if (headerParen > 0) headerParen--;
+        headerLex.onPunct(')');
+      } else if (ch === 91) {
+        headerBracket++;
+        headerLex.onPunct('[');
+      } else if (ch === 93) {
+        if (headerBracket > 0) headerBracket--;
+        headerLex.onPunct(']');
+      } else if (ch === 123) {
+        headerBrace++;
+        headerLex.onOpenBrace(false);
+      } else if (ch === 125) {
+        if (headerBrace > 0) headerBrace--;
+        headerLex.onCloseBrace();
+      } else {
+        let mp = '';
+        for (let mi = 0; mi < MULTI_PUNCTS.length; mi++) {
+          if (src.startsWith(MULTI_PUNCTS[mi], p)) {
+            mp = MULTI_PUNCTS[mi];
+            break;
+          }
+        }
+        if (mp) {
+          headerLex.onPunct(mp);
+          p += mp.length;
+          continue;
+        }
+        headerLex.onPunct(src[p]);
+      }
       p++;
     }
 
@@ -3565,6 +3655,13 @@ class DecoratorTransformer {
     /** @type {Array<any> | null} */
     let ctorParsedParams = null;
 
+    /**
+     * Pending decorators collected from TypeScript method/constructor overload signatures
+     * (`!hasBody`), carried forward onto the matching implementation member.
+     * @type {Map<string, { memberDecorators: Array<{ expr: string, start: number, end: number }>, paramDecorators: Map<number, Array<{ expr: string, start: number, end: number }>> }>}
+     */
+    const pendingOverloadDecorators = new Map();
+
     const readIdent = (pos) => {
       if (pos >= bodyEnd || !isIdentStart(src.charCodeAt(pos))) return '';
       let q = pos + 1;
@@ -3719,6 +3816,12 @@ class DecoratorTransformer {
         memberName = src.slice(nameStart, p);
         keyExpr = JSON.stringify(memberName);
         nameEnd = p;
+        if (memberDecorators.length > 0) {
+          this.syntaxError(
+            `Decorators on private class member '${memberName}' are not supported; use TypeScript 'private ${memberName.slice(1)}' instead`,
+            memberStart,
+          );
+        }
       } else if (isIdentStart(nameCh)) {
         p++;
         while (p < bodyEnd && isIdentPart(src.charCodeAt(p))) p++;
@@ -3794,9 +3897,37 @@ class DecoratorTransformer {
 
         const bodyStartCheck = skipWsAndComments(src, retEnd, bodyEnd);
         const hasBody = bodyStartCheck < bodyEnd && src.charCodeAt(bodyStartCheck) === 123;
+        const overloadKey = isConstructor
+          ? 'ctor'
+          : `${isStatic ? 'static:' : 'inst:'}${isGetter ? 'get:' : isSetter ? 'set:' : ''}${keyExpr}`;
+
+        if (memberName.startsWith('#') && parsedParams.params.some((param) => param.decorators.length > 0)) {
+          this.syntaxError(
+            `Parameter decorators on private class method '${memberName}' are not supported; use TypeScript 'private ${memberName.slice(1)}' instead`,
+            memberStart,
+          );
+        }
 
         if (!hasBody) {
           // Abstract method or TypeScript overload signature without `{ ... }`
+          // Carry forward overload signature decorators onto the matching method implementation!
+          if (!isAbstract && (memberDecorators.length > 0 || parsedParams.params.some((param) => param.decorators.length > 0))) {
+            let bucket = pendingOverloadDecorators.get(overloadKey);
+            if (!bucket) {
+              bucket = { memberDecorators: [], paramDecorators: new Map() };
+              pendingOverloadDecorators.set(overloadKey, bucket);
+            }
+            if (memberDecorators.length > 0) {
+              bucket.memberDecorators.push(...memberDecorators);
+            }
+            for (const param of parsedParams.params) {
+              if (param.decorators.length > 0) {
+                const prevParamDecs = bucket.paramDecorators.get(param.runtimeIndex) || [];
+                prevParamDecs.push(...param.decorators);
+                bucket.paramDecorators.set(param.runtimeIndex, prevParamDecs);
+              }
+            }
+          }
           let sigEnd = retEnd;
           if (bodyStartCheck < bodyEnd && src.charCodeAt(bodyStartCheck) === 59) {
             sigEnd = bodyStartCheck + 1;
@@ -3811,6 +3942,31 @@ class DecoratorTransformer {
           });
           p = sigEnd;
           continue;
+        }
+
+        // Merge any pending decorators carried from preceding TS overload signature(s)
+        const pendingOverload = pendingOverloadDecorators.get(overloadKey);
+        if (pendingOverload) {
+          pendingOverloadDecorators.delete(overloadKey);
+          if (pendingOverload.memberDecorators.length > 0) {
+            memberDecorators.unshift(...pendingOverload.memberDecorators);
+          }
+          for (const [idx, decs] of pendingOverload.paramDecorators.entries()) {
+            const targetParam = parsedParams.params.find((param) => param.runtimeIndex === idx);
+            if (targetParam) {
+              targetParam.decorators.unshift(...decs);
+            } else {
+              parsedParams.params.push({
+                name: '',
+                runtimeIndex: idx,
+                isParamProp: false,
+                typeText: '',
+                hasInject: decs.some((d) => INJECT_DECORATOR_RE.test(d.expr)),
+                decorators: [...decs],
+                offset: memberStart,
+              });
+            }
+          }
         }
 
         const methodBodyCloseAfter = scanBalanced(src, bodyStartCheck, 123, 125, bodyEnd, 'block');
@@ -4138,7 +4294,7 @@ class DecoratorTransformer {
     const hasAnyDecorator =
       ctx.hasClassDecorators || hasMemberDecorators || hasParamDecorators;
     const shouldEmitParamTypes =
-      ctorParsedParams !== null && ctorParsedParams.length > 0 && hasAnyDecorator;
+      ctorParsedParams !== null && (ctorParsedParams.length > 0 || ctx.hasSuperClass) && hasAnyDecorator;
 
     const paramTypeTokens = shouldEmitParamTypes
       ? ctorParsedParams.map((param) =>
@@ -4336,14 +4492,38 @@ class DecoratorTransformer {
     let paren = 0;
     let brace = 0;
     let bracket = 0;
+    const exprLex = stopOnEquals ? null : new JsLexState('expr');
+    if (exprLex) exprLex.onPunct('=');
 
     while (p < end) {
       const ch = src.charCodeAt(p);
-      if (ch === 34 || ch === 39) { p = skipString(src, p, end); continue; }
-      if (ch === 96) { p = skipTemplate(src, p, end); continue; }
-      if (ch === 47 && p + 1 < end && (src.charCodeAt(p + 1) === 47 || src.charCodeAt(p + 1) === 42)) {
-        p = skipWsAndComments(src, p, end);
+      if (isWhitespace(ch)) {
+        if (exprLex && isLineBreak(ch)) exprLex.noteNewline();
+        p++;
         continue;
+      }
+      if (ch === 34 || ch === 39) {
+        p = skipString(src, p, end);
+        if (exprLex) exprLex.onLiteral('string');
+        continue;
+      }
+      if (ch === 96) {
+        p = skipTemplate(src, p, end);
+        if (exprLex) exprLex.onLiteral('template');
+        continue;
+      }
+      if (ch === 47) {
+        if (p + 1 < end && (src.charCodeAt(p + 1) === 47 || src.charCodeAt(p + 1) === 42)) {
+          const cStart = p;
+          p = skipWsAndComments(src, p, end);
+          if (exprLex && hasNewlineBetween(src, cStart, p)) exprLex.noteNewline();
+          continue;
+        }
+        if (exprLex && exprLex.canStartRegex()) {
+          p = skipRegex(src, p, end);
+          exprLex.onLiteral('regex');
+          continue;
+        }
       }
       if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) {
         if (ch === 44) return p; // `,`
@@ -4360,9 +4540,26 @@ class DecoratorTransformer {
         else if (ch === 125) { if (brace > 0) brace--; }
         else if (ch === 91) bracket++;
         else if (ch === 93) { if (bracket > 0) bracket--; }
+        p++;
       } else {
         // Expression mode (default parameter value): handle `new Map<string, number>()` without
-        // misinterpreting comparison operators like `1 < 2`!
+        // misinterpreting comparison operators like `1 < 2`, and skip regex literals like `/a, b/`.
+        if (isIdentStart(ch)) {
+          const ws = p;
+          let q = p + 1;
+          while (q < end && isIdentPart(src.charCodeAt(q))) q++;
+          const word = src.slice(ws, q);
+          const isProp = exprLex.prev.type === 'punct' && (exprLex.prev.value === '.' || exprLex.prev.value === '?.');
+          exprLex.onIdent(word, isProp);
+          p = q;
+          continue;
+        }
+        if (ch >= 48 && ch <= 57) {
+          p++;
+          while (p < end && (isIdentPart(src.charCodeAt(p)) || src.charCodeAt(p) === 46)) p++;
+          exprLex.onLiteral('number');
+          continue;
+        }
         if (ch === 60 && paren === 0 && brace === 0 && bracket === 0) {
           const afterGen = scanBalanced(src, p, 60, 62, end);
           if (afterGen !== -1) {
@@ -4373,14 +4570,27 @@ class DecoratorTransformer {
             }
           }
         }
-        if (ch === 40) paren++;
-        else if (ch === 41) { if (paren > 0) paren--; }
-        else if (ch === 123) brace++;
-        else if (ch === 125) { if (brace > 0) brace--; }
-        else if (ch === 91) bracket++;
-        else if (ch === 93) { if (bracket > 0) bracket--; }
+        if (ch === 40) { paren++; exprLex.onPunct('('); p++; continue; }
+        if (ch === 41) { if (paren > 0) paren--; exprLex.onPunct(')'); p++; continue; }
+        if (ch === 123) { brace++; exprLex.onOpenBrace(false); p++; continue; }
+        if (ch === 125) { if (brace > 0) brace--; exprLex.onCloseBrace(); p++; continue; }
+        if (ch === 91) { bracket++; exprLex.onPunct('['); p++; continue; }
+        if (ch === 93) { if (bracket > 0) bracket--; exprLex.onPunct(']'); p++; continue; }
+        let mp = '';
+        for (let mi = 0; mi < MULTI_PUNCTS.length; mi++) {
+          if (src.startsWith(MULTI_PUNCTS[mi], p)) {
+            mp = MULTI_PUNCTS[mi];
+            break;
+          }
+        }
+        if (mp) {
+          exprLex.onPunct(mp);
+          p += mp.length;
+          continue;
+        }
+        exprLex.onPunct(src[p]);
+        p++;
       }
-      p++;
     }
     return end;
   }
@@ -4888,16 +5098,50 @@ function insertParamPropAssignments(bodyInner, assignments, hasSuperClass) {
         if (afterSuper < len && bodyInner.charCodeAt(afterSuper) === 40) {
           const afterCall = scanBalanced(bodyInner, afterSuper, 40, 41, len);
           if (afterCall !== -1) {
+            const atStmtStart = lex.isAtStatementStart();
             const wrapBlock =
               (lex.prev.type === 'punct' && lex.prev.value === ')' && (lex.prev.parenKind === 'control' || lex.prev.parenKind === 'for')) ||
               (lex.prev.type === 'keyword' && (lex.prev.value === 'else' || lex.prev.value === 'do'));
             const afterCallWs = skipWsAndComments(bodyInner, afterCall, len);
+            const hasNlAfterCall = hasNewlineBetween(bodyInner, afterCall, afterCallWs);
+            const nextCh = afterCallWs < len ? bodyInner.charCodeAt(afterCallWs) : -1;
+
+            let isExprContinuation = false;
+            if (nextCh === 46 || nextCh === 63 || nextCh === 58 || nextCh === 44 || nextCh === 41 || nextCh === 93 || nextCh === 38 || nextCh === 124 || nextCh === 94 || nextCh === 42 || nextCh === 37 || nextCh === 61 || nextCh === 60 || nextCh === 62) {
+              isExprContinuation = true;
+            } else if (!hasNlAfterCall && (nextCh === 91 || nextCh === 40 || nextCh === 43 || nextCh === 45 || nextCh === 47 || nextCh === 33)) {
+              isExprContinuation = true;
+            } else if (nextCh !== -1 && isIdentStart(nextCh)) {
+              let kq = afterCallWs + 1;
+              while (kq < len && isIdentPart(bodyInner.charCodeAt(kq))) kq++;
+              const nextWord = bodyInner.slice(afterCallWs, kq);
+              if (nextWord === 'in' || nextWord === 'instanceof' || nextWord === 'as' || nextWord === 'satisfies') {
+                isExprContinuation = true;
+              }
+            }
+
+            const isExprPos = !atStmtStart || isExprContinuation;
+            if (isExprPos) {
+              insertPoints.push({
+                start: s,
+                pos: afterCall,
+                needsLeadingSemi: false,
+                wrapBlock: false,
+                exprPos: true,
+              });
+              p = afterCall;
+              lex.prev = { type: 'punct', value: ')', parenKind: 'expr' };
+              lex.hadNewline = false;
+              continue;
+            }
+
             if (afterCallWs < len && bodyInner.charCodeAt(afterCallWs) === 59) {
               insertPoints.push({
                 start: s,
                 pos: afterCallWs + 1,
                 needsLeadingSemi: false,
                 wrapBlock,
+                exprPos: false,
               });
               p = afterCallWs + 1;
             } else {
@@ -4906,6 +5150,7 @@ function insertParamPropAssignments(bodyInner, assignments, hasSuperClass) {
                 pos: afterCall,
                 needsLeadingSemi: true,
                 wrapBlock,
+                exprPos: false,
               });
               p = afterCall;
             }
@@ -4950,7 +5195,10 @@ function insertParamPropAssignments(bodyInner, assignments, hasSuperClass) {
   let out = bodyInner;
   for (let i = insertPoints.length - 1; i >= 0; i--) {
     const pt = insertPoints[i];
-    if (pt.wrapBlock) {
+    if (pt.exprPos) {
+      const superCall = out.slice(pt.start, pt.pos);
+      out = out.slice(0, pt.start) + `((__nw_s) => { ${assignments} return __nw_s; })(${superCall})` + out.slice(pt.pos);
+    } else if (pt.wrapBlock) {
       const superStmt = out.slice(pt.start, pt.pos);
       const sep = pt.needsLeadingSemi ? '; ' : ' ';
       out = out.slice(0, pt.start) + `{ ${superStmt}${sep}${assignments} }` + out.slice(pt.pos);

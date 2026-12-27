@@ -66,6 +66,19 @@ function trackCreated(inst) {
 }
 
 /**
+ * Unmount tracked instances in reverse order without letting a cleanup error
+ * abort remaining rollback steps.
+ * @param {any[]} created
+ */
+function rollbackCreated(created) {
+  for (let i = created.length - 1; i >= 0; i--) {
+    try {
+      unmountInstance(created[i], true);
+    } catch {}
+  }
+}
+
+/**
  * Resolve the normalized child VNode for an `ERROR_BOUNDARY_TYPE` VNode inside a boundary's `try`.
  * @param {any} item
  * @returns {any}
@@ -210,6 +223,9 @@ function canReuse(inst, nextItem) {
     return inst.kind === 'text';
   }
   if (isVNode(nextItem)) {
+    if ((inst.key ?? null) !== (nextItem.key ?? null)) {
+      return false;
+    }
     if (nextItem.type === Fragment) {
       return inst.kind === 'fragment';
     }
@@ -322,9 +338,7 @@ function mountBoundaryChildren(inst, item, parentDom, anchor, context, isSvg, de
     if (deferredRefs) {
       deferredRefs.length = savedDeferredLen;
     }
-    for (let i = created.length - 1; i >= 0; i--) {
-      unmountInstance(created[i], true);
-    }
+    rollbackCreated(created);
     inst.hasError = true;
     inst.error = caughtErr;
     if (typeof inst.onError === 'function') {
@@ -396,9 +410,7 @@ export function escalateBoundaryError(startBoundary, initialErr, phase, savedEff
     }
 
     renderState.commitEffects.length = fallbackSavedEffectsLen;
-    for (let i = fallbackCreated.length - 1; i >= 0; i--) {
-      unmountInstance(fallbackCreated[i], true);
-    }
+    rollbackCreated(fallbackCreated);
 
     const outerBoundary = findNearestErrorBoundary(currBoundary);
     if (!outerBoundary) {
@@ -450,9 +462,7 @@ export function rerenderBoundaryChildren(inst) {
 
     if (caught) {
       renderState.commitEffects.length = savedEffectsLen;
-      for (let i = created.length - 1; i >= 0; i--) {
-        unmountInstance(created[i], true);
-      }
+      rollbackCreated(created);
       escalateBoundaryError(inst, caughtErr, 'update', savedEffectsLen);
     }
     committed = true;
@@ -510,9 +520,7 @@ export function mountPortalChildrenSafe(inst, portalChildren, context, depth) {
 
   if (caught) {
     renderState.commitEffects.length = savedEffectsLen;
-    for (let i = created.length - 1; i >= 0; i--) {
-      unmountInstance(created[i], true);
-    }
+    rollbackCreated(created);
     inst.children.length = 0;
     escalateBoundaryError(boundary, caughtErr, 'mount', savedEffectsLen);
   }
@@ -530,6 +538,7 @@ export function createErrorBoundaryReset(inst) {
     const savedEffectsLen = renderState.commitEffects.length;
     let committed = false;
     renderState.commitDepth++;
+    beginCommitBatch();
     try {
       const anchor = findNextDomSibling(inst);
       const oldFallback = inst.child;
@@ -558,14 +567,13 @@ export function createErrorBoundaryReset(inst) {
 
       if (caught) {
         renderState.commitEffects.length = savedEffectsLen;
-        for (let i = created.length - 1; i >= 0; i--) {
-          unmountInstance(created[i], true);
-        }
+        rollbackCreated(created);
         escalateBoundaryError(inst, caughtErr, 'update', savedEffectsLen);
       }
       committed = true;
     } finally {
       renderState.commitDepth--;
+      endCommitBatch();
       if (committed) {
         flushCommitEffects();
       } else {
@@ -672,9 +680,7 @@ export function rerenderComponent(inst) {
   } catch (err) {
     if (created) {
       boundaryTrackStack.pop();
-      for (let i = created.length - 1; i >= 0; i--) {
-        unmountInstance(created[i], true);
-      }
+      rollbackCreated(created);
     }
     if (boundary && !boundary.unmounted) {
       renderState.commitEffects.length = savedEffectsLen;
@@ -1093,33 +1099,76 @@ export function unmountInstance(inst, removeDom = true) {
 
   if (inst.kind === 'element') {
     inst.unmounted = true;
+    /** @type {unknown} */
+    let firstError = undefined;
+    let hasError = false;
+    /** @param {() => void} fn */
+    const safeRun = (fn) => {
+      try {
+        fn();
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+      }
+    };
     if (inst.ref) {
-      applyRef(inst.ref, null);
+      safeRun(() => applyRef(inst.ref, null));
     }
-    removeAllEventListeners(inst.dom);
+    safeRun(() => removeAllEventListeners(inst.dom));
     for (let i = 0; i < inst.children.length; i++) {
-      unmountInstance(inst.children[i], false);
+      safeRun(() => unmountInstance(inst.children[i], false));
     }
     if (removeDom && inst.dom && inst.dom.parentNode) {
-      inst.dom.parentNode.removeChild(inst.dom);
+      safeRun(() => inst.dom.parentNode.removeChild(inst.dom));
+    }
+    if (hasError) {
+      throw firstError;
     }
     return;
   }
 
   if (inst.kind === 'fragment') {
     inst.unmounted = true;
+    /** @type {unknown} */
+    let firstError = undefined;
+    let hasError = false;
     for (let i = 0; i < inst.children.length; i++) {
-      unmountInstance(inst.children[i], removeDom);
+      try {
+        unmountInstance(inst.children[i], removeDom);
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+      }
+    }
+    if (hasError) {
+      throw firstError;
     }
     return;
   }
 
   if (inst.kind === 'portal') {
     inst.unmounted = true;
+    /** @type {unknown} */
+    let firstError = undefined;
+    let hasError = false;
     for (let i = 0; i < inst.children.length; i++) {
-      unmountInstance(inst.children[i], true);
+      try {
+        unmountInstance(inst.children[i], true);
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+      }
     }
     inst.children.length = 0;
+    if (hasError) {
+      throw firstError;
+    }
     return;
   }
 
@@ -1128,8 +1177,9 @@ export function unmountInstance(inst, removeDom = true) {
     if (inst.scope) {
       inst.scope.dispose();
     }
-    unmountInstance(inst.child, removeDom);
+    const child = inst.child;
     inst.child = null;
+    unmountInstance(child, removeDom);
     return;
   }
 
@@ -1228,8 +1278,21 @@ function patchChildren(oldChildren, newVNodes, parentDom, afterAnchor, context, 
   const newLen = newVNodes.length;
 
   if (newLen === 0) {
+    /** @type {unknown} */
+    let firstError = undefined;
+    let hasError = false;
     for (let i = 0; i < oldLen; i++) {
-      unmountInstance(oldChildren[i], true);
+      try {
+        unmountInstance(oldChildren[i], true);
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+      }
+    }
+    if (hasError) {
+      throw firstError;
     }
     return [];
   }
@@ -1340,18 +1403,33 @@ function patchChildren(oldChildren, newVNodes, parentDom, afterAnchor, context, 
     }
   }
 
+  /** @type {unknown} */
+  let firstError = undefined;
+  let hasError = false;
+  /** @param {() => void} fn */
+  const safeRun = (fn) => {
+    try {
+      fn();
+    } catch (err) {
+      if (!hasError) {
+        hasError = true;
+        firstError = err;
+      }
+    }
+  };
+
   for (const bucket of keyedOld.values()) {
     for (let i = 0; i < bucket.length; i++) {
-      unmountInstance(bucket[i].inst, true);
+      safeRun(() => unmountInstance(bucket[i].inst, true));
     }
   }
   for (let i = 0; i < unkeyedOld.length; i++) {
     if (!unkeyedOld[i].used) {
-      unmountInstance(unkeyedOld[i].inst, true);
+      safeRun(() => unmountInstance(unkeyedOld[i].inst, true));
     }
   }
   for (let i = 0; i < toUnmount.length; i++) {
-    unmountInstance(toUnmount[i], true);
+    safeRun(() => unmountInstance(toUnmount[i], true));
   }
 
   const lisPositions = computeLisPositions(sourceIndices);
@@ -1368,7 +1446,11 @@ function patchChildren(oldChildren, newVNodes, parentDom, afterAnchor, context, 
   }
 
   for (let i = 0; i < deferredRefs.length; i++) {
-    applyRef(deferredRefs[i].ref, deferredRefs[i].value);
+    safeRun(() => applyRef(deferredRefs[i].ref, deferredRefs[i].value));
+  }
+
+  if (hasError) {
+    throw firstError;
   }
 
   return nextInstances;
@@ -1512,12 +1594,12 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
         inst.scope.run(() => {});
       }
       renderState.commitEffects.length = savedEffectsLen;
-      for (let i = created.length - 1; i >= 0; i--) {
-        unmountInstance(created[i], true);
-      }
+      rollbackCreated(created);
       const oldChild = inst.child;
       inst.child = null;
-      unmountInstance(oldChild, true);
+      try {
+        unmountInstance(oldChild, true);
+      } catch {}
 
       inst.hasError = true;
       inst.error = caughtErr;
@@ -1679,8 +1761,31 @@ function patchInstance(prevInst, nextItem, parentDom, anchor, context, isSvg, de
     return patchMatchedInstance(prevInst, nextItem, parentDom, context, isSvg, depth, parentInst);
   }
   const replaceAnchor = getFirstDom(prevInst) || anchor;
-  const nextInst = mountInstance(nextItem, parentDom, replaceAnchor, context, isSvg, depth, parentInst, true);
-  unmountInstance(prevInst, true);
+  /** @type {Array<{ ref: any, value: any }>} */
+  const deferredRefs = [];
+  const nextInst = mountInstance(nextItem, parentDom, replaceAnchor, context, isSvg, depth, parentInst, true, deferredRefs);
+  /** @type {unknown} */
+  let firstError = undefined;
+  let hasError = false;
+  try {
+    unmountInstance(prevInst, true);
+  } catch (err) {
+    hasError = true;
+    firstError = err;
+  }
+  for (let i = 0; i < deferredRefs.length; i++) {
+    try {
+      applyRef(deferredRefs[i].ref, deferredRefs[i].value);
+    } catch (err) {
+      if (!hasError) {
+        hasError = true;
+        firstError = err;
+      }
+    }
+  }
+  if (hasError) {
+    throw firstError;
+  }
   return nextInst;
 }
 
@@ -1702,12 +1807,23 @@ export function render(vnode, container) {
   const existing = ROOTS.get(container);
 
   if (normalized === null) {
+    /** @type {unknown} */
+    let unmountError = undefined;
+    let hasUnmountError = false;
     if (existing) {
-      unmountInstance(existing.instance, true);
       ROOTS.delete(container);
+      try {
+        unmountInstance(existing.instance, true);
+      } catch (err) {
+        hasUnmountError = true;
+        unmountError = err;
+      }
     }
     while (container.firstChild) {
       container.removeChild(container.firstChild);
+    }
+    if (hasUnmountError) {
+      throw unmountError;
     }
     return;
   }
@@ -1724,8 +1840,25 @@ export function render(vnode, container) {
       while (container.firstChild) {
         container.removeChild(container.firstChild);
       }
-      const instance = mountInstance(normalized, container, null, emptyCtx, false, 0, null, true);
-      ROOTS.set(container, { instance });
+      /** @type {any[]} */
+      const created = [];
+      boundaryTrackStack.push(created);
+      let mountFailed = false;
+      try {
+        const instance = mountInstance(normalized, container, null, emptyCtx, false, 0, null, true);
+        ROOTS.set(container, { instance });
+      } catch (err) {
+        mountFailed = true;
+        throw err;
+      } finally {
+        boundaryTrackStack.pop();
+        if (mountFailed) {
+          rollbackCreated(created);
+          while (container.firstChild) {
+            container.removeChild(container.firstChild);
+          }
+        }
+      }
     }
     committed = true;
   } finally {

@@ -5,6 +5,7 @@
  */
 
 export const SIGNAL_BRAND = Symbol.for('@nulweld/web.signal');
+const CYCLE_ERROR = Symbol('nulweld.web.computedCycle');
 
 const CLEAN = 0;
 const CHECK = 1;
@@ -184,7 +185,7 @@ function markSubscribers(subs, state, skipConsumer = null) {
  * @param {SignalNode<any> | ComputedNode<any>} source
  */
 function trackRead(source) {
-  if (activeConsumer === null) return;
+  if (activeConsumer === null || activeConsumer === source) return;
   if (!activeConsumer._nextDeps.has(source)) {
     activeConsumer._nextDeps.set(source, source._version);
   }
@@ -340,6 +341,10 @@ class ComputedNode {
     this._value = /** @type {any} */ (undefined);
     /** @type {boolean} */
     this._hasValue = false;
+    /** @type {boolean} */
+    this._hasError = false;
+    /** @type {unknown} */
+    this._error = undefined;
     /** @type {number} */
     this._version = 0;
     /** @type {number} */
@@ -362,8 +367,16 @@ class ComputedNode {
 
   /** @returns {T} */
   get value() {
-    this._refresh();
-    trackRead(this);
+    try {
+      this._refresh();
+    } finally {
+      if (!this._computing) {
+        trackRead(this);
+      }
+    }
+    if (this._hasError) {
+      throw this._error;
+    }
     return this._value;
   }
 
@@ -375,6 +388,9 @@ class ComputedNode {
   peek() {
     return untrack(() => {
       this._refresh();
+      if (this._hasError) {
+        throw this._error;
+      }
       return this._value;
     });
   }
@@ -396,7 +412,9 @@ class ComputedNode {
    */
   _refresh() {
     if (this._computing) {
-      throw new Error('Cycle detected in computed signal');
+      const err = new Error('Cycle detected in computed signal');
+      /** @type {any} */ (err)[CYCLE_ERROR] = true;
+      throw err;
     }
     if (this._active && this._state === CLEAN) {
       return;
@@ -404,7 +422,7 @@ class ComputedNode {
 
     // If inactive (unobserved) and previously computed, verify recorded dep versions
     // without keeping strong references in upstream _subs (prevents memory leaks).
-    if (!this._active && this._hasValue && this._state !== DIRTY) {
+    if (!this._active && (this._hasValue || this._hasError) && this._state !== DIRTY) {
       if (!hasDepsChanged(this._deps)) {
         this._state = CLEAN;
         return;
@@ -426,15 +444,36 @@ class ComputedNode {
     activeConsumer = this;
 
     let nextValue;
+    let threw = false;
+    /** @type {unknown} */
+    let thrownError = undefined;
     try {
       nextValue = this._fn();
+    } catch (err) {
+      if (err && typeof err === 'object' && /** @type {any} */ (err)[CYCLE_ERROR]) {
+        throw err;
+      }
+      threw = true;
+      thrownError = err;
     } finally {
       this._computing = false;
       activeConsumer = prevConsumer;
       reconcileDeps(this, nextDeps);
     }
 
-    if (!this._hasValue || !Object.is(this._value, nextValue)) {
+    if (threw) {
+      if (!this._hasError || !Object.is(this._error, thrownError)) {
+        this._version++;
+      }
+      this._hasError = true;
+      this._error = thrownError;
+      this._state = CLEAN;
+      return;
+    }
+
+    if (this._hasError || !this._hasValue || !Object.is(this._value, nextValue)) {
+      this._hasError = false;
+      this._error = undefined;
       this._value = nextValue;
       this._hasValue = true;
       this._version++;
@@ -466,7 +505,7 @@ class ComputedNode {
       this._subs.add(sub);
       return;
     }
-    if (this._hasValue && this._state === CLEAN) {
+    if ((this._hasValue || this._hasError) && this._state === CLEAN) {
       this._state = CHECK;
     }
     this._refresh();
@@ -563,9 +602,17 @@ class EffectNode {
       activeConsumer = prevConsumer;
       if (!this._disposed) {
         reconcileDeps(this, nextDeps);
-        if (!threw && hasDepsChanged(this._deps)) {
-          this._state = DIRTY;
-          pendingQueue.add(this);
+        if (!threw) {
+          let changed = false;
+          try {
+            changed = hasDepsChanged(this._deps);
+          } catch {
+            changed = false;
+          }
+          if (changed) {
+            this._state = DIRTY;
+            pendingQueue.add(this);
+          }
         }
       }
     }
@@ -735,7 +782,12 @@ function subscribeToReadable(readable, fn) {
       untrack(() => fn(nextValue, old));
     }
   }, 0);
-  node._execute();
+  try {
+    node._execute();
+  } catch (err) {
+    node.dispose();
+    throw err;
+  }
   return () => node.dispose();
 }
 
@@ -770,9 +822,19 @@ export function effect(fn) {
     throw new TypeError('effect() expects a function');
   }
   const node = new EffectNode(fn, 0);
-  batch(() => {
-    node._execute();
-  });
+  try {
+    batch(() => {
+      try {
+        node._execute();
+      } catch (err) {
+        node.dispose();
+        throw err;
+      }
+    });
+  } catch (err) {
+    node.dispose();
+    throw err;
+  }
   return () => node.dispose();
 }
 

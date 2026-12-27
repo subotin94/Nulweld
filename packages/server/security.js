@@ -9,8 +9,10 @@
  * Zero external dependencies.
  */
 
+import crypto from 'node:crypto';
 import {
   BadRequestException,
+  ForbiddenException,
   PayloadTooLargeException,
   TooManyRequestsException,
   UnsupportedMediaTypeException,
@@ -358,9 +360,18 @@ export function securityHeaders(options = {}) {
     const csp = typeof options.contentSecurityPolicy === 'string'
       ? options.contentSecurityPolicy
       : Object.entries(options.contentSecurityPolicy)
-          .map(([k, v]) => `${k} ${Array.isArray(v) ? v.join(' ') : v}`)
+          .filter(([, v]) => v !== false && v !== null && v !== undefined)
+          .map(([k, v]) => {
+            if (v === true) return k;
+            if (Array.isArray(v)) {
+              const joined = v.filter(Boolean).join(' ').trim();
+              return joined ? `${k} ${joined}` : k;
+            }
+            const str = String(v).trim();
+            return str ? `${k} ${str}` : k;
+          })
           .join('; ');
-    headersToSet.push(['Content-Security-Policy', csp]);
+    if (csp) headersToSet.push(['Content-Security-Policy', csp]);
   }
 
   if (options.hsts) {
@@ -427,15 +438,20 @@ function appendVaryHeader(headers, token) {
  */
 export function cors(options = {}) {
   const credentials = Boolean(options.credentials);
-  if (credentials && (options.origin === '*' || options.origin === true)) {
+  const hasWildcardOrigin =
+    options.origin === '*' ||
+    options.origin === true ||
+    (Array.isArray(options.origin) && options.origin.includes('*'));
+  if (credentials && hasWildcardOrigin) {
     throw new Error(
-      'CORS security violation: cannot combine `origin: "*"` or `origin: true` with `credentials: true`. Provide an explicit origin allowlist.'
+      'CORS security violation: cannot combine `origin: "*"`, `origin: ["*"]`, or `origin: true` with `credentials: true`. Provide an explicit origin allowlist.'
     );
   }
 
   const isDynamicOrigin = options.origin !== false && options.origin !== undefined && options.origin !== '*';
   const methods = (options.methods || ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE']).join(', ');
-  const allowedHeaders = Array.isArray(options.allowedHeaders) ? options.allowedHeaders.join(', ') : null;
+  const hasExplicitAllowedHeaders = Array.isArray(options.allowedHeaders);
+  const allowedHeaders = hasExplicitAllowedHeaders ? options.allowedHeaders.join(', ') : null;
   const exposedHeaders = Array.isArray(options.exposedHeaders) && options.exposedHeaders.length > 0
     ? options.exposedHeaders.join(', ')
     : null;
@@ -471,6 +487,7 @@ export function cors(options = {}) {
     }
     if (Array.isArray(cfg)) {
       for (const item of cfg) {
+        if (item === '*') return credentials ? null : '*';
         if (typeof item === 'string' && item === reqOrigin) return reqOrigin;
         if (/** @type {any} */ (item) instanceof RegExp) {
           const re = /** @type {RegExp} */ (/** @type {any} */ (item));
@@ -500,16 +517,20 @@ export function cors(options = {}) {
     if (ctx.method === 'OPTIONS' && ctx.request.headers.has('access-control-request-method')) {
       const headers = new Headers();
       if (isDynamicOrigin) appendVaryHeader(headers, 'Origin');
+      if (!hasExplicitAllowedHeaders) {
+        appendVaryHeader(headers, 'Access-Control-Request-Headers');
+      }
       if (allowOrigin) {
         headers.set('Access-Control-Allow-Origin', allowOrigin);
         if (allowOrigin !== '*') appendVaryHeader(headers, 'Origin');
         headers.set('Access-Control-Allow-Methods', methods);
         const reqHeaders = ctx.request.headers.get('access-control-request-headers');
-        if (allowedHeaders) {
-          headers.set('Access-Control-Allow-Headers', allowedHeaders);
+        if (hasExplicitAllowedHeaders) {
+          if (allowedHeaders) {
+            headers.set('Access-Control-Allow-Headers', allowedHeaders);
+          }
         } else if (reqHeaders) {
           headers.set('Access-Control-Allow-Headers', reqHeaders);
-          appendVaryHeader(headers, 'Access-Control-Request-Headers');
         }
         if (credentials) headers.set('Access-Control-Allow-Credentials', 'true');
         if (maxAge) headers.set('Access-Control-Max-Age', maxAge);
@@ -555,20 +576,26 @@ export function cors(options = {}) {
 }
 
 /**
- * Built-in in-memory sliding/fixed-window rate limit store with bounded key count & key length.
- * Implements `RateLimitStore` (`increment(key, windowMs) => { count, resetTime }`).
+ * Built-in in-memory sliding/fixed-window rate limit store with bounded key count & key length,
+ * throttled expiration pruning (prevents O(N) CPU DoS), and LRU/eviction protection so
+ * actively rate-limited keys cannot be evicted by flooding spoofed keys.
+ * Implements `RateLimitStore` (`increment(key, windowMs, limit?) => { count, resetTime }`).
  */
 export class MemoryRateLimitStore {
   /**
-   * @param {{ cleanupIntervalMs?: number, maxKeys?: number, maxEntries?: number, maxKeyLength?: number }} [options]
+   * @param {{ cleanupIntervalMs?: number, maxKeys?: number, maxEntries?: number, maxKeyLength?: number, limit?: number }} [options]
    */
   constructor(options = {}) {
     /** @type {Map<string, { count: number, resetTime: number }>} */
     this._hits = new Map();
+    /** @type {Set<string>} */
+    this._evictableKeys = new Set();
     const rawMaxKeys = options.maxKeys ?? options.maxEntries ?? 10_000;
     this.maxKeys = Math.max(1, Number.isFinite(rawMaxKeys) ? Math.floor(rawMaxKeys) : 10_000);
     const rawMaxKeyLen = options.maxKeyLength ?? 256;
     this.maxKeyLength = Math.max(1, Number.isFinite(rawMaxKeyLen) ? Math.floor(rawMaxKeyLen) : 256);
+    this._defaultLimit = typeof options.limit === 'number' && Number.isFinite(options.limit) ? options.limit : undefined;
+    this._lastPruneAt = 0;
     const intervalMs = options.cleanupIntervalMs ?? 60_000;
     this._timer = setInterval(() => this.prune(), intervalMs);
     this._timer.unref();
@@ -586,46 +613,86 @@ export class MemoryRateLimitStore {
   /**
    * @param {string} key
    * @param {number} windowMs
-   * @returns {{ count: number, resetTime: number }}
+   * @param {number} [limit]
+   * @returns {{ count: number, resetTime: number, saturated?: boolean }}
    */
-  increment(key, windowMs) {
+  increment(key, windowMs, limit = this._defaultLimit) {
+    if (typeof windowMs !== 'number' || !Number.isFinite(windowMs) || windowMs <= 0) {
+      throw new RangeError(`Invalid rateLimit windowMs: ${String(windowMs)}. Must be a positive finite number.`);
+    }
     const now = Date.now();
     const normKey = this._normalizeKey(key);
     const existing = this._hits.get(normKey);
     if (!existing || existing.resetTime <= now) {
       if (existing) {
         this._hits.delete(normKey);
+        this._evictableKeys.delete(normKey);
       } else if (this._hits.size >= this.maxKeys) {
-        this.prune();
-        while (this._hits.size >= this.maxKeys) {
-          const oldest = this._hits.keys().next().value;
-          if (oldest === undefined) break;
-          this._hits.delete(oldest);
+        const pruneCooldown = Math.min(1000, Math.max(50, Math.floor(windowMs / 4)));
+        if (now - this._lastPruneAt >= pruneCooldown) {
+          this.prune();
+        }
+        if (this._hits.size >= this.maxKeys) {
+          // Prefer evicting an active non-exceeded key (LRU) rather than an actively blocked key
+          let victim = this._evictableKeys.values().next().value;
+          while (victim !== undefined && !this._hits.has(victim)) {
+            this._evictableKeys.delete(victim);
+            victim = this._evictableKeys.values().next().value;
+          }
+          if (victim !== undefined) {
+            this._evictableKeys.delete(victim);
+            this._hits.delete(victim);
+          } else {
+            // All tracked slots are actively exceeded/blocked: fail closed with saturated 429
+            // instead of evicting blocked attackers and allowing a rate-limit bypass.
+            const saturatedCount = typeof limit === 'number' && Number.isFinite(limit) ? limit + 1 : Number.MAX_SAFE_INTEGER;
+            return { count: saturatedCount, resetTime: now + windowMs, saturated: true };
+          }
         }
       }
       const entry = { count: 1, resetTime: now + windowMs };
       this._hits.set(normKey, entry);
+      if (limit === undefined || entry.count <= limit) {
+        this._evictableKeys.add(normKey);
+      }
       return entry;
     }
+
     existing.count += 1;
+    // Refresh LRU position in O(1)
+    this._hits.delete(normKey);
+    this._hits.set(normKey, existing);
+    if (limit !== undefined && existing.count > limit) {
+      this._evictableKeys.delete(normKey);
+    } else if (this._evictableKeys.has(normKey)) {
+      this._evictableKeys.delete(normKey);
+      this._evictableKeys.add(normKey);
+    }
     return existing;
   }
 
   /** @param {string} key */
   resetKey(key) {
-    this._hits.delete(this._normalizeKey(key));
+    const norm = this._normalizeKey(key);
+    this._hits.delete(norm);
+    this._evictableKeys.delete(norm);
   }
 
   prune() {
     const now = Date.now();
+    this._lastPruneAt = now;
     for (const [k, v] of this._hits.entries()) {
-      if (v.resetTime <= now) this._hits.delete(k);
+      if (v.resetTime <= now) {
+        this._hits.delete(k);
+        this._evictableKeys.delete(k);
+      }
     }
   }
 
   close() {
     clearInterval(this._timer);
     this._hits.clear();
+    this._evictableKeys.clear();
   }
 }
 
@@ -684,21 +751,29 @@ function resolveRateLimitIp(ctx, trustProxy) {
  */
 export function rateLimit(options = {}) {
   const windowMs = options.windowMs ?? 60_000;
+  if (typeof windowMs !== 'number' || !Number.isFinite(windowMs) || windowMs <= 0) {
+    throw new RangeError(`Invalid rateLimit windowMs: ${String(windowMs)}. Must be a positive finite number.`);
+  }
   const max = options.limit ?? options.max ?? 100;
+  if (typeof max !== 'number' || !Number.isFinite(max) || max < 0) {
+    throw new RangeError(`Invalid rateLimit max/limit: ${String(max)}. Must be a non-negative finite number.`);
+  }
   const store = options.store || new MemoryRateLimitStore({
     maxKeys: options.maxKeys,
     maxKeyLength: options.maxKeyLength,
+    limit: max,
   });
   const keyGenerator = options.keyGenerator || ((ctx) => resolveRateLimitIp(ctx, options.trustProxy));
   const message = options.message || 'Too many requests, please try again later.';
 
-  return async function rateLimitMiddleware(ctx, next) {
+  /** @type {any} */
+  const rateLimitMiddleware = async function rateLimitMiddleware(ctx, next) {
     if (typeof options.skip === 'function' && (await options.skip(ctx))) {
       return next();
     }
 
     const key = keyGenerator(ctx);
-    const { count, resetTime } = await store.increment(key, windowMs);
+    const { count, resetTime } = await /** @type {any} */ (store).increment(key, windowMs, max);
     const remaining = Math.max(0, max - count);
     const resetSeconds = Math.max(1, Math.ceil((resetTime - Date.now()) / 1000));
 
@@ -734,4 +809,249 @@ export function rateLimit(options = {}) {
     }
     return res;
   };
+
+  rateLimitMiddleware.store = store;
+  rateLimitMiddleware.close = () => {
+    if (typeof /** @type {any} */ (store).close === 'function') {
+      /** @type {any} */ (store).close();
+    }
+  };
+  return rateLimitMiddleware;
+}
+
+/**
+ * Constant-time UTF-8 string comparison using `crypto.timingSafeEqual`.
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+function timingSafeEqualStrings(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Zero-dependency CSRF protection middleware combining:
+ * 1. Fetch Metadata (`Sec-Fetch-Site`) + `Origin` / `Referer` validation on unsafe HTTP methods.
+ * 2. Optional HMAC-SHA256 signed double-submit cookie/header token verification (`crypto.timingSafeEqual`)
+ *    when `secret` is supplied.
+ *
+ * @param {{
+ *   secret?: string | Buffer,
+ *   cookieName?: string,
+ *   headerName?: string,
+ *   bodyField?: string,
+ *   safeMethods?: string[],
+ *   allowedOrigins?: string | string[] | RegExp | ((origin: string, ctx: any) => boolean | Promise<boolean>),
+ *   allowSameSite?: boolean,
+ *   requireOrigin?: boolean,
+ *   trustProxy?: boolean,
+ *   cookieOptions?: Record<string, any>,
+ *   skip?: (ctx: any) => boolean | Promise<boolean>,
+ * }} [options]
+ */
+export function csrf(options = {}) {
+  const safeMethods = new Set(
+    (options.safeMethods || ['GET', 'HEAD', 'OPTIONS']).map((m) => String(m).toUpperCase())
+  );
+  const cookieName = options.cookieName || 'csrf-token';
+  const headerName = String(options.headerName || 'x-csrf-token').toLowerCase();
+  const bodyField = options.bodyField || '_csrf';
+  const allowSameSite = Boolean(options.allowSameSite);
+  const requireOrigin = Boolean(options.requireOrigin);
+  const trustProxy = Boolean(options.trustProxy);
+  const secret = options.secret;
+
+  if (secret !== undefined) {
+    const isEmptySecret =
+      secret === null ||
+      secret === '' ||
+      (ArrayBuffer.isView(secret) && secret.byteLength === 0);
+    if (isEmptySecret) {
+      throw new TypeError('csrf({ secret }) requires a non-empty string or Buffer secret.');
+    }
+  }
+
+  /** @returns {string} */
+  const generateToken = () => {
+    const nonce = crypto.randomBytes(24).toString('hex');
+    const mac = crypto
+      .createHmac('sha256', /** @type {string | Buffer} */ (secret))
+      .update(`csrf:${cookieName}\0${nonce}`)
+      .digest('base64url');
+    return `${nonce}.${mac}`;
+  };
+
+  /**
+   * @param {string} token
+   * @returns {boolean}
+   */
+  const verifyToken = (token) => {
+    if (typeof token !== 'string') return false;
+    const dot = token.lastIndexOf('.');
+    if (dot <= 0) return false;
+    const nonce = token.slice(0, dot);
+    const providedMac = token.slice(dot + 1);
+    if (!nonce || !providedMac) return false;
+    const expectedMac = crypto
+      .createHmac('sha256', /** @type {string | Buffer} */ (secret))
+      .update(`csrf:${cookieName}\0${nonce}`)
+      .digest('base64url');
+    return timingSafeEqualStrings(providedMac, expectedMac);
+  };
+
+  /**
+   * @param {string} origin
+   * @param {any} ctx
+   * @returns {Promise<boolean>}
+   */
+  const isOriginExplicitlyAllowed = async (origin, ctx) => {
+    const cfg = options.allowedOrigins;
+    if (!cfg || !origin || origin.toLowerCase() === 'null') return false;
+    if (typeof cfg === 'string') return cfg === origin;
+    if (cfg instanceof RegExp) {
+      if (cfg.global || cfg.sticky) cfg.lastIndex = 0;
+      return cfg.test(origin);
+    }
+    if (Array.isArray(cfg)) {
+      for (const item of cfg) {
+        if (typeof item === 'string' && item === origin) return true;
+        if (item instanceof RegExp) {
+          if (item.global || item.sticky) item.lastIndex = 0;
+          if (item.test(origin)) return true;
+        }
+      }
+      return false;
+    }
+    if (typeof cfg === 'function') {
+      return Boolean(await cfg(origin, ctx));
+    }
+    return false;
+  };
+
+  /** @param {any} ctx @returns {string} */
+  const resolveExpectedOrigin = (ctx) => {
+    let proto = ctx.url?.protocol || 'http:';
+    let host = ctx.request.headers.get('host') || ctx.url?.host || '';
+    if (trustProxy) {
+      const fwdProtoRaw = ctx.request.headers.get('x-forwarded-proto');
+      if (fwdProtoRaw) {
+        const tokens = fwdProtoRaw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+        const right = tokens[tokens.length - 1];
+        if (right === 'https' || right === 'http') proto = `${right}:`;
+      }
+      const fwdHostRaw = ctx.request.headers.get('x-forwarded-host');
+      if (fwdHostRaw) {
+        const tokens = fwdHostRaw.split(',').map((s) => s.trim()).filter(Boolean);
+        if (tokens.length > 0) host = tokens[tokens.length - 1];
+      }
+    }
+    try {
+      return new URL(`${proto}//${host}`).origin;
+    } catch {
+      return ctx.url?.origin || '';
+    }
+  };
+
+  /** @type {any} */
+  const csrfMiddleware = async function csrfMiddleware(ctx, next) {
+    if (typeof options.skip === 'function' && (await options.skip(ctx))) {
+      return next();
+    }
+
+    const method = (ctx.method || 'GET').toUpperCase();
+    if (safeMethods.has(method)) {
+      if (secret !== undefined) {
+        const existing = ctx.cookies?.[cookieName];
+        if (existing && verifyToken(existing)) {
+          ctx.state.set('csrfToken', existing);
+        } else {
+          const fresh = generateToken();
+          ctx.state.set('csrfToken', fresh);
+          ctx.setCookie(cookieName, fresh, {
+            httpOnly: false,
+            sameSite: 'Lax',
+            secure: process.env.NODE_ENV === 'production',
+            path: '/',
+            ...(options.cookieOptions || {}),
+          });
+        }
+      }
+      return next();
+    }
+
+    // 1. Validate Origin / Referer & Fetch Metadata (`Sec-Fetch-Site`)
+    const secFetchSite = (ctx.request.headers.get('sec-fetch-site') || '').trim().toLowerCase();
+    const rawOrigin = (ctx.request.headers.get('origin') || '').trim();
+    const rawReferer = (ctx.request.headers.get('referer') || '').trim();
+    const expectedOrigin = resolveExpectedOrigin(ctx);
+
+    let candidateOrigin = '';
+    if (rawOrigin) {
+      if (rawOrigin.toLowerCase() === 'null') {
+        throw new ForbiddenException('CSRF validation failed: null origin rejected');
+      }
+      candidateOrigin = rawOrigin;
+    } else if (rawReferer) {
+      try {
+        candidateOrigin = new URL(rawReferer).origin;
+      } catch {
+        throw new ForbiddenException('CSRF validation failed: malformed Referer header');
+      }
+    }
+
+    if (secFetchSite) {
+      if (secFetchSite === 'cross-site') {
+        if (!candidateOrigin || !(await isOriginExplicitlyAllowed(candidateOrigin, ctx))) {
+          throw new ForbiddenException('CSRF validation failed: cross-site request blocked');
+        }
+      } else if (secFetchSite === 'same-site') {
+        if (!allowSameSite && (!candidateOrigin || !(await isOriginExplicitlyAllowed(candidateOrigin, ctx)))) {
+          throw new ForbiddenException('CSRF validation failed: same-site request blocked');
+        }
+      } else if (secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+        throw new ForbiddenException('CSRF validation failed: unsupported Sec-Fetch-Site header');
+      }
+    }
+
+    if (candidateOrigin) {
+      const sameOrigin = Boolean(expectedOrigin && candidateOrigin.toLowerCase() === expectedOrigin.toLowerCase());
+      if (!sameOrigin && !(await isOriginExplicitlyAllowed(candidateOrigin, ctx))) {
+        throw new ForbiddenException('CSRF validation failed: origin mismatch');
+      }
+    } else if (requireOrigin && !secFetchSite) {
+      throw new ForbiddenException('CSRF validation failed: missing Origin or Sec-Fetch-Site header');
+    }
+
+    // 2. HMAC double-submit token validation when `secret` is configured
+    if (secret !== undefined) {
+      const cookieToken = ctx.cookies?.[cookieName];
+      const headerToken = ctx.request.headers.get(headerName);
+      const bodyToken =
+        !headerToken && ctx.body && typeof ctx.body === 'object' && typeof ctx.body[bodyField] === 'string'
+          ? ctx.body[bodyField]
+          : null;
+      const submittedToken = headerToken || bodyToken;
+
+      if (
+        !cookieToken ||
+        !submittedToken ||
+        !timingSafeEqualStrings(cookieToken, submittedToken) ||
+        !verifyToken(cookieToken)
+      ) {
+        throw new ForbiddenException('CSRF validation failed: invalid or missing CSRF token');
+      }
+    }
+
+    return next();
+  };
+
+  if (secret !== undefined) {
+    csrfMiddleware.generateToken = generateToken;
+    csrfMiddleware.verifyToken = verifyToken;
+  }
+  return csrfMiddleware;
 }

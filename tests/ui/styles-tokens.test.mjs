@@ -205,10 +205,13 @@ test('styles: preserves official Resolve Fluent design tokens, cascade layers, a
     /\.rc-theme-dark\s+\[rcButton\]\.rc-button-secondary\s*\{[\s\S]*?--rcb-color:\s*var\(--color-basic-700\);/,
   );
 
-  // Verify Phase 2 bridge rules for RcAutocomplete, RcDatepicker, and RcVirtualScroll
+  // Verify Phase 2 bridge rules for RcAutocomplete, RcDatepicker, RcTree, and RcVirtualScroll
   assert.match(bridgeCss, /\.rc-autocomplete\.rc-autocomplete-loading\s+input\.rc-input\s*\{\s*padding-left:\s*2rem;\s*\}/);
   assert.match(bridgeCss, /\.rc-datepicker-overlay-panel\s*\{[\s\S]*?position:\s*absolute;/);
   assert.match(bridgeCss, /\.rc-datepicker-overlay-panel\.rc-overlay-fixed/);
+  assert.match(bridgeCss, /\.rc-datepicker-trigger:focus-within/);
+  assert.match(bridgeCss, /:has\(\.rc-datepicker-trigger-input:focus-visible\)/);
+  assert.match(bridgeCss, /\.rc-tree-node:focus-visible\s*>\s*\.rc-tree-node-row/);
   assert.match(bridgeCss, /\.rc-virtual-scroll-spacer\s*\{\s*position:\s*relative;\s*width:\s*100%;\s*\}/);
   assert.match(bridgeCss, /\.rc-virtual-scroll-content\s*\{[\s\S]*?position:\s*absolute;/);
 
@@ -381,9 +384,12 @@ test('styles: synthetic-fixture unit tests for syncNulweldStyles, :host(), rc-ex
   }
 });
 
-test('styles: syncNulweldStyles() reproduces byte-identical deterministic output from real source when available', () => {
+test('styles: syncNulweldStyles() reproduces byte-identical deterministic output from real source when available', (t) => {
   const realSource = process.env.RESOLVE_COMPONENTS_DIR || REAL_RC_LIB;
-  if (!fs.existsSync(realSource)) return;
+  if (!fs.existsSync(realSource)) {
+    t.skip('Sibling resolve-components source repo not present');
+    return;
+  }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-sync-'));
   try {
     const freshManifest = syncNulweldStyles({ fromDir: realSource, outDir: tmpDir });
@@ -400,5 +406,109 @@ test('styles: syncNulweldStyles() reproduces byte-identical deterministic output
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('styles: sync-styles rejects path traversal, CSS selector injection, buffers writes until verified, and prunes stale files', () => {
+  // 1. Selector injection rejected in rc-for-theme / rc-except-theme
+  assert.throws(
+    () => preprocessResolveScss(`@include rc-for-theme('dark} body { color: red') { .a { color: blue; } }`, 'rc-x'),
+    /Invalid theme name/i,
+  );
+  assert.throws(
+    () => preprocessResolveScss(`@include rc-except-theme('dark) { .bad') { .a { color: blue; } }`, 'rc-x'),
+    /Invalid theme name/i,
+  );
+
+  // 2. Trailing whitespace handling in rewriteAngularHostSelectors (linear trimEnd)
+  const wsOut = rewriteAngularHostSelectors(`:host(.a, .b)${' '.repeat(200)}{ color: red; }`, 'rc-x');
+  assert.equal(wsOut, `rc-x.a, rc-x.b${' '.repeat(200)}{ color: red; }`);
+
+  const bridgeRefs = [...new Set([...bridgeCss.matchAll(/var\(\s*--([a-zA-Z0-9_-]+)/g)].map((m) => m[1]))];
+  const makeBaseFixture = () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-sec-'));
+    const libRoot = path.join(dir, 'src', 'lib');
+    fs.mkdirSync(path.join(libRoot, 'styles', 'theming'), { recursive: true });
+    fs.mkdirSync(path.join(libRoot, 'styles', 'themes'), { recursive: true });
+    fs.mkdirSync(path.join(libRoot, 'widget'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: '@resolve-components/theme', version: '0.0.1' }));
+    fs.writeFileSync(path.join(dir, 'src', 'index.ts'), `export * from './lib/widget/rc-widget';\n`);
+    fs.writeFileSync(
+      path.join(libRoot, 'styles', 'theming', '_mapping.scss'),
+      `$rc-mapping: (\n  widget-color: #111111,\n${bridgeRefs.map((tok) => `  ${tok}: #222222,`).join('\n')}\n);\n`,
+    );
+    fs.writeFileSync(path.join(libRoot, 'styles', '_themes.scss'), `@use 'themes/default';\n`);
+    fs.writeFileSync(
+      path.join(libRoot, 'styles', 'themes', '_default.scss'),
+      `$theme: (\n  _color-scheme: light,\n  widget-color: #123456,\n);\n@include rc-register-theme($theme, default, null);\n`,
+    );
+    fs.writeFileSync(path.join(libRoot, 'styles', '_globals.scss'), `body { color: rc-theme('text-basic-color'); }\n`);
+    fs.writeFileSync(path.join(libRoot, 'widget', 'rc-widget.ts'), `@Component({ selector: 'rc-widget' })\nexport class RcWidget {}\n`);
+    fs.writeFileSync(path.join(libRoot, 'widget', 'rc-widget.scss'), `.rc-widget { color: rc-theme('widget-color'); }\n`);
+    return { dir, libRoot };
+  };
+
+  // 3. Theme stem path traversal rejected
+  {
+    const { dir, libRoot } = makeBaseFixture();
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-sec-out-'));
+    try {
+      fs.writeFileSync(path.join(libRoot, 'styles', '_themes.scss'), `@use 'themes/../../evil';\n`);
+      assert.throws(() => syncNulweldStyles({ fromDir: dir, outDir }), /Invalid theme stem|Path traversal/i);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  }
+
+  // 4. Component folder & tsStem path traversal rejected
+  for (const badExport of [
+    `export * from './lib/../escape/rc-escape';\n`,
+    `export * from './lib/widget/../../secret';\n`,
+    `export * from './lib/widget/sub\\\\evil';\n`,
+    `export * from './lib/widget//abs';\n`,
+  ]) {
+    const { dir } = makeBaseFixture();
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-sec-out-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'src', 'index.ts'), badExport);
+      assert.throws(
+        () => syncNulweldStyles({ fromDir: dir, outDir }),
+        /Invalid component|Path traversal/i,
+        `Expected rejection for: ${badExport.trim()}`,
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  }
+
+  // 5. Buffered atomic writes: failing Step 7 verification leaves outDir completely untouched,
+  //    and subsequent valid sync prunes stale components/rc-*.css files
+  {
+    const { dir, libRoot } = makeBaseFixture();
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-atomic-'));
+    try {
+      const compOut = path.join(outDir, 'components');
+      fs.mkdirSync(compOut, { recursive: true });
+      fs.writeFileSync(path.join(compOut, 'rc-stale.css'), '/* stale */\n');
+      fs.writeFileSync(path.join(compOut, 'README.txt'), 'keep me\n');
+
+      // Reference an undefined token so Step 7 fails
+      fs.writeFileSync(path.join(libRoot, 'widget', 'rc-widget.scss'), `.rc-widget { color: var(--undefined-boom-token); }\n`);
+      assert.throws(() => syncNulweldStyles({ fromDir: dir, outDir }), /undefined CSS variables/i);
+      assert.equal(fs.existsSync(path.join(compOut, 'rc-widget.css')), false, 'must not write component CSS before verification passes');
+      assert.equal(fs.existsSync(path.join(compOut, 'rc-stale.css')), true, 'must not prune stale files when verification fails');
+
+      // Fix token and re-run -> writes rc-widget.css and prunes rc-stale.css while keeping non-rc files
+      fs.writeFileSync(path.join(libRoot, 'widget', 'rc-widget.scss'), `.rc-widget { color: rc-theme('widget-color'); }\n`);
+      syncNulweldStyles({ fromDir: dir, outDir });
+      assert.equal(fs.existsSync(path.join(compOut, 'rc-widget.css')), true);
+      assert.equal(fs.existsSync(path.join(compOut, 'rc-stale.css')), false, 'stale rc-*.css must be pruned');
+      assert.equal(fs.existsSync(path.join(compOut, 'README.txt')), true, 'non-rc-*.css files must not be deleted');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
   }
 });

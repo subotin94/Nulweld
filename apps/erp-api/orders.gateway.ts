@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { DataSource } from '@nulweld/orm';
 import {
   AuthGuard,
+  ConfigService,
   Controller,
   Ctx,
   EventBus,
@@ -14,6 +15,7 @@ import {
   Post,
   RequirePermissions,
   ServiceUnavailableException,
+  TooManyRequestsException,
   UnauthorizedException,
   UseGuards,
   defineGateway,
@@ -28,11 +30,14 @@ import {
 } from '@nulweld/server';
 import type { OrderRealtimeEvent } from '@workspace/erp-shared';
 import { resolveActiveUserFromPayload, userHasPermission } from './auth.module.ts';
+import { isProductionPosture, parseOriginList } from './env.ts';
 
 export type { OrderRealtimeEvent };
 
 export const ORDER_CHANGED_EVENT = 'orders.changed';
 export const ORDERS_WS_ROOM = 'orders';
+export const MAX_TICKETS_PER_USER = 10;
+export const MAX_SSE_SUBSCRIBERS_PER_USER = 5;
 
 const ALLOWED_WS_ROOMS = Object.freeze(new Set<string>([ORDERS_WS_ROOM]));
 const MAX_ROOMS_PER_CLIENT = 4;
@@ -42,7 +47,11 @@ const REALTIME_TICKET_TTL_MS = 30_000;
 const MAX_REALTIME_TICKETS = 2000;
 const ALLOWED_DEV_REALTIME_ORIGINS = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
 
-function isAllowedRealtimeOrigin(originHeader: string, expectedOrigin: string): boolean {
+export function isAllowedRealtimeOrigin(
+  originHeader: string,
+  expectedOrigin: string,
+  allowedOrigins: readonly string[] = [],
+): boolean {
   const trimmed = originHeader.trim();
   if (!trimmed || trimmed.toLowerCase() === 'null') return false;
   let parsedOrigin: string;
@@ -56,13 +65,19 @@ function isAllowedRealtimeOrigin(originHeader: string, expectedOrigin: string): 
   if (expectedOrigin && parsedOrigin === expectedOrigin.toLowerCase()) {
     return true;
   }
-  if (process.env.NODE_ENV !== 'production' && ALLOWED_DEV_REALTIME_ORIGINS.test(parsedOrigin)) {
+  for (const allowed of allowedOrigins) {
+    if (allowed && parsedOrigin === allowed.toLowerCase()) {
+      return true;
+    }
+  }
+  if (!isProductionPosture() && ALLOWED_DEV_REALTIME_ORIGINS.test(parsedOrigin)) {
     return true;
   }
   return false;
 }
 
 interface SseSubscriber {
+  userId: string;
   queue: Array<OrderRealtimeEvent & { seq: number }>;
   notify: (() => void) | null;
   closed: boolean;
@@ -84,7 +99,9 @@ export class OrdersRealtimeHub implements OnModuleInit, OnModuleDestroy {
   private readonly logger: Logger;
   private gateway: WebSocketGatewayRuntime | null = null;
   private readonly sseSubscribers = new Set<SseSubscriber>();
+  private readonly sseSubscribersByUser = new Map<string, Set<SseSubscriber>>();
   private readonly tickets = new Map<string, RealtimeTicketRecord>();
+  private readonly ticketsByUser = new Map<string, Set<string>>();
   private unsubscribeBus: (() => void) | null = null;
   private eventSeq = 0;
 
@@ -115,7 +132,9 @@ export class OrdersRealtimeHub implements OnModuleInit, OnModuleDestroy {
       }
     }
     this.sseSubscribers.clear();
+    this.sseSubscribersByUser.clear();
     this.tickets.clear();
+    this.ticketsByUser.clear();
     this.gateway = null;
   }
 
@@ -123,25 +142,57 @@ export class OrdersRealtimeHub implements OnModuleInit, OnModuleDestroy {
     this.gateway = gateway;
   }
 
+  private removeTicketFromUserBucket(userId: string, ticket: string): void {
+    const userSet = this.ticketsByUser.get(userId);
+    if (!userSet) return;
+    userSet.delete(ticket);
+    if (userSet.size === 0) {
+      this.ticketsByUser.delete(userId);
+    }
+  }
+
   /**
    * Issue a single-use, short-lived opaque ticket bound to an authenticated user ID.
+   * Enforces per-user ticket caps (evicting ONLY within that user's own bucket — never
+   * evicting other users' tickets) and fails closed if global ticket capacity is saturated.
    */
   issueTicket(userId: string): { ticket: string; expiresIn: number } {
     const now = Date.now();
     for (const [key, rec] of this.tickets.entries()) {
       if (rec.expiresAt <= now) {
         this.tickets.delete(key);
+        this.removeTicketFromUserBucket(rec.userId, key);
       }
     }
-    if (this.tickets.size >= MAX_REALTIME_TICKETS) {
-      const oldestKey = this.tickets.keys().next().value;
-      if (oldestKey) this.tickets.delete(oldestKey);
+
+    let userBucket = this.ticketsByUser.get(userId);
+    if (userBucket) {
+      while (userBucket.size >= MAX_TICKETS_PER_USER) {
+        const oldestUserKey = userBucket.values().next().value;
+        if (!oldestUserKey) break;
+        userBucket.delete(oldestUserKey);
+        this.tickets.delete(oldestUserKey);
+      }
+      if (userBucket.size === 0) {
+        this.ticketsByUser.delete(userId);
+        userBucket = undefined;
+      }
     }
+
+    if (this.tickets.size >= MAX_REALTIME_TICKETS) {
+      throw new ServiceUnavailableException('Realtime ticket capacity temporarily exceeded');
+    }
+
     const ticket = crypto.randomBytes(32).toString('base64url');
     this.tickets.set(ticket, {
       userId,
       expiresAt: now + REALTIME_TICKET_TTL_MS,
     });
+    if (!userBucket) {
+      userBucket = new Set<string>();
+      this.ticketsByUser.set(userId, userBucket);
+    }
+    userBucket.add(ticket);
     return { ticket, expiresIn: Math.floor(REALTIME_TICKET_TTL_MS / 1000) };
   }
 
@@ -153,7 +204,9 @@ export class OrdersRealtimeHub implements OnModuleInit, OnModuleDestroy {
     if (!key) return null;
     const record = this.tickets.get(key);
     this.tickets.delete(key);
-    if (!record || record.expiresAt <= Date.now()) {
+    if (!record) return null;
+    this.removeTicketFromUserBucket(record.userId, key);
+    if (record.expiresAt <= Date.now()) {
       return null;
     }
     return record.userId;
@@ -197,32 +250,86 @@ export class OrdersRealtimeHub implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  createSseStream(signal: AbortSignal): AsyncGenerator<SseEvent> {
+  reserveSseSubscriber(userId: string, requestSignal?: AbortSignal): {
+    subscriber: SseSubscriber;
+    release: () => void;
+  } {
     if (this.sseSubscribers.size >= MAX_SSE_SUBSCRIBERS) {
       throw new ServiceUnavailableException('Maximum concurrent SSE subscriber limit reached');
     }
+    const existingUserSubs = this.sseSubscribersByUser.get(userId);
+    if (existingUserSubs && existingUserSubs.size >= MAX_SSE_SUBSCRIBERS_PER_USER) {
+      throw new TooManyRequestsException(
+        `Maximum concurrent SSE streams per user (${MAX_SSE_SUBSCRIBERS_PER_USER}) reached`,
+      );
+    }
+
     const subscriber: SseSubscriber = {
+      userId,
       queue: [],
       notify: null,
       closed: false,
     };
     this.sseSubscribers.add(subscriber);
+    let userSubs = existingUserSubs;
+    if (!userSubs) {
+      userSubs = new Set<SseSubscriber>();
+      this.sseSubscribersByUser.set(userId, userSubs);
+    }
+    userSubs.add(subscriber);
 
-    const onAbort = () => {
+    const subscribers = this.sseSubscribers;
+    const subscribersByUser = this.sseSubscribersByUser;
+    let cleanedUp = false;
+    const release = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
       subscriber.closed = true;
+      subscribers.delete(subscriber);
+      const bucket = subscribersByUser.get(userId);
+      if (bucket) {
+        bucket.delete(subscriber);
+        if (bucket.size === 0) {
+          subscribersByUser.delete(userId);
+        }
+      }
       if (subscriber.notify) {
         const wake = subscriber.notify;
         subscriber.notify = null;
         wake();
       }
+      if (requestSignal) {
+        requestSignal.removeEventListener('abort', onReqAbort);
+      }
     };
-    if (signal.aborted) {
-      subscriber.closed = true;
-    } else {
-      signal.addEventListener('abort', onAbort, { once: true });
+
+    const onReqAbort = () => {
+      release();
+    };
+    if (requestSignal) {
+      if (requestSignal.aborted) {
+        release();
+      } else {
+        requestSignal.addEventListener('abort', onReqAbort, { once: true });
+      }
     }
 
-    const subscribers = this.sseSubscribers;
+    return { subscriber, release };
+  }
+
+  streamForSubscriber(
+    reservation: { subscriber: SseSubscriber; release: () => void },
+    signal: AbortSignal,
+  ): AsyncGenerator<SseEvent> {
+    const { subscriber, release } = reservation;
+    const onStreamAbort = () => {
+      release();
+    };
+    if (signal.aborted) {
+      release();
+    } else {
+      signal.addEventListener('abort', onStreamAbort, { once: true });
+    }
 
     return (async function* streamEvents(): AsyncGenerator<SseEvent> {
       try {
@@ -254,11 +361,15 @@ export class OrdersRealtimeHub implements OnModuleInit, OnModuleDestroy {
           }
         }
       } finally {
-        subscriber.closed = true;
-        subscribers.delete(subscriber);
-        signal.removeEventListener('abort', onAbort);
+        signal.removeEventListener('abort', onStreamAbort);
+        release();
       }
     })();
+  }
+
+  createSseStream(signal: AbortSignal, userId: string): AsyncGenerator<SseEvent> {
+    const reservation = this.reserveSseSubscriber(userId, signal);
+    return this.streamForSubscriber(reservation, signal);
   }
 }
 
@@ -271,17 +382,29 @@ export class OrdersRealtimeHub implements OnModuleInit, OnModuleDestroy {
  */
 @Injectable()
 export class RealtimeAuthGuard implements CanActivate {
+  private readonly configService: ConfigService | null;
+
   constructor(
     private readonly jwtService: JwtService,
     private readonly dataSource: DataSource,
     private readonly hub: OrdersRealtimeHub,
-  ) {}
+  ) {
+    this.configService = inject(ConfigService, { optional: true }) ?? null;
+  }
+
+  private getAllowedOrigins(): string[] {
+    const cfgPublic = String(this.configService?.get('PUBLIC_ORIGIN') ?? '').trim();
+    const cfgExtra = String(this.configService?.get('ALLOWED_REALTIME_ORIGINS') ?? '').trim();
+    const publicOrigin = cfgPublic || String(process.env.PUBLIC_ORIGIN ?? '');
+    const extraOrigins = cfgExtra || String(process.env.ALLOWED_REALTIME_ORIGINS ?? '');
+    return parseOriginList([publicOrigin, ...parseOriginList(extraOrigins)]);
+  }
 
   async canActivate(ctx: ExecutionContext): Promise<boolean> {
     const originHeader = ctx.getHeader('origin');
     if (originHeader !== null && originHeader !== undefined && originHeader !== '') {
       const expectedOrigin = ctx.url?.origin && ctx.url.origin !== 'null' ? ctx.url.origin : '';
-      if (!isAllowedRealtimeOrigin(originHeader, expectedOrigin)) {
+      if (!isAllowedRealtimeOrigin(originHeader, expectedOrigin, this.getAllowedOrigins())) {
         throw new ForbiddenException('Untrusted Origin header rejected for realtime connection');
       }
     }
@@ -419,10 +542,16 @@ export class OrdersStreamController {
   @Get('/stream', { summary: 'Subscribe to live order lifecycle changes over Server-Sent Events (SSE)' })
   @UseGuards(RealtimeAuthGuard)
   stream(@Ctx() ctx: ExecutionContext) {
-    return sse((signal) => this.hub.createSseStream(signal), {
+    const userId = String(ctx.user?.id || ctx.user?.sub || '');
+    if (!userId) {
+      throw new UnauthorizedException('Authentication required');
+    }
+    const isTicketAuth = typeof ctx.query?.ticket === 'string' && ctx.query.ticket.trim().length > 0;
+    const reservation = this.hub.reserveSseSubscriber(userId, ctx.signal);
+    return sse((signal) => this.hub.streamForSubscriber(reservation, signal), {
       signal: ctx.signal,
       heartbeatMs: 15_000,
-      retry: 3000,
+      ...(isTicketAuth ? {} : { retry: 3000 }),
     });
   }
 }

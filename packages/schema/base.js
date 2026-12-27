@@ -719,6 +719,18 @@ export class TransformSchema extends BaseSchema {
 }
 
 /**
+ * @param {unknown} val
+ * @returns {boolean}
+ */
+function isThenable(val) {
+  return (
+    val !== null &&
+    (typeof val === 'object' || typeof val === 'function') &&
+    typeof /** @type {any} */ (val).then === 'function'
+  );
+}
+
+/**
  * Wraps an inner schema with a custom predicate refinement.
  * @template Output
  * @template Input
@@ -758,7 +770,14 @@ export class RefineSchema extends BaseSchema {
   _parse(input, ctx) {
     const res = this.inner._parse(input, ctx);
     if (!res.ok) return res;
-    if (this._predicate(res.data)) {
+    const predicateResult = this._predicate(res.data);
+    if (isThenable(predicateResult)) {
+      if (typeof /** @type {any} */ (predicateResult).catch === 'function') {
+        /** @type {any} */ (predicateResult).catch(() => {});
+      }
+      throw new TypeError('Async refinements are not supported in synchronous parse()/safeParse()');
+    }
+    if (predicateResult) {
       return res;
     }
     const rawOpts =
@@ -841,10 +860,16 @@ export class SuperRefineSchema extends BaseSchema {
     const res = this.inner._parse(input, ctx);
     if (!res.ok) return res;
     const beforeCount = ctx.issues.length;
-    this._fn(res.data, {
+    const refineResult = this._fn(res.data, {
       path: ctx.path,
       addIssue: ctx.addIssue,
     });
+    if (isThenable(refineResult)) {
+      if (typeof /** @type {any} */ (refineResult).catch === 'function') {
+        /** @type {any} */ (refineResult).catch(() => {});
+      }
+      throw new TypeError('Async refinements are not supported in synchronous parse()/safeParse()');
+    }
     if (ctx.issues.length > beforeCount) {
       return PARSE_FAIL;
     }

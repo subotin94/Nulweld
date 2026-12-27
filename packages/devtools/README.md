@@ -60,9 +60,11 @@ export const AppModule = defineModule({
 | `globalPrefix` | Auto-inferred | Override global route prefix hint. |
 | `versionPrefix` | `'v'` | API version prefix used in route paths. |
 | `includeInternalRoutes` | `false` | Include DevTools' own routes in the manifest. |
-| `personas` | `[]` | Preset `{ label, token?, headers?, description? }` auth personas for the Global Auth bar. |
+| `personas` | `[]` | Preset `{ label, token?, headers?, description? }` auth personas for the Global Auth bar (tokens & sensitive headers are redacted in `production`, `prod`, `staging`, and `uat`). |
 | `defaultTheme` | `'default'` | Initial Fluent theme (`'default'` for Light, `'dark'` for Dark). |
-| `guards` | `[]` (public) | Optional `@nulweld/server` guards to restrict portal access. |
+| `guards` | `[]` | Optional `@nulweld/server` guards to restrict portal access. Global guards (e.g. `AuthGuard`) still apply unless `public: true` is set. |
+| `public` | `false` | Explicitly mark DevTools routes as public (`isPublic: true`) to bypass global `AuthGuard`. |
+| `protectUi` | `true` | Protect the HTML shell and static assets with guards/global auth. Set `false` for Bearer-only apps so the built-in auth screen can load while `/api/manifest.json` stays guarded. |
 | `global` | `false` | Register `DevToolsModule` as a global module. |
 
 ---

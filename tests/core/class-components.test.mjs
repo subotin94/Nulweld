@@ -703,4 +703,153 @@ describe('@nulweld/web Class Components, Reactive Decorators, DI & jsx-runtime',
     ssrApp.unmount();
     assert.equal(serviceEffectCleanups, 2);
   });
+
+  it('preserves reactivity when a subclass overrides an inherited @Signal() field and when @Computed() is read in field initializers/constructor', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    // 1. Subclass overriding inherited @Signal() field (with and without @Component decorator)
+    class BaseCounterBase extends Component {
+      count = 1;
+      get doubled() {
+        return this.count * 2;
+      }
+      render() {
+        return h('span', { id: 'val' }, `${this.count}:${this.doubled}`);
+      }
+    }
+    __applyMemberDecorators([Signal()], BaseCounterBase.prototype, 'count', undefined);
+    __applyMemberDecorators(
+      [Computed()],
+      BaseCounterBase.prototype,
+      'doubled',
+      Object.getOwnPropertyDescriptor(BaseCounterBase.prototype, 'doubled'),
+    );
+    const BaseCounter = __applyClassDecorators([Component()], BaseCounterBase);
+
+    class SubCounterPlain extends BaseCounter {
+      count = 10;
+    }
+
+    const plainRef = { current: null };
+    render(h(SubCounterPlain, { ref: plainRef }), container);
+    assert.equal(container.querySelector('#val').textContent, '10:20');
+    plainRef.current.count = 15;
+    assert.equal(container.querySelector('#val').textContent, '15:30');
+    render(null, container);
+
+    // Direct standalone instantiation of decorated @Injectable() subclass overriding inherited @Signal()
+    class BaseStoreBase {
+      level = 1;
+    }
+    __applyMemberDecorators([Signal()], BaseStoreBase.prototype, 'level', undefined);
+    const BaseStore = __applyClassDecorators([Injectable()], BaseStoreBase);
+
+    class SubStoreBase extends BaseStore {
+      level = 5;
+      get scaled() {
+        return this.level * 10;
+      }
+    }
+    __applyMemberDecorators(
+      [Computed()],
+      SubStoreBase.prototype,
+      'scaled',
+      Object.getOwnPropertyDescriptor(SubStoreBase.prototype, 'scaled'),
+    );
+    const SubStore = __applyClassDecorators([Injectable()], SubStoreBase);
+
+    const store = new SubStore();
+    assert.equal(store.level, 5);
+    assert.equal(store.scaled, 50);
+    store.level = 9;
+    assert.equal(store.scaled, 90);
+
+    // 2. Reading @Computed() in a class field initializer or constructor must NOT freeze it
+    class EarlyReadBase extends Component {
+      count = 2;
+      initialSnapshot = this.doubled;
+      constructor(props) {
+        super(props);
+        this.ctorSnapshot = this.doubled;
+      }
+      get doubled() {
+        return this.count * 2;
+      }
+      render() {
+        return h('p', { id: 'early' }, `${this.initialSnapshot}|${this.ctorSnapshot}|${this.doubled}`);
+      }
+    }
+    __applyMemberDecorators([Signal()], EarlyReadBase.prototype, 'count', undefined);
+    __applyMemberDecorators(
+      [Computed()],
+      EarlyReadBase.prototype,
+      'doubled',
+      Object.getOwnPropertyDescriptor(EarlyReadBase.prototype, 'doubled'),
+    );
+    const EarlyRead = __applyClassDecorators([Component()], EarlyReadBase);
+
+    const earlyRef = { current: null };
+    render(h(EarlyRead, { ref: earlyRef }), container);
+    assert.equal(container.querySelector('#early').textContent, '4|4|4');
+    earlyRef.current.count = 7;
+    assert.equal(container.querySelector('#early').textContent, '4|4|14');
+    render(null, container);
+  });
+
+  it('resets inherited constructor __nulweldParamTypes on subclasses that declare an explicit constructor', () => {
+    class DepA {}
+    class DepB {}
+
+    class BaseSvcBase {
+      static __nulweldParamTypes = [DepA];
+      tag = 'base';
+      constructor(a) {
+        this.a = a;
+      }
+    }
+    __applyMemberDecorators([Signal()], BaseSvcBase.prototype, 'tag', undefined);
+    const BaseSvc = __applyClassDecorators([Injectable()], BaseSvcBase);
+
+    // Subclass without explicit constructor inherits BaseSvc's param types
+    class InheritedCtorSvc extends BaseSvc {}
+
+    // Subclass WITH explicit zero-arg constructor (and @Signal/@Injectable wrapper) must NOT inherit DepA
+    class ExplicitZeroArgSvcBase extends BaseSvc {
+      extra = 1;
+      constructor() {
+        super('manual-a');
+      }
+    }
+    __applyMemberDecorators([Signal()], ExplicitZeroArgSvcBase.prototype, 'extra', undefined);
+    const ExplicitZeroArgSvc = __applyClassDecorators([Injectable()], ExplicitZeroArgSvcBase);
+
+    // Subclass with its own explicit constructor + param types gets its own DepB
+    class OwnParamSvcBase extends BaseSvc {
+      static __nulweldParamTypes = [DepB];
+      constructor(b) {
+        super('custom-a');
+        this.b = b;
+      }
+    }
+    const OwnParamSvc = __applyClassDecorators([Injectable()], OwnParamSvcBase);
+
+    const depA = new DepA();
+    const depB = new DepB();
+
+    const appNoDepA = createApp(() => h('div', null, 'ok')).provide(DepB, depB);
+    // Explicit zero-arg constructor succeeds even when DepA is NOT provided!
+    const zeroInst = appNoDepA.inject(ExplicitZeroArgSvc);
+    assert.equal(zeroInst.a, 'manual-a');
+
+    // OwnParamSvc resolves DepB without trying to inject DepA
+    const ownInst = appNoDepA.inject(OwnParamSvc);
+    assert.equal(ownInst.a, 'custom-a');
+    assert.strictEqual(ownInst.b, depB);
+
+    // InheritedCtorSvc still inherits DepA
+    const appWithDepA = createApp(() => h('div', null, 'ok')).provide(DepA, depA);
+    const inhInst = appWithDepA.inject(InheritedCtorSvc);
+    assert.strictEqual(inhInst.a, depA);
+  });
 });

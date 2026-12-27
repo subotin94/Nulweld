@@ -138,7 +138,7 @@ export function cloneVNodeWithProps(vnode, extraProps) {
  * Returns `null` in SSR or headless test DOMs without layout geometry.
  *
  * @param {any} anchorEl
- * @param {{ matchWidth?: boolean, align?: 'start' | 'end', minSpace?: number }} [opts]
+ * @param {{ matchWidth?: boolean, align?: 'start' | 'end', minSpace?: number, minWidth?: number }} [opts]
  * @returns {Record<string, string | number> | null}
  */
 export function computeFixedOverlayStyle(anchorEl, opts = {}) {
@@ -176,7 +176,12 @@ export function computeFixedOverlayStyle(anchorEl, opts = {}) {
     pos.right = `${Math.max(4, viewportW - rect.right)}px`;
     pos.left = 'auto';
   } else {
-    pos.left = `${Math.max(4, rect.left)}px`;
+    const minW =
+      typeof opts.minWidth === 'number' && Number.isFinite(opts.minWidth) && opts.minWidth > 0
+        ? opts.minWidth
+        : 0;
+    const maxLeft = minW > 0 ? Math.max(4, viewportW - minW - 4) : Infinity;
+    pos.left = `${Math.max(4, Math.min(rect.left, maxLeft))}px`;
     pos.right = 'auto';
   }
 

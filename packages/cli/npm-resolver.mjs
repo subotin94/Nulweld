@@ -214,52 +214,71 @@ function resolveSafePackageFile(relTarget, realPkgDir, realNodeModules) {
   }
 }
 
+const ACTIVE_EXPORT_CONDITIONS = new Set(['browser', 'import', 'module', 'default']);
+const EXPLICIT_ESM_CONDITIONS = new Set(['browser', 'import', 'module']);
+
 /**
- * Resolve a Node `exports` value using browser-first ESM condition priority:
- * `browser` -> `import` -> `module` -> `default`.
- * Honors `"browser": false` / `null` (explicitly disabled for browser) without falling through.
- * Returns `{ target: string | null, sawOnlyRequire: boolean, explicitlyDisabled: boolean }`.
+ * Resolve a Node `exports` value in `Object.keys(obj)` order against active browser ESM conditions
+ * (`browser`, `import`, `module`, `default`).
+ * - Honors `"browser": false` / `null` (explicitly disabled for browser) without falling through.
+ * - Rejects `.cjs` targets and `.js` targets under `default` or top-level string `exports` when `!isModuleType`,
+ *   continuing to evaluate remaining fallback conditions instead of aborting early.
  * @param {unknown} exportValue
- * @returns {{ target: string | null, sawOnlyRequire: boolean, explicitlyDisabled: boolean }}
+ * @param {{ isModuleType?: boolean, inEsmCondition?: boolean }} [options]
+ * @returns {{ target: string | null, sawOnlyRequire: boolean, sawOnlyCjs: boolean, explicitlyDisabled: boolean }}
  */
-function resolveExportCondition(exportValue) {
+function resolveExportCondition(exportValue, options = {}) {
+  const isModuleType = Boolean(options.isModuleType);
+  const inEsmCondition = Boolean(options.inEsmCondition);
+
   if (exportValue === false || exportValue === null) {
-    return { target: null, sawOnlyRequire: false, explicitlyDisabled: true };
+    return { target: null, sawOnlyRequire: false, sawOnlyCjs: false, explicitlyDisabled: true };
   }
   if (exportValue === undefined) {
-    return { target: null, sawOnlyRequire: false, explicitlyDisabled: false };
+    return { target: null, sawOnlyRequire: false, sawOnlyCjs: false, explicitlyDisabled: false };
   }
   if (typeof exportValue === 'string') {
-    return { target: exportValue, sawOnlyRequire: false, explicitlyDisabled: false };
+    const lower = exportValue.toLowerCase();
+    if (isCjsExtension(lower)) {
+      return { target: null, sawOnlyRequire: false, sawOnlyCjs: true, explicitlyDisabled: false };
+    }
+    if (!isModuleType && !inEsmCondition && lower.endsWith('.js')) {
+      return { target: null, sawOnlyRequire: false, sawOnlyCjs: true, explicitlyDisabled: false };
+    }
+    return { target: exportValue, sawOnlyRequire: false, sawOnlyCjs: false, explicitlyDisabled: false };
   }
   if (Array.isArray(exportValue)) {
     let sawOnlyRequire = false;
+    let sawOnlyCjs = false;
     let explicitlyDisabled = false;
     for (let i = 0; i < exportValue.length; i++) {
-      const res = resolveExportCondition(exportValue[i]);
+      const res = resolveExportCondition(exportValue[i], { isModuleType, inEsmCondition });
       if (res.target) return res;
       if (res.sawOnlyRequire) sawOnlyRequire = true;
+      if (res.sawOnlyCjs) sawOnlyCjs = true;
       if (res.explicitlyDisabled) explicitlyDisabled = true;
     }
-    return { target: null, sawOnlyRequire, explicitlyDisabled };
+    return { target: null, sawOnlyRequire, sawOnlyCjs, explicitlyDisabled };
   }
   if (typeof exportValue === 'object') {
     const obj = /** @type {Record<string, any>} */ (exportValue);
-    const priority = ['browser', 'import', 'module', 'default'];
-    for (let i = 0; i < priority.length; i++) {
-      const key = priority[i];
-      if (Object.prototype.hasOwnProperty.call(obj, key)) {
-        const res = resolveExportCondition(obj[key]);
-        if (res.target) return res;
-        if (res.explicitlyDisabled) {
-          return { target: null, sawOnlyRequire: false, explicitlyDisabled: true };
-        }
+    let sawOnlyCjs = false;
+    const keys = Object.keys(obj);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (!ACTIVE_EXPORT_CONDITIONS.has(key)) continue;
+      const nextInEsm = inEsmCondition || EXPLICIT_ESM_CONDITIONS.has(key);
+      const res = resolveExportCondition(obj[key], { isModuleType, inEsmCondition: nextInEsm });
+      if (res.target) return res;
+      if (res.explicitlyDisabled) {
+        return { target: null, sawOnlyRequire: false, sawOnlyCjs: false, explicitlyDisabled: true };
       }
+      if (res.sawOnlyCjs) sawOnlyCjs = true;
     }
     const hasRequire = Object.prototype.hasOwnProperty.call(obj, 'require');
-    return { target: null, sawOnlyRequire: hasRequire, explicitlyDisabled: false };
+    return { target: null, sawOnlyRequire: hasRequire && !sawOnlyCjs, sawOnlyCjs, explicitlyDisabled: false };
   }
-  return { target: null, sawOnlyRequire: false, explicitlyDisabled: false };
+  return { target: null, sawOnlyRequire: false, sawOnlyCjs: false, explicitlyDisabled: false };
 }
 
 /**
@@ -303,8 +322,9 @@ function isCjsExtension(targetPath) {
 }
 
 /**
- * Locate a package directory inside `parentPkgDir/node_modules` (nested) or `rootNodeModules` (hoisted),
- * enforcing that its realpath stays strictly inside `realNodeModules`.
+ * Locate a package directory by walking ancestor `node_modules` directories from `parentPkgDir`
+ * up to `realNodeModules` (and finally `rootNodeModules`), enforcing that its realpath stays
+ * strictly inside `realNodeModules`.
  * @param {string} pkgName
  * @param {string | null} parentPkgDir
  * @param {string} rootNodeModules
@@ -315,12 +335,39 @@ function locatePackageDir(pkgName, parentPkgDir, rootNodeModules, realNodeModule
   const segments = pkgName.split('/');
   /** @type {string[]} */
   const candidates = [];
+  /** @type {Set<string>} */
+  const seen = new Set();
+
+  const pushCandidate = (cand) => {
+    const key = process.platform === 'win32' ? cand.toLowerCase() : cand;
+    if (!seen.has(key)) {
+      seen.add(key);
+      candidates.push(cand);
+    }
+  };
+
   if (parentPkgDir) {
-    candidates.push(path.join(parentPkgDir, 'node_modules', ...segments));
+    let cur = path.resolve(parentPkgDir);
+    const normRootNm = process.platform === 'win32' ? realNodeModules.toLowerCase() : realNodeModules;
+    while (isInsideDir(cur, realNodeModules)) {
+      const normCur = process.platform === 'win32' ? cur.toLowerCase() : cur;
+      if (normCur === normRootNm) {
+        pushCandidate(path.join(cur, ...segments));
+        break;
+      }
+      if (path.basename(cur) === 'node_modules') {
+        pushCandidate(path.join(cur, ...segments));
+      } else {
+        pushCandidate(path.join(cur, 'node_modules', ...segments));
+      }
+      const next = path.dirname(cur);
+      if (next === cur) break;
+      cur = next;
+    }
   }
-  candidates.push(path.join(realNodeModules, ...segments));
+  pushCandidate(path.join(realNodeModules, ...segments));
   if (rootNodeModules !== realNodeModules) {
-    candidates.push(path.join(rootNodeModules, ...segments));
+    pushCandidate(path.join(rootNodeModules, ...segments));
   }
 
   for (let i = 0; i < candidates.length; i++) {
@@ -366,37 +413,61 @@ function registerPackageExports(pkgName, realPkgDir, realNodeModules, pkgJson, i
   let registeredAny = false;
 
   const exportsField = pkgJson.exports;
-  if (exportsField !== undefined && exportsField !== null) {
+  const hasExplicitExports = exportsField !== undefined && exportsField !== null;
+  let allowPrefixExport = !hasExplicitExports;
+
+  if (hasExplicitExports) {
     if (typeof exportsField === 'string' || Array.isArray(exportsField)) {
       mainCheckedViaExports = true;
-      const res = resolveExportCondition(exportsField);
+      const res = resolveExportCondition(exportsField, { isModuleType });
       mainTarget = res.target;
       if (res.explicitlyDisabled) {
         mainDisabledForBrowser = true;
       } else if (!mainTarget && res.sawOnlyRequire) {
         cjsReason = 'exports only defines a "require" (CommonJS) entry';
+      } else if (!mainTarget && res.sawOnlyCjs) {
+        cjsReason = 'exports only resolves to CommonJS (.cjs or .js without "type": "module")';
       }
     } else if (typeof exportsField === 'object') {
       if (isSubpathExportsMap(exportsField)) {
+        let hasWildcardExport = false;
+        let hasDisabledSubpath = false;
         if (Object.prototype.hasOwnProperty.call(exportsField, '.')) {
           mainCheckedViaExports = true;
-          const dotRes = resolveExportCondition(exportsField['.']);
+          const dotRes = resolveExportCondition(exportsField['.'], { isModuleType });
           mainTarget = dotRes.target;
           if (dotRes.explicitlyDisabled) {
             mainDisabledForBrowser = true;
           } else if (!mainTarget && dotRes.sawOnlyRequire) {
             cjsReason = 'exports["."] only defines a "require" (CommonJS) entry';
+          } else if (!mainTarget && dotRes.sawOnlyCjs) {
+            cjsReason = 'exports["."] only resolves to CommonJS (.cjs or .js without "type": "module")';
           }
         }
-        // Static string subpath exports (e.g. "./foo", "./styles.css")
+        // Static string subpath exports (e.g. "./foo", "./styles.css") and encapsulation checks
         for (const [subKey, subVal] of Object.entries(exportsField)) {
-          if (subKey === '.' || !subKey.startsWith('./') || subKey.includes('*')) continue;
+          if (subKey === '.') continue;
+          if (subKey === './*' || subKey === './') {
+            if (subVal !== null && subVal !== false) {
+              hasWildcardExport = true;
+            }
+            continue;
+          }
+          if (subVal === null || subVal === false) {
+            hasDisabledSubpath = true;
+            continue;
+          }
+          if (!subKey.startsWith('./') || subKey.includes('*')) continue;
           if (!isValidExportSubpathKey(subKey)) {
             warnings.push(`Skipped unsafe export subpath "${subKey}" in package "${pkgName}".`);
             continue;
           }
-          const subRes = resolveExportCondition(subVal);
-          if (subRes.explicitlyDisabled || !subRes.target || isCjsExtension(subRes.target)) continue;
+          const subRes = resolveExportCondition(subVal, { isModuleType });
+          if (subRes.explicitlyDisabled) {
+            hasDisabledSubpath = true;
+            continue;
+          }
+          if (!subRes.target || isCjsExtension(subRes.target)) continue;
           if (isBrowserDisabledTarget(pkgJson, subRes.target)) continue;
           const realSub = resolveSafePackageFile(subRes.target, realPkgDir, realNodeModules);
           if (!realSub) continue;
@@ -407,14 +478,17 @@ function registerPackageExports(pkgName, realPkgDir, realNodeModules, pkgJson, i
           imports[fullSpec] = `${NPM_PREFIX}${pkgName}/${relPosix}`;
           registeredAny = true;
         }
+        allowPrefixExport = hasWildcardExport && !hasDisabledSubpath;
       } else {
         mainCheckedViaExports = true;
-        const res = resolveExportCondition(exportsField);
+        const res = resolveExportCondition(exportsField, { isModuleType });
         mainTarget = res.target;
         if (res.explicitlyDisabled) {
           mainDisabledForBrowser = true;
         } else if (!mainTarget && res.sawOnlyRequire) {
           cjsReason = 'exports only defines a "require" (CommonJS) entry';
+        } else if (!mainTarget && res.sawOnlyCjs) {
+          cjsReason = 'exports only resolves to CommonJS (.cjs or .js without "type": "module")';
         }
       }
     }
@@ -422,8 +496,21 @@ function registerPackageExports(pkgName, realPkgDir, realNodeModules, pkgJson, i
 
   // Fallback chain when `exports` did not yield a `.` target
   if (!mainTarget && !mainCheckedViaExports) {
-    if (typeof pkgJson.module === 'string' && pkgJson.module.length > 0) {
+    const browserStr = typeof pkgJson.browser === 'string' && pkgJson.browser.length > 0 ? pkgJson.browser : null;
+    const browserIsEsm =
+      browserStr !== null &&
+      (browserStr.toLowerCase().endsWith('.mjs') || (isModuleType && !isCjsExtension(browserStr)));
+
+    if (browserIsEsm) {
+      mainTarget = browserStr;
+    } else if (
+      typeof pkgJson.module === 'string' &&
+      pkgJson.module.length > 0 &&
+      !isCjsExtension(pkgJson.module)
+    ) {
       mainTarget = pkgJson.module;
+    } else if (browserStr !== null) {
+      cjsReason = `browser "${browserStr}" is not an ES module (missing "exports"/"module" and "type": "module")`;
     } else if (typeof pkgJson.main === 'string' && pkgJson.main.length > 0) {
       const mainStr = pkgJson.main;
       if (mainStr.toLowerCase().endsWith('.mjs') || (isModuleType && !isCjsExtension(mainStr))) {
@@ -465,7 +552,9 @@ function registerPackageExports(pkgName, realPkgDir, realNodeModules, pkgJson, i
         return registeredAny;
       }
       imports[pkgName] = `${NPM_PREFIX}${pkgName}/${relPosix}`;
-      imports[`${pkgName}/`] = `${NPM_PREFIX}${pkgName}/`;
+      if (allowPrefixExport) {
+        imports[`${pkgName}/`] = `${NPM_PREFIX}${pkgName}/`;
+      }
       registeredAny = true;
     } else {
       warnings.push(`Package "${pkgName}" entrypoint "${mainTarget}" could not be safely resolved inside package directory.`);

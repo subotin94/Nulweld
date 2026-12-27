@@ -4,6 +4,7 @@ import {
   Body,
   ConflictException,
   Controller,
+  Ctx,
   Get,
   HttpCode,
   Inject,
@@ -16,6 +17,7 @@ import {
   Post,
   RequirePermissions,
   UseGuards,
+  type ExecutionContext,
 } from '@nulweld/server';
 import {
   CreateCustomerDto,
@@ -23,6 +25,7 @@ import {
   CustomerIdParamDto,
   CustomerIdParamSchema,
 } from '@workspace/erp-shared';
+import { userHasPermission } from './auth.module.ts';
 import {
   CustomerEntity,
   OrderEntity,
@@ -110,10 +113,11 @@ export class CustomersService {
     return { items, total };
   }
 
-  async findById(id: string) {
+  async findById(id: string, user?: any) {
+    const includeOrders = userHasPermission(user, 'orders.read');
     const customer = await this.customersRepo.findOne({
       where: { id: eq(id) },
-      relations: { orders: true },
+      ...(includeOrders ? { relations: { orders: true } } : {}),
     });
     if (!customer) {
       throw new NotFoundException(`Customer ${id} not found`);
@@ -159,10 +163,10 @@ export class CustomersController {
     return this.customersService.list();
   }
 
-  @Get('/:id', { summary: 'Get a single customer and its active orders' })
+  @Get('/:id', { summary: 'Get a single customer and its active orders (when orders.read is granted)' })
   @RequirePermissions('customers.read')
-  getOne(@Param(CustomerIdParamDto) params: CustomerIdParamDto) {
-    return this.customersService.findById(params.id);
+  getOne(@Param(CustomerIdParamDto) params: CustomerIdParamDto, @Ctx() ctx: ExecutionContext) {
+    return this.customersService.findById(params.id, ctx.user);
   }
 
   @Post('/', { summary: 'Create a new customer record' })

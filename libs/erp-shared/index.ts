@@ -1,4 +1,5 @@
 import {
+  ArrayMaxSize,
   ArrayMinSize,
   Default,
   IsArray,
@@ -70,6 +71,10 @@ export const VIEWER_PERMISSIONS: readonly string[] = Object.freeze([
   'admin.users.read',
 ]);
 
+export const ALL_PERMISSIONS: readonly string[] = Object.freeze([
+  ...new Set([...ADMIN_PERMISSIONS, ...VIEWER_PERMISSIONS]),
+]);
+
 // ============================================================================
 // Shared API & Realtime Contracts
 // ============================================================================
@@ -90,17 +95,22 @@ export interface LoginResponse {
   user: AuthUser;
 }
 
-export interface CustomerSummary {
+export interface CustomerDto {
   id: string;
   name: string;
   email: string;
   company: string;
   tier: CustomerTier;
+  createdAt?: string;
+  updatedAt?: string;
+  deletedAt?: string | null;
+}
+
+export interface CustomerSummary extends CustomerDto {
   orderCount: number;
   orderVolume: string | null;
   primaryCurrency?: string | null;
   orderTotalsByCurrency?: Record<string, string>;
-  createdAt?: string;
 }
 
 export interface PersonaInfo {
@@ -189,14 +199,41 @@ export interface OrderRealtimeMessage {
 // Shared Isomorphic Validation DTOs & Schemas
 // ============================================================================
 
+export const MAX_ORDER_ITEM_QUANTITY = 1_000_000;
+export const MAX_ORDER_ITEM_UNIT_PRICE = 10_000_000;
+export const MAX_ORDER_TOTAL_AMOUNT = 999_999_999.99;
+export const MAX_ORDER_COMPUTED_TOTAL = 9_999_999_999.99;
+export const MAX_ORDER_ITEMS = 100;
+export const MAX_PASSWORD_LENGTH = 128;
+
+export class LoginDto {
+  @Trim()
+  @ToLowerCase()
+  @IsEmail({ message: 'Please provide a valid email address' })
+  @MaxLength(160)
+  email!: string;
+
+  @IsString()
+  @MinLength(1, { message: 'Password is required' })
+  @MaxLength(MAX_PASSWORD_LENGTH, { message: `Password must not exceed ${MAX_PASSWORD_LENGTH} characters` })
+  password!: string;
+}
+
 export const CreateOrderFormSchema = s.object({
   orderNumber: s.string().trim().min(3, 'Order number must be at least 3 characters').max(64),
   customerId: s.string().uuid('Please choose a valid customer'),
   currency: s.enum(ORDER_CURRENCIES).default('EUR'),
-  sku: s.string().trim().min(2, 'SKU is required').max(64),
-  description: s.string().trim().min(3, 'Item description is required').max(200),
-  quantity: s.coerce.number().int().min(1, 'Quantity must be at least 1'),
-  unitPrice: s.coerce.number().positive('Unit price must be greater than 0'),
+  sku: s.string().trim().min(2, 'SKU must be at least 2 characters').max(64),
+  description: s.string().trim().min(3, 'Item description must be at least 3 characters').max(200),
+  quantity: s.coerce
+    .number()
+    .int()
+    .min(1, 'Quantity must be at least 1')
+    .max(MAX_ORDER_ITEM_QUANTITY, `Quantity cannot exceed ${MAX_ORDER_ITEM_QUANTITY}`),
+  unitPrice: s.coerce
+    .number()
+    .positive('Unit price must be greater than 0')
+    .max(MAX_ORDER_ITEM_UNIT_PRICE, `Unit price cannot exceed ${MAX_ORDER_ITEM_UNIT_PRICE}`),
   notes: s.string().max(1000).optional(),
 });
 
@@ -205,13 +242,13 @@ export type CreateOrderFormValues = Infer<typeof CreateOrderFormSchema>;
 export class OrderItemInputDto {
   @Trim()
   @IsString()
-  @MinLength(1)
+  @MinLength(2)
   @MaxLength(64)
   sku!: string;
 
   @Trim()
   @IsString()
-  @MinLength(1)
+  @MinLength(3)
   @MaxLength(200)
   description!: string;
 
@@ -220,18 +257,20 @@ export class OrderItemInputDto {
   @ToNumber()
   @IsInt()
   @Min(1)
+  @Max(MAX_ORDER_ITEM_QUANTITY)
   quantity: number = 1;
 
   @ToNumber()
   @IsNumber()
   @Min(0)
+  @Max(MAX_ORDER_ITEM_UNIT_PRICE)
   unitPrice!: number;
 }
 
 export class CreateOrderDto {
   @Trim()
   @IsString()
-  @MinLength(2)
+  @MinLength(3)
   @MaxLength(64)
   orderNumber!: string;
 
@@ -253,11 +292,13 @@ export class CreateOrderDto {
   @ToNumber()
   @IsNumber()
   @Min(0)
+  @Max(MAX_ORDER_TOTAL_AMOUNT)
   totalAmount?: number;
 
   @IsOptional()
   @IsArray()
   @ArrayMinSize(1)
+  @ArrayMaxSize(MAX_ORDER_ITEMS)
   @ValidateNested({ each: true })
   @Type(() => OrderItemInputDto)
   items?: OrderItemInputDto[];
@@ -273,6 +314,12 @@ export class UpdateOrderDto {
   @IsString()
   @MaxLength(1000)
   notes?: string | null;
+
+  @IsOptional()
+  @ToNumber()
+  @IsInt()
+  @Min(1)
+  version?: number;
 }
 
 export class ConfirmOrderDto {
@@ -345,6 +392,7 @@ export class CustomerIdParamDto {
   id!: string;
 }
 
+export const LoginBodySchema = classToSchema(LoginDto);
 export const OrderItemInputSchema = classToSchema(OrderItemInputDto);
 export const CreateOrderSchema = classToSchema(CreateOrderDto);
 export const UpdateOrderSchema = classToSchema(UpdateOrderDto);

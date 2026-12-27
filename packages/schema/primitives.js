@@ -44,6 +44,9 @@ function isValidEmail(val) {
 }
 
 const DEFAULT_URL_PROTOCOLS = Object.freeze(['http:', 'https:']);
+const URL_UNSAFE_CHARS_RE = /[\s\x00-\x1f\x7f]/;
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const HOST_PORT_RE = /^(?:localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+):\d+(?:[/?#]|$)/i;
 
 /**
  * Normalizes a protocol allowlist (accepting `'http'` or `'http:'`).
@@ -66,22 +69,40 @@ function normalizeUrlProtocols(protocols) {
  * @returns {boolean}
  */
 function isValidUrl(val, opts = {}) {
-  let parsed;
-  try {
-    parsed = new URL(val);
-  } catch {
+  if (typeof val !== 'string' || val.length === 0 || URL_UNSAFE_CHARS_RE.test(val)) {
     return false;
   }
   const allowed = normalizeUrlProtocols(opts.protocols);
+  const hasExplicitScheme = URL_SCHEME_RE.test(val) && !HOST_PORT_RE.test(val);
+  let candidate = val;
+  if (!hasExplicitScheme) {
+    if (opts.require_protocol !== false) {
+      return false;
+    }
+    if (val.startsWith('/') || val.startsWith('\\')) {
+      return false;
+    }
+    candidate = 'http://' + val;
+  }
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return false;
+  }
   const proto = parsed.protocol.toLowerCase();
-  if (!allowed.includes(proto)) {
+  if (hasExplicitScheme && !allowed.includes(proto)) {
     return false;
   }
   if ((proto === 'http:' || proto === 'https:') && !parsed.hostname) {
     return false;
   }
-  if (opts.require_tld === true && !parsed.hostname.includes('.')) {
-    return false;
+  if (opts.require_tld === true) {
+    const host = parsed.hostname.endsWith('.') ? parsed.hostname.slice(0, -1) : parsed.hostname;
+    const parts = host.split('.');
+    if (parts.length < 2 || parts.some((p) => p.length === 0) || parts[parts.length - 1].length < 2) {
+      return false;
+    }
   }
   return true;
 }
@@ -636,12 +657,14 @@ export class StringSchema extends BaseSchema {
  */
 export class NumberSchema extends BaseSchema {
   /**
-   * @param {{ coerce?: boolean, checks?: NumberCheck[], meta?: SchemaMeta }} [opts]
+   * @param {{ coerce?: boolean, allowInfinity?: boolean, checks?: NumberCheck[], meta?: SchemaMeta }} [opts]
    */
   constructor(opts = {}) {
     super('number', opts.meta);
     /** @type {boolean} */
     this._coerce = Boolean(opts.coerce);
+    /** @type {boolean} */
+    this._allowInfinity = Boolean(opts.allowInfinity);
     /** @type {NumberCheck[]} */
     this._checks = Array.isArray(opts.checks) ? opts.checks.slice() : [];
   }
@@ -653,6 +676,7 @@ export class NumberSchema extends BaseSchema {
   _addCheck(check) {
     return new NumberSchema({
       coerce: this._coerce,
+      allowInfinity: this._allowInfinity,
       checks: this._checks.concat(check),
       meta: cloneMeta(this._meta),
     });
@@ -667,6 +691,7 @@ export class NumberSchema extends BaseSchema {
     return /** @type {this} */ (
       new NumberSchema({
         coerce: this._coerce,
+        allowInfinity: this._allowInfinity,
         checks: this._checks.slice(),
         meta: nextMeta,
       })
@@ -716,7 +741,22 @@ export class NumberSchema extends BaseSchema {
 
   /** @param {string} [message] */
   finite(message) {
-    return this._addCheck({ kind: 'finite', message });
+    return new NumberSchema({
+      coerce: this._coerce,
+      allowInfinity: false,
+      checks: this._checks.concat({ kind: 'finite', message }),
+      meta: cloneMeta(this._meta),
+    });
+  }
+
+  /** Opt in to allowing `Infinity` and `-Infinity` (rejected by default). */
+  allowInfinity() {
+    return new NumberSchema({
+      coerce: this._coerce,
+      allowInfinity: true,
+      checks: this._checks.filter((c) => c.kind !== 'finite'),
+      meta: cloneMeta(this._meta),
+    });
   }
 
   /**
@@ -776,6 +816,15 @@ export class NumberSchema extends BaseSchema {
       ctx.addIssue({
         code: 'invalid_type',
         message: `Expected number, received ${describeValueType(input)}`,
+      });
+      return PARSE_FAIL;
+    }
+
+    if (!Number.isFinite(val) && !this._allowInfinity) {
+      const finiteCheck = this._checks.find((c) => c.kind === 'finite');
+      ctx.addIssue({
+        code: 'not_finite',
+        message: finiteCheck?.message ?? 'Number must be finite',
       });
       return PARSE_FAIL;
     }

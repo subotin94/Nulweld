@@ -304,7 +304,7 @@
 .ra-select:focus,
 .ra-textarea:focus {
   border-color: var(--input-focus-border-color, var(--color-primary-default));
-  box-shadow: var(--input-focus-shadow, 0 0 0 3px rgba(0, 120, 212, 0.14));
+  box-shadow: var(--input-focus-shadow, 0 0 0 3px var(--color-primary-transparent-default));
 }
 
 .ra-input:disabled,
@@ -416,13 +416,13 @@
 }
 
 .ra-badge-success {
-  background: var(--color-success-100, rgba(16, 124, 16, 0.14));
-  color: var(--color-success-default);
+  background: var(--alert-success-subtle-background, var(--color-success-100));
+  color: var(--alert-success-subtle-color, var(--color-success-default));
 }
 
 .ra-badge-danger {
-  background: var(--color-danger-100, rgba(209, 52, 56, 0.14));
-  color: var(--color-danger-default);
+  background: var(--alert-danger-subtle-background, var(--color-danger-100));
+  color: var(--alert-danger-subtle-color, var(--color-danger-default));
 }
 
 .ra-relation-chip {
@@ -471,7 +471,7 @@
 .ra-backdrop {
   position: fixed;
   inset: 0;
-  background: var(--dialog-overlay-backdrop-color, rgba(0, 0, 0, 0.48));
+  background: var(--dialog-overlay-backdrop-color, var(--sidenav-backdrop-color));
   z-index: 100;
   display: flex;
   justify-content: flex-end;
@@ -553,7 +553,7 @@
 .ra-modal-overlay {
   position: fixed;
   inset: 0;
-  background: var(--dialog-overlay-backdrop-color, rgba(0, 0, 0, 0.48));
+  background: var(--dialog-overlay-backdrop-color, var(--sidenav-backdrop-color));
   z-index: 120;
   display: flex;
   align-items: center;

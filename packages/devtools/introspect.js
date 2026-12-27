@@ -26,6 +26,24 @@ const RELATION_CARDINALITY = Object.freeze({
 });
 
 /**
+ * Return the normalized lower-case `NODE_ENV` string (trimmed).
+ * @returns {string}
+ */
+export function getNormalizedNodeEnv() {
+  return typeof process !== 'undefined' ? String(process.env?.NODE_ENV || '').trim().toLowerCase() : '';
+}
+
+/**
+ * Determine whether the current process is running in a production environment
+ * (`NODE_ENV` normalized to `'production'` or `'prod'`).
+ * @returns {boolean}
+ */
+export function isProductionEnv() {
+  const env = getNormalizedNodeEnv();
+  return env === 'production' || env === 'prod';
+}
+
+/**
  * Optional peer reference to `@nulweld/orm` for `DataSource` token discovery.
  * Falls back cleanly when `@nulweld/orm` is not used.
  * @type {any}
@@ -34,7 +52,14 @@ let cachedOrmPeer = null;
 try {
   cachedOrmPeer = await import('../orm/index.js');
 } catch {
-  cachedOrmPeer = null;
+  try {
+    const resolvedOrm = import.meta.resolve('@nulweld/orm');
+    if (resolvedOrm) {
+      cachedOrmPeer = await import(resolvedOrm);
+    }
+  } catch {
+    cachedOrmPeer = null;
+  }
 }
 
 /**
@@ -131,7 +156,7 @@ export function resolveDataSource(container, explicitDataSource = null) {
 
   // 1. Try canonical `DATA_SOURCE_TOKEN` registered by `OrmModule`
   try {
-    const byToken = container.get(DATA_SOURCE_TOKEN, { optional: true });
+    const byToken = container.get(DATA_SOURCE_TOKEN, { strict: false, optional: true });
     if (isDataSourceLike(byToken)) return byToken;
   } catch {
     // ignore
@@ -140,7 +165,7 @@ export function resolveDataSource(container, explicitDataSource = null) {
   // 2. Try `@nulweld/orm` `DataSource` constructor token
   if (cachedOrmPeer?.DataSource) {
     try {
-      const byClass = container.get(cachedOrmPeer.DataSource, { optional: true });
+      const byClass = container.get(cachedOrmPeer.DataSource, { strict: false, optional: true });
       if (isDataSourceLike(byClass)) return byClass;
     } catch {
       // ignore
@@ -238,6 +263,11 @@ export async function collectOrmMetadata(dataSource) {
       const indexNames = [...new Set([...byProp, ...byCol])];
       const indexed = indexNames.length > 0;
 
+      const isSensitiveCol =
+        col.select === false ||
+        SENSITIVE_META_KEY_RE.test(String(col.propertyName || '')) ||
+        SENSITIVE_META_KEY_RE.test(String(col.columnName || ''));
+
       return {
         propertyName: col.propertyName,
         columnName: col.columnName,
@@ -258,7 +288,9 @@ export async function collectOrmMetadata(dataSource) {
         autoIncrement: Boolean(col.autoIncrement),
         generated: col.generated ?? null,
         hasDefault: Boolean(col.hasDefault),
-        defaultValue: col.hasDefault ? sanitizeForJson(col.defaultValue) : undefined,
+        defaultValue: col.hasDefault
+          ? (isSensitiveCol ? '[REDACTED]' : sanitizeForJson(col.defaultValue, new WeakSet(), { redactSensitive: true }))
+          : undefined,
         select: col.select !== false,
         length: col.length ?? null,
         precision: col.precision ?? null,
@@ -443,7 +475,7 @@ export function collectRouteManifest(container, options = {}) {
     let diRegistry = null;
     if (container && typeof container.get === 'function') {
       try {
-        diRegistry = container.get(RouteRegistry, { optional: true });
+        diRegistry = container.get(RouteRegistry, { strict: false, optional: true });
       } catch {
         diRegistry = null;
       }
@@ -461,7 +493,13 @@ export function collectRouteManifest(container, options = {}) {
           continue;
         }
         try {
-          registry.registerController(entry.controllerDef, entry.instance, entry.moduleNode, container);
+          registry.registerController(
+            entry.controllerDef,
+            entry.instance,
+            entry.moduleNode,
+            container,
+            entry.setupResult
+          );
         } catch {
           // Do not fail entire introspection if an individual controller fails setup
         }
@@ -589,13 +627,14 @@ export async function buildDevToolsManifest(options = {}) {
   const orm = await collectOrmMetadata(ds);
   const di = collectDiGraph(container);
 
-  const isProd = typeof process !== 'undefined' && process.env?.NODE_ENV === 'production';
+  const normalizedEnv = getNormalizedNodeEnv();
+  const redactPersonas = isProductionEnv() || normalizedEnv === 'staging' || normalizedEnv === 'uat';
 
   const personas = Array.isArray(options.personas)
     ? options.personas
         .filter((p) => p && typeof p === 'object' && p.label)
         .map((p) => {
-          if (isProd) {
+          if (redactPersonas) {
             /** @type {Record<string, any>} */
             const safeHeaders = {};
             if (p.headers && typeof p.headers === 'object') {

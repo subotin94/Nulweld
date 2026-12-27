@@ -4,6 +4,10 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+import fs from 'node:fs/promises';
+import { EventEmitter } from 'node:events';
 import { Buffer } from 'node:buffer';
 
 import { PostgresDialect, createPostgresDialect } from '../../packages/orm/dialects/postgres-dialect.js';
@@ -14,6 +18,7 @@ import {
   parsePostgresConnectionString,
   parsePgArray,
 } from '../../packages/orm/drivers/postgres-driver.js';
+import { adaptPgPool } from '../../packages/orm/drivers/adapters.js';
 
 // ---------------------------------------------------------------------------
 // Minimal Pure-JS Self-Signed X.509 Certificate Builder (Zero External Deps)
@@ -1339,5 +1344,511 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
       await poolDriver.close();
       await poolSrv.close();
     }
+  });
+
+  it('hardens URL parsing (IPv6 brackets, sanitized errors, fail-closed SSL), numeric options, and NUL-byte injection', async () => {
+    // 1. IPv6 brackets stripped
+    const ipv6 = parsePostgresConnectionString('postgres://alice:pw@[::1]:5433/mydb');
+    assert.equal(ipv6.host, '::1');
+    assert.equal(ipv6.port, 5433);
+
+    // 2. Invalid URL throws TypeError with redacted credentials and NO .input property
+    assert.throws(
+      () => parsePostgresConnectionString('postgres://admin:TopSecretPass@bad host:99999/db'),
+      (err) => {
+        assert.ok(err instanceof TypeError);
+        assert.ok(!err.message.includes('TopSecretPass'), 'Password must be stripped from error message');
+        assert.ok(err.message.includes('***@'));
+        assert.equal('input' in err, false, 'Error must not expose raw .input property');
+        return true;
+      }
+    );
+
+    // 3. Fail closed on unrecognized sslmode / ssl query params
+    assert.throws(() => parsePostgresConnectionString('postgres://u:p@127.0.0.1/db?sslmode=bogus'), /sslmode/i);
+    assert.throws(() => parsePostgresConnectionString('postgres://u:p@127.0.0.1/db?ssl=maybe'), /ssl/i);
+
+    // 4. opts.ssl object defaults rejectUnauthorized: true even over ?sslmode=require
+    const tlsCreds = generateSelfSignedCert();
+    const tlsSrv = await startMockPgServer({ authMode: 'trust', tlsCreds });
+    const objSslDriver = createPostgresDriver({
+      connectionString: `postgres://u:p@127.0.0.1:${tlsSrv.port}/db?sslmode=require`,
+      ssl: { servername: 'localhost' }, // rejectUnauthorized omitted => MUST default to true!
+    });
+    try {
+      await assert.rejects(() => objSslDriver.connect());
+    } finally {
+      await objSslDriver.close();
+      await tlsSrv.close();
+    }
+
+    // 5. Numeric range/finite validation
+    assert.throws(() => createPostgresDriver({ port: 0 }), RangeError);
+    assert.throws(() => createPostgresDriver({ port: 70000 }), RangeError);
+    assert.throws(() => createPostgresDriver({ port: Number.NaN }), RangeError);
+    assert.throws(() => createPostgresDriver({ max: 0 }), RangeError);
+    assert.throws(() => createPostgresDriver({ min: -1 }), RangeError);
+    assert.throws(() => createPostgresDriver({ connectTimeoutMs: Number.NaN }), RangeError);
+    assert.throws(() => createPostgresDriver({ acquireTimeoutMs: 0 }), RangeError);
+    assert.throws(() => createPostgresDriver({ idleTimeoutMs: -1 }), RangeError);
+
+    // 6. Wire protocol NUL-byte injection blocked in startup params and SQL strings
+    const srv = await startMockPgServer({ authMode: 'trust' });
+    const nulUserDriver = createPostgresDriver({ host: srv.host, port: srv.port, user: 'alice\0evil', database: 'db' });
+    const okDriver = createPostgresDriver({ host: srv.host, port: srv.port, user: 'alice', database: 'db' });
+    try {
+      await assert.rejects(() => nulUserDriver.connect(), TypeError);
+      await okDriver.connect();
+      await assert.rejects(() => okDriver.query('SELECT 1\0; DROP TABLE users'), TypeError);
+      await assert.rejects(() => okDriver.query('SELECT $1\0', ['x']), TypeError);
+      // Connection remains healthy after rejected client-side NUL query
+      assert.equal(await okDriver.ping(), true);
+    } finally {
+      await nulUserDriver.close();
+      await okDriver.close();
+      await srv.close();
+    }
+  });
+
+  it('enforces PG auth state machine & SCRAM-SHA-256 bounds (no ReadyForQuery before AuthOk, no post-startup R, no SCRAM downgrade, strict iterations/salt/m=/duplicates)', async () => {
+    /**
+     * Helper to run a one-shot malicious raw PG server responding to StartupMessage / SASLInitialResponse.
+     * @param {(sock: net.Socket, msgNum: number, data: Buffer) => void} handler
+     */
+    const runRogueServer = async (handler) => {
+      const sockets = new Set();
+      const server = net.createServer((sock) => {
+        sockets.add(sock);
+        sock.on('error', () => {});
+        sock.on('close', () => sockets.delete(sock));
+        let msgNum = 0;
+        sock.on('data', (chunk) => {
+          msgNum++;
+          handler(sock, msgNum, chunk);
+        });
+      });
+      await new Promise((r) => server.listen(0, '127.0.0.1', () => r(undefined)));
+      const port = /** @type {net.AddressInfo} */ (server.address()).port;
+      return {
+        port,
+        async close() {
+          for (const s of sockets) s.destroy();
+          await new Promise((r) => server.close(() => r(undefined)));
+        },
+      };
+    };
+
+    // 1. ReadyForQuery before AuthenticationOk
+    const noAuthOkSrv = await runRogueServer((sock, n) => {
+      if (n === 1) sock.write(pgReady('I'));
+    });
+    const d1 = createPostgresDriver({ host: '127.0.0.1', port: noAuthOkSrv.port });
+    try {
+      await assert.rejects(() => d1.connect(), /ReadyForQuery received before AuthenticationOk/i);
+    } finally {
+      await d1.close();
+      await noAuthOkSrv.close();
+    }
+
+    // 2. SCRAM downgrade to cleartext password (authType 3) mid-SCRAM
+    const downgradeSrv = await runRogueServer((sock, n) => {
+      if (n === 1) sock.write(pgFrame(0x52, [i32(10), cstr('SCRAM-SHA-256'), Buffer.from([0])]));
+      else if (n === 2) sock.write(pgFrame(0x52, [i32(3)]));
+    });
+    const d2 = createPostgresDriver({ host: '127.0.0.1', port: downgradeSrv.port, password: 'pw' });
+    try {
+      await assert.rejects(() => d2.connect(), /during SCRAM-SHA-256/i);
+    } finally {
+      await d2.close();
+      await downgradeSrv.close();
+    }
+
+    // 3. SCRAM malformed challenges: iterations < 4096, > 250000, m= extension, duplicate key, bad base64 salt, short salt
+    const scramCases = [
+      { makeMsg: (cn) => `r=${cn}srv,s=${crypto.randomBytes(16).toString('base64')},i=100`, match: /out of bounds/i },
+      { makeMsg: (cn) => `r=${cn}srv,s=${crypto.randomBytes(16).toString('base64')},i=300000`, match: /out of bounds/i },
+      { makeMsg: (cn) => `m=ext,r=${cn}srv,s=${crypto.randomBytes(16).toString('base64')},i=4096`, match: /mandatory extension/i },
+      { makeMsg: (cn) => `r=${cn}srv,r=${cn}srv2,s=${crypto.randomBytes(16).toString('base64')},i=4096`, match: /Duplicate SCRAM/i },
+      { makeMsg: (cn) => `r=${cn}srv,s=!!!not-valid-base64!!!,i=4096`, match: /salt/i },
+      { makeMsg: (cn) => `r=${cn}srv,s=${crypto.randomBytes(4).toString('base64')},i=4096`, match: /salt/i },
+    ];
+    for (const tc of scramCases) {
+      const srv = await runRogueServer((sock, n, chunk) => {
+        if (n === 1) {
+          sock.write(pgFrame(0x52, [i32(10), cstr('SCRAM-SHA-256'), Buffer.from([0])]));
+        } else if (n === 2) {
+          const text = chunk.toString('utf8');
+          const m = /r=([^,\0]+)/.exec(text);
+          const cn = m ? m[1] : 'nonce';
+          sock.write(pgFrame(0x52, [i32(11), Buffer.from(tc.makeMsg(cn), 'utf8')]));
+        }
+      });
+      const drv = createPostgresDriver({ host: '127.0.0.1', port: srv.port, password: 'pw' });
+      try {
+        await assert.rejects(() => drv.connect(), tc.match);
+      } finally {
+        await drv.close();
+        await srv.close();
+      }
+    }
+
+    // 4. Unsolicited 'R' message after startup evicts connection cleanly
+    const postAuthSrv = await startMockPgServer({
+      onQuery({ sql, send }) {
+        if (sql.includes('INJECT_AUTH')) {
+          send(pgFrame(0x52, [i32(3)]));
+          return true;
+        }
+        return false;
+      },
+    });
+    const dPost = createPostgresDriver({ host: postAuthSrv.host, port: postAuthSrv.port, max: 1 });
+    try {
+      await assert.rejects(() => dPost.query('SELECT INJECT_AUTH'), /Unexpected PostgreSQL Authentication/i);
+      assert.equal(await dPost.ping(), true);
+    } finally {
+      await dPost.close();
+      await postAuthSrv.close();
+    }
+  });
+
+  it('rejects COPY responses cleanly, fails immediately on FATAL/idle ErrorResponse, resets rows on multi-statement RowDescription, and decodes 2D arrays + BC/LMT/early dates', async () => {
+    const srv = await startMockPgServer({
+      onQuery({ sql, send, txStatus }) {
+        if (sql.includes('DO_COPY')) {
+          send(pgFrame(0x47 /* CopyInResponse */, [Buffer.from([0, 0, 0])]));
+          return true;
+        }
+        if (sql.includes('DO_FATAL')) {
+          send(pgError({ S: 'FATAL', V: 'FATAL', C: '57P01', M: 'terminating connection due to administrator command' }));
+          return true;
+        }
+        if (sql.includes('MULTI_STMT')) {
+          send(
+            Buffer.concat([
+              pgRowDesc([{ name: 'first_col', oid: 23 }]),
+              pgDataRow(['111']),
+              pgCommandComplete('SELECT 1'),
+              pgRowDesc([{ name: 'second_col', oid: 25 }]),
+              pgDataRow(['fresh-second']),
+              pgCommandComplete('SELECT 1'),
+              pgReady(txStatus),
+            ])
+          );
+          return true;
+        }
+        if (sql.includes('DATES_AND_2D')) {
+          const cols = [
+            { name: 'early_dt', oid: 1082 },
+            { name: 'bc_dt', oid: 1082 },
+            { name: 'bc_ts', oid: 1114 },
+            { name: 'lmt_neg', oid: 1184 },
+            { name: 'lmt_pos', oid: 1184 },
+            { name: 'matrix', oid: 1007 },
+            { name: 'str_matrix', oid: 1009 },
+          ];
+          const row = [
+            '0050-06-15',
+            '0044-03-15 BC',
+            '0001-01-01 00:00:00 BC',
+            '1850-01-01 12:00:00-04:56:02',
+            '1900-01-01 00:00:00+00:09:21',
+            '{{1,2},{3,NULL}}',
+            '[1:2][1:2]={{"a,b","c\\"d"},{NULL,"NULL"}}',
+          ];
+          send(Buffer.concat([pgRowDesc(cols), pgDataRow(row), pgCommandComplete('SELECT 1'), pgReady(txStatus)]));
+          return true;
+        }
+        return false;
+      },
+    });
+
+    const driver = createPostgresDriver({ host: srv.host, port: srv.port, max: 1 });
+    try {
+      // COPY response rejected and connection replaced
+      await assert.rejects(() => driver.query('COPY users FROM STDIN -- DO_COPY'), /COPY protocol is not supported/i);
+      assert.equal(await driver.ping(), true);
+
+      // FATAL ErrorResponse without ReadyForQuery rejects immediately (does not hang!)
+      await assert.rejects(
+        () => driver.query('SELECT DO_FATAL'),
+        (err) => err instanceof PostgresError && err.code === '57P01'
+      );
+      assert.equal(await driver.ping(), true);
+
+      // Multi-statement Simple Query resets rows on 2nd RowDescription
+      const multi = await driver.query('SELECT 1; SELECT 2 -- MULTI_STMT');
+      assert.deepEqual(multi.rows, [{ second_col: 'fresh-second' }]);
+
+      // 2D arrays + early (<100), BC, and sub-minute LMT dates
+      const res = await driver.query('SELECT * FROM DATES_AND_2D');
+      const r = res.rows[0];
+      assert.equal(r.early_dt.getUTCFullYear(), 50);
+      assert.equal(r.early_dt.getUTCMonth(), 5);
+      assert.equal(r.early_dt.getUTCDate(), 15);
+      assert.equal(r.bc_dt.getUTCFullYear(), -43); // 44 BC -> astronomical year -43
+      assert.equal(r.bc_dt.getUTCMonth(), 2);
+      assert.equal(r.bc_dt.getUTCDate(), 15);
+      assert.equal(r.bc_ts.getUTCFullYear(), 0); // 1 BC -> astronomical year 0
+      assert.equal(r.lmt_neg.toISOString(), '1850-01-01T16:56:02.000Z');
+      assert.equal(r.lmt_pos.toISOString(), '1899-12-31T23:50:39.000Z');
+      assert.deepEqual(r.matrix, [[1, 2], [3, null]]);
+      assert.deepEqual(r.str_matrix, [['a,b', 'c"d'], [null, 'NULL']]);
+
+      // Recursive 2D array parameter formatting (vs array of plain objects -> JSON)
+      await driver.query('SELECT $1::int[][], $2::jsonb', [
+        [[1, 2], [3, null]],
+        [{ k: 'v' }],
+      ]);
+      const recorded = srv.recordedQueries[srv.recordedQueries.length - 1];
+      assert.equal(recorded.params[0], '{{1,2},{3,NULL}}');
+      assert.equal(recorded.params[1], '[{"k":"v"}]');
+      assert.deepEqual(parsePgArray('{{10,20},{30,40}}', Number), [[10, 20], [30, 40]]);
+    } finally {
+      await driver.close();
+      await srv.close();
+    }
+  });
+
+  it('destroys socket on cancel grace timeout, aborts queued queries immediately, tracks isConnected, evicts busy connections on release, aborts handshakes on close(), and supports socketPath', async () => {
+    // 1. Cancel grace timeout destroys socket when server ignores CancelRequest
+    const ignoreCancelSrv = await startMockPgServer({
+      onQuery({ sql }) {
+        if (sql.includes('IGNORE_CANCEL')) return true; // never replies!
+        return false;
+      },
+    });
+    const dCancel = createPostgresDriver({
+      host: ignoreCancelSrv.host,
+      port: ignoreCancelSrv.port,
+      max: 1,
+      cancelGraceMs: 60,
+    });
+    try {
+      assert.equal(dCancel.isConnected, false);
+      await dCancel.connect();
+      assert.equal(dCancel.isConnected, true);
+
+      const ac = new AbortController();
+      const pending = dCancel.query('SELECT IGNORE_CANCEL', [], { signal: ac.signal });
+      setTimeout(() => ac.abort(new Error('cancel-grace-abort')), 15);
+      const t0 = Date.now();
+      await assert.rejects(() => pending, /cancel-grace-abort/);
+      assert.ok(Date.now() - t0 < 1000);
+      assert.equal(await dCancel.ping(), true);
+    } finally {
+      await dCancel.close();
+      assert.equal(dCancel.isConnected, false);
+      await ignoreCancelSrv.close();
+    }
+
+    // 2. Queued query B aborts immediately while query A completes cleanly on the same connection;
+    //    releasing a connection with in-flight query evicts it cleanly.
+    let finishSlowA = null;
+    const queueSrv = await startMockPgServer({
+      onQuery({ sql, send, txStatus }) {
+        if (sql.includes('SLOW_A')) {
+          finishSlowA = () =>
+            send(
+              Buffer.concat([
+                pgRowDesc([{ name: 'a', oid: 23 }]),
+                pgDataRow(['42']),
+                pgCommandComplete('SELECT 1'),
+                pgReady(txStatus),
+              ])
+            );
+          return true;
+        }
+        if (sql.includes('BUSY_RELEASE')) {
+          return true; // stays in-flight when connection is released
+        }
+        return false;
+      },
+    });
+    const dQueue = createPostgresDriver({ host: queueSrv.host, port: queueSrv.port, max: 1 });
+    try {
+      const conn = await dQueue.acquireConnection();
+      const qA = conn.query('SELECT SLOW_A');
+      const acB = new AbortController();
+      const qB = conn.query('SELECT QUEUED_B', [], { signal: acB.signal });
+
+      const t0 = Date.now();
+      setTimeout(() => acB.abort(new Error('queued-b-aborted')), 15);
+      await assert.rejects(() => qB, /queued-b-aborted/);
+      assert.ok(Date.now() - t0 < 500, 'Queued query B must reject immediately without waiting for A');
+
+      // Query A still finishes cleanly on the same socket
+      assert.ok(finishSlowA);
+      finishSlowA();
+      const resA = await qA;
+      assert.equal(resA.rows[0].a, 42);
+      await dQueue.releaseConnection(conn);
+
+      // Releasing a connection while a query is in flight evicts it instead of returning busy socket to pool
+      const conn2 = await dQueue.acquireConnection();
+      const dangling = conn2.query('SELECT BUSY_RELEASE');
+      const danglingErr = assert.rejects(() => dangling, /terminated|closed/i);
+      await dQueue.releaseConnection(conn2);
+      await danglingErr;
+      assert.equal(dQueue.poolStats.total, 0);
+      assert.equal(await dQueue.ping(), true);
+    } finally {
+      await dQueue.close();
+      await queueSrv.close();
+    }
+
+      // 3. driver.close() aborts in-flight handshakes and rejects shifted waiters promptly
+    const stallSockets = new Set();
+    const stallServer = net.createServer((s) => {
+      stallSockets.add(s);
+      s.on('error', () => {});
+      s.on('close', () => stallSockets.delete(s));
+    });
+    await new Promise((r) => stallServer.listen(0, '127.0.0.1', () => r(undefined)));
+    const stallPort = /** @type {net.AddressInfo} */ (stallServer.address()).port;
+    const dStall = createPostgresDriver({
+      host: '127.0.0.1',
+      port: stallPort,
+      max: 1,
+      connectTimeoutMs: 10_000,
+      acquireTimeoutMs: 10_000,
+    });
+    try {
+      const c1 = dStall.acquireConnection();
+      const w1 = dStall.acquireConnection();
+      const c1Rej = assert.rejects(() => c1, /closed|terminated/i);
+      const w1Rej = assert.rejects(() => w1, /closed/i);
+      await new Promise((r) => setTimeout(r, 25));
+      const t0 = Date.now();
+      await dStall.close();
+      await Promise.all([c1Rej, w1Rej]);
+      assert.ok(Date.now() - t0 < 1000, 'close() must abort in-flight handshakes and reject waiters immediately');
+    } finally {
+      for (const s of stallSockets) s.destroy();
+      await new Promise((r) => stallServer.close(() => r(undefined)));
+    }
+
+    // 3b. Timeout during TLS upgrade destroys rawSocket & tlsSocket without unhandled 'error' event
+    const tlsHangSockets = new Set();
+    const tlsHangSrv = net.createServer((s) => {
+      tlsHangSockets.add(s);
+      s.on('error', () => {});
+      s.on('close', () => tlsHangSockets.delete(s));
+      s.once('data', () => {
+        // Accept SSLRequest ('S'), then never respond to TLS ClientHello
+        s.write(Buffer.from('S', 'ascii'));
+      });
+    });
+    await new Promise((r) => tlsHangSrv.listen(0, '127.0.0.1', () => r(undefined)));
+    const tlsHangPort = /** @type {net.AddressInfo} */ (tlsHangSrv.address()).port;
+    const dTlsHang = createPostgresDriver({
+      host: '127.0.0.1',
+      port: tlsHangPort,
+      ssl: { rejectUnauthorized: false },
+      connectTimeoutMs: 60,
+    });
+    try {
+      await assert.rejects(() => dTlsHang.connect(), /timed out/i);
+      await new Promise((r) => setTimeout(r, 25));
+    } finally {
+      await dTlsHang.close();
+      for (const s of tlsHangSockets) s.destroy();
+      await new Promise((r) => tlsHangSrv.close(() => r(undefined)));
+    }
+
+    // 4. Unix domain socket / Windows named pipe (`socketPath`) support
+    const pipePath =
+      process.platform === 'win32'
+        ? `\\\\.\\pipe\\nulweld-pg-test-${process.pid}-${Date.now()}`
+        : path.join(os.tmpdir(), `nulweld-pg-test-${process.pid}-${Date.now()}.sock`);
+    const pipeSockets = new Set();
+    const pipeServer = net.createServer((sock) => {
+      pipeSockets.add(sock);
+      sock.on('error', () => {});
+      sock.on('close', () => pipeSockets.delete(sock));
+      let started = false;
+      sock.on('data', (chunk) => {
+        if (!started) {
+          started = true;
+          sock.write(Buffer.concat([pgFrame(0x52, [i32(0)]), pgReady('I')]));
+          return;
+        }
+        if (chunk[0] === 0x58) {
+          sock.end();
+          return;
+        }
+        sock.write(
+          Buffer.concat([
+            pgRowDesc([{ name: 'via_pipe', oid: 23 }]),
+            pgDataRow(['1']),
+            pgCommandComplete('SELECT 1'),
+            pgReady('I'),
+          ])
+        );
+      });
+    });
+    await new Promise((r) => pipeServer.listen(pipePath, () => r(undefined)));
+    const pipeDriver = createPostgresDriver({ socketPath: pipePath });
+    try {
+      const res = await pipeDriver.query('SELECT 1');
+      assert.equal(res.rows[0].via_pipe, 1);
+    } finally {
+      await pipeDriver.close();
+      for (const s of pipeSockets) s.destroy();
+      await new Promise((r) => pipeServer.close(() => r(undefined)));
+      if (process.platform !== 'win32') {
+        await fs.rm(pipePath, { force: true }).catch(() => {});
+      }
+    }
+  });
+
+  it('hardens adaptPgPool() against failed rollback, checked-out client error events, and asyncDispose rollback awaiting', async () => {
+    const events = [];
+    const makeFakeClient = ({ failRollback = false, slowRollback = false } = {}) => {
+      const emitter = new EventEmitter();
+      return Object.assign(emitter, {
+        async query(sql) {
+          events.push({ sql });
+          if (sql === 'ROLLBACK') {
+            if (slowRollback) await new Promise((r) => setTimeout(r, 25));
+            if (failRollback) throw new Error('rollback failed');
+          }
+          return { rows: [], rowCount: 0 };
+        },
+        release(destroy) {
+          events.push({ released: true, destroy: Boolean(destroy) });
+        },
+      });
+    };
+
+    // 1. Failed rollback marks _broken -> release(true)
+    const cFail = makeFakeClient({ failRollback: true });
+    const d1 = adaptPgPool({ async query() { return { rows: [], rowCount: 0 }; }, async connect() { return cFail; } });
+    const conn1 = await d1.acquireConnection();
+    await conn1.begin();
+    await assert.rejects(() => conn1.rollback(), /rollback failed/);
+    await d1.releaseConnection(conn1);
+    assert.deepEqual(events[events.length - 1], { released: true, destroy: true });
+
+    // 2. Checked-out client emitting 'error' does not crash Node, destroys on release, and detaches listener
+    const cErr = makeFakeClient();
+    const d2 = adaptPgPool({ async query() { return { rows: [], rowCount: 0 }; }, async connect() { return cErr; } });
+    const conn2 = await d2.acquireConnection();
+    assert.equal(cErr.listenerCount('error'), 1);
+    cErr.emit('error', new Error('unexpected socket drop'));
+    await d2.releaseConnection(conn2);
+    assert.equal(cErr.listenerCount('error'), 0);
+    assert.deepEqual(events[events.length - 1], { released: true, destroy: true });
+
+    // 3. [Symbol.asyncDispose]() returns/awaits async rollback promise from releaseConnection()
+    const cSlow = makeFakeClient({ slowRollback: true });
+    const d3 = adaptPgPool({ async query() { return { rows: [], rowCount: 0 }; }, async connect() { return cSlow; } });
+    const conn3 = await d3.acquireConnection();
+    await conn3.begin();
+    const lenBefore = events.length;
+    await conn3[Symbol.asyncDispose]();
+    const afterEvents = events.slice(lenBefore);
+    assert.ok(afterEvents.some((e) => e.sql === 'ROLLBACK'));
+    assert.ok(afterEvents.some((e) => e.released === true && e.destroy === false));
   });
 });

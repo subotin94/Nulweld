@@ -190,18 +190,21 @@ export function getNextCronDate(exprOrParsed, fromDate = new Date()) {
     return null;
   }
 
-  const candidate = new Date(fromDate.getTime());
-  candidate.setSeconds(0, 0);
-  candidate.setMinutes(candidate.getMinutes() + 1);
+  // Start strictly at the next whole minute in UTC epoch time so DST fall-back repeat hours
+  // are never skipped and candidate progression is strictly monotonic.
+  const startMs = Math.floor(fromDate.getTime() / 60_000) * 60_000 + 60_000;
+  const candidate = new Date(startMs);
 
   const maxYear = fromDate.getFullYear() + 8;
   let guard = 0;
 
   while (candidate.getFullYear() <= maxYear && ++guard < 50_000) {
+    const prevTime = candidate.getTime();
     const mon = candidate.getMonth() + 1;
     if (!parsed.month.values.has(mon)) {
       candidate.setMonth(candidate.getMonth() + 1, 1);
       candidate.setHours(0, 0, 0, 0);
+      if (candidate.getTime() <= prevTime) candidate.setTime(prevTime + 60_000);
       continue;
     }
 
@@ -215,6 +218,7 @@ export function getNextCronDate(exprOrParsed, fromDate = new Date()) {
     if (!dayOk) {
       candidate.setDate(candidate.getDate() + 1);
       candidate.setHours(0, 0, 0, 0);
+      if (candidate.getTime() <= prevTime) candidate.setTime(prevTime + 60_000);
       continue;
     }
 
@@ -223,9 +227,13 @@ export function getNextCronDate(exprOrParsed, fromDate = new Date()) {
       const nextHr = sortedHours.find((h) => h > hr);
       if (nextHr !== undefined) {
         candidate.setHours(nextHr, sortedMinutes[0], 0, 0);
+        if (candidate.getTime() <= prevTime) {
+          candidate.setTime(prevTime + 60 * 60_000);
+        }
       } else {
         candidate.setDate(candidate.getDate() + 1);
         candidate.setHours(0, 0, 0, 0);
+        if (candidate.getTime() <= prevTime) candidate.setTime(prevTime + 60_000);
       }
       continue;
     }
@@ -234,9 +242,11 @@ export function getNextCronDate(exprOrParsed, fromDate = new Date()) {
     if (!parsed.minute.values.has(min)) {
       const nextMin = sortedMinutes.find((m) => m > min);
       if (nextMin !== undefined) {
-        candidate.setMinutes(nextMin, 0, 0);
+        candidate.setTime(prevTime + (nextMin - min) * 60_000);
       } else {
-        candidate.setHours(candidate.getHours() + 1, sortedMinutes[0], 0, 0);
+        // Advance monotonically to the top of the next elapsed hour so DST fall-back
+        // repeat hours (e.g. 01:40 EDT -> 01:00 EST) are visited instead of skipped.
+        candidate.setTime(prevTime + (60 - min) * 60_000);
       }
       continue;
     }
@@ -244,7 +254,7 @@ export function getNextCronDate(exprOrParsed, fromDate = new Date()) {
     if (matchesCron(parsed, candidate)) {
       return candidate;
     }
-    candidate.setMinutes(candidate.getMinutes() + 1, 0, 0);
+    candidate.setTime(prevTime + 60_000);
   }
 
   return null;
@@ -320,6 +330,10 @@ export class SchedulerService {
     if (!name || typeof handler !== 'function') {
       throw new TypeError('addCron(name, expression, handler) requires a name and handler function.');
     }
+    const tickMs = options.tickMs ?? 1000;
+    if (typeof tickMs !== 'number' || !Number.isFinite(tickMs) || tickMs <= 0) {
+      throw new RangeError(`Invalid tickMs for cron job "${name}": ${String(tickMs)}`);
+    }
     const parsed = parseCronExpression(expression);
     if (this._jobs.has(name)) {
       this.remove(name);
@@ -330,7 +344,7 @@ export class SchedulerService {
       type: 'cron',
       expression: parsed.expression,
       parsed,
-      tickMs: options.tickMs ?? 1000,
+      tickMs,
       handler,
       allowOverlap: Boolean(options.allowOverlap),
       get running() {
@@ -460,9 +474,12 @@ export class SchedulerService {
 
     job.lastRunAt = new Date().toISOString();
 
-    /** @type {Promise<any>} */
-    let p;
-    p = (async () => {
+    /** @type {{ promise: Promise<any> | null }} */
+    const runEntry = { promise: null };
+    job.activeRuns.add(runEntry);
+    let settled = false;
+
+    const p = (async () => {
       try {
         const result = await job.handler(runAbort.signal);
         job.runCount += 1;
@@ -473,17 +490,21 @@ export class SchedulerService {
         job.lastError = err;
         return { ran: true, error: /** @type {Error} */ (err) };
       } finally {
-        job.activeRuns.delete(p);
-        if (job.activePromise === p) {
-          job.activePromise = job.activeRuns.size > 0 ? [...job.activeRuns][job.activeRuns.size - 1] : null;
+        settled = true;
+        job.activeRuns.delete(runEntry);
+        if (job.activePromise === runEntry.promise) {
+          const remaining = [...job.activeRuns];
+          job.activePromise = remaining.length > 0 ? remaining[remaining.length - 1].promise : null;
         }
         this._masterAbort.signal.removeEventListener('abort', onMasterAbort);
         job.abortController.signal.removeEventListener('abort', onJobAbort);
       }
     })();
 
-    job.activeRuns.add(p);
-    job.activePromise = p;
+    if (!settled) {
+      runEntry.promise = p;
+      job.activePromise = p;
+    }
     return p;
   }
 
@@ -523,8 +544,10 @@ export class SchedulerService {
         job.abortController.abort(new Error(`Scheduler stopping: ${reason}`));
       }
       if (job.activeRuns && job.activeRuns.size > 0) {
-        for (const runPromise of job.activeRuns) {
-          active.push(runPromise);
+        for (const runEntry of job.activeRuns) {
+          if (runEntry && runEntry.promise) {
+            active.push(runEntry.promise);
+          }
         }
       } else if (job.activePromise) {
         active.push(job.activePromise);

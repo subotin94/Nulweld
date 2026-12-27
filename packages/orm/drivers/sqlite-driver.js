@@ -38,6 +38,71 @@ const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 /**
+ * Converts a safe-range BigInt into a JS number; leaves out-of-range 64-bit BigInts intact.
+ * @template T
+ * @param {T} val
+ * @returns {T | number}
+ */
+function normalizeSafeBigInt(val) {
+  if (typeof val === 'bigint' && val >= MIN_SAFE_BIGINT && val <= MAX_SAFE_BIGINT) {
+    return Number(val);
+  }
+  return val;
+}
+
+/**
+ * Strips leading whitespace and SQL comments (`-- ...` and `/* ... *\/`) from a SQL string.
+ * @param {string} sql
+ * @returns {string}
+ */
+function stripLeadingSqlComments(sql) {
+  let s = sql;
+  while (true) {
+    s = s.trimStart();
+    if (s.startsWith('--')) {
+      const nl = s.indexOf('\n');
+      if (nl === -1) return '';
+      s = s.slice(nl + 1);
+      continue;
+    }
+    if (s.startsWith('/*')) {
+      const end = s.indexOf('*/', 2);
+      if (end === -1) return '';
+      s = s.slice(end + 2);
+      continue;
+    }
+    return s;
+  }
+}
+
+/**
+ * Returns true if the SQL statement alters schema/attached DBs and should invalidate cached statements.
+ * @param {string} sql
+ * @returns {boolean}
+ */
+function shouldInvalidateStmtCache(sql) {
+  const leading = stripLeadingSqlComments(sql);
+  return /^(?:CREATE|ALTER|DROP|ATTACH|DETACH|VACUUM)(?:\s|;|$)/i.test(leading);
+}
+
+/**
+ * Create a QueryError representing an aborted SQLite operation.
+ * @param {AbortSignal} signal
+ * @param {string} [sql]
+ * @param {unknown[]} [params]
+ * @returns {QueryError}
+ */
+function toSqliteAbortError(signal, sql, params) {
+  const message =
+    signal.reason instanceof Error
+      ? signal.reason.message
+      : typeof signal.reason === 'string'
+        ? signal.reason
+        : 'Query aborted via AbortSignal';
+  return new QueryError(message, { sql, params, cause: signal.reason });
+}
+
+/**
  * Converts a node:sqlite null-prototype row object into a safe standard plain object.
  * Safe-range BigInts become JS numbers; out-of-range 64-bit BigInts stay exact BigInts.
  * @param {Record<string, unknown>} rawRow
@@ -48,12 +113,7 @@ function normalizeRow(rawRow) {
   const row = {};
   for (const key of Object.keys(rawRow)) {
     assertSafeKey(key);
-    const val = rawRow[key];
-    if (typeof val === 'bigint' && val >= MIN_SAFE_BIGINT && val <= MAX_SAFE_BIGINT) {
-      row[key] = Number(val);
-    } else {
-      row[key] = val;
-    }
+    row[key] = normalizeSafeBigInt(rawRow[key]);
   }
   return row;
 }
@@ -102,7 +162,7 @@ class SqliteConnection {
    */
   async begin(opts = {}) {
     this._assertOpen();
-    this._driver._execRaw(opts.immediate ? 'BEGIN IMMEDIATE' : 'BEGIN');
+    this._driver._execRaw(opts?.immediate ? 'BEGIN IMMEDIATE' : 'BEGIN');
     this._inTransaction = true;
   }
 
@@ -174,15 +234,34 @@ export class SqliteDriver {
    *   foreignKeys?: boolean,
    *   busyTimeoutMs?: number,
    *   maxCachedStatements?: number,
+   *   acquireTimeoutMs?: number,
    * }} [options]
    */
   constructor(options = {}) {
+    const busyTimeoutMs = options.busyTimeoutMs ?? 5000;
+    if (typeof busyTimeoutMs !== 'number' || !Number.isFinite(busyTimeoutMs) || busyTimeoutMs < 0) {
+      throw new RangeError(`Invalid SQLite busyTimeoutMs: ${busyTimeoutMs}`);
+    }
+    const maxCachedStatements = options.maxCachedStatements ?? 256;
+    if (
+      typeof maxCachedStatements !== 'number' ||
+      !Number.isFinite(maxCachedStatements) ||
+      !Number.isInteger(maxCachedStatements) ||
+      maxCachedStatements < 0
+    ) {
+      throw new RangeError(`Invalid SQLite maxCachedStatements: ${maxCachedStatements}`);
+    }
+    const acquireTimeoutMs = options.acquireTimeoutMs ?? 30_000;
+    if (typeof acquireTimeoutMs !== 'number' || !Number.isFinite(acquireTimeoutMs) || acquireTimeoutMs < 0) {
+      throw new RangeError(`Invalid SQLite acquireTimeoutMs: ${acquireTimeoutMs}`);
+    }
     this.options = {
       database: options.database ?? options.filename ?? ':memory:',
       wal: options.wal ?? true,
       foreignKeys: options.foreignKeys ?? true,
-      busyTimeoutMs: options.busyTimeoutMs ?? 5000,
-      maxCachedStatements: options.maxCachedStatements ?? 256,
+      busyTimeoutMs,
+      maxCachedStatements,
+      acquireTimeoutMs,
     };
     this.dialect = new SqliteDialect();
     /** @type {DatabaseSync | null} */
@@ -191,7 +270,7 @@ export class SqliteDriver {
     this._stmtCache = new Map();
     /** @type {boolean} */
     this._locked = false;
-    /** @type {Array<() => void>} */
+    /** @type {Array<{ resolve: () => void, reject: (err: Error) => void, timer: ReturnType<typeof setTimeout> | null, cleanupSignal?: () => void, settled: boolean }>} */
     this._waitQueue = [];
   }
 
@@ -212,16 +291,32 @@ export class SqliteDriver {
   async connect() {
     if (this._db) return;
     const dbPath = this.options.database;
-    this._db = new DatabaseSync(dbPath);
-    if (this.options.foreignKeys) {
-      this._db.exec('PRAGMA foreign_keys = ON');
+    if (!Number.isFinite(this.options.busyTimeoutMs) || this.options.busyTimeoutMs < 0) {
+      throw new RangeError(`Invalid SQLite busyTimeoutMs: ${this.options.busyTimeoutMs}`);
     }
-    if (this.options.busyTimeoutMs > 0) {
-      this._db.exec(`PRAGMA busy_timeout = ${Math.trunc(this.options.busyTimeoutMs)}`);
-    }
-    const isMemory = dbPath === ':memory:' || dbPath.startsWith('file::memory:');
-    if (!isMemory && this.options.wal) {
-      this._db.exec('PRAGMA journal_mode = WAL');
+    const db = new DatabaseSync(dbPath);
+    try {
+      if (this.options.foreignKeys) {
+        db.exec('PRAGMA foreign_keys = ON');
+      }
+      if (this.options.busyTimeoutMs > 0) {
+        db.exec(`PRAGMA busy_timeout = ${Math.trunc(this.options.busyTimeoutMs)}`);
+      }
+      const isMemory =
+        dbPath === ':memory:' ||
+        dbPath.startsWith('file::memory:') ||
+        (dbPath.startsWith('file:') && /[?&]mode=memory(?:&|$)/i.test(dbPath));
+      if (!isMemory && this.options.wal) {
+        db.exec('PRAGMA journal_mode = WAL');
+      }
+      this._db = db;
+    } catch (err) {
+      try {
+        db.close();
+      } catch {
+        // Ignore secondary close failure
+      }
+      throw err;
     }
   }
 
@@ -245,9 +340,15 @@ export class SqliteDriver {
       }
     }
     this._locked = false;
+    const closeErr = new QueryError('SqliteDriver has been closed.');
     const queued = this._waitQueue.splice(0);
-    for (const wake of queued) {
-      wake();
+    for (const waiter of queued) {
+      if (!waiter.settled) {
+        waiter.settled = true;
+        if (waiter.timer) clearTimeout(waiter.timer);
+        waiter.cleanupSignal?.();
+        waiter.reject(closeErr);
+      }
     }
   }
 
@@ -307,6 +408,9 @@ export class SqliteDriver {
     const db = this._requireDb();
     try {
       db.exec(sql);
+      if (shouldInvalidateStmtCache(sql)) {
+        this._stmtCache.clear();
+      }
     } catch (err) {
       throw new QueryError(`SQLite error: ${err instanceof Error ? err.message : String(err)}`, {
         sql,
@@ -325,7 +429,7 @@ export class SqliteDriver {
    */
   _runQueryDirect(sql, params = [], opts = {}) {
     if (opts && /** @type {any} */ (opts).signal?.aborted) {
-      throw new QueryError('Query aborted via AbortSignal', { sql, params });
+      throw toSqliteAbortError(/** @type {any} */ (opts).signal, sql, params);
     }
     const bound = normalizeSqliteParams(params);
     try {
@@ -339,9 +443,9 @@ export class SqliteDriver {
       }
       const info = stmt.run(...bound);
       const rowCount = Number(info.changes ?? 0);
-      const insertId = info.lastInsertRowid;
-      // Clear cache after DDL changes so SQLite schema cookies stay fresh
-      if (/^\s*(CREATE|ALTER|DROP)\s/i.test(sql)) {
+      const insertId = normalizeSafeBigInt(info.lastInsertRowid);
+      // Clear cache after DDL/ATTACH/DETACH/VACUUM changes so SQLite schema cookies stay fresh
+      if (shouldInvalidateStmtCache(sql)) {
         this._stmtCache.clear();
       }
       return { rows: [], rowCount, insertId, fields: [] };
@@ -363,18 +467,18 @@ export class SqliteDriver {
    */
   _runExecuteDirect(sql, params = [], opts = {}) {
     if (opts && /** @type {any} */ (opts).signal?.aborted) {
-      throw new QueryError('Query aborted via AbortSignal', { sql, params });
+      throw toSqliteAbortError(/** @type {any} */ (opts).signal, sql, params);
     }
     const bound = normalizeSqliteParams(params);
     try {
       const stmt = this._prepare(sql);
       const info = stmt.run(...bound);
-      if (/^\s*(CREATE|ALTER|DROP)\s/i.test(sql)) {
+      if (shouldInvalidateStmtCache(sql)) {
         this._stmtCache.clear();
       }
       return {
         rowCount: Number(info.changes ?? 0),
-        insertId: info.lastInsertRowid,
+        insertId: normalizeSafeBigInt(info.lastInsertRowid),
       };
     } catch (err) {
       throw new QueryError(`SQLite execute failed: ${err instanceof Error ? err.message : String(err)}`, {
@@ -392,10 +496,13 @@ export class SqliteDriver {
    * @param {Record<string, unknown>} [opts]
    */
   async query(sql, params = [], opts = {}) {
+    if (opts && /** @type {any} */ (opts).signal?.aborted) {
+      throw toSqliteAbortError(/** @type {any} */ (opts).signal, sql, params);
+    }
     if (!this._locked) {
       return this._runQueryDirect(sql, params, opts);
     }
-    const conn = await this.acquireConnection();
+    const conn = await this.acquireConnection(opts);
     try {
       return await conn.query(sql, params, opts);
     } finally {
@@ -410,10 +517,13 @@ export class SqliteDriver {
    * @param {Record<string, unknown>} [opts]
    */
   async execute(sql, params = [], opts = {}) {
+    if (opts && /** @type {any} */ (opts).signal?.aborted) {
+      throw toSqliteAbortError(/** @type {any} */ (opts).signal, sql, params);
+    }
     if (!this._locked) {
       return this._runExecuteDirect(sql, params, opts);
     }
-    const conn = await this.acquireConnection();
+    const conn = await this.acquireConnection(opts);
     try {
       return await conn.execute(sql, params, opts);
     } finally {
@@ -422,17 +532,89 @@ export class SqliteDriver {
   }
 
   /**
+   * Wake the next unsettled queued waiter when the lock is free.
+   */
+  _wakeNextWaiter() {
+    if (this._locked) return;
+    while (this._waitQueue.length > 0) {
+      const next = this._waitQueue.shift();
+      if (!next || next.settled) continue;
+      next.settled = true;
+      if (next.timer) clearTimeout(next.timer);
+      next.cleanupSignal?.();
+      next.resolve();
+      return;
+    }
+  }
+
+  /**
    * Acquires exclusive access to the SQLite connection (serializing concurrent transactions cleanly).
+   * @param {{ signal?: AbortSignal, acquireTimeoutMs?: number }} [opts]
    * @returns {Promise<SqliteConnection>}
    */
-  async acquireConnection() {
+  async acquireConnection(opts = {}) {
     this._requireDb();
-    if (this._locked) {
-      await new Promise((resolve) => {
-        this._waitQueue.push(/** @type {() => void} */ (resolve));
-      });
-      this._requireDb();
+    const signal = opts?.signal;
+    if (signal?.aborted) {
+      throw toSqliteAbortError(signal);
     }
+    const timeoutMs =
+      opts?.acquireTimeoutMs !== undefined ? opts.acquireTimeoutMs : this.options.acquireTimeoutMs;
+    if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      throw new RangeError(`Invalid SQLite acquireTimeoutMs: ${timeoutMs}`);
+    }
+    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : Number.POSITIVE_INFINITY;
+
+    while (this._locked) {
+      this._requireDb();
+      if (signal?.aborted) {
+        throw toSqliteAbortError(signal);
+      }
+      const remaining = deadline === Number.POSITIVE_INFINITY ? 0 : deadline - Date.now();
+      if (deadline !== Number.POSITIVE_INFINITY && remaining <= 0) {
+        throw new QueryError(`SQLite connection acquire timed out after ${timeoutMs}ms`);
+      }
+
+      await new Promise((resolve, reject) => {
+        /** @type {{ resolve: () => void, reject: (err: Error) => void, timer: ReturnType<typeof setTimeout> | null, cleanupSignal?: () => void, settled: boolean }} */
+        const waiter = {
+          resolve: () => resolve(undefined),
+          reject,
+          timer: null,
+          settled: false,
+        };
+        if (deadline !== Number.POSITIVE_INFINITY) {
+          waiter.timer = setTimeout(() => {
+            if (waiter.settled) return;
+            waiter.settled = true;
+            waiter.cleanupSignal?.();
+            const idx = this._waitQueue.indexOf(waiter);
+            if (idx !== -1) this._waitQueue.splice(idx, 1);
+            reject(new QueryError(`SQLite connection acquire timed out after ${timeoutMs}ms`));
+          }, remaining);
+        }
+        if (signal) {
+          const onAbort = () => {
+            if (waiter.settled) return;
+            waiter.settled = true;
+            if (waiter.timer) clearTimeout(waiter.timer);
+            const idx = this._waitQueue.indexOf(waiter);
+            if (idx !== -1) this._waitQueue.splice(idx, 1);
+            reject(toSqliteAbortError(signal));
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+          waiter.cleanupSignal = () => signal.removeEventListener('abort', onAbort);
+        }
+        this._waitQueue.push(waiter);
+      });
+
+      this._requireDb();
+      if (signal?.aborted) {
+        this._wakeNextWaiter();
+        throw toSqliteAbortError(signal);
+      }
+    }
+
     this._locked = true;
     return new SqliteConnection(this);
   }
@@ -454,12 +636,8 @@ export class SqliteDriver {
       }
     }
     conn._released = true;
-    const next = this._waitQueue.shift();
-    if (next) {
-      next();
-    } else {
-      this._locked = false;
-    }
+    this._locked = false;
+    this._wakeNextWaiter();
   }
 
   /**

@@ -9,7 +9,12 @@
 import { assertNoPrototypePollution, defineModule, normalizePath } from '../server/index.js';
 import { createAdminController } from './controller.js';
 import { ADMIN_OPTIONS, AdminService } from './service.js';
-import { assertAdminAuthConfig, createAdminPathSafetyMiddleware } from './security.js';
+import {
+  AdminSecurityError,
+  assertAdminAuthConfig,
+  createAdminPathSafetyMiddleware,
+  normalizeOriginString,
+} from './security.js';
 import { normalizeAdminPages, normalizeAdminResource } from './resource.js';
 
 /**
@@ -32,7 +37,7 @@ export const AdminModule = {
    *     icon?: string,
    *     description?: string,
    *     component: string,
-   *     permission?: (ctx: any) => boolean | Promise<boolean>,
+   *     permission?: boolean | ((ctx: any) => boolean | Promise<boolean>),
    *   }>,
    *   onAudit?: (entry: any) => void | Promise<void>,
    *   dataSource?: any,
@@ -40,6 +45,8 @@ export const AdminModule = {
    *   maxPageSize?: number,
    *   maxPage?: number,
    *   maxBulkIds?: number,
+   *   allowedOrigins?: string[],
+   *   trustProxy?: boolean,
    *   imports?: any[],
    *   global?: boolean,
    * }} [options]
@@ -52,6 +59,29 @@ export const AdminModule = {
 
     // Enforce non-negotiable mandatory authGuard invariant immediately!
     assertAdminAuthConfig(options);
+
+    /** @type {string[]} */
+    const normalizedAllowedOrigins = [];
+    if (options.allowedOrigins !== undefined) {
+      if (!Array.isArray(options.allowedOrigins)) {
+        throw new AdminSecurityError(
+          'Invalid `allowedOrigins` option: expected an array of HTTP(S) origin strings.',
+          'ADMIN_INVALID_ALLOWED_ORIGINS'
+        );
+      }
+      for (const rawOrigin of options.allowedOrigins) {
+        const norm = normalizeOriginString(rawOrigin);
+        if (!norm) {
+          throw new AdminSecurityError(
+            `Invalid entry in \`allowedOrigins\`: "${String(rawOrigin)}". Expected an explicit HTTP(S) origin (e.g. "https://admin.example.com").`,
+            'ADMIN_INVALID_ALLOWED_ORIGINS'
+          );
+        }
+        if (!normalizedAllowedOrigins.includes(norm)) {
+          normalizedAllowedOrigins.push(norm);
+        }
+      }
+    }
 
     const normalizedOptions = {
       path: normalizePath(options.path || '/admin'),
@@ -67,6 +97,8 @@ export const AdminModule = {
       maxPageSize: options.maxPageSize,
       maxPage: options.maxPage,
       maxBulkIds: options.maxBulkIds,
+      allowedOrigins: normalizedAllowedOrigins,
+      trustProxy: Boolean(options.trustProxy),
     };
 
     // Fail fast at config time if any resource or page config has invalid slugs, component URLs, or hidden PK

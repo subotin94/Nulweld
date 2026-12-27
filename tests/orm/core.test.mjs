@@ -31,13 +31,18 @@ import {
   COLUMNS_META,
   RELATIONS_META,
   INDEXES_META,
+  OrmError,
   EntityNotFoundError,
   OptimisticLockError,
   QueryError,
+  MigrationError,
+  TransactionError,
   ScopeError,
+  ProductionSyncError,
   subscribeOrmQueries,
   adaptPgPool,
   adaptMysql2Pool,
+  SqliteDialect,
   PostgresDialect,
   MysqlDialect,
   SchemaBuilder,
@@ -749,7 +754,7 @@ describe('@nulweld/orm — Core Entity Modeling, CRUD, Operators, Scopes & Subsc
       .getSqlAndParameters();
     assert.ok(pgBuilt.sql.includes('"e"."title" ILIKE $1'));
     assert.ok(pgBuilt.sql.includes('"e"."score" >= $2'));
-    assert.ok(pgBuilt.sql.includes('HAVING COUNT(*) > $3'));
+    assert.ok(pgBuilt.sql.includes('HAVING (COUNT(*) > $3)'));
     assert.deepStrictEqual(pgBuilt.params, ['%launch%', 10, 2]);
 
     const pgSb = new SchemaBuilder(pgDs.dialect);
@@ -1239,5 +1244,514 @@ describe('@nulweld/orm — Core Entity Modeling, CRUD, Operators, Scopes & Subsc
     await pgDirtyDriver.releaseConnection(dirtyPg);
     assert.ok(pgDirtyLog.includes('ROLLBACK'));
     assert.ok(pgDirtyLog.includes('release'));
+  });
+
+  it('enforces fail-closed scopes recursively (arrays, and/or, {}, eq(undefined)/eq(null), sql.empty) and protects multi-tenant upsert across SQLite, Postgres, and MySQL', async () => {
+    const tenantAls = new AsyncLocalStorage();
+    const ScopedDoc = defineEntity({
+      name: 'ScopedDoc',
+      table: 'scoped_docs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        tenantId: col.varchar(32).notNull(),
+        code: col.varchar(64).notNull().unique(),
+        body: col.text().notNull(),
+        version: col.version(),
+        deletedAt: col.deletedAt(),
+      },
+    });
+
+    // 1. Recursive fail-closed scope validation across all condition shapes
+    let scopeCondFactory = () => ({ tenantId: undefined });
+    const badScopeDs = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [ScopedDoc],
+      scopes: {
+        tenant: {
+          appliesTo: (e) => e.hasColumn('tenantId'),
+          where: () => scopeCondFactory(),
+        },
+      },
+      synchronize: true,
+    });
+    await badScopeDs.initialize();
+    try {
+      const repo = badScopeDs.getRepository(ScopedDoc);
+      const invalidScopes = [
+        () => undefined,
+        () => null,
+        () => ({}),
+        () => [],
+        () => [{}],
+        () => [{ tenantId: undefined }],
+        () => [{ tenantId: 't1' }, {}],
+        () => and(),
+        () => or(),
+        () => and({ tenantId: undefined }),
+        () => or({ tenantId: 't1' }, { tenantId: undefined }),
+        () => ({ tenantId: eq(undefined) }),
+        () => ({ tenantId: eq(null) }),
+        () => ({ tenantId: not(eq(undefined)) }),
+        () => ({ tenantId: inList([undefined]) }),
+        () => sql.empty,
+        () => sql`   `,
+        () => sql`tenant_id = ${undefined}`,
+        () => ({ $or: [] }),
+        () => ({ $and: [{}] }),
+      ];
+      for (const factory of invalidScopes) {
+        scopeCondFactory = factory;
+        await assert.rejects(() => repo.find(), ScopeError);
+        await assert.rejects(() => repo.createQueryBuilder('d').getMany(), ScopeError);
+      }
+    } finally {
+      await badScopeDs.destroy();
+    }
+
+    // 2. Multi-tenant upsert protection on SQLite + beforeUpdate hook + ownership immutability
+    const hookEvents = [];
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [ScopedDoc],
+      subscribers: [
+        {
+          listenTo: () => ScopedDoc,
+          beforeInsert({ entity }) {
+            hookEvents.push(`sub.beforeInsert:${entity.code}`);
+          },
+          afterInsert({ entity }) {
+            hookEvents.push(`sub.afterInsert:${entity.code}`);
+          },
+        },
+      ],
+      scopes: {
+        tenant: {
+          appliesTo: (e) => e.hasColumn('tenantId'),
+          where: () => ({ tenantId: tenantAls.getStore() }),
+          beforeInsert: (row) => {
+            hookEvents.push(`scope.beforeInsert:${tenantAls.getStore()}`);
+            return { ...row, tenantId: tenantAls.getStore() };
+          },
+          beforeUpdate: (row) => {
+            hookEvents.push(`scope.beforeUpdate:${tenantAls.getStore()}`);
+            return { ...row, tenantId: tenantAls.getStore() };
+          },
+        },
+      },
+      synchronize: true,
+    });
+    await ds.initialize();
+    try {
+      const repo = ds.getRepository(ScopedDoc);
+      const docB = await tenantAls.run('tenant-b', () =>
+        repo.insert({ code: 'SHARED-CODE', body: 'Tenant B secret' })
+      );
+      assert.equal(docB.tenantId, 'tenant-b');
+
+      // Tenant A attempts upsert on Tenant B's unique code -> MUST NOT overwrite or hijack Tenant B's row!
+      const crossRes = await tenantAls.run('tenant-a', () =>
+        repo.upsert({ code: 'SHARED-CODE', body: 'Hijacked by A' }, ['code'])
+      );
+      assert.equal(crossRes, null);
+      assert.ok(hookEvents.includes('scope.beforeUpdate:tenant-a'));
+      assert.ok(hookEvents.includes('sub.beforeInsert:SHARED-CODE'));
+
+      // Verify Tenant B's row is completely intact
+      const stillB = await tenantAls.run('tenant-b', () => repo.findOneBy({ code: 'SHARED-CODE' }));
+      assert.ok(stillB);
+      assert.equal(stillB.tenantId, 'tenant-b');
+      assert.equal(stillB.body, 'Tenant B secret');
+      assert.equal(stillB.version, 1);
+
+      // Tenant B CAN upsert its own row cleanly (and version increments to 2)
+      const updatedB = await tenantAls.run('tenant-b', () =>
+        repo.upsert({ code: 'SHARED-CODE', body: 'Tenant B updated' }, ['code'])
+      );
+      assert.ok(updatedB);
+      assert.equal(updatedB.body, 'Tenant B updated');
+      assert.equal(updatedB.tenantId, 'tenant-b');
+      assert.equal(updatedB.version, 2);
+      assert.ok(hookEvents.includes('sub.afterInsert:SHARED-CODE'));
+    } finally {
+      await ds.destroy();
+    }
+
+    // 3. Postgres scoped upsert SQL appends table-qualified WHERE and excludes tenant_id from SET
+    const pgSql = [];
+    const pgDs = new DataSource({
+      type: 'custom',
+      driver: adaptPgPool({
+        async query(text, params) {
+          pgSql.push({ text, params });
+          return { rows: [], rowCount: 0 };
+        },
+      }),
+      entities: [ScopedDoc],
+      scopes: {
+        tenant: {
+          appliesTo: (e) => e.hasColumn('tenantId'),
+          where: () => ({ tenantId: 'pg-t1' }),
+          beforeInsert: (row) => ({ ...row, tenantId: 'pg-t1' }),
+        },
+      },
+    });
+    await pgDs.getRepository(ScopedDoc).upsert({ code: 'PG-1', body: 'hello' }, ['code']);
+    assert.ok(pgSql[0].text.includes('ON CONFLICT ("code") DO UPDATE SET'));
+    assert.ok(!pgSql[0].text.includes('"tenant_id" = EXCLUDED."tenant_id"'));
+    assert.ok(pgSql[0].text.includes('WHERE ("scoped_docs"."deleted_at" IS NULL) AND ("scoped_docs"."tenant_id" = $'));
+
+    // 4. MySQL scoped upsert rejects missing tenant_id in conflictPaths, allows when included or unscoped/withoutScopes
+    const mySqlLog = [];
+    const myDs = new DataSource({
+      type: 'custom',
+      driver: adaptMysql2Pool({
+        async execute(text, params) {
+          mySqlLog.push({ text, params });
+          return [{ affectedRows: 1, insertId: 1 }, []];
+        },
+      }),
+      entities: [ScopedDoc],
+      scopes: {
+        tenant: {
+          appliesTo: (e) => e.hasColumn('tenantId'),
+          where: () => ({ tenantId: 'my-t1' }),
+          beforeInsert: (row) => ({ ...row, tenantId: 'my-t1' }),
+        },
+      },
+    });
+    const myRepo = myDs.getRepository(ScopedDoc);
+    await assert.rejects(() => myRepo.upsert({ code: 'M-1', body: 'hi' }, ['code']), ScopeError);
+    // Allowed when tenantId is included in conflictPaths (and tenant_id excluded from UPDATE SET)
+    await myRepo.upsert({ code: 'M-1', body: 'hi' }, ['tenantId', 'code']);
+    const myUpsertSql = mySqlLog.find((e) => e.text.includes('ON DUPLICATE KEY UPDATE'));
+    assert.ok(myUpsertSql);
+    assert.ok(!myUpsertSql.text.includes('`tenant_id` = VALUES(`tenant_id`)'));
+    // Allowed when explicitly unscoped or withoutScopes
+    await myRepo.upsert({ tenantId: 'my-t1', code: 'M-2', body: 'hi' }, ['code'], { withoutScopes: true });
+  });
+
+  it('hardens QueryBuilder (GROUP BY/HAVING count, HAVING parens, array non-spread, empty IN compound/multi-item, param isolation, $, getOne/getRawOne, hyphen alias, dup alias, all-null root)', async () => {
+    const MetricEntity = defineEntity({
+      name: 'Metric',
+      table: 'metric-items',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        group$key: col.varchar(32).notNull(),
+        tag: col.varchar(32).nullable(),
+        a: col.int().notNull().default(0),
+        b: col.int().notNull().default(0),
+      },
+    });
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [MetricEntity],
+      synchronize: true,
+    });
+    await ds.initialize();
+    try {
+      const repo = ds.getRepository(MetricEntity);
+      await repo.insert([
+        { group$key: 'g1', tag: null, a: 1, b: 2 },
+        { group$key: 'g1', tag: 'x', a: 3, b: 4 },
+        { group$key: 'g2', tag: null, a: 5, b: 6 },
+        { group$key: 'g3', tag: 'y', a: 10, b: 20 },
+      ]);
+
+      // Default alias sanitized for hyphenated table name (`metric-items` -> `metric_items`)
+      const defaultQb = repo.createQueryBuilder();
+      assert.ok(defaultQb.getSqlAndParameters().sql.includes('AS "metric_items"'));
+
+      // getCount() with GROUP BY & HAVING wraps in subquery and returns exact group count (2 groups: g1, g3 or g1, g2)
+      const groupedCount = await repo
+        .createQueryBuilder('m')
+        .groupBy('m.group$key')
+        .having('SUM(m.a) >= :minSum', { minSum: 4 })
+        .getCount();
+      assert.equal(groupedCount, 3); // g1 (4), g2 (5), g3 (10)
+
+      // Multiple HAVING clauses are individually parenthesized so OR cannot leak precedence
+      const multiHaving = repo
+        .createQueryBuilder('m')
+        .select(['m.group$key', 'SUM(m.a) AS total$a'])
+        .groupBy('m.group$key')
+        .having('SUM(m.a) = :x OR SUM(m.a) = :y', { x: 4, y: 5 })
+        .having('COUNT(*) > :c', { c: 1 })
+        .getSqlAndParameters();
+      assert.ok(multiHaving.sql.includes('HAVING (SUM("m"."a") = ? OR SUM("m"."a") = ?) AND (COUNT(*) > ?)'));
+      assert.equal((await repo.createQueryBuilder('m').groupBy('m.group$key').having('SUM(m.a) = :x OR SUM(m.a) = :y', { x: 4, y: 5 }).having('COUNT(*) > :c', { c: 1 }).getCount()), 1);
+
+      // Per-clause param isolation: reusing `:v` across where() & andWhere() does NOT clobber
+      const isolatedRows = await repo
+        .createQueryBuilder('m')
+        .where('m.group$key = :v', { v: 'g1' })
+        .andWhere('m.a = :v', { v: 3 })
+        .getMany();
+      assert.equal(isolatedRows.length, 1);
+      assert.equal(isolatedRows[0].b, 4);
+
+      // Array parameter outside IN without spread does NOT expand (binds single array parameter)
+      const nonSpreadBuilt = repo
+        .createQueryBuilder('m')
+        .where('m.tag = :arr', { arr: ['a', 'b'] })
+        .getSqlAndParameters();
+      assert.ok(nonSpreadBuilt.sql.includes('"m"."tag" = ?'));
+      assert.deepStrictEqual(nonSpreadBuilt.params, [['a', 'b']]);
+
+      // Empty IN (:...ids) on compound LHS (`m.a + m.b`) and multi-item lists
+      const compoundEmpty = await repo
+        .createQueryBuilder('m')
+        .where('m.a + m.b IN (:...vals)', { vals: [] })
+        .getMany();
+      assert.equal(compoundEmpty.length, 0);
+
+      const compoundNotInEmpty = await repo
+        .createQueryBuilder('m')
+        .where('m.a + m.b NOT IN (:...vals)', { vals: [] })
+        .getMany();
+      assert.equal(compoundNotInEmpty.length, 4);
+
+      const multiItemTrailing = await repo
+        .createQueryBuilder('m')
+        .where("m.group$key IN ('g1', :...extra)", { extra: [] })
+        .getMany();
+      assert.equal(multiItemTrailing.length, 2);
+
+      const multiItemLeading = await repo
+        .createQueryBuilder('m')
+        .where("m.group$key NOT IN (:...extra, 'g1')", { extra: [] })
+        .getMany();
+      assert.equal(multiItemLeading.length, 2);
+
+      const multiItemBothEmpty = await repo
+        .createQueryBuilder('m')
+        .where('m.group$key NOT IN (:...a, :...b)', { a: [], b: [] })
+        .getMany();
+      assert.equal(multiItemBothEmpty.length, 4);
+
+      // Root entity with all-null selected column hydrates as { tag: null } instead of crashing
+      const nullOnly = await repo
+        .createQueryBuilder('m')
+        .select(['m.tag'])
+        .where('m.tag IS NULL')
+        .getMany();
+      assert.equal(nullOnly.length, 2);
+      assert.deepStrictEqual(nullOnly, [{ tag: null }, { tag: null }]);
+
+      // getOne() does NOT mutate this._take on reusable QueryBuilder
+      const reusableQb = repo.createQueryBuilder('m').orderBy('m.id', 'ASC');
+      const first = await reusableQb.getOne();
+      assert.equal(first.id, 1);
+      const allAfterGetOne = await reusableQb.getMany();
+      assert.equal(allAfterGetOne.length, 4);
+
+      // getRawOne() applies LIMIT 1 in SQL
+      const rawSqls = [];
+      const unsub = subscribeOrmQueries((ev) => rawSqls.push(ev.sql));
+      try {
+        const rawOne = await repo.createQueryBuilder('m').orderBy('m.id', 'ASC').getRawOne();
+        assert.equal(rawOne.id, 1);
+      } finally {
+        unsub();
+      }
+      assert.ok(rawSqls[0].includes('LIMIT 1'));
+
+      // Duplicate join alias rejected (cannot reuse root alias)
+      assert.throws(() => repo.createQueryBuilder('m').leftJoin('m.anything', 'm'), QueryError);
+
+      // relations: { toString: true } throws clean QueryError (Object.create(null) protection)
+      await assert.rejects(() => repo.find({ relations: { toString: true } }), QueryError);
+      // Falsy relations entries are safely filtered out
+      const withFalsyRel = await repo.find({ relations: { nonexistent: false } });
+      assert.equal(withFalsyRel.length, 4);
+    } finally {
+      await ds.destroy();
+    }
+  });
+
+  it('hardens Repository mutations, dialects, serialization, namingStrategy, DataSource options & sql.join', async () => {
+    // 1. Optimistic locking: reject null/NaN version, fall back to version+1 on gte(), increment version on softDelete & restore
+    const LockDoc = defineEntity({
+      name: 'LockDoc',
+      table: 'lock_docs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        title: col.varchar(64).notNull(),
+        version: col.version(),
+        deletedAt: col.deletedAt(),
+      },
+    });
+    const AutoOnly = defineEntity({
+      name: 'AutoOnly',
+      table: 'auto_only',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+      },
+    });
+
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [LockDoc, AutoOnly],
+      synchronize: true,
+    });
+    await ds.initialize();
+    try {
+      const repo = ds.getRepository(LockDoc);
+      const doc = await repo.insert({ title: 'init' });
+      assert.equal(doc.version, 1);
+
+      await assert.rejects(() => repo.update({ id: doc.id, version: null }, { title: 'bad' }), QueryError);
+      await assert.rejects(() => repo.update({ id: doc.id, version: Number.NaN }, { title: 'bad' }), QueryError);
+      await assert.rejects(() => repo.update({ id: doc.id, version: eq(null) }, { title: 'bad' }), QueryError);
+      await assert.rejects(() => repo.update(doc.id, { title: 'bad', version: null }), QueryError);
+      await assert.rejects(() => repo.update(doc.id, { title: 'bad', version: Number.NaN }), QueryError);
+
+      // gte() on version falls back to atomic `version = version + 1`
+      const gteRes = await repo.update({ id: doc.id, version: gte(1) }, { title: 'v2' });
+      assert.equal(gteRes.affected, 1);
+      assert.equal((await repo.findOneBy({ id: doc.id })).version, 2);
+
+      // softDelete() and restore() increment @VersionColumn
+      await repo.softDelete(doc.id);
+      const softDeleted = await repo.findOne({ where: { id: doc.id }, withDeleted: true });
+      assert.equal(softDeleted.version, 3);
+      await repo.restore(doc.id);
+      const restored = await repo.findOneBy({ id: doc.id });
+      assert.equal(restored.version, 4);
+
+      // Empty-column INSERT uses `DEFAULT VALUES` on SQLite
+      const autoRow = await ds.getRepository(AutoOnly).insert({});
+      assert.equal(autoRow.id, 1);
+    } finally {
+      await ds.destroy();
+    }
+
+    // 2. MySQL non-RETURNING behaviors: empty insert `() VALUES ()`, nullable cols initialized to null,
+    //    no-op save() doesn't falsely throw EntityNotFoundError, and no double JSON.parse on payload or native JSON wire fields!
+    const MyEntity = defineEntity({
+      name: 'MyRec',
+      table: 'my_recs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        note: col.varchar(64).nullable(),
+        meta: col.json().nullable(),
+      },
+    });
+    const myLog = [];
+    let endCalls = 0;
+    const myPool = {
+      async execute(text, params) {
+        myLog.push({ text, params });
+        if (text.startsWith('INSERT INTO `auto_only`')) return [{ affectedRows: 1, insertId: 5 }, []];
+        if (text.startsWith('INSERT INTO `my_recs`')) return [{ affectedRows: 1, insertId: 10 }, []];
+        if (text.startsWith('UPDATE `my_recs`')) return [{ affectedRows: 0 }, []]; // MySQL no-op update!
+        if (text.startsWith('SELECT')) {
+          return [
+            [{ id: 10, note: null, meta: '123' }],
+            [
+              { name: 'id', columnType: 0x03 },
+              { name: 'note', columnType: 0xfd },
+              { name: 'meta', columnType: 0xf5 }, // MYSQL_TYPE_JSON -> already decoded by wire driver!
+            ],
+          ];
+        }
+        return [[], []];
+      },
+      async end() {
+        endCalls += 1;
+      },
+    };
+    const myDs = new DataSource({
+      type: 'custom',
+      driver: adaptMysql2Pool(myPool),
+      entities: [MyEntity, AutoOnly],
+    });
+    await myDs.initialize();
+    const myAuto = await myDs.getRepository(AutoOnly).insert({});
+    assert.equal(myAuto.id, 5);
+    assert.ok(myLog.some((e) => e.text.includes('INSERT INTO `auto_only` () VALUES ()')));
+
+    const myInserted = await myDs.getRepository(MyEntity).insert({ meta: '123' });
+    assert.equal(myInserted.note, null);
+    assert.equal(myInserted.meta, '123');
+    assert.equal(typeof myInserted.meta, 'string');
+
+    // No-op MySQL save() succeeds instead of throwing EntityNotFoundError
+    const mySaved = await myDs.getRepository(MyEntity).save({ id: 10, note: null });
+    assert.equal(mySaved.id, 10);
+    assert.equal(mySaved.meta, '123');
+    assert.equal(typeof mySaved.meta, 'string');
+
+    // DataSource.destroy() is idempotent (does not call pool.end() twice)
+    await myDs.destroy();
+    await myDs.destroy();
+    assert.equal(endCalls, 1);
+
+    // 3. Explicit namingStrategy preserved on EntityMetadata even on default snake_case DataSource
+    const AsIsEntity = defineEntity({
+      name: 'LegacyRow',
+      table: 'LegacyRows',
+      namingStrategy: 'asis',
+      columns: { firstName: col.varchar(64) },
+    });
+    const snakeDs = new DataSource({ type: 'sqlite', database: ':memory:', entities: [AsIsEntity] });
+    assert.equal(snakeDs.getEntityMetadata(AsIsEntity).getColumn('firstName').columnName, 'firstName');
+
+    // 4. Dialects hardening: isSafeInteger, empty conflictCols, nativeType validation, SQLite placeholder >= 1
+    const sqd = new SqliteDialect();
+    const pgd = new PostgresDialect();
+    const myd = new MysqlDialect();
+    assert.throws(() => sqd.placeholder(0), RangeError);
+    assert.throws(() => sqd.placeholder(1.5), RangeError);
+    assert.throws(() => sqd.limitOffset(Number.MAX_SAFE_INTEGER + 1, 0), RangeError);
+    assert.throws(() => pgd.limitOffset(Number.MAX_SAFE_INTEGER + 1, 0), RangeError);
+    assert.throws(() => myd.limitOffset(Number.MAX_SAFE_INTEGER + 1, 0), RangeError);
+    assert.throws(() => sqd.upsertClause([], ['name']), RangeError);
+    assert.throws(() => pgd.upsertClause([], ['name']), RangeError);
+    assert.equal(sqd.mapColumnType({ nativeType: 'VARCHAR(64)' }), 'VARCHAR(64)');
+    assert.equal(pgd.mapColumnType({ nativeType: 'VECTOR(1536)' }), 'VECTOR(1536)');
+    assert.equal(myd.mapColumnType({ nativeType: 'BIGINT UNSIGNED' }), 'BIGINT UNSIGNED');
+    assert.throws(() => sqd.mapColumnType({ nativeType: 'TEXT; DROP TABLE users--' }), RangeError);
+    assert.throws(() => pgd.mapColumnType({ nativeType: 'TEXT DEFAULT (SELECT 1)' }), RangeError);
+    assert.throws(() => myd.mapColumnType({ nativeType: 'INT REFERENCES other(id)' }), RangeError);
+
+    // 5. Numeric serialization rejects NaN / Infinity / non-safe integer bigint
+    assert.throws(() => serializeColumnValue({ kind: 'int' }, Number.NaN, sqd), RangeError);
+    assert.throws(() => serializeColumnValue({ kind: 'float' }, Number.POSITIVE_INFINITY, sqd), RangeError);
+    assert.throws(() => serializeColumnValue({ kind: 'decimal', scale: 2 }, Number.NaN, sqd), RangeError);
+    assert.throws(() => serializeColumnValue({ kind: 'decimal', scale: 2 }, 'Infinity', sqd), RangeError);
+    assert.throws(() => serializeColumnValue({ kind: 'bigint' }, 1.5, sqd), RangeError);
+
+    // 6. DataSource forwards applicationName, typeParsers, charset, keepAlive to drivers
+    const customParsers = { 1000: (raw) => raw };
+    const pgFwd = new DataSource({
+      type: 'postgres',
+      applicationName: 'erp-worker',
+      typeParsers: customParsers,
+      keepAlive: false,
+    });
+    assert.equal(pgFwd.driver.config.applicationName, 'erp-worker');
+    assert.equal(pgFwd.driver.config.typeParsers, customParsers);
+    assert.equal(pgFwd.driver.config.keepAlive, false);
+
+    const myFwd = new DataSource({
+      type: 'mysql',
+      charset: 'utf8mb4_unicode_ci',
+      keepAlive: false,
+    });
+    assert.equal(myFwd.driver.config.charsetNumber, 224);
+    assert.equal(myFwd.driver.config.keepAlive, false);
+
+    // 7. sql.join validates separator & OrmError subclasses construct cleanly
+    assert.throws(() => sql.join([1, 2], null), TypeError);
+    assert.throws(() => sql.join([1, 2], 123), TypeError);
+    assert.equal(new OrmError('e').code, 'ORM_ERROR');
+    assert.equal(new MigrationError('m', { migrationName: 'x' }).migrationName, 'x');
+    assert.equal(new TransactionError('t').code, 'TRANSACTION_ERROR');
+    assert.equal(new ProductionSyncError().code, 'PRODUCTION_SYNC_BLOCKED');
   });
 });

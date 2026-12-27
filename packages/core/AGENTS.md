@@ -77,7 +77,7 @@ Reading ANY `sig.value` (or passing `sig` directly as a child) inside a function
 ## 3. Authoring Views: Native `.tsx` (Default) & `html` Tagged Templates
 
 ### Native `.tsx` (Zero-Dep Built-in Compiler)
-Nulweld compiles `.tsx` natively via `packages/cli/tsx-compiler.mjs` (JSX -> `h()`/`Fragment` + Node 22 `stripTypeScriptTypes` + automatic `import { h, Fragment } from '@nulweld/web'` injection):
+Nulweld compiles `.tsx` natively via `packages/cli/tsx-compiler.mjs` (JSX -> `h()`/`Fragment` + Node 24 `stripTypeScriptTypes` + automatic `import { h, Fragment } from '@nulweld/web'` injection):
 ```tsx
 import { Component, Signal } from '@nulweld/web';
 

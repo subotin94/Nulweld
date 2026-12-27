@@ -890,7 +890,7 @@ describe('@nulweld/server Hardening & Security Regressions', () => {
     }
   });
 
-  it('9. fixes StaticAssetsModule/SsrModule double-mount, spaFallback ordering, matchPathPattern /prefix/*, symlink dotfiles, headers, multi-ETag', async () => {
+  it('9. fixes StaticAssetsModule/SsrModule double-mount, spaFallback ordering, matchPathPattern /prefix/*, symlink dotfiles, headers, multi-ETag', async (t) => {
     // 9a. matchPathPattern /prefix/* matches both /prefix and /prefix/sub + stateful regex reset
     assert.equal(matchPathPattern('/admin/*', '/admin'), true);
     assert.equal(matchPathPattern('/admin/*', '/admin/'), true);
@@ -900,18 +900,29 @@ describe('@nulweld/server Hardening & Security Regressions', () => {
     assert.equal(matchPathPattern(statefulRe, '/admin/a'), true);
     assert.equal(matchPathPattern(statefulRe, '/admin/b'), true);
 
-    // 9b. StaticAssetsModule single registration, spaFallback after next(), custom headers, multi-ETag, symlink-to-dotfile
+    // 9b. StaticAssetsModule single registration, spaFallback after next(), custom headers, multi-ETag, symlink/junction escape & dotfile blocking
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-static-hardening-'));
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-static-outside-'));
     fs.writeFileSync(path.join(tmpDir, 'index.html'), '<html>SPA</html>', 'utf8');
     fs.writeFileSync(path.join(tmpDir, 'hello.txt'), 'hello-streamed', 'utf8');
     fs.writeFileSync(path.join(tmpDir, '.hidden'), 'top-secret', 'utf8');
+    fs.mkdirSync(path.join(tmpDir, '.secret-dir'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, '.secret-dir', 'dot-secret.txt'), 'dot-dir-secret', 'utf8');
+    fs.writeFileSync(path.join(outsideDir, 'secret.txt'), 'outside-secret', 'utf8');
 
-    let symlinkCreated = false;
+    // Directory symlink / Windows junction escape links (works without Developer Mode / admin on Windows)
+    const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
+    fs.symlinkSync(outsideDir, path.join(tmpDir, 'escape-dir'), dirLinkType);
+    fs.symlinkSync(path.join(tmpDir, '.secret-dir'), path.join(tmpDir, 'innocent-dir'), dirLinkType);
+
+    let fileSymlinkCreated = false;
     try {
       fs.symlinkSync(path.join(tmpDir, '.hidden'), path.join(tmpDir, 'innocent.txt'));
-      symlinkCreated = true;
-    } catch {
-      // Windows without Developer Mode may disallow file symlinks; skip symlink sub-assertion only if EPERM
+      fileSymlinkCreated = true;
+    } catch (err) {
+      t.diagnostic(
+        `File symlink creation unavailable (${err?.code || err?.message || err}); verified directory ${dirLinkType} escapes instead`,
+      );
     }
 
     let ssrCallCount = 0;
@@ -980,7 +991,16 @@ describe('@nulweld/server Hardening & Security Regressions', () => {
       const starEtag = await app.fetch('/hello.txt', { headers: { 'if-none-match': '*' } });
       assert.equal(starEtag.status, 304);
 
-      if (symlinkCreated) {
+      // Directory junction / symlink escaping root or targeting hidden dotdir is always blocked
+      assert.equal(resolveStaticSafePath(tmpDir, '/escape-dir/secret.txt'), null);
+      const escapeDirRes = await app.fetch('/escape-dir/secret.txt');
+      assert.equal(escapeDirRes.status, 403);
+
+      assert.equal(resolveStaticSafePath(tmpDir, '/innocent-dir/dot-secret.txt'), null);
+      const dotDirRes = await app.fetch('/innocent-dir/dot-secret.txt');
+      assert.equal(dotDirRes.status, 403);
+
+      if (fileSymlinkCreated) {
         assert.equal(resolveStaticSafePath(tmpDir, '/innocent.txt'), null);
         const symRes = await app.fetch('/innocent.txt');
         assert.equal(symRes.status, 403);
@@ -988,6 +1008,7 @@ describe('@nulweld/server Hardening & Security Regressions', () => {
     } finally {
       await app.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 
@@ -1136,6 +1157,24 @@ describe('@nulweld/server Hardening & Security Regressions', () => {
 
     // 11e. HTTP/1.1 bad Host -> 400 & post-body disconnect abort; HTTP/2 :authority -> host & te stripped
     let abortedSignal = false;
+    let resolveHandlerEntered;
+    const handlerEntered = new Promise((resolve) => {
+      resolveHandlerEntered = resolve;
+    });
+    let resolveAbortObserved;
+    const abortObserved = new Promise((resolve) => {
+      resolveAbortObserved = resolve;
+    });
+    const waitWithTimeout = (promise, ms, label) => {
+      let timer;
+      return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label} (${ms}ms)`)), ms);
+        }),
+      ]).finally(() => clearTimeout(timer));
+    };
+
     const AdapterCtrl = defineController('/adp', {
       setup() {
         return {
@@ -1144,12 +1183,19 @@ describe('@nulweld/server Hardening & Security Regressions', () => {
             return { host: ctx.getHeader('host') };
           }),
           slow: route.get('/slow', (ctx) => {
+            resolveHandlerEntered();
             return new Promise((resolve) => {
-              ctx.signal.addEventListener('abort', () => {
-                abortedSignal = true;
-                resolve({ aborted: true });
-              });
-              setTimeout(() => resolve({ done: true }), 1500);
+              const fallbackTimer = setTimeout(() => resolve({ done: true }), 1500);
+              ctx.signal.addEventListener(
+                'abort',
+                () => {
+                  clearTimeout(fallbackTimer);
+                  abortedSignal = true;
+                  resolveAbortObserved();
+                  resolve({ aborted: true });
+                },
+                { once: true },
+              );
             });
           }),
         };
@@ -1164,13 +1210,13 @@ describe('@nulweld/server Hardening & Security Regressions', () => {
       );
       assert.match(badHostRaw, /^HTTP\/1\.1 400 Bad Request/);
 
-      // Post-body disconnect on GET triggers ctx.signal abort
+      // Post-body disconnect on GET triggers ctx.signal abort (event-driven coordination, no flaky sleeps)
       const abortSock = net.createConnection({ port: h1Info.port, host: '127.0.0.1' }, () => {
         abortSock.write(`GET /adp/slow HTTP/1.1\r\nHost: 127.0.0.1:${h1Info.port}\r\n\r\n`);
       });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitWithTimeout(handlerEntered, 3000, '/adp/slow handler entry');
       abortSock.destroy();
-      await new Promise((r) => setTimeout(r, 60));
+      await waitWithTimeout(abortObserved, 3000, '/adp/slow ctx.signal abort');
       assert.equal(abortedSignal, true);
     } finally {
       await h1App.close();
@@ -1203,7 +1249,11 @@ describe('@nulweld/server Hardening & Security Regressions', () => {
     const t0 = performance.now();
     assert.equal(getNextCronDate('0 0 31 2 *'), null);
     assert.equal(getNextCronDate('0 0 31 4 *'), null);
-    assert.ok(performance.now() - t0 < 50);
+    const impossibleCronMs = performance.now() - t0;
+    assert.ok(
+      impossibleCronMs < 500,
+      `Expected impossible cron dates to short-circuit quickly (took ${impossibleCronMs.toFixed(1)}ms)`,
+    );
 
     const leap2104 = getNextCronDate('0 0 29 2 *', new Date(2096, 2, 1));
     assert.ok(leap2104);

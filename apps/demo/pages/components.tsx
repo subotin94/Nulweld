@@ -45,6 +45,7 @@ import {
   getComponentBySlug,
 } from '../data/components-catalog.ts';
 import type { ComponentCatalogItem, ComponentCategory } from '../data/components-catalog.ts';
+import { NotFoundPage } from './not-found.tsx';
 
 function readVal(ev: unknown): string {
   if (typeof ev === 'string') return ev;
@@ -81,7 +82,7 @@ const SAMPLE_TREE_NODES = [
       },
       {
         id: 'pkg-ui',
-        label: 'resolve-ui/ (30 components)',
+        label: 'ui/ (@nulweld/ui — 30 components)',
         icon: 'cube',
         children: [
           { id: 'ui-auto', label: 'components/autocomplete.js', icon: 'file' },
@@ -94,15 +95,15 @@ const SAMPLE_TREE_NODES = [
         label: 'server/ (@nulweld/server)',
         icon: 'server',
         children: [
-          { id: 'srv-kernel', label: 'kernel.js', icon: 'file' },
-          { id: 'srv-ws', label: 'websocket.js', icon: 'file' },
+          { id: 'srv-app', label: 'app.js', icon: 'file' },
+          { id: 'srv-realtime', label: 'realtime.js', icon: 'file' },
         ],
       },
     ],
   },
   {
     id: 'demo',
-    label: 'demo/ (Docs & Showcase)',
+    label: 'apps/demo/ (Docs & Showcase)',
     icon: 'folder',
     children: [
       { id: 'demo-app', label: 'app.tsx', icon: 'file-text' },
@@ -1362,7 +1363,7 @@ class ComponentWorkbench extends Component<{ item: ComponentCatalogItem }> {
           size={rSize}
           disabled={disabled.value}
           options={[
-            { value: 'core', label: 'Static Frontend (demo/)' },
+            { value: 'core', label: 'Static Frontend (apps/demo/)' },
             { value: 'fullstack', label: 'Full-Stack API + ORM' },
             { value: 'ssr', label: 'SSR + Hydration', disabled: flagA.value },
           ]}
@@ -2148,6 +2149,10 @@ export class ComponentsPage extends Component {
 
     const activeSlug = route.params?.name;
     const activeComponent = getComponentBySlug(activeSlug);
+
+    if (activeSlug && !activeComponent) {
+      return <NotFoundPage />;
+    }
 
     // ── Detail View (/components/:name) ────────────────────────────────────
     if (activeComponent) {

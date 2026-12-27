@@ -10,9 +10,16 @@
   "bin": {
     "nulweld": "./nulweld.mjs"
   },
+  "types": "./index.d.ts",
   "exports": {
-    ".": "./nulweld.mjs",
-    "./nulweld.mjs": "./nulweld.mjs",
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./nulweld.mjs"
+    },
+    "./nulweld.mjs": {
+      "types": "./index.d.ts",
+      "default": "./nulweld.mjs"
+    },
     "./tsx-compiler.mjs": "./tsx-compiler.mjs",
     "./scss-compiler.mjs": "./scss-compiler.mjs",
     "./npm-resolver.mjs": "./npm-resolver.mjs",
@@ -22,6 +29,7 @@
   },
   "files": [
     "nulweld.mjs",
+    "index.d.ts",
     "tsx-compiler.mjs",
     "scss-compiler.mjs",
     "npm-resolver.mjs",
@@ -30,10 +38,14 @@
     "AGENTS.md"
   ],
   "peerDependencies": {
+    "@nulweld/orm": "^0.1.0",
     "@nulweld/server": "^0.1.0",
     "@nulweld/web": "^0.1.0"
   },
   "peerDependenciesMeta": {
+    "@nulweld/orm": {
+      "optional": true
+    },
     "@nulweld/server": {
       "optional": true
     },

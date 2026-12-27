@@ -32,6 +32,7 @@ import {
   type ResolveServerApp,
 } from '@nulweld/server';
 import { nulweldUI } from '@nulweld/ui';
+import { ALL_PERMISSIONS } from '@workspace/erp-shared';
 import { FullstackApp } from '../erp-web/app.tsx';
 import {
   AdminAuthGuard,
@@ -48,26 +49,62 @@ import {
   UserEntity,
   VIEWER_PERMISSIONS,
 } from './entities.ts';
+import { isProductionPosture, parseOriginList, toConnectSrcOrigins } from './env.ts';
 import { ORDER_CHANGED_EVENT } from './orders.gateway.ts';
 import { OrdersModule } from './orders.module.ts';
 import { seedDemoDatabase, type SeedResult } from './seed.ts';
 
+export { isProductionPosture };
+
 const DEFAULT_DEV_JWT_SECRET = 'nulweld-fullstack-demo-dev-secret-hs256-32bytes!';
 const MIN_PROD_JWT_SECRET_LENGTH = 32;
 const ALLOWED_DEV_CORS_ORIGINS = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
+const ALLOWED_PERMISSION_SET = new Set<string>(ALL_PERMISSIONS);
+const BASIC_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function normalizeAdminUserEmail(rawEmail: unknown): string {
+  if (typeof rawEmail !== 'string') {
+    throw new BadRequestException('Email must be a valid email address string.');
+  }
+  const normalized = rawEmail.trim().toLowerCase();
+  if (!normalized || normalized.length > 160 || !BASIC_EMAIL_RE.test(normalized)) {
+    throw new BadRequestException('Please provide a valid email address.');
+  }
+  return normalized;
+}
+
+function validateAdminUserPermissions(rawPermissions: unknown): string[] {
+  if (!Array.isArray(rawPermissions)) {
+    throw new BadRequestException('permissions must be an array of known permission strings.');
+  }
+  const out = new Set<string>();
+  const invalid: string[] = [];
+  for (const item of rawPermissions) {
+    if (typeof item !== 'string' || !ALLOWED_PERMISSION_SET.has(item)) {
+      invalid.push(String(item));
+    } else {
+      out.add(item);
+    }
+  }
+  if (invalid.length > 0) {
+    throw new BadRequestException(`Unknown or invalid permission(s): ${invalid.join(', ')}`);
+  }
+  return [...out];
+}
 
 /**
  * Resolve & validate JWT_SECRET.
- * Strictly throws when `NODE_ENV === 'production'` if `JWT_SECRET` is missing, shorter than 32 chars,
+ * Strictly throws in production posture (`production`/`prod`/`staging`/`uat` or non-loopback HOST
+ * without explicit `NODE_ENV=development|test`) if `JWT_SECRET` is missing, shorter than 32 chars,
  * or still set to the committed development fallback secret.
  */
 export function resolveJwtSecret(explicitSecret?: string): string {
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd = isProductionPosture();
   const candidate = String(explicitSecret ?? process.env.JWT_SECRET ?? '').trim();
   if (isProd) {
     if (!candidate || candidate.length < MIN_PROD_JWT_SECRET_LENGTH || candidate === DEFAULT_DEV_JWT_SECRET) {
       throw new Error(
-        `Security configuration error: JWT_SECRET must be explicitly set to a strong secret (>= ${MIN_PROD_JWT_SECRET_LENGTH} characters and not the default dev secret) when NODE_ENV === "production".`,
+        `Security configuration error: JWT_SECRET must be explicitly set to a strong secret (>= ${MIN_PROD_JWT_SECRET_LENGTH} characters and not the default dev secret) in production posture.`,
       );
     }
     return candidate;
@@ -81,6 +118,9 @@ const AppConfigSchema = s.object({
   PORT: s.coerce.number().int().min(0).max(65535).default(3000),
   JWT_SECRET: s.string().min(16).default(DEFAULT_DEV_JWT_SECRET),
   DATABASE_PATH: s.string().default(':memory:'),
+  CORS_ORIGINS: s.string().default(''),
+  PUBLIC_ORIGIN: s.string().default(''),
+  ALLOWED_REALTIME_ORIGINS: s.string().default(''),
 });
 
 export interface CreateFullstackAppOptions {
@@ -91,12 +131,18 @@ export interface CreateFullstackAppOptions {
   devToolsEnabled?: boolean;
   loginRateLimitMax?: number;
   loginRateLimitWindowMs?: number;
+  realtimeRateLimitMax?: number;
+  realtimeRateLimitWindowMs?: number;
+  corsOrigins?: string | readonly string[];
+  publicOrigin?: string;
+  allowedRealtimeOrigins?: string | readonly string[];
   onAudit?: (entry: AdminAuditEntry) => void | Promise<void>;
   logger?: LoggerOptions;
   accessLog?: boolean;
   shutdownHooks?: boolean;
   renderMode?: 'spa' | 'ssr' | 'api-only';
   webRoot?: string;
+  webDir?: string;
 }
 
 /**
@@ -130,6 +176,7 @@ export function createAppModule(
     eventBusRef?: { current: EventBus | null };
     dataSourceRef?: { current: DataSource | null };
     rateLimitStore?: MemoryRateLimitStore;
+    rateLimitStores?: MemoryRateLimitStore[];
   } = {},
 ) {
   const dbOptions = createDbOptions({
@@ -140,16 +187,18 @@ export function createAppModule(
   const auditLog = runtimeHooks.auditLog ?? [];
   const eventBusRef = runtimeHooks.eventBusRef ?? { current: null };
   const dataSourceRef = runtimeHooks.dataSourceRef ?? { current: null };
-  const rateLimitStore = runtimeHooks.rateLimitStore ?? null;
+  const rateLimitStores: MemoryRateLimitStore[] = [
+    ...(runtimeHooks.rateLimitStore ? [runtimeHooks.rateLimitStore] : []),
+    ...(runtimeHooks.rateLimitStores ?? []),
+  ];
   const adminPasswordService = new PasswordService();
 
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd = isProductionPosture();
   const envMode = String(process.env.NULWELD_RENDER_MODE || '').trim().toLowerCase();
   const builtWebDir = fs.existsSync(path.resolve(__dirname, '../client/index.html'))
     ? path.resolve(__dirname, '../client')
     : null;
-  const devWebDir = path.resolve(__dirname, '../erp-web');
   const resolvedRenderMode: 'spa' | 'ssr' | 'api-only' =
     opts.renderMode ??
     (envMode === 'ssr' || envMode === 'spa' || envMode === 'api-only'
@@ -157,17 +206,34 @@ export function createAppModule(
       : builtWebDir
         ? 'spa'
         : 'api-only');
-  const resolvedWebRoot =
-    opts.webRoot ??
-    process.env.NULWELD_WEB_DIR ??
-    (resolvedRenderMode === 'ssr' ? (builtWebDir ?? devWebDir) : builtWebDir);
+  const explicitWebDir = String(opts.webRoot ?? opts.webDir ?? process.env.NULWELD_WEB_DIR ?? '').trim() || null;
+  const resolvedWebRoot = explicitWebDir ?? builtWebDir;
+
+  if (resolvedRenderMode === 'ssr') {
+    if (!resolvedWebRoot || !fs.existsSync(path.join(resolvedWebRoot, 'index.html'))) {
+      throw new Error(
+        'SSR configuration error: renderMode="ssr" requires a compiled web root containing index.html ' +
+          '(pass options.webDir/webRoot, set NULWELD_WEB_DIR, or build the client bundle via `node packages/cli/nulweld.mjs build erp-api`).',
+      );
+    }
+  }
+
+  const resolvedCorsOrigins = parseOriginList(opts.corsOrigins ?? process.env.CORS_ORIGINS);
+  const resolvedPublicOrigin = parseOriginList(opts.publicOrigin ?? process.env.PUBLIC_ORIGIN)[0] ?? '';
+  const resolvedRealtimeOrigins = parseOriginList(
+    opts.allowedRealtimeOrigins ?? process.env.ALLOWED_REALTIME_ORIGINS,
+  );
 
   @Injectable()
   class RuntimeLifecycleHook implements OnModuleInit, OnApplicationBootstrap, OnModuleDestroy, OnApplicationShutdown {
-    constructor(private readonly ds: DataSource) {}
+    constructor(
+      private readonly ds: DataSource,
+      private readonly eventBus: EventBus,
+    ) {}
 
     onModuleInit(): void {
       dataSourceRef.current = this.ds;
+      eventBusRef.current = this.eventBus;
     }
 
     onApplicationBootstrap(): void {
@@ -176,8 +242,9 @@ export function createAppModule(
 
     onModuleDestroy(): void {
       dataSourceRef.current = null;
-      if (rateLimitStore) {
-        rateLimitStore.close();
+      eventBusRef.current = null;
+      for (const store of rateLimitStores) {
+        store.close();
       }
     }
 
@@ -208,6 +275,9 @@ export function createAppModule(
           PORT: process.env.PORT || '3000',
           JWT_SECRET: jwtSecret,
           DATABASE_PATH: dbOptions.database || ':memory:',
+          CORS_ORIGINS: resolvedCorsOrigins.join(','),
+          PUBLIC_ORIGIN: resolvedPublicOrigin,
+          ALLOWED_REALTIME_ORIGINS: resolvedRealtimeOrigins.join(','),
         },
         schema: AppConfigSchema,
       }),
@@ -230,7 +300,7 @@ export function createAppModule(
       OrdersModule,
       DevToolsModule.forRoot({
         path: '/__devtools',
-        enabled: opts.devToolsEnabled ?? (process.env.NODE_ENV !== 'production'),
+        enabled: opts.devToolsEnabled ?? !isProd,
         title: 'Nulweld Full-Stack API Explorer',
       }),
       AdminModule.forRoot({
@@ -334,20 +404,53 @@ export function createAppModule(
             },
             hooks: {
               beforeCreate: async (data) => {
-                const role = data.role === 'ADMIN' ? 'ADMIN' : 'VIEWER';
+                const email = normalizeAdminUserEmail(data.email);
+                const rawRole = data.role === undefined || data.role === null ? 'VIEWER' : data.role;
+                if (rawRole !== 'ADMIN' && rawRole !== 'VIEWER') {
+                  throw new BadRequestException(`Invalid user role "${String(rawRole)}". Expected "ADMIN" or "VIEWER".`);
+                }
+                const role = rawRole;
                 const defaultPerms = role === 'ADMIN' ? [...ADMIN_PERMISSIONS] : [...VIEWER_PERMISSIONS];
-                const permissions =
-                  Array.isArray(data.permissions) && data.permissions.length > 0
-                    ? data.permissions
-                    : defaultPerms;
+                const hasExplicitPerms =
+                  data.permissions !== undefined &&
+                  data.permissions !== null &&
+                  !(Array.isArray(data.permissions) && data.permissions.length === 0);
+                const permissions = hasExplicitPerms
+                  ? validateAdminUserPermissions(data.permissions)
+                  : defaultPerms;
                 const randomSecret = crypto.randomBytes(24).toString('base64url');
                 const passwordHash = await adminPasswordService.hash(randomSecret);
                 return {
                   ...data,
+                  email,
                   role,
                   permissions,
                   passwordHash,
                 };
+              },
+              beforeUpdate: async (patch, _ctx, before) => {
+                const nextPatch = { ...patch };
+                if (Object.prototype.hasOwnProperty.call(nextPatch, 'email')) {
+                  nextPatch.email = normalizeAdminUserEmail(nextPatch.email);
+                }
+                const hasRoleChange = Object.prototype.hasOwnProperty.call(nextPatch, 'role');
+                if (hasRoleChange) {
+                  if (nextPatch.role !== 'ADMIN' && nextPatch.role !== 'VIEWER') {
+                    throw new BadRequestException(
+                      `Invalid user role "${String(nextPatch.role)}". Expected "ADMIN" or "VIEWER".`,
+                    );
+                  }
+                }
+                const hasExplicitPerms =
+                  Object.prototype.hasOwnProperty.call(nextPatch, 'permissions') &&
+                  nextPatch.permissions !== undefined;
+                if (hasExplicitPerms) {
+                  nextPatch.permissions = validateAdminUserPermissions(nextPatch.permissions);
+                } else if (hasRoleChange && nextPatch.role !== before?.role) {
+                  nextPatch.permissions =
+                    nextPatch.role === 'ADMIN' ? [...ADMIN_PERMISSIONS] : [...VIEWER_PERMISSIONS];
+                }
+                return nextPatch;
               },
             },
             fields: {
@@ -414,17 +517,18 @@ export interface FullstackAppInstance {
 export async function createFullstackApp(
   opts: CreateFullstackAppOptions = {},
 ): Promise<FullstackAppInstance> {
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd = isProductionPosture();
   // Enforce strong JWT_SECRET immediately on startup
   resolveJwtSecret(opts.jwtSecret);
   if (isProd && opts.seed === true) {
-    throw new Error('Demo database seeding is strictly forbidden when NODE_ENV === "production".');
+    throw new Error('Demo database seeding is strictly forbidden in production posture.');
   }
 
   const auditLog: AdminAuditEntry[] = [];
   const eventBusRef: { current: EventBus | null } = { current: null };
   const dataSourceRef: { current: DataSource | null } = { current: null };
   const loginRateLimitStore = new MemoryRateLimitStore();
+  const realtimeRateLimitStore = new MemoryRateLimitStore();
 
   const dbOptions = createDbOptions({
     database: opts.database,
@@ -434,11 +538,20 @@ export async function createFullstackApp(
     ensureDatabaseDirectory(dbOptions.database);
   }
 
+  const explicitCorsOrigins = parseOriginList(opts.corsOrigins ?? process.env.CORS_ORIGINS);
+  const explicitCorsSet = new Set(explicitCorsOrigins);
+  const publicAndRealtimeOrigins = parseOriginList([
+    opts.publicOrigin ?? process.env.PUBLIC_ORIGIN ?? '',
+    ...parseOriginList(opts.allowedRealtimeOrigins ?? process.env.ALLOWED_REALTIME_ORIGINS),
+    ...explicitCorsOrigins,
+  ]);
+  const cspConnectOrigins = toConnectSrcOrigins(publicAndRealtimeOrigins);
+
   const RootModule = createAppModule(opts, {
     auditLog,
     eventBusRef,
     dataSourceRef,
-    rateLimitStore: loginRateLimitStore,
+    rateLimitStores: [loginRateLimitStore, realtimeRateLimitStore],
   });
   const app = await createServer(RootModule, {
     logger: opts.logger ?? { context: 'FullstackDemo', level: 'info' },
@@ -447,10 +560,38 @@ export async function createFullstackApp(
     autoInit: false,
   });
 
-  app.use(securityHeaders({ frameOptions: 'SAMEORIGIN' }));
+  app.use(
+    securityHeaders({
+      frameOptions: 'SAMEORIGIN',
+      contentSecurityPolicy: {
+        'default-src': ["'self'"],
+        'script-src': ["'self'"],
+        'style-src': ["'self'", "'unsafe-inline'"],
+        'img-src': ["'self'", 'data:'],
+        'font-src': ["'self'", 'data:'],
+        'connect-src': ["'self'", ...cspConnectOrigins],
+        'frame-ancestors': ["'self'"],
+        'object-src': ["'none'"],
+        'base-uri': ["'self'"],
+      },
+      hsts: isProd ? { maxAge: 31_536_000, includeSubDomains: true } : false,
+    }),
+  );
+
+  const corsOriginOption = isProd
+    ? explicitCorsSet.size > 0
+      ? (reqOrigin: string) => explicitCorsSet.has(reqOrigin.trim().toLowerCase())
+      : false
+    : explicitCorsSet.size > 0
+      ? (reqOrigin: string) => {
+          const norm = reqOrigin.trim().toLowerCase();
+          return ALLOWED_DEV_CORS_ORIGINS.test(norm) || explicitCorsSet.has(norm);
+        }
+      : ALLOWED_DEV_CORS_ORIGINS;
+
   app.use(
     cors({
-      origin: ALLOWED_DEV_CORS_ORIGINS,
+      origin: corsOriginOption,
       credentials: false,
       allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id', 'X-Nulweld-Admin'],
     }),
@@ -465,9 +606,18 @@ export async function createFullstackApp(
     }),
     { path: ['/api/auth/login', '/api/auth/demo-login'] },
   );
+  app.use(
+    rateLimit({
+      windowMs: opts.realtimeRateLimitWindowMs ?? 60_000,
+      max: opts.realtimeRateLimitMax ?? (isProd ? 30 : 120),
+      store: realtimeRateLimitStore,
+      skip: (ctx: any) => ctx.method === 'OPTIONS',
+      message: 'Too many realtime connection requests. Please try again later.',
+    }),
+    { path: ['/api/orders/realtime-ticket', '/api/orders/stream'] },
+  );
 
   await app.init();
-  eventBusRef.current = app.eventBus;
 
   const dataSource = app.get<DataSource>(DataSource);
   dataSourceRef.current = dataSource;
@@ -488,7 +638,7 @@ export async function createFullstackApp(
 }
 
 function tryCreateDefaultAppModule() {
-  if (process.env.NODE_ENV === 'production') {
+  if (isProductionPosture()) {
     try {
       resolveJwtSecret(process.env.JWT_SECRET);
     } catch {

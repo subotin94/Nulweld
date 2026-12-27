@@ -110,9 +110,12 @@ describe('npm-resolver — zero-dep consumer node_modules ESM discovery & secure
       assert.equal(res.imports['tiny-date/format'], '/__npm/tiny-date/esm/format.js');
       assert.equal(res.imports['tiny-date/styles.css'], '/__npm/tiny-date/dist/styles.css');
       assert.equal(res.imports['@acme/ui-icons'], '/__npm/@acme/ui-icons/dist/index.mjs');
-      assert.equal(res.imports['@acme/ui-icons/'], '/__npm/@acme/ui-icons/');
+      // @acme/ui-icons defines explicit `exports` without `./*`, so blanket prefix is NOT emitted
+      assert.equal(res.imports['@acme/ui-icons/'], undefined);
       assert.equal(res.imports['mod-fallback'], '/__npm/mod-fallback/es/index.js');
+      assert.equal(res.imports['mod-fallback/'], '/__npm/mod-fallback/');
       assert.equal(res.imports['esm-main'], '/__npm/esm-main/src/entry.js');
+      assert.equal(res.imports['esm-main/'], '/__npm/esm-main/');
 
       // Verify resolveNpmRequest works for both unscoped and scoped packages
       const resolvedBrowser = resolveNpmRequest('/__npm/tiny-date/esm/browser.js?v=1', fx.dir, res.packageDirs);
@@ -397,6 +400,161 @@ describe('npm-resolver — zero-dep consumer node_modules ESM discovery & secure
       assert.equal(res.imports['pkg-outer'], '/__npm/pkg-outer/index.js');
       assert.equal(res.imports['pkg-inner'], '/__npm/pkg-inner/index.js');
       assert.ok(resolveNpmRequest('/__npm/pkg-inner/index.js', symlinkAppDir, res.packageDirs));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('respects Object.keys condition order, rejects CJS .js under default/string exports without type:module, falls back past .cjs, supports string browser remapping, enforces exports encapsulation, and walks ancestor node_modules', () => {
+    const fx = createFixture({
+      'package.json': {
+        name: 'advanced-npm-app',
+        type: 'module',
+        dependencies: {
+          'cjs-browser-fallback': '1.0.0',
+          'default-js-cjs': '1.0.0',
+          'string-exports-cjs': '1.0.0',
+          'order-import-first': '1.0.0',
+          'browser-string-pkg': '1.0.0',
+          'encapsulated-pkg': '1.0.0',
+          'wildcard-with-block': '1.0.0',
+          'ancestor-a': '1.0.0',
+        },
+      },
+      // 1. Earlier browser condition is .cjs -> continues to import fallback (.mjs)!
+      'node_modules/cjs-browser-fallback/package.json': {
+        name: 'cjs-browser-fallback',
+        exports: {
+          '.': {
+            browser: './dist/browser.cjs',
+            import: './dist/esm.mjs',
+            default: './dist/index.js',
+          },
+        },
+      },
+      'node_modules/cjs-browser-fallback/dist/browser.cjs': 'module.exports = 1;\n',
+      'node_modules/cjs-browser-fallback/dist/esm.mjs': 'export const ok = 1;\n',
+
+      // 2. default: "./index.js" without type:"module" -> rejected as CJS!
+      'node_modules/default-js-cjs/package.json': {
+        name: 'default-js-cjs',
+        exports: {
+          '.': { default: './index.js' },
+        },
+      },
+      'node_modules/default-js-cjs/index.js': 'module.exports = 2;\n',
+
+      // 3. String exports: "./index.js" without type:"module" -> rejected as CJS!
+      'node_modules/string-exports-cjs/package.json': {
+        name: 'string-exports-cjs',
+        exports: './index.js',
+      },
+      'node_modules/string-exports-cjs/index.js': 'module.exports = 3;\n',
+
+      // 4. Object.keys order: `import` before `browser` picks `import`
+      'node_modules/order-import-first/package.json': {
+        name: 'order-import-first',
+        type: 'module',
+        exports: {
+          '.': {
+            import: './first-import.js',
+            browser: './second-browser.js',
+          },
+        },
+      },
+      'node_modules/order-import-first/first-import.js': 'export const first = true;\n',
+      'node_modules/order-import-first/second-browser.js': 'export const second = true;\n',
+
+      // 5. Top-level string "browser": "./dist/browser.mjs" remapping
+      'node_modules/browser-string-pkg/package.json': {
+        name: 'browser-string-pkg',
+        browser: './dist/browser.mjs',
+        main: './dist/node.js',
+      },
+      'node_modules/browser-string-pkg/dist/browser.mjs': 'export const browser = true;\n',
+      'node_modules/browser-string-pkg/dist/node.js': 'module.exports = { node: true };\n',
+
+      // 6. Exports encapsulation: "./internal": null and unexported subpaths have NO blanket prefix
+      'node_modules/encapsulated-pkg/package.json': {
+        name: 'encapsulated-pkg',
+        type: 'module',
+        exports: {
+          '.': './index.js',
+          './public': './public.js',
+          './internal': null,
+        },
+      },
+      'node_modules/encapsulated-pkg/index.js': 'export const root = 1;\n',
+      'node_modules/encapsulated-pkg/public.js': 'export const pub = 2;\n',
+      'node_modules/encapsulated-pkg/internal.js': 'export const secret = 3;\n',
+
+      // 7. Wildcard "./*" alongside explicit `"./internal": null` must NOT emit blanket prefix
+      'node_modules/wildcard-with-block/package.json': {
+        name: 'wildcard-with-block',
+        type: 'module',
+        exports: {
+          '.': './index.js',
+          './*': './*.js',
+          './internal': null,
+        },
+      },
+      'node_modules/wildcard-with-block/index.js': 'export const ok = 1;\n',
+      'node_modules/wildcard-with-block/internal.js': 'export const secret = 2;\n',
+
+      // 8. Multi-level ancestor node_modules walking:
+      //    ancestor-a -> ancestor-a/node_modules/@grp/ancestor-b -> ancestor-a/node_modules/ancestor-c
+      'node_modules/ancestor-a/package.json': {
+        name: 'ancestor-a',
+        type: 'module',
+        main: './index.js',
+        dependencies: { '@grp/ancestor-b': '1.0.0' },
+      },
+      'node_modules/ancestor-a/index.js': 'export const a = 1;\n',
+      'node_modules/ancestor-a/node_modules/@grp/ancestor-b/package.json': {
+        name: '@grp/ancestor-b',
+        type: 'module',
+        main: './index.js',
+        dependencies: { 'ancestor-c': '1.0.0' },
+      },
+      'node_modules/ancestor-a/node_modules/@grp/ancestor-b/index.js': 'export const b = 2;\n',
+      'node_modules/ancestor-a/node_modules/ancestor-c/package.json': {
+        name: 'ancestor-c',
+        type: 'module',
+        main: './index.js',
+      },
+      'node_modules/ancestor-a/node_modules/ancestor-c/index.js': 'export const c = 3;\n',
+    });
+
+    try {
+      const res = discoverNpmImports(fx.dir);
+      // 1. .cjs fallback -> .mjs
+      assert.equal(res.imports['cjs-browser-fallback'], '/__npm/cjs-browser-fallback/dist/esm.mjs');
+      // 2 & 3. default/string .js without type:"module" rejected
+      assert.equal(res.imports['default-js-cjs'], undefined);
+      assert.equal(res.imports['string-exports-cjs'], undefined);
+      assert.ok(res.warnings.some((w) => w.includes('default-js-cjs') && /CommonJS/i.test(w)));
+      assert.ok(res.warnings.some((w) => w.includes('string-exports-cjs') && /CommonJS/i.test(w)));
+      // 4. Object.keys order
+      assert.equal(res.imports['order-import-first'], '/__npm/order-import-first/first-import.js');
+      // 5. Top-level string browser remapping
+      assert.equal(res.imports['browser-string-pkg'], '/__npm/browser-string-pkg/dist/browser.mjs');
+      assert.equal(res.imports['browser-string-pkg/'], '/__npm/browser-string-pkg/');
+      // 6 & 7. Exports encapsulation
+      assert.equal(res.imports['encapsulated-pkg'], '/__npm/encapsulated-pkg/index.js');
+      assert.equal(res.imports['encapsulated-pkg/public'], '/__npm/encapsulated-pkg/public.js');
+      assert.equal(res.imports['encapsulated-pkg/internal'], undefined);
+      assert.equal(res.imports['encapsulated-pkg/'], undefined);
+      assert.equal(res.imports['wildcard-with-block'], '/__npm/wildcard-with-block/index.js');
+      assert.equal(res.imports['wildcard-with-block/internal'], undefined);
+      assert.equal(res.imports['wildcard-with-block/'], undefined);
+      // 8. Ancestor node_modules resolution
+      assert.equal(res.imports['ancestor-a'], '/__npm/ancestor-a/index.js');
+      assert.equal(res.imports['@grp/ancestor-b'], '/__npm/@grp/ancestor-b/index.js');
+      assert.equal(res.imports['ancestor-c'], '/__npm/ancestor-c/index.js');
+      assert.equal(
+        resolveNpmRequest('/__npm/ancestor-c/index.js', fx.dir, res.packageDirs),
+        fs.realpathSync(path.join(fx.dir, 'node_modules/ancestor-a/node_modules/ancestor-c/index.js')),
+      );
     } finally {
       fx.cleanup();
     }

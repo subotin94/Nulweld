@@ -416,11 +416,19 @@ export class RcMenu extends Component {
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 this.pendingFocus = 'first';
-                this.open.value = true;
+                if (isOpen) {
+                  this._applyPendingFocus();
+                } else {
+                  this.open.value = true;
+                }
               } else if (e.key === 'ArrowUp') {
                 e.preventDefault();
                 this.pendingFocus = 'last';
-                this.open.value = true;
+                if (isOpen) {
+                  this._applyPendingFocus();
+                } else {
+                  this.open.value = true;
+                }
               } else if (e.key === 'Escape' && isOpen) {
                 e.preventDefault();
                 this.closeMenu(true);

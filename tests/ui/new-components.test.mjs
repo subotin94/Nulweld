@@ -1052,3 +1052,415 @@ test('UI A11y regressions: RcSelect shrinking options, RcAutocomplete loading En
     render(null, root);
   });
 });
+
+test('RcInfiniteScroll: rejected onLoadMore prevents retry storm, invokes onError, and loading true->false triggers recheck', async () => {
+  await withMockBrowser(async ({ root }) => {
+    const prevIO = globalThis.IntersectionObserver;
+    const observers = [];
+    globalThis.IntersectionObserver = class MockIO {
+      constructor(cb, opts) {
+        this.cb = cb;
+        this.opts = opts;
+        this.observeCount = 0;
+        this.unobserveCount = 0;
+        observers.push(this);
+      }
+      observe() {
+        this.observeCount++;
+      }
+      unobserve() {
+        this.unobserveCount++;
+      }
+      disconnect() {}
+    };
+
+    try {
+      // 1. Rejected onLoadMore must NOT loop/recheck and must notify onError
+      const errors = [];
+      let calls = 0;
+      const loadingSig = signal(false);
+      const boom = new Error('network down');
+
+      render(
+        h(
+          RcInfiniteScroll,
+          {
+            hasMore: true,
+            loading: loadingSig,
+            onLoadMore: () => {
+              calls++;
+              loadingSig.value = true;
+              return Promise.reject(boom);
+            },
+            onError: (err) => {
+              errors.push(err);
+              loadingSig.value = false;
+            },
+          },
+          h('div', null, 'Row'),
+        ),
+        root,
+      );
+
+      const obs = observers[0];
+      assert.equal(obs.observeCount, 1);
+      obs.cb([{ isIntersecting: true }]);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(calls, 1, 'rejected onLoadMore must not trigger infinite retry storm');
+      assert.equal(obs.unobserveCount, 0, 'rejected onLoadMore must not invoke recheck()');
+      assert.deepEqual(errors, [boom]);
+      render(null, root);
+
+      // 2. Successful sync load that toggles loading true -> false triggers recheck() when loading completes
+      observers.length = 0;
+      let load2Calls = 0;
+      const loading2 = signal(false);
+      render(
+        h(
+          RcInfiniteScroll,
+          {
+            hasMore: true,
+            loading: loading2,
+            onLoadMore: () => {
+              load2Calls++;
+              loading2.value = true;
+            },
+          },
+          h('div', null, 'Row'),
+        ),
+        root,
+      );
+      const obs2 = observers[0];
+      obs2.cb([{ isIntersecting: true }]);
+      assert.equal(load2Calls, 1);
+      await Promise.resolve();
+      await Promise.resolve();
+      // While still loading, recheck did not re-observe
+      assert.equal(obs2.unobserveCount, 0);
+      // Transitioning loading true -> false invokes recheck (unobserve + observe)
+      loading2.value = false;
+      assert.equal(obs2.unobserveCount, 1, 'loading true->false must trigger recheck()');
+      assert.equal(obs2.observeCount, 2);
+      render(null, root);
+    } finally {
+      if (prevIO === undefined) delete globalThis.IntersectionObserver;
+      else globalThis.IntersectionObserver = prevIO;
+    }
+  });
+});
+
+test('RcTree: handles cyclic node graphs and null entries safely, and marks visual checkbox aria-hidden="true"', async () => {
+  await withMockBrowser(({ root }) => {
+    const nodeA = { id: 'a', label: 'Node A', children: [] };
+    const nodeB = { id: 'b', label: 'Node B', disabled: false, children: [nodeA, null] };
+    nodeA.children.push(nodeB, nodeA, null, undefined);
+
+    const cyclicNodes = [null, nodeA];
+    const ssr = renderToString(
+      h(RcTree, {
+        nodes: cyclicNodes,
+        defaultExpandedIds: ['a', 'b'],
+        checkable: true,
+      }),
+    );
+    assert.ok(ssr.includes('Node A'));
+    assert.ok(ssr.includes('Node B'));
+
+    // Interactive render + ArrowLeft cycle guard + aria-hidden visual checkbox
+    render(
+      h(RcTree, {
+        nodes: cyclicNodes,
+        defaultExpandedIds: ['a', 'b'],
+        checkable: true,
+      }),
+      root,
+    );
+
+    const treeItems = root.querySelectorAll('[role="treeitem"]');
+    assert.equal(treeItems.length, 2, 'cyclic descendants and null nodes must be skipped cleanly');
+    const rowB = root.querySelector('[data-tree-node-id="b"]');
+    assert.ok(rowB);
+    // First ArrowLeft collapses expanded nodeB; second ArrowLeft moves focus to ancestor nodeA
+    rowB.dispatchEvent({ type: 'keydown', key: 'ArrowLeft' });
+    rowB.dispatchEvent({ type: 'keydown', key: 'ArrowLeft' });
+    assert.equal(globalThis.document.activeElement, root.querySelector('[data-tree-node-id="a"]'));
+
+    const rcCheckboxes = root.querySelectorAll('rc-checkbox');
+    assert.equal(rcCheckboxes.length, 2);
+    for (const cb of rcCheckboxes) {
+      assert.equal(cb.getAttribute('aria-hidden'), 'true');
+      const input = cb.querySelector('input[type="checkbox"]');
+      assert.equal(input.getAttribute('aria-hidden'), 'true');
+      assert.equal(input.getAttribute('tabindex'), '-1');
+    }
+    render(null, root);
+  });
+});
+
+test('RcAutocomplete: controlled typing preserves user input when matching option value, and clears debounce timer on select/Escape/outside-click', async () => {
+  await withMockBrowser(async ({ root, document }) => {
+    const val = signal('');
+    const searches = [];
+    const options = [
+      { value: 'ca', label: 'Canada' },
+      { value: 'cam', label: 'Cameroon' },
+      { value: 'us', label: 'United States' },
+    ];
+
+    render(
+      h(RcAutocomplete, {
+        value: val,
+        options,
+        debounceMs: 30,
+        onInput: (q) => {
+          val.value = q;
+        },
+        onSearch: (q) => searches.push(q),
+      }),
+      root,
+    );
+
+    const input = root.querySelector('input.rc-input');
+    input.dispatchEvent({ type: 'focus' });
+
+    // Typing 'ca' matches option value 'ca' — must NOT overwrite input with 'Canada'
+    input.value = 'ca';
+    input.dispatchEvent({ type: 'input', target: input });
+    assert.equal(input.value, 'ca', 'controlled typing must not be overwritten by matching option label');
+
+    // Selecting option immediately cancels pending debounced search
+    const firstOpt = root.querySelector('.rc-select-option');
+    assert.ok(firstOpt);
+    firstOpt.dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(searches, [], 'selectOption() must cancel pending debounce timer');
+
+    // True external value update displays matching option label
+    val.value = 'us';
+    assert.equal(input.value, 'United States');
+
+    // Escape cancels pending debounce timer
+    input.value = 'can';
+    input.dispatchEvent({ type: 'input', target: input });
+    input.dispatchEvent({ type: 'keydown', key: 'Escape' });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(searches, [], 'Escape must cancel pending debounce timer');
+
+    // Outside mousedown cancels pending debounce timer
+    input.value = 'ca';
+    input.dispatchEvent({ type: 'input', target: input });
+    document.dispatchEvent({ type: 'mousedown', target: document.body });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(searches, [], 'outside mousedown must cancel pending debounce timer');
+
+    render(null, root);
+  });
+});
+
+test('RcDatepicker: enforces time/datetime min/max, proper ARIA grid rows, forwards aria/required, and clamps overlay to right edge', async () => {
+  await withMockBrowser(({ root }, win) => {
+    // 1. mode="time" min/max enforcement (typed + spinner)
+    const timeSig = signal('10:00');
+    render(
+      h(RcDatepicker, {
+        mode: 'time',
+        value: timeSig,
+        min: '09:00',
+        max: '17:30',
+        onChange: (iso) => {
+          timeSig.value = iso;
+        },
+      }),
+      root,
+    );
+    const timeInput = root.querySelector('.rc-datepicker-trigger-input');
+    timeInput.value = '08:30';
+    timeInput.dispatchEvent({ type: 'input', target: timeInput });
+    timeInput.dispatchEvent({ type: 'keydown', key: 'Enter', target: timeInput });
+    assert.equal(timeSig.value, '10:00', 'time below min must be rejected');
+
+    timeInput.value = '18:00';
+    timeInput.dispatchEvent({ type: 'input', target: timeInput });
+    timeInput.dispatchEvent({ type: 'keydown', key: 'Enter', target: timeInput });
+    assert.equal(timeSig.value, '10:00', 'time above max must be rejected');
+
+    timeInput.value = '17:30';
+    timeInput.dispatchEvent({ type: 'input', target: timeInput });
+    timeInput.dispatchEvent({ type: 'keydown', key: 'Enter', target: timeInput });
+    assert.equal(timeSig.value, '17:30', 'time at exact max must be accepted');
+
+    // Spinner increment beyond max is rejected and input resets
+    root.querySelector('.rc-datepicker-trigger').dispatchEvent({ type: 'click' });
+    root.querySelector('[aria-label="Increase hour"]').dispatchEvent({ type: 'click' });
+    assert.equal(timeSig.value, '17:30');
+    const hourSpin = root.querySelector('[aria-label="Hour"]');
+    hourSpin.value = '05';
+    hourSpin.dispatchEvent({ type: 'change', target: hourSpin });
+    assert.equal(timeSig.value, '17:30');
+    assert.equal(hourSpin.value, '17');
+    render(null, root);
+
+    // 2. mode="datetime" boundary day timestamp comparison
+    const dtSig = signal('2026-05-12T12:00');
+    render(
+      h(RcDatepicker, {
+        mode: 'datetime',
+        value: dtSig,
+        min: '2026-05-10T09:30',
+        max: '2026-05-20T17:00',
+        onChange: (iso) => {
+          dtSig.value = iso;
+        },
+      }),
+      root,
+    );
+    const dtInput = root.querySelector('.rc-datepicker-trigger-input');
+    dtInput.value = '2026-05-10 08:00';
+    dtInput.dispatchEvent({ type: 'input', target: dtInput });
+    dtInput.dispatchEvent({ type: 'keydown', key: 'Enter', target: dtInput });
+    assert.equal(dtSig.value, '2026-05-12T12:00', 'datetime before min timestamp on boundary day must be rejected');
+
+    dtInput.value = '2026-05-20 18:00';
+    dtInput.dispatchEvent({ type: 'input', target: dtInput });
+    dtInput.dispatchEvent({ type: 'keydown', key: 'Enter', target: dtInput });
+    assert.equal(dtSig.value, '2026-05-12T12:00', 'datetime after max timestamp on boundary day must be rejected');
+
+    dtInput.value = '2026-05-10 09:30';
+    dtInput.dispatchEvent({ type: 'input', target: dtInput });
+    dtInput.dispatchEvent({ type: 'keydown', key: 'Enter', target: dtInput });
+    assert.equal(dtSig.value, '2026-05-10T09:30');
+    render(null, root);
+
+    // 3. ARIA grid ownership (days, months, years), aria/required forwarding, and right-edge overlay clamping
+    win.innerWidth = 1280;
+    render(
+      h(RcDatepicker, {
+        value: '2026-05-15',
+        required: true,
+        'aria-label': 'Delivery date',
+        'aria-describedby': 'delivery-hint',
+      }),
+      root,
+    );
+    const host = root.querySelector('rc-datepicker');
+    const combobox = root.querySelector('input[role="combobox"]');
+    assert.equal(host.getAttribute('aria-label'), null, 'aria-label must not stay on <rc-datepicker>');
+    assert.equal(host.getAttribute('required'), null, 'required must not stay on <rc-datepicker>');
+    assert.equal(combobox.getAttribute('aria-label'), 'Delivery date');
+    assert.equal(combobox.getAttribute('aria-describedby'), 'delivery-hint');
+    assert.equal(combobox.hasAttribute('required'), true);
+
+    // Position trigger near right edge of 1280px viewport -> panel left clamped to 1280 - 256 - 4 = 1020px
+    const trigger = root.querySelector('.rc-datepicker-trigger');
+    trigger.getBoundingClientRect = () => ({ top: 100, bottom: 140, left: 1150, right: 1270, width: 120, height: 40 });
+    trigger.dispatchEvent({ type: 'click' });
+    const panel = root.querySelector('.rc-datepicker-panel');
+    assert.equal(panel.style.getPropertyValue('left'), '1020px', 'datepicker fixed overlay must clamp to viewport right edge');
+
+    // Single role="grid" owns 1 weekday row + 6 week rows = 7 rows
+    const grid = panel.querySelector('[role="grid"]');
+    assert.ok(grid);
+    const dayRows = grid.querySelectorAll('[role="row"]');
+    assert.equal(dayRows.length, 7, 'days grid must contain 1 weekday header row + 6 week rows');
+    assert.equal(dayRows[0].querySelectorAll('[role="columnheader"]').length, 7);
+    for (let w = 1; w <= 6; w++) {
+      assert.equal(dayRows[w].querySelectorAll('[role="gridcell"]').length, 7);
+    }
+
+    // Months view: 3 rows x 4 gridcells
+    root.querySelector('.rc-datepicker-month-label').dispatchEvent({ type: 'click' });
+    const monthGrid = panel.querySelector('.rc-datepicker-month-grid');
+    assert.equal(monthGrid.querySelectorAll('[role="row"]').length, 3);
+    assert.equal(monthGrid.querySelectorAll('[role="gridcell"]').length, 12);
+
+    // Years view: 3 rows x 4 gridcells
+    root.querySelector('.rc-datepicker-month-label').dispatchEvent({ type: 'click' });
+    const yearGrid = panel.querySelector('.rc-datepicker-year-grid');
+    assert.equal(yearGrid.querySelectorAll('[role="row"]').length, 3);
+    assert.equal(yearGrid.querySelectorAll('[role="gridcell"]').length, 12);
+
+    render(null, root);
+  });
+});
+
+test('RcVirtualScroll: fixes partial-row endIndex off-by-one, validates itemHeight, and emits listitem ARIA attributes', async () => {
+  await withMockBrowser(({ root }) => {
+    const items = Array.from({ length: 50 }, (_, i) => `Row-${i}`);
+    const ranges = [];
+    render(
+      h(RcVirtualScroll, {
+        items,
+        itemHeight: 40,
+        height: 200,
+        overscan: 0,
+        onRangeChange: (r) => ranges.push(r),
+        renderItem: (item) => h('span', { class: 'vs-item' }, item),
+      }),
+      root,
+    );
+
+    // Scroll by half a row (20px): viewport [20, 220) overlaps rows 0..5 -> endIndex must be 6, NOT 5
+    const inner = root.querySelector('.rc-virtual-scroll-inner');
+    inner.scrollTop = 20;
+    inner.dispatchEvent({ type: 'scroll', currentTarget: inner });
+    assert.deepEqual(ranges.at(-1), { startIndex: 0, endIndex: 6, total: 50 });
+
+    const spacer = root.querySelector('.rc-virtual-scroll-spacer');
+    const content = root.querySelector('.rc-virtual-scroll-content');
+    assert.equal(spacer.getAttribute('role'), 'none');
+    assert.equal(content.getAttribute('role'), 'none');
+
+    const listItems = root.querySelectorAll('[role="listitem"]');
+    assert.equal(listItems.length, 6);
+    assert.equal(listItems[0].getAttribute('aria-setsize'), '50');
+    assert.equal(listItems[0].getAttribute('aria-posinset'), '1');
+    assert.equal(listItems[5].getAttribute('aria-posinset'), '6');
+    render(null, root);
+
+    // Invalid itemHeight (Infinity / negative) safely falls back to 36px
+    const infHtml = renderToString(
+      h(RcVirtualScroll, {
+        items: ['A', 'B'],
+        itemHeight: Infinity,
+        height: 200,
+        renderItem: (x) => h('span', null, x),
+      }),
+    );
+    assert.match(infHtml, /height:\s*72px/);
+    assert.match(infHtml, /height:\s*36px/);
+  });
+});
+
+test('RcFileUpload: strips MIME parameters in accept matching', async () => {
+  await withMockBrowser(({ root }) => {
+    const added = [];
+    const errors = [];
+    render(
+      h(RcFileUpload, {
+        accept: 'text/csv, application/json; charset=UTF-8',
+        onFilesAdded: (list) => added.push(...list),
+        onError: (errs) => errors.push(...errs),
+      }),
+      root,
+    );
+
+    const zone = root.querySelector('.rc-file-upload-zone');
+    zone.dispatchEvent({
+      type: 'drop',
+      dataTransfer: {
+        files: [
+          { name: 'report.txt', size: 128, type: 'text/csv; charset=utf-8' },
+          { name: 'payload.bin', size: 64, type: 'application/json; charset=utf-8' },
+          { name: 'denied.bin', size: 32, type: 'application/octet-stream' },
+        ],
+      },
+    });
+
+    assert.deepEqual(
+      added.map((f) => f.name),
+      ['report.txt', 'payload.bin'],
+    );
+    assert.equal(errors.length, 1);
+    render(null, root);
+  });
+});

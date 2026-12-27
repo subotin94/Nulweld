@@ -69,8 +69,9 @@ function lookupPath(obj, path) {
  */
 function interpolate(template, params) {
   if (!params || typeof params !== 'object') return template;
-  return template.replace(/{{\s*([^{}]+?)\s*}}|{\s*([^{}]+?)\s*}/g, (match, doubleKey, singleKey) => {
+  return template.replace(/{{([^{}]+)}}|{([^{}]+)}/g, (match, doubleKey, singleKey) => {
     const rawKey = (doubleKey ?? singleKey).trim();
+    if (!rawKey) return match;
     const val = lookupPath(params, rawKey);
     return val === undefined || val === null ? match : String(val);
   });
@@ -129,28 +130,67 @@ export function createI18n({ locale: initialLocale, fallbackLocale = 'en', messa
   const locale = signal(String(initialLocale || fallbackLocale || 'en'));
   const catalogVersion = signal(0);
 
-  /** @type {Map<string, Intl.NumberFormat>} */
+  /** @type {Map<string, Intl.NumberFormat | null>} */
   const numberFormatCache = new Map();
-  /** @type {Map<string, Intl.DateTimeFormat>} */
+  /** @type {Map<string, Intl.DateTimeFormat | null>} */
   const dateFormatCache = new Map();
 
+  function serializeFormatOpts(opts) {
+    if (!opts) return '';
+    try {
+      return JSON.stringify(opts);
+    } catch {
+      return '';
+    }
+  }
+
+  function getLocaleCandidates(loc) {
+    const candidates = [];
+    if (loc) candidates.push(loc);
+    if (fallbackLocale && !candidates.includes(fallbackLocale)) candidates.push(fallbackLocale);
+    if (!candidates.includes('en')) candidates.push('en');
+    return candidates;
+  }
+
   function getNumberFormatter(loc, opts) {
-    const key = loc + '|' + (opts ? JSON.stringify(opts) : '');
-    let fmt = numberFormatCache.get(key);
-    if (!fmt) {
+    const key = loc + '|' + serializeFormatOpts(opts);
+    if (numberFormatCache.has(key)) {
+      return numberFormatCache.get(key) ?? null;
+    }
+    /** @type {Intl.NumberFormat | null} */
+    let fmt = null;
+    for (const candidate of getLocaleCandidates(loc)) {
+      try {
+        fmt = new Intl.NumberFormat(candidate, opts);
+        break;
+      } catch {
+        // try next fallback locale
+      }
+    }
+    if (fmt) {
       if (numberFormatCache.size >= 64) numberFormatCache.clear();
-      fmt = new Intl.NumberFormat(loc, opts);
       numberFormatCache.set(key, fmt);
     }
     return fmt;
   }
 
   function getDateFormatter(loc, opts) {
-    const key = loc + '|' + (opts ? JSON.stringify(opts) : '');
-    let fmt = dateFormatCache.get(key);
-    if (!fmt) {
+    const key = loc + '|' + serializeFormatOpts(opts);
+    if (dateFormatCache.has(key)) {
+      return dateFormatCache.get(key) ?? null;
+    }
+    /** @type {Intl.DateTimeFormat | null} */
+    let fmt = null;
+    for (const candidate of getLocaleCandidates(loc)) {
+      try {
+        fmt = new Intl.DateTimeFormat(candidate, opts);
+        break;
+      } catch {
+        // try next fallback locale
+      }
+    }
+    if (fmt) {
       if (dateFormatCache.size >= 64) dateFormatCache.clear();
-      fmt = new Intl.DateTimeFormat(loc, opts);
       dateFormatCache.set(key, fmt);
     }
     return fmt;
@@ -216,7 +256,13 @@ export function createI18n({ locale: initialLocale, fallbackLocale = 'en', messa
    * @returns {string}
    */
   function formatNumber(val, opts) {
-    return getNumberFormatter(locale.value, opts).format(val);
+    const fmt = getNumberFormatter(locale.value, opts);
+    if (!fmt) return String(val);
+    try {
+      return fmt.format(val);
+    } catch {
+      return String(val);
+    }
   }
 
   /**
@@ -227,11 +273,21 @@ export function createI18n({ locale: initialLocale, fallbackLocale = 'en', messa
    * @returns {string}
    */
   function formatCurrency(val, currency, opts) {
-    return getNumberFormatter(locale.value, {
+    const fmt = getNumberFormatter(locale.value, {
       style: 'currency',
       currency,
       ...opts,
-    }).format(val);
+    });
+    if (!fmt) {
+      const cur = currency !== undefined && currency !== null ? String(currency) : '';
+      return cur ? `${val} ${cur}` : String(val);
+    }
+    try {
+      return fmt.format(val);
+    } catch {
+      const cur = currency !== undefined && currency !== null ? String(currency) : '';
+      return cur ? `${val} ${cur}` : String(val);
+    }
   }
 
   /**
@@ -241,8 +297,20 @@ export function createI18n({ locale: initialLocale, fallbackLocale = 'en', messa
    * @returns {string}
    */
   function formatDate(date, opts) {
+    const loc = locale.value;
     const d = date instanceof Date ? date : new Date(date);
-    return getDateFormatter(locale.value, opts).format(d);
+    if (Number.isNaN(d.getTime())) {
+      return '';
+    }
+    const fmt = getDateFormatter(loc, opts);
+    if (!fmt) {
+      return d.toISOString();
+    }
+    try {
+      return fmt.format(d);
+    } catch {
+      return d.toISOString();
+    }
   }
 
   const i18n = {

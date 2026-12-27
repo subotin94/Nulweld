@@ -122,7 +122,7 @@ export interface AdminPageConfig {
   icon?: string;
   description?: string;
   component: string;
-  permission?: (ctx: ExecutionContext) => boolean | Promise<boolean>;
+  permission?: AdminPermissionCheck;
 }
 
 export interface AdminAuditEntry {
@@ -157,6 +157,8 @@ export interface AdminModuleOptions {
   maxPageSize?: number;
   maxPage?: number;
   maxBulkIds?: number;
+  allowedOrigins?: string[];
+  trustProxy?: boolean;
   imports?: any[];
   global?: boolean;
 }
@@ -173,6 +175,7 @@ export interface NormalizedAdminResource {
   description: string;
   pkCol: any;
   deletedAtCol: any | null;
+  deletedAtHidden: boolean;
   versionCol: any | null;
   softDelete: boolean;
   versioned: boolean;
@@ -191,6 +194,7 @@ export interface NormalizedAdminResource {
   defaultSort: { field: string; dir: 'ASC' | 'DESC' };
   fields: Record<string, any>;
   permissions: AdminResourcePermissions;
+  hasPermissionsConfig: boolean;
   hooks: AdminResourceHooks;
   actions: Array<any>;
   actionsById: Map<string, any>;
@@ -326,7 +330,10 @@ export declare function assertAdminAuthConfig(options: {
   allowUnauthenticatedDevOnly?: boolean;
 }): void;
 
-export declare function assertAdminMutationCsrf(ctx: ExecutionContext): void;
+export declare function assertAdminMutationCsrf(
+  ctx: ExecutionContext,
+  options?: { allowedOrigins?: string[]; trustProxy?: boolean }
+): void;
 
 export declare function assertSafeSlug(value: string, label?: string): string;
 export declare function assertSafeComponentUrl(rawUrl: string, label?: string): string;
@@ -353,6 +360,8 @@ export declare class AdminService {
   readonly title: string;
   readonly defaultPageSize: number;
   readonly maxPageSize: number;
+  readonly maxPage: number;
+  readonly maxBulkIds: number;
   readonly resources: NormalizedAdminResource[];
   readonly resourcesBySlug: Map<string, NormalizedAdminResource>;
   readonly pages: Array<any>;

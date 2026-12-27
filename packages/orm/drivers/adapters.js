@@ -39,10 +39,21 @@ export function adaptPgPool(pool, options = {}) {
 
   /** @param {any} client */
   function wrapClient(client) {
+    const onClientError = () => {
+      conn._broken = true;
+    };
     const conn = {
       _released: false,
       _inTransaction: false,
+      _broken: false,
       _rawClient: client,
+      _detachErrorListener() {
+        if (typeof client.removeListener === 'function') {
+          client.removeListener('error', onClientError);
+        } else if (typeof client.off === 'function') {
+          client.off('error', onClientError);
+        }
+      },
       _assertActive() {
         if (this._released) {
           throw new Error('Cannot use a PostgreSQL connection after it has been released');
@@ -80,6 +91,9 @@ export function adaptPgPool(pool, options = {}) {
         this._assertActive();
         try {
           await client.query('ROLLBACK');
+        } catch (err) {
+          this._broken = true;
+          throw err;
         } finally {
           this._inTransaction = false;
         }
@@ -97,9 +111,12 @@ export function adaptPgPool(pool, options = {}) {
         await client.query(`ROLLBACK TO SAVEPOINT ${dialect.quoteIdent(assertSafeIdentifier(name))}`);
       },
       async [Symbol.asyncDispose]() {
-        driver.releaseConnection(this);
+        return driver.releaseConnection(this);
       },
     };
+    if (typeof client.on === 'function') {
+      client.on('error', onClientError);
+    }
     return conn;
   }
 
@@ -138,16 +155,40 @@ export function adaptPgPool(pool, options = {}) {
       if (!conn || conn._released) return;
       conn._released = true;
       const raw = conn._rawClient;
-      if (!raw || typeof raw.release !== 'function') return;
+      const detach = () => {
+        if (typeof conn._detachErrorListener === 'function') {
+          conn._detachErrorListener();
+        }
+      };
+      if (!raw || typeof raw.release !== 'function') {
+        detach();
+        return;
+      }
+      if (conn._broken) {
+        conn._inTransaction = false;
+        detach();
+        raw.release(true);
+        return;
+      }
       if (conn._inTransaction) {
         conn._inTransaction = false;
         return Promise.resolve()
           .then(() => raw.query('ROLLBACK'))
           .then(
-            () => raw.release(),
-            () => raw.release(true)
+            () => {
+              const broken = Boolean(conn._broken);
+              detach();
+              if (broken) raw.release(true);
+              else raw.release();
+            },
+            () => {
+              conn._broken = true;
+              detach();
+              raw.release(true);
+            }
           );
       }
+      detach();
       raw.release();
     },
     async ping() {
@@ -184,7 +225,14 @@ export function adaptMysql2Pool(pool, options = {}) {
    * @param {unknown[]} params
    */
   async function runOn(target, sql, params) {
-    const fn = typeof target.execute === 'function' ? target.execute.bind(target) : target.query.bind(target);
+    const hasParams = Array.isArray(params) && params.length > 0;
+    const fn = hasParams
+      ? typeof target.execute === 'function'
+        ? target.execute.bind(target)
+        : target.query.bind(target)
+      : typeof target.query === 'function'
+        ? target.query.bind(target)
+        : target.execute.bind(target);
     const [result, fields] = await fn(sql, params);
     if (Array.isArray(result)) {
       return { rows: result, rowCount: result.length, fields };
@@ -199,10 +247,21 @@ export function adaptMysql2Pool(pool, options = {}) {
 
   /** @param {any} conn */
   function wrapConn(conn) {
+    const onConnError = () => {
+      wrapped._broken = true;
+    };
     const wrapped = {
       _released: false,
       _inTransaction: false,
+      _broken: false,
       _rawConn: conn,
+      _detachErrorListener() {
+        if (typeof conn.removeListener === 'function') {
+          conn.removeListener('error', onConnError);
+        } else if (typeof conn.off === 'function') {
+          conn.off('error', onConnError);
+        }
+      },
       _assertActive() {
         if (this._released) {
           throw new Error('Cannot use a MySQL connection after it has been released');
@@ -248,6 +307,9 @@ export function adaptMysql2Pool(pool, options = {}) {
           } else {
             await conn.query('ROLLBACK');
           }
+        } catch (err) {
+          this._broken = true;
+          throw err;
         } finally {
           this._inTransaction = false;
         }
@@ -265,9 +327,12 @@ export function adaptMysql2Pool(pool, options = {}) {
         await conn.query(`ROLLBACK TO SAVEPOINT ${dialect.quoteIdent(assertSafeIdentifier(name))}`);
       },
       async [Symbol.asyncDispose]() {
-        driver.releaseConnection(this);
+        return driver.releaseConnection(this);
       },
     };
+    if (typeof conn.on === 'function') {
+      conn.on('error', onConnError);
+    }
     return wrapped;
   }
 
@@ -299,7 +364,25 @@ export function adaptMysql2Pool(pool, options = {}) {
       if (!conn || conn._released) return;
       conn._released = true;
       const raw = conn._rawConn;
-      if (!raw || typeof raw.release !== 'function') return;
+      const detach = () => {
+        if (typeof conn._detachErrorListener === 'function') {
+          conn._detachErrorListener();
+        }
+      };
+      if (!raw || (typeof raw.release !== 'function' && typeof raw.destroy !== 'function')) {
+        detach();
+        return;
+      }
+      const destroyOrRelease = () => {
+        detach();
+        if (typeof raw.destroy === 'function') raw.destroy();
+        else if (typeof raw.release === 'function') raw.release();
+      };
+      if (conn._broken) {
+        conn._inTransaction = false;
+        destroyOrRelease();
+        return;
+      }
       if (conn._inTransaction) {
         conn._inTransaction = false;
         const doRollback = typeof raw.rollback === 'function'
@@ -308,13 +391,21 @@ export function adaptMysql2Pool(pool, options = {}) {
         return Promise.resolve()
           .then(doRollback)
           .then(
-            () => raw.release(),
             () => {
-              if (typeof raw.destroy === 'function') raw.destroy();
-              else raw.release();
+              if (conn._broken) {
+                destroyOrRelease();
+              } else {
+                detach();
+                raw.release();
+              }
+            },
+            () => {
+              conn._broken = true;
+              destroyOrRelease();
             }
           );
       }
+      detach();
       raw.release();
     },
     async ping() {

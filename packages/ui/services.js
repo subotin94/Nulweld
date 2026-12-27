@@ -205,8 +205,20 @@ export function createDialogService() {
 
   function closeAll() {
     const current = [...dialogs.peek()];
+    let firstError;
+    let hasError = false;
     for (const entry of current) {
-      entry.close(undefined);
+      try {
+        entry.close(undefined);
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+      }
+    }
+    if (hasError) {
+      throw firstError;
     }
   }
 

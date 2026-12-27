@@ -12,6 +12,7 @@ import {
   INJECT_META,
   PARAM_TYPES_META,
   getInjectMetadata,
+  getMeta,
   getOwnMeta,
   mergeClassMeta,
 } from './metadata.js';
@@ -292,6 +293,7 @@ export class RequestContext {
       pathname: initial.pathname,
       store: new Map(),
       requestScopedInstances: new Map(),
+      requestScopedPending: new Map(),
     };
     return requestContextStorage.run(contextState, fn);
   }
@@ -385,11 +387,21 @@ export function readClassInjectionSpec(TargetClass) {
   const anyClass = /** @type {any} */ (TargetClass);
   const injectMeta = getInjectMetadata(TargetClass);
   const staticInject = Array.isArray(anyClass.inject) ? anyClass.inject : [];
-  const metaParamTypes = getOwnMeta(TargetClass, PARAM_TYPES_META);
-  const compilerParamTypes = Array.isArray(anyClass.__nulweldParamTypes)
-    ? anyClass.__nulweldParamTypes
-    : [];
-  const paramTypes = Array.isArray(metaParamTypes) ? metaParamTypes : compilerParamTypes;
+  const ownMetaParamTypes = getOwnMeta(TargetClass, PARAM_TYPES_META);
+  const ownCompilerParamTypes =
+    Object.hasOwn(anyClass, '__nulweldParamTypes') && Array.isArray(anyClass.__nulweldParamTypes)
+      ? anyClass.__nulweldParamTypes
+      : null;
+  const inheritedMetaParamTypes = getMeta(TargetClass, PARAM_TYPES_META);
+  const paramTypes = Array.isArray(ownMetaParamTypes)
+    ? ownMetaParamTypes
+    : ownCompilerParamTypes !== null
+      ? ownCompilerParamTypes
+      : Array.isArray(inheritedMetaParamTypes)
+        ? inheritedMetaParamTypes
+        : Array.isArray(anyClass.__nulweldParamTypes)
+          ? anyClass.__nulweldParamTypes
+          : [];
 
   const explicitParamIndices = Object.keys(injectMeta.params).map((k) => Number(k));
   const maxLen = Math.max(
@@ -442,6 +454,9 @@ export function createForwardRefProxy(box) {
   return new Proxy(Object.create(null), {
     get(_t, prop, receiver) {
       if (!box.target) {
+        if (prop === 'then' || prop === Symbol.toStringTag) {
+          return undefined;
+        }
         throw new Error(`Circular forwardRef dependency accessed property "${String(prop)}" before initialization completed.`);
       }
       const val = Reflect.get(box.target, prop, box.target);

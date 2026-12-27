@@ -8,6 +8,7 @@ import {
   UserEntity,
   VIEWER_PERMISSIONS,
 } from './entities.ts';
+import { isProductionPosture } from './env.ts';
 
 export const DEMO_CREDENTIALS = Object.freeze({
   admin: Object.freeze({
@@ -108,8 +109,8 @@ export async function seedDemoDatabase(
   dataSource: DataSource,
   passwordService: PasswordService = new PasswordService(),
 ): Promise<SeedResult> {
-  if (process.env.NODE_ENV === 'production') {
-    throw new Error('seedDemoDatabase() is strictly disabled when NODE_ENV === "production".');
+  if (isProductionPosture()) {
+    throw new Error('seedDemoDatabase() is strictly disabled in production posture.');
   }
   const usersRepo = dataSource.getRepository(UserEntity);
   const customersRepo = dataSource.getRepository(CustomerEntity);

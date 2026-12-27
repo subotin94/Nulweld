@@ -88,9 +88,12 @@ function normalizeColumnKind(rawType) {
 export class ColumnBuilder {
   /**
    * @param {Record<string, any>} config
+   * @param {Iterable<string>} [explicitKeys]
    */
-  constructor(config) {
+  constructor(config, explicitKeys) {
     this[COLUMN_BUILDER_BRAND] = true;
+    /** @type {Set<string>} */
+    this._explicit = new Set(explicitKeys ?? []);
     /** @type {Record<string, any>} */
     this._config = {
       kind: 'text',
@@ -121,7 +124,9 @@ export class ColumnBuilder {
    * @returns {ColumnBuilder}
    */
   _clone(patch) {
-    return new ColumnBuilder({ ...this._config, ...patch });
+    const nextExplicit = new Set(this._explicit);
+    for (const k of Object.keys(patch)) nextExplicit.add(k);
+    return new ColumnBuilder({ ...this._config, ...patch }, nextExplicit);
   }
 
   primaryKey() {
@@ -259,6 +264,18 @@ function normalizeCascade(cascade) {
 }
 
 /**
+ * Checks whether a class constructor itself (not via prototype inheritance) carries ENTITY_META.
+ * @param {any} fn
+ * @returns {boolean}
+ */
+function hasOwnEntityMeta(fn) {
+  if (typeof fn !== 'function') return false;
+  if (Object.hasOwn(fn, ENTITY_META) && fn[ENTITY_META]) return true;
+  if (fn.prototype && Object.hasOwn(fn.prototype, ENTITY_META) && fn.prototype[ENTITY_META]) return true;
+  return false;
+}
+
+/**
  * Creates a RelationBuilder descriptor.
  * @param {'oneToOne' | 'manyToOne' | 'oneToMany' | 'manyToMany'} kind
  * @param {(() => any) | any} target
@@ -268,10 +285,11 @@ function makeRelation(kind, target, options = {}) {
   return Object.freeze({
     [RELATION_BUILDER_BRAND]: true,
     kind,
-    target: typeof target === 'function' && !target[ENTITY_META] && !target.prototype?.[ENTITY_META]
+    target: typeof target === 'function' && !hasOwnEntityMeta(target)
       ? target
       : () => target,
     foreignKey: options.foreignKey ?? options.joinColumn ?? null,
+    referencedColumnName: options.referencedColumnName ?? null,
     mappedBy: options.mappedBy ?? options.inverseSide ?? null,
     owner: options.owner,
     joinTable: options.joinTable ?? null,
@@ -417,6 +435,7 @@ function normalizeColumn(propertyName, raw, namingStrategy) {
     isVersion,
     isForeignKey: Boolean(cfg.isForeignKey),
     references: cfg.references ?? null,
+    nativeType: cfg.nativeType ?? undefined,
     comment: cfg.comment ?? undefined,
   };
 }
@@ -432,7 +451,7 @@ function normalizeRelation(propertyName, raw) {
   /** @type {'oneToOne' | 'manyToOne' | 'oneToMany' | 'manyToMany'} */
   const kind = kindRaw;
   const targetThunk =
-    typeof raw.target === 'function' && !raw.target[ENTITY_META] && !raw.target.prototype?.[ENTITY_META]
+    typeof raw.target === 'function' && !hasOwnEntityMeta(raw.target)
       ? raw.target
       : typeof raw.targetFn === 'function'
         ? raw.targetFn
@@ -446,7 +465,9 @@ function normalizeRelation(propertyName, raw) {
           ? Boolean(raw.owner)
           : !raw.mappedBy && !raw.inverseSide
         : kind === 'manyToMany'
-          ? Boolean(raw.joinTable) || (!raw.mappedBy && !raw.inverseSide)
+          ? raw.owner !== undefined
+            ? Boolean(raw.owner)
+            : Boolean(raw.joinTable) || (!raw.mappedBy && !raw.inverseSide)
           : false;
 
   return {
@@ -494,12 +515,13 @@ export class EntityMetadata {
     this.source = config.source ?? this;
     /** @type {'snake_case' | 'asis'} */
     this.namingStrategy = config.namingStrategy ?? 'snake_case';
+    this._hasExplicitNamingStrategy = Boolean(config.hasExplicitNamingStrategy);
     this._rawColumns = config.rawColumns || {};
     this._rawRelations = config.rawRelations || null;
     this._rawIndexes = config.rawIndexes || null;
 
     /** @type {Record<string, any>} */
-    this.columns = {};
+    this.columns = Object.create(null);
     /** @type {Map<string, any>} */
     this._byProp = new Map();
     /** @type {Map<string, any>} */
@@ -527,7 +549,7 @@ export class EntityMetadata {
    */
   get relations() {
     if (!this._relations) {
-      this._relations = {};
+      this._relations = Object.create(null);
       if (this._rawRelations) {
         const raw =
           typeof this._rawRelations === 'function'
@@ -535,6 +557,7 @@ export class EntityMetadata {
             : this._rawRelations;
         if (raw && typeof raw === 'object') {
           for (const [relProp, relDef] of Object.entries(raw)) {
+            assertSafeKey(relProp);
             this._relations[relProp] = normalizeRelation(relProp, relDef);
           }
         }
@@ -563,7 +586,9 @@ export class EntityMetadata {
             if (targetEntity) {
               targetMeta = resolveEntityMetadata(targetEntity, this.namingStrategy);
               const pks = targetMeta.getPrimaryColumns();
-              targetPk = (rel.referencedColumnName ? targetMeta.getColumn(rel.referencedColumnName) : null) ?? pks[0] ?? null;
+              targetPk = rel.referencedColumnName
+                ? targetMeta.getColumn(rel.referencedColumnName)
+                : (pks[0] ?? null);
             }
           } catch {
             // Target may not be resolvable yet if called prematurely (e.g. circular TDZ); will retry on next call
@@ -665,8 +690,13 @@ export class EntityMetadata {
           const colMeta = this.getColumn(c);
           return colMeta ? colMeta.columnName : (this.namingStrategy === 'asis' ? c : toSnakeCase(c));
         });
+        const prefix = idx.unique && idx.autoPrefix === 'uq' ? 'uq' : 'idx';
+        const resolvedName =
+          idx.name && !idx.autoName
+            ? idx.name
+            : `${prefix}_${this.table}_${columnNames.join('_')}`;
         return {
-          name: idx.name,
+          name: resolvedName,
           columns: cols.slice(),
           columnNames,
           unique: Boolean(idx.unique),
@@ -743,7 +773,8 @@ export class EntityMetadata {
    */
   resolveRelation(relName) {
     this.ensureRelationsFinalized();
-    const rel = this.relations[relName];
+    assertSafeKey(relName);
+    const rel = Object.hasOwn(this.relations, relName) ? this.relations[relName] : null;
     if (!rel) return null;
     const targetRaw = rel.targetThunk();
     const targetMeta = resolveEntityMetadata(targetRaw, this.namingStrategy);
@@ -751,7 +782,17 @@ export class EntityMetadata {
 
     if (rel.kind === 'manyToOne' || (rel.kind === 'oneToOne' && rel.isOwning)) {
       const fkCol = this.getColumn(rel.foreignKey);
-      const targetPk = targetMeta.getPrimaryColumn();
+      let targetPk;
+      if (rel.referencedColumnName) {
+        targetPk = targetMeta.getColumn(rel.referencedColumnName);
+        if (!targetPk) {
+          throw new Error(
+            `Referenced column "${rel.referencedColumnName}" not found on target entity "${targetMeta.name}" for relation "${this.name}.${relName}".`
+          );
+        }
+      } else {
+        targetPk = targetMeta.getPrimaryColumn();
+      }
       return {
         ...rel,
         targetMeta,
@@ -762,8 +803,10 @@ export class EntityMetadata {
 
     if (rel.kind === 'oneToMany' || (rel.kind === 'oneToOne' && !rel.isOwning)) {
       let inverseFkCol = null;
+      let inverseRel = null;
       if (rel.mappedBy) {
-        const inverseRel = targetMeta.relations[rel.mappedBy];
+        assertSafeKey(rel.mappedBy);
+        inverseRel = Object.hasOwn(targetMeta.relations, rel.mappedBy) ? targetMeta.relations[rel.mappedBy] : null;
         if (inverseRel && inverseRel.foreignKey) {
           inverseFkCol = targetMeta.getColumn(inverseRel.foreignKey);
         } else {
@@ -777,6 +820,7 @@ export class EntityMetadata {
             try {
               const candTarget = resolveEntityMetadata(cand.targetThunk(), this.namingStrategy);
               if (candTarget.table === this.table) {
+                inverseRel = cand;
                 inverseFkCol = targetMeta.getColumn(cand.foreignKey);
                 break;
               }
@@ -791,10 +835,22 @@ export class EntityMetadata {
           `Cannot resolve inverse foreign key for relation "${this.name}.${relName}" (mappedBy="${rel.mappedBy}").`
         );
       }
+      const refColName = inverseRel?.referencedColumnName ?? rel.referencedColumnName ?? null;
+      let sourcePk;
+      if (refColName) {
+        sourcePk = this.getColumn(refColName);
+        if (!sourcePk) {
+          throw new Error(
+            `Referenced column "${refColName}" not found on entity "${this.name}" for relation "${this.name}.${relName}".`
+          );
+        }
+      } else {
+        sourcePk = this.getPrimaryColumn();
+      }
       return {
         ...rel,
         targetMeta,
-        sourcePk: this.getPrimaryColumn(),
+        sourcePk,
         inverseFkCol,
       };
     }
@@ -827,10 +883,18 @@ export class EntityMetadata {
         }
       } else {
         // Inverse ManyToMany: locate owning side on targetMeta
-        const owningRel = rel.mappedBy ? targetMeta.relations[rel.mappedBy] : null;
+        const owningRel =
+          rel.mappedBy && Object.hasOwn(targetMeta.relations, rel.mappedBy)
+            ? targetMeta.relations[rel.mappedBy]
+            : null;
         if (!owningRel) {
           throw new Error(
             `Cannot resolve owning ManyToMany side for "${this.name}.${relName}" (mappedBy="${rel.mappedBy}").`
+          );
+        }
+        if (owningRel.kind !== 'manyToMany' || !owningRel.isOwning) {
+          throw new Error(
+            `Invalid ManyToMany configuration for "${this.name}.${relName}": target relation "${targetMeta.name}.${owningRel.propertyName}" is not an owning ManyToMany side (declare @JoinTable or joinTable on one side).`
           );
         }
         const owningResolved = targetMeta.resolveRelation(owningRel.propertyName);
@@ -967,6 +1031,7 @@ export function defineEntity(config) {
     rawRelations: config.relations ?? null,
     rawIndexes: config.indexes ?? null,
     namingStrategy: config.namingStrategy ?? 'snake_case',
+    hasExplicitNamingStrategy: config.namingStrategy !== undefined,
   });
 }
 
@@ -984,7 +1049,7 @@ function collectDecoratedMap(ctor, sym) {
     cur = Object.getPrototypeOf(cur);
   }
   /** @type {Record<string, any>} */
-  const merged = {};
+  const merged = Object.create(null);
   for (const fn of chain) {
     const proto = /** @type {any} */ (fn).prototype;
     const sources = [
@@ -1061,7 +1126,7 @@ export function resolveEntityMetadata(entityOrClass, namingStrategy = 'snake_cas
     throw new TypeError('resolveEntityMetadata() received null/undefined entity');
   }
   if (entityOrClass instanceof EntityMetadata) {
-    if (entityOrClass.namingStrategy === namingStrategy) {
+    if (entityOrClass._hasExplicitNamingStrategy || entityOrClass.namingStrategy === namingStrategy) {
       return entityOrClass;
     }
     let cache = normalizedEntityCache.get(entityOrClass);
@@ -1088,24 +1153,28 @@ export function resolveEntityMetadata(entityOrClass, namingStrategy = 'snake_cas
   }
 
   if (typeof entityOrClass === 'function') {
-    const rawMeta =
-      /** @type {any} */ (entityOrClass)[ENTITY_META] ??
-      /** @type {any} */ (entityOrClass).prototype?.[ENTITY_META];
+    const rawMeta = Object.hasOwn(entityOrClass, ENTITY_META)
+      ? /** @type {any} */ (entityOrClass)[ENTITY_META]
+      : entityOrClass.prototype && Object.hasOwn(entityOrClass.prototype, ENTITY_META)
+        ? /** @type {any} */ (entityOrClass).prototype[ENTITY_META]
+        : undefined;
     if (!rawMeta) {
       throw new TypeError(
         `Class "${entityOrClass.name || '(anonymous)'}" is not decorated with @Entity() (missing Symbol.for('nulweld.entity')).`
       );
     }
 
+    const entityOpts = typeof rawMeta === 'string' ? { table: rawMeta } : rawMeta;
+    const effectiveNamingStrategy = entityOpts.namingStrategy ?? namingStrategy;
+
     let cache = normalizedEntityCache.get(entityOrClass);
     if (!cache) {
       cache = new Map();
       normalizedEntityCache.set(entityOrClass, cache);
     }
-    const existing = cache.get(namingStrategy);
+    const existing = cache.get(effectiveNamingStrategy);
     if (existing) return existing;
 
-    const entityOpts = typeof rawMeta === 'string' ? { table: rawMeta } : rawMeta;
     const name = entityOpts.name || entityOrClass.name || 'Entity';
     const table = entityOpts.table || toSnakeCase(name);
     const rawColumns = collectDecoratedMap(entityOrClass, COLUMNS_META);
@@ -1120,10 +1189,11 @@ export function resolveEntityMetadata(entityOrClass, namingStrategy = 'snake_cas
       rawColumns,
       rawRelations,
       rawIndexes,
-      namingStrategy,
+      namingStrategy: effectiveNamingStrategy,
+      hasExplicitNamingStrategy: entityOpts.namingStrategy !== undefined,
       source: entityOrClass,
     });
-    cache.set(namingStrategy, meta);
+    cache.set(effectiveNamingStrategy, meta);
     return meta;
   }
 
@@ -1188,17 +1258,52 @@ export function serializeColumnValue(colDef, value, dialect) {
         }
       }
       return toIsoTimestamp(value);
-    case 'decimal':
+    case 'decimal': {
       if (typeof value === 'number') {
+        if (!Number.isFinite(value)) {
+          throw new RangeError(
+            `Cannot serialize non-finite number (${value}) for decimal column "${colDef.propertyName ?? colDef.columnName ?? 'decimal'}"`
+          );
+        }
         return value.toFixed(colDef.scale ?? 2);
       }
+      if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) {
+          throw new RangeError(
+            `Invalid decimal value "${value}" for column "${colDef.propertyName ?? colDef.columnName ?? 'decimal'}"`
+          );
+        }
+        return trimmed;
+      }
       return String(value);
+    }
     case 'bigint':
-      return typeof value === 'bigint' ? value : BigInt(/** @type {any} */ (value));
-    case 'int':
-      return Math.trunc(Number(value));
-    case 'float':
-      return Number(value);
+      if (typeof value === 'bigint') return value;
+      if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+        throw new RangeError(
+          `Cannot serialize non-safe integer (${value}) for bigint column "${colDef.propertyName ?? colDef.columnName ?? 'bigint'}"`
+        );
+      }
+      return BigInt(/** @type {any} */ (value));
+    case 'int': {
+      const num = Number(value);
+      if (!Number.isFinite(num)) {
+        throw new RangeError(
+          `Cannot serialize non-finite number (${value}) for int column "${colDef.propertyName ?? colDef.columnName ?? 'int'}"`
+        );
+      }
+      return Math.trunc(num);
+    }
+    case 'float': {
+      const num = Number(value);
+      if (!Number.isFinite(num)) {
+        throw new RangeError(
+          `Cannot serialize non-finite number (${value}) for float column "${colDef.propertyName ?? colDef.columnName ?? 'float'}"`
+        );
+      }
+      return num;
+    }
     case 'blob':
       if (Buffer.isBuffer(value) || value instanceof Uint8Array) return value;
       if (typeof value === 'string') return Buffer.from(value);
@@ -1209,11 +1314,35 @@ export function serializeColumnValue(colDef, value, dialect) {
 }
 
 /**
+ * Extracts column names from a query result's `fields` metadata that were already decoded from
+ * native PostgreSQL JSON/JSONB (OIDs 114/3802) or MySQL JSON (type 0xf5) by the wire driver,
+ * preventing double `JSON.parse()` on JSON string primitives like `"123"` or `"[1,2]"`.
+ * @param {Array<Record<string, any>> | undefined} fields
+ * @returns {Set<string> | null}
+ */
+export function extractDecodedJsonFields(fields) {
+  if (!Array.isArray(fields) || fields.length === 0) return null;
+  /** @type {Set<string> | null} */
+  let set = null;
+  for (const f of fields) {
+    if (!f || typeof f.name !== 'string') continue;
+    const pgOid = f.dataTypeOid ?? f.dataTypeID ?? f.type;
+    const myType = f.columnType ?? f.type;
+    if (pgOid === 114 || pgOid === 3802 || myType === 0xf5) {
+      if (!set) set = new Set();
+      set.add(f.name);
+    }
+  }
+  return set;
+}
+
+/**
  * Hydrates a raw SQL row value back into its typed JS representation.
  * @param {any} colDef
  * @param {unknown} rawValue
+ * @param {{ skipJsonParse?: boolean }} [opts]
  */
-export function hydrateColumnValue(colDef, rawValue) {
+export function hydrateColumnValue(colDef, rawValue, opts = {}) {
   if (rawValue === null || rawValue === undefined) return null;
   switch (colDef.kind) {
     case 'boolean':
@@ -1232,7 +1361,7 @@ export function hydrateColumnValue(colDef, rawValue) {
       }
       return String(rawValue);
     case 'json':
-      if (typeof rawValue === 'string') {
+      if (typeof rawValue === 'string' && !opts.skipJsonParse) {
         try {
           return JSON.parse(rawValue);
         } catch {
@@ -1307,22 +1436,28 @@ export function generateColumnDefault(colDef, now) {
  * @param {EntityMetadata} meta
  * @param {Record<string, unknown>} row
  * @param {string} [prefix='']
+ * @param {{ allowAllNull?: boolean, skipJsonParse?: boolean, decodedJsonFields?: Set<string> | null }} [opts]
  */
-export function hydrateEntityRow(meta, row, prefix = '') {
+export function hydrateEntityRow(meta, row, prefix = '', opts = {}) {
   const target = meta.target ? new /** @type {any} */ (meta.target)() : {};
   let hasAnyValue = false;
+  const decodedJsonFields = opts.decodedJsonFields ?? null;
   for (const colDef of meta.getColumns()) {
     const key = prefix ? `${prefix}${colDef.columnName}` : colDef.columnName;
     if (Object.prototype.hasOwnProperty.call(row, key)) {
-      const val = hydrateColumnValue(colDef, row[key]);
+      const skipJsonParse = Boolean(opts.skipJsonParse || (decodedJsonFields && decodedJsonFields.has(key)));
+      const val = hydrateColumnValue(colDef, row[key], { skipJsonParse });
       if (val !== null) hasAnyValue = true;
       target[colDef.propertyName] = val;
     } else if (!prefix && Object.prototype.hasOwnProperty.call(row, colDef.propertyName)) {
-      const val = hydrateColumnValue(colDef, row[colDef.propertyName]);
+      const skipJsonParse = Boolean(
+        opts.skipJsonParse || (decodedJsonFields && decodedJsonFields.has(colDef.propertyName))
+      );
+      const val = hydrateColumnValue(colDef, row[colDef.propertyName], { skipJsonParse });
       if (val !== null) hasAnyValue = true;
       target[colDef.propertyName] = val;
     }
   }
-  if (prefix && !hasAnyValue) return null;
+  if (prefix && !hasAnyValue && !opts.allowAllNull) return null;
   return target;
 }

@@ -4,6 +4,7 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { Server as HttpsServer } from 'node:https';
 import type { Http2SecureServer, Http2Server } from 'node:http2';
 import type { Socket } from 'node:net';
+import type { OnModuleInit, BeforeApplicationShutdown, OnModuleDestroy } from './decorators.js';
 
 // ============================================================================
 // Metadata Symbols
@@ -163,6 +164,7 @@ export interface RequestContextStore {
   pathname?: string;
   store: Map<any, any>;
   requestScopedInstances: Map<any, any>;
+  requestScopedPending?: Map<any, Promise<any>>;
 }
 
 export declare const requestContextStorage: AsyncLocalStorage<RequestContextStore>;
@@ -254,6 +256,7 @@ export type LifecyclePhase =
 export declare class ModuleContainer {
   logger: Logger;
   requestContext: RequestContext;
+  constructor(options?: { logger?: Logger; overrides?: Map<any, any>; coreProviders?: any[] });
   registerAppLifecycleHook(phase: LifecyclePhase, fn: (arg?: any) => void | Promise<void>): void;
   compile(RootModule: ModuleRefType): Promise<void>;
   bootstrap(): Promise<void>;
@@ -326,9 +329,9 @@ export interface RouteConfig<ParamsSchema, QuerySchema, BodySchema, Return> {
   filters?: ExceptionFilterInput[];
   meta?: Record<string, any>;
   public?: boolean;
-  roles?: string[];
-  permissions?: string[];
-  anyPermissions?: string[];
+  roles?: string | string[];
+  permissions?: string | string[];
+  anyPermissions?: string | string[];
   handler: (ctx: TypedExecutionContext<
     ParamsSchema extends undefined ? Record<string, string> : InferSchemaOutput<ParamsSchema>,
     QuerySchema extends undefined ? Record<string, string | string[]> : InferSchemaOutput<QuerySchema>,
@@ -358,12 +361,12 @@ export declare const route: {
 };
 
 export type ControllerSetupResult<
-  Routes extends Record<string, RouteDescriptor<any, any, any, any, any, any>> = Record<string, RouteDescriptor>,
+  Routes extends Record<string, any> = Record<string, any>,
 > = Routes & LifecycleHooksOptions;
 
 export interface ControllerDescriptor<
   Prefix extends string = string,
-  Routes extends Record<string, RouteDescriptor<any, any, any, any, any, any>> = Record<string, RouteDescriptor>,
+  Routes extends Record<string, any> = Record<string, any>,
 > extends LifecycleHooksOptions {
   readonly prefix: Prefix;
   readonly name: string;
@@ -380,7 +383,7 @@ export interface ControllerDescriptor<
 
 export declare function defineController<
   const Prefix extends string,
-  Routes extends Record<string, RouteDescriptor<any, any, any, any, any, any>>,
+  Routes extends Record<string, any> = Record<string, any>,
 >(
   prefix: Prefix,
   options: LifecycleHooksOptions & {
@@ -411,7 +414,7 @@ export type InferRouteContract<R> =
 
 export type InferControllerRoutes<C> =
   C extends ControllerDescriptor<infer _Prefix, infer Routes>
-    ? { [K in keyof Routes]: InferRouteContract<Routes[K]> }
+    ? { [K in keyof Routes as Routes[K] extends RouteDescriptor<any, any, any, any, any, any> ? K : never]: InferRouteContract<Routes[K]> }
     : Record<string, any>;
 
 export type InferRoutes<M> =
@@ -427,7 +430,8 @@ export declare function normalizePath(rawPath: string): string;
 export declare function joinPaths(...parts: Array<string | undefined | null>): string;
 export declare function matchPathPattern(
   pattern: string | RegExp | { test(x: any): boolean } | Array<any>,
-  pathname: string
+  pathname: string,
+  opts?: { exactRoot?: boolean }
 ): boolean;
 
 export declare class Router {
@@ -475,7 +479,7 @@ export declare class RouteRegistry {
   routes: any[];
   constructor(options?: { globalPrefix?: string; versionPrefix?: string });
   registerFromContainer(container: ModuleContainer): void;
-  registerController(controllerDef: any, instance: any, moduleNode: any, container: ModuleContainer): void;
+  registerController(controllerDef: any, instance: any, moduleNode: any, container: ModuleContainer, precomputedSetup?: any): void;
   addRawRoute(routeDef: any): void;
   getRouteManifest(): RouteManifestEntry[];
 }
@@ -498,6 +502,7 @@ export declare class ExecutionContext<
   readonly request: Request;
   readonly method: string;
   readonly url: URL;
+  readonly rawUrl: string;
   readonly pathname: string;
   readonly requestId: string;
   readonly traceId?: string;
@@ -602,8 +607,16 @@ export declare class RequestPipeline {
   globalInterceptors: InterceptorInput[];
   globalPipes: PipeInput[];
   globalFilters: ExceptionFilterInput[];
+  constructor(options: {
+    container: ModuleContainer;
+    routeRegistry: RouteRegistry;
+    logger: Logger;
+    exposeInternalErrors?: boolean;
+    accessLog?: boolean;
+    bodyOptions?: BodyParserOptions;
+  });
   useMiddleware(middleware: MiddlewareInput, opts?: { path?: any; exclude?: any }): void;
-  handle(request: Request, transportMeta?: { ip?: string }): Promise<Response>;
+  handle(request: Request, transportMeta?: { ip?: string; rawUrl?: string }): Promise<Response>;
 }
 
 // ============================================================================
@@ -638,6 +651,7 @@ export declare class HttpException extends Error {
   readonly type: string;
   readonly issues?: Array<{ path?: any[]; code?: string; message: string }>;
   readonly headers: Record<string, string>;
+  readonly extensions?: Record<string, any>;
   constructor(status: number, detail?: string, options?: HttpExceptionOptions);
   toProblemDetails(meta?: { instance?: string; requestId?: string }): ProblemDetails;
 }
@@ -700,7 +714,7 @@ export declare class Logger {
   ): void;
 }
 
-export declare function redactSensitive(value: any, redactSet: Set<string>): any;
+export declare function redactSensitive(value: any, redactSet?: Set<string>): any;
 export declare function setLoggerContextProvider(getter: () => ({ requestId?: string; traceId?: string; tenantId?: string } | undefined)): void;
 
 // ============================================================================
@@ -725,7 +739,7 @@ export declare class NodeHttpAdapter {
   protocol: 'http' | 'https';
   constructor(options?: { tls?: TlsOptions; keepAliveTimeout?: number; headersTimeout?: number; requestTimeout?: number; maxHeaderSize?: number });
   onUpgrade(handler: (req: IncomingMessage, socket: Socket, head: Buffer) => boolean | void): void;
-  listen(handler: (request: Request, meta: { ip: string }) => Promise<Response>, opts?: { port?: number; host?: string }): Promise<ListenInfo>;
+  listen(handler: (request: Request, meta: { ip: string; rawUrl?: string }) => Promise<Response>, opts?: { port?: number; host?: string }): Promise<ListenInfo>;
   close(opts?: { drainTimeoutMs?: number }): Promise<void>;
 }
 
@@ -733,7 +747,7 @@ export declare class NodeHttp2Adapter {
   server: Http2Server | Http2SecureServer | null;
   protocol: 'http' | 'https';
   constructor(options?: { tls?: TlsOptions; allowHTTP1?: boolean });
-  listen(handler: (request: Request, meta: { ip: string }) => Promise<Response>, opts?: { port?: number; host?: string }): Promise<ListenInfo>;
+  listen(handler: (request: Request, meta: { ip: string; rawUrl?: string }) => Promise<Response>, opts?: { port?: number; host?: string }): Promise<ListenInfo>;
   close(opts?: { drainTimeoutMs?: number }): Promise<void>;
 }
 
@@ -789,7 +803,7 @@ export declare function securityHeaders(options?: {
   crossOriginOpenerPolicy?: string | false;
   crossOriginResourcePolicy?: string | false;
   dnsPrefetchControl?: 'off' | 'on' | false;
-  contentSecurityPolicy?: string | Record<string, string | string[]> | false;
+  contentSecurityPolicy?: string | Record<string, string | string[] | boolean> | false;
   hsts?: boolean | { maxAge?: number; includeSubDomains?: boolean; preload?: boolean };
   permissionsPolicy?: string | false;
 }): MiddlewareFn;
@@ -802,14 +816,33 @@ export declare function cors(options?: {
   allowNullOrigin?: boolean;
   maxAge?: number;
 }): MiddlewareFn;
+export interface CsrfOptions {
+  secret?: string | Buffer;
+  cookieName?: string;
+  headerName?: string;
+  bodyField?: string;
+  safeMethods?: string[];
+  allowedOrigins?: string | string[] | RegExp | ((origin: string, ctx: ExecutionContext) => boolean | Promise<boolean>);
+  allowSameSite?: boolean;
+  requireOrigin?: boolean;
+  trustProxy?: boolean;
+  cookieOptions?: CookieOptions;
+  skip?: (ctx: ExecutionContext) => boolean | Promise<boolean>;
+}
+export type CsrfMiddleware = MiddlewareFn & {
+  generateToken?: () => string;
+  verifyToken?: (token: string) => boolean;
+};
+export declare function csrf(options?: CsrfOptions): CsrfMiddleware;
 export interface RateLimitStore {
-  increment(key: string, windowMs: number): { count: number; resetTime: number } | Promise<{ count: number; resetTime: number }>;
+  increment(key: string, windowMs: number, limit?: number): { count: number; resetTime: number } | Promise<{ count: number; resetTime: number }>;
+  close?(): void;
 }
 export declare class MemoryRateLimitStore implements RateLimitStore {
   maxKeys: number;
   maxKeyLength: number;
-  constructor(options?: { cleanupIntervalMs?: number; maxKeys?: number; maxEntries?: number; maxKeyLength?: number });
-  increment(key: string, windowMs: number): { count: number; resetTime: number };
+  constructor(options?: { cleanupIntervalMs?: number; pruneIntervalMs?: number; maxKeys?: number; maxEntries?: number; maxKeyLength?: number });
+  increment(key: string, windowMs: number, limit?: number): { count: number; resetTime: number };
   resetKey(key: string): void;
   prune(): void;
   close(): void;
@@ -825,7 +858,7 @@ export declare function rateLimit(options?: {
   keyGenerator?: (ctx: ExecutionContext) => string;
   skip?: (ctx: ExecutionContext) => boolean | Promise<boolean>;
   message?: string;
-}): MiddlewareFn;
+}): MiddlewareFn & { store: RateLimitStore; close(): void };
 
 export type JwtAlgorithm = 'HS256' | 'RS256' | 'EdDSA';
 export interface JwtOptions {
@@ -853,8 +886,8 @@ export declare class PasswordService {
   hash(password: string): Promise<string>;
   verify(password: string, storedHash: string): Promise<boolean>;
 }
-export declare function signCookieValue(value: string, secret: string | Buffer): string;
-export declare function verifySignedCookie(signedValue: string | undefined, secret: string | Buffer): string | null;
+export declare function signCookieValue(value: string, secret: string | Buffer, cookieName?: string): string;
+export declare function verifySignedCookie(signedValue: string | undefined, secret: string | Buffer, cookieName?: string): string | null;
 export declare function setSignedCookie(ctx: ExecutionContext, name: string, value: string, secret: string | Buffer, options?: CookieOptions): void;
 export declare function getSignedCookie(ctx: ExecutionContext, name: string, secret: string | Buffer): string | null;
 
@@ -934,6 +967,7 @@ export declare class WebSocketGatewayRuntime {
   readonly name: string;
   readonly clients: Set<WebSocketConnection>;
   readonly rooms: Map<string, Set<WebSocketConnection>>;
+  constructor(gatewayDef: GatewayDescriptor, container: ModuleContainer, logger: Logger, precomputedHandlers?: any);
   join(client: WebSocketConnection, room: string): void;
   leave(client: WebSocketConnection, room: string): void;
   broadcast(data: any, opts?: { exclude?: WebSocketConnection }): void;
@@ -984,10 +1018,12 @@ export declare class WebSocketServer {
 }
 
 export declare class EventBus {
+  constructor(options?: { onError?: (err: unknown, event: string | symbol, payload: any) => void });
+  setErrorHandler(fn: ((err: unknown, event: string | symbol, payload: any) => void) | null): void;
   on<T = any>(event: string | symbol, handler: (payload: T) => any): () => void;
   once<T = any>(event: string | symbol, handler: (payload: T) => any): () => void;
   off(event: string | symbol, handler?: Function): void;
-  emit<T = any>(event: string | symbol, payload: T): boolean;
+  emit<T = any>(event: string | symbol, payload: T, options?: { onError?: (err: unknown, event: string | symbol, payload: any) => void }): boolean;
   emitAsync<T = any>(event: string | symbol, payload: T): Promise<any[]>;
   listenerCount(event: string | symbol): number;
   clear(): void;
@@ -1031,6 +1067,8 @@ export declare const HealthModule: {
     timeoutMs?: number;
     exposeDetails?: boolean;
     indicators?: Array<{ name: string; check: (signal: AbortSignal) => any | Promise<any> }>;
+    guards?: GuardInput[];
+    public?: boolean;
     global?: boolean;
   }): DynamicModule;
 };
@@ -1038,7 +1076,7 @@ export declare const HealthModule: {
 export declare const ORM_OPTIONS: InjectionToken<any>;
 export declare const DATA_SOURCE_TOKEN: InjectionToken<any>;
 export declare const ENTITY_MANAGER_TOKEN: InjectionToken<any>;
-export declare function getOrmRepositoryToken(entity: any): symbol | string;
+export declare function getOrmRepositoryToken(entity: any, dataSourceName?: string): symbol | string;
 export declare const OrmModule: {
   forRoot(options?: Record<string, any>): DynamicModule;
   forRootAsync(options: {
@@ -1048,7 +1086,7 @@ export declare const OrmModule: {
     DataSourceClass?: any;
     global?: boolean;
   }): DynamicModule;
-  forFeature(entities: any[]): DynamicModule;
+  forFeature(entities: any[], dataSourceOrOptions?: string | Record<string, any>): DynamicModule;
 };
 
 export declare function hasUnsafePath(rawUrlPath: string): boolean;
@@ -1187,7 +1225,7 @@ export declare class ResolveServerApp {
   onShutdown(fn: (signal?: string) => void | Promise<void>): this;
   registerGateway(gatewayDef: GatewayDescriptor): WebSocketGatewayRuntime;
   enableShutdownHooks(signals?: string[]): this;
-  fetch(requestOrPath: Request | string, init?: RequestInit & { json?: any }, transportMeta?: { ip?: string }): Promise<Response>;
+  fetch(requestOrPath: Request | string, init?: RequestInit & { json?: any }, transportMeta?: { ip?: string; rawUrl?: string }): Promise<Response>;
   listen(portOrOptions?: number | { port?: number; host?: string }, host?: string): Promise<ListenInfo>;
   get<T>(token: Token<T>, opts?: { strict?: boolean; optional?: boolean }): T;
   resolve<T>(token: Token<T>, opts?: { optional?: boolean }): Promise<T>;

@@ -57,8 +57,9 @@ Open these URLs in your browser (via port `4200` proxy or directly on `http://12
 | `http://127.0.0.1:4200/admin` | **`@nulweld/admin` Panel** — RBAC-protected CRUD UI for `Orders`, `Customers`, and `Users` (with `passwordHash` hidden server-side, custom `Confirm Order` row action, and soft-delete restore). |
 | `http://127.0.0.1:4200/health/ready` | Readiness probe reporting live `database` (`dataSource.ping()`) status. |
 | `http://127.0.0.1:4200/health/live` | Liveness probe (`{ status: "ok", uptimeSec, timestamp }`). |
-| `ws://127.0.0.1:4200/ws/orders?token=<jwt>` | Native RFC 6455 WebSocket gateway broadcasting order lifecycle events to the `orders` room. |
-| `http://127.0.0.1:4200/api/orders/stream?token=<jwt>` | Server-Sent Events (SSE) stream pushing the same live order events. |
+| `POST http://127.0.0.1:4200/api/orders/realtime-ticket` | Issues a short-lived, single-use opaque realtime ticket (`{ ticket, expiresIn }`) for authenticated users (`Authorization: Bearer <jwt>`). |
+| `ws://127.0.0.1:4200/ws/orders?ticket=<opaque>` | Native RFC 6455 WebSocket gateway broadcasting order lifecycle events to the `orders` room (authenticates via `?ticket=<opaque>` from `POST /api/orders/realtime-ticket` or `Authorization: Bearer <jwt>`; raw `?token=<jwt>` in query strings is intentionally rejected with `401`). |
+| `http://127.0.0.1:4200/api/orders/stream?ticket=<opaque>` | Server-Sent Events (SSE) stream pushing the same live order events (authenticates via `?ticket=<opaque>` from `POST /api/orders/realtime-ticket` or `Authorization: Bearer <jwt>`; raw `?token=<jwt>` in query strings is intentionally rejected with `401`). |
 
 ### Seeded Demo Credentials
 

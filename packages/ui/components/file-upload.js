@@ -36,12 +36,12 @@ function matchesAccept(file, accept) {
   if (!accept || typeof accept !== 'string') return true;
   const rules = accept
     .split(',')
-    .map((r) => r.trim().toLowerCase())
+    .map((r) => r.split(';')[0].trim().toLowerCase())
     .filter(Boolean);
   if (rules.length === 0) return true;
 
   const fileName = String(file?.name ?? '').toLowerCase();
-  const fileType = String(file?.type ?? '').toLowerCase();
+  const fileType = String(file?.type ?? '').split(';')[0].trim().toLowerCase();
 
   for (const rule of rules) {
     if (rule === '*/*') return true;

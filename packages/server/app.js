@@ -87,6 +87,8 @@ export class ResolveServerApp {
     /** @type {Promise<ResolveServerApp> | null} */
     this._initPromise = null;
     this._closed = false;
+    /** @type {Promise<void> | null} */
+    this._closePromise = null;
     /** @type {string | null} */
     this.url = null;
     /** @type {number | null} */
@@ -94,6 +96,8 @@ export class ResolveServerApp {
     /** @type {Array<{ signal: string, listener: () => void }>} */
     this._signalHandlers = [];
     this._compiled = false;
+    /** @type {any} */
+    this._compileError = null;
     this._wired = false;
   }
 
@@ -103,12 +107,23 @@ export class ResolveServerApp {
    */
   async init() {
     if (this._initialized) return this;
+    if (this._compileError) {
+      throw new Error(
+        `ResolveServerApp cannot retry init() after partial module compilation failure: ${/** @type {Error} */ (this._compileError)?.message || this._compileError}`,
+        { cause: this._compileError }
+      );
+    }
     if (this._initPromise) return this._initPromise;
 
     this._initPromise = (async () => {
       try {
         if (!this._compiled) {
-          await this.container.compile(this._rootModule);
+          try {
+            await this.container.compile(this._rootModule);
+          } catch (compileErr) {
+            this._compileError = compileErr;
+            throw compileErr;
+          }
           this._compiled = true;
         }
 
@@ -121,9 +136,14 @@ export class ResolveServerApp {
           // Register all controller routes
           this.routeRegistry.registerFromContainer(this.container);
 
-          // Register all module-declared WebSocket gateways
+          // Register all module-declared WebSocket gateways (reusing precomputed setup handlers)
           for (const gwEntry of this.container.gatewayEntries) {
-            const runtime = new WebSocketGatewayRuntime(gwEntry.instance, gwEntry.moduleNode, this.container);
+            const runtime = new WebSocketGatewayRuntime(
+              gwEntry.instance,
+              gwEntry.moduleNode,
+              this.container,
+              gwEntry.setupResult
+            );
             this.wsServer.addGateway(runtime);
           }
           this._wired = true;
@@ -131,6 +151,9 @@ export class ResolveServerApp {
 
         await this.container.bootstrap();
         this._initialized = true;
+        if (this._options.shutdownHooks) {
+          this.enableShutdownHooks();
+        }
         return this;
       } catch (err) {
         this._initPromise = null;
@@ -294,13 +317,16 @@ export class ResolveServerApp {
     let rawUrl;
     if (requestOrPath instanceof Request) {
       req = requestOrPath;
-      rawUrl = requestOrPath.url;
+      rawUrl = /^https?:\/\//i.test(requestOrPath.url)
+        ? requestOrPath.url.replace(/^https?:\/\/[^/?#]+/i, '') || '/'
+        : requestOrPath.url;
     } else {
       const inputStr = String(requestOrPath);
-      rawUrl = inputStr.startsWith('http://') || inputStr.startsWith('https://')
-        ? inputStr.replace(/^https?:\/\/[^/?#]+/, '') || '/'
+      const isAbsHttp = /^https?:\/\//i.test(inputStr);
+      rawUrl = isAbsHttp
+        ? inputStr.replace(/^https?:\/\/[^/?#]+/i, '') || '/'
         : inputStr;
-      const urlStr = inputStr.startsWith('http://') || inputStr.startsWith('https://')
+      const urlStr = isAbsHttp
         ? inputStr
         : `http://nulweld.local${inputStr.startsWith('/') ? '' : '/'}${inputStr}`;
       /** @type {RequestInit} */
@@ -385,31 +411,36 @@ export class ResolveServerApp {
    * close the transport adapter, and execute shutdown lifecycle hooks in reverse order.
    * @param {string} [signal]
    */
-  async close(signal) {
-    if (this._closed) return;
+  close(signal) {
+    if (this._closePromise) return this._closePromise;
+    if (this._closed) return Promise.resolve();
     this._closed = true;
 
-    for (const h of this._signalHandlers) {
-      process.off(/** @type {any} */ (h.signal), h.listener);
-    }
-    this._signalHandlers = [];
+    this._closePromise = (async () => {
+      for (const h of this._signalHandlers) {
+        process.off(/** @type {any} */ (h.signal), h.listener);
+      }
+      this._signalHandlers = [];
 
-    try {
       try {
-        this.wsServer.close();
-      } catch (err) {
-        this.logger.error('Error closing WebSocket server during shutdown', { err });
+        try {
+          this.wsServer.close();
+        } catch (err) {
+          this.logger.error('Error closing WebSocket server during shutdown', { err });
+        }
+        try {
+          await this.adapter.close({ drainTimeoutMs: this._options.drainTimeoutMs ?? 5000 });
+        } catch (err) {
+          this.logger.error('Error closing transport adapter during shutdown', { err });
+        }
+        await this.container.shutdown(signal);
+      } finally {
+        this.url = null;
+        this.port = null;
       }
-      try {
-        await this.adapter.close({ drainTimeoutMs: this._options.drainTimeoutMs ?? 5000 });
-      } catch (err) {
-        this.logger.error('Error closing transport adapter during shutdown', { err });
-      }
-      await this.container.shutdown(signal);
-    } finally {
-      this.url = null;
-      this.port = null;
-    }
+    })();
+
+    return this._closePromise;
   }
 
   /**

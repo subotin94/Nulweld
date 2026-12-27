@@ -78,6 +78,9 @@ function isWsOriginAllowed(originHeader, hostHeader, allowedOrigins, req, trustP
   if (allowedOrigins !== undefined) {
     if (allowedOrigins === '*') return true;
     if (allowedOrigins === false) return false;
+    if (allowedOrigins === true) {
+      return origin.toLowerCase() !== 'null';
+    }
     if (!origin) return false;
 
     if (origin.toLowerCase() === 'null') {
@@ -124,10 +127,12 @@ function isWsOriginAllowed(originHeader, hostHeader, allowedOrigins, req, trustP
     let expectedProtocol = req?.socket?.encrypted ? 'https:' : 'http:';
     if (!req?.socket?.encrypted && trustProxy) {
       const fwdProtoRaw = req?.headers?.['x-forwarded-proto'];
-      const fwdProto = String(Array.isArray(fwdProtoRaw) ? fwdProtoRaw[0] : (fwdProtoRaw || ''))
-        .split(',')[0]
-        .trim()
-        .toLowerCase();
+      const rawStr = Array.isArray(fwdProtoRaw) ? fwdProtoRaw.join(',') : String(fwdProtoRaw || '');
+      const tokens = rawStr
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      const fwdProto = tokens.length > 0 ? tokens[tokens.length - 1] : '';
       if (fwdProto === 'https' || fwdProto === 'wss') {
         expectedProtocol = 'https:';
       }
@@ -241,6 +246,16 @@ export function sse(source, options = {}) {
 
   const stream = new ReadableStream({
     start(controller) {
+      if (closed || abortController.signal.aborted) {
+        cleanup();
+        try {
+          controller.close();
+        } catch {
+          // Already closed
+        }
+        return;
+      }
+
       const enqueueStr = (str) => {
         if (closed || !str) return;
         try {
@@ -581,16 +596,32 @@ export class WebSocketConnection {
     this.send(JSON.stringify(obj) ?? 'null');
   }
 
-  /** @param {string | Buffer} [payload] */
+  /** @param {string | Buffer | Uint8Array} [payload] */
   ping(payload = Buffer.alloc(0)) {
     if (this.readyState !== 1 || this.socket.destroyed) return;
-    this._writeFrame(encodeWsFrame(WS_OPCODES.PING, payload));
+    const buf = Buffer.isBuffer(payload)
+      ? payload
+      : typeof payload === 'string'
+        ? Buffer.from(payload, 'utf8')
+        : Buffer.from(payload);
+    if (buf.length > 125) {
+      throw new RangeError(`WebSocket ping payload exceeds RFC 6455 125-byte limit (${buf.length} bytes).`);
+    }
+    this._writeFrame(encodeWsFrame(WS_OPCODES.PING, buf));
   }
 
-  /** @param {string | Buffer} [payload] */
+  /** @param {string | Buffer | Uint8Array} [payload] */
   pong(payload = Buffer.alloc(0)) {
     if (this.readyState !== 1 || this.socket.destroyed) return;
-    this._writeFrame(encodeWsFrame(WS_OPCODES.PONG, payload));
+    const buf = Buffer.isBuffer(payload)
+      ? payload
+      : typeof payload === 'string'
+        ? Buffer.from(payload, 'utf8')
+        : Buffer.from(payload);
+    if (buf.length > 125) {
+      throw new RangeError(`WebSocket pong payload exceeds RFC 6455 125-byte limit (${buf.length} bytes).`);
+    }
+    this._writeFrame(encodeWsFrame(WS_OPCODES.PONG, buf));
   }
 
   /**
@@ -687,7 +718,7 @@ export class WebSocketConnection {
       const rsv = b0 & 0x70;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
-      let payloadLen = b1 & 0x7f;
+      const rawPayloadLen = b1 & 0x7f;
 
       if (rsv !== 0) {
         this.close(1002, 'Non-zero RSV bits', { destroy: true });
@@ -700,6 +731,15 @@ export class WebSocketConnection {
         return;
       }
 
+      // RFC 6455 Section 5.5: control frames MUST NOT be fragmented and MUST use 7-bit length <= 125
+      // (rejecting non-minimal extended lengths 126/127 as well as oversized control payloads)
+      const isControl = opcode >= 0x8;
+      if (isControl && (!fin || rawPayloadLen > 125)) {
+        this.close(1002, 'Invalid control frame', { destroy: true });
+        return;
+      }
+
+      let payloadLen = rawPayloadLen;
       let offset = 2;
       if (payloadLen === 126) {
         if (this._recvBytes < 4) return;
@@ -714,12 +754,6 @@ export class WebSocketConnection {
         }
         payloadLen = Number(bigLen);
         offset = 10;
-      }
-
-      const isControl = opcode >= 0x8;
-      if (isControl && (!fin || payloadLen > 125)) {
-        this.close(1002, 'Invalid control frame', { destroy: true });
-        return;
       }
 
       if (payloadLen > this.maxPayloadBytes) {
@@ -910,8 +944,9 @@ export class WebSocketGatewayRuntime {
    * @param {any} definition
    * @param {any} moduleNode
    * @param {import('./module.js').ModuleContainer} container
+   * @param {any} [precomputedHandlers]
    */
-  constructor(definition, moduleNode, container) {
+  constructor(definition, moduleNode, container, precomputedHandlers = undefined) {
     this.path = normalizePath(definition.path || '/ws');
     this.name = definition.name || `Gateway(${this.path})`;
     this.moduleNode = moduleNode;
@@ -926,9 +961,11 @@ export class WebSocketGatewayRuntime {
     this._pattern = createURLPattern({ pathname: this.path });
 
     const gwStack = [{ token: definition, name: this.name, scope: Scope.SINGLETON }];
-    const handlers = typeof definition.setup === 'function'
-      ? runInInjectionContext((t, o) => container.resolveSync(t, moduleNode, o, gwStack), () => definition.setup())
-      : definition;
+    const handlers = precomputedHandlers !== undefined
+      ? precomputedHandlers
+      : typeof definition.setup === 'function'
+        ? runInInjectionContext((t, o) => container.resolveSync(t, moduleNode, o, gwStack), () => definition.setup())
+        : definition;
     this.handlers = handlers || {};
 
     /** @type {Set<WebSocketConnection>} */
@@ -1118,15 +1155,26 @@ export class WebSocketGatewayRuntime {
       const rawReqUrl = req.url || '/';
       const proto = req.socket?.encrypted ? 'https' : 'http';
       if (/^https?:\/\//i.test(rawReqUrl)) {
+        const authPart = rawReqUrl.replace(/^https?:\/\//i, '').split(/[/?#]/, 1)[0];
+        if (authPart.includes('@')) {
+          throw new Error('Userinfo in absolute WS request target is not allowed');
+        }
         url = new URL(rawReqUrl);
-        if (req.headers.host) {
+        if (url.username || url.password || url.protocol.toLowerCase() !== `${proto}:`) {
+          throw new Error('Invalid absolute WS request target');
+        }
+        if (req.headers.host !== undefined) {
           const expectedHost = new URL(`${url.protocol}//${host}`).host.toLowerCase();
           if (url.host.toLowerCase() !== expectedHost) {
             throw new Error('Absolute WS request target host mismatches Host header');
           }
         }
       } else {
-        url = new URL(rawReqUrl.startsWith('/') ? rawReqUrl : `/${rawReqUrl}`, `${proto}://${host}`);
+        if (rawReqUrl.startsWith('//')) {
+          throw new Error('Protocol-relative WS request target is not allowed');
+        }
+        const pathPart = rawReqUrl.startsWith('/') ? rawReqUrl : `/${rawReqUrl}`;
+        url = new URL(`${proto}://${host}${pathPart}`);
       }
       headers = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
@@ -1195,14 +1243,22 @@ export class WebSocketGatewayRuntime {
         return true;
       });
       if (!guardPassed) {
-        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-        socket.destroy();
+        if (!socket.destroyed && socket.writable) {
+          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        }
+        if (!socket.destroyed) socket.destroy();
         return;
       }
     } catch (err) {
       const status = /** @type {any} */ (err)?.status === 401 ? '401 Unauthorized' : '403 Forbidden';
-      socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
-      socket.destroy();
+      if (!socket.destroyed && socket.writable) {
+        socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+      }
+      if (!socket.destroyed) socket.destroy();
+      return;
+    }
+
+    if (socket.destroyed || !socket.writable) {
       return;
     }
 
@@ -1231,6 +1287,14 @@ export class WebSocketGatewayRuntime {
     });
     this.clients.add(client);
 
+    const invokeOnError = (err) => {
+      if (typeof this.handlers.onError === 'function') {
+        Promise.resolve()
+          .then(() => this.handlers.onError(client, err, this))
+          .catch(() => {});
+      }
+    };
+
     let disconnectNotified = false;
     const notifyDisconnect = (code, reason) => {
       if (disconnectNotified) return;
@@ -1238,7 +1302,9 @@ export class WebSocketGatewayRuntime {
       client.readyState = 3;
       this._detachClient(client);
       if (typeof this.handlers.onDisconnect === 'function') {
-        Promise.resolve(this.handlers.onDisconnect(client, { code, reason }, this)).catch(() => {});
+        Promise.resolve()
+          .then(() => this.handlers.onDisconnect(client, { code, reason }, this))
+          .catch((err) => invokeOnError(err));
       }
     };
 
@@ -1253,11 +1319,9 @@ export class WebSocketGatewayRuntime {
         });
       }
       if (typeof this.handlers.onMessage === 'function') {
-        Promise.resolve(this.handlers.onMessage(client, data, this)).catch((err) => {
-          if (typeof this.handlers.onError === 'function') {
-            this.handlers.onError(client, err, this);
-          }
-        });
+        Promise.resolve()
+          .then(() => this.handlers.onMessage(client, data, this))
+          .catch((err) => invokeOnError(err));
       }
     };
 
@@ -1278,9 +1342,7 @@ export class WebSocketGatewayRuntime {
     socket.on('data', bufferPreConnectData);
 
     socket.on('error', (err) => {
-      if (typeof this.handlers.onError === 'function') {
-        this.handlers.onError(client, err, this);
-      }
+      invokeOnError(err);
       notifyDisconnect(1006, err.message);
     });
 
@@ -1293,9 +1355,7 @@ export class WebSocketGatewayRuntime {
         await this.handlers.onConnect(client, this);
       } catch (err) {
         socket.off('data', bufferPreConnectData);
-        if (typeof this.handlers.onError === 'function') {
-          this.handlers.onError(client, /** @type {Error} */ (err), this);
-        }
+        invokeOnError(/** @type {Error} */ (err));
         client.close(1011, 'Internal server error', { destroy: true });
         return;
       }
@@ -1362,6 +1422,13 @@ export class WebSocketServer {
    */
   handleUpgrade(req, socket, head) {
     const rawUrl = req.url || '/';
+    if (rawUrl.startsWith('//')) {
+      if (!socket.destroyed && socket.writable) {
+        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      }
+      if (!socket.destroyed) socket.destroy();
+      return true;
+    }
     let pathname;
     if (/^https?:\/\//i.test(rawUrl)) {
       try {

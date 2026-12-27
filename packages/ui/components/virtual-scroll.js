@@ -135,7 +135,8 @@ export class RcVirtualScroll extends Component {
 
     const resolvedItems = Array.isArray(unwrap(items)) ? unwrap(items) : [];
     const total = resolvedItems.length;
-    const rowH = Math.max(1, Number(itemHeight) || 36);
+    const rawH = Number(itemHeight);
+    const rowH = Number.isFinite(rawH) && rawH > 0 ? Math.max(1, rawH) : 36;
     const safeOverscan = Math.max(0, Math.trunc(Number(overscan) || 0));
     const fallbackHeight = parseNumericHeight(height);
     const heightCss = toCssHeight(height);
@@ -147,10 +148,10 @@ export class RcVirtualScroll extends Component {
     const totalHeight = total * rowH;
     const maxScrollTop = Math.max(0, totalHeight - viewportH);
     const effectiveScrollTop = Math.min(Math.max(0, scrollTop), maxScrollTop);
-    const visibleCount = Math.max(1, Math.ceil(viewportH / rowH));
     const rawStart = Math.floor(effectiveScrollTop / rowH);
+    const rawEnd = Math.ceil((effectiveScrollTop + viewportH) / rowH);
     const startIndex = total === 0 ? 0 : Math.max(0, Math.min(total - 1, rawStart - safeOverscan));
-    const endIndex = total === 0 ? 0 : Math.min(total, rawStart + visibleCount + safeOverscan);
+    const endIndex = total === 0 ? 0 : Math.min(total, rawEnd + safeOverscan);
     const startOffset = startIndex * rowH;
 
     this._lastMaxScrollTop = maxScrollTop;
@@ -176,6 +177,8 @@ export class RcVirtualScroll extends Component {
             {
               key: String(key),
               role: role === 'list' ? 'listitem' : undefined,
+              'aria-setsize': role === 'list' ? total : undefined,
+              'aria-posinset': role === 'list' ? i + 1 : undefined,
               style: { height: `${rowH}px`, boxSizing: 'border-box' },
             },
             renderItem(item, i),
@@ -206,12 +209,14 @@ export class RcVirtualScroll extends Component {
               'div',
               {
                 class: 'rc-virtual-scroll-spacer',
+                role: 'none',
                 style: { height: `${totalHeight}px` },
               },
               h(
                 'div',
                 {
                   class: 'rc-virtual-scroll-content',
+                  role: 'none',
                   style: { transform: `translateY(${startOffset}px)` },
                 },
                 ...renderedWindow,

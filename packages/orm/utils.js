@@ -211,3 +211,43 @@ export function quoteTableName(dialect, tableName, schemaName) {
   }
   return dialect.quoteIdent(tableName);
 }
+
+/**
+ * Serializes a hydrated PK/FK value into a collision-free string key segment
+ * suitable for JS Map/Set deduplication across bigint, Date, Buffer/Uint8Array, etc.
+ * @param {unknown} v
+ * @returns {string}
+ */
+export function serializePkPart(v) {
+  if (typeof v === 'bigint') return `bigint:${v.toString()}`;
+  if (v instanceof Date) return `date:${v.toISOString()}`;
+  if (Buffer.isBuffer(v) || v instanceof Uint8Array) return `bin:${Buffer.from(v).toString('hex')}`;
+  return `${typeof v}:${String(v)}`;
+}
+
+const SAFE_NATIVE_TYPE_RE =
+  /^[A-Za-z][A-Za-z0-9_ ]*(?:\([A-Za-z0-9_, ]+\))?(?:\s+[A-Za-z][A-Za-z0-9_ ]*)*(?:\[\d*\])*$/;
+const UNSAFE_NATIVE_TYPE_KEYWORDS_RE =
+  /\b(DROP|DELETE|INSERT|UPDATE|SELECT|UNION|ALTER|CREATE|EXEC|EXECUTE|REFERENCES|CHECK|DEFAULT|CONSTRAINT|PRIMARY|FOREIGN|UNIQUE|NULL|NOT)\b/i;
+
+/**
+ * Validates a dialect `nativeType` string against a safe SQL type allowlist pattern.
+ * Prevents SQL injection via custom column `nativeType` overrides in DDL.
+ * @param {string} nativeType
+ * @returns {string}
+ */
+export function assertSafeNativeType(nativeType) {
+  if (typeof nativeType !== 'string') {
+    throw new TypeError('nativeType must be a non-empty string');
+  }
+  const trimmed = nativeType.trim();
+  if (
+    !trimmed ||
+    trimmed.includes('\0') ||
+    !SAFE_NATIVE_TYPE_RE.test(trimmed) ||
+    UNSAFE_NATIVE_TYPE_KEYWORDS_RE.test(trimmed)
+  ) {
+    throw new RangeError(`Unsafe or invalid SQL nativeType: "${nativeType}"`);
+  }
+  return trimmed;
+}

@@ -200,6 +200,7 @@ export class SearchModal extends Component {
   private inputRef: { current: HTMLInputElement | null } = { current: null };
   private scrollTimer: ReturnType<typeof setTimeout> | null = null;
   private wasOpen: boolean = false;
+  private destroyed: boolean = false;
   private removeKeyListener: (() => void) | null = null;
 
   afterViewInit() {
@@ -237,6 +238,7 @@ export class SearchModal extends Component {
   }
 
   onDestroy() {
+    this.destroyed = true;
     if (this.removeKeyListener) {
       this.removeKeyListener();
       this.removeKeyListener = null;
@@ -249,20 +251,23 @@ export class SearchModal extends Component {
 
   private selectEntry(entry: SearchEntry) {
     this.search.closeSearch();
-    const [pathPart, hashPart] = entry.to.split('#');
-    this.router.push(pathPart);
-    if (hashPart && typeof document !== 'undefined') {
-      if (this.scrollTimer !== null) {
-        clearTimeout(this.scrollTimer);
-      }
-      this.scrollTimer = setTimeout(() => {
-        this.scrollTimer = null;
-        const target = document.getElementById(hashPart);
-        if (target && typeof target.scrollIntoView === 'function') {
-          target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const [, hashPart] = entry.to.split('#');
+    void Promise.resolve(this.router.push(entry.to)).then(() => {
+      if (this.destroyed) return;
+      if (hashPart && typeof document !== 'undefined') {
+        if (this.scrollTimer !== null) {
+          clearTimeout(this.scrollTimer);
         }
-      }, 60);
-    }
+        this.scrollTimer = setTimeout(() => {
+          this.scrollTimer = null;
+          if (this.destroyed) return;
+          const target = document.getElementById(hashPart);
+          if (target && typeof target.scrollIntoView === 'function') {
+            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+        }, 60);
+      }
+    });
   }
 
   render() {

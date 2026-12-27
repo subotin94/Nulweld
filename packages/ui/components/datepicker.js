@@ -149,6 +149,30 @@ function compareDay(a, b) {
   return 0;
 }
 
+/**
+ * Total minutes since midnight (`hours * 60 + minutes`).
+ * @param {Date} d
+ * @returns {number}
+ */
+function toMinutesOfDay(d) {
+  return d.getHours() * 60 + d.getMinutes();
+}
+
+/**
+ * Compare two Dates to minute precision (-1, 0, 1).
+ * @param {Date} a
+ * @param {Date} b
+ * @returns {number}
+ */
+function compareDateTime(a, b) {
+  const dayCmp = compareDay(a, b);
+  if (dayCmp !== 0) return dayCmp;
+  const am = toMinutesOfDay(a);
+  const bm = toMinutesOfDay(b);
+  if (am !== bm) return am < bm ? -1 : 1;
+  return 0;
+}
+
 const DEFAULT_WEEKDAYS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
 const DEFAULT_MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const DEFAULT_MONTHS_LONG = [
@@ -277,7 +301,10 @@ export class RcDatepicker extends Component {
         return;
       }
       const updatePos = () => {
-        this.overlayStyle.value = computeFixedOverlayStyle(this.triggerRef.current || this.hostRef.current, { minSpace: 280 });
+        this.overlayStyle.value = computeFixedOverlayStyle(this.triggerRef.current || this.hostRef.current, {
+          minSpace: 280,
+          minWidth: 256,
+        });
       };
       updatePos();
       if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -354,8 +381,18 @@ export class RcDatepicker extends Component {
     const isDisabled = Boolean(unwrap(disabled));
     const isSignalValue = isSignalLike(value);
     const isControlled = value !== undefined && (isSignalValue || typeof onChange === 'function');
-    const minDate = parseDateValue(unwrap(min), mode);
-    const maxDate = parseDateValue(unwrap(max), mode);
+    const rawMin = unwrap(min);
+    const rawMax = unwrap(max);
+    const minDate = parseDateValue(rawMin, mode);
+    let maxDate = parseDateValue(rawMax, mode);
+    if (
+      mode === 'datetime' &&
+      maxDate &&
+      typeof rawMax === 'string' &&
+      /^\d{4}-\d{1,2}-\d{1,2}$/.test(rawMax.trim())
+    ) {
+      maxDate = new Date(maxDate.getFullYear(), maxDate.getMonth(), maxDate.getDate(), 23, 59, 0, 0);
+    }
     const stepMin = Math.max(1, Math.min(30, Math.trunc(Number(minuteStep) || 1)));
     const resolvedShowFooter = showFooter !== undefined ? Boolean(showFooter) : mode !== 'time';
     const defaultPlaceholder =
@@ -410,6 +447,28 @@ export class RcDatepicker extends Component {
       return false;
     };
 
+    /**
+     * Full value-level min/max/disabledDate check respecting `mode`
+     * (`date` by day, `time` by hours*60+minutes, `datetime` by full day+time).
+     * @param {Date} d
+     */
+    const isValueDisabled = (d) => {
+      if (mode === 'time') {
+        const mins = toMinutesOfDay(d);
+        if (minDate && mins < toMinutesOfDay(minDate)) return true;
+        if (maxDate && mins > toMinutesOfDay(maxDate)) return true;
+        if (typeof disabledDate === 'function' && Boolean(disabledDate(d))) return true;
+        return false;
+      }
+      if (mode === 'datetime') {
+        if (minDate && compareDateTime(d, minDate) < 0) return true;
+        if (maxDate && compareDateTime(d, maxDate) > 0) return true;
+        if (typeof disabledDate === 'function' && Boolean(disabledDate(d))) return true;
+        return false;
+      }
+      return isDayDisabled(d);
+    };
+
     const focusTrigger = () => {
       const target = editable && this.inputRef.current ? this.inputRef.current : this.triggerRef.current;
       if (target && typeof target.focus === 'function') {
@@ -437,9 +496,10 @@ export class RcDatepicker extends Component {
      * Commit a new date or null.
      * @param {Date | null} nextDate
      * @param {boolean} [shouldClose=false]
+     * @returns {boolean}
      */
     const commitDate = (nextDate, shouldClose = false) => {
-      if (nextDate && mode !== 'time' && isDayDisabled(nextDate)) return;
+      if (nextDate && isValueDisabled(nextDate)) return false;
       batch(() => {
         this.draftText.value = null;
         if (!isControlled) {
@@ -460,6 +520,7 @@ export class RcDatepicker extends Component {
       if (shouldClose) {
         focusTrigger();
       }
+      return true;
     };
 
     const openPanel = () => {
@@ -486,6 +547,14 @@ export class RcDatepicker extends Component {
       const hours = selectedDate ? selectedDate.getHours() : 0;
       const mins = selectedDate ? selectedDate.getMinutes() : 0;
       const next = new Date(dayDate.getFullYear(), dayDate.getMonth(), dayDate.getDate(), hours, mins, 0, 0);
+      if (mode === 'datetime') {
+        if (minDate && compareDay(next, minDate) === 0 && toMinutesOfDay(next) < toMinutesOfDay(minDate)) {
+          next.setHours(minDate.getHours(), minDate.getMinutes(), 0, 0);
+        }
+        if (maxDate && compareDay(next, maxDate) === 0 && toMinutesOfDay(next) > toMinutesOfDay(maxDate)) {
+          next.setHours(maxDate.getHours(), maxDate.getMinutes(), 0, 0);
+        }
+      }
       commitDate(next, mode === 'date');
     };
 
@@ -493,6 +562,7 @@ export class RcDatepicker extends Component {
      * Update hour or minute on current or fallback date.
      * @param {'hour' | 'minute'} unit
      * @param {number} nextVal
+     * @returns {boolean}
      */
     const updateTime = (unit, nextVal) => {
       const base = selectedDate ? new Date(selectedDate.getTime()) : new Date();
@@ -502,7 +572,8 @@ export class RcDatepicker extends Component {
         base.setMinutes(((nextVal % 60) + 60) % 60);
       }
       base.setSeconds(0, 0);
-      commitDate(base, false);
+      if (isValueDisabled(base)) return false;
+      return commitDate(base, false);
     };
 
     /** @param {any} e */
@@ -564,7 +635,7 @@ export class RcDatepicker extends Component {
         return;
       }
       const parsed = parseDateValue(trimmed, mode);
-      if (parsed && (mode === 'time' || !isDayDisabled(parsed))) {
+      if (parsed && !isValueDisabled(parsed)) {
         commitDate(parsed, false);
       } else {
         this.draftText.value = null;
@@ -618,10 +689,27 @@ export class RcDatepicker extends Component {
     const resolvedPanelAriaLabel =
       panelAriaLabel || (mode === 'time' ? 'Choose time' : mode === 'datetime' ? 'Choose date and time' : 'Choose date');
 
+    /** @type {Record<string, any>} */
+    const hostRest = {};
+    /** @type {Record<string, any>} */
+    const controlAriaRest = {};
+    let requiredProp;
+    for (const [k, v] of Object.entries(rest)) {
+      if (k === 'required') {
+        requiredProp = v;
+      } else if (k.startsWith('aria-')) {
+        controlAriaRest[k] = v;
+      } else {
+        hostRest[k] = v;
+      }
+    }
+    const isRequired =
+      requiredProp !== undefined ? Boolean(unwrap(requiredProp)) : Boolean(field?.required);
+
     return h(
       'rc-datepicker',
       {
-        ...rest,
+        ...hostRest,
         ref: this.hostRef,
         class: cx(
           'rc-datepicker',
@@ -636,15 +724,27 @@ export class RcDatepicker extends Component {
       h(
         'div',
         {
+          ...(!editable ? controlAriaRest : {}),
           ref: this.triggerRef,
+          id: !editable ? inputId : undefined,
           class: 'rc-datepicker-trigger',
           role: editable ? undefined : 'combobox',
           'aria-haspopup': editable ? undefined : 'dialog',
           'aria-expanded': editable ? undefined : (isOpen ? 'true' : 'false'),
           'aria-controls': !editable && isOpen ? panelId : undefined,
           'aria-disabled': !editable && isDisabled ? 'true' : undefined,
-          'aria-labelledby': !editable ? field?.labelId : undefined,
-          'aria-describedby': !editable ? field?.describedById : undefined,
+          'aria-required': !editable
+            ? (controlAriaRest['aria-required'] ?? (isRequired ? 'true' : undefined))
+            : undefined,
+          'aria-invalid': !editable
+            ? (controlAriaRest['aria-invalid'] ?? (effectiveStatus === 'danger' ? 'true' : undefined))
+            : undefined,
+          'aria-labelledby': !editable
+            ? (controlAriaRest['aria-labelledby'] ?? (!controlAriaRest['aria-label'] ? field?.labelId : undefined))
+            : undefined,
+          'aria-describedby': !editable
+            ? (controlAriaRest['aria-describedby'] ?? field?.describedById)
+            : undefined,
           tabindex: !editable && !isDisabled ? 0 : undefined,
           onClick: () => {
             if (isDisabled) return;
@@ -683,6 +783,7 @@ export class RcDatepicker extends Component {
           { class: 'rc-datepicker-trigger-text' },
           editable
             ? h('input', {
+                ...controlAriaRest,
                 ref: this.inputRef,
                 id: inputId,
                 name,
@@ -695,9 +796,13 @@ export class RcDatepicker extends Component {
                 value: displayText,
                 placeholder: defaultPlaceholder,
                 disabled: isDisabled,
-                'aria-labelledby': !inputId ? field?.labelId : undefined,
-                'aria-describedby': field?.describedById,
-                'aria-invalid': effectiveStatus === 'danger' ? 'true' : undefined,
+                required: isRequired || undefined,
+                'aria-labelledby':
+                  controlAriaRest['aria-labelledby'] ??
+                  (!controlAriaRest['aria-label'] && !inputId ? field?.labelId : undefined),
+                'aria-describedby': controlAriaRest['aria-describedby'] ?? field?.describedById,
+                'aria-invalid':
+                  controlAriaRest['aria-invalid'] ?? (effectiveStatus === 'danger' ? 'true' : undefined),
                 onInput: (/** @type {any} */ e) => {
                   this.draftText.value = String(e?.target?.value ?? '');
                 },
@@ -863,100 +968,121 @@ export class RcDatepicker extends Component {
                     ),
                   ),
                   viewMode === 'days'
-                    ? [
+                    ? h(
+                        'div',
+                        {
+                          class: 'rc-datepicker-days',
+                          role: 'grid',
+                          tabindex: -1,
+                          'aria-label': `${getMonthLabel(viewMonth, 'long', locale)} ${viewYear}`,
+                          onKeyDown: handleDayGridKeyDown,
+                        },
                         h(
                           'div',
-                          { class: 'rc-datepicker-weekdays', role: 'row' },
+                          { class: 'rc-datepicker-weekdays', role: 'row', style: { display: 'contents' } },
                           ...weekdays.map((wd, idx) =>
                             h('span', { key: `wd-${idx}`, class: 'rc-datepicker-weekday', role: 'columnheader' }, wd),
                           ),
                         ),
-                        h(
-                          'div',
-                          {
-                            class: 'rc-datepicker-days',
-                            role: 'grid',
-                            tabindex: -1,
-                            'aria-label': `${getMonthLabel(viewMonth, 'long', locale)} ${viewYear}`,
-                            onKeyDown: handleDayGridKeyDown,
-                          },
-                          ...dayCells.map((cell) =>
-                            h(
-                              'button',
-                              {
-                                key: cell.key,
-                                type: 'button',
-                                role: 'gridcell',
-                                'data-date': cell.key,
-                                disabled: cell.isDisabled,
-                                tabindex: cell.key === activeTabCellKey ? 0 : -1,
-                                'aria-selected': cell.isSelected ? 'true' : 'false',
-                                'aria-disabled': cell.isDisabled ? 'true' : undefined,
-                                'aria-current': cell.isToday ? 'date' : undefined,
-                                class: cx(
-                                  'rc-datepicker-day',
-                                  cell.isOther && 'rc-datepicker-day-other',
-                                  cell.isToday && 'rc-datepicker-day-today',
-                                  cell.isSelected && 'rc-datepicker-day-selected',
-                                  cell.isDisabled && 'rc-datepicker-day-disabled',
-                                ),
-                                onClick: () => selectDay(cell.date),
-                              },
-                              String(cell.date.getDate()),
+                        ...Array.from({ length: 6 }, (_, weekIdx) =>
+                          h(
+                            'div',
+                            { key: `week-${weekIdx}`, role: 'row', style: { display: 'contents' } },
+                            ...dayCells.slice(weekIdx * 7, weekIdx * 7 + 7).map((cell) =>
+                              h(
+                                'button',
+                                {
+                                  key: cell.key,
+                                  type: 'button',
+                                  role: 'gridcell',
+                                  'data-date': cell.key,
+                                  disabled: cell.isDisabled,
+                                  tabindex: cell.key === activeTabCellKey ? 0 : -1,
+                                  'aria-selected': cell.isSelected ? 'true' : 'false',
+                                  'aria-disabled': cell.isDisabled ? 'true' : undefined,
+                                  'aria-current': cell.isToday ? 'date' : undefined,
+                                  class: cx(
+                                    'rc-datepicker-day',
+                                    cell.isOther && 'rc-datepicker-day-other',
+                                    cell.isToday && 'rc-datepicker-day-today',
+                                    cell.isSelected && 'rc-datepicker-day-selected',
+                                    cell.isDisabled && 'rc-datepicker-day-disabled',
+                                  ),
+                                  onClick: () => selectDay(cell.date),
+                                },
+                                String(cell.date.getDate()),
+                              ),
                             ),
                           ),
                         ),
-                      ]
+                      )
                     : viewMode === 'months'
                       ? h(
                           'div',
                           { class: 'rc-datepicker-month-grid', role: 'grid', 'aria-label': 'Select month' },
-                          ...Array.from({ length: 12 }, (_, mIdx) => {
-                            const isCurrentMonth =
-                              selectedDate
-                                ? selectedDate.getFullYear() === viewYear && selectedDate.getMonth() === mIdx
-                                : viewMonth === mIdx;
-                            return h(
-                              'button',
-                              {
-                                key: `m-${mIdx}`,
-                                type: 'button',
-                                class: cx(
-                                  'rc-datepicker-month-cell',
-                                  isCurrentMonth && 'rc-datepicker-cell-active',
-                                ),
-                                onClick: () => {
-                                  this.viewMonth.value = mIdx;
-                                  this.focusedDate.value = new Date(viewYear, mIdx, 1);
-                                  this.viewMode.value = 'days';
-                                },
-                              },
-                              getMonthLabel(mIdx, 'short', locale),
-                            );
-                          }),
+                          ...Array.from({ length: 3 }, (_, rowIdx) =>
+                            h(
+                              'div',
+                              { key: `m-row-${rowIdx}`, role: 'row', style: { display: 'contents' } },
+                              ...Array.from({ length: 4 }, (_, colIdx) => {
+                                const mIdx = rowIdx * 4 + colIdx;
+                                const isCurrentMonth =
+                                  selectedDate
+                                    ? selectedDate.getFullYear() === viewYear && selectedDate.getMonth() === mIdx
+                                    : viewMonth === mIdx;
+                                return h(
+                                  'button',
+                                  {
+                                    key: `m-${mIdx}`,
+                                    type: 'button',
+                                    role: 'gridcell',
+                                    'aria-selected': isCurrentMonth ? 'true' : 'false',
+                                    class: cx(
+                                      'rc-datepicker-month-cell',
+                                      isCurrentMonth && 'rc-datepicker-cell-active',
+                                    ),
+                                    onClick: () => {
+                                      this.viewMonth.value = mIdx;
+                                      this.focusedDate.value = new Date(viewYear, mIdx, 1);
+                                      this.viewMode.value = 'days';
+                                    },
+                                  },
+                                  getMonthLabel(mIdx, 'short', locale),
+                                );
+                              }),
+                            ),
+                          ),
                         )
                       : h(
                           'div',
                           { class: 'rc-datepicker-year-grid', role: 'grid', 'aria-label': 'Select year' },
-                          ...years.map((yr) => {
-                            const isCurrentYear = selectedDate ? selectedDate.getFullYear() === yr : viewYear === yr;
-                            return h(
-                              'button',
-                              {
-                                key: `y-${yr}`,
-                                type: 'button',
-                                class: cx(
-                                  'rc-datepicker-year-cell',
-                                  isCurrentYear && 'rc-datepicker-cell-active',
-                                ),
-                                onClick: () => {
-                                  this.viewYear.value = yr;
-                                  this.viewMode.value = 'months';
-                                },
-                              },
-                              String(yr),
-                            );
-                          }),
+                          ...Array.from({ length: 3 }, (_, rowIdx) =>
+                            h(
+                              'div',
+                              { key: `y-row-${rowIdx}`, role: 'row', style: { display: 'contents' } },
+                              ...years.slice(rowIdx * 4, rowIdx * 4 + 4).map((yr) => {
+                                const isCurrentYear = selectedDate ? selectedDate.getFullYear() === yr : viewYear === yr;
+                                return h(
+                                  'button',
+                                  {
+                                    key: `y-${yr}`,
+                                    type: 'button',
+                                    role: 'gridcell',
+                                    'aria-selected': isCurrentYear ? 'true' : 'false',
+                                    class: cx(
+                                      'rc-datepicker-year-cell',
+                                      isCurrentYear && 'rc-datepicker-cell-active',
+                                    ),
+                                    onClick: () => {
+                                      this.viewYear.value = yr;
+                                      this.viewMode.value = 'months';
+                                    },
+                                  },
+                                  String(yr),
+                                );
+                              }),
+                            ),
+                          ),
                         ),
                 )
               : null,
@@ -1004,8 +1130,8 @@ export class RcDatepicker extends Component {
                         if (/^\d{1,2}$/.test(raw)) {
                           const n = parseInt(raw, 10);
                           if (n >= 0 && n <= 23) {
-                            updateTime('hour', n);
-                            if (e?.target) e.target.value = pad2(n);
+                            const applied = updateTime('hour', n);
+                            if (e?.target) e.target.value = pad2(applied ? n : currentHours);
                             return;
                           }
                         }
@@ -1061,8 +1187,8 @@ export class RcDatepicker extends Component {
                         if (/^\d{1,2}$/.test(raw)) {
                           const n = parseInt(raw, 10);
                           if (n >= 0 && n <= 59) {
-                            updateTime('minute', n);
-                            if (e?.target) e.target.value = pad2(n);
+                            const applied = updateTime('minute', n);
+                            if (e?.target) e.target.value = pad2(applied ? n : currentMinutes);
                             return;
                           }
                         }
@@ -1095,7 +1221,7 @@ export class RcDatepicker extends Component {
                           variant: 'ghost',
                           status: 'primary',
                           size: 'sm',
-                          disabled: isDayDisabled(today),
+                          disabled: isValueDisabled(today),
                           onClick: () => {
                             const t = new Date();
                             commitDate(t, mode === 'date');

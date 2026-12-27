@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { CLI_PACKAGE_DIR } from './constants.mjs';
 import {
   assertSafeOutDir,
   isPathInside,
@@ -18,7 +19,7 @@ import {
 } from './utils.mjs';
 import { extractImportSpecifiers } from './lexer.mjs';
 import { sameDiskPath } from './workspace.mjs';
-import { GLYPHS, createStyler } from './terminal.mjs';
+import { GLYPHS, createStyler, getNulweldVersion } from './terminal.mjs';
 
 const HASH_IGNORE_DIRS = new Set([
   '.git',
@@ -70,24 +71,119 @@ function isExcludedHashPath(rootDir, absFile, excludeList) {
   return false;
 }
 
+function computeCliFingerprint() {
+  const h = crypto.createHash('sha256');
+  h.update(`v:${getNulweldVersion()}\0`);
+  if (fs.existsSync(CLI_PACKAGE_DIR)) {
+    const cliFiles = walkFiles(CLI_PACKAGE_DIR, HASH_IGNORE_DIRS).sort();
+    for (const file of cliFiles) {
+      const rel = toPosix(path.relative(CLI_PACKAGE_DIR, file));
+      h.update(`C:${rel}\0`);
+      try {
+        h.update(fs.readFileSync(file));
+      } catch {}
+      h.update('\0');
+    }
+  }
+  return h.digest('hex');
+}
+
 function hashDirectoryInto(
   hasher,
   baseDir,
   rootDir,
-  { includeAuditAnomalies = false, exclude = null, ignorePaths = new Set() } = {}
+  { includeAuditAnomalies = false, exclude = null, ignorePaths = new Set(), collectedFiles = null } = {}
 ) {
   if (!baseDir || !fs.existsSync(baseDir)) return;
 
   if (!includeAuditAnomalies) {
-    const files = walkFiles(baseDir, HASH_IGNORE_DIRS, ignorePaths).sort();
-    for (const file of files) {
-      if (isExcludedHashPath(rootDir, file, exclude)) continue;
-      const base = path.basename(file);
-      if (/\.(db|db-wal|db-shm|sqlite|sqlite3|sqlite-wal|sqlite-shm|log)$/i.test(base)) continue;
-      const rel = toPosix(path.relative(rootDir, file));
-      hasher.update(`F:${rel}\0`);
-      hasher.update(fs.readFileSync(file));
-      hasher.update('\0');
+    const entriesToHash = [];
+    const activeRealDirs = new Set();
+    try {
+      activeRealDirs.add(fs.realpathSync(baseDir));
+    } catch {
+      activeRealDirs.add(path.resolve(baseDir));
+    }
+
+    function walkNormal(dir) {
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (HASH_IGNORE_DIRS.has(entry.name) || entry.name.startsWith('.verify-')) continue;
+        const full = path.join(dir, entry.name);
+        if (ignorePaths.size > 0 && ignorePaths.has(path.resolve(full))) continue;
+        if (isExcludedHashPath(rootDir, full, exclude)) continue;
+        const rel = toPosix(path.relative(rootDir, full));
+
+        if (entry.isSymbolicLink()) {
+          let linkTarget = '<unreadable>';
+          let targetContent = null;
+          let targetDir = null;
+          try {
+            linkTarget = fs.readlinkSync(full);
+            const realTarget = fs.realpathSync(full);
+            if (isPathInside(rootDir, realTarget)) {
+              const st = fs.statSync(realTarget);
+              if (st.isFile()) {
+                if (!/\.(db|db-wal|db-shm|sqlite|sqlite3|sqlite-wal|sqlite-shm|log)$/i.test(entry.name)) {
+                  targetContent = fs.readFileSync(realTarget);
+                  if (collectedFiles) collectedFiles.push(full);
+                }
+              } else if (st.isDirectory() && !activeRealDirs.has(realTarget)) {
+                targetDir = realTarget;
+              }
+            }
+          } catch {}
+          entriesToHash.push({ kind: 'symlink', rel, linkTarget, targetContent });
+          if (targetDir) {
+            activeRealDirs.add(targetDir);
+            try {
+              walkNormal(full);
+            } finally {
+              activeRealDirs.delete(targetDir);
+            }
+          }
+          continue;
+        }
+
+        if (entry.isDirectory()) {
+          let realSub = null;
+          try {
+            realSub = fs.realpathSync(full);
+            if (activeRealDirs.has(realSub)) continue;
+          } catch {}
+          if (realSub) activeRealDirs.add(realSub);
+          try {
+            walkNormal(full);
+          } finally {
+            if (realSub) activeRealDirs.delete(realSub);
+          }
+        } else if (entry.isFile()) {
+          if (/\.(db|db-wal|db-shm|sqlite|sqlite3|sqlite-wal|sqlite-shm|log)$/i.test(entry.name)) continue;
+          entriesToHash.push({ kind: 'file', rel, full });
+          if (collectedFiles) collectedFiles.push(full);
+        }
+      }
+    }
+
+    walkNormal(baseDir);
+    for (const item of entriesToHash) {
+      if (item.kind === 'symlink') {
+        hasher.update(`L:${item.rel}->${item.linkTarget}\0`);
+        if (item.targetContent) {
+          hasher.update(item.targetContent);
+          hasher.update('\0');
+        }
+      } else {
+        hasher.update(`F:${item.rel}\0`);
+        hasher.update(fs.readFileSync(item.full));
+        hasher.update('\0');
+      }
     }
     return;
   }
@@ -226,9 +322,11 @@ function collectTransitiveProjectNames(graph, startProject) {
  */
 export function computeTaskHash(workspace, graph, { projectName, targetName, target, cliOptions = {} }) {
   const hasher = crypto.createHash('sha256');
-  const nodeMajorMinor = process.versions.node.split('.').slice(0, 2).join('.');
+  const cliFingerprint = computeCliFingerprint();
 
-  hasher.update(`nulweld-cache-v1\0${process.platform}\0${nodeMajorMinor}\0`);
+  hasher.update(
+    `nulweld-cache-v2\0${process.platform}\0${process.arch}\0${process.versions.node}\0${process.env.NODE_ENV ?? ''}\0${cliFingerprint}\0`
+  );
   hasher.update(`task:${projectName}:${targetName}\0`);
   hasher.update(`target:${stableStringify(target)}\0`);
   hasher.update(`cli:${stableStringify(cliOptions)}\0`);
@@ -243,16 +341,55 @@ export function computeTaskHash(workspace, graph, { projectName, targetName, tar
     }
   }
 
-  // Project + transitive dependency project files
+  // Project + transitive dependency project files (excluding task's own declared outputs)
   const includeAuditAnomalies = targetName === 'audit';
   const ignorePaths = workspace.distDir ? new Set([path.resolve(workspace.distDir)]) : new Set();
-  const relevantProjects = collectTransitiveProjectNames(graph, projectName);
+  const outputRelPaths = [];
+  if (Array.isArray(target?.outputs)) {
+    for (const relOut of target.outputs) {
+      if (typeof relOut === 'string' && relOut.trim()) {
+        outputRelPaths.push(relOut.trim());
+        ignorePaths.add(path.resolve(workspace.rootDir, relOut.trim()));
+      }
+    }
+  }
+  if (typeof cliOptions?.out === 'string' && cliOptions.out.trim()) {
+    const absCliOut = path.resolve(workspace.rootDir, cliOptions.out.trim());
+    ignorePaths.add(absCliOut);
+    if (isPathInside(workspace.rootDir, absCliOut)) {
+      outputRelPaths.push(toPosix(path.relative(workspace.rootDir, absCliOut)));
+    }
+  }
+
+  const relevantSet = new Set(collectTransitiveProjectNames(graph, projectName));
+  const extraDirs = [];
+  // Include `api` / `apiProject` inputs when `nulweld:build` bundles a backend API
+  if (target?.executor === 'nulweld:build') {
+    const mergedOpts = { ...(target.options || {}), ...(cliOptions || {}) };
+    if (typeof mergedOpts.apiProject === 'string' && mergedOpts.apiProject && workspace.projects?.[mergedOpts.apiProject]) {
+      for (const name of collectTransitiveProjectNames(graph, mergedOpts.apiProject)) {
+        relevantSet.add(name);
+      }
+    } else if (typeof mergedOpts.api === 'string' && mergedOpts.api.trim()) {
+      const absApi = validateSafeDiskPath(workspace.rootDir, path.resolve(workspace.rootDir, mergedOpts.api.trim()));
+      if (absApi && fs.existsSync(absApi)) {
+        const apiDir = fs.statSync(absApi).isFile() ? path.dirname(absApi) : absApi;
+        extraDirs.push(apiDir);
+      }
+    }
+  }
+
+  const relevantProjects = [...relevantSet].sort();
   for (const pName of relevantProjects) {
     const proj = workspace.projects[pName];
     if (!proj) continue;
-    hashDirectoryInto(hasher, proj.rootDir, workspace.rootDir, { includeAuditAnomalies, ignorePaths });
+    hashDirectoryInto(hasher, proj.rootDir, workspace.rootDir, {
+      includeAuditAnomalies,
+      exclude: outputRelPaths,
+      ignorePaths,
+    });
 
-    // Include explicit external test directories and local test helpers when hashing a `test` target
+    // Include explicit external test directories and transitive local test helpers when hashing a `test` target
     if (targetName === 'test' && pName === projectName) {
       const testOpts = proj.targets?.test?.options;
       const testDirs = Array.isArray(testOpts?.testDirs)
@@ -260,22 +397,33 @@ export function computeTaskHash(workspace, graph, { projectName, targetName, tar
         : typeof testOpts?.testDir === 'string'
           ? [testOpts.testDir]
           : [];
+      const testDirSeedFiles = [];
       for (const relTestDir of testDirs) {
-        const absTestDir = validateSafeDiskPath(workspace.rootDir, path.resolve(workspace.rootDir, relTestDir));
+        if (typeof relTestDir !== 'string' || !relTestDir.trim()) continue;
+        const absTestDir = validateSafeDiskPath(workspace.rootDir, path.resolve(workspace.rootDir, relTestDir.trim()));
         if (absTestDir) {
-          hashDirectoryInto(hasher, absTestDir, workspace.rootDir, { exclude: testOpts?.exclude, ignorePaths });
+          hashDirectoryInto(hasher, absTestDir, workspace.rootDir, {
+            exclude: testOpts?.exclude,
+            ignorePaths,
+            collectedFiles: testDirSeedFiles,
+          });
         }
       }
+      const seedFiles = [...testDirSeedFiles];
       if (Array.isArray(testOpts?.files)) {
-        const seedFiles = [];
         for (const relFile of [...testOpts.files].sort()) {
-          const absFile = validateSafeDiskPath(workspace.rootDir, path.resolve(workspace.rootDir, relFile));
+          if (typeof relFile !== 'string' || !relFile.trim()) continue;
+          const absFile = validateSafeDiskPath(workspace.rootDir, path.resolve(workspace.rootDir, relFile.trim()));
           if (absFile && fs.existsSync(absFile) && fs.statSync(absFile).isFile()) {
             seedFiles.push(absFile);
           }
         }
+      }
+      if (seedFiles.length > 0) {
         const testFilesWithHelpers = collectLocalTestHelperFiles(workspace.rootDir, seedFiles);
+        const alreadyHashedFromTestDirs = new Set(testDirSeedFiles.map((f) => path.resolve(f)));
         for (const absFile of testFilesWithHelpers) {
+          if (alreadyHashedFromTestDirs.has(path.resolve(absFile))) continue;
           hasher.update(`TF:${toPosix(path.relative(workspace.rootDir, absFile))}\0`);
           hasher.update(fs.readFileSync(absFile));
           hasher.update('\0');
@@ -284,17 +432,40 @@ export function computeTaskHash(workspace, graph, { projectName, targetName, tar
     }
   }
 
+  for (const extraDir of extraDirs.sort()) {
+    hashDirectoryInto(hasher, extraDir, workspace.rootDir, {
+      includeAuditAnomalies: false,
+      exclude: outputRelPaths,
+      ignorePaths,
+    });
+  }
+
   return hasher.digest('hex');
 }
 
-function copyTree(srcDir, destDir) {
+function copyTree(srcDir, destDir, boundaryRoot = null) {
+  const realBoundary = boundaryRoot ? fs.realpathSync(path.resolve(boundaryRoot)) : null;
+  const srcLstat = fs.lstatSync(srcDir);
+  if (srcLstat.isSymbolicLink() || !srcLstat.isDirectory()) {
+    throw new Error(`Refusing to copy symbolic link or non-directory in cache: ${srcDir}`);
+  }
+  if (realBoundary) {
+    const realSrc = fs.realpathSync(srcDir);
+    if (!isPathInside(realBoundary, realSrc)) {
+      throw new Error(`Refusing to copy cache path outside boundary: ${srcDir}`);
+    }
+  }
   fs.mkdirSync(destDir, { recursive: true });
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
     const srcPath = path.join(srcDir, entry.name);
     const destPath = path.join(destDir, entry.name);
-    if (entry.isDirectory()) {
-      copyTree(srcPath, destPath);
-    } else if (entry.isFile()) {
+    const st = fs.lstatSync(srcPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to cache or restore symbolic link: ${srcPath}`);
+    }
+    if (st.isDirectory()) {
+      copyTree(srcPath, destPath, boundaryRoot);
+    } else if (st.isFile()) {
       fs.copyFileSync(srcPath, destPath);
     }
   }
@@ -335,8 +506,30 @@ function assertSafeCacheOutputPath(workspace, relOut, protectedDirs = []) {
   if (isPathInside(cacheDir, safePath)) {
     throw new Error(`Refusing unsafe cache output path "${relOut}" inside cache directory.`);
   }
-  const guarded = [workspace.rootDir, cacheDir, ...protectedDirs].filter(Boolean);
+  const gitDir = path.join(workspace.rootDir, '.git');
+  if (isPathInside(gitDir, safePath) || isPathInside(safePath, gitDir)) {
+    throw new Error(`Refusing unsafe cache output path "${relOut}" overlapping .git directory.`);
+  }
+
+  const guarded = [workspace.rootDir, cacheDir, gitDir, ...protectedDirs].filter(Boolean);
   assertSafeOutDir(safePath, guarded);
+
+  // Reject any cache output path overlapping any workspace project's rootDir or sourceRootDir
+  // unless explicitly located inside `workspace.distDir`.
+  const insideDist = Boolean(workspace.distDir && isPathInside(workspace.distDir, safePath));
+  if (!insideDist && Array.isArray(workspace.projectList)) {
+    for (const proj of workspace.projectList) {
+      for (const projDir of [proj.rootDir, proj.sourceRootDir]) {
+        if (!projDir) continue;
+        if (isPathInside(projDir, safePath) || isPathInside(safePath, projDir)) {
+          throw new Error(
+            `Refusing unsafe cache output path "${relOut}" because it overlaps project "${proj.name}" directory "${proj.rootRel}".`
+          );
+        }
+      }
+    }
+  }
+
   return safePath;
 }
 
@@ -345,28 +538,79 @@ export function restoreCacheOutputs(workspace, entry, outputs = [], { protectedD
   const outputsBase = path.join(entry.entryDir, 'outputs');
   if (!fs.existsSync(outputsBase)) return false;
 
-  // Validate all destination paths and verify every cached output exists BEFORE mutating disk
+  let realOutputsBase;
+  try {
+    const baseLstat = fs.lstatSync(outputsBase);
+    if (baseLstat.isSymbolicLink() || !baseLstat.isDirectory()) return false;
+    realOutputsBase = fs.realpathSync(outputsBase);
+  } catch {
+    return false;
+  }
+
+  // Validate all destination paths and verify every cached output exists (without symlinks) BEFORE mutating disk
   const plan = [];
   for (const relOut of outputs) {
     const safeDest = assertSafeCacheOutputPath(workspace, relOut, protectedDirs);
     const key = sha256Hex(toPosix(relOut)).slice(0, 16);
     const cachedPath = path.join(outputsBase, key);
-    if (!fs.existsSync(cachedPath)) return false;
-    const stat = fs.statSync(cachedPath);
+    let stat;
+    try {
+      stat = fs.lstatSync(cachedPath);
+    } catch {
+      return false;
+    }
+    if (stat.isSymbolicLink()) return false;
+    try {
+      const realCached = fs.realpathSync(cachedPath);
+      if (!isPathInside(realOutputsBase, realCached)) return false;
+    } catch {
+      return false;
+    }
     plan.push({ safeDest, cachedPath, stat });
   }
 
   for (const { safeDest, cachedPath, stat } of plan) {
     fs.rmSync(safeDest, { recursive: true, force: true });
-    if (stat.isDirectory()) {
-      copyTree(cachedPath, safeDest);
-    } else if (stat.isFile()) {
-      fs.mkdirSync(path.dirname(safeDest), { recursive: true });
-      fs.copyFileSync(cachedPath, safeDest);
+    try {
+      if (stat.isDirectory()) {
+        copyTree(cachedPath, safeDest, realOutputsBase);
+      } else if (stat.isFile()) {
+        fs.mkdirSync(path.dirname(safeDest), { recursive: true });
+        fs.copyFileSync(cachedPath, safeDest);
+      }
+    } catch {
+      return false;
     }
   }
 
   return true;
+}
+
+function hasAllCachedOutputs(entryDir, outputs) {
+  if (!Array.isArray(outputs) || outputs.length === 0) return true;
+  const outputsBase = path.join(entryDir, 'outputs');
+  if (!fs.existsSync(outputsBase)) return false;
+  for (const relOut of outputs) {
+    const key = sha256Hex(toPosix(relOut)).slice(0, 16);
+    if (!fs.existsSync(path.join(outputsBase, key))) return false;
+  }
+  return true;
+}
+
+function sweepStaleCacheTemps(cacheDir, maxAgeMs = 5 * 60 * 1000) {
+  try {
+    const now = Date.now();
+    for (const entry of fs.readdirSync(cacheDir, { withFileTypes: true })) {
+      if (!entry.name.startsWith('.tmp-')) continue;
+      const full = path.join(cacheDir, entry.name);
+      try {
+        const st = fs.lstatSync(full);
+        if (now - st.mtimeMs > maxAgeMs) {
+          fs.rmSync(full, { recursive: true, force: true });
+        }
+      } catch {}
+    }
+  } catch {}
 }
 
 export function writeCacheEntry(
@@ -377,11 +621,12 @@ export function writeCacheEntry(
   if (!workspace?.cache?.enabled || !hash) return false;
   const cacheDir = getCacheDir(workspace);
   fs.mkdirSync(cacheDir, { recursive: true });
+  sweepStaleCacheTemps(cacheDir);
 
   const finalDir = validateSafeDiskPath(cacheDir, path.join(cacheDir, hash));
   if (!finalDir) return false;
 
-  // Validate all output paths up front so unsafe outputs (`"."`, `".nulweld"`, project root) are rejected cleanly
+  // Validate all output paths up front so unsafe outputs (`"."`, `".nulweld"`, `.git`, project root) are rejected cleanly
   const validatedOutputs = [];
   if (Array.isArray(outputs) && outputs.length > 0) {
     for (const relOut of outputs) {
@@ -393,6 +638,42 @@ export function writeCacheEntry(
   const tmpDir = path.join(cacheDir, `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
   try {
     fs.mkdirSync(tmpDir, { recursive: true });
+
+    if (validatedOutputs.length > 0) {
+      const outputsBase = path.join(tmpDir, 'outputs');
+      fs.mkdirSync(outputsBase, { recursive: true });
+      const realWorkspaceRoot = fs.realpathSync(workspace.rootDir);
+      for (const { relOut, safeSrc } of validatedOutputs) {
+        let stat;
+        try {
+          stat = fs.lstatSync(safeSrc);
+        } catch {
+          // Missing declared output -> refuse to publish an incomplete cache entry
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+          return false;
+        }
+        if (stat.isSymbolicLink()) {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+          return false;
+        }
+        const realSrc = fs.realpathSync(safeSrc);
+        if (!isPathInside(realWorkspaceRoot, realSrc)) {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+          return false;
+        }
+        const key = sha256Hex(toPosix(relOut)).slice(0, 16);
+        const dest = path.join(outputsBase, key);
+        if (stat.isDirectory()) {
+          copyTree(safeSrc, dest, realWorkspaceRoot);
+        } else if (stat.isFile()) {
+          fs.copyFileSync(safeSrc, dest);
+        } else {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+          return false;
+        }
+      }
+    }
+
     fs.writeFileSync(
       path.join(tmpDir, 'meta.json'),
       JSON.stringify({ ...meta, hash, cachedAt: new Date().toISOString() }, null, 2) + '\n',
@@ -401,33 +682,20 @@ export function writeCacheEntry(
     fs.writeFileSync(path.join(tmpDir, 'stdout.log'), String(stdout || ''), 'utf8');
     fs.writeFileSync(path.join(tmpDir, 'stderr.log'), String(stderr || ''), 'utf8');
 
-    if (validatedOutputs.length > 0) {
-      const outputsBase = path.join(tmpDir, 'outputs');
-      fs.mkdirSync(outputsBase, { recursive: true });
-      for (const { relOut, safeSrc } of validatedOutputs) {
-        if (!fs.existsSync(safeSrc)) continue;
-        const key = sha256Hex(toPosix(relOut)).slice(0, 16);
-        const dest = path.join(outputsBase, key);
-        const stat = fs.statSync(safeSrc);
-        if (stat.isDirectory()) {
-          copyTree(safeSrc, dest);
-        } else if (stat.isFile()) {
-          fs.copyFileSync(safeSrc, dest);
-        }
-      }
-    }
-
-    // Content-addressed publishing: never delete an already-valid entry out from under concurrent readers.
-    if (fs.existsSync(path.join(finalDir, 'meta.json'))) {
+    // Content-addressed publishing: preserve already-complete entry; replace incomplete entries.
+    if (fs.existsSync(path.join(finalDir, 'meta.json')) && hasAllCachedOutputs(finalDir, outputs)) {
       fs.rmSync(tmpDir, { recursive: true, force: true });
       return true;
     }
 
     try {
+      if (fs.existsSync(finalDir)) {
+        fs.rmSync(finalDir, { recursive: true, force: true });
+      }
       fs.renameSync(tmpDir, finalDir);
       return true;
     } catch {
-      if (fs.existsSync(path.join(finalDir, 'meta.json'))) {
+      if (fs.existsSync(path.join(finalDir, 'meta.json')) && hasAllCachedOutputs(finalDir, outputs)) {
         fs.rmSync(tmpDir, { recursive: true, force: true });
         return true;
       }

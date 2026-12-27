@@ -1,27 +1,28 @@
 // @ts-check
+import { assertSafeNativeType } from '../utils.js';
 
 /**
- * Validates a non-negative finite integer (for LIMIT, OFFSET, scale).
+ * Validates a non-negative finite safe integer (for LIMIT, OFFSET, scale).
  * @param {unknown} value
  * @param {string} label
  * @returns {number}
  */
 function assertNonNegativeInt(value, label) {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-    throw new RangeError(`${label} must be a non-negative integer`);
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`${label} must be a non-negative safe integer`);
   }
   return value;
 }
 
 /**
- * Validates a positive finite integer (for precision, length).
+ * Validates a positive finite safe integer (for precision, length).
  * @param {unknown} value
  * @param {string} label
  * @returns {number}
  */
 function assertPositiveInt(value, label) {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
-    throw new RangeError(`${label} must be a positive integer`);
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new RangeError(`${label} must be a positive safe integer`);
   }
   return value;
 }
@@ -55,20 +56,26 @@ export class SqliteDialect {
 
   /**
    * Returns positional SQLite parameter placeholder (`?`).
-   * @param {number} _index1Based
+   * @param {number} index1Based
    * @returns {string}
    */
-  placeholder(_index1Based) {
+  placeholder(index1Based) {
+    if (typeof index1Based !== 'number' || !Number.isSafeInteger(index1Based) || index1Based < 1) {
+      throw new RangeError('Placeholder index must be a positive safe integer (>= 1)');
+    }
     return '?';
   }
 
   /**
    * Maps an ORM ColumnDef to a SQLite column type.
-   * @param {{ kind: string, length?: number, precision?: number, scale?: number }} colDef
+   * @param {{ kind?: string, type?: string, length?: number, precision?: number, scale?: number, nativeType?: string }} colDef
    * @returns {string}
    */
   mapColumnType(colDef) {
-    switch (colDef.kind) {
+    if (colDef && typeof colDef === 'object' && colDef.nativeType !== undefined && colDef.nativeType !== null) {
+      return assertSafeNativeType(colDef.nativeType);
+    }
+    switch (colDef.kind ?? colDef.type) {
       case 'uuid':
         return 'TEXT';
       case 'int':
@@ -122,12 +129,20 @@ export class SqliteDialect {
    * @param {string[]} updateCols
    * @returns {string}
    */
-  upsertClause(conflictCols, updateCols) {
-    const conflictList = conflictCols.map((c) => this.quoteIdent(c)).join(', ');
-    if (!updateCols || updateCols.length === 0) {
+  upsertClause(conflictCols, updateCols = []) {
+    const conflicts = Array.isArray(conflictCols) ? conflictCols : [];
+    const updates = Array.isArray(updateCols) ? updateCols : [];
+    if (conflicts.length === 0) {
+      if (updates.length > 0) {
+        throw new RangeError('SQLite upsertClause requires non-empty conflictCols when updateCols is non-empty');
+      }
+      return 'ON CONFLICT DO NOTHING';
+    }
+    const conflictList = conflicts.map((c) => this.quoteIdent(c)).join(', ');
+    if (updates.length === 0) {
       return `ON CONFLICT (${conflictList}) DO NOTHING`;
     }
-    const sets = updateCols
+    const sets = updates
       .map((c) => `${this.quoteIdent(c)} = excluded.${this.quoteIdent(c)}`)
       .join(', ');
     return `ON CONFLICT (${conflictList}) DO UPDATE SET ${sets}`;

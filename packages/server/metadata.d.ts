@@ -35,20 +35,33 @@ export declare function getOwnMeta(target: any, sym: symbol): any;
 export declare function getMeta(target: any, sym: symbol): any;
 export declare function setOwnMeta(target: any, sym: symbol, value: any): void;
 export declare function mergeClassMeta(target: any, sym: symbol, patch: Record<string, any>): Record<string, any>;
-export declare function addRouteMetadata(target: any, routeDef: Record<string, any>): void;
+export declare function addRouteMetadata(target: any, routeDef: Record<string, any>): Array<Record<string, any>>;
 export declare function getRoutesMetadata(target: any): Array<Record<string, any>>;
-export declare function addRouteParamMetadata(target: any, propertyKey: string | symbol, paramDef: Record<string, any>): void;
+export declare function addRouteParamMetadata(target: any, propertyKey: string | symbol, paramDef: Record<string, any>): Array<Record<string, any>>;
 export declare function getRouteParamsMetadata(target: any, propertyKey: string | symbol): Array<Record<string, any>>;
-export declare function addInjectParamMetadata(target: any, index: number, patch: Record<string, any>): void;
-export declare function addInjectPropertyMetadata(target: any, propertyKey: string | symbol, patch: Record<string, any>): void;
+export declare function addInjectParamMetadata(target: any, index: number, patch: Record<string, any>): {
+  params: Record<number, { token?: any; optional?: boolean }>;
+  properties: Record<string | symbol, { token?: any; optional?: boolean }>;
+};
+export declare function addInjectPropertyMetadata(target: any, propertyKey: string | symbol, patch: Record<string, any>): {
+  params: Record<number, { token?: any; optional?: boolean }>;
+  properties: Record<string | symbol, { token?: any; optional?: boolean }>;
+};
 export declare function getInjectMetadata(target: any): {
   params: Record<number, { token?: any; optional?: boolean }>;
   properties: Record<string | symbol, { token?: any; optional?: boolean }>;
 };
-export declare function appendPipelineMetadata(target: any, sym: symbol, items: any[], propertyKey?: string | symbol): void;
+export declare function appendPipelineMetadata(target: any, sym: symbol, items: any[], propertyKey?: string | symbol): {
+  class: any[];
+  methods: Record<string | symbol, any[]>;
+};
 export declare function getPipelineMetadata(target: any, sym: symbol, propertyKey?: string | symbol): any[];
-export declare function setRouteCustomMeta(target: any, key: string, value: any, propertyKey?: string | symbol): void;
+export declare function setRouteCustomMeta(target: any, key: string, value: any, propertyKey?: string | symbol): {
+  classMeta: Record<string, any>;
+  methods: Record<string | symbol, Record<string, any>>;
+};
 export declare function extractRbacGroups(meta: Record<string, any>, flatKey: string, groupKey: string): string[][];
+export declare function getMethodRouteCustomMeta(target: any, propertyKey: string | symbol): Record<string, any>;
 export declare function getRouteCustomMeta(target: any, propertyKey?: string | symbol): Record<string, any>;
-export declare function addLifecycleMetadata(target: any, phase: string, propertyKey: string | symbol): void;
+export declare function addLifecycleMetadata(target: any, phase: string, propertyKey: string | symbol): Record<string, Array<string | symbol>>;
 export declare function getLifecycleMetadata(target: any, phase: string): Array<string | symbol>;

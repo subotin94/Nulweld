@@ -297,4 +297,158 @@ describe('@nulweld/orm — AsyncLocalStorage Ambient Transactions, Nested SAVEPO
       await ds.destroy();
     }
   });
+
+  it('uses SAVEPOINT in EntityManager.transaction() without SQLite deadlock, invalidates EntityManager after close, guards concurrent commit/rollback, releases savepoints after rollback, and preserves primary tx errors', async () => {
+    const ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [LedgerEntity],
+      synchronize: true,
+    });
+    await ds.initialize();
+    try {
+      // 1. tx.manager.transaction() uses SAVEPOINT on SQLite (NO deadlock!) and enters ambient _txStorage
+      const tx = await ds.beginTransaction();
+      await tx.getRepository(LedgerEntity).save({ account: 'outer-handle', amount: 10 });
+
+      await assert.rejects(
+        () =>
+          tx.manager.transaction(async () => {
+            // Ambient top-level repo enlists automatically inside tx.manager.transaction()!
+            assert.equal(ds.isInTransaction, true);
+            await ds.getRepository(LedgerEntity).save({ account: 'inner-sp-fail', amount: 999 });
+            throw new Error('savepoint boom');
+          }),
+        /savepoint boom/
+      );
+
+      await tx.manager.transaction(async (subMgr) => {
+        await subMgr.getRepository(LedgerEntity).save({ account: 'inner-sp-ok', amount: 25 });
+      });
+
+      const capturedRepo = tx.getRepository(LedgerEntity);
+      await tx.commit();
+
+      const rows = await ds.getRepository(LedgerEntity).find({ order: { id: 'ASC' } });
+      assert.deepStrictEqual(
+        rows.map((r) => r.account),
+        ['outer-handle', 'inner-sp-ok']
+      );
+
+      // 2. EntityManager._invalidate() blocks use-after-close on captured tx repos & managers
+      await assert.rejects(() => capturedRepo.find(), TransactionError);
+      await assert.rejects(() => tx.manager.query('SELECT 1'), TransactionError);
+      await assert.rejects(() => tx.manager.transaction(async () => {}), TransactionError);
+
+      let leakedMgr = null;
+      await ds.transaction(async (mgr) => {
+        leakedMgr = mgr;
+      });
+      await assert.rejects(() => leakedMgr.query('SELECT 1'), TransactionError);
+      await assert.rejects(() => leakedMgr.execute('DELETE FROM ledger'), TransactionError);
+    } finally {
+      await ds.destroy();
+    }
+
+    // 3. Concurrent commit/rollback prevented by 'committing' state, releaseSavepoint called after rollbackToSavepoint,
+    //    releaseConnection error never masks primary tx error, and sync Symbol.dispose catches async rejection cleanly
+    const log = [];
+    let releaseCommit = null;
+    const mockConn = {
+      async query() {
+        return { rows: [], rowCount: 0 };
+      },
+      async execute() {
+        return { rowCount: 0 };
+      },
+      async begin() {
+        log.push('begin');
+      },
+      async commit() {
+        log.push('commit:start');
+        await new Promise((r) => {
+          releaseCommit = r;
+        });
+        log.push('commit:end');
+      },
+      async rollback() {
+        log.push('rollback');
+      },
+      async savepoint(name) {
+        log.push(`sp:${name}`);
+      },
+      async releaseSavepoint(name) {
+        log.push(`release_sp:${name}`);
+      },
+      async rollbackToSavepoint(name) {
+        log.push(`rollback_sp:${name}`);
+      },
+    };
+    let failRelease = false;
+    const mockDriver = {
+      dialect: { name: 'sqlite', quoteIdent: (n) => `"${n}"`, placeholder: () => '?' },
+      async connect() {},
+      async close() {},
+      async query() {
+        return { rows: [], rowCount: 0 };
+      },
+      async execute() {
+        return { rowCount: 0 };
+      },
+      async acquireConnection() {
+        return mockConn;
+      },
+      async releaseConnection() {
+        log.push('releaseConn');
+        if (failRelease) throw new Error('release failed');
+      },
+      async ping() {
+        return true;
+      },
+      async [Symbol.asyncDispose]() {},
+    };
+
+    const customDs = new DataSource({ type: 'custom', driver: mockDriver });
+    await customDs.initialize();
+
+    // Concurrent commit + rollback race
+    const txRace = await customDs.beginTransaction();
+    const pCommit = txRace.commit();
+    assert.equal(txRace.status, 'committing');
+    await assert.rejects(() => txRace.commit(), TransactionError);
+    await assert.rejects(() => txRace.rollback(), TransactionError);
+    releaseCommit();
+    await pCommit;
+    assert.equal(txRace.status, 'committed');
+
+    // Nested savepoint calls releaseSavepoint after rollbackToSavepoint AND releaseConnection error does not mask primary tx error
+    log.length = 0;
+    failRelease = true;
+    await assert.rejects(
+      () =>
+        customDs.transaction(async () => {
+          await assert.rejects(
+            () =>
+              customDs.transaction(async () => {
+                throw new Error('inner-err');
+              }),
+            /inner-err/
+          );
+          throw new Error('primary-outer-err');
+        }),
+      /primary-outer-err/
+    );
+    assert.ok(log.includes('rollback_sp:sp_1'));
+    assert.ok(log.includes('release_sp:sp_1'));
+    assert.ok(log.indexOf('rollback_sp:sp_1') < log.indexOf('release_sp:sp_1'));
+
+    // Sync [Symbol.dispose]() attaches .catch() so rejected rollback/release does not cause UnhandledPromiseRejection
+    const txSync = await customDs.beginTransaction();
+    mockConn.rollback = async () => {
+      throw new Error('async rollback failure');
+    };
+    txSync[Symbol.dispose]();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(txSync.status, 'rolled_back');
+  });
 });

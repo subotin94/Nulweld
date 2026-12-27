@@ -434,9 +434,16 @@ export class GreetingCard extends Component<{ env: string }> {
   });
 
   it('hosts demo-fullstack/ on a single port in SSR mode via WebAppModule', async () => {
+    const webDir = makeTempDir('nulweld-fullstack-ssr-');
+    fs.writeFileSync(
+      path.join(webDir, 'index.html'),
+      '<!DOCTYPE html><html><head><title>Nulweld Full-Stack</title></head><body><div id="app"><!--ssr-outlet--></div><!--ssr-state--></body></html>',
+      'utf8',
+    );
     const { app } = await createFullstackApp({
       database: ':memory:',
       renderMode: 'ssr',
+      webDir,
       seed: true,
     });
     try {

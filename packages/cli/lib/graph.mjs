@@ -90,19 +90,124 @@ function extractHtmlProjectRefs(html) {
   return refs;
 }
 
+function stripStyleCommentsPreserveStringsAndUrls(source) {
+  let out = '';
+  const len = source.length;
+  let i = 0;
+  while (i < len) {
+    const ch = source[i];
+    // Preserve quoted strings
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      out += ch;
+      i++;
+      while (i < len) {
+        const c = source[i++];
+        out += c;
+        if (c === '\\' && i < len) {
+          out += source[i++];
+          continue;
+        }
+        if (c === q) break;
+      }
+      continue;
+    }
+    // Preserve url(...) verbatim (including unquoted url(//...) or url(https://...))
+    if (
+      (ch === 'u' || ch === 'U') &&
+      source.slice(i, i + 4).toLowerCase() === 'url(' &&
+      (i === 0 || !/[a-zA-Z0-9_-]/.test(source[i - 1]))
+    ) {
+      out += source.slice(i, i + 4);
+      i += 4;
+      let depth = 1;
+      let q = null;
+      while (i < len && depth > 0) {
+        const c = source[i++];
+        out += c;
+        if (q) {
+          if (c === '\\' && i < len) out += source[i++];
+          else if (c === q) q = null;
+        } else if (c === '"' || c === "'") {
+          q = c;
+        } else if (c === '(') {
+          depth++;
+        } else if (c === ')') {
+          depth--;
+        }
+      }
+      continue;
+    }
+    // Block comment /* ... */ (preserve newlines)
+    if (ch === '/' && source[i + 1] === '*') {
+      out += '  ';
+      i += 2;
+      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
+        out += source[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      if (i < len) {
+        out += '  ';
+        i += 2;
+      }
+      continue;
+    }
+    // Single-line SCSS comment // ...
+    if (ch === '/' && source[i + 1] === '/') {
+      i += 2;
+      while (i < len && source[i] !== '\n') {
+        out += ' ';
+        i++;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 function extractStyleProjectRefs(source) {
   const refs = [];
-  const cleaned = source
-    .replace(/\/\*[\s\S]*?\*\//g, (block) => block.replace(/[^\n]/g, ' '))
-    .replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
-  const re = /(?:@(?:use|forward|import)\s+(?:url\(\s*)?['"]([^'"]+)['"]|url\(\s*['"]?([^'")\s]+)['"]?\s*\))/gi;
+  const cleaned = stripStyleCommentsPreserveStringsAndUrls(source);
+
+  // 1. @use / @forward / @import (including comma-separated `@import 'a', 'b';`)
+  const atRe = /@(use|forward|import)\s+([^;{}\n]+)/gi;
   let m;
-  while ((m = re.exec(cleaned)) !== null) {
-    const ref = (m[1] || m[2] || '').trim();
+  while ((m = atRe.exec(cleaned)) !== null) {
+    const stmt = m[2];
+    const line = cleaned.slice(0, m.index).split('\n').length;
+    const kind = m[1].toLowerCase();
+    if (kind === 'import') {
+      const itemRe = /(?:url\(\s*)?['"]([^'"]+)['"]|url\(\s*([^'")\s]+)\s*\)/gi;
+      let im;
+      while ((im = itemRe.exec(stmt)) !== null) {
+        const ref = (im[1] || im[2] || '').trim();
+        if (!ref || /^(?:https?:|data:|#)/i.test(ref)) continue;
+        refs.push({ specifier: ref, line });
+      }
+    } else {
+      const single = /^\s*['"]([^'"]+)['"]/.exec(stmt);
+      if (single) {
+        const ref = single[1].trim();
+        if (ref && !/^(?:https?:|data:|#)/i.test(ref)) {
+          refs.push({ specifier: ref, line });
+        }
+      }
+    }
+  }
+
+  // 2. Standalone url(...) asset references (skip @import url(...) already captured above)
+  const urlRe = /url\(\s*(['"]?)([^'")\s]+)\1\s*\)/gi;
+  while ((m = urlRe.exec(cleaned)) !== null) {
+    const before = cleaned.slice(Math.max(0, m.index - 20), m.index);
+    if (/@import\s+$/i.test(before)) continue;
+    const ref = (m[2] || '').trim();
     if (!ref || /^(?:https?:|data:|#)/i.test(ref)) continue;
     const line = cleaned.slice(0, m.index).split('\n').length;
     refs.push({ specifier: ref, line });
   }
+
   return refs;
 }
 
@@ -234,24 +339,40 @@ export function buildProjectGraph(workspace) {
       ];
 
       for (const s of specs) {
-        const spec = s.specifier;
-        if (!spec || spec.startsWith('node:')) continue;
+        const rawSpec = s.specifier;
+        if (!rawSpec || rawSpec.startsWith('node:')) continue;
+        const cleanSpec = rawSpec.split(/[?#]/, 1)[0].trim();
+        if (!cleanSpec || cleanSpec.startsWith('node:')) continue;
+        const normSpec =
+          cleanSpec === '.' || cleanSpec === '..' || /^[.]{1,2}[\\/]/.test(cleanSpec)
+            ? cleanSpec.replace(/\\/g, '/')
+            : cleanSpec;
 
         let targetProject = null;
         let resolvedPath = null;
         let viaImportPath = false;
 
-        if (spec.startsWith('./') || spec.startsWith('../')) {
-          resolvedPath = resolveRelativeDiskTarget(file, spec);
+        const mountHit = resolveWebMountTarget(workspace, normSpec);
+        if (mountHit) {
+          targetProject = mountHit.project;
+          resolvedPath = mountHit.diskPath;
+          viaImportPath = mountHit.viaImportPath;
+        } else if (
+          normSpec === '.' ||
+          normSpec === '..' ||
+          normSpec.startsWith('./') ||
+          normSpec.startsWith('../')
+        ) {
+          resolvedPath = resolveRelativeDiskTarget(file, normSpec);
           targetProject = findOwningProject(workspace, resolvedPath);
         } else {
-          const libHit = resolveWorkspaceLibSpecifier(workspace, spec);
+          const libHit = resolveWorkspaceLibSpecifier(workspace, normSpec);
           if (libHit) {
             targetProject = libHit.project;
             resolvedPath = libHit.diskPath;
             viaImportPath = true;
           } else {
-            const official = resolveOfficialPackageProject(workspace, spec);
+            const official = resolveOfficialPackageProject(workspace, normSpec);
             if (official) {
               targetProject = official;
               resolvedPath = official.entryAbs || official.rootDir;
@@ -268,7 +389,7 @@ export function buildProjectGraph(workspace) {
           target: targetProject.name,
           file: relFile,
           line: s.line,
-          specifier: spec,
+          specifier: rawSpec,
           resolvedPath,
           viaImportPath,
           typeOnly: Boolean(s.typeOnly),
@@ -291,6 +412,10 @@ export function buildProjectGraph(workspace) {
     const buildClient = project.targets?.build?.options?.clientProject;
     if (typeof buildClient === 'string' && buildClient) {
       addProjectEdge(project.name, buildClient, 'implicit-client');
+    }
+    const buildApi = project.targets?.build?.options?.apiProject;
+    if (typeof buildApi === 'string' && buildApi) {
+      addProjectEdge(project.name, buildApi, 'implicit-api');
     }
   }
 

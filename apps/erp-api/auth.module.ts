@@ -1,11 +1,6 @@
 import { DataSource, eq, getRepositoryToken, type Repository } from '@nulweld/orm';
 import {
-  IsEmail,
   IsEnum,
-  IsString,
-  MinLength,
-  ToLowerCase,
-  Trim,
   classToSchema,
 } from '@nulweld/schema';
 import {
@@ -30,8 +25,16 @@ import {
   type CanActivate,
   type ExecutionContext,
 } from '@nulweld/server';
+import { LoginBodySchema, LoginDto } from '@workspace/erp-shared';
 import { UserEntity, type User } from './entities.ts';
+import { isProductionPosture } from './env.ts';
 import { DEMO_CREDENTIALS } from './seed.ts';
+
+export { LoginBodySchema, LoginDto };
+
+// Precomputed dummy scrypt hash matching PasswordService defaults (N=16384, r=8, p=1, 16B salt, 64B key)
+// so failed logins for unknown or inactive accounts still perform full scrypt work (preventing user enumeration).
+const DUMMY_SCRYPT_HASH = `scrypt$16384$8$1$${'00'.repeat(16)}$${'00'.repeat(64)}`;
 
 export interface SafeUserProfile {
   id: string;
@@ -101,23 +104,11 @@ export async function resolveActiveUserFromPayload(
   };
 }
 
-export class LoginDto {
-  @Trim()
-  @ToLowerCase()
-  @IsEmail({ message: 'Please provide a valid email address' })
-  email!: string;
-
-  @IsString()
-  @MinLength(1, { message: 'Password is required' })
-  password!: string;
-}
-
 export class DemoLoginDto {
   @IsEnum(['admin', 'viewer'] as const)
   persona!: 'admin' | 'viewer';
 }
 
-export const LoginBodySchema = classToSchema(LoginDto);
 export const DemoLoginBodySchema = classToSchema(DemoLoginDto);
 
 @Injectable()
@@ -141,6 +132,7 @@ export class AuthService {
     });
 
     if (!user || !user.active || typeof user.passwordHash !== 'string') {
+      await this.passwordService.verify(password, DUMMY_SCRYPT_HASH);
       throw new UnauthorizedException('Invalid email or password');
     }
 
@@ -172,7 +164,7 @@ export class AuthService {
    * Eliminates hardcoded plaintext passwords from the browser bundle.
    */
   async loginDemoPersona(personaKey: 'admin' | 'viewer') {
-    if (process.env.NODE_ENV === 'production') {
+    if (isProductionPosture()) {
       throw new ForbiddenException('Demo quick-login is disabled in production');
     }
     const target = personaKey === 'admin' ? DEMO_CREDENTIALS.admin : DEMO_CREDENTIALS.viewer;
@@ -261,7 +253,7 @@ export class DemoAuthController {
   @Get('/personas', { summary: 'Return non-sensitive demo account hints for the quick-login bar (non-production only)' })
   @Public()
   personas() {
-    if (process.env.NODE_ENV === 'production') {
+    if (isProductionPosture()) {
       return { demoMode: false, personas: [] };
     }
     return {

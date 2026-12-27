@@ -323,15 +323,17 @@ export class ModuleRef {
 
   /**
    * Synchronously retrieve an instantiated provider by token.
+   * Strict encapsulation (`strict: true`) is enabled by default; pass `{ strict: false }` for global lookup.
    * @template T
    * @param {any} token
    * @param {{ strict?: boolean, optional?: boolean }} [opts]
    * @returns {T}
    */
   get(token, opts = {}) {
+    const strict = opts.strict !== false;
     return this._container.get(token, {
-      moduleNode: opts.strict ? this._defaultModule : undefined,
-      strict: Boolean(opts.strict),
+      moduleNode: strict ? this._defaultModule : undefined,
+      strict,
       optional: Boolean(opts.optional),
     });
   }
@@ -380,9 +382,9 @@ export class ModuleContainer {
     /** @type {any} */
     this.coreModule = null;
 
-    /** @type {Array<{ moduleNode: any, controllerDef: any, instance: any }>} */
+    /** @type {Array<{ moduleNode: any, controllerDef: any, instance: any, setupResult?: any }>} */
     this.controllerEntries = [];
-    /** @type {Array<{ moduleNode: any, gatewayDef: any, instance: any }>} */
+    /** @type {Array<{ moduleNode: any, gatewayDef: any, instance: any, setupResult?: any }>} */
     this.gatewayEntries = [];
     /** @type {Array<{ moduleNode: any, middleware: any }>} */
     this.moduleMiddlewares = [];
@@ -400,6 +402,8 @@ export class ModuleContainer {
     this._moduleInitRan = false;
     this._bootstrapped = false;
     this._shutDown = false;
+    /** @type {Promise<void> | null} */
+    this._shutdownPromise = null;
   }
 
   /**
@@ -539,6 +543,7 @@ export class ModuleContainer {
 
       for (const gwDef of modNode.gateways) {
         let instance = gwDef;
+        let setupResult = undefined;
         if (typeof gwDef === 'function') {
           const gwStack = [{ token: gwDef, name: gwDef.name || 'Gateway', scope: Scope.SINGLETON }];
           instance = await this.instantiateClassAsync(gwDef, modNode, gwStack);
@@ -548,8 +553,18 @@ export class ModuleContainer {
           if (descHooks) {
             this._trackLifecycleInstance(modNode, descHooks);
           }
+          if (typeof gwDef.setup === 'function') {
+            const gwStack = [{ token: gwDef, name: gwDef.name || 'Gateway', scope: Scope.SINGLETON }];
+            setupResult = runInInjectionContext(
+              (t, o) => this.resolveSync(t, modNode, o, gwStack),
+              () => gwDef.setup()
+            );
+            if (setupResult && typeof setupResult === 'object') {
+              this._trackLifecycleInstance(modNode, setupResult);
+            }
+          }
         }
-        this.gatewayEntries.push({ moduleNode: modNode, gatewayDef: gwDef, instance });
+        this.gatewayEntries.push({ moduleNode: modNode, gatewayDef: gwDef, instance, setupResult });
       }
 
       for (const mw of modNode.middleware) {
@@ -583,11 +598,15 @@ export class ModuleContainer {
    * @param {string} [signal]
    */
   async shutdown(signal) {
+    if (this._shutdownPromise) return this._shutdownPromise;
     if (this._shutDown) return;
     this._shutDown = true;
-    await this.callLifecycleHook('beforeApplicationShutdown', true, signal, { continueOnError: true });
-    await this.callLifecycleHook('onModuleDestroy', true, undefined, { continueOnError: true });
-    await this.callLifecycleHook('onApplicationShutdown', true, signal, { continueOnError: true });
+    this._shutdownPromise = (async () => {
+      await this.callLifecycleHook('beforeApplicationShutdown', true, signal, { continueOnError: true });
+      await this.callLifecycleHook('onModuleDestroy', true, undefined, { continueOnError: true });
+      await this.callLifecycleHook('onApplicationShutdown', true, signal, { continueOnError: true });
+    })();
+    return this._shutdownPromise;
   }
 
   /**
@@ -775,10 +794,12 @@ export class ModuleContainer {
       for (const rawExp of modNode.rawExports) {
         const exp = resolveForwardRef(rawExp);
         if (!exp) continue;
-        // Is it a re-exported module?
+        // Is it a re-exported module? Only modules present in `modNode.imports` may be re-exported.
         const maybeMod = this.modulesByKey.get(exp);
         if (maybeMod) {
-          modNode.exportedModules.add(maybeMod);
+          if (modNode.imports.includes(maybeMod)) {
+            modNode.exportedModules.add(maybeMod);
+          }
           continue;
         }
         // Is it a provider object `{ provide: Token, ... }`?
@@ -1172,17 +1193,16 @@ export class ModuleContainer {
 
     this._assertNoRequestScopeContagion(rec, resolvingStack);
 
+    const reqStore = rec.scope === Scope.REQUEST ? requestContextStorage.getStore() : null;
+
     if (rec.scope === Scope.SINGLETON && rec.initialized) {
       this._publishResolveDiagnostic(token, rec.moduleNode.name, rec.scope, true, startMs);
       return rec.instance;
     }
 
-    if (rec.scope === Scope.REQUEST) {
-      const reqStore = requestContextStorage.getStore();
-      if (reqStore && reqStore.requestScopedInstances.has(rec)) {
-        this._publishResolveDiagnostic(token, rec.moduleNode.name, rec.scope, true, startMs);
-        return reqStore.requestScopedInstances.get(rec);
-      }
+    if (rec.scope === Scope.REQUEST && reqStore && reqStore.requestScopedInstances.has(rec)) {
+      this._publishResolveDiagnostic(token, rec.moduleNode.name, rec.scope, true, startMs);
+      return reqStore.requestScopedInstances.get(rec);
     }
 
     const inStackIdx = resolvingStack.findIndex((e) => e.token === rec.token);
@@ -1203,39 +1223,75 @@ export class ModuleContainer {
       throw new CircularDependencyError(cycle);
     }
 
+    // Deduplicate concurrent async SINGLETON / REQUEST instantiations (checked after cycle detection)
+    if (rec.scope === Scope.SINGLETON && rec.initPromise) {
+      return rec.initPromise;
+    }
+    if (rec.scope === Scope.REQUEST && reqStore) {
+      if (!reqStore.requestScopedPending) {
+        reqStore.requestScopedPending = new Map();
+      }
+      const pending = reqStore.requestScopedPending.get(rec);
+      if (pending) {
+        return pending;
+      }
+    }
+
     const nextStack = [
       ...resolvingStack,
       { token: rec.token, name: tokenToString(rec.token), scope: rec.scope },
     ];
-    let instance;
-    try {
-      if (rec.kind === 'value') {
-        instance = rec.useValue;
-      } else if (rec.kind === 'factory') {
-        const deps = [];
-        for (const depTok of rec.inject || []) {
-          const isOpt = Boolean(depTok && typeof depTok === 'object' && depTok.optional);
-          const actualTok = depTok && typeof depTok === 'object' && 'token' in depTok ? depTok.token : depTok;
-          deps.push(await this.resolveAsync(actualTok, rec.moduleNode, { optional: isOpt }, nextStack, forwardBoxes));
+    let settled = false;
+    /** @type {Promise<any>} */
+    let createPromise;
+    createPromise = (async () => {
+      let instance;
+      try {
+        if (rec.kind === 'value') {
+          instance = rec.useValue;
+        } else if (rec.kind === 'factory') {
+          const deps = [];
+          for (const depTok of rec.inject || []) {
+            const isOpt = Boolean(depTok && typeof depTok === 'object' && depTok.optional);
+            const actualTok = depTok && typeof depTok === 'object' && 'token' in depTok ? depTok.token : depTok;
+            deps.push(await this.resolveAsync(actualTok, rec.moduleNode, { optional: isOpt }, nextStack, forwardBoxes));
+          }
+          const maybePromise = runInInjectionContext(
+            (t, o) => this.resolveSync(t, rec.moduleNode, o, nextStack, forwardBoxes),
+            () => rec.useFactory(...deps)
+          );
+          instance = maybePromise && typeof maybePromise.then === 'function'
+            ? await maybePromise
+            : maybePromise;
+        } else if (rec.kind === 'class') {
+          instance = await this.instantiateClassAsync(rec.useClass, rec.moduleNode, nextStack, forwardBoxes);
         }
-        const maybePromise = runInInjectionContext(
-          (t, o) => this.resolveSync(t, rec.moduleNode, o, nextStack, forwardBoxes),
-          () => rec.useFactory(...deps)
-        );
-        instance = maybePromise && typeof maybePromise.then === 'function'
-          ? await maybePromise
-          : maybePromise;
-      } else if (rec.kind === 'class') {
-        instance = await this.instantiateClassAsync(rec.useClass, rec.moduleNode, nextStack, forwardBoxes);
+
+        this._storeResolvedInstance(rec, instance, forwardBoxes);
+      } finally {
+        settled = true;
+        forwardBoxes.delete(rec);
+        if (rec.scope === Scope.SINGLETON && rec.initPromise === createPromise) {
+          rec.initPromise = null;
+        }
+        if (rec.scope === Scope.REQUEST && reqStore?.requestScopedPending?.get(rec) === createPromise) {
+          reqStore.requestScopedPending.delete(rec);
+        }
       }
 
-      this._storeResolvedInstance(rec, instance, forwardBoxes);
-    } finally {
-      forwardBoxes.delete(rec);
+      this._publishResolveDiagnostic(token, rec.moduleNode.name, rec.scope, false, startMs);
+      return instance;
+    })();
+
+    if (!settled) {
+      if (rec.scope === Scope.SINGLETON) {
+        rec.initPromise = createPromise;
+      } else if (rec.scope === Scope.REQUEST && reqStore) {
+        reqStore.requestScopedPending.set(rec, createPromise);
+      }
     }
 
-    this._publishResolveDiagnostic(token, rec.moduleNode.name, rec.scope, false, startMs);
-    return instance;
+    return createPromise;
   }
 
   /**
@@ -1410,6 +1466,21 @@ export class ModuleContainer {
         const inst = this.instantiateClassSync(item, moduleNode || this.rootModule, adHocStack);
         modMap.set(moduleNode, inst);
         return inst;
+      }
+      if (scope === Scope.REQUEST) {
+        const reqStore = requestContextStorage.getStore();
+        if (reqStore) {
+          let modMap = reqStore.requestScopedInstances.get(item);
+          if (!(modMap instanceof Map)) {
+            modMap = new Map();
+            reqStore.requestScopedInstances.set(item, modMap);
+          }
+          if (modMap.has(moduleNode)) return modMap.get(moduleNode);
+          const adHocStack = [{ token: item, name: item.name || 'PipelineComponent', scope: Scope.REQUEST }];
+          const inst = this.instantiateClassSync(item, moduleNode || this.rootModule, adHocStack);
+          modMap.set(moduleNode, inst);
+          return inst;
+        }
       }
       return this.instantiateClassSync(item, moduleNode || this.rootModule);
     }

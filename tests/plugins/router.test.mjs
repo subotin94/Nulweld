@@ -725,4 +725,227 @@ describe('@nulweld/router — plugin DI, nested layouts, RouterView & Link', () 
     unmountApp.unmount();
     assert.equal(capturedSignal.aborted, true);
   });
+
+  it('strips ASCII control chars, resolves dot-segments in parseLocation/normalizeBase, and guards history pushState/replaceState failures', async () => {
+    const router = createRouter({
+      mode: 'history',
+      base: '/\t/erp/\r\n',
+      routes: [
+        { path: '/', component: () => h('div', null, 'Home') },
+        { path: '/admin', component: () => h('div', null, 'Admin') },
+        { path: '/orders/:id', component: () => h('div', null, 'Order') },
+      ],
+    });
+    assert.equal(router.base, '/erp');
+
+    // Control characters stripped before slash collapse (prevents /\t/evil.com open redirect)
+    const ctrlRouter = createRouter({ mode: 'history', routes: [{ path: '/admin', component: () => h('div') }] });
+    assert.equal(ctrlRouter.resolve('/\t/evil.com').path, '/evil.com');
+    assert.equal(ctrlRouter.resolve('/\t/evil.com').href, '/evil.com');
+    assert.equal(ctrlRouter.resolve('/\r\n/evil.com').path, '/evil.com');
+    assert.equal(ctrlRouter.resolve('\x00//evil.com/phish').path, '/evil.com/phish');
+    assert.equal(ctrlRouter.resolve('/\n\\evil.com').path, '/evil.com');
+
+    // Dot-segments (. and ..) resolved with root-clamped stack
+    assert.equal(ctrlRouter.resolve('/orders/../admin').path, '/admin');
+    assert.equal(ctrlRouter.resolve('/orders/../admin').status, 200);
+    assert.equal(ctrlRouter.resolve('/../../../admin').path, '/admin');
+    assert.equal(ctrlRouter.resolve('/orders/./123').path, '/orders/123');
+    assert.equal(router.resolve('/erp/orders/../admin').path, '/admin');
+    assert.equal(router.resolve('/erp/orders/../admin').status, 200);
+
+    // SecurityError thrown by history.pushState/replaceState does not crash navigation or guard cancel
+    const prevWindow = globalThis.window;
+    globalThis.window = /** @type {any} */ ({
+      location: { pathname: '/', search: '', hash: '' },
+      history: {
+        pushState() {
+          throw new DOMException('Blocked by sandbox', 'SecurityError');
+        },
+        replaceState() {
+          throw new DOMException('Blocked by sandbox', 'SecurityError');
+        },
+        back() {},
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    });
+    try {
+      const secRouter = createRouter({
+        mode: 'history',
+        routes: [
+          { path: '/', component: () => h('div', null, 'Home') },
+          { path: '/ok', component: () => h('div', null, 'OK') },
+          { path: '/deny', component: () => h('div', null, 'Deny'), beforeEnter: () => false },
+        ],
+      });
+      await secRouter.push('/ok');
+      assert.equal(secRouter.current.value.path, '/ok');
+      await secRouter.replace('/');
+      assert.equal(secRouter.current.value.path, '/');
+    } finally {
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+    }
+  });
+
+  it('keeps router.isReady() pending on sync beforeEnter + async loader/lazy load, handles re-entrant sync guard navigation, and settles redirect loops', async () => {
+    const Dash = () => h('div', null, 'Dashboard');
+    let resolveLoader;
+
+    // 1. Initial route combining sync beforeEnter + async loader: isReady() MUST wait for loader
+    const router = createRouter({
+      mode: 'memory',
+      initialPath: '/dash',
+      routes: [
+        { path: '/', component: () => h('div', null, 'Home') },
+        { path: '/login', component: () => h('div', null, 'Login') },
+        { path: '/other', component: () => h('div', null, 'Other') },
+        {
+          path: '/dash',
+          beforeEnter: () => true,
+          load: async () => ({ default: Dash }),
+          loader: () => new Promise((r) => { resolveLoader = r; }),
+        },
+      ],
+    });
+
+    let readySettled = false;
+    const readyPromise = router.isReady().then((st) => {
+      readySettled = true;
+      return st;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(readySettled, false, 'isReady() must NOT resolve before async loader completes');
+    assert.equal(router.current.value.loading, true);
+
+    resolveLoader({ metrics: 42 });
+    const readyState = await readyPromise;
+    assert.equal(readySettled, true);
+    assert.equal(readyState.loading, false);
+    assert.equal(readyState.component, Dash);
+    assert.deepEqual(readyState.data, { metrics: 42 });
+
+    // 2. Re-entrant router.replace() inside sync beforeEnter stops subsequent guards and ignores stale return value
+    let secondGuardCalled = false;
+    const reentrantRouter = createRouter({
+      mode: 'memory',
+      routes: [
+        { path: '/', component: () => h('div', null, 'Home') },
+        { path: '/login', component: () => h('div', null, 'Login') },
+        { path: '/stale', component: () => h('div', null, 'Stale') },
+        {
+          path: '/parent',
+          beforeEnter: () => {
+            reentrantRouter.replace('/login');
+            return '/stale';
+          },
+          children: [
+            {
+              path: 'child',
+              component: () => h('div', null, 'Child'),
+              beforeEnter: () => {
+                secondGuardCalled = true;
+                return true;
+              },
+            },
+          ],
+        },
+      ],
+    });
+    await reentrantRouter.push('/parent/child');
+    assert.equal(reentrantRouter.current.value.path, '/login');
+    assert.equal(secondGuardCalled, false, 'superseded sync guard must not invoke next guard');
+
+    // 3. Initial redirect loop settles isReady() with redirect loop error
+    const loopRouter = createRouter({
+      mode: 'memory',
+      initialPath: '/a',
+      routes: [
+        { path: '/a', beforeEnter: () => '/b', component: () => h('div') },
+        { path: '/b', beforeEnter: () => '/a', component: () => h('div') },
+      ],
+    });
+    const loopState = await loopRouter.isReady();
+    assert.ok(loopState.error instanceof Error);
+    assert.match(loopState.error.message, /redirect loop/);
+  });
+
+  it('resets pendingHashEchoes on replaceState and caps pendingHashEchoes on synchronous hash push', async () => {
+    const prevWindow = globalThis.window;
+    const listeners = new Map();
+    let currentHash = '#/';
+    const fireHashChange = () => {
+      for (const fn of listeners.get('hashchange') || []) fn();
+    };
+    const fakeWindow = {
+      location: {
+        get hash() {
+          return currentHash;
+        },
+        set hash(val) {
+          // Async browser behavior: does NOT fire hashchange synchronously
+          currentHash = val;
+        },
+        pathname: '/',
+        search: '',
+      },
+      history: {
+        replaceState(_s, _t, url) {
+          if (typeof url === 'string' && url.startsWith('#')) currentHash = url;
+        },
+        pushState(_s, _t, url) {
+          if (typeof url === 'string' && url.startsWith('#')) currentHash = url;
+        },
+        back() {},
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = listeners.get(type) || [];
+        const idx = arr.indexOf(fn);
+        if (idx !== -1) arr.splice(idx, 1);
+      },
+    };
+
+    globalThis.window = /** @type {any} */ (fakeWindow);
+    try {
+      const hashRouter = createRouter({
+        mode: 'hash',
+        routes: [
+          { path: '/', component: () => h('div', null, 'Home') },
+          { path: '/a', component: () => h('div', null, 'A') },
+          { path: '/b', component: () => h('div', null, 'B') },
+        ],
+      });
+      const app = createApp(() => h(RouterView)).use(hashRouter);
+
+      // 1. push('/a') then replace('/b') resets pendingHashEchoes so user navigating back to #/a is NOT swallowed
+      await hashRouter.push('/a');
+      await hashRouter.replace('/b');
+      assert.equal(hashRouter.current.value.path, '/b');
+      currentHash = '#/a';
+      fireHashChange();
+      assert.equal(hashRouter.current.value.path, '/a', 'user hashchange back to #/a after replaceState must not be swallowed');
+
+      // 2. Multiple synchronous pushes cap pendingHashEchoes at 1
+      await hashRouter.push('/b');
+      await hashRouter.push('/a');
+      await hashRouter.push('/b');
+      // Single coalesced browser hashchange consumes the 1 pending echo
+      fireHashChange();
+      // Subsequent real hashchange to #/a works immediately
+      currentHash = '#/a';
+      fireHashChange();
+      assert.equal(hashRouter.current.value.path, '/a');
+
+      app.unmount();
+    } finally {
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+    }
+  });
 });

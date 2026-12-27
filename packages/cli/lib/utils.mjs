@@ -6,8 +6,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { CLI_REPO_ROOT } from './constants.mjs';
 import { discoverNpmImports } from '../npm-resolver.mjs';
+
+const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function cloneSafeJsonValue(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneSafeJsonValue(item));
+  }
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (FORBIDDEN_JSON_KEYS.has(k)) continue;
+      out[k] = cloneSafeJsonValue(v);
+    }
+    return out;
+  }
+  return value;
+}
 
 export function toPosix(p) {
   return p.split(path.sep).join('/');
@@ -27,6 +45,7 @@ export function hasUnsafeRawPath(rawUrl) {
   const rawPath = rawUrl.split(/[?#]/, 1)[0];
   if (/[\x00-\x1f\x7f]/.test(rawPath) || /%(?:0[0-9a-f]|1[0-9a-f]|7f)/i.test(rawPath)) return true;
   if (rawPath.includes('\\') || /%5c/i.test(rawPath)) return true;
+  if (rawPath.includes(':') || /%3a/i.test(rawPath)) return true;
 
   const hasTraversalSegment = (p) => {
     for (const seg of p.split('/')) {
@@ -39,7 +58,7 @@ export function hasUnsafeRawPath(rawUrl) {
 
   if (hasTraversalSegment(rawPath)) return true;
 
-  // Iteratively decode to catch double/multi-encoded traversal (%252e%252e, %255c, %2500, etc.)
+  // Iteratively decode to catch double/multi-encoded traversal (%252e%252e, %255c, %253a, %2500, etc.)
   let current = rawPath;
   for (let pass = 0; pass < 5; pass++) {
     let next;
@@ -48,7 +67,7 @@ export function hasUnsafeRawPath(rawUrl) {
     } catch {
       return true;
     }
-    if (/[\x00-\x1f\x7f]/.test(next) || next.includes('\\')) return true;
+    if (/[\x00-\x1f\x7f]/.test(next) || next.includes('\\') || next.includes(':')) return true;
     if (hasTraversalSegment(next)) return true;
     if (next === current) return false;
     current = next;
@@ -129,6 +148,9 @@ export function assertSafeOutDir(outDir, protectedDirs = []) {
   const resolvedOut = path.resolve(outDir);
   if (path.dirname(resolvedOut) === resolvedOut) {
     throw new Error(`Refusing to clear filesystem root as output directory: ${resolvedOut}`);
+  }
+  if (resolvedOut.split(/[\\/]+/).some((seg) => seg.toLowerCase() === '.git')) {
+    throw new Error(`Refusing to clear output directory "${resolvedOut}" because it targets .git metadata.`);
   }
   for (const dir of protectedDirs) {
     if (!dir) continue;
@@ -243,7 +265,15 @@ export function readNulweldConfig(appDir, workspaceRoot) {
   for (const file of candidates) {
     if (fs.existsSync(file)) {
       try {
-        return { path: file, config: JSON.parse(fs.readFileSync(file, 'utf8')) };
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return { path: file, config: { imports: {} } };
+        }
+        const safe = cloneSafeJsonValue(parsed);
+        if (!safe.imports || typeof safe.imports !== 'object' || Array.isArray(safe.imports)) {
+          safe.imports = {};
+        }
+        return { path: file, config: safe };
       } catch {
         return { path: file, config: { imports: {} } };
       }
@@ -272,6 +302,21 @@ export function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+const PACKAGE_DIR_TO_NULWELD_NAME = Object.freeze({
+  core: '@nulweld/web',
+  router: '@nulweld/router',
+  i18n: '@nulweld/i18n',
+  http: '@nulweld/http',
+  schema: '@nulweld/schema',
+  orm: '@nulweld/orm',
+  server: '@nulweld/server',
+  devtools: '@nulweld/devtools',
+  admin: '@nulweld/admin',
+  ui: '@nulweld/ui',
+  styles: '@nulweld/styles',
+  cli: '@nulweld/cli',
+});
+
 export function resolveWorkspacePackageFile(workspaceRoot, ...segments) {
   const candidates = [
     workspaceRoot ? path.join(workspaceRoot, 'packages', ...segments) : null,
@@ -280,6 +325,31 @@ export function resolveWorkspacePackageFile(workspaceRoot, ...segments) {
   for (const cand of candidates) {
     if (fs.existsSync(cand)) return cand;
   }
+
+  // Fallback for standalone npm installs outside the monorepo using Node's ESM resolver
+  if (segments.length >= 1 && typeof import.meta.resolve === 'function') {
+    const pkgDir = String(segments[0]);
+    const pkgName = PACKAGE_DIR_TO_NULWELD_NAME[pkgDir] || `@nulweld/${pkgDir}`;
+    const rest = segments.slice(1).join('/');
+    const specifiers = [];
+    if (!rest || rest === 'index.js' || rest === 'index.mjs' || rest === 'nulweld.mjs') {
+      specifiers.push(pkgName);
+    } else {
+      const noExt = rest.replace(/\.(?:m?js|cjs)$/i, '');
+      if (noExt !== rest) specifiers.push(`${pkgName}/${noExt}`);
+      specifiers.push(`${pkgName}/${rest}`);
+    }
+    for (const spec of specifiers) {
+      try {
+        const resolvedUrl = import.meta.resolve(spec);
+        if (resolvedUrl && resolvedUrl.startsWith('file:')) {
+          const resolvedPath = fileURLToPath(resolvedUrl);
+          if (fs.existsSync(resolvedPath)) return resolvedPath;
+        }
+      } catch {}
+    }
+  }
+
   return candidates[0];
 }
 

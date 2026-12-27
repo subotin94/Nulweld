@@ -129,19 +129,84 @@ export function addRouteMetadata(target, routeDef) {
 }
 
 /**
- * Read all route metadata entries from a decorated controller class (including prototype fallback).
+ * Collect the constructor prototype chain ordered from base class -> derived class.
+ * @param {any} target
+ * @returns {any[]}
+ */
+function getConstructorChain(target) {
+  const ctor = resolveMetaTarget(target);
+  if (!ctor || (typeof ctor !== 'function' && typeof ctor !== 'object')) return [];
+  if (typeof ctor !== 'function') return [ctor];
+  /** @type {Function[]} */
+  const chain = [];
+  let cur = ctor;
+  while (cur && cur !== Function.prototype && cur !== Object.prototype) {
+    chain.unshift(cur);
+    cur = Object.getPrototypeOf(cur);
+  }
+  return chain;
+}
+
+/**
+ * Read own symbol metadata from a constructor or its prototype without walking inheritance.
+ * @param {any} ctor
+ * @param {symbol} sym
+ * @returns {any}
+ */
+function getOwnCtorOrProtoMeta(ctor, sym) {
+  const own = getOwnMeta(ctor, sym);
+  if (own !== undefined) return own;
+  if (ctor?.prototype) {
+    return getOwnMeta(ctor.prototype, sym);
+  }
+  return undefined;
+}
+
+/**
+ * Normalize an RBAC metadata value (array or single string) into a deduplicated list of non-empty strings.
+ * @param {any} value
+ * @returns {string[]}
+ */
+function normalizeRbacStrings(value) {
+  const raw = Array.isArray(value)
+    ? value.flat()
+    : (typeof value === 'string' ? [value] : []);
+  /** @type {string[]} */
+  const out = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (trimmed && !out.includes(trimmed)) {
+        out.push(trimmed);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Read all route metadata entries across a controller class inheritance chain (base -> derived).
+ * Subclass routes for the same `propertyKey` replace inherited route entries for that key,
+ * while preserving all inherited routes on non-overridden methods.
  * @param {any} target
  * @returns {Array<any>}
  */
 export function getRoutesMetadata(target) {
   if (!target) return [];
-  const ctor = resolveMetaTarget(target);
-  const own = getOwnMeta(ctor, ROUTES_META);
-  if (Array.isArray(own)) return own;
-  const protoOwn = ctor?.prototype ? getOwnMeta(ctor.prototype, ROUTES_META) : undefined;
-  if (Array.isArray(protoOwn)) return protoOwn;
-  const inherited = ctor?.[ROUTES_META];
-  return Array.isArray(inherited) ? inherited : [];
+  const chain = getConstructorChain(target);
+  /** @type {Array<any>} */
+  let result = [];
+  for (let i = 0; i < chain.length; i++) {
+    const own = getOwnCtorOrProtoMeta(chain[i], ROUTES_META);
+    if (!Array.isArray(own) || own.length === 0) continue;
+    const overriddenKeys = new Set(own.map((r) => r?.propertyKey).filter((k) => k !== undefined));
+    if (overriddenKeys.size > 0 && result.length > 0) {
+      result = result.filter((r) => !overriddenKeys.has(r?.propertyKey));
+    }
+    result.push(...own);
+  }
+  return result;
 }
 
 /**
@@ -162,17 +227,22 @@ export function addRouteParamMetadata(target, propertyKey, paramDef) {
 }
 
 /**
- * Read sorted route parameter bindings for a controller method.
+ * Read sorted route parameter bindings for a controller method, walking base -> derived
+ * so adding own params on a subclass method never shadows inherited method param bindings.
  * @param {any} target
  * @param {string | symbol} propertyKey
  * @returns {Array<{ index: number, type: string, data?: string, pipes?: any[] }>}
  */
 export function getRouteParamsMetadata(target, propertyKey) {
   if (!target) return [];
-  const ctor = resolveMetaTarget(target);
-  const fromCtor = getOwnMeta(ctor, ROUTE_PARAMS_META)?.[propertyKey];
-  const fromProto = ctor?.prototype ? getOwnMeta(ctor.prototype, ROUTE_PARAMS_META)?.[propertyKey] : undefined;
-  const raw = fromCtor || fromProto || ctor?.[ROUTE_PARAMS_META]?.[propertyKey];
+  const chain = getConstructorChain(target);
+  let raw = null;
+  for (let i = 0; i < chain.length; i++) {
+    const map = getOwnCtorOrProtoMeta(chain[i], ROUTE_PARAMS_META);
+    if (map && typeof map === 'object' && Array.isArray(map[propertyKey])) {
+      raw = map[propertyKey];
+    }
+  }
   if (!Array.isArray(raw)) return [];
   return [...raw].sort((a, b) => a.index - b.index);
 }
@@ -217,19 +287,12 @@ export function addInjectPropertyMetadata(target, propertyKey, patch) {
 }
 
 /**
- * Normalize constructor & property DI metadata attached via `Symbol.for('nulweld.inject')`.
- * Supports `{ params, properties }` as well as legacy array/map formats.
- * @param {any} target
+ * Normalize a single class's raw `INJECT_META` entry.
+ * @param {any} raw
  * @returns {{ params: Record<number, { token?: any, optional?: boolean }>, properties: Record<string | symbol, { token?: any, optional?: boolean }> }}
  */
-export function getInjectMetadata(target) {
-  const empty = { params: {}, properties: {} };
-  if (!target) return empty;
-  const ctor = resolveMetaTarget(target);
-  const raw = getOwnMeta(ctor, INJECT_META)
-    ?? (ctor?.prototype ? getOwnMeta(ctor.prototype, INJECT_META) : undefined)
-    ?? ctor?.[INJECT_META];
-  if (!raw || typeof raw !== 'object') return empty;
+function normalizeRawInjectEntry(raw) {
+  if (!raw || typeof raw !== 'object') return { params: {}, properties: {} };
   if (Array.isArray(raw)) {
     /** @type {Record<number, { token?: any, optional?: boolean }>} */
     const params = {};
@@ -246,6 +309,50 @@ export function getInjectMetadata(target) {
     params: raw.params && typeof raw.params === 'object' ? raw.params : {},
     properties: raw.properties && typeof raw.properties === 'object' ? raw.properties : {},
   };
+}
+
+/**
+ * Normalize constructor & property DI metadata attached via `Symbol.for('nulweld.inject')`,
+ * walking the prototype chain base -> derived so subclass `@Inject` properties accumulate
+ * instead of stripping superclass `@Inject` properties or inherited constructor params.
+ * @param {any} target
+ * @returns {{ params: Record<number, { token?: any, optional?: boolean }>, properties: Record<string | symbol, { token?: any, optional?: boolean }> }}
+ */
+export function getInjectMetadata(target) {
+  /** @type {Record<number, { token?: any, optional?: boolean }>} */
+  let params = {};
+  /** @type {Record<string | symbol, { token?: any, optional?: boolean }>} */
+  const properties = {};
+  if (!target) return { params, properties };
+
+  const chain = getConstructorChain(target);
+  for (let i = 0; i < chain.length; i++) {
+    const cls = chain[i];
+    const raw = getOwnCtorOrProtoMeta(cls, INJECT_META);
+    const parsed = normalizeRawInjectEntry(raw);
+
+    const ownParamKeys = Object.keys(parsed.params);
+    if (ownParamKeys.length > 0) {
+      params = { ...parsed.params };
+    } else if (
+      i > 0 &&
+      (getOwnMeta(cls, PARAM_TYPES_META) !== undefined ||
+        Object.hasOwn(cls, '__nulweldParamTypes') ||
+        Object.hasOwn(cls, 'inject'))
+    ) {
+      // Subclass declared its own constructor metadata: do not bleed superclass @Inject ctor params
+      params = {};
+    }
+
+    for (const k of Object.keys(parsed.properties)) {
+      properties[k] = parsed.properties[k];
+    }
+    for (const symKey of Object.getOwnPropertySymbols(parsed.properties)) {
+      properties[symKey] = parsed.properties[symKey];
+    }
+  }
+
+  return { params, properties };
 }
 
 /**
@@ -277,7 +384,8 @@ export function appendPipelineMetadata(target, sym, items, propertyKey) {
 }
 
 /**
- * Read pipeline items (guards, interceptors, pipes, filters) from a class or method.
+ * Read pipeline items (guards, interceptors, pipes, filters) from a class or method,
+ * walking the prototype chain base -> derived so subclass metadata adds to inherited items.
  * @param {any} target
  * @param {symbol} sym
  * @param {string | symbol} [propertyKey]
@@ -285,19 +393,24 @@ export function appendPipelineMetadata(target, sym, items, propertyKey) {
  */
 export function getPipelineMetadata(target, sym, propertyKey) {
   if (!target) return [];
-  const ctor = resolveMetaTarget(target);
-  const raw = getOwnMeta(ctor, sym)
-    ?? (ctor?.prototype ? getOwnMeta(ctor.prototype, sym) : undefined)
-    ?? ctor?.[sym];
-  if (!raw) return [];
-  if (Array.isArray(raw)) {
-    return propertyKey === undefined ? [...raw] : [];
+  const chain = getConstructorChain(target);
+  /** @type {any[]} */
+  const out = [];
+  for (let i = 0; i < chain.length; i++) {
+    const raw = getOwnCtorOrProtoMeta(chain[i], sym);
+    if (!raw) continue;
+    if (Array.isArray(raw)) {
+      if (propertyKey === undefined) out.push(...raw);
+      continue;
+    }
+    if (propertyKey !== undefined) {
+      const list = raw.methods?.[propertyKey];
+      if (Array.isArray(list)) out.push(...list);
+    } else if (Array.isArray(raw.class)) {
+      out.push(...raw.class);
+    }
   }
-  if (propertyKey !== undefined) {
-    const list = raw.methods?.[propertyKey];
-    return Array.isArray(list) ? [...list] : [];
-  }
-  return Array.isArray(raw.class) ? [...raw.class] : [];
+  return out;
 }
 
 /**
@@ -316,33 +429,29 @@ function applyCustomMetaValue(targetObj, key, value) {
     return;
   }
 
-  if (key === ROUTE_META_KEYS.PERMISSIONS && Array.isArray(value)) {
-    const clean = [...new Set(value.filter(Boolean))];
+  if (key === ROUTE_META_KEYS.PERMISSIONS && (Array.isArray(value) || typeof value === 'string')) {
+    const clean = normalizeRbacStrings(value);
     if (clean.length === 0) return;
-    const prev = Array.isArray(targetObj[key]) ? targetObj[key] : [];
+    const prev = normalizeRbacStrings(targetObj[key]);
     // Decorators execute bottom-to-top; prepending preserves source declaration order.
     targetObj[key] = [...new Set([...clean, ...prev])];
     return;
   }
 
-  if (key === ROUTE_META_KEYS.ROLES && Array.isArray(value)) {
-    const clean = [...new Set(value.filter(Boolean))];
+  if (key === ROUTE_META_KEYS.ROLES && (Array.isArray(value) || typeof value === 'string')) {
+    const clean = normalizeRbacStrings(value);
     if (clean.length === 0) return;
-    const prevGroups = Array.isArray(targetObj[ROUTE_META_KEYS.ROLE_GROUPS])
-      ? targetObj[ROUTE_META_KEYS.ROLE_GROUPS]
-      : (Array.isArray(targetObj[key]) && targetObj[key].length > 0 ? [[...targetObj[key]]] : []);
+    const prevGroups = extractRbacGroups(targetObj, key, ROUTE_META_KEYS.ROLE_GROUPS);
     const nextGroups = [clean, ...prevGroups];
     targetObj[ROUTE_META_KEYS.ROLE_GROUPS] = nextGroups;
     targetObj[key] = [...new Set(nextGroups.flat())];
     return;
   }
 
-  if (key === ROUTE_META_KEYS.ANY_PERMISSIONS && Array.isArray(value)) {
-    const clean = [...new Set(value.filter(Boolean))];
+  if (key === ROUTE_META_KEYS.ANY_PERMISSIONS && (Array.isArray(value) || typeof value === 'string')) {
+    const clean = normalizeRbacStrings(value);
     if (clean.length === 0) return;
-    const prevGroups = Array.isArray(targetObj[ROUTE_META_KEYS.ANY_PERMISSION_GROUPS])
-      ? targetObj[ROUTE_META_KEYS.ANY_PERMISSION_GROUPS]
-      : (Array.isArray(targetObj[key]) && targetObj[key].length > 0 ? [[...targetObj[key]]] : []);
+    const prevGroups = extractRbacGroups(targetObj, key, ROUTE_META_KEYS.ANY_PERMISSION_GROUPS);
     const nextGroups = [clean, ...prevGroups];
     targetObj[ROUTE_META_KEYS.ANY_PERMISSION_GROUPS] = nextGroups;
     targetObj[key] = [...new Set(nextGroups.flat())];
@@ -379,7 +488,7 @@ export function setRouteCustomMeta(target, key, value, propertyKey) {
 }
 
 /**
- * Extract normalized RBAC OR-groups from a metadata record.
+ * Extract normalized RBAC OR-groups from a metadata record (handles arrays and single strings).
  * @param {Record<string, any>} meta
  * @param {string} flatKey
  * @param {string} groupKey
@@ -389,64 +498,113 @@ export function extractRbacGroups(meta, flatKey, groupKey) {
   if (!meta || typeof meta !== 'object') return [];
   if (Array.isArray(meta[groupKey]) && meta[groupKey].length > 0) {
     return meta[groupKey]
-      .filter((g) => Array.isArray(g) && g.length > 0)
-      .map((g) => [...new Set(g.filter(Boolean))]);
+      .map((g) => normalizeRbacStrings(g))
+      .filter((g) => g.length > 0);
   }
-  if (Array.isArray(meta[flatKey]) && meta[flatKey].length > 0) {
-    const clean = [...new Set(meta[flatKey].filter(Boolean))];
-    return clean.length > 0 ? [clean] : [];
-  }
-  return [];
+  const clean = normalizeRbacStrings(meta[flatKey]);
+  return clean.length > 0 ? [clean] : [];
 }
 
 /**
- * Read merged class + method custom metadata from `Symbol.for('nulweld.routeMeta')`.
+ * Merge a base custom metadata layer with an overlay layer (derived class or method),
+ * cumulatively merging headers and RBAC constraint groups while stripping inherited
+ * `isPublic: true` whenever the overlay declares RBAC metadata or `isPublic: false`.
+ * @param {Record<string, any>} baseLayer
+ * @param {Record<string, any>} overlayLayer
+ * @returns {Record<string, any>}
+ */
+function mergeRouteMetaLayers(baseLayer, overlayLayer) {
+  const base = baseLayer && typeof baseLayer === 'object' ? baseLayer : {};
+  const overlay = overlayLayer && typeof overlayLayer === 'object' ? overlayLayer : {};
+  const merged = { ...base, ...overlay };
+
+  if (base[ROUTE_META_KEYS.HEADERS] || overlay[ROUTE_META_KEYS.HEADERS]) {
+    merged[ROUTE_META_KEYS.HEADERS] = {
+      ...(base[ROUTE_META_KEYS.HEADERS] || {}),
+      ...(overlay[ROUTE_META_KEYS.HEADERS] || {}),
+    };
+  }
+
+  const baseRoleGroups = extractRbacGroups(base, ROUTE_META_KEYS.ROLES, ROUTE_META_KEYS.ROLE_GROUPS);
+  const overlayRoleGroups = extractRbacGroups(overlay, ROUTE_META_KEYS.ROLES, ROUTE_META_KEYS.ROLE_GROUPS);
+  const roleGroups = [...baseRoleGroups, ...overlayRoleGroups];
+  if (roleGroups.length > 0) {
+    merged[ROUTE_META_KEYS.ROLE_GROUPS] = roleGroups;
+    merged[ROUTE_META_KEYS.ROLES] = [...new Set(roleGroups.flat())];
+  }
+
+  const baseAnyPermGroups = extractRbacGroups(base, ROUTE_META_KEYS.ANY_PERMISSIONS, ROUTE_META_KEYS.ANY_PERMISSION_GROUPS);
+  const overlayAnyPermGroups = extractRbacGroups(overlay, ROUTE_META_KEYS.ANY_PERMISSIONS, ROUTE_META_KEYS.ANY_PERMISSION_GROUPS);
+  const anyPermGroups = [...baseAnyPermGroups, ...overlayAnyPermGroups];
+  if (anyPermGroups.length > 0) {
+    merged[ROUTE_META_KEYS.ANY_PERMISSION_GROUPS] = anyPermGroups;
+    merged[ROUTE_META_KEYS.ANY_PERMISSIONS] = [...new Set(anyPermGroups.flat())];
+  }
+
+  const basePerms = normalizeRbacStrings(base[ROUTE_META_KEYS.PERMISSIONS]);
+  const overlayPerms = normalizeRbacStrings(overlay[ROUTE_META_KEYS.PERMISSIONS]);
+  if (basePerms.length > 0 || overlayPerms.length > 0) {
+    merged[ROUTE_META_KEYS.PERMISSIONS] = [...new Set([...basePerms, ...overlayPerms])];
+  }
+
+  const overlayDeclaredRbac =
+    overlayRoleGroups.length > 0 ||
+    overlayPerms.length > 0 ||
+    overlayAnyPermGroups.length > 0;
+  if (
+    overlay[ROUTE_META_KEYS.PUBLIC] !== true &&
+    (overlay[ROUTE_META_KEYS.PUBLIC] === false || overlayDeclaredRbac)
+  ) {
+    delete merged[ROUTE_META_KEYS.PUBLIC];
+  }
+
+  return merged;
+}
+
+/**
+ * Read method-level custom metadata for `propertyKey` accumulated across base -> derived classes.
+ * @param {any} target
+ * @param {string | symbol} propertyKey
+ * @returns {Record<string, any>}
+ */
+export function getMethodRouteCustomMeta(target, propertyKey) {
+  if (!target || propertyKey === undefined) return {};
+  const chain = getConstructorChain(target);
+  /** @type {Record<string, any>} */
+  let acc = {};
+  for (let i = 0; i < chain.length; i++) {
+    const raw = getOwnCtorOrProtoMeta(chain[i], ROUTE_META);
+    const m = raw && typeof raw === 'object' ? raw.methods?.[propertyKey] : null;
+    if (m && typeof m === 'object') {
+      acc = mergeRouteMetaLayers(acc, m);
+    }
+  }
+  return acc;
+}
+
+/**
+ * Read merged class + method custom metadata from `Symbol.for('nulweld.routeMeta')`
+ * across the entire prototype chain (base -> derived).
  * @param {any} target
  * @param {string | symbol} [propertyKey]
  * @returns {Record<string, any>}
  */
 export function getRouteCustomMeta(target, propertyKey) {
   if (!target) return {};
-  const ctor = resolveMetaTarget(target);
-  const raw = getOwnMeta(ctor, ROUTE_META)
-    ?? (ctor?.prototype ? getOwnMeta(ctor.prototype, ROUTE_META) : undefined)
-    ?? ctor?.[ROUTE_META];
-  if (!raw || typeof raw !== 'object') return {};
-  const classMeta = raw.classMeta && typeof raw.classMeta === 'object' ? raw.classMeta : {};
-  const methodMeta = propertyKey !== undefined && raw.methods?.[propertyKey]
-    ? raw.methods[propertyKey]
-    : {};
-  const mergedHeaders = (classMeta.headers || methodMeta.headers)
-    ? { ...(classMeta.headers || {}), ...(methodMeta.headers || {}) }
-    : undefined;
-  const merged = { ...classMeta, ...methodMeta };
-  if (mergedHeaders) merged.headers = mergedHeaders;
-
-  const roleGroups = [
-    ...extractRbacGroups(classMeta, ROUTE_META_KEYS.ROLES, ROUTE_META_KEYS.ROLE_GROUPS),
-    ...extractRbacGroups(methodMeta, ROUTE_META_KEYS.ROLES, ROUTE_META_KEYS.ROLE_GROUPS),
-  ];
-  if (roleGroups.length > 0) {
-    merged[ROUTE_META_KEYS.ROLE_GROUPS] = roleGroups;
-    merged[ROUTE_META_KEYS.ROLES] = [...new Set(roleGroups.flat())];
+  const chain = getConstructorChain(target);
+  /** @type {Record<string, any>} */
+  let classMeta = {};
+  for (let i = 0; i < chain.length; i++) {
+    const raw = getOwnCtorOrProtoMeta(chain[i], ROUTE_META);
+    if (raw && typeof raw === 'object' && raw.classMeta && typeof raw.classMeta === 'object') {
+      classMeta = mergeRouteMetaLayers(classMeta, raw.classMeta);
+    }
   }
-
-  const anyPermGroups = [
-    ...extractRbacGroups(classMeta, ROUTE_META_KEYS.ANY_PERMISSIONS, ROUTE_META_KEYS.ANY_PERMISSION_GROUPS),
-    ...extractRbacGroups(methodMeta, ROUTE_META_KEYS.ANY_PERMISSIONS, ROUTE_META_KEYS.ANY_PERMISSION_GROUPS),
-  ];
-  if (anyPermGroups.length > 0) {
-    merged[ROUTE_META_KEYS.ANY_PERMISSION_GROUPS] = anyPermGroups;
-    merged[ROUTE_META_KEYS.ANY_PERMISSIONS] = [...new Set(anyPermGroups.flat())];
+  if (propertyKey === undefined) {
+    return classMeta;
   }
-
-  const classPerms = Array.isArray(classMeta[ROUTE_META_KEYS.PERMISSIONS]) ? classMeta[ROUTE_META_KEYS.PERMISSIONS] : [];
-  const methodPerms = Array.isArray(methodMeta[ROUTE_META_KEYS.PERMISSIONS]) ? methodMeta[ROUTE_META_KEYS.PERMISSIONS] : [];
-  if (classPerms.length > 0 || methodPerms.length > 0) {
-    merged[ROUTE_META_KEYS.PERMISSIONS] = [...new Set([...classPerms, ...methodPerms])];
-  }
-
-  return merged;
+  const methodMeta = getMethodRouteCustomMeta(target, propertyKey);
+  return mergeRouteMetaLayers(classMeta, methodMeta);
 }
 
 /**

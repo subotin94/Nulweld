@@ -28,6 +28,8 @@ const DEFAULT_ORM_CONFIG_FILES = [
   'data-source.js',
 ];
 
+const VALID_MIGRATION_FORMATS = new Set(['ts', 'js', 'mjs']);
+
 let ormImportCounter = 0;
 
 async function importFreshModule(filePath) {
@@ -119,7 +121,13 @@ async function loadSeedersFromDir(seedersDir) {
   return loaded;
 }
 
-async function loadOrmConfig({ config = null, cwd = process.cwd(), workspaceRoot = null } = {}) {
+async function loadOrmConfig({
+  config = null,
+  cwd = process.cwd(),
+  workspaceRoot = null,
+  loadMigrations = true,
+  loadSeeders = true,
+} = {}) {
   let configPath = null;
   if (config) {
     configPath = path.resolve(cwd, config);
@@ -196,24 +204,29 @@ async function loadOrmConfig({ config = null, cwd = process.cwd(), workspaceRoot
   const seedersDir = resolveRel(meta.seedersDir, path.join(configDir, 'seeders'));
   const entities = Array.isArray(meta.entities) ? meta.entities : dataSource.entities || [];
 
-  const inlineMigrations = Array.isArray(meta.migrations)
-    ? meta.migrations
-    : Array.isArray(dataSource.migrations)
-      ? dataSource.migrations
-      : [];
-  const dirMigrations = await loadMigrationsFromDir(migrationsDir);
-  const seenMigNames = new Set();
   const migrations = [];
-  for (const m of [...inlineMigrations, ...dirMigrations]) {
-    if (!m || !m.name || seenMigNames.has(m.name)) continue;
-    seenMigNames.add(m.name);
-    migrations.push(m);
+  if (loadMigrations) {
+    const inlineMigrations = Array.isArray(meta.migrations)
+      ? meta.migrations
+      : Array.isArray(dataSource.migrations)
+        ? dataSource.migrations
+        : [];
+    const dirMigrations = await loadMigrationsFromDir(migrationsDir);
+    const seenMigNames = new Set();
+    for (const m of [...inlineMigrations, ...dirMigrations]) {
+      if (!m || !m.name || seenMigNames.has(m.name)) continue;
+      seenMigNames.add(m.name);
+      migrations.push(m);
+    }
+    migrations.sort((a, b) => String(a.name).localeCompare(String(b.name)));
   }
-  migrations.sort((a, b) => String(a.name).localeCompare(String(b.name)));
 
-  const inlineSeeders = Array.isArray(meta.seeders) ? meta.seeders : [];
-  const dirSeeders = await loadSeedersFromDir(seedersDir);
-  const seeders = [...inlineSeeders, ...dirSeeders];
+  let seeders = [];
+  if (loadSeeders) {
+    const inlineSeeders = Array.isArray(meta.seeders) ? meta.seeders : [];
+    const dirSeeders = await loadSeedersFromDir(seedersDir);
+    seeders = [...inlineSeeders, ...dirSeeders];
+  }
 
   return {
     orm,
@@ -244,7 +257,17 @@ export async function dbGenerate({
   if (!name) {
     throw new Error('Missing migration name. Usage: nulweld db:generate <name> [--config <file>] [--from-db]');
   }
-  const ctx = await loadOrmConfig({ config, cwd, workspaceRoot });
+  const normalizedFormat = typeof format === 'string' ? format.trim().toLowerCase() : '';
+  if (!VALID_MIGRATION_FORMATS.has(normalizedFormat)) {
+    throw new Error(`Invalid --format value "${format}": expected one of ts, js, mjs.`);
+  }
+  const ctx = await loadOrmConfig({
+    config,
+    cwd,
+    workspaceRoot,
+    loadMigrations: false,
+    loadSeeders: false,
+  });
   const outputDir = out ? path.resolve(cwd, out) : ctx.migrationsDir;
   const snapshotPath = snapshot ? path.resolve(cwd, snapshot) : ctx.snapshotPath;
 
@@ -260,7 +283,7 @@ export async function dbGenerate({
       fromDb: Boolean(fromDb),
       snapshotPath,
       outputDir,
-      format,
+      format: normalizedFormat,
     });
 
     if (!silent) {
@@ -288,7 +311,7 @@ export async function dbGenerate({
 
     return { ...result, outputDir, snapshotPath };
   } finally {
-    if (ctx.dataSource.isInitialized) {
+    if (!ctx.wasAlreadyInitialized && ctx.dataSource.isInitialized) {
       await ctx.dataSource.destroy();
     }
   }
@@ -301,7 +324,13 @@ export async function dbMigrate({
   workspaceRoot = null,
   silent = false,
 } = {}) {
-  const ctx = await loadOrmConfig({ config, cwd, workspaceRoot });
+  const ctx = await loadOrmConfig({
+    config,
+    cwd,
+    workspaceRoot,
+    loadMigrations: true,
+    loadSeeders: false,
+  });
   try {
     if (!ctx.dataSource.isInitialized) {
       await ctx.dataSource.initialize();
@@ -325,7 +354,7 @@ export async function dbMigrate({
 
     return result;
   } finally {
-    if (ctx.dataSource.isInitialized) {
+    if (!ctx.wasAlreadyInitialized && ctx.dataSource.isInitialized) {
       await ctx.dataSource.destroy();
     }
   }
@@ -343,7 +372,13 @@ export async function dbRevert({
     throw new Error(`Invalid --steps value "${steps}": expected a positive integer (>= 1).`);
   }
 
-  const ctx = await loadOrmConfig({ config, cwd, workspaceRoot });
+  const ctx = await loadOrmConfig({
+    config,
+    cwd,
+    workspaceRoot,
+    loadMigrations: true,
+    loadSeeders: false,
+  });
   try {
     if (!ctx.dataSource.isInitialized) {
       await ctx.dataSource.initialize();
@@ -367,7 +402,7 @@ export async function dbRevert({
 
     return result;
   } finally {
-    if (ctx.dataSource.isInitialized) {
+    if (!ctx.wasAlreadyInitialized && ctx.dataSource.isInitialized) {
       await ctx.dataSource.destroy();
     }
   }
@@ -379,7 +414,13 @@ export async function dbStatus({
   workspaceRoot = null,
   silent = false,
 } = {}) {
-  const ctx = await loadOrmConfig({ config, cwd, workspaceRoot });
+  const ctx = await loadOrmConfig({
+    config,
+    cwd,
+    workspaceRoot,
+    loadMigrations: true,
+    loadSeeders: false,
+  });
   try {
     if (!ctx.dataSource.isInitialized) {
       await ctx.dataSource.initialize();
@@ -405,7 +446,7 @@ export async function dbStatus({
 
     return result;
   } finally {
-    if (ctx.dataSource.isInitialized) {
+    if (!ctx.wasAlreadyInitialized && ctx.dataSource.isInitialized) {
       await ctx.dataSource.destroy();
     }
   }
@@ -418,7 +459,13 @@ export async function dbSeed({
   workspaceRoot = null,
   silent = false,
 } = {}) {
-  const ctx = await loadOrmConfig({ config, cwd, workspaceRoot });
+  const ctx = await loadOrmConfig({
+    config,
+    cwd,
+    workspaceRoot,
+    loadMigrations: false,
+    loadSeeders: true,
+  });
   try {
     if (!ctx.dataSource.isInitialized) {
       await ctx.dataSource.initialize();
@@ -461,7 +508,7 @@ export async function dbSeed({
 
     return result;
   } finally {
-    if (ctx.dataSource.isInitialized) {
+    if (!ctx.wasAlreadyInitialized && ctx.dataSource.isInitialized) {
       await ctx.dataSource.destroy();
     }
   }

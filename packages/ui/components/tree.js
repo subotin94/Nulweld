@@ -14,17 +14,20 @@ import { RcCheckbox } from './checkbox.js';
 
 /**
  * Flatten currently visible tree nodes in visual order for keyboard navigation.
+ * Guards against null/non-object entries and cyclic node graphs via ancestor tracking.
  * @param {readonly any[]} nodes
  * @param {Set<string>} expandedSet
  * @param {number} depth
  * @param {string | null} parentId
  * @param {Array<{ node: any, depth: number, parentId: string | null, hasChildren: boolean, expanded: boolean, disabled: boolean }>} out
+ * @param {Set<any>} [ancestors]
  */
-function flattenVisible(nodes, expandedSet, depth, parentId, out) {
+function flattenVisible(nodes, expandedSet, depth, parentId, out, ancestors = new Set()) {
   if (!Array.isArray(nodes)) return;
   for (const node of nodes) {
     if (!node || typeof node !== 'object') continue;
     const id = String(node.id);
+    if (ancestors.has(node) || ancestors.has(id)) continue;
     const hasChildren = Array.isArray(node.children) && node.children.length > 0;
     const expanded = hasChildren && expandedSet.has(id);
     out.push({
@@ -36,7 +39,10 @@ function flattenVisible(nodes, expandedSet, depth, parentId, out) {
       disabled: Boolean(node.disabled),
     });
     if (expanded) {
-      flattenVisible(node.children, expandedSet, depth + 1, id, out);
+      const nextAncestors = new Set(ancestors);
+      nextAncestors.add(node);
+      nextAncestors.add(id);
+      flattenVisible(node.children, expandedSet, depth + 1, id, out, nextAncestors);
     }
   }
 }
@@ -262,7 +268,7 @@ export class RcTree extends Component {
         if (!entry.expanded) {
           toggleExpand(node);
         } else {
-          const firstChild = (node.children || []).find((/** @type {any} */ c) => c && !c.disabled);
+          const firstChild = (node.children || []).find((/** @type {any} */ c) => c && typeof c === 'object' && !c.disabled);
           if (firstChild) {
             focusNodeRow(String(firstChild.id));
           }
@@ -276,8 +282,10 @@ export class RcTree extends Component {
         if (entry.hasChildren && entry.expanded) {
           toggleExpand(node);
         } else if (entry.parentId !== null) {
+          const visited = new Set([id]);
           let ancestorId = entry.parentId;
-          while (ancestorId !== null) {
+          while (ancestorId !== null && !visited.has(ancestorId)) {
+            visited.add(ancestorId);
             const parentEntry = visibleEntries.find((x) => String(x.node.id) === ancestorId);
             if (!parentEntry) break;
             if (!parentEntry.disabled) {
@@ -322,9 +330,15 @@ export class RcTree extends Component {
      * Recursively render a tree node and its expanded children.
      * @param {any} node
      * @param {number} depth
+     * @param {Set<any>} [ancestors]
      */
-    const renderTreeNode = (node, depth) => {
+    const renderTreeNode = (node, depth, ancestors = new Set()) => {
+      if (!node || typeof node !== 'object') return null;
       const id = String(node.id);
+      if (ancestors.has(node) || ancestors.has(id)) return null;
+      const nextAncestors = new Set(ancestors);
+      nextAncestors.add(node);
+      nextAncestors.add(id);
       const hasChildren = Array.isArray(node.children) && node.children.length > 0;
       const isExpanded = hasChildren && expandedSet.has(id);
       const isSelected = selectionMode !== 'none' && selectedSet.has(id);
@@ -401,7 +415,7 @@ export class RcTree extends Component {
                 checked: isChecked,
                 disabled: isDisabled,
                 tabindex: -1,
-                'aria-label': typeof node.label === 'string' ? node.label : `Check ${id}`,
+                'aria-hidden': 'true',
                 onClick: (/** @type {any} */ e) => {
                   if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
                 },
@@ -421,7 +435,7 @@ export class RcTree extends Component {
           ? h(
               'div',
               { class: 'rc-tree-node-children', role: 'group' },
-              ...node.children.map((/** @type {any} */ child) => renderTreeNode(child, depth + 1)),
+              ...node.children.map((/** @type {any} */ child) => renderTreeNode(child, depth + 1, nextAncestors)),
             )
           : null,
       );
@@ -437,7 +451,7 @@ export class RcTree extends Component {
         'aria-multiselectable': selectionMode === 'multiple' ? 'true' : undefined,
         class: cx('rc-tree', cls, className),
       },
-      ...resolvedNodes.map((node) => renderTreeNode(node, 0)),
+      ...resolvedNodes.map((node) => renderTreeNode(node, 0, new Set())),
     );
   }
 }

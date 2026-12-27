@@ -1,21 +1,36 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+export function parsePort(rawPort: string | undefined, defaultPort = 3000): number {
+  if (rawPort === undefined) return defaultPort;
+  const trimmed = rawPort.trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid PORT "${rawPort}": expected an integer between 0 and 65535.`);
+  }
+  const port = Number(trimmed);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid PORT "${rawPort}": expected an integer between 0 and 65535.`);
+  }
+  return port;
+}
+
 export async function startFullstackServer() {
   // Only load the runtime TS/decorator hook when running raw TypeScript sources directly (not AOT dist/server/*.js)
   if (import.meta.url.endsWith('.ts') || import.meta.url.endsWith('.mts')) {
     await import('../../packages/server/register.mjs');
   }
-  const isProd = process.env.NODE_ENV === 'production';
-  const [{ createFullstackApp, resolveJwtSecret }, { resolveDatabasePath }] = await Promise.all([
-    import('./app.module.ts'),
-    import('./db.config.ts'),
-  ]);
-  // Fail fast in production if JWT_SECRET is missing, short, or default
+  const host = String(process.env.HOST || '127.0.0.1').trim() || '127.0.0.1';
+  const port = parsePort(process.env.PORT, 3000);
+  const [{ createFullstackApp, resolveJwtSecret }, { resolveDatabasePath }, { isProductionPosture }] =
+    await Promise.all([
+      import('./app.module.ts'),
+      import('./db.config.ts'),
+      import('./env.ts'),
+    ]);
+  const isProd = isProductionPosture(process.env, host);
+  // Fail fast in production posture if JWT_SECRET is missing, short, or default
   resolveJwtSecret(process.env.JWT_SECRET);
 
-  const port = Number(process.env.PORT ?? 3000);
-  const host = String(process.env.HOST || '127.0.0.1');
   const database = resolveDatabasePath(process.env.DATABASE_PATH);
 
   const renderModeEnv = String(process.env.NULWELD_RENDER_MODE || '').trim().toLowerCase();

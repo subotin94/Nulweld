@@ -45,6 +45,79 @@ function canPrecedeRegex(prevToken) {
   return false;
 }
 
+function decodeJsEscapeAt(source, backslashPos) {
+  const len = source.length;
+  const next = source[backslashPos + 1];
+  if (next === undefined) {
+    return { decoded: '', nextIndex: backslashPos + 1, lineDelta: 0 };
+  }
+  // Line continuations: \\\r\n, \\\n, \\\r, \\\u2028, \\\u2029
+  if (next === '\r') {
+    const consume = source[backslashPos + 2] === '\n' ? 3 : 2;
+    return { decoded: '', nextIndex: backslashPos + consume, lineDelta: 1 };
+  }
+  if (next === '\n' || next === '\u2028' || next === '\u2029') {
+    return { decoded: '', nextIndex: backslashPos + 2, lineDelta: 1 };
+  }
+  switch (next) {
+    case 'n': return { decoded: '\n', nextIndex: backslashPos + 2, lineDelta: 0 };
+    case 'r': return { decoded: '\r', nextIndex: backslashPos + 2, lineDelta: 0 };
+    case 't': return { decoded: '\t', nextIndex: backslashPos + 2, lineDelta: 0 };
+    case 'b': return { decoded: '\b', nextIndex: backslashPos + 2, lineDelta: 0 };
+    case 'f': return { decoded: '\f', nextIndex: backslashPos + 2, lineDelta: 0 };
+    case 'v': return { decoded: '\v', nextIndex: backslashPos + 2, lineDelta: 0 };
+    case '0': {
+      const after = source[backslashPos + 2];
+      if (!after || after < '0' || after > '7') {
+        return { decoded: '\0', nextIndex: backslashPos + 2, lineDelta: 0 };
+      }
+      break;
+    }
+    case '\\': return { decoded: '\\', nextIndex: backslashPos + 2, lineDelta: 0 };
+    case "'": return { decoded: "'", nextIndex: backslashPos + 2, lineDelta: 0 };
+    case '"': return { decoded: '"', nextIndex: backslashPos + 2, lineDelta: 0 };
+    case '`': return { decoded: '`', nextIndex: backslashPos + 2, lineDelta: 0 };
+    case 'x': {
+      const hex = source.slice(backslashPos + 2, backslashPos + 4);
+      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+        return { decoded: String.fromCharCode(parseInt(hex, 16)), nextIndex: backslashPos + 4, lineDelta: 0 };
+      }
+      return { decoded: 'x', nextIndex: backslashPos + 2, lineDelta: 0 };
+    }
+    case 'u': {
+      if (source[backslashPos + 2] === '{') {
+        const closeBrace = source.indexOf('}', backslashPos + 3);
+        if (closeBrace !== -1) {
+          const hex = source.slice(backslashPos + 3, closeBrace);
+          if (/^[0-9a-fA-F]+$/.test(hex)) {
+            const cp = parseInt(hex, 16);
+            if (cp >= 0 && cp <= 0x10ffff) {
+              return { decoded: String.fromCodePoint(cp), nextIndex: closeBrace + 1, lineDelta: 0 };
+            }
+          }
+        }
+      } else {
+        const hex = source.slice(backslashPos + 2, backslashPos + 6);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          return { decoded: String.fromCharCode(parseInt(hex, 16)), nextIndex: backslashPos + 6, lineDelta: 0 };
+        }
+      }
+      return { decoded: 'u', nextIndex: backslashPos + 2, lineDelta: 0 };
+    }
+    default:
+      break;
+  }
+  // Legacy octal escape (e.g. \156 -> 'n')
+  if (next >= '0' && next <= '7') {
+    let end = backslashPos + 2;
+    const maxEnd = Math.min(len, backslashPos + (next <= '3' ? 4 : 3));
+    while (end < maxEnd && source[end] >= '0' && source[end] <= '7') end++;
+    const oct = source.slice(backslashPos + 1, end);
+    return { decoded: String.fromCharCode(parseInt(oct, 8)), nextIndex: end, lineDelta: 0 };
+  }
+  return { decoded: next, nextIndex: backslashPos + 2, lineDelta: 0 };
+}
+
 export function tokenizeJS(source) {
   const tokens = [];
   const len = source.length;
@@ -62,13 +135,13 @@ export function tokenizeJS(source) {
     while (i < len) {
       const ch = source[i];
       if (ch === '\\') {
-        const nextCh = source[i + 1] ?? '';
-        if (nextCh === '\n') line++;
+        const esc = decodeJsEscapeAt(source, i);
+        line += esc.lineDelta;
         if (!hasExpressions) {
-          staticValue += nextCh;
-          firstQuasi += nextCh;
+          staticValue += esc.decoded;
+          firstQuasi += esc.decoded;
         }
-        i += 2;
+        i = esc.nextIndex;
         continue;
       }
       if (ch === '`') {
@@ -141,9 +214,10 @@ export function tokenizeJS(source) {
         let value = '';
         while (i < len && source[i] !== quote) {
           if (source[i] === '\\') {
-            if (source[i + 1] === '\n') line++;
-            value += source[i + 1] ?? '';
-            i += 2;
+            const esc = decodeJsEscapeAt(source, i);
+            line += esc.lineDelta;
+            value += esc.decoded;
+            i = esc.nextIndex;
             continue;
           }
           if (source[i] === '\n') {
@@ -360,8 +434,8 @@ function extractCallArgSpecifier(tokens, openParenIdx) {
         rewritable: true,
       };
     }
-    // Catch interpolated dynamic imports targeting node: or remote http(s): prefixes
-    if (arg.firstQuasi && /^(?:node:|https?:|\/\/)/i.test(arg.firstQuasi)) {
+    // Catch interpolated dynamic imports targeting node:, remote URLs, scoped packages, relative paths, or web mounts
+    if (arg.firstQuasi && /^(?:node:|https?:|\/\/|@|\.\.?\/|\/(?:packages|libs)\/)/i.test(arg.firstQuasi)) {
       return {
         specifier: arg.firstQuasi,
         start: arg.start,
@@ -473,15 +547,22 @@ export function extractImportSpecifiers(source) {
         continue;
       }
 
-      let scan = nextIdx;
-      let depth = 0;
-      while (scan < tokens.length) {
-        const t = tokens[scan];
-        if (t.type === 'punct' && t.value === '{') depth++;
-        else if (t.type === 'punct' && t.value === '}') depth = Math.max(0, depth - 1);
-        else if (depth === 0 && t.type === 'punct' && (t.value === ';' || t.value === '=')) break;
-        else if (depth === 0 && t.type === 'ident' && t.value === 'from') {
-          const specTok = tokens[scan + 1];
+      if (next.value === '{') {
+        // Scan balanced `{ ... }` export clause; ONLY check the immediate next token for `from`
+        // so ASI `export { local }\nfrom(...)` never scans into subsequent statements.
+        let scan = nextIdx;
+        let depth = 0;
+        while (scan < tokens.length) {
+          const t = tokens[scan];
+          if (t.type === 'punct' && t.value === '{') depth++;
+          else if (t.type === 'punct' && t.value === '}') {
+            depth--;
+            if (depth === 0) break;
+          }
+          scan++;
+        }
+        if (depth === 0 && tokens[scan + 1]?.type === 'ident' && tokens[scan + 1].value === 'from') {
+          const specTok = tokens[scan + 2];
           if (specTok && specTok.type === 'string') {
             results.push({
               specifier: specTok.value,
@@ -493,9 +574,28 @@ export function extractImportSpecifiers(source) {
               typeOnly: isTypeOnly,
             });
           }
-          break;
         }
-        scan++;
+        continue;
+      }
+
+      // `export * from '...'` or `export * as ns from '...'`
+      let scan = nextIdx + 1;
+      if (tokens[scan]?.type === 'ident' && tokens[scan].value === 'as') {
+        scan += 2; // skip `as <ident|string>`
+      }
+      if (tokens[scan]?.type === 'ident' && tokens[scan].value === 'from') {
+        const specTok = tokens[scan + 1];
+        if (specTok && specTok.type === 'string') {
+          results.push({
+            specifier: specTok.value,
+            start: specTok.start,
+            end: specTok.end,
+            quote: specTok.quote,
+            line: specTok.line,
+            kind: 're-export',
+            typeOnly: isTypeOnly,
+          });
+        }
       }
     }
   }

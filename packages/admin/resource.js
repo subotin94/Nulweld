@@ -305,7 +305,14 @@ export function normalizeAdminResource(rawResource) {
   const description = cfg.description ? String(cfg.description) : '';
 
   const allColumns = entityMeta.getColumns();
-  const pkCol = entityMeta.getPrimaryColumn();
+  const primaryCols = entityMeta.getPrimaryColumns();
+  if (!Array.isArray(primaryCols) || primaryCols.length !== 1) {
+    throw new AdminSecurityError(
+      `Admin resource "${slug}" requires an entity with exactly one primary key column (found ${Array.isArray(primaryCols) ? primaryCols.length : 0}). Composite primary keys are not supported.`,
+      'ADMIN_UNSUPPORTED_PRIMARY_KEY'
+    );
+  }
+  const pkCol = primaryCols[0];
   const deletedAtCol = entityMeta.getDeletedAtColumn();
   const versionCol = entityMeta.getVersionColumn();
 
@@ -420,7 +427,7 @@ export function normalizeAdminResource(rawResource) {
       .filter((prop) => Boolean(prop && visibleColumnSet.has(prop)));
   } else {
     searchableFields = visibleColumns
-      .filter((c) => c.kind === 'varchar' || c.kind === 'text' || c.kind === 'enum')
+      .filter((c) => c.kind === 'varchar' || c.kind === 'text')
       .map((c) => c.propertyName);
   }
   searchableFields = [...new Set(searchableFields)];
@@ -536,6 +543,8 @@ export function normalizeAdminResource(rawResource) {
   const rawPermissions = cfg.permissions && typeof cfg.permissions === 'object' ? { ...cfg.permissions } : {};
   const hasPermissionsConfig = Object.keys(rawPermissions).length > 0;
 
+  const deletedAtHidden = Boolean(deletedAtCol && hiddenFields.has(deletedAtCol.propertyName));
+
   return {
     entity,
     entityMeta,
@@ -548,6 +557,7 @@ export function normalizeAdminResource(rawResource) {
     description,
     pkCol,
     deletedAtCol,
+    deletedAtHidden,
     versionCol,
     softDelete: Boolean(deletedAtCol),
     versioned: Boolean(versionCol),
@@ -668,9 +678,75 @@ export function sanitizeActionResult(resource, val, seen = new WeakSet()) {
   return val;
 }
 
+export const UUID_SYNTAX_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const DECIMAL_SYNTAX_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
+export const ISO_DATE_ONLY_RE = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+export const ISO_DATETIME_RE =
+  /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?:[T ]([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,9})?)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?)?$/i;
+
+/**
+ * Verify a `YYYY-MM-DD` calendar date triplet actually exists (rejects e.g. `2026-02-30`).
+ * @param {number} year
+ * @param {number} month
+ * @param {number} day
+ * @returns {boolean}
+ */
+export function isValidCalendarDateParts(year, month, day) {
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    !Number.isNaN(dt.getTime()) &&
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+/**
+ * Validate a typed scalar string (`uuid`, `decimal`, `date`, `datetime`, `timestamp`) and return
+ * the trimmed value or throw `400 BadRequestException`.
+ * @param {string} kind
+ * @param {string} rawStr
+ * @param {string} label
+ * @returns {string}
+ */
+export function validateTypedColumnSyntax(kind, rawStr, label) {
+  const trimmed = String(rawStr).trim();
+  if (kind === 'uuid') {
+    if (!UUID_SYNTAX_RE.test(trimmed)) {
+      throw new BadRequestException(`Invalid UUID ${label} "${trimmed}"`);
+    }
+    return trimmed;
+  }
+  if (kind === 'decimal') {
+    if (!DECIMAL_SYNTAX_RE.test(trimmed)) {
+      throw new BadRequestException(`Invalid decimal ${label} "${trimmed}"`);
+    }
+    return trimmed;
+  }
+  if (kind === 'date') {
+    const m = ISO_DATE_ONLY_RE.exec(trimmed);
+    if (!m || !isValidCalendarDateParts(Number(m[1]), Number(m[2]), Number(m[3]))) {
+      throw new BadRequestException(`Invalid date ${label} "${trimmed}" (expected YYYY-MM-DD)`);
+    }
+    return trimmed;
+  }
+  if (kind === 'datetime' || kind === 'timestamp') {
+    const m = ISO_DATETIME_RE.exec(trimmed);
+    if (
+      !m ||
+      !isValidCalendarDateParts(Number(m[1]), Number(m[2]), Number(m[3])) ||
+      Number.isNaN(Date.parse(trimmed))
+    ) {
+      throw new BadRequestException(`Invalid ${kind} ${label} "${trimmed}"`);
+    }
+    return trimmed;
+  }
+  return rawStr;
+}
+
 /**
  * Coerce a route parameter `:id` (or bulk action ID) into the entity primary key column's native type.
- * Throws `400 BadRequestException` on malformed numeric/UUID primary keys.
+ * Throws `400 BadRequestException` on malformed numeric/UUID/decimal/date/datetime primary keys.
  *
  * @param {any} resource
  * @param {any} rawId
@@ -682,25 +758,43 @@ export function coercePrimaryKey(resource, rawId) {
     throw new BadRequestException(`Missing primary key "${pkCol.propertyName}"`);
   }
   if (pkCol.kind === 'int') {
-    const num = typeof rawId === 'number' ? rawId : Number(String(rawId).trim());
+    const str = typeof rawId === 'number' ? String(rawId) : String(rawId).trim();
+    if (!str) {
+      throw new BadRequestException(`Invalid integer primary key "${String(rawId)}" for "${resource.slug}"`);
+    }
+    const num = typeof rawId === 'number' ? rawId : Number(str);
     if (!Number.isInteger(num) || !Number.isSafeInteger(num)) {
       throw new BadRequestException(`Invalid integer primary key "${String(rawId)}" for "${resource.slug}"`);
     }
     return num;
   }
   if (pkCol.kind === 'bigint') {
+    const str = typeof rawId === 'bigint' ? rawId.toString() : String(rawId).trim();
+    if (!str) {
+      throw new BadRequestException(`Invalid bigint primary key "${String(rawId)}" for "${resource.slug}"`);
+    }
     try {
-      return typeof rawId === 'bigint' ? rawId : BigInt(String(rawId).trim());
+      return typeof rawId === 'bigint' ? rawId : BigInt(str);
     } catch {
       throw new BadRequestException(`Invalid bigint primary key "${String(rawId)}" for "${resource.slug}"`);
     }
   }
-  return String(rawId);
+  const strId = String(rawId);
+  if (
+    pkCol.kind === 'uuid' ||
+    pkCol.kind === 'decimal' ||
+    pkCol.kind === 'date' ||
+    pkCol.kind === 'datetime' ||
+    pkCol.kind === 'timestamp'
+  ) {
+    return validateTypedColumnSyntax(pkCol.kind, strId, `primary key for "${resource.slug}"`);
+  }
+  return strId;
 }
 
 /**
  * Normalize & validate custom Admin pages (`pages: [{ id, label, icon?, component, description?, permission? }]`).
- * Enforces safe page slugs and same-origin relative component URLs at config time.
+ * Enforces safe page slugs, same-origin relative component URLs, and strict permission types at config time.
  *
  * @param {any[]} rawPages
  * @returns {Array<{
@@ -709,7 +803,7 @@ export function coercePrimaryKey(resource, rawId) {
  *   icon: string,
  *   description: string,
  *   component: string,
- *   permission: ((ctx: any) => boolean | Promise<boolean>) | null,
+ *   permission: boolean | ((ctx: any) => boolean | Promise<boolean>) | null,
  * }>}
  */
 export function normalizeAdminPages(rawPages) {
@@ -728,13 +822,23 @@ export function normalizeAdminPages(rawPages) {
     }
     seen.add(id);
     const component = assertSafeComponentUrl(raw.component, `pages["${id}"].component`);
+    if (
+      raw.permission !== undefined &&
+      typeof raw.permission !== 'boolean' &&
+      typeof raw.permission !== 'function'
+    ) {
+      throw new AdminSecurityError(
+        `Invalid permission on admin page "${id}": expected a boolean or function.`,
+        'ADMIN_INVALID_PAGE_PERMISSION'
+      );
+    }
     pages.push({
       id,
       label: String(raw.label || humanizeLabel(id)),
       icon: raw.icon ? String(raw.icon) : 'layout',
       description: raw.description ? String(raw.description) : '',
       component,
-      permission: typeof raw.permission === 'function' ? raw.permission : null,
+      permission: raw.permission === undefined ? null : raw.permission,
     });
   }
   return pages;

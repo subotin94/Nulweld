@@ -653,4 +653,166 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
     );
     assert.ok(!compiled.includes('import { h }'), `Expected h to be detected as top-level binding, got:\n${compiled}`);
   });
+
+  it('compiles keyword-named generic class & object methods (delete<T>, delete<T, U>, async delete<T>, return<T>) alongside JSX', async () => {
+    const source = `
+      export class Api {
+        delete<T>(id: string) {
+          return id as unknown as T;
+        }
+        deletePair<T, U>(a: T, b: U) {
+          return [a, b] as const;
+        }
+        async delete<T>(id: string): Promise<T> {
+          return id as unknown as T;
+        }
+        static return<T>(x: T) {
+          return <span class="ret">{String(x)}</span>;
+        }
+        new<T>(val: T): { v: T } {
+          return { v: val };
+        }
+      }
+
+      export class SingleDelete {
+        delete<T>(id: string) { return id; }
+      }
+
+      export class MultiDelete {
+        delete<T, U>(id: string) { return id; }
+      }
+
+      export class AsyncDelete {
+        async delete<T>(id: string) { return id; }
+      }
+
+      export const objApi = {
+        delete<T>(id: T) { return id; },
+        async default<T>(label: T) { return <em>{String(label)}</em>; },
+      };
+
+      export function RenderCheck() {
+        const a = new SingleDelete().delete<string>('o-1');
+        const b = new MultiDelete().delete<string, number>('o-2');
+        const c = objApi.delete<string>('o-3');
+        const d = new Api().new<number>(9).v;
+        return (
+          <div>
+            {a}:{b}:{c}:{d}
+            {Api.return('ok')}
+            <div>(x) {a}</div>
+          </div>
+        );
+      }
+    `;
+
+    const { mod } = await importCompiledTsx(source, 'keyword-methods.tsx');
+    assert.equal(await new mod.AsyncDelete().delete('o-4'), 'o-4');
+    assert.equal(renderToString(await mod.objApi.default('hi')), '<em>hi</em>');
+    assert.equal(
+      renderToString(h(mod.RenderCheck)),
+      '<div>o-1:o-2:o-3:9<span class="ret">ok</span><div>(x) o-1</div></div>',
+    );
+  });
+
+  it('does NOT misclassify arrow-like JSX text with comma, semicolon, or assignment as TS generics', async () => {
+    const source = `
+      type Identity = <Box>(x: Box) => Box;
+      function Box({ children }: { children?: any }) {
+        return <section>{children}</section>;
+      }
+
+      export function ArrowLikeJsx() {
+        const c1 = <code>(a) => a, b</code>;
+        const c2 = <code>(a) => a; b</code>;
+        const c3 = <code>(a) => a = 1</code>;
+        const fn: <Box>(x: Box) => Box = (x) => x;
+        const id: Identity = (x) => x;
+        return (
+          <Box>
+            {c1}
+            {c2}
+            {c3}
+            <span>{fn('ok')}:{id('yes')}</span>
+            {(cb: <Box>(x: Box) => Box) => cb('inner')}
+          </Box>
+        );
+      }
+    `;
+
+    const { mod } = await importCompiledTsx(source, 'arrow-jsx-text.tsx');
+    const out = renderToString(h(mod.ArrowLikeJsx));
+    assert.ok(out.includes('<code>(a) =&gt; a, b</code>'));
+    assert.ok(out.includes('<code>(a) =&gt; a; b</code>'));
+    assert.ok(out.includes('<code>(a) =&gt; a = 1</code>'));
+    assert.ok(out.includes('<span>ok:yes</span>'));
+  });
+
+  it('handles namespaced/hyphenated uppercase JSX tags, case/label blocks before regex, regex in scanBalanced, and whitespace before JSX generic args', async () => {
+    // 1. Namespaced `:` and hyphenated `-` tags emit string intrinsic tags
+    const namespaced = transformJsx('const a = <Svg:Rect width="10" />; const b = <My-Widget active>hi</My-Widget>;');
+    assert.equal(
+      namespaced,
+      'const a = h("Svg:Rect", { width: "10" }); const b = h("My-Widget", { active: true }, "hi");',
+    );
+
+    // 2. case/default/label blocks before regex literal in compileTsx and hasCodeDecorator
+    const caseLabelSrc = `
+      export function SwitchAndLabel(n: number) {
+        let matched = false;
+        switch (n) {
+          case 1: { break; }
+          default: { break; }
+        }
+        lbl: {
+          break lbl;
+        }
+        matched = /<div>/.test('<div>');
+        const tern = (n > 0 ? { a: 1 } : { b: 2 } as any) / 2;
+        return <span data-matched={String(matched)} data-nan={String(Number.isNaN(tern))}>ok</span>;
+      }
+    `;
+    const { mod: swMod } = await importCompiledTsx(caseLabelSrc, 'case-label.tsx');
+    assert.equal(renderToString(h(swMod.SwitchAndLabel, { n: 1 })), '<span data-matched="true" data-nan="true">ok</span>');
+
+    assert.equal(
+      hasCodeDecorator('switch (x) { case 1: { break; } /@Fake/.test("a"); }'),
+      false,
+    );
+    assert.equal(
+      hasCodeDecorator('lbl: { break lbl; }\n/@Fake/.test("a");'),
+      false,
+    );
+    assert.equal(
+      hasCodeDecorator('lbl: { break lbl; }\n/@Fake/.test("a");\n@Real()\nexport class C {}'),
+      true,
+    );
+
+    // 3. Regex literal containing `)` inside generic arrow parameter default (`scanBalanced`)
+    //    and whitespace before generic JSX type args (`<RcTable <Order> />`)
+    const rawReCompiled = compileTsx('export const f = <T,>(re = /)/) => re;', 'raw-re.tsx');
+    assert.ok(rawReCompiled.includes('re = /)/'), `Expected regex /)/ preserved, got:\n${rawReCompiled}`);
+
+    const regexDefaultSrc = `
+      interface Order { id: number }
+      function RcTable<T>({ items }: { items: T[] }) {
+        return <ul>{items.length}</ul>;
+      }
+      export const f = <T,>(re = /\\)/, re2 = /[)]/g, ratio = 10 / 2) => ({ re, re2, ratio });
+      export function View() {
+        const res = f<number>();
+        return (
+          <div>
+            <RcTable <Order> items={[{ id: 1 }]} />
+            <span>{String(res.re.test(')'))}:{String(res.re2.test(')'))}:{res.ratio}</span>
+          </div>
+        );
+      }
+    `;
+    const { mod: reMod } = await importCompiledTsx(regexDefaultSrc, 'scan-balanced-re.tsx');
+    assert.equal(
+      renderToString(h(reMod.View)),
+      '<div><ul>1</ul><span>true:true:5</span></div>',
+    );
+  });
 });

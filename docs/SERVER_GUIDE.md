@@ -372,10 +372,10 @@ If validation fails, boot aborts immediately with `ConfigValidationError` listin
 
 ## 6. Security Middleware
 
-All four built-in security middlewares are pure Web-Standard functions exported directly from `@nulweld/server`:
+All five built-in security middlewares are pure Web-Standard functions exported directly from `@nulweld/server`:
 
 ```ts
-import { securityHeaders, cors, bodyParser, rateLimit, MemoryRateLimitStore } from '@nulweld/server';
+import { securityHeaders, cors, csrf, bodyParser, rateLimit, MemoryRateLimitStore } from '@nulweld/server';
 
 app.use(securityHeaders({
   contentTypeOptions: 'nosniff',
@@ -393,9 +393,23 @@ app.use(securityHeaders({
 app.use(cors({
   origin: ['https://app.example.com'],    // string | string[] | RegExp | boolean | (origin, ctx) => boolean | string
   methods: ['GET', 'POST', 'PATCH', 'DELETE'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id', 'X-CSRF-Token'],
   credentials: true,
   maxAge: 600,
+}));
+
+app.use(csrf({
+  // Combines Fetch Metadata (`Sec-Fetch-Site`) + `Origin` / `Referer` validation on unsafe HTTP methods,
+  // plus optional HMAC-SHA256 signed double-submit cookie/header verification when `secret` is supplied.
+  secret: process.env.CSRF_SECRET,        // optional: enables signed cookie (`csrf-token`) + `x-csrf-token` / `_csrf` validation
+  cookieName: 'csrf-token',               // default: 'csrf-token'
+  headerName: 'x-csrf-token',             // default: 'x-csrf-token'
+  bodyField: '_csrf',                     // default: '_csrf'
+  allowedOrigins: ['https://app.example.com'],
+  allowSameSite: false,                   // default: false (blocks cross-subdomain same-site unless explicitly allowed)
+  requireOrigin: false,                   // set true to require Origin or Sec-Fetch-Site on unsafe methods
+  trustProxy: false,                      // set true behind reverse proxies using X-Forwarded-Proto / X-Forwarded-Host
+  skip: (ctx) => ctx.pathname.startsWith('/health'),
 }));
 
 app.use(bodyParser({
@@ -916,6 +930,7 @@ export class TasksModule {}
 2. **Interoperable with zero-compile code:** Both `defineModule`/`defineController`/`defineEntity` and `@Module`/`@Controller`/`@Entity` write to the exact same `Symbol.for('nulweld.*')` metadata keys (`MODULE_META`, `CONTROLLER_META`, `ROUTES_META`, `ENTITY_META`, etc.), so you can freely mix both styles in one application.
 3. **Full list of exported decorators in `@nulweld/server/decorators`:**
    - **DI & Modules:** `@Module`, `@Global`, `@Injectable`, `@Inject`, `@Optional`
+   - **Lifecycle:** `@OnModuleInit`, `@OnInit`, `@OnApplicationBootstrap`, `@BeforeApplicationShutdown`, `@OnModuleDestroy`, `@OnDestroy`, `@OnApplicationShutdown`
    - **Controllers & Routes:** `@Controller`, `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`, `@Head`, `@Options`, `@HttpCode`, `@Header`, `@Version`
    - **Route Params:** `@Param`, `@Query`, `@Body`, `@Headers`, `@Req`, `@Ctx`
    - **Pipeline & Auth:** `@UseGuards`, `@UseInterceptors`, `@UsePipes`, `@UseFilters`, `@SetMetadata`, `@Public`, `@RequireRoles`, `@RequirePermissions`, `@RequireAnyPermission`
