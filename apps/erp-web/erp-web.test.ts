@@ -382,3 +382,222 @@ test('erp-web: M-29 & L-13 regressions — accessible Sign In NcField labels and
     else (globalThis as any).EventSource = prevEventSource;
   }
 });
+
+test('erp-web: M-31 regression — persona switch does not coalesce onto prior session in-flight fetch and resets session UI state', async () => {
+  const prevFetch = globalThis.fetch;
+  const prevStorage = (globalThis as any).sessionStorage;
+  const prevWebSocket = (globalThis as any).WebSocket;
+  const prevEventSource = (globalThis as any).EventSource;
+
+  const storageMap = new Map<string, string>();
+  (globalThis as any).sessionStorage = {
+    getItem: (k: string) => (storageMap.has(k) ? storageMap.get(k)! : null),
+    setItem: (k: string, v: string) => storageMap.set(k, String(v)),
+    removeItem: (k: string) => storageMap.delete(k),
+  };
+  (globalThis as any).WebSocket = undefined;
+  (globalThis as any).EventSource = undefined;
+
+  const adminUser = {
+    id: 'user-admin',
+    email: 'admin@nulweld.dev',
+    fullName: 'ERP Admin',
+    role: 'ADMIN',
+    permissions: ['orders.read', 'orders.write', 'orders.confirm', 'orders.delete', 'customers.read'],
+    active: true,
+  };
+  const viewerUser = {
+    id: 'user-viewer',
+    email: 'viewer@nulweld.dev',
+    fullName: 'ERP Viewer',
+    role: 'VIEWER',
+    permissions: ['orders.read'],
+    active: true,
+  };
+  const adminOrder = {
+    id: 'ord-admin-1',
+    orderNumber: 'ORD-ADMIN-SECRET-99',
+    customerId: 'cust-1',
+    status: 'draft',
+    totalAmount: '999.00',
+    currency: 'EUR',
+    notes: null,
+    version: 1,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    deletedAt: null,
+    items: [],
+  };
+  const viewerOrder = {
+    id: 'ord-viewer-1',
+    orderNumber: 'ORD-VIEWER-PUBLIC-11',
+    customerId: 'cust-2',
+    status: 'confirmed',
+    totalAmount: '120.00',
+    currency: 'EUR',
+    notes: null,
+    version: 2,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    deletedAt: null,
+    items: [],
+  };
+
+  let holdNextAdminOrders = false;
+  let releaseHeldAdminOrders: (() => void) | null = null;
+  const orderRequests: Array<{ url: string; auth: string }> = [];
+
+  globalThis.fetch = (async (input: any, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : String(input?.url || '');
+    const hdrs = new Headers(init?.headers || (typeof input !== 'string' ? input?.headers : undefined));
+    const auth = hdrs.get('authorization') || '';
+
+    if (url.includes('/api/auth/personas')) {
+      return new Response(JSON.stringify({ demoMode: true, personas: ['admin', 'viewer'] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url.includes('/api/auth/demo-login')) {
+      const body = JSON.parse(String(init?.body || '{}'));
+      const isViewer = body.persona === 'viewer';
+      return new Response(
+        JSON.stringify({
+          accessToken: isViewer ? 'tok-viewer' : 'tok-admin',
+          user: isViewer ? viewerUser : adminUser,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.includes('/api/orders/realtime-ticket')) {
+      return new Response(JSON.stringify({ ticket: 'tkt', expiresIn: 30 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url.includes('/api/orders')) {
+      orderRequests.push({ url, auth });
+      if (auth.includes('tok-admin') && holdNextAdminOrders) {
+        holdNextAdminOrders = false;
+        await new Promise<void>((resolve) => {
+          releaseHeldAdminOrders = resolve;
+        });
+      }
+      const items = auth.includes('tok-viewer') ? [viewerOrder] : [adminOrder];
+      return new Response(JSON.stringify({ items, total: items.length, page: 1, pageSize: 50 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url.includes('/api/customers')) {
+      return new Response(
+        JSON.stringify({
+          items: [{ id: 'cust-1', name: 'Alice', email: 'a@x.dev', company: 'AdminCorp', tier: 'enterprise' }],
+          total: 1,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    await withMockDOM(async ({ root }) => {
+      const dialogSvc = createDialogService();
+      const app = createApp(FullstackApp).use(nulweldComponents({ theme: 'default', stylesHref: null }));
+      app.provide(DIALOG_TOKEN, dialogSvc);
+      app.mount(root);
+
+      // Wait for auto demo-login as Admin + initial fetch
+      await new Promise((r) => setTimeout(r, 40));
+      assert.ok(root.textContent.includes('ORD-ADMIN-SECRET-99'));
+      assert.ok(root.textContent.includes('AdminCorp'));
+
+      // Open a dialog, toggle Show Deleted ON, then trigger a slow in-flight Admin refresh
+      dialogSvc.open({ title: 'Admin Create Modal', content: 'Draft form' });
+      assert.equal(dialogSvc.dialogs.value.length, 1);
+
+      const showDeletedToggle = root.querySelector('nc-toggle');
+      assert.ok(showDeletedToggle, 'Show Deleted toggle must exist');
+      holdNextAdminOrders = true;
+      showDeletedToggle.dispatchEvent({ type: 'click' });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(releaseHeldAdminOrders, 'Admin refresh fetch should now be held in flight');
+
+      // Also verify coalescing case where includeDeleted matches (false -> switch while slow refresh(false) is in flight)
+      // Switch to Viewer WHILE Admin fetch is still in flight
+      const viewerBtn = root.querySelectorAll('button').find((b) => b.textContent.includes('Login as Viewer'));
+      assert.ok(viewerBtn, 'Login as Viewer button must exist in demoMode');
+      viewerBtn.dispatchEvent({ type: 'click' });
+      await new Promise((r) => setTimeout(r, 40));
+
+      // 1. Open dialog must have been closed on persona switch
+      assert.equal(dialogSvc.dialogs.value.length, 0, 'Persona switch must close all open dialogs');
+
+      // 2. Show Deleted toggle must have been reset to false
+      assert.equal(
+        root.querySelector('nc-toggle')?.getAttribute('aria-checked'),
+        'false',
+        'Persona switch must reset showDeleted to false',
+      );
+
+      // 3. Viewer must have issued its OWN /api/orders request (with tok-viewer & withDeleted=false)
+      const viewerReq = orderRequests.find((r) => r.auth.includes('tok-viewer'));
+      assert.ok(viewerReq, 'Viewer persona switch must NOT coalesce onto Admin in-flight fetch');
+      assert.ok(viewerReq.url.includes('withDeleted=false'), 'Viewer fetch must request withDeleted=false');
+      assert.ok(root.textContent.includes('ORD-VIEWER-PUBLIC-11'), 'Viewer orders must render cleanly');
+      assert.equal(root.textContent.includes('AdminCorp'), false, 'Prior Admin customers must not leak into Viewer session');
+
+      // 4. Now release Admin's stale in-flight fetch -> must NOT overwrite Viewer's orders
+      releaseHeldAdminOrders!();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(root.textContent.includes('ORD-VIEWER-PUBLIC-11'), 'Stale Admin fetch must not clobber Viewer orders');
+      assert.equal(root.textContent.includes('ORD-ADMIN-SECRET-99'), false, 'Stale Admin order must not reappear');
+
+      // 5. Repeat specifically when Admin's slow in-flight fetch has includeDeleted === false (exact coalescing bug)
+      const adminBtn = root.querySelectorAll('button').find((b) => b.textContent.includes('Login as Admin'));
+      assert.ok(adminBtn);
+      adminBtn.dispatchEvent({ type: 'click' });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.ok(root.textContent.includes('ORD-ADMIN-SECRET-99'));
+
+      releaseHeldAdminOrders = null;
+      holdNextAdminOrders = true;
+      const refreshBtn = root.querySelectorAll('button').find((b) => b.textContent.includes('Refresh'));
+      assert.ok(refreshBtn);
+      refreshBtn.dispatchEvent({ type: 'click' });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(releaseHeldAdminOrders, 'Slow Admin refresh(false) must be in flight');
+
+      const viewerCountBefore = orderRequests.filter((r) => r.auth.includes('tok-viewer')).length;
+      const viewerBtn2 = root.querySelectorAll('button').find((b) => b.textContent.includes('Login as Viewer'));
+      assert.ok(viewerBtn2);
+      viewerBtn2.dispatchEvent({ type: 'click' });
+      await new Promise((r) => setTimeout(r, 40));
+      const viewerCountAfter = orderRequests.filter((r) => r.auth.includes('tok-viewer')).length;
+      assert.equal(
+        viewerCountAfter,
+        viewerCountBefore + 1,
+        'Viewer refreshData(false) must NOT coalesce onto prior Admin refreshData(false) in flight',
+      );
+      assert.ok(root.textContent.includes('ORD-VIEWER-PUBLIC-11'));
+      releaseHeldAdminOrders!();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(root.textContent.includes('ORD-VIEWER-PUBLIC-11'));
+
+      app.unmount();
+    });
+  } finally {
+    setAuthToken(null);
+    globalThis.fetch = prevFetch;
+    if (prevStorage === undefined) delete (globalThis as any).sessionStorage;
+    else (globalThis as any).sessionStorage = prevStorage;
+    if (prevWebSocket === undefined) delete (globalThis as any).WebSocket;
+    else (globalThis as any).WebSocket = prevWebSocket;
+    if (prevEventSource === undefined) delete (globalThis as any).EventSource;
+    else (globalThis as any).EventSource = prevEventSource;
+  }
+});

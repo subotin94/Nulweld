@@ -1181,3 +1181,87 @@ test('styles: M-30 regression — dark-theme token & foreground contrast overrid
     assert.ok(ratio >= 4.5, `${name} contrast must be >= 4.5:1 (got ${ratio.toFixed(2)}:1)`);
   }
 });
+
+test('styles: M-28 hardening — rejects arbitrary _-prefixed keys, image-set/image/src/expression functions, and url() modifier bypasses', () => {
+  // 1. Only allowlisted direct CSS property key (_color-scheme) is accepted among _-prefixed keys
+  assert.equal(assertSafeTokenKey('_color-scheme'), '_color-scheme');
+  for (const badDirectKey of [
+    '_background-image',
+    '_background',
+    '_display',
+    '_position',
+    '_content',
+    '_behavior',
+    '_color-scheme-extra',
+  ]) {
+    assert.throws(
+      () => assertSafeTokenKey(badDirectKey),
+      /Invalid/i,
+      `Expected _-prefixed key rejection for: ${JSON.stringify(badDirectKey)}`,
+    );
+  }
+
+  // 2. Rejects image-set(), -webkit-image-set(), image(), src(), expression(), and url() modifier/multi-token bypasses
+  for (const bypassVal of [
+    'image-set("https://evil.example/a.png" 1x)',
+    'IMAGE-SET("https://evil.example/a.png" 1x)',
+    '-webkit-image-set("https://evil.example/a.png" 1x)',
+    '-moz-image-set("https://evil.example/a.png" 1x)',
+    'image("https://evil.example/a.png")',
+    'src("https://evil.example/a.png")',
+    'expression(alert(1))',
+    'url("https://evil.example/leak.png" crossorigin)',
+    "url('https://evil.example/leak.png' referrer-policy(no-referrer))",
+    'url("./local.svg" crossorigin)',
+    'url("https://evil.example/a" "b")',
+    'url(https://evil.example/a crossorigin)',
+    'url(./local.svg extra-modifier)',
+  ]) {
+    assert.throws(
+      () => assertSafeCssValue(bypassVal),
+      /Unsafe|Invalid/i,
+      `Expected CSS value rejection for bypass payload: ${JSON.stringify(bypassVal)}`,
+    );
+  }
+
+  // Safe local relative url() and fragment url() still pass
+  assert.equal(assertSafeCssValue('url(#grad-1)'), 'url(#grad-1)');
+  assert.equal(assertSafeCssValue("url('./local-asset.svg')"), "url('./local-asset.svg')");
+
+  // 3. End-to-end syncNulweldStyles() rejects arbitrary _-prefixed keys, image-set(), and url() with modifiers
+  const bridgeRefs = [...new Set([...bridgeCss.matchAll(/var\(\s*--([a-zA-Z0-9_-]+)/g)].map((m) => m[1]))];
+  const makeFixture = () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-m28b-'));
+    const libRoot = path.join(dir, 'src', 'lib');
+    fs.mkdirSync(path.join(libRoot, 'styles', 'theming'), { recursive: true });
+    fs.mkdirSync(path.join(libRoot, 'styles', 'themes'), { recursive: true });
+    fs.mkdirSync(path.join(libRoot, 'widget'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: '@nulweld/theme', version: '0.0.1' }));
+    fs.writeFileSync(path.join(dir, 'src', 'index.ts'), `export * from './lib/widget/rc-widget';\n`);
+    fs.writeFileSync(
+      path.join(libRoot, 'styles', 'theming', '_mapping.scss'),
+      `$rc-mapping: (\n  widget-color: #111111,\n${bridgeRefs.map((tok) => `  ${tok}: #222222,`).join('\n')}\n);\n`,
+    );
+    fs.writeFileSync(path.join(libRoot, 'styles', '_themes.scss'), `@use 'themes/default';\n`);
+    fs.writeFileSync(path.join(libRoot, 'styles', '_globals.scss'), `body { color: rc-theme('text-basic-color'); }\n`);
+    fs.writeFileSync(path.join(libRoot, 'widget', 'rc-widget.ts'), `@Component({ selector: 'rc-widget' })\nexport class RcWidget {}\n`);
+    fs.writeFileSync(path.join(libRoot, 'widget', 'rc-widget.scss'), `.rc-widget { color: rc-theme('widget-color'); }\n`);
+    return { dir, libRoot };
+  };
+
+  for (const maliciousTheme of [
+    `$theme: (\n  _color-scheme: light,\n  _display: none,\n  widget-color: #123456,\n);\n@include rc-register-theme($theme, default, null);\n`,
+    `$theme: (\n  _color-scheme: light,\n  widget-color: image-set("https://evil.example/leak.png" 1x),\n);\n@include rc-register-theme($theme, default, null);\n`,
+    `$theme: (\n  _color-scheme: light,\n  widget-color: url("https://evil.example/leak.png" crossorigin),\n);\n@include rc-register-theme($theme, default, null);\n`,
+  ]) {
+    const { dir, libRoot } = makeFixture();
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-m28b-out-'));
+    try {
+      fs.writeFileSync(path.join(libRoot, 'styles', 'themes', '_default.scss'), maliciousTheme);
+      assert.throws(() => syncNulweldStyles({ fromDir: dir, outDir }), /Invalid|Unsafe/i);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  }
+});

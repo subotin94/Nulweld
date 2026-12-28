@@ -1045,4 +1045,100 @@ describe('@nulweld/router — plugin DI, nested layouts, RouterView & Link', () 
     assert.equal(matchBNested.status, 200);
     assert.equal(matchBNested.params.rest, 'foo/bar');
   });
+
+  it('H-5: prevents unhandledRejection when a sibling loader throws synchronously and aborts AbortController on loader failure', async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      // 1. Parent loader returns a rejecting Promise while child loader throws synchronously
+      let parentAborted = false;
+      const syncSiblingRouter = createRouter({
+        mode: 'memory',
+        routes: [
+          { path: '/', component: () => h('div', null, 'Home') },
+          {
+            path: '/fail-sibling',
+            loader: ({ signal }) => {
+              signal.addEventListener('abort', () => {
+                parentAborted = true;
+              });
+              return Promise.reject(new Error('parent-async-fail'));
+            },
+            children: [
+              {
+                path: 'child',
+                component: () => h('div', null, 'Child'),
+                loader: () => {
+                  throw new Error('child-sync-throw');
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+      const res1 = await syncSiblingRouter.push('/fail-sibling/child');
+      assert.ok(res1.error instanceof Error);
+      assert.equal(res1.loading, false);
+      assert.equal(parentAborted, true, 'catch(err) must abort controller.signal on loader failure');
+
+      // 2. Rejecting lazy load() + synchronously throwing loader() must not emit unhandledRejection
+      const lazyAndSyncRouter = createRouter({
+        mode: 'memory',
+        routes: [
+          { path: '/', component: () => h('div', null, 'Home') },
+          {
+            path: '/lazy-sync-throw',
+            load: () => Promise.reject(new Error('lazy-chunk-fail')),
+            loader: () => {
+              throw new Error('sync-loader-boom');
+            },
+          },
+        ],
+      });
+
+      const res2 = await lazyAndSyncRouter.push('/lazy-sync-throw');
+      assert.ok(res2.error instanceof Error);
+      assert.equal(res2.loading, false);
+
+      // 3. Pending sibling loader receives abort signal when sibling loader rejects asynchronously
+      let siblingSignal = null;
+      const abortOnFailRouter = createRouter({
+        mode: 'memory',
+        routes: [
+          { path: '/', component: () => h('div', null, 'Home') },
+          {
+            path: '/abort-sibling',
+            loader: ({ signal }) => {
+              siblingSignal = signal;
+              return new Promise(() => {});
+            },
+            children: [
+              {
+                path: 'boom',
+                component: () => h('div', null, 'Boom'),
+                loader: async () => {
+                  throw new Error('async-child-fail');
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+      const res3 = await abortOnFailRouter.push('/abort-sibling/boom');
+      assert.ok(res3.error instanceof Error);
+      assert.equal(res3.error.message, 'async-child-fail');
+      assert.ok(siblingSignal);
+      assert.equal(siblingSignal.aborted, true, 'in-flight sibling loader signal must be aborted on failure');
+
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(unhandled.length, 0, `Expected 0 unhandled rejections, got: ${unhandled.map(String).join(', ')}`);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

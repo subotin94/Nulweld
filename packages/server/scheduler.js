@@ -11,15 +11,17 @@ import { defineModule } from './module.js';
 
 export const SCHEDULER_OPTIONS = createToken('SCHEDULER_OPTIONS');
 
-const CRON_ALIASES = Object.freeze({
-  '@yearly': '0 0 1 1 *',
-  '@annually': '0 0 1 1 *',
-  '@monthly': '0 0 1 * *',
-  '@weekly': '0 0 * * 0',
-  '@daily': '0 0 * * *',
-  '@midnight': '0 0 * * *',
-  '@hourly': '0 * * * *',
-});
+const CRON_ALIASES = Object.freeze(
+  Object.assign(Object.create(null), {
+    '@yearly': '0 0 1 1 *',
+    '@annually': '0 0 1 1 *',
+    '@monthly': '0 0 1 * *',
+    '@weekly': '0 0 * * 0',
+    '@daily': '0 0 * * *',
+    '@midnight': '0 0 * * *',
+    '@hourly': '0 * * * *',
+  })
+);
 
 /**
  * Parse a single 5-field cron segment (`*`, `* /5`, `1,15`, `1-5`, `1-10/2`).
@@ -111,7 +113,9 @@ export function parseCronExpression(expression) {
   if (typeof expression !== 'string' || !expression.trim()) {
     throw new TypeError('Cron expression must be a non-empty string.');
   }
-  const normalized = CRON_ALIASES[expression.trim().toLowerCase()] || expression.trim();
+  const trimmed = expression.trim();
+  const aliasKey = trimmed.toLowerCase();
+  const normalized = Object.hasOwn(CRON_ALIASES, aliasKey) ? CRON_ALIASES[aliasKey] : trimmed;
   const fields = normalized.split(/\s+/);
   if (fields.length !== 5) {
     throw new TypeError(

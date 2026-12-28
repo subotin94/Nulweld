@@ -126,14 +126,62 @@ function isRootPrefixedCandidatePath(rawPath) {
 }
 
 /**
+ * Compute the maximum number of leading path segments that can belong to a server `globalPrefix`
+ * before a DevTools mount or subpath begins, so `hasMatchingNonDevToolsRoute()` never strips
+ * past `basePath` (or a DevTools subpath) down to `'/'` and falsely matches a root controller.
+ * @param {string} norm
+ * @param {string} basePath
+ * @returns {number}
+ */
+function computeDevToolsPrefixLimit(norm, basePath) {
+  const segs = norm === '/' ? [] : norm.slice(1).split('/');
+  if (segs.length === 0) return 0;
+
+  if (basePath !== '/') {
+    const baseSegs = basePath.slice(1).split('/');
+    const maxP = Math.min(4, segs.length - baseSegs.length);
+    for (let p = 0; p <= maxP; p++) {
+      let matchesBase = true;
+      for (let i = 0; i < baseSegs.length; i++) {
+        if (segs[p + i] !== baseSegs[i]) {
+          matchesBase = false;
+          break;
+        }
+      }
+      if (!matchesBase) continue;
+      const tailSegs = segs.slice(p + baseSegs.length);
+      const rest = tailSegs.length === 0 ? '' : `/${tailSegs.join('/')}`;
+      if (isDevToolsSubpath(rest)) {
+        return p;
+      }
+    }
+    return Math.min(4, Math.max(0, segs.length - 1));
+  }
+
+  // Root mount (`basePath === '/'`):
+  // If `norm` contains a DevTools subpath (`/api/manifest.json`, `/assets...`, `/client...`),
+  // only strip up to the start of that subpath (never down to `'/'`).
+  const maxSubP = Math.min(4, segs.length - 1);
+  for (let p = 0; p <= maxSubP; p++) {
+    const tail = `/${segs.slice(p).join('/')}`;
+    if (tail !== '/' && isDevToolsSubpath(tail)) {
+      return p;
+    }
+  }
+  return Math.min(4, segs.length);
+}
+
+/**
  * Check whether `pathname` matches any non-DevTools controller route (unprefixed or under a
- * 1..4 segment server `globalPrefix`) so runtime-disabled DevTools never hijacks unrelated routes
- * ending in `/${basePath}` or user routes under `globalPrefix`.
+ * 1..4 segment server `globalPrefix` strictly preceding the DevTools mount/subpath) so
+ * runtime-disabled DevTools never hijacks unrelated routes ending in `/${basePath}` or user
+ * routes under `globalPrefix`, while also never falsely matching a root `GET /` controller.
  * @param {any} runtimeState
  * @param {string} rawPathname
+ * @param {string} [basePath='/__devtools']
  * @returns {boolean}
  */
-function hasMatchingNonDevToolsRoute(runtimeState, rawPathname) {
+function hasMatchingNonDevToolsRoute(runtimeState, rawPathname, basePath = '/__devtools') {
   const container = runtimeState?.container;
   if (!container || !Array.isArray(container.controllerEntries)) return false;
   const ctrlCount = container.controllerEntries.length;
@@ -168,7 +216,7 @@ function hasMatchingNonDevToolsRoute(runtimeState, rawPathname) {
   }
   const norm = normalizePath(pathOnly);
   const segs = norm === '/' ? [] : norm.slice(1).split('/');
-  const maxStrip = Math.min(4, segs.length);
+  const maxStrip = computeDevToolsPrefixLimit(norm, basePath);
   for (let strip = 0; strip <= maxStrip; strip++) {
     const candidate = strip === segs.length ? '/' : `/${segs.slice(strip).join('/')}`;
     const m = router.match('GET', candidate);
@@ -655,13 +703,15 @@ export const DevToolsModule = {
                 matchesDevToolsMountPath(pathname, basePath, knownGlobalPrefix, { exactGlobalOnly: true }) ||
                 (rawUrl && matchesDevToolsMountPath(rawUrl, basePath, knownGlobalPrefix, { exactGlobalOnly: true }))
               )
-            : (
-                matchesDevToolsMountPath(pathname, basePath, '', { exactGlobalOnly: true }) ||
-                (rawUrl && matchesDevToolsMountPath(rawUrl, basePath, '', { exactGlobalOnly: true })) ||
-                (!hasMatchingNonDevToolsRoute(runtimeState, pathname) &&
-                  (matchesDevToolsMountPath(pathname, basePath, '') ||
-                    (rawUrl && matchesDevToolsMountPath(rawUrl, basePath, ''))))
-              );
+            : basePath === '/'
+              ? false
+              : (
+                  matchesDevToolsMountPath(pathname, basePath, '', { exactGlobalOnly: true }) ||
+                  (rawUrl && matchesDevToolsMountPath(rawUrl, basePath, '', { exactGlobalOnly: true })) ||
+                  (!hasMatchingNonDevToolsRoute(runtimeState, pathname, basePath) &&
+                    (matchesDevToolsMountPath(pathname, basePath, '') ||
+                      (rawUrl && matchesDevToolsMountPath(rawUrl, basePath, ''))))
+                );
 
         if (targetsDevTools) {
           return createNotFoundResponse();
@@ -670,6 +720,9 @@ export const DevToolsModule = {
         const res = await next();
         if (ctx?.route?.moduleName === 'DevToolsModule' && ctx?.route?.controllerName === 'DevToolsController') {
           runtimeState.inferredGlobalPrefix = inferGlobalPrefix(ctx, basePath, ctx.route.path || '/');
+          if (res?.body && typeof res.body.cancel === 'function') {
+            res.body.cancel().catch(() => {});
+          }
           return createNotFoundResponse();
         }
         if (
@@ -677,9 +730,14 @@ export const DevToolsModule = {
           res.status === 405 &&
           basePath === '/' &&
           knownGlobalPrefix === null &&
-          !hasMatchingNonDevToolsRoute(runtimeState, pathname) &&
-          isRootPrefixedCandidatePath(pathname)
+          !hasMatchingNonDevToolsRoute(runtimeState, pathname, basePath) &&
+          (matchesDevToolsMountPath(pathname, '/', '') ||
+            (rawUrl && matchesDevToolsMountPath(rawUrl, '/', '')) ||
+            isRootPrefixedCandidatePath(pathname))
         ) {
+          if (res.body && typeof res.body.cancel === 'function') {
+            res.body.cancel().catch(() => {});
+          }
           return createNotFoundResponse();
         }
         return res;

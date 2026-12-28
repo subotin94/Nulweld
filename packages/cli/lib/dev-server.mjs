@@ -32,6 +32,7 @@ import {
   isScssPartialPath,
   isSensitiveOrHiddenPath,
   loadConsumerNpm,
+  normalizeConnectHost,
   parsePortOption,
   readNulweldConfig,
   resolveOfficialPackageAsset,
@@ -95,7 +96,7 @@ export function checkPortAvailable(host = '127.0.0.1', port = 4200) {
 
 function waitForTcpPort(host, port, { timeoutMs = 6000, isExited = () => false } = {}) {
   const deadline = Date.now() + timeoutMs;
-  const connectHost = host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '::1' : host;
+  const connectHost = normalizeConnectHost(host);
   return new Promise((resolve, reject) => {
     let retryTimer = null;
     let activeSock = null;
@@ -794,7 +795,8 @@ export async function startBackendServer({
     }
   }
 
-  const url = `http://${formatHostForUrl(host)}:${resolvedPort}`;
+  const connectHost = normalizeConnectHost(host);
+  const url = `http://${formatHostForUrl(connectHost)}:${resolvedPort}`;
   if (!silent && !managedByDev) {
     const c = createStyler();
     const relEntry = toPosix(path.relative(rootDir, entryPath));
@@ -851,6 +853,10 @@ function parseProxyBaseUrl(proxyTarget) {
   const parsed = new URL(proxyTarget);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Unsupported proxy target protocol: ${parsed.protocol}`);
+  }
+  const normalizedHost = normalizeConnectHost(parsed.hostname);
+  if (normalizedHost !== parsed.hostname) {
+    parsed.hostname = formatHostForUrl(normalizedHost);
   }
   return parsed;
 }
@@ -3953,8 +3959,9 @@ export async function startDevServer({
         }
       }
 
-      const acceptHeader = String(req.headers.accept || '');
-      const wantsHtml = acceptHeader.includes('text/html') && req.headers['sec-fetch-dest'] !== 'script';
+      const acceptHeader = String(req.headers.accept || '').toLowerCase();
+      const secFetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
+      const wantsHtml = acceptHeader.includes('text/html') && secFetchDest !== 'script';
       if (resolved && path.extname(pathname) === '' && !wantsHtml) {
         for (const cand of candidateMounts) {
           for (const ext of ['.tsx', '.ts', '.js', '.mjs']) {
@@ -4042,7 +4049,8 @@ export async function startDevServer({
     throw err;
   }
 
-  const url = `http://${formatHostForUrl(host)}:${actualPort}`;
+  const connectHost = normalizeConnectHost(host);
+  const url = `http://${formatHostForUrl(connectHost)}:${actualPort}`;
 
   const handle = {
     server,

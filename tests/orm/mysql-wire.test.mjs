@@ -207,6 +207,7 @@ async function startMockMysqlServer(opts = {}) {
     tlsCreds = null,
     fragmentBytes = 0,
     onQuery = null,
+    onStmtPrepare = null,
     onStmtExecute = null,
     failConnectionNumbers = null,
   } = opts;
@@ -601,6 +602,17 @@ async function startMockMysqlServer(opts = {}) {
 
         if (cmd === 0x16 /* COM_STMT_PREPARE */) {
           const sql = payload.subarray(1).toString('utf8');
+          if (onStmtPrepare) {
+            const handled = onStmtPrepare({
+              sql,
+              sock,
+              seq: nextSeq,
+              statusFlags,
+              clientDeprecateEof,
+              sendPkt: (/** @type {Buffer} */ p, /** @type {number} */ s) => sendPkt(sock, p, s),
+            });
+            if (handled) continue;
+          }
           const stmtId = nextStmtId++;
           const numParams = (sql.match(/\?/g) || []).length;
           const numCols = sql.trim().toUpperCase().startsWith('SELECT') ? 1 : 0;
@@ -2149,5 +2161,111 @@ describe('MysqlDriver binary prepared statements, result decoding, errors, trans
     assert.equal(myDs.driver.config.timezone, '+02:00');
     assert.equal(myDs.driver.config.socketPath, '/tmp/nulweld-test.sock');
     assert.equal(myDs.driver.config.acquireTimeoutMs, 4321);
+  });
+
+  it('[M-10][L-5] cleans up partial warmup sockets on MysqlDriver.connect() failure, rejects embedded NUL in caching_sha2_password, and validates legacy COM_STMT_PREPARE intermediate EOF packets', async () => {
+    // 1. [M-10] Partial warmup failure in MysqlDriver.connect() evicts opened sockets
+    const warmupSrv = await startMockMysqlServer({
+      authPlugin: 'mysql_native_password',
+      password: 'secret',
+      failConnectionNumbers: new Set([2]),
+    });
+    const warmupDriver = createMysqlDriver({
+      host: '127.0.0.1',
+      port: warmupSrv.port,
+      password: 'secret',
+      min: 3,
+      max: 5,
+      idleTimeoutMs: 5000,
+    });
+    try {
+      await assert.rejects(() => warmupDriver.connect());
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(warmupDriver.poolStats.total, 0, 'Partial warmup failure must evict all opened MySQL clients');
+      assert.equal(warmupDriver.isConnected, false, 'MysqlDriver must not report connected after failed warmup');
+      assert.equal(warmupSrv.openSocketCount, 0, 'All partially warmed MySQL sockets must be closed on server');
+    } finally {
+      await warmupDriver.close();
+      await warmupSrv.close();
+    }
+
+    // 2. [L-5] Part A: encryptCachingSha2Password rejects embedded NUL byte with TypeError
+    const rsaPair = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const pubPem = String(rsaPair.publicKey.export({ type: 'spki', format: 'pem' }));
+    assert.throws(
+      () => encryptCachingSha2Password('pass\0word', Buffer.alloc(20, 0x41), pubPem),
+      TypeError
+    );
+
+    // 2. [L-5] Part B: TLS caching_sha2_password full auth rejects embedded NUL password before sending plaintext
+    const tlsCreds = generateSelfSignedCert();
+    const tlsFullSrv = await startMockMysqlServer({
+      authPlugin: 'caching_sha2_password',
+      cachingSha2FastAuth: false,
+      password: 'pass',
+      tlsCreds,
+    });
+    const tlsNulDriver = createMysqlDriver({
+      host: '127.0.0.1',
+      port: tlsFullSrv.port,
+      password: 'pass\0truncated',
+      ssl: { rejectUnauthorized: false },
+      allowPublicKeyRetrieval: true,
+    });
+    try {
+      await assert.rejects(() => tlsNulDriver.connect(), TypeError);
+    } finally {
+      await tlsNulDriver.close();
+      await tlsFullSrv.close();
+    }
+
+    // 3. [L-5] Part C: Legacy non-DEPRECATE_EOF COM_STMT_PREPARE validates intermediate EOF packets
+    const badModes = [
+      { label: 'param-err', phase: 'param', pkt: errPacket(1064, '42000', 'Param EOF error'), expectClass: MysqlError },
+      { label: 'param-empty', phase: 'param', pkt: Buffer.alloc(0), expectRe: /Empty MySQL EOF/i },
+      { label: 'param-bad-header', phase: 'param', pkt: Buffer.from([0x05, 0x00]), expectRe: /Expected MySQL EOF/i },
+      { label: 'col-err', phase: 'col', pkt: errPacket(1064, '42000', 'Col EOF error'), expectClass: MysqlError },
+      { label: 'col-empty', phase: 'col', pkt: Buffer.alloc(0), expectRe: /Empty MySQL EOF/i },
+      { label: 'col-bad-header', phase: 'col', pkt: Buffer.from([0x07, 0x00]), expectRe: /Expected MySQL EOF/i },
+    ];
+    for (const mode of badModes) {
+      const legacySrv = await startMockMysqlServer({
+        authPlugin: 'mysql_native_password',
+        password: 'secret',
+        deprecateEof: false,
+        onStmtPrepare({ seq, statusFlags, sendPkt }) {
+          const prepOk = Buffer.alloc(12);
+          prepOk[0] = 0x00;
+          prepOk.writeUInt32LE(1, 1);
+          prepOk.writeUInt16LE(1, 5); // numCols = 1
+          prepOk.writeUInt16LE(1, 7); // numParams = 1
+          let s = sendPkt(prepOk, seq);
+          s = sendPkt(colDefPacket({ name: '?', type: 0xfd }), s);
+          if (mode.phase === 'param') {
+            sendPkt(mode.pkt, s);
+            return true;
+          }
+          s = sendPkt(eofPacket(statusFlags), s);
+          s = sendPkt(colDefPacket({ name: 'col', type: 0xfd }), s);
+          sendPkt(mode.pkt, s);
+          return true;
+        },
+      });
+      const legacyDriver = createMysqlDriver({
+        host: '127.0.0.1',
+        port: legacySrv.port,
+        password: 'secret',
+      });
+      try {
+        await assert.rejects(
+          () => legacyDriver.query('SELECT ?', [1]),
+          mode.expectClass ?? mode.expectRe,
+          `Legacy COM_STMT_PREPARE mode "${mode.label}" must reject invalid intermediate EOF`
+        );
+      } finally {
+        await legacyDriver.close();
+        await legacySrv.close();
+      }
+    }
   });
 });

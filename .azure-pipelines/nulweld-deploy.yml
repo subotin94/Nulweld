@@ -308,7 +308,7 @@ stages:
                 REGISTRY_AUTH_SCOPE="//${REGISTRY_NO_PROTO}/"
 
                 umask 077
-                NPMRC_FILE="$(mktemp "${AGENT_TEMP_DIR}/nulweld-publish.XXXXXX.npmrc")"
+                NPMRC_FILE="$(mktemp "${AGENT_TEMP_DIR}/nulweld-publish.npmrc.XXXXXX")"
                 cleanup() { rm -f "${NPMRC_FILE:-}"; }
                 trap cleanup EXIT
 

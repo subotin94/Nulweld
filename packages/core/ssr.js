@@ -50,6 +50,16 @@ const MATH_TEXT_INTEGRATION_TAGS = new Set([
   'mtext',
 ]);
 
+const HTML_ESCAPE_ALL_CONTAINERS = new Set([
+  'title',
+  'textarea',
+  'iframe',
+  'xmp',
+  'noembed',
+  'noframes',
+  'noscript',
+]);
+
 /**
  * Check whether a MathML `<annotation-xml>` element is an HTML integration point per the HTML5 spec
  * (its `encoding` attribute matches `text/html` or `application/xhtml+xml` ASCII case-insensitively).
@@ -167,7 +177,7 @@ function ssrCollectRawText(item, context) {
  * @param {any} item
  * @param {Map<symbol, any>} context
  * @param {string | null} selectValue
- * @param {'html' | 'svg' | 'math' | 'math-text'} [namespace='html']
+ * @param {'html' | 'svg' | 'math' | 'math-text' | 'math-annotation-xml' | 'escape-all' | 'select'} [namespace='html']
  * @returns {string}
  */
 export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
@@ -276,19 +286,35 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
     throw new Error(`Invalid HTML tag name: "${tag}"`);
   }
   const tagLower = tag.toLowerCase();
-  /** @type {'html' | 'svg' | 'math' | 'math-text'} */
+  /** @type {'html' | 'svg' | 'math' | 'math-text' | 'math-annotation-xml' | 'escape-all' | 'select'} */
   let childNamespace = namespace;
-  if (namespace === 'html') {
+  if (namespace === 'escape-all') {
+    childNamespace = 'escape-all';
+  } else if (namespace === 'select') {
+    if (HTML_ESCAPE_ALL_CONTAINERS.has(tagLower)) {
+      childNamespace = 'escape-all';
+    } else {
+      childNamespace = 'select';
+    }
+  } else if (namespace === 'html') {
     if (tagLower === 'svg') {
       childNamespace = 'svg';
     } else if (tagLower === 'math') {
       childNamespace = 'math';
+    } else if (HTML_ESCAPE_ALL_CONTAINERS.has(tagLower)) {
+      childNamespace = 'escape-all';
+    } else if (tagLower === 'select') {
+      childNamespace = 'select';
     }
   } else if (namespace === 'math-text') {
     if (tagLower === 'mglyph' || tagLower === 'malignmark' || tagLower === 'math') {
       childNamespace = 'math';
     } else if (tagLower === 'svg') {
       childNamespace = 'svg';
+    } else if (HTML_ESCAPE_ALL_CONTAINERS.has(tagLower)) {
+      childNamespace = 'escape-all';
+    } else if (tagLower === 'select') {
+      childNamespace = 'select';
     } else {
       childNamespace = 'html';
     }
@@ -299,8 +325,22 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
   } else if (namespace === 'math') {
     if (MATH_TEXT_INTEGRATION_TAGS.has(tagLower)) {
       childNamespace = 'math-text';
-    } else if (tagLower === 'annotation-xml' && isMathAnnotationXmlHtmlIntegrationPoint(item.props)) {
-      childNamespace = 'html';
+    } else if (tagLower === 'annotation-xml') {
+      childNamespace = isMathAnnotationXmlHtmlIntegrationPoint(item.props)
+        ? 'html'
+        : 'math-annotation-xml';
+    }
+  } else if (namespace === 'math-annotation-xml') {
+    if (tagLower === 'svg') {
+      childNamespace = 'svg';
+    } else if (MATH_TEXT_INTEGRATION_TAGS.has(tagLower)) {
+      childNamespace = 'math-text';
+    } else if (tagLower === 'annotation-xml') {
+      childNamespace = isMathAnnotationXmlHtmlIntegrationPoint(item.props)
+        ? 'html'
+        : 'math-annotation-xml';
+    } else {
+      childNamespace = 'math';
     }
   }
 
@@ -400,7 +440,10 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
   let body = '';
   if (tagLower === 'textarea' && textareaValue !== null && item.children.length === 0) {
     body = escapeHtml(textareaValue);
-  } else if ((namespace === 'html' || namespace === 'math-text') && (tagLower === 'style' || tagLower === 'script')) {
+  } else if (
+    ((namespace === 'html' || namespace === 'math-text') && (tagLower === 'style' || tagLower === 'script')) ||
+    (namespace === 'select' && tagLower === 'script')
+  ) {
     let rawBody = '';
     for (let i = 0; i < item.children.length; i++) {
       rawBody += ssrCollectRawText(item.children[i], context);
@@ -441,8 +484,13 @@ export function renderToString(vnode, options) {
   renderState.inDeterministicIdPass = true;
   renderState.hydrationIdCounter = 0;
   try {
-    if (vnode && typeof vnode === 'object' && vnode[APP_BRAND] && typeof vnode._runInitHooks === 'function') {
-      vnode._runInitHooks();
+    if (vnode && typeof vnode === 'object' && vnode[APP_BRAND]) {
+      if (typeof vnode._runInitHooks === 'function') {
+        vnode._runInitHooks();
+      }
+      if (vnode._router && typeof vnode._router._syncHead === 'function') {
+        vnode._router._syncHead(vnode._head);
+      }
     }
     return ssrRenderNode(vnode, renderState.currentContext, null, 'html');
   } finally {

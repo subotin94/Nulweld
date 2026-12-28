@@ -80,21 +80,24 @@ const SENSITIVE_HEADER_RE =
   /^(?:authorization|proxy-authorization|cookie|.*(?:api-?key|auth|token|secret|session|credential).*)$/i;
 const ASCII_CONTROL_RE = /[\x00-\x1f\x7f]/;
 const PROTOCOL_RELATIVE_RE = /^(?:\/\/|\/\\|\\)/;
+const SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:/i;
 
 /**
- * Detect protocol-relative URLs (`//`, `/\`, `\`) or ASCII control characters (`\x00-\x1f`, `\x7f`),
- * even when obfuscated with leading/trailing ASCII whitespace or embedded control chars.
+ * Detect protocol-relative URLs (`//`, `/\`, `\`), scheme-prefixed relative URLs (`http:evil.com`),
+ * or ASCII control characters (`\x00-\x1f`, `\x7f`), even when obfuscated with leading/trailing
+ * ASCII whitespace or embedded control chars.
  * @param {string} path
  * @returns {boolean}
  */
 function isProtocolRelativeOrControlPath(path) {
   const str = String(path ?? '');
   if (ASCII_CONTROL_RE.test(str)) return true;
-  return PROTOCOL_RELATIVE_RE.test(str.trim());
+  const trimmed = str.trim();
+  return PROTOCOL_RELATIVE_RE.test(trimmed) || SCHEME_PREFIX_RE.test(trimmed);
 }
 
 /**
- * Reject protocol-relative paths or paths containing ASCII control characters.
+ * Reject protocol-relative paths, scheme-prefixed relative paths, or paths containing ASCII control characters.
  * @param {string} path
  * @param {string} [contextLabel]
  */
@@ -106,14 +109,14 @@ function assertSafeRelativePath(path, contextLabel) {
 }
 
 /**
- * Resolve a URL string's origin relative to `fallbackOrigin`, returning `null` if opaque or unparseable.
+ * Resolve a URL string's origin (optionally relative to `fallbackOrigin`), returning `null` if opaque or unparseable.
  * @param {string} urlStr
- * @param {string} fallbackOrigin
+ * @param {string | undefined} fallbackOrigin
  * @returns {string | null}
  */
 function resolveOrigin(urlStr, fallbackOrigin) {
   try {
-    const parsed = new URL(urlStr, fallbackOrigin);
+    const parsed = fallbackOrigin !== undefined ? new URL(urlStr, fallbackOrigin) : new URL(urlStr);
     if (!parsed.origin || parsed.origin === 'null') return null;
     return parsed.origin;
   } catch {
@@ -133,17 +136,24 @@ function isCrossOriginUrl(baseUrl, resolvedUrl) {
     typeof globalThis !== 'undefined'
       ? (/** @type {any} */ (globalThis).location ?? /** @type {any} */ (globalThis).window?.location)
       : undefined;
-  const pageOrigin =
-    loc && loc.origin && loc.origin !== 'null'
-      ? loc.origin
-      : SYNTHETIC_ORIGIN;
-  const baseOrigin = baseUrl ? resolveOrigin(baseUrl, pageOrigin) : pageOrigin;
+  const hasPageOrigin = Boolean(loc && loc.origin && loc.origin !== 'null');
+  const pageOrigin = hasPageOrigin ? loc.origin : SYNTHETIC_ORIGIN;
+  const normalizedBase = baseUrl ? String(baseUrl).replace(/[\x00-\x1f\x7f]+/g, '').trim() : '';
+  const baseOrigin = normalizedBase
+    ? resolveOrigin(
+        normalizedBase,
+        !hasPageOrigin && SCHEME_PREFIX_RE.test(normalizedBase) ? undefined : pageOrigin,
+      )
+    : pageOrigin;
   const normalizedTarget = String(resolvedUrl ?? '')
     .replace(/[\x00-\x1f\x7f]+/g, '')
     .trim()
     .replace(/^\/\\+/, '//')
     .replace(/^\\+/, '//');
-  const targetOrigin = resolveOrigin(normalizedTarget, pageOrigin);
+  const targetOrigin = resolveOrigin(
+    normalizedTarget,
+    !hasPageOrigin && SCHEME_PREFIX_RE.test(normalizedTarget) ? undefined : pageOrigin,
+  );
   if (!baseOrigin || !targetOrigin) return true;
   return baseOrigin !== targetOrigin;
 }

@@ -991,4 +991,128 @@ describe('@nulweld/web — declarative primitives (Show, For, Portal, ErrorBound
     render(null, refContainer);
     assert.equal(reactiveSig._subs.size, 0);
   });
+
+  it('H-4: hydrate() batches hydratedRefs inside commitDepth so a callback ref writing a signal does not duplicate onMount/afterViewInit or expose null refs', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    const status = signal('initial');
+    const secondRef = { current: null };
+    let onMountCalls = 0;
+    let afterViewInitCalls = 0;
+    const refsSeenInOnMount = [];
+    const refsSeenInAfterViewInit = [];
+
+    function HydratedRefSignalComp() {
+      onMount(() => {
+        onMountCalls++;
+        refsSeenInOnMount.push(secondRef.current);
+      });
+      afterViewInit(() => {
+        afterViewInitCalls++;
+        refsSeenInAfterViewInit.push(secondRef.current);
+      });
+      return h(
+        'div',
+        null,
+        h('button', {
+          id: 'btn',
+          ref: (el) => {
+            if (el) {
+              status.value = 'updated-from-ref';
+            }
+          },
+        }, 'go'),
+        h('span', { id: 'label', ref: secondRef }, status.value),
+      );
+    }
+
+    const ssr = renderToString(h(HydratedRefSignalComp));
+    assert.equal(ssr, '<div><button id="btn">go</button><span id="label">initial</span></div>');
+    parseSsrHtmlInto(container, ssr);
+    const spanEl = container.querySelector('#label');
+
+    hydrate(h(HydratedRefSignalComp), container);
+
+    assert.equal(onMountCalls, 1, 'onMount must run exactly once during hydrate() even when a callback ref writes a signal');
+    assert.equal(afterViewInitCalls, 1, 'afterViewInit must run exactly once during hydrate() even when a callback ref writes a signal');
+    assert.deepEqual(refsSeenInOnMount, [spanEl], 'later refs must already be attached when onMount runs');
+    assert.deepEqual(refsSeenInAfterViewInit, [spanEl], 'later refs must already be attached when afterViewInit runs');
+    assert.equal(spanEl.textContent, 'updated-from-ref', 'signal write from callback ref must flush cleanly after commit effects');
+
+    render(null, container);
+    assert.equal(status._subs.size, 0);
+  });
+
+  it('M-2: ErrorBoundary isolates throwing unmountInstance cleanups during escalateBoundaryError, reset(), and resetKeys recovery', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    // 1. escalateBoundaryError (child throws on reactive update while sibling cleanup throws on unmount)
+    const shouldCrash = signal(false);
+    let resetFn = null;
+
+    function ThrowingCleanupChild() {
+      onCleanup(() => {
+        throw new Error('child-unmount-boom');
+      });
+      return h('span', { id: 'cleanup-child' }, 'alive');
+    }
+
+    function CrashingSibling() {
+      if (shouldCrash.value) {
+        throw new Error('sibling-update-boom');
+      }
+      return h('em', null, 'ok');
+    }
+
+    function ThrowingCleanupFallback({ reset }) {
+      resetFn = reset;
+      onCleanup(() => {
+        throw new Error('fallback-unmount-boom');
+      });
+      return h('div', { id: 'fb' }, 'recovered-fallback');
+    }
+
+    const resetKey = signal(0);
+    function Host() {
+      return h(
+        ErrorBoundary,
+        {
+          resetKeys: [resetKey.value],
+          fallback: (_err, reset) => h(ThrowingCleanupFallback, { reset }),
+        },
+        h(ThrowingCleanupChild),
+        h(CrashingSibling),
+      );
+    }
+
+    render(h(Host), container);
+    assert.equal(container.textContent, 'aliveok');
+
+    // Trigger reactive crash in CrashingSibling -> escalateBoundaryError must survive ThrowingCleanupChild's throwing cleanup
+    shouldCrash.value = true;
+    assert.equal(container.textContent, 'recovered-fallback', 'ErrorBoundary must still render fallback when oldChild cleanup throws');
+
+    // 2. reset() must survive ThrowingCleanupFallback's throwing cleanup and remount healthy children
+    shouldCrash.value = false;
+    assert.doesNotThrow(() => resetFn(), 'ErrorBoundary reset() must isolate throwing fallback unmount cleanup');
+    assert.equal(container.textContent, 'aliveok');
+
+    // 3. resetKeys change must survive ThrowingCleanupFallback's throwing cleanup and remount healthy children
+    shouldCrash.value = true;
+    assert.equal(container.textContent, 'recovered-fallback');
+    shouldCrash.value = false;
+    assert.doesNotThrow(() => {
+      resetKey.value = 1;
+    }, 'ErrorBoundary resetKeys recovery must isolate throwing fallback unmount cleanup');
+    assert.equal(container.textContent, 'aliveok');
+
+    try {
+      render(null, container);
+    } catch {
+      // ThrowingCleanupChild's own cleanup throws on final teardown
+    }
+  });
 });

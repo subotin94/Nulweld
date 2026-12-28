@@ -120,12 +120,15 @@ export function adaptPgPool(pool, options = {}) {
     return conn;
   }
 
+  let closed = false;
   const driver = {
     dialect,
     async connect() {
       // External pool connects lazily or is already initialized
     },
     async close() {
+      if (closed) return;
+      closed = true;
       if (typeof pool.end === 'function') {
         await pool.end();
       }
@@ -336,12 +339,15 @@ export function adaptMysql2Pool(pool, options = {}) {
     return wrapped;
   }
 
+  let closed = false;
   const driver = {
     dialect,
     async connect() {
       // Pool connects lazily
     },
     async close() {
+      if (closed) return;
+      closed = true;
       if (typeof pool.end === 'function') {
         await pool.end();
       }

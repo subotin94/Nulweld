@@ -820,11 +820,39 @@ export function packPackages({
   }
 
   // Guard against destructive `--out` targeting packages/, npm/ wrappers, repo root, cwd, or subdirs thereof
-  const tryRealPath = (p) => {
-    try {
-      return fs.existsSync(p) ? fs.realpathSync(p) : path.resolve(p);
-    } catch {
-      return path.resolve(p);
+  const tryRealPath = (p, depth = 0) => {
+    const resolved = path.resolve(p);
+    if (depth > 16) return resolved;
+    let probe = resolved;
+    const tail = [];
+    while (true) {
+      let lst = null;
+      try {
+        lst = fs.lstatSync(probe);
+      } catch {
+        lst = null;
+      }
+      if (lst) {
+        try {
+          const realAncestor = fs.realpathSync(probe);
+          return tail.length > 0 ? path.join(realAncestor, ...tail.reverse()) : realAncestor;
+        } catch {
+          if (lst.isSymbolicLink()) {
+            try {
+              const linkTarget = path.resolve(path.dirname(probe), fs.readlinkSync(probe));
+              const resolvedLink = tryRealPath(linkTarget, depth + 1);
+              return tail.length > 0 ? path.join(resolvedLink, ...tail.reverse()) : resolvedLink;
+            } catch {}
+          }
+          return resolved;
+        }
+      }
+      const parent = path.dirname(probe);
+      if (parent === probe) {
+        return resolved;
+      }
+      tail.push(path.basename(probe));
+      probe = parent;
     }
   };
   const realOut = tryRealPath(resolvedOut);

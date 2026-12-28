@@ -1212,8 +1212,9 @@ export class WebSocketGatewayRuntime {
       return;
     }
 
-    const host = String(req.headers.host || '127.0.0.1').trim();
-    if (!host || /[\s/\\?#@]/.test(host)) {
+    const rawHost = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+    const host = rawHost === undefined ? '127.0.0.1' : String(rawHost).trim();
+    if (!host || /[\s/\\?#@\x00-\x1f\x7f]/.test(host)) {
       safeRejectSocket(socket, '400 Bad Request');
       return;
     }

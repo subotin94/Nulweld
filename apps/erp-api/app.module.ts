@@ -12,6 +12,7 @@ import {
   BadRequestException,
   ConfigModule,
   EventBus,
+  ForbiddenException,
   HealthModule,
   HealthService,
   Injectable,
@@ -474,7 +475,7 @@ export function createAppModule(
                 }
                 return next;
               },
-              beforeUpdate: async (patch, _ctx, before) => {
+              beforeUpdate: async (patch, ctx, before) => {
                 const nextPatch = { ...patch };
                 if (Object.prototype.hasOwnProperty.call(nextPatch, 'status') && nextPatch.status !== undefined) {
                   const requestedStatus = String(nextPatch.status);
@@ -482,6 +483,13 @@ export function createAppModule(
                     throw new BadRequestException(`Invalid order status "${requestedStatus}".`);
                   }
                   const prevStatus = String(before?.status || 'draft');
+                  if (
+                    prevStatus !== 'confirmed' &&
+                    requestedStatus === 'confirmed' &&
+                    !userHasPermission(ctx?.user, 'orders.confirm')
+                  ) {
+                    throw new ForbiddenException('Missing required permission: orders.confirm');
+                  }
                   const allowedNext = ALLOWED_ORDER_STATUS_TRANSITIONS[prevStatus];
                   if (!allowedNext || !allowedNext.has(requestedStatus)) {
                     throw new BadRequestException(
@@ -504,15 +512,31 @@ export function createAppModule(
                   Object.prototype.hasOwnProperty.call(nextPatch, 'totalAmount') &&
                   nextPatch.totalAmount !== undefined
                 ) {
-                  nextPatch.totalAmount = validateAndFormatAdminOrderTotal(nextPatch.totalAmount);
+                  const normalizedTotal = validateAndFormatAdminOrderTotal(nextPatch.totalAmount);
+                  let prevTotal: string | undefined;
+                  if (before?.totalAmount !== undefined && before?.totalAmount !== null) {
+                    try {
+                      prevTotal = validateAndFormatAdminOrderTotal(before.totalAmount);
+                    } catch {
+                      prevTotal = String(before.totalAmount);
+                    }
+                  }
+                  if (normalizedTotal !== prevTotal && before?.status !== 'draft') {
+                    throw new BadRequestException('Cannot change totalAmount after order leaves draft status');
+                  }
+                  nextPatch.totalAmount = normalizedTotal;
                 }
                 return nextPatch;
               },
               afterCreate: async (record) => {
                 emitAdminOrderChanged('order.created', record);
               },
-              afterUpdate: async (record) => {
-                emitAdminOrderChanged('order.updated', record);
+              afterUpdate: async (record, _ctx, before) => {
+                const eventType =
+                  before?.status !== 'confirmed' && record?.status === 'confirmed'
+                    ? 'order.confirmed'
+                    : 'order.updated';
+                emitAdminOrderChanged(eventType, record);
               },
               afterDelete: async (record) => {
                 emitAdminOrderChanged('order.deleted', record);

@@ -18,6 +18,7 @@ import {
 } from './constants.mjs';
 import { findWorkspaceRoot, isPathInside, sha256Hex, toPosix, validateSafeDiskPath } from './utils.mjs';
 import {
+  analyzeDynamicImportsFromTokens,
   extractBoundDynamicImportSpecifiers,
   extractImportSpecifiers,
   extractRequireSpecifiers,
@@ -1235,8 +1236,147 @@ function unwrapEnclosingParens(tokens, idx) {
   };
 }
 
+function isTsTypePositionForIdent(tokens, idx) {
+  const prev = idx > 0 ? tokens[idx - 1] : null;
+  if (!prev) return false;
+  if (prev.type === 'ident' && !prev.isPropAccess) {
+    if (prev.value === 'extends' || prev.value === 'as' || prev.value === 'satisfies') {
+      return true;
+    }
+    if (prev.value === 'is' && tokens[idx - 2]?.type === 'ident' && tokens[idx - 3]?.type === 'punct' && tokens[idx - 3].value === ':') {
+      return true;
+    }
+  }
+  if (prev.type === 'punct') {
+    if (prev.value === '|' || prev.value === '&') return true;
+    if (prev.value === '<') {
+      const beforeAngle = tokens[idx - 2];
+      return Boolean(beforeAngle && beforeAngle.type === 'ident');
+    }
+    if (prev.value === '=') {
+      const nameTok = tokens[idx - 2];
+      const kwTok = tokens[idx - 3];
+      if (nameTok?.type === 'ident' && kwTok?.type === 'ident' && !kwTok.isPropAccess && kwTok.value === 'type') {
+        return true;
+      }
+      return false;
+    }
+    if (prev.value === ',') {
+      let depth = 0;
+      for (let k = idx - 1; k >= 0; k--) {
+        const t = tokens[k];
+        if (t.type === 'punct' && (t.value === ')' || t.value === ']' || t.value === '}' || t.value === '>')) {
+          depth++;
+        } else if (t.type === 'punct' && (t.value === '(' || t.value === '[' || t.value === '{')) {
+          if (depth === 0) return false;
+          depth--;
+        } else if (t.type === 'punct' && t.value === '<') {
+          if (depth === 0) {
+            return Boolean(tokens[k - 1]?.type === 'ident');
+          }
+          depth--;
+        } else if (depth === 0 && t.type === 'punct' && t.value === ';') {
+          return false;
+        }
+      }
+      return false;
+    }
+    if (prev.value === ':') {
+      const beforeColon = tokens[idx - 2];
+      if (beforeColon?.type === 'punct' && beforeColon.value === ')') return true;
+      const isOptionalColon =
+        beforeColon?.type === 'punct' &&
+        beforeColon.value === '?' &&
+        tokens[idx - 3]?.type === 'ident';
+      if (!isOptionalColon) {
+        let depth = 0;
+        let sawExprSinceQ = false;
+        for (let k = idx - 2; k >= 0; k--) {
+          const t = tokens[k];
+          if (t.type === 'punct' && (t.value === ')' || t.value === ']' || t.value === '}')) {
+            depth++;
+            sawExprSinceQ = true;
+          } else if (t.type === 'punct' && (t.value === '(' || t.value === '[' || t.value === '{')) {
+            if (depth === 0) {
+              if (t.value === '(') return true;
+              if (t.value === '[') return false;
+              const beforeBrace = tokens[k - 1];
+              if (
+                beforeBrace?.type === 'punct' &&
+                (beforeBrace.value === '=' ||
+                  beforeBrace.value === '(' ||
+                  beforeBrace.value === '[' ||
+                  beforeBrace.value === ',' ||
+                  beforeBrace.value === ':' ||
+                  beforeBrace.value === '?' ||
+                  beforeBrace.value === '=>')
+              ) {
+                const isTypeAliasObj =
+                  beforeBrace.value === '=' &&
+                  tokens[k - 2]?.type === 'ident' &&
+                  tokens[k - 3]?.type === 'ident' &&
+                  !tokens[k - 3].isPropAccess &&
+                  tokens[k - 3].value === 'type';
+                return isTypeAliasObj;
+              }
+              if (
+                beforeBrace?.type === 'ident' &&
+                !beforeBrace.isPropAccess &&
+                (beforeBrace.value === 'return' || beforeBrace.value === 'throw' || beforeBrace.value === 'yield' || beforeBrace.value === 'await')
+              ) {
+                return false;
+              }
+              return true;
+            }
+            depth--;
+          } else if (depth === 0 && t.type === 'punct' && t.value === '?') {
+            if (sawExprSinceQ) return false;
+          } else if (depth === 0 && t.type === 'punct' && t.value === ';') {
+            return true;
+          } else if (
+            depth === 0 &&
+            t.type === 'ident' &&
+            !t.isPropAccess &&
+            (t.value === 'const' || t.value === 'let' || t.value === 'var')
+          ) {
+            return true;
+          } else {
+            sawExprSinceQ = true;
+          }
+        }
+      }
+      return true;
+    }
+    if (prev.value === '=>') {
+      const closeParenIdx = idx - 2;
+      if (tokens[closeParenIdx]?.type === 'punct' && tokens[closeParenIdx].value === ')') {
+        let d = 0;
+        let openParenIdx = -1;
+        for (let k = closeParenIdx; k >= 0; k--) {
+          if (tokens[k].type === 'punct' && tokens[k].value === ')') d++;
+          else if (tokens[k].type === 'punct' && tokens[k].value === '(') {
+            d--;
+            if (d === 0) {
+              openParenIdx = k;
+              break;
+            }
+          }
+        }
+        if (openParenIdx > 0) {
+          return isTsTypePositionForIdent(tokens, openParenIdx);
+        }
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
 function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
   const tokens = tokenizeJS(source);
+  const isDtsFile = /\.d\.[mc]?ts$/i.test(relPath);
+  const isTsLikeFile = /\.[mc]?tsx?$/i.test(relPath);
+  let dynamicImportAnalysis = null;
   for (let i = 0; i < tokens.length; i++) {
     const prev = i > 0 ? tokens[i - 1] : null;
     const tok = tokens[i];
@@ -1274,7 +1414,7 @@ function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
       }
     }
 
-    // globalThis/window/self/global .eval / .Function (dot, optional chain, or bracket access)
+    // globalThis/window/self/global .eval / .Function (and .require in browser files)
     if (tok.type === 'ident' && GLOBAL_SECURITY_OWNERS.has(tok.value) && !tok.isPropAccess) {
       const isDot = next?.type === 'punct' && (next.value === '.' || next.value === '?.');
       const dotMember = isDot ? tokens[i + 2] : null;
@@ -1284,6 +1424,16 @@ function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
           file: relPath,
           line: tok.line,
           message: `Forbidden ${tok.value}.${dotMember.value} usage at ${relPath}:${tok.line}`,
+        });
+        i += 2;
+        continue;
+      }
+      if (!isNodeFile && dotMember?.type === 'ident' && dotMember.value === 'require') {
+        violations.push({
+          type: 'browser_node_builtin',
+          file: relPath,
+          line: tok.line,
+          message: `Forbidden ${tok.value}.require usage in browser file at ${relPath}:${tok.line}`,
         });
         i += 2;
         continue;
@@ -1303,6 +1453,24 @@ function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
           file: relPath,
           line: tok.line,
           message: `Forbidden ${tok.value}['${tokens[brIdx + 1].value}'] usage at ${relPath}:${tok.line}`,
+        });
+        i = brIdx + 2;
+        continue;
+      }
+      if (
+        !isNodeFile &&
+        tokens[brIdx]?.type === 'punct' &&
+        tokens[brIdx].value === '[' &&
+        isStaticStringToken(tokens[brIdx + 1]) &&
+        tokens[brIdx + 1].value === 'require' &&
+        tokens[brIdx + 2]?.type === 'punct' &&
+        tokens[brIdx + 2].value === ']'
+      ) {
+        violations.push({
+          type: 'browser_node_builtin',
+          file: relPath,
+          line: tok.line,
+          message: `Forbidden ${tok.value}['require'] usage in browser file at ${relPath}:${tok.line}`,
         });
         i = brIdx + 2;
         continue;
@@ -1353,13 +1521,18 @@ function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
       }
     }
 
-    // Function: `new Function(...)`, `new (Function)(...)`, `Function(...)`, `(Function)(...)`,
-    // `` Function`...` ``, and `Function.call`/`.apply`/`.bind` (dot, optional chain, or bracket)
+    // Function: direct calls, `new Function`, tagged templates, `.call`/`.apply`/`.bind`,
+    // `Function.prototype.constructor`, and non-declaration/non-type value aliases (`const F = Function`, `[Function]`, `{ f: Function }`).
     if (tok.type === 'ident' && tok.value === 'Function' && !tok.isPropAccess) {
       const { before, afterIdx, after } = unwrapEnclosingParens(tokens, i);
-      const isDeclaration =
-        before?.type === 'ident' && !before.isPropAccess && (before.value === 'function' || before.value === 'class');
-      if (!isDeclaration) {
+      const isDeclOrBinding =
+        before?.type === 'ident' && !before.isPropAccess && EVAL_DECL_PREV_KEYWORDS.has(before.value);
+      const isPropertyKey =
+        prev?.type === 'punct' &&
+        (prev.value === '{' || prev.value === ',' || prev.value === ';') &&
+        next?.type === 'punct' &&
+        (next.value === ':' || (next.value === '?' && tokens[i + 2]?.type === 'punct' && tokens[i + 2].value === ':'));
+      if (!isDeclOrBinding && !isPropertyKey) {
         if (before?.type === 'ident' && !before.isPropAccess && before.value === 'new') {
           violations.push({
             type: 'forbidden_security_sink',
@@ -1422,6 +1595,50 @@ function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
           });
           continue;
         }
+        const isInstanceOf = before?.type === 'ident' && !before.isPropAccess && before.value === 'instanceof';
+        const isPrototypeAccess =
+          after?.type === 'punct' &&
+          (after.value === '.' || after.value === '?.') &&
+          tokens[afterIdx + 1]?.type === 'ident' &&
+          tokens[afterIdx + 1].value === 'prototype';
+        const isPrototypeConstructor =
+          isPrototypeAccess &&
+          ((tokens[afterIdx + 2]?.type === 'punct' &&
+            (tokens[afterIdx + 2].value === '.' || tokens[afterIdx + 2].value === '?.') &&
+            tokens[afterIdx + 3]?.type === 'ident' &&
+            tokens[afterIdx + 3].value === 'constructor') ||
+            (tokens[afterIdx + 2]?.type === 'punct' &&
+              tokens[afterIdx + 2].value === '[' &&
+              isStaticStringToken(tokens[afterIdx + 3]) &&
+              tokens[afterIdx + 3].value === 'constructor') ||
+            (tokens[afterIdx + 2]?.type === 'punct' &&
+              tokens[afterIdx + 2].value === '?.' &&
+              tokens[afterIdx + 3]?.type === 'punct' &&
+              tokens[afterIdx + 3].value === '[' &&
+              isStaticStringToken(tokens[afterIdx + 4]) &&
+              tokens[afterIdx + 4].value === 'constructor'));
+        if (isPrototypeConstructor) {
+          violations.push({
+            type: 'forbidden_security_sink',
+            file: relPath,
+            line: tok.line,
+            message: `Forbidden Function.prototype.constructor usage at ${relPath}:${tok.line}`,
+          });
+          continue;
+        }
+        if (isInstanceOf || isPrototypeAccess || isDtsFile) {
+          continue;
+        }
+        if (isTsLikeFile && isTsTypePositionForIdent(tokens, i)) {
+          continue;
+        }
+        violations.push({
+          type: 'forbidden_security_sink',
+          file: relPath,
+          line: tok.line,
+          message: `Forbidden indirect Function reference/alias at ${relPath}:${tok.line}`,
+        });
+        continue;
       }
     }
 
@@ -1525,6 +1742,29 @@ function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
         }
       }
 
+      // Bare non-declaration `require` references/aliases in browser-only files (`const r = require;`, `[require]`, `(0, require)`)
+      if (tok.type === 'ident' && tok.value === 'require' && !tok.isPropAccess && !isDtsFile) {
+        const isDirectCall =
+          (next?.type === 'punct' && next.value === '(') ||
+          (next?.type === 'punct' && next.value === '?.' && tokens[i + 2]?.type === 'punct' && tokens[i + 2].value === '(');
+        const isDeclOrBinding =
+          prev?.type === 'ident' && !prev.isPropAccess && EVAL_DECL_PREV_KEYWORDS.has(prev.value);
+        const isPropertyKey =
+          prev?.type === 'punct' &&
+          (prev.value === '{' || prev.value === ',' || prev.value === ';') &&
+          next?.type === 'punct' &&
+          (next.value === ':' || (next.value === '?' && tokens[i + 2]?.type === 'punct' && tokens[i + 2].value === ':'));
+        if (!isDirectCall && !isDeclOrBinding && !isPropertyKey) {
+          violations.push({
+            type: 'browser_node_builtin',
+            file: relPath,
+            line: tok.line,
+            message: `Forbidden bare require alias/reference in browser file at ${relPath}:${tok.line}`,
+          });
+          continue;
+        }
+      }
+
       // Member .require(...) / ['require'](...) in browser-only files
       if (
         tok.type === 'ident' &&
@@ -1563,8 +1803,10 @@ function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
         continue;
       }
 
-      // Non-literal dynamic import(...) expressions (e.g. import('node:' + 'fs'), import(`${a}fs`), import(['node:','fs'].join('')))
-      // while allowing static string/template literals (checked by extractImportSpecifiers) and simple single-identifier calls (e.g. import(resolvedUrl)).
+      // Non-literal and unverified dynamic import(...) expressions in browser files.
+      // Allows static string/template literals (checked by extractImportSpecifiers),
+      // statically verified literal bindings (checked by extractBoundDynamicImportSpecifiers),
+      // plain pass-through runtime params, and the audited official admin extension loader.
       if (
         tok.type === 'ident' &&
         tok.value === 'import' &&
@@ -1614,15 +1856,28 @@ function auditJsSecurityTokens(source, relPath, isNodeFile, violations) {
         }
         const coreLen = endIdx - startIdx + 1;
         const firstCore = argTokens[startIdx];
-        const isSafeStaticOrIdent =
+        const isStaticLiteral =
           coreLen === 1 &&
           Boolean(
             firstCore &&
               (firstCore.type === 'string' ||
-                firstCore.type === 'ident' ||
-                (firstCore.type === 'template' && !firstCore.hasExpressions))
+                (firstCore.type === 'template' && !firstCore.hasExpressions)),
           );
-        if (coreLen > 0 && !isSafeStaticOrIdent) {
+        let isVerifiedIdent = false;
+        if (coreLen === 1 && firstCore?.type === 'ident' && !firstCore.isPropAccess) {
+          if (toPosix(relPath) === 'packages/admin/client/admin-app.js' && firstCore.value === 'resolvedUrl') {
+            isVerifiedIdent = true;
+          } else {
+            if (!dynamicImportAnalysis) {
+              dynamicImportAnalysis = analyzeDynamicImportsFromTokens(tokens);
+            }
+            const site = dynamicImportAnalysis.callSites.get(i);
+            if (site && (site.status === 'verified' || site.status === 'param')) {
+              isVerifiedIdent = true;
+            }
+          }
+        }
+        if (coreLen > 0 && !isStaticLiteral && !isVerifiedIdent) {
           violations.push({
             type: 'forbidden_dynamic_import',
             file: relPath,
@@ -1876,11 +2131,13 @@ export function auditProject({
 
   const violations = [];
   let resolvedWorkspace = workspace;
+  let rootManifestErrorReported = false;
   if (!resolvedWorkspace) {
     try {
       resolvedWorkspace = loadWorkspace(targetDir, { rootDir: workspaceRoot });
     } catch (err) {
       resolvedWorkspace = null;
+      rootManifestErrorReported = true;
       violations.push({
         type: 'invalid_manifest',
         file: 'nulweld.json',
@@ -1890,6 +2147,84 @@ export function auditProject({
   }
 
   const importsMap = Object.create(null);
+  const auditedNulweldPaths = new Set();
+
+  function auditNulweldManifest(cfgPath, cfgRel, { populateImportsMap = false } = {}) {
+    const resolvedKey =
+      process.platform === 'win32'
+        ? path.resolve(cfgPath).toLowerCase()
+        : path.resolve(cfgPath);
+    if (auditedNulweldPaths.has(resolvedKey)) return;
+    auditedNulweldPaths.add(resolvedKey);
+
+    let cfg;
+    try {
+      cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    } catch (err) {
+      if (!(rootManifestErrorReported && cfgRel === 'nulweld.json')) {
+        violations.push({
+          type: 'invalid_manifest',
+          file: cfgRel,
+          message: `Invalid JSON in ${cfgRel}: ${err?.message || err}`,
+        });
+      }
+      return;
+    }
+
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+      if (!(rootManifestErrorReported && cfgRel === 'nulweld.json')) {
+        violations.push({
+          type: 'invalid_manifest',
+          file: cfgRel,
+          message: `Invalid manifest structure in ${cfgRel}: expected a JSON object`,
+        });
+      }
+      return;
+    }
+
+    if (cfg.imports && typeof cfg.imports === 'object' && !Array.isArray(cfg.imports)) {
+      for (const [specKey, target] of Object.entries(cfg.imports)) {
+        if (specKey === '__proto__' || specKey === 'constructor' || specKey === 'prototype') continue;
+        if (isExternalCdnUrl(target)) {
+          violations.push({
+            type: 'external_importmap_url',
+            file: cfgRel,
+            specifier: target,
+            message: `External CDN importmap URL "${target}" for "${specKey}" is forbidden in ${cfgRel}`,
+          });
+          continue;
+        }
+        if (populateImportsMap) {
+          importsMap[specKey] = target;
+        }
+      }
+    }
+
+    if (cfg.scopes && typeof cfg.scopes === 'object' && !Array.isArray(cfg.scopes)) {
+      for (const [scopeKey, scopeMap] of Object.entries(cfg.scopes)) {
+        if (isExternalCdnUrl(scopeKey)) {
+          violations.push({
+            type: 'external_importmap_url',
+            file: cfgRel,
+            specifier: scopeKey,
+            message: `External CDN importmap scope "${scopeKey}" is forbidden in ${cfgRel}`,
+          });
+        }
+        if (!scopeMap || typeof scopeMap !== 'object' || Array.isArray(scopeMap)) continue;
+        for (const [specKey, target] of Object.entries(scopeMap)) {
+          if (isExternalCdnUrl(target)) {
+            violations.push({
+              type: 'external_importmap_url',
+              file: cfgRel,
+              specifier: target,
+              message: `External CDN scoped importmap URL "${target}" for "${specKey}" is forbidden in ${cfgRel}`,
+            });
+          }
+        }
+      }
+    }
+  }
+
   const configCandidates = [path.join(workspaceRoot, 'nulweld.json')];
   if (!sameDiskPath(targetDir, workspaceRoot)) {
     configCandidates.push(path.join(targetDir, 'nulweld.json'));
@@ -1897,49 +2232,7 @@ export function auditProject({
   for (const cfgPath of configCandidates) {
     if (fs.existsSync(cfgPath)) {
       const cfgRel = toPosix(path.relative(workspaceRoot, cfgPath)) || 'nulweld.json';
-      try {
-        const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-        if (cfg?.imports && typeof cfg.imports === 'object' && !Array.isArray(cfg.imports)) {
-          for (const [specKey, target] of Object.entries(cfg.imports)) {
-            if (specKey === '__proto__' || specKey === 'constructor' || specKey === 'prototype') continue;
-            if (isExternalCdnUrl(target)) {
-              violations.push({
-                type: 'external_importmap_url',
-                file: cfgRel,
-                specifier: target,
-                message: `External CDN importmap URL "${target}" for "${specKey}" is forbidden in ${cfgRel}`,
-              });
-              continue;
-            }
-            importsMap[specKey] = target;
-          }
-        }
-        if (cfg?.scopes && typeof cfg.scopes === 'object' && !Array.isArray(cfg.scopes)) {
-          for (const [scopeKey, scopeMap] of Object.entries(cfg.scopes)) {
-            if (isExternalCdnUrl(scopeKey)) {
-              violations.push({
-                type: 'external_importmap_url',
-                file: cfgRel,
-                specifier: scopeKey,
-                message: `External CDN importmap scope "${scopeKey}" is forbidden in ${cfgRel}`,
-              });
-            }
-            if (!scopeMap || typeof scopeMap !== 'object' || Array.isArray(scopeMap)) continue;
-            for (const [specKey, target] of Object.entries(scopeMap)) {
-              if (isExternalCdnUrl(target)) {
-                violations.push({
-                  type: 'external_importmap_url',
-                  file: cfgRel,
-                  specifier: target,
-                  message: `External CDN scoped importmap URL "${target}" for "${specKey}" is forbidden in ${cfgRel}`,
-                });
-              }
-            }
-          }
-        }
-      } catch {
-        // Malformed nulweld.json already reported above via loadWorkspace
-      }
+      auditNulweldManifest(cfgPath, cfgRel, { populateImportsMap: true });
     }
   }
 
@@ -2134,6 +2427,11 @@ export function auditProject({
       if (lowerName === 'package.json') {
         manifestsChecked++;
         validateZeroDepPackageJson(fullPath, relPath, violations, { allowNulweldNpm });
+        continue;
+      }
+
+      if (lowerName === 'nulweld.json') {
+        auditNulweldManifest(fullPath, relPath, { populateImportsMap: false });
         continue;
       }
 

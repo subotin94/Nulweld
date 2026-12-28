@@ -160,8 +160,8 @@ export const HealthModule = {
     const livePath = options.livePath || '/live';
     const readyPath = options.readyPath || '/ready';
     const isGlobal = options.global ?? true;
-    const isPublic = options.public !== false;
     const guards = Array.isArray(options.guards) ? [...options.guards] : [];
+    const isPublic = typeof options.public === 'boolean' ? options.public : guards.length === 0;
 
     const HealthController = defineController(basePath, {
       name: 'HealthController',

@@ -87,6 +87,7 @@ export class DataSource {
     this.migrations = Array.isArray(options.migrations) ? options.migrations.slice() : [];
 
     this._initialized = false;
+    this._destroyed = false;
     this.manager = new EntityManager(this, null);
 
     if (Array.isArray(options.entities)) {
@@ -215,6 +216,7 @@ export class DataSource {
    */
   async initialize() {
     if (this._initialized) return this;
+    this._destroyed = false;
     await this.driver.connect();
     for (const meta of this._entitiesList) {
       meta.ensureRelationsFinalized();
@@ -241,9 +243,8 @@ export class DataSource {
    * Closes the driver connection pool cleanly.
    */
   async destroy() {
-    if (!this._initialized && !this.driver?.isConnected) {
-      return;
-    }
+    if (this._destroyed) return;
+    this._destroyed = true;
     this._initialized = false;
     await this.driver?.close?.();
   }

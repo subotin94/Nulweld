@@ -372,6 +372,23 @@ export class RequestContext {
 }
 
 /**
+ * Check whether a class directly declares its own constructor `@Inject` / `@Optional`
+ * parameter metadata (ignoring property-only `@Inject` fields).
+ * @param {any} cls
+ * @returns {boolean}
+ */
+function hasOwnInjectParamMeta(cls) {
+  const raw =
+    getOwnMeta(cls, INJECT_META) ??
+    (cls?.prototype ? getOwnMeta(cls.prototype, INJECT_META) : undefined);
+  if (!raw || typeof raw !== 'object') return false;
+  if (Array.isArray(raw)) {
+    return raw.some((item) => item !== undefined);
+  }
+  return Boolean(raw.params && typeof raw.params === 'object' && Object.keys(raw.params).length > 0);
+}
+
+/**
  * Read constructor parameter dependency specifications from a class, combining:
  * 1. `@Inject(token)` / `@Optional()` (`Symbol.for('nulweld.inject')`)
  * 2. `static inject = [...]`
@@ -384,24 +401,42 @@ export class RequestContext {
  * }}
  */
 export function readClassInjectionSpec(TargetClass) {
-  const anyClass = /** @type {any} */ (TargetClass);
   const injectMeta = getInjectMetadata(TargetClass);
-  const staticInject = Array.isArray(anyClass.inject) ? anyClass.inject : [];
-  const ownMetaParamTypes = getOwnMeta(TargetClass, PARAM_TYPES_META);
-  const ownCompilerParamTypes =
-    Object.hasOwn(anyClass, '__nulweldParamTypes') && Array.isArray(anyClass.__nulweldParamTypes)
-      ? anyClass.__nulweldParamTypes
-      : null;
-  const inheritedMetaParamTypes = getMeta(TargetClass, PARAM_TYPES_META);
-  const paramTypes = Array.isArray(ownMetaParamTypes)
-    ? ownMetaParamTypes
-    : ownCompilerParamTypes !== null
-      ? ownCompilerParamTypes
-      : Array.isArray(inheritedMetaParamTypes)
-        ? inheritedMetaParamTypes
-        : Array.isArray(anyClass.__nulweldParamTypes)
-          ? anyClass.__nulweldParamTypes
+
+  /** @type {any[]} */
+  let staticInject = [];
+  /** @type {any[]} */
+  let paramTypes = [];
+
+  let cur = /** @type {any} */ (TargetClass);
+  while (cur && cur !== Function.prototype && cur !== Object.prototype) {
+    const ownStaticInject =
+      Object.hasOwn(cur, 'inject') && Array.isArray(cur.inject) ? cur.inject : null;
+    const ownMetaParamTypes =
+      getOwnMeta(cur, PARAM_TYPES_META) ??
+      (cur.prototype ? getOwnMeta(cur.prototype, PARAM_TYPES_META) : undefined);
+    const ownCompilerParamTypes =
+      Object.hasOwn(cur, '__nulweldParamTypes') && Array.isArray(cur.__nulweldParamTypes)
+        ? cur.__nulweldParamTypes
+        : null;
+    const ownHasInjectParams = hasOwnInjectParamMeta(cur);
+
+    if (
+      ownStaticInject !== null ||
+      Array.isArray(ownMetaParamTypes) ||
+      ownCompilerParamTypes !== null ||
+      ownHasInjectParams
+    ) {
+      staticInject = ownStaticInject || [];
+      paramTypes = Array.isArray(ownMetaParamTypes)
+        ? ownMetaParamTypes
+        : ownCompilerParamTypes !== null
+          ? ownCompilerParamTypes
           : [];
+      break;
+    }
+    cur = Object.getPrototypeOf(cur);
+  }
 
   const explicitParamIndices = Object.keys(injectMeta.params).map((k) => Number(k));
   const maxLen = Math.max(

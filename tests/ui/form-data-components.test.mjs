@@ -1588,3 +1588,23 @@ test('NcSlider wires field.forId onto <input type="range"> when id is omitted', 
   );
   assert.match(explicitSsr, /<input[^>]*id="custom-slider"[^>]*type="range"/);
 });
+
+test('L-16 regression: buildPages and NcPaginator handle non-finite maxPageButtons, length, pageSize, and pageIndex safely', () => {
+  assert.deepEqual(buildPages(0, 12, Number.NaN), [1, 2, 3, 4, 5, '...', 12]);
+  assert.deepEqual(buildPages(5, 12, Number.POSITIVE_INFINITY), [1, '...', 5, 6, 7, '...', 12]);
+  assert.deepEqual(buildPages(Number.NaN, 12, 7), [1, 2, 3, 4, 5, '...', 12]);
+  assert.deepEqual(buildPages(0, Number.POSITIVE_INFINITY, 7), []);
+  assert.deepEqual(buildPages(0, Number.NaN, 7), []);
+
+  const html = renderToString(
+    h(NcPaginator, {
+      length: Number.POSITIVE_INFINITY,
+      pageSize: Number.NaN,
+      pageIndex: Number.POSITIVE_INFINITY,
+      maxPageButtons: Number.NaN,
+    }),
+  );
+  assert.ok(html.includes('0 \u2013 0 of 0'), `Expected safe zero range label, got: ${html}`);
+  assert.equal(html.includes('NaN'), false, 'NcPaginator must never render NaN');
+  assert.equal(html.includes('Infinity'), false, 'NcPaginator must never render Infinity');
+});

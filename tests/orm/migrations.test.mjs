@@ -1583,4 +1583,218 @@ describe('@nulweld/orm — Synchronize, SchemaBuilder, Migrations, Hybrid Diff G
     );
     assert.ok(pgTimestampDdl.includes("DEFAULT '2026-06-15T14:30:45.123Z'"));
   });
+
+  it('[M-11][L-4] preserves Date defaults, nativeType, --from-db rollback types/defaults, @JoinTable({ schema }) + SQLite attached DB introspection, and SchemaSnapshot.defaultSchema .d.ts', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nulweld-m11-'));
+    try {
+      // 1. [M-11] Part 1: serializeJsLiteral emits `new Date(...)` so generated migrations format MySQL Date defaults properly
+      const dt = new Date('2026-06-15T14:30:45.123Z');
+      const EventWithDateDefault = defineEntity({
+        name: 'M11Event',
+        table: 'm11_events',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          startsOn: col.date().notNull().default(dt),
+          occurredAt: col.datetime().notNull().default(dt),
+        },
+      });
+      const dateGen = await generateMigration({
+        name: 'date_defaults',
+        entities: [EventWithDateDefault],
+        dialect: new MysqlDialect(),
+        format: 'mjs',
+        timestamp: '20260501000001',
+      });
+      assert.ok(
+        dateGen.code.includes('new Date("2026-06-15T14:30:45.123Z")'),
+        `Expected new Date(...) literal in generated migration, got:\n${dateGen.code}`
+      );
+      const dateMigFile = path.join(tmpDir, 'date_defaults.mjs');
+      await fs.writeFile(dateMigFile, dateGen.code, 'utf8');
+      const dateMod = (await import(pathToFileURL(dateMigFile).href)).default;
+      const mySb = new SchemaBuilder(new MysqlDialect());
+      await dateMod.up(mySb);
+      const myStmts = mySb.toSql().map((s) => s.sql).join('\n');
+      assert.ok(myStmts.includes("DEFAULT '2026-06-15'"), `Expected MySQL DATE default from generated migration, got: ${myStmts}`);
+      assert.ok(myStmts.includes("DEFAULT '2026-06-15 14:30:45.123'"), `Expected MySQL DATETIME default from generated migration, got: ${myStmts}`);
+
+      // 2. [M-11] Part 2: emitColumnCode preserves nativeType via t.column(name, config)
+      const NativeTypeEntity = defineEntity({
+        name: 'M11Native',
+        table: 'm11_natives',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          email: { kind: 'text', nullable: false, nativeType: 'CITEXT' },
+          rank: { kind: 'int', nullable: false, nativeType: 'SMALLINT' },
+        },
+      });
+      const nativeGen = await generateMigration({
+        name: 'native_types',
+        entities: [NativeTypeEntity],
+        dialect: new PostgresDialect(),
+        format: 'mjs',
+        timestamp: '20260501000002',
+      });
+      assert.ok(nativeGen.code.includes('"nativeType":"CITEXT"'), `Expected CITEXT nativeType in generated code:\n${nativeGen.code}`);
+      assert.ok(nativeGen.code.includes('"nativeType":"SMALLINT"'), `Expected SMALLINT nativeType in generated code:\n${nativeGen.code}`);
+      const nativeMigFile = path.join(tmpDir, 'native_types.mjs');
+      await fs.writeFile(nativeMigFile, nativeGen.code, 'utf8');
+      const nativeMod = (await import(pathToFileURL(nativeMigFile).href)).default;
+      const pgSb = new SchemaBuilder(new PostgresDialect());
+      await nativeMod.up(pgSb);
+      const pgStmts = pgSb.toSql().map((s) => s.sql).join('\n');
+      assert.ok(pgStmts.includes('"email" CITEXT NOT NULL'), `Expected CITEXT DDL, got: ${pgStmts}`);
+      assert.ok(pgStmts.includes('"rank" SMALLINT NOT NULL'), `Expected SMALLINT DDL, got: ${pgStmts}`);
+
+      // 3. [M-11] Part 3: generateMigration({ fromDb: true }) rollback preserves introspected sqlType (not TEXT!) & defaults
+      const fromDbDs = new DataSource({ type: 'sqlite', database: ':memory:' });
+      await fromDbDs.initialize();
+      try {
+        await fromDbDs.execute(
+          'CREATE TABLE "legacy_widgets" ("id" INTEGER PRIMARY KEY, "qty" INTEGER NOT NULL DEFAULT 5, "weight" REAL NOT NULL DEFAULT 1.5)'
+        );
+        await fromDbDs.execute(
+          'CREATE TABLE "kept_items" ("id" INTEGER PRIMARY KEY, "name" TEXT NOT NULL, "score" INTEGER NOT NULL DEFAULT 10)'
+        );
+
+        const KeptItemV2 = defineEntity({
+          name: 'KeptItem',
+          table: 'kept_items',
+          columns: {
+            id: col.int().primaryKey(),
+            name: col.text().notNull(),
+            // `score` column removed; `legacy_widgets` table removed
+          },
+        });
+
+        const fromDbGen = await generateMigration({
+          name: 'drop_legacy',
+          dataSource: fromDbDs,
+          entities: [KeptItemV2],
+          fromDb: true,
+          format: 'mjs',
+          timestamp: '20260501000003',
+        });
+        assert.equal(fromDbGen.hasChanges, true);
+        assert.ok(
+          fromDbGen.code.includes('"nativeType":"INTEGER"') && fromDbGen.code.includes('"nativeType":"REAL"'),
+          `Expected --from-db down() to preserve INTEGER/REAL via nativeType (not TEXT!), got:\n${fromDbGen.code}`
+        );
+        assert.ok(
+          fromDbGen.code.includes('"hasDefault":true'),
+          `Expected --from-db down() to preserve introspected column defaults, got:\n${fromDbGen.code}`
+        );
+
+        // Execute generated up() then down() against live SQLite and verify types are restored (NOT TEXT!)
+        const fromDbFile = path.join(tmpDir, 'drop_legacy.mjs');
+        await fs.writeFile(fromDbFile, fromDbGen.code, 'utf8');
+        const fromDbMod = (await import(pathToFileURL(fromDbFile).href)).default;
+        const runner = new MigrationRunner(fromDbDs, [fromDbMod]);
+        await runner.up();
+        await runner.down({ steps: 1 });
+        const restoredSnap = await introspectDatabase(fromDbDs.driver);
+        assert.equal(restoredSnap.tables.legacy_widgets?.columns.qty?.sqlType, 'INTEGER');
+        assert.equal(restoredSnap.tables.legacy_widgets?.columns.weight?.sqlType, 'REAL');
+        assert.equal(restoredSnap.tables.kept_items?.columns.score?.sqlType, 'INTEGER');
+      } finally {
+        await fromDbDs.destroy();
+      }
+
+      // 4. [M-11] Part 4: @JoinTable({ schema }) collected into extraSchemas + SQLite attached DB introspection
+      const TagEnt = defineEntity({
+        name: 'M11Tag',
+        table: 'm11_tags',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          label: col.varchar(32).notNull(),
+        },
+      });
+      const PostEnt = defineEntity({
+        name: 'M11Post',
+        table: 'm11_posts',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          title: col.varchar(64).notNull(),
+        },
+        relations: (r) => ({
+          tags: r.manyToMany(() => TagEnt, {
+            joinTable: { name: 'm11_post_tags', schema: 'analytics' },
+          }),
+        }),
+      });
+
+      // 4a. SQLite attached database: synchronize() creates analytics.m11_post_tags, 2nd synchronize() & fromDb are no-ops
+      const attachedDs = new DataSource({
+        type: 'sqlite',
+        database: ':memory:',
+        entities: [TagEnt, PostEnt],
+      });
+      await attachedDs.initialize();
+      try {
+        await attachedDs.execute(`ATTACH DATABASE ':memory:' AS "analytics"`);
+        const sync1 = await attachedDs.synchronize();
+        assert.ok(sync1.executedStatements >= 3);
+
+        const snap = await introspectDatabase(attachedDs.driver, { schemas: ['analytics'] });
+        assert.equal(snap.defaultSchema, 'main');
+        assert.ok(snap.tables['analytics.m11_post_tags'], 'SQLite introspectDatabase must introspect attached analytics schema');
+        assert.equal(snap.tables['analytics.m11_post_tags'].schema, 'analytics');
+
+        const sync2 = await attachedDs.synchronize();
+        assert.equal(sync2.diff.hasChanges, false, `Expected 2nd synchronize() with @JoinTable({ schema }) to be no-op, got: ${JSON.stringify(sync2.diff)}`);
+        assert.equal(sync2.executedStatements, 0);
+
+        const noopGen = await generateMigration({
+          name: 'attached_noop',
+          dataSource: attachedDs,
+          entities: [TagEnt, PostEnt],
+          fromDb: true,
+          format: 'mjs',
+          timestamp: '20260501000004',
+        });
+        assert.equal(noopGen.hasChanges, false, `Expected fromDb generateMigration with @JoinTable({ schema }) to be no-op, got: ${JSON.stringify(noopGen.diff)}`);
+      } finally {
+        await attachedDs.destroy();
+      }
+
+      // 4b. Postgres fromDb collects joinTable.schema ('analytics') even when entities have schema: null
+      const queriedPgSchemas = [];
+      const pgJtDs = new DataSource({
+        type: 'custom',
+        driver: adaptPgPool({
+          async query(text, params) {
+            if (text.includes('current_schema()') && !text.includes('information_schema')) {
+              return { rows: [{ schema: 'public' }], rowCount: 1 };
+            }
+            if (text.includes('information_schema.tables')) {
+              queriedPgSchemas.push(params?.[0] ?? null);
+              return { rows: [], rowCount: 0 };
+            }
+            return { rows: [], rowCount: 0 };
+          },
+        }),
+        entities: [TagEnt, PostEnt],
+      });
+      await generateMigration({
+        name: 'pg_jt_schemas',
+        dataSource: pgJtDs,
+        entities: [TagEnt, PostEnt],
+        fromDb: true,
+        format: 'mjs',
+        timestamp: '20260501000005',
+      });
+      assert.ok(
+        queriedPgSchemas.includes('analytics'),
+        `Expected generateMigration({ fromDb: true }) to pass joinTable.schema "analytics" to introspectDatabase, got: ${JSON.stringify(queriedPgSchemas)}`
+      );
+
+      // 5. [L-4] packages/orm/index.d.ts SchemaSnapshot declares defaultSchema?: string
+      const ormDts = await fs.readFile(new URL('../../packages/orm/index.d.ts', import.meta.url), 'utf8');
+      const snapMatch = ormDts.match(/export interface SchemaSnapshot\s*\{([\s\S]*?)\}/);
+      assert.ok(snapMatch, 'Expected SchemaSnapshot interface in packages/orm/index.d.ts');
+      assert.match(snapMatch[1], /\bdefaultSchema\?:\s*string\b/);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

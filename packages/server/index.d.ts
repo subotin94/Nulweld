@@ -532,6 +532,7 @@ export declare class ExecutionContext<
     ip?: string;
     query: Query;
     cookies: Record<string, string>;
+    bodyOptions?: BodyParserOptions;
   });
   getHeader(name: string): string | null;
   setHeader(name: string, value: string): this;
@@ -561,7 +562,7 @@ export type InterceptorInput = ResolveInterceptor | Constructor<ResolveIntercept
 export interface PipeTransform<TIn = any, TOut = any> {
   transform(value: TIn, meta?: { type?: string; data?: string; schema?: any; metatype?: any }): TOut | Promise<TOut>;
 }
-export type PipeInput = PipeTransform | Constructor<PipeTransform> | ((value: any, meta?: any) => any) | { safeParse?: Function; '~standard'?: any };
+export type PipeInput = PipeTransform | Constructor<PipeTransform> | Constructor<any> | ((value: any, meta?: any) => any) | { safeParse?: Function; '~standard'?: any };
 
 export interface ExceptionFilter {
   catchTypes?: Array<Constructor<Error>>;
@@ -611,7 +612,13 @@ export declare function userHasPermission(user: any, permission: string): boolea
 export declare function enforceRouteRbac(ctx: ExecutionContext): void;
 export declare function parseCookies(cookieHeader: string | null): Record<string, string>;
 export declare function serializeCookie(name: string, value: string, options?: CookieOptions): string;
-export declare function normalizeToResponse(result: any, ctx: ExecutionContext, route: any, isHeadFallback: boolean): Response;
+export declare function normalizeToResponse(
+  result: any,
+  ctx: ExecutionContext,
+  route: any,
+  isHeadFallback: boolean,
+  options?: { drainCtxHeaders?: boolean },
+): Response;
 
 export declare class RequestPipeline {
   middlewares: Array<{ fn: MiddlewareFn; path?: any; exclude?: any }>;

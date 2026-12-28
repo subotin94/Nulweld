@@ -281,10 +281,26 @@ async function executeTarget({
         opts.minify !== undefined
           ? Boolean(opts.minify)
           : Boolean(clientProj.targets?.build?.options?.minify);
+      const rawSsrEntry = opts.ssrEntry || clientProj.targets?.build?.options?.ssrEntry || null;
+      let ssrEntry = null;
+      if (rawSsrEntry) {
+        const fromWs = path.resolve(workspace.rootDir, rawSsrEntry);
+        const fromClient = path.resolve(clientProj.rootDir, rawSsrEntry);
+        ssrEntry = fs.existsSync(fromWs) ? fromWs : (fs.existsSync(fromClient) ? fromClient : fromWs);
+      } else if (opts.ssr) {
+        for (const cand of ['ssr.tsx', 'ssr.ts', 'entry-server.tsx', 'entry-server.ts']) {
+          const full = path.join(clientProj.rootDir, cand);
+          if (fs.existsSync(full)) {
+            ssrEntry = full;
+            break;
+          }
+        }
+      }
       const res = await buildProject({
         dir: clientProj.rootDir,
         out,
         api: entry,
+        ssrEntry,
         minify,
         workspaceRoot: workspace.rootDir,
         silent: true,

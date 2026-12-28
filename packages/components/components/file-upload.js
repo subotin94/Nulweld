@@ -58,6 +58,30 @@ function matchesAccept(file, accept) {
 }
 
 /**
+ * Build a deterministic structural signature for a non-signal `files` array prop so parent
+ * re-renders passing fresh inline array/object literals with identical entries do not clobber
+ * uncontrolled internal file-list edits.
+ * @param {unknown} raw
+ * @returns {string}
+ */
+function buildFileListSignature(raw) {
+  if (!Array.isArray(raw)) return 'non-array';
+  return JSON.stringify(
+    raw.map((item) =>
+      item && typeof item === 'object'
+        ? [
+            item.id !== undefined ? String(item.id) : '',
+            String(item.name ?? ''),
+            Number(item.size ?? 0),
+            String(item.type ?? ''),
+            item.error ?? null,
+          ]
+        : String(item ?? ''),
+    ),
+  );
+}
+
+/**
  * Nulweld `<nc-file-upload>` dropzone + selected file list.
  *
  * @param {{
@@ -89,9 +113,15 @@ export class NcFileUpload extends Component {
   internalFiles = signal(/** @type {any[]} */ ([]));
   isDragging = signal(false);
   lastError = signal(/** @type {string | null} */ (null));
+  /** @type {string | null} */
+  _lastFilesSig = null;
 
   onInit() {
-    const initial = unwrap((this.props || {}).files);
+    const rawFiles = (this.props || {}).files;
+    if (rawFiles !== undefined && !isSignalLike(rawFiles)) {
+      this._lastFilesSig = buildFileListSignature(rawFiles);
+    }
+    const initial = unwrap(rawFiles);
     if (Array.isArray(initial)) {
       this.internalFiles.value = [...initial];
     }
@@ -99,12 +129,15 @@ export class NcFileUpload extends Component {
 
   /** @param {Record<string, { previousValue: unknown, currentValue: unknown }>} changes */
   onChanges(changes) {
-    if (
-      changes?.files &&
-      changes.files.currentValue !== undefined &&
-      !isSignalLike(changes.files.currentValue)
-    ) {
-      const next = changes.files.currentValue;
+    if (!changes?.files) return;
+    const next = changes.files.currentValue;
+    if (next === undefined || isSignalLike(next)) {
+      this._lastFilesSig = null;
+      return;
+    }
+    const nextSig = buildFileListSignature(next);
+    if (nextSig !== this._lastFilesSig) {
+      this._lastFilesSig = nextSig;
       this.internalFiles.value = Array.isArray(next) ? [...next] : [];
     }
   }

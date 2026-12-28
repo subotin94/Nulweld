@@ -362,7 +362,7 @@ export class FullstackApp extends Component {
   private authReqSeq: number = 0;
   private dataReqSeq: number = 0;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
-  private refreshInFlight: { includeDeleted: boolean; promise: Promise<void> } | null = null;
+  private refreshInFlight: { authSeq: number; includeDeleted: boolean; promise: Promise<void> } | null = null;
   private pendingRefresh: boolean = false;
   private lastRefreshAt: number = 0;
   private active: boolean = true;
@@ -390,12 +390,33 @@ export class FullstackApp extends Component {
     }
   }
 
+  private resetSessionState(): void {
+    this.dataReqSeq += 1;
+    this.clearScheduledRefresh();
+    this.refreshInFlight = null;
+    this.pendingRefresh = false;
+    this.disconnectRealtime();
+    this.dialog.closeAll();
+    batch(() => {
+      this.loadingData = false;
+      this.showDeleted = false;
+      this.orders = [];
+      this.customers = [];
+      this.liveEvents = [];
+      this.busyOrderIds = {};
+    });
+  }
+
   private async refreshData(includeDeleted: boolean = this.showDeleted): Promise<void> {
     if (!this.currentUser) return;
     this.clearScheduledRefresh();
 
-    // Coalesce identical concurrent refresh calls to prevent redundant double fetches
-    if (this.refreshInFlight && this.refreshInFlight.includeDeleted === includeDeleted) {
+    // Coalesce identical concurrent refresh calls for the SAME auth session only
+    if (
+      this.refreshInFlight &&
+      this.refreshInFlight.authSeq === this.authReqSeq &&
+      this.refreshInFlight.includeDeleted === includeDeleted
+    ) {
       return this.refreshInFlight.promise;
     }
 
@@ -441,7 +462,7 @@ export class FullstackApp extends Component {
       }
     })();
 
-    this.refreshInFlight = { includeDeleted, promise: run };
+    this.refreshInFlight = { authSeq, includeDeleted, promise: run };
     return run;
   }
 
@@ -452,7 +473,7 @@ export class FullstackApp extends Component {
    */
   private scheduleRefresh(_includeDeleted?: boolean): void {
     if (!this.currentUser) return;
-    if (this.refreshInFlight) {
+    if (this.refreshInFlight && this.refreshInFlight.authSeq === this.authReqSeq) {
       this.pendingRefresh = true;
       return;
     }
@@ -480,11 +501,14 @@ export class FullstackApp extends Component {
 
   private connectLiveFeeds(token: string): void {
     this.disconnectRealtime();
+    const authSeq = this.authReqSeq;
     this.realtimeHandle = connectOrdersRealtime(token, {
       onStatusChange: (next) => {
+        if (!this.active || authSeq !== this.authReqSeq) return;
         this.realtimeStatus = next;
       },
       onOrderEvent: (evt: OrderRealtimeMessage, transport) => {
+        if (!this.active || authSeq !== this.authReqSeq) return;
         if (evt.type === 'connected' || evt.type === 'pong') return;
         const entry: LiveLogItem = {
           id: `${transport}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -511,20 +535,21 @@ export class FullstackApp extends Component {
       const res = await api.auth.demoLogin({
         body: { persona: personaKey },
       });
-      if (seq !== this.authReqSeq) return;
+      if (!this.active || seq !== this.authReqSeq) return;
+      this.resetSessionState();
       setAuthToken(res.accessToken);
       this.currentUser = res.user;
       writeStoredToken(res.accessToken);
       this.connectLiveFeeds(res.accessToken);
       await this.refreshData(this.showDeleted);
-      if (seq !== this.authReqSeq) return;
+      if (!this.active || seq !== this.authReqSeq) return;
       this.toast.show({
         title: `Signed in as ${res.user.role}`,
         message: `${res.user.fullName} (${res.user.email})`,
         status: 'success',
       });
     } catch (err) {
-      if (seq !== this.authReqSeq) return;
+      if (!this.active || seq !== this.authReqSeq) return;
       this.apiError = extractErrorMessage(err);
       this.toast.show({
         title: 'Authentication failed',
@@ -532,7 +557,7 @@ export class FullstackApp extends Component {
         status: 'danger',
       });
     } finally {
-      if (seq === this.authReqSeq) {
+      if (this.active && seq === this.authReqSeq) {
         this.authLoading = false;
       }
     }
@@ -553,21 +578,22 @@ export class FullstackApp extends Component {
       const res = await api.auth.login({
         body: { email, password },
       });
-      if (seq !== this.authReqSeq) return;
+      if (!this.active || seq !== this.authReqSeq) return;
+      this.resetSessionState();
       this.loginPassword = '';
       setAuthToken(res.accessToken);
       this.currentUser = res.user;
       writeStoredToken(res.accessToken);
       this.connectLiveFeeds(res.accessToken);
       await this.refreshData(this.showDeleted);
-      if (seq !== this.authReqSeq) return;
+      if (!this.active || seq !== this.authReqSeq) return;
       this.toast.show({
         title: `Signed in as ${res.user.role}`,
         message: `${res.user.fullName} (${res.user.email})`,
         status: 'success',
       });
     } catch (err) {
-      if (seq !== this.authReqSeq) return;
+      if (!this.active || seq !== this.authReqSeq) return;
       this.apiError = extractErrorMessage(err);
       this.toast.show({
         title: 'Authentication failed',
@@ -575,7 +601,7 @@ export class FullstackApp extends Component {
         status: 'danger',
       });
     } finally {
-      if (seq === this.authReqSeq) {
+      if (this.active && seq === this.authReqSeq) {
         this.authLoading = false;
       }
     }
@@ -593,22 +619,11 @@ export class FullstackApp extends Component {
 
   private signOut = (): void => {
     this.authReqSeq += 1;
-    this.dataReqSeq += 1;
-    this.clearScheduledRefresh();
-    this.refreshInFlight = null;
-    this.pendingRefresh = false;
-    this.disconnectRealtime();
-    this.dialog.closeAll();
+    this.resetSessionState();
     setAuthToken(null);
     batch(() => {
       this.currentUser = null;
       this.authLoading = false;
-      this.loadingData = false;
-      this.showDeleted = false;
-      this.orders = [];
-      this.customers = [];
-      this.liveEvents = [];
-      this.busyOrderIds = {};
     });
     writeStoredToken(null);
   };
@@ -777,6 +792,7 @@ export class FullstackApp extends Component {
     this.active = false;
     this.authReqSeq += 1;
     this.dataReqSeq += 1;
+    this.refreshInFlight = null;
     this.pendingRefresh = false;
     this.clearScheduledRefresh();
     this.disconnectRealtime();

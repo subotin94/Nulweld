@@ -15,6 +15,17 @@ import { NcCheckbox } from './checkbox.js';
 const INTERACTIVE_TREE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON']);
 
 /**
+ * Build a deterministic structural signature for a non-signal ID array prop so parent
+ * re-renders passing fresh inline array literals with identical contents do not clobber
+ * uncontrolled internal tree state.
+ * @param {unknown} raw
+ * @returns {string}
+ */
+function buildIdListSignature(raw) {
+  return JSON.stringify(Array.isArray(raw) ? raw.map(String) : []);
+}
+
+/**
  * Returns true when `target` (or an ancestor before `boundary`) is an interactive HTML element
  * whose keyboard interactions must not be hijacked by treeitem row navigation.
  * @param {any} target
@@ -108,9 +119,24 @@ export class NcTree extends Component {
   internalSelected = signal(/** @type {string[]} */ ([]));
   internalChecked = signal(/** @type {string[]} */ ([]));
   focusedId = signal(/** @type {string | null} */ (null));
+  /** @type {string | null} */
+  _lastExpandedSig = null;
+  /** @type {string | null} */
+  _lastSelectedSig = null;
+  /** @type {string | null} */
+  _lastCheckedSig = null;
 
   onInit() {
     const props = this.props || {};
+    if (props.expandedIds !== undefined && !isSignalLike(props.expandedIds)) {
+      this._lastExpandedSig = buildIdListSignature(props.expandedIds);
+    }
+    if (props.selectedIds !== undefined && !isSignalLike(props.selectedIds)) {
+      this._lastSelectedSig = buildIdListSignature(props.selectedIds);
+    }
+    if (props.checkedIds !== undefined && !isSignalLike(props.checkedIds)) {
+      this._lastCheckedSig = buildIdListSignature(props.checkedIds);
+    }
     const expInit = props.expandedIds !== undefined ? unwrap(props.expandedIds) : (props.defaultExpandedIds ?? []);
     const selInit = props.selectedIds !== undefined ? unwrap(props.selectedIds) : (props.defaultSelectedIds ?? []);
     const chkInit = props.checkedIds !== undefined ? unwrap(props.checkedIds) : (props.defaultCheckedIds ?? []);
@@ -136,32 +162,41 @@ export class NcTree extends Component {
   /** @param {Record<string, { previousValue: unknown, currentValue: unknown }>} changes */
   onChanges(changes) {
     if (!changes) return;
-    if (
-      changes.expandedIds &&
-      changes.expandedIds.currentValue !== undefined &&
-      !isSignalLike(changes.expandedIds.currentValue)
-    ) {
-      this.internalExpanded.value = Array.isArray(changes.expandedIds.currentValue)
-        ? changes.expandedIds.currentValue.map(String)
-        : [];
+    if (changes.expandedIds) {
+      const next = changes.expandedIds.currentValue;
+      if (next === undefined || isSignalLike(next)) {
+        this._lastExpandedSig = null;
+      } else {
+        const nextSig = buildIdListSignature(next);
+        if (nextSig !== this._lastExpandedSig) {
+          this._lastExpandedSig = nextSig;
+          this.internalExpanded.value = Array.isArray(next) ? next.map(String) : [];
+        }
+      }
     }
-    if (
-      changes.selectedIds &&
-      changes.selectedIds.currentValue !== undefined &&
-      !isSignalLike(changes.selectedIds.currentValue)
-    ) {
-      this.internalSelected.value = Array.isArray(changes.selectedIds.currentValue)
-        ? changes.selectedIds.currentValue.map(String)
-        : [];
+    if (changes.selectedIds) {
+      const next = changes.selectedIds.currentValue;
+      if (next === undefined || isSignalLike(next)) {
+        this._lastSelectedSig = null;
+      } else {
+        const nextSig = buildIdListSignature(next);
+        if (nextSig !== this._lastSelectedSig) {
+          this._lastSelectedSig = nextSig;
+          this.internalSelected.value = Array.isArray(next) ? next.map(String) : [];
+        }
+      }
     }
-    if (
-      changes.checkedIds &&
-      changes.checkedIds.currentValue !== undefined &&
-      !isSignalLike(changes.checkedIds.currentValue)
-    ) {
-      this.internalChecked.value = Array.isArray(changes.checkedIds.currentValue)
-        ? changes.checkedIds.currentValue.map(String)
-        : [];
+    if (changes.checkedIds) {
+      const next = changes.checkedIds.currentValue;
+      if (next === undefined || isSignalLike(next)) {
+        this._lastCheckedSig = null;
+      } else {
+        const nextSig = buildIdListSignature(next);
+        if (nextSig !== this._lastCheckedSig) {
+          this._lastCheckedSig = nextSig;
+          this.internalChecked.value = Array.isArray(next) ? next.map(String) : [];
+        }
+      }
     }
   }
 

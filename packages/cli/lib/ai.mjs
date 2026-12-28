@@ -372,7 +372,7 @@ const BLOCK_REASON =
   'Strict zero-dependency mode is enabled. Use built-in @nulweld/* APIs or "nulweld add <source> --as <specifier>" instead of npm install/npx.';
 
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const ENV_VALUE_FLAGS = new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string']);
+const ENV_VALUE_FLAGS = new Set(['-u', '--unset', '-C', '--chdir']);
 const SUDO_VALUE_FLAGS = new Set(['-u', '-g', '-C', '-h', '-p', '-r', '-t', '-U']);
 const PM_VALUE_FLAGS = new Set([
   '-C',
@@ -856,6 +856,33 @@ function isBlockedSegment(tokens, depth = 0) {
           idx++;
           continue;
         }
+        if (arg === '-S' || arg === '--split-string') {
+          const splitVal = idx + 1 < tokens.length ? tokens[idx + 1] : '';
+          const trailing = tokens.slice(idx + 2);
+          if (splitVal && isBlockedCommand(splitVal, depth + 1)) return true;
+          const combined = ['env', ...tokenizeSegment(splitVal), ...trailing];
+          return isBlockedSegment(combined, depth + 1);
+        }
+        if (arg.startsWith('--split-string=')) {
+          const splitVal = arg.slice('--split-string='.length);
+          const trailing = tokens.slice(idx + 1);
+          if (splitVal && isBlockedCommand(splitVal, depth + 1)) return true;
+          const combined = ['env', ...tokenizeSegment(splitVal), ...trailing];
+          return isBlockedSegment(combined, depth + 1);
+        }
+        if (/^-[^-]*S/.test(arg)) {
+          const sIdx = arg.indexOf('S');
+          const hasInlineVal = sIdx < arg.length - 1;
+          const splitVal = hasInlineVal
+            ? arg.slice(sIdx + 1)
+            : idx + 1 < tokens.length
+              ? tokens[idx + 1]
+              : '';
+          const trailing = hasInlineVal ? tokens.slice(idx + 1) : tokens.slice(idx + 2);
+          if (splitVal && isBlockedCommand(splitVal, depth + 1)) return true;
+          const combined = ['env', ...tokenizeSegment(splitVal), ...trailing];
+          return isBlockedSegment(combined, depth + 1);
+        }
         if (arg.startsWith('-')) {
           idx++;
           if (!arg.includes('=') && ENV_VALUE_FLAGS.has(arg) && idx < tokens.length) idx++;
@@ -968,40 +995,51 @@ function isBlockedSegment(tokens, depth = 0) {
     let j = idx + 1;
     while (j < tokens.length) {
       const arg = tokens[j];
-      const lower = arg.toLowerCase();
-      if (lower === '-f' || lower === '/f' || (lower.length >= 2 && '-file'.startsWith(lower))) {
+      let flagPart = arg;
+      let inlineVal = null;
+      if (arg.startsWith('-') || arg.startsWith('/')) {
+        const colonIdx = arg.indexOf(':');
+        if (colonIdx !== -1) {
+          flagPart = arg.slice(0, colonIdx);
+          inlineVal = arg.slice(colonIdx + 1);
+        }
+      }
+      const lowerFlag = flagPart.startsWith('/')
+        ? '-' + flagPart.slice(1).toLowerCase()
+        : flagPart.toLowerCase();
+      if (lowerFlag === '-f' || (lowerFlag.length >= 2 && '-file'.startsWith(lowerFlag))) {
         return false;
       }
       if (
-        lower === '-c' ||
-        lower === '/c' ||
-        lower === '/command' ||
-        (lower.length >= 2 && '-command'.startsWith(lower))
+        lowerFlag === '-c' ||
+        (lowerFlag.length >= 2 && '-command'.startsWith(lowerFlag))
       ) {
-        return inspectShellRest(tokens.slice(j + 1), depth);
+        const rest = inlineVal ? [inlineVal, ...tokens.slice(j + 1)] : tokens.slice(j + 1);
+        return inspectShellRest(rest, depth);
       }
       if (
-        lower === '-e' ||
-        lower === '-ec' ||
-        (lower.length >= 3 && '-encodedcommand'.startsWith(lower))
+        lowerFlag === '-e' ||
+        lowerFlag === '-ec' ||
+        (lowerFlag.length >= 3 && '-encodedcommand'.startsWith(lowerFlag))
       ) {
-        if (j + 1 < tokens.length) {
+        const encoded = inlineVal || (j + 1 < tokens.length ? tokens[j + 1] : null);
+        if (encoded) {
           try {
-            const decoded = Buffer.from(tokens[j + 1], 'base64').toString('utf16le');
+            const decoded = Buffer.from(encoded, 'base64').toString('utf16le');
             if (isBlockedCommand(decoded, depth + 1)) return true;
           } catch {}
         }
         return false;
       }
-      if (PWSH_VALUE_FLAGS.has(lower)) {
-        j += 2;
+      if (PWSH_VALUE_FLAGS.has(lowerFlag)) {
+        j += inlineVal !== null ? 1 : 2;
         continue;
       }
       if (arg.startsWith('-') || arg.startsWith('/')) {
         j++;
         continue;
       }
-      if (!lower.endsWith('.ps1')) {
+      if (!arg.toLowerCase().endsWith('.ps1')) {
         return inspectShellRest(tokens.slice(j), depth);
       }
       break;

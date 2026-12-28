@@ -298,15 +298,17 @@ export function collectScopeWhereConditions(scopesMap, entityMeta, options = {})
 
 /**
  * Extracts column names constrained by top-level/AND equality predicates from a scope WHERE condition,
- * plus all columns referenced anywhere in the scope and whether non-equality/complex predicates exist.
+ * their expected equality values, all columns referenced anywhere in the scope, and whether non-equality/complex predicates exist.
  *
  * @param {any} cond
  * @param {any} entityMeta
- * @returns {{ eqColumns: Set<string>, referencedColumns: Set<string>, hasComplexPredicate: boolean }}
+ * @returns {{ eqColumns: Set<string>, eqValues: Map<string, unknown[]>, referencedColumns: Set<string>, hasComplexPredicate: boolean }}
  */
 export function inspectScopeConditionColumns(cond, entityMeta) {
   /** @type {Set<string>} */
   const eqColumns = new Set();
+  /** @type {Map<string, unknown[]>} */
+  const eqValues = new Map();
   /** @type {Set<string>} */
   const referencedColumns = new Set();
   let hasComplexPredicate = false;
@@ -355,6 +357,12 @@ export function inspectScopeConditionColumns(cond, entityMeta) {
       const eqVal = isFilterOperator(v) ? /** @type {any} */ (v).value : v;
       if (underAndOnly && isEquality && eqVal !== null && eqVal !== undefined) {
         eqColumns.add(colDef.columnName);
+        let vals = eqValues.get(colDef.columnName);
+        if (!vals) {
+          vals = [];
+          eqValues.set(colDef.columnName, vals);
+        }
+        vals.push(eqVal);
       } else {
         hasComplexPredicate = true;
       }
@@ -362,7 +370,7 @@ export function inspectScopeConditionColumns(cond, entityMeta) {
   }
 
   visit(cond, true);
-  return { eqColumns, referencedColumns, hasComplexPredicate };
+  return { eqColumns, eqValues, referencedColumns, hasComplexPredicate };
 }
 
 /**
@@ -411,9 +419,10 @@ export function applyScopeMutationHook(scopesMap, entityMeta, hookName, row, opt
 
     if (failClosed) {
       for (const [k, v] of Object.entries(next)) {
-        const isMissing = v === undefined || (strict && v === null);
-        if (!isMissing) continue;
         const colDef = entityMeta.getColumn?.(k);
+        const disallowNull = strict || Boolean(colDef && !colDef.nullable);
+        const isMissing = v === undefined || (disallowNull && v === null);
+        if (!isMissing) continue;
         const hadKey = prevEntries.has(k);
         const prevVal = prevEntries.get(k);
         if (

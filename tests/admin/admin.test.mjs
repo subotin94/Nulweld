@@ -5,13 +5,14 @@ import {
   AdminModule,
   AdminSecurityError,
   AdminService,
+  assertAdminMutationCsrf,
   assertSafeComponentUrl,
   createAdminController,
   defineAdminResource,
   renderAdminHtml,
   safeInlineJson,
 } from '../../packages/admin/index.js';
-import { sanitizeActionResult, serializeJsonValue } from '../../packages/admin/resource.js';
+import { coercePrimaryKey, sanitizeActionResult, serializeJsonValue } from '../../packages/admin/resource.js';
 import { createAdminAssetResponse } from '../../packages/admin/ui.js';
 import {
   createAdminApiClient,
@@ -5341,6 +5342,467 @@ describe('@nulweld/admin — Review Findings Regressions (H-11, M-25, M-26, M-27
       globalThis.sessionStorage = prevSession;
       globalThis.localStorage = prevLocal;
       globalThis.fetch = prevFetch;
+    }
+  });
+});
+
+// ============================================================================
+// 13. Review Findings Regressions (M-24, M-25, L-13, L-14)
+// ============================================================================
+
+describe('@nulweld/admin — Review Findings Regressions (M-24, M-25, L-13, L-14)', () => {
+  it('[M-24] uses rightmost X-Forwarded-Host/Proto under trustProxy, handles leading commas, reads Host directly, and rejects control chars and @', async () => {
+    const proxyMod = await createTestingModule({
+      imports: [
+        AuthModule.forRoot({ jwt: { secret: JWT_SECRET, algorithm: 'HS256', expiresIn: '1h' }, cookieName: 'sid' }),
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+        AdminModule.forRoot({ authGuard: AuthGuard, trustProxy: true, resources: [TagEntity] }),
+      ],
+    }).compile();
+
+    try {
+      const tok = proxyMod.get(JwtService).sign({ id: 'a', role: 'ADMIN' });
+
+      // 1. Comma-appended proxy chain (`<client-spoofed>, <proxy-authoritative>`): MUST trust rightmost token
+      const rightmostOk = await proxyMod.fetch('http://127.0.0.1:3000/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: `sid=${encodeURIComponent(tok)}`,
+          'content-type': 'application/json',
+          'x-forwarded-proto': 'http, https',
+          'x-forwarded-host': 'evil.example, admin.corp.example',
+          origin: 'https://admin.corp.example',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({ name: 'RightmostOk' }),
+      });
+      assert.equal(rightmostOk.status, 201, 'Rightmost X-Forwarded-Host/Proto must be accepted');
+
+      const leftmostSpoofHttp = await proxyMod.fetch('http://127.0.0.1:3000/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: `sid=${encodeURIComponent(tok)}`,
+          'content-type': 'application/json',
+          'x-forwarded-proto': 'http, https',
+          'x-forwarded-host': 'evil.example, admin.corp.example',
+          origin: 'http://evil.example',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({ name: 'SpoofLeftHttp' }),
+      });
+      assert.equal(leftmostSpoofHttp.status, 403, 'Client-spoofed leftmost X-Forwarded-Host/Proto must be rejected');
+
+      const leftmostSpoofHttps = await proxyMod.fetch('http://127.0.0.1:3000/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: `sid=${encodeURIComponent(tok)}`,
+          'content-type': 'application/json',
+          'x-forwarded-proto': 'http, https',
+          'x-forwarded-host': 'evil.example, admin.corp.example',
+          origin: 'https://evil.example',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({ name: 'SpoofLeftHttps' }),
+      });
+      assert.equal(leftmostSpoofHttps.status, 403, 'Client-spoofed leftmost X-Forwarded-Host must be rejected');
+
+      // 2. Leading-comma X-Forwarded-Host/Proto (`", admin.corp.example"`) must NOT be treated as empty
+      const leadingCommaOk = await proxyMod.fetch('http://127.0.0.1:3000/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: `sid=${encodeURIComponent(tok)}`,
+          'content-type': 'application/json',
+          'x-forwarded-proto': ', https',
+          'x-forwarded-host': ', admin.corp.example',
+          origin: 'https://admin.corp.example',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({ name: 'LeadingCommaOk' }),
+      });
+      assert.equal(leadingCommaOk.status, 201, 'Leading-comma X-Forwarded-Host/Proto must resolve rightmost non-empty token');
+
+      // 3. `@` userinfo injection in X-Forwarded-Host must be rejected
+      const atInjected = await proxyMod.fetch('http://127.0.0.1:3000/admin/api/resources/tags', {
+        method: 'POST',
+        headers: {
+          cookie: `sid=${encodeURIComponent(tok)}`,
+          'content-type': 'application/json',
+          'x-forwarded-proto': 'https',
+          'x-forwarded-host': 'user@evil.example',
+          origin: 'https://evil.example',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({ name: 'AtInjected' }),
+      });
+      assert.equal(atInjected.status, 403, 'X-Forwarded-Host containing @ must be rejected');
+
+      // 4. Direct unit checks on assertAdminMutationCsrf: control characters in rawHost & direct Host fallback (no comma splitting on Host)
+      const makeCtx = (hdrs) => {
+        const map = new Map(Object.entries(hdrs).map(([k, v]) => [k.toLowerCase(), v]));
+        return {
+          method: 'POST',
+          url: new URL('http://127.0.0.1:3000/admin/api/resources/tags'),
+          body: { name: 'x' },
+          getHeader: (name) => map.get(String(name).toLowerCase()) ?? '',
+        };
+      };
+
+      assert.throws(
+        () =>
+          assertAdminMutationCsrf(
+            makeCtx({
+              cookie: 'sid=1',
+              'content-type': 'application/json',
+              'x-forwarded-proto': 'https',
+              'x-forwarded-host': 'evil.example\x7f',
+              origin: 'https://evil.example',
+              'sec-fetch-site': 'same-origin',
+            }),
+            { trustProxy: true }
+          ),
+        /Cross-origin/,
+        'Control character in X-Forwarded-Host must be rejected'
+      );
+
+      assert.throws(
+        () =>
+          assertAdminMutationCsrf(
+            makeCtx({
+              cookie: 'sid=1',
+              'content-type': 'application/json',
+              'x-forwarded-proto': 'https',
+              host: 'evil.example, admin.corp.example',
+              origin: 'https://evil.example',
+              'sec-fetch-site': 'same-origin',
+            }),
+            { trustProxy: true }
+          ),
+        /Cross-origin/,
+        'Host fallback must be read directly without comma-splitting'
+      );
+    } finally {
+      await proxyMod.close();
+    }
+  });
+
+  it('[M-25] strips own toJSON() and function/symbol properties in sanitizeActionResult() and serializeJsonValue() so hiddenFields never leak to HTTP or audit logs', async () => {
+    const fakeRes = {
+      hiddenFields: new Set(['passwordHash']),
+      hiddenColumnNames: new Set(['password_hash']),
+    };
+
+    // 1. Direct unit checks on sanitizeActionResult & serializeJsonValue
+    const hostileObj = {
+      ok: true,
+      passwordHash: 'RAW_HIDDEN_SECRET',
+      nested: {
+        keep: 1,
+        fn: () => 'bad',
+        sym: Symbol('secret'),
+        toJSON() {
+          return { passwordHash: 'NESTED_TOJSON_LEAK' };
+        },
+      },
+      toJSON() {
+        return { passwordHash: 'TOP_TOJSON_LEAK' };
+      },
+    };
+    const safeAction = sanitizeActionResult(fakeRes, hostileObj);
+    assert.equal(Object.prototype.hasOwnProperty.call(safeAction, 'toJSON'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(safeAction.nested, 'toJSON'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(safeAction.nested, 'fn'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(safeAction.nested, 'sym'), false);
+    assert.deepEqual(safeAction, { ok: true, nested: { keep: 1 } });
+    assert.equal(JSON.stringify(safeAction).includes('TOJSON_LEAK'), false);
+    assert.equal(JSON.stringify(safeAction).includes('RAW_HIDDEN_SECRET'), false);
+
+    // Top-level & array functions/symbols normalize to null
+    assert.equal(sanitizeActionResult(fakeRes, () => 'fn'), null);
+    assert.equal(sanitizeActionResult(fakeRes, Symbol('s')), null);
+    assert.deepEqual(sanitizeActionResult(fakeRes, [1, () => {}, Symbol('s')]), [1, null, null]);
+
+    const safeSer = serializeJsonValue({
+      ok: true,
+      toJSON() {
+        return { leaked: 'SER_TOJSON_LEAK' };
+      },
+      sym: Symbol('s'),
+      undef: undefined,
+    });
+    assert.equal(Object.prototype.hasOwnProperty.call(safeSer, 'toJSON'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(safeSer, 'sym'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(safeSer, 'undef'), false);
+    assert.deepEqual(safeSer, { ok: true });
+    assert.equal(serializeJsonValue(() => 'fn'), null);
+    assert.equal(serializeJsonValue(Symbol('s')), null);
+    assert.deepEqual(serializeJsonValue([1, () => {}, Symbol('s')]), [1, null, null]);
+
+    // 2. End-to-end custom action returning an object with own toJSON() -> neither HTTP response nor onAudit may leak hiddenFields
+    /** @type {any[]} */
+    const auditLog = [];
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [UserEntity] }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          onAudit: (entry) => auditLog.push(entry),
+          resources: [
+            defineAdminResource(UserEntity, {
+              hiddenFields: ['passwordHash'],
+              actions: [
+                {
+                  id: 'with-tojson',
+                  label: 'With toJSON',
+                  scope: 'row',
+                  handler: async ({ record }) => ({
+                    id: record.id,
+                    passwordHash: 'DIRECT_SECRET_VAL',
+                    toJSON() {
+                      return { id: record.id, passwordHash: 'LEAKED_BY_TOJSON_METHOD' };
+                    },
+                  }),
+                },
+              ],
+            }),
+          ],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      const user = await ds.getRepository(UserEntity).insert({
+        email: 'tojson@nulweld.dev',
+        fullName: 'ToJSON User',
+        passwordHash: 'DB_SECRET_HASH',
+      });
+
+      const res = await mod.request('/admin/api/resources/users/actions/with-tojson', {
+        method: 'POST',
+        json: { id: user.id },
+      });
+      assert.equal(res.status, 200);
+      const rawResponseText = JSON.stringify(res.json);
+      assert.equal(rawResponseText.includes('LEAKED_BY_TOJSON_METHOD'), false, 'toJSON() must not leak hiddenFields into HTTP response');
+      assert.equal(rawResponseText.includes('DIRECT_SECRET_VAL'), false);
+      assert.deepEqual(res.json.result, { id: user.id });
+
+      assert.equal(auditLog.length, 1);
+      assert.equal(Object.prototype.hasOwnProperty.call(auditLog[0].after, 'toJSON'), false, 'Audit after snapshot must not retain toJSON()');
+      const auditJson = JSON.stringify(auditLog[0]);
+      assert.equal(auditJson.includes('LEAKED_BY_TOJSON_METHOD'), false, 'toJSON() must not leak hiddenFields into audit log');
+      assert.equal(auditJson.includes('DIRECT_SECRET_VAL'), false);
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('[L-13] eliminates hidden deletedAt oracle in executeAction()/getMeta() and strictly parses body.withDeleted', async () => {
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity, UserEntity] }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [
+            defineAdminResource(TagEntity, {
+              actions: [
+                { id: 'tag-act', label: 'Tag Act', scope: 'row', allowDeleted: true, handler: ({ record }) => ({ id: record.id }) },
+              ],
+            }),
+            defineAdminResource(UserEntity, {
+              slug: 'users-hidden-del',
+              hiddenFields: ['deletedAt', 'passwordHash'],
+              actions: [
+                { id: 'u-hidden-act', label: 'Hidden Act', scope: 'row', allowDeleted: true, handler: ({ record }) => ({ id: record.id }) },
+              ],
+            }),
+            defineAdminResource(UserEntity, {
+              slug: 'users-public-del',
+              hiddenFields: ['passwordHash'],
+              actions: [
+                { id: 'u-public-act', label: 'Public Act', scope: 'row', allowDeleted: true, handler: ({ record }) => ({ id: record.id }) },
+              ],
+            }),
+          ],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      const tag = await ds.getRepository(TagEntity).insert({ name: 't1' });
+      const user = await ds.getRepository(UserEntity).insert({ email: 'l13@nulweld.dev', fullName: 'L13 User' });
+
+      // 1. getMeta() emits allowDeleted: false for both non-soft-delete and deletedAtHidden resources, true for publicSoftDelete
+      const meta = await mod.request('/admin/api/meta');
+      assert.equal(meta.status, 200);
+      const tagMeta = meta.json.resources.find((r) => r.slug === 'tags');
+      const hiddenMeta = meta.json.resources.find((r) => r.slug === 'users-hidden-del');
+      const publicMeta = meta.json.resources.find((r) => r.slug === 'users-public-del');
+      assert.equal(tagMeta.actions[0].allowDeleted, false, 'Non-soft-delete resource must emit allowDeleted: false');
+      assert.equal(hiddenMeta.actions[0].allowDeleted, false, 'deletedAtHidden resource must emit allowDeleted: false');
+      assert.equal(publicMeta.actions[0].allowDeleted, true, 'Public soft-delete resource must emit allowDeleted: true');
+
+      // 2. executeAction() with withDeleted: true fails uniformly with 400 on BOTH non-soft-delete and deletedAtHidden resources
+      const nonSoftRes = await mod.request('/admin/api/resources/tags/actions/tag-act', {
+        method: 'POST',
+        json: { id: tag.id, withDeleted: true },
+      });
+      const hiddenDelRes = await mod.request('/admin/api/resources/users-hidden-del/actions/u-hidden-act', {
+        method: 'POST',
+        json: { id: user.id, withDeleted: true },
+      });
+      assert.equal(nonSoftRes.status, 400, 'Non-soft-delete resource must reject withDeleted: true with 400');
+      assert.equal(hiddenDelRes.status, 400, 'deletedAtHidden resource must reject withDeleted: true with 400');
+
+      // 3. String "false" / "0" must NOT coerce via Boolean("false") === true
+      for (const falsyVal of [false, 'false', 'FALSE', '0', null]) {
+        const resTag = await mod.request('/admin/api/resources/tags/actions/tag-act', {
+          method: 'POST',
+          json: { id: tag.id, withDeleted: falsyVal },
+        });
+        assert.equal(resTag.status, 200, `Expected 200 for withDeleted=${JSON.stringify(falsyVal)} on non-soft-delete resource`);
+        const resHidden = await mod.request('/admin/api/resources/users-hidden-del/actions/u-hidden-act', {
+          method: 'POST',
+          json: { id: user.id, withDeleted: falsyVal },
+        });
+        assert.equal(resHidden.status, 200, `Expected 200 for withDeleted=${JSON.stringify(falsyVal)} on deletedAtHidden resource`);
+      }
+
+      // 4. Malformed withDeleted values must be rejected with 400
+      for (const badVal of ['yes', '', 1, 0, {}, []]) {
+        const badRes = await mod.request('/admin/api/resources/users-public-del/actions/u-public-act', {
+          method: 'POST',
+          json: { id: user.id, withDeleted: badVal },
+        });
+        assert.equal(badRes.status, 400, `Expected 400 for invalid withDeleted=${JSON.stringify(badVal)}`);
+      }
+
+      // 5. Valid truthy string 'true' / '1' works on publicSoftDelete with allowDeleted: true
+      await ds.getRepository(UserEntity).softDelete(user.id);
+      const okStrTrue = await mod.request('/admin/api/resources/users-public-del/actions/u-public-act', {
+        method: 'POST',
+        json: { id: user.id, withDeleted: 'true' },
+      });
+      assert.equal(okStrTrue.status, 200);
+      const okStrOne = await mod.request('/admin/api/resources/users-public-del/actions/u-public-act', {
+        method: 'POST',
+        json: { id: user.id, withDeleted: '1' },
+      });
+      assert.equal(okStrOne.status, 200);
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('[L-14] rejects non-scalar objects/arrays/booleans in coercePrimaryKey() and omits hiddenColumnNames relations in getMeta()', async () => {
+    const StrPkEntity = defineEntity({
+      name: 'StrCode',
+      table: 'str_codes',
+      columns: {
+        code: col.varchar(64).primaryKey(),
+        label: col.varchar(120).notNull(),
+      },
+    });
+    const OwnerEntity = defineEntity({
+      name: 'RelOwner',
+      table: 'rel_owners',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        name: col.varchar(80).notNull(),
+      },
+    });
+    const OwnedDocEntity = defineEntity({
+      name: 'OwnedDoc',
+      table: 'owned_docs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        title: col.varchar(80).notNull(),
+        ownerId: col.int().columnName('owner_id').nullable(),
+      },
+      relations: (r) => ({
+        owner: r.manyToOne(() => OwnerEntity, { foreignKey: 'owner_id' }),
+      }),
+    });
+
+    // 1. Direct unit checks on coercePrimaryKey() for string and int PKs
+    const fakeStrRes = { slug: 'str_codes', pkCol: { propertyName: 'code', kind: 'varchar' } };
+    const fakeIntRes = { slug: 'tags', pkCol: { propertyName: 'id', kind: 'int' } };
+    for (const badId of [{}, { toString: () => '1' }, [1], ['abc'], true, false, () => '1', Symbol('id')]) {
+      assert.throws(() => coercePrimaryKey(fakeStrRes, badId), { status: 400 }, `String PK must reject ${typeof badId}`);
+      assert.throws(() => coercePrimaryKey(fakeIntRes, badId), { status: 400 }, `Int PK must reject ${typeof badId}`);
+    }
+    assert.equal(coercePrimaryKey(fakeStrRes, 'abc'), 'abc');
+    assert.equal(coercePrimaryKey(fakeIntRes, '42'), 42);
+    assert.equal(coercePrimaryKey(fakeIntRes, 42), 42);
+
+    // 2. End-to-end HTTP action rejects non-scalar id/ids with 400 AND getMeta() omits relation whose FK matches hiddenColumnNames
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({
+          type: 'sqlite',
+          database: ':memory:',
+          synchronize: true,
+          entities: [StrPkEntity, OwnerEntity, OwnedDocEntity],
+        }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [
+            defineAdminResource(StrPkEntity, {
+              actions: [
+                { id: 'ping', label: 'Ping', scope: 'row', handler: ({ id }) => ({ id }) },
+                { id: 'bulk-ping', label: 'Bulk Ping', scope: 'bulk', handler: ({ ids }) => ({ ids }) },
+              ],
+            }),
+            OwnerEntity,
+            defineAdminResource(OwnedDocEntity, {
+              hiddenFields: ['ownerId'],
+            }),
+          ],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      await ds.getRepository(StrPkEntity).insert({ code: '[object Object]', label: 'Tricky' });
+      await ds.getRepository(StrPkEntity).insert({ code: 'true', label: 'BoolTricky' });
+
+      for (const badId of [{}, ['a'], true, false]) {
+        const rRow = await mod.request('/admin/api/resources/str_codes/actions/ping', {
+          method: 'POST',
+          json: { id: badId },
+        });
+        assert.equal(rRow.status, 400, `Row action must reject non-scalar id ${JSON.stringify(badId)} with 400`);
+
+        const rBulk = await mod.request('/admin/api/resources/str_codes/actions/bulk-ping', {
+          method: 'POST',
+          json: { ids: [badId] },
+        });
+        assert.equal(rBulk.status, 400, `Bulk action must reject non-scalar ids [${JSON.stringify(badId)}] with 400`);
+      }
+
+      // Force resolveRelation to fail so getMeta() falls back to `rel.foreignKey` ('owner_id', in hiddenColumnNames)
+      const adminSvc = mod.get(AdminService);
+      const docRes = adminSvc.getResourceOrFail('owned_docs');
+      const origResolve = docRes.entityMeta.resolveRelation.bind(docRes.entityMeta);
+      docRes.entityMeta.resolveRelation = () => {
+        throw new Error('unresolved relation metadata');
+      };
+      try {
+        const meta = await mod.request('/admin/api/meta');
+        assert.equal(meta.status, 200);
+        const docMeta = meta.json.resources.find((r) => r.slug === 'owned_docs');
+        assert.equal(
+          docMeta.relations.some((r) => r.name === 'owner' || r.foreignKey === 'owner_id'),
+          false,
+          'Relation referencing hidden DB column name in hiddenColumnNames must be omitted from getMeta()'
+        );
+      } finally {
+        docRes.entityMeta.resolveRelation = origResolve;
+      }
+    } finally {
+      await mod.close();
     }
   });
 });

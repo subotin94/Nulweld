@@ -784,14 +784,17 @@ export function normalizeOriginString(raw) {
 }
 
 /**
- * Extract the first comma-delimited value from a reverse-proxy header (`X-Forwarded-*`).
+ * Extract the rightmost non-empty comma-delimited value from a reverse-proxy header (`X-Forwarded-*`).
+ * Appending reverse proxies place the authoritative edge value rightmost (`<client>, <proxy>`).
  * @param {unknown} value
  * @returns {string}
  */
-function firstForwardedValue(value) {
-  return String(value || '')
-    .split(',', 1)[0]
-    .trim();
+function lastForwardedValue(value) {
+  const tokens = String(value || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return tokens.length > 0 ? tokens[tokens.length - 1] : '';
 }
 
 /**
@@ -803,11 +806,11 @@ function firstForwardedValue(value) {
  */
 function resolveExpectedOrigin(ctx, options = {}) {
   if (options?.trustProxy === true) {
-    const rawProto = firstForwardedValue(ctx?.getHeader?.('x-forwarded-proto')).toLowerCase();
+    const rawProto = lastForwardedValue(ctx?.getHeader?.('x-forwarded-proto')).toLowerCase();
     const rawHost =
-      firstForwardedValue(ctx?.getHeader?.('x-forwarded-host')) ||
-      firstForwardedValue(ctx?.getHeader?.('host'));
-    if (rawHost && !/[\s/?#\\]/.test(rawHost)) {
+      lastForwardedValue(ctx?.getHeader?.('x-forwarded-host')) ||
+      String(ctx?.getHeader?.('host') || '').trim();
+    if (rawHost && !/[\x00-\x1f\x7f\s/?#\\@]/.test(rawHost)) {
       const proto =
         rawProto === 'http' || rawProto === 'https'
           ? rawProto

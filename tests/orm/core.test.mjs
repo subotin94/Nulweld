@@ -2184,4 +2184,325 @@ describe('@nulweld/orm — Core Entity Modeling, CRUD, Operators, Scopes & Subsc
     assert.match(queryOptsMatch[1], /\bextended\?:\s*boolean\b/);
     assert.match(queryOptsMatch[1], /\bprepared\?:\s*boolean\b/);
   });
+
+  it('[H-6][M-7][M-8][M-9] blocks cross-tenant reassignment in update()/save(), rejects null on NOT NULL scope hooks, isolates internal find options, and guards MySQL CLIENT_FOUND_ROWS upsert', async () => {
+    // 1. [H-6] Canonical tenant scope WITHOUT beforeUpdate must prevent update() and save() from moving rows across tenants
+    const TenantDoc = defineEntity({
+      name: 'H6TenantDoc',
+      table: 'h6_tenant_docs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        tenantId: col.varchar(32).notNull(),
+        region: col.varchar(16).notNull().default('us'),
+        title: col.varchar(120).notNull(),
+        deletedAt: col.deletedAt(),
+      },
+    });
+
+    let activeTenant = 'tenant-a';
+    const h6Ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [TenantDoc],
+      scopes: {
+        tenant: {
+          appliesTo: (e) => e.hasColumn('tenantId'),
+          where: () => ({ tenantId: activeTenant }),
+          beforeInsert: (row) => ({ ...row, tenantId: activeTenant }),
+          // Intentionally omits beforeUpdate (canonical tenant scope)
+        },
+        region: {
+          appliesTo: (e) => e.hasColumn('region'),
+          where: () => ({ region: inList(['us', 'eu']) }),
+        },
+      },
+      synchronize: true,
+    });
+    await h6Ds.initialize();
+    try {
+      const repo = h6Ds.getRepository(TenantDoc);
+      const docA = await repo.save({ title: 'Tenant A Doc', region: 'us' });
+      assert.equal(docA.tenantId, 'tenant-a');
+
+      // Cross-tenant reassignment via update() MUST throw ScopeError and leave row untouched
+      await assert.rejects(
+        () => repo.update(docA.id, { tenantId: 'tenant-b', title: 'Moved via update' }),
+        (err) => err instanceof ScopeError && err.scopeName === 'tenant'
+      );
+      await assert.rejects(
+        () => repo.update(docA.id, { tenantId: null }),
+        (err) => err instanceof ScopeError && err.scopeName === 'tenant'
+      );
+
+      // Cross-tenant reassignment via save() MUST throw ScopeError and leave row untouched
+      await assert.rejects(
+        () => repo.save({ id: docA.id, tenantId: 'tenant-b', title: 'Moved via save' }),
+        (err) => err instanceof ScopeError && err.scopeName === 'tenant'
+      );
+
+      const intact = await repo.findOneBy({ id: docA.id });
+      assert.equal(intact?.tenantId, 'tenant-a');
+      assert.equal(intact?.title, 'Tenant A Doc');
+
+      // Saving a loaded entity with unchanged tenantId === activeTenant MUST succeed cleanly
+      intact.title = 'Legit Save Update';
+      const savedOk = await repo.save(intact);
+      assert.equal(savedOk.tenantId, 'tenant-a');
+      assert.equal(savedOk.title, 'Legit Save Update');
+
+      // update() with matching tenantId succeeds, and non-equality scope column (region) is excluded from SET
+      const updOk = await repo.update(docA.id, { tenantId: 'tenant-a', region: 'ap', title: 'Legit Update' });
+      assert.equal(updOk.affected, 1);
+      const afterUpd = await repo.findOneBy({ id: docA.id });
+      assert.equal(afterUpd?.tenantId, 'tenant-a');
+      assert.equal(afterUpd?.region, 'us', 'Non-equality scope column must be excluded from UPDATE SET');
+      assert.equal(afterUpd?.title, 'Legit Update');
+
+      // Built-in soft-delete transitions (softDelete / restore) MUST continue working unaffected
+      const sd = await repo.softDelete(docA.id);
+      assert.equal(sd.affected, 1);
+      assert.equal(await repo.findOneBy({ id: docA.id }), null);
+      const rs = await repo.restore(docA.id);
+      assert.equal(rs.affected, 1);
+      assert.ok(await repo.findOneBy({ id: docA.id }));
+
+      // Explicit unscoped / withoutScopes allows cross-tenant transfer
+      const moved = await repo.update(docA.id, { tenantId: 'tenant-b' }, { withoutScopes: ['tenant'] });
+      assert.equal(moved.affected, 1);
+      activeTenant = 'tenant-b';
+      const nowInB = await repo.findOneBy({ id: docA.id });
+      assert.equal(nowInB?.tenantId, 'tenant-b');
+    } finally {
+      await h6Ds.destroy();
+    }
+
+    // 2. [M-7] applyScopeMutationHook rejects null on NOT NULL scope columns under default failClosed: true
+    const NonNullScopeDoc = defineEntity({
+      name: 'M7NonNullScopeDoc',
+      table: 'm7_non_null_scope_docs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        orgId: col.varchar(32).notNull(),
+        title: col.varchar(64).notNull(),
+      },
+    });
+    let m7Org = null;
+    const m7Ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [NonNullScopeDoc],
+      scopes: {
+        org: {
+          appliesTo: (e) => e.hasColumn('orgId'),
+          // Default failClosed: true (NOT 'strict')
+          where: () => ({ orgId: m7Org }),
+          beforeInsert: (row) => ({ ...row, orgId: m7Org }),
+          beforeUpdate: (row) => ({ ...row, orgId: m7Org }),
+        },
+      },
+      synchronize: true,
+    });
+    await m7Ds.initialize();
+    try {
+      const m7Repo = m7Ds.getRepository(NonNullScopeDoc);
+      m7Org = 'org-1';
+      const created = await m7Repo.insert({ title: 'Valid' });
+      assert.equal(created.orgId, 'org-1');
+
+      // Missing org context returning null MUST throw ScopeError (403) rather than crashing later with QueryError (500)
+      m7Org = null;
+      await assert.rejects(
+        () => m7Repo.insert({ title: 'NullOrg' }),
+        (err) => err instanceof ScopeError && err.scopeName === 'org'
+      );
+      await assert.rejects(
+        () => m7Repo.update(created.id, { title: 'NullOrgUpdate' }),
+        (err) => err instanceof ScopeError && err.scopeName === 'org'
+      );
+    } finally {
+      await m7Ds.destroy();
+    }
+
+    // 3. [M-8] Raw ...options spread must NOT overwrite internal where/take/select in save(), upsert(), softDelete()
+    const OptsEntity = defineEntity({
+      name: 'M8OptsEntity',
+      table: 'm8_opts_entities',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        code: col.varchar(32).notNull().unique(),
+        title: col.varchar(64).nullable(),
+        deletedAt: col.deletedAt(),
+      },
+    });
+    const softSubTargets = [];
+    const m8Ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [OptsEntity],
+      subscribers: [
+        {
+          listenTo: () => OptsEntity,
+          beforeSoftRemove({ entity }) {
+            softSubTargets.push(entity.id);
+          },
+        },
+      ],
+      synchronize: true,
+    });
+    await m8Ds.initialize();
+    try {
+      const m8Repo = m8Ds.getRepository(OptsEntity);
+      const row1 = await m8Repo.save({ code: 'C1', title: 'Row 1' });
+      const row2 = await m8Repo.save({ code: 'C2', title: 'Row 2' });
+
+      // save() with setParts.length === 0 (only PK provided) and poisoned options.where / options.take
+      const savedNoop = await m8Repo.save({ id: row1.id }, { where: { id: row2.id }, take: 0, select: ['code'] });
+      assert.equal(savedNoop.id, row1.id, 'save() internal findOne must not be overwritten by options.where/take/select');
+      assert.equal(savedNoop.title, 'Row 1');
+
+      // upsert() DO NOTHING (only conflict column provided -> updateCols is empty) with poisoned options.where / options.take
+      const upsertedNoop = await m8Repo.upsert(
+        { code: 'C1' },
+        ['code'],
+        { where: { id: row2.id }, take: 0 }
+      );
+      assert.equal(upsertedNoop?.id, row1.id, 'upsert() internal findOne must not be overwritten by options.where/take');
+
+      // softDelete() subscriber pre-fetch with poisoned options.where / options.take
+      softSubTargets.length = 0;
+      const sdRes = await m8Repo.softDelete(row1.id, { where: { id: row2.id }, take: 0 });
+      assert.equal(sdRes.affected, 1);
+      assert.deepStrictEqual(softSubTargets, [row1.id], 'softDelete() internal find must not be overwritten by options.where/take');
+    } finally {
+      await m8Ds.destroy();
+    }
+
+    // 4. [M-9] MySQL CLIENT_FOUND_ROWS: DO NOTHING upsert duplicate no-op & scoped cross-tenant PK collision
+    const MyTag = defineEntity({
+      name: 'M9MyTag',
+      table: 'm9_my_tags',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        code: col.varchar(32).notNull().unique(),
+      },
+    });
+    const myTagAfterInserts = [];
+    let tagExistsInDb = false;
+    let tagInsertId = 0;
+    const myTagDs = new DataSource({
+      type: 'custom',
+      driver: adaptMysql2Pool({
+        async execute(text) {
+          if (text.startsWith('SELECT')) {
+            return [tagExistsInDb ? [{ id: 10, code: 'TAG-1' }] : [], []];
+          }
+          // Simulate CLIENT_FOUND_ROWS: affectedRows = 1 even on duplicate no-op!
+          return [{ affectedRows: 1, insertId: tagInsertId }, []];
+        },
+        async query(text) {
+          if (text.startsWith('SELECT')) {
+            return [tagExistsInDb ? [{ id: 10, code: 'TAG-1' }] : [], []];
+          }
+          return [{ affectedRows: 1, insertId: tagInsertId }, []];
+        },
+      }),
+      entities: [MyTag],
+      subscribers: [
+        {
+          listenTo: () => MyTag,
+          afterInsert({ entity }) {
+            myTagAfterInserts.push(entity);
+          },
+        },
+      ],
+    });
+    const myTagRepo = myTagDs.getRepository(MyTag);
+
+    // Duplicate no-op under CLIENT_FOUND_ROWS (row already exists, affectedRows=1, insertId=0):
+    // MUST return existing row WITHOUT emitting afterInsert!
+    tagExistsInDb = true;
+    tagInsertId = 0;
+    const dupTag = await myTagRepo.upsert({ code: 'TAG-1' }, ['code']);
+    assert.equal(dupTag?.id, 10);
+    assert.equal(myTagAfterInserts.length, 0, 'MySQL DO NOTHING duplicate no-op must NOT emit afterInsert');
+
+    // Fresh insert (row did not exist before insert, insertId=10): MUST emit afterInsert
+    tagExistsInDb = false;
+    tagInsertId = 10;
+    let selectCount = 0;
+    const myTagFreshDs = new DataSource({
+      type: 'custom',
+      driver: adaptMysql2Pool({
+        async execute(text) {
+          if (text.startsWith('SELECT')) {
+            selectCount += 1;
+            // First SELECT (pre-check) returns empty; second SELECT (post-insert fetch) returns newly inserted row
+            return [selectCount === 1 ? [] : [{ id: 10, code: 'TAG-NEW' }], []];
+          }
+          return [{ affectedRows: 1, insertId: 10 }, []];
+        },
+      }),
+      entities: [MyTag],
+      subscribers: [
+        {
+          listenTo: () => MyTag,
+          afterInsert({ entity }) {
+            myTagAfterInserts.push(entity);
+          },
+        },
+      ],
+    });
+    const freshTag = await myTagFreshDs.getRepository(MyTag).upsert({ code: 'TAG-NEW' }, ['code']);
+    assert.equal(freshTag?.id, 10);
+    assert.equal(myTagAfterInserts.length, 1, 'MySQL DO NOTHING fresh insert must emit afterInsert');
+
+    // [M-9] Part 2: Scoped MySQL upsert with explicit PK colliding on another tenant's row under CLIENT_FOUND_ROWS
+    // Caller supplies id=1 (tenant-a's PK) + (tenant-b, sku='B-2') where tenant-b already owns id=2 for sku='B-2'.
+    // IF() guard blocks updating id=1, CLIENT_FOUND_ROWS returns affectedRows=1, and post-fetch by (tenantId, sku) returns id=2!
+    const MyScopedOrder = defineEntity({
+      name: 'M9ScopedOrder',
+      table: 'm9_scoped_orders',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        tenantId: col.varchar(32).notNull(),
+        sku: col.varchar(32).notNull(),
+        name: col.varchar(64).notNull(),
+      },
+    });
+    const scopedAfterInserts = [];
+    const myScopedDs = new DataSource({
+      type: 'custom',
+      driver: adaptMysql2Pool({
+        async execute(text) {
+          if (text.startsWith('SELECT')) {
+            // Tenant B already owns row id=2 with sku='B-2'
+            return [[{ id: 2, tenant_id: 'tenant-b', sku: 'B-2', name: 'Original B' }], []];
+          }
+          // CLIENT_FOUND_ROWS returns affectedRows=1 on cross-tenant PK=1 no-op
+          return [{ affectedRows: 1, insertId: 0 }, []];
+        },
+      }),
+      entities: [MyScopedOrder],
+      subscribers: [
+        {
+          listenTo: () => MyScopedOrder,
+          afterInsert({ entity }) {
+            scopedAfterInserts.push(entity);
+          },
+        },
+      ],
+      scopes: {
+        tenant: {
+          appliesTo: (e) => e.hasColumn('tenantId'),
+          where: () => ({ tenantId: 'tenant-b' }),
+          beforeInsert: (row) => ({ ...row, tenantId: 'tenant-b' }),
+        },
+      },
+    });
+    const pkMismatchRes = await myScopedDs
+      .getRepository(MyScopedOrder)
+      .upsert({ id: 1, tenantId: 'tenant-b', sku: 'B-2', name: 'ATTACK' }, ['tenantId', 'sku']);
+    assert.equal(pkMismatchRes, null, 'Explicit PK mismatch against fetched row must return null under scoped MySQL upsert');
+    assert.equal(scopedAfterInserts.length, 0, 'Must NOT emit afterInsert on scoped MySQL explicit PK collision');
+  });
 });

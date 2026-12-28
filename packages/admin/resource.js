@@ -676,6 +676,7 @@ export function serializeJsonValue(
   budget.nodes += 1;
 
   if (val === null || val === undefined) return val;
+  if (typeof val === 'function' || typeof val === 'symbol') return null;
   if (typeof val === 'bigint') return val.toString();
   if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : val.toISOString();
   if (Buffer.isBuffer(val)) return val.toString('base64');
@@ -724,6 +725,7 @@ export function serializeJsonValue(
           copy[key] = '[Unreadable]';
           continue;
         }
+        if (child === undefined || typeof child === 'function' || typeof child === 'symbol') continue;
         copy[key] = serializeJsonValue(child, seen, depth + 1, budget);
       }
       return copy;
@@ -757,7 +759,8 @@ export function sanitizeActionResult(
   if (budget.nodes >= budget.maxNodes) return '[Truncated]';
   budget.nodes += 1;
 
-  if (val === null || val === undefined) return val === undefined ? null : null;
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'function' || typeof val === 'symbol') return null;
   if (typeof val === 'bigint') return val.toString();
   if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : val.toISOString();
   if (Buffer.isBuffer(val)) return val.toString('base64');
@@ -807,6 +810,7 @@ export function sanitizeActionResult(
           copy[key] = '[Unreadable]';
           continue;
         }
+        if (child === undefined || typeof child === 'function' || typeof child === 'symbol') continue;
         copy[key] = sanitizeActionResult(resource, child, seen, depth + 1, budget);
       }
       return copy;
@@ -895,6 +899,16 @@ export function coercePrimaryKey(resource, rawId) {
   const pkCol = resource.pkCol;
   if (rawId === undefined || rawId === null || rawId === '') {
     throw new BadRequestException(`Missing primary key "${pkCol.propertyName}"`);
+  }
+  if (
+    typeof rawId === 'object' ||
+    typeof rawId === 'boolean' ||
+    typeof rawId === 'function' ||
+    typeof rawId === 'symbol'
+  ) {
+    throw new BadRequestException(
+      `Invalid primary key "${pkCol.propertyName}" for "${resource.slug}": expected a scalar string or number.`
+    );
   }
   if (pkCol.kind === 'int') {
     const str = typeof rawId === 'number' ? String(rawId) : String(rawId).trim();

@@ -134,6 +134,7 @@ export function createApp(RootComponent) {
   let completedInitCount = 0;
   let afterViewActive = false;
   let inMountRender = false;
+  let mountSeq = 0;
 
   /**
    * Run registered `app.onInit(...)` callbacks once (idempotent across SSR & mount;
@@ -427,7 +428,11 @@ export function createApp(RootComponent) {
       } else if (viewMounted) {
         const cleanup = untrack(fn);
         if (typeof cleanup === 'function') {
-          afterViewCleanups.push(cleanup);
+          if (!viewMounted) {
+            untrack(cleanup);
+          } else {
+            afterViewCleanups.push(cleanup);
+          }
         }
         afterViewInitHooks.push(fn);
       } else {
@@ -485,7 +490,8 @@ export function createApp(RootComponent) {
 
       const doc = container.ownerDocument || (typeof document !== 'undefined' ? document : null);
 
-      if (mountedContainer && mountedContainer !== container) {
+      const wasSameContainer = mountedContainer === container;
+      if (mountedContainer && !wasSameContainer) {
         const prevContainer = mountedContainer;
         const prevDoc = mountedDocument;
         mountedContainer = null;
@@ -611,6 +617,20 @@ export function createApp(RootComponent) {
             }
           }
         }
+        if (wasSameContainer) {
+          try {
+            render(null, container);
+          } catch {}
+          while (afterViewCleanups.length > 0) {
+            const fn = afterViewCleanups.pop();
+            if (fn) {
+              try {
+                untrack(fn);
+              } catch {}
+            }
+          }
+          afterViewActive = false;
+        }
         if (doc && adoptedHrefs.size > 0) {
           releaseStylesheets(doc, adoptedHrefs);
         }
@@ -621,6 +641,7 @@ export function createApp(RootComponent) {
         throw err;
       }
 
+      const currentMountSeq = ++mountSeq;
       viewMounted = true;
       const hooksToRun = afterViewActive
         ? pendingMountViewHooks.splice(0)
@@ -630,10 +651,15 @@ export function createApp(RootComponent) {
       let firstHookError = undefined;
       let hasHookError = false;
       for (let i = 0; i < hooksToRun.length; i++) {
+        if (!viewMounted || mountSeq !== currentMountSeq) break;
         try {
           const cleanup = untrack(hooksToRun[i]);
           if (typeof cleanup === 'function') {
-            afterViewCleanups.push(cleanup);
+            if (!viewMounted || mountSeq !== currentMountSeq) {
+              untrack(cleanup);
+            } else {
+              afterViewCleanups.push(cleanup);
+            }
           }
         } catch (err) {
           if (!hasHookError) {
@@ -653,6 +679,7 @@ export function createApp(RootComponent) {
      * Unmount the rendered VDOM tree, release adopted stylesheets, and run destroy/plugin cleanups in reverse order.
      */
     unmount() {
+      ++mountSeq;
       viewMounted = false;
       afterViewActive = false;
       pendingMountViewHooks.length = 0;
@@ -731,9 +758,6 @@ export function createApp(RootComponent) {
     async renderDocument(options) {
       if (app._router && typeof app._router.isReady === 'function') {
         await app._router.isReady();
-      }
-      if (app._router && typeof app._router._syncHead === 'function' && app._head) {
-        app._router._syncHead(app._head);
       }
       const html = renderToString(app, options);
       const head = app._head && typeof app._head.renderToString === 'function'

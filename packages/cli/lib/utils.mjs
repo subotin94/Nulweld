@@ -161,6 +161,14 @@ export function isPathInside(rootPath, targetPath) {
   return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
 }
 
+export function normalizeConnectHost(host) {
+  const raw = String(host || '127.0.0.1').trim();
+  const bare = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+  if (bare === '0.0.0.0') return '127.0.0.1';
+  if (bare === '::' || bare === '0:0:0:0:0:0:0:0') return '::1';
+  return raw;
+}
+
 export function formatHostForUrl(host) {
   const h = String(host || '127.0.0.1').trim();
   if (h.includes(':') && !h.startsWith('[')) {
@@ -631,5 +639,114 @@ export function walkFiles(dir, ignoreDirs = new Set(), ignorePaths = new Set()) 
       out.push(full);
     }
   }
+  return out;
+}
+
+/**
+ * Symlink/junction-aware file walker strictly contained inside `containmentRoot`,
+ * using an active-ancestor `realpathSync` stack so cyclic links terminate while
+ * intra-workspace symlinked/junctioned files & directories are still traversed.
+ */
+export function walkContainedFiles(
+  dir,
+  {
+    ignoreDirs = new Set(),
+    ignorePaths = new Set(),
+    containmentRoot = dir,
+  } = {},
+) {
+  const out = [];
+  if (!dir || !fs.existsSync(dir)) return out;
+
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(containmentRoot || dir);
+  } catch {
+    realRoot = path.resolve(containmentRoot || dir);
+  }
+
+  let startRealDir;
+  try {
+    startRealDir = fs.realpathSync(dir);
+    if (!isPathInside(realRoot, startRealDir)) return out;
+    if (!fs.statSync(startRealDir).isDirectory()) return out;
+  } catch {
+    return out;
+  }
+
+  const activeRealDirs = new Set([startRealDir]);
+
+  function visit(currentDir) {
+    let entries;
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (ignoreDirs.has(entry.name)) continue;
+      const full = path.join(currentDir, entry.name);
+      if (ignorePaths.size > 0 && ignorePaths.has(path.resolve(full))) continue;
+
+      let isDir = entry.isDirectory();
+      let isFile = entry.isFile();
+      let isSymlink = entry.isSymbolicLink();
+      if (!isDir && !isFile && !isSymlink) {
+        try {
+          const lst = fs.lstatSync(full);
+          isSymlink = lst.isSymbolicLink();
+          isDir = lst.isDirectory();
+          isFile = lst.isFile();
+        } catch {
+          continue;
+        }
+      }
+
+      if (isSymlink) {
+        let realTarget;
+        let st;
+        try {
+          realTarget = fs.realpathSync(full);
+          if (!isPathInside(realRoot, realTarget)) continue;
+          st = fs.statSync(realTarget);
+        } catch {
+          continue;
+        }
+        if (st.isDirectory()) {
+          if (activeRealDirs.has(realTarget)) continue;
+          activeRealDirs.add(realTarget);
+          try {
+            visit(full);
+          } finally {
+            activeRealDirs.delete(realTarget);
+          }
+        } else if (st.isFile()) {
+          out.push(full);
+        }
+        continue;
+      }
+
+      if (isDir) {
+        let realSub;
+        try {
+          realSub = fs.realpathSync(full);
+          if (!isPathInside(realRoot, realSub)) continue;
+          if (activeRealDirs.has(realSub)) continue;
+        } catch {
+          continue;
+        }
+        activeRealDirs.add(realSub);
+        try {
+          visit(full);
+        } finally {
+          activeRealDirs.delete(realSub);
+        }
+      } else if (isFile) {
+        out.push(full);
+      }
+    }
+  }
+
+  visit(dir);
   return out;
 }

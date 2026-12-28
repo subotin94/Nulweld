@@ -17,6 +17,7 @@ import {
   NcToggle,
   NcLayout,
   NcAccordion,
+  NcAccordionItem,
   NcProgressBar,
   NcCheckbox,
   NcSlider,
@@ -1036,6 +1037,287 @@ test('M-32 & M-33 regressions: NcBreadcrumb stays expanded across fresh identica
     } finally {
       if (prevWin === undefined) delete globalThis.window;
       else globalThis.window = prevWin;
+    }
+  });
+});
+
+test('M-29 regression: NcPopover hover Escape does not re-open, stops Escape propagation, and honors disabled/loading trigger VNodes', async () => {
+  await withMockDOM(async ({ document }) => {
+    const prevWin = globalThis.window;
+    globalThis.window = /** @type {any} */ ({
+      innerHeight: 800,
+      innerWidth: 1280,
+      addEventListener() {},
+      removeEventListener() {},
+    });
+    try {
+      // 1. triggerMode="hover": Escape with focus inside panel closes without re-opening when trigger receives focus
+      {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        let outerEscapes = 0;
+
+        render(
+          h(
+            'div',
+            {
+              class: 'outer-drawer-shell',
+              onKeyDown: (ev) => {
+                if (ev.key === 'Escape') outerEscapes++;
+              },
+            },
+            h(NcPopover, {
+              triggerMode: 'hover',
+              trigger: h('button', { type: 'button', class: 'hov-esc-trig' }, 'Hover Info'),
+              content: h('button', { type: 'button', class: 'hov-esc-inner' }, 'Inside Action'),
+            }),
+          ),
+          host,
+        );
+
+        const trig = host.querySelector('.hov-esc-trig');
+        // Simulate real browser behavior where element.focus() synchronously dispatches bubbling focusin
+        const origFocus = trig.focus.bind(trig);
+        trig.focus = () => {
+          origFocus();
+          trig.dispatchEvent({ type: 'focusin', bubbles: true });
+        };
+
+        trig.dispatchEvent({ type: 'focusin', bubbles: true });
+        const innerBtn = host.querySelector('.hov-esc-inner');
+        assert.ok(innerBtn, 'Hover popover must open on focusin');
+        innerBtn.focus();
+
+        const notPrevented = innerBtn.dispatchEvent({
+          type: 'keydown',
+          key: 'Escape',
+        });
+        assert.equal(notPrevented, false, 'Escape closing NcPopover must call preventDefault()');
+        assert.equal(outerEscapes, 0, 'Escape closing NcPopover must not bubble out to outer drawer/dialog container');
+        assert.equal(document.activeElement, trig, 'Focus must return to trigger on Escape');
+        assert.equal(
+          host.querySelector('.nc-popover-panel'),
+          null,
+          'Restoring focus to trigger on Escape must NOT immediately re-open triggerMode="hover" popover',
+        );
+
+        // Subsequent deliberate focusin still re-opens hover popover (flag is one-shot)
+        trig.dispatchEvent({ type: 'focusin', bubbles: true });
+        assert.ok(host.querySelector('.nc-popover-panel'), 'Subsequent focusin must re-open hover popover');
+
+        // Document-level Escape dispatch also calls preventDefault() and stopPropagation()
+        let docPrevented = false;
+        let docStopped = false;
+        document.dispatchEvent({
+          type: 'keydown',
+          key: 'Escape',
+          preventDefault() { docPrevented = true; },
+          stopPropagation() { docStopped = true; },
+        });
+        assert.equal(docPrevented, true);
+        assert.equal(docStopped, true);
+        assert.equal(host.querySelector('.nc-popover-panel'), null);
+        render(null, host);
+      }
+
+      // 2. Trigger VNode with disabled / loading / aria-disabled="true" must not open popover
+      {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        render(
+          h(
+            'div',
+            null,
+            h(NcPopover, {
+              defaultOpen: true,
+              trigger: h('button', { type: 'button', class: 'trig-dis', disabled: true }, 'Disabled Btn'),
+              content: 'Blocked 1',
+            }),
+            h(NcPopover, {
+              trigger: h(NcButton, { class: 'trig-load', loading: true }, 'Loading Btn'),
+              content: 'Blocked 2',
+            }),
+            h(NcPopover, {
+              triggerMode: 'hover',
+              trigger: h('span', { role: 'button', class: 'trig-aria-dis', 'aria-disabled': 'true' }, 'Aria Disabled'),
+              content: 'Blocked 3',
+            }),
+          ),
+          host,
+        );
+
+        assert.equal(host.querySelector('.nc-popover-panel'), null, 'defaultOpen must not open when trigger VNode is disabled');
+
+        const loadBtn = host.querySelector('.trig-load');
+        loadBtn.dispatchEvent({ type: 'click' });
+        assert.equal(host.querySelector('.nc-popover-panel'), null, 'loading trigger VNode must not open popover');
+
+        const ariaDis = host.querySelector('.trig-aria-dis');
+        ariaDis.dispatchEvent({ type: 'click' });
+        const ariaHost = ariaDis.parentNode;
+        ariaHost.dispatchEvent({ type: 'mouseenter' });
+        ariaHost.dispatchEvent({ type: 'focusin' });
+        assert.equal(host.querySelector('.nc-popover-panel'), null, 'aria-disabled="true" trigger VNode must not open popover');
+        render(null, host);
+      }
+    } finally {
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+    }
+  });
+});
+
+test('M-32 regression: NcTree/NcFileUpload preserve edits across inline array literals, NcBreadcrumb reacts to Signal items, NcAccordionItem syncs plain expanded', async () => {
+  await withMockDOM(async ({ document }) => {
+    // 1. NcTree with fresh inline array literals on parent re-render must NOT clobber uncontrolled edits
+    {
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const tick = signal(0);
+      const overrideExpanded = signal(null);
+      const nodes = [
+        { id: 'root', label: 'Root', children: [{ id: 'child', label: 'Child' }] },
+        { id: 'other', label: 'Other' },
+      ];
+      render(
+        h(() =>
+          h(NcTree, {
+            nodes,
+            checkable: true,
+            expandedIds: overrideExpanded.value ?? ['root'],
+            selectedIds: ['root'],
+            checkedIds: [],
+            ariaLabel: `Tree ${tick.value}`,
+          }),
+        ),
+        host,
+      );
+
+      assert.ok(host.querySelector('[data-tree-node-id="child"]'), 'Initially expanded');
+      // User collapses root, selects other, checks other
+      host.querySelector('[data-tree-node-id="root"]').querySelector('.nc-tree-expand-btn').dispatchEvent({ type: 'click' });
+      host.querySelector('[data-tree-node-id="other"]').querySelector('.nc-tree-node-row').dispatchEvent({ type: 'click' });
+      host.querySelector('[data-tree-node-id="other"]').dispatchEvent({ type: 'keydown', key: ' ' });
+      assert.equal(host.querySelector('[data-tree-node-id="child"]'), null);
+      assert.equal(host.querySelector('[data-tree-node-id="other"]').getAttribute('aria-selected'), 'true');
+      assert.equal(host.querySelector('[data-tree-node-id="other"]').getAttribute('aria-checked'), 'true');
+
+      // Parent re-renders passing brand-new inline array literals with identical contents
+      tick.value = 1;
+      assert.equal(host.querySelector('[data-tree-node-id="child"]'), null, 'Inline expandedIds literal must not clobber local collapse');
+      assert.equal(host.querySelector('[data-tree-node-id="other"]').getAttribute('aria-selected'), 'true', 'Inline selectedIds literal must not clobber local selection');
+      assert.equal(host.querySelector('[data-tree-node-id="other"]').getAttribute('aria-checked'), 'true', 'Inline checkedIds literal must not clobber local check');
+
+      // Structural change DOES sync
+      overrideExpanded.value = ['root', 'other'];
+      assert.ok(host.querySelector('[data-tree-node-id="child"]'), 'Actual expandedIds content change must sync');
+      render(null, host);
+    }
+
+    // 2. NcFileUpload with fresh inline array literal on parent re-render must NOT clobber local edits
+    {
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const tick = signal(0);
+      const overrideFiles = signal(null);
+      render(
+        h(() =>
+          h(NcFileUpload, {
+            files: overrideFiles.value ?? [{ id: 'f1', name: 'spec.pdf', size: 1024 }],
+            hint: `Hint ${tick.value}`,
+          }),
+        ),
+        host,
+      );
+      assert.equal(host.querySelectorAll('.nc-file-upload-item').length, 1);
+
+      // User removes file locally
+      host.querySelector('[aria-label="Remove spec.pdf"]').dispatchEvent({ type: 'click' });
+      assert.equal(host.querySelectorAll('.nc-file-upload-item').length, 0);
+
+      // Unrelated re-render with fresh inline array/object literal preserves local removal
+      tick.value = 1;
+      assert.equal(
+        host.querySelectorAll('.nc-file-upload-item').length,
+        0,
+        'Fresh inline files array literal with identical content must not restore locally removed file',
+      );
+
+      // Genuine prop update syncs
+      overrideFiles.value = [{ id: 'f2', name: 'next.pdf', size: 2048 }];
+      assert.equal(host.querySelectorAll('.nc-file-upload-item').length, 1);
+      assert.ok(host.textContent.includes('next.pdf'));
+      render(null, host);
+    }
+
+    // 3. NcBreadcrumb observes Signal items updates reactively to re-collapse when trail changes
+    {
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const itemsSig = signal([
+        { id: '1', label: 'Home', href: '/' },
+        { id: '2', label: 'ERP', href: '/erp' },
+        { id: '3', label: 'Orders', href: '/erp/orders' },
+        { id: '4', label: 'ORD-100' },
+      ]);
+      render(h(NcBreadcrumb, { items: itemsSig, maxItems: 3 }), host);
+      assert.ok(host.querySelector('.nc-breadcrumb-ellipsis'), 'Should start collapsed');
+
+      host.querySelector('.nc-breadcrumb-ellipsis').dispatchEvent({ type: 'click' });
+      assert.equal(host.querySelector('.nc-breadcrumb-ellipsis'), null, 'Should expand on ellipsis click');
+
+      // Structurally identical Signal emission stays expanded
+      itemsSig.value = [
+        { id: '1', label: 'Home', href: '/' },
+        { id: '2', label: 'ERP', href: '/erp' },
+        { id: '3', label: 'Orders', href: '/erp/orders' },
+        { id: '4', label: 'ORD-100' },
+      ];
+      assert.equal(host.querySelector('.nc-breadcrumb-ellipsis'), null, 'Structurally identical Signal update must stay expanded');
+
+      // Changing Signal items content re-collapses trail
+      itemsSig.value = [
+        { id: '1', label: 'Home', href: '/' },
+        { id: '2', label: 'ERP', href: '/erp' },
+        { id: '3', label: 'Invoices', href: '/erp/invoices' },
+        { id: '5', label: 'INV-200' },
+      ];
+      assert.ok(
+        host.querySelector('.nc-breadcrumb-ellipsis'),
+        'Signal items update with new trail must re-collapse NcBreadcrumb',
+      );
+      render(null, host);
+    }
+
+    // 4. Standalone NcAccordionItem syncs plain expanded prop changes while preserving local toggle on unrelated re-renders
+    {
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const expandedProp = signal(false);
+      const unrelated = signal(0);
+      render(
+        h(() =>
+          h(NcAccordionItem, { expanded: expandedProp.value, title: `Details ${unrelated.value}` }, 'Panel Content'),
+        ),
+        host,
+      );
+      const header = () => host.querySelector('button.nc-accordion-header');
+      assert.equal(header().getAttribute('aria-expanded'), 'false');
+
+      // Local click toggles expanded -> true
+      header().dispatchEvent({ type: 'click' });
+      assert.equal(header().getAttribute('aria-expanded'), 'true');
+
+      // Unrelated parent re-render preserves local state
+      unrelated.value = 1;
+      assert.equal(header().getAttribute('aria-expanded'), 'true');
+
+      // Plain expanded prop change syncs localExpanded
+      expandedProp.value = true;
+      assert.equal(header().getAttribute('aria-expanded'), 'true');
+      expandedProp.value = false;
+      assert.equal(header().getAttribute('aria-expanded'), 'false', 'NcAccordionItem must sync plain expanded prop updates');
+      render(null, host);
     }
   });
 });

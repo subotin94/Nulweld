@@ -2198,14 +2198,14 @@ test('demo-fullstack: M-40 Admin OrderEntity enforces domain invariants & broadc
       });
       assert.equal(negPatch.status, 400);
 
-      // Valid draft -> confirmed update succeeds and emits order.updated
+      // Valid draft -> confirmed update succeeds and emits order.confirmed
       const confirmPatch = await app.fetch(`/admin/api/resources/orders/${created.id}`, {
         method: 'PATCH',
         headers: adminHeaders,
         json: { status: 'confirmed' },
       });
       assert.equal(confirmPatch.status, 200);
-      assert.equal(emitted.at(-1)?.type, 'order.updated');
+      assert.equal(emitted.at(-1)?.type, 'order.confirmed');
       assert.equal(emitted.at(-1)?.status, 'confirmed');
 
       // Cannot downgrade confirmed -> draft or change currency once confirmed
@@ -2271,6 +2271,156 @@ test('demo-fullstack: M-40 Admin OrderEntity enforces domain invariants & broadc
 
       const adminWithDeleted = await app.fetch('/api/orders?withDeleted=true', { headers: adminHeaders });
       assert.equal(adminWithDeleted.status, 200);
+    } finally {
+      unsub();
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test('demo-fullstack: H-15 regression — Admin Order PATCH enforces orders.confirm RBAC, locks totalAmount after draft, and emits order.confirmed', async () => {
+  const { app, dataSource } = await createFullstackApp({
+    database: ':memory:',
+    logger: { level: 'silent' },
+  });
+
+  try {
+    const admin = await loginToken(app, DEMO_CREDENTIALS.admin.email, DEMO_CREDENTIALS.admin.password);
+    const adminHeaders = { Authorization: `Bearer ${admin.accessToken}` };
+
+    const pw = app.get(PasswordService);
+    const jwt = app.get(JwtService);
+    const editorUser = await dataSource.getRepository(UserEntity).insert({
+      email: 'admin-orders-editor@nulweld.dev',
+      fullName: 'Orders Editor Without Confirm',
+      role: 'VIEWER',
+      permissions: ['admin.access', 'admin.orders.read', 'admin.orders.write'],
+      passwordHash: await pw.hash('EditorPass123!'),
+      active: true,
+    });
+    const editorToken = jwt.sign({
+      sub: editorUser.id,
+      email: editorUser.email,
+      fullName: editorUser.fullName,
+      role: editorUser.role,
+      permissions: editorUser.permissions,
+    });
+    const editorHeaders = { Authorization: `Bearer ${editorToken}` };
+
+    const { items: customers } = await (await app.fetch('/api/customers', { headers: adminHeaders })).json();
+    const customer = customers[0];
+
+    const emitted = [];
+    const unsub = app.eventBus.on(ORDER_CHANGED_EVENT, (evt) => emitted.push(evt));
+
+    try {
+      // Create a fresh draft order via Admin
+      const createRes = await app.fetch('/admin/api/resources/orders', {
+        method: 'POST',
+        headers: adminHeaders,
+        json: {
+          orderNumber: 'ORD-H15-RBAC-1',
+          customerId: customer.id,
+          status: 'draft',
+          totalAmount: '150.00',
+          currency: 'EUR',
+        },
+      });
+      assert.equal(createRes.status, 201);
+      const draft = (await createRes.json()).data;
+
+      // 1. Editor with admin.orders.write (lacking orders.confirm) CANNOT confirm via PATCH
+      const eventsBeforeBypass = emitted.length;
+      const bypassConfirm = await app.fetch(`/admin/api/resources/orders/${draft.id}`, {
+        method: 'PATCH',
+        headers: editorHeaders,
+        json: { status: 'confirmed' },
+      });
+      assert.equal(bypassConfirm.status, 403, 'PATCH draft->confirmed without orders.confirm must return 403');
+      assert.equal(emitted.length, eventsBeforeBypass, 'Blocked confirm PATCH must not emit realtime event');
+
+      // Editor CAN still mutate totalAmount while order is in draft status
+      const draftTotalUpdate = await app.fetch(`/admin/api/resources/orders/${draft.id}`, {
+        method: 'PATCH',
+        headers: editorHeaders,
+        json: { totalAmount: '175.50' },
+      });
+      assert.equal(draftTotalUpdate.status, 200);
+      assert.equal((await draftTotalUpdate.json()).data.totalAmount, '175.50');
+      assert.equal(emitted.at(-1)?.type, 'order.updated');
+
+      // 2. Admin WITH orders.confirm CAN confirm via PATCH and it MUST emit 'order.confirmed'
+      const confirmRes = await app.fetch(`/admin/api/resources/orders/${draft.id}`, {
+        method: 'PATCH',
+        headers: adminHeaders,
+        json: { status: 'confirmed' },
+      });
+      assert.equal(confirmRes.status, 200);
+      assert.equal(emitted.at(-1)?.type, 'order.confirmed', 'Admin PATCH draft->confirmed must emit order.confirmed');
+      assert.equal(emitted.at(-1)?.status, 'confirmed');
+
+      // 3. Once confirmed, changing totalAmount MUST be rejected with 400
+      const confirmedTotalPatch = await app.fetch(`/admin/api/resources/orders/${draft.id}`, {
+        method: 'PATCH',
+        headers: adminHeaders,
+        json: { totalAmount: '999.00' },
+      });
+      assert.equal(confirmedTotalPatch.status, 400, 'Changing totalAmount on confirmed order must return 400');
+
+      // Re-sending unchanged totalAmount alongside notes on a confirmed order remains allowed
+      const sameTotalNotesPatch = await app.fetch(`/admin/api/resources/orders/${draft.id}`, {
+        method: 'PATCH',
+        headers: adminHeaders,
+        json: { totalAmount: '175.50', notes: 'Confirmed note' },
+      });
+      assert.equal(sameTotalNotesPatch.status, 200);
+      assert.equal(emitted.at(-1)?.type, 'order.updated');
+
+      // 4. Transition confirmed -> shipped, then verify totalAmount mutation is rejected with 400
+      const shipRes = await app.fetch(`/admin/api/resources/orders/${draft.id}`, {
+        method: 'PATCH',
+        headers: adminHeaders,
+        json: { status: 'shipped' },
+      });
+      assert.equal(shipRes.status, 200);
+      assert.equal(emitted.at(-1)?.type, 'order.updated');
+
+      const shippedTotalPatch = await app.fetch(`/admin/api/resources/orders/${draft.id}`, {
+        method: 'PATCH',
+        headers: adminHeaders,
+        json: { totalAmount: '1.00' },
+      });
+      assert.equal(shippedTotalPatch.status, 400, 'Changing totalAmount on shipped order must return 400');
+
+      // 5. Create another draft, cancel it, then verify totalAmount mutation is rejected with 400
+      const cancelOrderRes = await app.fetch('/admin/api/resources/orders', {
+        method: 'POST',
+        headers: adminHeaders,
+        json: {
+          orderNumber: 'ORD-H15-CANCEL-1',
+          customerId: customer.id,
+          status: 'draft',
+          totalAmount: '80.00',
+          currency: 'EUR',
+        },
+      });
+      assert.equal(cancelOrderRes.status, 201);
+      const cancelDraft = (await cancelOrderRes.json()).data;
+
+      const cancelPatch = await app.fetch(`/admin/api/resources/orders/${cancelDraft.id}`, {
+        method: 'PATCH',
+        headers: adminHeaders,
+        json: { status: 'cancelled' },
+      });
+      assert.equal(cancelPatch.status, 200);
+
+      const cancelledTotalPatch = await app.fetch(`/admin/api/resources/orders/${cancelDraft.id}`, {
+        method: 'PATCH',
+        headers: adminHeaders,
+        json: { totalAmount: '0.01' },
+      });
+      assert.equal(cancelledTotalPatch.status, 400, 'Changing totalAmount on cancelled order must return 400');
     } finally {
       unsub();
     }

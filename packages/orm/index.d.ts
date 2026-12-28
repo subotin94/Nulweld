@@ -969,6 +969,7 @@ export declare class SchemaBuilder {
 export interface SchemaSnapshot {
   version: number;
   dialect: string;
+  defaultSchema?: string;
   tables: Record<string, any>;
 }
 

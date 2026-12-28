@@ -520,6 +520,18 @@ async function main() {
       if (typeof flags['allowed-hosts'] === 'string') cliOptions.allowedHosts = parseListFlag(flags['allowed-hosts']) || [];
       if (typeof flags.out === 'string') cliOptions.out = path.resolve(process.cwd(), flags.out);
       if (typeof flags.api === 'string') cliOptions.api = path.resolve(process.cwd(), flags.api);
+      if (typeof flags['ssr-entry'] === 'string') {
+        const proj = workspace.projects?.[projectName];
+        const fromCwd = path.resolve(process.cwd(), flags['ssr-entry']);
+        const fromProj = proj?.rootDir ? path.resolve(proj.rootDir, flags['ssr-entry']) : null;
+        cliOptions.ssrEntry = fs.existsSync(fromCwd)
+          ? fromCwd
+          : fromProj && fs.existsSync(fromProj)
+            ? fromProj
+            : fromCwd;
+      }
+      if (flags['no-minify']) cliOptions.minify = false;
+      else if (flags.minify !== undefined) cliOptions.minify = Boolean(flags.minify);
       if (flags.ssr) cliOptions.ssr = true;
       if (flags.watch) cliOptions.watch = true;
       if (flags.verbose) cliOptions.verbose = true;

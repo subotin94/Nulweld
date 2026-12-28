@@ -760,15 +760,47 @@ async function applyPipe(pipeOrSchema, value, meta, container, moduleNode) {
 }
 
 /**
+ * Merge a `Vary` header value into a target `Headers` instance without dropping or duplicating tokens
+ * (and respecting `*`).
+ * @param {Headers} headers
+ * @param {string} incomingVary
+ */
+function mergeVaryHeader(headers, incomingVary) {
+  const existing = headers.get('vary');
+  if (!existing) {
+    headers.set('vary', incomingVary);
+    return;
+  }
+  const existingParts = existing.split(',').map((t) => t.trim()).filter(Boolean);
+  const existingLower = new Set(existingParts.map((t) => t.toLowerCase()));
+  if (existingLower.has('*')) return;
+  const incomingParts = String(incomingVary).split(',').map((t) => t.trim()).filter(Boolean);
+  if (incomingParts.includes('*')) {
+    headers.set('vary', '*');
+    return;
+  }
+  for (const tok of incomingParts) {
+    const low = tok.toLowerCase();
+    if (!existingLower.has(low)) {
+      existingLower.add(low);
+      existingParts.push(tok);
+    }
+  }
+  headers.set('vary', existingParts.join(', '));
+}
+
+/**
  * Convert a handler/interceptor return value into a Web `Response`,
  * merging route default status/headers, `ctx.responseHeaders`, and `x-request-id`.
  * @param {any} result
  * @param {ExecutionContext} ctx
  * @param {any} route
  * @param {boolean} isHeadFallback
+ * @param {{ drainCtxHeaders?: boolean }} [options]
  * @returns {Response}
  */
-export function normalizeToResponse(result, ctx, route, isHeadFallback) {
+export function normalizeToResponse(result, ctx, route, isHeadFallback, options = undefined) {
+  const drainCtxHeaders = options?.drainCtxHeaders !== false;
   const defaultStatus = ctx.status ?? route?.status ?? 200;
   const isExplicitResponse = result instanceof Response;
   const effectiveStatus = isExplicitResponse
@@ -831,24 +863,31 @@ export function normalizeToResponse(result, ctx, route, isHeadFallback) {
     }
   }
 
-  // Drain ctx.responseHeaders (preserving multi-value Set-Cookie) and reset so post-next() middleware
-  // headers/cookies can be applied cleanly in _finalizeResponseHeaders without duplicating earlier ones.
-  const ctxCookies = typeof ctx.responseHeaders.getSetCookie === 'function'
-    ? ctx.responseHeaders.getSetCookie()
-    : [];
-  ctx.responseHeaders.forEach((v, k) => {
-    if (k.toLowerCase() === 'set-cookie') return;
-    if (isExplicitResponse) {
-      if (!merged.has(k)) merged.set(k, v);
-    } else {
-      merged.set(k, v);
+  if (drainCtxHeaders) {
+    // Drain ctx.responseHeaders (preserving multi-value Set-Cookie) and reset so post-next() middleware
+    // headers/cookies can be applied cleanly in _finalizeResponseHeaders without duplicating earlier ones.
+    const ctxCookies = typeof ctx.responseHeaders.getSetCookie === 'function'
+      ? ctx.responseHeaders.getSetCookie()
+      : [];
+    ctx.responseHeaders.forEach((v, k) => {
+      const lower = k.toLowerCase();
+      if (lower === 'set-cookie') return;
+      if (lower === 'vary') {
+        mergeVaryHeader(merged, v);
+        return;
+      }
+      if (isExplicitResponse) {
+        if (!merged.has(k)) merged.set(k, v);
+      } else {
+        merged.set(k, v);
+      }
+    });
+    for (const c of ctxCookies) {
+      merged.append('Set-Cookie', c);
     }
-  });
-  for (const c of ctxCookies) {
-    merged.append('Set-Cookie', c);
+    ctx.responseHeaders = new Headers();
+    ctx._headersFinalized = true;
   }
-  ctx.responseHeaders = new Headers();
-  ctx._headersFinalized = true;
 
   if (defaultContentType && !merged.has('content-type')) {
     merged.set('content-type', defaultContentType);
@@ -1076,7 +1115,10 @@ export class RequestPipeline {
               ? this._finalizeResponseHeaders(rawResult, ctx)
               : normalizeToResponse(rawResult, ctx, ctx.route, ctx.method === 'HEAD');
           } catch (err) {
-            response = await this._runExceptionFilters(err, ctx, url.pathname, requestId);
+            const errResult = await this._runExceptionFilters(err, ctx, url.pathname, requestId);
+            response = errResult instanceof Response
+              ? this._finalizeResponseHeaders(errResult, ctx)
+              : normalizeToResponse(errResult, ctx, ctx.route, ctx.method === 'HEAD');
           }
 
           const durationMs = performance.now() - startTime;
@@ -1374,7 +1416,12 @@ export class RequestPipeline {
       ? ctx.responseHeaders.getSetCookie()
       : [];
     ctx.responseHeaders.forEach((v, k) => {
-      if (k.toLowerCase() === 'set-cookie') return;
+      const lower = k.toLowerCase();
+      if (lower === 'set-cookie') return;
+      if (lower === 'vary') {
+        mergeVaryHeader(headers, v);
+        return;
+      }
       if (postNext || !headers.has(k)) {
         headers.set(k, v);
       }
@@ -1431,7 +1478,7 @@ export class RequestPipeline {
             ? await filter(activeErr, ctx || { pathname, requestId })
             : undefined;
         if (res instanceof Response) {
-          return ctx ? this._finalizeResponseHeaders(res, ctx) : res;
+          return res;
         }
         if (res !== undefined) {
           const targetCtx = ctx || new ExecutionContext({
@@ -1442,7 +1489,9 @@ export class RequestPipeline {
             query: Object.create(null),
             cookies: Object.create(null),
           });
-          return normalizeToResponse(res, targetCtx, null, targetCtx.method === 'HEAD');
+          return normalizeToResponse(res, targetCtx, null, targetCtx.method === 'HEAD', {
+            drainCtxHeaders: false,
+          });
         }
       } catch (filterErr) {
         this.logger.error('Exception filter threw an error', { err: filterErr });
@@ -1455,7 +1504,6 @@ export class RequestPipeline {
       }
     }
 
-    const fallback = this.defaultFilter.catch(activeErr, { pathname, requestId });
-    return ctx ? this._finalizeResponseHeaders(fallback, ctx) : fallback;
+    return this.defaultFilter.catch(activeErr, { pathname, requestId });
   }
 }

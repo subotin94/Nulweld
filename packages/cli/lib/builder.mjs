@@ -74,18 +74,176 @@ function resolveWebReference(fromWebPath, ref, { allowBareRelative = false } = {
   return null;
 }
 
+function isExternalImportMapUrl(target) {
+  if (typeof target !== 'string') return false;
+  const trimmed = target.trim();
+  return /^(?:https?:|\/\/|javascript:|vbscript:|data:)/i.test(trimmed) || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed);
+}
+
+/**
+ * Tokenize CSS comments (`/* ... *\/`) and quoted strings so `@import` and `url(...)`
+ * rewriting skips comments and property string literals (e.g. `content: "url(...)"`).
+ */
+function rewriteCssUrls(cssSource, mapUrl) {
+  const len = cssSource.length;
+  let out = '';
+  let i = 0;
+
+  const isIdentChar = (c) => /[a-zA-Z0-9_-]/.test(c);
+
+  const skipCssWsAndComments = (pos) => {
+    let p = pos;
+    let skipped = '';
+    while (p < len) {
+      const c = cssSource[p];
+      if (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f') {
+        skipped += c;
+        p++;
+        continue;
+      }
+      if (c === '/' && cssSource[p + 1] === '*') {
+        const end = cssSource.indexOf('*/', p + 2);
+        const sliceEnd = end === -1 ? len : end + 2;
+        skipped += cssSource.slice(p, sliceEnd);
+        p = sliceEnd;
+        continue;
+      }
+      break;
+    }
+    return { nextPos: p, skipped };
+  };
+
+  const scanQuotedString = (pos) => {
+    const quote = cssSource[pos];
+    let p = pos + 1;
+    while (p < len) {
+      const c = cssSource[p];
+      if (c === '\\' && p + 1 < len) {
+        p += cssSource[p + 1] === '\r' && cssSource[p + 2] === '\n' ? 3 : 2;
+        continue;
+      }
+      if (c === quote) {
+        return { quote, inner: cssSource.slice(pos + 1, p), nextPos: p + 1 };
+      }
+      p++;
+    }
+    return { quote, inner: cssSource.slice(pos + 1, len), nextPos: len, unterminated: true };
+  };
+
+  const scanUrlCall = (pos) => {
+    const prefixStart = pos;
+    let p = pos + 4; // after `url(`
+    while (p < len && /[ \t\n\r\f]/.test(cssSource[p])) p++;
+    const beforeRef = cssSource.slice(prefixStart, p);
+    if (p < len && (cssSource[p] === '"' || cssSource[p] === "'")) {
+      const str = scanQuotedString(p);
+      if (str.unterminated) {
+        return { text: cssSource.slice(prefixStart, str.nextPos), nextPos: str.nextPos };
+      }
+      let endP = str.nextPos;
+      while (endP < len && /[ \t\n\r\f]/.test(cssSource[endP])) endP++;
+      if (endP < len && cssSource[endP] === ')') {
+        const mapped = mapUrl(str.inner);
+        return {
+          text: `${beforeRef}${str.quote}${mapped}${str.quote}${cssSource.slice(str.nextPos, endP + 1)}`,
+          nextPos: endP + 1,
+        };
+      }
+      return { text: cssSource.slice(prefixStart, endP), nextPos: endP };
+    }
+    const rawStart = p;
+    while (p < len) {
+      const c = cssSource[p];
+      if (c === '\\' && p + 1 < len) {
+        p += 2;
+        continue;
+      }
+      if (c === ')') {
+        const raw = cssSource.slice(rawStart, p);
+        const trimmed = raw.trimEnd();
+        const trailingWs = raw.slice(trimmed.length);
+        const mapped = trimmed ? mapUrl(trimmed) : trimmed;
+        return { text: `${beforeRef}${mapped}${trailingWs})`, nextPos: p + 1 };
+      }
+      p++;
+    }
+    return { text: cssSource.slice(prefixStart, len), nextPos: len };
+  };
+
+  while (i < len) {
+    const ch = cssSource[i];
+
+    // CSS comment `/* ... */` — copy verbatim
+    if (ch === '/' && cssSource[i + 1] === '*') {
+      const end = cssSource.indexOf('*/', i + 2);
+      const sliceEnd = end === -1 ? len : end + 2;
+      out += cssSource.slice(i, sliceEnd);
+      i = sliceEnd;
+      continue;
+    }
+
+    // CSS quoted string (e.g. `content: "url(...)"`) — copy verbatim
+    if (ch === '"' || ch === "'") {
+      const str = scanQuotedString(i);
+      out += cssSource.slice(i, str.nextPos);
+      i = str.nextPos;
+      continue;
+    }
+
+    // `@import "..."` / `@import url(...)`
+    if (
+      ch === '@' &&
+      cssSource.slice(i, i + 7).toLowerCase() === '@import' &&
+      (i + 7 >= len || !isIdentChar(cssSource[i + 7]))
+    ) {
+      const head = cssSource.slice(i, i + 7);
+      const { nextPos, skipped } = skipCssWsAndComments(i + 7);
+      if (nextPos < len && (cssSource[nextPos] === '"' || cssSource[nextPos] === "'")) {
+        const str = scanQuotedString(nextPos);
+        if (!str.unterminated) {
+          out += `${head}${skipped}${str.quote}${mapUrl(str.inner)}${str.quote}`;
+          i = str.nextPos;
+          continue;
+        }
+      } else if (
+        nextPos + 4 <= len &&
+        cssSource.slice(nextPos, nextPos + 4).toLowerCase() === 'url('
+      ) {
+        const u = scanUrlCall(nextPos);
+        out += `${head}${skipped}${u.text}`;
+        i = u.nextPos;
+        continue;
+      }
+      out += head;
+      i += 7;
+      continue;
+    }
+
+    // Standalone `url(...)`
+    if (
+      (ch === 'u' || ch === 'U') &&
+      cssSource.slice(i, i + 4).toLowerCase() === 'url(' &&
+      (i === 0 || !isIdentChar(cssSource[i - 1]))
+    ) {
+      const u = scanUrlCall(i);
+      out += u.text;
+      i = u.nextPos;
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return out;
+}
+
 function extractCssReferences(cssSource) {
-  const cleaned = cssSource.replace(/\/\*[\s\S]*?\*\//g, '');
   const refs = [];
-  const importRe = /@import\s+(?:url\(\s*)?(['"])([^'"]+)\1(?:\s*\))?/g;
-  let m;
-  while ((m = importRe.exec(cleaned)) !== null) {
-    refs.push(m[2]);
-  }
-  const urlRe = /url\(\s*(['"]?)([^'")]+)\1\s*\)/g;
-  while ((m = urlRe.exec(cleaned)) !== null) {
-    refs.push(m[2]);
-  }
+  rewriteCssUrls(cssSource, (ref) => {
+    refs.push(ref);
+    return ref;
+  });
   return refs;
 }
 
@@ -674,6 +832,11 @@ export async function buildProject({
   const resolveImports = filterShadowedPackageImports(config?.imports || {}, npmInfo.imports, packagesDir, {
     hasLocalPackagesDir,
   });
+  for (const [spec, target] of Object.entries(resolveImports)) {
+    if (isExternalImportMapUrl(target)) {
+      throw new Error(`External import map URL "${target}" for "${spec}" is not allowed in production build.`);
+    }
+  }
   const workspaceLibImports = { ...(workspace?.browserLibImports || {}) };
   const baseImports = { ...npmInfo.imports, ...workspaceLibImports, ...resolveImports };
 
@@ -1070,6 +1233,9 @@ export async function buildProject({
   }
   for (const [spec, target] of Object.entries(resolveImports)) {
     if (typeof target !== 'string') continue;
+    if (isExternalImportMapUrl(target)) {
+      throw new Error(`External import map URL "${target}" for "${spec}" is not allowed in production build.`);
+    }
     if (target.endsWith('/')) {
       prodImports[spec] = target;
       emitPrefixHashedEntries(spec, target);
@@ -1077,6 +1243,9 @@ export async function buildProject({
   }
   for (const [spec, target] of Object.entries(resolveImports)) {
     if (typeof target !== 'string' || target.endsWith('/')) continue;
+    if (isExternalImportMapUrl(target)) {
+      throw new Error(`External import map URL "${target}" for "${spec}" is not allowed in production build.`);
+    }
     const norm = normalizeOutputWebPath(path.posix.normalize(target));
     prodImports[spec] = webPathToHashed.get(norm) || norm;
   }
@@ -1180,15 +1349,7 @@ export async function buildProject({
         outputData = minifyJs(outputData);
       }
     } else if (rec.ext === '.css') {
-      outputData = outputData
-        .replace(
-          /(@import\s+(?:url\(\s*)?)(['"])([^'"]+)\2/g,
-          (_m, prefix, quote, ref) => `${prefix}${quote}${mapRef(webPath, ref, { allowBareRelative: true })}${quote}`
-        )
-        .replace(
-          /(url\(\s*)(['"]?)([^'")]+)\2(\s*\))/g,
-          (_m, prefix, quote, ref, suffix) => `${prefix}${quote}${mapRef(webPath, ref, { allowBareRelative: true })}${quote}${suffix}`
-        );
+      outputData = rewriteCssUrls(outputData, (ref) => mapRef(webPath, ref, { allowBareRelative: true }));
       if (minify) {
         outputData = minifyCss(outputData);
       }

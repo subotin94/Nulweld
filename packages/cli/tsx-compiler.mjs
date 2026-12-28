@@ -661,6 +661,51 @@ function isStatementStartKeywordAt(src, pos) {
 }
 
 /**
+ * Returns true if a matching `</tagName>` closing tag appears on the remainder of the current
+ * line (starting at `fromPos`) outside balanced `{...}` expression containers and quoted literals.
+ * Prevents JSX text containing `//` (e.g. `<code>(x) => x // comment</code>`) from being skipped
+ * as a JS line comment during generic-vs-JSX disambiguation.
+ * @param {string} src
+ * @param {number} fromPos
+ * @param {string} tagName
+ * @returns {boolean}
+ */
+function hasJsxCloseTagOnCurrentLine(src, fromPos, tagName) {
+  const len = src.length;
+  let lineEnd = fromPos;
+  while (lineEnd < len) {
+    const c = src.charCodeAt(lineEnd);
+    if (c === 10 || c === 13) break;
+    lineEnd++;
+  }
+  let p = fromPos;
+  while (p < lineEnd) {
+    const c = src.charCodeAt(p);
+    if (c === 123) { // `{`
+      const afterBrace = scanBalanced(src, p, 123, 125);
+      if (afterBrace === -1 || afterBrace > lineEnd) {
+        p++;
+        continue;
+      }
+      p = afterBrace;
+      continue;
+    }
+    if (c === 60 && matchesJsxCloseTag(src, p, tagName)) {
+      const closeEnd = src.indexOf('>', p) + 1;
+      const prevCh = p > 0 ? src.charCodeAt(p - 1) : -1;
+      const nextCh = closeEnd < len ? src.charCodeAt(closeEnd) : -1;
+      const isQuotedLiteral =
+        (prevCh === 39 || prevCh === 34 || prevCh === 96) && nextCh === prevCh;
+      if (!isQuotedLiteral) return true;
+      p = closeEnd > p ? closeEnd : p + 1;
+      continue;
+    }
+    p++;
+  }
+  return false;
+}
+
+/**
  * Scan forward from `startPos` (inside a candidate `<tagName>...</tagName>` body) to determine
  * whether a matching JSX closing tag `</tagName>` exists at nesting depth 0 before an unmatched `}`.
  * Tracks nested `<tagName ...>` / `</tagName>` pairs, skips balanced `{...}` JSX expression containers,
@@ -689,15 +734,19 @@ function hasMatchingJsxCloseTag(src, startPos, tagName, options = {}) {
       k++;
       continue;
     }
-    // Skip `//` line comments (avoiding URL schemes like `http://`)
+    // Skip `//` line comments (avoiding URL schemes like `http://` and single-line JSX text before `</tagName>`)
     if (ch === 47 && k + 1 < len && src.charCodeAt(k + 1) === 47) {
       const prevCh = k > 0 ? src.charCodeAt(k - 1) : -1;
-      if (prevCh !== 58) { // not `://`
+      if (prevCh !== 58 && !hasJsxCloseTagOnCurrentLine(src, k + 2, tagName)) { // not `://` or JSX text
         k += 2;
         while (k < len && src.charCodeAt(k) !== 10 && src.charCodeAt(k) !== 13) k++;
         if (hasBodyToken && tagDepth === 1) sawNewlineAfterToken = true;
         continue;
       }
+      hasBodyToken = true;
+      sawNewlineAfterToken = false;
+      k += 2;
+      continue;
     }
     // Skip `/* ... */` block comments when properly closed
     if (ch === 47 && k + 1 < len && src.charCodeAt(k + 1) === 42) {
@@ -1111,6 +1160,19 @@ function isTsGenericTypeParams(src, ltPos, options = {}) {
       continue;
     }
     if (ch === 47 && r + 1 < len && (src.charCodeAt(r + 1) === 47 || src.charCodeAt(r + 1) === 42)) {
+      if (
+        src.charCodeAt(r + 1) === 47 &&
+        angleDepth === 0 &&
+        parenDepth === 0 &&
+        braceDepth === 0 &&
+        bracketDepth === 0 &&
+        hasJsxCloseTagOnCurrentLine(src, r + 2, singleIdent)
+      ) {
+        hasBodyToken = true;
+        sawNewlineAfterToken = false;
+        r += 2;
+        continue;
+      }
       const nextR = skipWsAndComments(src, r);
       if (src.slice(r, nextR).includes('\n') && hasBodyToken && angleDepth === 0 && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
         sawNewlineAfterToken = true;

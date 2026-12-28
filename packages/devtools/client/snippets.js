@@ -125,7 +125,7 @@ export function buildResolvedUrl({ fullPath, params = {}, query = {}, origin = '
         pos += 1;
       }
       const suffix = seg.slice(pos).replace(/\\:/g, ':');
-      const rawVal = params[name];
+      const rawVal = params && Object.prototype.hasOwnProperty.call(params, name) ? params[name] : undefined;
       if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') {
         if (isOptional && !suffix) {
           continue;
@@ -149,7 +149,7 @@ export function buildResolvedUrl({ fullPath, params = {}, query = {}, origin = '
         pos += 1;
       }
       const suffix = seg.slice(pos).replace(/\\:/g, ':');
-      const rawVal = params[name];
+      const rawVal = params && Object.prototype.hasOwnProperty.call(params, name) ? params[name] : undefined;
       if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') {
         if (isOptional && !suffix) {
           continue;

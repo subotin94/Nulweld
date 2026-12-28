@@ -292,6 +292,8 @@ export function createRouter({
   let lastSyncedHead = null;
   /** @type {any} */
   let lastSyncedState = null;
+  /** @type {(() => any) | null} */
+  let resolveInstalledHead = null;
 
   // In-memory history stack (used in memory mode / SSR / Node tests)
   /** @type {string[]} */
@@ -636,13 +638,20 @@ export function createRouter({
   }
 
   /**
-   * Sync route head only if `(headPlugin, state)` has not already been synced.
+   * Sync route head only if `(headPlugin, state)` has not already been synced
+   * (or whenever `forceDynamic` is set and the active route has a dynamic function head).
    * @param {any} headPlugin
    * @param {any} state
+   * @param {boolean} [forceDynamic=false]
    */
-  function syncRouteHeadIfNeeded(headPlugin, state) {
+  function syncRouteHeadIfNeeded(headPlugin, state, forceDynamic = false) {
     if (!headPlugin || !state || state.loading === true) return;
-    if (headPlugin === lastSyncedHead && state === lastSyncedState) return;
+    if (headPlugin === lastSyncedHead && state === lastSyncedState) {
+      if (forceDynamic && hasDynamicRouteHead(state)) {
+        syncRouteHead(headPlugin, state);
+      }
+      return;
+    }
     syncRouteHead(headPlugin, state);
   }
 
@@ -769,7 +778,15 @@ export function createRouter({
           router,
         };
         tasks.push(
-          Promise.all(loaders.map((r) => Promise.resolve(r.loader(ctx)))).then((results) => {
+          Promise.all(
+            loaders.map((r) => {
+              try {
+                return Promise.resolve(r.loader(ctx));
+              } catch (syncErr) {
+                return Promise.reject(syncErr);
+              }
+            })
+          ).then((results) => {
             if (results.length === 1) {
               data = results[0];
             } else {
@@ -811,6 +828,9 @@ export function createRouter({
       return await commitCurrentState(doneState, myNavId, !isInitial);
     } catch (err) {
       if (myNavId !== navId) return current.peek();
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
 
       const errState = buildState(resolved, {
         component,
@@ -1112,7 +1132,8 @@ export function createRouter({
     isReady,
     /** @internal */
     _syncHead(headPlugin) {
-      syncRouteHeadIfNeeded(headPlugin, current.peek());
+      const hp = headPlugin || (resolveInstalledHead ? resolveInstalledHead() : null);
+      syncRouteHeadIfNeeded(hp, current.peek(), true);
     },
     /**
      * Install the router plugin into a Nulweld app instance.
@@ -1123,6 +1144,7 @@ export function createRouter({
       app._router = router;
 
       const resolveAppHead = () => app._head || (app.context ? app.context.get(HEAD_TOKEN) : null);
+      resolveInstalledHead = resolveAppHead;
 
       /** @type {(() => void) | null} */
       let disposeHeadEffect = null;

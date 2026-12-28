@@ -73,16 +73,17 @@ export function h(type, props, ...rawChildren) {
   const normalizedProps = props ? { ...props } : {};
   const key = normalizedProps.key !== undefined && normalizedProps.key !== null ? normalizedProps.key : null;
   const ref = normalizedProps.ref !== undefined ? normalizedProps.ref : null;
-  const derefSignals =
-    !(typeof type === 'function' && !/** @type {any} */ (type)._contextId) &&
-    type !== ERROR_BOUNDARY_TYPE;
+  const isCustomComponent = typeof type === 'function' && !/** @type {any} */ (type)._contextId;
+  const derefSignals = !isCustomComponent && type !== ERROR_BOUNDARY_TYPE;
 
   /** @type {any[]} */
   const flatChildren = [];
   if (rawChildren.length > 0) {
-    flattenChildren(rawChildren, flatChildren, derefSignals);
     normalizedProps.children = rawChildren.length === 1 ? rawChildren[0] : rawChildren;
-  } else if (normalizedProps.children !== undefined) {
+    if (!isCustomComponent) {
+      flattenChildren(rawChildren, flatChildren, derefSignals);
+    }
+  } else if (!isCustomComponent && normalizedProps.children !== undefined) {
     const existing = Array.isArray(normalizedProps.children)
       ? normalizedProps.children
       : [normalizedProps.children];

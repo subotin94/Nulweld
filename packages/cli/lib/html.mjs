@@ -6,7 +6,7 @@
 
 import { HMR_CLIENT_SCRIPT } from './constants.mjs';
 
-export const IMPORTMAP_TAG_RE = /<script\b([^>]*\btype\s*=\s*(?:["']importmap["']|importmap\b)[^>]*)>([\s\S]*?)<\/script(?=[\s/>])[^>]*>/i;
+export const IMPORTMAP_TAG_RE = /<script\b([^>]*\btype\s*=\s*(?:["']importmap["']|importmap\b)[^>]*)>([\s\S]*?)<\/script(?=[\t\n\f\r />])[^>]*>/i;
 
 const HMR_SENTINEL_RE = /<script\b[^>]*\bid\s*=\s*(?:["']__nulweld_hmr_client["']|__nulweld_hmr_client\b)/i;
 
@@ -53,10 +53,25 @@ export function scanHtmlTags(html) {
     const lt = html.indexOf('<', i);
     if (lt === -1) break;
 
-    // HTML comment `<!-- ... -->`
+    // HTML5 comment `<!-- ... -->` (including abrupt-closing `<!-->`, `<!--->`, and `--!>` end)
     if (html.startsWith('<!--', lt)) {
-      const endComment = html.indexOf('-->', lt + 4);
-      i = endComment === -1 ? len : endComment + 3;
+      if (html.startsWith('<!-->', lt)) {
+        i = lt + 5;
+        continue;
+      }
+      if (html.startsWith('<!--->', lt)) {
+        i = lt + 6;
+        continue;
+      }
+      const endNormal = html.indexOf('-->', lt + 4);
+      const endBang = html.indexOf('--!>', lt + 4);
+      if (endNormal === -1 && endBang === -1) {
+        i = len;
+      } else if (endBang === -1 || (endNormal !== -1 && endNormal < endBang)) {
+        i = endNormal + 3;
+      } else {
+        i = endBang + 4;
+      }
       continue;
     }
 
@@ -69,14 +84,13 @@ export function scanHtmlTags(html) {
     }
 
     const isClose = nextChar === '/';
-    let nameStart = lt + (isClose ? 2 : 1);
-    while (nameStart < len && /\s/.test(html[nameStart])) nameStart++;
-    let nameEnd = nameStart;
-    while (nameEnd < len && /[a-zA-Z0-9:_-]/.test(html[nameEnd])) nameEnd++;
-    if (nameEnd === nameStart) {
+    const nameStart = lt + (isClose ? 2 : 1);
+    if (nameStart >= len || !/[a-zA-Z]/.test(html[nameStart])) {
       i = lt + 1;
       continue;
     }
+    let nameEnd = nameStart + 1;
+    while (nameEnd < len && /[a-zA-Z0-9:_-]/.test(html[nameEnd])) nameEnd++;
     const name = html.slice(nameStart, nameEnd).toLowerCase();
 
     // Find closing `>` respecting quoted attribute values
@@ -98,7 +112,10 @@ export function scanHtmlTags(html) {
     const rawAttrs = isClose ? '' : html.slice(nameEnd, p);
 
     if (!isClose && (name === 'script' || name === 'style')) {
-      const closeRe = name === 'script' ? /<\/script(?=[\s/>])[^>]*>/gi : /<\/style(?=[\s/>])[^>]*>/gi;
+      const closeRe =
+        name === 'script'
+          ? /<\/script(?=[\t\n\f\r />])[^>]*>/gi
+          : /<\/style(?=[\t\n\f\r />])[^>]*>/gi;
       closeRe.lastIndex = tagEnd;
       const closeMatch = closeRe.exec(html);
       const bodyEnd = closeMatch ? closeMatch.index : len;

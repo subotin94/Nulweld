@@ -5,6 +5,14 @@
  * `calc()` / `color-mix()` spacing, and `/*!` license comments.
  */
 
+import {
+  decodeIdentUnicodeEscapeAt,
+  isIdentPartCode,
+  isIdentPartCodePoint,
+  isIdentStartCode,
+  isIdentStartCodePoint,
+} from './lexer.mjs';
+
 /**
  * Safely minify compiled CSS while preserving strings, `calc()`, `color-mix()`,
  * media query operators (`and (`, `or (`, `not (`), and `/*!` license comments.
@@ -215,6 +223,12 @@ const REGEX_PREV_KEYWORDS = new Set([
   'return', 'throw', 'case', 'default', 'delete', 'void', 'typeof', 'yield', 'await', 'in', 'instanceof', 'new', 'else', 'do',
 ]);
 
+const EXPR_BEFORE_FN_CLASS_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'in', 'typeof', 'void', 'delete', 'new', 'await', 'yield', 'instanceof',
+]);
+
+const NON_BODY_PREV_PUNCT = new Set([':', '|', '&', '<', ',', '=', '=>', '?']);
+
 const CONTROL_PAREN_WORDS = new Set(['if', 'while', 'for', 'with']);
 
 const MULTI_PUNCTS = [
@@ -223,56 +237,60 @@ const MULTI_PUNCTS = [
   '<<', '>>', '**', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=',
 ];
 
-const ID_START_RE = /^[\p{ID_Start}$_]/u;
-const ID_CONTINUE_RE = /^[\p{ID_Continue}$\u200C\u200D]/u;
-
 /**
- * Return UTF-16 code unit length (1 or 2) if `str` at `idx` starts a JS identifier, else 0.
+ * Return UTF-16 code unit length if `str` at `idx` starts a JS identifier (including `\uXXXX` / `\u{X...}` escapes), else 0.
  * @param {string} str
  * @param {number} idx
  * @returns {number}
  */
 function identStartLenAt(str, idx) {
   const code = str.charCodeAt(idx);
-  if (
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    code === 95 ||
-    code === 36
-  ) {
+  if (isIdentStartCode(code)) {
     return 1;
+  }
+  if (code === 92 && str[idx + 1] === 'u') {
+    const esc = decodeIdentUnicodeEscapeAt(str, idx);
+    if (esc && isIdentStartCodePoint(esc.cp)) {
+      return esc.nextIndex - idx;
+    }
+    return 0;
   }
   if (code < 128) return 0;
   const cp = str.codePointAt(idx);
   if (cp === undefined) return 0;
-  return ID_START_RE.test(String.fromCodePoint(cp)) ? (cp > 0xffff ? 2 : 1) : 0;
+  return isIdentStartCodePoint(cp) ? (cp > 0xffff ? 2 : 1) : 0;
 }
 
 /**
- * Return UTF-16 code unit length (1 or 2) if `str` at `idx` continues a JS identifier, else 0.
+ * Return UTF-16 code unit length if `str` at `idx` continues a JS identifier (including `\uXXXX` / `\u{X...}` escapes), else 0.
  * @param {string} str
  * @param {number} idx
  * @returns {number}
  */
 function identContinueLenAt(str, idx) {
   const code = str.charCodeAt(idx);
-  if (
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    (code >= 48 && code <= 57) ||
-    code === 95 ||
-    code === 36
-  ) {
+  if (isIdentPartCode(code)) {
     return 1;
+  }
+  if (code === 92 && str[idx + 1] === 'u') {
+    const esc = decodeIdentUnicodeEscapeAt(str, idx);
+    if (esc && isIdentPartCodePoint(esc.cp)) {
+      return esc.nextIndex - idx;
+    }
+    return 0;
   }
   if (code < 128) return 0;
   const cp = str.codePointAt(idx);
   if (cp === undefined) return 0;
-  return ID_CONTINUE_RE.test(String.fromCodePoint(cp)) ? (cp > 0xffff ? 2 : 1) : 0;
+  return isIdentPartCodePoint(cp) ? (cp > 0xffff ? 2 : 1) : 0;
 }
 
 /**
- * @param {{ type: string, value: string, parenWasControl?: boolean, braceWasBlock?: boolean, isPostfixBang?: boolean, isPropAccess?: boolean, isForOfKeyword?: boolean } | null} prevToken
+ * @typedef {{ type: string, value: string, parenWasControl?: boolean, braceWasBlock?: boolean, isPostfixBang?: boolean, isPropAccess?: boolean, isForOfKeyword?: boolean, isStatementColon?: boolean }} MinifyToken
+ */
+
+/**
+ * @param {MinifyToken | null} prevToken
  * @returns {boolean}
  */
 function isForOfLhsPrev(prevToken) {
@@ -284,8 +302,41 @@ function isForOfLhsPrev(prevToken) {
 }
 
 /**
- * @typedef {{ kind: 'root' | '(' | '[' | '{', isBlock: boolean, isControl: boolean, isForHeader: boolean, sawSemi: boolean, ternaryDepth: number }} DelimFrame
+ * @typedef {{ kind: 'root' | '(' | '[' | '{', isBlock: boolean, closeIsBlock: boolean, isControl: boolean, isForHeader: boolean, sawSemi: boolean, ternaryDepth: number, pendingHeader: { kind: 'function' | 'class', sawParen: boolean } | null }} DelimFrame
  */
+
+/**
+ * @param {MinifyToken | null} prevTok
+ * @param {boolean} stopAtTemplateBrace
+ * @param {DelimFrame} topFrame
+ * @returns {boolean}
+ */
+function isExprBeforeFnOrClass(prevTok, stopAtTemplateBrace, topFrame) {
+  if (!prevTok) return Boolean(stopAtTemplateBrace);
+  if (prevTok.type === 'punct') {
+    if (prevTok.value === ';' || prevTok.value === '}' || prevTok.value === '{' || prevTok.value === ')') {
+      return false;
+    }
+    if (prevTok.value === ',') {
+      return !(topFrame.kind === '{' && !topFrame.isBlock);
+    }
+    if (prevTok.value === ':') {
+      return !prevTok.isStatementColon;
+    }
+    if (prevTok.value === '!' && prevTok.isPostfixBang) {
+      return false;
+    }
+    if (prevTok.value === '/') {
+      return true;
+    }
+    return REGEX_BEFORE_PUNCT.has(prevTok.value);
+  }
+  if (prevTok.type === 'ident') {
+    if (prevTok.isPropAccess) return false;
+    return Boolean(prevTok.isForOfKeyword) || EXPR_BEFORE_FN_CLASS_KEYWORDS.has(prevTok.value);
+  }
+  return false;
+}
 
 /**
  * @param {DelimFrame[]} stack
@@ -384,9 +435,19 @@ export function minifyJs(source) {
     let braceDepth = 0;
     /** @type {DelimFrame[]} */
     const delimStack = [
-      { kind: 'root', isBlock: !stopAtTemplateBrace, isControl: false, isForHeader: false, sawSemi: false, ternaryDepth: 0 },
+      {
+        kind: 'root',
+        isBlock: !stopAtTemplateBrace,
+        closeIsBlock: !stopAtTemplateBrace,
+        isControl: false,
+        isForHeader: false,
+        sawSemi: false,
+        ternaryDepth: 0,
+        pendingHeader: null,
+      },
     ];
     let prevWasFor = false;
+    let prevAsyncExprStart = false;
     let sawLineBreak = false;
 
     while (i < len) {
@@ -492,6 +553,7 @@ export function minifyJs(source) {
         out += source.slice(start, i);
         lastTok = { type: 'string', value: q };
         prevWasFor = false;
+        prevAsyncExprStart = false;
         atLineStart = false;
         continue;
       }
@@ -499,6 +561,7 @@ export function minifyJs(source) {
       // Template literals
       if (ch === '`') {
         prevWasFor = false;
+        prevAsyncExprStart = false;
         scanTemplateLiteral();
         continue;
       }
@@ -527,6 +590,7 @@ export function minifyJs(source) {
         out += source.slice(start, i);
         lastTok = { type: 'regex', value: '/' };
         prevWasFor = false;
+        prevAsyncExprStart = false;
         atLineStart = false;
         continue;
       }
@@ -545,7 +609,7 @@ export function minifyJs(source) {
         }
       }
 
-      // Identifiers (ASCII + full Unicode ID_Start / ID_Continue)
+      // Identifiers (ASCII + full Unicode ID_Start / ID_Continue + `\uXXXX` / `\u{X...}` escapes)
       const idStartLen = identStartLenAt(source, i);
       if (idStartLen > 0) {
         const start = i;
@@ -572,6 +636,25 @@ export function minifyJs(source) {
         } else {
           prevWasFor = false;
         }
+        if (!isPropAccess && word === 'async') {
+          prevAsyncExprStart = isExprBeforeFnOrClass(lastTok, stopAtTemplateBrace, topFrame);
+        } else if (!isPropAccess && word === 'function') {
+          const isFnExpr =
+            lastTok?.type === 'ident' && !lastTok.isPropAccess && lastTok.value === 'async' && !hadLineBreak
+              ? prevAsyncExprStart
+              : isExprBeforeFnOrClass(lastTok, stopAtTemplateBrace, topFrame);
+          if (isFnExpr) {
+            topFrame.pendingHeader = { kind: 'function', sawParen: false };
+          }
+          prevAsyncExprStart = false;
+        } else if (!isPropAccess && word === 'class') {
+          if (isExprBeforeFnOrClass(lastTok, stopAtTemplateBrace, topFrame)) {
+            topFrame.pendingHeader = { kind: 'class', sawParen: false };
+          }
+          prevAsyncExprStart = false;
+        } else {
+          prevAsyncExprStart = false;
+        }
         lastTok = { type: 'ident', value: word, isPropAccess, isForOfKeyword };
         atLineStart = false;
         continue;
@@ -585,6 +668,7 @@ export function minifyJs(source) {
         out += num;
         lastTok = { type: 'num', value: num };
         prevWasFor = false;
+        prevAsyncExprStart = false;
         atLineStart = false;
         continue;
       }
@@ -592,8 +676,13 @@ export function minifyJs(source) {
       // Multi-character punctuators (`?.`, `=>`, `++`, `--`, `...`, etc.)
       let matchedMulti = '';
       for (let m = 0; m < MULTI_PUNCTS.length; m++) {
-        if (source.startsWith(MULTI_PUNCTS[m], i)) {
-          matchedMulti = MULTI_PUNCTS[m];
+        const cand = MULTI_PUNCTS[m];
+        if (source.startsWith(cand, i)) {
+          // ECMAScript §12.7: `?.` followed by a DecimalDigit is ternary `?` + numeric `.5`, not optional chaining
+          if (cand === '?.' && i + 2 < len && source[i + 2] >= '0' && source[i + 2] <= '9') {
+            continue;
+          }
+          matchedMulti = cand;
           break;
         }
       }
@@ -601,12 +690,14 @@ export function minifyJs(source) {
         out += matchedMulti;
         lastTok = { type: 'punct', value: matchedMulti };
         prevWasFor = false;
+        prevAsyncExprStart = false;
         atLineStart = false;
         i += matchedMulti.length;
         continue;
       }
 
       out += ch;
+      prevAsyncExprStart = false;
       if (ch === '(') {
         const isControl =
           prevWasFor ||
@@ -614,25 +705,33 @@ export function minifyJs(source) {
         delimStack.push({
           kind: '(',
           isBlock: false,
+          closeIsBlock: false,
           isControl,
           isForHeader: prevWasFor,
           sawSemi: false,
           ternaryDepth: 0,
+          pendingHeader: null,
         });
         prevWasFor = false;
         lastTok = { type: 'punct', value: '(' };
       } else if (ch === ')') {
         const frame = popDelim(delimStack, '(');
+        const parentFrame = delimStack[delimStack.length - 1];
+        if (parentFrame?.pendingHeader?.kind === 'function' && !parentFrame.pendingHeader.sawParen) {
+          parentFrame.pendingHeader.sawParen = true;
+        }
         prevWasFor = false;
         lastTok = { type: 'punct', value: ')', parenWasControl: Boolean(frame?.isControl) };
       } else if (ch === '[') {
         delimStack.push({
           kind: '[',
           isBlock: false,
+          closeIsBlock: false,
           isControl: false,
           isForHeader: false,
           sawSemi: false,
           ternaryDepth: 0,
+          pendingHeader: null,
         });
         prevWasFor = false;
         lastTok = { type: 'punct', value: '[' };
@@ -642,6 +741,18 @@ export function minifyJs(source) {
         lastTok = { type: 'punct', value: ']' };
       } else if (ch === '{') {
         const topFrame = delimStack[delimStack.length - 1];
+        let isExprBody = false;
+        const ph = topFrame.pendingHeader;
+        if (ph) {
+          const prevIsNonBodyPunct = lastTok?.type === 'punct' && NON_BODY_PREV_PUNCT.has(lastTok.value);
+          if (ph.kind === 'function' && ph.sawParen && !prevIsNonBodyPunct) {
+            isExprBody = true;
+            topFrame.pendingHeader = null;
+          } else if (ph.kind === 'class' && !prevIsNonBodyPunct) {
+            isExprBody = true;
+            topFrame.pendingHeader = null;
+          }
+        }
         const isBlock =
           (!lastTok && !stopAtTemplateBrace) ||
           (lastTok &&
@@ -660,17 +771,19 @@ export function minifyJs(source) {
               (!lastTok.isForOfKeyword && !REGEX_PREV_KEYWORDS.has(lastTok.value))));
         delimStack.push({
           kind: '{',
-          isBlock: Boolean(isBlock),
+          isBlock: isExprBody ? true : Boolean(isBlock),
+          closeIsBlock: isExprBody ? false : Boolean(isBlock),
           isControl: false,
           isForHeader: false,
           sawSemi: false,
           ternaryDepth: 0,
+          pendingHeader: null,
         });
         prevWasFor = false;
         lastTok = { type: 'punct', value: '{' };
       } else if (ch === '}') {
         const frame = popDelim(delimStack, '{');
-        const braceWasBlock = frame ? frame.isBlock : true;
+        const braceWasBlock = frame ? frame.closeIsBlock : true;
         prevWasFor = false;
         lastTok = { type: 'punct', value: '}', braceWasBlock };
       } else if (ch === '?') {
@@ -679,6 +792,15 @@ export function minifyJs(source) {
         lastTok = { type: 'punct', value: '?' };
       } else if (ch === ':') {
         const topFrame = delimStack[delimStack.length - 1];
+        if (
+          topFrame.pendingHeader &&
+          lastTok?.type === 'ident' &&
+          !lastTok.isPropAccess &&
+          ((topFrame.pendingHeader.kind === 'class' && lastTok.value === 'class') ||
+            (topFrame.pendingHeader.kind === 'function' && !topFrame.pendingHeader.sawParen && lastTok.value === 'function'))
+        ) {
+          topFrame.pendingHeader = null;
+        }
         let isStatementColon = false;
         if (topFrame.ternaryDepth > 0) {
           topFrame.ternaryDepth--;
@@ -692,12 +814,22 @@ export function minifyJs(source) {
         prevWasFor = false;
         lastTok = { type: 'punct', value: '!', isPostfixBang };
       } else {
+        const topFrame = delimStack[delimStack.length - 1];
         if (ch === ';') {
-          const topFrame = delimStack[delimStack.length - 1];
           topFrame.ternaryDepth = 0;
+          topFrame.pendingHeader = null;
           if (topFrame.kind === '(' && topFrame.isForHeader) {
             topFrame.sawSemi = true;
           }
+        } else if (
+          ch === ',' &&
+          topFrame.pendingHeader &&
+          lastTok?.type === 'ident' &&
+          !lastTok.isPropAccess &&
+          ((topFrame.pendingHeader.kind === 'class' && lastTok.value === 'class') ||
+            (topFrame.pendingHeader.kind === 'function' && !topFrame.pendingHeader.sawParen && lastTok.value === 'function'))
+        ) {
+          topFrame.pendingHeader = null;
         }
         prevWasFor = false;
         lastTok = { type: 'punct', value: ch };

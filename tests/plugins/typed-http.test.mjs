@@ -595,4 +595,63 @@ describe('@nulweld/http — createTypedClient() typed full-stack RPC client', ()
       /export type RouteDescriptorInput =[\s\S]*?headers\?: Record<string, string \| undefined \| null> \| Headers;/,
     );
   });
+
+  it('H-3: rejects scheme-prefixed relative route paths in interpolatePath and createTypedClient while preserving absolute https:// templates', async () => {
+    const schemeRelativePaths = [
+      'http:evil.com/steal',
+      'http:/evil.com/steal',
+      'http:\\evil.com/steal',
+      'https:evil.com/steal',
+      '  HTTP:evil.com/steal',
+      'javascript:alert(1)',
+      'ftp:evil.com/file',
+    ];
+    for (const bad of schemeRelativePaths) {
+      assert.throws(
+        () => interpolatePath(bad, {}),
+        /Protocol-relative/i,
+        `interpolatePath must reject scheme-prefixed relative path ${JSON.stringify(bad)}`,
+      );
+    }
+    assert.throws(() => interpolatePath('http:evil.com/:id', { id: '42' }), /Protocol-relative/i);
+    assert.throws(() => interpolatePath(':opt?/http:evil.com', {}), /Protocol-relative/i);
+
+    const seen = [];
+    const mockFetch = async (url, init) => {
+      seen.push({ url, method: init.method, headers: init.headers });
+      return makeJsonResponse({ ok: true });
+    };
+
+    const api = createTypedClient({
+      baseUrl: '',
+      headers: { Authorization: 'Bearer secret' },
+      fetch: mockFetch,
+      routes: {
+        badNoSlash: { method: 'GET', path: 'http:evil.com/steal' },
+        badOneSlash: { method: 'GET', path: 'http:/evil.com/steal' },
+        badBackslash: { method: 'GET', path: 'http:\\evil.com/steal' },
+        badOptional: { method: 'GET', path: ':opt?/http:evil.com/steal' },
+        absOk: { method: 'GET', path: 'https://partner.example.test/orders/:id' },
+        colonAfterSlash: { method: 'GET', path: '/orders/v1:export' },
+        relColonAfterSlash: { method: 'GET', path: 'orders/v1:export' },
+      },
+    });
+
+    assert.throws(() => api.badNoSlash(), /Protocol-relative/i);
+    assert.throws(() => api.badOneSlash(), /Protocol-relative/i);
+    assert.throws(() => api.badBackslash(), /Protocol-relative/i);
+    assert.throws(() => api.badOptional({}), /Protocol-relative/i);
+    assert.equal(seen.length, 0);
+
+    // Absolute http(s):// templates and valid paths containing colons after '/' remain supported
+    await api.absOk({ params: { id: '99' } });
+    assert.equal(seen[0].url, 'https://partner.example.test/orders/99');
+    assert.equal('Authorization' in seen[0].headers, false);
+
+    await api.colonAfterSlash();
+    assert.equal(seen[1].url, '/orders/v1:export');
+    await api.relColonAfterSlash();
+    assert.equal(seen[2].url, 'orders/v1:export');
+    assert.equal(interpolatePath('/:id', { id: 'http:evil.com' }), '/http%3Aevil.com');
+  });
 });

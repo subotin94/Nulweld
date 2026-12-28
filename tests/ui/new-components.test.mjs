@@ -1613,3 +1613,88 @@ test('NcAutocomplete: inherits field.required and coerces non-string option desc
     render(null, root);
   });
 });
+
+test('NcDatepicker: M-30 regression — empty initial value with non-zero min time (and sub-hour window) does not deadlock', async () => {
+  await withMockBrowser(({ root }) => {
+    // 1. mode="time" with sub-hour window min="09:30" max="09:45" and value=null
+    const timeVal = signal(null);
+    render(
+      h(NcDatepicker, {
+        mode: 'time',
+        value: timeVal,
+        min: '09:30',
+        max: '09:45',
+        onChange: (iso) => (timeVal.value = iso),
+      }),
+      root,
+    );
+    root.querySelector('.nc-datepicker-trigger').dispatchEvent({ type: 'click' });
+
+    // Increase hour from empty seeds into valid window (09:30)
+    root.querySelector('[aria-label="Increase hour"]').dispatchEvent({ type: 'click' });
+    assert.equal(timeVal.value, '09:30', 'Increase hour from null with min="09:30" must not deadlock');
+
+    // Reset to null -> Decrease hour seeds at max boundary (09:45)
+    timeVal.value = null;
+    root.querySelector('[aria-label="Decrease hour"]').dispatchEvent({ type: 'click' });
+    assert.equal(timeVal.value, '09:45');
+
+    // Reset to null -> Increase minute seeds into valid window (09:30)
+    timeVal.value = null;
+    root.querySelector('[aria-label="Increase minute"]').dispatchEvent({ type: 'click' });
+    assert.equal(timeVal.value, '09:30');
+
+    // Reset to null -> typing boundary hour "09" clamps untouched minute to 30 -> "09:30"
+    timeVal.value = null;
+    const hourInput = root.querySelector('[aria-label="Hour"]');
+    hourInput.value = '09';
+    hourInput.dispatchEvent({ type: 'change', target: hourInput });
+    assert.equal(timeVal.value, '09:30', 'Typing boundary hour 09 from null must clamp minute to min (09:30)');
+
+    // Reset to null -> typing valid minute "40" seeds untouched hour to 09 -> "09:40"
+    timeVal.value = null;
+    const minInput = root.querySelector('[aria-label="Minute"]');
+    minInput.value = '40';
+    minInput.dispatchEvent({ type: 'change', target: minInput });
+    assert.equal(timeVal.value, '09:40', 'Typing valid minute 40 from null must seed hour from minDate (09:40)');
+
+    // Reset to null -> typing impossible hour "08" or impossible minute "50" is still rejected
+    timeVal.value = null;
+    hourInput.value = '08';
+    hourInput.dispatchEvent({ type: 'change', target: hourInput });
+    assert.equal(timeVal.value, null);
+    minInput.value = '50';
+    minInput.dispatchEvent({ type: 'change', target: minInput });
+    assert.equal(timeVal.value, null);
+    render(null, root);
+
+    // 2. mode="datetime" with empty initial value and future min/max time window
+    const dtVal = signal(null);
+    render(
+      h(NcDatepicker, {
+        mode: 'datetime',
+        value: dtVal,
+        min: '2099-05-10T09:30',
+        max: '2099-05-10T09:45',
+        onChange: (iso) => (dtVal.value = iso),
+      }),
+      root,
+    );
+    root.querySelector('.nc-datepicker-trigger').dispatchEvent({ type: 'click' });
+    root.querySelector('[aria-label="Increase hour"]').dispatchEvent({ type: 'click' });
+    assert.equal(dtVal.value, '2099-05-10T09:30');
+
+    dtVal.value = null;
+    const dtHour = root.querySelector('[aria-label="Hour"]');
+    dtHour.value = '09';
+    dtHour.dispatchEvent({ type: 'change', target: dtHour });
+    assert.equal(dtVal.value, '2099-05-10T09:30');
+
+    dtVal.value = null;
+    const dtMin = root.querySelector('[aria-label="Minute"]');
+    dtMin.value = '40';
+    dtMin.dispatchEvent({ type: 'change', target: dtMin });
+    assert.equal(dtVal.value, '2099-05-10T09:40');
+    render(null, root);
+  });
+});

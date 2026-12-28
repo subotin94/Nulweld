@@ -694,4 +694,64 @@ describe('signals — fine-grained reactivity', () => {
     assert.equal(base._subs.size, 0);
     assert.equal(a._subs.size, 0);
   });
+
+  it('M-4: re-runs effect() and ReactiveScopeNode after breaking a dynamic computed() cycle even when computed recovers to its pre-cycle value', () => {
+    const toggle = signal(false);
+    const a = computed(() => (toggle.value ? b.value : 1));
+    const b = computed(() => a.value);
+
+    // 1. EffectNode recovers when computed returns to exact pre-cycle value (1)
+    const seen = [];
+    let cleanups = 0;
+    const dispose = effect(() => {
+      seen.push(a.value);
+      return () => {
+        cleanups++;
+      };
+    });
+    assert.deepEqual(seen, [1]);
+    assert.equal(cleanups, 0);
+
+    assert.throws(() => {
+      toggle.value = true;
+    }, /Cycle detected/);
+    assert.equal(cleanups, 1, 'effect cleanup ran before failing execution');
+
+    // Break cycle back to exact pre-cycle value 1 -> effect MUST re-run!
+    toggle.value = false;
+    assert.deepEqual(seen, [1, 1], 'effect must re-run when computed recovers to its pre-cycle value');
+
+    dispose();
+    assert.equal(cleanups, 2, 're-run effect must register a fresh cleanup invoked on dispose');
+    assert.equal(toggle._subs.size, 0);
+    assert.equal(a._subs.size, 0);
+
+    // 2. ReactiveScopeNode recovers when computed returns to exact pre-cycle value (42)
+    const toggle2 = signal(false);
+    const a2 = computed(() => (toggle2.value ? b2.value : 42));
+    const b2 = computed(() => a2.value);
+    const observed = [];
+    const scope2 = createReactiveScope(() => {
+      scope2.run(() => {
+        observed.push(a2.value);
+      });
+    }, 1);
+
+    scope2.run(() => {
+      observed.push(a2.value);
+    });
+    assert.deepEqual(observed, [42]);
+
+    assert.throws(() => {
+      toggle2.value = true;
+    }, /Cycle detected/);
+    assert.deepEqual(observed, [42]);
+
+    toggle2.value = false;
+    assert.deepEqual(observed, [42, 42], 'ReactiveScopeNode must re-run when computed recovers to its pre-cycle value');
+
+    scope2.dispose();
+    assert.equal(toggle2._subs.size, 0);
+    assert.equal(a2._subs.size, 0);
+  });
 });

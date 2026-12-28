@@ -476,6 +476,9 @@ export function computeCachingSha2Auth(password, scramble) {
  * @returns {Buffer}
  */
 export function encryptCachingSha2Password(password, scramble, publicKeyPem) {
+  if (typeof password !== 'string' || password.includes('\0')) {
+    throw new TypeError('MySQL password must not contain NUL bytes');
+  }
   if (!Buffer.isBuffer(scramble) || scramble.length === 0) {
     throw new Error('MySQL authentication scramble must not be empty');
   }
@@ -1522,6 +1525,9 @@ class MysqlWireClient extends EventEmitter {
                   { errno: 1045, sqlState: '28000', code: 'ER_ACCESS_DENIED_ERROR' }
                 );
               }
+              if (typeof this.config.password === 'string' && this.config.password.includes('\0')) {
+                throw new TypeError('MySQL password must not contain NUL bytes');
+              }
               const plainPwd = Buffer.concat([Buffer.from(this.config.password, 'utf8'), Buffer.from([0x00])]);
               nextSeq = this._writePacket(plainPwd, nextSeq);
               continue;
@@ -2291,6 +2297,18 @@ class MysqlWireClient extends EventEmitter {
         if (!this.deprecateEof) {
           const eof = await this._readPacket(prepSeq); // intermediate EOF
           prepSeq = (eof.seqId + 1) & 0xff;
+          if (eof.payload.length === 0) {
+            throw new Error('Empty MySQL EOF packet after prepared statement parameter definitions');
+          }
+          if (eof.payload[0] === 0xff) {
+            prepProtocolError = true;
+            throw parseErrPacket(eof.payload);
+          }
+          if (eof.payload[0] !== 0xfe) {
+            throw new Error(
+              `Expected MySQL EOF packet (0xfe) after parameter definitions, got 0x${eof.payload[0].toString(16)}`
+            );
+          }
         }
       }
 
@@ -2303,6 +2321,18 @@ class MysqlWireClient extends EventEmitter {
         if (!this.deprecateEof) {
           const eof = await this._readPacket(prepSeq); // intermediate EOF
           prepSeq = (eof.seqId + 1) & 0xff;
+          if (eof.payload.length === 0) {
+            throw new Error('Empty MySQL EOF packet after prepared statement column definitions');
+          }
+          if (eof.payload[0] === 0xff) {
+            prepProtocolError = true;
+            throw parseErrPacket(eof.payload);
+          }
+          if (eof.payload[0] !== 0xfe) {
+            throw new Error(
+              `Expected MySQL EOF packet (0xfe) after column definitions, got 0x${eof.payload[0].toString(16)}`
+            );
+          }
         }
       }
     } catch (err) {
@@ -2657,7 +2687,22 @@ export class MysqlDriver {
     for (let i = 0; i < needed; i++) {
       creations.push(this._createAndPoolIdle());
     }
-    await Promise.all(creations);
+    const results = await Promise.allSettled(creations);
+    const firstFailure = results.find((r) => r.status === 'rejected');
+    if (firstFailure) {
+      if (!this._connected) {
+        for (const entry of this._idle) {
+          if (entry.timer) clearTimeout(entry.timer);
+        }
+        this._idle = [];
+        for (const client of Array.from(this._allClients)) {
+          this._allClients.delete(client);
+          this._quitTracked(client);
+        }
+        await Promise.allSettled(Array.from(this._closingPromises));
+      }
+      throw firstFailure.reason;
+    }
     this._connected = true;
   }
 

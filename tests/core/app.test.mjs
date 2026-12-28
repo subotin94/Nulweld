@@ -738,4 +738,107 @@ describe('app — microkernel DI, plugin lifecycle, and idempotent style adoptio
     assert.equal(sigDef._subs.size, 0);
     app2.unmount();
   });
+
+  it('M-3: failed same-container app.mount() tears down live VDOM tree, drains afterViewCleanups, and resets afterViewActive', () => {
+    const doc = new MockDocument();
+    const container1 = doc.createElement('div');
+    const container2 = doc.createElement('div');
+    doc.body.appendChild(container1);
+    doc.body.appendChild(container2);
+
+    const liveSig = signal('v1');
+    let shouldFail = false;
+    let compDestroyed = 0;
+    let viewMounts = 0;
+    let viewCleanups = 0;
+
+    function Root() {
+      if (shouldFail) {
+        throw new Error('remount-same-container-boom');
+      }
+      onDestroy(() => {
+        compDestroyed++;
+      });
+      return h('span', null, liveSig.value);
+    }
+
+    const app = createApp(Root).onMount(() => {
+      viewMounts++;
+      return () => {
+        viewCleanups++;
+      };
+    });
+
+    // 1. Initial mount succeeds
+    app.mount(container1);
+    assert.equal(container1.textContent, 'v1');
+    assert.equal(liveSig._subs.size, 1);
+    assert.equal(viewMounts, 1);
+    assert.equal(viewCleanups, 0);
+    assert.equal(compDestroyed, 0);
+
+    // 2. Same-container remount throws -> must tear down existing VDOM tree, clean up afterViewCleanups, and reset afterViewActive
+    shouldFail = true;
+    assert.throws(() => app.mount(container1), /remount-same-container-boom/);
+    assert.equal(compDestroyed, 1, 'existing live VDOM tree must be unmounted on failed same-container remount');
+    assert.equal(liveSig._subs.size, 0, 'existing component reactive scope must be disposed');
+    assert.equal(container1.childNodes.length, 0, 'container DOM must be cleaned up');
+    assert.equal(viewCleanups, 1, 'afterViewCleanups from prior mount must be drained');
+
+    // 3. Subsequent mount on another container MUST re-run afterViewInit/onMount hooks (afterViewActive was reset)
+    shouldFail = false;
+    app.mount(container2);
+    assert.equal(container2.textContent, 'v1');
+    assert.equal(viewMounts, 2, 'afterViewInit/onMount hooks must run again after failed same-container remount');
+    assert.equal(liveSig._subs.size, 1);
+
+    app.unmount();
+    assert.equal(compDestroyed, 2);
+    assert.equal(viewCleanups, 2);
+    assert.equal(liveSig._subs.size, 0);
+  });
+
+  it('L-2: stops invoking remaining afterViewInit hooks after an earlier hook calls app.unmount() and runs returned cleanup immediately', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    let hook0Ran = 0;
+    let hook0Cleaned = 0;
+    let hook1Ran = 0;
+    let hook1Cleaned = 0;
+    let hook2Ran = 0;
+
+    /** @type {any} */
+    let app;
+    app = createApp(() => h('div', null, 'self-unmount'))
+      .onMount(() => {
+        hook0Ran++;
+        return () => {
+          hook0Cleaned++;
+        };
+      })
+      .onMount(() => {
+        hook1Ran++;
+        app.unmount();
+        return () => {
+          hook1Cleaned++;
+        };
+      })
+      .onMount(() => {
+        hook2Ran++;
+      });
+
+    app.mount(container);
+
+    assert.equal(hook0Ran, 1);
+    assert.equal(hook0Cleaned, 1, 'earlier hook cleanup must run during app.unmount()');
+    assert.equal(hook1Ran, 1);
+    assert.equal(hook1Cleaned, 1, 'cleanup returned by unmounting hook must be invoked immediately');
+    assert.equal(hook2Ran, 0, 'remaining afterViewInit hooks must NOT run after app.unmount()');
+
+    // Subsequent unmount must not double-run hook1's cleanup
+    app.unmount();
+    assert.equal(hook1Cleaned, 1);
+  });
 });

@@ -1122,8 +1122,11 @@ export function csrf(options = {}) {
     // 2. HMAC double-submit token validation when `secret` is configured
     if (secret !== undefined) {
       const cookieToken = ctx.cookies?.[cookieName];
+      if (!cookieToken || !verifyToken(cookieToken)) {
+        throw new ForbiddenException('CSRF validation failed: invalid or missing CSRF token');
+      }
       const headerToken = ctx.request.headers.get(headerName);
-      if (cookieToken && !headerToken && !ctx._bodyParsed) {
+      if (!headerToken && !ctx._bodyParsed) {
         const contentType = (ctx.request.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
         if (
           contentType === 'application/x-www-form-urlencoded' ||
@@ -1157,10 +1160,8 @@ export function csrf(options = {}) {
       const submittedToken = headerToken || bodyToken;
 
       if (
-        !cookieToken ||
         !submittedToken ||
-        !timingSafeEqualStrings(cookieToken, submittedToken) ||
-        !verifyToken(cookieToken)
+        !timingSafeEqualStrings(cookieToken, submittedToken)
       ) {
         throw new ForbiddenException('CSRF validation failed: invalid or missing CSRF token');
       }

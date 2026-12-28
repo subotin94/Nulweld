@@ -256,7 +256,7 @@ export async function createDemoServer(options = {}) {
     return cachedCsp;
   }
 
-  const isProd = String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+  const isProd = ['production', 'prod'].includes(String(process.env.NODE_ENV || '').trim().toLowerCase());
   const disableHsts = /^(?:1|true|yes)$/i.test(String(process.env.DISABLE_HSTS || '').trim());
   const enableHsts = options.enableHsts ?? (isProd && !disableHsts);
 
@@ -388,7 +388,7 @@ export async function startDemoServer(options = {}) {
 
   const info = await app.listen({ port, host });
   const baseUrl = formatDisplayUrl(host, info.port);
-  const isProd = String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+  const isProd = ['production', 'prod'].includes(String(process.env.NODE_ENV || '').trim().toLowerCase());
 
   app.logger.info('Nulweld website listening', {
     host,

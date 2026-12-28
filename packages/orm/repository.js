@@ -42,6 +42,72 @@ function pickScopeOpts(options) {
 }
 
 /**
+ * Compares two values for a given entity column, normalizing via dialect serialization
+ * so equivalent representations (e.g. Date vs ISO string, bigint vs int, Buffer vs Uint8Array) match cleanly.
+ * @param {any} colDef
+ * @param {unknown} actual
+ * @param {unknown} expected
+ * @param {any} dialect
+ * @returns {boolean}
+ */
+function valuesMatchForColumn(colDef, actual, expected, dialect) {
+  if (Object.is(actual, expected)) return true;
+  if (actual === null || actual === undefined || expected === null || expected === undefined) {
+    return false;
+  }
+  try {
+    const serA = serializeColumnValue(colDef, actual, dialect);
+    const serE = serializeColumnValue(colDef, expected, dialect);
+    return serializePkPart(serA) === serializePkPart(serE);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Collects scope-protected columns for active non-built-in scopes (leaving built-in soft-delete unaffected)
+ * and throws `ScopeError` if `payload` explicitly attempts to reassign an equality-constrained scope column
+ * to a value conflicting with the active scope.
+ *
+ * @param {any} dataSource
+ * @param {any} entityMeta
+ * @param {Record<string, any>} payload
+ * @param {Record<string, any>} options
+ * @returns {Set<string>} DB column names to exclude from UPDATE SET
+ */
+function enforceUpdateScopeProtection(dataSource, entityMeta, payload, options) {
+  const activeScopeEntries = collectScopeWhereEntries(dataSource.scopes, entityMeta, options);
+  /** @type {Set<string>} */
+  const scopeProtectedCols = new Set();
+  const d = dataSource.dialect;
+
+  for (const sc of activeScopeEntries) {
+    if (sc.builtIn) continue;
+    const info = inspectScopeConditionColumns(sc.condition, entityMeta);
+    for (const colName of info.referencedColumns) {
+      scopeProtectedCols.add(colName);
+    }
+    for (const [colName, expectedValues] of info.eqValues.entries()) {
+      const colDef = entityMeta.getColumn(colName);
+      if (!colDef) continue;
+      if (!Object.prototype.hasOwnProperty.call(payload, colDef.propertyName)) continue;
+      const supplied = payload[colDef.propertyName];
+      if (supplied === undefined) continue;
+      for (const expected of expectedValues) {
+        if (!valuesMatchForColumn(colDef, supplied, expected, d)) {
+          throw new ScopeError(
+            sc.scopeName,
+            `Scope "${sc.scopeName}" forbids modifying scoped column "${colDef.propertyName}" on entity "${entityMeta.name}" to a conflicting value.`
+          );
+        }
+      }
+    }
+  }
+
+  return scopeProtectedCols;
+}
+
+/**
  * Strips columns marked `select: false` from a returned entity object so hidden columns
  * (e.g. `passwordHash`) never leak from `insert()`, `save()`, or `upsert()` on any dialect.
  * @param {any} entityMeta
@@ -1364,6 +1430,7 @@ export class Repository {
     }
 
     payload = applyScopeMutationHook(this.dataSource.scopes, this.metadata, 'beforeUpdate', payload, options);
+    const scopeProtectedCols = enforceUpdateScopeProtection(this.dataSource, this.metadata, payload, options);
 
     const now = new Date();
     const updatedAtCol = this.metadata.getUpdatedAtColumn();
@@ -1396,7 +1463,7 @@ export class Repository {
     let idx = 1;
 
     for (const colDef of this.metadata.getColumns()) {
-      if (colDef.primary || colDef.isCreatedAt) continue;
+      if (colDef.primary || colDef.isCreatedAt || scopeProtectedCols.has(colDef.columnName)) continue;
       if (!Object.prototype.hasOwnProperty.call(payload, colDef.propertyName)) continue;
       const val = payload[colDef.propertyName];
       if (val === undefined) continue;
@@ -1406,7 +1473,11 @@ export class Repository {
 
     if (setParts.length === 0) {
       // Nothing to update on parent table; still handle cascade relations and emit afterUpdate
-      const current = await this.findOne({ where: pkWhere, ...options });
+      const current = await this.findOne({
+        where: pkWhere,
+        withDeleted: options.withDeleted,
+        ...pickScopeOpts(options),
+      });
       if (!current) {
         throw new EntityNotFoundError(this.metadata.name, pkCriteriaPlain);
       }
@@ -1448,7 +1519,11 @@ export class Repository {
       });
       affected = res.rowCount;
       if (affected > 0) {
-        hydrated = await this.findOne({ where: pkWhere, ...options });
+        hydrated = await this.findOne({
+          where: pkWhere,
+          withDeleted: options.withDeleted,
+          ...pickScopeOpts(options),
+        });
       }
     }
 
@@ -1478,7 +1553,11 @@ export class Repository {
       }
       if (!d.supportsReturning) {
         // MySQL returns affectedRows = 0 when all updated columns already matched the stored values
-        hydrated = await this.findOne({ where: pkWhere, ...options });
+        hydrated = await this.findOne({
+          where: pkWhere,
+          withDeleted: options.withDeleted,
+          ...pickScopeOpts(options),
+        });
       } else {
         if (versionCol && expectedVersion !== null) {
           const actualVer = Number(currentRow[versionCol.columnName]);
@@ -1693,6 +1772,7 @@ export class Repository {
     }
 
     payload = applyScopeMutationHook(this.dataSource.scopes, this.metadata, 'beforeUpdate', payload, options);
+    const scopeProtectedCols = enforceUpdateScopeProtection(this.dataSource, this.metadata, payload, options);
 
     const updatedAtCol = this.metadata.getUpdatedAtColumn();
     if (updatedAtCol && payload[updatedAtCol.propertyName] === undefined) {
@@ -1724,7 +1804,7 @@ export class Repository {
     let idx = 1;
 
     for (const colDef of this.metadata.getColumns()) {
-      if (colDef.primary || colDef.isCreatedAt) continue;
+      if (colDef.primary || colDef.isCreatedAt || scopeProtectedCols.has(colDef.columnName)) continue;
       if (colDef.isVersion) {
         if (expectedVersion !== null) {
           setParts.push(`${d.quoteIdent(colDef.columnName)} = ${d.placeholder(idx++)}`);
@@ -1859,6 +1939,19 @@ export class Repository {
       let payload = toSafePlainObject(rawItem);
       payload = applyScopeMutationHook(this.dataSource.scopes, this.metadata, 'beforeInsert', payload, options);
       payload = applyScopeMutationHook(this.dataSource.scopes, this.metadata, 'beforeUpdate', payload, options);
+
+      // Snapshot caller-supplied PKs BEFORE auto-generating defaults (e.g. UUIDv7)
+      /** @type {Map<string, { colDef: any, value: unknown }>} */
+      const explicitPkValues = new Map();
+      for (const pkCol of this.metadata.getPrimaryColumns()) {
+        if (
+          Object.prototype.hasOwnProperty.call(payload, pkCol.propertyName) &&
+          payload[pkCol.propertyName] !== undefined &&
+          payload[pkCol.propertyName] !== null
+        ) {
+          explicitPkValues.set(pkCol.propertyName, { colDef: pkCol, value: payload[pkCol.propertyName] });
+        }
+      }
 
       for (const colDef of this.metadata.getColumns()) {
         if (payload[colDef.propertyName] === undefined) {
@@ -2024,11 +2117,44 @@ export class Repository {
           }
           const existing =
             hasAllConflictKeys && Object.keys(lookupWhere).length > 0
-              ? await this.findOne({ where: lookupWhere, ...options })
+              ? await this.findOne({
+                  where: lookupWhere,
+                  withDeleted: options.withDeleted,
+                  ...pickScopeOpts(options),
+                })
               : null;
           results.push(existing);
         }
       } else {
+        // On MySQL with CLIENT_FOUND_ROWS, `INSERT ... ON DUPLICATE KEY UPDATE col = col` returns
+        // affectedRows = 1 on a duplicate no-op. Check pre-existing conflict key before inserting
+        // when updateCols is empty so duplicate no-ops never spuriously emit `afterInsert`.
+        let preExistingConflict = false;
+        if (d.name === 'mysql' && updateCols.length === 0) {
+          /** @type {Record<string, any>} */
+          const preWhere = {};
+          let hasAllPreKeys = true;
+          for (const p of conflictProps) {
+            const c = this.metadata.getColumn(p);
+            const val = payload[c.propertyName];
+            if (val === undefined) {
+              hasAllPreKeys = false;
+            } else {
+              preWhere[c.propertyName] = val === null ? isNull() : eq(val);
+            }
+          }
+          if (hasAllPreKeys && Object.keys(preWhere).length > 0) {
+            const existingBefore = await this.findOne({
+              where: preWhere,
+              withDeleted: options.withDeleted,
+              ...pickScopeOpts(options),
+            });
+            if (existingBefore) {
+              preExistingConflict = true;
+            }
+          }
+        }
+
         const sql = `INSERT INTO ${tableSql} (${colNamesSql}) VALUES (${placeholdersSql}) ${conflictClause}`;
         const res = await this.manager._execStatement(sql, params, {
           entity: this.metadata.name,
@@ -2057,26 +2183,52 @@ export class Repository {
             lookupWhere[c.propertyName] = val === null ? isNull() : eq(val);
           }
         }
+        const autoIncPk = this.metadata.getPrimaryColumns().find((c) => c.autoIncrement);
+        const hasInsertId = res.insertId !== undefined && res.insertId !== 0 && res.insertId !== 0n;
         let fetched = null;
         if (hasAllConflictKeys && Object.keys(lookupWhere).length > 0) {
-          fetched = await this.findOne({ where: lookupWhere, ...options });
-        } else if (res.insertId !== undefined && res.insertId !== 0 && res.insertId !== 0n) {
-          const autoIncPk = this.metadata.getPrimaryColumns().find((c) => c.autoIncrement);
-          if (autoIncPk) {
-            const hydratedId = hydrateColumnValue(autoIncPk, res.insertId);
-            payload[autoIncPk.propertyName] = hydratedId;
-            fetched = await this.findOne({
-              where: { [autoIncPk.propertyName]: eq(hydratedId) },
-              ...options,
-            });
-          }
+          fetched = await this.findOne({
+            where: lookupWhere,
+            withDeleted: options.withDeleted,
+            ...pickScopeOpts(options),
+          });
+        } else if (hasInsertId && autoIncPk) {
+          const hydratedId = hydrateColumnValue(autoIncPk, res.insertId);
+          payload[autoIncPk.propertyName] = hydratedId;
+          fetched = await this.findOne({
+            where: { [autoIncPk.propertyName]: eq(hydratedId) },
+            withDeleted: options.withDeleted,
+            ...pickScopeOpts(options),
+          });
         }
-        if (fetched) {
-          if (res.rowCount !== 0) {
+
+        const autoIncPkUnsupplied = Boolean(autoIncPk && !explicitPkValues.has(autoIncPk.propertyName));
+        const didMutate =
+          d.name === 'mysql' && updateCols.length === 0
+            ? !preExistingConflict && res.rowCount !== 0 && (!autoIncPkUnsupplied || hasInsertId)
+            : res.rowCount !== 0;
+
+        // Under CLIENT_FOUND_ROWS, a scoped MySQL upsert whose explicit PK collided with another
+        // tenant's row can return affectedRows = 1 while post-fetch by conflictPaths matches a
+        // DIFFERENT same-tenant row. Reject mismatched explicit PKs cleanly without emitting afterInsert.
+        const hasExplicitPkMismatch =
+          d.name === 'mysql' &&
+          hasScopeConflictGuard &&
+          fetched !== null &&
+          explicitPkValues.size > 0 &&
+          Array.from(explicitPkValues.entries()).some(
+            ([pkProp, { colDef: pkCol, value: expVal }]) =>
+              !valuesMatchForColumn(pkCol, fetched[pkProp], expVal, d)
+          );
+
+        if (hasExplicitPkMismatch) {
+          results.push(null);
+        } else if (fetched) {
+          if (didMutate) {
             await this.dataSource._emitSubscriber('afterInsert', this.metadata, fetched, this.manager);
           }
           results.push(fetched);
-        } else if (activeScopeEntries.length > 0 || res.rowCount === 0) {
+        } else if (activeScopeEntries.length > 0 || !didMutate) {
           results.push(null);
         } else {
           const finalEnt = stripHiddenColumns(this.metadata, this.create(/** @type {any} */ (payload)));
@@ -2275,7 +2427,11 @@ export class Repository {
 
     let targets = null;
     if (hasSoftSubs) {
-      targets = await this.find({ where: whereObj, ...options });
+      targets = await this.find({
+        where: whereObj,
+        withDeleted: options.withDeleted,
+        ...pickScopeOpts(options),
+      });
       for (const ent of targets) {
         await this.dataSource._emitSubscriber('beforeSoftRemove', this.metadata, ent, this.manager, whereObj);
       }

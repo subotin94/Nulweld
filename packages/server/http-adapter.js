@@ -7,7 +7,210 @@
 
 import http from 'node:http';
 import https from 'node:https';
-import { Readable } from 'node:stream';
+
+/**
+ * Safely bridge a Node `IncomingMessage` or `Http2ServerRequest` into a WHATWG
+ * `ReadableStream<Uint8Array>` without `Readable.toWeb(req)`'s listener-retention crash
+ * when `request.body.cancel()` is followed by `res.end()` (which calls `req.resume()`).
+ *
+ * Guarantees:
+ * - Immediately detaches `'data'`, `'end'`, `'error'`, `'aborted'`, and `'close'`
+ *   listeners from `req` on `cancel()` or terminal stream events before pausing `req`.
+ * - Never enqueues into a closed/errored `ReadableStreamDefaultController`.
+ * - Applies downstream backpressure by pausing `req` when `controller.desiredSize <= 0`
+ *   and resuming on `pull()`.
+ * - Defers putting `req` into flowing mode until the first `pull()` so unread early
+ *   responses (`401`/`403`/`404`/`405`/`413`) avoid pumping unread bytes.
+ *
+ * @param {import('node:stream').Readable & { complete?: boolean, aborted?: boolean }} req
+ * @returns {ReadableStream<Uint8Array>}
+ */
+export function createSafeNodeRequestBodyStream(req) {
+  let closed = false;
+  let dataAttached = false;
+  /** @type {ReadableStreamDefaultController<Uint8Array> | null} */
+  let streamController = null;
+
+  /** @param {Buffer | Uint8Array | string} chunk */
+  const onData = (chunk) => {
+    if (closed || !streamController) return;
+    const buf =
+      chunk instanceof Uint8Array
+        ? chunk
+        : Buffer.from(String(chunk));
+    const bytes = Buffer.isBuffer(buf)
+      ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+      : buf;
+    try {
+      streamController.enqueue(bytes);
+    } catch {
+      cleanup();
+      return;
+    }
+    if (!closed && streamController && (streamController.desiredSize ?? 0) <= 0) {
+      try {
+        req.pause();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const onEnd = () => {
+    if (closed) return;
+    const ctrl = streamController;
+    cleanup();
+    if (ctrl) {
+      try {
+        ctrl.close();
+      } catch {
+        // Already closed/errored
+      }
+    }
+  };
+
+  /** @param {unknown} err */
+  const onError = (err) => {
+    if (closed) return;
+    const ctrl = streamController;
+    cleanup();
+    if (ctrl) {
+      try {
+        ctrl.error(err);
+      } catch {
+        // Already closed/errored
+      }
+    }
+  };
+
+  const onAborted = () => {
+    if (closed) return;
+    const ctrl = streamController;
+    cleanup();
+    if (ctrl) {
+      try {
+        ctrl.error(new Error('Request stream aborted'));
+      } catch {
+        // Already closed/errored
+      }
+    }
+  };
+
+  const onClose = () => {
+    if (closed) return;
+    const ctrl = streamController;
+    cleanup();
+    if (ctrl) {
+      try {
+        if (req.complete || req.readableEnded) {
+          ctrl.close();
+        } else {
+          ctrl.error(new Error('Request stream closed before completion'));
+        }
+      } catch {
+        // Already closed/errored
+      }
+    }
+  };
+
+  const cleanup = () => {
+    closed = true;
+    streamController = null;
+    if (dataAttached) {
+      req.off('data', onData);
+      dataAttached = false;
+    }
+    req.off('end', onEnd);
+    req.off('error', onError);
+    req.off('aborted', onAborted);
+    req.off('close', onClose);
+  };
+
+  return new ReadableStream(
+    {
+      start(controller) {
+        streamController = controller;
+        if (req.readableEnded) {
+          closed = true;
+          streamController = null;
+          controller.close();
+          return;
+        }
+        if (req.destroyed || req.aborted) {
+          closed = true;
+          streamController = null;
+          if (req.errored) {
+            controller.error(req.errored);
+          } else if (req.complete) {
+            controller.close();
+          } else {
+            controller.error(new Error('Request stream closed before completion'));
+          }
+          return;
+        }
+        req.on('end', onEnd);
+        req.on('error', onError);
+        req.on('aborted', onAborted);
+        req.on('close', onClose);
+      },
+      pull() {
+        if (closed) return;
+        if (!dataAttached) {
+          dataAttached = true;
+          req.on('data', onData);
+        }
+        try {
+          req.resume();
+        } catch {
+          // ignore
+        }
+      },
+      cancel() {
+        cleanup();
+        try {
+          if (!req.destroyed && !req.readableEnded) {
+            req.pause();
+          }
+        } catch {
+          // ignore
+        }
+      },
+    },
+    { highWaterMark: 0 }
+  );
+}
+
+/**
+ * Schedule graceful socket closure (with 50ms force-destroy fallback) once an HTTP/1.1
+ * `ServerResponse` flushes, ensuring keep-alive connections do not linger after `413`
+ * or early responses with unread request bodies.
+ * @param {http.ServerResponse | import('node:http2').Http2ServerResponse} res
+ */
+export function scheduleSocketCloseAfterFlush(res) {
+  const sock = res.socket;
+  if (!sock || sock.destroyed) return;
+  const closeNow = () => {
+    try {
+      if (!sock.destroyed && sock.writable) sock.end();
+    } catch {
+      // ignore
+    }
+    const timer = setTimeout(() => {
+      try {
+        if (!sock.destroyed) sock.destroy();
+      } catch {
+        // ignore
+      }
+    }, 50);
+    timer.unref();
+    sock.once('close', () => clearTimeout(timer));
+  };
+  if (res.writableFinished) {
+    closeNow();
+  } else {
+    res.once('finish', closeNow);
+  }
+}
 
 /**
  * Safely construct a canonical request URL from HTTP/1.1 `Host` and `req.url`
@@ -139,7 +342,7 @@ export function incomingMessageToWebRequest(req, protocol = 'http', res = undefi
   };
 
   if (hasBody) {
-    init.body = /** @type {any} */ (Readable.toWeb(req));
+    init.body = /** @type {any} */ (createSafeNodeRequestBodyStream(req));
     init.duplex = 'half';
   }
 
@@ -206,29 +409,7 @@ export async function writeWebResponseToNode(webResponse, res, options = {}) {
   const closeConnection = Boolean(options?.closeConnection || webResponse.status === 413);
   const closeSocketAfterFlush = () => {
     if (!closeConnection) return;
-    const sock = res.socket;
-    if (!sock || sock.destroyed) return;
-    const closeNow = () => {
-      try {
-        if (!sock.destroyed && sock.writable) sock.end();
-      } catch {
-        // ignore
-      }
-      const timer = setTimeout(() => {
-        try {
-          if (!sock.destroyed) sock.destroy();
-        } catch {
-          // ignore
-        }
-      }, 50);
-      timer.unref();
-      sock.once('close', () => clearTimeout(timer));
-    };
-    if (res.writableFinished) {
-      closeNow();
-    } else {
-      res.once('finish', closeNow);
-    }
+    scheduleSocketCloseAfterFlush(res);
   };
 
   if (res.writableEnded || res.destroyed) {
@@ -431,10 +612,14 @@ export class NodeHttpAdapter {
                 ? (/** @type {Error} */ (err)?.message || 'Bad Request')
                 : 'Unhandled server error';
               const outHeaders = { 'Content-Type': 'application/problem+json; charset=utf-8' };
-              if (!req.complete) {
+              const shouldClose = !req.complete;
+              if (shouldClose) {
                 outHeaders.Connection = 'close';
               }
               res.writeHead(status, outHeaders);
+              if (shouldClose) {
+                scheduleSocketCloseAfterFlush(res);
+              }
               res.end(JSON.stringify({ status, title, detail }));
             } else if (!res.writableEnded && !res.destroyed) {
               res.end();

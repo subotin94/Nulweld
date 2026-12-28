@@ -17,13 +17,22 @@ import { NcSelect } from './select.js';
  * @returns {Array<number | '...'>}
  */
 export function buildPages(currentIndex, pageCount, max = 7) {
-  if (pageCount <= 1) return pageCount === 1 ? [1] : [];
-  const m = Math.max(5, max % 2 === 0 ? max + 1 : max);
-  if (pageCount <= m) {
-    return Array.from({ length: pageCount }, (_, i) => i + 1);
+  const parsedCount = Number(pageCount);
+  const safePageCount = Number.isFinite(parsedCount) ? Math.max(0, Math.floor(parsedCount)) : 0;
+  if (safePageCount <= 1) return safePageCount === 1 ? [1] : [];
+
+  const parsedMax = Number(max);
+  const safeMax = Number.isFinite(parsedMax) ? Math.floor(parsedMax) : 7;
+  const m = Math.max(5, safeMax % 2 === 0 ? safeMax + 1 : safeMax);
+  if (safePageCount <= m) {
+    return Array.from({ length: safePageCount }, (_, i) => i + 1);
   }
 
-  const current = currentIndex + 1;
+  const parsedIndex = Number(currentIndex);
+  const safeIndex = Number.isFinite(parsedIndex)
+    ? Math.max(0, Math.min(safePageCount - 1, Math.floor(parsedIndex)))
+    : 0;
+  const current = safeIndex + 1;
   const sideSlots = Math.floor((m - 5) / 2);
 
   let winStart = current - sideSlots;
@@ -33,20 +42,20 @@ export function buildPages(currentIndex, pageCount, max = 7) {
     winEnd += 2 - winStart + 1;
     winStart = 2;
   }
-  if (winEnd >= pageCount - 1) {
-    winStart -= winEnd - (pageCount - 2);
-    winEnd = pageCount - 1;
+  if (winEnd >= safePageCount - 1) {
+    winStart -= winEnd - (safePageCount - 2);
+    winEnd = safePageCount - 1;
   }
 
   winStart = Math.max(2, winStart);
-  winEnd = Math.min(pageCount - 1, winEnd);
+  winEnd = Math.min(safePageCount - 1, winEnd);
 
   /** @type {Array<number | '...'>} */
   const pages = [1];
   if (winStart > 2) pages.push('...');
   for (let p = winStart; p <= winEnd; p++) pages.push(p);
-  if (winEnd < pageCount - 1) pages.push('...');
-  pages.push(pageCount);
+  if (winEnd < safePageCount - 1) pages.push('...');
+  pages.push(safePageCount);
   return pages;
 }
 
@@ -99,10 +108,15 @@ export function NcPaginator(props = {}) {
     ...rest
   } = props;
 
-  const total = Math.max(0, Number(unwrap(length)) || 0);
-  const size = Math.max(1, Number(unwrap(pageSize)) || 10);
+  const rawLength = Number(unwrap(length));
+  const total = Number.isFinite(rawLength) ? Math.max(0, Math.floor(rawLength)) : 0;
+  const rawSize = Number(unwrap(pageSize));
+  const size = Number.isFinite(rawSize) && rawSize >= 1 ? Math.floor(rawSize) : 10;
   const pageCount = Math.max(1, Math.ceil(total / size));
-  const index = Math.max(0, Math.min(pageCount - 1, Number(unwrap(pageIndex)) || 0));
+  const rawIndex = Number(unwrap(pageIndex));
+  const index = Number.isFinite(rawIndex)
+    ? Math.max(0, Math.min(pageCount - 1, Math.floor(rawIndex)))
+    : 0;
 
   const isFirstPage = index === 0;
   const isLastPage = index >= pageCount - 1;
@@ -111,7 +125,7 @@ export function NcPaginator(props = {}) {
       ? rangeLabelFn(0, 0, 0)
       : rangeLabelFn(index * size + 1, Math.min((index + 1) * size, total), total);
 
-  const pages = buildPages(index, pageCount, maxPageButtons);
+  const pages = buildPages(index, pageCount, unwrap(maxPageButtons));
 
   /**
    * @param {number} nextIndex
@@ -130,7 +144,8 @@ export function NcPaginator(props = {}) {
 
   /** @param {any} val */
   function handleSizeChange(val) {
-    const newSize = Math.max(1, Number(val) || size);
+    const rawNewSize = Number(val);
+    const newSize = Number.isFinite(rawNewSize) && rawNewSize >= 1 ? Math.floor(rawNewSize) : size;
     const firstItemIndex = index * size;
     const nextIndex = Math.floor(firstItemIndex / newSize);
     emitPage(nextIndex, newSize);

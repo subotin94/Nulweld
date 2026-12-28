@@ -356,6 +356,8 @@ function sanitizeSchemaDescriptor(
         key === 'item' ||
         key === 'items' ||
         key === 'prefixItems' ||
+        key === 'additionalItems' ||
+        key === 'contains' ||
         key === 'rest' ||
         key === 'key' ||
         key === 'options' ||
@@ -368,12 +370,24 @@ function sanitizeSchemaDescriptor(
         key === 'if' ||
         key === 'then' ||
         key === 'else' ||
-        key === 'additionalProperties'
+        key === 'additionalProperties' ||
+        key === 'propertyNames' ||
+        key === 'unevaluatedProperties' ||
+        key === 'unevaluatedItems' ||
+        key === 'contentSchema'
       ) {
         out[key] = sanitizeSchemaDescriptor(v, isSensitiveField, seen, depth + 1, budget);
       } else if (key === 'value') {
         if (v && typeof v === 'object') {
-          out[key] = isSensitiveField && desc.kind === 'literal'
+          let isLiteral = false;
+          if (isSensitiveField) {
+            try {
+              isLiteral = desc.kind === 'literal';
+            } catch {
+              isLiteral = true;
+            }
+          }
+          out[key] = isSensitiveField && isLiteral
             ? '[REDACTED]'
             : sanitizeSchemaDescriptor(v, isSensitiveField, seen, depth + 1, budget);
         } else {
@@ -381,9 +395,11 @@ function sanitizeSchemaDescriptor(
             ? '[REDACTED]'
             : sanitizeForJson(v, seen, { redactSensitive: true, depth: depth + 1, budget });
         }
+      } else if (SENSITIVE_META_KEY_RE.test(key)) {
+        out[key] = '[REDACTED]';
       } else {
         out[key] = sanitizeForJson(v, seen, {
-          redactSensitive: isSensitiveField || SENSITIVE_META_KEY_RE.test(key),
+          redactSensitive: true,
           depth: depth + 1,
           budget,
         });
@@ -562,7 +578,9 @@ export async function collectOrmMetadata(dataSource) {
         length: col.length ?? null,
         precision: col.precision ?? null,
         scale: col.scale ?? null,
-        enumValues: Array.isArray(col.enumValues) ? col.enumValues.slice() : null,
+        enumValues: Array.isArray(col.enumValues)
+          ? (isSensitiveCol ? col.enumValues.map(() => '[REDACTED]') : col.enumValues.slice())
+          : null,
         references: col.references ? sanitizeForJson(col.references) : null,
       };
     });
@@ -844,9 +862,16 @@ export function collectRouteManifest(container, options = {}) {
               safeSchemas[extraSlot] = '[Unreadable]';
               continue;
             }
-            safeSchemas[extraSlot] = slotVal
-              ? sanitizeSchemaDescriptor(slotVal)
-              : null;
+            const isSensitiveSlot = SENSITIVE_META_KEY_RE.test(extraSlot);
+            if (slotVal && typeof slotVal === 'object') {
+              safeSchemas[extraSlot] = sanitizeSchemaDescriptor(slotVal, isSensitiveSlot);
+            } else if (slotVal !== undefined && slotVal !== null) {
+              safeSchemas[extraSlot] = isSensitiveSlot
+                ? '[REDACTED]'
+                : sanitizeForJson(slotVal);
+            } else {
+              safeSchemas[extraSlot] = null;
+            }
           }
           sanitized.schemas = safeSchemas;
         } else if (rawSchemas !== undefined) {

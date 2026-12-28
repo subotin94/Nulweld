@@ -4,11 +4,11 @@ import path from 'node:path';
 import {
   SchemaBuilder,
   getTableSnapshotKey,
+  collectEntitySchemas,
   introspectDatabase,
   buildSnapshotFromEntities,
   diffSnapshots,
 } from './schema-builder.js';
-import { resolveEntityMetadata } from './entity.js';
 import { EntityManager } from './repository.js';
 import { isSqlFragment, compileSql } from './sql-tag.js';
 import { MigrationError } from './errors.js';
@@ -482,7 +482,12 @@ function serializeJsLiteral(val) {
   if (typeof val === 'bigint') return `${val.toString()}n`;
   if (val === null || val === undefined) return 'null';
   if (typeof val !== 'object') return JSON.stringify(val);
-  if (val instanceof Date) return JSON.stringify(val.toISOString());
+  if (val instanceof Date) {
+    if (Number.isNaN(val.getTime())) {
+      throw new RangeError('Cannot serialize invalid Date literal in migration codegen');
+    }
+    return `new Date(${JSON.stringify(val.toISOString())})`;
+  }
   if (Array.isArray(val)) {
     return `[${val.map((item) => serializeJsLiteral(item)).join(',')}]`;
   }
@@ -541,7 +546,11 @@ function buildSerializableColumnConfig(column) {
   if (column.precision !== undefined) cfg.precision = column.precision;
   if (column.scale !== undefined) cfg.scale = column.scale;
   if (Array.isArray(column.enumValues)) cfg.enumValues = column.enumValues;
-  if (column.hasDefault) {
+  const hasDefault =
+    column.hasDefault !== undefined
+      ? Boolean(column.hasDefault)
+      : column.defaultValue !== null && column.defaultValue !== undefined;
+  if (hasDefault) {
     cfg.hasDefault = true;
     if (column.defaultValue !== undefined) cfg.defaultValue = column.defaultValue;
   }
@@ -551,32 +560,40 @@ function buildSerializableColumnConfig(column) {
   if (column.isDeletedAt) cfg.isDeletedAt = true;
   if (column.isVersion) cfg.isVersion = true;
   if (column.references) cfg.references = column.references;
-  if (column.nativeType) cfg.nativeType = column.nativeType;
+  if (column.nativeType) {
+    cfg.nativeType = column.nativeType;
+  } else if (!column.kind && column.sqlType) {
+    cfg.nativeType = column.sqlType;
+  }
   return cfg;
 }
 
 /**
  * Emits a SchemaBuilder column builder expression string for codegen.
- * Preserves column metadata and falls back to `t.column(name, config)` for custom kinds.
+ * Preserves column metadata (including `nativeType` and introspected `sqlType`) and falls back to `t.column(name, config)`.
  * @param {any} colDef
  */
 function emitColumnCode(colDef) {
   const colName = JSON.stringify(colDef.columnName);
-  if (colDef.isCreatedAt) {
+  if (colDef.isCreatedAt && !colDef.nativeType) {
     return `t.createdAt(${colName})`;
   }
-  if (colDef.isUpdatedAt) {
+  if (colDef.isUpdatedAt && !colDef.nativeType) {
     return `t.updatedAt(${colName})`;
   }
-  if (colDef.isDeletedAt) {
+  if (colDef.isDeletedAt && !colDef.nativeType) {
     return `t.deletedAt(${colName})`;
   }
-  if (colDef.isVersion) {
+  if (colDef.isVersion && !colDef.nativeType) {
     return `t.version(${colName})`;
   }
 
   const kind = colDef.kind || 'text';
-  if (!KNOWN_TABLE_BUILDER_KINDS.has(kind)) {
+  if (
+    !KNOWN_TABLE_BUILDER_KINDS.has(kind) ||
+    Boolean(colDef.nativeType) ||
+    (!colDef.kind && Boolean(colDef.sqlType))
+  ) {
     return `t.column(${colName}, ${serializeJsLiteral(buildSerializableColumnConfig(colDef))})`;
   }
 
@@ -745,19 +762,7 @@ export async function generateMigration(options) {
       if (!options.dataSource) {
         throw new MigrationError('generateMigration({ fromDb: true }) requires `dataSource`.');
       }
-      const extraSchemas = Array.from(
-        new Set(
-          entities
-            .map((e) => {
-              try {
-                return resolveEntityMetadata(e, namingStrategy).schema;
-              } catch {
-                return e?.schema ?? null;
-              }
-            })
-            .filter((s) => typeof s === 'string' && s.length > 0)
-        )
-      );
+      const extraSchemas = collectEntitySchemas(entities, namingStrategy);
       prevSnapshot = await introspectDatabase(
         options.dataSource.driver,
         extraSchemas.length > 0 ? { schemas: extraSchemas } : {}

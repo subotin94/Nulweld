@@ -206,8 +206,19 @@ function hashDirectoryInto(
   }
 
   // Audit-aware directory hashing: record forbidden `node_modules` entries and symlinks
-  // (including readable symlink target contents) so adding/modifying them always invalidates cache.
+  // (including readable symlink target contents and intra-workspace symlinked directory trees)
+  // so adding/modifying them always invalidates cache.
   const entriesToHash = [];
+  let realRootDir = path.resolve(rootDir);
+  try {
+    realRootDir = fs.realpathSync(rootDir);
+  } catch {}
+  const activeRealDirs = new Set();
+  try {
+    activeRealDirs.add(fs.realpathSync(baseDir));
+  } catch {
+    activeRealDirs.add(path.resolve(baseDir));
+  }
   function walkAudit(dir) {
     let entries;
     try {
@@ -224,14 +235,31 @@ function hashDirectoryInto(
       if (entry.isSymbolicLink()) {
         let linkTarget = '<unreadable>';
         let targetContent = null;
+        let targetDir = null;
         try {
           linkTarget = fs.readlinkSync(full);
           const realTarget = fs.realpathSync(full);
-          if (fs.statSync(realTarget).isFile()) {
+          const st = fs.statSync(realTarget);
+          if (st.isFile()) {
             targetContent = fs.readFileSync(realTarget);
+          } else if (
+            st.isDirectory() &&
+            entry.name.toLowerCase() !== 'node_modules' &&
+            isPathInside(realRootDir, realTarget) &&
+            !activeRealDirs.has(realTarget)
+          ) {
+            targetDir = realTarget;
           }
         } catch {}
         entriesToHash.push({ kind: 'symlink', rel, linkTarget, targetContent });
+        if (targetDir) {
+          activeRealDirs.add(targetDir);
+          try {
+            walkAudit(full);
+          } finally {
+            activeRealDirs.delete(targetDir);
+          }
+        }
         continue;
       }
       if (entry.isDirectory()) {
@@ -239,7 +267,17 @@ function hashDirectoryInto(
           entriesToHash.push({ kind: 'node_modules', rel });
           continue;
         }
-        walkAudit(full);
+        let realSub = null;
+        try {
+          realSub = fs.realpathSync(full);
+          if (activeRealDirs.has(realSub)) continue;
+        } catch {}
+        if (realSub) activeRealDirs.add(realSub);
+        try {
+          walkAudit(full);
+        } finally {
+          if (realSub) activeRealDirs.delete(realSub);
+        }
       } else if (entry.isFile()) {
         if (/\.(db|db-wal|db-shm|sqlite|sqlite3|sqlite-wal|sqlite-shm|log)$/i.test(entry.name)) continue;
         entriesToHash.push({ kind: 'file', rel, full });

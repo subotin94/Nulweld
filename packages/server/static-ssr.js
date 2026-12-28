@@ -146,6 +146,20 @@ function sameRealPath(a, b) {
 }
 
 /**
+ * Check whether `childReal` is equal to or nested inside `parentReal`,
+ * respecting platform case-sensitivity and avoiding prefix-collision traps.
+ * @param {string} parentReal
+ * @param {string} childReal
+ * @returns {boolean}
+ */
+function isPathInside(parentReal, childReal) {
+  const normParent = IS_CASE_INSENSITIVE_FS ? parentReal.toLowerCase() : parentReal;
+  const normChild = IS_CASE_INSENSITIVE_FS ? childReal.toLowerCase() : childReal;
+  const rel = path.relative(normParent, normChild);
+  return !isEscapingRelative(rel);
+}
+
+/**
  * Check whether any relative path segment is a dotfile/dotdir (e.g. `.env`, `.git`).
  * @param {string} relPath
  * @returns {boolean}
@@ -1149,6 +1163,164 @@ function appendVaryHeader(headers, token) {
 }
 
 /**
+ * Append dynamic-origin `Vary` tokens (`Host`, plus `X-Forwarded-Host` and `X-Forwarded-Proto`
+ * when `trustProxy: true`) whenever `siteUrl` was derived from request headers.
+ * @param {Response} response
+ * @param {{ siteUrl: string, isStatic: boolean }} siteUrlInfo
+ * @param {boolean} trustProxy
+ * @returns {Response}
+ */
+function applyDynamicSiteUrlVary(response, siteUrlInfo, trustProxy) {
+  if (siteUrlInfo.isStatic) return response;
+  const headers = new Headers(response.headers);
+  appendVaryHeader(headers, 'Host');
+  if (trustProxy) {
+    appendVaryHeader(headers, 'X-Forwarded-Host');
+    appendVaryHeader(headers, 'X-Forwarded-Proto');
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/**
+ * Snapshot non-Set-Cookie headers from `ctx.responseHeaders` prior to calling `renderFn(ctx)`
+ * so `ssrResponseCache` only stores headers written by `renderFn(ctx)` and never leaks outer
+ * per-request middleware headers (such as CSP nonces or rate-limit headers) across cached users.
+ * @param {any} bag
+ * @returns {Map<string, string>}
+ */
+/**
+ * Snapshot non-Set-Cookie headers from `ctx.responseHeaders` prior to calling `renderFn(ctx)`
+ * so `ssrResponseCache` only stores headers written by `renderFn(ctx)` and never leaks outer
+ * per-request middleware headers (such as CSP nonces or rate-limit headers) across cached users.
+ * @param {any} bag
+ * @returns {Map<string, string>}
+ */
+function snapshotResponseHeaders(bag) {
+  /** @type {Map<string, string>} */
+  const snap = new Map();
+  if (!bag) return snap;
+  if (typeof bag.forEach === 'function') {
+    bag.forEach((v, k) => {
+      const lower = k.toLowerCase();
+      if (lower !== 'set-cookie') snap.set(lower, String(v));
+    });
+  } else if (typeof bag === 'object') {
+    for (const [k, v] of Object.entries(bag)) {
+      if (v === undefined || v === null) continue;
+      const lower = k.toLowerCase();
+      if (lower !== 'set-cookie') snap.set(lower, Array.isArray(v) ? v.join(', ') : String(v));
+    }
+  }
+  return snap;
+}
+
+/**
+ * Merge only non-Set-Cookie headers added or modified on `ctx.responseHeaders` during `renderFn(ctx)`
+ * onto `response`, leaving outer pre-render middleware headers untouched on `ctx.responseHeaders`
+ * (so they are never cached into `ssrResponseCache` and are still applied at outer pipeline exit).
+ * Explicit `rendered.headers` (or `rendered instanceof Response`) take precedence over `ctx.setHeader()`,
+ * while render-added `ctx.setHeader()` takes precedence over default `ssrHeaders` / template defaults.
+ * @param {Response} response
+ * @param {any} ctx
+ * @param {any} rendered
+ * @param {Map<string, string>} preRenderHeaders
+ * @returns {{ response: Response, renderSetCacheControl: boolean }}
+ */
+function mergeRenderAddedCtxHeaders(response, ctx, rendered, preRenderHeaders) {
+  let renderSetCacheControl = false;
+  if (!ctx?.responseHeaders) {
+    return { response, renderSetCacheControl };
+  }
+
+  const isExplicitResponse = rendered instanceof Response;
+  /** @type {Set<string>} */
+  const explicitRenderedHeaderNames = new Set();
+  if (!isExplicitResponse && rendered && typeof rendered === 'object' && rendered.headers) {
+    for (const k of Object.keys(rendered.headers)) {
+      explicitRenderedHeaderNames.add(k.toLowerCase());
+    }
+  }
+
+  const merged = new Headers(response.headers);
+  let mutated = false;
+  /** @type {Array<{ key: string, preVal: string | undefined }>} */
+  const restoreEntries = [];
+
+  const handleEntry = (v, k) => {
+    const lower = k.toLowerCase();
+    if (lower === 'set-cookie') return;
+    const strVal = Array.isArray(v) ? v.join(', ') : String(v);
+    const preVal = preRenderHeaders.get(lower);
+    if (preVal === strVal) return;
+
+    if (lower === 'cache-control') {
+      renderSetCacheControl = true;
+    }
+
+    if (lower === 'vary') {
+      const preTokens = new Set(
+        (preVal || '')
+          .split(',')
+          .map((tok) => tok.trim().toLowerCase())
+          .filter(Boolean),
+      );
+      for (const tok of strVal.split(',')) {
+        const trimmed = tok.trim();
+        if (trimmed && !preTokens.has(trimmed.toLowerCase())) {
+          appendVaryHeader(merged, trimmed);
+          mutated = true;
+        }
+      }
+      restoreEntries.push({ key: k, preVal });
+      return;
+    }
+
+    const blockedByExplicit = isExplicitResponse
+      ? merged.has(k)
+      : explicitRenderedHeaderNames.has(lower);
+    if (!blockedByExplicit) {
+      merged.set(k, strVal);
+      mutated = true;
+    }
+    restoreEntries.push({ key: k, preVal });
+  };
+
+  if (typeof ctx.responseHeaders.forEach === 'function') {
+    ctx.responseHeaders.forEach((v, k) => handleEntry(v, k));
+    if (ctx.responseHeaders instanceof Headers) {
+      for (let i = 0; i < restoreEntries.length; i++) {
+        const entry = restoreEntries[i];
+        if (entry.preVal !== undefined) {
+          ctx.responseHeaders.set(entry.key, entry.preVal);
+        } else {
+          ctx.responseHeaders.delete(entry.key);
+        }
+      }
+    }
+  } else if (typeof ctx.responseHeaders === 'object') {
+    for (const [k, v] of Object.entries(ctx.responseHeaders)) {
+      if (v !== undefined && v !== null) handleEntry(v, k);
+    }
+  }
+
+  if (!mutated) {
+    return { response, renderSetCacheControl };
+  }
+  return {
+    response: new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: merged,
+    }),
+    renderSetCacheControl,
+  };
+}
+
+/**
  * Compute a lightweight filesystem stat signature for template cache revalidation.
  * @param {string | undefined} templatePath
  * @returns {Promise<string | null>}
@@ -1484,7 +1656,8 @@ export function createSsrMiddleware(options) {
       return next();
     }
 
-    const { siteUrl } = resolveCanonicalSiteUrlInfo(ctx, options.seo?.siteUrl, { trustProxy });
+    const siteUrlInfo = resolveCanonicalSiteUrlInfo(ctx, options.seo?.siteUrl, { trustProxy });
+    const siteUrl = siteUrlInfo.siteUrl;
 
     if (options.afterRoutes) {
       const downstream = await next();
@@ -1494,6 +1667,7 @@ export function createSsrMiddleware(options) {
       if (path.extname(checkPath)) {
         return downstream;
       }
+      const preRenderHeaders = snapshotResponseHeaders(ctx.responseHeaders);
       const rendered = await options.render(ctx, { siteUrl });
       if (rendered === null || rendered === undefined) {
         return downstream;
@@ -1501,15 +1675,20 @@ export function createSsrMiddleware(options) {
       if (downstream.body) {
         downstream.body.cancel().catch(() => {});
       }
-      return buildSsrResponse(ctx, rendered, options, templateCache);
+      const built = await buildSsrResponse(ctx, rendered, options, templateCache);
+      const { response: mergedRes } = mergeRenderAddedCtxHeaders(built, ctx, rendered, preRenderHeaders);
+      return applyDynamicSiteUrlVary(mergedRes, siteUrlInfo, trustProxy);
     }
 
     // Default standalone mode: invoke render(ctx); returning null/undefined delegates to next()
+    const preRenderHeaders = snapshotResponseHeaders(ctx.responseHeaders);
     const rendered = await options.render(ctx, { siteUrl });
     if (rendered === null || rendered === undefined) {
       return next();
     }
-    return buildSsrResponse(ctx, rendered, options, templateCache);
+    const built = await buildSsrResponse(ctx, rendered, options, templateCache);
+    const { response: mergedRes } = mergeRenderAddedCtxHeaders(built, ctx, rendered, preRenderHeaders);
+    return applyDynamicSiteUrlVary(mergedRes, siteUrlInfo, trustProxy);
   };
 }
 
@@ -1773,6 +1952,7 @@ export function createWebAppMiddleware(options) {
     };
   }
 
+  const getRealRootPath = createLazyRealPathGetter(rootDir);
   const getRootIndexRealPath = createLazyRealPathGetter(
     rootDir && indexFile ? path.join(rootDir, indexFile) : null,
   );
@@ -1857,8 +2037,24 @@ export function createWebAppMiddleware(options) {
             }
             if (!suppressStatic && resolvedSsrEntryPath) {
               const ssrEntryReal = await getSsrEntryRealPath();
-              if (ssrEntryReal && sameRealPath(resolved.realFile, ssrEntryReal)) {
-                suppressStatic = true;
+              if (ssrEntryReal) {
+                if (
+                  sameRealPath(resolved.realFile, ssrEntryReal) ||
+                  sameRealPath(resolved.realFile, `${ssrEntryReal}.map`)
+                ) {
+                  suppressStatic = true;
+                } else {
+                  const realRoot = await getRealRootPath();
+                  const ssrEntryDir = path.dirname(ssrEntryReal);
+                  if (
+                    realRoot &&
+                    isPathInside(realRoot, ssrEntryDir) &&
+                    !sameRealPath(realRoot, ssrEntryDir) &&
+                    isPathInside(ssrEntryDir, resolved.realFile)
+                  ) {
+                    suppressStatic = true;
+                  }
+                }
               }
             }
             if (!suppressStatic && customTemplatePath) {
@@ -1991,7 +2187,8 @@ export function createWebAppMiddleware(options) {
         lastSsrCacheTemplateSig = templateSig;
       }
 
-      const canUseSsrCache = ssrCacheEnabled && ssrCacheTtlMs > 0 && !hasAuthorization;
+      const hasPreRenderSetCookie = hasHeaderValue(ctx.responseHeaders, 'set-cookie');
+      const canUseSsrCache = ssrCacheEnabled && ssrCacheTtlMs > 0 && !hasAuthorization && !hasPreRenderSetCookie;
       const cacheKey = canUseSsrCache ? buildSsrCacheKey(ctx, decodedPath, siteUrl, templateSig) : null;
       if (cacheKey && ssrResponseCache.has(cacheKey)) {
         const cached = ssrResponseCache.get(cacheKey);
@@ -2029,6 +2226,7 @@ export function createWebAppMiddleware(options) {
         }
       }
 
+      const preRenderHeaders = snapshotResponseHeaders(ctx.responseHeaders);
       const rendered = await /** @type {Function} */ (renderFn)(ctx, { siteUrl });
       if (rendered === null || rendered === undefined) {
         return downstream;
@@ -2038,6 +2236,8 @@ export function createWebAppMiddleware(options) {
       }
 
       let response = await buildSsrResponse(ctx, rendered, ssrRenderOptions, templateCache, templateSig);
+      const mergedRender = mergeRenderAddedCtxHeaders(response, ctx, rendered, preRenderHeaders);
+      response = mergedRender.response;
 
       const hasSetCookie =
         hasHeaderValue(response.headers, 'set-cookie') ||
@@ -2063,6 +2263,7 @@ export function createWebAppMiddleware(options) {
       // Prevent downstream CDNs from caching authenticated or Set-Cookie HTML via default `ssrHeaders: { 'cache-control': 'public, ...' }`
       if ((hasAuthorization || hasSetCookie) && !(rendered instanceof Response)) {
         const renderSetCacheControl =
+          mergedRender.renderSetCacheControl ||
           (typeof rendered === 'object' &&
             rendered.headers &&
             Object.keys(rendered.headers).some((k) => k.toLowerCase() === 'cache-control')) ||
@@ -2092,33 +2293,6 @@ export function createWebAppMiddleware(options) {
         if (bodyText !== null) {
           const etag = `W/"${crypto.createHash('sha1').update(bodyText).digest('base64url')}"`;
           const headers = new Headers(response.headers);
-          // Merge non-Set-Cookie headers written via ctx.setHeader()/ctx.appendHeader() (respecting response.headers precedence)
-          if (ctx.responseHeaders) {
-            const mergeCtxHeader = (v, k) => {
-              const lower = k.toLowerCase();
-              if (lower === 'set-cookie') return;
-              if (lower === 'vary') {
-                for (const tok of String(v).split(',')) {
-                  const trimmed = tok.trim();
-                  if (trimmed) appendVaryHeader(headers, trimmed);
-                }
-                return;
-              }
-              if (!headers.has(k)) {
-                headers.set(k, String(v));
-              }
-            };
-            if (typeof ctx.responseHeaders.forEach === 'function') {
-              ctx.responseHeaders.forEach((v, k) => mergeCtxHeader(v, k));
-              if (ctx.responseHeaders instanceof Headers) {
-                ctx.responseHeaders = new Headers();
-              }
-            } else if (typeof ctx.responseHeaders === 'object') {
-              for (const [k, v] of Object.entries(ctx.responseHeaders)) {
-                if (v !== undefined && v !== null) mergeCtxHeader(v, k);
-              }
-            }
-          }
           headers.set('etag', etag);
           headers.set('content-length', String(Buffer.byteLength(bodyText, 'utf8')));
           if (!siteUrlInfo.isStatic) {
@@ -2157,7 +2331,7 @@ export function createWebAppMiddleware(options) {
         }
       }
 
-      return response;
+      return applyDynamicSiteUrlVary(response, siteUrlInfo, trustProxy);
     }
 
     // SPA fallback to `<rootDir>/<indexFile>`

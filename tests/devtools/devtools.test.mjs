@@ -3127,3 +3127,364 @@ describe('DevTools — Review Findings Regressions (M-24, M-25, L-9, L-11)', () 
     assert.deepEqual(requiredMissing.missingParams, ['path']);
   });
 });
+
+// ============================================================================
+// 8. Review Findings Regressions (M-26, M-27, L-15)
+// ============================================================================
+
+describe('DevTools — Review Findings Regressions (M-26, M-27, L-15)', () => {
+  it('[M-26] redacts direct sensitive schema keys, all 6 JSON Schema subschema containers, sensitive extra schema slots, sensitive ORM enumValues, and survives throwing kind getters', async () => {
+    const throwingKindSchema = {
+      type: 'object',
+      get kind() {
+        throw new Error('exploding kind getter');
+      },
+      value: { secretField: 'LEAK_THROWING_KIND_VAL' },
+    };
+
+    const fakeDataSource = {
+      name: 'default',
+      dialect: 'sqlite',
+      entities: [
+        {
+          name: 'SecretVault',
+          table: 'secret_vaults',
+          schema: null,
+          softDelete: false,
+          versioned: false,
+          columns: [
+            {
+              propertyName: 'id',
+              columnName: 'id',
+              kind: 'int',
+              primary: true,
+              nullable: false,
+            },
+            {
+              propertyName: 'apiKeyTier',
+              columnName: 'api_key_tier',
+              kind: 'enum',
+              nullable: false,
+              enumValues: ['LEAK_ORM_ENUM_ALPHA', 'LEAK_ORM_ENUM_BETA'],
+            },
+            {
+              propertyName: 'hiddenTier',
+              columnName: 'hidden_tier',
+              kind: 'enum',
+              select: false,
+              nullable: false,
+              enumValues: ['LEAK_HIDDEN_ENUM_1'],
+            },
+            {
+              propertyName: 'status',
+              columnName: 'status',
+              kind: 'enum',
+              nullable: false,
+              enumValues: ['draft', 'published'],
+            },
+          ],
+          relations: [],
+          indexes: [],
+        },
+      ],
+      getEntityGraph() {
+        return { entities: this.entities };
+      },
+    };
+
+    const customManifest = await buildDevToolsManifest({
+      dataSource: fakeDataSource,
+      routeRegistry: {
+        getRouteManifest: () => [
+          {
+            id: 'POST:/api/m26',
+            module: 'M26Module',
+            controller: 'M26Controller',
+            handler: 'run',
+            method: 'POST',
+            path: '/api/m26',
+            fullPath: '/api/m26',
+            schemas: {
+              body: {
+                type: 'object',
+                'x-api-key': 'LEAK_DIRECT_PRIMITIVE_KEY',
+                authorization: { header: 'Bearer LEAK_DIRECT_AUTH_OBJ' },
+                secret: 'LEAK_DIRECT_SECRET',
+                properties: {
+                  authToken: throwingKindSchema,
+                  publicTag: { type: 'string', default: 'visible-tag' },
+                },
+                contains: {
+                  type: 'object',
+                  properties: { password: { type: 'string', const: 'LEAK_CONTAINS' } },
+                },
+                additionalItems: {
+                  type: 'object',
+                  properties: { apiKey: { type: 'string', default: 'LEAK_ADDITIONAL_ITEMS' } },
+                },
+                propertyNames: {
+                  type: 'object',
+                  properties: { secret: { type: 'string', enum: ['LEAK_PROPERTY_NAMES'] } },
+                },
+                unevaluatedProperties: {
+                  type: 'object',
+                  properties: { sessionToken: { type: 'string', example: 'LEAK_UNEVAL_PROPS' } },
+                },
+                unevaluatedItems: {
+                  type: 'object',
+                  properties: { credential: { type: 'string', const: 'LEAK_UNEVAL_ITEMS' } },
+                },
+                contentSchema: {
+                  type: 'object',
+                  properties: { jwt: { type: 'string', default: 'LEAK_CONTENT_SCHEMA' } },
+                },
+              },
+              response: {
+                type: 'object',
+                unevaluatedProperties: false,
+                additionalItems: false,
+              },
+              apiKey: {
+                type: 'string',
+                default: 'LEAK_EXTRA_SLOT_OBJ',
+                const: 'LEAK_EXTRA_SLOT_CONST',
+              },
+              secretHeader: 'LEAK_EXTRA_SLOT_PRIM',
+              customExtra: {
+                type: 'string',
+                default: 'visible-extra-default',
+              },
+            },
+          },
+        ],
+      },
+    });
+
+    const serialized = JSON.stringify(customManifest);
+    for (const secret of [
+      'LEAK_DIRECT_PRIMITIVE_KEY',
+      'LEAK_DIRECT_AUTH_OBJ',
+      'LEAK_DIRECT_SECRET',
+      'LEAK_THROWING_KIND_VAL',
+      'LEAK_CONTAINS',
+      'LEAK_ADDITIONAL_ITEMS',
+      'LEAK_PROPERTY_NAMES',
+      'LEAK_UNEVAL_PROPS',
+      'LEAK_UNEVAL_ITEMS',
+      'LEAK_CONTENT_SCHEMA',
+      'LEAK_EXTRA_SLOT_OBJ',
+      'LEAK_EXTRA_SLOT_CONST',
+      'LEAK_EXTRA_SLOT_PRIM',
+      'LEAK_ORM_ENUM_ALPHA',
+      'LEAK_ORM_ENUM_BETA',
+      'LEAK_HIDDEN_ENUM_1',
+    ]) {
+      assert.equal(serialized.includes(secret), false, `Secret "${secret}" must NOT leak into DevTools manifest`);
+    }
+
+    const r = customManifest.routes[0];
+    const body = r.schemas.body;
+    assert.equal(body['x-api-key'], '[REDACTED]');
+    assert.equal(body.authorization, '[REDACTED]');
+    assert.equal(body.secret, '[REDACTED]');
+    assert.equal(body.properties.authToken.kind, '[Unreadable]');
+    assert.equal(body.properties.authToken.value, '[REDACTED]');
+    assert.equal(body.properties.publicTag.default, 'visible-tag');
+    assert.equal(body.contains.properties.password.const, '[REDACTED]');
+    assert.equal(body.additionalItems.properties.apiKey.default, '[REDACTED]');
+    assert.deepEqual(body.propertyNames.properties.secret.enum, ['[REDACTED]']);
+    assert.equal(body.unevaluatedProperties.properties.sessionToken.example, '[REDACTED]');
+    assert.equal(body.unevaluatedItems.properties.credential.const, '[REDACTED]');
+    assert.equal(body.contentSchema.properties.jwt.default, '[REDACTED]');
+    assert.equal(r.schemas.response.unevaluatedProperties, false);
+    assert.equal(r.schemas.response.additionalItems, false);
+    assert.equal(r.schemas.apiKey.default, '[REDACTED]');
+    assert.equal(r.schemas.apiKey.const, '[REDACTED]');
+    assert.equal(r.schemas.secretHeader, '[REDACTED]');
+    assert.equal(r.schemas.customExtra.default, 'visible-extra-default');
+
+    // ORM enumValues redaction
+    const ormCols = customManifest.orm.entities[0].columns;
+    assert.deepEqual(ormCols.find((c) => c.propertyName === 'apiKeyTier').enumValues, ['[REDACTED]', '[REDACTED]']);
+    assert.deepEqual(ormCols.find((c) => c.propertyName === 'hiddenTier').enumValues, ['[REDACTED]']);
+    assert.deepEqual(ormCols.find((c) => c.propertyName === 'status').enumValues, ['draft', 'published']);
+  });
+
+  it('[M-27] late NODE_ENV=production prevents 405 oracle with root controller and does not hijack unprefixed SPA/static routes on root DevTools mount', async () => {
+    const prevEnv = process.env.NODE_ENV;
+    const RootHomeController = defineController('/', {
+      name: 'RootHomeController',
+      setup: () => ({
+        home: route.get('/', { public: true, handler: () => ({ home: true }) }),
+      }),
+    });
+    const StatusController = defineController('/status', {
+      name: 'StatusController',
+      setup: () => ({
+        ping: route.get('/ping', { public: true, handler: () => ({ ok: true }) }),
+      }),
+    });
+
+    try {
+      // Case 1: Named DevTools (`/__devtools`) + RootController (`GET /`) + `globalPrefix: '/api'`
+      // After late `NODE_ENV=production`, POST to `/api/__devtools*` MUST return 404 (NOT 405 oracle!)
+      process.env.NODE_ENV = 'development';
+      const WithRootCtrlMod = defineModule({
+        name: 'WithRootCtrlMod',
+        imports: [
+          AuthModule.forRoot({ secret: 'm27-test-secret-key-32-chars-min!' }),
+          DevToolsModule.forRoot({ path: '/__devtools', guards: [AuthGuard] }),
+        ],
+        controllers: [RootHomeController, StatusController],
+      });
+      const app1 = await createServer(WithRootCtrlMod, { globalPrefix: '/api', logger: { level: 'silent' } });
+      try {
+        process.env.NODE_ENV = 'production';
+        assert.equal((await app1.fetch('/api/__devtools', { method: 'POST' })).status, 404, 'POST /api/__devtools must return 404 (not 405 oracle)');
+        assert.equal((await app1.fetch('/api/__devtools/api/manifest.json', { method: 'POST' })).status, 404, 'POST /api/__devtools/api/manifest.json must return 404 (not 405)');
+        assert.equal((await app1.fetch('/api/__devtools/assets/devtools/client/app.js', { method: 'POST' })).status, 404, 'POST /api/__devtools/assets/* must return 404 (not 405)');
+        assert.equal((await app1.fetch('/api/__devtools')).status, 404, 'GET /api/__devtools must return 404 (not 401)');
+        assert.equal((await app1.fetch('/api/__devtools/api/manifest.json')).status, 404);
+        assert.equal((await app1.fetch('/api/__devtools/assets/devtools/client/app.js')).status, 404);
+
+        // RootController at GET /api continues working normally (200 on GET, 405 on POST)
+        const homeRes = await app1.fetch('/api');
+        assert.equal(homeRes.status, 200);
+        assert.deepEqual(await homeRes.json(), { home: true });
+        assert.equal((await app1.fetch('/api', { method: 'POST' })).status, 405);
+        assert.equal((await app1.fetch('/api/status/ping')).status, 200);
+        assert.equal((await app1.fetch('/api/status/ping', { method: 'POST' })).status, 405);
+      } finally {
+        await app1.close();
+      }
+
+      // Case 2: Root-mounted DevTools (`path: '/'`) under server `globalPrefix: '/api'` (without repeating globalPrefix)
+      // + unprefixed SPA/static middleware serving `GET /` and `GET /assets/main.js`
+      process.env.NODE_ENV = 'development';
+      const SpaStaticMod = defineModule({
+        name: 'SpaStaticMod',
+        middleware: [
+          async (ctx, next) => {
+            if (ctx.method === 'GET' && ctx.url.pathname === '/') {
+              return new Response('<html><body>SPA HOME</body></html>', {
+                status: 200,
+                headers: { 'content-type': 'text/html; charset=utf-8' },
+              });
+            }
+            if (ctx.method === 'GET' && ctx.url.pathname === '/assets/main.js') {
+              return new Response('console.log("spa-bundle");', {
+                status: 200,
+                headers: { 'content-type': 'application/javascript; charset=utf-8' },
+              });
+            }
+            return next();
+          },
+        ],
+      });
+      const RootMountSpaMod = defineModule({
+        name: 'RootMountSpaMod',
+        imports: [
+          AuthModule.forRoot({ secret: 'm27-test-secret-key-32-chars-min!' }),
+          DevToolsModule.forRoot({ path: '/', guards: [AuthGuard] }),
+          SpaStaticMod,
+        ],
+        controllers: [StatusController],
+      });
+      const app2 = await createServer(RootMountSpaMod, { globalPrefix: '/api', logger: { level: 'silent' } });
+      try {
+        process.env.NODE_ENV = 'production';
+
+        // Unprefixed SPA routes MUST NOT be hijacked to 404 before prefix is inferred!
+        const spaHomeBefore = await app2.fetch('/');
+        assert.equal(spaHomeBefore.status, 200, 'Unprefixed GET / SPA must NOT be hijacked to 404');
+        assert.ok((await spaHomeBefore.text()).includes('SPA HOME'));
+
+        const spaAssetBefore = await app2.fetch('/assets/main.js');
+        assert.equal(spaAssetBefore.status, 200, 'Unprefixed GET /assets/main.js must NOT be hijacked to 404');
+        assert.ok((await spaAssetBefore.text()).includes('spa-bundle'));
+
+        // Prefixed disabled DevTools endpoints MUST return 404 (not 405, not 401)
+        assert.equal((await app2.fetch('/api', { method: 'POST' })).status, 404, 'POST /api must return 404 (not 405)');
+        assert.equal((await app2.fetch('/api/api/manifest.json', { method: 'DELETE' })).status, 404, 'DELETE /api/api/manifest.json must return 404 (not 405)');
+        assert.equal((await app2.fetch('/api/assets/devtools/client/app.js', { method: 'POST' })).status, 404, 'POST /api/assets/* must return 404 (not 405)');
+        assert.equal((await app2.fetch('/api')).status, 404, 'GET /api must return 404 (not 401)');
+        assert.equal((await app2.fetch('/api/api/manifest.json')).status, 404);
+        assert.equal((await app2.fetch('/api/assets/devtools/client/app.js')).status, 404);
+
+        // Unprefixed SPA routes STILL return 200 AFTER inferredGlobalPrefix is cached
+        const spaHomeAfter = await app2.fetch('/');
+        assert.equal(spaHomeAfter.status, 200);
+        const spaAssetAfter = await app2.fetch('/assets/main.js');
+        assert.equal(spaAssetAfter.status, 200);
+
+        // Non-DevTools controller under /api works normally
+        assert.equal((await app2.fetch('/api/status/ping')).status, 200);
+        assert.equal((await app2.fetch('/api/status/ping', { method: 'POST' })).status, 405);
+      } finally {
+        await app2.close();
+      }
+
+      // Case 3: Root-mounted DevTools (`path: '/'`) with NO globalPrefix (`''`) after post-init flip
+      process.env.NODE_ENV = 'development';
+      const UnprefixedRootMod = defineModule({
+        name: 'UnprefixedRootMod',
+        imports: [
+          AuthModule.forRoot({ secret: 'm27-test-secret-key-32-chars-min!' }),
+          DevToolsModule.forRoot({ path: '/', guards: [AuthGuard] }),
+        ],
+        controllers: [StatusController],
+      });
+      const app3 = await createServer(UnprefixedRootMod, { logger: { level: 'silent' } });
+      try {
+        process.env.NODE_ENV = 'production';
+        assert.equal((await app3.fetch('/', { method: 'POST' })).status, 404, 'POST / on unprefixed root DevTools must return 404 (not 405)');
+        assert.equal((await app3.fetch('/api/manifest.json', { method: 'DELETE' })).status, 404);
+        assert.equal((await app3.fetch('/assets/devtools/client/app.js', { method: 'POST' })).status, 404);
+        assert.equal((await app3.fetch('/')).status, 404, 'GET / on unprefixed root DevTools must return 404 (not 401)');
+        assert.equal((await app3.fetch('/status/ping')).status, 200);
+        assert.equal((await app3.fetch('/status/ping', { method: 'POST' })).status, 405);
+      } finally {
+        await app3.close();
+      }
+    } finally {
+      if (prevEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  it('[L-15] buildResolvedUrl ignores Object.prototype properties for missing path/wildcard params', () => {
+    // Missing :toString, :constructor, *valueOf must be flagged missing (never interpolated as native functions)
+    const missing = buildResolvedUrl({
+      fullPath: '/items/:toString/:constructor/*valueOf',
+      params: {},
+    });
+    assert.deepEqual(missing.missingParams, ['toString', 'constructor', 'valueOf']);
+    assert.equal(missing.pathWithQuery, '/items/:toString/:constructor/*valueOf');
+    assert.equal(missing.pathWithQuery.includes('native%20code'), false);
+
+    // Optional prototype-named params omitted cleanly when absent
+    const optMissing = buildResolvedUrl({
+      fullPath: '/items/:toString?/*constructor?',
+      params: {},
+    });
+    assert.deepEqual(optMissing.missingParams, []);
+    assert.equal(optMissing.pathWithQuery, '/items');
+
+    // Explicit own properties with prototype-like names still interpolate normally
+    const ownVals = buildResolvedUrl({
+      fullPath: '/items/:toString/:constructor/*valueOf',
+      params: { toString: 's1', constructor: 'c2', valueOf: 'a/b' },
+    });
+    assert.deepEqual(ownVals.missingParams, []);
+    assert.equal(ownVals.pathWithQuery, '/items/s1/c2/a/b');
+
+    // Null-prototype and null params objects work safely
+    const nullProtoParams = Object.assign(Object.create(null), { id: '42' });
+    const nullProtoRes = buildResolvedUrl({ fullPath: '/items/:id/:toString?', params: nullProtoParams });
+    assert.deepEqual(nullProtoRes.missingParams, []);
+    assert.equal(nullProtoRes.pathWithQuery, '/items/42');
+
+    const nullRes = buildResolvedUrl({ fullPath: '/items/:id', params: /** @type {any} */ (null) });
+    assert.deepEqual(nullRes.missingParams, ['id']);
+  });
+});

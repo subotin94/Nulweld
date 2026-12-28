@@ -11,7 +11,7 @@ import {
   stripStyleCommentsPreserveStringsAndUrls,
 } from './lexer.mjs';
 import { escapeHtmlAttr, parseHtmlTagAttrs, scanHtmlTags, serializeJsonForScript } from './html.mjs';
-import { isPathInside, toPosix, validateSafeDiskPath, walkFiles } from './utils.mjs';
+import { isPathInside, toPosix, validateSafeDiskPath, walkContainedFiles } from './utils.mjs';
 import { findOwningProject, resolveWorkspaceLibSpecifier } from './workspace.mjs';
 import { GLYPHS, createStyler, supportsColor } from './terminal.mjs';
 import { transformJsx, transformJsxDetailed } from '../tsx-compiler.mjs';
@@ -483,7 +483,11 @@ export function buildProjectGraph(workspace) {
   // 1. Static / dynamic source import analysis (+ HTML/CSS asset links into `/packages/*` & `/libs/*`)
   const ignorePaths = workspace.distDir ? new Set([path.resolve(workspace.distDir)]) : new Set();
   for (const project of workspace.projectList) {
-    const files = walkFiles(project.rootDir, WALK_IGNORE_DIRS, ignorePaths);
+    const files = walkContainedFiles(project.rootDir, {
+      ignoreDirs: WALK_IGNORE_DIRS,
+      ignorePaths,
+      containmentRoot: realWorkspaceRoot,
+    });
     for (const file of files) {
       if (file.endsWith('.d.ts') || file.endsWith('.d.mts')) continue;
       const relFile = toPosix(path.relative(workspace.rootDir, file));

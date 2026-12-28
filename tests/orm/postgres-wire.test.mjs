@@ -19,6 +19,7 @@ import {
   parsePgArray,
 } from '../../packages/orm/drivers/postgres-driver.js';
 import { adaptPgPool } from '../../packages/orm/drivers/adapters.js';
+import { DataSource } from '../../packages/orm/index.js';
 
 // ---------------------------------------------------------------------------
 // Minimal Pure-JS Self-Signed X.509 Certificate Builder (Zero External Deps)
@@ -2194,5 +2195,61 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
       for (const s of sockets) s.destroy();
       await new Promise((r) => srv.close(() => r(undefined)));
     }
+  });
+
+  it('[M-10] cleans up partial warmup sockets on PostgresDriver.connect() failure and invokes driver.close() unconditionally in DataSource.destroy()', async () => {
+    const srv = await startMockPgServer({
+      authMode: 'trust',
+      failConnectionNumbers: new Set([2]),
+    });
+    const driver = createPostgresDriver({
+      host: '127.0.0.1',
+      port: srv.port,
+      min: 3,
+      max: 5,
+      idleTimeoutMs: 5000,
+    });
+    try {
+      await assert.rejects(() => driver.connect());
+      // Allow server-side socket close events to settle
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(driver.poolStats.total, 0, 'Partial warmup failure must evict all opened clients');
+      assert.equal(driver.isConnected, false, 'Driver must not report connected after failed warmup');
+      assert.equal(srv.openSocketCount, 0, 'All partially warmed sockets must be closed on server');
+    } finally {
+      await driver.close();
+      await srv.close();
+    }
+
+    // DataSource.destroy() must always invoke idempotent driver.close() even when !_initialized and !driver.isConnected
+    let closeCalls = 0;
+    const ds = new DataSource({
+      type: 'custom',
+      driver: {
+        dialect: createPostgresDialect(),
+        get isConnected() {
+          return false;
+        },
+        async connect() {},
+        async close() {
+          closeCalls += 1;
+        },
+        async query() {
+          return { rows: [], rowCount: 0 };
+        },
+        async execute() {
+          return { rowCount: 0 };
+        },
+        async acquireConnection() {
+          throw new Error('not used');
+        },
+        async releaseConnection() {},
+        async ping() {
+          return false;
+        },
+      },
+    });
+    await ds.destroy();
+    assert.equal(closeCalls, 1, 'DataSource.destroy() must invoke driver.close() even when not initialized/connected');
   });
 });

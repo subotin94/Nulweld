@@ -616,6 +616,8 @@ class EffectNode {
       if (!this._disposed) {
         if (!threwCycle || this._deps.size === 0) {
           reconcileDeps(this, nextDeps);
+        } else {
+          this._state = DIRTY;
         }
         if (!threw) {
           let changed = false;
@@ -732,6 +734,8 @@ class ReactiveScopeNode {
       if (!this._disposed) {
         if (!threwCycle || this._deps.size === 0) {
           reconcileDeps(this, nextDeps);
+        } else {
+          this._state = DIRTY;
         }
         if (!threw) {
           let changed = false;

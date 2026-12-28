@@ -122,6 +122,158 @@ function hasUnboundedQuantifier(raw) {
 }
 
 /**
+ * Detect Annex B legacy octal escapes or numeric backreferences (`\0`..`\7`, `\057`, `\57`, etc.)
+ * inside a custom regex constraint (both inside and outside character classes), while ignoring
+ * escaped literal backslashes (`\\`).
+ * @param {string} raw
+ * @returns {boolean}
+ */
+function hasOctalEscape(raw) {
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === '\\' && i + 1 < raw.length) {
+      const next = raw[i + 1];
+      if (next >= '0' && next <= '7') {
+        return true;
+      }
+      i++;
+    }
+  }
+  return false;
+}
+
+/**
+ * Parse a regex quantifier starting at `raw[idx]` (`*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`).
+ * Returns the index immediately after the quantifier (including optional lazy `?`)
+ * and whether it can repeat more than once, or `null` if not a quantifier.
+ * @param {string} raw
+ * @param {number} idx
+ * @returns {{ nextIdx: number, repeating: boolean } | null}
+ */
+function parseRegexQuantifier(raw, idx) {
+  if (idx >= raw.length) return null;
+  const ch = raw[idx];
+  if (ch === '*' || ch === '+') {
+    const nextIdx = raw[idx + 1] === '?' ? idx + 2 : idx + 1;
+    return { nextIdx, repeating: true };
+  }
+  if (ch === '?') {
+    const nextIdx = raw[idx + 1] === '?' ? idx + 2 : idx + 1;
+    return { nextIdx, repeating: false };
+  }
+  if (ch === '{') {
+    const m = /^\{(\d+)(?:,(\d*))?\}/.exec(raw.slice(idx));
+    if (m) {
+      let nextIdx = idx + m[0].length;
+      if (raw[nextIdx] === '?') nextIdx++;
+      const min = Number(m[1]);
+      const hasComma = m[0].includes(',');
+      const maxStr = m[2];
+      const repeating = hasComma
+        ? (maxStr === '' || Number(maxStr) > 1)
+        : min > 1;
+      return { nextIdx, repeating };
+    }
+  }
+  return null;
+}
+
+/**
+ * Detect whether a custom regex fragment contains any quantified sub-expression inside
+ * an enclosing repeating quantified group (e.g. `(a+)+`, `((a+)+)+`, `([a-z]+)*`, `(?:a{1,5}){2,}`),
+ * regardless of slash matching.
+ * @param {string} raw
+ * @returns {boolean}
+ */
+function hasNestedQuantifier(raw) {
+  /** @type {Array<{ hasQuantifier: boolean }>} */
+  const stack = [{ hasQuantifier: false }];
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === '\\') {
+      if (i + 1 >= raw.length) break;
+      i += 2;
+      const q = parseRegexQuantifier(raw, i);
+      if (q) {
+        stack[stack.length - 1].hasQuantifier = true;
+        i = q.nextIdx;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      i++;
+      while (i < raw.length) {
+        if (raw[i] === '\\' && i + 1 < raw.length) {
+          i += 2;
+          continue;
+        }
+        if (raw[i] === ']') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      const q = parseRegexQuantifier(raw, i);
+      if (q) {
+        stack[stack.length - 1].hasQuantifier = true;
+        i = q.nextIdx;
+      }
+      continue;
+    }
+    if (ch === '(') {
+      let nextI = i + 1;
+      if (raw[nextI] === '?') {
+        if (raw[nextI + 1] === ':' || raw[nextI + 1] === '=' || raw[nextI + 1] === '!') {
+          nextI += 2;
+        } else if (raw[nextI + 1] === '<') {
+          if (raw[nextI + 2] === '=' || raw[nextI + 2] === '!') {
+            nextI += 3;
+          } else {
+            const closeAngle = raw.indexOf('>', nextI + 2);
+            if (closeAngle !== -1) nextI = closeAngle + 1;
+          }
+        }
+      }
+      stack.push({ hasQuantifier: false });
+      i = nextI;
+      continue;
+    }
+    if (ch === ')') {
+      i++;
+      const finished = stack.length > 1 ? /** @type {{ hasQuantifier: boolean }} */ (stack.pop()) : { hasQuantifier: false };
+      const q = parseRegexQuantifier(raw, i);
+      if (q) {
+        if (q.repeating && finished.hasQuantifier) {
+          return true;
+        }
+        stack[stack.length - 1].hasQuantifier = true;
+        i = q.nextIdx;
+      } else if (finished.hasQuantifier) {
+        stack[stack.length - 1].hasQuantifier = true;
+      }
+      continue;
+    }
+    if (ch === '*' || ch === '+' || ch === '?' || ch === '{') {
+      const q = parseRegexQuantifier(raw, i);
+      if (q) {
+        stack[stack.length - 1].hasQuantifier = true;
+        i = q.nextIdx;
+        continue;
+      }
+    }
+    i++;
+    if (ch !== '|' && ch !== '^' && ch !== '$') {
+      const q = parseRegexQuantifier(raw, i);
+      if (q) {
+        stack[stack.length - 1].hasQuantifier = true;
+        i = q.nextIdx;
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * Parse a single regex atom (literal char or escape) for slash-match analysis.
  * @param {string} raw
  * @param {number} idx
@@ -269,7 +421,14 @@ function compilePathnamePattern(pathnamePattern) {
         if (depth !== 0) {
           throw new TypeError(`Unclosed "(" in URLPattern: "${pathnamePattern}"`);
         }
-        pattern = toNonCapturingGroups(src.slice(start, i - 1));
+        const rawConstraint = src.slice(start, i - 1);
+        if (hasOctalEscape(rawConstraint)) {
+          throw new TypeError(`Octal escape in URLPattern constraint is not allowed: "${pathnamePattern}"`);
+        }
+        pattern = toNonCapturingGroups(rawConstraint);
+        if (hasNestedQuantifier(pattern)) {
+          throw new TypeError(`Nested quantifier in URLPattern constraint is not allowed: "${pathnamePattern}"`);
+        }
         isCustom = true;
       }
       let modifier = '';
@@ -359,7 +518,14 @@ function compilePathnamePattern(pathnamePattern) {
       if (depth !== 0) {
         throw new TypeError(`Unclosed "(" in URLPattern: "${pathnamePattern}"`);
       }
-      const inner = toNonCapturingGroups(src.slice(start, i - 1));
+      const rawInner = src.slice(start, i - 1);
+      if (hasOctalEscape(rawInner)) {
+        throw new TypeError(`Octal escape in URLPattern constraint is not allowed: "${pathnamePattern}"`);
+      }
+      const inner = toNonCapturingGroups(rawInner);
+      if (hasNestedQuantifier(inner)) {
+        throw new TypeError(`Nested quantifier in URLPattern constraint is not allowed: "${pathnamePattern}"`);
+      }
       groups.push(String(wildcardCount++));
       regexStr += `(${inner})`;
       continue;

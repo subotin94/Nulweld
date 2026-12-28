@@ -84,6 +84,24 @@ function parseQueryBool(value) {
   return false;
 }
 
+/**
+ * Strictly parse an optional JSON body boolean flag (`true`/`false`, `'true'`/`'false'`, `'1'`/`'0'`),
+ * rejecting invalid non-boolean values with `400 BadRequestException`.
+ * @param {any} value
+ * @param {string} fieldName
+ * @returns {boolean}
+ */
+function parseStrictBoolFlag(value, fieldName) {
+  if (value === undefined || value === null) return false;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    if (lower === 'true' || lower === '1') return true;
+    if (lower === 'false' || lower === '0') return false;
+  }
+  throw new BadRequestException(`Invalid boolean value for "${fieldName}".`);
+}
+
 const MAX_FILTER_ARRAY_ITEMS = 200;
 const MAX_SEARCH_LENGTH = 200;
 
@@ -95,6 +113,9 @@ const MAX_SEARCH_LENGTH = 200;
  * @returns {T}
  */
 function cloneSnapshot(snapshot) {
+  if (typeof snapshot === 'function' || typeof snapshot === 'symbol') {
+    return /** @type {any} */ (null);
+  }
   if (snapshot === null || snapshot === undefined || typeof snapshot !== 'object') {
     return snapshot;
   }
@@ -648,7 +669,7 @@ export class AdminService {
             icon: act.icon || null,
             variant: act.variant,
             confirm: act.confirm,
-            allowDeleted: Boolean(act.allowDeleted),
+            allowDeleted: Boolean(act.allowDeleted && publicSoftDelete),
           });
         }
       }
@@ -665,7 +686,13 @@ export class AdminService {
           resolved = null;
         }
         const fkProp = resolved?.fkCol?.propertyName || rel.foreignKey || null;
-        if (fkProp && resource.hiddenFields.has(fkProp)) continue;
+        const fkColName = resolved?.fkCol?.columnName || null;
+        if (
+          (fkProp && (resource.hiddenFields.has(fkProp) || resource.hiddenColumnNames.has(fkProp))) ||
+          (fkColName && resource.hiddenColumnNames.has(fkColName))
+        ) {
+          continue;
+        }
 
         const targetMeta = resolved?.targetMeta || null;
         const targetRes = targetMeta
@@ -1538,22 +1565,22 @@ export class AdminService {
     const repo = ds.getRepository(resource.entity);
     const pkProp = resource.pkCol.propertyName;
 
+    const publicSoftDelete = Boolean(resource.softDelete && !resource.deletedAtHidden);
+    const reqWithDeleted = parseStrictBoolFlag(body.withDeleted, 'withDeleted');
     let withDeleted = false;
-    if (Boolean(body.withDeleted)) {
-      if (resource.deletedAtHidden) {
+    if (reqWithDeleted) {
+      if (!publicSoftDelete) {
         throw new BadRequestException(`Soft-delete filtering is not available on resource "${resource.slug}".`);
       }
-      if (resource.softDelete) {
-        if (!action.allowDeleted) {
-          throw new ForbiddenException(
-            `Action "${action.id}" on resource "${resource.slug}" does not permit operating on soft-deleted records.`
-          );
-        }
-        if (action.permission === null) {
-          await this.assertPermission(resource, 'canRestore', ctx);
-        }
-        withDeleted = true;
+      if (!action.allowDeleted) {
+        throw new ForbiddenException(
+          `Action "${action.id}" on resource "${resource.slug}" does not permit operating on soft-deleted records.`
+        );
       }
+      if (action.permission === null) {
+        await this.assertPermission(resource, 'canRestore', ctx);
+      }
+      withDeleted = true;
     }
 
     if (action.scope === 'bulk') {

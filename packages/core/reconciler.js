@@ -369,7 +369,9 @@ export function escalateBoundaryError(startBoundary, initialErr, phase, savedEff
     const anchor = findNextDomSibling(currBoundary);
     const oldChild = currBoundary.child;
     currBoundary.child = null;
-    unmountInstance(oldChild, true);
+    try {
+      unmountInstance(oldChild, true);
+    } catch {}
 
     currBoundary.hasError = true;
     currBoundary.error = currErr;
@@ -560,7 +562,9 @@ export function createErrorBoundaryReset(inst) {
       inst.child = null;
       inst.hasError = false;
       inst.error = null;
-      unmountInstance(oldFallback, true);
+      try {
+        unmountInstance(oldFallback, true);
+      } catch {}
 
       /** @type {any[]} */
       const created = [];
@@ -1628,7 +1632,9 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
       inst.error = null;
       const oldFallback = inst.child;
       inst.child = null;
-      unmountInstance(oldFallback, true);
+      try {
+        unmountInstance(oldFallback, true);
+      } catch {}
       mountBoundaryChildren(inst, nextItem, parentDom, anchor, context, isSvg, depth, true, deferredRefs, 'update');
       return inst;
     }

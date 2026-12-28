@@ -22,10 +22,12 @@ const __dirname = path.dirname(__filename);
 
 const LAYER_HEADER = '@layer nc.reset, nc.tokens, nc.base, nc.components;';
 const SAFE_IDENT_RE = /^[a-zA-Z0-9_-]+$/;
-const SAFE_TOKEN_KEY_RE = /^_?[a-zA-Z0-9-]+$/;
+const SAFE_CUSTOM_TOKEN_KEY_RE = /^[a-zA-Z0-9-]+$/;
+const ALLOWED_DIRECT_CSS_PROP_KEYS = new Set(['_color-scheme']);
 const SAFE_SELECTOR_RE = /^[a-zA-Z0-9_\s,.*#:\[\]="'>+~()-]+$/;
 const UNSAFE_CSS_VALUE_CHARS_RE = /[\x00-\x08\x0a-\x1f\x7f{};]/;
 const FORBIDDEN_CSS_AT_RULE_RE = /@(?:import|charset|namespace)\b/i;
+const FORBIDDEN_CSS_FUNC_RE = /(?<![a-zA-Z0-9_-])(?:-[a-z0-9-]+-)?(?:image-set|image|src|expression)\s*\(/i;
 const CSS_URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 
 /**
@@ -43,24 +45,37 @@ function assertSafeIdentifier(value, label) {
 }
 
 /**
- * Enforce `/^_?[a-zA-Z0-9-]+$/` on Sass map / CSS custom property token keys to prevent
- * CSS property-name injection and block breakout.
+ * Enforce strict token key syntax on Sass map / CSS custom property token keys to prevent
+ * CSS property-name injection and arbitrary `:root` property emission. Only explicitly
+ * allowlisted `_`-prefixed direct CSS properties (`_color-scheme`) are permitted.
  * @param {string} key
  * @param {string} [label]
  * @returns {string}
  */
 export function assertSafeTokenKey(key, label = 'Sass map key') {
-  if (typeof key !== 'string' || !SAFE_TOKEN_KEY_RE.test(key)) {
-    throw new Error(`Invalid ${label}: "${String(key)}" (expected /^_?[a-zA-Z0-9-]+$/)`);
+  if (typeof key !== 'string') {
+    throw new Error(`Invalid ${label}: "${String(key)}"`);
+  }
+  if (key.startsWith('_')) {
+    if (!ALLOWED_DIRECT_CSS_PROP_KEYS.has(key)) {
+      throw new Error(
+        `Invalid ${label}: "${key}" (disallowed direct CSS property key; allowed: ${[...ALLOWED_DIRECT_CSS_PROP_KEYS].join(', ')})`,
+      );
+    }
+    return key;
+  }
+  if (!SAFE_CUSTOM_TOKEN_KEY_RE.test(key)) {
+    throw new Error(`Invalid ${label}: "${key}" (expected /^[a-zA-Z0-9-]+$/)`);
   }
   return key;
 }
 
 /**
  * Reject CSS block breakout, comment injection, control characters, `@import`,
- * backslash escapes, and external/unsafe `url(...)` schemes in emitted token values
- * while allowing legitimate colors, lengths, numbers, shadows, font stacks, and
- * `calc`/`rgba`/`color-mix`/`var(...)` expressions.
+ * backslash escapes, unsafe CSS URL-fetching/script functions (`image-set()`,
+ * `-webkit-image-set()`, `image()`, `src()`, `expression()`), and external/modifier/unsafe
+ * `url(...)` values while allowing legitimate colors, lengths, numbers, shadows, font stacks,
+ * safe local relative `url(...)` references, and `calc`/`rgba`/`color-mix`/`var(...)` expressions.
  * @param {string} value
  * @param {string} [label]
  * @returns {string}
@@ -76,7 +91,8 @@ export function assertSafeCssValue(value, label = 'CSS token value') {
     value.includes('/*') ||
     value.includes('*/') ||
     value.includes('\\') ||
-    FORBIDDEN_CSS_AT_RULE_RE.test(trimmed)
+    FORBIDDEN_CSS_AT_RULE_RE.test(trimmed) ||
+    FORBIDDEN_CSS_FUNC_RE.test(trimmed)
   ) {
     throw new Error(`Unsafe ${label}: "${value}"`);
   }
@@ -117,14 +133,28 @@ export function assertSafeCssValue(value, label = 'CSS token value') {
   while ((match = urlRe.exec(trimmed)) !== null) {
     const openIdx = match.index + match[0].length - 1;
     const closeIdx = findMatchingDelim(trimmed, openIdx, '(', ')');
-    let inner = trimmed.slice(openIdx + 1, closeIdx).trim();
-    if (
-      (inner.startsWith('"') && inner.endsWith('"') && inner.length >= 2) ||
-      (inner.startsWith("'") && inner.endsWith("'") && inner.length >= 2)
-    ) {
-      inner = inner.slice(1, -1).trim();
+    if (closeIdx === -1) {
+      throw new Error(`Unsafe ${label} (unterminated url()): "${value}"`);
     }
-    const compact = inner.replace(/[\x00-\x20\x7f]+/g, '');
+    const inner = trimmed.slice(openIdx + 1, closeIdx).trim();
+    if (!inner) {
+      throw new Error(`Unsafe ${label} (empty url()): "${value}"`);
+    }
+    let target;
+    if (inner[0] === '"' || inner[0] === "'") {
+      const q = inner[0];
+      const endQuote = inner.indexOf(q, 1);
+      if (endQuote !== inner.length - 1) {
+        throw new Error(`Unsafe ${label} (disallowed url() modifier or syntax): "${value}"`);
+      }
+      target = inner.slice(1, -1).trim();
+    } else {
+      if (/[\s"'()]/.test(inner)) {
+        throw new Error(`Unsafe ${label} (disallowed url() modifier or syntax): "${value}"`);
+      }
+      target = inner;
+    }
+    const compact = target.replace(/[\x00-\x20\x7f]+/g, '');
     if (!compact || compact.startsWith('//') || CSS_URL_SCHEME_RE.test(compact)) {
       throw new Error(`Unsafe ${label} (disallowed url()): "${value}"`);
     }

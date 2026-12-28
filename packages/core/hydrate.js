@@ -766,29 +766,36 @@ export function hydrate(vnode, container, options) {
     ROOTS.set(container, { instance: hydratedInstance });
     committedRoot = true;
 
-    for (let i = 0; i < hydratedEvents.length; i++) {
-      const entry = hydratedEvents[i];
-      if (entry.inst && entry.inst.unmounted) continue;
-      setEventProp(entry.dom, entry.key, entry.val);
-    }
+    renderState.commitDepth++;
+    beginCommitBatch();
+    try {
+      for (let i = 0; i < hydratedEvents.length; i++) {
+        const entry = hydratedEvents[i];
+        if (entry.inst && entry.inst.unmounted) continue;
+        setEventProp(entry.dom, entry.key, entry.val);
+      }
 
-    for (let i = 0; i < hydratedRefs.length; i++) {
-      const entry = hydratedRefs[i];
-      if (entry.inst && (entry.inst.unmounted || entry.inst.ref !== entry.ref)) continue;
-      try {
-        if (entry.inst) {
-          entry.inst.refApplied = true;
-        }
-        applyRef(entry.ref, entry.dom);
-      } catch (err) {
-        if (entry.inst && !entry.inst.unmounted && entry.inst.ref === entry.ref) {
-          entry.inst.refApplied = false;
-        }
-        if (!hasError) {
-          hasError = true;
-          firstError = err;
+      for (let i = 0; i < hydratedRefs.length; i++) {
+        const entry = hydratedRefs[i];
+        if (entry.inst && (entry.inst.unmounted || entry.inst.ref !== entry.ref)) continue;
+        try {
+          if (entry.inst) {
+            entry.inst.refApplied = true;
+          }
+          applyRef(entry.ref, entry.dom);
+        } catch (err) {
+          if (entry.inst && !entry.inst.unmounted && entry.inst.ref === entry.ref) {
+            entry.inst.refApplied = false;
+          }
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
         }
       }
+    } finally {
+      renderState.commitDepth--;
+      endCommitBatch();
     }
     pending = renderState.commitEffects;
   } catch (err) {

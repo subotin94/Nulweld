@@ -597,8 +597,8 @@ export class RouteRegistry {
     const ctrlOptFilters = [];
     /** @type {any} */
     let ctrlOptVersion = undefined;
-    /** @type {Record<string, any>} */
-    let classLevelMeta = {};
+    /** @type {Map<Function, Record<string, any>>} */
+    const classMetaLayers = new Map();
     for (const cls of ctorChain) {
       const ownCtrl = getOwnCtorOrProtoMeta(cls, CONTROLLER_META);
       const ownCtrlGuards = ownCtrl && typeof ownCtrl === 'object' && Array.isArray(ownCtrl.guards)
@@ -625,8 +625,7 @@ export class RouteRegistry {
           : hasCustomMeta
             ? ownClassCustomMeta
             : ownCtrlMeta;
-        const clsLayer = mergeGuardMetadata(ownAllClassGuards, ownClassMeta);
-        classLevelMeta = mergeClassAndMethodMeta(classLevelMeta, clsLayer);
+        classMetaLayers.set(cls, mergeGuardMetadata(ownAllClassGuards, ownClassMeta));
       }
     }
 
@@ -663,8 +662,12 @@ export class RouteRegistry {
       const combinedTags = [...new Set([...(ctrlMeta.tags || []), ...(r.tags || [])])];
 
       /** @type {Record<string, any>} */
-      let combinedMeta = { ...classLevelMeta };
+      let combinedMeta = {};
       for (const cls of ctorChain) {
+        const clsLayer = classMetaLayers.get(cls);
+        if (clsLayer) {
+          combinedMeta = mergeClassAndMethodMeta(combinedMeta, clsLayer);
+        }
         const ownMethodGuards = getOwnPipelineItems(cls, GUARDS_META, propertyKey);
         const ownMethodCustomMeta = getOwnRouteMeta(cls, propertyKey);
         if (ownMethodGuards.length > 0 || Object.keys(ownMethodCustomMeta).length > 0) {

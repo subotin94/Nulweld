@@ -1430,4 +1430,167 @@ describe('@nulweld/schema — class-validator / class-transformer DTOs', () => {
     // Parent metadata must remain untouched
     assert.equal(validateSync(plainToInstance(BaseRequiredDto, {}), { groups: ['patch'] }).length, 2);
   });
+
+  it('[M-5][M-6][L-3] enforces scan/array complexity budgets, tracks plain-object cycles under @ValidateNested/@Type, and preserves omitted/picked keys in passthrough()', async () => {
+    // 1. [M-5] Part A: cyclic diamond DAG in scanNestedForbiddenKey (plainToInstance & classToSchema.safeParse)
+    class AnyHolderDto {
+      data;
+    }
+    IsOptional()(AnyHolderDto.prototype, 'data');
+
+    const depth = 20;
+    const nodes = Array.from({ length: depth + 1 }, () => ({}));
+    for (let i = 0; i < depth; i += 1) {
+      nodes[i].a = nodes[i + 1];
+      nodes[i].b = nodes[i + 1];
+    }
+    // Back-edge forces minLowlink < depth so cleanMemo is disabled on every node
+    nodes[depth].back = nodes[0];
+
+    const tScan1 = performance.now();
+    assert.throws(
+      () => plainToInstance(AnyHolderDto, { data: nodes[0] }),
+      (err) => err instanceof SchemaValidationError && err.issues[0]?.code === 'max_complexity',
+      'plainToInstance must bound cyclic diamond traversal with max_complexity',
+    );
+    const scanMs1 = performance.now() - tScan1;
+    assert.ok(scanMs1 < 500, `Expected bounded plainToInstance cyclic scan (<500ms), took ${scanMs1.toFixed(1)}ms`);
+
+    const holderSchema = classToSchema(AnyHolderDto);
+    const tScan2 = performance.now();
+    const parseRes = holderSchema.safeParse({ data: nodes[0] });
+    const scanMs2 = performance.now() - tScan2;
+    assert.equal(parseRes.ok, false);
+    assert.equal(parseRes.issues[0]?.code, 'max_complexity');
+    assert.ok(scanMs2 < 500, `Expected bounded safeParse cyclic scan (<500ms), took ${scanMs2.toFixed(1)}ms`);
+
+    // 1. [M-5] Part B: acyclic nested-array diamond under @Type(() => Number) must enforce _budget in convertWithTypeCtor
+    class ArrayDiamondDto {
+      matrix;
+    }
+    IsOptional()(ArrayDiamondDto.prototype, 'matrix');
+    Type(() => Number)(ArrayDiamondDto.prototype, 'matrix');
+
+    let arrDag = ['1', '2'];
+    for (let i = 0; i < 18; i += 1) {
+      arrDag = [arrDag, arrDag];
+    }
+    const tArr = performance.now();
+    assert.throws(
+      () => plainToInstance(ArrayDiamondDto, { matrix: arrDag }),
+      (err) => err instanceof SchemaValidationError && err.issues[0]?.code === 'max_complexity',
+      'convertWithTypeCtor must bound nested-array diamond expansion with max_complexity',
+    );
+    const arrMs = performance.now() - tArr;
+    assert.ok(arrMs < 500, `Expected bounded nested-array hydration (<500ms), took ${arrMs.toFixed(1)}ms`);
+
+    // Also bounded when invoked via classToSchema().safeParse()
+    const arrSchemaRes = classToSchema(ArrayDiamondDto).safeParse({ matrix: arrDag });
+    assert.equal(arrSchemaRes.ok, false);
+    assert.equal(arrSchemaRes.issues[0]?.code, 'max_complexity');
+
+    // 2. [M-6] Plain-object cycles under @ValidateNested() @Type(() => PlainCycleNodeDto)
+    class PlainCycleNodeDto {
+      name;
+      next;
+      left;
+      right;
+    }
+    IsString()(PlainCycleNodeDto.prototype, 'name');
+    IsOptional()(PlainCycleNodeDto.prototype, 'next');
+    ValidateNested()(PlainCycleNodeDto.prototype, 'next');
+    Type(() => PlainCycleNodeDto)(PlainCycleNodeDto.prototype, 'next');
+    IsOptional()(PlainCycleNodeDto.prototype, 'left');
+    ValidateNested()(PlainCycleNodeDto.prototype, 'left');
+    Type(() => PlainCycleNodeDto)(PlainCycleNodeDto.prototype, 'left');
+    IsOptional()(PlainCycleNodeDto.prototype, 'right');
+    ValidateNested()(PlainCycleNodeDto.prototype, 'right');
+    Type(() => PlainCycleNodeDto)(PlainCycleNodeDto.prototype, 'right');
+
+    // Direct self-cycle in plain object child
+    const selfPlain = { name: 'self' };
+    selfPlain.next = selfPlain;
+    const selfRoot = new PlainCycleNodeDto();
+    selfRoot.name = 'root';
+    selfRoot.next = selfPlain;
+    assert.deepEqual(validateSync(selfRoot), []);
+    assert.deepEqual(await validate(selfRoot), []);
+
+    // Mutual 2-node plain-object cycle (a <-> b) with branching edges
+    const plainA = { name: 'A' };
+    const plainB = { name: 'B' };
+    plainA.left = plainB;
+    plainA.right = plainB;
+    plainB.left = plainA;
+    plainB.right = plainA;
+    const branchRoot = new PlainCycleNodeDto();
+    branchRoot.name = 'root';
+    branchRoot.next = plainA;
+    const tCycle = performance.now();
+    assert.deepEqual(validateSync(branchRoot), []);
+    const cycleMs = performance.now() - tCycle;
+    assert.ok(cycleMs < 200, `Expected fast plain-cycle validation (<200ms), took ${cycleMs.toFixed(1)}ms`);
+
+    // Invalid property inside a plain cycle must still be caught cleanly
+    const badPlain = { name: 999 };
+    badPlain.next = badPlain;
+    const badRoot = new PlainCycleNodeDto();
+    badRoot.name = 'root';
+    badRoot.next = badPlain;
+    const badErrs = validateSync(badRoot);
+    assert.equal(badErrs.length, 1);
+    assert.equal(badErrs[0].property, 'next');
+
+    // 3. [L-3] ClassObjectSchema.omit().passthrough() / .pick().passthrough() preserves projected-out keys
+    //    while still respecting @Exclude() and explicit groups exclusions
+    class ProjectionDto {
+      name;
+      bio;
+      role;
+      internalSecret;
+    }
+    IsString()(ProjectionDto.prototype, 'name');
+    IsString()(ProjectionDto.prototype, 'bio');
+    Expose({ groups: ['admin'] })(ProjectionDto.prototype, 'role');
+    IsString({ groups: ['admin'] })(ProjectionDto.prototype, 'role');
+    Exclude()(ProjectionDto.prototype, 'internalSecret');
+    IsString()(ProjectionDto.prototype, 'internalSecret');
+
+    const omittedPass = classToSchema(ProjectionDto).omit(['bio']).passthrough();
+    const omittedOut = omittedPass.parse({
+      name: 'Alice',
+      bio: 42, // omitted DTO prop should pass through unvalidated like s.object().omit().passthrough()
+      extraKey: 'kept',
+      internalSecret: 'must-stay-excluded',
+    });
+    assert.equal(omittedOut.name, 'Alice');
+    assert.equal(omittedOut.bio, 42);
+    assert.equal(omittedOut.extraKey, 'kept');
+    assert.equal(omittedOut.internalSecret, undefined);
+
+    const pickedPass = classToSchema(ProjectionDto).pick(['name']).passthrough();
+    const pickedOut = pickedPass.parse({
+      name: 'Bob',
+      bio: 'passed-through',
+      extraKey: true,
+      internalSecret: 'must-stay-excluded',
+    });
+    assert.equal(pickedOut.name, 'Bob');
+    assert.equal(pickedOut.bio, 'passed-through');
+    assert.equal(pickedOut.extraKey, true);
+    assert.equal(pickedOut.internalSecret, undefined);
+
+    // Explicit groups exclusion is still enforced even when omit().passthrough() is used
+    const groupedOmitPass = classToSchema(ProjectionDto, { groups: ['user'] }).omit(['bio']).passthrough();
+    const groupedOut = groupedOmitPass.parse({
+      name: 'Carol',
+      bio: 'omitted-kept',
+      role: 'admin-should-not-leak',
+      extraKey: 'kept',
+    });
+    assert.equal(groupedOut.name, 'Carol');
+    assert.equal(groupedOut.bio, 'omitted-kept');
+    assert.equal(groupedOut.role, undefined);
+    assert.equal(groupedOut.extraKey, 'kept');
+  });
 });

@@ -4,7 +4,7 @@
  * Hierarchical navigation trail with icons, custom separators, overflow collapse, and `aria-current="page"`.
  */
 
-import { h, Component, signal } from '../../core/index.js';
+import { h, Component, signal, effect } from '../../core/index.js';
 import { cx, unwrap } from './shared.js';
 import { NcIcon } from './icon.js';
 
@@ -104,6 +104,21 @@ export class NcBreadcrumb extends Component {
         this.expanded.value = false;
       }
     }
+  }
+
+  afterViewInit() {
+    const disposeItems = effect(() => {
+      const nextSig = buildBreadcrumbItemsSignature((this.props || {}).items);
+      if (nextSig !== this._lastItemsSig) {
+        this._lastItemsSig = nextSig;
+        if (this.expanded.peek()) {
+          this.expanded.value = false;
+        }
+      }
+    });
+    return () => {
+      disposeItems();
+    };
   }
 
   render() {

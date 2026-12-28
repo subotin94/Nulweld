@@ -539,4 +539,103 @@ describe('renderToString — SSR & XSS security', () => {
       '<div aria-hidden="true" aria-expanded="false" draggable="false" spellcheck="true" contenteditable="false"></div>',
     );
   });
+
+  it('H-1: handles MathML <annotation-xml> -> <svg> namespace transition per WHATWG HTML5 §13.2.6.1', () => {
+    const xssCases = [
+      h('math', null, h('annotation-xml', null, h('svg', null, h('mi', null, h('style', null, '<img src=x onerror=alert(1)>'))))),
+      h('math', null, h('annotation-xml', { encoding: 'application/mathml+xml' }, h('svg', null, h('mi', null, h('style', null, '<img src=x onerror=alert(1)>'))))),
+      h('math', null, h('annotation-xml', { encoding: 'text/html' }, h('svg', null, h('mi', null, h('style', null, '<img src=x onerror=alert(1)>'))))),
+      h('math', null, h('annotation-xml', null, h('svg', null, h('script', null, '<img src=x onerror=alert(1)>')))),
+      h('math', null, h('annotation-xml', null, h('annotation-xml', null, h('svg', null, h('mi', null, h('style', null, '<img src=x onerror=alert(1)>')))))),
+      h('math', null, h('annotation-xml', null, h('mrow', null, h('svg', null, h('desc', null, h('style', null, '<img src=x onerror=alert(1)>')))))),
+      h('math', null, h('mtext', null, h('mglyph', null, h('annotation-xml', null, h('svg', null, h('mi', null, h('style', null, '<img src=x onerror=alert(1)>'))))))),
+    ];
+
+    for (const vnode of xssCases) {
+      const out = renderToString(vnode);
+      assert.ok(!out.includes('<img'), `MathML annotation-xml -> svg must escape raw HTML tags: ${out}`);
+      assert.ok(out.includes('&lt;img src=x onerror=alert(1)&gt;'), `Expected escaped payload in: ${out}`);
+    }
+
+    // Spec-valid integration points inside <annotation-xml> still allow raw text <style>
+    assert.equal(
+      renderToString(h('math', null, h('annotation-xml', null, h('mi', null, h('style', null, '.a > .b { content: "</style>"; }'))))),
+      '<math><annotation-xml><mi><style>.a > .b { content: "<\\/style>"; }</style></mi></annotation-xml></math>',
+    );
+    assert.equal(
+      renderToString(h('math', null, h('annotation-xml', null, h('svg', null, h('desc', null, h('style', null, '.a > .b { content: "</style>"; }')))))),
+      '<math><annotation-xml><svg><desc><style>.a > .b { content: "<\\/style>"; }</style></desc></svg></annotation-xml></math>',
+    );
+    assert.equal(
+      renderToString(
+        h('math', null, h('annotation-xml', null, h('annotation-xml', { encoding: 'text/html' }, h('style', null, '.a > .b { content: "</style>"; }')))),
+      ),
+      '<math><annotation-xml><annotation-xml encoding="text/html"><style>.a > .b { content: "<\\/style>"; }</style></annotation-xml></annotation-xml></math>',
+    );
+  });
+
+  it('H-2: HTML-escapes <style>/<script> nested inside HTML RCDATA/RAWTEXT containers and <style> inside <select>', () => {
+    const containers = ['title', 'textarea', 'iframe', 'xmp', 'noembed', 'noframes', 'noscript'];
+    for (const containerTag of containers) {
+      const payload = `</${containerTag}><img src=x onerror=alert(1)>`;
+      for (const rawTag of ['style', 'script']) {
+        const directOut = renderToString(h(containerTag, null, h(rawTag, null, payload)));
+        assert.ok(!directOut.includes('<img'), `<${containerTag}><${rawTag}> must escape breakout: ${directOut}`);
+        assert.ok(
+          directOut.includes(`&lt;/${containerTag}&gt;&lt;img src=x onerror=alert(1)&gt;`),
+          `Expected escaped payload in <${containerTag}><${rawTag}>: ${directOut}`,
+        );
+
+        // Even deeply nested via <svg><foreignObject>, outer RCDATA/RAWTEXT must stay escape-all
+        const nestedOut = renderToString(
+          h(containerTag, null, h('svg', null, h('foreignObject', null, h(rawTag, null, payload)))),
+        );
+        assert.ok(!nestedOut.includes('<img'), `nested <${containerTag}>...<${rawTag}> must escape breakout: ${nestedOut}`);
+      }
+    }
+
+    // HTML RCDATA/RAWTEXT entered from MathML text integration point must also escape
+    const mathTitleOut = renderToString(
+      h('math', null, h('mi', null, h('title', null, h('style', null, '</title><img src=x onerror=alert(1)>')))),
+    );
+    assert.ok(!mathTitleOut.includes('<img'));
+    assert.ok(mathTitleOut.includes('&lt;/title&gt;&lt;img src=x onerror=alert(1)&gt;'));
+
+    // <select><style> (direct, nested, or via <math><mi>) must escape closing-tag breakout
+    const selectStyleCases = [
+      h('select', null, h('style', null, '</select><img src=x onerror=alert(1)>')),
+      h('select', null, h('option', null, h('style', null, '</select><img src=x onerror=alert(1)>'))),
+      h('select', null, h('svg', null, h('foreignObject', null, h('style', null, '</select><img src=x onerror=alert(1)>')))),
+      h('math', null, h('mi', null, h('select', null, h('style', null, '</select><img src=x onerror=alert(1)>')))),
+    ];
+    for (const vnode of selectStyleCases) {
+      const out = renderToString(vnode);
+      assert.ok(!out.includes('<img'), `<select>...<style> must escape breakout: ${out}`);
+      assert.ok(out.includes('&lt;/select&gt;&lt;img src=x onerror=alert(1)&gt;'));
+    }
+
+    // <select><textarea><script> pops <select> and enters textarea RCDATA -> must escape
+    const selectTextareaScript = renderToString(
+      h('select', null, h('textarea', null, h('script', null, '</textarea><img src=x onerror=alert(1)>'))),
+    );
+    assert.ok(!selectTextareaScript.includes('<img'));
+    assert.ok(selectTextareaScript.includes('&lt;/textarea&gt;&lt;img src=x onerror=alert(1)&gt;'));
+
+    // Spec-valid <svg><title> remains an SVG HTML integration point, while inner HTML <title> escapes
+    assert.equal(
+      renderToString(h('svg', null, h('title', null, h('style', null, '.a > .b { content: "</style>"; }')))),
+      '<svg><title><style>.a > .b { content: "<\\/style>"; }</style></title></svg>',
+    );
+    const svgDoubleTitle = renderToString(
+      h('svg', null, h('title', null, h('title', null, h('style', null, '</title><img src=x onerror=alert(1)>')))),
+    );
+    assert.ok(!svgDoubleTitle.includes('<img'));
+    assert.ok(svgDoubleTitle.includes('&lt;/title&gt;&lt;img src=x onerror=alert(1)&gt;'));
+
+    // Spec-valid <select><script> keeps script rawtext with </script neutralization
+    assert.equal(
+      renderToString(h('select', null, h('script', null, 'if (a < b) { const s = "</script>"; }'))),
+      '<select><script>if (a < b) { const s = "<\\/script>"; }</script></select>',
+    );
+  });
 });

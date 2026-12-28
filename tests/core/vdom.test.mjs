@@ -1387,4 +1387,50 @@ describe('vdom — mount, patch, props, Class Components, auto-tracking signals,
     render(null, container);
     assert.deepEqual(clsEvents, ['Y', null, 'X', null]);
   });
+
+  it('L-1: h() does not flatten or stringify children for custom components while preserving Context.Provider flattening', () => {
+    const sym = Symbol('custom-child');
+    const nullProto = Object.create(null);
+    nullProto.tag = 'ok';
+
+    let toStringCalls = 0;
+    const trackedObj = {
+      toString() {
+        toStringCalls++;
+        return 'stringified';
+      },
+    };
+
+    function Custom(props) {
+      return h('span', null, typeof props.children);
+    }
+
+    // Symbol and null-prototype object children must NOT throw TypeError in h() for custom components
+    const vSym = h(Custom, null, sym);
+    assert.strictEqual(vSym.props.children, sym);
+    assert.deepEqual(vSym.children, []);
+
+    const vNullProto = h(Custom, null, nullProto);
+    assert.strictEqual(vNullProto.props.children, nullProto);
+    assert.deepEqual(vNullProto.children, []);
+
+    const vPropsChild = h(Custom, { children: nullProto });
+    assert.strictEqual(vPropsChild.props.children, nullProto);
+    assert.deepEqual(vPropsChild.children, []);
+
+    // Custom component must not invoke toString() on object/render-prop children
+    const vTracked = h(Custom, null, trackedObj);
+    assert.strictEqual(vTracked.props.children, trackedObj);
+    assert.equal(toStringCalls, 0, 'h() must not stringify children for custom components');
+
+    // Host element still flattens and stringifies children
+    const vHost = h('div', null, trackedObj);
+    assert.equal(toStringCalls, 1);
+    assert.deepEqual(vHost.children, ['stringified']);
+
+    // Context.Provider still flattens children into vnode.children
+    const Ctx = createContext('d');
+    const vCtx = h(Ctx.Provider, { value: 'x' }, ['a', ['b', null, false, 3]]);
+    assert.deepEqual(vCtx.children, ['a', 'b', '3']);
+  });
 });

@@ -5,7 +5,7 @@
  */
 
 import http2 from 'node:http2';
-import { Readable } from 'node:stream';
+import { createSafeNodeRequestBodyStream, scheduleSocketCloseAfterFlush } from './http-adapter.js';
 
 const HTTP2_FORBIDDEN_HEADERS = new Set([
   'connection',
@@ -185,7 +185,7 @@ function h2RequestToWebRequest(req, protocol, res) {
     signal: abortController.signal,
   };
   if (hasBody) {
-    init.body = /** @type {any} */ (Readable.toWeb(req));
+    init.body = /** @type {any} */ (createSafeNodeRequestBodyStream(req));
     init.duplex = 'half';
   }
 
@@ -196,11 +196,20 @@ function h2RequestToWebRequest(req, protocol, res) {
 }
 
 /**
- * Stream a Web `Response` back onto an `Http2ServerResponse`, stripping HTTP/1-only headers.
+ * Stream a Web `Response` back onto an `Http2ServerResponse` (or HTTP/1.1 fallback `ServerResponse`).
+ * Strips HTTP/1-only hop-by-hop headers ONLY on native HTTP/2 streams, while honoring `Connection: close`
+ * and socket closure on TLS ALPN HTTP/1.1 fallback sockets.
  * @param {Response} webResponse
  * @param {http2.Http2ServerResponse} res
+ * @param {{ isHttp1?: boolean, closeConnection?: boolean }} [options]
  */
-async function writeWebResponseToH2(webResponse, res) {
+async function writeWebResponseToH2(webResponse, res, options = {}) {
+  const isHttp1 = options?.isHttp1 ?? !res.stream;
+  const closeConnection = Boolean(isHttp1 && (options?.closeConnection || webResponse.status === 413));
+  const closeSocketAfterFlush = () => {
+    if (!closeConnection) return;
+    scheduleSocketCloseAfterFlush(res);
+  };
   const isClosed = () => Boolean(res.writableEnded || res.destroyed || res.stream?.closed || res.stream?.destroyed);
   if (isClosed()) {
     webResponse.body?.cancel().catch(() => {});
@@ -215,11 +224,15 @@ async function writeWebResponseToH2(webResponse, res) {
 
   webResponse.headers.forEach((value, key) => {
     const lower = key.toLowerCase();
-    if (lower === 'set-cookie' || HTTP2_FORBIDDEN_HEADERS.has(lower)) return;
+    if (lower === 'set-cookie') return;
+    if (!isHttp1 && HTTP2_FORBIDDEN_HEADERS.has(lower)) return;
     outHeaders[lower] = value;
   });
   if (setCookies.length > 0) {
     outHeaders['set-cookie'] = setCookies;
+  }
+  if (closeConnection) {
+    outHeaders['connection'] = 'close';
   }
 
   try {
@@ -232,6 +245,7 @@ async function writeWebResponseToH2(webResponse, res) {
 
   if (!webResponse.body) {
     try {
+      closeSocketAfterFlush();
       if (!isClosed()) res.end();
     } catch {
       // Stream already closed
@@ -296,6 +310,7 @@ async function writeWebResponseToH2(webResponse, res) {
       }
     } else if (!isClosed()) {
       try {
+        closeSocketAfterFlush();
         res.end();
       } catch {
         // Stream already closed
@@ -344,12 +359,21 @@ export class NodeHttp2Adapter {
     const requestListener = (req, res) => {
       req.on('error', () => {});
       res.on('error', () => {});
+      const isHttp1 = !res.stream || req.httpVersionMajor < 2;
       const streamClosed = () => Boolean(res.destroyed || res.stream?.closed || res.stream?.destroyed);
 
       if (this._closing) {
         try {
           if (!res.headersSent && !res.writableEnded && !streamClosed()) {
-            res.writeHead(503, { 'content-type': 'application/problem+json' });
+            /** @type {Record<string, string>} */
+            const h503 = { 'content-type': 'application/problem+json' };
+            if (isHttp1) {
+              h503['connection'] = 'close';
+            }
+            res.writeHead(503, h503);
+            if (isHttp1) {
+              scheduleSocketCloseAfterFlush(res);
+            }
             res.end(JSON.stringify({ status: 503, title: 'Service Unavailable', detail: 'Server is shutting down' }));
           }
         } catch {
@@ -359,16 +383,29 @@ export class NodeHttp2Adapter {
       }
 
       const task = (async () => {
+        /** @type {Request | null} */
+        let webRequest = null;
         try {
           const { request, ip } = h2RequestToWebRequest(req, this.protocol, res);
+          webRequest = request;
           const origRawUrl = req.url || '/';
           const safeRawUrl = /^https?:\/\//i.test(origRawUrl)
             ? origRawUrl.replace(/^https?:\/\/[^/?#]+/i, '') || '/'
             : origRawUrl;
           const webResponse = await handler(request, { ip, rawUrl: safeRawUrl });
-          await writeWebResponseToH2(webResponse, res);
+          const hasPotentialBody =
+            Boolean(req.headers['transfer-encoding']) ||
+            (req.headers['content-length'] !== undefined && Number(req.headers['content-length']) !== 0);
+          const closeConnection = isHttp1 && (webResponse.status === 413 || (!req.complete && hasPotentialBody));
+          if (closeConnection && request.body && !request.body.locked) {
+            await request.body.cancel().catch(() => {});
+          }
+          await writeWebResponseToH2(webResponse, res, { isHttp1, closeConnection });
         } catch (err) {
           try {
+            if (webRequest?.body && !webRequest.body.locked) {
+              await webRequest.body.cancel().catch(() => {});
+            }
             if (!res.headersSent && !streamClosed()) {
               const isBadReq = /** @type {any} */ (err)?.status === 400;
               const status = isBadReq ? 400 : 500;
@@ -376,7 +413,16 @@ export class NodeHttp2Adapter {
               const detail = isBadReq
                 ? (/** @type {Error} */ (err)?.message || 'Bad Request')
                 : 'Unhandled server error';
-              res.writeHead(status, { 'content-type': 'application/problem+json; charset=utf-8' });
+              /** @type {Record<string, string>} */
+              const outHeaders = { 'content-type': 'application/problem+json; charset=utf-8' };
+              const shouldClose = isHttp1 && !req.complete;
+              if (shouldClose) {
+                outHeaders['connection'] = 'close';
+              }
+              res.writeHead(status, outHeaders);
+              if (shouldClose) {
+                scheduleSocketCloseAfterFlush(res);
+              }
               res.end(JSON.stringify({ status, title, detail }));
             } else if (!res.writableEnded && !streamClosed()) {
               res.end();

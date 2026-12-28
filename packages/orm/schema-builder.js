@@ -18,6 +18,39 @@ export function getTableSnapshotKey(tableName, schema) {
 }
 
 /**
+ * Collects all distinct explicit non-empty schema names declared on entities and their
+ * ManyToMany `@JoinTable({ schema })` relation options (finalizing relations first).
+ * @param {any[]} entities
+ * @param {'snake_case' | 'asis'} [namingStrategy='snake_case']
+ * @returns {string[]}
+ */
+export function collectEntitySchemas(entities, namingStrategy = 'snake_case') {
+  /** @type {Set<string>} */
+  const schemas = new Set();
+  for (const e of entities ?? []) {
+    try {
+      const meta = resolveEntityMetadata(e, namingStrategy);
+      if (typeof meta.schema === 'string' && meta.schema.length > 0) {
+        schemas.add(meta.schema);
+      }
+      meta.ensureRelationsFinalized?.();
+      for (const rel of Object.values(meta.relations ?? {})) {
+        const jtSchema =
+          rel?.joinTable && typeof rel.joinTable === 'object' ? rel.joinTable.schema : null;
+        if (typeof jtSchema === 'string' && jtSchema.length > 0) {
+          schemas.add(jtSchema);
+        }
+      }
+    } catch {
+      if (typeof e?.schema === 'string' && e.schema.length > 0) {
+        schemas.add(e.schema);
+      }
+    }
+  }
+  return Array.from(schemas);
+}
+
+/**
  * Normalizes and validates a partial-index WHERE predicate (literal-only SqlFragment or string).
  * Rejects bound parameters and SQL statement-break/comment sequences (`;`, `--`, `/*`, `*\/`, NUL).
  * @param {unknown} rawWhere
@@ -671,53 +704,93 @@ export async function introspectDatabase(driver, opts = {}) {
   };
 
   if (dialect.name === 'sqlite') {
-    const tablesRes = await driver.query(dialect.currentSchemaIntrospectionSql());
-    for (const row of tablesRes.rows) {
-      const tableName = String(row.name);
-      if (INTERNAL_TABLES.has(tableName)) continue;
-      assertSafeKey(tableName);
-
-      const colsRes = await driver.query(`PRAGMA table_info(${dialect.quoteIdent(tableName)})`);
-      /** @type {Record<string, any>} */
-      const columns = Object.create(null);
-      for (const c of colsRes.rows) {
-        const colName = assertSafeKey(String(c.name));
-        columns[colName] = {
-          columnName: colName,
-          sqlType: String(c.type || 'TEXT').toUpperCase(),
-          nullable: Number(c.notnull) === 0 && Number(c.pk) === 0,
-          primary: Number(c.pk) > 0,
-          defaultValue: c.dflt_value ?? null,
-        };
+    /** @type {string[]} */
+    const explicitSchemas = [];
+    if (Array.isArray(opts.schemas)) {
+      for (const s of opts.schemas) {
+        if (typeof s === 'string' && s.length > 0) {
+          assertSafeKey(s);
+          if (!explicitSchemas.includes(s)) explicitSchemas.push(s);
+        }
       }
+    }
 
-      const idxListRes = await driver.query(`PRAGMA index_list(${dialect.quoteIdent(tableName)})`);
-      /** @type {Record<string, any>} */
-      const indexes = Object.create(null);
-      for (const idx of idxListRes.rows) {
-        const idxName = assertSafeKey(String(idx.name));
-        if (idxName.startsWith('sqlite_autoindex_')) continue;
-        const idxInfoRes = await driver.query(`PRAGMA index_info(${dialect.quoteIdent(idxName)})`);
-        const idxCols = idxInfoRes.rows
-          .sort((a, b) => Number(a.seqno) - Number(b.seqno))
-          .map((r) => String(r.name));
-        indexes[idxName] = {
-          name: idxName,
-          columns: idxCols,
-          unique: Number(idx.unique) === 1,
-        };
+    /** @type {Set<string> | null} */
+    let attachedSchemas = null;
+    if (explicitSchemas.length > 0) {
+      snapshot.defaultSchema = 'main';
+      const dbListRes = await driver.query('PRAGMA database_list');
+      attachedSchemas = new Set(
+        (dbListRes.rows ?? [])
+          .map((r) => String(r.name ?? ''))
+          .filter((name) => name.length > 0)
+      );
+    }
+
+    /** @type {Array<string | null>} */
+    const targetSchemas = explicitSchemas.includes('main')
+      ? explicitSchemas
+      : [null, ...explicitSchemas];
+
+    for (const targetSchema of targetSchemas) {
+      if (targetSchema !== null && attachedSchemas && !attachedSchemas.has(targetSchema)) {
+        continue;
       }
+      const qSchema = targetSchema ? dialect.quoteIdent(targetSchema) : null;
+      const pragmaPrefix = qSchema ? `${qSchema}.` : '';
+      const tablesSql = qSchema
+        ? `SELECT name FROM ${qSchema}.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`
+        : dialect.currentSchemaIntrospectionSql();
+      const tablesRes = await driver.query(tablesSql);
 
-      const fkRes = await driver.query(`PRAGMA foreign_key_list(${dialect.quoteIdent(tableName)})`);
-      const foreignKeys = fkRes.rows.map((f) => ({
-        column: String(f.from),
-        refTable: String(f.table),
-        refColumn: String(f.to),
-        onDelete: f.on_delete && f.on_delete !== 'NO ACTION' ? String(f.on_delete) : null,
-        onUpdate: f.on_update && f.on_update !== 'NO ACTION' ? String(f.on_update) : null,
-      }));
+      for (const row of tablesRes.rows) {
+        const tableName = String(row.name);
+        if (INTERNAL_TABLES.has(tableName)) continue;
+        assertSafeKey(tableName);
 
-      snapshot.tables[tableName] = { name: tableName, schema: null, columns, indexes, foreignKeys };
+        const colsRes = await driver.query(`PRAGMA ${pragmaPrefix}table_info(${dialect.quoteIdent(tableName)})`);
+        /** @type {Record<string, any>} */
+        const columns = Object.create(null);
+        for (const c of colsRes.rows) {
+          const colName = assertSafeKey(String(c.name));
+          columns[colName] = {
+            columnName: colName,
+            sqlType: String(c.type || 'TEXT').toUpperCase(),
+            nullable: Number(c.notnull) === 0 && Number(c.pk) === 0,
+            primary: Number(c.pk) > 0,
+            defaultValue: c.dflt_value ?? null,
+          };
+        }
+
+        const idxListRes = await driver.query(`PRAGMA ${pragmaPrefix}index_list(${dialect.quoteIdent(tableName)})`);
+        /** @type {Record<string, any>} */
+        const indexes = Object.create(null);
+        for (const idx of idxListRes.rows) {
+          const idxName = assertSafeKey(String(idx.name));
+          if (idxName.startsWith('sqlite_autoindex_')) continue;
+          const idxInfoRes = await driver.query(`PRAGMA ${pragmaPrefix}index_info(${dialect.quoteIdent(idxName)})`);
+          const idxCols = idxInfoRes.rows
+            .sort((a, b) => Number(a.seqno) - Number(b.seqno))
+            .map((r) => String(r.name));
+          indexes[idxName] = {
+            name: idxName,
+            columns: idxCols,
+            unique: Number(idx.unique) === 1,
+          };
+        }
+
+        const fkRes = await driver.query(`PRAGMA ${pragmaPrefix}foreign_key_list(${dialect.quoteIdent(tableName)})`);
+        const foreignKeys = fkRes.rows.map((f) => ({
+          column: String(f.from),
+          refTable: String(f.table),
+          refColumn: String(f.to),
+          onDelete: f.on_delete && f.on_delete !== 'NO ACTION' ? String(f.on_delete) : null,
+          onUpdate: f.on_update && f.on_update !== 'NO ACTION' ? String(f.on_update) : null,
+        }));
+
+        const tblKey = assertSafeKey(getTableSnapshotKey(tableName, targetSchema));
+        snapshot.tables[tblKey] = { name: tableName, schema: targetSchema, columns, indexes, foreignKeys };
+      }
     }
     return snapshot;
   }
@@ -1512,13 +1585,7 @@ export async function synchronizeSchema(dataSource, options = {}) {
     throw new ProductionSyncError();
   }
 
-  const extraSchemas = Array.from(
-    new Set(
-      dataSource.entities
-        .map((e) => e.schema)
-        .filter((s) => typeof s === 'string' && s.length > 0)
-    )
-  );
+  const extraSchemas = collectEntitySchemas(dataSource.entities, dataSource.namingStrategy);
   const liveSnapshot = await introspectDatabase(
     dataSource.driver,
     extraSchemas.length > 0 ? { schemas: extraSchemas } : {}

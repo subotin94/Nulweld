@@ -589,26 +589,69 @@ export class NcDatepicker extends Component {
      * Update hour or minute on current or fallback date.
      * @param {'hour' | 'minute'} unit
      * @param {number} nextVal
+     * @param {-1 | 0 | 1} [stepDir=0]
      * @returns {boolean}
      */
-    const updateTime = (unit, nextVal) => {
+    const updateTime = (unit, nextVal, stepDir = 0) => {
       let base;
       if (selectedDate) {
         base = new Date(selectedDate.getTime());
       } else {
         const today = new Date();
         const seed =
-          minDate && compareDay(today, minDate) < 0
-            ? minDate
-            : maxDate && compareDay(today, maxDate) > 0
-              ? (minDate || maxDate)
-              : today;
+          mode === 'time'
+            ? (minDate || maxDate || today)
+            : minDate && compareDay(today, minDate) < 0
+              ? minDate
+              : maxDate && compareDay(today, maxDate) > 0
+                ? (minDate || maxDate)
+                : today;
         base = new Date(seed.getFullYear(), seed.getMonth(), seed.getDate(), 0, 0, 0, 0);
       }
+
+      const dayMinMins =
+        minDate && (mode === 'time' || compareDay(base, minDate) === 0) ? toMinutesOfDay(minDate) : 0;
+      const dayMaxMins =
+        maxDate && (mode === 'time' || compareDay(base, maxDate) === 0) ? toMinutesOfDay(maxDate) : 23 * 60 + 59;
+
       if (unit === 'hour') {
-        base.setHours(((nextVal % 24) + 24) % 24);
+        const hVal = ((nextVal % 24) + 24) % 24;
+        base.setHours(hVal);
+        if (dayMinMins <= dayMaxMins) {
+          const minM = Math.max(0, dayMinMins - hVal * 60);
+          const maxM = Math.min(59, dayMaxMins - hVal * 60);
+          if (minM <= maxM) {
+            const curM = base.getMinutes();
+            if (curM < minM) base.setMinutes(minM);
+            else if (curM > maxM) base.setMinutes(maxM);
+          } else if (!selectedDate && stepDir !== 0) {
+            const targetMins = stepDir > 0 ? dayMinMins : dayMaxMins;
+            base.setHours(Math.floor(targetMins / 60), targetMins % 60);
+          }
+        }
       } else {
-        base.setMinutes(((nextVal % 60) + 60) % 60);
+        const mVal = ((nextVal % 60) + 60) % 60;
+        if (!selectedDate && dayMinMins <= dayMaxMins) {
+          const initialMins = base.getHours() * 60 + mVal;
+          if (initialMins < dayMinMins || initialMins > dayMaxMins) {
+            if (stepDir !== 0) {
+              const targetMins = stepDir > 0 ? dayMinMins : dayMaxMins;
+              base.setHours(Math.floor(targetMins / 60), targetMins % 60);
+            } else {
+              const minH = Math.max(0, Math.ceil((dayMinMins - mVal) / 60));
+              const maxH = Math.min(23, Math.floor((dayMaxMins - mVal) / 60));
+              if (minH <= maxH) {
+                base.setHours(minH, mVal);
+              } else {
+                base.setMinutes(mVal);
+              }
+            }
+          } else {
+            base.setMinutes(mVal);
+          }
+        } else {
+          base.setMinutes(mVal);
+        }
       }
       base.setSeconds(0, 0);
       if (isValueDisabled(base)) return false;
@@ -1145,7 +1188,7 @@ export class NcDatepicker extends Component {
                         size: 'sm',
                         iconOnly: true,
                         'aria-label': 'Increase hour',
-                        onClick: () => updateTime('hour', currentHours + 1),
+                        onClick: () => updateTime('hour', currentHours + 1, 1),
                       },
                       h(NcIcon, { name: 'chevron-up', size: '14px' }),
                     ),
@@ -1158,10 +1201,10 @@ export class NcDatepicker extends Component {
                       onKeyDown: (/** @type {any} */ e) => {
                         if (e.key === 'ArrowUp') {
                           e.preventDefault();
-                          updateTime('hour', currentHours + 1);
+                          updateTime('hour', currentHours + 1, 1);
                         } else if (e.key === 'ArrowDown') {
                           e.preventDefault();
-                          updateTime('hour', currentHours - 1);
+                          updateTime('hour', currentHours - 1, -1);
                         }
                       },
                       onChange: (/** @type {any} */ e) => {
@@ -1185,7 +1228,7 @@ export class NcDatepicker extends Component {
                         size: 'sm',
                         iconOnly: true,
                         'aria-label': 'Decrease hour',
-                        onClick: () => updateTime('hour', currentHours - 1),
+                        onClick: () => updateTime('hour', currentHours - 1, -1),
                       },
                       h(NcIcon, { name: 'chevron-down', size: '14px' }),
                     ),
@@ -1202,7 +1245,7 @@ export class NcDatepicker extends Component {
                         size: 'sm',
                         iconOnly: true,
                         'aria-label': 'Increase minute',
-                        onClick: () => updateTime('minute', currentMinutes + stepMin),
+                        onClick: () => updateTime('minute', currentMinutes + stepMin, 1),
                       },
                       h(NcIcon, { name: 'chevron-up', size: '14px' }),
                     ),
@@ -1215,10 +1258,10 @@ export class NcDatepicker extends Component {
                       onKeyDown: (/** @type {any} */ e) => {
                         if (e.key === 'ArrowUp') {
                           e.preventDefault();
-                          updateTime('minute', currentMinutes + stepMin);
+                          updateTime('minute', currentMinutes + stepMin, 1);
                         } else if (e.key === 'ArrowDown') {
                           e.preventDefault();
-                          updateTime('minute', currentMinutes - stepMin);
+                          updateTime('minute', currentMinutes - stepMin, -1);
                         }
                       },
                       onChange: (/** @type {any} */ e) => {
@@ -1242,7 +1285,7 @@ export class NcDatepicker extends Component {
                         size: 'sm',
                         iconOnly: true,
                         'aria-label': 'Decrease minute',
-                        onClick: () => updateTime('minute', currentMinutes - stepMin),
+                        onClick: () => updateTime('minute', currentMinutes - stepMin, -1),
                       },
                       h(NcIcon, { name: 'chevron-down', size: '14px' }),
                     ),

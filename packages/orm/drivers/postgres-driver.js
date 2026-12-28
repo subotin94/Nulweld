@@ -2496,7 +2496,22 @@ export class PostgresDriver {
     for (let i = 0; i < needed; i++) {
       creations.push(this._createAndPoolIdle());
     }
-    await Promise.all(creations);
+    const results = await Promise.allSettled(creations);
+    const firstFailure = results.find((r) => r.status === 'rejected');
+    if (firstFailure) {
+      if (!this._connected) {
+        for (const entry of this._idle) {
+          if (entry.timer) clearTimeout(entry.timer);
+        }
+        this._idle = [];
+        for (const client of Array.from(this._allClients)) {
+          this._allClients.delete(client);
+          this._terminateTracked(client);
+        }
+        await Promise.allSettled(Array.from(this._closingPromises));
+      }
+      throw firstFailure.reason;
+    }
     this._connected = true;
   }
 

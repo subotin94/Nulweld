@@ -302,6 +302,20 @@ export async function dbGenerate({
   });
   const outputDir = out ? path.resolve(cwd, out) : ctx.migrationsDir;
   const snapshotPath = snapshot ? path.resolve(cwd, snapshot) : ctx.snapshotPath;
+  const resolvedCwd = path.resolve(cwd);
+  const resolvedWsRoot = workspaceRoot ? path.resolve(workspaceRoot) : null;
+  const containmentRoot =
+    resolvedWsRoot && isPathInside(resolvedWsRoot, resolvedCwd)
+      ? resolvedWsRoot
+      : resolvedWsRoot
+        ? resolvedCwd
+        : ctx.configDir;
+  if (!validateSafeDiskPath(containmentRoot, outputDir)) {
+    throw new Error(`Refusing --out directory escaping workspace root: ${out || outputDir}`);
+  }
+  if (!validateSafeDiskPath(containmentRoot, snapshotPath)) {
+    throw new Error(`Refusing --snapshot path escaping workspace root: ${snapshot || snapshotPath}`);
+  }
 
   try {
     if (fromDb && !ctx.dataSource.isInitialized) {

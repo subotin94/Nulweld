@@ -177,6 +177,17 @@ export class NcAccordionItem extends Component {
     this.localExpanded.value = Boolean(unwrap((this.props || {}).expanded));
   }
 
+  /** @param {Record<string, { previousValue: unknown, currentValue: unknown }>} changes */
+  onChanges(changes) {
+    if (
+      changes?.expanded &&
+      changes.expanded.currentValue !== undefined &&
+      !isSignalLike(changes.expanded.currentValue)
+    ) {
+      this.localExpanded.value = Boolean(changes.expanded.currentValue);
+    }
+  }
+
   render() {
     const {
       id,

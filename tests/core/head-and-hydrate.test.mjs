@@ -14,6 +14,7 @@ import {
   hydrate,
   HydrationMismatchError,
   onMount,
+  getSsrState,
 } from '../../packages/core/index.js';
 import { createRouter, RouterView } from '../../packages/router/index.js';
 import { withMockDOM } from '../ui/_mock-dom.mjs';
@@ -604,7 +605,7 @@ describe('@nulweld/web — createHead(), SEO Head Manager, Auto-Hydrate & render
   });
 
   it('M-3: avoids SSR effect leaks & redundant syncRouteHead calls, supports reverse use(router).use(head), and defers DOM head writes until mount()', async () => {
-    // 1. SSR app.use(head).use(router) -> 0 leaked router.current subs, exactly 1 route.head() call
+    // 1. SSR app.use(head).use(router) -> 0 leaked router.current subs, dynamic route.head runs once on install + once in SSR renderToString (no redundant onInit call)
     let headCalls1 = 0;
     const head1 = createHead({ siteUrl: 'https://nulweld.dev' });
     const router1 = createRouter({
@@ -624,10 +625,28 @@ describe('@nulweld/web — createHead(), SEO Head Manager, Auto-Hydrate & render
     const app1 = createApp(() => h(RouterView)).use(head1).use(router1);
     const doc1 = await app1.renderDocument();
     assert.equal(doc1.head.includes('<title>Home SSR</title>'), true);
-    assert.equal(headCalls1, 1, 'route.head should run exactly once across install + renderDocument');
+    assert.equal(headCalls1, 2, 'dynamic route.head should run once on install and once inside SSR renderToString (no redundant onInit call)');
     assert.equal(router1.current._subs.size, 0, 'SSR app must not leak effect subscriptions on router.current');
 
-    // 2. Reverse order app.use(router).use(head) syncs initial route head immediately and only once
+    // Static route.head object syncs setRoute only once across install + renderDocument
+    const staticHead = createHead({ siteUrl: 'https://nulweld.dev' });
+    let setRouteCalls = 0;
+    const origSetRoute = staticHead.setRoute;
+    staticHead.setRoute = (...args) => {
+      setRouteCalls++;
+      return origSetRoute(...args);
+    };
+    const staticRouter = createRouter({
+      mode: 'memory',
+      initialPath: '/',
+      routes: [{ path: '/', component: () => h('div', null, 'Static'), head: { title: 'Static SSR' } }],
+    });
+    const staticApp = createApp(() => h(RouterView)).use(staticHead).use(staticRouter);
+    const staticDoc = await staticApp.renderDocument();
+    assert.equal(staticDoc.head.includes('<title>Static SSR</title>'), true);
+    assert.equal(setRouteCalls, 1, 'static route.head should sync setRoute exactly once across install + renderDocument');
+
+    // 2. Reverse order app.use(router).use(head) syncs initial route head immediately and re-evaluates dynamic head once in renderDocument
     let headCalls2 = 0;
     const head2 = createHead({ siteUrl: 'https://nulweld.dev' });
     const router2 = createRouter({
@@ -648,7 +667,7 @@ describe('@nulweld/web — createHead(), SEO Head Manager, Auto-Hydrate & render
     assert.equal(head2.resolve().title, 'About Reverse', 'reverse use(router).use(head) must sync initial route head');
     const doc2 = await app2.renderDocument();
     assert.equal(doc2.head.includes('<title>About Reverse</title>'), true);
-    assert.equal(headCalls2, 1);
+    assert.equal(headCalls2, 2);
     assert.equal(router2.current._subs.size, 0);
 
     // 3. In MockDOM (where global document exists), app.use(head) + renderToString() must NOT touch document.head until mount()
@@ -957,5 +976,98 @@ describe('@nulweld/web — createHead(), SEO Head Manager, Auto-Hydrate & render
       assert.equal(document.title, 'Isolated Head', 'createHead() onMount hook must still run despite earlier throwing hook');
       isoApp.unmount();
     });
+  });
+
+  it('M-1: evaluates dynamic route.head(r) with active ssrState and app.onInit() state in renderDocument() and renderToString()', async () => {
+    // 1. Sync route reading getSsrState() AND a signal populated in app.onInit()
+    const initTag = signal('before-init');
+    const syncHead = createHead({ titleTemplate: '%s · App' });
+    const syncRouter = createRouter({
+      mode: 'memory',
+      initialPath: '/docs',
+      routes: [
+        {
+          path: '/docs',
+          component: () => h('main', null, `Body:${getSsrState()?.title || 'none'}`),
+          head: () => ({
+            title: `${getSsrState()?.title || 'stale'} (${initTag.value})`,
+          }),
+        },
+      ],
+    });
+
+    const syncApp = createApp(() => h(RouterView))
+      .use(syncHead)
+      .use(syncRouter)
+      .onInit(() => {
+        initTag.value = getSsrState()?.initLabel || 'init-ok';
+      });
+
+    const doc1 = await syncApp.renderDocument({ ssrState: { title: 'SSR One', initLabel: 'from-onInit' } });
+    assert.ok(doc1.html.includes('Body:SSR One'));
+    assert.ok(doc1.head.includes('<title>SSR One (from-onInit) · App</title>'), `Unexpected head: ${doc1.head}`);
+
+    // Subsequent renderDocument with different ssrState must re-evaluate dynamic route.head(r)
+    const doc2 = await syncApp.renderDocument({ ssrState: { title: 'SSR Two' } });
+    assert.ok(doc2.head.includes('<title>SSR Two (from-onInit) · App</title>'), `Unexpected head on 2nd renderDocument: ${doc2.head}`);
+
+    // Direct app.renderToString({ ssrState }) + head.renderToString() must also sync dynamic route.head(r)
+    const html3 = syncApp.renderToString({ ssrState: { title: 'Direct Three' } });
+    assert.ok(html3.includes('Body:Direct Three'));
+    const head3 = syncHead.renderToString();
+    assert.ok(head3.includes('<title>Direct Three (from-onInit) · App</title>'), `Unexpected head on renderToString: ${head3}`);
+
+    // 2. Async loader route combining r.data + getSsrState() + app.onInit() state
+    const asyncInit = signal('uninit');
+    const asyncHead = createHead({ titleTemplate: '%s | Async' });
+    const asyncRouter = createRouter({
+      mode: 'memory',
+      initialPath: '/order/42',
+      routes: [
+        {
+          path: '/order/:id',
+          loader: async ({ params }) => ({ orderNo: `ORD-${params.id}` }),
+          component: () => h('section', null, 'OrderPage'),
+          head: (r) => ({
+            title: `${r.data?.orderNo || 'missing'}:${getSsrState()?.tenant || 'none'}:${asyncInit.value}`,
+          }),
+        },
+      ],
+    });
+
+    const asyncApp = createApp(() => h(RouterView))
+      .use(asyncHead)
+      .use(asyncRouter)
+      .onInit(() => {
+        asyncInit.value = getSsrState()?.env || 'prod';
+      });
+
+    const asyncDoc = await asyncApp.renderDocument({ ssrState: { tenant: 'Acme', env: 'staging' } });
+    assert.equal(asyncDoc.status, 200);
+    assert.ok(asyncDoc.head.includes('<title>ORD-42:Acme:staging | Async</title>'), `Unexpected async head: ${asyncDoc.head}`);
+
+    // Direct renderToString after async route settled also re-evaluates dynamic route.head(r)
+    asyncApp.renderToString({ ssrState: { tenant: 'Beta' } });
+    assert.ok(asyncHead.renderToString().includes('<title>ORD-42:Beta:staging | Async</title>'));
+
+    // 3. Component setHead() during SSR still overrides dynamic route.head(r)
+    const overrideHead = createHead({ titleTemplate: '%s · Site' });
+    const overrideRouter = createRouter({
+      mode: 'memory',
+      initialPath: '/override',
+      routes: [
+        {
+          path: '/override',
+          component: () => {
+            setHead({ title: `Page ${getSsrState()?.page || 'X'}` });
+            return h('div', null, 'Override');
+          },
+          head: () => ({ title: `Route ${getSsrState()?.page || 'Y'}` }),
+        },
+      ],
+    });
+    const overrideApp = createApp(() => h(RouterView)).use(overrideHead).use(overrideRouter);
+    const overrideDoc = await overrideApp.renderDocument({ ssrState: { page: 'Custom' } });
+    assert.ok(overrideDoc.head.includes('<title>Page Custom · Site</title>'), `Component setHead must win over route.head: ${overrideDoc.head}`);
   });
 });

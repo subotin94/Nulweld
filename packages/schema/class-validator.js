@@ -243,14 +243,16 @@ function reconstructMaxDepthPath(startNode, startDepth, cleanMemo) {
 }
 
 /**
- * Depth- and height-memoized forbidden-key & nesting-depth scanner (`O(V + E)` on diamond DAGs).
+ * Depth- and height-memoized forbidden-key & nesting-depth scanner (`O(V + E)` on diamond DAGs),
+ * bounded by `MAX_GRAPH_NODES` so cyclic diamond graphs cannot trigger O(2^d) traversal.
  * @param {unknown} value
  * @param {Map<unknown, number>} activeDepths
  * @param {number} depth
  * @param {Map<object, { height: number, deepestKey: string | null }>} cleanMemo
- * @returns {{ issue: { kind: 'forbidden_key' | 'max_depth', path: string[] } | null, height: number, lowlink: number }}
+ * @param {{ nodes: number }} budget
+ * @returns {{ issue: { kind: 'forbidden_key' | 'max_depth' | 'max_complexity', path: string[] } | null, height: number, lowlink: number }}
  */
-function scanNestedForbiddenKey(value, activeDepths, depth, cleanMemo) {
+function scanNestedForbiddenKey(value, activeDepths, depth, cleanMemo, budget) {
   if (value === null || typeof value !== 'object') {
     return { issue: null, height: -1, lowlink: Infinity };
   }
@@ -271,6 +273,10 @@ function scanNestedForbiddenKey(value, activeDepths, depth, cleanMemo) {
       height: cached.height,
       lowlink: Infinity,
     };
+  }
+
+  if (++budget.nodes > MAX_GRAPH_NODES) {
+    return { issue: { kind: 'max_complexity', path: [] }, height: 0, lowlink: Infinity };
   }
 
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
@@ -296,7 +302,7 @@ function scanNestedForbiddenKey(value, activeDepths, depth, cleanMemo) {
         }
       }
       for (let i = 0; i < value.length; i++) {
-        const sub = scanNestedForbiddenKey(value[i], activeDepths, depth + 1, cleanMemo);
+        const sub = scanNestedForbiddenKey(value[i], activeDepths, depth + 1, cleanMemo, budget);
         if (sub.issue) {
           return {
             issue: { kind: sub.issue.kind, path: [String(i), ...sub.issue.path] },
@@ -316,7 +322,7 @@ function scanNestedForbiddenKey(value, activeDepths, depth, cleanMemo) {
         if (isForbiddenKey(key)) {
           return { issue: { kind: 'forbidden_key', path: [key] }, height: 0, lowlink: Infinity };
         }
-        const sub = scanNestedForbiddenKey(/** @type {any} */ (value)[key], activeDepths, depth + 1, cleanMemo);
+        const sub = scanNestedForbiddenKey(/** @type {any} */ (value)[key], activeDepths, depth + 1, cleanMemo, budget);
         if (sub.issue) {
           return {
             issue: { kind: sub.issue.kind, path: [key, ...sub.issue.path] },
@@ -342,16 +348,23 @@ function scanNestedForbiddenKey(value, activeDepths, depth, cleanMemo) {
 }
 
 /**
- * Checks recursively whether an object/array graph contains any own prototype-pollution key
- * or exceeds `MAX_NESTING_DEPTH` (failing closed past max depth).
+ * Checks recursively whether an object/array graph contains any own prototype-pollution key,
+ * exceeds `MAX_NESTING_DEPTH`, or exceeds `MAX_GRAPH_NODES` (failing closed).
  * @param {unknown} value
  * @param {Map<unknown, number>} [activeDepths]
  * @param {number} [depth]
  * @param {Map<object, { height: number, deepestKey: string | null }>} [cleanMemo]
- * @returns {{ kind: 'forbidden_key' | 'max_depth', path: string[] } | null}
+ * @param {{ nodes: number }} [budget]
+ * @returns {{ kind: 'forbidden_key' | 'max_depth' | 'max_complexity', path: string[] } | null}
  */
-function findNestedForbiddenKey(value, activeDepths = new Map(), depth = 0, cleanMemo = new Map()) {
-  return scanNestedForbiddenKey(value, activeDepths, depth, cleanMemo).issue;
+function findNestedForbiddenKey(
+  value,
+  activeDepths = new Map(),
+  depth = 0,
+  cleanMemo = new Map(),
+  budget = { nodes: 0 },
+) {
+  return scanNestedForbiddenKey(value, activeDepths, depth, cleanMemo, budget).issue;
 }
 
 /**
@@ -1729,11 +1742,25 @@ function convertWithTypeCtor(TypeCtor, val, opts, depth, path) {
       },
     ]);
   }
+  const budget = opts._budget ?? { count: 0, limit: MAX_GRAPH_NODES };
+  budget.count += 1;
+  if (budget.count > budget.limit) {
+    throw new SchemaValidationError([
+      {
+        path: Array.isArray(path) ? path.slice() : [],
+        code: 'max_complexity',
+        message: `Maximum DTO hydration node limit (${budget.limit}) exceeded`,
+      },
+    ]);
+  }
   if (val === undefined || val === null || !TypeCtor) return val;
   if (Array.isArray(val)) {
-    return val.map((item, idx) =>
-      convertWithTypeCtor(TypeCtor, item, opts, depth + 1, path.concat(idx)),
-    );
+    const nextOpts = opts._budget === budget ? opts : { ...opts, _budget: budget };
+    const out = [];
+    for (let idx = 0; idx < val.length; idx += 1) {
+      out.push(convertWithTypeCtor(TypeCtor, val[idx], nextOpts, depth + 1, path.concat(idx)));
+    }
+    return out;
   }
   if (TypeCtor === Number) {
     if (typeof val === 'number') return val;
@@ -1795,7 +1822,8 @@ function convertWithTypeCtor(TypeCtor, val, opts, depth, path) {
       groups: opts.groups,
       hydratedInstances: opts.hydratedInstances,
       _forbiddenCleanMemo: opts._forbiddenCleanMemo,
-      _budget: opts._budget,
+      _forbiddenScanBudget: opts._forbiddenScanBudget,
+      _budget: budget,
     };
     return plainToInstanceInternal(TypeCtor, val, childOpts, depth + 1, path);
   }
@@ -1844,10 +1872,18 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
   }
 
   const forbiddenCleanMemo = opts._forbiddenCleanMemo ?? new Map();
+  const forbiddenScanBudget = opts._forbiddenScanBudget ?? { nodes: 0 };
   const effectiveOpts =
-    opts._budget === budget && opts._forbiddenCleanMemo === forbiddenCleanMemo
+    opts._budget === budget &&
+    opts._forbiddenCleanMemo === forbiddenCleanMemo &&
+    opts._forbiddenScanBudget === forbiddenScanBudget
       ? opts
-      : { ...opts, _budget: budget, _forbiddenCleanMemo: forbiddenCleanMemo };
+      : {
+          ...opts,
+          _budget: budget,
+          _forbiddenCleanMemo: forbiddenCleanMemo,
+          _forbiddenScanBudget: forbiddenScanBudget,
+        };
 
   const whitelist = Boolean(opts.whitelist || opts.forbidNonWhitelisted);
   const forbidNonWhitelisted = Boolean(opts.forbidNonWhitelisted);
@@ -1880,6 +1916,18 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
     for (const ek of extraKeys) allowedKeys.add(ek);
   }
 
+  // Track explicitly excluded DTO properties (and their @Expose({ name }) aliases)
+  // so passthrough mode copies projected-out keys (.omit()/.pick()) without leaking @Exclude() / group-excluded fields.
+  /** @type {Set<string>} */
+  const excludedKeys = new Set();
+  for (const propName of resolved.propertyNames) {
+    if (isPropertyExcludedForClass(resolved, propName, activeGroups)) {
+      excludedKeys.add(propName);
+      const alias = resolved.properties[propName]?.exposeName;
+      if (alias) excludedKeys.add(alias);
+    }
+  }
+
   // Build a prototype-pollution-free plain view for @Transform({ obj })
   /** @type {Record<string, unknown>} */
   const safePlain = {};
@@ -1899,7 +1947,7 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
     if (!Object.prototype.propertyIsEnumerable.call(plain, key)) continue;
     let rawVal = /** @type {any} */ (plain)[key];
     if (!opts.skipNestedForbiddenCheck && rawVal !== null && typeof rawVal === 'object') {
-      const scan = findNestedForbiddenKey(rawVal, new Map(), depth + 1, forbiddenCleanMemo);
+      const scan = findNestedForbiddenKey(rawVal, new Map(), depth + 1, forbiddenCleanMemo, forbiddenScanBudget);
       if (scan) {
         if (scan.kind === 'max_depth') {
           throw new SchemaValidationError([
@@ -1907,6 +1955,15 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
               path: path.concat(key, ...scan.path),
               code: 'max_depth',
               message: `Maximum nesting depth (${MAX_NESTING_DEPTH}) exceeded`,
+            },
+          ]);
+        }
+        if (scan.kind === 'max_complexity') {
+          throw new SchemaValidationError([
+            {
+              path: path.concat(key, ...scan.path),
+              code: 'max_complexity',
+              message: `Maximum DTO graph traversal node limit (${MAX_GRAPH_NODES}) exceeded`,
             },
           ]);
         }
@@ -1939,7 +1996,7 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
   const excludeClassForClass = isClassExcludedForClass(resolved);
 
   // Preserve extraneous keys when hydrating a nested plain object for forbidNonWhitelisted validation
-  // (even when the child DTO class has class-level @Exclude()), or copy non-decorated keys when not whitelisting.
+  // (even when the child DTO class has class-level @Exclude()), or copy unknown & projected-out keys when not whitelisting.
   if (preserveExtraneousForValidation) {
     for (const key of Object.keys(safePlain)) {
       if (!allowedKeys.has(key)) {
@@ -1948,7 +2005,7 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
     }
   } else if (!whitelist && !excludeClassForClass) {
     for (const key of Object.keys(safePlain)) {
-      if (!hasOwn(resolved.properties, key) && !aliasToProp.has(key)) {
+      if (!allowedKeys.has(key) && !excludedKeys.has(key)) {
         defineSafeProperty(/** @type {any} */ (instance), key, safePlain[key]);
       }
     }
@@ -2182,6 +2239,7 @@ export class ClassValidationError {
  * Provides cycle tracking, depth-aware height memoization (O(V + E) on diamond DAGs), and a node budget.
  * @returns {{
  *   activeDepths: Map<unknown, number>,
+ *   activePlainDepths: Map<Function, Map<object, number>>,
  *   forbiddenCleanMemo: Map<object, { height: number, deepestKey: string | null }>,
  *   validatedCleanMemo: Map<object, { height: number }>,
  *   validatedHydratedCleanMemo: Map<object, { height: number }>,
@@ -2192,6 +2250,7 @@ export class ClassValidationError {
 function createValidationWalkState() {
   return {
     activeDepths: new Map(),
+    activePlainDepths: new Map(),
     forbiddenCleanMemo: new Map(),
     validatedCleanMemo: new Map(),
     validatedHydratedCleanMemo: new Map(),
@@ -2659,26 +2718,53 @@ function validateInstanceWithMeta(instance, opts, state, depth) {
       if (!needsHydrate) {
         return validateInstanceWithMeta(childVal, childValidateOpts, state, depth + 1);
       }
+      if (depth + 1 > MAX_NESTING_DEPTH) {
+        return {
+          errors: [
+            new ClassValidationError({
+              property: '',
+              value: childVal,
+              constraints: { maxDepth: `Maximum validation nesting depth (${MAX_NESTING_DEPTH}) exceeded` },
+            }),
+          ],
+          height: 0,
+          lowlink: Infinity,
+        };
+      }
+      let activeCtorMap = state.activePlainDepths.get(ExpectedCtor);
+      const activePlainAt = activeCtorMap ? activeCtorMap.get(childVal) : undefined;
+      if (activePlainAt !== undefined) {
+        return { errors: [], height: 0, lowlink: activePlainAt };
+      }
       let ctorCache = state.hydratedPlainCleanMemo.get(ExpectedCtor);
       const cachedPlain = ctorCache ? ctorCache.get(childVal) : undefined;
       if (cachedPlain !== undefined && depth + 1 + cachedPlain.height <= MAX_NESTING_DEPTH) {
         return { errors: [], height: cachedPlain.height, lowlink: Infinity };
       }
-      const inspected = inspectNestedPlainObject(childVal, ExpectedCtor);
-      const targetObj = hydrateNestedForValidation(ExpectedCtor, childVal);
-      const nestedRes = validateInstanceWithMeta(targetObj, hydratedChildValidateOpts, state, depth + 1);
-      const combinedErrors =
-        inspected.errors.length > 0 ? [...inspected.errors, ...nestedRes.errors] : nestedRes.errors;
-      const combinedHeight = Math.max(inspected.height, nestedRes.height);
-      const combinedLowlink = Math.min(inspected.lowlink, nestedRes.lowlink);
-      if (combinedErrors.length === 0 && combinedLowlink >= depth + 1) {
-        if (!ctorCache) {
-          ctorCache = new Map();
-          state.hydratedPlainCleanMemo.set(ExpectedCtor, ctorCache);
-        }
-        ctorCache.set(childVal, { height: combinedHeight });
+      if (!activeCtorMap) {
+        activeCtorMap = new Map();
+        state.activePlainDepths.set(ExpectedCtor, activeCtorMap);
       }
-      return { errors: combinedErrors, height: combinedHeight, lowlink: combinedLowlink };
+      activeCtorMap.set(childVal, depth + 1);
+      try {
+        const inspected = inspectNestedPlainObject(childVal, ExpectedCtor);
+        const targetObj = hydrateNestedForValidation(ExpectedCtor, childVal);
+        const nestedRes = validateInstanceWithMeta(targetObj, hydratedChildValidateOpts, state, depth + 1);
+        const combinedErrors =
+          inspected.errors.length > 0 ? [...inspected.errors, ...nestedRes.errors] : nestedRes.errors;
+        const combinedHeight = Math.max(inspected.height, nestedRes.height);
+        const combinedLowlink = Math.min(inspected.lowlink, nestedRes.lowlink);
+        if (combinedErrors.length === 0 && combinedLowlink >= depth + 1) {
+          if (!ctorCache) {
+            ctorCache = new Map();
+            state.hydratedPlainCleanMemo.set(ExpectedCtor, ctorCache);
+          }
+          ctorCache.set(childVal, { height: combinedHeight });
+        }
+        return { errors: combinedErrors, height: combinedHeight, lowlink: combinedLowlink };
+      } finally {
+        activeCtorMap.delete(childVal);
+      }
     };
 
     for (const propName of activeDtoProps) {
@@ -3589,7 +3675,7 @@ export class ClassObjectSchema extends ObjectSchema {
       return PARSE_FAIL;
     }
 
-    // Reject prototype-pollution keys and excessive nesting depth recursively (fail closed)
+    // Reject prototype-pollution keys, excessive nesting depth, and cyclic DAG complexity (fail closed)
     const scanIssue = findNestedForbiddenKey(input);
     if (scanIssue) {
       if (scanIssue.kind === 'max_depth') {
@@ -3597,6 +3683,12 @@ export class ClassObjectSchema extends ObjectSchema {
           path: scanIssue.path,
           code: 'max_depth',
           message: `Maximum nesting depth (${MAX_NESTING_DEPTH}) exceeded`,
+        });
+      } else if (scanIssue.kind === 'max_complexity') {
+        ctx.addIssue({
+          path: scanIssue.path,
+          code: 'max_complexity',
+          message: `Maximum DTO graph traversal node limit (${MAX_GRAPH_NODES}) exceeded`,
         });
       } else {
         const badKey = scanIssue.path[scanIssue.path.length - 1];

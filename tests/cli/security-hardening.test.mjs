@@ -1047,7 +1047,7 @@ describe('L-7 & L-8: CLI .d.ts primeCompiledCache parity & exclusive mktemp .npm
 
   it('L-8: .azure-pipelines/nulweld-deploy.yml allocates NPMRC_FILE via mktemp under umask 077 with EXIT trap before writing NPM_TOKEN', () => {
     const yml = fs.readFileSync(path.join(REPO_ROOT, '.azure-pipelines', 'nulweld-deploy.yml'), 'utf8');
-    const mktempIdx = yml.indexOf('NPMRC_FILE="$(mktemp "${AGENT_TEMP_DIR}/nulweld-publish.XXXXXX.npmrc")"');
+    const mktempIdx = yml.indexOf('NPMRC_FILE="$(mktemp "${AGENT_TEMP_DIR}/nulweld-publish.npmrc.XXXXXX")"');
     const umaskIdx = yml.lastIndexOf('umask 077', mktempIdx === -1 ? yml.length : mktempIdx);
     const trapIdx = yml.indexOf('trap cleanup EXIT', mktempIdx === -1 ? 0 : mktempIdx);
     const writeIdx = yml.indexOf('> "$NPMRC_FILE"');

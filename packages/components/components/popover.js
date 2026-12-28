@@ -51,8 +51,22 @@ export class NcPopover extends Component {
   popoverId = createUiId('nc-popover');
   /** @type {ReturnType<typeof setTimeout> | null} */
   hoverTimer = null;
+  _suppressFocusOpen = false;
 
-  isDisabledSignal = computed(() => Boolean(unwrap((this.props || {}).disabled ?? false)));
+  _isDisabled() {
+    const props = this.props || {};
+    const trigger = props.trigger;
+    const triggerVNodeDisabled = Boolean(
+      trigger &&
+        typeof trigger === 'object' &&
+        (unwrap(trigger.props?.disabled) ||
+          unwrap(trigger.props?.loading) ||
+          trigger.props?.['aria-disabled'] === 'true'),
+    );
+    return Boolean(unwrap(props.disabled ?? false)) || triggerVNodeDisabled;
+  }
+
+  isDisabledSignal = computed(() => this._isDisabled());
   isOpenSignal = computed(() => {
     const props = this.props || {};
     const controlled = props.open !== undefined;
@@ -61,14 +75,14 @@ export class NcPopover extends Component {
   });
 
   onInit() {
-    if ((this.props || {}).defaultOpen) {
+    if ((this.props || {}).defaultOpen && !this._isDisabled()) {
       this.internalOpen.value = true;
     }
   }
 
   _setOpen(next) {
     const props = this.props || {};
-    if (next && Boolean(unwrap(props.disabled ?? false))) return;
+    if (next && this._isDisabled()) return;
     if (props.open === undefined) {
       this.internalOpen.value = Boolean(next);
     }
@@ -124,6 +138,30 @@ export class NcPopover extends Component {
     }
   }
 
+  /** @param {any} e */
+  _handleEscape(e) {
+    if ((this.props || {}).closeOnEscape === false) return;
+    if (typeof e?.preventDefault === 'function') e.preventDefault();
+    if (typeof e?.stopPropagation === 'function') e.stopPropagation();
+    const panel = this.panelRef.current;
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const wasFocusInPanel = Boolean(
+      panel &&
+        activeEl &&
+        (activeEl === panel || (typeof panel.contains === 'function' && panel.contains(activeEl))),
+    );
+    this._clearHoverTimer();
+    this._setOpen(false);
+    if (wasFocusInPanel) {
+      this._suppressFocusOpen = true;
+      try {
+        this._focusTrigger();
+      } finally {
+        this._suppressFocusOpen = false;
+      }
+    }
+  }
+
   afterViewInit() {
     const disposeDisabled = effect(() => {
       if (this.isDisabledSignal.value && this.internalOpen.peek()) {
@@ -147,19 +185,8 @@ export class NcPopover extends Component {
         }
       };
       const onKeyDown = (/** @type {any} */ e) => {
-        if ((this.props || {}).closeOnEscape === false) return;
         if (e.key === 'Escape') {
-          const panel = this.panelRef.current;
-          const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-          const wasFocusInPanel = Boolean(
-            panel &&
-              activeEl &&
-              (activeEl === panel || (typeof panel.contains === 'function' && panel.contains(activeEl))),
-          );
-          this._setOpen(false);
-          if (wasFocusInPanel) {
-            this._focusTrigger();
-          }
+          this._handleEscape(e);
         }
       };
       document.addEventListener('mousedown', onMouseDown);
@@ -219,17 +246,18 @@ export class NcPopover extends Component {
       content,
       placement = 'bottom',
       triggerMode = 'click',
-      disabled = false,
+      disabled: _disabled = false,
       closeOnOutsideClick: _closeOut,
       closeOnEscape: _closeEsc,
       onOpenChange: _onOpenChange,
+      onKeyDown: userOnKeyDown,
       children,
       class: cls,
       className,
       ...rest
     } = this.props || {};
 
-    const isDisabled = Boolean(unwrap(disabled));
+    const isDisabled = this._isDisabled();
     const isOpen = this.isOpenSignal.value;
     const resolvedPlacement = PLACEMENTS.has(String(unwrap(placement))) ? String(unwrap(placement)) : 'bottom';
     const isHover = triggerMode === 'hover';
@@ -245,6 +273,21 @@ export class NcPopover extends Component {
       if (!isHover || isDisabled) return;
       this._clearHoverTimer();
       this._setOpen(true);
+    };
+
+    const handleFocusIn = () => {
+      if (this._suppressFocusOpen) {
+        this._suppressFocusOpen = false;
+        return;
+      }
+      handleHoverEnter();
+    };
+
+    const handleHostKeyDown = (/** @type {any} */ ev) => {
+      if (typeof userOnKeyDown === 'function') userOnKeyDown(ev);
+      if (isOpen && ev?.key === 'Escape' && (this.props || {}).closeOnEscape !== false) {
+        this._handleEscape(ev);
+      }
     };
 
     const handleHoverLeave = () => {
@@ -313,8 +356,9 @@ export class NcPopover extends Component {
         class: cx('nc-popover-host', cls, className),
         onMouseEnter: isHover ? handleHoverEnter : undefined,
         onMouseLeave: isHover ? handleHoverLeave : undefined,
-        onFocusIn: isHover ? handleHoverEnter : undefined,
+        onFocusIn: isHover ? handleFocusIn : undefined,
         onFocusOut: isHover ? handleFocusOut : undefined,
+        onKeyDown: handleHostKeyDown,
       },
       triggerNode,
       isOpen
