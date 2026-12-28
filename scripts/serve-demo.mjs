@@ -412,19 +412,26 @@ export async function startDemoServer(options = {}) {
   return { app, info, distDir };
 }
 
-function isExecutedDirectly() {
-  if (!process.argv[1]) return false;
-  const selfPath = fileURLToPath(import.meta.url);
-  const invokedPath = path.resolve(process.argv[1]);
+function matchesSelfPath(candidatePath, selfPath) {
+  if (!candidatePath) return false;
+  const resolved = path.resolve(candidatePath);
   try {
     const realSelf = fs.realpathSync(selfPath);
-    const realInvoked = fs.realpathSync(invokedPath);
+    const realCandidate = fs.realpathSync(resolved);
     return process.platform === 'win32'
-      ? realSelf.toLowerCase() === realInvoked.toLowerCase()
-      : realSelf === realInvoked;
+      ? realSelf.toLowerCase() === realCandidate.toLowerCase()
+      : realSelf === realCandidate;
   } catch {
-    return import.meta.url === pathToFileURL(invokedPath).href;
+    return import.meta.url === pathToFileURL(resolved).href;
   }
+}
+
+function isExecutedDirectly() {
+  const selfPath = fileURLToPath(import.meta.url);
+  return (
+    matchesSelfPath(process.argv[1], selfPath) ||
+    matchesSelfPath(process.env.pm_exec_path, selfPath)
+  );
 }
 
 if (isExecutedDirectly()) {
