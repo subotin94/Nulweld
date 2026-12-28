@@ -2065,59 +2065,128 @@ test('demo/: 240Hz+ smoothness invariants — zero GPU blur/paint loops, zero-VD
   }
 });
 
-test('demo/ & npm manifests: public GitHub repository/issues URLs on every npm package and Star on GitHub CTAs across site', async () => {
+test('demo/ & npm manifests: public GitHub + npm URLs on every package, README, and CTA across site', async () => {
   const expectedRepoUrl = 'git+https://github.com/subotin94/Nulweld.git';
   const expectedBugsUrl = 'https://github.com/subotin94/Nulweld/issues';
   const expectedGithubHref = 'https://github.com/subotin94/Nulweld';
+  const expectedNpmHref = 'https://www.npmjs.com/package/nulweld';
+  const expectedCreateNpmHref = 'https://www.npmjs.com/package/create-nulweld';
 
-  // 1. Verify root + all 12 packages/*/package.json + 2 npm/*/package.json point to GitHub
+  // 1. Verify root + all 12 packages/*/package.json + 2 npm/*/package.json point to GitHub,
+  //    and every publishable package README links directly to its npmjs.com package page.
+  const pkgDirManifests = fs
+    .readdirSync(path.join(ROOT_DIR, 'packages'), { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => path.join(ROOT_DIR, 'packages', d.name, 'package.json'))
+    .filter((p) => fs.existsSync(p));
   const manifestPaths = [
     path.join(ROOT_DIR, 'package.json'),
-    ...fs
-      .readdirSync(path.join(ROOT_DIR, 'packages'), { withFileTypes: true })
-      .filter((d) => d.isDirectory())
-      .map((d) => path.join(ROOT_DIR, 'packages', d.name, 'package.json'))
-      .filter((p) => fs.existsSync(p)),
+    ...pkgDirManifests,
     path.join(ROOT_DIR, 'npm', 'nulweld', 'package.json'),
     path.join(ROOT_DIR, 'npm', 'create-nulweld', 'package.json'),
   ];
   assert.equal(manifestPaths.length, 15, 'Expected root + 12 @nulweld/* + 2 npm wrapper manifests');
 
+  const rootReadme = fs.readFileSync(path.join(ROOT_DIR, 'README.md'), 'utf8');
+  const publishedNames = [];
   for (const manifestPath of manifestPaths) {
     const pkg = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     const rel = path.relative(ROOT_DIR, manifestPath);
     assert.equal(pkg.repository?.type, 'git', `${rel} must set repository.type = "git"`);
     assert.equal(pkg.repository?.url, expectedRepoUrl, `${rel} must point repository.url to GitHub`);
     assert.equal(pkg.bugs?.url, expectedBugsUrl, `${rel} must point bugs.url to GitHub Issues`);
+    if (!pkg.private) {
+      publishedNames.push(pkg.name);
+      const expectedPkgNpmUrl = `https://www.npmjs.com/package/${pkg.name}`;
+      const pkgReadmePath = path.join(path.dirname(manifestPath), 'README.md');
+      assert.ok(fs.existsSync(pkgReadmePath), `Missing README.md for ${pkg.name}`);
+      const pkgReadme = fs.readFileSync(pkgReadmePath, 'utf8');
+      assert.ok(
+        pkgReadme.includes(expectedPkgNpmUrl),
+        `${path.relative(ROOT_DIR, pkgReadmePath)} must link to ${expectedPkgNpmUrl}`,
+      );
+      assert.ok(
+        rootReadme.includes(expectedPkgNpmUrl),
+        `Root README.md must link to ${expectedPkgNpmUrl}`,
+      );
+    }
   }
+  assert.equal(publishedNames.length, 14, 'Expected 12 @nulweld/* + nulweld + create-nulweld');
 
-  // 2. Verify SSR output renders GitHub links & Star CTAs across Header, Hero, CTA Banner, Docs TOC, Footer, SEO JSON-LD & Quick Search
+  // 2. Verify SSR output renders GitHub & npm links/CTAs across Header, Hero, 12 Package Cards, CTA Banner, Docs TOC, Components, Playground, Footer, SEO JSON-LD & Quick Search
   const mirrorDir = buildCompiledDemoMirror();
   try {
     const appMod = await import(pathToFileURL(path.join(mirrorDir, 'app.mjs')).href);
     const searchMod = await import(pathToFileURL(path.join(mirrorDir, 'components/search-modal.mjs')).href);
+    const pkgsMod = await import(pathToFileURL(path.join(mirrorDir, 'data/packages.mjs')).href);
 
     const homeDoc = await appMod
       .createDemoApp({ mode: 'memory', initialPath: '/', siteUrl: 'https://nulweld.dev', stylesHref: null })
       .renderDocument();
     assert.ok(homeDoc.head.includes(`"codeRepository":"${expectedGithubHref}"`), 'Home JSON-LD must include codeRepository');
+    assert.ok(homeDoc.head.includes(`"${expectedNpmHref}"`), 'Home JSON-LD sameAs must include npm package URL');
     assert.ok(homeDoc.html.includes('nw-github-btn'), 'Header must render GitHub Star button');
+    assert.ok(homeDoc.html.includes('nw-npm-btn'), 'Header must render npm link button');
     assert.ok(homeDoc.html.includes('nw-hero-github-link'), 'Hero must render Star on GitHub link');
+    assert.ok(homeDoc.html.includes('nw-hero-npm-link'), 'Hero must render View on npm link');
     assert.ok(homeDoc.html.includes('nw-github-cta'), 'Closing CTA banner must render Star on GitHub CTA');
+    assert.ok(homeDoc.html.includes('nw-npm-cta'), 'Closing CTA banner must render View on npm CTA');
     assert.ok(homeDoc.html.includes('nw-footer-star-btn'), 'Footer must render Star Nulweld on GitHub CTA');
+    assert.ok(homeDoc.html.includes('nw-footer-npm-btn'), 'Footer must render View on npm CTA');
     assert.ok(homeDoc.html.includes(`href="${expectedGithubHref}"`), 'Home must link to public GitHub repository');
     assert.ok(homeDoc.html.includes(`href="${expectedBugsUrl}"`), 'Footer must link to GitHub Issues');
-    assert.doesNotMatch(homeDoc.html, /<a\b[^>]*>\s*<button\b/i, 'Home GitHub CTAs must not nest <button> inside <a>');
+    assert.ok(homeDoc.html.includes(`href="${expectedNpmHref}"`), 'Home must link to nulweld on npm');
+    assert.ok(homeDoc.html.includes(`href="${expectedCreateNpmHref}"`), 'Footer must link to create-nulweld on npm');
+    for (const pkg of pkgsMod.NULWELD_PACKAGES) {
+      assert.ok(
+        homeDoc.html.includes(`href="https://www.npmjs.com/package/${pkg.name}"`),
+        `Home package grid must link ${pkg.name} to npm`,
+      );
+    }
+    assert.doesNotMatch(homeDoc.html, /<a\b[^>]*>\s*<button\b/i, 'Home GitHub/npm CTAs must not nest <button> inside <a>');
+    assert.doesNotMatch(homeDoc.html, /<a\b[^>]*>(?:(?!<\/a>).)*<a\b/is, 'Home must never nest <a> inside <a>');
 
     const docsDoc = await appMod
       .createDemoApp({ mode: 'memory', initialPath: '/docs/getting-started', siteUrl: 'https://nulweld.dev', stylesHref: null })
       .renderDocument();
     assert.ok(docsDoc.html.includes('nw-toc-github-link'), 'Docs right TOC must render Star on GitHub link');
+    assert.ok(docsDoc.html.includes('nw-toc-npm-link'), 'Docs right TOC must render View on npm link');
+    assert.ok(docsDoc.html.includes(`href="${expectedNpmHref}"`), 'Getting Started docs TOC must link to nulweld on npm');
+
+    const ormDocsDoc = await appMod
+      .createDemoApp({ mode: 'memory', initialPath: '/docs/orm-database', siteUrl: 'https://nulweld.dev', stylesHref: null })
+      .renderDocument();
+    assert.ok(
+      ormDocsDoc.html.includes('href="https://www.npmjs.com/package/@nulweld/orm"'),
+      'ORM docs TOC must link directly to @nulweld/orm on npm',
+    );
+
+    const compsDoc = await appMod
+      .createDemoApp({ mode: 'memory', initialPath: '/components', siteUrl: 'https://nulweld.dev', stylesHref: null })
+      .renderDocument();
+    assert.ok(
+      compsDoc.html.includes('href="https://www.npmjs.com/package/@nulweld/components"'),
+      'Components gallery must link directly to @nulweld/components on npm',
+    );
+
+    const archDoc = await appMod
+      .createDemoApp({ mode: 'memory', initialPath: '/playground?tab=architecture', siteUrl: 'https://nulweld.dev', stylesHref: null })
+      .renderDocument();
+    assert.ok(archDoc.html.includes('nw-pkg-inspector-npm'), 'Playground architecture inspector must render View on npm CTA');
+    assert.ok(
+      archDoc.html.includes('href="https://www.npmjs.com/package/@nulweld/web"'),
+      'Playground architecture inspector must link selected package to npm',
+    );
 
     const ghMatches = searchMod.filterSearchEntries('github');
     assert.ok(
       ghMatches.some((m) => m.id === 'action-open-github' && m.to === expectedGithubHref),
       'Quick Search query "github" must return Star Nulweld on GitHub action',
+    );
+    const npmMatches = searchMod.filterSearchEntries('npm');
+    assert.ok(
+      npmMatches.some((m) => m.id === 'action-open-npm' && m.to === expectedNpmHref),
+      'Quick Search query "npm" must return View Nulweld on npm action',
     );
   } finally {
     fs.rmSync(mirrorDir, { recursive: true, force: true });

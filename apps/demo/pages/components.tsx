@@ -48,6 +48,7 @@ import {
   TOAST_TOKEN,
 } from '@nulweld/components';
 import { CodeBlock } from '../components/code-block.tsx';
+import { NpmIcon, getNpmPackageUrl } from '../components/github-icon.tsx';
 import { TOAST_POSITION_TOKEN } from '../data/ui-state.ts';
 import type { DemoToastPosition } from '../data/ui-state.ts';
 import {
@@ -3005,6 +3006,16 @@ toast.show({
           <NcBadge status="primary" variant="outline" size="sm">{item.symbol}</NcBadge>
           {item.isNew ? <NcBadge status="success" size="sm">{t('COMPONENTS.NEW_BADGE')}</NcBadge> : null}
           <NcBadge status="default" variant="outline" size="sm">{item.stylesheet}</NcBadge>
+          <a
+            href={getNpmPackageUrl('@nulweld/components')}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="nw-comp-npm-link"
+            aria-label="View @nulweld/components on npm"
+          >
+            <NpmIcon size={12} />
+            <span>@nulweld/components</span>
+          </a>
         </div>
         <h1 class="nw-docs-title">{item.title}</h1>
         <p class="nw-docs-lead">{item.summary}</p>
@@ -3192,6 +3203,16 @@ export class ComponentsPage extends Component {
             <NcBadge status="primary" variant="outline" size="sm">{COMPONENTS_CATALOG.length} Nulweld Components</NcBadge>
             <NcBadge status="success" variant="outline" size="sm">{newCount} New</NcBadge>
             <NcBadge status="info" variant="outline" size="sm">775 Fluent Tokens</NcBadge>
+            <a
+              href={getNpmPackageUrl('@nulweld/components')}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="nw-comp-npm-link"
+              aria-label="View @nulweld/components on npm"
+            >
+              <NpmIcon size={12} />
+              <span>@nulweld/components</span>
+            </a>
           </div>
           <h1 class="nw-page-title">{t('COMPONENTS.TITLE')}</h1>
           <p class="nw-page-subtitle">{t('COMPONENTS.SUBTITLE')}</p>

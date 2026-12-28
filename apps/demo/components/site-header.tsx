@@ -12,7 +12,7 @@ import {
 import type { LocaleCode } from '../i18n/messages.ts';
 import { SEARCH_TOKEN } from './search-modal.tsx';
 import { NulweldLogo } from './nulweld-logo.tsx';
-import { GitHubIcon, GITHUB_REPO_URL } from './github-icon.tsx';
+import { GitHubIcon, NpmIcon, GITHUB_REPO_URL, NPM_PACKAGE_URL } from './github-icon.tsx';
 
 const LOCALES: readonly LocaleCode[] = ['en', 'de'];
 
@@ -173,6 +173,19 @@ export class SiteHeader extends Component {
                 </a>
               </NcTooltip>
 
+              <NcTooltip text={t('SITE.NPM_TOOLTIP')} position="bottom">
+                <a
+                  href={NPM_PACKAGE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="nw-npm-btn"
+                  aria-label={t('SITE.NPM_VIEW')}
+                >
+                  <NpmIcon size={15} />
+                  <span class="nw-npm-btn-label">{t('SITE.NPM')}</span>
+                </a>
+              </NcTooltip>
+
               <div class="nw-lang-group" role="group" aria-label="Language">
                 {LOCALES.map((code) => (
                   <button
@@ -258,6 +271,16 @@ export class SiteHeader extends Component {
                   <GitHubIcon size={16} />
                   <span>{t('SITE.GITHUB_STAR')}</span>
                   <NcIcon name="star" size="14px" status="warning" />
+                </a>
+                <a
+                  href={NPM_PACKAGE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="nw-mobile-link nw-mobile-link--npm"
+                >
+                  <NpmIcon size={16} />
+                  <span>{t('SITE.NPM_VIEW')}</span>
+                  <NcIcon name="external-link" size="13px" status="secondary" />
                 </a>
               </div>
 

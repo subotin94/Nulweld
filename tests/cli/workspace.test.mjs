@@ -1257,7 +1257,7 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
       const symEdge = graph.importEdges.find((e) => e.file.endsWith('use-sym.ts') && e.target === 'beta');
       assert.ok(symEdge, 'Intra-workspace file symlink pointing to another project must trip boundary graph');
       assert.ok(
-        bounds.violations.some((v) => v.file.endsWith('use-sym.ts') && v.target === 'beta'),
+        bounds.violations.some((v) => v.file.endsWith('use-sym.ts') && v.targetProject === 'beta'),
         'Intra-workspace symlink must record boundary violation',
       );
       fs.unlinkSync(symLinkInsideAlpha);

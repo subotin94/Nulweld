@@ -34,6 +34,9 @@ export const messages: TranslationCatalog = {
       GITHUB_STAR_SHORT: 'Star',
       GITHUB_STAR_TOOLTIP: 'Star Nulweld on GitHub — support zero-dep open source',
       GITHUB_ISSUES: 'Report an Issue',
+      NPM: 'npm',
+      NPM_VIEW: 'View on npm',
+      NPM_TOOLTIP: 'View Nulweld on npm — zero-dep CLI & 12 @nulweld/* packages',
       MENU_OPEN: 'Open navigation menu',
       MENU_CLOSE: 'Close navigation menu',
       COPY: 'Copy',
@@ -55,6 +58,7 @@ export const messages: TranslationCatalog = {
       CTA_COMPONENTS: '38 Nc* Components',
       CTA_PLAYGROUND: 'Live Playground',
       CTA_GITHUB_STAR: 'Star on GitHub',
+      CTA_NPM: 'View on npm',
       QUICKSTART_LABEL: 'Zero-Install Quickstart',
       QUICKSTART_SCAFFOLD: 'Full-Stack',
       QUICKSTART_BACKEND: 'Backend API',
@@ -129,6 +133,7 @@ export const messages: TranslationCatalog = {
       CTA_BANNER_SUB:
         'Open-source under MIT — read the 17 guides, explore 38 live components, or star Nulweld on GitHub to support zero-dependency web tooling.',
       CTA_BANNER_STAR: 'Star on GitHub',
+      CTA_BANNER_NPM: 'View on npm',
     },
     DOCS: {
       TITLE: 'Documentation',
@@ -139,6 +144,7 @@ export const messages: TranslationCatalog = {
       OPEN_PLAYGROUND: 'Try in Playground',
       OPEN_COMPONENTS: 'Browse 38 Components',
       STAR_ON_GITHUB: 'Star on GitHub',
+      VIEW_ON_NPM: 'View on npm',
       LIVE_DEMO_BADGE: 'Interactive Live Demo',
       MOBILE_SELECT: 'Jump to guide',
       MIN_READ: 'min read',
@@ -201,6 +207,7 @@ export const messages: TranslationCatalog = {
       TOKENS_CLICK_COPY: 'Click any token card to copy var(--token)',
       ARCH_CLICK_HINT:
         'Click any package node to inspect its runtime boundary, dependencies, and public exports.',
+      VIEW_ON_NPM: 'View on npm',
     },
     FOOTER: {
       TAGLINE:
@@ -211,7 +218,9 @@ export const messages: TranslationCatalog = {
       GITHUB_REPO: 'GitHub Repository',
       GITHUB_ISSUES: 'GitHub Issues',
       NPM_PACKAGE: 'npm (nulweld)',
+      NPM_CREATE: 'npm (create-nulweld)',
       STAR_CTA: 'Star Nulweld on GitHub',
+      NPM_CTA: 'View on npm',
       LICENSE:
         'MIT License · 0 External Dependencies · Powered by Nulweld Runtime SSR',
     },
@@ -245,6 +254,9 @@ export const messages: TranslationCatalog = {
       GITHUB_STAR_SHORT: 'Star',
       GITHUB_STAR_TOOLTIP: 'Nulweld auf GitHub mit einem Stern unterstützen',
       GITHUB_ISSUES: 'Problem melden',
+      NPM: 'npm',
+      NPM_VIEW: 'Auf npm ansehen',
+      NPM_TOOLTIP: 'Nulweld auf npm ansehen — CLI & 12 @nulweld/* Zero-Dep-Pakete',
       MENU_OPEN: 'Navigationsmenü öffnen',
       MENU_CLOSE: 'Navigationsmenü schließen',
       COPY: 'Kopieren',
@@ -266,6 +278,7 @@ export const messages: TranslationCatalog = {
       CTA_COMPONENTS: '38 Nc* Komponenten',
       CTA_PLAYGROUND: 'Live-Playground',
       CTA_GITHUB_STAR: 'Star auf GitHub',
+      CTA_NPM: 'Auf npm ansehen',
       QUICKSTART_LABEL: 'Schnellstart ohne Installation',
       QUICKSTART_SCAFFOLD: 'Full-Stack',
       QUICKSTART_BACKEND: 'Backend-API',
@@ -341,6 +354,7 @@ export const messages: TranslationCatalog = {
       CTA_BANNER_SUB:
         'Open-Source unter MIT — lesen Sie die 17 Leitfäden, testen Sie alle 38 Komponenten live oder geben Sie Nulweld einen Stern auf GitHub.',
       CTA_BANNER_STAR: 'Star auf GitHub',
+      CTA_BANNER_NPM: 'Auf npm ansehen',
     },
     DOCS: {
       TITLE: 'Dokumentation',
@@ -351,6 +365,7 @@ export const messages: TranslationCatalog = {
       OPEN_PLAYGROUND: 'Im Playground testen',
       OPEN_COMPONENTS: 'Alle 38 Komponenten',
       STAR_ON_GITHUB: 'Star auf GitHub',
+      VIEW_ON_NPM: 'Auf npm ansehen',
       LIVE_DEMO_BADGE: 'Interaktive Live-Demo',
       MOBILE_SELECT: 'Leitfaden wählen',
       MIN_READ: 'Min. Lesezeit',
@@ -413,6 +428,7 @@ export const messages: TranslationCatalog = {
       TOKENS_CLICK_COPY: 'Token-Karte anklicken, um var(--token) zu kopieren',
       ARCH_CLICK_HINT:
         'Paket anklicken, um Laufzeitgrenze, Abhängigkeiten und Exporte zu inspizieren.',
+      VIEW_ON_NPM: 'Auf npm ansehen',
     },
     FOOTER: {
       TAGLINE:
@@ -423,7 +439,9 @@ export const messages: TranslationCatalog = {
       GITHUB_REPO: 'GitHub-Repository',
       GITHUB_ISSUES: 'GitHub-Issues',
       NPM_PACKAGE: 'npm (nulweld)',
+      NPM_CREATE: 'npm (create-nulweld)',
       STAR_CTA: 'Star auf GitHub geben',
+      NPM_CTA: 'Auf npm ansehen',
       LICENSE:
         'MIT-Lizenz · 0 externe Abhängigkeiten · Betrieben mit Nulweld Runtime-SSR',
     },

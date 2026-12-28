@@ -2,7 +2,7 @@
 
 Official CLI launcher for the [Nulweld](https://nulweld.dev) zero-dependency full-stack web application framework.
 
-[Documentation](https://nulweld.dev/docs) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Report an Issue](https://github.com/subotin94/Nulweld/issues)
+[Documentation](https://nulweld.dev/docs) · [npm (`nulweld`)](https://www.npmjs.com/package/nulweld) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Report an Issue](https://github.com/subotin94/Nulweld/issues)
 
 If Nulweld helps you ship without dependency bloat, consider giving us a **star on [GitHub](https://github.com/subotin94/Nulweld)**!
 
@@ -16,10 +16,10 @@ npx nulweld init my-app --preset fullstack --render ssr --yes
 
 ## Official `@nulweld/*` Packages
 
-- **Frontend:** `@nulweld/web`, `@nulweld/router`, `@nulweld/i18n`, `@nulweld/http`, `@nulweld/components`, `@nulweld/styles`
-- **Isomorphic:** `@nulweld/schema`
-- **Backend:** `@nulweld/server`, `@nulweld/orm`, `@nulweld/devtools`, `@nulweld/admin`
-- **Tooling:** `@nulweld/cli`
+- **Frontend:** [`@nulweld/web`](https://www.npmjs.com/package/@nulweld/web), [`@nulweld/router`](https://www.npmjs.com/package/@nulweld/router), [`@nulweld/i18n`](https://www.npmjs.com/package/@nulweld/i18n), [`@nulweld/http`](https://www.npmjs.com/package/@nulweld/http), [`@nulweld/components`](https://www.npmjs.com/package/@nulweld/components), [`@nulweld/styles`](https://www.npmjs.com/package/@nulweld/styles)
+- **Isomorphic:** [`@nulweld/schema`](https://www.npmjs.com/package/@nulweld/schema)
+- **Backend:** [`@nulweld/server`](https://www.npmjs.com/package/@nulweld/server), [`@nulweld/orm`](https://www.npmjs.com/package/@nulweld/orm), [`@nulweld/devtools`](https://www.npmjs.com/package/@nulweld/devtools), [`@nulweld/admin`](https://www.npmjs.com/package/@nulweld/admin)
+- **Tooling:** [`@nulweld/cli`](https://www.npmjs.com/package/@nulweld/cli)
 
 Requires **Node.js `>=24.0.0`**.
 

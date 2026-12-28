@@ -1,5 +1,7 @@
 # Nulweld Multi-Agent Plugin (`plugins/nulweld/`)
 
+[Website & Docs](https://nulweld.dev/docs/ai-mcp-workflows) · [npm (`nulweld`)](https://www.npmjs.com/package/nulweld) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Issues](https://github.com/subotin94/Nulweld/issues)
+
 Official cross-agent plugin & workflow bundle for developers building applications with **Nulweld**.
 
 Works seamlessly across **Antigravity**, **Claude Code**, **Cursor**, **VS Code / GitHub Copilot**, and **OpenAI Codex**—sharing one single set of skills, specialist agents, rules, and the built-in zero-dependency `nulweld mcp` server.

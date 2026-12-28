@@ -1,6 +1,14 @@
-# Nulweld v0.1.0
+# Nulweld v0.1.1
 
 > 100% zero-dependency, native-ESM full-stack web application framework for Node 24+ and modern browsers: native .tsx & .scss, Signals & class decorators, 38 Nulweld Components (Nc*), isomorphic schema + class-validator DTOs, standalone Data Mapper ORM, NestJS-inspired backend, DevTools, Admin panel, Nx-class workspace CLI, and built-in MCP server (`nulweld mcp`).
+
+## Links
+
+- [Website & Docs](https://nulweld.dev)
+- [npm (`nulweld`)](https://www.npmjs.com/package/nulweld)
+- [npm (`create-nulweld`)](https://www.npmjs.com/package/create-nulweld)
+- [GitHub Repository](https://github.com/subotin94/Nulweld)
+- [Issues](https://github.com/subotin94/Nulweld/issues)
 
 ## Key Principles for AI Agents
 
@@ -46,18 +54,18 @@ nulweld db:generate <name> && nulweld db:migrate
 
 ## Official Packages (`node_modules/@nulweld/<pkg>/AGENTS.md`)
 
-- **@nulweld/web** (`packages/core/AGENTS.md`): Signals, VDOM, Class Components & Decorators, DI, Lifecycle, SSR/Hydration
-- **@nulweld/router** (`packages/router/AGENTS.md`): SPA Router (createRouter, RouterView, Link, guards & loaders)
-- **@nulweld/i18n** (`packages/i18n/AGENTS.md`): Reactive i18n & Intl formatters
-- **@nulweld/http** (`packages/http/AGENTS.md`): Native Fetch & Typed Full-Stack RPC Client (createTypedClient)
-- **@nulweld/schema** (`packages/schema/AGENTS.md`): Isomorphic fluent schemas + class-validator / class-transformer DTOs + Standard Schema v1
-- **@nulweld/orm** (`packages/orm/AGENTS.md`): Data Mapper ORM (@Entity, Repository, QueryBuilder, Migrations, SQLite/PG/MySQL drivers)
-- **@nulweld/server** (`packages/server/AGENTS.md`): NestJS-inspired Node 24 DI/Modules, Auth, RBAC, WebSockets, SSE, WebAppModule SSR/SPA
-- **@nulweld/components** (`packages/components/AGENTS.md`): 38 Fluent Nulweld Components (Nc*) styled by @nulweld/styles
-- **@nulweld/styles** (`packages/styles/AGENTS.md`): 775 Fluent Light/Dark design tokens & 30 component stylesheets
-- **@nulweld/devtools** (`packages/devtools/AGENTS.md`): Opt-in API Explorer, ORM Entity Graph & DI Inspector (/__devtools)
-- **@nulweld/admin** (`packages/admin/AGENTS.md`): Opt-in RBAC-protected Fluent Admin Panel (/admin)
-- **@nulweld/cli** (`packages/cli/AGENTS.md`): Nx-class Workspace CLI, TSX/SCSS compilers, Dev Watcher, AI Kit & Built-In MCP Server
+- **[@nulweld/web](https://www.npmjs.com/package/@nulweld/web)** (`packages/core/AGENTS.md`): Signals, VDOM, Class Components & Decorators, DI, Lifecycle, SSR/Hydration
+- **[@nulweld/router](https://www.npmjs.com/package/@nulweld/router)** (`packages/router/AGENTS.md`): SPA Router (createRouter, RouterView, Link, guards & loaders)
+- **[@nulweld/i18n](https://www.npmjs.com/package/@nulweld/i18n)** (`packages/i18n/AGENTS.md`): Reactive i18n & Intl formatters
+- **[@nulweld/http](https://www.npmjs.com/package/@nulweld/http)** (`packages/http/AGENTS.md`): Native Fetch & Typed Full-Stack RPC Client (createTypedClient)
+- **[@nulweld/schema](https://www.npmjs.com/package/@nulweld/schema)** (`packages/schema/AGENTS.md`): Isomorphic fluent schemas + class-validator / class-transformer DTOs + Standard Schema v1
+- **[@nulweld/orm](https://www.npmjs.com/package/@nulweld/orm)** (`packages/orm/AGENTS.md`): Data Mapper ORM (@Entity, Repository, QueryBuilder, Migrations, SQLite/PG/MySQL drivers)
+- **[@nulweld/server](https://www.npmjs.com/package/@nulweld/server)** (`packages/server/AGENTS.md`): NestJS-inspired Node 24 DI/Modules, Auth, RBAC, WebSockets, SSE, WebAppModule SSR/SPA
+- **[@nulweld/components](https://www.npmjs.com/package/@nulweld/components)** (`packages/components/AGENTS.md`): 38 Fluent Nulweld Components (Nc*) styled by @nulweld/styles
+- **[@nulweld/styles](https://www.npmjs.com/package/@nulweld/styles)** (`packages/styles/AGENTS.md`): 775 Fluent Light/Dark design tokens & 30 component stylesheets
+- **[@nulweld/devtools](https://www.npmjs.com/package/@nulweld/devtools)** (`packages/devtools/AGENTS.md`): Opt-in API Explorer, ORM Entity Graph & DI Inspector (/__devtools)
+- **[@nulweld/admin](https://www.npmjs.com/package/@nulweld/admin)** (`packages/admin/AGENTS.md`): Opt-in RBAC-protected Fluent Admin Panel (/admin)
+- **[@nulweld/cli](https://www.npmjs.com/package/@nulweld/cli)** (`packages/cli/AGENTS.md`): Nx-class Workspace CLI, TSX/SCSS compilers, Dev Watcher, AI Kit & Built-In MCP Server
 
 ## Full Consolidated Documentation
 

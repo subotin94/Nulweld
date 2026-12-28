@@ -6,7 +6,7 @@ import { NcBadge, NcIcon, THEME_TOKEN } from '@nulweld/components';
 import { DOC_ARTICLES } from '../data/docs.ts';
 import { COMPONENTS_CATALOG } from '../data/components-catalog.ts';
 import { NULWELD_PACKAGES } from '../data/packages.ts';
-import { GITHUB_REPO_URL } from './github-icon.tsx';
+import { GITHUB_REPO_URL, NPM_PACKAGE_URL } from './github-icon.tsx';
 
 export interface SearchService {
   readonly open: SignalState<boolean>;
@@ -81,7 +81,7 @@ export interface SearchEntry {
   readonly icon: string;
   readonly badge?: string;
   readonly keywords: string;
-  readonly action?: 'toggle-theme' | 'open-llms' | 'open-github';
+  readonly action?: 'toggle-theme' | 'open-llms' | 'open-github' | 'open-npm';
 }
 
 const PLAYGROUND_ENTRIES: readonly SearchEntry[] = [
@@ -159,6 +159,17 @@ const ACTION_ENTRIES: readonly SearchEntry[] = [
     badge: 'GitHub',
     keywords: 'github repo repository star open source issues mit code',
     action: 'open-github',
+  },
+  {
+    id: 'action-open-npm',
+    group: 'Action',
+    title: 'View Nulweld on npm',
+    subtitle: 'Open npmjs.com/package/nulweld — CLI & all 12 zero-dep @nulweld/* packages',
+    to: NPM_PACKAGE_URL,
+    icon: 'cube',
+    badge: 'npm',
+    keywords: 'npm npmjs package registry install npx create-nulweld @nulweld',
+    action: 'open-npm',
   },
   {
     id: 'action-open-llms',
@@ -477,6 +488,16 @@ export class SearchModal extends Component {
           window.open(GITHUB_REPO_URL, '_blank', 'noopener,noreferrer');
         } else if (window.location) {
           window.location.href = GITHUB_REPO_URL;
+        }
+      }
+      return;
+    }
+    if (entry.action === 'open-npm') {
+      if (typeof window !== 'undefined') {
+        if (typeof window.open === 'function') {
+          window.open(NPM_PACKAGE_URL, '_blank', 'noopener,noreferrer');
+        } else if (window.location) {
+          window.location.href = NPM_PACKAGE_URL;
         }
       }
       return;

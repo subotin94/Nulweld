@@ -1,5 +1,7 @@
 # `@nulweld/router`
 
+[Website & Docs](https://nulweld.dev/docs/router-i18n-http) · [npm (`@nulweld/router`)](https://www.npmjs.com/package/@nulweld/router) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Issues](https://github.com/subotin94/Nulweld/issues)
+
 **Zero-dependency, signal-reactive, SSR-safe SPA router plugin for Nulweld.**
 
 - **0 External Dependencies** (`dependencies: {}`, `devDependencies: {}`, `sideEffects: false`)

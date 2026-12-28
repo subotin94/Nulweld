@@ -3,7 +3,14 @@ import { Link } from '@nulweld/router';
 import { I18N_TOKEN } from '@nulweld/i18n';
 import { NcBadge, NcIcon } from '@nulweld/components';
 import { NulweldLogo } from './nulweld-logo.tsx';
-import { GitHubIcon, GITHUB_REPO_URL, GITHUB_ISSUES_URL, NPM_PACKAGE_URL } from './github-icon.tsx';
+import {
+  GitHubIcon,
+  NpmIcon,
+  GITHUB_REPO_URL,
+  GITHUB_ISSUES_URL,
+  NPM_PACKAGE_URL,
+  NPM_CREATE_PACKAGE_URL,
+} from './github-icon.tsx';
 
 export function SiteFooter() {
   const { t } = inject(I18N_TOKEN);
@@ -27,16 +34,27 @@ export function SiteFooter() {
               <NcBadge status="primary" variant="outline" size="sm">Runtime SSR</NcBadge>
               <NcBadge status="info" variant="outline" size="sm">Node 24+ ESM</NcBadge>
             </div>
-            <a
-              href={GITHUB_REPO_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              class="nw-footer-star-btn"
-            >
-              <GitHubIcon size={15} />
-              <NcIcon name="star" size="13px" status="warning" />
-              <span>{t('FOOTER.STAR_CTA')}</span>
-            </a>
+            <div class="nw-footer-cta-row">
+              <a
+                href={GITHUB_REPO_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="nw-footer-star-btn"
+              >
+                <GitHubIcon size={15} />
+                <NcIcon name="star" size="13px" status="warning" />
+                <span>{t('FOOTER.STAR_CTA')}</span>
+              </a>
+              <a
+                href={NPM_PACKAGE_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="nw-footer-npm-btn"
+              >
+                <NpmIcon size={15} />
+                <span>{t('FOOTER.NPM_CTA')}</span>
+              </a>
+            </div>
           </div>
 
           <div class="nw-footer-col">
@@ -67,6 +85,7 @@ export function SiteFooter() {
             <a href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer" class="nw-footer-link">{t('FOOTER.GITHUB_REPO')}</a>
             <a href={GITHUB_ISSUES_URL} target="_blank" rel="noopener noreferrer" class="nw-footer-link">{t('FOOTER.GITHUB_ISSUES')}</a>
             <a href={NPM_PACKAGE_URL} target="_blank" rel="noopener noreferrer" class="nw-footer-link">{t('FOOTER.NPM_PACKAGE')}</a>
+            <a href={NPM_CREATE_PACKAGE_URL} target="_blank" rel="noopener noreferrer" class="nw-footer-link">{t('FOOTER.NPM_CREATE')}</a>
             <a href="/llms.txt" class="nw-footer-link">llms.txt (Agent Index)</a>
             <a href="/llms-full.txt" class="nw-footer-link">llms-full.txt (Full Manual)</a>
             {showSitemap ? <a href="/sitemap.xml" class="nw-footer-link">sitemap.xml</a> : null}

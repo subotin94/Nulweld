@@ -1,5 +1,7 @@
 # `@nulweld/cli`
 
+[Website & Docs](https://nulweld.dev/docs/cli-deployment) · [npm (`@nulweld/cli`)](https://www.npmjs.com/package/@nulweld/cli) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Issues](https://github.com/subotin94/Nulweld/issues)
+
 **Zero-dependency full-stack CLI for Nulweld — project scaffolding (`init`), native `.tsx`/`.scss` dev server with live reload & HTTP/WS reverse proxy (`dev`), backend server runner (`server`), Merkle-hashed production & ahead-of-time server builder (`build`), ORM migration/seeder CLI (`db:*`), vendored package manager (`add`), test runner (`test`), and zero-dependency auditor (`audit`).**
 
 - **0 External Dependencies** (`dependencies: {}`, `devDependencies: {}`, `engines.node >= 24.0.0`, 0 install scripts)

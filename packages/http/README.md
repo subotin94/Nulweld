@@ -1,5 +1,7 @@
 # `@nulweld/http`
 
+[Website & Docs](https://nulweld.dev/docs/router-i18n-http) · [npm (`@nulweld/http`)](https://www.npmjs.com/package/@nulweld/http) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Issues](https://github.com/subotin94/Nulweld/issues)
+
 **Zero-dependency native-`fetch` HTTP client and end-to-end typed full-stack RPC client (`createTypedClient`) for Nulweld.**
 
 - **0 External Dependencies** (`dependencies: {}`, `devDependencies: {}`, `sideEffects: false`)

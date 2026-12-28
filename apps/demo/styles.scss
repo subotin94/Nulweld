@@ -842,12 +842,14 @@ body {
   }
 }
 
-.nw-github-icon {
+.nw-github-icon,
+.nw-npm-icon {
   display: inline-block;
   flex-shrink: 0;
 }
 
-.nw-github-btn {
+.nw-github-btn,
+.nw-npm-btn {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
@@ -864,13 +866,6 @@ body {
   @include interactive-transition;
   @include focus-ring(var(--border-radius));
 
-  &:hover {
-    border-color: var(--color-warning-default);
-    background: color-mix(in srgb, var(--color-warning-default) 10%, var(--background-basic-color-2));
-    color: var(--text-basic-color);
-    transform: translate3d(0, -1px, 0);
-  }
-
   &-label {
     @include respond-below($bp-desktop) {
       display: none;
@@ -879,6 +874,30 @@ body {
 
   @include respond-below($bp-mobile) {
     padding: 0 0.45rem;
+  }
+}
+
+.nw-github-btn:hover {
+  border-color: var(--color-warning-default);
+  background: color-mix(in srgb, var(--color-warning-default) 10%, var(--background-basic-color-2));
+  color: var(--text-basic-color);
+  transform: translate3d(0, -1px, 0);
+}
+
+.nw-npm-btn {
+  .nw-npm-icon {
+    color: var(--color-danger-default);
+  }
+
+  &:hover {
+    border-color: var(--color-danger-default);
+    background: color-mix(in srgb, var(--color-danger-default) 10%, var(--background-basic-color-2));
+    color: var(--text-basic-color);
+    transform: translate3d(0, -1px, 0);
+  }
+
+  @include respond-below($bp-mobile) {
+    display: none;
   }
 }
 
@@ -996,10 +1015,15 @@ body {
     font-weight: var(--font-weight-semibold);
   }
 
-  &--github {
+  &--github,
+  &--npm {
     margin-top: var(--spacing-xs);
     border: 1px solid var(--border-basic-color);
     background: var(--background-basic-color-2);
+  }
+
+  &--npm .nw-npm-icon {
+    color: var(--color-danger-default);
   }
 }
 
@@ -1636,7 +1660,8 @@ body {
   }
 }
 
-.nw-hero-github-link {
+.nw-hero-github-link,
+.nw-hero-npm-link {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
@@ -1650,10 +1675,22 @@ body {
   text-decoration: none;
   @include interactive-transition;
   @include focus-ring(var(--radius-full));
+}
+
+.nw-hero-github-link:hover {
+  border-color: var(--color-warning-default);
+  background: color-mix(in srgb, var(--color-warning-default) 12%, var(--background-basic-color-2));
+  transform: translate3d(0, -1px, 0);
+}
+
+.nw-hero-npm-link {
+  .nw-npm-icon {
+    color: var(--color-danger-default);
+  }
 
   &:hover {
-    border-color: var(--color-warning-default);
-    background: color-mix(in srgb, var(--color-warning-default) 12%, var(--background-basic-color-2));
+    border-color: var(--color-danger-default);
+    background: color-mix(in srgb, var(--color-danger-default) 12%, var(--background-basic-color-2));
     transform: translate3d(0, -1px, 0);
   }
 }
@@ -2581,8 +2618,13 @@ body {
   @include stack(var(--spacing-sm));
   text-decoration: none;
   color: inherit;
+  cursor: pointer;
   @include interactive-transition;
   @include focus-ring(var(--radius-lg));
+
+  &:focus-within {
+    border-color: var(--color-primary-default);
+  }
 
   &:hover {
     border-color: var(--color-primary-default);
@@ -2595,10 +2637,22 @@ body {
       transform: scale(1.1) rotate(-3deg);
       border-color: var(--color-primary-default);
     }
+
+    .nw-pkg-name-link {
+      color: var(--color-primary-default);
+    }
   }
 
   &-top {
     @include flex-between(var(--spacing-sm));
+  }
+
+  &-badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    flex-wrap: wrap;
+    justify-content: flex-end;
   }
 
   .nw-pkg-icon {
@@ -2621,6 +2675,44 @@ body {
     font-size: var(--font-size-md);
     font-weight: var(--font-weight-bold);
     color: var(--text-basic-color);
+  }
+
+  .nw-pkg-name-link {
+    color: inherit;
+    text-decoration: none;
+    @include focus-ring(var(--border-radius-sm));
+
+    &::after {
+      inset: calc(var(--spacing-md) * -1);
+    }
+  }
+
+  .nw-pkg-npm-link {
+    position: relative;
+    z-index: 3;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.14rem 0.45rem;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--border-basic-color);
+    background: var(--background-basic-color-1);
+    color: var(--text-hint-color);
+    font-size: 0.7rem;
+    font-weight: var(--font-weight-semibold);
+    text-decoration: none;
+    @include interactive-transition;
+    @include focus-ring(var(--radius-full));
+
+    .nw-npm-icon {
+      color: var(--color-danger-default);
+    }
+
+    &:hover {
+      border-color: var(--color-danger-default);
+      background: color-mix(in srgb, var(--color-danger-default) 10%, var(--background-basic-color-1));
+      color: var(--text-basic-color);
+    }
   }
 
   .nw-pkg-summary {
@@ -2749,6 +2841,18 @@ body {
 
     .nw-github-cta:hover nc-icon {
       transform: scale(1.12);
+    }
+
+    .nw-npm-cta {
+      .nw-npm-icon {
+        color: var(--color-danger-default);
+      }
+
+      &:hover {
+        border-color: var(--color-danger-default);
+        background: color-mix(in srgb, var(--color-danger-default) 10%, var(--background-basic-color-1));
+        color: var(--text-basic-color);
+      }
     }
   }
 }
@@ -3206,7 +3310,8 @@ body {
   border-top: 1px solid var(--border-basic-color);
 }
 
-.nw-toc-github-link {
+.nw-toc-github-link,
+.nw-toc-npm-link {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -3221,12 +3326,54 @@ body {
   font-weight: var(--font-weight-semibold);
   @include interactive-transition;
   @include focus-ring(var(--border-radius));
+}
+
+.nw-toc-github-link:hover {
+  border-color: var(--color-warning-default);
+  background: color-mix(in srgb, var(--color-warning-default) 10%, var(--background-basic-color-1));
+  transform: translate3d(0, -1px, 0);
+}
+
+.nw-toc-npm-link {
+  .nw-npm-icon {
+    color: var(--color-danger-default);
+  }
 
   &:hover {
-    border-color: var(--color-warning-default);
-    background: color-mix(in srgb, var(--color-warning-default) 10%, var(--background-basic-color-1));
+    border-color: var(--color-danger-default);
+    background: color-mix(in srgb, var(--color-danger-default) 10%, var(--background-basic-color-1));
     transform: translate3d(0, -1px, 0);
   }
+}
+
+.nw-comp-npm-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.16rem 0.55rem;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-basic-color);
+  background: var(--background-basic-color-2);
+  color: var(--text-basic-color);
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-semibold);
+  text-decoration: none;
+  @include interactive-transition;
+  @include focus-ring(var(--radius-full));
+
+  .nw-npm-icon {
+    color: var(--color-danger-default);
+  }
+
+  &:hover {
+    border-color: var(--color-danger-default);
+    background: color-mix(in srgb, var(--color-danger-default) 10%, var(--background-basic-color-2));
+  }
+}
+
+.nw-pkg-inspector-npm .nw-npm-icon {
+  color: var(--color-danger-default);
 }
 
 // ---------------------------------------------------------------------------
@@ -4178,12 +4325,20 @@ body {
     flex-wrap: wrap;
   }
 
-  &-star-btn {
+  &-cta-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--spacing-xs);
+    margin-top: var(--spacing-xs);
+  }
+
+  &-star-btn,
+  &-npm-btn {
     display: inline-flex;
     align-items: center;
     align-self: flex-start;
     gap: 0.45rem;
-    margin-top: var(--spacing-xs);
     padding: 0.45rem 0.85rem;
     border-radius: var(--radius-full);
     background: var(--background-basic-color-2);
@@ -4194,10 +4349,22 @@ body {
     font-weight: var(--font-weight-semibold);
     @include interactive-transition;
     @include focus-ring(var(--radius-full));
+  }
+
+  &-star-btn:hover {
+    border-color: var(--color-warning-default);
+    background: color-mix(in srgb, var(--color-warning-default) 12%, var(--background-basic-color-2));
+    transform: translate3d(0, -1px, 0);
+  }
+
+  &-npm-btn {
+    .nw-npm-icon {
+      color: var(--color-danger-default);
+    }
 
     &:hover {
-      border-color: var(--color-warning-default);
-      background: color-mix(in srgb, var(--color-warning-default) 12%, var(--background-basic-color-2));
+      border-color: var(--color-danger-default);
+      background: color-mix(in srgb, var(--color-danger-default) 12%, var(--background-basic-color-2));
       transform: translate3d(0, -1px, 0);
     }
   }

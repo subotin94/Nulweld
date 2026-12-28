@@ -1,5 +1,7 @@
 # `@nulweld/components` — Nulweld Components
 
+[Website & Gallery](https://nulweld.dev/components) · [npm (`@nulweld/components`)](https://www.npmjs.com/package/@nulweld/components) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Issues](https://github.com/subotin94/Nulweld/issues)
+
 **Zero-dependency Nulweld Components UI library (38 Fluent components), theming, native dialog, and toast plugin for Nulweld.**
 
 `@nulweld/components` provides 38 accessible, Signal-native, SSR-safe **Nulweld Components** (`Nc*`) styled purely by `@nulweld/styles` (775 Fluent Design tokens across Light `.nc-theme-default` and Dark `.nc-theme-dark` themes).

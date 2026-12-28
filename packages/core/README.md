@@ -1,5 +1,7 @@
 # `@nulweld/web`
 
+[Website & Docs](https://nulweld.dev/docs/core-signals) · [npm (`@nulweld/web`)](https://www.npmjs.com/package/@nulweld/web) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Issues](https://github.com/subotin94/Nulweld/issues)
+
 **Zero-dependency reactive UI runtime — fine-grained Signals, keyed LIS Virtual DOM, Class Components & Decorators, unified `inject()` DI, declarative primitives (`Show`, `For`, `Portal`, `ErrorBoundary`), SSR/Hydration, `html` tagged templates, automatic JSX runtime, and microkernel DI.**
 
 - **0 External Dependencies** (`dependencies: {}`, `devDependencies: {}`, `sideEffects: false`)

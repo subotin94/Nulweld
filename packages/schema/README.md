@@ -1,5 +1,7 @@
 # `@nulweld/schema`
 
+[Website & Docs](https://nulweld.dev/docs/schema-validation) · [npm (`@nulweld/schema`)](https://www.npmjs.com/package/@nulweld/schema) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Issues](https://github.com/subotin94/Nulweld/issues)
+
 **Zero-dependency, isomorphic runtime validation, type coercion, Standard Schema v1 (`~standard`), metadata introspection, and JSON Schema 2020-12 / OpenAPI 3.1 export.**
 
 - **0 External Dependencies** (`dependencies: {}`, `devDependencies: {}`, `sideEffects: false`)

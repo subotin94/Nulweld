@@ -403,6 +403,7 @@ describe('Publishable Package Staging (scripts/pack-packages.mjs)', () => {
         JSON.stringify({ name: 'nulweld', version: '0.1.0', peerDependencies: { '@nulweld/cli': '^0.1.0' } }),
         'utf8',
       );
+      fs.mkdirSync(path.join(tmpBump, 'apps', 'demo'), { recursive: true });
 
       const bumped = bumpWorkspaceVersions('0.2.0-rc.1', { rootDir: tmpBump, silent: true });
       assert.equal(bumped.version, '0.2.0-rc.1');
@@ -413,6 +414,14 @@ describe('Publishable Package Staging (scripts/pack-packages.mjs)', () => {
       const wrapPkg = JSON.parse(fs.readFileSync(path.join(tmpBump, 'npm', 'nulweld', 'package.json'), 'utf8'));
       assert.equal(wrapPkg.version, '0.2.0-rc.1');
       assert.equal(wrapPkg.peerDependencies['@nulweld/cli'], '^0.2.0-rc.1');
+      assert.ok(
+        fs.readFileSync(path.join(tmpBump, 'apps', 'demo', 'llms.txt'), 'utf8').startsWith('# Nulweld v0.2.0-rc.1\n'),
+        'bumpWorkspaceVersions must regenerate apps/demo/llms.txt with bumped version',
+      );
+      assert.ok(
+        fs.readFileSync(path.join(tmpBump, 'apps', 'demo', 'llms-full.txt'), 'utf8').startsWith('# Nulweld v0.2.0-rc.1 —'),
+        'bumpWorkspaceVersions must regenerate apps/demo/llms-full.txt with bumped version',
+      );
     } finally {
       fs.rmSync(tmpOut, { recursive: true, force: true });
       fs.rmSync(tmpBump, { recursive: true, force: true });

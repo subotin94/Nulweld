@@ -1,5 +1,7 @@
 # `@nulweld/i18n`
 
+[Website & Docs](https://nulweld.dev/docs/router-i18n-http) · [npm (`@nulweld/i18n`)](https://www.npmjs.com/package/@nulweld/i18n) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Issues](https://github.com/subotin94/Nulweld/issues)
+
 **Zero-dependency, signal-reactive internationalization plugin for Nulweld built on native `Intl` APIs.**
 
 - **0 External Dependencies** (`dependencies: {}`, `devDependencies: {}`, `sideEffects: false`)

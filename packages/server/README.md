@@ -1,5 +1,7 @@
 # `@nulweld/server`
 
+[Website & Docs](https://nulweld.dev/docs/server-kernel) · [npm (`@nulweld/server`)](https://www.npmjs.com/package/@nulweld/server) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Issues](https://github.com/subotin94/Nulweld/issues)
+
 **Zero-dependency, NestJS-inspired backend framework for Node.js 24 LTS — strict DI modules, `inject()`, Radix + `URLPattern` router, HTTP/1.1 & HTTP/2 adapters, Guards/Interceptors/Pipes/Filters, `ConfigModule`, Security middleware, `AuthModule` + RBAC, SSE & RFC 6455 WebSockets, `EventBus`, `SchedulerModule`, styled `Logger`, `OrmModule`, `HealthModule`, Static/SSR, optional decorator compiler, and socketless testing.**
 
 - **0 External Dependencies** (`dependencies: {}`, `devDependencies: {}`, `engines.node >= 24.0.0`)

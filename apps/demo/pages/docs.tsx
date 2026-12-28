@@ -15,7 +15,13 @@ import { CodeBlock } from '../components/code-block.tsx';
 import { LinkButton } from '../components/link-button.tsx';
 import { DocEmbeddedDemo } from '../components/live-demos.tsx';
 import { ReadingProgressBar } from '../components/motion.tsx';
-import { GitHubIcon, GITHUB_REPO_URL } from '../components/github-icon.tsx';
+import {
+  GitHubIcon,
+  NpmIcon,
+  GITHUB_REPO_URL,
+  NPM_PACKAGE_URL,
+  getNpmPackageUrl,
+} from '../components/github-icon.tsx';
 import { DOC_ARTICLES, DOC_CATEGORIES, findDocBySlug } from '../data/docs.ts';
 import type { DocArticle, DocSection } from '../data/docs.ts';
 import { NotFoundPage } from './not-found.tsx';
@@ -187,10 +193,29 @@ const SCROLL_INTERRUPT_KEYS = new Set([
   ' ',
 ]);
 
+const DOC_NPM_PACKAGE_MAP: Readonly<Record<string, string>> = {
+  'workspace-monorepo': '@nulweld/cli',
+  'shared-libs-boundaries': '@nulweld/cli',
+  'core-signals': '@nulweld/web',
+  'frontend-di-plugins': '@nulweld/web',
+  'router-i18n-http': '@nulweld/router',
+  'ui-design-system': '@nulweld/components',
+  'server-kernel': '@nulweld/server',
+  'backend-services-di': '@nulweld/server',
+  'middleware-guards-pipeline': '@nulweld/server',
+  'auth-security-realtime': '@nulweld/server',
+  'orm-database': '@nulweld/orm',
+  'schema-validation': '@nulweld/schema',
+  'devtools-admin': '@nulweld/devtools',
+  'cli-deployment': '@nulweld/cli',
+  'ai-mcp-workflows': '@nulweld/cli',
+};
+
 interface DocsTocProps {
   readonly sections: readonly DocSection[];
   readonly activeId: SignalState<string>;
   readonly playgroundTab?: string;
+  readonly articleSlug: string;
   readonly onSelect: (sectionId: string, ev: Event) => void;
 }
 
@@ -204,7 +229,9 @@ class DocsToc extends Component<DocsTocProps> {
 
   render() {
     const { t } = this.i18n;
-    const { sections, activeId, playgroundTab, onSelect } = this.props;
+    const { sections, activeId, playgroundTab, articleSlug, onSelect } = this.props;
+    const npmPkg = DOC_NPM_PACKAGE_MAP[articleSlug];
+    const npmHref = npmPkg ? getNpmPackageUrl(npmPkg) : NPM_PACKAGE_URL;
     const rawActive = activeId.value;
     const currentActiveId =
       rawActive && sections.some((s) => s.id === rawActive)
@@ -253,6 +280,16 @@ class DocsToc extends Component<DocsTocProps> {
               <GitHubIcon size={14} />
               <span>{t('DOCS.STAR_ON_GITHUB')}</span>
               <NcIcon name="star" size="13px" status="warning" />
+            </a>
+            <a
+              href={npmHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="nw-toc-npm-link"
+              aria-label={npmPkg ? `${t('DOCS.VIEW_ON_NPM')}: ${npmPkg}` : t('DOCS.VIEW_ON_NPM')}
+            >
+              <NpmIcon size={14} />
+              <span>{npmPkg ? `npm · ${npmPkg}` : t('DOCS.VIEW_ON_NPM')}</span>
             </a>
           </div>
         </div>
@@ -684,6 +721,7 @@ export class DocsPage extends Component {
               sections={article.sections}
               activeId={this.activeSectionId}
               playgroundTab={article.playgroundTab}
+              articleSlug={article.slug}
               onSelect={(id, ev) => this.jumpToSection(id, ev, false)}
             />
           </div>

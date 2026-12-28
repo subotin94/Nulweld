@@ -226,6 +226,7 @@ async function startMockPgServer(opts = {}) {
   };
 
   const server = net.createServer((rawSocket) => {
+    rawSocket.setNoDelay(true);
     totalConnections++;
     const connNum = totalConnections;
     /** @type {net.Socket | tls.TLSSocket} */

@@ -1302,7 +1302,12 @@ class MysqlWireClient extends EventEmitter {
    * @returns {boolean}
    */
   get _hasUnreadData() {
-    return this._readyPacketCount > 0 || this._recvQueue.length > 0 || this._multiParts.length > 0;
+    return (
+      this._readyPacketCount > 0 ||
+      this._recvQueue.length > 0 ||
+      this._multiParts.length > 0 ||
+      (this.socket?.readableLength ?? 0) > 0
+    );
   }
 
   /**

@@ -270,6 +270,7 @@ async function startMockMysqlServer(opts = {}) {
   };
 
   const server = net.createServer((rawSocket) => {
+    rawSocket.setNoDelay(true);
     totalConnections++;
     const connNum = totalConnections;
     /** @type {net.Socket | tls.TLSSocket} */
@@ -1581,7 +1582,11 @@ describe('MysqlDriver binary prepared statements, result decoding, errors, trans
       // 4. releaseConnection evicts client with unsolicited buffered packets
       const conn = await driver.acquireConnection();
       await conn.query('SELECT UNSOLICITED_TRAILING');
-      await new Promise((r) => setTimeout(r, 20));
+      const deadline = Date.now() + 1000;
+      while (!conn._client._hasUnreadData && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(conn._client._hasUnreadData, true, 'Unsolicited trailing packet must arrive before release');
       await driver.releaseConnection(conn);
       assert.equal(driver.poolStats.total, 0, 'Connection with unread buffered packets must be evicted on release');
       assert.equal(await driver.ping(), true);

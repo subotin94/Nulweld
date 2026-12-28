@@ -1,5 +1,7 @@
 # `@nulweld/admin`
 
+[Website & Docs](https://nulweld.dev/docs/devtools-admin) · [npm (`@nulweld/admin`)](https://www.npmjs.com/package/@nulweld/admin) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Issues](https://github.com/subotin94/Nulweld/issues)
+
 **Opt-in, security-hardened, extendable Nulweld UI Fluent Light/Dark Admin Database Panel for `@nulweld/server`, `@nulweld/orm`, and `@nulweld/schema`.**
 
 - **0 External Dependencies** (`dependencies: {}`, `devDependencies: {}`, `engines.node >= 24.0.0`)

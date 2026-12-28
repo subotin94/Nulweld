@@ -1,5 +1,7 @@
 # `@nulweld/devtools`
 
+[Website & Docs](https://nulweld.dev/docs/devtools-admin) · [npm (`@nulweld/devtools`)](https://www.npmjs.com/package/@nulweld/devtools) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Issues](https://github.com/subotin94/Nulweld/issues)
+
 **Opt-in, zero-dependency Nulweld UI Fluent Light/Dark Developer Portal for `@nulweld/server` — interactive API Explorer with schema-driven Try-It-Out, ORM Entity & Relation Graph, and DI Module Inspector.**
 
 - **0 External Dependencies** (`dependencies: {}`, `devDependencies: {}`, `engines.node >= 24.0.0`)

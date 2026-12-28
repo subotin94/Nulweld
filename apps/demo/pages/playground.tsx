@@ -35,6 +35,7 @@ import {
 } from '@nulweld/components';
 import { CodeBlock } from '../components/code-block.tsx';
 import { LinkButton } from '../components/link-button.tsx';
+import { NpmIcon, getNpmPackageUrl } from '../components/github-icon.tsx';
 import { PipelineSimulatorLab, WorkspaceBoundaryMiniDemo } from '../components/live-demos.tsx';
 import { NULWELD_PACKAGES } from '../data/packages.ts';
 
@@ -1031,6 +1032,17 @@ class ArchitectureGraphLab extends Component {
                     <span>Open Live View</span>
                   </LinkButton>
                 ) : null}
+                <a
+                  href={getNpmPackageUrl(selectedPkg.name)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  ncButton=""
+                  class="nc-button nc-button-outline nc-button-secondary nc-button-sm nw-pkg-inspector-npm"
+                  aria-label={`${t('PLAYGROUND.VIEW_ON_NPM')}: ${selectedPkg.name}`}
+                >
+                  <NpmIcon size={14} />
+                  <span>{t('PLAYGROUND.VIEW_ON_NPM')}</span>
+                </a>
               </div>
             </div>
           </NcCard>

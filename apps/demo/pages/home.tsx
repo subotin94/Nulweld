@@ -16,7 +16,13 @@ import { CodeBlock } from '../components/code-block.tsx';
 import type { CodeLanguage } from '../components/code-block.tsx';
 import { LinkButton } from '../components/link-button.tsx';
 import { Reveal, SpotlightCard } from '../components/motion.tsx';
-import { GitHubIcon, GITHUB_REPO_URL } from '../components/github-icon.tsx';
+import {
+  GitHubIcon,
+  NpmIcon,
+  GITHUB_REPO_URL,
+  NPM_PACKAGE_URL,
+  getNpmPackageUrl,
+} from '../components/github-icon.tsx';
 import { NULWELD_PACKAGES } from '../data/packages.ts';
 import type { PackageLayer } from '../data/packages.ts';
 
@@ -904,19 +910,37 @@ class PackagesGridSection extends Component {
           {visiblePackages.map((pkg) => (
             <SpotlightCard
               key={pkg.id}
-              to={pkg.routeLink || `/docs/${pkg.docSlug}`}
               class="nw-pkg-card"
             >
               <div class="nw-pkg-card-top">
                 <span class="nw-pkg-icon">
                   <NcIcon name={pkg.icon} size="18px" status={pkg.badgeStatus} />
                 </span>
-                <NcBadge status={pkg.badgeStatus} variant="outline" size="sm">
-                  {pkg.runtime}
-                </NcBadge>
+                <div class="nw-pkg-card-badges">
+                  <NcBadge status={pkg.badgeStatus} variant="outline" size="sm">
+                    {pkg.runtime}
+                  </NcBadge>
+                  <a
+                    href={getNpmPackageUrl(pkg.name)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="nw-pkg-npm-link"
+                    aria-label={`View ${pkg.name} on npm`}
+                  >
+                    <NpmIcon size={12} />
+                    <span>{t('SITE.NPM')}</span>
+                  </a>
+                </div>
               </div>
 
-              <h3 class="nw-pkg-name">{pkg.name}</h3>
+              <h3 class="nw-pkg-name">
+                <Link
+                  to={pkg.routeLink || `/docs/${pkg.docSlug}`}
+                  class="nw-pkg-name-link nw-stretched-link"
+                >
+                  {pkg.name}
+                </Link>
+              </h3>
               <p class="nw-pkg-summary">{pkg.summary}</p>
 
               <div class="nw-pkg-tags">
@@ -1009,6 +1033,15 @@ export class HomePage extends Component {
                     <GitHubIcon size={15} />
                     <NcIcon name="star" size="13px" status="warning" />
                     <span>{t('HOME.CTA_GITHUB_STAR')}</span>
+                  </a>
+                  <a
+                    href={NPM_PACKAGE_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="nw-hero-npm-link"
+                  >
+                    <NpmIcon size={15} />
+                    <span>{t('HOME.CTA_NPM')}</span>
                   </a>
                 </div>
 
@@ -1327,6 +1360,16 @@ export class HomePage extends Component {
                     <GitHubIcon size={15} />
                     <NcIcon name="star" size="14px" status="warning" />
                     <span>{t('HOME.CTA_BANNER_STAR')}</span>
+                  </a>
+                  <a
+                    href={NPM_PACKAGE_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    ncButton=""
+                    class="nc-button nc-button-outline nc-button-secondary nc-button-md nw-npm-cta"
+                  >
+                    <NpmIcon size={15} />
+                    <span>{t('HOME.CTA_BANNER_NPM')}</span>
                   </a>
                   <LinkButton to="/components" variant="outline" status="secondary" size="md">
                     {t('HOME.CTA_COMPONENTS')}

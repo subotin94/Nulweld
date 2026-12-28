@@ -28,6 +28,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { packPackages } from './pack-packages.mjs';
+import { generateLlmsTxt } from './generate-llms-txt.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -428,6 +429,16 @@ export function bumpWorkspaceVersions(newVersion, { rootDir = DEFAULT_ROOT_DIR, 
       throw err;
     }
     updatedFiles.push(item.relPath);
+  }
+
+  // Keep apps/demo/llms.txt & llms-full.txt in lockstep with root package.json version
+  const demoDir = path.join(resolvedRoot, 'apps', 'demo');
+  if (fs.existsSync(demoDir) && fs.statSync(demoDir).isDirectory()) {
+    const llmsRes = generateLlmsTxt({ rootDir: resolvedRoot, outDir: demoDir, silent: true });
+    updatedFiles.push(
+      path.relative(resolvedRoot, llmsRes.llmsPath).split(path.sep).join('/'),
+      path.relative(resolvedRoot, llmsRes.llmsFullPath).split(path.sep).join('/'),
+    );
   }
 
   if (!silent) {

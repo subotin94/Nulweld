@@ -1,5 +1,7 @@
 # `@nulweld/styles`
 
+[Website & Docs](https://nulweld.dev/docs/ui-design-system) · [npm (`@nulweld/styles`)](https://www.npmjs.com/package/@nulweld/styles) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Issues](https://github.com/subotin94/Nulweld/issues)
+
 Zero-dependency pure native CSS design system for **Nulweld Components**, organized into CSS Cascade Layers (`@layer nc.reset, nc.tokens, nc.base, nc.components;`), 775 Fluent Light/Dark custom properties, and 30 per-component stylesheets plus zero-CDK overlay and native-component bridge styles.
 
 ## Features

@@ -1,5 +1,7 @@
 # `@nulweld/orm`
 
+[Website & Docs](https://nulweld.dev/docs/orm-database) · [npm (`@nulweld/orm`)](https://www.npmjs.com/package/@nulweld/orm) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Issues](https://github.com/subotin94/Nulweld/issues)
+
 **Zero-dependency, TypeORM-inspired Data Mapper ORM for Node.js 24 LTS — fluent entities, batched N+1-free relations, `QueryBuilder`, auto-parameterized `sql` tag, `AsyncLocalStorage` ambient transactions with savepoints, migrations, seeders, and built-in SQLite, PostgreSQL & MySQL drivers.**
 
 - **0 External Dependencies** (`dependencies: {}`, `devDependencies: {}`, `engines.node >= 24.0.0`, peer `@nulweld/schema`)
