@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { compileTsx, compileTs, transformJsx, hasCodeDecorator } from '../../packages/cli/tsx-compiler.mjs';
+import { compileTsx, compileTs, transformJsx, transformJsxDetailed, hasCodeDecorator } from '../../packages/cli/tsx-compiler.mjs';
 import { h, Fragment, renderToString } from '../../packages/core/index.js';
 
 const CORE_URL = pathToFileURL(path.resolve('packages/core/index.js')).href;
@@ -913,5 +913,69 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
       renderToString(h(mod.MultilineCard, { title: 'Hello' })),
       '<section class="card" data-title="Hello"><h1>Hello</h1><p><span>LINE_17_MARKER</span></p></section>',
     );
+  });
+
+  it('M-8: records factory/fragmentFactory on transformJsxDetailed and validates pretransformedJsx in compileTsx', () => {
+    const source = 'export const el = <><div>hi</div></>;';
+
+    // 1. transformJsxDetailed returns matching factory and fragmentFactory metadata
+    const defaultPre = transformJsxDetailed(source, { filename: 'm8.tsx' });
+    assert.equal(defaultPre.factory, 'h');
+    assert.equal(defaultPre.fragmentFactory, 'Fragment');
+    assert.equal(defaultPre.usesH, true);
+    assert.equal(defaultPre.usesFragment, true);
+
+    const customPre = transformJsxDetailed(source, {
+      filename: 'm8.tsx',
+      factory: 'myH',
+      fragmentFactory: 'MyFrag',
+    });
+    assert.equal(customPre.factory, 'myH');
+    assert.equal(customPre.fragmentFactory, 'MyFrag');
+    assert.ok(customPre.code.includes('myH(MyFrag'));
+
+    // 2. Mismatched factory in pretransformedJsx MUST NOT be reused by compileTsx
+    const compiledDefault = compileTsx(source, 'm8.tsx', { pretransformedJsx: customPre });
+    assert.ok(compiledDefault.includes('h(Fragment'), `Expected fallback to default factory h/Fragment, got:\n${compiledDefault}`);
+    assert.ok(!compiledDefault.includes('myH('), 'Must not mix mismatched myH() with default h import');
+    assert.ok(compiledDefault.includes('import { h, Fragment } from "@nulweld/web";'));
+
+    // 3. Matching custom factory/fragmentFactory in pretransformedJsx IS reused cleanly
+    const sentinelPre = {
+      code: 'export const el = myH(MyFrag, null, myH("span", null, "reused"));',
+      usesH: true,
+      usesFragment: true,
+      factory: 'myH',
+      fragmentFactory: 'MyFrag',
+    };
+    const compiledMatching = compileTsx(source, 'm8.tsx', {
+      factory: 'myH',
+      fragmentFactory: 'MyFrag',
+      pretransformedJsx: sentinelPre,
+    });
+    assert.ok(compiledMatching.includes('"reused"'), 'Valid matching pretransformedJsx should be reused');
+    assert.ok(compiledMatching.includes('import { myH, MyFrag } from "@nulweld/web";'));
+
+    // 4. Incomplete or non-boolean usesH/usesFragment pretransformedJsx MUST be rejected (no silent missing imports)
+    const missingFlagsPre = {
+      code: 'export const el = h("div", null, "fake");',
+      factory: 'h',
+      fragmentFactory: 'Fragment',
+    };
+    const compiledMissingFlags = compileTsx('export const el = <div>real</div>;', 'm8.tsx', {
+      pretransformedJsx: /** @type {any} */ (missingFlagsPre),
+    });
+    assert.ok(compiledMissingFlags.includes('"real"'), 'Missing boolean usesH/usesFragment must fall back to fresh transform');
+    assert.ok(compiledMissingFlags.includes('import { h } from "@nulweld/web";'));
+
+    const missingFactoryPre = {
+      code: 'export const el = h("div", null, "fake");',
+      usesH: true,
+      usesFragment: false,
+    };
+    const compiledMissingFactory = compileTsx('export const el = <div>real</div>;', 'm8.tsx', {
+      pretransformedJsx: /** @type {any} */ (missingFactoryPre),
+    });
+    assert.ok(compiledMissingFactory.includes('"real"'), 'Missing factory/fragmentFactory metadata must fall back to fresh transform');
   });
 });

@@ -187,7 +187,17 @@ export function shouldIgnoreWatchPath(filename, allowedExts) {
   const segments = norm.split('/').filter(Boolean);
   if (segments.length === 0) return true;
   for (const seg of segments) {
-    if (seg === '.git' || seg === 'node_modules' || seg === 'dist' || seg === '.nulweld' || seg.startsWith('.verify-')) {
+    if (
+      seg === '.git' ||
+      seg === 'node_modules' ||
+      seg === 'dist' ||
+      seg === '.nulweld' ||
+      seg === '.vscode' ||
+      seg === '.idea' ||
+      seg === '.vs' ||
+      seg === 'coverage' ||
+      seg.startsWith('.verify-')
+    ) {
       return true;
     }
   }
@@ -207,6 +217,9 @@ export function shouldIgnoreWatchPath(filename, allowedExts) {
   }
   if (allowedExts.has('.env') && (base === '.env' || base.startsWith('.env.'))) {
     return false;
+  }
+  if (base.startsWith('.')) {
+    return true;
   }
   const ext = path.extname(base).toLowerCase();
   if (!ext || !allowedExts.has(ext)) {

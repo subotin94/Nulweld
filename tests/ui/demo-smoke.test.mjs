@@ -141,7 +141,7 @@ test('demo/: legacy Order Ops files removed; all .tsx/.ts/.scss compile cleanly 
   assert.doesNotMatch(cssWithoutComments, /\.nw-site\s*\{[^}]*overflow(?:-x)?:\s*hidden/i);
 });
 
-test('demo/: SSR renders Home, all 14 Docs, all 38 Nulweld Components (Nc*), and all 5 Playground labs cleanly', async () => {
+test('demo/: SSR renders Home, all 17 Docs (Start/Workspace/Frontend/Backend/Full-Stack/Operations), all 38 Nulweld Components (Nc*), and all 5 Playground labs cleanly', async () => {
   const mirrorDir = buildCompiledDemoMirror();
   try {
     const appMod = await import(pathToFileURL(path.join(mirrorDir, 'app.mjs')).href);
@@ -151,7 +151,12 @@ test('demo/: SSR renders Home, all 14 Docs, all 38 Nulweld Components (Nc*), and
     const playgroundMod = await import(pathToFileURL(path.join(mirrorDir, 'pages/playground.mjs')).href);
 
     assert.equal(pkgsMod.NULWELD_PACKAGES.length, 12, 'Must document all 12 official packages');
-    assert.equal(docsMod.DOC_ARTICLES.length, 14, 'Must include all 14 documentation guides');
+    assert.deepEqual(
+      docsMod.DOC_CATEGORIES,
+      ['Start', 'Workspace', 'Frontend', 'Backend', 'Full-Stack', 'Operations'],
+      'Docs sidebar must expose dedicated Workspace and Backend categories alongside Frontend and Full-Stack',
+    );
+    assert.equal(docsMod.DOC_ARTICLES.length, 17, 'Must include all 17 documentation guides');
     assert.equal(compsMod.COMPONENTS_CATALOG.length, 38, 'Must showcase all 38 Nulweld Components (Nc*)');
 
     const renderRouteSsr = async (routePath, extraOpts = {}) => {
@@ -178,6 +183,9 @@ test('demo/: SSR renders Home, all 14 Docs, all 38 Nulweld Components (Nc*), and
     assert.ok(homeHtml.includes('nw-compare-table'), 'Home zero-dep comparison table missing');
     assert.ok(homeHtml.includes('@nulweld/web'), 'Home package grid missing @nulweld/web');
     assert.ok(homeHtml.includes('@nulweld/orm'), 'Home package grid missing @nulweld/orm');
+    assert.ok(homeHtml.includes('Workspace &amp; Shared Libs'), 'Home Bento must highlight Workspace & Shared Libs');
+    assert.ok(homeHtml.includes('Standalone Backend'), 'Home Bento must highlight Standalone Backend');
+    assert.ok(homeHtml.includes('--preset backend'), 'Home must showcase standalone --preset backend');
     assert.ok(homeHtml.includes('nw-tok-kw'), 'Syntax-highlighted CodeBlock span tokens missing');
     assert.ok(homeHtml.includes('50%'), 'Home hero cluster scaler must start at 6 replicas (50%)');
     assert.ok(
@@ -215,7 +223,35 @@ test('demo/: SSR renders Home, all 14 Docs, all 38 Nulweld Components (Nc*), and
       gettingStartedHtml.includes('nulweldComponents'),
       'Getting Started docs must showcase nulweldComponents() plugin',
     );
+    assert.ok(
+      gettingStartedHtml.includes('--preset backend'),
+      'Getting Started docs must cover standalone --preset backend',
+    );
     assert.equal(gettingStartedHtml.includes('nulweldUI'), false);
+
+    const stripTags = (html) => decodeBasicEntities(html.replace(/<[^>]+>/g, ''));
+
+    // Verify Workspace, Shared Libraries, Standalone Backend, and Full-Stack guides
+    const workspaceDocText = stripTags((await renderRouteSsr('/docs/workspace-monorepo')).html);
+    assert.ok(workspaceDocText.includes('nulweld.json'), 'workspace-monorepo doc must cover nulweld.json');
+    assert.ok(workspaceDocText.includes('project.json'), 'workspace-monorepo doc must cover project.json');
+    assert.ok(workspaceDocText.includes('.nulweld/cache'), 'workspace-monorepo doc must cover .nulweld/cache');
+    assert.ok(workspaceDocText.includes('nulweld g lib'), 'workspace-monorepo doc must cover nulweld g lib');
+
+    const sharedLibsDocText = stripTags((await renderRouteSsr('/docs/shared-libs-boundaries')).html);
+    assert.ok(sharedLibsDocText.includes('@workspace/erp-shared'), 'shared-libs-boundaries doc must cover @workspace/* importPath');
+    assert.ok(sharedLibsDocText.includes('boundary_runtime_mismatch'), 'shared-libs-boundaries doc must document boundary_runtime_mismatch');
+    assert.ok(sharedLibsDocText.includes('boundary_deep_relative_import'), 'shared-libs-boundaries doc must document boundary_deep_relative_import');
+    assert.ok(sharedLibsDocText.includes('Workspace & Shared Library Boundary Checker'), 'shared-libs-boundaries doc must embed WorkspaceBoundaryMiniDemo');
+
+    const serverKernelText = stripTags((await renderRouteSsr('/docs/server-kernel')).html);
+    assert.ok(serverKernelText.includes('--preset backend'), 'server-kernel doc must cover standalone --preset backend');
+    assert.ok(serverKernelText.includes('nulweld server'), 'server-kernel doc must cover nulweld server');
+
+    const fullstackDocText = stripTags((await renderRouteSsr('/docs/fullstack-ssr-architecture')).html);
+    assert.ok(fullstackDocText.includes('apps/erp-web') || fullstackDocText.includes('erp-web/'), 'fullstack-ssr-architecture doc must cover ERP workspace anatomy');
+    assert.ok(fullstackDocText.includes('WebAppModule.forRootAsync'), 'fullstack-ssr-architecture doc must cover single-port WebAppModule SSR');
+    assert.ok(fullstackDocText.includes('?ticket='), 'fullstack-ssr-architecture doc must cover opaque realtime tickets');
 
     // Verify Backend Services, Providers & Scopes guide
     const backendSvcHtml = decodeBasicEntities((await renderRouteSsr('/docs/backend-services-di')).html);
@@ -306,7 +342,7 @@ test('demo/: SSR renders Home, all 14 Docs, all 38 Nulweld Components (Nc*), and
       ['schema', 'DeploymentSpecDto'],
       ['pipeline', '7-Stage Execution Trace'],
       ['tokens', '--color-primary-default'],
-      ['architecture', '@nulweld/server'],
+      ['architecture', 'Workspace & Shared Library Boundary Checker'],
     ]) {
       const rawTabHtml = (await renderRouteSsr(`/playground?tab=${tab}`)).html;
       assert.doesNotMatch(rawTabHtml, /<a\b[^>]*>\s*<button\b/i, `/playground?tab=${tab} must not nest <button> inside <a>`);
@@ -422,7 +458,7 @@ test('demo/: Mock-DOM verifies EN/DE aria-pressed switcher (no HR), Dark-default
 
         assert.equal(getShowcaseState().codeTitle, 'web/release-workbench.tsx');
         const showcaseTabs = appRoot.querySelector('.nw-showcase-card').querySelectorAll('button[role="tab"]');
-        assert.equal(showcaseTabs.length, 6, 'Home showcase must render all 6 full-stack tabs');
+        assert.equal(showcaseTabs.length, 7, 'Home showcase must render all 7 tabs including Workspace & Libs');
         showcaseTabs[2].dispatchEvent({ type: 'click' });
 
         let showcaseState = getShowcaseState();
@@ -1239,15 +1275,59 @@ test('demo/: mobile grid containment, SearchModal Enter close (no focus bounce),
           'Manual scrolling after smooth scroll settles must track current section accurately',
         );
 
-        // Quick Search indexes Request Scope section cleanly
+        // Quick Search indexes Workspace, Shared Libs, Backend, and Request Scope guides cleanly
         const searchMod = await import(pathToFileURL(path.join(mirrorDir, 'components/search-modal.mjs')).href);
         const reqScopeMatches = searchMod.filterSearchEntries('request scope');
         assert.ok(
           reqScopeMatches.some((m) => m.to.startsWith('/docs/backend-services-di')),
           'Quick Search query "request scope" must find backend-services-di guide',
         );
+        const wsMatches = searchMod.filterSearchEntries('shared lib');
+        assert.ok(
+          wsMatches.some((m) => m.to.startsWith('/docs/shared-libs-boundaries')),
+          'Quick Search query "shared lib" must find shared-libs-boundaries guide',
+        );
+        const monorepoMatches = searchMod.filterSearchEntries('monorepo');
+        assert.ok(
+          monorepoMatches.some((m) => m.to.startsWith('/docs/workspace-monorepo')),
+          'Quick Search query "monorepo" must find workspace-monorepo guide',
+        );
+        const backendMatches = searchMod.filterSearchEntries('preset backend');
+        assert.ok(
+          backendMatches.some((m) => m.to.startsWith('/docs/server-kernel')),
+          'Quick Search query "preset backend" must find server-kernel guide',
+        );
 
         docsApp.unmount();
+
+        // Interactive WorkspaceBoundaryMiniDemo verification on /docs/shared-libs-boundaries
+        const wbRoot = document.createElement('div');
+        document.body.appendChild(wbRoot);
+        const wbApp = appMod.createDemoApp({
+          mode: 'memory',
+          initialPath: '/docs/shared-libs-boundaries',
+          theme: 'dark',
+          locale: 'en',
+          stylesHref: null,
+        });
+        await wbApp.inject(ROUTER_TOKEN).isReady();
+        wbApp.mount(wbRoot);
+        assert.ok(wbRoot.textContent.includes('Boundary Passed'), 'Default erp-web -> @workspace/erp-shared must PASS');
+        // Select @workspace/billing-node from erp-web -> must trigger boundary_runtime_mismatch
+        const wbSelects = wbRoot.querySelectorAll('nc-select');
+        const impSelect = wbSelects[wbSelects.length - 1];
+        assert.ok(impSelect, 'WorkspaceBoundaryMiniDemo import selector must exist');
+        impSelect.dispatchEvent({ type: 'click', stopPropagation() {} });
+        const billingOpt = wbRoot
+          .querySelectorAll('.nc-select-option')
+          .find((o) => o.textContent.includes('@workspace/billing-node'));
+        assert.ok(billingOpt, 'Import selector must include @workspace/billing-node option');
+        billingOpt.dispatchEvent({ type: 'click', stopPropagation() {} });
+        assert.ok(
+          wbRoot.textContent.includes('boundary_runtime_mismatch'),
+          'Selecting @workspace/billing-node from erp-web must display boundary_runtime_mismatch violation',
+        );
+        wbApp.unmount();
       } finally {
         if (prevWin === undefined) delete globalThis.window;
         else globalThis.window = prevWin;
@@ -1495,6 +1575,262 @@ test('demo/: H-10/M-22/M-23/M-24/M-26/L-15 regressions — cookie-only SSR local
         else globalThis.requestAnimationFrame = prevRaf;
         if (prevCaf === undefined) delete globalThis.cancelAnimationFrame;
         else globalThis.cancelAnimationFrame = prevCaf;
+      }
+    });
+  } finally {
+    fs.rmSync(mirrorDir, { recursive: true, force: true });
+  }
+});
+
+test('demo/: M-9..M-14 & L-7/L-9..L-12 regressions — JSONC tokenizer, header view-transition, reduced-motion delays, docs accuracy, boundary checker, MCP count, showcase DTO, and package deps', async () => {
+  const scssPath = path.join(DEMO_DIR, 'styles.scss');
+  const compiledCss = compileScss(fs.readFileSync(scssPath, 'utf8'), scssPath, {
+    rootDir: DEMO_DIR,
+  }).css;
+
+  // M-10: view-transition-name must live on .nw-navbar, NEVER on .nw-header-wrap (avoids Backdrop Root breaking blur & mobile drawer morphing)
+  const headerWrapRule = compiledCss.match(/(?:^|\n)\.nw-header-wrap\s*\{([^}]*)\}/);
+  assert.ok(headerWrapRule, 'Compiled styles.scss must define .nw-header-wrap');
+  assert.doesNotMatch(
+    headerWrapRule[1],
+    /view-transition-name\s*:/i,
+    '.nw-header-wrap must NOT declare view-transition-name',
+  );
+  const navbarRule = compiledCss.match(/(?:^|\n)\.nw-navbar\s*\{([^}]*)\}/);
+  assert.ok(navbarRule, 'Compiled styles.scss must define .nw-navbar');
+  assert.match(
+    navbarRule[1],
+    /view-transition-name\s*:\s*nw-site-header\s*;/i,
+    '.nw-navbar must declare view-transition-name: nw-site-header',
+  );
+
+  // L-7: prefers-reduced-motion: reduce must zero animation-delay & transition-delay; .nw-pipeline-row entrance animation gated on no-preference
+  const reducedMotionIdx = compiledCss.indexOf('@media (prefers-reduced-motion: reduce)');
+  assert.ok(reducedMotionIdx !== -1, 'Compiled styles.scss must contain @media (prefers-reduced-motion: reduce)');
+  const reducedMotionBlock = compiledCss.slice(reducedMotionIdx);
+  assert.match(reducedMotionBlock, /animation-delay:\s*0ms\s*!important\s*;/);
+  assert.match(reducedMotionBlock, /transition-delay:\s*0ms\s*!important\s*;/);
+
+  const pipelineBaseRule = compiledCss.match(/\.nw-pipeline-row\s*\{([^}]*)\}/);
+  assert.ok(pipelineBaseRule, 'Compiled styles.scss must define .nw-pipeline-row');
+  assert.doesNotMatch(
+    pipelineBaseRule[1],
+    /animation\s*:/i,
+    '.nw-pipeline-row base rule must not unconditionally set animation outside prefers-reduced-motion: no-preference',
+  );
+  assert.match(
+    compiledCss,
+    /@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{[\s\S]*?\.nw-pipeline-row\s*\{[^}]*animation:\s*nw-swap-in[\s\S]*?\.nw-pipeline-row:nth-child\(8\)\s*\{[^}]*animation-delay:\s*320ms/,
+    '.nw-pipeline-row entrance animation and nth-child delays must be wrapped in @media (prefers-reduced-motion: no-preference)',
+  );
+
+  const mirrorDir = buildCompiledDemoMirror();
+  try {
+    const appMod = await import(pathToFileURL(path.join(mirrorDir, 'app.mjs')).href);
+    const codeBlockMod = await import(pathToFileURL(path.join(mirrorDir, 'components/code-block.mjs')).href);
+    const docsMod = await import(pathToFileURL(path.join(mirrorDir, 'data/docs.mjs')).href);
+    const pkgsMod = await import(pathToFileURL(path.join(mirrorDir, 'data/packages.mjs')).href);
+    const { s } = await import(pathToFileURL(path.join(ROOT_DIR, 'packages/schema/index.js')).href);
+
+    // M-9: JSONC // comments (including @workspace/*) tokenize as line comments and preserve .nw-tok-prop tokens + "https://..." strings
+    const homeSrc = fs.readFileSync(path.join(DEMO_DIR, 'pages', 'home.tsx'), 'utf8');
+    const wsMatch = homeSrc.match(/const SHOWCASE_WORKSPACE = `([\s\S]*?)`;/);
+    assert.ok(wsMatch, 'SHOWCASE_WORKSPACE snippet must exist in apps/demo/pages/home.tsx');
+    const wsCode = wsMatch[1];
+    const wsTokens = codeBlockMod.tokenizeCode(wsCode, 'json');
+    assert.ok(
+      wsTokens.some((tok) => tok.kind === 'prop' && tok.text === '"workspace"'),
+      'SHOWCASE_WORKSPACE must emit prop token for "workspace" (not swallowed by /* block comment)',
+    );
+    assert.ok(
+      wsTokens.some((tok) => tok.kind === 'prop' && tok.text === '"importPath"'),
+      'SHOWCASE_WORKSPACE must emit prop token for "importPath"',
+    );
+    const cmtTokens = wsTokens.filter((tok) => tok.kind === 'cmt');
+    assert.equal(cmtTokens.length, 2, 'SHOWCASE_WORKSPACE should have exactly 2 // comment header lines');
+    assert.ok(cmtTokens.every((tok) => !tok.text.includes('\n')), 'JSONC // comments must not span past newline');
+
+    // Rendered CodeBlock HTML for SHOWCASE_WORKSPACE must emit .nw-tok-prop spans (not one .nw-tok-cmt blob)
+    const { createApp } = await import(pathToFileURL(path.join(ROOT_DIR, 'packages/core/index.js')).href);
+    const { createI18n } = await import(pathToFileURL(path.join(ROOT_DIR, 'packages/i18n/index.js')).href);
+    const wsRendered = createApp(() =>
+      h(codeBlockMod.CodeBlock, { code: wsCode, language: 'json', title: 'nulweld.json' }),
+    )
+      .use(createI18n({ locale: 'en', messages: { en: { SITE: { COPY: 'Copy', COPIED: 'Copied' }, DOCS: { WRAP_CODE: 'Wrap', NOWRAP_CODE: 'No wrap' } } } }))
+      .renderToString();
+    assert.ok(wsRendered.includes('nw-tok-prop'), 'Rendered SHOWCASE_WORKSPACE must emit .nw-tok-prop spans');
+    assert.ok(wsRendered.includes('&quot;workspace&quot;') || wsRendered.includes('"workspace"'));
+    assert.ok(wsRendered.includes('nw-tok-cmt'), 'Rendered SHOWCASE_WORKSPACE must highlight JSONC // comments');
+
+    // /docs/workspace-monorepo JSONC block (docs.ts:257-289) also renders .nw-tok-prop spans cleanly
+    const wsDocsHtml = (
+      await appMod
+        .createDemoApp({ mode: 'memory', initialPath: '/docs/workspace-monorepo', stylesHref: null })
+        .renderDocument()
+    ).html;
+    assert.ok(wsDocsHtml.includes('nw-tok-prop'), '/docs/workspace-monorepo JSONC blocks must render .nw-tok-prop spans');
+
+    // String URLs with // inside JSON remain strings, never comments
+    const urlTokens = codeBlockMod.tokenizeCode('{ "homepage": "https://nulweld.dev" }', 'json');
+    assert.ok(urlTokens.some((tok) => tok.kind === 'prop' && tok.text === '"homepage"'));
+    assert.ok(urlTokens.some((tok) => tok.kind === 'str' && tok.text === '"https://nulweld.dev"'));
+    assert.equal(urlTokens.some((tok) => tok.kind === 'cmt'), false);
+
+    // M-11: Full-stack realtime-tickets snippet requests two separate single-use tickets & attaches Authorization: Bearer
+    const fullstackArticle = docsMod.findDocBySlug('fullstack-ssr-architecture');
+    assert.ok(fullstackArticle);
+    const rtSection = fullstackArticle.sections.find((sec) => sec.id === 'realtime-tickets');
+    assert.ok(rtSection?.code?.source);
+    assert.match(
+      rtSection.code.source,
+      /Promise\.all\(\[\s*api\.issueRealtimeTicket\(\)\s*,\s*api\.issueRealtimeTicket\(\)\s*,?\s*\]\)/,
+      'realtime-tickets must issue two separate single-use tickets (one for WS, one for SSE)',
+    );
+    assert.match(rtSection.code.source, /onRequest\s*\(/, 'realtime-tickets must demonstrate onRequest header attachment');
+    assert.match(rtSection.code.source, /Authorization/, 'realtime-tickets must note Authorization Bearer header');
+    assert.match(rtSection.code.source, /Bearer/, 'realtime-tickets must note Bearer auth token');
+
+    // M-12: Both WebAppModule.forRootAsync examples import OrdersModule/OrdersService and pass imports: [OrdersModule]
+    const serverArticle = docsMod.findDocBySlug('server-kernel');
+    assert.ok(serverArticle);
+    const lifecycleSection = serverArticle.sections.find((sec) => sec.id === 'lifecycle-ssr-hosting');
+    const singlePortSection = fullstackArticle.sections.find((sec) => sec.id === 'single-port-ssr');
+    for (const [label, sec] of [
+      ['server-kernel#lifecycle-ssr-hosting', lifecycleSection],
+      ['fullstack-ssr-architecture#single-port-ssr', singlePortSection],
+    ]) {
+      const code = sec?.code?.source || '';
+      assert.match(code, /import\s*\{[^}]*\bOrdersModule\b[^}]*\}/, `${label} must import OrdersModule`);
+      assert.match(code, /import\s*\{[^}]*\bOrdersService\b[^}]*\}/, `${label} must import OrdersService`);
+      assert.match(
+        code,
+        /WebAppModule\.forRootAsync\(\{[\s\S]*?imports:\s*\[\s*OrdersModule\s*\][\s\S]*?inject:\s*\[\s*OrdersService\s*\]/,
+        `${label} must declare imports: [OrdersModule] inside WebAppModule.forRootAsync`,
+      );
+    }
+
+    // M-13: Standalone backend commands & getting-started#scaffold preset table match init.mjs
+    const standaloneSection = serverArticle.sections.find((sec) => sec.id === 'standalone-backend');
+    const standaloneCode = standaloneSection?.code?.source || '';
+    assert.ok(standaloneCode.includes('npx nulweld init my-api --preset backend && cd my-api'));
+    assert.ok(standaloneCode.includes('npx nulweld server my-api --watch --port 3000'));
+    assert.ok(standaloneCode.includes('npx nulweld build my-api && NODE_ENV=production node dist/apps/my-api/main.js'));
+    assert.equal(standaloneCode.includes('dist/apps/api/server/main.js'), false);
+
+    const gettingStartedArticle = docsMod.findDocBySlug('getting-started');
+    const scaffoldSection = gettingStartedArticle?.sections.find((sec) => sec.id === 'scaffold');
+    const scaffoldByApi = new Map((scaffoldSection?.apiTable || []).map((r) => [r.api, r]));
+    assert.equal(scaffoldByApi.get('--preset frontend')?.signature, 'apps/<name> (browser)');
+    assert.equal(scaffoldByApi.get('--preset backend')?.signature, 'apps/<name> (node)');
+    assert.equal(
+      scaffoldByApi.get('--preset fullstack')?.signature,
+      'apps/<name>-web + apps/<name>-api + libs/<name>-shared',
+    );
+    assert.match(scaffoldByApi.get('--preset fullstack')?.notes || '', /@<scope>\/<name>-shared/);
+
+    // M-14: EnvSchema must not call .strict() when parsing process.env
+    const schemaArticle = docsMod.findDocBySlug('schema-validation');
+    const fluentSection = schemaArticle?.sections.find((sec) => sec.id === 'fluent-schemas');
+    const fluentCode = fluentSection?.code?.source || '';
+    assert.ok(fluentCode.includes('EnvSchema.safeParse(process.env)'));
+    assert.equal(fluentCode.includes('.strict()'), false, 'EnvSchema parsed against process.env must not use .strict()');
+    const EnvSchemaRuntime = s.object({
+      NODE_ENV: s.enum(['development', 'test', 'production']).default('development'),
+      PORT: s.coerce.number().int().min(1).max(65535).default(3000),
+      DATABASE_PATH: s.string().min(1).default('./data/app.sqlite'),
+    });
+    const envRes = EnvSchemaRuntime.safeParse({ PATH: '/usr/bin', HOME: '/tmp', PORT: '4000' });
+    assert.equal(envRes.ok, true, 'Non-strict EnvSchema must accept real OS process.env with extra keys');
+
+    // L-10: Home reports 7 MCP workspace tools & docs.ts notes --allow-write on nulweld_db_status
+    const homeDoc = await appMod
+      .createDemoApp({ mode: 'memory', initialPath: '/', stylesHref: null })
+      .renderDocument();
+    assert.ok(homeDoc.html.includes('stdio ready · 7 workspace tools'), 'Home must report 7 MCP workspace tools');
+    assert.equal(homeDoc.html.includes('8 workspace tools'), false, 'Stale "8 workspace tools" must be removed');
+
+    const aiArticle = docsMod.findDocBySlug('ai-mcp-workflows');
+    const dbStatusRow = aiArticle?.sections
+      .find((sec) => sec.id === 'mcp-server')
+      ?.apiTable?.find((r) => r.api === 'nulweld_db_status');
+    assert.ok(dbStatusRow, 'Expected nulweld_db_status row in MCP API table');
+    assert.match(dbStatusRow.notes, /--allow-write/, 'nulweld_db_status row must note --allow-write requirement');
+
+    // L-11: SHOWCASE_FRONTEND must not import non-existent unused ReleaseDto
+    assert.doesNotMatch(homeSrc, /\bReleaseDto\b/, 'Non-existent ReleaseDto import must be removed from home.tsx');
+    const feMatch = homeSrc.match(/const SHOWCASE_FRONTEND = `([\s\S]*?)`;/);
+    assert.ok(feMatch, 'SHOWCASE_FRONTEND must exist in apps/demo/pages/home.tsx');
+    if (feMatch[1].includes('CreateReleaseDto')) {
+      const refs = feMatch[1].match(/\bCreateReleaseDto\b/g) || [];
+      assert.ok(refs.length >= 2, 'Imported CreateReleaseDto in SHOWCASE_FRONTEND must actually be used');
+    }
+
+    // L-12: NULWELD_PACKAGES dependsOn matches real package.json peerDependencies
+    assert.deepEqual(pkgsMod.getPackageById('orm')?.dependsOn, ['schema']);
+    assert.deepEqual(pkgsMod.getPackageById('devtools')?.dependsOn, [
+      'core',
+      'server',
+      'orm',
+      'schema',
+      'components',
+      'styles',
+    ]);
+    assert.deepEqual(pkgsMod.getPackageById('admin')?.dependsOn, ['server', 'orm', 'schema', 'styles']);
+
+    // L-9: WorkspaceBoundaryMiniDemo reports accurate audit code/rule for node:crypto
+    await withMockDOM(async ({ document }) => {
+      const prevWin = globalThis.window;
+      globalThis.window = /** @type {any} */ ({
+        location: { pathname: '/', search: '', hash: '', href: 'http://localhost:3000/' },
+        history: { pushState() {}, replaceState() {} },
+        scrollTo() {},
+        addEventListener() {},
+        removeEventListener() {},
+      });
+      try {
+        const wbRoot = document.createElement('div');
+        document.body.appendChild(wbRoot);
+        const wbApp = appMod.createDemoApp({
+          mode: 'memory',
+          initialPath: '/docs/shared-libs-boundaries',
+          stylesHref: null,
+        });
+        await wbApp.inject(ROUTER_TOKEN).isReady();
+        wbApp.mount(wbRoot);
+
+        // Select node:crypto from browser project erp-web -> unmapped_import + Blocked by nulweld audit.
+        const selects = wbRoot.querySelectorAll('nc-select');
+        const srcSelect = selects[selects.length - 2];
+        const impSelect = selects[selects.length - 1];
+        assert.ok(srcSelect && impSelect, 'WorkspaceBoundaryMiniDemo selects must exist');
+        impSelect.dispatchEvent({ type: 'click', stopPropagation() {} });
+        const cryptoOpt = wbRoot
+          .querySelectorAll('.nc-select-option')
+          .find((o) => o.textContent.trim() === 'node:crypto');
+        assert.ok(cryptoOpt, 'Import selector must include node:crypto option');
+        cryptoOpt.dispatchEvent({ type: 'click', stopPropagation() {} });
+
+        assert.ok(wbRoot.textContent.includes('unmapped_import'), 'node:crypto in browser must report unmapped_import');
+        assert.ok(wbRoot.textContent.includes('nulweld audit (runtime boundary)'));
+        assert.ok(wbRoot.textContent.includes('Blocked by nulweld audit.'));
+        assert.equal(wbRoot.textContent.includes('browser_node_import'), false);
+        assert.equal(wbRoot.textContent.includes('nulweld/no-node-in-browser'), false);
+
+        // Switch source to erp-api (runtime: node) -> PASS with accurate rule name
+        srcSelect.dispatchEvent({ type: 'click', stopPropagation() {} });
+        const apiOpt = wbRoot
+          .querySelectorAll('.nc-select-option')
+          .find((o) => o.textContent.includes('apps/erp-api'));
+        assert.ok(apiOpt, 'Source selector must include apps/erp-api option');
+        apiOpt.dispatchEvent({ type: 'click', stopPropagation() {} });
+
+        assert.ok(wbRoot.textContent.includes('Boundary Passed'));
+        assert.ok(wbRoot.textContent.includes('nulweld audit (runtime boundary)'));
+        assert.equal(wbRoot.textContent.includes('nulweld/runtime-containment'), false);
+        wbApp.unmount();
+      } finally {
+        if (prevWin === undefined) delete globalThis.window;
+        else globalThis.window = prevWin;
       }
     });
   } finally {

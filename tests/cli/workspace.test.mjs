@@ -35,6 +35,7 @@ import { upsertTsconfigPaths } from '../../packages/cli/lib/generate.mjs';
 import { extractImportSpecifiers } from '../../packages/cli/lib/lexer.mjs';
 import { transformDevHtml, findImportMapTag, injectIntoHead, injectBeforeBodyClose } from '../../packages/cli/lib/html.mjs';
 import { resolveProjectTarget } from '../../packages/cli/lib/workspace.mjs';
+import { updateProjectGraphForFiles } from '../../packages/cli/lib/graph.mjs';
 import { resolveWorkspaceLibSpecifier as resolveNodeWorkspaceLibSpecifier } from '../../packages/server/register.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1386,5 +1387,180 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
     } finally {
       console.warn = origWarn;
     }
+  });
+
+  it('M-1, M-7 & L-5: hardens HTML/CSS graph extraction, incremental directory pruning, consumer-before-target libs, ..foo.ts, /libs/* symlinks, and Mermaid sanitization', async () => {
+    const dir = makeTempDir('nulweld-m1-m7-l5-');
+    await initProject({ dir, preset: 'empty', name: 'gws', scope: 'gws', silent: true });
+    await generateProject({ generator: 'app', name: 'web', appType: 'frontend', dir, silent: true });
+    await generateProject({ generator: 'app', name: 'other', appType: 'frontend', dir, silent: true });
+    await generateProject({ generator: 'lib', name: 'iso', runtime: 'isomorphic', dir, silent: true });
+    await generateProject({ generator: 'lib', name: 'srv', runtime: 'node', dir, silent: true });
+
+    // Create a local packages/server fixture project inside workspace so /packages/server/index.js maps to a registered node project
+    const pkgSrvDir = path.join(dir, 'packages', 'server');
+    fs.mkdirSync(pkgSrvDir, { recursive: true });
+    fs.writeFileSync(path.join(pkgSrvDir, 'index.js'), 'export const srv = 1;\n', 'utf8');
+    fs.writeFileSync(
+      path.join(pkgSrvDir, 'package.json'),
+      JSON.stringify({ name: '@nulweld/server', version: '0.1.0', type: 'module', main: './index.js' }, null, 2) + '\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(pkgSrvDir, 'project.json'),
+      JSON.stringify({ name: 'server', projectType: 'library', runtime: 'node', importPath: '@nulweld/server', entry: 'packages/server/index.js' }, null, 2) + '\n',
+      'utf8',
+    );
+
+    // 1. M-1: HTML scanHtmlTags (quoted `>`, `<script href src>`, rawtext skip) + HTML/CSS ?query/#hash stripping
+    const m1Html = path.join(dir, 'apps', 'web', 'm1-check.html');
+    fs.writeFileSync(
+      m1Html,
+      [
+        '<!DOCTYPE html><html><head>',
+        '<script data-cond="a > b" type="module" src="/packages/server/index.js"></script>',
+        '<script href="ignored" src="/libs/srv/index.ts?v=1#top"></script>',
+        '<script>const fake = "<script src=\\"/libs/iso/index.ts\\"></script>";</script>',
+        '</head><body></body></html>',
+      ].join('\n'),
+      'utf8',
+    );
+    const m1Css = path.join(dir, 'apps', 'web', 'm1-query.scss');
+    fs.writeFileSync(
+      m1Css,
+      [
+        "@import '@gws/srv/index.ts?v=1#frag';",
+        "@import '@nulweld/server?v=2';",
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    let ws = loadWorkspace(dir);
+    let graph = buildProjectGraph(ws);
+    assert.ok(
+      graph.importEdges.some((e) => e.file.endsWith('m1-check.html') && e.target === 'server'),
+      'Quoted `>` inside HTML attribute must not truncate <script src="/packages/server/index.js">',
+    );
+    assert.ok(
+      graph.importEdges.some((e) => e.file.endsWith('m1-check.html') && e.target === 'srv'),
+      '<script href="ignored" src="..."> must read src (never shadowed by href)',
+    );
+    assert.equal(
+      graph.importEdges.some((e) => e.file.endsWith('m1-check.html') && e.target === 'iso'),
+      false,
+      'Rawtext <script> body must not produce false-positive HTML graph edges',
+    );
+    assert.ok(
+      graph.importEdges.some((e) => e.file.endsWith('m1-query.scss') && e.target === 'srv'),
+      'Query/hash-stripped workspace lib @import in SCSS must resolve target project',
+    );
+    assert.ok(
+      graph.importEdges.some((e) => e.file.endsWith('m1-query.scss') && e.target === 'server'),
+      'Query/hash-stripped official package @import in SCSS must resolve target project',
+    );
+    const m1Bounds = checkWorkspaceBoundaries(ws, { graph });
+    assert.equal(m1Bounds.ok, false);
+    assert.ok(m1Bounds.violations.some((v) => v.file.endsWith('m1-check.html') && v.targetProject === 'server'));
+
+    fs.unlinkSync(m1Html);
+    fs.unlinkSync(m1Css);
+
+    // 2. M-7a: updateProjectGraphForFiles prunes deleted directories without wiping existing directories
+    const featDir = path.join(dir, 'apps', 'web', 'feature-dir');
+    const featFile = path.join(featDir, 'use-iso.ts');
+    fs.mkdirSync(featDir, { recursive: true });
+    fs.writeFileSync(featFile, "import { formatDisplayName } from '@gws/iso';\nexport { formatDisplayName };\n", 'utf8');
+
+    ws = loadWorkspace(dir);
+    graph = buildProjectGraph(ws);
+    assert.equal(graph.dependencies.web.has('iso'), true);
+
+    // Passing an existing directory path must NOT prune living child edges
+    const existingDirUpd = updateProjectGraphForFiles(ws, graph, [featDir]);
+    assert.equal(existingDirUpd.edgesChanged, false);
+    assert.equal(graph.dependencies.web.has('iso'), true, 'Existing directory event must preserve child file edges');
+
+    // Deleting the directory and notifying updateProjectGraphForFiles with the directory path must prune child edges
+    fs.rmSync(featDir, { recursive: true, force: true });
+    const delDirUpd = updateProjectGraphForFiles(ws, graph, [featDir]);
+    assert.equal(delDirUpd.edgesChanged, true);
+    assert.equal(graph.dependencies.web.has('iso'), false, 'Deleted directory must prune all cached child file edges');
+
+    // 3. M-7b: Consumer-before-target workspace-lib subpath import records edge before target file exists
+    const consumerBeforeTarget = path.join(dir, 'apps', 'web', 'future-consumer.ts');
+    fs.writeFileSync(
+      consumerBeforeTarget,
+      "import { helper } from '@gws/iso/not-created-yet';\nexport { helper };\n",
+      'utf8',
+    );
+    const cbtUpd = updateProjectGraphForFiles(ws, graph, [consumerBeforeTarget]);
+    assert.equal(cbtUpd.edgesChanged, true);
+    assert.equal(graph.dependencies.web.has('iso'), true, 'Consumer importing non-existent workspace-lib subpath must record edge');
+    fs.unlinkSync(consumerBeforeTarget);
+    updateProjectGraphForFiles(ws, graph, [consumerBeforeTarget]);
+    assert.equal(graph.dependencies.web.has('iso'), false);
+
+    // 4. M-7c: `..foo.ts` inside project root is NOT ignored by incremental graph update
+    const dotdotFile = path.join(dir, 'apps', 'web', '..foo.ts');
+    fs.writeFileSync(dotdotFile, "import { formatDisplayName } from '@gws/iso';\nexport { formatDisplayName };\n", 'utf8');
+    const ddUpd = updateProjectGraphForFiles(ws, graph, [dotdotFile]);
+    assert.equal(ddUpd.edgesChanged, true);
+    assert.equal(graph.dependencies.web.has('iso'), true, 'Valid ..foo.ts file inside project must be scanned');
+    fs.unlinkSync(dotdotFile);
+    updateProjectGraphForFiles(ws, graph, [dotdotFile]);
+
+    // 5. M-7c2: Intra-workspace symlink under /libs/* resolves realpath to actual owning project
+    const symUnderIso = path.join(dir, 'libs', 'iso', 'sneaky-srv.ts');
+    const useSymMount = path.join(dir, 'apps', 'web', 'mount-sym.html');
+    let symCreated = false;
+    try {
+      fs.symlinkSync(path.join(dir, 'libs', 'srv', 'index.ts'), symUnderIso, 'file');
+      symCreated = true;
+    } catch {}
+    if (symCreated) {
+      fs.writeFileSync(
+        useSymMount,
+        '<script type="module" src="/libs/iso/sneaky-srv.ts?v=1"></script>\n',
+        'utf8',
+      );
+      ws = loadWorkspace(dir);
+      const symGraph = buildProjectGraph(ws);
+      assert.equal(symGraph.dependencies.web.has('srv'), true, 'Symlink under /libs/iso -> libs/srv must map edge to srv');
+      const symBounds = checkWorkspaceBoundaries(ws, { graph: symGraph });
+      assert.equal(symBounds.ok, false);
+      assert.ok(symBounds.violations.some((v) => v.type === 'boundary_runtime_mismatch' && v.targetProject === 'srv'));
+      fs.unlinkSync(useSymMount);
+      fs.unlinkSync(symUnderIso);
+    }
+
+    // 6. L-5: Mermaid formatter prefixes reserved keywords (and fallback IDs) with `p_`, strips \r/\n in labels, sanitizes edge.type
+    const reservedMermaid = formatProjectGraph(
+      {
+        nodes: {
+          end: { name: 'end', projectType: 'application', runtime: 'node', rootRel: 'apps/end', tags: [], importPath: null, targets: [] },
+          subgraph: { name: 'subgraph', projectType: 'library', runtime: 'isomorphic', rootRel: 'libs/subgraph', tags: [], importPath: null, targets: [] },
+          classDef: { name: 'classDef', projectType: 'library', runtime: 'browser', rootRel: 'libs/classDef', tags: [], importPath: null, targets: [] },
+          'bad\nname\r': { name: 'bad\nname\r', projectType: 'application', runtime: 'browser', rootRel: 'apps/bad', tags: [], importPath: null, targets: [] },
+        },
+        dependencies: {
+          end: new Set(['subgraph', 'classDef']),
+          subgraph: new Set(),
+          classDef: new Set(),
+          'bad\nname\r': new Set(),
+        },
+        edges: [
+          { source: 'end', target: 'subgraph', type: 'static|weird\nedge\rtype' },
+          { source: 'click', target: '123', type: 'implicit|x' },
+        ],
+      },
+      'mermaid',
+    );
+    assert.ok(reservedMermaid.includes('  p_end["end (application, node)"]'), `Expected p_end node, got:\n${reservedMermaid}`);
+    assert.ok(reservedMermaid.includes('  p_subgraph["subgraph (library, isomorphic)"]'));
+    assert.ok(reservedMermaid.includes('  p_classDef["classDef (library, browser)"]'));
+    assert.ok(reservedMermaid.includes('  bad_name_["badname (application, browser)"]'), `Expected CR/LF stripped label, got:\n${reservedMermaid}`);
+    assert.ok(reservedMermaid.includes('  p_end -->|static_weird_edge_type| p_subgraph'), `Expected sanitized edge type, got:\n${reservedMermaid}`);
+    assert.ok(reservedMermaid.includes('  p_click -.->|implicit_x| p_123'), `Expected p_-prefixed fallback IDs, got:\n${reservedMermaid}`);
+    assert.equal(reservedMermaid.includes('\r'), false, 'Mermaid output must not contain raw CR');
   });
 });

@@ -60,13 +60,13 @@ export function ClusterScaler() {
 
 const SHOWCASE_FRONTEND = `import { Component, Signal, Computed, ErrorBoundary, Show } from '@nulweld/web';
 import { NcButton, NcAutocomplete, NcDatepicker } from '@nulweld/components';
-import { ReleaseDto } from '../shared/release.dto.ts';
+import type { CreateReleaseDto } from '@workspace/releases-shared';
 
 @Component()
 export class ReleaseWorkbench extends Component {
-  @Signal() service: string = 'payments-api';
+  @Signal() service: CreateReleaseDto['service'] = 'payments-api';
   @Signal() deployDate: string | null = '2026-07-01';
-  @Signal() replicas: number = 4;
+  @Signal() replicas: CreateReleaseDto['replicas'] = 4;
 
   @Computed()
   get summary(): string {
@@ -117,7 +117,7 @@ const jsonSchema = classToSchema(CreateReleaseDto).toJsonSchema();`;
 const SHOWCASE_SERVER = `import {
   Controller, Get, Post, Body, UseGuards, AuthGuard, RequirePermissions,
 } from '@nulweld/server';
-import { CreateReleaseDto } from '../shared/release.dto.ts';
+import { CreateReleaseDto } from '@workspace/releases-shared';
 import { ReleaseService } from './release.service.ts';
 
 @Controller('/api/releases')
@@ -165,7 +165,7 @@ export class ReleaseEntity {
 }`;
 
 const SHOWCASE_RPC = `import { createTypedClient } from '@nulweld/http';
-import type { CreateReleaseDto } from '../shared/release.dto.ts';
+import type { CreateReleaseDto } from '@workspace/releases-shared';
 
 export const api = createTypedClient({
   baseUrl: '/api',
@@ -209,6 +209,32 @@ export class EnvelopeInterceptor implements ResolveInterceptor {
   }
 }`;
 
+const SHOWCASE_WORKSPACE = `// nulweld.json — apps/ + libs/ monorepo, @workspace/* aliases & boundaries
+{
+  "workspace": {
+    "scope": "workspace",
+    "layout": { "appsDir": "apps", "libsDir": "libs", "distDir": "dist" },
+    "cache": { "enabled": true, "dir": ".nulweld/cache" },
+    "boundaries": {
+      "enforce": true,
+      "rules": [
+        { "sourceTag": "type:lib", "notDependOnLibsWithTags": ["type:app"] },
+        { "sourceTag": "runtime:browser", "notDependOnLibsWithTags": ["runtime:node"] },
+        { "sourceTag": "runtime:isomorphic", "onlyDependOnLibsWithTags": ["runtime:isomorphic"] }
+      ]
+    }
+  }
+}
+
+// libs/releases-shared/project.json — shared by browser apps & Node 24 APIs
+{
+  "name": "releases-shared",
+  "projectType": "library",
+  "runtime": "isomorphic",
+  "importPath": "@workspace/releases-shared",
+  "tags": ["type:lib", "runtime:isomorphic", "scope:releases"]
+}`;
+
 interface FlowStage {
   readonly id: string;
   readonly step: string;
@@ -238,12 +264,12 @@ const FLOW_STAGES: readonly FlowStage[] = [
   {
     id: 'dto',
     step: '02',
-    label: 'Isomorphic DTO',
-    pkg: '@nulweld/schema',
+    label: 'Shared Lib DTO',
+    pkg: '@workspace/releases-shared · @nulweld/schema',
     runtime: 'Isomorphic · Browser + Node',
     icon: 'shield',
-    guarantee: 'Single decorated class validates forms in the browser and HTTP payloads on the server.',
-    file: 'libs/shared/release.dto.ts',
+    guarantee: 'Single decorated class in libs/ validates forms in browsers (/libs/*) and payloads on Node 24.',
+    file: 'libs/releases-shared/index.ts',
     language: 'ts',
     code: SHOWCASE_DTO,
   },
@@ -312,6 +338,11 @@ const COMPARE_ROWS = [
     typical: 'Headless primitives + CSS utility framework + theme wiring',
   },
   {
+    dimension: 'Monorepo & Shared Libs',
+    nulweld: 'Built-in apps/ + libs/, @workspace/* aliases, boundaries & .nulweld/cache',
+    typical: 'Separate Nx/Turborepo + tsconfig paths + bundler aliases + ESLint plugins',
+  },
+  {
     dimension: 'Operations & AI Tooling',
     nulweld: 'Built-in /__devtools, RBAC /admin, audit & stdio MCP server',
     typical: '4 separate third-party dashboards and custom scripts',
@@ -320,7 +351,8 @@ const COMPARE_ROWS = [
 
 const QUICKSTART_COMMANDS = {
   scaffold: 'npx nulweld init my-app --preset fullstack',
-  demo: 'npm start',
+  backend: 'npx nulweld init my-api --preset backend',
+  workspace: 'npx nulweld g lib shared --runtime isomorphic',
   mcp: 'npx nulweld mcp',
 } as const;
 
@@ -333,7 +365,7 @@ export class HomePage extends Component {
   private readonly injectedShowcaseTab = inject(SHOWCASE_TAB_TOKEN, { optional: true });
   private readonly localShowcaseTab = signal('frontend');
 
-  @Signal() quickMode: 'scaffold' | 'demo' | 'mcp' = 'scaffold';
+  @Signal() quickMode: 'scaffold' | 'backend' | 'workspace' | 'mcp' = 'scaffold';
   @Signal() quickCopied: boolean = false;
   @Signal() previewMode: 'class' | 'signals' = 'class';
   @Signal() replicas: number = 6;
@@ -403,7 +435,7 @@ export class HomePage extends Component {
         label: t('HOME.TAB_DTO'),
         icon: 'shield',
         content: () => (
-          <CodeBlock title="shared/release.dto.ts" language="ts" code={SHOWCASE_DTO} />
+          <CodeBlock title="libs/releases-shared/index.ts" language="ts" code={SHOWCASE_DTO} />
         ),
       },
       {
@@ -436,6 +468,14 @@ export class HomePage extends Component {
         icon: 'shield',
         content: () => (
           <CodeBlock title="server/tenant.guard.ts" language="ts" code={SHOWCASE_GUARDS} />
+        ),
+      },
+      {
+        id: 'workspace',
+        label: t('HOME.TAB_WORKSPACE'),
+        icon: 'layers',
+        content: () => (
+          <CodeBlock title="nulweld.json + libs/releases-shared/project.json" language="json" code={SHOWCASE_WORKSPACE} />
         ),
       },
     ];
@@ -497,13 +537,23 @@ export class HomePage extends Component {
                       </button>
                       <button
                         type="button"
-                        class={this.quickMode === 'demo' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
-                        aria-pressed={this.quickMode === 'demo' ? 'true' : 'false'}
+                        class={this.quickMode === 'backend' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
+                        aria-pressed={this.quickMode === 'backend' ? 'true' : 'false'}
                         onClick={() => {
-                          this.quickMode = 'demo';
+                          this.quickMode = 'backend';
                         }}
                       >
-                        {t('HOME.QUICKSTART_DEMO')}
+                        {t('HOME.QUICKSTART_BACKEND')}
+                      </button>
+                      <button
+                        type="button"
+                        class={this.quickMode === 'workspace' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
+                        aria-pressed={this.quickMode === 'workspace' ? 'true' : 'false'}
+                        onClick={() => {
+                          this.quickMode = 'workspace';
+                        }}
+                      >
+                        {t('HOME.QUICKSTART_WORKSPACE')}
                       </button>
                       <button
                         type="button"
@@ -519,7 +569,7 @@ export class HomePage extends Component {
                   </div>
                   <div class="nw-quickstart-bar">
                     <span class="nw-quickstart-prompt" aria-hidden="true">$</span>
-                    <code class="nw-quickstart-cmd">{currentCmd}</code>
+                    <code key={this.quickMode} class="nw-quickstart-cmd nw-swap-in">{currentCmd}</code>
                     <NcButton
                       variant="ghost"
                       status={this.quickCopied ? 'success' : 'secondary'}
@@ -646,12 +696,14 @@ export class HomePage extends Component {
                     </div>
                   </div>
 
-                  <CodeBlock
-                    compact
-                    title={this.previewMode === 'class' ? 'cluster-scaler.tsx' : 'cluster-scaler.fn.tsx'}
-                    language="tsx"
-                    code={this.previewMode === 'class' ? HERO_CLASS_SNIPPET : HERO_SIGNALS_SNIPPET}
-                  />
+                  <div key={this.previewMode} class="nw-swap-in">
+                    <CodeBlock
+                      compact
+                      title={this.previewMode === 'class' ? 'cluster-scaler.tsx' : 'cluster-scaler.fn.tsx'}
+                      language="tsx"
+                      code={this.previewMode === 'class' ? HERO_CLASS_SNIPPET : HERO_SIGNALS_SNIPPET}
+                    />
+                  </div>
                 </div>
               </div>
             </div>
@@ -693,24 +745,38 @@ export class HomePage extends Component {
               </div>
 
               <div class="nw-flow-shell">
-                {/* Animated SVG Backbone + Interactive Stage Nodes */}
+                {/* Visible Animated Signal Pipeline + Interactive Stage Nodes */}
                 <div class="nw-flow-track-wrap">
-                  <svg
-                    class="nw-flow-svg"
-                    viewBox="0 0 1000 44"
-                    preserveAspectRatio="none"
-                    aria-hidden="true"
-                  >
-                    <line x1="60" y1="22" x2="940" y2="22" class="nw-flow-rail" />
-                    <line x1="60" y1="22" x2="940" y2="22" class="nw-flow-beam" />
-                    <line
-                      x1="60"
-                      y1="22"
-                      x2={String(60 + activeStageIndex * 220)}
-                      y2="22"
-                      class="nw-flow-progress"
-                    />
-                  </svg>
+                  <div class="nw-flow-pipeline" aria-hidden="true">
+                    <div class="nw-flow-pipeline-rail">
+                      <div
+                        class="nw-flow-pipeline-fill"
+                        style={{
+                          transform: `scaleX(${(activeStageIndex / Math.max(1, FLOW_STAGES.length - 1)).toFixed(4)})`,
+                        }}
+                      />
+                      <span class="nw-flow-packet nw-flow-packet--a" />
+                      <span class="nw-flow-packet nw-flow-packet--b" />
+                    </div>
+                    <div class="nw-flow-waypoints">
+                      {FLOW_STAGES.map((stage, idx) => {
+                        const isSelected = stage.id === activeStage.id;
+                        const isPassed = idx < activeStageIndex;
+                        return (
+                          <span
+                            key={stage.id}
+                            class={[
+                              'nw-flow-waypoint',
+                              isSelected ? 'nw-flow-waypoint--active' : '',
+                              isPassed ? 'nw-flow-waypoint--passed' : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' ')}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
 
                   <div class="nw-flow-nodes" role="tablist" aria-label="Full-stack request lifecycle stages">
                     {FLOW_STAGES.map((stage, idx) => {
@@ -750,7 +816,7 @@ export class HomePage extends Component {
                 </div>
 
                 {/* Synchronized Stage Inspector */}
-                <div class="nw-flow-inspector">
+                <div key={activeStage.id} class="nw-flow-inspector nw-stage-in">
                   <div class="nw-flow-inspector-meta">
                     <div class="nw-row">
                       <NcBadge status="primary" variant="filled" size="sm">{activeStage.step}</NcBadge>
@@ -867,8 +933,51 @@ export class HomePage extends Component {
                     <div class="nw-bento-term-line">
                       <span class="nw-quickstart-prompt">$</span>
                       <span>nulweld mcp</span>
-                      <span class="nw-bento-term-info">stdio ready · 8 workspace tools</span>
+                      <span class="nw-bento-term-info">stdio ready · 7 workspace tools</span>
                     </div>
+                  </div>
+                </SpotlightCard>
+
+                {/* Tile 5: Nx-Class Workspace, Shared Libs & Strict Boundaries (7 cols) */}
+                <SpotlightCard to="/docs/workspace-monorepo" class="nw-bento-tile nw-bento-tile--wide">
+                  <div class="nw-bento-head">
+                    <span class="nw-bento-icon"><NcIcon name="layers" size="20px" status="primary" /></span>
+                    <NcBadge status="primary" variant="outline" size="sm">Workspace &amp; Shared Libs</NcBadge>
+                  </div>
+                  <h3 class="nw-bento-title">Monorepo <code>apps/</code> + <code>libs/</code>, Shared Libraries &amp; Boundaries</h3>
+                  <p class="nw-bento-desc">
+                    Structure multi-app repositories with zero-config <code>@workspace/*</code> import maps, <code>isomorphic</code> / <code>browser</code> / <code>node</code> runtime boundaries, content-addressed <code>.nulweld/cache</code>, and <code>affected</code> task graphs.
+                  </p>
+                  <div class="nw-bento-terminal">
+                    <div class="nw-bento-term-line">
+                      <span class="nw-quickstart-prompt">$</span>
+                      <span>nulweld g lib erp-shared --runtime isomorphic</span>
+                      <span class="nw-bento-term-info">@workspace/erp-shared</span>
+                    </div>
+                    <div class="nw-bento-term-line">
+                      <span class="nw-quickstart-prompt">$</span>
+                      <span>nulweld affected -t test --base main</span>
+                      <span class="nw-bento-term-ok">CACHED · .nulweld/cache</span>
+                    </div>
+                  </div>
+                </SpotlightCard>
+
+                {/* Tile 6: Standalone Node 24 Backend & ORM (5 cols) */}
+                <SpotlightCard to="/docs/server-kernel" class="nw-bento-tile nw-bento-tile--narrow">
+                  <div class="nw-bento-head">
+                    <span class="nw-bento-icon"><NcIcon name="server" size="20px" status="warning" /></span>
+                    <NcBadge status="warning" variant="outline" size="sm">Standalone Backend</NcBadge>
+                  </div>
+                  <h3 class="nw-bento-title">NestJS-Grade Node 24 Backend &amp; ORM</h3>
+                  <p class="nw-bento-desc">
+                    Ship API-only services with <code>--preset backend</code> — strict DI modules, <code>RequestContext</code> ALS, JWT/RBAC, native RFC 6455 WebSockets, and SQLite/PG/MySQL drivers.
+                  </p>
+                  <div class="nw-bento-pills">
+                    <span class="nw-bento-chip">--preset backend</span>
+                    <span class="nw-bento-chip">@Controller</span>
+                    <span class="nw-bento-chip">Scope.REQUEST</span>
+                    <span class="nw-bento-chip">DataSource</span>
+                    <span class="nw-bento-chip">nulweld server</span>
                   </div>
                 </SpotlightCard>
               </div>

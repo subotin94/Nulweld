@@ -16,11 +16,48 @@ const REGEX_BEFORE_IDENT = new Set([
 
 const CONTROL_PAREN_WORDS = new Set(['if', 'while', 'for', 'with']);
 
-const TOKENIZE_MULTI_PUNCTS = [
-  '>>>=', '===', '!==', '>>>', '<<=', '>>=', '**=', '&&=', '||=', '??=', '...',
-  '=>', '<=', '>=', '==', '!=', '&&', '||', '??', '?.', '++', '--',
-  '<<', '>>', '**', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=',
-];
+const MULTI_PUNCT_BY_FIRST_CHAR = Object.assign(Object.create(null), {
+  '>': ['>>>=', '>>>', '>>=', '>=', '>>'],
+  '<': ['<<=', '<=', '<<'],
+  '=': ['===', '=>', '=='],
+  '!': ['!==', '!='],
+  '&': ['&&=', '&&', '&='],
+  '|': ['||=', '||', '|='],
+  '?': ['??=', '??', '?.'],
+  '*': ['**=', '**', '*='],
+  '+': ['++', '+='],
+  '-': ['--', '-='],
+  '.': ['...'],
+  '/': ['/='],
+  '%': ['%='],
+  '^': ['^='],
+});
+
+function isIdentStartCode(c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+}
+
+function isIdentPartCode(c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36;
+}
+
+function isDigitCode(c) {
+  return c >= 48 && c <= 57;
+}
+
+function isNumberPartCode(c) {
+  return (
+    (c >= 48 && c <= 57) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    c === 95 ||
+    c === 46
+  );
+}
+
+function isAsciiLetterCode(c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
 
 function isForOfLhsPrev(prevToken) {
   if (!prevToken) return false;
@@ -126,6 +163,13 @@ export function tokenizeJS(source) {
   const parenStack = [];
   const braceIsBlockStack = [];
   let prevWasFor = false;
+  let lastToken = null;
+
+  function pushToken(tok) {
+    tokens.push(tok);
+    lastToken = tok;
+    return tok;
+  }
 
   function scanTemplate() {
     i++; // skip opening backtick
@@ -165,6 +209,10 @@ export function tokenizeJS(source) {
   }
 
   function scanCode(stopAtCloseBrace) {
+    if (stopAtCloseBrace) {
+      lastToken = null;
+      prevWasFor = false;
+    }
     let braceDepth = 0;
     let sawLineBreak = false;
     while (i < len) {
@@ -211,24 +259,36 @@ export function tokenizeJS(source) {
         const start = i;
         const startLine = line;
         i++;
+        const contentStart = i;
         let value = '';
-        while (i < len && source[i] !== quote) {
-          if (source[i] === '\\') {
+        let hasEscape = false;
+        while (i < len) {
+          const sc = source[i];
+          if (sc === quote) break;
+          if (sc === '\\') {
+            if (!hasEscape) {
+              value = source.slice(contentStart, i);
+              hasEscape = true;
+            }
             const esc = decodeJsEscapeAt(source, i);
             line += esc.lineDelta;
             value += esc.decoded;
             i = esc.nextIndex;
             continue;
           }
-          if (source[i] === '\n') {
+          if (sc === '\n') {
             line++;
             break;
           }
-          value += source[i];
+          if (hasEscape) value += sc;
           i++;
         }
+        if (!hasEscape) {
+          value = source.slice(contentStart, i);
+        }
         if (source[i] === quote) i++;
-        tokens.push({ type: 'string', value, quote, start, end: i, line: startLine });
+        prevWasFor = false;
+        pushToken({ type: 'string', value, quote, start, end: i, line: startLine });
         continue;
       }
 
@@ -246,17 +306,20 @@ export function tokenizeJS(source) {
           line: startLine,
           endTokenIndex: tokens.length + 1,
         };
-        tokens.push(tplTok);
+        pushToken(tplTok);
+        prevWasFor = false;
         const tplInfo = scanTemplate();
         tplTok.value = tplInfo.hasExpressions ? '' : tplInfo.staticValue;
         tplTok.hasExpressions = tplInfo.hasExpressions;
         tplTok.firstQuasi = tplInfo.firstQuasi;
         tplTok.end = i;
         tplTok.endTokenIndex = tokens.length;
+        lastToken = tplTok;
+        prevWasFor = false;
         continue;
       }
 
-      if (ch === '/' && canPrecedeRegex(tokens[tokens.length - 1])) {
+      if (ch === '/' && canPrecedeRegex(lastToken)) {
         const start = i;
         const startLine = line;
         i++;
@@ -271,7 +334,7 @@ export function tokenizeJS(source) {
           else if (c === ']') inClass = false;
           else if (c === '/' && !inClass) {
             i++;
-            while (i < len && /[a-z]/i.test(source[i])) i++;
+            while (i < len && isAsciiLetterCode(source.charCodeAt(i))) i++;
             break;
           } else if (c === '\n') {
             line++;
@@ -279,7 +342,8 @@ export function tokenizeJS(source) {
           }
           i++;
         }
-        tokens.push({ type: 'regex', value: '', start, end: i, line: startLine });
+        prevWasFor = false;
+        pushToken({ type: 'regex', value: '', start, end: i, line: startLine });
         continue;
       }
 
@@ -295,12 +359,13 @@ export function tokenizeJS(source) {
         }
       }
 
-      if (/[A-Za-z_$]/.test(ch)) {
+      const code = ch.charCodeAt(0);
+      if (isIdentStartCode(code)) {
         const start = i;
         i++;
-        while (i < len && /[A-Za-z0-9_$]/.test(source[i])) i++;
+        while (i < len && isIdentPartCode(source.charCodeAt(i))) i++;
         const word = source.slice(start, i);
-        const prevTok = tokens[tokens.length - 1];
+        const prevTok = lastToken;
         const isPropAccess = prevTok?.type === 'punct' && (prevTok.value === '.' || prevTok.value === '?.');
         const topParen = parenStack.length > 0 ? parenStack[parenStack.length - 1] : null;
         const isForOfKeyword =
@@ -314,68 +379,71 @@ export function tokenizeJS(source) {
         } else {
           prevWasFor = false;
         }
-        tokens.push({ type: 'ident', value: word, isPropAccess, isForOfKeyword, start, end: i, line });
+        pushToken({ type: 'ident', value: word, isPropAccess, isForOfKeyword, start, end: i, line });
         continue;
       }
 
-      if (/[0-9]/.test(ch)) {
+      if (isDigitCode(code)) {
         const start = i;
         i++;
-        while (i < len && /[0-9a-zA-Z_.]/.test(source[i])) i++;
+        while (i < len && isNumberPartCode(source.charCodeAt(i))) i++;
         prevWasFor = false;
-        tokens.push({ type: 'number', value: source.slice(start, i), start, end: i, line });
+        pushToken({ type: 'number', value: source.slice(start, i), start, end: i, line });
         continue;
       }
 
-      // Multi-character punctuators (`++`, `--`, `=>`, `?.`, etc.)
-      let matchedMulti = '';
-      for (let m = 0; m < TOKENIZE_MULTI_PUNCTS.length; m++) {
-        if (source.startsWith(TOKENIZE_MULTI_PUNCTS[m], i)) {
-          matchedMulti = TOKENIZE_MULTI_PUNCTS[m];
-          break;
+      // Multi-character punctuators (`++`, `--`, `=>`, `?.`, etc.) via O(1) first-char dispatch
+      const multiCandidates = MULTI_PUNCT_BY_FIRST_CHAR[ch];
+      if (multiCandidates) {
+        let matchedMulti = '';
+        for (let m = 0; m < multiCandidates.length; m++) {
+          if (source.startsWith(multiCandidates[m], i)) {
+            matchedMulti = multiCandidates[m];
+            break;
+          }
+        }
+        if (matchedMulti) {
+          prevWasFor = false;
+          pushToken({ type: 'punct', value: matchedMulti, start: i, end: i + matchedMulti.length, line });
+          i += matchedMulti.length;
+          continue;
         }
       }
-      if (matchedMulti) {
-        prevWasFor = false;
-        tokens.push({ type: 'punct', value: matchedMulti, start: i, end: i + matchedMulti.length, line });
-        i += matchedMulti.length;
-        continue;
-      }
 
-      const prevTok = tokens[tokens.length - 1];
+      const prevTok = lastToken;
       if (ch === '(') {
         const isControl =
           prevWasFor ||
           (prevTok?.type === 'ident' && !prevTok.isPropAccess && CONTROL_PAREN_WORDS.has(prevTok.value));
         parenStack.push({ isControl, isForHeader: prevWasFor, sawSemi: false });
         prevWasFor = false;
-        tokens.push({ type: 'punct', value: '(', start: i, end: i + 1, line });
+        pushToken({ type: 'punct', value: '(', start: i, end: i + 1, line });
       } else if (ch === ')') {
         const frame = parenStack.length > 0 ? parenStack.pop() : null;
         prevWasFor = false;
-        tokens.push({ type: 'punct', value: ')', parenWasControl: Boolean(frame?.isControl), start: i, end: i + 1, line });
+        pushToken({ type: 'punct', value: ')', parenWasControl: Boolean(frame?.isControl), start: i, end: i + 1, line });
       } else if (ch === '{') {
         const isBlock =
-          !prevTok ||
-          (prevTok.type === 'punct' && (prevTok.value === ')' || prevTok.value === '=>' || prevTok.value === ';' || prevTok.value === '}')) ||
-          (prevTok.type === 'ident' && !prevTok.isPropAccess && (prevTok.value === 'else' || prevTok.value === 'do' || (!prevTok.isForOfKeyword && !REGEX_BEFORE_IDENT.has(prevTok.value))));
+          (!prevTok && !stopAtCloseBrace) ||
+          (prevTok && prevTok.type === 'punct' && (prevTok.value === ')' || prevTok.value === '=>' || prevTok.value === ';' || prevTok.value === '}')) ||
+          (prevTok && prevTok.type === 'ident' && !prevTok.isPropAccess && (prevTok.value === 'else' || prevTok.value === 'do' || (!prevTok.isForOfKeyword && !REGEX_BEFORE_IDENT.has(prevTok.value))));
         braceIsBlockStack.push(isBlock);
         prevWasFor = false;
-        tokens.push({ type: 'punct', value: '{', start: i, end: i + 1, line });
+        pushToken({ type: 'punct', value: '{', start: i, end: i + 1, line });
       } else if (ch === '}') {
         const braceWasBlock = braceIsBlockStack.length > 0 ? braceIsBlockStack.pop() : true;
         prevWasFor = false;
-        tokens.push({ type: 'punct', value: '}', braceWasBlock, start: i, end: i + 1, line });
+        pushToken({ type: 'punct', value: '}', braceWasBlock, start: i, end: i + 1, line });
       } else if (ch === '!') {
         const isPostfixBang = !hadLineBreak && !canPrecedeRegex(prevTok);
         prevWasFor = false;
-        tokens.push({ type: 'punct', value: '!', isPostfixBang, start: i, end: i + 1, line });
+        pushToken({ type: 'punct', value: '!', isPostfixBang, start: i, end: i + 1, line });
       } else {
         if (ch === ';' && parenStack.length > 0 && parenStack[parenStack.length - 1].isForHeader) {
           parenStack[parenStack.length - 1].sawSemi = true;
         }
         prevWasFor = false;
-        tokens.push({ type: 'punct', value: ch, start: i, end: i + 1, line });
+        pushToken({ type: 'punct', value: ch, start: i, end: i + 1, line });
       }
       i++;
     }
@@ -453,8 +521,7 @@ function extractCallArgSpecifier(tokens, openParenIdx) {
  * Extracts all static, side-effect, re-export, and dynamic import specifiers
  * from JS/TS source without false positives in comments or string literals.
  */
-export function extractImportSpecifiers(source) {
-  const tokens = tokenizeJS(source);
+function extractImportSpecifiersFromTokens(tokens) {
   const results = [];
 
   for (let idx = 0; idx < tokens.length; idx++) {
@@ -492,6 +559,17 @@ export function extractImportSpecifiers(source) {
         continue;
       }
 
+      // Static import declarations must begin with an identifier, `{`, or `*`
+      // (bail early on `{ import: 1 }`, `class X { import = 1 }`, `export { x as import }`, etc.).
+      if (
+        !(
+          next.type === 'ident' ||
+          (next.type === 'punct' && (next.value === '{' || next.value === '*'))
+        )
+      ) {
+        continue;
+      }
+
       // Only treat `import type ...` as type-only when `type` is a TS modifier
       // (`import type { A }`, `import type * as A`, `import type Foo from '...'`),
       // NOT a default binding (`import type from '...'` or `import type, { A } from '...'`).
@@ -512,9 +590,12 @@ export function extractImportSpecifiers(source) {
       while (scan < tokens.length) {
         const t = tokens[scan];
         if (t.type === 'punct' && (t.value === '{' || t.value === '(')) depth++;
-        else if (t.type === 'punct' && (t.value === '}' || t.value === ')')) depth = Math.max(0, depth - 1);
-        else if (depth === 0 && t.type === 'punct' && t.value === ';') break;
-        else if (depth === 0 && t.type === 'ident' && t.value === 'from') {
+        else if (t.type === 'punct' && (t.value === '}' || t.value === ')')) {
+          if (depth === 0) break;
+          depth--;
+        } else if (depth === 0 && t.type === 'punct' && (t.value === ';' || t.value === '=' || t.value === ':')) {
+          break;
+        } else if (depth === 0 && t.type === 'ident' && t.value === 'from') {
           const specTok = tokens[scan + 1];
           if (specTok && specTok.type === 'string') {
             results.push({
@@ -526,8 +607,8 @@ export function extractImportSpecifiers(source) {
               kind: 'static',
               typeOnly: isTypeOnly,
             });
+            break;
           }
-          break;
         }
         scan++;
       }
@@ -603,6 +684,13 @@ export function extractImportSpecifiers(source) {
   return results;
 }
 
+export function extractImportSpecifiers(source) {
+  if (!source.includes('import') && !source.includes('export')) {
+    return [];
+  }
+  return extractImportSpecifiersFromTokens(tokenizeJS(source));
+}
+
 function findMatchingParen(tokens, openIdx) {
   let depth = 0;
   for (let i = openIdx; i < tokens.length; i++) {
@@ -616,8 +704,7 @@ function findMatchingParen(tokens, openIdx) {
   return -1;
 }
 
-export function extractRequireSpecifiers(source) {
-  const tokens = tokenizeJS(source);
+function extractRequireSpecifiersFromTokens(tokens) {
   const createRequireNames = new Set(['createRequire']);
 
   // Pass 1: track aliases of `createRequire` (imports, destructuring, variable aliasing)
@@ -747,9 +834,37 @@ export function extractRequireSpecifiers(source) {
   return results;
 }
 
+export function extractRequireSpecifiers(source) {
+  if (!source.includes('require') && !source.includes('createRequire')) {
+    return [];
+  }
+  return extractRequireSpecifiersFromTokens(tokenizeJS(source));
+}
+
 const BINDING_STOP_KEYWORDS = new Set([
   'const', 'let', 'var', 'function', 'class', 'import', 'export',
   'return', 'if', 'else', 'for', 'while', 'do', 'switch', 'try', 'catch', 'finally', 'throw', 'break', 'continue',
+]);
+
+const CONCISE_ARROW_PREV_CONTINUES_PUNCT = new Set([
+  '+', '-', '*', '/', '%', '**', '.', '?.', '?', ':', '=>',
+  '&&', '||', '??', '==', '!=', '===', '!==', '<', '<=', '>', '>=',
+  '&', '|', '^', '<<', '>>', '>>>', '=', '+=', '-=', '*=', '/=', '%=', '**=',
+  '&&=', '||=', '??=', '&=', '|=', '^=', '<<=', '>>=', '>>>=', '(', '[', '{',
+]);
+
+const CONCISE_ARROW_PREV_CONTINUES_IDENT = new Set([
+  'as', 'satisfies', 'in', 'instanceof', 'typeof', 'void', 'delete', 'new', 'await', 'yield',
+]);
+
+const CONCISE_ARROW_CUR_CONTINUES_PUNCT = new Set([
+  '+', '.', '?.', '?', ':', '&&', '||', '??',
+  '==', '!=', '===', '!==', '*', '/', '%', '**', '<', '<=', '>', '>=',
+  '&', '|', '^', '<<', '>>', '>>>',
+]);
+
+const CONCISE_ARROW_CUR_CONTINUES_IDENT = new Set([
+  'as', 'satisfies', 'in', 'instanceof',
 ]);
 
 function collectParamNamesFromParen(tokens, openIdx, closeIdx) {
@@ -937,8 +1052,25 @@ function skipTypeAnnotationToInit(tokens, idx) {
  * Resolves same-file `const`/`let`/`var` bindings (and string-concat / alias chains)
  * passed into `import(ident)` while leaving runtime parameters & non-literal values untouched.
  */
-export function extractBoundDynamicImportSpecifiers(source) {
-  const tokens = tokenizeJS(source);
+function extractBoundDynamicImportSpecifiersFromTokens(tokens) {
+  // Fast bailout: skip 2-pass top-level & scoped binding analysis when no `import(` call exists
+  let hasDynamicImportCall = false;
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const t = tokens[i];
+    if (
+      t.type === 'ident' &&
+      t.value === 'import' &&
+      !t.isPropAccess &&
+      tokens[i + 1].type === 'punct' &&
+      tokens[i + 1].value === '('
+    ) {
+      hasDynamicImportCall = true;
+      break;
+    }
+  }
+  if (!hasDynamicImportCall) {
+    return [];
+  }
 
   // Pass 1: collect top-level (brace depth 0) static string bindings for hoisted references
   const topBindings = new Map();
@@ -1019,6 +1151,7 @@ export function extractBoundDynamicImportSpecifiers(source) {
   let conciseArrowShadow = null;
   let conciseArrowDepth = 0;
   let conciseArrowBodyStartIdx = -1;
+  let conciseArrowTemplateEndIdx = -1;
   const results = [];
 
   for (let i = 0; i < tokens.length; i++) {
@@ -1027,19 +1160,47 @@ export function extractBoundDynamicImportSpecifiers(source) {
     const next = tokens[i + 1];
 
     // Clear single-expression arrow parameter shadow when the arrow body expression finishes
-    if (conciseArrowShadow && i >= conciseArrowBodyStartIdx && tok.type === 'punct') {
-      if (tok.value === '(' || tok.value === '[' || tok.value === '{') {
-        conciseArrowDepth++;
-      } else if (tok.value === ')' || tok.value === ']' || tok.value === '}') {
-        if (conciseArrowDepth === 0) {
-          conciseArrowShadow = null;
-          conciseArrowBodyStartIdx = -1;
-        } else {
-          conciseArrowDepth--;
+    // (including ASI line breaks at depth 0, while staying active inside interpolated templates).
+    if (conciseArrowShadow && i >= conciseArrowBodyStartIdx) {
+      if (i >= conciseArrowTemplateEndIdx) {
+        if (conciseArrowDepth === 0 && i > conciseArrowBodyStartIdx && prev && tok.line > prev.line) {
+          const prevContinues =
+            (prev.type === 'punct' && CONCISE_ARROW_PREV_CONTINUES_PUNCT.has(prev.value)) ||
+            (prev.type === 'ident' && !prev.isPropAccess && CONCISE_ARROW_PREV_CONTINUES_IDENT.has(prev.value));
+          const curContinues =
+            (tok.type === 'punct' && CONCISE_ARROW_CUR_CONTINUES_PUNCT.has(tok.value)) ||
+            (tok.type === 'ident' && !tok.isPropAccess && CONCISE_ARROW_CUR_CONTINUES_IDENT.has(tok.value));
+          if (!prevContinues && !curContinues) {
+            conciseArrowShadow = null;
+            conciseArrowBodyStartIdx = -1;
+            conciseArrowTemplateEndIdx = -1;
+          }
         }
-      } else if (conciseArrowDepth === 0 && (tok.value === ';' || tok.value === ',')) {
-        conciseArrowShadow = null;
-        conciseArrowBodyStartIdx = -1;
+        if (conciseArrowShadow && tok.type === 'punct') {
+          if (tok.value === '(' || tok.value === '[' || tok.value === '{') {
+            conciseArrowDepth++;
+          } else if (tok.value === ')' || tok.value === ']' || tok.value === '}') {
+            if (conciseArrowDepth === 0) {
+              conciseArrowShadow = null;
+              conciseArrowBodyStartIdx = -1;
+              conciseArrowTemplateEndIdx = -1;
+            } else {
+              conciseArrowDepth--;
+            }
+          } else if (conciseArrowDepth === 0 && (tok.value === ';' || tok.value === ',')) {
+            conciseArrowShadow = null;
+            conciseArrowBodyStartIdx = -1;
+            conciseArrowTemplateEndIdx = -1;
+          }
+        }
+      }
+      if (
+        conciseArrowShadow &&
+        tok.type === 'template' &&
+        tok.hasExpressions &&
+        typeof tok.endTokenIndex === 'number'
+      ) {
+        conciseArrowTemplateEndIdx = Math.max(conciseArrowTemplateEndIdx, tok.endTokenIndex);
       }
     }
 
@@ -1091,6 +1252,7 @@ export function extractBoundDynamicImportSpecifiers(source) {
             conciseArrowShadow = new Set(params);
             conciseArrowDepth = 0;
             conciseArrowBodyStartIdx = afterP + 1;
+            conciseArrowTemplateEndIdx = -1;
           }
         }
       }
@@ -1106,6 +1268,7 @@ export function extractBoundDynamicImportSpecifiers(source) {
         conciseArrowShadow = new Set([tok.value]);
         conciseArrowDepth = 0;
         conciseArrowBodyStartIdx = i + 2;
+        conciseArrowTemplateEndIdx = -1;
       }
     }
 
@@ -1203,21 +1366,26 @@ export function extractBoundDynamicImportSpecifiers(source) {
         argTokens.push(t);
         k++;
       }
-      const core = stripOuterParensAndTsCasts(argTokens);
-      if (core.length === 1 && core[0].type === 'ident' && !core[0].isPropAccess) {
-        const bound = lookupScope(core[0].value, conciseArrowShadow);
-        if (bound && bound.size > 0) {
-          for (const specValue of bound) {
-            results.push({
+      if (argTokens.length > 0 && !extractCallArgSpecifier(tokens, i + 1)) {
+        const resolved = evalStaticStringExprTokens(argTokens, (n) => lookupScope(n, conciseArrowShadow));
+        if (resolved && resolved.size > 0) {
+          const core = stripOuterParensAndTsCasts(argTokens);
+          const singleIdent =
+            core.length === 1 && core[0].type === 'ident' && !core[0].isPropAccess ? core[0] : null;
+          const start = singleIdent ? singleIdent.start : argTokens[0].start;
+          const end = singleIdent ? singleIdent.end : argTokens[argTokens.length - 1].end;
+          for (const specValue of resolved) {
+            const entry = {
               specifier: specValue,
-              start: core[0].start,
-              end: core[0].end,
+              start,
+              end,
               quote: '',
               line: tok.line,
               kind: 'dynamic',
               rewritable: false,
-              boundFrom: core[0].value,
-            });
+            };
+            if (singleIdent) entry.boundFrom = singleIdent.value;
+            results.push(entry);
           }
         }
       }
@@ -1225,6 +1393,13 @@ export function extractBoundDynamicImportSpecifiers(source) {
   }
 
   return results;
+}
+
+export function extractBoundDynamicImportSpecifiers(source) {
+  if (!source.includes('import')) {
+    return [];
+  }
+  return extractBoundDynamicImportSpecifiersFromTokens(tokenizeJS(source));
 }
 
 /**
@@ -1333,6 +1508,20 @@ export function applyTextReplacements(source, replacements) {
     lastStart = rep.start;
   }
   return out;
+}
+
+export function extractAllModuleSpecifiers(source) {
+  const hasImpExp = source.includes('import') || source.includes('export');
+  const hasReq = source.includes('require') || source.includes('createRequire');
+  if (!hasImpExp && !hasReq) {
+    return [];
+  }
+  const tokens = tokenizeJS(source);
+  const imports = hasImpExp ? extractImportSpecifiersFromTokens(tokens) : [];
+  const requires = hasReq ? extractRequireSpecifiersFromTokens(tokens) : [];
+  const boundDyn = source.includes('import') ? extractBoundDynamicImportSpecifiersFromTokens(tokens) : [];
+  if (requires.length === 0 && boundDyn.length === 0) return imports;
+  return [...imports, ...requires, ...boundDyn];
 }
 
 export function rewriteImportSpecifiers(source, mapper) {

@@ -138,7 +138,7 @@ export const NULWELD_PACKAGES: readonly NulweldPackageMeta[] = [
     badgeStatus: 'success',
     summary:
       'Pure native CSS design system for Nulweld Components: 775 Fluent Light & Dark custom properties and cascade-layered @layer nc.* stylesheets.',
-    docSlug: 'getting-started',
+    docSlug: 'ui-design-system',
     routeLink: '/playground?tab=tokens',
     keyExports: ['nulweld-styles.css', 'tokens.css', 'bridge.css', 'components/nc-*.css'],
     dependsOn: [],
@@ -227,7 +227,7 @@ export const NULWELD_PACKAGES: readonly NulweldPackageMeta[] = [
       'sql',
       'eq',
     ],
-    dependsOn: [],
+    dependsOn: ['schema'],
     highlights: ['Built-in node:sqlite driver', 'AsyncLocalStorage transactions', 'Parameterized SQL always'],
   },
   {
@@ -242,7 +242,7 @@ export const NULWELD_PACKAGES: readonly NulweldPackageMeta[] = [
       'Opt-in Nulweld UI Fluent Developer Portal mounted at /__devtools: interactive API Explorer with schema-driven Try-It-Out, ORM Entity Graph, and DI Module Inspector.',
     docSlug: 'devtools-admin',
     keyExports: ['DevToolsModule'],
-    dependsOn: ['server', 'orm', 'schema', 'components', 'styles'],
+    dependsOn: ['core', 'server', 'orm', 'schema', 'components', 'styles'],
     highlights: ['Disabled in production by default', 'Live Try-It-Out forms', 'ORM relation graph'],
   },
   {
@@ -257,7 +257,7 @@ export const NULWELD_PACKAGES: readonly NulweldPackageMeta[] = [
       'Opt-in, security-hardened, extendable Nulweld UI Admin Database Panel at /admin with mandatory authGuard, server-side hiddenFields/readOnlyFields, and audit hooks.',
     docSlug: 'devtools-admin',
     keyExports: ['AdminModule', 'defineAdminResource'],
-    dependsOn: ['server', 'orm', 'schema', 'components', 'styles'],
+    dependsOn: ['server', 'orm', 'schema', 'styles'],
     highlights: ['Mandatory RBAC authGuard', 'Field-level redaction', 'Audit trail hooks'],
   },
   {
@@ -269,8 +269,8 @@ export const NULWELD_PACKAGES: readonly NulweldPackageMeta[] = [
     icon: 'terminal',
     badgeStatus: 'primary',
     summary:
-      'Unified zero-dep CLI: project scaffolder (init), native TSX/Decorator & SCSS compilers, dev server + WS/API proxy, production build, db:* migrations, test runner, and audit.',
-    docSlug: 'cli-deployment',
+      'Unified zero-dep workspace CLI: project scaffolder (init), generators (app/lib/resource), shared-lib boundaries, .nulweld/cache, affected runner, native TSX & SCSS compilers, dev watcher, AOT build, db:* migrations, and MCP.',
+    docSlug: 'workspace-monorepo',
     keyExports: [
       'initProject',
       'generateProject',
@@ -282,7 +282,7 @@ export const NULWELD_PACKAGES: readonly NulweldPackageMeta[] = [
       'buildProjectGraph',
     ],
     dependsOn: ['core', 'server', 'orm'],
-    highlights: ['Zero Vite/Webpack/esbuild', 'Native TSX & SCSS compilers', 'Strict zero-dep auditor'],
+    highlights: ['Workspaces & shared libs', 'Native TSX & SCSS compilers', '.nulweld/cache & affected'],
   },
 ];
 

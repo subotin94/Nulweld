@@ -1125,6 +1125,367 @@ export class PipelineSimulatorLab extends Component<{ compact?: boolean }> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 8. Interactive Workspace & Shared Library Boundary Simulator
+// ---------------------------------------------------------------------------
+
+type WorkspaceSourceId = 'erp-web' | 'erp-api' | 'erp-shared' | 'billing-node';
+type WorkspaceImportId =
+  | 'erp-shared-alias'
+  | 'erp-shared-relative'
+  | 'billing-node-alias'
+  | 'node-crypto'
+  | 'ssr-entry'
+  | 'app-to-app';
+
+interface WorkspaceProjectSpec {
+  readonly id: WorkspaceSourceId;
+  readonly label: string;
+  readonly file: string;
+  readonly projectType: 'application' | 'library';
+  readonly runtime: 'browser' | 'node' | 'isomorphic';
+  readonly scope: 'erp' | 'billing';
+  readonly tags: readonly string[];
+  readonly ssrEntry?: string;
+}
+
+const WORKSPACE_SOURCES: Record<WorkspaceSourceId, WorkspaceProjectSpec> = {
+  'erp-web': {
+    id: 'erp-web',
+    label: 'apps/erp-web (Browser App · scope:erp)',
+    file: 'apps/erp-web/app.tsx',
+    projectType: 'application',
+    runtime: 'browser',
+    scope: 'erp',
+    tags: ['type:app', 'runtime:browser', 'scope:erp'],
+  },
+  'erp-api': {
+    id: 'erp-api',
+    label: 'apps/erp-api (Node 24 Backend · scope:erp · ssr: erp-web)',
+    file: 'apps/erp-api/orders.module.ts',
+    projectType: 'application',
+    runtime: 'node',
+    scope: 'erp',
+    tags: ['type:app', 'runtime:node', 'scope:erp'],
+    ssrEntry: 'apps/erp-web/app.tsx',
+  },
+  'erp-shared': {
+    id: 'erp-shared',
+    label: 'libs/erp-shared (Isomorphic Lib · @workspace/erp-shared)',
+    file: 'libs/erp-shared/index.ts',
+    projectType: 'library',
+    runtime: 'isomorphic',
+    scope: 'erp',
+    tags: ['type:lib', 'runtime:isomorphic', 'scope:erp'],
+  },
+  'billing-node': {
+    id: 'billing-node',
+    label: 'libs/billing-node (Node Lib · @workspace/billing-node · scope:billing)',
+    file: 'libs/billing-node/index.ts',
+    projectType: 'library',
+    runtime: 'node',
+    scope: 'billing',
+    tags: ['type:lib', 'runtime:node', 'scope:billing'],
+  },
+};
+
+const WORKSPACE_IMPORTS: Record<WorkspaceImportId, { specifier: string; label: string }> = {
+  'erp-shared-alias': {
+    specifier: '@workspace/erp-shared',
+    label: "import { CreateOrderDto } from '@workspace/erp-shared'",
+  },
+  'erp-shared-relative': {
+    specifier: '../../libs/erp-shared/index.ts',
+    label: "import { CreateOrderDto } from '../../libs/erp-shared/index.ts'",
+  },
+  'billing-node-alias': {
+    specifier: '@workspace/billing-node',
+    label: "import { signWebhook } from '@workspace/billing-node'",
+  },
+  'node-crypto': {
+    specifier: 'node:crypto',
+    label: "import crypto from 'node:crypto'",
+  },
+  'ssr-entry': {
+    specifier: '../erp-web/app.tsx',
+    label: "import { App } from '../erp-web/app.tsx'",
+  },
+  'app-to-app': {
+    specifier: '../erp-api/orders.module.ts',
+    label: "import { OrdersService } from '../erp-api/orders.module.ts'",
+  },
+};
+
+interface BoundaryEvaluation {
+  readonly ok: boolean;
+  readonly rule: string;
+  readonly code: string;
+  readonly message: string;
+  readonly resolution: string;
+  readonly fix?: string;
+}
+
+function evaluateWorkspaceBoundary(sourceId: WorkspaceSourceId, importId: WorkspaceImportId): BoundaryEvaluation {
+  const src = WORKSPACE_SOURCES[sourceId];
+  const imp = WORKSPACE_IMPORTS[importId];
+
+  if (importId === 'node-crypto') {
+    if (src.runtime === 'node') {
+      return {
+        ok: true,
+        rule: 'nulweld audit (runtime boundary)',
+        code: 'PASS',
+        message: `${src.id} declares runtime: "node", so Node 24 built-ins (node:crypto) are permitted.`,
+        resolution: 'Allowed by nulweld audit — Node 24 native built-in module (zero external dependencies).',
+      };
+    }
+    return {
+      ok: false,
+      rule: 'nulweld audit (runtime boundary)',
+      code: 'unmapped_import',
+      message: `${src.file} (${src.runtime}) cannot import Node built-in "${imp.specifier}".`,
+      resolution: 'Blocked by nulweld audit.',
+      fix: 'Move Node crypto logic to a runtime: "node" app or library, or use Web Crypto (globalThis.crypto.subtle) for isomorphic code.',
+    };
+  }
+
+  if (importId === 'erp-shared-alias') {
+    if (sourceId === 'billing-node') {
+      return {
+        ok: false,
+        rule: 'nulweld/enforce-module-boundaries',
+        code: 'boundary_tag_constraint',
+        message: 'Projects tagged "scope:billing" cannot depend on "scope:erp" (@workspace/erp-shared).',
+        resolution: 'Blocked by nulweld.json boundaries.rules.',
+        fix: 'Move cross-domain types to a "scope:shared" library or explicitly allow "scope:erp" in nulweld.json.',
+      };
+    }
+    return {
+      ok: true,
+      rule: 'nulweld/enforce-module-boundaries',
+      code: 'PASS',
+      message: `${src.id} cleanly imports isomorphic library @workspace/erp-shared via its public importPath.`,
+      resolution:
+        src.runtime === 'browser'
+          ? 'Browser dev: auto-merged Import Map -> /libs/erp-shared/index.ts · Build: hashed into dist/'
+          : src.runtime === 'node'
+            ? 'Node 24 dev/test: @nulweld/server/register -> libs/erp-shared/index.ts · Build: AOT-lowered into dist/server/'
+            : 'Same isomorphic library boundary (browser + Node safe).',
+    };
+  }
+
+  if (importId === 'erp-shared-relative') {
+    if (sourceId === 'erp-shared') {
+      return {
+        ok: true,
+        rule: 'nulweld/enforce-module-boundaries',
+        code: 'PASS',
+        message: 'Intra-library relative imports stay inside libs/erp-shared.',
+        resolution: 'Local relative ESM module inside libs/erp-shared.',
+      };
+    }
+    return {
+      ok: false,
+      rule: 'nulweld/enforce-module-boundaries',
+      code: 'boundary_deep_relative_import',
+      message: `Project "${src.id}" must import library "erp-shared" via "@workspace/erp-shared" instead of relative path "${imp.specifier}".`,
+      resolution: 'Blocked by nulweld lint & audit.',
+      fix: "Replace with `import { CreateOrderDto } from '@workspace/erp-shared'`.",
+    };
+  }
+
+  if (importId === 'billing-node-alias') {
+    if (sourceId === 'billing-node') {
+      return {
+        ok: true,
+        rule: 'nulweld/enforce-module-boundaries',
+        code: 'PASS',
+        message: 'Self-reference inside libs/billing-node (runtime: "node").',
+        resolution: 'Node 24 only (never exposed over /libs/*).',
+      };
+    }
+    if (src.runtime === 'browser') {
+      return {
+        ok: false,
+        rule: 'nulweld/enforce-module-boundaries',
+        code: 'boundary_runtime_mismatch',
+        message: 'Browser project "erp-web" cannot import Node-only library "billing-node" (@workspace/billing-node).',
+        resolution: 'Blocked in audit AND omitted from browser Import Map + blocked on HTTP /libs/* by isBrowserAccessibleLibFile().',
+        fix: 'Expose an HTTP/RPC endpoint from apps/erp-api instead, or extract pure types into an isomorphic lib.',
+      };
+    }
+    if (src.runtime === 'isomorphic') {
+      return {
+        ok: false,
+        rule: 'nulweld/enforce-module-boundaries',
+        code: 'boundary_runtime_mismatch',
+        message: 'Isomorphic library "erp-shared" can only import isomorphic libraries, not node project "billing-node".',
+        resolution: 'Blocked by nulweld lint & audit.',
+        fix: 'Keep libs/erp-shared strictly isomorphic so both browser and Node apps can execute it.',
+      };
+    }
+    return {
+      ok: false,
+      rule: 'nulweld/enforce-module-boundaries',
+      code: 'boundary_tag_constraint',
+      message: 'Projects tagged "scope:erp" (erp-api) can only depend on [scope:erp, scope:shared, scope:framework], not "scope:billing".',
+      resolution: 'Blocked by nulweld.json tag rules.',
+      fix: 'Tag libs/billing-node with "scope:shared" if multiple backend domains should reuse it.',
+    };
+  }
+
+  if (importId === 'ssr-entry') {
+    if (sourceId === 'erp-web') {
+      return {
+        ok: true,
+        rule: 'nulweld/enforce-module-boundaries',
+        code: 'PASS',
+        message: 'Local module inside apps/erp-web.',
+        resolution: 'Same browser application.',
+      };
+    }
+    if (sourceId === 'erp-api') {
+      return {
+        ok: true,
+        rule: 'nulweld/enforce-module-boundaries',
+        code: 'PASS (SSR Bridge)',
+        message: 'Allowed because apps/erp-api/project.json explicitly declares ssr: { project: "erp-web", entry: "apps/erp-web/app.tsx" } and shares scope:erp.',
+        resolution: 'Node 24 SSR loader (@nulweld/server/register) compiles .tsx on the fly; nulweld build AOT-lowers it into dist/server/.',
+      };
+    }
+    return {
+      ok: false,
+      rule: 'nulweld/enforce-module-boundaries',
+      code: 'boundary_lib_to_app',
+      message: `Library "${src.id}" cannot depend on application "erp-web" ("${imp.specifier}").`,
+      resolution: 'Always forbidden by nulweld lint & audit.',
+      fix: 'Invert the dependency: apps import from libs/, never the reverse.',
+    };
+  }
+
+  // app-to-app: ../erp-api/orders.module.ts
+  if (sourceId === 'erp-api') {
+    return {
+      ok: true,
+      rule: 'nulweld/enforce-module-boundaries',
+      code: 'PASS',
+      message: 'Local backend module inside apps/erp-api.',
+      resolution: 'Same Node 24 application.',
+    };
+  }
+  if (src.projectType === 'library') {
+    return {
+      ok: false,
+      rule: 'nulweld/enforce-module-boundaries',
+      code: 'boundary_lib_to_app',
+      message: `Library "${src.id}" cannot depend on application "erp-api" ("${imp.specifier}").`,
+      resolution: 'Always forbidden by nulweld lint & audit.',
+      fix: 'Move shared domain logic into libs/ and import it from both apps.',
+    };
+  }
+  return {
+    ok: false,
+    rule: 'nulweld/enforce-module-boundaries',
+    code: 'boundary_app_to_app',
+    message: `Application "erp-web" cannot import from application "erp-api" ("${imp.specifier}").`,
+    resolution: 'Blocked by nulweld lint & audit.',
+    fix: 'Extract shared DTOs/contracts into libs/erp-shared and import from "@workspace/erp-shared".',
+  };
+}
+
+@Component()
+export class WorkspaceBoundaryMiniDemo extends Component {
+  @Signal() sourceId: WorkspaceSourceId = 'erp-web';
+  @Signal() importId: WorkspaceImportId = 'erp-shared-alias';
+
+  render() {
+    const src = WORKSPACE_SOURCES[this.sourceId];
+    const imp = WORKSPACE_IMPORTS[this.importId];
+    const verdict = evaluateWorkspaceBoundary(this.sourceId, this.importId);
+
+    return (
+      <div class="nw-demo-box">
+        <div class="nw-demo-box-header">
+          <div class="nw-demo-box-title">
+            <NcIcon name="shield" size="16px" status={verdict.ok ? 'success' : 'danger'} />
+            <span>Workspace &amp; Shared Library Boundary Checker (nulweld audit)</span>
+          </div>
+          <NcBadge status={verdict.ok ? 'success' : 'danger'} size="sm">
+            {verdict.code}
+          </NcBadge>
+        </div>
+
+        <div class="nw-form-grid-2">
+          <NcField label="Source Workspace Project">
+            <NcSelect
+              size="sm"
+              value={this.sourceId}
+              options={Object.values(WORKSPACE_SOURCES).map((p) => ({
+                value: p.id,
+                label: p.label,
+              }))}
+              onChange={(v: string) => {
+                this.sourceId = v as WorkspaceSourceId;
+              }}
+            />
+          </NcField>
+
+          <NcField label="Import Statement Under Audit">
+            <NcSelect
+              size="sm"
+              value={this.importId}
+              options={(Object.keys(WORKSPACE_IMPORTS) as WorkspaceImportId[]).map((id) => ({
+                value: id,
+                label: WORKSPACE_IMPORTS[id].specifier,
+              }))}
+              onChange={(v: string) => {
+                this.importId = v as WorkspaceImportId;
+              }}
+            />
+          </NcField>
+        </div>
+
+        <div class="nw-row">
+          {src.tags.map((tag) => (
+            <NcBadge key={tag} status="info" variant="outline" size="sm">
+              {tag}
+            </NcBadge>
+          ))}
+          {src.ssrEntry ? (
+            <NcBadge status="primary" variant="outline" size="sm">
+              ssr.entry: {src.ssrEntry}
+            </NcBadge>
+          ) : null}
+        </div>
+
+        <CodeBlock
+          compact
+          title={src.file}
+          language="ts"
+          code={imp.label}
+        />
+
+        <NcAlert
+          status={verdict.ok ? 'success' : 'danger'}
+          title={`${verdict.ok ? 'Boundary Passed' : 'Boundary Violation'} · ${verdict.rule}`}
+        >
+          <div class="nw-stack-sm">
+            <div>{verdict.message}</div>
+            <div class="nw-muted">
+              <strong>Resolution:</strong> {verdict.resolution}
+            </div>
+            {verdict.fix ? (
+              <div class="nw-muted">
+                <strong>Recommended fix:</strong> {verdict.fix}
+              </div>
+            ) : null}
+          </div>
+        </NcAlert>
+      </div>
+    );
+  }
+}
+
 export function DocEmbeddedDemo({ demoId }: { demoId: DocDemoId }) {
   switch (demoId) {
     case 'signals-counter':
@@ -1141,6 +1502,8 @@ export function DocEmbeddedDemo({ demoId }: { demoId: DocDemoId }) {
       return <OverlaysMiniDemo />;
     case 'pipeline-simulator':
       return <PipelineSimulatorLab compact />;
+    case 'workspace-boundaries':
+      return <WorkspaceBoundaryMiniDemo />;
     default:
       return null;
   }

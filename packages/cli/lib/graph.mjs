@@ -7,16 +7,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  extractBoundDynamicImportSpecifiers,
-  extractImportSpecifiers,
-  extractRequireSpecifiers,
+  extractAllModuleSpecifiers,
   stripStyleCommentsPreserveStringsAndUrls,
 } from './lexer.mjs';
-import { escapeHtmlAttr, parseHtmlTagAttrs, serializeJsonForScript } from './html.mjs';
-import { toPosix, validateSafeDiskPath, walkFiles } from './utils.mjs';
+import { escapeHtmlAttr, parseHtmlTagAttrs, scanHtmlTags, serializeJsonForScript } from './html.mjs';
+import { isPathInside, toPosix, validateSafeDiskPath, walkFiles } from './utils.mjs';
 import { findOwningProject, resolveWorkspaceLibSpecifier } from './workspace.mjs';
 import { GLYPHS, createStyler, supportsColor } from './terminal.mjs';
-import { transformJsx } from '../tsx-compiler.mjs';
+import { transformJsx, transformJsxDetailed } from '../tsx-compiler.mjs';
 
 const CODE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.tsx', '.jsx']);
 const HTML_EXTENSIONS = new Set(['.html', '.htm']);
@@ -25,25 +23,32 @@ const WALK_IGNORE_DIRS = new Set(['.git', 'node_modules', 'dist', '.nulweld', 'c
 const TOOLING_ONLY_FILES = new Set(['packages/styles/sync-styles.mjs']);
 const TEST_OR_SPEC_FILE_RE = /\.(?:test|spec)\.(?:mjs|js|ts|mts|cjs|tsx|jsx)$/i;
 
-function mapRealPathIntoWorkspace(realPath, workspaceRoot) {
+const GRAPH_INDEX_MAP = new WeakMap();
+
+function normalizeGraphFileKey(filePath) {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function mapRealPathIntoWorkspace(realPath, workspaceRoot, realWorkspaceRoot = null) {
   if (!workspaceRoot || !realPath) return realPath;
   try {
-    const realRoot = fs.realpathSync(workspaceRoot);
-    const rel = path.relative(realRoot, realPath);
-    if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+    const realRoot = realWorkspaceRoot || fs.realpathSync(workspaceRoot);
+    if (isPathInside(realRoot, realPath)) {
+      const rel = path.relative(realRoot, realPath);
       return path.resolve(workspaceRoot, rel);
     }
   } catch {}
   return realPath;
 }
 
-function resolveRelativeDiskTarget(fromFile, spec, workspaceRoot = null) {
+function resolveRelativeDiskTarget(fromFile, spec, workspaceRoot = null, realWorkspaceRoot = null) {
   const base = path.resolve(path.dirname(fromFile), spec);
   const probeFile = (candidate) => {
     try {
       if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
         const real = fs.realpathSync(candidate);
-        return mapRealPathIntoWorkspace(real, workspaceRoot);
+        return mapRealPathIntoWorkspace(real, workspaceRoot, realWorkspaceRoot);
       }
     } catch {}
     return null;
@@ -84,7 +89,7 @@ function resolveRelativeDiskTarget(fromFile, spec, workspaceRoot = null) {
     }
   }
   try {
-    return mapRealPathIntoWorkspace(fs.realpathSync(base), workspaceRoot);
+    return mapRealPathIntoWorkspace(fs.realpathSync(base), workspaceRoot, realWorkspaceRoot);
   } catch {
     return base;
   }
@@ -103,36 +108,72 @@ function resolveOfficialPackageProject(workspace, specifier) {
   return null;
 }
 
-function resolveWebMountTarget(workspace, rawRef) {
+function resolveRegisteredWorkspaceLibFallback(workspace, specifier) {
+  if (!workspace || typeof specifier !== 'string' || !specifier) return null;
+  if (specifier.includes('\0') || specifier.includes('\\')) return null;
+
+  const direct = workspace.libsByImportPath?.[specifier];
+  if (direct && direct.isWorkspaceLib) {
+    return { project: direct, diskPath: direct.entryAbs || direct.rootDir };
+  }
+
+  let best = null;
+  for (const proj of workspace.projectList || []) {
+    if (!proj.isWorkspaceLib || !proj.importPath) continue;
+    const prefix = `${proj.importPath}/`;
+    if (!specifier.startsWith(prefix)) continue;
+    if (!best || proj.importPath.length > best.importPath.length) {
+      best = proj;
+    }
+  }
+  if (!best) return null;
+
+  const sub = specifier.slice(`${best.importPath}/`.length);
+  if (!sub) {
+    return { project: best, diskPath: best.entryAbs || best.rootDir };
+  }
+  const safeSub = validateSafeDiskPath(best.rootDir, path.resolve(best.rootDir, sub));
+  if (!safeSub) return null;
+  return { project: best, diskPath: safeSub };
+}
+
+function resolveWebMountTarget(workspace, rawRef, realWorkspaceRoot = null) {
   if (typeof rawRef !== 'string') return null;
   const clean = rawRef.split(/[?#]/, 1)[0].trim();
-  if (clean.startsWith('/packages/')) {
-    const sub = clean.slice('/packages/'.length);
-    const disk = validateSafeDiskPath(workspace.packagesDir, path.resolve(workspace.packagesDir, sub));
+  const resolveMapped = (mountRoot, sub) => {
+    const disk = validateSafeDiskPath(mountRoot, path.resolve(mountRoot, sub));
     if (!disk) return null;
-    const proj = findOwningProject(workspace, disk);
-    return proj ? { project: proj, diskPath: disk, viaImportPath: true } : null;
+    let canonicalDisk = disk;
+    try {
+      if (fs.existsSync(disk)) {
+        canonicalDisk = mapRealPathIntoWorkspace(
+          fs.realpathSync(disk),
+          workspace.rootDir,
+          realWorkspaceRoot,
+        );
+      }
+    } catch {}
+    const proj = findOwningProject(workspace, canonicalDisk);
+    return proj ? { project: proj, diskPath: canonicalDisk, viaImportPath: true } : null;
+  };
+  if (clean.startsWith('/packages/')) {
+    return resolveMapped(workspace.packagesDir, clean.slice('/packages/'.length));
   }
   if (clean.startsWith('/libs/')) {
-    const sub = clean.slice('/libs/'.length);
-    const disk = validateSafeDiskPath(workspace.libsDir, path.resolve(workspace.libsDir, sub));
-    if (!disk) return null;
-    const proj = findOwningProject(workspace, disk);
-    return proj ? { project: proj, diskPath: disk, viaImportPath: true } : null;
+    return resolveMapped(workspace.libsDir, clean.slice('/libs/'.length));
   }
   return null;
 }
 
 function extractHtmlProjectRefs(html) {
   const refs = [];
-  const stripped = html.replace(/<!--[\s\S]*?-->/g, (block) => block.replace(/[^\n]/g, ' '));
-  const tagRe = /<(?:link|script)\b([^>]*)>/gi;
-  let m;
-  while ((m = tagRe.exec(stripped)) !== null) {
-    const attrs = parseHtmlTagAttrs(m[1]);
-    const ref = attrs.href || attrs.src;
+  for (const tag of scanHtmlTags(html)) {
+    if (tag.isClose) continue;
+    if (tag.name !== 'link' && tag.name !== 'script') continue;
+    const attrs = parseHtmlTagAttrs(tag.rawAttrs);
+    const ref = tag.name === 'link' ? attrs.href : attrs.src;
     if (!ref) continue;
-    const line = stripped.slice(0, m.index).split('\n').length;
+    const line = html.slice(0, tag.start).split('\n').length;
     refs.push({ specifier: ref, line });
   }
   return refs;
@@ -182,28 +223,205 @@ function extractStyleProjectRefs(source) {
   return refs;
 }
 
-/**
- * Builds the static + implicit dependency graph across all projects in `workspace`.
- */
-export function buildProjectGraph(workspace) {
-  const nodes = Object.create(null);
-  const dependencies = Object.create(null); // project -> Set<depProject>
-  const dependents = Object.create(null); // project -> Set<dependentProject>
-  const edges = []; // deduplicated project-level edges
-  const importEdges = []; // detailed file-level import edges (consumed by boundaries.mjs)
+function isIgnoredGraphFile(workspace, project, absFile, ignorePaths) {
+  const resolved = path.resolve(absFile);
+  if (ignorePaths && ignorePaths.size > 0) {
+    for (const ig of ignorePaths) {
+      if (isPathInside(ig, resolved)) {
+        return true;
+      }
+    }
+  }
+  if (!isPathInside(project.rootDir, resolved)) {
+    return true;
+  }
+  const relFromProj = toPosix(path.relative(project.rootDir, resolved));
+  if (!relFromProj) {
+    return true;
+  }
+  for (const seg of relFromProj.split('/')) {
+    if (WALK_IGNORE_DIRS.has(seg)) return true;
+  }
+  if (resolved.endsWith('.d.ts') || resolved.endsWith('.d.mts')) return true;
+  const relFile = toPosix(path.relative(workspace.rootDir, resolved));
+  if (TOOLING_ONLY_FILES.has(relFile) || TEST_OR_SPEC_FILE_RE.test(relFile)) return true;
+  return false;
+}
 
-  for (const project of workspace.projectList) {
-    nodes[project.name] = {
-      name: project.name,
-      projectType: project.projectType,
-      runtime: project.runtime,
-      rootRel: project.rootRel,
-      tags: [...project.tags],
-      importPath: project.importPath,
-      targets: Object.keys(project.targets),
-    };
-    dependencies[project.name] = new Set();
-    dependents[project.name] = new Set();
+function scanProjectFileImportEdges(
+  workspace,
+  project,
+  file,
+  realWorkspaceRoot,
+  { sourceOverride = null, transformedJsxByFile = null } = {},
+) {
+  const relFile = toPosix(path.relative(workspace.rootDir, file));
+  const ext = path.extname(file).toLowerCase();
+  const fileImportEdges = [];
+
+  if (HTML_EXTENSIONS.has(ext) || STYLE_EXTENSIONS.has(ext)) {
+    let assetSource = sourceOverride;
+    if (typeof assetSource !== 'string') {
+      try {
+        assetSource = fs.readFileSync(file, 'utf8');
+      } catch {
+        return fileImportEdges;
+      }
+    }
+    const refs = HTML_EXTENSIONS.has(ext)
+      ? extractHtmlProjectRefs(assetSource)
+      : extractStyleProjectRefs(assetSource);
+    for (const r of refs) {
+      const spec = r.specifier;
+      const cleanSpec = typeof spec === 'string' ? spec.split(/[?#]/, 1)[0].trim() : '';
+      if (!cleanSpec) continue;
+      let targetProject = null;
+      let resolvedPath = null;
+      let viaImportPath = false;
+
+      const mountHit = resolveWebMountTarget(workspace, cleanSpec, realWorkspaceRoot);
+      if (mountHit) {
+        targetProject = mountHit.project;
+        resolvedPath = mountHit.diskPath;
+        viaImportPath = mountHit.viaImportPath;
+      } else if (cleanSpec.startsWith('./') || cleanSpec.startsWith('../')) {
+        resolvedPath = resolveRelativeDiskTarget(file, cleanSpec, workspace.rootDir, realWorkspaceRoot);
+        targetProject = findOwningProject(workspace, resolvedPath);
+      } else {
+        const libHit =
+          resolveWorkspaceLibSpecifier(workspace, cleanSpec) ||
+          resolveRegisteredWorkspaceLibFallback(workspace, cleanSpec);
+        if (libHit) {
+          targetProject = libHit.project;
+          resolvedPath = libHit.diskPath;
+          viaImportPath = true;
+        } else {
+          const official = resolveOfficialPackageProject(workspace, cleanSpec);
+          if (official) {
+            targetProject = official;
+            resolvedPath = official.entryAbs || official.rootDir;
+            viaImportPath = true;
+          }
+        }
+      }
+
+      if (!targetProject || targetProject.name === project.name) continue;
+      fileImportEdges.push({
+        source: project.name,
+        target: targetProject.name,
+        file: relFile,
+        line: r.line,
+        specifier: spec,
+        resolvedPath,
+        viaImportPath,
+        typeOnly: false,
+        kind: 'static',
+      });
+    }
+    return fileImportEdges;
+  }
+
+  if (!CODE_EXTENSIONS.has(ext)) return fileImportEdges;
+
+  let source = sourceOverride;
+  if (typeof source !== 'string') {
+    try {
+      source = fs.readFileSync(file, 'utf8');
+    } catch {
+      return fileImportEdges;
+    }
+  }
+
+  let scanSource = source;
+  if (ext === '.tsx' || ext === '.jsx') {
+    try {
+      if (transformedJsxByFile) {
+        const detailed = transformJsxDetailed(source, { filename: file });
+        transformedJsxByFile.set(normalizeGraphFileKey(file), { source, detailed });
+        scanSource = detailed.code;
+      } else {
+        scanSource = transformJsx(source, { filename: file });
+      }
+    } catch {
+      scanSource = source;
+    }
+  }
+
+  const specs = extractAllModuleSpecifiers(scanSource);
+
+  for (const s of specs) {
+    const rawSpec = s.specifier;
+    if (!rawSpec || rawSpec.startsWith('node:')) continue;
+    const cleanSpec = rawSpec.split(/[?#]/, 1)[0].trim();
+    if (!cleanSpec || cleanSpec.startsWith('node:')) continue;
+    const normSpec =
+      cleanSpec === '.' || cleanSpec === '..' || /^[.]{1,2}[\\/]/.test(cleanSpec)
+        ? cleanSpec.replace(/\\/g, '/')
+        : cleanSpec;
+
+    let targetProject = null;
+    let resolvedPath = null;
+    let viaImportPath = false;
+
+    const mountHit = resolveWebMountTarget(workspace, normSpec, realWorkspaceRoot);
+    if (mountHit) {
+      targetProject = mountHit.project;
+      resolvedPath = mountHit.diskPath;
+      viaImportPath = mountHit.viaImportPath;
+    } else if (
+      normSpec === '.' ||
+      normSpec === '..' ||
+      normSpec.startsWith('./') ||
+      normSpec.startsWith('../')
+    ) {
+      resolvedPath = resolveRelativeDiskTarget(file, normSpec, workspace.rootDir, realWorkspaceRoot);
+      targetProject = findOwningProject(workspace, resolvedPath);
+    } else {
+      const libHit =
+        resolveWorkspaceLibSpecifier(workspace, normSpec) ||
+        resolveRegisteredWorkspaceLibFallback(workspace, normSpec);
+      if (libHit) {
+        targetProject = libHit.project;
+        resolvedPath = libHit.diskPath;
+        viaImportPath = true;
+      } else {
+        const official = resolveOfficialPackageProject(workspace, normSpec);
+        if (official) {
+          targetProject = official;
+          resolvedPath = official.entryAbs || official.rootDir;
+          viaImportPath = true;
+        }
+      }
+    }
+
+    if (!targetProject || targetProject.name === project.name) continue;
+
+    const edgeType = s.typeOnly ? 'type' : s.kind === 'dynamic' ? 'dynamic' : 'static';
+    fileImportEdges.push({
+      source: project.name,
+      target: targetProject.name,
+      file: relFile,
+      line: s.line,
+      specifier: rawSpec,
+      resolvedPath,
+      viaImportPath,
+      typeOnly: Boolean(s.typeOnly),
+      kind: edgeType,
+    });
+  }
+
+  return fileImportEdges;
+}
+
+function materializeGraphFromIndex(nodes, fileEdgesByPath, implicitProjectEdges) {
+  const dependencies = Object.create(null);
+  const dependents = Object.create(null);
+  const edges = [];
+  const importEdges = [];
+
+  for (const name of Object.keys(nodes)) {
+    dependencies[name] = new Set();
+    dependents[name] = new Set();
   }
 
   const edgeKeys = new Set();
@@ -219,6 +437,49 @@ export function buildProjectGraph(workspace) {
     }
   }
 
+  for (const entry of fileEdgesByPath.values()) {
+    for (const ie of entry.importEdges) {
+      importEdges.push(ie);
+      addProjectEdge(ie.source, ie.target, ie.kind);
+    }
+  }
+  for (const imp of implicitProjectEdges) {
+    addProjectEdge(imp.source, imp.target, imp.type);
+  }
+
+  edges.sort((a, b) =>
+    a.source.localeCompare(b.source) || a.target.localeCompare(b.target) || a.type.localeCompare(b.type)
+  );
+
+  return { dependencies, dependents, edges, importEdges };
+}
+
+/**
+ * Builds the static + implicit dependency graph across all projects in `workspace`.
+ */
+export function buildProjectGraph(workspace) {
+  const nodes = Object.create(null);
+  const fileEdgesByPath = new Map();
+  const implicitProjectEdges = [];
+  let realWorkspaceRoot = null;
+  try {
+    realWorkspaceRoot = fs.realpathSync(workspace.rootDir);
+  } catch {
+    realWorkspaceRoot = path.resolve(workspace.rootDir);
+  }
+
+  for (const project of workspace.projectList) {
+    nodes[project.name] = {
+      name: project.name,
+      projectType: project.projectType,
+      runtime: project.runtime,
+      rootRel: project.rootRel,
+      tags: [...project.tags],
+      importPath: project.importPath,
+      targets: Object.keys(project.targets),
+    };
+  }
+
   // 1. Static / dynamic source import analysis (+ HTML/CSS asset links into `/packages/*` & `/libs/*`)
   const ignorePaths = workspace.distDir ? new Set([path.resolve(workspace.distDir)]) : new Set();
   for (const project of workspace.projectList) {
@@ -228,147 +489,16 @@ export function buildProjectGraph(workspace) {
       const relFile = toPosix(path.relative(workspace.rootDir, file));
       if (TOOLING_ONLY_FILES.has(relFile) || TEST_OR_SPEC_FILE_RE.test(relFile)) continue;
       const ext = path.extname(file).toLowerCase();
-
-      if (HTML_EXTENSIONS.has(ext) || STYLE_EXTENSIONS.has(ext)) {
-        let assetSource;
-        try {
-          assetSource = fs.readFileSync(file, 'utf8');
-        } catch {
-          continue;
-        }
-        const refs = HTML_EXTENSIONS.has(ext)
-          ? extractHtmlProjectRefs(assetSource)
-          : extractStyleProjectRefs(assetSource);
-        for (const r of refs) {
-          const spec = r.specifier;
-          let targetProject = null;
-          let resolvedPath = null;
-          let viaImportPath = false;
-
-          const mountHit = resolveWebMountTarget(workspace, spec);
-          if (mountHit) {
-            targetProject = mountHit.project;
-            resolvedPath = mountHit.diskPath;
-            viaImportPath = mountHit.viaImportPath;
-          } else if (spec.startsWith('./') || spec.startsWith('../')) {
-            resolvedPath = resolveRelativeDiskTarget(file, spec, workspace.rootDir);
-            targetProject = findOwningProject(workspace, resolvedPath);
-          } else {
-            const libHit = resolveWorkspaceLibSpecifier(workspace, spec);
-            if (libHit) {
-              targetProject = libHit.project;
-              resolvedPath = libHit.diskPath;
-              viaImportPath = true;
-            } else {
-              const official = resolveOfficialPackageProject(workspace, spec);
-              if (official) {
-                targetProject = official;
-                resolvedPath = official.entryAbs || official.rootDir;
-                viaImportPath = true;
-              }
-            }
-          }
-
-          if (!targetProject || targetProject.name === project.name) continue;
-          importEdges.push({
-            source: project.name,
-            target: targetProject.name,
-            file: relFile,
-            line: r.line,
-            specifier: spec,
-            resolvedPath,
-            viaImportPath,
-            typeOnly: false,
-            kind: 'static',
-          });
-          addProjectEdge(project.name, targetProject.name, 'static');
-        }
+      if (!HTML_EXTENSIONS.has(ext) && !STYLE_EXTENSIONS.has(ext) && !CODE_EXTENSIONS.has(ext)) {
         continue;
       }
 
-      if (!CODE_EXTENSIONS.has(ext)) continue;
-
-      let source;
-      try {
-        source = fs.readFileSync(file, 'utf8');
-      } catch {
-        continue;
-      }
-
-      let scanSource = source;
-      if (ext === '.tsx' || ext === '.jsx') {
-        try {
-          scanSource = transformJsx(source, { filename: file });
-        } catch {
-          scanSource = source;
-        }
-      }
-
-      const specs = [
-        ...extractImportSpecifiers(scanSource),
-        ...extractRequireSpecifiers(scanSource),
-        ...extractBoundDynamicImportSpecifiers(scanSource),
-      ];
-
-      for (const s of specs) {
-        const rawSpec = s.specifier;
-        if (!rawSpec || rawSpec.startsWith('node:')) continue;
-        const cleanSpec = rawSpec.split(/[?#]/, 1)[0].trim();
-        if (!cleanSpec || cleanSpec.startsWith('node:')) continue;
-        const normSpec =
-          cleanSpec === '.' || cleanSpec === '..' || /^[.]{1,2}[\\/]/.test(cleanSpec)
-            ? cleanSpec.replace(/\\/g, '/')
-            : cleanSpec;
-
-        let targetProject = null;
-        let resolvedPath = null;
-        let viaImportPath = false;
-
-        const mountHit = resolveWebMountTarget(workspace, normSpec);
-        if (mountHit) {
-          targetProject = mountHit.project;
-          resolvedPath = mountHit.diskPath;
-          viaImportPath = mountHit.viaImportPath;
-        } else if (
-          normSpec === '.' ||
-          normSpec === '..' ||
-          normSpec.startsWith('./') ||
-          normSpec.startsWith('../')
-        ) {
-          resolvedPath = resolveRelativeDiskTarget(file, normSpec, workspace.rootDir);
-          targetProject = findOwningProject(workspace, resolvedPath);
-        } else {
-          const libHit = resolveWorkspaceLibSpecifier(workspace, normSpec);
-          if (libHit) {
-            targetProject = libHit.project;
-            resolvedPath = libHit.diskPath;
-            viaImportPath = true;
-          } else {
-            const official = resolveOfficialPackageProject(workspace, normSpec);
-            if (official) {
-              targetProject = official;
-              resolvedPath = official.entryAbs || official.rootDir;
-              viaImportPath = true;
-            }
-          }
-        }
-
-        if (!targetProject || targetProject.name === project.name) continue;
-
-        const edgeType = s.typeOnly ? 'type' : s.kind === 'dynamic' ? 'dynamic' : 'static';
-        importEdges.push({
-          source: project.name,
-          target: targetProject.name,
-          file: relFile,
-          line: s.line,
-          specifier: rawSpec,
-          resolvedPath,
-          viaImportPath,
-          typeOnly: Boolean(s.typeOnly),
-          kind: edgeType,
+      const fileImportEdges = scanProjectFileImportEdges(workspace, project, file, realWorkspaceRoot);
+      if (fileImportEdges.length > 0) {
+        fileEdgesByPath.set(normalizeGraphFileKey(file), {
+          projectName: project.name,
+          importEdges: fileImportEdges,
         });
-
-        addProjectEdge(project.name, targetProject.name, edgeType);
       }
     }
 
@@ -376,31 +506,137 @@ export function buildProjectGraph(workspace) {
     //    Note: `dev.options.apiProject` is a dev-server proxy link only, not a build-time dependency,
     //    keeping full-stack graphs (`api -> web -> shared`) strictly acyclic.
     for (const dep of project.implicitDependencies || []) {
-      addProjectEdge(project.name, dep, 'implicit');
+      implicitProjectEdges.push({ source: project.name, target: dep, type: 'implicit' });
     }
     if (project.ssr?.project) {
-      addProjectEdge(project.name, project.ssr.project, 'implicit-ssr');
+      implicitProjectEdges.push({ source: project.name, target: project.ssr.project, type: 'implicit-ssr' });
     }
     const buildClient = project.targets?.build?.options?.clientProject;
     if (typeof buildClient === 'string' && buildClient) {
-      addProjectEdge(project.name, buildClient, 'implicit-client');
+      implicitProjectEdges.push({ source: project.name, target: buildClient, type: 'implicit-client' });
     }
     const buildApi = project.targets?.build?.options?.apiProject;
     if (typeof buildApi === 'string' && buildApi) {
-      addProjectEdge(project.name, buildApi, 'implicit-api');
+      implicitProjectEdges.push({ source: project.name, target: buildApi, type: 'implicit-api' });
     }
   }
 
-  edges.sort((a, b) =>
-    a.source.localeCompare(b.source) || a.target.localeCompare(b.target) || a.type.localeCompare(b.type)
-  );
-
-  return {
+  const materialized = materializeGraphFromIndex(nodes, fileEdgesByPath, implicitProjectEdges);
+  const graph = {
     nodes,
-    dependencies,
-    dependents,
-    edges,
-    importEdges,
+    dependencies: materialized.dependencies,
+    dependents: materialized.dependents,
+    edges: materialized.edges,
+    importEdges: materialized.importEdges,
+  };
+
+  GRAPH_INDEX_MAP.set(graph, {
+    realWorkspaceRoot,
+    ignorePaths,
+    fileEdgesByPath,
+    implicitProjectEdges,
+  });
+
+  return graph;
+}
+
+/**
+ * Incrementally updates an existing `ProjectGraph` for a small set of changed/deleted files
+ * without rescanning untouched workspace projects. Falls back to a full rebuild if the graph
+ * lacks an index (e.g. first build or manifest change).
+ */
+export function updateProjectGraphForFiles(
+  workspace,
+  graph,
+  absFiles,
+  { sourceByFile = null, transformedJsxByFile = null } = {},
+) {
+  const index = graph ? GRAPH_INDEX_MAP.get(graph) : null;
+  if (!workspace?.isWorkspace || !graph || !index) {
+    const rebuilt = buildProjectGraph(workspace);
+    return { graph: rebuilt, updatedFiles: absFiles?.length || 0, edgesChanged: true };
+  }
+  if (!Array.isArray(absFiles) || absFiles.length === 0) {
+    return { graph, updatedFiles: 0, edgesChanged: false };
+  }
+
+  const prevEdgeSig = graph.edges.map((e) => `${e.source}->${e.target}:${e.type}`).join('|');
+  let touchedAny = false;
+
+  for (const rawFile of absFiles) {
+    if (!rawFile) continue;
+    const absFile = path.resolve(rawFile);
+    const key = normalizeGraphFileKey(absFile);
+    const ext = path.extname(absFile).toLowerCase();
+    const owner = findOwningProject(workspace, absFile);
+
+    const isScannableExt = HTML_EXTENSIONS.has(ext) || STYLE_EXTENSIONS.has(ext) || CODE_EXTENSIONS.has(ext);
+    let existsAsFile = false;
+    if (owner && isScannableExt && !isIgnoredGraphFile(workspace, owner, absFile, index.ignorePaths)) {
+      try {
+        existsAsFile = fs.existsSync(absFile) && fs.statSync(absFile).isFile();
+      } catch {
+        existsAsFile = false;
+      }
+    }
+
+    if (!existsAsFile) {
+      if (index.fileEdgesByPath.delete(key)) {
+        touchedAny = true;
+      }
+      let existsAsDir = false;
+      try {
+        existsAsDir = fs.existsSync(absFile) && fs.statSync(absFile).isDirectory();
+      } catch {
+        existsAsDir = false;
+      }
+      if (!existsAsDir && path.dirname(absFile) !== absFile) {
+        const dirPrefix = key.endsWith(path.sep) ? key : `${key}${path.sep}`;
+        for (const cachedKey of [...index.fileEdgesByPath.keys()]) {
+          if (cachedKey.startsWith(dirPrefix)) {
+            index.fileEdgesByPath.delete(cachedKey);
+            touchedAny = true;
+          }
+        }
+      }
+      continue;
+    }
+
+    const sourceOverride = sourceByFile?.get(key) ?? null;
+    const nextEdges = scanProjectFileImportEdges(workspace, owner, absFile, index.realWorkspaceRoot, {
+      sourceOverride,
+      transformedJsxByFile,
+    });
+    if (nextEdges.length > 0) {
+      index.fileEdgesByPath.set(key, {
+        projectName: owner.name,
+        importEdges: nextEdges,
+      });
+      touchedAny = true;
+    } else if (index.fileEdgesByPath.delete(key)) {
+      touchedAny = true;
+    }
+  }
+
+  if (!touchedAny) {
+    return { graph, updatedFiles: 0, edgesChanged: false };
+  }
+
+  const materialized = materializeGraphFromIndex(
+    graph.nodes,
+    index.fileEdgesByPath,
+    index.implicitProjectEdges,
+  );
+  graph.dependencies = materialized.dependencies;
+  graph.dependents = materialized.dependents;
+  graph.edges = materialized.edges;
+  graph.importEdges = materialized.importEdges;
+
+  const nextEdgeSig = graph.edges.map((e) => `${e.source}->${e.target}:${e.type}`).join('|');
+  return {
+    graph,
+    updatedFiles: absFiles.length,
+    edgesChanged: nextEdgeSig !== prevEdgeSig,
   };
 }
 
@@ -549,12 +785,21 @@ export function formatProjectGraph(graph, format = 'text', { colors } = {}) {
   }
 
   if (fmt === 'mermaid') {
+    const MERMAID_RESERVED_IDS = new Set([
+      'end', 'subgraph', 'click', 'style', 'class', 'classdef', 'default', 'direction', 'graph', 'flowchart',
+    ]);
+    const toMermaidBaseId = (raw) => {
+      let baseId = String(raw ?? '').replace(/[^a-zA-Z0-9_]/g, '_');
+      if (!baseId || !/^[a-zA-Z_]/.test(baseId) || MERMAID_RESERVED_IDS.has(baseId.toLowerCase())) {
+        baseId = `p_${baseId}`;
+      }
+      return baseId;
+    };
     const lines = ['flowchart LR'];
     const idByName = new Map();
     const usedIds = new Set();
     for (const name of names) {
-      let baseId = name.replace(/[^a-zA-Z0-9_]/g, '_');
-      if (!/^[a-zA-Z_]/.test(baseId)) baseId = `p_${baseId}`;
+      const baseId = toMermaidBaseId(name);
       let safeId = baseId;
       let suffix = 2;
       while (usedIds.has(safeId)) {
@@ -563,14 +808,18 @@ export function formatProjectGraph(graph, format = 'text', { colors } = {}) {
       usedIds.add(safeId);
       idByName.set(name, safeId);
       const node = graph.nodes[name];
-      const label = `${name} (${node.projectType}, ${node.runtime})`;
-      lines.push(`  ${safeId}["${label.replace(/"/g, "'")}"]`);
+      const label = `${name} (${node.projectType}, ${node.runtime})`
+        .replace(/[\r\n]/g, '')
+        .replace(/"/g, "'");
+      lines.push(`  ${safeId}["${label}"]`);
     }
     for (const edge of graph.edges) {
-      const fromId = idByName.get(edge.source) || edge.source.replace(/[^a-zA-Z0-9_]/g, '_');
-      const toId = idByName.get(edge.target) || edge.target.replace(/[^a-zA-Z0-9_]/g, '_');
-      const arrow = edge.type.startsWith('implicit') ? '-.->' : '-->';
-      lines.push(`  ${fromId} ${arrow}|${edge.type}| ${toId}`);
+      const fromId = idByName.get(edge.source) || toMermaidBaseId(edge.source);
+      const toId = idByName.get(edge.target) || toMermaidBaseId(edge.target);
+      const rawType = String(edge.type ?? '');
+      const arrow = rawType.startsWith('implicit') ? '-.->' : '-->';
+      const safeEdgeType = rawType.replace(/[|\r\n]/g, '_');
+      lines.push(`  ${fromId} ${arrow}|${safeEdgeType}| ${toId}`);
     }
     return lines.join('\n') + '\n';
   }

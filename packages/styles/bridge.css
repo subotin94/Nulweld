@@ -1597,4 +1597,180 @@
     gap: var(--spacing-sm);
     margin-top: var(--spacing-xs);
   }
+
+  /* ── Enhanced Component Motion & Shimmer (reduced-motion safe) ────────── */
+  @keyframes nc-overlay-backdrop-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes nc-dialog-pop-in {
+    from {
+      opacity: 0;
+      transform: scale(0.92) translateY(-18px);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1) translateY(0);
+    }
+  }
+
+  @keyframes nc-drawer-in-right {
+    from {
+      opacity: 0.35;
+      transform: translateX(100%);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+
+  @keyframes nc-drawer-in-left {
+    from {
+      opacity: 0.35;
+      transform: translateX(-100%);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+
+  @keyframes nc-drawer-in-top {
+    from {
+      opacity: 0.35;
+      transform: translateY(-100%);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes nc-drawer-in-bottom {
+    from {
+      opacity: 0.35;
+      transform: translateY(100%);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes nc-popover-pop-in {
+    from {
+      opacity: 0;
+      scale: 0.92;
+      translate: 0 -6px;
+    }
+    to {
+      opacity: 1;
+      scale: 1;
+      translate: 0 0;
+    }
+  }
+
+  @keyframes nc-dropdown-pop-in {
+    from {
+      opacity: 0;
+      transform: translateY(-8px) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  @keyframes nc-tooltip-pop-in {
+    from {
+      opacity: 0;
+      transform: scale(0.9) translateY(4px);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1) translateY(0);
+    }
+  }
+
+  @keyframes nc-toast-glide-in {
+    from {
+      opacity: 0;
+      transform: translateX(3rem) scale(0.95);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0) scale(1);
+    }
+  }
+
+  @keyframes nc-skeleton-shimmer {
+    0% {
+      background-position: 100% 0;
+    }
+    100% {
+      background-position: -100% 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    dialog.nc-dialog-native::backdrop,
+    dialog.nc-drawer-native::backdrop {
+      animation: nc-overlay-backdrop-in 220ms ease-out both;
+    }
+
+    .nc-dialog {
+      animation: nc-dialog-pop-in 280ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+    }
+
+    dialog.nc-drawer-right .nc-drawer-panel {
+      animation: nc-drawer-in-right 320ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+    }
+
+    dialog.nc-drawer-left .nc-drawer-panel {
+      animation: nc-drawer-in-left 320ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+    }
+
+    dialog.nc-drawer-top .nc-drawer-panel {
+      animation: nc-drawer-in-top 320ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+    }
+
+    dialog.nc-drawer-bottom .nc-drawer-panel {
+      animation: nc-drawer-in-bottom 320ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+    }
+
+    .nc-popover-panel {
+      animation: nc-popover-pop-in 220ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+    }
+
+    .nc-menu-panel,
+    .nc-select-overlay-panel,
+    .nc-datepicker-overlay-panel {
+      animation: nc-dropdown-pop-in 200ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+    }
+
+    .nc-tooltip-bubble {
+      animation: nc-tooltip-pop-in 180ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+    }
+
+    .nc-toast-wrapper {
+      animation: nc-toast-glide-in 320ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+    }
+
+    .nc-skeleton-animated {
+      background-image: linear-gradient(
+        105deg,
+        var(--background-basic-color-3) 25%,
+        color-mix(in srgb, var(--color-primary-default) 16%, var(--background-basic-color-1)) 50%,
+        var(--background-basic-color-3) 75%
+      );
+      background-size: 200% 100%;
+      animation: nc-skeleton-shimmer 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+  }
 }

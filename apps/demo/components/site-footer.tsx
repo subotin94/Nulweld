@@ -31,25 +31,28 @@ export function SiteFooter() {
           <div class="nw-footer-col">
             <div class="nw-footer-heading">{t('FOOTER.COL_DOCS')}</div>
             <Link to="/docs/getting-started" class="nw-footer-link">Getting Started</Link>
-            <Link to="/docs/core-signals" class="nw-footer-link">Core Signals &amp; Primitives</Link>
+            <Link to="/docs/workspace-monorepo" class="nw-footer-link">Workspace &amp; Monorepo</Link>
+            <Link to="/docs/shared-libs-boundaries" class="nw-footer-link">Shared Libs &amp; Boundaries</Link>
+            <Link to="/docs/server-kernel" class="nw-footer-link">Backend Server &amp; Standalone API</Link>
             <Link to="/docs/backend-services-di" class="nw-footer-link">Backend Services &amp; Scopes</Link>
-            <Link to="/docs/middleware-guards-pipeline" class="nw-footer-link">Middleware &amp; Custom Guards</Link>
             <Link to="/docs/orm-database" class="nw-footer-link">Data Mapper ORM</Link>
           </div>
 
           <div class="nw-footer-col">
             <div class="nw-footer-heading">{t('FOOTER.COL_EXPLORE')}</div>
+            <Link to="/docs/core-signals" class="nw-footer-link">Core Signals &amp; Primitives</Link>
+            <Link to="/docs/fullstack-ssr-architecture" class="nw-footer-link">Full-Stack &amp; Single-Port SSR</Link>
             <Link to="/components" class="nw-footer-link">All 38 UI Components</Link>
-            <Link to="/components/drawer" class="nw-footer-link">NcDrawer &amp; NcPopover</Link>
-            <Link to="/components/stepper" class="nw-footer-link">NcStepper &amp; NcBreadcrumb</Link>
             <Link to="/playground?tab=signals" class="nw-footer-link">Signals DAG Lab</Link>
             <Link to="/playground?tab=pipeline" class="nw-footer-link">Pipeline &amp; Guards Lab</Link>
+            <Link to="/playground?tab=architecture" class="nw-footer-link">Architecture &amp; Boundaries Lab</Link>
           </div>
 
           <div class="nw-footer-col">
             <div class="nw-footer-heading">{t('FOOTER.COL_STACK')}</div>
+            <Link to="/docs/middleware-guards-pipeline" class="nw-footer-link">Middleware &amp; Custom Guards</Link>
+            <Link to="/docs/cli-deployment" class="nw-footer-link">CLI &amp; Production Builds</Link>
             <Link to="/docs/ai-mcp-workflows" class="nw-footer-link">AI &amp; Built-In MCP Server</Link>
-            <Link to="/playground?tab=tokens" class="nw-footer-link">775-Token Theme Explorer</Link>
             <a href="/llms.txt" class="nw-footer-link">llms.txt (Agent Index)</a>
             <a href="/llms-full.txt" class="nw-footer-link">llms-full.txt (Full Manual)</a>
             {showSitemap ? <a href="/sitemap.xml" class="nw-footer-link">sitemap.xml</a> : null}

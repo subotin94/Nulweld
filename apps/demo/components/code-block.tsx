@@ -64,8 +64,8 @@ export function tokenizeCode(source: string, lang: CodeLanguage): CodeToken[] {
     const ch = source[i];
     const next = i + 1 < n ? source[i + 1] : '';
 
-    // Line comments
-    if ((lang === 'bash' && ch === '#') || (lang !== 'bash' && lang !== 'json' && ch === '/' && next === '/')) {
+    // Line comments (including JSONC // comments)
+    if ((lang === 'bash' && ch === '#') || (lang !== 'bash' && ch === '/' && next === '/')) {
       const start = i;
       while (i < n && source[i] !== '\n') i++;
       push('cmt', source.slice(start, i));

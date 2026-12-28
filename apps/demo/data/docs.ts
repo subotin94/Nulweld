@@ -1,4 +1,4 @@
-export type DocCategory = 'Start' | 'Frontend' | 'Full-Stack' | 'Operations';
+export type DocCategory = 'Start' | 'Workspace' | 'Frontend' | 'Backend' | 'Full-Stack' | 'Operations';
 
 export type DocDemoId =
   | 'signals-counter'
@@ -7,7 +7,8 @@ export type DocDemoId =
   | 'schema-dto'
   | 'i18n-intl'
   | 'ui-overlays'
-  | 'pipeline-simulator';
+  | 'pipeline-simulator'
+  | 'workspace-boundaries';
 
 export interface DocCodeBlock {
   readonly title: string;
@@ -48,7 +49,14 @@ export interface DocArticle {
   readonly sections: readonly DocSection[];
 }
 
-export const DOC_CATEGORIES: readonly DocCategory[] = ['Start', 'Frontend', 'Full-Stack', 'Operations'];
+export const DOC_CATEGORIES: readonly DocCategory[] = [
+  'Start',
+  'Workspace',
+  'Frontend',
+  'Backend',
+  'Full-Stack',
+  'Operations',
+];
 
 export const DOC_ARTICLES: readonly DocArticle[] = [
   // =========================================================================
@@ -59,7 +67,7 @@ export const DOC_ARTICLES: readonly DocArticle[] = [
     category: 'Start',
     title: 'Getting Started',
     summary:
-      'Scaffold a zero-dependency frontend or full-stack workspace in seconds with native browser Import Maps, on-the-fly TSX & SCSS compilation, and Node 24+.',
+      'Scaffold a zero-dependency frontend, standalone backend, or full-stack workspace in seconds with apps/ + libs/, native browser Import Maps, on-the-fly TSX & SCSS compilation, and Node 24+.',
     icon: 'zap',
     badge: 'Quickstart',
     playgroundTab: 'architecture',
@@ -79,26 +87,54 @@ export const DOC_ARTICLES: readonly DocArticle[] = [
       },
       {
         id: 'scaffold',
-        heading: 'Create a New Workspace',
+        heading: 'Create a Workspace (Frontend, Backend, Full-Stack or Empty)',
         paragraphs: [
-          'Use the built-in zero-dependency CLI scaffolder to bootstrap an `apps/` + `libs/` workspace with either a static TSX + SCSS frontend app, a Node 24 API backend, or a complete full-stack application with SQLite ORM, NestJS-style controllers, DevTools, and shared DTOs.',
+          'Every Nulweld project is workspace-first (`apps/` + `libs/` + `nulweld.json`). Choose the starting preset that fits your architecture — a static TSX frontend, a standalone Node 24 API backend, a full-stack app with shared DTOs and SSR, or an empty monorepo ready for `nulweld g app` and `nulweld g lib`.',
+        ],
+        apiTable: [
+          {
+            api: '--preset frontend',
+            signature: 'apps/<name> (browser)',
+            notes: 'TSX + Signals + Nulweld Components + SCSS tokens with zero backend process.',
+          },
+          {
+            api: '--preset backend',
+            signature: 'apps/<name> (node)',
+            notes: 'Standalone @nulweld/server + @nulweld/orm SQLite API, Health, DevTools, and socketless tests.',
+          },
+          {
+            api: '--preset fullstack',
+            signature: 'apps/<name>-web + apps/<name>-api + libs/<name>-shared',
+            notes: 'End-to-end monorepo with --render ssr|spa|api-only, shared @<scope>/<name>-shared DTOs, and dev proxying.',
+          },
+          {
+            api: '--preset empty',
+            signature: 'apps/ + libs/ + nulweld.json',
+            notes: 'Minimal workspace shell ready for custom apps and shared libraries via nulweld generate.',
+          },
         ],
         code: {
           title: 'Terminal',
           language: 'bash',
-          source: `# Scaffold a zero-dep frontend workspace (TSX + Signals + Nulweld UI)
-npx nulweld init my-app --preset frontend
+          source: `# 1. Standalone Node 24 Backend API (Server + ORM + DevTools + Tests)
+npx nulweld init my-api --preset backend
 
-# Or scaffold a complete full-stack workspace (Server + ORM + Shared DTO + Web)
+# 2. Frontend-only Workspace (TSX + Signals + 38 Nulweld Components)
+npx nulweld init my-web --preset frontend
+
+# 3. Full-Stack Workspace (apps/my-saas-web + apps/my-saas-api + libs/my-saas-shared + Runtime SSR)
 npx nulweld init my-saas --preset fullstack --render ssr
 
-# Generate a full-stack vertical slice (DTO + @Entity + Service + Controller + Test)
-npx nulweld g resource invoices --project api
+# 4. Grow your workspace with apps, shared libs, and full-stack CRUD resources
+npx nulweld g lib domain-shared --runtime isomorphic
+npx nulweld g app billing-api --type backend
+npx nulweld g resource invoices --project billing-api
 
 # Inside this monorepo, start immediately with zero npm install:
-npm start                 # Flagship docs & 38-component showcase on :4200
-npm run start:fullstack   # Full-stack ERP demo (:4200) + API/WS proxy (:3000)
-npm run dev:all           # Multi-app workspace dev watcher (all apps + shared libs)`,
+npm start                                           # Official docs & 38-component showcase (:4200)
+node packages/cli/nulweld.mjs server erp-api --watch # Standalone Node 24 ERP API (:3000)
+npm run start:fullstack                             # Full-stack ERP web (:4200) + API/WS proxy (:3000)
+npm run dev:all                                     # Multi-app workspace watcher (all apps + shared libs)`,
         },
       },
       {
@@ -108,7 +144,7 @@ npm run dev:all           # Multi-app workspace dev watcher (all apps + shared l
           'Browser applications resolve bare `@nulweld/*` and `@workspace/*` specifiers using a standard `<script type="importmap">` declared in `nulweld.json` and `index.html`. Plugins attach cleanly to `createApp()` via Symbol DI tokens.',
         ],
         code: {
-          title: 'app.tsx',
+          title: 'apps/web/app.tsx',
           language: 'tsx',
           source: `import { Component, createApp } from '@nulweld/web';
 import { createRouter, RouterView } from '@nulweld/router';
@@ -135,6 +171,325 @@ createApp(App)
   .mount('#app');`,
         },
         demoId: 'ui-overlays',
+      },
+    ],
+  },
+
+  // =========================================================================
+  // 2. Workspace & Monorepo Architecture
+  // =========================================================================
+  {
+    slug: 'workspace-monorepo',
+    category: 'Workspace',
+    title: 'Workspace & Monorepo Architecture',
+    summary:
+      'Organize multiple frontend apps, Node 24 backends, and shared libraries in one Nx-class zero-dependency repository with nulweld.json, project.json manifests, generators, .nulweld/cache, affected tasks, and multi-app dev --all.',
+    icon: 'layers',
+    badge: 'Workspace CLI',
+    playgroundTab: 'architecture',
+    sections: [
+      {
+        id: 'workspace-layout',
+        heading: 'Workspace-First apps/ + libs/ Layout & nulweld.json',
+        paragraphs: [
+          'Nulweld treats workspaces as a first-class primitive — no third-party Nx, Turborepo, or Lerna install required. A root `nulweld.json` configures directory layout (`apps/`, `libs/`, `packages/`, `dist/`), your workspace import scope (`scope: "workspace"` -> `@workspace/*`), content-addressed caching, git `affected` defaults, and module boundary rules.',
+          'Each application under `apps/*` and each shared library under `libs/*` declares a small `project.json` manifest describing its `projectType` (`application` or `library`), `runtime` (`browser`, `node`, or `isomorphic`), tags, and targets.',
+        ],
+        code: {
+          title: 'nulweld.json',
+          language: 'json',
+          source: `{
+  "name": "acme-platform",
+  "version": "0.1.0",
+  "imports": {
+    "@nulweld/web": "/packages/core/index.js",
+    "@nulweld/router": "/packages/router/index.js",
+    "@nulweld/http": "/packages/http/index.js",
+    "@nulweld/schema": "/packages/schema/index.js",
+    "@nulweld/components": "/packages/components/index.js",
+    "@nulweld/styles/": "/packages/styles/"
+  },
+  "workspace": {
+    "version": 1,
+    "scope": "workspace",
+    "layout": { "appsDir": "apps", "libsDir": "libs", "packagesDir": "packages", "distDir": "dist" },
+    "cache": { "enabled": true, "dir": ".nulweld/cache", "cacheableTargets": ["build", "test", "lint", "audit"] },
+    "affected": { "defaultBase": "main" },
+    "targetDefaults": {
+      "build": { "dependsOn": ["^build"], "cache": true },
+      "test": { "cache": true },
+      "lint": { "cache": true },
+      "audit": { "cache": true }
+    },
+    "boundaries": {
+      "enforce": true,
+      "rules": [
+        { "sourceTag": "type:lib", "notDependOnLibsWithTags": ["type:app", "type:e2e"] },
+        { "sourceTag": "runtime:browser", "notDependOnLibsWithTags": ["runtime:node"] },
+        { "sourceTag": "runtime:isomorphic", "onlyDependOnLibsWithTags": ["runtime:isomorphic"] },
+        { "sourceTag": "scope:erp", "onlyDependOnLibsWithTags": ["scope:erp", "scope:shared", "scope:framework"] }
+      ]
+    }
+  }
+}`,
+        },
+        callout: {
+          status: 'info',
+          title: 'Real Monorepo Layout in This Repository',
+          body: 'Explore this repository directly: `apps/demo` (this docs portal), `apps/erp-web` (browser frontend), `apps/erp-api` (Node 24 API + SSR backend), and `libs/erp-shared` (`@workspace/erp-shared` isomorphic DTOs & contracts) all run inside one zero-dependency workspace.',
+        },
+      },
+      {
+        id: 'project-manifests',
+        heading: 'Project Manifests (project.json), Targets & App Linking',
+        paragraphs: [
+          'Every project under `apps/*` or `libs/*` is discovered automatically from its `project.json`. Even if a manifest omits `targets`, `@nulweld/cli` synthesizes sensible defaults (`dev`, `build`, `test`, `lint`, `audit`) based on `projectType` and `runtime`.',
+          'Full-stack apps link cleanly through manifest metadata: a browser app sets `targets.dev.options.apiProject` so `nulweld dev erp-web` starts and proxies its paired backend automatically, while a Node backend declares `ssr: { project, entry }` and `targets.build.options.clientProject` to allow a verified SSR import bridge and single-port production bundling.',
+        ],
+        apiTable: [
+          { api: 'nulweld:dev', signature: 'apps/* (runtime: browser)', notes: 'Starts TSX/SCSS dev server with SSE HMR, /libs/* mount, and optional apiProject proxy.' },
+          { api: 'nulweld:server', signature: 'apps/* (runtime: node)', notes: 'Runs standalone Node 24 backend with auto-loaded decorator & @workspace/* register hooks.' },
+          { api: 'nulweld:build', signature: 'apps/* (runtime: browser)', notes: 'Emits Merkle-hashed ESM/CSS, bundles referenced libs, rewrites import maps & modulepreload.' },
+          { api: 'nulweld:build-server', signature: 'apps/* (runtime: node)', notes: 'AOT-lowers server decorators & workspace libs into plain Node 24 JS (plus clientProject if set).' },
+          { api: 'nulweld:test / lint / audit', signature: 'All apps & libs', notes: 'Runs collocated *.test.ts suites, boundary linting, and zero-dep security audits with caching.' },
+        ],
+        code: {
+          title: 'apps/erp-api/project.json + apps/erp-web/project.json',
+          language: 'json',
+          source: `// apps/erp-web/project.json (Browser App linked to Backend API)
+{
+  "name": "erp-web",
+  "projectType": "application",
+  "runtime": "browser",
+  "sourceRoot": "apps/erp-web",
+  "tags": ["type:app", "runtime:browser", "scope:erp"],
+  "targets": {
+    "dev": { "executor": "nulweld:dev", "options": { "port": 4201, "apiProject": "erp-api", "apiPort": 3000 } },
+    "build": { "executor": "nulweld:build", "options": { "out": "dist/apps/erp-web" }, "outputs": ["dist/apps/erp-web"] }
+  }
+}
+
+// apps/erp-api/project.json (Node 24 Backend with explicit SSR bridge)
+{
+  "name": "erp-api",
+  "projectType": "application",
+  "runtime": "node",
+  "sourceRoot": "apps/erp-api",
+  "tags": ["type:app", "runtime:node", "scope:erp"],
+  "ssr": { "project": "erp-web", "entry": "apps/erp-web/app.tsx" },
+  "targets": {
+    "dev": { "executor": "nulweld:server", "options": { "entry": "apps/erp-api/main.ts", "port": 3000, "watch": true } },
+    "build": {
+      "executor": "nulweld:build-server",
+      "options": { "entry": "apps/erp-api/main.ts", "clientProject": "erp-web", "out": "dist/apps/erp-api" },
+      "outputs": ["dist/apps/erp-api"]
+    }
+  }
+}`,
+        },
+      },
+      {
+        id: 'generators',
+        heading: 'Generators: nulweld g app, lib & resource',
+        paragraphs: [
+          'Scaffold new applications, shared libraries, and end-to-end CRUD vertical slices with `nulweld generate` (alias `nulweld g`). Every generator creates `project.json`, idiomatic TypeScript/TSX files, collocated tests, updates `tsconfig.json` `paths` automatically for new libraries, and supports `--dry-run` and `--json` for previewing changes safely.',
+        ],
+        code: {
+          title: 'Terminal',
+          language: 'bash',
+          source: `# Generate a standalone Node 24 backend service under apps/billing-api/
+npx nulweld g app billing-api --type backend --port 3001 --scope billing
+
+# Generate a browser SPA under apps/portal/
+npx nulweld g app portal --type frontend --port 4205 --scope billing
+
+# Generate a paired full-stack vertical (apps/shop-web + apps/shop-api + libs/shop-shared)
+npx nulweld g app shop --type fullstack --render ssr
+
+# Generate a shared library (isomorphic | browser | node) and register @workspace/<name>
+npx nulweld g lib billing-shared --runtime isomorphic --scope billing
+npx nulweld g lib ui-widgets --runtime browser --scope shared
+npx nulweld g lib db-helpers --runtime node --scope shared
+
+# Generate a complete CRUD vertical slice (DTO in shared lib + @Entity + Service + Controller + Test)
+npx nulweld g resource invoices --project billing-api --shared billing-shared --dry-run
+npx nulweld g resource invoices --project billing-api --shared billing-shared`,
+        },
+      },
+      {
+        id: 'graph-cache-affected',
+        heading: 'Project Graph, .nulweld/cache, affected & Multi-App Dev',
+        paragraphs: [
+          'Nulweld builds a live static + implicit dependency graph across all `apps/*`, `libs/*`, and `packages/*`. Task executions (`run`, `run-many`, `affected`) hash project source files, transitive dependencies, global config (`nulweld.json`, `tsconfig.json`), and Node version into `.nulweld/cache` — replaying cached logs and `outputs` instantaneously on hits.',
+          'During development, run `nulweld dev --all` (or `nulweld dev demo:4200 erp-web:4201`) to orchestrate multiple frontends and deduplicated backends under one graph-aware watcher: editing a shared library under `libs/` restarts only the affected backends and hot-reloads only the affected browser apps.',
+        ],
+        code: {
+          title: 'Terminal',
+          language: 'bash',
+          source: `# Inspect workspace projects and visualize the dependency graph
+npx nulweld show projects
+npx nulweld show project erp-api --json
+npx nulweld graph --format text
+npx nulweld graph --format mermaid --out docs/workspace-graph.mmd
+
+# Run single, multi-project, or git-affected tasks with .nulweld/cache
+npx nulweld run erp-api:build
+npx nulweld run-many -t test --parallel 4
+npx nulweld affected -t test --base main --head HEAD
+npx nulweld affected -t build --base main
+npx nulweld reset                                    # Clear .nulweld/cache
+
+# Multi-app dev watcher with per-app port overrides and Vite TTY shortcuts
+npx nulweld dev --all
+npx nulweld dev demo:4200 erp-web:4201`,
+        },
+      },
+    ],
+  },
+
+  // =========================================================================
+  // 3. Shared Libraries & Module Boundaries
+  // =========================================================================
+  {
+    slug: 'shared-libs-boundaries',
+    category: 'Workspace',
+    title: 'Shared Libraries & Module Boundaries',
+    summary:
+      'Share isomorphic DTOs, browser UI modules, and Node backend utilities cleanly via libs/* and @workspace/* import paths — resolved automatically across browsers, Node 24, AOT builds, and TypeScript with strict boundary enforcement.',
+    icon: 'shield',
+    badge: 'Shared Libs',
+    playgroundTab: 'architecture',
+    sections: [
+      {
+        id: 'shared-lib-runtimes',
+        heading: 'Three Library Runtimes: isomorphic, browser & node',
+        paragraphs: [
+          'Never duplicate DTO classes, domain enums, or helper modules across apps — and never let one app import directly from another app. Extract shared code into a library under `libs/<name>/` with an explicit `runtime` and public `importPath` (default `@<scope>/<name>`, e.g. `@workspace/erp-shared`).',
+        ],
+        apiTable: [
+          {
+            api: 'runtime: "isomorphic"',
+            signature: 'nulweld g lib <name> --runtime isomorphic',
+            notes: 'Runs in BOTH browsers and Node 24. Ideal for @nulweld/schema DTOs, domain constants, API contracts, and pure helpers. Cannot import node:* or browser-only packages.',
+          },
+          {
+            api: 'runtime: "browser"',
+            signature: 'nulweld g lib <name> --runtime browser',
+            notes: 'Browser-only shared UI components (.tsx), Signal stores, and token-compliant styles. Served over /libs/*; blocked from importing node:* or runtime:node libs.',
+          },
+          {
+            api: 'runtime: "node"',
+            signature: 'nulweld g lib <name> --runtime node',
+            notes: 'Node 24 backend shared utilities (DB connectors, auth helpers, crypto, queue clients). Never exposed over /libs/* and blocked from browser/isomorphic imports.',
+          },
+        ],
+        code: {
+          title: 'libs/erp-shared/project.json + libs/erp-shared/index.ts',
+          language: 'ts',
+          source: `// libs/erp-shared/project.json
+// {
+//   "name": "erp-shared",
+//   "projectType": "library",
+//   "runtime": "isomorphic",
+//   "sourceRoot": "libs/erp-shared",
+//   "entry": "libs/erp-shared/index.ts",
+//   "importPath": "@workspace/erp-shared",
+//   "tags": ["type:lib", "runtime:isomorphic", "scope:erp"]
+// }
+
+// libs/erp-shared/index.ts — consumed identically by apps/erp-web AND apps/erp-api
+import {
+  IsString, MinLength, IsEnum, IsUUID, ToNumber, IsInt, Min, Trim, classToSchema,
+} from '@nulweld/schema';
+
+export const ORDER_STATUSES = ['draft', 'confirmed', 'shipped', 'cancelled'] as const;
+export type OrderStatus = (typeof ORDER_STATUSES)[number];
+
+export class CreateOrderDto {
+  @Trim() @IsString() @MinLength(3)
+  orderNumber!: string;
+
+  @IsUUID()
+  customerId!: string;
+
+  @ToNumber() @IsInt() @Min(1)
+  quantity: number = 1;
+}
+
+export const CreateOrderSchema = classToSchema(CreateOrderDto);`,
+        },
+      },
+      {
+        id: 'zero-config-resolution',
+        heading: 'Zero-Config @workspace/* Resolution (Browser, Node 24 & Build)',
+        paragraphs: [
+          'Once a shared library exists under `libs/`, every layer of Nulweld resolves its bare `importPath` automatically without Webpack aliases or bundler plugins:',
+          'In **Browser dev (`nulweld dev`)**, `@nulweld/cli` mounts `/libs/*` on-the-fly (compiling `.ts`/`.tsx` in memory) and auto-merges every `isomorphic` and `browser` library into `<script type="importmap">`. Security containment (`isBrowserAccessibleLibFile`) hard-blocks `runtime: "node"` libs, `project.json`, dotfiles, `.d.ts`, symlinks, and `*.test.ts` files from ever being served to browsers.',
+          'In **Node 24 dev & tests (`nulweld server`, `nulweld test`, `db:*`)**, `@nulweld/server/register` resolves `@workspace/*` directly to `libs/*/index.ts`. In **Production (`nulweld build`)**, referenced libraries are compiled and content-hashed into `dist/` automatically. In **IDE IntelliSense**, `nulweld g lib` updates root `tsconfig.json` `paths` automatically.',
+        ],
+        code: {
+          title: 'Same @workspace/erp-shared Import Across Frontend & Backend',
+          language: 'tsx',
+          source: `// 1. Inside Browser Frontend (apps/erp-web/app.tsx):
+import { plainToInstance, validate } from '@nulweld/schema';
+import { CreateOrderDto, ORDER_STATUSES } from '@workspace/erp-shared';
+
+const draft = plainToInstance(CreateOrderDto, formValues);
+const formErrors = await validate(draft);
+
+// 2. Inside Node 24 Backend (apps/erp-api/orders.module.ts):
+import { Controller, Post, Body, AuthGuard, UseGuards } from '@nulweld/server';
+import { CreateOrderDto } from '@workspace/erp-shared';
+
+@Controller('/api/orders')
+@UseGuards(AuthGuard)
+export class OrdersController {
+  @Post('/')
+  create(@Body(CreateOrderDto) dto: CreateOrderDto) {
+    return { created: true, orderNumber: dto.orderNumber };
+  }
+}`,
+        },
+      },
+      {
+        id: 'module-boundaries',
+        heading: 'Strict Module Boundaries (nulweld lint & audit)',
+        paragraphs: [
+          '`packages/cli/lib/boundaries.mjs` statically parses every import across the workspace during `nulweld lint` and `nulweld audit` (supporting `--json` for CI and AI agents). Five structural invariants plus custom `nulweld.json` tag rules prevent architectural drift before code ever merges:',
+        ],
+        apiTable: [
+          {
+            api: 'boundary_app_to_app',
+            signature: 'apps/A -> apps/B',
+            notes: 'Blocked by default. Extract shared code to libs/ — or declare an explicit Node -> Browser ssr: { project, entry } bridge in project.json.',
+          },
+          {
+            api: 'boundary_lib_to_app',
+            signature: 'libs/* -> apps/*',
+            notes: 'Always forbidden. Libraries must stay reusable and never depend on concrete applications.',
+          },
+          {
+            api: 'boundary_deep_relative_import',
+            signature: '../../libs/foo/index.ts',
+            notes: 'Cross-project library imports must use the public importPath (e.g. @workspace/foo) instead of fragile deep relative paths.',
+          },
+          {
+            api: 'boundary_runtime_mismatch',
+            signature: 'browser -> node / isomorphic -> node|browser',
+            notes: 'Blocks browser apps from importing runtime:node libs and ensures isomorphic libs only depend on isomorphic libs (type-only imports remain allowed).',
+          },
+          {
+            api: 'boundary_tag_constraint',
+            signature: 'nulweld.json boundaries.rules',
+            notes: 'Enforces domain isolation via onlyDependOnLibsWithTags & notDependOnLibsWithTags (e.g. scope:erp cannot import scope:billing).',
+          },
+        ],
+        callout: {
+          status: 'success',
+          title: 'Try the Interactive Workspace Boundary Checker Below',
+          body: 'Pick any source project (`apps/erp-web`, `apps/erp-api`, `libs/erp-shared`, `libs/billing-node`) and test different import specifiers to inspect the exact `nulweld audit` verdict and browser/Node resolution path.',
+        },
+        demoId: 'workspace-boundaries',
       },
     ],
   },
@@ -714,105 +1069,65 @@ export class ProfileDrawer extends Component {
   },
 
   // =========================================================================
-  // 6. Isomorphic Schema & DTO Validation
-  // =========================================================================
-  {
-    slug: 'schema-validation',
-    category: 'Full-Stack',
-    title: 'Isomorphic Schema & DTO Validation',
-    summary:
-      'Validate payloads once across browser forms and Node 24 HTTP controllers using fluent s.* schemas or class-validator DTO decorators with Standard Schema v1 and JSON Schema export.',
-    icon: 'shield',
-    badge: '@nulweld/schema',
-    playgroundTab: 'schema',
-    sections: [
-      {
-        id: 'dto-decorators',
-        heading: 'Class-Validator & Class-Transformer DTOs',
-        paragraphs: [
-          'Author a single TypeScript DTO class inside `libs/` with `@Trim`, `@IsString`, `@MinLength`, `@IsEmail`, `@IsEnum`, `@ToNumber`, `@Default`, `@ValidateNested`, `@Type`, `@Expose`, and `@Exclude`. Use `plainToInstance()`, `validate()`, and `instanceToPlain()` identically in browser TSX forms and `@nulweld/server` controllers.',
-          'Prototype-polluting keys (`__proto__`, `constructor`, `prototype`) are stripped/rejected automatically across all modes (`strip`, `strict`, `passthrough`).',
-        ],
-        code: {
-          title: 'libs/shared/release.dto.ts',
-          language: 'ts',
-          source: `import {
-  IsString, MinLength, IsEmail, IsEnum, ToNumber, IsInt, Min, Max, Trim,
-  ValidateNested, Type, Exclude, plainToInstance, instanceToPlain, validate, classToSchema,
-} from '@nulweld/schema';
-
-export class MetadataDto {
-  @Trim() @IsString() @MinLength(2)
-  region!: string;
-}
-
-export class ReleaseDto {
-  @Trim() @IsString() @MinLength(3)
-  service!: string;
-
-  @Trim() @IsEmail()
-  ownerEmail!: string;
-
-  @IsEnum(['staging', 'canary', 'production'] as const)
-  channel: 'staging' | 'canary' | 'production' = 'staging';
-
-  @ToNumber() @IsInt() @Min(1) @Max(64)
-  replicas: number = 2;
-
-  @ValidateNested() @Type(() => MetadataDto)
-  meta?: MetadataDto;
-
-  @Exclude()
-  internalSecret?: string;
-}
-
-const dto = plainToInstance(ReleaseDto, payload);
-const errors = await validate(dto);
-const safeWireJson = instanceToPlain(dto); // omits internalSecret
-const jsonSchema = classToSchema(ReleaseDto).toJsonSchema();`,
-        },
-        demoId: 'schema-dto',
-      },
-      {
-        id: 'fluent-schemas',
-        heading: 'Fluent s.* Builders, Refinements & Standard Schema v1',
-        paragraphs: [
-          'Every fluent schema (`s.object`, `s.string`, `s.coerce.number`, `s.discriminatedUnion`, `.refine()`, `.superRefine()`, `.pipe()`) implements **Standard Schema v1** (`~standard`) and exports Draft 2020-12 JSON Schema / OpenAPI 3.1 for DevTools Try-It-Out forms.',
-        ],
-        code: {
-          title: 'config.schema.ts',
-          language: 'ts',
-          source: `import { s } from '@nulweld/schema';
-
-export const WebhookEventSchema = s.discriminatedUnion('type', [
-  s.object({ type: s.literal('deploy.started'), releaseId: s.string().uuid() }),
-  s.object({ type: s.literal('deploy.failed'), releaseId: s.string().uuid(), reason: s.string().min(1) }),
-]);
-
-export const EnvSchema = s.object({
-  NODE_ENV: s.enum(['development', 'test', 'production'] as const).default('development'),
-  PORT: s.coerce.number().int().min(1).max(65535).default(3000),
-  DATABASE_PATH: s.string().min(1).default('./data/app.sqlite'),
-}).strict();
-
-const parsed = EnvSchema.safeParse(process.env);`,
-        },
-      },
-    ],
-  },
-
-  // =========================================================================
-  // 7. Backend Server Kernel (DI, Modules, Controllers, Config & Lifecycle)
+  // 8. Backend Server Kernel, Standalone API & DI Modules
   // =========================================================================
   {
     slug: 'server-kernel',
-    category: 'Full-Stack',
-    title: 'Backend Server Kernel & DI Modules',
+    category: 'Backend',
+    title: 'Backend Server Kernel & Standalone API',
     summary:
-      'NestJS-inspired Node 24 backend framework featuring strict DI encapsulation, provider scopes, RequestContext ALS, Radix+URLPattern routing, ConfigModule, 5-phase lifecycle, and WebAppModule SSR/SPA hosting.',
+      'Build standalone Node 24 REST, SSE, and WebSocket backends with --preset backend and @nulweld/server: strict DI encapsulation, Radix+URLPattern routing, ConfigModule, 5-phase lifecycle, and zero Express/Fastify.',
     icon: 'server',
     badge: '@nulweld/server',
     sections: [
+      {
+        id: 'standalone-backend',
+        heading: 'Standalone Backend Quickstart (--preset backend & nulweld server)',
+        paragraphs: [
+          'Nulweld is a complete standalone Node 24 backend framework — you do not need a frontend app to use `@nulweld/server` or `@nulweld/orm`. Scaffold an API-only workspace with `npx nulweld init my-api --preset backend` or add a backend service to an existing monorepo with `npx nulweld g app billing-api --type backend`.',
+          'Run your backend directly in watch mode via `nulweld server <project|entry> --watch --port 3000` (auto-loading `@nulweld/server/register` for decorators and `@workspace/*` libraries), and compile ahead of time with `nulweld build <project>` into plain zero-transpiler Node 24 JavaScript.',
+        ],
+        code: {
+          title: 'apps/my-api/main.ts + Terminal',
+          language: 'ts',
+          source: `// Terminal:
+//   npx nulweld init my-api --preset backend && cd my-api
+//   npx nulweld server my-api --watch --port 3000
+//   npx nulweld build my-api && NODE_ENV=production node dist/apps/my-api/main.js
+
+import {
+  Module, ConfigModule, HealthModule, OrmModule,
+  createServer, securityHeaders, cors, bodyParser,
+} from '@nulweld/server';
+import { DevToolsModule } from '@nulweld/devtools';
+import { s } from '@nulweld/schema';
+import { ReleasesModule } from './releases.module.ts';
+
+const EnvSchema = s.object({
+  NODE_ENV: s.enum(['development', 'test', 'production'] as const).default('development'),
+  PORT: s.coerce.number().int().default(3000),
+  HOST: s.string().default('127.0.0.1'),
+});
+
+@Module({
+  imports: [
+    ConfigModule.forRoot({ schema: EnvSchema, global: true }),
+    OrmModule.forRoot({ type: 'sqlite', database: './data/api.sqlite', entities: [], synchronize: process.env.NODE_ENV !== 'production' }),
+    HealthModule.forRoot({ path: '/health' }),
+    DevToolsModule.forRoot({ path: '/__devtools', title: 'Standalone API Explorer' }),
+    ReleasesModule,
+  ],
+})
+export class AppModule {}
+
+const app = await createServer(AppModule, { autoInit: false, accessLog: true, shutdownHooks: true });
+app.use(securityHeaders());
+app.use(cors({ origin: ['http://127.0.0.1:4200'] }));
+app.use(bodyParser({ maxBytes: 1024 * 1024 }));
+await app.init();
+await app.listen({ port: Number(process.env.PORT ?? 3000), host: process.env.HOST ?? '127.0.0.1' });`,
+        },
+      },
       {
         id: 'di-encapsulation',
         heading: 'Strict DI Encapsulation, Scopes & RequestContext',
@@ -821,7 +1136,7 @@ const parsed = EnvSchema.safeParse(process.env);`,
           'Prefer `Scope.SINGLETON` providers combined with `inject(RequestContext)` (`AsyncLocalStorage` exposing `requestId`, `traceId`, `user`, `tenantId`, `signal`, `startTime`, `store`) to avoid `Scope.REQUEST` contagion. Use `forwardRef(() => Target)` for legitimate circular module/provider references.',
         ],
         code: {
-          title: 'server/orders.module.ts',
+          title: 'apps/api/orders.module.ts',
           language: 'ts',
           source: `import {
   Module, Injectable, Scope, inject, RequestContext, ConfigModule, ConfigService,
@@ -864,13 +1179,13 @@ export class AuditModule {}`,
           'The router combines a per-method Radix tree with `URLPattern` for regex constraints, automatic `404` / `405` + `Allow` headers, and automatic `HEAD -> GET` fallback.',
         ],
         code: {
-          title: 'server/projects.controller.ts',
+          title: 'apps/api/releases.controller.ts',
           language: 'ts',
           source: `import {
   Controller, Get, Post, Param, Query, Body, HttpCode, Header, Version,
   UseGuards, AuthGuard, RequirePermissions, UuidPipe, ParseIntPipe, DefaultValuePipe,
 } from '@nulweld/server';
-import { ReleaseDto } from '../shared/release.dto.ts';
+import { ReleaseDto } from '@workspace/releases-shared';
 
 @Controller('/api/releases')
 @UseGuards(AuthGuard)
@@ -901,24 +1216,28 @@ export class ReleasesController {
         heading: '5-Phase Backend Lifecycle & WebAppModule (SPA / SSR)',
         paragraphs: [
           'Providers, controllers, modules, and gateways participate in a deterministic 5-phase lifecycle: `onModuleInit()` -> `onApplicationBootstrap()` -> traffic -> `beforeApplicationShutdown(signal)` -> `onModuleDestroy()` -> `onApplicationShutdown(signal)` (in reverse topological order).',
-          'Mount `WebAppModule.forRoot()` or `WebAppModule.forRootAsync()` to serve hashed static assets together with SPA index fallback or DI-powered `.tsx` SSR on a single Node port without shadowing API routes.',
+          'When pairing a backend with a browser frontend, mount `WebAppModule.forRoot()` or `WebAppModule.forRootAsync()` to serve hashed static assets together with SPA index fallback or DI-powered `.tsx` SSR on a single Node port without shadowing API routes.',
         ],
         code: {
-          title: 'server/app.module.ts',
+          title: 'apps/api/app.module.ts',
           language: 'ts',
           source: `import { createApp } from '@nulweld/web';
 import {
   Module, WebAppModule, OnModuleInit, OnApplicationShutdown,
 } from '@nulweld/server';
 import { OrdersView } from '../web/orders.tsx';
+import { OrdersModule } from './orders.module.ts';
+import { OrdersService } from './orders.service.ts';
 
 @Module({
   imports: [
+    OrdersModule,
     WebAppModule.forRootAsync({
+      imports: [OrdersModule],
       inject: [OrdersService],
       useFactory: (orders: OrdersService) => ({
         mode: 'ssr',
-        root: './dist',
+        root: './dist/client',
         render: async (ctx) => {
           const state = { orders: await orders.list(), path: ctx.pathname };
           return { html: createApp(OrdersView).renderToString({ ssrState: state }), state };
@@ -941,7 +1260,7 @@ export class AppModule implements OnModuleInit, OnApplicationShutdown {
   // =========================================================================
   {
     slug: 'backend-services-di',
-    category: 'Full-Stack',
+    category: 'Backend',
     title: 'Backend Services, Providers & Scopes',
     summary:
       'Complete guide to @nulweld/server services and dependency injection: @Injectable(), constructor DI vs inject(), Scope.SINGLETON / TRANSIENT / REQUEST, scope-contagion rules, RequestContext ALS, custom providers, ModuleRef, forwardRef(), and testing overrides.',
@@ -1320,7 +1639,7 @@ describe('Backend Services & Scopes', () => {
   // =========================================================================
   {
     slug: 'middleware-guards-pipeline',
-    category: 'Full-Stack',
+    category: 'Backend',
     title: 'Middleware, Custom Guards, Pipes & Filters',
     summary:
       'Master the complete 7-stage @nulweld/server request pipeline: global & module middleware, custom CanActivate guards with @SetMetadata & DI, async onion interceptors, built-in/custom pipes, and RFC 9457 exception filters.',
@@ -1532,7 +1851,7 @@ export class DomainErrorFilter implements ExceptionFilter {
   // =========================================================================
   {
     slug: 'auth-security-realtime',
-    category: 'Full-Stack',
+    category: 'Backend',
     title: 'Auth, Security, Realtime & Testing',
     summary:
       'Harden APIs with securityHeaders(), cors(), csrf(), bodyParser(), rateLimit(), AuthModule (HS256/RS256/EdDSA JWT + scrypt), ship SSE & native RFC 6455 WebSockets, EventBus, cron jobs, health probes, and socketless tests.',
@@ -1687,7 +2006,7 @@ test('POST /api/orders returns 403 when TenantHeaderGuard rejects missing header
   // =========================================================================
   {
     slug: 'orm-database',
-    category: 'Full-Stack',
+    category: 'Backend',
     title: 'Data Mapper ORM, Scopes & Migrations',
     summary:
       'Standalone TypeORM-inspired Data Mapper ORM for Node 24 with @Entity decorators, typed operators, batched relations, QueryBuilder, ALS transactions & SAVEPOINTs, optimistic locking, fail-closed tenant scopes, subscribers, and SQLite/PG/MySQL drivers.',
@@ -1809,6 +2128,247 @@ export const dataSource = new DataSource({
           status: 'warning',
           title: 'Production Safety',
           body: 'Schema auto-synchronization (`synchronize: true`) is hard-blocked when `NODE_ENV === "production"` (`ProductionSyncError`). Generate and run checksum-verified migrations via `nulweld db:generate` and `nulweld db:migrate`.',
+        },
+      },
+    ],
+  },
+
+  // =========================================================================
+  // 13. Isomorphic Schema & DTO Validation
+  // =========================================================================
+  {
+    slug: 'schema-validation',
+    category: 'Full-Stack',
+    title: 'Isomorphic Schema & DTO Validation',
+    summary:
+      'Validate payloads once across browser forms and Node 24 HTTP controllers using fluent s.* schemas or class-validator DTO decorators in shared libs/ with Standard Schema v1 and JSON Schema export.',
+    icon: 'shield',
+    badge: '@nulweld/schema',
+    playgroundTab: 'schema',
+    sections: [
+      {
+        id: 'dto-decorators',
+        heading: 'Class-Validator & Class-Transformer DTOs',
+        paragraphs: [
+          'Author a single TypeScript DTO class inside a shared `runtime: "isomorphic"` library under `libs/` with `@Trim`, `@IsString`, `@MinLength`, `@IsEmail`, `@IsEnum`, `@ToNumber`, `@Default`, `@ValidateNested`, `@Type`, `@Expose`, and `@Exclude`. Use `plainToInstance()`, `validate()`, and `instanceToPlain()` identically in browser TSX forms and `@nulweld/server` controllers.',
+          'Prototype-polluting keys (`__proto__`, `constructor`, `prototype`) are stripped/rejected automatically across all modes (`strip`, `strict`, `passthrough`).',
+        ],
+        code: {
+          title: 'libs/releases-shared/index.ts (@workspace/releases-shared)',
+          language: 'ts',
+          source: `import {
+  IsString, MinLength, IsEmail, IsEnum, ToNumber, IsInt, Min, Max, Trim,
+  ValidateNested, Type, Exclude, plainToInstance, instanceToPlain, validate, classToSchema,
+} from '@nulweld/schema';
+
+export class MetadataDto {
+  @Trim() @IsString() @MinLength(2)
+  region!: string;
+}
+
+export class ReleaseDto {
+  @Trim() @IsString() @MinLength(3)
+  service!: string;
+
+  @Trim() @IsEmail()
+  ownerEmail!: string;
+
+  @IsEnum(['staging', 'canary', 'production'] as const)
+  channel: 'staging' | 'canary' | 'production' = 'staging';
+
+  @ToNumber() @IsInt() @Min(1) @Max(64)
+  replicas: number = 2;
+
+  @ValidateNested() @Type(() => MetadataDto)
+  meta?: MetadataDto;
+
+  @Exclude()
+  internalSecret?: string;
+}
+
+const dto = plainToInstance(ReleaseDto, payload);
+const errors = await validate(dto);
+const safeWireJson = instanceToPlain(dto); // omits internalSecret
+const jsonSchema = classToSchema(ReleaseDto).toJsonSchema();`,
+        },
+        demoId: 'schema-dto',
+      },
+      {
+        id: 'fluent-schemas',
+        heading: 'Fluent s.* Builders, Refinements & Standard Schema v1',
+        paragraphs: [
+          'Every fluent schema (`s.object`, `s.string`, `s.coerce.number`, `s.discriminatedUnion`, `.refine()`, `.superRefine()`, `.pipe()`) implements **Standard Schema v1** (`~standard`) and exports Draft 2020-12 JSON Schema / OpenAPI 3.1 for DevTools Try-It-Out forms.',
+        ],
+        code: {
+          title: 'config.schema.ts',
+          language: 'ts',
+          source: `import { s } from '@nulweld/schema';
+
+export const WebhookEventSchema = s.discriminatedUnion('type', [
+  s.object({ type: s.literal('deploy.started'), releaseId: s.string().uuid() }),
+  s.object({ type: s.literal('deploy.failed'), releaseId: s.string().uuid(), reason: s.string().min(1) }),
+]);
+
+export const EnvSchema = s.object({
+  NODE_ENV: s.enum(['development', 'test', 'production'] as const).default('development'),
+  PORT: s.coerce.number().int().min(1).max(65535).default(3000),
+  DATABASE_PATH: s.string().min(1).default('./data/app.sqlite'),
+});
+
+const parsed = EnvSchema.safeParse(process.env);`,
+        },
+      },
+    ],
+  },
+
+  // =========================================================================
+  // 14. Full-Stack Wiring, Single-Port SSR & ERP Blueprint
+  // =========================================================================
+  {
+    slug: 'fullstack-ssr-architecture',
+    category: 'Full-Stack',
+    title: 'Full-Stack Wiring, Single-Port SSR & ERP Blueprint',
+    summary:
+      'Connect browser frontends, shared @workspace/* libraries, and Node 24 backends end-to-end with apiProject dev proxying, WebAppModule single-port SPA/SSR hosting, ssrSignal() hydration, and ticketed WebSocket/SSE streams.',
+    icon: 'globe',
+    badge: 'Full-Stack',
+    playgroundTab: 'architecture',
+    sections: [
+      {
+        id: 'erp-blueprint',
+        heading: 'Anatomy of a Full-Stack Workspace (ERP Reference Blueprint)',
+        paragraphs: [
+          'The flagship ERP Orders showcase in this repository demonstrates how a Nulweld full-stack workspace separates concerns cleanly across three projects: `apps/erp-web/` (browser TSX SPA), `apps/erp-api/` (Node 24 API, ORM, Auth, WS, SSE, DevTools & Admin), and `libs/erp-shared/` (`@workspace/erp-shared` isomorphic DTOs, constants & API types).',
+          'Start the entire full-stack environment with zero install via `npm run start:fullstack`.',
+        ],
+        code: {
+          title: 'Full-Stack Workspace Layout',
+          language: 'bash',
+          source: `apps/
+├── erp-web/                  # runtime: browser · apiProject: "erp-api"
+│   ├── project.json          # dev (:4201 -> proxies /api, /ws, /__devtools, /admin to :3000)
+│   ├── index.html            # Import map (@nulweld/* + auto-merged @workspace/erp-shared)
+│   ├── api.ts                # createTypedClient() consuming @workspace/erp-shared contracts
+│   └── app.tsx               # @Component/@Signal UI + live WS/SSE activity stream
+└── erp-api/                  # runtime: node · ssr: { project: "erp-web", entry: "apps/erp-web/app.tsx" }
+    ├── project.json          # server (:3000) + build-server (clientProject: "erp-web")
+    ├── main.ts               # Node 24 entrypoint (PORT, HOST, DATABASE_PATH)
+    ├── app.module.ts         # Config, Orm, Auth, Health, DevTools, Admin, WebAppModule
+    ├── entities.ts           # @Entity User, Customer, Order, OrderItem (SQLite WAL)
+    └── orders.gateway.ts     # Ticket-authenticated /ws/orders + /api/orders/stream SSE
+libs/
+└── erp-shared/               # runtime: isomorphic · importPath: "@workspace/erp-shared"
+    ├── project.json          # tags: ["type:lib", "runtime:isomorphic", "scope:erp"]
+    ├── index.ts              # Shared DTO classes, s.* schemas, roles & response interfaces
+    └── index.test.ts         # Collocated zero-dep node:test suite`,
+        },
+      },
+      {
+        id: 'dev-proxy-wiring',
+        heading: 'Dev API/WebSocket Proxy & Live --ssr Mode',
+        paragraphs: [
+          'In development, `nulweld dev erp-web` reads `apiProject: "erp-api"` from `apps/erp-web/project.json` (or accepts `--api <entry> --api-port 3000`) and spawns both servers under one graph-aware watcher. Requests to `/api/*`, `/__devtools/*`, `/admin/*`, `/health/*`, and WebSocket TCP upgrades (`/ws/*`) are origin-pinned and proxied transparently to the backend port.',
+          'Pass `--ssr` to proxy extensionless HTML document requests straight through the backend SSR render pipeline while retaining instant SSE HMR and Shadow DOM error overlays.',
+        ],
+        code: {
+          title: 'Terminal',
+          language: 'bash',
+          source: `# Start paired frontend (:4200) + backend (:3000) with API/WS proxy
+node packages/cli/nulweld.mjs dev erp-web --port 4200 --api-port 3000
+
+# Enable live Server-Side Rendering in development with HMR
+node packages/cli/nulweld.mjs dev web --api apps/api/main.ts --ssr --port 4200 --api-port 3000
+
+# Build single-port production output: dist/apps/erp-api/{client,server}
+node packages/cli/nulweld.mjs build erp-api
+NODE_ENV=production PORT=8080 node dist/apps/erp-api/server/main.js`,
+        },
+      },
+      {
+        id: 'single-port-ssr',
+        heading: 'Single-Port Production Hosting (WebAppModule + ssrSignal)',
+        paragraphs: [
+          'For production, `nulweld build <api-project>` compiles hashed frontend assets into `dist/.../client/` and AOT-lowered backend JS + `.tsx` SSR views into `dist/.../server/`, strictly isolating server code from public static serving.',
+          'Mount `WebAppModule.forRoot({ mode: "spa", root })` for static SPAs or `WebAppModule.forRootAsync({ mode: "ssr", ... })` for DI-powered Server-Side Rendering with `ssrSignal()` hydration and automatic `Vary`/ETag caching.',
+        ],
+        code: {
+          title: 'apps/api/app.module.ts (Single-Port SSR)',
+          language: 'ts',
+          source: `import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createApp } from '@nulweld/web';
+import { Module, WebAppModule } from '@nulweld/server';
+import { FullstackApp } from '../web/app.tsx'; // allowed by project.json ssr.entry!
+import { OrdersModule } from './orders.module.ts';
+import { OrdersService } from './orders.service.ts';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const clientDir = path.resolve(__dirname, '../client');
+
+@Module({
+  imports: [
+    OrdersModule,
+    WebAppModule.forRootAsync({
+      imports: [OrdersModule],
+      inject: [OrdersService],
+      useFactory: (orders: OrdersService) => ({
+        mode: 'ssr',
+        root: clientDir,
+        templatePath: path.join(clientDir, 'index.html'),
+        render: async (ctx) => {
+          const state = { orders: await orders.list(), initialPath: ctx.pathname };
+          return {
+            html: createApp(FullstackApp).renderToString({ ssrState: state }),
+            state,
+          };
+        },
+      }),
+    }),
+  ],
+})
+export class AppModule {}`,
+        },
+      },
+      {
+        id: 'realtime-tickets',
+        heading: 'Secure Realtime Auth: Opaque Tickets (?ticket=) for WS & SSE',
+        paragraphs: [
+          'Browser `WebSocket` and `EventSource` APIs cannot send custom `Authorization` headers, and putting raw JWTs in query strings leaks credentials into proxy logs and browser history. Nulweld full-stack apps issue a short-lived, single-use opaque ticket via an authenticated `POST` endpoint (`POST /api/orders/realtime-ticket`) and connect with `?ticket=<opaque>` while rejecting raw `?token=<jwt>` with `401`.',
+        ],
+        code: {
+          title: 'apps/erp-web/api.ts (Ticketed WebSocket & SSE)',
+          language: 'ts',
+          source: `import { createTypedClient } from '@nulweld/http';
+import type { RealtimeTicketResponse } from '@workspace/erp-shared';
+
+let authToken: string | null = null;
+
+const api = createTypedClient({
+  baseUrl: '/api',
+  routes: {
+    issueRealtimeTicket: 'POST /orders/realtime-ticket',
+  },
+  onRequest(config) {
+    // POST /api/orders/realtime-ticket requires an authenticated Authorization: Bearer header
+    if (authToken && !config.headers.Authorization) {
+      config.headers.Authorization = \`Bearer \${authToken}\`;
+    }
+    return config;
+  },
+});
+
+export async function connectOrdersStream(bearerToken: string) {
+  authToken = bearerToken;
+  // Tickets are single-use: request two separate opaque tickets (one for WebSocket, one for SSE)
+  const [wsTicket, sseTicket] = (await Promise.all([
+    api.issueRealtimeTicket(),
+    api.issueRealtimeTicket(),
+  ])) as [RealtimeTicketResponse, RealtimeTicketResponse];
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(\`\${proto}//\${location.host}/ws/orders?ticket=\${encodeURIComponent(wsTicket.ticket)}\`);
+  const sse = new EventSource(\`/api/orders/stream?ticket=\${encodeURIComponent(sseTicket.ticket)}\`);
+  return { ws, sse };
+}`,
         },
       },
     ],
@@ -2009,7 +2569,7 @@ node packages/cli/nulweld.mjs build erp-api`,
           { api: 'nulweld_docs', signature: '{ topic?, includeTypes?, query? }', notes: 'Reads root/package AGENTS.md manuals (and optional index.d.ts declarations via includeTypes) offline.' },
           { api: 'nulweld_ui_tokens', signature: '{ query?, kind?, limit? }', notes: 'Resolves all 38 @nulweld/components Nulweld Components (Nc*) with exact props and all 775 Light & Dark CSS tokens.' },
           { api: 'nulweld_audit', signature: '{ project?, dir? }', notes: 'Runs zero-dependency, security, and browser/Node boundary audit returning structured JSON.' },
-          { api: 'nulweld_db_status', signature: '{ config? }', notes: 'Reports applied and pending @nulweld/orm database migrations.' },
+          { api: 'nulweld_db_status', signature: '{ config? }', notes: 'Reports applied and pending @nulweld/orm database migrations (requires --allow-write).' },
           { api: 'nulweld_live_introspect', signature: '{ url?, path?, section?, bearerToken? }', notes: 'Fetches live loopback /__devtools/api/manifest.json (routes, schemas, ORM ER graph, DI modules).' },
           { api: 'nulweld_generate', signature: '{ generator, name, type?, render?, runtime?, project?, shared?, apply? }', notes: 'Dry-run preview by default (apply: false); setting apply: true writes scaffolded files and requires starting the MCP server with --allow-write.' },
         ],

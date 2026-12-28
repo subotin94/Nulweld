@@ -35,7 +35,7 @@ import {
 } from '@nulweld/components';
 import { CodeBlock } from '../components/code-block.tsx';
 import { LinkButton } from '../components/link-button.tsx';
-import { PipelineSimulatorLab } from '../components/live-demos.tsx';
+import { PipelineSimulatorLab, WorkspaceBoundaryMiniDemo } from '../components/live-demos.tsx';
 import { NULWELD_PACKAGES } from '../data/packages.ts';
 
 function readEventValue(ev: unknown): string {
@@ -896,143 +896,147 @@ class ArchitectureGraphLab extends Component {
     );
 
     return (
-      <div class="nw-arch-lab-grid">
-        <div class="nw-arch-layers">
-          <p class="nw-muted">{t('PLAYGROUND.ARCH_CLICK_HINT')}</p>
-          {LAYER_META.map((layer) => {
-            const pkgs = NULWELD_PACKAGES.filter((p) => p.layer === layer.id);
-            return (
-              <div key={layer.id} class="nw-arch-layer">
-                <div class="nw-arch-layer-head">
-                  <strong>{layer.title}</strong>
-                  <span class="nw-muted">{layer.subtitle}</span>
+      <div class="nw-lab-stack">
+        <div class="nw-arch-lab-grid">
+          <div class="nw-arch-layers">
+            <p class="nw-muted">{t('PLAYGROUND.ARCH_CLICK_HINT')}</p>
+            {LAYER_META.map((layer) => {
+              const pkgs = NULWELD_PACKAGES.filter((p) => p.layer === layer.id);
+              return (
+                <div key={layer.id} class="nw-arch-layer">
+                  <div class="nw-arch-layer-head">
+                    <strong>{layer.title}</strong>
+                    <span class="nw-muted">{layer.subtitle}</span>
+                  </div>
+                  <div class="nw-arch-nodes">
+                    {pkgs.map((pkg) => {
+                      const isSelected = pkg.id === selectedPkg.id;
+                      const isUp = upstreamSet.has(pkg.id);
+                      const isDown = downstreamSet.has(pkg.id);
+                      const cls = [
+                        'nw-arch-node',
+                        isSelected ? 'nw-arch-node--selected' : '',
+                        isUp ? 'nw-arch-node--upstream' : '',
+                        isDown ? 'nw-arch-node--downstream' : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ');
+                      return (
+                        <button
+                          key={pkg.id}
+                          type="button"
+                          class={cls}
+                          aria-pressed={isSelected ? 'true' : 'false'}
+                          onClick={() => {
+                            this.selectedId = pkg.id;
+                          }}
+                        >
+                          <NcIcon name={pkg.icon} size="16px" status={isSelected ? 'primary' : 'secondary'} />
+                          <span class="nw-arch-node-name">{pkg.name}</span>
+                          {isUp ? <NcBadge size="sm" status="warning" variant="outline">dep</NcBadge> : null}
+                          {isDown ? <NcBadge size="sm" status="info" variant="outline">consumer</NcBadge> : null}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-                <div class="nw-arch-nodes">
-                  {pkgs.map((pkg) => {
-                    const isSelected = pkg.id === selectedPkg.id;
-                    const isUp = upstreamSet.has(pkg.id);
-                    const isDown = downstreamSet.has(pkg.id);
-                    const cls = [
-                      'nw-arch-node',
-                      isSelected ? 'nw-arch-node--selected' : '',
-                      isUp ? 'nw-arch-node--upstream' : '',
-                      isDown ? 'nw-arch-node--downstream' : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' ');
-                    return (
-                      <button
-                        key={pkg.id}
-                        type="button"
-                        class={cls}
-                        aria-pressed={isSelected ? 'true' : 'false'}
-                        onClick={() => {
-                          this.selectedId = pkg.id;
-                        }}
-                      >
-                        <NcIcon name={pkg.icon} size="16px" status={isSelected ? 'primary' : 'secondary'} />
-                        <span class="nw-arch-node-name">{pkg.name}</span>
-                        {isUp ? <NcBadge size="sm" status="warning" variant="outline">dep</NcBadge> : null}
-                        {isDown ? <NcBadge size="sm" status="info" variant="outline">consumer</NcBadge> : null}
-                      </button>
-                    );
-                  })}
+              );
+            })}
+          </div>
+
+          <NcCard
+            title={selectedPkg.name}
+            subtitle={`${selectedPkg.dir} · ${selectedPkg.runtime}`}
+            status={selectedPkg.badgeStatus}
+            bordered
+            shadow
+            class="nw-arch-inspector"
+          >
+            <div class="nw-stack">
+              <div class="nw-row">
+                <NcBadge status="success" variant="outline" size="sm">0 External Deps</NcBadge>
+                <NcBadge status={selectedPkg.badgeStatus} variant="outline" size="sm">{selectedPkg.runtime}</NcBadge>
+              </div>
+
+              <p class="nw-doc-p">{selectedPkg.summary}</p>
+
+              <div>
+                <div class="nw-eyebrow-sm">Internal Dependencies ({selectedPkg.dependsOn.length})</div>
+                <div class="nw-row">
+                  {selectedPkg.dependsOn.length === 0 ? (
+                    <span class="nw-muted">Standalone leaf package (zero sibling imports)</span>
+                  ) : (
+                    selectedPkg.dependsOn.map((depId) => {
+                      const dep = NULWELD_PACKAGES.find((p) => p.id === depId);
+                      return (
+                        <NcButton
+                          key={depId}
+                          size="sm"
+                          variant="outline"
+                          status="warning"
+                          onClick={() => {
+                            this.selectedId = depId;
+                          }}
+                        >
+                          {dep?.name ?? depId}
+                        </NcButton>
+                      );
+                    })
+                  )}
                 </div>
               </div>
-            );
-          })}
+
+              <div>
+                <div class="nw-eyebrow-sm">Downstream Consumers ({downstreamSet.size})</div>
+                <div class="nw-row">
+                  {downstreamSet.size === 0 ? (
+                    <span class="nw-muted">Top-level application package</span>
+                  ) : (
+                    [...downstreamSet].map((cid) => {
+                      const consumer = NULWELD_PACKAGES.find((p) => p.id === cid);
+                      return (
+                        <NcButton
+                          key={cid}
+                          size="sm"
+                          variant="outline"
+                          status="info"
+                          onClick={() => {
+                            this.selectedId = cid;
+                          }}
+                        >
+                          {consumer?.name ?? cid}
+                        </NcButton>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <div class="nw-eyebrow-sm">Key Exports</div>
+                <div class="nw-chip-list">
+                  {selectedPkg.keyExports.map((exp) => (
+                    <code key={exp} class="nw-inline-code">{exp}</code>
+                  ))}
+                </div>
+              </div>
+
+              <div class="nw-row">
+                <LinkButton to={`/docs/${selectedPkg.docSlug}`} status="primary" size="sm">
+                  <NcIcon name="book" size="14px" />
+                  <span>Read Documentation</span>
+                </LinkButton>
+                {selectedPkg.routeLink ? (
+                  <LinkButton to={selectedPkg.routeLink} variant="outline" status="secondary" size="sm">
+                    <span>Open Live View</span>
+                  </LinkButton>
+                ) : null}
+              </div>
+            </div>
+          </NcCard>
         </div>
 
-        <NcCard
-          title={selectedPkg.name}
-          subtitle={`${selectedPkg.dir} · ${selectedPkg.runtime}`}
-          status={selectedPkg.badgeStatus}
-          bordered
-          shadow
-          class="nw-arch-inspector"
-        >
-          <div class="nw-stack">
-            <div class="nw-row">
-              <NcBadge status="success" variant="outline" size="sm">0 External Deps</NcBadge>
-              <NcBadge status={selectedPkg.badgeStatus} variant="outline" size="sm">{selectedPkg.runtime}</NcBadge>
-            </div>
-
-            <p class="nw-doc-p">{selectedPkg.summary}</p>
-
-            <div>
-              <div class="nw-eyebrow-sm">Internal Dependencies ({selectedPkg.dependsOn.length})</div>
-              <div class="nw-row">
-                {selectedPkg.dependsOn.length === 0 ? (
-                  <span class="nw-muted">Standalone leaf package (zero sibling imports)</span>
-                ) : (
-                  selectedPkg.dependsOn.map((depId) => {
-                    const dep = NULWELD_PACKAGES.find((p) => p.id === depId);
-                    return (
-                      <NcButton
-                        key={depId}
-                        size="sm"
-                        variant="outline"
-                        status="warning"
-                        onClick={() => {
-                          this.selectedId = depId;
-                        }}
-                      >
-                        {dep?.name ?? depId}
-                      </NcButton>
-                    );
-                  })
-                )}
-              </div>
-            </div>
-
-            <div>
-              <div class="nw-eyebrow-sm">Downstream Consumers ({downstreamSet.size})</div>
-              <div class="nw-row">
-                {downstreamSet.size === 0 ? (
-                  <span class="nw-muted">Top-level application package</span>
-                ) : (
-                  [...downstreamSet].map((cid) => {
-                    const consumer = NULWELD_PACKAGES.find((p) => p.id === cid);
-                    return (
-                      <NcButton
-                        key={cid}
-                        size="sm"
-                        variant="outline"
-                        status="info"
-                        onClick={() => {
-                          this.selectedId = cid;
-                        }}
-                      >
-                        {consumer?.name ?? cid}
-                      </NcButton>
-                    );
-                  })
-                )}
-              </div>
-            </div>
-
-            <div>
-              <div class="nw-eyebrow-sm">Key Exports</div>
-              <div class="nw-chip-list">
-                {selectedPkg.keyExports.map((exp) => (
-                  <code key={exp} class="nw-inline-code">{exp}</code>
-                ))}
-              </div>
-            </div>
-
-            <div class="nw-row">
-              <LinkButton to={`/docs/${selectedPkg.docSlug}`} status="primary" size="sm">
-                <NcIcon name="book" size="14px" />
-                <span>Read Documentation</span>
-              </LinkButton>
-              {selectedPkg.routeLink ? (
-                <LinkButton to={selectedPkg.routeLink} variant="outline" status="secondary" size="sm">
-                  <span>Open Live View</span>
-                </LinkButton>
-              ) : null}
-            </div>
-          </div>
-        </NcCard>
+        <WorkspaceBoundaryMiniDemo />
       </div>
     );
   }

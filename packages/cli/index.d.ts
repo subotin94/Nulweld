@@ -122,6 +122,13 @@ export interface DevServerHandle {
   getScssDepMap(): Map<string, Set<string>>;
   webPathForDiskFile(absPath: string): string | null;
   recordScssDeps(entryAbs: string, deps: string[]): void;
+  invalidateFile(absPath: string): void;
+  primeCompiledCache(
+    absPath: string,
+    entry: { kind: 'tsx' | 'ts' | 'scss'; mtimeNs: bigint; size: bigint; code: string; dependencies?: string[] },
+  ): void;
+  refreshWorkspace(nextWorkspace?: Workspace | null): void;
+  getCacheStats(): { size: number; hits: number; misses: number; notModified: number };
   setVerbose(next: boolean): void;
   close(): Promise<void>;
 }
@@ -131,6 +138,7 @@ export interface CreateWorkspaceWatcherOptions {
   frontends?: DevServerHandle[];
   backends?: BackendServerHandle[];
   debounceMs?: number;
+  maxWaitMs?: number | null;
   logger?: unknown;
   prefixer?: unknown;
   silent?: boolean;

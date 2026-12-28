@@ -1264,7 +1264,7 @@ class TsxTransformer {
 
   /**
    * Transform the entire source file.
-   * @returns {{ code: string, usesH: boolean, usesFragment: boolean }}
+   * @returns {{ code: string, usesH: boolean, usesFragment: boolean, factory: string, fragmentFactory: string }}
    */
   transformAll() {
     const { code } = this.scanCode(false);
@@ -1272,6 +1272,8 @@ class TsxTransformer {
       code,
       usesH: this.usesH,
       usesFragment: this.usesFragment,
+      factory: this.factory,
+      fragmentFactory: this.fragmentFactory,
     };
   }
 
@@ -3160,6 +3162,22 @@ function injectFactoryImports(code, names, importSource) {
 // ---------------------------------------------------------------------------
 
 /**
+ * Transform JSX syntax into `h()` and `Fragment` calls without stripping TypeScript types,
+ * returning `{ code, usesH, usesFragment, factory, fragmentFactory }` so callers can safely
+ * reuse the transformed output in `compileTsx`.
+ * @param {string} source
+ * @param {{ filename?: string, factory?: string, fragmentFactory?: string }} [options]
+ * @returns {{ code: string, usesH: boolean, usesFragment: boolean, factory: string, fragmentFactory: string }}
+ */
+export function transformJsxDetailed(source, options = {}) {
+  if (typeof source !== 'string') {
+    throw new TypeError('transformJsxDetailed(source) expects a string');
+  }
+  const transformer = new TsxTransformer(source, options);
+  return transformer.transformAll();
+}
+
+/**
  * Transform JSX syntax into `h()` and `Fragment` calls without stripping TypeScript types.
  * @param {string} source
  * @param {{ filename?: string, factory?: string, fragmentFactory?: string }} [options]
@@ -3169,8 +3187,7 @@ export function transformJsx(source, options = {}) {
   if (typeof source !== 'string') {
     throw new TypeError('transformJsx(source) expects a string');
   }
-  const transformer = new TsxTransformer(source, options);
-  return transformer.transformAll().code;
+  return transformJsxDetailed(source, options).code;
 }
 
 /**
@@ -3283,6 +3300,7 @@ export function compileTs(source, filename = 'input.ts', options = {}) {
  *   runtimeImport?: string,
  *   autoImport?: boolean,
  *   onWarning?: (msg: string) => void,
+ *   pretransformedJsx?: { code: string, usesH: boolean, usesFragment: boolean, factory?: string, fragmentFactory?: string } | null,
  * }} [options]
  * @returns {string}
  */
@@ -3296,8 +3314,16 @@ export function compileTsx(source, filename = 'input.tsx', options = {}) {
   const runtimeImport = options.runtimeImport ?? importSource;
   const autoImport = options.autoImport !== false;
 
-  const transformer = new TsxTransformer(source, { filename, factory, fragmentFactory });
-  const { code: jsxTransformed, usesH, usesFragment } = transformer.transformAll();
+  const pre = options.pretransformedJsx;
+  const { code: jsxTransformed, usesH, usesFragment } =
+    pre &&
+    typeof pre.code === 'string' &&
+    typeof pre.usesH === 'boolean' &&
+    typeof pre.usesFragment === 'boolean' &&
+    pre.factory === factory &&
+    pre.fragmentFactory === fragmentFactory
+      ? pre
+      : new TsxTransformer(source, { filename, factory, fragmentFactory }).transformAll();
 
   const decResult = hasCodeDecorator(jsxTransformed)
     ? loadDecoratorCompiler().transformDecoratorsDetailed(jsxTransformed, { filename, onWarning: options.onWarning })

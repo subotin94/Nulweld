@@ -748,3 +748,98 @@ test('styles: M-25 regression — syncNulweldStyles() reproducibly applies DEFAU
     fs.rmSync(tmpOut, { recursive: true, force: true });
   }
 });
+
+test('styles: H-1/L-8 regressions — transformed overlay animations use backwards (not both/forwards), skeleton shimmer uses 200% 100%, and bridge/bundle stay synced', () => {
+  const transformedOverlaySelectors = [
+    String.raw`\.nc-dialog`,
+    String.raw`dialog\.nc-drawer-right\s+\.nc-drawer-panel`,
+    String.raw`dialog\.nc-drawer-left\s+\.nc-drawer-panel`,
+    String.raw`dialog\.nc-drawer-top\s+\.nc-drawer-panel`,
+    String.raw`dialog\.nc-drawer-bottom\s+\.nc-drawer-panel`,
+    String.raw`\.nc-popover-panel`,
+    String.raw`\.nc-menu-panel,\s*\.nc-select-overlay-panel,\s*\.nc-datepicker-overlay-panel`,
+    String.raw`\.nc-tooltip-bubble`,
+    String.raw`\.nc-toast-wrapper`,
+  ];
+
+  for (const [label, css] of [
+    ['bridge.css', bridgeCss],
+    ['nulweld-styles.css', bundleCss],
+  ]) {
+    // Extract the enhanced motion @media (prefers-reduced-motion: no-preference) block from bridge section
+    const motionIdx = css.indexOf('/* ── Enhanced Component Motion & Shimmer');
+    assert.ok(motionIdx !== -1, `${label}: expected Enhanced Component Motion section`);
+    const motionSection = css.slice(motionIdx);
+
+    for (const sel of transformedOverlaySelectors) {
+      const ruleRe = new RegExp(`${sel}\\s*\\{([^}]*)\\}`);
+      const m = motionSection.match(ruleRe);
+      assert.ok(m, `${label}: expected motion rule for ${sel}`);
+      assert.match(
+        m[1],
+        /animation:[^;]*\bbackwards\s*;/,
+        `${label}: ${sel} must use animation-fill-mode: backwards so finished transforms do not trap position:fixed descendants`,
+      );
+      assert.doesNotMatch(
+        m[1],
+        /animation:[^;]*\b(?:both|forwards)\b/,
+        `${label}: ${sel} must NOT use both/forwards fill-mode`,
+      );
+    }
+
+    // L-8: .nc-skeleton-animated background-size must be 200% 100% for seamless 100% -> -100% loop
+    const skelMatch = motionSection.match(/\.nc-skeleton-animated\s*\{([^}]*)\}/);
+    assert.ok(skelMatch, `${label}: expected .nc-skeleton-animated rule`);
+    assert.match(
+      skelMatch[1],
+      /background-size:\s*200%\s+100%\s*;/,
+      `${label}: .nc-skeleton-animated must use background-size: 200% 100%`,
+    );
+    assert.doesNotMatch(
+      skelMatch[1],
+      /background-size:\s*240%\s+100%/,
+      `${label}: .nc-skeleton-animated must not use snapping 240% 100% background-size`,
+    );
+  }
+
+  // Verify sync-styles.mjs generates byte-identical bridge.css and nulweld-styles.css tail
+  const tmpFixture = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-h1-'));
+  const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-h1-out-'));
+  try {
+    const libRoot = path.join(tmpFixture, 'src', 'lib');
+    fs.mkdirSync(path.join(libRoot, 'styles', 'theming'), { recursive: true });
+    fs.mkdirSync(path.join(libRoot, 'styles', 'themes'), { recursive: true });
+    fs.mkdirSync(path.join(libRoot, 'widget'), { recursive: true });
+    fs.writeFileSync(path.join(tmpFixture, 'package.json'), JSON.stringify({ name: '@nulweld/theme', version: '0.0.1' }));
+    fs.writeFileSync(path.join(tmpFixture, 'src', 'index.ts'), `export * from './lib/widget/rc-widget';\n`);
+    const bridgeRefs = [...new Set([...bridgeCss.matchAll(/var\(\s*--([a-zA-Z0-9_-]+)/g)].map((m) => m[1]))];
+    fs.writeFileSync(
+      path.join(libRoot, 'styles', 'theming', '_mapping.scss'),
+      `$rc-mapping: (\n  widget-color: #111111,\n${bridgeRefs.map((tok) => `  ${tok}: #222222,`).join('\n')}\n);\n`,
+    );
+    fs.writeFileSync(path.join(libRoot, 'styles', '_themes.scss'), `@use 'themes/default';\n`);
+    fs.writeFileSync(
+      path.join(libRoot, 'styles', 'themes', '_default.scss'),
+      `$theme: (\n  _color-scheme: light,\n  widget-color: #123456,\n);\n@include rc-register-theme($theme, default, null);\n`,
+    );
+    fs.writeFileSync(path.join(libRoot, 'styles', '_globals.scss'), `body { color: rc-theme('text-basic-color'); }\n`);
+    fs.writeFileSync(path.join(libRoot, 'widget', 'rc-widget.ts'), `@Component({ selector: 'rc-widget' })\nexport class RcWidget {}\n`);
+    fs.writeFileSync(path.join(libRoot, 'widget', 'rc-widget.scss'), `.rc-widget { color: rc-theme('widget-color'); }\n`);
+
+    syncNulweldStyles({ fromDir: tmpFixture, outDir: tmpOut });
+    const generatedBridge = fs.readFileSync(path.join(tmpOut, 'bridge.css'), 'utf8');
+    assert.equal(bridgeCss, generatedBridge, 'Committed packages/styles/bridge.css must match sync-styles.mjs output byte-for-byte');
+
+    const strippedBridge = generatedBridge.replace(
+      /^@layer\s+(?:rc|nc)\.reset,\s*(?:rc|nc)\.tokens,\s*(?:rc|nc)\.base,\s*(?:rc|nc)\.components;\r?\n*/m,
+      '',
+    );
+    assert.ok(
+      bundleCss.endsWith(strippedBridge),
+      'Committed packages/styles/nulweld-styles.css must end with the exact synced bridge.css payload',
+    );
+  } finally {
+    fs.rmSync(tmpFixture, { recursive: true, force: true });
+    fs.rmSync(tmpOut, { recursive: true, force: true });
+  }
+});

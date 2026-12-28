@@ -18,7 +18,7 @@ export const messages: TranslationCatalog = {
       NAV_COMPONENTS: 'Components',
       NAV_PLAYGROUND: 'Playground',
       SEARCH_PLACEHOLDER:
-        'Search 14 guides, 38 components, 5 labs, or actions...',
+        'Search 17 guides, 38 components, 5 labs, or actions...',
       SEARCH_BUTTON: 'Search docs...',
       SEARCH_TITLE: 'Quick Search',
       SEARCH_EMPTY: 'No matching docs, components, or playground labs.',
@@ -50,8 +50,9 @@ export const messages: TranslationCatalog = {
       CTA_COMPONENTS: '38 Nc* Components',
       CTA_PLAYGROUND: 'Live Playground',
       QUICKSTART_LABEL: 'Zero-Install Quickstart',
-      QUICKSTART_SCAFFOLD: 'Scaffold App',
-      QUICKSTART_DEMO: 'Run Local',
+      QUICKSTART_SCAFFOLD: 'Full-Stack',
+      QUICKSTART_BACKEND: 'Backend API',
+      QUICKSTART_WORKSPACE: 'Shared Lib',
       QUICKSTART_MCP: 'Start MCP',
       PREVIEW_TITLE: 'Live Reactive Preview',
       PREVIEW_MODE_HOOKS: 'signal() API',
@@ -94,6 +95,7 @@ export const messages: TranslationCatalog = {
       TAB_ORM: 'ORM Entity',
       TAB_RPC: 'Typed RPC',
       TAB_GUARDS: 'Middleware & Guards',
+      TAB_WORKSPACE: 'Workspace & Libs',
       PKGS_EYEBROW: 'Modular Ecosystem',
       PKGS_TITLE: '12 cohesive zero-dependency packages',
       PKGS_SUB:
@@ -119,7 +121,7 @@ export const messages: TranslationCatalog = {
         'Drop-in /__devtools API Explorer, ORM Entity Graph, extendable /admin CRUD console, and built-in stdio MCP server for AI coding agents.',
       CTA_BANNER_TITLE: 'Ready to build without a 500 MB node_modules folder?',
       CTA_BANNER_SUB:
-        'Read the 14 production guides, inspect all 38 Nulweld Components live, or test the architecture in 5 interactive playground labs.',
+        'Read the 17 production guides across Workspace, Frontend, Backend, and Full-Stack, inspect all 38 Nulweld Components live, or test the architecture in 5 interactive playground labs.',
     },
     DOCS: {
       TITLE: 'Documentation',
@@ -177,7 +179,7 @@ export const messages: TranslationCatalog = {
       TAB_SCHEMA: 'Schema & DTO Validator',
       TAB_PIPELINE: 'Pipeline & Guards Simulator',
       TAB_TOKENS: '775-Token Theme Explorer',
-      TAB_ARCH: '12-Package Architecture',
+      TAB_ARCH: 'Architecture & Workspace',
       SIGNALS_BATCH: 'Use batch() for multi-write actions',
       SIGNALS_PROMO: 'Apply Bundle Update (3 Writes)',
       SIGNALS_RESET: 'Reset Counters',
@@ -214,7 +216,7 @@ export const messages: TranslationCatalog = {
       NAV_COMPONENTS: 'Komponenten',
       NAV_PLAYGROUND: 'Playground',
       SEARCH_PLACEHOLDER:
-        '14 Leitfäden, 38 Komponenten, 5 Labs oder Aktionen suchen...',
+        '17 Leitfäden, 38 Komponenten, 5 Labs oder Aktionen suchen...',
       SEARCH_BUTTON: 'Doku suchen...',
       SEARCH_TITLE: 'Schnellsuche',
       SEARCH_EMPTY:
@@ -247,8 +249,9 @@ export const messages: TranslationCatalog = {
       CTA_COMPONENTS: '38 Nc* Komponenten',
       CTA_PLAYGROUND: 'Live-Playground',
       QUICKSTART_LABEL: 'Schnellstart ohne Installation',
-      QUICKSTART_SCAFFOLD: 'Projekt erstellen',
-      QUICKSTART_DEMO: 'Lokal starten',
+      QUICKSTART_SCAFFOLD: 'Full-Stack',
+      QUICKSTART_BACKEND: 'Backend-API',
+      QUICKSTART_WORKSPACE: 'Shared Lib',
       QUICKSTART_MCP: 'MCP starten',
       PREVIEW_TITLE: 'Live Reaktive Vorschau',
       PREVIEW_MODE_HOOKS: 'signal()-API',
@@ -292,6 +295,7 @@ export const messages: TranslationCatalog = {
       TAB_ORM: 'ORM-Entity',
       TAB_RPC: 'Typsicheres RPC',
       TAB_GUARDS: 'Middleware & Guards',
+      TAB_WORKSPACE: 'Workspace & Libs',
       PKGS_EYEBROW: 'Modulares Ökosystem',
       PKGS_TITLE: '12 fokussierte Zero-Dependency-Pakete',
       PKGS_SUB:
@@ -317,7 +321,7 @@ export const messages: TranslationCatalog = {
         'Integriertes /__devtools Portal, erweiterbare /admin Konsole und eingebauter stdio MCP-Server für KI-Agenten.',
       CTA_BANNER_TITLE: 'Bereit für Releases ohne 500-MB-node_modules-Ordner?',
       CTA_BANNER_SUB:
-        'Lesen Sie die 14 Leitfäden, testen Sie alle 38 Nulweld Components live oder experimentieren Sie in 5 Labs.',
+        'Lesen Sie die 17 Leitfäden zu Workspace, Frontend, Backend und Full-Stack, testen Sie alle 38 Nulweld Components live oder experimentieren Sie in 5 Labs.',
     },
     DOCS: {
       TITLE: 'Dokumentation',
@@ -375,7 +379,7 @@ export const messages: TranslationCatalog = {
       TAB_SCHEMA: 'Schema & DTO-Validator',
       TAB_PIPELINE: 'Pipeline & Guards Simulator',
       TAB_TOKENS: '775-Token-Explorer',
-      TAB_ARCH: '12-Paket-Architektur',
+      TAB_ARCH: 'Architektur & Workspace',
       SIGNALS_BATCH: 'batch() für Mehrfach-Updates nutzen',
       SIGNALS_PROMO: 'Paket-Update ausführen (3 Writes)',
       SIGNALS_RESET: 'Zähler zurücksetzen',

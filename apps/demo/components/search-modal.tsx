@@ -127,12 +127,12 @@ const PLAYGROUND_ENTRIES: readonly SearchEntry[] = [
   {
     id: 'lab-arch',
     group: 'Playground',
-    title: '12-Package Architecture Graph',
-    subtitle: 'Interactive dependency & runtime boundary explorer for all 12 packages',
+    title: '12-Package & Workspace Boundaries Lab',
+    subtitle: 'Interactive 12-package dependency graph plus live apps/ + libs/ shared-library boundary checker',
     to: '/playground?tab=architecture',
     icon: 'layers',
-    badge: '12 Pkgs',
-    keywords: 'architecture packages dependency graph browser node boundaries',
+    badge: 'Workspace',
+    keywords: 'architecture packages workspace shared libs importpath monorepo dependency graph browser node boundaries',
   },
 ];
 
@@ -317,7 +317,12 @@ export function filterSearchEntries(rawQuery: string): SearchEntry[] {
   if (!q) {
     return [
       ...SEARCH_INDEX.filter(
-        (e) => e.id === 'doc-getting-started' || e.id === 'doc-middleware-guards-pipeline' || e.id === 'doc-frontend-di-plugins',
+        (e) =>
+          e.id === 'doc-getting-started' ||
+          e.id === 'doc-workspace-monorepo' ||
+          e.id === 'doc-shared-libs-boundaries' ||
+          e.id === 'doc-server-kernel' ||
+          e.id === 'doc-middleware-guards-pipeline',
       ),
       ...SEARCH_INDEX.filter(
         (e) => e.id === 'comp-drawer' || e.id === 'comp-popover' || e.id === 'comp-stepper' || e.id === 'comp-breadcrumb',

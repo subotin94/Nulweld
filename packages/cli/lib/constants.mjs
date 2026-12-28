@@ -404,25 +404,44 @@ export const HMR_CLIENT_SCRIPT = `<script type="module" id="__nulweld_hmr_client
     if (ev.key === 'Escape') clearOverlay();
   });
 
-  const es = new EventSource('/__nulweld_hmr');
-  es.addEventListener('reload', () => {
-    clearOverlay();
-    location.reload();
-  });
-  es.addEventListener('css', (ev) => {
-    try {
-      const data = JSON.parse(ev.data || '{}');
-      if (!swapStylesheets(data.files, data.clearError)) location.reload();
-    } catch {
+  let es = null;
+  const closeEs = () => {
+    if (!es) return;
+    try { es.close(); } catch {}
+    es = null;
+  };
+  function connect() {
+    closeEs();
+    es = new EventSource('/__nulweld_hmr');
+    es.addEventListener('reload', () => {
+      clearOverlay();
+      closeEs();
       location.reload();
-    }
+    });
+    es.addEventListener('css', (ev) => {
+      try {
+        const data = JSON.parse(ev.data || '{}');
+        if (!swapStylesheets(data.files, data.clearError)) {
+          closeEs();
+          location.reload();
+        }
+      } catch {
+        closeEs();
+        location.reload();
+      }
+    });
+    es.addEventListener('error', (ev) => {
+      if (!ev || typeof ev.data !== 'string' || !ev.data) return;
+      try {
+        showOverlay(JSON.parse(ev.data));
+      } catch {}
+    });
+    es.addEventListener('clear-error', () => clearOverlay());
+  }
+  window.addEventListener('pagehide', closeEs);
+  window.addEventListener('pageshow', (ev) => {
+    if (ev.persisted) connect();
   });
-  es.addEventListener('error', (ev) => {
-    if (!ev || typeof ev.data !== 'string' || !ev.data) return;
-    try {
-      showOverlay(JSON.parse(ev.data));
-    } catch {}
-  });
-  es.addEventListener('clear-error', () => clearOverlay());
+  connect();
 })();
 </script>`;

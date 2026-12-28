@@ -12,8 +12,64 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+function isPathInsideDir(rootDir, targetPath) {
+  const normRoot = process.platform === 'win32' ? path.resolve(rootDir).toLowerCase() : path.resolve(rootDir);
+  const normTarget = process.platform === 'win32' ? path.resolve(targetPath).toLowerCase() : path.resolve(targetPath);
+  const rel = path.relative(normRoot, normTarget);
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
+function assertNoSymlinkPath(targetPath, safeRoots = []) {
+  const resolvedTarget = path.resolve(targetPath);
+  const fsRoot = path.parse(resolvedTarget).root;
+  let anchor = fsRoot;
+  for (const rawRoot of safeRoots) {
+    if (!rawRoot) continue;
+    const cand = path.resolve(rawRoot);
+    if (!isPathInsideDir(cand, resolvedTarget) || cand.length <= anchor.length) continue;
+    try {
+      if (fs.lstatSync(cand).isSymbolicLink()) continue;
+    } catch {
+      continue;
+    }
+    anchor = cand;
+  }
+
+  const rel = path.relative(anchor, resolvedTarget);
+  const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
+  let cur = anchor;
+
+  if (segments.length === 0 && anchor !== fsRoot) {
+    try {
+      if (fs.lstatSync(cur).isSymbolicLink()) {
+        throw new Error(`Refusing to write llms.txt output through symlinked path: ${cur}`);
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    return;
+  }
+
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    let st = null;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        break;
+      }
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to write llms.txt output through symlinked path: ${cur}`);
+    }
+  }
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,16 +87,19 @@ const DOC_ORDER = [
 
 const PORTAL_GUIDES = [
   { slug: 'getting-started', title: 'Getting Started' },
+  { slug: 'workspace-monorepo', title: 'Workspace & Monorepo Architecture' },
+  { slug: 'shared-libs-boundaries', title: 'Shared Libraries & Module Boundaries' },
   { slug: 'core-signals', title: 'Core Signals, Components & Primitives' },
   { slug: 'frontend-di-plugins', title: 'Frontend DI, Context & Custom Plugins' },
   { slug: 'router-i18n-http', title: 'Router Guards, i18n & Typed HTTP RPC' },
   { slug: 'ui-design-system', title: 'Nulweld Components (Nc*) & Fluent Tokens' },
-  { slug: 'schema-validation', title: 'Isomorphic Schema & DTO Validation' },
-  { slug: 'server-kernel', title: 'Backend Server Kernel & DI Modules' },
+  { slug: 'server-kernel', title: 'Backend Server Kernel & Standalone API' },
   { slug: 'backend-services-di', title: 'Backend Services, Providers & Scopes' },
   { slug: 'middleware-guards-pipeline', title: 'Middleware, Custom Guards, Pipes & Filters' },
   { slug: 'auth-security-realtime', title: 'Auth, Security, Realtime & Testing' },
   { slug: 'orm-database', title: 'Data Mapper ORM, Scopes & Migrations' },
+  { slug: 'schema-validation', title: 'Isomorphic Schema & DTO Validation' },
+  { slug: 'fullstack-ssr-architecture', title: 'Full-Stack Wiring, Single-Port SSR & ERP Blueprint' },
   { slug: 'devtools-admin', title: 'DevTools & RBAC Admin Panel' },
   { slug: 'cli-deployment', title: 'CLI, Workspace Graph & Production Builds' },
   { slug: 'ai-mcp-workflows', title: 'AI Tooling, Built-In MCP Server & llms.txt' },
@@ -117,28 +176,24 @@ export function generateLlmsTxt({ rootDir = REPO_ROOT, outDir = path.join(REPO_R
     const abs = path.join(rootDir, 'docs', docFile);
     if (!fs.existsSync(abs)) continue;
     fullSections.push(`\n---\n\n<!-- source: docs/${docFile} -->\n`);
-    fullSections.push(fs.readFileSync(abs, 'utf8').trim());
+    fullSections.push(fs.readFileSync(abs, 'utf8').replace(/\r\n?/g, '\n').trim());
   }
 
   for (const pkg of PACKAGE_ORDER) {
     const abs = path.join(rootDir, 'packages', pkg.dir, 'AGENTS.md');
     if (!fs.existsSync(abs)) continue;
     fullSections.push(`\n---\n\n<!-- source: packages/${pkg.dir}/AGENTS.md (${pkg.name}) -->\n`);
-    fullSections.push(fs.readFileSync(abs, 'utf8').trim());
+    fullSections.push(fs.readFileSync(abs, 'utf8').replace(/\r\n?/g, '\n').trim());
   }
 
-  fs.mkdirSync(outDir, { recursive: true });
-  const llmsPath = path.join(outDir, 'llms.txt');
-  const llmsFullPath = path.join(outDir, 'llms-full.txt');
-  for (const target of [outDir, llmsPath, llmsFullPath]) {
-    try {
-      if (fs.lstatSync(target).isSymbolicLink()) {
-        throw new Error(`Refusing to write llms.txt output through symlinked path: ${target}`);
-      }
-    } catch (err) {
-      if (err?.code !== 'ENOENT') throw err;
-    }
+  const resolvedOutDir = path.resolve(outDir);
+  const llmsPath = path.join(resolvedOutDir, 'llms.txt');
+  const llmsFullPath = path.join(resolvedOutDir, 'llms-full.txt');
+  const safeRoots = [os.tmpdir(), rootDir];
+  for (const target of [resolvedOutDir, llmsPath, llmsFullPath]) {
+    assertNoSymlinkPath(target, safeRoots);
   }
+  fs.mkdirSync(resolvedOutDir, { recursive: true });
   const llmsContent = llmsLines.join('\n');
   const llmsFullContent = fullSections.join('\n') + '\n';
 

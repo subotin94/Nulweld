@@ -50,15 +50,17 @@ export class Reveal extends Component<RevealProps> {
       return;
     }
 
-    const isInOrAboveViewport = () => {
+    const isAboveRevealFold = (ratio: number) => {
       const node = this.elRef.current;
       if (!node || typeof node.getBoundingClientRect !== 'function') return true;
       const rect = node.getBoundingClientRect();
       const vh = window.innerHeight || 900;
-      return rect.top <= vh * 1.04;
+      return rect.top <= vh * ratio;
     };
 
-    if (isInOrAboveViewport()) {
+    // Only skip entrance animation for elements already well inside the initial viewport
+    // so below-the-fold sections reliably animate as the user scrolls to them.
+    if (isAboveRevealFold(0.82)) {
       return;
     }
 
@@ -81,19 +83,19 @@ export class Reveal extends Component<RevealProps> {
     this.observer = new IntersectionObserver(
       (entries) => {
         for (let i = 0; i < entries.length; i++) {
-          if (entries[i].isIntersecting || isInOrAboveViewport()) {
+          if (entries[i].isIntersecting || isAboveRevealFold(0.9)) {
             revealNow();
             break;
           }
         }
       },
-      { rootMargin: '120px 0px 40px 0px', threshold: 0 },
+      { rootMargin: '0px 0px -10% 0px', threshold: 0.04 },
     );
     this.observer.observe(el);
 
     if (typeof window.addEventListener === 'function') {
       const onViewportChange = () => {
-        if (isInOrAboveViewport()) {
+        if (isAboveRevealFold(0.9)) {
           revealNow();
         }
       };
