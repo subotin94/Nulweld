@@ -516,6 +516,7 @@ export class ExecutionContext {
    *   ip?: string,
    *   query: Record<string, any>,
    *   cookies: Record<string, string>,
+   *   bodyOptions?: Record<string, any>,
    * }} init
    */
   constructor(init) {
@@ -534,6 +535,7 @@ export class ExecutionContext {
     /** @type {any} */
     this.body = undefined;
     this._bodyParsed = false;
+    this._bodyOptions = init.bodyOptions && typeof init.bodyOptions === 'object' ? init.bodyOptions : undefined;
     this._headersFinalized = false;
     this.rawHeaders = init.request.headers;
     /** @type {Record<string, string>} */
@@ -781,16 +783,24 @@ export function normalizeToResponse(result, ctx, route, isHeadFallback) {
   let response;
   /** @type {string | null} */
   let defaultContentType = null;
+  /** @type {number | null} */
+  let knownByteLength = null;
 
   if (isExplicitResponse) {
     response = result;
   } else if (result === undefined || result === null) {
     response = new Response(null, { status: effectiveStatus });
   } else if (typeof result === 'string') {
-    if (!isNullBodyStatus) defaultContentType = 'text/plain; charset=utf-8';
+    if (!isNullBodyStatus) {
+      defaultContentType = 'text/plain; charset=utf-8';
+      knownByteLength = Buffer.byteLength(result, 'utf8');
+    }
     response = new Response(dropBody ? null : result, { status: effectiveStatus });
   } else if (result instanceof Uint8Array || result instanceof ArrayBuffer) {
-    if (!isNullBodyStatus) defaultContentType = 'application/octet-stream';
+    if (!isNullBodyStatus) {
+      defaultContentType = 'application/octet-stream';
+      knownByteLength = result.byteLength;
+    }
     response = new Response(dropBody ? null : /** @type {any} */ (result), { status: effectiveStatus });
   } else if (result instanceof ReadableStream) {
     if (dropBody) {
@@ -798,8 +808,16 @@ export function normalizeToResponse(result, ctx, route, isHeadFallback) {
     }
     response = new Response(dropBody ? null : result, { status: effectiveStatus });
   } else {
-    if (!isNullBodyStatus) defaultContentType = 'application/json; charset=utf-8';
-    response = new Response(dropBody ? null : JSON.stringify(result), { status: effectiveStatus });
+    let serialized = null;
+    if (!isNullBodyStatus) {
+      defaultContentType = 'application/json; charset=utf-8';
+      const json = JSON.stringify(result);
+      serialized = json === undefined ? null : json;
+      if (serialized !== null) {
+        knownByteLength = Buffer.byteLength(serialized, 'utf8');
+      }
+    }
+    response = new Response(dropBody ? null : serialized, { status: effectiveStatus });
   }
 
   // Merge headers:
@@ -834,6 +852,14 @@ export function normalizeToResponse(result, ctx, route, isHeadFallback) {
 
   if (defaultContentType && !merged.has('content-type')) {
     merged.set('content-type', defaultContentType);
+  }
+  if (
+    knownByteLength !== null &&
+    !isNullBodyStatus &&
+    !merged.has('content-length') &&
+    !merged.has('content-encoding')
+  ) {
+    merged.set('content-length', String(knownByteLength));
   }
   if (ctx.requestId && !merged.has('x-request-id')) {
     merged.set('x-request-id', ctx.requestId);
@@ -988,6 +1014,7 @@ export class RequestPipeline {
             ip: transportMeta.ip,
             query: Object.create(null),
             cookies,
+            bodyOptions: this.bodyOptions,
           });
           /** @type {Response} */
           let response;

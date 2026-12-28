@@ -49,6 +49,9 @@ const DESIGN_TYPE_SYM = Symbol.for('nulweld.designType');
 /** Internal non-enumerable symbol used to detect cycles & bound recursion depth. */
 const MAX_NESTING_DEPTH = 64;
 
+/** Maximum object/array graph nodes visited per validation/serialization call to block O(2^d) DAG blowups. */
+const MAX_GRAPH_NODES = 100_000;
+
 // Linear-time validation regexes (zero ReDoS)
 const EMAIL_RE =
   /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
@@ -218,49 +221,137 @@ function isDtoOrPlainObject(value) {
 }
 
 /**
- * Checks recursively whether an object/array graph contains any own prototype-pollution key
- * or exceeds `MAX_NESTING_DEPTH` (failing closed past max depth).
- * @param {unknown} value
- * @param {Set<unknown>} [seen]
- * @param {number} [depth]
- * @returns {{ kind: 'forbidden_key' | 'max_depth', path: string[] } | null}
+ * Reconstructs the `max_depth` path from a memoized clean node whose `depth + height > MAX_NESTING_DEPTH`.
+ * @param {object} startNode
+ * @param {number} startDepth
+ * @param {Map<object, { height: number, deepestKey: string | null }>} cleanMemo
+ * @returns {string[]}
  */
-function findNestedForbiddenKey(value, seen = new Set(), depth = 0) {
-  if (value === null || typeof value !== 'object') return null;
-  if (depth > MAX_NESTING_DEPTH) return { kind: 'max_depth', path: [] };
-  if (seen.has(value)) return null;
+function reconstructMaxDepthPath(startNode, startDepth, cleanMemo) {
+  /** @type {string[]} */
+  const path = [];
+  let cur = startNode;
+  let curDepth = startDepth;
+  while (curDepth <= MAX_NESTING_DEPTH && cur !== null && typeof cur === 'object') {
+    const entry = cleanMemo.get(cur);
+    if (!entry || entry.deepestKey === null) break;
+    path.push(entry.deepestKey);
+    cur = /** @type {any} */ (cur)[entry.deepestKey];
+    curDepth += 1;
+  }
+  return path;
+}
+
+/**
+ * Depth- and height-memoized forbidden-key & nesting-depth scanner (`O(V + E)` on diamond DAGs).
+ * @param {unknown} value
+ * @param {Map<unknown, number>} activeDepths
+ * @param {number} depth
+ * @param {Map<object, { height: number, deepestKey: string | null }>} cleanMemo
+ * @returns {{ issue: { kind: 'forbidden_key' | 'max_depth', path: string[] } | null, height: number, lowlink: number }}
+ */
+function scanNestedForbiddenKey(value, activeDepths, depth, cleanMemo) {
+  if (value === null || typeof value !== 'object') {
+    return { issue: null, height: -1, lowlink: Infinity };
+  }
+  if (depth > MAX_NESTING_DEPTH) {
+    return { issue: { kind: 'max_depth', path: [] }, height: 0, lowlink: Infinity };
+  }
+  const activeAt = activeDepths.get(value);
+  if (activeAt !== undefined) {
+    return { issue: null, height: 0, lowlink: activeAt };
+  }
+  const cached = cleanMemo.get(value);
+  if (cached !== undefined) {
+    if (depth + cached.height <= MAX_NESTING_DEPTH) {
+      return { issue: null, height: cached.height, lowlink: Infinity };
+    }
+    return {
+      issue: { kind: 'max_depth', path: reconstructMaxDepthPath(value, depth, cleanMemo) },
+      height: cached.height,
+      lowlink: Infinity,
+    };
+  }
 
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
     for (const fk of FORBIDDEN_KEYS) {
-      if (hasOwn(value, fk)) return { kind: 'forbidden_key', path: [fk] };
+      if (hasOwn(value, fk)) {
+        return { issue: { kind: 'forbidden_key', path: [fk] }, height: 0, lowlink: Infinity };
+      }
     }
-    return null;
+    cleanMemo.set(value, { height: 0, deepestKey: null });
+    return { issue: null, height: 0, lowlink: Infinity };
   }
 
-  seen.add(value);
+  activeDepths.set(value, depth);
+  let maxHeight = 0;
+  /** @type {string | null} */
+  let deepestKey = null;
+  let minLowlink = Infinity;
   try {
     if (Array.isArray(value)) {
       for (const fk of FORBIDDEN_KEYS) {
-        if (hasOwn(value, fk)) return { kind: 'forbidden_key', path: [fk] };
+        if (hasOwn(value, fk)) {
+          return { issue: { kind: 'forbidden_key', path: [fk] }, height: 0, lowlink: Infinity };
+        }
       }
       for (let i = 0; i < value.length; i++) {
-        const sub = findNestedForbiddenKey(value[i], seen, depth + 1);
-        if (sub) return { kind: sub.kind, path: [String(i), ...sub.path] };
+        const sub = scanNestedForbiddenKey(value[i], activeDepths, depth + 1, cleanMemo);
+        if (sub.issue) {
+          return {
+            issue: { kind: sub.issue.kind, path: [String(i), ...sub.issue.path] },
+            height: maxHeight,
+            lowlink: minLowlink,
+          };
+        }
+        if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+        const childH = sub.height + 1;
+        if (childH > maxHeight) {
+          maxHeight = childH;
+          deepestKey = String(i);
+        }
       }
-      return null;
-    }
-
-    for (const key of Object.getOwnPropertyNames(value)) {
-      if (isForbiddenKey(key)) {
-        return { kind: 'forbidden_key', path: [key] };
+    } else {
+      for (const key of Object.getOwnPropertyNames(value)) {
+        if (isForbiddenKey(key)) {
+          return { issue: { kind: 'forbidden_key', path: [key] }, height: 0, lowlink: Infinity };
+        }
+        const sub = scanNestedForbiddenKey(/** @type {any} */ (value)[key], activeDepths, depth + 1, cleanMemo);
+        if (sub.issue) {
+          return {
+            issue: { kind: sub.issue.kind, path: [key, ...sub.issue.path] },
+            height: maxHeight,
+            lowlink: minLowlink,
+          };
+        }
+        if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+        const childH = sub.height + 1;
+        if (childH > maxHeight) {
+          maxHeight = childH;
+          deepestKey = key;
+        }
       }
-      const sub = findNestedForbiddenKey(/** @type {any} */ (value)[key], seen, depth + 1);
-      if (sub) return { kind: sub.kind, path: [key, ...sub.path] };
     }
-    return null;
+    if (minLowlink >= depth) {
+      cleanMemo.set(value, { height: maxHeight, deepestKey });
+    }
+    return { issue: null, height: maxHeight, lowlink: minLowlink };
   } finally {
-    seen.delete(value);
+    activeDepths.delete(value);
   }
+}
+
+/**
+ * Checks recursively whether an object/array graph contains any own prototype-pollution key
+ * or exceeds `MAX_NESTING_DEPTH` (failing closed past max depth).
+ * @param {unknown} value
+ * @param {Map<unknown, number>} [activeDepths]
+ * @param {number} [depth]
+ * @param {Map<object, { height: number, deepestKey: string | null }>} [cleanMemo]
+ * @returns {{ kind: 'forbidden_key' | 'max_depth', path: string[] } | null}
+ */
+function findNestedForbiddenKey(value, activeDepths = new Map(), depth = 0, cleanMemo = new Map()) {
+  return scanNestedForbiddenKey(value, activeDepths, depth, cleanMemo).issue;
 }
 
 /**
@@ -467,6 +558,18 @@ function matchesGroups(itemGroups, always, activeGroups) {
   return false;
 }
 
+/**
+ * Checks whether an inherited `@IsDefined` entry or rule is suppressed by a subclass
+ * grouped `@IsOptional({ groups })` override for the current `activeGroups`.
+ * @param {readonly { groups: readonly string[] | null, always: boolean }[] | undefined} suppressedBy
+ * @param {readonly string[] | undefined} activeGroups
+ * @returns {boolean}
+ */
+function isSuppressedByOptionalOverride(suppressedBy, activeGroups) {
+  if (!Array.isArray(suppressedBy) || suppressedBy.length === 0) return false;
+  return suppressedBy.some((ov) => matchesGroups(ov.groups, ov.always, activeGroups));
+}
+
 // ---------------------------------------------------------------------------
 // Own & Inherited Class Metadata Registry
 // ---------------------------------------------------------------------------
@@ -644,6 +747,28 @@ function getResolvedClassMeta(ctor) {
           existing.defined = false;
           existing.definedEntries = [];
           existing.rules = existing.rules.filter((r) => r.kind !== 'isDefined');
+        } else if (src.optional && !hasUnconditionalDefined && src.optionalEntries.length > 0) {
+          const groupedOverrides = src.optionalEntries
+            .filter((e) => Array.isArray(e.groups) && e.groups.length > 0)
+            .map((e) => ({ groups: e.groups.slice(), always: Boolean(e.always) }));
+          if (groupedOverrides.length > 0) {
+            existing.definedEntries = existing.definedEntries.map((e) => ({
+              ...e,
+              suppressedBy: e.suppressedBy
+                ? e.suppressedBy.concat(groupedOverrides)
+                : groupedOverrides.slice(),
+            }));
+            existing.rules = existing.rules.map((r) =>
+              r.kind === 'isDefined'
+                ? {
+                    ...r,
+                    suppressedBy: r.suppressedBy
+                      ? r.suppressedBy.concat(groupedOverrides)
+                      : groupedOverrides.slice(),
+                  }
+                : r,
+            );
+          }
         }
         existing.rules = existing.rules.concat(src.rules);
         existing.transforms = existing.transforms.concat(src.transforms);
@@ -1666,7 +1791,11 @@ function convertWithTypeCtor(TypeCtor, val, opts, depth, path) {
     const childOpts = {
       whitelist: opts.whitelist,
       forbidNonWhitelisted: opts.forbidNonWhitelisted,
+      skipNestedForbiddenCheck: opts.skipNestedForbiddenCheck,
       groups: opts.groups,
+      hydratedInstances: opts.hydratedInstances,
+      _forbiddenCleanMemo: opts._forbiddenCleanMemo,
+      _budget: opts._budget,
     };
     return plainToInstanceInternal(TypeCtor, val, childOpts, depth + 1, path);
   }
@@ -1678,7 +1807,7 @@ function convertWithTypeCtor(TypeCtor, val, opts, depth, path) {
  * @template T
  * @param {new (...args: any[]) => T} DtoClass
  * @param {unknown} plain
- * @param {{ whitelist?: boolean, forbidNonWhitelisted?: boolean, groups?: readonly string[] }} opts
+ * @param {Record<string, any>} opts
  * @param {number} depth
  * @param {readonly (string | number)[]} [path=[]]
  * @returns {T}
@@ -1693,11 +1822,32 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
     throw new TypeError('plainToInstance() expects a DTO class constructor');
   }
 
+  const budget = opts._budget ?? { count: 0, limit: MAX_GRAPH_NODES };
+  budget.count += 1;
+  if (budget.count > budget.limit) {
+    throw new SchemaValidationError([
+      {
+        path: path.slice(),
+        code: 'max_complexity',
+        message: `Maximum DTO hydration node limit (${budget.limit}) exceeded`,
+      },
+    ]);
+  }
+
   const resolved = getResolvedClassMeta(DtoClass);
   const instance = new DtoClass();
   if (!isDtoOrPlainObject(plain)) {
+    if (opts.hydratedInstances instanceof WeakSet) {
+      opts.hydratedInstances.add(instance);
+    }
     return instance;
   }
+
+  const forbiddenCleanMemo = opts._forbiddenCleanMemo ?? new Map();
+  const effectiveOpts =
+    opts._budget === budget && opts._forbiddenCleanMemo === forbiddenCleanMemo
+      ? opts
+      : { ...opts, _budget: budget, _forbiddenCleanMemo: forbiddenCleanMemo };
 
   const whitelist = Boolean(opts.whitelist || opts.forbidNonWhitelisted);
   const forbidNonWhitelisted = Boolean(opts.forbidNonWhitelisted);
@@ -1749,7 +1899,7 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
     if (!Object.prototype.propertyIsEnumerable.call(plain, key)) continue;
     let rawVal = /** @type {any} */ (plain)[key];
     if (!opts.skipNestedForbiddenCheck && rawVal !== null && typeof rawVal === 'object') {
-      const scan = findNestedForbiddenKey(rawVal, new Set(), depth + 1);
+      const scan = findNestedForbiddenKey(rawVal, new Map(), depth + 1, forbiddenCleanMemo);
       if (scan) {
         if (scan.kind === 'max_depth') {
           throw new SchemaValidationError([
@@ -1830,7 +1980,7 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
     // Apply @Type(() => Target) recursion / primitive coercion
     if (pm.typeFn && val !== undefined && val !== null) {
       const TypeCtor = pm.typeFn();
-      val = convertWithTypeCtor(TypeCtor, val, opts, depth, path.concat(propName));
+      val = convertWithTypeCtor(TypeCtor, val, effectiveOpts, depth, path.concat(propName));
     }
 
     // Apply @Transform / @Trim / @ToLowerCase / @ToNumber / @ToBoolean / @ToDate
@@ -1845,6 +1995,9 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
     }
   }
 
+  if (opts.hydratedInstances instanceof WeakSet) {
+    opts.hydratedInstances.add(instance);
+  }
   return instance;
 }
 
@@ -1874,7 +2027,7 @@ export function plainToInstance(DtoClass, plain, options = {}) {
  * @returns {any}
  */
 export function instanceToPlain(instance, options = {}) {
-  return instanceToPlainInternal(instance, options, new Map(), 0);
+  return instanceToPlainInternal(instance, options, new Map(), 0, { count: 0, limit: MAX_GRAPH_NODES });
 }
 
 /**
@@ -1882,9 +2035,10 @@ export function instanceToPlain(instance, options = {}) {
  * @param {{ excludeExtraneousValues?: boolean, groups?: readonly string[] }} options
  * @param {Map<unknown, unknown>} activeAncestors
  * @param {number} depth
+ * @param {{ count: number, limit: number }} budget
  * @returns {any}
  */
-function instanceToPlainInternal(value, options, activeAncestors, depth) {
+function instanceToPlainInternal(value, options, activeAncestors, depth, budget) {
   if (value === null || value === undefined || typeof value !== 'object') {
     return value;
   }
@@ -1907,13 +2061,24 @@ function instanceToPlainInternal(value, options, activeAncestors, depth) {
     return value;
   }
 
+  budget.count += 1;
+  if (budget.count > budget.limit) {
+    throw new SchemaValidationError([
+      {
+        path: [],
+        code: 'max_complexity',
+        message: `Maximum serialization node limit (${budget.limit}) exceeded`,
+      },
+    ]);
+  }
+
   if (Array.isArray(value)) {
     /** @type {unknown[]} */
     const outArr = [];
     activeAncestors.set(value, outArr);
     try {
       for (let i = 0; i < value.length; i++) {
-        outArr.push(instanceToPlainInternal(value[i], options, activeAncestors, depth + 1));
+        outArr.push(instanceToPlainInternal(value[i], options, activeAncestors, depth + 1, budget));
       }
       return outArr;
     } finally {
@@ -1971,7 +2136,7 @@ function instanceToPlainInternal(value, options, activeAncestors, depth) {
       }
 
       const outKey = pm?.exposeName && !isForbiddenKey(pm.exposeName) ? pm.exposeName : key;
-      defineSafeProperty(out, outKey, instanceToPlainInternal(fieldVal, options, activeAncestors, depth + 1));
+      defineSafeProperty(out, outKey, instanceToPlainInternal(fieldVal, options, activeAncestors, depth + 1, budget));
     }
 
     return out;
@@ -2013,25 +2178,91 @@ export class ClassValidationError {
 }
 
 /**
- * Recursively collects `ClassValidationError` trees for own/nested forbidden prototype-pollution keys
- * or excessive nesting depth inside arbitrary plain objects/arrays.
- * @param {unknown} value
- * @param {Set<unknown>} seen
- * @param {number} depth
- * @returns {ClassValidationError[]}
+ * Shared traversal state for `validateInstanceInternal` and `collectNestedForbiddenErrors`.
+ * Provides cycle tracking, depth-aware height memoization (O(V + E) on diamond DAGs), and a node budget.
+ * @returns {{
+ *   activeDepths: Map<unknown, number>,
+ *   forbiddenCleanMemo: Map<object, { height: number, deepestKey: string | null }>,
+ *   validatedCleanMemo: Map<object, { height: number }>,
+ *   validatedHydratedCleanMemo: Map<object, { height: number }>,
+ *   hydratedPlainCleanMemo: Map<Function, Map<object, { height: number }>>,
+ *   budget: { count: number, limit: number },
+ * }}
  */
-function collectNestedForbiddenErrors(value, seen, depth) {
-  if (value === null || typeof value !== 'object') return [];
-  if (depth > MAX_NESTING_DEPTH) {
-    return [
-      new ClassValidationError({
-        property: '',
-        value,
-        constraints: { maxDepth: `Maximum validation nesting depth (${MAX_NESTING_DEPTH}) exceeded` },
-      }),
-    ];
+function createValidationWalkState() {
+  return {
+    activeDepths: new Map(),
+    forbiddenCleanMemo: new Map(),
+    validatedCleanMemo: new Map(),
+    validatedHydratedCleanMemo: new Map(),
+    hydratedPlainCleanMemo: new Map(),
+    budget: { count: 0, limit: MAX_GRAPH_NODES },
+  };
+}
+
+/**
+ * Internal height-memoized forbidden-key & max-depth error collector (`O(V + E)` on clean diamond DAGs).
+ * @param {unknown} value
+ * @param {ReturnType<typeof createValidationWalkState>} state
+ * @param {number} depth
+ * @returns {{ errors: ClassValidationError[], height: number, lowlink: number }}
+ */
+function collectNestedForbiddenErrorsWithMeta(value, state, depth) {
+  if (value === null || typeof value !== 'object') {
+    return { errors: [], height: -1, lowlink: Infinity };
   }
-  if (seen.has(value)) return [];
+  if (depth > MAX_NESTING_DEPTH) {
+    return {
+      errors: [
+        new ClassValidationError({
+          property: '',
+          value,
+          constraints: { maxDepth: `Maximum validation nesting depth (${MAX_NESTING_DEPTH}) exceeded` },
+        }),
+      ],
+      height: 0,
+      lowlink: Infinity,
+    };
+  }
+  const activeAt = state.activeDepths.get(value);
+  if (activeAt !== undefined) {
+    return { errors: [], height: 0, lowlink: activeAt };
+  }
+  const cached = state.forbiddenCleanMemo.get(value);
+  if (cached !== undefined) {
+    if (depth + cached.height <= MAX_NESTING_DEPTH) {
+      return { errors: [], height: cached.height, lowlink: Infinity };
+    }
+    const maxPath = reconstructMaxDepthPath(value, depth, state.forbiddenCleanMemo);
+    /** @type {ClassValidationError} */
+    let leafErr = new ClassValidationError({
+      property: '',
+      value,
+      constraints: { maxDepth: `Maximum validation nesting depth (${MAX_NESTING_DEPTH}) exceeded` },
+    });
+    for (let i = maxPath.length - 1; i >= 0; i -= 1) {
+      leafErr = new ClassValidationError({
+        property: maxPath[i],
+        children: [leafErr],
+      });
+    }
+    return { errors: [leafErr], height: cached.height, lowlink: Infinity };
+  }
+
+  state.budget.count += 1;
+  if (state.budget.count > state.budget.limit) {
+    return {
+      errors: [
+        new ClassValidationError({
+          property: '',
+          value,
+          constraints: { maxComplexity: `Maximum validation node limit (${state.budget.limit}) exceeded` },
+        }),
+      ],
+      height: 0,
+      lowlink: Infinity,
+    };
+  }
 
   /** @type {ClassValidationError[]} */
   const found = [];
@@ -2048,10 +2279,17 @@ function collectNestedForbiddenErrors(value, seen, depth) {
         );
       }
     }
-    return found;
+    if (found.length === 0) {
+      state.forbiddenCleanMemo.set(value, { height: 0, deepestKey: null });
+    }
+    return { errors: found, height: 0, lowlink: Infinity };
   }
 
-  seen.add(value);
+  state.activeDepths.set(value, depth);
+  let maxHeight = 0;
+  /** @type {string | null} */
+  let deepestKey = null;
+  let minLowlink = Infinity;
   try {
     if (Array.isArray(value)) {
       for (const fk of FORBIDDEN_KEYS) {
@@ -2067,89 +2305,161 @@ function collectNestedForbiddenErrors(value, seen, depth) {
         }
       }
       for (let i = 0; i < value.length; i++) {
-        const sub = collectNestedForbiddenErrors(value[i], seen, depth + 1);
-        if (sub.length > 0) {
+        const sub = collectNestedForbiddenErrorsWithMeta(value[i], state, depth + 1);
+        if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+        const childH = sub.height + 1;
+        if (childH > maxHeight) {
+          maxHeight = childH;
+          deepestKey = String(i);
+        }
+        if (sub.errors.length > 0) {
           found.push(
             new ClassValidationError({
               target: value,
               property: String(i),
               value: value[i],
-              children: sub,
+              children: sub.errors,
             }),
           );
+          if (state.budget.count > state.budget.limit) break;
         }
       }
-      return found;
-    }
-
-    for (const key of Object.getOwnPropertyNames(value)) {
-      if (isForbiddenKey(key)) {
-        found.push(
-          new ClassValidationError({
-            target: value,
-            property: key,
-            value: /** @type {any} */ (value)[key],
-            constraints: { forbidden_key: `Forbidden property key "${key}" is not allowed` },
-          }),
-        );
-        continue;
+    } else {
+      for (const key of Object.getOwnPropertyNames(value)) {
+        if (isForbiddenKey(key)) {
+          found.push(
+            new ClassValidationError({
+              target: value,
+              property: key,
+              value: /** @type {any} */ (value)[key],
+              constraints: { forbidden_key: `Forbidden property key "${key}" is not allowed` },
+            }),
+          );
+          continue;
+        }
+        if (!Object.prototype.propertyIsEnumerable.call(value, key)) continue;
+        const sub = collectNestedForbiddenErrorsWithMeta(/** @type {any} */ (value)[key], state, depth + 1);
+        if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+        const childH = sub.height + 1;
+        if (childH > maxHeight) {
+          maxHeight = childH;
+          deepestKey = key;
+        }
+        if (sub.errors.length > 0) {
+          found.push(
+            new ClassValidationError({
+              target: value,
+              property: key,
+              value: /** @type {any} */ (value)[key],
+              children: sub.errors,
+            }),
+          );
+          if (state.budget.count > state.budget.limit) break;
+        }
       }
-      if (!Object.prototype.propertyIsEnumerable.call(value, key)) continue;
-      const sub = collectNestedForbiddenErrors(/** @type {any} */ (value)[key], seen, depth + 1);
-      if (sub.length > 0) {
-        found.push(
-          new ClassValidationError({
-            target: value,
-            property: key,
-            value: /** @type {any} */ (value)[key],
-            children: sub,
-          }),
-        );
-      }
     }
-    return found;
+    if (found.length === 0 && minLowlink >= depth) {
+      state.forbiddenCleanMemo.set(value, { height: maxHeight, deepestKey });
+    }
+    return { errors: found, height: maxHeight, lowlink: minLowlink };
   } finally {
-    seen.delete(value);
+    state.activeDepths.delete(value);
   }
 }
 
 /**
- * Internal recursive validation of a DTO instance.
- * @param {any} instance
- * @param {{
- *   groups?: readonly string[],
- *   skipMissingProperties?: boolean,
- *   whitelist?: boolean,
- *   forbidNonWhitelisted?: boolean,
- *   stopAtFirstError?: boolean,
- * }} opts
- * @param {Set<unknown>} seen
+ * Recursively collects `ClassValidationError` trees for own/nested forbidden prototype-pollution keys
+ * or excessive nesting depth inside arbitrary plain objects/arrays.
+ * @param {unknown} value
+ * @param {ReturnType<typeof createValidationWalkState>} state
  * @param {number} depth
  * @returns {ClassValidationError[]}
  */
-function validateInstanceInternal(instance, opts, seen, depth) {
+function collectNestedForbiddenErrors(value, state, depth) {
+  return collectNestedForbiddenErrorsWithMeta(value, state, depth).errors;
+}
+
+/**
+ * Internal recursive validation of a DTO instance returning errors plus subtree height/lowlink for memoization.
+ * @param {any} instance
+ * @param {Record<string, any>} opts
+ * @param {ReturnType<typeof createValidationWalkState>} state
+ * @param {number} depth
+ * @returns {{ errors: ClassValidationError[], height: number, lowlink: number }}
+ */
+function validateInstanceWithMeta(instance, opts, state, depth) {
   if (depth > MAX_NESTING_DEPTH) {
-    return [
-      new ClassValidationError({
-        property: '',
-        value: instance,
-        constraints: { maxDepth: `Maximum validation nesting depth (${MAX_NESTING_DEPTH}) exceeded` },
-      }),
-    ];
+    return {
+      errors: [
+        new ClassValidationError({
+          property: '',
+          value: instance,
+          constraints: { maxDepth: `Maximum validation nesting depth (${MAX_NESTING_DEPTH}) exceeded` },
+        }),
+      ],
+      height: 0,
+      lowlink: Infinity,
+    };
   }
   if (!isDtoOrPlainObject(instance)) {
-    return [
-      new ClassValidationError({
-        property: '',
-        value: instance,
-        constraints: { isObject: `Expected DTO object instance, received ${describeValueType(instance)}` },
-      }),
-    ];
+    return {
+      errors: [
+        new ClassValidationError({
+          property: '',
+          value: instance,
+          constraints: { isObject: `Expected DTO object instance, received ${describeValueType(instance)}` },
+        }),
+      ],
+      height: 0,
+      lowlink: Infinity,
+    };
   }
-  if (seen.has(instance)) {
-    return [];
+  const activeAt = state.activeDepths.get(instance);
+  if (activeAt !== undefined) {
+    return { errors: [], height: 0, lowlink: activeAt };
   }
-  seen.add(instance);
+
+  const skipWhitelistHere = Boolean(opts.skipRootWhitelistCheck || opts.hydratedInstances?.has(instance));
+  const canMemo = depth > 0;
+  const cleanMap = skipWhitelistHere ? state.validatedHydratedCleanMemo : state.validatedCleanMemo;
+  if (canMemo) {
+    const cached = cleanMap.get(instance);
+    if (cached !== undefined) {
+      if (depth + cached.height <= MAX_NESTING_DEPTH) {
+        return { errors: [], height: cached.height, lowlink: Infinity };
+      }
+      return {
+        errors: [
+          new ClassValidationError({
+            property: '',
+            value: instance,
+            constraints: { maxDepth: `Maximum validation nesting depth (${MAX_NESTING_DEPTH}) exceeded` },
+          }),
+        ],
+        height: cached.height,
+        lowlink: Infinity,
+      };
+    }
+  }
+
+  state.budget.count += 1;
+  if (state.budget.count > state.budget.limit) {
+    return {
+      errors: [
+        new ClassValidationError({
+          property: '',
+          value: instance,
+          constraints: { maxComplexity: `Maximum validation node limit (${state.budget.limit}) exceeded` },
+        }),
+      ],
+      height: 0,
+      lowlink: Infinity,
+    };
+  }
+
+  state.activeDepths.set(instance, depth);
+  let maxHeight = 0;
+  let minLowlink = Infinity;
   try {
     const proto = Object.getPrototypeOf(instance);
     const ctor = proto ? proto.constructor : undefined;
@@ -2174,19 +2484,24 @@ function validateInstanceInternal(instance, opts, seen, depth) {
     if (!resolved) {
       for (const key of Object.keys(instance)) {
         if (isForbiddenKey(key)) continue;
-        const sub = collectNestedForbiddenErrors(instance[key], seen, depth + 1);
-        if (sub.length > 0) {
+        const sub = collectNestedForbiddenErrorsWithMeta(instance[key], state, depth + 1);
+        if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+        if (sub.height + 1 > maxHeight) maxHeight = sub.height + 1;
+        if (sub.errors.length > 0) {
           errors.push(
             new ClassValidationError({
               target: instance,
               property: key,
               value: instance[key],
-              children: sub,
+              children: sub.errors,
             }),
           );
         }
       }
-      return errors;
+      if (canMemo && errors.length === 0 && minLowlink >= depth) {
+        cleanMap.set(instance, { height: maxHeight });
+      }
+      return { errors, height: maxHeight, lowlink: minLowlink };
     }
 
     const activeGroups = opts.groups;
@@ -2208,21 +2523,23 @@ function validateInstanceInternal(instance, opts, seen, depth) {
       if (isForbiddenKey(key) || activeDtoPropSet.has(key)) continue;
       const val = instance[key];
       if (val !== null && typeof val === 'object') {
-        const sub = collectNestedForbiddenErrors(val, seen, depth + 1);
-        if (sub.length > 0) {
+        const sub = collectNestedForbiddenErrorsWithMeta(val, state, depth + 1);
+        if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+        if (sub.height + 1 > maxHeight) maxHeight = sub.height + 1;
+        if (sub.errors.length > 0) {
           errors.push(
             new ClassValidationError({
               target: instance,
               property: key,
               value: val,
-              children: sub,
+              children: sub.errors,
             }),
           );
         }
       }
     }
 
-    if (!opts.skipRootWhitelistCheck && (opts.whitelist || opts.forbidNonWhitelisted)) {
+    if (!skipWhitelistHere && (opts.whitelist || opts.forbidNonWhitelisted)) {
       const allowed = new Set(activeDtoProps);
       if (extraKeys) {
         for (const ek of extraKeys) allowed.add(ek);
@@ -2255,6 +2572,8 @@ function validateInstanceInternal(instance, opts, seen, depth) {
       forbidNonWhitelisted: false,
       groups: activeGroups,
       skipNestedDtoHydration: true,
+      _forbiddenCleanMemo: state.forbiddenCleanMemo,
+      _budget: state.budget,
     };
 
     const childValidateOpts = {
@@ -2263,6 +2582,7 @@ function validateInstanceInternal(instance, opts, seen, depth) {
       whitelist: opts.whitelist,
       forbidNonWhitelisted: opts.forbidNonWhitelisted,
       stopAtFirstError: opts.stopAtFirstError,
+      hydratedInstances: opts.hydratedInstances,
     };
 
     const hydratedChildValidateOpts = {
@@ -2275,10 +2595,11 @@ function validateInstanceInternal(instance, opts, seen, depth) {
      * enforces `forbidNonWhitelisted` / `whitelist` against the target DTO's active (non-excluded) keys.
      * @param {any} rawObj
      * @param {Function} ExpectedCtor
-     * @returns {ClassValidationError[]}
+     * @returns {{ errors: ClassValidationError[], height: number, lowlink: number }}
      */
     const inspectNestedPlainObject = (rawObj, ExpectedCtor) => {
-      const nestedErrors = collectNestedForbiddenErrors(rawObj, seen, depth + 1);
+      const sub = collectNestedForbiddenErrorsWithMeta(rawObj, state, depth + 1);
+      const nestedErrors = sub.errors.slice();
       if (opts.whitelist || opts.forbidNonWhitelisted) {
         const childResolved = getResolvedClassMeta(ExpectedCtor);
         const childAllowed = new Set();
@@ -2306,7 +2627,7 @@ function validateInstanceInternal(instance, opts, seen, depth) {
           }
         }
       }
-      return nestedErrors;
+      return { errors: nestedErrors, height: sub.height, lowlink: sub.lowlink };
     };
 
     /**
@@ -2327,13 +2648,50 @@ function validateInstanceInternal(instance, opts, seen, depth) {
       }
     };
 
+    /**
+     * Validates a single nested child object (plain or DTO instance) with height memoization.
+     * @param {any} childVal
+     * @param {any} ExpectedCtor
+     * @returns {{ errors: ClassValidationError[], height: number, lowlink: number }}
+     */
+    const validateNestedChild = (childVal, ExpectedCtor) => {
+      const needsHydrate = Boolean(ExpectedCtor && isDtoClass(ExpectedCtor) && !(childVal instanceof ExpectedCtor));
+      if (!needsHydrate) {
+        return validateInstanceWithMeta(childVal, childValidateOpts, state, depth + 1);
+      }
+      let ctorCache = state.hydratedPlainCleanMemo.get(ExpectedCtor);
+      const cachedPlain = ctorCache ? ctorCache.get(childVal) : undefined;
+      if (cachedPlain !== undefined && depth + 1 + cachedPlain.height <= MAX_NESTING_DEPTH) {
+        return { errors: [], height: cachedPlain.height, lowlink: Infinity };
+      }
+      const inspected = inspectNestedPlainObject(childVal, ExpectedCtor);
+      const targetObj = hydrateNestedForValidation(ExpectedCtor, childVal);
+      const nestedRes = validateInstanceWithMeta(targetObj, hydratedChildValidateOpts, state, depth + 1);
+      const combinedErrors =
+        inspected.errors.length > 0 ? [...inspected.errors, ...nestedRes.errors] : nestedRes.errors;
+      const combinedHeight = Math.max(inspected.height, nestedRes.height);
+      const combinedLowlink = Math.min(inspected.lowlink, nestedRes.lowlink);
+      if (combinedErrors.length === 0 && combinedLowlink >= depth + 1) {
+        if (!ctorCache) {
+          ctorCache = new Map();
+          state.hydratedPlainCleanMemo.set(ExpectedCtor, ctorCache);
+        }
+        ctorCache.set(childVal, { height: combinedHeight });
+      }
+      return { errors: combinedErrors, height: combinedHeight, lowlink: combinedLowlink };
+    };
+
     for (const propName of activeDtoProps) {
       const pm = resolved.properties[propName];
       const value = instance[propName];
 
       const isDefinedActive =
         pm.definedEntries.length > 0
-          ? pm.definedEntries.some((e) => matchesGroups(e.groups, e.always, activeGroups))
+          ? pm.definedEntries.some(
+              (e) =>
+                matchesGroups(e.groups, e.always, activeGroups) &&
+                !isSuppressedByOptionalOverride(e.suppressedBy, activeGroups),
+            )
           : pm.defined;
       const isOptionalActive =
         pm.optionalEntries.length > 0
@@ -2366,6 +2724,9 @@ function validateInstanceInternal(instance, opts, seen, depth) {
 
       for (const rule of pm.rules) {
         if (!matchesGroups(rule.groups, rule.always, activeGroups)) {
+          continue;
+        }
+        if (rule.kind === 'isDefined' && isSuppressedByOptionalOverride(rule.suppressedBy, activeGroups)) {
           continue;
         }
         if (rule.each) {
@@ -2408,7 +2769,10 @@ function validateInstanceInternal(instance, opts, seen, depth) {
                 ? vn.message
                 : `${propName} must be an array of nested objects`;
             if (value !== null && typeof value === 'object') {
-              for (const fe of collectNestedForbiddenErrors(value, seen, depth + 1)) {
+              const sub = collectNestedForbiddenErrorsWithMeta(value, state, depth + 1);
+              if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+              if (sub.height + 1 > maxHeight) maxHeight = sub.height + 1;
+              for (const fe of sub.errors) {
                 children.push(fe);
               }
             }
@@ -2428,10 +2792,13 @@ function validateInstanceInternal(instance, opts, seen, depth) {
             for (let i = 0; i < value.length; i++) {
               const elem = value[i];
               if (!isDtoOrPlainObject(elem)) {
-                const elemForbidden =
-                  elem !== null && typeof elem === 'object'
-                    ? collectNestedForbiddenErrors(elem, seen, depth + 1)
-                    : [];
+                let elemForbidden = [];
+                if (elem !== null && typeof elem === 'object') {
+                  const sub = collectNestedForbiddenErrorsWithMeta(elem, state, depth + 1);
+                  if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+                  if (sub.height + 1 > maxHeight) maxHeight = sub.height + 1;
+                  elemForbidden = sub.errors;
+                }
                 children.push(
                   new ClassValidationError({
                     target: instance,
@@ -2448,27 +2815,16 @@ function validateInstanceInternal(instance, opts, seen, depth) {
                 );
                 continue;
               }
-              const needsHydrate = Boolean(ExpectedCtor && isDtoClass(ExpectedCtor) && !(elem instanceof ExpectedCtor));
-              const forbiddenErrors = needsHydrate ? inspectNestedPlainObject(elem, ExpectedCtor) : [];
-              const targetElem = needsHydrate
-                ? hydrateNestedForValidation(ExpectedCtor, elem)
-                : elem;
-              const elemErrors = [
-                ...forbiddenErrors,
-                ...validateInstanceInternal(
-                  targetElem,
-                  needsHydrate ? hydratedChildValidateOpts : childValidateOpts,
-                  seen,
-                  depth + 1,
-                ),
-              ];
-              if (elemErrors.length > 0) {
+              const elemRes = validateNestedChild(elem, ExpectedCtor);
+              if (elemRes.lowlink < minLowlink) minLowlink = elemRes.lowlink;
+              if (elemRes.height + 1 > maxHeight) maxHeight = elemRes.height + 1;
+              if (elemRes.errors.length > 0) {
                 children.push(
                   new ClassValidationError({
                     target: instance,
                     property: String(i),
                     value: elem,
-                    children: elemErrors,
+                    children: elemRes.errors,
                   }),
                 );
               }
@@ -2481,34 +2837,28 @@ function validateInstanceInternal(instance, opts, seen, depth) {
                 ? vn.message
                 : `nested property ${propName} must be an object`;
             if (value !== null && typeof value === 'object') {
-              for (const fe of collectNestedForbiddenErrors(value, seen, depth + 1)) {
+              const sub = collectNestedForbiddenErrorsWithMeta(value, state, depth + 1);
+              if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+              if (sub.height + 1 > maxHeight) maxHeight = sub.height + 1;
+              for (const fe of sub.errors) {
                 children.push(fe);
               }
             }
           } else {
-            const needsHydrate = Boolean(ExpectedCtor && isDtoClass(ExpectedCtor) && !(value instanceof ExpectedCtor));
-            const forbiddenErrors = needsHydrate ? inspectNestedPlainObject(value, ExpectedCtor) : [];
-            const targetObj = needsHydrate
-              ? hydrateNestedForValidation(ExpectedCtor, value)
-              : value;
-            for (const fe of forbiddenErrors) {
-              children.push(fe);
-            }
-            const nestedErrors = validateInstanceInternal(
-              targetObj,
-              needsHydrate ? hydratedChildValidateOpts : childValidateOpts,
-              seen,
-              depth + 1,
-            );
-            for (const ne of nestedErrors) {
+            const childRes = validateNestedChild(value, ExpectedCtor);
+            if (childRes.lowlink < minLowlink) minLowlink = childRes.lowlink;
+            if (childRes.height + 1 > maxHeight) maxHeight = childRes.height + 1;
+            for (const ne of childRes.errors) {
               children.push(ne);
             }
           }
         }
       } else if (value !== null && typeof value === 'object') {
         // Scan nested plain objects/arrays on non-@ValidateNested fields (e.g., @IsObject(), @IsArray())
-        const nestedForbidden = collectNestedForbiddenErrors(value, seen, depth + 1);
-        for (const fe of nestedForbidden) {
+        const sub = collectNestedForbiddenErrorsWithMeta(value, state, depth + 1);
+        if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+        if (sub.height + 1 > maxHeight) maxHeight = sub.height + 1;
+        for (const fe of sub.errors) {
           children.push(fe);
         }
       }
@@ -2530,10 +2880,25 @@ function validateInstanceInternal(instance, opts, seen, depth) {
       }
     }
 
-    return errors;
+    if (canMemo && errors.length === 0 && minLowlink >= depth) {
+      cleanMap.set(instance, { height: maxHeight });
+    }
+    return { errors, height: maxHeight, lowlink: minLowlink };
   } finally {
-    seen.delete(instance);
+    state.activeDepths.delete(instance);
   }
+}
+
+/**
+ * Internal recursive validation of a DTO instance.
+ * @param {any} instance
+ * @param {Record<string, any>} opts
+ * @param {ReturnType<typeof createValidationWalkState>} [state]
+ * @param {number} [depth]
+ * @returns {ClassValidationError[]}
+ */
+function validateInstanceInternal(instance, opts, state = createValidationWalkState(), depth = 0) {
+  return validateInstanceWithMeta(instance, opts, state, depth).errors;
 }
 
 /**
@@ -2549,7 +2914,7 @@ function validateInstanceInternal(instance, opts, seen, depth) {
  * @returns {ClassValidationError[]}
  */
 export function validateSync(instance, options = {}) {
-  return validateInstanceInternal(instance, options, new Set(), 0);
+  return validateInstanceInternal(instance, options, createValidationWalkState(), 0);
 }
 
 /**
@@ -2631,7 +2996,11 @@ export async function validateOrReject(instance, options = {}) {
  */
 function buildFieldSchema(pm, building, compileOpts = {}) {
   const activeGroups = compileOpts.groups;
-  const rules = pm.rules.filter((r) => matchesGroups(r.groups, r.always, activeGroups));
+  const rules = pm.rules.filter(
+    (r) =>
+      matchesGroups(r.groups, r.always, activeGroups) &&
+      !(r.kind === 'isDefined' && isSuppressedByOptionalOverride(r.suppressedBy, activeGroups)),
+  );
   const hasEachRule = rules.some((r) => r.each);
   const validateNestedActive =
     pm.validateNested && matchesGroups(pm.validateNested.groups, pm.validateNested.always, activeGroups)
@@ -2777,7 +3146,11 @@ function buildFieldSchema(pm, building, compileOpts = {}) {
 
   const isDefinedActive =
     pm.definedEntries.length > 0
-      ? pm.definedEntries.some((e) => matchesGroups(e.groups, e.always, activeGroups))
+      ? pm.definedEntries.some(
+          (e) =>
+            matchesGroups(e.groups, e.always, activeGroups) &&
+            !isSuppressedByOptionalOverride(e.suppressedBy, activeGroups),
+        )
       : pm.defined;
   const isOptionalActive =
     pm.optionalEntries.length > 0
@@ -3240,6 +3613,7 @@ export class ClassObjectSchema extends ObjectSchema {
     const isStrict = this._unknownKeys === 'strict';
     const isStrip = this._unknownKeys === 'strip';
     const extraKeys = this._extraShape ? new Set(Object.keys(this._extraShape)) : null;
+    const hydratedInstances = new WeakSet();
 
     let instance;
     try {
@@ -3255,6 +3629,7 @@ export class ClassObjectSchema extends ObjectSchema {
           partialProperties: this._partialProps,
           allowedProperties: this._allowedDtoProps,
           extraKeys,
+          hydratedInstances,
         },
         0,
       );
@@ -3280,8 +3655,9 @@ export class ClassObjectSchema extends ObjectSchema {
         requiredProperties: this._requiredProps,
         allowedProperties: this._allowedDtoProps,
         extraKeys,
+        hydratedInstances,
       },
-      new Set(),
+      createValidationWalkState(),
       0,
     );
     if (classErrors.length > 0) {

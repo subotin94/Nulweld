@@ -297,4 +297,76 @@ describe('@nulweld/cli — Standalone --ssr Build, Critical-Only modulepreload &
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('H-14: minifyJs preserves regex literals after labeled/case/default blocks AND division after object/ternary braces', async () => {
+    const raw = `
+      export function run(cond, n) {
+        let hitLabel = false;
+        lbl: { break lbl; }
+        hitLabel = /a\\//.test("a/"); // trailing comment
+
+        let hitCase = false;
+        let hitDefault = false;
+        switch (n) {
+          case cond ? 1 : 2: {
+            hitCase = true;
+            break;
+          }
+          /b\\//.test("b/");
+          default: {
+            hitDefault = true;
+            break;
+          }
+          /c\\//.test("c/");
+        }
+
+        const objDiv = { a: { b: 1 } } / 2;
+        const ternDiv = cond ? 10 : { b: 1 } / 2;
+        const ternObjDiv = cond ? { a: 1 } : { b: 1 } / 2;
+        return { hitLabel, hitCase, hitDefault, objDiv, ternDiv, ternObjDiv };
+      }
+    `;
+    const min = minifyJs(raw);
+    assert.ok(min.includes('/a\\//.test("a/")'), `Expected labeled-block regex preserved, got:\n${min}`);
+    assert.ok(min.includes('/b\\//.test("b/")'), `Expected case-block regex preserved, got:\n${min}`);
+    assert.ok(min.includes('/c\\//.test("c/")'), `Expected default-block regex preserved, got:\n${min}`);
+    assert.equal(min.includes('trailing comment'), false);
+
+    // Must parse and execute cleanly as valid ES module
+    const mod = await import(`data:text/javascript;base64,${Buffer.from(min, 'utf8').toString('base64')}`);
+    const res1 = mod.run(true, 1);
+    assert.equal(res1.hitLabel, true);
+    assert.equal(res1.hitCase, true);
+    assert.equal(res1.hitDefault, false);
+    assert.ok(Number.isNaN(res1.objDiv));
+    assert.equal(res1.ternDiv, 10);
+    assert.deepEqual(res1.ternObjDiv, { a: 1 });
+
+    const res2 = mod.run(false, 99);
+    assert.equal(res2.hitLabel, true);
+    assert.equal(res2.hitCase, false);
+    assert.equal(res2.hitDefault, true);
+    assert.ok(Number.isNaN(res2.ternDiv));
+    assert.ok(Number.isNaN(res2.ternObjDiv));
+  });
+
+  it('M-19: minifyCss preserves CSS backslash escapes (punctuation, hex + trailing space, escaped semicolons) without breaking descendant combinators or custom properties', () => {
+    const raw = `
+      .a\\: .b { color: red; }
+      .a\\, .b { color: green; }
+      .a\\3a  .b { color: blue; }
+      .a\\00003a  .b { color: navy; }
+      .a\\;}
+      .c { --toggle: ; --foo\\:bar: ; --x: a\\;; }
+    `;
+    const min = minifyCss(raw);
+    assert.ok(min.includes('.a\\: .b{color:red}'), `Expected .a\\: .b preserved, got: ${min}`);
+    assert.ok(min.includes('.a\\, .b{color:green}'), `Expected .a\\, .b preserved, got: ${min}`);
+    assert.ok(min.includes('.a\\3a  .b{color:blue}'), `Expected .a\\3a  .b hex-escape space + combinator preserved, got: ${min}`);
+    assert.ok(min.includes('.a\\00003a  .b{color:navy}'), `Expected 6-digit hex-escape space + combinator preserved, got: ${min}`);
+    assert.ok(min.includes('.a\\;}'), `Expected escaped semicolon before } preserved, got: ${min}`);
+    assert.ok(min.includes('--toggle: ;'), `Expected whitespace-only custom prop preserved, got: ${min}`);
+    assert.ok(min.includes('--foo\\:bar: ;'), `Expected escaped whitespace-only custom prop preserved, got: ${min}`);
+    assert.ok(min.includes('--x:a\\;}'), `Expected escaped semicolon in last declaration preserved while dropping trailing unescaped ;, got: ${min}`);
+  });
 });

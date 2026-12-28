@@ -66,10 +66,14 @@ export class CustomersService {
     this.logger = logger.child('CustomersService');
   }
 
-  async list() {
+  async list(user?: any) {
     const [customers, total] = await this.customersRepo.findAndCount({
       order: { name: 'ASC' },
     });
+
+    if (!userHasPermission(user, 'orders.read')) {
+      return { items: customers, total };
+    }
 
     // Aggregate active order counts & per-currency totals in SQL (avoids loading all orders into RAM
     // and never sums mixed EUR + USD amounts together).
@@ -157,10 +161,10 @@ export class CustomersService {
 export class CustomersController {
   constructor(private readonly customersService: CustomersService) {}
 
-  @Get('/', { summary: 'List all active customers with order summary metrics' })
+  @Get('/', { summary: 'List all active customers (with order summary metrics when orders.read is granted)' })
   @RequirePermissions('customers.read')
-  list() {
-    return this.customersService.list();
+  list(@Ctx() ctx: ExecutionContext) {
+    return this.customersService.list(ctx.user);
   }
 
   @Get('/:id', { summary: 'Get a single customer and its active orders (when orders.read is granted)' })

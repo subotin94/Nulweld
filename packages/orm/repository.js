@@ -1894,12 +1894,68 @@ export class Repository {
 
       const colNamesSql = cols.map((c) => d.quoteIdent(c.columnName)).join(', ');
       const placeholdersSql = cols.map((_, i) => d.placeholder(i + 1)).join(', ');
-      let conflictClause = d.upsertClause(conflictCols, updateCols);
+
+      // On MySQL with active scopes, ON DUPLICATE KEY UPDATE triggers on ANY PK or unique key collision
+      // (not just conflictPaths). Compile the active scope predicate and wrap every UPDATE assignment
+      // (including optimistic-locking version) in IF(<scope>, <newVal>, <col>) so cross-tenant rows
+      // can never be mutated on non-conflict PK/unique collisions.
+      let mysqlScopeGuardSql = '';
+      /** @type {unknown[]} */
+      const mysqlScopeGuardParams = [];
+      let hasScopeConflictGuard = false;
+      if (d.name === 'mysql' && updateCols.length > 0 && activeScopeEntries.length > 0) {
+        /** @type {string[]} */
+        const scopeGuardParts = [];
+        let idx = params.length + 1;
+        for (const sc of activeScopeEntries) {
+          const compiled = compileWhere(sc.condition, this.metadata, d, {
+            alias: null,
+            startIndex: idx,
+          });
+          if (!compiled.sql) {
+            if (sc.failClosed) {
+              throw new ScopeError(
+                sc.scopeName,
+                `Scope "${sc.scopeName}" failed closed: compiled to empty SQL predicate during upsert() on "${this.metadata.name}".`
+              );
+            }
+            continue;
+          }
+          scopeGuardParts.push(`(${compiled.sql})`);
+          for (const p of compiled.params) mysqlScopeGuardParams.push(p);
+          idx = compiled.nextIndex;
+        }
+        if (scopeGuardParts.length > 0) {
+          mysqlScopeGuardSql = scopeGuardParts.join(' AND ');
+          hasScopeConflictGuard = true;
+        }
+      }
+
+      let conflictClause;
+      if (d.name === 'mysql' && mysqlScopeGuardSql && updateCols.length > 0) {
+        conflictClause = d.upsertClause(conflictCols, updateCols, mysqlScopeGuardSql);
+        for (let i = 0; i < updateCols.length; i += 1) {
+          for (const p of mysqlScopeGuardParams) params.push(p);
+        }
+      } else {
+        conflictClause = d.upsertClause(conflictCols, updateCols);
+      }
+
       // Increment optimistic-locking version atomically on conflict instead of resetting to 1
-      if (versionCol && !conflictSet.has(versionCol.columnName) && updateCols.length > 0) {
+      if (
+        versionCol &&
+        !conflictSet.has(versionCol.columnName) &&
+        !scopeProtectedCols.has(versionCol.columnName) &&
+        updateCols.length > 0
+      ) {
         const vCol = d.quoteIdent(versionCol.columnName);
         if (d.name === 'mysql') {
-          conflictClause = `${conflictClause}, ${vCol} = ${vCol} + 1`;
+          if (mysqlScopeGuardSql) {
+            conflictClause = `${conflictClause}, ${vCol} = IF(${mysqlScopeGuardSql}, ${vCol} + 1, ${vCol})`;
+            for (const p of mysqlScopeGuardParams) params.push(p);
+          } else {
+            conflictClause = `${conflictClause}, ${vCol} = ${vCol} + 1`;
+          }
         } else {
           conflictClause = `${conflictClause}, ${vCol} = ${d.quoteIdent(this.metadata.table)}.${vCol} + 1`;
         }
@@ -1907,7 +1963,6 @@ export class Repository {
 
       // On SQLite / Postgres, append active scope WHERE predicates to ON CONFLICT DO UPDATE
       // so a conflicting row owned by another tenant (or soft-deleted) cannot be hijacked or mutated.
-      let hasScopeConflictGuard = false;
       if (d.name !== 'mysql' && updateCols.length > 0 && activeScopeEntries.length > 0) {
         /** @type {string[]} */
         const scopeWhereParts = [];
@@ -2004,7 +2059,7 @@ export class Repository {
         }
         let fetched = null;
         if (hasAllConflictKeys && Object.keys(lookupWhere).length > 0) {
-          fetched = await this.findOne({ where: lookupWhere, ...options, withDeleted: true });
+          fetched = await this.findOne({ where: lookupWhere, ...options });
         } else if (res.insertId !== undefined && res.insertId !== 0 && res.insertId !== 0n) {
           const autoIncPk = this.metadata.getPrimaryColumns().find((c) => c.autoIncrement);
           if (autoIncPk) {
@@ -2013,13 +2068,21 @@ export class Repository {
             fetched = await this.findOne({
               where: { [autoIncPk.propertyName]: eq(hydratedId) },
               ...options,
-              withDeleted: true,
             });
           }
         }
-        const finalEnt = fetched ?? stripHiddenColumns(this.metadata, this.create(/** @type {any} */ (payload)));
-        await this.dataSource._emitSubscriber('afterInsert', this.metadata, finalEnt, this.manager);
-        results.push(finalEnt);
+        if (fetched) {
+          if (res.rowCount !== 0) {
+            await this.dataSource._emitSubscriber('afterInsert', this.metadata, fetched, this.manager);
+          }
+          results.push(fetched);
+        } else if (activeScopeEntries.length > 0 || res.rowCount === 0) {
+          results.push(null);
+        } else {
+          const finalEnt = stripHiddenColumns(this.metadata, this.create(/** @type {any} */ (payload)));
+          await this.dataSource._emitSubscriber('afterInsert', this.metadata, finalEnt, this.manager);
+          results.push(finalEnt);
+        }
       }
     }
 

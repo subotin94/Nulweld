@@ -2090,4 +2090,109 @@ describe('PostgresDriver queries, OID codecs, errors, transactions, cancel & poo
       await multiSrv.close();
     }
   });
+
+  it('[M-5] refuses cleartext CancelRequest downgrade under sslMode=prefer when main session negotiated TLS', async () => {
+    const tlsCreds = generateSelfSignedCert();
+    let sawCleartextCancel = false;
+    let cancelSslRefusals = 0;
+    /** @type {() => void} */
+    let markQueryStarted = () => {};
+    const queryStarted = new Promise((r) => { markQueryStarted = () => r(undefined); });
+    const sockets = new Set();
+    let connIdx = 0;
+
+    const srv = net.createServer((sock) => {
+      sockets.add(sock);
+      const myIdx = ++connIdx;
+      let buf = Buffer.alloc(0);
+      let upgraded = false;
+      let started = false;
+      /** @type {net.Socket | tls.TLSSocket} */
+      let active = sock;
+
+      const onData = (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (true) {
+          if (!started) {
+            if (buf.length < 8) return;
+            const len = buf.readInt32BE(0);
+            if (buf.length < len) return;
+            const pkt = buf.subarray(0, len);
+            buf = buf.subarray(len);
+            const code = pkt.readInt32BE(4);
+            if (code === 80877103 /* SSLRequest */) {
+              if (myIdx === 1) {
+                active.write(Buffer.from('S', 'ascii'));
+                active.removeListener('data', onData);
+                const tlsSock = new tls.TLSSocket(/** @type {net.Socket} */ (active), {
+                  isServer: true,
+                  key: tlsCreds.key,
+                  cert: tlsCreds.cert,
+                });
+                sockets.add(tlsSock);
+                active = tlsSock;
+                upgraded = true;
+                tlsSock.on('data', onData);
+                tlsSock.on('error', () => {});
+                return;
+              }
+              // Simulate MITM downgrading CancelRequest socket to cleartext ('N')
+              cancelSslRefusals += 1;
+              active.write(Buffer.from('N', 'ascii'));
+              continue;
+            }
+            if (code === 80877102 /* CancelRequest */ && !upgraded) {
+              sawCleartextCancel = true;
+              active.end();
+              return;
+            }
+            started = true;
+            active.write(
+              Buffer.concat([
+                pgFrame(0x52, [i32(0)]),
+                pgFrame(0x4b, [i32(1234), i32(5678)]),
+                pgReady('I'),
+              ])
+            );
+            continue;
+          }
+          if (buf.length > 0) {
+            buf = Buffer.alloc(0);
+            markQueryStarted();
+          }
+          return;
+        }
+      };
+      active.on('data', onData);
+      active.on('error', () => {});
+    });
+
+    await new Promise((r) => srv.listen(0, '127.0.0.1', () => r(undefined)));
+    const addr = /** @type {net.AddressInfo} */ (srv.address());
+    const driver = createPostgresDriver({
+      host: '127.0.0.1',
+      port: addr.port,
+      max: 1,
+      ssl: { mode: 'prefer', rejectUnauthorized: false },
+      cancelGraceMs: 1000,
+    });
+    try {
+      const ac = new AbortController();
+      const q = driver.query('SELECT slow_prefer_tls($1)', [1], { signal: ac.signal });
+      await Promise.race([queryStarted, q.catch(() => {})]);
+      ac.abort();
+      await assert.rejects(() => q, /aborted/i);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(cancelSslRefusals, 1, 'Cancel socket must attempt SSLRequest');
+      assert.equal(
+        sawCleartextCancel,
+        false,
+        'CancelRequest MUST NOT downgrade to cleartext under sslMode=prefer when main session is TLS'
+      );
+    } finally {
+      await driver.close();
+      for (const s of sockets) s.destroy();
+      await new Promise((r) => srv.close(() => r(undefined)));
+    }
+  });
 });

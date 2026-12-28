@@ -838,8 +838,10 @@
     --input-label-color: var(--text-basic-color);
     --input-hint-color: var(--text-hint-color);
     --input-success-border-color: var(--color-success-default);
+    --input-success-hint-color: var(--color-success-300);
     --input-success-icon-color: var(--color-success-default);
     --input-danger-border-color: var(--color-danger-default);
+    --input-danger-hint-color: var(--color-danger-300);
     --input-danger-icon-color: var(--color-danger-default);
     --input-affix-color: var(--text-hint-color);
     --input-affix-separator-color: var(--border-basic-color);
@@ -1021,6 +1023,7 @@
     --file-upload-browse-color: var(--color-primary-default);
     --file-upload-hint-color: var(--text-hint-color);
     --file-upload-item-background: var(--background-basic-color-2);
+    --file-upload-item-error-background: var(--alert-danger-subtle-background);
     --virtual-scroll-background-color: var(--background-basic-color-1);
     --virtual-scroll-border-color: var(--border-basic-color);
     --virtual-scroll-track-color: var(--background-basic-color-3);
@@ -4610,7 +4613,12 @@
     }
   }
 
-  /* ── Dark-theme button contrast (WCAG AA >= 4.5:1 across all states) ──── */
+  /* ── Warning & dark-theme button contrast (WCAG AA >= 4.5:1 across all states) ──── */
+  [ncButton].nc-button-warning,
+  [ncButton].nc-button-warning.nc-button-filled {
+    --ncb-text-on: var(--color-basic-1100);
+  }
+
   .nc-theme-dark [ncButton],
   .nc-theme-dark [ncButton].nc-button-primary,
   .nc-theme-dark [ncButton].nc-button-success,
@@ -4772,6 +4780,22 @@
   .nc-badge-secondary {
     background: var(--color-basic-700);
     color: var(--color-control);
+  }
+  .nc-badge-warning:not(.nc-badge-outline) {
+    color: var(--color-basic-1100);
+  }
+  .nc-theme-dark .nc-badge-primary:not(.nc-badge-outline),
+  .nc-theme-dark .nc-badge-success:not(.nc-badge-outline),
+  .nc-theme-dark .nc-badge-warning:not(.nc-badge-outline),
+  .nc-theme-dark .nc-badge-danger:not(.nc-badge-outline),
+  .nc-theme-dark .nc-badge-info:not(.nc-badge-outline) {
+    color: var(--color-basic-1100);
+  }
+  .nc-theme-dark .nc-chip-selected {
+    color: var(--color-basic-1100);
+  }
+  .nc-theme-dark .nc-file-upload-item-error-msg {
+    color: var(--color-danger-300);
   }
   .nc-badge-outline {
     background: transparent;

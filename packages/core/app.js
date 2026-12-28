@@ -121,11 +121,19 @@ export function createApp(RootComponent) {
   /** @type {Array<() => (void | (() => void))>} */
   const afterViewInitHooks = [];
 
+  /** @type {Array<() => (void | (() => void))>} */
+  const pendingMountViewHooks = [];
+
+  /** @type {Array<() => void>} */
+  const afterViewCleanups = [];
+
   /** @type {Array<() => void>} */
   const destroyHooks = [];
 
   let initHooksRan = false;
   let completedInitCount = 0;
+  let afterViewActive = false;
+  let inMountRender = false;
 
   /**
    * Run registered `app.onInit(...)` callbacks once (idempotent across SSR & mount;
@@ -414,11 +422,14 @@ export function createApp(RootComponent) {
       if (typeof fn !== 'function') {
         throw new TypeError('app.afterViewInit(fn) expects a function.');
       }
-      if (viewMounted) {
+      if (inMountRender) {
+        pendingMountViewHooks.push(fn);
+      } else if (viewMounted) {
         const cleanup = untrack(fn);
         if (typeof cleanup === 'function') {
-          cleanups.push(cleanup);
+          afterViewCleanups.push(cleanup);
         }
+        afterViewInitHooks.push(fn);
       } else {
         afterViewInitHooks.push(fn);
       }
@@ -479,9 +490,18 @@ export function createApp(RootComponent) {
         const prevDoc = mountedDocument;
         mountedContainer = null;
         viewMounted = false;
+        afterViewActive = false;
         try {
           render(null, prevContainer);
         } finally {
+          while (afterViewCleanups.length > 0) {
+            const fn = afterViewCleanups.pop();
+            if (fn) {
+              try {
+                untrack(fn);
+              } catch {}
+            }
+          }
           if (prevDoc && prevDoc !== doc) {
             mountedDocument = null;
             app._document = null;
@@ -492,8 +512,8 @@ export function createApp(RootComponent) {
 
       runInitHooks();
 
-      const prevServiceCleanupsLen = serviceCleanups.length;
-      const prevSingletonTokens = new Set(singletonServiceEffects.keys());
+      const prevCleanups = new Set(serviceCleanups);
+      const prevSingletonEntries = new Set(singletonServiceEffects.values());
       const pendingDeferred = deferredServiceEffects.splice(0);
       mountedContainer = container;
       mountedDocument = doc;
@@ -520,55 +540,71 @@ export function createApp(RootComponent) {
 
         const rootVNode = createRootVNode();
         const hydrateOpt = options && options.hydrate;
-        if (hydrateOpt === true) {
-          hydrate(rootVNode, container, { strict: true });
-        } else if (hydrateOpt === 'auto') {
-          let hasSsrContent = false;
-          const nodes = container.childNodes;
-          if (nodes && nodes.length > 0) {
-            for (let i = 0; i < nodes.length; i++) {
-              const n = nodes[i];
-              if (n.nodeType === 1 || (n.nodeType === 3 && String(n.nodeValue || '').trim() !== '')) {
-                hasSsrContent = true;
-                break;
+        inMountRender = true;
+        try {
+          if (hydrateOpt === true) {
+            hydrate(rootVNode, container, { strict: true });
+          } else if (hydrateOpt === 'auto') {
+            let hasSsrContent = false;
+            const nodes = container.childNodes;
+            if (nodes && nodes.length > 0) {
+              for (let i = 0; i < nodes.length; i++) {
+                const n = nodes[i];
+                if (n.nodeType === 1 || (n.nodeType === 3 && String(n.nodeValue || '').trim() !== '')) {
+                  hasSsrContent = true;
+                  break;
+                }
               }
             }
-          }
-          if (hasSsrContent) {
-            hydrate(rootVNode, container, {
-              strict: false,
-              onMismatch(hydrateErr) {
-                if (typeof console !== 'undefined' && typeof console.warn === 'function') {
-                  console.warn(
-                    '[nulweld] Hydration mismatch detected; falling back to clean client render:',
-                    hydrateErr instanceof Error ? hydrateErr.message : hydrateErr,
-                  );
-                }
-              },
-            });
+            if (hasSsrContent) {
+              hydrate(rootVNode, container, {
+                strict: false,
+                onMismatch(hydrateErr) {
+                  if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+                    console.warn(
+                      '[nulweld] Hydration mismatch detected; falling back to clean client render:',
+                      hydrateErr instanceof Error ? hydrateErr.message : hydrateErr,
+                    );
+                  }
+                },
+              });
+            } else {
+              render(rootVNode, container);
+            }
           } else {
             render(rootVNode, container);
           }
-        } else {
-          render(rootVNode, container);
+        } finally {
+          inMountRender = false;
         }
       } catch (err) {
-        while (serviceCleanups.length > prevServiceCleanupsLen) {
-          const fn = serviceCleanups.pop();
-          if (fn) {
+        pendingMountViewHooks.length = 0;
+        for (let i = serviceCleanups.length - 1; i >= 0; i--) {
+          const fn = serviceCleanups[i];
+          if (!prevCleanups.has(fn)) {
+            serviceCleanups.splice(i, 1);
             try {
               untrack(fn);
             } catch {}
           }
         }
+        const activeSingletonEntries = new Set(singletonServiceEffects.values());
         if (pendingDeferred.length > 0) {
+          /** @type {typeof pendingDeferred} */
+          const requeue = [];
           for (let i = 0; i < pendingDeferred.length; i++) {
-            pendingDeferred[i].disposers.length = 0;
+            const entry = pendingDeferred[i];
+            entry.disposers.length = 0;
+            if (activeSingletonEntries.has(entry) && !deferredServiceEffects.includes(entry)) {
+              requeue.push(entry);
+            }
           }
-          deferredServiceEffects.unshift(...pendingDeferred);
+          if (requeue.length > 0) {
+            deferredServiceEffects.unshift(...requeue);
+          }
         }
-        for (const [tok, entry] of singletonServiceEffects) {
-          if (!prevSingletonTokens.has(tok)) {
+        for (const entry of activeSingletonEntries) {
+          if (!prevSingletonEntries.has(entry)) {
             entry.disposers.length = 0;
             if (!deferredServiceEffects.includes(entry)) {
               deferredServiceEffects.push(entry);
@@ -586,12 +622,28 @@ export function createApp(RootComponent) {
       }
 
       viewMounted = true;
-      const pendingAfterView = afterViewInitHooks.splice(0);
-      for (let i = 0; i < pendingAfterView.length; i++) {
-        const cleanup = untrack(pendingAfterView[i]);
-        if (typeof cleanup === 'function') {
-          cleanups.push(cleanup);
+      const hooksToRun = afterViewActive
+        ? pendingMountViewHooks.splice(0)
+        : [...afterViewInitHooks, ...pendingMountViewHooks.splice(0)];
+      afterViewActive = true;
+      /** @type {unknown} */
+      let firstHookError = undefined;
+      let hasHookError = false;
+      for (let i = 0; i < hooksToRun.length; i++) {
+        try {
+          const cleanup = untrack(hooksToRun[i]);
+          if (typeof cleanup === 'function') {
+            afterViewCleanups.push(cleanup);
+          }
+        } catch (err) {
+          if (!hasHookError) {
+            hasHookError = true;
+            firstHookError = err;
+          }
         }
+      }
+      if (hasHookError) {
+        throw firstHookError;
       }
 
       return app;
@@ -602,6 +654,8 @@ export function createApp(RootComponent) {
      */
     unmount() {
       viewMounted = false;
+      afterViewActive = false;
+      pendingMountViewHooks.length = 0;
       /** @type {unknown} */
       let firstError = undefined;
       let hasError = false;
@@ -641,6 +695,10 @@ export function createApp(RootComponent) {
         if (!deferredServiceEffects.includes(entry)) {
           deferredServiceEffects.push(entry);
         }
+      }
+      while (afterViewCleanups.length > 0) {
+        const fn = afterViewCleanups.pop();
+        if (fn) safeRun(() => untrack(fn));
       }
       while (cleanups.length > 0) {
         const fn = cleanups.pop();

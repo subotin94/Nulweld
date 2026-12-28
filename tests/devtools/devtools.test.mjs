@@ -2783,3 +2783,347 @@ describe('DevTools — Security & Client Hardening Regressions', () => {
     assert.ok(html.includes('id="dt-field-body-status-hint"'));
   });
 });
+
+// ============================================================================
+// 7. Review Findings Regressions (M-24, M-25, L-9, L-11)
+// ============================================================================
+
+describe('DevTools — Review Findings Regressions (M-24, M-25, L-9, L-11)', () => {
+  it('[M-24] redacts sensitive const/value/values/enum across all JSON Schema subschema containers and isolates r.meta DAG budget from route fields', async () => {
+    // Build a huge shared-reference DAG (>25k virtual nodes) for `r.meta` placed BEFORE guards/interceptors/pipes/filters
+    let hugeMeta = /** @type {any} */ ({ leaf: 'ok', apiKey: 'LEAK_HUGE_META_KEY' });
+    for (let i = 0; i < 18; i++) {
+      hugeMeta = { left: hugeMeta, right: hugeMeta };
+    }
+
+    const customManifest = await buildDevToolsManifest({
+      routeRegistry: {
+        getRouteManifest: () => [
+          {
+            id: 'POST:/api/secure',
+            module: 'SecModule',
+            controller: 'SecController',
+            handler: 'submit',
+            method: 'POST',
+            path: '/api/secure',
+            fullPath: '/api/secure',
+            meta: hugeMeta,
+            guards: ['AuthGuard', 'RoleGuard'],
+            interceptors: ['AuditInterceptor'],
+            pipes: ['ValidationPipe'],
+            filters: ['HttpExceptionFilter'],
+            schemas: {
+              body: {
+                type: 'object',
+                properties: {
+                  apiKey: { type: 'string', const: 'LEAK_CONST' },
+                  authToken: { kind: 'literal', value: 'LEAK_LITERAL_VAL' },
+                  secretMode: { kind: 'enum', values: ['LEAK_V1', 'LEAK_V2'], enum: ['LEAK_E1', 'LEAK_E2'] },
+                  role: { kind: 'enum', values: ['admin', 'user'], enum: ['admin', 'user'], const: 'admin' },
+                  publicTag: { kind: 'literal', value: 'public-val' },
+                },
+                prefixItems: [
+                  {
+                    type: 'object',
+                    properties: {
+                      password: { type: 'string', const: 'LEAK_PREFIX_ITEM', default: 'LEAK_PREFIX_DEF' },
+                    },
+                  },
+                ],
+                not: {
+                  type: 'object',
+                  properties: {
+                    sessionToken: { type: 'string', enum: ['LEAK_NOT_ENUM'] },
+                  },
+                },
+                if: {
+                  type: 'object',
+                  properties: { secret: { const: 'LEAK_IF' } },
+                },
+                then: {
+                  type: 'object',
+                  properties: { apiKey: { default: 'LEAK_THEN' } },
+                },
+                else: {
+                  type: 'object',
+                  properties: { cookie: { example: 'LEAK_ELSE' } },
+                },
+                $defs: {
+                  SecretCredential: { type: 'string', const: 'LEAK_DEFS_KEY' },
+                  SafeObj: {
+                    type: 'object',
+                    properties: {
+                      passwordHash: { type: 'string', default: 'LEAK_DEFS_PROP' },
+                      label: { type: 'string', default: 'visible-label' },
+                    },
+                  },
+                },
+                definitions: {
+                  JwtToken: { type: 'string', enum: ['LEAK_DEFINITIONS'] },
+                },
+                patternProperties: {
+                  '^x-api-key$': { type: 'string', const: 'LEAK_PATTERN_PROP' },
+                },
+                dependentSchemas: {
+                  password: {
+                    type: 'object',
+                    properties: {
+                      salt: { type: 'string', const: 'LEAK_DEP_SCHEMA' },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        ],
+      },
+    });
+
+    const serialized = JSON.stringify(customManifest);
+    for (const secret of [
+      'LEAK_HUGE_META_KEY',
+      'LEAK_CONST',
+      'LEAK_LITERAL_VAL',
+      'LEAK_V1',
+      'LEAK_V2',
+      'LEAK_E1',
+      'LEAK_E2',
+      'LEAK_PREFIX_ITEM',
+      'LEAK_PREFIX_DEF',
+      'LEAK_NOT_ENUM',
+      'LEAK_IF',
+      'LEAK_THEN',
+      'LEAK_ELSE',
+      'LEAK_DEFS_KEY',
+      'LEAK_DEFS_PROP',
+      'LEAK_DEFINITIONS',
+      'LEAK_PATTERN_PROP',
+      'LEAK_DEP_SCHEMA',
+    ]) {
+      assert.equal(serialized.includes(secret), false, `Secret "${secret}" must NOT leak into DevTools manifest`);
+    }
+
+    const r = customManifest.routes[0];
+    // Route top-level fields must NOT be truncated or dropped by a huge `r.meta` DAG
+    assert.deepEqual(r.guards, ['AuthGuard', 'RoleGuard']);
+    assert.deepEqual(r.interceptors, ['AuditInterceptor']);
+    assert.deepEqual(r.pipes, ['ValidationPipe']);
+    assert.deepEqual(r.filters, ['HttpExceptionFilter']);
+
+    // Sensitive fields redacted cleanly
+    const body = r.schemas.body;
+    assert.equal(body.properties.apiKey.const, '[REDACTED]');
+    assert.equal(body.properties.authToken.value, '[REDACTED]');
+    assert.deepEqual(body.properties.secretMode.values, ['[REDACTED]', '[REDACTED]']);
+    assert.deepEqual(body.properties.secretMode.enum, ['[REDACTED]', '[REDACTED]']);
+    assert.equal(body.prefixItems[0].properties.password.const, '[REDACTED]');
+    assert.deepEqual(body.not.properties.sessionToken.enum, ['[REDACTED]']);
+    assert.equal(body.if.properties.secret.const, '[REDACTED]');
+    assert.equal(body.then.properties.apiKey.default, '[REDACTED]');
+    assert.equal(body.else.properties.cookie.example, '[REDACTED]');
+    assert.equal(body.$defs.SecretCredential.const, '[REDACTED]');
+    assert.equal(body.$defs.SafeObj.properties.passwordHash.default, '[REDACTED]');
+    assert.equal(body.$defs.SafeObj.properties.label.default, 'visible-label');
+    assert.deepEqual(body.definitions.JwtToken.enum, ['[REDACTED]']);
+    assert.equal(body.patternProperties['^x-api-key$'].const, '[REDACTED]');
+    assert.equal(body.dependentSchemas.password.properties.salt.const, '[REDACTED]');
+
+    // Non-sensitive fields preserved
+    assert.equal(body.properties.role.const, 'admin');
+    assert.deepEqual(body.properties.role.values, ['admin', 'user']);
+    assert.equal(body.properties.publicTag.value, 'public-val');
+  });
+
+  it('[M-25] blocks double-slash, percent-encoded prefix, and portal/manifest traversal paths with 403', async () => {
+    const AppModule = buildSampleAppModule({ enabled: true });
+    const app = await createServer(AppModule, { logger: { level: 'silent' } });
+    try {
+      // Double-slash and percent-encoded asset/client prefix traversal MUST return 403 (NOT 200!)
+      assert.equal((await app.fetch('/__devtools//assets/../api/manifest.json')).status, 403);
+      assert.equal((await app.fetch('/__devtools/%61ssets/../api/manifest.json')).status, 403);
+      assert.equal((await app.fetch('/%5f%5fdevtools/assets/../api/manifest.json')).status, 403);
+      assert.equal((await app.fetch('/__devtools//client/../api/manifest.json')).status, 403);
+      assert.equal((await app.fetch('/__devtools/%63lient/../api/manifest.json')).status, 403);
+
+      // Direct non-asset traversal normalizing into portal or manifest MUST return 403
+      assert.equal((await app.fetch('/__devtools/foo/../api/manifest.json')).status, 403);
+      assert.equal((await app.fetch('/__devtools/foo/..')).status, 403);
+
+      // Clean portal, manifest, and non-traversal double-slash (404) behave normally
+      assert.equal((await app.fetch('/__devtools')).status, 200);
+      assert.equal((await app.fetch('/__devtools/api/manifest.json')).status, 200);
+      assert.equal((await app.fetch('/__devtools//assets/devtools/client/app.js')).status, 404);
+    } finally {
+      await app.close();
+    }
+
+    // Also verify under a dotted server globalPrefix (`/api/v1.0`)
+    const PrefixedApp = buildSampleAppModule({ enabled: true });
+    const prefixedApp = await createServer(PrefixedApp, { globalPrefix: '/api/v1.0', logger: { level: 'silent' } });
+    try {
+      assert.equal((await prefixedApp.fetch('/api/v1.0/__devtools//assets/../api/manifest.json')).status, 403);
+      assert.equal((await prefixedApp.fetch('/api/v1.0/__devtools/%61ssets/../api/manifest.json')).status, 403);
+      assert.equal((await prefixedApp.fetch('/api/v1.0/__devtools/api/manifest.json')).status, 200);
+    } finally {
+      await prefixedApp.close();
+    }
+  });
+
+  it('[L-9] late NODE_ENV=production disablement intercepts root-mounted DevTools under dotted globalPrefix without hijacking unrelated routes ending in /${basePath}', async () => {
+    const prevEnv = process.env.NODE_ENV;
+    const StatusController = defineController('/status', {
+      name: 'StatusController',
+      setup: () => ({
+        ping: route.get('/ping', { public: true, handler: () => ({ ok: true }) }),
+      }),
+    });
+    const UserDocsController = defineController('/users', {
+      name: 'UserDocsController',
+      setup: () => ({
+        userDevtools: route.get('/:id/__devtools', {
+          public: true,
+          handler: (ctx) => ({ userId: ctx.params.id }),
+        }),
+      }),
+    });
+
+    try {
+      // Case A: Late flip BEFORE createServer with root-mounted DevTools (`path: '/'`) + dotted `globalPrefix: '/api/v1.0'` + `AuthGuard`
+      process.env.NODE_ENV = 'development';
+      const RootPreInitMod = defineModule({
+        name: 'RootPreInitMod',
+        imports: [
+          AuthModule.forRoot({ secret: 'l9-test-secret-key-32-chars-minimum!' }),
+          DevToolsModule.forRoot({ path: '/', guards: [AuthGuard] }),
+        ],
+        controllers: [StatusController],
+      });
+      process.env.NODE_ENV = 'production';
+      const appPre = await createServer(RootPreInitMod, { globalPrefix: '/api/v1.0', logger: { level: 'silent' } });
+      try {
+        assert.equal((await appPre.fetch('/api/v1.0')).status, 404, 'Root portal under /api/v1.0 must return 404 (not 401)');
+        assert.equal((await appPre.fetch('/api/v1.0', { method: 'POST' })).status, 404, 'POST root portal must return 404 (not 405)');
+        assert.equal((await appPre.fetch('/api/v1.0/api/manifest.json')).status, 404);
+        assert.equal((await appPre.fetch('/api/v1.0/api/manifest.json', { method: 'DELETE' })).status, 404);
+        assert.equal((await appPre.fetch('/api/v1.0/assets/devtools/client/app.js')).status, 404);
+        assert.equal((await appPre.fetch('/api/v1.0/client/app.js')).status, 404);
+        assert.equal((await appPre.fetch('/api/v1.0/status/ping')).status, 200);
+        assert.equal((await appPre.fetch('/api/v1.0/status/ping', { method: 'POST' })).status, 405);
+      } finally {
+        await appPre.close();
+      }
+
+      // Case B: Late flip AFTER createServer with root-mounted DevTools (`path: '/'`) + dotted `globalPrefix: '/api/v1.0'` + `AuthGuard`
+      process.env.NODE_ENV = 'development';
+      const RootPostInitMod = defineModule({
+        name: 'RootPostInitMod',
+        imports: [
+          AuthModule.forRoot({ secret: 'l9-test-secret-key-32-chars-minimum!' }),
+          DevToolsModule.forRoot({ path: '/', guards: [AuthGuard] }),
+        ],
+        controllers: [StatusController],
+      });
+      const appPost = await createServer(RootPostInitMod, { globalPrefix: '/api/v1.0', logger: { level: 'silent' } });
+      try {
+        process.env.NODE_ENV = 'production';
+        assert.equal((await appPost.fetch('/api/v1.0', { method: 'POST' })).status, 404, 'POST root portal after post-init flip must return 404 (not 405)');
+        assert.equal((await appPost.fetch('/api/v1.0')).status, 404, 'GET root portal after post-init flip must return 404 (not 401)');
+        assert.equal((await appPost.fetch('/api/v1.0/api/manifest.json', { method: 'DELETE' })).status, 404);
+        assert.equal((await appPost.fetch('/api/v1.0/api/manifest.json')).status, 404);
+        assert.equal((await appPost.fetch('/api/v1.0/assets/devtools/client/app.js')).status, 404);
+        assert.equal((await appPost.fetch('/api/v1.0/status/ping')).status, 200);
+        assert.equal((await appPost.fetch('/api/v1.0/status/ping', { method: 'POST' })).status, 405);
+      } finally {
+        await appPost.close();
+      }
+
+      // Case C: Unrelated user route ending in `/__devtools` must NOT be hijacked after post-init NODE_ENV=production flip
+      process.env.NODE_ENV = 'development';
+      const UnrelatedRouteMod = defineModule({
+        name: 'UnrelatedRouteMod',
+        imports: [
+          AuthModule.forRoot({ secret: 'l9-test-secret-key-32-chars-minimum!' }),
+          DevToolsModule.forRoot({ path: '/__devtools', guards: [AuthGuard] }),
+        ],
+        controllers: [UserDocsController],
+      });
+      const appUnrelated = await createServer(UnrelatedRouteMod, { logger: { level: 'silent' } });
+      try {
+        process.env.NODE_ENV = 'production';
+        const userRes = await appUnrelated.fetch('/users/42/__devtools');
+        assert.equal(userRes.status, 200, 'Unrelated route ending in /__devtools must NOT be hijacked');
+        assert.deepEqual(await userRes.json(), { userId: '42' });
+        assert.equal((await appUnrelated.fetch('/users/42/__devtools', { method: 'POST' })).status, 405);
+        assert.equal((await appUnrelated.fetch('/__devtools')).status, 404);
+        assert.equal((await appUnrelated.fetch('/__devtools', { method: 'POST' })).status, 404);
+      } finally {
+        await appUnrelated.close();
+      }
+
+      // Case D: Named `/__devtools` under dotted `globalPrefix: '/api/v1.0'` + unrelated `/api/v1.0/users/42/__devtools`
+      process.env.NODE_ENV = 'development';
+      const DottedNamedMod = defineModule({
+        name: 'DottedNamedMod',
+        imports: [
+          AuthModule.forRoot({ secret: 'l9-test-secret-key-32-chars-minimum!' }),
+          DevToolsModule.forRoot({ path: '/__devtools', guards: [AuthGuard] }),
+        ],
+        controllers: [UserDocsController],
+      });
+      const appDottedNamed = await createServer(DottedNamedMod, { globalPrefix: '/api/v1.0', logger: { level: 'silent' } });
+      try {
+        process.env.NODE_ENV = 'production';
+        assert.equal((await appDottedNamed.fetch('/api/v1.0/__devtools')).status, 404);
+        assert.equal((await appDottedNamed.fetch('/api/v1.0/__devtools', { method: 'POST' })).status, 404);
+        assert.equal((await appDottedNamed.fetch('/api/v1.0/__devtools/api/manifest.json')).status, 404);
+        const userRes = await appDottedNamed.fetch('/api/v1.0/users/42/__devtools');
+        assert.equal(userRes.status, 200);
+        assert.deepEqual(await userRes.json(), { userId: '42' });
+      } finally {
+        await appDottedNamed.close();
+      }
+    } finally {
+      if (prevEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  it('[L-11] buildResolvedUrl handles optional *wildcard? parameters cleanly', () => {
+    const omitted = buildResolvedUrl({ fullPath: '/files/*path?', params: {} });
+    assert.equal(omitted.pathWithQuery, '/files');
+    assert.deepEqual(omitted.missingParams, []);
+
+    const filled = buildResolvedUrl({ fullPath: '/files/*path?', params: { path: 'a/b/c.txt' } });
+    assert.equal(filled.pathWithQuery, '/files/a/b/c.txt');
+    assert.deepEqual(filled.missingParams, []);
+
+    const slashesOnly = buildResolvedUrl({ fullPath: '/files/*path?', params: { path: '///' } });
+    assert.equal(slashesOnly.pathWithQuery, '/files');
+    assert.deepEqual(slashesOnly.missingParams, []);
+
+    const unnamedOmitted = buildResolvedUrl({ fullPath: '/files/*?', params: {} });
+    assert.equal(unnamedOmitted.pathWithQuery, '/files');
+    assert.deepEqual(unnamedOmitted.missingParams, []);
+
+    const unnamedFilled = buildResolvedUrl({ fullPath: '/files/*?', params: { wildcard: 'docs/guide.md' } });
+    assert.equal(unnamedFilled.pathWithQuery, '/files/docs/guide.md');
+    assert.deepEqual(unnamedFilled.missingParams, []);
+
+    const regexFilled = buildResolvedUrl({ fullPath: '/files/*path(.*)?', params: { path: 'x/y' } });
+    assert.equal(regexFilled.pathWithQuery, '/files/x/y');
+    assert.deepEqual(regexFilled.missingParams, []);
+
+    const regexOmitted = buildResolvedUrl({ fullPath: '/files/*path(.*)?', params: {} });
+    assert.equal(regexOmitted.pathWithQuery, '/files');
+    assert.deepEqual(regexOmitted.missingParams, []);
+
+    const rootOmitted = buildResolvedUrl({ fullPath: '/*path?', params: {} });
+    assert.equal(rootOmitted.pathWithQuery, '/');
+    assert.deepEqual(rootOmitted.missingParams, []);
+
+    // Required wildcard still flags missingParams
+    const requiredMissing = buildResolvedUrl({ fullPath: '/files/*path', params: {} });
+    assert.equal(requiredMissing.pathWithQuery, '/files/*path');
+    assert.deepEqual(requiredMissing.missingParams, ['path']);
+  });
+});

@@ -1407,4 +1407,180 @@ describe('@nulweld/orm — Synchronize, SchemaBuilder, Migrations, Hybrid Diff G
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('[H-4][M-7] deduplicates default schema in introspectDatabase()/generateMigration({ fromDb: true }) and formats MySQL Date DDL defaults', async () => {
+    // 1. [H-4] Postgres entity with schema: 'public' (matching current_schema()) must NOT duplicate table under 'orders' and 'public.orders'
+    const PgPublicOrder = defineEntity({
+      name: 'PgPublicOrder',
+      table: 'orders',
+      schema: 'public',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        title: col.varchar(64).notNull(),
+      },
+    });
+    const pgQueriedSchemas = [];
+    const pgPublicDs = new DataSource({
+      type: 'custom',
+      driver: adaptPgPool({
+        async query(text, params) {
+          if (text.includes('current_schema()') && !text.includes('information_schema')) {
+            return { rows: [{ schema: 'public' }], rowCount: 1 };
+          }
+          if (text.includes('information_schema.tables')) {
+            pgQueriedSchemas.push(params?.[0] ?? null);
+            return { rows: [{ name: 'orders' }], rowCount: 1 };
+          }
+          if (text.includes('information_schema.columns')) {
+            return {
+              rows: [
+                { column_name: 'id', data_type: 'integer', is_nullable: 'NO', column_default: null },
+                { column_name: 'title', data_type: 'character varying', is_nullable: 'NO', column_default: null },
+              ],
+              rowCount: 2,
+            };
+          }
+          if (text.includes("constraint_type = 'PRIMARY KEY'")) {
+            return { rows: [{ column_name: 'id' }], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+      }),
+      entities: [PgPublicOrder],
+    });
+    const pgGen = await generateMigration({
+      name: 'pg_public_noop',
+      dataSource: pgPublicDs,
+      entities: [PgPublicOrder],
+      fromDb: true,
+      format: 'mjs',
+    });
+    assert.deepStrictEqual(pgQueriedSchemas, ['public'], 'Postgres introspectDatabase must skip null pass when opts.schemas contains current_schema()');
+    assert.equal(pgGen.hasChanges, false, `Expected no changes for unchanged public.orders, got diff: ${JSON.stringify(pgGen.diff)}`);
+    assert.deepStrictEqual(pgGen.diff.tablesToDrop, []);
+    assert.ok(!pgGen.code.includes('dropTable("orders")'), 'Must NEVER emit destructive dropTable("orders")');
+
+    // Mixed Postgres entities: one with schema: 'public' and one with schema: null in same default schema
+    const PgDefaultUser = defineEntity({
+      name: 'PgDefaultUser',
+      table: 'users',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        name: col.varchar(64).notNull(),
+      },
+    });
+    const pgMixedDs = new DataSource({
+      type: 'custom',
+      driver: adaptPgPool({
+        async query(text) {
+          if (text.includes('current_schema()') && !text.includes('information_schema')) {
+            return { rows: [{ schema: 'public' }], rowCount: 1 };
+          }
+          if (text.includes('information_schema.tables')) {
+            return { rows: [{ name: 'orders' }, { name: 'users' }], rowCount: 2 };
+          }
+          if (text.includes('information_schema.columns')) {
+            return {
+              rows: [
+                { column_name: 'id', data_type: 'integer', is_nullable: 'NO', column_default: null },
+                { column_name: 'title', data_type: 'character varying', is_nullable: 'NO', column_default: null },
+                { column_name: 'name', data_type: 'character varying', is_nullable: 'NO', column_default: null },
+              ],
+              rowCount: 3,
+            };
+          }
+          if (text.includes("constraint_type = 'PRIMARY KEY'")) {
+            return { rows: [{ column_name: 'id' }], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+      }),
+      entities: [PgPublicOrder, PgDefaultUser],
+    });
+    const pgMixedGen = await generateMigration({
+      name: 'pg_mixed_noop',
+      dataSource: pgMixedDs,
+      entities: [PgPublicOrder, PgDefaultUser],
+      fromDb: true,
+      format: 'mjs',
+    });
+    assert.deepStrictEqual(pgMixedGen.diff.tablesToDrop, []);
+    assert.deepStrictEqual(pgMixedGen.diff.tablesToCreate, []);
+
+    // 2. [H-4] MySQL entity with schema: 'mydb' (matching DATABASE()) must NOT emit dropTable("orders")
+    const MyDbOrder = defineEntity({
+      name: 'MyDbOrder',
+      table: 'orders',
+      schema: 'mydb',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        title: col.varchar(64).notNull(),
+      },
+    });
+    const myQueriedSchemas = [];
+    const myDbDs = new DataSource({
+      type: 'custom',
+      driver: adaptMysql2Pool({
+        async execute(text, params) {
+          if (text.includes('DATABASE()') && !text.includes('information_schema')) {
+            return [[{ schema: 'mydb' }], []];
+          }
+          if (text.includes('information_schema.tables')) {
+            myQueriedSchemas.push(params?.[0] ?? null);
+            return [[{ name: 'orders' }], []];
+          }
+          if (text.includes('information_schema.columns')) {
+            return [[
+              { COLUMN_NAME: 'id', COLUMN_TYPE: 'int', IS_NULLABLE: 'NO', COLUMN_KEY: 'PRI', COLUMN_DEFAULT: null },
+              { COLUMN_NAME: 'title', COLUMN_TYPE: 'varchar(64)', IS_NULLABLE: 'NO', COLUMN_KEY: '', COLUMN_DEFAULT: null },
+            ], []];
+          }
+          return [[], []];
+        },
+      }),
+      entities: [MyDbOrder],
+    });
+    const myGen = await generateMigration({
+      name: 'my_db_noop',
+      dataSource: myDbDs,
+      entities: [MyDbOrder],
+      fromDb: true,
+      format: 'mjs',
+    });
+    assert.deepStrictEqual(myQueriedSchemas, ['mydb'], 'MySQL introspectDatabase must skip null pass when opts.schemas contains DATABASE()');
+    assert.equal(myGen.hasChanges, false, `Expected no changes for unchanged mydb.orders, got diff: ${JSON.stringify(myGen.diff)}`);
+    assert.deepStrictEqual(myGen.diff.tablesToDrop, []);
+    assert.ok(!myGen.code.includes('dropTable("orders")'));
+
+    // 3. [M-7] MySQL Date DDL defaults format as 'YYYY-MM-DD' for date and 'YYYY-MM-DD HH:MM:SS.mmm' for datetime/timestamp
+    const myd = new MysqlDialect();
+    const pgd = new PostgresDialect();
+    const dt = new Date('2026-06-15T14:30:45.123Z');
+
+    const myDateOnlyDdl = buildColumnDdl(
+      { ...col.date().notNull().default(dt).toConfig(), columnName: 'birth_date' },
+      myd
+    );
+    assert.ok(myDateOnlyDdl.includes("DEFAULT '2026-06-15'"), `Unexpected MySQL DATE default: ${myDateOnlyDdl}`);
+    assert.ok(!myDateOnlyDdl.includes('2026-06-15T') && !myDateOnlyDdl.includes('Z'));
+
+    const myDatetimeDdl = buildColumnDdl(
+      { ...col.datetime().notNull().default(dt).toConfig(), columnName: 'occurred_at' },
+      myd
+    );
+    assert.ok(myDatetimeDdl.includes("DEFAULT '2026-06-15 14:30:45.123'"), `Unexpected MySQL DATETIME default: ${myDatetimeDdl}`);
+
+    const myTimestampDdl = buildColumnDdl(
+      { ...col.timestamp().notNull().default(dt).toConfig(), columnName: 'logged_at' },
+      myd
+    );
+    assert.ok(myTimestampDdl.includes("DEFAULT '2026-06-15 14:30:45.123'"), `Unexpected MySQL TIMESTAMP default: ${myTimestampDdl}`);
+
+    // Postgres still uses full ISO-8601
+    const pgTimestampDdl = buildColumnDdl(
+      { ...col.timestamp().notNull().default(dt).toConfig(), columnName: 'logged_at' },
+      pgd
+    );
+    assert.ok(pgTimestampDdl.includes("DEFAULT '2026-06-15T14:30:45.123Z'"));
+  });
 });

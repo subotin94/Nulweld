@@ -44,6 +44,7 @@ export declare const ASYNC_DISPOSE: typeof Symbol.asyncDispose;
 export declare const DISPOSE: typeof Symbol.dispose;
 export declare function escapeRegExp(value: string): string;
 export declare function isError(value: unknown): value is Error;
+export declare function isProductionEnv(): boolean;
 export declare class URLPatternCompat {
   pathname: string;
   constructor(init: string | { pathname?: string }, baseURL?: string);
@@ -840,6 +841,7 @@ export interface CsrfOptions {
   requireOrigin?: boolean;
   trustProxy?: boolean;
   cookieOptions?: CookieOptions;
+  bodyOptions?: BodyParserOptions;
   skip?: (ctx: ExecutionContext) => boolean | Promise<boolean>;
 }
 export type CsrfMiddleware = MiddlewareFn & {
@@ -986,6 +988,7 @@ export declare class WebSocketGatewayRuntime {
   readonly rooms: Map<string, Set<WebSocketConnection>>;
   constructor(definition: GatewayDescriptor, moduleNode: any, container: ModuleContainer, precomputedHandlers?: any);
   match(pathname: string): Record<string, string> | null;
+  handleUpgrade(req: IncomingMessage, socket: Socket, head: Buffer, params: Record<string, string>): Promise<void>;
   join(client: WebSocketConnection, room: string): void;
   leave(client: WebSocketConnection, room: string): void;
   broadcast(data: any, opts?: { exclude?: WebSocketConnection }): void;

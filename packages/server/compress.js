@@ -289,7 +289,13 @@ export function compress(options = {}) {
       });
     }
 
-    if (!response.body) return response;
+    if (!response.body) {
+      return new Response(null, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    }
 
     if (ctx.signal?.aborted) {
       return new Response(response.body, {

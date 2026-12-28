@@ -566,12 +566,34 @@ export function createRouter({
   }
 
   /**
+   * Check whether the active route head resolver for `state` is a function (which may read reactive signals/i18n).
+   * @param {any} state
+   * @returns {boolean}
+   */
+  function hasDynamicRouteHead(state) {
+    if (!state) return false;
+    if (state.status === 404 && fallbackHead) {
+      return typeof fallbackHead === 'function';
+    }
+    if (Array.isArray(state.matched) && state.matched.length > 0) {
+      for (let i = state.matched.length - 1; i >= 0; i--) {
+        const rec = state.matched[i];
+        if (rec && rec.head !== undefined && rec.head !== null) {
+          return typeof rec.head === 'function';
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
    * Resolve and apply `route.head` (or `fallbackHead`) onto an installed `@nulweld/web` `HEAD_TOKEN`.
    * Skips transient loading states so dynamic `route.head(r)` resolvers always see settled `r.data`.
    * @param {any} headPlugin
    * @param {any} state
+   * @param {{ preservePage?: boolean }} [options]
    */
-  function syncRouteHead(headPlugin, state) {
+  function syncRouteHead(headPlugin, state, options) {
     if (!headPlugin || typeof headPlugin.setRoute !== 'function' || !state || state.loading === true) {
       return;
     }
@@ -606,7 +628,11 @@ export function createRouter({
         }
       }
     }
-    headPlugin.setRoute(resolvedHead || null);
+    if (options && options.preservePage) {
+      headPlugin.setRoute(resolvedHead || null, { preservePage: true });
+    } else {
+      headPlugin.setRoute(resolvedHead || null);
+    }
   }
 
   /**
@@ -1123,9 +1149,14 @@ export function createRouter({
           disposeHeadEffect = effect(() => {
             const st = current.value;
             const hp = resolveAppHead();
-            if (hp) {
-              syncRouteHeadIfNeeded(hp, st);
+            if (!hp || !st || st.loading === true) return;
+            if (hp === lastSyncedHead && st === lastSyncedState) {
+              if (hasDynamicRouteHead(st)) {
+                syncRouteHead(hp, st, { preservePage: true });
+              }
+              return;
             }
+            syncRouteHead(hp, st);
           });
           return () => {
             if (disposeHeadEffect) {

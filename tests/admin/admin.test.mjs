@@ -30,11 +30,13 @@ import {
   Injectable,
   JwtService,
   OrmModule,
+  RequestContext,
   RequireRoles,
   Scope,
   createServer,
   defineController,
   defineModule,
+  inject,
   route,
 } from '../../packages/server/index.js';
 import { createTestingModule } from '../../packages/server/testing.js';
@@ -4493,5 +4495,852 @@ describe('@nulweld/admin — Review Findings Regressions (H-5, M-31..M-35, & Low
     assert.ok(dts.includes('readonly onAudit:'));
     assert.ok(dts.includes('after: any;'));
     assert.ok(dts.includes('escapeHtml(value: unknown): string'));
+  });
+});
+
+// ============================================================================
+// 11. Review Findings Regressions (H-11, M-25, M-26, M-27, L-10)
+// ============================================================================
+
+describe('@nulweld/admin — Review Findings Regressions (H-11, M-25, M-26, M-27, L-10)', () => {
+  function createSimpleMockDom() {
+    class MockNode {
+      constructor(nodeType, tagName = '') {
+        this.nodeType = nodeType;
+        this.tagName = tagName.toUpperCase();
+        this.children = [];
+        this.parentNode = null;
+        this.attributes = new Map();
+        this.listeners = new Map();
+        this.dataset = {};
+        this.className = '';
+        this.value = '';
+        this.checked = false;
+        this.disabled = false;
+        this.selected = false;
+        this._textContent = '';
+      }
+      get textContent() {
+        if (this.children.length === 0) return this._textContent;
+        return this.children.map((c) => c.textContent).join('');
+      }
+      set textContent(v) {
+        this.children = [];
+        this._textContent = String(v ?? '');
+      }
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      }
+      replaceChildren(...nodes) {
+        for (const c of this.children) c.parentNode = null;
+        this.children = [];
+        this._textContent = '';
+        for (const n of nodes) {
+          if (n) this.appendChild(n);
+        }
+      }
+      setAttribute(k, v) {
+        this.attributes.set(k, String(v));
+        if (k === 'class') this.className = String(v);
+      }
+      getAttribute(k) {
+        return this.attributes.get(k) ?? null;
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(fn);
+      }
+      removeEventListener(type, fn) {
+        this.listeners.get(type)?.delete(fn);
+      }
+      dispatch(type, evt = {}) {
+        const eventObj = { target: this, currentTarget: this, preventDefault() {}, ...evt };
+        for (const fn of this.listeners.get(type) || []) {
+          fn(eventObj);
+        }
+      }
+      findAll(pred, acc = []) {
+        if (pred(this)) acc.push(this);
+        for (const c of this.children) c.findAll(pred, acc);
+        return acc;
+      }
+    }
+
+    const store = new Map();
+    const localStore = new Map();
+    const doc = {
+      documentElement: new MockNode(1, 'html'),
+      createElement: (tag) => new MockNode(1, tag),
+      createTextNode: (txt) => {
+        const n = new MockNode(3);
+        n._textContent = String(txt ?? '');
+        return n;
+      },
+      createComment: (txt) => {
+        const n = new MockNode(8);
+        n._textContent = String(txt ?? '');
+        return n;
+      },
+      getElementById: () => null,
+      listeners: new Map(),
+      addEventListener(t, fn) {
+        if (!this.listeners.has(t)) this.listeners.set(t, new Set());
+        this.listeners.get(t).add(fn);
+      },
+      removeEventListener(t, fn) {
+        this.listeners.get(t)?.delete(fn);
+      },
+    };
+    const storageApi = (map) => ({
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+      removeItem: (k) => map.delete(k),
+    });
+
+    return {
+      document: doc,
+      sessionStorage: storageApi(store),
+      localStorage: storageApi(localStore),
+      rootEl: new MockNode(1, 'div'),
+    };
+  }
+
+  it('[H-11] rejects captive Scope.REQUEST dependencies in singleton ad-hoc authGuard and respects inherited Scope.REQUEST / Scope.TRANSIENT on guard subclasses', async () => {
+    // Shared REQUEST-scoped provider reading current request header
+    let currentHeaderRole = 'none';
+    class ReqRoleService {
+      constructor() {
+        this.reqCtx = inject(RequestContext);
+        this.capturedRole = currentHeaderRole;
+      }
+    }
+    Injectable({ scope: Scope.REQUEST })(ReqRoleService);
+
+    // Vector A: Ad-hoc SINGLETON guard injecting REQUEST-scoped ReqRoleService MUST fail fast with DI Scope Error (500)
+    class CaptiveSingletonGuard {
+      constructor() {
+        this.roleSvc = inject(ReqRoleService);
+      }
+      canActivate() {
+        return this.roleSvc.capturedRole === 'admin';
+      }
+    }
+
+    const captiveApp = await createServer(
+      defineModule({
+        name: 'CaptiveGuardApp',
+        imports: [
+          OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+          AdminModule.forRoot({
+            authGuard: CaptiveSingletonGuard,
+            resources: [TagEntity],
+          }),
+        ],
+        providers: [ReqRoleService],
+      }),
+      { logger: { level: 'silent' }, exposeInternalErrors: true }
+    );
+    try {
+      currentHeaderRole = 'admin';
+      const r1 = await captiveApp.fetch('/admin/api/meta');
+      assert.equal(r1.status, 500, 'Captive Scope.REQUEST dependency in singleton ad-hoc guard must fail fast with 500');
+      const body1 = await r1.json();
+      assert.match(
+        String(body1.detail || body1.message || JSON.stringify(body1)),
+        /DI Scope Error/i,
+        'Scope mismatch error must NOT be masked by defaultMod fallback'
+      );
+
+      currentHeaderRole = 'guest';
+      const r2 = await captiveApp.fetch('/admin/api/meta');
+      assert.equal(r2.status, 500, 'Captive guard must not be cached across requests');
+    } finally {
+      await captiveApp.close();
+    }
+
+    // Vector B: Subclass inheriting @Injectable({ scope: Scope.REQUEST }) without re-decorating must NOT be cached as singleton
+    let inheritedReqConstructions = 0;
+    class BaseRequestGuard {
+      constructor() {
+        inheritedReqConstructions += 1;
+        this.roleSvc = inject(ReqRoleService);
+      }
+      canActivate() {
+        return this.roleSvc.capturedRole === 'admin';
+      }
+    }
+    Injectable({ scope: Scope.REQUEST })(BaseRequestGuard);
+
+    class SubRequestGuard extends BaseRequestGuard {}
+
+    // Vector C: Subclass inheriting @Injectable({ scope: Scope.TRANSIENT }) must NOT be cached as singleton
+    let inheritedTransientConstructions = 0;
+    class BaseTransientGuard {
+      constructor() {
+        inheritedTransientConstructions += 1;
+      }
+      canActivate() {
+        return true;
+      }
+    }
+    Injectable({ scope: Scope.TRANSIENT })(BaseTransientGuard);
+
+    class SubTransientGuard extends BaseTransientGuard {}
+
+    const inheritedApp = await createServer(
+      defineModule({
+        name: 'InheritedScopeGuardApp',
+        imports: [
+          OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+          AdminModule.forRoot({
+            authGuard: [SubRequestGuard, SubTransientGuard],
+            resources: [TagEntity],
+          }),
+        ],
+        providers: [ReqRoleService],
+      }),
+      { logger: { level: 'silent' } }
+    );
+    try {
+      currentHeaderRole = 'admin';
+      const req1 = await inheritedApp.fetch('/admin/api/meta');
+      assert.equal(req1.status, 200, 'Admin request should pass inherited REQUEST-scoped guard');
+
+      currentHeaderRole = 'guest';
+      const req2 = await inheritedApp.fetch('/admin/api/meta');
+      assert.equal(req2.status, 403, 'Guest request MUST be denied (must NOT reuse Request 1 guard instance!)');
+      assert.equal(inheritedReqConstructions, 2, 'Inherited REQUEST-scoped guard must instantiate per request');
+      assert.equal(inheritedTransientConstructions, 1, 'Transient guard should only run when prior guard passes');
+
+      currentHeaderRole = 'admin';
+      const req3 = await inheritedApp.fetch('/admin/api/meta');
+      assert.equal(req3.status, 200);
+      assert.equal(inheritedReqConstructions, 3);
+      assert.equal(inheritedTransientConstructions, 2, 'Inherited TRANSIENT-scoped guard must NOT be cached');
+    } finally {
+      await inheritedApp.close();
+    }
+  });
+
+  it('[M-25] rejects double-slash and percent-encoded prefix bypasses in createAdminPathSafetyMiddleware', async () => {
+    const HealthController = defineController('/health', {
+      name: 'HealthController',
+      setup: () => ({
+        ok: route.get('/', { handler: () => ({ ok: true }) }),
+      }),
+    });
+
+    const app = await createServer(
+      defineModule({
+        name: 'AdminPathBypassApp',
+        imports: [
+          OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+          AdminModule.forRoot({
+            path: '/admin',
+            allowUnauthenticatedDevOnly: true,
+            resources: [TagEntity],
+          }),
+        ],
+        controllers: [HealthController],
+      }),
+      { logger: { level: 'silent' } }
+    );
+    try {
+      assert.equal((await app.fetch('/health')).status, 200);
+      // Percent-encoded and double-slash prefix bypasses MUST be rejected with 403 (NOT 200 /health!)
+      assert.equal((await app.fetch('/%61dmin/assets/../../health')).status, 403);
+      assert.equal((await app.fetch('//admin/assets/../../health')).status, 403);
+      assert.equal((await app.fetch('/admin//assets/../../health')).status, 403);
+      assert.equal((await app.fetch('/admin/%61ssets/../../health')).status, 403);
+      assert.equal((await app.fetch('/%61dmin//%61ssets/../../health')).status, 403);
+      assert.equal((await app.fetch('/%61dmin/assets/..%2fpackage.json')).status, 403);
+      assert.equal((await app.fetch('/admin//assets/tokens.css:stream')).status, 403);
+      assert.equal((await app.fetch('/admin/%61ssets/tokens.css:stream')).status, 403);
+      assert.equal((await app.fetch('/%61dmin/%61pi/resources/..%2fsecret')).status, 400);
+      assert.equal((await app.fetch('/admin//api/resources/..%2fsecret')).status, 400);
+    } finally {
+      await app.close();
+    }
+
+    // Dotted globalPrefix (e.g. /api/v1.0) without explicit AdminModule globalPrefix
+    const prefixedApp = await createServer(
+      defineModule({
+        name: 'AdminDottedPrefixBypassApp',
+        imports: [
+          OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+          AdminModule.forRoot({
+            path: '/admin',
+            allowUnauthenticatedDevOnly: true,
+            resources: [TagEntity],
+          }),
+        ],
+        controllers: [HealthController],
+      }),
+      { globalPrefix: '/api/v1.0', logger: { level: 'silent' } }
+    );
+    try {
+      assert.equal((await prefixedApp.fetch('/api/v1.0/health')).status, 200);
+      assert.equal((await prefixedApp.fetch('/api/v1.0/%61dmin/assets/../../health')).status, 403);
+      assert.equal((await prefixedApp.fetch('/api/v1.0//admin//assets/../../health')).status, 403);
+    } finally {
+      await prefixedApp.close();
+    }
+  });
+
+  it('[M-26] sends null when selecting "— None —" on nullable int/float/datetime fields and guards null on non-nullable fields', async () => {
+    const env = createSimpleMockDom();
+    const prevDoc = globalThis.document;
+    const prevSession = globalThis.sessionStorage;
+    const prevLocal = globalThis.localStorage;
+    const prevFetch = globalThis.fetch;
+
+    globalThis.document = /** @type {any} */ (env.document);
+    globalThis.sessionStorage = /** @type {any} */ (env.sessionStorage);
+    globalThis.localStorage = /** @type {any} */ (env.localStorage);
+    env.sessionStorage.setItem('nulweld-admin-bearer-token', 'tok-m26');
+
+    const meta = {
+      title: 'M-26 Admin',
+      basePath: '/admin',
+      defaultPageSize: 25,
+      maxPageSize: 100,
+      user: { email: 'admin@test.dev' },
+      pages: [],
+      resources: [
+        {
+          slug: 'jobs',
+          name: 'Job',
+          table: 'jobs',
+          label: 'Jobs',
+          singularLabel: 'Job',
+          primaryKey: 'id',
+          displayField: 'title',
+          softDelete: false,
+          deletedAtField: null,
+          versioned: false,
+          listColumns: ['id', 'title', 'ownerId', 'rating'],
+          searchableFields: [],
+          readOnlyFields: ['id'],
+          defaultSort: { field: 'id', dir: 'ASC' },
+          columns: [
+            { name: 'id', label: 'ID', kind: 'int', primary: true, readOnly: true, nullable: false, widget: 'readonly' },
+            { name: 'title', label: 'Title', kind: 'varchar', primary: false, readOnly: false, nullable: false, widget: 'text' },
+            {
+              name: 'ownerId',
+              label: 'Owner',
+              kind: 'int',
+              primary: false,
+              readOnly: false,
+              nullable: true,
+              widget: 'relation',
+              relation: { targetSlug: 'owners', targetLabel: 'Owners', targetDisplayField: 'name' },
+            },
+            {
+              name: 'rating',
+              label: 'Rating',
+              kind: 'float',
+              primary: false,
+              readOnly: false,
+              nullable: true,
+              widget: 'select',
+              options: [{ label: '1.5', value: 1.5 }, { label: '2.5', value: 2.5 }],
+            },
+            {
+              name: 'scheduledAt',
+              label: 'Scheduled At',
+              kind: 'datetime',
+              primary: false,
+              readOnly: false,
+              nullable: true,
+              widget: 'select',
+              options: [{ label: 'Noon', value: '2026-06-15T12:00:00.000Z' }],
+            },
+            {
+              name: 'runAt',
+              label: 'Run At',
+              kind: 'datetime',
+              primary: false,
+              readOnly: false,
+              nullable: true,
+              widget: 'datetime',
+            },
+            {
+              name: 'requiredOwnerId',
+              label: 'Required Owner',
+              kind: 'int',
+              primary: false,
+              readOnly: false,
+              nullable: false,
+              widget: 'relation',
+              relation: { targetSlug: 'owners', targetLabel: 'Owners', targetDisplayField: 'name' },
+            },
+          ],
+          relations: [],
+          fields: {},
+          schema: { create: { required: ['title', 'requiredOwnerId'] }, update: {} },
+          permissions: { canView: true, canCreate: true, canEdit: true, canDelete: false, canRestore: false },
+          actions: [],
+        },
+        {
+          slug: 'owners',
+          name: 'Owner',
+          table: 'owners',
+          label: 'Owners',
+          singularLabel: 'Owner',
+          primaryKey: 'id',
+          displayField: 'name',
+          softDelete: false,
+          deletedAtField: null,
+          versioned: false,
+          listColumns: ['id', 'name'],
+          searchableFields: [],
+          readOnlyFields: ['id'],
+          defaultSort: { field: 'id', dir: 'ASC' },
+          columns: [
+            { name: 'id', label: 'ID', kind: 'int', primary: true, readOnly: true, nullable: false, widget: 'readonly' },
+            { name: 'name', label: 'Name', kind: 'varchar', primary: false, readOnly: false, nullable: false, widget: 'text' },
+          ],
+          relations: [],
+          fields: {},
+          schema: { create: {}, update: {} },
+          permissions: { canView: true, canCreate: false, canEdit: false, canDelete: false, canRestore: false },
+          actions: [],
+        },
+      ],
+    };
+
+    const patches = [];
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/api/meta')) return new Response(JSON.stringify(meta), { status: 200 });
+      if (u.includes('/api/resources/owners')) {
+        return new Response(
+          JSON.stringify({ items: [{ id: 5, name: 'Alice' }, { id: 7, name: 'Bob' }], total: 2, page: 1, pageSize: 100, totalPages: 1, relationLabels: {} }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('/api/resources/jobs/1') && (init?.method || 'GET') === 'GET') {
+        return new Response(
+          JSON.stringify({
+            data: {
+              id: 1,
+              title: 'Job 1',
+              ownerId: 5,
+              rating: 1.5,
+              scheduledAt: '2026-06-15T12:00:00.000Z',
+              runAt: '2026-06-15T13:00:00.000Z',
+              requiredOwnerId: 7,
+            },
+            relationLabels: { ownerId: { '5': { id: 5, label: 'Alice', slug: 'owners', relation: 'owner' } } },
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('/api/resources/jobs/1') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body));
+        patches.push(body);
+        return new Response(JSON.stringify({ data: { id: 1, ...body }, relationLabels: {} }), { status: 200 });
+      }
+      if (u.includes('/api/resources/jobs')) {
+        return new Response(
+          JSON.stringify({
+            items: [{ id: 1, title: 'Job 1', ownerId: 5, rating: 1.5, scheduledAt: '2026-06-15T12:00:00.000Z', runAt: '2026-06-15T13:00:00.000Z', requiredOwnerId: 7 }],
+            total: 1,
+            page: 1,
+            pageSize: 25,
+            totalPages: 1,
+            relationLabels: {},
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const app = mountAdminApp(/** @type {any} */ (env.rootEl), { title: 'M-26 Admin', basePath: '/admin' });
+    try {
+      await new Promise((r) => setTimeout(r, 25));
+      const editBtn = env.rootEl.findAll((n) => n.tagName === 'BUTTON' && n.textContent === 'Edit')[0];
+      editBtn.dispatch('click');
+      await new Promise((r) => setTimeout(r, 25));
+
+      const form = env.rootEl.findAll((n) => n.tagName === 'FORM' && n.className.includes('ra-drawer'))[0];
+      assert.ok(form);
+      const selects = form.findAll((n) => n.tagName === 'SELECT');
+      // selects[0] = ownerId (nullable int relation), selects[1] = rating (nullable float select),
+      // selects[2] = scheduledAt (nullable datetime select), selects[3] = requiredOwnerId (non-nullable int relation)
+      assert.equal(selects.length, 4);
+      selects[0].value = '';
+      selects[0].dispatch('change', { target: selects[0] });
+      selects[1].value = '';
+      selects[1].dispatch('change', { target: selects[1] });
+      selects[2].value = '';
+      selects[2].dispatch('change', { target: selects[2] });
+      selects[3].value = '';
+      selects[3].dispatch('change', { target: selects[3] });
+      const dtInput = form.findAll((n) => n.tagName === 'INPUT' && n.getAttribute('type') === 'datetime-local')[0];
+      assert.ok(dtInput);
+      dtInput.value = '';
+      dtInput.dispatch('input', { target: dtInput });
+
+      form.dispatch('submit');
+      await new Promise((r) => setTimeout(r, 25));
+
+      assert.equal(patches.length, 1, 'Nullable fields cleared to — None — must submit cleanly');
+      assert.strictEqual(patches[0].ownerId, null, 'Nullable int relation cleared to — None — must send null, not 0');
+      assert.strictEqual(patches[0].rating, null, 'Nullable float select cleared to — None — must send null, not 0');
+      assert.strictEqual(patches[0].scheduledAt, null, 'Nullable datetime select cleared to — None — must send null');
+      assert.strictEqual(patches[0].runAt, null, 'Nullable datetime-local cleared to empty must send null');
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(patches[0], 'requiredOwnerId'),
+        false,
+        'Non-nullable int relation set to null must NOT be coerced to 0'
+      );
+    } finally {
+      app.destroy();
+      globalThis.document = prevDoc;
+      globalThis.sessionStorage = prevSession;
+      globalThis.localStorage = prevLocal;
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  it('[M-27] masks versioned in getMeta when version column is hidden and removes "version" fallback in admin-app.js', async () => {
+    // 1. Server side: hidden version column `rev` + unrelated editable visible column named `version`
+    const ReleaseEntity = defineEntity({
+      name: 'Release',
+      table: 'releases',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        title: col.varchar(120).notNull(),
+        version: col.varchar(32).default('1.0.0'),
+        rev: col.version(),
+      },
+    });
+
+    const app = await createServer(
+      defineModule({
+        name: 'HiddenVersionApp',
+        imports: [
+          OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [ReleaseEntity] }),
+          AdminModule.forRoot({
+            allowUnauthenticatedDevOnly: true,
+            resources: [
+              defineAdminResource(ReleaseEntity, {
+                hiddenFields: ['rev'],
+              }),
+            ],
+          }),
+        ],
+      }),
+      { logger: { level: 'silent' } }
+    );
+    try {
+      const metaRes = await app.fetch('/admin/api/meta');
+      assert.equal(metaRes.status, 200);
+      const metaJson = await metaRes.json();
+      const relMeta = metaJson.resources.find((r) => r.slug === 'releases');
+      assert.ok(relMeta);
+      assert.equal(relMeta.versioned, false, 'getMeta() must mask versioned=false when version column is in hiddenFields');
+      assert.equal(relMeta.columns.some((c) => c.name === 'rev' || c.isVersion), false);
+    } finally {
+      await app.close();
+    }
+
+    // 2. Client side: even if res.versioned were true without an isVersion column, must NOT clobber editable `version` field
+    const env = createSimpleMockDom();
+    const prevDoc = globalThis.document;
+    const prevSession = globalThis.sessionStorage;
+    const prevLocal = globalThis.localStorage;
+    const prevFetch = globalThis.fetch;
+
+    globalThis.document = /** @type {any} */ (env.document);
+    globalThis.sessionStorage = /** @type {any} */ (env.sessionStorage);
+    globalThis.localStorage = /** @type {any} */ (env.localStorage);
+    env.sessionStorage.setItem('nulweld-admin-bearer-token', 'tok-m27');
+
+    const meta = {
+      title: 'M-27 Admin',
+      basePath: '/admin',
+      defaultPageSize: 25,
+      maxPageSize: 100,
+      user: { email: 'admin@test.dev' },
+      pages: [],
+      resources: [
+        {
+          slug: 'releases',
+          name: 'Release',
+          table: 'releases',
+          label: 'Releases',
+          singularLabel: 'Release',
+          primaryKey: 'id',
+          displayField: 'title',
+          softDelete: false,
+          deletedAtField: null,
+          versioned: true, // simulates stale/force-true meta with no visible isVersion column
+          listColumns: ['id', 'title', 'version'],
+          searchableFields: [],
+          readOnlyFields: ['id'],
+          defaultSort: { field: 'id', dir: 'ASC' },
+          columns: [
+            { name: 'id', label: 'ID', kind: 'int', primary: true, readOnly: true, nullable: false, widget: 'readonly' },
+            { name: 'title', label: 'Title', kind: 'varchar', primary: false, readOnly: false, nullable: false, widget: 'text' },
+            { name: 'version', label: 'App Version', kind: 'varchar', primary: false, readOnly: false, nullable: false, isVersion: false, widget: 'text' },
+          ],
+          relations: [],
+          fields: {},
+          schema: { create: { required: ['title'] }, update: {} },
+          permissions: { canView: true, canCreate: false, canEdit: true, canDelete: false, canRestore: false },
+          actions: [],
+        },
+      ],
+    };
+
+    const patches = [];
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/api/meta')) return new Response(JSON.stringify(meta), { status: 200 });
+      if (u.includes('/api/resources/releases/1') && (init?.method || 'GET') === 'GET') {
+        return new Response(
+          JSON.stringify({ data: { id: 1, title: 'Alpha', version: '1.0.0' }, relationLabels: {} }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('/api/resources/releases/1') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body));
+        patches.push(body);
+        return new Response(JSON.stringify({ data: { id: 1, title: 'Alpha', ...body }, relationLabels: {} }), { status: 200 });
+      }
+      if (u.includes('/api/resources/releases')) {
+        return new Response(
+          JSON.stringify({ items: [{ id: 1, title: 'Alpha', version: '1.0.0' }], total: 1, page: 1, pageSize: 25, totalPages: 1, relationLabels: {} }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const clientApp = mountAdminApp(/** @type {any} */ (env.rootEl), { title: 'M-27 Admin', basePath: '/admin' });
+    try {
+      await new Promise((r) => setTimeout(r, 25));
+      const editBtn = env.rootEl.findAll((n) => n.tagName === 'BUTTON' && n.textContent === 'Edit')[0];
+      editBtn.dispatch('click');
+      await new Promise((r) => setTimeout(r, 25));
+
+      const form = env.rootEl.findAll((n) => n.tagName === 'FORM' && n.className.includes('ra-drawer'))[0];
+      const textInputs = form.findAll((n) => n.tagName === 'INPUT' && n.getAttribute('type') === 'text' && !n.disabled);
+      // textInputs[0] = title, textInputs[1] = version
+      textInputs[1].value = '2.0.0';
+      textInputs[1].dispatch('input', { target: textInputs[1] });
+      form.dispatch('submit');
+      await new Promise((r) => setTimeout(r, 25));
+
+      assert.equal(patches.length, 1);
+      assert.deepEqual(
+        patches[0],
+        { version: '2.0.0' },
+        'Edited visible column named "version" must NOT be clobbered back to record.version when no isVersion column exists'
+      );
+    } finally {
+      clientApp.destroy();
+      globalThis.document = prevDoc;
+      globalThis.sessionStorage = prevSession;
+      globalThis.localStorage = prevLocal;
+      globalThis.fetch = prevFetch;
+    }
+
+    const dts = fs.readFileSync(new URL('../../packages/admin/index.d.ts', import.meta.url), 'utf8');
+    assert.ok(dts.includes('versionHidden: boolean;'), 'NormalizedAdminResource in index.d.ts must declare versionHidden');
+  });
+
+  it('[L-10] uses null-prototype relationLabels on server and own-property lookups on client (immune to "toString"/"constructor" FKs)', async () => {
+    // 1. Server side: string PK target with id "toString" and null-prototype maps
+    const CodeTargetEntity = defineEntity({
+      name: 'CodeTarget',
+      table: 'code_targets',
+      columns: {
+        code: col.varchar(64).primaryKey(),
+        label: col.varchar(120).notNull(),
+      },
+    });
+    const CodeRefEntity = defineEntity({
+      name: 'CodeRef',
+      table: 'code_refs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        targetCode: col.varchar(64).nullable(),
+      },
+      relations: (r) => ({
+        target: r.manyToOne(() => CodeTargetEntity, { foreignKey: 'targetCode' }),
+      }),
+    });
+
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [CodeTargetEntity, CodeRefEntity] }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [CodeTargetEntity, CodeRefEntity],
+        }),
+      ],
+    }).compile();
+    try {
+      const ds = mod.get(DataSource);
+      await ds.getRepository(CodeTargetEntity).insert({ code: 'toString', label: 'ToString Label' });
+      await ds.getRepository(CodeRefEntity).insert({ targetCode: 'toString' });
+
+      const adminSvc = mod.get(AdminService);
+      const resDef = adminSvc.getResourceOrFail('code_refs');
+      const labels = await adminSvc._resolveRelationLabels(resDef, [{ id: 1, targetCode: 'toString' }], {});
+      assert.equal(Object.getPrototypeOf(labels), null, 'labelMap must have null prototype');
+      assert.equal(Object.getPrototypeOf(labels.targetCode), null, 'byFk map must have null prototype');
+      assert.equal(labels.targetCode.toString.label, 'ToString Label');
+      assert.equal(labels.targetCode.constructor, undefined, 'Non-existent "constructor" FK must not resolve Object.prototype.constructor');
+    } finally {
+      await mod.close();
+    }
+
+    // 2. Client side: JSON-parsed relationLabels must not collide with Object.prototype keys like "toString" or "constructor"
+    const env = createSimpleMockDom();
+    const prevDoc = globalThis.document;
+    const prevSession = globalThis.sessionStorage;
+    const prevLocal = globalThis.localStorage;
+    const prevFetch = globalThis.fetch;
+
+    globalThis.document = /** @type {any} */ (env.document);
+    globalThis.sessionStorage = /** @type {any} */ (env.sessionStorage);
+    globalThis.localStorage = /** @type {any} */ (env.localStorage);
+    env.sessionStorage.setItem('nulweld-admin-bearer-token', 'tok-l10');
+
+    const meta = {
+      title: 'L-10 Admin',
+      basePath: '/admin',
+      defaultPageSize: 25,
+      maxPageSize: 100,
+      user: { email: 'admin@test.dev' },
+      pages: [],
+      resources: [
+        {
+          slug: 'code_refs',
+          name: 'CodeRef',
+          table: 'code_refs',
+          label: 'Code Refs',
+          singularLabel: 'Code Ref',
+          primaryKey: 'id',
+          displayField: 'targetCode',
+          softDelete: false,
+          deletedAtField: null,
+          versioned: false,
+          listColumns: ['id', 'targetCode'],
+          searchableFields: [],
+          readOnlyFields: ['id'],
+          defaultSort: { field: 'id', dir: 'ASC' },
+          columns: [
+            { name: 'id', label: 'ID', kind: 'int', primary: true, readOnly: true, nullable: false, widget: 'readonly' },
+            {
+              name: 'targetCode',
+              label: 'Target',
+              kind: 'varchar',
+              primary: false,
+              readOnly: false,
+              nullable: true,
+              widget: 'relation',
+              relation: { targetSlug: 'code_targets', targetLabel: 'Targets', targetDisplayField: 'label' },
+            },
+          ],
+          relations: [],
+          fields: {},
+          schema: { create: {}, update: {} },
+          permissions: { canView: true, canCreate: false, canEdit: true, canDelete: false, canRestore: false },
+          actions: [],
+        },
+        {
+          slug: 'code_targets',
+          name: 'CodeTarget',
+          table: 'code_targets',
+          label: 'Targets',
+          singularLabel: 'Target',
+          primaryKey: 'code',
+          displayField: 'label',
+          softDelete: false,
+          deletedAtField: null,
+          versioned: false,
+          listColumns: ['code', 'label'],
+          searchableFields: [],
+          readOnlyFields: [],
+          defaultSort: { field: 'code', dir: 'ASC' },
+          columns: [
+            { name: 'code', label: 'Code', kind: 'varchar', primary: true, readOnly: false, nullable: false, widget: 'text' },
+            { name: 'label', label: 'Label', kind: 'varchar', primary: false, readOnly: false, nullable: false, widget: 'text' },
+          ],
+          relations: [],
+          fields: {},
+          schema: { create: {}, update: {} },
+          permissions: { canView: true, canCreate: false, canEdit: false, canDelete: false, canRestore: false },
+          actions: [],
+        },
+      ],
+    };
+
+    const jsonLabels = JSON.parse('{"targetCode":{"real":{"id":"real","label":"Real Label","slug":"code_targets","relation":"target"}}}');
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/api/meta')) return new Response(JSON.stringify(meta), { status: 200 });
+      if (u.includes('/api/resources/code_targets')) {
+        return new Response(
+          JSON.stringify({ items: [{ code: 'real', label: 'Real Label' }], total: 1, page: 1, pageSize: 100, totalPages: 1, relationLabels: {} }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('/api/resources/code_refs/1') && (init?.method || 'GET') === 'GET') {
+        return new Response(
+          JSON.stringify({ data: { id: 1, targetCode: 'toString' }, relationLabels: jsonLabels }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('/api/resources/code_refs')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              { id: 1, targetCode: 'toString' },
+              { id: 2, targetCode: 'constructor' },
+              { id: 3, targetCode: 'real' },
+            ],
+            total: 3,
+            page: 1,
+            pageSize: 25,
+            totalPages: 1,
+            relationLabels: jsonLabels,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const clientApp = mountAdminApp(/** @type {any} */ (env.rootEl), { title: 'L-10 Admin', basePath: '/admin' });
+    try {
+      await new Promise((r) => setTimeout(r, 25));
+      const chips = env.rootEl.findAll((n) => n.className === 'ra-relation-chip');
+      assert.equal(chips.length, 1, 'Only the own-property relation ("real") must render as a relation chip, NOT "toString"/"constructor"');
+      assert.equal(chips[0].textContent, 'Real Label');
+
+      // Open Edit drawer on row 1 (`targetCode: 'toString'`) -> preserved option must display 'toString'
+      const editBtns = env.rootEl.findAll((n) => n.tagName === 'BUTTON' && n.textContent === 'Edit');
+      editBtns[0].dispatch('click');
+      await new Promise((r) => setTimeout(r, 25));
+      const options = env.rootEl.findAll((n) => n.tagName === 'OPTION');
+      const preserved = options.find((o) => o.value === 'toString');
+      assert.ok(preserved, 'Preserved option for "toString" should be rendered');
+      assert.equal(preserved.textContent, 'toString');
+    } finally {
+      clientApp.destroy();
+      globalThis.document = prevDoc;
+      globalThis.sessionStorage = prevSession;
+      globalThis.localStorage = prevLocal;
+      globalThis.fetch = prevFetch;
+    }
   });
 });

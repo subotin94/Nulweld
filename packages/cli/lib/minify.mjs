@@ -17,7 +17,7 @@ export function minifyCss(source) {
   // Pass 1: strip /* ... */ comments (keeping /*! ... */), handle backslash escapes outside
   // strings, and preserve quoted strings & `url(...)` contents verbatim.
   const len = source.length;
-  /** @type {Array<{ kind: 'code' | 'string' | 'url' | 'license', text: string }>} */
+  /** @type {Array<{ kind: 'code' | 'string' | 'url' | 'license' | 'escape', text: string }>} */
   const parts = [];
   let buf = '';
   let i = 0;
@@ -32,15 +32,37 @@ export function minifyCss(source) {
   while (i < len) {
     const ch = source[i];
 
-    // Backslash escape outside strings (e.g. `.foo\"bar`, `.\'a`) must never enter string mode
+    // Backslash escape outside strings (CSS Syntax §4.3.7: 1–6 hex digits + optional single
+    // trailing CSS whitespace, or single escaped character) emitted as an opaque token so Pass 2
+    // never strips descendant combinator spaces, deletes escaped semicolons, or collapses hex terminators.
     if (ch === '\\' && i + 1 < len) {
-      if (source[i + 1] === '\r' && source[i + 2] === '\n') {
-        buf += source.slice(i, i + 3);
-        i += 3;
-      } else {
-        buf += source.slice(i, i + 2);
+      flushCode();
+      const start = i++;
+      if (/[0-9a-fA-F]/.test(source[i])) {
+        let hexCount = 0;
+        while (i < len && hexCount < 6 && /[0-9a-fA-F]/.test(source[i])) {
+          i++;
+          hexCount++;
+        }
+        if (i < len) {
+          if (source[i] === '\r' && source[i + 1] === '\n') {
+            i += 2;
+          } else if (
+            source[i] === ' ' ||
+            source[i] === '\t' ||
+            source[i] === '\n' ||
+            source[i] === '\r' ||
+            source[i] === '\f'
+          ) {
+            i++;
+          }
+        }
+      } else if (source[i] === '\r' && source[i + 1] === '\n') {
         i += 2;
+      } else {
+        i++;
       }
+      parts.push({ kind: 'escape', text: source.slice(start, i) });
       continue;
     }
 
@@ -132,23 +154,33 @@ export function minifyCss(source) {
   }
   flushCode();
 
-  // Pass 2: compact code segments without disturbing function-math spaces (`+`, `-`, `*`, `/`)
-  // or CSS custom-property whitespace toggle values (`--toggle: ;` / `--toggle: ` before `}`).
+  // Pass 2: compact code segments without disturbing function-math spaces (`+`, `-`, `*`, `/`),
+  // opaque CSS backslash escapes, or CSS custom-property whitespace toggle values (`--toggle: ;` / `--toggle: ` before `}`).
   let out = '';
+  let atCustomPropName = false;
   for (let p = 0; p < parts.length; p++) {
     const seg = parts[p];
     if (seg.kind !== 'code') {
       out += seg.text;
+      if (seg.kind !== 'escape') {
+        atCustomPropName = false;
+      }
       continue;
     }
     let s = seg.text;
     // Collapse all whitespace runs into a single space
     s = s.replace(/\s+/g, ' ');
-    // Protect whitespace-only custom-property values (e.g. `--toggle: ;` / `--toggle: }`) with a collision-free sentinel
+    // Protect whitespace-only custom-property values (e.g. `--toggle: ;`, `--foo\:bar: ;`) with a collision-free sentinel
     let wsSentinel = '\x00';
     while (s.includes(wsSentinel)) wsSentinel += '\x01';
     let hasWsCustomProp = false;
-    s = s.replace(/((?:^|[{;])\s*--(?:\\.|[^\s:;{}()])+)\s*:\s+(?=[;}])/g, (_m, prop) => {
+    if (atCustomPropName) {
+      s = s.replace(/^([^\s:;{}()]*)\s*:\s+(?=[;}])/, (_m, tail) => {
+        hasWsCustomProp = true;
+        return `${tail}:${wsSentinel}`;
+      });
+    }
+    s = s.replace(/((?:^|[{;])\s*--[^\s:;{}()]+)\s*:\s+(?=[;}])/g, (_m, prop) => {
       hasWsCustomProp = true;
       return `${prop}:${wsSentinel}`;
     });
@@ -162,6 +194,9 @@ export function minifyCss(source) {
     s = s.replace(/\(\s+/g, '(').replace(/\s+\)/g, ')');
     if (hasWsCustomProp) {
       s = s.split(wsSentinel).join(' ');
+    }
+    if (!/^[^\s:;{}()]*$/.test(s)) {
+      atCustomPropName = /(?:^|[{;])\s*--[^\s:;{}()]*$/.test(s);
     }
     out += s;
   }
@@ -249,8 +284,32 @@ function isForOfLhsPrev(prevToken) {
 }
 
 /**
+ * @typedef {{ kind: 'root' | '(' | '[' | '{', isBlock: boolean, isControl: boolean, isForHeader: boolean, sawSemi: boolean, ternaryDepth: number }} DelimFrame
+ */
+
+/**
+ * @param {DelimFrame[]} stack
+ * @param {'(' | '[' | '{'} kind
+ * @returns {DelimFrame | null}
+ */
+function popDelim(stack, kind) {
+  if (stack.length <= 1) return null;
+  if (stack[stack.length - 1].kind === kind) {
+    return stack.pop() || null;
+  }
+  for (let idx = stack.length - 1; idx >= 1; idx--) {
+    if (stack[idx].kind === kind) {
+      const frame = stack[idx];
+      stack.splice(idx, 1);
+      return frame;
+    }
+  }
+  return null;
+}
+
+/**
  * Context-aware regex-vs-division disambiguator ported from `lexer.mjs` (`canPrecedeRegex`).
- * @param {{ type: string, value: string, parenWasControl?: boolean, braceWasBlock?: boolean, isPostfixBang?: boolean, isPropAccess?: boolean, isForOfKeyword?: boolean } | null} prevToken
+ * @param {{ type: string, value: string, parenWasControl?: boolean, braceWasBlock?: boolean, isPostfixBang?: boolean, isPropAccess?: boolean, isForOfKeyword?: boolean, isStatementColon?: boolean } | null} prevToken
  * @returns {boolean}
  */
 function canPrecedeRegex(prevToken) {
@@ -282,7 +341,7 @@ export function minifyJs(source) {
   const len = source.length;
   let out = '';
   let i = 0;
-  /** @type {{ type: string, value: string, parenWasControl?: boolean, braceWasBlock?: boolean, isPostfixBang?: boolean, isPropAccess?: boolean, isForOfKeyword?: boolean } | null} */
+  /** @type {{ type: string, value: string, parenWasControl?: boolean, braceWasBlock?: boolean, isPostfixBang?: boolean, isPropAccess?: boolean, isForOfKeyword?: boolean, isStatementColon?: boolean } | null} */
   let lastTok = null;
   let atLineStart = true;
 
@@ -323,10 +382,10 @@ export function minifyJs(source) {
   /** @param {boolean} stopAtTemplateBrace */
   function scanBlock(stopAtTemplateBrace) {
     let braceDepth = 0;
-    /** @type {Array<{ isControl: boolean, isForHeader: boolean, sawSemi: boolean }>} */
-    const parenStack = [];
-    /** @type {boolean[]} */
-    const braceIsBlockStack = [];
+    /** @type {DelimFrame[]} */
+    const delimStack = [
+      { kind: 'root', isBlock: !stopAtTemplateBrace, isControl: false, isForHeader: false, sawSemi: false, ternaryDepth: 0 },
+    ];
     let prevWasFor = false;
     let sawLineBreak = false;
 
@@ -501,11 +560,11 @@ export function minifyJs(source) {
         const isPropAccess =
           lastTok?.type === 'punct' &&
           (lastTok.value === '.' || lastTok.value === '?.' || lastTok.value === '#');
-        const topParen = parenStack.length > 0 ? parenStack[parenStack.length - 1] : null;
+        const topFrame = delimStack[delimStack.length - 1];
         const isForOfKeyword =
           !isPropAccess &&
           word === 'of' &&
-          Boolean(topParen && topParen.isForHeader && !topParen.sawSemi && isForOfLhsPrev(lastTok));
+          Boolean(topFrame.kind === '(' && topFrame.isForHeader && !topFrame.sawSemi && isForOfLhsPrev(lastTok));
         if (!isPropAccess && word === 'for') {
           prevWasFor = true;
         } else if (!isPropAccess && word === 'await' && prevWasFor) {
@@ -552,32 +611,93 @@ export function minifyJs(source) {
         const isControl =
           prevWasFor ||
           (lastTok?.type === 'ident' && !lastTok.isPropAccess && CONTROL_PAREN_WORDS.has(lastTok.value));
-        parenStack.push({ isControl, isForHeader: prevWasFor, sawSemi: false });
+        delimStack.push({
+          kind: '(',
+          isBlock: false,
+          isControl,
+          isForHeader: prevWasFor,
+          sawSemi: false,
+          ternaryDepth: 0,
+        });
         prevWasFor = false;
         lastTok = { type: 'punct', value: '(' };
       } else if (ch === ')') {
-        const frame = parenStack.length > 0 ? parenStack.pop() : null;
+        const frame = popDelim(delimStack, '(');
         prevWasFor = false;
         lastTok = { type: 'punct', value: ')', parenWasControl: Boolean(frame?.isControl) };
+      } else if (ch === '[') {
+        delimStack.push({
+          kind: '[',
+          isBlock: false,
+          isControl: false,
+          isForHeader: false,
+          sawSemi: false,
+          ternaryDepth: 0,
+        });
+        prevWasFor = false;
+        lastTok = { type: 'punct', value: '[' };
+      } else if (ch === ']') {
+        popDelim(delimStack, '[');
+        prevWasFor = false;
+        lastTok = { type: 'punct', value: ']' };
       } else if (ch === '{') {
+        const topFrame = delimStack[delimStack.length - 1];
         const isBlock =
-          !lastTok ||
-          (lastTok.type === 'punct' && (lastTok.value === ')' || lastTok.value === '=>' || lastTok.value === ';' || lastTok.value === '}')) ||
-          (lastTok.type === 'ident' && !lastTok.isPropAccess && (lastTok.value === 'else' || lastTok.value === 'do' || (!lastTok.isForOfKeyword && !REGEX_PREV_KEYWORDS.has(lastTok.value))));
-        braceIsBlockStack.push(isBlock);
+          (!lastTok && !stopAtTemplateBrace) ||
+          (lastTok &&
+            lastTok.type === 'punct' &&
+            (lastTok.value === ')' ||
+              lastTok.value === '=>' ||
+              lastTok.value === ';' ||
+              lastTok.value === '}' ||
+              (lastTok.value === ':' && Boolean(lastTok.isStatementColon)) ||
+              (lastTok.value === '{' && topFrame.isBlock))) ||
+          (lastTok &&
+            lastTok.type === 'ident' &&
+            !lastTok.isPropAccess &&
+            (lastTok.value === 'else' ||
+              lastTok.value === 'do' ||
+              (!lastTok.isForOfKeyword && !REGEX_PREV_KEYWORDS.has(lastTok.value))));
+        delimStack.push({
+          kind: '{',
+          isBlock: Boolean(isBlock),
+          isControl: false,
+          isForHeader: false,
+          sawSemi: false,
+          ternaryDepth: 0,
+        });
         prevWasFor = false;
         lastTok = { type: 'punct', value: '{' };
       } else if (ch === '}') {
-        const braceWasBlock = braceIsBlockStack.length > 0 ? braceIsBlockStack.pop() : true;
+        const frame = popDelim(delimStack, '{');
+        const braceWasBlock = frame ? frame.isBlock : true;
         prevWasFor = false;
         lastTok = { type: 'punct', value: '}', braceWasBlock };
+      } else if (ch === '?') {
+        delimStack[delimStack.length - 1].ternaryDepth++;
+        prevWasFor = false;
+        lastTok = { type: 'punct', value: '?' };
+      } else if (ch === ':') {
+        const topFrame = delimStack[delimStack.length - 1];
+        let isStatementColon = false;
+        if (topFrame.ternaryDepth > 0) {
+          topFrame.ternaryDepth--;
+        } else if (topFrame.isBlock) {
+          isStatementColon = true;
+        }
+        prevWasFor = false;
+        lastTok = { type: 'punct', value: ':', isStatementColon };
       } else if (ch === '!') {
         const isPostfixBang = !hadLineBreak && !canPrecedeRegex(lastTok);
         prevWasFor = false;
         lastTok = { type: 'punct', value: '!', isPostfixBang };
       } else {
-        if (ch === ';' && parenStack.length > 0 && parenStack[parenStack.length - 1].isForHeader) {
-          parenStack[parenStack.length - 1].sawSemi = true;
+        if (ch === ';') {
+          const topFrame = delimStack[delimStack.length - 1];
+          topFrame.ternaryDepth = 0;
+          if (topFrame.kind === '(' && topFrame.isForHeader) {
+            topFrame.sawSemi = true;
+          }
         }
         prevWasFor = false;
         lastTok = { type: 'punct', value: ch };

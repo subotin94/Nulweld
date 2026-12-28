@@ -307,11 +307,11 @@ stages:
                 done
                 REGISTRY_AUTH_SCOPE="//${REGISTRY_NO_PROTO}/"
 
-                NPMRC_FILE="${AGENT_TEMP_DIR}/nulweld-publish.npmrc"
-                cleanup() { rm -f "$NPMRC_FILE"; }
+                umask 077
+                NPMRC_FILE="$(mktemp "${AGENT_TEMP_DIR}/nulweld-publish.XXXXXX.npmrc")"
+                cleanup() { rm -f "${NPMRC_FILE:-}"; }
                 trap cleanup EXIT
 
-                umask 077
                 printf 'registry=%s\n%s:_authToken=%s\n' "$NPM_REGISTRY" "$REGISTRY_AUTH_SCOPE" "$NPM_TOKEN" > "$NPMRC_FILE"
 
                 export NPM_CONFIG_USERCONFIG="$NPMRC_FILE"

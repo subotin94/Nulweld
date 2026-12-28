@@ -107,8 +107,8 @@ export interface CustomerDto {
 }
 
 export interface CustomerSummary extends CustomerDto {
-  orderCount: number;
-  orderVolume: string | null;
+  orderCount?: number;
+  orderVolume?: string | null;
   primaryCurrency?: string | null;
   orderTotalsByCurrency?: Record<string, string>;
 }

@@ -867,7 +867,7 @@ export interface CreateAppOptions {
 }
 
 export async function createFullstackApp(opts: CreateAppOptions = {}) {
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd = ['production', 'prod'].includes(String(process.env.NODE_ENV || '').trim().toLowerCase());
 ${webHostingBlock}
   @Module({
     name: 'TasksModule',
@@ -918,6 +918,7 @@ import { pathToFileURL } from 'node:url';
 import { createFullstackApp } from './app.module.ts';
 
 export async function bootstrap() {
+  const isProd = ['production', 'prod'].includes(String(process.env.NODE_ENV || '').trim().toLowerCase());
   const port = Number(process.env.PORT ?? ${port});
   const host = String(process.env.HOST || '127.0.0.1');
   const database = process.env.DATABASE_PATH || ':memory:';
@@ -932,12 +933,12 @@ export async function bootstrap() {
       '${apiName} API Ready',
       [
         { label: 'API Tasks', value: \`\${baseUrl}/api/tasks\`, accent: 'cyan' },
-        ...(process.env.NODE_ENV !== 'production'
+        ...(!isProd
           ? [{ label: 'DevTools UI', value: \`\${baseUrl}/__devtools\`, accent: 'cyan' as const }]
           : []),
         { label: 'Health', value: \`\${baseUrl}/health/live\`, accent: 'green' },
       ],
-      { subtitle: process.env.NODE_ENV === 'production' ? 'production' : 'development' },
+      { subtitle: isProd ? 'production' : 'development' },
     );
   }
 

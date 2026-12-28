@@ -1,4 +1,4 @@
-import { describe, it, after } from 'node:test';
+import { describe, it, after, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -1562,5 +1562,247 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
     assert.ok(reservedMermaid.includes('  p_end -->|static_weird_edge_type| p_subgraph'), `Expected sanitized edge type, got:\n${reservedMermaid}`);
     assert.ok(reservedMermaid.includes('  p_click -.->|implicit_x| p_123'), `Expected p_-prefixed fallback IDs, got:\n${reservedMermaid}`);
     assert.equal(reservedMermaid.includes('\r'), false, 'Mermaid output must not contain raw CR');
+  });
+
+  it('M-20: generated backend app templates normalize NODE_ENV (case-insensitive, trimmed, matching production & prod)', async () => {
+    const dir = makeTempDir('m20-gen-');
+    await initProject({ dir, preset: 'empty', name: 'm20ws', scope: 'm20ws', silent: true });
+    await generateProject({ generator: 'app', name: 'api', appType: 'backend', dir, silent: true });
+
+    const appModSrc = fs.readFileSync(path.join(dir, 'apps', 'api', 'app.module.ts'), 'utf8');
+    const mainSrc = fs.readFileSync(path.join(dir, 'apps', 'api', 'main.ts'), 'utf8');
+    assert.equal(/process\.env\.NODE_ENV\s*[!=]==\s*['"]production['"]/.test(appModSrc), false, 'app.module.ts must not use raw NODE_ENV === production');
+    assert.equal(/process\.env\.NODE_ENV\s*[!=]==\s*['"]production['"]/.test(mainSrc), false, 'main.ts must not use raw NODE_ENV ===/!== production');
+    assert.ok(
+      appModSrc.includes("['production', 'prod'].includes(String(process.env.NODE_ENV || '').trim().toLowerCase())"),
+      'app.module.ts must normalize NODE_ENV for production and prod',
+    );
+    assert.ok(
+      mainSrc.includes("['production', 'prod'].includes(String(process.env.NODE_ENV || '').trim().toLowerCase())"),
+      'main.ts must normalize NODE_ENV for production and prod',
+    );
+  });
+
+  it('M-21: nulweld:build-server with clientProject forwards explicit and inherited client minify option to buildProject', async () => {
+    const dir = makeTempDir('m21-minify-');
+    await initProject({ dir, preset: 'empty', name: 'm21ws', scope: 'm21ws', silent: true });
+    await generateProject({ generator: 'app', name: 'web', appType: 'frontend', dir, silent: true });
+    await generateProject({ generator: 'app', name: 'api', appType: 'backend', dir, silent: true });
+
+    // Add a distinctive comment in web's CSS so we can verify minification occurred
+    fs.writeFileSync(
+      path.join(dir, 'apps', 'web', 'extra.css'),
+      '/* M21_STRIP_ME_COMMENT */\n.m21-box {\n  color: red;\n}\n',
+      'utf8',
+    );
+    const webHtmlPath = path.join(dir, 'apps', 'web', 'index.html');
+    const webHtml = fs.readFileSync(webHtmlPath, 'utf8');
+    fs.writeFileSync(
+      webHtmlPath,
+      webHtml.replace('</head>', '  <link rel="stylesheet" href="/extra.css">\n</head>'),
+      'utf8',
+    );
+
+    // Wire api's build-server target to clientProject: "web"
+    const apiProjPath = path.join(dir, 'apps', 'api', 'project.json');
+    const apiProj = JSON.parse(fs.readFileSync(apiProjPath, 'utf8'));
+    apiProj.targets.build.options.clientProject = 'web';
+    fs.writeFileSync(apiProjPath, JSON.stringify(apiProj, null, 2) + '\n', 'utf8');
+
+    // 1. Explicit cliOptions.minify: true must minify client assets
+    let ws = loadWorkspace(dir);
+    let graph = buildProjectGraph(ws);
+    const rExplicit = await runTarget({
+      workspace: ws,
+      graph,
+      projectName: 'api',
+      targetName: 'build',
+      cliOptions: { minify: true, out: 'dist/api-explicit' },
+      skipCache: true,
+      silent: true,
+    });
+    assert.equal(rExplicit.ok, true);
+    const explicitCssFile = fs
+      .readdirSync(path.join(dir, 'dist', 'api-explicit', 'client'))
+      .find((f) => f.startsWith('extra.') && f.endsWith('.css'));
+    assert.ok(explicitCssFile, 'Expected hashed extra.*.css in dist/api-explicit/client');
+    const explicitCss = fs.readFileSync(path.join(dir, 'dist', 'api-explicit', 'client', explicitCssFile), 'utf8');
+    assert.equal(explicitCss.includes('M21_STRIP_ME_COMMENT'), false, 'Explicit --minify must minify client CSS');
+
+    // 2. Inherited clientProj.targets.build.options.minify: true must minify client assets
+    const webProjPath = path.join(dir, 'apps', 'web', 'project.json');
+    const webProj = JSON.parse(fs.readFileSync(webProjPath, 'utf8'));
+    webProj.targets.build.options.minify = true;
+    fs.writeFileSync(webProjPath, JSON.stringify(webProj, null, 2) + '\n', 'utf8');
+
+    ws = loadWorkspace(dir);
+    graph = buildProjectGraph(ws);
+    const rInherited = await runTarget({
+      workspace: ws,
+      graph,
+      projectName: 'api',
+      targetName: 'build',
+      cliOptions: { out: 'dist/api-inherited' },
+      skipCache: true,
+      silent: true,
+    });
+    assert.equal(rInherited.ok, true);
+    const inheritedCssFile = fs
+      .readdirSync(path.join(dir, 'dist', 'api-inherited', 'client'))
+      .find((f) => f.startsWith('extra.') && f.endsWith('.css'));
+    assert.ok(inheritedCssFile);
+    const inheritedCss = fs.readFileSync(path.join(dir, 'dist', 'api-inherited', 'client', inheritedCssFile), 'utf8');
+    assert.equal(inheritedCss.includes('M21_STRIP_ME_COMMENT'), false, 'Inherited client build minify:true must minify client CSS');
+
+    // 3. Explicit cliOptions.minify: false overrides client build minify: true
+    const rOverrideFalse = await runTarget({
+      workspace: ws,
+      graph,
+      projectName: 'api',
+      targetName: 'build',
+      cliOptions: { minify: false, out: 'dist/api-unmin' },
+      skipCache: true,
+      silent: true,
+    });
+    assert.equal(rOverrideFalse.ok, true);
+    const unminCssFile = fs
+      .readdirSync(path.join(dir, 'dist', 'api-unmin', 'client'))
+      .find((f) => f.startsWith('extra.') && f.endsWith('.css'));
+    assert.ok(unminCssFile);
+    const unminCss = fs.readFileSync(path.join(dir, 'dist', 'api-unmin', 'client', unminCssFile), 'utf8');
+    assert.ok(unminCss.includes('M21_STRIP_ME_COMMENT'), 'Explicit minify:false must override inherited client minify:true');
+  });
+
+  it('M-22: computeTaskHash includes vendor/, nulweld.json /packages/* for build-server with clientProject, and external ssrEntry', async () => {
+    const dir = makeTempDir('m22-cache-');
+    await initProject({ dir, preset: 'empty', name: 'm22ws', scope: 'm22ws', silent: true });
+    await generateProject({ generator: 'app', name: 'web', appType: 'frontend', dir, silent: true });
+    await generateProject({ generator: 'app', name: 'api', appType: 'backend', dir, silent: true });
+
+    // Create vendor/ asset and unowned local /packages/custom-pkg/ mapped in nulweld.json
+    fs.mkdirSync(path.join(dir, 'vendor', 'pkg'), { recursive: true });
+    const vendorFile = path.join(dir, 'vendor', 'pkg', 'index.js');
+    fs.writeFileSync(vendorFile, 'export const V = 1;\n', 'utf8');
+
+    fs.mkdirSync(path.join(dir, 'packages', 'custom-pkg'), { recursive: true });
+    const mappedPkgFile = path.join(dir, 'packages', 'custom-pkg', 'index.js');
+    fs.writeFileSync(mappedPkgFile, 'export const P = 1;\n', 'utf8');
+
+    const rootCfgPath = path.join(dir, 'nulweld.json');
+    const rootCfg = JSON.parse(fs.readFileSync(rootCfgPath, 'utf8'));
+    rootCfg.imports = { ...(rootCfg.imports || {}), '@custom/pkg': '/packages/custom-pkg/index.js' };
+    fs.writeFileSync(rootCfgPath, JSON.stringify(rootCfg, null, 2) + '\n', 'utf8');
+
+    // Configure api build-server with clientProject: "web"
+    const apiProjPath = path.join(dir, 'apps', 'api', 'project.json');
+    const apiProj = JSON.parse(fs.readFileSync(apiProjPath, 'utf8'));
+    apiProj.targets.build.options.clientProject = 'web';
+    fs.writeFileSync(apiProjPath, JSON.stringify(apiProj, null, 2) + '\n', 'utf8');
+
+    const ws = loadWorkspace(dir);
+    const graph = buildProjectGraph(ws);
+    const apiTarget = resolveProjectTarget(ws, 'api', 'build').target;
+
+    const h1 = computeTaskHash(ws, graph, { projectName: 'api', targetName: 'build', target: apiTarget });
+    fs.writeFileSync(vendorFile, 'export const V = 2;\n', 'utf8');
+    const h2 = computeTaskHash(ws, graph, { projectName: 'api', targetName: 'build', target: apiTarget });
+    assert.notEqual(h1, h2, 'build-server with clientProject must invalidate hash when vendor/ changes');
+
+    fs.writeFileSync(mappedPkgFile, 'export const P = 2;\n', 'utf8');
+    const h3 = computeTaskHash(ws, graph, { projectName: 'api', targetName: 'build', target: apiTarget });
+    assert.notEqual(h2, h3, 'build-server with clientProject must invalidate hash when nulweld.json /packages/* target changes');
+
+    // External ssrEntry outside appDir must invalidate nulweld:build hash
+    fs.mkdirSync(path.join(dir, 'ssr-shared'), { recursive: true });
+    const extSsrFile = path.join(dir, 'ssr-shared', 'entry.ts');
+    fs.writeFileSync(extSsrFile, 'export function render() { return { html: "v1" }; }\n', 'utf8');
+    const webTarget = resolveProjectTarget(ws, 'web', 'build').target;
+    const hs1 = computeTaskHash(ws, graph, {
+      projectName: 'web',
+      targetName: 'build',
+      target: webTarget,
+      cliOptions: { ssrEntry: 'ssr-shared/entry.ts' },
+    });
+    fs.writeFileSync(extSsrFile, 'export function render() { return { html: "v2" }; }\n', 'utf8');
+    const hs2 = computeTaskHash(ws, graph, {
+      projectName: 'web',
+      targetName: 'build',
+      target: webTarget,
+      cliOptions: { ssrEntry: 'ssr-shared/entry.ts' },
+    });
+    assert.notEqual(hs1, hs2, 'nulweld:build must invalidate hash when external ssrEntry changes');
+  });
+
+  it('M-23: restoreCacheOutputs rolls back all previously swapped outputs in reverse order when a later output swap fails', async () => {
+    const dir = makeTempDir('m23-rollback-');
+    await initProject({ dir, preset: 'empty', name: 'm23ws', scope: 'm23ws', silent: true });
+    const ws = loadWorkspace(dir);
+
+    const outA = path.join(dir, 'dist', 'out-a');
+    const outB = path.join(dir, 'dist', 'out-b');
+    fs.mkdirSync(outA, { recursive: true });
+    fs.mkdirSync(outB, { recursive: true });
+    fs.writeFileSync(path.join(outA, 'file.txt'), 'CACHED_A', 'utf8');
+    fs.writeFileSync(path.join(outB, 'file.txt'), 'CACHED_B', 'utf8');
+
+    const hash = 'a'.repeat(64);
+    writeCacheEntry(ws, hash, {
+      outputs: ['dist/out-a', 'dist/out-b'],
+      meta: { exitCode: 0, stdout: '', stderr: '' },
+    });
+    const entry = readCacheEntry(ws, hash);
+    assert.ok(entry);
+
+    // Scenario 1: 2nd output fails during backup rename (EBUSY) -> 1st output MUST roll back to ORIGINAL_A
+    fs.writeFileSync(path.join(outA, 'file.txt'), 'ORIGINAL_A', 'utf8');
+    fs.writeFileSync(path.join(outB, 'file.txt'), 'ORIGINAL_B', 'utf8');
+
+    const realRenameSync = fs.renameSync.bind(fs);
+    const backupFailMock = mock.method(fs, 'renameSync', (src, dest) => {
+      if (path.resolve(String(src)) === path.resolve(outB) && String(dest).includes('.nulweld-backup-')) {
+        const err = new Error('EBUSY simulated');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return realRenameSync(src, dest);
+    });
+    try {
+      const ok = restoreCacheOutputs(ws, entry, ['dist/out-a', 'dist/out-b']);
+      assert.equal(ok, false);
+    } finally {
+      backupFailMock.mock.restore();
+    }
+    assert.equal(fs.readFileSync(path.join(outA, 'file.txt'), 'utf8'), 'ORIGINAL_A', 'out-a must be rolled back when out-b backup rename fails');
+    assert.equal(fs.readFileSync(path.join(outB, 'file.txt'), 'utf8'), 'ORIGINAL_B', 'out-b must remain ORIGINAL_B');
+    const leftovers1 = fs.readdirSync(path.join(dir, 'dist')).filter((n) => n.startsWith('.nulweld-'));
+    assert.deepEqual(leftovers1, [], 'No temp backup/restore dirs may remain after rollback');
+
+    // Scenario 2: 2nd output fails during stage->dest rename (EPERM) -> BOTH out-b and out-a roll back
+    const stageFailMock = mock.method(fs, 'renameSync', (src, dest) => {
+      if (String(src).includes('.nulweld-restore-') && path.resolve(String(dest)) === path.resolve(outB)) {
+        const err = new Error('EPERM simulated');
+        err.code = 'EPERM';
+        throw err;
+      }
+      return realRenameSync(src, dest);
+    });
+    try {
+      const ok = restoreCacheOutputs(ws, entry, ['dist/out-a', 'dist/out-b']);
+      assert.equal(ok, false);
+    } finally {
+      stageFailMock.mock.restore();
+    }
+    assert.equal(fs.readFileSync(path.join(outA, 'file.txt'), 'utf8'), 'ORIGINAL_A', 'out-a must be rolled back when out-b stage rename fails');
+    assert.equal(fs.readFileSync(path.join(outB, 'file.txt'), 'utf8'), 'ORIGINAL_B', 'out-b must be rolled back from its backup');
+    const leftovers2 = fs.readdirSync(path.join(dir, 'dist')).filter((n) => n.startsWith('.nulweld-'));
+    assert.deepEqual(leftovers2, [], 'No temp backup/restore dirs may remain after stage-fail rollback');
+
+    // Scenario 3: Happy path succeeds and removes all backups
+    const okSuccess = restoreCacheOutputs(ws, entry, ['dist/out-a', 'dist/out-b']);
+    assert.equal(okSuccess, true);
+    assert.equal(fs.readFileSync(path.join(outA, 'file.txt'), 'utf8'), 'CACHED_A');
+    assert.equal(fs.readFileSync(path.join(outB, 'file.txt'), 'utf8'), 'CACHED_B');
+    const leftovers3 = fs.readdirSync(path.join(dir, 'dist')).filter((n) => n.startsWith('.nulweld-'));
+    assert.deepEqual(leftovers3, [], 'All backups must be deleted after full swap succeeds');
   });
 });

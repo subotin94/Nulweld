@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   SchemaBuilder,
+  getTableSnapshotKey,
   introspectDatabase,
   buildSnapshotFromEntities,
   diffSnapshots,
@@ -904,8 +905,17 @@ export async function generateMigration(options) {
       );
     }
   }
+  const resolvePrevTable = (table, tableKey, schema) => {
+    if (Object.hasOwn(prevTableMap, tableKey)) return prevTableMap[tableKey];
+    const defSchema = prevSnapshot?.defaultSchema;
+    if (defSchema) {
+      const altKey = schema ? table : getTableSnapshotKey(table, defSchema);
+      if (Object.hasOwn(prevTableMap, altKey)) return prevTableMap[altKey];
+    }
+    return null;
+  };
   for (const { table, tableKey, schema, columnName } of diff.columnsToDrop.slice().reverse()) {
-    const prevTbl = Object.hasOwn(prevTableMap, tableKey) ? prevTableMap[tableKey] : null;
+    const prevTbl = resolvePrevTable(table, tableKey, schema);
     const prevCol = prevTbl?.columns && Object.hasOwn(prevTbl.columns, columnName) ? prevTbl.columns[columnName] : null;
     if (prevCol) {
       const colCfg = buildSerializableColumnConfig(prevCol);
@@ -916,7 +926,7 @@ export async function generateMigration(options) {
     }
   }
   for (const { table, tableKey, schema, indexName } of diff.indexesToDrop.slice().reverse()) {
-    const prevTbl = Object.hasOwn(prevTableMap, tableKey) ? prevTableMap[tableKey] : null;
+    const prevTbl = resolvePrevTable(table, tableKey, schema);
     const prevIdx = prevTbl?.indexes && Object.hasOwn(prevTbl.indexes, indexName) ? prevTbl.indexes[indexName] : null;
     if (prevIdx) {
       /** @type {Record<string, any>} */

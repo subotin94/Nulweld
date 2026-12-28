@@ -2278,3 +2278,89 @@ test('demo-fullstack: M-40 Admin OrderEntity enforces domain invariants & broadc
     await app.close();
   }
 });
+
+test('demo-fullstack: M-29 regression — GET /api/customers gates order aggregate query & metrics on orders.read permission', async () => {
+  const { app, dataSource } = await createFullstackApp({
+    database: ':memory:',
+    logger: { level: 'silent' },
+  });
+
+  try {
+    const passwordService = app.get(PasswordService);
+    const jwtService = app.get(JwtService);
+
+    // Create an active user with ONLY `customers.read` (lacking `orders.read`)
+    const crmUser = await dataSource.getRepository(UserEntity).insert({
+      email: 'crm-only@nulweld.dev',
+      fullName: 'CRM Only User',
+      role: 'VIEWER',
+      permissions: ['customers.read'],
+      passwordHash: await passwordService.hash('CrmOnlyPass123!'),
+      active: true,
+    });
+    const crmToken = jwtService.sign({
+      sub: crmUser.id,
+      email: crmUser.email,
+      fullName: crmUser.fullName,
+      role: crmUser.role,
+      permissions: ['customers.read'],
+    });
+
+    // Spy on dataSource.query to verify the orders aggregate SQL is never executed without orders.read
+    const executedSql = [];
+    const origQuery = dataSource.query.bind(dataSource);
+    dataSource.query = async (sql, params) => {
+      executedSql.push(String(sql));
+      return origQuery(sql, params);
+    };
+
+    try {
+      const crmRes = await app.fetch('/api/customers', {
+        headers: { Authorization: `Bearer ${crmToken}` },
+      });
+      assert.equal(crmRes.status, 200);
+      const crmBody = await crmRes.json();
+      assert.equal(crmBody.items.length, 3);
+      for (const item of crmBody.items) {
+        assert.equal('orderCount' in item, false, 'orderCount must be omitted without orders.read');
+        assert.equal('orderVolume' in item, false, 'orderVolume must be omitted without orders.read');
+        assert.equal('primaryCurrency' in item, false, 'primaryCurrency must be omitted without orders.read');
+        assert.equal('orderTotalsByCurrency' in item, false, 'orderTotalsByCurrency must be omitted without orders.read');
+      }
+      assert.equal(
+        executedSql.some((q) => /FROM\s+orders\b/i.test(q)),
+        false,
+        'Orders aggregate SQL must not execute when caller lacks orders.read',
+      );
+
+      // Contrast: user WITH both customers.read and orders.read receives full order summary metrics
+      const viewerAuth = await loginToken(app, DEMO_CREDENTIALS.viewer.email, DEMO_CREDENTIALS.viewer.password);
+      executedSql.length = 0;
+      const viewerRes = await app.fetch('/api/customers', {
+        headers: { Authorization: `Bearer ${viewerAuth.accessToken}` },
+      });
+      assert.equal(viewerRes.status, 200);
+      const viewerBody = await viewerRes.json();
+      assert.equal(viewerBody.items.length, 3);
+      assert.ok(
+        viewerBody.items.some((item) => typeof item.orderCount === 'number' && item.orderCount > 0),
+        'Caller with orders.read should receive orderCount and volume metrics',
+      );
+      for (const item of viewerBody.items) {
+        assert.equal('orderCount' in item, true);
+        assert.equal('orderVolume' in item, true);
+        assert.equal('primaryCurrency' in item, true);
+        assert.equal('orderTotalsByCurrency' in item, true);
+      }
+      assert.equal(
+        executedSql.some((q) => /FROM\s+orders\b/i.test(q)),
+        true,
+        'Orders aggregate SQL should execute when caller has orders.read',
+      );
+    } finally {
+      dataSource.query = origQuery;
+    }
+  } finally {
+    await app.close();
+  }
+});

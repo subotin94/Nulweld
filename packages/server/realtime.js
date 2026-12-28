@@ -13,7 +13,7 @@ import { Scope, requestContextStorage, runInInjectionContext } from './di.js';
 import { ExecutionContext, parseCookies, sanitizeRequestId } from './pipeline.js';
 import { safeParseSearchParams } from './security.js';
 import { normalizePath } from './router.js';
-import { createURLPattern } from './compat.js';
+import { createURLPattern, isProductionEnv } from './compat.js';
 
 export const wsMessageChannel = diagnostics_channel.channel('nulweld:ws:message');
 
@@ -296,8 +296,10 @@ export function sse(source, options = {}) {
     if (!abortController.signal.aborted) {
       abortController.abort();
     }
-    if (iterator && typeof iterator.return === 'function') {
-      Promise.resolve(iterator.return()).catch(() => {});
+    const it = iterator;
+    iterator = null;
+    if (it && typeof it.return === 'function') {
+      Promise.resolve().then(() => it.return()).catch(() => {});
     }
   };
 
@@ -370,7 +372,9 @@ export function sse(source, options = {}) {
         }
 
         while (!closed && !abortController.signal.aborted) {
-          const step = await iterator.next();
+          const it = iterator;
+          if (!it) break;
+          const step = await it.next();
           if (step.done || closed || abortController.signal.aborted) {
             cleanup();
             try {
@@ -388,7 +392,7 @@ export function sse(source, options = {}) {
         }
       } catch (err) {
         if (!closed && !abortController.signal.aborted) {
-          const exposeErrors = options.exposeErrors ?? (process.env.NODE_ENV !== 'production');
+          const exposeErrors = options.exposeErrors ?? !isProductionEnv();
           const msg = exposeErrors && /** @type {Error} */ (err)?.message
             ? /** @type {Error} */ (err).message
             : 'Stream error';

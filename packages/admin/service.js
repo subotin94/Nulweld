@@ -554,7 +554,7 @@ export class AdminService {
    */
   async _resolveRelationLabels(resource, records, ctx) {
     /** @type {Record<string, Record<string, { id: any, label: string, slug: string, relation: string }>>} */
-    const labelMap = {};
+    const labelMap = Object.create(null);
     if (!Array.isArray(records) || records.length === 0) return labelMap;
 
     const ds = this.getDataSource();
@@ -594,7 +594,7 @@ export class AdminService {
       });
 
       /** @type {Record<string, { id: any, label: string, slug: string, relation: string }>} */
-      const byFk = {};
+      const byFk = Object.create(null);
       for (const tRow of targetRows) {
         const pkVal = serializeJsonValue(tRow[targetPkProp]);
         const displayVal = tRow[targetDisplayProp];
@@ -751,7 +751,7 @@ export class AdminService {
         displayField: resource.displayField,
         softDelete: publicSoftDelete,
         deletedAtField: resource.deletedAtCol && !resource.deletedAtHidden ? resource.deletedAtCol.propertyName : null,
-        versioned: resource.versioned,
+        versioned: Boolean(resource.versioned && !resource.versionHidden),
         listColumns: [...resource.listColumns],
         searchableFields: [...resource.searchableFields],
         readOnlyFields: [...resource.visibleReadOnlyFields],
@@ -994,7 +994,7 @@ export class AdminService {
         sortBy,
         sortDir,
         withDeleted,
-        relationLabels: {},
+        relationLabels: Object.create(null),
       };
     }
 
@@ -1212,7 +1212,7 @@ export class AdminService {
     // Capture optional client-supplied optimistic-lock version BEFORE stripping readOnlyFields
     // (skip when the version column is explicitly hidden so clients cannot probe hidden version values)
     const versionProp = resource.versioned && resource.versionCol ? resource.versionCol.propertyName : null;
-    const isVersionHidden = Boolean(versionProp && resource.hiddenFields.has(versionProp));
+    const isVersionHidden = Boolean(resource.versionHidden || (versionProp && resource.hiddenFields.has(versionProp)));
     /** @type {number | null} */
     let clientExpectedVersion = null;
     if (

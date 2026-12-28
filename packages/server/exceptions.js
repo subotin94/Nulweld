@@ -310,6 +310,9 @@ export function exceptionToResponse(err, meta = {}) {
         ...(meta.requestId ? { requestId: meta.requestId } : {}),
       });
     }
+    if (body !== null && !headers.has('content-length') && !headers.has('content-encoding')) {
+      headers.set('content-length', String(Buffer.byteLength(body, 'utf8')));
+    }
   }
   return new Response(body, {
     status,

@@ -5,6 +5,7 @@
  * Zero external dependencies.
  */
 
+import { isProductionEnv } from './compat.js';
 import { createToken, inject } from './di.js';
 import { defineModule } from './module.js';
 import { defineController, route } from './controller.js';
@@ -67,7 +68,7 @@ export class HealthService {
    * Redacts raw error strings and internal details when running in production (unless `exposeDetails: true`).
    */
   async checkReadiness() {
-    const exposeDetails = this.exposeDetails ?? (process.env.NODE_ENV !== 'production');
+    const exposeDetails = this.exposeDetails ?? !isProductionEnv();
     /** @type {Record<string, { status: 'up' | 'down', durationMs: number, details?: any, error?: string }>} */
     const checks = {};
     let allHealthy = true;

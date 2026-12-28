@@ -408,7 +408,7 @@ describe('renderToString — SSR & XSS security', () => {
       );
     }
 
-    for (const htmlEncoding of ['text/html', 'application/xhtml+xml', '  TEXT/HTML  ', ' Application/XHTML+XML ']) {
+    for (const htmlEncoding of ['text/html', 'application/xhtml+xml', 'TEXT/HTML', 'Application/XHTML+XML']) {
       const annotSsr = renderToString(
         h(
           'math',
@@ -422,8 +422,23 @@ describe('renderToString — SSR & XSS security', () => {
       );
     }
 
+    // 2a. Inside MathML text integration points, regular HTML elements enter HTML mode (so nested <style> stays raw),
+    //     and re-entering a MathML text integration point inside <mglyph> restores math-text mode.
+    assert.equal(
+      renderToString(h('math', null, h('mtext', null, h('div', null, h('style', null, '.a > .b { content: "</style>"; }'))))),
+      '<math><mtext><div><style>.a > .b { content: "<\\/style>"; }</style></div></mtext></math>',
+    );
+    assert.equal(
+      renderToString(
+        h('math', null, h('mtext', null, h('mglyph', null, h('mtext', null, h('style', null, '.a > .b { content: "</style>"; }'))))),
+      ),
+      '<math><mtext><mglyph><mtext><style>.a > .b { content: "<\\/style>"; }</style></mtext></mglyph></mtext></math>',
+    );
+
     // 2b. Non-spec foreign content tags MUST NOT switch to HTML raw text mode (prevents mXSS):
-    //     - <math><annotation-xml> without valid HTML encoding
+    //     - <math><annotation-xml> without exact ASCII case-insensitive HTML encoding (no whitespace trimming per HTML5 §13.2.6.5)
+    //     - <math><mi|mo|mn|ms|mtext><mglyph|malignmark> (stay in MathML foreign content per HTML5 §13.2.6.5)
+    //     - <math><mtext><svg|math> (enter SVG/MathML foreign content)
     //     - <math><foreignObject> (foreignObject is an SVG integration point, NOT MathML)
     //     - <svg><mi> / <svg><mtext> (mi/mtext are MathML integration points, NOT SVG)
     //     - <math><svg><desc> (nested <svg> directly inside <math> stays in MathML namespace)
@@ -432,8 +447,25 @@ describe('renderToString — SSR & XSS security', () => {
       h(
         'math',
         null,
+        h('annotation-xml', { encoding: '  TEXT/HTML  ' }, h('style', null, '<img src=x onerror=alert(1)>')),
+      ),
+      h(
+        'math',
+        null,
+        h('annotation-xml', { encoding: ' Application/XHTML+XML ' }, h('style', null, '<img src=x onerror=alert(1)>')),
+      ),
+      h(
+        'math',
+        null,
         h('annotation-xml', { encoding: 'application/mathml+xml' }, h('style', null, '<img src=x onerror=alert(1)>')),
       ),
+      h('math', null, h('mtext', null, h('mglyph', null, h('style', null, '<img src=x onerror=alert(1)>')))),
+      h('math', null, h('mi', null, h('malignmark', null, h('style', null, '<img src=x onerror=alert(1)>')))),
+      h('math', null, h('mo', null, h('mglyph', null, h('script', null, '<img src=x onerror=alert(1)>')))),
+      h('math', null, h('mn', null, h('malignmark', null, h('script', null, '<img src=x onerror=alert(1)>')))),
+      h('math', null, h('ms', null, h('mglyph', null, h('style', null, '<img src=x onerror=alert(1)>')))),
+      h('math', null, h('mtext', null, h('svg', null, h('style', null, '<img src=x onerror=alert(1)>')))),
+      h('math', null, h('mtext', null, h('math', null, h('style', null, '<img src=x onerror=alert(1)>')))),
       h('math', null, h('foreignObject', null, h('style', null, '<img src=x onerror=alert(1)>'))),
       h('svg', null, h('mi', null, h('style', null, '<img src=x onerror=alert(1)>'))),
       h('svg', null, h('mtext', null, h('style', null, '<img src=x onerror=alert(1)>'))),

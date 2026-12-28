@@ -2428,7 +2428,10 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
         switch (n.type) {
           case 'decl': {
             const p = evalInterpolations(n.prop, curScope, file).trim();
-            const v = evalValue(n.value, curScope, file).replace(/\s*\r?\n\s*/g, ' ').trim();
+            const evaluatedVal = p.startsWith('--')
+              ? evalInterpolations(n.value, curScope, file)
+              : evalValue(n.value, curScope, file);
+            const v = evaluatedVal.replace(/\s*\r?\n\s*/g, ' ').trim();
             lines.push(`${indent}${p}: ${v};`);
             break;
           }

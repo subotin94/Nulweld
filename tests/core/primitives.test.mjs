@@ -11,7 +11,9 @@ import {
   createId,
   onInit,
   onMount,
+  afterViewInit,
   onCleanup,
+  onDestroy,
   createContext,
   getContext,
   Show,
@@ -887,5 +889,106 @@ describe('@nulweld/web — declarative primitives (Show, For, Portal, ErrorBound
 
     render(null, container);
     assert.equal(liveSig._subs.size, 0);
+  });
+
+  it('unmounts ErrorBoundary fallback on subsequent uncaught Portal throw during hydrate() and isolates throwing callback refs (H-3)', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const portalTarget1 = doc.createElement('div');
+    const portalTarget2 = doc.createElement('div');
+    doc.body.appendChild(container);
+    doc.body.appendChild(portalTarget1);
+    doc.body.appendChild(portalTarget2);
+
+    // 1. Portal 1 throws inside ErrorBoundary (mounting reactive FallbackComp), then Portal 2 throws uncaught
+    const fbSig = signal(0);
+    let fbDestroyed = 0;
+
+    function FallbackComp() {
+      onDestroy(() => {
+        fbDestroyed++;
+      });
+      return h('span', { id: 'fb-span' }, `fallback-${fbSig.value}`);
+    }
+    function BoomPortal1() {
+      throw new Error('portal-1-boom');
+    }
+    function BoomPortal2() {
+      throw new Error('portal-2-uncaught-boom');
+    }
+    function TwoPortalsTree() {
+      return h(
+        'div',
+        null,
+        h(
+          ErrorBoundary,
+          { fallback: () => h(FallbackComp) },
+          h('p', null, 'inner'),
+          h(Portal, { target: portalTarget1 }, h(BoomPortal1)),
+        ),
+        h(Portal, { target: portalTarget2 }, h(BoomPortal2)),
+      );
+    }
+
+    const ssr = renderToString(h(TwoPortalsTree));
+    assert.equal(ssr, '<div><p>inner</p></div>');
+    parseSsrHtmlInto(container, ssr);
+
+    assert.throws(() => hydrate(h(TwoPortalsTree), container), /portal-2-uncaught-boom/);
+    assert.equal(fbDestroyed, 1, 'ErrorBoundary fallback must be unmounted on subsequent uncaught portal rollback');
+    assert.equal(fbSig._subs.size, 0, 'ErrorBoundary fallback signal subscriptions must be disposed on rollback');
+    assert.equal(container.querySelector('#fb-span'), null, 'ErrorBoundary fallback DOM must be removed on rollback');
+
+    // Mutating fallback signal must not resurrect or re-render rolled-back fallback
+    fbSig.value = 1;
+    assert.equal(container.querySelector('#fb-span'), null);
+
+    // 2. Throwing callback ref during hydrate() must NOT skip remaining refs, commitEffects, or flushPending()
+    const refContainer = doc.createElement('div');
+    doc.body.appendChild(refContainer);
+    const reactiveSig = signal('before');
+    let secondRefEl = null;
+    let onMountCalled = false;
+    let afterViewInitCalled = false;
+
+    function HydrateRefTree() {
+      onMount(() => {
+        onMountCalled = true;
+        reactiveSig.value = 'after-flush';
+      });
+      afterViewInit(() => {
+        afterViewInitCalled = true;
+      });
+      return h(
+        'div',
+        null,
+        h('span', {
+          id: 'r1',
+          ref: () => {
+            throw new Error('hydrate-ref1-boom');
+          },
+        }, 'one'),
+        h('em', {
+          id: 'r2',
+          ref: (el) => {
+            secondRefEl = el;
+          },
+        }, reactiveSig.value),
+      );
+    }
+
+    const refSsr = renderToString(h(HydrateRefTree));
+    assert.equal(refSsr, '<div><span id="r1">one</span><em id="r2">before</em></div>');
+    parseSsrHtmlInto(refContainer, refSsr);
+    const existingEm = refContainer.querySelector('#r2');
+
+    assert.throws(() => hydrate(h(HydrateRefTree), refContainer), /hydrate-ref1-boom/);
+    assert.strictEqual(secondRefEl, existingEm, 'remaining hydrated refs must still run after earlier ref throws');
+    assert.equal(onMountCalled, true, 'onMount commitEffect must still run when an earlier hydrated ref throws');
+    assert.equal(afterViewInitCalled, true, 'afterViewInit commitEffect must still run when an earlier hydrated ref throws');
+    assert.equal(existingEm.textContent, 'after-flush', 'flushPending() must still flush signal updates from commitEffects');
+
+    render(null, refContainer);
+    assert.equal(reactiveSig._subs.size, 0);
   });
 });

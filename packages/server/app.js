@@ -6,7 +6,7 @@
  * Zero external dependencies.
  */
 
-import { ASYNC_DISPOSE } from './compat.js';
+import { ASYNC_DISPOSE, isProductionEnv } from './compat.js';
 import { ModuleContainer } from './module.js';
 import { RouteRegistry } from './controller.js';
 import { RequestPipeline } from './pipeline.js';
@@ -65,7 +65,7 @@ export class ResolveServerApp {
       container: this.container,
       routeRegistry: this.routeRegistry,
       logger: this.logger,
-      exposeInternalErrors: options.exposeInternalErrors ?? (process.env.NODE_ENV !== 'production'),
+      exposeInternalErrors: options.exposeInternalErrors ?? !isProductionEnv(),
       accessLog: options.accessLog ?? false,
       bodyOptions: options.bodyOptions,
     });

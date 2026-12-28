@@ -744,10 +744,30 @@ export class ClassValidationError {
 export class ClassObjectSchema<T = Record<string, any>> extends ObjectSchema<any> {
   readonly _output: T;
   readonly _input: Record<string, unknown>;
+  readonly '~standard': StandardSchemaV1Props<Record<string, unknown>, T>;
   readonly dtoClass: new (...args: any[]) => T;
   readonly shape: Readonly<ObjectShape>;
   parse(input: unknown): T;
   safeParse(input: unknown): SafeParseResult<T>;
+  optional(): OptionalSchema<T, Record<string, unknown>>;
+  nullable(): NullableSchema<T, Record<string, unknown>>;
+  nullish(): OptionalSchema<T | null, Record<string, unknown> | null>;
+  default(
+    valueOrFactory: Exclude<T, undefined> | (() => Exclude<T, undefined>),
+  ): DefaultSchema<Exclude<T, undefined>, Record<string, unknown>>;
+  transform<NewOutput>(
+    fn: (value: T, ctx: RefinementContext) => NewOutput,
+  ): TransformSchema<NewOutput, Record<string, unknown>>;
+  refine(
+    predicate: (value: T) => unknown,
+    messageOrOptions?: RefineMessageOption<T>,
+  ): RefineSchema<T, Record<string, unknown>>;
+  superRefine(
+    fn: (value: T, ctx: RefinementContext) => void,
+  ): SuperRefineSchema<T, Record<string, unknown>>;
+  pipe<NextOutput>(
+    target: BaseSchema<NextOutput, any>,
+  ): PipelineSchema<NextOutput, Record<string, unknown>>;
   strict(): ClassObjectSchema<T>;
   strip(): ClassObjectSchema<T>;
   passthrough(): ClassObjectSchema<T>;

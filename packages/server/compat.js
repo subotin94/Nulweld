@@ -45,6 +45,16 @@ export function isError(value) {
   return value instanceof Error || Object.prototype.toString.call(value) === '[object Error]';
 }
 
+/**
+ * Detect whether the current process is running in a production environment
+ * (`NODE_ENV` trimmed and case-insensitively equal to `'production'` or `'prod'`).
+ * @returns {boolean}
+ */
+export function isProductionEnv() {
+  const env = String(process.env.NODE_ENV || '').trim().toLowerCase();
+  return env === 'production' || env === 'prod';
+}
+
 const MAX_COMPAT_WILDCARDS = 4;
 
 /**

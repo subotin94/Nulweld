@@ -938,6 +938,43 @@ function buildTreeFromManifest(manifest) {
   return out;
 }
 
+const UNSAFE_CONVENTION_SEGMENT_RE = /[/\\?*#\x00-\x1f\x7f]/;
+const UNSAFE_CONVENTION_PARAM_KEY_RE = /[/\\:?*()#\x00-\x1f\x7f]/;
+
+/**
+ * Validate a convention-mode route resource or action segment against dot-segment traversal,
+ * path separators, wildcards, query/hash delimiters, and ASCII control characters.
+ * @param {string} seg
+ * @param {string} label
+ */
+function assertSafeConventionSegment(seg, label) {
+  if (
+    typeof seg !== 'string' ||
+    seg.length === 0 ||
+    seg === '.' ||
+    seg === '..' ||
+    UNSAFE_CONVENTION_SEGMENT_RE.test(seg)
+  ) {
+    throw new Error(`Invalid convention route ${label} "${String(seg)}"`);
+  }
+}
+
+/**
+ * Validate a convention-mode `params` key before splicing it into a `:param` template.
+ * @param {string} key
+ */
+function assertSafeConventionParamKey(key) {
+  if (
+    typeof key !== 'string' ||
+    key.length === 0 ||
+    key === '.' ||
+    key === '..' ||
+    UNSAFE_CONVENTION_PARAM_KEY_RE.test(key)
+  ) {
+    throw new Error(`Invalid convention route parameter key "${String(key)}"`);
+  }
+}
+
 /**
  * Resolve a convention-based HTTP method and path when `createTypedClient<AppRoutes>({ baseUrl })`
  * is used without a runtime route map or manifest.
@@ -948,9 +985,16 @@ function buildTreeFromManifest(manifest) {
 function resolveConventionRoute(pathSegments, input) {
   const action = pathSegments[pathSegments.length - 1] || '';
   const resourceSegs = pathSegments.slice(0, -1);
+  for (let i = 0; i < resourceSegs.length; i++) {
+    assertSafeConventionSegment(resourceSegs[i], 'segment');
+  }
+  assertSafeConventionSegment(action, 'action');
   const resourcePath = resourceSegs.length > 0 ? '/' + resourceSegs.map(encodeURIComponent).join('/') : '';
   const params = input?.params && typeof input.params === 'object' ? input.params : null;
   const paramKeys = params ? Object.keys(params).filter((k) => params[k] !== undefined && params[k] !== null) : [];
+  for (let i = 0; i < paramKeys.length; i++) {
+    assertSafeConventionParamKey(paramKeys[i]);
+  }
   const paramSuffix = paramKeys.length > 0 ? '/' + paramKeys.map((k) => `:${k}`).join('/') : '';
 
   if (input?.method) {

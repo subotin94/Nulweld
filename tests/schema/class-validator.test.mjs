@@ -1227,4 +1227,207 @@ describe('@nulweld/schema — class-validator / class-transformer DTOs', () => {
     assert.equal(validateSync(plainToInstance(StrictUrlDto, { httpsOnly: 'example.com' })).length, 1);
     assert.equal(validateSync(plainToInstance(StrictUrlDto, { httpsOnly: 'https://example.com' })).length, 0);
   });
+
+  it('[H-6][M-6][M-10] preserves nested DTO initializers/excluded defaults in strict & strip modes, prevents diamond-DAG blowup, and honors grouped subclass @IsOptional overrides', () => {
+    // 1. [H-6] Nested @ValidateNested() + @Type() DTOs preserve class field initializers and @Exclude()d defaults
+    class NestedChildDto {
+      name;
+      internalFlag = true;
+      secret = 'server-default';
+    }
+    IsString()(NestedChildDto.prototype, 'name');
+    Exclude()(NestedChildDto.prototype, 'secret');
+
+    class NestedParentDto {
+      child;
+      items;
+      rootFlag = 42;
+    }
+    ValidateNested()(NestedParentDto.prototype, 'child');
+    Type(() => NestedChildDto)(NestedParentDto.prototype, 'child');
+    ValidateNested({ each: true })(NestedParentDto.prototype, 'items');
+    Type(() => NestedChildDto)(NestedParentDto.prototype, 'items');
+
+    const payload = { child: { name: 'Alice' }, items: [{ name: 'Bob' }] };
+
+    // .strict() accepts valid nested payload AND preserves internalFlag & @Exclude() secret defaults
+    const strictSchema = classToSchema(NestedParentDto).strict();
+    const strictParsed = strictSchema.parse(payload);
+    assert.ok(strictParsed instanceof NestedParentDto);
+    assert.ok(strictParsed.child instanceof NestedChildDto);
+    assert.equal(strictParsed.child.name, 'Alice');
+    assert.equal(strictParsed.child.internalFlag, true);
+    assert.equal(strictParsed.child.secret, 'server-default');
+    assert.equal(strictParsed.items[0].name, 'Bob');
+    assert.equal(strictParsed.items[0].internalFlag, true);
+    assert.equal(strictParsed.items[0].secret, 'server-default');
+    assert.equal(strictParsed.rootFlag, 42);
+
+    // .strip() ALSO preserves internalFlag & @Exclude() secret defaults while stripping unknown/forged keys
+    const stripSchema = classToSchema(NestedParentDto).strip();
+    const stripParsed = stripSchema.parse({
+      child: { name: 'Alice', evil: 1, secret: 'forged' },
+      items: [{ name: 'Bob', extra: 2, secret: 'forged' }],
+    });
+    assert.equal(stripParsed.child.internalFlag, true);
+    assert.equal(stripParsed.child.secret, 'server-default');
+    assert.equal('evil' in stripParsed.child, false);
+    assert.equal(stripParsed.items[0].internalFlag, true);
+    assert.equal(stripParsed.items[0].secret, 'server-default');
+    assert.equal('extra' in stripParsed.items[0], false);
+
+    // .strict() MUST STILL reject unknown/excluded keys in plain input
+    assert.equal(
+      strictSchema.safeParse({ child: { name: 'Alice', evil: 1 }, items: [{ name: 'Bob' }] }).ok,
+      false,
+    );
+    assert.equal(
+      strictSchema.safeParse({ child: { name: 'Alice', secret: 'forged' }, items: [{ name: 'Bob' }] }).ok,
+      false,
+    );
+
+    // Pre-instantiated caller-supplied nested DTO with extraneous property MUST STILL be rejected in .strict()
+    const preBuiltChild = new NestedChildDto();
+    preBuiltChild.name = 'Alice';
+    preBuiltChild.evilInjected = 'boom';
+    assert.equal(
+      strictSchema.safeParse({ child: preBuiltChild, items: [{ name: 'Bob' }] }).ok,
+      false,
+    );
+
+    // 2. [M-6] Diamond-DAG shared-reference graphs run in linear time without O(2^d) hang
+    class DagHolderDto {
+      data;
+    }
+    IsObject()(DagHolderDto.prototype, 'data');
+
+    let dagLeaf = { ok: 1 };
+    let dagNode = dagLeaf;
+    for (let i = 0; i < 24; i += 1) {
+      dagNode = { a: dagNode, b: dagNode };
+    }
+    const dagSchema = classToSchema(DagHolderDto);
+
+    const t0 = performance.now();
+    const dagRes = dagSchema.safeParse({ data: dagNode });
+    const parseMs = performance.now() - t0;
+    assert.equal(dagRes.ok, true);
+    assert.ok(parseMs < 250, `Expected linear-time DAG parse (<250ms), took ${parseMs.toFixed(1)}ms`);
+
+    const holderInst = new DagHolderDto();
+    holderInst.data = dagNode;
+    const t1 = performance.now();
+    const valErrs = validateSync(holderInst);
+    const valMs = performance.now() - t1;
+    assert.deepEqual(valErrs, []);
+    assert.ok(valMs < 250, `Expected linear-time DAG validateSync (<250ms), took ${valMs.toFixed(1)}ms`);
+
+    // Nested @ValidateNested() DTO diamond DAG (both pre-instantiated DTOs and plain nested objects)
+    class DagNodeDto {
+      a;
+      b;
+    }
+    IsOptional()(DagNodeDto.prototype, 'a');
+    ValidateNested()(DagNodeDto.prototype, 'a');
+    Type(() => DagNodeDto)(DagNodeDto.prototype, 'a');
+    IsOptional()(DagNodeDto.prototype, 'b');
+    ValidateNested()(DagNodeDto.prototype, 'b');
+    Type(() => DagNodeDto)(DagNodeDto.prototype, 'b');
+
+    let dtoDag = new DagNodeDto();
+    for (let i = 0; i < 24; i += 1) {
+      const next = new DagNodeDto();
+      next.a = dtoDag;
+      next.b = dtoDag;
+      dtoDag = next;
+    }
+    const tDto = performance.now();
+    assert.deepEqual(validateSync(dtoDag), []);
+    const dtoValMs = performance.now() - tDto;
+    assert.ok(dtoValMs < 250, `Expected linear-time nested DTO DAG validateSync (<250ms), took ${dtoValMs.toFixed(1)}ms`);
+
+    let plainDtoDag = {};
+    for (let i = 0; i < 24; i += 1) {
+      plainDtoDag = { a: plainDtoDag, b: plainDtoDag };
+    }
+    const plainHolder = new DagNodeDto();
+    plainHolder.a = plainDtoDag;
+    plainHolder.b = plainDtoDag;
+    const tPlainDto = performance.now();
+    assert.deepEqual(validateSync(plainHolder), []);
+    const plainDtoMs = performance.now() - tPlainDto;
+    assert.ok(plainDtoMs < 250, `Expected linear-time plain nested DTO DAG validateSync (<250ms), took ${plainDtoMs.toFixed(1)}ms`);
+
+    // Diamond DAG containing a forbidden key at leaf must still be caught quickly
+    const evilLeaf = Object.defineProperty({}, '__proto__', {
+      value: { polluted: true },
+      enumerable: true,
+      configurable: true,
+    });
+    let evilDag = evilLeaf;
+    for (let i = 0; i < 24; i += 1) {
+      evilDag = { a: evilDag, b: evilDag };
+    }
+    const evilRes = dagSchema.safeParse({ data: evilDag });
+    assert.equal(evilRes.ok, false);
+    assert.equal(evilRes.issues[0].code, 'forbidden_key');
+
+    // Asymmetric diamond DAG exceeding MAX_NESTING_DEPTH on deeper branch must be caught in linear time
+    let asymDag = { ok: 1 };
+    for (let i = 0; i < 35; i += 1) {
+      asymDag = { a: asymDag, b: { wrap: asymDag } };
+    }
+    const t2 = performance.now();
+    const asymRes = dagSchema.safeParse({ data: asymDag });
+    const asymMs = performance.now() - t2;
+    assert.equal(asymRes.ok, false);
+    assert.equal(asymRes.issues[0].code, 'max_depth');
+    assert.ok(asymMs < 250, `Expected linear-time asymmetric DAG max_depth (<250ms), took ${asymMs.toFixed(1)}ms`);
+
+    // instanceToPlain on a deep diamond DAG fails closed cleanly within node budget instead of hanging/OOMing
+    const t3 = performance.now();
+    assert.throws(
+      () => instanceToPlain(holderInst),
+      (err) => err instanceof SchemaValidationError && err.issues[0]?.code === 'max_complexity',
+    );
+    const plainMs = performance.now() - t3;
+    assert.ok(plainMs < 500, `Expected bounded instanceToPlain on DAG (<500ms), took ${plainMs.toFixed(1)}ms`);
+
+    // 3. [M-10] Grouped subclass @IsOptional({ groups }) overrides inherited @IsDefined() / @IsDefined({ groups })
+    class BaseRequiredDto {
+      title;
+      category;
+    }
+    IsDefined()(BaseRequiredDto.prototype, 'title');
+    IsString()(BaseRequiredDto.prototype, 'title');
+    IsDefined({ groups: ['patch', 'create'] })(BaseRequiredDto.prototype, 'category');
+    IsString({ groups: ['patch', 'create'] })(BaseRequiredDto.prototype, 'category');
+
+    class GroupedPatchDto extends BaseRequiredDto {}
+    IsOptional({ groups: ['patch'] })(GroupedPatchDto.prototype, 'title');
+    IsOptional({ groups: ['patch'] })(GroupedPatchDto.prototype, 'category');
+
+    class ReRequiredPatchDto extends GroupedPatchDto {}
+    IsDefined({ groups: ['patch'] })(ReRequiredPatchDto.prototype, 'title');
+
+    // In 'patch' group, subclass @IsOptional({ groups: ['patch'] }) suppresses parent @IsDefined
+    assert.deepEqual(validateSync(plainToInstance(GroupedPatchDto, {}), { groups: ['patch'] }), []);
+    assert.equal(classToSchema(GroupedPatchDto, { groups: ['patch'] }).safeParse({}).ok, true);
+    assert.equal(
+      classToSchema(GroupedPatchDto, { groups: ['patch'] }).toJsonSchema().required?.includes('title') ?? false,
+      false,
+    );
+    // Provided invalid type still fails @IsString in 'patch' group
+    assert.equal(validateSync(plainToInstance(GroupedPatchDto, { title: 123 }), { groups: ['patch'] }).length, 1);
+
+    // Outside 'patch' group (default or 'create'), inherited @IsDefined remains enforced
+    assert.equal(validateSync(plainToInstance(GroupedPatchDto, {})).length, 1); // title required
+    assert.equal(validateSync(plainToInstance(GroupedPatchDto, {}), { groups: ['create'] }).length, 2); // title + category required
+
+    // Grandchild re-declaring @IsDefined({ groups: ['patch'] }) re-enforces title in 'patch' group
+    assert.equal(validateSync(plainToInstance(ReRequiredPatchDto, {}), { groups: ['patch'] }).length, 1);
+
+    // Parent metadata must remain untouched
+    assert.equal(validateSync(plainToInstance(BaseRequiredDto, {}), { groups: ['patch'] }).length, 2);
+  });
 });

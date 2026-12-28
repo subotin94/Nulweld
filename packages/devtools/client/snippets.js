@@ -143,15 +143,26 @@ export function buildResolvedUrl({ fullPath, params = {}, query = {}, origin = '
       if (seg[pos] === '(') {
         pos = skipBalancedParens(seg, pos);
       }
+      let isOptional = false;
+      if (seg[pos] === '?') {
+        isOptional = true;
+        pos += 1;
+      }
       const suffix = seg.slice(pos).replace(/\\:/g, ':');
       const rawVal = params[name];
       if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') {
+        if (isOptional && !suffix) {
+          continue;
+        }
         missingParams.push(name);
         resolvedSegments.push(seg);
         continue;
       }
       const stripped = String(rawVal).replace(/^\/+/, '');
       if (!stripped) {
+        if (isOptional && !suffix) {
+          continue;
+        }
         missingParams.push(name);
         resolvedSegments.push(seg);
         continue;

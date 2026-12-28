@@ -133,6 +133,38 @@ export class NcTree extends Component {
     this.focusedId.value = firstId !== null ? String(firstId) : null;
   }
 
+  /** @param {Record<string, { previousValue: unknown, currentValue: unknown }>} changes */
+  onChanges(changes) {
+    if (!changes) return;
+    if (
+      changes.expandedIds &&
+      changes.expandedIds.currentValue !== undefined &&
+      !isSignalLike(changes.expandedIds.currentValue)
+    ) {
+      this.internalExpanded.value = Array.isArray(changes.expandedIds.currentValue)
+        ? changes.expandedIds.currentValue.map(String)
+        : [];
+    }
+    if (
+      changes.selectedIds &&
+      changes.selectedIds.currentValue !== undefined &&
+      !isSignalLike(changes.selectedIds.currentValue)
+    ) {
+      this.internalSelected.value = Array.isArray(changes.selectedIds.currentValue)
+        ? changes.selectedIds.currentValue.map(String)
+        : [];
+    }
+    if (
+      changes.checkedIds &&
+      changes.checkedIds.currentValue !== undefined &&
+      !isSignalLike(changes.checkedIds.currentValue)
+    ) {
+      this.internalChecked.value = Array.isArray(changes.checkedIds.currentValue)
+        ? changes.checkedIds.currentValue.map(String)
+        : [];
+    }
+  }
+
   render() {
     const {
       nodes = [],

@@ -288,13 +288,26 @@ function sanitizeSchemaDescriptor(
       }
       if (v === undefined) continue;
 
-      if (key === 'default' || key === 'example') {
+      if (key === 'default' || key === 'example' || key === 'const') {
         out[key] = isSensitiveField
           ? '[REDACTED]'
           : sanitizeForJson(v, seen, { redactSensitive: true, depth: depth + 1, budget });
-      } else if (key === 'examples') {
+      } else if (key === 'examples' || key === 'values' || key === 'enum') {
         if (isSensitiveField) {
-          out[key] = Array.isArray(v) ? v.map(() => '[REDACTED]') : '[REDACTED]';
+          if (Array.isArray(v)) {
+            const redactedArr = [];
+            for (let i = 0; i < v.length; i++) {
+              if (budget.nodes >= budget.maxNodes) {
+                redactedArr.push('[Truncated]');
+                break;
+              }
+              budget.nodes += 1;
+              redactedArr.push('[REDACTED]');
+            }
+            out[key] = redactedArr;
+          } else {
+            out[key] = '[REDACTED]';
+          }
         } else {
           out[key] = sanitizeForJson(v, seen, { redactSensitive: true, depth: depth + 1, budget });
         }
@@ -302,7 +315,17 @@ function sanitizeSchemaDescriptor(
         out[key] = isSensitiveField
           ? '[REDACTED]'
           : sanitizeForJson(v, seen, { redactSensitive: true, depth: depth + 1, budget });
-      } else if ((key === 'fields' || key === 'properties') && v && typeof v === 'object' && !Array.isArray(v)) {
+      } else if (
+        (key === 'fields' ||
+          key === 'properties' ||
+          key === '$defs' ||
+          key === 'definitions' ||
+          key === 'patternProperties' ||
+          key === 'dependentSchemas') &&
+        v &&
+        typeof v === 'object' &&
+        !Array.isArray(v)
+      ) {
         /** @type {Record<string, any>} */
         const mappedFields = {};
         let fieldKeys;
@@ -332,6 +355,7 @@ function sanitizeSchemaDescriptor(
       } else if (
         key === 'item' ||
         key === 'items' ||
+        key === 'prefixItems' ||
         key === 'rest' ||
         key === 'key' ||
         key === 'options' ||
@@ -340,11 +364,23 @@ function sanitizeSchemaDescriptor(
         key === 'oneOf' ||
         key === 'anyOf' ||
         key === 'allOf' ||
+        key === 'not' ||
+        key === 'if' ||
+        key === 'then' ||
+        key === 'else' ||
         key === 'additionalProperties'
       ) {
         out[key] = sanitizeSchemaDescriptor(v, isSensitiveField, seen, depth + 1, budget);
-      } else if (key === 'value' && v && typeof v === 'object') {
-        out[key] = sanitizeSchemaDescriptor(v, isSensitiveField, seen, depth + 1, budget);
+      } else if (key === 'value') {
+        if (v && typeof v === 'object') {
+          out[key] = isSensitiveField && desc.kind === 'literal'
+            ? '[REDACTED]'
+            : sanitizeSchemaDescriptor(v, isSensitiveField, seen, depth + 1, budget);
+        } else {
+          out[key] = isSensitiveField
+            ? '[REDACTED]'
+            : sanitizeForJson(v, seen, { redactSensitive: true, depth: depth + 1, budget });
+        }
       } else {
         out[key] = sanitizeForJson(v, seen, {
           redactSensitive: isSensitiveField || SENSITIVE_META_KEY_RE.test(key),
@@ -744,30 +780,78 @@ export function collectRouteManifest(container, options = {}) {
     : rawRoutes.filter((r) => !(r.module === 'DevToolsModule' && r.controller === 'DevToolsController'));
 
   const routes = filtered.map((r) => {
-    const sanitized = sanitizeForJson(r);
-    if (sanitized && typeof sanitized === 'object' && r && typeof r === 'object') {
-      if (r.meta && typeof r.meta === 'object') {
-        sanitized.meta = sanitizeForJson(r.meta, new WeakSet(), { redactSensitive: true });
+    if (!r || typeof r !== 'object') {
+      return sanitizeForJson(r);
+    }
+    /** @type {Record<string, any>} */
+    const shallowRoute = {};
+    for (const key of Object.keys(r)) {
+      if (FORBIDDEN_KEYS.has(key) || key === 'meta' || key === 'schemas') continue;
+      try {
+        shallowRoute[key] = r[key];
+      } catch {
+        shallowRoute[key] = '[Unreadable]';
       }
-      if (r.schemas && typeof r.schemas === 'object') {
-        /** @type {Record<string, any>} */
-        const safeSchemas = {};
-        for (const slot of ['params', 'query', 'body', 'headers', 'response']) {
-          if (Object.prototype.hasOwnProperty.call(r.schemas, slot)) {
-            safeSchemas[slot] = r.schemas[slot]
-              ? sanitizeSchemaDescriptor(r.schemas[slot])
+    }
+    const sanitized = sanitizeForJson(shallowRoute);
+    if (sanitized && typeof sanitized === 'object') {
+      if (Object.prototype.hasOwnProperty.call(r, 'meta')) {
+        let rawMeta;
+        try {
+          rawMeta = r.meta;
+        } catch {
+          rawMeta = '[Unreadable]';
+        }
+        if (rawMeta !== undefined) {
+          sanitized.meta =
+            rawMeta && typeof rawMeta === 'object'
+              ? sanitizeForJson(rawMeta, new WeakSet(), { redactSensitive: true })
+              : sanitizeForJson(rawMeta);
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(r, 'schemas')) {
+        let rawSchemas;
+        try {
+          rawSchemas = r.schemas;
+        } catch {
+          rawSchemas = '[Unreadable]';
+        }
+        if (rawSchemas && typeof rawSchemas === 'object') {
+          /** @type {Record<string, any>} */
+          const safeSchemas = {};
+          for (const slot of ['params', 'query', 'body', 'headers', 'response']) {
+            if (Object.prototype.hasOwnProperty.call(rawSchemas, slot)) {
+              let slotVal;
+              try {
+                slotVal = rawSchemas[slot];
+              } catch {
+                safeSchemas[slot] = '[Unreadable]';
+                continue;
+              }
+              safeSchemas[slot] = slotVal
+                ? sanitizeSchemaDescriptor(slotVal)
+                : null;
+            }
+          }
+          for (const extraSlot of Object.keys(rawSchemas)) {
+            if (FORBIDDEN_KEYS.has(extraSlot) || Object.prototype.hasOwnProperty.call(safeSchemas, extraSlot)) {
+              continue;
+            }
+            let slotVal;
+            try {
+              slotVal = rawSchemas[extraSlot];
+            } catch {
+              safeSchemas[extraSlot] = '[Unreadable]';
+              continue;
+            }
+            safeSchemas[extraSlot] = slotVal
+              ? sanitizeSchemaDescriptor(slotVal)
               : null;
           }
+          sanitized.schemas = safeSchemas;
+        } else if (rawSchemas !== undefined) {
+          sanitized.schemas = sanitizeForJson(rawSchemas);
         }
-        for (const extraSlot of Object.keys(r.schemas)) {
-          if (FORBIDDEN_KEYS.has(extraSlot) || Object.prototype.hasOwnProperty.call(safeSchemas, extraSlot)) {
-            continue;
-          }
-          safeSchemas[extraSlot] = r.schemas[extraSlot]
-            ? sanitizeSchemaDescriptor(r.schemas[extraSlot])
-            : null;
-        }
-        sanitized.schemas = safeSchemas;
       }
     }
     return sanitized;

@@ -137,6 +137,30 @@ export class NcAutocomplete extends Component {
     this.lastExternal = rawExt === null || rawExt === undefined ? '' : String(rawExt);
   }
 
+  /** @param {Record<string, { previousValue: unknown, currentValue: unknown }>} changes */
+  onChanges(changes) {
+    if (
+      changes?.value &&
+      changes.value.currentValue !== undefined &&
+      !isSignalLike(changes.value.currentValue)
+    ) {
+      const props = this.props || {};
+      const isControlled =
+        typeof props.onInput === 'function' || typeof props.onChange === 'function';
+      if (isControlled) return;
+      const resolvedOptions = normalizeOptions(unwrap(props.options ?? []));
+      const raw = changes.value.currentValue;
+      const str = raw === null ? '' : String(raw);
+      const matched = resolvedOptions.find((o) => valuesEqual(o.value, str));
+      this.typing = false;
+      this.lastEmittedInput = null;
+      batch(() => {
+        this.internalText.value = matched ? matched.label : str;
+        this.selectedValue.value = /** @type {string | number | undefined} */ (raw);
+      });
+    }
+  }
+
   _computeIsOpen() {
     const props = this.props || {};
     const isDisabled = Boolean(unwrap(props.disabled ?? false));

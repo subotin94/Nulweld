@@ -11,7 +11,11 @@ import {
   preprocessThemeScss,
   rewriteAngularHostSelectors,
   dedupeCompoundAncestorSelectors,
+  assertSafeTokenKey,
+  assertSafeCssValue,
+  assertPathInside,
   DEFAULT_THEME_TOKEN_OVERRIDES,
+  DARK_THEME_TOKEN_OVERRIDES,
 } from '../../packages/styles/sync-styles.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -841,5 +845,339 @@ test('styles: H-1/L-8 regressions — transformed overlay animations use backwar
   } finally {
     fs.rmSync(tmpFixture, { recursive: true, force: true });
     fs.rmSync(tmpOut, { recursive: true, force: true });
+  }
+});
+
+test('styles: M-28 regression — Sass map key/value validation and realpath symlink/junction escape rejection', () => {
+  // 1. Valid vs invalid Sass map keys
+  for (const goodKey of ['color-primary-500', '_color-scheme', 'nc-sidenav-width', 'spacing-2xl']) {
+    assert.equal(assertSafeTokenKey(goodKey), goodKey);
+  }
+  for (const badKey of [
+    '',
+    '_',
+    'foo_bar',
+    'color; } body { display: none',
+    'color primary',
+    'color/*x*/',
+    'color:red',
+    'color\nbreak',
+  ]) {
+    assert.throws(() => assertSafeTokenKey(badKey), /Invalid/i, `Expected key rejection for: ${JSON.stringify(badKey)}`);
+  }
+
+  // 2. Valid vs unsafe CSS token values
+  for (const goodVal of [
+    '#0078d4',
+    'rgba(0, 120, 212, 0.14)',
+    '0 1.6px 3.6px 0 rgba(0, 0, 0, 0.38), 0 0.3px 0.9px 0 rgba(0, 0, 0, 0.30)',
+    "'Segoe UI Variable', 'Segoe UI', ui-sans-serif, sans-serif",
+    'calc(100% - 2rem)',
+    'color-mix(in srgb, var(--color-primary-default) 16%, transparent)',
+    'var(--color-basic-1100)',
+    '1.5px solid transparent',
+    'cubic-bezier(0.33, 0, 0.67, 1)',
+    'url(#grad-1)',
+    "url('./local-asset.svg')",
+  ]) {
+    assert.equal(assertSafeCssValue(goodVal), goodVal.trim());
+  }
+  for (const badVal of [
+    '',
+    'red; } body { display: none',
+    'red { color: blue }',
+    'red}',
+    'red /* comment */',
+    'red */',
+    'red\ncolor: blue',
+    'red\rcolor: blue',
+    'red\0blue',
+    "@import 'https://evil.example/a.css'",
+    'url(https://evil.example/leak.png)',
+    'url("http://evil.example/leak.png")',
+    "url('//evil.example/leak.png')",
+    'url(javascript:alert(1))',
+    'url(vbscript:msgbox(1))',
+    'url(data:text/html,<script>alert(1)</script>)',
+    '\\75 rl(https://evil.example/x)',
+    'rgba(0, 0, 0, 0.5',
+    "'unterminated",
+  ]) {
+    assert.throws(() => assertSafeCssValue(badVal), /Unsafe|Invalid/i, `Expected value rejection for: ${JSON.stringify(badVal)}`);
+  }
+
+  // Every committed token line in packages/styles/tokens.css must pass key & value validators
+  for (const line of tokensCss.split('\n')) {
+    const m = line.match(/^\s*--([a-zA-Z0-9_-]+)\s*:\s*(.+);$/);
+    if (!m) continue;
+    assertSafeTokenKey(m[1], 'committed token key');
+    assertSafeCssValue(m[2], `committed token value for --${m[1]}`);
+  }
+
+  const bridgeRefs = [...new Set([...bridgeCss.matchAll(/var\(\s*--([a-zA-Z0-9_-]+)/g)].map((m) => m[1]))];
+  const makeFixture = () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-m28-'));
+    const libRoot = path.join(dir, 'src', 'lib');
+    fs.mkdirSync(path.join(libRoot, 'styles', 'theming'), { recursive: true });
+    fs.mkdirSync(path.join(libRoot, 'styles', 'themes'), { recursive: true });
+    fs.mkdirSync(path.join(libRoot, 'widget'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: '@nulweld/theme', version: '0.0.1' }));
+    fs.writeFileSync(path.join(dir, 'src', 'index.ts'), `export * from './lib/widget/rc-widget';\n`);
+    fs.writeFileSync(
+      path.join(libRoot, 'styles', 'theming', '_mapping.scss'),
+      `$rc-mapping: (\n  widget-color: #111111,\n${bridgeRefs.map((tok) => `  ${tok}: #222222,`).join('\n')}\n);\n`,
+    );
+    fs.writeFileSync(path.join(libRoot, 'styles', '_themes.scss'), `@use 'themes/default';\n`);
+    fs.writeFileSync(
+      path.join(libRoot, 'styles', 'themes', '_default.scss'),
+      `$theme: (\n  _color-scheme: light,\n  widget-color: #123456,\n);\n@include rc-register-theme($theme, default, null);\n`,
+    );
+    fs.writeFileSync(path.join(libRoot, 'styles', '_globals.scss'), `body { color: rc-theme('text-basic-color'); }\n`);
+    fs.writeFileSync(path.join(libRoot, 'widget', 'rc-widget.ts'), `@Component({ selector: 'rc-widget' })\nexport class RcWidget {}\n`);
+    fs.writeFileSync(path.join(libRoot, 'widget', 'rc-widget.scss'), `.rc-widget { color: rc-theme('widget-color'); }\n`);
+    return { dir, libRoot };
+  };
+
+  // 3. End-to-end Sass map key/value injection rejected by syncNulweldStyles()
+  for (const maliciousTheme of [
+    `$theme: (\n  _color-scheme: light,\n  'bad; } body { color': red,\n);\n@include rc-register-theme($theme, default, null);\n`,
+    `$theme: (\n  _color-scheme: light,\n  widget-color: red; } body { display: none,\n);\n@include rc-register-theme($theme, default, null);\n`,
+    `$theme: (\n  _color-scheme: light,\n  widget-color: url('https://evil.example/exfil'),\n);\n@include rc-register-theme($theme, default, null);\n`,
+  ]) {
+    const { dir, libRoot } = makeFixture();
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-m28-out-'));
+    try {
+      fs.writeFileSync(path.join(libRoot, 'styles', 'themes', '_default.scss'), maliciousTheme);
+      assert.throws(() => syncNulweldStyles({ fromDir: dir, outDir }), /Invalid|Unsafe/i);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  }
+
+  // 4. Symlink / directory-junction escape rejected for both input reads and output writes
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-m28-outside-'));
+  const { dir: inDir, libRoot: inLibRoot } = makeFixture();
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-m28-out-'));
+  try {
+    // 4a. Input symlink/junction escape on themes directory
+    fs.writeFileSync(
+      path.join(outsideDir, '_default.scss'),
+      `$theme: (\n  _color-scheme: light,\n  widget-color: #123456,\n);\n@include rc-register-theme($theme, default, null);\n`,
+    );
+    const themesDir = path.join(inLibRoot, 'styles', 'themes');
+    fs.rmSync(themesDir, { recursive: true, force: true });
+    fs.symlinkSync(outsideDir, themesDir, process.platform === 'win32' ? 'junction' : 'dir');
+
+    assert.throws(
+      () => syncNulweldStyles({ fromDir: inDir, outDir }),
+      /Path traversal rejected/i,
+      'syncNulweldStyles must reject input symlink/junction escaping libRoot',
+    );
+    assert.throws(
+      () => assertPathInside(inLibRoot, path.join(themesDir, 'nonexistent-new.scss'), 'new file under symlink'),
+      /Path traversal rejected/i,
+      'assertPathInside must canonicalize nearest existing ancestor for nonexistent targets',
+    );
+
+    // 4b. Output symlink/junction escape on components output directory
+    const { dir: goodDir } = makeFixture();
+    const escapeOut = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-m28-out-esc-'));
+    const outsideTarget = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-m28-out-target-'));
+    try {
+      fs.symlinkSync(outsideTarget, path.join(escapeOut, 'components'), process.platform === 'win32' ? 'junction' : 'dir');
+      assert.throws(
+        () => syncNulweldStyles({ fromDir: goodDir, outDir: escapeOut }),
+        /Path traversal rejected/i,
+        'syncNulweldStyles must reject output symlink/junction escaping outDir',
+      );
+      assert.equal(
+        fs.existsSync(path.join(outsideTarget, 'nc-widget.css')),
+        false,
+        'Must not write component CSS through an escaping output junction',
+      );
+    } finally {
+      fs.rmSync(goodDir, { recursive: true, force: true });
+      fs.rmSync(escapeOut, { recursive: true, force: true });
+      fs.rmSync(outsideTarget, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(inDir, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('styles: M-30 regression — dark-theme token & foreground contrast overrides pass WCAG AA (>= 4.5:1) and stay synced', () => {
+  assert.deepEqual(DARK_THEME_TOKEN_OVERRIDES, {
+    'file-upload-item-error-background': 'alert-danger-subtle-background',
+    'input-success-hint-color': 'color-success-300',
+    'input-danger-hint-color': 'color-danger-300',
+  });
+
+  // 1. Committed tokens.css & nulweld-styles.css carry the dark overrides inside .nc-theme-dark
+  for (const [label, css] of [
+    ['tokens.css', tokensCss],
+    ['nulweld-styles.css', bundleCss],
+  ]) {
+    const darkStart = css.indexOf('.nc-theme-dark {');
+    assert.ok(darkStart !== -1, `${label}: missing .nc-theme-dark block`);
+    const darkEnd = css.indexOf('  }', darkStart);
+    const darkBlock = css.slice(darkStart, darkEnd);
+    assert.ok(
+      darkBlock.includes('--file-upload-item-error-background: var(--alert-danger-subtle-background);'),
+      `${label}: .nc-theme-dark must override --file-upload-item-error-background`,
+    );
+    assert.ok(
+      darkBlock.includes('--input-success-hint-color: var(--color-success-300);'),
+      `${label}: .nc-theme-dark must override --input-success-hint-color`,
+    );
+    assert.ok(
+      darkBlock.includes('--input-danger-hint-color: var(--color-danger-300);'),
+      `${label}: .nc-theme-dark must override --input-danger-hint-color`,
+    );
+  }
+
+  // 2. Committed bridge.css & nulweld-styles.css enforce dark foreground on filled badges, dark selected chips, and warning filled buttons
+  for (const [label, css] of [
+    ['bridge.css', bridgeCss],
+    ['nulweld-styles.css', bundleCss],
+  ]) {
+    assert.match(
+      css,
+      /\[ncButton\]\.nc-button-warning\.nc-button-filled\s*\{\s*--ncb-text-on:\s*var\(--color-basic-1100\);\s*\}/,
+      `${label}: light warning filled button must set --ncb-text-on: var(--color-basic-1100)`,
+    );
+    assert.match(
+      css,
+      /\.nc-badge-warning:not\(\.nc-badge-outline\)\s*\{\s*color:\s*var\(--color-basic-1100\);\s*\}/,
+      `${label}: light warning filled badge must use dark foreground`,
+    );
+    for (const status of ['primary', 'success', 'warning', 'danger', 'info']) {
+      assert.ok(
+        css.includes(`.nc-theme-dark .nc-badge-${status}:not(.nc-badge-outline)`),
+        `${label}: .nc-theme-dark filled ${status} badge must override foreground to dark text`,
+      );
+    }
+    assert.match(
+      css,
+      /\.nc-theme-dark\s+\.nc-chip-selected\s*\{\s*color:\s*var\(--color-basic-1100\);\s*\}/,
+      `${label}: .nc-theme-dark .nc-chip-selected must use dark foreground`,
+    );
+    assert.match(
+      css,
+      /\.nc-theme-dark\s+\.nc-file-upload-item-error-msg\s*\{\s*color:\s*var\(--color-danger-300\);\s*\}/,
+      `${label}: .nc-theme-dark .nc-file-upload-item-error-msg must use high-contrast danger-300`,
+    );
+  }
+
+  // 3. Synthetic syncNulweldStyles() deterministically emits DARK_THEME_TOKEN_OVERRIDES
+  const tmpFixture = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-m30-'));
+  const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-styles-m30-out-'));
+  try {
+    const libRoot = path.join(tmpFixture, 'src', 'lib');
+    fs.mkdirSync(path.join(libRoot, 'styles', 'theming'), { recursive: true });
+    fs.mkdirSync(path.join(libRoot, 'styles', 'themes'), { recursive: true });
+    fs.mkdirSync(path.join(libRoot, 'widget'), { recursive: true });
+    fs.writeFileSync(path.join(tmpFixture, 'package.json'), JSON.stringify({ name: '@nulweld/theme', version: '0.0.1-m30' }));
+    fs.writeFileSync(path.join(tmpFixture, 'src', 'index.ts'), `export * from './lib/widget/rc-widget';\n`);
+
+    const bridgeRefs = [...new Set([...bridgeCss.matchAll(/var\(\s*--([a-zA-Z0-9_-]+)/g)].map((m) => m[1]))];
+    const tokSet = new Set([
+      ...bridgeRefs,
+      'widget-color',
+      'file-upload-item-error-background',
+      'alert-danger-subtle-background',
+      'input-success-hint-color',
+      'input-danger-hint-color',
+      'color-danger-100',
+      'color-success-300',
+      'color-success-700',
+      'color-danger-300',
+      'color-danger-600',
+    ]);
+    fs.writeFileSync(
+      path.join(libRoot, 'styles', 'theming', '_mapping.scss'),
+      `$rc-mapping: (\n${[...tokSet].map((tok) => `  ${tok}: #222222,`).join('\n')}\n);\n`,
+    );
+    fs.writeFileSync(path.join(libRoot, 'styles', '_themes.scss'), `@use 'themes/default';\n@use 'themes/dark';\n`);
+    fs.writeFileSync(
+      path.join(libRoot, 'styles', 'themes', '_default.scss'),
+      `$theme: (\n` +
+        `  _color-scheme: light,\n` +
+        `  color-danger-100: #fde7e9,\n` +
+        `  color-success-300: #9ae08f,\n` +
+        `  color-success-700: #094509,\n` +
+        `  color-danger-300: #f3a3a6,\n` +
+        `  color-danger-600: #bc2f32,\n` +
+        `  alert-danger-subtle-background: color-danger-100,\n` +
+        `  file-upload-item-error-background: color-danger-100,\n` +
+        `  input-success-hint-color: color-success-700,\n` +
+        `  input-danger-hint-color: color-danger-600,\n` +
+        `  widget-color: #123456,\n` +
+        `);\n@include rc-register-theme($theme, default, null);\n`,
+    );
+    fs.writeFileSync(
+      path.join(libRoot, 'styles', 'themes', '_dark.scss'),
+      `$theme: (\n` +
+        `  _color-scheme: dark,\n` +
+        `  alert-danger-subtle-background: rgba(209, 52, 56, 0.14),\n` +
+        `  widget-color: #abcdef,\n` +
+        `);\n@include rc-register-theme($theme, dark, default);\n`,
+    );
+    fs.writeFileSync(path.join(libRoot, 'styles', '_globals.scss'), `body { color: rc-theme('text-basic-color'); }\n`);
+    fs.writeFileSync(path.join(libRoot, 'widget', 'rc-widget.ts'), `@Component({ selector: 'rc-widget' })\nexport class RcWidget {}\n`);
+    fs.writeFileSync(path.join(libRoot, 'widget', 'rc-widget.scss'), `.rc-widget { color: rc-theme('widget-color'); }\n`);
+
+    syncNulweldStyles({ fromDir: tmpFixture, outDir: tmpOut });
+    const emittedTokens = fs.readFileSync(path.join(tmpOut, 'tokens.css'), 'utf8');
+    const darkBlock = emittedTokens.slice(emittedTokens.indexOf('.nc-theme-dark {'));
+    assert.ok(darkBlock.includes('--file-upload-item-error-background: var(--alert-danger-subtle-background);'));
+    assert.ok(darkBlock.includes('--input-success-hint-color: var(--color-success-300);'));
+    assert.ok(darkBlock.includes('--input-danger-hint-color: var(--color-danger-300);'));
+  } finally {
+    fs.rmSync(tmpFixture, { recursive: true, force: true });
+    fs.rmSync(tmpOut, { recursive: true, force: true });
+  }
+
+  // 4. Quantitative WCAG 2.1 contrast verification (>= 4.5:1) against resolved token values
+  const hexToRgb = (hex) => {
+    const clean = hex.replace('#', '');
+    return [parseInt(clean.slice(0, 2), 16), parseInt(clean.slice(2, 4), 16), parseInt(clean.slice(4, 6), 16)];
+  };
+  const relLum = ([r, g, b]) => {
+    const ch = (c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
+  };
+  const contrast = (rgb1, rgb2) => {
+    const l1 = relLum(rgb1);
+    const l2 = relLum(rgb2);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+  const composite = (fg, a, bg) => fg.map((c, i) => Math.round(c * a + bg[i] * (1 - a)));
+
+  const darkSurface = hexToRgb('#201f1e');
+  const darkText = hexToRgb('#faf9f8');
+  const darkFg = hexToRgb('#11100f');
+  const errRowBg = composite([209, 52, 56], 0.14, darkSurface);
+
+  const pairs = [
+    ['dark NcFileUpload error item text', darkText, errRowBg],
+    ['dark NcFileUpload error message', hexToRgb('#f3a3a6'), errRowBg],
+    ['dark NcField success hint', hexToRgb('#9ae08f'), darkSurface],
+    ['dark NcField danger hint', hexToRgb('#f3a3a6'), darkSurface],
+    ['dark filled primary badge / selected chip', darkFg, hexToRgb('#5ba3e6')],
+    ['dark filled success badge', darkFg, hexToRgb('#54b054')],
+    ['dark filled warning badge', darkFg, hexToRgb('#ffd54f')],
+    ['dark filled danger badge', darkFg, hexToRgb('#e74856')],
+    ['dark filled info badge', darkFg, hexToRgb('#26c6da')],
+    ['light warning filled badge / button', darkFg, hexToRgb('#ffb900')],
+  ];
+  for (const [name, fg, bg] of pairs) {
+    const ratio = contrast(fg, bg);
+    assert.ok(ratio >= 4.5, `${name} contrast must be >= 4.5:1 (got ${ratio.toFixed(2)}:1)`);
   }
 });

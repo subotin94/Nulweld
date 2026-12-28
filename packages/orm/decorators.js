@@ -147,9 +147,17 @@ function addOrmColumn(target, propertyKey, colDef) {
       map[key] = colDef;
     }
   } else if (prev && /** @type {any} */ (prev)[COLUMN_BUILDER_BRAND]) {
-    map[key] = { ...prev.toConfig(), ...colDef };
+    const merged = { ...prev.toConfig(), ...colDef };
+    if (colDef.type !== undefined && colDef.kind === undefined) {
+      merged.kind = colDef.type;
+    }
+    map[key] = merged;
   } else if (prev) {
-    map[key] = { ...prev, ...colDef };
+    const merged = { ...prev, ...colDef };
+    if (colDef.type !== undefined && colDef.kind === undefined) {
+      merged.kind = colDef.type;
+    }
+    map[key] = merged;
   } else {
     map[key] = colDef;
   }

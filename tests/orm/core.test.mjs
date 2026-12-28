@@ -1925,4 +1925,263 @@ describe('@nulweld/orm — Core Entity Modeling, CRUD, Operators, Scopes & Subsc
       await ds.destroy();
     }
   });
+
+  it('[C-2][H-5][M-9][L-2] guards MySQL scoped upsert with IF(), avoids fabricated entity/afterInsert, hardens scope hooks/operators, and declares QueryOptions flags', async () => {
+    // 1. [C-2] MySQL scoped upsert wraps every ON DUPLICATE KEY UPDATE assignment (including version) in IF(<scope>, ...)
+    //    and returns null without fabricating an entity or emitting afterInsert when post-upsert findOne returns null.
+    const ScopedOrder = defineEntity({
+      name: 'ScopedOrder',
+      table: 'scoped_orders',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        tenantId: col.varchar(32).notNull(),
+        sku: col.varchar(64).notNull(),
+        name: col.varchar(120).notNull(),
+        version: col.version(),
+      },
+      indexes: () => [index('uq_scoped_orders_tenant_sku', ['tenantId', 'sku'], { unique: true })],
+    });
+
+    const mySqlCalls = [];
+    const afterInsertEvents = [];
+    // Simulate an in-memory MySQL table where id=1 belongs to tenant-a
+    let selectRowsToReturn = [];
+    let executeAffectedRows = 0;
+    const myDs = new DataSource({
+      type: 'custom',
+      driver: adaptMysql2Pool({
+        async execute(text, params) {
+          mySqlCalls.push({ text, params });
+          if (text.startsWith('SELECT')) {
+            return [selectRowsToReturn, []];
+          }
+          return [{ affectedRows: executeAffectedRows, insertId: 0 }, []];
+        },
+        async query(text, params) {
+          mySqlCalls.push({ text, params });
+          if (text.startsWith('SELECT')) {
+            return [selectRowsToReturn, []];
+          }
+          return [{ affectedRows: executeAffectedRows, insertId: 0 }, []];
+        },
+      }),
+      entities: [ScopedOrder],
+      subscribers: [
+        {
+          listenTo: () => ScopedOrder,
+          afterInsert({ entity }) {
+            afterInsertEvents.push(entity);
+          },
+        },
+      ],
+      scopes: {
+        tenant: {
+          appliesTo: (m) => m.hasColumn('tenantId'),
+          where: () => ({ tenantId: 'tenant-b' }),
+          beforeInsert: (row) => ({ ...row, tenantId: 'tenant-b' }),
+          beforeUpdate: (row) => ({ ...row, tenantId: 'tenant-b' }),
+        },
+      },
+    });
+    const myRepo = myDs.getRepository(ScopedOrder);
+
+    // Cross-tenant PK collision: id=1 belongs to tenant-a; tenant-b attempts upsert on ['tenantId', 'sku']
+    selectRowsToReturn = [];
+    executeAffectedRows = 0;
+    const crossTenantResult = await myRepo.upsert(
+      { id: 1, tenantId: 'tenant-b', sku: 'B-1', name: 'PWNED-BY-B' },
+      ['tenantId', 'sku']
+    );
+    assert.equal(crossTenantResult, null, 'MySQL scoped upsert must return null when scoped findOne returns null');
+    assert.equal(afterInsertEvents.length, 0, 'Must NOT emit afterInsert when row was not visible/updated in scope');
+
+    const upsertCall = mySqlCalls.find((c) => c.text.includes('ON DUPLICATE KEY UPDATE'));
+    assert.ok(upsertCall, 'Expected MySQL ON DUPLICATE KEY UPDATE SQL');
+    assert.ok(
+      upsertCall.text.includes('`name` = IF((`tenant_id` = ?), VALUES(`name`), `name`)'),
+      `Expected conditional IF() guard on name update, got: ${upsertCall.text}`
+    );
+    assert.ok(
+      upsertCall.text.includes('`version` = IF((`tenant_id` = ?), `version` + 1, `version`)'),
+      `Expected conditional IF() guard on version increment, got: ${upsertCall.text}`
+    );
+    // Placeholder count must match params length exactly
+    const qMarkCount = (upsertCall.text.match(/\?/g) || []).length;
+    assert.equal(qMarkCount, upsertCall.params.length);
+    assert.deepStrictEqual(upsertCall.params.slice(-2), ['tenant-b', 'tenant-b']);
+
+    // Even if driver reports rowCount=1, active scopes + null findOne must return null without fabricating entity
+    executeAffectedRows = 1;
+    selectRowsToReturn = [];
+    const hiddenResult = await myRepo.upsert(
+      { tenantId: 'tenant-b', sku: 'B-HIDDEN', name: 'Hidden' },
+      ['tenantId', 'sku']
+    );
+    assert.equal(hiddenResult, null);
+    assert.equal(afterInsertEvents.length, 0);
+
+    // Same-tenant upsert succeeds, returns hydrated row, and fires afterInsert
+    executeAffectedRows = 2;
+    selectRowsToReturn = [{ id: 2, tenant_id: 'tenant-b', sku: 'B-2', name: 'Updated B', version: 2 }];
+    const ownResult = await myRepo.upsert(
+      { tenantId: 'tenant-b', sku: 'B-2', name: 'Updated B' },
+      ['tenantId', 'sku']
+    );
+    assert.equal(ownResult?.id, 2);
+    assert.equal(ownResult?.name, 'Updated B');
+    assert.equal(afterInsertEvents.length, 1);
+
+    // 2. [H-5] applyScopeMutationHook catches in-place row mutation and rejects null under failClosed: 'strict'
+    const NullableTenantEntity = defineEntity({
+      name: 'NullableTenantDoc',
+      table: 'nullable_tenant_docs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        tenantId: col.varchar(32).nullable(),
+        orgId: col.varchar(32).notNull(),
+        notes: col.text().nullable(),
+        title: col.varchar(64).notNull(),
+      },
+    });
+
+    let hookMode = 'inplace-undef-new';
+    let strictMode = false;
+    const h5Ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [NullableTenantEntity],
+      scopes: {
+        tenant: {
+          appliesTo: (e) => e.hasColumn('tenantId'),
+          get failClosed() {
+            return strictMode ? 'strict' : true;
+          },
+          where: () => ({ tenantId: 't1' }),
+          beforeInsert(row) {
+            if (hookMode === 'inplace-undef-new') {
+              row.tenantId = undefined;
+              return row;
+            }
+            if (hookMode === 'inplace-undef-wipe') {
+              row.tenantId = undefined;
+              return row;
+            }
+            if (hookMode === 'strict-null') {
+              return { ...row, tenantId: null };
+            }
+            if (hookMode === 'strict-inplace-null') {
+              row.tenantId = null;
+              return row;
+            }
+            return { ...row, tenantId: 't1' };
+          },
+        },
+      },
+      synchronize: true,
+    });
+    await h5Ds.initialize();
+    try {
+      const h5Repo = h5Ds.getRepository(NullableTenantEntity);
+
+      // In-place adding undefined on nullable column must fail closed
+      strictMode = false;
+      hookMode = 'inplace-undef-new';
+      await assert.rejects(() => h5Repo.insert({ orgId: 'o1', title: 'A' }), ScopeError);
+
+      // In-place wiping an existing tenantId to undefined must fail closed
+      hookMode = 'inplace-undef-wipe';
+      await assert.rejects(() => h5Repo.insert({ orgId: 'o1', tenantId: 't1', title: 'B' }), ScopeError);
+
+      // Under failClosed: 'strict', returning null on scope column (spread or in-place) must fail closed
+      strictMode = true;
+      hookMode = 'strict-null';
+      await assert.rejects(() => h5Repo.insert({ orgId: 'o1', title: 'C' }), ScopeError);
+
+      hookMode = 'strict-inplace-null';
+      await assert.rejects(() => h5Repo.insert({ orgId: 'o1', tenantId: 't1', title: 'D' }), ScopeError);
+
+      // Under failClosed: 'strict', unrelated caller-supplied nullable field (notes: null) must still succeed!
+      hookMode = 'ok';
+      const okRow = await h5Repo.insert({ orgId: 'o1', notes: null, title: 'E' });
+      assert.equal(okRow.tenantId, 't1');
+      assert.equal(okRow.notes, null);
+    } finally {
+      await h5Ds.destroy();
+    }
+
+    // 3. [M-9] Fail-closed scopes reject notIn([]) and not(inList([])) (preventing 1 = 1 tautology)
+    //    and align plain { col: null } vs { col: eq(null) } semantics consistently with strict & nullability.
+    let m9ScopeCond = () => ({ orgId: 'o1' });
+    let m9Strict = false;
+    const m9Ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [NullableTenantEntity],
+      scopes: {
+        sec: {
+          appliesTo: () => true,
+          get failClosed() {
+            return m9Strict ? 'strict' : true;
+          },
+          where: () => m9ScopeCond(),
+        },
+      },
+      synchronize: true,
+    });
+    await m9Ds.initialize();
+    try {
+      const m9Repo = m9Ds.getRepository(NullableTenantEntity);
+      await m9Repo.insert({ orgId: 'o1', tenantId: null, title: 'NullTenant' }, { unscoped: true });
+      await m9Repo.insert({ orgId: 'o1', tenantId: 't1', title: 'RealTenant' }, { unscoped: true });
+
+      // Empty notIn([]) and not(inList([])) MUST throw ScopeError under fail-closed scopes
+      m9Strict = false;
+      for (const bad of [
+        () => ({ orgId: notIn([]) }),
+        () => ({ orgId: not(inList([])) }),
+        () => ({ orgId: not(not(notIn([]))) }),
+        () => ({ orgId: not(not(not(inList([])))) }),
+      ]) {
+        m9ScopeCond = bad;
+        await assert.rejects(() => m9Repo.find(), ScopeError);
+      }
+
+      // Unnegated inList([]) safely compiles to 1 = 0 (returns 0 rows, fails closed)
+      m9ScopeCond = () => ({ orgId: inList([]) });
+      assert.deepEqual(await m9Repo.find(), []);
+
+      // On non-nullable column (orgId), BOTH { orgId: null } and { orgId: eq(null) } throw ScopeError even when !strict
+      m9Strict = false;
+      m9ScopeCond = () => ({ orgId: null });
+      await assert.rejects(() => m9Repo.find(), ScopeError);
+      m9ScopeCond = () => ({ orgId: eq(null) });
+      await assert.rejects(() => m9Repo.find(), ScopeError);
+
+      // On nullable column (tenantId), BOTH { tenantId: null } and { tenantId: eq(null) } behave identically:
+      // allowed when !strict (matches IS NULL), rejected when failClosed === 'strict' (requiring explicit isNull())
+      m9Strict = false;
+      m9ScopeCond = () => ({ tenantId: null });
+      assert.equal((await m9Repo.find()).length, 1);
+      m9ScopeCond = () => ({ tenantId: eq(null) });
+      assert.equal((await m9Repo.find()).length, 1);
+
+      m9Strict = true;
+      m9ScopeCond = () => ({ tenantId: null });
+      await assert.rejects(() => m9Repo.find(), ScopeError);
+      m9ScopeCond = () => ({ tenantId: eq(null) });
+      await assert.rejects(() => m9Repo.find(), ScopeError);
+      m9ScopeCond = () => ({ tenantId: isNull() });
+      assert.equal((await m9Repo.find()).length, 1);
+    } finally {
+      await m9Ds.destroy();
+    }
+
+    // 4. [L-2] packages/orm/index.d.ts declares extended?: boolean and prepared?: boolean on QueryOptions
+    const { readFileSync } = await import('node:fs');
+    const ormDts = readFileSync(new URL('../../packages/orm/index.d.ts', import.meta.url), 'utf8');
+    const queryOptsMatch = ormDts.match(/export interface QueryOptions\s*\{([\s\S]*?)\}/);
+    assert.ok(queryOptsMatch, 'Expected QueryOptions interface in packages/orm/index.d.ts');
+    assert.match(queryOptsMatch[1], /\bextended\?:\s*boolean\b/);
+    assert.match(queryOptsMatch[1], /\bprepared\?:\s*boolean\b/);
+  });
 });

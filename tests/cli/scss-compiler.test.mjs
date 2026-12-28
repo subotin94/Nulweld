@@ -817,3 +817,32 @@ $after-quote: "override"!default;
     (err) => err instanceof SyntaxError && /Unclosed '\(' in @mixin/i.test(err.message),
   );
 });
+
+test('scss (L-6): preserves literal $ tokens in --* custom properties inside @keyframes and @property while interpolating #{$var}', () => {
+  const src = `
+$accent: #0078d4;
+@keyframes pulse-currency {
+  from {
+    --currency: $USD;
+    --accent-val: #{$accent};
+    opacity: 0;
+  }
+  to {
+    --currency: $EUR;
+    opacity: 1;
+  }
+}
+@property --price-label {
+  --raw-token: $CAD;
+  --interpolated-token: #{$accent};
+  syntax: '*';
+  inherits: false;
+}
+`;
+  const { css } = compileScss(src, 'l6-preserved-custom-props.scss');
+  assert.match(css, /--currency:\s*\$USD;/);
+  assert.match(css, /--currency:\s*\$EUR;/);
+  assert.match(css, /--accent-val:\s*#0078d4;/);
+  assert.match(css, /--raw-token:\s*\$CAD;/);
+  assert.match(css, /--interpolated-token:\s*#0078d4;/);
+});

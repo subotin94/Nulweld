@@ -226,7 +226,7 @@ export declare function Optional(
  * export class TasksController {
  *   constructor(@Inject(TasksService) private readonly tasks: TasksService) {}
  *   @Get() list() { return this.tasks.findAll(); }
- *   @Post() create(@Body(new ValidationPipe({ transform: true })) dto: CreateTaskDto) {
+ *   @Post() create(@Body(new ValidationPipe({ whitelist: true })) dto: CreateTaskDto) {
  *     return this.tasks.create(dto);
  *   }
  * }

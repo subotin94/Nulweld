@@ -278,6 +278,7 @@ export async function writeWebResponseToNode(webResponse, res, options = {}) {
   };
   res.once('close', onClose);
 
+  let streamErrored = false;
   try {
     while (true) {
       const { done, value } = await reader.read();
@@ -304,11 +305,25 @@ export async function writeWebResponseToNode(webResponse, res, options = {}) {
       }
     }
   } catch {
-    // Client disconnected mid-stream
+    // Mid-stream read error (upstream failure or client disconnect)
+    streamErrored = true;
   } finally {
     res.off('close', onClose);
     reader.releaseLock();
-    if (!res.writableEnded && !res.destroyed) {
+    if (streamErrored) {
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          res.destroy();
+        } catch {
+          // Response stream already closed
+        }
+        try {
+          if (res.socket && !res.socket.destroyed) res.socket.destroy();
+        } catch {
+          // Socket already destroyed
+        }
+      }
+    } else if (!res.writableEnded && !res.destroyed) {
       try {
         closeSocketAfterFlush();
         res.end();

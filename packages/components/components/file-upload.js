@@ -97,6 +97,18 @@ export class NcFileUpload extends Component {
     }
   }
 
+  /** @param {Record<string, { previousValue: unknown, currentValue: unknown }>} changes */
+  onChanges(changes) {
+    if (
+      changes?.files &&
+      changes.files.currentValue !== undefined &&
+      !isSignalLike(changes.files.currentValue)
+    ) {
+      const next = changes.files.currentValue;
+      this.internalFiles.value = Array.isArray(next) ? [...next] : [];
+    }
+  }
+
   render() {
     const {
       files,

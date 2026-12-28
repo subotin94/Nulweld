@@ -29,6 +29,7 @@ export {
   DISPOSE,
   escapeRegExp,
   isError,
+  isProductionEnv,
   URLPatternCompat,
   createURLPattern,
   loadEnvFileSafe,

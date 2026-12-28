@@ -22,7 +22,11 @@ const __dirname = path.dirname(__filename);
 
 const LAYER_HEADER = '@layer nc.reset, nc.tokens, nc.base, nc.components;';
 const SAFE_IDENT_RE = /^[a-zA-Z0-9_-]+$/;
+const SAFE_TOKEN_KEY_RE = /^_?[a-zA-Z0-9-]+$/;
 const SAFE_SELECTOR_RE = /^[a-zA-Z0-9_\s,.*#:\[\]="'>+~()-]+$/;
+const UNSAFE_CSS_VALUE_CHARS_RE = /[\x00-\x08\x0a-\x1f\x7f{};]/;
+const FORBIDDEN_CSS_AT_RULE_RE = /@(?:import|charset|namespace)\b/i;
+const CSS_URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 
 /**
  * Enforce `/^[a-zA-Z0-9_-]+$/` on theme/component identifiers to prevent path traversal
@@ -36,6 +40,97 @@ function assertSafeIdentifier(value, label) {
     throw new Error(`Invalid ${label}: "${value}" (expected /^[a-zA-Z0-9_-]+$/)`);
   }
   return value;
+}
+
+/**
+ * Enforce `/^_?[a-zA-Z0-9-]+$/` on Sass map / CSS custom property token keys to prevent
+ * CSS property-name injection and block breakout.
+ * @param {string} key
+ * @param {string} [label]
+ * @returns {string}
+ */
+export function assertSafeTokenKey(key, label = 'Sass map key') {
+  if (typeof key !== 'string' || !SAFE_TOKEN_KEY_RE.test(key)) {
+    throw new Error(`Invalid ${label}: "${String(key)}" (expected /^_?[a-zA-Z0-9-]+$/)`);
+  }
+  return key;
+}
+
+/**
+ * Reject CSS block breakout, comment injection, control characters, `@import`,
+ * backslash escapes, and external/unsafe `url(...)` schemes in emitted token values
+ * while allowing legitimate colors, lengths, numbers, shadows, font stacks, and
+ * `calc`/`rgba`/`color-mix`/`var(...)` expressions.
+ * @param {string} value
+ * @param {string} [label]
+ * @returns {string}
+ */
+export function assertSafeCssValue(value, label = 'CSS token value') {
+  if (typeof value !== 'string') {
+    throw new Error(`Invalid ${label}: expected string`);
+  }
+  const trimmed = value.trim();
+  if (
+    !trimmed ||
+    UNSAFE_CSS_VALUE_CHARS_RE.test(value) ||
+    value.includes('/*') ||
+    value.includes('*/') ||
+    value.includes('\\') ||
+    FORBIDDEN_CSS_AT_RULE_RE.test(trimmed)
+  ) {
+    throw new Error(`Unsafe ${label}: "${value}"`);
+  }
+
+  let parenDepth = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i++;
+      let closed = false;
+      while (i < trimmed.length) {
+        if (trimmed[i] === q) {
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) {
+        throw new Error(`Unsafe ${label} (unterminated string): "${value}"`);
+      }
+      continue;
+    }
+    if (ch === '(') parenDepth++;
+    else if (ch === ')') {
+      parenDepth--;
+      if (parenDepth < 0) {
+        throw new Error(`Unsafe ${label} (unbalanced parentheses): "${value}"`);
+      }
+    }
+  }
+  if (parenDepth !== 0) {
+    throw new Error(`Unsafe ${label} (unbalanced parentheses): "${value}"`);
+  }
+
+  const urlRe = /\burl\s*\(/gi;
+  let match;
+  while ((match = urlRe.exec(trimmed)) !== null) {
+    const openIdx = match.index + match[0].length - 1;
+    const closeIdx = findMatchingDelim(trimmed, openIdx, '(', ')');
+    let inner = trimmed.slice(openIdx + 1, closeIdx).trim();
+    if (
+      (inner.startsWith('"') && inner.endsWith('"') && inner.length >= 2) ||
+      (inner.startsWith("'") && inner.endsWith("'") && inner.length >= 2)
+    ) {
+      inner = inner.slice(1, -1).trim();
+    }
+    const compact = inner.replace(/[\x00-\x20\x7f]+/g, '');
+    if (!compact || compact.startsWith('//') || CSS_URL_SCHEME_RE.test(compact)) {
+      throw new Error(`Unsafe ${label} (disallowed url()): "${value}"`);
+    }
+  }
+
+  return trimmed;
 }
 
 /**
@@ -60,20 +155,81 @@ export function assertSafeSelector(value, label = 'component selector') {
 }
 
 /**
- * Verify that `targetPath` resolves strictly inside `rootDir`.
+ * Canonicalize a filesystem path via `fs.realpathSync()`, falling back to canonicalizing
+ * the nearest existing ancestor directory (and resolving dangling symlinks) for targets
+ * that do not yet exist.
+ * @param {string} targetPath
+ * @param {number} [depth]
+ * @returns {string}
+ */
+function resolveCanonicalPath(targetPath, depth = 0) {
+  if (depth > 40) {
+    throw new Error(`Path traversal rejected: too many symlink levels while resolving "${targetPath}"`);
+  }
+  const abs = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(abs);
+  } catch (err) {
+    if (!err || (err.code !== 'ENOENT' && err.code !== 'ENOTDIR')) {
+      throw err;
+    }
+  }
+
+  /** @type {string[]} */
+  const suffix = [];
+  let cur = abs;
+  while (true) {
+    try {
+      const lst = fs.lstatSync(cur);
+      if (lst.isSymbolicLink()) {
+        const linkTarget = path.resolve(path.dirname(cur), fs.readlinkSync(cur));
+        return resolveCanonicalPath(path.join(linkTarget, ...suffix), depth + 1);
+      }
+      const realCur = fs.realpathSync(cur);
+      return suffix.length > 0 ? path.join(realCur, ...suffix) : realCur;
+    } catch (err) {
+      if (!err || (err.code !== 'ENOENT' && err.code !== 'ENOTDIR')) {
+        throw err;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      return abs;
+    }
+    suffix.unshift(path.basename(cur));
+    cur = parent;
+  }
+}
+
+/**
+ * Verify that `targetPath` resolves strictly inside `rootDir`, rejecting lexical traversal
+ * as well as symlink and directory-junction escapes via `fs.realpathSync()`.
  * @param {string} rootDir
  * @param {string} targetPath
  * @param {string} label
  * @returns {string}
  */
-function assertPathInside(rootDir, targetPath, label) {
+export function assertPathInside(rootDir, targetPath, label) {
   const resolvedRoot = path.resolve(rootDir);
   const resolvedTarget = path.resolve(targetPath);
-  const rel = path.relative(resolvedRoot, resolvedTarget);
-  if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) {
+  const lexicalRel = path.relative(resolvedRoot, resolvedTarget);
+  if (!lexicalRel || lexicalRel === '.' || lexicalRel.startsWith('..') || path.isAbsolute(lexicalRel)) {
     throw new Error(`Path traversal rejected for ${label}: "${targetPath}" escapes "${resolvedRoot}"`);
   }
-  return resolvedTarget;
+  const canonicalRoot = resolveCanonicalPath(resolvedRoot);
+  const canonicalTarget = resolveCanonicalPath(resolvedTarget);
+  const canonicalRel = path.relative(canonicalRoot, canonicalTarget);
+  if (
+    !canonicalRel ||
+    canonicalRel === '.' ||
+    canonicalRel.startsWith('..') ||
+    path.isAbsolute(canonicalRel)
+  ) {
+    throw new Error(
+      `Path traversal rejected for ${label}: "${targetPath}" resolves to "${canonicalTarget}" outside "${canonicalRoot}"`,
+    );
+  }
+  return canonicalTarget;
 }
 
 /**
@@ -139,6 +295,18 @@ export const DEFAULT_THEME_TOKEN_OVERRIDES = Object.freeze({
     "'Segoe UI Variable', 'Segoe UI', ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Inter', 'Roboto', 'Helvetica Neue', sans-serif",
   'font-family-mono':
     "'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, 'SFMono-Regular', 'Consolas', monospace",
+});
+
+/**
+ * Nulweld dark-theme token overrides applied when assembling the `dark` theme map
+ * so `syncNulweldStyles()` reproducibly emits WCAG-AA (>= 4.5:1) contrast on
+ * `NcFileUpload` error items and `NcField` success/danger hints in `.nc-theme-dark`.
+ * @type {Readonly<Record<string, string>>}
+ */
+export const DARK_THEME_TOKEN_OVERRIDES = Object.freeze({
+  'file-upload-item-error-background': 'alert-danger-subtle-background',
+  'input-success-hint-color': 'color-success-300',
+  'input-danger-hint-color': 'color-danger-300',
 });
 
 /** @param {string} text */
@@ -311,7 +479,12 @@ function parseSassMap(source, varName) {
     const key = trimmed.slice(0, colonIdx).trim().replace(/^['"]|['"]$/g, '');
     const rawVal = trimmed.slice(colonIdx + 1).trim();
     if (!key) continue;
-    entries.set(key, normalizeSassMapValue(rawVal));
+    assertSafeTokenKey(key, `Sass map key in $${varName}`);
+    const normalizedVal = assertSafeCssValue(
+      normalizeSassMapValue(rawVal),
+      `Sass map value for "${key}" in $${varName}`,
+    );
+    entries.set(key, normalizedVal);
   }
   return entries;
 }
@@ -435,8 +608,9 @@ function discoverComponentStyles(libRoot, pkgRoot) {
   const found = new Map();
 
   // Primary: parse `src/index.ts` exports (source workspace)
-  const srcIndex = path.join(pkgRoot, 'src', 'index.ts');
-  if (fs.existsSync(srcIndex)) {
+  const srcIndexCandidate = path.join(pkgRoot, 'src', 'index.ts');
+  if (fs.existsSync(srcIndexCandidate)) {
+    const srcIndex = assertPathInside(pkgRoot, srcIndexCandidate, 'src/index.ts');
     const indexSrc = fs.readFileSync(srcIndex, 'utf8');
     for (const m of indexSrc.matchAll(/from\s+['"]\.\/lib\/([^/'"]+)\/([^'"]+)['"]/g)) {
       const folder = m[1];
@@ -484,8 +658,9 @@ function discoverComponentStyles(libRoot, pkgRoot) {
   }
 
   // Fallback / npm package: parse `ai-index/components.md`
-  const aiIndex = path.join(pkgRoot, 'ai-index', 'components.md');
-  if (fs.existsSync(aiIndex)) {
+  const aiIndexCandidate = path.join(pkgRoot, 'ai-index', 'components.md');
+  if (fs.existsSync(aiIndexCandidate)) {
+    const aiIndex = assertPathInside(pkgRoot, aiIndexCandidate, 'ai-index/components.md');
     const md = fs.readFileSync(aiIndex, 'utf8');
     const blocks = md.split(/\n---\n/);
     for (const block of blocks) {
@@ -1024,7 +1199,12 @@ ${LAYER_HEADER}
     }
   }
 
-  /* ── Dark-theme button contrast (WCAG AA >= 4.5:1 across all states) ──── */
+  /* ── Warning & dark-theme button contrast (WCAG AA >= 4.5:1 across all states) ──── */
+  [ncButton].nc-button-warning,
+  [ncButton].nc-button-warning.nc-button-filled {
+    --ncb-text-on: var(--color-basic-1100);
+  }
+
   .nc-theme-dark [ncButton],
   .nc-theme-dark [ncButton].nc-button-primary,
   .nc-theme-dark [ncButton].nc-button-success,
@@ -1186,6 +1366,22 @@ ${LAYER_HEADER}
   .nc-badge-secondary {
     background: var(--color-basic-700);
     color: var(--color-control);
+  }
+  .nc-badge-warning:not(.nc-badge-outline) {
+    color: var(--color-basic-1100);
+  }
+  .nc-theme-dark .nc-badge-primary:not(.nc-badge-outline),
+  .nc-theme-dark .nc-badge-success:not(.nc-badge-outline),
+  .nc-theme-dark .nc-badge-warning:not(.nc-badge-outline),
+  .nc-theme-dark .nc-badge-danger:not(.nc-badge-outline),
+  .nc-theme-dark .nc-badge-info:not(.nc-badge-outline) {
+    color: var(--color-basic-1100);
+  }
+  .nc-theme-dark .nc-chip-selected {
+    color: var(--color-basic-1100);
+  }
+  .nc-theme-dark .nc-file-upload-item-error-msg {
+    color: var(--color-danger-300);
   }
   .nc-badge-outline {
     background: transparent;
@@ -2668,13 +2864,16 @@ function extractVarDefs(css) {
  */
 export function syncNulweldStyles(options = {}) {
   const fromDir = resolveSourceDir(options.fromDir);
-  const outDir = path.resolve(options.outDir || __dirname);
-  const { libRoot, pkgRoot } = resolveSourceLayout(fromDir);
+  const outDir = resolveCanonicalPath(options.outDir || __dirname);
+  const layout = resolveSourceLayout(fromDir);
+  const libRoot = resolveCanonicalPath(layout.libRoot);
+  const pkgRoot = resolveCanonicalPath(layout.pkgRoot);
 
   let sourcePackage = '@nulweld/theme';
   let sourceVersion = 'unknown';
-  const pkgJsonPath = path.join(pkgRoot, 'package.json');
-  if (fs.existsSync(pkgJsonPath)) {
+  const pkgJsonCandidate = path.join(pkgRoot, 'package.json');
+  if (fs.existsSync(pkgJsonCandidate)) {
+    const pkgJsonPath = assertPathInside(pkgRoot, pkgJsonCandidate, 'package.json');
     const pkgMeta = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
     if (typeof pkgMeta.name === 'string' && pkgMeta.name.startsWith('@nulweld/')) {
       sourcePackage = pkgMeta.name;
@@ -2729,6 +2928,12 @@ export function syncNulweldStyles(options = {}) {
     if (t.name === 'default') {
       for (const [k, v] of Object.entries(DEFAULT_THEME_TOKEN_OVERRIDES)) {
         merged.set(k, v);
+      }
+    } else if (t.name === 'dark') {
+      for (const [k, v] of Object.entries(DARK_THEME_TOKEN_OVERRIDES)) {
+        if (merged.has(k) && merged.has(v)) {
+          merged.set(k, v);
+        }
       }
     }
     registeredThemes.set(t.name, merged);
@@ -2864,9 +3069,11 @@ ${compiledComponents
     /** @type {string[]} */
     const lines = ['  :root,', '  .nc-theme-default {'];
     for (const [key, value] of defaultTheme) {
+      assertSafeTokenKey(key, 'default theme token key');
+      assertSafeCssValue(value, `default theme token value for "${key}"`);
       if (key.startsWith('_')) {
         lines.push(`    ${key.slice(1)}: ${value};`);
-      } else if (defaultTheme.has(value)) {
+      } else if (!value.startsWith('_') && defaultTheme.has(value)) {
         lines.push(`    --${key}: var(--${value});`);
       } else {
         lines.push(`    --${key}: ${value};`);
@@ -2886,15 +3093,19 @@ ${compiledComponents
     /** @type {string[]} */
     const lines = [`  .nc-theme-${t.name} {`];
     for (const [key, value] of merged) {
+      assertSafeTokenKey(key, `theme "${t.name}" token key`);
+      assertSafeCssValue(value, `theme "${t.name}" token value for "${key}"`);
       if (key.startsWith('_')) {
         lines.push(`    ${key.slice(1)}: ${value};`);
         continue;
       }
-      const isDirectOverride = t.map.has(key);
+      const isDirectOverride =
+        t.map.has(key) ||
+        (t.name === 'dark' && Object.prototype.hasOwnProperty.call(DARK_THEME_TOKEN_OVERRIDES, key));
       const defaultResolved = deepResolveValue(defaultTheme, defaultTheme.get(key) || '');
       const themeResolved = deepResolveValue(merged, value);
       if (isDirectOverride || defaultResolved !== themeResolved) {
-        if (merged.has(value)) {
+        if (!value.startsWith('_') && merged.has(value)) {
           lines.push(`    --${key}: var(--${value});`);
         } else {
           lines.push(`    --${key}: ${value};`);
@@ -2985,7 +3196,8 @@ ${stripLayerHeader(bridgeCss)}`;
 
   // ── 8. Write all artifacts + prune stale component CSS + `sync-manifest.json` ─
   fs.mkdirSync(outDir, { recursive: true });
-  fs.mkdirSync(componentsOutDir, { recursive: true });
+  const safeComponentsOutDir = assertPathInside(outDir, componentsOutDir, 'components output directory');
+  fs.mkdirSync(safeComponentsOutDir, { recursive: true });
 
   const expectedComponentFiles = new Set();
   for (const c of compiledComponents) {
@@ -2993,18 +3205,18 @@ ${stripLayerHeader(bridgeCss)}`;
     const fileName = `nc-${c.folder}.css`;
     expectedComponentFiles.add(fileName);
     const outFile = assertPathInside(
-      componentsOutDir,
-      path.join(componentsOutDir, fileName),
+      safeComponentsOutDir,
+      path.join(safeComponentsOutDir, fileName),
       `component output "${c.folder}"`,
     );
     fs.writeFileSync(outFile, c.perFileCss, 'utf8');
   }
 
-  for (const entry of fs.readdirSync(componentsOutDir, { withFileTypes: true })) {
+  for (const entry of fs.readdirSync(safeComponentsOutDir, { withFileTypes: true })) {
     if (entry.isFile() && /^(?:rc|nc)-.*\.css$/.test(entry.name) && !expectedComponentFiles.has(entry.name)) {
       const stalePath = assertPathInside(
-        componentsOutDir,
-        path.join(componentsOutDir, entry.name),
+        safeComponentsOutDir,
+        path.join(safeComponentsOutDir, entry.name),
         `stale component "${entry.name}"`,
       );
       fs.unlinkSync(stalePath);

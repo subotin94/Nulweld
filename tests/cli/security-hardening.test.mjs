@@ -1035,3 +1035,26 @@ describe('H-14, H-15, M-14, M-18 & L-9: Audit, Zero-Dep Guard, Security Tokens, 
     assert.ok(resumeCalls >= 2, 'Expected backpressure to call input.resume() after draining');
   });
 });
+
+describe('L-7 & L-8: CLI .d.ts primeCompiledCache parity & exclusive mktemp .npmrc allocation', () => {
+  it('L-7: packages/cli/index.d.ts declares DevServerHandle.primeCompiledCache with depSnapshots and boolean return type', () => {
+    const dts = fs.readFileSync(path.join(REPO_ROOT, 'packages', 'cli', 'index.d.ts'), 'utf8');
+    const match = /primeCompiledCache\s*\(([\s\S]*?)\)\s*:\s*([^;\n]+);/.exec(dts);
+    assert.ok(match, 'Expected primeCompiledCache declaration in packages/cli/index.d.ts');
+    assert.ok(match[1].includes('depSnapshots?:'), `Expected optional depSnapshots in primeCompiledCache, got:\n${match[0]}`);
+    assert.equal(match[2].trim(), 'boolean', `Expected primeCompiledCache to return boolean, got: ${match[2]}`);
+  });
+
+  it('L-8: .azure-pipelines/nulweld-deploy.yml allocates NPMRC_FILE via mktemp under umask 077 with EXIT trap before writing NPM_TOKEN', () => {
+    const yml = fs.readFileSync(path.join(REPO_ROOT, '.azure-pipelines', 'nulweld-deploy.yml'), 'utf8');
+    const mktempIdx = yml.indexOf('NPMRC_FILE="$(mktemp "${AGENT_TEMP_DIR}/nulweld-publish.XXXXXX.npmrc")"');
+    const umaskIdx = yml.lastIndexOf('umask 077', mktempIdx === -1 ? yml.length : mktempIdx);
+    const trapIdx = yml.indexOf('trap cleanup EXIT', mktempIdx === -1 ? 0 : mktempIdx);
+    const writeIdx = yml.indexOf('> "$NPMRC_FILE"');
+    assert.notEqual(mktempIdx, -1, 'Expected mktemp allocation for NPMRC_FILE');
+    assert.notEqual(umaskIdx, -1, 'Expected umask 077 before mktemp');
+    assert.ok(umaskIdx < mktempIdx, 'umask 077 must precede mktemp allocation');
+    assert.notEqual(trapIdx, -1, 'Expected trap cleanup EXIT after mktemp');
+    assert.ok(mktempIdx < trapIdx && trapIdx < writeIdx, 'Order must be umask 077 -> mktemp -> trap cleanup EXIT -> write NPM_TOKEN');
+  });
+});

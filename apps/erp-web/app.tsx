@@ -401,6 +401,7 @@ export class FullstackApp extends Component {
 
     const seq = ++this.dataReqSeq;
     const authSeq = this.authReqSeq;
+    const canReadOrders = hasPerm(this.currentUser, 'orders.read');
     const canReadCustomers = hasPerm(this.currentUser, 'customers.read');
     const canViewDeleted =
       hasPerm(this.currentUser, 'orders.delete') || hasPerm(this.currentUser, 'orders.write');
@@ -410,9 +411,11 @@ export class FullstackApp extends Component {
 
     const run = (async () => {
       try {
-        const ordersPromise = api.orders.list({
-          query: { page: 1, pageSize: 50, withDeleted: effectiveIncludeDeleted },
-        });
+        const ordersPromise = canReadOrders
+          ? api.orders.list({
+              query: { page: 1, pageSize: 50, withDeleted: effectiveIncludeDeleted },
+            })
+          : Promise.resolve({ items: [] as OrderDto[], total: 0, page: 1, pageSize: 50 });
         const customersPromise = canReadCustomers
           ? api.customers.list().catch(() => ({ items: [] as CustomerSummary[], total: 0 }))
           : Promise.resolve({ items: [] as CustomerSummary[], total: 0 });
@@ -1008,23 +1011,31 @@ export class FullstackApp extends Component {
 
           {!this.currentUser ? (
             <NcCard title="Sign In" subtitle="Authenticate with POST /api/auth/login">
-              <form class="fs-row" onSubmit={this.loginWithCredentials}>
-                <NcInput
-                  type="email"
-                  placeholder="Email address"
-                  value={this.loginEmail}
-                  onInput={(e: Event) => {
-                    this.loginEmail = readInputValue(e);
-                  }}
-                />
-                <NcInput
-                  type="password"
-                  placeholder="Password"
-                  value={this.loginPassword}
-                  onInput={(e: Event) => {
-                    this.loginPassword = readInputValue(e);
-                  }}
-                />
+              <form class="fs-row fs-login-form" onSubmit={this.loginWithCredentials}>
+                <NcField label="Email" forId="fs-login-email" required>
+                  <NcInput
+                    id="fs-login-email"
+                    type="email"
+                    placeholder="Email address"
+                    autocomplete="username"
+                    value={this.loginEmail}
+                    onInput={(e: Event) => {
+                      this.loginEmail = readInputValue(e);
+                    }}
+                  />
+                </NcField>
+                <NcField label="Password" forId="fs-login-password" required>
+                  <NcInput
+                    id="fs-login-password"
+                    type="password"
+                    placeholder="Password"
+                    autocomplete="current-password"
+                    value={this.loginPassword}
+                    onInput={(e: Event) => {
+                      this.loginPassword = readInputValue(e);
+                    }}
+                  />
+                </NcField>
                 <NcButton type="submit" status="primary" size="sm" loading={this.authLoading}>
                   Sign In
                 </NcButton>
@@ -1138,9 +1149,11 @@ export class FullstackApp extends Component {
                           <NcBadge status={TIER_BADGE[cust.tier] || 'secondary'} size="sm">
                             {cust.tier}
                           </NcBadge>
-                          <span class="fs-muted">
-                            {cust.orderCount} order(s) · {formatCustomerVolume(cust)}
-                          </span>
+                          {typeof cust.orderCount === 'number' ? (
+                            <span class="fs-muted">
+                              {cust.orderCount} order(s) · {formatCustomerVolume(cust)}
+                            </span>
+                          ) : null}
                         </div>
                       </div>
                     ))

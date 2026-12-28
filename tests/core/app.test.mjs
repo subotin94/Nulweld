@@ -596,4 +596,146 @@ describe('app — microkernel DI, plugin lifecycle, and idempotent style adoptio
     assert.equal(renderCount, 1, 'updating signals read only during lazy service construction must not re-render component');
     app2.unmount();
   });
+
+  it('rolls back newly added serviceCleanups by identity and does not resurrect replaced deferred services on mount failure (M-3)', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    // 1. Replacing an existing active service via app.provide() while mounting a new service before mount throws:
+    //    length of serviceCleanups stays unchanged, yet the new service's @Effect() MUST still be disposed on rollback!
+    const sigA = signal(1);
+    const sigB = signal(1);
+    let runsA = 0;
+    let cleanupsA = 0;
+    let runsB = 0;
+    let cleanupsB = 0;
+
+    class SvcABase {
+      watch() {
+        void sigA.value;
+        runsA++;
+        return () => {
+          cleanupsA++;
+        };
+      }
+    }
+    __applyMemberDecorators(
+      [Effect()],
+      SvcABase.prototype,
+      'watch',
+      Object.getOwnPropertyDescriptor(SvcABase.prototype, 'watch'),
+    );
+    const SvcA = __applyClassDecorators([Injectable()], SvcABase);
+
+    class SvcBBase {
+      watch() {
+        void sigB.value;
+        runsB++;
+        return () => {
+          cleanupsB++;
+        };
+      }
+    }
+    __applyMemberDecorators(
+      [Effect()],
+      SvcBBase.prototype,
+      'watch',
+      Object.getOwnPropertyDescriptor(SvcBBase.prototype, 'watch'),
+    );
+    const SvcB = __applyClassDecorators([Injectable()], SvcBBase);
+
+    let failMount = true;
+    /** @type {any} */
+    let app1;
+    function Root1() {
+      if (failMount) {
+        // Splices SvcA's disposer out of serviceCleanups (len 1 -> 0)
+        app1.provide(SvcA, { mocked: true });
+        // Pushes SvcB's disposer into serviceCleanups (len 0 -> 1 == prevLen!)
+        inject(SvcB);
+        throw new Error('mount-rollback-boom');
+      }
+      return h('div', null, 'ok');
+    }
+
+    app1 = createApp(Root1).provide(SvcA).provide(SvcB);
+    // Pre-activate SvcA before mount so serviceCleanups starts at length 1
+    app1.inject(SvcA);
+    assert.equal(runsA, 1);
+    assert.equal(cleanupsA, 0);
+
+    assert.throws(() => app1.mount(container), /mount-rollback-boom/);
+    assert.equal(cleanupsA, 1, 'replaced SvcA effect must be disposed');
+    assert.equal(runsB, 1);
+    assert.equal(cleanupsB, 1, 'newly created SvcB effect during failed mount must be rolled back even when length did not grow');
+    assert.equal(sigB._subs.size, 0, 'rolled-back SvcB effect must unsubscribe from signals');
+
+    sigB.value = 2;
+    assert.equal(runsB, 1, 'rolled-back SvcB effect must not fire while unmounted');
+
+    // Subsequent clean mount restarts SvcB cleanly and never resurrects replaced SvcA
+    failMount = false;
+    app1.mount(container);
+    assert.equal(runsA, 1, 'replaced SvcA must not resurrect on retry mount');
+    assert.equal(runsB, 2, 'SvcB must restart on retry mount');
+    app1.unmount();
+    assert.equal(cleanupsB, 2);
+
+    // 2. Replacing a DEFERRED singleton service (from SSR or prior unmount) during a failing mount
+    //    must NOT re-queue the dead replaced service into deferredServiceEffects!
+    const sigDef = signal(1);
+    let runsDef = 0;
+    let cleanupsDef = 0;
+    class DeferredSvcBase {
+      watch() {
+        void sigDef.value;
+        runsDef++;
+        return () => {
+          cleanupsDef++;
+        };
+      }
+    }
+    __applyMemberDecorators(
+      [Effect()],
+      DeferredSvcBase.prototype,
+      'watch',
+      Object.getOwnPropertyDescriptor(DeferredSvcBase.prototype, 'watch'),
+    );
+    const DeferredSvc = __applyClassDecorators([Injectable()], DeferredSvcBase);
+
+    let phase = 'ssr';
+    /** @type {any} */
+    let app2;
+    function Root2() {
+      if (phase === 'ssr') {
+        inject(DeferredSvc);
+        return h('div', null, 'ssr');
+      }
+      if (phase === 'fail-replace') {
+        app2.provide(DeferredSvc, { replaced: true });
+        throw new Error('deferred-replace-boom');
+      }
+      return h('div', null, 'clean');
+    }
+
+    app2 = createApp(Root2).provide(DeferredSvc);
+    // SSR creates DeferredSvc and queues it in deferredServiceEffects
+    assert.equal(app2.renderToString(), '<div>ssr</div>');
+    assert.equal(runsDef, 0);
+
+    // Failing mount starts pendingDeferred (runsDef=1), then Root2 replaces DeferredSvc (cleanupsDef=1) and throws
+    phase = 'fail-replace';
+    assert.throws(() => app2.mount(container), /deferred-replace-boom/);
+    assert.equal(runsDef, 1);
+    assert.equal(cleanupsDef, 1);
+    assert.equal(sigDef._subs.size, 0);
+
+    // Next clean mount MUST NOT resurrect the replaced dead DeferredSvc!
+    phase = 'clean';
+    app2.mount(container);
+    assert.equal(runsDef, 1, 'replaced dead deferred service must NOT resurrect on subsequent mount');
+    assert.equal(sigDef._subs.size, 0);
+    app2.unmount();
+  });
 });

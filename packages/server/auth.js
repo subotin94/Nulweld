@@ -9,6 +9,7 @@
  */
 
 import crypto from 'node:crypto';
+import { isProductionEnv } from './compat.js';
 import { ROUTE_META_KEYS, setRouteCustomMeta } from './metadata.js';
 import { createToken, inject } from './di.js';
 import { defineModule } from './module.js';
@@ -646,7 +647,7 @@ export function setSignedCookie(ctx, name, value, secret, options = {}) {
   ctx.setCookie(name, signed, {
     httpOnly: true,
     sameSite: 'Lax',
-    secure: process.env.NODE_ENV === 'production',
+    secure: isProductionEnv(),
     ...options,
   });
 }

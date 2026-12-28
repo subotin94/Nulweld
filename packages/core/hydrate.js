@@ -91,6 +91,13 @@ function disposeHydratedComponents(components) {
     cancelTask(comp.pendingTask);
     comp.pendingTask = null;
     if (comp.scope) comp.scope.dispose();
+    if (comp.kind === 'error-boundary' && comp.hasError && comp.child && !comp._hydratedFallback) {
+      const fallbackChild = comp.child;
+      comp.child = null;
+      try {
+        unmountInstance(fallbackChild, true);
+      } catch {}
+    }
     if (comp.initCleanup) {
       const fn = comp.initCleanup;
       comp.initCleanup = null;
@@ -253,6 +260,7 @@ export function hydrateNode(
       resetKeys: item.props.resetKeys,
       hasError: false,
       error: null,
+      _hydratedFallback: false,
       parentDom,
       context,
       isSvg,
@@ -307,6 +315,7 @@ export function hydrateNode(
 
       inst.hasError = true;
       inst.error = err;
+      inst._hydratedFallback = true;
       if (typeof inst.onError === 'function') {
         renderState.commitEffects.push(() => {
           if (!inst.unmounted) {
@@ -381,6 +390,7 @@ export function hydrateNode(
       props: item.props,
       key: item.key,
       ref: item.ref,
+      refApplied: false,
       classInstance: null,
       classEffectDisposers: [],
       initCleanup: null,
@@ -533,6 +543,7 @@ export function hydrateNode(
     props: item.props,
     key: item.key,
     ref: item.ref,
+    refApplied: false,
     dom,
     children: [],
     isSvg: elemIsSvg,
@@ -732,6 +743,9 @@ export function hydrate(vnode, container, options) {
   let committedRoot = false;
   /** @type {any[]} */
   const mountedPortals = [];
+  /** @type {unknown} */
+  let firstError = undefined;
+  let hasError = false;
   try {
     // Mount deferred portals BEFORE committing ROOTS so uncaught portal errors roll back cleanly
     if (hydratedPortals.length > 0) {
@@ -760,8 +774,21 @@ export function hydrate(vnode, container, options) {
 
     for (let i = 0; i < hydratedRefs.length; i++) {
       const entry = hydratedRefs[i];
-      if (entry.inst && entry.inst.unmounted) continue;
-      applyRef(entry.ref, entry.dom);
+      if (entry.inst && (entry.inst.unmounted || entry.inst.ref !== entry.ref)) continue;
+      try {
+        if (entry.inst) {
+          entry.inst.refApplied = true;
+        }
+        applyRef(entry.ref, entry.dom);
+      } catch (err) {
+        if (entry.inst && !entry.inst.unmounted && entry.inst.ref === entry.ref) {
+          entry.inst.refApplied = false;
+        }
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+      }
     }
     pending = renderState.commitEffects;
   } catch (err) {
@@ -778,9 +805,6 @@ export function hydrate(vnode, container, options) {
     renderState.commitEffects = savedCommitEffects;
   }
 
-  /** @type {unknown} */
-  let firstError = undefined;
-  let hasError = false;
   beginCommitBatch();
   try {
     for (let i = 0; i < pending.length; i++) {

@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
+import { isProductionEnv } from './compat.js';
 import { createToken } from './di.js';
 import { defineModule } from './module.js';
 import { matchPathPattern, normalizePath } from './router.js';
@@ -312,7 +313,38 @@ async function resolveStaticPathAsync(rootDir, subPath, opts = undefined) {
         const lstat = await fs.promises.lstat(resolved);
         if (lstat.isSymbolicLink()) return { status: 'forbidden' };
       } catch {
-        // Truly missing file
+        // Target itself does not exist; walk ancestors to catch broken or escaping ancestor symlinks
+      }
+      let ancestor = path.dirname(resolved);
+      while (ancestor) {
+        let ancStat = null;
+        try {
+          ancStat = await fs.promises.lstat(ancestor);
+        } catch {
+          ancStat = null;
+        }
+        if (ancStat) {
+          let realAncestor;
+          try {
+            realAncestor = await fs.promises.realpath(ancestor);
+          } catch {
+            // Broken symlink or unreadable ancestor -> fail closed
+            return { status: 'forbidden' };
+          }
+          const ancRel = path.relative(realRoot, realAncestor);
+          if (isEscapingRelative(ancRel)) {
+            return { status: 'forbidden' };
+          }
+          if (hasDotSegment(ancRel)) {
+            return { status: 'dotfile' };
+          }
+          break;
+        }
+        const parent = path.dirname(ancestor);
+        if (parent === ancestor) {
+          return { status: 'forbidden' };
+        }
+        ancestor = parent;
       }
       return { status: 'missing' };
     }
@@ -547,7 +579,7 @@ export const StaticAssetsModule = {
   },
 };
 
-const SCRIPT_OR_COMMENT_RE = /<!--[\s\S]*?-->|<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
+const SCRIPT_OR_COMMENT_RE = /<!--[\s\S]*?-->|<script\b([^>]*)>([\s\S]*?)<\/script(?=[\s/>])[^>]*>/gi;
 const IMPORTMAP_TYPE_RE = /(?:^|\s)type\s*=\s*(?:"\s*importmap\s*"|'\s*importmap\s*'|importmap(?=\s|$|\/))/i;
 
 /**
@@ -1002,17 +1034,20 @@ function resolveCanonicalSiteUrlInfo(ctx, configured, options = {}) {
   }
 
   if (options.trustProxy === true && ctx) {
-    const xfProtoRaw = String(
+    const xfProtoTokens = String(
       ctx.getHeader?.('x-forwarded-proto') ?? ctx.request?.headers?.get('x-forwarded-proto') ?? '',
     )
-      .split(',')[0]
-      .trim()
-      .toLowerCase();
-    const xfHostRaw = String(
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    const xfProtoRaw = xfProtoTokens.length > 0 ? xfProtoTokens[xfProtoTokens.length - 1] : '';
+    const xfHostTokens = String(
       ctx.getHeader?.('x-forwarded-host') ?? ctx.request?.headers?.get('x-forwarded-host') ?? '',
     )
-      .split(',')[0]
-      .trim();
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const xfHostRaw = xfHostTokens.length > 0 ? xfHostTokens[xfHostTokens.length - 1] : '';
     if (xfProtoRaw || xfHostRaw) {
       const protoOk = !xfProtoRaw || xfProtoRaw === 'http' || xfProtoRaw === 'https';
       const hostOk = !xfHostRaw || (!CONTROL_CHAR_RE.test(xfHostRaw) && !/[\s/\\?#@]/.test(xfHostRaw));
@@ -1240,9 +1275,7 @@ async function buildSsrResponse(ctx, rendered, options, templateCache, precomput
     return rendered;
   }
 
-  const shouldCache =
-    options.cacheTemplate ??
-    (String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production');
+  const shouldCache = options.cacheTemplate ?? isProductionEnv();
   let tpl = options.template || DEFAULT_SSR_TEMPLATE;
   if (!options.template && options.templatePath) {
     if (shouldCache) {
@@ -1384,11 +1417,12 @@ async function buildSsrResponse(ctx, rendered, options, templateCache, precomput
   if (!headers.has('cache-control')) {
     headers.set('cache-control', 'private, no-cache');
   }
-  if (!headers.has('content-length') && !headers.has('content-encoding')) {
+  const isNullBodyStatus = status === 204 || status === 205 || status === 304;
+  if (!isNullBodyStatus && !headers.has('content-length') && !headers.has('content-encoding')) {
     headers.set('content-length', String(Buffer.byteLength(doc, 'utf8')));
   }
 
-  return new Response(ctx.method === 'HEAD' ? null : doc, { status, headers });
+  return new Response(isNullBodyStatus || ctx.method === 'HEAD' ? null : doc, { status, headers });
 }
 
 /**
@@ -1439,7 +1473,10 @@ export function createSsrMiddleware(options) {
     if (ctx.method !== 'GET' && ctx.method !== 'HEAD') {
       return next();
     }
-    const checkPath = normalizeDecodedPath(ctx.pathname) ?? ctx.pathname;
+    const checkPath = normalizeDecodedPath(ctx.pathname);
+    if (checkPath === null) {
+      return next();
+    }
     if (options.path && !matchPathPattern(options.path, checkPath)) {
       return next();
     }
@@ -1716,19 +1753,35 @@ export function createWebAppMiddleware(options) {
     headers: options.ssrHeaders,
   };
 
-  /** @type {{ realPath: string | null }} */
-  const rootIndexCache = { realPath: null };
-  async function getRootIndexRealPath() {
-    if (!rootDir || !indexFile) return null;
-    if (rootIndexCache.realPath !== null) return rootIndexCache.realPath;
-    try {
-      const resolved = await fs.promises.realpath(path.join(rootDir, indexFile));
-      rootIndexCache.realPath = resolved;
-      return resolved;
-    } catch {
-      return null;
-    }
+  /**
+   * Lazily resolve and cache `fs.promises.realpath` for a protected SSR file path.
+   * @param {string | null | undefined} filePath
+   */
+  function createLazyRealPathGetter(filePath) {
+    /** @type {{ realPath: string | null }} */
+    const cache = { realPath: null };
+    return async function getRealPath() {
+      if (!filePath) return null;
+      if (cache.realPath !== null) return cache.realPath;
+      try {
+        const resolved = await fs.promises.realpath(filePath);
+        cache.realPath = resolved;
+        return resolved;
+      } catch {
+        return null;
+      }
+    };
   }
+
+  const getRootIndexRealPath = createLazyRealPathGetter(
+    rootDir && indexFile ? path.join(rootDir, indexFile) : null,
+  );
+  const getSsrEntryRealPath = createLazyRealPathGetter(resolvedSsrEntryPath);
+  const customTemplatePath =
+    typeof options.templatePath === 'string' && options.templatePath.trim().length > 0
+      ? path.resolve(options.templatePath.trim())
+      : null;
+  const getTemplateRealPath = createLazyRealPathGetter(customTemplatePath);
 
   const forbiddenResponse = () =>
     new Response('Forbidden', { status: 403, headers: { 'content-type': 'text/plain; charset=utf-8' } });
@@ -1792,18 +1845,30 @@ export function createWebAppMiddleware(options) {
           stat = null;
         }
         if (stat && stat.isFile()) {
-          // In SSR mode, never serve root index.html statically (regardless of case/encoding/slashes)
-          let isRootIndex = false;
+          // In SSR mode, never serve root index.html, ssrEntry, or custom templatePath statically
+          let suppressStatic = false;
           if (effectiveMode === 'ssr') {
             const rootIdxReal = await getRootIndexRealPath();
             if (rootIdxReal) {
-              isRootIndex = sameRealPath(resolved.realFile, rootIdxReal);
+              suppressStatic = sameRealPath(resolved.realFile, rootIdxReal);
             } else {
               const normSub = subPath.toLowerCase();
-              isRootIndex = normSub === `/${indexFile.toLowerCase()}` || normSub === '/';
+              suppressStatic = normSub === `/${indexFile.toLowerCase()}` || normSub === '/';
+            }
+            if (!suppressStatic && resolvedSsrEntryPath) {
+              const ssrEntryReal = await getSsrEntryRealPath();
+              if (ssrEntryReal && sameRealPath(resolved.realFile, ssrEntryReal)) {
+                suppressStatic = true;
+              }
+            }
+            if (!suppressStatic && customTemplatePath) {
+              const tplReal = await getTemplateRealPath();
+              if (tplReal && sameRealPath(resolved.realFile, tplReal)) {
+                suppressStatic = true;
+              }
             }
           }
-          if (!isRootIndex) {
+          if (!suppressStatic) {
             targetFile = resolved.realFile;
           }
         } else if (stat && stat.isDirectory() && effectiveMode === 'spa' && indexFile) {
@@ -1863,6 +1928,7 @@ export function createWebAppMiddleware(options) {
             /** @type {Record<string, string>} */
             const smHeaders = {
               'content-type': 'application/xml; charset=utf-8',
+              'content-length': String(Buffer.byteLength(xml, 'utf8')),
               'cache-control': seoCacheControl,
               'x-content-type-options': 'nosniff',
             };
@@ -1893,6 +1959,7 @@ export function createWebAppMiddleware(options) {
         /** @type {Record<string, string>} */
         const robHeaders = {
           'content-type': 'text/plain; charset=utf-8',
+          'content-length': String(Buffer.byteLength(txt, 'utf8')),
           'cache-control': seoCacheControl,
           'x-content-type-options': 'nosniff',
         };
@@ -2025,8 +2092,42 @@ export function createWebAppMiddleware(options) {
         if (bodyText !== null) {
           const etag = `W/"${crypto.createHash('sha1').update(bodyText).digest('base64url')}"`;
           const headers = new Headers(response.headers);
+          // Merge non-Set-Cookie headers written via ctx.setHeader()/ctx.appendHeader() (respecting response.headers precedence)
+          if (ctx.responseHeaders) {
+            const mergeCtxHeader = (v, k) => {
+              const lower = k.toLowerCase();
+              if (lower === 'set-cookie') return;
+              if (lower === 'vary') {
+                for (const tok of String(v).split(',')) {
+                  const trimmed = tok.trim();
+                  if (trimmed) appendVaryHeader(headers, trimmed);
+                }
+                return;
+              }
+              if (!headers.has(k)) {
+                headers.set(k, String(v));
+              }
+            };
+            if (typeof ctx.responseHeaders.forEach === 'function') {
+              ctx.responseHeaders.forEach((v, k) => mergeCtxHeader(v, k));
+              if (ctx.responseHeaders instanceof Headers) {
+                ctx.responseHeaders = new Headers();
+              }
+            } else if (typeof ctx.responseHeaders === 'object') {
+              for (const [k, v] of Object.entries(ctx.responseHeaders)) {
+                if (v !== undefined && v !== null) mergeCtxHeader(v, k);
+              }
+            }
+          }
           headers.set('etag', etag);
           headers.set('content-length', String(Buffer.byteLength(bodyText, 'utf8')));
+          if (!siteUrlInfo.isStatic) {
+            appendVaryHeader(headers, 'Host');
+            if (trustProxy) {
+              appendVaryHeader(headers, 'X-Forwarded-Host');
+              appendVaryHeader(headers, 'X-Forwarded-Proto');
+            }
+          }
           if (ssrCacheVaryCookies.length > 0) {
             appendVaryHeader(headers, 'Cookie');
           }

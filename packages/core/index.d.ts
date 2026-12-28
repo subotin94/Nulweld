@@ -394,7 +394,7 @@ export interface HeadPlugin extends ResolvePlugin {
   readonly name: '@nulweld/head';
   readonly version: string;
   setDefaults(patch: HeadInput): void;
-  setRoute(patch: HeadInput | null): void;
+  setRoute(patch: HeadInput | null, options?: { preservePage?: boolean }): void;
   set(patch: HeadInput | null): void;
   reset(): void;
   resolve(): {

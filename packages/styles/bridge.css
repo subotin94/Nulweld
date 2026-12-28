@@ -167,7 +167,12 @@
     }
   }
 
-  /* ── Dark-theme button contrast (WCAG AA >= 4.5:1 across all states) ──── */
+  /* ── Warning & dark-theme button contrast (WCAG AA >= 4.5:1 across all states) ──── */
+  [ncButton].nc-button-warning,
+  [ncButton].nc-button-warning.nc-button-filled {
+    --ncb-text-on: var(--color-basic-1100);
+  }
+
   .nc-theme-dark [ncButton],
   .nc-theme-dark [ncButton].nc-button-primary,
   .nc-theme-dark [ncButton].nc-button-success,
@@ -329,6 +334,22 @@
   .nc-badge-secondary {
     background: var(--color-basic-700);
     color: var(--color-control);
+  }
+  .nc-badge-warning:not(.nc-badge-outline) {
+    color: var(--color-basic-1100);
+  }
+  .nc-theme-dark .nc-badge-primary:not(.nc-badge-outline),
+  .nc-theme-dark .nc-badge-success:not(.nc-badge-outline),
+  .nc-theme-dark .nc-badge-warning:not(.nc-badge-outline),
+  .nc-theme-dark .nc-badge-danger:not(.nc-badge-outline),
+  .nc-theme-dark .nc-badge-info:not(.nc-badge-outline) {
+    color: var(--color-basic-1100);
+  }
+  .nc-theme-dark .nc-chip-selected {
+    color: var(--color-basic-1100);
+  }
+  .nc-theme-dark .nc-file-upload-item-error-msg {
+    color: var(--color-danger-300);
   }
   .nc-badge-outline {
     background: transparent;

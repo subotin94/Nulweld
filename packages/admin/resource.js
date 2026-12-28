@@ -588,6 +588,7 @@ export function normalizeAdminResource(rawResource) {
   }
 
   const deletedAtHidden = Boolean(deletedAtCol && hiddenFields.has(deletedAtCol.propertyName));
+  const versionHidden = Boolean(versionCol && hiddenFields.has(versionCol.propertyName));
 
   return {
     entity,
@@ -604,6 +605,7 @@ export function normalizeAdminResource(rawResource) {
     deletedAtCol,
     deletedAtHidden,
     versionCol,
+    versionHidden,
     softDelete: Boolean(deletedAtCol),
     versioned: Boolean(versionCol),
     displayField,

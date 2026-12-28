@@ -7,7 +7,7 @@
  * Zero external dependencies.
  */
 
-import { isError } from './compat.js';
+import { isError, isProductionEnv } from './compat.js';
 
 const ANSI = Object.freeze({
   reset: '\x1b[0m',
@@ -443,7 +443,7 @@ export class Logger {
     if (fmt === 'pretty' || fmt === 'json') {
       this.format = fmt;
     } else {
-      this.format = process.env.NODE_ENV === 'production' ? 'json' : 'pretty';
+      this.format = isProductionEnv() ? 'json' : 'pretty';
     }
     if (options.colors !== undefined) {
       this.colors = Boolean(options.colors);

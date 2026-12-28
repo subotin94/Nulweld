@@ -13,6 +13,7 @@ import {
   createUiId,
   cloneVNodeWithProps,
   computeFixedOverlayStyle,
+  collectElements,
 } from './shared.js';
 
 const PLACEMENTS = new Set(['top', 'bottom', 'left', 'right']);
@@ -43,6 +44,10 @@ export class NcPopover extends Component {
   overlayStyle = signal(/** @type {Record<string, string | number> | null} */ (null));
   /** @type {{ current: any }} */
   hostRef = { current: null };
+  /** @type {{ current: any }} */
+  triggerRef = { current: null };
+  /** @type {{ current: any }} */
+  panelRef = { current: null };
   popoverId = createUiId('nc-popover');
   /** @type {ReturnType<typeof setTimeout> | null} */
   hoverTimer = null;
@@ -79,6 +84,46 @@ export class NcPopover extends Component {
     }
   }
 
+  _focusTrigger() {
+    if (this.triggerRef.current && typeof this.triggerRef.current.focus === 'function') {
+      this.triggerRef.current.focus();
+      return;
+    }
+    const host = this.hostRef.current;
+    if (!host) return;
+    const panel = this.panelRef.current;
+    /** @param {any} el */
+    const isInsidePanel = (el) => {
+      if (!panel) return false;
+      return el === panel || (typeof panel.contains === 'function' && panel.contains(el));
+    };
+    const triggerMatch = collectElements(
+      host,
+      (el) =>
+        !isInsidePanel(el) &&
+        typeof el.getAttribute === 'function' &&
+        el.getAttribute('aria-haspopup') === 'dialog' &&
+        typeof el.focus === 'function',
+    )[0];
+    if (triggerMatch) {
+      triggerMatch.focus();
+      return;
+    }
+    const fallbackMatch = collectElements(
+      host,
+      (el) =>
+        !isInsidePanel(el) &&
+        typeof el.focus === 'function' &&
+        (el.tagName === 'BUTTON' ||
+          el.tagName === 'A' ||
+          el.tagName === 'INPUT' ||
+          (typeof el.getAttribute === 'function' && el.getAttribute('tabindex') !== null)),
+    )[0];
+    if (fallbackMatch) {
+      fallbackMatch.focus();
+    }
+  }
+
   afterViewInit() {
     const disposeDisabled = effect(() => {
       if (this.isDisabledSignal.value && this.internalOpen.peek()) {
@@ -104,7 +149,17 @@ export class NcPopover extends Component {
       const onKeyDown = (/** @type {any} */ e) => {
         if ((this.props || {}).closeOnEscape === false) return;
         if (e.key === 'Escape') {
+          const panel = this.panelRef.current;
+          const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+          const wasFocusInPanel = Boolean(
+            panel &&
+              activeEl &&
+              (activeEl === panel || (typeof panel.contains === 'function' && panel.contains(activeEl))),
+          );
           this._setOpen(false);
+          if (wasFocusInPanel) {
+            this._focusTrigger();
+          }
         }
       };
       document.addEventListener('mousedown', onMouseDown);
@@ -218,9 +273,13 @@ export class NcPopover extends Component {
             'aria-expanded': isOpen ? 'true' : 'false',
             'aria-controls': isOpen ? popoverId : undefined,
             'aria-haspopup': 'dialog',
+            ...(isDisabled ? { disabled: true, 'aria-disabled': 'true' } : {}),
             onClick: isHover
-              ? trigger.props?.onClick
+              ? isDisabled
+                ? (/** @type {any} */ _ev) => {}
+                : trigger.props?.onClick
               : (/** @type {any} */ ev) => {
+                  if (isDisabled) return;
                   if (typeof trigger.props?.onClick === 'function') trigger.props.onClick(ev);
                   toggle();
                 },
@@ -229,8 +288,10 @@ export class NcPopover extends Component {
           ? h(
               'button',
               {
+                ref: this.triggerRef,
                 type: 'button',
                 disabled: isDisabled,
+                'aria-disabled': isDisabled ? 'true' : undefined,
                 'aria-expanded': isOpen ? 'true' : 'false',
                 'aria-controls': isOpen ? popoverId : undefined,
                 'aria-haspopup': 'dialog',
@@ -260,6 +321,7 @@ export class NcPopover extends Component {
         ? h(
             'div',
             {
+              ref: this.panelRef,
               id: popoverId,
               role: 'dialog',
               'aria-labelledby': title ? titleId : undefined,

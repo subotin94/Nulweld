@@ -94,6 +94,22 @@ export class NcTabs extends Component {
     this.internalId.value = validActiveProp ?? firstEnabledId;
   }
 
+  /** @param {Record<string, { previousValue: unknown, currentValue: unknown }>} changes */
+  onChanges(changes) {
+    if (
+      changes?.activeId &&
+      changes.activeId.currentValue !== undefined &&
+      !isSignalLike(changes.activeId.currentValue)
+    ) {
+      const props = this.props || {};
+      const resolvedTabs = this._collectTabs(props);
+      const nextId = String(changes.activeId.currentValue);
+      if (resolvedTabs.some((t) => t.id === nextId && !t.disabled)) {
+        this.internalId.value = nextId;
+      }
+    }
+  }
+
   render() {
     const props = this.props || {};
     const {

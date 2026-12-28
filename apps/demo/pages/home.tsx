@@ -373,6 +373,7 @@ export class HomePage extends Component {
   @Signal() pkgFilter: 'all' | PackageLayer = 'all';
 
   private copyTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly flowTablistRef: { current: HTMLElement | null } = { current: null };
 
   @Computed()
   get throughput(): number {
@@ -408,6 +409,33 @@ export class HomePage extends Component {
       this.quickCopied = false;
       this.copyTimer = null;
     }, 1800);
+  };
+
+  private handleFlowTabKeyDown = (e: KeyboardEvent, idx: number): void => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const len = FLOW_STAGES.length;
+    if (len === 0) return;
+    let nextIdx = idx;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % len;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + len) % len;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = len - 1;
+    else return;
+
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+    const nextStage = FLOW_STAGES[nextIdx];
+    this.activeFlowId = nextStage.id;
+
+    const tablistEl = this.flowTablistRef.current;
+    if (tablistEl && tablistEl.childNodes) {
+      const targetDomId = `nw-flow-tab-${nextStage.id}`;
+      const targetBtn = Array.from(tablistEl.childNodes).find(
+        (n: any) => n && typeof n.getAttribute === 'function' && n.getAttribute('id') === targetDomId,
+      ) as HTMLElement | undefined;
+      if (targetBtn && typeof targetBtn.focus === 'function') {
+        targetBtn.focus();
+      }
+    }
   };
 
   render() {
@@ -778,16 +806,24 @@ export class HomePage extends Component {
                     </div>
                   </div>
 
-                  <div class="nw-flow-nodes" role="tablist" aria-label="Full-stack request lifecycle stages">
+                  <div
+                    ref={this.flowTablistRef}
+                    class="nw-flow-nodes"
+                    role="tablist"
+                    aria-label="Full-stack request lifecycle stages"
+                  >
                     {FLOW_STAGES.map((stage, idx) => {
                       const isSelected = stage.id === activeStage.id;
                       const isPassed = idx < activeStageIndex;
                       return (
                         <button
                           key={stage.id}
+                          id={`nw-flow-tab-${stage.id}`}
                           type="button"
                           role="tab"
                           aria-selected={isSelected ? 'true' : 'false'}
+                          aria-controls="nw-flow-panel"
+                          tabindex={isSelected ? 0 : -1}
                           class={[
                             'nw-flow-node',
                             isSelected ? 'nw-flow-node--active' : '',
@@ -797,6 +833,9 @@ export class HomePage extends Component {
                             .join(' ')}
                           onClick={() => {
                             this.activeFlowId = stage.id;
+                          }}
+                          onKeyDown={(e: KeyboardEvent) => {
+                            this.handleFlowTabKeyDown(e, idx);
                           }}
                         >
                           <span class="nw-flow-node-top">
@@ -816,7 +855,13 @@ export class HomePage extends Component {
                 </div>
 
                 {/* Synchronized Stage Inspector */}
-                <div key={activeStage.id} class="nw-flow-inspector nw-stage-in">
+                <div
+                  key={activeStage.id}
+                  id="nw-flow-panel"
+                  role="tabpanel"
+                  aria-labelledby={`nw-flow-tab-${activeStage.id}`}
+                  class="nw-flow-inspector nw-stage-in"
+                >
                   <div class="nw-flow-inspector-meta">
                     <div class="nw-row">
                       <NcBadge status="primary" variant="filled" size="sm">{activeStage.step}</NcBadge>

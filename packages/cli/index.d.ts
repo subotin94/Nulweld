@@ -125,8 +125,15 @@ export interface DevServerHandle {
   invalidateFile(absPath: string): void;
   primeCompiledCache(
     absPath: string,
-    entry: { kind: 'tsx' | 'ts' | 'scss'; mtimeNs: bigint; size: bigint; code: string; dependencies?: string[] },
-  ): void;
+    entry: {
+      kind: 'tsx' | 'ts' | 'scss';
+      mtimeNs: bigint;
+      size: bigint;
+      code: string;
+      dependencies?: string[];
+      depSnapshots?: Array<{ path: string; mtimeNs: bigint; size: bigint }> | null;
+    },
+  ): boolean;
   refreshWorkspace(nextWorkspace?: Workspace | null): void;
   getCacheStats(): { size: number; hits: number; misses: number; notModified: number };
   setVerbose(next: boolean): void;

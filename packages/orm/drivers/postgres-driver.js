@@ -2206,7 +2206,7 @@ class PostgresWireClient extends EventEmitter {
       if (timedOut) throw timeoutErr;
       cancelSock = rawCancelSock;
 
-      if (cfg.sslMode) {
+      if (cfg.sslMode || this.isTls) {
         const accepted = await this._negotiateSsl(rawCancelSock);
         if (timedOut) throw timeoutErr;
         if (accepted) {
@@ -2215,7 +2215,7 @@ class PostgresWireClient extends EventEmitter {
           });
           if (timedOut) throw timeoutErr;
           ensureFallbackErrorListener(rawCancelSock);
-        } else if (cfg.sslMode === 'require') {
+        } else if (cfg.sslMode === 'require' || this.isTls) {
           throw new Error('PostgreSQL server rejected SSL/TLS upgrade for CancelRequest');
         }
       }

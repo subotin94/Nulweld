@@ -392,23 +392,77 @@ export function computeTaskHash(workspace, graph, { projectName, targetName, tar
     if (!extraDirsMap.has(key)) extraDirsMap.set(key, resolved);
   };
 
-  // Include `api` / `apiProject`, root `vendor/`, and `nulweld.json`-enqueued `/packages/*` inputs for `nulweld:build`
-  if (target?.executor === 'nulweld:build') {
-    const mergedOpts = { ...(target.options || {}), ...(cliOptions || {}) };
-    const buildProj = workspace.projects?.[projectName];
-    const appDir = mergedOpts.dir
-      ? path.resolve(workspace.rootDir, mergedOpts.dir)
-      : buildProj?.rootDir || workspace.rootDir;
+  // Include client build inputs (`api` / `apiProject`, `clientProject`, external `ssrEntry`,
+  // root `vendor/`, and `nulweld.json`-enqueued `/packages/*`) for `nulweld:build` and full-stack `nulweld:build-server`.
+  const mergedBuildOpts =
+    target?.executor === 'nulweld:build' || target?.executor === 'nulweld:build-server'
+      ? { ...(target.options || {}), ...(cliOptions || {}) }
+      : null;
+  const isClientBuild = target?.executor === 'nulweld:build';
+  const isFullstackServerBuild =
+    target?.executor === 'nulweld:build-server' &&
+    typeof mergedBuildOpts?.clientProject === 'string' &&
+    Boolean(mergedBuildOpts.clientProject.trim());
 
-    if (typeof mergedOpts.apiProject === 'string' && mergedOpts.apiProject && workspace.projects?.[mergedOpts.apiProject]) {
-      for (const name of collectTransitiveProjectNames(graph, mergedOpts.apiProject)) {
+  if (isClientBuild || isFullstackServerBuild) {
+    const mergedOpts = mergedBuildOpts;
+    const clientProj = isFullstackServerBuild
+      ? workspace.projects?.[mergedOpts.clientProject.trim()] || null
+      : workspace.projects?.[projectName] || null;
+    const appDir = isClientBuild && mergedOpts.dir
+      ? path.resolve(workspace.rootDir, mergedOpts.dir)
+      : clientProj?.rootDir || workspace.rootDir;
+
+    if (isFullstackServerBuild && clientProj) {
+      for (const name of collectTransitiveProjectNames(graph, clientProj.name)) {
         relevantSet.add(name);
       }
-    } else if (typeof mergedOpts.api === 'string' && mergedOpts.api.trim()) {
-      const absApi = validateSafeDiskPath(workspace.rootDir, path.resolve(workspace.rootDir, mergedOpts.api.trim()));
-      if (absApi && fs.existsSync(absApi)) {
-        const apiDir = fs.statSync(absApi).isFile() ? path.dirname(absApi) : absApi;
-        addExtraDir(apiDir);
+      const effectiveMinify =
+        mergedOpts.minify !== undefined
+          ? Boolean(mergedOpts.minify)
+          : Boolean(clientProj.targets?.build?.options?.minify);
+      hasher.update(`clientMinify:${effectiveMinify}\0`);
+    }
+
+    if (isClientBuild) {
+      if (typeof mergedOpts.apiProject === 'string' && mergedOpts.apiProject && workspace.projects?.[mergedOpts.apiProject]) {
+        for (const name of collectTransitiveProjectNames(graph, mergedOpts.apiProject)) {
+          relevantSet.add(name);
+        }
+      } else if (typeof mergedOpts.api === 'string' && mergedOpts.api.trim()) {
+        const absApi = validateSafeDiskPath(workspace.rootDir, path.resolve(workspace.rootDir, mergedOpts.api.trim()));
+        if (absApi && fs.existsSync(absApi)) {
+          const apiDir = fs.statSync(absApi).isFile() ? path.dirname(absApi) : absApi;
+          addExtraDir(apiDir);
+        }
+      }
+    }
+
+    // Hash standalone `ssrEntry` if it resides outside `appDir`
+    if (typeof mergedOpts.ssrEntry === 'string' && mergedOpts.ssrEntry.trim()) {
+      const rawSsr = mergedOpts.ssrEntry.trim();
+      const fromWs = path.resolve(workspace.rootDir, rawSsr);
+      const fromApp = path.resolve(appDir, rawSsr);
+      const candidate = fs.existsSync(fromWs) ? fromWs : (fs.existsSync(fromApp) ? fromApp : fromWs);
+      const absSsr = validateSafeDiskPath(workspace.rootDir, candidate);
+      if (absSsr && fs.existsSync(absSsr) && !isPathInside(appDir, absSsr)) {
+        const owner = workspace.isWorkspace ? findOwningProject(workspace, absSsr) : null;
+        if (owner) {
+          for (const name of collectTransitiveProjectNames(graph, owner.name)) {
+            relevantSet.add(name);
+          }
+        } else if (fs.statSync(absSsr).isFile()) {
+          const ssrDir = path.dirname(absSsr);
+          if (path.resolve(ssrDir) === path.resolve(workspace.rootDir)) {
+            hasher.update(`SSR:${toPosix(path.relative(workspace.rootDir, absSsr))}\0`);
+            hasher.update(fs.readFileSync(absSsr));
+            hasher.update('\0');
+          } else {
+            addExtraDir(ssrDir);
+          }
+        } else {
+          addExtraDir(absSsr);
+        }
       }
     }
 
@@ -676,7 +730,28 @@ export function restoreCacheOutputs(workspace, entry, outputs = [], { protectedD
     }
   }
 
-  // Atomically swap each validated staged output into place (rolling back on swap error)
+  // Atomically swap each validated staged output into place.
+  // Keep every backup until the entire swap loop succeeds so any mid-loop error rolls back
+  // all previously swapped entries in reverse order before deleting remaining staged temps.
+  const swapped = [];
+  const rollbackSwapped = () => {
+    for (let idx = swapped.length - 1; idx >= 0; idx--) {
+      const entry = swapped[idx];
+      if (entry.placed) {
+        try {
+          if (fs.existsSync(entry.safeDest)) {
+            fs.rmSync(entry.safeDest, { recursive: true, force: true });
+          }
+        } catch {}
+      }
+      if (entry.backupPath && fs.existsSync(entry.backupPath) && !fs.existsSync(entry.safeDest)) {
+        try {
+          fs.renameSync(entry.backupPath, entry.safeDest);
+        } catch {}
+      }
+    }
+  };
+
   for (const item of staged) {
     const { safeDest, stagePath } = item;
     let backupPath = null;
@@ -688,22 +763,27 @@ export function restoreCacheOutputs(workspace, entry, outputs = [], { protectedD
       try {
         fs.renameSync(safeDest, backupPath);
       } catch {
+        rollbackSwapped();
         cleanupStaged();
         return false;
       }
     }
+    const swapEntry = { safeDest, backupPath, placed: false };
+    swapped.push(swapEntry);
     try {
       fs.renameSync(stagePath, safeDest);
       item.stagePath = null;
-      if (backupPath) {
-        try { fs.rmSync(backupPath, { recursive: true, force: true }); } catch {}
-      }
+      swapEntry.placed = true;
     } catch {
-      if (backupPath && !fs.existsSync(safeDest)) {
-        try { fs.renameSync(backupPath, safeDest); } catch {}
-      }
+      rollbackSwapped();
       cleanupStaged();
       return false;
+    }
+  }
+
+  for (const entry of swapped) {
+    if (entry.backupPath) {
+      try { fs.rmSync(entry.backupPath, { recursive: true, force: true }); } catch {}
     }
   }
 

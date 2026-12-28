@@ -57,7 +57,7 @@ export interface SqlDialect {
   placeholder(index1Based: number): string;
   mapColumnType(colDef: Partial<ColumnMetadata> & { kind?: string; type?: string }): string;
   autoIncrementClause(colDef: Partial<ColumnMetadata> & { kind?: string; type?: string }): string;
-  upsertClause(conflictCols: string[], updateCols: string[]): string;
+  upsertClause(conflictCols: string[], updateCols: string[], guardSql?: string | null): string;
   limitOffset(limit?: number | null, offset?: number | null): string;
   nowExpression(): string;
   currentSchemaIntrospectionSql(): string;
@@ -79,6 +79,8 @@ export interface QueryOptions {
   signal?: AbortSignal;
   entity?: string;
   operation?: string;
+  extended?: boolean;
+  prepared?: boolean;
 }
 
 export interface DriverConnection {
@@ -797,7 +799,7 @@ export declare class MysqlDialect implements SqlDialect {
   placeholder(index1Based: number): string;
   mapColumnType(colDef: any): string;
   autoIncrementClause(colDef: any): string;
-  upsertClause(conflictCols: string[], updateCols: string[]): string;
+  upsertClause(conflictCols: string[], updateCols: string[], guardSql?: string | null): string;
   limitOffset(limit?: number | null, offset?: number | null): string;
   nowExpression(): string;
   currentSchemaIntrospectionSql(): string;

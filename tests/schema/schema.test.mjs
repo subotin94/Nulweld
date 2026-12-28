@@ -1205,5 +1205,21 @@ describe('@nulweld/schema — Regression Tests (Verifier Audit Fixes)', () => {
       'packages/schema/index.d.ts must not contain ambient definite assignment assertions (!:)',
     );
   });
+
+  it('[L-2] ClassObjectSchema<T> preserves T on ~standard and inherited BaseSchema modifiers in index.d.ts', () => {
+    const dtsSource = readFileSync(new URL('../../packages/schema/index.d.ts', import.meta.url), 'utf8');
+    const classBlock = dtsSource.match(/export class ClassObjectSchema<[\s\S]*?\n\}/);
+    assert.ok(classBlock, 'Expected ClassObjectSchema declaration in packages/schema/index.d.ts');
+    const body = classBlock[0];
+    assert.match(body, /readonly\s+'~standard':\s*StandardSchemaV1Props<Record<string,\s*unknown>,\s*T>/);
+    assert.match(body, /optional\(\):\s*OptionalSchema<T,\s*Record<string,\s*unknown>>/);
+    assert.match(body, /nullable\(\):\s*NullableSchema<T,\s*Record<string,\s*unknown>>/);
+    assert.match(body, /nullish\(\):\s*OptionalSchema<T\s*\|\s*null,\s*Record<string,\s*unknown>\s*\|\s*null>/);
+    assert.match(body, /default\([\s\S]*?\):\s*DefaultSchema<Exclude<T,\s*undefined>,\s*Record<string,\s*unknown>>/);
+    assert.match(body, /transform<NewOutput>\([\s\S]*?\):\s*TransformSchema<NewOutput,\s*Record<string,\s*unknown>>/);
+    assert.match(body, /refine\([\s\S]*?\):\s*RefineSchema<T,\s*Record<string,\s*unknown>>/);
+    assert.match(body, /superRefine\([\s\S]*?\):\s*SuperRefineSchema<T,\s*Record<string,\s*unknown>>/);
+    assert.match(body, /pipe<NextOutput>\([\s\S]*?\):\s*PipelineSchema<NextOutput,\s*Record<string,\s*unknown>>/);
+  });
 });
 

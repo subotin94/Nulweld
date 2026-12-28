@@ -1,7 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { signal, computed, effect, batch, untrack } from '../../packages/core/index.js';
+import { signal, computed, effect, batch, untrack, h, render } from '../../packages/core/index.js';
 import { createReactiveScope } from '../../packages/core/signals.js';
+import { MockDocument } from './_mock-dom.mjs';
 
 describe('signals — fine-grained reactivity', () => {
   it('reads, writes, peeks, and uses Object.is equality', () => {
@@ -620,5 +621,77 @@ describe('signals — fine-grained reactivity', () => {
 
     scope.dispose();
     assert.equal(s._subs.size, 0);
+  });
+
+  it('preserves established EffectNode and ReactiveScopeNode subscriptions across dynamic computed cycles and recovers once cleared (M-1)', () => {
+    const mode = signal('normal');
+    const base = signal(10);
+
+    const a = computed(() => {
+      if (mode.value === 'cycle') return b.value + 1;
+      return base.value * 2;
+    });
+    const b = computed(() => {
+      if (mode.value === 'cycle') return a.value + 1;
+      return 0;
+    });
+
+    // 1. Established EffectNode preserves deps when dynamic cycle throws CYCLE_ERROR and recovers cleanly
+    const seen = [];
+    const dispose = effect(() => {
+      seen.push(a.value);
+    });
+    assert.deepEqual(seen, [20]);
+
+    assert.throws(() => {
+      mode.value = 'cycle';
+    }, /Cycle detected/);
+
+    // Clear cycle with a new value -> established effect MUST still be subscribed and re-run!
+    batch(() => {
+      mode.value = 'normal';
+      base.value = 15;
+    });
+    assert.deepEqual(seen, [20, 30], 'established effect must recover after dynamic cycle clears');
+
+    // Subsequent updates also fire normally
+    base.value = 21;
+    assert.deepEqual(seen, [20, 30, 42]);
+
+    dispose();
+    assert.equal(mode._subs.size, 0);
+    assert.equal(base._subs.size, 0);
+    assert.equal(a._subs.size, 0);
+
+    // 2. Mounted VDOM component (ReactiveScopeNode) preserves deps across dynamic cycle and recovers cleanly
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    mode.value = 'normal';
+    base.value = 5;
+
+    function Display() {
+      return h('span', null, `val=${a.value}`);
+    }
+
+    render(h(Display), container);
+    assert.equal(container.textContent, 'val=10');
+
+    assert.throws(() => {
+      mode.value = 'cycle';
+    }, /Cycle detected/);
+
+    batch(() => {
+      mode.value = 'normal';
+      base.value = 9;
+    });
+    assert.equal(container.textContent, 'val=18', 'mounted component ReactiveScopeNode must recover after dynamic cycle clears');
+
+    base.value = 12;
+    assert.equal(container.textContent, 'val=24');
+
+    render(null, container);
+    assert.equal(mode._subs.size, 0);
+    assert.equal(base._subs.size, 0);
+    assert.equal(a._subs.size, 0);
   });
 });

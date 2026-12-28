@@ -253,8 +253,45 @@ export function resolveEffectiveBasePath(ctx, fallbackBasePath, routeSuffix = ''
 }
 
 /**
+ * Build raw, slash-collapsed, and non-separator segment-decoded views of a raw request pathname
+ * for prefix matching BEFORE WHATWG URL dot-segment normalization.
+ * Safely decodes percent-encoded non-separator bytes (`%61` -> `a`) while leaving `%2f`, `%5c`,
+ * `%00`, and `..` intact (never collapsing `..` or introducing `/` or `\`).
+ * @param {string} rawPathOnly
+ * @returns {string[]}
+ */
+function buildPathMatchViews(rawPathOnly) {
+  const views = [rawPathOnly];
+  const collapsed = rawPathOnly.replace(/\/{2,}/g, '/');
+  if (collapsed !== rawPathOnly) {
+    views.push(collapsed);
+  }
+  if (collapsed.includes('%')) {
+    const decoded = collapsed
+      .split('/')
+      .map((seg) => {
+        if (!seg.includes('%')) return seg;
+        return seg.replace(/(?:%(?!(?:2f|5c|00))[0-9a-f]{2})+/gi, (run) => {
+          try {
+            const dec = decodeURIComponent(run);
+            if (dec.includes('/') || dec.includes('\\') || dec.includes('\0')) return run;
+            return dec;
+          } catch {
+            return run;
+          }
+        });
+      })
+      .join('/');
+    if (decoded !== collapsed && decoded !== rawPathOnly) {
+      views.push(decoded);
+    }
+  }
+  return views;
+}
+
+/**
  * Match a raw request pathname cleanly against an Admin mount `basePath` (either directly at
- * the start of the path or immediately after a clean static `globalPrefix` like `/v1`),
+ * the start of the path or immediately after a clean static `globalPrefix` like `/v1` or `/api/v1.0`),
  * never matching arbitrary substrings in unrelated app routes.
  * When `prefix === ''` (root mount), only enforces root-relative `/assets` or `/api` unless an
  * explicit `globalPrefix` is configured so unrelated `/v1/assets/item:123` routes are untouched.
@@ -308,9 +345,12 @@ function matchAdminMountPath(rawPathOnly, prefix, explicitGlobalPrefix = '') {
   }
 
   if (!normGlobal) {
-    // Support apps mounted with a clean leading static `globalPrefix` (e.g. `/v1/admin/assets/...`, `/v1/admin/api/...`)
+    // Support apps mounted with a clean leading static `globalPrefix` (including dotted version segments like `/api/v1.0/admin/...`)
     const escaped = prefix.slice(1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const prefixedRe = new RegExp(`^\\/(?:[A-Za-z0-9_-]+\\/){1,4}${escaped}(\\/(?:assets|api)(?:\\/.*|$)|\\/(?:\\.{2}|%2e).*|$)`, 'i');
+    const prefixedRe = new RegExp(
+      `^\\/(?:[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*\\/){1,4}${escaped}(\\/(?:assets|api)(?:\\/.*|$)|\\/(?:\\.{2}|%2e).*|$)`,
+      'i'
+    );
     const m = prefixedRe.exec(rawPathOnly);
     if (m) {
       const afterPrefix = m[1] || '/';
@@ -346,26 +386,43 @@ export function createAdminPathSafetyMiddleware(basePath, options = {}) {
 
   return async function adminPathSafetyMiddleware(ctx, next) {
     const rawPathOnly = extractRawPathname(ctx.rawUrl || ctx.request?.url || ctx.url?.pathname || '');
-    const matched = matchAdminMountPath(rawPathOnly, prefix, explicitGlobalPrefix);
+    let matched = null;
+    let isAsset = false;
+    let isApi = false;
+    /** @type {string[]} */
+    const afterPrefixes = [];
+    for (const candidatePath of buildPathMatchViews(rawPathOnly)) {
+      const m = matchAdminMountPath(candidatePath, prefix, explicitGlobalPrefix);
+      if (m) {
+        if (!matched) matched = m;
+        if (m.isAsset) isAsset = true;
+        if (m.isApi) isApi = true;
+        afterPrefixes.push(m.afterPrefix);
+      }
+    }
     if (!matched) {
       return next();
     }
 
-    if (matched.isAsset) {
-      if (hasUnsafePath(matched.afterPrefix)) {
+    if (isAsset) {
+      if (
+        hasUnsafePath(rawPathOnly) ||
+        hasUnsafeApiPath(rawPathOnly) ||
+        afterPrefixes.some((p) => hasUnsafePath(p))
+      ) {
         throw new ForbiddenException('Path traversal rejected');
       }
       return next();
     }
 
-    if (matched.isApi) {
-      if (hasUnsafeApiPath(matched.afterPrefix)) {
+    if (isApi) {
+      if (hasUnsafeApiPath(rawPathOnly) || afterPrefixes.some((p) => hasUnsafeApiPath(p))) {
         throw new BadRequestException('Path traversal rejected');
       }
       return next();
     }
 
-    if (hasUnsafeApiPath(matched.afterPrefix)) {
+    if (hasUnsafeApiPath(rawPathOnly) || afterPrefixes.some((p) => hasUnsafeApiPath(p))) {
       throw new ForbiddenException('Path traversal rejected');
     }
     return next();
@@ -508,19 +565,38 @@ export function assertAdminAuthConfig(options) {
 }
 
 /**
- * Determine the DI scope of a guard class from its `INJECTABLE_META` (defaults to `Scope.SINGLETON`).
+ * Determine the DI scope of a guard class from its `INJECTABLE_META`, walking its prototype chain
+ * so subclasses inheriting `Scope.REQUEST` or `Scope.TRANSIENT` are never cached as singletons.
  * @param {any} target
  * @returns {'SINGLETON' | 'TRANSIENT' | 'REQUEST'}
  */
 function getGuardClassScope(target) {
   if (!target || typeof target !== 'function') return Scope.SINGLETON;
-  const meta = Object.prototype.hasOwnProperty.call(target, INJECTABLE_META)
-    ? /** @type {any} */ (target)[INJECTABLE_META]
-    : undefined;
-  if (meta && (meta.scope === Scope.SINGLETON || meta.scope === Scope.TRANSIENT || meta.scope === Scope.REQUEST)) {
-    return meta.scope;
+  for (let cur = target; cur && cur !== Function.prototype; cur = Object.getPrototypeOf(cur)) {
+    if (Object.prototype.hasOwnProperty.call(cur, INJECTABLE_META)) {
+      const meta = /** @type {any} */ (cur)[INJECTABLE_META];
+      if (meta && (meta.scope === Scope.SINGLETON || meta.scope === Scope.TRANSIENT || meta.scope === Scope.REQUEST)) {
+        return meta.scope;
+      }
+      return Scope.SINGLETON;
+    }
   }
   return Scope.SINGLETON;
+}
+
+/**
+ * Detect DI scope-mismatch / request-scope contagion errors that must fail fast
+ * and never be masked by module fallback.
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isScopeMismatchError(err) {
+  if (!err || typeof err !== 'object') return false;
+  const anyErr = /** @type {any} */ (err);
+  return (
+    anyErr.name === 'ScopeMismatchError' ||
+    (typeof anyErr.message === 'string' && anyErr.message.startsWith('DI Scope Error:'))
+  );
 }
 
 /**
@@ -576,11 +652,15 @@ export function buildAdminRouteGuards(rawAuthGuard) {
               const defaultMod = /** @type {any} */ (this.moduleRef)._defaultModule || null;
               if (container && typeof container.instantiateClassSync === 'function') {
                 const primaryMod = container.rootModule || defaultMod;
+                const adHocStack = [{ token: candidate, name: candidate.name || 'AdminAuthGuard', scope }];
                 try {
-                  instance = container.instantiateClassSync(candidate, primaryMod);
+                  instance = container.instantiateClassSync(candidate, primaryMod, adHocStack);
                 } catch (err) {
+                  if (isScopeMismatchError(err)) {
+                    throw err;
+                  }
                   if (defaultMod && defaultMod !== primaryMod) {
-                    instance = container.instantiateClassSync(candidate, defaultMod);
+                    instance = container.instantiateClassSync(candidate, defaultMod, adHocStack);
                   } else {
                     throw err;
                   }

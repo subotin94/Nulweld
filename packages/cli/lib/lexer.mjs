@@ -11,7 +11,7 @@ const REGEX_BEFORE_PUNCT = new Set([
 ]);
 
 const REGEX_BEFORE_IDENT = new Set([
-  'return', 'throw', 'case', 'in', 'typeof', 'void', 'delete', 'new', 'await', 'yield', 'else', 'do', 'instanceof',
+  'return', 'throw', 'case', 'default', 'in', 'typeof', 'void', 'delete', 'new', 'await', 'yield', 'else', 'do', 'instanceof',
 ]);
 
 const CONTROL_PAREN_WORDS = new Set(['if', 'while', 'for', 'with']);
@@ -33,12 +33,72 @@ const MULTI_PUNCT_BY_FIRST_CHAR = Object.assign(Object.create(null), {
   '^': ['^='],
 });
 
+const ID_START_RE = /^[\p{ID_Start}$_]/u;
+const ID_CONTINUE_RE = /^[\p{ID_Continue}$\u200C\u200D]/u;
+
+function isHexCode(c) {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
 function isIdentStartCode(c) {
   return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
 }
 
 function isIdentPartCode(c) {
   return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36;
+}
+
+function isIdentStartCodePoint(cp) {
+  if (cp < 128) return isIdentStartCode(cp);
+  return ID_START_RE.test(String.fromCodePoint(cp));
+}
+
+function isIdentPartCodePoint(cp) {
+  if (cp < 128) return isIdentPartCode(cp);
+  return ID_CONTINUE_RE.test(String.fromCodePoint(cp));
+}
+
+function decodeIdentUnicodeEscapeAt(source, pos) {
+  const len = source.length;
+  if (source[pos] !== '\\' || source[pos + 1] !== 'u') return null;
+  if (source[pos + 2] === '{') {
+    let p = pos + 3;
+    const hexStart = p;
+    while (p < len && isHexCode(source.charCodeAt(p))) p++;
+    if (p === hexStart || p >= len || source[p] !== '}') return null;
+    let sigStart = hexStart;
+    while (sigStart < p && source[sigStart] === '0') sigStart++;
+    if (p - sigStart > 6) return null;
+    const cp = sigStart === p ? 0 : parseInt(source.slice(sigStart, p), 16);
+    if (cp > 0x10ffff) return null;
+    return { cp, char: String.fromCodePoint(cp), nextIndex: p + 1 };
+  }
+  if (pos + 6 > len) return null;
+  if (
+    !isHexCode(source.charCodeAt(pos + 2)) ||
+    !isHexCode(source.charCodeAt(pos + 3)) ||
+    !isHexCode(source.charCodeAt(pos + 4)) ||
+    !isHexCode(source.charCodeAt(pos + 5))
+  ) {
+    return null;
+  }
+  const cp = parseInt(source.slice(pos + 2, pos + 6), 16);
+  return { cp, char: String.fromCharCode(cp), nextIndex: pos + 6 };
+}
+
+function popDelim(stack, kind) {
+  if (stack.length <= 1) return null;
+  if (stack[stack.length - 1].kind === kind) {
+    return stack.pop();
+  }
+  for (let idx = stack.length - 1; idx >= 1; idx--) {
+    if (stack[idx].kind === kind) {
+      const frame = stack[idx];
+      stack.splice(idx, 1);
+      return frame;
+    }
+  }
+  return null;
 }
 
 function isDigitCode(c) {
@@ -160,8 +220,6 @@ export function tokenizeJS(source) {
   const len = source.length;
   let i = 0;
   let line = 1;
-  const parenStack = [];
-  const braceIsBlockStack = [];
   let prevWasFor = false;
   let lastToken = null;
 
@@ -215,6 +273,9 @@ export function tokenizeJS(source) {
     }
     let braceDepth = 0;
     let sawLineBreak = false;
+    const delimStack = [
+      { kind: 'root', isBlock: !stopAtCloseBrace, isControl: false, isForHeader: false, sawSemi: false, ternaryDepth: 0 },
+    ];
     while (i < len) {
       const ch = source[i];
 
@@ -360,18 +421,67 @@ export function tokenizeJS(source) {
       }
 
       const code = ch.charCodeAt(0);
+      let identStartMatch = null;
       if (isIdentStartCode(code)) {
+        identStartMatch = { nextIndex: i + 1, decoded: null };
+      } else if (ch === '\\' && source[i + 1] === 'u') {
+        const esc = decodeIdentUnicodeEscapeAt(source, i);
+        if (esc && isIdentStartCodePoint(esc.cp)) {
+          identStartMatch = { nextIndex: esc.nextIndex, decoded: esc.char };
+        }
+      } else if (code >= 128) {
+        const cp = source.codePointAt(i);
+        if (cp !== undefined && isIdentStartCodePoint(cp)) {
+          identStartMatch = { nextIndex: i + (cp > 0xffff ? 2 : 1), decoded: null };
+        }
+      }
+
+      if (identStartMatch) {
         const start = i;
-        i++;
-        while (i < len && isIdentPartCode(source.charCodeAt(i))) i++;
-        const word = source.slice(start, i);
+        let word = identStartMatch.decoded ?? '';
+        let hasEscape = identStartMatch.decoded !== null;
+        i = identStartMatch.nextIndex;
+        while (i < len) {
+          const c = source.charCodeAt(i);
+          if (isIdentPartCode(c)) {
+            if (hasEscape) word += source[i];
+            i++;
+            continue;
+          }
+          if (c === 92 && source[i + 1] === 'u') {
+            const esc = decodeIdentUnicodeEscapeAt(source, i);
+            if (esc && isIdentPartCodePoint(esc.cp)) {
+              if (!hasEscape) {
+                word = source.slice(start, i);
+                hasEscape = true;
+              }
+              word += esc.char;
+              i = esc.nextIndex;
+              continue;
+            }
+            break;
+          }
+          if (c >= 128) {
+            const cp = source.codePointAt(i);
+            if (cp !== undefined && isIdentPartCodePoint(cp)) {
+              const step = cp > 0xffff ? 2 : 1;
+              if (hasEscape) word += source.slice(i, i + step);
+              i += step;
+              continue;
+            }
+          }
+          break;
+        }
+        if (!hasEscape) {
+          word = source.slice(start, i);
+        }
         const prevTok = lastToken;
         const isPropAccess = prevTok?.type === 'punct' && (prevTok.value === '.' || prevTok.value === '?.');
-        const topParen = parenStack.length > 0 ? parenStack[parenStack.length - 1] : null;
+        const topFrame = delimStack[delimStack.length - 1];
         const isForOfKeyword =
           !isPropAccess &&
           word === 'of' &&
-          Boolean(topParen && topParen.isForHeader && !topParen.sawSemi && isForOfLhsPrev(prevTok));
+          Boolean(topFrame.kind === '(' && topFrame.isForHeader && !topFrame.sawSemi && isForOfLhsPrev(prevTok));
         if (!isPropAccess && word === 'for') {
           prevWasFor = true;
         } else if (!isPropAccess && word === 'await' && prevWasFor) {
@@ -415,32 +525,93 @@ export function tokenizeJS(source) {
         const isControl =
           prevWasFor ||
           (prevTok?.type === 'ident' && !prevTok.isPropAccess && CONTROL_PAREN_WORDS.has(prevTok.value));
-        parenStack.push({ isControl, isForHeader: prevWasFor, sawSemi: false });
+        delimStack.push({
+          kind: '(',
+          isBlock: false,
+          isControl,
+          isForHeader: prevWasFor,
+          sawSemi: false,
+          ternaryDepth: 0,
+        });
         prevWasFor = false;
         pushToken({ type: 'punct', value: '(', start: i, end: i + 1, line });
       } else if (ch === ')') {
-        const frame = parenStack.length > 0 ? parenStack.pop() : null;
+        const frame = popDelim(delimStack, '(');
         prevWasFor = false;
         pushToken({ type: 'punct', value: ')', parenWasControl: Boolean(frame?.isControl), start: i, end: i + 1, line });
+      } else if (ch === '[') {
+        delimStack.push({
+          kind: '[',
+          isBlock: false,
+          isControl: false,
+          isForHeader: false,
+          sawSemi: false,
+          ternaryDepth: 0,
+        });
+        prevWasFor = false;
+        pushToken({ type: 'punct', value: '[', start: i, end: i + 1, line });
+      } else if (ch === ']') {
+        popDelim(delimStack, '[');
+        prevWasFor = false;
+        pushToken({ type: 'punct', value: ']', start: i, end: i + 1, line });
       } else if (ch === '{') {
+        const topFrame = delimStack[delimStack.length - 1];
         const isBlock =
           (!prevTok && !stopAtCloseBrace) ||
-          (prevTok && prevTok.type === 'punct' && (prevTok.value === ')' || prevTok.value === '=>' || prevTok.value === ';' || prevTok.value === '}')) ||
-          (prevTok && prevTok.type === 'ident' && !prevTok.isPropAccess && (prevTok.value === 'else' || prevTok.value === 'do' || (!prevTok.isForOfKeyword && !REGEX_BEFORE_IDENT.has(prevTok.value))));
-        braceIsBlockStack.push(isBlock);
+          (prevTok &&
+            prevTok.type === 'punct' &&
+            (prevTok.value === ')' ||
+              prevTok.value === '=>' ||
+              prevTok.value === ';' ||
+              prevTok.value === '}' ||
+              (prevTok.value === ':' && Boolean(prevTok.isStatementColon)) ||
+              (prevTok.value === '{' && topFrame.isBlock))) ||
+          (prevTok &&
+            prevTok.type === 'ident' &&
+            !prevTok.isPropAccess &&
+            (prevTok.value === 'else' ||
+              prevTok.value === 'do' ||
+              (!prevTok.isForOfKeyword && !REGEX_BEFORE_IDENT.has(prevTok.value))));
+        delimStack.push({
+          kind: '{',
+          isBlock,
+          isControl: false,
+          isForHeader: false,
+          sawSemi: false,
+          ternaryDepth: 0,
+        });
         prevWasFor = false;
         pushToken({ type: 'punct', value: '{', start: i, end: i + 1, line });
       } else if (ch === '}') {
-        const braceWasBlock = braceIsBlockStack.length > 0 ? braceIsBlockStack.pop() : true;
+        const frame = popDelim(delimStack, '{');
+        const braceWasBlock = frame ? frame.isBlock : true;
         prevWasFor = false;
         pushToken({ type: 'punct', value: '}', braceWasBlock, start: i, end: i + 1, line });
+      } else if (ch === '?') {
+        delimStack[delimStack.length - 1].ternaryDepth++;
+        prevWasFor = false;
+        pushToken({ type: 'punct', value: '?', start: i, end: i + 1, line });
+      } else if (ch === ':') {
+        const topFrame = delimStack[delimStack.length - 1];
+        let isStatementColon = false;
+        if (topFrame.ternaryDepth > 0) {
+          topFrame.ternaryDepth--;
+        } else if (topFrame.isBlock) {
+          isStatementColon = true;
+        }
+        prevWasFor = false;
+        pushToken({ type: 'punct', value: ':', isStatementColon, start: i, end: i + 1, line });
       } else if (ch === '!') {
         const isPostfixBang = !hadLineBreak && !canPrecedeRegex(prevTok);
         prevWasFor = false;
         pushToken({ type: 'punct', value: '!', isPostfixBang, start: i, end: i + 1, line });
       } else {
-        if (ch === ';' && parenStack.length > 0 && parenStack[parenStack.length - 1].isForHeader) {
-          parenStack[parenStack.length - 1].sawSemi = true;
+        if (ch === ';') {
+          const topFrame = delimStack[delimStack.length - 1];
+          topFrame.ternaryDepth = 0;
+          if (topFrame.kind === '(' && topFrame.isForHeader) {
+            topFrame.sawSemi = true;
+          }
         }
         prevWasFor = false;
         pushToken({ type: 'punct', value: ch, start: i, end: i + 1, line });
@@ -835,7 +1006,7 @@ function extractRequireSpecifiersFromTokens(tokens) {
 }
 
 export function extractRequireSpecifiers(source) {
-  if (!source.includes('require') && !source.includes('createRequire')) {
+  if (!source.includes('require') && !source.includes('createRequire') && !source.includes('\\u')) {
     return [];
   }
   return extractRequireSpecifiersFromTokens(tokenizeJS(source));
@@ -1512,7 +1683,7 @@ export function applyTextReplacements(source, replacements) {
 
 export function extractAllModuleSpecifiers(source) {
   const hasImpExp = source.includes('import') || source.includes('export');
-  const hasReq = source.includes('require') || source.includes('createRequire');
+  const hasReq = source.includes('require') || source.includes('createRequire') || source.includes('\\u');
   if (!hasImpExp && !hasReq) {
     return [];
   }

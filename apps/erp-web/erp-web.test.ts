@@ -280,3 +280,105 @@ test('erp-web: refreshData skips customers.list without customers.read, isolates
     else (globalThis as any).EventSource = prevEventSource;
   }
 });
+
+test('erp-web: M-29 & L-13 regressions — accessible Sign In NcField labels and graceful customer rendering without order metrics', async () => {
+  // L-13: Signed-out SSR markup wraps Sign In inputs in NcField with explicit labels matching input ids
+  const ssrHtml = createApp(FullstackApp)
+    .use(nulweldComponents({ theme: 'default' }))
+    .renderToString({ ssrState: { initialPath: '/', demoMode: false } });
+  assert.match(ssrHtml, /<label[^>]*for="fs-login-email"[^>]*>Email/i, 'Sign In email must have explicit <label for="fs-login-email">');
+  assert.match(ssrHtml, /<input[^>]*id="fs-login-email"[^>]*type="email"/i, 'Sign In email input must carry id="fs-login-email"');
+  assert.match(ssrHtml, /<label[^>]*for="fs-login-password"[^>]*>Password/i, 'Sign In password must have explicit <label for="fs-login-password">');
+  assert.match(ssrHtml, /<input[^>]*id="fs-login-password"[^>]*type="password"/i, 'Sign In password input must carry id="fs-login-password"');
+
+  // M-29: CustomerSummary without orderCount/orderVolume renders cleanly for customers.read-only users
+  const prevFetch = globalThis.fetch;
+  const prevStorage = (globalThis as any).sessionStorage;
+  const prevWebSocket = (globalThis as any).WebSocket;
+  const prevEventSource = (globalThis as any).EventSource;
+
+  const storageMap = new Map<string, string>();
+  (globalThis as any).sessionStorage = {
+    getItem: (k: string) => (storageMap.has(k) ? storageMap.get(k)! : null),
+    setItem: (k: string, v: string) => storageMap.set(k, String(v)),
+    removeItem: (k: string) => storageMap.delete(k),
+  };
+  (globalThis as any).WebSocket = undefined;
+  (globalThis as any).EventSource = undefined;
+
+  const requestedUrls: string[] = [];
+  globalThis.fetch = (async (input: any) => {
+    const url = typeof input === 'string' ? input : String(input?.url || '');
+    requestedUrls.push(url);
+    if (url.includes('/api/auth/personas')) {
+      return new Response(JSON.stringify({ demoMode: false, personas: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url.includes('/api/auth/me')) {
+      return new Response(
+        JSON.stringify({
+          id: 'user-cust-only',
+          email: 'crm@nulweld.dev',
+          fullName: 'CRM Viewer',
+          role: 'VIEWER',
+          permissions: ['customers.read'],
+          active: true,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.includes('/api/customers')) {
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: 'c-1',
+              name: 'Ada Lovelace',
+              email: 'ada@engines.example',
+              company: 'Analytical Engines',
+              tier: 'enterprise',
+            },
+          ],
+          total: 1,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(JSON.stringify({ status: 403, detail: 'Forbidden' }), {
+      status: 403,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    await withMockDOM(async ({ root }) => {
+      storageMap.set('nulweld_demo_token', 'token-cust-only');
+      const app = createApp(FullstackApp).use(nulweldComponents({ theme: 'default', stylesHref: null }));
+      app.mount(root);
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.ok(requestedUrls.some((u) => u.includes('/api/customers')));
+      assert.equal(
+        requestedUrls.some((u) => u.includes('/api/orders')),
+        false,
+        'User lacking orders.read must not request /api/orders',
+      );
+      assert.ok(root.textContent.includes('Analytical Engines'), 'Customer directory must render customer company');
+      assert.equal(root.textContent.includes('undefined'), false, 'Customer card must not render undefined orderCount');
+      assert.equal(root.textContent.includes('order(s)'), false, 'Customer card must omit order count metrics when absent');
+      assert.equal(root.textContent.includes('API Error'), false, 'No API Error alert should appear');
+      app.unmount();
+    });
+  } finally {
+    setAuthToken(null);
+    globalThis.fetch = prevFetch;
+    if (prevStorage === undefined) delete (globalThis as any).sessionStorage;
+    else (globalThis as any).sessionStorage = prevStorage;
+    if (prevWebSocket === undefined) delete (globalThis as any).WebSocket;
+    else (globalThis as any).WebSocket = prevWebSocket;
+    if (prevEventSource === undefined) delete (globalThis as any).EventSource;
+    else (globalThis as any).EventSource = prevEventSource;
+  }
+});

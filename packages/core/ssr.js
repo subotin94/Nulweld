@@ -64,8 +64,7 @@ function isMathAnnotationXmlHtmlIntegrationPoint(props) {
     const val = props[key];
     if (val === null || val === undefined || val === false) continue;
     if (typeof val !== 'string') return false;
-    const enc = val.trim().toLowerCase();
-    return enc === 'text/html' || enc === 'application/xhtml+xml';
+    return /^(?:text\/html|application\/xhtml\+xml)$/i.test(val);
   }
   return false;
 }
@@ -168,7 +167,7 @@ function ssrCollectRawText(item, context) {
  * @param {any} item
  * @param {Map<symbol, any>} context
  * @param {string | null} selectValue
- * @param {'html' | 'svg' | 'math'} [namespace='html']
+ * @param {'html' | 'svg' | 'math' | 'math-text'} [namespace='html']
  * @returns {string}
  */
 export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
@@ -277,7 +276,7 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
     throw new Error(`Invalid HTML tag name: "${tag}"`);
   }
   const tagLower = tag.toLowerCase();
-  /** @type {'html' | 'svg' | 'math'} */
+  /** @type {'html' | 'svg' | 'math' | 'math-text'} */
   let childNamespace = namespace;
   if (namespace === 'html') {
     if (tagLower === 'svg') {
@@ -285,15 +284,22 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
     } else if (tagLower === 'math') {
       childNamespace = 'math';
     }
+  } else if (namespace === 'math-text') {
+    if (tagLower === 'mglyph' || tagLower === 'malignmark' || tagLower === 'math') {
+      childNamespace = 'math';
+    } else if (tagLower === 'svg') {
+      childNamespace = 'svg';
+    } else {
+      childNamespace = 'html';
+    }
   } else if (namespace === 'svg') {
     if (SVG_HTML_INTEGRATION_TAGS.has(tagLower)) {
       childNamespace = 'html';
     }
   } else if (namespace === 'math') {
-    if (
-      MATH_TEXT_INTEGRATION_TAGS.has(tagLower) ||
-      (tagLower === 'annotation-xml' && isMathAnnotationXmlHtmlIntegrationPoint(item.props))
-    ) {
+    if (MATH_TEXT_INTEGRATION_TAGS.has(tagLower)) {
+      childNamespace = 'math-text';
+    } else if (tagLower === 'annotation-xml' && isMathAnnotationXmlHtmlIntegrationPoint(item.props)) {
       childNamespace = 'html';
     }
   }
@@ -394,7 +400,7 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
   let body = '';
   if (tagLower === 'textarea' && textareaValue !== null && item.children.length === 0) {
     body = escapeHtml(textareaValue);
-  } else if (namespace === 'html' && (tagLower === 'style' || tagLower === 'script')) {
+  } else if ((namespace === 'html' || namespace === 'math-text') && (tagLower === 'style' || tagLower === 'script')) {
     let rawBody = '';
     for (let i = 0; i < item.children.length; i++) {
       rawBody += ssrCollectRawText(item.children[i], context);

@@ -145,7 +145,7 @@ export type RouteDescriptorInput =
       method: HttpMethod | string;
       path: string;
       fullPath?: string;
-      headers?: Record<string, string | undefined | null>;
+      headers?: Record<string, string | undefined | null> | Headers;
       timeoutMs?: number;
       responseType?: ResponseType;
       params?: any;

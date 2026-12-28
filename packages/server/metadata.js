@@ -551,10 +551,9 @@ function mergeRouteMetaLayers(baseLayer, overlayLayer) {
     overlayRoleGroups.length > 0 ||
     overlayPerms.length > 0 ||
     overlayAnyPermGroups.length > 0;
-  if (
-    overlay[ROUTE_META_KEYS.PUBLIC] !== true &&
-    (overlay[ROUTE_META_KEYS.PUBLIC] === false || overlayDeclaredRbac)
-  ) {
+  if (overlay[ROUTE_META_KEYS.PUBLIC] === false) {
+    merged[ROUTE_META_KEYS.PUBLIC] = false;
+  } else if (overlay[ROUTE_META_KEYS.PUBLIC] !== true && overlayDeclaredRbac) {
     delete merged[ROUTE_META_KEYS.PUBLIC];
   }
 

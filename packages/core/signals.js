@@ -602,15 +602,21 @@ class EffectNode {
 
     let result;
     let threw = false;
+    let threwCycle = false;
     try {
       result = this._fn();
     } catch (err) {
       threw = true;
+      if (err && typeof err === 'object' && /** @type {any} */ (err)[CYCLE_ERROR]) {
+        threwCycle = true;
+      }
       throw err;
     } finally {
       activeConsumer = prevConsumer;
       if (!this._disposed) {
-        reconcileDeps(this, nextDeps);
+        if (!threwCycle || this._deps.size === 0) {
+          reconcileDeps(this, nextDeps);
+        }
         if (!threw) {
           let changed = false;
           try {
@@ -712,15 +718,21 @@ class ReactiveScopeNode {
     this._state = CLEAN;
 
     let threw = false;
+    let threwCycle = false;
     try {
       return fn();
     } catch (err) {
       threw = true;
+      if (err && typeof err === 'object' && /** @type {any} */ (err)[CYCLE_ERROR]) {
+        threwCycle = true;
+      }
       throw err;
     } finally {
       activeConsumer = prevConsumer;
       if (!this._disposed) {
-        reconcileDeps(this, nextDeps);
+        if (!threwCycle || this._deps.size === 0) {
+          reconcileDeps(this, nextDeps);
+        }
         if (!threw) {
           let changed = false;
           try {

@@ -245,6 +245,7 @@ async function writeWebResponseToH2(webResponse, res) {
   };
   res.once('close', onClose);
 
+  let streamErrored = false;
   try {
     while (true) {
       const { done, value } = await reader.read();
@@ -271,11 +272,29 @@ async function writeWebResponseToH2(webResponse, res) {
       }
     }
   } catch {
-    // Stream closed early
+    // Mid-stream read error (upstream failure or stream closed early)
+    streamErrored = true;
   } finally {
     res.off('close', onClose);
     reader.releaseLock();
-    if (!isClosed()) {
+    if (streamErrored) {
+      if (!isClosed()) {
+        try {
+          if (res.stream && !res.stream.closed && !res.stream.destroyed) {
+            res.stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR);
+          } else {
+            res.destroy();
+            if (res.socket && !res.socket.destroyed) res.socket.destroy();
+          }
+        } catch {
+          try {
+            res.destroy();
+          } catch {
+            // Stream already closed
+          }
+        }
+      }
+    } else if (!isClosed()) {
       try {
         res.end();
       } catch {

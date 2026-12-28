@@ -179,6 +179,7 @@ export interface NormalizedAdminResource {
   deletedAtCol: any | null;
   deletedAtHidden: boolean;
   versionCol: any | null;
+  versionHidden: boolean;
   softDelete: boolean;
   versioned: boolean;
   displayField: string;

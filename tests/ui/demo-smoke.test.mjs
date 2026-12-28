@@ -1828,6 +1828,61 @@ test('demo/: M-9..M-14 & L-7/L-9..L-12 regressions — JSONC tokenizer, header v
         assert.ok(wbRoot.textContent.includes('nulweld audit (runtime boundary)'));
         assert.equal(wbRoot.textContent.includes('nulweld/runtime-containment'), false);
         wbApp.unmount();
+
+        // L-12: Home Full-Stack Lifecycle Flow tablist ARIA semantics & keyboard navigation
+        const flowRoot = document.createElement('div');
+        document.body.appendChild(flowRoot);
+        const flowApp = appMod.createDemoApp({ mode: 'memory', initialPath: '/', stylesHref: null });
+        await flowApp.inject(ROUTER_TOKEN).isReady();
+        flowApp.mount(flowRoot);
+
+        const flowTablist = flowRoot.querySelector('.nw-flow-nodes');
+        assert.ok(flowTablist, 'Home flow tablist must exist');
+        assert.equal(flowTablist.getAttribute('role'), 'tablist');
+        const flowTabs = flowTablist.querySelectorAll('button[role="tab"]');
+        assert.ok(flowTabs.length >= 4, 'Expected multiple flow lifecycle stage tabs');
+
+        const flowPanel = () => flowRoot.querySelector('.nw-flow-inspector');
+        assert.equal(flowPanel().getAttribute('id'), 'nw-flow-panel');
+        assert.equal(flowPanel().getAttribute('role'), 'tabpanel');
+        assert.equal(flowPanel().getAttribute('aria-labelledby'), flowTabs[0].getAttribute('id'));
+
+        assert.equal(flowTabs[0].getAttribute('id'), 'nw-flow-tab-ui');
+        assert.equal(flowTabs[0].getAttribute('aria-selected'), 'true');
+        assert.equal(flowTabs[0].getAttribute('aria-controls'), 'nw-flow-panel');
+        assert.equal(flowTabs[0].getAttribute('tabindex'), '0');
+        assert.equal(flowTabs[1].getAttribute('tabindex'), '-1');
+
+        // ArrowRight moves to stage 2 and moves DOM focus + roving tabindex
+        flowTabs[0].focus();
+        flowTabs[0].dispatchEvent({ type: 'keydown', key: 'ArrowRight', preventDefault() {} });
+        assert.equal(flowTabs[1].getAttribute('aria-selected'), 'true');
+        assert.equal(flowTabs[1].getAttribute('tabindex'), '0');
+        assert.equal(flowTabs[0].getAttribute('tabindex'), '-1');
+        assert.equal(document.activeElement, flowTabs[1]);
+        assert.equal(flowPanel().getAttribute('aria-labelledby'), flowTabs[1].getAttribute('id'));
+
+        // End jumps to last tab, ArrowRight wraps to first tab, ArrowLeft wraps to last tab, Home jumps to first
+        const lastIdx = flowTabs.length - 1;
+        flowTabs[1].dispatchEvent({ type: 'keydown', key: 'End', preventDefault() {} });
+        assert.equal(flowTabs[lastIdx].getAttribute('aria-selected'), 'true');
+        assert.equal(document.activeElement, flowTabs[lastIdx]);
+        assert.equal(flowPanel().getAttribute('aria-labelledby'), flowTabs[lastIdx].getAttribute('id'));
+
+        flowTabs[lastIdx].dispatchEvent({ type: 'keydown', key: 'ArrowRight', preventDefault() {} });
+        assert.equal(flowTabs[0].getAttribute('aria-selected'), 'true');
+        assert.equal(document.activeElement, flowTabs[0]);
+
+        flowTabs[0].dispatchEvent({ type: 'keydown', key: 'ArrowLeft', preventDefault() {} });
+        assert.equal(flowTabs[lastIdx].getAttribute('aria-selected'), 'true');
+        assert.equal(document.activeElement, flowTabs[lastIdx]);
+
+        flowTabs[lastIdx].dispatchEvent({ type: 'keydown', key: 'Home', preventDefault() {} });
+        assert.equal(flowTabs[0].getAttribute('aria-selected'), 'true');
+        assert.equal(document.activeElement, flowTabs[0]);
+        assert.equal(flowPanel().getAttribute('aria-labelledby'), 'nw-flow-tab-ui');
+
+        flowApp.unmount();
       } finally {
         if (prevWin === undefined) delete globalThis.window;
         else globalThis.window = prevWin;

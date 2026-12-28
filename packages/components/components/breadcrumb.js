@@ -25,6 +25,49 @@ function sanitizeHref(raw) {
 }
 
 /**
+ * Serialize a breadcrumb label (string, primitive, or VNode) deterministically for structural comparison.
+ * @param {any} val
+ * @param {number} [depth]
+ * @returns {string}
+ */
+function serializeBreadcrumbLabel(val, depth = 0) {
+  if (val === null || val === undefined || typeof val === 'boolean') return '';
+  if (typeof val === 'string' || typeof val === 'number') return String(val);
+  if (depth >= 6) return '';
+  if (Array.isArray(val)) {
+    return `[${val.map((v) => serializeBreadcrumbLabel(v, depth + 1)).join(',')}]`;
+  }
+  if (typeof val === 'object' && 'type' in val) {
+    const tag = typeof val.type === 'string' ? val.type : val.type?.name || 'fn';
+    return `${tag}:${serializeBreadcrumbLabel(val.children ?? val.props?.children, depth + 1)}`;
+  }
+  return String(val);
+}
+
+/**
+ * Compute a structural signature for breadcrumb items (count + key/id + label + href + disabled)
+ * so unrelated parent re-renders passing a fresh array reference do not collapse an expanded trail.
+ * @param {any} raw
+ * @returns {string}
+ */
+function buildBreadcrumbItemsSignature(raw) {
+  const unwrapped = unwrap(raw);
+  if (!Array.isArray(unwrapped)) return '0';
+  const list = unwrapped.filter(Boolean);
+  /** @type {string[]} */
+  const parts = [String(list.length)];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    const key = item.id !== undefined ? String(item.id) : item.key !== undefined ? String(item.key) : '';
+    const label = serializeBreadcrumbLabel(item.label);
+    const href = typeof item.href === 'string' ? item.href : '';
+    const disabled = item.disabled ? '1' : '0';
+    parts.push(`${JSON.stringify(key)}|${JSON.stringify(label)}|${JSON.stringify(href)}|${disabled}`);
+  }
+  return parts.join('\u001f');
+}
+
+/**
  * `<nc-breadcrumb>` — Accessible hierarchical breadcrumb navigation trail.
  *
  * @param {{
@@ -40,11 +83,26 @@ function sanitizeHref(raw) {
  */
 export class NcBreadcrumb extends Component {
   expanded = signal(false);
+  _lastItemsSig = '';
+
+  onInit() {
+    this._lastItemsSig = buildBreadcrumbItemsSignature((this.props || {}).items);
+  }
 
   /** @param {Record<string, { previousValue: unknown, currentValue: unknown }>} changes */
   onChanges(changes) {
-    if (changes && (changes.maxItems || changes.items)) {
+    if (!changes) return;
+    if (changes.maxItems) {
+      this._lastItemsSig = buildBreadcrumbItemsSignature((this.props || {}).items);
       this.expanded.value = false;
+      return;
+    }
+    if (changes.items) {
+      const nextSig = buildBreadcrumbItemsSignature(changes.items.currentValue);
+      if (nextSig !== this._lastItemsSig) {
+        this._lastItemsSig = nextSig;
+        this.expanded.value = false;
+      }
     }
   }
 

@@ -41,6 +41,17 @@ export class NcCheckbox extends Component {
     this.internalChecked.value = Boolean(unwrap(props.checked ?? props.defaultChecked ?? false));
   }
 
+  /** @param {Record<string, { previousValue: unknown, currentValue: unknown }>} changes */
+  onChanges(changes) {
+    if (
+      changes?.checked &&
+      changes.checked.currentValue !== undefined &&
+      !isSignalLike(changes.checked.currentValue)
+    ) {
+      this.internalChecked.value = Boolean(changes.checked.currentValue);
+    }
+  }
+
   _syncIndeterminate() {
     if (this.inputRef.current) {
       this.inputRef.current.indeterminate = this._indeterminate;

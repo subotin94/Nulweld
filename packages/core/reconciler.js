@@ -721,6 +721,52 @@ export function rerenderComponent(inst) {
 // ---------------------------------------------------------------------------
 
 /**
+ * Apply a ref entry to `inst`, setting `inst.refApplied` cleanly while guarding against
+ * already-unmounted instances, replaced refs, and throwing ref callbacks.
+ * @param {{ ref: any, value: any, inst?: any }} entry
+ */
+function applyInstanceRef(entry) {
+  const { inst, ref, value } = entry;
+  if (inst && (inst.unmounted || inst.ref !== ref)) {
+    return;
+  }
+  if (inst) {
+    inst.refApplied = true;
+  }
+  try {
+    applyRef(ref, value);
+  } catch (err) {
+    if (inst && !inst.unmounted && inst.ref === ref) {
+      inst.refApplied = false;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Flush a list of deferred ref entries with per-ref error isolation, rethrowing the first error.
+ * @param {Array<{ ref: any, value: any, inst?: any }>} list
+ */
+function flushDeferredRefs(list) {
+  /** @type {unknown} */
+  let firstError = undefined;
+  let hasError = false;
+  for (let i = 0; i < list.length; i++) {
+    try {
+      applyInstanceRef(list[i]);
+    } catch (err) {
+      if (!hasError) {
+        hasError = true;
+        firstError = err;
+      }
+    }
+  }
+  if (hasError) {
+    throw firstError;
+  }
+}
+
+/**
  * Mount a normalized VNode/text/null into an Instance (optionally inserting into DOM).
  * @param {any} item
  * @param {any} parentDom
@@ -730,7 +776,7 @@ export function rerenderComponent(inst) {
  * @param {number} depth
  * @param {any} parentInst
  * @param {boolean} [insertDom=true]
- * @param {Array<{ ref: any, value: any }> | null} [deferredRefs=null]
+ * @param {Array<{ ref: any, value: any, inst?: any }> | null} [deferredRefs=null]
  * @returns {any}
  */
 export function mountInstance(item, parentDom, anchor, context, isSvg, depth, parentInst, insertDom = true, deferredRefs = null) {
@@ -883,6 +929,7 @@ export function mountInstance(item, parentDom, anchor, context, isSvg, depth, pa
       props: item.props,
       key: item.key,
       ref: item.ref,
+      refApplied: false,
       classInstance: null,
       classEffectDisposers: [],
       initCleanup: null,
@@ -975,9 +1022,9 @@ export function mountInstance(item, parentDom, anchor, context, isSvg, depth, pa
       }
       if (item.ref) {
         if (deferredRefs) {
-          deferredRefs.push({ ref: item.ref, value: classInstance });
+          deferredRefs.push({ ref: item.ref, value: classInstance, inst });
         } else {
-          applyRef(item.ref, classInstance);
+          applyInstanceRef({ ref: item.ref, value: classInstance, inst });
         }
       }
       const effectKeys = getEffectsMeta(item.type);
@@ -1048,6 +1095,7 @@ export function mountInstance(item, parentDom, anchor, context, isSvg, depth, pa
     props: item.props,
     key: item.key,
     ref: item.ref,
+    refApplied: false,
     dom,
     children: [],
     isSvg: elemIsSvg,
@@ -1081,12 +1129,12 @@ export function mountInstance(item, parentDom, anchor, context, isSvg, depth, pa
   }
 
   if (item.ref) {
-    ownDeferredRefs.push({ ref: item.ref, value: dom });
+    ownDeferredRefs.push({ ref: item.ref, value: dom, inst });
   }
 
   if (!deferredRefs && insertDom) {
     for (let i = 0; i < ownDeferredRefs.length; i++) {
-      applyRef(ownDeferredRefs[i].ref, ownDeferredRefs[i].value);
+      applyInstanceRef(ownDeferredRefs[i]);
     }
   }
 
@@ -1126,7 +1174,8 @@ export function unmountInstance(inst, removeDom = true) {
         }
       }
     };
-    if (inst.ref) {
+    if (inst.ref && inst.refApplied) {
+      inst.refApplied = false;
       safeRun(() => applyRef(inst.ref, null));
     }
     safeRun(() => removeAllEventListeners(inst.dom));
@@ -1224,7 +1273,8 @@ export function unmountInstance(inst, removeDom = true) {
       }
     };
     if (inst.isClass && inst.classInstance) {
-      if (inst.ref) {
+      if (inst.ref && inst.refApplied) {
+        inst.refApplied = false;
         safeRun(() => applyRef(inst.ref, null));
       }
       for (let i = 0; i < inst.classEffectDisposers.length; i++) {
@@ -1284,9 +1334,10 @@ export function unmountInstance(inst, removeDom = true) {
  * @param {boolean} isSvg
  * @param {number} depth
  * @param {any} parentInst
+ * @param {Array<{ ref: any, value: any, inst?: any }> | null} [deferredRefs=null]
  * @returns {any[]}
  */
-function patchChildren(oldChildren, newVNodes, parentDom, afterAnchor, context, isSvg, depth, parentInst) {
+function patchChildren(oldChildren, newVNodes, parentDom, afterAnchor, context, isSvg, depth, parentInst, deferredRefs = null) {
   const oldLen = oldChildren.length;
   const newLen = newVNodes.length;
 
@@ -1313,7 +1364,7 @@ function patchChildren(oldChildren, newVNodes, parentDom, afterAnchor, context, 
   if (oldLen === 0) {
     const next = new Array(newLen);
     for (let i = 0; i < newLen; i++) {
-      next[i] = mountInstance(newVNodes[i], parentDom, afterAnchor, context, isSvg, depth, parentInst, true);
+      next[i] = mountInstance(newVNodes[i], parentDom, afterAnchor, context, isSvg, depth, parentInst, true, deferredRefs);
     }
     return next;
   }
@@ -1343,8 +1394,8 @@ function patchChildren(oldChildren, newVNodes, parentDom, afterAnchor, context, 
   const sourceIndices = new Array(newLen).fill(-1);
   /** @type {any[]} */
   const toUnmount = [];
-  /** @type {Array<{ ref: any, value: any }>} */
-  const deferredRefs = [];
+  /** @type {Array<{ ref: any, value: any, inst?: any }>} */
+  const ownDeferredRefs = deferredRefs || [];
 
   let unkeyedCursor = 0;
 
@@ -1398,6 +1449,7 @@ function patchChildren(oldChildren, newVNodes, parentDom, afterAnchor, context, 
         isSvg,
         depth,
         parentInst,
+        ownDeferredRefs,
       );
       sourceIndices[i] = matchedIndex;
     } else {
@@ -1410,7 +1462,7 @@ function patchChildren(oldChildren, newVNodes, parentDom, afterAnchor, context, 
         depth,
         parentInst,
         false,
-        deferredRefs,
+        ownDeferredRefs,
       );
       sourceIndices[i] = -1;
     }
@@ -1458,8 +1510,10 @@ function patchChildren(oldChildren, newVNodes, parentDom, afterAnchor, context, 
     }
   }
 
-  for (let i = 0; i < deferredRefs.length; i++) {
-    safeRun(() => applyRef(deferredRefs[i].ref, deferredRefs[i].value));
+  if (!deferredRefs) {
+    for (let i = 0; i < ownDeferredRefs.length; i++) {
+      safeRun(() => applyInstanceRef(ownDeferredRefs[i]));
+    }
   }
 
   if (hasError) {
@@ -1478,9 +1532,10 @@ function patchChildren(oldChildren, newVNodes, parentDom, afterAnchor, context, 
  * @param {boolean} isSvg
  * @param {number} depth
  * @param {any} parentInst
+ * @param {Array<{ ref: any, value: any, inst?: any }> | null} [deferredRefs=null]
  * @returns {any}
  */
-function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, parentInst) {
+function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, parentInst, deferredRefs = null) {
   inst.parent = parentInst;
 
   if (inst.kind === 'empty') {
@@ -1508,6 +1563,7 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
       isSvg,
       depth,
       inst,
+      deferredRefs,
     );
     return inst;
   }
@@ -1527,7 +1583,7 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
         const targetIsSvg = String(nextTargetDom.namespaceURI || '') === SVG_NS;
         for (let i = 0; i < nextItem.children.length; i++) {
           inst.children.push(
-            mountInstance(nextItem.children[i], nextTargetDom, null, context, targetIsSvg, depth, inst, true),
+            mountInstance(nextItem.children[i], nextTargetDom, null, context, targetIsSvg, depth, inst, true, deferredRefs),
           );
         }
       }
@@ -1542,6 +1598,7 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
         targetIsSvg,
         depth,
         inst,
+        deferredRefs,
       );
     }
     return inst;
@@ -1572,17 +1629,18 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
       const oldFallback = inst.child;
       inst.child = null;
       unmountInstance(oldFallback, true);
-      mountBoundaryChildren(inst, nextItem, parentDom, anchor, context, isSvg, depth, true, null, 'update');
+      mountBoundaryChildren(inst, nextItem, parentDom, anchor, context, isSvg, depth, true, deferredRefs, 'update');
       return inst;
     }
 
     if (inst.hasError) {
       const fbVNode = resolveBoundaryFallback(inst.fallback, inst.error, inst.reset);
-      inst.child = patchInstance(inst.child, fbVNode, parentDom, anchor, context, isSvg, depth, inst);
+      inst.child = patchInstance(inst.child, fbVNode, parentDom, anchor, context, isSvg, depth, inst, deferredRefs);
       return inst;
     }
 
     const savedEffectsLen = renderState.commitEffects.length;
+    const savedDeferredLen = deferredRefs ? deferredRefs.length : 0;
     /** @type {any[]} */
     const created = [];
     boundaryTrackStack.push(created);
@@ -1594,7 +1652,7 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
       const childVNode = inst.scope
         ? inst.scope.run(() => resolveBoundaryChildVNode(nextItem))
         : resolveBoundaryChildVNode(nextItem);
-      inst.child = patchInstance(inst.child, childVNode, parentDom, anchor, context, isSvg, depth, inst);
+      inst.child = patchInstance(inst.child, childVNode, parentDom, anchor, context, isSvg, depth, inst, deferredRefs);
     } catch (err) {
       caught = true;
       caughtErr = err;
@@ -1607,6 +1665,9 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
         inst.scope.run(() => {});
       }
       renderState.commitEffects.length = savedEffectsLen;
+      if (deferredRefs) {
+        deferredRefs.length = savedDeferredLen;
+      }
       rollbackCreated(created);
       const oldChild = inst.child;
       inst.child = null;
@@ -1620,7 +1681,7 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
         untrack(() => inst.onError(caughtErr, { phase: 'update' }));
       }
       const fbVNode = resolveBoundaryFallback(inst.fallback, caughtErr, inst.reset);
-      inst.child = mountInstance(fbVNode, parentDom, anchor, context, isSvg, depth, inst, true, null);
+      inst.child = mountInstance(fbVNode, parentDom, anchor, context, isSvg, depth, inst, true, deferredRefs);
     }
 
     return inst;
@@ -1639,7 +1700,7 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
         ? h(Fragment, null, ...nextItem.children)
         : null;
     const anchor = findNextDomSibling(inst);
-    inst.child = patchInstance(inst.child, childVNode, parentDom, anchor, childContext, isSvg, depth, inst);
+    inst.child = patchInstance(inst.child, childVNode, parentDom, anchor, childContext, isSvg, depth, inst, deferredRefs);
     return inst;
   }
 
@@ -1657,11 +1718,20 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
     cancelTask(inst.pendingTask);
     inst.pendingTask = null;
 
+    /** @type {Array<{ ref: any, value: any, inst?: any }>} */
+    const ownDeferredRefs = deferredRefs || [];
+
     if (inst.isClass && inst.classInstance) {
       if (inst.ref !== nextItem.ref) {
-        if (inst.ref) applyRef(inst.ref, null);
+        if (inst.ref && inst.refApplied) {
+          inst.refApplied = false;
+          applyRef(inst.ref, null);
+        }
         inst.ref = nextItem.ref;
-        if (inst.ref) applyRef(inst.ref, inst.classInstance);
+        inst.refApplied = false;
+        if (inst.ref) {
+          ownDeferredRefs.push({ ref: inst.ref, value: inst.classInstance, inst });
+        }
       }
       updateInstanceProps(inst.classInstance, nextItem.props, inst.scope);
     }
@@ -1698,7 +1768,7 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
     }
 
     const anchor = findNextDomSibling(inst);
-    inst.child = patchInstance(inst.child, nextRendered, parentDom, anchor, context, isSvg, depth + 1, inst);
+    inst.child = patchInstance(inst.child, nextRendered, parentDom, anchor, context, isSvg, depth + 1, inst, ownDeferredRefs);
     if (inst.isClass && inst.classInstance) {
       inst.classInstance.el = getFirstDom(inst.child);
       const hasOnUpdate = hasCustomLifecycle(inst.classInstance, 'onUpdate');
@@ -1717,6 +1787,9 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
       }
     }
     queueComponentEffects(inst);
+    if (!deferredRefs && ownDeferredRefs.length > 0) {
+      flushDeferredRefs(ownDeferredRefs);
+    }
     return inst;
   }
 
@@ -1727,10 +1800,19 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
   inst.isSvg = elemIsSvg;
   inst.key = nextItem.key;
 
+  /** @type {Array<{ ref: any, value: any, inst?: any }>} */
+  const ownDeferredRefs = deferredRefs || [];
+
   if (inst.ref !== nextItem.ref) {
-    if (inst.ref) applyRef(inst.ref, null);
+    if (inst.ref && inst.refApplied) {
+      inst.refApplied = false;
+      applyRef(inst.ref, null);
+    }
     inst.ref = nextItem.ref;
-    if (inst.ref) applyRef(inst.ref, inst.dom);
+    inst.refApplied = false;
+    if (inst.ref) {
+      ownDeferredRefs.push({ ref: inst.ref, value: inst.dom, inst });
+    }
   }
 
   patchProps(inst.dom, tagLower, inst.props, nextItem.props);
@@ -1745,10 +1827,15 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
     childIsSvg,
     depth,
     inst,
+    ownDeferredRefs,
   );
 
   if (tagLower === 'select') {
     syncSelectValue(inst.dom, nextItem.props);
+  }
+
+  if (!deferredRefs && ownDeferredRefs.length > 0) {
+    flushDeferredRefs(ownDeferredRefs);
   }
 
   return inst;
@@ -1764,19 +1851,20 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
  * @param {boolean} isSvg
  * @param {number} depth
  * @param {any} parentInst
+ * @param {Array<{ ref: any, value: any, inst?: any }> | null} [deferredRefs=null]
  * @returns {any}
  */
-function patchInstance(prevInst, nextItem, parentDom, anchor, context, isSvg, depth, parentInst) {
+function patchInstance(prevInst, nextItem, parentDom, anchor, context, isSvg, depth, parentInst, deferredRefs = null) {
   if (!prevInst) {
-    return mountInstance(nextItem, parentDom, anchor, context, isSvg, depth, parentInst, true);
+    return mountInstance(nextItem, parentDom, anchor, context, isSvg, depth, parentInst, true, deferredRefs);
   }
   if (canReuse(prevInst, nextItem)) {
-    return patchMatchedInstance(prevInst, nextItem, parentDom, context, isSvg, depth, parentInst);
+    return patchMatchedInstance(prevInst, nextItem, parentDom, context, isSvg, depth, parentInst, deferredRefs);
   }
   const replaceAnchor = getFirstDom(prevInst) || anchor;
-  /** @type {Array<{ ref: any, value: any }>} */
-  const deferredRefs = [];
-  const nextInst = mountInstance(nextItem, parentDom, replaceAnchor, context, isSvg, depth, parentInst, true, deferredRefs);
+  /** @type {Array<{ ref: any, value: any, inst?: any }>} */
+  const ownDeferredRefs = deferredRefs || [];
+  const nextInst = mountInstance(nextItem, parentDom, replaceAnchor, context, isSvg, depth, parentInst, true, ownDeferredRefs);
   /** @type {unknown} */
   let firstError = undefined;
   let hasError = false;
@@ -1786,13 +1874,15 @@ function patchInstance(prevInst, nextItem, parentDom, anchor, context, isSvg, de
     hasError = true;
     firstError = err;
   }
-  for (let i = 0; i < deferredRefs.length; i++) {
-    try {
-      applyRef(deferredRefs[i].ref, deferredRefs[i].value);
-    } catch (err) {
-      if (!hasError) {
-        hasError = true;
-        firstError = err;
+  if (!deferredRefs) {
+    for (let i = 0; i < ownDeferredRefs.length; i++) {
+      try {
+        applyInstanceRef(ownDeferredRefs[i]);
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
       }
     }
   }

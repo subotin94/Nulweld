@@ -18,6 +18,13 @@ import {
   NcLayout,
   NcAccordion,
   NcProgressBar,
+  NcCheckbox,
+  NcSlider,
+  NcDatepicker,
+  NcAutocomplete,
+  NcFileUpload,
+  NcTabs,
+  NcTree,
   createDialogService,
 } from '../../packages/components/index.js';
 import { withMockDOM } from './_mock-dom.mjs';
@@ -592,5 +599,443 @@ test('UI workbench fixes: NcToggle aria-label, NcLayout embedded, NcAccordion mu
     mult.value = false;
     assert.equal(countExpanded(), 1, 'Switching multiple -> false must immediately trim to 1 open panel');
     render(null, host);
+  });
+});
+
+test('M-31 regression: non-signal prop updates sync internal state across all 7 form/nav/tree components while preserving uncontrolled edits', async () => {
+  await withMockDOM(async ({ document }) => {
+    const prevWin = globalThis.window;
+    globalThis.window = /** @type {any} */ ({
+      innerHeight: 800,
+      innerWidth: 1280,
+      addEventListener() {},
+      removeEventListener() {},
+    });
+    try {
+      // 1. NcCheckbox: plain checked prop updates without onChange, preserves local toggle when prop unchanged
+      {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const checkedProp = signal(false);
+        const unrelated = signal(0);
+        render(
+          h(() => h(NcCheckbox, { checked: checkedProp.value, label: `Box ${unrelated.value}` })),
+          host,
+        );
+        const input = () => host.querySelector('input[type="checkbox"]');
+        assert.equal(input().checked, false);
+
+        // User toggles locally (uncontrolled-with-initial-value)
+        input().checked = true;
+        input().dispatchEvent({ type: 'change', target: input() });
+        assert.equal(input().checked, true);
+
+        // Unrelated parent re-render with identical checked=false must preserve local edit
+        unrelated.value = 1;
+        assert.equal(input().checked, true, 'Unrelated re-render must preserve uncontrolled checkbox state');
+
+        // Actual prop change (false -> true -> false) syncs internalChecked
+        checkedProp.value = true;
+        assert.equal(input().checked, true);
+        checkedProp.value = false;
+        assert.equal(input().checked, false, 'NcCheckbox must sync when plain checked prop changes');
+        render(null, host);
+      }
+
+      // 2. NcSlider: plain value prop updates without onChange/onInput, preserves local drag when prop unchanged
+      {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const valProp = signal(20);
+        const unrelated = signal(0);
+        render(
+          h(() => h(NcSlider, { value: valProp.value, min: 0, max: 100, unit: `${unrelated.value}%` })),
+          host,
+        );
+        const input = () => host.querySelector('input[type="range"]');
+        assert.equal(input().getAttribute('aria-valuenow'), '20');
+
+        // User drags slider locally
+        input().value = '55';
+        input().dispatchEvent({ type: 'input', target: input() });
+        assert.equal(input().getAttribute('aria-valuenow'), '55');
+
+        // Unrelated re-render preserves local value
+        unrelated.value = 1;
+        assert.equal(input().getAttribute('aria-valuenow'), '55');
+
+        // Plain value prop update syncs internalVal
+        valProp.value = 80;
+        assert.equal(input().getAttribute('aria-valuenow'), '80');
+        render(null, host);
+      }
+
+      // 3. NcDatepicker: plain value prop updates without onChange, preserves local pick when prop unchanged
+      {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const dateProp = signal('2026-05-10');
+        const unrelated = signal(0);
+        render(
+          h(() => h(NcDatepicker, { value: dateProp.value, placeholder: `Pick ${unrelated.value}` })),
+          host,
+        );
+        const input = () => host.querySelector('input.nc-datepicker-trigger-input');
+        assert.equal(input().value, '2026-05-10');
+
+        // User types & commits a different date locally
+        input().value = '2026-05-22';
+        input().dispatchEvent({ type: 'input', target: input() });
+        input().dispatchEvent({ type: 'keydown', key: 'Enter', target: input() });
+        assert.equal(input().value, '2026-05-22');
+
+        // Unrelated re-render keeps local value
+        unrelated.value = 1;
+        assert.equal(input().value, '2026-05-22');
+
+        // Plain value prop change syncs internalDate (and null clears it)
+        dateProp.value = '2026-08-15';
+        assert.equal(input().value, '2026-08-15');
+        dateProp.value = null;
+        assert.equal(input().value, '');
+        render(null, host);
+      }
+
+      // 4. NcAutocomplete: plain value prop updates without onChange/onInput + controlled typing still intact
+      {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const acProp = signal('core');
+        const unrelated = signal(0);
+        const options = [
+          { value: 'core', label: '@nulweld/web' },
+          { value: 'orm', label: '@nulweld/orm' },
+        ];
+        render(
+          h(() => h(NcAutocomplete, { value: acProp.value, options, placeholder: `P${unrelated.value}` })),
+          host,
+        );
+        const input = () => host.querySelector('input.nc-input');
+        assert.equal(input().value, '@nulweld/web');
+
+        // User types locally without onChange
+        input().value = 'custom';
+        input().dispatchEvent({ type: 'input', target: input() });
+        assert.equal(input().value, 'custom');
+
+        // Unrelated re-render keeps local typed text
+        unrelated.value = 1;
+        assert.equal(input().value, 'custom');
+
+        // Plain value prop update syncs internalText
+        acProp.value = 'orm';
+        assert.equal(input().value, '@nulweld/orm');
+        render(null, host);
+
+        // Controlled mode with onInput must keep raw typed text matching an option value
+        const ctrlVal = signal('');
+        render(
+          h(() =>
+            h(NcAutocomplete, {
+              value: ctrlVal.value,
+              options,
+              onInput: (q) => {
+                ctrlVal.value = q;
+              },
+            }),
+          ),
+          host,
+        );
+        input().value = 'core';
+        input().dispatchEvent({ type: 'input', target: input() });
+        assert.equal(input().value, 'core', 'Controlled NcAutocomplete must not overwrite typed text while typing');
+        render(null, host);
+      }
+
+      // 5. NcFileUpload: plain files prop updates without onChange, preserves local removal when prop unchanged
+      {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const initialList = [{ id: 'f1', name: 'a.pdf', size: 100 }];
+        const filesProp = signal(initialList);
+        const unrelated = signal(0);
+        render(
+          h(() => h(NcFileUpload, { files: filesProp.value, hint: `H${unrelated.value}` })),
+          host,
+        );
+        assert.equal(host.querySelectorAll('.nc-file-upload-item').length, 1);
+
+        // Remove locally -> 0 items
+        host.querySelector('[aria-label="Remove a.pdf"]').dispatchEvent({ type: 'click' });
+        assert.equal(host.querySelectorAll('.nc-file-upload-item').length, 0);
+
+        // Unrelated re-render with SAME files reference keeps 0 items
+        unrelated.value = 1;
+        assert.equal(host.querySelectorAll('.nc-file-upload-item').length, 0);
+
+        // New files prop syncs internalFiles
+        filesProp.value = [
+          { id: 'f2', name: 'b.pdf', size: 200 },
+          { id: 'f3', name: 'c.pdf', size: 300 },
+        ];
+        assert.equal(host.querySelectorAll('.nc-file-upload-item').length, 2);
+        render(null, host);
+      }
+
+      // 6. NcTabs: plain activeId prop updates without onChange, preserves local tab click when prop unchanged
+      {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const activeProp = signal('a');
+        const unrelated = signal(0);
+        const tabs = [
+          { id: 'a', label: 'Tab A', content: 'Panel A' },
+          { id: 'b', label: 'Tab B', content: 'Panel B' },
+          { id: 'c', label: 'Tab C', content: 'Panel C' },
+        ];
+        render(
+          h(() => h(NcTabs, { tabs, activeId: activeProp.value, 'data-tick': String(unrelated.value) })),
+          host,
+        );
+        assert.ok(host.textContent.includes('Panel A'));
+
+        // User clicks Tab B locally
+        host.querySelectorAll('button[role="tab"]')[1].dispatchEvent({ type: 'click' });
+        assert.ok(host.textContent.includes('Panel B'));
+
+        // Unrelated re-render preserves local selection (Tab B)
+        unrelated.value = 1;
+        assert.ok(host.textContent.includes('Panel B'));
+
+        // Parent changes activeId prop (e.g. route navigation -> Tab C)
+        activeProp.value = 'c';
+        assert.ok(host.textContent.includes('Panel C'));
+        render(null, host);
+      }
+
+      // 7. NcTree: plain expandedIds / selectedIds / checkedIds props update without callbacks & preserve local state
+      {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const nodes = [
+          { id: 'root', label: 'Root', children: [{ id: 'child', label: 'Child' }] },
+          { id: 'other', label: 'Other' },
+        ];
+        const expInit = [];
+        const selInit = ['root'];
+        const chkInit = [];
+        const expProp = signal(expInit);
+        const selProp = signal(selInit);
+        const chkProp = signal(chkInit);
+        const unrelated = signal(0);
+        render(
+          h(() =>
+            h(NcTree, {
+              nodes,
+              checkable: true,
+              expandedIds: expProp.value,
+              selectedIds: selProp.value,
+              checkedIds: chkProp.value,
+              ariaLabel: `Tree ${unrelated.value}`,
+            }),
+          ),
+          host,
+        );
+        assert.equal(host.querySelector('[data-tree-node-id="child"]'), null);
+        assert.equal(host.querySelector('[data-tree-node-id="root"]').getAttribute('aria-selected'), 'true');
+
+        // Local click selects 'other'
+        host
+          .querySelector('[data-tree-node-id="other"]')
+          .querySelector('.nc-tree-node-row')
+          .dispatchEvent({ type: 'click' });
+        assert.equal(host.querySelector('[data-tree-node-id="other"]').getAttribute('aria-selected'), 'true');
+
+        // Unrelated re-render preserves local selection
+        unrelated.value = 1;
+        assert.equal(host.querySelector('[data-tree-node-id="other"]').getAttribute('aria-selected'), 'true');
+
+        // Plain prop updates sync expandedIds, selectedIds, checkedIds
+        expProp.value = ['root'];
+        selProp.value = ['child'];
+        chkProp.value = ['child'];
+        const childRow = host.querySelector('[data-tree-node-id="child"]');
+        assert.ok(childRow, 'NcTree must expand when expandedIds prop updates');
+        assert.equal(childRow.getAttribute('aria-selected'), 'true', 'NcTree must update selection when selectedIds prop updates');
+        assert.equal(childRow.getAttribute('aria-checked'), 'true', 'NcTree must update check state when checkedIds prop updates');
+        render(null, host);
+      }
+    } finally {
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+    }
+  });
+});
+
+test('M-32 & M-33 regressions: NcBreadcrumb stays expanded across fresh identical array refs; NcPopover disables VNode triggers & restores focus on Escape', async () => {
+  await withMockDOM(async ({ document }) => {
+    const prevWin = globalThis.window;
+    globalThis.window = /** @type {any} */ ({
+      innerHeight: 800,
+      innerWidth: 1280,
+      addEventListener() {},
+      removeEventListener() {},
+    });
+    try {
+      // M-32: NcBreadcrumb must NOT collapse an expanded trail on unrelated parent re-render passing fresh array ref
+      {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const tick = signal(0);
+        const currentLeaf = signal('ORD-42');
+        render(
+          h(() =>
+            h(NcBreadcrumb, {
+              maxItems: 3,
+              'data-tick': String(tick.value),
+              items: [
+                { id: 'home', label: 'Home', href: '/' },
+                { id: 'ws', label: 'Workspace', href: '/ws' },
+                { id: 'orders', label: 'Orders', href: '/ws/orders' },
+                { id: 'leaf', label: currentLeaf.value },
+              ],
+            }),
+          ),
+          host,
+        );
+
+        const ellipsis = host.querySelector('.nc-breadcrumb-ellipsis');
+        assert.ok(ellipsis, 'Breadcrumb should start collapsed');
+        ellipsis.dispatchEvent({ type: 'click' });
+        assert.equal(host.querySelector('.nc-breadcrumb-ellipsis'), null, 'Trail should now be expanded');
+
+        // Trigger unrelated parent re-render (new array + new item object refs, same structural signature)
+        tick.value = 1;
+        assert.equal(
+          host.querySelector('.nc-breadcrumb-ellipsis'),
+          null,
+          'Unrelated re-render with fresh array ref must NOT collapse expanded breadcrumb',
+        );
+
+        // Changing actual item content (label) must re-collapse
+        currentLeaf.value = 'ORD-99';
+        assert.ok(
+          host.querySelector('.nc-breadcrumb-ellipsis'),
+          'Changing breadcrumb item structural signature must re-collapse trail',
+        );
+        render(null, host);
+      }
+
+      // M-33a: NcPopover propagates disabled/aria-disabled to cloned VNode triggers and guards onClick
+      {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        let nativeTriggerClicks = 0;
+        let customTriggerClicks = 0;
+        let hoverTriggerClicks = 0;
+
+        render(
+          h('div', null,
+            h(NcPopover, {
+              disabled: true,
+              trigger: h('button', { type: 'button', class: 'btn-trig', onClick: () => nativeTriggerClicks++ }, 'Open'),
+              content: 'Should not open',
+            }),
+            h(NcPopover, {
+              disabled: true,
+              trigger: h('span', { role: 'button', class: 'span-trig', onClick: () => customTriggerClicks++ }, 'Span'),
+              content: 'Should not open',
+            }),
+            h(NcPopover, {
+              disabled: true,
+              triggerMode: 'hover',
+              trigger: h('span', { role: 'button', class: 'hover-trig', onClick: () => hoverTriggerClicks++ }, 'Hover'),
+              content: 'Should not open',
+            }),
+          ),
+          host,
+        );
+
+        const btnTrig = host.querySelector('.btn-trig');
+        assert.equal(btnTrig.disabled, true, 'Disabled NcPopover must set disabled on cloned button trigger');
+        assert.equal(btnTrig.getAttribute('aria-disabled'), 'true');
+        btnTrig.dispatchEvent({ type: 'click' });
+        assert.equal(nativeTriggerClicks, 0);
+
+        const spanTrig = host.querySelector('.span-trig');
+        assert.equal(spanTrig.getAttribute('aria-disabled'), 'true');
+        spanTrig.dispatchEvent({ type: 'click' });
+        assert.equal(customTriggerClicks, 0, 'Disabled NcPopover must guard cloned trigger onClick even on non-native elements');
+
+        const hoverTrig = host.querySelector('.hover-trig');
+        assert.equal(hoverTrig.getAttribute('aria-disabled'), 'true');
+        hoverTrig.dispatchEvent({ type: 'click' });
+        assert.equal(hoverTriggerClicks, 0, 'Disabled hover NcPopover must not invoke trigger onClick');
+        assert.equal(host.querySelector('.nc-popover-panel'), null);
+        render(null, host);
+      }
+
+      // M-33b: NcPopover restores focus to trigger on Escape when focus is inside the popover panel (and not when outside)
+      {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const outsideBtn = document.createElement('button');
+        document.body.appendChild(outsideBtn);
+
+        render(
+          h(NcPopover, {
+            title: 'Actions',
+            trigger: h('button', { type: 'button', class: 'esc-trig' }, 'Menu'),
+            content: ({ close }) => h('button', { type: 'button', class: 'esc-inner', onClick: close }, 'Inner'),
+          }),
+          host,
+        );
+
+        const trig = host.querySelector('.esc-trig');
+        trig.dispatchEvent({ type: 'click' });
+        const innerBtn = host.querySelector('.esc-inner');
+        assert.ok(innerBtn);
+        innerBtn.focus();
+        assert.equal(document.activeElement, innerBtn);
+
+        document.dispatchEvent({ type: 'keydown', key: 'Escape' });
+        assert.equal(host.querySelector('.nc-popover-panel'), null);
+        assert.equal(
+          document.activeElement,
+          trig,
+          'Closing NcPopover via Escape while focus is inside panel must restore focus to trigger',
+        );
+
+        // When focus is outside panel, Escape closes popover without stealing focus from unrelated element
+        trig.dispatchEvent({ type: 'click' });
+        assert.ok(host.querySelector('.nc-popover-panel'));
+        outsideBtn.focus();
+        assert.equal(document.activeElement, outsideBtn);
+        document.dispatchEvent({ type: 'keydown', key: 'Escape' });
+        assert.equal(host.querySelector('.nc-popover-panel'), null);
+        assert.equal(document.activeElement, outsideBtn, 'Escape must not steal focus when activeElement was outside panel');
+        render(null, host);
+
+        // Also verify plain string trigger (fallback <button>) restores focus on Escape
+        render(
+          h(NcPopover, {
+            trigger: 'Plain Trigger',
+            content: h('button', { type: 'button', class: 'plain-inner' }, 'Action'),
+          }),
+          host,
+        );
+        const fallbackBtn = host.querySelector('nc-popover').querySelector('button');
+        assert.ok(fallbackBtn);
+        fallbackBtn.dispatchEvent({ type: 'click' });
+        const plainInner = host.querySelector('.plain-inner');
+        plainInner.focus();
+        document.dispatchEvent({ type: 'keydown', key: 'Escape' });
+        assert.equal(document.activeElement, fallbackBtn);
+        render(null, host);
+      }
+    } finally {
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+    }
   });
 });

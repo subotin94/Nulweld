@@ -117,6 +117,16 @@ function formatDefaultClause(colDef, dialect) {
     if (Number.isNaN(v.getTime())) {
       throw new RangeError('Invalid Date default value');
     }
+    if (dialect.name === 'mysql') {
+      const colKind = String(colDef.kind ?? colDef.type ?? '').toLowerCase();
+      const nativeType = String(colDef.nativeType ?? '').trim().toUpperCase();
+      const isDateOnly = nativeType
+        ? /^DATE\b/.test(nativeType) && !/^DATETIME\b/.test(nativeType)
+        : colKind === 'date';
+      const iso = v.toISOString();
+      const mysqlDate = isDateOnly ? iso.slice(0, 10) : iso.replace('T', ' ').replace('Z', '');
+      return `DEFAULT '${escapeDefaultString(mysqlDate, dialect)}'`;
+    }
     return `DEFAULT '${escapeDefaultString(v.toISOString(), dialect)}'`;
   }
   const isMysqlExprDefaultType =
@@ -713,13 +723,31 @@ export async function introspectDatabase(driver, opts = {}) {
   }
 
   if (dialect.name === 'postgres') {
-    /** @type {Array<string | null>} */
-    const targetSchemas = [null];
+    /** @type {string[]} */
+    const explicitSchemas = [];
     if (Array.isArray(opts.schemas)) {
       for (const s of opts.schemas) {
-        if (s && !targetSchemas.includes(s)) targetSchemas.push(s);
+        if (typeof s === 'string' && s.length > 0 && !explicitSchemas.includes(s)) {
+          explicitSchemas.push(s);
+        }
       }
     }
+    /** @type {string | null} */
+    let activeDefaultSchema = null;
+    if (explicitSchemas.length > 0) {
+      const schemaRes = await driver.query(`SELECT current_schema() AS schema`);
+      const row0 = schemaRes.rows?.[0];
+      const rawDefault = row0?.schema ?? row0?.current_schema ?? null;
+      if (typeof rawDefault === 'string' && rawDefault.length > 0) {
+        activeDefaultSchema = rawDefault;
+        snapshot.defaultSchema = activeDefaultSchema;
+      }
+    }
+    /** @type {Array<string | null>} */
+    const targetSchemas =
+      activeDefaultSchema && explicitSchemas.includes(activeDefaultSchema)
+        ? explicitSchemas
+        : [null, ...explicitSchemas];
 
     for (const targetSchema of targetSchemas) {
       const tablesRes = targetSchema
@@ -811,13 +839,31 @@ export async function introspectDatabase(driver, opts = {}) {
   }
 
   if (dialect.name === 'mysql') {
-    /** @type {Array<string | null>} */
-    const targetSchemas = [null];
+    /** @type {string[]} */
+    const explicitSchemas = [];
     if (Array.isArray(opts.schemas)) {
       for (const s of opts.schemas) {
-        if (s && !targetSchemas.includes(s)) targetSchemas.push(s);
+        if (typeof s === 'string' && s.length > 0 && !explicitSchemas.includes(s)) {
+          explicitSchemas.push(s);
+        }
       }
     }
+    /** @type {string | null} */
+    let activeDefaultSchema = null;
+    if (explicitSchemas.length > 0) {
+      const schemaRes = await driver.query('SELECT DATABASE() AS `schema`');
+      const row0 = schemaRes.rows?.[0];
+      const rawDefault = row0?.schema ?? row0?.SCHEMA ?? row0?.['DATABASE()'] ?? null;
+      if (typeof rawDefault === 'string' && rawDefault.length > 0) {
+        activeDefaultSchema = rawDefault;
+        snapshot.defaultSchema = activeDefaultSchema;
+      }
+    }
+    /** @type {Array<string | null>} */
+    const targetSchemas =
+      activeDefaultSchema && explicitSchemas.includes(activeDefaultSchema)
+        ? explicitSchemas
+        : [null, ...explicitSchemas];
 
     for (const targetSchema of targetSchemas) {
       const tablesRes = targetSchema
@@ -1345,14 +1391,31 @@ export function diffSnapshots(fromSnapshot, toSnapshot) {
   /** @type {Array<{ table: string, tableKey: string, schema: string | null, indexName: string, previous: any, index: any }>} */
   const indexesToAlter = [];
 
+  const defaultSchema = fromSnapshot?.defaultSchema ?? toSnapshot?.defaultSchema ?? null;
+  /** @type {Set<string>} */
+  const matchedPrevKeys = new Set();
+
   for (const [tableKey, nextTable] of Object.entries(nextTables)) {
     const tableName = nextTable.name ?? tableKey;
     const tblSchema = nextTable.schema ?? null;
-    const prevTable = Object.hasOwn(prevTables, tableKey) ? prevTables[tableKey] : null;
+    let matchedPrevKey = Object.hasOwn(prevTables, tableKey) ? tableKey : null;
+    if (!matchedPrevKey && defaultSchema) {
+      const altKey =
+        tblSchema === null
+          ? assertSafeKey(getTableSnapshotKey(tableName, defaultSchema))
+          : tblSchema === defaultSchema
+            ? assertSafeKey(tableName)
+            : null;
+      if (altKey && Object.hasOwn(prevTables, altKey) && !Object.hasOwn(nextTables, altKey)) {
+        matchedPrevKey = altKey;
+      }
+    }
+    const prevTable = matchedPrevKey ? prevTables[matchedPrevKey] : null;
     if (!prevTable) {
       tablesToCreate.push(nextTable);
       continue;
     }
+    matchedPrevKeys.add(matchedPrevKey);
 
     const prevCols = prevTable.columns ?? Object.create(null);
     const nextCols = nextTable.columns ?? Object.create(null);
@@ -1405,7 +1468,7 @@ export function diffSnapshots(fromSnapshot, toSnapshot) {
   }
 
   for (const tableKey of Object.keys(prevTables)) {
-    if (!Object.hasOwn(nextTables, tableKey)) {
+    if (!matchedPrevKeys.has(tableKey) && !Object.hasOwn(nextTables, tableKey)) {
       tablesToDrop.push(tableKey);
     }
   }
@@ -1512,7 +1575,12 @@ export async function synchronizeSchema(dataSource, options = {}) {
       set.add(columnName);
     }
     for (const [tableKey, colSet] of droppedColsByTable.entries()) {
-      const liveTbl = Object.hasOwn(liveSnapshot.tables, tableKey) ? liveSnapshot.tables[tableKey] : null;
+      const liveTbl = Object.hasOwn(liveSnapshot.tables, tableKey)
+        ? liveSnapshot.tables[tableKey]
+        : liveSnapshot.defaultSchema &&
+            Object.hasOwn(liveSnapshot.tables, getTableSnapshotKey(tableKey, liveSnapshot.defaultSchema))
+          ? liveSnapshot.tables[getTableSnapshotKey(tableKey, liveSnapshot.defaultSchema)]
+          : null;
       if (!liveTbl?.indexes) continue;
       for (const [idxName, idx] of Object.entries(liveTbl.indexes)) {
         if (droppedIdxKeys.has(`${tableKey}\0${idxName}`)) continue;

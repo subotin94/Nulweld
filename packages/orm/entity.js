@@ -1069,11 +1069,16 @@ function mergeDecoratedEntry(prev, next) {
       merged.defaultValue = prevCfg.defaultValue;
     }
     if (prevCfg.comment !== undefined && !explicit?.has('comment')) merged.comment = prevCfg.comment;
+    if (nextCfg.kind !== undefined && nextCfg.type === undefined) delete merged.type;
     return merged;
   }
   const nextCfg =
     isRelationBuilder(next) && typeof next.toConfig === 'function' ? next.toConfig() : next;
-  return { ...prevCfg, ...nextCfg };
+  const merged = { ...prevCfg, ...nextCfg };
+  if (nextCfg.type !== undefined && nextCfg.kind === undefined) {
+    merged.kind = nextCfg.type;
+  }
+  return merged;
 }
 
 /**

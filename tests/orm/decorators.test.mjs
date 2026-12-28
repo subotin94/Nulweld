@@ -451,4 +451,37 @@ describe('@nulweld/orm — TypeORM-style Decorators (End-to-End with SQLite)', (
     // Unique constraint on code is active in SQLite DDL
     await assert.rejects(() => ds.getRepository(SubDoc).save({ code: 'DOC-1', tag: 'beta', org }));
   });
+
+  it('[M-8] subclass and stacked @Column(type) overrides parent ColumnBuilder kind cleanly', () => {
+    class BaseItem {}
+    Entity('base_items')(BaseItem);
+    PrimaryGeneratedColumn('increment')(BaseItem.prototype, 'id');
+    Column(col.varchar(80).nullable())(BaseItem.prototype, 'metric');
+    Column(col.text().notNull())(BaseItem.prototype, 'priority');
+
+    class SubItem extends BaseItem {}
+    Entity('sub_items')(SubItem);
+    Column('int')(SubItem.prototype, 'metric');
+    Column({ type: 'bigint' })(SubItem.prototype, 'priority');
+
+    // Stacked on the same class (TS evaluates bottom-to-top: ColumnBuilder first, then @Column('int') above it)
+    class StackedItem {}
+    Entity('stacked_items')(StackedItem);
+    PrimaryGeneratedColumn('increment')(StackedItem.prototype, 'id');
+    Column(col.varchar(50).notNull())(StackedItem.prototype, 'rank');
+    Column('int')(StackedItem.prototype, 'rank');
+
+    const baseMeta = resolveEntityMetadata(BaseItem);
+    const subMeta = resolveEntityMetadata(SubItem);
+    const stackedMeta = resolveEntityMetadata(StackedItem);
+
+    assert.equal(baseMeta.getColumn('metric').kind, 'varchar');
+    assert.equal(baseMeta.getColumn('priority').kind, 'text');
+    assert.equal(subMeta.getColumn('metric').kind, 'int');
+    assert.equal(subMeta.getColumn('metric').nullable, true);
+    assert.equal(subMeta.getColumn('priority').kind, 'bigint');
+    assert.equal(subMeta.getColumn('priority').nullable, false);
+    assert.equal(stackedMeta.getColumn('rank').kind, 'int');
+    assert.equal(stackedMeta.getColumn('rank').nullable, false);
+  });
 });

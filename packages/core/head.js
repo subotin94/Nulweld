@@ -757,11 +757,17 @@ export function createHead(defaults = {}) {
       baseDefaults.value = next;
     },
 
-    /** Set active route head metadata (called automatically by `@nulweld/router`). @param {HeadInput | null} patch */
-    setRoute(patch) {
+    /**
+     * Set active route head metadata (called automatically by `@nulweld/router`).
+     * @param {HeadInput | null} patch
+     * @param {{ preservePage?: boolean }} [options]
+     */
+    setRoute(patch, options) {
       batch(() => {
         routePatch.value = patch || null;
-        pagePatch.value = null;
+        if (!options || !options.preservePage) {
+          pagePatch.value = null;
+        }
       });
     },
 

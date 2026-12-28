@@ -7,9 +7,15 @@ import path from 'node:path';
 import {
   extractAllModuleSpecifiers,
   extractImportSpecifiers,
+  extractRequireSpecifiers,
   rewriteImportSpecifiers,
   tokenizeJS,
 } from '../../packages/cli/lib/lexer.mjs';
+import {
+  IMPORTMAP_TAG_RE,
+  scanHtmlTags,
+  transformDevHtml,
+} from '../../packages/cli/lib/html.mjs';
 import {
   auditProject,
   buildProjectGraph,
@@ -265,5 +271,186 @@ describe('Lexer & Security Regressions (C-1, H-2, H-3)', () => {
     assert.equal(audit.ok, false);
     assert.ok(audit.violations.some((v) => v.file.endsWith('h3-asi.ts') && v.specifier === 'node:fs'));
     assert.ok(audit.violations.some((v) => v.file.endsWith('h3-node-dyn.ts') && v.specifier === 'lodash'));
+  });
+
+  it('H-12: closes rawtext <script> and <style> on HTML5 </script/>, </script foo>, </style/>, </style foo> without closing on </scriptx>', async () => {
+    const htmlScriptSlash =
+      '<!doctype html><html><head>' +
+      '<script type="application/json">{"a":1}</script/>' +
+      '<script src="https://evil.cdn/pwn.js"></script>' +
+      '</head><body></body></html>';
+    const tags1 = scanHtmlTags(htmlScriptSlash);
+    const scripts1 = tags1.filter((t) => !t.isClose && t.name === 'script');
+    assert.equal(scripts1.length, 2, 'Expected </script/> to close first script tag');
+    assert.ok(scripts1[1].rawAttrs.includes('https://evil.cdn/pwn.js'));
+
+    const htmlScriptAttr =
+      '<script type="importmap">{"imports":{"a":"/a.js"}}</script foo><script src="https://evil.cdn/x.js"></script>';
+    assert.ok(IMPORTMAP_TAG_RE.test(htmlScriptAttr), 'IMPORTMAP_TAG_RE must match </script foo>');
+    const tags2 = scanHtmlTags(htmlScriptAttr);
+    assert.equal(tags2.filter((t) => !t.isClose && t.name === 'script').length, 2);
+
+    const htmlStyleAttr =
+      '<!doctype html><html><head><style>.a{color:red}</style foo></head><body><p>ok</p></body></html>';
+    const tags3 = scanHtmlTags(htmlStyleAttr);
+    assert.ok(tags3.some((t) => t.isClose && t.name === 'head'), 'Expected </style foo> not to swallow </head>');
+    assert.ok(tags3.some((t) => t.isClose && t.name === 'body'), 'Expected </style foo> not to swallow </body>');
+    const devHtml = transformDevHtml(htmlStyleAttr, { '@nulweld/web': '/packages/core/index.js' });
+    assert.ok(devHtml.includes('__nulweld_hmr_client'), 'Expected HMR client injected before </body>');
+    assert.ok(devHtml.indexOf('__nulweld_hmr_client') < devHtml.indexOf('</body>'));
+
+    // </script/> inside style and </style/> inside script and </scriptx> must NOT close early
+    const htmlNonMatching = '<script>const s = "</scriptx>";</script><style>/* </stylex> */ .a{}</style/><b>ok</b>';
+    const tags4 = scanHtmlTags(htmlNonMatching);
+    const sc4 = tags4.find((t) => !t.isClose && t.name === 'script');
+    assert.ok(htmlNonMatching.slice(sc4.bodyStart, sc4.bodyEnd).includes('</scriptx>'));
+    const st4 = tags4.find((t) => !t.isClose && t.name === 'style');
+    assert.ok(htmlNonMatching.slice(st4.bodyStart, st4.bodyEnd).includes('</stylex>'));
+    assert.ok(tags4.some((t) => !t.isClose && t.name === 'b'));
+
+    // End-to-end auditProject catches CDN script after </script/> and </style foo>
+    const dir = makeTempDir('h12-audit-');
+    await initProject({ dir, preset: 'empty', name: 'h12ws', scope: 'h12ws', silent: true });
+    await generateProject({ generator: 'app', name: 'web', appType: 'frontend', dir, silent: true });
+    fs.writeFileSync(path.join(dir, 'apps', 'web', 'h12-bypass.html'), htmlScriptSlash, 'utf8');
+    fs.writeFileSync(
+      path.join(dir, 'apps', 'web', 'h12-style.html'),
+      '<html><head><style>.a{}</style foo><script src="https://evil.cdn/s.js"></script></head></html>',
+      'utf8',
+    );
+    const audit = auditProject({ dir, silent: true });
+    assert.equal(audit.ok, false);
+    assert.ok(
+      audit.violations.some((v) => v.file.endsWith('h12-bypass.html') && v.type === 'external_cdn_asset'),
+      'auditProject must flag CDN script after </script/>',
+    );
+    assert.ok(
+      audit.violations.some((v) => v.file.endsWith('h12-style.html') && v.type === 'external_cdn_asset'),
+      'auditProject must flag CDN script after </style foo>',
+    );
+  });
+
+  it('H-13: decodes ECMAScript Unicode identifier escapes (\\uXXXX / \\u{X...}) in tokenizeJS, extractRequireSpecifiers, and auditProject', async () => {
+    const src1 = '\\u0065val("1+1"); \\u{65}val("2"); el.inner\\u0048TML = "x";';
+    const toks1 = tokenizeJS(src1);
+    const firstEval = toks1[0];
+    assert.equal(firstEval.type, 'ident');
+    assert.equal(firstEval.value, 'eval');
+    assert.equal(firstEval.start, 0);
+    assert.equal(firstEval.end, 9);
+    assert.equal(src1.slice(firstEval.start, firstEval.end), '\\u0065val');
+
+    const secondEval = toks1.find((t) => t.type === 'ident' && t.value === 'eval' && t.start > 0);
+    assert.ok(secondEval);
+    assert.equal(src1.slice(secondEval.start, secondEval.end), '\\u{65}val');
+
+    const innerHtmlTok = toks1.find((t) => t.type === 'ident' && t.value === 'innerHTML');
+    assert.ok(innerHtmlTok);
+    assert.equal(innerHtmlTok.isPropAccess, true);
+    assert.equal(src1.slice(innerHtmlTok.start, innerHtmlTok.end), 'inner\\u0048TML');
+
+    // Escaped require & createRequire must bypass fast-path bailout
+    assert.deepEqual(
+      extractRequireSpecifiers('\\u0072equire("node:fs");').map((s) => s.specifier),
+      ['node:fs'],
+    );
+    assert.deepEqual(
+      extractRequireSpecifiers('create\\u0052equire(import.meta.url)("node:path");').map((s) => s.specifier),
+      ['node:path'],
+    );
+    assert.deepEqual(
+      extractAllModuleSpecifiers('\\u{72}equire("node:crypto");').map((s) => s.specifier),
+      ['node:crypto'],
+    );
+
+    // Invalid escape for identifier start (\u0020 space, \u0030 digit) must NOT decode as ident
+    const invalidStart = tokenizeJS('\\u0020foo; \\u0030bar;');
+    assert.equal(invalidStart[0].type, 'punct');
+    assert.equal(invalidStart[0].value, '\\');
+
+    // End-to-end auditProject must catch every escaped security sink & escaped require
+    const dir = makeTempDir('h13-audit-');
+    await initProject({ dir, preset: 'empty', name: 'h13ws', scope: 'h13ws', silent: true });
+    await generateProject({ generator: 'app', name: 'web', appType: 'frontend', dir, silent: true });
+    fs.writeFileSync(
+      path.join(dir, 'apps', 'web', 'h13-escapes.ts'),
+      [
+        '\\u0065val("1+1");',
+        '\\u{65}val("2+2");',
+        'const fn = new \\u0046unction("return 1");',
+        'export function set(el: any) { el.inner\\u0048TML = "<b>x</b>"; }',
+        'export const m = process.get\\u0042uiltinModule("node:fs");',
+        'export const r1 = \\u0072equire("node:fs");',
+        'export const r2 = create\\u0052equire(import.meta.url)("node:path");',
+        'export { fn };',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const audit = auditProject({ dir, silent: true });
+    assert.equal(audit.ok, false);
+    const h13Violations = audit.violations.filter((v) => v.file.endsWith('h13-escapes.ts'));
+    assert.ok(h13Violations.some((v) => /eval/i.test(v.message)), 'Must flag \\u0065val / \\u{65}val');
+    assert.ok(h13Violations.some((v) => /Function/i.test(v.message)), 'Must flag new \\u0046unction');
+    assert.ok(h13Violations.some((v) => /innerHTML/i.test(v.message)), 'Must flag .inner\\u0048TML');
+    assert.ok(h13Violations.some((v) => /getBuiltinModule/i.test(v.message)), 'Must flag .get\\u0042uiltinModule');
+    assert.ok(h13Violations.some((v) => v.specifier === 'node:fs'), 'Must flag \\u0072equire("node:fs")');
+    assert.ok(h13Violations.some((v) => v.specifier === 'node:path'), 'Must flag create\\u0052equire(...)("node:path")');
+  });
+
+  it('H-14: disambiguates statement-level `:` (labels, case, default) from expression-level `:` (objects, ternaries) for regex vs division', async () => {
+    // 1. Statement-level label block followed by regex literal containing `\/`
+    const lblSrc = 'lbl: { break lbl; }\n/a\\//.test("a/"); eval("pwn"); import("node:fs");';
+    const lblToks = tokenizeJS(lblSrc);
+    assert.ok(lblToks.some((t) => t.type === 'regex'), 'Expected /a\\// after labeled block to lex as regex');
+    assert.ok(lblToks.some((t) => t.type === 'ident' && t.value === 'eval'), 'Expected eval after regex to remain visible');
+    assert.deepEqual(
+      extractImportSpecifiers(lblSrc).map((s) => s.specifier),
+      ['node:fs'],
+    );
+
+    // 2. switch case & default blocks (including ternary inside case expression!) followed by regex
+    const switchSrc = [
+      'switch (x) {',
+      '  case 1: { break; }',
+      '  /a\\//.test("a/"); import("node:fs");',
+      '  case cond ? 1 : 2: { break; }',
+      '  /b\\//.test("b/"); import("node:path");',
+      '  default: { break; }',
+      '  /c\\//.test("c/"); import("node:os");',
+      '}',
+    ].join('\n');
+    const switchToks = tokenizeJS(switchSrc);
+    assert.equal(switchToks.filter((t) => t.type === 'regex').length, 3, 'All 3 regexes after case/default blocks must lex as regex');
+    assert.deepEqual(
+      extractImportSpecifiers(switchSrc).map((s) => s.specifier),
+      ['node:fs', 'node:path', 'node:os'],
+    );
+
+    // 3. Expression-level `:` (object properties & ternaries) MUST treat `/` after `}` as division, NOT regex!
+    const exprObjSrc = 'const a = { a: { b: 1 } } / 2; /* ok */ const c = 1 / 2; import("node:url");';
+    const exprObjToks = tokenizeJS(exprObjSrc);
+    assert.equal(exprObjToks.filter((t) => t.type === 'regex').length, 0, 'Object literal { a: { b: 1 } } / 2 must lex `/` as division');
+    assert.deepEqual(
+      extractImportSpecifiers(exprObjSrc).map((s) => s.specifier),
+      ['node:url'],
+    );
+
+    const exprTernarySrc = 'const r = c ? x : { b: 1 } / 2 / 3; const r2 = c ? { a: 1 } : { b: 1 } / 2 / 3; import("node:http");';
+    const exprTernaryToks = tokenizeJS(exprTernarySrc);
+    assert.equal(exprTernaryToks.filter((t) => t.type === 'regex').length, 0, 'Ternary `c ? x : { b: 1 } / 2` must lex `/` as division');
+    assert.deepEqual(
+      extractImportSpecifiers(exprTernarySrc).map((s) => s.specifier),
+      ['node:http'],
+    );
+
+    // 4. End-to-end auditProject must catch eval + node:fs hidden after labeled/case/default block regex
+    const dir = makeTempDir('h14-audit-');
+    await initProject({ dir, preset: 'empty', name: 'h14ws', scope: 'h14ws', silent: true });
+    await generateProject({ generator: 'app', name: 'web', appType: 'frontend', dir, silent: true });
+    fs.writeFileSync(path.join(dir, 'apps', 'web', 'h14-label.ts'), lblSrc + '\n', 'utf8');
+    const audit = auditProject({ dir, silent: true });
+    assert.equal(audit.ok, false);
+    assert.ok(audit.violations.some((v) => v.file.endsWith('h14-label.ts') && v.specifier === 'node:fs'));
+    assert.ok(audit.violations.some((v) => v.file.endsWith('h14-label.ts') && /eval/i.test(v.message)));
   });
 });

@@ -277,10 +277,15 @@ async function executeTarget({
       if (!clientProj) {
         throw new Error(`Referenced clientProject "${opts.clientProject}" does not exist in workspace.`);
       }
+      const minify =
+        opts.minify !== undefined
+          ? Boolean(opts.minify)
+          : Boolean(clientProj.targets?.build?.options?.minify);
       const res = await buildProject({
         dir: clientProj.rootDir,
         out,
         api: entry,
+        minify,
         workspaceRoot: workspace.rootDir,
         silent: true,
       });

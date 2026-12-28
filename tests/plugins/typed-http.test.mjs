@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -507,5 +508,91 @@ describe('@nulweld/http — createTypedClient() typed full-stack RPC client', ()
     assert.equal(Object.keys(manifestClient.$routes).includes('__proto__'), false);
     assert.equal(Object.keys(manifestClient.$routes).includes('constructor'), false);
     assert.deepEqual(Object.keys(manifestClient.$routes.orders), ['list']);
+  });
+
+  it('rejects path traversal & query/wildcard injection in convention mode (H-2) and allows Headers on RouteDescriptorInput (L-1)', async () => {
+    const seen = [];
+    const mockFetch = async (url, init) => {
+      seen.push({ url, method: init.method, headers: init.headers });
+      return makeJsonResponse({ ok: true });
+    };
+
+    const api = createTypedClient({
+      baseUrl: 'https://api.example.com/api/v1',
+      headers: { Authorization: 'Bearer secret-token' },
+      fetch: mockFetch,
+    });
+
+    // 1. Resource / action dot-segment traversal, separators, wildcards, query/hash, controls
+    assert.throws(() => api['orders']['..']['..']['admin'].list(), /Invalid convention route/i);
+    assert.throws(() => api['orders']['.'].list(), /Invalid convention route/i);
+    assert.throws(() => api['orders']['..'](), /Invalid convention route/i);
+    assert.throws(() => api['orders']['.'](), /Invalid convention route/i);
+    assert.throws(() => api['orders']['a/b'].list(), /Invalid convention route/i);
+    assert.throws(() => api['orders']['a\\b'].list(), /Invalid convention route/i);
+    assert.throws(() => api['orders']['admin?role=superadmin'].list(), /Invalid convention route/i);
+    assert.throws(() => api['orders']['a#frag'].list(), /Invalid convention route/i);
+    assert.throws(() => api['orders']['*wild'].list(), /Invalid convention route/i);
+    assert.throws(() => api['orders']['\x00bad'].list(), /Invalid convention route/i);
+    assert.throws(() => api[''].list(), /Invalid convention route/i);
+
+    // 2. Malicious params keys injecting path traversal, query params, regex constraints, or controls
+    const badParamKeys = [
+      'x?/../../../admin/secret?role=superadmin',
+      '..',
+      '.',
+      '',
+      'a/b',
+      'a\\b',
+      'a:b',
+      'a?b',
+      'a*b',
+      'id(foo)',
+      'id#frag',
+      'id\r\nx',
+    ];
+    for (const badKey of badParamKeys) {
+      assert.throws(
+        () => api.orders.get({ params: { [badKey]: '1' } }),
+        /Invalid convention route parameter key/i,
+        `must reject convention param key ${JSON.stringify(badKey)}`,
+      );
+    }
+
+    assert.equal(seen.length, 0, 'rejected convention calls must never invoke fetch');
+
+    // Valid convention calls still succeed
+    await api.orders.get({ params: { id: 'ord-42' } });
+    await api.orders.exportCsv({ params: { year: '2026' } });
+    assert.deepEqual(
+      seen.map((c) => `${c.method} ${c.url}`),
+      [
+        'GET https://api.example.com/api/v1/orders/ord-42',
+        'GET https://api.example.com/api/v1/orders/exportCsv/2026',
+      ],
+    );
+
+    // 3. L-1: RouteDescriptorInput.headers accepts Headers instances both at runtime and in index.d.ts
+    const hdrApi = createTypedClient({
+      baseUrl: 'https://api.example.com/api/v1',
+      fetch: mockFetch,
+      routes: {
+        orders: {
+          list: {
+            method: 'GET',
+            path: '/orders',
+            headers: new Headers({ 'X-Route-Header': 'from-headers-instance' }),
+          },
+        },
+      },
+    });
+    await hdrApi.orders.list();
+    assert.equal(seen[seen.length - 1].headers['x-route-header'], 'from-headers-instance');
+
+    const httpDts = fs.readFileSync(new URL('../../packages/http/index.d.ts', import.meta.url), 'utf8');
+    assert.match(
+      httpDts,
+      /export type RouteDescriptorInput =[\s\S]*?headers\?: Record<string, string \| undefined \| null> \| Headers;/,
+    );
   });
 });

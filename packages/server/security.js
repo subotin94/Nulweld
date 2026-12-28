@@ -10,6 +10,7 @@
  */
 
 import crypto from 'node:crypto';
+import { isProductionEnv } from './compat.js';
 import {
   BadRequestException,
   ForbiddenException,
@@ -927,6 +928,7 @@ function timingSafeEqualStrings(a, b) {
  *   requireOrigin?: boolean,
  *   trustProxy?: boolean,
  *   cookieOptions?: Record<string, any>,
+ *   bodyOptions?: Parameters<typeof parseRequestBody>[1],
  *   skip?: (ctx: any) => boolean | Promise<boolean>,
  * }} [options]
  */
@@ -941,6 +943,9 @@ export function csrf(options = {}) {
   const secret = options.secret;
   const requireOrigin = options.requireOrigin ?? (secret === undefined);
   const trustProxy = Boolean(options.trustProxy);
+  const csrfBodyOptions = options.bodyOptions && typeof options.bodyOptions === 'object'
+    ? options.bodyOptions
+    : null;
 
   if (secret !== undefined) {
     const isEmptySecret =
@@ -1051,7 +1056,7 @@ export function csrf(options = {}) {
           ctx.setCookie(cookieName, fresh, {
             httpOnly: false,
             sameSite: 'Lax',
-            secure: process.env.NODE_ENV === 'production',
+            secure: isProductionEnv(),
             path: '/',
             ...(options.cookieOptions || {}),
           });
@@ -1127,7 +1132,11 @@ export function csrf(options = {}) {
           contentType === 'multipart/form-data'
         ) {
           try {
-            ctx.body = await parseRequestBody(ctx.request);
+            const effectiveBodyOptions =
+              ctx._bodyOptions || csrfBodyOptions
+                ? { ...(ctx._bodyOptions || {}), ...(csrfBodyOptions || {}) }
+                : undefined;
+            ctx.body = await parseRequestBody(ctx.request, effectiveBodyOptions);
             ctx._bodyParsed = true;
           } catch (err) {
             if (err instanceof HttpException) {

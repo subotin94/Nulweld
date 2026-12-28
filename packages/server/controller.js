@@ -11,13 +11,12 @@ import {
   GUARDS_META,
   INTERCEPTORS_META,
   PIPES_META,
+  ROUTE_META,
   ROUTE_META_KEYS,
   extractRbacGroups,
   getMeta,
-  getMethodRouteCustomMeta,
   getOwnMeta,
   getPipelineMetadata,
-  getRouteCustomMeta,
   getRouteParamsMetadata,
   getRoutesMetadata,
   setOwnMeta,
@@ -247,9 +246,61 @@ function findBindingSchema(paramBindings, bindingType) {
 }
 
 /**
+ * Read own symbol metadata from a constructor or its prototype without walking inheritance.
+ * @param {any} cls
+ * @param {symbol} sym
+ * @returns {any}
+ */
+function getOwnCtorOrProtoMeta(cls, sym) {
+  const own = getOwnMeta(cls, sym);
+  if (own !== undefined) return own;
+  return cls?.prototype ? getOwnMeta(cls.prototype, sym) : undefined;
+}
+
+/**
+ * Read own pipeline items (guards, interceptors, pipes, filters) declared directly on `cls`
+ * (class-level when `propertyKey === undefined`, or method-level for `propertyKey`).
+ * @param {any} cls
+ * @param {symbol} sym
+ * @param {string | symbol} [propertyKey]
+ * @returns {any[]}
+ */
+function getOwnPipelineItems(cls, sym, propertyKey) {
+  const raw = getOwnCtorOrProtoMeta(cls, sym);
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return propertyKey === undefined ? raw : [];
+  }
+  if (propertyKey !== undefined) {
+    const list = raw.methods?.[propertyKey];
+    return Array.isArray(list) ? list : [];
+  }
+  return Array.isArray(raw.class) ? raw.class : [];
+}
+
+/**
+ * Read own custom route metadata declared directly on `cls`
+ * (class-level when `propertyKey === undefined`, or method-level for `propertyKey`).
+ * @param {any} cls
+ * @param {string | symbol} [propertyKey]
+ * @returns {Record<string, any>}
+ */
+function getOwnRouteMeta(cls, propertyKey) {
+  const raw = getOwnCtorOrProtoMeta(cls, ROUTE_META);
+  if (!raw || typeof raw !== 'object') return {};
+  if (propertyKey !== undefined) {
+    const m = raw.methods?.[propertyKey];
+    return m && typeof m === 'object' ? m : {};
+  }
+  return raw.classMeta && typeof raw.classMeta === 'object' ? raw.classMeta : {};
+}
+
+/**
  * Inspect guards attached to a route to extract declarative RBAC metadata (e.g.
  * `guards: [RequirePermissions('orders.read')]`, `guards: [RequireRoles('ADMIN')]`, `guards: [Public()]`).
  * Preserves each `RequireRoles` / `RequireAnyPermission` guard as a separate AND-ed constraint group.
+ * Never sets `isPublic: true` when `meta.isPublic === false` or when RBAC constraints are present
+ * without explicit `meta.isPublic === true`.
  * @param {any[]} guards
  * @param {Record<string, any>} meta
  */
@@ -259,12 +310,15 @@ function mergeGuardMetadata(guards, meta) {
   const anyPermGroups = extractRbacGroups(meta, ROUTE_META_KEYS.ANY_PERMISSIONS, ROUTE_META_KEYS.ANY_PERMISSION_GROUPS);
   const perms = Array.isArray(meta[ROUTE_META_KEYS.PERMISSIONS])
     ? [...new Set(meta[ROUTE_META_KEYS.PERMISSIONS].filter(Boolean))]
-    : [];
+    : (typeof meta[ROUTE_META_KEYS.PERMISSIONS] === 'string' && meta[ROUTE_META_KEYS.PERMISSIONS].trim()
+      ? [meta[ROUTE_META_KEYS.PERMISSIONS].trim()]
+      : []);
 
+  let hasPublicGuard = false;
   for (const g of guards) {
     if (!g) continue;
     if (g.isPublic || g[ROUTE_META_KEYS.PUBLIC]) {
-      out[ROUTE_META_KEYS.PUBLIC] = true;
+      hasPublicGuard = true;
     }
     if (Array.isArray(g.requiredRoles) && g.requiredRoles.length > 0) {
       const clean = [...new Set(g.requiredRoles.filter(Boolean))];
@@ -279,6 +333,15 @@ function mergeGuardMetadata(guards, meta) {
       const clean = [...new Set(g.requiredAnyPermissions.filter(Boolean))];
       if (clean.length > 0) anyPermGroups.push(clean);
     }
+  }
+
+  const hasRbac = roleGroups.length > 0 || perms.length > 0 || anyPermGroups.length > 0;
+  if (
+    hasPublicGuard &&
+    meta[ROUTE_META_KEYS.PUBLIC] !== false &&
+    (!hasRbac || meta[ROUTE_META_KEYS.PUBLIC] === true)
+  ) {
+    out[ROUTE_META_KEYS.PUBLIC] = true;
   }
 
   if (roleGroups.length > 0) {
@@ -345,7 +408,9 @@ function mergeClassAndMethodMeta(classLevel, methodLevel) {
     methodPerms.length > 0 ||
     methodAnyPermGroups.length > 0;
 
-  if (methodLevel[ROUTE_META_KEYS.PUBLIC] !== true && (methodLevel[ROUTE_META_KEYS.PUBLIC] === false || methodDeclaredRbac)) {
+  if (methodLevel[ROUTE_META_KEYS.PUBLIC] === false) {
+    combined[ROUTE_META_KEYS.PUBLIC] = false;
+  } else if (methodLevel[ROUTE_META_KEYS.PUBLIC] !== true && methodDeclaredRbac) {
     delete combined[ROUTE_META_KEYS.PUBLIC];
   }
   return combined;
@@ -530,20 +595,38 @@ export class RouteRegistry {
     const ctrlOptPipes = [];
     /** @type {any[]} */
     const ctrlOptFilters = [];
-    /** @type {Record<string, any>} */
-    let ctrlOptMeta = {};
     /** @type {any} */
     let ctrlOptVersion = undefined;
+    /** @type {Record<string, any>} */
+    let classLevelMeta = {};
     for (const cls of ctorChain) {
-      const ownCtrl = getOwnMeta(cls, CONTROLLER_META);
-      if (!ownCtrl || typeof ownCtrl !== 'object') continue;
-      if (Array.isArray(ownCtrl.guards)) ctrlOptGuards.push(...ownCtrl.guards);
-      if (Array.isArray(ownCtrl.interceptors)) ctrlOptInterceptors.push(...ownCtrl.interceptors);
-      if (Array.isArray(ownCtrl.pipes)) ctrlOptPipes.push(...ownCtrl.pipes);
-      if (Array.isArray(ownCtrl.filters)) ctrlOptFilters.push(...ownCtrl.filters);
-      if (ownCtrl.version !== undefined) ctrlOptVersion = ownCtrl.version;
-      if (ownCtrl.meta && typeof ownCtrl.meta === 'object') {
-        ctrlOptMeta = mergeClassAndMethodMeta(ctrlOptMeta, ownCtrl.meta);
+      const ownCtrl = getOwnCtorOrProtoMeta(cls, CONTROLLER_META);
+      const ownCtrlGuards = ownCtrl && typeof ownCtrl === 'object' && Array.isArray(ownCtrl.guards)
+        ? ownCtrl.guards
+        : [];
+      const ownCtrlMeta = ownCtrl && typeof ownCtrl === 'object' && ownCtrl.meta && typeof ownCtrl.meta === 'object'
+        ? ownCtrl.meta
+        : {};
+      if (ownCtrl && typeof ownCtrl === 'object') {
+        if (ownCtrlGuards.length > 0) ctrlOptGuards.push(...ownCtrlGuards);
+        if (Array.isArray(ownCtrl.interceptors)) ctrlOptInterceptors.push(...ownCtrl.interceptors);
+        if (Array.isArray(ownCtrl.pipes)) ctrlOptPipes.push(...ownCtrl.pipes);
+        if (Array.isArray(ownCtrl.filters)) ctrlOptFilters.push(...ownCtrl.filters);
+        if (ownCtrl.version !== undefined) ctrlOptVersion = ownCtrl.version;
+      }
+      const ownClassGuards = getOwnPipelineItems(cls, GUARDS_META);
+      const ownClassCustomMeta = getOwnRouteMeta(cls);
+      const ownAllClassGuards = [...ownCtrlGuards, ...ownClassGuards];
+      const hasCtrlMeta = Object.keys(ownCtrlMeta).length > 0;
+      const hasCustomMeta = Object.keys(ownClassCustomMeta).length > 0;
+      if (ownAllClassGuards.length > 0 || hasCtrlMeta || hasCustomMeta) {
+        const ownClassMeta = hasCtrlMeta && hasCustomMeta
+          ? mergeClassAndMethodMeta(ownCtrlMeta, ownClassCustomMeta)
+          : hasCustomMeta
+            ? ownClassCustomMeta
+            : ownCtrlMeta;
+        const clsLayer = mergeGuardMetadata(ownAllClassGuards, ownClassMeta);
+        classLevelMeta = mergeClassAndMethodMeta(classLevelMeta, clsLayer);
       }
     }
 
@@ -564,11 +647,8 @@ export class RouteRegistry {
       ...getPipelineMetadata(ControllerClass, FILTERS_META),
     ];
 
-    const classCustomMeta = getRouteCustomMeta(ControllerClass);
-
     for (const r of routesMeta) {
       const propertyKey = r.propertyKey;
-      const methodCustomMeta = getMethodRouteCustomMeta(ControllerClass, propertyKey);
       const paramBindings = getRouteParamsMetadata(ControllerClass, propertyKey);
 
       const methodGuards = getPipelineMetadata(ControllerClass, GUARDS_META, propertyKey);
@@ -581,12 +661,17 @@ export class RouteRegistry {
       const combinedPipes = [...classPipes, ...methodPipes];
       const combinedFilters = [...methodFilters, ...classFilters];
       const combinedTags = [...new Set([...(ctrlMeta.tags || []), ...(r.tags || [])])];
-      const classLevelMeta = mergeGuardMetadata(
-        classGuards,
-        mergeClassAndMethodMeta(ctrlOptMeta, classCustomMeta)
-      );
-      const methodLevelMeta = mergeGuardMetadata(methodGuards, methodCustomMeta);
-      const combinedMeta = mergeClassAndMethodMeta(classLevelMeta, methodLevelMeta);
+
+      /** @type {Record<string, any>} */
+      let combinedMeta = { ...classLevelMeta };
+      for (const cls of ctorChain) {
+        const ownMethodGuards = getOwnPipelineItems(cls, GUARDS_META, propertyKey);
+        const ownMethodCustomMeta = getOwnRouteMeta(cls, propertyKey);
+        if (ownMethodGuards.length > 0 || Object.keys(ownMethodCustomMeta).length > 0) {
+          const methodLayer = mergeGuardMetadata(ownMethodGuards, ownMethodCustomMeta);
+          combinedMeta = mergeClassAndMethodMeta(combinedMeta, methodLayer);
+        }
+      }
 
       const version = r.version ?? combinedMeta[ROUTE_META_KEYS.VERSION] ?? ctrlOptVersion ?? ctrlMeta.version;
       const versionPrefixes = resolveVersionPrefixes(version, this.versionPrefix);

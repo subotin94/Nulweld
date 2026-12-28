@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   h,
+  signal,
   createApp,
   createHead,
   setHead,
@@ -848,5 +849,113 @@ describe('@nulweld/web — createHead(), SEO Head Manager, Auto-Hydrate & render
       routerDts,
       /export type RouteHeadResolver = HeadInput \| \(\(route: RouteState\) => HeadInput \| null \| undefined\);/,
     );
+  });
+
+  it('M-4: reactively re-evaluates function route.head on signal changes, retains plugin onMount hooks across remounts, and isolates throwing onMount hooks', async () => {
+    await withMockDOM(async ({ document }) => {
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+
+      const locale = signal('en');
+      const head = createHead({
+        titleTemplate: '%s · Nulweld',
+        htmlAttrs: { 'data-app': '1' },
+      });
+      const router = createRouter({
+        mode: 'memory',
+        initialPath: '/docs',
+        fallback: () => h('div', null, 'Not Found'),
+        fallbackHead: () => ({
+          title: locale.value === 'de' ? 'Nicht gefunden' : 'Not Found',
+        }),
+        routes: [
+          {
+            path: '/docs',
+            component: () => h('main', null, 'Docs'),
+            head: () => ({
+              title: locale.value === 'de' ? 'Dokumentation' : 'Documentation',
+              description: locale.value === 'de' ? 'Leitfaden' : 'Guides',
+            }),
+          },
+          {
+            path: '/about',
+            component: () => h('main', null, 'About'),
+            head: () => ({
+              title: locale.value === 'de' ? 'Über uns' : 'About Us',
+            }),
+          },
+        ],
+      });
+
+      const app = createApp(() => h(RouterView)).use(head).use(router);
+
+      // 1. Mount & verify reactive signal updates inside route.head() on the SAME route
+      app.mount(container);
+      assert.equal(document.title, 'Documentation · Nulweld');
+      assert.equal(
+        document.head.querySelectorAll('meta').find((el) => el.getAttribute('name') === 'description')?.getAttribute('content'),
+        'Guides',
+      );
+
+      locale.value = 'de';
+      assert.equal(document.title, 'Dokumentation · Nulweld', 'function route.head must react to signal changes without navigating');
+      assert.equal(
+        document.head.querySelectorAll('meta').find((el) => el.getAttribute('name') === 'description')?.getAttribute('content'),
+        'Leitfaden',
+      );
+
+      // Reactive fallbackHead() also updates on signal change
+      await router.push('/does-not-exist');
+      assert.equal(document.title, 'Nicht gefunden · Nulweld');
+      locale.value = 'en';
+      assert.equal(document.title, 'Not Found · Nulweld');
+
+      // 2. Unmount cleans up DOM and disposes subscriptions; remount restarts BOTH head & router DOM sync effects!
+      await router.push('/docs');
+      assert.equal(document.title, 'Documentation · Nulweld');
+      app.unmount();
+      assert.equal(locale._subs.size, 0, 'unmount must dispose reactive route.head signal subscriptions');
+      assert.equal(router.current._subs.size, 0, 'unmount must dispose router head sync effect');
+      assert.equal(document.head.querySelectorAll('[data-nw-head="1"]').length, 0);
+      assert.equal(document.documentElement.getAttribute('data-app'), null);
+
+      document.title = 'Stale Title';
+      app.mount(container);
+      assert.equal(document.title, 'Documentation · Nulweld', 'createHead() DOM sync must restart after remount');
+      assert.equal(document.documentElement.getAttribute('data-app'), '1');
+
+      locale.value = 'de';
+      assert.equal(document.title, 'Dokumentation · Nulweld', 'reactive route.head must work after remount');
+
+      await router.push('/about');
+      assert.equal(document.title, 'Über uns · Nulweld', 'router navigation head sync must work after remount');
+
+      head.set({ title: 'Imperative Override' });
+      assert.equal(document.title, 'Imperative Override · Nulweld');
+
+      app.unmount();
+      assert.equal(locale._subs.size, 0);
+      assert.equal(router.current._subs.size, 0);
+
+      // 3. Per-hook error isolation in app.onMount() ensures subsequent plugin hooks (createHead/createRouter) still run
+      const isoContainer = document.createElement('div');
+      document.body.appendChild(isoContainer);
+      const isoHead = createHead({ title: 'Isolated Head' });
+      let laterHookRan = false;
+      const isoApp = createApp(() => h('div', null, 'iso'))
+        .onMount(() => {
+          throw new Error('first-onMount-boom');
+        })
+        .use(isoHead)
+        .onMount(() => {
+          laterHookRan = true;
+        });
+
+      document.title = 'Before Iso';
+      assert.throws(() => isoApp.mount(isoContainer), /first-onMount-boom/);
+      assert.equal(laterHookRan, true, 'subsequent app.onMount hooks must still run when an earlier hook throws');
+      assert.equal(document.title, 'Isolated Head', 'createHead() onMount hook must still run despite earlier throwing hook');
+      isoApp.unmount();
+    });
   });
 });

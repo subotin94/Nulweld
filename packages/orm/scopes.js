@@ -51,9 +51,12 @@ export function isScopeDisabled(scopeName, options = {}) {
  * @param {string} key
  * @param {unknown} val
  * @param {boolean} strict
+ * @param {boolean} [negated=false]
  */
-function validateScopeColumnValue(scopeName, entityMeta, key, val, strict) {
-  if (val === undefined || (strict && val === null)) {
+function validateScopeColumnValue(scopeName, entityMeta, key, val, strict, negated = false) {
+  const colDef = entityMeta.getColumn?.(key);
+  const disallowNull = strict || Boolean(colDef && !colDef.nullable);
+  if (val === undefined || (disallowNull && val === null)) {
     throw new ScopeError(
       scopeName,
       `Scope "${scopeName}" failed closed: missing value for "${key}" on entity "${entityMeta.name}".`
@@ -65,7 +68,7 @@ function validateScopeColumnValue(scopeName, entityMeta, key, val, strict) {
       return;
     }
     if (opObj.op === 'not') {
-      validateScopeColumnValue(scopeName, entityMeta, key, opObj.value, strict);
+      validateScopeColumnValue(scopeName, entityMeta, key, opObj.value, strict, !negated);
       return;
     }
     if (opObj.op === 'between') {
@@ -91,13 +94,28 @@ function validateScopeColumnValue(scopeName, entityMeta, key, val, strict) {
           `Scope "${scopeName}" failed closed: invalid list value for "${key}" on entity "${entityMeta.name}".`
         );
       }
+      if (opObj.value.length === 0 && (opObj.op === 'notIn' || negated)) {
+        throw new ScopeError(
+          scopeName,
+          `Scope "${scopeName}" failed closed: empty "${opObj.op}" list for "${key}" on entity "${entityMeta.name}" would produce an unrestricted predicate.`
+        );
+      }
       for (const elem of opObj.value) {
-        if (elem === undefined || (strict && elem === null)) {
+        if (elem === undefined || (disallowNull && elem === null)) {
           throw new ScopeError(
             scopeName,
             `Scope "${scopeName}" failed closed: missing list element for "${key}" on entity "${entityMeta.name}".`
           );
         }
+      }
+      return;
+    }
+    if (opObj.op === 'eq' || opObj.op === 'ne') {
+      if (opObj.value === undefined || (disallowNull && opObj.value === null)) {
+        throw new ScopeError(
+          scopeName,
+          `Scope "${scopeName}" failed closed: missing value in "${opObj.op}" for "${key}" on entity "${entityMeta.name}".`
+        );
       }
       return;
     }
@@ -334,7 +352,8 @@ export function inspectScopeConditionColumns(cond, entityMeta) {
       referencedColumns.add(colDef.columnName);
       const isEquality =
         !isFilterOperator(v) || (/** @type {any} */ (v).op === 'eq');
-      if (underAndOnly && isEquality && v !== null) {
+      const eqVal = isFilterOperator(v) ? /** @type {any} */ (v).value : v;
+      if (underAndOnly && isEquality && eqVal !== null && eqVal !== undefined) {
         eqColumns.add(colDef.columnName);
       } else {
         hasComplexPredicate = true;
@@ -365,6 +384,7 @@ export function applyScopeMutationHook(scopesMap, entityMeta, hookName, row, opt
     const fn = scope[hookName];
     if (typeof fn !== 'function') continue;
 
+    const prevEntries = new Map(Object.entries(current));
     let next;
     try {
       next = fn(current, entityMeta);
@@ -378,6 +398,7 @@ export function applyScopeMutationHook(scopesMap, entityMeta, hookName, row, opt
     }
 
     const failClosed = scope.failClosed !== false && !scope.builtIn;
+    const strict = scope.failClosed === 'strict';
     if (!next || typeof next !== 'object') {
       if (failClosed) {
         throw new ScopeError(
@@ -390,11 +411,14 @@ export function applyScopeMutationHook(scopesMap, entityMeta, hookName, row, opt
 
     if (failClosed) {
       for (const [k, v] of Object.entries(next)) {
-        if (v !== undefined) continue;
+        const isMissing = v === undefined || (strict && v === null);
+        if (!isMissing) continue;
         const colDef = entityMeta.getColumn?.(k);
+        const hadKey = prevEntries.has(k);
+        const prevVal = prevEntries.get(k);
         if (
-          !Object.prototype.hasOwnProperty.call(current, k) ||
-          current[k] !== undefined ||
+          !hadKey ||
+          prevVal !== v ||
           (colDef && !colDef.nullable)
         ) {
           throw new ScopeError(

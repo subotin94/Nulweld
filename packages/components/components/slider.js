@@ -39,6 +39,21 @@ export class NcSlider extends Component {
     this.internalVal.value = value !== undefined ? clamp(Number(unwrap(value)) || 0) : minNum;
   }
 
+  /** @param {Record<string, { previousValue: unknown, currentValue: unknown }>} changes */
+  onChanges(changes) {
+    if (
+      changes?.value &&
+      changes.value.currentValue !== undefined &&
+      !isSignalLike(changes.value.currentValue)
+    ) {
+      const { min = 0, max = 100 } = this.props || {};
+      const minNum = Number.isFinite(Number(min)) ? Number(min) : 0;
+      const maxNum = Number.isFinite(Number(max)) ? Number(max) : 100;
+      const clamp = (/** @type {number} */ v) => Math.min(maxNum, Math.max(minNum, v));
+      this.internalVal.value = clamp(Number(changes.value.currentValue) || 0);
+    }
+  }
+
   render() {
     const {
       value,

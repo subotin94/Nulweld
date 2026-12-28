@@ -484,7 +484,7 @@ export function createForwardRefProxy(box) {
  * @returns {'SINGLETON' | 'TRANSIENT' | 'REQUEST'}
  */
 export function getClassScope(target) {
-  const meta = getOwnMeta(target, INJECTABLE_META);
+  const meta = getMeta(target, INJECTABLE_META);
   if (meta && (meta.scope === Scope.SINGLETON || meta.scope === Scope.TRANSIENT || meta.scope === Scope.REQUEST)) {
     return meta.scope;
   }

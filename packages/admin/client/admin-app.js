@@ -15,6 +15,30 @@ const THEME_STORAGE_KEY = 'nulweld-admin-theme';
 const extensionModuleCache = new Map();
 
 /**
+ * Safely read an own property from a plain map/object without falling through to `Object.prototype`
+ * (preventing string FKs like `'toString'` or `'constructor'` from colliding with inherited keys).
+ * @param {any} map
+ * @param {string} key
+ * @returns {any}
+ */
+function getOwn(map, key) {
+  return map && typeof map === 'object' && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
+}
+
+/**
+ * Safely look up a resolved relation label entry by column name and foreign-key value.
+ * @param {any} relationLabels
+ * @param {string} colName
+ * @param {any} fkVal
+ * @returns {any}
+ */
+function lookupRelationLabel(relationLabels, colName, fkVal) {
+  if (fkVal === null || fkVal === undefined) return undefined;
+  const colMap = getOwn(relationLabels, colName);
+  return getOwn(colMap, String(fkVal));
+}
+
+/**
  * Create an XSS-safe Nulweld rounded `#5BA3E6` badge SVG logo element via pure DOM APIs.
  * @param {number} [size=26]
  * @returns {SVGSVGElement | HTMLSpanElement}
@@ -1001,8 +1025,8 @@ export function mountAdminApp(rootEl, config) {
         );
         const initialRelLabel =
           initialVal !== null && initialVal !== undefined && initialVal !== ''
-            ? (state.drawer?.relationLabels?.[col.name]?.[String(initialVal)]?.label ||
-              state.listData?.relationLabels?.[col.name]?.[String(initialVal)]?.label ||
+            ? (lookupRelationLabel(state.drawer?.relationLabels, col.name, initialVal)?.label ||
+              lookupRelationLabel(state.listData?.relationLabels, col.name, initialVal)?.label ||
               String(initialVal))
             : null;
         if (initialVal !== null && initialVal !== undefined && initialVal !== '') {
@@ -1027,8 +1051,8 @@ export function mountAdminApp(rootEl, config) {
               hasCurrentSelected && relItems.some((item) => String(item[targetPk]) === String(currentSelected));
             const preservedLabel =
               hasCurrentSelected && !foundCurrent
-                ? (state.drawer?.relationLabels?.[col.name]?.[String(currentSelected)]?.label ||
-                  state.listData?.relationLabels?.[col.name]?.[String(currentSelected)]?.label ||
+                ? (lookupRelationLabel(state.drawer?.relationLabels, col.name, currentSelected)?.label ||
+                  lookupRelationLabel(state.listData?.relationLabels, col.name, currentSelected)?.label ||
                   String(currentSelected))
                 : null;
             const preservedOption =
@@ -1190,12 +1214,12 @@ export function mountAdminApp(rootEl, config) {
             }
             if (rawVal === undefined) continue;
 
-            if (rawVal === '' && col.nullable) {
+            if ((rawVal === '' || rawVal === null) && col.nullable) {
               payload[col.name] = null;
               continue;
             }
             if (col.widget === 'datetime') {
-              if (rawVal === '') {
+              if (rawVal === '' || rawVal === null) {
                 if (col.nullable) payload[col.name] = null;
                 continue;
               }
@@ -1237,7 +1261,7 @@ export function mountAdminApp(rootEl, config) {
                 }
               }
             } else if (col.kind === 'int' || col.kind === 'float') {
-              if (rawVal === '') continue;
+              if (rawVal === '' || rawVal === null) continue;
               const num = Number(rawVal);
               if (!Number.isFinite(num) || (col.kind === 'int' && !Number.isInteger(num))) {
                 const node = errorNodes.get(col.name);
@@ -1260,9 +1284,8 @@ export function mountAdminApp(rootEl, config) {
 
           if (mode === 'edit' && res.versioned && record) {
             const versionCol = (res.columns || []).find((c) => c.isVersion);
-            const versionField = versionCol ? versionCol.name : 'version';
-            if (record[versionField] !== undefined && record[versionField] !== null) {
-              payload[versionField] = record[versionField];
+            if (versionCol && record[versionCol.name] !== undefined && record[versionCol.name] !== null) {
+              payload[versionCol.name] = record[versionCol.name];
             }
           }
 
@@ -1539,8 +1562,8 @@ export function mountAdminApp(rootEl, config) {
               return td;
             }
 
-            const relLabel = data.relationLabels?.[col.name]?.[String(val)];
-            if (relLabel) {
+            const relLabel = lookupRelationLabel(data.relationLabels, col.name, val);
+            if (relLabel && typeof relLabel === 'object') {
               td.appendChild(
                 el('button', {
                   type: 'button',

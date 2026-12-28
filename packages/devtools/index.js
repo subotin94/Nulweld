@@ -13,6 +13,7 @@
 
 import {
   ModuleRef,
+  RouteRegistry,
   createToken,
   defineController,
   defineModule,
@@ -37,6 +38,7 @@ import {
   createDevToolsAssetMiddleware,
   escapeHtml,
   isUnsafeAssetPath,
+  isUnsafeTraversalPath,
   renderDevToolsHtml,
   resolveDevToolsAsset,
   safeSerializeJson,
@@ -55,6 +57,128 @@ const HTML_SECURITY_HEADERS = Object.freeze({
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'self'",
 });
 
+const PREFIX_SEGMENT_RE_SRC = '[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*';
+const ROOT_PREFIXED_CANDIDATE_RE = new RegExp(`^\\/${PREFIX_SEGMENT_RE_SRC}(?:\\/${PREFIX_SEGMENT_RE_SRC}){0,3}$`);
+const ROOT_PREFIXED_SUBPATH_RE = new RegExp(
+  `^\\/(?:${PREFIX_SEGMENT_RE_SRC}\\/){1,4}(?:api\\/manifest\\.json|assets(?:\\/.*)?|client(?:\\/.*)?)$`
+);
+
+/**
+ * Create a clean `404 Not Found` plain-text response used for runtime-disabled DevTools routes.
+ * @returns {Response}
+ */
+function createNotFoundResponse() {
+  return new Response('Not Found', {
+    status: 404,
+    headers: {
+      'content-type': 'text/plain; charset=utf-8',
+      'x-content-type-options': 'nosniff',
+    },
+  });
+}
+
+/**
+ * Create a clean `403 Forbidden` plain-text response used for path-traversal rejection.
+ * @returns {Response}
+ */
+function createForbiddenResponse() {
+  return new Response('Forbidden', {
+    status: 403,
+    headers: {
+      'content-type': 'text/plain; charset=utf-8',
+      'x-content-type-options': 'nosniff',
+    },
+  });
+}
+
+/**
+ * Check whether a normalized suffix matches one of DevTools' own sub-endpoints.
+ * @param {string} rest
+ * @returns {boolean}
+ */
+function isDevToolsSubpath(rest) {
+  return (
+    rest === '' ||
+    rest === '/' ||
+    rest === '/api/manifest.json' ||
+    rest === '/assets' ||
+    rest.startsWith('/assets/') ||
+    rest === '/client' ||
+    rest.startsWith('/client/')
+  );
+}
+
+/**
+ * Check whether a normalized pathname looks like a 1..4 segment static server `globalPrefix`
+ * (including dotted version segments like `/api/v1.0`).
+ * @param {string} rawPath
+ * @returns {boolean}
+ */
+function isRootPrefixedCandidatePath(rawPath) {
+  let pathOnly = String(rawPath || '/').split(/[?#]/, 1)[0].replace(/^https?:\/\/[^/?#]+/i, '') || '/';
+  try {
+    pathOnly = decodeURIComponent(pathOnly);
+  } catch {
+    // keep raw
+  }
+  const normPath = normalizePath(pathOnly);
+  return ROOT_PREFIXED_CANDIDATE_RE.test(normPath);
+}
+
+/**
+ * Check whether `pathname` matches any non-DevTools controller route (unprefixed or under a
+ * 1..4 segment server `globalPrefix`) so runtime-disabled DevTools never hijacks unrelated routes
+ * ending in `/${basePath}` or user routes under `globalPrefix`.
+ * @param {any} runtimeState
+ * @param {string} rawPathname
+ * @returns {boolean}
+ */
+function hasMatchingNonDevToolsRoute(runtimeState, rawPathname) {
+  const container = runtimeState?.container;
+  if (!container || !Array.isArray(container.controllerEntries)) return false;
+  const ctrlCount = container.controllerEntries.length;
+  if (!runtimeState.nonDevToolsRegistry || runtimeState.nonDevToolsCtrlCount !== ctrlCount) {
+    const reg = new RouteRegistry({
+      globalPrefix: '',
+      versionPrefix: runtimeState.versionPrefix || 'v',
+    });
+    for (const entry of container.controllerEntries) {
+      if (entry?.controllerDef?.[DEVTOOLS_INTERNAL_CONTROLLER]) continue;
+      try {
+        reg.registerController(
+          entry.controllerDef,
+          entry.instance,
+          entry.moduleNode,
+          container,
+          entry.setupResult
+        );
+      } catch {
+        // ignore individual controller errors
+      }
+    }
+    runtimeState.nonDevToolsRegistry = reg;
+    runtimeState.nonDevToolsCtrlCount = ctrlCount;
+  }
+  const router = runtimeState.nonDevToolsRegistry.router;
+  let pathOnly = String(rawPathname || '/').split(/[?#]/, 1)[0].replace(/^https?:\/\/[^/?#]+/i, '') || '/';
+  try {
+    pathOnly = decodeURIComponent(pathOnly);
+  } catch {
+    // keep raw
+  }
+  const norm = normalizePath(pathOnly);
+  const segs = norm === '/' ? [] : norm.slice(1).split('/');
+  const maxStrip = Math.min(4, segs.length);
+  for (let strip = 0; strip <= maxStrip; strip++) {
+    const candidate = strip === segs.length ? '/' : `/${segs.slice(strip).join('/')}`;
+    const m = router.match('GET', candidate);
+    if (m.matched || m.status === 405) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Check whether an incoming request pathname targets any route owned by `DevToolsModule`
  * (used to short-circuit all HTTP methods cleanly to `404 Not Found` before guards/405 dispatch
@@ -62,46 +186,50 @@ const HTML_SECURITY_HEADERS = Object.freeze({
  * @param {string} rawPath
  * @param {string} basePath
  * @param {string} [explicitGlobalPrefix='']
+ * @param {{ exactGlobalOnly?: boolean }} [opts]
  * @returns {boolean}
  */
-function matchesDevToolsMountPath(rawPath, basePath, explicitGlobalPrefix = '') {
-  const pathOnly = String(rawPath || '/').split(/[?#]/, 1)[0].replace(/^https?:\/\/[^/?#]+/i, '') || '/';
+function matchesDevToolsMountPath(rawPath, basePath, explicitGlobalPrefix = '', opts = {}) {
+  let pathOnly = String(rawPath || '/').split(/[?#]/, 1)[0].replace(/^https?:\/\/[^/?#]+/i, '') || '/';
+  try {
+    pathOnly = decodeURIComponent(pathOnly);
+  } catch {
+    // keep raw pathOnly
+  }
   const normPath = normalizePath(pathOnly);
   const normGlobal =
     explicitGlobalPrefix && explicitGlobalPrefix !== '/'
       ? normalizePath(explicitGlobalPrefix)
       : '';
+  const exactGlobalOnly = Boolean(opts?.exactGlobalOnly);
 
   if (basePath === '/') {
     if (!normGlobal) {
-      return (
-        normPath === '/' ||
-        normPath === '/api/manifest.json' ||
-        normPath === '/assets' ||
-        normPath.startsWith('/assets/') ||
-        normPath === '/client' ||
-        normPath.startsWith('/client/')
-      );
+      if (isDevToolsSubpath(normPath)) {
+        return true;
+      }
+      if (!exactGlobalOnly && ROOT_PREFIXED_SUBPATH_RE.test(normPath)) {
+        return true;
+      }
+      return false;
     }
     if (normPath === normGlobal) return true;
     if (!normPath.startsWith(`${normGlobal}/`)) return false;
-    const rest = normPath.slice(normGlobal.length);
-    return (
-      rest === '/api/manifest.json' ||
-      rest === '/assets' ||
-      rest.startsWith('/assets/') ||
-      rest === '/client' ||
-      rest.startsWith('/client/')
-    );
+    return isDevToolsSubpath(normPath.slice(normGlobal.length));
   }
 
   const effectiveBase = normGlobal ? `${normGlobal}${basePath}` : basePath;
-  if (normPath === effectiveBase || normPath.startsWith(`${effectiveBase}/`)) {
+  if (normPath === effectiveBase) {
     return true;
   }
-  if (!normGlobal) {
+  if (normPath.startsWith(`${effectiveBase}/`)) {
+    return isDevToolsSubpath(normPath.slice(effectiveBase.length));
+  }
+  if (!normGlobal && !exactGlobalOnly) {
     const escaped = basePath.slice(1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const prefixedRe = new RegExp(`^\\/(?:[A-Za-z0-9_-]+\\/){1,4}${escaped}(?:\\/.*|$)`);
+    const prefixedRe = new RegExp(
+      `^\\/(?:${PREFIX_SEGMENT_RE_SRC}\\/){1,4}${escaped}(?:\\/(?:api\\/manifest\\.json|assets(?:\\/.*)?|client(?:\\/.*)?))?$`
+    );
     if (prefixedRe.test(normPath)) {
       return true;
     }
@@ -159,7 +287,10 @@ export class DevToolsService {
   constructor(options, moduleRef = null, runtimeState = { disabled: !options?.enabled }) {
     this.options = options;
     this._moduleRef = moduleRef || inject(ModuleRef, { optional: true }) || null;
-    this._runtimeState = runtimeState;
+    this._runtimeState = /** @type {any} */ (runtimeState);
+    if (this._runtimeState && this._moduleRef?._container) {
+      this._runtimeState.container = this._moduleRef._container;
+    }
     /** @type {{ cacheKey: string, value: { routes: any[], routeGroups: any[] } } | null} */
     this._cachedRoutes = null;
   }
@@ -169,9 +300,18 @@ export class DevToolsService {
    * (catches late `.env` loads or `NODE_ENV` changes after `forRoot()` was called).
    */
   onModuleInit() {
+    if (this._runtimeState && this._moduleRef?._container) {
+      this._runtimeState.container = this._moduleRef._container;
+    }
     if (!this.options.explicitEnabled && isProductionEnv()) {
       this._runtimeState.disabled = true;
       this.options.enabled = false;
+      if (this._runtimeState.routeMap && typeof this._runtimeState.routeMap === 'object') {
+        for (const key of Object.keys(this._runtimeState.routeMap)) {
+          delete this._runtimeState.routeMap[key];
+        }
+        this._runtimeState.routesMounted = false;
+      }
     }
   }
 
@@ -362,7 +502,20 @@ export const DevToolsModule = {
       );
     }
 
-    const runtimeState = { disabled: false };
+    const runtimeState = {
+      disabled: false,
+      routesMounted: false,
+      /** @type {Record<string, any> | null} */
+      routeMap: null,
+      /** @type {string | null} */
+      inferredGlobalPrefix: null,
+      /** @type {any} */
+      container: null,
+      versionPrefix: normalizedOptions.versionPrefix,
+      /** @type {any} */
+      nonDevToolsRegistry: null,
+      nonDevToolsCtrlCount: -1,
+    };
     const uiGuards = protectUi ? customGuards : [];
     const uiPublic = protectUi ? isPublicRoute : true;
 
@@ -371,15 +524,27 @@ export const DevToolsModule = {
       tags: ['DevTools'],
       setup() {
         const service = inject(DevToolsService);
+        if (service.isRuntimeDisabled()) {
+          runtimeState.routesMounted = false;
+          runtimeState.routeMap = null;
+          return {};
+        }
 
-        return {
+        const routeMap = {
           portal: route.get('/', {
             summary: 'Nulweld Developer Portal UI',
             guards: uiGuards,
             public: uiPublic,
             handler: (ctx) => {
               if (service.isRuntimeDisabled()) {
-                return new Response('Not Found', { status: 404 });
+                return createNotFoundResponse();
+              }
+              const rawUrl = String(ctx?.rawUrl || ctx?.request?.url || ctx?.url?.pathname || '');
+              if (rawUrl && isUnsafeTraversalPath(rawUrl)) {
+                return createForbiddenResponse();
+              }
+              if (options.globalPrefix === undefined && runtimeState.inferredGlobalPrefix === null) {
+                runtimeState.inferredGlobalPrefix = inferGlobalPrefix(ctx, basePath, '/');
               }
               const html = service.renderHtml(ctx);
               return new Response(html, {
@@ -395,7 +560,14 @@ export const DevToolsModule = {
             public: isPublicRoute,
             handler: async (ctx) => {
               if (service.isRuntimeDisabled()) {
-                return new Response('Not Found', { status: 404 });
+                return createNotFoundResponse();
+              }
+              const rawUrl = String(ctx?.rawUrl || ctx?.request?.url || ctx?.url?.pathname || '');
+              if (rawUrl && isUnsafeTraversalPath(rawUrl)) {
+                return createForbiddenResponse();
+              }
+              if (options.globalPrefix === undefined && runtimeState.inferredGlobalPrefix === null) {
+                runtimeState.inferredGlobalPrefix = inferGlobalPrefix(ctx, basePath, '/api/manifest.json');
               }
               const manifest = await service.getManifest(ctx);
               return new Response(JSON.stringify(manifest), {
@@ -415,7 +587,10 @@ export const DevToolsModule = {
             public: uiPublic,
             handler: (ctx) => {
               if (service.isRuntimeDisabled()) {
-                return new Response('Not Found', { status: 404 });
+                return createNotFoundResponse();
+              }
+              if (options.globalPrefix === undefined && runtimeState.inferredGlobalPrefix === null) {
+                runtimeState.inferredGlobalPrefix = inferGlobalPrefix(ctx, basePath, '/assets/*filepath');
               }
               return serveDevToolsAssetResponse(ctx, String(ctx.params?.filepath || ''));
             },
@@ -427,12 +602,19 @@ export const DevToolsModule = {
             public: uiPublic,
             handler: (ctx) => {
               if (service.isRuntimeDisabled()) {
-                return new Response('Not Found', { status: 404 });
+                return createNotFoundResponse();
+              }
+              if (options.globalPrefix === undefined && runtimeState.inferredGlobalPrefix === null) {
+                runtimeState.inferredGlobalPrefix = inferGlobalPrefix(ctx, basePath, '/client/*filepath');
               }
               return serveDevToolsAssetResponse(ctx, `client/${String(ctx.params?.filepath || '')}`);
             },
           }),
         };
+
+        runtimeState.routesMounted = true;
+        runtimeState.routeMap = routeMap;
+        return routeMap;
       },
     });
 
@@ -442,30 +624,65 @@ export const DevToolsModule = {
     // Middleware strictly blocks raw traversal/unsafe paths BEFORE URL normalization collapses `..`,
     // while clean asset requests always flow through DevToolsController so global & module guards apply.
     // When runtime-disabled (e.g. late `NODE_ENV=production`), short-circuit ALL HTTP methods targeting
-    // DevTools routes directly to `404 Not Found` before guards/router 405 dispatch so no 405/401 oracle exists.
+    // DevTools routes directly to `404 Not Found` before guards/router 405 dispatch so no 405/401 oracle exists,
+    // without hijacking unrelated routes ending in `/${basePath}`.
     const innerAssetMiddleware = createDevToolsAssetMiddleware({
       basePath,
       globalPrefix: options.globalPrefix,
       rejectTraversalOnly: true,
     });
-    const assetMiddleware = (ctx, next) => {
+    const assetMiddleware = async (ctx, next) => {
       if (runtimeState.disabled || (!explicitEnabled && isProductionEnv())) {
         runtimeState.disabled = true;
+        if (!runtimeState.routesMounted) {
+          return next();
+        }
+
         const pathname = String(ctx?.url?.pathname || '');
         const rawUrl = String(ctx?.rawUrl || ctx?.request?.url || '');
-        if (
-          matchesDevToolsMountPath(pathname, basePath, options.globalPrefix || '') ||
-          (rawUrl && matchesDevToolsMountPath(rawUrl, basePath, options.globalPrefix || ''))
-        ) {
-          return new Response('Not Found', {
-            status: 404,
-            headers: {
-              'content-type': 'text/plain; charset=utf-8',
-              'x-content-type-options': 'nosniff',
-            },
-          });
+        const knownGlobalPrefix =
+          options.globalPrefix !== undefined
+            ? (options.globalPrefix && options.globalPrefix !== '/' ? normalizePath(options.globalPrefix) : '')
+            : typeof options.routeRegistry?.globalPrefix === 'string'
+              ? (options.routeRegistry.globalPrefix && options.routeRegistry.globalPrefix !== '/'
+                  ? normalizePath(options.routeRegistry.globalPrefix)
+                  : '')
+              : runtimeState.inferredGlobalPrefix;
+
+        const targetsDevTools =
+          knownGlobalPrefix !== null
+            ? (
+                matchesDevToolsMountPath(pathname, basePath, knownGlobalPrefix, { exactGlobalOnly: true }) ||
+                (rawUrl && matchesDevToolsMountPath(rawUrl, basePath, knownGlobalPrefix, { exactGlobalOnly: true }))
+              )
+            : (
+                matchesDevToolsMountPath(pathname, basePath, '', { exactGlobalOnly: true }) ||
+                (rawUrl && matchesDevToolsMountPath(rawUrl, basePath, '', { exactGlobalOnly: true })) ||
+                (!hasMatchingNonDevToolsRoute(runtimeState, pathname) &&
+                  (matchesDevToolsMountPath(pathname, basePath, '') ||
+                    (rawUrl && matchesDevToolsMountPath(rawUrl, basePath, ''))))
+              );
+
+        if (targetsDevTools) {
+          return createNotFoundResponse();
         }
-        return next();
+
+        const res = await next();
+        if (ctx?.route?.moduleName === 'DevToolsModule' && ctx?.route?.controllerName === 'DevToolsController') {
+          runtimeState.inferredGlobalPrefix = inferGlobalPrefix(ctx, basePath, ctx.route.path || '/');
+          return createNotFoundResponse();
+        }
+        if (
+          res &&
+          res.status === 405 &&
+          basePath === '/' &&
+          knownGlobalPrefix === null &&
+          !hasMatchingNonDevToolsRoute(runtimeState, pathname) &&
+          isRootPrefixedCandidatePath(pathname)
+        ) {
+          return createNotFoundResponse();
+        }
+        return res;
       }
       return innerAssetMiddleware(ctx, next);
     };

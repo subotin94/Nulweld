@@ -205,16 +205,23 @@ export class MysqlDialect {
 
   /**
    * Build MySQL `ON DUPLICATE KEY UPDATE ...` upsert clause.
+   * When `guardSql` is provided, every assignment is conditionally guarded via
+   * `IF(<guardSql>, VALUES(col), col)` so collisions on unrelated PK/unique keys
+   * outside the active scope cannot mutate protected rows.
    * @param {readonly string[]} conflictCols
    * @param {readonly string[]} [updateCols]
+   * @param {string | null} [guardSql]
    * @returns {string}
    */
-  upsertClause(conflictCols, updateCols = []) {
+  upsertClause(conflictCols, updateCols = [], guardSql = null) {
     const updates = Array.isArray(updateCols) ? updateCols : [];
     if (updates.length > 0) {
       const assignments = updates
         .map((col) => {
           const quoted = this.quoteIdent(col);
+          if (guardSql) {
+            return `${quoted} = IF(${guardSql}, VALUES(${quoted}), ${quoted})`;
+          }
           return `${quoted} = VALUES(${quoted})`;
         })
         .join(', ');

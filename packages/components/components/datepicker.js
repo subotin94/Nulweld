@@ -288,6 +288,33 @@ export class NcDatepicker extends Component {
     this.focusedDate.value = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate());
   }
 
+  /** @param {Record<string, { previousValue: unknown, currentValue: unknown }>} changes */
+  onChanges(changes) {
+    if (
+      changes?.value &&
+      changes.value.currentValue !== undefined &&
+      !isSignalLike(changes.value.currentValue)
+    ) {
+      const prev = changes.value.previousValue;
+      const next = changes.value.currentValue;
+      if (prev instanceof Date && next instanceof Date && prev.getTime() === next.getTime()) {
+        return;
+      }
+      const props = this.props || {};
+      const mode = props.mode ?? 'date';
+      const parsed = parseDateValue(next, mode);
+      batch(() => {
+        this.internalDate.value = parsed;
+        this.draftText.value = null;
+        if (parsed) {
+          this.viewYear.value = parsed.getFullYear();
+          this.viewMonth.value = parsed.getMonth();
+          this.focusedDate.value = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
+        }
+      });
+    }
+  }
+
   afterViewInit() {
     const disposeDisabled = effect(() => {
       if (this.isDisabledSignal.value && this.open.value) {

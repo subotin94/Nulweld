@@ -822,7 +822,7 @@ function matchesIfNoneMatch(ifNoneMatchHeader, currentEtag) {
  * @param {string} rawInput
  * @returns {boolean}
  */
-function isUnsafeTraversalPath(rawInput) {
+export function isUnsafeTraversalPath(rawInput) {
   if (typeof rawInput !== 'string') return true;
   const raw = extractRawPathOnly(rawInput);
 
@@ -1282,6 +1282,43 @@ function matchDevToolsAssetPrefix(pathStr, assetsPrefix, clientPrefix, prefixedA
 }
 
 /**
+ * Build raw, slash-collapsed, and non-separator segment-decoded views of a raw request pathname
+ * for prefix matching BEFORE WHATWG URL dot-segment normalization.
+ * Safely decodes percent-encoded non-separator bytes (`%61` -> `a`) while leaving `%2f`, `%5c`,
+ * `%00`, and `..` intact (never collapsing `..` or introducing `/` or `\`).
+ * @param {string} rawPathOnly
+ * @returns {string[]}
+ */
+function buildPathMatchViews(rawPathOnly) {
+  const views = [rawPathOnly];
+  const collapsed = rawPathOnly.replace(/\/{2,}/g, '/');
+  if (collapsed !== rawPathOnly) {
+    views.push(collapsed);
+  }
+  if (collapsed.includes('%')) {
+    const decoded = collapsed
+      .split('/')
+      .map((seg) => {
+        if (!seg.includes('%')) return seg;
+        return seg.replace(/(?:%(?!(?:2f|5c|00))[0-9a-f]{2})+/gi, (run) => {
+          try {
+            const dec = decodeURIComponent(run);
+            if (dec.includes('/') || dec.includes('\\') || dec.includes('\0')) return run;
+            return dec;
+          } catch {
+            return run;
+          }
+        });
+      })
+      .join('/');
+    if (decoded !== collapsed && decoded !== rawPathOnly) {
+      views.push(decoded);
+    }
+  }
+  return views;
+}
+
+/**
  * Create middleware inspecting raw unnormalized request URLs under `<basePath>/assets/*`
  * and `<basePath>/client/*` BEFORE URL normalization collapses `..` segments.
  *
@@ -1303,8 +1340,8 @@ export function createDevToolsAssetMiddleware(options = {}) {
 
   const escAssets = assetsPrefix.slice(1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const escClient = clientPrefix.slice(1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const prefixedAssetsRe = new RegExp(`^\\/(?:[A-Za-z0-9_-]+\\/){1,4}${escAssets}(.*)$`);
-  const prefixedClientRe = new RegExp(`^\\/(?:[A-Za-z0-9_-]+\\/){1,4}${escClient}(.*)$`);
+  const prefixedAssetsRe = new RegExp(`^\\/(?:[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*\\/){1,4}${escAssets}(.*)$`);
+  const prefixedClientRe = new RegExp(`^\\/(?:[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*\\/){1,4}${escClient}(.*)$`);
 
   return async function devToolsAssetMiddleware(ctx, next) {
     if (ctx.method !== 'GET' && ctx.method !== 'HEAD') {
@@ -1314,7 +1351,11 @@ export function createDevToolsAssetMiddleware(options = {}) {
     const rawPathOnly = extractRawPathOnly(ctx.rawUrl || ctx.url?.pathname || '');
     const pathnameOnly = String(ctx.url?.pathname || '');
 
-    const rawMatch = matchDevToolsAssetPrefix(rawPathOnly, assetsPrefix, clientPrefix, prefixedAssetsRe, prefixedClientRe);
+    let rawMatch = null;
+    for (const candidatePath of buildPathMatchViews(rawPathOnly)) {
+      rawMatch = matchDevToolsAssetPrefix(candidatePath, assetsPrefix, clientPrefix, prefixedAssetsRe, prefixedClientRe);
+      if (rawMatch) break;
+    }
     const normMatch = !rawMatch
       ? matchDevToolsAssetPrefix(pathnameOnly, assetsPrefix, clientPrefix, prefixedAssetsRe, prefixedClientRe)
       : null;

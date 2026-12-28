@@ -1282,4 +1282,109 @@ describe('vdom — mount, patch, props, Class Components, auto-tracking signals,
     assert.equal(container.firstChild.hasAttribute('data-inherited'), false);
     render(null, container);
   });
+
+  it('tracks refApplied on failed-mount rollback and defers moved shared refs in patchMatchedInstance (M-2)', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    // 1. Failed-mount rollback must NOT invoke ref(null) for unapplied element or class component refs
+    const elRefCalls = [];
+    const childElRefCalls = [];
+    const clsRefCalls = [];
+    function Bomb() {
+      throw new Error('mount-fail-ref-boom');
+    }
+    class ParentClass extends Component {
+      render() {
+        return h('section', null, h(Bomb));
+      }
+    }
+
+    assert.throws(() => {
+      render(
+        h(
+          'div',
+          { ref: (el) => elRefCalls.push(el) },
+          h('span', { ref: (el) => childElRefCalls.push(el) }, 'ok'),
+          h(Bomb),
+        ),
+        container,
+      );
+    }, /mount-fail-ref-boom/);
+    assert.deepEqual(elRefCalls, [], 'unapplied parent element ref must not receive ref(null) on rollback');
+    assert.deepEqual(childElRefCalls, [], 'unapplied child element ref must not receive ref(null) on rollback');
+
+    assert.throws(() => {
+      render(h(ParentClass, { ref: (inst) => clsRefCalls.push(inst) }), container);
+    }, /mount-fail-ref-boom/);
+    assert.deepEqual(clsRefCalls, [], 'unapplied class component ref must not receive ref(null) on rollback');
+
+    // 2. Moving a shared ref from an unmounted later sibling to an earlier reused sibling must not clobber ref to null
+    const sharedObj = { current: null };
+    const siblingEvents = [];
+    const siblingCb = (el) => siblingEvents.push(el ? el.getAttribute('id') : null);
+
+    render(
+      h('div', null, h('div', { key: 'a', id: 'a' }), h('span', { key: 'b', id: 'b', ref: sharedObj })),
+      container,
+    );
+    assert.equal(sharedObj.current.getAttribute('id'), 'b');
+
+    render(
+      h('div', null, h('div', { key: 'a', id: 'a', ref: sharedObj })),
+      container,
+    );
+    assert.ok(sharedObj.current, 'shared object ref moved from unmounted sibling must not be clobbered to null');
+    assert.equal(sharedObj.current.getAttribute('id'), 'a');
+    render(null, container);
+    assert.equal(sharedObj.current, null);
+
+    // 3. Moving a shared callback ref between two reused siblings clears old (null) BEFORE attaching new
+    render(
+      h('div', null, h('div', { key: 'a', id: 'a' }), h('div', { key: 'b', id: 'b', ref: siblingCb })),
+      container,
+    );
+    render(
+      h('div', null, h('div', { key: 'a', id: 'a', ref: siblingCb }), h('div', { key: 'b', id: 'b' })),
+      container,
+    );
+    assert.deepEqual(siblingEvents, ['b', null, 'a']);
+    render(null, container);
+    assert.deepEqual(siblingEvents, ['b', null, 'a', null]);
+
+    // 4. Moving a shared ref from child up to reused parent clears child BEFORE attaching parent
+    const pcEvents = [];
+    const pcCb = (el) => pcEvents.push(el ? el.getAttribute('id') : null);
+    render(
+      h('div', { id: 'parent' }, h('span', { id: 'child', ref: pcCb })),
+      container,
+    );
+    render(
+      h('div', { id: 'parent', ref: pcCb }, h('span', { id: 'child' })),
+      container,
+    );
+    assert.deepEqual(pcEvents, ['child', null, 'parent']);
+    render(null, container);
+    assert.deepEqual(pcEvents, ['child', null, 'parent', null]);
+
+    // 5. Moving a shared ref between reused Class Component siblings clears old BEFORE attaching new
+    const clsEvents = [];
+    const clsCb = (inst) => clsEvents.push(inst ? inst.props.name : null);
+    class Box extends Component {
+      render() {
+        return h('div', null, this.props.name);
+      }
+    }
+    render(
+      h('div', null, h(Box, { key: 'x', name: 'X' }), h(Box, { key: 'y', name: 'Y', ref: clsCb })),
+      container,
+    );
+    render(
+      h('div', null, h(Box, { key: 'x', name: 'X', ref: clsCb }), h(Box, { key: 'y', name: 'Y' })),
+      container,
+    );
+    assert.deepEqual(clsEvents, ['Y', null, 'X']);
+    render(null, container);
+    assert.deepEqual(clsEvents, ['Y', null, 'X', null]);
+  });
 });

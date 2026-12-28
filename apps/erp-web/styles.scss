@@ -218,6 +218,16 @@ $bp-mobile: 640px;
   flex-wrap: wrap;
 }
 
+.fs-login-form {
+  align-items: flex-end;
+  gap: var(--spacing-sm);
+
+  .nc-field {
+    flex: 1 1 220px;
+    min-width: 0;
+  }
+}
+
 .fs-mono {
   font-family: var(--font-family-mono);
   font-size: var(--font-size-xs);

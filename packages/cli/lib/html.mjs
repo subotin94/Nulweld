@@ -6,7 +6,7 @@
 
 import { HMR_CLIENT_SCRIPT } from './constants.mjs';
 
-export const IMPORTMAP_TAG_RE = /<script\b([^>]*\btype\s*=\s*(?:["']importmap["']|importmap\b)[^>]*)>([\s\S]*?)<\/script\s*>/i;
+export const IMPORTMAP_TAG_RE = /<script\b([^>]*\btype\s*=\s*(?:["']importmap["']|importmap\b)[^>]*)>([\s\S]*?)<\/script(?=[\s/>])[^>]*>/i;
 
 const HMR_SENTINEL_RE = /<script\b[^>]*\bid\s*=\s*(?:["']__nulweld_hmr_client["']|__nulweld_hmr_client\b)/i;
 
@@ -98,7 +98,7 @@ export function scanHtmlTags(html) {
     const rawAttrs = isClose ? '' : html.slice(nameEnd, p);
 
     if (!isClose && (name === 'script' || name === 'style')) {
-      const closeRe = name === 'script' ? /<\/script\s*>/gi : /<\/style\s*>/gi;
+      const closeRe = name === 'script' ? /<\/script(?=[\s/>])[^>]*>/gi : /<\/style(?=[\s/>])[^>]*>/gi;
       closeRe.lastIndex = tagEnd;
       const closeMatch = closeRe.exec(html);
       const bodyEnd = closeMatch ? closeMatch.index : len;
