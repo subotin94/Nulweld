@@ -4,6 +4,8 @@
 
 # Nulweld
 
+[Website & Docs](https://nulweld.dev) · [npm (`nulweld`)](https://www.npmjs.com/package/nulweld) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Issues](https://github.com/subotin94/Nulweld/issues)
+
 **A zero-dependency, native-ESM, full-stack web application framework for Node.js 24 LTS & modern browsers — combining built-in `.tsx` & `.scss` compilers, fine-grained Signals, the 38-component Nulweld Components Fluent design system, isomorphic schema validation, a TypeORM-inspired Data Mapper ORM (SQLite/PostgreSQL/MySQL), a NestJS-inspired backend server, Nulweld UI DevTools & Admin panels, and end-to-end typed RPC.**
 
 - **0 External Dependencies** (0 `dependencies`, 0 `devDependencies`, 0 `node_modules`, 0 lockfiles, 0 `reflect-metadata` across all 12 `@nulweld/*` packages!)

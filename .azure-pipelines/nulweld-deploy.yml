@@ -1,13 +1,18 @@
-# Nulweld CI/CD Pipeline (Verify, Publish to Public npm, Deploy Website to PM2)
+# Nulweld CI/CD Pipeline (Verify, Deploy Website to PM2, Optional Fallback npm Publish)
 # Runs on self-hosted agent pool 'Default' (Node 24+, zero external dependencies).
 #
+# Note on npm publishing:
+#   Public npm releases use GitHub Actions Trusted Publishing (OIDC + Sigstore provenance)
+#   in `.github/workflows/publish-npm.yml` with zero stored tokens. The `PublishNpm` job
+#   below defaults to disabled (`publishPackages: false`) and remains available as an
+#   opt-in manual fallback for private registries or emergency token-based publishing.
+#
 # Prerequisites in Azure DevOps (project: Nulweld):
-#   1. Variable group `npm-secrets` containing secret `NPM_TOKEN` (automation token
-#      for https://registry.npmjs.org/ with publish access to `@nulweld/*`, `nulweld`,
-#      and `create-nulweld`).
-#   2. PM2 installed on the 'Default' machine (`pm2 ping` succeeds for the agent user).
-#   3. Runtime settings live in `ecosystem.config.cjs` and can be overridden via the
+#   1. PM2 installed on the 'Default' machine (`pm2 ping` succeeds for the agent user).
+#   2. Runtime settings live in `ecosystem.config.cjs` and can be overridden via the
 #      pipeline variables below (`demoAppName`, `demoPort`, `demoDeployDir`).
+#   3. Only if manually enabling `publishPackages`: variable group `npm-secrets` containing
+#      secret `NPM_TOKEN` with publish access to `@nulweld/*`, `nulweld`, and `create-nulweld`.
 
 trigger:
   branches:
@@ -31,9 +36,9 @@ pr:
 
 parameters:
   - name: publishPackages
-    displayName: 'Publish @nulweld/* packages to public npm (auto-skips existing versions)'
+    displayName: 'Opt-in fallback: Publish @nulweld/* via Azure NPM_TOKEN (default false; GitHub Actions handles OIDC Trusted Publishing)'
     type: boolean
-    default: true
+    default: false
   - name: deployDemo
     displayName: 'Deploy Nulweld website (apps/demo) to PM2 on Default'
     type: boolean

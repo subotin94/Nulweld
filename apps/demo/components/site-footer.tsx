@@ -1,8 +1,9 @@
 import { getSsrState, inject } from '@nulweld/web';
 import { Link } from '@nulweld/router';
 import { I18N_TOKEN } from '@nulweld/i18n';
-import { NcBadge } from '@nulweld/components';
+import { NcBadge, NcIcon } from '@nulweld/components';
 import { NulweldLogo } from './nulweld-logo.tsx';
+import { GitHubIcon, GITHUB_REPO_URL, GITHUB_ISSUES_URL, NPM_PACKAGE_URL } from './github-icon.tsx';
 
 export function SiteFooter() {
   const { t } = inject(I18N_TOKEN);
@@ -26,6 +27,16 @@ export function SiteFooter() {
               <NcBadge status="primary" variant="outline" size="sm">Runtime SSR</NcBadge>
               <NcBadge status="info" variant="outline" size="sm">Node 24+ ESM</NcBadge>
             </div>
+            <a
+              href={GITHUB_REPO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="nw-footer-star-btn"
+            >
+              <GitHubIcon size={15} />
+              <NcIcon name="star" size="13px" status="warning" />
+              <span>{t('FOOTER.STAR_CTA')}</span>
+            </a>
           </div>
 
           <div class="nw-footer-col">
@@ -53,6 +64,9 @@ export function SiteFooter() {
             <Link to="/docs/middleware-guards-pipeline" class="nw-footer-link">Middleware &amp; Custom Guards</Link>
             <Link to="/docs/cli-deployment" class="nw-footer-link">CLI &amp; Production Builds</Link>
             <Link to="/docs/ai-mcp-workflows" class="nw-footer-link">AI &amp; Built-In MCP Server</Link>
+            <a href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer" class="nw-footer-link">{t('FOOTER.GITHUB_REPO')}</a>
+            <a href={GITHUB_ISSUES_URL} target="_blank" rel="noopener noreferrer" class="nw-footer-link">{t('FOOTER.GITHUB_ISSUES')}</a>
+            <a href={NPM_PACKAGE_URL} target="_blank" rel="noopener noreferrer" class="nw-footer-link">{t('FOOTER.NPM_PACKAGE')}</a>
             <a href="/llms.txt" class="nw-footer-link">llms.txt (Agent Index)</a>
             <a href="/llms-full.txt" class="nw-footer-link">llms-full.txt (Full Manual)</a>
             {showSitemap ? <a href="/sitemap.xml" class="nw-footer-link">sitemap.xml</a> : null}

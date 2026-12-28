@@ -16,6 +16,7 @@ import { CodeBlock } from '../components/code-block.tsx';
 import type { CodeLanguage } from '../components/code-block.tsx';
 import { LinkButton } from '../components/link-button.tsx';
 import { Reveal, SpotlightCard } from '../components/motion.tsx';
+import { GitHubIcon, GITHUB_REPO_URL } from '../components/github-icon.tsx';
 import { NULWELD_PACKAGES } from '../data/packages.ts';
 import type { PackageLayer } from '../data/packages.ts';
 
@@ -359,31 +360,14 @@ const QUICKSTART_COMMANDS = {
 const TELEMETRY_WEIGHTS = [0.24, 0.44, 0.34, 0.66, 0.52, 0.80, 0.68, 0.98] as const;
 
 @Component()
-export class HomePage extends Component {
+class HeroQuickstartBar extends Component {
   private readonly i18n = inject(I18N_TOKEN);
   private readonly toast = inject(TOAST_TOKEN, { optional: true });
-  private readonly injectedShowcaseTab = inject(SHOWCASE_TAB_TOKEN, { optional: true });
-  private readonly localShowcaseTab = signal('frontend');
 
   @Signal() quickMode: 'scaffold' | 'backend' | 'workspace' | 'mcp' = 'scaffold';
   @Signal() quickCopied: boolean = false;
-  @Signal() previewMode: 'class' | 'signals' = 'class';
-  @Signal() replicas: number = 6;
-  @Signal() activeFlowId: string = 'ui';
-  @Signal() pkgFilter: 'all' | PackageLayer = 'all';
 
   private copyTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly flowTablistRef: { current: HTMLElement | null } = { current: null };
-
-  @Computed()
-  get throughput(): number {
-    return this.replicas * 1850;
-  }
-
-  @Computed()
-  get utilization(): number {
-    return Math.min(100, Math.round((this.replicas / 12) * 100));
-  }
 
   onDestroy() {
     if (this.copyTimer !== null) {
@@ -410,6 +394,240 @@ export class HomePage extends Component {
       this.copyTimer = null;
     }, 1800);
   };
+
+  render() {
+    const { t } = this.i18n;
+    const currentCmd = QUICKSTART_COMMANDS[this.quickMode];
+
+    return (
+      <div class="nw-quickstart">
+        <div class="nw-quickstart-top">
+          <span class="nw-quickstart-label">{t('HOME.QUICKSTART_LABEL')}</span>
+          <div class="nw-pill-toggle" role="group" aria-label="Quickstart command">
+            <button
+              type="button"
+              class={this.quickMode === 'scaffold' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
+              aria-pressed={this.quickMode === 'scaffold' ? 'true' : 'false'}
+              onClick={() => {
+                this.quickMode = 'scaffold';
+              }}
+            >
+              {t('HOME.QUICKSTART_SCAFFOLD')}
+            </button>
+            <button
+              type="button"
+              class={this.quickMode === 'backend' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
+              aria-pressed={this.quickMode === 'backend' ? 'true' : 'false'}
+              onClick={() => {
+                this.quickMode = 'backend';
+              }}
+            >
+              {t('HOME.QUICKSTART_BACKEND')}
+            </button>
+            <button
+              type="button"
+              class={this.quickMode === 'workspace' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
+              aria-pressed={this.quickMode === 'workspace' ? 'true' : 'false'}
+              onClick={() => {
+                this.quickMode = 'workspace';
+              }}
+            >
+              {t('HOME.QUICKSTART_WORKSPACE')}
+            </button>
+            <button
+              type="button"
+              class={this.quickMode === 'mcp' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
+              aria-pressed={this.quickMode === 'mcp' ? 'true' : 'false'}
+              onClick={() => {
+                this.quickMode = 'mcp';
+              }}
+            >
+              {t('HOME.QUICKSTART_MCP')}
+            </button>
+          </div>
+        </div>
+        <div class="nw-quickstart-bar">
+          <span class="nw-quickstart-prompt" aria-hidden="true">$</span>
+          <code key={this.quickMode} class="nw-quickstart-cmd nw-swap-in">{currentCmd}</code>
+          <NcButton
+            variant="ghost"
+            status={this.quickCopied ? 'success' : 'secondary'}
+            size="sm"
+            onClick={this.copyQuickCmd}
+            aria-label={`${t('SITE.COPY')} ${currentCmd}`}
+          >
+            <NcIcon name={this.quickCopied ? 'checkmark' : 'copy'} size="14px" />
+            <span>{this.quickCopied ? t('SITE.COPIED') : t('SITE.COPY')}</span>
+          </NcButton>
+        </div>
+      </div>
+    );
+  }
+}
+
+@Component()
+class HeroClusterScaler extends Component {
+  private readonly i18n = inject(I18N_TOKEN);
+
+  @Signal() replicas: number = 6;
+
+  @Computed()
+  get throughput(): number {
+    return this.replicas * 1850;
+  }
+
+  @Computed()
+  get utilization(): number {
+    return Math.min(100, Math.round((this.replicas / 12) * 100));
+  }
+
+  render() {
+    const { t } = this.i18n;
+
+    return (
+      <div class="nw-preview-stage">
+        <div class="nw-mini-scaler">
+          <div class="nw-mini-scaler-row">
+            <div class="nw-mini-scaler-controls">
+              <NcButton
+                variant="outline"
+                status="secondary"
+                size="sm"
+                iconOnly
+                aria-label="Decrease replicas"
+                disabled={this.replicas <= 1}
+                onClick={() => {
+                  if (this.replicas > 1) this.replicas -= 1;
+                }}
+              >
+                <NcIcon name="minus" size="14px" />
+              </NcButton>
+              <span class="nw-mini-scaler-num">{this.replicas}</span>
+              <NcButton
+                variant="outline"
+                status="secondary"
+                size="sm"
+                iconOnly
+                aria-label="Increase replicas"
+                disabled={this.replicas >= 12}
+                onClick={() => {
+                  if (this.replicas < 12) this.replicas += 1;
+                }}
+              >
+                <NcIcon name="plus" size="14px" />
+              </NcButton>
+            </div>
+
+            <div class="nw-preview-kpis">
+              <div class="nw-preview-kpi">
+                <span class="nw-preview-kpi-label">{t('HOME.PREVIEW_THROUGHPUT')}</span>
+                <strong class="nw-preview-kpi-val">{this.i18n.formatNumber(this.throughput)} req/s</strong>
+              </div>
+              <div class="nw-preview-kpi">
+                <span class="nw-preview-kpi-label">{t('HOME.PREVIEW_MEMORY')}</span>
+                <strong class="nw-preview-kpi-val nw-text-success">0 KB deps</strong>
+              </div>
+            </div>
+          </div>
+
+          {/* Live Reactive Telemetry Bar Visualizer */}
+          <div class="nw-sparkline" aria-hidden="true">
+            {TELEMETRY_WEIGHTS.map((w, idx) => {
+              const hPct = Math.max(12, Math.min(100, Math.round(this.utilization * w + w * 14)));
+              return (
+                <span
+                  key={idx}
+                  class="nw-sparkline-bar"
+                  style={{ transform: `scaleY(${(hPct / 100).toFixed(3)})` }}
+                />
+              );
+            })}
+          </div>
+
+          <NcSlider
+            value={this.replicas}
+            min={1}
+            max={12}
+            step={1}
+            showValue
+            unit=" nodes"
+            aria-label={t('HOME.PREVIEW_COUNT_LABEL')}
+            onInput={(v: number) => {
+              this.replicas = v;
+            }}
+          />
+
+          <NcProgressBar
+            value={this.utilization}
+            status={this.utilization >= 100 ? 'success' : 'primary'}
+            showValue
+          />
+        </div>
+      </div>
+    );
+  }
+}
+
+@Component()
+class HeroWorkbenchCard extends Component {
+  private readonly i18n = inject(I18N_TOKEN);
+
+  @Signal() previewMode: 'class' | 'signals' = 'class';
+
+  render() {
+    const { t } = this.i18n;
+
+    return (
+      <div class="nw-preview-card">
+        <div class="nw-preview-card-header">
+          <div class="nw-preview-card-title">
+            <span class="nw-live-pulse" aria-hidden="true" />
+            <span>{t('HOME.PREVIEW_TITLE')}</span>
+          </div>
+          <div class="nw-pill-toggle" role="group" aria-label="Hero code mode">
+            <button
+              type="button"
+              class={this.previewMode === 'class' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
+              aria-pressed={this.previewMode === 'class' ? 'true' : 'false'}
+              onClick={() => {
+                this.previewMode = 'class';
+              }}
+            >
+              {t('HOME.PREVIEW_MODE_CLASS')}
+            </button>
+            <button
+              type="button"
+              class={this.previewMode === 'signals' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
+              aria-pressed={this.previewMode === 'signals' ? 'true' : 'false'}
+              onClick={() => {
+                this.previewMode = 'signals';
+              }}
+            >
+              {t('HOME.PREVIEW_MODE_HOOKS')}
+            </button>
+          </div>
+        </div>
+
+        <HeroClusterScaler />
+
+        <div key={this.previewMode} class="nw-swap-in">
+          <CodeBlock
+            compact
+            title={this.previewMode === 'class' ? 'cluster-scaler.tsx' : 'cluster-scaler.fn.tsx'}
+            language="tsx"
+            code={this.previewMode === 'class' ? HERO_CLASS_SNIPPET : HERO_SIGNALS_SNIPPET}
+          />
+        </div>
+      </div>
+    );
+  }
+}
+
+@Component()
+class FullStackFlowSection extends Component {
+  @Signal() activeFlowId: string = 'ui';
+
+  private readonly flowTablistRef: { current: HTMLElement | null } = { current: null };
 
   private handleFlowTabKeyDown = (e: KeyboardEvent, idx: number): void => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -439,15 +657,128 @@ export class HomePage extends Component {
   };
 
   render() {
-    const { t } = this.i18n;
-    const showcaseTab = this.injectedShowcaseTab ?? this.localShowcaseTab;
-    const currentCmd = QUICKSTART_COMMANDS[this.quickMode];
     const activeStage = FLOW_STAGES.find((s) => s.id === this.activeFlowId) ?? FLOW_STAGES[0];
     const activeStageIndex = FLOW_STAGES.findIndex((s) => s.id === activeStage.id);
-    const visiblePackages =
-      this.pkgFilter === 'all'
-        ? NULWELD_PACKAGES
-        : NULWELD_PACKAGES.filter((p) => p.layer === this.pkgFilter);
+
+    return (
+      <div class="nw-flow-shell">
+        {/* Visible Animated Signal Pipeline + Interactive Stage Nodes */}
+        <div class="nw-flow-track-wrap">
+          <div class="nw-flow-pipeline" aria-hidden="true">
+            <div class="nw-flow-pipeline-rail">
+              <div
+                class="nw-flow-pipeline-fill"
+                style={{
+                  transform: `scaleX(${(activeStageIndex / Math.max(1, FLOW_STAGES.length - 1)).toFixed(4)})`,
+                }}
+              />
+              <span class="nw-flow-packet nw-flow-packet--a" />
+              <span class="nw-flow-packet nw-flow-packet--b" />
+            </div>
+            <div class="nw-flow-waypoints">
+              {FLOW_STAGES.map((stage, idx) => {
+                const isSelected = stage.id === activeStage.id;
+                const isPassed = idx < activeStageIndex;
+                return (
+                  <span
+                    key={stage.id}
+                    class={[
+                      'nw-flow-waypoint',
+                      isSelected ? 'nw-flow-waypoint--active' : '',
+                      isPassed ? 'nw-flow-waypoint--passed' : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' ')}
+                  />
+                );
+              })}
+            </div>
+          </div>
+
+          <div
+            ref={this.flowTablistRef}
+            class="nw-flow-nodes"
+            role="tablist"
+            aria-label="Full-stack request lifecycle stages"
+          >
+            {FLOW_STAGES.map((stage, idx) => {
+              const isSelected = stage.id === activeStage.id;
+              const isPassed = idx < activeStageIndex;
+              return (
+                <button
+                  key={stage.id}
+                  id={`nw-flow-tab-${stage.id}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected ? 'true' : 'false'}
+                  aria-controls="nw-flow-panel"
+                  tabindex={isSelected ? 0 : -1}
+                  class={[
+                    'nw-flow-node',
+                    isSelected ? 'nw-flow-node--active' : '',
+                    isPassed ? 'nw-flow-node--passed' : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' ')}
+                  onClick={() => {
+                    this.activeFlowId = stage.id;
+                  }}
+                  onKeyDown={(e: KeyboardEvent) => {
+                    this.handleFlowTabKeyDown(e, idx);
+                  }}
+                >
+                  <span class="nw-flow-node-top">
+                    <span class="nw-flow-step">{stage.step}</span>
+                    <NcIcon
+                      name={stage.icon}
+                      size="16px"
+                      status={isSelected ? 'primary' : 'secondary'}
+                    />
+                  </span>
+                  <span class="nw-flow-node-title">{stage.label}</span>
+                  <span class="nw-flow-node-pkg">{stage.pkg}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Synchronized Stage Inspector */}
+        <div
+          key={activeStage.id}
+          id="nw-flow-panel"
+          role="tabpanel"
+          aria-labelledby={`nw-flow-tab-${activeStage.id}`}
+          class="nw-flow-inspector nw-stage-in"
+        >
+          <div class="nw-flow-inspector-meta">
+            <div class="nw-row">
+              <NcBadge status="primary" variant="filled" size="sm">{activeStage.step}</NcBadge>
+              <NcBadge status="info" variant="outline" size="sm">{activeStage.runtime}</NcBadge>
+            </div>
+            <h3 class="nw-flow-inspector-title">{activeStage.label} · <code>{activeStage.pkg}</code></h3>
+            <p class="nw-flow-inspector-desc">{activeStage.guarantee}</p>
+          </div>
+          <CodeBlock
+            title={activeStage.file}
+            language={activeStage.language}
+            code={activeStage.code}
+          />
+        </div>
+      </div>
+    );
+  }
+}
+
+@Component()
+class ShowcaseSection extends Component {
+  private readonly i18n = inject(I18N_TOKEN);
+  private readonly injectedShowcaseTab = inject(SHOWCASE_TAB_TOKEN, { optional: true });
+  private readonly localShowcaseTab = signal('frontend');
+
+  render() {
+    const { t } = this.i18n;
+    const showcaseTab = this.injectedShowcaseTab ?? this.localShowcaseTab;
 
     const showcaseTabs = [
       {
@@ -509,9 +840,132 @@ export class HomePage extends Component {
     ];
 
     return (
+      <NcCard bordered shadow class="nw-showcase-card">
+        <NcTabs
+          tabs={showcaseTabs}
+          activeId={showcaseTab}
+          onChange={(id: string) => {
+            showcaseTab.value = id;
+          }}
+          size="md"
+        />
+      </NcCard>
+    );
+  }
+}
+
+@Component()
+class PackagesGridSection extends Component {
+  private readonly i18n = inject(I18N_TOKEN);
+
+  @Signal() pkgFilter: 'all' | PackageLayer = 'all';
+
+  render() {
+    const { t } = this.i18n;
+    const visiblePackages =
+      this.pkgFilter === 'all'
+        ? NULWELD_PACKAGES
+        : NULWELD_PACKAGES.filter((p) => p.layer === this.pkgFilter);
+
+    return (
+      <>
+        <div class="nw-section-header nw-section-header--split">
+          <div>
+            <span class="nw-section-eyebrow">{t('HOME.PKGS_EYEBROW')}</span>
+            <h2 class="nw-section-title">{t('HOME.PKGS_TITLE')}</h2>
+            <p class="nw-section-sub">{t('HOME.PKGS_SUB')}</p>
+          </div>
+          <div class="nw-filter-pills" role="group" aria-label="Filter packages by runtime layer">
+            {(
+              [
+                ['all', t('HOME.FILTER_ALL')],
+                ['browser', t('HOME.FILTER_BROWSER')],
+                ['isomorphic', t('HOME.FILTER_ISOMORPHIC')],
+                ['backend', t('HOME.FILTER_BACKEND')],
+                ['tooling', t('HOME.FILTER_TOOLING')],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                class={this.pkgFilter === key ? 'nw-filter-pill nw-filter-pill--active' : 'nw-filter-pill'}
+                aria-pressed={this.pkgFilter === key ? 'true' : 'false'}
+                onClick={() => {
+                  this.pkgFilter = key;
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div class="nw-packages-grid">
+          {visiblePackages.map((pkg) => (
+            <SpotlightCard
+              key={pkg.id}
+              to={pkg.routeLink || `/docs/${pkg.docSlug}`}
+              class="nw-pkg-card"
+            >
+              <div class="nw-pkg-card-top">
+                <span class="nw-pkg-icon">
+                  <NcIcon name={pkg.icon} size="18px" status={pkg.badgeStatus} />
+                </span>
+                <NcBadge status={pkg.badgeStatus} variant="outline" size="sm">
+                  {pkg.runtime}
+                </NcBadge>
+              </div>
+
+              <h3 class="nw-pkg-name">{pkg.name}</h3>
+              <p class="nw-pkg-summary">{pkg.summary}</p>
+
+              <div class="nw-pkg-tags">
+                {pkg.highlights.map((hl) => (
+                  <span key={hl} class="nw-pkg-tag">{hl}</span>
+                ))}
+              </div>
+            </SpotlightCard>
+          ))}
+        </div>
+      </>
+    );
+  }
+}
+
+@Component()
+export class HomePage extends Component {
+  private readonly i18n = inject(I18N_TOKEN);
+  private readonly heroRef: { current: HTMLElement | null } = { current: null };
+  private heroObserver: IntersectionObserver | null = null;
+
+  afterViewInit() {
+    const heroEl = this.heroRef.current;
+    if (!heroEl || typeof IntersectionObserver === 'undefined') return;
+    this.heroObserver = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry || !heroEl.classList) return;
+        heroEl.classList.toggle('nw-hero-section--offscreen', !entry.isIntersecting);
+      },
+      { threshold: 0 },
+    );
+    this.heroObserver.observe(heroEl);
+  }
+
+  onDestroy() {
+    if (this.heroObserver) {
+      this.heroObserver.disconnect();
+      this.heroObserver = null;
+    }
+  }
+
+  render() {
+    const { t } = this.i18n;
+
+    return (
       <div class="nw-home">
         {/* ── 1. Architectural Editorial Hero ──────────────────────────────── */}
-        <section class="nw-hero-section">
+        <section ref={this.heroRef} class="nw-hero-section">
           <div class="nw-hero-backdrop" aria-hidden="true">
             <div class="nw-hero-grid-pattern" />
             <div class="nw-hero-glow nw-hero-glow--primary" />
@@ -546,193 +1000,25 @@ export class HomePage extends Component {
                     <span>{t('HOME.CTA_PLAYGROUND')}</span>
                     <NcIcon name="chevron-right" size="15px" />
                   </Link>
+                  <a
+                    href={GITHUB_REPO_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="nw-hero-github-link"
+                  >
+                    <GitHubIcon size={15} />
+                    <NcIcon name="star" size="13px" status="warning" />
+                    <span>{t('HOME.CTA_GITHUB_STAR')}</span>
+                  </a>
                 </div>
 
-                {/* Copyable CLI Quickstart Command Bar */}
-                <div class="nw-quickstart">
-                  <div class="nw-quickstart-top">
-                    <span class="nw-quickstart-label">{t('HOME.QUICKSTART_LABEL')}</span>
-                    <div class="nw-pill-toggle" role="group" aria-label="Quickstart command">
-                      <button
-                        type="button"
-                        class={this.quickMode === 'scaffold' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
-                        aria-pressed={this.quickMode === 'scaffold' ? 'true' : 'false'}
-                        onClick={() => {
-                          this.quickMode = 'scaffold';
-                        }}
-                      >
-                        {t('HOME.QUICKSTART_SCAFFOLD')}
-                      </button>
-                      <button
-                        type="button"
-                        class={this.quickMode === 'backend' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
-                        aria-pressed={this.quickMode === 'backend' ? 'true' : 'false'}
-                        onClick={() => {
-                          this.quickMode = 'backend';
-                        }}
-                      >
-                        {t('HOME.QUICKSTART_BACKEND')}
-                      </button>
-                      <button
-                        type="button"
-                        class={this.quickMode === 'workspace' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
-                        aria-pressed={this.quickMode === 'workspace' ? 'true' : 'false'}
-                        onClick={() => {
-                          this.quickMode = 'workspace';
-                        }}
-                      >
-                        {t('HOME.QUICKSTART_WORKSPACE')}
-                      </button>
-                      <button
-                        type="button"
-                        class={this.quickMode === 'mcp' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
-                        aria-pressed={this.quickMode === 'mcp' ? 'true' : 'false'}
-                        onClick={() => {
-                          this.quickMode = 'mcp';
-                        }}
-                      >
-                        {t('HOME.QUICKSTART_MCP')}
-                      </button>
-                    </div>
-                  </div>
-                  <div class="nw-quickstart-bar">
-                    <span class="nw-quickstart-prompt" aria-hidden="true">$</span>
-                    <code key={this.quickMode} class="nw-quickstart-cmd nw-swap-in">{currentCmd}</code>
-                    <NcButton
-                      variant="ghost"
-                      status={this.quickCopied ? 'success' : 'secondary'}
-                      size="sm"
-                      onClick={this.copyQuickCmd}
-                      aria-label={`${t('SITE.COPY')} ${currentCmd}`}
-                    >
-                      <NcIcon name={this.quickCopied ? 'checkmark' : 'copy'} size="14px" />
-                      <span>{this.quickCopied ? t('SITE.COPIED') : t('SITE.COPY')}</span>
-                    </NcButton>
-                  </div>
-                </div>
+                {/* Copyable CLI Quickstart Command Bar (isolated reactive island) */}
+                <HeroQuickstartBar />
               </div>
 
-              {/* Live Interactive Hero Workbench Card */}
+              {/* Live Interactive Hero Workbench Card (isolated reactive island) */}
               <div class="nw-hero-preview">
-                <div class="nw-preview-card">
-                  <div class="nw-preview-card-header">
-                    <div class="nw-preview-card-title">
-                      <span class="nw-live-pulse" aria-hidden="true" />
-                      <span>{t('HOME.PREVIEW_TITLE')}</span>
-                    </div>
-                    <div class="nw-pill-toggle" role="group" aria-label="Hero code mode">
-                      <button
-                        type="button"
-                        class={this.previewMode === 'class' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
-                        aria-pressed={this.previewMode === 'class' ? 'true' : 'false'}
-                        onClick={() => {
-                          this.previewMode = 'class';
-                        }}
-                      >
-                        {t('HOME.PREVIEW_MODE_CLASS')}
-                      </button>
-                      <button
-                        type="button"
-                        class={this.previewMode === 'signals' ? 'nw-pill-btn nw-pill-btn--active' : 'nw-pill-btn'}
-                        aria-pressed={this.previewMode === 'signals' ? 'true' : 'false'}
-                        onClick={() => {
-                          this.previewMode = 'signals';
-                        }}
-                      >
-                        {t('HOME.PREVIEW_MODE_HOOKS')}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div class="nw-preview-stage">
-                    <div class="nw-mini-scaler">
-                      <div class="nw-mini-scaler-row">
-                        <div class="nw-mini-scaler-controls">
-                          <NcButton
-                            variant="outline"
-                            status="secondary"
-                            size="sm"
-                            iconOnly
-                            aria-label="Decrease replicas"
-                            disabled={this.replicas <= 1}
-                            onClick={() => {
-                              if (this.replicas > 1) this.replicas -= 1;
-                            }}
-                          >
-                            <NcIcon name="minus" size="14px" />
-                          </NcButton>
-                          <span class="nw-mini-scaler-num">{this.replicas}</span>
-                          <NcButton
-                            variant="outline"
-                            status="secondary"
-                            size="sm"
-                            iconOnly
-                            aria-label="Increase replicas"
-                            disabled={this.replicas >= 12}
-                            onClick={() => {
-                              if (this.replicas < 12) this.replicas += 1;
-                            }}
-                          >
-                            <NcIcon name="plus" size="14px" />
-                          </NcButton>
-                        </div>
-
-                        <div class="nw-preview-kpis">
-                          <div class="nw-preview-kpi">
-                            <span class="nw-preview-kpi-label">{t('HOME.PREVIEW_THROUGHPUT')}</span>
-                            <strong class="nw-preview-kpi-val">{this.i18n.formatNumber(this.throughput)} req/s</strong>
-                          </div>
-                          <div class="nw-preview-kpi">
-                            <span class="nw-preview-kpi-label">{t('HOME.PREVIEW_MEMORY')}</span>
-                            <strong class="nw-preview-kpi-val nw-text-success">0 KB deps</strong>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Live Reactive Telemetry Bar Visualizer */}
-                      <div class="nw-sparkline" aria-hidden="true">
-                        {TELEMETRY_WEIGHTS.map((w, idx) => {
-                          const hPct = Math.max(12, Math.min(100, Math.round(this.utilization * w + w * 14)));
-                          return (
-                            <span
-                              key={idx}
-                              class="nw-sparkline-bar"
-                              style={{ transform: `scaleY(${(hPct / 100).toFixed(3)})` }}
-                            />
-                          );
-                        })}
-                      </div>
-
-                      <NcSlider
-                        value={this.replicas}
-                        min={1}
-                        max={12}
-                        step={1}
-                        showValue
-                        unit=" nodes"
-                        aria-label={t('HOME.PREVIEW_COUNT_LABEL')}
-                        onInput={(v: number) => {
-                          this.replicas = v;
-                        }}
-                      />
-
-                      <NcProgressBar
-                        value={this.utilization}
-                        status={this.utilization >= 100 ? 'success' : 'primary'}
-                        showValue
-                      />
-                    </div>
-                  </div>
-
-                  <div key={this.previewMode} class="nw-swap-in">
-                    <CodeBlock
-                      compact
-                      title={this.previewMode === 'class' ? 'cluster-scaler.tsx' : 'cluster-scaler.fn.tsx'}
-                      language="tsx"
-                      code={this.previewMode === 'class' ? HERO_CLASS_SNIPPET : HERO_SIGNALS_SNIPPET}
-                    />
-                  </div>
-                </div>
+                <HeroWorkbenchCard />
               </div>
             </div>
 
@@ -772,111 +1058,7 @@ export class HomePage extends Component {
                 <p class="nw-section-sub">{t('HOME.FLOW_SUB')}</p>
               </div>
 
-              <div class="nw-flow-shell">
-                {/* Visible Animated Signal Pipeline + Interactive Stage Nodes */}
-                <div class="nw-flow-track-wrap">
-                  <div class="nw-flow-pipeline" aria-hidden="true">
-                    <div class="nw-flow-pipeline-rail">
-                      <div
-                        class="nw-flow-pipeline-fill"
-                        style={{
-                          transform: `scaleX(${(activeStageIndex / Math.max(1, FLOW_STAGES.length - 1)).toFixed(4)})`,
-                        }}
-                      />
-                      <span class="nw-flow-packet nw-flow-packet--a" />
-                      <span class="nw-flow-packet nw-flow-packet--b" />
-                    </div>
-                    <div class="nw-flow-waypoints">
-                      {FLOW_STAGES.map((stage, idx) => {
-                        const isSelected = stage.id === activeStage.id;
-                        const isPassed = idx < activeStageIndex;
-                        return (
-                          <span
-                            key={stage.id}
-                            class={[
-                              'nw-flow-waypoint',
-                              isSelected ? 'nw-flow-waypoint--active' : '',
-                              isPassed ? 'nw-flow-waypoint--passed' : '',
-                            ]
-                              .filter(Boolean)
-                              .join(' ')}
-                          />
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div
-                    ref={this.flowTablistRef}
-                    class="nw-flow-nodes"
-                    role="tablist"
-                    aria-label="Full-stack request lifecycle stages"
-                  >
-                    {FLOW_STAGES.map((stage, idx) => {
-                      const isSelected = stage.id === activeStage.id;
-                      const isPassed = idx < activeStageIndex;
-                      return (
-                        <button
-                          key={stage.id}
-                          id={`nw-flow-tab-${stage.id}`}
-                          type="button"
-                          role="tab"
-                          aria-selected={isSelected ? 'true' : 'false'}
-                          aria-controls="nw-flow-panel"
-                          tabindex={isSelected ? 0 : -1}
-                          class={[
-                            'nw-flow-node',
-                            isSelected ? 'nw-flow-node--active' : '',
-                            isPassed ? 'nw-flow-node--passed' : '',
-                          ]
-                            .filter(Boolean)
-                            .join(' ')}
-                          onClick={() => {
-                            this.activeFlowId = stage.id;
-                          }}
-                          onKeyDown={(e: KeyboardEvent) => {
-                            this.handleFlowTabKeyDown(e, idx);
-                          }}
-                        >
-                          <span class="nw-flow-node-top">
-                            <span class="nw-flow-step">{stage.step}</span>
-                            <NcIcon
-                              name={stage.icon}
-                              size="16px"
-                              status={isSelected ? 'primary' : 'secondary'}
-                            />
-                          </span>
-                          <span class="nw-flow-node-title">{stage.label}</span>
-                          <span class="nw-flow-node-pkg">{stage.pkg}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Synchronized Stage Inspector */}
-                <div
-                  key={activeStage.id}
-                  id="nw-flow-panel"
-                  role="tabpanel"
-                  aria-labelledby={`nw-flow-tab-${activeStage.id}`}
-                  class="nw-flow-inspector nw-stage-in"
-                >
-                  <div class="nw-flow-inspector-meta">
-                    <div class="nw-row">
-                      <NcBadge status="primary" variant="filled" size="sm">{activeStage.step}</NcBadge>
-                      <NcBadge status="info" variant="outline" size="sm">{activeStage.runtime}</NcBadge>
-                    </div>
-                    <h3 class="nw-flow-inspector-title">{activeStage.label} · <code>{activeStage.pkg}</code></h3>
-                    <p class="nw-flow-inspector-desc">{activeStage.guarantee}</p>
-                  </div>
-                  <CodeBlock
-                    title={activeStage.file}
-                    language={activeStage.language}
-                    code={activeStage.code}
-                  />
-                </div>
-              </div>
+              <FullStackFlowSection />
             </Reveal>
           </div>
         </section>
@@ -1040,16 +1222,7 @@ export class HomePage extends Component {
                 <p class="nw-section-sub">{t('HOME.SHOWCASE_SUB')}</p>
               </div>
 
-              <NcCard bordered shadow class="nw-showcase-card">
-                <NcTabs
-                  tabs={showcaseTabs}
-                  activeId={showcaseTab}
-                  onChange={(id: string) => {
-                    showcaseTab.value = id;
-                  }}
-                  size="md"
-                />
-              </NcCard>
+              <ShowcaseSection />
             </Reveal>
           </div>
         </section>
@@ -1097,64 +1270,7 @@ export class HomePage extends Component {
         <section class="nw-section">
           <div class="nw-container">
             <Reveal>
-              <div class="nw-section-header nw-section-header--split">
-                <div>
-                  <span class="nw-section-eyebrow">{t('HOME.PKGS_EYEBROW')}</span>
-                  <h2 class="nw-section-title">{t('HOME.PKGS_TITLE')}</h2>
-                  <p class="nw-section-sub">{t('HOME.PKGS_SUB')}</p>
-                </div>
-                <div class="nw-filter-pills" role="group" aria-label="Filter packages by runtime layer">
-                  {(
-                    [
-                      ['all', t('HOME.FILTER_ALL')],
-                      ['browser', t('HOME.FILTER_BROWSER')],
-                      ['isomorphic', t('HOME.FILTER_ISOMORPHIC')],
-                      ['backend', t('HOME.FILTER_BACKEND')],
-                      ['tooling', t('HOME.FILTER_TOOLING')],
-                    ] as const
-                  ).map(([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      class={this.pkgFilter === key ? 'nw-filter-pill nw-filter-pill--active' : 'nw-filter-pill'}
-                      aria-pressed={this.pkgFilter === key ? 'true' : 'false'}
-                      onClick={() => {
-                        this.pkgFilter = key;
-                      }}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div class="nw-packages-grid">
-                {visiblePackages.map((pkg) => (
-                  <SpotlightCard
-                    key={pkg.id}
-                    to={pkg.routeLink || `/docs/${pkg.docSlug}`}
-                    class="nw-pkg-card"
-                  >
-                    <div class="nw-pkg-card-top">
-                      <span class="nw-pkg-icon">
-                        <NcIcon name={pkg.icon} size="18px" status={pkg.badgeStatus} />
-                      </span>
-                      <NcBadge status={pkg.badgeStatus} variant="outline" size="sm">
-                        {pkg.runtime}
-                      </NcBadge>
-                    </div>
-
-                    <h3 class="nw-pkg-name">{pkg.name}</h3>
-                    <p class="nw-pkg-summary">{pkg.summary}</p>
-
-                    <div class="nw-pkg-tags">
-                      {pkg.highlights.map((hl) => (
-                        <span key={hl} class="nw-pkg-tag">{hl}</span>
-                      ))}
-                    </div>
-                  </SpotlightCard>
-                ))}
-              </div>
+              <PackagesGridSection />
             </Reveal>
           </div>
         </section>
@@ -1201,6 +1317,17 @@ export class HomePage extends Component {
                     <span>{t('HOME.CTA_GET_STARTED')}</span>
                     <NcIcon name="arrow-forward" size="15px" />
                   </LinkButton>
+                  <a
+                    href={GITHUB_REPO_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    ncButton=""
+                    class="nc-button nc-button-outline nc-button-primary nc-button-md nw-github-cta"
+                  >
+                    <GitHubIcon size={15} />
+                    <NcIcon name="star" size="14px" status="warning" />
+                    <span>{t('HOME.CTA_BANNER_STAR')}</span>
+                  </a>
                   <LinkButton to="/components" variant="outline" status="secondary" size="md">
                     {t('HOME.CTA_COMPONENTS')}
                   </LinkButton>

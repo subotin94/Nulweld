@@ -33,11 +33,11 @@
   "homepage": "https://nulweld.dev",
   "repository": {
     "type": "git",
-    "url": "https://dev.azure.com/renie-tech/Nulweld/_git/Nulweld",
+    "url": "git+https://github.com/subotin94/Nulweld.git",
     "directory": "packages/router"
   },
   "bugs": {
-    "url": "https://dev.azure.com/renie-tech/Nulweld/_workitems"
+    "url": "https://github.com/subotin94/Nulweld/issues"
   },
   "publishConfig": {
     "access": "public"

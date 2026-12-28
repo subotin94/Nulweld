@@ -1037,4 +1037,79 @@ describe('Deploy Script & Azure Pipelines Hardening (H-5, M-2, M-10, M-11, M-14,
       fs.rmSync(tmpWork, { recursive: true, force: true });
     }
   });
+
+  it('GitHub Actions npm Trusted Publishing workflow uses OIDC + provenance safely and matches all 14 package repository URLs', () => {
+    const ghYmlPath = path.join(REPO_ROOT, '.github', 'workflows', 'publish-npm.yml');
+    const ghYml = fs.readFileSync(ghYmlPath, 'utf8');
+    assert.equal(ghYml.includes('\r\n'), false, '.github/workflows/publish-npm.yml must use LF line endings');
+
+    // Uses GitHub-hosted runner, Node 24, upgraded npm CLI, and OIDC id-token: write
+    assert.match(ghYml, /runs-on:\s*ubuntu-latest/);
+    assert.match(ghYml, /node-version:\s*['"]?24['"]?/);
+    assert.match(ghYml, /npm install -g npm@latest/);
+    assert.match(ghYml, /id-token:\s*write/);
+    assert.match(ghYml, /--publish\s+--provenance\s+--skip-existing\s+--skip-smoke/);
+
+    // Valid GitHub Actions glob pattern (not regex `+`)
+    assert.match(ghYml, /tags:\s*\n\s*-\s*['"]v\[0-9\]\*\.\[0-9\]\*\.\[0-9\]\*['"]/);
+
+    // Zero static npm tokens or setup-node registry-url .npmrc token scaffolding in active YAML
+    const ghActiveYml = ghYml
+      .split('\n')
+      .filter((line) => !line.trimStart().startsWith('#'))
+      .join('\n');
+    assert.equal(ghActiveYml.includes('NPM_TOKEN'), false, 'Trusted Publishing workflow must not reference NPM_TOKEN');
+    assert.equal(ghActiveYml.includes('NODE_AUTH_TOKEN'), false, 'Trusted Publishing workflow must not reference NODE_AUTH_TOKEN');
+    assert.equal(ghActiveYml.includes('registry-url:'), false, 'Omit setup-node registry-url so no empty _authToken .npmrc is written');
+
+    // Never interpolate ${{ ... }} directly inside run: shell blocks (prevents workflow injection)
+    const runBlocks = [];
+    const lines = ghYml.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const m = /^(\s*)run:\s*\|\s*$/.exec(lines[i]);
+      if (!m) continue;
+      const baseIndent = m[1].length;
+      const body = [];
+      for (let j = i + 1; j < lines.length; j++) {
+        const line = lines[j];
+        if (line.trim() === '') {
+          body.push(line);
+          continue;
+        }
+        const indent = line.length - line.trimStart().length;
+        if (indent <= baseIndent) break;
+        body.push(line);
+      }
+      runBlocks.push(body.join('\n'));
+    }
+    assert.ok(runBlocks.length >= 3, 'Expected multi-line run blocks in publish-npm.yml');
+    for (const block of runBlocks) {
+      assert.equal(block.includes('${{'), false, `Found unsafe inline expression \${{ ... }} inside run: block:\n${block}`);
+    }
+
+    // Azure Pipelines defaults publishPackages to false so GitHub Actions owns npm publishing
+    const azYml = fs.readFileSync(path.join(REPO_ROOT, '.azure-pipelines', 'nulweld-deploy.yml'), 'utf8');
+    assert.match(
+      azYml,
+      /-\s*name:\s*publishPackages[\s\S]*?default:\s*false/,
+      'Azure Pipelines publishPackages parameter should default to false',
+    );
+
+    // Every publishable package manifest declares the exact GitHub repository URL expected by provenance
+    const expectedRepoUrl = 'git+https://github.com/subotin94/Nulweld.git';
+    for (const parent of ['packages', 'npm']) {
+      const parentDir = path.join(REPO_ROOT, parent);
+      for (const entry of fs.readdirSync(parentDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const manifestPath = path.join(parentDir, entry.name, 'package.json');
+        if (!fs.existsSync(manifestPath)) continue;
+        const pkg = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        assert.equal(
+          pkg.repository?.url,
+          expectedRepoUrl,
+          `${pkg.name} repository.url must match ${expectedRepoUrl} for npm provenance`,
+        );
+      }
+    }
+  });
 });

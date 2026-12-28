@@ -6,6 +6,7 @@ import {
   getComponentBySlug,
 } from './data/components-catalog.ts';
 import { stripInlineMarkdown } from './components/search-modal.tsx';
+import { GITHUB_REPO_URL } from './components/github-icon.tsx';
 
 export const DEFAULT_SITE_NAME = 'Nulweld';
 export const DEFAULT_OG_IMAGE = '/og-image.png';
@@ -71,6 +72,8 @@ export function resolveHomeHead(siteUrl?: string): HeadInput {
         softwareVersion: '0.1.0',
         license: 'https://opensource.org/licenses/MIT',
         url: homeUrl,
+        codeRepository: GITHUB_REPO_URL,
+        sameAs: [GITHUB_REPO_URL],
         description,
         offers: {
           '@type': 'Offer',

@@ -2,6 +2,10 @@
 
 Create a new [Nulweld](https://nulweld.dev) workspace (`fullstack`, `frontend`, `backend`, or `empty`) with a single command.
 
+[Documentation](https://nulweld.dev/docs) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Report an Issue](https://github.com/subotin94/Nulweld/issues)
+
+Enjoying zero-dependency full-stack DX? Give Nulweld a **star on [GitHub](https://github.com/subotin94/Nulweld)**!
+
 ## Usage
 
 ```bash

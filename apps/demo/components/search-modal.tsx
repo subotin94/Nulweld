@@ -6,6 +6,7 @@ import { NcBadge, NcIcon, THEME_TOKEN } from '@nulweld/components';
 import { DOC_ARTICLES } from '../data/docs.ts';
 import { COMPONENTS_CATALOG } from '../data/components-catalog.ts';
 import { NULWELD_PACKAGES } from '../data/packages.ts';
+import { GITHUB_REPO_URL } from './github-icon.tsx';
 
 export interface SearchService {
   readonly open: SignalState<boolean>;
@@ -80,7 +81,7 @@ export interface SearchEntry {
   readonly icon: string;
   readonly badge?: string;
   readonly keywords: string;
-  readonly action?: 'toggle-theme' | 'open-llms';
+  readonly action?: 'toggle-theme' | 'open-llms' | 'open-github';
 }
 
 const PLAYGROUND_ENTRIES: readonly SearchEntry[] = [
@@ -147,6 +148,17 @@ const ACTION_ENTRIES: readonly SearchEntry[] = [
     badge: 'Action',
     keywords: 'theme dark light toggle mode appearance switch',
     action: 'toggle-theme',
+  },
+  {
+    id: 'action-open-github',
+    group: 'Action',
+    title: 'Star Nulweld on GitHub',
+    subtitle: 'Open github.com/subotin94/Nulweld — source code, releases, and issues',
+    to: GITHUB_REPO_URL,
+    icon: 'star',
+    badge: 'GitHub',
+    keywords: 'github repo repository star open source issues mit code',
+    action: 'open-github',
   },
   {
     id: 'action-open-llms',
@@ -457,6 +469,16 @@ export class SearchModal extends Component {
     this.search.closeSearch({ restoreFocus: false });
     if (entry.action === 'toggle-theme') {
       this.themeService?.toggleTheme();
+      return;
+    }
+    if (entry.action === 'open-github') {
+      if (typeof window !== 'undefined') {
+        if (typeof window.open === 'function') {
+          window.open(GITHUB_REPO_URL, '_blank', 'noopener,noreferrer');
+        } else if (window.location) {
+          window.location.href = GITHUB_REPO_URL;
+        }
+      }
       return;
     }
     if (entry.action === 'open-llms') {

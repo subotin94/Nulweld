@@ -295,14 +295,24 @@ bash scripts/deploy-demo.sh --deploy-dir "$HOME/apps/nulweld-demo" --skip-pull
 npm run deploy:demo
 ```
 
+### GitHub Actions npm Trusted Publishing (`.github/workflows/publish-npm.yml`)
+
+Public npm releases for all 12 `@nulweld/*` packages plus `nulweld` and `create-nulweld` run on GitHub-hosted `ubuntu-latest` runners via **npm Trusted Publishing (OIDC + Sigstore provenance)** with **zero stored `NPM_TOKEN` secrets**:
+
+1. **One-time bootstrap (`v0.1.0`)**: Publish once locally (`npm login && node scripts/publish-packages.mjs --publish --skip-existing`) so all 14 package names exist on `npmjs.com`, then attach `.github/workflows/publish-npm.yml` (`subotin94/Nulweld`, environment `npm`) as a Trusted Publisher on each package (`npm trust github <pkg> --file publish-npm.yml --repo subotin94/Nulweld --env npm --allow-publish -y`).
+2. **Ongoing tokenless releases**: Bump versions in lockstep (`node scripts/publish-packages.mjs --bump <x.y.z>`), commit, tag `v<x.y.z>`, and push tags to `github`.
+3. **Workflow stages**:
+   - **`verify`**: Checks Node 24+ and verifies the pushed `v<x.y.z>` tag matches `package.json`, then runs `npm run audit`, `npm run lint`, `.d.ts` checks, `npm test`, `nulweld run-many -t build --skip-cache`, and `npm run smoke:pack`.
+   - **`publish`** (`environment: npm`, `permissions.id-token: write`): Upgrades `npm` to `npm@latest` (`>= 11.5.1`) and runs `node scripts/publish-packages.mjs --publish --provenance --skip-existing --skip-smoke` in strict topological order.
+
 ### Azure DevOps Pipeline (`.azure-pipelines/nulweld-deploy.yml`)
 
 Runs on self-hosted pool `'Default'` with Node 24 (`UseNode@1`, zero `npm install`):
 
 1. **Stage `Verify` (PRs & `main`)**: Runs `npm run audit`, `npm run lint`, `.d.ts` check, `npm test`, `nulweld run-many -t build --skip-cache`, and `npm run smoke:pack` (real offline `.tgz` consumer E2E test), and publishes `dist/apps/demo` as a pipeline artifact.
 2. **Stage `Release` (`main` only)**:
-   - **`PublishNpm`**: Uses `NPM_TOKEN` from variable group `npm-secrets` to publish all 12 `@nulweld/*` packages + `nulweld` + `create-nulweld` in topological order (`node scripts/publish-packages.mjs --publish --skip-existing --skip-smoke`). Already-published versions are skipped cleanly; cut a new release with `node scripts/publish-packages.mjs --bump <x.y.z>`.
    - **`DeployDemo`**: Runs `scripts/deploy-demo.sh --deploy-dir "$HOME/apps/nulweld-demo" --skip-pull` with PM2 collision checking (`scripts/check-pm2-target.mjs`) and automatic `/health/ready` rollback.
+   - **`PublishNpm` (opt-in fallback, `publishPackages: false` by default)**: Public npm publishing is handled by `.github/workflows/publish-npm.yml` via Trusted Publishing; this job remains available when manually enabled with `NPM_TOKEN` in variable group `npm-secrets`.
 
 ---
 

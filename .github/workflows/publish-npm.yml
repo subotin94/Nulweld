@@ -1,0 +1,156 @@
+# Nulweld Public npm Release Workflow (npm Trusted Publishing via OIDC + Provenance)
+#
+# Publishes all 12 `@nulweld/*` packages + unscoped `nulweld` and `create-nulweld` wrappers
+# in topological order using GitHub Actions OIDC Trusted Publishing — zero stored NPM_TOKEN.
+#
+# One-time setup:
+#   1. Perform a single local bootstrap publish (`0.1.0`) so all 14 packages exist on npmjs.com.
+#   2. Create GitHub repository Environment `npm` (optional reviewer/tag protection).
+#   3. Register this workflow (`publish-npm.yml`, repo `subotin94/Nulweld`, env `npm`) as a
+#      Trusted Publisher on all 14 packages (via npmjs.com UI or `npm trust github`).
+#   4. Cut future releases with `node scripts/publish-packages.mjs --bump <x.y.z>`, commit,
+#      tag `v<x.y.z>`, and push tags to `github`.
+
+name: Publish to npm
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run verification and print publish plan without publishing to npm'
+        type: boolean
+        required: false
+        default: false
+      tag:
+        description: 'Optional npm dist-tag override (e.g. latest, next); leave blank for auto'
+        type: string
+        required: false
+        default: ''
+      only:
+        description: 'Optional comma-separated package filter (e.g. @nulweld/web,@nulweld/cli)'
+        type: string
+        required: false
+        default: ''
+
+# Never cancel an in-progress npm publish partway through the 14-package release wave.
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
+
+# Least-privilege default; `id-token: write` is granted only to the `publish` job.
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (Audit, Lint, Tests, Build, Pack Smoke)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify Node 24+ and release tag alignment
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          echo "Node version: $(node -v)"
+          NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+          if [ "$NODE_MAJOR" -lt 24 ]; then
+            echo "::error::Nulweld requires Node.js >= 24.0.0 (found $(node -v))"
+            exit 1
+          fi
+
+          if [ "${REF_TYPE:-}" = "tag" ] && [[ "${REF_NAME:-}" == v* ]]; then
+            TAG_VERSION="${REF_NAME#v}"
+            PKG_VERSION="$(node --input-type=module -e 'import fs from "node:fs"; process.stdout.write(JSON.parse(fs.readFileSync("package.json", "utf8")).version);')"
+            if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+              echo "::error::Git tag v${TAG_VERSION} does not match package.json version ${PKG_VERSION}. Run 'node scripts/publish-packages.mjs --bump ${TAG_VERSION}' before tagging."
+              exit 1
+            fi
+            echo "Verified tag v${TAG_VERSION} matches package.json version ${PKG_VERSION}."
+          fi
+
+      # Zero external dependencies -> no `npm install` step required.
+      - name: Run zero-dependency & boundary audit
+        run: npm run audit
+
+      - name: Run workspace boundary lint & .d.ts check
+        run: |
+          set -euo pipefail
+          npm run lint
+          if [ -f .agents/skills/nulweld-review/scripts/check-dts.mjs ]; then
+            node .agents/skills/nulweld-review/scripts/check-dts.mjs
+          fi
+
+      - name: Run full test suite (node --test)
+        run: npm test
+
+      - name: Run production build for all apps
+        run: node packages/cli/nulweld.mjs run-many -t build --skip-cache
+
+      - name: Run publishable package staging & tarball consumer E2E smoke test
+        run: npm run smoke:pack
+
+  publish:
+    name: Publish @nulweld/* & Wrappers (OIDC Trusted Publishing)
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Intentionally omit `registry-url` so setup-node does NOT write an empty
+      # `_authToken=${NODE_AUTH_TOKEN}` into .npmrc — npm >= 11.5.1 exchanges the
+      # GitHub Actions OIDC JWT directly with registry.npmjs.org.
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Upgrade npm CLI for OIDC Trusted Publishing (>= 11.5.1)
+        run: |
+          set -euo pipefail
+          npm install -g npm@latest
+          echo "Node version: $(node -v)"
+          echo "npm version : $(npm -v)"
+
+      - name: Publish packages in topological order with Sigstore provenance
+        env:
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          DIST_TAG: ${{ inputs.tag || '' }}
+          ONLY_PKGS: ${{ inputs.only || '' }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "${DRY_RUN:-false}" = "true" ]; then
+            args+=(--dry-run --skip-smoke)
+          else
+            args+=(--publish --provenance --skip-existing --skip-smoke)
+          fi
+          if [ -n "${DIST_TAG:-}" ]; then
+            args+=(--tag "$DIST_TAG")
+          fi
+          if [ -n "${ONLY_PKGS:-}" ]; then
+            args+=(--only "$ONLY_PKGS")
+          fi
+
+          node scripts/publish-packages.mjs "${args[@]}"

@@ -5,6 +5,14 @@
   "type": "module",
   "license": "MIT",
   "description": "Zero-dependency, native-ESM full-stack web application framework & Nx-class workspace CLI with built-in TSX & SCSS compilers, Signals, Fluent UI, Schema validation, Data Mapper ORM, and NestJS-inspired Node 24 backend",
+  "homepage": "https://nulweld.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/subotin94/Nulweld.git"
+  },
+  "bugs": {
+    "url": "https://github.com/subotin94/Nulweld/issues"
+  },
   "engines": {
     "node": ">=24.0.0"
   },

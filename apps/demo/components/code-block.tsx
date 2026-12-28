@@ -229,6 +229,29 @@ function splitTokensByLine(tokens: CodeToken[]): CodeToken[][] {
   return lines;
 }
 
+interface CachedCodeTokens {
+  readonly tokens: CodeToken[];
+  readonly lines: CodeToken[][];
+}
+
+const MAX_TOKEN_CACHE = 160;
+const TOKEN_CACHE = new Map<string, CachedCodeTokens>();
+
+function getCachedCodeTokens(source: string, lang: CodeLanguage): CachedCodeTokens {
+  const key = `${lang}\0${source}`;
+  const cached = TOKEN_CACHE.get(key);
+  if (cached) return cached;
+  const tokens = tokenizeCode(source, lang);
+  const lines = splitTokensByLine(tokens);
+  const entry: CachedCodeTokens = { tokens, lines };
+  if (TOKEN_CACHE.size >= MAX_TOKEN_CACHE) {
+    const oldestKey = TOKEN_CACHE.keys().next().value;
+    if (oldestKey !== undefined) TOKEN_CACHE.delete(oldestKey);
+  }
+  TOKEN_CACHE.set(key, entry);
+  return entry;
+}
+
 export interface CodeBlockProps {
   readonly code: string;
   readonly language?: CodeLanguage;
@@ -286,8 +309,7 @@ export class CodeBlock extends Component<CodeBlockProps> {
       class: extraClass,
     } = this.props;
     const { t } = this.i18n;
-    const tokens = tokenizeCode(code, language);
-    const lines = splitTokensByLine(tokens);
+    const { tokens, lines } = getCachedCodeTokens(code, language);
     const showLineNumbers = lineNumbers !== undefined ? lineNumbers : !compact && lines.length >= 4;
 
     return (

@@ -2,6 +2,10 @@
 
 Official CLI launcher for the [Nulweld](https://nulweld.dev) zero-dependency full-stack web application framework.
 
+[Documentation](https://nulweld.dev/docs) · [GitHub Repository](https://github.com/subotin94/Nulweld) · [Report an Issue](https://github.com/subotin94/Nulweld/issues)
+
+If Nulweld helps you ship without dependency bloat, consider giving us a **star on [GitHub](https://github.com/subotin94/Nulweld)**!
+
 ## Quick Start
 
 ```bash

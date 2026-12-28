@@ -15,6 +15,7 @@ import { CodeBlock } from '../components/code-block.tsx';
 import { LinkButton } from '../components/link-button.tsx';
 import { DocEmbeddedDemo } from '../components/live-demos.tsx';
 import { ReadingProgressBar } from '../components/motion.tsx';
+import { GitHubIcon, GITHUB_REPO_URL } from '../components/github-icon.tsx';
 import { DOC_ARTICLES, DOC_CATEGORIES, findDocBySlug } from '../data/docs.ts';
 import type { DocArticle, DocSection } from '../data/docs.ts';
 import { NotFoundPage } from './not-found.tsx';
@@ -115,7 +116,11 @@ export function renderInlineMarkdown(text: string) {
 /** Backwards-compatible alias for pure VNode inline markdown rendering. */
 export const renderInlineCode = renderInlineMarkdown;
 
+const READING_MINUTES_CACHE = new WeakMap<DocArticle, number>();
+
 function estimateReadingMinutes(article: DocArticle): number {
+  const cached = READING_MINUTES_CACHE.get(article);
+  if (cached !== undefined) return cached;
   let words = article.summary.split(/\s+/).filter(Boolean).length;
   for (const sec of article.sections) {
     words += sec.heading.split(/\s+/).length;
@@ -123,8 +128,27 @@ function estimateReadingMinutes(article: DocArticle): number {
     if (sec.callout) words += sec.callout.body.split(/\s+/).filter(Boolean).length;
     if (sec.code) words += Math.round(sec.code.source.split('\n').length * 2.5);
   }
-  return Math.max(2, Math.round(words / 210));
+  const mins = Math.max(2, Math.round(words / 210));
+  READING_MINUTES_CACHE.set(article, mins);
+  return mins;
 }
+
+const DOC_API_COLUMNS = [
+  {
+    key: 'api',
+    label: 'API / Symbol',
+    render: (row: { api: string }) => <code class="nw-inline-code">{row.api}</code>,
+  },
+  {
+    key: 'signature',
+    label: 'Signature / Flags',
+    render: (row: { signature: string }) => <span class="nw-mono nw-muted">{row.signature}</span>,
+  },
+  {
+    key: 'notes',
+    label: 'Behavior',
+  },
+];
 
 function serializeArticleToMarkdown(article: DocArticle): string {
   const lines: string[] = [
@@ -220,6 +244,16 @@ class DocsToc extends Component<DocsTocProps> {
               <NcIcon name="cube" size="14px" />
               <span>{t('DOCS.OPEN_COMPONENTS')}</span>
             </LinkButton>
+            <a
+              href={GITHUB_REPO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="nw-toc-github-link"
+            >
+              <GitHubIcon size={14} />
+              <span>{t('DOCS.STAR_ON_GITHUB')}</span>
+              <NcIcon name="star" size="13px" status="warning" />
+            </a>
           </div>
         </div>
       </aside>
@@ -299,14 +333,23 @@ export class DocsPage extends Component {
     this.observedSlug = slug;
 
     const sectionIds = article.sections.map((s) => s.id);
+    let cachedEls: HTMLElement[] | null = null;
+
+    const resolveSectionEls = (): HTMLElement[] => {
+      if (cachedEls && cachedEls.length > 0 && cachedEls.every((el) => el.isConnected !== false)) {
+        return cachedEls;
+      }
+      cachedEls = sectionIds
+        .map((id) => document.getElementById(id))
+        .filter((el): el is HTMLElement => Boolean(el && typeof el.getBoundingClientRect === 'function'));
+      return cachedEls;
+    };
 
     const updateFromScroll = () => {
       this.scrollRafId = null;
       if (this.scrollLockTargetId !== null) return;
 
-      const sectionEls = sectionIds
-        .map((id) => document.getElementById(id))
-        .filter((el): el is HTMLElement => Boolean(el && typeof el.getBoundingClientRect === 'function'));
+      const sectionEls = resolveSectionEls();
       if (sectionEls.length === 0) return;
 
       const docEl = document.documentElement;
@@ -469,23 +512,6 @@ export class DocsPage extends Component {
     const nextDoc = currentIndex >= 0 && currentIndex < DOC_ARTICLES.length - 1 ? DOC_ARTICLES[currentIndex + 1] : null;
     const readMins = estimateReadingMinutes(article);
 
-    const apiColumns = [
-      {
-        key: 'api',
-        label: 'API / Symbol',
-        render: (row: { api: string }) => <code class="nw-inline-code">{row.api}</code>,
-      },
-      {
-        key: 'signature',
-        label: 'Signature / Flags',
-        render: (row: { signature: string }) => <span class="nw-mono nw-muted">{row.signature}</span>,
-      },
-      {
-        key: 'notes',
-        label: 'Behavior',
-      },
-    ];
-
     return (
       <div class="nw-docs-page-wrap">
         <ReadingProgressBar />
@@ -607,7 +633,7 @@ export class DocsPage extends Component {
 
                     {section.apiTable && section.apiTable.length > 0 ? (
                       <div class="nw-doc-table-wrap">
-                        <NcTable columns={apiColumns} rows={section.apiTable} rowKey="api" />
+                        <NcTable columns={DOC_API_COLUMNS} rows={section.apiTable} rowKey="api" />
                       </div>
                     ) : null}
 

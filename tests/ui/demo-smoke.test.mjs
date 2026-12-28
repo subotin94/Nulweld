@@ -1892,3 +1892,234 @@ test('demo/: M-9..M-14 & L-7/L-9..L-12 regressions — JSONC tokenizer, header v
     fs.rmSync(mirrorDir, { recursive: true, force: true });
   }
 });
+
+test('demo/: 240Hz+ smoothness invariants — zero GPU blur/paint loops, zero-VDOM-diff Reveal with shared listener cleanup, cached SpotlightCard rect, and isolated HomePage islands', async () => {
+  const scssPath = path.join(DEMO_DIR, 'styles.scss');
+  const compiledCss = compileScss(fs.readFileSync(scssPath, 'utf8'), scssPath, {
+    rootDir: DEMO_DIR,
+  }).css;
+
+  // 1. Compiled CSS must not animate filter: blur(...), background-position, or stroke-dashoffset
+  assert.doesNotMatch(
+    compiledCss,
+    /(?<![a-z-])filter\s*:\s*blur\s*\(/i,
+    'styles.scss must not apply filter: blur(...) (destroys 240Hz GPU frame budgets)',
+  );
+  assert.doesNotMatch(
+    compiledCss,
+    /\bbackground-position\s*:/i,
+    'styles.scss must not animate background-position (triggers per-frame main-thread paint)',
+  );
+  assert.doesNotMatch(
+    compiledCss,
+    /\bstroke-dashoffset\s*:/i,
+    'styles.scss must not animate stroke-dashoffset (triggers per-frame SVG paint)',
+  );
+  assert.match(
+    compiledCss,
+    /@supports\s*\(\s*animation-timeline:\s*scroll\(\)\s*\)/i,
+    'ReadingProgressBar must include compositor-native CSS scroll-driven animation fast-path',
+  );
+  assert.match(
+    compiledCss,
+    /\.nw-section\s*\{[^}]*content-visibility:\s*auto/i,
+    '.nw-section must use content-visibility: auto for off-screen layout/paint culling',
+  );
+
+  const mirrorDir = buildCompiledDemoMirror();
+  try {
+    const appMod = await import(pathToFileURL(path.join(mirrorDir, 'app.mjs')).href);
+    const motionMod = await import(pathToFileURL(path.join(mirrorDir, 'components/motion.mjs')).href);
+    const { render: vdomRender } = await import(pathToFileURL(path.join(ROOT_DIR, 'packages/core/index.js')).href);
+
+    await withMockDOM(async ({ document }) => {
+      const prevWin = globalThis.window;
+      const prevIO = globalThis.IntersectionObserver;
+      const prevRaf = globalThis.requestAnimationFrame;
+      const prevCaf = globalThis.cancelAnimationFrame;
+
+      /** @type {Map<string, Set<Function>>} */
+      const listeners = new Map();
+      let revealedTop = 2000;
+      let scrollY = 0;
+
+      globalThis.window = /** @type {any} */ ({
+        innerHeight: 900,
+        get scrollY() {
+          return scrollY;
+        },
+        location: { pathname: '/', search: '', hash: '', href: 'http://localhost:3000/' },
+        history: { pushState() {}, replaceState() {} },
+        scrollTo() {},
+        matchMedia: () => ({ matches: false }),
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, new Set());
+          listeners.get(type).add(fn);
+        },
+        removeEventListener(type, fn) {
+          listeners.get(type)?.delete(fn);
+        },
+      });
+      globalThis.IntersectionObserver = /** @type {any} */ (
+        class MockIO {
+          observe() {}
+          disconnect() {}
+        }
+      );
+      globalThis.requestAnimationFrame = undefined;
+      globalThis.cancelAnimationFrame = undefined;
+
+      const origCreate = document.createElement.bind(document);
+      document.createElement = (tag) => {
+        const el = origCreate(tag);
+        el.getBoundingClientRect = () => {
+          const cls = el.getAttribute('class') || '';
+          if (cls.includes('nw-reveal')) {
+            return { top: revealedTop, left: 0, width: 1000, height: 400 };
+          }
+          return { top: 0, left: 0, width: 1000, height: 400 };
+        };
+        return el;
+      };
+
+      try {
+        // 2. Shared Reveal listener: 6 Reveal blocks share 1 scroll listener and detach it once revealed
+        const root = document.createElement('div');
+        document.body.appendChild(root);
+        const app = appMod.createDemoApp({ mode: 'memory', initialPath: '/', stylesHref: null });
+        await app.inject(ROUTER_TOKEN).isReady();
+        app.mount(root);
+
+        // SiteHeader (1) + shared Reveal dispatcher (1) = 2 scroll listeners total (not 7!)
+        assert.equal(
+          (listeners.get('scroll') || new Set()).size,
+          2,
+          '6 Reveal blocks must share a single window scroll listener alongside SiteHeader',
+        );
+
+        // SiteHeader toggles scrolled class directly on scroll > 12px without breaking navbar
+        const headerEl = root.querySelector('.nw-header-wrap');
+        assert.ok(headerEl);
+        assert.equal(headerEl.classList.contains('nw-header-wrap--scrolled'), false);
+        scrollY = 48;
+        revealedTop = -200;
+        for (const fn of [...(listeners.get('scroll') || [])]) fn();
+        assert.equal(headerEl.classList.contains('nw-header-wrap--scrolled'), true);
+
+        // Once all Reveal blocks are visible, the shared Reveal scroll listener detaches completely
+        assert.equal(
+          (listeners.get('scroll') || new Set()).size,
+          1,
+          'Shared Reveal scroll listener must detach once all sections are revealed',
+        );
+
+        // Hero slider isolated island updates throughput & replicas cleanly
+        const incBtn = root.querySelector('button[aria-label="Increase replicas"]');
+        assert.ok(incBtn, 'HeroClusterScaler increase button must exist');
+        incBtn.dispatchEvent({ type: 'click' });
+        assert.equal(root.querySelector('.nw-mini-scaler-num')?.textContent, '7');
+
+        app.unmount();
+
+        // 3. SpotlightCard caches getBoundingClientRect across consecutive pointermoves until scroll/leave
+        const scRoot = document.createElement('div');
+        document.body.appendChild(scRoot);
+        vdomRender(h(motionMod.SpotlightCard, null, 'Card'), scRoot);
+        const host = scRoot.querySelector('.nw-spotlight-card');
+        const glow = scRoot.querySelector('.nw-spotlight-glow');
+        assert.ok(host && glow);
+
+        let rectReads = 0;
+        host.getBoundingClientRect = () => {
+          rectReads++;
+          return { left: 100, top: 50, width: 300, height: 200 };
+        };
+
+        host.dispatchEvent({ type: 'pointermove', clientX: 120, clientY: 70 });
+        host.dispatchEvent({ type: 'pointermove', clientX: 150, clientY: 90 });
+        host.dispatchEvent({ type: 'pointermove', clientX: 180, clientY: 110 });
+        assert.equal(rectReads, 1, 'SpotlightCard must read getBoundingClientRect once per hover session');
+        assert.equal(glow.style.transform, 'translate3d(80px, 60px, 0) translate(-50%, -50%)');
+
+        // Scroll invalidates cached rect so next pointermove re-measures accurately
+        for (const fn of [...(listeners.get('scroll') || [])]) fn();
+        host.dispatchEvent({ type: 'pointermove', clientX: 190, clientY: 120 });
+        assert.equal(rectReads, 2, 'Scroll must invalidate SpotlightCard cached rect');
+
+        host.dispatchEvent({ type: 'pointerleave' });
+        assert.equal((listeners.get('scroll') || new Set()).size, 0, 'pointerleave must detach SpotlightCard scroll invalidator');
+        vdomRender(null, scRoot);
+      } finally {
+        if (prevWin === undefined) delete globalThis.window;
+        else globalThis.window = prevWin;
+        if (prevIO === undefined) delete globalThis.IntersectionObserver;
+        else globalThis.IntersectionObserver = prevIO;
+        if (prevRaf === undefined) delete globalThis.requestAnimationFrame;
+        else globalThis.requestAnimationFrame = prevRaf;
+        if (prevCaf === undefined) delete globalThis.cancelAnimationFrame;
+        else globalThis.cancelAnimationFrame = prevCaf;
+      }
+    });
+  } finally {
+    fs.rmSync(mirrorDir, { recursive: true, force: true });
+  }
+});
+
+test('demo/ & npm manifests: public GitHub repository/issues URLs on every npm package and Star on GitHub CTAs across site', async () => {
+  const expectedRepoUrl = 'git+https://github.com/subotin94/Nulweld.git';
+  const expectedBugsUrl = 'https://github.com/subotin94/Nulweld/issues';
+  const expectedGithubHref = 'https://github.com/subotin94/Nulweld';
+
+  // 1. Verify root + all 12 packages/*/package.json + 2 npm/*/package.json point to GitHub
+  const manifestPaths = [
+    path.join(ROOT_DIR, 'package.json'),
+    ...fs
+      .readdirSync(path.join(ROOT_DIR, 'packages'), { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => path.join(ROOT_DIR, 'packages', d.name, 'package.json'))
+      .filter((p) => fs.existsSync(p)),
+    path.join(ROOT_DIR, 'npm', 'nulweld', 'package.json'),
+    path.join(ROOT_DIR, 'npm', 'create-nulweld', 'package.json'),
+  ];
+  assert.equal(manifestPaths.length, 15, 'Expected root + 12 @nulweld/* + 2 npm wrapper manifests');
+
+  for (const manifestPath of manifestPaths) {
+    const pkg = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const rel = path.relative(ROOT_DIR, manifestPath);
+    assert.equal(pkg.repository?.type, 'git', `${rel} must set repository.type = "git"`);
+    assert.equal(pkg.repository?.url, expectedRepoUrl, `${rel} must point repository.url to GitHub`);
+    assert.equal(pkg.bugs?.url, expectedBugsUrl, `${rel} must point bugs.url to GitHub Issues`);
+  }
+
+  // 2. Verify SSR output renders GitHub links & Star CTAs across Header, Hero, CTA Banner, Docs TOC, Footer, SEO JSON-LD & Quick Search
+  const mirrorDir = buildCompiledDemoMirror();
+  try {
+    const appMod = await import(pathToFileURL(path.join(mirrorDir, 'app.mjs')).href);
+    const searchMod = await import(pathToFileURL(path.join(mirrorDir, 'components/search-modal.mjs')).href);
+
+    const homeDoc = await appMod
+      .createDemoApp({ mode: 'memory', initialPath: '/', siteUrl: 'https://nulweld.dev', stylesHref: null })
+      .renderDocument();
+    assert.ok(homeDoc.head.includes(`"codeRepository":"${expectedGithubHref}"`), 'Home JSON-LD must include codeRepository');
+    assert.ok(homeDoc.html.includes('nw-github-btn'), 'Header must render GitHub Star button');
+    assert.ok(homeDoc.html.includes('nw-hero-github-link'), 'Hero must render Star on GitHub link');
+    assert.ok(homeDoc.html.includes('nw-github-cta'), 'Closing CTA banner must render Star on GitHub CTA');
+    assert.ok(homeDoc.html.includes('nw-footer-star-btn'), 'Footer must render Star Nulweld on GitHub CTA');
+    assert.ok(homeDoc.html.includes(`href="${expectedGithubHref}"`), 'Home must link to public GitHub repository');
+    assert.ok(homeDoc.html.includes(`href="${expectedBugsUrl}"`), 'Footer must link to GitHub Issues');
+    assert.doesNotMatch(homeDoc.html, /<a\b[^>]*>\s*<button\b/i, 'Home GitHub CTAs must not nest <button> inside <a>');
+
+    const docsDoc = await appMod
+      .createDemoApp({ mode: 'memory', initialPath: '/docs/getting-started', siteUrl: 'https://nulweld.dev', stylesHref: null })
+      .renderDocument();
+    assert.ok(docsDoc.html.includes('nw-toc-github-link'), 'Docs right TOC must render Star on GitHub link');
+
+    const ghMatches = searchMod.filterSearchEntries('github');
+    assert.ok(
+      ghMatches.some((m) => m.id === 'action-open-github' && m.to === expectedGithubHref),
+      'Quick Search query "github" must return Star Nulweld on GitHub action',
+    );
+  } finally {
+    fs.rmSync(mirrorDir, { recursive: true, force: true });
+  }
+});

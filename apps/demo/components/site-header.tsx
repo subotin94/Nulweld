@@ -12,6 +12,7 @@ import {
 import type { LocaleCode } from '../i18n/messages.ts';
 import { SEARCH_TOKEN } from './search-modal.tsx';
 import { NulweldLogo } from './nulweld-logo.tsx';
+import { GitHubIcon, GITHUB_REPO_URL } from './github-icon.tsx';
 
 const LOCALES: readonly LocaleCode[] = ['en', 'de'];
 
@@ -23,8 +24,10 @@ export class SiteHeader extends Component {
   private readonly router = inject(ROUTER_TOKEN);
 
   @Signal() mobileOpen: boolean = false;
-  @Signal() scrolled: boolean = false;
 
+  private headerRef: { current: HTMLElement | null } = { current: null };
+  private scrolled: boolean = false;
+  private scrollRafId: number | null = null;
   private lastFullPath: string | null = null;
   private removeKeyListener: (() => void) | null = null;
   private removeScrollListener: (() => void) | null = null;
@@ -45,13 +48,26 @@ export class SiteHeader extends Component {
         this.mobileOpen = false;
       }
     };
-    const onScroll = () => {
+    const syncScrolled = () => {
+      this.scrollRafId = null;
       const next = (window.scrollY || 0) > 12;
       if (next !== this.scrolled) {
         this.scrolled = next;
+        const headerEl = this.headerRef.current;
+        if (headerEl && headerEl.classList) {
+          headerEl.classList.toggle('nw-header-wrap--scrolled', next);
+        }
       }
     };
-    onScroll();
+    const onScroll = () => {
+      if (this.scrollRafId !== null) return;
+      if (typeof requestAnimationFrame === 'function') {
+        this.scrollRafId = requestAnimationFrame(syncScrolled);
+      } else {
+        syncScrolled();
+      }
+    };
+    syncScrolled();
     window.addEventListener('keydown', onKey);
     window.addEventListener('scroll', onScroll, { passive: true });
     this.removeKeyListener = () => {
@@ -75,6 +91,10 @@ export class SiteHeader extends Component {
       this.removeScrollListener();
       this.removeScrollListener = null;
     }
+    if (this.scrollRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.scrollRafId);
+      this.scrollRafId = null;
+    }
   }
 
   render() {
@@ -83,7 +103,10 @@ export class SiteHeader extends Component {
     const isDark = theme.value === 'dark';
 
     return (
-      <header class={this.scrolled ? 'nw-header-wrap nw-header-wrap--scrolled' : 'nw-header-wrap'}>
+      <header
+        ref={this.headerRef}
+        class={this.scrolled ? 'nw-header-wrap nw-header-wrap--scrolled' : 'nw-header-wrap'}
+      >
         <a href="#main-content" class="nw-skip-link">
           {t('SITE.SKIP_TO_CONTENT')}
         </a>
@@ -135,6 +158,20 @@ export class SiteHeader extends Component {
                   </NcBadge>
                 </NcTooltip>
               </div>
+
+              <NcTooltip text={t('SITE.GITHUB_STAR_TOOLTIP')} position="bottom">
+                <a
+                  href={GITHUB_REPO_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="nw-github-btn"
+                  aria-label={t('SITE.GITHUB_STAR')}
+                >
+                  <GitHubIcon size={15} />
+                  <NcIcon name="star" size="12px" status="warning" />
+                  <span class="nw-github-btn-label">{t('SITE.GITHUB_STAR_SHORT')}</span>
+                </a>
+              </NcTooltip>
 
               <div class="nw-lang-group" role="group" aria-label="Language">
                 {LOCALES.map((code) => (
@@ -212,6 +249,16 @@ export class SiteHeader extends Component {
                   <NcIcon name="zap" size="16px" />
                   <span>{t('SITE.NAV_PLAYGROUND')}</span>
                 </Link>
+                <a
+                  href={GITHUB_REPO_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="nw-mobile-link nw-mobile-link--github"
+                >
+                  <GitHubIcon size={16} />
+                  <span>{t('SITE.GITHUB_STAR')}</span>
+                  <NcIcon name="star" size="14px" status="warning" />
+                </a>
               </div>
 
               <div class="nw-mobile-drawer-footer">
