@@ -1,6 +1,6 @@
 {
   "name": "@nulweld/router",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Zero-dependency, signal-reactive, SSR-safe SPA router plugin for Nulweld.",
   "type": "module",
   "license": "MIT",
@@ -28,7 +28,7 @@
   "dependencies": {},
   "devDependencies": {},
   "peerDependencies": {
-    "@nulweld/web": "^0.1.3"
+    "@nulweld/web": "^0.1.4"
   },
   "homepage": "https://nulweld.dev",
   "repository": {

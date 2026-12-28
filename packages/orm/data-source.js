@@ -684,4 +684,3 @@ export class DataSource {
 export function createDataSource(options) {
   return new DataSource(options);
 }
-
