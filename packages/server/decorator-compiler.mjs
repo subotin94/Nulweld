@@ -1193,6 +1193,266 @@ function scanBalanced(src, p, openCode, closeCode, end = src.length, initialBrac
 }
 
 /**
+ * Attempt to scan a TypeScript generic type-argument / type-parameter list `<...>` inside an
+ * expression context (e.g. `new Map<\n K, { a: string; b: Map<X, Y>; }\n>()`, `fn<T>()`,
+ * `sql<Row>\`...\``, `foo as Map<\n K, V\n>`, `<T = string>(x: T) => x`).
+ * Returns the index immediately after the matching `>`, or `-1` when `<` is a comparison / shift
+ * operator rather than a valid generic angle-bracket list.
+ * @param {string} src
+ * @param {number} ltPos
+ * @param {number} end
+ * @returns {number}
+ */
+function scanTypeArgumentsInExpr(src, ltPos, end) {
+  if (ltPos >= end || src.charCodeAt(ltPos) !== 60) return -1;
+  // Reject `<=` and `<<`
+  const nextCh = ltPos + 1 < end ? src.charCodeAt(ltPos + 1) : -1;
+  if (nextCh === 61 || nextCh === 60) return -1;
+
+  let p = ltPos + 1;
+  let angle = 1;
+  let paren = 0;
+  let brace = 0;
+  let bracket = 0;
+  let hasAnyContent = false;
+  let sawTopLevelEquals = false;
+  let sawTopLevelTypeAtom = false;
+  let lastWasNewline = false;
+
+  while (p < end) {
+    const ch = src.charCodeAt(p);
+    if (isWhitespace(ch)) {
+      const wsStart = p;
+      p = skipWsAndComments(src, p, end);
+      if (hasNewlineBetween(src, wsStart, p)) lastWasNewline = true;
+      continue;
+    }
+    if (ch === 34 || ch === 39) {
+      p = skipString(src, p, end);
+      hasAnyContent = true;
+      if (paren === 0 && brace === 0 && bracket === 0) {
+        sawTopLevelTypeAtom = true;
+        lastWasNewline = false;
+      }
+      continue;
+    }
+    if (ch === 96) {
+      p = skipTemplate(src, p, end);
+      hasAnyContent = true;
+      if (paren === 0 && brace === 0 && bracket === 0) {
+        sawTopLevelTypeAtom = true;
+        lastWasNewline = false;
+      }
+      continue;
+    }
+    if (ch === 47 && p + 1 < end) {
+      const nc = src.charCodeAt(p + 1);
+      if (nc === 47 || nc === 42) {
+        const cs = p;
+        p = skipWsAndComments(src, p, end);
+        if (hasNewlineBetween(src, cs, p)) lastWasNewline = true;
+        continue;
+      }
+      if (paren === 0 && brace === 0 && bracket === 0) return -1;
+    }
+
+    if (ch === 40) {
+      hasAnyContent = true;
+      paren++;
+      p++;
+      continue;
+    }
+    if (ch === 41) {
+      if (paren === 0) return -1;
+      paren--;
+      if (paren === 0 && brace === 0 && bracket === 0) {
+        sawTopLevelTypeAtom = true;
+        lastWasNewline = false;
+      }
+      p++;
+      continue;
+    }
+    if (ch === 123) {
+      hasAnyContent = true;
+      brace++;
+      p++;
+      continue;
+    }
+    if (ch === 125) {
+      if (brace === 0) return -1;
+      brace--;
+      if (paren === 0 && brace === 0 && bracket === 0) {
+        sawTopLevelTypeAtom = true;
+        lastWasNewline = false;
+      }
+      p++;
+      continue;
+    }
+    if (ch === 91) {
+      hasAnyContent = true;
+      bracket++;
+      p++;
+      continue;
+    }
+    if (ch === 93) {
+      if (bracket === 0) return -1;
+      bracket--;
+      if (paren === 0 && brace === 0 && bracket === 0) {
+        sawTopLevelTypeAtom = true;
+        lastWasNewline = false;
+      }
+      p++;
+      continue;
+    }
+
+    if (ch === 60) {
+      const nc = p + 1 < end ? src.charCodeAt(p + 1) : -1;
+      if (paren === 0 && brace === 0 && bracket === 0 && (nc === 61 || nc === 60)) return -1;
+      hasAnyContent = true;
+      angle++;
+      if (paren === 0 && brace === 0 && bracket === 0) {
+        sawTopLevelTypeAtom = false;
+        lastWasNewline = false;
+      }
+      p++;
+      continue;
+    }
+    if (ch === 62) {
+      if (p > 0 && src.charCodeAt(p - 1) === 61) {
+        // Ignore `>` in `=>` function type arrow
+        if (paren === 0 && brace === 0 && bracket === 0) {
+          sawTopLevelTypeAtom = false;
+          lastWasNewline = false;
+        }
+        p++;
+        continue;
+      }
+      angle--;
+      p++;
+      if (angle === 0) {
+        if (!hasAnyContent || paren !== 0 || brace !== 0 || bracket !== 0) return -1;
+        const afterGenWs = skipWsAndComments(src, p, end);
+        if (sawTopLevelEquals) {
+          // Only valid for generic arrow type parameters `<T = Default>(...) => ...`
+          if (afterGenWs >= end || src.charCodeAt(afterGenWs) !== 40) return -1;
+          const afterParams = scanBalanced(src, afterGenWs, 40, 41, end);
+          if (afterParams === -1) return -1;
+          const afterParamsWs = skipWsAndComments(src, afterParams, end);
+          if (afterParamsWs >= end) return -1;
+          const ac = src.charCodeAt(afterParamsWs);
+          if (ac === 58) return p;
+          if (ac === 61 && src.charCodeAt(afterParamsWs + 1) === 62) return p;
+          return -1;
+        }
+        if (afterGenWs >= end) return p;
+        const ac = src.charCodeAt(afterGenWs);
+        if (
+          ac === 40 || ac === 96 || ac === 59 || ac === 44 ||
+          ac === 41 || ac === 93 || ac === 125 || ac === 46 ||
+          (ac === 63 && src.charCodeAt(afterGenWs + 1) === 46) ||
+          hasNewlineBetween(src, p, afterGenWs)
+        ) {
+          return p;
+        }
+        return -1;
+      }
+      if (paren === 0 && brace === 0 && bracket === 0) {
+        sawTopLevelTypeAtom = true;
+        lastWasNewline = false;
+      }
+      continue;
+    }
+
+    if (paren === 0 && brace === 0 && bracket === 0) {
+      // Semicolon at top-level of `<...>` is never a TS type argument (object types live inside `{...}`)
+      if (ch === 59) return -1;
+      // Reject expression-only binary/assignment/update operators at top-level
+      if (
+        (ch === 38 && src.charCodeAt(p + 1) === 38) || // `&&`
+        (ch === 124 && src.charCodeAt(p + 1) === 124) || // `||`
+        (ch === 61 && src.charCodeAt(p + 1) === 61) || // `==`
+        (ch === 33 && src.charCodeAt(p + 1) === 61) || // `!=`
+        (ch === 63 && src.charCodeAt(p + 1) === 63) || // `??`
+        (ch === 43 && (src.charCodeAt(p + 1) === 43 || src.charCodeAt(p + 1) === 61)) || // `++`, `+=`
+        (ch === 45 && (src.charCodeAt(p + 1) === 45 || src.charCodeAt(p + 1) === 61)) || // `--`, `-=`
+        ch === 42 || ch === 37 || ch === 94 || ch === 126 || ch === 33 // `*`, `%`, `^`, `~`, `!`
+      ) {
+        return -1;
+      }
+      if (ch === 61) {
+        if (src.charCodeAt(p + 1) === 62) {
+          // `=>` function type arrow
+          hasAnyContent = true;
+          sawTopLevelTypeAtom = false;
+          lastWasNewline = false;
+          p += 2;
+          continue;
+        }
+        // Single `=` is only valid as a default type parameter `<T = Default>`
+        if (angle !== 1 || !sawTopLevelTypeAtom) return -1;
+        hasAnyContent = true;
+        sawTopLevelEquals = true;
+        sawTopLevelTypeAtom = false;
+        lastWasNewline = false;
+        p++;
+        continue;
+      }
+      if (isIdentStart(ch)) {
+        const s = p;
+        p++;
+        while (p < end && isIdentPart(src.charCodeAt(p))) p++;
+        const word = src.slice(s, p);
+        hasAnyContent = true;
+        const isTypeConnector =
+          word === 'extends' || word === 'is' || word === 'in' || word === 'asserts';
+        const isTypePrefix =
+          word === 'keyof' || word === 'typeof' || word === 'readonly' ||
+          word === 'infer' || word === 'unique' || word === 'new' ||
+          word === 'abstract' || word === 'const' || word === 'out';
+        if (isTypeConnector) {
+          sawTopLevelTypeAtom = false;
+          lastWasNewline = false;
+        } else if (isTypePrefix) {
+          if (sawTopLevelTypeAtom && lastWasNewline) return -1;
+          sawTopLevelTypeAtom = false;
+          lastWasNewline = false;
+        } else {
+          if (sawTopLevelTypeAtom) return -1;
+          sawTopLevelTypeAtom = true;
+          lastWasNewline = false;
+        }
+        continue;
+      }
+      if (ch >= 48 && ch <= 57) {
+        if (sawTopLevelTypeAtom) return -1;
+        hasAnyContent = true;
+        p++;
+        while (p < end && (isIdentPart(src.charCodeAt(p)) || src.charCodeAt(p) === 46)) p++;
+        sawTopLevelTypeAtom = true;
+        lastWasNewline = false;
+        continue;
+      }
+      // Valid type punctuation: `,`, `|`, `&`, `?`, `:`, `.`, `-`, `+`
+      if (
+        ch === 44 || ch === 124 || ch === 38 || ch === 63 ||
+        ch === 58 || ch === 46 || ch === 45 || ch === 43
+      ) {
+        hasAnyContent = true;
+        sawTopLevelTypeAtom = false;
+        lastWasNewline = false;
+        p++;
+        continue;
+      }
+      return -1;
+    }
+
+    p++;
+  }
+
+  return -1;
+}
+
+/**
  * Determine whether `code` contains an `await` expression evaluated in its outer
  * enclosing scope (ignoring `await` inside nested `function`/`=>` bodies, class bodies,
  * comments, strings, regexes, property names `.await`, or object keys `{ await: ... }`).
@@ -2017,13 +2277,10 @@ function paramListHasParamProperty(source, start, end) {
         p++;
       } else {
         if (ch === 60 && paren === 0 && brace === 0 && bracket === 0) {
-          const afterGen = scanBalanced(source, p, 60, 62, end);
+          const afterGen = scanTypeArgumentsInExpr(source, p, end);
           if (afterGen !== -1) {
-            const afterGenWs = skipWsAndComments(source, afterGen, end);
-            if (afterGenWs < end && (source.charCodeAt(afterGenWs) === 40 || source.charCodeAt(afterGenWs) === 96)) {
-              p = afterGen;
-              continue;
-            }
+            p = afterGen;
+            continue;
           }
         }
         if (ch === 40) { paren++; exprLex?.onPunct('('); p++; continue; }
@@ -4561,13 +4818,10 @@ class DecoratorTransformer {
           continue;
         }
         if (ch === 60 && paren === 0 && brace === 0 && bracket === 0) {
-          const afterGen = scanBalanced(src, p, 60, 62, end);
+          const afterGen = scanTypeArgumentsInExpr(src, p, end);
           if (afterGen !== -1) {
-            const afterGenWs = skipWsAndComments(src, afterGen, end);
-            if (afterGenWs < end && (src.charCodeAt(afterGenWs) === 40 || src.charCodeAt(afterGenWs) === 96)) {
-              p = afterGen;
-              continue;
-            }
+            p = afterGen;
+            continue;
           }
         }
         if (ch === 40) { paren++; exprLex.onPunct('('); p++; continue; }
@@ -4766,6 +5020,9 @@ class DecoratorTransformer {
               (nc === 63 && (src.charCodeAt(p + 1) === 46 || src.charCodeAt(p + 1) === 63)) || // `?.`, `??`
               nc === 63 || nc === 58 || // `?`, `:`
               nc === 43 || nc === 45 || nc === 42 || nc === 47 || nc === 37 || // + - * / %
+              nc === 60 || nc === 62 || nc === 94 || // <, >, ^, <=, >=, <<, >>, >>>
+              (nc === 61 && src.charCodeAt(p + 1) === 61) || // `==`, `===`
+              (nc === 33 && src.charCodeAt(p + 1) === 61) || // `!=`, `!==`
               (nc === 38 && src.charCodeAt(p + 1) === 38) || // `&&`
               (nc === 124 && src.charCodeAt(p + 1) === 124); // `||`
             if (!continuesNext) {
@@ -4816,6 +5073,22 @@ class DecoratorTransformer {
           p++;
           prevContinues = true;
           lastNonWs = p;
+          continue;
+        }
+      }
+
+      if (inInit && ch === 60) {
+        const afterGen = scanTypeArgumentsInExpr(src, p, end);
+        if (afterGen !== -1) {
+          const afterGenWs = skipWsAndComments(src, afterGen, end);
+          const nextAfterGen = afterGenWs < end ? src.charCodeAt(afterGenWs) : -1;
+          if (initLex) {
+            if (hasNewlineBetween(src, p, afterGen)) initLex.noteNewline();
+            initLex.onIdent('__generic__', false);
+          }
+          p = afterGen;
+          lastNonWs = afterGen;
+          prevContinues = nextAfterGen === 40 || nextAfterGen === 96;
           continue;
         }
       }
@@ -4906,7 +5179,7 @@ class DecoratorTransformer {
           isPrefixBang ||
           ch === 124 || ch === 38 || ch === 63 || ch === 58 || ch === 44 ||
           ch === 61 || ch === 43 || ch === 45 || ch === 42 || ch === 47 || ch === 37 ||
-          ch === 46 || ch === 126;
+          ch === 46 || ch === 126 || ch === 60 || ch === 62 || ch === 94;
       } else {
         const isArrow = ch === 62 && p > 0 && src.charCodeAt(p - 1) === 61;
         const isPrefixOrNotEqBang =

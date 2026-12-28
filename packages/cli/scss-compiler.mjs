@@ -5,13 +5,18 @@
  * Supports:
  * - Single-line `//` comments (preserving `http://`, `https://`, `data:`, `url(...)`, strings)
  * - `@use 'path' [as alias | *]` and `@import 'path'` partial resolution with `rootDir`
- *   path-traversal protection, symlink escape protection, circular import detection, and `maxDepth`
+ *   path-traversal protection, symlink escape protection, workspace alias support,
+ *   circular import detection, and `maxDepth`
+ * - Built-in `sass:map` module (`map.has-key`, `map.get`, `map.merge`, `map.deep-merge`,
+ *   `map.set`, `map.keys`, `map.values`, `map.remove`)
  * - `$variables` (`!default`, `!global`, block scoping, `alias.$var`, `#{$var}` interpolation)
+ * - `@function` / `@return` (positional, default, keyword & rest params, lexical closures,
+ *   namespaced calls, direct value calls & `#{...}` interpolation) and `@error`
  * - `@mixin` / `@include` (default params, keyword args, namespaced mixins, `@content` blocks)
- * - `@if` / `@else if` / `@else`
+ * - `@if` / `@else if` / `@else`, `@each`, `@for`
  * - Deep rule nesting, `&` parent selector expansion, comma-separated selector lists
- * - Bubbling `@media`, `@supports`, `@container`, `@layer` + preserving `@keyframes`, `@font-face`,
- *   native CSS `var(--*)`, `calc()`, `color-mix()`, `:has()`
+ * - Bubbling `@media`, `@supports`, `@container`, `@layer`, `@starting-style`, `@scope` +
+ *   preserving `@keyframes`, `@font-face`, native CSS `var(--*)`, `calc()`, `color-mix()`, `:has()`
  */
 
 import fs from 'node:fs';
@@ -558,10 +563,53 @@ function scanStatementHeader(src, pos, end) {
 }
 
 /**
- * Parse a mixin parameter list: `($a, $b: 12px, $rest...)`.
- * @param {string} raw
+ * Given `src[openIdx] === '('`, find the matching closing `)` index (respecting quotes & escapes).
+ * @param {string} src
+ * @param {number} openIdx
+ * @param {number} end
+ * @param {string} filename
+ * @returns {number}
  */
-function parseMixinParams(raw) {
+function findMatchingParen(src, openIdx, end, filename) {
+  let depth = 0;
+  let i = openIdx;
+
+  while (i < end) {
+    const ch = src[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i++;
+      while (i < end) {
+        if (src[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (src[i] === q) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+
+  const { line, col } = getLineCol(src, openIdx);
+  throw new SyntaxError(`Unclosed '(' in ${filename}:${line}:${col}`);
+}
+
+/**
+ * Parse a `@mixin` or `@function` parameter list: `($a, $b: 12px, $rest...)`.
+ * @param {string} raw
+ * @param {'mixin' | 'function'} [kind='mixin']
+ */
+function parseParamList(raw, kind = 'mixin') {
   const trimmed = raw.trim();
   if (!trimmed) return [];
   const items = splitTopLevel(trimmed, ',');
@@ -584,7 +632,7 @@ function parseMixinParams(raw) {
       namePart = namePart.slice(0, -3).trim();
     }
     if (!namePart.startsWith('$')) {
-      throw new SyntaxError(`Invalid mixin parameter "${s}" (expected $name)`);
+      throw new SyntaxError(`Invalid ${kind} parameter "${s}" (expected $name)`);
     }
     params.push({
       name: canonName(namePart.slice(1)),
@@ -593,6 +641,105 @@ function parseMixinParams(raw) {
     });
   }
   return params;
+}
+
+/**
+ * Parse a `@mixin` or `@function` declaration signature `name[(params)]`.
+ * @param {'mixin' | 'function'} kind
+ * @param {string} atParams
+ * @param {string} filename
+ * @param {number} stmtStart
+ * @param {string} src
+ * @param {boolean} requireParens
+ */
+function parseCallableSignature(kind, atParams, filename, stmtStart, src, requireParens) {
+  const parenIdx = atParams.indexOf('(');
+  const name = (parenIdx === -1 ? atParams : atParams.slice(0, parenIdx)).trim();
+  let paramsRaw = '';
+
+  if (parenIdx !== -1) {
+    let pDepth = 0;
+    let closeParenIdx = -1;
+    let q = null;
+    for (let k = parenIdx; k < atParams.length; k++) {
+      const ch = atParams[k];
+      if (q) {
+        if (ch === '\\') {
+          k++;
+          continue;
+        }
+        if (ch === q) q = null;
+      } else if (ch === '"' || ch === "'") {
+        q = ch;
+      } else if (ch === '(') {
+        pDepth++;
+      } else if (ch === ')') {
+        pDepth--;
+        if (pDepth === 0) {
+          closeParenIdx = k;
+          break;
+        }
+      }
+    }
+    if (closeParenIdx === -1) {
+      const { line, col } = getLineCol(src, stmtStart);
+      throw new SyntaxError(
+        `Unclosed '(' in @${kind} "${name || atParams}" parameter list in ${filename}:${line}:${col}`,
+      );
+    }
+    const trailingAfterParams = atParams.slice(closeParenIdx + 1).trim();
+    if (trailingAfterParams) {
+      const { line, col } = getLineCol(src, stmtStart);
+      throw new SyntaxError(
+        `Unexpected trailing syntax "${trailingAfterParams}" after @${kind} "${name}" parameter list in ${filename}:${line}:${col}`,
+      );
+    }
+    paramsRaw = atParams.slice(parenIdx + 1, closeParenIdx);
+  } else if (requireParens) {
+    const { line, col } = getLineCol(src, stmtStart);
+    throw new SyntaxError(
+      `Missing '(' in @${kind} "${name || atParams}" parameter list in ${filename}:${line}:${col}`,
+    );
+  }
+
+  if (!name) {
+    const { line, col } = getLineCol(src, stmtStart);
+    throw new SyntaxError(`Missing @${kind} name in ${filename}:${line}:${col}`);
+  }
+
+  return {
+    name: canonName(name),
+    params: parseParamList(paramsRaw, kind),
+  };
+}
+
+/**
+ * Parse positional & keyword arguments inside `(...)` for `@include` or Sass function calls.
+ * @param {string} argsRaw
+ * @returns {Array<{ name: string | null, expr: string }>}
+ */
+function parseCallArgs(argsRaw) {
+  /** @type {Array<{ name: string | null, expr: string }>} */
+  const args = [];
+  if (!argsRaw.trim()) return args;
+  for (const part of splitTopLevel(argsRaw, ',')) {
+    const s = part.trim();
+    if (!s) continue;
+    // Check for keyword argument `$param: value`
+    const colonIdx = indexOfTopLevel(s, ':');
+    if (colonIdx !== -1) {
+      const lhs = s.slice(0, colonIdx).trim();
+      if (/^\$[a-zA-Z_-][a-zA-Z0-9_-]*$/.test(lhs)) {
+        args.push({
+          name: canonName(lhs.slice(1)),
+          expr: s.slice(colonIdx + 1).trim(),
+        });
+        continue;
+      }
+    }
+    args.push({ name: null, expr: s });
+  }
+  return args;
 }
 
 /**
@@ -661,29 +808,7 @@ function parseIncludeHeader(raw, filename, pos, src) {
     throw new SyntaxError(`Missing mixin name in @include at ${filename}:${line}:${col}`);
   }
 
-  /** @type {Array<{ name: string | null, expr: string }>} */
-  const args = [];
-  if (argsRaw.trim()) {
-    for (const part of splitTopLevel(argsRaw, ',')) {
-      const s = part.trim();
-      if (!s) continue;
-      // Check for keyword argument `$param: value`
-      const colonIdx = indexOfTopLevel(s, ':');
-      if (colonIdx !== -1) {
-        const lhs = s.slice(0, colonIdx).trim();
-        if (/^\$[a-zA-Z_-][a-zA-Z0-9_-]*$/.test(lhs)) {
-          args.push({
-            name: canonName(lhs.slice(1)),
-            expr: s.slice(colonIdx + 1).trim(),
-          });
-          continue;
-        }
-      }
-      args.push({ name: null, expr: s });
-    }
-  }
-
-  return { namespace, name: canonName(name), args };
+  return { namespace, name: canonName(name), args: parseCallArgs(argsRaw) };
 }
 
 /**
@@ -715,9 +840,13 @@ function parseUseParams(params, filename, pos, src) {
   const specifier = m[2];
   let alias = m[3] || null;
   if (!alias) {
-    // Default Sass namespace: stem without leading '_' and '.scss'
-    const base = path.basename(specifier).replace(/\.scss$/i, '').replace(/^_/, '');
-    alias = base;
+    if (specifier.startsWith('sass:')) {
+      alias = specifier.slice('sass:'.length);
+    } else {
+      // Default Sass namespace: stem without leading '_' and '.scss'
+      const base = path.basename(specifier).replace(/\.scss$/i, '').replace(/^_/, '');
+      alias = base;
+    }
   }
   return { specifier, alias };
 }
@@ -796,58 +925,28 @@ function parseBlock(src, start, end, filename) {
         i = closeBrace + 1;
 
         if (atName === 'mixin') {
-          const parenIdx = atParams.indexOf('(');
-          const name = (parenIdx === -1 ? atParams : atParams.slice(0, parenIdx)).trim();
-          let paramsRaw = '';
-          if (parenIdx !== -1) {
-            let pDepth = 0;
-            let closeParenIdx = -1;
-            let q = null;
-            for (let k = parenIdx; k < atParams.length; k++) {
-              const ch = atParams[k];
-              if (q) {
-                if (ch === '\\') {
-                  k++;
-                  continue;
-                }
-                if (ch === q) q = null;
-              } else if (ch === '"' || ch === "'") {
-                q = ch;
-              } else if (ch === '(') {
-                pDepth++;
-              } else if (ch === ')') {
-                pDepth--;
-                if (pDepth === 0) {
-                  closeParenIdx = k;
-                  break;
-                }
-              }
-            }
-            if (closeParenIdx === -1) {
-              const { line, col } = getLineCol(src, stmtStart);
-              throw new SyntaxError(
-                `Unclosed '(' in @mixin "${name || atParams}" parameter list in ${filename}:${line}:${col}`,
-              );
-            }
-            const trailingAfterParams = atParams.slice(closeParenIdx + 1).trim();
-            if (trailingAfterParams) {
-              const { line, col } = getLineCol(src, stmtStart);
-              throw new SyntaxError(
-                `Unexpected trailing syntax "${trailingAfterParams}" after @mixin "${name}" parameter list in ${filename}:${line}:${col}`,
-              );
-            }
-            paramsRaw = atParams.slice(parenIdx + 1, closeParenIdx);
-          }
-          if (!name) {
-            const { line, col } = getLineCol(src, stmtStart);
-            throw new SyntaxError(`Missing @mixin name in ${filename}:${line}:${col}`);
-          }
+          const sig = parseCallableSignature('mixin', atParams, filename, stmtStart, src, false);
           nodes.push({
             type: 'mixin',
-            name: canonName(name),
-            params: parseMixinParams(paramsRaw),
+            name: sig.name,
+            params: sig.params,
             body: parseBlock(src, innerStart, innerEnd, filename),
             pos: stmtStart,
+          });
+          continue;
+        }
+
+        if (atName === 'function') {
+          const sig = parseCallableSignature('function', atParams, filename, stmtStart, src, true);
+          const { line, col } = getLineCol(src, stmtStart);
+          nodes.push({
+            type: 'function',
+            name: sig.name,
+            params: sig.params,
+            body: parseBlock(src, innerStart, innerEnd, filename),
+            pos: stmtStart,
+            line,
+            col,
           });
           continue;
         }
@@ -955,13 +1054,6 @@ function parseBlock(src, start, end, filename) {
           continue;
         }
 
-        if (atName === 'function') {
-          const { line, col } = getLineCol(src, stmtStart);
-          throw new Error(
-            `Unsupported SCSS directive "@function" in ${filename}:${line}:${col} (use "@mixin" / "$variables" or native CSS "calc()" / "var()" instead)`,
-          );
-        }
-
         if (atName === 'at-root') {
           const { line, col } = getLineCol(src, stmtStart);
           throw new Error(
@@ -983,7 +1075,7 @@ function parseBlock(src, start, end, filename) {
       // Statement at-rule (terminated by `;` or end of block)
       i = delim === ';' ? next + 1 : next;
 
-      if (atName === 'mixin') {
+      if (atName === 'mixin' || atName === 'function') {
         const { line, col } = getLineCol(src, stmtStart);
         const parenIdx = atParams.indexOf('(');
         if (parenIdx !== -1) {
@@ -1006,11 +1098,38 @@ function parseBlock(src, start, end, filename) {
           if (pDepth !== 0) {
             const name = atParams.slice(0, parenIdx).trim();
             throw new SyntaxError(
-              `Unclosed '(' in @mixin "${name || atParams}" parameter list in ${filename}:${line}:${col}`,
+              `Unclosed '(' in @${atName} "${name || atParams}" parameter list in ${filename}:${line}:${col}`,
             );
           }
         }
-        throw new SyntaxError(`Missing '{' block for @mixin "${atParams}" in ${filename}:${line}:${col}`);
+        throw new SyntaxError(`Missing '{' block for @${atName} "${atParams}" in ${filename}:${line}:${col}`);
+      }
+
+      if (atName === 'return') {
+        const { line, col } = getLineCol(src, stmtStart);
+        if (!atParams) {
+          throw new SyntaxError(`Missing return expression in @return at ${filename}:${line}:${col}`);
+        }
+        nodes.push({
+          type: 'return',
+          expr: atParams,
+          pos: stmtStart,
+          line,
+          col,
+        });
+        continue;
+      }
+
+      if (atName === 'error') {
+        const { line, col } = getLineCol(src, stmtStart);
+        nodes.push({
+          type: 'error',
+          expr: atParams,
+          pos: stmtStart,
+          line,
+          col,
+        });
+        continue;
       }
 
       if (atName === 'forward') {
@@ -1186,11 +1305,13 @@ function parseBlock(src, start, end, filename) {
  * Create a lexical evaluation scope.
  * @param {any} parent
  * @param {any} [root]
+ * @param {boolean} [isControlFlow]
  */
 function createScope(parent = null, root = null, isControlFlow = false) {
   const scope = {
     vars: new Map(),
     mixins: new Map(),
+    functions: new Map(),
     namespaces: parent ? parent.namespaces : new Map(),
     parent,
     root: null,
@@ -1264,6 +1385,47 @@ function lookupMixin(scope, ns, name) {
 }
 
 /**
+ * Look up a local/unqualified Sass `@function` (or `*`-imported function) in lexical scope chain.
+ * Returns `null` when not found so native CSS functions (`var()`, `calc()`, `color-mix()`, etc.)
+ * pass through untouched.
+ * @param {any} scope
+ * @param {string} name
+ */
+function lookupLocalFunction(scope, name) {
+  const key = canonName(name);
+  let cur = scope;
+  while (cur) {
+    if (cur.functions && cur.functions.has(key)) {
+      return cur.functions.get(key);
+    }
+    cur = cur.parent;
+  }
+  return null;
+}
+
+/**
+ * Look up a namespaced Sass function (`alias.fn(...)`).
+ * @param {any} scope
+ * @param {string} ns
+ * @param {string} name
+ * @param {string} filename
+ */
+function lookupNamespacedFunction(scope, ns, name, filename) {
+  const mod = scope.namespaces.get(ns);
+  if (!mod) {
+    throw new ReferenceError(
+      `Unknown SCSS namespace "${ns}" when calling ${ns}.${name}() in ${filename}`,
+    );
+  }
+  const key = canonName(name);
+  const fn = mod.functions ? mod.functions.get(key) : null;
+  if (!fn) {
+    throw new ReferenceError(`Undefined SCSS function "${ns}.${name}" in ${filename}`);
+  }
+  return fn;
+}
+
+/**
  * Unquote a single quoted string literal (used by Sass `#{...}` interpolation).
  * Leaves multi-string lists like `"Segoe UI", "Arial"` intact.
  * @param {string} val
@@ -1292,9 +1454,11 @@ function unquote(val) {
  * @param {string} str
  * @param {any} scope
  * @param {string} filename
+ * @param {any} [ctx]
+ * @param {number} [depth]
  * @returns {string}
  */
-function evalInterpolations(str, scope, filename) {
+function evalInterpolations(str, scope, filename, ctx = null, depth = 0) {
   if (!str.includes('#{')) return str;
   let out = '';
   let i = 0;
@@ -1304,7 +1468,7 @@ function evalInterpolations(str, scope, filename) {
       const openIdx = i + 1;
       const closeIdx = findMatchingBrace(str, openIdx, str.length, filename);
       const inner = str.slice(openIdx + 1, closeIdx).trim();
-      const evaluated = evalValue(inner, scope, filename);
+      const evaluated = evalValue(inner, scope, filename, ctx, depth);
       out += unquote(evaluated);
       i = closeIdx + 1;
       continue;
@@ -1316,15 +1480,21 @@ function evalInterpolations(str, scope, filename) {
 }
 
 /**
- * Evaluate SCSS `$var`, `alias.$var`, and `#{...}` inside a value expression,
- * leaving strings (except `#{...}`), CSS custom properties (`--foo`), `var(--foo)`,
- * `calc(...)`, `color-mix(...)`, and `url(...)` completely intact.
+ * Evaluate SCSS `$var`, `alias.$var`, `alias.fn(...)`, user-defined `fn(...)`, and `#{...}`
+ * inside a value expression, leaving strings (except `#{...}`), CSS custom properties (`--foo`),
+ * `var(--foo)`, `calc(...)`, `color-mix(...)`, and `url(...)` completely intact.
  * @param {string} raw
  * @param {any} scope
  * @param {string} filename
+ * @param {any} [ctx]
+ * @param {number} [depth]
  * @returns {string}
  */
-function evalValue(raw, scope, filename) {
+function evalValue(raw, scope, filename, ctx = null, depth = 0) {
+  if (ctx && depth > ctx.maxDepth) {
+    throw new Error(`SCSS maximum recursion depth (${ctx.maxDepth}) exceeded in "${filename}"`);
+  }
+
   let out = '';
   const len = raw.length;
   let i = 0;
@@ -1336,7 +1506,7 @@ function evalValue(raw, scope, filename) {
     if (ch === '#' && raw[i + 1] === '{') {
       const closeIdx = findMatchingBrace(raw, i + 1, len, filename);
       const inner = raw.slice(i + 2, closeIdx).trim();
-      out += unquote(evalValue(inner, scope, filename));
+      out += unquote(evalValue(inner, scope, filename, ctx, depth));
       i = closeIdx + 1;
       continue;
     }
@@ -1357,7 +1527,7 @@ function evalValue(raw, scope, filename) {
         }
         if (c === q) break;
       }
-      out += evalInterpolations(s, scope, filename);
+      out += evalInterpolations(s, scope, filename, ctx, depth);
       continue;
     }
 
@@ -1365,8 +1535,8 @@ function evalValue(raw, scope, filename) {
     if (isUrlStart(raw, i)) {
       let s = raw.slice(i, i + 4);
       i += 4;
-      let depth = 1;
-      while (i < len && depth > 0) {
+      let pDepth = 1;
+      while (i < len && pDepth > 0) {
         const c = raw[i];
         s += c;
         i++;
@@ -1385,8 +1555,8 @@ function evalValue(raw, scope, filename) {
           }
           continue;
         }
-        if (c === '(') depth++;
-        else if (c === ')') depth--;
+        if (c === '(') pDepth++;
+        else if (c === ')') pDepth--;
       }
       if (s.endsWith(')')) {
         const inner = s.slice(4, -1);
@@ -1398,25 +1568,83 @@ function evalValue(raw, scope, filename) {
           !/^(?:https?:|data:|\/\/)/i.test(innerTrim) &&
           innerTrim.includes('$')
         ) {
-          out += `url(${evalValue(innerTrim, scope, filename)})`;
+          out += `url(${evalValue(innerTrim, scope, filename, ctx, depth)})`;
           continue;
         }
       }
-      out += evalInterpolations(s, scope, filename);
+      out += evalInterpolations(s, scope, filename, ctx, depth);
       continue;
     }
 
-    // Namespaced variable: `alias.$var` (allowing unary minus like `-tokens.$gap`)
-    if (/[a-zA-Z_]/.test(ch)) {
+    // Namespaced variable (`alias.$var`), namespaced function call (`alias.fn(...)`),
+    // or unqualified function call (`fn(...)`, allowing unary minus like `-tokens.$gap` / `-my-fn(...)`)
+    if (/[a-zA-Z_-]/.test(ch)) {
+      // Preserve CSS custom property prefixes `--*` untouched
+      if (ch === '-' && raw[i + 1] === '-') {
+        out += '--';
+        i += 2;
+        continue;
+      }
+
       const prev = i > 0 ? raw[i - 1] : '';
       const prevPrev = i > 1 ? raw[i - 2] : '';
       const isUnaryMinus = prev === '-' && !/[a-zA-Z0-9_-]/.test(prevPrev);
-      if (!/[a-zA-Z0-9_-]/.test(prev) || isUnaryMinus) {
-        const nsMatch = raw.slice(i).match(/^([a-zA-Z_][a-zA-Z0-9_-]*)\.\$([a-zA-Z_-][a-zA-Z0-9_-]*)/);
-        if (nsMatch) {
-          const val = lookupNamespacedVar(scope, nsMatch[1], nsMatch[2]);
-          out += val;
-          i += nsMatch[0].length;
+      const isBoundary = !/[a-zA-Z0-9_-]/.test(prev) || isUnaryMinus;
+
+      if (isBoundary && prev !== '.') {
+        if (ch !== '-') {
+          // 1. Namespaced variable: `alias.$var`
+          const nsVarMatch = raw.slice(i).match(/^([a-zA-Z_][a-zA-Z0-9_-]*)\.\$([a-zA-Z_-][a-zA-Z0-9_-]*)/);
+          if (nsVarMatch) {
+            const val = lookupNamespacedVar(scope, nsVarMatch[1], nsVarMatch[2]);
+            out += val;
+            i += nsVarMatch[0].length;
+            continue;
+          }
+
+          // 2. Namespaced function call: `alias.fn(...)`
+          const nsFnMatch = raw.slice(i).match(/^([a-zA-Z_][a-zA-Z0-9_-]*)\.([a-zA-Z_-][a-zA-Z0-9_-]*)\(/);
+          if (nsFnMatch) {
+            const ns = nsFnMatch[1];
+            const fnName = nsFnMatch[2];
+            const openParenIdx = i + nsFnMatch[0].length - 1;
+            const closeParenIdx = findMatchingParen(raw, openParenIdx, len, filename);
+            const argsRaw = raw.slice(openParenIdx + 1, closeParenIdx);
+            const fnDef = lookupNamespacedFunction(scope, ns, fnName, filename);
+            const parsedArgs = parseCallArgs(argsRaw);
+            out += ctx.invokeFunction(fnDef, parsedArgs, scope, filename, depth + 1);
+            i = closeParenIdx + 1;
+            continue;
+          }
+        }
+
+        // 3. Unqualified function call: `fn(...)` (invoke if registered in Sass scope;
+        //    otherwise keep native CSS function name + `(` and continue scanning inside arguments)
+        const fnMatch =
+          ch === '-'
+            ? raw.slice(i).match(/^(-[a-zA-Z_][a-zA-Z0-9_-]*)\(/)
+            : raw.slice(i).match(/^([a-zA-Z_][a-zA-Z0-9_-]*)\(/);
+        if (fnMatch) {
+          const fnName = fnMatch[1];
+          const fnDef = lookupLocalFunction(scope, fnName);
+          if (fnDef) {
+            const openParenIdx = i + fnMatch[0].length - 1;
+            const closeParenIdx = findMatchingParen(raw, openParenIdx, len, filename);
+            const argsRaw = raw.slice(openParenIdx + 1, closeParenIdx);
+            const parsedArgs = parseCallArgs(argsRaw);
+            out += ctx.invokeFunction(fnDef, parsedArgs, scope, filename, depth + 1);
+            i = closeParenIdx + 1;
+            continue;
+          }
+          if (ch === '-') {
+            // Emit `-` alone so unary minus before a Sass function (`-my-fn(...)`) matches at i + 1
+            out += '-';
+            i++;
+            continue;
+          }
+          // Native CSS function (`var(`, `calc(`, `color-mix(`, `linear-gradient(`, etc.)
+          out += fnMatch[0];
+          i += fnMatch[0].length;
           continue;
         }
       }
@@ -1546,16 +1774,421 @@ function sassValuesEqual(lhs, rhs) {
 }
 
 /**
+ * Check whether `str` is wrapped by a single matching pair of outer parentheses `(...)`.
+ * @param {string} str
+ */
+function hasWrappingParens(str) {
+  if (str.length < 2 || str[0] !== '(' || str[str.length - 1] !== ')') return false;
+  let depth = 0;
+  for (let i = 0; i < str.length - 1; i++) {
+    const ch = str[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i++;
+      while (i < str.length - 1) {
+        if (str[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (str[i] === q) break;
+        i++;
+      }
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return false;
+    }
+  }
+  return depth === 1;
+}
+
+/**
+ * Find index of an entry matching `keyScalar` in a parsed Sass map entry array.
+ * @param {Array<{ rawKey: string, keyScalar: ReturnType<typeof classifySassScalar>, value: string }>} entries
+ * @param {ReturnType<typeof classifySassScalar>} keyScalar
+ */
+function findMapEntryIndex(entries, keyScalar) {
+  for (let i = 0; i < entries.length; i++) {
+    if (sassValuesEqual(entries[i].keyScalar, keyScalar)) return i;
+  }
+  return -1;
+}
+
+/**
+ * Try to parse a Sass map string (`()`, `(k: v, ...)`) into an ordered entry list.
+ * @param {string} raw
+ * @returns {{ ok: true, entries: Array<{ rawKey: string, keyScalar: ReturnType<typeof classifySassScalar>, value: string }> } | { ok: false, error: string }}
+ */
+function tryParseSassMap(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (trimmed === '()') {
+    return { ok: true, entries: [] };
+  }
+  if (!hasWrappingParens(trimmed)) {
+    return { ok: false, error: `expected a Sass map, got "${trimmed}"` };
+  }
+  let inner = trimmed.slice(1, -1).trim();
+  while (inner && inner !== '()' && hasWrappingParens(inner) && indexOfTopLevel(inner, ':') === -1) {
+    inner = inner.slice(1, -1).trim();
+  }
+  if (!inner || inner === '()') {
+    return { ok: true, entries: [] };
+  }
+  const parts = splitTopLevel(inner, ',');
+  /** @type {Array<{ rawKey: string, keyScalar: ReturnType<typeof classifySassScalar>, value: string }>} */
+  const entries = [];
+  for (const part of parts) {
+    const item = part.trim();
+    if (!item) continue;
+    const colonIdx = indexOfTopLevel(item, ':');
+    if (colonIdx === -1) {
+      return { ok: false, error: `invalid Sass map entry "${item}"` };
+    }
+    const rawKey = item.slice(0, colonIdx).trim();
+    const value = item.slice(colonIdx + 1).trim();
+    const keyScalar = classifySassScalar(rawKey);
+    const existingIdx = findMapEntryIndex(entries, keyScalar);
+    if (existingIdx !== -1) {
+      entries[existingIdx] = { rawKey, keyScalar, value };
+    } else {
+      entries.push({ rawKey, keyScalar, value });
+    }
+  }
+  return { ok: true, entries };
+}
+
+/**
+ * Parse a Sass map string or throw a clear compile error naming `fnName`.
+ * @param {string} raw
+ * @param {string} fnName
+ * @param {string} filename
+ */
+function parseSassMap(raw, fnName, filename) {
+  const parsed = tryParseSassMap(raw);
+  if (!parsed.ok) {
+    throw new Error(`${fnName}(): ${parsed.error} in ${filename}`);
+  }
+  return parsed.entries;
+}
+
+/**
+ * Serialize a parsed Sass map entry list back into canonical Sass map syntax.
+ * @param {Array<{ rawKey: string, value: string }>} entries
+ */
+function serializeSassMap(entries) {
+  if (entries.length === 0) return '()';
+  return `(${entries.map((e) => `${e.rawKey}: ${e.value}`).join(', ')})`;
+}
+
+/**
+ * Merge two parsed Sass map entry lists (updating matching keys in place, appending new ones).
+ * @param {Array<{ rawKey: string, keyScalar: any, value: string }>} baseEntries
+ * @param {Array<{ rawKey: string, keyScalar: any, value: string }>} patchEntries
+ * @param {boolean} [deep]
+ */
+function mergeSassMapEntries(baseEntries, patchEntries, deep = false) {
+  const out = baseEntries.map((e) => ({ ...e }));
+  for (const patch of patchEntries) {
+    const idx = findMapEntryIndex(out, patch.keyScalar);
+    if (idx !== -1) {
+      if (deep) {
+        const a = tryParseSassMap(out[idx].value);
+        const b = tryParseSassMap(patch.value);
+        if (a.ok && b.ok) {
+          out[idx] = {
+            ...out[idx],
+            value: serializeSassMap(mergeSassMapEntries(a.entries, b.entries, true)),
+          };
+          continue;
+        }
+      }
+      out[idx] = { ...out[idx], value: patch.value };
+    } else {
+      out.push({ ...patch });
+    }
+  }
+  return out;
+}
+
+/**
+ * Recursively set or merge a nested path inside a Sass map.
+ * @param {Array<{ rawKey: string, keyScalar: any, value: string }>} entries
+ * @param {string[]} rawKeys
+ * @param {string} leafValue
+ * @param {boolean} mergeLeaf
+ * @param {string} fnName
+ * @param {string} filename
+ */
+function setNestedSassMapEntries(entries, rawKeys, leafValue, mergeLeaf, fnName, filename) {
+  const out = entries.map((e) => ({ ...e }));
+  const rawKey = rawKeys[0];
+  const keyScalar = classifySassScalar(rawKey);
+  const idx = findMapEntryIndex(out, keyScalar);
+
+  if (rawKeys.length === 1) {
+    if (mergeLeaf) {
+      const patchEntries = parseSassMap(leafValue, fnName, filename);
+      const existing = idx !== -1 ? tryParseSassMap(out[idx].value) : null;
+      const merged =
+        existing && existing.ok
+          ? serializeSassMap(mergeSassMapEntries(existing.entries, patchEntries, false))
+          : serializeSassMap(patchEntries);
+      if (idx !== -1) {
+        out[idx] = { ...out[idx], value: merged };
+      } else {
+        out.push({ rawKey, keyScalar, value: merged });
+      }
+    } else if (idx !== -1) {
+      out[idx] = { ...out[idx], value: leafValue };
+    } else {
+      out.push({ rawKey, keyScalar, value: leafValue });
+    }
+    return out;
+  }
+
+  const existing = idx !== -1 ? tryParseSassMap(out[idx].value) : null;
+  const childEntries = existing && existing.ok ? existing.entries : [];
+  const nextChild = setNestedSassMapEntries(
+    childEntries,
+    rawKeys.slice(1),
+    leafValue,
+    mergeLeaf,
+    fnName,
+    filename,
+  );
+  const serialized = serializeSassMap(nextChild);
+  if (idx !== -1) {
+    out[idx] = { ...out[idx], value: serialized };
+  } else {
+    out.push({ rawKey, keyScalar, value: serialized });
+  }
+  return out;
+}
+
+/**
+ * Create the zero-dependency built-in `sass:map` module.
+ */
+function createBuiltinSassMapModule() {
+  /** @type {Map<string, any>} */
+  const functions = new Map();
+
+  /**
+   * Resolve positional + optional keyword arguments for `sass:map` helpers.
+   * @param {string[]} positional
+   * @param {Map<string, string>} named
+   * @param {string} fnName
+   * @param {string} filename
+   */
+  const extractMapAndKeys = (positional, named, fnName, filename) => {
+    let mapVal = named.has('map') ? named.get('map') : undefined;
+    let posIdx = 0;
+    if (mapVal === undefined && posIdx < positional.length) {
+      mapVal = positional[posIdx++];
+    }
+    if (mapVal === undefined) {
+      throw new Error(`${fnName}(): missing required argument "$map" in ${filename}`);
+    }
+    /** @type {string[]} */
+    const keys = [];
+    if (named.has('key')) {
+      keys.push(named.get('key'));
+    }
+    while (posIdx < positional.length) {
+      keys.push(positional[posIdx++]);
+    }
+    return { mapVal, keys };
+  };
+
+  functions.set('has-key', {
+    builtin: true,
+    name: 'map.has-key',
+    /** @param {{ positional: string[], named: Map<string, string>, filename: string }} call */
+    invoke({ positional, named, filename }) {
+      const { mapVal, keys } = extractMapAndKeys(positional, named, 'map.has-key', filename);
+      if (keys.length === 0) {
+        throw new Error(`map.has-key(): missing required argument "$key" in ${filename}`);
+      }
+      let curEntries = parseSassMap(mapVal, 'map.has-key', filename);
+      for (let i = 0; i < keys.length; i++) {
+        const idx = findMapEntryIndex(curEntries, classifySassScalar(keys[i]));
+        if (idx === -1) return 'false';
+        if (i === keys.length - 1) return 'true';
+        const nested = tryParseSassMap(curEntries[idx].value);
+        if (!nested.ok) return 'false';
+        curEntries = nested.entries;
+      }
+      return 'false';
+    },
+  });
+
+  functions.set('get', {
+    builtin: true,
+    name: 'map.get',
+    /** @param {{ positional: string[], named: Map<string, string>, filename: string }} call */
+    invoke({ positional, named, filename }) {
+      const { mapVal, keys } = extractMapAndKeys(positional, named, 'map.get', filename);
+      if (keys.length === 0) {
+        throw new Error(`map.get(): missing required argument "$key" in ${filename}`);
+      }
+      let curEntries = parseSassMap(mapVal, 'map.get', filename);
+      for (let i = 0; i < keys.length; i++) {
+        const idx = findMapEntryIndex(curEntries, classifySassScalar(keys[i]));
+        if (idx === -1) return 'null';
+        if (i === keys.length - 1) return curEntries[idx].value;
+        const nested = tryParseSassMap(curEntries[idx].value);
+        if (!nested.ok) return 'null';
+        curEntries = nested.entries;
+      }
+      return 'null';
+    },
+  });
+
+  functions.set('merge', {
+    builtin: true,
+    name: 'map.merge',
+    /** @param {{ positional: string[], named: Map<string, string>, filename: string }} call */
+    invoke({ positional, named, filename }) {
+      let map1Val = named.has('map1') ? named.get('map1') : undefined;
+      let map2Val = named.has('map2') ? named.get('map2') : undefined;
+      let posIdx = 0;
+      if (map1Val === undefined && posIdx < positional.length) {
+        map1Val = positional[posIdx++];
+      }
+      const remaining = positional.slice(posIdx);
+      let nestedKeys = [];
+      if (map2Val === undefined) {
+        if (remaining.length === 0) {
+          throw new Error(`map.merge(): missing required argument "$map2" in ${filename}`);
+        }
+        map2Val = remaining[remaining.length - 1];
+        nestedKeys = remaining.slice(0, -1);
+      } else {
+        nestedKeys = remaining;
+      }
+      if (map1Val === undefined) {
+        throw new Error(`map.merge(): missing required argument "$map1" in ${filename}`);
+      }
+      const entries1 = parseSassMap(map1Val, 'map.merge', filename);
+      if (nestedKeys.length > 0) {
+        const updated = setNestedSassMapEntries(
+          entries1,
+          nestedKeys,
+          map2Val,
+          true,
+          'map.merge',
+          filename,
+        );
+        return serializeSassMap(updated);
+      }
+      const entries2 = parseSassMap(map2Val, 'map.merge', filename);
+      return serializeSassMap(mergeSassMapEntries(entries1, entries2, false));
+    },
+  });
+
+  functions.set('deep-merge', {
+    builtin: true,
+    name: 'map.deep-merge',
+    /** @param {{ positional: string[], named: Map<string, string>, filename: string }} call */
+    invoke({ positional, named, filename }) {
+      const map1Val = named.has('map1') ? named.get('map1') : positional[0];
+      const map2Val = named.has('map2') ? named.get('map2') : positional[named.has('map1') ? 0 : 1];
+      if (map1Val === undefined || map2Val === undefined) {
+        throw new Error(`map.deep-merge(): expected "$map1" and "$map2" in ${filename}`);
+      }
+      const entries1 = parseSassMap(map1Val, 'map.deep-merge', filename);
+      const entries2 = parseSassMap(map2Val, 'map.deep-merge', filename);
+      return serializeSassMap(mergeSassMapEntries(entries1, entries2, true));
+    },
+  });
+
+  functions.set('set', {
+    builtin: true,
+    name: 'map.set',
+    /** @param {{ positional: string[], named: Map<string, string>, filename: string }} call */
+    invoke({ positional, named, filename }) {
+      const mapVal = named.has('map') ? named.get('map') : positional[0];
+      const rest = named.has('map') ? [...positional] : positional.slice(1);
+      const valueVal = named.has('value') ? named.get('value') : rest.pop();
+      const keys = named.has('key') ? [named.get('key'), ...rest] : rest;
+      if (mapVal === undefined || keys.length === 0 || valueVal === undefined) {
+        throw new Error(`map.set(): expected "$map", "$key", and "$value" in ${filename}`);
+      }
+      const entries = parseSassMap(mapVal, 'map.set', filename);
+      const updated = setNestedSassMapEntries(entries, keys, valueVal, false, 'map.set', filename);
+      return serializeSassMap(updated);
+    },
+  });
+
+  functions.set('keys', {
+    builtin: true,
+    name: 'map.keys',
+    /** @param {{ positional: string[], named: Map<string, string>, filename: string }} call */
+    invoke({ positional, named, filename }) {
+      const mapVal = named.has('map') ? named.get('map') : positional[0];
+      if (mapVal === undefined) {
+        throw new Error(`map.keys(): missing required argument "$map" in ${filename}`);
+      }
+      const entries = parseSassMap(mapVal, 'map.keys', filename);
+      return entries.length === 0 ? '()' : entries.map((e) => e.rawKey).join(', ');
+    },
+  });
+
+  functions.set('values', {
+    builtin: true,
+    name: 'map.values',
+    /** @param {{ positional: string[], named: Map<string, string>, filename: string }} call */
+    invoke({ positional, named, filename }) {
+      const mapVal = named.has('map') ? named.get('map') : positional[0];
+      if (mapVal === undefined) {
+        throw new Error(`map.values(): missing required argument "$map" in ${filename}`);
+      }
+      const entries = parseSassMap(mapVal, 'map.values', filename);
+      return entries.length === 0 ? '()' : entries.map((e) => e.value).join(', ');
+    },
+  });
+
+  functions.set('remove', {
+    builtin: true,
+    name: 'map.remove',
+    /** @param {{ positional: string[], named: Map<string, string>, filename: string }} call */
+    invoke({ positional, named, filename }) {
+      const { mapVal, keys } = extractMapAndKeys(positional, named, 'map.remove', filename);
+      const entries = parseSassMap(mapVal, 'map.remove', filename);
+      if (keys.length === 0) return serializeSassMap(entries);
+      const removeScalars = keys.map((k) => classifySassScalar(k));
+      const filtered = entries.filter(
+        (entry) => !removeScalars.some((rs) => sassValuesEqual(entry.keyScalar, rs)),
+      );
+      return serializeSassMap(filtered);
+    },
+  });
+
+  return Object.freeze({
+    vars: new Map(),
+    mixins: new Map(),
+    functions,
+  });
+}
+
+const BUILTIN_SASS_MODULES = new Map([
+  ['sass:map', createBuiltinSassMapModule()],
+]);
+
+/**
  * Evaluate a Sass boolean condition for `@if` / `@else if`.
  * Parses boolean (`or`, `and`, `not`) and comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) AST
  * BEFORE substituting `$var` operands via `evalValue` so variable values can never inject operators.
  * @param {string} rawCond
  * @param {any} scope
  * @param {string} filename
+ * @param {any} [ctx]
+ * @param {number} [depth]
  * @returns {boolean}
  */
-function evalCondition(rawCond, scope, filename) {
-  return evalBoolExpr(rawCond.trim(), scope, filename);
+function evalCondition(rawCond, scope, filename, ctx = null, depth = 0) {
+  return evalBoolExpr(rawCond.trim(), scope, filename, ctx, depth);
 }
 
 /** @param {string} expr */
@@ -1576,13 +2209,15 @@ function hasBooleanOp(expr) {
  * @param {string} rawPart
  * @param {any} scope
  * @param {string} filename
+ * @param {any} [ctx]
+ * @param {number} [depth]
  */
-function evalComparisonOperand(rawPart, scope, filename) {
+function evalComparisonOperand(rawPart, scope, filename, ctx = null, depth = 0) {
   const inner = stripOuterParens(rawPart.trim());
   if (hasBooleanOp(inner)) {
-    return { kind: 'bool', value: evalBoolExpr(inner, scope, filename) };
+    return { kind: 'bool', value: evalBoolExpr(inner, scope, filename, ctx, depth) };
   }
-  const evaluated = evalValue(inner, scope, filename).trim();
+  const evaluated = evalValue(inner, scope, filename, ctx, depth).trim();
   return classifySassScalar(evaluated);
 }
 
@@ -1590,29 +2225,31 @@ function evalComparisonOperand(rawPart, scope, filename) {
  * @param {string} expr
  * @param {any} scope
  * @param {string} filename
+ * @param {any} [ctx]
+ * @param {number} [depth]
  */
-function evalBoolExpr(expr, scope, filename) {
+function evalBoolExpr(expr, scope, filename, ctx = null, depth = 0) {
   const s = stripOuterParens(expr);
 
   // Lowest precedence: ` or ` (lazy short-circuit before evaluating RHS `$var`s)
   const orParts = splitKeywordOp(s, 'or');
-  if (orParts.length > 1) return orParts.some((p) => evalBoolExpr(p, scope, filename));
+  if (orParts.length > 1) return orParts.some((p) => evalBoolExpr(p, scope, filename, ctx, depth));
 
   // Next: ` and ` (lazy short-circuit before evaluating RHS `$var`s)
   const andParts = splitKeywordOp(s, 'and');
-  if (andParts.length > 1) return andParts.every((p) => evalBoolExpr(p, scope, filename));
+  if (andParts.length > 1) return andParts.every((p) => evalBoolExpr(p, scope, filename, ctx, depth));
 
   // Unary `not ` or `not(...)`
   if (/^not(?:\s+|\()/i.test(s)) {
-    return !evalBoolExpr(s.slice(3).trim(), scope, filename);
+    return !evalBoolExpr(s.slice(3).trim(), scope, filename, ctx, depth);
   }
 
   // Binary comparisons (evaluate each side independently AFTER operator split)
   for (const op of ['==', '!=', '<=', '>=', '<', '>']) {
     const idx = findTopLevelOp(s, op);
     if (idx !== -1) {
-      const lhs = evalComparisonOperand(s.slice(0, idx), scope, filename);
-      const rhs = evalComparisonOperand(s.slice(idx + op.length), scope, filename);
+      const lhs = evalComparisonOperand(s.slice(0, idx), scope, filename, ctx, depth);
+      const rhs = evalComparisonOperand(s.slice(idx + op.length), scope, filename, ctx, depth);
       if (op === '==') return sassValuesEqual(lhs, rhs);
       if (op === '!=') return !sassValuesEqual(lhs, rhs);
       if (lhs.kind !== 'number' || rhs.kind !== 'number') {
@@ -1633,9 +2270,9 @@ function evalBoolExpr(expr, scope, filename) {
     }
   }
 
-  // Leaf expression: evaluate `$var` / interpolations and apply Sass truthiness
+  // Leaf expression: evaluate `$var` / function calls / interpolations and apply Sass truthiness
   // (only unquoted `false`, `null`, or empty value are falsy; quoted `"false"` is truthy)
-  const evaluated = evalValue(s, scope, filename).trim();
+  const evaluated = evalValue(s, scope, filename, ctx, depth).trim();
   const scalar = classifySassScalar(evaluated);
   if (scalar.kind === 'bool') return scalar.value;
   if (scalar.kind === 'null') return false;
@@ -1840,7 +2477,8 @@ function expandSelectors(parentSelectors, childRaw) {
 }
 
 /**
- * Verify that `targetPath` and its nearest existing ancestor stay inside `realRoot`.
+ * Verify that `targetPath` and its nearest existing ancestor (including dangling symlinks)
+ * stay inside `realRoot`.
  * @param {string} targetPath
  * @param {string} rootDir
  * @param {string} realRoot
@@ -1853,7 +2491,13 @@ function isSafePartialBoundary(targetPath, rootDir, realRoot) {
   }
   let probe = resolvedTarget;
   while (true) {
-    if (fs.existsSync(probe)) {
+    let lstat = null;
+    try {
+      lstat = fs.lstatSync(probe);
+    } catch {
+      lstat = null;
+    }
+    if (lstat) {
       try {
         const realProbe = fs.realpathSync(probe);
         return isWithinDir(realProbe, realRoot);
@@ -1867,51 +2511,58 @@ function isSafePartialBoundary(targetPath, rootDir, realRoot) {
   }
 }
 
+const FORBIDDEN_ALIAS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /**
- * Resolve an SCSS `@use` / `@import` partial specifier with strict `rootDir` traversal,
- * symlink escape protection, and `.scss`/`.css` extension enforcement.
- * @param {string} specifier
- * @param {string} fromFile
- * @param {string} rootDir
- * @returns {string}
+ * Normalize an alias map (`{ '@scope/lib/': '/abs/libs/lib', ... }`) into a sorted lookup list
+ * ordered longest-key-first so specific subpath aliases win over broader prefixes.
+ * @param {Record<string, string> | Map<string, string> | null | undefined} rawAliases
  */
-function resolvePartialPath(specifier, fromFile, rootDir) {
-  if (!specifier || specifier.includes('\0')) {
-    throw new Error(`Invalid SCSS import path "${specifier}"`);
+function normalizeScssAliases(rawAliases) {
+  if (!rawAliases) return [];
+  const rawEntries =
+    rawAliases instanceof Map
+      ? Array.from(rawAliases.entries())
+      : typeof rawAliases === 'object'
+        ? Object.entries(rawAliases)
+        : [];
+
+  /** @type {Array<{ key: string, target: string, isPrefix: boolean, isExplicitFile: boolean }>} */
+  const list = [];
+  for (const [k, v] of rawEntries) {
+    if (typeof k !== 'string' || !k || FORBIDDEN_ALIAS_KEYS.has(k)) continue;
+    if (typeof v !== 'string' || !v || v.includes('\0')) continue;
+    if (/^(?:https?:|data:|\/\/)/i.test(v)) continue;
+    const key = k.replace(/\\/g, '/');
+    const target = path.resolve(v);
+    const isPrefix = key.endsWith('/');
+    const isExplicitFile = !isPrefix && /\.(scss|css)$/i.test(target);
+    list.push({ key, target, isPrefix, isExplicitFile });
   }
+  list.sort((a, b) => b.key.length - a.key.length);
+  return list;
+}
 
-  const baseDir = path.dirname(path.resolve(fromFile));
-  const realRoot = safeRealpath(rootDir);
-
-  if (path.isAbsolute(specifier)) {
-    if (!isSafePartialBoundary(specifier, rootDir, realRoot)) {
-      throw new Error(
-        `SCSS path traversal blocked: "${specifier}" escapes rootDir "${rootDir}"`,
-      );
-    }
-  }
-
-  const normalizedSpec = specifier.replace(/\\/g, '/');
-  const targetBase = path.resolve(baseDir, normalizedSpec);
-
-  // Enforce traversal + ancestor symlink boundary BEFORE probing candidate files
-  if (!isSafePartialBoundary(targetBase, rootDir, realRoot)) {
-    throw new Error(
-      `SCSS path traversal blocked: "${specifier}" escapes rootDir "${rootDir}"`,
-    );
-  }
-
+/**
+ * Build candidate stylesheet paths for a resolved base target path.
+ * @param {string} targetBase
+ * @param {string} normalizedSpec
+ * @param {string} containmentRoot
+ * @param {string} realContainmentRoot
+ */
+function buildPartialCandidates(targetBase, normalizedSpec, containmentRoot, realContainmentRoot) {
   const dir = path.dirname(targetBase);
   const base = path.basename(targetBase);
   const isExplicitDirSpec =
+    normalizedSpec === '' ||
     normalizedSpec === '.' ||
     normalizedSpec === '..' ||
     normalizedSpec.endsWith('/') ||
     normalizedSpec.endsWith('/.') ||
     normalizedSpec.endsWith('/..');
   const isTargetRoot =
-    normalizePathKey(targetBase) === normalizePathKey(rootDir) ||
-    normalizePathKey(safeRealpath(targetBase)) === normalizePathKey(realRoot);
+    normalizePathKey(targetBase) === normalizePathKey(containmentRoot) ||
+    normalizePathKey(safeRealpath(targetBase)) === normalizePathKey(realContainmentRoot);
 
   /** @type {string[]} */
   const candidates = [];
@@ -1935,28 +2586,200 @@ function resolvePartialPath(specifier, fromFile, rootDir) {
     candidates.push(path.join(targetBase, '_index.scss'));
     candidates.push(path.join(targetBase, 'index.scss'));
   }
+  return candidates;
+}
 
-  for (const candidate of candidates) {
-    if (!isWithinDir(candidate, rootDir) && !isWithinDir(candidate, realRoot)) {
-      throw new Error(
-        `SCSS path traversal blocked: "${specifier}" escapes rootDir "${rootDir}"`,
-      );
+/**
+ * Resolve an SCSS `@use` / `@import` partial specifier with strict `rootDir` traversal,
+ * symlink escape protection, optional workspace alias resolution, and `.scss`/`.css` enforcement.
+ * @param {string} specifier
+ * @param {string} fromFile
+ * @param {string} rootDir
+ * @param {{ aliases?: Array<{ key: string, target: string, isPrefix: boolean, isExplicitFile: boolean }>, allowedAliasRoots?: string[], validateTarget?: ((realCandidate: string, specifier: string) => void) | null }} [resolveOpts]
+ * @returns {string}
+ */
+function resolvePartialPath(specifier, fromFile, rootDir, resolveOpts = {}) {
+  if (!specifier || specifier.includes('\0')) {
+    throw new Error(`Invalid SCSS import path "${specifier}"`);
+  }
+
+  const normalizedSpec = specifier.replace(/\\/g, '/');
+  const realRoot = safeRealpath(rootDir);
+  const aliases = Array.isArray(resolveOpts.aliases) ? resolveOpts.aliases : [];
+  const allowedAliasRoots = Array.isArray(resolveOpts.allowedAliasRoots)
+    ? resolveOpts.allowedAliasRoots.map((r) => ({ root: path.resolve(r), real: safeRealpath(r) }))
+    : [];
+  const validateTarget =
+    typeof resolveOpts.validateTarget === 'function' ? resolveOpts.validateTarget : null;
+
+  /**
+   * Find an authorizing containment root (`rootDir` or one of `allowedAliasRoots`) for `target`.
+   * @param {string} target
+   */
+  const findAuthorizingOuterRoot = (target) => {
+    if (isSafePartialBoundary(target, rootDir, realRoot)) {
+      return { root: rootDir, real: realRoot };
     }
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-      const realCandidate = fs.realpathSync(candidate);
-      if (!isWithinDir(realCandidate, realRoot)) {
+    for (const ar of allowedAliasRoots) {
+      if (isSafePartialBoundary(target, ar.root, ar.real)) {
+        return ar;
+      }
+    }
+    return null;
+  };
+
+  /**
+   * Probe candidate files under strict logical + realpath containment inside every required root.
+   * @param {string[]} candidates
+   * @param {Array<{ root: string, real: string, label: string }>} requiredRoots
+   */
+  const probeCandidates = (candidates, requiredRoots) => {
+    for (const candidate of candidates) {
+      for (const req of requiredRoots) {
+        if (!isWithinDir(candidate, req.root) && !isWithinDir(candidate, req.real)) {
+          throw new Error(
+            `SCSS path traversal blocked: "${specifier}" escapes ${req.label} "${req.root}"`,
+          );
+        }
+      }
+      let stat = null;
+      try {
+        stat = fs.existsSync(candidate) ? fs.statSync(candidate) : null;
+      } catch {
+        stat = null;
+      }
+      if (stat && stat.isFile()) {
+        const realCandidate = fs.realpathSync(candidate);
+        for (const req of requiredRoots) {
+          if (!isWithinDir(realCandidate, req.real)) {
+            throw new Error(
+              `SCSS path traversal blocked (symlink escape): "${specifier}" resolves outside ${req.label} "${req.root}"`,
+            );
+          }
+        }
+        if (!/\.(scss|css)$/i.test(realCandidate)) {
+          throw new Error(
+            `SCSS import blocked: "${specifier}" resolves to non-stylesheet file "${path.basename(realCandidate)}"`,
+          );
+        }
+        if (validateTarget) {
+          validateTarget(realCandidate, specifier);
+        }
+        return realCandidate;
+      }
+    }
+    return null;
+  };
+
+  // 1. Workspace / import-map alias resolution (bare specifiers like `@projectl/fantasy-ui/styles/theme`)
+  if (
+    aliases.length > 0 &&
+    !normalizedSpec.startsWith('./') &&
+    !normalizedSpec.startsWith('../') &&
+    normalizedSpec !== '.' &&
+    normalizedSpec !== '..' &&
+    !path.isAbsolute(specifier)
+  ) {
+    let matchedAlias = null;
+    let sub = '';
+    for (const entry of aliases) {
+      if (entry.isPrefix) {
+        if (normalizedSpec.startsWith(entry.key)) {
+          matchedAlias = entry;
+          sub = normalizedSpec.slice(entry.key.length);
+          break;
+        }
+      } else if (normalizedSpec === entry.key) {
+        matchedAlias = entry;
+        sub = '';
+        break;
+      } else if (!entry.isExplicitFile && normalizedSpec.startsWith(`${entry.key}/`)) {
+        matchedAlias = entry;
+        sub = normalizedSpec.slice(entry.key.length + 1);
+        break;
+      }
+    }
+
+    if (matchedAlias) {
+      const aliasContainmentRoot = matchedAlias.isExplicitFile
+        ? path.dirname(matchedAlias.target)
+        : matchedAlias.target;
+      const outerAuth = findAuthorizingOuterRoot(aliasContainmentRoot);
+      if (!outerAuth) {
         throw new Error(
-          `SCSS path traversal blocked (symlink escape): "${specifier}" resolves outside rootDir "${rootDir}"`,
+          `SCSS path traversal blocked: alias "${matchedAlias.key}" escapes rootDir "${rootDir}"`,
         );
       }
-      if (!/\.(scss|css)$/i.test(realCandidate)) {
+
+      const realAliasRoot = safeRealpath(aliasContainmentRoot);
+      const targetBase = sub ? path.resolve(matchedAlias.target, sub) : matchedAlias.target;
+
+      if (!isSafePartialBoundary(targetBase, aliasContainmentRoot, realAliasRoot)) {
         throw new Error(
-          `SCSS import blocked: "${specifier}" resolves to non-stylesheet file "${path.basename(realCandidate)}"`,
+          `SCSS path traversal blocked: "${specifier}" escapes alias "${matchedAlias.key}"`,
         );
       }
-      return realCandidate;
+      if (!isSafePartialBoundary(targetBase, outerAuth.root, outerAuth.real)) {
+        throw new Error(
+          `SCSS path traversal blocked: "${specifier}" escapes rootDir "${outerAuth.root}"`,
+        );
+      }
+
+      const candidates = matchedAlias.isExplicitFile
+        ? [matchedAlias.target]
+        : buildPartialCandidates(targetBase, sub, aliasContainmentRoot, realAliasRoot);
+      const requiredRoots = [
+        { root: aliasContainmentRoot, real: realAliasRoot, label: `alias "${matchedAlias.key}"` },
+        { root: outerAuth.root, real: outerAuth.real, label: 'rootDir' },
+      ];
+      const hit = probeCandidates(candidates, requiredRoots);
+      if (hit) return hit;
+
+      throw new Error(`Cannot resolve SCSS partial "${specifier}" from "${fromFile}"`);
     }
   }
+
+  // 2. Standard relative / root-contained path resolution
+  const baseDir = path.dirname(path.resolve(fromFile));
+  // If `fromFile` lives inside an explicitly authorized external alias root (e.g. `@nulweld/styles`),
+  // confine sibling relative imports inside that root rather than failing against `rootDir`.
+  let effectiveRoot = rootDir;
+  let realEffectiveRoot = realRoot;
+  if (!isWithinDir(baseDir, rootDir) && !isWithinDir(safeRealpath(baseDir), realRoot)) {
+    const fromAuth = findAuthorizingOuterRoot(baseDir);
+    if (fromAuth) {
+      effectiveRoot = fromAuth.root;
+      realEffectiveRoot = fromAuth.real;
+    }
+  }
+
+  if (path.isAbsolute(specifier)) {
+    if (!isSafePartialBoundary(specifier, effectiveRoot, realEffectiveRoot)) {
+      throw new Error(
+        `SCSS path traversal blocked: "${specifier}" escapes rootDir "${effectiveRoot}"`,
+      );
+    }
+  }
+
+  const targetBase = path.resolve(baseDir, normalizedSpec);
+
+  // Enforce traversal + ancestor symlink boundary BEFORE probing candidate files
+  if (!isSafePartialBoundary(targetBase, effectiveRoot, realEffectiveRoot)) {
+    throw new Error(
+      `SCSS path traversal blocked: "${specifier}" escapes rootDir "${effectiveRoot}"`,
+    );
+  }
+
+  const candidates = buildPartialCandidates(
+    targetBase,
+    normalizedSpec,
+    effectiveRoot,
+    realEffectiveRoot,
+  );
+  const hit = probeCandidates(candidates, [
+    { root: effectiveRoot, real: realEffectiveRoot, label: 'rootDir' },
+  ]);
+  if (hit) return hit;
 
   throw new Error(`Cannot resolve SCSS partial "${specifier}" from "${fromFile}"`);
 }
@@ -2060,7 +2883,13 @@ function formatOutput(items) {
  *
  * @param {string} source
  * @param {string} [filePath='input.scss']
- * @param {{ rootDir?: string, maxDepth?: number }} [options]
+ * @param {{
+ *   rootDir?: string,
+ *   maxDepth?: number,
+ *   aliases?: Record<string, string> | Map<string, string> | null,
+ *   allowedAliasRoots?: string[] | null,
+ *   validateTarget?: ((realCandidate: string, specifier: string) => void) | null,
+ * }} [options]
  * @returns {{ css: string, dependencies: string[] }}
  */
 export function compileScss(source, filePath = 'input.scss', options = {}) {
@@ -2070,10 +2899,15 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
     : path.dirname(resolvedEntry);
   const maxDepth =
     typeof options.maxDepth === 'number' && options.maxDepth > 0 ? options.maxDepth : 20;
+  const resolveOpts = {
+    aliases: normalizeScssAliases(options.aliases),
+    allowedAliasRoots: Array.isArray(options.allowedAliasRoots) ? options.allowedAliasRoots : [],
+    validateTarget: typeof options.validateTarget === 'function' ? options.validateTarget : null,
+  };
 
   /** @type {Map<string, string>} */
   const dependencies = new Map();
-  /** @type {Map<string, { vars: Map<string, string>, mixins: Map<string, any> }>} */
+  /** @type {Map<string, { vars: Map<string, string>, mixins: Map<string, any>, functions: Map<string, any> }>} */
   const moduleCache = new Map();
   /** @type {any[]} */
   const output = [];
@@ -2085,14 +2919,71 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
   /** @type {Array<{ nodes: any[], scope: any, filename: string } | null>} */
   const contentStack = [];
 
+  /** @type {{ maxDepth: number, invokeFunction: (fnDef: any, parsedArgs: Array<{ name: string | null, expr: string }>, callerScope: any, curFile: string, depth: number) => string }} */
+  const evalCtx = {
+    maxDepth,
+    invokeFunction(fnDef, parsedArgs, callerScope, curFile, depth) {
+      if (depth > maxDepth) {
+        throw new Error(`SCSS maximum recursion depth (${maxDepth}) exceeded in "${curFile}"`);
+      }
+      if (fnDef.builtin) {
+        /** @type {string[]} */
+        const positional = [];
+        /** @type {Map<string, string>} */
+        const named = new Map();
+        for (const arg of parsedArgs) {
+          const evaluated = evalValue(arg.expr, callerScope, curFile, evalCtx, depth).trim();
+          if (arg.name) {
+            named.set(arg.name, evaluated);
+          } else {
+            positional.push(evaluated);
+          }
+        }
+        return String(fnDef.invoke({ positional, named, filename: curFile }));
+      }
+
+      const fnScope = bindCallableScope(
+        fnDef,
+        parsedArgs,
+        callerScope,
+        curFile,
+        depth,
+        '@function',
+      );
+      const res = evalFunctionBody(fnDef.body, fnScope, fnDef.defFile, depth);
+      if (!res.returned) {
+        throw new Error(`SCSS @function "${fnDef.name}" finished without @return in ${fnDef.defFile}`);
+      }
+      return res.value;
+    },
+  };
+
+  /**
+   * Throw a formatted compile error for an `@error` directive.
+   * @param {any} node
+   * @param {any} scope
+   * @param {string} curFile
+   * @param {number} depth
+   */
+  function throwScssError(node, scope, curFile, depth) {
+    const rawMsg = node.expr ? evalValue(node.expr, scope, curFile, evalCtx, depth).trim() : '';
+    const msg = unquote(rawMsg);
+    const loc =
+      typeof node.line === 'number' && typeof node.col === 'number'
+        ? `${curFile}:${node.line}:${node.col}`
+        : curFile;
+    throw new Error(msg ? `SCSS @error: ${msg} in ${loc}` : `SCSS @error in ${loc}`);
+  }
+
   /**
    * Assign a `$var` node respecting `!default`, `!global`, and control-flow reassignment.
    * @param {any} node
    * @param {any} scope
    * @param {string} curFile
+   * @param {number} [depth]
    */
-  function assignVar(node, scope, curFile) {
-    const val = evalValue(node.value, scope, curFile).trim();
+  function assignVar(node, scope, curFile, depth = 0) {
+    const val = evalValue(node.value, scope, curFile, evalCtx, depth).trim();
     const existing = node.isGlobal
       ? scope.root.vars.has(node.name)
         ? { found: true, value: scope.root.vars.get(node.name), owner: scope.root }
@@ -2112,20 +3003,22 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
   }
 
   /**
-   * Bind mixin arguments into a fresh child scope of `mixin.defScope`.
-   * @param {any} mixin
-   * @param {any} node
+   * Bind `@mixin` or `@function` arguments into a fresh child scope of `callable.defScope`.
+   * @param {any} callable
+   * @param {Array<{ name: string | null, expr: string }>} args
    * @param {any} callerScope
    * @param {string} curFile
+   * @param {number} depth
+   * @param {'@mixin' | '@function'} kind
    */
-  function bindMixinScope(mixin, node, callerScope, curFile) {
-    const mixinScope = createScope(mixin.defScope, mixin.defScope.root);
+  function bindCallableScope(callable, args, callerScope, curFile, depth, kind) {
+    const callScope = createScope(callable.defScope, callable.defScope.root);
     /** @type {string[]} */
     const positional = [];
     /** @type {Map<string, string>} */
     const named = new Map();
-    for (const arg of node.args) {
-      const evaluated = evalValue(arg.expr, callerScope, curFile).trim();
+    for (const arg of args) {
+      const evaluated = evalValue(arg.expr, callerScope, curFile, evalCtx, depth).trim();
       if (arg.name) {
         named.set(arg.name, evaluated);
       } else {
@@ -2134,40 +3027,42 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
     }
 
     let posIdx = 0;
-    for (const param of mixin.params) {
+    for (const param of callable.params) {
       if (param.isRest) {
         const restVals = positional.slice(posIdx);
-        mixinScope.vars.set(param.name, restVals.join(', '));
+        callScope.vars.set(param.name, restVals.join(', '));
         posIdx = positional.length;
         continue;
       }
       if (named.has(param.name)) {
-        mixinScope.vars.set(param.name, named.get(param.name));
+        callScope.vars.set(param.name, named.get(param.name));
       } else if (posIdx < positional.length) {
-        mixinScope.vars.set(param.name, positional[posIdx++]);
+        callScope.vars.set(param.name, positional[posIdx++]);
       } else if (param.defaultExpr !== null) {
-        const defVal = evalValue(param.defaultExpr, mixinScope, mixin.defFile).trim();
-        mixinScope.vars.set(param.name, defVal);
+        const defVal = evalValue(param.defaultExpr, callScope, callable.defFile, evalCtx, depth).trim();
+        callScope.vars.set(param.name, defVal);
       } else {
         throw new Error(
-          `Missing required argument "$${param.name}" for @mixin ${mixin.name} in ${curFile}`,
+          `Missing required argument "$${param.name}" for ${kind} ${callable.name} in ${curFile}`,
         );
       }
     }
-    return mixinScope;
+    return callScope;
   }
 
   /**
    * Iterate an `@each` node with quote-aware splitting, single-entry map handling, and 3+ variables.
+   * Stops early if `callback(iterScope)` returns a truthy result (used by `@return` inside `@function`).
    * @param {any} node
    * @param {any} scope
    * @param {string} curFile
-   * @param {(iterScope: any) => void} callback
+   * @param {number} depth
+   * @param {(iterScope: any) => any} callback
    */
-  function iterateEachNode(node, scope, curFile, callback) {
-    const evaluatedList = evalValue(node.listExpr, scope, curFile).trim();
+  function iterateEachNode(node, scope, curFile, depth, callback) {
+    const evaluatedList = evalValue(node.listExpr, scope, curFile, evalCtx, depth).trim();
     const unwrapped = stripOuterParens(evaluatedList);
-    if (!unwrapped) return;
+    if (!unwrapped) return undefined;
 
     const commaParts = splitTopLevel(unwrapped, ',');
     const hasTopLevelComma = commaParts.length > 1;
@@ -2200,8 +3095,112 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
           iterScope.vars.set(node.vars[vi], parts[vi] !== undefined ? parts[vi] : 'null');
         }
       }
-      callback(iterScope);
+      const early = callback(iterScope);
+      if (early !== undefined) return early;
     }
+    return undefined;
+  }
+
+  /**
+   * Evaluate AST statements inside a `@function` body until `@return` or completion.
+   * @param {any[]} nodes
+   * @param {any} scope
+   * @param {string} curFile
+   * @param {number} depth
+   * @returns {{ returned: boolean, value: string }}
+   */
+  function evalFunctionBody(nodes, scope, curFile, depth) {
+    if (depth > maxDepth) {
+      throw new Error(`SCSS maximum recursion depth (${maxDepth}) exceeded in "${curFile}"`);
+    }
+
+    for (const node of nodes) {
+      switch (node.type) {
+        case 'var': {
+          assignVar(node, scope, curFile, depth);
+          break;
+        }
+
+        case 'function': {
+          scope.functions.set(node.name, {
+            builtin: false,
+            name: node.name,
+            params: node.params,
+            body: node.body,
+            defScope: scope,
+            defFile: curFile,
+          });
+          break;
+        }
+
+        case 'return': {
+          const val = evalValue(node.expr, scope, curFile, evalCtx, depth).trim();
+          return { returned: true, value: val };
+        }
+
+        case 'error': {
+          throwScssError(node, scope, curFile, depth);
+          break;
+        }
+
+        case 'if': {
+          let matchedBody = null;
+          for (const branch of node.branches) {
+            if (evalCondition(branch.cond, scope, curFile, evalCtx, depth)) {
+              matchedBody = branch.body;
+              break;
+            }
+          }
+          if (!matchedBody && node.elseBody) {
+            matchedBody = node.elseBody;
+          }
+          if (matchedBody) {
+            const branchScope = createScope(scope, null, true);
+            const res = evalFunctionBody(matchedBody, branchScope, curFile, depth + 1);
+            if (res.returned) return res;
+          }
+          break;
+        }
+
+        case 'each': {
+          const res = iterateEachNode(node, scope, curFile, depth, (iterScope) => {
+            const iterRes = evalFunctionBody(node.body, iterScope, curFile, depth + 1);
+            return iterRes.returned ? iterRes : undefined;
+          });
+          if (res && res.returned) return res;
+          break;
+        }
+
+        case 'for': {
+          const startNum = parseInt(evalValue(node.fromExpr, scope, curFile, evalCtx, depth).trim(), 10);
+          const endNum = parseInt(evalValue(node.toExpr, scope, curFile, evalCtx, depth).trim(), 10);
+          if (Number.isNaN(startNum) || Number.isNaN(endNum)) {
+            throw new Error(`Invalid @for bounds in "${curFile}"`);
+          }
+          const step = startNum <= endNum ? 1 : -1;
+          const limit = node.inclusive ? endNum : endNum - step;
+          let count = 0;
+          for (let n = startNum; step > 0 ? n <= limit : n >= limit; n += step) {
+            if (++count > 1000) {
+              throw new Error(`SCSS @for loop exceeded 1000 iterations in "${curFile}"`);
+            }
+            const iterScope = createScope(scope, null, true);
+            iterScope.vars.set(node.varName, String(n));
+            const iterRes = evalFunctionBody(node.body, iterScope, curFile, depth + 1);
+            if (iterRes.returned) return iterRes;
+          }
+          break;
+        }
+
+        default: {
+          throw new Error(
+            `SCSS statement "${node.type}" is not allowed inside @function in "${curFile}"`,
+          );
+        }
+      }
+    }
+
+    return { returned: false, value: '' };
   }
 
   /**
@@ -2236,7 +3235,25 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
     for (const node of nodes) {
       switch (node.type) {
         case 'use': {
-          const targetFile = resolvePartialPath(node.specifier, curFile, rootDir);
+          // Built-in Sass modules (e.g. `@use 'sass:map';`)
+          if (node.specifier.startsWith('sass:')) {
+            const builtinMod = BUILTIN_SASS_MODULES.get(node.specifier);
+            if (!builtinMod) {
+              throw new Error(
+                `Unsupported built-in Sass module "${node.specifier}" in "${curFile}"`,
+              );
+            }
+            if (node.alias === '*') {
+              for (const [k, v] of builtinMod.vars) scope.vars.set(k, v);
+              for (const [k, m] of builtinMod.mixins) scope.mixins.set(k, m);
+              for (const [k, f] of builtinMod.functions) scope.functions.set(k, f);
+            } else {
+              scope.namespaces.set(node.alias, builtinMod);
+            }
+            break;
+          }
+
+          const targetFile = resolvePartialPath(node.specifier, curFile, rootDir, resolveOpts);
           const targetKey = normalizePathKey(targetFile);
           if (activeFileKeys.includes(targetKey)) {
             throw new Error(
@@ -2261,7 +3278,11 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
               activeFiles.pop();
               activeFileKeys.pop();
             }
-            modExports = { vars: modScope.vars, mixins: modScope.mixins };
+            modExports = {
+              vars: modScope.vars,
+              mixins: modScope.mixins,
+              functions: modScope.functions,
+            };
             moduleCache.set(targetKey, modExports);
           }
 
@@ -2272,6 +3293,9 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
             for (const [k, m] of modExports.mixins) {
               scope.mixins.set(k, m);
             }
+            for (const [k, f] of modExports.functions) {
+              scope.functions.set(k, f);
+            }
           } else {
             scope.namespaces.set(node.alias, modExports);
           }
@@ -2280,7 +3304,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
 
         case 'import': {
           for (const spec of node.specifiers) {
-            const targetFile = resolvePartialPath(spec, curFile, rootDir);
+            const targetFile = resolvePartialPath(spec, curFile, rootDir, resolveOpts);
             const targetKey = normalizePathKey(targetFile);
             if (activeFileKeys.includes(targetKey)) {
               throw new Error(
@@ -2306,7 +3330,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
         }
 
         case 'var': {
-          assignVar(node, scope, curFile);
+          assignVar(node, scope, curFile, depth);
           break;
         }
 
@@ -2321,9 +3345,41 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
           break;
         }
 
+        case 'function': {
+          scope.functions.set(node.name, {
+            builtin: false,
+            name: node.name,
+            params: node.params,
+            body: node.body,
+            defScope: scope,
+            defFile: curFile,
+          });
+          break;
+        }
+
+        case 'error': {
+          throwScssError(node, scope, curFile, depth);
+          break;
+        }
+
+        case 'return': {
+          const loc =
+            typeof node.line === 'number' && typeof node.col === 'number'
+              ? `${curFile}:${node.line}:${node.col}`
+              : curFile;
+          throw new Error(`SCSS @return is only allowed inside @function in ${loc}`);
+        }
+
         case 'include': {
           const mixin = lookupMixin(scope, node.namespace, node.name);
-          const mixinScope = bindMixinScope(mixin, node, scope, curFile);
+          const mixinScope = bindCallableScope(
+            mixin,
+            node.args,
+            scope,
+            curFile,
+            depth,
+            '@mixin',
+          );
 
           // Always push (null when contentless) so nested contentless @include never leaks outer @content
           contentStack.push(
@@ -2355,7 +3411,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
         case 'if': {
           let matchedBody = null;
           for (const branch of node.branches) {
-            if (evalCondition(branch.cond, scope, curFile)) {
+            if (evalCondition(branch.cond, scope, curFile, evalCtx, depth)) {
               matchedBody = branch.body;
               break;
             }
@@ -2371,15 +3427,15 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
         }
 
         case 'each': {
-          iterateEachNode(node, scope, curFile, (iterScope) => {
+          iterateEachNode(node, scope, curFile, depth, (iterScope) => {
             evalNodes(node.body, iterScope, selectors, atStack, curFile, depth + 1, ownRule);
           });
           break;
         }
 
         case 'for': {
-          const startNum = parseInt(evalValue(node.fromExpr, scope, curFile).trim(), 10);
-          const endNum = parseInt(evalValue(node.toExpr, scope, curFile).trim(), 10);
+          const startNum = parseInt(evalValue(node.fromExpr, scope, curFile, evalCtx, depth).trim(), 10);
+          const endNum = parseInt(evalValue(node.toExpr, scope, curFile, evalCtx, depth).trim(), 10);
           if (Number.isNaN(startNum) || Number.isNaN(endNum)) {
             throw new Error(`Invalid @for bounds in "${curFile}"`);
           }
@@ -2398,12 +3454,12 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
         }
 
         case 'decl': {
-          const prop = evalInterpolations(node.prop, scope, curFile).trim();
-          // Per Sass spec, CSS custom properties (`--*`) only evaluate `#{$var}` interpolations,
-          // preserving bare `$tokens` like `--currency: $USD` verbatim.
+          const prop = evalInterpolations(node.prop, scope, curFile, evalCtx, depth).trim();
+          // Per Sass spec, CSS custom properties (`--*`) only evaluate `#{$var}` / `#{fn()}`
+          // interpolations, preserving bare `$tokens` like `--currency: $USD` verbatim.
           const evaluatedVal = prop.startsWith('--')
-            ? evalInterpolations(node.value, scope, curFile)
-            : evalValue(node.value, scope, curFile);
+            ? evalInterpolations(node.value, scope, curFile, evalCtx, depth)
+            : evalValue(node.value, scope, curFile, evalCtx, depth);
           const val = evaluatedVal.replace(/\s*\r?\n\s*/g, ' ').trim();
           if (ownRule) {
             ownRule.decls.push({ prop, value: val });
@@ -2418,7 +3474,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
         }
 
         case 'rule': {
-          const interpSel = evalInterpolations(node.selector, scope, curFile);
+          const interpSel = evalInterpolations(node.selector, scope, curFile, evalCtx, depth);
           const nextSelectors = expandSelectors(selectors, interpSel);
           const childScope = createScope(scope);
           evalNodes(node.body, childScope, nextSelectors, atStack, curFile, depth + 1, null);
@@ -2426,7 +3482,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
         }
 
         case 'at-block': {
-          const params = evalValue(node.params, scope, curFile).trim();
+          const params = evalValue(node.params, scope, curFile, evalCtx, depth).trim();
           const nextAtStack = pushAtRule(atStack, node.name, params);
           const childScope = createScope(scope);
           evalNodes(node.body, childScope, selectors, nextAtStack, curFile, depth + 1, null);
@@ -2434,7 +3490,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
         }
 
         case 'preserved-at-block': {
-          const params = evalValue(node.params, scope, curFile).trim();
+          const params = evalValue(node.params, scope, curFile, evalCtx, depth).trim();
           const bodyEvaluated = evalPreservedAtBody(node.rawBody, scope, curFile, depth + 1);
           const header = params ? `@${node.name} ${params}` : `@${node.name}`;
           output.push({
@@ -2446,7 +3502,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
         }
 
         case 'at-stmt': {
-          const params = evalValue(node.params, scope, curFile).trim();
+          const params = evalValue(node.params, scope, curFile, evalCtx, depth).trim();
           output.push({
             atStack: [...atStack],
             kind: 'raw',
@@ -2463,8 +3519,8 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
 
   /**
    * Format & evaluate variables, interpolations, and control flow (`@if`, `@each`, `@for`,
-   * `@include`, `@content`) inside preserved at-rule blocks (`@keyframes`, `@font-face`, etc.)
-   * without expanding selectors against outer rules.
+   * `@include`, `@content`, `@function`, `@error`) inside preserved at-rule blocks (`@keyframes`,
+   * `@font-face`, etc.) without expanding selectors against outer rules.
    * @param {string} rawBody
    * @param {any} scope
    * @param {string} curFile
@@ -2489,22 +3545,44 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
       for (const n of nodes) {
         switch (n.type) {
           case 'decl': {
-            const p = evalInterpolations(n.prop, curScope, file).trim();
+            const p = evalInterpolations(n.prop, curScope, file, evalCtx, curDepth).trim();
             const evaluatedVal = p.startsWith('--')
-              ? evalInterpolations(n.value, curScope, file)
-              : evalValue(n.value, curScope, file);
+              ? evalInterpolations(n.value, curScope, file, evalCtx, curDepth)
+              : evalValue(n.value, curScope, file, evalCtx, curDepth);
             const v = evaluatedVal.replace(/\s*\r?\n\s*/g, ' ').trim();
             lines.push(`${indent}${p}: ${v};`);
             break;
           }
           case 'var': {
-            assignVar(n, curScope, file);
+            assignVar(n, curScope, file, curDepth);
             break;
+          }
+          case 'function': {
+            curScope.functions.set(n.name, {
+              builtin: false,
+              name: n.name,
+              params: n.params,
+              body: n.body,
+              defScope: curScope,
+              defFile: file,
+            });
+            break;
+          }
+          case 'error': {
+            throwScssError(n, curScope, file, curDepth);
+            break;
+          }
+          case 'return': {
+            const loc =
+              typeof n.line === 'number' && typeof n.col === 'number'
+                ? `${file}:${n.line}:${n.col}`
+                : file;
+            throw new Error(`SCSS @return is only allowed inside @function in ${loc}`);
           }
           case 'if': {
             let matchedBody = null;
             for (const branch of n.branches) {
-              if (evalCondition(branch.cond, curScope, file)) {
+              if (evalCondition(branch.cond, curScope, file, evalCtx, curDepth)) {
                 matchedBody = branch.body;
                 break;
               }
@@ -2517,14 +3595,14 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
             break;
           }
           case 'each': {
-            iterateEachNode(n, curScope, file, (iterScope) => {
+            iterateEachNode(n, curScope, file, curDepth, (iterScope) => {
               evalPreservedNodes(n.body, iterScope, file, indent, curDepth + 1);
             });
             break;
           }
           case 'for': {
-            const startNum = parseInt(evalValue(n.fromExpr, curScope, file).trim(), 10);
-            const endNum = parseInt(evalValue(n.toExpr, curScope, file).trim(), 10);
+            const startNum = parseInt(evalValue(n.fromExpr, curScope, file, evalCtx, curDepth).trim(), 10);
+            const endNum = parseInt(evalValue(n.toExpr, curScope, file, evalCtx, curDepth).trim(), 10);
             if (Number.isNaN(startNum) || Number.isNaN(endNum)) {
               throw new Error(`Invalid @for bounds in "${file}"`);
             }
@@ -2543,7 +3621,14 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
           }
           case 'include': {
             const mixin = lookupMixin(curScope, n.namespace, n.name);
-            const mixinScope = bindMixinScope(mixin, n, curScope, file);
+            const mixinScope = bindCallableScope(
+              mixin,
+              n.args,
+              curScope,
+              file,
+              curDepth,
+              '@mixin',
+            );
             contentStack.push(
               n.contentBody ? { nodes: n.contentBody, scope: curScope, filename: file } : null,
             );
@@ -2567,7 +3652,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
             break;
           }
           case 'rule': {
-            const sel = evalInterpolations(n.selector, curScope, file).trim();
+            const sel = evalInterpolations(n.selector, curScope, file, evalCtx, curDepth).trim();
             const ruleScope = createScope(curScope);
             lines.push(`${indent}${sel} {`);
             evalPreservedNodes(n.body, ruleScope, file, `${indent}  `, curDepth + 1);
@@ -2575,12 +3660,12 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
             break;
           }
           case 'at-stmt': {
-            const p = evalValue(n.params, curScope, file).trim();
+            const p = evalValue(n.params, curScope, file, evalCtx, curDepth).trim();
             lines.push(p ? `${indent}@${n.name} ${p};` : `${indent}@${n.name};`);
             break;
           }
           case 'at-block': {
-            const p = evalValue(n.params, curScope, file).trim();
+            const p = evalValue(n.params, curScope, file, evalCtx, curDepth).trim();
             const hdr = p ? `@${n.name} ${p}` : `@${n.name}`;
             lines.push(`${indent}${hdr} {`);
             evalPreservedNodes(n.body, createScope(curScope), file, `${indent}  `, curDepth + 1);
@@ -2588,7 +3673,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
             break;
           }
           case 'preserved-at-block': {
-            const p = evalValue(n.params, curScope, file).trim();
+            const p = evalValue(n.params, curScope, file, evalCtx, curDepth).trim();
             const hdr = p ? `@${n.name} ${p}` : `@${n.name}`;
             lines.push(`${indent}${hdr} {`);
             const nested = parseBlock(n.rawBody, 0, n.rawBody.length, file);

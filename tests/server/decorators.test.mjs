@@ -2406,4 +2406,103 @@ describe('decorator-compiler — Section 3.10 regression fixes', () => {
       (err) => err instanceof SyntaxError && err.message.includes("'declare' modifier cannot be used with 'accessor'"),
     );
   });
+
+  it('10. balances multi-line generic field initializers and comparison operators (<, >, ^) without premature ASI', async () => {
+    const src = `
+      function Track() {
+        return (_target: any, _key: string | symbol) => {};
+      }
+
+      function createCache<K, V>(limit: number) {
+        const m = new Map<K, V>();
+        return { map: m, limit };
+      }
+
+      function sql<Row>(parts: TemplateStringsArray) {
+        return parts.join('');
+      }
+
+      export class InMemoryHideoutRepository<TOwnerId extends string = string> {
+        private readonly states = new Map<
+          TOwnerId,
+          {
+            wipeId: string;
+            stations: Map<
+              string,
+              { level: number; upgradeEndsAt: number | null; }
+            >;
+          }
+        >();
+
+        @Track()
+        private readonly cache = createCache<
+          string,
+          Array<Map<string, Set<number>>>
+        >(64)
+
+        private readonly query = sql<
+          { id: number; name: string }
+        >\`SELECT 1\`
+
+        private readonly mapper = <
+          T extends string,
+          U = number
+        >(x: T, y: U): [T, U] => [x, y]
+
+        private readonly casted = new Map() as Map<
+          string,
+          number
+        >
+
+        private readonly cmpLt = 2 <
+          5
+        private readonly cmpGt = 9 >
+          3
+        private readonly bitXor = 6 ^
+          3
+
+        // Non-generic comparison across adjacent ASI fields MUST NOT swallow the next field
+        a = 1 < 2
+        b = 5 > (3)
+
+        constructor(private readonly defaultWipeId = 'wipe_1') {}
+
+        getSummary() {
+          this.states.set('owner_1' as TOwnerId, {
+            wipeId: this.defaultWipeId,
+            stations: new Map([['forge', { level: 2, upgradeEndsAt: null }]]),
+          });
+          return {
+            wipe: this.states.get('owner_1' as TOwnerId)?.wipeId,
+            forgeLevel: this.states.get('owner_1' as TOwnerId)?.stations.get('forge')?.level,
+            cacheLimit: this.cache.limit,
+            query: this.query,
+            mapped: this.mapper('hi', 7),
+            castedSize: this.casted.size,
+            cmpLt: this.cmpLt,
+            cmpGt: this.cmpGt,
+            bitXor: this.bitXor,
+            a: this.a,
+            b: this.b,
+          };
+        }
+      }
+    `;
+
+    const { mod } = await importCompiled(src, 'multiline-generic-init.ts');
+    const repo = new mod.InMemoryHideoutRepository('wipe_7');
+    assert.deepEqual(repo.getSummary(), {
+      wipe: 'wipe_7',
+      forgeLevel: 2,
+      cacheLimit: 64,
+      query: 'SELECT 1',
+      mapped: ['hi', 7],
+      castedSize: 0,
+      cmpLt: true,
+      cmpGt: true,
+      bitXor: 5,
+      a: true,
+      b: true,
+    });
+  });
 });

@@ -45,7 +45,12 @@ import {
   walkFiles,
 } from './utils.mjs';
 import { transformDevHtml } from './html.mjs';
-import { findOwningProject, isBrowserAccessibleLibFile, loadWorkspace } from './workspace.mjs';
+import {
+  buildScssCompileOptions,
+  findOwningProject,
+  isBrowserAccessibleLibFile,
+  loadWorkspace,
+} from './workspace.mjs';
 import { buildProjectGraph, updateProjectGraphForFiles } from './graph.mjs';
 import {
   GLYPHS,
@@ -1733,6 +1738,32 @@ export function createWorkspaceWatcher({
     }
   }
 
+  function resolveScssOptionsForFile(filePath, candidateFrontends = frontends) {
+    const mountRoot = resolveCompileRootForFile(filePath, candidateFrontends);
+    const realFile = safeRealpathOrResolved(filePath);
+    const matchingFe =
+      candidateFrontends.find(
+        (fe) =>
+          isPathInsideOrReal(fe?.appDir, filePath, realFile) ||
+          isPathInsideOrReal(fe?.libsDir, filePath, realFile) ||
+          isPathInsideOrReal(fe?.packagesDir, filePath, realFile),
+      ) || candidateFrontends[0] || null;
+    const imports =
+      typeof matchingFe?.getEffectiveResolveImports === 'function'
+        ? matchingFe.getEffectiveResolveImports()
+        : workspace?.baseImports || null;
+    return buildScssCompileOptions({
+      filePath,
+      mountRoot,
+      workspaceRoot: rootDir,
+      workspace,
+      appDir: matchingFe?.appDir || null,
+      libsDir: matchingFe?.libsDir || workspace?.libsDir || null,
+      packagesDir: matchingFe?.packagesDir || workspace?.packagesDir || null,
+      imports,
+    });
+  }
+
   function primeScssDependencyMap() {
     for (const fe of frontends) {
       if (!fe?.appDir || !fs.existsSync(fe.appDir)) continue;
@@ -1743,7 +1774,8 @@ export function createWorkspaceWatcher({
           const stBefore = statBigIntSafe(file);
           if (!stBefore || !stBefore.isFile()) continue;
           const src = fs.readFileSync(file, 'utf8');
-          let { css, dependencies } = compileScss(src, file, { rootDir: fe.appDir });
+          const scssOpts = resolveScssOptionsForFile(file, [fe]);
+          let { css, dependencies } = compileScss(src, file, scssOpts);
           let stAfter = statBigIntSafe(file);
           let depsAfter = snapshotScssDeps(dependencies);
           recordScssDependencies(file, dependencies);
@@ -1757,7 +1789,7 @@ export function createWorkspaceWatcher({
             const stBefore2 = stAfter;
             const depsBefore2 = depsAfter;
             const src2 = fs.readFileSync(file, 'utf8');
-            const res2 = compileScss(src2, file, { rootDir: fe.appDir });
+            const res2 = compileScss(src2, file, scssOpts);
             const stAfter2 = statBigIntSafe(file);
             const depsAfter2 = snapshotScssDeps(res2.dependencies);
             recordScssDependencies(file, res2.dependencies);
@@ -1864,6 +1896,38 @@ export function createWorkspaceWatcher({
             (fe.libsDir && isPathInside(fe.libsDir, absFile))
           ) {
             affectedFrontendSet.add(fe);
+          }
+        }
+      }
+
+      // Cross-workspace SCSS partial dependency propagation (covers shared workspace partials
+      // imported via relative paths or aliases even when not reflected in static project graph)
+      if (path.extname(absFile).toLowerCase() === '.scss') {
+        const lookupKeys = new Set([
+          normalizePathKey(absFile),
+          normalizePathKey(safeRealpathOrResolved(absFile)),
+          normalizePathKey(toLogicalWorkspacePath(absFile)),
+        ]);
+        const dependentEntries = new Set();
+        for (const key of lookupKeys) {
+          const mapped = scssPartialMap.get(key);
+          if (mapped) {
+            for (const entryAbs of mapped) dependentEntries.add(entryAbs);
+          }
+          for (const fe of frontends) {
+            const feMap = typeof fe.getScssDepMap === 'function' ? fe.getScssDepMap() : null;
+            const feMapped = feMap?.get(key);
+            if (feMapped) {
+              for (const entryAbs of feMapped) dependentEntries.add(entryAbs);
+            }
+          }
+        }
+        for (const entryAbs of dependentEntries) {
+          const realEntryAbs = safeRealpathOrResolved(entryAbs);
+          for (const fe of frontends) {
+            if (fe.appDir && isPathInsideOrReal(fe.appDir, entryAbs, realEntryAbs)) {
+              affectedFrontendSet.add(fe);
+            }
           }
         }
       }
@@ -2068,7 +2132,7 @@ export function createWorkspaceWatcher({
         const entries = findScssEntriesForFile(absFile, affectedFrontends);
         for (const entryPath of entries) {
           if (closed) break;
-          const compileRoot = resolveCompileRootForFile(entryPath, affectedFrontends);
+          const scssOpts = resolveScssOptionsForFile(entryPath, affectedFrontends);
           try {
             const entryKey = normalizePathKey(entryPath);
             const entryRealKey = normalizePathKey(safeRealpathOrResolved(entryPath));
@@ -2099,7 +2163,7 @@ export function createWorkspaceWatcher({
                 ? { ok: true, missing: false, content: preEntry.content, stat: preEntry.stat }
                 : await readFileForValidation(entryPath, 4, { retryTransientEmpty: true });
             if (readRes.missing) continue;
-            let { css, dependencies } = compileScss(readRes.content, entryPath, { rootDir: compileRoot });
+            let { css, dependencies } = compileScss(readRes.content, entryPath, scssOpts);
             let stAfter = statBigIntSafe(entryPath);
             let depsAfter = snapshotScssDeps(dependencies);
             recordScssDependencies(entryPath, dependencies);
@@ -2128,7 +2192,7 @@ export function createWorkspaceWatcher({
               const depsBefore2 = depsAfter;
               const readRes2 = await readFileForValidation(entryPath, 2, { retryTransientEmpty: true });
               if (!readRes2.missing && readRes2.stat && statsMatch(stBefore2, readRes2.stat)) {
-                const res2 = compileScss(readRes2.content, entryPath, { rootDir: compileRoot });
+                const res2 = compileScss(readRes2.content, entryPath, scssOpts);
                 const stAfter2 = statBigIntSafe(entryPath);
                 const depsAfter2 = snapshotScssDeps(res2.dependencies);
                 recordScssDependencies(entryPath, res2.dependencies);
@@ -3543,8 +3607,21 @@ export async function startDevServer({
       }
       const stBefore = statBigIntSafe(realFile);
       const scssSource = readFileWithRetrySync(realFile, 'utf8');
+      const { workspace: activeWs } = getWorkspaceState();
+      const scssOpts = buildScssCompileOptions({
+        filePath: realFile,
+        mountRoot: realRoot,
+        workspaceRoot: rootDir,
+        workspace: activeWs,
+        appDir,
+        libsDir,
+        packagesDir,
+        appVendorDir,
+        rootVendorDir,
+        imports: getEffectiveResolveImports(),
+      });
       try {
-        let { css, dependencies } = compileScss(scssSource, realFile, { rootDir: realRoot });
+        let { css, dependencies } = compileScss(scssSource, realFile, scssOpts);
         let stAfter = statBigIntSafe(realFile);
         let depsAfter = snapshotScssDeps(dependencies);
         handle.recordScssDeps(logicalFile, dependencies);
@@ -3572,7 +3649,7 @@ export async function startDevServer({
           const stBefore2 = stAfter;
           const depsBefore2 = depsAfter;
           const scssSource2 = readFileWithRetrySync(realFile, 'utf8');
-          const res2 = compileScss(scssSource2, realFile, { rootDir: realRoot });
+          const res2 = compileScss(scssSource2, realFile, scssOpts);
           const stAfter2 = statBigIntSafe(realFile);
           const depsAfter2 = snapshotScssDeps(res2.dependencies);
           handle.recordScssDeps(logicalFile, res2.dependencies);
@@ -4074,6 +4151,7 @@ export async function startDevServer({
     hasActiveErrors: () => activeErrors.size > 0,
     getClientCount: () => sseClients.size,
     getScssDepMap: () => scssDepMap,
+    getEffectiveResolveImports,
     webPathForDiskFile,
     recordScssDeps,
     invalidateFile,

@@ -45,7 +45,13 @@ import { compileTsx, compileTs, collectTopLevelBindings } from '../tsx-compiler.
 import { compileScss } from '../scss-compiler.mjs';
 import { resolveNpmRequest } from '../npm-resolver.mjs';
 import { minifyCss, minifyJs } from './minify.mjs';
-import { hasWorkspaceConfig, isBrowserAccessibleLibFile, loadWorkspace, resolveWorkspaceLibSpecifier } from './workspace.mjs';
+import {
+  buildScssCompileOptions,
+  hasWorkspaceConfig,
+  isBrowserAccessibleLibFile,
+  loadWorkspace,
+  resolveWorkspaceLibSpecifier,
+} from './workspace.mjs';
 import {
   GLYPHS,
   createStyler,
@@ -955,7 +961,19 @@ export async function buildProject({
         isText = true;
       } else if (ext === '.scss') {
         const raw = fs.readFileSync(diskPath, 'utf8');
-        const { css } = compileScss(raw, diskPath, { rootDir: mountRoot });
+        const scssOpts = buildScssCompileOptions({
+          filePath: diskPath,
+          mountRoot,
+          workspaceRoot: effectiveAppWsRoot,
+          workspace,
+          appDir,
+          libsDir,
+          packagesDir,
+          appVendorDir,
+          rootVendorDir,
+          imports: baseImports,
+        });
+        const { css } = compileScss(raw, diskPath, scssOpts);
         content = css;
         isText = true;
       } else if (['.js', '.mjs', '.css', '.html', '.htm', '.json', '.svg'].includes(ext)) {

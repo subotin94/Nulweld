@@ -195,14 +195,14 @@ function extractStyleProjectRefs(source) {
       let im;
       while ((im = itemRe.exec(stmt)) !== null) {
         const ref = (im[1] || im[2] || '').trim();
-        if (!ref || /^(?:https?:|data:|#)/i.test(ref)) continue;
+        if (!ref || /^(?:https?:|data:|#|sass:)/i.test(ref)) continue;
         refs.push({ specifier: ref, line });
       }
     } else {
       const single = /^\s*['"]([^'"]+)['"]/.exec(stmt);
       if (single) {
         const ref = single[1].trim();
-        if (ref && !/^(?:https?:|data:|#)/i.test(ref)) {
+        if (ref && !/^(?:https?:|data:|#|sass:)/i.test(ref)) {
           refs.push({ specifier: ref, line });
         }
       }

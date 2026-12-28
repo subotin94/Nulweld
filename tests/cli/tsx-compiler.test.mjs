@@ -977,5 +977,50 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
       pretransformedJsx: /** @type {any} */ (missingFactoryPre),
     });
     assert.ok(compiledMissingFactory.includes('"real"'), 'Missing factory/fragmentFactory metadata must fall back to fresh transform');
+    assert.ok(compiledMissingFactory.includes('import { h } from "@nulweld/web";'));
+  });
+
+  it('compiles decorated browser classes with multi-line generic field initializers via compileTs & compileTsx', () => {
+    const tsSource = `
+      import { Injectable } from '@nulweld/web';
+
+      @Injectable()
+      export class StoreService<TKey extends string = string> {
+        private readonly entries = new Map<
+          TKey,
+          { count: number; nested: Map<string, number>; }
+        >();
+
+        constructor(private readonly prefix = 'v1') {}
+
+        size(): number {
+          return this.entries.size + this.prefix.length;
+        }
+      }
+    `;
+    const compiledTs = compileTs(tsSource, 'store.service.ts');
+    assert.ok(compiledTs.includes('this.prefix = prefix'), 'Parameter property assignment must be preserved');
+    assert.ok(compiledTs.includes('new Map'), 'Multi-line generic Map initializer must compile cleanly');
+
+    const tsxSource = `
+      import { Component } from '@nulweld/web';
+
+      @Component()
+      export class Panel {
+        private readonly cache = new Map<
+          string,
+          { label: string; items: Array<string>; }
+        >();
+
+        constructor(private readonly title = 'Panel') {}
+
+        render() {
+          return <section>{this.title}:{this.cache.size}</section>;
+        }
+      }
+    `;
+    const compiledTsx = compileTsx(tsxSource, 'panel.tsx');
+    assert.ok(compiledTsx.includes('this.title = title'));
+    assert.ok(compiledTsx.includes('h("section"'));
   });
 });

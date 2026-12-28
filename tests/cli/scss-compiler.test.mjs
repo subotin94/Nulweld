@@ -621,7 +621,7 @@ test('scss: throws clear errors on unsupported @forward, @extend, @use ... with,
   );
 });
 
-test('scss: supports negative namespaced vars, leading-hyphen private vars, not(...), parenthesized boolean comparisons, @function/@at-root diagnostics, and @use "." at rootDir', async () => {
+test('scss: supports negative namespaced vars, leading-hyphen private vars, not(...), parenthesized boolean comparisons, @at-root diagnostics, and @use "." at rootDir', async () => {
   // 1. Leading-hyphen private vars, not(...), and recursive parenthesized boolean comparisons
   const exprSrc = `
 $-secret: 12px;
@@ -661,11 +661,7 @@ $disabled: false;
   assert.match(exprCss, /overflow:\s*hidden;/);
   assert.match(exprCss, /visibility:\s*visible;/);
 
-  // 2. Unsupported @function and @at-root throw clear diagnostics instead of leaking invalid CSS
-  assert.throws(
-    () => compileScss(`@function dbl($n) { @return $n * 2; }\n.a { width: 10px; }`, 'fn.scss'),
-    /Unsupported SCSS directive "@function" in .*fn\.scss:1:1/i,
-  );
+  // 2. Unsupported @at-root throws clear diagnostic instead of leaking invalid CSS
   assert.throws(
     () => compileScss(`.card {\n  @at-root .escaped { color: red; }\n}`, 'atroot.scss'),
     /Unsupported SCSS directive "@at-root" in .*atroot\.scss:2:3/i,
@@ -845,4 +841,344 @@ $accent: #0078d4;
   assert.match(css, /--accent-val:\s*#0078d4;/);
   assert.match(css, /--raw-token:\s*\$CAD;/);
   assert.match(css, /--interpolated-token:\s*#0078d4;/);
+});
+
+// ---------------------------------------------------------------------------
+// 10. @function / @return, @error, Built-in sass:map, and Workspace Aliases
+// ---------------------------------------------------------------------------
+
+test('scss: supports @function/@return (direct values, #{...} interpolation, CSS functions, keyword/default/rest args, closures, @if/@each/@for)', async () => {
+  await withTempProject(
+    {
+      '_helpers.scss': `
+$prefix: 'rf';
+
+@function token-var($name, $fallback: transparent) {
+  @return var(--#{$prefix}-#{$name}, #{$fallback});
+}
+
+@function pick-first($needle, $candidates...) {
+  @each $item in $candidates {
+    @if $item == $needle {
+      @return found-#{$item};
+    }
+  }
+  @return missing;
+}
+
+@function step-label($target) {
+  @for $i from 1 through 5 {
+    @if $i == $target {
+      @return step-#{$i};
+    }
+  }
+  @return out-of-range;
+}
+`,
+      'main.scss': `
+@use './helpers' as h;
+@use './helpers' as *;
+
+@function make-border($width: 1px, $style: solid, $color: currentColor) {
+  @return $width $style $color;
+}
+
+@function wrap-token($name) {
+  @return token-var($name, #f4ca6c);
+}
+
+.card {
+  --card-border: #{token-var('border-warm', #755b38)};
+  color: h.token-var('text-primary', #efe6d5);
+  border: make-border($color: token-var('border-focus', #f4ca6c), $width: 2px);
+  background: linear-gradient(
+    110deg,
+    transparent 30%,
+    color-mix(in srgb, #{wrap-token('accent-gold-bright')} 30%, transparent) 50%,
+    transparent 70%
+  );
+  margin-top: -token-var('spacing-md', 1rem);
+  --match: #{pick-first(beta, alpha, beta, gamma)};
+  --miss: #{pick-first(delta, alpha, beta)};
+  --step: #{step-label(3)};
+}
+`,
+    },
+    (dir) => {
+      const entry = path.join(dir, 'main.scss');
+      const { css } = compileScss(fs.readFileSync(entry, 'utf8'), entry, { rootDir: dir });
+      assert.match(css, /--card-border:\s*var\(--rf-border-warm, #755b38\);/);
+      assert.match(css, /color:\s*var\(--rf-text-primary, #efe6d5\);/);
+      assert.match(css, /border:\s*2px solid var\(--rf-border-focus, #f4ca6c\);/);
+      assert.match(
+        css,
+        /color-mix\(in srgb, var\(--rf-accent-gold-bright, #f4ca6c\) 30%, transparent\)/,
+      );
+      assert.match(css, /margin-top:\s*-var\(--rf-spacing-md, 1rem\);/);
+      assert.match(css, /--match:\s*found-beta;/);
+      assert.match(css, /--miss:\s*missing;/);
+      assert.match(css, /--step:\s*step-3;/);
+    },
+  );
+});
+
+test('scss: @error throws compile error with location & interpolated message (never emits raw CSS), and @function validates errors/recursion', () => {
+  // Top-level @error
+  assert.throws(
+    () => compileScss(`$bad: 'ghost';\n@error "Unknown token: #{$bad}";\n.a { color: red; }`, 'top-err.scss'),
+    (err) =>
+      err instanceof Error &&
+      /SCSS @error: Unknown token: ghost/.test(err.message) &&
+      /top-err\.scss:2:1/.test(err.message),
+  );
+
+  // @error inside @function & @mixin & @keyframes
+  assert.throws(
+    () =>
+      compileScss(
+        `@function fail-if-bad($k) {\n  @if $k == 'nope' {\n    @error "Invalid key #{$k}";\n  }\n  @return $k;\n}\n.a { color: fail-if-bad('nope'); }`,
+        'fn-err.scss',
+      ),
+    /SCSS @error: Invalid key nope in .*fn-err\.scss:3:5/,
+  );
+
+  assert.throws(
+    () =>
+      compileScss(
+        `@keyframes boom {\n  @error "Keyframes error";\n}`,
+        'kf-err.scss',
+      ),
+    /SCSS @error: Keyframes error in .*kf-err\.scss:2:3/,
+  );
+
+  // @function without @return throws
+  assert.throws(
+    () => compileScss(`@function empty-fn($x) { $y: $x; }\n.a { color: empty-fn(red); }`, 'no-ret.scss'),
+    /finished without @return/i,
+  );
+
+  // @return outside @function throws
+  assert.throws(
+    () => compileScss(`.a { @return 10px; }`, 'top-ret.scss'),
+    /@return is only allowed inside @function/i,
+  );
+
+  // Recursive @function hits maxDepth guard cleanly
+  assert.throws(
+    () => compileScss(`@function inf($x) { @return inf($x); }\n.a { color: inf(1); }`, 'inf-fn.scss', { maxDepth: 8 }),
+    /maximum recursion depth/i,
+  );
+
+  // Malformed @function syntax throws SyntaxError
+  assert.throws(
+    () => compileScss(`@function broken($a { @return $a; }`, 'bad-fn.scss'),
+    (err) => err instanceof SyntaxError && /Unclosed '\(' in @function/i.test(err.message),
+  );
+  assert.throws(
+    () => compileScss(`@function no-parens { @return 1; }`, 'no-parens-fn.scss'),
+    (err) => err instanceof SyntaxError && /Missing '\(' in @function/i.test(err.message),
+  );
+});
+
+test('scss: built-in sass:map module (has-key, get, merge, deep-merge, set, keys, values, remove) + resolve-fantasy-ui rf-theme() parity', async () => {
+  // 1. Direct sass:map operations (default namespace, custom alias, `as *`, nested maps, keyword args)
+  const mapSrc = `
+@use 'sass:map';
+@use 'sass:map' as m;
+
+$base: (
+  'primary': #d4a246,
+  'surface': #0a0809,
+  'font': "'Pirata One', Georgia, serif",
+  'nested': (
+    'bright': #f4ca6c,
+    'deep': #a8561f,
+  ),
+);
+
+$override: (
+  'surface': #130f10,
+  'danger': #e4544c,
+);
+
+$merged: map.merge($base, $override);
+$deep: map.deep-merge($base, ('nested': ('bright': #fff3cf, 'extra': #ff8c32)));
+$with-set: map.set($override, 'ok', #6bcb85);
+$trimmed: map.remove($merged, 'surface', 'nested');
+
+.map-demo {
+  color: map.get($merged, 'primary');
+  background: m.get($map: $merged, $key: 'surface');
+  border-color: map.get($merged, 'danger');
+  font-family: map.get($base, 'font');
+  outline-color: map.get($base, 'nested', 'bright');
+  caret-color: map.get($deep, 'nested', 'bright');
+  accent-color: map.get($deep, 'nested', 'extra');
+  fill: map.get($deep, 'nested', 'deep');
+  stroke: map.get($with-set, 'ok');
+
+  @if map.has-key($base, 'primary') and map.has-key($base, primary) and map.has-key($base, 'nested', 'deep') {
+    --has-keys: ok;
+  }
+  @if not map.has-key($trimmed, 'surface') and not map.has-key($base, 'nope') and map.get($base, 'nope') == null {
+    --removed-and-missing: ok;
+  }
+  @if not map.has-key((), 'anything') and map.get((), 'anything') == null {
+    --empty-map: ok;
+  }
+}
+
+.keys-list {
+  @each $k in map.keys($override) {
+    --k-#{$k}: 1;
+  }
+}
+
+.vals-list {
+  @each $v in map.values(('a': 4px, 'b': 8px)) {
+    margin: $v;
+  }
+}
+`;
+  const { css: mapCss, dependencies: mapDeps } = compileScss(mapSrc, 'map-ops.scss');
+  assert.deepEqual(mapDeps, [], 'Built-in sass:map must not add filesystem dependencies');
+  assert.match(mapCss, /color:\s*#d4a246;/);
+  assert.match(mapCss, /background:\s*#130f10;/);
+  assert.match(mapCss, /border-color:\s*#e4544c;/);
+  assert.match(mapCss, /font-family:\s*"'Pirata One', Georgia, serif";/);
+  assert.match(mapCss, /outline-color:\s*#f4ca6c;/);
+  assert.match(mapCss, /caret-color:\s*#fff3cf;/);
+  assert.match(mapCss, /accent-color:\s*#ff8c32;/);
+  assert.match(mapCss, /fill:\s*#a8561f;/);
+  assert.match(mapCss, /stroke:\s*#6bcb85;/);
+  assert.match(mapCss, /--has-keys:\s*ok;/);
+  assert.match(mapCss, /--removed-and-missing:\s*ok;/);
+  assert.match(mapCss, /--empty-map:\s*ok;/);
+  assert.match(mapCss, /--k-surface:\s*1;/);
+  assert.match(mapCss, /--k-danger:\s*1;/);
+  assert.match(mapCss, /margin:\s*4px;[\s\S]*?margin:\s*8px;/);
+
+  // Unsupported built-in sass:* throws clear error
+  assert.throws(
+    () => compileScss(`@use 'sass:unknown';`, 'bad-builtin.scss'),
+    /Unsupported built-in Sass module "sass:unknown"/i,
+  );
+
+  // 2. End-to-end resolve-fantasy-ui `_theme.scss` + `_all.scss` + `styles.scss` pattern
+  await withTempProject(
+    {
+      'libs/resolve-fantasy-ui/styles/_theme.scss': `
+@use 'sass:map';
+
+$rf-tokens: (
+  'font-display': "'Pirata One', Georgia, serif",
+  'bg-canvas': #0a0809,
+  'text-primary': #efe6d5,
+  'border-warm': #755b38,
+  'accent-gold-bright': #f4ca6c,
+  'spacing-sm': 0.5rem,
+);
+
+@function rf-theme($token) {
+  @if not map.has-key($rf-tokens, $token) {
+    @error "Unknown resolve-fantasy-ui token: #{$token}";
+  }
+  @return var(--rf-#{$token}, map.get($rf-tokens, $token));
+}
+
+@mixin rf-install-theme() {
+  :root {
+    @each $key, $value in $rf-tokens {
+      --rf-#{$key}: #{$value};
+    }
+  }
+}
+
+@mixin rf-install-component() {
+  @content;
+}
+`,
+      'libs/resolve-fantasy-ui/styles/_all.scss': `
+@use './theme' as *;
+@include rf-install-theme();
+@include rf-install-component() {
+  .rf-btn {
+    --rf-btn-border: #{rf-theme('border-warm')};
+    color: rf-theme('text-primary');
+    background: linear-gradient(
+      110deg,
+      transparent 30%,
+      color-mix(in srgb, #{rf-theme('accent-gold-bright')} 30%, transparent) 50%,
+      transparent 70%
+    );
+  }
+}
+`,
+      'apps/website/styles.scss': `
+@use '@projectl/fantasy-ui/styles/theme' as *;
+@use '@projectl/fantasy-ui/styles/all';
+
+.hero {
+  background-color: rf-theme('bg-canvas');
+  padding: rf-theme('spacing-sm');
+  font-family: rf-theme('font-display');
+}
+`,
+      'apps/website/bad.scss': `
+@use '@projectl/fantasy-ui/styles/theme' as *;
+.broken { color: rf-theme('nonexistent-token'); }
+`,
+    },
+    (dir) => {
+      const aliases = {
+        '@projectl/fantasy-ui/': path.join(dir, 'libs', 'resolve-fantasy-ui'),
+        '@projectl/fantasy-ui': path.join(dir, 'libs', 'resolve-fantasy-ui'),
+      };
+      const entry = path.join(dir, 'apps', 'website', 'styles.scss');
+      const { css, dependencies } = compileScss(fs.readFileSync(entry, 'utf8'), entry, {
+        rootDir: dir,
+        aliases,
+      });
+
+      assert.equal(dependencies.length, 2);
+      assert.match(css, /:root\s*\{[\s\S]*?--rf-font-display:\s*'Pirata One', Georgia, serif;/);
+      assert.match(css, /--rf-bg-canvas:\s*#0a0809;/);
+      assert.match(css, /--rf-btn-border:\s*var\(--rf-border-warm, #755b38\);/);
+      assert.match(css, /color:\s*var\(--rf-text-primary, #efe6d5\);/);
+      assert.match(
+        css,
+        /color-mix\(in srgb, var\(--rf-accent-gold-bright, #f4ca6c\) 30%, transparent\)/,
+      );
+      assert.match(css, /\.hero\s*\{[\s\S]*?background-color:\s*var\(--rf-bg-canvas, #0a0809\);[\s\S]*?padding:\s*var\(--rf-spacing-sm, 0\.5rem\);/);
+      assert.ok(!css.includes('rf-theme('), 'All rf-theme() calls must be evaluated');
+      assert.ok(!css.includes('@error'), '@error must never leak into CSS');
+
+      // Unknown token triggers @error compilation failure
+      const badEntry = path.join(dir, 'apps', 'website', 'bad.scss');
+      assert.throws(
+        () => compileScss(fs.readFileSync(badEntry, 'utf8'), badEntry, { rootDir: dir, aliases }),
+        /SCSS @error: Unknown resolve-fantasy-ui token: nonexistent-token/,
+      );
+
+      // Traversal through alias escaping aliased library MUST be blocked
+      assert.throws(
+        () =>
+          compileScss(
+            `@use '@projectl/fantasy-ui/../../apps/website/styles';`,
+            entry,
+            { rootDir: dir, aliases },
+          ),
+        /path traversal blocked/i,
+      );
+      assert.throws(
+        () =>
+          compileScss(
+            `@use '@projectl/fantasy-ui/../../../outside/secret';`,
+            entry,
+            { rootDir: dir, aliases },
+          ),
+        /path traversal blocked/i,
+      );
+    },
+  );
 });

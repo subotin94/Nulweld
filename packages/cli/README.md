@@ -27,7 +27,7 @@ node packages/cli/nulweld.mjs --help
 | --- | --- |
 | `@nulweld/cli` / `@nulweld/cli/nulweld.mjs` | CLI binary (`nulweld`) and full programmatic API facade |
 | `@nulweld/cli/tsx-compiler.mjs` | `compileTsx`, `compileTs`, `transformJsx`, `hasCodeDecorator`, `collectTopLevelBindings` |
-| `@nulweld/cli/scss-compiler.mjs` | `compileScss` (`@use`/`@import`, `$vars`, `@mixin`/`@include`/`@content`, `@if`/`@each`/`@for`, nesting, `@media`/`@supports`/`@container`/`@layer`/`@starting-style`/`@scope` bubbling) |
+| `@nulweld/cli/scss-compiler.mjs` | `compileScss` (`@use`/`@import` with workspace lib aliases, built-in `sass:map`, `$vars`, `@function`/`@return`, `@error`, `@mixin`/`@include`/`@content`, `@if`/`@each`/`@for`, nesting, `@media`/`@supports`/`@container`/`@layer`/`@starting-style`/`@scope` bubbling) |
 | `@nulweld/cli/npm-resolver.mjs` | `discoverNpmImports`, `resolveNpmRequest` (optional consumer `node_modules` ESM auto-resolution) |
 | `@nulweld/cli/lib/*` | Modular internal command modules (`constants`, `utils`, `lexer`, `html`, `dev-server`, `builder`, `vendor`, `db`, `audit`, `init`) |
 
