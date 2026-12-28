@@ -1,6 +1,6 @@
 {
   "name": "@nulweld/devtools",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zero-dependency Nulweld UI Fluent Light/Dark Developer Portal for @nulweld/server — API Explorer with schema-driven Try-It-Out, ORM Entity & Relation Graph, and DI Module Inspector.",
   "type": "module",
   "license": "MIT",
@@ -32,12 +32,12 @@
   "dependencies": {},
   "devDependencies": {},
   "peerDependencies": {
-    "@nulweld/server": "^0.1.1",
-    "@nulweld/schema": "^0.1.1",
-    "@nulweld/orm": "^0.1.1",
-    "@nulweld/web": "^0.1.1",
-    "@nulweld/components": "^0.1.1",
-    "@nulweld/styles": "^0.1.1"
+    "@nulweld/server": "^0.1.2",
+    "@nulweld/schema": "^0.1.2",
+    "@nulweld/orm": "^0.1.2",
+    "@nulweld/web": "^0.1.2",
+    "@nulweld/components": "^0.1.2",
+    "@nulweld/styles": "^0.1.2"
   },
   "peerDependenciesMeta": {
     "@nulweld/orm": {

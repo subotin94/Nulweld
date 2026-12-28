@@ -1,4 +1,4 @@
-# Nulweld v0.1.1 — Complete AI Agent Reference (llms-full.txt)
+# Nulweld v0.1.2 — Complete AI Agent Reference (llms-full.txt)
 
 Generated directly from Nulweld source documentation and package `AGENTS.md` manuals.
 

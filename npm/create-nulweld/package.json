@@ -1,6 +1,6 @@
 {
   "name": "create-nulweld",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Scaffold a new zero-dependency Nulweld full-stack, frontend, backend, or empty workspace via `npm create nulweld@latest`.",
   "type": "module",
   "license": "MIT",
@@ -39,6 +39,6 @@
   "dependencies": {},
   "devDependencies": {},
   "peerDependencies": {
-    "@nulweld/cli": "^0.1.1"
+    "@nulweld/cli": "^0.1.2"
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@nulweld/components",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zero-dependency Nulweld Components UI library (38 Fluent components), theming, native dialog, and toast plugin for Nulweld.",
   "type": "module",
   "license": "MIT",
@@ -56,7 +56,7 @@
     "access": "public"
   },
   "peerDependencies": {
-    "@nulweld/web": "^0.1.1",
-    "@nulweld/styles": "^0.1.1"
+    "@nulweld/web": "^0.1.2",
+    "@nulweld/styles": "^0.1.2"
   }
 }

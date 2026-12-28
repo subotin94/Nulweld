@@ -1,6 +1,6 @@
 {
   "name": "@nulweld/web",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zero-dependency reactive web framework core — signals, Virtual DOM, hooks, Class Components & decorators, SSR/hydration, tagged templates, automatic JSX runtime, and microkernel plugin lifecycle.",
   "type": "module",
   "license": "MIT",

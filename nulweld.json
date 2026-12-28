@@ -1,6 +1,6 @@
 {
   "name": "nulweld",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "imports": {
     "@nulweld/web": "/packages/core/index.js",
     "@nulweld/router": "/packages/router/index.js",

@@ -1,6 +1,6 @@
 {
   "name": "@nulweld/orm",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zero-dependency, TypeORM-inspired Data Mapper ORM for Node 24 — fluent entities, batched relations, QueryBuilder, parameterized sql tag, AsyncLocalStorage transactions, migrations, and built-in SQLite/PostgreSQL/MySQL drivers.",
   "type": "module",
   "license": "MIT",
@@ -71,6 +71,6 @@
     "node24"
   ],
   "peerDependencies": {
-    "@nulweld/schema": "^0.1.1"
+    "@nulweld/schema": "^0.1.2"
   }
 }
