@@ -1,6 +1,6 @@
 {
   "name": "@nulweld/http",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency native-fetch HTTP & typed full-stack RPC client plugin for Nulweld with AbortController timeouts, path interpolation, and interceptors.",
   "type": "module",
   "license": "MIT",
@@ -28,7 +28,7 @@
   "dependencies": {},
   "devDependencies": {},
   "peerDependencies": {
-    "@nulweld/web": "^0.1.0"
+    "@nulweld/web": "^0.1.1"
   },
   "homepage": "https://nulweld.dev",
   "repository": {

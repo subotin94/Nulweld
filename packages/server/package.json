@@ -1,10 +1,13 @@
 {
   "name": "@nulweld/server",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency NestJS-inspired backend framework for Node.js 24 LTS — DI modules, Radix/URLPattern router, HTTP/1.1 & HTTP/2 adapters, Guards/Interceptors/Pipes/Filters, Auth, SSE, RFC 6455 WebSockets, Scheduler, Health, and optional decorator compiler.",
   "type": "module",
   "license": "MIT",
-  "sideEffects": ["./di.js", "./register.mjs"],
+  "sideEffects": [
+    "./di.js",
+    "./register.mjs"
+  ],
   "main": "./index.js",
   "types": "./index.d.ts",
   "exports": {
@@ -75,10 +78,10 @@
   "dependencies": {},
   "devDependencies": {},
   "peerDependencies": {
-    "@nulweld/schema": "^0.1.0",
-    "@nulweld/orm": "^0.1.0",
-    "@nulweld/web": "^0.1.0",
-    "@nulweld/cli": "^0.1.0"
+    "@nulweld/schema": "^0.1.1",
+    "@nulweld/orm": "^0.1.1",
+    "@nulweld/web": "^0.1.1",
+    "@nulweld/cli": "^0.1.1"
   },
   "peerDependenciesMeta": {
     "@nulweld/orm": {
