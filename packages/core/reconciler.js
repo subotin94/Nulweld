@@ -11,6 +11,7 @@ import {
   createReactiveScope,
   scheduleTask,
   cancelTask,
+  flushPending,
   beginCommitBatch,
   endCommitBatch,
 } from './signals.js';
@@ -475,6 +476,9 @@ export function rerenderBoundaryChildren(inst) {
       flushCommitEffects();
     } else {
       renderState.commitEffects.length = savedEffectsLen;
+      try {
+        flushPending();
+      } catch {}
     }
   }
 }
@@ -597,6 +601,9 @@ export function createErrorBoundaryReset(inst) {
         flushCommitEffects();
       } else {
         renderState.commitEffects.length = savedEffectsLen;
+        try {
+          flushPending();
+        } catch {}
       }
     }
   };
@@ -716,6 +723,9 @@ export function rerenderComponent(inst) {
       flushCommitEffects();
     } else {
       renderState.commitEffects.length = savedEffectsLen;
+      try {
+        flushPending();
+      } catch {}
     }
   }
 }
@@ -1578,11 +1588,24 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
     inst.target = nextItem.props.target;
     const nextTargetDom = resolvePortalTarget(nextItem.props.target, doc);
     if (nextTargetDom !== inst.targetDom) {
+      /** @type {unknown} */
+      let firstError = undefined;
+      let hasError = false;
       for (let i = 0; i < inst.children.length; i++) {
-        unmountInstance(inst.children[i], true);
+        try {
+          unmountInstance(inst.children[i], true);
+        } catch (err) {
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
+        }
       }
       inst.children = [];
       inst.targetDom = nextTargetDom;
+      if (hasError) {
+        throw firstError;
+      }
       if (nextTargetDom) {
         const targetIsSvg = String(nextTargetDom.namespaceURI || '') === SVG_NS;
         for (let i = 0; i < nextItem.children.length; i++) {
@@ -1991,6 +2014,9 @@ export function render(vnode, container) {
       flushCommitEffects();
     } else {
       renderState.commitEffects.length = savedEffectsLen;
+      try {
+        flushPending();
+      } catch {}
     }
   }
 }

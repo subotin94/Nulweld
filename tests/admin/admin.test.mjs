@@ -13,6 +13,7 @@ import {
   safeInlineJson,
 } from '../../packages/admin/index.js';
 import { coercePrimaryKey, sanitizeActionResult, serializeJsonValue } from '../../packages/admin/resource.js';
+import { buildAdminRouteGuards } from '../../packages/admin/security.js';
 import { createAdminAssetResponse } from '../../packages/admin/ui.js';
 import {
   createAdminApiClient,
@@ -39,6 +40,7 @@ import {
   defineModule,
   inject,
   route,
+  runInInjectionContext,
 } from '../../packages/server/index.js';
 import { createTestingModule } from '../../packages/server/testing.js';
 import {
@@ -5801,6 +5803,652 @@ describe('@nulweld/admin — Review Findings Regressions (M-24, M-25, L-13, L-14
       } finally {
         docRes.entityMeta.resolveRelation = origResolve;
       }
+    } finally {
+      await mod.close();
+    }
+  });
+});
+
+// ============================================================================
+// 13. Review Findings Regressions (M-17, M-18, L-11, L-12)
+// ============================================================================
+
+describe('@nulweld/admin — Review Findings Regressions (M-17, M-18, L-11, L-12)', () => {
+  it('[M-17] honors referencedColumnName in _resolveRelationLabels(), getMeta(), and admin-app.js relation pickers, suppresses hidden referenced columns, and survives throwing resolveRelation()', async () => {
+    const DepartmentEntity = defineEntity({
+      name: 'RefDepartment',
+      table: 'ref_departments',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        code: col.varchar(32).notNull().unique(),
+        externalNum: col.int().columnName('external_num').notNull().unique(),
+        secretRef: col.varchar(64).columnName('secret_ref').notNull().unique(),
+        name: col.varchar(120).notNull(),
+      },
+    });
+
+    const StaffEntity = defineEntity({
+      name: 'RefStaff',
+      table: 'ref_staff',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        fullName: col.varchar(120).notNull(),
+        deptCode: col.varchar(32).columnName('dept_code').nullable(),
+        deptExtNum: col.int().columnName('dept_ext_num').nullable(),
+        secretDeptRef: col.varchar(64).columnName('secret_dept_ref').nullable(),
+      },
+      relations: (r) => ({
+        departmentByCode: r.manyToOne(() => DepartmentEntity, {
+          foreignKey: 'deptCode',
+          referencedColumnName: 'code',
+        }),
+        departmentByExt: r.manyToOne(() => DepartmentEntity, {
+          foreignKey: 'deptExtNum',
+          referencedColumnName: 'externalNum',
+        }),
+        departmentBySecret: r.manyToOne(() => DepartmentEntity, {
+          foreignKey: 'secretDeptRef',
+          referencedColumnName: 'secretRef',
+        }),
+      }),
+    });
+
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({
+          type: 'sqlite',
+          database: ':memory:',
+          synchronize: true,
+          entities: [DepartmentEntity, StaffEntity],
+        }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [
+            defineAdminResource(DepartmentEntity, {
+              slug: 'departments',
+              displayField: 'name',
+              hiddenFields: ['secretRef'],
+            }),
+            defineAdminResource(StaffEntity, {
+              slug: 'staff',
+            }),
+          ],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      // Deliberately swap id vs externalNum so querying by `id` instead of `externalNum` would return the WRONG row!
+      await ds.getRepository(DepartmentEntity).insert({
+        id: 1,
+        code: 'ENG',
+        externalNum: 2,
+        secretRef: 'SEC-ENG',
+        name: 'Engineering',
+      });
+      await ds.getRepository(DepartmentEntity).insert({
+        id: 2,
+        code: 'FIN',
+        externalNum: 1,
+        secretRef: 'SEC-FIN',
+        name: 'Finance',
+      });
+
+      const alice = await ds.getRepository(StaffEntity).insert({
+        fullName: 'Alice',
+        deptCode: 'FIN',
+        deptExtNum: 2, // matches Engineering (externalNum=2, id=1), NOT Finance (id=2)!
+        secretDeptRef: 'SEC-ENG',
+      });
+
+      // 1. Verify getMeta() exposes targetReferencedColumn for visible referenced columns
+      //    and suppresses target linking metadata + relation widget when target referenced column is hidden
+      const metaRes = await mod.request('/admin/api/meta');
+      assert.equal(metaRes.status, 200);
+      const staffMeta = metaRes.json.resources.find((r) => r.slug === 'staff');
+      assert.ok(staffMeta);
+
+      const codeRel = staffMeta.relations.find((r) => r.name === 'departmentByCode');
+      assert.equal(codeRel.targetSlug, 'departments');
+      assert.equal(codeRel.targetReferencedColumn, 'code');
+      const deptCodeCol = staffMeta.columns.find((c) => c.name === 'deptCode');
+      assert.equal(deptCodeCol.widget, 'relation');
+      assert.equal(deptCodeCol.relation.targetReferencedColumn, 'code');
+
+      const extRel = staffMeta.relations.find((r) => r.name === 'departmentByExt');
+      assert.equal(extRel.targetSlug, 'departments');
+      assert.equal(extRel.targetReferencedColumn, 'externalNum');
+
+      const secretRel = staffMeta.relations.find((r) => r.name === 'departmentBySecret');
+      assert.equal(secretRel.targetName, null, 'Hidden target referenced column must suppress targetName');
+      assert.equal(secretRel.targetSlug, null, 'Hidden target referenced column must suppress targetSlug');
+      assert.equal(secretRel.targetLabel, null, 'Hidden target referenced column must suppress targetLabel');
+      assert.equal(secretRel.targetDisplayField, null, 'Hidden target referenced column must suppress targetDisplayField');
+      assert.equal(secretRel.targetReferencedColumn, null, 'Hidden target referenced column must suppress targetReferencedColumn');
+      const secretCol = staffMeta.columns.find((c) => c.name === 'secretDeptRef');
+      assert.notEqual(secretCol.widget, 'relation', 'Hidden target referenced column must not render relation picker widget');
+
+      // 2. Intercept ORM SQL queries to prove _resolveRelationLabels queries `code` and `external_num` (never `id` or `secret_ref`)
+      //    AND simulate a strict driver (like PostgreSQL) that throws 22P02 if a string FK were queried against integer `id`
+      const queries = [];
+      const unsub = subscribeOrmQueries((ev) => {
+        queries.push({ sql: ev.sql, params: ev.params });
+        if (/\bref_departments\b/i.test(ev.sql) && /"id"\s+IN\s*\(/i.test(ev.sql)) {
+          const pgErr = new Error('invalid input syntax for type integer: "FIN"');
+          /** @type {any} */ (pgErr).code = '22P02';
+          throw pgErr;
+        }
+      });
+
+      try {
+        const listRes = await mod.request('/admin/api/resources/staff');
+        assert.equal(listRes.status, 200);
+        assert.equal(listRes.json.relationLabels.deptCode['FIN']?.label, 'Finance');
+        assert.equal(listRes.json.relationLabels.deptCode['FIN']?.id, 'FIN');
+        assert.equal(
+          listRes.json.relationLabels.deptExtNum['2']?.label,
+          'Engineering',
+          'Same-type referencedColumnName must match externalNum=2 (Engineering), NOT id=2 (Finance)'
+        );
+        assert.equal(listRes.json.relationLabels.deptExtNum['2']?.id, 2);
+        assert.equal(
+          listRes.json.relationLabels.secretDeptRef,
+          undefined,
+          'Hidden target referenced column must NOT resolve relation labels'
+        );
+
+        const getOneRes = await mod.request(`/admin/api/resources/staff/${alice.id}`);
+        assert.equal(getOneRes.status, 200);
+        assert.equal(getOneRes.json.relationLabels.deptCode['FIN']?.label, 'Finance');
+        assert.equal(getOneRes.json.relationLabels.deptExtNum['2']?.label, 'Engineering');
+        assert.equal(getOneRes.json.relationLabels.secretDeptRef, undefined);
+
+        const deptSqls = queries.filter((q) => /\bref_departments\b/i.test(q.sql));
+        assert.ok(deptSqls.length >= 2, 'Expected relation label queries on ref_departments');
+        assert.equal(
+          deptSqls.some((q) => /\bsecret_ref\b/i.test(q.sql)),
+          false,
+          'SQL must NEVER select or filter hidden target referenced column secret_ref'
+        );
+        assert.equal(
+          deptSqls.some((q) => /"id"\s+IN\s*\(/i.test(q.sql)),
+          false,
+          'SQL must filter on referenced column (code / external_num), NOT primary key id'
+        );
+      } finally {
+        unsub();
+      }
+
+      // 3. Throwing resolveRelation() inside _resolveRelationLabels() must NOT crash list/getOne with 500
+      const adminSvc = mod.get(AdminService);
+      const staffRes = adminSvc.getResourceOrFail('staff');
+      const origResolve = staffRes.entityMeta.resolveRelation.bind(staffRes.entityMeta);
+      staffRes.entityMeta.resolveRelation = () => {
+        throw new Error('broken referencedColumnName metadata');
+      };
+      try {
+        const listRes2 = await mod.request('/admin/api/resources/staff');
+        assert.equal(listRes2.status, 200);
+        assert.deepEqual(listRes2.json.relationLabels, {});
+        const oneRes2 = await mod.request(`/admin/api/resources/staff/${alice.id}`);
+        assert.equal(oneRes2.status, 200);
+        assert.deepEqual(oneRes2.json.relationLabels, {});
+      } finally {
+        staffRes.entityMeta.resolveRelation = origResolve;
+      }
+
+      // 4. Client SPA (admin-app.js) relation picker uses targetReferencedColumn ('code') for <option value> & selection
+      const prevDoc = globalThis.document;
+      const prevSession = globalThis.sessionStorage;
+      const prevLocal = globalThis.localStorage;
+      const prevFetch = globalThis.fetch;
+
+      class MiniNode {
+        constructor(tagName = '') {
+          this.tagName = tagName.toUpperCase();
+          this.children = [];
+          this.parentNode = null;
+          this.attributes = new Map();
+          this.dataset = {};
+          this.listeners = new Map();
+          this.className = '';
+          this.value = '';
+          this.checked = false;
+          this.disabled = false;
+          this.selected = false;
+          this._textContent = '';
+          this.classList = { toggle() {}, contains: () => false };
+        }
+        get textContent() {
+          return this.children.length === 0 ? this._textContent : this.children.map((c) => c.textContent).join('');
+        }
+        set textContent(v) {
+          this.children = [];
+          this._textContent = String(v ?? '');
+        }
+        appendChild(child) {
+          child.parentNode = this;
+          this.children.push(child);
+          return child;
+        }
+        replaceChildren(...nodes) {
+          for (const c of this.children) c.parentNode = null;
+          this.children = [];
+          this._textContent = '';
+          for (const n of nodes) if (n) this.appendChild(n);
+        }
+        setAttribute(k, v) {
+          this.attributes.set(k, String(v));
+        }
+        getAttribute(k) {
+          return this.attributes.get(k) ?? null;
+        }
+        addEventListener(type, fn) {
+          if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+          this.listeners.get(type).add(fn);
+        }
+        removeEventListener(type, fn) {
+          this.listeners.get(type)?.delete(fn);
+        }
+        dispatch(type, evt = {}) {
+          const eventObj = { target: this, currentTarget: this, preventDefault() {}, ...evt };
+          for (const fn of this.listeners.get(type) || []) fn(eventObj);
+        }
+        findAll(pred, acc = []) {
+          if (pred(this)) acc.push(this);
+          for (const c of this.children) c.findAll(pred, acc);
+          return acc;
+        }
+      }
+
+      const rootEl = new MiniNode('div');
+      const sessMap = new Map();
+      const locMap = new Map();
+      const makeStore = (m) => ({
+        getItem: (k) => (m.has(k) ? m.get(k) : null),
+        setItem: (k, v) => m.set(k, String(v)),
+        removeItem: (k) => m.delete(k),
+      });
+      globalThis.document = /** @type {any} */ ({
+        documentElement: new MiniNode('html'),
+        createElement: (tag) => new MiniNode(tag),
+        createTextNode: (t) => {
+          const n = new MiniNode('#text');
+          n._textContent = String(t ?? '');
+          return n;
+        },
+        createComment: (t) => {
+          const n = new MiniNode('#comment');
+          n._textContent = String(t ?? '');
+          return n;
+        },
+        getElementById: () => null,
+        addEventListener() {},
+        removeEventListener() {},
+      });
+      globalThis.sessionStorage = /** @type {any} */ (makeStore(sessMap));
+      globalThis.localStorage = /** @type {any} */ (makeStore(locMap));
+
+      /** @type {Array<{ url: string, method: string, body: any }>} */
+      const patchRequests = [];
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const method = init?.method || 'GET';
+        if (method === 'PATCH') {
+          patchRequests.push({ url: u, method, body: JSON.parse(String(init.body)) });
+        }
+        const res = await mod.request(u, {
+          method,
+          headers: init?.headers || {},
+          body: init?.body,
+        });
+        return new Response(res.text, {
+          status: res.status,
+          headers: { 'content-type': 'application/json' },
+        });
+      };
+
+      let appInstance = null;
+      try {
+        appInstance = mountAdminApp(rootEl, { title: 'RefTest', basePath: '/admin' });
+        await new Promise((r) => setTimeout(r, 40));
+
+        // Select the 'staff' resource and open Edit drawer on Alice
+        await appInstance.selectResource('staff');
+        await new Promise((r) => setTimeout(r, 40));
+
+        const editBtn = rootEl.findAll((n) => n.tagName === 'BUTTON' && n.textContent === 'Edit')[0];
+        assert.ok(editBtn, 'Expected Edit button for Alice row');
+        editBtn.dispatch('click');
+        await new Promise((r) => setTimeout(r, 60));
+
+        // Find the deptCode <select> in the drawer (first relation select with ENG / FIN options)
+        const selects = rootEl.findAll((n) => n.tagName === 'SELECT');
+        const deptSelect = selects.find((sel) => sel.children.some((opt) => opt.value === 'ENG' || opt.value === 'FIN'));
+        assert.ok(deptSelect, 'Relation picker select must populate <option value> from targetReferencedColumn ("code")');
+
+        const optPairs = deptSelect.children
+          .filter((o) => o.value !== '')
+          .map((o) => ({ value: o.value, text: o.textContent, selected: o.selected }));
+        assert.deepEqual(optPairs, [
+          { value: 'ENG', text: 'Engineering', selected: false },
+          { value: 'FIN', text: 'Finance', selected: true },
+        ]);
+
+        // Change selection to 'ENG' and submit form -> PATCH must send deptCode: 'ENG' (not numeric PK '1')
+        deptSelect.value = 'ENG';
+        deptSelect.dispatch('change');
+        const drawerForm = rootEl.findAll((n) => n.tagName === 'FORM')[0];
+        assert.ok(drawerForm);
+        drawerForm.dispatch('submit');
+        await new Promise((r) => setTimeout(r, 40));
+
+        assert.equal(patchRequests.length, 1);
+        assert.deepEqual(patchRequests[0].body, { deptCode: 'ENG' });
+      } finally {
+        if (appInstance) appInstance.destroy();
+        globalThis.document = prevDoc;
+        globalThis.sessionStorage = prevSession;
+        globalThis.localStorage = prevLocal;
+        globalThis.fetch = prevFetch;
+      }
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('[M-18] enforces canView before action lookup in executeAction() to prevent action-existence oracle', async () => {
+    const mod = await createTestingModule({
+      imports: [
+        AuthModule.forRoot({ jwt: { secret: 'm18-test-secret-key-32-chars-min!', algorithm: 'HS256', expiresIn: '1h' } }),
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+        AdminModule.forRoot({
+          authGuard: AuthGuard,
+          resources: [
+            defineAdminResource(TagEntity, {
+              slug: 'restricted_tags',
+              permissions: {
+                canView: (ctx) => ctx.user?.role === 'ADMIN',
+                canEdit: true,
+              },
+              actions: [
+                {
+                  id: 'secret-action',
+                  label: 'Secret Action',
+                  scope: 'row',
+                  permission: true,
+                  handler: ({ record }) => ({ ok: true, id: record.id }),
+                },
+              ],
+            }),
+          ],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      const jwt = mod.get(JwtService);
+      const tag = await ds.getRepository(TagEntity).insert({ name: 'classified' });
+
+      const viewerTok = `Bearer ${jwt.sign({ id: 'v1', role: 'VIEWER' })}`;
+      const adminTok = `Bearer ${jwt.sign({ id: 'a1', role: 'ADMIN' })}`;
+
+      // Non-viewable user MUST receive identical 403 for BOTH registered and unregistered actions (no 403 vs 404 oracle!)
+      const existingAct = await mod.request('/admin/api/resources/restricted_tags/actions/secret-action', {
+        method: 'POST',
+        headers: { authorization: viewerTok },
+        json: { id: tag.id },
+      });
+      const unknownAct = await mod.request('/admin/api/resources/restricted_tags/actions/nonexistent-action', {
+        method: 'POST',
+        headers: { authorization: viewerTok },
+        json: { id: tag.id },
+      });
+      assert.equal(existingAct.status, 403);
+      assert.equal(unknownAct.status, 403);
+      assert.equal(existingAct.json.detail, unknownAct.json.detail);
+      assert.equal(unknownAct.json.detail.includes('nonexistent-action'), false);
+
+      // Authorized viewer still receives 404 for unknown action and 200 for real action
+      const adminUnknown = await mod.request('/admin/api/resources/restricted_tags/actions/nonexistent-action', {
+        method: 'POST',
+        headers: { authorization: adminTok },
+        json: { id: tag.id },
+      });
+      assert.equal(adminUnknown.status, 404);
+
+      const adminExisting = await mod.request('/admin/api/resources/restricted_tags/actions/secret-action', {
+        method: 'POST',
+        headers: { authorization: adminTok },
+        json: { id: tag.id },
+      });
+      assert.equal(adminExisting.status, 200);
+      assert.equal(adminExisting.json.ok, true);
+    } finally {
+      await mod.close();
+    }
+  });
+
+  it('[L-11] snapshots and freezes authGuard arrays in AdminModule.forRoot() and buildAdminRouteGuards() and fails closed on empty guard lists', async () => {
+    const denyGuard = () => false;
+    const allowGuard = () => true;
+
+    // 1. Mutating caller's authGuard array after AdminModule.forRoot() must NOT fail open
+    const callerGuards = [denyGuard];
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [TagEntity] }),
+        AdminModule.forRoot({
+          authGuard: callerGuards,
+          resources: [TagEntity],
+        }),
+      ],
+    }).compile();
+
+    // Mutate caller's array aggressively: empty it and also replace with an always-allow guard
+    callerGuards.length = 0;
+    callerGuards.push(allowGuard);
+
+    try {
+      const adminSvc = mod.get(AdminService);
+      assert.equal(Object.isFrozen(adminSvc.options.authGuard), true, 'normalizedOptions.authGuard must be frozen');
+      assert.equal(adminSvc.options.authGuard.length, 1);
+
+      const metaRes = await mod.request('/admin/api/meta');
+      assert.equal(metaRes.status, 403, 'Mutating caller authGuard array must NEVER bypass AdminModule auth');
+      const listRes = await mod.request('/admin/api/resources/tags');
+      assert.equal(listRes.status, 403);
+    } finally {
+      await mod.close();
+    }
+
+    // 2. Direct buildAdminRouteGuards() clones & freezes input array and fails closed on empty array
+    const directGuards = [denyGuard];
+    const [WrappedGuard] = buildAdminRouteGuards(directGuards);
+    directGuards.length = 0;
+    directGuards.push(allowGuard);
+
+    const mockModuleRef = { get: () => null };
+    const wrappedInstance = runInInjectionContext(() => mockModuleRef, () => new WrappedGuard());
+    await assert.rejects(
+      () => wrappedInstance.canActivate({}),
+      (err) => err?.status === 403,
+      'Mutating array passed to buildAdminRouteGuards() must not weaken guard enforcement'
+    );
+
+    const [EmptyGuard] = buildAdminRouteGuards([]);
+    const emptyInstance = runInInjectionContext(() => mockModuleRef, () => new EmptyGuard());
+    await assert.rejects(
+      () => emptyInstance.canActivate({}),
+      (err) => err?.status === 403,
+      'Empty guard list in AdminCompositeAuthGuard must fail closed with 403'
+    );
+  });
+
+  it('[L-12] maps database errors on pre-fetch and post-mutation lookups in update(), remove(), restore(), and executeAction() to 400 (never 500)', async () => {
+    const SoftDocEntity = defineEntity({
+      name: 'L12SoftDoc',
+      table: 'l12_soft_docs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        title: col.varchar(120).notNull(),
+        deletedAt: col.deletedAt(),
+      },
+    });
+
+    const mod = await createTestingModule({
+      imports: [
+        OrmModule.forRoot({ type: 'sqlite', database: ':memory:', synchronize: true, entities: [SoftDocEntity] }),
+        AdminModule.forRoot({
+          allowUnauthenticatedDevOnly: true,
+          resources: [
+            defineAdminResource(SoftDocEntity, {
+              slug: 'soft_docs',
+              actions: [
+                { id: 'row-act', label: 'Row Act', scope: 'row', handler: ({ record }) => ({ id: record.id }) },
+                { id: 'bulk-act', label: 'Bulk Act', scope: 'bulk', handler: ({ ids }) => ({ ids }) },
+              ],
+            }),
+          ],
+        }),
+      ],
+    }).compile();
+
+    try {
+      const ds = mod.get(DataSource);
+      const repo = ds.getRepository(SoftDocEntity);
+      const d1 = await repo.insert({ title: 'Doc 1' });
+      const d2 = await repo.insert({ title: 'Doc 2' });
+      await repo.softDelete(d2.id);
+
+      const makePgSyntaxErr = () => {
+        const err = new Error('invalid input syntax for type integer: "SQL_DETAIL_SECRET"');
+        /** @type {any} */ (err).code = '22P02';
+        return err;
+      };
+
+      const origGetRepo = ds.getRepository.bind(ds);
+      const withPatchedRepo = async (patcher, fn) => {
+        ds.getRepository = (entity) => {
+          const r = origGetRepo(entity);
+          return patcher(r);
+        };
+        try {
+          await fn();
+        } finally {
+          ds.getRepository = origGetRepo;
+        }
+      };
+
+      // 1. update() pre-fetch findOne DB error -> 400 (no raw SQL leak)
+      await withPatchedRepo(
+        (r) => Object.assign(Object.create(r), { findOne: async () => { throw makePgSyntaxErr(); } }),
+        async () => {
+          const res = await mod.request(`/admin/api/resources/soft_docs/${d1.id}`, {
+            method: 'PATCH',
+            json: { title: 'Updated' },
+          });
+          assert.equal(res.status, 400);
+          assert.equal(res.text.includes('SQL_DETAIL_SECRET'), false);
+        }
+      );
+
+      // 2. update() post-update re-fetch findOne DB error -> 400
+      await withPatchedRepo(
+        (r) => {
+          let calls = 0;
+          return Object.assign(Object.create(r), {
+            findOne: async (opts) => {
+              calls += 1;
+              if (calls === 2) throw makePgSyntaxErr();
+              return r.findOne(opts);
+            },
+          });
+        },
+        async () => {
+          const res = await mod.request(`/admin/api/resources/soft_docs/${d1.id}`, {
+            method: 'PATCH',
+            json: { title: 'Updated 2' },
+          });
+          assert.equal(res.status, 400);
+          assert.equal(res.text.includes('SQL_DETAIL_SECRET'), false);
+        }
+      );
+
+      // 3. remove() pre-fetch findOne DB error -> 400
+      await withPatchedRepo(
+        (r) => Object.assign(Object.create(r), { findOne: async () => { throw makePgSyntaxErr(); } }),
+        async () => {
+          const res = await mod.request(`/admin/api/resources/soft_docs/${d1.id}`, {
+            method: 'DELETE',
+          });
+          assert.equal(res.status, 400);
+          assert.equal(res.text.includes('SQL_DETAIL_SECRET'), false);
+        }
+      );
+
+      // 4. restore() pre-fetch findOne DB error -> 400
+      await withPatchedRepo(
+        (r) => Object.assign(Object.create(r), { findOne: async () => { throw makePgSyntaxErr(); } }),
+        async () => {
+          const res = await mod.request(`/admin/api/resources/soft_docs/${d2.id}/restore`, {
+            method: 'POST',
+            json: {},
+          });
+          assert.equal(res.status, 400);
+          assert.equal(res.text.includes('SQL_DETAIL_SECRET'), false);
+        }
+      );
+
+      // 5. restore() post-restore re-fetch findOne DB error -> 400
+      await withPatchedRepo(
+        (r) => {
+          let calls = 0;
+          return Object.assign(Object.create(r), {
+            findOne: async (opts) => {
+              calls += 1;
+              if (calls === 2) throw makePgSyntaxErr();
+              return r.findOne(opts);
+            },
+          });
+        },
+        async () => {
+          const res = await mod.request(`/admin/api/resources/soft_docs/${d2.id}/restore`, {
+            method: 'POST',
+            json: {},
+          });
+          assert.equal(res.status, 400);
+          assert.equal(res.text.includes('SQL_DETAIL_SECRET'), false);
+        }
+      );
+
+      // 6. executeAction() bulk pre-fetch find DB error -> 400
+      await withPatchedRepo(
+        (r) => Object.assign(Object.create(r), { find: async () => { throw makePgSyntaxErr(); } }),
+        async () => {
+          const res = await mod.request('/admin/api/resources/soft_docs/actions/bulk-act', {
+            method: 'POST',
+            json: { ids: [d1.id] },
+          });
+          assert.equal(res.status, 400);
+          assert.equal(res.text.includes('SQL_DETAIL_SECRET'), false);
+        }
+      );
+
+      // 7. executeAction() row pre-fetch findOne DB error -> 400
+      await withPatchedRepo(
+        (r) => Object.assign(Object.create(r), { findOne: async () => { throw makePgSyntaxErr(); } }),
+        async () => {
+          const res = await mod.request('/admin/api/resources/soft_docs/actions/row-act', {
+            method: 'POST',
+            json: { id: d1.id },
+          });
+          assert.equal(res.status, 400);
+          assert.equal(res.text.includes('SQL_DETAIL_SECRET'), false);
+        }
+      );
     } finally {
       await mod.close();
     }

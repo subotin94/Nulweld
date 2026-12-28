@@ -1033,6 +1033,30 @@ describe('Deploy Script & Azure Pipelines Hardening (H-5, M-2, M-10, M-11, M-14,
       );
       assert.equal(probeHostRes.status, 0, probeHostRes.stderr);
       assert.deepEqual(probeHostRes.stdout.trim().split(/\r?\n/), ['127.0.0.1', '[::1]', '[::1]', '[::1]', '10.0.0.5']);
+
+      // 6. L-9: Empty or whitespace-only `--deploy-dir` must fail fast instead of falling through to Mode B
+      for (const emptyArgs of [
+        ['--deploy-dir', '', '--skip-pull', '--skip-build'],
+        ['--deploy-dir=', '--skip-pull', '--skip-build'],
+        ['--deploy-dir', '   ', '--skip-pull', '--skip-build'],
+        ['--deploy-dir=   ', '--skip-pull', '--skip-build'],
+      ]) {
+        const emptyRes = spawnSync(bashExe, [deployScript, ...emptyArgs], {
+          cwd: REPO_ROOT,
+          env: envWithMocks,
+          encoding: 'utf8',
+        });
+        assert.notEqual(
+          emptyRes.status,
+          0,
+          `Expected non-zero exit for ${JSON.stringify(emptyArgs)}, got stdout:\n${emptyRes.stdout}`,
+        );
+        assert.match(
+          emptyRes.stderr,
+          /--deploy-dir requires a non-empty directory path/i,
+          `Unexpected stderr for ${JSON.stringify(emptyArgs)}: ${emptyRes.stderr}`,
+        );
+      }
     } finally {
       fs.rmSync(tmpWork, { recursive: true, force: true });
     }
@@ -1043,10 +1067,13 @@ describe('Deploy Script & Azure Pipelines Hardening (H-5, M-2, M-10, M-11, M-14,
     const ghYml = fs.readFileSync(ghYmlPath, 'utf8');
     assert.equal(ghYml.includes('\r\n'), false, '.github/workflows/publish-npm.yml must use LF line endings');
 
-    // Uses GitHub-hosted runner, Node 24, upgraded npm CLI, and OIDC id-token: write
+    // Uses GitHub-hosted runner, Node 24, OIDC id-token: write, and checks bundled npm >= 11.5.1
+    // before falling back to a pinned npm install with --ignore-scripts (M-16: no floating npm@latest)
     assert.match(ghYml, /runs-on:\s*ubuntu-latest/);
     assert.match(ghYml, /node-version:\s*['"]?24['"]?/);
-    assert.match(ghYml, /npm install -g npm@latest/);
+    assert.equal(ghYml.includes('npm@latest'), false, 'M-16: publish-npm.yml must not run unpinned npm@latest');
+    assert.match(ghYml, /MIN_NPM_VERSION="11\.5\.1"/);
+    assert.match(ghYml, /npm install -g --ignore-scripts "npm@\$\{MIN_NPM_VERSION\}"/);
     assert.match(ghYml, /id-token:\s*write/);
     assert.match(ghYml, /--publish\s+--provenance\s+--skip-existing\s+--skip-smoke/);
 

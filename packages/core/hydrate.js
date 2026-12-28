@@ -724,6 +724,9 @@ export function hydrate(vnode, container, options) {
     endCommitBatch();
     if (failed) {
       renderState.commitEffects = savedCommitEffects;
+      try {
+        flushPending();
+      } catch {}
     }
   }
 
@@ -807,6 +810,10 @@ export function hydrate(vnode, container, options) {
       }
       disposeHydratedComponents(createdComponents);
     }
+    renderState.commitEffects = savedCommitEffects;
+    try {
+      flushPending();
+    } catch {}
     throw err;
   } finally {
     renderState.commitEffects = savedCommitEffects;

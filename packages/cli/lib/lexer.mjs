@@ -999,50 +999,343 @@ function findMatchingParen(tokens, openIdx) {
   return -1;
 }
 
-function extractRequireSpecifiersFromTokens(tokens) {
-  const createRequireNames = new Set(['createRequire']);
+const GLOBAL_OR_MODULE_REQUIRE_OWNERS = new Set(['globalThis', 'window', 'self', 'global', 'module']);
+const TS_TYPE_LHS_PREFIX_WORDS = new Set(['const', 'let', 'var', 'readonly', 'public', 'private', 'protected']);
+const MAX_REQUIRE_ALIAS_PASSES = 16;
 
-  // Pass 1: track aliases of `createRequire` (imports, destructuring, variable aliasing)
-  for (let idx = 0; idx < tokens.length; idx++) {
-    const tok = tokens[idx];
-    if (tok.type !== 'ident' || !createRequireNames.has(tok.value)) continue;
-    // `import { createRequire as cr } from 'node:module'`
-    if (
-      tokens[idx + 1]?.type === 'ident' &&
-      tokens[idx + 1].value === 'as' &&
-      tokens[idx + 2]?.type === 'ident'
-    ) {
-      createRequireNames.add(tokens[idx + 2].value);
+function getStaticStringTokenValue(tok) {
+  if (!tok) return null;
+  if (tok.type === 'string') return tok.value;
+  if (tok.type === 'template' && !tok.hasExpressions) return tok.value;
+  return null;
+}
+
+function findMatchingOpenDelim(tokens, closeIdx, openVal, closeVal) {
+  let depth = 0;
+  for (let i = closeIdx; i >= 0; i--) {
+    const t = tokens[i];
+    if (t.type === 'punct' && t.value === closeVal) depth++;
+    else if (t.type === 'punct' && t.value === openVal) {
+      depth--;
+      if (depth === 0) return i;
     }
-    // `const { createRequire: cr } = ...`
-    if (
-      tokens[idx + 1]?.type === 'punct' &&
-      tokens[idx + 1].value === ':' &&
-      tokens[idx + 2]?.type === 'ident'
-    ) {
-      createRequireNames.add(tokens[idx + 2].value);
+  }
+  return -1;
+}
+
+function matchBracketStaticString(tokens, openBracketIdx) {
+  if (tokens[openBracketIdx]?.type !== 'punct' || tokens[openBracketIdx].value !== '[') {
+    return null;
+  }
+  let p = openBracketIdx + 1;
+  let extraParens = 0;
+  while (tokens[p]?.type === 'punct' && tokens[p].value === '(') {
+    extraParens++;
+    p++;
+  }
+  const strTok = tokens[p];
+  const value = getStaticStringTokenValue(strTok);
+  if (value === null) return null;
+  let closeIdx =
+    strTok.type === 'template' && typeof strTok.endTokenIndex === 'number'
+      ? strTok.endTokenIndex
+      : p + 1;
+  for (let k = 0; k < extraParens; k++) {
+    if (tokens[closeIdx]?.type !== 'punct' || tokens[closeIdx].value !== ')') return null;
+    closeIdx++;
+  }
+  if (tokens[closeIdx]?.type !== 'punct' || tokens[closeIdx].value !== ']') return null;
+  return { value, start: openBracketIdx, end: closeIdx };
+}
+
+function canPrecedeBracketMemberAccess(tokens, openBracketIdx) {
+  if (openBracketIdx <= 0) return false;
+  const prev = tokens[openBracketIdx - 1];
+  if (!prev) return false;
+  if (prev.type === 'punct') {
+    return prev.value === ')' || prev.value === ']' || prev.value === '?.';
+  }
+  if (prev.type === 'ident') {
+    return prev.isPropAccess || !REGEX_BEFORE_IDENT.has(prev.value);
+  }
+  return false;
+}
+
+function isGroupingOpenParen(tokens, openIdx) {
+  if (openIdx <= 0) return true;
+  const prev = tokens[openIdx - 1];
+  if (prev.type === 'punct') {
+    return prev.value !== ')' && prev.value !== ']' && prev.value !== '?.';
+  }
+  if (prev.type === 'ident') {
+    if (prev.isPropAccess) return false;
+    return REGEX_BEFORE_IDENT.has(prev.value);
+  }
+  return false;
+}
+
+function walkBackMemberChain(tokens, startIdx, isBracketAccess) {
+  let cur = startIdx;
+  if (isBracketAccess) {
+    let p = cur - 1;
+    if (tokens[p]?.type === 'punct' && tokens[p].value === '?.') p--;
+    if (p < 0) return cur;
+    const base = tokens[p];
+    if (base.type === 'ident') {
+      cur = p;
+    } else if (base.type === 'punct' && base.value === ')') {
+      const openP = findMatchingOpenDelim(tokens, p, '(', ')');
+      if (openP === -1) return cur;
+      cur = openP;
+    } else if (base.type === 'punct' && base.value === ']') {
+      const openB = findMatchingOpenDelim(tokens, p, '[', ']');
+      if (openB === -1) return cur;
+      cur = openB;
+    } else {
+      return cur;
     }
-    // `const cr = createRequire` or `const cr = mod.createRequire` (not immediately called)
-    if (tokens[idx + 1]?.type !== 'punct' || tokens[idx + 1].value !== '(') {
-      let eqIdx = idx - 1;
-      while (
-        eqIdx >= 1 &&
-        tokens[eqIdx]?.type === 'punct' &&
-        (tokens[eqIdx].value === '.' || tokens[eqIdx].value === '?.') &&
-        tokens[eqIdx - 1]?.type === 'ident'
-      ) {
-        eqIdx -= 2;
+  }
+  while (cur > 0) {
+    if (tokens[cur]?.type === 'punct' && tokens[cur].value === '(' && !isGroupingOpenParen(tokens, cur)) {
+      let p = cur - 1;
+      if (tokens[p]?.type === 'punct' && tokens[p].value === '?.') p--;
+      if (p >= 0 && tokens[p].type === 'ident') {
+        cur = p;
+        continue;
       }
-      if (tokens[eqIdx]?.type === 'punct' && tokens[eqIdx].value === '=') {
-        const lhs = tokens[eqIdx - 1];
-        if (lhs?.type === 'ident' && !lhs.isPropAccess) {
-          createRequireNames.add(lhs.value);
+      if (p >= 0 && tokens[p].type === 'punct' && tokens[p].value === ')') {
+        const openP = findMatchingOpenDelim(tokens, p, '(', ')');
+        if (openP !== -1) {
+          cur = openP;
+          continue;
+        }
+      }
+      if (p >= 0 && tokens[p].type === 'punct' && tokens[p].value === ']') {
+        const openB = findMatchingOpenDelim(tokens, p, '[', ']');
+        if (openB !== -1) {
+          cur = openB;
+          continue;
         }
       }
     }
+    if (tokens[cur]?.type === 'punct' && tokens[cur].value === '[' && canPrecedeBracketMemberAccess(tokens, cur)) {
+      let p = cur - 1;
+      if (tokens[p]?.type === 'punct' && tokens[p].value === '?.') p--;
+      if (p >= 0 && tokens[p].type === 'ident') {
+        cur = p;
+        continue;
+      }
+      if (p >= 0 && tokens[p].type === 'punct' && tokens[p].value === ')') {
+        const openP = findMatchingOpenDelim(tokens, p, '(', ')');
+        if (openP !== -1) {
+          cur = openP;
+          continue;
+        }
+      }
+      if (p >= 0 && tokens[p].type === 'punct' && tokens[p].value === ']') {
+        const openB = findMatchingOpenDelim(tokens, p, '[', ']');
+        if (openB !== -1) {
+          cur = openB;
+          continue;
+        }
+      }
+    }
+    if (
+      cur >= 2 &&
+      tokens[cur - 1]?.type === 'punct' &&
+      (tokens[cur - 1].value === '.' || tokens[cur - 1].value === '?.')
+    ) {
+      const prev = tokens[cur - 2];
+      if (prev.type === 'ident') {
+        cur -= 2;
+        continue;
+      }
+      if (prev.type === 'punct' && prev.value === ')') {
+        const openP = findMatchingOpenDelim(tokens, cur - 2, '(', ')');
+        if (openP !== -1) {
+          cur = openP;
+          continue;
+        }
+      }
+      if (prev.type === 'punct' && prev.value === ']') {
+        const openB = findMatchingOpenDelim(tokens, cur - 2, '[', ']');
+        if (openB !== -1) {
+          cur = openB;
+          continue;
+        }
+      }
+    }
+    break;
+  }
+  return cur;
+}
+
+function unwrapGroupingExpr(tokens, startIdx, endIdx) {
+  let s = startIdx;
+  let e = endIdx;
+  while (tokens[e + 1]?.type === 'punct' && tokens[e + 1].value === ')') {
+    const closeIdx = e + 1;
+    const openIdx = findMatchingOpenDelim(tokens, closeIdx, '(', ')');
+    if (openIdx === -1 || !isGroupingOpenParen(tokens, openIdx)) break;
+    if (openIdx === s - 1) {
+      s = openIdx;
+      e = closeIdx;
+      continue;
+    }
+    if (tokens[s - 1]?.type === 'punct' && tokens[s - 1].value === ',') {
+      let d = 0;
+      let valid = true;
+      for (let k = openIdx + 1; k < s - 1; k++) {
+        const tk = tokens[k];
+        if (tk.type === 'punct' && (tk.value === '(' || tk.value === '[' || tk.value === '{')) d++;
+        else if (tk.type === 'punct' && (tk.value === ')' || tk.value === ']' || tk.value === '}')) {
+          d--;
+          if (d < 0) {
+            valid = false;
+            break;
+          }
+        }
+      }
+      if (valid && d === 0) {
+        s = openIdx;
+        e = closeIdx;
+        continue;
+      }
+    }
+    break;
+  }
+  return { start: s, end: e };
+}
+
+function extractLhsIdentBeforeAssign(tokens, eqIdx) {
+  if (eqIdx < 1 || tokens[eqIdx]?.type !== 'punct' || tokens[eqIdx].value !== '=') {
+    return null;
+  }
+  let lhsIdx = eqIdx - 1;
+  let typeDepth = 0;
+  let colonIdx = -1;
+  while (lhsIdx > 0) {
+    const t = tokens[lhsIdx];
+    if (t.type === 'punct' && (t.value === ')' || t.value === ']' || t.value === '}' || t.value === '>')) {
+      typeDepth++;
+      lhsIdx--;
+      continue;
+    }
+    if (t.type === 'punct' && (t.value === '(' || t.value === '[' || t.value === '{' || t.value === '<')) {
+      if (typeDepth === 0) break;
+      typeDepth--;
+      lhsIdx--;
+      continue;
+    }
+    if (typeDepth === 0 && t.type === 'punct' && t.value === ':') {
+      colonIdx = lhsIdx;
+      break;
+    }
+    if (
+      typeDepth === 0 &&
+      ((t.type === 'punct' && (t.value === ';' || t.value === ',' || t.value === '=')) ||
+        (t.type === 'ident' && !t.isPropAccess && TS_TYPE_LHS_PREFIX_WORDS.has(t.value)))
+    ) {
+      break;
+    }
+    lhsIdx--;
+  }
+  if (
+    colonIdx >= 1 &&
+    tokens[colonIdx - 1]?.type === 'ident' &&
+    !tokens[colonIdx - 1].isPropAccess &&
+    tokens[colonIdx - 2]?.type === 'ident' &&
+    !tokens[colonIdx - 2].isPropAccess &&
+    TS_TYPE_LHS_PREFIX_WORDS.has(tokens[colonIdx - 2].value)
+  ) {
+    return tokens[colonIdx - 1].value;
+  }
+  const direct = tokens[eqIdx - 1];
+  if (direct?.type === 'ident' && !direct.isPropAccess) {
+    return direct.value;
+  }
+  return null;
+}
+
+function findCallOpenAfter(tokens, endIdx) {
+  let callOpen = endIdx + 1;
+  if (tokens[callOpen]?.type === 'punct' && tokens[callOpen].value === '?.') {
+    callOpen++;
+  }
+  if (tokens[callOpen]?.type === 'punct' && tokens[callOpen].value === '(') {
+    return callOpen;
+  }
+  return -1;
+}
+
+function extractRequireSpecifiersFromTokens(tokens) {
+  const createRequireNames = new Set(['createRequire']);
+
+  // Pass 1 (bounded fixpoint): track aliases of `createRequire`
+  // (ident/ES2022 string imports, ident/string/computed destructuring, dot/bracket member & paren/comma aliases)
+  for (let pass = 0; pass < MAX_REQUIRE_ALIAS_PASSES; pass++) {
+    const prevSize = createRequireNames.size;
+    for (let idx = 0; idx < tokens.length; idx++) {
+      const tok = tokens[idx];
+
+      // ES2022 string or identifier named import & destructuring key
+      if ((tok.type === 'ident' || tok.type === 'string') && createRequireNames.has(tok.value)) {
+        // `import { createRequire as cr }` / `import { "createRequire" as cr }`
+        if (
+          tokens[idx + 1]?.type === 'ident' &&
+          tokens[idx + 1].value === 'as' &&
+          tokens[idx + 2]?.type === 'ident' &&
+          (tok.type === 'string' ||
+            (tokens[idx + 3]?.type === 'punct' && (tokens[idx + 3].value === ',' || tokens[idx + 3].value === '}')))
+        ) {
+          createRequireNames.add(tokens[idx + 2].value);
+        }
+        // `const { createRequire: cr } = ...` / `const { "createRequire": cr } = ...`
+        if (
+          tokens[idx + 1]?.type === 'punct' &&
+          tokens[idx + 1].value === ':' &&
+          tokens[idx + 2]?.type === 'ident'
+        ) {
+          createRequireNames.add(tokens[idx + 2].value);
+        }
+        // `const cr = createRequire`, `const cr = mod.createRequire`, `const cr = (0, mod.createRequire)`
+        if (tok.type === 'ident') {
+          const chainStart = walkBackMemberChain(tokens, idx, false);
+          const expr = unwrapGroupingExpr(tokens, chainStart, idx);
+          if (findCallOpenAfter(tokens, expr.end) === -1) {
+            const lhs = extractLhsIdentBeforeAssign(tokens, expr.start - 1);
+            if (lhs) createRequireNames.add(lhs);
+          }
+        }
+        continue;
+      }
+
+      // Computed destructuring `{ ["createRequire"]: cr }` & bracket member alias `const cr = mod["\x63reateRequire"]`
+      if (tok.type === 'punct' && tok.value === '[') {
+        const bm = matchBracketStaticString(tokens, idx);
+        if (!bm || !createRequireNames.has(bm.value)) continue;
+        if (
+          tokens[bm.end + 1]?.type === 'punct' &&
+          tokens[bm.end + 1].value === ':' &&
+          tokens[bm.end + 2]?.type === 'ident'
+        ) {
+          createRequireNames.add(tokens[bm.end + 2].value);
+        }
+        if (canPrecedeBracketMemberAccess(tokens, idx)) {
+          const chainStart = walkBackMemberChain(tokens, idx, true);
+          const expr = unwrapGroupingExpr(tokens, chainStart, bm.end);
+          if (findCallOpenAfter(tokens, expr.end) === -1) {
+            const lhs = extractLhsIdentBeforeAssign(tokens, expr.start - 1);
+            if (lhs) createRequireNames.add(lhs);
+          }
+        }
+      }
+    }
+    if (createRequireNames.size === prevSize) break;
   }
 
   // Pass 2: track local bindings initialized from `createRequire(...)` & direct chained calls
+  // (including bracket member calls, optional chaining `?.(`, and parenthesized/comma callees)
   const requireCallees = new Set(['require']);
   const results = [];
   const seenSpans = new Set();
@@ -1056,104 +1349,123 @@ function extractRequireSpecifiersFromTokens(tokens) {
 
   for (let idx = 0; idx < tokens.length; idx++) {
     const tok = tokens[idx];
-    if (tok.type !== 'ident' || !createRequireNames.has(tok.value)) continue;
-    if (tokens[idx + 1]?.type !== 'punct' || tokens[idx + 1].value !== '(') continue;
+    let chainStart = -1;
+    let refEnd = -1;
 
-    // Walk back across optional `mod.` / `mod?.` member chain (and optional TS type annotation) to `=`
-    let eqIdx = idx - 1;
-    while (
-      eqIdx >= 1 &&
-      tokens[eqIdx]?.type === 'punct' &&
-      (tokens[eqIdx].value === '.' || tokens[eqIdx].value === '?.') &&
-      tokens[eqIdx - 1]?.type === 'ident'
-    ) {
-      eqIdx -= 2;
-    }
-    if (tokens[eqIdx]?.type === 'punct' && tokens[eqIdx].value === '=') {
-      // Handle optional TS type annotation: `const req: NodeRequire = createRequire(...)`
-      let lhsIdx = eqIdx - 1;
-      let typeDepth = 0;
-      while (lhsIdx > 0) {
-        const t = tokens[lhsIdx];
-        if (t.type === 'punct' && (t.value === ')' || t.value === ']' || t.value === '}' || t.value === '>')) {
-          typeDepth++;
-          lhsIdx--;
-          continue;
-        }
-        if (t.type === 'punct' && (t.value === '(' || t.value === '[' || t.value === '{' || t.value === '<')) {
-          typeDepth = Math.max(0, typeDepth - 1);
-          lhsIdx--;
-          continue;
-        }
-        if (typeDepth === 0 && t.type === 'punct' && t.value === ':') {
-          lhsIdx--;
-          break;
-        }
-        if (typeDepth === 0 && t.type === 'punct' && (t.value === ';' || t.value === ',' || t.value === '=')) {
-          lhsIdx = eqIdx - 1;
-          break;
-        }
-        if (typeDepth === 0 && t.type === 'ident' && lhsIdx === eqIdx - 1) {
-          break;
-        }
-        lhsIdx--;
-      }
-      const lhs = tokens[lhsIdx];
-      if (lhs?.type === 'ident' && !lhs.isPropAccess) {
-        requireCallees.add(lhs.value);
+    if (tok.type === 'ident' && createRequireNames.has(tok.value)) {
+      chainStart = walkBackMemberChain(tokens, idx, false);
+      refEnd = idx;
+    } else if (tok.type === 'punct' && tok.value === '[' && canPrecedeBracketMemberAccess(tokens, idx)) {
+      const bm = matchBracketStaticString(tokens, idx);
+      if (bm && createRequireNames.has(bm.value)) {
+        chainStart = walkBackMemberChain(tokens, idx, true);
+        refEnd = bm.end;
       }
     }
+    if (chainStart === -1) continue;
 
-    // Direct chained call: `createRequire(import.meta.url)('specifier')`
-    const closeParen = findMatchingParen(tokens, idx + 1);
+    const calleeExpr = unwrapGroupingExpr(tokens, chainStart, refEnd);
+    const callOpen = findCallOpenAfter(tokens, calleeExpr.end);
+    if (callOpen === -1) continue;
+
+    const closeParen = findMatchingParen(tokens, callOpen);
+    const callExpr =
+      closeParen !== -1
+        ? unwrapGroupingExpr(tokens, calleeExpr.start, closeParen)
+        : { start: calleeExpr.start, end: callOpen };
+
+    const lhs = extractLhsIdentBeforeAssign(tokens, callExpr.start - 1);
+    if (lhs) {
+      requireCallees.add(lhs);
+    }
+
+    // Direct chained call: `createRequire(import.meta.url)('specifier')`, `(0, createRequire)(...)?.('spec')`,
+    // `(0, (0, createRequire)(...))('spec')`
     if (closeParen !== -1) {
-      let callOpen = closeParen + 1;
-      if (tokens[callOpen]?.type === 'punct' && tokens[callOpen].value === '?.') callOpen++;
-      if (tokens[callOpen]?.type === 'punct' && tokens[callOpen].value === '(') {
-        pushSpec(extractCallArgSpecifier(tokens, callOpen));
+      const chainedCallOpen = findCallOpenAfter(tokens, callExpr.end);
+      if (chainedCallOpen !== -1) {
+        pushSpec(extractCallArgSpecifier(tokens, chainedCallOpen));
       }
     }
   }
 
-  // Pass 2b: track aliases of `require` / tracked `requireCallees` (e.g. `const r = require`, `const r = globalThis.require`)
-  for (let pass = 0; pass < 2; pass++) {
+  // Pass 2b (bounded fixpoint): track aliases of `require` / tracked `requireCallees`
+  // (e.g. `const r = require`, `const r = globalThis["\x72equire"]`, `const { "require": r } = globalThis`, `(0, r)`)
+  for (let pass = 0; pass < MAX_REQUIRE_ALIAS_PASSES; pass++) {
+    const prevSize = requireCallees.size;
     for (let idx = 0; idx < tokens.length; idx++) {
       const tok = tokens[idx];
-      if (tok.type !== 'ident' || !requireCallees.has(tok.value)) continue;
-      if (
-        tokens[idx + 1]?.type === 'punct' &&
-        tokens[idx + 1].value === ':' &&
-        tokens[idx + 2]?.type === 'ident'
-      ) {
-        requireCallees.add(tokens[idx + 2].value);
-      }
-      if (tokens[idx + 1]?.type !== 'punct' || tokens[idx + 1].value !== '(') {
-        let eqIdx = idx - 1;
-        while (
-          eqIdx >= 1 &&
-          tokens[eqIdx]?.type === 'punct' &&
-          (tokens[eqIdx].value === '.' || tokens[eqIdx].value === '?.') &&
-          tokens[eqIdx - 1]?.type === 'ident'
+      if ((tok.type === 'ident' || tok.type === 'string') && requireCallees.has(tok.value)) {
+        if (
+          tokens[idx + 1]?.type === 'punct' &&
+          tokens[idx + 1].value === ':' &&
+          tokens[idx + 2]?.type === 'ident'
         ) {
-          eqIdx -= 2;
+          requireCallees.add(tokens[idx + 2].value);
         }
-        if (tokens[eqIdx]?.type === 'punct' && tokens[eqIdx].value === '=') {
-          const lhs = tokens[eqIdx - 1];
-          if (lhs?.type === 'ident' && !lhs.isPropAccess) {
-            requireCallees.add(lhs.value);
+        if (tok.type === 'ident') {
+          const chainStart = walkBackMemberChain(tokens, idx, false);
+          const expr = unwrapGroupingExpr(tokens, chainStart, idx);
+          if (findCallOpenAfter(tokens, expr.end) === -1) {
+            const lhs = extractLhsIdentBeforeAssign(tokens, expr.start - 1);
+            if (lhs) requireCallees.add(lhs);
+          }
+        }
+        continue;
+      }
+      if (tok.type === 'punct' && tok.value === '[') {
+        const bm = matchBracketStaticString(tokens, idx);
+        if (!bm || !requireCallees.has(bm.value)) continue;
+        if (
+          tokens[bm.end + 1]?.type === 'punct' &&
+          tokens[bm.end + 1].value === ':' &&
+          tokens[bm.end + 2]?.type === 'ident'
+        ) {
+          requireCallees.add(tokens[bm.end + 2].value);
+        }
+        if (canPrecedeBracketMemberAccess(tokens, idx)) {
+          const chainStart = walkBackMemberChain(tokens, idx, true);
+          const expr = unwrapGroupingExpr(tokens, chainStart, bm.end);
+          if (findCallOpenAfter(tokens, expr.end) === -1) {
+            const lhs = extractLhsIdentBeforeAssign(tokens, expr.start - 1);
+            if (lhs) requireCallees.add(lhs);
           }
         }
       }
     }
+    if (requireCallees.size === prevSize) break;
   }
 
-  // Pass 3: extract calls to `require(...)` and any tracked `createRequire` / `require` aliases
+  // Pass 3: extract calls to `require(...)`, `globalThis['require'](...)`, and any tracked aliases
+  // including parenthesized/comma/optional-chain callees `(0, req)('pkg')`, `(req)('pkg')`, `req?.('pkg')`
   for (let idx = 0; idx < tokens.length; idx++) {
     const tok = tokens[idx];
-    if (tok.type !== 'ident' || tok.isPropAccess || !requireCallees.has(tok.value)) continue;
-    let callOpen = idx + 1;
-    if (tokens[callOpen]?.type === 'punct' && tokens[callOpen].value === '?.') callOpen++;
-    if (tokens[callOpen]?.type === 'punct' && tokens[callOpen].value === '(') {
+    let chainStart = -1;
+    let refEnd = -1;
+
+    if (tok.type === 'ident' && requireCallees.has(tok.value)) {
+      if (!tok.isPropAccess) {
+        chainStart = idx;
+        refEnd = idx;
+      } else if (tok.value === 'require') {
+        chainStart = walkBackMemberChain(tokens, idx, false);
+        refEnd = idx;
+      }
+    } else if (tok.type === 'punct' && tok.value === '[' && canPrecedeBracketMemberAccess(tokens, idx)) {
+      const bm = matchBracketStaticString(tokens, idx);
+      if (bm && requireCallees.has(bm.value)) {
+        const start = walkBackMemberChain(tokens, idx, true);
+        if (bm.value === 'require' || GLOBAL_OR_MODULE_REQUIRE_OWNERS.has(tokens[start]?.value)) {
+          chainStart = start;
+          refEnd = bm.end;
+        }
+      }
+    }
+    if (chainStart === -1) continue;
+
+    const calleeExpr = unwrapGroupingExpr(tokens, chainStart, refEnd);
+    const callOpen = findCallOpenAfter(tokens, calleeExpr.end);
+    if (callOpen !== -1) {
       pushSpec(extractCallArgSpecifier(tokens, callOpen));
     }
   }
@@ -1162,7 +1474,12 @@ function extractRequireSpecifiersFromTokens(tokens) {
 }
 
 export function extractRequireSpecifiers(source) {
-  if (!source.includes('require') && !source.includes('createRequire') && !source.includes('\\u')) {
+  if (
+    !source.includes('require') &&
+    !source.includes('createRequire') &&
+    !source.includes('\\') &&
+    !source.includes('node:module')
+  ) {
     return [];
   }
   return extractRequireSpecifiersFromTokens(tokenizeJS(source));
@@ -2108,7 +2425,11 @@ export function applyTextReplacements(source, replacements) {
 
 export function extractAllModuleSpecifiers(source) {
   const hasImpExp = source.includes('import') || source.includes('export');
-  const hasReq = source.includes('require') || source.includes('createRequire') || source.includes('\\u');
+  const hasReq =
+    source.includes('require') ||
+    source.includes('createRequire') ||
+    source.includes('\\') ||
+    source.includes('node:module');
   if (!hasImpExp && !hasReq) {
     return [];
   }

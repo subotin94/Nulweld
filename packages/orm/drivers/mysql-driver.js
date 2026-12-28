@@ -181,7 +181,7 @@ export class MysqlError extends Error {
  * @returns {string}
  */
 function redactConnectionUri(uri) {
-  return String(uri).replace(/:\/\/[^@]*@/g, '://***@');
+  return String(uri).replace(/:\/\/[^/?#]*@/g, '://***@');
 }
 
 /**
@@ -2306,7 +2306,6 @@ class MysqlWireClient extends EventEmitter {
             throw new Error('Empty MySQL EOF packet after prepared statement parameter definitions');
           }
           if (eof.payload[0] === 0xff) {
-            prepProtocolError = true;
             throw parseErrPacket(eof.payload);
           }
           if (eof.payload[0] !== 0xfe) {
@@ -2330,7 +2329,6 @@ class MysqlWireClient extends EventEmitter {
             throw new Error('Empty MySQL EOF packet after prepared statement column definitions');
           }
           if (eof.payload[0] === 0xff) {
-            prepProtocolError = true;
             throw parseErrPacket(eof.payload);
           }
           if (eof.payload[0] !== 0xfe) {
@@ -2638,6 +2636,8 @@ export class MysqlDriver {
     this._closed = false;
     this._connected = false;
     /** @type {Promise<void> | null} */
+    this._connectPromise = null;
+    /** @type {Promise<void> | null} */
     this._closePromise = null;
 
     /** @type {Set<MysqlWireClient>} */
@@ -2686,29 +2686,42 @@ export class MysqlDriver {
     if (this._closed) {
       throw new Error('MysqlDriver has been closed');
     }
-    const target = Math.max(1, this.config.min);
-    const needed = Math.max(0, target - (this._allClients.size + this._creating));
-    const creations = [];
-    for (let i = 0; i < needed; i++) {
-      creations.push(this._createAndPoolIdle());
+    if (this._connectPromise) {
+      return this._connectPromise;
     }
-    const results = await Promise.allSettled(creations);
-    const firstFailure = results.find((r) => r.status === 'rejected');
-    if (firstFailure) {
-      if (!this._connected) {
-        for (const entry of this._idle) {
-          if (entry.timer) clearTimeout(entry.timer);
+    this._connectPromise = (async () => {
+      try {
+        const target = Math.max(1, this.config.min);
+        const needed = Math.max(0, target - (this._allClients.size + this._creating));
+        const creations = [];
+        for (let i = 0; i < needed; i++) {
+          creations.push(this._createAndPoolIdle());
         }
-        this._idle = [];
-        for (const client of Array.from(this._allClients)) {
-          this._allClients.delete(client);
-          this._quitTracked(client);
+        const results = await Promise.allSettled(creations);
+        const firstFailure = results.find((r) => r.status === 'rejected');
+        if (firstFailure) {
+          if (!this._connected) {
+            for (const entry of this._idle) {
+              if (entry.timer) clearTimeout(entry.timer);
+            }
+            this._idle = [];
+            for (const client of Array.from(this._allClients)) {
+              this._allClients.delete(client);
+              this._quitTracked(client);
+            }
+            await Promise.allSettled(Array.from(this._closingPromises));
+          }
+          throw firstFailure.reason;
         }
-        await Promise.allSettled(Array.from(this._closingPromises));
+        if (this._closed) {
+          throw new Error('MysqlDriver has been closed');
+        }
+        this._connected = true;
+      } finally {
+        this._connectPromise = null;
       }
-      throw firstFailure.reason;
-    }
-    this._connected = true;
+    })();
+    return this._connectPromise;
   }
 
   async _createAndPoolIdle() {
@@ -2897,7 +2910,7 @@ export class MysqlDriver {
 
   /**
    * Borrow a `MysqlConnection` from the pool.
-   * @param {{ signal?: AbortSignal }} [opts]
+   * @param {{ signal?: AbortSignal, acquireTimeoutMs?: number }} [opts]
    * @returns {Promise<MysqlConnection>}
    */
   async acquireConnection(opts) {
@@ -2908,6 +2921,10 @@ export class MysqlDriver {
     if (signal?.aborted) {
       throw toAbortError(signal);
     }
+    const acquireTimeoutMs =
+      opts?.acquireTimeoutMs !== undefined
+        ? requireFiniteNumber('acquireTimeoutMs', opts.acquireTimeoutMs, 1)
+        : this.config.acquireTimeoutMs;
 
     const idleClient = this._popHealthyIdleClient();
     if (idleClient) {
@@ -2966,8 +2983,8 @@ export class MysqlDriver {
           this._pendingWaiters.delete(waiter);
           const idx = this._waiters.indexOf(waiter);
           if (idx !== -1) this._waiters.splice(idx, 1);
-          reject(new Error(`MySQL pool acquire timed out after ${this.config.acquireTimeoutMs}ms`));
-        }, this.config.acquireTimeoutMs),
+          reject(new Error(`MySQL pool acquire timed out after ${acquireTimeoutMs}ms`));
+        }, acquireTimeoutMs),
       };
       if (typeof waiter.timer.unref === 'function') waiter.timer.unref();
 

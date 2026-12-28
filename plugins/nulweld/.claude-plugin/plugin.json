@@ -1,6 +1,6 @@
 {
   "name": "nulweld",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Official AI agent plugin for building full-stack Nulweld apps: connects to the built-in nulweld mcp server, enforces idiomatic Signals/decorators/tokens, and ships feature, migration, UI, debugging, and upgrade workflows.",
   "author": {
     "name": "Nulweld"

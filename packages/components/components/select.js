@@ -41,6 +41,9 @@ export function NcOption(props = {}) {
  *   disabled?: boolean,
  *   onChange?: (value: any, event: any) => void,
  *   onSearch?: (query: string) => void,
+ *   onClick?: (event: MouseEvent) => void,
+ *   onFocus?: (event: FocusEvent) => void,
+ *   onBlur?: (event: FocusEvent) => void,
  *   children?: any,
  *   class?: string,
  *   className?: string,
@@ -161,6 +164,9 @@ export class NcSelect extends Component {
       required,
       onChange,
       onSearch,
+      onClick,
+      onFocus,
+      onBlur,
       children,
       class: cls,
       className,
@@ -493,12 +499,18 @@ export class NcSelect extends Component {
             focused && 'nc-select-focused',
             effectiveStatus && effectiveStatus !== 'default' && `nc-select-${effectiveStatus}`,
           ),
-          onClick: togglePanel,
-          onFocus: () => {
-            this.focused.value = true;
+          onClick: (/** @type {any} */ e) => {
+            if (isDisabled) return;
+            togglePanel();
+            if (typeof onClick === 'function') onClick(e);
           },
-          onBlur: () => {
+          onFocus: (/** @type {any} */ e) => {
+            this.focused.value = true;
+            if (typeof onFocus === 'function') onFocus(e);
+          },
+          onBlur: (/** @type {any} */ e) => {
             this.focused.value = false;
+            if (typeof onBlur === 'function') onBlur(e);
           },
         },
         h(

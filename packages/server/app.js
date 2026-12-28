@@ -320,13 +320,13 @@ export class ResolveServerApp {
     if (requestOrPath instanceof Request) {
       req = requestOrPath;
       rawUrl = /^https?:\/\//i.test(requestOrPath.url)
-        ? requestOrPath.url.replace(/^https?:\/\/[^/?#]+/i, '') || '/'
+        ? requestOrPath.url.replace(/^https?:\/\/[^/?#\\]+/i, '') || '/'
         : requestOrPath.url;
     } else {
       const inputStr = String(requestOrPath);
       const isAbsHttp = /^https?:\/\//i.test(inputStr);
       rawUrl = isAbsHttp
-        ? inputStr.replace(/^https?:\/\/[^/?#]+/i, '') || '/'
+        ? inputStr.replace(/^https?:\/\/[^/?#\\]+/i, '') || '/'
         : inputStr;
       const urlStr = isAbsHttp
         ? inputStr

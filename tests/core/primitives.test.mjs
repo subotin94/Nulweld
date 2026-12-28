@@ -8,6 +8,7 @@ import {
   Component,
   signal,
   computed,
+  effect,
   createId,
   onInit,
   onMount,
@@ -25,6 +26,7 @@ import {
   hydrate,
 } from '../../packages/core/index.js';
 import * as vdomFacade from '../../packages/core/vdom.js';
+import { ROOTS, rerenderComponent, rerenderBoundaryChildren } from '../../packages/core/reconciler.js';
 import { MockDocument, parseSsrHtmlInto } from './_mock-dom.mjs';
 
 describe('@nulweld/web — deterministic IDs & lifecycle helpers (createId, onMount, onCleanup)', () => {
@@ -1114,5 +1116,256 @@ describe('@nulweld/web — declarative primitives (Show, For, Portal, ErrorBound
     } catch {
       // ThrowingCleanupChild's own cleanup throws on final teardown
     }
+  });
+
+  it('M-2: failed render(), hydrate(), rerenderComponent(), and ErrorBoundary commits flush queued external reactive updates without masking primary errors', () => {
+    const doc = new MockDocument();
+    const ext = signal(0);
+    const observed = [];
+    const disposeExt = effect(() => {
+      observed.push(ext.value);
+    });
+    assert.deepEqual(observed, [0]);
+
+    try {
+      // 1. Failed initial render()
+      const c1 = doc.createElement('div');
+      function RenderBoom() {
+        ext.value = 1;
+        throw new Error('primary-render-mount-boom');
+      }
+      assert.throws(() => render(h(RenderBoom), c1), /primary-render-mount-boom/);
+      assert.deepEqual(observed, [0, 1], 'failed initial render() must flush external pendingQueue');
+
+      // 2. Failed update render()
+      render(h('div', null, 'ok'), c1);
+      function PatchBoom() {
+        ext.value = 2;
+        throw new Error('primary-render-patch-boom');
+      }
+      assert.throws(() => render(h(PatchBoom), c1), /primary-render-patch-boom/);
+      assert.deepEqual(observed, [0, 1, 2], 'failed update render() must flush external pendingQueue');
+      render(null, c1);
+
+      // 3. Failed hydrate() (non-mismatch throw)
+      const c2 = doc.createElement('div');
+      parseSsrHtmlInto(c2, '<div><span>ok</span></div>');
+      function HydrateBoom() {
+        ext.value = 3;
+        throw new Error('primary-hydrate-boom');
+      }
+      assert.throws(() => hydrate(h('div', null, h(HydrateBoom)), c2), /primary-hydrate-boom/);
+      assert.deepEqual(observed, [0, 1, 2, 3], 'failed hydrate() must flush external pendingQueue');
+
+      // 4. Failed hydrate() (strict mismatch throw)
+      const c3 = doc.createElement('div');
+      parseSsrHtmlInto(c3, '<div><p>wrong</p></div>');
+      function MutateBeforeMismatch() {
+        ext.value = 4;
+        return h('span', null, 'expected');
+      }
+      assert.throws(
+        () => hydrate(h('div', null, h(MutateBeforeMismatch)), c3, { strict: true }),
+        /Element mismatch/,
+      );
+      assert.deepEqual(observed, [0, 1, 2, 3, 4], 'strict hydrate mismatch must flush external pendingQueue');
+
+      // 5. Failed hydrate() (deferred Portal throw) — must flush external queue AND NOT run discarded hydrate commitEffects
+      const c4 = doc.createElement('div');
+      const portalTarget = doc.createElement('div');
+      doc.body.appendChild(c4);
+      doc.body.appendChild(portalTarget);
+      let discardedMountEffectRan = false;
+      function DiscardedHydratedComp() {
+        onMount(() => {
+          discardedMountEffectRan = true;
+        });
+        return h('span', null, 'ok');
+      }
+      function PortalBoom() {
+        ext.value = 5;
+        throw new Error('primary-hydrate-portal-boom');
+      }
+      parseSsrHtmlInto(c4, '<div><span>ok</span></div>');
+      assert.throws(
+        () => hydrate(h('div', null, h(DiscardedHydratedComp), h(Portal, { target: portalTarget }, h(PortalBoom))), c4),
+        /primary-hydrate-portal-boom/,
+      );
+      assert.equal(discardedMountEffectRan, false, 'discarded hydration commitEffects must not execute during error-exit flush');
+      assert.deepEqual(observed, [0, 1, 2, 3, 4, 5], 'failed hydrate() portal mount must flush external pendingQueue');
+
+      // 6. Failed rerenderComponent() direct error exit (batchDepth === 0 && !isFlushing)
+      const c5 = doc.createElement('div');
+      let crashComp = false;
+      function DirectCompBoom() {
+        if (crashComp) {
+          ext.value = 6;
+          throw new Error('primary-rerender-comp-boom');
+        }
+        return h('span', null, 'idle');
+      }
+      render(h(DirectCompBoom), c5);
+      const compInst = ROOTS.get(c5).instance;
+      crashComp = true;
+      assert.throws(() => {
+        rerenderComponent(compInst);
+      }, /primary-rerender-comp-boom/);
+      assert.deepEqual(observed, [0, 1, 2, 3, 4, 5, 6], 'failed rerenderComponent() must flush external pendingQueue');
+      render(null, c5);
+
+      // 7. Failed rerenderBoundaryChildren() direct error exit (batchDepth === 0 && !isFlushing)
+      const c6 = doc.createElement('div');
+      let crashBoundary = false;
+      function BoundaryChildBoom() {
+        if (crashBoundary) {
+          throw new Error('boundary-child-boom');
+        }
+        return h('span', null, 'ok');
+      }
+      render(
+        h(
+          ErrorBoundary,
+          {
+            fallback: () => {
+              ext.value = 7;
+              throw new Error('primary-boundary-fb-boom');
+            },
+          },
+          h(BoundaryChildBoom),
+        ),
+        c6,
+      );
+      const boundaryInst = ROOTS.get(c6).instance.child;
+      assert.equal(boundaryInst.kind, 'error-boundary');
+      crashBoundary = true;
+      assert.throws(() => {
+        rerenderBoundaryChildren(boundaryInst);
+      }, /primary-boundary-fb-boom/);
+      assert.deepEqual(observed, [0, 1, 2, 3, 4, 5, 6, 7], 'failed rerenderBoundaryChildren() must flush external pendingQueue');
+      render(null, c6);
+
+      // 8. Failed createErrorBoundaryReset() (reset() child throws AND fallback now throws)
+      const c7 = doc.createElement('div');
+      let resetFn = null;
+      let throwInFallback = false;
+      function AlwaysBoom() {
+        throw new Error('always-boom');
+      }
+      render(
+        h(
+          ErrorBoundary,
+          {
+            fallback: (_err, reset) => {
+              resetFn = reset;
+              if (throwInFallback) {
+                ext.value = 8;
+                throw new Error('primary-reset-fb-boom');
+              }
+              return h('em', null, 'fb');
+            },
+          },
+          h(AlwaysBoom),
+        ),
+        c7,
+      );
+      throwInFallback = true;
+      assert.throws(() => resetFn(), /primary-reset-fb-boom/);
+      assert.deepEqual(observed, [0, 1, 2, 3, 4, 5, 6, 7, 8], 'failed ErrorBoundary reset() must flush external pendingQueue');
+      render(null, c7);
+
+      // 9. Error thrown inside queued external effect during error-exit flush must NOT mask the primary render error
+      const boomExt = signal(0);
+      const disposeBoomExt = effect(() => {
+        if (boomExt.value > 0) {
+          throw new Error('secondary-flush-error');
+        }
+      });
+      try {
+        const c8 = doc.createElement('div');
+        function PrimaryBoom() {
+          boomExt.value = 1;
+          throw new Error('primary-must-win');
+        }
+        assert.throws(() => render(h(PrimaryBoom), c8), /primary-must-win/);
+      } finally {
+        disposeBoomExt();
+      }
+
+      // 10. Subsequent external signal updates continue flushing normally (batchDepth === 0)
+      ext.value = 9;
+      assert.deepEqual(observed, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    } finally {
+      disposeExt();
+    }
+    assert.equal(ext._subs.size, 0);
+  });
+
+  it('L-1: Portal target-switch unmount completes teardown of all old siblings when an earlier child cleanup throws and rethrows first error', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const targetA = doc.createElement('div');
+    const targetB = doc.createElement('div');
+    doc.body.appendChild(container);
+    doc.body.appendChild(targetA);
+    doc.body.appendChild(targetB);
+
+    const liveSig = signal('v1');
+    const cleaned = [];
+    const thirdRef = { current: null };
+
+    function Child1() {
+      onDestroy(() => {
+        cleaned.push('c1');
+        throw new Error('portal-c1-boom');
+      });
+      return h('span', { id: 'p1' }, 'one');
+    }
+    function Child2() {
+      onDestroy(() => {
+        cleaned.push('c2');
+        throw new Error('portal-c2-boom');
+      });
+      return h('span', { id: 'p2' }, 'two');
+    }
+    function Child3() {
+      onDestroy(() => {
+        cleaned.push('c3');
+      });
+      return h('span', { id: 'p3', ref: thirdRef }, liveSig.value);
+    }
+
+    render(
+      h('div', null, h(Portal, { target: targetA }, h(Child1), h(Child2), h(Child3))),
+      container,
+    );
+    assert.equal(targetA.childNodes.length, 3);
+    assert.equal(liveSig._subs.size, 1);
+    assert.ok(thirdRef.current);
+
+    // Switching portal target from targetA -> targetB must tear down ALL 3 old children and rethrow first error
+    assert.throws(() => {
+      render(
+        h('div', null, h(Portal, { target: targetB }, h('em', { id: 'new-p' }, 'fresh'))),
+        container,
+      );
+    }, /portal-c1-boom/);
+
+    assert.deepEqual(cleaned, ['c1', 'c2', 'c3'], 'all old portal siblings must complete teardown even when earlier ones throw');
+    assert.equal(liveSig._subs.size, 0, 'later portal child reactive scope must be disposed');
+    assert.equal(thirdRef.current, null, 'later portal child ref must be cleared to null');
+    assert.equal(targetA.childNodes.length, 0, 'all old portal DOM nodes must be removed from previous target');
+    assert.equal(targetB.childNodes.length, 0, 'new portal children must not mount after teardown throw');
+
+    // Subsequent render targeting targetB mounts cleanly without double-unmounting old children
+    render(
+      h('div', null, h(Portal, { target: targetB }, h('em', { id: 'new-p' }, 'fresh'))),
+      container,
+    );
+    assert.deepEqual(cleaned, ['c1', 'c2', 'c3']);
+    assert.equal(targetB.childNodes.length, 1);
+    assert.equal(targetB.querySelector('#new-p').textContent, 'fresh');
+
+    render(null, container);
+    assert.equal(targetB.childNodes.length, 0);
   });
 });

@@ -241,7 +241,12 @@ export class TestingModuleBuilder {
     if (this._globalPipes.length) app.useGlobalPipes(...this._globalPipes);
     if (this._globalFilters.length) app.useGlobalFilters(...this._globalFilters);
 
-    await app.init();
+    try {
+      await app.init();
+    } catch (err) {
+      await app.close('init-failed').catch(() => {});
+      throw err;
+    }
     return new TestingModule(app);
   }
 }

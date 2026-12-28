@@ -118,7 +118,7 @@ export class PostgresError extends Error {
  * @returns {string}
  */
 function redactConnectionUri(uri) {
-  return String(uri).replace(/:\/\/[^@]*@/g, '://***@');
+  return String(uri).replace(/:\/\/[^/?#]*@/g, '://***@');
 }
 
 /**
@@ -2441,6 +2441,8 @@ export class PostgresDriver {
     this._closed = false;
     this._connected = false;
     /** @type {Promise<void> | null} */
+    this._connectPromise = null;
+    /** @type {Promise<void> | null} */
     this._closePromise = null;
 
     /** @type {Set<PostgresWireClient>} */
@@ -2490,29 +2492,42 @@ export class PostgresDriver {
     if (this._closed) {
       throw new Error('PostgresDriver has been closed');
     }
-    const target = Math.max(1, this.config.min);
-    const needed = Math.max(0, target - (this._allClients.size + this._creating));
-    const creations = [];
-    for (let i = 0; i < needed; i++) {
-      creations.push(this._createAndPoolIdle());
+    if (this._connectPromise) {
+      return this._connectPromise;
     }
-    const results = await Promise.allSettled(creations);
-    const firstFailure = results.find((r) => r.status === 'rejected');
-    if (firstFailure) {
-      if (!this._connected) {
-        for (const entry of this._idle) {
-          if (entry.timer) clearTimeout(entry.timer);
+    this._connectPromise = (async () => {
+      try {
+        const target = Math.max(1, this.config.min);
+        const needed = Math.max(0, target - (this._allClients.size + this._creating));
+        const creations = [];
+        for (let i = 0; i < needed; i++) {
+          creations.push(this._createAndPoolIdle());
         }
-        this._idle = [];
-        for (const client of Array.from(this._allClients)) {
-          this._allClients.delete(client);
-          this._terminateTracked(client);
+        const results = await Promise.allSettled(creations);
+        const firstFailure = results.find((r) => r.status === 'rejected');
+        if (firstFailure) {
+          if (!this._connected) {
+            for (const entry of this._idle) {
+              if (entry.timer) clearTimeout(entry.timer);
+            }
+            this._idle = [];
+            for (const client of Array.from(this._allClients)) {
+              this._allClients.delete(client);
+              this._terminateTracked(client);
+            }
+            await Promise.allSettled(Array.from(this._closingPromises));
+          }
+          throw firstFailure.reason;
         }
-        await Promise.allSettled(Array.from(this._closingPromises));
+        if (this._closed) {
+          throw new Error('PostgresDriver has been closed');
+        }
+        this._connected = true;
+      } finally {
+        this._connectPromise = null;
       }
-      throw firstFailure.reason;
-    }
-    this._connected = true;
+    })();
+    return this._connectPromise;
   }
 
   /**
@@ -2712,7 +2727,7 @@ export class PostgresDriver {
 
   /**
    * Borrow a `PostgresConnection` from the pool.
-   * @param {{ signal?: AbortSignal }} [opts]
+   * @param {{ signal?: AbortSignal, acquireTimeoutMs?: number }} [opts]
    * @returns {Promise<PostgresConnection>}
    */
   async acquireConnection(opts) {
@@ -2723,6 +2738,10 @@ export class PostgresDriver {
     if (signal?.aborted) {
       throw toAbortError(signal);
     }
+    const acquireTimeoutMs =
+      opts?.acquireTimeoutMs !== undefined
+        ? requireFiniteNumber('acquireTimeoutMs', opts.acquireTimeoutMs, 1)
+        : this.config.acquireTimeoutMs;
 
     // Pop a healthy idle client (LIFO for cache warmth)
     const idleClient = this._popHealthyIdleClient();
@@ -2784,8 +2803,8 @@ export class PostgresDriver {
           this._pendingWaiters.delete(waiter);
           const idx = this._waiters.indexOf(waiter);
           if (idx !== -1) this._waiters.splice(idx, 1);
-          reject(new Error(`PostgreSQL pool acquire timed out after ${this.config.acquireTimeoutMs}ms`));
-        }, this.config.acquireTimeoutMs),
+          reject(new Error(`PostgreSQL pool acquire timed out after ${acquireTimeoutMs}ms`));
+        }, acquireTimeoutMs),
       };
       if (typeof waiter.timer.unref === 'function') waiter.timer.unref();
 

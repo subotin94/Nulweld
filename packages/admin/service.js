@@ -566,7 +566,7 @@ export class AdminService {
   /**
    * Resolve safe batched relation labels (`{ [fkProp]: { [fkVal]: { id, label, slug, relation } } }`)
    * ONLY for target entities that are explicitly registered in `resources` AND permitted by `canView`.
-   * Selects ONLY `[targetPk, targetDisplayField]` — NEVER touches target `hiddenFields` or unregistered tables!
+   * Selects ONLY `[targetRefProp, targetDisplayField]` — NEVER touches target `hiddenFields` or unregistered tables!
    *
    * @param {any} resource
    * @param {Array<Record<string, any>>} records
@@ -585,14 +585,33 @@ export class AdminService {
       if (!(rel.kind === 'manyToOne' || (rel.kind === 'oneToOne' && rel.isOwning))) continue;
       if (!rel.foreignKey) continue;
 
-      const resolved = resource.entityMeta.resolveRelation(rel.propertyName);
+      let resolved = null;
+      try {
+        resolved = resource.entityMeta.resolveRelation(rel.propertyName);
+      } catch {
+        continue;
+      }
       if (!resolved || !resolved.fkCol || !resolved.targetMeta) continue;
       const fkProp = resolved.fkCol.propertyName;
-      if (resource.hiddenFields.has(fkProp)) continue;
+      if (
+        resource.hiddenFields.has(fkProp) ||
+        (resolved.fkCol.columnName && resource.hiddenColumnNames.has(resolved.fkCol.columnName))
+      ) {
+        continue;
+      }
 
       // Only resolve labels for target entities explicitly registered in Admin resources and permitted by `canView`
       const targetResource = await this._resolveViewableTargetResource(resolved.targetMeta, ctx);
       if (!targetResource) continue;
+
+      const targetRefCol = resolved.targetPk || targetResource.pkCol;
+      const targetRefProp = targetRefCol.propertyName;
+      if (
+        targetResource.hiddenFields.has(targetRefProp) ||
+        (targetRefCol.columnName && targetResource.hiddenColumnNames.has(targetRefCol.columnName))
+      ) {
+        continue;
+      }
 
       const fkValues = [
         ...new Set(
@@ -603,25 +622,24 @@ export class AdminService {
       ];
       if (fkValues.length === 0) continue;
 
-      const targetPkProp = targetResource.pkCol.propertyName;
       const targetDisplayProp = targetResource.displayField;
-      const selectProps = targetDisplayProp === targetPkProp ? [targetPkProp] : [targetPkProp, targetDisplayProp];
+      const selectProps = [...new Set([targetRefProp, targetDisplayProp])];
 
       const targetRepo = ds.getRepository(targetResource.entity);
       const targetRows = await targetRepo.find({
         select: selectProps,
-        where: { [targetPkProp]: inList(fkValues) },
+        where: { [targetRefProp]: inList(fkValues) },
         withDeleted: !targetResource.deletedAtHidden,
       });
 
       /** @type {Record<string, { id: any, label: string, slug: string, relation: string }>} */
       const byFk = Object.create(null);
       for (const tRow of targetRows) {
-        const pkVal = serializeJsonValue(tRow[targetPkProp]);
+        const refVal = serializeJsonValue(tRow[targetRefProp]);
         const displayVal = tRow[targetDisplayProp];
-        byFk[String(pkVal)] = {
-          id: pkVal,
-          label: displayVal !== null && displayVal !== undefined ? String(displayVal) : String(pkVal),
+        byFk[String(refVal)] = {
+          id: refVal,
+          label: displayVal !== null && displayVal !== undefined ? String(displayVal) : String(refVal),
           slug: targetResource.slug,
           relation: rel.propertyName,
         };
@@ -706,15 +724,31 @@ export class AdminService {
           continue;
         }
 
+        let targetRefProp = null;
+        let canLinkTarget = Boolean(targetRes && targetCanView);
+        if (isOwningFk && targetRes && targetCanView) {
+          const targetRefCol = resolved?.targetPk || targetRes.pkCol;
+          const refProp = targetRefCol?.propertyName || targetRes.pkCol.propertyName;
+          const isTargetRefHidden =
+            targetRes.hiddenFields.has(refProp) ||
+            Boolean(targetRefCol?.columnName && targetRes.hiddenColumnNames.has(targetRefCol.columnName));
+          if (isTargetRefHidden) {
+            canLinkTarget = false;
+          } else {
+            targetRefProp = refProp;
+          }
+        }
+
         const relDescriptor = {
           name: rel.propertyName,
           kind: rel.kind,
           foreignKey: fkProp,
           isOwning: Boolean(rel.isOwning),
-          targetName: targetRes && targetCanView ? targetRes.name : null,
-          targetSlug: targetRes && targetCanView ? targetRes.slug : null,
-          targetLabel: targetRes && targetCanView ? targetRes.label : null,
-          targetDisplayField: targetRes && targetCanView ? targetRes.displayField : null,
+          targetName: canLinkTarget ? targetRes.name : null,
+          targetSlug: canLinkTarget ? targetRes.slug : null,
+          targetLabel: canLinkTarget ? targetRes.label : null,
+          targetDisplayField: canLinkTarget ? targetRes.displayField : null,
+          targetReferencedColumn: canLinkTarget ? targetRefProp : null,
         };
         relations.push(relDescriptor);
         if (isOwningFk) {
@@ -1187,10 +1221,15 @@ export class AdminService {
     const pkVal = inserted?.[pkProp];
     let safeRaw = inserted;
     if (pkVal !== undefined && pkVal !== null) {
-      const refetched = await repo.findOne({
-        select: resource.visibleColumnNames,
-        where: { [pkProp]: eq(pkVal) },
-      });
+      let refetched;
+      try {
+        refetched = await repo.findOne({
+          select: resource.visibleColumnNames,
+          where: { [pkProp]: eq(pkVal) },
+        });
+      } catch (err) {
+        rethrowMappedDatabaseError(err, resource);
+      }
       if (refetched) safeRaw = refetched;
     }
 
@@ -1287,10 +1326,15 @@ export class AdminService {
     const repo = ds.getRepository(resource.entity);
     const pkProp = resource.pkCol.propertyName;
 
-    const existingRaw = await repo.findOne({
-      select: resource.visibleColumnNames,
-      where: { [pkProp]: eq(id) },
-    });
+    let existingRaw;
+    try {
+      existingRaw = await repo.findOne({
+        select: resource.visibleColumnNames,
+        where: { [pkProp]: eq(id) },
+      });
+    } catch (err) {
+      rethrowMappedDatabaseError(err, resource);
+    }
     if (!existingRaw) {
       throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
     }
@@ -1335,10 +1379,15 @@ export class AdminService {
       throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
     }
 
-    const updatedRaw = await repo.findOne({
-      select: resource.visibleColumnNames,
-      where: { [pkProp]: eq(id) },
-    });
+    let updatedRaw;
+    try {
+      updatedRaw = await repo.findOne({
+        select: resource.visibleColumnNames,
+        where: { [pkProp]: eq(id) },
+      });
+    } catch (err) {
+      rethrowMappedDatabaseError(err, resource);
+    }
     if (!updatedRaw) {
       throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
     }
@@ -1387,10 +1436,15 @@ export class AdminService {
     const repo = ds.getRepository(resource.entity);
     const pkProp = resource.pkCol.propertyName;
 
-    const existingRaw = await repo.findOne({
-      select: resource.visibleColumnNames,
-      where: { [pkProp]: eq(id) },
-    });
+    let existingRaw;
+    try {
+      existingRaw = await repo.findOne({
+        select: resource.visibleColumnNames,
+        where: { [pkProp]: eq(id) },
+      });
+    } catch (err) {
+      rethrowMappedDatabaseError(err, resource);
+    }
     if (!existingRaw) {
       throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
     }
@@ -1475,11 +1529,16 @@ export class AdminService {
     const pkProp = resource.pkCol.propertyName;
     const deletedAtProp = resource.deletedAtCol.propertyName;
 
-    const existingRaw = await repo.findOne({
-      select: resource.visibleColumnNames,
-      where: { [pkProp]: eq(id) },
-      withDeleted: true,
-    });
+    let existingRaw;
+    try {
+      existingRaw = await repo.findOne({
+        select: resource.visibleColumnNames,
+        where: { [pkProp]: eq(id) },
+        withDeleted: true,
+      });
+    } catch (err) {
+      rethrowMappedDatabaseError(err, resource);
+    }
     if (!existingRaw) {
       throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
     }
@@ -1503,10 +1562,15 @@ export class AdminService {
       throw new NotFoundException(`Record "${String(id)}" not found or not soft-deleted in "${resource.slug}".`);
     }
 
-    const restoredRaw = await repo.findOne({
-      select: resource.visibleColumnNames,
-      where: { [pkProp]: eq(id) },
-    });
+    let restoredRaw;
+    try {
+      restoredRaw = await repo.findOne({
+        select: resource.visibleColumnNames,
+        where: { [pkProp]: eq(id) },
+      });
+    } catch (err) {
+      rethrowMappedDatabaseError(err, resource);
+    }
     if (!restoredRaw) {
       throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
     }
@@ -1543,6 +1607,7 @@ export class AdminService {
     assertRequestPathSafe(ctx);
     this._assertCsrf(ctx);
     const resource = this.getResourceOrFail(rawSlug);
+    await this.assertPermission(resource, 'canView', ctx);
     const actionId = assertSafeRouteSegment(rawActionId, 'action id');
 
     const action = resource.actionsById.get(actionId);
@@ -1595,11 +1660,16 @@ export class AdminService {
         );
       }
       const coercedIds = [...new Set(rawIds.map((rawId) => coercePrimaryKey(resource, rawId)))];
-      const rawRecords = await repo.find({
-        select: resource.visibleColumnNames,
-        where: { [pkProp]: inList(coercedIds) },
-        withDeleted,
-      });
+      let rawRecords;
+      try {
+        rawRecords = await repo.find({
+          select: resource.visibleColumnNames,
+          where: { [pkProp]: inList(coercedIds) },
+          withDeleted,
+        });
+      } catch (err) {
+        rethrowMappedDatabaseError(err, resource);
+      }
       const matchedIds = rawRecords.map((r) => r[pkProp]);
       if (matchedIds.length === 0) {
         throw new NotFoundException(
@@ -1650,11 +1720,16 @@ export class AdminService {
       throw new BadRequestException(`Row action "${action.id}" requires an \`id\` in the request body.`);
     }
     const id = coercePrimaryKey(resource, rawId);
-    const rawRecord = await repo.findOne({
-      select: resource.visibleColumnNames,
-      where: { [pkProp]: eq(id) },
-      withDeleted,
-    });
+    let rawRecord;
+    try {
+      rawRecord = await repo.findOne({
+        select: resource.visibleColumnNames,
+        where: { [pkProp]: eq(id) },
+        withDeleted,
+      });
+    } catch (err) {
+      rethrowMappedDatabaseError(err, resource);
+    }
     if (!rawRecord) {
       throw new NotFoundException(`Record "${String(id)}" not found in "${resource.slug}".`);
     }

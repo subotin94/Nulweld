@@ -2188,6 +2188,26 @@ test('demo/ & npm manifests: public GitHub + npm URLs on every package, README, 
       npmMatches.some((m) => m.id === 'action-open-npm' && m.to === expectedNpmHref),
       'Quick Search query "npm" must return View Nulweld on npm action',
     );
+
+    // L-16: Home JSON-LD softwareVersion matches root package.json version (0.1.2, not stale 0.1.1)
+    const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+    assert.ok(
+      homeDoc.head.includes(`"softwareVersion":"${rootPkg.version}"`),
+      `Home JSON-LD must advertise current softwareVersion "${rootPkg.version}"`,
+    );
+    assert.equal(homeDoc.head.includes('"softwareVersion":"0.1.1"'), false, 'Stale softwareVersion 0.1.1 must not appear');
+
+    // Companion to H-3: ORM multi-tenant scope guide documents fail-closed beforeInsert alongside where
+    const docsMod = await import(pathToFileURL(path.join(mirrorDir, 'data/docs.mjs')).href);
+    const ormArticle = docsMod.findDocBySlug('orm-database');
+    const scopesSection = ormArticle?.sections.find((sec) => sec.id === 'scopes-subscribers-drivers');
+    const scopeCode = scopesSection?.code?.source || '';
+    assert.match(scopeCode, /\bwhere\s*:/, 'ORM tenant scope snippet must define where');
+    assert.match(
+      scopeCode,
+      /\bbeforeInsert\s*:\s*\(\s*row\s*\)\s*=>[\s\S]*?ScopeError[\s\S]*?\{\s*\.\.\.row,\s*tenantId\s*\}/,
+      'ORM tenant scope snippet must define fail-closed beforeInsert stamping tenantId',
+    );
   } finally {
     fs.rmSync(mirrorDir, { recursive: true, force: true });
   }

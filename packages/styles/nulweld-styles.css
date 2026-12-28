@@ -4987,6 +4987,37 @@
     display: inline-flex;
   }
 
+  .nc-menu-trigger-btn {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spacing-xs);
+    padding: var(--spacing-xs) var(--spacing-sm);
+    background: var(--background-basic-color-1);
+    color: var(--text-basic-color);
+    border: 1px solid var(--border-basic-color);
+    border-radius: var(--border-radius);
+    font: inherit;
+    line-height: inherit;
+    cursor: pointer;
+    transition: background var(--transition-duration-fast) var(--transition-timing),
+      border-color var(--transition-duration-fast) var(--transition-timing);
+  }
+
+  .nc-menu-trigger-btn:hover:not(:disabled) {
+    background: var(--background-basic-color-2);
+  }
+
+  .nc-menu-trigger-btn:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: var(--focus-ring-offset);
+  }
+
+  .nc-menu-trigger-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
   .nc-menu-overlay {
     position: absolute;
     top: calc(100% + 4px);

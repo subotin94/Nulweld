@@ -108,6 +108,45 @@ function enforceUpdateScopeProtection(dataSource, entityMeta, payload, options) 
 }
 
 /**
+ * Validates that an INSERT / UPSERT payload satisfies every equality constraint of active non-built-in scopes
+ * (leaving built-in soft-delete unaffected). Throws `ScopeError` if any required equality-constrained scope column
+ * is missing (`undefined`) or has a value conflicting with the active scope.
+ *
+ * @param {any} dataSource
+ * @param {any} entityMeta
+ * @param {Record<string, any>} payload
+ * @param {Array<{ scopeName: string, builtIn: boolean, failClosed: boolean, condition: any }>} activeScopeEntries
+ */
+function enforceInsertScopeProtection(dataSource, entityMeta, payload, activeScopeEntries) {
+  const d = dataSource.dialect;
+
+  for (const sc of activeScopeEntries) {
+    if (sc.builtIn) continue;
+    const info = inspectScopeConditionColumns(sc.condition, entityMeta);
+    for (const [colName, expectedValues] of info.eqValues.entries()) {
+      const colDef = entityMeta.getColumn(colName);
+      if (!colDef) continue;
+      const hasProp = Object.prototype.hasOwnProperty.call(payload, colDef.propertyName);
+      const supplied = hasProp ? payload[colDef.propertyName] : undefined;
+      if (supplied === undefined) {
+        throw new ScopeError(
+          sc.scopeName,
+          `Scope "${sc.scopeName}" requires scoped column "${colDef.propertyName}" on entity "${entityMeta.name}" to match the active scope.`
+        );
+      }
+      for (const expected of expectedValues) {
+        if (!valuesMatchForColumn(colDef, supplied, expected, d)) {
+          throw new ScopeError(
+            sc.scopeName,
+            `Scope "${sc.scopeName}" forbids inserting scoped column "${colDef.propertyName}" on entity "${entityMeta.name}" with a conflicting value.`
+          );
+        }
+      }
+    }
+  }
+}
+
+/**
  * Strips columns marked `select: false` from a returned entity object so hidden columns
  * (e.g. `passwordHash`) never leak from `insert()`, `save()`, or `upsert()` on any dialect.
  * @param {any} entityMeta
@@ -1200,6 +1239,9 @@ export class Repository {
       );
     }
 
+    // Resolve and validate active automatic scopes upfront (fail closed before any cascaded writes)
+    const activeScopeEntries = collectScopeWhereEntries(this.dataSource.scopes, this.metadata, options);
+
     const d = this.dialect;
     const tableSql = quoteTableName(d, this.metadata.table, this.metadata.schema);
     const now = new Date();
@@ -1255,6 +1297,9 @@ export class Repository {
 
     // Emit beforeInsert subscribers (subscribers may mutate payload!)
     await this.dataSource._emitSubscriber('beforeInsert', this.metadata, payload, this.manager);
+
+    // Enforce active scope equality constraints against the final payload (after hooks, defaults, and subscribers)
+    enforceInsertScopeProtection(this.dataSource, this.metadata, payload, activeScopeEntries);
 
     // Build INSERT statement
     /** @type {any[]} */
@@ -1848,22 +1893,29 @@ export class Repository {
     if (res.rowCount === 0 && versionCol && expectedVersion !== null) {
       // Check if record exists without the version filter to confirm optimistic lock collision
       let checkWhere = whereObj;
+      let canRecheck = true;
       if (criteriaHasVersion && isPlainWhereObj) {
         const withoutVersion = { ...whereObj };
         delete withoutVersion[versionCol.propertyName];
-        checkWhere = withoutVersion;
+        if (!Object.keys(withoutVersion).some((k) => withoutVersion[k] !== undefined)) {
+          canRecheck = false;
+        } else {
+          checkWhere = withoutVersion;
+        }
       }
-      const existing = await this.findOne({
-        where: checkWhere,
-        withDeleted: options.withDeleted,
-        ...pickScopeOpts(options),
-      });
-      if (existing) {
-        throw new OptimisticLockError(
-          this.metadata.name,
-          expectedVersion,
-          Number(existing[versionCol.propertyName])
-        );
+      if (canRecheck) {
+        const existing = await this.findOne({
+          where: checkWhere,
+          withDeleted: options.withDeleted,
+          ...pickScopeOpts(options),
+        });
+        if (existing) {
+          throw new OptimisticLockError(
+            this.metadata.name,
+            expectedVersion,
+            Number(existing[versionCol.propertyName])
+          );
+        }
       }
     }
 
@@ -1962,6 +2014,9 @@ export class Repository {
       }
 
       await this.dataSource._emitSubscriber('beforeInsert', this.metadata, payload, this.manager);
+
+      // Enforce active scope equality constraints against the final payload before building INSERT
+      enforceInsertScopeProtection(this.dataSource, this.metadata, payload, activeScopeEntries);
 
       /** @type {any[]} */
       const cols = [];

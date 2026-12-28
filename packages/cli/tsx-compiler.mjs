@@ -151,6 +151,43 @@ const METHOD_MODIFIER_KEYWORDS = new Set([
 /** Declaration keywords that cannot precede a statement label (`const x: { ... }` is a TS type, not a label). */
 const DECL_KEYWORDS = new Set(['const', 'let', 'var', 'function', 'class', 'interface', 'type', 'enum', 'import', 'export']);
 
+/** Keywords after which `function` or `class` starts an expression (not a declaration). */
+const EXPR_BEFORE_FN_CLASS_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'in', 'typeof', 'void', 'delete', 'new', 'await', 'yield', 'instanceof',
+]);
+
+/** Punctuators immediately before `{` that indicate a type/object brace rather than a function/class body. */
+const NON_BODY_PREV_PUNCT = new Set([':', '|', '&', '<', ',', '=', '=>', '?']);
+
+/**
+ * Determine whether a `function` or `class` token after `prev` begins an expression
+ * rather than a declaration (so closing `}` sets `closeIsBlock = false`).
+ * @param {{ type: string, value: string, colonIsLabel?: boolean, isTemplateExprStart?: boolean }} prev
+ * @param {boolean} isExprRoot
+ * @param {boolean} inObjectLiteral
+ * @returns {boolean}
+ */
+function isExprBeforeFnOrClass(prev, isExprRoot, inObjectLiteral) {
+  if (prev.type === 'start') return Boolean(isExprRoot);
+  if (prev.type === 'punct') {
+    if (prev.value === '{') return Boolean(prev.isTemplateExprStart);
+    if (prev.value === ';' || prev.value === '}' || prev.value === ')') {
+      return false;
+    }
+    if (prev.value === ',') {
+      return !inObjectLiteral;
+    }
+    if (prev.value === ':') {
+      return !prev.colonIsLabel;
+    }
+    return EXPR_START_PUNCTS.has(prev.value);
+  }
+  if (prev.type === 'keyword') {
+    return prev.value === 'of' || EXPR_BEFORE_FN_CLASS_KEYWORDS.has(prev.value);
+  }
+  return false;
+}
+
 /** Control-flow keywords whose parenthesized header `(...)` can be followed by an expression/statement. */
 const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
@@ -1354,23 +1391,59 @@ class TsxTransformer {
     let sawLineBreak = false;
     let lastNonWsWasLineComment = false;
 
-    /** @type {{ type: string, value: string, parenWasControl?: boolean, braceWasBlock?: boolean, colonIsLabel?: boolean, isLabelCandidate?: boolean, maybeMethodName?: boolean }} */
+    /** @type {{ type: string, value: string, parenWasControl?: boolean, braceWasBlock?: boolean, colonIsLabel?: boolean, isLabelCandidate?: boolean, maybeMethodName?: boolean, isTemplateExprStart?: boolean }} */
     let prev = { type: 'start', value: '' };
 
     /** @type {Array<{ isControl: boolean, isForHeader: boolean, sawSemi: boolean }>} */
     const parenStack = [];
-    /** @type {Array<{ isBlock: boolean, kind: 'block' | 'class' | 'object', parenDepth: number, bracketDepth: number, inCase: boolean, ternaryDepth: number }>} */
+    /** @type {Array<{ isBlock: boolean, closeIsBlock: boolean, kind: 'block' | 'class' | 'object', parenDepth: number, bracketDepth: number, inCase: boolean, ternaryDepth: number }>} */
     const braceStack = [];
-    const rootFrame = { isBlock: true, kind: /** @type {'block'} */ ('block'), parenDepth: 0, bracketDepth: 0, inCase: false, ternaryDepth: 0 };
+    const rootFrame = {
+      isBlock: !stopAtClosingBrace,
+      closeIsBlock: !stopAtClosingBrace,
+      kind: /** @type {'block'} */ ('block'),
+      parenDepth: 0,
+      bracketDepth: 0,
+      inCase: false,
+      ternaryDepth: 0,
+    };
     /** @type {Array<{ parenDepth: number, bracketDepth: number }>} */
     const pendingClassHeaders = [];
+    /** @type {Array<{ kind: 'function' | 'class', sawParen: boolean, braceDepth: number, parenDepth: number, bracketDepth: number }>} */
+    const pendingHeaderStack = [];
     /** @type {number[]} */
     const templateBraceDepthStack = [];
     let braceDepth = 0;
     let bracketDepth = 0;
     let prevWasFor = false;
+    let prevAsyncExprStart = false;
 
     const currentFrame = () => (braceStack.length > 0 ? braceStack[braceStack.length - 1] : rootFrame);
+
+    const getMatchingPendingHeader = () => {
+      if (pendingHeaderStack.length === 0) return null;
+      const top = pendingHeaderStack[pendingHeaderStack.length - 1];
+      return top.braceDepth === braceDepth &&
+        top.parenDepth === parenStack.length &&
+        top.bracketDepth === bracketDepth
+        ? top
+        : null;
+    };
+
+    const prunePendingHeaders = () => {
+      while (pendingHeaderStack.length > 0) {
+        const top = pendingHeaderStack[pendingHeaderStack.length - 1];
+        if (
+          top.braceDepth > braceDepth ||
+          top.parenDepth > parenStack.length ||
+          top.bracketDepth > bracketDepth
+        ) {
+          pendingHeaderStack.pop();
+        } else {
+          break;
+        }
+      }
+    };
 
     const canStartExpr = () => {
       if (prev.type === 'start') return true;
@@ -1403,7 +1476,7 @@ class TsxTransformer {
           this.pos += 2;
           templateBraceDepthStack.push(braceDepth);
           braceDepth++;
-          prev = { type: 'punct', value: '{' };
+          prev = { type: 'punct', value: '{', isTemplateExprStart: true };
           return chunk;
         }
         chunk += src[this.pos];
@@ -1481,11 +1554,13 @@ class TsxTransformer {
           out += scanTemplateRemainder();
         } else {
           if (braceDepth > 0) braceDepth--;
+          prunePendingHeaders();
           const frame = braceStack.length > 0 ? braceStack.pop() : null;
-          const wasBlock = frame ? frame.isBlock : true;
+          const wasBlock = frame ? frame.closeIsBlock : true;
           prev = { type: 'punct', value: '}', braceWasBlock: wasBlock };
         }
         prevWasFor = false;
+        prevAsyncExprStart = false;
         continue;
       }
 
@@ -1506,9 +1581,21 @@ class TsxTransformer {
         if (isClassBody) {
           pendingClassHeaders.pop();
         }
+        let isExprBody = false;
+        const ph = getMatchingPendingHeader();
+        if (ph) {
+          const prevIsNonBodyPunct = prev.type === 'punct' && NON_BODY_PREV_PUNCT.has(prev.value);
+          if (ph.kind === 'function' && ph.sawParen && !prevIsNonBodyPunct) {
+            isExprBody = true;
+            pendingHeaderStack.pop();
+          } else if (ph.kind === 'class' && !prevIsNonBodyPunct) {
+            isExprBody = true;
+            pendingHeaderStack.pop();
+          }
+        }
         const isBlock =
           isClassBody ||
-          prev.type === 'start' ||
+          (prev.type === 'start' && !stopAtClosingBrace) ||
           (prev.type === 'punct' && (
             prev.value === ')' ||
             prev.value === '=>' ||
@@ -1518,9 +1605,12 @@ class TsxTransformer {
           )) ||
           (prev.type === 'keyword' && (prev.value === 'else' || prev.value === 'do')) ||
           (prev.type === 'ident' && !EXPR_START_KEYWORDS.has(prev.value));
-        const kind = isClassBody ? 'class' : (isBlock ? 'block' : 'object');
+        const effectiveIsBlock = isExprBody ? true : isBlock;
+        const closeIsBlock = isExprBody ? false : isBlock;
+        const kind = isClassBody ? 'class' : (effectiveIsBlock ? 'block' : 'object');
         braceStack.push({
-          isBlock,
+          isBlock: effectiveIsBlock,
+          closeIsBlock,
           kind,
           parenDepth: parenStack.length,
           bracketDepth,
@@ -1532,6 +1622,7 @@ class TsxTransformer {
         out += '{';
         prev = { type: 'punct', value: '{' };
         prevWasFor = false;
+        prevAsyncExprStart = false;
         continue;
       }
 
@@ -1545,6 +1636,7 @@ class TsxTransformer {
         out += src.slice(startPos, end);
         this.pos = end;
         prev = { type: 'string', value: '' };
+        prevAsyncExprStart = false;
         continue;
       }
 
@@ -1552,6 +1644,7 @@ class TsxTransformer {
       if (ch === 96) {
         hasTokens = true;
         this.pos++;
+        prevAsyncExprStart = false;
         out += '`' + scanTemplateRemainder();
         continue;
       }
@@ -1584,6 +1677,7 @@ class TsxTransformer {
         }
         out += src.slice(startPos, this.pos);
         prev = { type: 'regex', value: '' };
+        prevAsyncExprStart = false;
         continue;
       }
 
@@ -1600,6 +1694,7 @@ class TsxTransformer {
           hasTokens = true;
           out += this.parseJsxElement();
           prev = { type: 'ident', value: this.factory };
+          prevAsyncExprStart = false;
           continue;
         }
       }
@@ -1631,6 +1726,7 @@ class TsxTransformer {
         }
         out += src.slice(startPos, this.pos);
         prev = { type: 'number', value: '' };
+        prevAsyncExprStart = false;
         continue;
       }
 
@@ -1663,6 +1759,40 @@ class TsxTransformer {
         // Detect `class` declaration/expression headers so class bodies track member-name position
         if (!isPropAccess && word === 'class' && (nextNonWsCode === 123 || isIdentStart(nextNonWsCode))) {
           pendingClassHeaders.push({ parenDepth: parenStack.length, bracketDepth });
+        }
+
+        // Track function/class expressions so their closing `}` sets `braceWasBlock: false`
+        const inObjectLiteral = frame.kind === 'object' && atFrameTop;
+        if (!isPropAccess && word === 'async') {
+          prevAsyncExprStart = isExprBeforeFnOrClass(prev, stopAtClosingBrace, inObjectLiteral);
+        } else if (!isPropAccess && word === 'function') {
+          const isFnExpr =
+            prev.type === 'ident' && prev.value === 'async' && !tokenHadLeadingLineBreak
+              ? prevAsyncExprStart
+              : isExprBeforeFnOrClass(prev, stopAtClosingBrace, inObjectLiteral);
+          if (isFnExpr) {
+            pendingHeaderStack.push({
+              kind: 'function',
+              sawParen: false,
+              braceDepth,
+              parenDepth: parenStack.length,
+              bracketDepth,
+            });
+          }
+          prevAsyncExprStart = false;
+        } else if (!isPropAccess && word === 'class') {
+          if (isExprBeforeFnOrClass(prev, stopAtClosingBrace, inObjectLiteral)) {
+            pendingHeaderStack.push({
+              kind: 'class',
+              sawParen: false,
+              braceDepth,
+              parenDepth: parenStack.length,
+              bracketDepth,
+            });
+          }
+          prevAsyncExprStart = false;
+        } else {
+          prevAsyncExprStart = false;
         }
 
         // Detect keyword used as a class/object method or property name (e.g. `delete<T>(...) {}`, `async delete<T>(...) {}`)
@@ -1761,6 +1891,7 @@ class TsxTransformer {
         this.pos += matchedPunct.length;
         out += matchedPunct;
         prevWasFor = false;
+        prevAsyncExprStart = false;
         prev = { type: 'punct', value: matchedPunct };
         continue;
       }
@@ -1768,6 +1899,7 @@ class TsxTransformer {
       // Single-character punctuator
       const single = src[this.pos++];
       out += single;
+      prevAsyncExprStart = false;
       const frame = currentFrame();
       const atFrameTop = parenStack.length === frame.parenDepth && bracketDepth === frame.bracketDepth;
       if (single === '(') {
@@ -1777,6 +1909,11 @@ class TsxTransformer {
         prev = { type: 'punct', value: '(' };
       } else if (single === ')') {
         const parenFrame = parenStack.length > 0 ? parenStack.pop() : null;
+        prunePendingHeaders();
+        const ph = getMatchingPendingHeader();
+        if (ph && ph.kind === 'function' && !ph.sawParen) {
+          ph.sawParen = true;
+        }
         prevWasFor = false;
         prev = { type: 'punct', value: ')', parenWasControl: Boolean(parenFrame?.isControl) };
       } else if (single === '[') {
@@ -1785,6 +1922,7 @@ class TsxTransformer {
         prev = { type: 'punct', value: '[' };
       } else if (single === ']') {
         if (bracketDepth > 0) bracketDepth--;
+        prunePendingHeaders();
         prevWasFor = false;
         prev = { type: 'punct', value: ']' };
       } else if (single === '?') {
@@ -1794,6 +1932,15 @@ class TsxTransformer {
         prevWasFor = false;
         prev = { type: 'punct', value: '?' };
       } else if (single === ':') {
+        const ph = getMatchingPendingHeader();
+        if (
+          ph &&
+          prev.type === 'ident' &&
+          ((ph.kind === 'class' && prev.value === 'class') ||
+            (ph.kind === 'function' && !ph.sawParen && prev.value === 'function'))
+        ) {
+          pendingHeaderStack.pop();
+        }
         let colonIsLabel = false;
         if (atFrameTop) {
           if (frame.ternaryDepth > 0) {
@@ -1826,6 +1973,19 @@ class TsxTransformer {
           if (atFrameTop) {
             frame.ternaryDepth = 0;
             frame.inCase = false;
+          }
+          if (getMatchingPendingHeader()) {
+            pendingHeaderStack.pop();
+          }
+        } else if (single === ',') {
+          const ph = getMatchingPendingHeader();
+          if (
+            ph &&
+            prev.type === 'ident' &&
+            ((ph.kind === 'class' && prev.value === 'class') ||
+              (ph.kind === 'function' && !ph.sawParen && prev.value === 'function'))
+          ) {
+            pendingHeaderStack.pop();
           }
         }
         prevWasFor = false;
@@ -2297,21 +2457,49 @@ export function hasCodeDecorator(source) {
 
   const len = source.length;
   let p = 0;
-  /** @type {{ type: string, value: string, parenWasControl?: boolean, colonIsLabel?: boolean, isLabelCandidate?: boolean }} */
+  /** @type {{ type: string, value: string, parenWasControl?: boolean, colonIsLabel?: boolean, isLabelCandidate?: boolean, isTemplateExprStart?: boolean }} */
   let prev = { type: 'start', value: '' };
   /** @type {Array<{ isControl: boolean, isForHeader: boolean, sawSemi: boolean }>} */
   const parenStack = [];
-  /** @type {Array<{ isBlock: boolean, parenDepth: number, bracketDepth: number, inCase: boolean, ternaryDepth: number }>} */
+  /** @type {Array<{ isBlock: boolean, closeIsBlock: boolean, parenDepth: number, bracketDepth: number, inCase: boolean, ternaryDepth: number }>} */
   const braceFrames = [];
-  const rootFrame = { isBlock: true, parenDepth: 0, bracketDepth: 0, inCase: false, ternaryDepth: 0 };
+  const rootFrame = { isBlock: true, closeIsBlock: true, parenDepth: 0, bracketDepth: 0, inCase: false, ternaryDepth: 0 };
+  /** @type {Array<{ kind: 'function' | 'class', sawParen: boolean, braceDepth: number, parenDepth: number, bracketDepth: number }>} */
+  const pendingHeaderStack = [];
   /** @type {number[]} */
   const tplBraceStack = [];
   let braceDepth = 0;
   let bracketDepth = 0;
   let sawLineBreak = false;
   let prevWasFor = false;
+  let prevAsyncExprStart = false;
 
   const currentFrame = () => (braceFrames.length > 0 ? braceFrames[braceFrames.length - 1] : rootFrame);
+
+  const getMatchingPendingHeader = () => {
+    if (pendingHeaderStack.length === 0) return null;
+    const top = pendingHeaderStack[pendingHeaderStack.length - 1];
+    return top.braceDepth === braceDepth &&
+      top.parenDepth === parenStack.length &&
+      top.bracketDepth === bracketDepth
+      ? top
+      : null;
+  };
+
+  const prunePendingHeaders = () => {
+    while (pendingHeaderStack.length > 0) {
+      const top = pendingHeaderStack[pendingHeaderStack.length - 1];
+      if (
+        top.braceDepth > braceDepth ||
+        top.parenDepth > parenStack.length ||
+        top.bracketDepth > bracketDepth
+      ) {
+        pendingHeaderStack.pop();
+      } else {
+        break;
+      }
+    }
+  };
 
   const canStartRegex = () => {
     if (prev.type === 'start') return true;
@@ -2333,7 +2521,7 @@ export function hasCodeDecorator(source) {
         p += 2;
         tplBraceStack.push(braceDepth);
         braceDepth++;
-        prev = { type: 'punct', value: '{' };
+        prev = { type: 'punct', value: '{', isTemplateExprStart: true };
         return;
       }
       p++;
@@ -2380,6 +2568,7 @@ export function hasCodeDecorator(source) {
           p++;
         }
         sawLineBreak = false;
+        prevAsyncExprStart = false;
         prev = { type: 'regex', value: '' };
         continue;
       }
@@ -2392,15 +2581,29 @@ export function hasCodeDecorator(source) {
 
     if (ch === 34 || ch === 39) {
       p = skipString(source, p);
+      prevAsyncExprStart = false;
       prev = { type: 'string', value: '' };
       continue;
     }
     if (ch === 96) {
       p++;
+      prevAsyncExprStart = false;
       scanTemplateText();
       continue;
     }
     if (ch === 123) {
+      let isExprBody = false;
+      const ph = getMatchingPendingHeader();
+      if (ph) {
+        const prevIsNonBodyPunct = prev.type === 'punct' && NON_BODY_PREV_PUNCT.has(prev.value);
+        if (ph.kind === 'function' && ph.sawParen && !prevIsNonBodyPunct) {
+          isExprBody = true;
+          pendingHeaderStack.pop();
+        } else if (ph.kind === 'class' && !prevIsNonBodyPunct) {
+          isExprBody = true;
+          pendingHeaderStack.pop();
+        }
+      }
       const isBlock =
         prev.type === 'start' ||
         (prev.type === 'punct' && (
@@ -2413,7 +2616,8 @@ export function hasCodeDecorator(source) {
         (prev.type === 'keyword' && (prev.value === 'else' || prev.value === 'do')) ||
         (prev.type === 'ident' && !EXPR_START_KEYWORDS.has(prev.value));
       braceFrames.push({
-        isBlock,
+        isBlock: isExprBody ? true : isBlock,
+        closeIsBlock: isExprBody ? false : isBlock,
         parenDepth: parenStack.length,
         bracketDepth,
         inCase: false,
@@ -2421,19 +2625,22 @@ export function hasCodeDecorator(source) {
       });
       braceDepth++;
       p++;
+      prevAsyncExprStart = false;
       prev = { type: 'punct', value: '{' };
       continue;
     }
     if (ch === 125) {
       p++;
+      prevAsyncExprStart = false;
       if (tplBraceStack.length > 0 && braceDepth === tplBraceStack[tplBraceStack.length - 1] + 1) {
         tplBraceStack.pop();
         braceDepth--;
         scanTemplateText();
       } else {
         if (braceDepth > 0) braceDepth--;
+        prunePendingHeaders();
         const closedFrame = braceFrames.length > 0 ? braceFrames.pop() : null;
-        const wasBlock = closedFrame ? closedFrame.isBlock : true;
+        const wasBlock = closedFrame ? closedFrame.closeIsBlock : true;
         prev = { type: 'punct', value: '}', parenWasControl: wasBlock };
       }
       continue;
@@ -2454,6 +2661,40 @@ export function hasCodeDecorator(source) {
       if (!isPropAccess && word === 'for') prevWasFor = true;
       else if (!isPropAccess && word === 'await' && prevWasFor) prevWasFor = true;
       else prevWasFor = false;
+
+      const inObjectLiteral = frame !== rootFrame && !frame.isBlock && atFrameTop;
+      if (!isPropAccess && word === 'async') {
+        prevAsyncExprStart = isExprBeforeFnOrClass(prev, false, inObjectLiteral);
+      } else if (!isPropAccess && word === 'function') {
+        const isFnExpr =
+          prev.type === 'ident' && prev.value === 'async' && !hadLineBreak
+            ? prevAsyncExprStart
+            : isExprBeforeFnOrClass(prev, false, inObjectLiteral);
+        if (isFnExpr) {
+          pendingHeaderStack.push({
+            kind: 'function',
+            sawParen: false,
+            braceDepth,
+            parenDepth: parenStack.length,
+            bracketDepth,
+          });
+        }
+        prevAsyncExprStart = false;
+      } else if (!isPropAccess && word === 'class') {
+        if (isExprBeforeFnOrClass(prev, false, inObjectLiteral)) {
+          pendingHeaderStack.push({
+            kind: 'class',
+            sawParen: false,
+            braceDepth,
+            parenDepth: parenStack.length,
+            bracketDepth,
+          });
+        }
+        prevAsyncExprStart = false;
+      } else {
+        prevAsyncExprStart = false;
+      }
+
       const isAtStatementStart =
         !isPropAccess &&
         frame.isBlock &&
@@ -2493,6 +2734,7 @@ export function hasCodeDecorator(source) {
       p++;
       while (p < len && (isIdentPart(source.charCodeAt(p)) || source.charCodeAt(p) === 46)) p++;
       prevWasFor = false;
+      prevAsyncExprStart = false;
       prev = { type: 'number', value: '' };
       continue;
     }
@@ -2507,10 +2749,12 @@ export function hasCodeDecorator(source) {
     if (matchedPunct) {
       p += matchedPunct.length;
       prevWasFor = false;
+      prevAsyncExprStart = false;
       prev = { type: 'punct', value: matchedPunct };
       continue;
     }
     const sym = source[p++];
+    prevAsyncExprStart = false;
     const frame = currentFrame();
     const atFrameTop = parenStack.length === frame.parenDepth && bracketDepth === frame.bracketDepth;
     if (sym === '(') {
@@ -2520,6 +2764,11 @@ export function hasCodeDecorator(source) {
       prev = { type: 'punct', value: '(' };
     } else if (sym === ')') {
       const parenFrame = parenStack.length > 0 ? parenStack.pop() : null;
+      prunePendingHeaders();
+      const ph = getMatchingPendingHeader();
+      if (ph && ph.kind === 'function' && !ph.sawParen) {
+        ph.sawParen = true;
+      }
       prevWasFor = false;
       prev = { type: 'punct', value: ')', parenWasControl: Boolean(parenFrame?.isControl) };
     } else if (sym === '[') {
@@ -2528,6 +2777,7 @@ export function hasCodeDecorator(source) {
       prev = { type: 'punct', value: '[' };
     } else if (sym === ']') {
       if (bracketDepth > 0) bracketDepth--;
+      prunePendingHeaders();
       prevWasFor = false;
       prev = { type: 'punct', value: ']' };
     } else if (sym === '?') {
@@ -2537,6 +2787,15 @@ export function hasCodeDecorator(source) {
       prevWasFor = false;
       prev = { type: 'punct', value: '?' };
     } else if (sym === ':') {
+      const ph = getMatchingPendingHeader();
+      if (
+        ph &&
+        prev.type === 'ident' &&
+        ((ph.kind === 'class' && prev.value === 'class') ||
+          (ph.kind === 'function' && !ph.sawParen && prev.value === 'function'))
+      ) {
+        pendingHeaderStack.pop();
+      }
       let colonIsLabel = false;
       if (atFrameTop) {
         if (frame.ternaryDepth > 0) {
@@ -2563,6 +2822,19 @@ export function hasCodeDecorator(source) {
         if (atFrameTop) {
           frame.ternaryDepth = 0;
           frame.inCase = false;
+        }
+        if (getMatchingPendingHeader()) {
+          pendingHeaderStack.pop();
+        }
+      } else if (sym === ',') {
+        const ph = getMatchingPendingHeader();
+        if (
+          ph &&
+          prev.type === 'ident' &&
+          ((ph.kind === 'class' && prev.value === 'class') ||
+            (ph.kind === 'function' && !ph.sawParen && prev.value === 'function'))
+        ) {
+          pendingHeaderStack.pop();
         }
       }
       prevWasFor = false;

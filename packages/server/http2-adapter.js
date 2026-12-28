@@ -390,7 +390,7 @@ export class NodeHttp2Adapter {
           webRequest = request;
           const origRawUrl = req.url || '/';
           const safeRawUrl = /^https?:\/\//i.test(origRawUrl)
-            ? origRawUrl.replace(/^https?:\/\/[^/?#]+/i, '') || '/'
+            ? origRawUrl.replace(/^https?:\/\/[^/?#\\]+/i, '') || '/'
             : origRawUrl;
           const webResponse = await handler(request, { ip, rawUrl: safeRawUrl });
           const hasPotentialBody =

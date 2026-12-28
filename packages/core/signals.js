@@ -594,6 +594,7 @@ class EffectNode {
     this._runCleanup();
     if (this._disposed) return;
 
+    pendingQueue.delete(this);
     const prevConsumer = activeConsumer;
     const nextDeps = new Map();
     this._nextDeps = nextDeps;
@@ -624,11 +625,14 @@ class EffectNode {
           try {
             changed = hasDepsChanged(this._deps);
           } catch {
-            changed = false;
+            changed = this._state !== CLEAN;
           }
           if (changed) {
             this._state = DIRTY;
             pendingQueue.add(this);
+          } else {
+            this._state = CLEAN;
+            pendingQueue.delete(this);
           }
         }
       }

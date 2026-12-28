@@ -6,7 +6,13 @@
  */
 
 import { BaseSchema, PARSE_FAIL, cloneMeta, parseOk } from './base.js';
-import { countDecimals, describeValueType, escapeRegExp, toSerializableValue } from './compat.js';
+import {
+  countDecimals,
+  describeValueType,
+  escapeRegExp,
+  scanForbiddenKeys,
+  toSerializableValue,
+} from './compat.js';
 
 /**
  * @typedef {import('./base.js').ParseContext} ParseContext
@@ -1767,9 +1773,13 @@ export class UnknownSchema extends BaseSchema {
   /**
    * @override
    * @param {unknown} input
+   * @param {ParseContext} ctx
    * @returns {import('./base.js').InternalParseResult<unknown>}
    */
-  _parse(input) {
+  _parse(input, ctx) {
+    if (scanForbiddenKeys(input, ctx)) {
+      return PARSE_FAIL;
+    }
     return parseOk(input);
   }
 
@@ -1805,9 +1815,13 @@ export class AnySchema extends BaseSchema {
   /**
    * @override
    * @param {unknown} input
+   * @param {ParseContext} ctx
    * @returns {import('./base.js').InternalParseResult<any>}
    */
-  _parse(input) {
+  _parse(input, ctx) {
+    if (scanForbiddenKeys(input, ctx)) {
+      return PARSE_FAIL;
+    }
     return parseOk(input);
   }
 

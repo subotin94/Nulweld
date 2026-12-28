@@ -2114,6 +2114,11 @@ export const dataSource = new DataSource({
         if (!tenantId) throw new ScopeError('tenant', 'Missing tenant context');
         return { tenantId: eq(tenantId) };
       },
+      beforeInsert: (row) => {
+        const tenantId = requestContextStorage.getStore()?.tenantId;
+        if (!tenantId) throw new ScopeError('tenant', 'Missing tenant context');
+        return { ...row, tenantId };
+      },
     },
   },
   subscribers: [

@@ -860,7 +860,7 @@ export function packPackages({
   const realWrappersDir = tryRealPath(wrappersDir);
 
   assertSafeOutDir(resolvedOut, [catalog.packagesDir, wrappersDir, resolvedRoot, process.cwd()]);
-  assertSafeOutDir(realOut, [realPackagesDir, realWrappersDir, tryRealPath(resolvedRoot)]);
+  assertSafeOutDir(realOut, [realPackagesDir, realWrappersDir, tryRealPath(resolvedRoot), tryRealPath(process.cwd())]);
   if (isPathInside(catalog.packagesDir, resolvedOut) || isPathInside(realPackagesDir, realOut)) {
     throw new Error(
       `Refusing to use output directory "${resolvedOut}" inside packages directory "${catalog.packagesDir}".`,

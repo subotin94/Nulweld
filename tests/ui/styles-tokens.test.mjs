@@ -262,6 +262,7 @@ test('styles: preserves official Nulweld Components Fluent design tokens, cascad
     'dialog.nc-dialog-native::backdrop',
     '.nc-toast-container',
     '.nc-tooltip-bubble',
+    '.nc-menu-trigger-btn',
     '.nc-menu-panel',
     '.nc-autocomplete',
     '.nc-datepicker',

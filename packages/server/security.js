@@ -109,7 +109,31 @@ export function assertNoPrototypePollution(value, source = 'payload', seen = new
   if (seen.has(value)) return;
   seen.add(value);
 
+  if (
+    ArrayBuffer.isView(value) ||
+    value instanceof ArrayBuffer ||
+    (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer)
+  ) {
+    for (const key of DANGEROUS_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(value, key)) {
+        throw new BadRequestException(`Forbidden key "${key}" rejected in ${source}`, {
+          type: 'https://nulweld.dev/errors/prototype-pollution',
+          title: 'Invalid Payload Key',
+        });
+      }
+    }
+    return;
+  }
+
   if (Array.isArray(value)) {
+    for (const key of DANGEROUS_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(value, key)) {
+        throw new BadRequestException(`Forbidden key "${key}" rejected in ${source}`, {
+          type: 'https://nulweld.dev/errors/prototype-pollution',
+          title: 'Invalid Payload Key',
+        });
+      }
+    }
     for (let i = 0; i < value.length; i++) {
       assertNoPrototypePollution(value[i], source, seen);
     }

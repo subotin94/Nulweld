@@ -610,12 +610,43 @@ function parseIncludeHeader(raw, filename, pos, src) {
 
   if (parenIdx !== -1) {
     targetPart = trimmed.slice(0, parenIdx).trim();
-    const closeIdx = trimmed.lastIndexOf(')');
-    if (closeIdx < parenIdx) {
-      const { line, col } = getLineCol(src, pos);
-      throw new SyntaxError(`Malformed @include arguments in ${filename}:${line}:${col}`);
+    let pDepth = 0;
+    let closeParenIdx = -1;
+    let q = null;
+    for (let k = parenIdx; k < trimmed.length; k++) {
+      const ch = trimmed[k];
+      if (q) {
+        if (ch === '\\') {
+          k++;
+          continue;
+        }
+        if (ch === q) q = null;
+      } else if (ch === '"' || ch === "'") {
+        q = ch;
+      } else if (ch === '(') {
+        pDepth++;
+      } else if (ch === ')') {
+        pDepth--;
+        if (pDepth === 0) {
+          closeParenIdx = k;
+          break;
+        }
+      }
     }
-    argsRaw = trimmed.slice(parenIdx + 1, closeIdx);
+    if (closeParenIdx === -1) {
+      const { line, col } = getLineCol(src, pos);
+      throw new SyntaxError(
+        `Unclosed '(' in @include "${targetPart || trimmed}" arguments in ${filename}:${line}:${col}`,
+      );
+    }
+    const trailingAfterArgs = trimmed.slice(closeParenIdx + 1).trim();
+    if (trailingAfterArgs) {
+      const { line, col } = getLineCol(src, pos);
+      throw new SyntaxError(
+        `Unexpected trailing syntax "${trailingAfterArgs}" after @include "${targetPart}" arguments in ${filename}:${line}:${col}`,
+      );
+    }
+    argsRaw = trimmed.slice(parenIdx + 1, closeParenIdx);
   }
 
   let namespace = null;
@@ -1622,6 +1653,7 @@ function splitKeywordOp(s, kw) {
   const parts = [];
   let start = 0;
   let paren = 0;
+  let interp = 0;
   let i = 0;
   const kwLen = kw.length;
 
@@ -1643,15 +1675,30 @@ function splitKeywordOp(s, kw) {
       }
       continue;
     }
+    if (ch === '#' && s[i + 1] === '{') {
+      interp++;
+      i += 2;
+      continue;
+    }
+    if (interp > 0) {
+      if (ch === '{') {
+        interp++;
+      } else if (ch === '}') {
+        interp--;
+      }
+      i++;
+      continue;
+    }
     if (ch === '(') paren++;
     else if (ch === ')' && paren > 0) paren--;
     else if (
       paren === 0 &&
+      interp === 0 &&
       i > 0 &&
-      /\s/.test(s[i - 1]) &&
+      /[\s)]/.test(s[i - 1]) &&
       s.slice(i, i + kwLen).toLowerCase() === kw &&
       i + kwLen < s.length &&
-      /\s/.test(s[i + kwLen])
+      /[\s(]/.test(s[i + kwLen])
     ) {
       parts.push(s.slice(start, i).trim());
       start = i + kwLen;
@@ -1665,12 +1712,13 @@ function splitKeywordOp(s, kw) {
 }
 
 /**
- * Find binary operator outside quotes and parens.
+ * Find binary operator outside quotes, parens, and `#{...}` interpolations.
  * @param {string} s
  * @param {string} op
  */
 function findTopLevelOp(s, op) {
   let paren = 0;
+  let interp = 0;
   let i = 0;
   while (i <= s.length - op.length) {
     const ch = s[i];
@@ -1690,9 +1738,23 @@ function findTopLevelOp(s, op) {
       }
       continue;
     }
+    if (ch === '#' && s[i + 1] === '{') {
+      interp++;
+      i += 2;
+      continue;
+    }
+    if (interp > 0) {
+      if (ch === '{') {
+        interp++;
+      } else if (ch === '}') {
+        interp--;
+      }
+      i++;
+      continue;
+    }
     if (ch === '(') paren++;
     else if (ch === ')' && paren > 0) paren--;
-    else if (paren === 0 && s.startsWith(op, i)) {
+    else if (paren === 0 && interp === 0 && s.startsWith(op, i)) {
       // Avoid matching `<` inside `<=` or `>` inside `>=`
       if ((op === '<' || op === '>') && s[i + 1] === '=') {
         i += 2;

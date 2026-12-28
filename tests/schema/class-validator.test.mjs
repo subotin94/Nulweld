@@ -1593,4 +1593,36 @@ describe('@nulweld/schema — class-validator / class-transformer DTOs', () => {
     assert.equal(groupedOut.role, undefined);
     assert.equal(groupedOut.extraKey, 'kept');
   });
+
+  it('[L-2] ClassObjectSchema.extend() disables base DTO rules for overridden @Expose({ name }) aliased properties', () => {
+    class AliasedExtendDto {
+      userName;
+      title;
+    }
+    Expose({ name: 'user_name' })(AliasedExtendDto.prototype, 'userName');
+    IsString()(AliasedExtendDto.prototype, 'userName');
+    MinLength(5)(AliasedExtendDto.prototype, 'userName');
+    IsString()(AliasedExtendDto.prototype, 'title');
+
+    // Overriding by @Expose({ name }) wire alias replaces the base @IsString/@MinLength rule cleanly
+    const extended = classToSchema(AliasedExtendDto).extend({
+      user_name: s.number().int(),
+    });
+    const ok = extended.parse({ user_name: 42, title: 'hello' });
+    assert.equal(ok.user_name, 42);
+    assert.equal(ok.title, 'hello');
+    assert.equal(extended.safeParse({ user_name: 'not-a-number', title: 'hello' }).ok, false);
+
+    // Also works in strict() mode and after partial()/required() on the aliased field
+    const strictExt = classToSchema(AliasedExtendDto)
+      .partial(['user_name'])
+      .required(['user_name'])
+      .extend({ user_name: s.number().optional() })
+      .strict();
+    const strictOk = strictExt.parse({ title: 'hello' });
+    assert.equal(strictOk.title, 'hello');
+    assert.equal(strictOk.user_name, undefined);
+    assert.equal(strictExt.parse({ user_name: 7, title: 'hello' }).user_name, 7);
+    assert.equal(strictExt.safeParse({ user_name: 7, title: 'hello', unknown: 1 }).ok, false);
+  });
 });

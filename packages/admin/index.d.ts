@@ -214,6 +214,19 @@ export interface AdminRelationLabel {
   relation: string;
 }
 
+export interface AdminMetaRelationDescriptor {
+  name: string;
+  kind: string;
+  foreignKey: string | null;
+  isOwning: boolean;
+  targetName: string | null;
+  targetSlug: string | null;
+  targetLabel: string | null;
+  targetDisplayField: string | null;
+  targetReferencedColumn: string | null;
+  [key: string]: any;
+}
+
 export interface AdminMetaResponse {
   title: string;
   basePath: string;
@@ -238,7 +251,7 @@ export interface AdminMetaResponse {
     readOnlyFields: string[];
     defaultSort: { field: string; dir: 'ASC' | 'DESC' };
     columns: Array<Record<string, any>>;
-    relations: Array<Record<string, any>>;
+    relations: Array<AdminMetaRelationDescriptor>;
     fields: Record<string, any>;
     schema: {
       create: Record<string, any>;

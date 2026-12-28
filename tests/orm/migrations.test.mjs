@@ -1797,4 +1797,140 @@ describe('@nulweld/orm — Synchronize, SchemaBuilder, Migrations, Hybrid Diff G
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('[M-6] generateMigration({ fromDb: true }) emits valid down(schema) with restored FKs and un-double-quoted SQL defaults', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nulweld-m6-'));
+    const ds = new DataSource({ type: 'sqlite', database: ':memory:' });
+    await ds.initialize();
+    try {
+      // Create parent + child tables directly in live SQLite with FK + string, quote-escaped, int, real, and expression defaults
+      await ds.execute('CREATE TABLE "m6_parents" ("id" INTEGER PRIMARY KEY, "name" TEXT NOT NULL)');
+      await ds.execute(`
+        CREATE TABLE "m6_children" (
+          "id" INTEGER PRIMARY KEY,
+          "parent_id" INTEGER NOT NULL REFERENCES "m6_parents" ("id") ON DELETE CASCADE ON UPDATE RESTRICT,
+          "status" TEXT NOT NULL DEFAULT 'active',
+          "note" TEXT NOT NULL DEFAULT 'it''s fine',
+          "qty" INTEGER NOT NULL DEFAULT 42,
+          "ratio" REAL NOT NULL DEFAULT 1.5,
+          "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+          "touched_at" TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+
+      const M6Parent = defineEntity({
+        name: 'M6Parent',
+        table: 'm6_parents',
+        columns: {
+          id: col.int().primaryKey(),
+          name: col.text().notNull(),
+        },
+      });
+
+      // Diff live DB against [M6Parent] only -> up() drops m6_children, down() must recreate it faithfully!
+      const gen = await generateMigration({
+        name: 'drop_m6_children',
+        dataSource: ds,
+        entities: [M6Parent],
+        fromDb: true,
+        format: 'mjs',
+        timestamp: '20260601000001',
+      });
+      assert.equal(gen.hasChanges, true);
+      assert.ok(
+        gen.code.includes('t.foreignKey("parent_id", "m6_parents", "id", {"onDelete":"CASCADE","onUpdate":"RESTRICT"})'),
+        `Expected down(schema) to emit t.foreignKey(...) for introspected FK, got:\n${gen.code}`
+      );
+      assert.ok(
+        gen.code.includes('"defaultValue":"active"') &&
+          gen.code.includes('"defaultValue":"it\'s fine"') &&
+          gen.code.includes('"defaultValue":42') &&
+          gen.code.includes('"defaultValue":1.5') &&
+          gen.code.includes(`"defaultRaw":"strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"`) &&
+          gen.code.includes('"defaultRaw":"CURRENT_TIMESTAMP"'),
+        `Expected introspected defaults to avoid double-quoting, got:\n${gen.code}`
+      );
+
+      // Execute generated up() then down() against live SQLite!
+      const migFile = path.join(tmpDir, 'drop_m6_children.mjs');
+      await fs.writeFile(migFile, gen.code, 'utf8');
+      const migMod = (await import(pathToFileURL(migFile).href)).default;
+      const runner = new MigrationRunner(ds, [migMod]);
+      await runner.up();
+      assert.equal((await introspectDatabase(ds.driver)).tables.m6_children, undefined);
+
+      await runner.down({ steps: 1 });
+
+      // Verify restored table defaults actually evaluate properly on INSERT (no '''active''', no '42', no literal 'strftime(...)')
+      await ds.execute('INSERT INTO "m6_parents" ("id", "name") VALUES (1, \'Root\')');
+      await ds.execute('INSERT INTO "m6_children" ("id", "parent_id") VALUES (10, 1)');
+      const rows = (await ds.query('SELECT * FROM "m6_children" WHERE "id" = 10')).rows;
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].status, 'active');
+      assert.equal(rows[0].note, "it's fine");
+      assert.equal(rows[0].qty, 42);
+      assert.equal(rows[0].ratio, 1.5);
+      assert.match(String(rows[0].created_at), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z$/);
+      assert.match(String(rows[0].touched_at), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+
+      // Verify restored FK constraint is active (rejects dangling parent_id and cascades DELETE)
+      await assert.rejects(
+        () => ds.execute('INSERT INTO "m6_children" ("id", "parent_id") VALUES (11, 999)'),
+        /FOREIGN KEY constraint failed/i
+      );
+      await ds.execute('DELETE FROM "m6_parents" WHERE "id" = 1');
+      assert.equal((await ds.query('SELECT * FROM "m6_children"')).rows.length, 0);
+
+      // Verify Postgres introspected defaults (`'active'::character varying`, `now()`, `true`) & FKs emit valid Postgres DDL
+      const pgSnap = await introspectDatabase(
+        adaptPgPool({
+          async query(text) {
+            if (text.includes('information_schema.tables')) return { rows: [{ name: 'pg_old' }], rowCount: 1 };
+            if (text.includes('information_schema.columns')) {
+              return {
+                rows: [
+                  { column_name: 'id', data_type: 'integer', is_nullable: 'NO', column_default: "nextval('pg_old_id_seq'::regclass)" },
+                  { column_name: 'status', data_type: 'character varying', is_nullable: 'NO', column_default: "'active'::character varying" },
+                  { column_name: 'enabled', data_type: 'boolean', is_nullable: 'NO', column_default: 'true' },
+                  { column_name: 'created_at', data_type: 'timestamp with time zone', is_nullable: 'NO', column_default: 'now()' },
+                ],
+                rowCount: 4,
+              };
+            }
+            if (text.includes("constraint_type = 'PRIMARY KEY'")) return { rows: [{ column_name: 'id' }], rowCount: 1 };
+            if (text.includes("c.contype = 'f'")) {
+              return {
+                rows: [{ column_name: 'id', ref_schema: 'public', ref_table: 'orgs', ref_column: 'id', on_delete: 'CASCADE', on_update: 'NO ACTION' }],
+                rowCount: 1,
+              };
+            }
+            return { rows: [], rowCount: 0 };
+          },
+        })
+      );
+      const pgGen = await generateMigration({
+        name: 'drop_pg_old',
+        entities: [],
+        dialect: new PostgresDialect(),
+        previousSnapshot: pgSnap,
+        format: 'mjs',
+        timestamp: '20260601000002',
+      });
+      const pgFile = path.join(tmpDir, 'drop_pg_old.mjs');
+      await fs.writeFile(pgFile, pgGen.code, 'utf8');
+      const pgMod = (await import(pathToFileURL(pgFile).href)).default;
+      const pgSb = new SchemaBuilder(new PostgresDialect());
+      await pgMod.down(pgSb);
+      const pgSql = pgSb.toSql()[0].sql;
+      assert.ok(pgSql.includes("DEFAULT nextval('pg_old_id_seq'::regclass)"), `Unexpected PG seq default: ${pgSql}`);
+      assert.ok(pgSql.includes("DEFAULT 'active'"), `Unexpected PG varchar default: ${pgSql}`);
+      assert.ok(!pgSql.includes("'''active'''"), `PG varchar default must not be double-quoted: ${pgSql}`);
+      assert.ok(pgSql.includes('DEFAULT TRUE'), `Unexpected PG bool default: ${pgSql}`);
+      assert.ok(pgSql.includes('DEFAULT now()'), `Unexpected PG now() default: ${pgSql}`);
+      assert.ok(pgSql.includes('FOREIGN KEY ("id") REFERENCES "public"."orgs" ("id") ON DELETE CASCADE'), `Missing PG FK: ${pgSql}`);
+    } finally {
+      await ds.destroy();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

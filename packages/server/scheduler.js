@@ -10,6 +10,7 @@ import { createToken } from './di.js';
 import { defineModule } from './module.js';
 
 export const SCHEDULER_OPTIONS = createToken('SCHEDULER_OPTIONS');
+const MAX_TIMER_MS = 2_147_483_647;
 
 const CRON_ALIASES = Object.freeze(
   Object.assign(Object.create(null), {
@@ -288,7 +289,7 @@ export class SchedulerService {
     if (!name || typeof handler !== 'function') {
       throw new TypeError('addInterval(name, intervalMs, handler) requires a name and handler function.');
     }
-    if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+    if (typeof intervalMs !== 'number' || !Number.isFinite(intervalMs) || intervalMs <= 0 || intervalMs > MAX_TIMER_MS) {
       throw new RangeError(`Invalid intervalMs for job "${name}": ${intervalMs}`);
     }
     if (this._jobs.has(name)) {
@@ -335,7 +336,7 @@ export class SchedulerService {
       throw new TypeError('addCron(name, expression, handler) requires a name and handler function.');
     }
     const tickMs = options.tickMs ?? 1000;
-    if (typeof tickMs !== 'number' || !Number.isFinite(tickMs) || tickMs <= 0) {
+    if (typeof tickMs !== 'number' || !Number.isFinite(tickMs) || tickMs <= 0 || tickMs > MAX_TIMER_MS) {
       throw new RangeError(`Invalid tickMs for cron job "${name}": ${String(tickMs)}`);
     }
     const parsed = parseCronExpression(expression);

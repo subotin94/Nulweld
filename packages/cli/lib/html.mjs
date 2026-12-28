@@ -200,9 +200,38 @@ export function injectBeforeBodyClose(html, snippet) {
   return `${html}\n${snippet}`;
 }
 
+function isExternalImportMapUrl(target) {
+  if (typeof target !== 'string') return false;
+  const normalized = target.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '').replace(/[\t\r\n]+/g, '');
+  return /^(?:\/\/|[a-zA-Z][a-zA-Z0-9+.-]*:)/.test(normalized);
+}
+
+function sanitizeImportMapEntries(obj) {
+  const out = {};
+  let removed = false;
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { entries: out, removed };
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+      removed = true;
+      continue;
+    }
+    if (isExternalImportMapUrl(k) || isExternalImportMapUrl(v)) {
+      removed = true;
+      continue;
+    }
+    out[k] = v;
+  }
+  return { entries: out, removed };
+}
+
 export function transformDevHtml(html, resolveImports, npmImports = {}) {
   let result = html;
-  const mergedImports = { ...(npmImports || {}), ...(resolveImports || {}) };
+  const mergedImports = {
+    ...sanitizeImportMapEntries(npmImports).entries,
+    ...sanitizeImportMapEntries(resolveImports).entries,
+  };
   const hasMerged = Object.keys(mergedImports).length > 0;
 
   const existingMapTag = findImportMapTag(result);
@@ -211,23 +240,48 @@ export function transformDevHtml(html, resolveImports, npmImports = {}) {
       const importMapTag = `<script type="importmap">\n${serializeJsonForScript({ imports: mergedImports })}\n  </script>`;
       result = injectIntoHead(result, importMapTag);
     }
-  } else if (hasMerged) {
+  } else {
     // Merge discovered workspace lib / nulweld.json / consumer npm imports into existing HTML importmap
-    // without overriding explicit entries declared in the HTML file, preserving original tag attributes (e.g. nonce).
+    // without overriding explicit entries declared in the HTML file, preserving original tag attributes (e.g. nonce),
+    // while filtering out forbidden external/scheme URLs from imports & scopes.
     const body = result.slice(existingMapTag.bodyStart, existingMapTag.bodyEnd);
+    let parsed = null;
     try {
-      const parsed = JSON.parse(body);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const existing =
-          parsed.imports && typeof parsed.imports === 'object' && !Array.isArray(parsed.imports)
-            ? parsed.imports
-            : {};
-        const combined = { ...mergedImports, ...existing };
-        const replacement = `${existingMapTag.openTag}\n${serializeJsonForScript({ ...parsed, imports: combined })}\n  ${existingMapTag.closeTag}`;
-        result = `${result.slice(0, existingMapTag.start)}${replacement}${result.slice(existingMapTag.end)}`;
-      }
+      parsed = JSON.parse(body);
     } catch {
       // Preserve malformed importmap verbatim
+    }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const { entries: safeExisting, removed: removedFromImports } = sanitizeImportMapEntries(parsed.imports);
+      let removedFromScopes = false;
+      const nextPayload = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype' || k === 'imports') continue;
+        if (k === 'scopes' && v && typeof v === 'object' && !Array.isArray(v)) {
+          const safeScopes = {};
+          for (const [scopeKey, scopeMap] of Object.entries(v)) {
+            if (scopeKey === '__proto__' || scopeKey === 'constructor' || scopeKey === 'prototype') {
+              removedFromScopes = true;
+              continue;
+            }
+            if (isExternalImportMapUrl(scopeKey)) {
+              removedFromScopes = true;
+              continue;
+            }
+            const scoped = sanitizeImportMapEntries(scopeMap);
+            if (scoped.removed) removedFromScopes = true;
+            safeScopes[scopeKey] = scoped.entries;
+          }
+          nextPayload.scopes = safeScopes;
+        } else {
+          nextPayload[k] = v;
+        }
+      }
+      if (hasMerged || removedFromImports || removedFromScopes) {
+        const combined = { ...mergedImports, ...safeExisting };
+        const replacement = `${existingMapTag.openTag}\n${serializeJsonForScript({ ...nextPayload, imports: combined })}\n  ${existingMapTag.closeTag}`;
+        result = `${result.slice(0, existingMapTag.start)}${replacement}${result.slice(existingMapTag.end)}`;
+      }
     }
   }
 

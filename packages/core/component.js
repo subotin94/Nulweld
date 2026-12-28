@@ -257,6 +257,16 @@ function ensureSignalStore(instance) {
 }
 
 /**
+ * Resolve the default value from a `@Signal(defaultValue)` metadata entry,
+ * invoking factory functions lazily per instance.
+ * @param {{ hasDefault: boolean, defaultValue: any }} entry
+ * @returns {any}
+ */
+function resolveSignalDefault(entry) {
+  return typeof entry.defaultValue === 'function' ? entry.defaultValue() : entry.defaultValue;
+}
+
+/**
  * Upgrade a single `@Signal()` property on `instance` into a per-instance fine-grained
  * Resolve signal backed by getter/setter (idempotent; restores reactivity when a subclass
  * field initializer overwrites an inherited signal accessor with a plain data descriptor).
@@ -271,7 +281,9 @@ function upgradeSignalField(instance, key, entry) {
     const desc = Object.getOwnPropertyDescriptor(instance, key);
     if (desc && 'value' in desc) {
       const existingSig = store.get(key);
-      existingSig.value = desc.value;
+      existingSig.value = desc.value === undefined && entry.hasDefault
+        ? resolveSignalDefault(entry)
+        : desc.value;
       Object.defineProperty(instance, key, {
         get() {
           return existingSig.value;
@@ -288,10 +300,10 @@ function upgradeSignalField(instance, key, entry) {
   }
 
   let initialValue;
-  if (Object.prototype.hasOwnProperty.call(instance, key)) {
+  if (Object.prototype.hasOwnProperty.call(instance, key) && instance[key] !== undefined) {
     initialValue = instance[key];
   } else if (entry.hasDefault) {
-    initialValue = typeof entry.defaultValue === 'function' ? entry.defaultValue() : entry.defaultValue;
+    initialValue = resolveSignalDefault(entry);
   }
 
   const sig = signal(initialValue);
@@ -311,40 +323,19 @@ function upgradeSignalField(instance, key, entry) {
 }
 
 /**
- * Upgrade only `targetCtor`'s own `@Signal()` fields on `instance` (inheritance-safe
- * when called inside a class decorator wrapper right after `super()`).
- * @param {any} instance
- * @param {any} targetCtor
- * @param {boolean} [invalidateComputeds=true]
- * @returns {boolean}
- */
-function initOwnSignals(instance, targetCtor, invalidateComputeds = true) {
-  const ownMap = getOwnMeta(targetCtor, SIGNALS_META);
-  if (!ownMap || ownMap.size === 0) return false;
-  let upgraded = false;
-  for (const [key, entry] of ownMap) {
-    if (upgradeSignalField(instance, key, entry)) {
-      upgraded = true;
-    }
-  }
-  if (upgraded && invalidateComputeds) {
-    invalidateInstanceComputeds(instance);
-  }
-  return upgraded;
-}
-
-/**
- * Upgrade all `@Signal()` fields along `targetCtor`'s constructor chain (base -> `targetCtor`)
- * and invalidate any `@Computed()` caches that may have been evaluated before signal upgrade.
+ * Upgrade all `@Signal()` fields along `targetCtor`'s constructor chain (base -> `targetCtor`,
+ * using the most-derived `@Signal(...)` entry per field) and invalidate any `@Computed()` caches
+ * that may have been evaluated before signal upgrade.
  * @param {any} instance
  * @param {any} targetCtor
  * @returns {boolean}
  */
 function initSignalsUpTo(instance, targetCtor) {
-  const chain = getConstructorChain(targetCtor);
+  const merged = getSignalsMeta(targetCtor);
+  if (merged.size === 0) return false;
   let upgraded = false;
-  for (let i = 0; i < chain.length; i++) {
-    if (initOwnSignals(instance, chain[i], false)) {
+  for (const [key, entry] of merged) {
+    if (upgradeSignalField(instance, key, entry)) {
       upgraded = true;
     }
   }

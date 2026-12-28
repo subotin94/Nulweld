@@ -116,6 +116,122 @@ function escapeDefaultString(value, dialect) {
 }
 
 /**
+ * Validates a raw SQL default expression (e.g. introspected `(strftime(...))`, `CURRENT_TIMESTAMP`, `now()`)
+ * against SQL statement-break/comment sequences.
+ * @param {string} expr
+ * @returns {string}
+ */
+function normalizeRawDefaultExpr(expr) {
+  const trimmed = String(expr).trim();
+  if (!trimmed) {
+    throw new RangeError('Raw SQL default expression must not be empty');
+  }
+  if (/[;\0]|--|\/\*|\*\//.test(trimmed)) {
+    throw new RangeError(`Unsafe SQL in column DEFAULT expression: "${trimmed}"`);
+  }
+  return trimmed;
+}
+
+/**
+ * Normalizes a raw column default returned by live database introspection (`PRAGMA table_info`,
+ * PostgreSQL `information_schema.columns.column_default`, or MySQL `information_schema.columns.column_default`)
+ * into `{ hasDefault, defaultValue, defaultRaw }` so codegen never double-quotes SQL literals or expressions.
+ *
+ * @param {unknown} rawDefault
+ * @param {string} dialectName
+ * @param {{ sqlType?: string, extra?: string }} [meta]
+ * @returns {{ hasDefault: boolean, defaultValue: unknown, defaultRaw?: string }}
+ */
+export function parseIntrospectedSqlDefault(rawDefault, dialectName, meta = {}) {
+  if (rawDefault === null || rawDefault === undefined) {
+    return { hasDefault: false, defaultValue: null };
+  }
+  const str = String(rawDefault);
+  const trimmed = str.trim();
+
+  if (dialectName === 'mysql') {
+    const extraUpper = String(meta.extra ?? '').toUpperCase();
+    const sqlTypeUpper = String(meta.sqlType ?? '').toUpperCase();
+    if (extraUpper.includes('DEFAULT_GENERATED')) {
+      return { hasDefault: true, defaultValue: trimmed, defaultRaw: trimmed };
+    }
+    if (/^CURRENT_TIMESTAMP(?:\(\d*\))?$/i.test(trimmed) || /^current_timestamp\(\)$/i.test(trimmed)) {
+      return { hasDefault: true, defaultValue: trimmed, defaultRaw: trimmed };
+    }
+    if (
+      /^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|FLOAT|DOUBLE|DECIMAL|NUMERIC)\b/.test(sqlTypeUpper) &&
+      /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)
+    ) {
+      const n = Number(trimmed);
+      if (Number.isFinite(n) && String(n) === trimmed && (!Number.isInteger(n) || Number.isSafeInteger(n))) {
+        return { hasDefault: true, defaultValue: n };
+      }
+    }
+    return { hasDefault: true, defaultValue: str };
+  }
+
+  // SQLite & PostgreSQL return raw SQL default expressions
+  if (/^NULL(?:::[A-Za-z0-9_ "[\]()]+)?$/i.test(trimmed)) {
+    return { hasDefault: true, defaultValue: null };
+  }
+
+  // Single-quoted SQL string literal (with optional Postgres text/varchar type cast)
+  const strLiteralMatch =
+    dialectName === 'postgres'
+      ? trimmed.match(/^'((?:[^']|'')*)'(?:::(?:character varying|varchar|text|bpchar|character)(?:\(\d+\))?)?$/i)
+      : trimmed.match(/^'((?:[^']|'')*)'$/);
+  if (strLiteralMatch) {
+    return { hasDefault: true, defaultValue: strLiteralMatch[1].replace(/''/g, "'") };
+  }
+
+  // Postgres boolean literal
+  if (dialectName === 'postgres' && /^(?:TRUE|FALSE)$/i.test(trimmed)) {
+    return { hasDefault: true, defaultValue: trimmed.toUpperCase() === 'TRUE' };
+  }
+
+  // Unquoted numeric literal (preserving exact precision via defaultRaw when not safely representable as JS Number)
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isFinite(n) && String(n) === trimmed && (!Number.isInteger(n) || Number.isSafeInteger(n))) {
+      return { hasDefault: true, defaultValue: n };
+    }
+  }
+
+  // Any remaining SQL expression (e.g. `(strftime(...))`, `CURRENT_TIMESTAMP`, `now()`, `nextval(...)`, `(-1)`, `TRUE`)
+  return { hasDefault: true, defaultValue: trimmed, defaultRaw: trimmed };
+}
+
+/**
+ * Checks whether `expr` is enclosed by a single matching pair of outer parentheses.
+ * @param {string} expr
+ * @returns {boolean}
+ */
+function isWrappedInOuterParens(expr) {
+  if (!expr.startsWith('(') || !expr.endsWith(')')) return false;
+  let depth = 0;
+  let inSingle = false;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (inSingle) {
+      if (ch === "'") {
+        if (expr[i + 1] === "'") i++;
+        else inSingle = false;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth === 0 && i < expr.length - 1) return false;
+    }
+  }
+  return depth === 0 && !inSingle;
+}
+
+/**
  * Formats a default value for SQL DDL.
  * @param {any} colDef
  * @param {any} dialect
@@ -128,6 +244,19 @@ function formatDefaultClause(colDef, dialect) {
       return `DEFAULT ${nowExpr}`;
     }
     return `DEFAULT (${nowExpr})`;
+  }
+  if (colDef.hasDefault && typeof colDef.defaultRaw === 'string' && colDef.defaultRaw.length > 0) {
+    const rawExpr = normalizeRawDefaultExpr(colDef.defaultRaw);
+    if (
+      dialect.name === 'sqlite' &&
+      !isWrappedInOuterParens(rawExpr) &&
+      !/^(?:NULL|TRUE|FALSE|CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME|[+-]?(?:\d+(?:\.\d+)?|\.\d+)|'(?:[^']|'')*'|X'[0-9A-Fa-f]*')$/i.test(
+        rawExpr
+      )
+    ) {
+      return `DEFAULT (${rawExpr})`;
+    }
+    return `DEFAULT ${rawExpr}`;
   }
   if (!colDef.hasDefault || colDef.defaultValue === undefined || typeof colDef.defaultValue === 'function') {
     return null;
@@ -210,8 +339,12 @@ export function buildColumnDdl(colDef, dialect, opts = {}) {
 
   const defSql = formatDefaultClause(colDef, dialect);
   if (defSql) {
-    // SQLite ALTER TABLE ADD COLUMN disallows non-constant expression defaults like DEFAULT (strftime(...))
-    if (opts.isAlter && dialect.name === 'sqlite' && defSql.startsWith('DEFAULT (')) {
+    // SQLite ALTER TABLE ADD COLUMN disallows non-constant expression defaults like DEFAULT (strftime(...)) or DEFAULT CURRENT_TIMESTAMP
+    if (
+      opts.isAlter &&
+      dialect.name === 'sqlite' &&
+      (defSql.startsWith('DEFAULT (') || /^DEFAULT\s+(?:CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME)\b/i.test(defSql))
+    ) {
       // Skip expression default on SQLite ALTER TABLE; app layer populates timestamps
     } else {
       parts.push(defSql);
@@ -253,6 +386,7 @@ class TableColumnDef {
       unique: Boolean(cfg.unique),
       hasDefault: Boolean(cfg.hasDefault),
       defaultValue: cfg.defaultValue,
+      defaultRaw: cfg.defaultRaw,
       length: cfg.length,
       precision: cfg.precision,
       scale: cfg.scale,
@@ -753,13 +887,21 @@ export async function introspectDatabase(driver, opts = {}) {
         const columns = Object.create(null);
         for (const c of colsRes.rows) {
           const colName = assertSafeKey(String(c.name));
-          columns[colName] = {
+          const sqlType = String(c.type || 'TEXT').toUpperCase();
+          const parsedDefault = parseIntrospectedSqlDefault(c.dflt_value ?? null, 'sqlite', { sqlType });
+          /** @type {Record<string, any>} */
+          const colEntry = {
             columnName: colName,
-            sqlType: String(c.type || 'TEXT').toUpperCase(),
+            sqlType,
             nullable: Number(c.notnull) === 0 && Number(c.pk) === 0,
             primary: Number(c.pk) > 0,
-            defaultValue: c.dflt_value ?? null,
+            hasDefault: parsedDefault.hasDefault,
+            defaultValue: parsedDefault.defaultValue,
           };
+          if (parsedDefault.defaultRaw !== undefined) {
+            colEntry.defaultRaw = parsedDefault.defaultRaw;
+          }
+          columns[colName] = colEntry;
         }
 
         const idxListRes = await driver.query(`PRAGMA ${pragmaPrefix}index_list(${dialect.quoteIdent(tableName)})`);
@@ -846,13 +988,21 @@ export async function introspectDatabase(driver, opts = {}) {
         const columns = Object.create(null);
         for (const c of colsRes.rows) {
           const colName = assertSafeKey(String(c.column_name));
-          columns[colName] = {
+          const sqlType = String(c.data_type || 'TEXT').toUpperCase();
+          const parsedDefault = parseIntrospectedSqlDefault(c.column_default ?? null, 'postgres', { sqlType });
+          /** @type {Record<string, any>} */
+          const colEntry = {
             columnName: colName,
-            sqlType: String(c.data_type || 'TEXT').toUpperCase(),
+            sqlType,
             nullable: String(c.is_nullable).toUpperCase() === 'YES',
             primary: false,
-            defaultValue: c.column_default ?? null,
+            hasDefault: parsedDefault.hasDefault,
+            defaultValue: parsedDefault.defaultValue,
           };
+          if (parsedDefault.defaultRaw !== undefined) {
+            colEntry.defaultRaw = parsedDefault.defaultRaw;
+          }
+          columns[colName] = colEntry;
         }
 
         // Introspect primary key columns
@@ -963,14 +1113,24 @@ export async function introspectDatabase(driver, opts = {}) {
         for (const c of colsRes.rows) {
           const colName = assertSafeKey(String(c.column_name ?? c.COLUMN_NAME));
           const colKey = String(c.column_key ?? c.COLUMN_KEY ?? '');
-          columns[colName] = {
+          const sqlType = String(c.column_type ?? c.COLUMN_TYPE ?? c.data_type ?? c.DATA_TYPE ?? 'TEXT').toUpperCase();
+          const rawDefault = c.column_default ?? c.COLUMN_DEFAULT ?? null;
+          const extra = String(c.extra ?? c.EXTRA ?? '');
+          const parsedDefault = parseIntrospectedSqlDefault(rawDefault, 'mysql', { sqlType, extra });
+          /** @type {Record<string, any>} */
+          const colEntry = {
             columnName: colName,
-            sqlType: String(c.column_type ?? c.COLUMN_TYPE ?? c.data_type ?? c.DATA_TYPE ?? 'TEXT').toUpperCase(),
+            sqlType,
             nullable: String(c.is_nullable ?? c.IS_NULLABLE).toUpperCase() === 'YES',
             primary: colKey === 'PRI',
             unique: colKey === 'UNI',
-            defaultValue: c.column_default ?? c.COLUMN_DEFAULT ?? null,
+            hasDefault: parsedDefault.hasDefault,
+            defaultValue: parsedDefault.defaultValue,
           };
+          if (parsedDefault.defaultRaw !== undefined) {
+            colEntry.defaultRaw = parsedDefault.defaultRaw;
+          }
+          columns[colName] = colEntry;
         }
 
         // Introspect non-PRIMARY indexes
@@ -1319,6 +1479,9 @@ function serializeComparableDefault(col) {
     return '__NOW__';
   }
   if (!col.hasDefault) return '__NONE__';
+  if (typeof col.defaultRaw === 'string' && col.defaultRaw.length > 0) {
+    return `raw:${col.defaultRaw}`;
+  }
   const v = col.defaultValue;
   if (v === undefined) return '__NONE__';
   if (v === null) return '__NULL__';

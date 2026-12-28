@@ -582,8 +582,24 @@ export function getMethodRouteCustomMeta(target, propertyKey) {
 }
 
 /**
+ * Check whether a route metadata layer declares any RBAC constraint (`roles`, `permissions`, `anyPermissions`).
+ * @param {Record<string, any> | null | undefined} layer
+ * @returns {boolean}
+ */
+function layerDeclaresRbac(layer) {
+  if (!layer || typeof layer !== 'object') return false;
+  if (extractRbacGroups(layer, ROUTE_META_KEYS.ROLES, ROUTE_META_KEYS.ROLE_GROUPS).length > 0) return true;
+  if (extractRbacGroups(layer, ROUTE_META_KEYS.ANY_PERMISSIONS, ROUTE_META_KEYS.ANY_PERMISSION_GROUPS).length > 0) return true;
+  return normalizeRbacStrings(layer[ROUTE_META_KEYS.PERMISSIONS]).length > 0;
+}
+
+/**
  * Read merged class + method custom metadata from `Symbol.for('nulweld.routeMeta')`
- * across the entire prototype chain (base -> derived).
+ * across the entire prototype chain (`BaseClass -> BaseMethod -> ChildClass -> ChildMethod`),
+ * matching `RouteRegistry._registerDecoratedController()` precedence so:
+ * - Derived-class RBAC or `isPublic: false` locks down inherited base-method `@Public()`.
+ * - Derived-class `@Public()` never weakens inherited base-method RBAC or `isPublic: false`
+ *   unless a derived *method* explicitly declares `@Public()`.
  * @param {any} target
  * @param {string | symbol} [propertyKey]
  * @returns {Record<string, any>}
@@ -591,19 +607,47 @@ export function getMethodRouteCustomMeta(target, propertyKey) {
 export function getRouteCustomMeta(target, propertyKey) {
   if (!target) return {};
   const chain = getConstructorChain(target);
-  /** @type {Record<string, any>} */
-  let classMeta = {};
-  for (let i = 0; i < chain.length; i++) {
-    const raw = getOwnCtorOrProtoMeta(chain[i], ROUTE_META);
-    if (raw && typeof raw === 'object' && raw.classMeta && typeof raw.classMeta === 'object') {
-      classMeta = mergeRouteMetaLayers(classMeta, raw.classMeta);
-    }
-  }
   if (propertyKey === undefined) {
+    /** @type {Record<string, any>} */
+    let classMeta = {};
+    for (let i = 0; i < chain.length; i++) {
+      const raw = getOwnCtorOrProtoMeta(chain[i], ROUTE_META);
+      if (raw && typeof raw === 'object' && raw.classMeta && typeof raw.classMeta === 'object') {
+        classMeta = mergeRouteMetaLayers(classMeta, raw.classMeta);
+      }
+    }
     return classMeta;
   }
-  const methodMeta = getMethodRouteCustomMeta(target, propertyKey);
-  return mergeRouteMetaLayers(classMeta, methodMeta);
+
+  /** @type {Record<string, any>} */
+  let combinedMeta = {};
+  let hasMethodRestriction = false;
+  for (let i = 0; i < chain.length; i++) {
+    const raw = getOwnCtorOrProtoMeta(chain[i], ROUTE_META);
+    if (!raw || typeof raw !== 'object') continue;
+    const clsLayer = raw.classMeta && typeof raw.classMeta === 'object' ? raw.classMeta : null;
+    if (clsLayer && Object.keys(clsLayer).length > 0) {
+      let effectiveClsLayer = clsLayer;
+      if (hasMethodRestriction && clsLayer[ROUTE_META_KEYS.PUBLIC] === true) {
+        effectiveClsLayer = { ...clsLayer };
+        delete effectiveClsLayer[ROUTE_META_KEYS.PUBLIC];
+      }
+      combinedMeta = mergeRouteMetaLayers(combinedMeta, effectiveClsLayer);
+    }
+    const methodLayer = raw.methods?.[propertyKey];
+    if (methodLayer && typeof methodLayer === 'object' && Object.keys(methodLayer).length > 0) {
+      const methodRestricts =
+        methodLayer[ROUTE_META_KEYS.PUBLIC] === false ||
+        layerDeclaresRbac(methodLayer);
+      if (methodLayer[ROUTE_META_KEYS.PUBLIC] === true && !methodRestricts) {
+        hasMethodRestriction = false;
+      } else if (methodRestricts) {
+        hasMethodRestriction = true;
+      }
+      combinedMeta = mergeRouteMetaLayers(combinedMeta, methodLayer);
+    }
+  }
+  return combinedMeta;
 }
 
 /**

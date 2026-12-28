@@ -35,6 +35,7 @@ import {
   DevToolsModule,
   DevToolsService,
   buildDevToolsManifest,
+  createDevToolsAssetMiddleware,
   escapeHtml,
   isUnsafeAssetPath,
   renderDevToolsHtml,
@@ -3486,5 +3487,71 @@ describe('DevTools — Review Findings Regressions (M-26, M-27, L-15)', () => {
 
     const nullRes = buildResolvedUrl({ fullPath: '/items/:id', params: /** @type {any} */ (null) });
     assert.deepEqual(nullRes.missingParams, ['id']);
+  });
+
+  it('[L-13] standalone createDevToolsAssetMiddleware({ basePath: "/" }) allows unrelated prefixed colon-verb routes while still blocking direct colons and prefixed traversal', async () => {
+    const StandaloneVerbController = defineController('/', {
+      name: 'StandaloneVerbController',
+      setup: () => ({
+        archiveAsset: route.get('/api/assets/:id\\:archive', {
+          handler: ({ params }) => ({ archived: params.id }),
+        }),
+        cancelClient: route.get('/v1/client/:id\\:cancel', {
+          handler: ({ params }) => ({ cancelled: params.id }),
+        }),
+        getVersionedAsset: route.get('/api/v1.0/assets/:id', {
+          handler: ({ params }) => ({ item: params.id }),
+        }),
+      }),
+    });
+
+    const StandaloneMod = defineModule({
+      name: 'StandaloneAssetMiddlewareMod',
+      controllers: [StandaloneVerbController],
+      middleware: [createDevToolsAssetMiddleware({ basePath: '/' })],
+    });
+
+    const app = await createServer(StandaloneMod, { logger: { level: 'silent' } });
+    try {
+      // 1. Unrelated prefixed colon-verb & encoded-colon routes MUST pass through to app routing (200, not 403!)
+      const r1 = await app.fetch('/api/assets/42:archive');
+      assert.equal(r1.status, 200, 'Prefixed /api/assets/42:archive must NOT be rejected with 403');
+      assert.deepEqual(await r1.json(), { archived: '42' });
+
+      const r2 = await app.fetch('/v1/client/99:cancel');
+      assert.equal(r2.status, 200, 'Prefixed /v1/client/99:cancel must NOT be rejected with 403');
+      assert.deepEqual(await r2.json(), { cancelled: '99' });
+
+      const r3 = await app.fetch('/api/v1.0/assets/item%3a123');
+      assert.equal(r3.status, 200, 'Prefixed encoded colon /api/v1.0/assets/item%3a123 must NOT be rejected with 403');
+      assert.deepEqual(await r3.json(), { item: 'item:123' });
+
+      // 2. Traversal on prefixed routes is STILL blocked with 403 before URL normalization
+      assert.equal((await app.fetch('/api/assets/../../package.json')).status, 403);
+      assert.equal((await app.fetch('/v1/client/%2e%2e/index.js')).status, 403);
+
+      // 3. Direct DevTools asset & client paths STILL enforce full isUnsafeAssetPath (blocking colons with 403)
+      assert.equal((await app.fetch('/assets/devtools/client/app.js:stream')).status, 403);
+      assert.equal((await app.fetch('/client/app.js:stream')).status, 403);
+
+      // 4. Valid direct DevTools asset is STILL served with 200
+      const okAsset = await app.fetch('/assets/devtools/client/app.js');
+      assert.equal(okAsset.status, 200);
+    } finally {
+      await app.close();
+    }
+
+    // 5. Explicit globalPrefix makes /v1/assets/* a DIRECT match -> colon MUST still be blocked with 403
+    const explicitMw = createDevToolsAssetMiddleware({ basePath: '/', globalPrefix: '/v1' });
+    let nextCalled = false;
+    const directPrefixedRes = await explicitMw(
+      { method: 'GET', rawUrl: '/v1/assets/42:archive', url: new URL('http://localhost/v1/assets/42:archive') },
+      async () => {
+        nextCalled = true;
+        return new Response('ok', { status: 200 });
+      }
+    );
+    assert.equal(directPrefixedRes.status, 403);
+    assert.equal(nextCalled, false);
   });
 });

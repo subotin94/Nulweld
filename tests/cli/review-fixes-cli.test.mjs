@@ -19,6 +19,7 @@ import {
 } from '../../packages/cli/lib/lexer.mjs';
 import { minifyJs } from '../../packages/cli/lib/minify.mjs';
 import { compileTsx } from '../../packages/cli/tsx-compiler.mjs';
+import { compileScss } from '../../packages/cli/scss-compiler.mjs';
 import {
   auditProject,
   buildProject,
@@ -768,6 +769,533 @@ describe('CLI & Packaging Review Fixes (H-11..H-14, M-16..M-23, L-10..L-12)', ()
       else process.env.NODE_ENV = prevNodeEnv;
       if (prevDisableHsts === undefined) delete process.env.DISABLE_HSTS;
       else process.env.DISABLE_HSTS = prevDisableHsts;
+    }
+  });
+});
+
+describe('CLI & Packaging Security & Compiler Regressions (M-11..M-16, L-9..L-10)', () => {
+  it('M-11: auditProject blocks data:/javascript:/vbscript:/file:/blob: URLs and HTML importmap scope keys while preserving safe icon & CSS data URIs', async () => {
+    const ws = makeTempDir('m11-audit-schemes-');
+    await initProject({ dir: ws, preset: 'empty', name: 'm11ws', scope: 'm11ws', silent: true });
+    await generateProject({ generator: 'app', name: 'web', appType: 'frontend', dir: ws, silent: true });
+
+    // 1. Safe baseline (including legitimate SVG/PNG icon data:image/* links & CSS data:image/font URLs) passes audit
+    writeFile(
+      ws,
+      'apps/web/index.html',
+      [
+        '<!doctype html>',
+        '<html><head>',
+        '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\'/%3E">',
+        '<link rel="shortcut icon" href="data:image/png;base64,iVBORw0KGgo=">',
+        '<link rel="apple-touch-icon" href="data:image/png;base64,iVBORw0KGgo=">',
+        '<link rel="mask-icon" href="data:image/svg+xml;charset=utf-8,%3Csvg/%3E">',
+        '<link rel="canonical" href="https://nulweld.dev/">',
+        '<script type="importmap">{"imports":{"@nulweld/web":"/packages/core/index.js"},"scopes":{"/app/":{"local":"/local.js"}}}</script>',
+        '</head><body><script type="module" src="./main.js"></script></body></html>',
+      ].join('\n') + '\n',
+    );
+    writeFile(ws, 'apps/web/main.js', 'export const ok = true;\n');
+    writeFile(
+      ws,
+      'apps/web/safe.css',
+      [
+        '.bg { background-image: url("data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\'/%3E"); }',
+        '@font-face { font-family: "Test"; src: url("data:font/woff2;base64,AAAA"); }',
+      ].join('\n') + '\n',
+    );
+    const cleanAudit = auditProject({ dir: ws, silent: true });
+    assert.equal(cleanAudit.ok, true, `Expected safe icon & CSS data URIs to pass audit, got: ${JSON.stringify(cleanAudit.violations)}`);
+
+    // 2. Inject forbidden schemes in nulweld.json (imports & scopes, keys & values)
+    const rootCfgPath = path.join(ws, 'nulweld.json');
+    const rootCfg = JSON.parse(fs.readFileSync(rootCfgPath, 'utf8'));
+    rootCfg.imports = {
+      ...(rootCfg.imports || {}),
+      'evil-data': 'data:text/javascript,export default 1',
+      'evil-js': 'javascript:alert(1)',
+      'evil-vbs': 'vbscript:msgbox(1)',
+      'evil-file': 'file:///etc/passwd',
+      'evil-blob': 'blob:https://example.com/123',
+      'https://cdn.evil.example/key.js': '/local.js',
+    };
+    rootCfg.scopes = {
+      'data:text/plain,scope': { ok: '/local.js' },
+      'file:///etc/': { 'scoped-blob': 'blob:https://example.com/456' },
+      '/app/': { 'javascript:key': 'vbscript:val' },
+    };
+    fs.writeFileSync(rootCfgPath, JSON.stringify(rootCfg, null, 2) + '\n', 'utf8');
+
+    // Rejected `evil-data` must NOT be whitelisted into importsMap when imported in JS
+    writeFile(ws, 'apps/web/main.js', "import x from 'evil-data';\nconsole.log(x);\n");
+
+    // 3. Inject forbidden schemes in HTML importmap (including scopes keys!), <script src>, and <link href>
+    writeFile(
+      ws,
+      'apps/web/bad.html',
+      [
+        '<!doctype html><html><head>',
+        '<script type="importmap">',
+        JSON.stringify({
+          imports: {
+            'html-data': 'data:text/javascript,alert(1)',
+            'html-js': 'javascript:alert(1)',
+            'html-file': 'file:///tmp/x.js',
+            'html-blob': 'blob:https://example.com/abc',
+          },
+          scopes: {
+            'https://evil.cdn.example/': { local: '/local.js' },
+            'data:text/javascript,scope': { x: 'vbscript:1' },
+          },
+        }),
+        '</script>',
+        '<script src="data:text/javascript,alert(1)"></script>',
+        '<script src="javascript:alert(1)"></script>',
+        '<script src="file:///tmp/evil.js"></script>',
+        '<script src="blob:https://example.com/s"></script>',
+        '<link rel="icon" href="data:text/html,<script>alert(1)</script>">',
+        '<link rel="icon" href="https://evil.cdn.example/fav.ico">',
+        '<link rel="icon" href="javascript:alert(1)">',
+        '<link rel="stylesheet" href="data:text/css,body{color:red}">',
+        '<link rel="stylesheet" href="data:image/svg+xml,%3Csvg/%3E">',
+        '<link rel="icon stylesheet" href="data:image/svg+xml,%3Csvg/%3E">',
+        '<link rel="modulepreload" href="data:text/javascript,1">',
+        '<link rel="canonical" href="javascript:alert(1)">',
+        '</head><body></body></html>',
+      ].join('\n') + '\n',
+    );
+
+    // 4. Inject forbidden schemes in CSS @import and url(...)
+    writeFile(
+      ws,
+      'apps/web/bad.css',
+      [
+        '@import "data:text/css,body{}";',
+        '@import url(data:image/png;base64,AAAA);',
+        '@import "file:///etc/passwd";',
+        '.a { background: url("data:text/html,<script>alert(1)</script>"); }',
+        '.b { background: url("javascript:alert(1)"); }',
+        '.c { background: url("vbscript:msgbox(1)"); }',
+        '.d { background: url("file:///etc/passwd"); }',
+        '.e { background: url("blob:https://example.com/1"); }',
+      ].join('\n') + '\n',
+    );
+
+    const badAudit = auditProject({ dir: ws, silent: true });
+    assert.equal(badAudit.ok, false);
+    const v = badAudit.violations;
+
+    // Verify nulweld.json violations + refused whitelisting
+    for (const expectedSpec of [
+      'data:text/javascript,export default 1',
+      'javascript:alert(1)',
+      'vbscript:msgbox(1)',
+      'file:///etc/passwd',
+      'blob:https://example.com/123',
+      'https://cdn.evil.example/key.js',
+      'data:text/plain,scope',
+      'file:///etc/',
+      'blob:https://example.com/456',
+      'javascript:key',
+      'vbscript:val',
+    ]) {
+      assert.ok(
+        v.some((x) => x.file === 'nulweld.json' && x.type === 'external_importmap_url' && x.specifier === expectedSpec),
+        `Expected nulweld.json external_importmap_url for "${expectedSpec}", got: ${JSON.stringify(v.filter((x) => x.file === 'nulweld.json'))}`,
+      );
+    }
+    assert.ok(
+      v.some((x) => x.file.endsWith('main.js') && x.type === 'unmapped_import' && x.specifier === 'evil-data'),
+      'Rejected nulweld.json data: import entry must NOT be whitelisted into importsMap',
+    );
+
+    // Verify HTML importmap (including scope keys!), <script src>, and <link href>
+    for (const expectedSpec of [
+      'data:text/javascript,alert(1)',
+      'javascript:alert(1)',
+      'file:///tmp/x.js',
+      'blob:https://example.com/abc',
+      'https://evil.cdn.example/',
+      'data:text/javascript,scope',
+      'vbscript:1',
+    ]) {
+      assert.ok(
+        v.some((x) => x.file.endsWith('bad.html') && x.type === 'external_importmap_url' && x.specifier === expectedSpec),
+        `Expected bad.html external_importmap_url for "${expectedSpec}"`,
+      );
+    }
+    for (const expectedSpec of [
+      'data:text/javascript,alert(1)',
+      'javascript:alert(1)',
+      'file:///tmp/evil.js',
+      'blob:https://example.com/s',
+      'data:text/html,<script>alert(1)</script>',
+      'https://evil.cdn.example/fav.ico',
+      'data:text/css,body{color:red}',
+      'data:image/svg+xml,%3Csvg/%3E',
+      'data:text/javascript,1',
+    ]) {
+      assert.ok(
+        v.some((x) => x.file.endsWith('bad.html') && x.type === 'external_cdn_asset' && x.specifier === expectedSpec),
+        `Expected bad.html external_cdn_asset for "${expectedSpec}"`,
+      );
+    }
+
+    // Verify CSS @import and url(...)
+    for (const expectedSpec of [
+      'data:text/css,body{}',
+      'data:image/png;base64,AAAA',
+      'file:///etc/passwd',
+      'data:text/html,<script>alert(1)</script>',
+      'javascript:alert(1)',
+      'vbscript:msgbox(1)',
+      'blob:https://example.com/1',
+    ]) {
+      assert.ok(
+        v.some((x) => x.file.endsWith('bad.css') && x.type === 'external_cdn_asset' && x.specifier === expectedSpec),
+        `Expected bad.css external_cdn_asset for "${expectedSpec}"`,
+      );
+    }
+  });
+
+  it('M-12: buildProject rejects external CDN / data: / scheme URLs in existing HTML importmaps & scopes (without swallowing errors) and transformDevHtml filters them', async () => {
+    const cases = [
+      {
+        label: 'imports https CDN',
+        map: { imports: { evil: 'https://cdn.evil.example/lib.js' } },
+      },
+      {
+        label: 'imports data: URI',
+        map: { imports: { evil: 'data:text/javascript,export default 1' } },
+      },
+      {
+        label: 'imports javascript: URI',
+        map: { imports: { evil: 'javascript:alert(1)' } },
+      },
+      {
+        label: 'scopes external key',
+        map: { imports: {}, scopes: { 'https://cdn.evil.example/': { local: '/main.js' } } },
+      },
+      {
+        label: 'scopes data: target',
+        map: { imports: {}, scopes: { '/app/': { evil: 'data:text/javascript,1' } } },
+      },
+    ];
+
+    for (const c of cases) {
+      const appDir = makeTempDir('m12-build-');
+      writeFile(appDir, 'main.js', 'export const x = 1;\n');
+      writeFile(
+        appDir,
+        'index.html',
+        `<!doctype html><html><head><script type="importmap">${JSON.stringify(c.map)}</script></head><body><script type="module" src="./main.js"></script></body></html>\n`,
+      );
+      const outDir = path.join(appDir, 'dist');
+      await assert.rejects(
+        () => buildProject({ dir: appDir, out: outDir, workspaceRoot: appDir, silent: true }),
+        /External import map URL .* is not allowed in production build/i,
+        `Expected buildProject to throw for ${c.label}`,
+      );
+    }
+
+    // Secondary `<script type="importmap">` with external URL must also fail build
+    const secondMapDir = makeTempDir('m12-second-map-');
+    writeFile(secondMapDir, 'main.js', 'export const x = 1;\n');
+    writeFile(
+      secondMapDir,
+      'index.html',
+      [
+        '<!doctype html><html><head>',
+        '<script type="importmap">{"imports":{"local":"./main.js"}}</script>',
+        '<script type="importmap">{"imports":{"evil":"data:text/javascript,alert(1)"}}</script>',
+        '</head><body><script type="module" src="./main.js"></script></body></html>',
+      ].join('\n') + '\n',
+    );
+    await assert.rejects(
+      () => buildProject({ dir: secondMapDir, out: path.join(secondMapDir, 'dist'), workspaceRoot: secondMapDir, silent: true }),
+      /External import map URL .* is not allowed in production build/i,
+    );
+
+    // Valid local importmap + malformed JSON importmap still build cleanly
+    const validDir = makeTempDir('m12-valid-');
+    writeFile(validDir, 'main.js', 'export const x = 1;\n');
+    writeFile(
+      validDir,
+      'index.html',
+      '<!doctype html><html><head><script type="importmap" nonce="n-ok">{"imports":{"local":"./main.js"},"scopes":{"/app/":{"local":"./main.js"}}}</script></head><body><script type="module" src="./main.js"></script></body></html>\n',
+    );
+    const builtValid = await buildProject({ dir: validDir, out: path.join(validDir, 'dist'), workspaceRoot: validDir, silent: true });
+    const builtHtml = fs.readFileSync(path.join(validDir, 'dist', 'index.html'), 'utf8');
+    assert.ok(builtHtml.includes('nonce="n-ok"'));
+    assert.ok(builtHtml.includes(builtValid.manifest['/main.js']));
+
+    // transformDevHtml filters external CDN & data: URLs from existing HTML importmap imports & scopes
+    const devInput = [
+      '<!doctype html><html><head>',
+      '<script type="importmap" nonce="dev-n">',
+      JSON.stringify({
+        imports: {
+          keep: '/keep.js',
+          evilCdn: 'https://cdn.evil.example/a.js',
+          evilData: 'data:text/javascript,1',
+        },
+        scopes: {
+          'https://cdn.evil.example/': { a: '/a.js' },
+          '/app/': { safe: '/s.js', bad: 'javascript:alert(1)' },
+        },
+      }),
+      '</script></head><body></body></html>',
+    ].join('\n');
+    const devOut = transformDevHtml(devInput, { '@nulweld/web': '/packages/core/index.js' });
+    assert.ok(devOut.includes('nonce="dev-n"'));
+    assert.ok(devOut.includes('"/keep.js"'));
+    assert.ok(devOut.includes('"@nulweld/web": "/packages/core/index.js"'));
+    assert.equal(devOut.includes('cdn.evil.example'), false);
+    assert.equal(devOut.includes('data:text/javascript'), false);
+    assert.equal(devOut.includes('javascript:alert'), false);
+  });
+
+  it('M-13: extractRequireSpecifiers catches ES2022 string imports, string/computed destructuring, bracket & hex/octal/line-continuation escapes, paren/comma/optional callees, and reverse-order multi-hop aliases across audit & boundaries', async () => {
+    const cases = [
+      // 1. ES2022 string named imports (plain + hex escape)
+      ['import { "createRequire" as cr } from "node:module"; cr(import.meta.url)("pkg-es2022");', ['pkg-es2022']],
+      ['import { "\\x63reateRequire" as cr } from "node:module"; cr(import.meta.url)("pkg-es2022-hex");', ['pkg-es2022-hex']],
+      // 2. String-keyed & computed destructuring
+      ['const { "createRequire": cr } = mod; const r = cr(import.meta.url); r("pkg-destr-str");', ['pkg-destr-str']],
+      ['const { "\\x63reateRequire": cr } = mod; cr(import.meta.url)("pkg-destr-hex");', ['pkg-destr-hex']],
+      ['const { ["createRequire"]: cr } = mod; cr(import.meta.url)("pkg-destr-comp");', ['pkg-destr-comp']],
+      // 3. Bracket access + hex/octal/line-continuation escapes (NO literal "require" / "createRequire" / "\\u")
+      ['mod["\\x63reateRequire"](import.meta.url)("pkg-hex");', ['pkg-hex']],
+      ['mod["\\143reateRequire"](import.meta.url)("pkg-oct");', ['pkg-oct']],
+      ['mod["create\\\nRequire"](import.meta.url)("pkg-linecont");', ['pkg-linecont']],
+      ['globalThis["\\x72equire"]("pkg-global-hex");', ['pkg-global-hex']],
+      // 4. Parenthesized / comma / optional-chain callees
+      ['(0, createRequire)(import.meta.url)("pkg-comma-cr");', ['pkg-comma-cr']],
+      ['(createRequire)(import.meta.url)("pkg-paren-cr");', ['pkg-paren-cr']],
+      ['createRequire?.(import.meta.url)?.("pkg-opt-cr");', ['pkg-opt-cr']],
+      ['(0, (0, createRequire)(import.meta.url))("pkg-nested-comma");', ['pkg-nested-comma']],
+      [
+        'const r = (0, mod?.["\\x63reateRequire"])?.(import.meta.url); (0, r)("pkg-comma-r"); (r)("pkg-paren-r"); r?.("pkg-opt-r");',
+        ['pkg-comma-r', 'pkg-paren-r', 'pkg-opt-r'],
+      ],
+      // 5. Reverse-order multi-hop aliases
+      [
+        [
+          'function load() { return (0, r2)("pkg-rev-hop"); }',
+          'const r2 = r1;',
+          'const r1 = req;',
+          'const req = cr2(import.meta.url);',
+          'const cr2 = cr1;',
+          'const cr1 = mod["\\x63reateRequire"];',
+        ].join('\n'),
+        ['pkg-rev-hop'],
+      ],
+    ];
+
+    for (const [src, expected] of cases) {
+      assert.deepEqual(
+        extractRequireSpecifiers(src).map((s) => s.specifier),
+        expected,
+        `extractRequireSpecifiers failed for:\n${src}`,
+      );
+      const allReqs = extractAllModuleSpecifiers(src)
+        .filter((s) => s.kind === 'require')
+        .map((s) => s.specifier);
+      assert.deepEqual(allReqs, expected, `extractAllModuleSpecifiers failed for:\n${src}`);
+    }
+
+    // Negative check: array literals & unrelated member calls produce zero false positives
+    assert.deepEqual(
+      extractRequireSpecifiers('const arr = ["createRequire"]; const r = require; router.r("/users");').map((s) => s.specifier),
+      [],
+    );
+
+    // 6. End-to-end auditProject & checkWorkspaceBoundaries enforcement
+    const ws = makeTempDir('m13-ws-');
+    await initProject({ dir: ws, preset: 'empty', name: 'm13ws', scope: 'm13ws', silent: true });
+    await generateProject({ generator: 'app', name: 'api', appType: 'backend', dir: ws, silent: true });
+    await generateProject({ generator: 'app', name: 'other', appType: 'backend', dir: ws, silent: true });
+
+    // Backend file hides external dep AND app->app boundary violation behind hex-escaped bracket + comma callee
+    writeFile(
+      ws,
+      'apps/api/stealth.ts',
+      [
+        'import * as m from "node:module";',
+        'function run() { return [(0, r2)("stealth-evil-pkg"), (0, r2)("../other/src/main.ts")]; }',
+        'const r2 = r1;',
+        'const r1 = (0, cr)(import.meta.url);',
+        'const cr = m["\\x63reateRequire"];',
+        'export { run };',
+      ].join('\n') + '\n',
+    );
+
+    const audit = auditProject({ dir: ws, silent: true });
+    assert.equal(audit.ok, false);
+    assert.ok(
+      audit.violations.some((v) => v.file.endsWith('stealth.ts') && v.type === 'unmapped_import' && v.specifier === 'stealth-evil-pkg'),
+      `Expected auditProject to catch stealth-evil-pkg, got: ${JSON.stringify(audit.violations)}`,
+    );
+
+    const loadedWs = loadWorkspace(ws);
+    const graph = buildProjectGraph(loadedWs);
+    const boundary = checkWorkspaceBoundaries(loadedWs, graph);
+    assert.equal(boundary.ok, false);
+    assert.ok(
+      boundary.violations.some((v) => v.file.endsWith('stealth.ts') && /cannot import from application "other"/i.test(v.message)),
+      `Expected checkWorkspaceBoundaries to catch app->app stealth require, got: ${JSON.stringify(boundary.violations)}`,
+    );
+  });
+
+  it('M-14: TsxTransformer & hasCodeDecorator treat / after function/class expressions as division (while keeping declarations as regex)', () => {
+    // 1. Function & class expressions followed by division `/` (must NOT throw unterminated regex or swallow JSX)
+    const fnDivJsx = compileTsx(
+      'const a = function() {} / 2; const ui = <div className="ok">hi</div>; const b = 1 / 2; export { a, ui, b };',
+      'fn-div.tsx',
+    );
+    assert.ok(fnDivJsx.includes('h("div"'), `Expected JSX after function expr division to compile, got:\n${fnDivJsx}`);
+
+    const classDivJsx = compileTsx(
+      'const C = class extends Base {} / 2; const ui = <span>{function() {} / 2}</span>; const s = `${class {} / 2}`; export { C, ui, s };',
+      'cls-div.tsx',
+    );
+    assert.ok(classDivJsx.includes('h("span"'), `Expected JSX after class expr division to compile, got:\n${classDivJsx}`);
+
+    const asyncTsReturnType = compileTsx(
+      'const f = async function foo(a = () => {}): { x: number } { return { x: 1 }; } / 2; export { f };',
+      'async-div.tsx',
+    );
+    assert.ok(asyncTsReturnType.includes('/ 2'), `Expected async function expr with TS return type to compile cleanly:\n${asyncTsReturnType}`);
+
+    // 2. Function & class DECLARATIONS followed by regex literal containing JSX-like `<div/>` must still parse as regex
+    const declRegex = compileTsx(
+      'function decl() {}\n/<div\\/>/.test("x");\nclass Decl {}\n/<span\\/>/.test("y");\nexport { decl, Decl };',
+      'decl-re.tsx',
+    );
+    assert.ok(declRegex.includes('/<div\\/>/'), `Declaration followed by regex must remain regex:\n${declRegex}`);
+    assert.ok(declRegex.includes('/<span\\/>/'), `Class declaration followed by regex must remain regex:\n${declRegex}`);
+    assert.equal(declRegex.includes('h("div"'), false);
+
+    // 3. hasCodeDecorator must detect @Decorator on the same line after `function() {} / 2` or `class {} / 2`
+    const fnExprDec = compileTsx(
+      'import { Component } from "@nulweld/web"; const x = function() {} / 2; @Component({ tag: "x-fn" }) export class FnApp { n = 1 / 2; }',
+      'fn-dec.tsx',
+    );
+    assert.equal(fnExprDec.includes('@Component'), false, `Decorator after function() {} / 2 must be lowered:\n${fnExprDec}`);
+    assert.ok(fnExprDec.includes('__applyClassDecorators'), `Expected __applyClassDecorators helper output:\n${fnExprDec}`);
+
+    const clsExprDec = compileTsx(
+      'import { Component } from "@nulweld/web"; const C = class {} / 2; @Component({ tag: "x-cls" }) export class ClsApp { n = 1 / 2; }',
+      'cls-dec.tsx',
+    );
+    assert.equal(clsExprDec.includes('@Component'), false, `Decorator after class {} / 2 must be lowered:\n${clsExprDec}`);
+    assert.ok(clsExprDec.includes('__applyClassDecorators'), `Expected __applyClassDecorators helper output:\n${clsExprDec}`);
+
+    // Real regex after declaration containing `@` must NOT trigger decorator lowering
+    const declAtRegex = compileTsx(
+      'function f() {} /@notADecorator/.test("x"); export { f };',
+      'decl-at-re.tsx',
+    );
+    assert.ok(declAtRegex.includes('/@notADecorator/'));
+    assert.equal(declAtRegex.includes('__applyClassDecorators'), false);
+  });
+
+  it('M-15: scss-compiler evaluates @if boolean ops adjacent to parens, handles #{...} comparison/boolean ops without crashing, and rejects malformed @include calls', () => {
+    // 1. `@if` boolean operators adjacent to parens
+    const parenOpsCss = compileScss(
+      [
+        '@if (true) and(false) { .bad1 { color: red; } } @else { .ok1 { color: green; } }',
+        '@if (true)and(false) { .bad2 { color: red; } } @else { .ok2 { color: green; } }',
+        '@if (false) or(true) { .ok3 { color: blue; } }',
+        '@if (false)or(true) { .ok4 { color: purple; } }',
+        '@if (true)and false { .bad5 { color: red; } } @else { .ok5 { color: teal; } }',
+        '@if color(srgb 1 0 0) { .ok6 { color: black; } }',
+      ].join('\n'),
+      'paren-ops.scss',
+    ).css;
+    assert.equal(parenOpsCss.includes('.bad1'), false, parenOpsCss);
+    assert.equal(parenOpsCss.includes('.bad2'), false, parenOpsCss);
+    assert.equal(parenOpsCss.includes('.bad5'), false, parenOpsCss);
+    assert.ok(parenOpsCss.includes('.ok1'), parenOpsCss);
+    assert.ok(parenOpsCss.includes('.ok2'), parenOpsCss);
+    assert.ok(parenOpsCss.includes('.ok3'), parenOpsCss);
+    assert.ok(parenOpsCss.includes('.ok4'), parenOpsCss);
+    assert.ok(parenOpsCss.includes('.ok5'), parenOpsCss);
+    assert.ok(parenOpsCss.includes('.ok6'), parenOpsCss);
+
+    // 2. `#{...}` containing comparison or boolean ops must NOT split inside interpolation or crash
+    const interpCss = compileScss(
+      [
+        '@if #{1 < 2} { .ok-lt { display: block; } }',
+        '@if #{a == b} == "a == b" { .ok-eq { display: flex; } }',
+        '@if #{true and false} { .ok-and { display: grid; } }',
+      ].join('\n'),
+      'interp-ops.scss',
+    ).css;
+    assert.ok(interpCss.includes('.ok-lt'), interpCss);
+    assert.ok(interpCss.includes('.ok-and'), interpCss);
+
+    // 3. `@include` quote-aware balanced-paren scanner & trailing-token rejection
+    const validIncludeCss = compileScss(
+      '@mixin box($label) { .box { content: $label; } }\n@include box("a)");\n',
+      'inc-ok.scss',
+    ).css;
+    assert.ok(validIncludeCss.includes('content: "a)"'), validIncludeCss);
+
+    assert.throws(
+      () => compileScss('@mixin box($x) { .b { content: $x; } }\n@include box("a)"\n;', 'inc-unclosed-str.scss'),
+      /SyntaxError|Unclosed '\('/i,
+    );
+    assert.throws(
+      () => compileScss('@mixin box($x) { .b { width: $x; } }\n@include box(calc(10px + 2px);', 'inc-unclosed-nested.scss'),
+      /SyntaxError|Unclosed '\('/i,
+    );
+    assert.throws(
+      () => compileScss('@mixin box($x) { .b { width: $x; } }\n@include box(10px) extra;', 'inc-trailing.scss'),
+      /Unexpected trailing syntax/i,
+    );
+    assert.throws(
+      () => compileScss('@mixin box($x) { .b { width: $x; } }\n@include box(10px) (20px);', 'inc-double-paren.scss'),
+      /Unexpected trailing syntax/i,
+    );
+  });
+
+  it('L-10: packPackages realpath assertSafeOutDir guard rejects --out symlinked/junctioned to process.cwd()', () => {
+    const ws = makeTempDir('l10-pack-cwd-');
+    writeFile(ws, 'packages/core/package.json', {
+      name: '@nulweld/web',
+      version: '0.1.0',
+      type: 'module',
+      main: './index.js',
+      exports: { '.': './index.js' },
+      dependencies: {},
+      devDependencies: {},
+      engines: { node: '>=24.0.0' },
+    });
+    writeFile(ws, 'packages/core/index.js', 'export const ok = true;\n');
+
+    const actualCwd = path.join(ws, 'actual-cwd');
+    fs.mkdirSync(actualCwd, { recursive: true });
+    const sentinel = path.join(actualCwd, 'keep-me.txt');
+    fs.writeFileSync(sentinel, 'do-not-delete\n', 'utf8');
+
+    const linkToCwd = path.join(ws, 'link-to-cwd');
+    fs.symlinkSync(actualCwd, linkToCwd, DIR_LINK_TYPE);
+
+    const prevCwd = process.cwd();
+    process.chdir(actualCwd);
+    try {
+      assert.throws(
+        () => packPackages({ rootDir: ws, outDir: linkToCwd, silent: true }),
+        /Refusing to clear output directory.*overlaps or contains/i,
+      );
+      assert.equal(
+        fs.existsSync(sentinel),
+        true,
+        'Sentinel file inside process.cwd() must NOT be deleted when --out is a symlink to cwd',
+      );
+    } finally {
+      process.chdir(prevCwd);
     }
   });
 });

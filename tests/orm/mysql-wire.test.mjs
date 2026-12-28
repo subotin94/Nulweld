@@ -2273,4 +2273,173 @@ describe('MysqlDriver binary prepared statements, result decoding, errors, trans
       }
     }
   });
+
+  it('[M-5][M-7][M-8][L-5] deduplicates concurrent connect() calls, redacts passwords containing @, evicts broken clients on mid-prepare ERR_Packet, and honors per-call acquireTimeoutMs', async () => {
+    // 1. [M-5] Concurrent connect() calls await the same handshake promise and clean up partial pool on failure
+    const failSrv = await startMockMysqlServer({
+      authPlugin: 'mysql_native_password',
+      password: 'secret',
+      failConnectionNumbers: new Set([2]),
+    });
+    const failDriver = createMysqlDriver({
+      host: '127.0.0.1',
+      port: failSrv.port,
+      password: 'secret',
+      min: 3,
+      max: 5,
+      idleTimeoutMs: 5000,
+    });
+    try {
+      const [r1, r2] = await Promise.allSettled([failDriver.connect(), failDriver.connect()]);
+      assert.equal(r1.status, 'rejected', 'First concurrent MySQL connect() must reject on partial warmup failure');
+      assert.equal(r2.status, 'rejected', 'Second concurrent MySQL connect() must NOT resolve early before handshake finishes');
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(failDriver.isConnected, false, 'MysqlDriver must remain disconnected after concurrent connect() failure');
+      assert.equal(failDriver.poolStats.total, 0, 'Partial pool must be cleaned up after concurrent connect() failure');
+      assert.equal(failSrv.openSocketCount, 0, 'Server sockets must all be closed after concurrent connect() failure');
+    } finally {
+      await failDriver.close();
+      await failSrv.close();
+    }
+
+    // Concurrent connect() on healthy server resolves both callers only once all `min` clients are ready
+    const okSrv = await startMockMysqlServer({
+      authPlugin: 'mysql_native_password',
+      password: 'secret',
+    });
+    const okDriver = createMysqlDriver({
+      host: '127.0.0.1',
+      port: okSrv.port,
+      password: 'secret',
+      min: 2,
+      max: 4,
+    });
+    try {
+      await Promise.all([okDriver.connect(), okDriver.connect()]);
+      assert.equal(okDriver.isConnected, true);
+      assert.equal(okDriver.poolStats.total, 2);
+    } finally {
+      await okDriver.close();
+      await okSrv.close();
+    }
+
+    // 2. [M-7] Unencoded `@` in password must NOT leak password suffix in invalid-URL errors
+    assert.throws(
+      () => parseMysqlConnectionString('mysql://admin:p@ssW0rd!@bad host:3306/mydb?email=a@b.com'),
+      (err) => {
+        assert.ok(err instanceof TypeError);
+        assert.ok(!err.message.includes('ssW0rd'), `Password suffix leaked in error: ${err.message}`);
+        assert.ok(!err.message.includes('p@ss'), `Password prefix leaked in error: ${err.message}`);
+        assert.ok(err.message.includes('mysql://***@bad host:3306/mydb?email=a@b.com'), `Unexpected redacted URL: ${err.message}`);
+        return true;
+      }
+    );
+
+    // 3. [M-8] Mid-prepare ERR_Packet (at param-EOF or col-EOF) MUST mark wire client broken and evict it from pool,
+    //    whereas initial COM_STMT_PREPARE ERR_Packet (before statementId allocated) keeps the healthy connection pooled
+    for (const phase of ['param', 'col']) {
+      let failOnce = true;
+      const errSrv = await startMockMysqlServer({
+        authPlugin: 'mysql_native_password',
+        password: 'secret',
+        deprecateEof: false,
+        onStmtPrepare({ seq, statusFlags, sendPkt }) {
+          if (!failOnce) return false;
+          failOnce = false;
+          const prepOk = Buffer.alloc(12);
+          prepOk[0] = 0x00;
+          prepOk.writeUInt32LE(77, 1); // statementId allocated!
+          prepOk.writeUInt16LE(1, 5); // numCols = 1
+          prepOk.writeUInt16LE(1, 7); // numParams = 1
+          let s = sendPkt(prepOk, seq);
+          s = sendPkt(colDefPacket({ name: '?', type: 0xfd }), s);
+          if (phase === 'param') {
+            sendPkt(errPacket(1064, '42000', 'Mid-prepare param ERR'), s);
+            return true;
+          }
+          s = sendPkt(eofPacket(statusFlags), s);
+          s = sendPkt(colDefPacket({ name: 'col', type: 0xfd }), s);
+          sendPkt(errPacket(1064, '42000', 'Mid-prepare col ERR'), s);
+          return true;
+        },
+      });
+      const errDriver = createMysqlDriver({
+        host: '127.0.0.1',
+        port: errSrv.port,
+        password: 'secret',
+        max: 1,
+      });
+      try {
+        await assert.rejects(() => errDriver.query('SELECT ?', [1]), MysqlError);
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(errDriver.poolStats.total, 0, `Mid-prepare ${phase}-EOF ERR_Packet must evict broken client from pool`);
+        assert.equal(errSrv.openSocketCount, 0, `Broken socket must be closed after mid-prepare ${phase}-EOF ERR_Packet`);
+        // Pool recovers cleanly with a fresh healthy socket
+        const healthy = await errDriver.query('SELECT 1');
+        assert.equal(healthy.rows.length, 1);
+      } finally {
+        await errDriver.close();
+        await errSrv.close();
+      }
+    }
+
+    // Initial COM_STMT_PREPARE ERR_Packet (before statementId allocated) keeps connection healthy in pool
+    const initErrSrv = await startMockMysqlServer({
+      authPlugin: 'mysql_native_password',
+      password: 'secret',
+      deprecateEof: false,
+      onStmtPrepare({ seq, sendPkt }) {
+        sendPkt(errPacket(1064, '42000', 'Syntax error on prepare'), seq);
+        return true;
+      },
+    });
+    const initErrDriver = createMysqlDriver({
+      host: '127.0.0.1',
+      port: initErrSrv.port,
+      password: 'secret',
+      max: 1,
+    });
+    try {
+      await assert.rejects(() => initErrDriver.query('SELECT ?', [1]), MysqlError);
+      assert.equal(initErrDriver.poolStats.total, 1, 'Initial COM_STMT_PREPARE ERR_Packet should preserve healthy pooled client');
+    } finally {
+      await initErrDriver.close();
+      await initErrSrv.close();
+    }
+
+    // 4. [L-5] acquireConnection({ acquireTimeoutMs }) overrides pool default timeout and validates invalid values
+    const toSrv = await startMockMysqlServer({
+      authPlugin: 'mysql_native_password',
+      password: 'secret',
+    });
+    const toDriver = createMysqlDriver({
+      host: '127.0.0.1',
+      port: toSrv.port,
+      password: 'secret',
+      min: 1,
+      max: 1,
+      acquireTimeoutMs: 5000,
+    });
+    try {
+      await toDriver.connect();
+      const held = await toDriver.acquireConnection();
+      try {
+        const t0 = performance.now();
+        await assert.rejects(
+          () => toDriver.acquireConnection({ acquireTimeoutMs: 40 }),
+          /MySQL pool acquire timed out after 40ms/
+        );
+        const elapsed = performance.now() - t0;
+        assert.ok(elapsed < 1000, `Expected per-call acquireTimeoutMs=40 to time out quickly, took ${elapsed.toFixed(1)}ms`);
+        await assert.rejects(() => toDriver.acquireConnection({ acquireTimeoutMs: 0 }), RangeError);
+        await assert.rejects(() => toDriver.acquireConnection({ acquireTimeoutMs: -5 }), RangeError);
+        await assert.rejects(() => toDriver.acquireConnection({ acquireTimeoutMs: Number.NaN }), RangeError);
+      } finally {
+        await toDriver.releaseConnection(held);
+      }
+    } finally {
+      await toDriver.close();
+      await toSrv.close();
+    }
+  });
 });

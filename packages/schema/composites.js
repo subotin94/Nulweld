@@ -25,6 +25,7 @@ import {
   hasOwn,
   isForbiddenKey,
   isRecordObject,
+  scanForbiddenKeys,
   toSerializableValue,
 } from './compat.js';
 import { EnumSchema, LiteralSchema, StringSchema } from './primitives.js';
@@ -409,53 +410,10 @@ export class ObjectSchema extends BaseSchema {
           message: `Unrecognized key(s) in object: ${unknownKeys.map((k) => `'${k}'`).join(', ')}`,
         });
       } else if (this._unknownKeys === 'passthrough') {
-        const MAX_PASSTHROUGH_DEPTH = 64;
-        /** @type {WeakSet<object>} */
-        const seen = new WeakSet();
-        /**
-         * Recursively scan passed-through objects/arrays for forbidden prototype-pollution keys.
-         * @param {unknown} val
-         * @param {ParseContext} subCtx
-         * @param {number} depth
-         * @returns {boolean}
-         */
-        const hasUnsafePassthrough = (val, subCtx, depth) => {
-          if (val === null || typeof val !== 'object') return false;
-          if (depth > MAX_PASSTHROUGH_DEPTH) {
-            subCtx.addIssue({
-              code: 'max_depth',
-              message: `Maximum nesting depth (${MAX_PASSTHROUGH_DEPTH}) exceeded`,
-            });
-            return true;
-          }
-          if (seen.has(val)) return false;
-          seen.add(val);
-          if (Array.isArray(val)) {
-            let found = false;
-            for (let i = 0; i < val.length; i++) {
-              if (hasUnsafePassthrough(val[i], createChildContext(subCtx, i), depth + 1)) {
-                found = true;
-              }
-            }
-            return found;
-          }
-          if (isRecordObject(val)) {
-            if (rejectForbiddenOwnKeys(val, subCtx)) {
-              return true;
-            }
-            let found = false;
-            for (const k of Object.keys(val)) {
-              if (hasUnsafePassthrough(/** @type {any} */ (val)[k], createChildContext(subCtx, k), depth + 1)) {
-                found = true;
-              }
-            }
-            return found;
-          }
-          return false;
-        };
+        const scanState = { seen: new WeakSet(), nodes: 0, limitReported: false };
         for (const key of unknownKeys) {
           const val = input[key];
-          if (!hasUnsafePassthrough(val, createChildContext(ctx, key), 0)) {
+          if (!scanForbiddenKeys(val, createChildContext(ctx, key), { state: scanState })) {
             defineSafeProperty(out, key, val);
           }
         }
@@ -1342,11 +1300,21 @@ export class IntersectionSchema extends BaseSchema {
   }
 
   /** @override */
+  isOptional() {
+    return this.left.isOptional() && this.right.isOptional();
+  }
+
+  /** @override */
+  isNullable() {
+    return this.left.isNullable() && this.right.isNullable();
+  }
+
+  /** @override */
   _describe() {
     return {
       kind: 'intersection',
-      optional: false,
-      nullable: false,
+      optional: this.isOptional(),
+      nullable: this.isNullable(),
       left: this.left.describeSchema(),
       right: this.right.describeSchema(),
     };

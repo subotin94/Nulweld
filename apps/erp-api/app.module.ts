@@ -873,14 +873,14 @@ export async function createFullstackApp(
 }
 
 function tryCreateDefaultAppModule() {
-  if (isProductionPosture()) {
-    try {
+  try {
+    if (isProductionPosture()) {
       resolveJwtSecret(process.env.JWT_SECRET);
-    } catch {
-      return null;
     }
+    return createAppModule();
+  } catch {
+    return null;
   }
-  return createAppModule();
 }
 
 export const AppModule = tryCreateDefaultAppModule();

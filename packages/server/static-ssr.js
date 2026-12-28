@@ -61,7 +61,7 @@ const DEFAULT_HASHED_RE = /[.-][a-f0-9]{8,}\.[a-z0-9]+$/i;
 function extractRawPathFromUrl(rawUrl) {
   const str = String(rawUrl || '/');
   const withoutOrigin = /^https?:\/\//i.test(str)
-    ? (str.replace(/^https?:\/\/[^/?#]+/i, '') || '/')
+    ? (str.replace(/^https?:\/\/[^/?#\\]+/i, '') || '/')
     : str;
   return withoutOrigin.split(/[?#]/, 1)[0];
 }
@@ -119,8 +119,102 @@ export function hasUnsafePath(rawUrlPath) {
 }
 
 /**
- * Decode and normalize a URL pathname for reliable prefix/exclude matching
- * (returns null if URI decoding fails).
+ * Resolve `.` and `..` path segments in a POSIX pathname without filesystem access.
+ * @param {string} p
+ * @returns {string}
+ */
+function normalizePosixPathname(p) {
+  const parts = String(p || '/').split('/');
+  /** @type {string[]} */
+  const stack = [];
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i];
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length > 0) stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  return '/' + stack.join('/');
+}
+
+/**
+ * Check whether a raw or percent-decoded pathname contains traversal (`..`), backslashes, or null bytes.
+ * @param {string} rawPath
+ * @param {string} decodedPath
+ * @returns {boolean}
+ */
+function hasSsrUnsafePath(rawPath, decodedPath) {
+  if (rawPath.includes('\0') || /%00/i.test(rawPath)) return true;
+  if (rawPath.includes('\\') || /%5c/i.test(rawPath)) return true;
+  if (decodedPath.includes('\0') || decodedPath.includes('\\')) return true;
+
+  for (const seg of rawPath.split('/')) {
+    const lower = seg.toLowerCase();
+    if (lower === '..' || lower === '%2e%2e' || lower === '.%2e' || lower === '%2e.') {
+      return true;
+    }
+  }
+  for (const seg of decodedPath.split('/')) {
+    if (seg === '..') return true;
+  }
+  return false;
+}
+
+/**
+ * Analyze raw and parsed request paths for SSR `path` / `exclude` matching.
+ * Returns `null` when decoding fails or when unsafe traversal/backslash/null-byte
+ * sequences are present so `createSsrMiddleware` fails closed and delegates to `next()`.
+ * @param {string} rawUrlPath
+ * @param {string} pathname
+ * @returns {{ checkPath: string, candidates: string[] } | null}
+ */
+function analyzeSsrPath(rawUrlPath, pathname) {
+  const raw = String(rawUrlPath || '/');
+  const parsed = String(pathname || '/');
+  if (!raw.startsWith('/')) {
+    return null;
+  }
+
+  let decodedRaw;
+  let decodedParsed;
+  try {
+    decodedRaw = decodeURIComponent(raw);
+    decodedParsed = decodeURIComponent(parsed);
+  } catch {
+    return null;
+  }
+
+  if (hasSsrUnsafePath(raw, decodedRaw) || hasSsrUnsafePath(parsed, decodedParsed)) {
+    return null;
+  }
+
+  const normRaw = normalizePath(raw.replace(/\/{2,}/g, '/') || '/');
+  const normDecodedRaw = normalizePath(decodedRaw.replace(/\/{2,}/g, '/') || '/');
+  const posixDecodedRaw = normalizePath(normalizePosixPathname(decodedRaw));
+  const normParsed = normalizePath(parsed.replace(/\/{2,}/g, '/') || '/');
+  const normDecodedParsed = normalizePath(decodedParsed.replace(/\/{2,}/g, '/') || '/');
+  const posixDecodedParsed = normalizePath(normalizePosixPathname(decodedParsed));
+
+  const candidates = [...new Set([
+    normRaw,
+    normDecodedRaw,
+    posixDecodedRaw,
+    normParsed,
+    normDecodedParsed,
+    posixDecodedParsed,
+  ])];
+
+  return {
+    checkPath: posixDecodedParsed,
+    candidates,
+  };
+}
+
+/**
+ * Decode and normalize a URL pathname (including POSIX `.` / `..` resolution) for
+ * reliable prefix/exclude matching (returns null if URI decoding fails).
  * @param {string} rawPath
  * @returns {string | null}
  */
@@ -131,8 +225,7 @@ function normalizeDecodedPath(rawPath) {
   } catch {
     return null;
   }
-  const collapsed = decoded.replace(/\/{2,}/g, '/');
-  return normalizePath(collapsed || '/');
+  return normalizePath(normalizePosixPathname(decoded));
 }
 
 /**
@@ -1645,14 +1738,16 @@ export function createSsrMiddleware(options) {
     if (ctx.method !== 'GET' && ctx.method !== 'HEAD') {
       return next();
     }
-    const checkPath = normalizeDecodedPath(ctx.pathname);
-    if (checkPath === null) {
+    const rawPathOnly = extractRawPathFromUrl(ctx.rawUrl || ctx.pathname);
+    const ssrPathInfo = analyzeSsrPath(rawPathOnly, ctx.pathname);
+    if (!ssrPathInfo) {
       return next();
     }
-    if (options.path && !matchPathPattern(options.path, checkPath)) {
+    const { checkPath, candidates } = ssrPathInfo;
+    if (options.path && !candidates.every((c) => matchPathPattern(options.path, c))) {
       return next();
     }
-    if (excludePatterns.some((pat) => matchPathPattern(pat, checkPath, { exactRoot: true }))) {
+    if (excludePatterns.some((pat) => candidates.some((c) => matchPathPattern(pat, c, { exactRoot: true })))) {
       return next();
     }
 

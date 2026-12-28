@@ -2505,4 +2505,217 @@ describe('@nulweld/orm — Core Entity Modeling, CRUD, Operators, Scopes & Subsc
     assert.equal(pkMismatchRes, null, 'Explicit PK mismatch against fetched row must return null under scoped MySQL upsert');
     assert.equal(scopedAfterInserts.length, 0, 'Must NOT emit afterInsert on scoped MySQL explicit PK collision');
   });
+
+  it('[H-3][L-3][M-4] enforces fail-closed & cross-tenant scope protection on insert()/upsert(), guards version-only update() criteria, and hardens entityToSchema() json/blob columns', async () => {
+    // 1. [H-3] Where-only tenant scope (NO beforeInsert hook) + owning-relation cascade + beforeInsert subscriber mutation
+    const ScopeParent = defineEntity({
+      name: 'H3ScopeParent',
+      table: 'h3_scope_parents',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        name: col.varchar(64).notNull(),
+      },
+    });
+    const ScopeChild = defineEntity({
+      name: 'H3ScopeChild',
+      table: 'h3_scope_children',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        tenantId: col.varchar(32).nullable(),
+        code: col.varchar(32).notNull().unique(),
+        title: col.varchar(64).notNull(),
+      },
+      relations: (r) => ({
+        parent: r.manyToOne(() => ScopeParent, { foreignKey: 'parentId', nullable: true, cascade: ['insert'] }),
+      }),
+    });
+
+    let activeTenant = undefined;
+    let tamperTenantInSubscriber = null;
+    const h3Ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [ScopeParent, ScopeChild],
+      subscribers: [
+        {
+          listenTo: () => ScopeChild,
+          beforeInsert({ entity }) {
+            if (tamperTenantInSubscriber === '__DELETE__') {
+              delete entity.tenantId;
+            } else if (tamperTenantInSubscriber !== null) {
+              entity.tenantId = tamperTenantInSubscriber;
+            }
+          },
+        },
+      ],
+      scopes: {
+        tenant: {
+          appliesTo: (e) => e.hasColumn('tenantId'),
+          // Intentionally defines only `where` (NO `beforeInsert` hook)
+          where: () => ({ tenantId: activeTenant }),
+        },
+      },
+      synchronize: true,
+    });
+    await h3Ds.initialize();
+    try {
+      const parentRepo = h3Ds.getRepository(ScopeParent);
+      const childRepo = h3Ds.getRepository(ScopeChild);
+
+      // 1a. Missing tenant context (activeTenant = undefined) fails closed BEFORE owning-relation cascades execute!
+      activeTenant = undefined;
+      await assert.rejects(
+        () => childRepo.insert({ code: 'C-NO-CTX', title: 'Orphan', parent: { name: 'MustNotCascade' } }),
+        (err) => err instanceof ScopeError && err.scopeName === 'tenant'
+      );
+      assert.equal(await parentRepo.count(), 0, 'Missing scope context must fail before cascading parent writes');
+
+      // 1b. Active tenant = 'tenant-a': missing tenantId, null tenantId, and foreign tenantId ALL throw ScopeError on insert()
+      activeTenant = 'tenant-a';
+      await assert.rejects(
+        () => childRepo.insert({ code: 'C-MISSING', title: 'Missing Tenant' }),
+        (err) => err instanceof ScopeError && err.scopeName === 'tenant'
+      );
+      await assert.rejects(
+        () => childRepo.insert({ tenantId: null, code: 'C-NULL', title: 'Null Tenant' }),
+        (err) => err instanceof ScopeError && err.scopeName === 'tenant'
+      );
+      await assert.rejects(
+        () => childRepo.insert({ tenantId: 'tenant-b', code: 'C-FOREIGN', title: 'Foreign Tenant', parent: { name: 'RolledBackParent' } }),
+        (err) => err instanceof ScopeError && err.scopeName === 'tenant'
+      );
+      assert.equal(await parentRepo.count(), 0, 'Failed insert scope protection must leave cascaded parent rolled back');
+
+      // 1c. Matching tenantId succeeds cleanly
+      const validInserted = await childRepo.insert({ tenantId: 'tenant-a', code: 'C-OK', title: 'Tenant A Row' });
+      assert.equal(validInserted.tenantId, 'tenant-a');
+
+      // 1d. beforeInsert subscriber mutating or clearing tenantId is blocked on BOTH insert() and upsert()
+      tamperTenantInSubscriber = 'tenant-b';
+      await assert.rejects(
+        () => childRepo.insert({ tenantId: 'tenant-a', code: 'C-SUB-INS', title: 'Sub Spoof' }),
+        (err) => err instanceof ScopeError && err.scopeName === 'tenant'
+      );
+      await assert.rejects(
+        () => childRepo.upsert({ tenantId: 'tenant-a', code: 'C-SUB-UPS', title: 'Sub Spoof Upsert' }, ['code']),
+        (err) => err instanceof ScopeError && err.scopeName === 'tenant'
+      );
+      tamperTenantInSubscriber = '__DELETE__';
+      await assert.rejects(
+        () => childRepo.insert({ tenantId: 'tenant-a', code: 'C-SUB-DEL', title: 'Sub Delete' }),
+        (err) => err instanceof ScopeError && err.scopeName === 'tenant'
+      );
+      tamperTenantInSubscriber = null;
+
+      // 1e. upsert() rejects foreign-tenant insert AND missing/null tenantId with ScopeError
+      await assert.rejects(
+        () => childRepo.upsert({ tenantId: 'tenant-b', code: 'U-FOREIGN', title: 'Foreign Upsert' }, ['code']),
+        (err) => err instanceof ScopeError && err.scopeName === 'tenant'
+      );
+      await assert.rejects(
+        () => childRepo.upsert({ code: 'U-MISSING', title: 'Missing Tenant Upsert' }, ['code']),
+        (err) => err instanceof ScopeError && err.scopeName === 'tenant'
+      );
+      await assert.rejects(
+        () => childRepo.upsert({ tenantId: null, code: 'U-NULL', title: 'Null Tenant Upsert' }, ['code']),
+        (err) => err instanceof ScopeError && err.scopeName === 'tenant'
+      );
+
+      // Matching tenantId upsert succeeds
+      const upsertedOk = await childRepo.upsert({ tenantId: 'tenant-a', code: 'C-OK', title: 'Updated A' }, ['code']);
+      assert.equal(upsertedOk?.tenantId, 'tenant-a');
+      assert.equal(upsertedOk?.title, 'Updated A');
+
+      // Explicit withoutScopes escape hatch still allows cross-tenant admin inserts/upserts
+      const adminRow = await childRepo.insert(
+        { tenantId: 'tenant-b', code: 'C-ADMIN-B', title: 'Admin Seed' },
+        { withoutScopes: ['tenant'] }
+      );
+      assert.equal(adminRow.tenantId, 'tenant-b');
+      const adminUpsert = await childRepo.upsert(
+        { tenantId: 'tenant-b', code: 'C-ADMIN-B', title: 'Admin Seed Updated' },
+        ['code'],
+        { unscoped: true }
+      );
+      assert.equal(adminUpsert?.title, 'Admin Seed Updated');
+    } finally {
+      await h3Ds.destroy();
+    }
+
+    // 2. [L-3] Repository.update() must NOT throw spurious OptimisticLockError when criteria filters solely on @VersionColumn
+    const VersionedDoc = defineEntity({
+      name: 'L3VersionedDoc',
+      table: 'l3_versioned_docs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        title: col.varchar(64).notNull(),
+        version: col.version(),
+      },
+    });
+    const l3Ds = new DataSource({
+      type: 'sqlite',
+      database: ':memory:',
+      entities: [VersionedDoc],
+      synchronize: true,
+    });
+    await l3Ds.initialize();
+    try {
+      const vRepo = l3Ds.getRepository(VersionedDoc);
+      const doc = await vRepo.save({ title: 'Initial' });
+      assert.equal(doc.version, 1);
+
+      // Version-only criteria matching 0 rows returns { affected: 0 } (NOT OptimisticLockError)
+      const verOnly = await vRepo.update({ version: 99 }, { title: 'NoMatch' });
+      assert.deepStrictEqual(verOnly, { affected: 0 });
+
+      // Version + undefined other key also returns { affected: 0 }
+      const verWithUndef = await vRepo.update({ version: 99, id: undefined }, { title: 'NoMatch' });
+      assert.deepStrictEqual(verWithUndef, { affected: 0 });
+
+      // Non-empty criteria + stale version STILL throws OptimisticLockError
+      await assert.rejects(
+        () => vRepo.update({ id: doc.id, version: 99 }, { title: 'Stale' }),
+        OptimisticLockError
+      );
+    } finally {
+      await l3Ds.destroy();
+    }
+
+    // 3. [M-4] entityToSchema() rejects prototype-pollution keys in json columns and handles large blob Buffers in O(1)
+    const JsonBlobEntity = defineEntity({
+      name: 'M4JsonBlob',
+      table: 'm4_json_blobs',
+      columns: {
+        id: col.int().primaryKey().autoIncrement(),
+        meta: col.json().nullable(),
+        payload: col.blob().nullable(),
+      },
+    });
+    const jbSchema = JsonBlobEntity.toSchema().omit(['id']);
+    const badJsonObj = jbSchema.safeParse({
+      meta: JSON.parse('{"deep":{"__proto__":{"polluted":true}}}'),
+      payload: null,
+    });
+    assert.equal(badJsonObj.ok, false);
+    assert.equal(badJsonObj.issues[0].code, 'forbidden_key');
+
+    const badJsonArr = jbSchema.safeParse({
+      meta: [JSON.parse('{"constructor":{"prototype":{"polluted":true}}}')],
+      payload: null,
+    });
+    assert.equal(badJsonArr.ok, false);
+    assert.equal(badJsonArr.issues[0].code, 'forbidden_key');
+
+    const bigBlob = Buffer.alloc(1024 * 1024);
+    const tBlob = performance.now();
+    const okBlob = jbSchema.safeParse({ meta: { ok: [1, 2, 3] }, payload: bigBlob });
+    assert.equal(okBlob.ok, true);
+    assert.ok(performance.now() - tBlob < 150, 'Large blob Buffer validation must be O(1)');
+
+    const poisonedBlob = Buffer.alloc(16);
+    Object.defineProperty(poisonedBlob, '__proto__', { value: { polluted: true } });
+    const badBlob = jbSchema.safeParse({ meta: null, payload: poisonedBlob });
+    assert.equal(badBlob.ok, false);
+    assert.equal(badBlob.issues[0].code, 'forbidden_key');
+  });
 });

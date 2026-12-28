@@ -61,6 +61,70 @@ const HTML_ESCAPE_ALL_CONTAINERS = new Set([
 ]);
 
 /**
+ * HTML5 §13.2.6.5 start tags that break out of SVG/MathML foreign content back to HTML `"in body"`
+ * in full-document parsing (while fragment parsing stays in foreign content).
+ */
+const FOREIGN_BREAKOUT_TAGS = new Set([
+  'b', 'big', 'blockquote', 'body', 'br', 'center', 'code', 'dd', 'div', 'dl',
+  'dt', 'em', 'embed', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'hr', 'i',
+  'img', 'li', 'listing', 'menu', 'meta', 'nobr', 'ol', 'p', 'pre', 'ruby', 's',
+  'small', 'span', 'strong', 'strike', 'sub', 'sup', 'table', 'tt', 'u', 'ul',
+  'var',
+]);
+
+/**
+ * HTML5 §13.2.6.4.16 / §13.2.6.4.17 start tags that pop `<select>` in `"in select"` / `"in select in table"`.
+ */
+const SELECT_BREAKOUT_TAGS = new Set([
+  'select',
+  'input',
+  'keygen',
+  'textarea',
+  'caption',
+  'table',
+  'tbody',
+  'tfoot',
+  'thead',
+  'tr',
+  'td',
+  'th',
+]);
+
+/**
+ * Container start tags under `<select>` whose subtree must escape all raw text to prevent
+ * parser-differential XSS across classic HTML5, Customizable `<select>`, `<template>`, and foreign content.
+ */
+const SELECT_ESCAPE_ALL_CONTAINERS = new Set([
+  'svg',
+  'math',
+  'style',
+  'template',
+  ...HTML_ESCAPE_ALL_CONTAINERS,
+]);
+
+/**
+ * Check whether an element start tag breaks out of SVG/MathML foreign content per WHATWG HTML5 §13.2.6.5:
+ * any of the 44 breakout start tags, or `<font>` with an own non-nullish/non-false `color`, `face`, or `size` prop.
+ * @param {string} tagLower
+ * @param {Record<string, any> | null | undefined} props
+ * @returns {boolean}
+ */
+function isForeignBreakoutTag(tagLower, props) {
+  if (FOREIGN_BREAKOUT_TAGS.has(tagLower)) return true;
+  if (tagLower !== 'font' || !props || typeof props !== 'object') return false;
+  for (const key in props) {
+    if (!Object.prototype.hasOwnProperty.call(props, key)) continue;
+    const keyLower = key.toLowerCase();
+    if (keyLower !== 'color' && keyLower !== 'face' && keyLower !== 'size') continue;
+    const val = props[key];
+    if (val !== null && val !== undefined && val !== false) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Check whether a MathML `<annotation-xml>` element is an HTML integration point per the HTML5 spec
  * (its `encoding` attribute matches `text/html` or `application/xhtml+xml` ASCII case-insensitively).
  * @param {Record<string, any> | null | undefined} props
@@ -178,9 +242,11 @@ function ssrCollectRawText(item, context) {
  * @param {Map<symbol, any>} context
  * @param {string | null} selectValue
  * @param {'html' | 'svg' | 'math' | 'math-text' | 'math-annotation-xml' | 'escape-all' | 'select'} [namespace='html']
+ * @param {{ brokenOut: boolean } | null} [foreignFrame=null]
+ * @param {{ brokenOut: boolean } | null} [selectFrame=null]
  * @returns {string}
  */
-export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
+export function ssrRenderNode(item, context, selectValue, namespace = 'html', foreignFrame = null, selectFrame = null) {
   if (isSignal(item)) {
     item = item.value;
   }
@@ -193,7 +259,7 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
   if (Array.isArray(item)) {
     let out = '';
     for (let i = 0; i < item.length; i++) {
-      out += ssrRenderNode(item[i], context, selectValue, namespace);
+      out += ssrRenderNode(item[i], context, selectValue, namespace, foreignFrame, selectFrame);
     }
     return out;
   }
@@ -201,7 +267,7 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
     if (typeof item._runInitHooks === 'function') {
       item._runInitHooks();
     }
-    return ssrRenderNode(item._createRootVNode(), context, selectValue, namespace);
+    return ssrRenderNode(item._createRootVNode(), context, selectValue, namespace, foreignFrame, selectFrame);
   }
   if (!isVNode(item)) {
     return escapeHtml(String(item));
@@ -215,18 +281,22 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
   // ErrorBoundary catches synchronous throws during SSR and renders fallback
   if (item.type === ERROR_BOUNDARY_TYPE) {
     const { fallback, onError } = item.props;
+    const prevForeignBroken = foreignFrame ? foreignFrame.brokenOut : false;
+    const prevSelectBroken = selectFrame ? selectFrame.brokenOut : false;
     try {
       let out = '';
       for (let i = 0; i < item.children.length; i++) {
-        out += ssrRenderNode(item.children[i], context, selectValue, namespace);
+        out += ssrRenderNode(item.children[i], context, selectValue, namespace, foreignFrame, selectFrame);
       }
       return out;
     } catch (err) {
+      if (foreignFrame) foreignFrame.brokenOut = prevForeignBroken;
+      if (selectFrame) selectFrame.brokenOut = prevSelectBroken;
       if (typeof onError === 'function') {
         untrack(() => onError(err, { phase: 'ssr' }));
       }
       const fbVNode = typeof fallback === 'function' ? fallback(err, () => {}) : fallback;
-      return ssrRenderNode(fbVNode, context, selectValue, namespace);
+      return ssrRenderNode(fbVNode, context, selectValue, namespace, foreignFrame, selectFrame);
     }
   }
 
@@ -234,7 +304,7 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
   if (item.type === Fragment) {
     let out = '';
     for (let i = 0; i < item.children.length; i++) {
-      out += ssrRenderNode(item.children[i], context, selectValue, namespace);
+      out += ssrRenderNode(item.children[i], context, selectValue, namespace, foreignFrame, selectFrame);
     }
     return out;
   }
@@ -246,7 +316,7 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
     childContext.set(ctxId, item.props.value);
     let out = '';
     for (let i = 0; i < item.children.length; i++) {
-      out += ssrRenderNode(item.children[i], childContext, selectValue, namespace);
+      out += ssrRenderNode(item.children[i], childContext, selectValue, namespace, foreignFrame, selectFrame);
     }
     return out;
   }
@@ -277,7 +347,7 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
       renderState.currentContext = prevCtx;
       renderState.currentProps = prevProps;
     }
-    return ssrRenderNode(rendered, context, selectValue, namespace);
+    return ssrRenderNode(rendered, context, selectValue, namespace, foreignFrame, selectFrame);
   }
 
   // Host Element
@@ -287,60 +357,113 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
   }
   const tagLower = tag.toLowerCase();
   /** @type {'html' | 'svg' | 'math' | 'math-text' | 'math-annotation-xml' | 'escape-all' | 'select'} */
-  let childNamespace = namespace;
-  if (namespace === 'escape-all') {
+  const effectiveNamespace =
+    namespace === 'escape-all' ||
+    (foreignFrame && foreignFrame.brokenOut) ||
+    (selectFrame && selectFrame.brokenOut)
+      ? 'escape-all'
+      : namespace;
+  /** @type {'html' | 'svg' | 'math' | 'math-text' | 'math-annotation-xml' | 'escape-all' | 'select'} */
+  let childNamespace = effectiveNamespace;
+  /** @type {{ brokenOut: boolean } | null} */
+  let childForeignFrame = null;
+  /** @type {{ brokenOut: boolean } | null} */
+  let childSelectFrame = null;
+
+  if (effectiveNamespace === 'escape-all') {
     childNamespace = 'escape-all';
-  } else if (namespace === 'select') {
-    if (HTML_ESCAPE_ALL_CONTAINERS.has(tagLower)) {
+  } else if (effectiveNamespace === 'select') {
+    if (SELECT_BREAKOUT_TAGS.has(tagLower)) {
+      if (selectFrame) {
+        selectFrame.brokenOut = true;
+      }
+      childNamespace = 'escape-all';
+    } else if (SELECT_ESCAPE_ALL_CONTAINERS.has(tagLower)) {
       childNamespace = 'escape-all';
     } else {
       childNamespace = 'select';
+      childSelectFrame = selectFrame;
     }
-  } else if (namespace === 'html') {
+  } else if (effectiveNamespace === 'html') {
     if (tagLower === 'svg') {
       childNamespace = 'svg';
+      childForeignFrame = { brokenOut: false };
     } else if (tagLower === 'math') {
       childNamespace = 'math';
+      childForeignFrame = { brokenOut: false };
     } else if (HTML_ESCAPE_ALL_CONTAINERS.has(tagLower)) {
       childNamespace = 'escape-all';
     } else if (tagLower === 'select') {
       childNamespace = 'select';
+      childSelectFrame = { brokenOut: false };
     }
-  } else if (namespace === 'math-text') {
+  } else if (effectiveNamespace === 'math-text') {
     if (tagLower === 'mglyph' || tagLower === 'malignmark' || tagLower === 'math') {
       childNamespace = 'math';
+      childForeignFrame = { brokenOut: false };
     } else if (tagLower === 'svg') {
       childNamespace = 'svg';
+      childForeignFrame = { brokenOut: false };
     } else if (HTML_ESCAPE_ALL_CONTAINERS.has(tagLower)) {
       childNamespace = 'escape-all';
     } else if (tagLower === 'select') {
       childNamespace = 'select';
+      childSelectFrame = { brokenOut: false };
     } else {
       childNamespace = 'html';
     }
-  } else if (namespace === 'svg') {
-    if (SVG_HTML_INTEGRATION_TAGS.has(tagLower)) {
+  } else if (effectiveNamespace === 'svg') {
+    if (isForeignBreakoutTag(tagLower, item.props)) {
+      if (foreignFrame) {
+        foreignFrame.brokenOut = true;
+      }
+      childNamespace = 'escape-all';
+    } else if (SVG_HTML_INTEGRATION_TAGS.has(tagLower)) {
       childNamespace = 'html';
-    }
-  } else if (namespace === 'math') {
-    if (MATH_TEXT_INTEGRATION_TAGS.has(tagLower)) {
-      childNamespace = 'math-text';
-    } else if (tagLower === 'annotation-xml') {
-      childNamespace = isMathAnnotationXmlHtmlIntegrationPoint(item.props)
-        ? 'html'
-        : 'math-annotation-xml';
-    }
-  } else if (namespace === 'math-annotation-xml') {
-    if (tagLower === 'svg') {
+    } else {
       childNamespace = 'svg';
+      childForeignFrame = foreignFrame;
+    }
+  } else if (effectiveNamespace === 'math') {
+    if (isForeignBreakoutTag(tagLower, item.props)) {
+      if (foreignFrame) {
+        foreignFrame.brokenOut = true;
+      }
+      childNamespace = 'escape-all';
     } else if (MATH_TEXT_INTEGRATION_TAGS.has(tagLower)) {
       childNamespace = 'math-text';
     } else if (tagLower === 'annotation-xml') {
-      childNamespace = isMathAnnotationXmlHtmlIntegrationPoint(item.props)
-        ? 'html'
-        : 'math-annotation-xml';
+      if (isMathAnnotationXmlHtmlIntegrationPoint(item.props)) {
+        childNamespace = 'html';
+      } else {
+        childNamespace = 'math-annotation-xml';
+        childForeignFrame = foreignFrame;
+      }
     } else {
       childNamespace = 'math';
+      childForeignFrame = foreignFrame;
+    }
+  } else if (effectiveNamespace === 'math-annotation-xml') {
+    if (tagLower === 'svg') {
+      childNamespace = 'svg';
+      childForeignFrame = foreignFrame || { brokenOut: false };
+    } else if (isForeignBreakoutTag(tagLower, item.props)) {
+      if (foreignFrame) {
+        foreignFrame.brokenOut = true;
+      }
+      childNamespace = 'escape-all';
+    } else if (MATH_TEXT_INTEGRATION_TAGS.has(tagLower)) {
+      childNamespace = 'math-text';
+    } else if (tagLower === 'annotation-xml') {
+      if (isMathAnnotationXmlHtmlIntegrationPoint(item.props)) {
+        childNamespace = 'html';
+      } else {
+        childNamespace = 'math-annotation-xml';
+        childForeignFrame = foreignFrame;
+      }
+    } else {
+      childNamespace = 'math';
+      childForeignFrame = foreignFrame;
     }
   }
 
@@ -441,8 +564,8 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
   if (tagLower === 'textarea' && textareaValue !== null && item.children.length === 0) {
     body = escapeHtml(textareaValue);
   } else if (
-    ((namespace === 'html' || namespace === 'math-text') && (tagLower === 'style' || tagLower === 'script')) ||
-    (namespace === 'select' && tagLower === 'script')
+    ((effectiveNamespace === 'html' || effectiveNamespace === 'math-text') && (tagLower === 'style' || tagLower === 'script')) ||
+    (effectiveNamespace === 'select' && tagLower === 'script')
   ) {
     let rawBody = '';
     for (let i = 0; i < item.children.length; i++) {
@@ -451,7 +574,7 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html') {
     body = neutralizeRawText(rawBody, tagLower);
   } else {
     for (let i = 0; i < item.children.length; i++) {
-      body += ssrRenderNode(item.children[i], context, nextSelectValue, childNamespace);
+      body += ssrRenderNode(item.children[i], context, nextSelectValue, childNamespace, childForeignFrame, childSelectFrame);
     }
   }
 

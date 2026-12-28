@@ -888,4 +888,115 @@ describe('@nulweld/web Class Components, Reactive Decorators, DI & jsx-runtime',
     const regexInst = appNoDepA.inject(RegexBeforeCtorSvc);
     assert.equal(regexInst.a, 'regex-ok:[)]:[object Object]');
   });
+
+  it('M-3: honors @Signal(defaultValue) and factory defaults on ES2022 class fields without initializer (including subclass overrides)', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+
+    // 1. ES2022 class fields without initializer (`count; items;`) define own `{ value: undefined }` before upgrade
+    class UninitBase extends Component {
+      count;
+      items;
+      explicitZero = 0;
+      explicitFalse = false;
+      explicitEmpty = '';
+      explicitNull = null;
+      ctorAssigned;
+
+      constructor(props) {
+        super(props);
+        this.ctorAssigned = 0;
+      }
+
+      get summary() {
+        return `${this.count}:${this.items.join(',')}:${this.explicitZero}:${this.explicitFalse}:${this.explicitEmpty}:${this.explicitNull}:${this.ctorAssigned}`;
+      }
+
+      render() {
+        return h('span', { id: 'm3' }, this.summary);
+      }
+    }
+    __applyMemberDecorators([Signal(42)], UninitBase.prototype, 'count', undefined);
+    __applyMemberDecorators([Signal(() => ['a', 'b'])], UninitBase.prototype, 'items', undefined);
+    __applyMemberDecorators([Signal(99)], UninitBase.prototype, 'explicitZero', undefined);
+    __applyMemberDecorators([Signal(true)], UninitBase.prototype, 'explicitFalse', undefined);
+    __applyMemberDecorators([Signal('fallback')], UninitBase.prototype, 'explicitEmpty', undefined);
+    __applyMemberDecorators([Signal('non-null')], UninitBase.prototype, 'explicitNull', undefined);
+    __applyMemberDecorators([Signal(77)], UninitBase.prototype, 'ctorAssigned', undefined);
+    __applyMemberDecorators(
+      [Computed()],
+      UninitBase.prototype,
+      'summary',
+      Object.getOwnPropertyDescriptor(UninitBase.prototype, 'summary'),
+    );
+    const UninitComp = __applyClassDecorators([Component()], UninitBase);
+
+    // Direct instantiation verifies defaults + per-instance factory isolation + falsy non-undefined initializers win
+    const instA = new UninitComp();
+    const instB = new UninitComp();
+    assert.equal(instA.count, 42);
+    assert.deepEqual(instA.items, ['a', 'b']);
+    assert.notStrictEqual(instA.items, instB.items, 'factory default must allocate a fresh value per instance');
+    assert.equal(instA.explicitZero, 0);
+    assert.equal(instA.explicitFalse, false);
+    assert.equal(instA.explicitEmpty, '');
+    assert.equal(instA.explicitNull, null);
+    assert.equal(instA.ctorAssigned, 0);
+
+    // Mounted reactivity works identically
+    const refObj = { current: null };
+    render(h(UninitComp, { ref: refObj }), container);
+    assert.equal(container.querySelector('#m3').textContent, '42:a,b:0:false::null:0');
+    refObj.current.count = 100;
+    refObj.current.items = ['x'];
+    assert.equal(container.querySelector('#m3').textContent, '100:x:0:false::null:0');
+    render(null, container);
+
+    // 2. Subclass overriding inherited @Signal(defaultValue) with uninitialized ES2022 field restores default & reactivity
+    class BaseStoreBase {
+      level;
+      tags;
+      kept;
+    }
+    __applyMemberDecorators([Signal(10)], BaseStoreBase.prototype, 'level', undefined);
+    __applyMemberDecorators([Signal(() => ['base'])], BaseStoreBase.prototype, 'tags', undefined);
+    __applyMemberDecorators([Signal(5)], BaseStoreBase.prototype, 'kept', undefined);
+    const BaseStore = __applyClassDecorators([Injectable()], BaseStoreBase);
+
+    class SubStoreBase extends BaseStore {
+      level; // re-decorated with new @Signal(42) default
+      tags;  // re-decorated with new factory default
+      kept;  // plain uninitialized field override (no @Signal on subclass -> inherits BaseStore default 5)
+      get doubledLevel() {
+        return this.level * 2;
+      }
+    }
+    __applyMemberDecorators([Signal(42)], SubStoreBase.prototype, 'level', undefined);
+    __applyMemberDecorators([Signal(() => ['sub'])], SubStoreBase.prototype, 'tags', undefined);
+    __applyMemberDecorators(
+      [Computed()],
+      SubStoreBase.prototype,
+      'doubledLevel',
+      Object.getOwnPropertyDescriptor(SubStoreBase.prototype, 'doubledLevel'),
+    );
+    const SubStore = __applyClassDecorators([Injectable()], SubStoreBase);
+
+    const s1 = new SubStore();
+    const s2 = new SubStore();
+    assert.equal(s1.level, 42, 'subclass @Signal(42) on uninitialized field must override base default');
+    assert.deepEqual(s1.tags, ['sub'], 'subclass @Signal(factory) on uninitialized field must resolve factory');
+    assert.notStrictEqual(s1.tags, s2.tags, 'subclass factory default must allocate a fresh value per instance');
+    assert.equal(s1.kept, 5, 'subclass plain uninitialized field override must preserve inherited @Signal(5) default');
+    assert.equal(s1.doubledLevel, 84);
+    s1.level = 15;
+    assert.equal(s1.doubledLevel, 30, 'restored subclass signal must remain reactive');
+
+    // Subclass overriding inherited @Signal(10) with explicit falsy value 0 keeps 0
+    class ZeroOverrideBase extends BaseStore {
+      level = 0;
+    }
+    const ZeroOverride = __applyClassDecorators([Injectable()], ZeroOverrideBase);
+    const z = new ZeroOverride();
+    assert.equal(z.level, 0);
+  });
 });

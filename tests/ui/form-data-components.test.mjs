@@ -1608,3 +1608,191 @@ test('L-16 regression: buildPages and NcPaginator handle non-finite maxPageButto
   assert.equal(html.includes('NaN'), false, 'NcPaginator must never render NaN');
   assert.equal(html.includes('Infinity'), false, 'NcPaginator must never render Infinity');
 });
+
+test('M-19 regression: NcMenu non-VNode trigger renders accessible <button class="nc-menu-trigger-btn">, omits ARIA on <span>, and restores focus on Escape', async () => {
+  // 1. SSR: string & numeric triggers wrap in native <button type="button" class="nc-menu-trigger-btn"> with ARIA on button, not outer <span>
+  const strSsr = renderToString(
+    h(NcMenu, {
+      trigger: 'Actions',
+      items: [{ label: 'Edit' }],
+    }),
+  );
+  assert.match(strSsr, /<span class="nc-menu-trigger"><button[^>]*type="button"[^>]*class="nc-menu-trigger-btn"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"[^>]*>Actions<\/button><\/span>/);
+  assert.doesNotMatch(strSsr, /<span class="nc-menu-trigger"[^>]*aria-(?:haspopup|expanded|controls)/);
+
+  const zeroSsr = renderToString(h(NcMenu, { trigger: 0, items: [{ label: 'Zero' }] }));
+  assert.match(zeroSsr, /<button[^>]*class="nc-menu-trigger-btn"[^>]*>0<\/button>/);
+
+  const disabledSsr = renderToString(
+    h(NcMenu, { trigger: 'Locked', disabled: true, items: [{ label: 'Hidden' }] }),
+  );
+  assert.match(disabledSsr, /<button[^>]*class="nc-menu-trigger-btn"[^>]*\bdisabled\b[^>]*aria-disabled="true"[^>]*>Locked<\/button>/);
+
+  const nullSsr = renderToString(h(NcMenu, { trigger: null, items: [{ label: 'None' }] }));
+  assert.doesNotMatch(nullSsr, /nc-menu-trigger-btn/);
+  assert.doesNotMatch(nullSsr, /<span class="nc-menu-trigger"[^>]*aria-(?:haspopup|expanded|controls)/);
+
+  // 2. Interactive DOM: click / ArrowDown / Escape focus restoration & disabled blocking
+  const { doc, root } = createMockDOM();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  try {
+    const clicked = [];
+    render(
+      h(
+        'div',
+        null,
+        h(NcMenu, {
+          trigger: 'Actions',
+          items: [
+            { label: 'Rename', onClick: () => clicked.push('rename') },
+            { label: 'Delete', danger: true, onClick: () => clicked.push('delete') },
+          ],
+        }),
+        h(NcMenu, {
+          trigger: 'Disabled Menu',
+          disabled: true,
+          items: [{ label: 'Blocked', onClick: () => clicked.push('blocked') }],
+        }),
+      ),
+      root,
+    );
+
+    const wraps = root.findAll((el) => el.className === 'nc-menu-trigger');
+    assert.equal(wraps.length, 2);
+    assert.equal(wraps[0].getAttribute('aria-haspopup'), null);
+    assert.equal(wraps[0].getAttribute('aria-expanded'), null);
+
+    const triggerBtn = wraps[0].findOne((el) => el.tagName === 'BUTTON' && el.className.includes('nc-menu-trigger-btn'));
+    assert.ok(triggerBtn, 'Non-VNode trigger must render <button class="nc-menu-trigger-btn">');
+    assert.equal(triggerBtn.getAttribute('type'), 'button');
+    assert.equal(triggerBtn.getAttribute('aria-haspopup'), 'menu');
+    assert.equal(triggerBtn.getAttribute('aria-expanded'), 'false');
+
+    // Click opens menu once without double-toggling and links aria-controls
+    triggerBtn.dispatchEvent({ type: 'click' });
+    await flush();
+    const panel = root.findOne((el) => el.className.includes('nc-menu-panel'));
+    assert.ok(panel, 'Clicking trigger button must open menu panel');
+    assert.equal(triggerBtn.getAttribute('aria-expanded'), 'true');
+    assert.equal(triggerBtn.getAttribute('aria-controls'), panel.getAttribute('id'));
+
+    const items = panel.findAll((el) => el.getAttribute('role') === 'menuitem');
+    assert.equal(doc.activeElement, items[0], 'Opening menu should focus first menuitem');
+
+    // Escape closes panel and restores focus directly to <button class="nc-menu-trigger-btn">
+    items[0].dispatchEvent({ type: 'keydown', key: 'Escape' });
+    await flush();
+    assert.equal(root.findOne((el) => el.className.includes('nc-menu-panel')), null);
+    assert.equal(doc.activeElement, triggerBtn, 'Escape must restore focus to nc-menu-trigger-btn');
+
+    // ArrowUp opens menu and focuses last enabled menuitem
+    triggerBtn.dispatchEvent({ type: 'keydown', key: 'ArrowUp' });
+    await flush();
+    const panel2 = root.findOne((el) => el.className.includes('nc-menu-panel'));
+    assert.ok(panel2);
+    const items2 = panel2.findAll((el) => el.getAttribute('role') === 'menuitem');
+    assert.equal(doc.activeElement, items2[1]);
+    items2[1].dispatchEvent({ type: 'click' });
+    await flush();
+    assert.deepEqual(clicked, ['delete']);
+    assert.equal(doc.activeElement, triggerBtn);
+
+    // Disabled non-VNode trigger must NOT open menu via click or ArrowDown
+    const disabledBtn = wraps[1].findOne((el) => el.className.includes('nc-menu-trigger-btn'));
+    assert.ok(disabledBtn && disabledBtn.disabled);
+    assert.equal(disabledBtn.getAttribute('aria-disabled'), 'true');
+    disabledBtn.dispatchEvent({ type: 'click' });
+    wraps[1].dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+    await flush();
+    assert.equal(root.findOne((el) => el.className.includes('nc-menu-panel')), null);
+
+    // 3. Direct focusTrigger() guard: skips #text firstChild (no .focus()) and falls back to wrap
+    let wrapFocused = false;
+    const textNode = doc.createTextNode('Raw text');
+    const mockWrap = {
+      childNodes: [textNode],
+      firstChild: textNode,
+      focus() {
+        wrapFocused = true;
+      },
+    };
+    const menuInst = new NcMenu({ trigger: 'Actions', items: [] });
+    menuInst.triggerWrapRef.current = mockWrap;
+    menuInst.focusTrigger();
+    assert.equal(wrapFocused, true, 'focusTrigger() must skip non-focusable #text firstChild and fall back to wrap');
+  } finally {
+    render(null, root);
+    globalThis.document = prevDoc;
+  }
+});
+
+test('M-21 regression: NcSelect invokes caller-supplied onFocus, onBlur, and onClick handlers alongside internal state', async () => {
+  const { doc, root } = createMockDOM();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  try {
+    const events = [];
+    const disabledClicks = [];
+    render(
+      h(
+        'div',
+        null,
+        h(NcSelect, {
+          value: 'a',
+          options: [
+            { value: 'a', label: 'Alpha' },
+            { value: 'b', label: 'Beta' },
+          ],
+          onFocus: (e) => events.push(['focus', e?.type]),
+          onBlur: (e) => events.push(['blur', e?.type]),
+          onClick: (e) => events.push(['click', e?.type]),
+        }),
+        h(NcSelect, {
+          disabled: true,
+          value: 'a',
+          options: [{ value: 'a', label: 'Alpha' }],
+          onClick: (e) => disabledClicks.push(e?.type),
+        }),
+      ),
+      root,
+    );
+
+    const selects = root.findAll((el) => el.tagName === 'NC-SELECT');
+    assert.equal(selects.length, 2);
+    const enabledSelect = selects[0];
+    const disabledSelect = selects[1];
+
+    enabledSelect.dispatchEvent({ type: 'focus' });
+    await flush();
+    assert.ok(enabledSelect.className.includes('nc-select-focused'));
+
+    enabledSelect.dispatchEvent({ type: 'click' });
+    await flush();
+    assert.ok(root.findOne((el) => el.className.includes('nc-select-panel')), 'click should open dropdown');
+
+    enabledSelect.dispatchEvent({ type: 'click' });
+    await flush();
+    assert.equal(root.findOne((el) => el.className.includes('nc-select-panel')), null, 'second click should close dropdown');
+
+    enabledSelect.dispatchEvent({ type: 'blur' });
+    await flush();
+    assert.equal(enabledSelect.className.includes('nc-select-focused'), false);
+
+    assert.deepEqual(events, [
+      ['focus', 'focus'],
+      ['click', 'click'],
+      ['click', 'click'],
+      ['blur', 'blur'],
+    ]);
+
+    // Disabled NcSelect must neither open panel nor invoke caller onClick
+    disabledSelect.dispatchEvent({ type: 'click' });
+    await flush();
+    assert.equal(root.findOne((el) => el.className.includes('nc-select-panel')), null);
+    assert.deepEqual(disabledClicks, []);
+  } finally {
+    render(null, root);
+    globalThis.document = prevDoc;
+  }
+});

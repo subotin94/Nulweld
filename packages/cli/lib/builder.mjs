@@ -35,7 +35,6 @@ import {
 } from './lexer.mjs';
 import {
   escapeHtmlAttr,
-  findImportMapTag,
   injectBeforeHeadClose,
   injectIntoHead,
   parseHtmlTagAttrs,
@@ -76,8 +75,8 @@ function resolveWebReference(fromWebPath, ref, { allowBareRelative = false } = {
 
 function isExternalImportMapUrl(target) {
   if (typeof target !== 'string') return false;
-  const trimmed = target.trim();
-  return /^(?:https?:|\/\/|javascript:|vbscript:|data:)/i.test(trimmed) || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed);
+  const normalized = target.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '').replace(/[\t\r\n]+/g, '');
+  return /^(?:\/\/|[a-zA-Z][a-zA-Z0-9+.-]*:)/.test(normalized);
 }
 
 /**
@@ -833,6 +832,9 @@ export async function buildProject({
     hasLocalPackagesDir,
   });
   for (const [spec, target] of Object.entries(resolveImports)) {
+    if (isExternalImportMapUrl(spec)) {
+      throw new Error(`External import map URL "${spec}" is not allowed in production build.`);
+    }
     if (isExternalImportMapUrl(target)) {
       throw new Error(`External import map URL "${target}" for "${spec}" is not allowed in production build.`);
     }
@@ -1233,6 +1235,9 @@ export async function buildProject({
   }
   for (const [spec, target] of Object.entries(resolveImports)) {
     if (typeof target !== 'string') continue;
+    if (isExternalImportMapUrl(spec)) {
+      throw new Error(`External import map URL "${spec}" is not allowed in production build.`);
+    }
     if (isExternalImportMapUrl(target)) {
       throw new Error(`External import map URL "${target}" for "${spec}" is not allowed in production build.`);
     }
@@ -1243,6 +1248,9 @@ export async function buildProject({
   }
   for (const [spec, target] of Object.entries(resolveImports)) {
     if (typeof target !== 'string' || target.endsWith('/')) continue;
+    if (isExternalImportMapUrl(spec)) {
+      throw new Error(`External import map URL "${spec}" is not allowed in production build.`);
+    }
     if (isExternalImportMapUrl(target)) {
       throw new Error(`External import map URL "${target}" for "${spec}" is not allowed in production build.`);
     }
@@ -1417,41 +1425,79 @@ export async function buildProject({
       }
 
       // Merge existing `<script type="importmap">` (preserving opening tag attrs like `nonce`, custom imports & scopes)
-      const existingMapTag = findImportMapTag(outputData);
+      const importMapTags = scanHtmlTags(outputData).filter(
+        (tag) =>
+          !tag.isClose &&
+          tag.name === 'script' &&
+          String(parseHtmlTagAttrs(tag.rawAttrs).type || '').trim().toLowerCase() === 'importmap',
+      );
+      const mapImportEntries = (obj) => {
+        const out = {};
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+        for (const [k, v] of Object.entries(obj)) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+          if (isExternalImportMapUrl(k)) {
+            throw new Error(`External import map URL "${k}" is not allowed in production build.`);
+          }
+          if (isExternalImportMapUrl(v)) {
+            throw new Error(`External import map URL "${v}" for "${k}" is not allowed in production build.`);
+          }
+          out[k] = typeof v === 'string' && !v.endsWith('/') ? mapRef(webPath, v) : v;
+        }
+        return out;
+      };
+      const existingMapTag = importMapTags[0] || null;
       if (existingMapTag) {
-        let mergedPayload = { imports: { ...prodImports } };
-        const existingBody = outputData.slice(existingMapTag.bodyStart, existingMapTag.bodyEnd);
-        try {
-          const parsed = JSON.parse(existingBody);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            const mapImportEntries = (obj) => {
-              const out = {};
-              if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
-              for (const [k, v] of Object.entries(obj)) {
-                if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-                out[k] = typeof v === 'string' && !v.endsWith('/') ? mapRef(webPath, v) : v;
-              }
-              return out;
-            };
-            const mergedImports = { ...mapImportEntries(parsed.imports), ...prodImports };
-            const rest = {};
-            for (const [k, v] of Object.entries(parsed)) {
-              if (k === '__proto__' || k === 'constructor' || k === 'prototype' || k === 'imports') continue;
-              if (k === 'scopes' && v && typeof v === 'object' && !Array.isArray(v)) {
-                const nextScopes = {};
-                for (const [scopeKey, scopeMap] of Object.entries(v)) {
-                  if (scopeKey === '__proto__' || scopeKey === 'constructor' || scopeKey === 'prototype') continue;
-                  nextScopes[scopeKey] = mapImportEntries(scopeMap);
+        // Also reject external/scheme URLs in any secondary `<script type="importmap">` tags
+        for (let tIdx = 1; tIdx < importMapTags.length; tIdx++) {
+          const extraTag = importMapTags[tIdx];
+          let extraParsed = null;
+          try {
+            extraParsed = JSON.parse(outputData.slice(extraTag.bodyStart, extraTag.bodyEnd));
+          } catch {
+            // Malformed secondary importmap ignored
+          }
+          if (extraParsed && typeof extraParsed === 'object' && !Array.isArray(extraParsed)) {
+            mapImportEntries(extraParsed.imports);
+            if (extraParsed.scopes && typeof extraParsed.scopes === 'object' && !Array.isArray(extraParsed.scopes)) {
+              for (const [scopeKey, scopeMap] of Object.entries(extraParsed.scopes)) {
+                if (scopeKey === '__proto__' || scopeKey === 'constructor' || scopeKey === 'prototype') continue;
+                if (isExternalImportMapUrl(scopeKey)) {
+                  throw new Error(`External import map URL "${scopeKey}" is not allowed in production build.`);
                 }
-                rest.scopes = nextScopes;
-              } else {
-                rest[k] = v;
+                mapImportEntries(scopeMap);
               }
             }
-            mergedPayload = { ...rest, imports: mergedImports };
           }
+        }
+        let mergedPayload = { imports: { ...prodImports } };
+        const existingBody = outputData.slice(existingMapTag.bodyStart, existingMapTag.bodyEnd);
+        let parsed = null;
+        try {
+          parsed = JSON.parse(existingBody);
         } catch {
           // Malformed existing importmap replaced with production imports while preserving opening tag attributes
+        }
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const mergedImports = { ...mapImportEntries(parsed.imports), ...prodImports };
+          const rest = {};
+          for (const [k, v] of Object.entries(parsed)) {
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype' || k === 'imports') continue;
+            if (k === 'scopes' && v && typeof v === 'object' && !Array.isArray(v)) {
+              const nextScopes = {};
+              for (const [scopeKey, scopeMap] of Object.entries(v)) {
+                if (scopeKey === '__proto__' || scopeKey === 'constructor' || scopeKey === 'prototype') continue;
+                if (isExternalImportMapUrl(scopeKey)) {
+                  throw new Error(`External import map URL "${scopeKey}" is not allowed in production build.`);
+                }
+                nextScopes[scopeKey] = mapImportEntries(scopeMap);
+              }
+              rest.scopes = nextScopes;
+            } else {
+              rest[k] = v;
+            }
+          }
+          mergedPayload = { ...rest, imports: mergedImports };
         }
         const replacement = `${existingMapTag.openTag}\n${serializeJsonForScript(mergedPayload)}\n  ${existingMapTag.closeTag}`;
         outputData = `${outputData.slice(0, existingMapTag.start)}${replacement}${outputData.slice(existingMapTag.end)}`;

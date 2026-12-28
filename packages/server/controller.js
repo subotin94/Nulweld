@@ -359,6 +359,22 @@ function mergeGuardMetadata(guards, meta) {
 }
 
 /**
+ * Check whether a merged metadata layer declares any RBAC constraint (`roles`, `permissions`, `anyPermissions`).
+ * @param {Record<string, any> | null | undefined} layer
+ * @returns {boolean}
+ */
+function layerDeclaresRbac(layer) {
+  if (!layer || typeof layer !== 'object') return false;
+  if (extractRbacGroups(layer, ROUTE_META_KEYS.ROLES, ROUTE_META_KEYS.ROLE_GROUPS).length > 0) return true;
+  if (extractRbacGroups(layer, ROUTE_META_KEYS.ANY_PERMISSIONS, ROUTE_META_KEYS.ANY_PERMISSION_GROUPS).length > 0) return true;
+  const perms = layer[ROUTE_META_KEYS.PERMISSIONS];
+  if (Array.isArray(perms)) {
+    return perms.some((x) => typeof x === 'string' && x.trim().length > 0);
+  }
+  return typeof perms === 'string' && perms.trim().length > 0;
+}
+
+/**
  * Merge controller-level and method-level metadata while:
  * 1. Keeping class-level and method-level RBAC constraint groups separate (AND across scopes, OR within each group)
  *    so method-level `@RequireRoles('SUPERADMIN')` inside a class-level `@RequireRoles('ADMIN')` never widens access.
@@ -663,15 +679,29 @@ export class RouteRegistry {
 
       /** @type {Record<string, any>} */
       let combinedMeta = {};
+      let hasMethodRestriction = false;
       for (const cls of ctorChain) {
         const clsLayer = classMetaLayers.get(cls);
         if (clsLayer) {
-          combinedMeta = mergeClassAndMethodMeta(combinedMeta, clsLayer);
+          let effectiveClsLayer = clsLayer;
+          if (hasMethodRestriction && clsLayer[ROUTE_META_KEYS.PUBLIC] === true) {
+            effectiveClsLayer = { ...clsLayer };
+            delete effectiveClsLayer[ROUTE_META_KEYS.PUBLIC];
+          }
+          combinedMeta = mergeClassAndMethodMeta(combinedMeta, effectiveClsLayer);
         }
         const ownMethodGuards = getOwnPipelineItems(cls, GUARDS_META, propertyKey);
         const ownMethodCustomMeta = getOwnRouteMeta(cls, propertyKey);
         if (ownMethodGuards.length > 0 || Object.keys(ownMethodCustomMeta).length > 0) {
           const methodLayer = mergeGuardMetadata(ownMethodGuards, ownMethodCustomMeta);
+          const methodRestricts =
+            methodLayer[ROUTE_META_KEYS.PUBLIC] === false ||
+            layerDeclaresRbac(methodLayer);
+          if (methodLayer[ROUTE_META_KEYS.PUBLIC] === true && !methodRestricts) {
+            hasMethodRestriction = false;
+          } else if (methodRestricts) {
+            hasMethodRestriction = true;
+          }
           combinedMeta = mergeClassAndMethodMeta(combinedMeta, methodLayer);
         }
       }

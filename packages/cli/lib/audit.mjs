@@ -134,17 +134,14 @@ function isAllowedImportSpecifier(
   isTypeOnly = false,
   workspace = null
 ) {
-  if (isExternalCdnUrl(spec)) {
+  if (spec.startsWith('node:')) {
+    return isNodeModuleFile;
+  }
+  if (isExternalOrSchemeUrl(spec)) {
     return false;
   }
   if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('/')) {
     return true;
-  }
-  if (spec.startsWith('node:')) {
-    return isNodeModuleFile;
-  }
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(spec)) {
-    return false;
   }
   if (Object.prototype.hasOwnProperty.call(importsMap, spec)) {
     return true;
@@ -1113,8 +1110,54 @@ function validateZeroDepPackageJson(fullPath, relPath, violations, { allowNulwel
   }
 }
 
-function isExternalCdnUrl(url) {
-  return typeof url === 'string' && /^(?:https?:|\/\/)/i.test(url.trim());
+const ICON_LINK_PRIMARY_RELS = new Set([
+  'icon',
+  'apple-touch-icon',
+  'apple-touch-icon-precomposed',
+  'mask-icon',
+]);
+
+const ICON_LINK_ALLOWED_RELS = new Set([
+  ...ICON_LINK_PRIMARY_RELS,
+  'shortcut',
+]);
+
+function normalizeUrlForSchemeCheck(url) {
+  if (typeof url !== 'string') return '';
+  // WHATWG URL parser strips leading/trailing C0 controls & spaces and embedded ASCII tab/CR/LF
+  return url.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '').replace(/[\t\r\n]+/g, '');
+}
+
+function isExternalOrSchemeUrl(url) {
+  if (typeof url !== 'string') return false;
+  return /^(?:\/\/|[a-zA-Z][a-zA-Z0-9+.-]*:)/.test(normalizeUrlForSchemeCheck(url));
+}
+
+function isHttpOrHttpsUrl(url) {
+  if (typeof url !== 'string') return false;
+  return /^https?:/i.test(normalizeUrlForSchemeCheck(url));
+}
+
+function isSafeDataImageUrl(url) {
+  if (typeof url !== 'string') return false;
+  return /^data:image\/[a-z0-9.+-]+(?:;\s*(?:utf-?8|base64|[a-z0-9.+-]+=[a-z0-9.+-]+))*,/i.test(
+    normalizeUrlForSchemeCheck(url),
+  );
+}
+
+function isSafeCssDataUrl(url) {
+  if (typeof url !== 'string') return false;
+  return /^data:(?:image|font)\/[a-z0-9.+-]+(?:;\s*(?:utf-?8|base64|[a-z0-9.+-]+=[a-z0-9.+-]+))*,/i.test(
+    normalizeUrlForSchemeCheck(url),
+  );
+}
+
+function isIconLinkRel(relTokens) {
+  return (
+    relTokens.length > 0 &&
+    relTokens.some((r) => ICON_LINK_PRIMARY_RELS.has(r)) &&
+    relTokens.every((r) => ICON_LINK_ALLOWED_RELS.has(r))
+  );
 }
 
 const TOKEN_ENFORCED_STYLE_PREFIXES = [
@@ -1153,27 +1196,29 @@ function auditStylesheetFile(source, relPath, violations, enforceTokensOverride 
   const posix = toPosix(relPath);
   const cleaned = stripStyleCommentsPreserveStringsAndUrls(source);
 
-  const importRe = /@import\s+(?:url\(\s*)?(['"])([^'"]+)\1/gi;
+  const importRe = /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^'")\s][^)]*))\s*\)|"([^"]*)"|'([^']*)')/gi;
   let m;
   while ((m = importRe.exec(cleaned)) !== null) {
-    if (isExternalCdnUrl(m[2])) {
+    const ref = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? '').trim();
+    if (isExternalOrSchemeUrl(ref)) {
       violations.push({
         type: 'external_cdn_asset',
         file: relPath,
-        specifier: m[2],
-        message: `External CDN @import "${m[2]}" is forbidden in ${relPath}`,
+        specifier: ref,
+        message: `Forbidden external or scheme @import "${ref}" in ${relPath}`,
       });
     }
   }
 
-  const urlRe = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
+  const urlRe = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^'")\s][^)]*))\s*\)/gi;
   while ((m = urlRe.exec(cleaned)) !== null) {
-    if (isExternalCdnUrl(m[2])) {
+    const ref = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+    if (isExternalOrSchemeUrl(ref) && !isSafeCssDataUrl(ref)) {
       violations.push({
         type: 'external_cdn_asset',
         file: relPath,
-        specifier: m[2],
-        message: `External CDN url("${m[2]}") is forbidden in ${relPath}`,
+        specifier: ref,
+        message: `Forbidden external or scheme url("${ref}") in ${relPath}`,
       });
     }
   }
@@ -1899,12 +1944,12 @@ function auditHtmlFile(html, relPath, importsMap, workspacePkgs, violations, wor
       const attrs = parseHtmlTagAttrs(tag.rawAttrs);
       const inlineBody = html.slice(tag.bodyStart, tag.bodyEnd);
 
-      if (attrs.src && isExternalCdnUrl(attrs.src)) {
+      if (attrs.src && isExternalOrSchemeUrl(attrs.src)) {
         violations.push({
           type: 'external_cdn_asset',
           file: relPath,
           specifier: attrs.src,
-          message: `External CDN <script src="${attrs.src}"> is forbidden in ${relPath}`,
+          message: `Forbidden external or scheme <script src="${attrs.src}"> in ${relPath}`,
         });
       }
 
@@ -1914,21 +1959,39 @@ function auditHtmlFile(html, relPath, importsMap, workspacePkgs, violations, wor
         try {
           const parsed = JSON.parse(inlineBody);
           const checkMap = (mapObj) => {
-            if (!mapObj || typeof mapObj !== 'object') return;
-            for (const target of Object.values(mapObj)) {
-              if (isExternalCdnUrl(target)) {
+            if (!mapObj || typeof mapObj !== 'object' || Array.isArray(mapObj)) return;
+            for (const [specKey, target] of Object.entries(mapObj)) {
+              if (specKey === '__proto__' || specKey === 'constructor' || specKey === 'prototype') continue;
+              if (isExternalOrSchemeUrl(specKey)) {
+                violations.push({
+                  type: 'external_importmap_url',
+                  file: relPath,
+                  specifier: specKey,
+                  message: `Forbidden external or scheme importmap key "${specKey}" in ${relPath}`,
+                });
+              }
+              if (isExternalOrSchemeUrl(target)) {
                 violations.push({
                   type: 'external_importmap_url',
                   file: relPath,
                   specifier: target,
-                  message: `External CDN importmap URL "${target}" is forbidden in ${relPath}`,
+                  message: `Forbidden external or scheme importmap URL "${target}" in ${relPath}`,
                 });
               }
             }
           };
           checkMap(parsed?.imports);
-          if (parsed?.scopes && typeof parsed.scopes === 'object') {
-            for (const scopeMap of Object.values(parsed.scopes)) {
+          if (parsed?.scopes && typeof parsed.scopes === 'object' && !Array.isArray(parsed.scopes)) {
+            for (const [scopeKey, scopeMap] of Object.entries(parsed.scopes)) {
+              if (scopeKey === '__proto__' || scopeKey === 'constructor' || scopeKey === 'prototype') continue;
+              if (isExternalOrSchemeUrl(scopeKey)) {
+                violations.push({
+                  type: 'external_importmap_url',
+                  file: relPath,
+                  specifier: scopeKey,
+                  message: `Forbidden external or scheme importmap scope "${scopeKey}" in ${relPath}`,
+                });
+              }
               checkMap(scopeMap);
             }
           }
@@ -1970,18 +2033,19 @@ function auditHtmlFile(html, relPath, importsMap, workspacePkgs, violations, wor
       continue;
     }
 
-    // 2. Audit all <link> tags for external CDN hrefs
+    // 2. Audit all <link> tags for external CDN or forbidden scheme hrefs
     if (tag.name === 'link') {
       const attrs = parseHtmlTagAttrs(tag.rawAttrs);
-      if (!attrs.href || !isExternalCdnUrl(attrs.href)) continue;
+      if (!attrs.href || !isExternalOrSchemeUrl(attrs.href)) continue;
       const relTokens = (attrs.rel || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
       const isNonResource = relTokens.length > 0 && relTokens.every((r) => NON_RESOURCE_LINK_RELS.has(r));
-      if (isNonResource) continue;
+      if (isNonResource && isHttpOrHttpsUrl(attrs.href)) continue;
+      if (isIconLinkRel(relTokens) && isSafeDataImageUrl(attrs.href)) continue;
       violations.push({
         type: 'external_cdn_asset',
         file: relPath,
         specifier: attrs.href,
-        message: `External CDN <link href="${attrs.href}"> is forbidden in ${relPath}`,
+        message: `Forbidden external or scheme <link href="${attrs.href}"> in ${relPath}`,
       });
     }
   }
@@ -2185,15 +2249,26 @@ export function auditProject({
     if (cfg.imports && typeof cfg.imports === 'object' && !Array.isArray(cfg.imports)) {
       for (const [specKey, target] of Object.entries(cfg.imports)) {
         if (specKey === '__proto__' || specKey === 'constructor' || specKey === 'prototype') continue;
-        if (isExternalCdnUrl(target)) {
+        let rejected = false;
+        if (isExternalOrSchemeUrl(specKey)) {
+          violations.push({
+            type: 'external_importmap_url',
+            file: cfgRel,
+            specifier: specKey,
+            message: `Forbidden external or scheme importmap key "${specKey}" in ${cfgRel}`,
+          });
+          rejected = true;
+        }
+        if (isExternalOrSchemeUrl(target)) {
           violations.push({
             type: 'external_importmap_url',
             file: cfgRel,
             specifier: target,
-            message: `External CDN importmap URL "${target}" for "${specKey}" is forbidden in ${cfgRel}`,
+            message: `Forbidden external or scheme importmap URL "${target}" for "${specKey}" in ${cfgRel}`,
           });
-          continue;
+          rejected = true;
         }
+        if (rejected) continue;
         if (populateImportsMap) {
           importsMap[specKey] = target;
         }
@@ -2202,22 +2277,32 @@ export function auditProject({
 
     if (cfg.scopes && typeof cfg.scopes === 'object' && !Array.isArray(cfg.scopes)) {
       for (const [scopeKey, scopeMap] of Object.entries(cfg.scopes)) {
-        if (isExternalCdnUrl(scopeKey)) {
+        if (scopeKey === '__proto__' || scopeKey === 'constructor' || scopeKey === 'prototype') continue;
+        if (isExternalOrSchemeUrl(scopeKey)) {
           violations.push({
             type: 'external_importmap_url',
             file: cfgRel,
             specifier: scopeKey,
-            message: `External CDN importmap scope "${scopeKey}" is forbidden in ${cfgRel}`,
+            message: `Forbidden external or scheme importmap scope "${scopeKey}" in ${cfgRel}`,
           });
         }
         if (!scopeMap || typeof scopeMap !== 'object' || Array.isArray(scopeMap)) continue;
         for (const [specKey, target] of Object.entries(scopeMap)) {
-          if (isExternalCdnUrl(target)) {
+          if (specKey === '__proto__' || specKey === 'constructor' || specKey === 'prototype') continue;
+          if (isExternalOrSchemeUrl(specKey)) {
+            violations.push({
+              type: 'external_importmap_url',
+              file: cfgRel,
+              specifier: specKey,
+              message: `Forbidden external or scheme scoped importmap key "${specKey}" in ${cfgRel}`,
+            });
+          }
+          if (isExternalOrSchemeUrl(target)) {
             violations.push({
               type: 'external_importmap_url',
               file: cfgRel,
               specifier: target,
-              message: `External CDN scoped importmap URL "${target}" for "${specKey}" is forbidden in ${cfgRel}`,
+              message: `Forbidden external or scheme scoped importmap URL "${target}" for "${specKey}" in ${cfgRel}`,
             });
           }
         }

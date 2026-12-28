@@ -638,4 +638,167 @@ describe('renderToString — SSR & XSS security', () => {
       '<select><script>if (a < b) { const s = "<\\/script>"; }</script></select>',
     );
   });
+
+  it('H-1 (foreign-content breakout): escapes descendants & following siblings after any HTML5 §13.2.6.5 breakout tag or <font color|face|size> in SVG/MathML', () => {
+    const payload = '</title><img src=x onerror=alert(1)>';
+    const voidBreakouts = new Set(['br', 'embed', 'hr', 'img', 'meta']);
+    const allBreakoutTags = [
+      'b', 'big', 'blockquote', 'body', 'br', 'center', 'code', 'dd', 'div', 'dl',
+      'dt', 'em', 'embed', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'hr', 'i',
+      'img', 'li', 'listing', 'menu', 'meta', 'nobr', 'ol', 'p', 'pre', 'ruby', 's',
+      'small', 'span', 'strong', 'strike', 'sub', 'sup', 'table', 'tt', 'u', 'ul',
+      'var',
+    ];
+    assert.equal(allBreakoutTags.length, 44);
+
+    for (const tag of allBreakoutTags) {
+      // 1. Preceding sibling inside <svg> before <title><style> (covers all 44 including void tags)
+      const siblingOut = renderToString(
+        h('svg', null, h(tag, null), h('title', null, h('style', null, payload))),
+      );
+      assert.ok(!siblingOut.includes('<img src=x'), `sibling <svg><${tag}><title><style> must escape: ${siblingOut}`);
+      assert.ok(siblingOut.includes('&lt;/title&gt;&lt;img src=x onerror=alert(1)&gt;'));
+
+      // 2. Ancestor breakout tag inside <svg> wrapping <title><style> (non-void tags)
+      if (!voidBreakouts.has(tag)) {
+        const ancestorOut = renderToString(
+          h('svg', null, h(tag, null, h('title', null, h('style', null, payload)))),
+        );
+        assert.ok(!ancestorOut.includes('<img src=x'), `ancestor <svg><${tag}><title><style> must escape: ${ancestorOut}`);
+        assert.ok(ancestorOut.includes('&lt;/title&gt;&lt;img src=x onerror=alert(1)&gt;'));
+      }
+    }
+
+    // 3. Nested-sibling, Fragment/Component, fragment-parsing parity (<svg><p><style>), and <math> -> <svg> chains
+    const chainCases = [
+      h('svg', null, h('g', null, h('p', null)), h('title', null, h('style', null, payload))),
+      h('svg', null, h('g', null, h('div', null)), h('desc', null, h('script', null, '</desc><img src=x onerror=alert(1)>'))),
+      h('svg', null, h('p', null, h('style', null, '<img src=x onerror=alert(1)>'))),
+      h('svg', null, h('p', null), h('style', null, '<img src=x onerror=alert(1)>')),
+      h('svg', null, h('P', null), h('TITLE', null, h('STYLE', null, payload))),
+      h('svg', null, h(Fragment, null, h('p', null)), h('title', null, h('style', null, payload))),
+      h('svg', null, h(() => h('span', null)), h('title', null, h('style', null, payload))),
+      // <font> with own non-nullish/non-false color/face/size (case-insensitive)
+      h('svg', null, h('font', { color: 'red' }, h('title', null, h('style', null, payload)))),
+      h('svg', null, h('font', { face: 'serif' }), h('title', null, h('style', null, payload))),
+      h('svg', null, h('font', { SIZE: 0 }), h('title', null, h('style', null, payload))),
+      h('svg', null, h('font', { Color: '' }), h('title', null, h('style', null, payload))),
+      h('svg', null, h('font', { color: true }), h('title', null, h('style', null, payload))),
+      h('svg', null, h('g', null, h('font', { color: 'red' })), h('title', null, h('style', null, payload))),
+      // <math><annotation-xml><svg><p><title><style> and <math><mi><svg><p><title><style>
+      h('math', null, h('annotation-xml', null, h('svg', null, h('p', null, h('title', null, h('style', null, payload)))))),
+      h('math', null, h('annotation-xml', null, h('svg', null, h('p', null), h('title', null, h('style', null, payload))))),
+      h('math', null, h('annotation-xml', null, h('svg', null, h('p', null))), h('mi', null, h('style', null, '<img src=x onerror=alert(1)>'))),
+      h('math', null, h('annotation-xml', null, h('p', null)), h('mi', null, h('style', null, '<img src=x onerror=alert(1)>'))),
+      h('math', null, h('p', null), h('annotation-xml', { encoding: 'text/html' }, h('style', null, '<img src=x onerror=alert(1)>'))),
+      h('math', null, h('mi', null, h('svg', null, h('p', null, h('title', null, h('style', null, payload)))))),
+      h('math', null, h('mi', null, h('svg', null, h('p', null), h('title', null, h('style', null, payload))))),
+    ];
+
+    for (const vnode of chainCases) {
+      const out = renderToString(vnode);
+      assert.ok(!out.includes('<img src=x'), `foreign-content breakout chain must escape raw HTML tags: ${out}`);
+      assert.ok(out.includes('&lt;img src=x onerror=alert(1)&gt;'), `expected escaped img payload in: ${out}`);
+    }
+
+    // 4. Spec-valid non-breakout SVG/MathML integration points still emit raw <style> with </style neutralization
+    const inheritedColorProps = Object.create({ color: 'red' });
+    inheritedColorProps.id = 'safe-font';
+    assert.equal(
+      renderToString(h('svg', null, h('title', null, h('style', null, '.a > .b { content: "</style>"; }')))),
+      '<svg><title><style>.a > .b { content: "<\\/style>"; }</style></title></svg>',
+    );
+    assert.equal(
+      renderToString(h('svg', null, h('font', { id: 'ok', color: false, face: null, size: undefined }), h('title', null, h('style', null, '.a > .b { content: "</style>"; }')))),
+      '<svg><font id="ok"></font><title><style>.a > .b { content: "<\\/style>"; }</style></title></svg>',
+    );
+    assert.equal(
+      renderToString(h('svg', null, h('font', inheritedColorProps), h('title', null, h('style', null, '.a > .b { content: "</style>"; }')))),
+      '<svg><font id="safe-font"></font><title><style>.a > .b { content: "<\\/style>"; }</style></title></svg>',
+    );
+    // <p> inside <svg><title> (an HTML integration point) does NOT poison sibling <desc> outside </title>
+    assert.equal(
+      renderToString(h('svg', null, h('title', null, h('p', null, 'ok')), h('desc', null, h('style', null, '.a > .b { content: "</style>"; }')))),
+      '<svg><title><p>ok</p></title><desc><style>.a > .b { content: "<\\/style>"; }</style></desc></svg>',
+    );
+  });
+
+  it('H-2 (<select> breakout & nested containers): escapes <script>/<style> across nested <select>, <template>, <svg>, <math>, <style>, and <select>-popping tags', () => {
+    const imgPayload = '<img src=x onerror=alert(1)>';
+    const styleBreakoutPayload = '</style><img src=x onerror=alert(1)>';
+    const selectBreakoutTags = [
+      'select', 'input', 'keygen', 'textarea',
+      'caption', 'table', 'tbody', 'tfoot', 'thead', 'tr', 'td', 'th',
+    ];
+    const voidSelectBreakouts = new Set(['input']);
+
+    for (const tag of selectBreakoutTags) {
+      // Preceding sibling breakout tag inside <select> poisons following <svg><script> AND direct <script>
+      const sibSvg = renderToString(
+        h('select', null, h(tag, null), h('svg', null, h('script', null, imgPayload))),
+      );
+      assert.ok(!sibSvg.includes('<img src=x'), `<select><${tag}><svg><script> must escape: ${sibSvg}`);
+      assert.ok(sibSvg.includes('&lt;img src=x onerror=alert(1)&gt;'));
+
+      const sibScript = renderToString(
+        h('select', null, h(tag, null), h('script', null, imgPayload)),
+      );
+      assert.ok(!sibScript.includes('<img src=x'), `<select><${tag}><script> must escape: ${sibScript}`);
+      assert.ok(sibScript.includes('&lt;img src=x onerror=alert(1)&gt;'));
+
+      if (!voidSelectBreakouts.has(tag)) {
+        const ancSvg = renderToString(
+          h('select', null, h(tag, null, h('svg', null, h('script', null, imgPayload)))),
+        );
+        assert.ok(!ancSvg.includes('<img src=x'), `<select><${tag}><svg><script> ancestor must escape: ${ancSvg}`);
+        assert.ok(ancSvg.includes('&lt;img src=x onerror=alert(1)&gt;'));
+      }
+    }
+
+    const selectXssCases = [
+      h('select', null, h('select', null, h('svg', null, h('script', null, imgPayload)))),
+      h('select', null, h('select', null, h('style', null, h('script', null, styleBreakoutPayload)))),
+      h('select', null, h('input', null), h('svg', null, h('script', null, imgPayload))),
+      h('select', null, h('textarea', null), h('svg', null, h('script', null, imgPayload))),
+      h('select', null, h('template', null, h('svg', null, h('script', null, imgPayload)))),
+      h('select', null, h('svg', null, h('script', null, imgPayload))),
+      h('select', null, h('svg', null, h('foreignObject', null, h('style', null, '</select><img src=x onerror=alert(1)>')))),
+      h('select', null, h('math', null, h('script', null, imgPayload))),
+      h('select', null, h('math', null, h('mi', null, h('style', null, '</select><img src=x onerror=alert(1)>')))),
+      h('select', null, h('style', null, h('script', null, styleBreakoutPayload))),
+      h('select', null, h('option', null, h('input', null)), h('script', null, imgPayload)),
+      h('table', null, h('tr', null, h('td', null, h('select', null, h('td', null, h('svg', null, h('script', null, imgPayload))))))),
+      h('math', null, h('mi', null, h('select', null, h('input', null), h('svg', null, h('script', null, imgPayload))))),
+    ];
+
+    for (const vnode of selectXssCases) {
+      const out = renderToString(vnode);
+      assert.ok(!out.includes('<img src=x'), `<select> parser-differential payload must escape: ${out}`);
+      assert.ok(out.includes('&lt;img src=x onerror=alert(1)&gt;'), `expected escaped img payload in: ${out}`);
+    }
+
+    // Spec-valid <select><option>...</option><script>...</script></select> continues to emit raw script text
+    assert.equal(
+      renderToString(
+        h(
+          'select',
+          null,
+          h('option', { value: 'a' }, 'A'),
+          h('script', null, 'if (a < b) { const s = "</script>"; }'),
+        ),
+      ),
+      '<select><option value="a">A</option><script>if (a < b) { const s = "<\\/script>"; }</script></select>',
+    );
+    assert.equal(
+      renderToString(
+        h(
+          'select',
+          null,
+          h('optgroup', { label: 'G' }, h('option', null, 'A')),
+          h('script', null, 'if (a < b) { ok(); }'),
+        ),
+      ),
+      '<select><optgroup label="G"><option>A</option></optgroup><script>if (a < b) { ok(); }</script></select>',
+    );
+  });
 });

@@ -3619,6 +3619,12 @@ export class ClassObjectSchema extends ObjectSchema {
     const nextPartialProps = this._partialProps ? new Set(this._partialProps) : null;
     /** @type {Set<string> | null} */
     const nextRequiredProps = this._requiredProps ? new Set(this._requiredProps) : null;
+    /** @type {Map<string, string>} */
+    const aliasToDtoProp = new Map();
+    for (const p of resolved.propertyNames) {
+      const alias = resolved.properties[p]?.exposeName;
+      if (alias) aliasToDtoProp.set(alias, p);
+    }
     /** @type {Record<string, BaseSchema<any, any>>} */
     const nextShape = { ...this.shape };
     /** @type {Record<string, BaseSchema<any, any>>} */
@@ -3629,10 +3635,16 @@ export class ClassObjectSchema extends ObjectSchema {
       }
       defineSafeProperty(nextShape, key, extraShape[key]);
       defineSafeProperty(nextExtra, key, extraShape[key]);
-      // Overridden DTO keys are validated via `extraShape` instead of the base DTO rule
+      // Overridden DTO keys (by property name or `@Expose({ name })` alias) are validated via `extraShape` instead of the base DTO rule
+      const mappedDtoProp = aliasToDtoProp.get(key);
       currentDtoProps.delete(key);
       nextPartialProps?.delete(key);
       nextRequiredProps?.delete(key);
+      if (mappedDtoProp) {
+        currentDtoProps.delete(mappedDtoProp);
+        nextPartialProps?.delete(mappedDtoProp);
+        nextRequiredProps?.delete(mappedDtoProp);
+      }
     }
     return this._derive(nextShape, {
       allowedDtoProps: currentDtoProps,

@@ -9,6 +9,7 @@ import {
   cx,
   unwrap,
   toChildren,
+  toRenderableChildren,
   createUiId,
   cloneVNodeWithProps,
   computeFixedOverlayStyle,
@@ -174,7 +175,10 @@ export class NcMenu extends Component {
         !el.disabled &&
         el.getAttribute('aria-disabled') !== 'true',
     )[0];
-    const target = focusable || wrap.firstChild || wrap;
+    const firstChild = wrap.firstChild;
+    const target =
+      focusable ||
+      (firstChild && typeof firstChild.focus === 'function' ? firstChild : wrap);
     if (target && typeof target.focus === 'function') {
       target.focus();
     }
@@ -372,7 +376,10 @@ export class NcMenu extends Component {
 
     const resolvedMinWidth = sanitizeCssLength(minWidth, { allowZero: true }) ?? '160px';
 
-    const triggerIsVNode = Boolean(trigger && typeof trigger === 'object' && trigger.type);
+    const triggerIsVNode = Boolean(
+      trigger && typeof trigger === 'object' && (typeof trigger.type === 'string' || typeof trigger.type === 'function'),
+    );
+    const fallbackTriggerChildren = !triggerIsVNode ? toRenderableChildren(trigger) : [];
     const renderedTrigger = triggerIsVNode
       ? cloneVNodeWithProps(trigger, {
           'aria-haspopup': 'menu',
@@ -380,7 +387,21 @@ export class NcMenu extends Component {
           'aria-controls': isOpen ? menuPanelId : undefined,
           ...(isDisabled ? { disabled: true, 'aria-disabled': 'true' } : {}),
         })
-      : trigger;
+      : fallbackTriggerChildren.length > 0
+        ? h(
+            'button',
+            {
+              type: 'button',
+              class: 'nc-menu-trigger-btn',
+              disabled: isDisabled,
+              'aria-disabled': isDisabled ? 'true' : undefined,
+              'aria-haspopup': 'menu',
+              'aria-expanded': isOpen ? 'true' : 'false',
+              'aria-controls': isOpen ? menuPanelId : undefined,
+            },
+            ...fallbackTriggerChildren,
+          )
+        : null;
 
     const resolvedItems = unwrap(items);
     const itemNodes = Array.isArray(resolvedItems)
@@ -426,13 +447,6 @@ export class NcMenu extends Component {
           {
             ref: this.triggerWrapRef,
             class: 'nc-menu-trigger',
-            ...(triggerIsVNode
-              ? {}
-              : {
-                  'aria-haspopup': 'menu',
-                  'aria-expanded': isOpen ? 'true' : 'false',
-                  'aria-controls': isOpen ? menuPanelId : undefined,
-                }),
             onClick: handleTriggerClick,
             onKeyDown: (/** @type {any} */ e) => {
               if (isDisabledTarget(e)) return;

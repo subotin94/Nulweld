@@ -69,7 +69,7 @@ export function resolveHomeHead(siteUrl?: string): HeadInput {
         name: 'Nulweld',
         applicationCategory: 'DeveloperApplication',
         operatingSystem: 'Cross-platform (Node.js 24+, Modern Browsers)',
-        softwareVersion: '0.1.1',
+        softwareVersion: '0.1.3',
         license: 'https://opensource.org/licenses/MIT',
         url: homeUrl,
         codeRepository: GITHUB_REPO_URL,

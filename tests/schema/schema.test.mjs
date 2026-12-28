@@ -1221,5 +1221,122 @@ describe('@nulweld/schema — Regression Tests (Verifier Audit Fixes)', () => {
     assert.match(body, /superRefine\([\s\S]*?\):\s*SuperRefineSchema<T,\s*Record<string,\s*unknown>>/);
     assert.match(body, /pipe<NextOutput>\([\s\S]*?\):\s*PipelineSchema<NextOutput,\s*Record<string,\s*unknown>>/);
   });
+
+  it('[M-4][L-4][L-5] scans unknown/any/passthrough arrays & TypedArrays safely, implements IntersectionSchema isOptional/isNullable, and declares ClassObjectSchema constructor', () => {
+    // 1. [M-4] s.unknown() & s.any() reject prototype-pollution keys recursively across objects, arrays, Map, Set, and TypedArrays
+    const pollutedObj = JSON.parse('{"nested":{"__proto__":{"polluted":true}}}');
+    const pollutedArrElem = [JSON.parse('{"constructor":{"prototype":{"polluted":true}}}')];
+    const pollutedArrOwn = [1, 2];
+    Object.defineProperty(pollutedArrOwn, '__proto__', { value: { polluted: true }, enumerable: true });
+    const pollutedSparseArr = [];
+    pollutedSparseArr[1_000_000] = JSON.parse('{"prototype":{"polluted":true}}');
+    const pollutedArrExtraProp = [1];
+    pollutedArrExtraProp.meta = JSON.parse('{"__proto__":{"polluted":true}}');
+    const pollutedMap = new Map([['k', JSON.parse('{"__proto__":{"polluted":true}}')]]);
+    const pollutedSet = new Set([JSON.parse('{"constructor":{"x":1}}')]);
+    const pollutedTyped = new Uint8Array(16);
+    Object.defineProperty(pollutedTyped, '__proto__', { value: { polluted: true }, enumerable: false });
+
+    for (const schema of [s.unknown(), s.any()]) {
+      for (const bad of [
+        pollutedObj,
+        pollutedArrElem,
+        pollutedArrOwn,
+        pollutedSparseArr,
+        pollutedArrExtraProp,
+        pollutedMap,
+        pollutedSet,
+        pollutedTyped,
+      ]) {
+        const res = schema.safeParse(bad);
+        assert.equal(res.ok, false, `Expected ${schema.kind} to reject forbidden key payload`);
+        assert.equal(res.issues[0].code, 'forbidden_key');
+      }
+    }
+
+    // ObjectSchema.passthrough() catches own forbidden keys on arrays, sparse arrays, and non-index array props
+    const passSchema = s.object({ id: s.number() }).passthrough();
+    for (const badExtra of [pollutedArrOwn, pollutedSparseArr, pollutedArrExtraProp, pollutedTyped]) {
+      const res = passSchema.safeParse({ id: 1, extra: badExtra });
+      assert.equal(res.ok, false);
+      assert.equal(res.issues[0].code, 'forbidden_key');
+    }
+
+    // isRecordObject excludes TypedArrays / ArrayBuffer so s.object({}) rejects binary buffers cleanly
+    assert.equal(s.object({}).safeParse(new Uint8Array(4)).ok, false);
+    assert.equal(s.object({}).safeParse(new ArrayBuffer(4)).ok, false);
+    assert.equal(s.object({}).safeParse(new DataView(new ArrayBuffer(4))).ok, false);
+
+    // Large TypedArray / ArrayBuffer scans in O(1) without iterating byte indices
+    const bigBytes = new Uint8Array(2 * 1024 * 1024);
+    const t0 = performance.now();
+    assert.equal(s.unknown().safeParse(bigBytes).ok, true);
+    assert.equal(s.any().safeParse(bigBytes).ok, true);
+    assert.equal(passSchema.safeParse({ id: 1, bin: bigBytes, raw: new ArrayBuffer(1024) }).ok, true);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 150, `Expected O(1) TypedArray scan (<150ms), took ${elapsedMs.toFixed(1)}ms`);
+
+    // Cycle-safe scanning: clean cyclic objects pass; cyclic objects with forbidden keys fail cleanly
+    const cleanCycle = { ok: 1 };
+    cleanCycle.self = cleanCycle;
+    assert.equal(s.unknown().parse(cleanCycle), cleanCycle);
+    assert.equal(s.any().parse(cleanCycle), cleanCycle);
+    assert.equal(passSchema.parse({ id: 1, cyc: cleanCycle }).cyc, cleanCycle);
+
+    const dirtyCycle = { ok: 1, bad: JSON.parse('{"__proto__":{"polluted":true}}') };
+    dirtyCycle.self = dirtyCycle;
+    const dirtyCycRes = s.unknown().safeParse(dirtyCycle);
+    assert.equal(dirtyCycRes.ok, false);
+    assert.equal(dirtyCycRes.issues[0].code, 'forbidden_key');
+
+    // Depth bound (> 64) and node bound (> 10,000 objects) fail cleanly with max_depth
+    const deepChain = {};
+    let cur = deepChain;
+    for (let i = 0; i < 70; i++) {
+      cur.next = {};
+      cur = cur.next;
+    }
+    const deepRes = s.unknown().safeParse(deepChain);
+    assert.equal(deepRes.ok, false);
+    assert.equal(deepRes.issues[0].code, 'max_depth');
+
+    const hugeWide = Array.from({ length: 10_050 }, () => ({}));
+    const wideRes = s.unknown().safeParse(hugeWide);
+    assert.equal(wideRes.ok, false);
+    assert.equal(wideRes.issues[0].code, 'max_depth');
+
+    // 2. [L-4] IntersectionSchema overrides isOptional() and isNullable() and uses them in _describe()
+    const bothOpt = s.intersection(s.string().optional(), s.string().optional());
+    assert.equal(bothOpt.isOptional(), true);
+    assert.equal(bothOpt.isNullable(), false);
+    assert.equal(bothOpt.describeSchema().optional, true);
+    assert.equal(bothOpt.describeSchema().nullable, false);
+
+    const oneOpt = s.intersection(s.string().optional(), s.string());
+    assert.equal(oneOpt.isOptional(), false);
+    assert.equal(oneOpt.describeSchema().optional, false);
+
+    const bothNull = s.intersection(s.string().nullable(), s.string().nullable());
+    assert.equal(bothNull.isNullable(), true);
+    assert.equal(bothNull.isOptional(), false);
+    assert.equal(bothNull.describeSchema().nullable, true);
+
+    const oneNull = s.intersection(s.string().nullable(), s.string());
+    assert.equal(oneNull.isNullable(), false);
+    assert.equal(oneNull.describeSchema().nullable, false);
+
+    // ObjectSchema required fields reflect IntersectionSchema.isOptional()
+    const wrappedObj = s.object({ optInter: bothOpt, reqInter: oneOpt });
+    assert.deepEqual(wrappedObj.toJsonSchema().required, ['reqInter']);
+
+    // 3. [L-5] packages/schema/index.d.ts declares ClassObjectSchema constructor
+    const dtsSource = readFileSync(new URL('../../packages/schema/index.d.ts', import.meta.url), 'utf8');
+    const classBlock = dtsSource.match(/export class ClassObjectSchema<[\s\S]*?\n\}/);
+    assert.ok(classBlock, 'Expected ClassObjectSchema declaration in packages/schema/index.d.ts');
+    assert.match(
+      classBlock[0],
+      /constructor\(dtoClass:\s*new\s*\(\.\.\.args:\s*any\[\]\)\s*=>\s*T,\s*shape:\s*ObjectShape,\s*opts\?:\s*Record<string,\s*unknown>\);/,
+    );
+  });
 });
 

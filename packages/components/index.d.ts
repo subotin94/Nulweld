@@ -203,6 +203,7 @@ export interface NcAlertProps extends NcBaseProps {
   status?: NcAlertStatus;
   variant?: 'subtle' | 'filled' | 'outline';
   title?: VNodeChild;
+  role?: string;
   closable?: boolean;
   dismissible?: boolean;
   dismissAriaLabel?: string;
@@ -354,6 +355,9 @@ export interface NcSelectProps extends NcBaseProps {
   required?: boolean;
   onChange?: (value: any, event?: Event) => void;
   onSearch?: (query: string) => void;
+  onClick?: (event: MouseEvent) => void;
+  onFocus?: (event: FocusEvent) => void;
+  onBlur?: (event: FocusEvent) => void;
   children?: any;
   [key: string]: any;
 }

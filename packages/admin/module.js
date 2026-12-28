@@ -87,7 +87,7 @@ export const AdminModule = {
     const normalizedOptions = {
       path: normalizePath(options.path || '/admin'),
       title: String(options.title || 'Nulweld Admin'),
-      authGuard: options.authGuard,
+      authGuard: Array.isArray(options.authGuard) ? Object.freeze([...options.authGuard]) : options.authGuard,
       allowUnauthenticatedDevOnly: Boolean(options.allowUnauthenticatedDevOnly),
       protectUi: Boolean(options.protectUi),
       resources: Array.isArray(options.resources) ? [...options.resources] : [],

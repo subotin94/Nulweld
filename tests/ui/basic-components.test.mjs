@@ -479,4 +479,30 @@ describe('@nulweld/components/basic-components — Nulweld Components DOM & inte
     assert.equal(chipSpaceNotPrevented, false);
     assert.equal(clicks, 2);
   });
+
+  it('NcAlert uses role="status" for info/success, role="alert" for warning/danger, and honors explicit role override without duplication (L-14)', () => {
+    const defaultSsr = renderToString(h(NcAlert, null, 'Default info'));
+    assert.match(defaultSsr, /<nc-alert><div class="nc-alert nc-alert-info nc-alert-subtle" role="status">/);
+
+    const infoSsr = renderToString(h(NcAlert, { status: 'info' }, 'Heads up'));
+    assert.match(infoSsr, /<nc-alert><div class="nc-alert nc-alert-info nc-alert-subtle" role="status">/);
+
+    const successSsr = renderToString(h(NcAlert, { status: 'success' }, 'Saved'));
+    assert.match(successSsr, /<nc-alert><div class="nc-alert nc-alert-success nc-alert-subtle" role="status">/);
+
+    const warningSsr = renderToString(h(NcAlert, { status: 'warning' }, 'Watch out'));
+    assert.match(warningSsr, /<nc-alert><div class="nc-alert nc-alert-warning nc-alert-subtle" role="alert">/);
+
+    const dangerSsr = renderToString(h(NcAlert, { status: 'danger' }, 'Failed'));
+    assert.match(dangerSsr, /<nc-alert><div class="nc-alert nc-alert-danger nc-alert-subtle" role="alert">/);
+
+    // Explicit role override is applied to inner .nc-alert only (no duplicate role on outer <nc-alert>)
+    const overrideInfoSsr = renderToString(h(NcAlert, { status: 'info', role: 'alert' }, 'Urgent info'));
+    assert.match(overrideInfoSsr, /<nc-alert><div class="nc-alert nc-alert-info nc-alert-subtle" role="alert">/);
+    assert.doesNotMatch(overrideInfoSsr, /<nc-alert\b[^>]*role=/);
+
+    const overrideDangerSsr = renderToString(h(NcAlert, { status: 'danger', role: 'status' }, 'Polite error'));
+    assert.match(overrideDangerSsr, /<nc-alert><div class="nc-alert nc-alert-danger nc-alert-subtle" role="status">/);
+    assert.doesNotMatch(overrideDangerSsr, /<nc-alert\b[^>]*role=/);
+  });
 });

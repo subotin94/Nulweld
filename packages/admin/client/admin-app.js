@@ -1042,13 +1042,16 @@ export function mountAdminApp(rootEl, config) {
             if (disposed || relController?.signal?.aborted || !state.drawer) return;
             const targetResMeta = (state.meta?.resources || []).find((r) => r.slug === col.relation.targetSlug);
             const targetPk = targetResMeta?.primaryKey || (relRes.items?.[0] ? Object.keys(relRes.items[0])[0] : 'id');
-            const displayField = col.relation.targetDisplayField || targetResMeta?.displayField || targetPk;
+            const targetValueKey = col.relation.targetReferencedColumn || targetPk;
+            const displayField = col.relation.targetDisplayField || targetResMeta?.displayField || targetValueKey;
             const currentSelected = dirtyFields.has(col.name) ? formValues[col.name] : initialVal;
             const hasCurrentSelected =
               currentSelected !== null && currentSelected !== undefined && currentSelected !== '';
-            const relItems = relRes.items || [];
+            const relItems = (relRes.items || []).filter(
+              (item) => item[targetValueKey] !== null && item[targetValueKey] !== undefined
+            );
             const foundCurrent =
-              hasCurrentSelected && relItems.some((item) => String(item[targetPk]) === String(currentSelected));
+              hasCurrentSelected && relItems.some((item) => String(item[targetValueKey]) === String(currentSelected));
             const preservedLabel =
               hasCurrentSelected && !foundCurrent
                 ? (lookupRelationLabel(state.drawer?.relationLabels, col.name, currentSelected)?.label ||
@@ -1067,12 +1070,12 @@ export function mountAdminApp(rootEl, config) {
               el('option', { value: '', textContent: col.nullable ? '— None —' : `Select ${col.relation.targetLabel || col.name}…` }),
               ...(preservedOption ? [preservedOption] : []),
               ...relItems.map((item) => {
-                const pkVal = item[targetPk];
-                const text = item[displayField] !== undefined ? String(item[displayField]) : String(pkVal);
+                const optionVal = item[targetValueKey];
+                const text = item[displayField] !== undefined ? String(item[displayField]) : String(optionVal);
                 return el('option', {
-                  value: String(pkVal),
+                  value: String(optionVal),
                   textContent: text,
-                  selected: String(pkVal) === String(currentSelected ?? ''),
+                  selected: String(optionVal) === String(currentSelected ?? ''),
                 });
               })
             );

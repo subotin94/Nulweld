@@ -126,12 +126,29 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Upgrade npm CLI for OIDC Trusted Publishing (>= 11.5.1)
+      - name: Ensure npm CLI supports OIDC Trusted Publishing (>= 11.5.1)
         run: |
           set -euo pipefail
-          npm install -g npm@latest
+          MIN_NPM_VERSION="11.5.1"
+          CURRENT_NPM_VERSION="$(npm -v)"
           echo "Node version: $(node -v)"
-          echo "npm version : $(npm -v)"
+          echo "Bundled npm : ${CURRENT_NPM_VERSION}"
+          if node -e '
+            const raw = String(process.argv[1] || "").trim();
+            const [core, pre] = raw.split("-", 2);
+            const cur = core.split(".").map((n) => Number.parseInt(n, 10) || 0);
+            const min = String(process.argv[2] || "").trim().split(".").map((n) => Number.parseInt(n, 10) || 0);
+            for (let i = 0; i < 3; i++) {
+              if ((cur[i] || 0) !== (min[i] || 0)) process.exit((cur[i] || 0) > (min[i] || 0) ? 0 : 1);
+            }
+            process.exit(pre ? 1 : 0);
+          ' "$CURRENT_NPM_VERSION" "$MIN_NPM_VERSION"; then
+            echo "Bundled npm ${CURRENT_NPM_VERSION} already satisfies >= ${MIN_NPM_VERSION}; skipping global npm install."
+          else
+            echo "Upgrading npm from ${CURRENT_NPM_VERSION} to pinned npm@${MIN_NPM_VERSION} (--ignore-scripts)..."
+            npm install -g --ignore-scripts "npm@${MIN_NPM_VERSION}"
+            echo "npm version : $(npm -v)"
+          fi
 
       - name: Publish packages in topological order with Sigstore provenance
         env:

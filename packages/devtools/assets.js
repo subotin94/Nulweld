@@ -1364,10 +1364,13 @@ export function createDevToolsAssetMiddleware(options = {}) {
       return next();
     }
 
-    // In traversal-only mode, block dot-segment/separator/null-byte traversal before URL normalization,
-    // letting clean paths (and unrelated colon-verb routes) proceed to routing where DevToolsController
+    const isDirectMatch = Boolean(rawMatch ? rawMatch.direct : normMatch?.direct);
+
+    // In traversal-only mode or for non-direct prefixed matches (which fall through to `next()`),
+    // block dot-segment/separator/null-byte traversal before URL normalization while letting clean
+    // paths (and unrelated prefixed colon-verb routes) proceed to routing where DevToolsController
     // enforces full `isUnsafeAssetPath` (including colon rejection) on matched asset routes.
-    const unsafe = rejectTraversalOnly
+    const unsafe = rejectTraversalOnly || !isDirectMatch
       ? isUnsafeTraversalPath(rawPathOnly)
       : isUnsafeAssetPath(rawPathOnly);
     if (unsafe) {
@@ -1380,7 +1383,7 @@ export function createDevToolsAssetMiddleware(options = {}) {
       });
     }
 
-    if (rejectTraversalOnly || (rawMatch && !rawMatch.direct) || (normMatch && !normMatch.direct)) {
+    if (rejectTraversalOnly || !isDirectMatch) {
       return next();
     }
 

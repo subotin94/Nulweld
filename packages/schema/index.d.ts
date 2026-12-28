@@ -747,6 +747,7 @@ export class ClassObjectSchema<T = Record<string, any>> extends ObjectSchema<any
   readonly '~standard': StandardSchemaV1Props<Record<string, unknown>, T>;
   readonly dtoClass: new (...args: any[]) => T;
   readonly shape: Readonly<ObjectShape>;
+  constructor(dtoClass: new (...args: any[]) => T, shape: ObjectShape, opts?: Record<string, unknown>);
   parse(input: unknown): T;
   safeParse(input: unknown): SafeParseResult<T>;
   optional(): OptionalSchema<T, Record<string, unknown>>;

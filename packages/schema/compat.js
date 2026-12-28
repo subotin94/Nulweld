@@ -76,7 +76,8 @@ export function isError(value) {
 /**
  * Checks whether a value is a non-null, non-array, non-built-in record object.
  * Accepts plain objects (`{}`), `Object.create(null)`, and DTO class instances,
- * while rejecting primitives, `null`, `Array`, `Date`, `RegExp`, `Map`, `Set`.
+ * while rejecting primitives, `null`, `Array`, `Date`, `RegExp`, `Map`, `Set`,
+ * TypedArrays/DataView (`ArrayBuffer.isView`), and `ArrayBuffer`/`SharedArrayBuffer`.
  * @param {unknown} value
  * @returns {value is Record<string, unknown>}
  */
@@ -87,11 +88,145 @@ export function isRecordObject(value) {
     value instanceof Date ||
     value instanceof RegExp ||
     value instanceof Map ||
-    value instanceof Set
+    value instanceof Set ||
+    ArrayBuffer.isView(value) ||
+    value instanceof ArrayBuffer ||
+    (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)
   ) {
     return false;
   }
   return true;
+}
+
+const MAX_FORBIDDEN_SCAN_DEPTH = 64;
+const MAX_FORBIDDEN_SCAN_NODES = 10_000;
+
+/**
+ * Cycle-safe, depth- and node-bounded recursive scanner for prototype-pollution own keys
+ * (`__proto__`, `constructor`, `prototype`) across objects, arrays, collections, and binary views/buffers.
+ *
+ * Checks own forbidden keys in O(1) via `hasOwn` on every visited object (including arrays and
+ * TypedArrays/ArrayBuffers) without allocating `Object.getOwnPropertyNames()` or iterating byte indices.
+ *
+ * @param {unknown} value
+ * @param {{ addIssue: (issue: { path?: readonly (string | number)[], code?: string, message: string }) => void }} ctx
+ * @param {{ maxDepth?: number, maxNodes?: number, basePath?: readonly (string | number)[], state?: { seen: WeakSet<object>, nodes: number, limitReported: boolean } }} [opts]
+ * @returns {boolean} `true` if any forbidden key or traversal bound violation was detected
+ */
+export function scanForbiddenKeys(value, ctx, opts = {}) {
+  if (value === null || typeof value !== 'object') return false;
+  const maxDepth = opts.maxDepth ?? MAX_FORBIDDEN_SCAN_DEPTH;
+  const maxNodes = opts.maxNodes ?? MAX_FORBIDDEN_SCAN_NODES;
+  const rootPath = opts.basePath ?? [];
+  const state = opts.state ?? { seen: new WeakSet(), nodes: 0, limitReported: false };
+
+  /**
+   * @param {unknown} val
+   * @param {readonly (string | number)[]} relPath
+   * @param {number} depth
+   * @returns {boolean}
+   */
+  const walk = (val, relPath, depth) => {
+    if (val === null || typeof val !== 'object') return false;
+    if (state.seen.has(val)) return false;
+    if (depth > maxDepth) {
+      ctx.addIssue({
+        path: relPath,
+        code: 'max_depth',
+        message: `Maximum nesting depth (${maxDepth}) exceeded`,
+      });
+      return true;
+    }
+    if (state.nodes >= maxNodes) {
+      if (!state.limitReported) {
+        state.limitReported = true;
+        ctx.addIssue({
+          path: relPath,
+          code: 'max_depth',
+          message: `Maximum traversal size (${maxNodes} objects) exceeded`,
+        });
+      }
+      return true;
+    }
+    state.nodes++;
+    state.seen.add(val);
+
+    let found = false;
+    for (const key of FORBIDDEN_KEYS) {
+      if (hasOwn(val, key)) {
+        found = true;
+        ctx.addIssue({
+          path: relPath.concat(key),
+          code: 'forbidden_key',
+          message: `Forbidden property key "${key}" is not allowed`,
+        });
+      }
+    }
+    if (found) {
+      return true;
+    }
+
+    // Binary views and buffers: O(1) own-key check above is sufficient (never iterate byte indices)
+    if (
+      ArrayBuffer.isView(val) ||
+      val instanceof ArrayBuffer ||
+      (typeof SharedArrayBuffer !== 'undefined' && val instanceof SharedArrayBuffer)
+    ) {
+      return false;
+    }
+
+    if (Array.isArray(val)) {
+      const keys = Object.keys(val);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const n = Number(k);
+        const seg = Number.isInteger(n) && n >= 0 && String(n) === k ? n : k;
+        if (walk(/** @type {any} */ (val)[k], relPath.concat(seg), depth + 1)) {
+          found = true;
+        }
+        if (state.nodes >= maxNodes && state.limitReported) return true;
+      }
+      return found;
+    }
+
+    if (val instanceof Map) {
+      let idx = 0;
+      for (const [k, v] of val.entries()) {
+        if (walk(k, relPath.concat(idx), depth + 1)) found = true;
+        if (state.nodes >= maxNodes && state.limitReported) return true;
+        if (walk(v, relPath.concat(idx), depth + 1)) found = true;
+        if (state.nodes >= maxNodes && state.limitReported) return true;
+        idx++;
+      }
+      return found;
+    }
+
+    if (val instanceof Set) {
+      let idx = 0;
+      for (const v of val.values()) {
+        if (walk(v, relPath.concat(idx), depth + 1)) found = true;
+        if (state.nodes >= maxNodes && state.limitReported) return true;
+        idx++;
+      }
+      return found;
+    }
+
+    if (isRecordObject(val)) {
+      const keys = Object.keys(val);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (walk(/** @type {any} */ (val)[k], relPath.concat(k), depth + 1)) {
+          found = true;
+        }
+        if (state.nodes >= maxNodes && state.limitReported) return true;
+      }
+      return found;
+    }
+
+    return false;
+  };
+
+  return walk(value, rootPath, 0);
 }
 
 /**

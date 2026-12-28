@@ -945,6 +945,14 @@ export class NcDatepicker extends Component {
                 overlayStyle && 'nc-overlay-fixed',
               ),
               style: overlayStyle || undefined,
+              onMouseDown: (/** @type {any} */ e) => {
+                if (
+                  String(e?.target?.tagName || '').toUpperCase() !== 'INPUT' &&
+                  typeof e?.preventDefault === 'function'
+                ) {
+                  e.preventDefault();
+                }
+              },
               onKeyDown: (/** @type {any} */ e) => {
                 if (e.key === 'Escape') {
                   e.preventDefault();

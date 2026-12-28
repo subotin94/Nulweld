@@ -1698,3 +1698,98 @@ test('NcDatepicker: M-30 regression — empty initial value with non-zero min ti
     render(null, root);
   });
 });
+
+test('NcDatepicker: M-20 regression — panel mousedown prevents editable input blur-commit on day/nav/footer clicks while keeping time spinner inputs focusable', async () => {
+  await withMockBrowser(({ root }) => {
+    // 1. Date mode: typing draft text then mousedown + click on calendar day, nav, or footer Clear prevents blur-commit
+    const emitted = [];
+    const valSig = signal('2026-06-15');
+    render(
+      h(NcDatepicker, {
+        value: valSig,
+        clearable: true,
+        showFooter: true,
+        onChange: (iso) => {
+          emitted.push(iso);
+          valSig.value = iso;
+        },
+      }),
+      root,
+    );
+
+    const input = root.querySelector('.nc-datepicker-trigger-input');
+    const trigger = root.querySelector('.nc-datepicker-trigger');
+    trigger.dispatchEvent({ type: 'click' });
+
+    // User types a different month into editable input (creating a non-null draftText)
+    input.value = '2026-09-20';
+    input.dispatchEvent({ type: 'input', target: input });
+
+    // Mousedown on a day button in the panel must call preventDefault() so input.onBlur never shifts the grid or emits draft
+    const targetDay = root
+      .querySelectorAll('.nc-datepicker-day')
+      .find((el) => el.getAttribute('data-date') === '2026-06-18');
+    assert.ok(targetDay, 'Expected 2026-06-18 day cell in June 2026 panel');
+    const dayMouseDownNotPrevented = targetDay.dispatchEvent({ type: 'mousedown' });
+    assert.equal(dayMouseDownNotPrevented, false, 'mousedown on calendar day must call preventDefault()');
+
+    // Because mousedown was prevented, blur does not fire; click selects 2026-06-18 directly with a single onChange
+    targetDay.dispatchEvent({ type: 'click' });
+    assert.deepEqual(emitted, ['2026-06-18'], 'Must emit only clicked day without spurious draft blur-commit');
+
+    // Reopen panel, type new draft, verify Next month button & footer Clear button also prevent mousedown default
+    trigger.dispatchEvent({ type: 'click' });
+    input.value = '2026-11-05';
+    input.dispatchEvent({ type: 'input', target: input });
+
+    const nextBtn = root.querySelector('[aria-label="Next month"]');
+    assert.ok(nextBtn);
+    assert.equal(nextBtn.dispatchEvent({ type: 'mousedown' }), false, 'mousedown on nav button must call preventDefault()');
+    nextBtn.dispatchEvent({ type: 'click' });
+    assert.equal(emitted.length, 1, 'Navigating month must not trigger blur-commit onChange');
+
+    const footerClearBtn = root
+      .querySelector('.nc-datepicker-footer')
+      .querySelectorAll('button')
+      .find((b) => b.textContent.trim() === 'Clear');
+    assert.ok(footerClearBtn);
+    assert.equal(footerClearBtn.dispatchEvent({ type: 'mousedown' }), false, 'mousedown on footer Clear must call preventDefault()');
+    footerClearBtn.dispatchEvent({ type: 'click' });
+    assert.deepEqual(emitted, ['2026-06-18', null], 'Clicking footer Clear must emit null without spurious draft commit');
+    render(null, root);
+
+    // 2. Datetime mode: Hour & Minute numeric <input> spinners remain focusable (mousedown NOT prevented), while spinner buttons ARE prevented
+    const dtVal = signal('2026-06-15T10:30');
+    render(
+      h(NcDatepicker, {
+        mode: 'datetime',
+        value: dtVal,
+        onChange: (iso) => (dtVal.value = iso),
+      }),
+      root,
+    );
+    root.querySelector('.nc-datepicker-trigger').dispatchEvent({ type: 'click' });
+
+    const hourInput = root.querySelector('[aria-label="Hour"]');
+    const minuteInput = root.querySelector('[aria-label="Minute"]');
+    const incHourBtn = root.querySelector('[aria-label="Increase hour"]');
+    assert.ok(hourInput && minuteInput && incHourBtn);
+
+    assert.equal(
+      hourInput.dispatchEvent({ type: 'mousedown' }),
+      true,
+      'mousedown on Hour <input> spinner must NOT be preventDefault()ed so user can focus it',
+    );
+    assert.equal(
+      minuteInput.dispatchEvent({ type: 'mousedown' }),
+      true,
+      'mousedown on Minute <input> spinner must NOT be preventDefault()ed so user can focus it',
+    );
+    assert.equal(
+      incHourBtn.dispatchEvent({ type: 'mousedown' }),
+      false,
+      'mousedown on Increase hour button must call preventDefault()',
+    );
+    render(null, root);
+  });
+});

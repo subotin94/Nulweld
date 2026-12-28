@@ -754,4 +754,97 @@ describe('signals — fine-grained reactivity', () => {
     assert.equal(toggle2._subs.size, 0);
     assert.equal(a2._subs.size, 0);
   });
+
+  it('M-1: EffectNode._execute() clears stale self-invalidation after branch switch and cleanup mutations without spurious double runs', () => {
+    // 1. Branch switch drops `oldDep` while mutating `oldDep` inside the same effect body -> must NOT re-run spuriously
+    const flag = signal(true);
+    const oldDep = signal(1);
+    const runs = [];
+
+    const dispose1 = effect(() => {
+      if (flag.value) {
+        runs.push(`on:${oldDep.value}`);
+      } else {
+        oldDep.value = 99;
+        runs.push('off');
+      }
+    });
+    assert.deepEqual(runs, ['on:1']);
+
+    flag.value = false;
+    assert.deepEqual(runs, ['on:1', 'off'], 'effect switching away from oldDep and mutating it must run only once');
+    assert.equal(oldDep._subs.size, 0, 'untracked oldDep must be unsubscribed');
+
+    // Further writes to oldDep must not trigger the effect
+    oldDep.value = 100;
+    assert.deepEqual(runs, ['on:1', 'off']);
+    dispose1();
+    assert.equal(flag._subs.size, 0);
+
+    // 2. Cleanup mutating a previously tracked dependency before re-run must not schedule a duplicate run
+    const trigger = signal(0);
+    const shared = signal('a');
+    const seen = [];
+    const dispose2 = effect(() => {
+      const t = trigger.value;
+      const s = shared.value;
+      seen.push(`${t}:${s}`);
+      return () => {
+        if (t === 0) {
+          shared.value = 'b';
+        }
+      };
+    });
+    assert.deepEqual(seen, ['0:a']);
+
+    trigger.value = 1;
+    assert.deepEqual(seen, ['0:a', '1:b'], 'cleanup mutation read by the current run must not cause a second run');
+    dispose2();
+    assert.equal(trigger._subs.size, 0);
+    assert.equal(shared._subs.size, 0);
+
+    // 3. Genuine self-invalidation on a STILL-tracked dependency still re-runs as expected
+    const counter = signal(0);
+    const selfRuns = [];
+    const dispose3 = effect(() => {
+      const c = counter.value;
+      selfRuns.push(c);
+      if (c === 1) {
+        counter.value = 2;
+      }
+    });
+    assert.deepEqual(selfRuns, [0]);
+    counter.value = 1;
+    assert.deepEqual(selfRuns, [0, 1, 2], 'genuine self-invalidation on tracked dep must still re-run');
+    dispose3();
+    assert.equal(counter._subs.size, 0);
+
+    // 4. Self-invalidation of a tracked computed that now throws on refresh is preserved via `changed = this._state !== CLEAN`
+    const src = signal(1);
+    const derived = computed(() => {
+      if (src.value < 0) throw new Error('neg-boom');
+      return src.value * 10;
+    });
+    const observed = [];
+    const dispose4 = effect(() => {
+      try {
+        const val = derived.value;
+        observed.push(val);
+        if (val === 20) {
+          src.value = -1;
+        }
+      } catch (err) {
+        observed.push(`err:${err.message}`);
+      }
+    });
+    assert.deepEqual(observed, [10]);
+    src.value = 2;
+    assert.deepEqual(
+      observed,
+      [10, 20, 'err:neg-boom'],
+      'effect must re-run when it invalidates a tracked computed into a throwing state',
+    );
+    dispose4();
+    assert.equal(src._subs.size, 0);
+  });
 });

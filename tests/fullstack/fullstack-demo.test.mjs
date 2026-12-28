@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -2512,5 +2513,50 @@ test('demo-fullstack: M-29 regression — GET /api/customers gates order aggrega
     }
   } finally {
     await app.close();
+  }
+});
+
+test('L-15 regression: apps/erp-api/app.module.ts remains importable when NULWELD_RENDER_MODE=ssr without NULWELD_WEB_DIR while direct createAppModule() still fails fast', () => {
+  const tmpWebDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-l15-ssr-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpWebDir, 'index.html'),
+      '<!doctype html><html><body><div id="app"><!--ssr-outlet--></div><!--ssr-state--></body></html>',
+      'utf8',
+    );
+
+    const childEnv = { ...process.env, NULWELD_RENDER_MODE: 'ssr' };
+    delete childEnv.NULWELD_WEB_DIR;
+
+    const script = `
+      import assert from 'node:assert/strict';
+      const mod = await import('./apps/erp-api/app.module.ts');
+      assert.equal(mod.AppModule, null, 'Default AppModule export should be null when SSR env lacks web root');
+      assert.equal(mod.default, null);
+      assert.equal(typeof mod.createAppModule, 'function');
+      assert.equal(typeof mod.createFullstackApp, 'function');
+      assert.throws(() => mod.createAppModule(), /SSR configuration error/i);
+      const { app } = await mod.createFullstackApp({
+        database: ':memory:',
+        webDir: ${JSON.stringify(tmpWebDir)},
+        logger: { level: 'silent' },
+      });
+      try {
+        const res = await app.fetch('/');
+        assert.equal(res.status, 200);
+      } finally {
+        await app.close();
+      }
+      console.log('L15_OK');
+    `;
+
+    const stdout = execFileSync(
+      process.execPath,
+      ['--import', './packages/server/register.mjs', '--input-type=module', '-e', script],
+      { cwd: REPO_ROOT, env: childEnv, encoding: 'utf8' },
+    );
+    assert.ok(stdout.includes('L15_OK'), `Unexpected child output: ${stdout}`);
+  } finally {
+    fs.rmSync(tmpWebDir, { recursive: true, force: true });
   }
 });

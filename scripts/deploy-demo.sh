@@ -50,12 +50,13 @@ EOF
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --deploy-dir)
-      [ "$#" -ge 2 ] || fail "--deploy-dir requires a directory path"
+      [ "$#" -ge 2 ] && [ -n "$2" ] && [[ -n "${2//[[:space:]]/}" ]] || fail "--deploy-dir requires a non-empty directory path"
       DEPLOY_DIR="$2"
       shift 2
       ;;
     --deploy-dir=*)
       DEPLOY_DIR="${1#*=}"
+      [ -n "$DEPLOY_DIR" ] && [[ -n "${DEPLOY_DIR//[[:space:]]/}" ]] || fail "--deploy-dir requires a non-empty directory path"
       shift
       ;;
     --skip-pull)

@@ -614,7 +614,7 @@ function isScopeMismatchError(err) {
  */
 export function buildAdminRouteGuards(rawAuthGuard) {
   if (!rawAuthGuard) return [];
-  const rawList = Array.isArray(rawAuthGuard) ? rawAuthGuard : [rawAuthGuard];
+  const rawList = Object.freeze(Array.isArray(rawAuthGuard) ? [...rawAuthGuard] : [rawAuthGuard]);
 
   /** @type {WeakMap<Function, any>} */
   const adHocInstances = new WeakMap();
@@ -629,6 +629,9 @@ export function buildAdminRouteGuards(rawAuthGuard) {
      * @returns {Promise<boolean>}
      */
     async canActivate(ctx) {
+      if (rawList.length === 0) {
+        throw new ForbiddenException('Admin access denied');
+      }
       for (const candidate of rawList) {
         let result;
         if (typeof candidate === 'object' && typeof candidate.canActivate === 'function') {

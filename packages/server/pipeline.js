@@ -120,6 +120,41 @@ function mergeValidationPipeOptionsForTarget(resolvedPipes, targetSchema) {
 }
 
 /**
+ * Check whether a pipe entry is a direct DTO class or schema (`@nulweld/schema` / Standard Schema v1).
+ * @param {any} candidate
+ * @returns {boolean}
+ */
+function isDirectValidationTarget(candidate) {
+  return Boolean(
+    candidate &&
+    (isDtoClass(candidate) || typeof candidate.safeParse === 'function' || candidate['~standard']?.version === 1)
+  );
+}
+
+/**
+ * Check whether a custom `ValidationPipe` subclass (overriding `transform`) appears later in
+ * `resolvedPipes` targeting `targetSchema`.
+ * @param {any[]} resolvedPipes
+ * @param {number} afterIndex
+ * @param {any} targetSchema
+ * @param {any} defaultTarget
+ * @returns {boolean}
+ */
+function hasLaterCustomValidationPipeForTarget(resolvedPipes, afterIndex, targetSchema, defaultTarget) {
+  for (let j = afterIndex + 1; j < resolvedPipes.length; j++) {
+    const rp = resolvedPipes[j];
+    if (
+      rp instanceof ValidationPipe &&
+      rp.transform !== ValidationPipe.prototype.transform &&
+      (rp.schema || defaultTarget) === targetSchema
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Validate/sanitize an incoming `x-request-id` header value against CRLF/ANSI injection.
  * @param {string | null | undefined} raw
  * @returns {string}
@@ -1293,9 +1328,7 @@ export class RequestPipeline {
             }
 
             if (binding.type !== 'req' && binding.type !== 'ctx') {
-              const pipeDtoOrSchema = (binding.pipes || []).find(
-                (p) => p && (isDtoClass(p) || typeof p.safeParse === 'function' || p['~standard']?.version === 1)
-              );
+              const pipeDtoOrSchema = (binding.pipes || []).find(isDirectValidationTarget);
               const routeSchemaKey = binding.type === 'param' ? 'params' : binding.type;
               const routeTypeSchema = !binding.data ? route.schemas?.[routeSchemaKey] : null;
               const resolvedSchema = binding.schema || pipeDtoOrSchema || routeTypeSchema || undefined;
@@ -1306,6 +1339,8 @@ export class RequestPipeline {
                 schema: resolvedSchema,
                 metatype: resolvedMetatype,
               };
+              const defaultValidationTarget =
+                pipeMeta.schema || (isDtoClass(pipeMeta.metatype) ? pipeMeta.metatype : null);
               const pipesToRun = [...routePipes, ...(binding.pipes || [])];
               const resolvedBindingPipes = [
                 ...resolvedRoutePipes,
@@ -1318,22 +1353,34 @@ export class RequestPipeline {
                 if (validatedTargets.has(pipe)) continue;
                 const resolvedPipe = resolvedBindingPipes[i];
                 if (resolvedPipe instanceof ValidationPipe) {
-                  const usedTarget = resolvedPipe.schema || pipeMeta.schema || (isDtoClass(pipeMeta.metatype) ? pipeMeta.metatype : null);
+                  const usedTarget = resolvedPipe.schema || defaultValidationTarget;
                   if (!usedTarget) continue;
                   if (validatedTargets.has(usedTarget)) continue;
+                  if (
+                    resolvedPipe.transform === ValidationPipe.prototype.transform &&
+                    hasLaterCustomValidationPipeForTarget(resolvedBindingPipes, i, usedTarget, defaultValidationTarget)
+                  ) {
+                    continue;
+                  }
                   const mergedOpts = mergeValidationPipeOptionsForTarget(resolvedBindingPipes, usedTarget);
                   if (resolvedPipe.transform === ValidationPipe.prototype.transform) {
-                    val = await validateWithSchema(usedTarget, val, pipeMeta.type || 'input', mergedOpts);
+                    val = await validateWithSchema(usedTarget, val, pipeMeta.data || pipeMeta.type || 'input', mergedOpts);
                   } else {
                     val = await resolvedPipe.transform(val, pipeMeta);
                   }
                   validatedTargets.add(usedTarget);
                   continue;
                 }
-                val = await applyPipe(pipe, val, pipeMeta, this.container, route.moduleNode);
-                if (pipe && (isDtoClass(pipe) || typeof pipe.safeParse === 'function' || pipe['~standard']?.version === 1)) {
+                if (isDirectValidationTarget(pipe)) {
+                  if (hasLaterCustomValidationPipeForTarget(resolvedBindingPipes, i, pipe, defaultValidationTarget)) {
+                    continue;
+                  }
+                  const mergedOpts = mergeValidationPipeOptionsForTarget(resolvedBindingPipes, pipe);
+                  val = await validateWithSchema(pipe, val, pipeMeta.data || pipeMeta.type || 'input', mergedOpts);
                   validatedTargets.add(pipe);
+                  continue;
                 }
+                val = await applyPipe(pipe, val, pipeMeta, this.container, route.moduleNode);
               }
             }
             args[binding.index] = val;
@@ -1345,12 +1392,15 @@ export class RequestPipeline {
         // For `defineController` handlers, apply any explicit route/global pipes to body when present
         // without double-validating `route.schemas.body` (which already validated & transformed `ctx.body`).
         if (routePipes.length > 0 && ctx.body !== undefined) {
-          const bodySchema = route.schemas?.body || undefined;
+          const pipeBodyTarget = routePipes.find(isDirectValidationTarget);
+          const bodySchema = route.schemas?.body || pipeBodyTarget || undefined;
           const bodyMeta = {
             type: 'body',
             schema: bodySchema,
             metatype: isDtoClass(bodySchema) ? bodySchema : undefined,
           };
+          const defaultBodyTarget =
+            bodyMeta.schema || (isDtoClass(bodyMeta.metatype) ? bodyMeta.metatype : null);
           /** @type {Set<any>} */
           const validatedBodyTargets = new Set(alreadyValidatedSchemas);
           for (let i = 0; i < routePipes.length; i++) {
@@ -1358,9 +1408,15 @@ export class RequestPipeline {
             if (validatedBodyTargets.has(pipe)) continue;
             const resolvedPipe = resolvedRoutePipes[i];
             if (resolvedPipe instanceof ValidationPipe) {
-              const usedTarget = resolvedPipe.schema || bodyMeta.schema || (isDtoClass(bodyMeta.metatype) ? bodyMeta.metatype : null);
+              const usedTarget = resolvedPipe.schema || defaultBodyTarget;
               if (!usedTarget) continue;
               if (validatedBodyTargets.has(usedTarget)) continue;
+              if (
+                resolvedPipe.transform === ValidationPipe.prototype.transform &&
+                hasLaterCustomValidationPipeForTarget(resolvedRoutePipes, i, usedTarget, defaultBodyTarget)
+              ) {
+                continue;
+              }
               const mergedOpts = mergeValidationPipeOptionsForTarget(resolvedRoutePipes, usedTarget);
               if (resolvedPipe.transform === ValidationPipe.prototype.transform) {
                 ctx.body = await validateWithSchema(usedTarget, ctx.body, 'body', mergedOpts);
@@ -1368,6 +1424,15 @@ export class RequestPipeline {
                 ctx.body = await resolvedPipe.transform(ctx.body, bodyMeta);
               }
               validatedBodyTargets.add(usedTarget);
+              continue;
+            }
+            if (isDirectValidationTarget(pipe)) {
+              if (hasLaterCustomValidationPipeForTarget(resolvedRoutePipes, i, pipe, defaultBodyTarget)) {
+                continue;
+              }
+              const mergedOpts = mergeValidationPipeOptionsForTarget(resolvedRoutePipes, pipe);
+              ctx.body = await validateWithSchema(pipe, ctx.body, 'body', mergedOpts);
+              validatedBodyTargets.add(pipe);
               continue;
             }
             ctx.body = await applyPipe(pipe, ctx.body, bodyMeta, this.container, route.moduleNode);

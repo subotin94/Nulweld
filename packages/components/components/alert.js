@@ -33,6 +33,7 @@ function getAlertStatusIcon(status) {
  *   status?: 'info' | 'success' | 'warning' | 'danger',
  *   variant?: 'subtle' | 'filled' | 'outline',
  *   title?: any,
+ *   role?: string,
  *   dismissible?: boolean,
  *   closable?: boolean,
  *   dismissAriaLabel?: string,
@@ -55,6 +56,7 @@ export class NcAlert extends Component {
       status = 'info',
       variant = 'subtle',
       title,
+      role,
       dismissible,
       closable,
       dismissAriaLabel = 'Dismiss alert',
@@ -82,6 +84,8 @@ export class NcAlert extends Component {
       }
     };
 
+    const resolvedRole = role ?? (status === 'danger' || status === 'warning' ? 'alert' : 'status');
+
     return h(
       'nc-alert',
       rest,
@@ -89,7 +93,7 @@ export class NcAlert extends Component {
         'div',
         {
           class: cx('nc-alert', `nc-alert-${status}`, `nc-alert-${variant}`, cls, className),
-          role: 'alert',
+          role: resolvedRole,
         },
         h(NcIcon, { class: 'nc-alert-icon', name: getAlertStatusIcon(status) }),
         h(

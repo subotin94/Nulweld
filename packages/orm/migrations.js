@@ -8,6 +8,7 @@ import {
   introspectDatabase,
   buildSnapshotFromEntities,
   diffSnapshots,
+  parseIntrospectedSqlDefault,
 } from './schema-builder.js';
 import { EntityManager } from './repository.js';
 import { isSqlFragment, compileSql } from './sql-tag.js';
@@ -532,8 +533,9 @@ function serializeIndexWhere(where, dialect) {
 /**
  * Extracts serializable column metadata for `addColumn` / `t.column(...)` codegen.
  * @param {any} column
+ * @param {any} [dialect]
  */
-function buildSerializableColumnConfig(column) {
+function buildSerializableColumnConfig(column, dialect) {
   /** @type {Record<string, any>} */
   const cfg = {
     kind: column.kind || 'text',
@@ -546,13 +548,37 @@ function buildSerializableColumnConfig(column) {
   if (column.precision !== undefined) cfg.precision = column.precision;
   if (column.scale !== undefined) cfg.scale = column.scale;
   if (Array.isArray(column.enumValues)) cfg.enumValues = column.enumValues;
-  const hasDefault =
-    column.hasDefault !== undefined
-      ? Boolean(column.hasDefault)
-      : column.defaultValue !== null && column.defaultValue !== undefined;
-  if (hasDefault) {
+  if (typeof column.defaultRaw === 'string' && column.defaultRaw.length > 0) {
     cfg.hasDefault = true;
-    if (column.defaultValue !== undefined) cfg.defaultValue = column.defaultValue;
+    cfg.defaultRaw = column.defaultRaw;
+  } else {
+    const isLegacyIntrospected =
+      column.hasDefault === undefined &&
+      column.kind === undefined &&
+      column.defaultValue !== null &&
+      column.defaultValue !== undefined;
+    if (isLegacyIntrospected) {
+      const parsed = parseIntrospectedSqlDefault(column.defaultValue, dialect?.name ?? 'sqlite', {
+        sqlType: column.sqlType,
+      });
+      if (parsed.hasDefault) {
+        cfg.hasDefault = true;
+        if (parsed.defaultRaw !== undefined) {
+          cfg.defaultRaw = parsed.defaultRaw;
+        } else {
+          cfg.defaultValue = parsed.defaultValue;
+        }
+      }
+    } else {
+      const hasDefault =
+        column.hasDefault !== undefined
+          ? Boolean(column.hasDefault)
+          : column.defaultValue !== null && column.defaultValue !== undefined;
+      if (hasDefault) {
+        cfg.hasDefault = true;
+        if (column.defaultValue !== undefined) cfg.defaultValue = column.defaultValue;
+      }
+    }
   }
   if (column.generated) cfg.generated = column.generated;
   if (column.isCreatedAt) cfg.isCreatedAt = true;
@@ -570,10 +596,11 @@ function buildSerializableColumnConfig(column) {
 
 /**
  * Emits a SchemaBuilder column builder expression string for codegen.
- * Preserves column metadata (including `nativeType` and introspected `sqlType`) and falls back to `t.column(name, config)`.
+ * Preserves column metadata (including `nativeType`, `defaultRaw`, and introspected `sqlType`) and falls back to `t.column(name, config)`.
  * @param {any} colDef
+ * @param {any} [dialect]
  */
-function emitColumnCode(colDef) {
+function emitColumnCode(colDef, dialect) {
   const colName = JSON.stringify(colDef.columnName);
   if (colDef.isCreatedAt && !colDef.nativeType) {
     return `t.createdAt(${colName})`;
@@ -592,9 +619,10 @@ function emitColumnCode(colDef) {
   if (
     !KNOWN_TABLE_BUILDER_KINDS.has(kind) ||
     Boolean(colDef.nativeType) ||
+    Boolean(colDef.defaultRaw) ||
     (!colDef.kind && Boolean(colDef.sqlType))
   ) {
-    return `t.column(${colName}, ${serializeJsLiteral(buildSerializableColumnConfig(colDef))})`;
+    return `t.column(${colName}, ${serializeJsLiteral(buildSerializableColumnConfig(colDef, dialect))})`;
   }
 
   let call;
@@ -642,12 +670,35 @@ function emitCreateTableLines(tbl, dialect, lines) {
   const schemaOpt = tbl.schema ? `, { schema: ${JSON.stringify(tbl.schema)} }` : '';
   lines.push(`    schema.createTable(${JSON.stringify(tbl.name)}, (t) => {`);
   const pkCols = [];
+  /** @type {Set<string>} */
+  const emittedFks = new Set();
   for (const colDef of Object.values(tbl.columns ?? {})) {
-    lines.push(`      ${emitColumnCode(colDef)};`);
+    lines.push(`      ${emitColumnCode(colDef, dialect)};`);
     if (colDef.primary) pkCols.push(colDef.columnName);
+    if (colDef.references) {
+      emittedFks.add(
+        `${colDef.columnName}|${colDef.references.schema ?? ''}|${colDef.references.table}|${colDef.references.column}`
+      );
+    }
   }
   if (pkCols.length > 1) {
     lines.push(`      t.primaryKey(${JSON.stringify(pkCols)});`);
+  }
+  for (const fk of tbl.foreignKeys ?? []) {
+    if (!fk?.column || !fk?.refTable || !fk?.refColumn) continue;
+    const fkKey = `${fk.column}|${fk.refSchema ?? ''}|${fk.refTable}|${fk.refColumn}`;
+    const fkKeyNoSchema = `${fk.column}||${fk.refTable}|${fk.refColumn}`;
+    if (emittedFks.has(fkKey) || emittedFks.has(fkKeyNoSchema)) continue;
+    emittedFks.add(fkKey);
+    /** @type {Record<string, any>} */
+    const fkOpts = {};
+    if (fk.refSchema) fkOpts.refSchema = fk.refSchema;
+    if (fk.onDelete) fkOpts.onDelete = fk.onDelete;
+    if (fk.onUpdate) fkOpts.onUpdate = fk.onUpdate;
+    const optStr = Object.keys(fkOpts).length > 0 ? `, ${JSON.stringify(fkOpts)}` : '';
+    lines.push(
+      `      t.foreignKey(${JSON.stringify(fk.column)}, ${JSON.stringify(fk.refTable)}, ${JSON.stringify(fk.refColumn)}${optStr});`
+    );
   }
   for (const idx of Object.values(tbl.indexes ?? {})) {
     /** @type {Record<string, any>} */
@@ -821,7 +872,7 @@ export async function generateMigration(options) {
   }
 
   for (const { table, schema, column } of diff.columnsToAdd) {
-    const colCfg = buildSerializableColumnConfig(column);
+    const colCfg = buildSerializableColumnConfig(column, dialect);
     const schemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
     upLines.push(
       `    schema.addColumn(${JSON.stringify(table)}, ${JSON.stringify(column.columnName)}, ${serializeJsLiteral(colCfg)}${schemaOpt});`
@@ -923,7 +974,7 @@ export async function generateMigration(options) {
     const prevTbl = resolvePrevTable(table, tableKey, schema);
     const prevCol = prevTbl?.columns && Object.hasOwn(prevTbl.columns, columnName) ? prevTbl.columns[columnName] : null;
     if (prevCol) {
-      const colCfg = buildSerializableColumnConfig(prevCol);
+      const colCfg = buildSerializableColumnConfig(prevCol, dialect);
       const schemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
       downLines.push(
         `    schema.addColumn(${JSON.stringify(table)}, ${JSON.stringify(prevCol.columnName ?? columnName)}, ${serializeJsLiteral(colCfg)}${schemaOpt});`
