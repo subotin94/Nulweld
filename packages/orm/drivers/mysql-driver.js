@@ -98,6 +98,8 @@ const ERRNO_CODES = {
   1452: 'ER_NO_REFERENCED_ROW_2',
 };
 
+import { normalizeTransactionOptions } from '../tx-options.js';
+
 const ALLOWED_ISOLATION_LEVELS = new Set([
   'READ UNCOMMITTED',
   'READ COMMITTED',
@@ -2543,13 +2545,9 @@ export class MysqlConnection {
    */
   async begin(opts) {
     this._assertActive();
-    if (opts?.isolationLevel) {
-      const level = String(opts.isolationLevel).toUpperCase().trim();
-      if (!ALLOWED_ISOLATION_LEVELS.has(level)) {
-        throw new Error(`Invalid transaction isolation level: ${opts.isolationLevel}`);
-      }
-      await this._client.query(`SET TRANSACTION ISOLATION LEVEL ${level}`);
-    }
+    const { level, readOnly } = normalizeTransactionOptions(opts);
+    const modes = [level ? `ISOLATION LEVEL ${level}` : '', readOnly ? 'READ ONLY' : ''].filter(Boolean);
+    if (modes.length) await this._client.query(`SET TRANSACTION ${modes.join(', ')}`);
     await this._client.query('START TRANSACTION');
   }
 

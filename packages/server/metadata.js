@@ -30,6 +30,7 @@ export const ROUTE_META_KEYS = Object.freeze({
   STATUS: 'status',
   HEADERS: 'headers',
   VERSION: 'version',
+  RAW_BODY: 'rawBody',
 });
 
 /**

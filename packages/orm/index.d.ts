@@ -581,6 +581,8 @@ export declare class QueryBuilder<T = Record<string, any>> {
   offset(n: number): this;
   take(n: number): this;
   limit(n: number): this;
+  /** Row lock: 'pessimistic_write' => FOR UPDATE, 'pessimistic_read' => FOR SHARE (MySQL/Postgres; SQLite ignores). */
+  setLock(mode: 'pessimistic_write' | 'pessimistic_read' | null, opts?: { onLocked?: 'skip_locked' | 'nowait' }): this;
   withDeleted(): this;
   unscoped(scopes?: boolean | string[]): this;
   setParameter(key: string, value: unknown): this;
@@ -626,7 +628,7 @@ export declare class EntityManager {
   getRepository<TEntity extends EntityTarget>(entity: TEntity): Repository<InferEntity<TEntity>>;
   query<TRow = Record<string, unknown>>(sqlOrFragment: string | SqlFragment, params?: unknown[], opts?: QueryOptions): Promise<QueryResult<TRow>>;
   execute(sqlOrFragment: string | SqlFragment, params?: unknown[], opts?: QueryOptions): Promise<ExecuteResult>;
-  transaction<R>(fn: (manager: EntityManager) => Promise<R>, opts?: Record<string, unknown>): Promise<R>;
+  transaction<R>(fn: (manager: EntityManager) => Promise<R>, opts?: TransactionOptions): Promise<R>;
   create<TEntity extends EntityTarget>(entity: TEntity, partial?: Partial<InferEntity<TEntity>>): InferEntity<TEntity>;
   find<TEntity extends EntityTarget>(entity: TEntity, options?: FindOptions<InferEntity<TEntity>>): Promise<Array<InferEntity<TEntity>>>;
   findOne<TEntity extends EntityTarget>(entity: TEntity, options?: FindOptions<InferEntity<TEntity>>): Promise<InferEntity<TEntity> | null>;
@@ -726,8 +728,8 @@ export declare class DataSource {
   getRepository<TEntity extends EntityTarget>(entity: TEntity): Repository<InferEntity<TEntity>>;
   query<TRow = Record<string, unknown>>(sqlOrFragment: string | SqlFragment, params?: unknown[], opts?: QueryOptions): Promise<QueryResult<TRow>>;
   execute(sqlOrFragment: string | SqlFragment, params?: unknown[], opts?: QueryOptions): Promise<ExecuteResult>;
-  transaction<R>(fn: (manager: EntityManager) => Promise<R>, opts?: Record<string, unknown>): Promise<R>;
-  beginTransaction(opts?: Record<string, unknown>): Promise<TransactionHandle>;
+  transaction<R>(fn: (manager: EntityManager) => Promise<R>, opts?: TransactionOptions): Promise<R>;
+  beginTransaction(opts?: Omit<TransactionOptions, 'retry'>): Promise<TransactionHandle>;
   synchronize(opts?: { dropUnusedColumns?: boolean }): Promise<{ executedStatements: number; diff: SchemaDiff }>;
   runMigrations(opts?: { migrations?: MigrationDefinition[]; to?: string; skipChecksumValidation?: boolean }): Promise<{ applied: Array<{ name: string; checksum: string; executionMs: number }> }>;
   revertLastMigration(opts?: { migrations?: MigrationDefinition[]; steps?: number }): Promise<{ reverted: Array<{ name: string; executionMs: number }> }>;
@@ -1166,3 +1168,16 @@ export declare class MysqlError extends Error {
 export declare class ProductionSyncError extends OrmError {
   constructor();
 }
+
+/** Per-transaction options (MySQL / PostgreSQL; SQLite ignores isolation/readOnly). */
+export interface TransactionOptions {
+  isolationLevel?: 'READ UNCOMMITTED' | 'READ COMMITTED' | 'REPEATABLE READ' | 'SERIALIZABLE' | (string & {});
+  /** `READ ONLY` transaction access mode. */
+  readOnly?: boolean;
+  /** SQLite: `BEGIN IMMEDIATE`. */
+  immediate?: boolean;
+  /** Outermost `dataSource.transaction()` only: retry on MySQL 1213/1205 and Postgres 40P01/40001/55P03 (max 3 retries, jittered). The callback must be safe to re-run. */
+  retry?: boolean | number | { retries?: number; baseDelayMs?: number; maxDelayMs?: number };
+}
+export declare const MAX_TRANSACTION_RETRIES: 3;
+export declare function isRetryableTransactionError(err: unknown): boolean;

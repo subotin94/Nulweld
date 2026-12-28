@@ -330,6 +330,8 @@ export interface RouteConfig<ParamsSchema, QuerySchema, BodySchema, Return> {
   filters?: ExceptionFilterInput[];
   meta?: Record<string, any>;
   public?: boolean;
+  /** Capture the raw request bytes as `ctx.rawBody` (available to guards/pipes/handler) for HMAC verification. */
+  rawBody?: boolean | { maxBytes?: number };
   roles?: string | string[];
   permissions?: string | string[];
   anyPermissions?: string | string[];
@@ -483,6 +485,7 @@ export declare class RouteRegistry {
   registerController(controllerDef: any, instance: any, moduleNode: any, container: ModuleContainer, precomputedSetup?: any): void;
   addRawRoute(routeDef: any): void;
   getRouteManifest(): RouteManifestEntry[];
+  getOpenApiDocument(options?: OpenApiOptions): OpenApiDocument;
 }
 
 export interface CookieOptions {
@@ -513,6 +516,10 @@ export declare class ExecutionContext<
   query: Query;
   body: Body;
   readonly rawHeaders: Headers;
+  /** Raw request body bytes; set only on routes that opt in with `rawBody` / `@RawBodyCapture()`. */
+  rawBody?: Buffer;
+  /** Route registry (used by OpenAPI export). */
+  readonly routeRegistry: RouteRegistry;
   headers: Record<string, string>;
   cookies: Record<string, string>;
   readonly responseHeaders: Headers;
@@ -1026,6 +1033,17 @@ export declare function defineGateway(
     maxFragments?: number;
     maxBufferedBytes?: number;
     heartbeatIntervalMs?: number;
+    /**
+     * Handshake auth. Receives the token from `Authorization: Bearer <token>` or `?token=` (see `tokenQueryParam`)
+     * and returns the user (truthy) or a falsy value to reject. A rejected client completes the WebSocket handshake
+     * and is then closed with `authCloseCode` (default 4001) and `authCloseReason` (default 'Unauthorized').
+     */
+    authenticate?: (token: string | null, ctx: ExecutionContext) => any;
+    authCloseCode?: number;
+    authCloseReason?: string;
+    tokenQueryParam?: string;
+    /** `{event, data}` JSON routing. A defined return value is sent back as `{event, data: result}`. */
+    events?: Record<string, (client: WebSocketConnection, data: any, gw: WebSocketGatewayRuntime) => any>;
     setup?: () => LifecycleHooksOptions & {
       onConnect?: (client: WebSocketConnection, gw: WebSocketGatewayRuntime) => any;
       onMessage?: (client: WebSocketConnection, data: string | Buffer, gw: WebSocketGatewayRuntime) => any;
@@ -1344,6 +1362,7 @@ export declare class ResolveServerApp {
   resolve<T>(token: Token<T>, opts?: { optional?: boolean }): Promise<T>;
   getModuleGraph(): ModuleGraph;
   getRouteManifest(): RouteManifestEntry[];
+  getOpenApiDocument(options?: OpenApiOptions): OpenApiDocument;
   close(signal?: string): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;
 }
@@ -1373,7 +1392,6 @@ export {
   UseInterceptors,
   UsePipes,
   UseFilters,
-  SetMetadata,
   Version,
   OnModuleInit,
   OnInit,
@@ -1382,6 +1400,8 @@ export {
   OnModuleDestroy,
   OnDestroy,
   OnApplicationShutdown,
+  SetMetadata,
+  RawBodyCapture,
   __applyClassDecorators,
   __applyMemberDecorators,
   __applyParamDecorators,
@@ -1395,3 +1415,24 @@ export type {
 } from './decorators.js';
 
 export declare function createServer(AppModule: ModuleRefType, options?: CreateServerOptions): Promise<ResolveServerApp>;
+
+export interface OpenApiOptions {
+  info?: { title?: string; version?: string; description?: string };
+  servers?: Array<{ url: string; description?: string }>;
+  exclude?: (route: any) => boolean;
+  excludePaths?: string[];
+}
+export interface OpenApiDocument {
+  openapi: '3.1.0';
+  info: { title: string; version: string; description?: string };
+  servers?: Array<{ url: string; description?: string }>;
+  tags?: Array<{ name: string }>;
+  paths: Record<string, Record<string, any>>;
+  components: { schemas: Record<string, any>; securitySchemes?: Record<string, any> };
+}
+/** Build an OpenAPI 3.1 document from `RouteRegistry.routes`. */
+export declare function generateOpenApiDocument(routes: any[], options?: OpenApiOptions): OpenApiDocument;
+/** Opt-in module serving the OpenAPI 3.1 JSON document (default `GET /openapi.json`). */
+export declare const OpenApiModule: {
+  forRoot(options?: OpenApiOptions & { path?: string; guards?: GuardInput[]; public?: boolean; enabled?: boolean }): any;
+};

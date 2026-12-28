@@ -7,6 +7,7 @@ import { createPostgresDriver } from './drivers/postgres-driver.js';
 import { createMysqlDriver } from './drivers/mysql-driver.js';
 import { EntityManager } from './repository.js';
 import { TransactionHandle } from './transaction.js';
+import { isRetryableTransactionError, resolveRetryOptions, jitteredDelay } from './tx-options.js';
 import { SOFT_DELETE_SCOPE } from './scopes.js';
 import { synchronizeSchema } from './schema-builder.js';
 import { MigrationRunner, runSeeders } from './migrations.js';
@@ -440,6 +441,25 @@ export class DataSource {
       // Nested transaction -> SAVEPOINT!
       return this._runSavepoint(existing, fn);
     }
+    const retry = resolveRetryOptions(opts?.retry);
+    if (!retry) return this._transactionOnce(fn, opts);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this._transactionOnce(fn, opts);
+      } catch (err) {
+        if (attempt >= retry.retries || !isRetryableTransactionError(err)) throw err;
+        const delay = jitteredDelay(retry, attempt);
+        if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+      }
+    }
+  }
+
+  /**
+   * One outermost transaction attempt (no retry).
+   * @param {(manager: EntityManager) => Promise<any>} fn
+   * @param {Record<string, unknown>} opts
+   */
+  async _transactionOnce(fn, opts) {
 
     const conn = await this.driver.acquireConnection();
     const txManager = new EntityManager(this, conn);
@@ -664,3 +684,4 @@ export class DataSource {
 export function createDataSource(options) {
   return new DataSource(options);
 }
+

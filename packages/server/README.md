@@ -227,6 +227,16 @@ export const OrdersGateway = defineGateway('/ws/orders', {
 });
 ```
 
+**Handshake auth & `{event, data}` routing:** `authenticate(token, ctx)` receives the token from `Authorization: Bearer <token>` or `?token=` (`tokenQueryParam`) and returns the user or a falsy value. A rejected client completes the handshake and is closed with code `4001` / `'Unauthorized'` (`authCloseCode`, `authCloseReason`), since browsers cannot read an HTTP 401 on a failed upgrade. `events: { name: (client, data, gw) => result }` routes JSON `{"event","data"}` messages (a defined return value is sent back as `{event, data}`; unknown/invalid messages get an `error` event unless `onMessage` is set).
+
+### Raw Request Body (HMAC / Webhooks, Opt-In)
+
+`route.post('/hooks', { rawBody: true, guards: [HmacGuard], handler })` (or `@RawBodyCapture({ maxBytes })`) exposes the exact bytes as `ctx.rawBody` (`Buffer`) to guards, pipes and the handler; normal JSON/form parsing still works. Bounded by `maxBytes` (default: `bodyOptions.maxBytes`, 1 MiB). Off by default.
+
+### OpenAPI 3.1 Export (Opt-In)
+
+`imports: [OpenApiModule.forRoot({ path: '/openapi.json', info: { title, version }, guards? })]` serves a document generated from route metadata (summary, tags, status, RBAC => `bearerAuth`) and `@nulweld/schema` `toJsonSchema()` for params/query/headers/body/response. Programmatic: `app.getOpenApiDocument(options)` / `generateOpenApiDocument(routes, options)`. Hide a route with `meta: { openapi: false }`.
+
 ### `EventBus` & `SchedulerModule`
 
 - **`EventBus`:** Injectable singleton (`on`, `once`, `off`, `emit`, `emitAsync`) preserving `AsyncLocalStorage` request context.

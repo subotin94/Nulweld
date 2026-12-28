@@ -403,6 +403,8 @@ export class QueryBuilder {
     /** @type {number | null} */
     this._take = null;
     this._withDeleted = false;
+    /** @type {{ mode: 'pessimistic_write' | 'pessimistic_read', onLocked?: 'skip_locked' | 'nowait' } | null} */
+    this._lock = null;
     /** @type {boolean | string[]} */
     this._unscoped = false;
   }
@@ -630,6 +632,29 @@ export class QueryBuilder {
    */
   limit(n) {
     return this.take(n);
+  }
+
+  /**
+   * Row locking for transactional reads. `pessimistic_write` => `FOR UPDATE`, `pessimistic_read` =>
+   * `FOR SHARE` (MySQL / PostgreSQL; ignored on SQLite). Optional `onLocked`: `'skip_locked'` | `'nowait'`.
+   * Run inside `dataSource.transaction()` so the lock is held until commit. Pass `null` to clear.
+   * @param {'pessimistic_write' | 'pessimistic_read' | null} mode
+   * @param {{ onLocked?: 'skip_locked' | 'nowait' }} [opts]
+   */
+  setLock(mode, opts = {}) {
+    if (mode === null || mode === undefined) {
+      this._lock = null;
+      return this;
+    }
+    if (mode !== 'pessimistic_write' && mode !== 'pessimistic_read') {
+      throw new RangeError(`setLock() mode must be 'pessimistic_write' or 'pessimistic_read' (got ${mode})`);
+    }
+    const onLocked = opts?.onLocked;
+    if (onLocked !== undefined && onLocked !== 'skip_locked' && onLocked !== 'nowait') {
+      throw new RangeError(`setLock() onLocked must be 'skip_locked' or 'nowait' (got ${onLocked})`);
+    }
+    this._lock = { mode, onLocked };
+    return this;
   }
 
   /**
@@ -1218,6 +1243,7 @@ export class QueryBuilder {
       havingClause,
       orderClause,
       limitClause,
+      this._lock && d.lockClause ? d.lockClause(this._lock.mode, this._lock.onLocked) : '',
     ]
       .filter(Boolean)
       .join(' ');

@@ -301,6 +301,8 @@ export declare function UseGuards(...guards: any[]): ClassOrMethodDecorator;
 export declare function UseInterceptors(...interceptors: any[]): ClassOrMethodDecorator;
 export declare function UsePipes(...pipes: any[]): ClassOrMethodDecorator;
 export declare function UseFilters(...filters: any[]): ClassOrMethodDecorator;
+/** Opt this route in to raw body capture: `ctx.rawBody` (Buffer) for HMAC verification. */
+export declare function RawBodyCapture(options?: { maxBytes?: number }): ClassOrMethodDecorator;
 export declare function SetMetadata(key: string, value: any): ClassOrMethodDecorator;
 
 export declare function Public(): PublicDecorator;

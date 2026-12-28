@@ -3,6 +3,8 @@ import { createPostgresDialect } from '../dialects/postgres-dialect.js';
 import { createMysqlDialect } from '../dialects/mysql-dialect.js';
 import { assertSafeIdentifier } from '../utils.js';
 
+import { normalizeTransactionOptions } from '../tx-options.js';
+
 const ALLOWED_ISOLATION_LEVELS = new Set([
   'READ UNCOMMITTED',
   'READ COMMITTED',
@@ -78,8 +80,8 @@ export function adaptPgPool(pool, options = {}) {
       /** @param {{ isolationLevel?: string }} [beginOpts] */
       async begin(beginOpts) {
         this._assertActive();
-        const level = normalizeIsolationLevel(beginOpts?.isolationLevel);
-        await client.query(level ? `BEGIN ISOLATION LEVEL ${level}` : 'BEGIN');
+        const { level, readOnly } = normalizeTransactionOptions(beginOpts);
+        await client.query(['BEGIN', level ? `ISOLATION LEVEL ${level}` : '', readOnly ? 'READ ONLY' : ''].filter(Boolean).join(' '));
         this._inTransaction = true;
       },
       async commit() {
@@ -282,9 +284,10 @@ export function adaptMysql2Pool(pool, options = {}) {
       /** @param {{ isolationLevel?: string }} [beginOpts] */
       async begin(beginOpts) {
         this._assertActive();
-        const level = normalizeIsolationLevel(beginOpts?.isolationLevel);
-        if (level) {
-          await conn.query(`SET TRANSACTION ISOLATION LEVEL ${level}`);
+        const { level, readOnly } = normalizeTransactionOptions(beginOpts);
+        const modes = [level ? `ISOLATION LEVEL ${level}` : '', readOnly ? 'READ ONLY' : ''].filter(Boolean);
+        if (modes.length) {
+          await conn.query(`SET TRANSACTION ${modes.join(', ')}`);
         }
         if (typeof conn.beginTransaction === 'function') {
           await conn.beginTransaction();

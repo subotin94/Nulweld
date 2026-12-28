@@ -404,6 +404,14 @@ export class ResolveServerApp {
   /**
    * Return the introspectable Route & Schema Manifest for `@nulweld/devtools`.
    */
+  /**
+   * OpenAPI 3.1 document generated from route metadata and `@nulweld/schema` schemas.
+   * @param {any} [options]
+   */
+  getOpenApiDocument(options) {
+    return this.routeRegistry.getOpenApiDocument(options);
+  }
+
   getRouteManifest() {
     return this.routeRegistry.getRouteManifest();
   }

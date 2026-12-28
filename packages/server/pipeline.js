@@ -21,7 +21,7 @@ import {
 } from './exceptions.js';
 import { ROUTE_META_KEYS } from './metadata.js';
 import { matchPathPattern } from './router.js';
-import { parseRequestBody, safeParseSearchParams } from './security.js';
+import { parseRequestBody, readBoundedBody, safeParseSearchParams } from './security.js';
 import { requestContextStorage } from './di.js';
 
 export const httpRequestChannel = diagnostics_channel.channel('nulweld:http:request');
@@ -534,6 +534,10 @@ export class ExecutionContext {
     this.query = init.query;
     /** @type {any} */
     this.body = undefined;
+    /** @type {Buffer | undefined} Raw request bytes; only set on routes that opt in via `rawBody`. */
+    this.rawBody = undefined;
+    /** @type {any} */
+    this.routeRegistry = undefined;
     this._bodyParsed = false;
     this._bodyOptions = init.bodyOptions && typeof init.bodyOptions === 'object' ? init.bodyOptions : undefined;
     this._headersFinalized = false;
@@ -1055,6 +1059,7 @@ export class RequestPipeline {
             cookies,
             bodyOptions: this.bodyOptions,
           });
+          ctx.routeRegistry = this.routeRegistry;
           /** @type {Response} */
           let response;
 
@@ -1173,6 +1178,21 @@ export class RequestPipeline {
       ctx.route = route;
       ctx.params = params;
       ctx.meta = route.meta || {};
+
+      // 0. Opt-in raw body capture (HMAC / webhook signatures): bytes are read once, bounded, BEFORE guards,
+      // exposed as `ctx.rawBody` (Buffer), and the request is rebuilt so normal body parsing still works.
+      const rawBodyOpt = ctx.meta[ROUTE_META_KEYS.RAW_BODY];
+      if (rawBodyOpt && !ctx._bodyParsed && ctx.method !== 'GET' && ctx.method !== 'HEAD') {
+        const maxBytes =
+          (typeof rawBodyOpt === 'object' ? rawBodyOpt.maxBytes : undefined) ?? this.bodyOptions.maxBytes ?? 1024 * 1024;
+        const bytes = await readBoundedBody(ctx.request, maxBytes);
+        ctx.rawBody = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        ctx.request = new Request(ctx.request.url, {
+          method: ctx.request.method,
+          headers: ctx.request.headers,
+          body: bytes.byteLength > 0 ? bytes : undefined,
+        });
+      }
 
       // 1. Guards (global -> controller -> route) — fail CLOSED on invalid/falsy guard results
       const allGuards = [...this.globalGuards, ...(route.guards || [])];
