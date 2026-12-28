@@ -763,8 +763,13 @@ export function runTarballConsumerSmokeTest(stagedRecords, { silent = false } = 
       );
     }
 
-    // Copy installed node_modules into the scaffolded workspace so build/audit resolve cleanly
-    fs.cpSync(path.join(consumerDir, 'node_modules'), path.join(appRoot, 'node_modules'), { recursive: true });
+    // Copy installed node_modules into the scaffolded workspace so build/audit resolve cleanly.
+    // `verbatimSymlinks: true` preserves relative POSIX `node_modules/.bin/*` symlinks (e.g.
+    // `../nulweld/bin.mjs`) instead of resolving them back into `consumerDir/node_modules`.
+    fs.cpSync(path.join(consumerDir, 'node_modules'), path.join(appRoot, 'node_modules'), {
+      recursive: true,
+      verbatimSymlinks: true,
+    });
 
     // Rewrite local offline `file:../tarballs/*.tgz` resolved URLs in the smoke harness's hidden
     // `node_modules/.package-lock.json` to canonical registry URLs so `audit --allow-nulweld-npm`
