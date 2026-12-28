@@ -646,6 +646,15 @@ export function SetMetadata(key, value) {
 }
 
 /**
+ * Opt this route in to raw request body capture: `ctx.rawBody` (Buffer) is available to guards, pipes and
+ * the handler (e.g. HMAC webhook signature verification). `@RawBodyCapture()` or `@RawBodyCapture({ maxBytes })`.
+ * @param {{ maxBytes?: number }} [options]
+ */
+export function RawBodyCapture(options) {
+  return SetMetadata(ROUTE_META_KEYS.RAW_BODY, options && typeof options === 'object' ? options : true);
+}
+
+/**
  * Marks a controller or route as publicly accessible (bypasses `AuthGuard`).
  * Works as `@Public()` or bare `@Public`.
  * @param {...any} args

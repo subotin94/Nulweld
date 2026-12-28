@@ -236,6 +236,17 @@ export class MysqlDialect {
   }
 
   /**
+   * Row-lock clause for `QueryBuilder.setLock()`.
+   * @param {'pessimistic_write' | 'pessimistic_read'} mode
+   * @param {'skip_locked' | 'nowait' | undefined} [onLocked]
+   * @returns {string}
+   */
+  lockClause(mode, onLocked) {
+    const base = mode === 'pessimistic_write' ? 'FOR UPDATE' : 'FOR SHARE';
+    return onLocked === 'skip_locked' ? `${base} SKIP LOCKED` : onLocked === 'nowait' ? `${base} NOWAIT` : base;
+  }
+
+  /**
    * Build MySQL `LIMIT` / `OFFSET` pagination clause.
    * When `offset` is given without `limit`, uses MySQL's documented `LIMIT 18446744073709551615 OFFSET N`.
    * @param {number | null | undefined} [limit]

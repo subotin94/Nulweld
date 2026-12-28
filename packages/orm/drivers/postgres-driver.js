@@ -11,6 +11,8 @@ const PG_SSL_REQUEST_CODE = 80877103; // 0x04d2162f
 const PG_CANCEL_REQUEST_CODE = 80877102; // 0x04d2162e
 const MAX_MESSAGE_BYTES = 256 * 1024 * 1024; // 256 MiB safety bound
 
+import { normalizeTransactionOptions } from '../tx-options.js';
+
 const ALLOWED_ISOLATION_LEVELS = new Set([
   'READ UNCOMMITTED',
   'READ COMMITTED',
@@ -2354,14 +2356,8 @@ export class PostgresConnection {
    */
   async begin(opts) {
     this._assertActive();
-    let sql = 'BEGIN';
-    if (opts?.isolationLevel) {
-      const level = String(opts.isolationLevel).toUpperCase().trim();
-      if (!ALLOWED_ISOLATION_LEVELS.has(level)) {
-        throw new Error(`Invalid transaction isolation level: ${opts.isolationLevel}`);
-      }
-      sql = `BEGIN ISOLATION LEVEL ${level}`;
-    }
+    const { level, readOnly } = normalizeTransactionOptions(opts);
+    const sql = ['BEGIN', level ? `ISOLATION LEVEL ${level}` : '', readOnly ? 'READ ONLY' : ''].filter(Boolean).join(' ');
     await this._client.query(sql);
   }
 

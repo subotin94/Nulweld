@@ -296,6 +296,30 @@ await dataSource.transaction(async () => {
 });
 ```
 
+### Row Locking, Isolation Levels `READ ONLY` & Deadlock Retry
+
+```ts
+await dataSource.transaction(
+  async (manager) => {
+    // pessimistic_write => FOR UPDATE, pessimistic_read => FOR SHARE (MySQL/PostgreSQL; ignored on SQLite)
+    const acct = await manager
+      .getRepository(Account)
+      .createQueryBuilder('a')
+      .where('a.id = :id', { id })
+      .setLock('pessimistic_write') // optional: { onLocked: 'skip_locked' | 'nowait' }
+      .getOne();
+    // ...
+  },
+  {
+    isolationLevel: 'SERIALIZABLE', // READ COMMITTED | REPEATABLE READ | SERIALIZABLE
+    readOnly: false, // true => READ ONLY transaction
+    retry: true, // bounded retry: max 3 retries, jittered; or { retries, baseDelayMs, maxDelayMs }
+  }
+);
+```
+
+`retry` re-runs the callback on MySQL 1213 (deadlock) / 1205 (lock wait timeout) and PostgreSQL 40P01 / 40001 / 55P03 � keep the callback free of non-idempotent side effects. It applies to the outermost `transaction()` only. `beginTransaction({ isolationLevel, readOnly })` accepts the same isolation options.
+
 ### Explicit Resource Disposal (`await using`)
 
 `TransactionHandle`, `DataSource`, and `EntityManager` all implement `[Symbol.asyncDispose]()` (Node 24+):

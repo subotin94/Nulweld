@@ -183,6 +183,7 @@ export {
   matchesCron,
   getNextCronDate,
 } from './scheduler.js';
+export { OpenApiModule, generateOpenApiDocument } from './openapi.js';
 export {
   HEALTH_OPTIONS,
   HealthModule,
@@ -244,6 +245,7 @@ export {
   UsePipes,
   UseFilters,
   SetMetadata,
+  RawBodyCapture,
   Version,
   OnModuleInit,
   OnInit,

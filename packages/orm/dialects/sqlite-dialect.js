@@ -149,6 +149,16 @@ export class SqliteDialect {
   }
 
   /**
+   * Row-lock clause for `QueryBuilder.setLock()`.
+   * @param {'pessimistic_write' | 'pessimistic_read'} mode
+   * @param {'skip_locked' | 'nowait' | undefined} [onLocked]
+   * @returns {string}
+   */
+  lockClause(mode, onLocked) {
+    return '';
+  }
+
+  /**
    * Generates SQLite LIMIT / OFFSET clause.
    * @param {number | null | undefined} limit
    * @param {number | null | undefined} offset

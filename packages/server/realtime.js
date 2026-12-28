@@ -958,6 +958,11 @@ export class WebSocketConnection {
  *   maxFragments?: number,
  *   maxBufferedBytes?: number,
  *   heartbeatIntervalMs?: number,
+ *   authenticate?: (token: string | null, ctx: any) => any,
+ *   authCloseCode?: number,
+ *   authCloseReason?: string,
+ *   tokenQueryParam?: string,
+ *   events?: Record<string, (client: WebSocketConnection, data: any, gw: WebSocketGatewayRuntime) => any>,
  *   setup?: () => {
  *     onConnect?: (client: WebSocketConnection, gw: WebSocketGatewayRuntime) => any,
  *     onMessage?: (client: WebSocketConnection, data: any, gw: WebSocketGatewayRuntime) => any,
@@ -987,6 +992,11 @@ export function defineGateway(path, options) {
     maxFragments: options.maxFragments ?? 128,
     maxBufferedBytes,
     heartbeatIntervalMs: options.heartbeatIntervalMs ?? 30_000,
+    authenticate: options.authenticate,
+    authCloseCode: options.authCloseCode,
+    authCloseReason: options.authCloseReason,
+    tokenQueryParam: options.tokenQueryParam,
+    events: options.events,
     setup: options.setup,
     onConnect: options.onConnect,
     onMessage: options.onMessage,
@@ -1027,6 +1037,10 @@ export class WebSocketGatewayRuntime {
     this.maxBufferedBytes = definition.maxBufferedBytes ?? Math.max(1024 * 1024, this.maxPayloadBytes * 2);
     this.heartbeatIntervalMs = definition.heartbeatIntervalMs ?? 30_000;
     this._pattern = createURLPattern({ pathname: this.path });
+    this.authenticate = typeof definition.authenticate === 'function' ? definition.authenticate : null;
+    this.authCloseCode = isValidWireCloseCode(definition.authCloseCode) ? definition.authCloseCode : 4001;
+    this.authCloseReason = String(definition.authCloseReason ?? 'Unauthorized');
+    this.tokenQueryParam = definition.tokenQueryParam ?? 'token';
 
     const gwStack = [{ token: definition, name: this.name, scope: Scope.SINGLETON }];
     const handlers = precomputedHandlers !== undefined
@@ -1311,6 +1325,7 @@ export class WebSocketGatewayRuntime {
       requestScopedInstances: new Map(),
     };
 
+    let authFailed = false;
     try {
       const guardPassed = await requestContextStorage.run(contextState, async () => {
         for (const rawGuard of this.guards) {
@@ -1332,6 +1347,27 @@ export class WebSocketGatewayRuntime {
       if (!guardPassed) {
         safeRejectSocket(socket, '403 Forbidden');
         return;
+      }
+      if (this.authenticate) {
+        // Handshake auth: `Authorization: Bearer <token>` header, else `?token=` query. Browsers cannot read
+        // an HTTP 401 on a failed WebSocket upgrade, so failures complete the handshake and then close with
+        // a custom code (default 4001) and reason. Fails CLOSED on any throw.
+        const authz = headers.get('authorization');
+        const bearer = authz ? /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(authz) : null;
+        const token = bearer ? bearer[1] : url.searchParams.get(this.tokenQueryParam) || null;
+        try {
+          const user = token
+            ? await requestContextStorage.run(contextState, () => this.authenticate(token, ctx))
+            : null;
+          if (user) {
+            ctx.user = user === true ? ctx.user : user;
+            contextState.user = ctx.user;
+          } else {
+            authFailed = true;
+          }
+        } catch {
+          authFailed = true;
+        }
       }
     } catch (err) {
       const status = /** @type {any} */ (err)?.status === 401 ? '401 Unauthorized' : '403 Forbidden';
@@ -1381,6 +1417,10 @@ export class WebSocketGatewayRuntime {
       maxFragments: this.maxFragments,
       maxBufferedBytes: this.maxBufferedBytes,
     });
+    if (authFailed) {
+      client.close(this.authCloseCode, this.authCloseReason);
+      return;
+    }
     this.clients.add(client);
 
     const invokeOnError = (err) => {
@@ -1413,6 +1453,40 @@ export class WebSocketGatewayRuntime {
           isBinary: info.isBinary,
           bytes: typeof data === 'string' ? Buffer.byteLength(data) : data.length,
         });
+      }
+      const events = this.handlers.events;
+      if (events && typeof events === 'object') {
+        if (info.isBinary) {
+          if (typeof this.handlers.onMessage !== 'function') {
+            client.send({ event: 'error', data: { message: 'Binary messages are not supported' } });
+            return;
+          }
+        } else {
+          let env;
+          try {
+            env = JSON.parse(typeof data === 'string' ? data : data.toString('utf8'));
+          } catch {
+            env = undefined;
+          }
+          const valid = env && typeof env === 'object' && !Array.isArray(env) && typeof env.event === 'string';
+          if (valid && Object.hasOwn(events, env.event) && typeof events[env.event] === 'function') {
+            const name = env.event;
+            Promise.resolve()
+              .then(() => events[name](client, env.data, this))
+              .then((result) => {
+                if (result !== undefined) client.send({ event: name, data: result });
+              })
+              .catch((err) => invokeOnError(err));
+            return;
+          }
+          if (typeof this.handlers.onMessage !== 'function') {
+            client.send({
+              event: 'error',
+              data: { message: valid ? `Unknown event: ${env.event.slice(0, 64)}` : 'Invalid message: expected {"event","data"} JSON' },
+            });
+            return;
+          }
+        }
       }
       if (typeof this.handlers.onMessage === 'function') {
         Promise.resolve()

@@ -24,6 +24,7 @@ import {
 import { Scope, runInInjectionContext } from './di.js';
 import { Router, joinPaths } from './router.js';
 import { isDtoClass, resolveDtoSchema } from './pipeline.js';
+import { generateOpenApiDocument } from './openapi.js';
 
 const CONTROLLER_DESCRIPTOR_BRAND = Symbol.for('nulweld.controllerDescriptor');
 const ROUTE_DESCRIPTOR_BRAND = Symbol.for('nulweld.routeDescriptor');
@@ -53,6 +54,7 @@ function createRouteBuilder(method) {
    *   filters?: any[],
    *   meta?: Record<string, any>,
    *   public?: boolean,
+   *   rawBody?: boolean | { maxBytes?: number },
    *   roles?: string[],
    *   permissions?: string[],
    *   anyPermissions?: string[],
@@ -100,6 +102,7 @@ function createRouteBuilder(method) {
       meta: {
         ...(config.meta || {}),
         ...(typeof config.public === 'boolean' ? { [ROUTE_META_KEYS.PUBLIC]: config.public } : {}),
+        ...(config.rawBody ? { [ROUTE_META_KEYS.RAW_BODY]: config.rawBody } : {}),
         ...(rolesList ? { [ROUTE_META_KEYS.ROLES]: rolesList } : {}),
         ...(permsList ? { [ROUTE_META_KEYS.PERMISSIONS]: permsList } : {}),
         ...(anyPermsList ? { [ROUTE_META_KEYS.ANY_PERMISSIONS]: anyPermsList } : {}),
@@ -793,6 +796,14 @@ export class RouteRegistry {
       handler: routeDef.handler,
     };
     this._upsertRoute(compiled);
+  }
+
+  /**
+   * OpenAPI 3.1 document generated from route metadata and `@nulweld/schema` schemas.
+   * @param {Parameters<typeof generateOpenApiDocument>[1]} [options]
+   */
+  getOpenApiDocument(options) {
+    return generateOpenApiDocument(this.routes, options);
   }
 
   /**
