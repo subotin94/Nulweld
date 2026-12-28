@@ -10,10 +10,10 @@
  * - Graceful SIGINT/SIGTERM shutdown for PM2 zero-downtime reloads.
  *
  * Usage:
- *   node scripts/serve-demo.mjs [--port 4500] [--host 127.0.0.1] [--dir dist/apps/demo] [--site-url https://nulweld.dev]
+ *   node scripts/serve-demo.mjs [--port 3004] [--host 127.0.0.1] [--dir dist/apps/demo] [--site-url https://nulweld.dev]
  *
  * Environment variables:
- *   PORT | NULWELD_DEMO_PORT   Listen port (default: 4500)
+ *   PORT | NULWELD_DEMO_PORT   Listen port (default: 3004)
  *   HOST                       Bind address (default: 127.0.0.1)
  *   DEMO_DIST_DIR              Built static root (default: dist/apps/demo)
  *   SITE_URL                   Canonical public origin for SSR SEO/sitemap/robots (e.g. https://nulweld.dev)
@@ -38,7 +38,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_ROOT_DIR = path.resolve(__dirname, '..');
 
-export const DEFAULT_DEMO_PORT = 4500;
+export const DEFAULT_DEMO_PORT = 3004;
 export const DEFAULT_DEMO_HOST = '127.0.0.1';
 export const DEFAULT_DEMO_DIST_REL = 'dist/apps/demo';
 export const DEFAULT_DRAIN_TIMEOUT_MS = 3500;
@@ -440,7 +440,7 @@ if (isExecutedDirectly()) {
 Nulweld Website Production Server
 
 Usage:
-  node scripts/serve-demo.mjs [--port 4500] [--host 127.0.0.1] [--dir dist/apps/demo] [--site-url https://nulweld.dev]
+  node scripts/serve-demo.mjs [--port 3004] [--host 127.0.0.1] [--dir dist/apps/demo] [--site-url https://nulweld.dev]
 `);
     process.exit(0);
   }

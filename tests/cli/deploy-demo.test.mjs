@@ -54,8 +54,8 @@ function findNativeBash() {
 
 describe('Production Demo Server (scripts/serve-demo.mjs)', () => {
   it('validates ports and parses CLI arguments cleanly', () => {
-    assert.equal(parsePort(undefined), 4500);
-    assert.equal(parsePort(''), 4500);
+    assert.equal(parsePort(undefined), 3004);
+    assert.equal(parsePort(''), 3004);
     assert.equal(parsePort('4600'), 4600);
     assert.equal(parsePort('0'), 0);
     assert.throws(() => parsePort('abc'), /Invalid PORT/);
@@ -329,7 +329,7 @@ describe('PM2 Ecosystem & Collision Guard (ecosystem.config.cjs, scripts/check-p
     assert.equal(defaultEco.apps.length, 1);
     assert.equal(defaultEco.apps[0].name, 'nulweld-demo');
     assert.equal(defaultEco.apps[0].script, 'scripts/serve-demo.mjs');
-    assert.equal(defaultEco.apps[0].env_production.PORT, '4500');
+    assert.equal(defaultEco.apps[0].env_production.PORT, '3004');
     assert.equal(defaultEco.apps[0].env_production.HOST, '127.0.0.1');
     assert.equal(defaultEco.apps[0].env_production.DEMO_DIST_DIR, 'dist/apps/demo');
     assert.equal(defaultEco.apps[0].env_production.NODE_ENV, 'production');

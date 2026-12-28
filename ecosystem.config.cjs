@@ -16,7 +16,7 @@ const pick = (key, fallback) => {
 };
 
 const appName = pick('PM2_APP_NAME', 'nulweld-demo');
-const port = pick('PORT', pick('NULWELD_DEMO_PORT', '4500'));
+const port = pick('PORT', pick('NULWELD_DEMO_PORT', '3004'));
 const host = pick('HOST', '127.0.0.1');
 const distDir = pick('DEMO_DIST_DIR', 'dist/apps/demo');
 const siteUrl = pick('SITE_URL', '');
