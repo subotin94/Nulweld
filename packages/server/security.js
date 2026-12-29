@@ -421,7 +421,7 @@ export function bodyParser(options = {}) {
  *   crossOriginOpenerPolicy?: string | false,
  *   crossOriginResourcePolicy?: string | false,
  *   dnsPrefetchControl?: 'off' | 'on' | false,
- *   contentSecurityPolicy?: string | Record<string, string | string[]> | false,
+ *   contentSecurityPolicy?: string | Record<string, string | string[] | boolean> | false,
  *   hsts?: boolean | { maxAge?: number, includeSubDomains?: boolean, preload?: boolean },
  *   permissionsPolicy?: string | false,
  * }} [options]
@@ -484,8 +484,21 @@ export function securityHeaders(options = {}) {
     const res = await next();
     if (res instanceof Response) {
       const headers = new Headers(res.headers);
+      const staged = ctx?.responseHeaders;
+      const hasStaged = typeof staged?.has === 'function' ? (name) => staged.has(name) : () => false;
+      /** @type {Map<string, string> | null} */
+      let defaultHeaders = ctx?._defaultSecurityHeaders instanceof Map ? ctx._defaultSecurityHeaders : null;
       for (const [k, v] of headersToSet) {
-        if (!headers.has(k)) headers.set(k, v);
+        if (!headers.has(k) && !hasStaged(k)) {
+          headers.set(k, v);
+          if (ctx && typeof ctx === 'object') {
+            if (!defaultHeaders) {
+              defaultHeaders = new Map();
+              ctx._defaultSecurityHeaders = defaultHeaders;
+            }
+            defaultHeaders.set(k.toLowerCase(), headers.get(k) ?? v);
+          }
+        }
       }
       return new Response(res.body, {
         status: res.status,
@@ -493,8 +506,10 @@ export function securityHeaders(options = {}) {
         headers,
       });
     }
-    for (const [k, v] of headersToSet) {
-      if (!ctx.responseHeaders.has(k)) ctx.responseHeaders.set(k, v);
+    if (ctx?.responseHeaders) {
+      for (const [k, v] of headersToSet) {
+        if (!ctx.responseHeaders.has(k)) ctx.responseHeaders.set(k, v);
+      }
     }
     return res;
   };

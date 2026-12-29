@@ -165,7 +165,7 @@ export class SiteHeader extends Component {
                 </a>
               </NcTooltip>
 
-              <NcTooltip text={t('SITE.NPM_TOOLTIP')} position="bottom">
+              <NcTooltip class="nw-npm-tooltip" text={t('SITE.NPM_TOOLTIP')} position="bottom">
                 <a
                   href={NPM_PACKAGE_URL}
                   target="_blank"

@@ -139,6 +139,53 @@ test('demo/: legacy Order Ops files removed; all .tsx/.ts/.scss compile cleanly 
   assert.match(cssWithoutComments, /\.nw-docs-sidebar\s*\{[^}]*position:\s*sticky/i);
   assert.match(cssWithoutComments, /\.nw-docs-toc\s*\{[^}]*position:\s*sticky/i);
   assert.doesNotMatch(cssWithoutComments, /\.nw-site\s*\{[^}]*overflow(?:-x)?:\s*hidden/i);
+
+  // M-12 & L-11: Demo header overflow safeguards, tooltip host hiding on mobile & dead CSS removal
+  assert.match(
+    cssWithoutComments,
+    /\.nw-brand-version\s*\{[^}]*white-space:\s*nowrap/i,
+    '.nw-brand-version must keep semver strings on a single line',
+  );
+  assert.match(
+    cssWithoutComments,
+    /\.nw-brand-version\s*\{[^}]*flex-shrink:\s*0/i,
+    '.nw-brand-version must not shrink/collapse inside .nw-brand',
+  );
+  assert.match(
+    cssWithoutComments,
+    /@media\s*\(max-width:\s*420px\)\s*\{[^@]*\.nw-brand-version\s*\{[^}]*display:\s*none/i,
+    '.nw-brand-version must hide on narrow mobile screens (<= 420px)',
+  );
+  assert.match(
+    cssWithoutComments,
+    /@media\s*\(max-width:\s*620px\)\s*\{[^@]*\.nw-npm-tooltip\s*\{[^}]*display:\s*none/i,
+    '.nw-npm-tooltip host flex item must hide below $bp-mobile (620px) so no phantom flex gap remains',
+  );
+  assert.match(
+    cssWithoutComments,
+    /@media\s*\(max-width:\s*620px\)\s*\{[^@]*\.nw-navbar-inner\s*\{[^}]*padding:\s*0\s+var\(--spacing-sm\)/i,
+    '.nw-navbar-inner must tighten horizontal padding below $bp-mobile',
+  );
+  assert.match(
+    cssWithoutComments,
+    /@media\s*\(max-width:\s*620px\)\s*\{[^@]*\.nw-navbar-right\s*\{[^}]*gap:\s*var\(--spacing-xs\)/i,
+    '.nw-navbar-right must tighten flex gap below $bp-mobile',
+  );
+  assert.match(
+    cssWithoutComments,
+    /@media\s*\(max-width:\s*1120px\)\s*\{[^@]*\.nw-search-trigger-keys\s*\{[^}]*display:\s*none/i,
+    '.nw-search-trigger-keys must hide below $bp-desktop (1120px) to prevent 901px-1120px clipping',
+  );
+  assert.match(
+    cssWithoutComments,
+    /@media\s*\(max-width:\s*1120px\)\s*\{[^@]*\.nw-theme-toggle\s*\{[^}]*padding:\s*0;[^}]*width:\s*var\(--button-sm-height\)/i,
+    '.nw-theme-toggle must compact to icon-only square dimensions below $bp-desktop (1120px)',
+  );
+  assert.doesNotMatch(
+    cssWithoutComments,
+    /nc-badge\[tabindex=['"]?0['"]?\]/i,
+    'Dead .nw-navbar-right nc-badge[tabindex="0"] rule (L-11) must be removed',
+  );
 });
 
 test('demo/: SSR renders Home, all 17 Docs (Start/Workspace/Frontend/Backend/Full-Stack/Operations), all 38 Nulweld Components (Nc*), and all 5 Playground labs cleanly', async () => {
@@ -2128,6 +2175,11 @@ test('demo/ & npm manifests: public GitHub + npm URLs on every package, README, 
     assert.ok(homeDoc.head.includes(`"${expectedNpmHref}"`), 'Home JSON-LD sameAs must include npm package URL');
     assert.ok(homeDoc.html.includes('nw-github-btn'), 'Header must render GitHub Star button');
     assert.ok(homeDoc.html.includes('nw-npm-btn'), 'Header must render npm link button');
+    assert.match(
+      homeDoc.html,
+      /<span[^>]*class="nc-tooltip-host nw-npm-tooltip"[^>]*>\s*<a[^>]*class="nw-npm-btn"/,
+      'Header npm NcTooltip host must forward class="nw-npm-tooltip" onto .nc-tooltip-host',
+    );
     assert.ok(homeDoc.html.includes('nw-hero-github-link'), 'Hero must render Star on GitHub link');
     assert.ok(homeDoc.html.includes('nw-hero-npm-link'), 'Hero must render View on npm link');
     assert.ok(homeDoc.html.includes('nw-github-cta'), 'Closing CTA banner must render Star on GitHub CTA');
@@ -2206,9 +2258,21 @@ test('demo/ & npm manifests: public GitHub + npm URLs on every package, README, 
       false,
       'Stale hardcoded v0.1 header version badge must not appear',
     );
+    // L-10: Assert specific NcBadge markup from ComponentMiniPreview (not tautological via <SiteHeader />)
+    const expectedNavbarPreviewBadge = `class="nc-badge nc-badge-default nc-badge-sm">v${rootPkg.version}</span>`;
+    assert.equal(
+      homeDoc.html.includes(expectedNavbarPreviewBadge),
+      false,
+      'Navbar preview NcBadge assertion must not trivially match <SiteHeader /> on Home',
+    );
     assert.ok(
-      compsDoc.html.includes(`>v${rootPkg.version}<`),
-      `Components Navbar preview badge must render current version "v${rootPkg.version}"`,
+      compsDoc.html.includes(expectedNavbarPreviewBadge),
+      `Components Navbar preview badge must render NcBadge with current version "v${rootPkg.version}"`,
+    );
+    assert.equal(
+      compsDoc.html.includes('class="nc-badge nc-badge-default nc-badge-sm">v0.1</span>'),
+      false,
+      'Stale hardcoded v0.1 Components Navbar preview badge must not appear',
     );
     const messagesMod = await import(pathToFileURL(path.join(mirrorDir, 'i18n/messages.mjs')).href);
     assert.equal(messagesMod.messages.en.SITE.VERSION, `v${rootPkg.version}`);

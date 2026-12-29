@@ -6,68 +6,165 @@
  * Zero external dependencies, zero `eval` / `new Function`.
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { createRequire, stripTypeScriptTypes } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+/** @typedef {{ transformDecoratorsDetailed: (src: string, opts?: any) => any, needsDecoratorTransform?: (src: string) => boolean }} DecoratorCompilerModule */
 
 const requireFromHere = createRequire(import.meta.url);
-/** @type {{ transformDecoratorsDetailed: (src: string, opts?: any) => any, needsDecoratorTransform?: (src: string) => boolean } | null} */
+/** @type {DecoratorCompilerModule | null} */
 let cachedDecoratorCompiler = null;
-/** @type {Promise<{ transformDecoratorsDetailed: (src: string, opts?: any) => any, needsDecoratorTransform?: (src: string) => boolean } | null> | null} */
-let decoratorCompilerPromise = null;
+/** @type {Map<string, DecoratorCompilerModule>} */
+const cachedDecoratorCompilers = new Map();
+/** @type {Map<string, Promise<DecoratorCompilerModule | null>>} */
+const inFlightDecoratorLoads = new Map();
+
+/**
+ * Resolve a local filesystem path to its canonical real path when it exists on disk.
+ * Uses `fs.realpathSync.native` when available so symlinks and Windows drive/path casing
+ * canonicalize identically across callers.
+ * @param {string} fsPath
+ * @returns {string}
+ */
+function resolveRealCompilerPath(fsPath) {
+  try {
+    return typeof fs.realpathSync.native === 'function'
+      ? fs.realpathSync.native(fsPath)
+      : fs.realpathSync(fsPath);
+  } catch {
+    try {
+      return fs.realpathSync(fsPath);
+    } catch {
+      return path.resolve(fsPath);
+    }
+  }
+}
+
+/**
+ * Canonicalize a compiler file path or `file:` URL into a stable `file:` href so equivalent
+ * targets (symlinks, relative segments, Windows drive casing) share a single cache and
+ * in-flight promise key.
+ * @param {string | URL} target
+ * @returns {string}
+ */
+function canonicalizeCompilerHref(target) {
+  if (target instanceof URL) {
+    if (target.protocol !== 'file:') return target.href;
+    try {
+      const realPath = resolveRealCompilerPath(fileURLToPath(target));
+      const realUrl = pathToFileURL(realPath);
+      realUrl.search = target.search;
+      realUrl.hash = target.hash;
+      return realUrl.href;
+    } catch {
+      return target.href;
+    }
+  }
+  if (typeof target === 'string' && target.startsWith('file:')) {
+    try {
+      const parsed = new URL(target);
+      const realPath = resolveRealCompilerPath(fileURLToPath(parsed));
+      const realUrl = pathToFileURL(realPath);
+      realUrl.search = parsed.search;
+      realUrl.hash = parsed.hash;
+      return realUrl.href;
+    } catch {
+      return target;
+    }
+  }
+  const resolved = path.resolve(String(target));
+  return pathToFileURL(resolveRealCompilerPath(resolved)).href;
+}
+
+/**
+ * Resolve the canonical `file:` href for the default `@nulweld/server` decorator compiler.
+ * Keep the literal `new URL(..., import.meta.url)` expression intact so package staging
+ * rewrites it cleanly to `import.meta.resolve(...)`.
+ * @returns {string}
+ */
+function getDefaultDecoratorCompilerHref() {
+  return canonicalizeCompilerHref(
+    new URL('../server/decorator-compiler.mjs', import.meta.url),
+  );
+}
+
+/**
+ * Load a decorator compiler module by its canonical `file:` href, deduplicating concurrent
+ * `import(href)` calls per canonical href and cleaning up finished entries in `.finally()`
+ * so failures never poison other hrefs or future retries.
+ *
+ * Returns `null` ONLY on `ERR_MODULE_NOT_FOUND` / `ENOENT`; all other errors
+ * (e.g. `ERR_UNSUPPORTED_DIR_IMPORT`, syntax errors) propagate cleanly.
+ *
+ * @param {string} href
+ * @returns {Promise<DecoratorCompilerModule | null>}
+ */
+function loadDecoratorByHref(href) {
+  const cached = cachedDecoratorCompilers.get(href);
+  if (cached) {
+    cachedDecoratorCompiler = cached;
+    return Promise.resolve(cached);
+  }
+  const existing = inFlightDecoratorLoads.get(href);
+  if (existing) {
+    return existing;
+  }
+  const pending = import(href)
+    .then((mod) => {
+      const typedMod = /** @type {DecoratorCompilerModule} */ (mod);
+      cachedDecoratorCompilers.set(href, typedMod);
+      cachedDecoratorCompiler = typedMod;
+      return typedMod;
+    })
+    .catch((err) => {
+      const code = err && typeof err === 'object' ? /** @type {any} */ (err).code : undefined;
+      if (code === 'ERR_MODULE_NOT_FOUND' || code === 'ENOENT') {
+        return null;
+      }
+      throw err;
+    })
+    .finally(() => {
+      if (inFlightDecoratorLoads.get(href) === pending) {
+        inFlightDecoratorLoads.delete(href);
+      }
+    });
+  inFlightDecoratorLoads.set(href, pending);
+  return pending;
+}
 
 /**
  * Asynchronously preload `@nulweld/server`'s zero-dep decorator compiler via ESM `import()`
- * and share a single in-flight promise across concurrent callers (`nulweld run-many -t build`,
- * `buildProject`, `compileServerProject`, `startDevServer`) so Node 24 never races an in-flight
- * `import(decorator-compiler.mjs)` with synchronous `createRequire(decorator-compiler.mjs)`.
+ * and share per-canonical-href in-flight promises across concurrent callers (`nulweld run-many -t build`,
+ * `buildProject`, `compileServerProject`, `startDevServer`, `createWorkspaceWatcher`) so Node 24
+ * never races an in-flight `import(decorator-compiler.mjs)` with synchronous `createRequire(decorator-compiler.mjs)`.
  *
  * Returns `null` when `@nulweld/server` is not installed (keeping it genuinely optional for
  * decorator-free frontends) unless `required: true` is passed.
  *
  * @param {{ compilerPath?: string | null, required?: boolean }} [options]
- * @returns {Promise<{ transformDecoratorsDetailed: (src: string, opts?: any) => any, needsDecoratorTransform?: (src: string) => boolean } | null>}
+ * @returns {Promise<DecoratorCompilerModule | null>}
  */
 export async function preloadDecoratorCompiler(options = {}) {
-  if (cachedDecoratorCompiler) return cachedDecoratorCompiler;
   const { compilerPath = null, required = false } = options || {};
-  const targetHref =
-    typeof compilerPath === 'string' && compilerPath
-      ? (compilerPath.startsWith('file:') ? compilerPath : pathToFileURL(compilerPath).href)
-      : new URL('../server/decorator-compiler.mjs', import.meta.url).href;
+  const defaultHref = getDefaultDecoratorCompilerHref();
 
-  if (!decoratorCompilerPromise) {
-    decoratorCompilerPromise = import(targetHref)
-      .then((mod) => {
-        cachedDecoratorCompiler = mod;
-        return mod;
-      })
-      .catch((err) => {
-        decoratorCompilerPromise = null;
-        const code = err && typeof err === 'object' ? /** @type {any} */ (err).code : undefined;
-        if (code === 'ERR_MODULE_NOT_FOUND' || code === 'ENOENT') {
-          return null;
-        }
-        throw err;
-      });
-  }
-
-  const mod = await decoratorCompilerPromise;
-  if (mod) return mod;
+  /** @type {DecoratorCompilerModule | null} */
+  let mod = null;
 
   if (typeof compilerPath === 'string' && compilerPath) {
-    try {
-      const loaded = await import(targetHref);
-      cachedDecoratorCompiler = loaded;
-      return loaded;
-    } catch (err) {
-      if (!required) {
-        const code = err && typeof err === 'object' ? /** @type {any} */ (err).code : undefined;
-        if (code === 'ERR_MODULE_NOT_FOUND' || code === 'ENOENT') {
-          return null;
-        }
-      }
-      throw err;
+    const explicitHref = canonicalizeCompilerHref(compilerPath);
+    mod = await loadDecoratorByHref(explicitHref);
+    if (!mod && explicitHref !== defaultHref) {
+      mod = await loadDecoratorByHref(defaultHref);
     }
+  } else {
+    mod = await loadDecoratorByHref(defaultHref);
+  }
+
+  if (mod) {
+    return mod;
   }
 
   if (required) {
@@ -86,7 +183,11 @@ export async function preloadDecoratorCompiler(options = {}) {
 function loadDecoratorCompiler() {
   if (cachedDecoratorCompiler) return cachedDecoratorCompiler;
   try {
-    cachedDecoratorCompiler = requireFromHere('../server/decorator-compiler.mjs');
+    const loaded = /** @type {DecoratorCompilerModule} */ (
+      requireFromHere('../server/decorator-compiler.mjs')
+    );
+    cachedDecoratorCompiler = loaded;
+    cachedDecoratorCompilers.set(getDefaultDecoratorCompilerHref(), loaded);
     return cachedDecoratorCompiler;
   } catch (err) {
     throw new Error(

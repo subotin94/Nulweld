@@ -37,6 +37,7 @@ import {
   parsePortOption,
   readNulweldConfig,
   resolveOfficialPackageAsset,
+  resolveOptionalDecoratorCompilerPath,
   resolveSafePath,
   resolveWorkspacePackageFile,
   sha256Hex,
@@ -1654,6 +1655,32 @@ export function createWorkspaceWatcher({
   const scssPartialMap = new Map();
   // Reverse index Map<normalizedEntryKey, { entryAbs: string, depKeys: Set<string> }>
   const scssEntryToDeps = new Map();
+  let decoratorCompilerLoaded = false;
+
+  async function ensureDecoratorCompilerPreloaded(absFile, candidateFrontends = frontends) {
+    const realFile = safeRealpathOrResolved(absFile);
+    const matchingFe =
+      candidateFrontends.find(
+        (fe) =>
+          isPathInsideOrReal(fe?.appDir, absFile, realFile) ||
+          isPathInsideOrReal(fe?.libsDir, absFile, realFile) ||
+          isPathInsideOrReal(fe?.packagesDir, absFile, realFile),
+      ) ||
+      candidateFrontends[0] ||
+      frontends[0] ||
+      null;
+    const pkgDir = matchingFe?.packagesDir || workspace?.packagesDir || null;
+    const appDir = matchingFe?.appDir || null;
+    const optionalCompilerPath = resolveOptionalDecoratorCompilerPath(pkgDir, rootDir, appDir);
+    if (decoratorCompilerLoaded && !optionalCompilerPath) return;
+    const mod = await preloadDecoratorCompiler({
+      compilerPath: optionalCompilerPath,
+      required: false,
+    });
+    if (mod) {
+      decoratorCompilerLoaded = true;
+    }
+  }
 
   function refreshGraph() {
     try {
@@ -2294,6 +2321,7 @@ export function createWorkspaceWatcher({
               ? { ok: true, missing: false, content: prefetched.content, stat: prefetched.stat }
               : await readFileForValidation(absFile, 4, { retryTransientEmpty: true });
           if (readRes.missing) continue;
+          await ensureDecoratorCompilerPreloaded(absFile, affectedFrontends);
           const isJsx = ext === '.tsx' || ext === '.jsx';
           const jsxEntry = isJsx ? transformedJsxByFile?.get(normKey) || null : null;
           const pretransformedJsx =
@@ -2939,14 +2967,7 @@ export async function startDevServer({
     : hasRootPackagesDir
       ? rootPackagesDir
       : CLI_PACKAGES_DIR;
-  let optionalCompilerPath = path.join(packagesDir, 'server', 'decorator-compiler.mjs');
-  if (!fs.existsSync(optionalCompilerPath)) {
-    try {
-      optionalCompilerPath = resolveWorkspacePackageFile(rootDir, 'server', 'decorator-compiler.mjs');
-    } catch {
-      optionalCompilerPath = null;
-    }
-  }
+  const optionalCompilerPath = resolveOptionalDecoratorCompilerPath(packagesDir, rootDir, appDir);
   await preloadDecoratorCompiler({ compilerPath: optionalCompilerPath, required: false });
   const libsDir = workspace?.libsDir || path.join(rootDir, 'libs');
 

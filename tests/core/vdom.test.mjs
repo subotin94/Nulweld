@@ -27,6 +27,8 @@ import {
   __applyMemberDecorators,
 } from '../../packages/core/index.js';
 import { MockDocument, parseSsrHtmlInto } from './_mock-dom.mjs';
+import { hydrateNode } from '../../packages/core/hydrate.js';
+import { patchStyle } from '../../packages/core/dom-utils.js';
 
 describe('vdom — mount, patch, props, Class Components, auto-tracking signals, keyed diff & hydration', () => {
   it('mounts, updates, handles props (class/className, style, booleans, form value, events, refs), and cleans up on unmount', () => {
@@ -1639,5 +1641,548 @@ describe('vdom — mount, patch, props, Class Components, auto-tracking signals,
     assert.equal(fbEl.style.getPropertyValue('width'), '', 'Rolled-back branch style must not leak onto ErrorBoundary fallback');
     assert.equal(fbEl.style.getPropertyValue('border-color'), 'amber');
     render(null, container4);
+  });
+
+  it('H-1: hydrate() restores SSR string styles under real-browser strict CSP (intact style attr + empty CSSOM) with zero writes on matching non-CSP SSR', () => {
+    const doc = new MockDocument();
+    const spyElement = (el) => {
+      const log = { setProperty: [], removeProperty: [], setAttributeStyle: 0, removeAttributeStyle: 0 };
+      const origSetProp = el.style.setProperty.bind(el.style);
+      const origRemProp = el.style.removeProperty.bind(el.style);
+      const origSetAttr = el.setAttribute.bind(el);
+      const origRemAttr = el.removeAttribute.bind(el);
+      el.style.setProperty = (k, v, p) => {
+        log.setProperty.push([k, v, p ?? '']);
+        return origSetProp(k, v, p);
+      };
+      el.style.removeProperty = (k) => {
+        log.removeProperty.push(k);
+        return origRemProp(k);
+      };
+      el.setAttribute = (k, v) => {
+        if (String(k).toLowerCase() === 'style') log.setAttributeStyle++;
+        return origSetAttr(k, v);
+      };
+      el.removeAttribute = (k) => {
+        if (String(k).toLowerCase() === 'style') log.removeAttributeStyle++;
+        return origRemAttr(k);
+      };
+      return log;
+    };
+
+    // 1. Real-browser strict CSP (`style-src-attr 'none'`): browser keeps `getAttribute('style') === sanitized` verbatim while CSSOM stays empty
+    const container1 = doc.createElement('div');
+    const cspStrEl = doc.createElement('div');
+    cspStrEl._attrs.set('style', 'color:red;width:48px;border-color:gold ! important');
+    assert.equal(cspStrEl.getAttribute('style'), 'color:red;width:48px;border-color:gold ! important');
+    assert.equal(cspStrEl.style.getPropertyValue('color'), '', 'CSSOM must start empty under strict CSP');
+
+    const cspDupEl = doc.createElement('span');
+    cspDupEl._attrs.set('style', 'color:green;color:blue');
+    cspStrEl.appendChild(cspDupEl);
+    container1.appendChild(cspStrEl);
+
+    const cspStrSpy = spyElement(cspStrEl);
+    const cspDupSpy = spyElement(cspDupEl);
+
+    hydrate(
+      h(
+        'div',
+        { style: 'color: red; width: 48px; border-color: gold ! important' },
+        h('span', { style: 'color: green; color: blue' }),
+      ),
+      container1,
+      { strict: true },
+    );
+
+    assert.equal(cspStrSpy.setAttributeStyle, 0, 'Strict CSP string hydration must never call setAttribute("style", ...)');
+    assert.equal(cspStrSpy.removeProperty.length, 0);
+    assert.equal(cspStrEl.style.getPropertyValue('color'), 'red');
+    assert.equal(cspStrEl.style.getPropertyValue('width'), '48px');
+    assert.equal(cspStrEl.style.getPropertyValue('border-color'), 'gold');
+    assert.equal(cspStrEl.style.getPropertyPriority('border-color'), 'important');
+
+    // Last-wins Map: duplicate declaration writes only the winning value once
+    assert.equal(cspDupSpy.setAttributeStyle, 0);
+    assert.deepEqual(cspDupSpy.setProperty, [['color', 'blue', '']]);
+    assert.equal(cspDupEl.style.getPropertyValue('color'), 'blue');
+    render(null, container1);
+
+    // 2. Non-CSP matching SSR (including `! important`, shorthand `margin:10px`, and case-sensitive `--HeroGlow`) performs ZERO writes
+    const container2 = doc.createElement('div');
+    const matchEl = doc.createElement('div');
+    matchEl.setAttribute('style', 'border-color:#d4af37 ! important;margin:10px;--HeroGlow:gold');
+    const matchStrEl = doc.createElement('span');
+    matchStrEl.setAttribute('style', 'color:red !important;padding:4px');
+    matchEl.appendChild(matchStrEl);
+    container2.appendChild(matchEl);
+
+    // Verify MockElement.setAttribute parsed `! important` / `!important` into CSSOM priorities (L-4)
+    assert.equal(matchEl.style.getPropertyValue('border-color'), '#d4af37');
+    assert.equal(matchEl.style.getPropertyPriority('border-color'), 'important');
+    assert.equal(matchStrEl.style.getPropertyValue('color'), 'red');
+    assert.equal(matchStrEl.style.getPropertyPriority('color'), 'important');
+
+    const matchSpy = spyElement(matchEl);
+    const matchStrSpy = spyElement(matchStrEl);
+
+    hydrate(
+      h(
+        'div',
+        { style: { borderColor: '#d4af37 ! important', margin: '10px', '--HeroGlow': 'gold' } },
+        h('span', { style: 'color: red !important; padding: 4px' }),
+      ),
+      container2,
+      { strict: true },
+    );
+
+    assert.equal(matchSpy.setProperty.length, 0);
+    assert.equal(matchSpy.removeProperty.length, 0);
+    assert.equal(matchSpy.setAttributeStyle, 0);
+    assert.equal(matchSpy.removeAttributeStyle, 0);
+    assert.equal(matchStrSpy.setProperty.length, 0);
+    assert.equal(matchStrSpy.removeProperty.length, 0);
+    assert.equal(matchStrSpy.setAttributeStyle, 0);
+    assert.equal(matchStrSpy.removeAttributeStyle, 0);
+    render(null, container2);
+  });
+
+  it('H-2: patchStyle uses CSP-safe CSSOM for string styles on client render(), reactive updates, and non-strict hydration fallback', () => {
+    const doc = new MockDocument();
+    let totalStyleAttrWrites = 0;
+    const origCreateEl = doc.createElement.bind(doc);
+    doc.createElement = (tag) => {
+      const el = origCreateEl(tag);
+      const origSetAttr = el.setAttribute.bind(el);
+      el.setAttribute = (k, v) => {
+        if (String(k).toLowerCase() === 'style') totalStyleAttrWrites++;
+        return origSetAttr(k, v);
+      };
+      return el;
+    };
+
+    // 1. Client render() + reactive string -> string -> object -> string -> unsafe-only updates
+    const container = doc.createElement('div');
+    const styleSig = signal('color: red; padding: 8px; --gap: 4px');
+
+    function ReactiveStyled() {
+      return h('div', { style: styleSig.value }, 'box');
+    }
+
+    render(h(ReactiveStyled), container);
+    const box = container.firstChild;
+    assert.equal(totalStyleAttrWrites, 0);
+    assert.equal(box.style.getPropertyValue('color'), 'red');
+    assert.equal(box.style.getPropertyValue('padding'), '8px');
+    assert.equal(box.style.getPropertyValue('--gap'), '4px');
+
+    // Reactive string -> string (prunes padding, updates color, preserves --gap)
+    styleSig.value = 'color: blue ! important; --gap: 4px';
+    assert.equal(totalStyleAttrWrites, 0);
+    assert.equal(box.style.getPropertyValue('color'), 'blue');
+    assert.equal(box.style.getPropertyPriority('color'), 'important');
+    assert.equal(box.style.getPropertyValue('padding'), '');
+    assert.equal(box.style.getPropertyValue('--gap'), '4px');
+
+    // Reactive string -> object
+    styleSig.value = { color: 'green', marginTop: 12 };
+    assert.equal(totalStyleAttrWrites, 0);
+    assert.equal(box.style.getPropertyValue('color'), 'green');
+    assert.equal(box.style.getPropertyPriority('color'), '');
+    assert.equal(box.style.getPropertyValue('margin-top'), '12px');
+    assert.equal(box.style.getPropertyValue('--gap'), '');
+
+    // Reactive object -> string (prunes margin-top)
+    styleSig.value = 'color: green; opacity: 0.5';
+    assert.equal(totalStyleAttrWrites, 0);
+    assert.equal(box.style.getPropertyValue('color'), 'green');
+    assert.equal(box.style.getPropertyValue('opacity'), '0.5');
+    assert.equal(box.style.getPropertyValue('margin-top'), '');
+
+    // Reactive string -> all-unsafe string clears style
+    styleSig.value = 'background: url(https://evil.test/x)';
+    assert.equal(totalStyleAttrWrites, 0);
+    assert.equal(box.style.getPropertyValue('color'), '');
+    assert.equal(box.style.getPropertyValue('opacity'), '');
+    assert.equal(box.hasAttribute('style'), false);
+    render(null, container);
+
+    // 2. Non-strict hydrate() mismatch fallback with string style uses zero setAttribute('style', ...)
+    const fbContainer = doc.createElement('div');
+    fbContainer.appendChild(doc.createElement('p'));
+    let mismatchSeen = false;
+    hydrate(
+      h('section', { style: 'color: navy; padding: 6px; border-color: gold ! important' }, 'recovered'),
+      fbContainer,
+      { onMismatch: () => { mismatchSeen = true; } },
+    );
+    assert.equal(mismatchSeen, true);
+    assert.equal(totalStyleAttrWrites, 0, 'Non-strict hydration fallback must never call setAttribute("style", ...)');
+    assert.equal(fbContainer.firstChild.style.getPropertyValue('color'), 'navy');
+    assert.equal(fbContainer.firstChild.style.getPropertyValue('padding'), '6px');
+    assert.equal(fbContainer.firstChild.style.getPropertyValue('border-color'), 'gold');
+    assert.equal(fbContainer.firstChild.style.getPropertyPriority('border-color'), 'important');
+    render(null, fbContainer);
+
+    // 3. Non-CSSOM fallback (element without style.setProperty) still sanitizes strings and objects (including L-1)
+    const attrs = new Map();
+    const nonCssomEl = {
+      style: {},
+      setAttribute(k, v) { attrs.set(k, v); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+    };
+    patchStyle(nonCssomEl, undefined, 'color: red /*; font-family: "Segoe UI", sans-serif; --bad: "unclosed');
+    assert.equal(attrs.get('style'), 'font-family:"Segoe UI", sans-serif');
+    patchStyle(nonCssomEl, undefined, {
+      color: 'red /*',
+      background: 'green "unclosed',
+      fontFamily: "'Noto Sans', sans-serif",
+    });
+    assert.equal(nonCssomEl.style.color, '');
+    assert.equal(nonCssomEl.style.background, '');
+    assert.equal(nonCssomEl.style.fontFamily, "'Noto Sans', sans-serif");
+  });
+
+  it('M-1: syncHydratedStyle prunes stale/tampered SSR inline styles on omitted/undefined object keys, omitted string keys, explicit style: undefined, empty {}, and CSSOM-only elements', () => {
+    const doc = new MockDocument();
+    const spyElement = (el) => {
+      const log = { setProperty: [], removeProperty: [], setAttributeStyle: 0, removeAttributeStyle: 0 };
+      const origSetProp = el.style.setProperty.bind(el.style);
+      const origRemProp = el.style.removeProperty.bind(el.style);
+      const origSetAttr = el.setAttribute.bind(el);
+      const origRemAttr = el.removeAttribute.bind(el);
+      el.style.setProperty = (k, v, p) => {
+        log.setProperty.push([k, v, p ?? '']);
+        return origSetProp(k, v, p);
+      };
+      el.style.removeProperty = (k) => {
+        log.removeProperty.push(k);
+        return origRemProp(k);
+      };
+      el.setAttribute = (k, v) => {
+        if (String(k).toLowerCase() === 'style') log.setAttributeStyle++;
+        return origSetAttr(k, v);
+      };
+      el.removeAttribute = (k) => {
+        if (String(k).toLowerCase() === 'style') log.removeAttributeStyle++;
+        return origRemAttr(k);
+      };
+      return log;
+    };
+
+    const container = doc.createElement('div');
+    const objOmitEl = doc.createElement('div');
+    objOmitEl.setAttribute('style', 'color:red;padding:8px;width:100px;background:url(https://evil.test/x)');
+    const strOmitEl = doc.createElement('div');
+    strOmitEl.setAttribute('style', 'color:blue;padding:12px;margin:4px');
+    const explicitUndefEl = doc.createElement('div');
+    explicitUndefEl.setAttribute('style', 'color:crimson');
+    const emptyObjEl = doc.createElement('div');
+    emptyObjEl.setAttribute('style', 'opacity:0.5');
+    const cleanEmptyEl = doc.createElement('div');
+    const cssomOnlyEl = doc.createElement('div');
+    cssomOnlyEl.style._props.set('color', 'teal');
+    cssomOnlyEl.style._props.set('padding', '6px');
+    // Intentionally no `style` attribute on cssomOnlyEl
+    assert.equal(cssomOnlyEl.getAttribute('style'), null);
+    assert.equal(cssomOnlyEl.style.length, 2);
+
+    const root = doc.createElement('section');
+    root.appendChild(objOmitEl);
+    root.appendChild(strOmitEl);
+    root.appendChild(explicitUndefEl);
+    root.appendChild(emptyObjEl);
+    root.appendChild(cleanEmptyEl);
+    root.appendChild(cssomOnlyEl);
+    container.appendChild(root);
+
+    const objSpy = spyElement(objOmitEl);
+    const strSpy = spyElement(strOmitEl);
+    const cleanSpy = spyElement(cleanEmptyEl);
+
+    hydrate(
+      h(
+        'section',
+        null,
+        h('div', { style: { color: 'red', width: undefined, background: 'url(https://evil.test/x)' } }),
+        h('div', { style: 'color: blue' }),
+        h('div', { style: undefined }),
+        h('div', { style: {} }),
+        h('div', { style: {} }),
+        h('div', { style: { color: 'teal' } }),
+      ),
+      container,
+      { strict: true },
+    );
+
+    // Object style: pruned padding, width (explicit undefined), and tampered background; untouched color (0 setProperty!)
+    assert.equal(objOmitEl.style.getPropertyValue('color'), 'red');
+    assert.equal(objOmitEl.style.getPropertyValue('padding'), '');
+    assert.equal(objOmitEl.style.getPropertyValue('width'), '');
+    assert.equal(objOmitEl.style.getPropertyValue('background'), '');
+    assert.equal(objSpy.setProperty.length, 0);
+    assert.deepEqual(objSpy.removeProperty.sort(), ['background', 'padding', 'width']);
+
+    // String style: pruned padding and margin; untouched color (0 setProperty!)
+    assert.equal(strOmitEl.style.getPropertyValue('color'), 'blue');
+    assert.equal(strOmitEl.style.getPropertyValue('padding'), '');
+    assert.equal(strOmitEl.style.getPropertyValue('margin'), '');
+    assert.equal(strSpy.setProperty.length, 0);
+    assert.deepEqual(strSpy.removeProperty.sort(), ['margin', 'padding']);
+
+    // Explicit `style: undefined` and `style: {}` cleared stale SSR style attribute
+    assert.equal(explicitUndefEl.hasAttribute('style'), false);
+    assert.equal(explicitUndefEl.style.getPropertyValue('color'), '');
+    assert.equal(emptyObjEl.hasAttribute('style'), false);
+    assert.equal(emptyObjEl.style.getPropertyValue('opacity'), '');
+
+    // Clean element with empty `{}` had zero DOM writes
+    assert.equal(cleanSpy.setProperty.length, 0);
+    assert.equal(cleanSpy.removeProperty.length, 0);
+    assert.equal(cleanSpy.setAttributeStyle, 0);
+    assert.equal(cleanSpy.removeAttributeStyle, 0);
+
+    // CSSOM-only element pruned omitted `padding` while keeping `color`
+    assert.equal(cssomOnlyEl.style.getPropertyValue('color'), 'teal');
+    assert.equal(cssomOnlyEl.style.getPropertyValue('padding'), '');
+
+    render(null, container);
+  });
+
+  it('M-2: hydrate() pre-extracts style plans inside ErrorBoundary and isolates post-commit DOM style/event errors', () => {
+    const doc = new MockDocument();
+
+    // 1. Throwing getter on style object inside ErrorBoundary is caught and rolls back earlier sibling styles/events
+    const container1 = doc.createElement('div');
+    const firstEl = doc.createElement('div');
+    firstEl.appendChild(doc.createTextNode('a'));
+    const secondEl = doc.createElement('span');
+    secondEl.appendChild(doc.createTextNode('b'));
+    container1.appendChild(firstEl);
+    container1.appendChild(secondEl);
+
+    let caughtErr = null;
+    let leakedClicks = 0;
+    const throwingStyle = {};
+    Object.defineProperty(throwingStyle, 'color', {
+      enumerable: true,
+      get() {
+        throw new Error('style-getter-boom');
+      },
+    });
+
+    hydrate(
+      h(
+        ErrorBoundary,
+        {
+          onError: (err) => { caughtErr = err; },
+          fallback: () =>
+            h(Fragment, null, h('div', { style: { color: 'green' } }, 'a'), h('span', null, 'b')),
+        },
+        h(
+          Fragment,
+          null,
+          h('div', { style: { width: 999 }, onClick: () => { leakedClicks++; } }, 'a'),
+          h('span', { style: throwingStyle }, 'b'),
+        ),
+      ),
+      container1,
+      { strict: true },
+    );
+
+    assert.ok(caughtErr instanceof Error && caughtErr.message === 'style-getter-boom');
+    assert.equal(firstEl.style.getPropertyValue('width'), '', 'Earlier sibling style must roll back when style getter throws');
+    assert.equal(firstEl.style.getPropertyValue('color'), 'green');
+    firstEl.dispatchEvent('click');
+    assert.equal(leakedClicks, 0, 'Earlier sibling event listener must roll back when style getter throws');
+    render(null, container1);
+
+    // 2. Throwing Proxy `ownKeys` on style inside ErrorBoundary is caught cleanly
+    const container2 = doc.createElement('div');
+    const proxyEl = doc.createElement('div');
+    proxyEl.appendChild(doc.createTextNode('fb'));
+    container2.appendChild(proxyEl);
+    const throwingProxy = new Proxy({}, {
+      ownKeys() {
+        throw new Error('proxy-ownkeys-boom');
+      },
+    });
+    hydrate(
+      h(
+        ErrorBoundary,
+        { fallback: () => h('div', { style: { opacity: 0.9 } }, 'fb') },
+        h('div', { style: throwingProxy }, 'fb'),
+      ),
+      container2,
+      { strict: true },
+    );
+    assert.equal(proxyEl.style.getPropertyValue('opacity'), '0.9');
+    render(null, container2);
+
+    // 3. Mutable style object is snapshotted during hydrateNode before later siblings run
+    const container3 = doc.createElement('div');
+    const snapEl = doc.createElement('div');
+    const mutEl = doc.createElement('span');
+    container3.appendChild(snapEl);
+    container3.appendChild(mutEl);
+    const sharedStyle = { color: 'purple' };
+    function Mutator() {
+      sharedStyle.color = 'mutated-later';
+      return h('span', null);
+    }
+    hydrate(
+      h(Fragment, null, h('div', { style: sharedStyle }), h(Mutator)),
+      container3,
+      { strict: true },
+    );
+    assert.equal(snapEl.style.getPropertyValue('color'), 'purple');
+    render(null, container3);
+
+    // 4. Post-commit DOM error in hydratedStyles / hydratedEvents is isolated per-entry so remaining styles, events, refs, and effects still run
+    const container4 = doc.createElement('div');
+    const badStyleEl = doc.createElement('div');
+    const badEventEl = doc.createElement('button');
+    const goodEl = doc.createElement('span');
+    container4.appendChild(badStyleEl);
+    container4.appendChild(badEventEl);
+    container4.appendChild(goodEl);
+
+    badStyleEl.style.setProperty = () => {
+      throw new Error('dom-style-write-failed');
+    };
+    badEventEl.addEventListener = () => {
+      throw new Error('dom-event-attach-failed');
+    };
+
+    let goodClicks = 0;
+    const goodRef = { current: null };
+    let afterViewRan = false;
+
+    function IsolatedTree() {
+      afterViewInit(() => {
+        afterViewRan = true;
+      });
+      return h(
+        Fragment,
+        null,
+        h('div', { style: { color: 'red' } }),
+        h('button', { onClick: () => {} }),
+        h('span', { style: { color: 'blue' }, onClick: () => { goodClicks++; }, ref: goodRef }),
+      );
+    }
+
+    assert.throws(
+      () => hydrate(h(IsolatedTree), container4, { strict: true }),
+      /dom-style-write-failed/,
+    );
+    assert.equal(goodEl.style.getPropertyValue('color'), 'blue', 'Remaining hydrated styles must still apply');
+    goodEl.dispatchEvent('click');
+    assert.equal(goodClicks, 1, 'Remaining hydrated events must still attach');
+    assert.equal(goodRef.current, goodEl, 'Hydrated refs must still apply');
+    assert.equal(afterViewRan, true, 'afterViewInit effects must still run');
+    render(null, container4);
+  });
+
+  it('M-3: applyCssProperty unconditionally calls removeProperty on reactive shorthand removal even when getPropertyValue returns "" (mixed-priority longhands)', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const marginSig = signal('10px');
+
+    function Box() {
+      return h('div', { style: { margin: marginSig.value, marginTop: '20px !important' } });
+    }
+
+    render(h(Box), container);
+    const el = container.firstChild;
+
+    // Simulate real browser CSSOM shorthand behavior where mixed-priority longhands make getPropertyValue('margin') === ''
+    const removed = [];
+    const origGetProp = el.style.getPropertyValue.bind(el.style);
+    const origRemProp = el.style.removeProperty.bind(el.style);
+    el.style._props.set('margin-right', '10px');
+    el.style._props.set('margin-bottom', '10px');
+    el.style._props.set('margin-left', '10px');
+    el.style.getPropertyValue = (name) => (name === 'margin' ? '' : origGetProp(name));
+    el.style.removeProperty = (name) => {
+      removed.push(name);
+      if (name === 'margin') {
+        origRemProp('margin-top');
+        origRemProp('margin-right');
+        origRemProp('margin-bottom');
+        origRemProp('margin-left');
+      }
+      return origRemProp(name);
+    };
+
+    // Reactive removal to null MUST still invoke removeProperty('margin') despite getPropertyValue('margin') === ''
+    marginSig.value = null;
+    assert.ok(removed.includes('margin'), 'Reactive update must call removeProperty("margin") even when getPropertyValue returns ""');
+    assert.equal(el.style.getPropertyValue('margin-right'), '');
+    assert.equal(el.style.getPropertyValue('margin-bottom'), '');
+    assert.equal(el.style.getPropertyValue('margin-left'), '');
+
+    // Reactive removal via empty `! important` also calls removeProperty('margin')
+    removed.length = 0;
+    marginSig.value = '8px';
+    el.style._props.set('margin-left', '8px');
+    marginSig.value = '! important';
+    assert.ok(removed.includes('margin'), 'Reactive "! important" empty value must invoke removeProperty("margin")');
+    assert.equal(el.style.getPropertyValue('margin-left'), '');
+    render(null, container);
+  });
+
+  it('L-3: hydrateNode() defaults hydratedStyles to a buffer (never eager DOM mutation) and coalesces mixed-case style + STYLE props', () => {
+    const doc = new MockDocument();
+
+    // 1. Direct hydrateNode() without explicit hydratedStyles arg buffers styles instead of mutating DOM eagerly
+    const container1 = doc.createElement('div');
+    const targetEl = doc.createElement('div');
+    container1.appendChild(targetEl);
+    hydrateNode(
+      h('div', { style: { color: 'magenta', width: 120 } }),
+      container1,
+      { node: container1.firstChild },
+      new Map(),
+      false,
+      0,
+      null,
+      [],
+      [],
+      [],
+    );
+    assert.equal(targetEl.style.getPropertyValue('color'), '', 'Default hydrateNode() must buffer styles, not mutate DOM eagerly');
+    assert.equal(targetEl.style.getPropertyValue('width'), '');
+
+    // 2. Mixed-case style + STYLE coalesces to one winning entry and rolls back cleanly on ErrorBoundary catch
+    const container2 = doc.createElement('div');
+    const mixedEl = doc.createElement('div');
+    container2.appendChild(mixedEl);
+    const bufferedStyles = [];
+    hydrateNode(
+      h('div', { style: { color: 'red', width: 200 }, STYLE: { color: 'blue' } }),
+      container2,
+      { node: container2.firstChild },
+      new Map(),
+      false,
+      0,
+      null,
+      [],
+      [],
+      [],
+      [],
+      bufferedStyles,
+    );
+    assert.equal(bufferedStyles.length, 1, 'Mixed-case style + STYLE must coalesce into a single buffered entry');
+
+    // Full hydrate() applies ONLY the winning STYLE prop (`color: blue`) and never leaks losing `width: 200px`
+    hydrate(
+      h('div', { style: { color: 'red', width: 200 }, STYLE: { color: 'blue' } }),
+      container2,
+      { strict: true },
+    );
+    assert.equal(mixedEl.style.getPropertyValue('color'), 'blue');
+    assert.equal(mixedEl.style.getPropertyValue('width'), '');
+    render(null, container2);
   });
 });

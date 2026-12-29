@@ -35,6 +35,7 @@ import {
   applyRef,
   setEventProp,
   setSingleProp,
+  prepareHydratedStyle,
   syncHydratedStyle,
   syncSelectValue,
   resolvePortalTarget,
@@ -138,7 +139,7 @@ function disposeHydratedComponents(components) {
  * @param {Array<{ ref: any, dom: any, inst?: any }>} hydratedRefs
  * @param {Array<{ inst: any, mount: () => void }>} hydratedPortals
  * @param {Array<{ dom: any, key: string, val: unknown, inst: any }>} [hydratedEvents]
- * @param {Array<{ dom: any, val: unknown, inst: any }> | null} [hydratedStyles]
+ * @param {Array<{ dom: any, plan: any, inst: any }>} [hydratedStyles]
  * @returns {any}
  */
 export function hydrateNode(
@@ -153,7 +154,7 @@ export function hydrateNode(
   hydratedRefs,
   hydratedPortals,
   hydratedEvents = [],
-  hydratedStyles = null,
+  hydratedStyles = [],
 ) {
   if (item === null || item === undefined || typeof item === 'boolean') {
     return { kind: 'empty', key: null, parent: parentInst };
@@ -285,7 +286,7 @@ export function hydrateNode(
     const savedEffectsLen = renderState.commitEffects.length;
     const savedPortalsLen = hydratedPortals.length;
     const savedEventsLen = hydratedEvents.length;
-    const savedStylesLen = hydratedStyles ? hydratedStyles.length : 0;
+    const savedStylesLen = hydratedStyles.length;
     const savedCursorNode = cursor.node;
 
     try {
@@ -318,7 +319,7 @@ export function hydrateNode(
       renderState.commitEffects.length = savedEffectsLen;
       hydratedPortals.length = savedPortalsLen;
       hydratedEvents.length = savedEventsLen;
-      if (hydratedStyles) hydratedStyles.length = savedStylesLen;
+      hydratedStyles.length = savedStylesLen;
       cursor.node = savedCursorNode;
 
       inst.hasError = true;
@@ -562,6 +563,10 @@ export function hydrateNode(
     unmounted: false,
   };
 
+  let hasStyle = false;
+  /** @type {unknown} */
+  let styleVal = undefined;
+
   for (const key in item.props) {
     if (!Object.prototype.hasOwnProperty.call(item.props, key)) continue;
     if (isForbiddenProp(key)) {
@@ -582,15 +587,17 @@ export function hydrateNode(
           removeDomAttr(dom, attrName);
         }
       } else if (attrLower === 'style') {
-        if (hydratedStyles) {
-          hydratedStyles.push({ dom, val, inst });
-        } else {
-          syncHydratedStyle(dom, val);
-        }
+        hasStyle = true;
+        styleVal = val;
       } else if (attrLower === 'value' || attrLower === 'checked' || attrLower === 'selected') {
         setSingleProp(dom, tagLower, key, val, undefined);
       }
     }
+  }
+
+  if (hasStyle) {
+    const plan = prepareHydratedStyle(styleVal);
+    hydratedStyles.push({ dom, plan, inst });
   }
 
   const isControlledTextarea =
@@ -686,7 +693,7 @@ export function hydrate(vnode, container, options) {
   const hydratedPortals = [];
   /** @type {Array<{ dom: any, key: string, val: unknown, inst: any }>} */
   const hydratedEvents = [];
-  /** @type {Array<{ dom: any, val: unknown, inst: any }>} */
+  /** @type {Array<{ dom: any, plan: any, inst: any }>} */
   const hydratedStyles = [];
   const savedCommitEffects = renderState.commitEffects;
   const prevDeterministic = renderState.inDeterministicIdPass;
@@ -796,13 +803,27 @@ export function hydrate(vnode, container, options) {
       for (let i = 0; i < hydratedStyles.length; i++) {
         const entry = hydratedStyles[i];
         if (entry.inst && entry.inst.unmounted) continue;
-        syncHydratedStyle(entry.dom, entry.val);
+        try {
+          syncHydratedStyle(entry.dom, entry.plan);
+        } catch (err) {
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
+        }
       }
 
       for (let i = 0; i < hydratedEvents.length; i++) {
         const entry = hydratedEvents[i];
         if (entry.inst && entry.inst.unmounted) continue;
-        setEventProp(entry.dom, entry.key, entry.val);
+        try {
+          setEventProp(entry.dom, entry.key, entry.val);
+        } catch (err) {
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
+        }
       }
 
       for (let i = 0; i < hydratedRefs.length; i++) {

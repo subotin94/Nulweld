@@ -21,6 +21,7 @@ import {
   loadConsumerNpm,
   readNulweldConfig,
   resolveOfficialPackageAsset,
+  resolveOptionalDecoratorCompilerPath,
   resolveSafePath,
   resolveWorkspacePackageFile,
   sha256Hex,
@@ -433,9 +434,11 @@ export async function compileServerProject({
     isPathInside(rootDir, resolvedPackagesDir) &&
     !fs.existsSync(path.join(rootDir, 'node_modules'));
 
-  const compilerPath = fs.existsSync(path.join(resolvedPackagesDir, 'server', 'decorator-compiler.mjs'))
-    ? path.join(resolvedPackagesDir, 'server', 'decorator-compiler.mjs')
-    : resolveWorkspacePackageFile(rootDir, 'server', 'decorator-compiler.mjs');
+  const compilerPath = resolveOptionalDecoratorCompilerPath(
+    resolvedPackagesDir,
+    rootDir,
+    serverRootDir,
+  );
   const decoratorsRuntimePath = fs.existsSync(path.join(resolvedPackagesDir, 'server', 'decorators.js'))
     ? path.join(resolvedPackagesDir, 'server', 'decorators.js')
     : resolveWorkspacePackageFile(rootDir, 'server', 'decorators.js');
@@ -848,14 +851,7 @@ export async function buildProject({
     : hasRootPackagesDir
       ? rootPackagesDir
       : CLI_PACKAGES_DIR;
-  let optionalCompilerPath = path.join(packagesDir, 'server', 'decorator-compiler.mjs');
-  if (!fs.existsSync(optionalCompilerPath)) {
-    try {
-      optionalCompilerPath = resolveWorkspacePackageFile(rootDir, 'server', 'decorator-compiler.mjs');
-    } catch {
-      optionalCompilerPath = null;
-    }
-  }
+  const optionalCompilerPath = resolveOptionalDecoratorCompilerPath(packagesDir, rootDir, appDir);
   await preloadDecoratorCompiler({ compilerPath: optionalCompilerPath, required: false });
   const libsDir = workspace?.libsDir || path.join(rootDir, 'libs');
   const appVendorDir = path.join(appDir, 'vendor');

@@ -691,7 +691,8 @@ const IMPORTMAP_TYPE_RE = /(?:^|\s)type\s*=\s*(?:"\s*importmap\s*"|'\s*importmap
 
 /**
  * Compute CSP Level 3 `'sha256-...'` hashes for every `<script type="importmap">...</script>`
- * block in an HTML document (ignoring HTML comments and hashing exact script text content).
+ * block in an HTML document (ignoring HTML comments and hashing script text content after
+ * WHATWG HTML §13.2.3.5 CRLF/CR-to-LF newline normalization).
  * @param {string} html
  * @returns {string[]}
  */
@@ -707,7 +708,7 @@ export function computeImportMapCspHashes(html) {
     const attrs = match[1];
     if (attrs === undefined) continue; // HTML comment match
     if (!IMPORTMAP_TYPE_RE.test(attrs)) continue;
-    const content = match[2] ?? '';
+    const content = (match[2] ?? '').replace(/\r\n?/g, '\n');
     const digest = crypto.createHash('sha256').update(content, 'utf8').digest('base64');
     const token = `'sha256-${digest}'`;
     if (!seen.has(token)) {
@@ -747,9 +748,11 @@ function normalizeCspHashTokens(hashes) {
 
 /**
  * Merge CSP script hash tokens (e.g. from `computeImportMapCspHashes(html)`) into a
- * Content-Security-Policy string or directive object under `script-src`.
- * Preserves existing `script-src` sources, inherits `default-src` when `script-src` is absent,
- * strips `'none'` when adding hashes, and deduplicates tokens idempotently.
+ * Content-Security-Policy string or directive object under `script-src` (and explicit
+ * `script-src-elem` when already present).
+ * Preserves existing `script-src` / `script-src-elem` sources, inherits `default-src`
+ * when `script-src` is absent, strips `'none'` when adding hashes, and deduplicates
+ * tokens idempotently without fabricating `script-src-elem` when absent.
  * @template {string | Record<string, string | string[] | boolean>} T
  * @param {T} csp
  * @param {readonly string[]} hashes
@@ -763,6 +766,7 @@ export function mergeCspScriptHashes(csp, hashes) {
     /** @type {Record<string, any>} */
     const next = { ...csp };
     const existingKey = Object.keys(next).find((k) => k.toLowerCase() === 'script-src');
+    const existingElemKey = Object.keys(next).find((k) => k.toLowerCase() === 'script-src-elem');
     const defaultKey = Object.keys(next).find((k) => k.toLowerCase() === 'default-src');
     const toTokens = (val) => {
       if (Array.isArray(val)) {
@@ -773,14 +777,25 @@ export function mergeCspScriptHashes(csp, hashes) {
       }
       return [];
     };
+    const mergeTokens = (baseTokens) => {
+      const filtered = baseTokens.filter((t) => t.toLowerCase() !== "'none'");
+      for (const h of cleanHashes) {
+        if (!filtered.includes(h)) filtered.push(h);
+      }
+      return filtered;
+    };
     const baseTokens = existingKey
       ? toTokens(next[existingKey])
       : (defaultKey ? toTokens(next[defaultKey]) : []);
-    const filtered = baseTokens.filter((t) => t.toLowerCase() !== "'none'");
-    for (const h of cleanHashes) {
-      if (!filtered.includes(h)) filtered.push(h);
+    next[existingKey || 'script-src'] = mergeTokens(baseTokens);
+    if (
+      existingElemKey &&
+      next[existingElemKey] !== false &&
+      next[existingElemKey] !== null &&
+      next[existingElemKey] !== undefined
+    ) {
+      next[existingElemKey] = mergeTokens(toTokens(next[existingElemKey]));
     }
-    next[existingKey || 'script-src'] = filtered;
     return /** @type {T} */ (next);
   }
 
@@ -790,6 +805,7 @@ export function mergeCspScriptHashes(csp, hashes) {
     : [];
 
   let scriptSrcIdx = -1;
+  let scriptSrcElemIdx = -1;
   let defaultSrcTokens = /** @type {string[]} */ ([]);
   for (let i = 0; i < directives.length; i++) {
     const parts = directives[i].split(/\s+/).filter(Boolean);
@@ -797,25 +813,36 @@ export function mergeCspScriptHashes(csp, hashes) {
     const name = parts[0].toLowerCase();
     if (name === 'script-src' && scriptSrcIdx === -1) {
       scriptSrcIdx = i;
+    } else if (name === 'script-src-elem' && scriptSrcElemIdx === -1) {
+      scriptSrcElemIdx = i;
     } else if (name === 'default-src' && defaultSrcTokens.length === 0) {
       defaultSrcTokens = parts.slice(1);
     }
   }
 
-  if (scriptSrcIdx !== -1) {
-    const parts = directives[scriptSrcIdx].split(/\s+/).filter(Boolean);
+  /** @param {number} idx */
+  const mergeDirectiveAt = (idx) => {
+    const parts = directives[idx].split(/\s+/).filter(Boolean);
     const name = parts[0];
     const tokens = parts.slice(1).filter((t) => t.toLowerCase() !== "'none'");
     for (const h of cleanHashes) {
       if (!tokens.includes(h)) tokens.push(h);
     }
-    directives[scriptSrcIdx] = `${name} ${tokens.join(' ')}`;
+    directives[idx] = `${name} ${tokens.join(' ')}`;
+  };
+
+  if (scriptSrcIdx !== -1) {
+    mergeDirectiveAt(scriptSrcIdx);
   } else {
     const tokens = defaultSrcTokens.filter((t) => t.toLowerCase() !== "'none'");
     for (const h of cleanHashes) {
       if (!tokens.includes(h)) tokens.push(h);
     }
     directives.push(`script-src ${tokens.join(' ')}`);
+  }
+
+  if (scriptSrcElemIdx !== -1) {
+    mergeDirectiveAt(scriptSrcElemIdx);
   }
 
   return /** @type {T} */ (directives.join('; '));

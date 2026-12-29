@@ -132,6 +132,75 @@ function normalizeRawDefaultExpr(expr) {
   return trimmed;
 }
 
+const UTC_ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?Z$/;
+
+/**
+ * Checks whether a column definition / snapshot entry represents a 64-bit integer (`BIGINT`) column,
+ * matching either normalized `kind`/`type` or an explicit `nativeType`/`sqlType` declaration.
+ * @param {any} col
+ * @returns {boolean}
+ */
+export function isBigIntColumn(col) {
+  if (!col || typeof col !== 'object') return false;
+  const kind = String(col.kind ?? col.type ?? '').toLowerCase();
+  if (kind === 'bigint' || kind === 'int8' || kind === 'bigserial') return true;
+  const rawType = String(col.nativeType || col.sqlType || '').trim();
+  return /^(?:BIGINT|INT8|BIGSERIAL)\b/i.test(rawType);
+}
+
+/**
+ * Checks whether a column definition / snapshot entry represents a `date`, `datetime`, or `timestamp` column,
+ * matching either normalized `kind`/`type` or an explicit `nativeType`/`sqlType` declaration.
+ * @param {any} col
+ * @returns {boolean}
+ */
+export function isDateTimeColumn(col) {
+  if (!col || typeof col !== 'object') return false;
+  const kind = String(col.kind ?? col.type ?? '').toLowerCase();
+  if (kind === 'date' || kind === 'datetime' || kind === 'timestamp' || kind === 'timestamptz') {
+    return true;
+  }
+  const rawType = String(col.nativeType || col.sqlType || '').trim();
+  return /^(?:DATE|DATETIME|TIMESTAMP|TIMESTAMPTZ)\b/i.test(rawType);
+}
+
+/**
+ * Parses a strict UTC ISO-8601 timestamp string (`YYYY-MM-DDTHH:mm:ss(.sss)?Z`) into a `Date`,
+ * rejecting invalid calendar dates that JS `Date` would otherwise silently roll over (e.g. `2026-02-31`).
+ * @param {string} value
+ * @returns {Date | null}
+ */
+export function parseUtcIsoDateString(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  const match = UTC_ISO_DATE_RE.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const ms = match[7] ? Number(match[7].padEnd(3, '0')) : 0;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+  const d = new Date(trimmed);
+  if (
+    Number.isNaN(d.getTime()) ||
+    d.getUTCFullYear() !== year ||
+    d.getUTCMonth() + 1 !== month ||
+    d.getUTCDate() !== day ||
+    d.getUTCHours() !== hour ||
+    d.getUTCMinutes() !== minute ||
+    d.getUTCSeconds() !== second ||
+    d.getUTCMilliseconds() !== ms
+  ) {
+    return null;
+  }
+  return d;
+}
+
 /**
  * Normalizes a raw column default returned by live database introspection (`PRAGMA table_info`,
  * PostgreSQL `information_schema.columns.column_default`, or MySQL `information_schema.columns.column_default`)
@@ -160,12 +229,13 @@ export function parseIntrospectedSqlDefault(rawDefault, dialectName, meta = {}) 
     }
     if (
       /^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|FLOAT|DOUBLE|DECIMAL|NUMERIC)\b/.test(sqlTypeUpper) &&
-      /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)
+      /^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)
     ) {
       const n = Number(trimmed);
       if (Number.isFinite(n) && String(n) === trimmed && (!Number.isInteger(n) || Number.isSafeInteger(n))) {
         return { hasDefault: true, defaultValue: n };
       }
+      return { hasDefault: true, defaultValue: trimmed, defaultRaw: trimmed };
     }
     return { hasDefault: true, defaultValue: str };
   }
@@ -204,15 +274,20 @@ export function parseIntrospectedSqlDefault(rawDefault, dialectName, meta = {}) 
 /**
  * Checks whether `expr` is enclosed by a single matching pair of outer parentheses.
  * @param {string} expr
+ * @param {boolean} [allowBackslashEscape=false]
  * @returns {boolean}
  */
-function isWrappedInOuterParens(expr) {
+function isWrappedInOuterParens(expr, allowBackslashEscape = false) {
   if (!expr.startsWith('(') || !expr.endsWith(')')) return false;
   let depth = 0;
   let inSingle = false;
   for (let i = 0; i < expr.length; i++) {
     const ch = expr[i];
     if (inSingle) {
+      if (allowBackslashEscape && ch === '\\') {
+        i++;
+        continue;
+      }
       if (ch === "'") {
         if (expr[i + 1] === "'") i++;
         else inSingle = false;
@@ -245,6 +320,11 @@ function formatDefaultClause(colDef, dialect) {
     }
     return `DEFAULT (${nowExpr})`;
   }
+  const isMysqlExprDefaultType =
+    dialect.name === 'mysql' &&
+    /\b(JSON|TEXT|TINYTEXT|MEDIUMTEXT|LONGTEXT|BLOB|TINYBLOB|MEDIUMBLOB|LONGBLOB)\b/i.test(
+      String(colDef.nativeType || dialect.mapColumnType(colDef) || colDef.kind || colDef.type || '')
+    );
   if (colDef.hasDefault && typeof colDef.defaultRaw === 'string' && colDef.defaultRaw.length > 0) {
     const rawExpr = normalizeRawDefaultExpr(colDef.defaultRaw);
     if (
@@ -255,6 +335,15 @@ function formatDefaultClause(colDef, dialect) {
       )
     ) {
       return `DEFAULT (${rawExpr})`;
+    }
+    if (dialect.name === 'mysql' && !isWrappedInOuterParens(rawExpr, true)) {
+      const isMysqlLiteralOrCurrentTs =
+        /^(?:NULL|TRUE|FALSE|CURRENT_TIMESTAMP(?:\(\d*\))?|[+-]?(?:\d+(?:\.\d+)?|\.\d+)|'(?:\\.|''|[^'\\])*'|[bxX]'[0-9A-Fa-f]*')$/i.test(
+          rawExpr
+        );
+      if (!isMysqlLiteralOrCurrentTs || (isMysqlExprDefaultType && /^'(?:\\.|''|[^'\\])*'$/.test(rawExpr))) {
+        return `DEFAULT (${rawExpr})`;
+      }
     }
     return `DEFAULT ${rawExpr}`;
   }
@@ -275,6 +364,9 @@ function formatDefaultClause(colDef, dialect) {
   if (typeof v === 'bigint') {
     return `DEFAULT ${v}`;
   }
+  if (isBigIntColumn(colDef) && typeof v === 'string' && /^[+-]?\d+$/.test(v.trim())) {
+    return `DEFAULT ${BigInt(v.trim())}`;
+  }
   if (v instanceof Date) {
     if (Number.isNaN(v.getTime())) {
       throw new RangeError('Invalid Date default value');
@@ -291,11 +383,6 @@ function formatDefaultClause(colDef, dialect) {
     }
     return `DEFAULT '${escapeDefaultString(v.toISOString(), dialect)}'`;
   }
-  const isMysqlExprDefaultType =
-    dialect.name === 'mysql' &&
-    /\b(JSON|TEXT|TINYTEXT|MEDIUMTEXT|LONGTEXT|BLOB|TINYBLOB|MEDIUMBLOB|LONGBLOB)\b/i.test(
-      String(colDef.nativeType || dialect.mapColumnType(colDef) || colDef.kind || colDef.type || '')
-    );
   const rawLiteral = typeof v === 'string' ? v : JSON.stringify(v);
   const escaped = escapeDefaultString(rawLiteral, dialect);
   return isMysqlExprDefaultType ? `DEFAULT ('${escaped}')` : `DEFAULT '${escaped}'`;
@@ -1105,7 +1192,7 @@ export async function introspectDatabase(driver, opts = {}) {
         const qParams = targetSchema ? [targetSchema, tableName] : [tableName];
 
         const colsRes = await driver.query(
-          `SELECT column_name, column_type, is_nullable, column_key, column_default FROM information_schema.columns WHERE table_schema = ${schemaExpr} AND table_name = ? ORDER BY ordinal_position`,
+          `SELECT column_name, column_type, is_nullable, column_key, column_default, extra FROM information_schema.columns WHERE table_schema = ${schemaExpr} AND table_name = ? ORDER BY ordinal_position`,
           qParams
         );
         /** @type {Record<string, any>} */
@@ -1284,7 +1371,12 @@ export function buildSnapshotFromEntities(entities, dialect, namingStrategy = 's
 
     for (const colDef of meta.getColumns()) {
       const colName = assertSafeKey(colDef.columnName);
-      columns[colName] = {
+      const isFnDefault = typeof colDef.defaultValue === 'function';
+      const hasDefaultRaw = typeof colDef.defaultRaw === 'string' && colDef.defaultRaw.length > 0;
+      const hasSqlDefault =
+        !isFnDefault && Boolean(colDef.hasDefault) && (hasDefaultRaw || colDef.defaultValue !== undefined);
+      /** @type {Record<string, any>} */
+      const colSnapshot = {
         propertyName: colDef.propertyName,
         columnName: colName,
         kind: colDef.kind,
@@ -1294,8 +1386,8 @@ export function buildSnapshotFromEntities(entities, dialect, namingStrategy = 's
         generated: colDef.generated,
         nullable: colDef.nullable,
         unique: colDef.unique,
-        hasDefault: colDef.hasDefault,
-        defaultValue: typeof colDef.defaultValue === 'function' ? null : colDef.defaultValue ?? null,
+        hasDefault: hasSqlDefault,
+        defaultValue: hasSqlDefault ? (colDef.defaultValue ?? null) : null,
         length: colDef.length,
         precision: colDef.precision,
         scale: colDef.scale,
@@ -1307,6 +1399,10 @@ export function buildSnapshotFromEntities(entities, dialect, namingStrategy = 's
         references: colDef.references,
         nativeType: colDef.nativeType,
       };
+      if (hasSqlDefault && hasDefaultRaw) {
+        colSnapshot.defaultRaw = colDef.defaultRaw;
+      }
+      columns[colName] = colSnapshot;
       if (colDef.references) {
         foreignKeys.push({
           column: colName,
@@ -1483,17 +1579,28 @@ function serializeComparableDefault(col) {
     return `raw:${col.defaultRaw}`;
   }
   const v = col.defaultValue;
-  if (v === undefined) return '__NONE__';
+  if (v === undefined || typeof v === 'function') return '__NONE__';
   if (v === null) return '__NULL__';
-  if (v instanceof Date) return `date:${v.toISOString()}`;
+  if (v instanceof Date) {
+    if (Number.isNaN(v.getTime())) {
+      throw new RangeError('Invalid Date default value');
+    }
+    return `date:${v.toISOString()}`;
+  }
   if (typeof v === 'bigint') return `bigint:${v.toString()}`;
-  if (col.kind === 'bigint') {
+  if (isDateTimeColumn(col) && typeof v === 'string') {
+    const parsedDate = parseUtcIsoDateString(v);
+    if (parsedDate) {
+      return `date:${parsedDate.toISOString()}`;
+    }
+  }
+  if (isBigIntColumn(col)) {
     if (typeof v === 'number' && Number.isSafeInteger(v)) {
       return `bigint:${BigInt(v).toString()}`;
     }
     if (typeof v === 'string') {
       const trimmed = v.trim();
-      if (/^-?\d+$/.test(trimmed)) {
+      if (/^[+-]?\d+$/.test(trimmed)) {
         return `bigint:${BigInt(trimmed).toString()}`;
       }
     }
