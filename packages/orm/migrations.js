@@ -232,14 +232,19 @@ export class MigrationRunner {
           connection: conn,
           dialect: d,
           getRepository: (E) => txManager.getRepository(E),
-          query: (s, p, opts) => {
+          // Schema-builder calls are queued. Flush them before any direct statement so a migration
+          // can create a table and then read or fill it in the same up()/down(), in source order.
+          flush: () => sb.execute(conn),
+          query: async (s, p, opts) => {
+            await sb.execute(conn);
             if (isSqlFragment(s)) {
               const compiled = compileSql(s, d, 1);
               return conn.query(compiled.text, compiled.params, opts);
             }
             return conn.query(s, p, opts);
           },
-          execute: (s, p, opts) => {
+          execute: async (s, p, opts) => {
+            await sb.execute(conn);
             if (isSqlFragment(s)) {
               const compiled = compileSql(s, d, 1);
               return conn.execute(compiled.text, compiled.params, opts);
@@ -376,14 +381,19 @@ export class MigrationRunner {
           connection: conn,
           dialect: d,
           getRepository: (E) => txManager.getRepository(E),
-          query: (s, p, opts) => {
+          // Schema-builder calls are queued. Flush them before any direct statement so a migration
+          // can create a table and then read or fill it in the same up()/down(), in source order.
+          flush: () => sb.execute(conn),
+          query: async (s, p, opts) => {
+            await sb.execute(conn);
             if (isSqlFragment(s)) {
               const compiled = compileSql(s, d, 1);
               return conn.query(compiled.text, compiled.params, opts);
             }
             return conn.query(s, p, opts);
           },
-          execute: (s, p, opts) => {
+          execute: async (s, p, opts) => {
+            await sb.execute(conn);
             if (isSqlFragment(s)) {
               const compiled = compileSql(s, d, 1);
               return conn.execute(compiled.text, compiled.params, opts);

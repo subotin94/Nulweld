@@ -153,7 +153,10 @@ function isMathAnnotationXmlHtmlIntegrationPoint(props) {
 export function neutralizeRawText(text, tagLower) {
   if (!text) return '';
   if (tagLower === 'script') {
-    return text.replace(/<!--/g, '<\\!--').replace(/<\/(script)/gi, '<\\/$1');
+    // `\u003c` is a valid escape inside both JS string literals and JSON strings. The previous
+    // `<\!--` produced an invalid JSON escape, so JSON-LD / `application/json` payloads containing
+    // `<!--` failed to parse. `<\/script` is valid in both.
+    return text.replace(/<!--/g, '\\u003c!--').replace(/<\/(script)/gi, '<\\/$1');
   }
   return text.replace(/<!--/g, '<\\!--').replace(/<\/(style)/gi, '<\\/$1');
 }
@@ -579,6 +582,40 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html', fo
   }
 
   return `<${tag}${attrs}>${body}</${tag}>`;
+}
+
+/**
+ * Dry-run a subtree through the string renderer and return the application error it throws, if
+ * any. Used by hydration to decide whether an ErrorBoundary's server markup is its fallback: the
+ * string renderer creates no DOM and runs no effects, so the probe has no visible side effects.
+ * @param {any} vnode
+ * @param {Map<any, any>} context
+ * @returns {{ threw: boolean, error: unknown }}
+ */
+export function probeRenderError(vnode, context) {
+  const prevSSR = renderState.isSSR;
+  const prevComp = renderState.currentComponent;
+  const prevCtx = renderState.currentContext;
+  const prevProps = renderState.currentProps;
+  const prevDeterministic = renderState.inDeterministicIdPass;
+  const prevHydrationIdCounter = renderState.hydrationIdCounter;
+  renderState.isSSR = true;
+  renderState.currentComponent = null;
+  renderState.currentContext = new Map(context);
+  renderState.currentProps = null;
+  try {
+    ssrRenderNode(vnode, renderState.currentContext, null, 'html');
+    return { threw: false, error: undefined };
+  } catch (error) {
+    return { threw: true, error };
+  } finally {
+    renderState.isSSR = prevSSR;
+    renderState.currentComponent = prevComp;
+    renderState.currentContext = prevCtx;
+    renderState.currentProps = prevProps;
+    renderState.inDeterministicIdPass = prevDeterministic;
+    renderState.hydrationIdCounter = prevHydrationIdCounter;
+  }
 }
 
 /**

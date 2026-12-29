@@ -114,6 +114,9 @@ function flush() {
   if (isFlushing || batchDepth > 0) return;
   isFlushing = true;
   let iterations = 0;
+  let hasError = false;
+  /** @type {unknown} */
+  let firstError;
   try {
     while (pendingQueue.size > 0) {
       if (++iterations > MAX_FLUSH_ITERATIONS) {
@@ -134,13 +137,23 @@ function flush() {
       if (!next) break;
       pendingQueue.delete(next);
 
-      if ('_isTask' in next) {
-        if (!next.cancelled) {
-          next.done = true;
-          next.run();
+      // One failing effect must not discard everyone else's pending updates: an unrelated
+      // component queued in the same flush would otherwise keep showing stale state until its
+      // own signals happen to change again. Keep draining, then rethrow the first error.
+      try {
+        if ('_isTask' in next) {
+          if (!next.cancelled) {
+            next.done = true;
+            next.run();
+          }
+        } else {
+          next._notify();
         }
-      } else {
-        next._notify();
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
       }
     }
   } catch (err) {
@@ -149,7 +162,7 @@ function flush() {
   } finally {
     flushEpoch++;
     isFlushing = false;
-  }
+  }  if (hasError) throw firstError;
 }
 
 /**

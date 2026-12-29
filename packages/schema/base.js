@@ -685,6 +685,15 @@ export class TransformSchema extends BaseSchema {
       if (ctx.issues.length > beforeCount) {
         return PARSE_FAIL;
       }
+      if (transformed !== null && typeof transformed === 'object' && typeof (/** @type {any} */ (transformed)).then === 'function') {
+        // Parsing is synchronous. Returning the promise as "data" reported success before the
+        // transform had run, and its rejection surfaced later as an unhandled rejection.
+        Promise.resolve(transformed).catch(() => {});
+        throw new TypeError(
+          'Schema .transform() callbacks must be synchronous: the callback returned a Promise. ' +
+            'Parse first, then run the async step on the parsed value.'
+        );
+      }
       return parseOk(transformed);
     } catch (err) {
       if (err instanceof SchemaValidationError) {

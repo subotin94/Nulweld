@@ -2716,6 +2716,28 @@ function validateInstanceWithMeta(instance, opts, state, depth) {
     const validateNestedChild = (childVal, ExpectedCtor) => {
       const needsHydrate = Boolean(ExpectedCtor && isDtoClass(ExpectedCtor) && !(childVal instanceof ExpectedCtor));
       if (!needsHydrate) {
+        const childProto = childVal !== null && typeof childVal === 'object' ? Object.getPrototypeOf(childVal) : null;
+        const childCtor = childProto ? childProto.constructor : null;
+        const childIsDto = typeof childCtor === 'function' && childCtor !== Object && isDtoClass(childCtor);
+        if (!childIsDto && !(ExpectedCtor && isDtoClass(ExpectedCtor))) {
+          // `@ValidateNested()` without `@Type(() => Dto)` on a plain object has no rules to apply.
+          // Reporting it as valid let unvalidated nested input through; fail closed instead
+          // (the equivalent of class-validator's `forbidUnknownValues`).
+          return {
+            errors: [
+              new ClassValidationError({
+                property: '',
+                value: childVal,
+                constraints: {
+                  unknownValue:
+                    'nested value cannot be validated: add @Type(() => NestedDto) next to @ValidateNested()',
+                },
+              }),
+            ],
+            height: 0,
+            lowlink: Infinity,
+          };
+        }
         return validateInstanceWithMeta(childVal, childValidateOpts, state, depth + 1);
       }
       if (depth + 1 > MAX_NESTING_DEPTH) {

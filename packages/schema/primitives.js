@@ -1682,6 +1682,24 @@ export class LiteralSchema extends BaseSchema {
  * @template {string | number} T
  * @extends {BaseSchema<T, T>}
  */
+/**
+ * Describe a rejected input for an error message without walking it: untrusted input can be
+ * arbitrarily deep or cyclic, and serialising it recursively overflowed the stack (a RangeError
+ * escaping `safeParse`, i.e. a 500 instead of a 400). Only primitives are echoed, and truncated.
+ * @param {unknown} input
+ * @returns {string}
+ */
+function describeReceivedValue(input) {
+  if (typeof input === 'string') {
+    return JSON.stringify(input.length > 100 ? `${input.slice(0, 100)}...` : input);
+  }
+  if (input === null || typeof input === 'boolean' || (typeof input === 'number' && Number.isFinite(input))) {
+    return JSON.stringify(input);
+  }
+  if (typeof input === 'bigint') return JSON.stringify(input.toString());
+  return JSON.stringify(describeValueType(input));
+}
+
 export class EnumSchema extends BaseSchema {
   /**
    * @param {readonly T[]} values
@@ -1721,7 +1739,7 @@ export class EnumSchema extends BaseSchema {
     }
     ctx.addIssue({
       code: 'invalid_enum_value',
-      message: `Expected one of ${this.values.map((v) => JSON.stringify(toSerializableValue(v) ?? String(v))).join(', ')}, received ${JSON.stringify(toSerializableValue(input) ?? describeValueType(input))}`,
+      message: `Expected one of ${this.values.map((v) => JSON.stringify(toSerializableValue(v) ?? String(v))).join(', ')}, received ${describeReceivedValue(input)}`,
     });
     return PARSE_FAIL;
   }

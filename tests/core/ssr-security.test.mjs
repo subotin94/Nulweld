@@ -333,7 +333,13 @@ describe('renderToString — SSR & XSS security', () => {
     const scriptOut = renderToString(
       h('script', null, 'if (a < b && c > d) { const s = "</SCRIPT><!--"; }'),
     );
-    assert.equal(scriptOut, '<script>if (a < b && c > d) { const s = "<\\/SCRIPT><\\!--"; }</script>');
+    assert.equal(scriptOut, '<script>if (a < b && c > d) { const s = "<\\/SCRIPT>\\u003c!--"; }</script>');
+
+    // JSON payloads must stay parseable: `<\!--` is not a valid JSON escape, `\u003c!--` is.
+    const jsonOut = renderToString(h('script', { type: 'application/ld+json' }, JSON.stringify({ a: 'x<!--y</script>z' })));
+    assert.ok(!jsonOut.includes('<!--') && !/<\/script>z/.test(jsonOut));
+    const jsonBody = jsonOut.replace(/^<script[^>]*>/, '').replace(/<\/script>$/, '');
+    assert.deepEqual(JSON.parse(jsonBody), { a: 'x<!--y</script>z' });
     assert.ok(!scriptOut.includes('&lt;'));
     assert.ok(!scriptOut.slice(8, -9).toLowerCase().includes('</script'));
 

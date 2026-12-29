@@ -1020,6 +1020,8 @@ export interface MigrationContext {
   getRepository<TEntity extends EntityTarget>(entity: TEntity): Repository<InferEntity<TEntity>>;
   query<TRow = Record<string, unknown>>(sqlOrFragment: string | SqlFragment, params?: unknown[], opts?: QueryOptions): Promise<QueryResult<TRow>>;
   execute(sqlOrFragment: string | SqlFragment, params?: unknown[], opts?: QueryOptions): Promise<ExecuteResult>;
+  /** Run the schema-builder statements queued so far. `query()` and `execute()` do this automatically; call it before using `manager` or `getRepository()` on a table created earlier in the same migration. */
+  flush(): Promise<number | void>;
 }
 
 export interface MigrationDefinition {

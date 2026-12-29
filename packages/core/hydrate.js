@@ -42,6 +42,7 @@ import {
   adoptStylesheet,
 } from './dom-utils.js';
 import { h, isVNode, normalizeRenderResult } from './vnode.js';
+import { probeRenderError } from './ssr.js';
 import {
   renderState,
   queueComponentEffects,
@@ -306,9 +307,23 @@ export function hydrateNode(
         hydratedStyles,
       );
       return inst;
-    } catch (err) {
+    } catch (caught) {
+      let err = caught;
       if (err instanceof HydrationMismatchError) {
-        throw err;
+        // The server rendered this boundary's fallback when a child threw. If an earlier sibling
+        // of the throwing child is walked first, it mismatches against the fallback markup before
+        // the throw is ever reached. Probe the children: when they do throw, hydrate the fallback
+        // in place instead of discarding the server DOM.
+        let probe = { threw: false, error: /** @type {unknown} */ (undefined) };
+        try {
+          probe = probeRenderError(resolveBoundaryChildVNode(item), context);
+        } catch {
+          // fall through to the original mismatch
+        }
+        if (!probe.threw || probe.error instanceof HydrationMismatchError) {
+          throw err;
+        }
+        err = probe.error;
       }
       if (inst.scope) {
         inst.scope.run(() => {});

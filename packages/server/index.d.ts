@@ -1089,6 +1089,7 @@ export declare function parseCronExpression(expression: string): any;
 export declare function matchesCron(parsed: any, date: Date): boolean;
 export declare function getNextCronDate(exprOrParsed: string | any, fromDate?: Date): Date | null;
 export declare class SchedulerService implements OnModuleInit, BeforeApplicationShutdown, OnModuleDestroy {
+  constructor(options?: { onError?: (error: unknown, job: { name: string; type: string }) => void });
   addInterval(name: string, intervalMs: number, handler: (signal: AbortSignal) => any | Promise<any>, options?: { allowOverlap?: boolean; runImmediately?: boolean; autoStart?: boolean }): any;
   addCron(name: string, expression: string, handler: (signal: AbortSignal) => any | Promise<any>, options?: { allowOverlap?: boolean; tickMs?: number; autoStart?: boolean }): any;
   trigger(name: string): Promise<{ ran: boolean; skipped?: boolean; result?: any; error?: Error }>;
@@ -1103,6 +1104,8 @@ export declare const SchedulerModule: {
   forRoot(options?: {
     jobs?: Array<{ name: string; intervalMs?: number; cron?: string; allowOverlap?: boolean; runImmediately?: boolean; handler: (signal: AbortSignal) => any | Promise<any> }>;
     global?: boolean;
+    /** Called for every failed job run instead of the default `console.error` report. */
+    onError?: (error: unknown, job: { name: string; type: string }) => void;
   }): DynamicModule;
 };
 
@@ -1333,6 +1336,8 @@ export interface CreateServerOptions {
   bodyOptions?: BodyParserOptions;
   shutdownHooks?: boolean;
   drainTimeoutMs?: number;
+  /** Extra time after `drainTimeoutMs` before a signal-driven shutdown that has not finished forces `process.exit(1)`. Default 10000. */
+  shutdownTimeoutMs?: number;
   overrides?: Map<any, any>;
   autoInit?: boolean;
 }

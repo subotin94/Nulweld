@@ -38,6 +38,7 @@ export class ResolveServerApp {
    *   bodyOptions?: Record<string, any>,
    *   shutdownHooks?: boolean,
    *   drainTimeoutMs?: number,
+   *   shutdownTimeoutMs?: number,
    *   overrides?: Map<any, any>,
    * }} [options]
    */
@@ -297,7 +298,23 @@ export class ResolveServerApp {
     for (const sig of signals) {
       if (this._signalHandlers.some((h) => h.signal === sig)) continue;
       const listener = () => {
-        this.close(sig).catch(() => {});
+        // A hung shutdown hook must not leave a process that ignores SIGTERM forever: force the
+        // exit once the drain window plus a grace period has passed. Unref'd, so it never keeps
+        // an otherwise finished process alive.
+        const graceMs = (this._options.drainTimeoutMs ?? 5000) + (this._options.shutdownTimeoutMs ?? 10000);
+        const forceExit = setTimeout(() => {
+          this.logger.error(`Shutdown after ${sig} did not finish within ${graceMs} ms; forcing exit`);
+          process.exit(1);
+        }, graceMs);
+        forceExit.unref();
+        this.close(sig).then(
+          () => clearTimeout(forceExit),
+          (err) => {
+            clearTimeout(forceExit);
+            this.logger.error(`Error during shutdown after ${sig}`, { err });
+            process.exitCode = 1;
+          },
+        );
       };
       process.once(/** @type {any} */ (sig), listener);
       this._signalHandlers.push({ signal: sig, listener });

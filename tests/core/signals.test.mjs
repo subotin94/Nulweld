@@ -399,6 +399,33 @@ describe('signals — fine-grained reactivity', () => {
     d3();
   });
 
+  it('a throwing effect does not discard other effects queued in the same flush', () => {
+    const a = signal(0);
+    const b = signal(0);
+    const seen = [];
+    const d1 = effect(() => {
+      if (a.value === 1) throw new Error('first-boom');
+    });
+    const d2 = effect(() => {
+      seen.push(b.value);
+    });
+    const d3 = effect(() => {
+      if (a.value === 1) throw new Error('second-boom');
+    });
+
+    assert.throws(() => {
+      batch(() => {
+        a.value = 1;
+        b.value = 5;
+      });
+    }, /first-boom/, 'the first error is the one rethrown');
+    assert.deepEqual(seen, [0, 5], 'the healthy effect still ran in the failing flush');
+
+    d1();
+    d2();
+    d3();
+  });
+
   it('does not leak subscriber on throwing initial effect or cyclic _addSub, and allows catching consumers to recover from throwing computed', () => {
     const src = signal(0);
     let computeCalls = 0;

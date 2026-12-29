@@ -354,6 +354,8 @@ export class NodeHttp2Adapter {
     this._sockets = new Set();
     /** @type {Set<Promise<any>>} */
     this._inFlight = new Set();
+    /** Open `text/event-stream` responses: ended on close() so they never hold shutdown for the drain timeout. */
+    this._eventStreams = new Set();
     this._closing = false;
     /** @type {Promise<void> | null} */
     this._closePromise = null;
@@ -413,6 +415,14 @@ export class NodeHttp2Adapter {
           const closeConnection = isHttp1 && (webResponse.status === 413 || (!req.complete && hasPotentialBody));
           if (closeConnection && request.body && !request.body.locked) {
             await request.body.cancel().catch(() => {});
+          }
+          if (/^text\/event-stream\b/i.test(webResponse.headers.get('content-type') || '')) {
+            if (this._closing) {
+              res.destroy();
+              return;
+            }
+            this._eventStreams.add(res);
+            res.once('close', () => this._eventStreams.delete(res));
           }
           await writeWebResponseToH2(webResponse, res, { isHttp1, closeConnection });
         } catch (err) {
@@ -514,6 +524,17 @@ export class NodeHttp2Adapter {
           resolve();
         }
       });
+
+      // Event streams never finish on their own. Waiting for them made every shutdown with a
+      // connected SSE client take the full drain timeout; end them now (clients reconnect).
+      for (const stream of this._eventStreams) {
+        try {
+          stream.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      this._eventStreams.clear();
 
       if (this._inFlight.size > 0) {
         let timer;

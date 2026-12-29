@@ -270,7 +270,13 @@ export function getNextCronDate(exprOrParsed, fromDate = new Date()) {
  * non-overlapping execution and `AbortSignal` cancellation on application shutdown.
  */
 export class SchedulerService {
-  constructor() {
+  /**
+   * @param {{ onError?: (error: unknown, job: { name: string, type: string }) => void }} [options]
+   *   `onError` replaces the default `console.error` report for failed job runs.
+   */
+  constructor(options = {}) {
+    /** @type {((error: unknown, job: { name: string, type: string }) => void) | null} */
+    this._onError = typeof options.onError === 'function' ? options.onError : null;
     /** @type {Map<string, any>} */
     this._jobs = new Map();
     this._masterAbort = new AbortController();
@@ -493,6 +499,7 @@ export class SchedulerService {
       } catch (err) {
         job.runCount += 1;
         job.lastError = err;
+        this._reportJobError(job, err, runAbort.signal);
         return { ran: true, error: /** @type {Error} */ (err) };
       } finally {
         settled = true;
@@ -511,6 +518,27 @@ export class SchedulerService {
       job.activePromise = p;
     }
     return p;
+  }
+
+  /**
+   * A failed run used to be recorded in `lastError` only, so a job that failed on every tick was
+   * invisible unless something polled `listJobs()`. Report it; aborts caused by shutdown or
+   * `remove()` are expected and stay quiet.
+   * @param {any} job
+   * @param {unknown} err
+   * @param {AbortSignal} signal
+   */
+  _reportJobError(job, err, signal) {
+    if (signal.aborted && (err === signal.reason || /** @type {any} */ (err)?.name === 'AbortError')) return;
+    try {
+      if (this._onError) {
+        this._onError(err, { name: job.name, type: job.type });
+      } else {
+        console.error(`[nulweld] Scheduled job "${job.name}" failed:`, err);
+      }
+    } catch {
+      // A throwing error reporter must never break the scheduler loop.
+    }
   }
 
   onModuleInit() {
@@ -587,6 +615,7 @@ export const SchedulerModule = {
    *     handler: (signal: AbortSignal) => any | Promise<any>,
    *   }>,
    *   global?: boolean,
+   *   onError?: (error: unknown, job: { name: string, type: string }) => void,
    * }} [options]
    */
   forRoot(options = {}) {
@@ -599,7 +628,7 @@ export const SchedulerModule = {
         {
           provide: SchedulerService,
           useFactory: () => {
-            const svc = new SchedulerService();
+            const svc = new SchedulerService({ onError: options.onError });
             for (const j of options.jobs || []) {
               if (typeof j.intervalMs === 'number') {
                 svc.addInterval(j.name, j.intervalMs, j.handler, {
