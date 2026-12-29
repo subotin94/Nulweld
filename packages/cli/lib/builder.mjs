@@ -41,7 +41,12 @@ import {
   scanHtmlTags,
   serializeJsonForScript,
 } from './html.mjs';
-import { compileTsx, compileTs, collectTopLevelBindings } from '../tsx-compiler.mjs';
+import {
+  compileTsx,
+  compileTs,
+  collectTopLevelBindings,
+  preloadDecoratorCompiler,
+} from '../tsx-compiler.mjs';
 import { compileScss } from '../scss-compiler.mjs';
 import { resolveNpmRequest } from '../npm-resolver.mjs';
 import { minifyCss, minifyJs } from './minify.mjs';
@@ -440,7 +445,8 @@ export async function compileServerProject({
       ? path.join(resolvedPackagesDir, 'web', 'index.js')
       : resolveWorkspacePackageFile(rootDir, 'core', 'index.js');
 
-  const { transformDecoratorsDetailed, needsDecoratorTransform } = await import(pathToFileURL(compilerPath).href);
+  const decoratorMod = await preloadDecoratorCompiler({ compilerPath, required: true });
+  const { transformDecoratorsDetailed, needsDecoratorTransform } = decoratorMod;
 
   fs.rmSync(serverOutDir, { recursive: true, force: true });
   fs.mkdirSync(serverOutDir, { recursive: true });
@@ -842,6 +848,15 @@ export async function buildProject({
     : hasRootPackagesDir
       ? rootPackagesDir
       : CLI_PACKAGES_DIR;
+  let optionalCompilerPath = path.join(packagesDir, 'server', 'decorator-compiler.mjs');
+  if (!fs.existsSync(optionalCompilerPath)) {
+    try {
+      optionalCompilerPath = resolveWorkspacePackageFile(rootDir, 'server', 'decorator-compiler.mjs');
+    } catch {
+      optionalCompilerPath = null;
+    }
+  }
+  await preloadDecoratorCompiler({ compilerPath: optionalCompilerPath, required: false });
   const libsDir = workspace?.libsDir || path.join(rootDir, 'libs');
   const appVendorDir = path.join(appDir, 'vendor');
   const rootVendorDir = path.join(rootDir, 'vendor');

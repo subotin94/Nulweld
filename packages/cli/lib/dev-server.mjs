@@ -67,7 +67,7 @@ import {
   stripAnsi,
   supportsColor,
 } from './terminal.mjs';
-import { compileTsx, compileTs } from '../tsx-compiler.mjs';
+import { compileTsx, compileTs, preloadDecoratorCompiler } from '../tsx-compiler.mjs';
 import { compileScss } from '../scss-compiler.mjs';
 import { resolveNpmRequest } from '../npm-resolver.mjs';
 
@@ -2939,6 +2939,15 @@ export async function startDevServer({
     : hasRootPackagesDir
       ? rootPackagesDir
       : CLI_PACKAGES_DIR;
+  let optionalCompilerPath = path.join(packagesDir, 'server', 'decorator-compiler.mjs');
+  if (!fs.existsSync(optionalCompilerPath)) {
+    try {
+      optionalCompilerPath = resolveWorkspacePackageFile(rootDir, 'server', 'decorator-compiler.mjs');
+    } catch {
+      optionalCompilerPath = null;
+    }
+  }
+  await preloadDecoratorCompiler({ compilerPath: optionalCompilerPath, required: false });
   const libsDir = workspace?.libsDir || path.join(rootDir, 'libs');
 
   const appVendorDir = path.join(appDir, 'vendor');

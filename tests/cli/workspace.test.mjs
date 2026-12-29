@@ -2427,4 +2427,107 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
     const th2 = computeTaskHash(ws2, g2, { projectName: 'api', targetName: 'test', target: testTarget });
     assert.notEqual(th1, th2, 'computeTaskHash for test target must invalidate when barrel test helper changes');
   });
+
+  it('Gap #27: concurrent run-many -t build (backend + decorated TSX frontend) in a cold Node process never races import() vs createRequire() on decorator-compiler.mjs', async (t) => {
+    const outer = makeTempDir('nulweld-gap27-parallel-build-');
+    t.after(() => fs.rmSync(outer, { recursive: true, force: true }));
+    const wsDir = path.join(outer, 'ws');
+    const write = (rel, content) => {
+      const full = path.join(wsDir, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    };
+
+    write(
+      'nulweld.json',
+      JSON.stringify({
+        name: 'gap27-ws',
+        imports: {
+          '@nulweld/web': '/packages/core/index.js',
+        },
+        workspace: { version: 1, scope: 'gap27', boundaries: { enforce: true } },
+      }),
+    );
+
+    // Backend app using `@Controller` / `@Get` decorators (`compileServerProject`)
+    write(
+      'apps/backend/project.json',
+      JSON.stringify({
+        name: 'backend',
+        projectType: 'application',
+        runtime: 'node',
+        targets: {
+          build: {
+            executor: 'nulweld:build-server',
+            options: {
+              entry: 'apps/backend/main.ts',
+              out: 'dist/apps/backend',
+            },
+          },
+        },
+      }),
+    );
+    write(
+      'apps/backend/main.ts',
+      `import { Controller, Get } from '@nulweld/server';\n@Controller('/health')\nexport class HealthController {\n  @Get('/')\n  ping() { return { ok: true }; }\n}\n`,
+    );
+
+    // Frontend app using `@Component` / `@Signal` decorators in `.tsx` (`buildProject` -> `compileTsx`)
+    write(
+      'apps/website/project.json',
+      JSON.stringify({
+        name: 'website',
+        projectType: 'application',
+        runtime: 'browser',
+        targets: {
+          build: {
+            executor: 'nulweld:build',
+            options: {
+              out: 'dist/apps/website',
+            },
+          },
+        },
+      }),
+    );
+    write(
+      'apps/website/index.html',
+      `<!DOCTYPE html><html><head></head><body><script type="module" src="/app.tsx"></script></body></html>\n`,
+    );
+    write(
+      'apps/website/app.tsx',
+      `import { Component, Signal } from '@nulweld/web';\n@Component()\nexport class AppView extends Component {\n  @Signal() count = 1;\n  render() { return <div>{this.count}</div>; }\n}\n`,
+    );
+
+    const cliBin = path.resolve(process.cwd(), 'packages/cli/nulweld.mjs');
+
+    // Run 3 independent cold-start Node processes executing `run-many -t build --parallel 2 --skip-cache`
+    // so `decorator-compiler.mjs` is freshly loaded while backend:build & website:build race concurrently.
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const res = spawnSync(
+        process.execPath,
+        [cliBin, 'run-many', '-t', 'build', '--parallel', '2', '--skip-cache'],
+        { cwd: wsDir, encoding: 'utf8' },
+      );
+      assert.equal(
+        res.status,
+        0,
+        `Attempt ${attempt} failed (exit=${res.status}):\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`,
+      );
+      assert.equal(
+        (res.stderr || '').includes('Cannot require() ES Module'),
+        false,
+        `Must never emit ERR_REQUIRE_ASYNC_MODULE race error:\n${res.stderr}`,
+      );
+    }
+
+    // Verify both build outputs compiled decorators cleanly (zero raw @Component/@Controller remaining)
+    const builtServer = fs.readFileSync(path.join(wsDir, 'dist', 'apps', 'backend', 'main.js'), 'utf8');
+    assert.equal(builtServer.includes('@Controller'), false, 'Backend build must lower @Controller');
+    const webFiles = fs.readdirSync(path.join(wsDir, 'dist', 'apps', 'website'));
+    const appJs = webFiles.find((f) => /^app\.[0-9a-f]{8}\.js$/.test(f));
+    assert.ok(appJs, `Expected hashed app.*.js in dist/apps/website, got: ${webFiles.join(', ')}`);
+    const builtWeb = fs.readFileSync(path.join(wsDir, 'dist', 'apps', 'website', appJs), 'utf8');
+    assert.equal(builtWeb.includes('@Component'), false, 'Frontend build must lower @Component');
+    assert.equal(builtWeb.includes('@Signal'), false, 'Frontend build must lower @Signal');
+  });
 });

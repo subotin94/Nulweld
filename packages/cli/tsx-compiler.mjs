@@ -7,10 +7,76 @@
  */
 
 import { createRequire, stripTypeScriptTypes } from 'node:module';
+import { pathToFileURL } from 'node:url';
 
 const requireFromHere = createRequire(import.meta.url);
-/** @type {{ transformDecoratorsDetailed: (src: string, opts?: any) => any } | null} */
+/** @type {{ transformDecoratorsDetailed: (src: string, opts?: any) => any, needsDecoratorTransform?: (src: string) => boolean } | null} */
 let cachedDecoratorCompiler = null;
+/** @type {Promise<{ transformDecoratorsDetailed: (src: string, opts?: any) => any, needsDecoratorTransform?: (src: string) => boolean } | null> | null} */
+let decoratorCompilerPromise = null;
+
+/**
+ * Asynchronously preload `@nulweld/server`'s zero-dep decorator compiler via ESM `import()`
+ * and share a single in-flight promise across concurrent callers (`nulweld run-many -t build`,
+ * `buildProject`, `compileServerProject`, `startDevServer`) so Node 24 never races an in-flight
+ * `import(decorator-compiler.mjs)` with synchronous `createRequire(decorator-compiler.mjs)`.
+ *
+ * Returns `null` when `@nulweld/server` is not installed (keeping it genuinely optional for
+ * decorator-free frontends) unless `required: true` is passed.
+ *
+ * @param {{ compilerPath?: string | null, required?: boolean }} [options]
+ * @returns {Promise<{ transformDecoratorsDetailed: (src: string, opts?: any) => any, needsDecoratorTransform?: (src: string) => boolean } | null>}
+ */
+export async function preloadDecoratorCompiler(options = {}) {
+  if (cachedDecoratorCompiler) return cachedDecoratorCompiler;
+  const { compilerPath = null, required = false } = options || {};
+  const targetHref =
+    typeof compilerPath === 'string' && compilerPath
+      ? (compilerPath.startsWith('file:') ? compilerPath : pathToFileURL(compilerPath).href)
+      : new URL('../server/decorator-compiler.mjs', import.meta.url).href;
+
+  if (!decoratorCompilerPromise) {
+    decoratorCompilerPromise = import(targetHref)
+      .then((mod) => {
+        cachedDecoratorCompiler = mod;
+        return mod;
+      })
+      .catch((err) => {
+        decoratorCompilerPromise = null;
+        const code = err && typeof err === 'object' ? /** @type {any} */ (err).code : undefined;
+        if (code === 'ERR_MODULE_NOT_FOUND' || code === 'ENOENT') {
+          return null;
+        }
+        throw err;
+      });
+  }
+
+  const mod = await decoratorCompilerPromise;
+  if (mod) return mod;
+
+  if (typeof compilerPath === 'string' && compilerPath) {
+    try {
+      const loaded = await import(targetHref);
+      cachedDecoratorCompiler = loaded;
+      return loaded;
+    } catch (err) {
+      if (!required) {
+        const code = err && typeof err === 'object' ? /** @type {any} */ (err).code : undefined;
+        if (code === 'ERR_MODULE_NOT_FOUND' || code === 'ENOENT') {
+          return null;
+        }
+      }
+      throw err;
+    }
+  }
+
+  if (required) {
+    throw new Error(
+      'Failed to load decorator compiler (install optional peer "@nulweld/server" to compile TypeScript @Decorators).',
+    );
+  }
+  return null;
+}
 
 /**
  * Lazily load `@nulweld/server`'s zero-dep decorator compiler only when source code
