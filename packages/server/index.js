@@ -114,6 +114,7 @@ export {
   DefaultExceptionFilter,
   normalizeToHttpException,
   exceptionToResponse,
+  ERROR_FORMATS,
 } from './exceptions.js';
 
 // Styled Dev / JSON Prod Logger
@@ -147,7 +148,9 @@ export {
   csrf,
   MemoryRateLimitStore,
   rateLimit,
+  resolveClientIp,
 } from './security.js';
+export { Throttle, SkipThrottle, ThrottleGuard, ThrottlerException } from './throttle.js';
 export {
   AUTH_OPTIONS,
   AuthModule,
@@ -246,6 +249,9 @@ export {
   UseFilters,
   SetMetadata,
   RawBodyCapture,
+  createParamDecorator,
+  Redirect,
+  applyDecorators,
   Version,
   OnModuleInit,
   OnInit,

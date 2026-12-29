@@ -595,6 +595,28 @@ export declare class QueryBuilder<T = Record<string, any>> {
   getOne(): Promise<T | null>;
   getCount(): Promise<number>;
   getManyAndCount(): Promise<[T[], number]>;
+  /** Start an UPDATE (requires a WHERE). Only on builders from `repo.createQueryBuilder()`. */
+  update(values?: Partial<T>): WriteQueryBuilder<T>;
+  /** Start a DELETE (requires a WHERE). Only on builders from `repo.createQueryBuilder()`. */
+  delete(): WriteQueryBuilder<T>;
+  /** Start an INSERT. Only on builders from `repo.createQueryBuilder()`. */
+  insert(rows?: Partial<T> | Array<Partial<T>>): WriteQueryBuilder<T>;
+}
+
+/**
+ * Write side of the QueryBuilder. UPDATE/DELETE resolve matching primary keys with the builder's
+ * SELECT machinery (aliases, `:named` params, scopes, soft-delete) and run through the repository
+ * in a transaction, so hooks, version and timestamp columns behave like `repo.update()` / `repo.delete()`.
+ */
+export declare class WriteQueryBuilder<T = Record<string, any>> {
+  set(values: Partial<T>): this;
+  values(rows: Partial<T> | Array<Partial<T>>): this;
+  where(condition: any, params?: Record<string, unknown>): this;
+  andWhere(condition: any, params?: Record<string, unknown>): this;
+  orWhere(condition: any, params?: Record<string, unknown>): this;
+  setParameter(key: string, value: unknown): this;
+  setParameters(params: Record<string, unknown>): this;
+  execute(): Promise<{ affected: number; identifiers?: Array<Record<string, unknown>>; entities?: T[] }>;
 }
 
 export declare class Repository<T = Record<string, any>> {

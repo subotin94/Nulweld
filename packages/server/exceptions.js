@@ -23,6 +23,24 @@ const DEFAULT_TITLES = Object.freeze({
   503: 'Service Unavailable',
 });
 
+/** NestJS spells its default 500 message in sentence case. */
+const NEST_STATUS_MESSAGES = Object.freeze({
+  500: 'Internal server error',
+});
+
+/** Supported error body formats. */
+export const ERROR_FORMATS = Object.freeze(['problem', 'nest']);
+
+/**
+ * @param {unknown} value
+ * @returns {'problem' | 'nest'}
+ */
+export function normalizeErrorFormat(value) {
+  if (value === undefined || value === null || value === 'problem') return 'problem';
+  if (value === 'nest') return 'nest';
+  throw new TypeError(`Unsupported errorFormat "${String(value)}": expected "problem" or "nest".`);
+}
+
 const DEFAULT_SLUGS = Object.freeze({
   400: 'bad-request',
   401: 'unauthorized',
@@ -51,8 +69,9 @@ export class HttpException extends Error {
    *   issues?: Array<{ path?: any[], code?: string, message: string }>,
    *   headers?: Record<string, string>,
    *   extensions?: Record<string, any>,
+   *   body?: unknown,
    *   cause?: unknown,
-   * }} [options]
+   * }} [options] `body` replaces the generated response body verbatim (JSON-serialised unless a string).
    */
   constructor(status, detail, options = {}) {
     const statusCode = Number.isInteger(status) && status >= 200 && status <= 599 ? status : 500;
@@ -68,6 +87,25 @@ export class HttpException extends Error {
     this.issues = options.issues;
     this.headers = options.headers && typeof options.headers === 'object' ? { ...options.headers } : {};
     this.extensions = options.extensions;
+    /** Exact response body to send instead of the generated one (any `errorFormat`). */
+    this.body = options.body;
+  }
+
+  /**
+   * Format this exception as the NestJS default error body: `{ message, error, statusCode }`,
+   * where `message` is the detail or, for validation failures, the array of issue messages.
+   * @returns {Record<string, any>}
+   */
+  toNestBody() {
+    const hasIssues = Array.isArray(this.issues) && this.issues.length > 0;
+    if (this.status >= 500 && !hasIssues && this.detail === (DEFAULT_TITLES[this.status] || '')) {
+      return { statusCode: this.status, message: NEST_STATUS_MESSAGES[this.status] || this.detail };
+    }
+    return {
+      message: hasIssues ? /** @type {any[]} */ (this.issues).map((i) => i.message) : this.detail,
+      error: DEFAULT_TITLES[this.status] || this.title || 'Error',
+      statusCode: this.status,
+    };
   }
 
   /**
@@ -261,20 +299,26 @@ export function normalizeToHttpException(err, options = {}) {
 /**
  * Convert an exception into a Web `Response` carrying `application/problem+json`.
  * @param {unknown} err
- * @param {{ instance?: string, requestId?: string, exposeInternalErrors?: boolean }} [meta]
+ * @param {{ instance?: string, requestId?: string, exposeInternalErrors?: boolean, errorFormat?: 'problem' | 'nest' }} [meta]
  * @returns {Response}
  */
 export function exceptionToResponse(err, meta = {}) {
+  const nestFormat = meta.errorFormat === 'nest';
   const httpErr = normalizeToHttpException(err, {
     exposeInternalErrors: meta.exposeInternalErrors,
   });
   const status = Number.isInteger(httpErr.status) && httpErr.status >= 200 && httpErr.status <= 599
     ? httpErr.status
     : 500;
-  const payload = httpErr.toProblemDetails({
-    instance: meta.instance,
-    requestId: meta.requestId,
-  });
+  const hasCustomBody = httpErr.body !== undefined;
+  const payload = hasCustomBody
+    ? httpErr.body
+    : nestFormat
+      ? httpErr.toNestBody()
+      : httpErr.toProblemDetails({
+          instance: meta.instance,
+          requestId: meta.requestId,
+        });
   const headers = new Headers();
   if (httpErr.headers && typeof httpErr.headers === 'object') {
     for (const [k, v] of Object.entries(httpErr.headers)) {
@@ -293,7 +337,14 @@ export function exceptionToResponse(err, meta = {}) {
     }
   }
   if (!headers.has('content-type')) {
-    headers.set('content-type', 'application/problem+json; charset=utf-8');
+    headers.set(
+      'content-type',
+      hasCustomBody && typeof payload === 'string'
+        ? 'text/plain; charset=utf-8'
+        : nestFormat || hasCustomBody
+          ? 'application/json; charset=utf-8'
+          : 'application/problem+json; charset=utf-8',
+    );
   }
   if (meta.requestId && !headers.has('x-request-id')) {
     try {
@@ -306,9 +357,10 @@ export function exceptionToResponse(err, meta = {}) {
   let body = null;
   if (!isNullBodyStatus) {
     try {
-      body = JSON.stringify(payload);
+      body = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      if (body === undefined) throw new TypeError('unserialisable error body');
     } catch {
-      body = JSON.stringify({
+      body = JSON.stringify(nestFormat ? { statusCode: status, message: DEFAULT_TITLES[status] || 'Error' } : {
         type: httpErr.type || `${ERROR_TYPE_BASE}internal-server-error`,
         title: httpErr.title || DEFAULT_TITLES[status] || 'HTTP Error',
         status,
@@ -332,10 +384,11 @@ export function exceptionToResponse(err, meta = {}) {
  */
 export class DefaultExceptionFilter {
   /**
-   * @param {{ exposeInternalErrors?: boolean }} [options]
+   * @param {{ exposeInternalErrors?: boolean, errorFormat?: 'problem' | 'nest' }} [options]
    */
   constructor(options = {}) {
     this.exposeInternalErrors = Boolean(options.exposeInternalErrors);
+    this.errorFormat = normalizeErrorFormat(options.errorFormat);
   }
 
   /**
@@ -348,6 +401,7 @@ export class DefaultExceptionFilter {
       instance: ctx?.pathname,
       requestId: ctx?.requestId,
       exposeInternalErrors: this.exposeInternalErrors,
+      errorFormat: this.errorFormat,
     });
   }
 }

@@ -31,6 +31,9 @@ export const ROUTE_META_KEYS = Object.freeze({
   HEADERS: 'headers',
   VERSION: 'version',
   RAW_BODY: 'rawBody',
+  REDIRECT: 'redirect',
+  THROTTLE: 'throttle',
+  SKIP_THROTTLE: 'skipThrottle',
 });
 
 /**

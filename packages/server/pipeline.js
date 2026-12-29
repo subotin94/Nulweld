@@ -17,11 +17,12 @@ import {
   NotFoundException,
   UnauthorizedException,
   exceptionToResponse,
+  normalizeErrorFormat,
   normalizeToHttpException,
 } from './exceptions.js';
 import { ROUTE_META_KEYS } from './metadata.js';
 import { matchPathPattern } from './router.js';
-import { parseRequestBody, readBoundedBody, safeParseSearchParams } from './security.js';
+import { parseRequestBody, readBoundedBody, resolveClientIp, safeParseSearchParams } from './security.js';
 import { requestContextStorage } from './di.js';
 
 export const httpRequestChannel = diagnostics_channel.channel('nulweld:http:request');
@@ -644,6 +645,20 @@ export class ExecutionContext {
   }
 
   /**
+   * Parse the request body now (once) and return it. Lets a guard or middleware read `ctx.body`
+   * before the handler stage; the same size and content-type limits apply and later stages reuse
+   * the parsed value.
+   * @returns {Promise<any>}
+   */
+  async readBody() {
+    if (!this._bodyParsed) {
+      this.body = await parseRequestBody(this.request, this._bodyOptions);
+      this._bodyParsed = true;
+    }
+    return this.body;
+  }
+
+  /**
    * Append a `Set-Cookie` header to the outgoing response.
    * @param {string} name
    * @param {string} value
@@ -959,6 +974,32 @@ export function normalizeToResponse(result, ctx, route, isHeadFallback, options 
 }
 
 /**
+ * Validate a `@Redirect()` target: a same-site path or an absolute http(s) URL, with no control
+ * characters (header injection) and no scheme-relative or script URL.
+ * @param {unknown} target
+ * @returns {string}
+ */
+function assertSafeRedirectTarget(target) {
+  if (typeof target !== 'string' || target === '' || /[\x00-\x1f\x7f]/.test(target)) {
+    throw new TypeError('@Redirect() needs a URL: pass one to the decorator or return { url } from the handler.');
+  }
+  const isPath = target.startsWith('/') && !target.startsWith('//') && !target.startsWith('/\\');
+  if (!isPath && !/^https?:\/\/[^\s/]/i.test(target)) {
+    throw new TypeError(`@Redirect() target must be a site-relative path or an absolute http(s) URL, got "${target.slice(0, 80)}".`);
+  }
+  return target;
+}
+
+/** @param {unknown} status @returns {number} */
+function assertRedirectStatus(status) {
+  const code = status === undefined || status === null ? 302 : status;
+  if (!Number.isInteger(code) || /** @type {number} */ (code) < 300 || /** @type {number} */ (code) > 399) {
+    throw new RangeError(`@Redirect() status must be a 3xx code, got ${String(status)}.`);
+  }
+  return /** @type {number} */ (code);
+}
+
+/**
  * Full Request Execution Pipeline engine powering both live adapters and socketless `app.fetch()`.
  */
 export class RequestPipeline {
@@ -970,9 +1011,22 @@ export class RequestPipeline {
    *   exposeInternalErrors?: boolean,
    *   accessLog?: boolean,
    *   bodyOptions?: Parameters<typeof parseRequestBody>[1],
+   *   errorFormat?: 'problem' | 'nest',
+   *   postStatus?: number,
+   *   trustProxy?: boolean | number | ((ip: string, hopIndex: number) => boolean),
+   *   parseBodyBeforeGuards?: boolean,
    * }} options
    */
   constructor(options) {
+    this.errorFormat = normalizeErrorFormat(options.errorFormat);
+    if (options.postStatus !== undefined && !(Number.isInteger(options.postStatus) && options.postStatus >= 200 && options.postStatus <= 299)) {
+      throw new RangeError(`Invalid postStatus ${String(options.postStatus)}: expected a 2xx status code such as 201.`);
+    }
+    /** Default status of a successful POST that sets none itself (opt-in; unset keeps 200). */
+    this.postStatus = options.postStatus ?? null;
+    /** Proxy trust used to derive `ctx.ip` from `X-Forwarded-For` (off by default). */
+    this.trustProxy = options.trustProxy || false;
+    this.parseBodyBeforeGuards = Boolean(options.parseBodyBeforeGuards);
     this.container = options.container;
     this.routeRegistry = options.routeRegistry;
     this.logger = options.logger;
@@ -992,6 +1046,7 @@ export class RequestPipeline {
     this.globalFilters = [];
     this.defaultFilter = new DefaultExceptionFilter({
       exposeInternalErrors: this.exposeInternalErrors,
+      errorFormat: this.errorFormat,
     });
   }
 
@@ -1058,6 +1113,7 @@ export class RequestPipeline {
       return exceptionToResponse(new BadRequestException('Invalid request URL'), {
         requestId,
         exposeInternalErrors: this.exposeInternalErrors,
+        errorFormat: this.errorFormat,
       });
     }
 
@@ -1092,7 +1148,9 @@ export class RequestPipeline {
             requestId,
             traceId,
             signal: abortController.signal,
-            ip: transportMeta.ip,
+            ip: this.trustProxy
+              ? resolveClientIp(transportMeta.ip, request.headers.get('x-forwarded-for'), this.trustProxy)
+              : transportMeta.ip,
             query: Object.create(null),
             cookies,
             bodyOptions: this.bodyOptions,
@@ -1232,6 +1290,18 @@ export class RequestPipeline {
         });
       }
 
+      // 0b. Opt-in (`parseBodyBeforeGuards`): parse the body before guards for routes that declare
+      // one, so guards can read `ctx.body`. Off by default: authentication runs before any parsing,
+      // and a guard that needs the body calls `await ctx.readBody()` itself.
+      if (
+        this.parseBodyBeforeGuards &&
+        !ctx._bodyParsed &&
+        (route.schemas?.body ||
+          (Array.isArray(route.paramBindings) && route.paramBindings.some((b) => b && b.type === 'body')))
+      ) {
+        await ctx.readBody();
+      }
+
       // 1. Guards (global -> controller -> route) — fail CLOSED on invalid/falsy guard results
       const allGuards = [...this.globalGuards, ...(route.guards || [])];
       for (const rawGuard of allGuards) {
@@ -1345,6 +1415,9 @@ export class RequestPipeline {
                 break;
               case 'ctx':
                 val = ctx;
+                break;
+              case 'custom':
+                val = typeof binding.factory === 'function' ? await binding.factory(binding.data, ctx) : undefined;
                 break;
               default:
                 val = undefined;
@@ -1483,7 +1556,28 @@ export class RequestPipeline {
         return nextFn();
       };
 
-      const handlerResult = await dispatchInterceptor(0);
+      let handlerResult = await dispatchInterceptor(0);
+
+      if (!(handlerResult instanceof Response)) {
+        // `@Redirect(url?, status?)`: the handler may override either by returning `{ url, statusCode }`.
+        const redirect = ctx.meta[ROUTE_META_KEYS.REDIRECT];
+        if (redirect && typeof redirect === 'object') {
+          const override = handlerResult && typeof handlerResult === 'object' ? /** @type {any} */ (handlerResult) : null;
+          const target = typeof override?.url === 'string' ? override.url : redirect.url;
+          const status = Number.isInteger(override?.statusCode) ? override.statusCode : redirect.status;
+          ctx.setHeader('Location', assertSafeRedirectTarget(target));
+          ctx.setStatus(assertRedirectStatus(status));
+          handlerResult = null;
+        } else if (
+          this.postStatus !== null &&
+          ctx.method === 'POST' &&
+          ctx.status === null &&
+          !route.hasExplicitStatus
+        ) {
+          ctx.setStatus(this.postStatus);
+        }
+      }
+
       return normalizeToResponse(handlerResult, ctx, route, isHeadFallback);
     } catch (err) {
       return this._runExceptionFilters(err, ctx, ctx.pathname, ctx.requestId);

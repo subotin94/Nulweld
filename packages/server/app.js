@@ -39,6 +39,10 @@ export class ResolveServerApp {
    *   shutdownHooks?: boolean,
    *   drainTimeoutMs?: number,
    *   shutdownTimeoutMs?: number,
+   *   errorFormat?: 'problem' | 'nest',
+   *   postStatus?: number,
+   *   trustProxy?: boolean | number | ((ip: string, hopIndex: number) => boolean),
+   *   parseBodyBeforeGuards?: boolean,
    *   overrides?: Map<any, any>,
    * }} [options]
    */
@@ -69,6 +73,10 @@ export class ResolveServerApp {
       exposeInternalErrors: options.exposeInternalErrors ?? !isProductionEnv(),
       accessLog: options.accessLog ?? false,
       bodyOptions: options.bodyOptions,
+      errorFormat: options.errorFormat,
+      postStatus: options.postStatus,
+      trustProxy: options.trustProxy,
+      parseBodyBeforeGuards: options.parseBodyBeforeGuards,
     });
 
     if (options.adapter && typeof options.adapter === 'object') {

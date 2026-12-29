@@ -57,7 +57,7 @@ export {
 // Core Data Mapper & Query Engine
 export { DataSource, createDataSource } from './data-source.js';
 export { EntityManager, Repository } from './repository.js';
-export { QueryBuilder } from './query-builder.js';
+export { QueryBuilder, WriteQueryBuilder } from './query-builder.js';
 export { TransactionHandle } from './transaction.js';
 export { isRetryableTransactionError, MAX_TRANSACTION_RETRIES } from './tx-options.js';
 

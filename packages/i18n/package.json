@@ -1,6 +1,6 @@
 {
   "name": "@nulweld/i18n",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "description": "Zero-dependency, signal-reactive internationalization plugin for Nulweld built on native Intl APIs.",
   "type": "module",
   "license": "MIT",
@@ -28,7 +28,7 @@
   "dependencies": {},
   "devDependencies": {},
   "peerDependencies": {
-    "@nulweld/web": "^0.1.6"
+    "@nulweld/web": "^0.2.0"
   },
   "homepage": "https://nulweld.dev",
   "repository": {

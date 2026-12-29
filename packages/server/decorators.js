@@ -586,9 +586,67 @@ export function Ctx(...args) {
   };
 }
 
+/**
+ * Build a custom route parameter decorator (NestJS `createParamDecorator`).
+ * `factory(data, ctx)` returns the value injected into the handler parameter; it may be async.
+ * Pipes passed after `data` run on that value, like `@Param('id', ParseIntPipe)`.
+ *
+ *   const CurrentUser = createParamDecorator((field, ctx) => (field ? ctx.user?.[field] : ctx.user));
+ *   list(@CurrentUser() user, @CurrentUser('id') userId) {}
+ *
+ * @template TData
+ * @param {(data: TData, ctx: import('./pipeline.js').ExecutionContext) => any} factory
+ * @returns {(data?: TData, ...pipes: any[]) => ParameterDecorator}
+ */
+export function createParamDecorator(factory) {
+  if (typeof factory !== 'function') {
+    throw new TypeError('createParamDecorator(factory) expects a function `(data, ctx) => value`.');
+  }
+  return function customParamDecorator(data, ...pipes) {
+    const activePipes = pipes.flat().filter(Boolean);
+    return (
+      /** @type {any} */ target,
+      /** @type {string | symbol} */ propertyKey,
+      /** @type {number} */ parameterIndex,
+    ) => {
+      /** @type {{ index: number, type: string, factory: Function, data?: any, pipes?: any[] }} */
+      const def = { index: parameterIndex, type: 'custom', factory };
+      if (data !== undefined) def.data = data;
+      if (activePipes.length > 0) def.pipes = activePipes;
+      addRouteParamMetadata(target, propertyKey, def);
+    };
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Server Pipeline & Authorization Metadata Decorators
 // ---------------------------------------------------------------------------
+
+/**
+ * Answer a route with a redirect (`@Redirect('/login')`, `@Redirect('https://example.com', 301)`).
+ * The handler may override either part by returning `{ url, statusCode }`. Default status is 302.
+ * Targets must be a site-relative path or an absolute http(s) URL.
+ * @param {string} [url]
+ * @param {number} [status]
+ */
+export function Redirect(url, status) {
+  return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
+    setRouteCustomMeta(target, ROUTE_META_KEYS.REDIRECT, { url, status }, propertyKey);
+  };
+}
+
+/**
+ * Compose several class/method decorators into one (NestJS `applyDecorators`).
+ * @param {...Function} decorators
+ */
+export function applyDecorators(...decorators) {
+  const list = decorators.flat().filter((d) => typeof d === 'function');
+  return (/** @type {any} */ target, /** @type {any} */ propertyKey, /** @type {any} */ descriptor) => {
+    for (let i = list.length - 1; i >= 0; i--) {
+      list[i](target, propertyKey, descriptor);
+    }
+  };
+}
 
 /**
  * Attaches one or more guards to a controller class or route method.

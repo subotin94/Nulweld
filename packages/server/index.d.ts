@@ -34,6 +34,10 @@ export declare const ROUTE_META_KEYS: {
   readonly STATUS: 'status';
   readonly HEADERS: 'headers';
   readonly VERSION: 'version';
+  readonly RAW_BODY: 'rawBody';
+  readonly REDIRECT: 'redirect';
+  readonly THROTTLE: 'throttle';
+  readonly SKIP_THROTTLE: 'skipThrottle';
 };
 
 // ============================================================================
@@ -545,6 +549,8 @@ export declare class ExecutionContext<
   setHeader(name: string, value: string): this;
   appendHeader(name: string, value: string): this;
   setStatus(code: number): this;
+  /** Parse the request body now (once) and return it, e.g. from a guard that needs `ctx.body`. */
+  readBody(): Promise<any>;
   setCookie(name: string, value: string, options?: CookieOptions): this;
   getMetadata<T = any>(key: string): T;
   getHandler(): Function | undefined;
@@ -578,6 +584,8 @@ export interface ExceptionFilter {
 export type ExceptionFilterInput = ExceptionFilter | Constructor<ExceptionFilter> | ((exception: unknown, ctx: ExecutionContext) => Response | any);
 
 export interface ValidationPipeOptions {
+  /** Accepted for NestJS compatibility. Validated values are always returned transformed (DTO instances, coerced schema output). */
+  transform?: boolean;
   whitelist?: boolean;
   forbidNonWhitelisted?: boolean;
   groups?: readonly string[];
@@ -667,6 +675,8 @@ export interface HttpExceptionOptions {
   issues?: Array<{ path?: any[]; code?: string; message: string }>;
   headers?: Record<string, string>;
   extensions?: Record<string, any>;
+  /** Exact response body to send instead of the generated one (JSON-serialised unless a string). */
+  body?: unknown;
   cause?: unknown;
 }
 
@@ -679,8 +689,11 @@ export declare class HttpException extends Error {
   readonly issues?: Array<{ path?: any[]; code?: string; message: string }>;
   readonly headers: Record<string, string>;
   readonly extensions?: Record<string, any>;
+  readonly body?: unknown;
   constructor(status: number, detail?: string, options?: HttpExceptionOptions);
   toProblemDetails(meta?: { instance?: string; requestId?: string }): ProblemDetails;
+  /** NestJS default error body: `{ message, error, statusCode }` (`message` is an array for validation failures). */
+  toNestBody(): { message?: string | string[]; error?: string; statusCode: number };
 }
 
 export declare class BadRequestException extends HttpException { constructor(detail?: string, options?: HttpExceptionOptions); }
@@ -696,17 +709,21 @@ export declare class TooManyRequestsException extends HttpException { constructo
 export declare class InternalServerErrorException extends HttpException { constructor(detail?: string, options?: HttpExceptionOptions); }
 export declare class ServiceUnavailableException extends HttpException { constructor(detail?: string, options?: HttpExceptionOptions); }
 export declare class DefaultExceptionFilter implements ExceptionFilter {
-  constructor(options?: { exposeInternalErrors?: boolean });
+  constructor(options?: { exposeInternalErrors?: boolean; errorFormat?: ErrorFormat });
   catch(exception: unknown, ctx: { pathname?: string; requestId?: string }): Response;
 }
+/** `problem`: RFC 9457 problem details (default). `nest`: NestJS `{ message, error, statusCode }`. */
+export type ErrorFormat = 'problem' | 'nest';
+export declare const ERROR_FORMATS: readonly ErrorFormat[];
 export declare function normalizeToHttpException(err: unknown, options?: { exposeInternalErrors?: boolean }): HttpException;
-export declare function exceptionToResponse(err: unknown, meta?: { instance?: string; requestId?: string; exposeInternalErrors?: boolean }): Response;
+export declare function exceptionToResponse(err: unknown, meta?: { instance?: string; requestId?: string; exposeInternalErrors?: boolean; errorFormat?: ErrorFormat }): Response;
 
 // ============================================================================
 // Logger
 // ============================================================================
 
-export type LogLevel = 'debug' | 'sql' | 'info' | 'warn' | 'error' | 'silent';
+/** `log` is accepted as an alias of `info` (NestJS naming). */
+export type LogLevel = 'verbose' | 'debug' | 'sql' | 'info' | 'log' | 'warn' | 'error' | 'fatal' | 'silent';
 
 export interface LoggerOptions {
   context?: string;
@@ -727,7 +744,9 @@ export declare class Logger {
   constructor(options?: LoggerOptions);
   child(context: string): Logger;
   isLevelEnabled(level: string): boolean;
+  verbose(msg: string, meta?: Record<string, any> | Error): void;
   debug(msg: string, meta?: Record<string, any> | Error): void;
+  fatal(msg: string, meta?: Record<string, any> | Error): void;
   info(msg: string, meta?: Record<string, any> | Error): void;
   log(msg: string, meta?: Record<string, any> | Error): void;
   warn(msg: string, meta?: Record<string, any> | Error): void;
@@ -867,6 +886,48 @@ export interface RateLimitStore {
   increment(key: string, windowMs: number, limit?: number): { count: number; resetTime: number; saturated?: boolean } | Promise<{ count: number; resetTime: number; saturated?: boolean }>;
   close?(): void;
 }
+/** Client address behind trusted proxies (Express `trust proxy` semantics). */
+export declare function resolveClientIp(
+  socketIp: string | null | undefined,
+  forwardedFor: string | null | undefined,
+  trustProxy: boolean | number | ((ip: string, hopIndex: number) => boolean) | undefined,
+): string;
+
+export interface ThrottleOptions {
+  /** Requests allowed per window. */
+  limit: number;
+  /** Window in milliseconds (`ttl` and `windowMs` are accepted aliases). */
+  ttlMs?: number;
+  ttl?: number;
+  windowMs?: number;
+}
+/** Per-client, per-handler rate limit enforced by `ThrottleGuard`. */
+export declare function Throttle(options: ThrottleOptions | { default: ThrottleOptions }): ClassDecorator & MethodDecorator;
+/** Exempt a controller or handler from `ThrottleGuard` (`@SkipThrottle(false)` re-enables it). */
+export declare function SkipThrottle(skip?: boolean): ClassDecorator & MethodDecorator;
+export declare class ThrottlerException extends TooManyRequestsException {
+  constructor(detail?: string, options?: HttpExceptionOptions);
+}
+export interface ThrottleGuardOptions {
+  /** Default limit for routes without `@Throttle()`. Default 120. */
+  limit?: number;
+  /** Default window in milliseconds. Default 60000. */
+  ttlMs?: number;
+  ttl?: number;
+  store?: RateLimitStore;
+  keyGenerator?: (ctx: ExecutionContext) => string;
+  trustProxy?: boolean | number | ((ip: string, hopIndex: number) => boolean);
+  skipIf?: (ctx: ExecutionContext) => boolean | Promise<boolean>;
+  maxKeys?: number;
+  message?: string;
+}
+export declare class ThrottleGuard implements CanActivate {
+  readonly defaults: { limit: number; ttlMs: number };
+  constructor(options?: ThrottleGuardOptions);
+  canActivate(ctx: ExecutionContext): Promise<boolean>;
+  onModuleDestroy(): void;
+}
+
 export declare class MemoryRateLimitStore implements RateLimitStore {
   maxKeys: number;
   maxKeyLength: number;
@@ -1338,6 +1399,14 @@ export interface CreateServerOptions {
   drainTimeoutMs?: number;
   /** Extra time after `drainTimeoutMs` before a signal-driven shutdown that has not finished forces `process.exit(1)`. Default 10000. */
   shutdownTimeoutMs?: number;
+  /** Error body format of the default exception filter. Default `'problem'` (RFC 9457). */
+  errorFormat?: ErrorFormat;
+  /** Status of a successful POST that sets none itself, e.g. `201` for NestJS parity. Default: 200. */
+  postStatus?: number;
+  /** Derive `ctx.ip` from `X-Forwarded-For`: `true`/`1` trusts the nearest proxy, a number that many hops, a function decides per hop. Default: off. */
+  trustProxy?: boolean | number | ((ip: string, hopIndex: number) => boolean);
+  /** Parse the body before guards on routes that declare one (`@Body`, body schema). Default false: guards call `await ctx.readBody()` when they need it. */
+  parseBodyBeforeGuards?: boolean;
   overrides?: Map<any, any>;
   autoInit?: boolean;
 }
@@ -1416,6 +1485,9 @@ export {
   OnApplicationShutdown,
   SetMetadata,
   RawBodyCapture,
+  createParamDecorator,
+  Redirect,
+  applyDecorators,
   __applyClassDecorators,
   __applyMemberDecorators,
   __applyParamDecorators,

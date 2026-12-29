@@ -556,6 +556,49 @@ await app.listen({ port: Number(process.env.PORT || 0), host: process.env.HOST |
     }
   });
 
+  it('runs an entry whose bootstrap sits behind an "is this the main module" guard', async () => {
+    const ws = makeTempDir('server-guarded-main-');
+    const entryPath = path.join(ws, 'main.ts');
+    fs.writeFileSync(
+      entryPath,
+      `import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { createServer, defineModule, defineController, route } from ${JSON.stringify(SERVER_IMPORT)};
+
+const Api = defineController('/api', { setup: () => ({ ping: route.get('/ping', () => ({ pong: true })) }) });
+export const AppModule = defineModule({ name: 'GuardedApp', controllers: [Api] });
+
+export async function bootstrap() {
+  const app = await createServer(AppModule, { logger: false });
+  await app.listen({ port: Number(process.env.PORT || 0), host: process.env.HOST || '127.0.0.1' });
+  return app;
+}
+
+const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMain) await bootstrap();
+`,
+      'utf8'
+    );
+
+    const runner = await startBackendServer({
+      entry: entryPath,
+      port: 0,
+      host: '127.0.0.1',
+      cwd: ws,
+      workspaceRoot: REPO_ROOT,
+      stdio: 'pipe',
+      silent: true,
+      waitForReady: true,
+    });
+    try {
+      const res = await rawHttpRequest(runner.port, '/api/ping');
+      assert.equal(res.status, 200);
+      assert.deepEqual(JSON.parse(res.body), { pong: true });
+    } finally {
+      await runner.close();
+    }
+  });
+
   it('launches full-stack dev --api with HTTP proxy (/api, /__devtools, /admin, /health), RFC 6455 WS upgrade proxy (/ws/*), traversal/SSRF blocks, and clean shutdown', async () => {
     const ws = makeTempDir('dev-fullstack-');
     const webDir = path.join(ws, 'web');

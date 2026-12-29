@@ -19,6 +19,28 @@ describe('framework version', () => {
     }
   });
 
+  it('the lockstep bump rewrites packages/core/version.js', async () => {
+    const os = await import('node:os');
+    const { bumpWorkspaceVersions } = await import('../../scripts/publish-packages.mjs');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-bump-version-'));
+    try {
+      fs.mkdirSync(path.join(tmp, 'packages', 'core'), { recursive: true });
+      fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({ name: 'x', version: '0.0.1' }));
+      fs.writeFileSync(path.join(tmp, 'packages', 'core', 'package.json'), JSON.stringify({ name: '@nulweld/web', version: '0.0.1' }));
+      const versionFile = path.join(tmp, 'packages', 'core', 'version.js');
+      fs.writeFileSync(versionFile, "// header kept\nexport const VERSION = '0.0.1';\n");
+      const res = bumpWorkspaceVersions('9.8.7', { rootDir: tmp, silent: true });
+      assert.ok(res.updatedFiles.includes('packages/core/version.js'));
+      assert.equal(fs.readFileSync(versionFile, 'utf8'), "// header kept\nexport const VERSION = '9.8.7';\n");
+
+      fs.writeFileSync(versionFile, 'export const NOPE = 1;\n');
+      assert.throws(() => bumpWorkspaceVersions('9.8.8', { rootDir: tmp, silent: true }), /Cannot find "export const VERSION/);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(tmp, 'package.json'), 'utf8')).version, '9.8.7', 'nothing written when a target is invalid');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it('official plugins report the real version instead of a hard-coded 0.1.0', () => {
     const app = createApp(() => null);
     app.use(createRouter({ routes: [{ path: '/', component: () => null }], mode: 'memory' }));

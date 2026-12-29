@@ -1,4 +1,4 @@
-# Nulweld v0.1.6
+# Nulweld v0.2.0
 
 > 100% zero-dependency, native-ESM full-stack web application framework for Node 24+ and modern browsers: native .tsx & .scss, Signals & class decorators, 38 Nulweld Components (Nc*), isomorphic schema + class-validator DTOs, standalone Data Mapper ORM, NestJS-inspired backend, DevTools, Admin panel, Nx-class workspace CLI, and built-in MCP server (`nulweld mcp`).
 

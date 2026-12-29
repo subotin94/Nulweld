@@ -815,10 +815,23 @@ export class MemoryRateLimitStore {
  * @returns {string}
  */
 function resolveRateLimitIp(ctx, trustProxy) {
-  const peerIp = ctx.ip || '127.0.0.1';
+  return resolveClientIp(ctx.ip, ctx.request?.headers?.get('x-forwarded-for'), trustProxy);
+}
+
+/**
+ * Client address behind trusted reverse proxies, like Express `trust proxy`:
+ * `true`/`1` trusts the nearest proxy (the address it appended to `X-Forwarded-For`), a number
+ * trusts that many hops, a function decides per hop. Falsy ignores `X-Forwarded-For` entirely.
+ * @param {string | null | undefined} socketIp
+ * @param {string | null | undefined} forwardedFor
+ * @param {boolean | number | ((ip: string, hopIndex: number) => boolean) | undefined} trustProxy
+ * @returns {string}
+ */
+export function resolveClientIp(socketIp, forwardedFor, trustProxy) {
+  const peerIp = socketIp || '127.0.0.1';
   if (!trustProxy) return peerIp;
 
-  const fwd = ctx.request?.headers?.get('x-forwarded-for');
+  const fwd = forwardedFor;
   if (!fwd) return peerIp;
 
   const chain = fwd

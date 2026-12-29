@@ -189,6 +189,44 @@ app.use(bodyParser({ maxJsonBytes: 1_048_576 })); // Recursive __proto__/constru
 app.use(rateLimit({ windowMs: 60_000, limit: 120, store: new MemoryRateLimitStore() }));
 ```
 
+### Per-Route Throttling (`@Throttle`, `@SkipThrottle`, `ThrottleGuard`)
+
+`rateLimit()` is one budget per client for the whole app. `ThrottleGuard` counts per client **and per handler**, with limits declared next to the route:
+
+```ts
+import { Controller, Post, Get, Throttle, SkipThrottle, ThrottleGuard } from '@nulweld/server';
+
+app.useGlobalGuards(new ThrottleGuard({ limit: 120, ttlMs: 60_000 })); // default for every route
+
+@Controller('/auth')
+class AuthController {
+  @Post('/login')
+  @Throttle({ limit: 5, ttlMs: 60_000 }) // `{ default: { limit, ttl } }` is accepted too
+  login() {}
+
+  @Get('/status')
+  @SkipThrottle()
+  status() {}
+}
+```
+
+Refused requests get `429` (`ThrottlerException`) with `Retry-After`; every counted response carries `X-RateLimit-Limit` / `-Remaining` / `-Reset`. Options: `store` (any `RateLimitStore`), `keyGenerator(ctx)`, `skipIf(ctx)`, `trustProxy`, `maxKeys`. The default store is in-memory and per process: pass a shared store when you run more than one instance.
+
+### NestJS Migration Helpers
+
+| Need | API |
+| --- | --- |
+| Custom parameter decorators | `createParamDecorator((data, ctx) => value)` → `@CurrentUser()`, `@CurrentUser('id', ParseIntPipe)` (factory may be async; pipes run on its result) |
+| Redirects | `@Redirect('/login', 301)` (default 302); the handler may return `{ url, statusCode }`. Targets must be a site path or an absolute `http(s)` URL |
+| Composed decorators | `applyDecorators(SetMetadata('audit', 'create'), HttpCode(202))` |
+| `201` for POST | `createServer(AppModule, { postStatus: 201 })`. Default stays `200`; `@HttpCode()`, a route `status`, `ctx.setStatus()` and returned `Response`s always win |
+| Nest error bodies | `createServer(AppModule, { errorFormat: 'nest' })` → `{ message, error, statusCode }` (`message` is an array for validation failures) instead of RFC 9457 problem details |
+| Exact error body | `new HttpException(409, 'Conflict', { body: { code: 'DUPLICATE' } })` sends that body verbatim in either format |
+| Client IP behind a proxy | `createServer(AppModule, { trustProxy: 1 })` sets `ctx.ip` from `X-Forwarded-For` (`true`/number of hops/function); off by default. `resolveClientIp()` is exported for custom code |
+| Body in a guard | `await ctx.readBody()` inside the guard, or `createServer(AppModule, { parseBodyBeforeGuards: true })` to parse before guards on routes that declare a body. The default keeps authentication ahead of body parsing |
+| Logger levels | `verbose` < `debug` < `sql` < `info` (`log`) < `warn` < `error` < `fatal`; `logger.verbose()`, `logger.fatal()` |
+| `ValidationPipe({ transform: true })` | Accepted; validated values are always returned transformed |
+
 ### `AuthModule` & Declarative RBAC
 
 - `JwtService`: `HS256`, `RS256`, `EdDSA` (Ed25519) via `node:crypto` with strict `algorithms` allowlist and `timingSafeEqual`.
@@ -252,7 +290,7 @@ export const OrdersGateway = defineGateway('/ws/orders', {
 
 ### Styled `Logger`
 
-ANSI-formatted dev output (aligned timestamps, level pills `DBG`/`SQL`/`INF`/`WRN`/`ERR`, cyan `[Context]`, `#requestId`, HTTP latency bars, slow-SQL highlighting) and structured JSON production output with automatic ALS correlation and recursive `redactKeys` masking (`logger.child('OrdersService')`, `logger.http(...)`, `logger.sql(...)`).
+ANSI-formatted dev output (aligned timestamps, level pills `VRB`/`DBG`/`SQL`/`INF`/`WRN`/`ERR`/`FTL`, cyan `[Context]`, `#requestId`, HTTP latency bars, slow-SQL highlighting) and structured JSON production output with automatic ALS correlation and recursive `redactKeys` masking (`logger.child('OrdersService')`, `logger.http(...)`, `logger.sql(...)`).
 
 ### `OrmModule`
 

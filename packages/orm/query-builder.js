@@ -407,6 +407,36 @@ export class QueryBuilder {
     this._lock = null;
     /** @type {boolean | string[]} */
     this._unscoped = false;
+    /** @type {any} Set by `Repository#createQueryBuilder()`; required by the write builders. */
+    this._repository = null;
+  }
+
+  /**
+   * Start an UPDATE: `qb.update().set({ status: 'paid' }).where('o.total > :min', { min: 10 }).execute()`.
+   * @param {Record<string, unknown>} [values] Shorthand for `.set(values)`.
+   * @returns {WriteQueryBuilder}
+   */
+  update(values) {
+    const wqb = new WriteQueryBuilder(this, 'update');
+    return values !== undefined ? wqb.set(values) : wqb;
+  }
+
+  /**
+   * Start a DELETE: `qb.delete().where('o.status = :s', { s: 'void' }).execute()`.
+   * @returns {WriteQueryBuilder}
+   */
+  delete() {
+    return new WriteQueryBuilder(this, 'delete');
+  }
+
+  /**
+   * Start an INSERT: `qb.insert().values([{ ... }, { ... }]).execute()`.
+   * @param {Record<string, unknown> | Array<Record<string, unknown>>} [rows] Shorthand for `.values(rows)`.
+   * @returns {WriteQueryBuilder}
+   */
+  insert(rows) {
+    const wqb = new WriteQueryBuilder(this, 'insert');
+    return rows !== undefined ? wqb.values(rows) : wqb;
   }
 
   /**
@@ -1572,5 +1602,167 @@ export class QueryBuilder {
     const items = await this.getMany();
     const total = await this.getCount();
     return [items, total];
+  }
+}
+
+const WRITE_PK_CHUNK = 500;
+
+/**
+ * Write side of the QueryBuilder (`insert` / `update` / `delete`), created by
+ * `qb.insert()`, `qb.update()` and `qb.delete()`.
+ *
+ * UPDATE and DELETE resolve the matching primary keys with the builder's own SELECT machinery
+ * (aliases, `:named` parameters, joins, scopes and soft-delete filtering all apply), then run the
+ * write through the repository inside a transaction. That keeps hooks, version and `updatedAt`
+ * columns and tenant scopes identical to `repo.update()` / `repo.delete()` on every dialect.
+ */
+export class WriteQueryBuilder {
+  /**
+   * @param {QueryBuilder} qb
+   * @param {'insert' | 'update' | 'delete'} kind
+   */
+  constructor(qb, kind) {
+    if (!qb._repository) {
+      throw new QueryError('Write query builders must be created from a repository: use repo.createQueryBuilder().');
+    }
+    this._qb = qb;
+    this._kind = kind;
+    /** @type {Record<string, unknown> | null} */
+    this._set = null;
+    /** @type {Array<Record<string, unknown>> | null} */
+    this._values = null;
+    this._single = false;
+  }
+
+  /**
+   * Column values for an UPDATE (entity property names).
+   * @param {Record<string, unknown>} values
+   */
+  set(values) {
+    this._assertKind('update', 'set');
+    if (!values || typeof values !== 'object' || Array.isArray(values)) {
+      throw new QueryError('update().set(values) expects an object of property values.');
+    }
+    this._set = { ...(this._set || {}), ...values };
+    return this;
+  }
+
+  /**
+   * Row or rows for an INSERT (entity property names).
+   * @param {Record<string, unknown> | Array<Record<string, unknown>>} rows
+   */
+  values(rows) {
+    this._assertKind('insert', 'values');
+    this._single = !Array.isArray(rows);
+    const list = Array.isArray(rows) ? rows : [rows];
+    if (list.some((row) => !row || typeof row !== 'object' || Array.isArray(row))) {
+      throw new QueryError('insert().values(rows) expects an object or an array of objects.');
+    }
+    this._values = list;
+    return this;
+  }
+
+  /** @param {any} condition @param {Record<string, unknown>} [params] */
+  where(condition, params) {
+    this._assertFilterable('where');
+    this._qb.where(condition, params);
+    return this;
+  }
+
+  /** @param {any} condition @param {Record<string, unknown>} [params] */
+  andWhere(condition, params) {
+    this._assertFilterable('andWhere');
+    this._qb.andWhere(condition, params);
+    return this;
+  }
+
+  /** @param {any} condition @param {Record<string, unknown>} [params] */
+  orWhere(condition, params) {
+    this._assertFilterable('orWhere');
+    this._qb.orWhere(condition, params);
+    return this;
+  }
+
+  /** @param {string} key @param {unknown} value */
+  setParameter(key, value) {
+    this._qb.setParameter(key, value);
+    return this;
+  }
+
+  /** @param {Record<string, unknown>} params */
+  setParameters(params) {
+    this._qb.setParameters(params);
+    return this;
+  }
+
+  /**
+   * @param {string} kind
+   * @param {string} method
+   */
+  _assertKind(kind, method) {
+    if (this._kind !== kind) {
+      throw new QueryError(`${method}() is only available on ${kind}() query builders.`);
+    }
+  }
+
+  /** @param {string} method */
+  _assertFilterable(method) {
+    if (this._kind === 'insert') {
+      throw new QueryError(`${method}() is not available on insert() query builders.`);
+    }
+  }
+
+  /**
+   * Run the statement.
+   * @returns {Promise<{ affected: number, identifiers?: Array<Record<string, unknown>>, entities?: any[] }>}
+   */
+  async execute() {
+    const qb = this._qb;
+    const repo = qb._repository;
+    const meta = qb._entityMeta;
+    const pkCols = meta.getPrimaryColumns();
+    const pkOf = (entity) => Object.fromEntries(pkCols.map((c) => [c.propertyName, entity[c.propertyName]]));
+
+    if (this._kind === 'insert') {
+      if (!this._values || this._values.length === 0) {
+        throw new QueryError('insert() needs .values(rows) before .execute().');
+      }
+      const inserted = await repo.insert(this._values);
+      const entities = Array.isArray(inserted) ? inserted : [inserted];
+      return { affected: entities.length, identifiers: entities.map(pkOf), entities };
+    }
+
+    if (this._kind === 'update' && (!this._set || Object.keys(this._set).length === 0)) {
+      throw new QueryError('update() needs .set(values) before .execute().');
+    }
+    if (qb._wheres.length === 0) {
+      // Fail closed: a forgotten WHERE must not rewrite or empty a table.
+      throw new QueryError(
+        `${this._kind}() query builders require a WHERE clause; use .where('1 = 1') to target every row on purpose.`
+      );
+    }
+    if (pkCols.length === 0) {
+      throw new QueryError(`Entity "${meta.name}" has no primary key; ${this._kind}() query builders need one.`);
+    }
+
+    return qb._dataSource.transaction(async () => {
+      const matches = await qb
+        .select(pkCols.map((c) => `${qb._alias}.${c.propertyName}`))
+        .getMany();
+      if (matches.length === 0) return { affected: 0 };
+
+      const scalarPk =
+        pkCols.length === 1 &&
+        matches.every((m) => ['string', 'number', 'bigint'].includes(typeof m[pkCols[0].propertyName]));
+      const keys = scalarPk ? matches.map((m) => m[pkCols[0].propertyName]) : matches.map(pkOf);
+
+      let affected = 0;
+      for (let i = 0; i < keys.length; i += WRITE_PK_CHUNK) {
+        const chunk = keys.slice(i, i + WRITE_PK_CHUNK);
+        const res = this._kind === 'update' ? await repo.update(chunk, this._set) : await repo.delete(chunk);
+        affected += Number(res?.affected ?? 0);
+      }
+      return { affected };
+    });
   }
 }

@@ -541,6 +541,7 @@ export class RouteRegistry {
           description: routeDef.description || '',
           tags: combinedTags,
           status: routeDef.status ?? combinedMeta[ROUTE_META_KEYS.STATUS] ?? 200,
+          hasExplicitStatus: (routeDef.status ?? combinedMeta[ROUTE_META_KEYS.STATUS]) !== undefined,
           headers: {
             ...(combinedMeta[ROUTE_META_KEYS.HEADERS] || {}),
             ...(routeDef.headers || {}),
@@ -735,6 +736,7 @@ export class RouteRegistry {
           description: r.description || '',
           tags: combinedTags,
           status: r.status ?? combinedMeta[ROUTE_META_KEYS.STATUS] ?? 200,
+          hasExplicitStatus: (r.status ?? combinedMeta[ROUTE_META_KEYS.STATUS]) !== undefined,
           headers: {
             ...(combinedMeta[ROUTE_META_KEYS.HEADERS] || {}),
             ...(r.headers || {}),
@@ -785,6 +787,7 @@ export class RouteRegistry {
       description: routeDef.description || '',
       tags: routeDef.tags || [],
       status: routeDef.status ?? 200,
+      hasExplicitStatus: routeDef.status !== undefined && routeDef.status !== null,
       headers: routeDef.headers || {},
       guards: routeDef.guards || [],
       interceptors: routeDef.interceptors || [],

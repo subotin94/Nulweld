@@ -258,6 +258,16 @@ const [rows, count] = await ordersRepo
   .getManyAndCount();
 ```
 
+Write builders use the same aliases and `:named` parameters:
+
+```ts
+await ordersRepo.createQueryBuilder('o').update().set({ status: 'archived' }).where('o.createdAt < :cutoff', { cutoff }).execute(); // { affected }
+await ordersRepo.createQueryBuilder('o').delete().where('o.status = :s', { s: 'void' }).execute();
+await ordersRepo.createQueryBuilder().insert().values([{ ... }, { ... }]).execute(); // { affected, identifiers, entities }
+```
+
+`update()` and `delete()` refuse to run without a `WHERE` (use `.where('1 = 1')` to target every row on purpose). They select the matching primary keys first and then write through the repository inside a transaction, so scopes, soft-delete filtering, hooks, version and `updatedAt` columns behave exactly like `repo.update()` / `repo.delete()`. For very large sets a raw `sql` statement is faster.
+
 ### Auto-Parameterized `sql` Tagged Template
 
 Every interpolated `${value}` compiles to a dialect-native bound parameter (`?` on SQLite/MySQL, `$1` on PostgreSQL). Identifiers use `sql.ident(...)` and lists use `sql.join(...)`:

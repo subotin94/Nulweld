@@ -1,7 +1,7 @@
 {
   "name": "nulweld",
   "displayName": "Nulweld Framework",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "description": "Official AI agent plugin for building full-stack Nulweld apps: connects to the built-in nulweld mcp server, enforces idiomatic Signals/decorators/tokens, and ships feature, migration, UI, debugging, and upgrade workflows.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

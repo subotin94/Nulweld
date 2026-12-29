@@ -681,7 +681,11 @@ export class Repository {
    * @returns {QueryBuilder}
    */
   createQueryBuilder(alias) {
-    return new QueryBuilder(this.manager, this.metadata, alias);
+    const qb = new QueryBuilder(this.manager, this.metadata, alias);
+    // Write builders (`qb.update()`, `qb.delete()`, `qb.insert()`) execute through this repository
+    // so scopes, hooks, version and timestamp columns behave exactly as in `repo.update()` etc.
+    qb._repository = this;
+    return qb;
   }
 
   /**

@@ -34,6 +34,7 @@ Import via `@nulweld/orm` or relative path `../orm/index.js`.
 ## 3. QueryBuilder, Operators & `sql` Template (`query-builder.js`, `operators.js`, `sql-tag.js`)
 
 - **Typed Operators:** `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `inList`, `notIn`, `like`, `ilike`, `between`, `isNull`, `isNotNull`, `not`, `or`, `and`.
+- **Write builders (`WriteQueryBuilder`):** `qb.update().set()`, `qb.delete()`, `qb.insert().values()` + `.where()`/`.andWhere()`/`.orWhere()` + `.execute()`; only from `repo.createQueryBuilder()`; UPDATE/DELETE require a WHERE, resolve primary keys via the SELECT path and write through the repository in a transaction (never build write SQL from the condition string directly).
 - **`QueryBuilder<T>`:** `select`, `addSelect`, `leftJoin`, `innerJoin`, `leftJoinAndSelect`, `innerJoinAndSelect`, `where`, `andWhere`, `orWhere`, `orderBy`, `addOrderBy`, `groupBy`, `having`, `skip`/`offset`, `take`/`limit`, `withDeleted`, `unscoped`, `setLock(mode, { onLocked? })` (`'pessimistic_write'` => `FOR UPDATE`, `'pessimistic_read'` => `FOR SHARE`, MySQL/Postgres only; `skip_locked`/`nowait`), `getSqlAndParameters`, `getMany`, `getOne`, `getCount`, `getManyAndCount`, `getRawMany`, `getRawOne`.
 - **`sql` Tagged Template:** ``sql`SELECT * FROM orders WHERE tenant_id = ${tenantId}` `` — every `${value}` is parameterized via `dialect.placeholder(i)`. Identifiers use `sql.ident('o', 'id')`; lists use `sql.join(values, ', ')`; trusted static SQL uses `sql.raw(...)`.
 

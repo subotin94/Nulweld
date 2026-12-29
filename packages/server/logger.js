@@ -30,13 +30,33 @@ const ANSI = Object.freeze({
 });
 
 const LEVEL_PRIORITY = Object.freeze({
+  verbose: 5,
   debug: 10,
   sql: 15,
   info: 20,
   warn: 30,
   error: 40,
+  fatal: 50,
   silent: 99,
 });
+
+/** NestJS level names accepted for `level` / `LOG_LEVEL` and mapped onto the native ones. */
+const LEVEL_ALIASES = Object.freeze({
+  log: 'info',
+  warning: 'warn',
+  trace: 'verbose',
+  off: 'silent',
+  none: 'silent',
+});
+
+/**
+ * @param {unknown} level
+ * @returns {string}
+ */
+function normalizeLevelName(level) {
+  const name = String(level ?? '').trim().toLowerCase();
+  return Object.hasOwn(LEVEL_ALIASES, name) ? LEVEL_ALIASES[name] : name;
+}
 
 const DEFAULT_REDACT_KEYS = Object.freeze([
   'password',
@@ -230,6 +250,10 @@ function formatHttpStatus(status, useColor) {
  */
 function formatLevelBadge(level, useColor) {
   switch (level) {
+    case 'verbose':
+      return useColor ? `${ANSI.gray}◇ ${ANSI.bold}VRB${ANSI.reset}` : '◇ VRB';
+    case 'fatal':
+      return useColor ? `${ANSI.brightRed}✖ ${ANSI.bold}FTL${ANSI.reset}` : '✖ FTL';
     case 'debug':
       return useColor ? `${ANSI.magenta}◆ ${ANSI.bold}DBG${ANSI.reset}` : '◆ DBG';
     case 'sql':
@@ -428,7 +452,7 @@ export class Logger {
   /**
    * @param {{
    *   context?: string,
-   *   level?: 'debug' | 'sql' | 'info' | 'warn' | 'error' | 'silent',
+   *   level?: 'verbose' | 'debug' | 'sql' | 'info' | 'log' | 'warn' | 'error' | 'fatal' | 'silent',
    *   format?: 'pretty' | 'json' | 'auto',
    *   colors?: boolean,
    *   redactKeys?: string[],
@@ -438,7 +462,7 @@ export class Logger {
    */
   constructor(options = {}) {
     this.context = options.context || 'Nulweld';
-    this.level = options.level || (process.env.LOG_LEVEL || 'info').toLowerCase();
+    this.level = normalizeLevelName(options.level || process.env.LOG_LEVEL || 'info');
     const fmt = options.format || 'auto';
     if (fmt === 'pretty' || fmt === 'json') {
       this.format = fmt;
@@ -466,7 +490,7 @@ export class Logger {
     this._write = typeof options.write === 'function'
       ? options.write
       : (line, lvl) => {
-          const stream = lvl === 'error' || lvl === 'warn' ? process.stderr : process.stdout;
+          const stream = lvl === 'error' || lvl === 'warn' || lvl === 'fatal' ? process.stderr : process.stdout;
           stream.write(line + '\n');
         };
   }
@@ -494,8 +518,8 @@ export class Logger {
    * @returns {boolean}
    */
   isLevelEnabled(level) {
-    const targetPrio = LEVEL_PRIORITY[level] ?? LEVEL_PRIORITY.info;
-    const minPrio = LEVEL_PRIORITY[this.level] ?? LEVEL_PRIORITY.info;
+    const targetPrio = LEVEL_PRIORITY[normalizeLevelName(level)] ?? LEVEL_PRIORITY.info;
+    const minPrio = LEVEL_PRIORITY[normalizeLevelName(this.level)] ?? LEVEL_PRIORITY.info;
     return targetPrio >= minPrio;
   }
 
@@ -591,7 +615,7 @@ export class Logger {
     const styledMsg =
       !c
         ? safeMsg
-        : level === 'error'
+        : level === 'error' || level === 'fatal'
           ? `${ANSI.brightRed}${safeMsg}${ANSI.reset}`
           : level === 'warn'
             ? `${ANSI.yellow}${safeMsg}${ANSI.reset}`
@@ -604,9 +628,19 @@ export class Logger {
     this._write(line, level);
   }
 
+  /** Most detailed level, below `debug` (NestJS `verbose`). @param {string} msg @param {any} [meta] */
+  verbose(msg, meta) {
+    this._emit('verbose', msg, meta);
+  }
+
   /** @param {string} msg @param {any} [meta] */
   debug(msg, meta) {
     this._emit('debug', msg, meta);
+  }
+
+  /** Unrecoverable failure, above `error` (NestJS `fatal`). @param {string} msg @param {any} [meta] */
+  fatal(msg, meta) {
+    this._emit('fatal', msg, meta);
   }
 
   /** @param {string} msg @param {any} [meta] */
