@@ -209,6 +209,8 @@ export function runTests({ root = process.cwd(), filter = null } = {}) {
   const result = spawnSync(process.execPath, nodeArgs, {
     stdio: 'inherit',
     cwd: rootDir,
+    // `@nulweld/server` treats an unset NODE_ENV as production; test runs default to `test`.
+    env: process.env.NODE_ENV ? process.env : { ...process.env, NODE_ENV: 'test' },
   });
 
   return { status: result.status ?? 1, files: testFiles };

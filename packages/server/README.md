@@ -204,6 +204,12 @@ AuthModule.forRoot({
 });
 ```
 
+### Production posture (`isProductionEnv()`)
+
+`isProductionEnv()` fails closed: the process is in production unless `NODE_ENV` is explicitly `development`, `dev`, `test`, `testing` or `local` (trimmed, case-insensitive). `staging`, `live`, typos and an **unset** `NODE_ENV` are all production, so a deployment that forgets the variable still hides internal error details (`exposeInternalErrors`), health-probe errors and SSE errors, uses `Secure` cookies and JSON logs, and keeps `@nulweld/devtools` and the `@nulweld/admin` unauthenticated dev option off. An unset `NODE_ENV` prints a one-time notice. `nulweld dev`, `nulweld server --watch` and `nulweld test` set `NODE_ENV` for the processes they start; an unset `NODE_ENV` under the Node test runner counts as `test`.
+
+**Error passthrough:** a thrown error with a numeric `status` of 400-499 is sent with its message (the `http-errors` convention) unless it sets `expose: false`. A failed outbound `@nulweld/http` call (`HttpError`) is never mirrored: it becomes `502 Bad Gateway` with no upstream message, headers or body.
+
 ### Realtime: SSE & RFC 6455 WebSocket Gateways
 
 - **Server-Sent Events:** Return `sse((signal) => asyncGenerator(signal), { signal: ctx.signal, heartbeatMs: 15_000, retry: 3000 })` from any route handler.

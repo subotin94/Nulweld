@@ -9,6 +9,7 @@
 import {
   DATA_SOURCE_TOKEN,
   RouteRegistry,
+  isProductionEnv as serverIsProductionEnv,
 } from '../server/index.js';
 
 export const DEVTOOLS_INTERNAL_CONTROLLER = Symbol.for('nulweld.devtools.internalController');
@@ -50,13 +51,13 @@ export function getNormalizedNodeEnv() {
 }
 
 /**
- * Determine whether the current process is running in a production environment
- * (`NODE_ENV` normalized to `'production'` or `'prod'`).
+ * Determine whether the current process must use its production posture. Delegates to
+ * `@nulweld/server`'s fail-closed check: anything other than an explicit non-production
+ * `NODE_ENV` (`development`, `dev`, `test`, `testing`, `local`) is production.
  * @returns {boolean}
  */
 export function isProductionEnv() {
-  const env = getNormalizedNodeEnv();
-  return env === 'production' || env === 'prod';
+  return serverIsProductionEnv();
 }
 
 /**

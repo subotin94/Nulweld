@@ -1417,6 +1417,33 @@ test('demo-fullstack: regression suite — bounds, integer cents, empty order re
   }
 });
 
+test('demo-fullstack: production boot refuses a database that still holds a published demo credential', async () => {
+  const fsMod = await import('node:fs');
+  const osMod = await import('node:os');
+  const pathMod = await import('node:path');
+  const dir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), 'nulweld-demo-creds-'));
+  const database = pathMod.join(dir, 'erp.sqlite');
+  const prevEnv = process.env.NODE_ENV;
+  const strongSecret = 'prod-super-strong-hs256-secret-key-0123456789abcdef';
+  try {
+    // 1. A development run seeds the published demo accounts into the file database.
+    process.env.NODE_ENV = 'test';
+    const dev = await createFullstackApp({ database });
+    await dev.app.close();
+
+    // 2. Restarting against the same file in production must refuse to boot.
+    process.env.NODE_ENV = 'production';
+    await assert.rejects(
+      () => createFullstackApp({ database, jwtSecret: strongSecret }),
+      /published demo password/,
+    );
+  } finally {
+    if (prevEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevEnv;
+    fsMod.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('demo-fullstack: regression suite — production posture (staging/PRODUCTION/non-loopback HOST), CORS allowlist, CSP/HSTS, PUBLIC_ORIGIN WS/SSE, and SSR fail-fast', async () => {
   // 1. Centralized posture checks
   assert.equal(isProductionPosture({ NODE_ENV: 'staging' }), true);
@@ -1426,8 +1453,14 @@ test('demo-fullstack: regression suite — production posture (staging/PRODUCTIO
   assert.equal(isProductionPosture({ HOST: '0.0.0.0' }), true);
   assert.equal(isProductionPosture({ NODE_ENV: 'development', HOST: '0.0.0.0' }), false);
   assert.equal(isProductionPosture({ NODE_ENV: 'test', HOST: '0.0.0.0' }), false);
-  assert.equal(isProductionPosture({}), false);
-  assert.equal(isProductionPosture({ HOST: '127.0.0.1' }), false);
+  // Fail closed: an unset or unrecognised NODE_ENV is production even on loopback (same-host proxy).
+  assert.equal(isProductionPosture({}), true);
+  assert.equal(isProductionPosture({ HOST: '127.0.0.1' }), true);
+  assert.equal(isProductionPosture({ NODE_ENV: 'live', HOST: '127.0.0.1' }), true);
+  assert.equal(isProductionPosture({ NODE_ENV: 'qa' }), true);
+  assert.equal(isProductionPosture({ NODE_ENV: 'local' }), false);
+  // Unset NODE_ENV under the Node test runner counts as test.
+  assert.equal(isProductionPosture({ NODE_TEST_CONTEXT: 'child-v8' }), false);
 
   // 2. PORT validation helper
   assert.equal(parsePort(undefined), 3000);

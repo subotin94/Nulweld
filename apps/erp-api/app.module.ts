@@ -64,7 +64,7 @@ import {
   REALTIME_LIMITS_TOKEN,
 } from './orders.gateway.ts';
 import { OrdersModule } from './orders.module.ts';
-import { seedDemoDatabase, type SeedResult } from './seed.ts';
+import { assertNoPublishedDemoCredentials, seedDemoDatabase, type SeedResult } from './seed.ts';
 
 export { isProductionPosture };
 
@@ -862,6 +862,14 @@ export async function createFullstackApp(
   const shouldSeed = isProd ? false : opts.seed !== false;
   if (shouldSeed) {
     seedResult = await seedDemoDatabase(dataSource, passwordService);
+  }
+  if (isProd) {
+    try {
+      await assertNoPublishedDemoCredentials(dataSource, passwordService);
+    } catch (err) {
+      await app.close().catch(() => {});
+      throw err;
+    }
   }
 
   return {

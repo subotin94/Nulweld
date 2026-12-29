@@ -421,6 +421,9 @@ export async function startBackendServer({
   const useColor = supportsColor();
   const isPiped = stdio === 'pipe' || Boolean(prefixer);
   const childEnv = {
+    // `@nulweld/server` treats an unset NODE_ENV as production. A watched or dev-managed backend is a
+    // development run, so default it; an explicit NODE_ENV (and plain `nulweld server`) is left alone.
+    ...((watch || managedByDev) && !process.env.NODE_ENV ? { NODE_ENV: 'development' } : {}),
     ...process.env,
     PORT: String(resolvedPort),
     HOST: String(host),

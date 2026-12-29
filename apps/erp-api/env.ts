@@ -1,5 +1,4 @@
-const PRODUCTION_NODE_ENVS = new Set(['production', 'prod', 'staging', 'uat']);
-const EXPLICIT_NON_PROD_NODE_ENVS = new Set(['development', 'test']);
+const EXPLICIT_NON_PROD_NODE_ENVS = new Set(['development', 'dev', 'test', 'testing', 'local']);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
 /**
@@ -21,27 +20,27 @@ export function isLoopbackHost(host: string | undefined): boolean {
 /**
  * Centralized fail-closed environment posture helper.
  *
- * Returns `true` (production posture) when:
- * - normalized `NODE_ENV` is `'production'`, `'prod'`, `'staging'`, or `'uat'`, OR
- * - `HOST` binds to a non-loopback interface (anything other than `127.0.0.1`, `localhost`, `::1`)
- *   without an explicit `NODE_ENV=development` or `NODE_ENV=test`.
+ * Returns `false` (development posture) only when:
+ * - normalized `NODE_ENV` is explicitly `'development'`, `'dev'`, `'test'`, `'testing'` or `'local'`, OR
+ * - `NODE_ENV` is unset under the Node test runner (`NODE_TEST_CONTEXT`).
  *
- * Keeps zero-config local development (`NODE_ENV` unset or `'development'`/`'test'` on loopback)
- * working out of the box while failing closed for misconfigured or exposed deployments.
+ * Everything else is production posture: `production`, `staging`, `uat`, unknown values, typos and an
+ * unset `NODE_ENV`, whatever interface `HOST` binds to. A deployment behind a same-host reverse proxy
+ * (`HOST=127.0.0.1`, `NODE_ENV` forgotten) therefore never runs demo login, seeding, DevTools or
+ * `synchronize`. `nulweld dev` sets `NODE_ENV=development` for the backend it starts.
  */
 export function isProductionPosture(
   env: Record<string, string | undefined> = process.env,
-  hostOverride?: string,
+  _hostOverride?: string,
 ): boolean {
   const nodeEnv = normalizeNodeEnv(env);
-  if (PRODUCTION_NODE_ENVS.has(nodeEnv)) {
-    return true;
+  if (EXPLICIT_NON_PROD_NODE_ENVS.has(nodeEnv)) {
+    return false;
   }
-  const host = hostOverride !== undefined ? hostOverride : env.HOST;
-  if (!isLoopbackHost(host) && !EXPLICIT_NON_PROD_NODE_ENVS.has(nodeEnv)) {
-    return true;
+  if (nodeEnv === '' && env.NODE_TEST_CONTEXT) {
+    return false;
   }
-  return false;
+  return true;
 }
 
 /**

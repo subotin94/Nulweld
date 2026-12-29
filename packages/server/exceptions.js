@@ -230,17 +230,24 @@ export function normalizeToHttpException(err, options = {}) {
         cause: err,
       });
     }
-    if (Number.isInteger(anyErr.status) && anyErr.status >= 400 && anyErr.status <= 599) {
-      const isServerError = anyErr.status >= 500;
+    // A failed outbound call (`@nulweld/http` `HttpError`: upstream status, URL and body) is this
+    // server's upstream problem, never the caller's: an upstream 401/403/404 must not be mirrored as
+    // our own status, and its message, headers and body must not reach the client.
+    if (err.name === 'HttpError' && ('statusText' in anyErr || 'url' in anyErr)) {
       const expose = Boolean(options.exposeInternalErrors);
-      const detail = isServerError && !expose
-        ? (DEFAULT_TITLES[anyErr.status] || 'Internal Server Error')
+      return new HttpException(502, expose ? err.message : 'Bad Gateway', { title: 'Bad Gateway', cause: err });
+    }
+    if (Number.isInteger(anyErr.status) && anyErr.status >= 400 && anyErr.status <= 599) {
+      const expose = Boolean(options.exposeInternalErrors);
+      // 5xx details are internal. A 4xx error follows the `http-errors` convention: its message is
+      // meant for the client unless the error opts out with `expose: false`.
+      const redact = !expose && (anyErr.status >= 500 || anyErr.expose === false);
+      const detail = redact
+        ? (DEFAULT_TITLES[anyErr.status] || (anyErr.status >= 500 ? 'Internal Server Error' : 'Request Error'))
         : err.message;
       return new HttpException(anyErr.status, detail, {
-        issues: isServerError && !expose
-          ? undefined
-          : (Array.isArray(anyErr.issues) ? anyErr.issues : undefined),
-        headers: anyErr.headers,
+        issues: redact ? undefined : (Array.isArray(anyErr.issues) ? anyErr.issues : undefined),
+        headers: redact ? undefined : anyErr.headers,
         cause: err,
       });
     }

@@ -176,6 +176,20 @@ function h2RequestToWebRequest(req, protocol, res) {
   }
 
   const method = (req.method || 'GET').toUpperCase();
+
+  // `TRACE`, `TRACK` and `CONNECT` are forbidden Fetch methods: `new Request()` throws for them, which
+
+  // used to surface as a bare 500. No route can serve them, so answer 405.
+
+  if (method === 'TRACE' || method === 'TRACK' || method === 'CONNECT') {
+
+    const err = new Error(`Method ${method} is not allowed`);
+
+    /** @type {any} */ (err).status = 405;
+
+    throw err;
+
+  }
   const hasBody = method !== 'GET' && method !== 'HEAD';
 
   /** @type {RequestInit & { duplex?: string }} */
@@ -407,11 +421,13 @@ export class NodeHttp2Adapter {
               await webRequest.body.cancel().catch(() => {});
             }
             if (!res.headersSent && !streamClosed()) {
-              const isBadReq = /** @type {any} */ (err)?.status === 400;
-              const status = isBadReq ? 400 : 500;
-              const title = isBadReq ? 'Bad Request' : 'Internal Server Error';
-              const detail = isBadReq
-                ? (/** @type {Error} */ (err)?.message || 'Bad Request')
+              const errStatus = /** @type {any} */ (err)?.status;
+              const isBadReq = errStatus === 400;
+              const isBadMethod = errStatus === 405;
+              const status = isBadReq ? 400 : isBadMethod ? 405 : 500;
+              const title = isBadReq ? 'Bad Request' : isBadMethod ? 'Method Not Allowed' : 'Internal Server Error';
+              const detail = isBadReq || isBadMethod
+                ? (/** @type {Error} */ (err)?.message || title)
                 : 'Unhandled server error';
               /** @type {Record<string, string>} */
               const outHeaders = { 'content-type': 'application/problem+json; charset=utf-8' };

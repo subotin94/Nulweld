@@ -510,6 +510,15 @@ export const DevToolsModule = {
     const isPublicRoute = options.public === true;
     // Default `true` protects UI shell/assets with guards too; set `false` for Bearer-only apps so the built-in auth screen can load while `/api/manifest.json` remains guarded.
     const protectUi = options.protectUi !== false;
+    if (isPublicRoute && customGuards.length > 0) {
+      // `public: true` marks the routes @Public(), and the built-in AuthGuard / RequireRoles /
+      // RequirePermissions all pass on public routes: the guards would silently do nothing.
+      throw new Error(
+        '[@nulweld/devtools] DevToolsModule.forRoot(): `public: true` cannot be combined with `guards`. ' +
+          'Public routes bypass AuthGuard and RBAC guards, so the supplied guards would not protect DevTools. ' +
+          'Remove `public: true` to enforce the guards, or remove `guards` to leave DevTools open.'
+      );
+    }
 
     const normalizedOptions = {
       path: basePath,

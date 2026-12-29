@@ -11,6 +11,7 @@
 import {
   BadRequestException,
   DANGEROUS_KEYS,
+  isProductionEnv as serverIsProductionEnv,
   ForbiddenException,
   INJECTABLE_META,
   ModuleRef,
@@ -30,13 +31,13 @@ const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const ENCODED_UNSAFE_RE = /%(?:2e|2f|5c|00|25)/i;
 
 /**
- * Determine whether the current process is running in a production environment
- * (`NODE_ENV` normalized to `'production'` or `'prod'`).
+ * Determine whether the current process must use its production posture. Delegates to
+ * `@nulweld/server`'s fail-closed check: anything other than an explicit non-production
+ * `NODE_ENV` (`development`, `dev`, `test`, `testing`, `local`) is production.
  * @returns {boolean}
  */
 export function isProductionEnv() {
-  const env = typeof process !== 'undefined' ? String(process.env?.NODE_ENV || '').trim().toLowerCase() : '';
-  return env === 'production' || env === 'prod';
+  return serverIsProductionEnv();
 }
 
 /**

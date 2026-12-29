@@ -16,7 +16,7 @@ export const AppModule = defineModule({
     OrmModule.forRoot({ type: 'sqlite', database: ':memory:', entities: [OrderEntity], synchronize: true }),
     DevToolsModule.forRoot({
       path: '/__devtools',
-      enabled: process.env.NODE_ENV !== 'production', // default — disabled in production!
+      // `enabled` omitted on purpose: on only when NODE_ENV is development/dev/test/testing/local
       title: 'Nulweld Orders API',
     }),
   ],
@@ -35,7 +35,7 @@ export const AppModule = defineModule({
 
 | Export | Behavior |
 |---|---|
-| `DevToolsModule.forRoot(options?)` | Dynamic module. Mounts **zero** routes/middleware when `enabled` is `false` (default when `NODE_ENV` is `'production'` or `'prod'`). Options: `path`, `enabled`, `title`, `dataSource`, `routeRegistry`, `globalPrefix`, `versionPrefix`, `includeInternalRoutes`, `personas`, `defaultTheme`, `guards`, `public` (`default: false` — never implicitly bypasses global `AuthGuard`), `protectUi` (`default: true` — set `false` so Bearer-only apps can load the built-in auth screen while keeping `/api/manifest.json` guarded), `global`. |
+| `DevToolsModule.forRoot(options?)` | Dynamic module. Mounts **zero** routes/middleware when `enabled` is `false` (default unless `NODE_ENV` is explicitly `development`, `dev`, `test`, `testing` or `local`; unset or unrecognised values count as production). Options: `path`, `enabled`, `title`, `dataSource`, `routeRegistry`, `globalPrefix`, `versionPrefix`, `includeInternalRoutes`, `personas`, `defaultTheme`, `guards`, `public` (`default: false` — never implicitly bypasses global `AuthGuard`), `protectUi` (`default: true` — set `false` so Bearer-only apps can load the built-in auth screen while keeping `/api/manifest.json` guarded), `global`. |
 | `DevToolsService` | Injectable service (`getManifest(ctx?)`, `renderHtml(ctx?)`). |
 | `DEVTOOLS_OPTIONS` | Injection token holding normalized options. |
 | `buildDevToolsManifest(opts?)` | Pure introspection builder assembling `routes`, `routeGroups`, `orm` (entities, PK/FK/unique/nullable/indexed/softDelete/version column flags, `1:1`/`N:1`/`1:N`/`N:M` relation edges, migration status), and `di` (`getModuleGraph()` + edges + scope summary). |
@@ -53,6 +53,6 @@ Pure browser-safe ESM (`app.js`, `schema-form.js`, `snippets.js`, `graph-layout.
 
 ## 5. Security Invariants
 
-- **Production Guard:** When `NODE_ENV === 'production'`, `DevToolsModule.forRoot()` mounts zero controllers, zero routes, and zero middleware unless `enabled: true` is explicitly passed.
+- **Production Guard:** Unless `NODE_ENV` is explicitly `development`, `dev`, `test`, `testing` or `local` (fail-closed: unset, `staging`, typos are production), `DevToolsModule.forRoot()` mounts zero controllers, zero routes, and zero middleware unless `enabled: true` is explicitly passed.
 - **XSS Safety:** Zero `innerHTML`/`outerHTML`/`dangerouslySetInnerHTML`/`eval`/`new Function`. HTML shell escapes `<title>` and `<meta>` config with zero inline `<script>` tags and strict CSP; client renders all untrusted strings through `@nulweld/web` VDOM text nodes.
 - **Path Traversal Defense:** Rejects raw `..`, `%2e%2e`, double-encoded `%252e`, backslashes, null bytes, dotfiles, symlink escapes, disallowed scopes, and non-web extensions (`package.json`, `.d.ts`, `.md`, server `.js`) with `403 Forbidden`.

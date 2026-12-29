@@ -6,7 +6,7 @@
 
 - **0 External Dependencies** (`dependencies: {}`, `devDependencies: {}`, `engines.node >= 24.0.0`)
 - **Live Full-Stack Introspection** — reads real `@nulweld/server` routes, `@nulweld/schema` descriptors, `@nulweld/orm` entities & migrations, and the `ModuleContainer` DI graph directly at runtime
-- **Production-Safe by Default** — mounts zero controllers, zero routes, and zero middleware when `NODE_ENV === 'production'`
+- **Production-Safe by Default** — mounts zero controllers, zero routes, and zero middleware unless `NODE_ENV` is explicitly `development`, `dev`, `test`, `testing` or `local` (an unset or unrecognised `NODE_ENV` counts as production)
 - **Fluent Light & Dark Themes** — styled purely with `@nulweld/styles` CSS tokens (`.nc-theme-default` / `.nc-theme-dark`) and zero external CDNs
 
 ---
@@ -39,7 +39,7 @@ export const AppModule = defineModule({
     }),
     DevToolsModule.forRoot({
       path: '/__devtools',
-      enabled: process.env.NODE_ENV !== 'production', // default — disabled in production
+      // `enabled` omitted on purpose: on only when NODE_ENV is development/dev/test/testing/local
       title: 'Nulweld Orders API Explorer',
       defaultTheme: 'default', // 'default' (Light) | 'dark'
       personas: [
@@ -55,7 +55,7 @@ export const AppModule = defineModule({
 | Option | Default | Description |
 | --- | --- | --- |
 | `path` | `'/__devtools'` | Base mount path for the portal and manifest API. |
-| `enabled` | `process.env.NODE_ENV !== 'production'` | Mounts zero routes/middleware when `false`. |
+| `enabled` | `true` only when `NODE_ENV` is `development`/`dev`/`test`/`testing`/`local` | Mounts zero routes/middleware when `false`. |
 | `title` | `'Nulweld API Explorer'` | Navbar title and HTML `<title>`. |
 | `dataSource` | Auto-discovered from DI | Explicit `@nulweld/orm` `DataSource` instance. |
 | `routeRegistry` | Auto-discovered from DI | Explicit `@nulweld/server` `RouteRegistry` instance. |
@@ -100,7 +100,7 @@ export const AppModule = defineModule({
 
 ## Production & Security Invariants
 
-- **Disabled in Production by Default:** When `process.env.NODE_ENV === 'production'`, `DevToolsModule.forRoot()` mounts **zero** controllers, **zero** routes, and **zero** middleware unless `enabled: true` is explicitly configured. If you opt in for staging/internal environments, attach `guards: [AuthGuard, RequireRoles('ADMIN')]`.
+- **Disabled in Production by Default:** Unless `process.env.NODE_ENV` is explicitly `development`, `dev`, `test`, `testing` or `local` (unset, `staging`, `live` and typos all count as production), `DevToolsModule.forRoot()` mounts **zero** controllers, **zero** routes, and **zero** middleware unless `enabled: true` is explicitly configured. If you opt in for staging/internal environments, attach `guards: [AuthGuard, RequireRoles('ADMIN')]`.
 - **XSS-Safe Rendering & Strict CSP:** Zero `innerHTML`, `outerHTML`, `dangerouslySetInnerHTML`, `eval`, or `new Function`. The HTML shell escapes `<title>` and `<meta>` config via `escapeHtml()` / `safeSerializeJson()`, ships zero inline `<script>` tags with `Content-Security-Policy: default-src 'self'; script-src 'self'; ...`, and renders all untrusted strings through `@nulweld/web` VDOM text nodes.
 - **Path-Traversal & Allowlist Defense:** `createDevToolsAssetMiddleware` and `resolveDevToolsAsset` / `isUnsafeAssetPath` reject raw `..`, `%2e%2e`, double-encoded `%252e`, backslashes, null bytes, dotfiles, symlink escapes, disallowed scopes, and non-web extensions (`package.json`, `.d.ts`, `.md`, server `.js`) with `403 Forbidden`.
 

@@ -105,6 +105,38 @@ function computeOrderTotal(items: Array<{ quantity: number; unitPrice: string }>
  * Idempotently seed demo users (using `PasswordService` scrypt hashing), customers,
  * and initial orders with line items. Safe to invoke on every server boot.
  */
+/**
+ * Production boot guard: the demo accounts and their passwords are published in this repository.
+ * Production only skips seeding, so a database that was ever seeded (dev and production share the
+ * default SQLite path) would keep a working, publicly known admin login. Refuse to start while any
+ * active demo account still accepts its published password.
+ */
+export async function assertNoPublishedDemoCredentials(
+  dataSource: DataSource,
+  passwordService: PasswordService = new PasswordService(),
+): Promise<void> {
+  const usersRepo = dataSource.getRepository(UserEntity);
+  for (const persona of [DEMO_CREDENTIALS.admin, DEMO_CREDENTIALS.viewer]) {
+    let user;
+    try {
+      user = await usersRepo.findOne({
+        where: { email: eq(persona.email) },
+        addSelect: ['passwordHash'],
+      });
+    } catch {
+      // No users table yet (production runs migrations, not synchronize): no demo account can exist.
+      return;
+    }
+    if (!user || !user.active || typeof user.passwordHash !== 'string') continue;
+    if (await passwordService.verify(persona.password, user.passwordHash)) {
+      throw new Error(
+        `Security configuration error: demo account "${persona.email}" still has its published demo password. ` +
+          'Change its password, deactivate it or delete it before starting in production posture.',
+      );
+    }
+  }
+}
+
 export async function seedDemoDatabase(
   dataSource: DataSource,
   passwordService: PasswordService = new PasswordService(),
