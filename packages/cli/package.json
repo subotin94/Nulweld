@@ -1,6 +1,6 @@
 {
   "name": "@nulweld/cli",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "type": "module",
   "license": "MIT",
   "description": "Zero-dependency project scaffolder (init), full-stack dev server & proxy, backend server runner, production builder with decorator lowering, ORM db:* migration/seeder CLI, TSX/SCSS compilers, optional npm ESM resolver, vendored package manager, and auditor for Nulweld",
@@ -39,9 +39,9 @@
     "AGENTS.md"
   ],
   "peerDependencies": {
-    "@nulweld/orm": "^0.1.5",
-    "@nulweld/server": "^0.1.5",
-    "@nulweld/web": "^0.1.5"
+    "@nulweld/orm": "^0.1.6",
+    "@nulweld/server": "^0.1.6",
+    "@nulweld/web": "^0.1.6"
   },
   "peerDependenciesMeta": {
     "@nulweld/orm": {

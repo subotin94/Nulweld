@@ -1,6 +1,6 @@
 {
   "name": "@nulweld/styles",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Zero-dependency pure native CSS design system for Nulweld Components (775 Fluent Light & Dark tokens and cascade-layered stylesheets).",
   "type": "module",
   "license": "MIT",
@@ -60,7 +60,7 @@
     "access": "public"
   },
   "peerDependencies": {
-    "@nulweld/cli": "^0.1.5"
+    "@nulweld/cli": "^0.1.6"
   },
   "peerDependenciesMeta": {
     "@nulweld/cli": {
