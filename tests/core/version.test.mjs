@@ -1,0 +1,32 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { VERSION, createApp } from '../../packages/core/index.js';
+import { createRouter } from '../../packages/router/index.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const readVersion = (rel) => JSON.parse(fs.readFileSync(path.join(ROOT, rel), 'utf8')).version;
+
+describe('framework version', () => {
+  it('VERSION matches the root and every package manifest', () => {
+    assert.equal(VERSION, readVersion('package.json'));
+    for (const dir of fs.readdirSync(path.join(ROOT, 'packages'))) {
+      const rel = path.join('packages', dir, 'package.json');
+      if (fs.existsSync(path.join(ROOT, rel))) assert.equal(readVersion(rel), VERSION, rel);
+    }
+  });
+
+  it('official plugins report the real version instead of a hard-coded 0.1.0', () => {
+    const app = createApp(() => null);
+    app.use(createRouter({ routes: [{ path: '/', component: () => null }], mode: 'memory' }));
+    const router = app.plugins.find((p) => /router/i.test(p.name));
+    assert.ok(router, 'router plugin is registered');
+    assert.equal(router.version, VERSION);
+    for (const rel of ['packages/components/services.js', 'packages/http/index.js', 'packages/i18n/index.js', 'packages/router/index.js']) {
+      assert.ok(!/version:\s*'\d/.test(fs.readFileSync(path.join(ROOT, rel), 'utf8')), `${rel} has no literal plugin version`);
+    }
+  });
+});

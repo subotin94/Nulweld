@@ -8,6 +8,7 @@ import {
   Link,
   ROUTER_TOKEN,
 } from '../../packages/router/index.js';
+import { VERSION as FRAMEWORK_VERSION } from '../../packages/core/index.js';
 
 function renderAppToString(app) {
   return renderToString(app);
@@ -289,7 +290,7 @@ describe('@nulweld/router — plugin DI, nested layouts, RouterView & Link', () 
     });
 
     assert.equal(router.name, '@nulweld/router');
-    assert.equal(router.version, '0.1.0');
+    assert.equal(router.version, FRAMEWORK_VERSION);
 
     const Shell = () =>
       h(

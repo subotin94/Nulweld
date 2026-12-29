@@ -4,7 +4,7 @@
  * Zero dependencies; imports only core primitives from ../core/index.js.
  */
 
-import { signal, effect, createToken, inject } from '../core/index.js';
+import { signal, effect, createToken, inject, VERSION } from '../core/index.js';
 
 export const THEME_TOKEN = createToken('@nulweld/components:theme');
 export const DIALOG_TOKEN = createToken('@nulweld/components:dialog');
@@ -328,7 +328,7 @@ export function nulweldComponents({
 } = {}) {
   return {
     name: '@nulweld/components',
-    version: '0.1.0',
+    version: VERSION,
     styles: stylesHref ? [stylesHref] : [],
     /**
      * @param {any} app

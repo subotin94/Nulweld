@@ -1,5 +1,5 @@
 // @ts-check
-import { signal, effect, h, createToken, inject, HEAD_TOKEN } from '../core/index.js';
+import { signal, effect, h, createToken, inject, HEAD_TOKEN, VERSION } from '../core/index.js';
 
 export const ROUTER_TOKEN = createToken('@nulweld/router');
 
@@ -1133,7 +1133,7 @@ export function createRouter({
 
   const router = {
     name: '@nulweld/router',
-    version: '0.1.0',
+    version: VERSION,
     routes,
     base: normalizedBase,
     mode,

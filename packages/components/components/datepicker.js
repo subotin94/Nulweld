@@ -113,6 +113,24 @@ function parseDateValue(input, mode = 'date') {
   }
 
   if (mode === 'time') return null;
+
+  // Date mode with a zoned ISO timestamp (`2026-03-05T00:00:00.000Z`, the usual JSON form of a
+  // date-only value): keep the calendar date as written. Converting the instant to local time
+  // showed the previous day for every user west of UTC.
+  if (mode === 'date') {
+    const zoned = /^(\d{4})-(\d{2})-(\d{2})T[\d:.]+(?:Z|[+-]\d{2}:?\d{2})$/i.exec(trimmed);
+    if (zoned) {
+      const y = Number(zoned[1]);
+      const mo = Number(zoned[2]);
+      const da = Number(zoned[3]);
+      const candidate = new Date(y, mo - 1, da, 0, 0, 0, 0);
+      if (candidate.getFullYear() === y && candidate.getMonth() === mo - 1 && candidate.getDate() === da) {
+        return candidate;
+      }
+      return null;
+    }
+  }
+
   const fallback = new Date(trimmed);
   return Number.isNaN(fallback.getTime()) ? null : fallback;
 }
@@ -1132,9 +1150,13 @@ export class NcDatepicker extends Component {
                                       isCurrentMonth && 'nc-datepicker-cell-active',
                                     ),
                                     onClick: () => {
+                                      const nextFocus = new Date(viewYear, mIdx, 1);
                                       this.viewMonth.value = mIdx;
-                                      this.focusedDate.value = new Date(viewYear, mIdx, 1);
+                                      this.focusedDate.value = nextFocus;
                                       this.viewMode.value = 'days';
+                                      // The clicked cell is unmounted by the view switch: move focus
+                                      // into the day grid instead of losing it to <body>.
+                                      Promise.resolve().then(() => focusDayCell(nextFocus));
                                     },
                                   },
                                   getMonthLabel(mIdx, 'short', locale),
@@ -1166,6 +1188,17 @@ export class NcDatepicker extends Component {
                                     onClick: () => {
                                       this.viewYear.value = yr;
                                       this.viewMode.value = 'months';
+                                      Promise.resolve().then(() => {
+                                        const panel = this.panelRef.current;
+                                        if (!panel) return;
+                                        const cells = collectElements(panel, (el) =>
+                                          String(el.className || '').includes('nc-datepicker-month-cell'),
+                                        );
+                                        const target =
+                                          cells.find((el) => String(el.className || '').includes('nc-datepicker-cell-active')) ||
+                                          cells[0];
+                                        if (target && typeof target.focus === 'function') target.focus();
+                                      });
                                     },
                                   },
                                   String(yr),

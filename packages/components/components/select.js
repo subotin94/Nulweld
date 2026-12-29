@@ -12,6 +12,7 @@ import {
   createUiId,
   computeFixedOverlayStyle,
   FieldContext,
+  scrollActiveOptionIntoView,
 } from './shared.js';
 
 /**
@@ -145,6 +146,10 @@ export class NcSelect extends Component {
 
   afterViewChecked() {
     this._syncPostCommit();
+    if (this._scrollActiveOnCommit) {
+      this._scrollActiveOnCommit = false;
+      if (this.open.peek()) scrollActiveOptionIntoView(this.hostRef.current);
+    }
   }
 
   render() {
@@ -373,6 +378,10 @@ export class NcSelect extends Component {
         return;
       }
 
+      if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
+        // Keyboard navigation only: hovering must never scroll the list under the pointer.
+        this._scrollActiveOnCommit = true;
+      }
       if (key === 'ArrowDown') {
         event.preventDefault();
         if (!isOpen) {

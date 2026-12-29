@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import { effect, h, createApp, inject, renderToString } from '../../packages/core/index.js';
 import { createI18n, I18N_TOKEN } from '../../packages/i18n/index.js';
+import { VERSION as FRAMEWORK_VERSION } from '../../packages/core/index.js';
 
 describe('@nulweld/i18n — translation, interpolation, fallback & reactivity', () => {
   it('resolves nested dot-notation keys, flat keys, and fallback locales', () => {
@@ -21,7 +22,7 @@ describe('@nulweld/i18n — translation, interpolation, fallback & reactivity', 
     });
 
     assert.equal(i18n.name, '@nulweld/i18n');
-    assert.equal(i18n.version, '0.1.0');
+    assert.equal(i18n.version, FRAMEWORK_VERSION);
     // Region fallback: de-AT -> de
     assert.equal(i18n.t('ORDERS.TITLE'), 'Aufträge');
     // Fallback locale: de missing EMPTY -> en

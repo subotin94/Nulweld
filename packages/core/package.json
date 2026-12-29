@@ -48,6 +48,7 @@
     "html.js",
     "head.js",
     "app.js",
+    "version.js",
     "README.md",
     "AGENTS.md"
   ],

@@ -100,6 +100,15 @@ export class NcDrawer extends Component {
   }
 
   onDestroy() {
+    this._closeNativeDialog();
+  }
+
+  /**
+   * Close the native `<dialog>` while it is still in the document. Removing an open modal dialog
+   * without `close()` skips the browser's focus restoration, so keyboard focus was dropped on
+   * `<body>` instead of returning to the control that opened the drawer.
+   */
+  _closeNativeDialog() {
     const el = this.dialogRef.current;
     if (el && typeof el.close === 'function' && el.open) {
       this.suppressClose = true;
@@ -133,7 +142,11 @@ export class NcDrawer extends Component {
     } = this.props || {};
 
     const isOpen = Boolean(unwrap(open));
-    if (!isOpen) return null;
+    if (!isOpen) {
+      // About to unmount the <dialog>: close it first (see _closeNativeDialog).
+      this._closeNativeDialog();
+      return null;
+    }
 
     const resolvedPlacement = PLACEMENTS.has(String(unwrap(placement))) ? String(unwrap(placement)) : 'right';
     const resolvedSize = SIZES.has(String(unwrap(size))) ? String(unwrap(size)) : 'md';

@@ -1049,6 +1049,12 @@ export function preprocessThemeScss(rawSource, hostSelector) {
   // Rewrite Angular `:host` / `::ng-deep` to the real component host selector
   s = rewriteAngularHostSelectors(s, hostSelector);
 
+  // Drop upstream `will-change: transform` hints. A permanent `will-change: transform` makes the
+  // element the containing block for `position: fixed` descendants, so the zero-CDK fixed overlays
+  // (select/menu/datepicker panels, tooltips) rendered inside it were positioned against that
+  // element and clipped by its `overflow: hidden` instead of the viewport.
+  s = s.replace(/^[ \t]*will-change:\s*transform;[ \t]*\r?\n/gm, '');
+
   return s;
 }
 
@@ -1700,7 +1706,6 @@ ${LAYER_HEADER}
     top: 0;
     left: 0;
     right: 0;
-    will-change: transform;
   }
 
   .nc-tooltip-host {

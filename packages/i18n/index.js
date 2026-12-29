@@ -1,5 +1,5 @@
 // @ts-check
-import { signal, createToken } from '../core/index.js';
+import { signal, createToken, VERSION } from '../core/index.js';
 
 export const I18N_TOKEN = createToken('@nulweld/i18n');
 
@@ -315,7 +315,7 @@ export function createI18n({ locale: initialLocale, fallbackLocale = 'en', messa
 
   const i18n = {
     name: '@nulweld/i18n',
-    version: '0.1.0',
+    version: VERSION,
     locale,
     get availableLocales() {
       void catalogVersion.value;

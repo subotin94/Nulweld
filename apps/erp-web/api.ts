@@ -208,6 +208,8 @@ export function connectOrdersRealtime(
   callbacks: {
     onStatusChange: (status: { ws: 'connecting' | 'connected' | 'disconnected'; sse: 'connecting' | 'connected' | 'disconnected' }) => void;
     onOrderEvent: (event: OrderRealtimeMessage, transport: 'ws' | 'sse') => void;
+    /** The session is no longer valid (401 while requesting a realtime ticket). Called at most once. */
+    onSessionExpired?: () => void;
   },
 ): RealtimeConnectionHandle {
   let disposed = false;
@@ -229,6 +231,7 @@ export function connectOrdersRealtime(
   let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let wsAttempt = 0;
   let sseAttempt = 0;
+  let sessionExpiredNotified = false;
 
   async function fetchTicket(): Promise<string | null> {
     try {
@@ -236,7 +239,12 @@ export function connectOrdersRealtime(
       return res?.ticket || null;
     } catch (err) {
       if (err instanceof HttpError && (err.status === 401 || err.status === 403)) {
-        // Stop retrying if auth was revoked or denied
+        // Stop retrying if auth was revoked or denied. A 401 means the session itself is gone:
+        // tell the app so it signs out instead of showing a signed-in UI with dead live feeds.
+        if (err.status === 401 && !sessionExpiredNotified && !disposed) {
+          sessionExpiredNotified = true;
+          callbacks.onSessionExpired?.();
+        }
         return null;
       }
       return '';

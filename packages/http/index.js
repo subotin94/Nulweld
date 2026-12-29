@@ -1,5 +1,5 @@
 // @ts-check
-import { createToken } from '../core/index.js';
+import { createToken, VERSION } from '../core/index.js';
 
 export const HTTP_TOKEN = createToken('@nulweld/http');
 export const TYPED_HTTP_TOKEN = createToken('@nulweld/http:typed');
@@ -601,7 +601,7 @@ export function createHttpClient({
 
   const client = {
     name: '@nulweld/http',
-    version: '0.1.0',
+    version: VERSION,
     baseUrl: String(baseUrl || ''),
     request,
     /**
@@ -1238,7 +1238,7 @@ export function createTypedClient(options = {}) {
     const target = isRoot
       ? {
           name: pluginName,
-          version: '0.1.0',
+          version: VERSION,
           $http: httpClient,
           http: httpClient,
           $routes: routeTree,

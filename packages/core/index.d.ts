@@ -899,3 +899,6 @@ declare global {
     type IntrinsicElements = JSXIntrinsicElements;
   }
 }
+
+/** Framework version shared by every official `@nulweld/*` package. */
+export declare const VERSION: string;

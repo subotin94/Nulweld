@@ -34,6 +34,6 @@ Before recommending a design:
 1. Inspect the current workspace via `nulweld show projects --json` and `nulweld graph --format json` (or MCP `nulweld_workspace_graph`).
 2. Design strict vertical slices:
    - Shared `class-validator` DTOs & `@nulweld/schema` contracts in `libs/` (`runtime: isomorphic`).
-   - Backend `@Entity`, `@Service`, `@Controller`, `OrmModule`, `AdminModule`, and `WebAppModule` (`ssr` or `spa`) in `apps/<api>` (`runtime: node`).
+   - Backend `@Entity`, `@Injectable` service, `@Controller`, `OrmModule`, `AdminModule`, and `WebAppModule` (`ssr` or `spa`) in `apps/<api>` (`runtime: node`).
    - Frontend `.tsx`/`.scss` `@Component`/`@Signal` views using `@nulweld/components` + `@nulweld/styles` tokens + `createTypedClient()` in `apps/<web>` (`runtime: browser`).
 3. Call out auth/RBAC, multi-tenant ORM scopes, migration safety, CSP/SSR hydration, and test plan explicitly.

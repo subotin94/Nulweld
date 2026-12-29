@@ -3407,7 +3407,6 @@
     overflow-y: hidden;
     overflow-x: hidden;
     box-sizing: border-box;
-    will-change: transform;
     z-index: var(--sidenav-z-index);
   }
   @media (prefers-reduced-motion: no-preference) {
@@ -5084,7 +5083,6 @@
     top: 0;
     left: 0;
     right: 0;
-    will-change: transform;
   }
 
   .nc-tooltip-host {

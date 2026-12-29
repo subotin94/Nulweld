@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import { h, createApp, inject, renderToString } from '../../packages/core/index.js';
 import { createHttpClient, HttpError, HTTP_TOKEN } from '../../packages/http/index.js';
+import { VERSION as FRAMEWORK_VERSION } from '../../packages/core/index.js';
 
 function makeResponse(body, { status = 200, statusText = 'OK', headers = {} } = {}) {
   const isObj = body !== null && typeof body === 'object' && typeof body !== 'string';
@@ -32,7 +33,7 @@ describe('@nulweld/http — requests, JSON, interceptors & errors', () => {
     });
 
     assert.equal(http.name, '@nulweld/http');
-    assert.equal(http.version, '0.1.0');
+    assert.equal(http.version, FRAMEWORK_VERSION);
 
     const getRes = await http.get('/orders', {
       params: { status: 'open', tag: ['a', 'b'], ignored: undefined },

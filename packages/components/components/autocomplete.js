@@ -15,6 +15,7 @@ import {
   createUiId,
   computeFixedOverlayStyle,
   FieldContext,
+  scrollActiveOptionIntoView,
 } from './shared.js';
 import { NcIcon } from './icon.js';
 import { NcSpinner } from './spinner.js';
@@ -188,6 +189,13 @@ export class NcAutocomplete extends Component {
           : externalStr
         : this.internalText.value;
     return this.open.value && !isDisabled && !readonly && currentText.length >= minLen;
+  }
+
+  afterViewChecked() {
+    if (this._scrollActiveOnCommit) {
+      this._scrollActiveOnCommit = false;
+      if (this.open.peek()) scrollActiveOptionIntoView(this.hostRef.current);
+    }
   }
 
   afterViewInit() {
@@ -457,6 +465,10 @@ export class NcAutocomplete extends Component {
     const handleKeyDown = (e) => {
       if (isDisabled || readonly) return;
       const key = e.key;
+      if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
+        // Keyboard navigation only: hovering must never scroll the list under the pointer.
+        this._scrollActiveOnCommit = true;
+      }
       if (key === 'ArrowDown') {
         e.preventDefault();
         if (!isOpen) {

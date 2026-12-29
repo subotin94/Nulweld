@@ -39,6 +39,7 @@ import {
   type OrderDto,
   type OrderRealtimeMessage,
   type RealtimeConnectionHandle,
+  getAuthToken,
 } from './api.ts';
 
 interface LiveLogItem {
@@ -507,6 +508,11 @@ export class FullstackApp extends Component {
         if (!this.active || authSeq !== this.authReqSeq) return;
         this.realtimeStatus = next;
       },
+      onSessionExpired: () => {
+        if (!this.active || authSeq !== this.authReqSeq) return;
+        this.signOut();
+        this.apiError = 'Your session has expired. Please sign in again.';
+      },
       onOrderEvent: (evt: OrderRealtimeMessage, transport) => {
         if (!this.active || authSeq !== this.authReqSeq) return;
         if (evt.type === 'connected' || evt.type === 'pong') return;
@@ -556,6 +562,13 @@ export class FullstackApp extends Component {
         message: extractErrorMessage(err),
         status: 'danger',
       });
+      // Starting this attempt bumped authReqSeq, which discards any refresh that was in flight
+      // for the session that is still signed in (and leaves its loading flag set). Reload it.
+      if (this.currentUser) {
+        const liveToken = getAuthToken();
+        if (liveToken) this.connectLiveFeeds(liveToken);
+        void this.refreshData(this.showDeleted);
+      }
     } finally {
       if (this.active && seq === this.authReqSeq) {
         this.authLoading = false;
@@ -600,6 +613,13 @@ export class FullstackApp extends Component {
         message: extractErrorMessage(err),
         status: 'danger',
       });
+      // Starting this attempt bumped authReqSeq, which discards any refresh that was in flight
+      // for the session that is still signed in (and leaves its loading flag set). Reload it.
+      if (this.currentUser) {
+        const liveToken = getAuthToken();
+        if (liveToken) this.connectLiveFeeds(liveToken);
+        void this.refreshData(this.showDeleted);
+      }
     } finally {
       if (this.active && seq === this.authReqSeq) {
         this.authLoading = false;
