@@ -547,6 +547,49 @@ export function serializeStyle(style) {
 }
 
 /**
+ * Apply or remove a single sanitized CSS property on a CSSStyleDeclaration via CSSOM,
+ * skipping redundant writes when the current value and priority already match.
+ * @param {any} styleDecl
+ * @param {string} cssName
+ * @param {string} formatted
+ */
+function applyCssProperty(styleDecl, cssName, formatted) {
+  const trimmed = formatted.trim();
+  const isUnsafe = trimmed !== '' && UNSAFE_CSS_VALUE_RE.test(trimmed);
+  const canRead = typeof styleDecl.getPropertyValue === 'function';
+  const curVal = canRead ? styleDecl.getPropertyValue(cssName) : null;
+  const curPrio =
+    canRead && typeof styleDecl.getPropertyPriority === 'function'
+      ? styleDecl.getPropertyPriority(cssName)
+      : '';
+
+  if (trimmed === '' || isUnsafe) {
+    if (!canRead || curVal !== '') {
+      styleDecl.removeProperty(cssName);
+    }
+    return;
+  }
+
+  if (IMPORTANT_RE.test(trimmed)) {
+    const cleanVal = trimmed.replace(IMPORTANT_RE, '').trim();
+    if (cleanVal === '') {
+      if (!canRead || curVal !== '') {
+        styleDecl.removeProperty(cssName);
+      }
+      return;
+    }
+    if (!canRead || curVal !== cleanVal || curPrio !== 'important') {
+      styleDecl.setProperty(cssName, cleanVal, 'important');
+    }
+    return;
+  }
+
+  if (!canRead || curVal !== trimmed || curPrio !== '') {
+    styleDecl.setProperty(cssName, trimmed);
+  }
+}
+
+/**
  * Patch the `style` attribute/object on a DOM element.
  * Enforces the same CSS property/value sanitization as SSR `serializeStyle()`.
  * @param {any} el
@@ -601,24 +644,67 @@ export function patchStyle(el, prevStyle, nextStyle) {
       const cssName = toCssPropName(key);
       if (!VALID_CSS_PROP_RE.test(cssName) || UNSAFE_CSS_PROPS.has(cssName)) continue;
       const formatted = formatCssValue(key, val);
-      const isUnsafe = formatted !== '' && UNSAFE_CSS_VALUE_RE.test(formatted);
       if (el.style && typeof el.style.setProperty === 'function') {
-        if (formatted === '' || isUnsafe) {
-          el.style.removeProperty(cssName);
-        } else if (IMPORTANT_RE.test(formatted)) {
-          const cleanVal = formatted.replace(IMPORTANT_RE, '').trim();
-          if (cleanVal === '') {
-            el.style.removeProperty(cssName);
-          } else {
-            el.style.setProperty(cssName, cleanVal, 'important');
-          }
-        } else {
-          el.style.setProperty(cssName, formatted);
-        }
+        applyCssProperty(el.style, cssName, formatted);
       } else if (el.style) {
-        el.style[key] = isUnsafe ? '' : formatted;
+        const trimmed = formatted.trim();
+        const isUnsafe = trimmed !== '' && UNSAFE_CSS_VALUE_RE.test(trimmed);
+        const nextCssVal = isUnsafe ? '' : trimmed;
+        if (el.style[key] !== nextCssVal) {
+          el.style[key] = nextCssVal;
+        }
       }
     }
+  }
+}
+
+/**
+ * Sync a hydrated element's `style` prop onto an existing SSR DOM element using
+ * CSP-safe CSSOM (`el.style.setProperty`), avoiding unnecessary DOM writes when
+ * SSR styles already match while restoring inline styles stripped by strict CSP.
+ * @param {any} el
+ * @param {unknown} styleVal
+ */
+export function syncHydratedStyle(el, styleVal) {
+  if (styleVal === undefined) return;
+
+  if (styleVal === null || styleVal === false || styleVal === '') {
+    if (typeof el.hasAttribute === 'function' ? el.hasAttribute('style') : Boolean(el.getAttribute?.('style'))) {
+      el.removeAttribute('style');
+    }
+    return;
+  }
+
+  if (typeof styleVal === 'string') {
+    const sanitized = serializeStyle(styleVal);
+    if (!sanitized) {
+      if (typeof el.hasAttribute === 'function' ? el.hasAttribute('style') : Boolean(el.getAttribute?.('style'))) {
+        el.removeAttribute('style');
+      }
+      return;
+    }
+    if (typeof el.getAttribute === 'function' && el.getAttribute('style') === sanitized) {
+      return;
+    }
+    if (el.style && typeof el.style.setProperty === 'function') {
+      const parts = sanitized.split(';');
+      for (let i = 0; i < parts.length; i++) {
+        const decl = parts[i];
+        const colonIdx = decl.indexOf(':');
+        if (colonIdx <= 0) continue;
+        const prop = decl.slice(0, colonIdx).trim();
+        const val = decl.slice(colonIdx + 1).trim();
+        if (!prop || !val) continue;
+        applyCssProperty(el.style, prop, val);
+      }
+      return;
+    }
+    patchStyle(el, undefined, styleVal);
+    return;
+  }
+
+  if (typeof styleVal === 'object') {
+    patchStyle(el, undefined, styleVal);
   }
 }
 

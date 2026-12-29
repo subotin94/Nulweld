@@ -1487,6 +1487,17 @@ function serializeComparableDefault(col) {
   if (v === null) return '__NULL__';
   if (v instanceof Date) return `date:${v.toISOString()}`;
   if (typeof v === 'bigint') return `bigint:${v.toString()}`;
+  if (col.kind === 'bigint') {
+    if (typeof v === 'number' && Number.isSafeInteger(v)) {
+      return `bigint:${BigInt(v).toString()}`;
+    }
+    if (typeof v === 'string') {
+      const trimmed = v.trim();
+      if (/^-?\d+$/.test(trimmed)) {
+        return `bigint:${BigInt(trimmed).toString()}`;
+      }
+    }
+  }
   return JSON.stringify(v);
 }
 

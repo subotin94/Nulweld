@@ -1433,4 +1433,211 @@ describe('vdom — mount, patch, props, Class Components, auto-tracking signals,
     const vCtx = h(Ctx.Provider, { value: 'x' }, ['a', ['b', null, false, 3]]);
     assert.deepEqual(vCtx.children, ['a', 'b', '3']);
   });
+
+  it('Gap #25: hydrate() restores CSP-stripped object & string style props via CSSOM without thrashing matching SSR styles', () => {
+    const doc = new MockDocument();
+
+    // Helper to instrument an element's style/attribute writes
+    const spyElement = (el) => {
+      const log = { setProperty: [], removeProperty: [], setAttributeStyle: 0, removeAttributeStyle: 0 };
+      const origSetProp = el.style.setProperty.bind(el.style);
+      const origRemProp = el.style.removeProperty.bind(el.style);
+      const origSetAttr = el.setAttribute.bind(el);
+      const origRemAttr = el.removeAttribute.bind(el);
+      el.style.setProperty = (k, v, p) => {
+        log.setProperty.push([k, v, p ?? '']);
+        return origSetProp(k, v, p);
+      };
+      el.style.removeProperty = (k) => {
+        log.removeProperty.push(k);
+        return origRemProp(k);
+      };
+      el.setAttribute = (k, v) => {
+        if (String(k).toLowerCase() === 'style') log.setAttributeStyle++;
+        return origSetAttr(k, v);
+      };
+      el.removeAttribute = (k) => {
+        if (String(k).toLowerCase() === 'style') log.removeAttributeStyle++;
+        return origRemAttr(k);
+      };
+      return log;
+    };
+
+    // 1. Strict CSP scenario: SSR HTML had inline `style="..."` attributes stripped before reaching browser
+    const container1 = doc.createElement('div');
+    const heroSlide = doc.createElement('div');
+    const canvas = doc.createElement('div');
+    const icon = doc.createElement('span');
+    const badge = doc.createElement('div');
+    const upperStyled = doc.createElement('div');
+    heroSlide.appendChild(canvas);
+    heroSlide.appendChild(icon);
+    heroSlide.appendChild(badge);
+    heroSlide.appendChild(upperStyled);
+    container1.appendChild(heroSlide);
+
+    const heroSpy = spyElement(heroSlide);
+    const canvasSpy = spyElement(canvas);
+    const iconSpy = spyElement(icon);
+    const badgeSpy = spyElement(badge);
+
+    const widthSig = signal(640);
+    let refSawStyle = false;
+    let afterViewSawStyle = false;
+
+    function CspPage() {
+      afterViewInit(() => {
+        afterViewSawStyle = canvas.style.getPropertyValue('width') === '640px';
+      });
+      return h(
+        'div',
+        {
+          style: {
+            animationDelay: '-4.5s',
+            opacity: 0.75,
+            '--hero-glow': 'gold',
+            backgroundImage: 'url(https://evil.test/blocked.png)',
+          },
+        },
+        h('div', {
+          ref: (el) => {
+            if (el) refSawStyle = el.style.getPropertyValue('width') === '640px';
+          },
+          style: {
+            width: widthSig.value,
+            height: 480,
+            left: '12px',
+            top: 0,
+          },
+        }),
+        h('span', {
+          style: {
+            width: 48,
+            height: 48,
+            borderColor: '#d4af37 !important',
+          },
+        }),
+        h('div', {
+          style: 'width: 32px; animation-delay: -2s; border-color: gold !important; --custom: 8px; background: url(https://evil.test/x)',
+        }),
+        h('div', {
+          STYLE: { color: 'crimson', padding: 6 },
+        }),
+      );
+    }
+
+    hydrate(h(CspPage), container1, { strict: true });
+
+    // Reused exact SSR nodes
+    assert.equal(container1.firstChild, heroSlide);
+    // All CSP-stripped object styles applied purely via CSSOM (`setProperty`, ZERO `setAttribute('style', ...)`)
+    assert.equal(heroSpy.setAttributeStyle, 0, 'Object style hydration must use CSSOM setProperty, never setAttribute');
+    assert.equal(canvasSpy.setAttributeStyle, 0);
+    assert.equal(iconSpy.setAttributeStyle, 0);
+    assert.equal(badgeSpy.setAttributeStyle, 0, 'String style hydration must also use CSP-safe CSSOM setProperty');
+
+    assert.equal(heroSlide.style.getPropertyValue('animation-delay'), '-4.5s');
+    assert.equal(heroSlide.style.getPropertyValue('opacity'), '0.75');
+    assert.equal(heroSlide.style.getPropertyValue('--hero-glow'), 'gold');
+    assert.equal(heroSlide.style.getPropertyValue('background-image'), '', 'Unsafe url() must stay blocked during hydration');
+
+    assert.equal(canvas.style.getPropertyValue('width'), '640px');
+    assert.equal(canvas.style.getPropertyValue('height'), '480px');
+    assert.equal(canvas.style.getPropertyValue('left'), '12px');
+    assert.equal(canvas.style.getPropertyValue('top'), '0');
+
+    assert.equal(icon.style.getPropertyValue('width'), '48px');
+    assert.equal(icon.style.getPropertyValue('height'), '48px');
+    assert.equal(icon.style.getPropertyValue('border-color'), '#d4af37');
+    assert.equal(icon.style.getPropertyPriority('border-color'), 'important');
+
+    assert.equal(badge.style.getPropertyValue('width'), '32px');
+    assert.equal(badge.style.getPropertyValue('animation-delay'), '-2s');
+    assert.equal(badge.style.getPropertyValue('border-color'), 'gold');
+    assert.equal(badge.style.getPropertyPriority('border-color'), 'important');
+    assert.equal(badge.style.getPropertyValue('--custom'), '8px');
+    assert.equal(badge.style.getPropertyValue('background'), '', 'Unsafe url() in string style must stay blocked');
+
+    assert.equal(upperStyled.style.getPropertyValue('color'), 'crimson');
+    assert.equal(upperStyled.style.getPropertyValue('padding'), '6px');
+    assert.equal(refSawStyle, true, 'ref callback must observe hydrated styles already applied');
+    assert.equal(afterViewSawStyle, true, 'afterViewInit must observe hydrated styles already applied');
+
+    // Subsequent reactive signal update patches hydrated styles cleanly
+    widthSig.value = 960;
+    assert.equal(canvas.style.getPropertyValue('width'), '960px');
+    assert.equal(canvas.style.getPropertyValue('height'), '480px');
+    render(null, container1);
+
+    // 2. Non-CSP SSR scenario: already-matching SSR inline styles MUST NOT cause redundant CSSOM/attribute thrash
+    const container2 = doc.createElement('div');
+    const matchObjEl = doc.createElement('div');
+    matchObjEl.setAttribute('style', 'width:640px;height:480px;--custom:gold');
+    const matchStrEl = doc.createElement('span');
+    matchStrEl.setAttribute('style', 'color:red;width:48px');
+    matchObjEl.appendChild(matchStrEl);
+    container2.appendChild(matchObjEl);
+
+    const matchObjSpy = spyElement(matchObjEl);
+    const matchStrSpy = spyElement(matchStrEl);
+
+    hydrate(
+      h(
+        'div',
+        { style: { width: 640, height: 480, '--custom': 'gold' } },
+        h('span', { style: 'color: red; width: 48px' }),
+      ),
+      container2,
+      { strict: true },
+    );
+
+    assert.equal(matchObjSpy.setProperty.length, 0, 'Matching SSR object styles must not thrash setProperty');
+    assert.equal(matchObjSpy.removeProperty.length, 0);
+    assert.equal(matchObjSpy.setAttributeStyle, 0);
+    assert.equal(matchObjSpy.removeAttributeStyle, 0);
+    assert.equal(matchStrSpy.setProperty.length, 0, 'Matching SSR string styles must not thrash setProperty');
+    assert.equal(matchStrSpy.setAttributeStyle, 0);
+    render(null, container2);
+
+    // 3. Strict hydration mismatch rollback: earlier sibling styles MUST NOT leak when a later sibling mismatches
+    const container3 = doc.createElement('div');
+    const firstEl = doc.createElement('div');
+    const wrongSibling = doc.createElement('p');
+    container3.appendChild(firstEl);
+    container3.appendChild(wrongSibling);
+
+    assert.throws(
+      () =>
+        hydrate(
+          h(Fragment, null, h('div', { style: { width: 200 } }), h('span', null, 'expected-span')),
+          container3,
+          { strict: true },
+        ),
+      /Element mismatch/,
+    );
+    assert.equal(firstEl.style.getPropertyValue('width'), '', 'Failed strict hydrate must not mutate earlier sibling styles');
+
+    // 4. ErrorBoundary hydration catch: styles queued before throw are discarded; fallback styles apply cleanly
+    const container4 = doc.createElement('div');
+    const fbEl = doc.createElement('div');
+    fbEl.appendChild(doc.createTextNode('fallback'));
+    container4.appendChild(fbEl);
+
+    function ThrowingAfterSibling() {
+      throw new Error('boom-mid-tree');
+    }
+
+    hydrate(
+      h(
+        ErrorBoundary,
+        { fallback: () => h('div', { style: { borderColor: 'amber' } }, 'fallback') },
+        h(Fragment, null, h('div', { style: { width: 999 } }, 'fallback'), h(ThrowingAfterSibling)),
+      ),
+      container4,
+      { strict: true },
+    );
+    assert.equal(fbEl.style.getPropertyValue('width'), '', 'Rolled-back branch style must not leak onto ErrorBoundary fallback');
+    assert.equal(fbEl.style.getPropertyValue('border-color'), 'amber');
+    render(null, container4);
+  });
 });

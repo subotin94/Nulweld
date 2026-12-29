@@ -1933,4 +1933,99 @@ describe('@nulweld/orm — Synchronize, SchemaBuilder, Migrations, Hybrid Diff G
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('Gap #26: diffSnapshots treats JSON-persisted string and legacy numeric bigint defaults as equal to native BigInt defaults', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nulweld-orm-bigint-snap-'));
+    try {
+      const WalletEntity = defineEntity({
+        name: 'Wallet',
+        table: 'wallets',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          balance: col.bigint().notNull().default(0n),
+          revision: col.bigint().notNull().default(-1n),
+          highWatermark: col.bigint().notNull().default(9007199254740993n),
+        },
+      });
+
+      const dialect = new MysqlDialect();
+      const snapshotPath = path.join(tmpDir, '.nulweld-orm-snapshot.json');
+
+      // 1. First generateMigration writes `.nulweld-orm-snapshot.json` with BigInt serialized as decimal strings
+      const first = await generateMigration({
+        name: 'init_wallets',
+        entities: [WalletEntity],
+        dialect,
+        outDir: tmpDir,
+        snapshotPath,
+        format: 'mjs',
+        timestamp: '20261229000001',
+      });
+      assert.equal(first.hasChanges, true);
+
+      // Confirm snapshot persisted decimal strings for bigint defaults
+      const persisted = JSON.parse(await fs.readFile(snapshotPath, 'utf8'));
+      assert.equal(persisted.tables.wallets.columns.balance.defaultValue, '0');
+      assert.equal(persisted.tables.wallets.columns.revision.defaultValue, '-1');
+      assert.equal(persisted.tables.wallets.columns.high_watermark.defaultValue, '9007199254740993');
+
+      // 2. Immediate second generateMigration against persisted JSON snapshot MUST report zero drift
+      const second = await generateMigration({
+        name: 'noop_wallets',
+        entities: [WalletEntity],
+        dialect,
+        outDir: tmpDir,
+        snapshotPath,
+        format: 'mjs',
+        timestamp: '20261229000002',
+      });
+      assert.equal(second.hasChanges, false, 'Re-diffing persisted BigInt defaults must report hasChanges: false');
+      assert.deepEqual(second.diff.columnsToAlter, []);
+
+      // 3. Legacy snapshots that stored numeric defaults (`0`, `-1`) must also match `0n` / `-1n` with zero drift
+      const legacySnapshot = structuredClone(persisted);
+      legacySnapshot.tables.wallets.columns.balance.defaultValue = 0;
+      legacySnapshot.tables.wallets.columns.revision.defaultValue = -1;
+      const desiredSnapshot = buildSnapshotFromEntities([WalletEntity], dialect);
+      const legacyDiff = diffSnapshots(legacySnapshot, desiredSnapshot);
+      assert.equal(legacyDiff.hasChanges, false, 'Legacy numeric bigint defaults must match native BigInt defaults');
+      assert.deepEqual(legacyDiff.columnsToAlter, []);
+
+      // 4. Genuine default change (`0n` -> `10n`) MUST still be detected as a `default` alteration
+      const ChangedWalletEntity = defineEntity({
+        name: 'Wallet',
+        table: 'wallets',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          balance: col.bigint().notNull().default(10n),
+          revision: col.bigint().notNull().default(-1n),
+          highWatermark: col.bigint().notNull().default(9007199254740993n),
+        },
+      });
+      const changedDiff = diffSnapshots(persisted, buildSnapshotFromEntities([ChangedWalletEntity], dialect));
+      assert.equal(changedDiff.hasChanges, true);
+      assert.equal(changedDiff.columnsToAlter.length, 1);
+      assert.equal(changedDiff.columnsToAlter[0].columnName, 'balance');
+      assert.deepEqual(changedDiff.columnsToAlter[0].changes, ['default']);
+
+      // 5. Dropping a table from a JSON-persisted snapshot emits `0n` / `-1n` / `9007199254740993n` in `down()` (not `"0"`)
+      const dropGen = await generateMigration({
+        name: 'drop_wallets',
+        entities: [],
+        dialect,
+        previousSnapshot: persisted,
+        format: 'mjs',
+        timestamp: '20261229000003',
+      });
+      assert.ok(dropGen.code.includes('.default(0n)'), `Expected .default(0n) in down(), got:\n${dropGen.code}`);
+      assert.ok(dropGen.code.includes('.default(-1n)'), `Expected .default(-1n) in down(), got:\n${dropGen.code}`);
+      assert.ok(
+        dropGen.code.includes('.default(9007199254740993n)'),
+        `Expected .default(9007199254740993n) in down(), got:\n${dropGen.code}`,
+      );
+      assert.equal(dropGen.code.includes('.default("0")'), false, 'down() must not quote bigint defaults as strings');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

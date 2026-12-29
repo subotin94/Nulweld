@@ -510,6 +510,28 @@ function jsonBigIntReplacer(_key, value) {
 }
 
 /**
+ * Restores a JSON-serialized decimal string or legacy safe-integer default on a `bigint` column
+ * back to a native `BigInt` so `down()` migration codegen emits `0n` instead of `"0"` / `0`.
+ * @param {any} column
+ * @param {unknown} value
+ * @returns {unknown}
+ */
+function restoreBigIntDefault(column, value) {
+  if (column?.kind === 'bigint') {
+    if (typeof value === 'number' && Number.isSafeInteger(value)) {
+      return BigInt(value);
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (/^-?\d+$/.test(trimmed)) {
+        return BigInt(trimmed);
+      }
+    }
+  }
+  return value;
+}
+
+/**
  * Serializes a partial index WHERE condition (string or literal-only SqlFragment) to a plain SQL string.
  * @param {unknown} where
  * @param {any} dialect
@@ -576,7 +598,9 @@ function buildSerializableColumnConfig(column, dialect) {
           : column.defaultValue !== null && column.defaultValue !== undefined;
       if (hasDefault) {
         cfg.hasDefault = true;
-        if (column.defaultValue !== undefined) cfg.defaultValue = column.defaultValue;
+        if (column.defaultValue !== undefined) {
+          cfg.defaultValue = restoreBigIntDefault(column, column.defaultValue);
+        }
       }
     }
   }
@@ -647,7 +671,7 @@ function emitColumnCode(colDef, dialect) {
   if (colDef.nullable) call += '.nullable()';
   if (colDef.unique && !colDef.primary) call += '.unique()';
   if (colDef.hasDefault && colDef.defaultValue !== null && colDef.defaultValue !== undefined) {
-    call += `.default(${serializeJsLiteral(colDef.defaultValue)})`;
+    call += `.default(${serializeJsLiteral(restoreBigIntDefault(colDef, colDef.defaultValue))})`;
   }
   if (colDef.references) {
     const refOpts = {};
