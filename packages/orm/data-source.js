@@ -397,31 +397,62 @@ export class DataSource {
   /**
    * Executes `fn` inside a SQL SAVEPOINT on an already-open transaction state,
    * releasing the savepoint on both commit and rollback to prevent savepoint stack leaks.
+   *
+   * Savepoints on one connection form a stack, so two nested transactions started concurrently
+   * from the same scope (`Promise.all([tx(a), tx(b)])`) cannot overlap: releasing the first would
+   * destroy the second, and a failing one could leave its writes in the outer transaction. Sibling
+   * savepoints are therefore run one at a time, in call order. Each savepoint body runs in its own
+   * scope, so a transaction nested inside it starts immediately instead of queueing behind its parent.
    * @template R
-   * @param {{ conn: any, manager: EntityManager, savepointDepth: number }} state
+   * @param {{ conn: any, manager: EntityManager, savepointDepth: number, _spRoot?: any, _spTail?: Promise<void> }} state
    * @param {(manager: EntityManager) => Promise<R>} fn
    * @returns {Promise<R>}
    */
   async _runSavepoint(state, fn) {
-    state.savepointDepth += 1;
-    const spName = `sp_${state.savepointDepth}`;
-    await state.conn.savepoint(spName);
+    const root = state._spRoot ?? state;
+    const previous = state._spTail ?? Promise.resolve();
+    /** @type {() => void} */
+    let releaseTurn = () => {};
+    state._spTail = new Promise((resolve) => {
+      releaseTurn = resolve;
+    });
+    await previous;
     try {
-      const result = await fn(state.manager);
-      await state.conn.releaseSavepoint(spName);
-      return result;
-    } catch (err) {
+      root.savepointDepth += 1;
+      const spName = `sp_${root.savepointDepth}`;
+      const scope = {
+        conn: state.conn,
+        manager: state.manager,
+        _spRoot: root,
+        /** @type {Promise<void> | undefined} */
+        _spTail: undefined,
+        get savepointDepth() {
+          return root.savepointDepth;
+        },
+        set savepointDepth(value) {
+          root.savepointDepth = value;
+        },
+      };
+      await state.conn.savepoint(spName);
       try {
-        await state.conn.rollbackToSavepoint(spName);
-      } catch {
-        // ignore secondary rollback failure
-      }
-      try {
+        const result = await this._txStorage.run(scope, () => fn(state.manager));
         await state.conn.releaseSavepoint(spName);
-      } catch {
-        // ignore secondary releaseSavepoint failure
+        return result;
+      } catch (err) {
+        try {
+          await state.conn.rollbackToSavepoint(spName);
+        } catch {
+          // ignore secondary rollback failure
+        }
+        try {
+          await state.conn.releaseSavepoint(spName);
+        } catch {
+          // ignore secondary releaseSavepoint failure
+        }
+        throw err;
       }
-      throw err;
+    } finally {
+      releaseTurn();
     }
   }
 

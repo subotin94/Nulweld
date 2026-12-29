@@ -1000,6 +1000,10 @@ export declare class WebSocketGatewayRuntime {
   readonly name: string;
   readonly clients: Set<WebSocketConnection>;
   readonly rooms: Map<string, Set<WebSocketConnection>>;
+  /** `true` when the gateway was defined with `public: true`. */
+  readonly isPublic: boolean;
+  /** Supplies the app's global guards, which run before gateway guards on every upgrade. */
+  getGlobalGuards: (() => GuardInput[]) | null;
   constructor(definition: GatewayDescriptor, moduleNode: any, container: ModuleContainer, precomputedHandlers?: any);
   match(pathname: string): Record<string, string> | null;
   handleUpgrade(req: IncomingMessage, socket: Socket, head: Buffer, params: Record<string, string>): Promise<void>;
@@ -1027,6 +1031,11 @@ export declare function defineGateway(
   options: LifecycleHooksOptions & {
     name?: string;
     guards?: GuardInput[];
+    /**
+     * Mark the upgrade like a `@Public()` route. Global guards (`app.useGlobalGuards`) run on every
+     * upgrade; public-aware ones such as `AuthGuard` let a public gateway through.
+     */
+    public?: boolean;
     allowedOrigins?: string | string[] | RegExp | boolean | ((origin: string, req: IncomingMessage) => boolean);
     trustProxy?: boolean;
     maxPayloadBytes?: number;

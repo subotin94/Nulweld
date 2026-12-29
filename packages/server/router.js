@@ -92,6 +92,37 @@ function safeDecodeSegment(seg) {
   }
 }
 
+const UNRESERVED_ESCAPE_RE = /%(?:2[DdEe]|3[0-9]|[46][1-9A-Fa-f]|[57][0-9Aa]|5[Ff]|7[Ee])/g;
+
+/**
+ * RFC 3986 section 6.2.2.2 normalization: decode percent-escapes of unreserved characters
+ * (`A-Z a-z 0-9 - . _ ~`), which are equivalent to the literal character. Without it
+ * `/users/m%65` would miss the static `/users/me` route and fall through to `/users/:id`
+ * with `id = "me"`, swapping the two routes' guards. Reserved escapes (`%2F`, `%3F`, ...)
+ * and non-ASCII bytes are left untouched.
+ * @param {string} pathname
+ * @returns {string}
+ */
+function normalizeUnreservedEscapes(pathname) {
+  if (!pathname.includes('%')) return pathname;
+  return pathname.replace(UNRESERVED_ESCAPE_RE, (esc) => String.fromCharCode(parseInt(esc.slice(1), 16)));
+}
+
+/**
+ * Look up a static child by its raw segment first, then by its decoded form, so a route
+ * registered as `/über` or `/my page` matches the encoded path a client actually sends.
+ * A decoded segment containing `/` never matches: it is not a single segment.
+ * @param {Map<string, any>} staticChildren
+ * @param {string} seg
+ */
+function getStaticChild(staticChildren, seg) {
+  const direct = staticChildren.get(seg);
+  if (direct || !seg.includes('%')) return direct;
+  const decoded = safeDecodeSegment(seg);
+  if (decoded === seg || decoded.includes('/')) return undefined;
+  return staticChildren.get(decoded);
+}
+
 /** @type {Map<string, ReturnType<typeof createURLPattern>>} */
 const compiledPatternCache = new Map();
 const MAX_PATTERN_CACHE_SIZE = 1000;
@@ -257,7 +288,7 @@ export class Router {
   _matchStaticRadix(root, segments) {
     let cur = root;
     for (let i = 0; i < segments.length; i++) {
-      cur = cur.staticChildren.get(segments[i]);
+      cur = getStaticChild(cur.staticChildren, segments[i]);
       if (!cur) return null;
     }
     return cur.routeEntry || null;
@@ -272,7 +303,8 @@ export class Router {
    * @param {string} pathname
    * @returns {{ route: any, params: Record<string, string> } | null}
    */
-  _matchMethod(method, pathname) {
+  _matchMethod(method, rawPathname) {
+    const pathname = normalizeUnreservedEscapes(rawPathname);
     const root = this._trees.get(method);
     const segments = pathname === '/' ? [] : pathname.slice(1).split('/');
 
@@ -349,7 +381,7 @@ export class Router {
     const seg = segments[idx];
 
     // 1. Exact static match (highest specificity)
-    const staticNext = node.staticChildren.get(seg);
+    const staticNext = getStaticChild(node.staticChildren, seg);
     if (staticNext) {
       const found = this._searchRadix(staticNext, segments, idx + 1, captured);
       if (found) return found;

@@ -8,7 +8,7 @@
 
 import crypto from 'node:crypto';
 import diagnostics_channel from 'node:diagnostics_channel';
-import { GATEWAY_META, setOwnMeta } from './metadata.js';
+import { GATEWAY_META, ROUTE_META_KEYS, setOwnMeta } from './metadata.js';
 import { Scope, requestContextStorage, runInInjectionContext } from './di.js';
 import { ExecutionContext, parseCookies, sanitizeRequestId } from './pipeline.js';
 import { safeParseSearchParams } from './security.js';
@@ -953,6 +953,7 @@ export class WebSocketConnection {
  * @param {{
  *   name?: string,
  *   guards?: any[],
+ *   public?: boolean,
  *   allowedOrigins?: string | string[] | RegExp | boolean | ((origin: string, req: any) => boolean),
  *   maxPayloadBytes?: number,
  *   maxFragments?: number,
@@ -986,6 +987,7 @@ export function defineGateway(path, options) {
     path: normalizePath(path || '/ws'),
     name: options.name || `Gateway(${path || '/ws'})`,
     guards: Array.isArray(options.guards) ? [...options.guards] : [],
+    public: options.public === true,
     allowedOrigins: options.allowedOrigins,
     trustProxy: Boolean(options.trustProxy),
     maxPayloadBytes,
@@ -1030,6 +1032,14 @@ export class WebSocketGatewayRuntime {
     this.moduleNode = moduleNode;
     this.container = container;
     this.guards = Array.isArray(definition.guards) ? definition.guards : [];
+    this.isPublic = definition.public === true;
+    /**
+     * Supplies the application's global guards (`app.useGlobalGuards(...)`). Wired by `ResolveServerApp`
+     * so upgrades run the same global guards as HTTP routes; read lazily on every upgrade because
+     * global guards may be registered after the gateway is.
+     * @type {(() => any[]) | null}
+     */
+    this.getGlobalGuards = null;
     this.allowedOrigins = definition.allowedOrigins;
     this.trustProxy = Boolean(definition.trustProxy);
     this.maxPayloadBytes = definition.maxPayloadBytes ?? 1024 * 1024;
@@ -1187,7 +1197,7 @@ export class WebSocketGatewayRuntime {
   }
 
   /**
-   * Upgrade an HTTP request socket to RFC 6455 WebSocket after executing gateway guards.
+   * Upgrade an HTTP request socket to RFC 6455 WebSocket after executing global and gateway guards.
    * @param {import('node:http').IncomingMessage} req
    * @param {import('node:net').Socket} socket
    * @param {Buffer} head
@@ -1310,8 +1320,15 @@ export class WebSocketGatewayRuntime {
       cookies: parseCookies(headers.get('cookie')),
     });
     ctx.params = params;
+    // `public: true` marks the upgrade like a `@Public()` route, so public-aware guards (the built-in
+    // `AuthGuard`) let it through. A gateway with `authenticate` does its own handshake auth below
+    // (failing closed), so it is marked public for those guards too: browsers cannot send an
+    // `Authorization` header on an upgrade, which a global `AuthGuard` would otherwise demand.
+    if (this.isPublic || this.authenticate) {
+      ctx.meta = { ...ctx.meta, [ROUTE_META_KEYS.PUBLIC]: true };
+    }
 
-    // Run gateway guards inside an active RequestContext ALS store (failing CLOSED on invalid guards)
+    // Run global guards, then gateway guards, inside an active RequestContext ALS store (failing CLOSED on invalid guards)
     const contextState = {
       requestId,
       traceId: undefined,
@@ -1328,7 +1345,8 @@ export class WebSocketGatewayRuntime {
     let authFailed = false;
     try {
       const guardPassed = await requestContextStorage.run(contextState, async () => {
-        for (const rawGuard of this.guards) {
+        const globalGuards = typeof this.getGlobalGuards === 'function' ? this.getGlobalGuards() || [] : [];
+        for (const rawGuard of [...globalGuards, ...this.guards]) {
           if (socket.destroyed) return false;
           const guard = this.container.resolvePipelineComponent(rawGuard, this.moduleNode);
           if (!guard) return false;

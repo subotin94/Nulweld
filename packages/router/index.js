@@ -189,6 +189,21 @@ function compileRoutes(routes, parentPath = '', parentChain = [], out = []) {
 }
 
 /**
+ * Compare a static pattern segment with a path segment after percent-decoding both, so a route
+ * declared as `/über` or `/my page` still matches the encoded `location.pathname` the browser
+ * reports on a direct load, reload or popstate. A decoded `/` never matches: it is not one segment.
+ * @param {string} patternSeg
+ * @param {string} pathSeg
+ * @returns {boolean}
+ */
+function staticSegmentEquals(patternSeg, pathSeg) {
+  if (!pathSeg.includes('%') && !patternSeg.includes('%')) return false;
+  const decodedPath = decodeSegment(pathSeg);
+  if (decodedPath.includes('/')) return false;
+  return decodedPath === decodeSegment(patternSeg);
+}
+
+/**
  * Match compiled pattern segments against concrete path segments.
  * @param {string[]} patternSegs
  * @param {string[]} pathSegs
@@ -219,7 +234,7 @@ function matchSegments(patternSegs, pathSegs) {
       if (!FORBIDDEN_KEYS.has(name)) {
         params[name] = decodeSegment(pathSegs[i]);
       }
-    } else if (seg !== pathSegs[i]) {
+    } else if (seg !== pathSegs[i] && !staticSegmentEquals(seg, pathSegs[i])) {
       return null;
     }
   }

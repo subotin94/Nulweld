@@ -424,6 +424,7 @@ export async function compileServerProject({
   } catch {
     workspace = null;
   }
+  assertSafeOutDir(serverOutDir, collectWorkspaceProtectedDirs(workspace, rootDir));
 
   const resolvedPackagesDir = packagesDir && fs.existsSync(packagesDir)
     ? path.resolve(packagesDir)
@@ -811,6 +812,30 @@ export async function compileServerProject({
   };
 }
 
+/**
+ * Directories a build must never clear: every workspace project root and source root, the
+ * workspace layout directories (`apps/`, `libs/`, `packages/`) and the `.nulweld` cache. An
+ * `--out` (or `project.json` `options.out`) equal to, or containing, any of them is refused,
+ * so building one project can never delete another project's sources.
+ */
+function collectWorkspaceProtectedDirs(workspace, rootDir) {
+  const dirs = new Set();
+  if (rootDir) dirs.add(path.join(rootDir, '.nulweld'));
+  if (!workspace) return [...dirs];
+  for (const key of ['appsDir', 'libsDir', 'packagesDir']) {
+    const dir = workspace[key];
+    if (typeof dir === 'string' && dir && fs.existsSync(dir)) dirs.add(dir);
+  }
+  const projList = Array.isArray(workspace.projectList)
+    ? workspace.projectList
+    : Object.values(workspace.projects || {});
+  for (const proj of projList) {
+    if (proj?.rootDir) dirs.add(proj.rootDir);
+    if (proj?.sourceRootDir) dirs.add(proj.sourceRootDir);
+  }
+  return [...dirs];
+}
+
 export async function buildProject({
   dir = 'demo',
   out = 'dist',
@@ -841,6 +866,7 @@ export async function buildProject({
     workspace = null;
     workspaceLoadFailed = true;
   }
+  assertSafeOutDir(outDir, collectWorkspaceProtectedDirs(workspace, rootDir));
   const appPackagesDir = path.join(appDir, 'packages');
   const rootPackagesDir = path.join(rootDir, 'packages');
   const hasAppPackagesDir = fs.existsSync(appPackagesDir) && fs.statSync(appPackagesDir).isDirectory();

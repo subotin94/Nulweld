@@ -910,6 +910,41 @@ describe('MysqlDriver handshake, authentication plugins & TLS', () => {
     }
   });
 
+  it('rejects unrecognised ssl option values instead of silently connecting in plaintext', () => {
+    for (const bad of ['require', 'verify-full', 'true', 'false', '', 1, 0]) {
+      assert.throws(
+        () => createMysqlDriver({ host: '127.0.0.1', port: 3306, ssl: /** @type {any} */ (bad) }),
+        /Unsupported MySQL ssl option/,
+        `ssl: ${JSON.stringify(bad)} must be rejected`
+      );
+    }
+    for (const ok of [undefined, null, true, false, { mode: 'prefer' }, {}]) {
+      assert.doesNotThrow(() => createMysqlDriver({ host: '127.0.0.1', port: 3306, ssl: /** @type {any} */ (ok) }));
+    }
+  });
+
+  it('verifies the TLS certificate against an IP host, not against "localhost"', async () => {
+    const tlsCreds = generateSelfSignedCert();
+    const srv = await startMockMysqlServer({ authPlugin: 'mysql_native_password', password: 'pw', tlsCreds });
+    const driver = createMysqlDriver({
+      host: '127.0.0.1',
+      port: srv.port,
+      user: 'app',
+      password: 'pw',
+      database: 'erp',
+      ssl: { ca: tlsCreds.cert, rejectUnauthorized: true },
+    });
+    try {
+      await assert.rejects(
+        () => driver.connect(),
+        (err) => /altnames|ERR_TLS_CERT_ALTNAME_INVALID|does not match/i.test(`${err?.code} ${err?.message} ${err?.cause?.code} ${err?.cause?.message}`)
+      );
+    } finally {
+      await driver.close();
+      await srv.close();
+    }
+  });
+
   it('handles AuthSwitchRequest plugin switching and legacy non-DEPRECATE_EOF mode', async () => {
     const srv = await startMockMysqlServer({
       authPlugin: 'mysql_native_password',

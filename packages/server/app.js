@@ -146,6 +146,8 @@ export class ResolveServerApp {
               this.container,
               gwEntry.setupResult
             );
+            // Upgrades run the app's global guards too (they never reach the HTTP pipeline).
+            runtime.getGlobalGuards = () => this.pipeline.globalGuards;
             this.wsServer.addGateway(runtime);
           }
           this._wired = true;

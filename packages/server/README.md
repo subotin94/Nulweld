@@ -227,6 +227,8 @@ export const OrdersGateway = defineGateway('/ws/orders', {
 });
 ```
 
+**Global guards apply to upgrades:** guards registered with `app.useGlobalGuards(...)` run on every WebSocket upgrade before the gateway's own `guards`, exactly as they do for HTTP routes (a rejected upgrade gets `401`/`403`). Pass `public: true` to mark a gateway like a `@Public()` route so public-aware guards such as `AuthGuard` let it through; a gateway with `authenticate` is treated the same way, because it performs its own fail-closed handshake auth and browsers cannot send an `Authorization` header on an upgrade. HTTP middleware (`rateLimit()`, `cors()`, ...) does not run on upgrades.
+
 **Handshake auth & `{event, data}` routing:** `authenticate(token, ctx)` receives the token from `Authorization: Bearer <token>` or `?token=` (`tokenQueryParam`) and returns the user or a falsy value. A rejected client completes the handshake and is closed with code `4001` / `'Unauthorized'` (`authCloseCode`, `authCloseReason`), since browsers cannot read an HTTP 401 on a failed upgrade. `events: { name: (client, data, gw) => result }` routes JSON `{"event","data"}` messages (a defined return value is sent back as `{event, data}`; unknown/invalid messages get an `error` event unless `onMessage` is set).
 
 ### Raw Request Body (HMAC / Webhooks, Opt-In)

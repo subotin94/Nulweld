@@ -277,6 +277,13 @@ function normalizeConfig(options = {}) {
       rejectUnauthorized: opts.ssl.rejectUnauthorized !== undefined ? opts.ssl.rejectUnauthorized : true,
     };
     delete sslOptions.mode;
+  } else if (opts.ssl !== undefined && opts.ssl !== null) {
+    // Fail closed: a string such as 'require' / 'verify-full' / 'true' (typically from an env var)
+    // or a number used to fall through here and silently connect in plaintext.
+    throw new TypeError(
+      `Unsupported PostgreSQL ssl option ${JSON.stringify(opts.ssl)}: expected true, false, or an options object ` +
+        `such as { mode: 'require', ca, rejectUnauthorized }.`
+    );
   }
 
   const port = requireFiniteInt('port', opts.port ?? parsed.port ?? 5432, 1, 65535);
@@ -1567,6 +1574,10 @@ class PostgresWireClient extends EventEmitter {
       let settled = false;
       const tlsOpts = {
         socket: rawSocket,
+        // `host` is what Node verifies the certificate against when no `servername` is set. Without it,
+        // an IP target (no SNI) was checked against 'localhost': a cert valid only for localhost was
+        // accepted for any IP, and a correct IP-SAN cert was rejected.
+        host: cfg.socketPath ? undefined : cfg.host,
         servername: cfg.socketPath || net.isIP(cfg.host) ? undefined : cfg.host,
         ...cfg.sslOptions,
       };

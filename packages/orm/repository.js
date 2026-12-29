@@ -2005,11 +2005,20 @@ export class Repository {
         }
       }
 
+      // Columns the caller omitted and that only carry an INSERT-time default. They belong in the INSERT
+      // column list but must stay out of the conflict UPDATE: otherwise upserting `{ id, amount }` would
+      // reset every other defaulted column (flags, generated UUIDs, ...) of the existing row.
+      // `@UpdateDateColumn` is the exception: it is meant to refresh on every update.
+      /** @type {Set<string>} */
+      const insertOnlyDefaults = new Set();
       for (const colDef of this.metadata.getColumns()) {
         if (payload[colDef.propertyName] === undefined) {
           if (colDef.autoIncrement) continue;
           const generated = generateColumnDefault(colDef, now);
-          if (generated !== undefined) payload[colDef.propertyName] = generated;
+          if (generated !== undefined) {
+            payload[colDef.propertyName] = generated;
+            if (!colDef.isUpdatedAt) insertOnlyDefaults.add(colDef.propertyName);
+          }
         }
       }
 
@@ -2034,6 +2043,7 @@ export class Repository {
           (c) =>
             !conflictSet.has(c.columnName) &&
             !scopeProtectedCols.has(c.columnName) &&
+            !insertOnlyDefaults.has(c.propertyName) &&
             !c.primary &&
             !c.isCreatedAt &&
             !c.isVersion
