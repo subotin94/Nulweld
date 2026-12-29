@@ -1,6 +1,6 @@
 {
   "name": "@nulweld/admin",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Opt-in, security-hardened, extendable Nulweld UI Fluent Admin Database Panel for @nulweld/server, @nulweld/orm, and @nulweld/schema. Zero external dependencies.",
   "type": "module",
   "license": "MIT",
@@ -37,10 +37,10 @@
   "dependencies": {},
   "devDependencies": {},
   "peerDependencies": {
-    "@nulweld/server": "^0.1.4",
-    "@nulweld/orm": "^0.1.4",
-    "@nulweld/schema": "^0.1.4",
-    "@nulweld/styles": "^0.1.4"
+    "@nulweld/server": "^0.1.5",
+    "@nulweld/orm": "^0.1.5",
+    "@nulweld/schema": "^0.1.5",
+    "@nulweld/styles": "^0.1.5"
   },
   "peerDependenciesMeta": {
     "@nulweld/styles": {
