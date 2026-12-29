@@ -125,8 +125,8 @@ function sanitizeScope(raw) {
 function resolveDefaultEntry(projectDir, runtime) {
   const candidates =
     runtime === 'node'
-      ? ['index.ts', 'index.js', 'index.mjs', 'main.ts', 'src/index.ts', 'src/main.ts']
-      : ['index.ts', 'index.tsx', 'index.js', 'index.mjs', 'src/index.ts', 'src/index.tsx'];
+      ? ['index.tsx', 'index.ts', 'index.js', 'index.mjs', 'main.ts', 'src/index.tsx', 'src/index.ts', 'src/main.ts']
+      : ['index.tsx', 'index.ts', 'index.js', 'index.mjs', 'src/index.tsx', 'src/index.ts'];
   for (const rel of candidates) {
     const abs = path.join(projectDir, ...rel.split('/'));
     if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
@@ -259,6 +259,57 @@ function synthesizeDefaultTargets(project, layout, targetDefaults, cacheableTarg
   }
 
   return merged;
+}
+
+function findWorkspaceLibBarrels(projRootDir, maxDepth = 4) {
+  const barrels = [];
+  const indexCandidates = ['index.tsx', 'index.ts', 'index.js', 'index.mjs'];
+  function scan(dir, depth) {
+    if (depth > maxDepth) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (
+        DISCOVERY_IGNORE_DIRS.has(entry.name) ||
+        entry.name.startsWith('.') ||
+        entry.name.startsWith('.verify-')
+      ) {
+        continue;
+      }
+      if (!entry.isDirectory()) continue;
+      const childDir = path.join(dir, entry.name);
+      const safeChild = validateSafeDiskPath(projRootDir, childDir);
+      if (!safeChild) continue;
+      const hasSiblingFile = ['.tsx', '.ts', '.js', '.mjs'].some((ext) => {
+        const sib = validateSafeDiskPath(projRootDir, path.join(dir, entry.name + ext));
+        if (!sib) return false;
+        try {
+          return fs.existsSync(sib) && fs.statSync(sib).isFile();
+        } catch {
+          return false;
+        }
+      });
+      if (!hasSiblingFile) {
+        for (const idxName of indexCandidates) {
+          const idxAbs = validateSafeDiskPath(safeChild, path.join(safeChild, idxName));
+          if (idxAbs && fs.existsSync(idxAbs) && fs.statSync(idxAbs).isFile()) {
+            const subDir = toPosix(path.relative(projRootDir, safeChild));
+            const indexRel = toPosix(path.relative(projRootDir, idxAbs));
+            barrels.push({ subDir, indexRel });
+            break;
+          }
+        }
+      }
+      scan(safeChild, depth + 1);
+    }
+  }
+  scan(projRootDir, 1);
+  return barrels;
 }
 
 function findProjectJsonFiles(baseDir, rootDir, maxDepth = 3) {
@@ -548,20 +599,34 @@ export function loadWorkspace(startDir = process.cwd(), { rootDir: explicitRoot 
 
   projectList.sort((a, b) => a.name.localeCompare(b.name));
 
-  // Build workspace lib browser & full import maps
+  // Build workspace lib browser & full import maps (including subdirectory barrel `index.{tsx,ts,js,mjs}`)
   const browserLibImports = {};
   const allLibImports = {};
   for (const proj of projectList) {
     if (!proj.isWorkspaceLib || !proj.importPath) continue;
+    if (!isPathInside(libsDirAbs, proj.rootDir)) continue;
     const relInsideLibs = toPosix(path.relative(libsDirAbs, proj.rootDir));
+    const isBrowserAccessible = proj.runtime === 'browser' || proj.runtime === 'isomorphic';
+
     if (proj.entryAbs && isPathInside(libsDirAbs, proj.entryAbs)) {
       const entryInsideLibs = toPosix(path.relative(libsDirAbs, proj.entryAbs));
       const webTarget = `/libs/${entryInsideLibs}`;
       allLibImports[proj.importPath] = webTarget;
-      allLibImports[`${proj.importPath}/`] = `/libs/${relInsideLibs}/`;
-      if (proj.runtime === 'browser' || proj.runtime === 'isomorphic') {
+      if (isBrowserAccessible) {
         browserLibImports[proj.importPath] = webTarget;
-        browserLibImports[`${proj.importPath}/`] = `/libs/${relInsideLibs}/`;
+      }
+    }
+
+    allLibImports[`${proj.importPath}/`] = `/libs/${relInsideLibs}/`;
+    if (isBrowserAccessible) {
+      browserLibImports[`${proj.importPath}/`] = `/libs/${relInsideLibs}/`;
+    }
+    for (const barrel of findWorkspaceLibBarrels(proj.rootDir)) {
+      const barrelSpec = `${proj.importPath}/${barrel.subDir}`;
+      const barrelTarget = `/libs/${relInsideLibs}/${barrel.indexRel}`;
+      allLibImports[barrelSpec] = barrelTarget;
+      if (isBrowserAccessible) {
+        browserLibImports[barrelSpec] = barrelTarget;
       }
     }
   }
@@ -617,30 +682,38 @@ export function buildWorkspaceLibImports(workspace) {
 export function resolveWorkspaceLibSpecifier(workspace, specifier) {
   if (!workspace || typeof specifier !== 'string') return null;
   if (specifier.includes('\0') || specifier.includes('\\')) return null;
+  const cleanSpec = specifier.split(/[?#]/, 1)[0].trim();
+  if (!cleanSpec || cleanSpec.includes('\0') || cleanSpec.includes('\\')) return null;
 
-  const direct = workspace.libsByImportPath?.[specifier];
+  const direct = workspace.libsByImportPath?.[cleanSpec];
   if (direct && direct.isWorkspaceLib && direct.entryAbs && fs.existsSync(direct.entryAbs)) {
     return { project: direct, diskPath: direct.entryAbs };
   }
 
-  for (const proj of workspace.projectList || []) {
-    if (!proj.isWorkspaceLib || !proj.importPath) continue;
+  const probeExts = ['.tsx', '.ts', '.js', '.mjs', '.jsx'];
+  const libProjects = (workspace.projectList || [])
+    .filter((proj) => proj.isWorkspaceLib && proj.importPath)
+    .sort((a, b) => b.importPath.length - a.importPath.length);
+
+  for (const proj of libProjects) {
     const prefix = `${proj.importPath}/`;
-    if (!specifier.startsWith(prefix)) continue;
-    const sub = specifier.slice(prefix.length);
+    if (!cleanSpec.startsWith(prefix)) continue;
+    const sub = cleanSpec.slice(prefix.length);
     if (!sub || sub.includes('..') || sub.includes('\\') || sub.includes('\0')) return null;
 
+    const isTrailingSlash = sub.endsWith('/');
     const baseCandidate = validateSafeDiskPath(proj.rootDir, path.resolve(proj.rootDir, sub));
     if (!baseCandidate) return null;
 
-    if (fs.existsSync(baseCandidate) && fs.statSync(baseCandidate).isFile()) {
-      return { project: proj, diskPath: baseCandidate };
-    }
-    const probeExts = ['.ts', '.tsx', '.js', '.mjs', '.jsx'];
-    for (const ext of probeExts) {
-      const cand = validateSafeDiskPath(proj.rootDir, baseCandidate + ext);
-      if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-        return { project: proj, diskPath: cand };
+    if (!isTrailingSlash) {
+      if (fs.existsSync(baseCandidate) && fs.statSync(baseCandidate).isFile()) {
+        return { project: proj, diskPath: baseCandidate };
+      }
+      for (const ext of probeExts) {
+        const cand = validateSafeDiskPath(proj.rootDir, baseCandidate + ext);
+        if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+          return { project: proj, diskPath: cand };
+        }
       }
     }
     if (fs.existsSync(baseCandidate) && fs.statSync(baseCandidate).isDirectory()) {
@@ -839,4 +912,253 @@ export function resolveProjectTarget(workspace, projectName, targetName) {
     );
   }
   return { project, target };
+}
+
+function safeRealpathOrResolved(p) {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isInsideOrReal(rootPath, targetPath) {
+  if (!rootPath || !targetPath) return false;
+  if (isPathInside(rootPath, targetPath)) return true;
+  return isPathInside(safeRealpathOrResolved(rootPath), safeRealpathOrResolved(targetPath));
+}
+
+function sameDiskPathOrReal(a, b) {
+  if (!a || !b) return false;
+  if (sameDiskPath(a, b)) return true;
+  return sameDiskPath(safeRealpathOrResolved(a), safeRealpathOrResolved(b));
+}
+
+function isBlockedNodePackageSubpath(subPosix) {
+  if (typeof subPosix !== 'string') return true;
+  const cleaned = path.posix.normalize('/' + subPosix.replace(/\\/g, '/')).replace(/^\/+/, '');
+  const segs = cleaned.split('/').filter(Boolean);
+  if (segs.length === 0) return true;
+  const pkg = segs[0].toLowerCase();
+  if (pkg === 'server' || pkg === 'orm' || pkg === 'cli') {
+    return true;
+  }
+  if ((pkg === 'devtools' || pkg === 'admin') && (segs[1] || '').toLowerCase() !== 'client') {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Builds `compileScss` options (`rootDir`, `aliases`, `allowedAliasRoots`, `validateTarget`)
+ * for compiling an SCSS entry inside a Nulweld workspace or standalone app mount.
+ *
+ * Allows relative `@use`/`@import` paths staying strictly inside `workspaceRoot` (e.g.
+ * `../../libs/ui/styles/theme`) as well as workspace library & `nulweld.json` import-map
+ * specifiers (e.g. `@projectl/fantasy-ui/styles/theme`), while preserving strict realpath
+ * containment and blocking `runtime: "node"` workspace projects, Node-only packages, and dotfiles.
+ */
+export function buildScssCompileOptions({
+  filePath,
+  mountRoot = null,
+  workspaceRoot = null,
+  workspace = null,
+  workspaceLoadFailed = false,
+  appDir = null,
+  libsDir = null,
+  packagesDir = null,
+  appVendorDir = null,
+  rootVendorDir = null,
+  imports = null,
+} = {}) {
+  const resolvedFile = filePath ? path.resolve(filePath) : null;
+  const resolvedMount = path.resolve(mountRoot || (resolvedFile ? path.dirname(resolvedFile) : process.cwd()));
+  const resolvedWsRoot = workspaceRoot
+    ? path.resolve(workspaceRoot)
+    : workspace?.rootDir
+      ? path.resolve(workspace.rootDir)
+      : null;
+  const resolvedAppDir = appDir ? path.resolve(appDir) : null;
+  const resolvedLibsDir = libsDir
+    ? path.resolve(libsDir)
+    : workspace?.libsDir
+      ? path.resolve(workspace.libsDir)
+      : resolvedWsRoot
+        ? path.join(resolvedWsRoot, 'libs')
+        : null;
+  const resolvedPackagesDir = packagesDir
+    ? path.resolve(packagesDir)
+    : workspace?.packagesDir
+      ? path.resolve(workspace.packagesDir)
+      : null;
+
+  const isVendorOrNpmMount =
+    sameDiskPathOrReal(resolvedMount, appVendorDir) ||
+    sameDiskPathOrReal(resolvedMount, rootVendorDir) ||
+    path.basename(resolvedMount).toLowerCase() === 'node_modules';
+
+  const canUseWorkspaceRoot = Boolean(
+    !workspaceLoadFailed &&
+      resolvedWsRoot &&
+      !isVendorOrNpmMount &&
+      isInsideOrReal(resolvedWsRoot, resolvedMount) &&
+      (!resolvedFile || isInsideOrReal(resolvedWsRoot, resolvedFile)),
+  );
+
+  const scssRootDir = canUseWorkspaceRoot ? resolvedWsRoot : resolvedMount;
+  const aliases = Object.create(null);
+  const allowedAliasRootSet = new Set();
+
+  if (canUseWorkspaceRoot) {
+    // 1. Registered browser / isomorphic workspace libraries (`project.json` `importPath`)
+    for (const proj of workspace?.projectList || []) {
+      if (!proj.isWorkspaceLib || !proj.importPath) continue;
+      if (proj.runtime === 'node') continue;
+      if (FORBIDDEN_KEYS.has(proj.importPath)) continue;
+      const safeProjRoot = validateSafeDiskPath(scssRootDir, proj.rootDir);
+      if (!safeProjRoot) continue;
+      aliases[`${proj.importPath}/`] = safeProjRoot;
+      if (proj.entryAbs && /\.(scss|css)$/i.test(proj.entryAbs)) {
+        const safeEntry = validateSafeDiskPath(safeProjRoot, proj.entryAbs);
+        if (safeEntry) aliases[proj.importPath] = safeEntry;
+      } else {
+        aliases[proj.importPath] = safeProjRoot;
+      }
+    }
+
+    // 2. Explicit import-map entries (`nulweld.json` `imports` / resolved browser imports)
+    if (imports && typeof imports === 'object') {
+      for (const [spec, rawTarget] of Object.entries(imports)) {
+        if (!spec || FORBIDDEN_KEYS.has(spec) || typeof rawTarget !== 'string') continue;
+        const target = rawTarget.trim();
+        if (!target || /^(?:https?:|data:|\/\/)/i.test(target) || target.startsWith('/__npm/')) {
+          continue;
+        }
+        let diskTarget = null;
+        let extraAllowedRoot = null;
+        if (target.startsWith('/libs/') && resolvedLibsDir) {
+          const sub = target.slice('/libs/'.length);
+          diskTarget = validateSafeDiskPath(resolvedLibsDir, path.resolve(resolvedLibsDir, sub));
+          if (diskTarget && !isInsideOrReal(scssRootDir, diskTarget)) {
+            diskTarget = null;
+          }
+          if (diskTarget && workspace?.isWorkspace) {
+            const owner = findOwningProject(workspace, diskTarget);
+            if (owner && owner.runtime === 'node') {
+              diskTarget = null;
+            }
+          }
+        } else if (target.startsWith('/packages/') && resolvedPackagesDir) {
+          const sub = target.slice('/packages/'.length);
+          if (!isBlockedNodePackageSubpath(sub)) {
+            const safePkgTarget = validateSafeDiskPath(resolvedPackagesDir, path.resolve(resolvedPackagesDir, sub));
+            if (safePkgTarget) {
+              const realPkgRoot = safeRealpathOrResolved(resolvedPackagesDir);
+              const realPkgTarget = safeRealpathOrResolved(safePkgTarget);
+              const relFromRealPkg = isPathInside(realPkgRoot, realPkgTarget)
+                ? toPosix(path.relative(realPkgRoot, realPkgTarget))
+                : '';
+              if (relFromRealPkg && !isBlockedNodePackageSubpath(relFromRealPkg)) {
+                diskTarget = safePkgTarget;
+                if (!isInsideOrReal(scssRootDir, diskTarget)) {
+                  let narrowedRoot = diskTarget;
+                  try {
+                    if (fs.existsSync(diskTarget) && fs.statSync(diskTarget).isFile()) {
+                      narrowedRoot = path.dirname(diskTarget);
+                    }
+                  } catch {}
+                  extraAllowedRoot = narrowedRoot;
+                }
+              }
+            }
+          }
+        } else if (target.startsWith('/vendor/')) {
+          const sub = target.slice('/vendor/'.length);
+          const appHit = appVendorDir
+            ? validateSafeDiskPath(appVendorDir, path.resolve(appVendorDir, sub))
+            : null;
+          const rootHit = rootVendorDir
+            ? validateSafeDiskPath(rootVendorDir, path.resolve(rootVendorDir, sub))
+            : null;
+          const cand = appHit && fs.existsSync(appHit) ? appHit : rootHit;
+          if (cand && isInsideOrReal(scssRootDir, cand)) {
+            diskTarget = cand;
+          }
+        } else if (target.startsWith('/')) {
+          const base = resolvedAppDir || scssRootDir;
+          const sub = target.slice(1);
+          const cand = validateSafeDiskPath(base, path.resolve(base, sub));
+          if (cand && isInsideOrReal(scssRootDir, cand)) {
+            diskTarget = cand;
+          }
+        }
+        if (!diskTarget) continue;
+
+        const isDirOrStyle =
+          target.endsWith('/') ||
+          /\.(scss|css)$/i.test(diskTarget) ||
+          (fs.existsSync(diskTarget) && fs.statSync(diskTarget).isDirectory());
+        if (!isDirOrStyle) continue;
+
+        aliases[spec] = diskTarget;
+        if (extraAllowedRoot) {
+          allowedAliasRootSet.add(extraAllowedRoot);
+        }
+      }
+    }
+  }
+
+  const allowedAliasRoots = Array.from(allowedAliasRootSet);
+  const realScssRoot = safeRealpathOrResolved(scssRootDir);
+  const realAliasRoots = allowedAliasRoots.map((r) => safeRealpathOrResolved(r));
+  const containmentRoots = [realScssRoot, ...realAliasRoots];
+  const realWsRoot = workspace?.isWorkspace ? safeRealpathOrResolved(workspace.rootDir) : null;
+  const realPackagesRoot = resolvedPackagesDir ? safeRealpathOrResolved(resolvedPackagesDir) : null;
+
+  const validateTarget = (realCandidate, specifier) => {
+    let matchedRoot = null;
+    for (const root of containmentRoots) {
+      if (isPathInside(root, realCandidate)) {
+        if (!matchedRoot || root.length > matchedRoot.length) {
+          matchedRoot = root;
+        }
+      }
+    }
+    if (!matchedRoot) {
+      throw new Error(`SCSS import blocked: "${specifier}" escapes allowed root`);
+    }
+    const relFromMatched = toPosix(path.relative(matchedRoot, realCandidate));
+    if (relFromMatched && relFromMatched.split('/').some((seg) => seg.startsWith('.'))) {
+      throw new Error(`SCSS import blocked: "${specifier}" targets a hidden path`);
+    }
+
+    if (realPackagesRoot && isPathInside(realPackagesRoot, realCandidate)) {
+      const relFromPkg = toPosix(path.relative(realPackagesRoot, realCandidate));
+      if (relFromPkg && isBlockedNodePackageSubpath(relFromPkg)) {
+        throw new Error(`SCSS import blocked: "${specifier}" targets Node-only package`);
+      }
+    }
+
+    if (workspace?.isWorkspace && realWsRoot && isPathInside(realWsRoot, realCandidate)) {
+      const canonical = path.resolve(workspace.rootDir, path.relative(realWsRoot, realCandidate));
+      const relFromWs = toPosix(path.relative(workspace.rootDir, canonical));
+      if (relFromWs && relFromWs.split('/').some((seg) => seg.startsWith('.'))) {
+        throw new Error(`SCSS import blocked: "${specifier}" targets a hidden path`);
+      }
+      const owner = findOwningProject(workspace, canonical);
+      if (owner && owner.runtime === 'node') {
+        throw new Error(
+          `SCSS import blocked: "${specifier}" targets Node-only workspace project "${owner.name}"`,
+        );
+      }
+    }
+  };
+
+  return {
+    rootDir: scssRootDir,
+    aliases,
+    allowedAliasRoots,
+    validateTarget,
+  };
 }

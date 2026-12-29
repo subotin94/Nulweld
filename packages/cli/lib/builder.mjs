@@ -9,7 +9,7 @@ import path from 'node:path';
 import { stripTypeScriptTypes } from 'node:module';
 import { gzipSync } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
-import { CLI_PACKAGES_DIR } from './constants.mjs';
+import { CLI_PACKAGES_DIR, KNOWN_FILE_EXTENSIONS } from './constants.mjs';
 import {
   assertSafeOutDir,
   filterShadowedPackageImports,
@@ -45,7 +45,13 @@ import { compileTsx, compileTs, collectTopLevelBindings } from '../tsx-compiler.
 import { compileScss } from '../scss-compiler.mjs';
 import { resolveNpmRequest } from '../npm-resolver.mjs';
 import { minifyCss, minifyJs } from './minify.mjs';
-import { hasWorkspaceConfig, isBrowserAccessibleLibFile, loadWorkspace, resolveWorkspaceLibSpecifier } from './workspace.mjs';
+import {
+  buildScssCompileOptions,
+  hasWorkspaceConfig,
+  isBrowserAccessibleLibFile,
+  loadWorkspace,
+  resolveWorkspaceLibSpecifier,
+} from './workspace.mjs';
 import {
   GLYPHS,
   createStyler,
@@ -254,8 +260,8 @@ function extractHtmlReferences(htmlSource) {
       continue;
     }
     const attrs = parseHtmlTagAttrs(tag.rawAttrs);
-    if (attrs.src) refs.push(attrs.src);
-    if (attrs.href) refs.push(attrs.href);
+    if (attrs.src) refs.push({ ref: attrs.src, isModuleImport: tag.name === 'script' });
+    if (attrs.href) refs.push({ ref: attrs.href, isModuleImport: false });
   }
   return refs;
 }
@@ -434,7 +440,7 @@ export async function compileServerProject({
       ? path.join(resolvedPackagesDir, 'web', 'index.js')
       : resolveWorkspacePackageFile(rootDir, 'core', 'index.js');
 
-  const { transformDecoratorsDetailed, hasCodeDecorator } = await import(pathToFileURL(compilerPath).href);
+  const { transformDecoratorsDetailed, needsDecoratorTransform } = await import(pathToFileURL(compilerPath).href);
 
   fs.rmSync(serverOutDir, { recursive: true, force: true });
   fs.mkdirSync(serverOutDir, { recursive: true });
@@ -487,30 +493,38 @@ export async function compileServerProject({
   }
 
   function resolveRelativeServerTarget(fromDiskPath, spec) {
-    const absRaw = path.resolve(path.dirname(fromDiskPath), spec);
+    const cleanSpec = typeof spec === 'string' ? spec.split(/[?#]/, 1)[0] : '';
+    const isTrailingSlash = cleanSpec.endsWith('/');
+    const absRaw = path.resolve(path.dirname(fromDiskPath), cleanSpec);
     const rawLower = absRaw.toLowerCase();
-    if (queuedDiskPaths.has(diskPathKey(absRaw))) return absRaw;
-    if (fs.existsSync(absRaw) && fs.statSync(absRaw).isFile()) return absRaw;
-    if (rawLower.endsWith('.scss') || rawLower.endsWith('.css')) return absRaw;
+    if (!isTrailingSlash) {
+      if (queuedDiskPaths.has(diskPathKey(absRaw))) return absRaw;
+      if (fs.existsSync(absRaw) && fs.statSync(absRaw).isFile()) return absRaw;
+      if (rawLower.endsWith('.scss') || rawLower.endsWith('.css')) return absRaw;
+    }
 
     const candidates = [];
-    if (rawLower.endsWith('.js')) {
+    if (!isTrailingSlash && rawLower.endsWith('.js')) {
       const stem = absRaw.slice(0, -3);
-      candidates.push(stem + '.ts', stem + '.tsx', stem + '.jsx');
-    } else if (rawLower.endsWith('.mjs')) {
+      candidates.push(stem + '.tsx', stem + '.ts', stem + '.jsx');
+    } else if (!isTrailingSlash && rawLower.endsWith('.mjs')) {
       const stem = absRaw.slice(0, -4);
       candidates.push(stem + '.mts', stem + '.ts');
     } else {
       const ext = path.extname(absRaw).toLowerCase();
-      if (!ext || !['.ts', '.tsx', '.mts', '.jsx', '.js', '.mjs', '.cjs', '.json'].includes(ext)) {
+      if (isTrailingSlash || !KNOWN_FILE_EXTENSIONS.has(ext)) {
+        if (!isTrailingSlash) {
+          candidates.push(
+            absRaw + '.tsx',
+            absRaw + '.ts',
+            absRaw + '.mts',
+            absRaw + '.js',
+            absRaw + '.mjs',
+          );
+        }
         candidates.push(
-          absRaw + '.ts',
-          absRaw + '.tsx',
-          absRaw + '.mts',
-          absRaw + '.js',
-          absRaw + '.mjs',
-          path.join(absRaw, 'index.ts'),
           path.join(absRaw, 'index.tsx'),
+          path.join(absRaw, 'index.ts'),
           path.join(absRaw, 'index.mts'),
           path.join(absRaw, 'index.js'),
           path.join(absRaw, 'index.mjs'),
@@ -636,11 +650,17 @@ export async function compileServerProject({
         ? computeModuleImportPath(diskPath, decoratorsRuntimePath)
         : '@nulweld/server/decorators';
       const isTs = ext === '.ts' || ext === '.mts';
-      decorated = hasCodeDecorator(raw);
+      const shouldTransform = needsDecoratorTransform(raw);
 
       let compiled;
-      if (decorated) {
+      if (shouldTransform) {
         const decResult = transformDecoratorsDetailed(raw, { filename: diskPath });
+        decorated = Boolean(
+          decResult.transformed ||
+            decResult.usesClassHelper ||
+            decResult.usesMemberHelper ||
+            decResult.usesParamHelper,
+        );
         compiled = isTs ? stripTsWithTransformFallback(decResult.code, diskPath) : decResult.code;
         if (decResult.usesClassHelper || decResult.usesMemberHelper || decResult.usesParamHelper) {
           const bindings = collectTopLevelBindings(compiled);
@@ -840,7 +860,15 @@ export async function buildProject({
     }
   }
   const workspaceLibImports = { ...(workspace?.browserLibImports || {}) };
-  const baseImports = { ...npmInfo.imports, ...workspaceLibImports, ...resolveImports };
+  const baseImports = Object.assign(
+    Object.create(null),
+    npmInfo.imports,
+    workspaceLibImports,
+    resolveImports,
+  );
+  const sortedBaseImportPrefixes = Object.entries(baseImports)
+    .filter(([key, target]) => key.endsWith('/') && typeof target === 'string')
+    .sort((a, b) => b[0].length - a[0].length);
 
   function webPathToDisk(webPath) {
     const clean = path.posix.normalize(webPath.startsWith('/') ? webPath : '/' + webPath);
@@ -877,11 +905,11 @@ export async function buildProject({
     if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('/')) {
       return resolveWebReference(fromWebPath, spec);
     }
-    if (baseImports[spec]) {
+    if (Object.hasOwn(baseImports, spec) && typeof baseImports[spec] === 'string') {
       return baseImports[spec];
     }
-    for (const [key, target] of Object.entries(baseImports)) {
-      if (key.endsWith('/') && spec.startsWith(key)) {
+    for (const [key, target] of sortedBaseImportPrefixes) {
+      if (spec.startsWith(key)) {
         return path.posix.normalize(target + spec.slice(key.length));
       }
     }
@@ -891,19 +919,40 @@ export async function buildProject({
   const assets = new Map();
   const queue = [];
 
-  function enqueueWebPath(webPath) {
+  function enqueueWebPath(webPath, { isModuleImport = false } = {}) {
     if (!webPath) return null;
     let normalized = path.posix.normalize(webPath.startsWith('/') ? webPath : '/' + webPath);
     let { disk: diskPath, root: mountRoot } = webPathToDisk(normalized);
 
-    if (!diskPath || !fs.existsSync(diskPath)) {
+    let isExistingDir = false;
+    if (diskPath && fs.existsSync(diskPath)) {
+      try {
+        isExistingDir = fs.statSync(diskPath).isDirectory();
+      } catch {
+        isExistingDir = false;
+      }
+    }
+
+    if (!diskPath || !fs.existsSync(diskPath) || (isModuleImport && isExistingDir)) {
+      const dirBase = normalized === '/' ? '' : (normalized.endsWith('/') ? normalized.slice(0, -1) : normalized);
+      const dirBaseExt = path.posix.extname(dirBase).toLowerCase();
       const candidates = [];
-      if (normalized.endsWith('.js')) {
+      if (!isExistingDir && normalized.endsWith('.js')) {
         candidates.push(normalized.slice(0, -3) + '.tsx', normalized.slice(0, -3) + '.ts');
-      } else if (normalized.endsWith('.css')) {
+      } else if (!isExistingDir && normalized.endsWith('.css')) {
         candidates.push(normalized.slice(0, -4) + '.scss');
-      } else if (!path.posix.extname(normalized)) {
-        candidates.push(normalized + '.tsx', normalized + '.ts', normalized + '.js', normalized + '.mjs');
+      } else if (!KNOWN_FILE_EXTENSIONS.has(dirBaseExt)) {
+        if (!normalized.endsWith('/')) {
+          candidates.push(dirBase + '.tsx', dirBase + '.ts', dirBase + '.js', dirBase + '.mjs');
+        }
+        if (isModuleImport) {
+          candidates.push(
+            `${dirBase}/index.tsx`,
+            `${dirBase}/index.ts`,
+            `${dirBase}/index.js`,
+            `${dirBase}/index.mjs`,
+          );
+        }
       }
       for (const cand of candidates) {
         const hit = webPathToDisk(cand);
@@ -911,6 +960,7 @@ export async function buildProject({
           normalized = cand;
           diskPath = hit.disk;
           mountRoot = hit.root;
+          isExistingDir = false;
           break;
         }
       }
@@ -919,6 +969,7 @@ export async function buildProject({
     if (!diskPath || !fs.existsSync(diskPath)) return null;
     const stat = fs.statSync(diskPath);
     if (stat.isDirectory()) {
+      if (isModuleImport) return null;
       for (const file of walkFiles(diskPath, new Set(['.git', 'node_modules']))) {
         const base = path.basename(file).toLowerCase();
         if (
@@ -955,7 +1006,20 @@ export async function buildProject({
         isText = true;
       } else if (ext === '.scss') {
         const raw = fs.readFileSync(diskPath, 'utf8');
-        const { css } = compileScss(raw, diskPath, { rootDir: mountRoot });
+        const scssOpts = buildScssCompileOptions({
+          filePath: diskPath,
+          mountRoot,
+          workspaceRoot: effectiveAppWsRoot,
+          workspace,
+          workspaceLoadFailed,
+          appDir,
+          libsDir,
+          packagesDir,
+          appVendorDir,
+          rootVendorDir,
+          imports: baseImports,
+        });
+        const { css } = compileScss(raw, diskPath, scssOpts);
         content = css;
         isText = true;
       } else if (['.js', '.mjs', '.css', '.html', '.htm', '.json', '.svg'].includes(ext)) {
@@ -1050,7 +1114,7 @@ export async function buildProject({
       for (const s of specs) {
         const depWeb = resolveImportSpecifierToWebPath(rec.webPath, s.specifier);
         if (depWeb) {
-          const depOut = enqueueWebPath(depWeb);
+          const depOut = enqueueWebPath(depWeb, { isModuleImport: true });
           if (depOut && assets.has(depOut)) {
             rec.deps.add(depOut);
             if (s.kind !== 'dynamic' && (depOut.endsWith('.js') || depOut.endsWith('.mjs'))) {
@@ -1077,10 +1141,10 @@ export async function buildProject({
         }
       }
     } else if (rec.ext === '.html' || rec.ext === '.htm') {
-      for (const ref of extractHtmlReferences(rec.content)) {
+      for (const { ref, isModuleImport } of extractHtmlReferences(rec.content)) {
         const depWeb = resolveWebReference(rec.webPath, ref, { allowBareRelative: true });
         if (depWeb) {
-          const depOut = enqueueWebPath(depWeb);
+          const depOut = enqueueWebPath(depWeb, { isModuleImport });
           if (depOut && assets.has(depOut)) {
             rec.deps.add(depOut);
           }
@@ -1096,7 +1160,7 @@ export async function buildProject({
         for (const s of extractImportSpecifiers(inlineBody)) {
           const depWeb = resolveImportSpecifierToWebPath(rec.webPath, s.specifier);
           if (depWeb) {
-            const depOut = enqueueWebPath(depWeb);
+            const depOut = enqueueWebPath(depWeb, { isModuleImport: true });
             if (depOut && assets.has(depOut)) {
               rec.deps.add(depOut);
               if (s.kind !== 'dynamic' && (depOut.endsWith('.js') || depOut.endsWith('.mjs'))) {
@@ -1158,6 +1222,28 @@ export async function buildProject({
     webPathToHashed.set(webPath, `${base}.${hash8}${ext}`);
   }
 
+  function lookupAssetWebPath(webPath, { isModuleImport = false } = {}) {
+    const norm = normalizeOutputWebPath(webPath);
+    if (webPathToHashed.has(norm)) return norm;
+    if (!isModuleImport) return null;
+    const dirBase = norm === '/' ? '' : (norm.endsWith('/') ? norm.slice(0, -1) : norm);
+    const baseExt = path.posix.extname(dirBase).toLowerCase();
+    if (!KNOWN_FILE_EXTENSIONS.has(baseExt)) {
+      if (!norm.endsWith('/')) {
+        if (webPathToHashed.has(dirBase + '.js')) return dirBase + '.js';
+        if (webPathToHashed.has(dirBase + '.mjs')) return dirBase + '.mjs';
+      }
+      if (webPathToHashed.has(dirBase + '/index.js')) return dirBase + '/index.js';
+      if (webPathToHashed.has(dirBase + '/index.mjs')) return dirBase + '/index.mjs';
+    }
+    return null;
+  }
+
+  function lookupHashedPath(webPath, opts) {
+    const assetKey = lookupAssetWebPath(webPath, opts);
+    return assetKey ? webPathToHashed.get(assetKey) : null;
+  }
+
   // Build rewritten production import map:
   // Always include nulweld.json entries; include referenced /__npm/* entries with hashed paths.
   // For trailing-slash prefix mappings (`@nulweld/styles/`, npm `pkg/`), ALSO emit exact hashed
@@ -1182,7 +1268,12 @@ export async function buildProject({
             }
             if (stem.endsWith('/index')) {
               const dirSub = stem.slice(0, -'/index'.length);
-              if (dirSub && !Object.prototype.hasOwnProperty.call(prodImports, `${prefixSpec}${dirSub}`)) {
+              if (
+                dirSub &&
+                !assets.has(`${prefixTarget}${dirSub}.js`) &&
+                !assets.has(`${prefixTarget}${dirSub}.mjs`) &&
+                !Object.prototype.hasOwnProperty.call(prodImports, `${prefixSpec}${dirSub}`)
+              ) {
                 prodImports[`${prefixSpec}${dirSub}`] = hashed;
               }
             }
@@ -1211,8 +1302,9 @@ export async function buildProject({
   for (const [spec, target] of Object.entries(npmInfo.imports)) {
     if (typeof target !== 'string' || target.endsWith('/')) continue;
     const norm = normalizeOutputWebPath(path.posix.normalize(target));
-    if (assets.has(norm)) {
-      prodImports[spec] = webPathToHashed.get(norm) || norm;
+    const hashed = lookupHashedPath(norm, { isModuleImport: true });
+    if (hashed) {
+      prodImports[spec] = hashed;
     }
   }
   // Emit workspace library imports referenced by this app (`libs/*`) with Merkle-hashed output paths
@@ -1229,8 +1321,9 @@ export async function buildProject({
   for (const [spec, target] of Object.entries(workspaceLibImports)) {
     if (typeof target !== 'string' || target.endsWith('/')) continue;
     const norm = normalizeOutputWebPath(path.posix.normalize(target));
-    if (assets.has(norm)) {
-      prodImports[spec] = webPathToHashed.get(norm) || norm;
+    const hashed = lookupHashedPath(norm, { isModuleImport: true });
+    if (hashed) {
+      prodImports[spec] = hashed;
     }
   }
   for (const [spec, target] of Object.entries(resolveImports)) {
@@ -1255,32 +1348,33 @@ export async function buildProject({
       throw new Error(`External import map URL "${target}" for "${spec}" is not allowed in production build.`);
     }
     const norm = normalizeOutputWebPath(path.posix.normalize(target));
-    prodImports[spec] = webPathToHashed.get(norm) || norm;
+    prodImports[spec] = lookupHashedPath(norm, { isModuleImport: true }) || norm;
   }
 
-  function lookupHashedPath(webPath) {
-    const norm = normalizeOutputWebPath(webPath);
-    if (webPathToHashed.has(norm)) return webPathToHashed.get(norm);
-    if (!path.posix.extname(norm)) {
-      if (webPathToHashed.has(norm + '.js')) return webPathToHashed.get(norm + '.js');
-      if (webPathToHashed.has(norm + '.mjs')) return webPathToHashed.get(norm + '.mjs');
-    }
-    return null;
-  }
-
-  function mapRef(fromWebPath, rawRef, { allowBareRelative = false } = {}) {
+  function mapRef(fromWebPath, rawRef, { allowBareRelative = false, isModuleImport = false } = {}) {
     if (!rawRef || /^(https?:|data:|mailto:|tel:|blob:|javascript:|vbscript:|\/\/|#)/i.test(rawRef)) return rawRef;
     const suffixMatch = rawRef.match(/([?#].*)$/);
     const suffix = suffixMatch ? suffixMatch[1] : '';
     const cleanRef = suffix ? rawRef.slice(0, -suffix.length) : rawRef;
     const isExplicitRelative = cleanRef.startsWith('./') || cleanRef.startsWith('../');
     const isRootRelative = cleanRef.startsWith('/');
-    if (!isExplicitRelative && !isRootRelative && !allowBareRelative) {
-      return rawRef;
+    if (!isExplicitRelative && !isRootRelative) {
+      if (isModuleImport && cleanRef.endsWith('/')) {
+        const resolvedBare = resolveImportSpecifierToWebPath(fromWebPath, cleanRef);
+        if (resolvedBare) {
+          const hashedBare = lookupHashedPath(resolvedBare, { isModuleImport: true });
+          if (hashedBare) {
+            return hashedBare + suffix;
+          }
+        }
+      }
+      if (!allowBareRelative) {
+        return rawRef;
+      }
     }
     const resolved = resolveWebReference(fromWebPath, cleanRef, { allowBareRelative });
     if (!resolved) return rawRef;
-    const hashed = lookupHashedPath(resolved);
+    const hashed = lookupHashedPath(resolved, { isModuleImport });
     if (!hashed) return rawRef;
     if (isRootRelative) {
       return hashed + suffix;
@@ -1321,7 +1415,10 @@ export async function buildProject({
       const attrs = parseHtmlTagAttrs(tag.rawAttrs);
       if (attrs.type && attrs.type.toLowerCase() === 'module' && attrs.src) {
         const resolved = resolveWebReference(htmlRec.webPath, attrs.src, { allowBareRelative: true });
-        if (resolved) visitJs(normalizeOutputWebPath(resolved));
+        if (resolved) {
+          const entryKey = lookupAssetWebPath(resolved, { isModuleImport: true });
+          if (entryKey) visitJs(entryKey);
+        }
       }
     }
     for (const dep of htmlRec.staticJsDeps) {
@@ -1339,7 +1436,7 @@ export async function buildProject({
     let outputData = rec.content;
 
     if (rec.ext === '.js' || rec.ext === '.mjs') {
-      outputData = rewriteImportSpecifiers(outputData, (spec) => mapRef(webPath, spec));
+      outputData = rewriteImportSpecifiers(outputData, (spec) => mapRef(webPath, spec, { isModuleImport: true }));
       const assetToks = extractAssetStringTokens(outputData);
       const reps = [];
       for (const tok of assetToks) {
@@ -1357,7 +1454,9 @@ export async function buildProject({
         outputData = minifyJs(outputData);
       }
     } else if (rec.ext === '.css') {
-      outputData = rewriteCssUrls(outputData, (ref) => mapRef(webPath, ref, { allowBareRelative: true }));
+      outputData = rewriteCssUrls(outputData, (ref) =>
+        mapRef(webPath, ref, { allowBareRelative: true, isModuleImport: false }),
+      );
       if (minify) {
         outputData = minifyCss(outputData);
       }
@@ -1370,7 +1469,7 @@ export async function buildProject({
         if (String(attrs.type || '').trim().toLowerCase() !== 'module' || attrs.src) continue;
         const body = outputData.slice(tag.bodyStart, tag.bodyEnd);
         if (!body.trim()) continue;
-        const rewritten = rewriteImportSpecifiers(body, (spec) => mapRef(webPath, spec));
+        const rewritten = rewriteImportSpecifiers(body, (spec) => mapRef(webPath, spec, { isModuleImport: true }));
         if (rewritten !== body) {
           inlineReps.push({ start: tag.bodyStart, end: tag.bodyEnd, replacement: rewritten });
         }
@@ -1410,7 +1509,8 @@ export async function buildProject({
           } else {
             continue;
           }
-          const mapped = mapRef(webPath, rawVal, { allowBareRelative: true });
+          const isScriptSrc = tag.name === 'script' && attrName === 'src';
+          const mapped = mapRef(webPath, rawVal, { allowBareRelative: true, isModuleImport: isScriptSrc });
           if (mapped !== rawVal) {
             attrReps.push({
               start: tag.attrsStart + valStart,
@@ -1442,7 +1542,7 @@ export async function buildProject({
           if (isExternalImportMapUrl(v)) {
             throw new Error(`External import map URL "${v}" for "${k}" is not allowed in production build.`);
           }
-          out[k] = typeof v === 'string' && !v.endsWith('/') ? mapRef(webPath, v) : v;
+          out[k] = typeof v === 'string' && !v.endsWith('/') ? mapRef(webPath, v, { isModuleImport: true }) : v;
         }
         return out;
       };

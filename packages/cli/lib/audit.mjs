@@ -22,6 +22,7 @@ import {
   extractBoundDynamicImportSpecifiers,
   extractImportSpecifiers,
   extractRequireSpecifiers,
+  extractStyleReferences,
   stripStyleCommentsPreserveStringsAndUrls,
   tokenizeJS,
 } from './lexer.mjs';
@@ -1196,10 +1197,14 @@ function auditStylesheetFile(source, relPath, violations, enforceTokensOverride 
   const posix = toPosix(relPath);
   const cleaned = stripStyleCommentsPreserveStringsAndUrls(source);
 
-  const importRe = /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^'")\s][^)]*))\s*\)|"([^"]*)"|'([^']*)')/gi;
-  let m;
-  while ((m = importRe.exec(cleaned)) !== null) {
-    const ref = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? '').trim();
+  const importRefs = extractStyleReferences(cleaned, {
+    includeUseForward: false,
+    includeImport: true,
+    includeUrls: false,
+    alreadyCleaned: true,
+  });
+  for (const item of importRefs) {
+    const ref = item.specifier;
     if (isExternalOrSchemeUrl(ref)) {
       violations.push({
         type: 'external_cdn_asset',
@@ -1210,6 +1215,7 @@ function auditStylesheetFile(source, relPath, violations, enforceTokensOverride 
     }
   }
 
+  let m;
   const urlRe = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^'")\s][^)]*))\s*\)/gi;
   while ((m = urlRe.exec(cleaned)) !== null) {
     const ref = (m[1] ?? m[2] ?? m[3] ?? '').trim();

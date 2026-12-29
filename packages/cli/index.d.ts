@@ -120,6 +120,7 @@ export interface DevServerHandle {
   hasActiveErrors(): boolean;
   getClientCount(): number;
   getScssDepMap(): Map<string, Set<string>>;
+  getEffectiveResolveImports(): Record<string, string>;
   webPathForDiskFile(absPath: string): string | null;
   recordScssDeps(entryAbs: string, deps: string[]): void;
   invalidateFile(absPath: string): void;

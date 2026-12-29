@@ -18,6 +18,7 @@ import { pathToFileURL } from 'node:url';
 import {
   CLI_PACKAGES_DIR,
   FULLSTACK_PROXY_PREFIXES,
+  KNOWN_FILE_EXTENSIONS,
   MIME_TYPES,
   SECURITY_HEADERS,
   SERVER_WATCH_EXTENSIONS,
@@ -36,6 +37,7 @@ import {
   parsePortOption,
   readNulweldConfig,
   resolveOfficialPackageAsset,
+  resolveSafePath,
   resolveWorkspacePackageFile,
   sha256Hex,
   shouldIgnoreWatchPath,
@@ -44,8 +46,14 @@ import {
   findWorkspaceRoot,
   walkFiles,
 } from './utils.mjs';
+import { rewriteImportSpecifiers } from './lexer.mjs';
 import { transformDevHtml } from './html.mjs';
-import { findOwningProject, isBrowserAccessibleLibFile, loadWorkspace } from './workspace.mjs';
+import {
+  buildScssCompileOptions,
+  findOwningProject,
+  isBrowserAccessibleLibFile,
+  loadWorkspace,
+} from './workspace.mjs';
 import { buildProjectGraph, updateProjectGraphForFiles } from './graph.mjs';
 import {
   GLYPHS,
@@ -1628,6 +1636,7 @@ export function createWorkspaceWatcher({
     Number.isFinite(maxWaitMs) && maxWaitMs > 0 ? maxWaitMs : Math.max(effectiveDebounceMs * 4, 150);
 
   let workspace = null;
+  let workspaceLoadFailed = false;
   let graph = null;
   let closed = false;
   let debounceTimer = null;
@@ -1650,6 +1659,7 @@ export function createWorkspaceWatcher({
     try {
       const ws = loadWorkspace(rootDir, { rootDir });
       workspace = ws;
+      workspaceLoadFailed = false;
       graph = ws?.isWorkspace ? buildProjectGraph(ws) : null;
       for (const fe of frontends) {
         fe.refreshWorkspace?.(workspace);
@@ -1658,6 +1668,7 @@ export function createWorkspaceWatcher({
         onGraphRefresh({ workspace, graph });
       }
     } catch {
+      workspaceLoadFailed = true;
       // Keep previous graph if JSON is temporarily mid-write
     }
     return { workspace, graph };
@@ -1733,6 +1744,35 @@ export function createWorkspaceWatcher({
     }
   }
 
+  function resolveScssOptionsForFile(filePath, candidateFrontends = frontends) {
+    const mountRoot = resolveCompileRootForFile(filePath, candidateFrontends);
+    const realFile = safeRealpathOrResolved(filePath);
+    const matchingFe =
+      candidateFrontends.find(
+        (fe) =>
+          isPathInsideOrReal(fe?.appDir, filePath, realFile) ||
+          isPathInsideOrReal(fe?.libsDir, filePath, realFile) ||
+          isPathInsideOrReal(fe?.packagesDir, filePath, realFile),
+      ) || candidateFrontends[0] || null;
+    const imports =
+      typeof matchingFe?.getEffectiveResolveImports === 'function'
+        ? matchingFe.getEffectiveResolveImports()
+        : workspace?.baseImports || null;
+    return buildScssCompileOptions({
+      filePath,
+      mountRoot,
+      workspaceRoot: rootDir,
+      workspace,
+      workspaceLoadFailed,
+      appDir: matchingFe?.appDir || null,
+      libsDir: matchingFe?.libsDir || workspace?.libsDir || null,
+      packagesDir: matchingFe?.packagesDir || workspace?.packagesDir || null,
+      appVendorDir: matchingFe?.appDir ? path.join(matchingFe.appDir, 'vendor') : null,
+      rootVendorDir: path.join(rootDir, 'vendor'),
+      imports,
+    });
+  }
+
   function primeScssDependencyMap() {
     for (const fe of frontends) {
       if (!fe?.appDir || !fs.existsSync(fe.appDir)) continue;
@@ -1743,7 +1783,8 @@ export function createWorkspaceWatcher({
           const stBefore = statBigIntSafe(file);
           if (!stBefore || !stBefore.isFile()) continue;
           const src = fs.readFileSync(file, 'utf8');
-          let { css, dependencies } = compileScss(src, file, { rootDir: fe.appDir });
+          const scssOpts = resolveScssOptionsForFile(file, [fe]);
+          let { css, dependencies } = compileScss(src, file, scssOpts);
           let stAfter = statBigIntSafe(file);
           let depsAfter = snapshotScssDeps(dependencies);
           recordScssDependencies(file, dependencies);
@@ -1757,7 +1798,7 @@ export function createWorkspaceWatcher({
             const stBefore2 = stAfter;
             const depsBefore2 = depsAfter;
             const src2 = fs.readFileSync(file, 'utf8');
-            const res2 = compileScss(src2, file, { rootDir: fe.appDir });
+            const res2 = compileScss(src2, file, scssOpts);
             const stAfter2 = statBigIntSafe(file);
             const depsAfter2 = snapshotScssDeps(res2.dependencies);
             recordScssDependencies(file, res2.dependencies);
@@ -1867,6 +1908,38 @@ export function createWorkspaceWatcher({
           }
         }
       }
+
+      // Cross-workspace SCSS partial dependency propagation (covers shared workspace partials
+      // imported via relative paths or aliases even when not reflected in static project graph)
+      if (path.extname(absFile).toLowerCase() === '.scss') {
+        const lookupKeys = new Set([
+          normalizePathKey(absFile),
+          normalizePathKey(safeRealpathOrResolved(absFile)),
+          normalizePathKey(toLogicalWorkspacePath(absFile)),
+        ]);
+        const dependentEntries = new Set();
+        for (const key of lookupKeys) {
+          const mapped = scssPartialMap.get(key);
+          if (mapped) {
+            for (const entryAbs of mapped) dependentEntries.add(entryAbs);
+          }
+          for (const fe of frontends) {
+            const feMap = typeof fe.getScssDepMap === 'function' ? fe.getScssDepMap() : null;
+            const feMapped = feMap?.get(key);
+            if (feMapped) {
+              for (const entryAbs of feMapped) dependentEntries.add(entryAbs);
+            }
+          }
+        }
+        for (const entryAbs of dependentEntries) {
+          const realEntryAbs = safeRealpathOrResolved(entryAbs);
+          for (const fe of frontends) {
+            if (fe.appDir && isPathInsideOrReal(fe.appDir, entryAbs, realEntryAbs)) {
+              affectedFrontendSet.add(fe);
+            }
+          }
+        }
+      }
     }
 
     if (isGlobalConfig && absFiles.some((f) => path.basename(f).toLowerCase() === 'nulweld.json')) {
@@ -1915,9 +1988,6 @@ export function createWorkspaceWatcher({
   function findScssEntriesForFile(absFile, affectedFrontends) {
     const ext = path.extname(absFile).toLowerCase();
     if (ext !== '.scss') return [];
-    if (!isScssPartialPath(absFile)) {
-      return [toLogicalWorkspacePath(absFile)];
-    }
     const entries = new Map(); // normRealKey -> logicalEntryPath
     const addEntry = (e) => {
       if (!e || !fs.existsSync(e)) return;
@@ -1938,7 +2008,7 @@ export function createWorkspaceWatcher({
         for (const e of mapped) addEntry(e);
       }
     }
-    // Check live per-frontend maps too
+    // Check live per-frontend maps too (for both `_partial.scss` and non-underscore `.scss` modules)
     for (const fe of affectedFrontends) {
       const feMap = typeof fe.getScssDepMap === 'function' ? fe.getScssDepMap() : null;
       if (!feMap) continue;
@@ -1949,17 +2019,25 @@ export function createWorkspaceWatcher({
         }
       }
     }
-    // Fallback: compile top-level .scss files in owning frontend appDir
-    if (entries.size === 0) {
-      const realAbsFile = safeRealpathOrResolved(absFile);
+    const isPartial = isScssPartialPath(absFile);
+    const realAbsFile = safeRealpathOrResolved(absFile);
+    const inAnyAffectedAppDir = affectedFrontends.some(
+      (fe) => fe?.appDir && isPathInsideOrReal(fe.appDir, absFile, realAbsFile),
+    );
+    // Fallback: when dep-maps have no recorded entries (e.g. a libs/ partial started broken before
+    // primeScssDependencyMap succeeded), scan top-level `.scss` entries in every affected frontend.
+    if (entries.size === 0 && (isPartial || !inAnyAffectedAppDir)) {
       for (const fe of affectedFrontends) {
-        if (!fe.appDir || !isPathInsideOrReal(fe.appDir, absFile, realAbsFile)) continue;
+        if (!fe?.appDir || !fs.existsSync(fe.appDir)) continue;
         for (const f of walkFiles(fe.appDir, new Set(['.git', 'node_modules', 'dist', '.nulweld']))) {
           if (path.extname(f).toLowerCase() === '.scss' && !isScssPartialPath(f)) {
             addEntry(f);
           }
         }
       }
+    }
+    if (!isPartial) {
+      addEntry(toLogicalWorkspacePath(absFile));
     }
     return [...entries.values()];
   }
@@ -2068,7 +2146,7 @@ export function createWorkspaceWatcher({
         const entries = findScssEntriesForFile(absFile, affectedFrontends);
         for (const entryPath of entries) {
           if (closed) break;
-          const compileRoot = resolveCompileRootForFile(entryPath, affectedFrontends);
+          const scssOpts = resolveScssOptionsForFile(entryPath, affectedFrontends);
           try {
             const entryKey = normalizePathKey(entryPath);
             const entryRealKey = normalizePathKey(safeRealpathOrResolved(entryPath));
@@ -2084,9 +2162,10 @@ export function createWorkspaceWatcher({
                 }
               }
             }
-            if (isScssPartialPath(absFile) && stat && stat.isFile()) {
+            const absRealKey = normalizePathKey(safeRealpathOrResolved(absFile));
+            if (absRealKey !== entryRealKey && stat && stat.isFile()) {
               const pReal = safeRealpathOrResolved(absFile);
-              knownDepsBefore.set(normalizePathKey(pReal), {
+              knownDepsBefore.set(absRealKey, {
                 path: pReal,
                 mtimeNs: stat.mtimeNs,
                 size: stat.size,
@@ -2099,12 +2178,19 @@ export function createWorkspaceWatcher({
                 ? { ok: true, missing: false, content: preEntry.content, stat: preEntry.stat }
                 : await readFileForValidation(entryPath, 4, { retryTransientEmpty: true });
             if (readRes.missing) continue;
-            let { css, dependencies } = compileScss(readRes.content, entryPath, { rootDir: compileRoot });
+            let { css, dependencies } = compileScss(readRes.content, entryPath, scssOpts);
             let stAfter = statBigIntSafe(entryPath);
             let depsAfter = snapshotScssDeps(dependencies);
             recordScssDependencies(entryPath, dependencies);
             validatedRelFiles.add(relDisplay);
             validatedRelFiles.add(toPosix(path.relative(rootDir, entryPath)));
+            if (Array.isArray(dependencies)) {
+              for (const dep of dependencies) {
+                if (dep) {
+                  validatedRelFiles.add(toPosix(path.relative(rootDir, toLogicalWorkspacePath(dep))));
+                }
+              }
+            }
 
             let canPrime = Boolean(readRes.stat && statsMatch(readRes.stat, stAfter) && allScssDepsExist(depsAfter));
             let hasUnknownDep = false;
@@ -2128,7 +2214,7 @@ export function createWorkspaceWatcher({
               const depsBefore2 = depsAfter;
               const readRes2 = await readFileForValidation(entryPath, 2, { retryTransientEmpty: true });
               if (!readRes2.missing && readRes2.stat && statsMatch(stBefore2, readRes2.stat)) {
-                const res2 = compileScss(readRes2.content, entryPath, { rootDir: compileRoot });
+                const res2 = compileScss(readRes2.content, entryPath, scssOpts);
                 const stAfter2 = statBigIntSafe(entryPath);
                 const depsAfter2 = snapshotScssDeps(res2.dependencies);
                 recordScssDependencies(entryPath, res2.dependencies);
@@ -2166,7 +2252,10 @@ export function createWorkspaceWatcher({
             for (const fe of affectedFrontends) {
               fe.invalidateFile?.(entryPath);
             }
-            const fallbackFile = isScssPartialPath(absFile) ? absFile : entryPath;
+            const fallbackFile =
+              normalizePathKey(safeRealpathOrResolved(absFile)) !== normalizePathKey(safeRealpathOrResolved(entryPath))
+                ? absFile
+                : entryPath;
             const fallbackDisplay = toPosix(path.relative(rootDir, fallbackFile));
             const frame = log.codeFrame(err, {
               filePath: fallbackFile,
@@ -2340,9 +2429,9 @@ export function createWorkspaceWatcher({
     });
     if (closed || absFiles.length === 0) return;
 
-    // Invalidate frontend compile/static caches for changed files (and any SCSS entries using a changed partial)
+    // Invalidate frontend compile/static caches for changed files (and any SCSS entries depending on a changed `.scss` file)
     for (const absFile of absFiles) {
-      const scssEntries = path.extname(absFile).toLowerCase() === '.scss' && isScssPartialPath(absFile)
+      const scssEntries = path.extname(absFile).toLowerCase() === '.scss'
         ? findScssEntriesForFile(absFile, frontends)
         : [];
       for (const fe of frontends) {
@@ -2354,9 +2443,14 @@ export function createWorkspaceWatcher({
     }
 
     // Full manifest reload ONLY when nulweld.json / project.json / package.json changes;
+    // refresh workspace lib barrel import maps when files inside `workspace.libsDir` change;
     // otherwise incrementally update ONLY the edited file(s) in the dependency graph (< 2ms vs ~1,500ms).
     const hasManifestChange = absFiles.some((f) =>
       FULL_REGRAPH_MANIFEST_NAMES.has(path.basename(f).toLowerCase()),
+    );
+    const hasLibsChange = Boolean(
+      workspace?.libsDir &&
+        absFiles.some((f) => isPathInsideOrReal(workspace.libsDir, f, safeRealpathOrResolved(f))),
     );
     const hasCodeOrAssetChange = absFiles.some((f) =>
       CODE_OR_ASSET_REGRAPH_EXTS.has(path.extname(f).toLowerCase()),
@@ -2366,18 +2460,34 @@ export function createWorkspaceWatcher({
     if (workspace?.isWorkspace) {
       if (hasManifestChange || !graph) {
         refreshGraph();
-      } else if (hasCodeOrAssetChange) {
-        try {
-          const upd = updateProjectGraphForFiles(workspace, graph, absFiles, {
-            sourceByFile,
-            transformedJsxByFile,
-          });
-          graph = upd.graph;
-          if (upd.edgesChanged && typeof onGraphRefresh === 'function') {
-            onGraphRefresh({ workspace, graph });
+      } else {
+        if (hasLibsChange) {
+          try {
+            const freshWs = loadWorkspace(rootDir, { rootDir });
+            workspace = freshWs;
+            workspaceLoadFailed = false;
+            for (const fe of frontends) {
+              fe.refreshWorkspace?.(workspace);
+            }
+          } catch {
+            for (const fe of frontends) {
+              fe.refreshWorkspace?.();
+            }
           }
-        } catch {
-          refreshGraph();
+        }
+        if (hasCodeOrAssetChange) {
+          try {
+            const upd = updateProjectGraphForFiles(workspace, graph, absFiles, {
+              sourceByFile,
+              transformedJsxByFile,
+            });
+            graph = upd.graph;
+            if (upd.edgesChanged && typeof onGraphRefresh === 'function') {
+              onGraphRefresh({ workspace, graph });
+            }
+          } catch {
+            refreshGraph();
+          }
         }
       }
     }
@@ -2845,6 +2955,52 @@ export async function startDevServer({
   const appCfgPath = path.join(appDir, 'nulweld.json');
   let cachedWsStamp = null;
   let cachedConfigState = null; // { stamp: string, result: { path, config } }
+  let workspaceVersion = 0;
+
+  const LIB_STAMP_IGNORE_DIRS = new Set([
+    '.git', 'node_modules', 'dist', '.nulweld', 'coverage', '.verify-dist', '.verify-vendor',
+  ]);
+  const LIB_BARREL_STAMP_EXTS = new Set(['.tsx', '.ts', '.js', '.mjs']);
+
+  function computeLibStructureStamp(projRootDir, maxDepth = 4) {
+    const items = [];
+    function scan(dir, depth) {
+      if (depth > maxDepth) return;
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (LIB_STAMP_IGNORE_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
+        const childPath = path.join(dir, entry.name);
+        let isDir = entry.isDirectory();
+        let isFile = entry.isFile();
+        if (entry.isSymbolicLink()) {
+          try {
+            const st = fs.statSync(childPath);
+            isDir = st.isDirectory();
+            isFile = st.isFile();
+          } catch {
+            continue;
+          }
+        }
+        if (isDir) {
+          items.push(`d:${depth}:${entry.name}`);
+          scan(childPath, depth + 1);
+        } else if (isFile) {
+          const ext = path.extname(entry.name).toLowerCase();
+          if (LIB_BARREL_STAMP_EXTS.has(ext)) {
+            items.push(`f:${depth}:${entry.name}`);
+          }
+        }
+      }
+    }
+    scan(projRootDir, 1);
+    return items.join(',');
+  }
 
   function computeWorkspaceManifestStamp(ws) {
     const parts = [];
@@ -2859,6 +3015,9 @@ export async function startDevServer({
       addStat('pkgs', ws.packagesDir);
       for (const proj of ws.projectList || []) {
         addStat(proj.name, proj.manifestPath);
+        if (proj.isWorkspaceLib) {
+          parts.push(`libtree:${proj.name}:${computeLibStructureStamp(proj.rootDir)}`);
+        }
       }
     }
     return parts.join('|');
@@ -2870,6 +3029,7 @@ export async function startDevServer({
 
   function refreshWorkspace(nextWs = null) {
     cachedConfigState = null;
+    workspaceVersion++;
     if (nextWs) {
       workspace = nextWs;
       workspaceLoadFailed = false;
@@ -2892,10 +3052,12 @@ export async function startDevServer({
       const fresh = loadWorkspace(appDir, { rootDir });
       workspace = fresh;
       workspaceLoadFailed = false;
+      workspaceVersion++;
       cachedWsStamp = fresh?.isWorkspace ? computeWorkspaceManifestStamp(fresh) : null;
       return { workspace: fresh, failed: false };
     } catch {
       workspaceLoadFailed = true;
+      workspaceVersion++;
       cachedWsStamp = null;
       return { workspace: null, failed: true };
     }
@@ -2958,6 +3120,8 @@ export async function startDevServer({
     }
   }
 
+  const BARREL_PROBE_EXTS = ['.tsx', '.ts', '.js', '.mjs'];
+
   function getValidCompileCacheEntry(normKey, stat, expectedKind) {
     const entry = compileCache.get(normKey);
     if (!entry || entry.kind !== expectedKind || entry.mtimeNs !== stat.mtimeNs || entry.size !== stat.size) {
@@ -2970,6 +3134,40 @@ export async function startDevServer({
           compileCache.delete(normKey);
           return null;
         }
+      }
+    }
+    if (Array.isArray(entry.barrelChecks) && entry.barrelChecks.length > 0) {
+      for (const chk of entry.barrelChecks) {
+        if (!fs.existsSync(chk.barrelPath)) {
+          compileCache.delete(normKey);
+          return null;
+        }
+        if (!chk.isTrailingSlash) {
+          for (const ext of BARREL_PROBE_EXTS) {
+            if (fs.existsSync(chk.siblingBase + ext)) {
+              compileCache.delete(normKey);
+              return null;
+            }
+          }
+        }
+        const chosenIdx = BARREL_PROBE_EXTS.indexOf(chk.chosenExt);
+        for (let k = 0; k < chosenIdx; k++) {
+          if (fs.existsSync(path.join(chk.dirPath, 'index' + BARREL_PROBE_EXTS[k]))) {
+            compileCache.delete(normKey);
+            return null;
+          }
+        }
+      }
+    }
+    if (entry.usedBareImports) {
+      getWorkspaceState();
+      getCachedNulweldConfig();
+      if (
+        entry.workspaceVersion !== workspaceVersion ||
+        entry.configStamp !== (cachedConfigState?.stamp || null)
+      ) {
+        compileCache.delete(normKey);
+        return null;
       }
     }
     // LRU touch
@@ -3025,9 +3223,22 @@ export async function startDevServer({
         return false;
       }
     }
+    let finalCode = code;
+    let barrelChecks = [];
+    let usedBareImports = false;
+    let primedWsVersion = workspaceVersion;
+    let primedConfigStamp = cachedConfigState?.stamp || null;
+    if (kind === 'tsx' || kind === 'ts') {
+      const rw = rewriteDevBarrelSpecifiers(code, logicalEntry);
+      finalCode = rw.code;
+      barrelChecks = rw.barrelChecks;
+      usedBareImports = rw.usedBareImports;
+      primedWsVersion = rw.workspaceVersion;
+      primedConfigStamp = rw.configStamp;
+    }
     const ext = path.extname(realFile).toLowerCase();
     const contentType = MIME_TYPES[ext] || (kind === 'scss' ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8');
-    const buf = Buffer.from(code, 'utf8');
+    const buf = Buffer.from(finalCode, 'utf8');
     const etag = makeWeakEtag(buf);
     setCompileCacheEntry(normReal, {
       kind,
@@ -3037,6 +3248,10 @@ export async function startDevServer({
       etag,
       contentType,
       deps,
+      barrelChecks,
+      usedBareImports,
+      workspaceVersion: primedWsVersion,
+      configStamp: primedConfigStamp,
     });
     return true;
   }
@@ -3338,20 +3553,249 @@ export async function startDevServer({
     }
     if (fs.existsSync(safe)) {
       let stat;
+      let realRoot;
+      let realFile;
       try {
         stat = fs.statSync(safe);
+        realRoot = fs.realpathSync(path.resolve(mountRoot));
+        realFile = fs.realpathSync(safe);
       } catch {
         return { status: 'missing', path: null };
       }
+      if (!isPathInside(realRoot, realFile) || isBlockedDevFilePath(realRoot, realFile)) {
+        return { status: 'forbidden', path: null };
+      }
       if (stat.isFile()) {
-        const checkLibs = isLibsMount || (libsDir && isPathInside(libsDir, safe));
-        if (checkLibs && !isLibsRequestAllowed(safe, wsState || getWorkspaceState())) {
-          return { status: 'forbidden', path: null };
+        const activeWsState = wsState || getWorkspaceState();
+        if (isLibsMount) {
+          if (!isLibsRequestAllowed(safe, activeWsState)) {
+            return { status: 'forbidden', path: null };
+          }
+        } else if (libsDir) {
+          const realLibsDir = safeRealpathOrResolved(libsDir);
+          const inLogicalLibs = isPathInside(libsDir, safe);
+          const inRealLibs = isPathInside(realLibsDir, realFile);
+          if (inLogicalLibs || inRealLibs) {
+            const candidateForLibsCheck = inLogicalLibs
+              ? safe
+              : path.resolve(libsDir, path.relative(realLibsDir, realFile));
+            if (!isLibsRequestAllowed(candidateForLibsCheck, activeWsState)) {
+              return { status: 'forbidden', path: null };
+            }
+          }
         }
         return { status: 'ok', path: safe };
       }
     }
     return { status: 'missing', path: null };
+  }
+
+  function resolveDevDiskMountForWebPath(webPath) {
+    const clean = path.posix.normalize(webPath.startsWith('/') ? webPath : '/' + webPath);
+    if (clean.startsWith('/__npm/')) return null;
+    if (clean.startsWith('/packages/')) {
+      const hit = resolveOfficialPackageAsset(packagesDir, clean.slice('/packages'.length), {
+        npmBaseDir: npmInfo.npmBaseDir,
+        packageDirs: npmInfo.packageDirs,
+      });
+      return hit.blocked || !hit.disk ? null : { disk: hit.disk, root: hit.root, isLibsMount: false };
+    }
+    if (clean.startsWith('/libs/')) {
+      const disk = resolveSafePath(libsDir, clean.slice('/libs'.length));
+      return disk ? { disk, root: libsDir, isLibsMount: true } : null;
+    }
+    if (clean.startsWith('/vendor/')) {
+      const sub = clean.slice('/vendor'.length);
+      const fromApp = resolveSafePath(appVendorDir, sub);
+      if (fromApp && fs.existsSync(fromApp)) {
+        return { disk: fromApp, root: appVendorDir, isLibsMount: false };
+      }
+      const fromRoot = resolveSafePath(rootVendorDir, sub);
+      return fromRoot ? { disk: fromRoot, root: rootVendorDir, isLibsMount: false } : null;
+    }
+    const disk = resolveSafePath(appDir, clean);
+    return disk ? { disk, root: appDir, isLibsMount: false } : null;
+  }
+
+  function rewriteDevBarrelSpecifiers(code, logicalFile) {
+    const currentWsVersion = workspaceVersion;
+    const currentConfigStamp = cachedConfigState?.stamp || null;
+    if (!code || (!code.includes('import') && !code.includes('export'))) {
+      return {
+        code,
+        barrelChecks: [],
+        usedBareImports: false,
+        workspaceVersion: currentWsVersion,
+        configStamp: currentConfigStamp,
+      };
+    }
+    const fromWebPath = webPathForDiskFile(logicalFile);
+    if (!fromWebPath) {
+      return {
+        code,
+        barrelChecks: [],
+        usedBareImports: false,
+        workspaceVersion: currentWsVersion,
+        configStamp: currentConfigStamp,
+      };
+    }
+
+    const fromWebDir = path.posix.dirname(fromWebPath);
+    const barrelChecks = [];
+    let usedBareImports = false;
+    let lazyWsState = null;
+    let lazyEffectiveImports = null;
+    let lazySortedPrefixes = null;
+    let finalWsVersion = currentWsVersion;
+    let finalConfigStamp = currentConfigStamp;
+
+    const getLazyWsState = () => {
+      if (!lazyWsState) lazyWsState = getWorkspaceState();
+      return lazyWsState;
+    };
+
+    const getLazyImports = () => {
+      if (!lazyEffectiveImports) {
+        lazyEffectiveImports = getEffectiveResolveImports();
+        finalWsVersion = workspaceVersion;
+        finalConfigStamp = cachedConfigState?.stamp || null;
+        lazySortedPrefixes = Object.entries(lazyEffectiveImports)
+          .filter(([k, v]) => k.endsWith('/') && typeof v === 'string')
+          .sort((a, b) => b[0].length - a[0].length);
+      }
+      return { imports: lazyEffectiveImports, prefixes: lazySortedPrefixes };
+    };
+
+    const tryResolveDirectoryBarrel = (targetWeb, isTrailingSlash) => {
+      const dirBase =
+        targetWeb === '/' ? '' : (targetWeb.endsWith('/') ? targetWeb.slice(0, -1) : targetWeb);
+      const baseExt = path.posix.extname(dirBase).toLowerCase();
+      if (KNOWN_FILE_EXTENSIONS.has(baseExt)) return null;
+
+      const mount = resolveDevDiskMountForWebPath(targetWeb);
+      if (!mount || !mount.disk) return null;
+      const wsState = mount.isLibsMount ? getLazyWsState() : null;
+      const fbOpts = { isLibsMount: mount.isLibsMount, wsState };
+
+      if (!isTrailingSlash) {
+        const directCheck = validateFallbackCandidate(mount.root, mount.disk, fbOpts);
+        if (directCheck.status === 'ok' || directCheck.status === 'forbidden') return null;
+        for (const ext of BARREL_PROBE_EXTS) {
+          const sibCheck = validateFallbackCandidate(mount.root, mount.disk + ext, fbOpts);
+          if (sibCheck.status === 'ok' || sibCheck.status === 'forbidden') return null;
+        }
+      }
+
+      let isDir = false;
+      try {
+        isDir = fs.existsSync(mount.disk) && fs.statSync(mount.disk).isDirectory();
+      } catch {
+        isDir = false;
+      }
+      if (!isDir) return null;
+
+      for (const ext of BARREL_PROBE_EXTS) {
+        const idxCheck = validateFallbackCandidate(mount.root, path.join(mount.disk, 'index' + ext), fbOpts);
+        if (idxCheck.status === 'forbidden') return null;
+        if (idxCheck.status === 'ok') {
+          const canonicalWeb = webPathForDiskFile(idxCheck.path);
+          if (!canonicalWeb) return null;
+          return {
+            canonicalWeb,
+            barrelPath: idxCheck.path,
+            dirPath: mount.disk,
+            siblingBase: mount.disk,
+            isTrailingSlash,
+            chosenExt: ext,
+          };
+        }
+      }
+      return null;
+    };
+
+    let rewrittenCode;
+    try {
+      rewrittenCode = rewriteImportSpecifiers(code, (rawSpec) => {
+        if (!rawSpec || /^(?:https?:|data:|blob:|node:|\/\/)/i.test(rawSpec)) return rawSpec;
+        const suffixMatch = rawSpec.match(/([?#].*)$/);
+        const suffix = suffixMatch ? suffixMatch[1] : '';
+        const cleanSpec = suffix ? rawSpec.slice(0, -suffix.length) : rawSpec;
+        if (!cleanSpec) return rawSpec;
+
+        const isExplicitRelative =
+          cleanSpec === '.' ||
+          cleanSpec === '..' ||
+          cleanSpec.startsWith('./') ||
+          cleanSpec.startsWith('../');
+        const isRootRelative = cleanSpec.startsWith('/');
+
+        if (isExplicitRelative || isRootRelative) {
+          const isTrailingSlash = cleanSpec.endsWith('/') || cleanSpec === '.' || cleanSpec === '..';
+          const targetWeb = isRootRelative
+            ? path.posix.normalize(cleanSpec)
+            : path.posix.normalize(path.posix.join(fromWebDir, cleanSpec));
+          const hit = tryResolveDirectoryBarrel(targetWeb, isTrailingSlash);
+          if (!hit) return rawSpec;
+          barrelChecks.push(hit);
+          if (isRootRelative) {
+            return hit.canonicalWeb + suffix;
+          }
+          let rel = path.posix.relative(fromWebDir, hit.canonicalWeb);
+          if (!rel.startsWith('.')) rel = './' + rel;
+          return rel + suffix;
+        }
+
+        // Bare specifier matching a `nulweld.json` / workspace import-map directory target or trailing-slash prefix
+        const { imports: effImports, prefixes } = getLazyImports();
+        if (Object.hasOwn(effImports, cleanSpec)) {
+          const exactTarget = effImports[cleanSpec];
+          if (typeof exactTarget === 'string' && !exactTarget.startsWith('/__npm/')) {
+            const normTarget = path.posix.normalize(
+              exactTarget.startsWith('/') ? exactTarget : '/' + exactTarget,
+            );
+            const hit = tryResolveDirectoryBarrel(normTarget, exactTarget.endsWith('/'));
+            if (hit) {
+              usedBareImports = true;
+              barrelChecks.push(hit);
+              return hit.canonicalWeb + suffix;
+            }
+          }
+          return rawSpec;
+        }
+
+        for (const [key, target] of prefixes) {
+          if (!cleanSpec.startsWith(key)) continue;
+          if (target.startsWith('/__npm/')) break;
+          const sub = cleanSpec.slice(key.length);
+          const targetWeb = path.posix.normalize(target + sub);
+          const hit = tryResolveDirectoryBarrel(targetWeb, cleanSpec.endsWith('/'));
+          if (hit) {
+            usedBareImports = true;
+            barrelChecks.push(hit);
+            return hit.canonicalWeb + suffix;
+          }
+          break;
+        }
+
+        return rawSpec;
+      });
+    } catch {
+      return {
+        code,
+        barrelChecks: [],
+        usedBareImports: false,
+        workspaceVersion: currentWsVersion,
+        configStamp: currentConfigStamp,
+      };
+    }
+
+    return {
+      code: rewrittenCode,
+      barrelChecks,
+      usedBareImports,
+      workspaceVersion: finalWsVersion,
+      configStamp: finalConfigStamp,
+    };
   }
 
   function sendFile(req, res, filePath, mountRoot) {
@@ -3431,8 +3875,9 @@ export async function startDevServer({
       const tsxSource = readFileWithRetrySync(realFile, 'utf8');
       try {
         const compiled = compileTsx(tsxSource, realFile);
+        const rw = rewriteDevBarrelSpecifiers(compiled, logicalFile);
         const stAfter = statBigIntSafe(realFile);
-        const buf = Buffer.from(compiled, 'utf8');
+        const buf = Buffer.from(rw.code, 'utf8');
         const stable = statsMatch(stBefore, stAfter);
         const entry = {
           kind: 'tsx',
@@ -3442,6 +3887,10 @@ export async function startDevServer({
           etag: makeWeakEtag(buf),
           contentType,
           deps: [],
+          barrelChecks: rw.barrelChecks,
+          usedBareImports: rw.usedBareImports,
+          workspaceVersion: rw.workspaceVersion,
+          configStamp: rw.configStamp,
         };
         if (stable) {
           setCompileCacheEntry(normReal, entry);
@@ -3478,8 +3927,9 @@ export async function startDevServer({
       const tsSource = readFileWithRetrySync(realFile, 'utf8');
       try {
         const compiled = compileTs(tsSource, realFile);
+        const rw = rewriteDevBarrelSpecifiers(compiled, logicalFile);
         const stAfter = statBigIntSafe(realFile);
-        const buf = Buffer.from(compiled, 'utf8');
+        const buf = Buffer.from(rw.code, 'utf8');
         const stable = statsMatch(stBefore, stAfter);
         const entry = {
           kind: 'ts',
@@ -3489,6 +3939,10 @@ export async function startDevServer({
           etag: makeWeakEtag(buf),
           contentType,
           deps: [],
+          barrelChecks: rw.barrelChecks,
+          usedBareImports: rw.usedBareImports,
+          workspaceVersion: rw.workspaceVersion,
+          configStamp: rw.configStamp,
         };
         if (stable) {
           setCompileCacheEntry(normReal, entry);
@@ -3543,8 +3997,22 @@ export async function startDevServer({
       }
       const stBefore = statBigIntSafe(realFile);
       const scssSource = readFileWithRetrySync(realFile, 'utf8');
+      const { workspace: activeWs, failed: activeWsFailed } = getWorkspaceState();
+      const scssOpts = buildScssCompileOptions({
+        filePath: realFile,
+        mountRoot: realRoot,
+        workspaceRoot: rootDir,
+        workspace: activeWs,
+        workspaceLoadFailed: activeWsFailed,
+        appDir,
+        libsDir,
+        packagesDir,
+        appVendorDir,
+        rootVendorDir,
+        imports: getEffectiveResolveImports(),
+      });
       try {
-        let { css, dependencies } = compileScss(scssSource, realFile, { rootDir: realRoot });
+        let { css, dependencies } = compileScss(scssSource, realFile, scssOpts);
         let stAfter = statBigIntSafe(realFile);
         let depsAfter = snapshotScssDeps(dependencies);
         handle.recordScssDeps(logicalFile, dependencies);
@@ -3572,7 +4040,7 @@ export async function startDevServer({
           const stBefore2 = stAfter;
           const depsBefore2 = depsAfter;
           const scssSource2 = readFileWithRetrySync(realFile, 'utf8');
-          const res2 = compileScss(scssSource2, realFile, { rootDir: realRoot });
+          const res2 = compileScss(scssSource2, realFile, scssOpts);
           const stAfter2 = statBigIntSafe(realFile);
           const depsAfter2 = snapshotScssDeps(res2.dependencies);
           handle.recordScssDeps(logicalFile, res2.dependencies);
@@ -3622,6 +4090,46 @@ export async function startDevServer({
         broadcastError(frame.structured);
         throw err;
       }
+      return;
+    }
+
+    if (
+      (ext === '.js' || ext === '.mjs') &&
+      (!packagesDir || !isPathInside(packagesDir, realFile)) &&
+      stat.size <= BigInt(MAX_DEV_STATIC_CACHE_BYTES)
+    ) {
+      const cached = getValidCompileCacheEntry(normReal, stat, 'js');
+      if (cached) {
+        cacheHits++;
+        sendCachedResponse(req, res, headers, cached);
+        return;
+      }
+      cacheMisses++;
+      const stBefore = statBigIntSafe(realFile);
+      const jsSource = readFileWithRetrySync(realFile, 'utf8');
+      const rw = rewriteDevBarrelSpecifiers(jsSource, logicalFile);
+      const stAfter = statBigIntSafe(realFile);
+      const buf = Buffer.from(rw.code, 'utf8');
+      const stable = statsMatch(stBefore, stAfter);
+      const entry = {
+        kind: 'js',
+        mtimeNs: (stBefore || stat).mtimeNs,
+        size: (stBefore || stat).size,
+        buf,
+        etag: makeWeakEtag(buf),
+        contentType,
+        deps: [],
+        barrelChecks: rw.barrelChecks,
+        usedBareImports: rw.usedBareImports,
+        workspaceVersion: rw.workspaceVersion,
+        configStamp: rw.configStamp,
+      };
+      if (stable) {
+        setCompileCacheEntry(normReal, entry);
+      } else {
+        compileCache.delete(normReal);
+      }
+      sendCachedResponse(req, res, headers, entry);
       return;
     }
 
@@ -3900,6 +4408,7 @@ export async function startDevServer({
 
     const fallbackOpts = { isLibsMount, wsState: libsWsState };
     const candidateMounts = resolved ? [{ path: resolved, root: activeMountRoot }, ...extraCandidates] : [];
+    const wantsHtml = acceptHeaderEarly.includes('text/html') && secFetchDest !== 'script';
     try {
       for (const cand of candidateMounts) {
         if (fs.existsSync(cand.path)) {
@@ -3909,15 +4418,27 @@ export async function startDevServer({
             return;
           }
           if (stat.isDirectory()) {
-            const check = validateFallbackCandidate(cand.root, path.join(cand.path, 'index.html'), fallbackOpts);
-            if (check.status === 'forbidden') {
-              res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
-              res.end('403 Forbidden');
-              return;
-            }
-            if (check.status === 'ok') {
-              sendFile(req, res, check.path, cand.root);
-              return;
+            const hasJsBarrel =
+              !wantsHtml &&
+              BARREL_PROBE_EXTS.some((ext) => {
+                const bCheck = validateFallbackCandidate(
+                  cand.root,
+                  path.join(cand.path, 'index' + ext),
+                  fallbackOpts,
+                );
+                return bCheck.status === 'ok' || bCheck.status === 'forbidden';
+              });
+            if (wantsHtml || (secFetchDest !== 'script' && !hasJsBarrel)) {
+              const check = validateFallbackCandidate(cand.root, path.join(cand.path, 'index.html'), fallbackOpts);
+              if (check.status === 'forbidden') {
+                res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('403 Forbidden');
+                return;
+              }
+              if (check.status === 'ok') {
+                sendFile(req, res, check.path, cand.root);
+                return;
+              }
             }
           }
         }
@@ -3959,21 +4480,70 @@ export async function startDevServer({
         }
       }
 
-      const acceptHeader = String(req.headers.accept || '').toLowerCase();
-      const secFetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
-      const wantsHtml = acceptHeader.includes('text/html') && secFetchDest !== 'script';
-      if (resolved && path.extname(pathname) === '' && !wantsHtml) {
+      const pathnameForExt = pathname.endsWith('/') && pathname.length > 1 ? pathname.slice(0, -1) : pathname;
+      const pathnameExt = path.posix.extname(pathnameForExt).toLowerCase();
+      if (resolved && !KNOWN_FILE_EXTENSIONS.has(pathnameExt) && !wantsHtml) {
         for (const cand of candidateMounts) {
-          for (const ext of ['.tsx', '.ts', '.js', '.mjs']) {
-            const check = validateFallbackCandidate(cand.root, cand.path + ext, fallbackOpts);
-            if (check.status === 'forbidden') {
-              res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
-              res.end('403 Forbidden');
-              return;
+          if (!pathname.endsWith('/')) {
+            for (const ext of ['.tsx', '.ts', '.js', '.mjs']) {
+              const check = validateFallbackCandidate(cand.root, cand.path + ext, fallbackOpts);
+              if (check.status === 'forbidden') {
+                res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('403 Forbidden');
+                return;
+              }
+              if (check.status === 'ok') {
+                sendFile(req, res, check.path, cand.root);
+                return;
+              }
             }
-            if (check.status === 'ok') {
-              sendFile(req, res, check.path, cand.root);
-              return;
+          }
+          // Directory barrel fallback (e.g. `/libs/ui/components` -> `/libs/ui/components/index.ts`
+          // or relative `./components` -> `/components/index.tsx`), preserving strict containment.
+          // Redirect non-trailing-slash directory requests to the canonical barrel file URL so
+          // browser ES module relative imports (`./rf-button.tsx`) resolve against the directory.
+          let isDir = false;
+          try {
+            isDir = fs.existsSync(cand.path) && fs.statSync(cand.path).isDirectory();
+          } catch {
+            isDir = false;
+          }
+          if (isDir) {
+            for (const ext of ['.tsx', '.ts', '.js', '.mjs']) {
+              const check = validateFallbackCandidate(
+                cand.root,
+                path.join(cand.path, 'index' + ext),
+                fallbackOpts,
+              );
+              if (check.status === 'forbidden') {
+                res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('403 Forbidden');
+                return;
+              }
+              if (check.status === 'ok') {
+                if (!pathname.endsWith('/')) {
+                  const rawWebTarget =
+                    webPathForDiskFile(check.path) || `${pathname.replace(/\/+$/, '')}/index${ext}`;
+                  const safeLoc =
+                    '/' +
+                    rawWebTarget
+                      .replace(/^\/+/, '')
+                      .split('/')
+                      .map((seg) => encodeURIComponent(seg))
+                      .join('/');
+                  const rawSearch = urlObj.search || '';
+                  const querySuffix = /[\r\n]/.test(rawSearch) ? '' : rawSearch;
+                  res.writeHead(302, {
+                    ...SECURITY_HEADERS,
+                    Location: `${safeLoc}${querySuffix}`,
+                    'Cache-Control': 'no-store',
+                  });
+                  res.end();
+                  return;
+                }
+                sendFile(req, res, check.path, cand.root);
+                return;
+              }
             }
           }
         }
@@ -4074,6 +4644,7 @@ export async function startDevServer({
     hasActiveErrors: () => activeErrors.size > 0,
     getClientCount: () => sseClients.size,
     getScssDepMap: () => scssDepMap,
+    getEffectiveResolveImports,
     webPathForDiskFile,
     recordScssDeps,
     invalidateFile,

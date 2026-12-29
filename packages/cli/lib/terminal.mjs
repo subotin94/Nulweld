@@ -8,7 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { CLI_PACKAGE_DIR, CLI_REPO_ROOT } from './constants.mjs';
-import { isPathInside, validateSafeDiskPath } from './utils.mjs';
+import { isPathInside, isSensitiveOrHiddenPath, validateSafeDiskPath } from './utils.mjs';
 
 export const ANSI = Object.freeze({
   reset: '\x1b[0m',
@@ -474,26 +474,53 @@ export function parseErrorLocation(err, fallbackFile = null) {
   const firstLineMsg = pickPrimaryErrorMessage(rawMessage);
   const stack = err instanceof Error && typeof err.stack === 'string' ? err.stack : '';
 
-  let parsedFile = null;
-  let line = typeof err?.line === 'number' ? err.line : null;
-  let column = typeof err?.column === 'number' ? err.column : (typeof err?.col === 'number' ? err.col : null);
+  const structuredFile =
+    err && typeof err === 'object' && typeof err.file === 'string' && err.file.trim()
+      ? normalizeFileLocationCandidate(err.file.trim())
+      : null;
 
-  const fileLocRe =
-    /((?:file:\/\/\/?)?(?:[a-zA-Z]:)?[^\s()"'`<>]+?\.(?:tsx|ts|mts|jsx|js|mjs|scss|css|html|json)):(\d+)(?::(\d+))?/gi;
+  let parsedFile = structuredFile;
+  let line = Number.isInteger(err?.line) && err.line > 0 ? err.line : null;
+  let column =
+    Number.isInteger(err?.column) && err.column > 0
+      ? err.column
+      : (Number.isInteger(err?.col) && err.col > 0 ? err.col : null);
+
+  const fileLocPattern =
+    '((?:file:\\/\\/\\/?)?(?:[a-zA-Z]:)?[^\\s()"\'`<>]+?\\.(?:tsx|ts|mts|jsx|js|mjs|scss|css|html|json)):(\\d+)(?::(\\d+))?';
+  const trailingInLocRe = new RegExp(`\\bin\\s+${fileLocPattern}`, 'gi');
+  const fileLocRe = new RegExp(fileLocPattern, 'gi');
+
+  const isSkippedInternal = (candFile, skipInternal) =>
+    skipInternal &&
+    /packages[\\/](?:cli|server)[\\/]/.test(candFile) &&
+    fallbackFile &&
+    !/packages[\\/](?:cli|server)[\\/]/.test(fallbackFile);
 
   const scanFileLocations = (text, skipInternal = false) => {
-    fileLocRe.lastIndex = 0;
+    // Prefer the trailing `in <path>:<line>:<col>` suffix emitted by compilers over earlier
+    // user-controlled text inside the error message (e.g. SCSS `@error "..."`).
+    trailingInLocRe.lastIndex = 0;
+    let lastInMatch = null;
     let m;
+    while ((m = trailingInLocRe.exec(text)) !== null) {
+      const candFile = normalizeFileLocationCandidate(m[1]);
+      if (isSkippedInternal(candFile, skipInternal)) continue;
+      lastInMatch = { candFile, line: Number(m[2]), column: m[3] ? Number(m[3]) : null };
+    }
+    if (lastInMatch) {
+      if (!parsedFile) parsedFile = lastInMatch.candFile;
+      if (line === null) {
+        line = lastInMatch.line;
+        if (lastInMatch.column !== null) column = lastInMatch.column;
+      }
+      return true;
+    }
+
+    fileLocRe.lastIndex = 0;
     while ((m = fileLocRe.exec(text)) !== null) {
       const candFile = normalizeFileLocationCandidate(m[1]);
-      if (
-        skipInternal &&
-        /packages[\\/](?:cli|server)[\\/]/.test(candFile) &&
-        fallbackFile &&
-        !/packages[\\/](?:cli|server)[\\/]/.test(fallbackFile)
-      ) {
-        continue;
-      }
+      if (isSkippedInternal(candFile, skipInternal)) continue;
       if (!parsedFile) parsedFile = candFile;
       if (line === null) {
         line = Number(m[2]);
@@ -504,32 +531,34 @@ export function parseErrorLocation(err, fallbackFile = null) {
     return false;
   };
 
-  // Scan the error message FIRST so imported partial locations (e.g. `_tokens.scss:4:1`)
-  // always win over `fallbackFile` and stack frames.
-  scanFileLocations(rawMessage, false);
+  // Prefer structured compiler `err.file`/`err.line`/`err.column` over regex-scanning untrusted
+  // `err.message`; only scan `rawMessage` / `stack` when structured file metadata is absent.
+  if (!structuredFile) {
+    scanFileLocations(rawMessage, false);
 
-  // Pattern 1: `(line 12, col 5)` or `at line 12, column 5` or `line 12:5`
-  if (line === null) {
-    const mLineCol = rawMessage.match(/\bline\s+(\d+)(?:\s*[,:]\s*(?:col(?:umn)?\s*)?(\d+))?/i);
-    if (mLineCol) {
-      line = Number(mLineCol[1]);
-      if (mLineCol[2]) column = Number(mLineCol[2]);
+    // Pattern 1: `(line 12, col 5)` or `at line 12, column 5` or `line 12:5`
+    if (line === null) {
+      const mLineCol = rawMessage.match(/\bline\s+(\d+)(?:\s*[,:]\s*(?:col(?:umn)?\s*)?(\d+))?/i);
+      if (mLineCol) {
+        line = Number(mLineCol[1]);
+        if (mLineCol[2]) column = Number(mLineCol[2]);
+      }
     }
-  }
 
-  // Pattern 2: `at 12:5` or `(12:5)` in message
-  if (line === null) {
-    const mParen = firstLineMsg.match(/(?:at\s+|\()(\d+):(\d+)\)?/);
-    if (mParen) {
-      line = Number(mParen[1]);
-      column = Number(mParen[2]);
+    // Pattern 2: `at 12:5` or `(12:5)` in message
+    if (line === null) {
+      const mParen = firstLineMsg.match(/(?:at\s+|\()(\d+):(\d+)\)?/);
+      if (mParen) {
+        line = Number(mParen[1]);
+        column = Number(mParen[2]);
+      }
     }
-  }
 
-  // Pattern 3: Fallback to stack trace only if message had no file/line location
-  // and isn't already a serialized multi-line stderr/stack dump from a child process.
-  if (line === null && stack && !/\r?\n\s+at\s+/.test(rawMessage)) {
-    scanFileLocations(stack, true);
+    // Pattern 3: Fallback to stack trace only if message had no file/line location
+    // and isn't already a serialized multi-line stderr/stack dump from a child process.
+    if (line === null && stack && !/\r?\n\s+at\s+/.test(rawMessage)) {
+      scanFileLocations(stack, true);
+    }
   }
 
   const file = parsedFile || fallbackFile || null;
@@ -653,6 +682,33 @@ export function formatCodeFrame(
     if (rootDir) {
       const candidate = path.isAbsolute(absFile) ? absFile : path.resolve(rootDir, absFile);
       safeReadPath = isPathInside(rootDir, candidate) ? validateSafeDiskPath(rootDir, candidate) : null;
+    }
+    if (safeReadPath) {
+      const checkRoot = rootDir ? path.resolve(rootDir) : path.dirname(path.resolve(safeReadPath));
+      if (
+        isSensitiveOrHiddenPath(checkRoot, safeReadPath, {
+          allowWellKnown: false,
+          includeLogs: true,
+        })
+      ) {
+        safeReadPath = null;
+      } else if (rootDir) {
+        try {
+          const realRoot = fs.realpathSync(checkRoot);
+          const realTarget = fs.realpathSync(safeReadPath);
+          if (
+            !isPathInside(realRoot, realTarget) ||
+            isSensitiveOrHiddenPath(realRoot, realTarget, {
+              allowWellKnown: false,
+              includeLogs: true,
+            })
+          ) {
+            safeReadPath = null;
+          }
+        } catch {
+          safeReadPath = null;
+        }
+      }
     }
     if (safeReadPath) {
       try {

@@ -394,7 +394,10 @@ function loadWorkspaceLibMap(rootDir) {
             }
           }
           if (!entryFile) {
-            for (const rel of ['index.ts', 'index.tsx', 'index.js', 'index.mjs', 'src/index.ts']) {
+            for (const rel of [
+              'index.tsx', 'index.ts', 'index.js', 'index.mjs',
+              'src/index.tsx', 'src/index.ts', 'src/index.js', 'src/index.mjs',
+            ]) {
               const cand = validateSafeDiskPath(child, path.join(child, ...rel.split('/')));
               if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
                 entryFile = cand;
@@ -402,9 +405,12 @@ function loadWorkspaceLibMap(rootDir) {
               }
             }
           }
-          if (entryFile) {
-            exact.set(importPath, entryFile);
-            prefixes.push({ prefix: `${importPath}/`, dir: child });
+          const cleanImportPath = importPath.replace(/\/+$/, '');
+          if (cleanImportPath) {
+            prefixes.push({ prefix: `${cleanImportPath}/`, dir: child });
+            if (entryFile) {
+              exact.set(cleanImportPath, entryFile);
+            }
           }
         } catch {}
         continue;
@@ -425,7 +431,17 @@ function loadWorkspaceLibMap(rootDir) {
  * @returns {string | null}
  */
 export function resolveWorkspaceLibSpecifier(specifier, parentURL) {
-  if (typeof specifier !== 'string' || !specifier || specifier.startsWith('.') || specifier.startsWith('/') || specifier.startsWith('node:')) {
+  if (typeof specifier !== 'string' || !specifier) {
+    return null;
+  }
+  const suffixIdx = specifier.search(/[?#]/);
+  const cleanSpecifier = suffixIdx === -1 ? specifier : specifier.slice(0, suffixIdx);
+  if (
+    !cleanSpecifier ||
+    cleanSpecifier.startsWith('.') ||
+    cleanSpecifier.startsWith('/') ||
+    cleanSpecifier.startsWith('node:')
+  ) {
     return null;
   }
   const startDir =
@@ -435,29 +451,36 @@ export function resolveWorkspaceLibSpecifier(specifier, parentURL) {
   const rootDir = findNearestNulweldRoot(startDir);
   if (!rootDir) return null;
 
+  const probeExts = ['.tsx', '.ts', '.js', '.mjs', '.jsx'];
+
   /**
    * @param {{ exact: Map<string, string>, prefixes: Array<{ prefix: string, dir: string }> }} map
    */
   const lookup = (map) => {
-    const direct = map.exact.get(specifier);
+    const direct = map.exact.get(cleanSpecifier);
     if (direct && fs.existsSync(direct)) {
       const safeDirect = validateSafeDiskPath(rootDir, direct);
       if (safeDirect) return safeDirect;
     }
     for (let i = 0; i < map.prefixes.length; i++) {
       const entry = map.prefixes[i];
-      if (!specifier.startsWith(entry.prefix)) continue;
-      const rest = specifier.slice(entry.prefix.length);
-      if (!rest || rest.includes('..') || rest.includes('\\') || rest.includes('\0')) return null;
+      if (!cleanSpecifier.startsWith(entry.prefix)) continue;
+      const rest = cleanSpecifier.slice(entry.prefix.length);
+      if (!rest || rest.startsWith('/') || rest.includes('..') || rest.includes('\\') || rest.includes('\0')) {
+        return null;
+      }
+      const wantsDir = rest.endsWith('/');
       const base = validateSafeDiskPath(entry.dir, path.resolve(entry.dir, rest));
       if (!base) return null;
-      if (fs.existsSync(base) && fs.statSync(base).isFile()) return base;
-      for (const ext of ['.ts', '.tsx', '.js', '.mjs', '.jsx']) {
-        const cand = validateSafeDiskPath(entry.dir, base + ext);
-        if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+      if (!wantsDir) {
+        if (fs.existsSync(base) && fs.statSync(base).isFile()) return base;
+        for (const ext of probeExts) {
+          const cand = validateSafeDiskPath(entry.dir, base + ext);
+          if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+        }
       }
       if (fs.existsSync(base) && fs.statSync(base).isDirectory()) {
-        for (const ext of ['.ts', '.tsx', '.js', '.mjs', '.jsx']) {
+        for (const ext of probeExts) {
           const idx = validateSafeDiskPath(entry.dir, path.join(base, 'index' + ext));
           if (idx && fs.existsSync(idx) && fs.statSync(idx).isFile()) return idx;
         }
@@ -702,8 +725,10 @@ export function registerDecoratorHooks(options = {}) {
         if (enableWorkspaceResolve && !specifier.startsWith('./') && !specifier.startsWith('../') && !specifier.startsWith('node:')) {
           const libTarget = resolveWorkspaceLibSpecifier(specifier, context.parentURL);
           if (libTarget) {
+            const suffixIdx = specifier.search(/[?#]/);
+            const specSuffix = suffixIdx === -1 ? '' : specifier.slice(suffixIdx);
             return {
-              url: pathToFileURL(libTarget).href,
+              url: pathToFileURL(libTarget).href + specSuffix,
               shortCircuit: true,
             };
           }

@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   extractAllModuleSpecifiers,
-  stripStyleCommentsPreserveStringsAndUrls,
+  extractStyleReferences,
 } from './lexer.mjs';
 import { escapeHtmlAttr, parseHtmlTagAttrs, scanHtmlTags, serializeJsonForScript } from './html.mjs';
 import { isPathInside, toPosix, validateSafeDiskPath, walkContainedFiles } from './utils.mjs';
@@ -42,8 +42,36 @@ function mapRealPathIntoWorkspace(realPath, workspaceRoot, realWorkspaceRoot = n
   return realPath;
 }
 
-function resolveRelativeDiskTarget(fromFile, spec, workspaceRoot = null, realWorkspaceRoot = null) {
-  const base = path.resolve(path.dirname(fromFile), spec);
+function resolveRealPathOrNearestAncestor(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const trailing = [];
+  let probe = resolved;
+  while (true) {
+    let lstat = null;
+    try {
+      lstat = fs.lstatSync(probe);
+    } catch {
+      lstat = null;
+    }
+    if (lstat) {
+      try {
+        const realBase = fs.realpathSync(probe);
+        return trailing.length > 0 ? path.join(realBase, ...trailing.reverse()) : realBase;
+      } catch {
+        return null;
+      }
+    }
+    const parent = path.dirname(probe);
+    if (parent === probe) return resolved;
+    trailing.push(path.basename(probe));
+    probe = parent;
+  }
+}
+
+function probeDiskPathTarget(
+  base,
+  { workspaceRoot = null, realWorkspaceRoot = null, isStyle = false, isTrailingSlash = false } = {},
+) {
   const probeFile = (candidate) => {
     try {
       if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
@@ -54,45 +82,98 @@ function resolveRelativeDiskTarget(fromFile, spec, workspaceRoot = null, realWor
     return null;
   };
 
-  const direct = probeFile(base);
-  if (direct) return direct;
+  if (isStyle) {
+    if (!isTrailingSlash) {
+      const direct = probeFile(base);
+      if (direct) return direct;
 
-  // TypeScript ESM extension substitution (`./foo.js` -> `./foo.ts`/`.tsx`/`.mts`/`.jsx`, `./foo.mjs` -> `./foo.mts`/`.ts`)
-  const lowerBase = base.toLowerCase();
-  if (lowerBase.endsWith('.js')) {
-    const stem = base.slice(0, -3);
-    for (const ext of ['.ts', '.tsx', '.mts', '.jsx']) {
-      const hit = probeFile(stem + ext);
-      if (hit) return hit;
+      const dir = path.dirname(base);
+      const name = path.basename(base);
+      const lowerName = name.toLowerCase();
+      if (lowerName.endsWith('.scss') && !name.startsWith('_')) {
+        const partialHit = probeFile(path.join(dir, '_' + name));
+        if (partialHit) return partialHit;
+      }
+      for (const cand of [
+        base + '.scss',
+        path.join(dir, '_' + name + '.scss'),
+        base + '.css',
+      ]) {
+        const hit = probeFile(cand);
+        if (hit) return hit;
+      }
     }
-  } else if (lowerBase.endsWith('.mjs')) {
-    const stem = base.slice(0, -4);
-    for (const ext of ['.mts', '.ts']) {
-      const hit = probeFile(stem + ext);
-      if (hit) return hit;
+    try {
+      if (fs.existsSync(base) && fs.statSync(base).isDirectory()) {
+        for (const idxName of ['_index.scss', 'index.scss', '_index.css', 'index.css']) {
+          const hit = probeFile(path.join(base, idxName));
+          if (hit) return hit;
+        }
+      }
+    } catch {}
+  } else {
+    const probeExts = ['.tsx', '.ts', '.js', '.mjs', '.jsx', '.mts', '.cjs'];
+    if (!isTrailingSlash) {
+      const direct = probeFile(base);
+      if (direct) return direct;
+
+      // TypeScript ESM extension substitution (`./foo.js` -> `./foo.tsx`/`.ts`/`.mts`/`.jsx`, `./foo.mjs` -> `./foo.mts`/`.ts`)
+      const lowerBase = base.toLowerCase();
+      if (lowerBase.endsWith('.js')) {
+        const stem = base.slice(0, -3);
+        for (const ext of ['.tsx', '.ts', '.mts', '.jsx']) {
+          const hit = probeFile(stem + ext);
+          if (hit) return hit;
+        }
+      } else if (lowerBase.endsWith('.mjs')) {
+        const stem = base.slice(0, -4);
+        for (const ext of ['.mts', '.ts']) {
+          const hit = probeFile(stem + ext);
+          if (hit) return hit;
+        }
+      } else if (lowerBase.endsWith('.cjs')) {
+        const stem = base.slice(0, -4);
+        const hit = probeFile(stem + '.cts');
+        if (hit) return hit;
+      }
+
+      for (const ext of probeExts) {
+        const hit = probeFile(base + ext);
+        if (hit) return hit;
+      }
     }
-  } else if (lowerBase.endsWith('.cjs')) {
-    const stem = base.slice(0, -4);
-    const hit = probeFile(stem + '.cts');
-    if (hit) return hit;
+    try {
+      if (fs.existsSync(base) && fs.statSync(base).isDirectory()) {
+        for (const ext of probeExts) {
+          const hit = probeFile(path.join(base, 'index' + ext));
+          if (hit) return hit;
+        }
+      }
+    } catch {}
   }
 
-  const probeExts = ['.ts', '.tsx', '.js', '.mjs', '.jsx', '.mts', '.cjs'];
-  for (const ext of probeExts) {
-    const hit = probeFile(base + ext);
-    if (hit) return hit;
+  const realOrAncestor = resolveRealPathOrNearestAncestor(base);
+  if (realOrAncestor) {
+    return mapRealPathIntoWorkspace(realOrAncestor, workspaceRoot, realWorkspaceRoot);
   }
-  if (fs.existsSync(base) && fs.statSync(base).isDirectory()) {
-    for (const ext of probeExts) {
-      const hit = probeFile(path.join(base, 'index' + ext));
-      if (hit) return hit;
-    }
-  }
-  try {
-    return mapRealPathIntoWorkspace(fs.realpathSync(base), workspaceRoot, realWorkspaceRoot);
-  } catch {
-    return base;
-  }
+  return base;
+}
+
+function resolveRelativeDiskTarget(
+  fromFile,
+  spec,
+  workspaceRoot = null,
+  realWorkspaceRoot = null,
+  { isStyle = false } = {},
+) {
+  const isTrailingSlash = typeof spec === 'string' && spec.endsWith('/');
+  const base = path.resolve(path.dirname(fromFile), spec);
+  return probeDiskPathTarget(base, {
+    workspaceRoot,
+    realWorkspaceRoot,
+    isStyle,
+    isTrailingSlash,
+  });
 }
 
 function resolveOfficialPackageProject(workspace, specifier) {
@@ -137,22 +218,19 @@ function resolveRegisteredWorkspaceLibFallback(workspace, specifier) {
   return { project: best, diskPath: safeSub };
 }
 
-function resolveWebMountTarget(workspace, rawRef, realWorkspaceRoot = null) {
+function resolveWebMountTarget(workspace, rawRef, realWorkspaceRoot = null, { isStyle = false } = {}) {
   if (typeof rawRef !== 'string') return null;
   const clean = rawRef.split(/[?#]/, 1)[0].trim();
+  const isTrailingSlash = clean.endsWith('/');
   const resolveMapped = (mountRoot, sub) => {
     const disk = validateSafeDiskPath(mountRoot, path.resolve(mountRoot, sub));
     if (!disk) return null;
-    let canonicalDisk = disk;
-    try {
-      if (fs.existsSync(disk)) {
-        canonicalDisk = mapRealPathIntoWorkspace(
-          fs.realpathSync(disk),
-          workspace.rootDir,
-          realWorkspaceRoot,
-        );
-      }
-    } catch {}
+    const canonicalDisk = probeDiskPathTarget(disk, {
+      workspaceRoot: workspace.rootDir,
+      realWorkspaceRoot,
+      isStyle,
+      isTrailingSlash,
+    });
     const proj = findOwningProject(workspace, canonicalDisk);
     return proj ? { project: proj, diskPath: canonicalDisk, viaImportPath: true } : null;
   };
@@ -162,6 +240,63 @@ function resolveWebMountTarget(workspace, rawRef, realWorkspaceRoot = null) {
   if (clean.startsWith('/libs/')) {
     return resolveMapped(workspace.libsDir, clean.slice('/libs/'.length));
   }
+  return null;
+}
+
+function resolveConfigImportTarget(workspace, cleanSpec, realWorkspaceRoot = null, { isStyle = false } = {}) {
+  const cfgImports = workspace?.config?.imports;
+  if (!cfgImports || typeof cfgImports !== 'object' || typeof cleanSpec !== 'string' || !cleanSpec) {
+    return null;
+  }
+
+  let mappedTarget = null;
+  if (Object.hasOwn(cfgImports, cleanSpec) && typeof cfgImports[cleanSpec] === 'string') {
+    mappedTarget = cfgImports[cleanSpec].trim();
+  } else {
+    let bestKey = '';
+    let bestTarget = null;
+    for (const [key, rawTarget] of Object.entries(cfgImports)) {
+      if (!key.endsWith('/') || typeof rawTarget !== 'string') continue;
+      if (!cleanSpec.startsWith(key)) continue;
+      if (key.length > bestKey.length) {
+        bestKey = key;
+        bestTarget = rawTarget.trim();
+      }
+    }
+    if (bestTarget !== null) {
+      const sub = cleanSpec.slice(bestKey.length);
+      if (sub.includes('\0') || sub.includes('\\')) return null;
+      mappedTarget = bestTarget + sub;
+    }
+  }
+
+  if (!mappedTarget || /^(?:https?:|data:|\/\/)/i.test(mappedTarget) || mappedTarget.startsWith('/__npm/')) {
+    return null;
+  }
+  const cleanTarget = mappedTarget.split(/[?#]/, 1)[0].trim();
+  if (!cleanTarget || cleanTarget.includes('\0') || cleanTarget.includes('\\')) return null;
+  const normTarget = path.posix.normalize(cleanTarget.startsWith('/') ? cleanTarget : '/' + cleanTarget);
+
+  const mountHit = resolveWebMountTarget(workspace, normTarget, realWorkspaceRoot, { isStyle });
+  if (mountHit) return mountHit;
+
+  if (normTarget.startsWith('/')) {
+    const rel = normTarget.slice(1);
+    const disk = validateSafeDiskPath(workspace.rootDir, path.resolve(workspace.rootDir, rel));
+    if (disk) {
+      const canonicalDisk = probeDiskPathTarget(disk, {
+        workspaceRoot: workspace.rootDir,
+        realWorkspaceRoot,
+        isStyle,
+        isTrailingSlash: normTarget.endsWith('/'),
+      });
+      const proj = findOwningProject(workspace, canonicalDisk);
+      if (proj) {
+        return { project: proj, diskPath: canonicalDisk, viaImportPath: true };
+      }
+    }
+  }
+
   return null;
 }
 
@@ -181,45 +316,21 @@ function extractHtmlProjectRefs(html) {
 
 function extractStyleProjectRefs(source) {
   const refs = [];
-  const cleaned = stripStyleCommentsPreserveStringsAndUrls(source);
-
-  // 1. @use / @forward / @import (including comma-separated `@import 'a', 'b';`)
-  const atRe = /@(use|forward|import)\s+([^;{}\n]+)/gi;
-  let m;
-  while ((m = atRe.exec(cleaned)) !== null) {
-    const stmt = m[2];
-    const line = cleaned.slice(0, m.index).split('\n').length;
-    const kind = m[1].toLowerCase();
-    if (kind === 'import') {
-      const itemRe = /(?:url\(\s*)?['"]([^'"]+)['"]|url\(\s*([^'")\s]+)\s*\)/gi;
-      let im;
-      while ((im = itemRe.exec(stmt)) !== null) {
-        const ref = (im[1] || im[2] || '').trim();
-        if (!ref || /^(?:https?:|data:|#)/i.test(ref)) continue;
-        refs.push({ specifier: ref, line });
-      }
-    } else {
-      const single = /^\s*['"]([^'"]+)['"]/.exec(stmt);
-      if (single) {
-        const ref = single[1].trim();
-        if (ref && !/^(?:https?:|data:|#)/i.test(ref)) {
-          refs.push({ specifier: ref, line });
-        }
-      }
+  const extracted = extractStyleReferences(source, {
+    includeUseForward: true,
+    includeImport: true,
+    includeUrls: true,
+  });
+  for (const item of extracted) {
+    const ref = (item.specifier || '').trim();
+    if (!ref) continue;
+    if (item.kind === 'url') {
+      if (/^(?:https?:|data:|#)/i.test(ref)) continue;
+    } else if (/^(?:https?:|data:|#|sass:)/i.test(ref)) {
+      continue;
     }
+    refs.push({ specifier: ref, line: item.line });
   }
-
-  // 2. Standalone url(...) asset references (skip @import url(...) already captured above)
-  const urlRe = /url\(\s*(['"]?)([^'")\s]+)\1\s*\)/gi;
-  while ((m = urlRe.exec(cleaned)) !== null) {
-    const before = cleaned.slice(Math.max(0, m.index - 20), m.index);
-    if (/@import\s+$/i.test(before)) continue;
-    const ref = (m[2] || '').trim();
-    if (!ref || /^(?:https?:|data:|#)/i.test(ref)) continue;
-    const line = cleaned.slice(0, m.index).split('\n').length;
-    refs.push({ specifier: ref, line });
-  }
-
   return refs;
 }
 
@@ -260,6 +371,7 @@ function scanProjectFileImportEdges(
   const fileImportEdges = [];
 
   if (HTML_EXTENSIONS.has(ext) || STYLE_EXTENSIONS.has(ext)) {
+    const isStyle = STYLE_EXTENSIONS.has(ext);
     let assetSource = sourceOverride;
     if (typeof assetSource !== 'string') {
       try {
@@ -279,28 +391,44 @@ function scanProjectFileImportEdges(
       let resolvedPath = null;
       let viaImportPath = false;
 
-      const mountHit = resolveWebMountTarget(workspace, cleanSpec, realWorkspaceRoot);
+      const mountHit = resolveWebMountTarget(workspace, cleanSpec, realWorkspaceRoot, { isStyle });
       if (mountHit) {
         targetProject = mountHit.project;
         resolvedPath = mountHit.diskPath;
         viaImportPath = mountHit.viaImportPath;
       } else if (cleanSpec.startsWith('./') || cleanSpec.startsWith('../')) {
-        resolvedPath = resolveRelativeDiskTarget(file, cleanSpec, workspace.rootDir, realWorkspaceRoot);
+        resolvedPath = resolveRelativeDiskTarget(file, cleanSpec, workspace.rootDir, realWorkspaceRoot, { isStyle });
         targetProject = findOwningProject(workspace, resolvedPath);
       } else {
-        const libHit =
-          resolveWorkspaceLibSpecifier(workspace, cleanSpec) ||
-          resolveRegisteredWorkspaceLibFallback(workspace, cleanSpec);
-        if (libHit) {
-          targetProject = libHit.project;
-          resolvedPath = libHit.diskPath;
-          viaImportPath = true;
+        const cfgHit = resolveConfigImportTarget(workspace, cleanSpec, realWorkspaceRoot, { isStyle });
+        if (cfgHit) {
+          targetProject = cfgHit.project;
+          resolvedPath = cfgHit.diskPath;
+          viaImportPath = cfgHit.viaImportPath;
         } else {
-          const official = resolveOfficialPackageProject(workspace, cleanSpec);
-          if (official) {
-            targetProject = official;
-            resolvedPath = official.entryAbs || official.rootDir;
+          const libHit =
+            resolveWorkspaceLibSpecifier(workspace, cleanSpec) ||
+            resolveRegisteredWorkspaceLibFallback(workspace, cleanSpec);
+          if (libHit) {
+            targetProject = libHit.project;
+            resolvedPath = libHit.diskPath;
             viaImportPath = true;
+          } else {
+            const official = resolveOfficialPackageProject(workspace, cleanSpec);
+            if (official) {
+              targetProject = official;
+              resolvedPath = official.entryAbs || official.rootDir;
+              viaImportPath = true;
+            } else if (isStyle && !cleanSpec.startsWith('/')) {
+              resolvedPath = resolveRelativeDiskTarget(
+                file,
+                cleanSpec,
+                workspace.rootDir,
+                realWorkspaceRoot,
+                { isStyle: true },
+              );
+              targetProject = findOwningProject(workspace, resolvedPath);
+            }
           }
         }
       }
@@ -377,19 +505,26 @@ function scanProjectFileImportEdges(
       resolvedPath = resolveRelativeDiskTarget(file, normSpec, workspace.rootDir, realWorkspaceRoot);
       targetProject = findOwningProject(workspace, resolvedPath);
     } else {
-      const libHit =
-        resolveWorkspaceLibSpecifier(workspace, normSpec) ||
-        resolveRegisteredWorkspaceLibFallback(workspace, normSpec);
-      if (libHit) {
-        targetProject = libHit.project;
-        resolvedPath = libHit.diskPath;
-        viaImportPath = true;
+      const cfgHit = resolveConfigImportTarget(workspace, normSpec, realWorkspaceRoot);
+      if (cfgHit) {
+        targetProject = cfgHit.project;
+        resolvedPath = cfgHit.diskPath;
+        viaImportPath = cfgHit.viaImportPath;
       } else {
-        const official = resolveOfficialPackageProject(workspace, normSpec);
-        if (official) {
-          targetProject = official;
-          resolvedPath = official.entryAbs || official.rootDir;
+        const libHit =
+          resolveWorkspaceLibSpecifier(workspace, normSpec) ||
+          resolveRegisteredWorkspaceLibFallback(workspace, normSpec);
+        if (libHit) {
+          targetProject = libHit.project;
+          resolvedPath = libHit.diskPath;
           viaImportPath = true;
+        } else {
+          const official = resolveOfficialPackageProject(workspace, normSpec);
+          if (official) {
+            targetProject = official;
+            resolvedPath = official.entryAbs || official.rootDir;
+            viaImportPath = true;
+          }
         }
       }
     }

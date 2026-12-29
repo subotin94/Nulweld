@@ -977,5 +977,111 @@ describe('tsx-compiler — zero-dep lexer + recursive-descent TSX compiler', () 
       pretransformedJsx: /** @type {any} */ (missingFactoryPre),
     });
     assert.ok(compiledMissingFactory.includes('"real"'), 'Missing factory/fragmentFactory metadata must fall back to fresh transform');
+    assert.ok(compiledMissingFactory.includes('import { h } from "@nulweld/web";'));
+  });
+
+  it('compiles decorated browser classes with multi-line generic field initializers via compileTs & compileTsx', () => {
+    const tsSource = `
+      import { Injectable } from '@nulweld/web';
+
+      @Injectable()
+      export class StoreService<TKey extends string = string> {
+        private readonly entries = new Map<
+          TKey,
+          { count: number; nested: Map<string, number>; }
+        >();
+
+        constructor(private readonly prefix = 'v1') {}
+
+        size(): number {
+          return this.entries.size + this.prefix.length;
+        }
+      }
+    `;
+    const compiledTs = compileTs(tsSource, 'store.service.ts');
+    assert.ok(compiledTs.includes('this.prefix = prefix'), 'Parameter property assignment must be preserved');
+    assert.ok(compiledTs.includes('new Map'), 'Multi-line generic Map initializer must compile cleanly');
+
+    const tsxSource = `
+      import { Component } from '@nulweld/web';
+
+      @Component()
+      export class Panel {
+        private readonly cache = new Map<
+          string,
+          { label: string; items: Array<string>; }
+        >();
+
+        constructor(private readonly title = 'Panel') {}
+
+        render() {
+          return <section>{this.title}:{this.cache.size}</section>;
+        }
+      }
+    `;
+    const compiledTsx = compileTsx(tsxSource, 'panel.tsx');
+    assert.ok(compiledTsx.includes('this.title = title'));
+    assert.ok(compiledTsx.includes('h("section"'));
+  });
+
+  it('cross-cutting regressions (H-8/H-9/H-10/H-11): compiles and executes semicolon-free object types, multiline unions, abutting comments, and ternary regex ctor defaults via compileTs & compileTsx without leaking raw decorators', async () => {
+    // H-8(d): constructor default with ternary + regex containing `,` must NOT split parameter list or leak raw @Inject
+    const h8Source = `
+      import { Injectable, Inject } from '${CORE_URL}';
+      class MyService {}
+
+      @Injectable()
+      export class CtorRegexService {
+        constructor(
+          public a = 1 < 2 ? 3 : 4 >
+            /a,b/.source.length,
+          @Inject('DEP') public dep: MyService,
+        ) {}
+      }
+    `;
+    const h8Compiled = compileTs(h8Source, 'ctor-regex.ts', { importSource: CORE_URL });
+    assert.ok(!h8Compiled.includes("@Inject('DEP')"), `Raw @Inject must not leak into compiled JS:\n${h8Compiled}`);
+    assert.ok(h8Compiled.includes('this.dep = dep'), `Expected lowered parameter property this.dep = dep:\n${h8Compiled}`);
+    const h8Mod = await import(`data:text/javascript;base64,${Buffer.from(h8Compiled, 'utf8').toString('base64')}`);
+    const depObj = { ok: true };
+    const svc = new h8Mod.CtorRegexService(undefined, depObj);
+    assert.equal(svc.a, 3);
+    assert.equal(svc.dep, depObj);
+
+    // H-9 + H-10 + H-11 in browser @Component() TSX class with constructor parameter property
+    const tsxSource = `
+      import { Component } from '${CORE_URL}';
+
+      @Component()
+      export class CrossCuttingPanel {
+        private readonly cache = new Map<
+          string,
+          {
+            label: string
+            count: number
+          }
+        >();
+        private readonly data = (null as unknown) as Map<
+          string
+          | number,
+          boolean
+        > ?? new Map();
+        a: string// abutting comment
+        b = 2
+
+        constructor(private readonly title = 'Panel') {}
+
+        render() {
+          return <section>{this.title}:{this.cache.size}:{this.data.size}:{this.b}</section>;
+        }
+      }
+    `;
+    const { mod, js: compiledTsx } = await importCompiledTsx(tsxSource, 'cross-cutting-panel.tsx');
+    assert.ok(compiledTsx.includes('this.title = title'));
+    assert.ok(compiledTsx.includes('this.b = (2)') || compiledTsx.includes('this.b = 2'), `Expected field b preserved separately from a:\n${compiledTsx}`);
+    const panel = new mod.CrossCuttingPanel('Hero');
+    assert.equal(panel.a, undefined);
+    assert.equal(panel.b, 2);
+    assert.equal(renderToString(panel.render()), '<section>Hero:0:0:2</section>');
   });
 });
