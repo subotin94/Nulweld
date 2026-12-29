@@ -4428,14 +4428,14 @@ export async function startDevServer({
                 );
                 return bCheck.status === 'ok' || bCheck.status === 'forbidden';
               });
-            if (wantsHtml || (secFetchDest !== 'script' && !hasJsBarrel)) {
+            if (wantsHtml || !hasJsBarrel) {
               const check = validateFallbackCandidate(cand.root, path.join(cand.path, 'index.html'), fallbackOpts);
               if (check.status === 'forbidden') {
                 res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
                 res.end('403 Forbidden');
                 return;
               }
-              if (check.status === 'ok') {
+              if (check.status === 'ok' && (wantsHtml || secFetchDest !== 'script')) {
                 sendFile(req, res, check.path, cand.root);
                 return;
               }

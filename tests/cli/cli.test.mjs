@@ -733,6 +733,10 @@ describe('CLI regression suite — symlink escapes, XSS escaping, add hardening,
     fs.symlinkSync(outsideSecretDir, path.join(appDir, 'linked-dir'), linkType);
     // Dedicated directory junction under sub/ to cover Windows junction escapes across all fallback paths
     fs.symlinkSync(outsideSecretDir, path.join(subDir, 'junc-escape'), linkType);
+    // Dedicated directory with an escaping index.html symlink/junction (runs on Windows & POSIX without Dev Mode)
+    const subIndexEscapeDir = path.join(appDir, 'sub-index-escape');
+    fs.mkdirSync(subIndexEscapeDir, { recursive: true });
+    fs.symlinkSync(outsideSecretDir, path.join(subIndexEscapeDir, 'index.html'), linkType);
 
     // Valid filename starting with `..` MUST be allowed (fixes rel.startsWith('..') false positive)
     assert.equal(resolveSafePath(appDir, '/..foo.js'), path.join(appDir, '..foo.js'));
@@ -770,6 +774,7 @@ describe('CLI regression suite — symlink escapes, XSS escaping, add hardening,
         '/sub/junc-escape/secret',
         '/sub/junc-escape/secret.css',
         '/sub/junc-escape/',
+        '/sub-index-escape/',
       ]) {
         const res = await rawHttpGet(dev.port, bad, { Accept: '*/*', 'Sec-Fetch-Dest': 'script' });
         assert.equal(res.status, 403, `Expected 403 for ${bad}, got ${res.status}`);
