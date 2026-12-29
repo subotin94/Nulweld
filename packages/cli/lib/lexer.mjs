@@ -2392,6 +2392,278 @@ export function stripStyleCommentsPreserveStringsAndUrls(source) {
   return out;
 }
 
+/**
+ * Multiline-safe, quote- and paren-aware extractor for CSS/SCSS `@use`, `@forward`,
+ * `@import` (including multi-item comma-separated `@import 'a',\n 'b';`), and standalone `url(...)`.
+ * Preserves exact 1-based line numbers for each extracted specifier.
+ */
+export function extractStyleReferences(
+  source,
+  { includeUseForward = true, includeImport = true, includeUrls = true, alreadyCleaned = false } = {},
+) {
+  const cleaned = alreadyCleaned ? source : stripStyleCommentsPreserveStringsAndUrls(source);
+  const refs = [];
+  const len = cleaned.length;
+
+  const isWs = (c) => c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f';
+  const isIdentChar = (c) => /[a-zA-Z0-9_-]/.test(c);
+
+  const countNewlines = (from, to) => {
+    let n = 0;
+    for (let k = from; k < to; k++) {
+      if (cleaned[k] === '\n') n++;
+    }
+    return n;
+  };
+
+  const scanQuotedAt = (pos, limit = len) => {
+    const quote = cleaned[pos];
+    let p = pos + 1;
+    let out = '';
+    while (p < limit) {
+      const c = cleaned[p];
+      if (c === '\\' && p + 1 < limit) {
+        if (cleaned[p + 1] === '\r' && p + 2 < limit && cleaned[p + 2] === '\n') {
+          p += 3;
+          continue;
+        }
+        if (cleaned[p + 1] === '\n' || cleaned[p + 1] === '\r' || cleaned[p + 1] === '\f') {
+          p += 2;
+          continue;
+        }
+        out += cleaned[p + 1];
+        p += 2;
+        continue;
+      }
+      if (c === quote) {
+        return { value: out, nextPos: p + 1 };
+      }
+      out += c;
+      p++;
+    }
+    return { value: out, nextPos: p };
+  };
+
+  const scanUrlAt = (pos, limit = len) => {
+    let p = pos + 4; // after `url(`
+    while (p < limit && isWs(cleaned[p])) p++;
+    if (p < limit && (cleaned[p] === '"' || cleaned[p] === "'")) {
+      const q = scanQuotedAt(p, limit);
+      let end = q.nextPos;
+      while (end < limit && isWs(cleaned[end])) end++;
+      if (end < limit && cleaned[end] === ')') {
+        end++;
+      } else {
+        let depth = 1;
+        while (end < limit && depth > 0) {
+          const c = cleaned[end];
+          if (c === '"' || c === "'") {
+            end = scanQuotedAt(end, limit).nextPos;
+            continue;
+          }
+          if (c === '(') depth++;
+          else if (c === ')') depth--;
+          end++;
+        }
+      }
+      return { value: q.value.trim(), nextPos: end };
+    }
+    let raw = '';
+    let depth = 1;
+    while (p < limit && depth > 0) {
+      const c = cleaned[p++];
+      if (c === '\\' && p < limit) {
+        raw += cleaned[p++];
+        continue;
+      }
+      if (c === '(') {
+        depth++;
+        raw += c;
+        continue;
+      }
+      if (c === ')') {
+        depth--;
+        if (depth === 0) break;
+        raw += c;
+        continue;
+      }
+      raw += c;
+    }
+    return { value: raw.trim(), nextPos: p };
+  };
+
+  const scanNestedUrls = (from, to, baseLine) => {
+    let p = from;
+    let curLine = baseLine;
+    while (p < to) {
+      const ch = cleaned[p];
+      if (ch === '\n') {
+        curLine++;
+        p++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        const q = scanQuotedAt(p, to);
+        curLine += countNewlines(p, q.nextPos);
+        p = q.nextPos;
+        continue;
+      }
+      if (
+        (ch === 'u' || ch === 'U') &&
+        p + 4 <= to &&
+        cleaned.slice(p, p + 4).toLowerCase() === 'url(' &&
+        (p === from || !isIdentChar(cleaned[p - 1]))
+      ) {
+        const u = scanUrlAt(p, to);
+        if (u.value) refs.push({ kind: 'url', specifier: u.value, line: curLine });
+        curLine += countNewlines(p, u.nextPos);
+        p = u.nextPos;
+        continue;
+      }
+      p++;
+    }
+  };
+
+  let i = 0;
+  let line = 1;
+  while (i < len) {
+    const ch = cleaned[i];
+    if (ch === '\n') {
+      line++;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = scanQuotedAt(i, len);
+      line += countNewlines(i, q.nextPos);
+      i = q.nextPos;
+      continue;
+    }
+    if (ch === '@' && (i === 0 || !isIdentChar(cleaned[i - 1]))) {
+      let kwEnd = i + 1;
+      while (kwEnd < len && /[a-zA-Z-]/.test(cleaned[kwEnd])) kwEnd++;
+      const kw = cleaned.slice(i + 1, kwEnd).toLowerCase();
+      const wantsRule =
+        (kw === 'import' && includeImport) ||
+        ((kw === 'use' || kw === 'forward') && includeUseForward);
+      if (wantsRule && kwEnd < len && isWs(cleaned[kwEnd])) {
+        const stmtStart = kwEnd;
+        const stmtLine = line;
+        let p = stmtStart;
+        let parenDepth = 0;
+        while (p < len) {
+          const sc = cleaned[p];
+          if (sc === '"' || sc === "'") {
+            p = scanQuotedAt(p, len).nextPos;
+            continue;
+          }
+          if (sc === '(') {
+            parenDepth++;
+            p++;
+            continue;
+          }
+          if (sc === ')') {
+            if (parenDepth > 0) parenDepth--;
+            p++;
+            continue;
+          }
+          if (parenDepth === 0 && (sc === ';' || sc === '{' || sc === '}' || sc === '@')) {
+            break;
+          }
+          p++;
+        }
+        const stmtEnd = p;
+
+        if (kw === 'import') {
+          const segments = [];
+          let segStart = stmtStart;
+          let sp = stmtStart;
+          let depth = 0;
+          while (sp < stmtEnd) {
+            const sc = cleaned[sp];
+            if (sc === '"' || sc === "'") {
+              sp = scanQuotedAt(sp, stmtEnd).nextPos;
+              continue;
+            }
+            if (sc === '(') {
+              depth++;
+              sp++;
+              continue;
+            }
+            if (sc === ')') {
+              if (depth > 0) depth--;
+              sp++;
+              continue;
+            }
+            if (depth === 0 && sc === ',') {
+              segments.push({ start: segStart, end: sp });
+              segStart = sp + 1;
+              sp++;
+              continue;
+            }
+            sp++;
+          }
+          segments.push({ start: segStart, end: stmtEnd });
+
+          for (const seg of segments) {
+            let pos = seg.start;
+            while (pos < seg.end && isWs(cleaned[pos])) pos++;
+            if (pos >= seg.end) continue;
+            const specLine = stmtLine + countNewlines(stmtStart, pos);
+            let afterPrimary = pos;
+            if (cleaned[pos] === '"' || cleaned[pos] === "'") {
+              const q = scanQuotedAt(pos, seg.end);
+              const ref = q.value.trim();
+              if (ref) refs.push({ kind: 'import', specifier: ref, line: specLine });
+              afterPrimary = q.nextPos;
+            } else if (
+              pos + 4 <= seg.end &&
+              cleaned.slice(pos, pos + 4).toLowerCase() === 'url('
+            ) {
+              const u = scanUrlAt(pos, seg.end);
+              if (u.value) refs.push({ kind: 'import', specifier: u.value, line: specLine });
+              afterPrimary = u.nextPos;
+            }
+            if (includeUrls && afterPrimary < seg.end) {
+              scanNestedUrls(afterPrimary, seg.end, stmtLine + countNewlines(stmtStart, afterPrimary));
+            }
+          }
+        } else {
+          let pos = stmtStart;
+          while (pos < stmtEnd && isWs(cleaned[pos])) pos++;
+          if (pos < stmtEnd && (cleaned[pos] === '"' || cleaned[pos] === "'")) {
+            const specLine = stmtLine + countNewlines(stmtStart, pos);
+            const q = scanQuotedAt(pos, stmtEnd);
+            const ref = q.value.trim();
+            if (ref) refs.push({ kind: kw, specifier: ref, line: specLine });
+          }
+        }
+
+        const advanceEnd = stmtEnd < len && cleaned[stmtEnd] === ';' ? stmtEnd + 1 : stmtEnd;
+        line += countNewlines(i, advanceEnd);
+        i = advanceEnd;
+        continue;
+      }
+    }
+    if (
+      includeUrls &&
+      (ch === 'u' || ch === 'U') &&
+      i + 4 <= len &&
+      cleaned.slice(i, i + 4).toLowerCase() === 'url(' &&
+      (i === 0 || !isIdentChar(cleaned[i - 1]))
+    ) {
+      const u = scanUrlAt(i, len);
+      if (u.value) refs.push({ kind: 'url', specifier: u.value, line });
+      line += countNewlines(i, u.nextPos);
+      i = u.nextPos;
+      continue;
+    }
+    i++;
+  }
+
+  return refs;
+}
+
 export function extractAssetStringTokens(source) {
   const tokens = tokenizeJS(source);
   const matches = [];

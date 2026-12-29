@@ -357,6 +357,8 @@ class JsLexState {
     this.rootFrame = {
       delim: 'root',
       kind: rootKind,
+      isStmtBlock: initialKind === 'block',
+      isTypeLiteral: false,
       isTemplate: false,
       isClassBody: initialKind === 'class',
       hasSemi: false,
@@ -365,7 +367,7 @@ class JsLexState {
       inCaseClause: false,
     };
 
-    /** @type {Array<{ delim: string, kind: string, isTemplate: boolean, isClassBody: boolean, hasSemi: boolean, fnIsExpr: boolean, ternaryDepth: number, inCaseClause: boolean }>} */
+    /** @type {Array<{ delim: string, kind: string, isStmtBlock: boolean, isTypeLiteral: boolean, isTemplate: boolean, isClassBody: boolean, hasSemi: boolean, fnIsExpr: boolean, ternaryDepth: number, inCaseClause: boolean }>} */
     this.stack = [];
 
     /** @type {{ isExpr: boolean, stackDepth: number, afterParams: boolean, inReturnType: boolean, typeComplete: boolean } | null} */
@@ -391,6 +393,13 @@ class JsLexState {
   isInsideClassBody() {
     const top = this.topFrame();
     return Boolean(top.isClassBody);
+  }
+
+  hasTypeLiteralAncestor() {
+    for (let i = this.stack.length - 1; i >= 0; i--) {
+      if (this.stack[i].isTypeLiteral) return true;
+    }
+    return false;
   }
 
   prevCanEndStatement() {
@@ -427,13 +436,8 @@ class JsLexState {
   isAtStatementStart() {
     const top = this.topFrame();
     if (top.isClassBody) return false;
-    if (top.delim === 'root') {
-      if (top.kind !== 'block') return false;
-    } else if (top.delim === '{') {
-      if (top.kind !== 'block') return false;
-    } else {
-      return false;
-    }
+    if (top.delim !== 'root' && top.delim !== '{') return false;
+    if (!top.isStmtBlock) return false;
     const prev = this.prev;
     if (prev.type === 'start') return true;
     if (prev.type === 'punct') {
@@ -646,7 +650,7 @@ class JsLexState {
     }
 
     if (word === 'case' || (word === 'default' && !this.prevWasExport)) {
-      if ((top.delim === 'root' && top.kind === 'block') || (top.delim === '{' && top.kind === 'block' && !top.isClassBody)) {
+      if ((top.delim === 'root' || top.delim === '{') && top.isStmtBlock && !top.isClassBody) {
         top.inCaseClause = true;
       }
     }
@@ -669,7 +673,7 @@ class JsLexState {
   /**
    * Record an opening `{` (or `${` when `isTemplateExpr` is true).
    * @param {boolean} [isTemplateExpr=false]
-   * @param {'block' | 'expr' | 'class' | null} [forcedKind=null]
+   * @param {'block' | 'expr' | 'class' | 'type' | null} [forcedKind=null]
    * @returns {'block' | 'expr'}
    */
   onOpenBrace(isTemplateExpr = false, forcedKind = null) {
@@ -677,6 +681,8 @@ class JsLexState {
       this.stack.push({
         delim: '{',
         kind: 'expr',
+        isStmtBlock: false,
+        isTypeLiteral: false,
         isTemplate: true,
         isClassBody: false,
         hasSemi: false,
@@ -697,15 +703,24 @@ class JsLexState {
     const prev = this.prev;
     /** @type {'block' | 'expr'} */
     let kind = 'expr';
+    let isStmtBlock = false;
     let isClassBody = false;
+    let isTypeLiteral = false;
 
     if (forcedKind !== null) {
       if (forcedKind === 'class') {
         kind = 'block';
         isClassBody = true;
+      } else if (forcedKind === 'type') {
+        kind = 'expr';
+        isTypeLiteral = true;
       } else {
         kind = forcedKind;
+        isStmtBlock = forcedKind === 'block';
       }
+    } else if (top.isTypeLiteral || this.hasTypeLiteralAncestor()) {
+      kind = 'expr';
+      isTypeLiteral = true;
     } else if (this.pendingClass && this.stack.length === this.pendingClass.stackDepth) {
       kind = this.pendingClass.isExpr ? 'expr' : 'block';
       isClassBody = true;
@@ -714,25 +729,30 @@ class JsLexState {
       if (this.pendingFunc.inReturnType && !this.pendingFunc.typeComplete) {
         // Object literal return type `: { a: number }` — NOT the function body
         kind = 'expr';
+        isTypeLiteral = true;
       } else {
         kind = this.pendingFunc.isExpr ? 'expr' : 'block';
+        isStmtBlock = true;
         this.pendingFunc = null;
       }
     } else if (prev.type === 'punct' && prev.value === '=>') {
       kind = 'block';
+      isStmtBlock = true;
     } else if (
       prev.type === 'punct' &&
       prev.value === ')' &&
       (prev.parenKind === 'control' || prev.parenKind === 'for' || prev.parenKind === 'switch' || prev.parenKind === 'catch')
     ) {
       kind = 'block';
+      isStmtBlock = true;
     } else if (
       prev.type === 'punct' &&
       prev.value === ')' &&
       top.delim === '{' &&
-      (top.kind === 'expr' || top.isClassBody)
+      ((!top.isStmtBlock && !top.isTemplate && !top.isTypeLiteral) || top.isClassBody)
     ) {
       kind = 'block';
+      isStmtBlock = true;
     } else if (
       (prev.type === 'keyword' || prev.type === 'ident') &&
       (
@@ -745,30 +765,40 @@ class JsLexState {
       )
     ) {
       kind = 'block';
+      isStmtBlock = true;
     } else if (
-      (top.delim === 'root' && top.kind === 'block' && !top.isClassBody) ||
-      (top.delim === '{' && top.kind === 'block' && !top.isClassBody)
+      (top.delim === 'root' || top.delim === '{') &&
+      top.isStmtBlock &&
+      !top.isClassBody
     ) {
       if (prev.type === 'start') {
         kind = 'block';
+        isStmtBlock = true;
       } else if (prev.type === 'punct') {
         if (prev.value === ';' || prev.value === '{') {
           kind = 'block';
+          isStmtBlock = true;
         } else if (prev.value === '}' && prev.closedKind === 'block') {
           kind = 'block';
+          isStmtBlock = true;
         } else if (prev.value === ':' && prev.colonKind === 'stmt') {
           kind = 'block';
+          isStmtBlock = true;
         } else if (this.hadNewline && this.prevCanEndStatement()) {
           kind = 'block';
+          isStmtBlock = true;
         }
       } else if (this.hadNewline && this.prevCanEndStatement()) {
         kind = 'block';
+        isStmtBlock = true;
       }
     }
 
     this.stack.push({
       delim: '{',
       kind,
+      isStmtBlock,
+      isTypeLiteral,
       isTemplate: false,
       isClassBody,
       hasSemi: false,
@@ -843,6 +873,8 @@ class JsLexState {
       this.stack.push({
         delim: '(',
         kind,
+        isStmtBlock: false,
+        isTypeLiteral: false,
         isTemplate: false,
         isClassBody: false,
         hasSemi: false,
@@ -872,7 +904,7 @@ class JsLexState {
         parenKind === 'expr' &&
         !this.pendingFunc &&
         newTop.delim === '{' &&
-        (newTop.kind === 'expr' || newTop.isClassBody)
+        ((!newTop.isStmtBlock && !newTop.isTemplate && !newTop.isTypeLiteral) || newTop.isClassBody)
       ) {
         this.pendingFunc = {
           isExpr: false,
@@ -903,6 +935,8 @@ class JsLexState {
       this.stack.push({
         delim: '[',
         kind: 'expr',
+        isStmtBlock: false,
+        isTypeLiteral: false,
         isTemplate: false,
         isClassBody: false,
         hasSemi: false,
@@ -956,7 +990,8 @@ class JsLexState {
       } else if (
         this.prevIdentStartedStmt &&
         !top.isClassBody &&
-        ((top.delim === 'root' && top.kind === 'block') || (top.delim === '{' && top.kind === 'block'))
+        (top.delim === 'root' || top.delim === '{') &&
+        top.isStmtBlock
       ) {
         colonKind = 'stmt';
       }
@@ -1047,7 +1082,7 @@ class JsLexState {
     if (this.pendingFunc && this.pendingFunc.inReturnType && this.stack.length === this.pendingFunc.stackDepth) {
       if (sym === '=>' || sym === '|' || sym === '&' || sym === '<') {
         this.pendingFunc.typeComplete = false;
-      } else if (sym === '>') {
+      } else if (sym === '>' || sym === '>>' || sym === '>>>') {
         this.pendingFunc.typeComplete = true;
       }
     }
@@ -1193,6 +1228,18 @@ function scanBalanced(src, p, openCode, closeCode, end = src.length, initialBrac
 }
 
 /**
+ * Whether `lex`'s previous token can legally precede a TypeScript generic `<...>` argument/parameter list.
+ * Numeric, string, template, and regex literals can never take generic type arguments.
+ * @param {JsLexState | null | undefined} lex
+ * @returns {boolean}
+ */
+function canPrecedeTypeArgsInExpr(lex) {
+  if (!lex) return true;
+  const t = lex.prev.type;
+  return t !== 'number' && t !== 'string' && t !== 'template' && t !== 'regex';
+}
+
+/**
  * Attempt to scan a TypeScript generic type-argument / type-parameter list `<...>` inside an
  * expression context (e.g. `new Map<\n K, { a: string; b: Map<X, Y>; }\n>()`, `fn<T>()`,
  * `sql<Row>\`...\``, `foo as Map<\n K, V\n>`, `<T = string>(x: T) => x`).
@@ -1201,73 +1248,95 @@ function scanBalanced(src, p, openCode, closeCode, end = src.length, initialBrac
  * @param {string} src
  * @param {number} ltPos
  * @param {number} end
+ * @param {Set<number> | null} [failedLt=null]
  * @returns {number}
  */
-function scanTypeArgumentsInExpr(src, ltPos, end) {
+function scanTypeArgumentsInExpr(src, ltPos, end, failedLt = null) {
   if (ltPos >= end || src.charCodeAt(ltPos) !== 60) return -1;
+  if (failedLt && failedLt.has(ltPos)) return -1;
   // Reject `<=` and `<<`
   const nextCh = ltPos + 1 < end ? src.charCodeAt(ltPos + 1) : -1;
-  if (nextCh === 61 || nextCh === 60) return -1;
+  if (nextCh === 61 || nextCh === 60) {
+    if (failedLt) failedLt.add(ltPos);
+    return -1;
+  }
 
   let p = ltPos + 1;
-  let angle = 1;
+  /** @type {Array<{ pos: number, topLevel: boolean, condExtendsDepth: number, condQuestionDepth: number, inInfer: boolean }>} */
+  const angleStack = [{ pos: ltPos, topLevel: true, condExtendsDepth: 0, condQuestionDepth: 0, inInfer: false }];
   let paren = 0;
   let brace = 0;
   let bracket = 0;
   let hasAnyContent = false;
   let sawTopLevelEquals = false;
   let sawTopLevelTypeAtom = false;
-  let lastWasNewline = false;
+  let prevWasLiteral = false;
+  let prevWasDot = false;
+
+  const fail = () => {
+    if (failedLt) {
+      failedLt.add(ltPos);
+      for (let i = 0; i < angleStack.length; i++) {
+        if (angleStack[i].topLevel) failedLt.add(angleStack[i].pos);
+      }
+    }
+    return -1;
+  };
 
   while (p < end) {
     const ch = src.charCodeAt(p);
     if (isWhitespace(ch)) {
-      const wsStart = p;
       p = skipWsAndComments(src, p, end);
-      if (hasNewlineBetween(src, wsStart, p)) lastWasNewline = true;
       continue;
     }
     if (ch === 34 || ch === 39) {
+      if (paren === 0 && brace === 0 && bracket === 0 && sawTopLevelTypeAtom) return fail();
       p = skipString(src, p, end);
       hasAnyContent = true;
       if (paren === 0 && brace === 0 && bracket === 0) {
         sawTopLevelTypeAtom = true;
-        lastWasNewline = false;
+        prevWasLiteral = true;
+        prevWasDot = false;
       }
       continue;
     }
     if (ch === 96) {
+      if (paren === 0 && brace === 0 && bracket === 0 && sawTopLevelTypeAtom) return fail();
       p = skipTemplate(src, p, end);
       hasAnyContent = true;
       if (paren === 0 && brace === 0 && bracket === 0) {
         sawTopLevelTypeAtom = true;
-        lastWasNewline = false;
+        prevWasLiteral = true;
+        prevWasDot = false;
       }
       continue;
     }
     if (ch === 47 && p + 1 < end) {
       const nc = src.charCodeAt(p + 1);
       if (nc === 47 || nc === 42) {
-        const cs = p;
         p = skipWsAndComments(src, p, end);
-        if (hasNewlineBetween(src, cs, p)) lastWasNewline = true;
         continue;
       }
-      if (paren === 0 && brace === 0 && bracket === 0) return -1;
+      if (paren === 0 && brace === 0 && bracket === 0) return fail();
     }
 
     if (ch === 40) {
       hasAnyContent = true;
       paren++;
+      if (paren === 1 && brace === 0 && bracket === 0) {
+        prevWasLiteral = false;
+        prevWasDot = false;
+      }
       p++;
       continue;
     }
     if (ch === 41) {
-      if (paren === 0) return -1;
+      if (paren === 0) return fail();
       paren--;
       if (paren === 0 && brace === 0 && bracket === 0) {
         sawTopLevelTypeAtom = true;
-        lastWasNewline = false;
+        prevWasLiteral = false;
+        prevWasDot = false;
       }
       p++;
       continue;
@@ -1275,15 +1344,20 @@ function scanTypeArgumentsInExpr(src, ltPos, end) {
     if (ch === 123) {
       hasAnyContent = true;
       brace++;
+      if (brace === 1 && paren === 0 && bracket === 0) {
+        prevWasLiteral = false;
+        prevWasDot = false;
+      }
       p++;
       continue;
     }
     if (ch === 125) {
-      if (brace === 0) return -1;
+      if (brace === 0) return fail();
       brace--;
       if (paren === 0 && brace === 0 && bracket === 0) {
         sawTopLevelTypeAtom = true;
-        lastWasNewline = false;
+        prevWasLiteral = false;
+        prevWasDot = false;
       }
       p++;
       continue;
@@ -1291,15 +1365,20 @@ function scanTypeArgumentsInExpr(src, ltPos, end) {
     if (ch === 91) {
       hasAnyContent = true;
       bracket++;
+      if (bracket === 1 && paren === 0 && brace === 0) {
+        prevWasLiteral = false;
+        prevWasDot = false;
+      }
       p++;
       continue;
     }
     if (ch === 93) {
-      if (bracket === 0) return -1;
+      if (bracket === 0) return fail();
       bracket--;
       if (paren === 0 && brace === 0 && bracket === 0) {
         sawTopLevelTypeAtom = true;
-        lastWasNewline = false;
+        prevWasLiteral = false;
+        prevWasDot = false;
       }
       p++;
       continue;
@@ -1307,12 +1386,14 @@ function scanTypeArgumentsInExpr(src, ltPos, end) {
 
     if (ch === 60) {
       const nc = p + 1 < end ? src.charCodeAt(p + 1) : -1;
-      if (paren === 0 && brace === 0 && bracket === 0 && (nc === 61 || nc === 60)) return -1;
+      const isTop = paren === 0 && brace === 0 && bracket === 0;
+      if (isTop && (nc === 61 || nc === 60 || prevWasLiteral)) return fail();
       hasAnyContent = true;
-      angle++;
-      if (paren === 0 && brace === 0 && bracket === 0) {
+      angleStack.push({ pos: p, topLevel: isTop, condExtendsDepth: 0, condQuestionDepth: 0, inInfer: false });
+      if (isTop) {
         sawTopLevelTypeAtom = false;
-        lastWasNewline = false;
+        prevWasLiteral = false;
+        prevWasDot = false;
       }
       p++;
       continue;
@@ -1322,50 +1403,91 @@ function scanTypeArgumentsInExpr(src, ltPos, end) {
         // Ignore `>` in `=>` function type arrow
         if (paren === 0 && brace === 0 && bracket === 0) {
           sawTopLevelTypeAtom = false;
-          lastWasNewline = false;
+          prevWasLiteral = false;
+          prevWasDot = false;
         }
         p++;
         continue;
       }
-      angle--;
+      const closedFrame = angleStack.pop();
       p++;
-      if (angle === 0) {
-        if (!hasAnyContent || paren !== 0 || brace !== 0 || bracket !== 0) return -1;
+      if (paren === 0 && brace === 0 && bracket === 0 && closedFrame && closedFrame.condQuestionDepth > 0) {
+        return fail();
+      }
+      if (angleStack.length === 0) {
+        if (!hasAnyContent || paren !== 0 || brace !== 0 || bracket !== 0) return fail();
         const afterGenWs = skipWsAndComments(src, p, end);
         if (sawTopLevelEquals) {
           // Only valid for generic arrow type parameters `<T = Default>(...) => ...`
-          if (afterGenWs >= end || src.charCodeAt(afterGenWs) !== 40) return -1;
+          if (afterGenWs >= end || src.charCodeAt(afterGenWs) !== 40) return fail();
           const afterParams = scanBalanced(src, afterGenWs, 40, 41, end);
-          if (afterParams === -1) return -1;
+          if (afterParams === -1) return fail();
           const afterParamsWs = skipWsAndComments(src, afterParams, end);
-          if (afterParamsWs >= end) return -1;
+          if (afterParamsWs >= end) return fail();
           const ac = src.charCodeAt(afterParamsWs);
           if (ac === 58) return p;
           if (ac === 61 && src.charCodeAt(afterParamsWs + 1) === 62) return p;
-          return -1;
+          return fail();
         }
         if (afterGenWs >= end) return p;
         const ac = src.charCodeAt(afterGenWs);
         if (
           ac === 40 || ac === 96 || ac === 59 || ac === 44 ||
           ac === 41 || ac === 93 || ac === 125 || ac === 46 ||
-          (ac === 63 && src.charCodeAt(afterGenWs + 1) === 46) ||
+          ac === 91 || ac === 124 || ac === 38 || ac === 58 ||
+          (ac === 63 && (src.charCodeAt(afterGenWs + 1) === 46 || src.charCodeAt(afterGenWs + 1) === 63)) || // `?.`, `??`
+          (ac === 61 && (src.charCodeAt(afterGenWs + 1) === 62 || src.charCodeAt(afterGenWs + 1) === 61)) || // `=>`, `==`, `===`
+          (ac === 33 && src.charCodeAt(afterGenWs + 1) === 61) || // `!=`, `!==`
           hasNewlineBetween(src, p, afterGenWs)
         ) {
           return p;
         }
-        return -1;
+        // Postfix TS non-null assertion `!` (reject prefix `!flag` / `!/regex/` / `!0`)
+        if (ac === 33) {
+          const afterBang = skipWsAndComments(src, afterGenWs + 1, end);
+          if (afterBang >= end || hasNewlineBetween(src, afterGenWs + 1, afterBang)) return p;
+          const bc = src.charCodeAt(afterBang);
+          if (
+            bc === 46 || bc === 40 || bc === 91 || bc === 59 || bc === 44 ||
+            bc === 41 || bc === 93 || bc === 125 || bc === 58 || bc === 63 ||
+            bc === 38 || bc === 124 || bc === 61 || bc === 33 || bc === 43 ||
+            bc === 45 || bc === 42 || bc === 37 || bc === 94 || bc === 60 || bc === 62
+          ) {
+            return p;
+          }
+          if (isIdentStart(bc)) {
+            let bw = afterBang + 1;
+            while (bw < end && isIdentPart(src.charCodeAt(bw))) bw++;
+            const bword = src.slice(afterBang, bw);
+            if (bword === 'as' || bword === 'satisfies' || bword === 'in' || bword === 'instanceof') {
+              return p;
+            }
+          }
+          return fail();
+        }
+        // Type assertion / satisfies directly after generic type (`raw as Map<K, V> satisfies ...`, `... as ...`)
+        if (isIdentStart(ac)) {
+          let wEnd = afterGenWs + 1;
+          while (wEnd < end && isIdentPart(src.charCodeAt(wEnd))) wEnd++;
+          const nextWord = src.slice(afterGenWs, wEnd);
+          if (nextWord === 'as' || nextWord === 'satisfies') {
+            return p;
+          }
+        }
+        return fail();
       }
       if (paren === 0 && brace === 0 && bracket === 0) {
         sawTopLevelTypeAtom = true;
-        lastWasNewline = false;
+        prevWasLiteral = false;
+        prevWasDot = false;
       }
       continue;
     }
 
     if (paren === 0 && brace === 0 && bracket === 0) {
+      const topAngle = angleStack[angleStack.length - 1];
       // Semicolon at top-level of `<...>` is never a TS type argument (object types live inside `{...}`)
-      if (ch === 59) return -1;
+      if (ch === 59) return fail();
       // Reject expression-only binary/assignment/update operators at top-level
       if (
         (ch === 38 && src.charCodeAt(p + 1) === 38) || // `&&`
@@ -1373,27 +1495,71 @@ function scanTypeArgumentsInExpr(src, ltPos, end) {
         (ch === 61 && src.charCodeAt(p + 1) === 61) || // `==`
         (ch === 33 && src.charCodeAt(p + 1) === 61) || // `!=`
         (ch === 63 && src.charCodeAt(p + 1) === 63) || // `??`
-        (ch === 43 && (src.charCodeAt(p + 1) === 43 || src.charCodeAt(p + 1) === 61)) || // `++`, `+=`
+        ch === 43 || // `+`, `++`, `+=` (never valid at top level of TS type arguments)
         (ch === 45 && (src.charCodeAt(p + 1) === 45 || src.charCodeAt(p + 1) === 61)) || // `--`, `-=`
         ch === 42 || ch === 37 || ch === 94 || ch === 126 || ch === 33 // `*`, `%`, `^`, `~`, `!`
       ) {
-        return -1;
+        return fail();
+      }
+      // Unary negative numeric literal `-1` only when `!sawTopLevelTypeAtom`
+      if (ch === 45) {
+        if (sawTopLevelTypeAtom) return fail();
+        const afterMinus = skipWsAndComments(src, p + 1, end);
+        if (afterMinus >= end) return fail();
+        const mc = src.charCodeAt(afterMinus);
+        if (!(mc >= 48 && mc <= 57)) return fail();
+        hasAnyContent = true;
+        sawTopLevelTypeAtom = false;
+        prevWasLiteral = false;
+        prevWasDot = false;
+        p++;
+        continue;
       }
       if (ch === 61) {
         if (src.charCodeAt(p + 1) === 62) {
           // `=>` function type arrow
           hasAnyContent = true;
           sawTopLevelTypeAtom = false;
-          lastWasNewline = false;
+          prevWasLiteral = false;
+          prevWasDot = false;
+          topAngle.inInfer = false;
           p += 2;
           continue;
         }
-        // Single `=` is only valid as a default type parameter `<T = Default>`
-        if (angle !== 1 || !sawTopLevelTypeAtom) return -1;
+        // Single `=` is valid as a default type parameter `<T = Default>` (including nested `<T = Default>(x: T) => T`)
+        if (angleStack.length < 1 || !sawTopLevelTypeAtom || topAngle.condQuestionDepth > 0) return fail();
         hasAnyContent = true;
-        sawTopLevelEquals = true;
+        if (angleStack.length === 1) sawTopLevelEquals = true;
         sawTopLevelTypeAtom = false;
-        lastWasNewline = false;
+        prevWasLiteral = false;
+        prevWasDot = false;
+        topAngle.condExtendsDepth = 0;
+        topAngle.inInfer = false;
+        p++;
+        continue;
+      }
+      if (ch === 63) {
+        // Conditional type `?` is only valid after `extends` in the current angle frame
+        if (topAngle.condExtendsDepth <= 0) return fail();
+        topAngle.condExtendsDepth--;
+        topAngle.condQuestionDepth++;
+        topAngle.inInfer = false;
+        hasAnyContent = true;
+        sawTopLevelTypeAtom = false;
+        prevWasLiteral = false;
+        prevWasDot = false;
+        p++;
+        continue;
+      }
+      if (ch === 58) {
+        // Conditional type `:` is only valid after a matching conditional `?` in the current angle frame
+        if (topAngle.condQuestionDepth <= 0) return fail();
+        topAngle.condQuestionDepth--;
+        topAngle.inInfer = false;
+        hasAnyContent = true;
+        sawTopLevelTypeAtom = false;
+        prevWasLiteral = false;
+        prevWasDot = false;
         p++;
         continue;
       }
@@ -1403,53 +1569,93 @@ function scanTypeArgumentsInExpr(src, ltPos, end) {
         while (p < end && isIdentPart(src.charCodeAt(p))) p++;
         const word = src.slice(s, p);
         hasAnyContent = true;
-        const isTypeConnector =
-          word === 'extends' || word === 'is' || word === 'in' || word === 'asserts';
+        if (prevWasDot) {
+          sawTopLevelTypeAtom = true;
+          prevWasLiteral = false;
+          prevWasDot = false;
+          continue;
+        }
+        if (word === 'extends') {
+          if (!sawTopLevelTypeAtom) return fail();
+          if (topAngle.inInfer) {
+            topAngle.inInfer = false;
+          } else {
+            topAngle.condExtendsDepth++;
+          }
+          sawTopLevelTypeAtom = false;
+          prevWasLiteral = false;
+          prevWasDot = false;
+          continue;
+        }
+        if (word === 'is') {
+          sawTopLevelTypeAtom = false;
+          prevWasLiteral = false;
+          prevWasDot = false;
+          continue;
+        }
         const isTypePrefix =
           word === 'keyof' || word === 'typeof' || word === 'readonly' ||
           word === 'infer' || word === 'unique' || word === 'new' ||
-          word === 'abstract' || word === 'const' || word === 'out';
-        if (isTypeConnector) {
+          word === 'abstract' || word === 'const' || word === 'out' ||
+          word === 'in' || word === 'asserts';
+        if (isTypePrefix) {
+          if (sawTopLevelTypeAtom) return fail();
+          if (word === 'infer') topAngle.inInfer = true;
           sawTopLevelTypeAtom = false;
-          lastWasNewline = false;
-        } else if (isTypePrefix) {
-          if (sawTopLevelTypeAtom && lastWasNewline) return -1;
-          sawTopLevelTypeAtom = false;
-          lastWasNewline = false;
+          prevWasLiteral = false;
+          prevWasDot = false;
         } else {
-          if (sawTopLevelTypeAtom) return -1;
+          if (sawTopLevelTypeAtom) return fail();
           sawTopLevelTypeAtom = true;
-          lastWasNewline = false;
+          prevWasLiteral = false;
+          prevWasDot = false;
         }
         continue;
       }
       if (ch >= 48 && ch <= 57) {
-        if (sawTopLevelTypeAtom) return -1;
+        if (sawTopLevelTypeAtom) return fail();
         hasAnyContent = true;
         p++;
-        while (p < end && (isIdentPart(src.charCodeAt(p)) || src.charCodeAt(p) === 46)) p++;
+        while (p < end) {
+          const nc = src.charCodeAt(p);
+          if (isIdentPart(nc) || nc === 46) {
+            if ((nc === 101 || nc === 69) && (src.charCodeAt(p + 1) === 43 || src.charCodeAt(p + 1) === 45)) {
+              p += 2;
+              continue;
+            }
+            p++;
+          } else {
+            break;
+          }
+        }
         sawTopLevelTypeAtom = true;
-        lastWasNewline = false;
+        prevWasLiteral = true;
+        prevWasDot = false;
         continue;
       }
-      // Valid type punctuation: `,`, `|`, `&`, `?`, `:`, `.`, `-`, `+`
-      if (
-        ch === 44 || ch === 124 || ch === 38 || ch === 63 ||
-        ch === 58 || ch === 46 || ch === 45 || ch === 43
-      ) {
+      // Valid top-level type punctuation: `,`, `|`, `&`, `.`
+      if (ch === 44 || ch === 124 || ch === 38 || ch === 46) {
+        if (ch === 44) {
+          if (topAngle.condQuestionDepth > 0) return fail();
+          topAngle.condExtendsDepth = 0;
+        }
+        if (ch !== 46) {
+          topAngle.inInfer = false;
+        }
         hasAnyContent = true;
         sawTopLevelTypeAtom = false;
-        lastWasNewline = false;
+        prevWasLiteral = false;
+        prevWasDot = ch === 46;
         p++;
         continue;
       }
-      return -1;
+      return fail();
     }
 
     p++;
   }
 
-  return -1;
+  return fail();
 }
 
 /**
@@ -1677,7 +1883,9 @@ function containsOuterAwait(code) {
           const top = lex.topFrame();
           const isObjKey =
             top.delim === '{' &&
-            top.kind === 'expr' &&
+            !top.isStmtBlock &&
+            !top.isTemplate &&
+            !top.isClassBody &&
             afterAw < len &&
             (code.charCodeAt(afterAw) === 58 || code.charCodeAt(afterAw) === 40) &&
             (lex.prev.type === 'punct' && (lex.prev.value === '{' || lex.prev.value === ','));
@@ -1787,12 +1995,25 @@ function peekNextToken(expr, start, len) {
   return { type: 'punct', value: expr[q] };
 }
 
+/** Identifier tokens inside a TS type literal that precede a member name or type operand and never end a member. */
+const TYPE_MEMBER_NON_END_IDENTS = new Set([
+  'readonly', 'get', 'set', 'static', 'public', 'private', 'protected',
+  'abstract', 'override', 'async', 'keyof', 'infer', 'unique', 'is', 'asserts', 'out',
+]);
+
+/** Type-operator identifiers that keep a `typeExprCtx` (`as` / `satisfies` / param / return type) expecting a type. */
+const TYPE_EXPR_CONTINUES_IDENTS = new Set([
+  'extends', 'keyof', 'typeof', 'readonly', 'infer', 'unique', 'new', 'abstract',
+  'is', 'asserts', 'in', 'out',
+]);
+
 /**
  * Collapse a JS/TS expression onto a single line safely so post-class decorator
  * calls never shift line numbers of subsequent classes in the same file.
  * Strips `//` comments, collapses multiline `/* ... *\/` comments, preserves
  * strings, regexes, and template literals untouched, and inserts ASI semicolons
- * inside multiline statement blocks (`=> { ... }`, `function() { ... }`, method blocks).
+ * inside multiline statement blocks (`=> { ... }`, `function() { ... }`, method blocks)
+ * and multiline semicolon-free TypeScript object type literals (`{ a: number\n b: string }`).
  * @param {string} expr
  * @returns {string}
  */
@@ -1801,10 +2022,65 @@ function collapseInlineJs(expr) {
   const len = expr.length;
   let p = 0;
   const lex = new JsLexState('expr');
+  /** @type {Set<number>} */
+  const failedLt = new Set();
+  let typeAngleEnd = 0;
+  /** @type {{ stackDepth: number, typeComplete: boolean, condExtends: number, condQuestion: number, stopOnArrow: boolean, forPendingFunc: boolean } | null} */
+  let typeExprCtx = null;
+
+  const prevCanEndTypeMember = () => {
+    const prev = lex.prev;
+    if (prev.type === 'number' || prev.type === 'string' || prev.type === 'template') return true;
+    if (prev.type === 'keyword') return prev.value === 'void';
+    if (prev.type === 'ident') return !TYPE_MEMBER_NON_END_IDENTS.has(prev.value);
+    if (prev.type === 'punct') {
+      return (
+        prev.value === ')' || prev.value === ']' || prev.value === '}' ||
+        prev.value === '>' || prev.value === '>>' || prev.value === '>>>'
+      );
+    }
+    return false;
+  };
+
+  const shouldInsertTypeMemberSemi = (nextStart) => {
+    const top = lex.topFrame();
+    if (top.delim !== '{' || !top.isTypeLiteral) return false;
+    if (out.trimEnd().endsWith(';') || out.trimEnd().endsWith(',')) return false;
+    if (!prevCanEndTypeMember()) return false;
+
+    const next = peekNextToken(expr, nextStart, len);
+    if (next.type === 'eof') return false;
+    if (next.type === 'ident' && (next.value === 'extends' || next.value === 'is')) {
+      return false;
+    }
+    if (next.type === 'punct') {
+      if (
+        next.value === '}' || next.value === ',' || next.value === ';' ||
+        next.value === ')' || next.value === ']' ||
+        next.value === '>' || next.value === '>>' || next.value === '>>>' ||
+        next.value === '|' || next.value === '&' || next.value === '=>' ||
+        next.value === '?' || next.value === ':' || next.value === '.' ||
+        next.value === '?.' || next.value === '='
+      ) {
+        return false;
+      }
+      if (next.value === '<') {
+        const q = skipWsAndComments(expr, nextStart, len);
+        const afterAngle = scanBalanced(expr, q, 60, 62, len);
+        if (afterAngle === -1) return false;
+        const afterAngleWs = skipWsAndComments(expr, afterAngle, len);
+        return afterAngleWs < len && expr.charCodeAt(afterAngleWs) === 40;
+      }
+    }
+    return true;
+  };
 
   const shouldInsertAsiSemi = (nextStart) => {
     const top = lex.topFrame();
-    if (top.delim !== '{' || top.kind !== 'block' || top.isClassBody) return false;
+    if (top.delim === '{' && top.isTypeLiteral) {
+      return shouldInsertTypeMemberSemi(nextStart);
+    }
+    if (top.delim !== '{' || !top.isStmtBlock || top.isClassBody) return false;
     if (out.trimEnd().endsWith(';')) return false;
 
     const next = peekNextToken(expr, nextStart, len);
@@ -1849,6 +2125,124 @@ function collapseInlineJs(expr) {
     return true;
   };
 
+  /**
+   * Update `typeExprCtx` after processing punctuator `sym` located at `symPos`.
+   * @param {string} sym
+   * @param {number} symPos
+   * @param {{ type: string, value: string }} prevTok
+   * @param {{ delim: string, ternaryDepth: number, inCaseClause: boolean, isTypeLiteral: boolean }} topBefore
+   */
+  const updateTypeExprOnPunct = (sym, symPos, prevTok, topBefore) => {
+    if (sym === ':') {
+      if (lex.pendingFunc && lex.pendingFunc.inReturnType && lex.stack.length === lex.pendingFunc.stackDepth) {
+        typeExprCtx = {
+          stackDepth: lex.stack.length,
+          typeComplete: false,
+          condExtends: 0,
+          condQuestion: 0,
+          stopOnArrow: false,
+          forPendingFunc: true,
+        };
+        return;
+      }
+      if (
+        topBefore.delim === '(' &&
+        !lex.hasTypeLiteralAncestor() &&
+        (topBefore.ternaryDepth === 0 || (topBefore.ternaryDepth === 1 && prevTok.type === 'punct' && prevTok.value === '?'))
+      ) {
+        if (topBefore.ternaryDepth === 1) topBefore.ternaryDepth = 0;
+        typeExprCtx = {
+          stackDepth: lex.stack.length,
+          typeComplete: false,
+          condExtends: 0,
+          condQuestion: 0,
+          stopOnArrow: false,
+          forPendingFunc: false,
+        };
+        return;
+      }
+      if (
+        prevTok.type === 'punct' &&
+        prevTok.value === ')' &&
+        topBefore.ternaryDepth === 0 &&
+        !topBefore.inCaseClause &&
+        !topBefore.isTypeLiteral &&
+        !lex.hasTypeLiteralAncestor() &&
+        !typeExprCtx
+      ) {
+        typeExprCtx = {
+          stackDepth: lex.stack.length,
+          typeComplete: false,
+          condExtends: 0,
+          condQuestion: 0,
+          stopOnArrow: true,
+          forPendingFunc: false,
+        };
+        return;
+      }
+    }
+
+    if (!typeExprCtx) return;
+    if (lex.stack.length < typeExprCtx.stackDepth) {
+      typeExprCtx = null;
+      return;
+    }
+    if (lex.stack.length !== typeExprCtx.stackDepth) return;
+    if (symPos < typeAngleEnd) {
+      if (sym === '>' || sym === '>>' || sym === '>>>') {
+        typeExprCtx.typeComplete = true;
+      }
+      return;
+    }
+
+    if (sym === ')' || sym === ']') {
+      typeExprCtx.typeComplete = true;
+      return;
+    }
+    if (sym === '(' || sym === '[') {
+      return;
+    }
+    if (sym === '|' || sym === '&' || sym === '<' || sym === '.') {
+      typeExprCtx.typeComplete = false;
+      return;
+    }
+    if (sym === '>' || sym === '>>' || sym === '>>>') {
+      typeExprCtx.typeComplete = true;
+      return;
+    }
+    if (sym === '=>') {
+      if (typeExprCtx.stopOnArrow) {
+        typeExprCtx = null;
+      } else {
+        typeExprCtx.typeComplete = false;
+      }
+      return;
+    }
+    if (sym === '?') {
+      if (typeExprCtx.condExtends > 0) {
+        typeExprCtx.condExtends--;
+        typeExprCtx.condQuestion++;
+        typeExprCtx.typeComplete = false;
+      } else {
+        typeExprCtx = null;
+      }
+      return;
+    }
+    if (sym === ':') {
+      if (typeExprCtx.condQuestion > 0) {
+        typeExprCtx.condQuestion--;
+        typeExprCtx.typeComplete = false;
+      } else {
+        typeExprCtx = null;
+      }
+      return;
+    }
+    if (sym === '-' && !typeExprCtx.typeComplete) {
+      return;
+    }
+    typeExprCtx = null;
+  };
+
   const readTemplateChunk = () => {
     let chunk = '';
     while (p < len) {
@@ -1862,6 +2256,9 @@ function collapseInlineJs(expr) {
         chunk += '`';
         p++;
         lex.onLiteral('template');
+        if (typeExprCtx && lex.stack.length === typeExprCtx.stackDepth) {
+          typeExprCtx.typeComplete = true;
+        }
         return chunk;
       }
       if (tc === 36 && p + 1 < len && expr.charCodeAt(p + 1) === 123) {
@@ -1895,10 +2292,17 @@ function collapseInlineJs(expr) {
       if (shouldInsertAsiSemi(p)) {
         out += '; ';
         lex.onPunct(';');
+        if (typeExprCtx && lex.stack.length === typeExprCtx.stackDepth) {
+          typeExprCtx = null;
+        }
       } else {
         lex.noteNewline();
         if (!out.endsWith(' ')) out += ' ';
       }
+      continue;
+    }
+    if (ch === 32 || ch === 9 || ch === 12 || ch === 0xfeff) {
+      out += expr[p++];
       continue;
     }
     if (ch === 47 && p + 1 < len) {
@@ -1917,6 +2321,9 @@ function collapseInlineJs(expr) {
           if (shouldInsertAsiSemi(p)) {
             out += '; ';
             lex.onPunct(';');
+            if (typeExprCtx && lex.stack.length === typeExprCtx.stackDepth) {
+              typeExprCtx = null;
+            }
           } else {
             lex.noteNewline();
             if (!out.endsWith(' ')) out += ' ';
@@ -1939,6 +2346,9 @@ function collapseInlineJs(expr) {
       out += expr.slice(p, endS);
       p = endS;
       lex.onLiteral('string');
+      if (typeExprCtx && lex.stack.length === typeExprCtx.stackDepth) {
+        typeExprCtx.typeComplete = true;
+      }
       continue;
     }
     if (ch === 96) {
@@ -1947,7 +2357,19 @@ function collapseInlineJs(expr) {
       continue;
     }
     if (ch === 123) {
-      lex.onOpenBrace(false);
+      const isPendingFuncBody = Boolean(
+        lex.pendingFunc &&
+        lex.stack.length === lex.pendingFunc.stackDepth &&
+        lex.pendingFunc.afterParams &&
+        (!lex.pendingFunc.inReturnType || lex.pendingFunc.typeComplete),
+      );
+      if (isPendingFuncBody && typeExprCtx && typeExprCtx.forPendingFunc && lex.stack.length === typeExprCtx.stackDepth) {
+        typeExprCtx = null;
+      }
+      const inTypeContext =
+        !isPendingFuncBody &&
+        (p < typeAngleEnd || typeExprCtx !== null || lex.hasTypeLiteralAncestor());
+      lex.onOpenBrace(false, inTypeContext ? 'type' : null);
       out += '{';
       p++;
       continue;
@@ -1956,6 +2378,13 @@ function collapseInlineJs(expr) {
       out += '}';
       p++;
       const closed = lex.onCloseBrace();
+      if (typeExprCtx) {
+        if (lex.stack.length < typeExprCtx.stackDepth) {
+          typeExprCtx = null;
+        } else if (lex.stack.length === typeExprCtx.stackDepth) {
+          typeExprCtx.typeComplete = true;
+        }
+      }
       if (closed && closed.isTemplate) {
         out += readTemplateChunk();
       }
@@ -1976,6 +2405,9 @@ function collapseInlineJs(expr) {
       }
       out += expr.slice(s, p);
       lex.onLiteral('number');
+      if (typeExprCtx && lex.stack.length === typeExprCtx.stackDepth) {
+        typeExprCtx.typeComplete = true;
+      }
       continue;
     }
     if (isIdentStart(ch)) {
@@ -1985,9 +2417,65 @@ function collapseInlineJs(expr) {
       const word = expr.slice(s, p);
       out += word;
       const isProp = lex.prev.type === 'punct' && (lex.prev.value === '.' || lex.prev.value === '?.');
+      const prevBeforeIdent = lex.prev;
+      const topBeforeIdent = lex.topFrame();
       lex.onIdent(word, isProp);
+      if (s >= typeAngleEnd) {
+        if (!isProp && (word === 'as' || word === 'satisfies')) {
+          const nextTok = peekNextToken(expr, p, len);
+          const isObjMemberName =
+            topBeforeIdent.delim === '{' &&
+            !topBeforeIdent.isStmtBlock &&
+            !topBeforeIdent.isTemplate &&
+            prevBeforeIdent.type === 'punct' &&
+            (prevBeforeIdent.value === '{' || prevBeforeIdent.value === ',') &&
+            nextTok.type === 'punct' &&
+            (nextTok.value === ':' || nextTok.value === ',' || nextTok.value === '}' || nextTok.value === '(');
+          if (
+            !isObjMemberName &&
+            nextTok.type !== 'eof' &&
+            !(nextTok.type === 'punct' && (
+              nextTok.value === ':' || nextTok.value === ',' || nextTok.value === '}' ||
+              nextTok.value === ')' || nextTok.value === ']' || nextTok.value === ';'
+            ))
+          ) {
+            typeExprCtx = {
+              stackDepth: lex.stack.length,
+              typeComplete: false,
+              condExtends: 0,
+              condQuestion: 0,
+              stopOnArrow: false,
+              forPendingFunc: false,
+            };
+          }
+        } else if (typeExprCtx && lex.stack.length === typeExprCtx.stackDepth) {
+          if (isProp) {
+            typeExprCtx.typeComplete = true;
+          } else if (word === 'extends') {
+            typeExprCtx.condExtends++;
+            typeExprCtx.typeComplete = false;
+          } else if (word === 'instanceof' || (word === 'in' && typeExprCtx.typeComplete)) {
+            typeExprCtx = null;
+          } else if (TYPE_EXPR_CONTINUES_IDENTS.has(word)) {
+            typeExprCtx.typeComplete = false;
+          } else if (typeExprCtx.typeComplete) {
+            typeExprCtx = null;
+          } else {
+            typeExprCtx.typeComplete = true;
+          }
+        }
+      }
       continue;
     }
+    if (ch === 60 && p >= typeAngleEnd && canPrecedeTypeArgsInExpr(lex) && !failedLt.has(p)) {
+      const afterGen = scanTypeArgumentsInExpr(expr, p, len, failedLt);
+      if (afterGen !== -1) {
+        typeAngleEnd = afterGen;
+      }
+    }
+    const symPos = p;
+    const prevBeforePunct = lex.prev;
+    const topBeforePunct = lex.topFrame();
     let mp = '';
     for (let i = 0; i < MULTI_PUNCTS.length; i++) {
       if (expr.startsWith(MULTI_PUNCTS[i], p)) {
@@ -1999,12 +2487,14 @@ function collapseInlineJs(expr) {
       out += mp;
       p += mp.length;
       lex.onPunct(mp);
+      updateTypeExprOnPunct(mp, symPos, prevBeforePunct, topBeforePunct);
       continue;
     }
     const c = expr[p++];
     out += c;
     if (!isWhitespace(ch)) {
       lex.onPunct(c);
+      updateTypeExprOnPunct(c, symPos, prevBeforePunct, topBeforePunct);
     }
   }
   return out.trim();
@@ -2220,6 +2710,8 @@ function paramListHasParamProperty(source, start, end) {
     let inDefaultExpr = false;
     /** @type {JsLexState | null} */
     let exprLex = null;
+    /** @type {Set<number>} */
+    const failedLt = new Set();
     while (p < end) {
       const ch = source.charCodeAt(p);
       if (isWhitespace(ch)) {
@@ -2276,9 +2768,18 @@ function paramListHasParamProperty(source, start, end) {
         else if (ch === 93) { if (bracket > 0) bracket--; }
         p++;
       } else {
-        if (ch === 60 && paren === 0 && brace === 0 && bracket === 0) {
-          const afterGen = scanTypeArgumentsInExpr(source, p, end);
+        if (
+          ch === 60 &&
+          paren === 0 && brace === 0 && bracket === 0 &&
+          canPrecedeTypeArgsInExpr(exprLex) &&
+          !failedLt.has(p)
+        ) {
+          const afterGen = scanTypeArgumentsInExpr(source, p, end, failedLt);
           if (afterGen !== -1) {
+            if (exprLex) {
+              if (hasNewlineBetween(source, p, afterGen)) exprLex.noteNewline();
+              exprLex.onIdent('__generic__', false);
+            }
             p = afterGen;
             continue;
           }
@@ -2300,7 +2801,16 @@ function paramListHasParamProperty(source, start, end) {
         }
         if (ch >= 48 && ch <= 57) {
           p++;
-          while (p < end && (isIdentPart(source.charCodeAt(p)) || source.charCodeAt(p) === 46)) p++;
+          while (p < end) {
+            const nc = source.charCodeAt(p);
+            if (isIdentPart(nc) || nc === 46) {
+              if ((nc === 101 || nc === 69) && (source.charCodeAt(p + 1) === 43 || source.charCodeAt(p + 1) === 45)) {
+                p += 2;
+                continue;
+              }
+              p++;
+            } else break;
+          }
           exprLex?.onLiteral('number');
           continue;
         }
@@ -4751,6 +5261,8 @@ class DecoratorTransformer {
     let bracket = 0;
     const exprLex = stopOnEquals ? null : new JsLexState('expr');
     if (exprLex) exprLex.onPunct('=');
+    /** @type {Set<number> | null} */
+    const failedLt = stopOnEquals ? null : new Set();
 
     while (p < end) {
       const ch = src.charCodeAt(p);
@@ -4813,13 +5325,29 @@ class DecoratorTransformer {
         }
         if (ch >= 48 && ch <= 57) {
           p++;
-          while (p < end && (isIdentPart(src.charCodeAt(p)) || src.charCodeAt(p) === 46)) p++;
+          while (p < end) {
+            const nc = src.charCodeAt(p);
+            if (isIdentPart(nc) || nc === 46) {
+              if ((nc === 101 || nc === 69) && (src.charCodeAt(p + 1) === 43 || src.charCodeAt(p + 1) === 45)) {
+                p += 2;
+                continue;
+              }
+              p++;
+            } else break;
+          }
           exprLex.onLiteral('number');
           continue;
         }
-        if (ch === 60 && paren === 0 && brace === 0 && bracket === 0) {
-          const afterGen = scanTypeArgumentsInExpr(src, p, end);
+        if (
+          ch === 60 &&
+          paren === 0 && brace === 0 && bracket === 0 &&
+          canPrecedeTypeArgsInExpr(exprLex) &&
+          !(failedLt && failedLt.has(p))
+        ) {
+          const afterGen = scanTypeArgumentsInExpr(src, p, end, failedLt);
           if (afterGen !== -1) {
+            if (hasNewlineBetween(src, p, afterGen)) exprLex.noteNewline();
+            exprLex.onIdent('__generic__', false);
             p = afterGen;
             continue;
           }
@@ -4867,7 +5395,11 @@ class DecoratorTransformer {
 
     while (p < end) {
       const ch = src.charCodeAt(p);
-      if (isWhitespace(ch)) {
+      const isCommentStart =
+        ch === 47 &&
+        p + 1 < end &&
+        (src.charCodeAt(p + 1) === 47 || src.charCodeAt(p + 1) === 42);
+      if (isWhitespace(ch) || isCommentStart) {
         const wsStart = p;
         p = skipWsAndComments(src, p, end);
         if (
@@ -4877,9 +5409,10 @@ class DecoratorTransformer {
         ) {
           if (p >= end) return lastNonWs;
           const nc = src.charCodeAt(p);
-          // Method body `{` on next line or continuation operator `|`/`&`/`extends`
+          // Method body `{` on next line or continuation operator `|`/`&`/`?`/`:`/`.`/`<`
+          // Note: `[` after a newline never continues a TS ArrayType/IndexedAccessType (`[no LineTerminator here]`).
           if (nc === 123) return p;
-          if (nc !== 124 && nc !== 38 && nc !== 63 && nc !== 58 && nc !== 91 && nc !== 46 && nc !== 60) {
+          if (nc !== 124 && nc !== 38 && nc !== 63 && nc !== 58 && nc !== 46 && nc !== 60) {
             return lastNonWs;
           }
         }
@@ -4895,10 +5428,6 @@ class DecoratorTransformer {
         p = skipTemplate(src, p, end);
         lastNonWs = p;
         prevTokenWasTypeComplete = true;
-        continue;
-      }
-      if (ch === 47 && p + 1 < end && (src.charCodeAt(p + 1) === 47 || src.charCodeAt(p + 1) === 42)) {
-        p = skipWsAndComments(src, p, end);
         continue;
       }
       if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) {
@@ -4968,6 +5497,8 @@ class DecoratorTransformer {
     let prevContinues = false;
     /** @type {JsLexState | null} */
     let initLex = null;
+    /** @type {Set<number>} */
+    const failedLt = new Set();
 
     if (p < end && src.charCodeAt(p) === 58) { // `:`
       inType = true;
@@ -4987,7 +5518,11 @@ class DecoratorTransformer {
 
     while (p < end) {
       const ch = src.charCodeAt(p);
-      if (isWhitespace(ch)) {
+      const isCommentStart =
+        ch === 47 &&
+        p + 1 < end &&
+        (src.charCodeAt(p + 1) === 47 || src.charCodeAt(p + 1) === 42);
+      if (isWhitespace(ch) || isCommentStart) {
         const wsStart = p;
         p = skipWsAndComments(src, p, end);
         const hadNl = hasNewlineBetween(src, wsStart, p);
@@ -5000,7 +5535,8 @@ class DecoratorTransformer {
           if (p >= end) return lastNonWs;
           const nc = src.charCodeAt(p);
           if (inType) {
-            // Type continues across newline if next char is `|`, `&`, `=`, `?`, `:`, `<`, `[`, `.`
+            // Type continues across newline if next char is `|`, `&`, `=`, `?`, `:`, `<`, `.`
+            // Note: `[` after a newline never continues a TS ArrayType/IndexedAccessType (`[no LineTerminator here]`).
             if (nc === 61 && src.charCodeAt(p + 1) !== 62) {
               inType = false;
               inInit = true;
@@ -5010,7 +5546,7 @@ class DecoratorTransformer {
               lastNonWs = p;
               continue;
             }
-            if (nc !== 124 && nc !== 38 && nc !== 63 && nc !== 58 && nc !== 60 && nc !== 91 && nc !== 46) {
+            if (nc !== 124 && nc !== 38 && nc !== 63 && nc !== 58 && nc !== 60 && nc !== 46) {
               return lastNonWs;
             }
           } else if (inInit) {
@@ -5021,10 +5557,9 @@ class DecoratorTransformer {
               nc === 63 || nc === 58 || // `?`, `:`
               nc === 43 || nc === 45 || nc === 42 || nc === 47 || nc === 37 || // + - * / %
               nc === 60 || nc === 62 || nc === 94 || // <, >, ^, <=, >=, <<, >>, >>>
+              nc === 38 || nc === 124 || // `&`, `&&`, `|`, `||`
               (nc === 61 && src.charCodeAt(p + 1) === 61) || // `==`, `===`
-              (nc === 33 && src.charCodeAt(p + 1) === 61) || // `!=`, `!==`
-              (nc === 38 && src.charCodeAt(p + 1) === 38) || // `&&`
-              (nc === 124 && src.charCodeAt(p + 1) === 124); // `||`
+              (nc === 33 && src.charCodeAt(p + 1) === 61); // `!=`, `!==`
             if (!continuesNext) {
               return lastNonWs;
             }
@@ -5047,21 +5582,12 @@ class DecoratorTransformer {
         if (initLex) initLex.onLiteral('template');
         continue;
       }
-      if (ch === 47 && p + 1 < end) {
-        const next = src.charCodeAt(p + 1);
-        if (next === 47 || next === 42) {
-          const cs = p;
-          p = skipWsAndComments(src, p, end);
-          if (initLex && hasNewlineBetween(src, cs, p)) initLex.noteNewline();
-          continue;
-        }
-        if (inInit && initLex && initLex.canStartRegex()) {
-          p = skipRegex(src, p, end);
-          lastNonWs = p;
-          prevContinues = false;
-          initLex.onLiteral('regex');
-          continue;
-        }
+      if (ch === 47 && inInit && initLex && initLex.canStartRegex()) {
+        p = skipRegex(src, p, end);
+        lastNonWs = p;
+        prevContinues = false;
+        initLex.onLiteral('regex');
+        continue;
       }
 
       if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) {
@@ -5077,8 +5603,14 @@ class DecoratorTransformer {
         }
       }
 
-      if (inInit && ch === 60) {
-        const afterGen = scanTypeArgumentsInExpr(src, p, end);
+      if (
+        inInit &&
+        ch === 60 &&
+        paren === 0 && brace === 0 && bracket === 0 &&
+        canPrecedeTypeArgsInExpr(initLex) &&
+        !failedLt.has(p)
+      ) {
+        const afterGen = scanTypeArgumentsInExpr(src, p, end, failedLt);
         if (afterGen !== -1) {
           const afterGenWs = skipWsAndComments(src, afterGen, end);
           const nextAfterGen = afterGenWs < end ? src.charCodeAt(afterGenWs) : -1;

@@ -13,8 +13,10 @@ import {
   buildProjectGraph,
   buildTaskGraph,
   checkWorkspaceBoundaries,
+  compileServerProject,
   computeAffectedProjects,
   computeTaskHash,
+  createWorkspaceWatcher,
   discoverProjectTestFiles,
   formatProjectGraph,
   generateProject,
@@ -2017,5 +2019,412 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
     });
     assert.notEqual(b2.prodImports['@acme/ui/components'], hashedCompBarrel1, 'Barrel Merkle hash must change');
     assert.notEqual(b2.manifest['/app.js'], hashedApp1, 'Importer app.js Merkle hash must propagate through directory barrel');
+  });
+
+  it('H-6, H-7, M-8, M-9, L-4: builder handles root barrels (./, ../, /), preserves non-module HTML/CSS attrs, rewrites trailing-slash bare barrels & exact dir maps, supports dotted names, null-proto/longest-prefix baseImports, and <script src="/entry"> modulepreload', async (t) => {
+    const outer = makeTempDir('nulweld-build-fixes-');
+    t.after(() => fs.rmSync(outer, { recursive: true, force: true }));
+    const wsDir = path.join(outer, 'ws');
+    const write = (rel, content) => {
+      const full = path.join(wsDir, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    };
+
+    write(
+      'nulweld.json',
+      JSON.stringify({
+        name: 'bf-ws',
+        imports: {
+          '@custom-ui/': '/libs/ui/',
+          '@custom-ui/special/': '/libs/special/',
+          '@widgets-exact': '/libs/ui/components',
+        },
+        workspace: { version: 1, scope: 'acme', boundaries: { enforce: true } },
+      }),
+    );
+    write(
+      'libs/ui/project.json',
+      JSON.stringify({ name: 'ui', projectType: 'library', runtime: 'browser', importPath: '@acme/ui', entry: 'libs/ui/index.ts' }),
+    );
+    write('libs/ui/index.ts', `export const UI_ROOT = 'ui';\n`);
+    write('libs/ui/components/index.ts', `export const COMP = 'comp';\n`);
+    write('libs/ui/dual.ts', `export const DUAL = 'file';\n`);
+    write('libs/ui/dual/index.ts', `export const DUAL = 'dir';\n`);
+    write('libs/ui/v1.0/index.ts', `export const LIB_V1 = '1.0';\n`);
+
+    write(
+      'libs/special/project.json',
+      JSON.stringify({ name: 'special', projectType: 'library', runtime: 'browser', importPath: '@acme/special', entry: 'libs/special/index.ts' }),
+    );
+    write('libs/special/index.ts', `export const SPECIAL = 'sp';\n`);
+    write('libs/special/item.ts', `export const SPECIAL_ITEM = 'special-wins';\n`);
+
+    write(
+      'apps/web/project.json',
+      JSON.stringify({ name: 'web', projectType: 'application', runtime: 'browser' }),
+    );
+    // Root barrel `index.ts` (H-6) + `about.ts` + `widgets/index.ts` + `entry/index.ts` (L-4) + dotted modules (M-9)
+    write('apps/web/index.ts', `export const ROOT_VAL = 'root';\n`);
+    write('apps/web/about.ts', `export const ABOUT = 'about';\n`);
+    write('apps/web/widgets/index.ts', `export const WIDGET = 'widget';\n`);
+    write('apps/web/orders.service.ts', `export const ORDERS_SVC = 'orders';\n`);
+    write('apps/web/v1.0/index.ts', `export const APP_V1 = 'app-v1';\n`);
+    write('apps/web/entry/dep.ts', `export const ENTRY_DEP = 'dep';\n`);
+    write('apps/web/entry/index.ts', `import { ENTRY_DEP } from './dep.ts';\nexport const ENTRY = ENTRY_DEP;\n`);
+    write('apps/web/sub/page.ts', `import { ROOT_VAL } from '../';\nexport const PAGE = ROOT_VAL;\n`);
+    write(
+      'apps/web/app.ts',
+      [
+        `import { ROOT_VAL as R1 } from './';`,
+        `import { ROOT_VAL as R2 } from '/';`,
+        `import { PAGE } from './sub/page.ts';`,
+        `import { DUAL } from '@acme/ui/dual/';`,
+        `import { COMP as C1 } from '@acme/ui/components/';`,
+        `import { COMP as C2 } from '@widgets-exact';`,
+        `import { ORDERS_SVC } from './orders.service';`,
+        `import { APP_V1 } from './v1.0';`,
+        `import { LIB_V1 } from '@custom-ui/v1.0';`,
+        `import { SPECIAL_ITEM } from '@custom-ui/special/item';`,
+        `import { WIDGET } from './widgets';`,
+        `import 'toString';`,
+        `export const ALL = [R1, R2, PAGE, DUAL, C1, C2, ORDERS_SVC, APP_V1, LIB_V1, SPECIAL_ITEM, WIDGET];`,
+      ].join('\n') + '\n',
+    );
+    write('apps/web/styles.css', `.hero { background-image: url("/widgets"); }\n`);
+    write(
+      'apps/web/index.html',
+      [
+        '<!DOCTYPE html>',
+        '<html><head>',
+        '  <link rel="canonical" href="/widgets">',
+        '  <link rel="canonical" href="/">',
+        '  <link rel="canonical" href="/about">',
+        '  <link rel="stylesheet" href="/styles.css">',
+        '</head><body>',
+        '  <img src="/widgets" alt="w">',
+        '  <source src="/widgets">',
+        '  <script type="module" src="/app.ts"></script>',
+        '  <script type="module" src="/entry"></script>',
+        '</body></html>',
+      ].join('\n') + '\n',
+    );
+
+    const outDir = path.join(wsDir, 'dist', 'web');
+    const res = await buildProject({
+      dir: path.join(wsDir, 'apps', 'web'),
+      out: outDir,
+      workspaceRoot: wsDir,
+      silent: true,
+    });
+
+    // H-6: No protocol-relative `//index.*` asset keys or rewrites, no duplicate root index
+    for (const [k, v] of Object.entries(res.manifest)) {
+      assert.equal(k.startsWith('//'), false, `Manifest key must never be protocol-relative: ${k}`);
+      assert.equal(v.startsWith('//'), false, `Manifest value must never be protocol-relative: ${v}`);
+    }
+    const hashedRootIdx = res.manifest['/index.js'];
+    assert.match(hashedRootIdx || '', /^\/index\.[0-9a-f]{8}\.js$/);
+    const builtApp = fs.readFileSync(path.join(outDir, res.manifest['/app.js'].replace(/^\/+/, '')), 'utf8');
+    const builtSub = fs.readFileSync(path.join(outDir, res.manifest['/sub/page.js'].replace(/^\/+/, '')), 'utf8');
+    assert.equal(builtApp.includes('//index.'), false, 'app.js must never emit protocol-relative //index.<hash>.js');
+    assert.ok(builtApp.includes(`'./${hashedRootIdx.slice(1)}'`), `Expected './' to rewrite to ./index.<hash>.js, got:\n${builtApp}`);
+    assert.ok(builtApp.includes(`'${hashedRootIdx}'`), `Expected '/' to rewrite to /index.<hash>.js, got:\n${builtApp}`);
+    assert.ok(builtSub.includes(`'../${hashedRootIdx.slice(1)}'`), `Expected '../' to rewrite to ../index.<hash>.js, got:\n${builtSub}`);
+
+    // H-7: Non-module HTML <link>/<img>/<source> and CSS url() stay untouched
+    const builtHtml = fs.readFileSync(path.join(outDir, 'index.html'), 'utf8');
+    assert.ok(builtHtml.includes('<link rel="canonical" href="/widgets">'), 'canonical /widgets must not be corrupted');
+    assert.ok(builtHtml.includes('<link rel="canonical" href="/">'), 'canonical / must not be corrupted');
+    assert.ok(builtHtml.includes('<link rel="canonical" href="/about">'), 'canonical /about must not be corrupted');
+    assert.ok(builtHtml.includes('<img src="/widgets" alt="w">'), '<img src="/widgets"> must not be corrupted');
+    assert.ok(builtHtml.includes('<source src="/widgets">'), '<source src="/widgets"> must not be corrupted');
+    const builtCss = fs.readFileSync(path.join(outDir, res.manifest['/styles.css'].replace(/^\/+/, '')), 'utf8');
+    assert.ok(builtCss.includes('url("/widgets")'), `CSS url("/widgets") must not be corrupted, got:\n${builtCss}`);
+
+    // M-8: Trailing-slash bare barrels rewrite directly to hashed root-relative URLs; exact dir mapping hashed
+    const hashedDualBarrel = res.manifest['/libs/ui/dual/index.js'];
+    const hashedCompBarrel = res.manifest['/libs/ui/components/index.js'];
+    assert.match(hashedDualBarrel || '', /^\/libs\/ui\/dual\/index\.[0-9a-f]{8}\.js$/);
+    assert.match(hashedCompBarrel || '', /^\/libs\/ui\/components\/index\.[0-9a-f]{8}\.js$/);
+    assert.ok(builtApp.includes(`'${hashedDualBarrel}'`), `Expected @acme/ui/dual/ rewrite, got:\n${builtApp}`);
+    assert.ok(builtApp.includes(`'${hashedCompBarrel}'`), `Expected @acme/ui/components/ rewrite, got:\n${builtApp}`);
+    assert.equal(res.prodImports['@widgets-exact'], hashedCompBarrel, '@widgets-exact exact dir mapping must resolve to hashed barrel');
+
+    // M-9: Dotted module & barrel names
+    const hashedOrders = res.manifest['/orders.service.js'];
+    const hashedAppV1 = res.manifest['/v1.0/index.js'];
+    const hashedLibV1 = res.manifest['/libs/ui/v1.0/index.js'];
+    assert.match(hashedOrders || '', /^\/orders\.service\.[0-9a-f]{8}\.js$/);
+    assert.match(hashedAppV1 || '', /^\/v1\.0\/index\.[0-9a-f]{8}\.js$/);
+    assert.match(hashedLibV1 || '', /^\/libs\/ui\/v1\.0\/index\.[0-9a-f]{8}\.js$/);
+    assert.equal(res.prodImports['@custom-ui/v1.0'], hashedLibV1);
+
+    // L-4: Null-prototype baseImports leaves `toString` untouched without matching Object.prototype.toString
+    assert.ok(builtApp.includes(`import 'toString';`), `Null-prototype baseImports must leave 'toString' untouched, got:\n${builtApp}`);
+    // L-4: Longest-prefix-first matching (`@custom-ui/special/item` -> `/libs/special/item.<hash>.js`) & `<script type="module" src="/entry">` modulepreload
+    const hashedSpecialItem = res.manifest['/libs/special/item.js'];
+    assert.match(hashedSpecialItem || '', /^\/libs\/special\/item\.[0-9a-f]{8}\.js$/);
+    assert.equal(res.prodImports['@custom-ui/special/item'], hashedSpecialItem);
+    const hashedEntryBarrel = res.manifest['/entry/index.js'];
+    const hashedEntryDep = res.manifest['/entry/dep.js'];
+    assert.match(hashedEntryBarrel || '', /^\/entry\/index\.[0-9a-f]{8}\.js$/);
+    assert.match(hashedEntryDep || '', /^\/entry\/dep\.[0-9a-f]{8}\.js$/);
+    assert.ok(builtHtml.includes(`<script type="module" src="${hashedEntryBarrel}"></script>`));
+    assert.ok(builtHtml.includes(`<link rel="modulepreload" href="${hashedEntryBarrel}">`));
+    assert.ok(builtHtml.includes(`<link rel="modulepreload" href="${hashedEntryDep}">`));
+  });
+
+  it('M-9, M-10, M-13, L-5: dev-server handles dotted modules, dual index.html/index.ts dirs, live barrel rename/shadowing, canonicalized dev module barrel specifiers, and blocks intra-root symlink 302 leaks', async (t) => {
+    const outer = makeTempDir('nulweld-dev-fixes-');
+    t.after(() => fs.rmSync(outer, { recursive: true, force: true }));
+    const wsDir = path.join(outer, 'ws');
+    const write = (rel, content) => {
+      const full = path.join(wsDir, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    };
+
+    write(
+      'nulweld.json',
+      JSON.stringify({
+        name: 'dev-fix-ws',
+        imports: { '@custom-ui/': '/libs/ui/' },
+        workspace: { version: 1, scope: 'acme', boundaries: { enforce: true } },
+      }),
+    );
+    write(
+      'libs/ui/project.json',
+      JSON.stringify({ name: 'ui', projectType: 'library', runtime: 'browser', importPath: '@acme/ui', entry: 'libs/ui/index.ts' }),
+    );
+    write('libs/ui/index.ts', `export const UI = 1;\n`);
+    write('libs/ui/components/index.ts', `export const C = 'ts-barrel';\n`);
+    write('libs/ui/extra/index.ts', `export const E = 'extra';\n`);
+    write('libs/ui/v1.0/index.ts', `export const V1 = 'v1';\n`);
+
+    write(
+      'libs/node-only/project.json',
+      JSON.stringify({ name: 'node-only', projectType: 'library', runtime: 'node', importPath: '@acme/node-only', entry: 'libs/node-only/index.ts' }),
+    );
+    write('libs/node-only/index.ts', `export const SECRET = 'node';\n`);
+    write('libs/node-only/sub/index.ts', `export const SUB = 'secret';\n`);
+
+    write(
+      'apps/web/project.json',
+      JSON.stringify({ name: 'web', projectType: 'application', runtime: 'browser' }),
+    );
+    write('apps/web/index.html', `<!DOCTYPE html><html><head></head><body><script type="module" src="/app.ts"></script></body></html>\n`);
+    write('apps/web/orders.service.ts', `export const ORD = 'orders';\n`);
+    write('apps/web/v1.0/index.ts', `export const APP_V1 = 'app-v1';\n`);
+    write('apps/web/widgets/index.ts', `export const W = 'widget';\n`);
+    // M-10: directory containing BOTH index.html AND index.ts
+    write('apps/web/sub/index.html', `<!DOCTYPE html><html><body>SUB_PAGE</body></html>\n`);
+    write('apps/web/sub/index.ts', `export const SUB_MOD = 'module-ok';\n`);
+    write(
+      'apps/web/app.ts',
+      `import { W } from './widgets';\nimport { E } from '@custom-ui/extra';\nimport { C } from '@acme/ui/components';\nexport const OUT = [W, E, C];\n`,
+    );
+    write('apps/web/plain.js', `import { W } from './widgets';\nexport const P = W;\n`);
+
+    const dev = await startDevServer({
+      dir: path.join(wsDir, 'apps', 'web'),
+      port: 0,
+      workspaceRoot: wsDir,
+      managedWatch: true,
+      silent: true,
+    });
+    t.after(() => dev.close());
+
+    const watcher = createWorkspaceWatcher({
+      workspaceRoot: wsDir,
+      frontends: [dev],
+      silent: true,
+    });
+    t.after(() => watcher.close());
+
+    // M-9: Dotted modules & barrels work in dev, while unknown dotted paths return 404 (not SPA HTML)
+    const ordRes = await fetch(`${dev.url}/orders.service`, { headers: { Accept: '*/*', 'Sec-Fetch-Dest': 'script' } });
+    assert.equal(ordRes.status, 200);
+    assert.match(await ordRes.text(), /ORD = 'orders'/);
+
+    const v1Res = await fetch(`${dev.url}/v1.0`, { redirect: 'manual', headers: { Accept: '*/*', 'Sec-Fetch-Dest': 'script' } });
+    assert.equal(v1Res.status, 302);
+    assert.equal(v1Res.headers.get('location'), '/v1.0/index.ts');
+
+    const libV1Res = await fetch(`${dev.url}/libs/ui/v1.0`, { redirect: 'manual', headers: { Accept: '*/*', 'Sec-Fetch-Dest': 'script' } });
+    assert.equal(libV1Res.status, 302);
+    assert.equal(libV1Res.headers.get('location'), '/libs/ui/v1.0/index.ts');
+
+    const missingDotted = await fetch(`${dev.url}/missing.foo`, { headers: { Accept: 'text/html' } });
+    assert.equal(missingDotted.status, 404, 'Unknown dotted path must return 404, not SPA HTML');
+
+    // M-10: Directory with BOTH index.html & index.ts serves JS barrel for script requests, HTML for browser navigations
+    const subScript = await fetch(`${dev.url}/sub`, { redirect: 'manual', headers: { Accept: '*/*', 'Sec-Fetch-Dest': 'script' } });
+    assert.equal(subScript.status, 302);
+    assert.equal(subScript.headers.get('location'), '/sub/index.ts');
+
+    const subSlashScript = await fetch(`${dev.url}/sub/`, { redirect: 'manual', headers: { Accept: '*/*', 'Sec-Fetch-Dest': 'script' } });
+    assert.equal(subSlashScript.status, 200);
+    assert.match(subSlashScript.headers.get('content-type') || '', /text\/javascript/i);
+    assert.match(await subSlashScript.text(), /SUB_MOD = 'module-ok'/);
+
+    const subHtml = await fetch(`${dev.url}/sub`, { redirect: 'manual', headers: { Accept: 'text/html' } });
+    assert.equal(subHtml.status, 200);
+    assert.match(subHtml.headers.get('content-type') || '', /text\/html/i);
+    assert.match(await subHtml.text(), /SUB_PAGE/);
+
+    // M-13 part 2: Dev JS/TS responses canonicalize barrel specifiers to avoid browser 302 duplicate singletons,
+    // while direct GET /widgets still returns 302!
+    const appCode = await (await fetch(`${dev.url}/app.ts`)).text();
+    assert.ok(appCode.includes("'./widgets/index.ts'"), `Expected ./widgets canonicalized to ./widgets/index.ts, got:\n${appCode}`);
+    assert.ok(appCode.includes("'/libs/ui/extra/index.ts'"), `Expected @custom-ui/extra canonicalized to /libs/ui/extra/index.ts, got:\n${appCode}`);
+    const plainJsCode = await (await fetch(`${dev.url}/plain.js`)).text();
+    assert.ok(plainJsCode.includes("'./widgets/index.ts'"), `Expected .js relative barrel canonicalized, got:\n${plainJsCode}`);
+
+    const directWidget = await fetch(`${dev.url}/widgets`, { redirect: 'manual', headers: { Accept: '*/*', 'Sec-Fetch-Dest': 'script' } });
+    assert.equal(directWidget.status, 302);
+    assert.equal(directWidget.headers.get('location'), '/widgets/index.ts');
+
+    // M-13 part 1: Live barrel rename (`index.ts` -> `index.tsx`) and sibling shadowing (`components.ts`) update <script type="importmap"> immediately
+    const html1 = await (await fetch(`${dev.url}/`)).text();
+    assert.ok(html1.includes('"@acme/ui/components": "/libs/ui/components/index.ts"'));
+
+    const oldIdx = path.join(wsDir, 'libs', 'ui', 'components', 'index.ts');
+    const newIdx = path.join(wsDir, 'libs', 'ui', 'components', 'index.tsx');
+    fs.renameSync(oldIdx, newIdx);
+    await watcher.handleFiles([oldIdx, newIdx]);
+    const html2 = await (await fetch(`${dev.url}/`)).text();
+    assert.ok(html2.includes('"@acme/ui/components": "/libs/ui/components/index.tsx"'), `Expected renamed barrel in importmap, got:\n${html2}`);
+
+    const shadowFile = path.join(wsDir, 'libs', 'ui', 'components.ts');
+    write('libs/ui/components.ts', `export const C = 'shadow-file';\n`);
+    await watcher.handleFiles([shadowFile]);
+    const html3 = await (await fetch(`${dev.url}/`)).text();
+    assert.equal(html3.includes('"@acme/ui/components":'), false, `Shadowed barrel must be removed from live importmap, got:\n${html3}`);
+
+    // M-13 cache invalidation: creating sibling `widgets.ts` invalidates cached barrel rewrite in `app.ts`
+    write('apps/web/widgets.ts', `export const W = 'widget-sibling';\n`);
+    const appCodeAfterShadow = await (await fetch(`${dev.url}/app.ts`)).text();
+    assert.ok(
+      appCodeAfterShadow.includes("from './widgets'"),
+      `Creating sibling widgets.ts must invalidate cached barrel rewrite in app.ts, got:\n${appCodeAfterShadow}`,
+    );
+
+    // L-5: Intra-root symlink to libs/node-only returns 403 (never 302 existence leak!)
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    fs.symlinkSync(path.join(wsDir, 'libs', 'node-only', 'sub'), path.join(wsDir, 'sneaky-node'), linkType);
+    const rootDev = await startDevServer({
+      dir: wsDir,
+      port: 0,
+      workspaceRoot: wsDir,
+      managedWatch: true,
+      silent: true,
+    });
+    t.after(() => rootDev.close());
+    const leakRes = await fetch(`${rootDev.url}/sneaky-node`, {
+      redirect: 'manual',
+      headers: { Accept: '*/*', 'Sec-Fetch-Dest': 'script' },
+    });
+    assert.equal(leakRes.status, 403, 'Intra-root symlink pointing into libs/node-only must return 403, never 302');
+  });
+
+  it('M-11, M-14, L-6: resolver parity (trailing-slash dual/, subpath-only libs, .tsx-before-.ts), compileServerProject needsDecoratorTransform (accessor & param props), query/hash stripping, and barrel test-helper cache tracking', async (t) => {
+    const outer = makeTempDir('nulweld-parity-m11-');
+    t.after(() => fs.rmSync(outer, { recursive: true, force: true }));
+    const wsDir = path.join(outer, 'ws');
+    const write = (rel, content) => {
+      const full = path.join(wsDir, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    };
+
+    write(
+      'nulweld.json',
+      JSON.stringify({ name: 'parity-ws', workspace: { version: 1, scope: 'acme', boundaries: { enforce: true } } }),
+    );
+    // 1. Subpath-only workspace lib (NO root index.ts!)
+    write(
+      'libs/subonly/project.json',
+      JSON.stringify({ name: 'subonly', projectType: 'library', runtime: 'browser', importPath: '@acme/subonly' }),
+    );
+    write('libs/subonly/components/index.tsx', `export const SUB_COMP = 'tsx';\n`);
+    write('libs/subonly/components/index.ts', `export const SUB_COMP = 'ts';\n`);
+    write('libs/subonly/dual.ts', `export const DUAL = 'file';\n`);
+    write('libs/subonly/dual/index.tsx', `export const DUAL = 'dir-tsx';\n`);
+    write('libs/subonly/dual/index.ts', `export const DUAL = 'dir-ts';\n`);
+
+    // 2. Lib with BOTH index.tsx and index.ts to verify canonical `.tsx`-before-`.ts` default entry order
+    write(
+      'libs/tsxfirst/project.json',
+      JSON.stringify({ name: 'tsxfirst', projectType: 'library', runtime: 'isomorphic', importPath: '@acme/tsxfirst' }),
+    );
+    write('libs/tsxfirst/index.tsx', `export const FIRST = 'tsx';\n`);
+    write('libs/tsxfirst/index.ts', `export const FIRST = 'ts';\n`);
+
+    const ws = loadWorkspace(wsDir, { rootDir: wsDir });
+    // M-11: subpath-only lib registered with prefix & barrel, without bogus root entry
+    assert.equal(ws.browserLibImports['@acme/subonly'], undefined);
+    assert.equal(ws.browserLibImports['@acme/subonly/'], '/libs/subonly/');
+    assert.equal(ws.browserLibImports['@acme/subonly/components'], '/libs/subonly/components/index.tsx');
+    // M-11: `.tsx` before `.ts` in resolveDefaultEntry
+    assert.ok(ws.projects.tsxfirst.entryAbs.endsWith('index.tsx'), `Expected index.tsx before index.ts, got ${ws.projects.tsxfirst.entryAbs}`);
+    // M-11 + L-6: trailing-slash `dual/` resolves strictly to `dual/index.tsx`, query/hash stripped
+    const dualFileHit = resolveWorkspaceLibSpecifier(ws, '@acme/subonly/dual?v=1#top');
+    assert.ok(dualFileHit && dualFileHit.diskPath.endsWith('dual.ts'));
+    const dualDirHit = resolveWorkspaceLibSpecifier(ws, '@acme/subonly/dual/?v=2#frag');
+    assert.ok(dualDirHit && dualDirHit.diskPath.endsWith(path.join('dual', 'index.tsx')));
+    const rootQueryHit = resolveWorkspaceLibSpecifier(ws, '@acme/tsxfirst?cache=1');
+    assert.ok(rootQueryHit && rootQueryHit.diskPath.endsWith('index.tsx'));
+
+    // M-11 + M-14: compileServerProject trailing-slash `./dual/`, `.tsx` before `.ts`, and undecorated `accessor` + parameter properties
+    write('apps/api/project.json', JSON.stringify({ name: 'api', projectType: 'application', runtime: 'node' }));
+    write('apps/api/dual.ts', `export const DUAL = 'file';\n`);
+    write('apps/api/dual/index.ts', `export const DUAL = 'dir';\n`);
+    write(
+      'apps/api/undecorated.ts',
+      `export class Counter {\n  accessor value = 10;\n  constructor(public readonly label: string) {}\n}\n`,
+    );
+    write(
+      'apps/api/main.ts',
+      `import { DUAL as D_DIR } from './dual/';\nimport { DUAL as D_FILE } from './dual';\nimport { Counter } from './undecorated.ts';\nconst c = new Counter('ok');\nc.value += 5;\nconsole.log(JSON.stringify({ dir: D_DIR, file: D_FILE, label: c.label, value: c.value }));\n`,
+    );
+    const serverOut = path.join(wsDir, 'dist', 'api');
+    const compiled = await compileServerProject({
+      entry: path.join(wsDir, 'apps', 'api', 'main.ts'),
+      outDir: serverOut,
+      workspaceRoot: wsDir,
+      silent: true,
+    });
+    const runRes = spawnSync(process.execPath, [compiled.entry], { encoding: 'utf8' });
+    assert.equal(runRes.status, 0, `Compiled server failed: ${runRes.stderr}`);
+    const parsedOut = JSON.parse(runRes.stdout.trim());
+    assert.deepEqual(parsedOut, { dir: 'dir', file: 'file', label: 'ok', value: 15 });
+
+    // L-6: collectLocalTestHelperFiles tracks directory barrel test helpers (`./helpers` -> `helpers/index.ts`)
+    write(
+      'apps/api/project.json',
+      JSON.stringify({
+        name: 'api',
+        projectType: 'application',
+        runtime: 'node',
+        targets: {
+          test: {
+            executor: 'nulweld:test',
+            options: { files: ['tests/api.test.mjs'] },
+          },
+        },
+      }),
+    );
+    write('tests/helpers/leaf.mjs', `export const HELPER_VAL = 1;\n`);
+    write('tests/helpers/index.mjs', `export { HELPER_VAL } from './leaf.mjs';\n`);
+    write('tests/api.test.mjs', `import { HELPER_VAL } from './helpers';\nexport const T = HELPER_VAL;\n`);
+
+    const ws2 = loadWorkspace(wsDir, { rootDir: wsDir });
+    const g2 = buildProjectGraph(ws2);
+    const testTarget = resolveProjectTarget(ws2, 'api', 'test').target;
+    const th1 = computeTaskHash(ws2, g2, { projectName: 'api', targetName: 'test', target: testTarget });
+    write('tests/helpers/leaf.mjs', `export const HELPER_VAL = 2;\n`);
+    const th2 = computeTaskHash(ws2, g2, { projectName: 'api', targetName: 'test', target: testTarget });
+    assert.notEqual(th1, th2, 'computeTaskHash for test target must invalidate when barrel test helper changes');
   });
 });

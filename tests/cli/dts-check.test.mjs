@@ -434,5 +434,6 @@ describe('TypeScript Declaration (.d.ts) Integrity & Export Parity', () => {
     assert.match(cliDts, /export interface WorkspaceDevHandle\s*\{[\s\S]*?skipped:\s*Array<\{\s*name:\s*string;\s*kind:\s*'frontend'\s*\|\s*'backend';\s*port:\s*number;\s*reason:\s*string\s*\}>;/);
     assert.match(cliDts, /export interface AffectedProjectsResult\s+extends\s+ChangedFilesResult\s*\{[\s\S]*?affectsAll:\s*boolean;[\s\S]*?touchedProjects:\s*string\[\];[\s\S]*?affectedProjects:\s*string\[\];/);
     assert.match(cliDts, /export interface WorkspaceLibImportsResult\s*\{[\s\S]*?browserImports:\s*Record<string,\s*string>;[\s\S]*?allLibImports:\s*Record<string,\s*string>;[\s\S]*?libsByImportPath:\s*Record<string,\s*WorkspaceProject>;/);
+    assert.match(cliDts, /export interface DevServerHandle\s*\{[\s\S]*?getEffectiveResolveImports\(\):\s*Record<string,\s*string>;/);
   });
 });

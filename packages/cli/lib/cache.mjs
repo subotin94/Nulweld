@@ -313,7 +313,7 @@ function collectLocalTestHelperFiles(rootDir, seedFiles) {
       queue.push(norm);
     }
   }
-  const probeExts = ['.ts', '.tsx', '.js', '.mjs', '.jsx', '.mts', '.cjs'];
+  const probeExts = ['.tsx', '.ts', '.js', '.mjs', '.jsx', '.mts', '.cjs'];
   while (queue.length > 0) {
     const cur = queue.shift();
     const ext = path.extname(cur).toLowerCase();
@@ -332,15 +332,29 @@ function collectLocalTestHelperFiles(rootDir, seedFiles) {
     }
     for (const s of specs) {
       if (!s.specifier || (!s.specifier.startsWith('./') && !s.specifier.startsWith('../'))) continue;
-      const base = path.resolve(path.dirname(cur), s.specifier);
+      const cleanSpec = s.specifier.split(/[?#]/, 1)[0];
+      if (!cleanSpec) continue;
+      const isTrailingSlash = cleanSpec.endsWith('/');
+      const base = path.resolve(path.dirname(cur), cleanSpec);
       let hit = null;
-      if (fs.existsSync(base) && fs.statSync(base).isFile()) {
+      if (!isTrailingSlash && fs.existsSync(base) && fs.statSync(base).isFile()) {
         hit = base;
       } else {
-        for (const pExt of probeExts) {
-          if (fs.existsSync(base + pExt) && fs.statSync(base + pExt).isFile()) {
-            hit = base + pExt;
-            break;
+        if (!isTrailingSlash) {
+          for (const pExt of probeExts) {
+            if (fs.existsSync(base + pExt) && fs.statSync(base + pExt).isFile()) {
+              hit = base + pExt;
+              break;
+            }
+          }
+        }
+        if (!hit && fs.existsSync(base) && fs.statSync(base).isDirectory()) {
+          for (const pExt of probeExts) {
+            const idxCand = path.join(base, 'index' + pExt);
+            if (fs.existsSync(idxCand) && fs.statSync(idxCand).isFile()) {
+              hit = idxCand;
+              break;
+            }
           }
         }
       }
@@ -520,16 +534,30 @@ export function computeTaskHash(workspace, graph, { projectName, targetName, tar
           ? path.join(workspace.rootDir, 'packages')
           : CLI_PACKAGES_DIR;
     const cfgImports = buildCfg?.imports && typeof buildCfg.imports === 'object' ? buildCfg.imports : {};
+    const libsDir = workspace.libsDir || path.join(workspace.rootDir, 'libs');
     for (const rawTarget of Object.values(cfgImports)) {
       if (typeof rawTarget !== 'string') continue;
-      const clean = path.posix.normalize(rawTarget.startsWith('/') ? rawTarget : '/' + rawTarget);
-      if (!clean.startsWith('/packages/')) continue;
-      const subRel = clean.slice('/packages/'.length).replace(/\/+$/, '');
-      if (!subRel) continue;
-      const absTarget = validateSafeDiskPath(packagesDir, path.resolve(packagesDir, subRel));
+      const trimmed = rawTarget.trim();
+      if (!trimmed || /^(?:https?:|data:|\/\/)/i.test(trimmed)) continue;
+      const clean = path.posix.normalize(trimmed.startsWith('/') ? trimmed : '/' + trimmed);
+      let absTarget = null;
+      let isLibsTarget = false;
+      if (clean.startsWith('/packages/')) {
+        const subRel = clean.slice('/packages/'.length).replace(/\/+$/, '');
+        if (!subRel) continue;
+        absTarget = validateSafeDiskPath(packagesDir, path.resolve(packagesDir, subRel));
+      } else if (clean.startsWith('/libs/')) {
+        const subRel = clean.slice('/libs/'.length).replace(/\/+$/, '');
+        if (!subRel) continue;
+        absTarget = validateSafeDiskPath(libsDir, path.resolve(libsDir, subRel));
+        isLibsTarget = true;
+      } else {
+        continue;
+      }
       if (!absTarget || !fs.existsSync(absTarget)) continue;
       const owner = workspace.isWorkspace ? findOwningProject(workspace, absTarget) : null;
       if (owner) {
+        if (isLibsTarget && owner.runtime === 'node') continue;
         for (const name of collectTransitiveProjectNames(graph, owner.name)) {
           relevantSet.add(name);
         }
