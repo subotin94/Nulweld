@@ -3590,8 +3590,8 @@ export async function startDevServer({
       let realFile;
       try {
         stat = fs.statSync(safe);
-        realRoot = fs.realpathSync(path.resolve(mountRoot));
-        realFile = fs.realpathSync(safe);
+        realRoot = fs.realpathSync.native(path.resolve(mountRoot));
+        realFile = fs.realpathSync.native(safe);
       } catch {
         return { status: 'missing', path: null };
       }
@@ -3838,8 +3838,11 @@ export async function startDevServer({
     let realRoot;
     let realFile;
     try {
-      realRoot = fs.realpathSync(path.resolve(mountRoot));
-      realFile = fs.realpathSync(path.resolve(filePath));
+      // `.native` asks the OS for the canonical path, which expands Windows 8.3 short names
+      // (`ENV~1` -> `.env`, `PROJEC~1.JSO` -> `project.json`). The JS implementation keeps the alias,
+      // so the sensitive-file blocklist below never saw the real name.
+      realRoot = fs.realpathSync.native(path.resolve(mountRoot));
+      realFile = fs.realpathSync.native(path.resolve(filePath));
     } catch {
       throw new Error('Forbidden: unable to resolve file safely inside root');
     }

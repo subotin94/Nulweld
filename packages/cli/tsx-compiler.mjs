@@ -326,6 +326,12 @@ const EXPR_BEFORE_FN_CLASS_KEYWORDS = new Set([
 /** Punctuators immediately before `{` that indicate a type/object brace rather than a function/class body. */
 const NON_BODY_PREV_PUNCT = new Set([':', '|', '&', '<', ',', '=', '=>', '?']);
 
+/** Declaration keywords that can never appear inside a TS return-type annotation (they end one that was left open by ASI). */
+const RETURN_TYPE_END_KEYWORDS = new Set(['const', 'let', 'var', 'function', 'class', 'interface', 'enum', 'export']);
+
+/** Maximum JSX element nesting depth (keeps the recursive-descent parser far below the JS call-stack limit). */
+const MAX_JSX_DEPTH = 500;
+
 /**
  * Determine whether a `function` or `class` token after `prev` begins an expression
  * rather than a declaration (so closing `}` sets `closeIsBlock = false`).
@@ -1497,6 +1503,23 @@ function skipTypeExprUntil(src, p) {
   return -1;
 }
 
+/**
+ * Finalize the code of a JSX `{expr}` container for splicing into an `h(...)` argument list or
+ * props object. A top-level comma (sequence expression `{a, b}`) is parenthesized so it stays ONE
+ * value instead of leaking extra arguments/properties; everything else is emitted unchanged.
+ * @param {string} trimmed
+ * @param {boolean} endsWithLineComment
+ * @param {boolean} hasTopLevelComma
+ * @returns {string}
+ */
+function wrapContainerExpr(trimmed, endsWithLineComment, hasTopLevelComma) {
+  const tail = endsWithLineComment ? '\n' : '';
+  if (!hasTopLevelComma) return `${trimmed}${tail}`;
+  // Spread child `{...a, b}`: keep the spread outside the parentheses
+  if (trimmed.startsWith('...')) return `...(${trimmed.slice(3)}${tail})`;
+  return `(${trimmed}${tail})`;
+}
+
 // ---------------------------------------------------------------------------
 // Recursive-Descent TSX/JSX Transformer
 // ---------------------------------------------------------------------------
@@ -1515,6 +1538,7 @@ class TsxTransformer {
     this.fragmentFactory = options.fragmentFactory ?? 'Fragment';
     this.usesH = false;
     this.usesFragment = false;
+    this.jsxDepth = 0;
   }
 
   /**
@@ -1548,7 +1572,7 @@ class TsxTransformer {
    * When `stopAtClosingBrace` is true, stops right AFTER consuming the matching `}`
    * at brace depth 0 (used for JSX `{expr}` attribute/child containers).
    * @param {boolean} stopAtClosingBrace
-   * @returns {{ code: string, hasTokens: boolean, endsWithLineComment: boolean }}
+   * @returns {{ code: string, hasTokens: boolean, endsWithLineComment: boolean, hasTopLevelComma: boolean }}
    */
   scanCode(stopAtClosingBrace) {
     const src = this.src;
@@ -1578,8 +1602,17 @@ class TsxTransformer {
     const pendingClassHeaders = [];
     /** @type {Array<{ kind: 'function' | 'class', sawParen: boolean, braceDepth: number, parenDepth: number, bracketDepth: number }>} */
     const pendingHeaderStack = [];
+    /**
+     * Open TS return-type annotations: pushed at the `:` that follows a signature's closing `)`
+     * (`f(): T`, `m(): T`, `(): T =>`) and popped at the body `{`, at `;`, or when the enclosing
+     * group closes. While one is open at the current depth, a `{` after a type-ending token
+     * (`>`, `]`, a literal type, `void`) opens the function body instead of an object literal.
+     * @type {Array<{ braceDepth: number, parenDepth: number, bracketDepth: number }>}
+     */
+    const returnTypeStack = [];
     /** @type {number[]} */
     const templateBraceDepthStack = [];
+    let sawTopLevelComma = false;
     let braceDepth = 0;
     let bracketDepth = 0;
     let prevWasFor = false;
@@ -1597,7 +1630,29 @@ class TsxTransformer {
         : null;
     };
 
+    const getMatchingReturnType = () => {
+      if (returnTypeStack.length === 0) return null;
+      const top = returnTypeStack[returnTypeStack.length - 1];
+      return top.braceDepth === braceDepth &&
+        top.parenDepth === parenStack.length &&
+        top.bracketDepth === bracketDepth
+        ? top
+        : null;
+    };
+
     const prunePendingHeaders = () => {
+      while (returnTypeStack.length > 0) {
+        const top = returnTypeStack[returnTypeStack.length - 1];
+        if (
+          top.braceDepth > braceDepth ||
+          top.parenDepth > parenStack.length ||
+          top.bracketDepth > bracketDepth
+        ) {
+          returnTypeStack.pop();
+        } else {
+          break;
+        }
+      }
       while (pendingHeaderStack.length > 0) {
         const top = pendingHeaderStack[pendingHeaderStack.length - 1];
         if (
@@ -1705,7 +1760,7 @@ class TsxTransformer {
       if (ch === 125) { // `}`
         if (stopAtClosingBrace && braceDepth === 0) {
           this.pos++;
-          return { code: out, hasTokens, endsWithLineComment: lastNonWsWasLineComment };
+          return { code: out, hasTokens, endsWithLineComment: lastNonWsWasLineComment, hasTopLevelComma: sawTopLevelComma };
         }
         hasTokens = true;
         sawLineBreak = false;
@@ -1760,7 +1815,7 @@ class TsxTransformer {
             pendingHeaderStack.pop();
           }
         }
-        const isBlock =
+        let isBlock =
           isClassBody ||
           (prev.type === 'start' && !stopAtClosingBrace) ||
           (prev.type === 'punct' && (
@@ -1772,6 +1827,21 @@ class TsxTransformer {
           )) ||
           (prev.type === 'keyword' && (prev.value === 'else' || prev.value === 'do')) ||
           (prev.type === 'ident' && !EXPR_START_KEYWORDS.has(prev.value));
+        // Function/method body after a return type ending in `>`, `]`, a literal type or `void`
+        // (`f(): VNode[] {`, `m(): Promise<T> {`, `f(): 'a' | 'b' {`): a block, never an object literal.
+        if (getMatchingReturnType()) {
+          if (
+            !isBlock &&
+            (
+              prev.type === 'string' || prev.type === 'number' || prev.type === 'template' ||
+              (prev.type === 'punct' && (prev.value === '>' || prev.value === '>>' || prev.value === '>>>' || prev.value === ']')) ||
+              (prev.type === 'keyword' && prev.value === 'void')
+            )
+          ) {
+            isBlock = true;
+          }
+          if (isBlock || isExprBody) returnTypeStack.pop();
+        }
         const effectiveIsBlock = isExprBody ? true : isBlock;
         const closeIsBlock = isExprBody ? false : isBlock;
         const kind = isClassBody ? 'class' : (effectiveIsBlock ? 'block' : 'object');
@@ -1921,6 +1991,10 @@ class TsxTransformer {
           prevWasFor = true;
         } else {
           prevWasFor = false;
+        }
+
+        if (!isPropAccess && RETURN_TYPE_END_KEYWORDS.has(word) && getMatchingReturnType()) {
+          returnTypeStack.pop();
         }
 
         // Detect `class` declaration/expression headers so class bodies track member-name position
@@ -2121,6 +2195,13 @@ class TsxTransformer {
             }
           }
         }
+        if (
+          !colonIsLabel &&
+          prev.type === 'punct' && prev.value === ')' && !prev.parenWasControl &&
+          !getMatchingReturnType()
+        ) {
+          returnTypeStack.push({ braceDepth, parenDepth: parenStack.length, bracketDepth });
+        }
         prevWasFor = false;
         prev = { type: 'punct', value: ':', colonIsLabel };
       } else if (single === '!') {
@@ -2144,7 +2225,13 @@ class TsxTransformer {
           if (getMatchingPendingHeader()) {
             pendingHeaderStack.pop();
           }
+          if (getMatchingReturnType()) {
+            returnTypeStack.pop();
+          }
         } else if (single === ',') {
+          if (stopAtClosingBrace && braceDepth === 0 && parenStack.length === 0 && bracketDepth === 0) {
+            sawTopLevelComma = true;
+          }
           const ph = getMatchingPendingHeader();
           if (
             ph &&
@@ -2163,7 +2250,7 @@ class TsxTransformer {
     if (stopAtClosingBrace) {
       this.syntaxError('Unterminated JSX expression container `{...}`');
     }
-    return { code: out, hasTokens, endsWithLineComment: lastNonWsWasLineComment };
+    return { code: out, hasTokens, endsWithLineComment: lastNonWsWasLineComment, hasTopLevelComma: sawTopLevelComma };
   }
 
   /** Skip whitespace and JS comments inside a JSX opening tag. */
@@ -2205,6 +2292,10 @@ class TsxTransformer {
    */
   parseJsxElement() {
     const openPos = this.pos;
+    if (this.jsxDepth >= MAX_JSX_DEPTH) {
+      this.syntaxError(`JSX is nested too deeply (more than ${MAX_JSX_DEPTH} levels)`, openPos);
+    }
+    this.jsxDepth++;
     this.pos++; // consume `<`
     this.skipTagWs(); // allow whitespace/comments in `< >` and `< Tag>`
 
@@ -2235,6 +2326,7 @@ class TsxTransformer {
       this.usesH = true;
       this.usesFragment = true;
       const children = this.parseJsxChildren('', openPos);
+      this.jsxDepth--;
       return formatChildren(`${this.factory}(${this.fragmentFactory}, null`, children, this.pos);
     }
 
@@ -2268,10 +2360,12 @@ class TsxTransformer {
       if (totalWanted > emittedNl) {
         out += '\n'.repeat(totalWanted - emittedNl);
       }
+      this.jsxDepth--;
       return `${out})`;
     }
 
     const children = this.parseJsxChildren(tagName, openPos);
+    this.jsxDepth--;
     return formatChildren(`${this.factory}(${tagExpr}, ${propsCode}`, children, this.pos);
   }
 
@@ -2321,7 +2415,7 @@ class TsxTransformer {
         }
         this.pos += 3;
         const exprStartPos = skipWsAndComments(this.src, this.pos);
-        const { code: spreadExpr, hasTokens, endsWithLineComment } = this.scanCode(true);
+        const { code: spreadExpr, hasTokens, endsWithLineComment, hasTopLevelComma } = this.scanCode(true);
         if (!hasTokens) {
           this.syntaxError(`Empty spread attribute in <${tagName}>`, braceStart);
         }
@@ -2329,7 +2423,7 @@ class TsxTransformer {
         const trimmedSpread = spreadExpr.trim();
         entries.push({
           kind: 'spread',
-          expr: endsWithLineComment ? `${trimmedSpread}\n` : trimmedSpread,
+          expr: wrapContainerExpr(trimmedSpread, endsWithLineComment, hasTopLevelComma),
           pos: exprStartPos,
         });
         continue;
@@ -2379,7 +2473,7 @@ class TsxTransformer {
           const exprStart = this.pos;
           this.pos++; // consume `{`
           const innerTokenPos = skipWsAndComments(this.src, this.pos);
-          const { code: exprCode, hasTokens, endsWithLineComment } = this.scanCode(true);
+          const { code: exprCode, hasTokens, endsWithLineComment, hasTopLevelComma } = this.scanCode(true);
           if (!hasTokens) {
             this.syntaxError(`Empty expression for attribute '${attrName}' on <${tagName}>`, exprStart);
           }
@@ -2387,7 +2481,7 @@ class TsxTransformer {
           entries.push({
             kind: 'prop',
             name: attrName,
-            value: endsWithLineComment ? `${trimmedExpr}\n` : trimmedExpr,
+            value: wrapContainerExpr(trimmedExpr, endsWithLineComment, hasTopLevelComma),
             pos: attrStart,
             valuePos: innerTokenPos,
           });
@@ -2574,12 +2668,12 @@ class TsxTransformer {
       if (ch === 123) {
         this.pos++; // consume `{`
         const innerTokenPos = skipWsAndComments(src, this.pos);
-        const { code: exprCode, hasTokens, endsWithLineComment } = this.scanCode(true);
+        const { code: exprCode, hasTokens, endsWithLineComment, hasTopLevelComma } = this.scanCode(true);
         if (hasTokens) {
           const trimmed = exprCode.trim();
           if (trimmed.length > 0) {
             children.push({
-              code: endsWithLineComment ? `${trimmed}\n` : trimmed,
+              code: wrapContainerExpr(trimmed, endsWithLineComment, hasTopLevelComma),
               pos: innerTokenPos,
             });
           }

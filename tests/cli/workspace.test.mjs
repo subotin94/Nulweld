@@ -2089,7 +2089,6 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
         `import { LIB_V1 } from '@custom-ui/v1.0';`,
         `import { SPECIAL_ITEM } from '@custom-ui/special/item';`,
         `import { WIDGET } from './widgets';`,
-        `import 'toString';`,
         `export const ALL = [R1, R2, PAGE, DUAL, C1, C2, ORDERS_SVC, APP_V1, LIB_V1, SPECIAL_ITEM, WIDGET];`,
       ].join('\n') + '\n',
     );
@@ -2113,6 +2112,18 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
     );
 
     const outDir = path.join(wsDir, 'dist', 'web');
+
+    // L-4: with a null-prototype import map, `toString` is NOT resolved through Object.prototype.toString.
+    // It is therefore an unmapped bare import, which now fails the build instead of shipping verbatim.
+    const appTsPath = path.join(wsDir, 'apps', 'web', 'app.ts');
+    const appTsSource = fs.readFileSync(appTsPath, 'utf8');
+    fs.writeFileSync(appTsPath, `import 'toString';\n${appTsSource}`);
+    await assert.rejects(
+      buildProject({ dir: path.join(wsDir, 'apps', 'web'), out: outDir, workspaceRoot: wsDir, silent: true }),
+      /"toString" \(no import map entry\)/,
+    );
+    fs.writeFileSync(appTsPath, appTsSource);
+
     const res = await buildProject({
       dir: path.join(wsDir, 'apps', 'web'),
       out: outDir,
@@ -2162,8 +2173,6 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
     assert.match(hashedLibV1 || '', /^\/libs\/ui\/v1\.0\/index\.[0-9a-f]{8}\.js$/);
     assert.equal(res.prodImports['@custom-ui/v1.0'], hashedLibV1);
 
-    // L-4: Null-prototype baseImports leaves `toString` untouched without matching Object.prototype.toString
-    assert.ok(builtApp.includes(`import 'toString';`), `Null-prototype baseImports must leave 'toString' untouched, got:\n${builtApp}`);
     // L-4: Longest-prefix-first matching (`@custom-ui/special/item` -> `/libs/special/item.<hash>.js`) & `<script type="module" src="/entry">` modulepreload
     const hashedSpecialItem = res.manifest['/libs/special/item.js'];
     assert.match(hashedSpecialItem || '', /^\/libs\/special\/item\.[0-9a-f]{8}\.js$/);

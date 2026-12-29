@@ -307,6 +307,22 @@ function appendServerDecoratorImports(code, names, importSource) {
   return `${code}${sep}${importLine}`;
 }
 
+/**
+ * Build output must not embed the build machine's absolute paths: they disclose the local user
+ * name and directory layout, and they make content hashes differ between machines. Rewrite the
+ * trailing `//# sourceURL=<absolute file>` comment to a workspace-relative POSIX path.
+ * @param {string} code
+ * @param {string} diskPath
+ * @param {string} rootDir
+ */
+function relativizeSourceUrl(code, diskPath, rootDir) {
+  const marker = `//# sourceURL=${diskPath}`;
+  if (!code.includes(marker)) return code;
+  const rel = toPosix(path.relative(rootDir, diskPath));
+  const safeRel = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : path.basename(diskPath);
+  return code.split(marker).join(`//# sourceURL=${safeRel}`);
+}
+
 function stripTsWithTransformFallback(code, filename) {
   try {
     return stripTypeScriptTypes(code, { mode: 'strip', sourceUrl: filename });
@@ -604,6 +620,7 @@ export async function compileServerProject({
         importSource: webImportSource,
         runtimeImport: webImportSource,
       });
+      compiled = relativizeSourceUrl(compiled, diskPath, rootDir);
       decorated = /__apply(?:Class|Member|Param)Decorators\b/.test(compiled);
 
       compiled = rewriteImportSpecifiers(compiled, (spec) => {
@@ -691,6 +708,7 @@ export async function compileServerProject({
       } else {
         compiled = raw;
       }
+      compiled = relativizeSourceUrl(compiled, diskPath, rootDir);
 
       // Rewrite relative imports & optional workspace `@nulweld/*` bare specifiers:
       // - internal serverRootDir .ts/.mts/.tsx/.jsx -> .js/.mjs
@@ -1035,11 +1053,11 @@ export async function buildProject({
     try {
       if (ext === '.tsx' || ext === '.jsx') {
         const raw = fs.readFileSync(diskPath, 'utf8');
-        content = compileTsx(raw, diskPath);
+        content = relativizeSourceUrl(compileTsx(raw, diskPath), diskPath, rootDir);
         isText = true;
       } else if (ext === '.ts' || ext === '.mts') {
         const raw = fs.readFileSync(diskPath, 'utf8');
-        content = compileTs(raw, diskPath);
+        content = relativizeSourceUrl(compileTs(raw, diskPath), diskPath, rootDir);
         isText = true;
       } else if (ext === '.scss') {
         const raw = fs.readFileSync(diskPath, 'utf8');
@@ -1422,6 +1440,60 @@ export async function buildProject({
       rel = './' + rel;
     }
     return rel + suffix;
+  }
+
+  // 4b. Fail the build on module imports that resolve to nothing. They used to be copied into the
+  // output verbatim (including `.ts` extensions) with exit code 0, producing a bundle that only
+  // breaks in the browser. Checked before the output directory is cleared.
+  const unresolvedImports = [];
+  // Bare specifiers may also be mapped by an import map the app declares itself in its HTML.
+  const htmlMappedSpecifiers = new Set();
+  for (const rec of assets.values()) {
+    if (rec.ext !== '.html' || typeof rec.content !== 'string') continue;
+    for (const match of rec.content.matchAll(/<script\b[^>]*\btype\s*=\s*["']?importmap["']?[^>]*>([\s\S]*?)<\/script>/gi)) {
+      try {
+        const parsed = JSON.parse(match[1]);
+        const maps = [parsed?.imports, ...Object.values(parsed?.scopes || {})];
+        for (const map of maps) {
+          if (!map || typeof map !== 'object') continue;
+          for (const key of Object.keys(map)) htmlMappedSpecifiers.add(key);
+        }
+      } catch {
+        // Malformed import map: handled (replaced) by the HTML rewrite step below.
+      }
+    }
+  }
+  const isMappedInHtml = (spec) => {
+    if (htmlMappedSpecifiers.has(spec)) return true;
+    for (const key of htmlMappedSpecifiers) {
+      if (key.endsWith('/') && spec.startsWith(key)) return true;
+    }
+    return false;
+  };
+  for (const [webPath, rec] of assets.entries()) {
+    if (rec.ext !== '.js' && rec.ext !== '.mjs') continue;
+    if (!rec.diskPath || !isPathInside(rootDir, rec.diskPath) || /[\\/]node_modules[\\/]/.test(rec.diskPath)) continue;
+    for (const entry of extractImportSpecifiers(rec.content)) {
+      if (entry.rewritable === false) continue;
+      const spec = entry.specifier;
+      if (!spec || /^(https?:|data:|blob:|node:|\/\/)/i.test(spec)) continue;
+      const cleanSpec = spec.replace(/[?#].*$/, '');
+      const target = resolveImportSpecifierToWebPath(webPath, cleanSpec);
+      if (target && lookupAssetWebPath(target, { isModuleImport: true })) continue;
+      if (!target && isMappedInHtml(cleanSpec)) continue;
+      unresolvedImports.push({
+        file: toPosix(path.relative(rootDir, rec.diskPath)),
+        spec,
+        reason: target ? 'file not found' : 'no import map entry',
+      });
+    }
+  }
+  if (unresolvedImports.length > 0) {
+    const shown = unresolvedImports.slice(0, 20).map((u) => `  ${u.file}: "${u.spec}" (${u.reason})`);
+    const more = unresolvedImports.length > shown.length ? `\n  ... and ${unresolvedImports.length - shown.length} more` : '';
+    throw new Error(
+      `Build failed: ${unresolvedImports.length} unresolved import${unresolvedImports.length === 1 ? '' : 's'}:\n${shown.join('\n')}${more}`
+    );
   }
 
   // 5. Rewrite JS, CSS, and HTML contents

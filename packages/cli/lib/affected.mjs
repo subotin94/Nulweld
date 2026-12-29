@@ -18,8 +18,15 @@ function safeRealpathOrResolve(p) {
   }
 }
 
+/**
+ * Root directories whose contents feed every project's task hash (`vendor/` is a cache input) or
+ * are exercised by workspace-wide tooling and tests (`scripts/`). A change there affects everything.
+ */
+const GLOBAL_AFFECT_ALL_DIRS = ['vendor/', 'scripts/'];
+
 const GLOBAL_AFFECT_ALL_FILES = new Set([
   'nulweld.json',
+  'nulweld.lock.json',
   'nulweld.lint.mjs',
   'package.json',
   'tsconfig.json',
@@ -243,7 +250,17 @@ export function computeAffectedProjects(workspace, graph, { base = null, head = 
       affectsAll = true;
       break;
     }
+    if (GLOBAL_AFFECT_ALL_DIRS.some((dir) => relFile.startsWith(dir))) {
+      affectsAll = true;
+      break;
+    }
     const owner = findOwningProject(workspace, path.join(workspace.rootDir, relFile));
+    // The CLI holds the TSX/SCSS compilers and the builder that produce every project's output,
+    // and its fingerprint is part of every task hash: a change to it affects every project.
+    if (owner && owner.isOfficialPackage && owner.name === 'cli') {
+      affectsAll = true;
+      break;
+    }
     if (owner) {
       touched.add(owner.name);
     }

@@ -484,6 +484,12 @@ describe('CLI production build (.tsx -> hashed .js, .scss -> hashed .css, module
     const coreDir = path.join(workspace, 'packages', 'core');
     fs.mkdirSync(appDir, { recursive: true });
     fs.mkdirSync(coreDir, { recursive: true });
+    // The build fails on unmapped bare imports, so map the runtime the compiled TSX imports.
+    fs.writeFileSync(
+      path.join(workspace, 'nulweld.json'),
+      JSON.stringify({ imports: { '@nulweld/web': '/packages/core/index.js' } }),
+      'utf8',
+    );
 
     fs.writeFileSync(
       path.join(coreDir, 'index.js'),
@@ -1428,7 +1434,7 @@ describe('CLI regression suite — symlink escapes, XSS escaping, add hardening,
     const outDir = path.join(ws, 'dist');
     fs.mkdirSync(fontsDir, { recursive: true });
 
-    fs.writeFileSync(path.join(ws, 'nulweld.json'), JSON.stringify({ imports: {} }), 'utf8');
+    fs.writeFileSync(path.join(ws, 'nulweld.json'), JSON.stringify({ imports: { '@nulweld/web': '/packages/core/index.js' } }), 'utf8');
     fs.writeFileSync(path.join(fontsDir, 'demo.woff2'), Buffer.from('woff2-bytes'));
     fs.writeFileSync(path.join(appDir, 'tokens.css'), ':root { --fg: #222; }\n', 'utf8');
     fs.writeFileSync(
