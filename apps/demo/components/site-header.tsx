@@ -151,14 +151,6 @@ export class SiteHeader extends Component {
                 </span>
               </button>
 
-              <div class="nw-header-badge-wrap">
-                <NcTooltip text={t('SITE.ZERO_DEPS_TOOLTIP')} position="bottom">
-                  <NcBadge status="success" variant="outline" size="sm" tabindex={0}>
-                    {t('SITE.ZERO_DEPS')}
-                  </NcBadge>
-                </NcTooltip>
-              </div>
-
               <NcTooltip text={t('SITE.GITHUB_STAR_TOOLTIP')} position="bottom">
                 <a
                   href={GITHUB_REPO_URL}

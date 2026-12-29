@@ -58,6 +58,7 @@ import {
 } from '../data/components-catalog.ts';
 import type { ComponentCatalogItem, ComponentCategory } from '../data/components-catalog.ts';
 import { NotFoundPage } from './not-found.tsx';
+import { NULWELD_VERSION } from '../version.ts';
 
 function readVal(ev: unknown): string {
   if (typeof ev === 'string') return ev;
@@ -180,7 +181,7 @@ function ComponentMiniPreview({ slug }: { slug: string }) {
           <NcNavbarBrand as="span">Nulweld</NcNavbarBrand>
           <NcNavbarSpacer />
           <NcNavbarActions>
-            <NcBadge status="default" size="sm">v0.1</NcBadge>
+            <NcBadge status="default" size="sm">{`v${NULWELD_VERSION}`}</NcBadge>
           </NcNavbarActions>
         </NcNavbar>
       );

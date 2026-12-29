@@ -1,3 +1,5 @@
+import { NULWELD_VERSION } from '../version.ts';
+
 export type LocaleCode = 'en' | 'de';
 
 export type TranslationCatalog = Record<
@@ -9,10 +11,7 @@ export const messages: TranslationCatalog = {
   en: {
     SITE: {
       BRAND: 'Nulweld',
-      VERSION: 'v0.1',
-      ZERO_DEPS: '0 deps',
-      ZERO_DEPS_TOOLTIP:
-        '0 external dependencies, 0 node_modules, 0 lockfiles — pure ESM + Node 24+ built-ins',
+      VERSION: `v${NULWELD_VERSION}`,
       NAV_HOME: 'Home',
       NAV_DOCS: 'Docs',
       NAV_COMPONENTS: 'Components',
@@ -228,10 +227,7 @@ export const messages: TranslationCatalog = {
   de: {
     SITE: {
       BRAND: 'Nulweld',
-      VERSION: 'v0.1',
-      ZERO_DEPS: '0 Deps',
-      ZERO_DEPS_TOOLTIP:
-        '0 externe Abhängigkeiten, 0 node_modules, 0 Lockfiles — reines ESM + Node 24+ Bordmittel',
+      VERSION: `v${NULWELD_VERSION}`,
       NAV_HOME: 'Start',
       NAV_DOCS: 'Doku',
       NAV_COMPONENTS: 'Komponenten',

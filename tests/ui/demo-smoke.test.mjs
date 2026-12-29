@@ -436,11 +436,12 @@ test('demo/: Mock-DOM verifies EN/DE aria-pressed switcher (no HR), Dark-default
         langBtns[0].dispatchEvent({ type: 'click' });
         assert.ok(appRoot.textContent.includes('Zero Dependencies.'));
 
-        // 2. Focusable 0 deps badge
-        const zeroDepsBadge = appRoot.querySelector(
-          (el) => el.localName === 'nc-badge' && el.getAttribute('tabindex') === '0',
+        // 2. Navbar no longer renders the 0 deps chip
+        assert.equal(
+          appRoot.querySelector('.nw-header-badge-wrap'),
+          null,
+          'Navbar must not render the removed 0 deps chip wrapper',
         );
-        assert.ok(zeroDepsBadge, 'Zero-deps tooltip badge must be keyboard-focusable (tabindex="0")');
 
         // 3. Light / Dark theme toggle preserves active showcase tab & visible code panel (server/releases.controller.ts)
         const getShowcaseState = () => {
@@ -2189,13 +2190,29 @@ test('demo/ & npm manifests: public GitHub + npm URLs on every package, README, 
       'Quick Search query "npm" must return View Nulweld on npm action',
     );
 
-    // L-16: Home JSON-LD softwareVersion matches root package.json version (0.1.2, not stale 0.1.1)
+    // L-16: Home JSON-LD softwareVersion, site header badge & Components preview match root package.json version
     const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
     assert.ok(
       homeDoc.head.includes(`"softwareVersion":"${rootPkg.version}"`),
       `Home JSON-LD must advertise current softwareVersion "${rootPkg.version}"`,
     );
     assert.equal(homeDoc.head.includes('"softwareVersion":"0.1.1"'), false, 'Stale softwareVersion 0.1.1 must not appear');
+    assert.ok(
+      homeDoc.html.includes(`class="nw-brand-version">v${rootPkg.version}</span>`),
+      `Header brand version badge must render current version "v${rootPkg.version}"`,
+    );
+    assert.equal(
+      homeDoc.html.includes('class="nw-brand-version">v0.1</span>'),
+      false,
+      'Stale hardcoded v0.1 header version badge must not appear',
+    );
+    assert.ok(
+      compsDoc.html.includes(`>v${rootPkg.version}<`),
+      `Components Navbar preview badge must render current version "v${rootPkg.version}"`,
+    );
+    const messagesMod = await import(pathToFileURL(path.join(mirrorDir, 'i18n/messages.mjs')).href);
+    assert.equal(messagesMod.messages.en.SITE.VERSION, `v${rootPkg.version}`);
+    assert.equal(messagesMod.messages.de.SITE.VERSION, `v${rootPkg.version}`);
 
     // Companion to H-3: ORM multi-tenant scope guide documents fail-closed beforeInsert alongside where
     const docsMod = await import(pathToFileURL(path.join(mirrorDir, 'data/docs.mjs')).href);

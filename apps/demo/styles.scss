@@ -836,12 +836,6 @@ body {
   }
 }
 
-.nw-header-badge-wrap {
-  @include respond-below($bp-desktop) {
-    display: none;
-  }
-}
-
 .nw-github-icon,
 .nw-npm-icon {
   display: inline-block;

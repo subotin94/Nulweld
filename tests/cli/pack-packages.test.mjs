@@ -404,10 +404,21 @@ describe('Publishable Package Staging (scripts/pack-packages.mjs)', () => {
         'utf8',
       );
       fs.mkdirSync(path.join(tmpBump, 'apps', 'demo'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpBump, 'apps', 'demo', 'version.ts'),
+        "export const NULWELD_VERSION = '0.1.0';\n",
+        'utf8',
+      );
 
       const bumped = bumpWorkspaceVersions('0.2.0-rc.1', { rootDir: tmpBump, silent: true });
       assert.equal(bumped.version, '0.2.0-rc.1');
       assert.equal(bumped.peerRange, '^0.2.0-rc.1');
+      assert.ok(bumped.updatedFiles.includes('apps/demo/version.ts'));
+      assert.equal(
+        fs.readFileSync(path.join(tmpBump, 'apps', 'demo', 'version.ts'), 'utf8'),
+        "export const NULWELD_VERSION = '0.2.0-rc.1';\n",
+        'bumpWorkspaceVersions must sync apps/demo/version.ts',
+      );
       const uiPkg = JSON.parse(fs.readFileSync(path.join(tmpBump, 'packages', 'components', 'package.json'), 'utf8'));
       assert.equal(uiPkg.version, '0.2.0-rc.1');
       assert.equal(uiPkg.peerDependencies['@nulweld/web'], '^0.2.0-rc.1');

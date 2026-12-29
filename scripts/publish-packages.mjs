@@ -393,6 +393,16 @@ export function bumpWorkspaceVersions(newVersion, { rootDir = DEFAULT_ROOT_DIR, 
     plugin.version = version;
   });
 
+  // Keep apps/demo/version.ts (consumed by site header, i18n, SEO JSON-LD & components showcase) in lockstep
+  const demoVersionPath = path.join(resolvedRoot, 'apps', 'demo', 'version.ts');
+  if (fs.existsSync(demoVersionPath)) {
+    plannedWrites.push({
+      filePath: demoVersionPath,
+      relPath: path.relative(resolvedRoot, demoVersionPath).split(path.sep).join('/'),
+      content: `export const NULWELD_VERSION = '${version}';\n`,
+    });
+  }
+
   for (const parent of ['packages', 'npm']) {
     const parentDir = path.join(resolvedRoot, parent);
     if (!fs.existsSync(parentDir) || !fs.statSync(parentDir).isDirectory()) continue;
