@@ -897,19 +897,39 @@ export async function buildProject({
   const assets = new Map();
   const queue = [];
 
-  function enqueueWebPath(webPath) {
+  function enqueueWebPath(webPath, { isModuleImport = false } = {}) {
     if (!webPath) return null;
     let normalized = path.posix.normalize(webPath.startsWith('/') ? webPath : '/' + webPath);
     let { disk: diskPath, root: mountRoot } = webPathToDisk(normalized);
 
-    if (!diskPath || !fs.existsSync(diskPath)) {
+    let isExistingDir = false;
+    if (diskPath && fs.existsSync(diskPath)) {
+      try {
+        isExistingDir = fs.statSync(diskPath).isDirectory();
+      } catch {
+        isExistingDir = false;
+      }
+    }
+
+    if (!diskPath || !fs.existsSync(diskPath) || (isModuleImport && isExistingDir)) {
+      const dirBase = normalized.endsWith('/') && normalized.length > 1 ? normalized.slice(0, -1) : normalized;
       const candidates = [];
-      if (normalized.endsWith('.js')) {
+      if (!isExistingDir && normalized.endsWith('.js')) {
         candidates.push(normalized.slice(0, -3) + '.tsx', normalized.slice(0, -3) + '.ts');
-      } else if (normalized.endsWith('.css')) {
+      } else if (!isExistingDir && normalized.endsWith('.css')) {
         candidates.push(normalized.slice(0, -4) + '.scss');
-      } else if (!path.posix.extname(normalized)) {
-        candidates.push(normalized + '.tsx', normalized + '.ts', normalized + '.js', normalized + '.mjs');
+      } else if (!path.posix.extname(dirBase)) {
+        if (!normalized.endsWith('/')) {
+          candidates.push(dirBase + '.tsx', dirBase + '.ts', dirBase + '.js', dirBase + '.mjs');
+        }
+        if (isModuleImport) {
+          candidates.push(
+            `${dirBase}/index.tsx`,
+            `${dirBase}/index.ts`,
+            `${dirBase}/index.js`,
+            `${dirBase}/index.mjs`,
+          );
+        }
       }
       for (const cand of candidates) {
         const hit = webPathToDisk(cand);
@@ -917,6 +937,7 @@ export async function buildProject({
           normalized = cand;
           diskPath = hit.disk;
           mountRoot = hit.root;
+          isExistingDir = false;
           break;
         }
       }
@@ -925,6 +946,7 @@ export async function buildProject({
     if (!diskPath || !fs.existsSync(diskPath)) return null;
     const stat = fs.statSync(diskPath);
     if (stat.isDirectory()) {
+      if (isModuleImport) return null;
       for (const file of walkFiles(diskPath, new Set(['.git', 'node_modules']))) {
         const base = path.basename(file).toLowerCase();
         if (
@@ -1068,7 +1090,7 @@ export async function buildProject({
       for (const s of specs) {
         const depWeb = resolveImportSpecifierToWebPath(rec.webPath, s.specifier);
         if (depWeb) {
-          const depOut = enqueueWebPath(depWeb);
+          const depOut = enqueueWebPath(depWeb, { isModuleImport: true });
           if (depOut && assets.has(depOut)) {
             rec.deps.add(depOut);
             if (s.kind !== 'dynamic' && (depOut.endsWith('.js') || depOut.endsWith('.mjs'))) {
@@ -1114,7 +1136,7 @@ export async function buildProject({
         for (const s of extractImportSpecifiers(inlineBody)) {
           const depWeb = resolveImportSpecifierToWebPath(rec.webPath, s.specifier);
           if (depWeb) {
-            const depOut = enqueueWebPath(depWeb);
+            const depOut = enqueueWebPath(depWeb, { isModuleImport: true });
             if (depOut && assets.has(depOut)) {
               rec.deps.add(depOut);
               if (s.kind !== 'dynamic' && (depOut.endsWith('.js') || depOut.endsWith('.mjs'))) {
@@ -1200,7 +1222,12 @@ export async function buildProject({
             }
             if (stem.endsWith('/index')) {
               const dirSub = stem.slice(0, -'/index'.length);
-              if (dirSub && !Object.prototype.hasOwnProperty.call(prodImports, `${prefixSpec}${dirSub}`)) {
+              if (
+                dirSub &&
+                !assets.has(`${prefixTarget}${dirSub}.js`) &&
+                !assets.has(`${prefixTarget}${dirSub}.mjs`) &&
+                !Object.prototype.hasOwnProperty.call(prodImports, `${prefixSpec}${dirSub}`)
+              ) {
                 prodImports[`${prefixSpec}${dirSub}`] = hashed;
               }
             }
@@ -1279,9 +1306,14 @@ export async function buildProject({
   function lookupHashedPath(webPath) {
     const norm = normalizeOutputWebPath(webPath);
     if (webPathToHashed.has(norm)) return webPathToHashed.get(norm);
-    if (!path.posix.extname(norm)) {
-      if (webPathToHashed.has(norm + '.js')) return webPathToHashed.get(norm + '.js');
-      if (webPathToHashed.has(norm + '.mjs')) return webPathToHashed.get(norm + '.mjs');
+    const dirBase = norm.endsWith('/') && norm.length > 1 ? norm.slice(0, -1) : norm;
+    if (!path.posix.extname(dirBase)) {
+      if (!norm.endsWith('/')) {
+        if (webPathToHashed.has(dirBase + '.js')) return webPathToHashed.get(dirBase + '.js');
+        if (webPathToHashed.has(dirBase + '.mjs')) return webPathToHashed.get(dirBase + '.mjs');
+      }
+      if (webPathToHashed.has(dirBase + '/index.js')) return webPathToHashed.get(dirBase + '/index.js');
+      if (webPathToHashed.has(dirBase + '/index.mjs')) return webPathToHashed.get(dirBase + '/index.mjs');
     }
     return null;
   }

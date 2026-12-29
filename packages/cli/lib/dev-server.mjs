@@ -4041,16 +4041,66 @@ export async function startDevServer({
       const wantsHtml = acceptHeader.includes('text/html') && secFetchDest !== 'script';
       if (resolved && path.extname(pathname) === '' && !wantsHtml) {
         for (const cand of candidateMounts) {
-          for (const ext of ['.tsx', '.ts', '.js', '.mjs']) {
-            const check = validateFallbackCandidate(cand.root, cand.path + ext, fallbackOpts);
-            if (check.status === 'forbidden') {
-              res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
-              res.end('403 Forbidden');
-              return;
+          if (!pathname.endsWith('/')) {
+            for (const ext of ['.tsx', '.ts', '.js', '.mjs']) {
+              const check = validateFallbackCandidate(cand.root, cand.path + ext, fallbackOpts);
+              if (check.status === 'forbidden') {
+                res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('403 Forbidden');
+                return;
+              }
+              if (check.status === 'ok') {
+                sendFile(req, res, check.path, cand.root);
+                return;
+              }
             }
-            if (check.status === 'ok') {
-              sendFile(req, res, check.path, cand.root);
-              return;
+          }
+          // Directory barrel fallback (e.g. `/libs/ui/components` -> `/libs/ui/components/index.ts`
+          // or relative `./components` -> `/components/index.tsx`), preserving strict containment.
+          // Redirect non-trailing-slash directory requests to the canonical barrel file URL so
+          // browser ES module relative imports (`./rf-button.tsx`) resolve against the directory.
+          let isDir = false;
+          try {
+            isDir = fs.existsSync(cand.path) && fs.statSync(cand.path).isDirectory();
+          } catch {
+            isDir = false;
+          }
+          if (isDir) {
+            for (const ext of ['.tsx', '.ts', '.js', '.mjs']) {
+              const check = validateFallbackCandidate(
+                cand.root,
+                path.join(cand.path, 'index' + ext),
+                fallbackOpts,
+              );
+              if (check.status === 'forbidden') {
+                res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('403 Forbidden');
+                return;
+              }
+              if (check.status === 'ok') {
+                if (!pathname.endsWith('/')) {
+                  const rawWebTarget =
+                    webPathForDiskFile(check.path) || `${pathname.replace(/\/+$/, '')}/index${ext}`;
+                  const safeLoc =
+                    '/' +
+                    rawWebTarget
+                      .replace(/^\/+/, '')
+                      .split('/')
+                      .map((seg) => encodeURIComponent(seg))
+                      .join('/');
+                  const rawSearch = urlObj.search || '';
+                  const querySuffix = /[\r\n]/.test(rawSearch) ? '' : rawSearch;
+                  res.writeHead(302, {
+                    ...SECURITY_HEADERS,
+                    Location: `${safeLoc}${querySuffix}`,
+                    'Cache-Control': 'no-store',
+                  });
+                  res.end();
+                  return;
+                }
+                sendFile(req, res, check.path, cand.root);
+                return;
+              }
             }
           }
         }

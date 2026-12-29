@@ -1805,4 +1805,217 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
     const leftovers3 = fs.readdirSync(path.join(dir, 'dist')).filter((n) => n.startsWith('.nulweld-'));
     assert.deepEqual(leftovers3, [], 'All backups must be deleted after full swap succeeds');
   });
+
+  it('Gap #24: resolves extensionless directory barrel imports in loadWorkspace, dev-server.mjs, and builder.mjs (Merkle hash + modulepreload + containment)', async (t) => {
+    const outer = makeTempDir('nulweld-dir-barrel-');
+    t.after(() => fs.rmSync(outer, { recursive: true, force: true }));
+    const wsDir = path.join(outer, 'ws');
+    const outsideDir = path.join(outer, 'outside');
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, 'index.ts'), 'export const LEAK = "SECRET";\n', 'utf8');
+
+    const write = (rel, content) => {
+      const full = path.join(wsDir, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    };
+
+    write(
+      'nulweld.json',
+      JSON.stringify({
+        name: 'barrel-ws',
+        imports: { '@custom-ui/': '/libs/ui/' },
+        workspace: { version: 1, scope: 'acme', boundaries: { enforce: true } },
+      }),
+    );
+    write(
+      'libs/ui/project.json',
+      JSON.stringify({
+        name: 'ui',
+        projectType: 'library',
+        runtime: 'browser',
+        importPath: '@acme/ui',
+        entry: 'libs/ui/index.ts',
+      }),
+    );
+    write('libs/ui/index.ts', `export * from './components/index.ts';\n`);
+    write('libs/ui/components/button.ts', `export const BUTTON_LABEL: string = 'v1';\n`);
+    write('libs/ui/components/index.ts', `export { BUTTON_LABEL } from './button.ts';\n`);
+    write('libs/ui/extra/badge.ts', `export const BADGE_LABEL: string = 'b1';\n`);
+    write('libs/ui/extra/index.ts', `export { BADGE_LABEL } from './badge.ts';\n`);
+    // Sibling file precedence check: `dual.ts` must win over `dual/index.ts`
+    write('libs/ui/dual.ts', `export const DUAL = 'file';\n`);
+    write('libs/ui/dual/index.ts', `export const DUAL = 'dir';\n`);
+
+    // Escaping symlink/junction dir inside `libs/ui/`
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    fs.symlinkSync(outsideDir, path.join(wsDir, 'libs', 'ui', 'escaped'), linkType);
+
+    // Node-only lib with subdirectory barrel (must stay blocked for browser)
+    write(
+      'libs/node-only/project.json',
+      JSON.stringify({
+        name: 'node-only',
+        projectType: 'library',
+        runtime: 'node',
+        importPath: '@acme/node-only',
+        entry: 'libs/node-only/index.ts',
+      }),
+    );
+    write('libs/node-only/index.ts', `export const N = 1;\n`);
+    write('libs/node-only/sub/index.ts', `export const SUB_SECRET = 'node';\n`);
+
+    // Frontend app importing both `@acme/ui/components` (lib barrel) and `./widgets` (relative barrel)
+    write(
+      'apps/web/project.json',
+      JSON.stringify({
+        name: 'web',
+        projectType: 'application',
+        runtime: 'browser',
+      }),
+    );
+    write(
+      'apps/web/index.html',
+      `<!DOCTYPE html><html><head></head><body><script type="module" src="/app.ts"></script></body></html>\n`,
+    );
+    write('apps/web/widgets/card.ts', `export const WIDGET_NAME: string = 'Card';\n`);
+    write('apps/web/widgets/index.ts', `export { WIDGET_NAME } from './card.ts';\n`);
+    write(
+      'apps/web/app.ts',
+      `import { BUTTON_LABEL } from '@acme/ui/components';\nimport { BADGE_LABEL } from '@custom-ui/extra';\nimport { WIDGET_NAME } from './widgets';\nexport const OUT = BUTTON_LABEL + ':' + BADGE_LABEL + ':' + WIDGET_NAME;\n`,
+    );
+
+    // 1. loadWorkspace exposes browser lib barrel & excludes node-only lib and sibling-shadowed dir
+    const ws = loadWorkspace(wsDir, { rootDir: wsDir });
+    assert.equal(ws.browserLibImports['@acme/ui/components'], '/libs/ui/components/index.ts');
+    assert.equal(ws.browserLibImports['@acme/ui/dual'], undefined, 'Sibling dual.ts must not be shadowed by dual/index.ts');
+    assert.equal(ws.browserLibImports['@acme/node-only/sub'], undefined, 'Node-only lib barrel must stay out of browserLibImports');
+
+    // 2. startDevServer: importmap + directory barrel redirect (preserving browser relative base URL) + containment
+    const dev = await startDevServer({
+      dir: path.join(wsDir, 'apps', 'web'),
+      port: 0,
+      workspaceRoot: wsDir,
+      managedWatch: true,
+      silent: true,
+    });
+    t.after(() => dev.close());
+
+    const htmlRes = await fetch(`${dev.url}/`);
+    const htmlBody = await htmlRes.text();
+    assert.ok(htmlBody.includes('"@acme/ui/components": "/libs/ui/components/index.ts"'));
+
+    // Non-trailing-slash script request redirects 302 -> canonical barrel file URL (and follows to 200 JS)
+    const manualLibRes = await fetch(`${dev.url}/libs/ui/components`, {
+      redirect: 'manual',
+      headers: { Accept: '*/*', 'Sec-Fetch-Dest': 'script' },
+    });
+    assert.equal(manualLibRes.status, 302);
+    assert.equal(manualLibRes.headers.get('location'), '/libs/ui/components/index.ts');
+
+    const followLibRes = await fetch(`${dev.url}/libs/ui/components`, {
+      headers: { Accept: '*/*', 'Sec-Fetch-Dest': 'script' },
+    });
+    assert.equal(followLibRes.status, 200);
+    assert.match(followLibRes.headers.get('content-type') || '', /text\/javascript/i);
+    assert.match(await followLibRes.text(), /export \{ BUTTON_LABEL \} from '\.\/button\.ts'/);
+
+    // Trailing-slash directory barrel serves 200 directly
+    const slashLibRes = await fetch(`${dev.url}/libs/ui/components/`, {
+      redirect: 'manual',
+      headers: { Accept: '*/*', 'Sec-Fetch-Dest': 'script' },
+    });
+    assert.equal(slashLibRes.status, 200);
+    assert.match(await slashLibRes.text(), /BUTTON_LABEL/);
+
+    // Sibling file precedence in dev server (`dual.ts` beats `dual/index.ts` without trailing slash,
+    // while explicit trailing slash `/libs/ui/dual/` resolves `dual/index.ts`)
+    const dualRes = await fetch(`${dev.url}/libs/ui/dual`, {
+      redirect: 'manual',
+      headers: { Accept: '*/*', 'Sec-Fetch-Dest': 'script' },
+    });
+    assert.equal(dualRes.status, 200);
+    assert.match(await dualRes.text(), /'file'/);
+
+    const dualSlashRes = await fetch(`${dev.url}/libs/ui/dual/`, {
+      redirect: 'manual',
+      headers: { Accept: '*/*', 'Sec-Fetch-Dest': 'script' },
+    });
+    assert.equal(dualSlashRes.status, 200);
+    assert.match(await dualSlashRes.text(), /'dir'/);
+
+    // Relative app directory barrel (`./widgets`) redirects to `/widgets/index.ts` for scripts,
+    // while HTML page navigation still gets SPA `index.html`!
+    const widgetScriptRes = await fetch(`${dev.url}/widgets`, {
+      redirect: 'manual',
+      headers: { Accept: '*/*', 'Sec-Fetch-Dest': 'script' },
+    });
+    assert.equal(widgetScriptRes.status, 302);
+    assert.equal(widgetScriptRes.headers.get('location'), '/widgets/index.ts');
+
+    const widgetHtmlRes = await fetch(`${dev.url}/widgets`, {
+      redirect: 'manual',
+      headers: { Accept: 'text/html' },
+    });
+    assert.equal(widgetHtmlRes.status, 200);
+    assert.match(widgetHtmlRes.headers.get('content-type') || '', /text\/html/i);
+
+    // Containment: escaping symlink dir & node-only lib barrel MUST return 403 (never 302/200)
+    const escRes = await fetch(`${dev.url}/libs/ui/escaped`, {
+      redirect: 'manual',
+      headers: { Accept: '*/*', 'Sec-Fetch-Dest': 'script' },
+    });
+    assert.equal(escRes.status, 403);
+    const nodeRes = await fetch(`${dev.url}/libs/node-only/sub`, {
+      redirect: 'manual',
+      headers: { Accept: '*/*', 'Sec-Fetch-Dest': 'script' },
+    });
+    assert.equal(nodeRes.status, 403);
+
+    // 3. buildProject: traces barrel deps, rewrites relative barrel imports, emits prodImports,
+    //    emits modulepreload for barrel + transitive leaf, and propagates Merkle hash changes!
+    const out1 = path.join(wsDir, 'dist', 'build1');
+    const b1 = await buildProject({
+      dir: path.join(wsDir, 'apps', 'web'),
+      out: out1,
+      workspaceRoot: wsDir,
+      silent: true,
+    });
+
+    const hashedCompBarrel1 = b1.prodImports['@acme/ui/components'];
+    const hashedCustomBarrel1 = b1.prodImports['@custom-ui/extra'];
+    const hashedApp1 = b1.manifest['/app.js'];
+    const hashedButton1 = b1.manifest['/libs/ui/components/button.js'];
+    const hashedBadge1 = b1.manifest['/libs/ui/extra/badge.js'];
+    const hashedWidgetBarrel1 = b1.manifest['/widgets/index.js'];
+    assert.match(hashedCompBarrel1 || '', /^\/libs\/ui\/components\/index\.[0-9a-f]{8}\.js$/);
+    assert.match(hashedCustomBarrel1 || '', /^\/libs\/ui\/extra\/index\.[0-9a-f]{8}\.js$/);
+    assert.ok(hashedApp1 && hashedButton1 && hashedBadge1 && hashedWidgetBarrel1);
+
+    const builtApp1 = fs.readFileSync(path.join(out1, hashedApp1.replace(/^\/+/, '')), 'utf8');
+    assert.ok(
+      builtApp1.includes(path.posix.relative('/', hashedWidgetBarrel1)),
+      `Expected relative './widgets' to rewrite to hashed barrel, got:\n${builtApp1}`,
+    );
+
+    const builtHtml1 = fs.readFileSync(path.join(out1, 'index.html'), 'utf8');
+    assert.ok(builtHtml1.includes(`<link rel="modulepreload" href="${hashedCompBarrel1}">`), 'Expected modulepreload for @acme/ui/components barrel');
+    assert.ok(builtHtml1.includes(`<link rel="modulepreload" href="${hashedCustomBarrel1}">`), 'Expected modulepreload for trailing-slash-resolved @custom-ui/extra barrel');
+    assert.ok(builtHtml1.includes(`<link rel="modulepreload" href="${hashedButton1}">`), 'Expected modulepreload for transitive button.js leaf');
+    assert.ok(builtHtml1.includes(`<link rel="modulepreload" href="${hashedBadge1}">`), 'Expected modulepreload for transitive badge.js leaf');
+    assert.ok(builtHtml1.includes(`<link rel="modulepreload" href="${hashedWidgetBarrel1}">`), 'Expected modulepreload for ./widgets barrel');
+
+    // Merkle hash propagation: mutating `libs/ui/components/button.ts` MUST change hash of BOTH barrel AND app.js!
+    write('libs/ui/components/button.ts', `export const BUTTON_LABEL: string = 'v2-changed';\n`);
+    const out2 = path.join(wsDir, 'dist', 'build2');
+    const b2 = await buildProject({
+      dir: path.join(wsDir, 'apps', 'web'),
+      out: out2,
+      workspaceRoot: wsDir,
+      silent: true,
+    });
+    assert.notEqual(b2.prodImports['@acme/ui/components'], hashedCompBarrel1, 'Barrel Merkle hash must change');
+    assert.notEqual(b2.manifest['/app.js'], hashedApp1, 'Importer app.js Merkle hash must propagate through directory barrel');
+  });
 });

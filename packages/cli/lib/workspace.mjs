@@ -261,6 +261,57 @@ function synthesizeDefaultTargets(project, layout, targetDefaults, cacheableTarg
   return merged;
 }
 
+function findWorkspaceLibBarrels(projRootDir, maxDepth = 4) {
+  const barrels = [];
+  const indexCandidates = ['index.tsx', 'index.ts', 'index.js', 'index.mjs'];
+  function scan(dir, depth) {
+    if (depth > maxDepth) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (
+        DISCOVERY_IGNORE_DIRS.has(entry.name) ||
+        entry.name.startsWith('.') ||
+        entry.name.startsWith('.verify-')
+      ) {
+        continue;
+      }
+      if (!entry.isDirectory()) continue;
+      const childDir = path.join(dir, entry.name);
+      const safeChild = validateSafeDiskPath(projRootDir, childDir);
+      if (!safeChild) continue;
+      const hasSiblingFile = ['.tsx', '.ts', '.js', '.mjs'].some((ext) => {
+        const sib = validateSafeDiskPath(projRootDir, path.join(dir, entry.name + ext));
+        if (!sib) return false;
+        try {
+          return fs.existsSync(sib) && fs.statSync(sib).isFile();
+        } catch {
+          return false;
+        }
+      });
+      if (!hasSiblingFile) {
+        for (const idxName of indexCandidates) {
+          const idxAbs = validateSafeDiskPath(safeChild, path.join(safeChild, idxName));
+          if (idxAbs && fs.existsSync(idxAbs) && fs.statSync(idxAbs).isFile()) {
+            const subDir = toPosix(path.relative(projRootDir, safeChild));
+            const indexRel = toPosix(path.relative(projRootDir, idxAbs));
+            barrels.push({ subDir, indexRel });
+            break;
+          }
+        }
+      }
+      scan(safeChild, depth + 1);
+    }
+  }
+  scan(projRootDir, 1);
+  return barrels;
+}
+
 function findProjectJsonFiles(baseDir, rootDir, maxDepth = 3) {
   const found = [];
   if (!baseDir || !fs.existsSync(baseDir) || !fs.statSync(baseDir).isDirectory()) {
@@ -548,7 +599,7 @@ export function loadWorkspace(startDir = process.cwd(), { rootDir: explicitRoot 
 
   projectList.sort((a, b) => a.name.localeCompare(b.name));
 
-  // Build workspace lib browser & full import maps
+  // Build workspace lib browser & full import maps (including subdirectory barrel `index.{ts,tsx,js,mjs}`)
   const browserLibImports = {};
   const allLibImports = {};
   for (const proj of projectList) {
@@ -559,9 +610,18 @@ export function loadWorkspace(startDir = process.cwd(), { rootDir: explicitRoot 
       const webTarget = `/libs/${entryInsideLibs}`;
       allLibImports[proj.importPath] = webTarget;
       allLibImports[`${proj.importPath}/`] = `/libs/${relInsideLibs}/`;
-      if (proj.runtime === 'browser' || proj.runtime === 'isomorphic') {
+      const isBrowserAccessible = proj.runtime === 'browser' || proj.runtime === 'isomorphic';
+      if (isBrowserAccessible) {
         browserLibImports[proj.importPath] = webTarget;
         browserLibImports[`${proj.importPath}/`] = `/libs/${relInsideLibs}/`;
+      }
+      for (const barrel of findWorkspaceLibBarrels(proj.rootDir)) {
+        const barrelSpec = `${proj.importPath}/${barrel.subDir}`;
+        const barrelTarget = `/libs/${relInsideLibs}/${barrel.indexRel}`;
+        allLibImports[barrelSpec] = barrelTarget;
+        if (isBrowserAccessible) {
+          browserLibImports[barrelSpec] = barrelTarget;
+        }
       }
     }
   }
