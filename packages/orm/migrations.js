@@ -9,6 +9,9 @@ import {
   buildSnapshotFromEntities,
   diffSnapshots,
   parseIntrospectedSqlDefault,
+  isBigIntColumn,
+  isDateTimeColumn,
+  parseUtcIsoDateString,
 } from './schema-builder.js';
 import { EntityManager } from './repository.js';
 import { isSqlFragment, compileSql } from './sql-tag.js';
@@ -475,12 +478,16 @@ const KNOWN_TABLE_BUILDER_KINDS = new Set([
 ]);
 
 /**
- * Serializes a JS value (including `BigInt` literals) into valid JS/TS source code without crashing `JSON.stringify`.
+ * Serializes a JS value (including `BigInt` and `Date` literals) into valid JS/TS source code without crashing `JSON.stringify`.
+ * Rejects non-finite numbers (`NaN`, `Infinity`, `-Infinity`) instead of silently turning them into `null`.
  * @param {unknown} val
  * @returns {string}
  */
 function serializeJsLiteral(val) {
   if (typeof val === 'bigint') return `${val.toString()}n`;
+  if (typeof val === 'number' && !Number.isFinite(val)) {
+    throw new RangeError(`Cannot serialize non-finite numeric literal in migration codegen: ${val}`);
+  }
   if (val === null || val === undefined) return 'null';
   if (typeof val !== 'object') return JSON.stringify(val);
   if (val instanceof Date) {
@@ -507,6 +514,35 @@ function serializeJsLiteral(val) {
  */
 function jsonBigIntReplacer(_key, value) {
   return typeof value === 'bigint' ? value.toString() : value;
+}
+
+/**
+ * Restores JSON-serialized snapshot defaults back to native JS runtime types so `down()` / `addColumn()`
+ * migration codegen emits `0n` (for `BIGINT` columns) and `new Date("...")` (for `date`/`datetime`/`timestamp`
+ * columns) instead of quoted string literals.
+ * @param {any} column
+ * @param {unknown} value
+ * @returns {unknown}
+ */
+function restoreSnapshotDefault(column, value) {
+  if (isBigIntColumn(column)) {
+    if (typeof value === 'number' && Number.isSafeInteger(value)) {
+      return BigInt(value);
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (/^[+-]?\d+$/.test(trimmed)) {
+        return BigInt(trimmed);
+      }
+    }
+  }
+  if (isDateTimeColumn(column) && typeof value === 'string') {
+    const parsedDate = parseUtcIsoDateString(value);
+    if (parsedDate) {
+      return parsedDate;
+    }
+  }
+  return value;
 }
 
 /**
@@ -570,13 +606,15 @@ function buildSerializableColumnConfig(column, dialect) {
         }
       }
     } else {
+      const isFnDefault = typeof column.defaultValue === 'function';
       const hasDefault =
-        column.hasDefault !== undefined
+        !isFnDefault &&
+        (column.hasDefault !== undefined
           ? Boolean(column.hasDefault)
-          : column.defaultValue !== null && column.defaultValue !== undefined;
-      if (hasDefault) {
+          : column.defaultValue !== null && column.defaultValue !== undefined);
+      if (hasDefault && column.defaultValue !== undefined) {
         cfg.hasDefault = true;
-        if (column.defaultValue !== undefined) cfg.defaultValue = column.defaultValue;
+        cfg.defaultValue = restoreSnapshotDefault(column, column.defaultValue);
       }
     }
   }
@@ -646,8 +684,13 @@ function emitColumnCode(colDef, dialect) {
   if (!colDef.nullable && !colDef.primary) call += '.notNull()';
   if (colDef.nullable) call += '.nullable()';
   if (colDef.unique && !colDef.primary) call += '.unique()';
-  if (colDef.hasDefault && colDef.defaultValue !== null && colDef.defaultValue !== undefined) {
-    call += `.default(${serializeJsLiteral(colDef.defaultValue)})`;
+  if (
+    colDef.hasDefault &&
+    colDef.defaultValue !== null &&
+    colDef.defaultValue !== undefined &&
+    typeof colDef.defaultValue !== 'function'
+  ) {
+    call += `.default(${serializeJsLiteral(restoreSnapshotDefault(colDef, colDef.defaultValue))})`;
   }
   if (colDef.references) {
     const refOpts = {};

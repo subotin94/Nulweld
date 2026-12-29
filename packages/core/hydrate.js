@@ -35,6 +35,8 @@ import {
   applyRef,
   setEventProp,
   setSingleProp,
+  prepareHydratedStyle,
+  syncHydratedStyle,
   syncSelectValue,
   resolvePortalTarget,
   adoptStylesheet,
@@ -137,6 +139,7 @@ function disposeHydratedComponents(components) {
  * @param {Array<{ ref: any, dom: any, inst?: any }>} hydratedRefs
  * @param {Array<{ inst: any, mount: () => void }>} hydratedPortals
  * @param {Array<{ dom: any, key: string, val: unknown, inst: any }>} [hydratedEvents]
+ * @param {Array<{ dom: any, plan: any, inst: any }>} [hydratedStyles]
  * @returns {any}
  */
 export function hydrateNode(
@@ -151,6 +154,7 @@ export function hydrateNode(
   hydratedRefs,
   hydratedPortals,
   hydratedEvents = [],
+  hydratedStyles = [],
 ) {
   if (item === null || item === undefined || typeof item === 'boolean') {
     return { kind: 'empty', key: null, parent: parentInst };
@@ -196,6 +200,7 @@ export function hydrateNode(
       hydratedRefs,
       hydratedPortals,
       hydratedEvents,
+      hydratedStyles,
     );
   }
 
@@ -217,6 +222,7 @@ export function hydrateNode(
           hydratedRefs,
           hydratedPortals,
           hydratedEvents,
+          hydratedStyles,
         ),
       );
     }
@@ -280,6 +286,7 @@ export function hydrateNode(
     const savedEffectsLen = renderState.commitEffects.length;
     const savedPortalsLen = hydratedPortals.length;
     const savedEventsLen = hydratedEvents.length;
+    const savedStylesLen = hydratedStyles.length;
     const savedCursorNode = cursor.node;
 
     try {
@@ -296,6 +303,7 @@ export function hydrateNode(
         hydratedRefs,
         hydratedPortals,
         hydratedEvents,
+        hydratedStyles,
       );
       return inst;
     } catch (err) {
@@ -311,6 +319,7 @@ export function hydrateNode(
       renderState.commitEffects.length = savedEffectsLen;
       hydratedPortals.length = savedPortalsLen;
       hydratedEvents.length = savedEventsLen;
+      hydratedStyles.length = savedStylesLen;
       cursor.node = savedCursorNode;
 
       inst.hasError = true;
@@ -336,6 +345,7 @@ export function hydrateNode(
         hydratedRefs,
         hydratedPortals,
         hydratedEvents,
+        hydratedStyles,
       );
       return inst;
     }
@@ -374,6 +384,7 @@ export function hydrateNode(
       hydratedRefs,
       hydratedPortals,
       hydratedEvents,
+      hydratedStyles,
     );
     return inst;
   }
@@ -456,6 +467,7 @@ export function hydrateNode(
       hydratedRefs,
       hydratedPortals,
       hydratedEvents,
+      hydratedStyles,
     );
     if (isClass) {
       const classInstance = inst.classInstance;
@@ -551,6 +563,10 @@ export function hydrateNode(
     unmounted: false,
   };
 
+  let hasStyle = false;
+  /** @type {unknown} */
+  let styleVal = undefined;
+
   for (const key in item.props) {
     if (!Object.prototype.hasOwnProperty.call(item.props, key)) continue;
     if (isForbiddenProp(key)) {
@@ -570,10 +586,18 @@ export function hydrateNode(
         if (strVal === null || isUnsafeUrlAttrValue(tagLower, attrLower, strVal)) {
           removeDomAttr(dom, attrName);
         }
+      } else if (attrLower === 'style') {
+        hasStyle = true;
+        styleVal = val;
       } else if (attrLower === 'value' || attrLower === 'checked' || attrLower === 'selected') {
         setSingleProp(dom, tagLower, key, val, undefined);
       }
     }
+  }
+
+  if (hasStyle) {
+    const plan = prepareHydratedStyle(styleVal);
+    hydratedStyles.push({ dom, plan, inst });
   }
 
   const isControlledTextarea =
@@ -615,6 +639,7 @@ export function hydrateNode(
           hydratedRefs,
           hydratedPortals,
           hydratedEvents,
+          hydratedStyles,
         ),
       );
     }
@@ -668,6 +693,8 @@ export function hydrate(vnode, container, options) {
   const hydratedPortals = [];
   /** @type {Array<{ dom: any, key: string, val: unknown, inst: any }>} */
   const hydratedEvents = [];
+  /** @type {Array<{ dom: any, plan: any, inst: any }>} */
+  const hydratedStyles = [];
   const savedCommitEffects = renderState.commitEffects;
   const prevDeterministic = renderState.inDeterministicIdPass;
   const prevHydrationIdCounter = renderState.hydrationIdCounter;
@@ -697,6 +724,7 @@ export function hydrate(vnode, container, options) {
       hydratedRefs,
       hydratedPortals,
       hydratedEvents,
+      hydratedStyles,
     );
     skipComments(cursor);
     if (cursor.node) {
@@ -772,10 +800,30 @@ export function hydrate(vnode, container, options) {
     renderState.commitDepth++;
     beginCommitBatch();
     try {
+      for (let i = 0; i < hydratedStyles.length; i++) {
+        const entry = hydratedStyles[i];
+        if (entry.inst && entry.inst.unmounted) continue;
+        try {
+          syncHydratedStyle(entry.dom, entry.plan);
+        } catch (err) {
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
+        }
+      }
+
       for (let i = 0; i < hydratedEvents.length; i++) {
         const entry = hydratedEvents[i];
         if (entry.inst && entry.inst.unmounted) continue;
-        setEventProp(entry.dom, entry.key, entry.val);
+        try {
+          setEventProp(entry.dom, entry.key, entry.val);
+        } catch (err) {
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
+        }
       }
 
       for (let i = 0; i < hydratedRefs.length; i++) {

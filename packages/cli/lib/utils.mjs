@@ -625,6 +625,104 @@ export function resolveWorkspacePackageFile(workspaceRoot, ...segments) {
   return candidates[0];
 }
 
+function isExistingRegularFile(filePath) {
+  if (typeof filePath !== 'string' || !filePath) return false;
+  try {
+    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function sameResolvedPath(a, b) {
+  if (!a || !b) return false;
+  return process.platform === 'win32'
+    ? a.toLowerCase() === b.toLowerCase()
+    : a === b;
+}
+
+function resolveDecoratorCompilerViaNode(baseDir) {
+  if (typeof baseDir !== 'string' || !baseDir) return null;
+  try {
+    const req = createRequire(path.join(path.resolve(baseDir), 'package.json'));
+    for (const spec of [
+      '@nulweld/server/decorator-compiler.mjs',
+      '@nulweld/server/decorator-compiler',
+    ]) {
+      try {
+        const hit = req.resolve(spec);
+        if (isExistingRegularFile(hit)) return hit;
+      } catch {}
+    }
+  } catch {}
+  return null;
+}
+
+/**
+ * Resolve an existing regular file path to `@nulweld/server`'s `decorator-compiler.mjs`
+ * across `packagesDir`, `appDir` (when distinct from `rootDir`), and `rootDir`.
+ * Returns `null` when no regular file exists so callers never pass synthetic non-existent
+ * paths or directories into `preloadDecoratorCompiler()`.
+ */
+export function resolveOptionalDecoratorCompilerPath(
+  packagesDir = null,
+  rootDir = null,
+  appDir = null,
+) {
+  const normCliPackages = path.resolve(CLI_PACKAGES_DIR);
+  const normPackagesDir = packagesDir ? path.resolve(packagesDir) : null;
+  const normRootDir = rootDir ? path.resolve(rootDir) : null;
+  const normAppDir = appDir ? path.resolve(appDir) : null;
+  const hasExplicitLocalPackages =
+    Boolean(normPackagesDir) && !sameResolvedPath(normPackagesDir, normCliPackages);
+
+  const tryFile = (candidate) => (isExistingRegularFile(candidate) ? candidate : null);
+
+  // 1. Explicit non-CLI packagesDir override (e.g. monorepo or custom packagesDir)
+  if (hasExplicitLocalPackages) {
+    const hit = tryFile(path.join(normPackagesDir, 'server', 'decorator-compiler.mjs'));
+    if (hit) return hit;
+  }
+
+  // 2. App-local directory when distinct from rootDir
+  if (normAppDir && !sameResolvedPath(normAppDir, normRootDir)) {
+    const appPkgHit = tryFile(
+      path.join(normAppDir, 'packages', 'server', 'decorator-compiler.mjs'),
+    );
+    if (appPkgHit) return appPkgHit;
+    const appNmHit = tryFile(
+      path.join(normAppDir, 'node_modules', '@nulweld', 'server', 'decorator-compiler.mjs'),
+    );
+    if (appNmHit) return appNmHit;
+    const appNodeHit = resolveDecoratorCompilerViaNode(normAppDir);
+    if (appNodeHit) return appNodeHit;
+  }
+
+  // 3. Workspace root (local packages/, node_modules/@nulweld/server, or Node resolver)
+  if (normRootDir) {
+    const rootPkgHit = tryFile(
+      path.join(normRootDir, 'packages', 'server', 'decorator-compiler.mjs'),
+    );
+    if (rootPkgHit) return rootPkgHit;
+    const rootNmHit = tryFile(
+      path.join(normRootDir, 'node_modules', '@nulweld', 'server', 'decorator-compiler.mjs'),
+    );
+    if (rootNmHit) return rootNmHit;
+    const wsHit = tryFile(
+      resolveWorkspacePackageFile(normRootDir, 'server', 'decorator-compiler.mjs'),
+    );
+    if (wsHit) return wsHit;
+  }
+
+  // 4. Fallback to packagesDir (including CLI_PACKAGES_DIR) or CLI-relative resolution
+  if (normPackagesDir) {
+    const pkgHit = tryFile(path.join(normPackagesDir, 'server', 'decorator-compiler.mjs'));
+    if (pkgHit) return pkgHit;
+  }
+
+  return tryFile(resolveWorkspacePackageFile(null, 'server', 'decorator-compiler.mjs'));
+}
+
 export function walkFiles(dir, ignoreDirs = new Set(), ignorePaths = new Set()) {
   const out = [];
   if (!fs.existsSync(dir)) return out;

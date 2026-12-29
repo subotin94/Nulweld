@@ -13,7 +13,7 @@ class MockStyleDeclaration {
     if (str === '') {
       this._props.delete(name);
       this._priorities.delete(name);
-    } else if (/\s*!important\s*$/i.test(str)) {
+    } else if (/\s*!\s*important\s*$/i.test(str)) {
       // Simulate real browser CSSOM behavior: `!important` inside value string is rejected unless passed via 3rd `priority` arg!
       return;
     } else {
@@ -39,6 +39,19 @@ class MockStyleDeclaration {
 
   getPropertyPriority(name) {
     return this._priorities.get(name) ?? '';
+  }
+
+  get length() {
+    return this._props.size;
+  }
+
+  item(index) {
+    let i = 0;
+    for (const k of this._props.keys()) {
+      if (i === index) return k;
+      i++;
+    }
+    return '';
   }
 
   get cssText() {
@@ -232,8 +245,19 @@ export class MockElement extends MockNode {
         const idx = decl.indexOf(':');
         if (idx !== -1) {
           const k = decl.slice(0, idx).trim();
-          const v = decl.slice(idx + 1).trim();
-          if (k) this.style._props.set(k, v);
+          let v = decl.slice(idx + 1).trim();
+          if (k) {
+            if (/\s*!\s*important\s*$/i.test(v)) {
+              v = v.replace(/\s*!\s*important\s*$/i, '').trim();
+              if (v) {
+                this.style._props.set(k, v);
+                this.style._priorities.set(k, 'important');
+              }
+            } else if (v) {
+              this.style._props.set(k, v);
+              this.style._priorities.delete(k);
+            }
+          }
         }
       }
     }

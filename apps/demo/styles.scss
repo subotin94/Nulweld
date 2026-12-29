@@ -677,8 +677,14 @@ body {
     min-height: var(--navbar-height);
     box-sizing: border-box;
 
-    @include respond-below($bp-mobile) {
+    @include respond-below($bp-desktop) {
+      gap: var(--spacing-sm);
       padding: 0 var(--spacing-md);
+    }
+
+    @include respond-below($bp-mobile) {
+      gap: var(--spacing-sm);
+      padding: 0 var(--spacing-sm);
     }
   }
 
@@ -687,6 +693,10 @@ body {
     align-items: center;
     gap: var(--spacing-lg);
     min-width: 0;
+
+    @include respond-below($bp-desktop) {
+      gap: var(--spacing-md);
+    }
   }
 
   &-right {
@@ -695,8 +705,8 @@ body {
     gap: var(--spacing-sm);
     flex-shrink: 0;
 
-    nc-badge[tabindex='0'] {
-      @include focus-ring(var(--radius-full));
+    @include respond-below($bp-mobile) {
+      gap: var(--spacing-xs);
     }
   }
 }
@@ -739,6 +749,12 @@ body {
     border: 1px solid var(--border-basic-color);
     border-radius: var(--radius-full);
     padding: 0.1rem 0.45rem;
+    white-space: nowrap;
+    flex-shrink: 0;
+
+    @include respond-below(420px) {
+      display: none;
+    }
   }
 }
 
@@ -765,6 +781,10 @@ body {
   font-weight: var(--font-weight-medium);
   @include interactive-transition;
   @include focus-ring(var(--border-radius));
+
+  @include respond-below($bp-desktop) {
+    padding: 0.42rem 0.55rem;
+  }
 
   &::after {
     content: '';
@@ -801,7 +821,7 @@ body {
   display: inline-flex;
   align-items: center;
   gap: var(--spacing-sm);
-  height: 2rem;
+  height: var(--button-sm-height);
   padding: 0 0.65rem;
   background: var(--background-basic-color-2);
   border: 1px solid var(--border-basic-color);
@@ -818,6 +838,12 @@ body {
     color: var(--text-basic-color);
   }
 
+  @include respond-below($bp-mobile) {
+    width: var(--button-sm-height);
+    padding: 0;
+    justify-content: center;
+  }
+
   &-label {
     @include respond-below($bp-mobile) {
       display: none;
@@ -830,7 +856,7 @@ body {
     gap: 2px;
     margin-left: var(--spacing-xs);
 
-    @include respond-below($bp-tablet) {
+    @include respond-below($bp-desktop) {
       display: none;
     }
   }
@@ -866,6 +892,10 @@ body {
     }
   }
 
+  @include respond-below($bp-desktop) {
+    padding: 0 0.5rem;
+  }
+
   @include respond-below($bp-mobile) {
     padding: 0 0.45rem;
   }
@@ -876,6 +906,12 @@ body {
   background: color-mix(in srgb, var(--color-warning-default) 10%, var(--background-basic-color-2));
   color: var(--text-basic-color);
   transform: translate3d(0, -1px, 0);
+}
+
+.nw-npm-tooltip {
+  @include respond-below($bp-mobile) {
+    display: none;
+  }
 }
 
 .nw-npm-btn {
@@ -890,8 +926,10 @@ body {
     transform: translate3d(0, -1px, 0);
   }
 
-  @include respond-below($bp-mobile) {
-    display: none;
+  @include respond-below($bp-desktop) {
+    width: var(--button-sm-height);
+    padding: 0;
+    justify-content: center;
   }
 }
 
@@ -938,6 +976,13 @@ body {
       background: var(--color-primary-hover);
       color: var(--color-control);
     }
+  }
+}
+
+.nw-theme-toggle {
+  @include respond-below($bp-desktop) {
+    padding: 0;
+    width: var(--button-sm-height);
   }
 }
 

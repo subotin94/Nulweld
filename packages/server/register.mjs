@@ -50,7 +50,7 @@ const requireFromHere = createRequire(import.meta.url);
 /** @type {{ deregister: () => void, isActive: () => boolean } | null} */
 let activeHook = null;
 
-/** @type {{ compileTsx: Function, compileTs: Function } | null} */
+/** @type {{ compileTsx: Function, compileTs: Function, preloadDecoratorCompiler?: Function } | null} */
 let cachedTsxCompiler = null;
 
 // Preload `tsx-compiler.mjs` once during `--import @nulweld/server/register` startup so
@@ -58,6 +58,14 @@ let cachedTsxCompiler = null;
 for (const specifier of ['../cli/tsx-compiler.mjs', '@nulweld/cli/tsx-compiler', '@nulweld/cli/tsx-compiler.mjs']) {
   try {
     cachedTsxCompiler = await import(specifier);
+    if (typeof cachedTsxCompiler?.preloadDecoratorCompiler === 'function') {
+      await cachedTsxCompiler
+        .preloadDecoratorCompiler({
+          compilerPath: new URL('./decorator-compiler.mjs', import.meta.url).href,
+          required: false,
+        })
+        .catch(() => {});
+    }
     break;
   } catch {
     cachedTsxCompiler = null;

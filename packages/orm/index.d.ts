@@ -58,6 +58,7 @@ export interface SqlDialect {
   mapColumnType(colDef: Partial<ColumnMetadata> & { kind?: string; type?: string }): string;
   autoIncrementClause(colDef: Partial<ColumnMetadata> & { kind?: string; type?: string }): string;
   upsertClause(conflictCols: string[], updateCols: string[], guardSql?: string | null): string;
+  lockClause?(mode: 'pessimistic_write' | 'pessimistic_read', onLocked?: 'skip_locked' | 'nowait'): string;
   limitOffset(limit?: number | null, offset?: number | null): string;
   nowExpression(): string;
   currentSchemaIntrospectionSql(): string;
@@ -772,6 +773,7 @@ export declare class SqliteDialect implements SqlDialect {
   mapColumnType(colDef: any): string;
   autoIncrementClause(colDef: any): string;
   upsertClause(conflictCols: string[], updateCols: string[]): string;
+  lockClause(mode: 'pessimistic_write' | 'pessimistic_read', onLocked?: 'skip_locked' | 'nowait'): string;
   limitOffset(limit?: number | null, offset?: number | null): string;
   nowExpression(): string;
   currentSchemaIntrospectionSql(): string;
@@ -787,6 +789,7 @@ export declare class PostgresDialect implements SqlDialect {
   mapColumnType(colDef: any): string;
   autoIncrementClause(colDef: any): string;
   upsertClause(conflictCols: string[], updateCols: string[]): string;
+  lockClause(mode: 'pessimistic_write' | 'pessimistic_read', onLocked?: 'skip_locked' | 'nowait'): string;
   limitOffset(limit?: number | null, offset?: number | null): string;
   nowExpression(): string;
   currentSchemaIntrospectionSql(): string;
@@ -802,6 +805,7 @@ export declare class MysqlDialect implements SqlDialect {
   mapColumnType(colDef: any): string;
   autoIncrementClause(colDef: any): string;
   upsertClause(conflictCols: string[], updateCols: string[], guardSql?: string | null): string;
+  lockClause(mode: 'pessimistic_write' | 'pessimistic_read', onLocked?: 'skip_locked' | 'nowait'): string;
   limitOffset(limit?: number | null, offset?: number | null): string;
   nowExpression(): string;
   currentSchemaIntrospectionSql(): string;

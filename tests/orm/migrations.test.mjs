@@ -1933,4 +1933,713 @@ describe('@nulweld/orm — Synchronize, SchemaBuilder, Migrations, Hybrid Diff G
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('Gap #26 [L-6]: diffSnapshots treats JSON-persisted string and legacy numeric bigint defaults as equal to native BigInt defaults', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nulweld-orm-bigint-snap-'));
+    try {
+      const WalletEntity = defineEntity({
+        name: 'Wallet',
+        table: 'wallets',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          balance: col.bigint().notNull().default(0n),
+          revision: col.bigint().notNull().default(-1n),
+          highWatermark: col.bigint().notNull().default(9007199254740993n),
+          unsignedCap: { kind: 'int', nullable: false, nativeType: 'BIGINT UNSIGNED', hasDefault: true, defaultValue: 9007199254740993n },
+        },
+      });
+
+      const dialect = new MysqlDialect();
+      const snapshotPath = path.join(tmpDir, '.nulweld-orm-snapshot.json');
+
+      // 1. First generateMigration writes `.nulweld-orm-snapshot.json` AND writes the migration file to outputDir
+      const first = await generateMigration({
+        name: 'init_wallets',
+        entities: [WalletEntity],
+        dialect,
+        outputDir: tmpDir,
+        snapshotPath,
+        format: 'mjs',
+        timestamp: '20261229000001',
+      });
+      assert.equal(first.hasChanges, true);
+      assert.notEqual(first.filePath, null, 'First generateMigration must write a migration file to outputDir');
+      await fs.access(first.filePath);
+
+      // Confirm snapshot persisted decimal strings for bigint defaults
+      const persisted = JSON.parse(await fs.readFile(snapshotPath, 'utf8'));
+      assert.equal(persisted.tables.wallets.columns.balance.defaultValue, '0');
+      assert.equal(persisted.tables.wallets.columns.revision.defaultValue, '-1');
+      assert.equal(persisted.tables.wallets.columns.high_watermark.defaultValue, '9007199254740993');
+      assert.equal(persisted.tables.wallets.columns.unsigned_cap.defaultValue, '9007199254740993');
+
+      // 2. Immediate second generateMigration against persisted JSON snapshot MUST report zero drift and write no file
+      const second = await generateMigration({
+        name: 'noop_wallets',
+        entities: [WalletEntity],
+        dialect,
+        outputDir: tmpDir,
+        snapshotPath,
+        format: 'mjs',
+        timestamp: '20261229000002',
+      });
+      assert.equal(second.hasChanges, false, 'Re-diffing persisted BigInt defaults must report hasChanges: false');
+      assert.equal(second.filePath, null, 'No-op generateMigration must not emit a migration file');
+      assert.deepEqual(second.diff.columnsToAlter, []);
+
+      // 3. Legacy snapshots that stored numeric defaults (`0`, `-1`) must also match `0n` / `-1n` with zero drift
+      const legacySnapshot = structuredClone(persisted);
+      legacySnapshot.tables.wallets.columns.balance.defaultValue = 0;
+      legacySnapshot.tables.wallets.columns.revision.defaultValue = -1;
+      const desiredSnapshot = buildSnapshotFromEntities([WalletEntity], dialect);
+      const legacyDiff = diffSnapshots(legacySnapshot, desiredSnapshot);
+      assert.equal(legacyDiff.hasChanges, false, 'Legacy numeric bigint defaults must match native BigInt defaults');
+      assert.deepEqual(legacyDiff.columnsToAlter, []);
+
+      // 4. Genuine default change (`0n` -> `10n`) MUST still be detected as a `default` alteration
+      const ChangedWalletEntity = defineEntity({
+        name: 'Wallet',
+        table: 'wallets',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          balance: col.bigint().notNull().default(10n),
+          revision: col.bigint().notNull().default(-1n),
+          highWatermark: col.bigint().notNull().default(9007199254740993n),
+          unsignedCap: { kind: 'int', nullable: false, nativeType: 'BIGINT UNSIGNED', hasDefault: true, defaultValue: 9007199254740993n },
+        },
+      });
+      const changedDiff = diffSnapshots(persisted, buildSnapshotFromEntities([ChangedWalletEntity], dialect));
+      assert.equal(changedDiff.hasChanges, true);
+      assert.equal(changedDiff.columnsToAlter.length, 1);
+      assert.equal(changedDiff.columnsToAlter[0].columnName, 'balance');
+      assert.deepEqual(changedDiff.columnsToAlter[0].changes, ['default']);
+
+      // 5. Dropping a column (`columnsToDrop` -> buildSerializableColumnConfig) restores `BigInt` literals in down()
+      const ShrunkWalletEntity = defineEntity({
+        name: 'Wallet',
+        table: 'wallets',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          balance: col.bigint().notNull().default(0n),
+        },
+      });
+      const dropColGen = await generateMigration({
+        name: 'drop_wallet_cols',
+        entities: [ShrunkWalletEntity],
+        dialect,
+        outputDir: tmpDir,
+        previousSnapshot: persisted,
+        format: 'mjs',
+        timestamp: '20261229000003',
+      });
+      assert.notEqual(dropColGen.filePath, null);
+      assert.ok(
+        dropColGen.code.includes('"defaultValue":-1n') &&
+          dropColGen.code.includes('"defaultValue":9007199254740993n'),
+        `Expected addColumn down() to emit native BigInt literals, got:\n${dropColGen.code}`
+      );
+      const dropColMod = (await import(pathToFileURL(dropColGen.filePath).href)).default;
+      const dropColSb = new SchemaBuilder(dialect);
+      await dropColMod.down(dropColSb);
+      const dropColSql = dropColSb.toSql().map((s) => s.sql).join('\n');
+      assert.ok(dropColSql.includes('`revision` BIGINT NOT NULL DEFAULT -1'), `Unexpected revision DDL: ${dropColSql}`);
+      assert.ok(
+        dropColSql.includes('`high_watermark` BIGINT NOT NULL DEFAULT 9007199254740993'),
+        `Unexpected high_watermark DDL: ${dropColSql}`
+      );
+      assert.ok(
+        dropColSql.includes('`unsigned_cap` BIGINT UNSIGNED NOT NULL DEFAULT 9007199254740993'),
+        `Unexpected unsigned_cap DDL: ${dropColSql}`
+      );
+
+      // 6. Dropping the table from a JSON-persisted snapshot emits `0n` / `-1n` / `9007199254740993n` in `down()` AND executes cleanly
+      const dropGen = await generateMigration({
+        name: 'drop_wallets',
+        entities: [],
+        dialect,
+        outputDir: tmpDir,
+        previousSnapshot: persisted,
+        format: 'mjs',
+        timestamp: '20261229000004',
+      });
+      assert.notEqual(dropGen.filePath, null);
+      assert.ok(dropGen.code.includes('.default(0n)'), `Expected .default(0n) in down(), got:\n${dropGen.code}`);
+      assert.ok(dropGen.code.includes('.default(-1n)'), `Expected .default(-1n) in down(), got:\n${dropGen.code}`);
+      assert.ok(
+        dropGen.code.includes('.default(9007199254740993n)'),
+        `Expected .default(9007199254740993n) in down(), got:\n${dropGen.code}`
+      );
+      assert.ok(
+        dropGen.code.includes('"nativeType":"BIGINT UNSIGNED"') &&
+          dropGen.code.includes('"defaultValue":9007199254740993n'),
+        `Expected t.column down() with nativeType BIGINT UNSIGNED to emit 9007199254740993n, got:\n${dropGen.code}`
+      );
+      assert.equal(dropGen.code.includes('.default("0")'), false, 'down() must not quote bigint defaults as strings');
+
+      // Import & execute generated migrations on both MySQL SchemaBuilder and live SQLite MigrationRunner
+      const firstMod = (await import(pathToFileURL(first.filePath).href)).default;
+      const dropMod = (await import(pathToFileURL(dropGen.filePath).href)).default;
+
+      const myUpSb = new SchemaBuilder(dialect);
+      await firstMod.up(myUpSb);
+      const myUpSql = myUpSb.toSql().map((s) => s.sql).join('\n');
+      assert.ok(myUpSql.includes('`balance` BIGINT NOT NULL DEFAULT 0'), myUpSql);
+      assert.ok(myUpSql.includes('`revision` BIGINT NOT NULL DEFAULT -1'), myUpSql);
+      assert.ok(myUpSql.includes('`high_watermark` BIGINT NOT NULL DEFAULT 9007199254740993'), myUpSql);
+      assert.ok(myUpSql.includes('`unsigned_cap` BIGINT UNSIGNED NOT NULL DEFAULT 9007199254740993'), myUpSql);
+
+      const myDownSb = new SchemaBuilder(dialect);
+      await dropMod.down(myDownSb);
+      const myDownSql = myDownSb.toSql().map((s) => s.sql).join('\n');
+      assert.ok(myDownSql.includes('`balance` BIGINT NOT NULL DEFAULT 0'), myDownSql);
+      assert.ok(myDownSql.includes('`revision` BIGINT NOT NULL DEFAULT -1'), myDownSql);
+      assert.ok(myDownSql.includes('`high_watermark` BIGINT NOT NULL DEFAULT 9007199254740993'), myDownSql);
+      assert.ok(myDownSql.includes('`unsigned_cap` BIGINT UNSIGNED NOT NULL DEFAULT 9007199254740993'), myDownSql);
+
+      // Execute against live SQLite via MigrationRunner
+      const sqliteDs = new DataSource({ type: 'sqlite', database: ':memory:' });
+      await sqliteDs.initialize();
+      try {
+        const runner = new MigrationRunner(sqliteDs, [firstMod, dropMod]);
+        await runner.up();
+        await runner.down({ steps: 1 });
+        await sqliteDs.execute('INSERT INTO "wallets" ("id") VALUES (1)');
+        const rows = (await sqliteDs.query('SELECT * FROM "wallets" WHERE "id" = 1')).rows;
+        assert.equal(rows.length, 1);
+        assert.equal(Number(rows[0].balance), 0);
+        assert.equal(Number(rows[0].revision), -1);
+      } finally {
+        await sqliteDs.destroy();
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('[H-3] Date defaults avoid JSON-snapshot drift across all 3 dialects and emit valid MySQL down() DDL for dropTable/dropColumn', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nulweld-orm-h3-date-'));
+    try {
+      const dt = new Date('2026-06-15T14:30:45.123Z');
+      const ScheduleEntity = defineEntity({
+        name: 'H3Schedule',
+        table: 'h3_schedules',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          startsOn: col.date().notNull().default(dt),
+          occurredAt: col.datetime().notNull().default(dt),
+          loggedAt: col.timestamp().notNull().default(dt),
+          customDt: {
+            kind: 'text',
+            nullable: false,
+            nativeType: 'DATETIME(3)',
+            hasDefault: true,
+            defaultValue: dt,
+          },
+          isoText: col.varchar(64).notNull().default('2026-06-15T14:30:45.123Z'),
+        },
+      });
+
+      // 1. Verify zero false-positive drift after JSON snapshot persistence across SQLite, Postgres, and MySQL
+      for (const dialect of [new SqliteDialect(), new PostgresDialect(), new MysqlDialect()]) {
+        const snapPath = path.join(tmpDir, `.snap-${dialect.name}.json`);
+        const first = await generateMigration({
+          name: `init_${dialect.name}`,
+          entities: [ScheduleEntity],
+          dialect,
+          outputDir: path.join(tmpDir, dialect.name),
+          snapshotPath: snapPath,
+          format: 'mjs',
+          timestamp: '20261229100001',
+        });
+        assert.equal(first.hasChanges, true);
+        assert.notEqual(first.filePath, null);
+
+        const second = await generateMigration({
+          name: `noop_${dialect.name}`,
+          entities: [ScheduleEntity],
+          dialect,
+          outputDir: path.join(tmpDir, dialect.name),
+          snapshotPath: snapPath,
+          format: 'mjs',
+          timestamp: '20261229100002',
+        });
+        assert.equal(
+          second.hasChanges,
+          false,
+          `Re-diffing persisted Date defaults on ${dialect.name} must report hasChanges: false, got: ${JSON.stringify(second.diff)}`
+        );
+        assert.equal(second.filePath, null);
+        assert.deepEqual(second.diff.columnsToAlter, []);
+      }
+
+      // 2. Genuine Date change IS detected; invalid rollover calendar string (`2026-02-31`) does NOT falsely match March 3
+      const myDialect = new MysqlDialect();
+      const mySnap = JSON.parse(await fs.readFile(path.join(tmpDir, '.snap-mysql.json'), 'utf8'));
+      assert.equal(mySnap.tables.h3_schedules.columns.starts_on.defaultValue, '2026-06-15T14:30:45.123Z');
+
+      const UpdatedSchedule = defineEntity({
+        name: 'H3Schedule',
+        table: 'h3_schedules',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          startsOn: col.date().notNull().default(new Date('2026-07-01T00:00:00.000Z')),
+          occurredAt: col.datetime().notNull().default(dt),
+          loggedAt: col.timestamp().notNull().default(dt),
+          customDt: {
+            kind: 'text',
+            nullable: false,
+            nativeType: 'DATETIME(3)',
+            hasDefault: true,
+            defaultValue: dt,
+          },
+          isoText: col.varchar(64).notNull().default('2026-06-15T14:30:45.123Z'),
+        },
+      });
+      const changedDiff = diffSnapshots(mySnap, buildSnapshotFromEntities([UpdatedSchedule], myDialect));
+      assert.equal(changedDiff.hasChanges, true);
+      assert.equal(changedDiff.columnsToAlter.length, 1);
+      assert.equal(changedDiff.columnsToAlter[0].columnName, 'starts_on');
+      assert.deepEqual(changedDiff.columnsToAlter[0].changes, ['default']);
+
+      const rolloverSnap = structuredClone(mySnap);
+      rolloverSnap.tables.h3_schedules.columns.starts_on.defaultValue = '2026-02-31T00:00:00.000Z';
+      const March3Schedule = defineEntity({
+        name: 'H3Schedule',
+        table: 'h3_schedules',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          startsOn: col.date().notNull().default(new Date('2026-03-03T00:00:00.000Z')),
+          occurredAt: col.datetime().notNull().default(dt),
+          loggedAt: col.timestamp().notNull().default(dt),
+          customDt: {
+            kind: 'text',
+            nullable: false,
+            nativeType: 'DATETIME(3)',
+            hasDefault: true,
+            defaultValue: dt,
+          },
+          isoText: col.varchar(64).notNull().default('2026-06-15T14:30:45.123Z'),
+        },
+      });
+      const rolloverDiff = diffSnapshots(rolloverSnap, buildSnapshotFromEntities([March3Schedule], myDialect));
+      assert.equal(rolloverDiff.hasChanges, true, 'Invalid calendar date 2026-02-31 must not roll over to match 2026-03-03');
+      assert.equal(rolloverDiff.columnsToAlter[0].columnName, 'starts_on');
+
+      // 3. MySQL dropTable down() restores `new Date(...)` for date/datetime/timestamp/nativeType columns (NOT varchar) and compiles valid MySQL DDL
+      const dropTblGen = await generateMigration({
+        name: 'drop_h3_schedules',
+        entities: [],
+        dialect: myDialect,
+        outputDir: tmpDir,
+        previousSnapshot: mySnap,
+        format: 'mjs',
+        timestamp: '20261229100003',
+      });
+      assert.notEqual(dropTblGen.filePath, null);
+      assert.ok(
+        dropTblGen.code.includes('t.date("starts_on").notNull().default(new Date("2026-06-15T14:30:45.123Z"))'),
+        `Expected Date literal on starts_on, got:\n${dropTblGen.code}`
+      );
+      assert.ok(
+        dropTblGen.code.includes('t.datetime("occurred_at").notNull().default(new Date("2026-06-15T14:30:45.123Z"))'),
+        `Expected Date literal on occurred_at, got:\n${dropTblGen.code}`
+      );
+      assert.ok(
+        dropTblGen.code.includes('"defaultValue":new Date("2026-06-15T14:30:45.123Z")'),
+        `Expected Date literal on custom_dt t.column, got:\n${dropTblGen.code}`
+      );
+      assert.ok(
+        dropTblGen.code.includes('t.varchar("iso_text", 64).notNull().default("2026-06-15T14:30:45.123Z")'),
+        `Varchar column must keep string default, got:\n${dropTblGen.code}`
+      );
+
+      const dropTblMod = (await import(pathToFileURL(dropTblGen.filePath).href)).default;
+      const dropTblSb = new SchemaBuilder(myDialect);
+      await dropTblMod.down(dropTblSb);
+      const dropTblSql = dropTblSb.toSql().map((s) => s.sql).join('\n');
+      assert.ok(dropTblSql.includes("`starts_on` DATE NOT NULL DEFAULT '2026-06-15'"), dropTblSql);
+      assert.ok(dropTblSql.includes("`occurred_at` DATETIME(3) NOT NULL DEFAULT '2026-06-15 14:30:45.123'"), dropTblSql);
+      assert.ok(dropTblSql.includes("`logged_at` DATETIME(3) NOT NULL DEFAULT '2026-06-15 14:30:45.123'"), dropTblSql);
+      assert.ok(dropTblSql.includes("`custom_dt` DATETIME(3) NOT NULL DEFAULT '2026-06-15 14:30:45.123'"), dropTblSql);
+      assert.ok(dropTblSql.includes("`iso_text` VARCHAR(64) NOT NULL DEFAULT '2026-06-15T14:30:45.123Z'"), dropTblSql);
+
+      // 4. MySQL dropColumn down() (`schema.addColumn`) restores `new Date(...)` and compiles valid MySQL DDL
+      const ReducedSchedule = defineEntity({
+        name: 'H3Schedule',
+        table: 'h3_schedules',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          isoText: col.varchar(64).notNull().default('2026-06-15T14:30:45.123Z'),
+        },
+      });
+      const dropColsGen = await generateMigration({
+        name: 'drop_h3_date_cols',
+        entities: [ReducedSchedule],
+        dialect: myDialect,
+        outputDir: tmpDir,
+        previousSnapshot: mySnap,
+        format: 'mjs',
+        timestamp: '20261229100004',
+      });
+      assert.notEqual(dropColsGen.filePath, null);
+      const dropColsMod = (await import(pathToFileURL(dropColsGen.filePath).href)).default;
+      const dropColsSb = new SchemaBuilder(myDialect);
+      await dropColsMod.down(dropColsSb);
+      const dropColsSql = dropColsSb.toSql().map((s) => s.sql).join('\n');
+      assert.ok(
+        dropColsSql.includes("ALTER TABLE `h3_schedules` ADD COLUMN `starts_on` DATE NOT NULL DEFAULT '2026-06-15'"),
+        dropColsSql
+      );
+      assert.ok(
+        dropColsSql.includes(
+          "ALTER TABLE `h3_schedules` ADD COLUMN `occurred_at` DATETIME(3) NOT NULL DEFAULT '2026-06-15 14:30:45.123'"
+        ),
+        dropColsSql
+      );
+      assert.ok(
+        dropColsSql.includes(
+          "ALTER TABLE `h3_schedules` ADD COLUMN `logged_at` DATETIME(3) NOT NULL DEFAULT '2026-06-15 14:30:45.123'"
+        ),
+        dropColsSql
+      );
+      assert.ok(
+        dropColsSql.includes(
+          "ALTER TABLE `h3_schedules` ADD COLUMN `custom_dt` DATETIME(3) NOT NULL DEFAULT '2026-06-15 14:30:45.123'"
+        ),
+        dropColsSql
+      );
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('[H-4] function defaults on NOT NULL columns never emit DEFAULT NULL in synchronizeSchema() or generateMigration()', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nulweld-orm-h4-fn-default-'));
+    try {
+      let seq = 0;
+      const JobV1 = defineEntity({
+        name: 'H4Job',
+        table: 'h4_jobs',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          code: col.varchar(32).notNull().default(() => `JOB-${++seq}`),
+          token: {
+            kind: 'varchar',
+            length: 32,
+            nullable: false,
+            nativeType: 'VARCHAR(32)',
+            hasDefault: true,
+            defaultValue: () => `TOK-${seq}`,
+          },
+          nullableNote: col.varchar(64).nullable().default(null),
+        },
+      });
+
+      const myDialect = new MysqlDialect();
+      const snap = buildSnapshotFromEntities([JobV1], myDialect);
+      assert.equal(snap.tables.h4_jobs.columns.code.hasDefault, false);
+      assert.equal(snap.tables.h4_jobs.columns.token.hasDefault, false);
+      assert.equal(snap.tables.h4_jobs.columns.nullable_note.hasDefault, true);
+      assert.equal(snap.tables.h4_jobs.columns.nullable_note.defaultValue, null);
+
+      // 1. MySQL synchronizeSchema() must NEVER emit `NOT NULL DEFAULT NULL`
+      const executedMySql = [];
+      const myDs = new DataSource({
+        type: 'custom',
+        driver: adaptMysql2Pool({
+          async execute(text) {
+            executedMySql.push(text);
+            return [[], []];
+          },
+        }),
+        entities: [JobV1],
+      });
+      await synchronizeSchema(myDs);
+      const createSql = executedMySql.find((s) => s.startsWith('CREATE TABLE'));
+      assert.ok(createSql, 'Expected CREATE TABLE DDL from MySQL synchronizeSchema');
+      assert.equal(createSql.includes('NOT NULL DEFAULT NULL'), false, `Invalid DDL emitted: ${createSql}`);
+      assert.ok(createSql.includes('`code` VARCHAR(32) NOT NULL'), createSql);
+      assert.ok(createSql.includes('`token` VARCHAR(32) NOT NULL'), createSql);
+      assert.ok(createSql.includes('`nullable_note` VARCHAR(64) DEFAULT NULL'), createSql);
+
+      // 2. Live SQLite synchronize() + Repository.save() still runs JS function defaults while DDL omits DEFAULT NULL
+      const sqliteDs = new DataSource({
+        type: 'sqlite',
+        database: ':memory:',
+        entities: [JobV1],
+        synchronize: true,
+      });
+      await sqliteDs.initialize();
+      try {
+        const pragmaRows = (await sqliteDs.query('PRAGMA table_info("h4_jobs")')).rows;
+        const codeInfo = pragmaRows.find((r) => r.name === 'code');
+        const tokenInfo = pragmaRows.find((r) => r.name === 'token');
+        assert.equal(codeInfo?.dflt_value, null, 'SQLite NOT NULL function-default column must have no SQL default');
+        assert.equal(tokenInfo?.dflt_value, null, 'SQLite NOT NULL nativeType function-default column must have no SQL default');
+
+        const repo = sqliteDs.getRepository(JobV1);
+        const saved = await repo.save({});
+        assert.equal(saved.code, 'JOB-1');
+        assert.equal(saved.token, 'TOK-1');
+        assert.equal(saved.nullableNote, null);
+      } finally {
+        await sqliteDs.destroy();
+      }
+
+      // 3. generateMigration() createTable (`t.column`) AND addColumn must NOT emit `NOT NULL DEFAULT NULL`
+      const initGen = await generateMigration({
+        name: 'init_h4_jobs',
+        entities: [JobV1],
+        dialect: myDialect,
+        outputDir: tmpDir,
+        format: 'mjs',
+        timestamp: '20261229110001',
+      });
+      const initMod = (await import(pathToFileURL(initGen.filePath).href)).default;
+      const initSb = new SchemaBuilder(myDialect);
+      await initMod.up(initSb);
+      const initSql = initSb.toSql().map((s) => s.sql).join('\n');
+      assert.equal(initSql.includes('NOT NULL DEFAULT NULL'), false, `Generated createTable emitted invalid DDL: ${initSql}`);
+      assert.ok(initSql.includes('`token` VARCHAR(32) NOT NULL'), initSql);
+
+      const JobV2 = defineEntity({
+        name: 'H4Job',
+        table: 'h4_jobs',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          code: col.varchar(32).notNull().default(() => `JOB-${++seq}`),
+          token: {
+            kind: 'varchar',
+            length: 32,
+            nullable: false,
+            nativeType: 'VARCHAR(32)',
+            hasDefault: true,
+            defaultValue: () => `TOK-${seq}`,
+          },
+          nullableNote: col.varchar(64).nullable().default(null),
+          traceId: col.varchar(64).notNull().default(() => 'TRACE-1'),
+        },
+      });
+      const addColGen = await generateMigration({
+        name: 'add_trace_id',
+        entities: [JobV2],
+        dialect: myDialect,
+        outputDir: tmpDir,
+        previousSnapshot: snap,
+        format: 'mjs',
+        timestamp: '20261229110002',
+      });
+      const addColMod = (await import(pathToFileURL(addColGen.filePath).href)).default;
+      const addColSb = new SchemaBuilder(myDialect);
+      await addColMod.up(addColSb);
+      const addColSql = addColSb.toSql().map((s) => s.sql).join('\n');
+      assert.equal(addColSql.includes('NOT NULL DEFAULT NULL'), false, `Generated addColumn emitted invalid DDL: ${addColSql}`);
+      assert.ok(addColSql.includes('ALTER TABLE `h4_jobs` ADD COLUMN `trace_id` VARCHAR(64) NOT NULL'), addColSql);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('[M-8][L-5] supports BIGINT nativeType + signed decimal string defaults cleanly and rejects NaN/Infinity in codegen', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nulweld-orm-m8-l5-'));
+    try {
+      const myDialect = new MysqlDialect();
+
+      // 1. [M-8] nativeType: 'BIGINT UNSIGNED' + leading '+' string default compare equal to native BigInt with zero drift
+      const CounterEntity = defineEntity({
+        name: 'M8Counter',
+        table: 'm8_counters',
+        columns: {
+          id: col.int().primaryKey().autoIncrement(),
+          plusSigned: col.bigint().notNull().default(5n),
+          unsignedBig: {
+            kind: 'int',
+            nullable: false,
+            nativeType: 'BIGINT UNSIGNED',
+            hasDefault: true,
+            defaultValue: 9007199254740993n,
+          },
+        },
+      });
+      const desiredSnap = buildSnapshotFromEntities([CounterEntity], myDialect);
+      const persistedSnap = JSON.parse(
+        JSON.stringify(desiredSnap, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))
+      );
+      // Simulate leading '+' sign string on persisted snapshot
+      persistedSnap.tables.m8_counters.columns.plus_signed.defaultValue = '+5';
+      persistedSnap.tables.m8_counters.columns.unsigned_big.defaultValue = '+9007199254740993';
+
+      const diff = diffSnapshots(persistedSnap, desiredSnap);
+      assert.equal(diff.hasChanges, false, `Expected zero drift for +5 and nativeType BIGINT UNSIGNED, got: ${JSON.stringify(diff)}`);
+
+      const dropGen = await generateMigration({
+        name: 'drop_m8_counters',
+        entities: [],
+        dialect: myDialect,
+        outputDir: tmpDir,
+        previousSnapshot: persistedSnap,
+        format: 'mjs',
+        timestamp: '20261229120001',
+      });
+      assert.ok(dropGen.code.includes('.default(5n)'), `Expected .default(5n) for '+5', got:\n${dropGen.code}`);
+      assert.ok(
+        dropGen.code.includes('"defaultValue":9007199254740993n'),
+        `Expected 9007199254740993n for nativeType BIGINT UNSIGNED, got:\n${dropGen.code}`
+      );
+      const dropMod = (await import(pathToFileURL(dropGen.filePath).href)).default;
+      const dropSb = new SchemaBuilder(myDialect);
+      await dropMod.down(dropSb);
+      const dropSql = dropSb.toSql().map((s) => s.sql).join('\n');
+      assert.ok(dropSql.includes('`plus_signed` BIGINT NOT NULL DEFAULT 5'), dropSql);
+      assert.ok(dropSql.includes('`unsigned_big` BIGINT UNSIGNED NOT NULL DEFAULT 9007199254740993'), dropSql);
+
+      // 2. [L-5] formatDefaultClause emits unquoted numeric DEFAULT for decimal string defaults on bigint columns (not varchar!)
+      const bigStrDdl = buildColumnDdl(
+        { ...col.bigint().notNull().default('9007199254740993').toConfig(), columnName: 'big_str' },
+        myDialect
+      );
+      assert.equal(bigStrDdl, '`big_str` BIGINT NOT NULL DEFAULT 9007199254740993');
+
+      const plusStrDdl = buildColumnDdl(
+        {
+          columnName: 'unsigned_str',
+          kind: 'int',
+          nativeType: 'BIGINT UNSIGNED',
+          nullable: false,
+          hasDefault: true,
+          defaultValue: '+42',
+        },
+        myDialect
+      );
+      assert.equal(plusStrDdl, '`unsigned_str` BIGINT UNSIGNED NOT NULL DEFAULT 42');
+
+      const varcharNumDdl = buildColumnDdl(
+        { ...col.varchar(32).notNull().default('9007199254740993').toConfig(), columnName: 'code_str' },
+        myDialect
+      );
+      assert.equal(varcharNumDdl, "`code_str` VARCHAR(32) NOT NULL DEFAULT '9007199254740993'");
+
+      // 3. [L-5] serializeJsLiteral throws RangeError on NaN / Infinity / -Infinity instead of emitting null
+      for (const badVal of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        const BadFloatEntity = defineEntity({
+          name: 'BadFloat',
+          table: 'bad_floats',
+          columns: {
+            id: col.int().primaryKey(),
+            ratio: col.float().notNull().default(badVal),
+          },
+        });
+        await assert.rejects(
+          () =>
+            generateMigration({
+              name: 'bad_float_mig',
+              entities: [BadFloatEntity],
+              dialect: myDialect,
+              format: 'mjs',
+            }),
+          RangeError
+        );
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('[M-9][L-7] MySQL introspectDatabase selects extra, preserves exact BIGINT/DECIMAL defaults, wraps MySQL 8 expr defaults in parens, and .d.ts declares lockClause()', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nulweld-orm-m9-l7-'));
+    try {
+      let columnsSelectSql = '';
+      const mySnap = await introspectDatabase(
+        adaptMysql2Pool({
+          async execute(text) {
+            if (text.includes('information_schema.tables')) {
+              return [[{ name: 'm9_items' }], []];
+            }
+            if (text.includes('information_schema.columns')) {
+              columnsSelectSql = text;
+              return [
+                [
+                  { COLUMN_NAME: 'id', COLUMN_TYPE: 'char(36)', IS_NULLABLE: 'NO', COLUMN_KEY: 'PRI', COLUMN_DEFAULT: 'uuid()', EXTRA: 'DEFAULT_GENERATED' },
+                  { COLUMN_NAME: 'wrapped_id', COLUMN_TYPE: 'char(36)', IS_NULLABLE: 'NO', COLUMN_KEY: '', COLUMN_DEFAULT: '(uuid())', EXTRA: 'DEFAULT_GENERATED' },
+                  { COLUMN_NAME: 'payload', COLUMN_TYPE: 'json', IS_NULLABLE: 'NO', COLUMN_KEY: '', COLUMN_DEFAULT: 'json_object()', EXTRA: 'DEFAULT_GENERATED' },
+                  { COLUMN_NAME: 'big_pos', COLUMN_TYPE: 'bigint', IS_NULLABLE: 'NO', COLUMN_KEY: '', COLUMN_DEFAULT: '9007199254740993', EXTRA: '' },
+                  { COLUMN_NAME: 'big_neg', COLUMN_TYPE: 'bigint', IS_NULLABLE: 'NO', COLUMN_KEY: '', COLUMN_DEFAULT: '-9007199254740993', EXTRA: '' },
+                  { COLUMN_NAME: 'price', COLUMN_TYPE: 'decimal(10,2)', IS_NULLABLE: 'NO', COLUMN_KEY: '', COLUMN_DEFAULT: '0.00', EXTRA: '' },
+                  { COLUMN_NAME: 'created_at', COLUMN_TYPE: 'datetime(3)', IS_NULLABLE: 'NO', COLUMN_KEY: '', COLUMN_DEFAULT: 'CURRENT_TIMESTAMP(3)', EXTRA: 'DEFAULT_GENERATED' },
+                  { COLUMN_NAME: 'status', COLUMN_TYPE: 'varchar(32)', IS_NULLABLE: 'NO', COLUMN_KEY: '', COLUMN_DEFAULT: 'active', EXTRA: '' },
+                ],
+                [],
+              ];
+            }
+            return [[], []];
+          },
+        })
+      );
+
+      // 1. introspectDatabase SQL MUST select `extra`
+      assert.match(
+        columnsSelectSql,
+        /\bSELECT\b[^]*\bextra\b[^]*\bFROM information_schema\.columns\b/i,
+        `MySQL introspectDatabase must select extra column, got: ${columnsSelectSql}`
+      );
+
+      const cols = mySnap.tables.m9_items.columns;
+      assert.equal(cols.id.defaultRaw, 'uuid()');
+      assert.equal(cols.wrapped_id.defaultRaw, '(uuid())');
+      assert.equal(cols.payload.defaultRaw, 'json_object()');
+      assert.equal(cols.big_pos.defaultRaw, '9007199254740993');
+      assert.equal(cols.big_neg.defaultRaw, '-9007199254740993');
+      assert.equal(cols.price.defaultRaw, '0.00');
+      assert.equal(cols.created_at.defaultRaw, 'CURRENT_TIMESTAMP(3)');
+      assert.equal(cols.status.defaultValue, 'active');
+      assert.equal(cols.status.defaultRaw, undefined);
+
+      // 2. Round-trip through generateMigration down() -> MySQL SchemaBuilder emits valid MySQL 8 DDL
+      const myDialect = new MysqlDialect();
+      const dropGen = await generateMigration({
+        name: 'drop_m9_items',
+        entities: [],
+        dialect: myDialect,
+        outputDir: tmpDir,
+        previousSnapshot: mySnap,
+        format: 'mjs',
+        timestamp: '20261229130001',
+      });
+      const dropMod = (await import(pathToFileURL(dropGen.filePath).href)).default;
+      const mySb = new SchemaBuilder(myDialect);
+      await dropMod.down(mySb);
+      const mySql = mySb.toSql()[0].sql;
+
+      assert.ok(mySql.includes('`id` CHAR(36) PRIMARY KEY NOT NULL DEFAULT (uuid())'), mySql);
+      assert.ok(mySql.includes('`wrapped_id` CHAR(36) NOT NULL DEFAULT (uuid())'), mySql);
+      assert.equal(mySql.includes('DEFAULT ((uuid()))'), false, `Must not double-wrap already parenthesized expr: ${mySql}`);
+      assert.ok(mySql.includes('`payload` JSON NOT NULL DEFAULT (json_object())'), mySql);
+      assert.ok(mySql.includes('`big_pos` BIGINT NOT NULL DEFAULT 9007199254740993'), mySql);
+      assert.ok(mySql.includes('`big_neg` BIGINT NOT NULL DEFAULT -9007199254740993'), mySql);
+      assert.ok(mySql.includes('`price` DECIMAL(10,2) NOT NULL DEFAULT 0.00'), mySql);
+      assert.ok(mySql.includes('`created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)'), mySql);
+      assert.ok(mySql.includes("`status` VARCHAR(32) NOT NULL DEFAULT 'active'"), mySql);
+
+      // 3. [L-7] packages/orm/index.d.ts declares lockClause on SqlDialect & all 3 concrete dialects
+      const ormDts = await fs.readFile(new URL('../../packages/orm/index.d.ts', import.meta.url), 'utf8');
+      const ifaceMatch = ormDts.match(/export interface SqlDialect\s*\{([\s\S]*?)\r?\n\}/);
+      assert.ok(ifaceMatch, 'Expected SqlDialect interface in packages/orm/index.d.ts');
+      assert.match(
+        ifaceMatch[1],
+        /lockClause\?\(mode:\s*'pessimistic_write'\s*\|\s*'pessimistic_read',\s*onLocked\?:\s*'skip_locked'\s*\|\s*'nowait'\):\s*string;/
+      );
+      for (const clsName of ['SqliteDialect', 'PostgresDialect', 'MysqlDialect']) {
+        const clsMatch = ormDts.match(
+          new RegExp(`export declare class ${clsName}\\s+implements\\s+SqlDialect\\s*\\{([\\s\\S]*?)\\r?\\n\\}`)
+        );
+        assert.ok(clsMatch, `Expected ${clsName} class in packages/orm/index.d.ts`);
+        assert.match(
+          clsMatch[1],
+          /lockClause\(mode:\s*'pessimistic_write'\s*\|\s*'pessimistic_read',\s*onLocked\?:\s*'skip_locked'\s*\|\s*'nowait'\):\s*string;/
+        );
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

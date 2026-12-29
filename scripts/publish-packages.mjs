@@ -393,14 +393,65 @@ export function bumpWorkspaceVersions(newVersion, { rootDir = DEFAULT_ROOT_DIR, 
     plugin.version = version;
   });
 
-  // Keep apps/demo/version.ts (consumed by site header, i18n, SEO JSON-LD & components showcase) in lockstep
-  const demoVersionPath = path.join(resolvedRoot, 'apps', 'demo', 'version.ts');
-  if (fs.existsSync(demoVersionPath)) {
-    plannedWrites.push({
-      filePath: demoVersionPath,
-      relPath: path.relative(resolvedRoot, demoVersionPath).split(path.sep).join('/'),
-      content: `export const NULWELD_VERSION = '${version}';\n`,
-    });
+  const lstatIfExists = (targetPath) => {
+    try {
+      return fs.lstatSync(targetPath);
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        return null;
+      }
+      throw err;
+    }
+  };
+
+  // Keep apps/demo/version.ts (consumed by site header, i18n, SEO JSON-LD & components showcase) in lockstep.
+  // Validate apps/, apps/demo/, and apps/demo/{version.ts,llms.txt,llms-full.txt} in Phase 1 so symlinked
+  // ancestors or non-regular targets fail cleanly before Phase 2 mutates any manifest on disk.
+  const appsDir = path.join(resolvedRoot, 'apps');
+  const demoDir = path.join(appsDir, 'demo');
+  const demoVersionPath = path.join(demoDir, 'version.ts');
+  let hasDemoDir = false;
+
+  const appsStat = lstatIfExists(appsDir);
+  if (appsStat) {
+    if (appsStat.isSymbolicLink()) {
+      throw new Error(`Refusing to update demo files through symlinked path: ${appsDir}`);
+    }
+    if (appsStat.isDirectory()) {
+      const demoStat = lstatIfExists(demoDir);
+      if (demoStat) {
+        if (demoStat.isSymbolicLink()) {
+          throw new Error(`Refusing to update demo files through symlinked path: ${demoDir}`);
+        }
+        if (demoStat.isDirectory()) {
+          hasDemoDir = true;
+          const versionStat = lstatIfExists(demoVersionPath);
+          if (versionStat) {
+            if (versionStat.isSymbolicLink()) {
+              throw new Error(`Refusing to update symlinked demo version file: ${demoVersionPath}`);
+            }
+            if (!versionStat.isFile()) {
+              throw new Error(`Refusing to update non-regular demo version path: ${demoVersionPath}`);
+            }
+            plannedWrites.push({
+              filePath: demoVersionPath,
+              relPath: path.relative(resolvedRoot, demoVersionPath).split(path.sep).join('/'),
+              content: `export const NULWELD_VERSION = '${version}';\n`,
+            });
+          }
+          for (const llmsFile of [path.join(demoDir, 'llms.txt'), path.join(demoDir, 'llms-full.txt')]) {
+            const llmsStat = lstatIfExists(llmsFile);
+            if (!llmsStat) continue;
+            if (llmsStat.isSymbolicLink()) {
+              throw new Error(`Refusing to update symlinked llms output file: ${llmsFile}`);
+            }
+            if (!llmsStat.isFile()) {
+              throw new Error(`Refusing to update non-regular llms output path: ${llmsFile}`);
+            }
+          }
+        }
+      }
+    }
   }
 
   for (const parent of ['packages', 'npm']) {
@@ -442,8 +493,7 @@ export function bumpWorkspaceVersions(newVersion, { rootDir = DEFAULT_ROOT_DIR, 
   }
 
   // Keep apps/demo/llms.txt & llms-full.txt in lockstep with root package.json version
-  const demoDir = path.join(resolvedRoot, 'apps', 'demo');
-  if (fs.existsSync(demoDir) && fs.statSync(demoDir).isDirectory()) {
+  if (hasDemoDir) {
     const llmsRes = generateLlmsTxt({ rootDir: resolvedRoot, outDir: demoDir, silent: true });
     updatedFiles.push(
       path.relative(resolvedRoot, llmsRes.llmsPath).split(path.sep).join('/'),

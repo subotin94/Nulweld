@@ -576,6 +576,8 @@ export class ExecutionContext {
     this._bodyParsed = false;
     this._bodyOptions = init.bodyOptions && typeof init.bodyOptions === 'object' ? init.bodyOptions : undefined;
     this._headersFinalized = false;
+    /** @type {Map<string, string> | null} */
+    this._defaultSecurityHeaders = null;
     this.rawHeaders = init.request.headers;
     /** @type {Record<string, string>} */
     this.headers = Object.create(null);
@@ -925,6 +927,7 @@ export function normalizeToResponse(result, ctx, route, isHeadFallback, options 
       merged.append('Set-Cookie', c);
     }
     ctx.responseHeaders = new Headers();
+    ctx._defaultSecurityHeaders = null;
     ctx._headersFinalized = true;
   }
 
@@ -1497,6 +1500,8 @@ export class RequestPipeline {
   _finalizeResponseHeaders(response, ctx) {
     const headers = new Headers(response.headers);
     const postNext = Boolean(ctx._headersFinalized);
+    const defaultSecurityHeaders =
+      ctx._defaultSecurityHeaders instanceof Map ? ctx._defaultSecurityHeaders : null;
     const ctxCookies = typeof ctx.responseHeaders.getSetCookie === 'function'
       ? ctx.responseHeaders.getSetCookie()
       : [];
@@ -1507,7 +1512,11 @@ export class RequestPipeline {
         mergeVaryHeader(headers, v);
         return;
       }
-      if (postNext || !headers.has(k)) {
+      const isDefaultSecurityHeader =
+        defaultSecurityHeaders !== null &&
+        defaultSecurityHeaders.has(lower) &&
+        headers.get(k) === defaultSecurityHeaders.get(lower);
+      if (postNext || !headers.has(k) || isDefaultSecurityHeader) {
         headers.set(k, v);
       }
     });
@@ -1515,6 +1524,7 @@ export class RequestPipeline {
       headers.append('Set-Cookie', c);
     }
     ctx.responseHeaders = new Headers();
+    ctx._defaultSecurityHeaders = null;
     ctx._headersFinalized = true;
     if (ctx.requestId && !headers.has('x-request-id')) {
       headers.set('x-request-id', ctx.requestId);

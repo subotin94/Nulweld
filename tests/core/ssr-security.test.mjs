@@ -337,14 +337,28 @@ describe('renderToString — SSR & XSS security', () => {
     assert.ok(!scriptOut.includes('&lt;'));
     assert.ok(!scriptOut.slice(8, -9).toLowerCase().includes('</script'));
 
-    // Client DOM patchStyle strips unsafe url(...) / expression(...) in BOTH string and object styles
+    // Client DOM patchStyle strips unsafe url(...) / expression(...) in BOTH string and object styles via CSP-safe CSSOM
     const domDoc = new MockDocument();
+    let styleAttrWrites = 0;
+    const origCreateEl = domDoc.createElement.bind(domDoc);
+    domDoc.createElement = (tag) => {
+      const el = origCreateEl(tag);
+      const origSetAttr = el.setAttribute.bind(el);
+      el.setAttribute = (k, v) => {
+        if (String(k).toLowerCase() === 'style') styleAttrWrites++;
+        return origSetAttr(k, v);
+      };
+      return el;
+    };
     const domContainer = domDoc.createElement('div');
     render(
       h('div', { style: 'color: green; background-image: url(https://evil.test/x); width: expression(alert(1))' }, 's'),
       domContainer,
     );
-    assert.equal(domContainer.firstChild.getAttribute('style'), 'color:green');
+    assert.equal(styleAttrWrites, 0, 'String style render must use CSP-safe CSSOM, never setAttribute("style", ...)');
+    assert.equal(domContainer.firstChild.style.getPropertyValue('color'), 'green');
+    assert.equal(domContainer.firstChild.style.getPropertyValue('background-image'), '');
+    assert.equal(domContainer.firstChild.style.getPropertyValue('width'), '');
 
     render(
       h('div', {
@@ -518,8 +532,24 @@ describe('renderToString — SSR & XSS security', () => {
     const badStr =
       'color: blue; background-image: image-set("https://evil.test/a.png" 1x); list-style-image: -webkit-image-set("x" 1x); content: image("x"); mask-image: src("x"); behavior: #default#time2; -moz-binding: #xbl; --v: behavior: x; padding: 4px';
     assert.equal(renderToString(h('div', { style: badStr }, 's')), '<div style="color:blue;padding:4px">s</div>');
+    let strStyleAttrWrites = 0;
+    const origElSetAttr = container.firstChild.setAttribute.bind(container.firstChild);
+    container.firstChild.setAttribute = (k, v) => {
+      if (String(k).toLowerCase() === 'style') strStyleAttrWrites++;
+      return origElSetAttr(k, v);
+    };
     render(h('div', { style: badStr }, 's'), container);
-    assert.equal(container.firstChild.getAttribute('style'), 'color:blue;padding:4px');
+    const strEl = container.firstChild;
+    assert.equal(strStyleAttrWrites, 0, 'String style patch must use CSP-safe CSSOM, never setAttribute("style", ...)');
+    assert.equal(strEl.style.getPropertyValue('color'), 'blue');
+    assert.equal(strEl.style.getPropertyValue('padding'), '4px');
+    assert.equal(strEl.style.getPropertyValue('background-image'), '');
+    assert.equal(strEl.style.getPropertyValue('list-style-image'), '');
+    assert.equal(strEl.style.getPropertyValue('content'), '');
+    assert.equal(strEl.style.getPropertyValue('mask-image'), '');
+    assert.equal(strEl.style.getPropertyValue('behavior'), '');
+    assert.equal(strEl.style.getPropertyValue('-moz-binding'), '');
+    assert.equal(strEl.style.getPropertyValue('--v'), '');
   });
 
   it('serializes boolean aria-*, draggable, spellcheck, and contenteditable as "true"/"false" in SSR', () => {
@@ -800,5 +830,81 @@ describe('renderToString — SSR & XSS security', () => {
       ),
       '<select><optgroup label="G"><option>A</option></optgroup><script>if (a < b) { ok(); }</script></select>',
     );
+  });
+
+  it('L-1 & L-2: blocks unclosed CSS comments (/*) and unbalanced quotes while preserving balanced font-family quotes and "! important"', () => {
+    // 1. SSR object style: unclosed /* and unbalanced " / ' MUST NOT swallow subsequent declarations
+    assert.equal(
+      renderToString(
+        h('div', {
+          style: {
+            color: 'red /*',
+            background: 'green "unclosed',
+            borderColor: "yellow 'unclosed",
+            padding: 8,
+            fontFamily: '"Segoe UI", sans-serif',
+            '--alt-font': "'Noto Sans', sans-serif",
+            '--quote-mix': '"O\'Reilly", serif',
+          },
+        }, 'ok'),
+      ),
+      '<div style="padding:8px;font-family:&quot;Segoe UI&quot;, sans-serif;--alt-font:&#39;Noto Sans&#39;, sans-serif;--quote-mix:&quot;O&#39;Reilly&quot;, serif">ok</div>',
+    );
+
+    // 2. SSR string style: /* and unbalanced quotes stripped; balanced quotes and "! important" preserved
+    assert.equal(
+      renderToString(
+        h(
+          'div',
+          {
+            style:
+              'color: red /*; content: "unclosed; --bad: \'unclosed; font-family: "Segoe UI", sans-serif; border-color: gold ! important; margin: ! important',
+          },
+          'ok',
+        ),
+      ),
+      '<div style="font-family:&quot;Segoe UI&quot;, sans-serif;border-color:gold ! important">ok</div>',
+    );
+
+    // 3. DOM CSSOM render: blocks /* and unbalanced quotes, allows balanced quotes & "! important" with whitespace
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    render(
+      h('div', {
+        style: {
+          color: 'red /*',
+          background: 'green "unclosed',
+          outline: "blue 'unclosed",
+          fontFamily: '"Segoe UI", sans-serif',
+          borderColor: 'crimson !   IMPORTANT',
+          margin: '! important',
+        },
+      }),
+      container,
+    );
+    const el = container.firstChild;
+    assert.equal(el.style.getPropertyValue('color'), '');
+    assert.equal(el.style.getPropertyValue('background'), '');
+    assert.equal(el.style.getPropertyValue('outline'), '');
+    assert.equal(el.style.getPropertyValue('font-family'), '"Segoe UI", sans-serif');
+    assert.equal(el.style.getPropertyValue('border-color'), 'crimson');
+    assert.equal(el.style.getPropertyPriority('border-color'), 'important');
+    assert.equal(el.style.getPropertyValue('margin'), '');
+    render(null, container);
+
+    // 4. DOM string style render with "! important" & balanced quotes
+    render(
+      h('div', {
+        style: 'font-family: \'Noto Sans\', sans-serif; color: teal ! important; background: red /*; --q: "broken',
+      }),
+      container,
+    );
+    const el2 = container.firstChild;
+    assert.equal(el2.style.getPropertyValue('font-family'), "'Noto Sans', sans-serif");
+    assert.equal(el2.style.getPropertyValue('color'), 'teal');
+    assert.equal(el2.style.getPropertyPriority('color'), 'important');
+    assert.equal(el2.style.getPropertyValue('background'), '');
+    assert.equal(el2.style.getPropertyValue('--q'), '');
+    render(null, container);
   });
 });

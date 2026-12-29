@@ -5,7 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   auditProject,
@@ -38,6 +38,8 @@ import { extractImportSpecifiers } from '../../packages/cli/lib/lexer.mjs';
 import { transformDevHtml, findImportMapTag, injectIntoHead, injectBeforeBodyClose } from '../../packages/cli/lib/html.mjs';
 import { resolveProjectTarget } from '../../packages/cli/lib/workspace.mjs';
 import { updateProjectGraphForFiles } from '../../packages/cli/lib/graph.mjs';
+import { resolveOptionalDecoratorCompilerPath } from '../../packages/cli/lib/utils.mjs';
+import { packPackages } from '../../scripts/pack-packages.mjs';
 import { resolveWorkspaceLibSpecifier as resolveNodeWorkspaceLibSpecifier } from '../../packages/server/register.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -2426,5 +2428,476 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
     write('tests/helpers/leaf.mjs', `export const HELPER_VAL = 2;\n`);
     const th2 = computeTaskHash(ws2, g2, { projectName: 'api', targetName: 'test', target: testTarget });
     assert.notEqual(th1, th2, 'computeTaskHash for test target must invalidate when barrel test helper changes');
+  });
+
+  it('Gap #27: concurrent run-many -t build (backend + decorated TSX frontend) in a cold Node process never races import() vs createRequire() on decorator-compiler.mjs', async (t) => {
+    const outer = makeTempDir('nulweld-gap27-parallel-build-');
+    t.after(() => fs.rmSync(outer, { recursive: true, force: true }));
+    const wsDir = path.join(outer, 'ws');
+    const write = (rel, content) => {
+      const full = path.join(wsDir, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    };
+
+    write(
+      'nulweld.json',
+      JSON.stringify({
+        name: 'gap27-ws',
+        imports: {
+          '@nulweld/web': '/packages/core/index.js',
+        },
+        workspace: { version: 1, scope: 'gap27', boundaries: { enforce: true } },
+      }),
+    );
+
+    // Backend app using `@Controller` / `@Get` decorators (`compileServerProject`)
+    write(
+      'apps/backend/project.json',
+      JSON.stringify({
+        name: 'backend',
+        projectType: 'application',
+        runtime: 'node',
+        targets: {
+          build: {
+            executor: 'nulweld:build-server',
+            options: {
+              entry: 'apps/backend/main.ts',
+              out: 'dist/apps/backend',
+            },
+          },
+        },
+      }),
+    );
+    write(
+      'apps/backend/main.ts',
+      `import { Controller, Get } from '@nulweld/server';\n@Controller('/health')\nexport class HealthController {\n  @Get('/')\n  ping() { return { ok: true }; }\n}\n`,
+    );
+
+    // Frontend app using `@Component` / `@Signal` decorators in `.tsx` (`buildProject` -> `compileTsx`)
+    write(
+      'apps/website/project.json',
+      JSON.stringify({
+        name: 'website',
+        projectType: 'application',
+        runtime: 'browser',
+        targets: {
+          build: {
+            executor: 'nulweld:build',
+            options: {
+              out: 'dist/apps/website',
+            },
+          },
+        },
+      }),
+    );
+    write(
+      'apps/website/index.html',
+      `<!DOCTYPE html><html><head></head><body><script type="module" src="/app.tsx"></script></body></html>\n`,
+    );
+    write(
+      'apps/website/app.tsx',
+      `import { Component, Signal } from '@nulweld/web';\n@Component()\nexport class AppView extends Component {\n  @Signal() count = 1;\n  render() { return <div>{this.count}</div>; }\n}\n`,
+    );
+
+    const cliBin = path.resolve(process.cwd(), 'packages/cli/nulweld.mjs');
+
+    // Run 3 independent cold-start Node processes executing `run-many -t build --parallel 2 --skip-cache`
+    // so `decorator-compiler.mjs` is freshly loaded while backend:build & website:build race concurrently.
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const res = spawnSync(
+        process.execPath,
+        [cliBin, 'run-many', '-t', 'build', '--parallel', '2', '--skip-cache'],
+        { cwd: wsDir, encoding: 'utf8' },
+      );
+      assert.equal(
+        res.status,
+        0,
+        `Attempt ${attempt} failed (exit=${res.status}):\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`,
+      );
+      assert.equal(
+        (res.stderr || '').includes('Cannot require() ES Module'),
+        false,
+        `Must never emit ERR_REQUIRE_ASYNC_MODULE race error:\n${res.stderr}`,
+      );
+    }
+
+    // Verify both build outputs compiled decorators cleanly (zero raw @Component/@Controller remaining)
+    const builtServer = fs.readFileSync(path.join(wsDir, 'dist', 'apps', 'backend', 'main.js'), 'utf8');
+    assert.equal(builtServer.includes('@Controller'), false, 'Backend build must lower @Controller');
+    const webFiles = fs.readdirSync(path.join(wsDir, 'dist', 'apps', 'website'));
+    const appJs = webFiles.find((f) => /^app\.[0-9a-f]{8}\.js$/.test(f));
+    assert.ok(appJs, `Expected hashed app.*.js in dist/apps/website, got: ${webFiles.join(', ')}`);
+    const builtWeb = fs.readFileSync(path.join(wsDir, 'dist', 'apps', 'website', appJs), 'utf8');
+    assert.equal(builtWeb.includes('@Component'), false, 'Frontend build must lower @Component');
+    assert.equal(builtWeb.includes('@Signal'), false, 'Frontend build must lower @Signal');
+  });
+
+  it('M-4: preloadDecoratorCompiler isolates per-canonical-href cache & in-flight promises across all 4 concurrent/distinct-path scenarios in cold Node 24 subprocesses', (t) => {
+    const tmpDir = makeTempDir('nulweld-m4-preload-');
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const tsxCompilerUrl = pathToFileURL(path.join(REPO_ROOT, 'packages', 'cli', 'tsx-compiler.mjs')).href;
+    const realCompilerPath = path.join(REPO_ROOT, 'packages', 'server', 'decorator-compiler.mjs');
+    const missingCompilerPath = path.join(tmpDir, 'does-not-exist', 'decorator-compiler.mjs');
+    const dirCompilerPath = path.join(tmpDir, 'compiler-is-a-dir');
+    fs.mkdirSync(dirCompilerPath, { recursive: true });
+
+    // Synthetic distinct compilers A & B for scenario (d)
+    const compilerAPath = path.join(tmpDir, 'compiler-a.mjs');
+    const compilerBPath = path.join(tmpDir, 'compiler-b.mjs');
+    const stubBody = (tag) =>
+      `export const TAG = ${JSON.stringify(tag)};\n` +
+      `export function transformDecoratorsDetailed(src) {\n` +
+      `  return { code: src, transformed: false, usesClassHelper: false, usesMemberHelper: false, usesParamHelper: false, warnings: [] };\n` +
+      `}\n`;
+    fs.writeFileSync(compilerAPath, stubBody('A'), 'utf8');
+    fs.writeFileSync(compilerBPath, stubBody('B'), 'utf8');
+
+    const runCold = (label, script) => {
+      const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+      });
+      assert.equal(
+        res.status,
+        0,
+        `M-4 ${label} failed (exit=${res.status}):\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`,
+      );
+      assert.equal(
+        (res.stderr || '').includes('Cannot require() ES Module'),
+        false,
+        `M-4 ${label} must never trigger ERR_REQUIRE_ASYNC_MODULE:\n${res.stderr}`,
+      );
+      assert.equal(
+        (res.stderr || '').includes('ERR_REQUIRE_ASYNC_MODULE'),
+        false,
+        `M-4 ${label} must never trigger ERR_REQUIRE_ASYNC_MODULE:\n${res.stderr}`,
+      );
+      return JSON.parse(res.stdout.trim());
+    };
+
+    // Scenario (a): Missing compilerPath (required: false) -> compileTsx() racing concurrently with real compilerPath (required: true)
+    const resA = runCold(
+      'scenario-a',
+      `
+      import { preloadDecoratorCompiler, compileTsx } from ${JSON.stringify(tsxCompilerUrl)};
+      const src = 'import { Component, Signal } from "@nulweld/web";\\n@Component()\\nexport class A { @Signal() n = 1; render() { return <div>{this.n}</div>; } }\\n';
+      const p1 = preloadDecoratorCompiler({ compilerPath: ${JSON.stringify(missingCompilerPath)}, required: false })
+        .then(() => compileTsx(src, 'a.tsx'));
+      const p2 = preloadDecoratorCompiler({ compilerPath: ${JSON.stringify(realCompilerPath)}, required: true });
+      const [compiled, mod] = await Promise.all([p1, p2]);
+      console.log(JSON.stringify({
+        hasRawAtComponent: compiled.includes('@Component'),
+        hasHelper: compiled.includes('__applyClassDecorators'),
+        hasTransformFn: typeof mod?.transformDecoratorsDetailed === 'function',
+      }));
+      `,
+    );
+    assert.deepEqual(resA, { hasRawAtComponent: false, hasHelper: true, hasTransformFn: true });
+
+    // Scenario (b): Missing compilerPath (required: false) racing concurrently with default { required: true }
+    const resB = runCold(
+      'scenario-b',
+      `
+      import { preloadDecoratorCompiler } from ${JSON.stringify(tsxCompilerUrl)};
+      const [m1, m2] = await Promise.all([
+        preloadDecoratorCompiler({ compilerPath: ${JSON.stringify(missingCompilerPath)}, required: false }),
+        preloadDecoratorCompiler({ required: true }),
+      ]);
+      console.log(JSON.stringify({
+        m1Valid: typeof m1?.transformDecoratorsDetailed === 'function',
+        m2Valid: typeof m2?.transformDecoratorsDetailed === 'function',
+        sameModule: m1 === m2,
+      }));
+      `,
+    );
+    assert.deepEqual(resB, { m1Valid: true, m2Valid: true, sameModule: true });
+
+    // Scenario (c): Invalid directory path (ERR_UNSUPPORTED_DIR_IMPORT) concurrently with valid compilerPath & default path
+    const resC = runCold(
+      'scenario-c',
+      `
+      import { preloadDecoratorCompiler } from ${JSON.stringify(tsxCompilerUrl)};
+      const [rInvalid, rValid, rDefault] = await Promise.allSettled([
+        preloadDecoratorCompiler({ compilerPath: ${JSON.stringify(dirCompilerPath)}, required: false }),
+        preloadDecoratorCompiler({ compilerPath: ${JSON.stringify(realCompilerPath)}, required: true }),
+        preloadDecoratorCompiler({ required: true }),
+      ]);
+      console.log(JSON.stringify({
+        invalidStatus: rInvalid.status,
+        invalidCode: rInvalid.status === 'rejected' ? rInvalid.reason?.code : null,
+        validStatus: rValid.status,
+        validFn: rValid.status === 'fulfilled' && typeof rValid.value?.transformDecoratorsDetailed === 'function',
+        defaultStatus: rDefault.status,
+        sameMod: rValid.status === 'fulfilled' && rDefault.status === 'fulfilled' && rValid.value === rDefault.value,
+      }));
+      `,
+    );
+    assert.deepEqual(resC, {
+      invalidStatus: 'rejected',
+      invalidCode: 'ERR_UNSUPPORTED_DIR_IMPORT',
+      validStatus: 'fulfilled',
+      validFn: true,
+      defaultStatus: 'fulfilled',
+      sameMod: true,
+    });
+
+    // Scenario (d): Distinct compilerPaths honored after caching (never returns stale wrong compiler)
+    const resD = runCold(
+      'scenario-d',
+      `
+      import { preloadDecoratorCompiler } from ${JSON.stringify(tsxCompilerUrl)};
+      const mA1 = await preloadDecoratorCompiler({ compilerPath: ${JSON.stringify(compilerAPath)}, required: true });
+      const mB = await preloadDecoratorCompiler({ compilerPath: ${JSON.stringify(compilerBPath)}, required: true });
+      const mA2 = await preloadDecoratorCompiler({ compilerPath: ${JSON.stringify(compilerAPath)}, required: true });
+      const mDef = await preloadDecoratorCompiler({ required: true });
+      console.log(JSON.stringify({
+        tagA1: mA1.TAG,
+        tagB: mB.TAG,
+        sameA: mA1 === mA2,
+        distinctAB: mA1 !== mB,
+        defHasNoTag: mDef.TAG === undefined,
+        defValid: typeof mDef.transformDecoratorsDetailed === 'function',
+      }));
+      `,
+    );
+    assert.deepEqual(resD, {
+      tagA1: 'A',
+      tagB: 'B',
+      sameA: true,
+      distinctAB: true,
+      defHasNoTag: true,
+      defValid: true,
+    });
+  });
+
+  it('M-5 & M-6: resolveOptionalDecoratorCompilerPath filters dirs/misses without double-import, emits friendly peer error, and createWorkspaceWatcher preloads workspace-local decorator compiler', (t) => {
+    const tmpDir = makeTempDir('nulweld-m5-m6-');
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    // 1. Unit checks for resolveOptionalDecoratorCompilerPath: ignores directory at decorator-compiler.mjs & prefers appDir over rootDir
+    const wsUnit = path.join(tmpDir, 'unit-ws');
+    const appUnit = path.join(wsUnit, 'apps', 'app1');
+    const bogusPkgDir = path.join(wsUnit, 'custom-packages');
+    fs.mkdirSync(path.join(bogusPkgDir, 'server', 'decorator-compiler.mjs'), { recursive: true }); // directory, NOT a regular file
+    const appLocalCompiler = path.join(appUnit, 'node_modules', '@nulweld', 'server', 'decorator-compiler.mjs');
+    const rootLocalCompiler = path.join(wsUnit, 'node_modules', '@nulweld', 'server', 'decorator-compiler.mjs');
+    fs.mkdirSync(path.dirname(appLocalCompiler), { recursive: true });
+    fs.mkdirSync(path.dirname(rootLocalCompiler), { recursive: true });
+    fs.writeFileSync(appLocalCompiler, 'export const SRC = "app";\n', 'utf8');
+    fs.writeFileSync(rootLocalCompiler, 'export const SRC = "root";\n', 'utf8');
+
+    const pickedApp = resolveOptionalDecoratorCompilerPath(bogusPkgDir, wsUnit, appUnit);
+    assert.equal(path.resolve(pickedApp), path.resolve(appLocalCompiler), 'Must skip directory candidate and prefer appDir over rootDir');
+
+    fs.rmSync(appLocalCompiler, { force: true });
+    const pickedRoot = resolveOptionalDecoratorCompilerPath(bogusPkgDir, wsUnit, appUnit);
+    assert.equal(path.resolve(pickedRoot), path.resolve(rootLocalCompiler), 'Must fall back to rootDir regular file');
+
+    // 2. Stage packages once so we can test a truly isolated @nulweld/cli copy (no sibling @nulweld/server)
+    const stagedDir = path.join(tmpDir, 'staged');
+    const staged = packPackages({ rootDir: REPO_ROOT, outDir: stagedDir, silent: true });
+    assert.equal(staged.ok, true);
+
+    const isolatedCliDir = path.join(tmpDir, 'isolated-cli');
+    fs.cpSync(path.join(stagedDir, 'cli'), isolatedCliDir, { recursive: true });
+
+    // M-5 isolated workspace WITHOUT @nulweld/server anywhere:
+    // - resolveOptionalDecoratorCompilerPath returns null (never non-existent candidates[0])
+    // - preloadDecoratorCompiler({ compilerPath: null, required: false }) returns null with ONLY 1 import attempt (zero double-import)
+    // - compileServerProject throws friendly "@nulweld/server" peer error (never raw ERR_MODULE_NOT_FOUND)
+    const noServerWs = path.join(tmpDir, 'no-server-ws');
+    fs.mkdirSync(path.join(noServerWs, 'apps', 'api'), { recursive: true });
+    fs.writeFileSync(path.join(noServerWs, 'nulweld.json'), JSON.stringify({ name: 'no-server-ws' }), 'utf8');
+    fs.writeFileSync(path.join(noServerWs, 'apps', 'api', 'main.ts'), 'export const ok = true;\n', 'utf8');
+
+    const isolatedUtilsUrl = pathToFileURL(path.join(isolatedCliDir, 'lib', 'utils.mjs')).href;
+    const isolatedTsxUrl = pathToFileURL(path.join(isolatedCliDir, 'tsx-compiler.mjs')).href;
+    const isolatedBuilderUrl = pathToFileURL(path.join(isolatedCliDir, 'lib', 'builder.mjs')).href;
+
+    const m5Script = `
+      import { registerHooks } from 'node:module';
+      const fileImportSpecifiers = [];
+      registerHooks({
+        resolve(specifier, context, nextResolve) {
+          if (specifier.startsWith('file:') && (specifier.includes('decorator-compiler') || specifier.includes('__unresolved_peer__'))) {
+            fileImportSpecifiers.push(specifier);
+          }
+          return nextResolve(specifier, context);
+        },
+      });
+      const { resolveOptionalDecoratorCompilerPath } = await import(${JSON.stringify(isolatedUtilsUrl)});
+      const { preloadDecoratorCompiler } = await import(${JSON.stringify(isolatedTsxUrl)});
+      const { compileServerProject } = await import(${JSON.stringify(isolatedBuilderUrl)});
+
+      const optPath = resolveOptionalDecoratorCompilerPath(
+        null,
+        ${JSON.stringify(noServerWs)},
+        ${JSON.stringify(path.join(noServerWs, 'apps', 'api'))},
+      );
+      const beforePreload = fileImportSpecifiers.length;
+      const optionalMod = await preloadDecoratorCompiler({ compilerPath: optPath, required: false });
+      const optionalImports = fileImportSpecifiers.slice(beforePreload);
+
+      let requiredErr = null;
+      try {
+        await preloadDecoratorCompiler({ compilerPath: optPath, required: true });
+      } catch (err) {
+        requiredErr = { message: err?.message || String(err), code: err?.code || null };
+      }
+
+      let serverBuildErr = null;
+      try {
+        await compileServerProject({
+          entry: ${JSON.stringify(path.join(noServerWs, 'apps', 'api', 'main.ts'))},
+          outDir: ${JSON.stringify(path.join(noServerWs, 'dist', 'api'))},
+          workspaceRoot: ${JSON.stringify(noServerWs)},
+          silent: true,
+        });
+      } catch (err) {
+        serverBuildErr = { message: err?.message || String(err), code: err?.code || null };
+      }
+
+      console.log(JSON.stringify({
+        optPath,
+        optionalMod,
+        optionalImports,
+        requiredErr,
+        serverBuildErr,
+      }));
+    `;
+    const m5Res = spawnSync(process.execPath, ['--input-type=module', '-e', m5Script], {
+      cwd: noServerWs,
+      encoding: 'utf8',
+    });
+    assert.equal(m5Res.status, 0, `M-5 isolated subprocess failed:\nSTDOUT:\n${m5Res.stdout}\nSTDERR:\n${m5Res.stderr}`);
+    const m5Out = JSON.parse(m5Res.stdout.trim());
+    assert.equal(m5Out.optPath, null, 'resolveOptionalDecoratorCompilerPath must return null when @nulweld/server is absent');
+    assert.equal(m5Out.optionalMod, null, 'preloadDecoratorCompiler({ compilerPath: null, required: false }) must return null');
+    assert.equal(
+      m5Out.optionalImports.length,
+      1,
+      `Missing compilerPath must issue exactly 1 file import() attempt (no double-import), got: ${JSON.stringify(m5Out.optionalImports)}`,
+    );
+    assert.match(m5Out.requiredErr.message, /install optional peer "@nulweld\/server"/i);
+    assert.equal(m5Out.requiredErr.code, null);
+    assert.match(m5Out.serverBuildErr.message, /install optional peer "@nulweld\/server"/i);
+    assert.notEqual(m5Out.serverBuildErr.code, 'ERR_MODULE_NOT_FOUND', 'compileServerProject must emit friendly peer error, not raw ERR_MODULE_NOT_FOUND');
+
+    // M-6: isolated global CLI (NO sibling @nulweld/server) running backend-only createWorkspaceWatcher
+    // (startDevServer NEVER runs) validates decorated isomorphic libs/shared/dto.ts by preloading
+    // <workspaceRoot>/node_modules/@nulweld/server/decorator-compiler.mjs
+    const m6Ws = path.join(tmpDir, 'm6-consumer-ws');
+    const writeM6 = (rel, content) => {
+      const full = path.join(m6Ws, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    };
+    writeM6('package.json', JSON.stringify({ name: 'm6-consumer', type: 'module' }));
+    writeM6(
+      'nulweld.json',
+      JSON.stringify({
+        name: 'm6-consumer',
+        workspace: { version: 1, scope: 'm6', boundaries: { enforce: true } },
+      }),
+    );
+    writeM6(
+      'libs/shared/project.json',
+      JSON.stringify({
+        name: 'shared',
+        projectType: 'library',
+        runtime: 'isomorphic',
+        importPath: '@m6/shared',
+      }),
+    );
+    writeM6(
+      'libs/shared/index.ts',
+      `export { OrderDto } from './dto.ts';\n`,
+    );
+    writeM6(
+      'libs/shared/dto.ts',
+      `const IsString = () => (_target: any, _key: string) => {};\nexport class OrderDto {\n  @IsString()\n  code: string = 'ORD-1';\n}\n`,
+    );
+    writeM6(
+      'apps/api/project.json',
+      JSON.stringify({
+        name: 'api',
+        projectType: 'application',
+        runtime: 'node',
+      }),
+    );
+    writeM6('apps/api/main.ts', `import { OrderDto } from '@m6/shared';\nexport const dto = new OrderDto();\n`);
+    fs.cpSync(
+      path.join(stagedDir, 'server'),
+      path.join(m6Ws, 'node_modules', '@nulweld', 'server'),
+      { recursive: true },
+    );
+
+    const isolatedDevServerUrl = pathToFileURL(path.join(isolatedCliDir, 'lib', 'dev-server.mjs')).href;
+    const dtoAbsPath = path.join(m6Ws, 'libs', 'shared', 'dto.ts');
+    const apiEntryPath = path.join(m6Ws, 'apps', 'api', 'main.ts');
+    const m6Script = `
+      import { createWorkspaceWatcher } from ${JSON.stringify(isolatedDevServerUrl)};
+      const events = [];
+      let restarts = 0;
+      const backendStub = {
+        projectName: 'api',
+        entry: ${JSON.stringify(apiEntryPath)},
+        entryDir: ${JSON.stringify(path.dirname(apiEntryPath))},
+        restart: async () => {
+          restarts++;
+          return { ok: true, durationMs: 1 };
+        },
+        getLastErrorOutput: () => '',
+      };
+      const watcher = createWorkspaceWatcher({
+        workspaceRoot: ${JSON.stringify(m6Ws)},
+        frontends: [],
+        backends: [backendStub],
+        silent: true,
+        onEvent: (ev) => events.push(ev),
+      });
+      try {
+        watcher.refreshGraph();
+        await watcher.handleFiles([${JSON.stringify(dtoAbsPath)}]);
+      } finally {
+        watcher.close();
+      }
+      console.log(JSON.stringify({
+        compileErrors: events.filter((e) => e?.type === 'compile-error'),
+        eventTypes: events.map((e) => e?.type),
+        restarts,
+        reloadCount: watcher.getStats().reloadCount,
+      }));
+    `;
+    const m6Res = spawnSync(process.execPath, ['--input-type=module', '-e', m6Script], {
+      cwd: m6Ws,
+      encoding: 'utf8',
+    });
+    assert.equal(m6Res.status, 0, `M-6 isolated watcher subprocess failed:\nSTDOUT:\n${m6Res.stdout}\nSTDERR:\n${m6Res.stderr}`);
+    const m6Out = JSON.parse(m6Res.stdout.trim());
+    assert.deepEqual(
+      m6Out.compileErrors,
+      [],
+      `createWorkspaceWatcher must preload workspace-local decorator compiler for decorated isomorphic dto.ts, got errors: ${JSON.stringify(m6Out)}`,
+    );
+    assert.equal(m6Out.restarts, 1, `Expected affected backend to restart after clean validation, got: ${JSON.stringify(m6Out)}`);
+    assert.equal(m6Out.reloadCount >= 1, true, `Expected watcher reloadCount >= 1, got: ${JSON.stringify(m6Out)}`);
+
+    // Contrast check: when @nulweld/server is absent from node_modules, validating decorated dto.ts MUST emit compile-error
+    fs.rmSync(path.join(m6Ws, 'node_modules'), { recursive: true, force: true });
+    const m6MissingRes = spawnSync(process.execPath, ['--input-type=module', '-e', m6Script], {
+      cwd: m6Ws,
+      encoding: 'utf8',
+    });
+    assert.equal(m6MissingRes.status, 0, `M-6 contrast subprocess failed:\n${m6MissingRes.stderr}`);
+    const m6MissingOut = JSON.parse(m6MissingRes.stdout.trim());
+    assert.equal(
+      m6MissingOut.compileErrors.length,
+      1,
+      `Expected compile-error when @nulweld/server is missing, proving dto.ts decorators were compiled: ${JSON.stringify(m6MissingOut)}`,
+    );
+    assert.equal(m6MissingOut.restarts, 0, 'Backend must not restart when compile-on-save validation fails');
   });
 });

@@ -949,4 +949,175 @@ describe('Publishable Package Staging (scripts/pack-packages.mjs)', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('M-4 & M-7: preserves tsx-compiler.mjs meta-URL rewrite on pack and enforces Phase 1 symlink/regular-file guards in bumpWorkspaceVersions', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nulweld-m4-m7-'));
+    try {
+      const writeFile = (rel, content) => {
+        const full = path.join(tmp, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, typeof content === 'string' ? content : JSON.stringify(content, null, 2) + '\n', 'utf8');
+      };
+
+      // 1. M-4 packaging invariant: staged cli/tsx-compiler.mjs rewrites new URL('../server/decorator-compiler.mjs', import.meta.url)
+      //    to import.meta.resolve("@nulweld/server/decorator-compiler.mjs") and executes cleanly both with & without @nulweld/server
+      const stageOut = path.join(tmp, 'staged');
+      const staged = packPackages({ rootDir: REPO_ROOT, outDir: stageOut, silent: true });
+      assert.equal(staged.ok, true);
+
+      const stagedTsxCompiler = fs.readFileSync(path.join(stageOut, 'cli', 'tsx-compiler.mjs'), 'utf8');
+      assert.ok(
+        stagedTsxCompiler.includes('import.meta.resolve("@nulweld/server/decorator-compiler.mjs")'),
+        'staged cli/tsx-compiler.mjs must rewrite new URL("../server/decorator-compiler.mjs", import.meta.url) to import.meta.resolve("@nulweld/server/decorator-compiler.mjs")',
+      );
+      assert.ok(
+        stagedTsxCompiler.includes("requireFromHere('@nulweld/server/decorator-compiler.mjs')") ||
+          stagedTsxCompiler.includes('requireFromHere("@nulweld/server/decorator-compiler.mjs")'),
+        'staged cli/tsx-compiler.mjs must rewrite createRequire specifier to @nulweld/server/decorator-compiler.mjs',
+      );
+      assert.equal(
+        stagedTsxCompiler.includes('../server/decorator-compiler.mjs'),
+        false,
+        'staged cli/tsx-compiler.mjs must contain zero unrewritten ../server/decorator-compiler.mjs references',
+      );
+
+      // Verify staged @nulweld/cli + @nulweld/server installed together resolves defaultHref cleanly
+      const nmWithServer = path.join(tmp, 'with-server');
+      fs.cpSync(path.join(stageOut, 'cli'), path.join(nmWithServer, 'node_modules', '@nulweld', 'cli'), { recursive: true });
+      fs.cpSync(path.join(stageOut, 'server'), path.join(nmWithServer, 'node_modules', '@nulweld', 'server'), { recursive: true });
+      const withRes = spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `import { preloadDecoratorCompiler } from '@nulweld/cli/tsx-compiler.mjs'; const mod = await preloadDecoratorCompiler({ required: true }); console.log(typeof mod.transformDecoratorsDetailed);`,
+        ],
+        { cwd: nmWithServer, encoding: 'utf8' },
+      );
+      assert.equal(withRes.status, 0, `Staged preload with @nulweld/server failed:\n${withRes.stderr}`);
+      assert.equal(withRes.stdout.trim(), 'function');
+
+      // 2. M-7 Case A: symlinked/junctioned apps/demo refuses bump in Phase 1 without mutating package.json or external version.ts
+      const externalDemo = path.join(tmp, 'external-demo');
+      fs.mkdirSync(externalDemo, { recursive: true });
+      const externalVersionPath = path.join(externalDemo, 'version.ts');
+      fs.writeFileSync(externalVersionPath, "export const NULWELD_VERSION = 'external-untouched';\n", 'utf8');
+
+      const repoSymlinkDemo = path.join(tmp, 'repo-symlink-demo');
+      writeFile('repo-symlink-demo/package.json', { name: 'root', version: '0.1.0' });
+      writeFile('repo-symlink-demo/nulweld.json', { name: 'root', version: '0.1.0' });
+      writeFile('repo-symlink-demo/plugins/nulweld/plugin.json', { name: 'nulweld', version: '0.1.0' });
+      fs.mkdirSync(path.join(repoSymlinkDemo, 'apps'), { recursive: true });
+      fs.symlinkSync(
+        externalDemo,
+        path.join(repoSymlinkDemo, 'apps', 'demo'),
+        process.platform === 'win32' ? 'junction' : 'dir',
+      );
+
+      assert.throws(
+        () => bumpWorkspaceVersions('0.9.0', { rootDir: repoSymlinkDemo, silent: true }),
+        /symlink/i,
+      );
+      assert.equal(
+        fs.readFileSync(externalVersionPath, 'utf8'),
+        "export const NULWELD_VERSION = 'external-untouched';\n",
+        'External version.ts behind symlinked apps/demo must NEVER be overwritten',
+      );
+      assert.equal(
+        JSON.parse(fs.readFileSync(path.join(repoSymlinkDemo, 'package.json'), 'utf8')).version,
+        '0.1.0',
+        'package.json must stay untouched when Phase 1 rejects symlinked apps/demo',
+      );
+      assert.equal(
+        JSON.parse(fs.readFileSync(path.join(repoSymlinkDemo, 'nulweld.json'), 'utf8')).version,
+        '0.1.0',
+      );
+      assert.equal(
+        JSON.parse(fs.readFileSync(path.join(repoSymlinkDemo, 'plugins', 'nulweld', 'plugin.json'), 'utf8')).version,
+        '0.1.0',
+      );
+
+      // 3. M-7 Case B: symlinked/junctioned apps ancestor refuses bump in Phase 1 without mutating package.json or external target
+      const externalApps = path.join(tmp, 'external-apps');
+      fs.mkdirSync(path.join(externalApps, 'demo'), { recursive: true });
+      const externalAppsVer = path.join(externalApps, 'demo', 'version.ts');
+      fs.writeFileSync(externalAppsVer, "export const NULWELD_VERSION = 'external-apps-untouched';\n", 'utf8');
+
+      const repoSymlinkApps = path.join(tmp, 'repo-symlink-apps');
+      writeFile('repo-symlink-apps/package.json', { name: 'root', version: '0.1.0' });
+      fs.symlinkSync(
+        externalApps,
+        path.join(repoSymlinkApps, 'apps'),
+        process.platform === 'win32' ? 'junction' : 'dir',
+      );
+
+      assert.throws(
+        () => bumpWorkspaceVersions('0.9.0', { rootDir: repoSymlinkApps, silent: true }),
+        /symlink/i,
+      );
+      assert.equal(fs.readFileSync(externalAppsVer, 'utf8'), "export const NULWELD_VERSION = 'external-apps-untouched';\n");
+      assert.equal(JSON.parse(fs.readFileSync(path.join(repoSymlinkApps, 'package.json'), 'utf8')).version, '0.1.0');
+
+      // 4. M-7 Case C: directory at apps/demo/version.ts refuses bump in Phase 1 without mutating package.json/nulweld.json/plugins
+      const repoDirVersion = path.join(tmp, 'repo-dir-version');
+      writeFile('repo-dir-version/package.json', { name: 'root', version: '0.1.0' });
+      writeFile('repo-dir-version/nulweld.json', { name: 'root', version: '0.1.0' });
+      writeFile('repo-dir-version/plugins/nulweld/plugin.json', { name: 'nulweld', version: '0.1.0' });
+      fs.mkdirSync(path.join(repoDirVersion, 'apps', 'demo', 'version.ts'), { recursive: true });
+
+      assert.throws(
+        () => bumpWorkspaceVersions('0.9.0', { rootDir: repoDirVersion, silent: true }),
+        /non-regular/i,
+      );
+      assert.equal(
+        JSON.parse(fs.readFileSync(path.join(repoDirVersion, 'package.json'), 'utf8')).version,
+        '0.1.0',
+        'package.json must stay untouched when Phase 1 rejects directory apps/demo/version.ts',
+      );
+      assert.equal(
+        JSON.parse(fs.readFileSync(path.join(repoDirVersion, 'nulweld.json'), 'utf8')).version,
+        '0.1.0',
+      );
+      assert.equal(
+        JSON.parse(fs.readFileSync(path.join(repoDirVersion, 'plugins', 'nulweld', 'plugin.json'), 'utf8')).version,
+        '0.1.0',
+      );
+
+      // 5. M-7 Case D: directory at apps/demo/llms.txt refuses bump in Phase 1 without mutating package.json or version.ts
+      const repoDirLlms = path.join(tmp, 'repo-dir-llms');
+      writeFile('repo-dir-llms/package.json', { name: 'root', version: '0.1.0' });
+      writeFile('repo-dir-llms/apps/demo/version.ts', "export const NULWELD_VERSION = '0.1.0';\n");
+      fs.mkdirSync(path.join(repoDirLlms, 'apps', 'demo', 'llms.txt'), { recursive: true });
+
+      assert.throws(
+        () => bumpWorkspaceVersions('0.9.0', { rootDir: repoDirLlms, silent: true }),
+        /non-regular/i,
+      );
+      assert.equal(JSON.parse(fs.readFileSync(path.join(repoDirLlms, 'package.json'), 'utf8')).version, '0.1.0');
+      assert.equal(
+        fs.readFileSync(path.join(repoDirLlms, 'apps', 'demo', 'version.ts'), 'utf8'),
+        "export const NULWELD_VERSION = '0.1.0';\n",
+      );
+
+      // 6. M-7 Case E (when OS allows file symlinks): symlinked apps/demo/version.ts refuses bump in Phase 1
+      const repoFileSymlink = path.join(tmp, 'repo-file-symlink');
+      writeFile('repo-file-symlink/package.json', { name: 'root', version: '0.1.0' });
+      fs.mkdirSync(path.join(repoFileSymlink, 'apps', 'demo'), { recursive: true });
+      let fileSymlinkCreated = false;
+      try {
+        fs.symlinkSync(externalVersionPath, path.join(repoFileSymlink, 'apps', 'demo', 'version.ts'), 'file');
+        fileSymlinkCreated = true;
+      } catch {}
+      if (fileSymlinkCreated) {
+        assert.throws(
+          () => bumpWorkspaceVersions('0.9.0', { rootDir: repoFileSymlink, silent: true }),
+          /symlink/i,
+        );
+        assert.equal(fs.readFileSync(externalVersionPath, 'utf8'), "export const NULWELD_VERSION = 'external-untouched';\n");
+        assert.equal(JSON.parse(fs.readFileSync(path.join(repoFileSymlink, 'package.json'), 'utf8')).version, '0.1.0');
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
