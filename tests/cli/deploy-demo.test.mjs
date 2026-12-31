@@ -13,9 +13,11 @@ import {
   DEFAULT_DRAIN_TIMEOUT_MS,
   createDemoServer,
   formatDisplayUrl,
+  normalizeCanonicalSiteOrigin,
   parsePort,
   parseServeArgs,
   pickFirstNonEmpty,
+  resolveDemoSeoRedirect,
 } from '../../scripts/serve-demo.mjs';
 import { findDeployConflicts, resolveTargetPort } from '../../scripts/check-pm2-target.mjs';
 import {
@@ -238,20 +240,101 @@ describe('Production Demo Server (scripts/serve-demo.mjs)', () => {
       assert.equal(brRes.status, 200);
       assert.equal(brRes.headers.get('content-encoding'), 'br');
 
-      // 6. Auto-served sitemap.xml and robots.txt
+      // 6. Auto-served sitemap.xml and robots.txt (deduplicated canonical URLs only)
       const smRes = await app.fetch(new Request('http://127.0.0.1:4500/sitemap.xml'));
       assert.equal(smRes.status, 200);
       const smXml = await smRes.text();
       assert.ok(smXml.includes('<loc>https://nulweld.dev/docs/getting-started</loc>'));
       assert.ok(smXml.includes('<loc>https://nulweld.dev/components/button</loc>'));
+      assert.equal(
+        smXml.includes('<loc>https://nulweld.dev/docs</loc>'),
+        false,
+        'sitemap.xml must omit duplicate /docs alias in favor of /docs/getting-started',
+      );
+      const smLocs = [...smXml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+      assert.equal(smLocs.length, 58, `Expected 58 unique canonical sitemap URLs, got ${smLocs.length}`);
 
       const robotsRes = await app.fetch(new Request('http://127.0.0.1:4500/robots.txt'));
       assert.equal(robotsRes.status, 200);
       assert.ok((await robotsRes.text()).includes('Sitemap: https://nulweld.dev/sitemap.xml'));
 
-      // 7. /.ssr/* is strictly blocked as a dot-directory (403 Forbidden)
+      // 7. Single-hop 301 SEO redirects for /docs, trailing slashes, and /index.html
+      const redirectCases = [
+        ['/docs', '/docs/getting-started'],
+        ['/docs/', '/docs/getting-started'],
+        ['/docs/?ref=nav', '/docs/getting-started?ref=nav'],
+        ['/index.html', '/'],
+        ['/index.html?utm=1', '/?utm=1'],
+        ['/index.html/', '/'],
+        ['/components/', '/components'],
+        ['/components/button/', '/components/button'],
+        ['/docs/orm-database/', '/docs/orm-database'],
+        ['/playground/?tab=tokens', '/playground?tab=tokens'],
+      ];
+      for (const [reqPath, expectedLoc] of redirectCases) {
+        const redirRes = await app.fetch(new Request(`http://127.0.0.1:4500${reqPath}`));
+        assert.equal(redirRes.status, 301, `Expected 301 for ${reqPath}, got ${redirRes.status}`);
+        assert.equal(redirRes.headers.get('location'), expectedLoc, `Unexpected Location for ${reqPath}`);
+        assert.equal(redirRes.headers.get('x-content-type-options'), 'nosniff');
+      }
+
+      // HEAD redirect works with empty body; POST is never redirected
+      const headRedir = await app.fetch(new Request('http://127.0.0.1:4500/docs/', { method: 'HEAD' }));
+      assert.equal(headRedir.status, 301);
+      assert.equal(headRedir.headers.get('location'), '/docs/getting-started');
+      const postDocs = await app.fetch(new Request('http://127.0.0.1:4500/docs/', { method: 'POST' }));
+      assert.notEqual(postDocs.status, 301);
+
+      // 8. Canonical HTTP Link headers on /llms.txt and /llms-full.txt (200 & 304)
+      for (const txtPath of ['/llms.txt', '/llms-full.txt']) {
+        const txtRes = await app.fetch(new Request(`http://127.0.0.1:4500${txtPath}`));
+        assert.equal(txtRes.status, 200);
+        assert.equal(
+          txtRes.headers.get('link'),
+          `<https://nulweld.dev${txtPath}>; rel="canonical"`,
+          `${txtPath} must emit HTTP Link canonical header`,
+        );
+        const etag = txtRes.headers.get('etag');
+        assert.ok(etag, `${txtPath} should provide ETag`);
+        const notModRes = await app.fetch(
+          new Request(`http://127.0.0.1:4500${txtPath}`, { headers: { 'if-none-match': etag } }),
+        );
+        assert.equal(notModRes.status, 304);
+        assert.equal(
+          notModRes.headers.get('link'),
+          `<https://nulweld.dev${txtPath}>; rel="canonical"`,
+          `${txtPath} 304 must preserve HTTP Link canonical header`,
+        );
+      }
+
+      // 9. /favicon.ico is served with 200 OK, image/x-icon, and valid multi-res ICO header
+      const favRes = await app.fetch(new Request('http://127.0.0.1:4500/favicon.ico'));
+      assert.equal(favRes.status, 200);
+      assert.match(favRes.headers.get('content-type') || '', /image\/x-icon/);
+      const favBuf = new Uint8Array(await favRes.arrayBuffer());
+      assert.ok(favBuf.length > 64, 'favicon.ico must be non-empty');
+      assert.deepEqual([...favBuf.subarray(0, 6)], [0, 0, 1, 0, 2, 0], 'Expected valid 2-image ICO header');
+
+      // 10. /.ssr/* and dotfiles (with or without trailing slash) are strictly blocked (403 Forbidden)
       const ssrLeakRes = await app.fetch(new Request('http://127.0.0.1:4500/.ssr/ssr.js'));
       assert.equal(ssrLeakRes.status, 403);
+      const dotTrailRes = await app.fetch(new Request('http://127.0.0.1:4500/.ssr/'));
+      assert.equal(dotTrailRes.status, 403);
+      const envTrailRes = await app.fetch(new Request('http://127.0.0.1:4500/.env/'));
+      assert.equal(envTrailRes.status, 403);
+
+      // 11. Pure helper unit checks: open-redirect prevention & origin sanitization
+      assert.equal(resolveDemoSeoRedirect('//evil.com/', new URL('https://nulweld.dev//evil.com/')), null);
+      assert.equal(resolveDemoSeoRedirect('///evil.com/', new URL('https://nulweld.dev///evil.com/')), null);
+      assert.equal(resolveDemoSeoRedirect('/%2e%2e/', new URL('https://nulweld.dev/')), null);
+      assert.equal(resolveDemoSeoRedirect('/.env/', new URL('https://nulweld.dev/.env/')), null);
+      assert.equal(resolveDemoSeoRedirect('/health/', new URL('https://nulweld.dev/health/')), null);
+      assert.equal(resolveDemoSeoRedirect('/health/live/', new URL('https://nulweld.dev/health/live/')), null);
+      assert.equal(resolveDemoSeoRedirect('/foo%0d%0a/', new URL('https://nulweld.dev/foo%0d%0a/')), null);
+      assert.equal(normalizeCanonicalSiteOrigin('https://nulweld.dev/'), 'https://nulweld.dev');
+      assert.equal(normalizeCanonicalSiteOrigin('javascript:alert(1)'), null);
+      assert.equal(normalizeCanonicalSiteOrigin('https://user:pass@nulweld.dev'), null);
+      assert.equal(normalizeCanonicalSiteOrigin('https://nulweld.dev\r\nX-Inject: 1'), null);
     } finally {
       if (app) await app.close();
       fs.rmSync(tmpOut, { recursive: true, force: true });

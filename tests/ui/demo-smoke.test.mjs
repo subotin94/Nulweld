@@ -2289,6 +2289,32 @@ test('demo/ & npm manifests: public GitHub + npm URLs on every package, README, 
       /\bbeforeInsert\s*:\s*\(\s*row\s*\)\s*=>[\s\S]*?ScopeError[\s\S]*?\{\s*\.\.\.row,\s*tenantId\s*\}/,
       'ORM tenant scope snippet must define fail-closed beforeInsert stamping tenantId',
     );
+
+    // SEO deduplication & favicon asset checks
+    const seoMod = await import(pathToFileURL(path.join(mirrorDir, 'seo.mjs')).href);
+    const docsAliasDoc = await appMod
+      .createDemoApp({ mode: 'memory', initialPath: '/docs', siteUrl: 'https://nulweld.dev', stylesHref: null })
+      .renderDocument();
+    assert.ok(
+      docsAliasDoc.head.includes('rel="canonical" href="https://nulweld.dev/docs/getting-started"'),
+      '/docs must canonicalize to /docs/getting-started instead of self-canonicalizing as a duplicate',
+    );
+    assert.ok(
+      docsAliasDoc.head.includes('property="og:url" content="https://nulweld.dev/docs/getting-started"'),
+      '/docs og:url must match canonical /docs/getting-started',
+    );
+    const sitemapRoutes = seoMod.getDemoSitemapRoutes();
+    assert.equal(
+      sitemapRoutes.some((r) => r.path === '/docs'),
+      false,
+      'getDemoSitemapRoutes() must omit duplicate /docs alias',
+    );
+    assert.equal(sitemapRoutes.length, 58, 'Expected 58 canonical sitemap routes');
+
+    const indexHtmlSrc = fs.readFileSync(path.join(DEMO_DIR, 'index.html'), 'utf8');
+    assert.ok(indexHtmlSrc.includes('href="/favicon.ico"'), 'apps/demo/index.html must reference /favicon.ico');
+    const favBytes = fs.readFileSync(path.join(DEMO_DIR, 'favicon.ico'));
+    assert.deepEqual([...favBytes.subarray(0, 6)], [0, 0, 1, 0, 2, 0], 'apps/demo/favicon.ico must be a valid 2-image ICO');
   } finally {
     fs.rmSync(mirrorDir, { recursive: true, force: true });
   }

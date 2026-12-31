@@ -31,6 +31,7 @@ import {
   computeImportMapCspHashes,
   createServer,
   defineModule,
+  hasUnsafePath,
   securityHeaders,
 } from '../packages/server/index.js';
 
@@ -42,6 +43,96 @@ export const DEFAULT_DEMO_PORT = 3004;
 export const DEFAULT_DEMO_HOST = '127.0.0.1';
 export const DEFAULT_DEMO_DIST_REL = 'dist/apps/demo';
 export const DEFAULT_DRAIN_TIMEOUT_MS = 3500;
+
+const CANONICAL_TEXT_PATHS = new Set(['/llms.txt', '/llms-full.txt']);
+const DEFAULT_DOCS_CANONICAL_PATH = '/docs/getting-started';
+
+/**
+ * Validate and normalize an explicit public `siteUrl` into a safe origin (`https://nulweld.dev`)
+ * suitable for HTTP `Link: <...>; rel="canonical"` headers. Returns `null` if unset or unsafe.
+ * @param {string | undefined | null} rawSiteUrl
+ * @returns {string | null}
+ */
+export function normalizeCanonicalSiteOrigin(rawSiteUrl) {
+  if (!rawSiteUrl || typeof rawSiteUrl !== 'string') return null;
+  const trimmed = rawSiteUrl.trim();
+  if (!trimmed || /[\r\n\x00-\x1f\x7f<>]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve a single-hop canonical `301` redirect target for demo SEO URL normalization:
+ * - `/index.html` (or `/index.html/`) -> `/`
+ * - `/docs` (or `/docs/`) -> `/docs/getting-started` (deduplicates `/docs` vs first guide)
+ * - Trailing slashes on non-root paths (`/components/`, `/docs/orm-database/`) -> without trailing slash
+ *
+ * Fails closed (returns `null`, delegating to `WebAppModule` security/403/404 handling) on:
+ * - path traversal, encoded slashes, colons, backslashes, null/control chars (`hasUnsafePath`)
+ * - protocol-relative or repeated slashes (`//evil.com/`)
+ * - dotfiles/dotdirs (`/.env/`, `/.ssr/`)
+ * - `/health` and `/health/*` operational probes
+ *
+ * @param {string} rawUrl
+ * @param {URL | null | undefined} parsedUrl
+ * @returns {string | null}
+ */
+export function resolveDemoSeoRedirect(rawUrl, parsedUrl) {
+  const rawStr = String(rawUrl || parsedUrl?.pathname || '/');
+  const withoutOrigin = /^https?:\/\//i.test(rawStr)
+    ? (rawStr.replace(/^https?:\/\/[^/?#\\]+/i, '') || '/')
+    : rawStr;
+  const rawPath = withoutOrigin.split(/[?#]/, 1)[0];
+
+  if (!rawPath || !rawPath.startsWith('/')) return null;
+  if (rawPath.startsWith('//') || rawPath.includes('//')) return null;
+  if (/[\x00-\x1f\x7f]/.test(rawPath) || hasUnsafePath(rawPath)) return null;
+
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    return null;
+  }
+  if (/[\x00-\x1f\x7f]/.test(decoded)) return null;
+
+  const rawSegments = rawPath.split('/').filter(Boolean);
+  const decodedSegments = decoded.split('/').filter(Boolean);
+  if (
+    rawSegments.some((seg) => seg.startsWith('.')) ||
+    decodedSegments.some((seg) => seg.startsWith('.'))
+  ) {
+    return null;
+  }
+  if (decoded === '/health' || decoded.startsWith('/health/')) {
+    return null;
+  }
+
+  let target = null;
+  const decodedLower = decoded.toLowerCase();
+  if (decodedLower === '/index.html' || decodedLower === '/index.html/') {
+    target = '/';
+  } else if (decoded === '/docs' || decoded === '/docs/') {
+    target = DEFAULT_DOCS_CANONICAL_PATH;
+  } else if (rawPath.length > 1 && rawPath.endsWith('/')) {
+    target = rawPath.slice(0, -1);
+  }
+
+  if (!target) return null;
+  if (target !== '/' && (!target.startsWith('/') || target.startsWith('//'))) {
+    return null;
+  }
+
+  const search = typeof parsedUrl?.search === 'string' ? parsedUrl.search : '';
+  if (/[\r\n\x00-\x1f\x7f]/.test(search)) return null;
+  return `${target}${search}`;
+}
 
 /**
  * Return the first candidate that is non-null, non-undefined, and non-empty when trimmed.
@@ -259,6 +350,8 @@ export async function createDemoServer(options = {}) {
   const isProd = ['production', 'prod'].includes(String(process.env.NODE_ENV || '').trim().toLowerCase());
   const disableHsts = /^(?:1|true|yes)$/i.test(String(process.env.DISABLE_HSTS || '').trim());
   const enableHsts = options.enableHsts ?? (isProd && !disableHsts);
+  const configuredSiteUrl = pickFirstNonEmpty(options.siteUrl, process.env.SITE_URL);
+  const canonicalSiteOrigin = normalizeCanonicalSiteOrigin(configuredSiteUrl);
 
   const DemoWebModule = defineModule({
     name: 'NulweldDemoServerModule',
@@ -295,7 +388,7 @@ export async function createDemoServer(options = {}) {
                 varyByCookies: ['nw-theme', 'nw-locale'],
               },
               seo: {
-                siteUrl: pickFirstNonEmpty(options.siteUrl, process.env.SITE_URL),
+                siteUrl: configuredSiteUrl,
                 robots: { allow: ['/'], disallow: ['/health/'] },
               },
             }
@@ -348,6 +441,40 @@ export async function createDemoServer(options = {}) {
       hsts: enableHsts ? { maxAge: 31_536_000, includeSubDomains: true } : false,
     }),
   );
+
+  app.use(async function demoSeoCanonicalMiddleware(ctx, next) {
+    if (ctx.method === 'GET' || ctx.method === 'HEAD') {
+      const redirectLocation = resolveDemoSeoRedirect(ctx.rawUrl || ctx.url.pathname, ctx.url);
+      if (redirectLocation) {
+        return new Response(null, {
+          status: 301,
+          headers: {
+            Location: redirectLocation,
+            'Cache-Control': 'public, max-age=3600',
+          },
+        });
+      }
+    }
+
+    const res = await next();
+    if (
+      canonicalSiteOrigin &&
+      (ctx.method === 'GET' || ctx.method === 'HEAD') &&
+      CANONICAL_TEXT_PATHS.has(ctx.url.pathname) &&
+      res instanceof Response &&
+      (res.status === 200 || res.status === 304) &&
+      !res.headers.has('link')
+    ) {
+      const headers = new Headers(res.headers);
+      headers.set('Link', `<${canonicalSiteOrigin}${ctx.url.pathname}>; rel="canonical"`);
+      return new Response(res.body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+      });
+    }
+    return res;
+  });
 
   await app.init();
   return { app, distDir: resolvedDistDir, importMapHashes, mode: renderMode };

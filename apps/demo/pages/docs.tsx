@@ -609,7 +609,7 @@ export class DocsPage extends Component {
             <article class="nw-docs-content">
               <div class="nw-docs-top-bar">
                 <div class="nw-docs-breadcrumb">
-                  <Link to="/docs" class="nw-breadcrumb-link">{t('DOCS.TITLE')}</Link>
+                  <Link to="/docs/getting-started" class="nw-breadcrumb-link">{t('DOCS.TITLE')}</Link>
                   <span aria-hidden="true">/</span>
                   <span>{article.category}</span>
                 </div>
