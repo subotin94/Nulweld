@@ -41,6 +41,22 @@ const MULTI_PUNCT_BY_FIRST_CHAR = Object.assign(Object.create(null), {
 
 const ID_START_RE = /^[\p{ID_Start}$_]/u;
 const ID_CONTINUE_RE = /^[\p{ID_Continue}$\u200C\u200D]/u;
+const JS_WHITESPACE_RE = /[\s\ufeff]/;
+
+/** @param {string} ch */
+function isJsLineTerminator(ch) {
+  return ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
+}
+
+/** @param {string} ch */
+function isJsWhitespace(ch) {
+  if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
+    return true;
+  }
+  const code = ch.charCodeAt(0);
+  if (code < 128) return false;
+  return JS_WHITESPACE_RE.test(ch);
+}
 
 function isHexCode(c) {
   return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
@@ -298,7 +314,18 @@ export function tokenizeJS(source) {
         scanCode(true);
         continue;
       }
-      if (ch === '\n') line++;
+      if (ch === '\r') {
+        line++;
+        if (!hasExpressions) {
+          staticValue += '\n';
+          firstQuasi += '\n';
+        }
+        i += source[i + 1] === '\n' ? 2 : 1;
+        continue;
+      }
+      if (ch === '\n' || ch === '\u2028' || ch === '\u2029') {
+        line++;
+      }
       if (!hasExpressions) {
         staticValue += ch;
         firstQuasi += ch;
@@ -331,36 +358,49 @@ export function tokenizeJS(source) {
     while (i < len) {
       const ch = source[i];
 
-      if (ch === ' ' || ch === '\t' || ch === '\r') {
-        if (ch === '\r') sawLineBreak = true;
-        i++;
-        continue;
-      }
-      if (ch === '\n') {
-        line++;
-        sawLineBreak = true;
-        i++;
+      if (isJsWhitespace(ch)) {
+        if (ch === '\r') {
+          line++;
+          sawLineBreak = true;
+          i += source[i + 1] === '\n' ? 2 : 1;
+        } else if (ch === '\n' || ch === '\u2028' || ch === '\u2029') {
+          line++;
+          sawLineBreak = true;
+          i++;
+        } else {
+          i++;
+        }
         continue;
       }
 
       if (ch === '/' && source[i + 1] === '/') {
         i += 2;
-        while (i < len && source[i] !== '\n') i++;
+        while (i < len && !isJsLineTerminator(source[i])) i++;
         continue;
       }
 
       if (i === 0 && ch === '#' && source[i + 1] === '!') {
-        while (i < len && source[i] !== '\n') i++;
+        while (i < len && !isJsLineTerminator(source[i])) i++;
         continue;
       }
 
       if (ch === '/' && source[i + 1] === '*') {
         i += 2;
         while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
-          if (source[i] === '\n') { line++; sawLineBreak = true; }
+          const c = source[i];
+          if (c === '\r') {
+            line++;
+            sawLineBreak = true;
+            i += source[i + 1] === '\n' ? 2 : 1;
+            continue;
+          }
+          if (c === '\n' || c === '\u2028' || c === '\u2029') {
+            line++;
+            sawLineBreak = true;
+          }
           i++;
         }
-        i += 2;
+        if (i < len) i += 2;
         continue;
       }
 
@@ -389,9 +429,11 @@ export function tokenizeJS(source) {
             i = esc.nextIndex;
             continue;
           }
-          if (sc === '\n') {
-            line++;
+          if (sc === '\n' || sc === '\r') {
             break;
+          }
+          if (sc === '\u2028' || sc === '\u2029') {
+            line++;
           }
           if (hasEscape) value += sc;
           i++;
@@ -443,6 +485,10 @@ export function tokenizeJS(source) {
         while (i < len) {
           const c = source[i];
           if (c === '\\') {
+            if (i + 1 < len && isJsLineTerminator(source[i + 1])) {
+              i++;
+              break;
+            }
             i += 2;
             continue;
           }
@@ -452,8 +498,7 @@ export function tokenizeJS(source) {
             i++;
             while (i < len && isAsciiLetterCode(source.charCodeAt(i))) i++;
             break;
-          } else if (c === '\n') {
-            line++;
+          } else if (isJsLineTerminator(c)) {
             break;
           }
           i++;
@@ -813,8 +858,54 @@ function extractCallArgSpecifier(tokens, openParenIdx) {
 }
 
 /**
+ * Determines whether every specifier inside a `{ ... }` import/re-export clause
+ * is an inline TypeScript `type` specifier (`type Foo`, `type Foo as Bar`, `type "x" as Y`, `type type`).
+ * Returns `false` for empty `{}` (side-effect import), `{ type }`, `{ type as t }`, or any mixed clause.
+ */
+function isAllInlineTypeSpecifiers(tokens, openBraceIdx, closeBraceIdx) {
+  if (openBraceIdx < 0 || closeBraceIdx <= openBraceIdx + 1) return false;
+  let specifierCount = 0;
+  let i = openBraceIdx + 1;
+
+  while (i < closeBraceIdx) {
+    if (tokens[i]?.type === 'punct' && tokens[i].value === ',') {
+      i++;
+      continue;
+    }
+    const start = i;
+    while (i < closeBraceIdx && !(tokens[i]?.type === 'punct' && tokens[i].value === ',')) {
+      i++;
+    }
+    const count = i - start;
+    if (count === 0) continue;
+    specifierCount++;
+
+    const t0 = tokens[start];
+    const t1 = count >= 2 ? tokens[start + 1] : null;
+    // Inline `type` modifier requires at least `type <ident|string>`,
+    // and must NOT be `{ type as alias }` (3 tokens where t1 is `as`, meaning value named `type`).
+    const isInlineType =
+      t0?.type === 'ident' &&
+      t0.value === 'type' &&
+      count >= 2 &&
+      (t1?.type === 'ident' || t1?.type === 'string') &&
+      !(count === 3 && t1?.type === 'ident' && t1.value === 'as');
+
+    if (!isInlineType) return false;
+  }
+
+  return specifierCount > 0;
+}
+
+/**
  * Extracts all static, side-effect, re-export, and dynamic import specifiers
  * from JS/TS source without false positives in comments or string literals.
+ *
+ * Aligns `typeOnly` strictly with Node 24's `stripTypeScriptTypes` / `verbatimModuleSyntax`
+ * semantics: only declaration-level `import type ...` and `export type ...` are erased
+ * completely (`typeOnly: true`), whereas inline `import { type Foo } from '...'` and
+ * `export { type Foo } from '...'` emit live runtime side-effect imports (`import {} from '...'`)
+ * and therefore MUST remain `typeOnly: false` (flagged with `inlineTypeOnly: true` for diagnostics).
  */
 function extractImportSpecifiersFromTokens(tokens) {
   const results = [];
@@ -882,18 +973,32 @@ function extractImportSpecifiersFromTokens(tokens) {
 
       let scan = idx + 1;
       let depth = 0;
+      let namedOpenIdx = -1;
+      let namedCloseIdx = -1;
       while (scan < tokens.length) {
         const t = tokens[scan];
-        if (t.type === 'punct' && (t.value === '{' || t.value === '(')) depth++;
-        else if (t.type === 'punct' && (t.value === '}' || t.value === ')')) {
+        if (t.type === 'punct' && (t.value === '{' || t.value === '(')) {
+          if (depth === 0 && t.value === '{' && scan === idx + 1) {
+            namedOpenIdx = scan;
+          }
+          depth++;
+        } else if (t.type === 'punct' && (t.value === '}' || t.value === ')')) {
           if (depth === 0) break;
           depth--;
+          if (depth === 0 && t.value === '}' && namedOpenIdx !== -1 && namedCloseIdx === -1) {
+            namedCloseIdx = scan;
+          }
         } else if (depth === 0 && t.type === 'punct' && (t.value === ';' || t.value === '=' || t.value === ':')) {
           break;
         } else if (depth === 0 && t.type === 'ident' && t.value === 'from') {
           const specTok = tokens[scan + 1];
           if (specTok && specTok.type === 'string') {
-            results.push({
+            const inlineTypeOnly =
+              !isTypeOnly &&
+              namedOpenIdx !== -1 &&
+              namedCloseIdx !== -1 &&
+              isAllInlineTypeSpecifiers(tokens, namedOpenIdx, namedCloseIdx);
+            const entry = {
               specifier: specTok.value,
               start: specTok.start,
               end: specTok.end,
@@ -901,7 +1006,9 @@ function extractImportSpecifiersFromTokens(tokens) {
               line: specTok.line,
               kind: 'static',
               typeOnly: isTypeOnly,
-            });
+            };
+            if (inlineTypeOnly) entry.inlineTypeOnly = true;
+            results.push(entry);
             break;
           }
         }
@@ -940,7 +1047,8 @@ function extractImportSpecifiersFromTokens(tokens) {
         if (depth === 0 && tokens[scan + 1]?.type === 'ident' && tokens[scan + 1].value === 'from') {
           const specTok = tokens[scan + 2];
           if (specTok && specTok.type === 'string') {
-            results.push({
+            const inlineTypeOnly = !isTypeOnly && isAllInlineTypeSpecifiers(tokens, nextIdx, scan);
+            const entry = {
               specifier: specTok.value,
               start: specTok.start,
               end: specTok.end,
@@ -948,7 +1056,9 @@ function extractImportSpecifiersFromTokens(tokens) {
               line: specTok.line,
               kind: 're-export',
               typeOnly: isTypeOnly,
-            });
+            };
+            if (inlineTypeOnly) entry.inlineTypeOnly = true;
+            results.push(entry);
           }
         }
         continue;
@@ -2369,7 +2479,7 @@ export function stripStyleCommentsPreserveStringsAndUrls(source) {
       out += '  ';
       i += 2;
       while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
-        out += source[i] === '\n' ? '\n' : ' ';
+        out += isJsLineTerminator(source[i]) ? source[i] : ' ';
         i++;
       }
       if (i < len) {
@@ -2380,7 +2490,7 @@ export function stripStyleCommentsPreserveStringsAndUrls(source) {
     }
     if (ch === '/' && source[i + 1] === '/') {
       i += 2;
-      while (i < len && source[i] !== '\n') {
+      while (i < len && !isJsLineTerminator(source[i])) {
         out += ' ';
         i++;
       }
@@ -2405,13 +2515,20 @@ export function extractStyleReferences(
   const refs = [];
   const len = cleaned.length;
 
-  const isWs = (c) => c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f';
+  const isWs = (c) =>
+    c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f' || c === '\u2028' || c === '\u2029';
   const isIdentChar = (c) => /[a-zA-Z0-9_-]/.test(c);
 
   const countNewlines = (from, to) => {
     let n = 0;
     for (let k = from; k < to; k++) {
-      if (cleaned[k] === '\n') n++;
+      const c = cleaned[k];
+      if (c === '\r') {
+        n++;
+        if (k + 1 < to && cleaned[k + 1] === '\n') k++;
+      } else if (c === '\n' || c === '\u2028' || c === '\u2029') {
+        n++;
+      }
     }
     return n;
   };
@@ -2497,7 +2614,12 @@ export function extractStyleReferences(
     let curLine = baseLine;
     while (p < to) {
       const ch = cleaned[p];
-      if (ch === '\n') {
+      if (ch === '\r') {
+        curLine++;
+        p += p + 1 < to && cleaned[p + 1] === '\n' ? 2 : 1;
+        continue;
+      }
+      if (ch === '\n' || ch === '\u2028' || ch === '\u2029') {
         curLine++;
         p++;
         continue;
@@ -2528,7 +2650,12 @@ export function extractStyleReferences(
   let line = 1;
   while (i < len) {
     const ch = cleaned[i];
-    if (ch === '\n') {
+    if (ch === '\r') {
+      line++;
+      i += i + 1 < len && cleaned[i + 1] === '\n' ? 2 : 1;
+      continue;
+    }
+    if (ch === '\n' || ch === '\u2028' || ch === '\u2029') {
       line++;
       i++;
       continue;

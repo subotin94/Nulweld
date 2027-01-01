@@ -5,7 +5,11 @@
  */
 
 import http2 from 'node:http2';
-import { createSafeNodeRequestBodyStream, scheduleSocketCloseAfterFlush } from './http-adapter.js';
+import {
+  buildNodeRawHeaders,
+  createSafeNodeRequestBodyStream,
+  scheduleSocketCloseAfterFlush,
+} from './http-adapter.js';
 
 const HTTP2_FORBIDDEN_HEADERS = new Set([
   'connection',
@@ -139,17 +143,22 @@ function h2RequestToWebRequest(req, protocol, res) {
   const rawUrl = req.url || '/';
   const fullUrl = buildH2RequestUrl(protocol, rawAuthority, rawUrl);
 
-  const headers = new Headers();
-  for (const [k, v] of Object.entries(req.headers)) {
-    if (k.startsWith(':') || v === undefined) continue;
-    try {
-      if (Array.isArray(v)) {
-        for (const item of v) headers.append(k, item);
-      } else {
-        headers.append(k, v);
+  let headers;
+  if (Array.isArray(req.rawHeaders) && req.rawHeaders.length > 0) {
+    headers = buildNodeRawHeaders(req);
+  } else {
+    headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (k.startsWith(':') || v === undefined) continue;
+      try {
+        if (Array.isArray(v)) {
+          for (const item of v) headers.append(k, item);
+        } else {
+          headers.append(k, v);
+        }
+      } catch {
+        // Ignore malformed header lines
       }
-    } catch {
-      // Ignore malformed header lines
     }
   }
   if (!headers.has('host') && req.headers[':authority']) {
@@ -418,6 +427,7 @@ export class NodeHttp2Adapter {
           }
           if (/^text\/event-stream\b/i.test(webResponse.headers.get('content-type') || '')) {
             if (this._closing) {
+              webResponse.body?.cancel().catch(() => {});
               res.destroy();
               return;
             }

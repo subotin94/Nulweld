@@ -12,6 +12,8 @@ import {
   PARSE_FAIL,
   cloneMeta,
   createChildContext,
+  getActiveJsonSchemaCtx,
+  isThenable,
   parseOk,
 } from './base.js';
 import {
@@ -20,8 +22,18 @@ import {
   countDecimals,
   defineSafeProperty,
   describeValueType,
+  getDateTime,
   hasOwn,
+  isArrayBuffer,
+  isDate,
+  isError,
   isForbiddenKey,
+  isMap,
+  isRegExp,
+  isSet,
+  isSharedArrayBuffer,
+  isTemporalObject,
+  isValidUrl,
 } from './compat.js';
 import { ArraySchema, ObjectSchema, unwrapOptional } from './composites.js';
 import { SchemaValidationError } from './errors.js';
@@ -202,12 +214,15 @@ function detectDirectClassOrPropertyDecorator(args) {
 function isDtoOrPlainObject(value) {
   if (typeof value !== 'object' || value === null) return false;
   if (Array.isArray(value)) return false;
-  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto === Object.prototype || proto === null) return true;
+  if (ArrayBuffer.isView(value) || isArrayBuffer(value) || isSharedArrayBuffer(value)) return false;
   if (
-    value instanceof Date ||
-    value instanceof RegExp ||
-    value instanceof Map ||
-    value instanceof Set ||
+    isDate(value) ||
+    isRegExp(value) ||
+    isMap(value) ||
+    isSet(value) ||
+    isTemporalObject(value) ||
     value instanceof WeakMap ||
     value instanceof WeakSet ||
     value instanceof Error ||
@@ -221,10 +236,173 @@ function isDtoOrPlainObject(value) {
 }
 
 /**
+ * Checks whether `key` resolves on `instance`'s prototype chain to a method or a getter-only accessor
+ * so non-whitelisted `plainToInstance()` never shadows class methods or inherited read-only getters.
+ * @param {object} instance
+ * @param {string} key
+ * @returns {boolean}
+ */
+function isPrototypeMethodOrReadonlyGetter(instance, key) {
+  let proto = Object.getPrototypeOf(instance);
+  while (proto !== null) {
+    const desc = Object.getOwnPropertyDescriptor(proto, key);
+    if (desc) {
+      if (typeof desc.value === 'function') return true;
+      if (typeof desc.get === 'function' && typeof desc.set !== 'function') return true;
+      return false;
+    }
+    proto = Object.getPrototypeOf(proto);
+  }
+  return false;
+}
+
+const REGEXP_SOURCE_GET = Object.getOwnPropertyDescriptor(RegExp.prototype, 'source')?.get;
+const REGEXP_FLAGS_GET = Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags')?.get;
+const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype);
+const TYPED_ARRAY_TAG_GET = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, Symbol.toStringTag)?.get;
+const TYPED_ARRAY_BUFFER_GET = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'buffer')?.get;
+const TYPED_ARRAY_BYTEOFFSET_GET = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteOffset')?.get;
+const TYPED_ARRAY_BYTELENGTH_GET = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteLength')?.get;
+const DATAVIEW_BUFFER_GET = Object.getOwnPropertyDescriptor(DataView.prototype, 'buffer')?.get;
+const DATAVIEW_BYTEOFFSET_GET = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteOffset')?.get;
+const DATAVIEW_BYTELENGTH_GET = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength')?.get;
+const SHARED_ARRAYBUFFER_BYTELENGTH_GET =
+  typeof SharedArrayBuffer !== 'undefined'
+    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get
+    : undefined;
+const URL_HREF_GET =
+  typeof URL !== 'undefined' ? Object.getOwnPropertyDescriptor(URL.prototype, 'href')?.get : undefined;
+
+/** @type {Record<string, any>} */
+const TYPED_ARRAY_CTORS = Object.freeze({
+  Int8Array,
+  Uint8Array,
+  Uint8ClampedArray,
+  Int16Array,
+  Uint16Array,
+  Int32Array,
+  Uint32Array,
+  Float32Array,
+  Float64Array,
+  BigInt64Array,
+  BigUint64Array,
+  ...(typeof /** @type {any} */ (globalThis).Float16Array === 'function'
+    ? { Float16Array: /** @type {any} */ (globalThis).Float16Array }
+    : {}),
+});
+
+/**
+ * Cross-realm-safe `URL` check verified via internal `[[URL]]` slot.
+ * @param {unknown} value
+ * @returns {value is URL}
+ */
+function isUrlObject(value) {
+  if (typeof URL === 'undefined' || typeof value !== 'object' || value === null) return false;
+  if (value instanceof URL) return true;
+  if (Object.prototype.toString.call(value) !== '[object URL]' || typeof URL_HREF_GET !== 'function') {
+    return false;
+  }
+  try {
+    URL_HREF_GET.call(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Cross-realm-safe `URLSearchParams` check verified via internal slot.
+ * @param {unknown} value
+ * @returns {value is URLSearchParams}
+ */
+function isUrlSearchParamsObject(value) {
+  if (typeof URLSearchParams === 'undefined' || typeof value !== 'object' || value === null) return false;
+  if (value instanceof URLSearchParams) return true;
+  if (Object.prototype.toString.call(value) !== '[object URLSearchParams]') return false;
+  try {
+    URLSearchParams.prototype.toString.call(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Reconstructs a clean native `ArrayBufferView` (`Buffer`, TypedArray, or `DataView`)
+ * using intrinsic prototype getters so poisoned own `constructor`/`__proto__` properties are never consulted.
+ * @param {ArrayBufferView} value
+ * @returns {ArrayBufferView}
+ */
+function cloneNativeBinaryView(value) {
+  if (
+    typeof DATAVIEW_BUFFER_GET === 'function' &&
+    typeof DATAVIEW_BYTEOFFSET_GET === 'function' &&
+    typeof DATAVIEW_BYTELENGTH_GET === 'function'
+  ) {
+    let isDv = false;
+    let srcBuf;
+    let byteOffset = 0;
+    let byteLength = 0;
+    try {
+      srcBuf = DATAVIEW_BUFFER_GET.call(value);
+      byteOffset = DATAVIEW_BYTEOFFSET_GET.call(value);
+      byteLength = DATAVIEW_BYTELENGTH_GET.call(value);
+      isDv = true;
+    } catch {
+      isDv = false;
+    }
+    if (isDv) {
+      const copyBuf = new ArrayBuffer(byteLength);
+      new Uint8Array(copyBuf).set(new Uint8Array(srcBuf, byteOffset, byteLength));
+      return new DataView(copyBuf);
+    }
+  }
+  const srcBuf =
+    typeof TYPED_ARRAY_BUFFER_GET === 'function' ? TYPED_ARRAY_BUFFER_GET.call(value) : value.buffer;
+  const byteOffset =
+    typeof TYPED_ARRAY_BYTEOFFSET_GET === 'function'
+      ? TYPED_ARRAY_BYTEOFFSET_GET.call(value)
+      : value.byteOffset;
+  const byteLength =
+    typeof TYPED_ARRAY_BYTELENGTH_GET === 'function'
+      ? TYPED_ARRAY_BYTELENGTH_GET.call(value)
+      : value.byteLength;
+  const copyBuf = new ArrayBuffer(byteLength);
+  new Uint8Array(copyBuf).set(new Uint8Array(srcBuf, byteOffset, byteLength));
+  const bufCtor = /** @type {any} */ (globalThis).Buffer;
+  if (typeof bufCtor === 'function' && typeof bufCtor.isBuffer === 'function' && bufCtor.isBuffer(value)) {
+    return bufCtor.from(copyBuf);
+  }
+  const taTag = typeof TYPED_ARRAY_TAG_GET === 'function' ? TYPED_ARRAY_TAG_GET.call(value) : undefined;
+  const Ctor = (typeof taTag === 'string' && TYPED_ARRAY_CTORS[taTag]) || Uint8Array;
+  return new Ctor(copyBuf);
+}
+
+/**
+ * Copies safe own enumerable properties from `src` onto `dst`, stripping forbidden keys recursively.
+ * @param {object} src
+ * @param {object} dst
+ * @param {number} depth
+ * @param {Map<object, unknown>} seen
+ * @param {{ nodes: number }} budget
+ */
+function copySafeOwnEnumerableProps(src, dst, depth, seen, budget) {
+  for (const key of Object.getOwnPropertyNames(src)) {
+    if (isForbiddenKey(key)) continue;
+    if (!Object.prototype.propertyIsEnumerable.call(src, key)) continue;
+    defineSafeProperty(
+      /** @type {any} */ (dst),
+      key,
+      stripForbiddenKeysDeep(/** @type {any} */ (src)[key], depth + 1, seen, budget),
+    );
+  }
+}
+
+/**
  * Reconstructs the `max_depth` path from a memoized clean node whose `depth + height > MAX_NESTING_DEPTH`.
  * @param {object} startNode
  * @param {number} startDepth
- * @param {Map<object, { height: number, deepestKey: string | null }>} cleanMemo
+ * @param {Map<object, { height: number, deepestKey: string | null, deepestChild?: unknown }>} cleanMemo
  * @returns {string[]}
  */
 function reconstructMaxDepthPath(startNode, startDepth, cleanMemo) {
@@ -236,7 +414,7 @@ function reconstructMaxDepthPath(startNode, startDepth, cleanMemo) {
     const entry = cleanMemo.get(cur);
     if (!entry || entry.deepestKey === null) break;
     path.push(entry.deepestKey);
-    cur = /** @type {any} */ (cur)[entry.deepestKey];
+    cur = entry.deepestChild !== undefined ? entry.deepestChild : /** @type {any} */ (cur)[entry.deepestKey];
     curDepth += 1;
   }
   return path;
@@ -248,7 +426,7 @@ function reconstructMaxDepthPath(startNode, startDepth, cleanMemo) {
  * @param {unknown} value
  * @param {Map<unknown, number>} activeDepths
  * @param {number} depth
- * @param {Map<object, { height: number, deepestKey: string | null }>} cleanMemo
+ * @param {Map<object, { height: number, deepestKey: string | null, deepestChild?: unknown }>} cleanMemo
  * @param {{ nodes: number }} budget
  * @returns {{ issue: { kind: 'forbidden_key' | 'max_depth' | 'max_complexity', path: string[] } | null, height: number, lowlink: number }}
  */
@@ -279,7 +457,7 @@ function scanNestedForbiddenKey(value, activeDepths, depth, cleanMemo, budget) {
     return { issue: { kind: 'max_complexity', path: [] }, height: 0, lowlink: Infinity };
   }
 
-  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+  if (ArrayBuffer.isView(value) || isArrayBuffer(value) || isSharedArrayBuffer(value)) {
     for (const fk of FORBIDDEN_KEYS) {
       if (hasOwn(value, fk)) {
         return { issue: { kind: 'forbidden_key', path: [fk] }, height: 0, lowlink: Infinity };
@@ -293,6 +471,8 @@ function scanNestedForbiddenKey(value, activeDepths, depth, cleanMemo, budget) {
   let maxHeight = 0;
   /** @type {string | null} */
   let deepestKey = null;
+  /** @type {unknown} */
+  let deepestChild;
   let minLowlink = Infinity;
   try {
     if (Array.isArray(value)) {
@@ -301,11 +481,14 @@ function scanNestedForbiddenKey(value, activeDepths, depth, cleanMemo, budget) {
           return { issue: { kind: 'forbidden_key', path: [fk] }, height: 0, lowlink: Infinity };
         }
       }
-      for (let i = 0; i < value.length; i++) {
-        const sub = scanNestedForbiddenKey(value[i], activeDepths, depth + 1, cleanMemo, budget);
+      const arrKeys = Object.keys(value);
+      for (let i = 0; i < arrKeys.length; i++) {
+        const k = arrKeys[i];
+        const elemVal = /** @type {any} */ (value)[k];
+        const sub = scanNestedForbiddenKey(elemVal, activeDepths, depth + 1, cleanMemo, budget);
         if (sub.issue) {
           return {
-            issue: { kind: sub.issue.kind, path: [String(i), ...sub.issue.path] },
+            issue: { kind: sub.issue.kind, path: [k, ...sub.issue.path] },
             height: maxHeight,
             lowlink: minLowlink,
           };
@@ -314,15 +497,123 @@ function scanNestedForbiddenKey(value, activeDepths, depth, cleanMemo, budget) {
         const childH = sub.height + 1;
         if (childH > maxHeight) {
           maxHeight = childH;
-          deepestKey = String(i);
+          deepestKey = k;
+          deepestChild = elemVal;
         }
+      }
+    } else if (isMap(value)) {
+      for (const fk of FORBIDDEN_KEYS) {
+        if (hasOwn(value, fk)) {
+          return { issue: { kind: 'forbidden_key', path: [fk] }, height: 0, lowlink: Infinity };
+        }
+      }
+      for (const ownKey of Object.getOwnPropertyNames(value)) {
+        if (isForbiddenKey(ownKey)) {
+          return { issue: { kind: 'forbidden_key', path: [ownKey] }, height: 0, lowlink: Infinity };
+        }
+        const ownVal = /** @type {any} */ (value)[ownKey];
+        const sub = scanNestedForbiddenKey(ownVal, activeDepths, depth + 1, cleanMemo, budget);
+        if (sub.issue) {
+          return {
+            issue: { kind: sub.issue.kind, path: [ownKey, ...sub.issue.path] },
+            height: maxHeight,
+            lowlink: minLowlink,
+          };
+        }
+        if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+        const childH = sub.height + 1;
+        if (childH > maxHeight) {
+          maxHeight = childH;
+          deepestKey = ownKey;
+          deepestChild = ownVal;
+        }
+      }
+      let idx = 0;
+      for (const [k, v] of Map.prototype.entries.call(value)) {
+        const seg = String(idx);
+        const subK = scanNestedForbiddenKey(k, activeDepths, depth + 1, cleanMemo, budget);
+        if (subK.issue) {
+          return {
+            issue: { kind: subK.issue.kind, path: [seg, ...subK.issue.path] },
+            height: maxHeight,
+            lowlink: minLowlink,
+          };
+        }
+        if (subK.lowlink < minLowlink) minLowlink = subK.lowlink;
+        if (subK.height + 1 > maxHeight) {
+          maxHeight = subK.height + 1;
+          deepestKey = seg;
+          deepestChild = k;
+        }
+        const subV = scanNestedForbiddenKey(v, activeDepths, depth + 1, cleanMemo, budget);
+        if (subV.issue) {
+          return {
+            issue: { kind: subV.issue.kind, path: [seg, ...subV.issue.path] },
+            height: maxHeight,
+            lowlink: minLowlink,
+          };
+        }
+        if (subV.lowlink < minLowlink) minLowlink = subV.lowlink;
+        if (subV.height + 1 > maxHeight) {
+          maxHeight = subV.height + 1;
+          deepestKey = seg;
+          deepestChild = v;
+        }
+        idx += 1;
+      }
+    } else if (isSet(value)) {
+      for (const fk of FORBIDDEN_KEYS) {
+        if (hasOwn(value, fk)) {
+          return { issue: { kind: 'forbidden_key', path: [fk] }, height: 0, lowlink: Infinity };
+        }
+      }
+      for (const ownKey of Object.getOwnPropertyNames(value)) {
+        if (isForbiddenKey(ownKey)) {
+          return { issue: { kind: 'forbidden_key', path: [ownKey] }, height: 0, lowlink: Infinity };
+        }
+        const ownVal = /** @type {any} */ (value)[ownKey];
+        const sub = scanNestedForbiddenKey(ownVal, activeDepths, depth + 1, cleanMemo, budget);
+        if (sub.issue) {
+          return {
+            issue: { kind: sub.issue.kind, path: [ownKey, ...sub.issue.path] },
+            height: maxHeight,
+            lowlink: minLowlink,
+          };
+        }
+        if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+        const childH = sub.height + 1;
+        if (childH > maxHeight) {
+          maxHeight = childH;
+          deepestKey = ownKey;
+          deepestChild = ownVal;
+        }
+      }
+      let idx = 0;
+      for (const entryVal of Set.prototype.values.call(value)) {
+        const seg = String(idx);
+        const sub = scanNestedForbiddenKey(entryVal, activeDepths, depth + 1, cleanMemo, budget);
+        if (sub.issue) {
+          return {
+            issue: { kind: sub.issue.kind, path: [seg, ...sub.issue.path] },
+            height: maxHeight,
+            lowlink: minLowlink,
+          };
+        }
+        if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+        if (sub.height + 1 > maxHeight) {
+          maxHeight = sub.height + 1;
+          deepestKey = seg;
+          deepestChild = entryVal;
+        }
+        idx += 1;
       }
     } else {
       for (const key of Object.getOwnPropertyNames(value)) {
         if (isForbiddenKey(key)) {
           return { issue: { kind: 'forbidden_key', path: [key] }, height: 0, lowlink: Infinity };
         }
-        const sub = scanNestedForbiddenKey(/** @type {any} */ (value)[key], activeDepths, depth + 1, cleanMemo, budget);
+        const propVal = /** @type {any} */ (value)[key];
+        const sub = scanNestedForbiddenKey(propVal, activeDepths, depth + 1, cleanMemo, budget);
         if (sub.issue) {
           return {
             issue: { kind: sub.issue.kind, path: [key, ...sub.issue.path] },
@@ -335,11 +626,12 @@ function scanNestedForbiddenKey(value, activeDepths, depth, cleanMemo, budget) {
         if (childH > maxHeight) {
           maxHeight = childH;
           deepestKey = key;
+          deepestChild = propVal;
         }
       }
     }
     if (minLowlink >= depth) {
-      cleanMemo.set(value, { height: maxHeight, deepestKey });
+      cleanMemo.set(value, { height: maxHeight, deepestKey, deepestChild });
     }
     return { issue: null, height: maxHeight, lowlink: minLowlink };
   } finally {
@@ -353,7 +645,7 @@ function scanNestedForbiddenKey(value, activeDepths, depth, cleanMemo, budget) {
  * @param {unknown} value
  * @param {Map<unknown, number>} [activeDepths]
  * @param {number} [depth]
- * @param {Map<object, { height: number, deepestKey: string | null }>} [cleanMemo]
+ * @param {Map<object, { height: number, deepestKey: string | null, deepestChild?: unknown }>} [cleanMemo]
  * @param {{ nodes: number }} [budget]
  * @returns {{ kind: 'forbidden_key' | 'max_depth' | 'max_complexity', path: string[] } | null}
  */
@@ -368,14 +660,17 @@ function findNestedForbiddenKey(
 }
 
 /**
- * Deeply clones plain objects/arrays (preserving prototypes on class instances) while
- * stripping all own forbidden prototype-pollution keys (`__proto__`, `constructor`, `prototype`).
+ * Deeply clones plain objects/arrays/Maps/Sets (preserving native internal slots on built-ins
+ * and prototypes on class instances) while stripping all own forbidden prototype-pollution keys
+ * (`__proto__`, `constructor`, `prototype`). Bounds total visited graph nodes against
+ * `MAX_GRAPH_NODES` and preserves sparse arrays without materializing `0..length` dense slots.
  * @param {unknown} value
  * @param {number} [depth=0]
  * @param {Map<object, unknown>} [seen]
+ * @param {{ nodes: number }} [budget]
  * @returns {unknown}
  */
-function stripForbiddenKeysDeep(value, depth = 0, seen = new Map()) {
+function stripForbiddenKeysDeep(value, depth = 0, seen = new Map(), budget = { nodes: 0 }) {
   if (value === null || typeof value !== 'object') return value;
   if (depth > MAX_NESTING_DEPTH) {
     throw new SchemaValidationError([
@@ -387,29 +682,204 @@ function stripForbiddenKeysDeep(value, depth = 0, seen = new Map()) {
     ]);
   }
   if (seen.has(value)) return seen.get(value);
-  if (
-    value instanceof Date ||
-    value instanceof RegExp ||
-    value instanceof Map ||
-    value instanceof Set ||
-    value instanceof WeakMap ||
-    value instanceof WeakSet ||
-    value instanceof Error ||
-    value instanceof Promise ||
-    ArrayBuffer.isView(value) ||
-    value instanceof ArrayBuffer
-  ) {
-    return value;
+  if (++budget.nodes > MAX_GRAPH_NODES) {
+    throw new SchemaValidationError([
+      {
+        path: [],
+        code: 'max_complexity',
+        message: `Maximum DTO graph traversal node limit (${MAX_GRAPH_NODES}) exceeded`,
+      },
+    ]);
   }
-  if (typeof URL !== 'undefined' && value instanceof URL) return value;
-  if (typeof URLSearchParams !== 'undefined' && value instanceof URLSearchParams) return value;
+
+  // Always recursively clone Map/Set so forbidden keys on the container or inside keys/values/entries are stripped
+  if (isMap(value)) {
+    const outMap = new Map();
+    seen.set(value, outMap);
+    for (const [k, v] of Map.prototype.entries.call(value)) {
+      outMap.set(
+        stripForbiddenKeysDeep(k, depth + 1, seen, budget),
+        stripForbiddenKeysDeep(v, depth + 1, seen, budget),
+      );
+    }
+    copySafeOwnEnumerableProps(value, outMap, depth, seen, budget);
+    return outMap;
+  }
+  if (isSet(value)) {
+    const outSet = new Set();
+    seen.set(value, outSet);
+    for (const entryVal of Set.prototype.values.call(value)) {
+      outSet.add(stripForbiddenKeysDeep(entryVal, depth + 1, seen, budget));
+    }
+    copySafeOwnEnumerableProps(value, outSet, depth, seen, budget);
+    return outSet;
+  }
+
+  const hasOwnForbidden =
+    hasOwn(value, '__proto__') || hasOwn(value, 'constructor') || hasOwn(value, 'prototype');
+
+  // Binary views & buffers: O(1) fast-path when clean; native copy preserving internal slots when poisoned
+  if (ArrayBuffer.isView(value)) {
+    if (!hasOwnForbidden) return value;
+    const outView = cloneNativeBinaryView(value);
+    seen.set(value, outView);
+    return outView;
+  }
+  if (isArrayBuffer(value)) {
+    if (!hasOwnForbidden) return value;
+    const outAb = ArrayBuffer.prototype.slice.call(value, 0);
+    seen.set(value, outAb);
+    return outAb;
+  }
+  if (isSharedArrayBuffer(value)) {
+    if (!hasOwnForbidden) return value;
+    const sabLen =
+      typeof SHARED_ARRAYBUFFER_BYTELENGTH_GET === 'function'
+        ? SHARED_ARRAYBUFFER_BYTELENGTH_GET.call(value)
+        : /** @type {SharedArrayBuffer} */ (value).byteLength;
+    const outSab = new SharedArrayBuffer(sabLen);
+    new Uint8Array(outSab).set(new Uint8Array(/** @type {SharedArrayBuffer} */ (value)));
+    seen.set(value, outSab);
+    return outSab;
+  }
+
+  if (isDate(value)) {
+    if (!hasOwnForbidden && Object.keys(value).length === 0) return value;
+    const outDate = new Date(getDateTime(value));
+    seen.set(value, outDate);
+    copySafeOwnEnumerableProps(value, outDate, depth, seen, budget);
+    return outDate;
+  }
+  if (isRegExp(value)) {
+    if (!hasOwnForbidden && Object.keys(value).length === 0) return value;
+    const source = typeof REGEXP_SOURCE_GET === 'function' ? REGEXP_SOURCE_GET.call(value) : value.source;
+    const flags = typeof REGEXP_FLAGS_GET === 'function' ? REGEXP_FLAGS_GET.call(value) : value.flags;
+    const outRe = new RegExp(source, flags);
+    if (typeof value.lastIndex === 'number') outRe.lastIndex = value.lastIndex;
+    seen.set(value, outRe);
+    copySafeOwnEnumerableProps(value, outRe, depth, seen, budget);
+    return outRe;
+  }
+  if (isUrlObject(value)) {
+    if (!hasOwnForbidden && Object.keys(value).length === 0) return value;
+    const href = typeof URL_HREF_GET === 'function' ? URL_HREF_GET.call(value) : value.href;
+    const outUrl = new URL(href);
+    seen.set(value, outUrl);
+    copySafeOwnEnumerableProps(value, outUrl, depth, seen, budget);
+    return outUrl;
+  }
+  if (isUrlSearchParamsObject(value)) {
+    if (!hasOwnForbidden && Object.keys(value).length === 0) return value;
+    const outParams = new URLSearchParams(URLSearchParams.prototype.toString.call(value));
+    seen.set(value, outParams);
+    copySafeOwnEnumerableProps(value, outParams, depth, seen, budget);
+    return outParams;
+  }
+  if (isError(value)) {
+    if (!hasOwnForbidden && !hasOwn(value, 'cause') && Object.keys(value).length === 0) return value;
+    const message = typeof /** @type {any} */ (value).message === 'string' ? /** @type {any} */ (value).message : '';
+    /** @type {Error} */
+    let outErr;
+    if (typeof AggregateError === 'function' && value instanceof AggregateError) {
+      outErr = new AggregateError([], message);
+      seen.set(value, outErr);
+      if (Array.isArray(/** @type {any} */ (value).errors)) {
+        /** @type {any} */ (outErr).errors = /** @type {any} */ (value).errors.map((e) =>
+          stripForbiddenKeysDeep(e, depth + 1, seen, budget),
+        );
+      }
+    } else {
+      const ErrCtor =
+        value instanceof TypeError
+          ? TypeError
+          : value instanceof RangeError
+            ? RangeError
+            : value instanceof SyntaxError
+              ? SyntaxError
+              : value instanceof ReferenceError
+                ? ReferenceError
+                : value instanceof URIError
+                  ? URIError
+                  : value instanceof EvalError
+                    ? EvalError
+                    : Error;
+      outErr = new ErrCtor(message);
+      seen.set(value, outErr);
+    }
+    if (hasOwn(value, 'name') && typeof /** @type {any} */ (value).name === 'string') {
+      Object.defineProperty(outErr, 'name', {
+        value: /** @type {any} */ (value).name,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    if (hasOwn(value, 'stack') && typeof /** @type {any} */ (value).stack === 'string') {
+      Object.defineProperty(outErr, 'stack', {
+        value: /** @type {any} */ (value).stack,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    if (hasOwn(value, 'cause')) {
+      Object.defineProperty(outErr, 'cause', {
+        value: stripForbiddenKeysDeep(/** @type {any} */ (value).cause, depth + 1, seen, budget),
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    copySafeOwnEnumerableProps(value, outErr, depth, seen, budget);
+    return outErr;
+  }
+  if (isTemporalObject(value)) {
+    if (!hasOwnForbidden && Object.keys(value).length === 0) return value;
+    const temporal = /** @type {Record<string, any>} */ (globalThis).Temporal;
+    const tag = Object.prototype.toString.call(value);
+    const typeName = tag.slice('[object Temporal.'.length, -1);
+    const ctor = temporal?.[typeName];
+    if (typeof ctor?.from === 'function') {
+      const outTemporal = ctor.from(value);
+      seen.set(value, outTemporal);
+      copySafeOwnEnumerableProps(value, outTemporal, depth, seen, budget);
+      return outTemporal;
+    }
+    throw new SchemaValidationError([
+      {
+        path: [],
+        code: 'forbidden_key',
+        message: 'Forbidden property key is not allowed on Temporal object',
+      },
+    ]);
+  }
+  if (value instanceof WeakMap || value instanceof WeakSet || value instanceof Promise) {
+    if (!hasOwnForbidden && Object.keys(value).length === 0) return value;
+    throw new SchemaValidationError([
+      {
+        path: [],
+        code: 'forbidden_key',
+        message: 'Forbidden property key is not allowed on non-cloneable built-in object',
+      },
+    ]);
+  }
 
   if (Array.isArray(value)) {
     /** @type {unknown[]} */
     const out = [];
     seen.set(value, out);
-    for (let i = 0; i < value.length; i++) {
-      out.push(stripForbiddenKeysDeep(value[i], depth + 1, seen));
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (isForbiddenKey(key)) continue;
+      defineSafeProperty(
+        /** @type {any} */ (out),
+        key,
+        stripForbiddenKeysDeep(/** @type {any} */ (value)[key], depth + 1, seen, budget),
+      );
+    }
+    if (out.length < value.length) {
+      out.length = value.length;
     }
     return out;
   }
@@ -418,11 +888,7 @@ function stripForbiddenKeysDeep(value, depth = 0, seen = new Map()) {
   /** @type {Record<string, unknown>} */
   const out = proto === Object.prototype ? {} : Object.create(proto);
   seen.set(value, out);
-  for (const key of Object.getOwnPropertyNames(value)) {
-    if (isForbiddenKey(key)) continue;
-    if (!Object.prototype.propertyIsEnumerable.call(value, key)) continue;
-    defineSafeProperty(out, key, stripForbiddenKeysDeep(/** @type {any} */ (value)[key], depth + 1, seen));
-  }
+  copySafeOwnEnumerableProps(value, out, depth, seen, budget);
   return out;
 }
 
@@ -441,7 +907,7 @@ function extractEnumValues(enumOrValues) {
     for (const key of Object.keys(obj)) {
       const val = obj[key];
       // Skip TypeScript numeric enum reverse mappings (where obj[String(obj[k])] === k)
-      if (typeof val === 'string' && typeof obj[val] === 'number' && String(obj[val]) === key) {
+      if (typeof val === 'string' && hasOwn(obj, val) && typeof obj[val] === 'number' && String(obj[val]) === key) {
         continue;
       }
       out.push(val);
@@ -467,68 +933,15 @@ function isValidEmail(val) {
   return EMAIL_RE.test(val);
 }
 
-const URL_UNSAFE_CHARS_RE = /[\s\x00-\x1f\x7f]/;
-const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
-const HOST_PORT_RE = /^(?:localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+):\d+(?:[/?#]|$)/i;
-const URL_TLD_RE = /^(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$/i;
-
 /**
- * Safe URL validator defaulting to `http:` / `https:` (blocking `javascript:`, `data:`, `file:`).
+ * Safe URL validator defaulting to `http:` / `https:` (blocking `javascript:`, `data:`, `file:`,
+ * missing-`//` special schemes, and backslash authority parser differentials).
  * @param {string} val
  * @param {{ protocols?: readonly string[], require_tld?: boolean, require_protocol?: boolean }} [opts]
  * @returns {boolean}
  */
 function isValidSafeUrl(val, opts = {}) {
-  if (typeof val !== 'string' || val.length === 0 || URL_UNSAFE_CHARS_RE.test(val)) {
-    return false;
-  }
-  const allowedProtocols = Array.isArray(opts.protocols) && opts.protocols.length > 0
-    ? opts.protocols.map((p) => {
-        const lower = String(p).toLowerCase();
-        return lower.endsWith(':') ? lower : `${lower}:`;
-      })
-    : ['http:', 'https:'];
-
-  const hasExplicitScheme = URL_SCHEME_RE.test(val) && !HOST_PORT_RE.test(val);
-  let candidate = val;
-  if (!hasExplicitScheme) {
-    if (opts.require_protocol !== false) {
-      return false;
-    }
-    if (val.startsWith('/') || val.startsWith('\\')) {
-      return false;
-    }
-    candidate = 'http://' + val;
-  }
-
-  let parsed;
-  try {
-    parsed = new URL(candidate);
-  } catch {
-    return false;
-  }
-  const proto = parsed.protocol.toLowerCase();
-  if (!allowedProtocols.includes(proto)) {
-    return false;
-  }
-  if ((proto === 'http:' || proto === 'https:') && !parsed.hostname) {
-    return false;
-  }
-  if (opts.require_tld === true) {
-    if (parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')) {
-      return false;
-    }
-    const host = parsed.hostname.endsWith('.') ? parsed.hostname.slice(0, -1) : parsed.hostname;
-    const parts = host.split('.');
-    if (
-      parts.length < 2 ||
-      parts.some((p) => p.length === 0) ||
-      !URL_TLD_RE.test(parts[parts.length - 1])
-    ) {
-      return false;
-    }
-  }
-  return true;
+  return isValidUrl(val, opts);
 }
 
 /**
@@ -1083,7 +1496,7 @@ export const IsDate = makeDualPropertyDecorator((target, propertyKey, opts) => {
     each: Boolean(opts.each),
     groups: opts.groups ?? null,
     always: opts.always,
-    validate: (v) => v instanceof Date && !Number.isNaN(v.getTime()),
+    validate: (v) => isDate(v) && !Number.isNaN(getDateTime(v)),
     defaultMessage: (p) => `${p} must be a valid Date instance`,
   });
 });
@@ -1164,6 +1577,9 @@ export const IsNotEmpty = makeDualPropertyDecorator((target, propertyKey, opts) 
  * @param {ValidationDecoratorOptions} [opts={}]
  */
 export function MinLength(min, opts = {}) {
+  if (typeof min !== 'number' || !Number.isFinite(min) || min < 0) {
+    throw new RangeError('@MinLength() requires a non-negative finite number');
+  }
   return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
     addRule(target, propertyKey, {
       name: 'minLength',
@@ -1185,6 +1601,9 @@ export function MinLength(min, opts = {}) {
  * @param {ValidationDecoratorOptions} [opts={}]
  */
 export function MaxLength(max, opts = {}) {
+  if (typeof max !== 'number' || !Number.isFinite(max) || max < 0) {
+    throw new RangeError('@MaxLength() requires a non-negative finite number');
+  }
   return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
     addRule(target, propertyKey, {
       name: 'maxLength',
@@ -1207,7 +1626,13 @@ export function MaxLength(max, opts = {}) {
  * @param {ValidationDecoratorOptions} [maybeOpts]
  */
 export function Length(min, maxOrOpts, maybeOpts) {
+  if (typeof min !== 'number' || !Number.isFinite(min) || min < 0) {
+    throw new RangeError('@Length() min requires a non-negative finite number');
+  }
   const max = typeof maxOrOpts === 'number' ? maxOrOpts : undefined;
+  if (max !== undefined && (!Number.isFinite(max) || max < 0 || max < min)) {
+    throw new RangeError('@Length() max must be a finite number greater than or equal to min');
+  }
   const opts = typeof maxOrOpts === 'object' && maxOrOpts !== null ? maxOrOpts : (maybeOpts || {});
   return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
     addRule(target, propertyKey, {
@@ -1394,6 +1819,9 @@ export function IsIn(values, opts = {}) {
  * @param {ValidationDecoratorOptions} [opts={}]
  */
 export function Min(min, opts = {}) {
+  if (typeof min !== 'number' || Number.isNaN(min)) {
+    throw new RangeError('@Min() requires a non-NaN number');
+  }
   return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
     addRule(target, propertyKey, {
       name: 'min',
@@ -1415,6 +1843,9 @@ export function Min(min, opts = {}) {
  * @param {ValidationDecoratorOptions} [opts={}]
  */
 export function Max(max, opts = {}) {
+  if (typeof max !== 'number' || Number.isNaN(max)) {
+    throw new RangeError('@Max() requires a non-NaN number');
+  }
   return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
     addRule(target, propertyKey, {
       name: 'max',
@@ -1466,6 +1897,9 @@ export const IsNegative = makeDualPropertyDecorator((target, propertyKey, opts) 
  * @param {ValidationDecoratorOptions} [opts={}]
  */
 export function ArrayMinSize(min, opts = {}) {
+  if (typeof min !== 'number' || !Number.isFinite(min) || min < 0) {
+    throw new RangeError('@ArrayMinSize() requires a non-negative finite number');
+  }
   return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
     addRule(target, propertyKey, {
       name: 'arrayMinSize',
@@ -1487,6 +1921,9 @@ export function ArrayMinSize(min, opts = {}) {
  * @param {ValidationDecoratorOptions} [opts={}]
  */
 export function ArrayMaxSize(max, opts = {}) {
+  if (typeof max !== 'number' || !Number.isFinite(max) || max < 0) {
+    throw new RangeError('@ArrayMaxSize() requires a non-negative finite number');
+  }
   return (/** @type {any} */ target, /** @type {string | symbol} */ propertyKey) => {
     addRule(target, propertyKey, {
       name: 'arrayMaxSize',
@@ -1618,7 +2055,7 @@ export const ToDate = makeDualPropertyDecorator((target, propertyKey, opts) => {
   const trOpts = /** @type {any} */ (opts);
   addTransform(target, propertyKey, {
     fn: ({ value }) => {
-      if (value === undefined || value === null || value instanceof Date) return value;
+      if (value === undefined || value === null || isDate(value)) return value;
       if (typeof value === 'string') {
         if (value.trim().length === 0) return value;
         const d = new Date(value);
@@ -1790,7 +2227,7 @@ function convertWithTypeCtor(TypeCtor, val, opts, depth, path) {
     return val;
   }
   if (TypeCtor === Date) {
-    if (val instanceof Date) return val;
+    if (isDate(val)) return val;
     if (typeof val === 'string' && val.trim().length > 0) {
       const d = new Date(val);
       return Number.isNaN(d.getTime()) ? val : d;
@@ -1823,6 +2260,7 @@ function convertWithTypeCtor(TypeCtor, val, opts, depth, path) {
       hydratedInstances: opts.hydratedInstances,
       _forbiddenCleanMemo: opts._forbiddenCleanMemo,
       _forbiddenScanBudget: opts._forbiddenScanBudget,
+      _forbiddenStripBudget: opts._forbiddenStripBudget,
       _budget: budget,
     };
     return plainToInstanceInternal(TypeCtor, val, childOpts, depth + 1, path);
@@ -1873,16 +2311,19 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
 
   const forbiddenCleanMemo = opts._forbiddenCleanMemo ?? new Map();
   const forbiddenScanBudget = opts._forbiddenScanBudget ?? { nodes: 0 };
+  const forbiddenStripBudget = opts._forbiddenStripBudget ?? { nodes: 0 };
   const effectiveOpts =
     opts._budget === budget &&
     opts._forbiddenCleanMemo === forbiddenCleanMemo &&
-    opts._forbiddenScanBudget === forbiddenScanBudget
+    opts._forbiddenScanBudget === forbiddenScanBudget &&
+    opts._forbiddenStripBudget === forbiddenStripBudget
       ? opts
       : {
           ...opts,
           _budget: budget,
           _forbiddenCleanMemo: forbiddenCleanMemo,
           _forbiddenScanBudget: forbiddenScanBudget,
+          _forbiddenStripBudget: forbiddenStripBudget,
         };
 
   const whitelist = Boolean(opts.whitelist || opts.forbidNonWhitelisted);
@@ -1975,7 +2416,7 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
             message: `Forbidden property key "${badKey}" is not allowed`,
           });
         } else {
-          rawVal = stripForbiddenKeysDeep(rawVal, depth + 1);
+          rawVal = stripForbiddenKeysDeep(rawVal, depth + 1, new Map(), forbiddenStripBudget);
         }
       }
     }
@@ -2005,7 +2446,11 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
     }
   } else if (!whitelist && !excludeClassForClass) {
     for (const key of Object.keys(safePlain)) {
-      if (!allowedKeys.has(key) && !excludedKeys.has(key)) {
+      if (
+        !allowedKeys.has(key) &&
+        !excludedKeys.has(key) &&
+        !isPrototypeMethodOrReadonlyGetter(instance, key)
+      ) {
         defineSafeProperty(/** @type {any} */ (instance), key, safePlain[key]);
       }
     }
@@ -2036,15 +2481,34 @@ function plainToInstanceInternal(DtoClass, plain, opts, depth, path = []) {
 
     // Apply @Type(() => Target) recursion / primitive coercion
     if (pm.typeFn && val !== undefined && val !== null) {
-      const TypeCtor = pm.typeFn();
-      val = convertWithTypeCtor(TypeCtor, val, effectiveOpts, depth, path.concat(propName));
+      const skipOversized =
+        opts.skipOversizedArrayHydration &&
+        Array.isArray(val) &&
+        pm.transforms.length === 0 &&
+        pm.rules.some(
+          (r) =>
+            r.kind === 'arrayMaxSize' &&
+            matchesGroups(r.groups, r.always, activeGroups) &&
+            val.length > r.meta.max,
+        );
+      if (!skipOversized) {
+        const TypeCtor = pm.typeFn();
+        val = convertWithTypeCtor(TypeCtor, val, effectiveOpts, depth, path.concat(propName));
+      }
     }
 
     // Apply @Transform / @Trim / @ToLowerCase / @ToNumber / @ToBoolean / @ToDate
     for (const tr of pm.transforms) {
       if (tr.toPlainOnly && !tr.toClassOnly) continue;
       if (!matchesGroups(tr.groups, false, activeGroups)) continue;
+      const prevVal = val;
       val = tr.fn({ value: val, obj: safePlain, key: propName });
+      if (isThenable(val) && val !== prevVal) {
+        Promise.resolve(val).catch(() => {});
+        throw new TypeError(
+          '@Transform() callbacks must be synchronous: the callback returned a Promise.',
+        );
+      }
     }
 
     if (val !== undefined || sourceKey !== null || hasOwn(/** @type {any} */ (instance), propName)) {
@@ -2111,10 +2575,21 @@ function instanceToPlainInternal(value, options, activeAncestors, depth, budget)
   if (activeAncestors.has(value)) {
     return activeAncestors.get(value);
   }
-  if (value instanceof Date) {
-    return new Date(value.getTime());
+  if (isDate(value)) {
+    return new Date(getDateTime(value));
   }
-  if (ArrayBuffer.isView(value) || value instanceof RegExp || value instanceof Map || value instanceof Set) {
+  const proto = Object.getPrototypeOf(value);
+  const ctor = proto ? proto.constructor : undefined;
+  const hasMeta = typeof ctor === 'function' && isDtoClass(ctor);
+  if (
+    ArrayBuffer.isView(value) ||
+    isArrayBuffer(value) ||
+    isSharedArrayBuffer(value) ||
+    isRegExp(value) ||
+    isMap(value) ||
+    isSet(value) ||
+    (!hasMeta && isTemporalObject(value))
+  ) {
     return value;
   }
 
@@ -2143,9 +2618,6 @@ function instanceToPlainInternal(value, options, activeAncestors, depth, budget)
     }
   }
 
-  const proto = Object.getPrototypeOf(value);
-  const ctor = proto ? proto.constructor : undefined;
-  const hasMeta = typeof ctor === 'function' && isDtoClass(ctor);
   const resolved = hasMeta ? getResolvedClassMeta(ctor) : null;
   const excludeClassForPlain = Boolean(
     resolved?.excludeClass && (!resolved.excludeClassToClassOnly || resolved.excludeClassToPlainOnly),
@@ -2188,7 +2660,14 @@ function instanceToPlainInternal(value, options, activeAncestors, depth, budget)
         for (const tr of pm.transforms) {
           if (tr.toClassOnly && !tr.toPlainOnly) continue;
           if (!matchesGroups(tr.groups, false, activeGroups)) continue;
+          const prevFieldVal = fieldVal;
           fieldVal = tr.fn({ value: fieldVal, obj: /** @type {any} */ (value), key });
+          if (isThenable(fieldVal) && fieldVal !== prevFieldVal) {
+            Promise.resolve(fieldVal).catch(() => {});
+            throw new TypeError(
+              '@Transform() callbacks must be synchronous: the callback returned a Promise.',
+            );
+          }
         }
       }
 
@@ -2240,7 +2719,7 @@ export class ClassValidationError {
  * @returns {{
  *   activeDepths: Map<unknown, number>,
  *   activePlainDepths: Map<Function, Map<object, number>>,
- *   forbiddenCleanMemo: Map<object, { height: number, deepestKey: string | null }>,
+ *   forbiddenCleanMemo: Map<object, { height: number, deepestKey: string | null, deepestChild?: unknown }>,
  *   validatedCleanMemo: Map<object, { height: number }>,
  *   validatedHydratedCleanMemo: Map<object, { height: number }>,
  *   hydratedPlainCleanMemo: Map<Function, Map<object, { height: number }>>,
@@ -2325,7 +2804,7 @@ function collectNestedForbiddenErrorsWithMeta(value, state, depth) {
 
   /** @type {ClassValidationError[]} */
   const found = [];
-  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+  if (ArrayBuffer.isView(value) || isArrayBuffer(value) || isSharedArrayBuffer(value)) {
     for (const fk of FORBIDDEN_KEYS) {
       if (hasOwn(value, fk)) {
         found.push(
@@ -2348,6 +2827,8 @@ function collectNestedForbiddenErrorsWithMeta(value, state, depth) {
   let maxHeight = 0;
   /** @type {string | null} */
   let deepestKey = null;
+  /** @type {unknown} */
+  let deepestChild;
   let minLowlink = Infinity;
   try {
     if (Array.isArray(value)) {
@@ -2363,24 +2844,168 @@ function collectNestedForbiddenErrorsWithMeta(value, state, depth) {
           );
         }
       }
-      for (let i = 0; i < value.length; i++) {
-        const sub = collectNestedForbiddenErrorsWithMeta(value[i], state, depth + 1);
+      const arrKeys = Object.keys(value);
+      for (let i = 0; i < arrKeys.length; i++) {
+        const k = arrKeys[i];
+        const elemVal = /** @type {any} */ (value)[k];
+        const sub = collectNestedForbiddenErrorsWithMeta(elemVal, state, depth + 1);
         if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
         const childH = sub.height + 1;
         if (childH > maxHeight) {
           maxHeight = childH;
-          deepestKey = String(i);
+          deepestKey = k;
+          deepestChild = elemVal;
         }
         if (sub.errors.length > 0) {
           found.push(
             new ClassValidationError({
               target: value,
-              property: String(i),
-              value: value[i],
+              property: k,
+              value: elemVal,
               children: sub.errors,
             }),
           );
           if (state.budget.count > state.budget.limit) break;
+        }
+      }
+    } else if (isMap(value)) {
+      for (const fk of FORBIDDEN_KEYS) {
+        if (hasOwn(value, fk)) {
+          found.push(
+            new ClassValidationError({
+              target: value,
+              property: fk,
+              value: /** @type {any} */ (value)[fk],
+              constraints: { forbidden_key: `Forbidden property key "${fk}" is not allowed` },
+            }),
+          );
+        }
+      }
+      for (const ownKey of Object.keys(value)) {
+        if (isForbiddenKey(ownKey)) continue;
+        const ownVal = /** @type {any} */ (value)[ownKey];
+        const sub = collectNestedForbiddenErrorsWithMeta(ownVal, state, depth + 1);
+        if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+        const childH = sub.height + 1;
+        if (childH > maxHeight) {
+          maxHeight = childH;
+          deepestKey = ownKey;
+          deepestChild = ownVal;
+        }
+        if (sub.errors.length > 0) {
+          found.push(
+            new ClassValidationError({
+              target: value,
+              property: ownKey,
+              value: ownVal,
+              children: sub.errors,
+            }),
+          );
+          if (state.budget.count > state.budget.limit) break;
+        }
+      }
+      if (state.budget.count <= state.budget.limit) {
+        let idx = 0;
+        for (const [k, v] of Map.prototype.entries.call(value)) {
+          const seg = String(idx);
+          const subK = collectNestedForbiddenErrorsWithMeta(k, state, depth + 1);
+          if (subK.lowlink < minLowlink) minLowlink = subK.lowlink;
+          if (subK.height + 1 > maxHeight) {
+            maxHeight = subK.height + 1;
+            deepestKey = seg;
+            deepestChild = k;
+          }
+          if (subK.errors.length > 0) {
+            found.push(
+              new ClassValidationError({
+                target: value,
+                property: seg,
+                value: k,
+                children: subK.errors,
+              }),
+            );
+            if (state.budget.count > state.budget.limit) break;
+          }
+          const subV = collectNestedForbiddenErrorsWithMeta(v, state, depth + 1);
+          if (subV.lowlink < minLowlink) minLowlink = subV.lowlink;
+          if (subV.height + 1 > maxHeight) {
+            maxHeight = subV.height + 1;
+            deepestKey = seg;
+            deepestChild = v;
+          }
+          if (subV.errors.length > 0) {
+            found.push(
+              new ClassValidationError({
+                target: value,
+                property: seg,
+                value: v,
+                children: subV.errors,
+              }),
+            );
+            if (state.budget.count > state.budget.limit) break;
+          }
+          idx += 1;
+        }
+      }
+    } else if (isSet(value)) {
+      for (const fk of FORBIDDEN_KEYS) {
+        if (hasOwn(value, fk)) {
+          found.push(
+            new ClassValidationError({
+              target: value,
+              property: fk,
+              value: /** @type {any} */ (value)[fk],
+              constraints: { forbidden_key: `Forbidden property key "${fk}" is not allowed` },
+            }),
+          );
+        }
+      }
+      for (const ownKey of Object.keys(value)) {
+        if (isForbiddenKey(ownKey)) continue;
+        const ownVal = /** @type {any} */ (value)[ownKey];
+        const sub = collectNestedForbiddenErrorsWithMeta(ownVal, state, depth + 1);
+        if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+        const childH = sub.height + 1;
+        if (childH > maxHeight) {
+          maxHeight = childH;
+          deepestKey = ownKey;
+          deepestChild = ownVal;
+        }
+        if (sub.errors.length > 0) {
+          found.push(
+            new ClassValidationError({
+              target: value,
+              property: ownKey,
+              value: ownVal,
+              children: sub.errors,
+            }),
+          );
+          if (state.budget.count > state.budget.limit) break;
+        }
+      }
+      if (state.budget.count <= state.budget.limit) {
+        let idx = 0;
+        for (const entryVal of Set.prototype.values.call(value)) {
+          const seg = String(idx);
+          const sub = collectNestedForbiddenErrorsWithMeta(entryVal, state, depth + 1);
+          if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+          if (sub.height + 1 > maxHeight) {
+            maxHeight = sub.height + 1;
+            deepestKey = seg;
+            deepestChild = entryVal;
+          }
+          if (sub.errors.length > 0) {
+            found.push(
+              new ClassValidationError({
+                target: value,
+                property: seg,
+                value: entryVal,
+                children: sub.errors,
+              }),
+            );
+            if (state.budget.count > state.budget.limit) break;
+          }
+          idx += 1;
         }
       }
     } else {
@@ -2397,19 +3022,21 @@ function collectNestedForbiddenErrorsWithMeta(value, state, depth) {
           continue;
         }
         if (!Object.prototype.propertyIsEnumerable.call(value, key)) continue;
-        const sub = collectNestedForbiddenErrorsWithMeta(/** @type {any} */ (value)[key], state, depth + 1);
+        const propVal = /** @type {any} */ (value)[key];
+        const sub = collectNestedForbiddenErrorsWithMeta(propVal, state, depth + 1);
         if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
         const childH = sub.height + 1;
         if (childH > maxHeight) {
           maxHeight = childH;
           deepestKey = key;
+          deepestChild = propVal;
         }
         if (sub.errors.length > 0) {
           found.push(
             new ClassValidationError({
               target: value,
               property: key,
-              value: /** @type {any} */ (value)[key],
+              value: propVal,
               children: sub.errors,
             }),
           );
@@ -2418,7 +3045,7 @@ function collectNestedForbiddenErrorsWithMeta(value, state, depth) {
       }
     }
     if (found.length === 0 && minLowlink >= depth) {
-      state.forbiddenCleanMemo.set(value, { height: maxHeight, deepestKey });
+      state.forbiddenCleanMemo.set(value, { height: maxHeight, deepestKey, deepestChild });
     }
     return { errors: found, height: maxHeight, lowlink: minLowlink };
   } finally {
@@ -2830,6 +3457,15 @@ function validateInstanceWithMeta(instance, opts, state, depth) {
       /** @type {ClassValidationError[]} */
       const children = [];
 
+      const exceededArrayMax =
+        Array.isArray(value) &&
+        pm.rules.some(
+          (r) =>
+            r.kind === 'arrayMaxSize' &&
+            matchesGroups(r.groups, r.always, activeGroups) &&
+            value.length > r.meta.max,
+        );
+
       for (const rule of pm.rules) {
         if (!matchesGroups(rule.groups, rule.always, activeGroups)) {
           continue;
@@ -2838,6 +3474,7 @@ function validateInstanceWithMeta(instance, opts, state, depth) {
           continue;
         }
         if (rule.each) {
+          if (exceededArrayMax) continue;
           if (!Array.isArray(value)) {
             constraints[rule.name] = formatRuleMessage(rule, propName, value);
             if (stopAtFirst) break;
@@ -2897,44 +3534,61 @@ function validateInstanceWithMeta(instance, opts, state, depth) {
                 );
               }
             }
-            for (let i = 0; i < value.length; i++) {
-              const elem = value[i];
-              if (!isDtoOrPlainObject(elem)) {
-                let elemForbidden = [];
-                if (elem !== null && typeof elem === 'object') {
-                  const sub = collectNestedForbiddenErrorsWithMeta(elem, state, depth + 1);
-                  if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
-                  if (sub.height + 1 > maxHeight) maxHeight = sub.height + 1;
-                  elemForbidden = sub.errors;
+            if (!exceededArrayMax) {
+              for (let i = 0; i < value.length; i++) {
+                const elem = value[i];
+                if (!isDtoOrPlainObject(elem)) {
+                  state.budget.count += 1;
+                  if (state.budget.count > state.budget.limit) {
+                    children.push(
+                      new ClassValidationError({
+                        target: instance,
+                        property: String(i),
+                        value: elem,
+                        constraints: {
+                          maxComplexity: `Maximum validation node limit (${state.budget.limit}) exceeded`,
+                        },
+                      }),
+                    );
+                    break;
+                  }
+                  let elemForbidden = [];
+                  if (elem !== null && typeof elem === 'object') {
+                    const sub = collectNestedForbiddenErrorsWithMeta(elem, state, depth + 1);
+                    if (sub.lowlink < minLowlink) minLowlink = sub.lowlink;
+                    if (sub.height + 1 > maxHeight) maxHeight = sub.height + 1;
+                    elemForbidden = sub.errors;
+                  }
+                  children.push(
+                    new ClassValidationError({
+                      target: instance,
+                      property: String(i),
+                      value: elem,
+                      constraints: {
+                        nestedValidation:
+                          typeof vn.message === 'string'
+                            ? vn.message
+                            : `each value in nested property ${propName} must be an object`,
+                      },
+                      children: elemForbidden,
+                    }),
+                  );
+                  continue;
                 }
-                children.push(
-                  new ClassValidationError({
-                    target: instance,
-                    property: String(i),
-                    value: elem,
-                    constraints: {
-                      nestedValidation:
-                        typeof vn.message === 'string'
-                          ? vn.message
-                          : `each value in nested property ${propName} must be an object`,
-                    },
-                    children: elemForbidden,
-                  }),
-                );
-                continue;
-              }
-              const elemRes = validateNestedChild(elem, ExpectedCtor);
-              if (elemRes.lowlink < minLowlink) minLowlink = elemRes.lowlink;
-              if (elemRes.height + 1 > maxHeight) maxHeight = elemRes.height + 1;
-              if (elemRes.errors.length > 0) {
-                children.push(
-                  new ClassValidationError({
-                    target: instance,
-                    property: String(i),
-                    value: elem,
-                    children: elemRes.errors,
-                  }),
-                );
+                const elemRes = validateNestedChild(elem, ExpectedCtor);
+                if (elemRes.lowlink < minLowlink) minLowlink = elemRes.lowlink;
+                if (elemRes.height + 1 > maxHeight) maxHeight = elemRes.height + 1;
+                if (elemRes.errors.length > 0) {
+                  children.push(
+                    new ClassValidationError({
+                      target: instance,
+                      property: String(i),
+                      value: elem,
+                      children: elemRes.errors,
+                    }),
+                  );
+                }
+                if (state.budget.count > state.budget.limit) break;
               }
             }
           }
@@ -3317,6 +3971,38 @@ function matchesSelectedShapeKey(selected, shapeKey, resolved) {
   if (selected.has(shapeKey)) return true;
   const alias = resolved.properties[shapeKey]?.exposeName;
   return Boolean(alias && selected.has(alias));
+}
+
+/**
+ * Encodes a single RFC 6901 JSON Pointer reference token (`~` -> `~0`, `/` -> `~1`).
+ * @param {string} segment
+ * @returns {string}
+ */
+function encodeJsonPointerSegment(segment) {
+  return String(segment).replace(/~/g, '~0').replace(/\//g, '~1');
+}
+
+/** @type {Set<ClassObjectSchema<any>> | null} */
+let activeDescribeStack = null;
+
+/**
+ * Allocates a unique `$defs` name for a nested recursive `ClassObjectSchema`.
+ * @param {import('./base.js').JsonSchemaContext} ctx
+ * @param {ClassObjectSchema<any>} schema
+ * @returns {string}
+ */
+function getOrCreateJsonDefName(ctx, schema) {
+  const existing = ctx.defs.get(schema);
+  if (existing) return existing;
+  const base = (schema.dtoClass && schema.dtoClass.name) || 'RecursiveDto';
+  let candidate = base;
+  let suffix = 2;
+  while (ctx.usedNames.has(candidate)) {
+    candidate = `${base}_${suffix++}`;
+  }
+  ctx.usedNames.add(candidate);
+  ctx.defs.set(schema, candidate);
+  return candidate;
 }
 
 /**
@@ -3750,6 +4436,7 @@ export class ClassObjectSchema extends ObjectSchema {
           whitelist: isStrip || isStrict,
           forbidNonWhitelisted: isStrict,
           skipNestedForbiddenCheck: true,
+          skipOversizedArrayHydration: true,
           groups: this._groups,
           partial: this._partial,
           partialProperties: this._partialProps,
@@ -3814,6 +4501,62 @@ export class ClassObjectSchema extends ObjectSchema {
     }
     return parseOk(instance);
   }
+
+  /** @override */
+  _describe() {
+    const isRoot = activeDescribeStack === null;
+    const stack = activeDescribeStack ?? new Set();
+    if (stack.has(this)) {
+      return {
+        kind: 'object',
+        optional: false,
+        nullable: false,
+        ref: (this.dtoClass && this.dtoClass.name) || 'AnonymousDto',
+        circular: true,
+      };
+    }
+    if (isRoot) activeDescribeStack = stack;
+    stack.add(this);
+    try {
+      return super._describe();
+    } finally {
+      stack.delete(this);
+      if (isRoot) activeDescribeStack = null;
+    }
+  }
+
+  /** @override */
+  _toJsonSchema() {
+    const ctx = getActiveJsonSchemaCtx();
+    if (!ctx) {
+      return super._toJsonSchema();
+    }
+    if (this !== ctx.root) {
+      const existingDef = ctx.defs.get(this);
+      if (existingDef && hasOwn(ctx.defSchemas, existingDef)) {
+        return { $ref: `#/$defs/${encodeJsonPointerSegment(existingDef)}` };
+      }
+    }
+    if (ctx.stack.has(this)) {
+      if (this === ctx.root) {
+        return { $ref: '#' };
+      }
+      const defName = getOrCreateJsonDefName(ctx, this);
+      return { $ref: `#/$defs/${encodeJsonPointerSegment(defName)}` };
+    }
+    ctx.stack.add(this);
+    try {
+      const js = super._toJsonSchema();
+      const nestedDefName = ctx.defs.get(this);
+      if (nestedDefName && this !== ctx.root) {
+        defineSafeProperty(ctx.defSchemas, nestedDefName, js);
+        return { $ref: `#/$defs/${encodeJsonPointerSegment(nestedDefName)}` };
+      }
+      return js;
+    } finally {
+      ctx.stack.delete(this);
+    }
+  }
 }
 
 /**
@@ -3834,10 +4577,8 @@ function compileClassSchemaInternal(DtoClass, opts, building) {
   }
 
   const resolved = getResolvedClassMeta(DtoClass);
-  /** @type {Record<string, BaseSchema<any, any>>} */
-  const placeholderShape = {};
-  const placeholder = new ClassObjectSchema(DtoClass, placeholderShape, opts);
-  building.set(DtoClass, placeholder);
+  const compiled = new ClassObjectSchema(DtoClass, {}, opts);
+  building.set(DtoClass, compiled);
 
   /** @type {Record<string, BaseSchema<any, any>>} */
   const shape = {};
@@ -3846,8 +4587,7 @@ function compileClassSchemaInternal(DtoClass, opts, building) {
     defineSafeProperty(shape, propName, buildFieldSchema(resolved.properties[propName], building, opts));
   }
 
-  const compiled = new ClassObjectSchema(DtoClass, shape, opts);
-  building.set(DtoClass, compiled);
+  compiled.shape = Object.freeze(shape);
   return compiled;
 }
 

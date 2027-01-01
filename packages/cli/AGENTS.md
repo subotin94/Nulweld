@@ -48,7 +48,7 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 - `npm start` / `npm run dev:all` / `nulweld dev [project[:port]...] [--all] [--port 4200] [--host 127.0.0.1] [--proxy http://...] [--api <serverEntry>] [--api-port 3000] [--ssr] [--decorators|--no-decorators] [--verbose]`
   - Orchestrates one or many workspace projects (`--all`, `demo erp-web`, `demo:4200`) under a shared graph-aware watcher; warns & skips conflicting ports (never auto-ports); compiles `.tsx`/`.ts`/`.scss` on save with terminal code-frame errors + browser Shadow DOM error overlay + CSS hot-swap; restarts affected backends and waits for readiness before reloading affected browsers; supports Vite TTY shortcuts (`r`, `s`, `o`, `c`, `g`, `v`, `h`, `q`).
 - `nulweld server <project|entry> [--watch] [--port 3000] [--host 127.0.0.1] [--decorators|--no-decorators] [--verbose]`
-- `npm run build` / `nulweld build [project|dir=demo] [--out dist] [--api <serverEntry>] [--skip-cache]`
+- `npm run build` / `nulweld build [project|dir=demo] [--out dist] [--api <serverEntry>] [--external <spec,...>] [--skip-cache]`
 - `nulweld lint [project] [--skip-cache] [--json]`
 - `nulweld db:generate <name> [--config <file>] [--from-db] [--out <dir>] [--format ts|js|mjs]`
 - `nulweld db:migrate [--config <file>] [--to <name>]`

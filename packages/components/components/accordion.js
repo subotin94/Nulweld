@@ -5,7 +5,7 @@
  */
 
 import { h, Component, signal, createContext, getContext } from '../../core/index.js';
-import { cx, unwrap, isSignalLike, toChildren, createUiId, cloneVNodeWithProps } from './shared.js';
+import { cx, unwrap, isSignalLike, toChildren, createUiId, cloneVNodeWithProps, collectElements } from './shared.js';
 
 const AccordionContext = createContext(/** @type {any} */ (null));
 
@@ -25,6 +25,8 @@ const AccordionContext = createContext(/** @type {any} */ (null));
  * }} [props]
  */
 export class NcAccordion extends Component {
+  /** @type {{ current: any }} */
+  hostRef = { current: null };
   generatedScope = createUiId('nc-acc');
   openIds = signal(/** @type {string[]} */ ([]));
 
@@ -112,6 +114,45 @@ export class NcAccordion extends Component {
           this.openIds.value = multiple ? [...prev, itemId] : [itemId];
         }
       },
+      /**
+       * WAI-ARIA APG accordion header keyboard navigation (ArrowDown, ArrowUp, Home, End),
+       * scoped strictly to this accordion instance so nested accordions never cross-focus.
+       * @param {any} currentHeader
+       * @param {any} event
+       */
+      handleHeaderKeyDown: (currentHeader, event) => {
+        if (event.ctrlKey || event.metaKey || event.altKey) return;
+        const key = event.key;
+        if (key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 'Home' && key !== 'End') return;
+        const root = this.hostRef.current;
+        if (!root) return;
+        const headers = collectElements(
+          root,
+          (el) =>
+            el.tagName === 'BUTTON' &&
+            el.getAttribute('data-accordion-scope') === accScope &&
+            !el.disabled &&
+            el.getAttribute('aria-disabled') !== 'true',
+        );
+        if (headers.length === 0) return;
+        const pos = headers.indexOf(currentHeader);
+        let targetIdx = 0;
+        if (key === 'ArrowDown') {
+          targetIdx = pos >= 0 ? (pos + 1) % headers.length : 0;
+        } else if (key === 'ArrowUp') {
+          targetIdx = pos >= 0 ? (pos - 1 + headers.length) % headers.length : headers.length - 1;
+        } else if (key === 'Home') {
+          targetIdx = 0;
+        } else if (key === 'End') {
+          targetIdx = headers.length - 1;
+        }
+        const target = headers[targetIdx];
+        if (target && typeof target.focus === 'function') {
+          if (typeof event.preventDefault === 'function') event.preventDefault();
+          if (typeof event.stopPropagation === 'function') event.stopPropagation();
+          target.focus();
+        }
+      },
     };
 
     const renderedItems = Array.isArray(resolvedItems)
@@ -143,6 +184,7 @@ export class NcAccordion extends Component {
           'div',
           {
             ...rest,
+            ref: this.hostRef,
             id,
             class: cx('nc-accordion', variant === 'filled' && 'nc-accordion-filled', cls, className),
           },
@@ -250,11 +292,15 @@ export class NcAccordionItem extends Component {
           id: headerId,
           class: 'nc-accordion-header',
           type: 'button',
+          'data-accordion-scope': accordion?.scope || undefined,
           disabled: isDisabled,
           'aria-expanded': isExpanded ? 'true' : 'false',
           'aria-controls': bodyId,
           'aria-disabled': isDisabled ? 'true' : undefined,
           onClick: handleToggle,
+          onKeyDown: accordion
+            ? (/** @type {any} */ e) => accordion.handleHeaderKeyDown(e.currentTarget, e)
+            : undefined,
         },
         h('span', { class: 'nc-accordion-title' }, title),
         h(

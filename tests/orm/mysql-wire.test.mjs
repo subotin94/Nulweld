@@ -1041,7 +1041,13 @@ describe('MysqlDriver binary prepared statements, result decoding, errors, trans
       },
     });
 
-    const driver = createMysqlDriver({ host: srv.host, port: srv.port, user: 'u', password: 'secret' });
+    const driver = createMysqlDriver({
+      host: srv.host,
+      port: srv.port,
+      user: 'u',
+      password: 'secret',
+      maxCachedStatements: 0,
+    });
     try {
       const injection = "' OR 1=1; DROP TABLE orders; --";
       const createdAt = new Date('2026-07-20T15:45:10.250Z');
@@ -1105,7 +1111,14 @@ describe('MysqlDriver binary prepared statements, result decoding, errors, trans
         return true;
       },
     });
-    const driver = createMysqlDriver({ host: srv.host, port: srv.port, user: 'u', password: 'secret', max: 1 });
+    const driver = createMysqlDriver({
+      host: srv.host,
+      port: srv.port,
+      user: 'u',
+      password: 'secret',
+      max: 1,
+      maxCachedStatements: 0,
+    });
     try {
       await assert.rejects(
         () => driver.execute('INSERT INTO items (parent_id) VALUES (?) -- FAIL_EXEC', [999]),

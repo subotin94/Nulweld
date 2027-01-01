@@ -101,6 +101,8 @@ export class SiteHeader extends Component {
     const { locale, setLocale, t } = this.i18n;
     const { theme, toggleTheme } = this.themeService;
     const isDark = theme.value === 'dark';
+    const currentPath = this.router.current.value.path;
+    const isDocsActive = currentPath === '/docs' || currentPath.startsWith('/docs/');
 
     return (
       <header
@@ -123,7 +125,11 @@ export class SiteHeader extends Component {
               </Link>
 
               <nav class="nw-nav-desktop" aria-label="Primary">
-                <Link to="/docs" class="nw-nav-link" activeClass="nw-nav-link--active">
+                <Link
+                  to="/docs/getting-started"
+                  class={isDocsActive ? 'nw-nav-link nw-nav-link--active' : 'nw-nav-link'}
+                  activeClass=""
+                >
                   <span>{t('SITE.NAV_DOCS')}</span>
                 </Link>
                 <Link to="/components" class="nw-nav-link" activeClass="nw-nav-link--active">
@@ -241,7 +247,11 @@ export class SiteHeader extends Component {
                   <NcIcon name="home" size="16px" />
                   <span>{t('SITE.NAV_HOME')}</span>
                 </Link>
-                <Link to="/docs" class="nw-mobile-link" activeClass="nw-mobile-link--active">
+                <Link
+                  to="/docs/getting-started"
+                  class={isDocsActive ? 'nw-mobile-link nw-mobile-link--active' : 'nw-mobile-link'}
+                  activeClass=""
+                >
                   <NcIcon name="book" size="16px" />
                   <span>{t('SITE.NAV_DOCS')}</span>
                 </Link>

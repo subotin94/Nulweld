@@ -1852,17 +1852,23 @@ export function diffSnapshots(fromSnapshot, toSnapshot) {
 
 /**
  * Synchronizes registered DataSource entities with the live database.
- * Hard-blocked when `NODE_ENV` normalizes to `'production'` or `'prod'` unless `allowUnsafeProductionSync: true` is explicitly passed.
+ * Hard-blocked in the production posture unless `allowUnsafeProductionSync: true` is explicitly passed.
+ * The posture fails closed, like `@nulweld/server`'s `isProductionEnv()`: only an explicit
+ * `NODE_ENV` of `development`, `dev`, `test`, `testing` or `local` (or an unset `NODE_ENV` under the
+ * Node test runner) allows synchronize; `staging`, typos and an unset `NODE_ENV` are production.
  *
  * @param {any} dataSource
  * @param {{ dropUnusedColumns?: boolean }} [options]
  */
+/** `NODE_ENV` values that opt out of the production posture (kept in step with `@nulweld/server`). */
+const SYNC_NON_PRODUCTION_NODE_ENVS = new Set(['development', 'dev', 'test', 'testing', 'local']);
+
 export async function synchronizeSchema(dataSource, options = {}) {
   const normalizedEnv = String(process.env.NODE_ENV ?? '').trim().toLowerCase();
-  if (
-    (normalizedEnv === 'production' || normalizedEnv === 'prod') &&
-    dataSource.options?.allowUnsafeProductionSync !== true
-  ) {
+  const isNonProduction =
+    SYNC_NON_PRODUCTION_NODE_ENVS.has(normalizedEnv) ||
+    (normalizedEnv === '' && Boolean(process.env.NODE_TEST_CONTEXT));
+  if (!isNonProduction && dataSource.options?.allowUnsafeProductionSync !== true) {
     throw new ProductionSyncError();
   }
 

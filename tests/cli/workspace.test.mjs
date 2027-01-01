@@ -1568,7 +1568,7 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
     assert.equal(reservedMermaid.includes('\r'), false, 'Mermaid output must not contain raw CR');
   });
 
-  it('M-20: generated backend app templates normalize NODE_ENV (case-insensitive, trimmed, matching production & prod)', async () => {
+  it('M-20: generated backend app templates use the fail-closed isProductionEnv() check, never a raw or narrow NODE_ENV test', async () => {
     const dir = makeTempDir('m20-gen-');
     await initProject({ dir, preset: 'empty', name: 'm20ws', scope: 'm20ws', silent: true });
     await generateProject({ generator: 'app', name: 'api', appType: 'backend', dir, silent: true });
@@ -1577,14 +1577,12 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
     const mainSrc = fs.readFileSync(path.join(dir, 'apps', 'api', 'main.ts'), 'utf8');
     assert.equal(/process\.env\.NODE_ENV\s*[!=]==\s*['"]production['"]/.test(appModSrc), false, 'app.module.ts must not use raw NODE_ENV === production');
     assert.equal(/process\.env\.NODE_ENV\s*[!=]==\s*['"]production['"]/.test(mainSrc), false, 'main.ts must not use raw NODE_ENV ===/!== production');
-    assert.ok(
-      appModSrc.includes("['production', 'prod'].includes(String(process.env.NODE_ENV || '').trim().toLowerCase())"),
-      'app.module.ts must normalize NODE_ENV for production and prod',
-    );
-    assert.ok(
-      mainSrc.includes("['production', 'prod'].includes(String(process.env.NODE_ENV || '').trim().toLowerCase())"),
-      'main.ts must normalize NODE_ENV for production and prod',
-    );
+    // Unset, `staging` and mistyped NODE_ENV must count as production (DevTools off, no synchronize).
+    for (const [label, src] of [['app.module.ts', appModSrc], ['main.ts', mainSrc]]) {
+      assert.ok(src.includes('const isProd = isProductionEnv();'), `${label} must use isProductionEnv()`);
+      assert.match(src, /import \{[^}]*\bisProductionEnv\b[^}]*\} from '@nulweld\/server';/, `${label} must import isProductionEnv`);
+      assert.equal(src.includes("['production', 'prod']"), false, `${label} must not use the narrow production/prod check`);
+    }
   });
 
   it('M-21: nulweld:build-server with clientProject forwards explicit and inherited client minify option to buildProject', async () => {

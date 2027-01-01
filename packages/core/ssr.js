@@ -30,6 +30,7 @@ import {
 import { isVNode } from './vnode.js';
 import {
   renderState,
+  getSsrState,
   createClassComponentInstance,
   runClassInitLifecycle,
   pushContextInjectionFrame,
@@ -243,7 +244,7 @@ function ssrCollectRawText(item, context) {
  * Internal recursive SSR serializer.
  * @param {any} item
  * @param {Map<symbol, any>} context
- * @param {string | null} selectValue
+ * @param {string | Set<string> | null} selectValue
  * @param {'html' | 'svg' | 'math' | 'math-text' | 'math-annotation-xml' | 'escape-all' | 'select'} [namespace='html']
  * @param {{ brokenOut: boolean } | null} [foreignFrame=null]
  * @param {{ brokenOut: boolean } | null} [selectFrame=null]
@@ -475,7 +476,9 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html', fo
   let nextSelectValue = selectValue;
 
   if (tagLower === 'select' && 'value' in item.props && item.props.value != null) {
-    nextSelectValue = String(item.props.value);
+    nextSelectValue = Array.isArray(item.props.value)
+      ? new Set(item.props.value.map((v) => String(v)))
+      : String(item.props.value);
   }
 
   let optionHasSelectedProp = false;
@@ -549,21 +552,11 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html', fo
     }
   }
 
-  if (
-    tagLower === 'option' &&
-    !optionHasSelectedProp &&
-    selectValue !== null &&
-    item.props.value != null &&
-    String(item.props.value) === selectValue
-  ) {
-    attrs += ' selected';
-  }
-
+  let body = '';
   if (VOID_ELEMENTS.has(tagLower)) {
     return `<${tag}${attrs}>`;
   }
 
-  let body = '';
   if (tagLower === 'textarea' && textareaValue !== null && item.children.length === 0) {
     body = escapeHtml(textareaValue);
   } else if (
@@ -578,6 +571,22 @@ export function ssrRenderNode(item, context, selectValue, namespace = 'html', fo
   } else {
     for (let i = 0; i < item.children.length; i++) {
       body += ssrRenderNode(item.children[i], context, nextSelectValue, childNamespace, childForeignFrame, childSelectFrame);
+    }
+  }
+
+  if (tagLower === 'option' && !optionHasSelectedProp && selectValue !== null) {
+    const optValue =
+      item.props.value != null
+        ? String(item.props.value)
+        : body
+            .replace(/&lt;/g, '<')
+            .replace(/&gt;/g, '>')
+            .replace(/&quot;/g, '"')
+            .replace(/&#39;/g, "'")
+            .replace(/&amp;/g, '&');
+    const matches = selectValue instanceof Set ? selectValue.has(optValue) : optValue === selectValue;
+    if (matches) {
+      attrs += ' selected';
     }
   }
 
@@ -597,9 +606,12 @@ export function probeRenderError(vnode, context) {
   const prevComp = renderState.currentComponent;
   const prevCtx = renderState.currentContext;
   const prevProps = renderState.currentProps;
+  const prevSsrState = renderState.ssrState;
   const prevDeterministic = renderState.inDeterministicIdPass;
   const prevHydrationIdCounter = renderState.hydrationIdCounter;
+  const clientSsrState = getSsrState(undefined);
   renderState.isSSR = true;
+  renderState.ssrState = clientSsrState;
   renderState.currentComponent = null;
   renderState.currentContext = new Map(context);
   renderState.currentProps = null;
@@ -610,6 +622,7 @@ export function probeRenderError(vnode, context) {
     return { threw: true, error };
   } finally {
     renderState.isSSR = prevSSR;
+    renderState.ssrState = prevSsrState;
     renderState.currentComponent = prevComp;
     renderState.currentContext = prevCtx;
     renderState.currentProps = prevProps;

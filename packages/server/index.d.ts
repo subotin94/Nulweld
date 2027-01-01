@@ -269,6 +269,8 @@ export declare class ModuleContainer {
   get<T>(token: Token<T>, opts?: { moduleNode?: any; strict?: boolean; optional?: boolean }): T;
   resolveSync<T>(token: Token<T>, requestingModule: any, opts?: { optional?: boolean }): T;
   resolveAsync<T>(token: Token<T>, requestingModule: any, opts?: { optional?: boolean }): Promise<T>;
+  resolvePipelineComponent(item: any, moduleNode?: any, opts?: { isGlobal?: boolean }): any;
+  resolvePipelineComponentAsync(item: any, moduleNode?: any, opts?: { isGlobal?: boolean }): Promise<any>;
   getModuleGraph(): ModuleGraph;
 }
 
@@ -445,6 +447,7 @@ export declare class Router {
   add(method: string, rawPath: string, routeRecord: any): void;
   match(method: string, rawPathname: string):
     | { matched: true; route: any; params: Record<string, string>; isHeadFallback: boolean }
+    | { matched: false; status: 400; badUrl: true; allowedMethods: string[]; message?: string }
     | { matched: false; status: 404 | 405; allowedMethods: string[] };
 }
 
@@ -482,9 +485,15 @@ export interface RouteManifestEntry {
 export declare class RouteRegistry {
   globalPrefix: string;
   versionPrefix: string;
+  onDuplicateRoute: 'overwrite' | 'warn' | 'error';
   router: Router;
   routes: any[];
-  constructor(options?: { globalPrefix?: string; versionPrefix?: string });
+  constructor(options?: {
+    globalPrefix?: string;
+    versionPrefix?: string;
+    onDuplicateRoute?: 'overwrite' | 'warn' | 'error';
+    logger?: { warn?: (msg: string, meta?: any) => void };
+  });
   registerFromContainer(container: ModuleContainer): void;
   registerController(controllerDef: any, instance: any, moduleNode: any, container: ModuleContainer, precomputedSetup?: any): void;
   addRawRoute(routeDef: any): void;
@@ -872,7 +881,7 @@ export interface CsrfOptions {
   allowedOrigins?: string | string[] | RegExp | ((origin: string, ctx: ExecutionContext) => boolean | Promise<boolean>);
   allowSameSite?: boolean;
   requireOrigin?: boolean;
-  trustProxy?: boolean;
+  trustProxy?: boolean | number;
   cookieOptions?: CookieOptions;
   bodyOptions?: BodyParserOptions;
   skip?: (ctx: ExecutionContext) => boolean | Promise<boolean>;
@@ -1081,7 +1090,7 @@ export interface GatewayDescriptor {
   readonly name: string;
   readonly guards: GuardInput[];
   readonly allowedOrigins?: string | string[] | RegExp | boolean | ((origin: string, req: IncomingMessage) => boolean);
-  readonly trustProxy?: boolean;
+  readonly trustProxy?: boolean | number;
   readonly maxPayloadBytes: number;
   readonly maxFragments: number;
   readonly maxBufferedBytes: number;
@@ -1098,7 +1107,7 @@ export declare function defineGateway(
      */
     public?: boolean;
     allowedOrigins?: string | string[] | RegExp | boolean | ((origin: string, req: IncomingMessage) => boolean);
-    trustProxy?: boolean;
+    trustProxy?: boolean | number;
     maxPayloadBytes?: number;
     maxFragments?: number;
     maxBufferedBytes?: number;
@@ -1191,6 +1200,207 @@ export declare const HealthModule: {
     global?: boolean;
   }): DynamicModule;
 };
+
+export type MetricLabels = Record<string, string | number | boolean | null | undefined>;
+
+export interface MetricOptions<TMetric = any> {
+  name?: string;
+  help?: string;
+  labelNames?: readonly string[];
+  maxSeries?: number;
+  maxSeriesPerMetric?: number;
+  noPrefix?: boolean;
+  collect?: (metric: TMetric) => void;
+}
+
+export interface HistogramMetricOptions extends MetricOptions<HistogramMetric> {
+  buckets?: readonly number[];
+}
+
+export interface MetricsRegistryOptions {
+  prefix?: string;
+  maxSeriesPerMetric?: number;
+  maxLabelValueLength?: number;
+  histogramBuckets?: readonly number[];
+}
+
+export interface MetricsModuleOptions {
+  path?: string;
+  prefix?: string;
+  collectDefaultMetrics?: boolean;
+  collectDiagnostics?: boolean;
+  guards?: GuardInput[];
+  public?: boolean;
+  maxSeriesPerMetric?: number;
+  maxLabelValueLength?: number;
+  histogramBuckets?: readonly number[];
+  eventLoopResolutionMs?: number;
+  normalizePath?: (pathname: string, event: any) => string;
+  dataSource?: any | any[];
+  registry?: MetricsRegistry;
+  enabled?: boolean;
+  global?: boolean;
+}
+
+export interface OpenTelemetrySpanLike {
+  recordException?: (exception: unknown) => void;
+  setStatus?: (status: { code: number; message?: string }) => void;
+  end?: (endTime?: number) => void;
+}
+
+export interface OpenTelemetryTracerLike {
+  startSpan?: (name: string, options?: { kind?: number; startTime?: number; attributes?: Record<string, string | number | boolean> }) => OpenTelemetrySpanLike;
+  startActiveSpan?: (
+    name: string,
+    options: { kind?: number; startTime?: number; attributes?: Record<string, string | number | boolean> },
+    fn: (span: OpenTelemetrySpanLike) => any
+  ) => any;
+}
+
+export interface OpenTelemetryMeterLike {
+  createCounter?: (name: string, options?: { description?: string; unit?: string }) => {
+    add: (value: number, attributes?: Record<string, string | number | boolean>) => void;
+  };
+  createHistogram?: (name: string, options?: { description?: string; unit?: string }) => {
+    record: (value: number, attributes?: Record<string, string | number | boolean>) => void;
+  };
+}
+
+export interface OpenTelemetryBridgeOptions {
+  tracer?: OpenTelemetryTracerLike;
+  meter?: OpenTelemetryMeterLike;
+  channels?: readonly string[] | { http?: boolean; orm?: boolean; ws?: boolean };
+  includeSql?: boolean;
+  normalizePath?: (pathname: string, event: any) => string;
+  maxSeriesPerMetric?: number;
+  onError?: (error: unknown, channel: string) => void;
+}
+
+export interface OpenTelemetryBridgeHandle {
+  close(): void;
+  [Symbol.dispose](): void;
+  readonly closed: boolean;
+  readonly channels: readonly string[];
+}
+
+export declare const METRICS_OPTIONS: InjectionToken<MetricsModuleOptions>;
+export declare const PROMETHEUS_CONTENT_TYPE: 'text/plain; version=0.0.4; charset=utf-8';
+export declare const DEFAULT_HISTOGRAM_BUCKETS: readonly number[];
+
+export declare class CounterMetric {
+  readonly name: string;
+  readonly help: string;
+  readonly type: 'counter';
+  readonly labelNames: readonly string[];
+  readonly maxSeries: number;
+  readonly seriesCount: number;
+  readonly overflowCount: number;
+  inc(value?: number): void;
+  inc(labels: MetricLabels, value?: number): void;
+  get(labels?: MetricLabels): number;
+  reset(): void;
+  renderPrometheus(): string;
+}
+
+export declare class GaugeMetric {
+  readonly name: string;
+  readonly help: string;
+  readonly type: 'gauge';
+  readonly labelNames: readonly string[];
+  readonly maxSeries: number;
+  readonly seriesCount: number;
+  readonly overflowCount: number;
+  set(value: number): void;
+  set(labels: MetricLabels, value: number): void;
+  inc(value?: number): void;
+  inc(labels: MetricLabels, value?: number): void;
+  dec(value?: number): void;
+  dec(labels: MetricLabels, value?: number): void;
+  setToCurrentTime(labels?: MetricLabels): void;
+  startTimer(startLabels?: MetricLabels): (endLabels?: MetricLabels) => number;
+  get(labels?: MetricLabels): number | undefined;
+  reset(): void;
+  renderPrometheus(): string;
+}
+
+export declare class HistogramMetric {
+  readonly name: string;
+  readonly help: string;
+  readonly type: 'histogram';
+  readonly labelNames: readonly string[];
+  readonly buckets: readonly number[];
+  readonly maxSeries: number;
+  readonly seriesCount: number;
+  readonly overflowCount: number;
+  observe(value: number): void;
+  observe(labels: MetricLabels, value: number): void;
+  startTimer(startLabels?: MetricLabels): (endLabels?: MetricLabels) => number;
+  get(labels?: MetricLabels): { count: number; sum: number; buckets: Record<string, number> } | undefined;
+  reset(): void;
+  renderPrometheus(): string;
+}
+
+export declare class MetricsRegistry {
+  readonly prefix: string;
+  readonly maxSeriesPerMetric: number;
+  readonly maxLabelValueLength: number;
+  readonly defaultHistogramBuckets: readonly number[];
+  readonly contentType: 'text/plain; version=0.0.4; charset=utf-8';
+  constructor(options?: MetricsRegistryOptions);
+  counter(name: string, help?: string | MetricOptions<CounterMetric>, options?: MetricOptions<CounterMetric>): CounterMetric;
+  counter(options: MetricOptions<CounterMetric> & { name: string }): CounterMetric;
+  gauge(name: string, help?: string | MetricOptions<GaugeMetric>, options?: MetricOptions<GaugeMetric>): GaugeMetric;
+  gauge(options: MetricOptions<GaugeMetric> & { name: string }): GaugeMetric;
+  histogram(name: string, help?: string | HistogramMetricOptions, options?: HistogramMetricOptions): HistogramMetric;
+  histogram(options: HistogramMetricOptions & { name: string }): HistogramMetric;
+  addCollector(fn: () => void): () => void;
+  removeCollector(fn: () => void): boolean;
+  getMetric(name: string): CounterMetric | GaugeMetric | HistogramMetric | undefined;
+  hasMetric(name: string): boolean;
+  removeMetric(name: string): boolean;
+  resetMetrics(): void;
+  clear(): void;
+  renderPrometheus(): string;
+}
+
+export declare class MetricsService implements OnModuleDestroy {
+  readonly prefix: string;
+  readonly registry: MetricsRegistry;
+  readonly isClosed: boolean;
+  readonly isEventLoopMonitorEnabled: boolean;
+  readonly contentType: 'text/plain; version=0.0.4; charset=utf-8';
+  readonly httpRequestsTotal: CounterMetric | null;
+  readonly httpRequestDurationSeconds: HistogramMetric | null;
+  readonly ormQueriesTotal: CounterMetric | null;
+  readonly ormQueryDurationSeconds: HistogramMetric | null;
+  readonly wsMessagesTotal: CounterMetric | null;
+  readonly wsMessageBytesTotal: CounterMetric | null;
+  readonly processResidentMemoryBytes: GaugeMetric | null;
+  readonly nodejsHeapSizeUsedBytes: GaugeMetric | null;
+  readonly nodejsEventloopLagP50Seconds: GaugeMetric | null;
+  readonly nodejsEventloopLagP99Seconds: GaugeMetric | null;
+  readonly ormPoolConnections: GaugeMetric | null;
+  readonly ormDataSourceUp: GaugeMetric | null;
+  constructor(options?: Omit<MetricsModuleOptions, 'path' | 'guards' | 'public' | 'enabled' | 'global'>);
+  registerDataSource(dataSource: any, name?: string): () => void;
+  unregisterDataSource(dataSource: any): boolean;
+  counter(name: string, help?: string | MetricOptions<CounterMetric>, options?: MetricOptions<CounterMetric>): CounterMetric;
+  counter(options: MetricOptions<CounterMetric> & { name: string }): CounterMetric;
+  gauge(name: string, help?: string | MetricOptions<GaugeMetric>, options?: MetricOptions<GaugeMetric>): GaugeMetric;
+  gauge(options: MetricOptions<GaugeMetric> & { name: string }): GaugeMetric;
+  histogram(name: string, help?: string | HistogramMetricOptions, options?: HistogramMetricOptions): HistogramMetric;
+  histogram(options: HistogramMetricOptions & { name: string }): HistogramMetric;
+  render(): string;
+  onModuleDestroy(): void;
+  close(): void;
+  [Symbol.dispose](): void;
+}
+
+export declare const MetricsModule: {
+  forRoot(options?: MetricsModuleOptions): DynamicModule;
+};
+
+export declare function createOpenTelemetryBridge(options?: OpenTelemetryBridgeOptions): OpenTelemetryBridgeHandle;
 
 export declare const ORM_OPTIONS: InjectionToken<any>;
 export declare const DATA_SOURCE_TOKEN: InjectionToken<any>;
@@ -1391,6 +1601,8 @@ export interface CreateServerOptions {
   tls?: TlsOptions;
   globalPrefix?: string;
   versionPrefix?: string;
+  /** Duplicate route handling policy: `'overwrite'` (default), `'warn'`, or `'error'`. */
+  onDuplicateRoute?: 'overwrite' | 'warn' | 'error';
   logger?: Logger | LoggerOptions;
   accessLog?: boolean;
   exposeInternalErrors?: boolean;
@@ -1507,6 +1719,8 @@ export interface OpenApiOptions {
   servers?: Array<{ url: string; description?: string }>;
   exclude?: (route: any) => boolean;
   excludePaths?: string[];
+  globalGuards?: GuardInput[];
+  defaultPostStatus?: number;
 }
 export interface OpenApiDocument {
   openapi: '3.1.0';

@@ -24,7 +24,6 @@ import {
   Fragment,
   PORTAL_TYPE,
   ERROR_BOUNDARY_TYPE,
-  SVG_NS,
   isForbiddenProp,
   coerceAttrString,
   normalizeAttrName,
@@ -33,11 +32,13 @@ import {
   isUnsafeUrlAttrValue,
   removeDomAttr,
   applyRef,
+  detachRef,
   setEventProp,
   setSingleProp,
   prepareHydratedStyle,
   syncHydratedStyle,
   syncSelectValue,
+  isSvgContainer,
   resolvePortalTarget,
   adoptStylesheet,
 } from './dom-utils.js';
@@ -45,6 +46,9 @@ import { h, isVNode, normalizeRenderResult } from './vnode.js';
 import { probeRenderError } from './ssr.js';
 import {
   renderState,
+  pushCommitEffect,
+  runCommitEffectEntry,
+  flushCommitEffects,
   queueComponentEffects,
   createClassComponentInstance,
   runClassInitLifecycle,
@@ -341,11 +345,11 @@ export function hydrateNode(
       inst.error = err;
       inst._hydratedFallback = true;
       if (typeof inst.onError === 'function') {
-        renderState.commitEffects.push(() => {
+        pushCommitEffect(() => {
           if (!inst.unmounted) {
             inst.onError(err, { phase: 'mount' });
           }
-        });
+        }, inst, 'mount');
       }
       const fbVNode = resolveBoundaryFallback(inst.fallback, err, inst.reset);
       inst.child = hydrateNode(
@@ -417,6 +421,7 @@ export function hydrateNode(
       key: item.key,
       ref: item.ref,
       refApplied: false,
+      refCleanup: null,
       classInstance: null,
       classEffectDisposers: [],
       initCleanup: null,
@@ -497,7 +502,7 @@ export function hydrateNode(
       const hasAfterViewInit = hasCustomLifecycle(classInstance, 'afterViewInit');
       const hasAfterViewChecked = hasCustomLifecycle(classInstance, 'afterViewChecked');
       if (hasStyles || hasOnMount || hasAfterViewInit || hasAfterViewChecked || effectKeys.length > 0) {
-        renderState.commitEffects.push(() => {
+        pushCommitEffect(() => {
           if (inst.unmounted) return;
           if (hasStyles) {
             for (let i = 0; i < compMeta.styles.length; i++) {
@@ -533,7 +538,45 @@ export function hydrateNode(
           for (let i = 0; i < effectKeys.length; i++) {
             const methodKey = effectKeys[i];
             if (typeof classInstance[methodKey] === 'function') {
-              const dispose = effect(() => classInstance[methodKey]());
+              let effectInitialized = false;
+              const dispose = effect(() => {
+                const phase = effectInitialized ? 'update' : 'mount';
+                effectInitialized = true;
+                try {
+                  const cleanup = classInstance[methodKey]();
+                  if (typeof cleanup === 'function') {
+                    return () => {
+                      try {
+                        cleanup();
+                      } catch (cleanupErr) {
+                        if (
+                          !inst.unmounted &&
+                          typeof renderState.onCommitEffectError === 'function' &&
+                          renderState.onCommitEffectError(inst, cleanupErr, 'update')
+                        ) {
+                          if (renderState.commitDepth === 0) {
+                            flushCommitEffects();
+                          }
+                          return;
+                        }
+                        throw cleanupErr;
+                      }
+                    };
+                  }
+                  return cleanup;
+                } catch (err) {
+                  if (
+                    typeof renderState.onCommitEffectError === 'function' &&
+                    renderState.onCommitEffectError(inst, err, phase)
+                  ) {
+                    if (phase === 'update' && renderState.commitDepth === 0) {
+                      flushCommitEffects();
+                    }
+                    return;
+                  }
+                  throw err;
+                }
+              });
               if (inst.unmounted) {
                 dispose();
                 return;
@@ -541,10 +584,10 @@ export function hydrateNode(
               inst.classEffectDisposers.push(dispose);
             }
           }
-        });
+        }, inst, 'mount');
       }
     }
-    queueComponentEffects(inst);
+    queueComponentEffects(inst, 'mount');
     return inst;
   }
 
@@ -571,6 +614,7 @@ export function hydrateNode(
     key: item.key,
     ref: item.ref,
     refApplied: false,
+    refCleanup: null,
     dom,
     children: [],
     isSvg: elemIsSvg,
@@ -727,12 +771,13 @@ export function hydrate(vnode, container, options) {
 
   try {
     const cursor = { node: container.firstChild };
+    const containerIsSvg = isSvgContainer(container);
     hydratedInstance = hydrateNode(
       normalized,
       container,
       cursor,
       new Map(),
-      false,
+      containerIsSvg,
       0,
       null,
       createdComponents,
@@ -845,14 +890,16 @@ export function hydrate(vnode, container, options) {
         const entry = hydratedRefs[i];
         if (entry.inst && (entry.inst.unmounted || entry.inst.ref !== entry.ref)) continue;
         try {
+          const cleanup = applyRef(entry.ref, entry.dom);
           if (entry.inst) {
-            entry.inst.refApplied = true;
+            if (entry.inst.unmounted || entry.inst.ref !== entry.ref) {
+              detachRef(entry.ref, cleanup);
+            } else {
+              entry.inst.refApplied = true;
+              entry.inst.refCleanup = typeof cleanup === 'function' ? cleanup : null;
+            }
           }
-          applyRef(entry.ref, entry.dom);
         } catch (err) {
-          if (entry.inst && !entry.inst.unmounted && entry.inst.ref === entry.ref) {
-            entry.inst.refApplied = false;
-          }
           if (!hasError) {
             hasError = true;
             firstError = err;
@@ -883,14 +930,28 @@ export function hydrate(vnode, container, options) {
   }
 
   beginCommitBatch();
+  const savedLen = renderState.commitEffects.length;
   try {
     for (let i = 0; i < pending.length; i++) {
       try {
-        untrack(pending[i]);
+        runCommitEffectEntry(pending[i]);
       } catch (err) {
         if (!hasError) {
           hasError = true;
           firstError = err;
+        }
+      }
+    }
+    while (renderState.commitEffects.length > savedLen) {
+      const extra = renderState.commitEffects.splice(savedLen);
+      for (let i = 0; i < extra.length; i++) {
+        try {
+          runCommitEffectEntry(extra[i]);
+        } catch (err) {
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
         }
       }
     }

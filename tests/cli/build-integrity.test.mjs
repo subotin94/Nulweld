@@ -51,6 +51,36 @@ describe('build integrity', () => {
     await assert.rejects(build(ws), /unresolved import[\s\S]*@totally\/missing[\s\S]*no import map entry/);
   });
 
+  it('lets declared externals through: the externals option and project.json build options', async () => {
+    const appTs = "const cfg = await import('/runtime-config.js');\nimport 'optional-peer/sub';\nconsole.log(cfg);\n";
+    const viaOption = makeApp({ 'apps/web/app.ts': appTs });
+    await assert.rejects(build(viaOption), /unresolved imports[\s\S]*externals/);
+    const built = await buildProject({
+      dir: path.join(viaOption, 'apps/web'),
+      out: path.join(viaOption, 'dist/web'),
+      workspaceRoot: viaOption,
+      silent: true,
+      externals: ['/runtime-config.js', 'optional-peer/'],
+    });
+    assert.ok(built);
+    const js = readAllJs(path.join(viaOption, 'dist/web')).join('\n');
+    assert.ok(js.includes('/runtime-config.js') && js.includes('optional-peer/sub'), 'external specifiers are kept verbatim');
+
+    const viaProject = makeApp({
+      'apps/web/app.ts': appTs,
+      'apps/web/project.json': JSON.stringify({
+        name: 'web',
+        projectType: 'application',
+        runtime: 'browser',
+        targets: { build: { options: { externals: ['/runtime-config.js', 'optional-peer/*'] } } },
+      }),
+    });
+    assert.ok(await build(viaProject));
+    // An external never hides a different unresolved import.
+    fs.writeFileSync(path.join(viaProject, 'apps/web/app.ts'), appTs + "import './gone.ts';\n");
+    await assert.rejects(build(viaProject), /1 unresolved import:[\s\S]*gone\.ts/);
+  });
+
   it('builds resolvable relative, extensionless and dynamic imports', async () => {
     const ws = makeApp({
       'apps/web/app.ts': "import { a } from './a.ts';\nimport { b } from './b';\nconst c = await import('./c.ts');\nconsole.log(a, b, c);\n",

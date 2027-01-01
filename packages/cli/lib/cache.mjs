@@ -49,6 +49,55 @@ const AUDIT_HASH_IGNORE_DIRS = new Set([
   '.verify-dist',
   '.verify-vendor',
 ]);
+const TRANSIENT_FS_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const SLEEP_WAIT_ARRAY =
+  typeof SharedArrayBuffer === 'function' && typeof Atomics?.wait === 'function'
+    ? new Int32Array(new SharedArrayBuffer(4))
+    : null;
+
+function sleepSyncMs(delayMs) {
+  if (SLEEP_WAIT_ARRAY) {
+    Atomics.wait(SLEEP_WAIT_ARRAY, 0, 0, delayMs);
+  } else {
+    const until = Date.now() + delayMs;
+    while (Date.now() < until) { /* short bounded fallback wait */ }
+  }
+}
+
+function renameSyncWithRetry(fromPath, toPath, { maxRetries = 5, baseDelayMs = 15, shouldRetry = null } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(fromPath, toPath);
+      return;
+    } catch (err) {
+      const code = err?.code;
+      if (
+        TRANSIENT_FS_RETRY_CODES.has(code) &&
+        attempt < maxRetries &&
+        (!shouldRetry || shouldRetry(err, attempt))
+      ) {
+        sleepSyncMs(baseDelayMs * (attempt + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+function readFileSyncWithRetry(filePath, encoding = undefined, { maxRetries = 4, baseDelayMs = 15 } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return encoding !== undefined ? fs.readFileSync(filePath, encoding) : fs.readFileSync(filePath);
+    } catch (err) {
+      const code = err?.code;
+      if (TRANSIENT_FS_RETRY_CODES.has(code) && attempt < maxRetries) {
+        sleepSyncMs(baseDelayMs * (attempt + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
 
 function stableStringify(value) {
   if (value === null || typeof value !== 'object') {
@@ -89,7 +138,7 @@ function computeCliFingerprint(workspaceRoot = null) {
       const rel = toPosix(path.relative(CLI_PACKAGE_DIR, file));
       h.update(`C:${rel}\0`);
       try {
-        h.update(fs.readFileSync(file));
+        h.update(readFileSyncWithRetry(file));
       } catch {}
       h.update('\0');
     }
@@ -98,11 +147,16 @@ function computeCliFingerprint(workspaceRoot = null) {
   if (decoratorCompilerPath && fs.existsSync(decoratorCompilerPath)) {
     h.update('D:packages/server/decorator-compiler.mjs\0');
     try {
-      h.update(fs.readFileSync(decoratorCompilerPath));
+      h.update(readFileSyncWithRetry(decoratorCompilerPath));
     } catch {}
     h.update('\0');
   }
   return h.digest('hex');
+}
+
+function normalizeIgnoreKey(p) {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 function hashDirectoryInto(
@@ -112,9 +166,17 @@ function hashDirectoryInto(
   { includeAuditAnomalies = false, exclude = null, ignorePaths = new Set(), collectedFiles = null } = {}
 ) {
   if (!baseDir || !fs.existsSync(baseDir)) return;
+  const normIgnorePaths =
+    ignorePaths && ignorePaths.size > 0
+      ? new Set([...ignorePaths].map((p) => normalizeIgnoreKey(p)))
+      : null;
 
   if (!includeAuditAnomalies) {
     const entriesToHash = [];
+    let realRootDir = path.resolve(rootDir);
+    try {
+      realRootDir = fs.realpathSync(rootDir);
+    } catch {}
     const activeRealDirs = new Set();
     try {
       activeRealDirs.add(fs.realpathSync(baseDir));
@@ -133,7 +195,7 @@ function hashDirectoryInto(
       for (const entry of entries) {
         if (HASH_IGNORE_DIRS.has(entry.name) || entry.name.startsWith('.verify-')) continue;
         const full = path.join(dir, entry.name);
-        if (ignorePaths.size > 0 && ignorePaths.has(path.resolve(full))) continue;
+        if (normIgnorePaths && normIgnorePaths.has(normalizeIgnoreKey(full))) continue;
         if (isExcludedHashPath(rootDir, full, exclude)) continue;
         const rel = toPosix(path.relative(rootDir, full));
 
@@ -144,7 +206,7 @@ function hashDirectoryInto(
           try {
             linkTarget = fs.readlinkSync(full);
             const realTarget = fs.realpathSync(full);
-            if (isPathInside(rootDir, realTarget)) {
+            if (isPathInside(realRootDir, realTarget) || isPathInside(rootDir, realTarget)) {
               const st = fs.statSync(realTarget);
               if (st.isFile()) {
                 if (!/\.(db|db-wal|db-shm|sqlite|sqlite3|sqlite-wal|sqlite-shm|log)$/i.test(entry.name)) {
@@ -230,7 +292,7 @@ function hashDirectoryInto(
     for (const entry of entries) {
       if (AUDIT_HASH_IGNORE_DIRS.has(entry.name) || entry.name.startsWith('.verify-')) continue;
       const full = path.join(dir, entry.name);
-      if (ignorePaths.size > 0 && ignorePaths.has(path.resolve(full))) continue;
+      if (normIgnorePaths && normIgnorePaths.has(normalizeIgnoreKey(full))) continue;
       const rel = toPosix(path.relative(rootDir, full));
       if (entry.isSymbolicLink()) {
         let linkTarget = '<unreadable>';
@@ -674,12 +736,12 @@ export function readCacheEntry(workspace, hash) {
   if (!fs.existsSync(metaPath)) return null;
 
   try {
-    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    const meta = JSON.parse(readFileSyncWithRetry(metaPath, 'utf8'));
     const stdout = fs.existsSync(path.join(entryDir, 'stdout.log'))
-      ? fs.readFileSync(path.join(entryDir, 'stdout.log'), 'utf8')
+      ? readFileSyncWithRetry(path.join(entryDir, 'stdout.log'), 'utf8')
       : '';
     const stderr = fs.existsSync(path.join(entryDir, 'stderr.log'))
-      ? fs.readFileSync(path.join(entryDir, 'stderr.log'), 'utf8')
+      ? readFileSyncWithRetry(path.join(entryDir, 'stderr.log'), 'utf8')
       : '';
     return { entryDir, meta, stdout, stderr };
   } catch {
@@ -812,7 +874,7 @@ export function restoreCacheOutputs(workspace, entry, outputs = [], { protectedD
       }
       if (entry.backupPath && fs.existsSync(entry.backupPath) && !fs.existsSync(entry.safeDest)) {
         try {
-          fs.renameSync(entry.backupPath, entry.safeDest);
+          renameSyncWithRetry(entry.backupPath, entry.safeDest);
         } catch {}
       }
     }
@@ -827,7 +889,7 @@ export function restoreCacheOutputs(workspace, entry, outputs = [], { protectedD
         `.nulweld-backup-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
       );
       try {
-        fs.renameSync(safeDest, backupPath);
+        renameSyncWithRetry(safeDest, backupPath);
       } catch {
         rollbackSwapped();
         cleanupStaged();
@@ -837,7 +899,7 @@ export function restoreCacheOutputs(workspace, entry, outputs = [], { protectedD
     const swapEntry = { safeDest, backupPath, placed: false };
     swapped.push(swapEntry);
     try {
-      fs.renameSync(stagePath, safeDest);
+      renameSyncWithRetry(stagePath, safeDest);
       item.stagePath = null;
       swapEntry.placed = true;
     } catch {
@@ -860,7 +922,7 @@ function isCompleteCacheEntry(entryDir, outputs) {
   const metaPath = path.join(entryDir, 'meta.json');
   if (!fs.existsSync(metaPath)) return false;
   try {
-    const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    const parsed = JSON.parse(readFileSyncWithRetry(metaPath, 'utf8'));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
   } catch {
     return false;
@@ -975,7 +1037,12 @@ export function writeCacheEntry(
     }
 
     try {
-      fs.renameSync(tmpDir, finalDir);
+      renameSyncWithRetry(tmpDir, finalDir, {
+        // On Windows, renaming over an existing directory raises EPERM/EACCES rather than EEXIST/ENOTEMPTY.
+        // Only treat EPERM/EACCES as a transient lock to retry directly when `finalDir` does not yet exist;
+        // if `finalDir` already exists, break immediately into the collision/stale-swap handler below.
+        shouldRetry: (err) => err?.code === 'EBUSY' || !fs.existsSync(finalDir),
+      });
       return true;
     } catch (renameErr) {
       if (isCompleteCacheEntry(finalDir, outputs)) {
@@ -983,24 +1050,33 @@ export function writeCacheEntry(
         return true;
       }
       const code = renameErr?.code;
-      if (code === 'EEXIST' || code === 'ENOTEMPTY' || code === 'EPERM' || code === 'EACCES' || code === 'EISDIR') {
+      const isCollision =
+        code === 'EEXIST' ||
+        code === 'ENOTEMPTY' ||
+        code === 'EISDIR' ||
+        ((code === 'EPERM' || code === 'EACCES') && fs.existsSync(finalDir));
+      if (isCollision) {
         const staleDir = path.join(
           cacheDir,
           `.stale-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
         );
         let movedStale = false;
         try {
-          fs.renameSync(finalDir, staleDir);
+          renameSyncWithRetry(finalDir, staleDir);
           movedStale = true;
-        } catch {
+        } catch (staleErr) {
           if (isCompleteCacheEntry(finalDir, outputs)) {
             fs.rmSync(tmpDir, { recursive: true, force: true });
             return true;
           }
-          throw renameErr;
+          if (staleErr?.code !== 'ENOENT') {
+            throw renameErr;
+          }
         }
         try {
-          fs.renameSync(tmpDir, finalDir);
+          renameSyncWithRetry(tmpDir, finalDir, {
+            shouldRetry: (err) => err?.code === 'EBUSY' || !fs.existsSync(finalDir),
+          });
           return true;
         } catch {
           if (isCompleteCacheEntry(finalDir, outputs)) {

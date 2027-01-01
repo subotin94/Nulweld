@@ -1419,6 +1419,18 @@ ${LAYER_HEADER}
   .nc-theme-dark .nc-file-upload-item-error-msg {
     color: var(--color-danger-300);
   }
+  :where(.nc-theme-dark) .nc-datepicker-day-selected,
+  :where(.nc-theme-dark) .nc-datepicker-cell-active {
+    color: var(--color-basic-1100) !important;
+  }
+  :where(.nc-theme-dark) .nc-checkbox.nc-checkbox-checked .nc-checkbox-box,
+  :where(.nc-theme-dark) .nc-checkbox.nc-checkbox-indeterminate .nc-checkbox-box {
+    color: var(--color-basic-1100);
+  }
+  :where(.nc-theme-dark) .nc-radio-button-checked .nc-radio-button-dot,
+  :where(.nc-theme-dark) .nc-toggle-checked .nc-toggle-thumb {
+    background: var(--color-basic-1100);
+  }
   .nc-badge-outline {
     background: transparent;
     border: 1px solid currentColor;
@@ -1475,10 +1487,23 @@ ${LAYER_HEADER}
     color: var(--color-basic-400);
   }
 
-  /* ── Table wrapper, sortable button, alignment & clickable rows ───────── */
+  /* ── Table wrapper, sticky headers, sortable button, alignment & clickable rows ── */
   .nc-table-wrapper {
     width: 100%;
     overflow-x: auto;
+  }
+  .nc-table-wrapper.nc-table-sticky-header {
+    overflow: auto;
+  }
+  .nc-table-wrapper.nc-table-sticky-header .nc-table {
+    overflow: visible;
+  }
+  .nc-table-sticky,
+  .nc-table-wrapper.nc-table-sticky-header thead th.nc-header-cell {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--table-header-background);
   }
   .nc-sort-header-btn {
     appearance: none;
@@ -1506,6 +1531,10 @@ ${LAYER_HEADER}
   }
   .nc-row-clickable {
     cursor: pointer;
+  }
+  .nc-row-clickable:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: -2px;
   }
 
   /* ── Native <dialog> host wrapping <nc-dialog-container class="nc-dialog"> ─ */
@@ -1622,8 +1651,11 @@ ${LAYER_HEADER}
     font: inherit;
     line-height: inherit;
     cursor: pointer;
-    transition: background var(--transition-duration-fast) var(--transition-timing),
-      border-color var(--transition-duration-fast) var(--transition-timing);
+  }
+
+  .nc-menu-item-btn:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: -2px;
   }
 
   .nc-menu-trigger-btn:hover:not(:disabled) {
@@ -1905,8 +1937,6 @@ ${LAYER_HEADER}
     justify-content: center;
     cursor: pointer;
     flex-shrink: 0;
-    transition: background var(--transition-duration-fast) var(--transition-timing),
-      color var(--transition-duration-fast) var(--transition-timing);
   }
 
   .nc-drawer-close-btn:hover {
@@ -1967,8 +1997,6 @@ ${LAYER_HEADER}
     text-decoration: none;
     padding: 0.15rem 0.3rem;
     border-radius: var(--border-radius);
-    transition: color var(--transition-duration-fast) var(--transition-timing),
-      background var(--transition-duration-fast) var(--transition-timing);
   }
 
   .nc-breadcrumb-link:hover {
@@ -2019,8 +2047,6 @@ ${LAYER_HEADER}
     font-size: var(--font-size-xs);
     padding: 0.1rem 0.45rem;
     cursor: pointer;
-    transition: background var(--transition-duration-fast) var(--transition-timing),
-      color var(--transition-duration-fast) var(--transition-timing);
   }
 
   .nc-breadcrumb-ellipsis:hover {
@@ -2289,8 +2315,6 @@ ${LAYER_HEADER}
 
   .nc-avatar-clickable {
     cursor: pointer;
-    transition: transform var(--transition-duration-fast) var(--transition-timing),
-      box-shadow var(--transition-duration-fast) var(--transition-timing);
   }
 
   .nc-avatar-clickable:hover {
@@ -2455,9 +2479,6 @@ ${LAYER_HEADER}
     background: var(--background-basic-color-1);
     color: var(--text-hint-color);
     box-sizing: border-box;
-    transition: background var(--transition-duration-fast) var(--transition-timing),
-      border-color var(--transition-duration-fast) var(--transition-timing),
-      color var(--transition-duration-fast) var(--transition-timing);
   }
 
   .nc-step-active .nc-step-indicator {
@@ -2891,6 +2912,272 @@ ${LAYER_HEADER}
       background-size: 200% 100%;
       animation: nc-skeleton-shimmer 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
     }
+
+    .nc-menu-trigger-btn {
+      transition: background var(--transition-duration-fast) var(--transition-timing),
+        border-color var(--transition-duration-fast) var(--transition-timing);
+    }
+
+    .nc-drawer-close-btn {
+      transition: background var(--transition-duration-fast) var(--transition-timing),
+        color var(--transition-duration-fast) var(--transition-timing);
+    }
+
+    .nc-breadcrumb-link {
+      transition: color var(--transition-duration-fast) var(--transition-timing),
+        background var(--transition-duration-fast) var(--transition-timing);
+    }
+
+    .nc-breadcrumb-ellipsis {
+      transition: background var(--transition-duration-fast) var(--transition-timing),
+        color var(--transition-duration-fast) var(--transition-timing);
+    }
+
+    .nc-avatar-clickable {
+      transition: transform var(--transition-duration-fast) var(--transition-timing),
+        box-shadow var(--transition-duration-fast) var(--transition-timing);
+    }
+
+    .nc-step-indicator {
+      transition: background var(--transition-duration-fast) var(--transition-timing),
+        border-color var(--transition-duration-fast) var(--transition-timing),
+        color var(--transition-duration-fast) var(--transition-timing);
+    }
+  }
+
+  /* ── Toast hover/focus progress pause (WCAG 2.2.1 / radix-ui#2233) ─────── */
+  .nc-toast:hover .nc-toast-progress,
+  .nc-toast:focus-within .nc-toast-progress {
+    animation-play-state: paused;
+  }
+
+  /* ── RTL logical alignment for Slider, Toggle & Toast (fluentui#33592) ── */
+  [dir='rtl'] .nc-slider-tick {
+    transform: translateX(50%);
+  }
+
+  [dir='rtl'] .nc-toggle-checked .nc-toggle-thumb {
+    transform: translateX(calc(-100% - var(--toggle-thumb-gap) * 2));
+  }
+
+  [dir='rtl'] .nc-toast-accent {
+    left: auto;
+    right: 0;
+  }
+
+  [dir='rtl'] .nc-toast-progress {
+    transform-origin: right center;
+  }
+
+  /* ── Reduced-motion parity & minimal indeterminate loaders (angular#31265) ── */
+  @media (prefers-reduced-motion: reduce) {
+    .nc-menu-panel,
+    .nc-tooltip-bubble,
+    .nc-dialog,
+    .nc-toast-wrapper {
+      animation: none;
+    }
+
+    .nc-avatar-clickable:hover {
+      transform: none;
+    }
+
+    .nc-progress-bar-indeterminate .nc-progress-bar-fill {
+      animation-duration: 3.5s;
+    }
+
+    .nc-progress-bar-indeterminate .nc-progress-bar-ring {
+      animation-duration: 2.5s;
+    }
+
+    .nc-spinner-icon,
+    .nc-select-loading-spinner {
+      animation-duration: 1.6s;
+    }
+  }
+
+  /* ── Windows High Contrast Mode (forced-colors: active) ───────────────── */
+  @media (forced-colors: active) {
+    [ncButton] {
+      border: 1px solid ButtonBorder !important;
+    }
+
+    [ncButton]:disabled,
+    [ncButton][aria-disabled='true'] {
+      border-color: GrayText !important;
+      color: GrayText !important;
+      background: ButtonFace !important;
+      opacity: 1 !important;
+    }
+
+    .nc-toggle-track {
+      border: 1px solid ButtonBorder !important;
+      background: Canvas !important;
+    }
+
+    .nc-toggle-thumb {
+      background: ButtonText !important;
+    }
+
+    .nc-toggle-checked .nc-toggle-track {
+      forced-color-adjust: none;
+      background: Highlight !important;
+      border-color: Highlight !important;
+    }
+
+    .nc-toggle-checked .nc-toggle-thumb {
+      forced-color-adjust: none;
+      background: HighlightText !important;
+    }
+
+    .nc-toggle-disabled,
+    .nc-toggle-disabled .nc-toggle-track,
+    .nc-toggle-disabled.nc-toggle-checked .nc-toggle-track {
+      forced-color-adjust: none;
+      background: Canvas !important;
+      border-color: GrayText !important;
+      color: GrayText !important;
+      opacity: 1 !important;
+    }
+
+    .nc-toggle-disabled .nc-toggle-thumb,
+    .nc-toggle-disabled.nc-toggle-checked .nc-toggle-thumb {
+      forced-color-adjust: none;
+      background: GrayText !important;
+    }
+
+    .nc-checkbox-box,
+    .nc-radio-button-control {
+      border-color: ButtonBorder !important;
+      background: Canvas !important;
+    }
+
+    .nc-checkbox.nc-checkbox-checked .nc-checkbox-box,
+    .nc-checkbox.nc-checkbox-indeterminate .nc-checkbox-box,
+    .nc-radio-button-checked .nc-radio-button-control {
+      forced-color-adjust: none;
+      background: Highlight !important;
+      border-color: Highlight !important;
+      color: HighlightText !important;
+    }
+
+    .nc-radio-button-checked .nc-radio-button-dot {
+      forced-color-adjust: none;
+      background: HighlightText !important;
+    }
+
+    .nc-checkbox.nc-checkbox-disabled,
+    .nc-radio-button-disabled,
+    .nc-slider.nc-slider-disabled {
+      opacity: 1 !important;
+      color: GrayText !important;
+    }
+
+    .nc-checkbox.nc-checkbox-disabled .nc-checkbox-box,
+    .nc-checkbox.nc-checkbox-disabled.nc-checkbox-checked .nc-checkbox-box,
+    .nc-checkbox.nc-checkbox-disabled.nc-checkbox-indeterminate .nc-checkbox-box,
+    .nc-radio-button-disabled .nc-radio-button-control,
+    .nc-radio-button-disabled.nc-radio-button-checked .nc-radio-button-control {
+      forced-color-adjust: none;
+      background: Canvas !important;
+      border-color: GrayText !important;
+      color: GrayText !important;
+    }
+
+    .nc-radio-button-disabled.nc-radio-button-checked .nc-radio-button-dot {
+      forced-color-adjust: none;
+      background: GrayText !important;
+    }
+
+    .nc-slider-track {
+      border: 1px solid ButtonBorder !important;
+      background: Canvas !important;
+    }
+
+    .nc-slider-fill {
+      forced-color-adjust: none;
+      background: Highlight !important;
+    }
+
+    .nc-slider-tick {
+      border: 1px solid CanvasText !important;
+      background: Canvas !important;
+    }
+
+    .nc-slider-tick.nc-slider-tick-active {
+      forced-color-adjust: none;
+      background: Highlight !important;
+      border-color: Highlight !important;
+    }
+
+    .nc-slider.nc-slider-disabled .nc-slider-fill,
+    .nc-slider.nc-slider-disabled .nc-slider-tick-active {
+      forced-color-adjust: none;
+      background: GrayText !important;
+      border-color: GrayText !important;
+    }
+
+    .nc-progress-bar-track {
+      border: 1px solid CanvasText !important;
+      background: Canvas !important;
+    }
+
+    .nc-progress-bar-fill {
+      forced-color-adjust: none;
+      background: Highlight !important;
+      background-image: none !important;
+    }
+
+    .nc-tabs-tab-active {
+      border-bottom-color: Highlight !important;
+      color: Highlight !important;
+    }
+
+    .nc-tabs-tab-active.nc-tabs-tab-disabled {
+      border-bottom-color: GrayText !important;
+      color: GrayText !important;
+      opacity: 1 !important;
+    }
+
+    .nc-dialog,
+    .nc-drawer-panel,
+    .nc-popover-panel,
+    .nc-menu-panel,
+    .nc-select-panel,
+    .nc-datepicker-panel,
+    .nc-tooltip-bubble,
+    .nc-toast {
+      border: 1px solid CanvasText !important;
+    }
+
+    .nc-select-option-active,
+    .nc-select-option-selected,
+    .nc-tree-node-selected,
+    .nc-chip-selected,
+    .nc-datepicker-day-selected,
+    .nc-datepicker-cell-active {
+      forced-color-adjust: none;
+      background: Highlight !important;
+      color: HighlightText !important;
+    }
+
+    [ncButton]:focus-visible,
+    input.nc-input:focus-visible,
+    textarea.nc-input:focus-visible,
+    nc-select:focus-visible,
+    .nc-datepicker:not(.nc-datepicker-disabled) .nc-datepicker-trigger:focus-within,
+    .nc-toggle:focus-visible .nc-toggle-track,
+    .nc-checkbox:has(.nc-checkbox-input:focus-visible) .nc-checkbox-box,
+    .nc-radio-button:focus-visible .nc-radio-button-control {
+      outline: 2px solid Highlight !important;
+      outline-offset: 2px !important;
+    }
+
+    .nc-row-clickable:focus-visible,
+    .nc-menu-item-btn:focus-visible {
+      outline: 2px solid Highlight !important;
+      outline-offset: -2px !important;
+    }
   }
 }
 `;
@@ -3319,23 +3606,112 @@ ${stripLayerHeader(bridgeCss)}`;
   return manifest;
 }
 
+/**
+ * Regenerate `bridge.css` and re-bundle `nulweld-styles.css` against the already-synced
+ * `tokens.css`, `base.css`, `components.css`, and `sync-manifest.json` in `outDir`
+ * with full forbidden-directive and CSS-token-parity verification.
+ *
+ * @param {{ outDir?: string }} [options]
+ */
+export function syncBridgeStyles(options = {}) {
+  const outDir = resolveCanonicalPath(options.outDir || __dirname);
+  const tokensPath = assertPathInside(outDir, path.join(outDir, 'tokens.css'), 'tokens.css');
+  const basePath = assertPathInside(outDir, path.join(outDir, 'base.css'), 'base.css');
+  const componentsPath = assertPathInside(outDir, path.join(outDir, 'components.css'), 'components.css');
+  const manifestPath = assertPathInside(outDir, path.join(outDir, 'sync-manifest.json'), 'sync-manifest.json');
+
+  const tokensCss = fs.readFileSync(tokensPath, 'utf8');
+  const baseCss = fs.readFileSync(basePath, 'utf8');
+  const componentsCss = fs.readFileSync(componentsPath, 'utf8');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const bridgeCss = generateBridgeCss();
+
+  const nulweldStylesCss = `/* =============================================================================
+ * @nulweld/styles — Combined Zero-Waterfall Stylesheet (Nulweld Components)
+ * =============================================================================
+ * Compiled for Nulweld Components (${manifest.componentCount} component stylesheets + bridge + ${manifest.themes.length} themes).
+ * ============================================================================= */
+
+${LAYER_HEADER}
+
+${stripLayerHeader(tokensCss)}
+${stripLayerHeader(baseCss)}
+${stripLayerHeader(componentsCss)}
+${stripLayerHeader(bridgeCss)}`;
+
+  const emittedMap = {
+    'bridge.css': bridgeCss,
+    'nulweld-styles.css': nulweldStylesCss,
+  };
+  for (const [name, content] of Object.entries(emittedMap)) {
+    for (const forbidden of [
+      'rc-theme(',
+      '@include rc-',
+      ':host',
+      '::ng-deep',
+      '@layer rc.',
+      '[rcButton]',
+      '[rcInput]',
+      '[rcTable]',
+      '[rcDialog',
+      '--rc-',
+      '--rcb-',
+    ]) {
+      if (content.includes(forbidden)) {
+        throw new Error(`Sync verification failed: "${forbidden}" leaked into ${name}`);
+      }
+    }
+    if (/(?<![a-zA-Z0-9_-])rc-[a-z0-9]/.test(content)) {
+      throw new Error(`Sync verification failed: legacy "rc-*" identifier leaked into ${name}`);
+    }
+  }
+
+  const definedTokens = extractVarDefs(tokensCss);
+  /** @type {string[]} */
+  const missingTokens = [];
+  for (const [name, content] of Object.entries(emittedMap)) {
+    for (const ref of extractVarRefs(content)) {
+      if (!definedTokens.has(ref)) {
+        missingTokens.push(`${name}: --${ref}`);
+      }
+    }
+  }
+  if (missingTokens.length > 0) {
+    throw new Error(`Sync token parity failed — undefined CSS variables:\n${missingTokens.join('\n')}`);
+  }
+
+  fs.writeFileSync(assertPathInside(outDir, path.join(outDir, 'bridge.css'), 'bridge.css'), bridgeCss, 'utf8');
+  fs.writeFileSync(assertPathInside(outDir, path.join(outDir, 'nulweld-styles.css'), 'nulweld-styles.css'), nulweldStylesCss, 'utf8');
+  return manifest;
+}
+
 // CLI execution
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const args = process.argv.slice(2);
   /** @type {string | undefined} */
   let fromDir;
   let outDir = __dirname;
+  let bridgeOnly = false;
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--from' && args[i + 1]) {
       fromDir = args[++i];
     } else if (args[i] === '--out' && args[i + 1]) {
       outDir = args[++i];
+    } else if (args[i] === '--bridge-only') {
+      bridgeOnly = true;
     }
   }
 
-  const manifest = syncNulweldStyles({ fromDir, outDir });
-  console.log(
-    `[sync-styles] Compiled ${manifest.componentCount} Nulweld Components + ${manifest.themes.length} themes (${manifest.tokenCount} CSS tokens, 0 missing refs)`,
-  );
+  if (bridgeOnly) {
+    const manifest = syncBridgeStyles({ outDir });
+    console.log(
+      `[sync-styles] Rebuilt bridge.css + nulweld-styles.css (${manifest.componentCount} components, ${manifest.tokenCount} CSS tokens, 0 missing refs)`,
+    );
+  } else {
+    const manifest = syncNulweldStyles({ fromDir, outDir });
+    console.log(
+      `[sync-styles] Compiled ${manifest.componentCount} Nulweld Components + ${manifest.themes.length} themes (${manifest.tokenCount} CSS tokens, 0 missing refs)`,
+    );
+  }
 }

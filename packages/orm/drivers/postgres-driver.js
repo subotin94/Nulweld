@@ -2,6 +2,7 @@
 import net from 'node:net';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
+import { types } from 'node:util';
 import { Buffer } from 'node:buffer';
 import { EventEmitter } from 'node:events';
 import { PostgresDialect } from '../dialects/postgres-dialect.js';
@@ -10,15 +11,10 @@ const PG_PROTOCOL_VERSION = 196608; // 3.0 (0x00030000)
 const PG_SSL_REQUEST_CODE = 80877103; // 0x04d2162f
 const PG_CANCEL_REQUEST_CODE = 80877102; // 0x04d2162e
 const MAX_MESSAGE_BYTES = 256 * 1024 * 1024; // 256 MiB safety bound
+const PG_EPOCH_MS = Date.UTC(2000, 0, 1); // 946684800000
+const MS_PER_DAY = 86_400_000;
 
 import { normalizeTransactionOptions } from '../tx-options.js';
-
-const ALLOWED_ISOLATION_LEVELS = new Set([
-  'READ UNCOMMITTED',
-  'READ COMMITTED',
-  'REPEATABLE READ',
-  'SERIALIZABLE',
-]);
 
 /**
  * Rich PostgreSQL wire-protocol error parsed from Backend `ErrorResponse` ('E').
@@ -112,6 +108,8 @@ export class PostgresError extends Error {
  * @property {number} cancelGraceMs
  * @property {boolean} keepAlive
  * @property {Record<number, (raw: Buffer, formatCode: number) => any>} [typeParsers]
+ * @property {(notice: PostgresError) => void} [onNotice]
+ * @property {(notification: { processId: number, channel: string, payload: string }) => void} [onNotification]
  */
 
 /**
@@ -163,17 +161,32 @@ function requireFiniteNumber(name, val, minVal, maxVal = Number.MAX_SAFE_INTEGER
 export function parsePostgresConnectionString(uri) {
   /** @type {URL} */
   let url;
+  let hasEmptyHost = false;
   try {
     url = new URL(uri);
   } catch {
-    throw new TypeError(`Invalid PostgreSQL connection URL: ${redactConnectionUri(uri)}`);
+    // Support standard libpq / CloudSQL Unix-socket URIs with credentials and empty host, e.g.:
+    // postgresql://user:pass@/mydb?host=/cloudsql/proj:region:inst (brianc/node-postgres#3146)
+    const emptyHostMatch = /^(postgres(?:ql)?:\/\/[^/?#]*@)(?=[/:?#]|$)/i.exec(uri);
+    if (emptyHostMatch) {
+      try {
+        url = new URL(
+          emptyHostMatch[1] + 'nulweld-empty-host.invalid' + uri.slice(emptyHostMatch[1].length)
+        );
+        hasEmptyHost = true;
+      } catch {
+        throw new TypeError(`Invalid PostgreSQL connection URL: ${redactConnectionUri(uri)}`);
+      }
+    } else {
+      throw new TypeError(`Invalid PostgreSQL connection URL: ${redactConnectionUri(uri)}`);
+    }
   }
   if (url.protocol !== 'postgres:' && url.protocol !== 'postgresql:') {
     throw new Error(`Unsupported PostgreSQL connection URL protocol: ${url.protocol}`);
   }
   /** @type {Partial<PostgresDriverConfig>} */
   const out = {};
-  if (url.hostname) {
+  if (url.hostname && !hasEmptyHost) {
     out.host =
       url.hostname.startsWith('[') && url.hostname.endsWith(']')
         ? url.hostname.slice(1, -1)
@@ -223,6 +236,34 @@ export function parsePostgresConnectionString(uri) {
 
   const appName = url.searchParams.get('application_name');
   if (appName) out.applicationName = appName;
+
+  const portParam = url.searchParams.get('port');
+  if (portParam !== null && portParam !== '' && out.port === undefined) {
+    const parsedQueryPort = Number.parseInt(portParam, 10);
+    if (!/^\d+$/.test(portParam) || !Number.isInteger(parsedQueryPort) || parsedQueryPort < 1 || parsedQueryPort > 65535) {
+      throw new RangeError(`Invalid PostgreSQL port: ${portParam}`);
+    }
+    out.port = parsedQueryPort;
+  }
+
+  const hostParam = url.searchParams.get('host');
+  if (hostParam) {
+    if (hostParam.startsWith('/')) {
+      const sockPort = out.port ?? 5432;
+      out.socketPath = hostParam.includes('.s.PGSQL.')
+        ? hostParam
+        : `${hostParam.replace(/\/+$/, '')}/.s.PGSQL.${sockPort}`;
+    } else if (!out.host) {
+      out.host =
+        hostParam.length > 2 && hostParam.startsWith('[') && hostParam.endsWith(']')
+          ? hostParam.slice(1, -1)
+          : hostParam;
+    }
+  }
+  const socketPathParam = url.searchParams.get('socketPath');
+  if (socketPathParam && !out.socketPath) {
+    out.socketPath = socketPathParam;
+  }
 
   const connectTimeout = url.searchParams.get('connect_timeout');
   if (connectTimeout) {
@@ -298,7 +339,7 @@ function normalizeConfig(options = {}) {
   return {
     host: String(opts.host ?? parsed.host ?? '127.0.0.1'),
     port,
-    socketPath: opts.socketPath ? String(opts.socketPath) : undefined,
+    socketPath: opts.socketPath ? String(opts.socketPath) : parsed.socketPath,
     user: String(opts.user ?? opts.username ?? parsed.user ?? 'postgres'),
     password: String(opts.password ?? parsed.password ?? ''),
     database: String(opts.database ?? parsed.database ?? opts.user ?? opts.username ?? parsed.user ?? 'postgres'),
@@ -313,6 +354,8 @@ function normalizeConfig(options = {}) {
     cancelGraceMs,
     keepAlive: opts.keepAlive !== false,
     typeParsers: opts.typeParsers,
+    onNotice: typeof opts.onNotice === 'function' ? opts.onNotice : undefined,
+    onNotification: typeof opts.onNotification === 'function' ? opts.onNotification : undefined,
   };
 }
 
@@ -639,6 +682,18 @@ export function parsePgArray(text, parseElem) {
 }
 
 /**
+ * JSON.parse reviver that strips prototype-pollution keys from decoded PostgreSQL JSON/JSONB wire values.
+ * @param {string} key
+ * @param {unknown} value
+ */
+function safeJsonReviver(key, value) {
+  if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+    return undefined;
+  }
+  return value;
+}
+
+/**
  * Decode a single PostgreSQL field value by OID and format code.
  * @param {number} oid
  * @param {Buffer} raw
@@ -679,11 +734,30 @@ export function decodePgValue(oid, raw, formatCode, customParsers) {
       case 2950: // uuid
         if (raw.length < 16) throw new Error('Truncated PostgreSQL binary uuid');
         return decodeBinaryUuid(raw);
+      case 1082: { // date (int32 days since 2000-01-01, negative for pre-2000)
+        if (raw.length < 4) throw new Error('Truncated PostgreSQL binary date');
+        const days = raw.readInt32BE(0);
+        if (days === 0x7fffffff) return Infinity;
+        if (days === -0x80000000) return -Infinity;
+        return new Date(PG_EPOCH_MS + days * MS_PER_DAY);
+      }
+      case 1114: // timestamp
+      case 1184: { // timestamptz (int64 microseconds since 2000-01-01T00:00:00Z)
+        if (raw.length < 8) throw new Error('Truncated PostgreSQL binary timestamp');
+        const us = raw.readBigInt64BE(0);
+        if (us === 0x7fffffffffffffffn) return Infinity;
+        if (us === -0x8000000000000000n) return -Infinity;
+        const ms = us >= 0n ? us / 1000n : (us - 999n) / 1000n;
+        return new Date(PG_EPOCH_MS + Number(ms));
+      }
       case 3802: // jsonb (1-byte version prefix 0x01)
         if (raw.length < 1) throw new Error('Truncated PostgreSQL binary jsonb');
-        return JSON.parse(raw.subarray(1).toString('utf8'));
+        if (raw[0] !== 0x01) {
+          throw new Error(`Unsupported PostgreSQL binary jsonb version: ${raw[0]}`);
+        }
+        return JSON.parse(raw.subarray(1).toString('utf8'), safeJsonReviver);
       case 114: // json
-        return JSON.parse(raw.toString('utf8'));
+        return JSON.parse(raw.toString('utf8'), safeJsonReviver);
       default:
         return Buffer.from(raw);
     }
@@ -713,7 +787,7 @@ export function decodePgValue(oid, raw, formatCode, customParsers) {
       return str;
     case 114: // json
     case 3802: // jsonb
-      return JSON.parse(str);
+      return JSON.parse(str, safeJsonReviver);
     case 17: // bytea
       return decodeByteaText(str);
     case 1082: // date
@@ -723,6 +797,8 @@ export function decodePgValue(oid, raw, formatCode, customParsers) {
       return decodePgDate(str, false);
     case 1000: // _bool
       return parsePgArray(str, (s) => s === 't' || s === 'true' || s === '1');
+    case 1001: // _bytea
+      return parsePgArray(str, decodeByteaText);
     case 1005: // _int2
     case 1007: // _int4
       return parsePgArray(str, (s) => Number.parseInt(s, 10));
@@ -731,8 +807,18 @@ export function decodePgValue(oid, raw, formatCode, customParsers) {
     case 1021: // _float4
     case 1022: // _float8
       return parsePgArray(str, (s) => Number.parseFloat(s));
+    case 1182: // _date
+      return parsePgArray(str, (s) => decodePgDate(s, true));
+    case 1115: // _timestamp
+    case 1185: // _timestamptz
+      return parsePgArray(str, (s) => decodePgDate(s, false));
+    case 199: // _json
+    case 3807: // _jsonb
+      return parsePgArray(str, (s) => JSON.parse(s, safeJsonReviver));
     case 1231: // _numeric
+    case 1002: // _char
     case 1009: // _text
+    case 1014: // _bpchar
     case 1015: // _varchar
     case 2951: // _uuid
       return parsePgArray(str, (s) => s);
@@ -752,7 +838,16 @@ export function decodePgValue(oid, raw, formatCode, customParsers) {
  */
 function containsPlainObject(arr) {
   for (const item of arr) {
-    if (item === null || item === undefined || item instanceof Date) continue;
+    if (
+      item === null ||
+      item === undefined ||
+      types.isDate(item) ||
+      Buffer.isBuffer(item) ||
+      ArrayBuffer.isView(item) ||
+      types.isArrayBuffer(item)
+    ) {
+      continue;
+    }
     if (Array.isArray(item)) {
       if (containsPlainObject(item)) return true;
     } else if (typeof item === 'object') {
@@ -771,7 +866,21 @@ function formatPgArrayParam(arr) {
   const parts = arr.map((item) => {
     if (item === null || item === undefined) return 'NULL';
     if (Array.isArray(item)) return formatPgArrayParam(item);
-    if (item instanceof Date) return '"' + item.toISOString() + '"';
+    if (types.isDate(item)) {
+      if (Number.isNaN(item.getTime())) {
+        throw new RangeError('Cannot encode invalid Date parameter');
+      }
+      return '"' + item.toISOString() + '"';
+    }
+    if (Buffer.isBuffer(item)) {
+      return '"\\\\x' + item.toString('hex') + '"';
+    }
+    if (ArrayBuffer.isView(item)) {
+      return '"\\\\x' + Buffer.from(item.buffer, item.byteOffset, item.byteLength).toString('hex') + '"';
+    }
+    if (types.isArrayBuffer(item)) {
+      return '"\\\\x' + Buffer.from(new Uint8Array(item)).toString('hex') + '"';
+    }
     if (typeof item === 'boolean') return item ? 'true' : 'false';
     if (typeof item === 'number' || typeof item === 'bigint') return String(item);
     const s = String(item);
@@ -793,12 +902,20 @@ function encodePgParameter(value) {
   if (Buffer.isBuffer(value)) {
     return { isNull: false, oid: 17, format: 1, bytes: value };
   }
-  if (value instanceof Uint8Array) {
+  if (ArrayBuffer.isView(value)) {
     return {
       isNull: false,
       oid: 17,
       format: 1,
       bytes: Buffer.from(value.buffer, value.byteOffset, value.byteLength),
+    };
+  }
+  if (types.isArrayBuffer(value)) {
+    return {
+      isNull: false,
+      oid: 17,
+      format: 1,
+      bytes: Buffer.from(new Uint8Array(value)),
     };
   }
   if (typeof value === 'boolean') {
@@ -807,7 +924,10 @@ function encodePgParameter(value) {
   if (typeof value === 'number' || typeof value === 'bigint') {
     return { isNull: false, oid: 0, format: 0, bytes: Buffer.from(String(value), 'utf8') };
   }
-  if (value instanceof Date) {
+  if (types.isDate(value)) {
+    if (Number.isNaN(value.getTime())) {
+      throw new RangeError('Cannot encode invalid Date parameter');
+    }
     return { isNull: false, oid: 0, format: 0, bytes: Buffer.from(value.toISOString(), 'utf8') };
   }
   if (Array.isArray(value)) {
@@ -1292,6 +1412,7 @@ class PostgresWireClient extends EventEmitter {
   constructor(config) {
     super();
     this.config = config;
+    this._idleSince = 0;
     /** @type {net.Socket | tls.TLSSocket | null} */
     this.socket = null;
     this.isTls = false;
@@ -1625,6 +1746,11 @@ class PostgresWireClient extends EventEmitter {
     sock.on('error', (err) => {
       this._handleSocketFailure(err);
     });
+    sock.on('end', () => {
+      if (!this.broken) {
+        this._handleSocketFailure(new Error('PostgreSQL server closed the connection'));
+      }
+    });
     sock.on('close', () => {
       this.closed = true;
       if (!this.broken) {
@@ -1692,11 +1818,46 @@ class PostgresWireClient extends EventEmitter {
           this.backendSecretKey = payload.readInt32BE(4);
         }
         return;
-      case 0x4e: // 'N' NoticeResponse
-        this.emit('notice', parseErrorResponse(payload));
+      case 0x4e: { // 'N' NoticeResponse
+        const notice = parseErrorResponse(payload);
+        try {
+          this.emit('notice', notice);
+        } catch {
+          // Isolate listener errors from wire protocol framing
+        }
+        if (this.config.onNotice) {
+          try {
+            this.config.onNotice(notice);
+          } catch {
+            // Isolate user callback errors so healthy connections are never torn down
+          }
+        }
         return;
-      case 0x41: // 'A' NotificationResponse
+      }
+      case 0x41: { // 'A' NotificationResponse (Int32 pid + cstr channel + cstr payload)
+        if (payload.length >= 4) {
+          const processId = payload.readInt32BE(0);
+          const nul1 = payload.indexOf(0, 4);
+          const channel = payload.subarray(4, nul1 === -1 ? payload.length : nul1).toString('utf8');
+          const payloadStart = nul1 === -1 ? payload.length : nul1 + 1;
+          const nul2 = payload.indexOf(0, payloadStart);
+          const msgPayload = payload.subarray(payloadStart, nul2 === -1 ? payload.length : nul2).toString('utf8');
+          const notification = { processId, channel, payload: msgPayload };
+          try {
+            this.emit('notification', notification);
+          } catch {
+            // Isolate listener errors from wire protocol framing
+          }
+          if (this.config.onNotification) {
+            try {
+              this.config.onNotification(notification);
+            } catch {
+              // Isolate user callback errors so healthy connections are never torn down
+            }
+          }
+        }
         return;
+      }
       case 0x5a: { // 'Z' ReadyForQuery
         const statusChar = payload.length > 0 ? String.fromCharCode(payload[0]) : 'I';
         this.txStatus = statusChar === 'T' || statusChar === 'E' ? statusChar : 'I';
@@ -2458,8 +2619,10 @@ export class PostgresDriver {
     this._pendingClients = new Set();
     /** @type {Set<Promise<void>>} */
     this._closingPromises = new Set();
-    /** @type {Array<{ client: PostgresWireClient, timer: ReturnType<typeof setTimeout> | null }>} */
+    /** @type {PostgresWireClient[]} */
     this._idle = [];
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    this._idleSweepTimer = null;
     /** @type {Array<{ resolve: (c: PostgresConnection) => void, reject: (e: Error) => void, timer: ReturnType<typeof setTimeout>, cleanupSignal?: () => void, settled: boolean }>} */
     this._waiters = [];
     /** @type {Set<{ resolve: (c: PostgresConnection) => void, reject: (e: Error) => void, timer: ReturnType<typeof setTimeout>, cleanupSignal?: () => void, settled: boolean }>} */
@@ -2514,10 +2677,11 @@ export class PostgresDriver {
         const firstFailure = results.find((r) => r.status === 'rejected');
         if (firstFailure) {
           if (!this._connected) {
-            for (const entry of this._idle) {
-              if (entry.timer) clearTimeout(entry.timer);
+            if (this._idleSweepTimer) {
+              clearTimeout(this._idleSweepTimer);
+              this._idleSweepTimer = null;
             }
-            this._idle = [];
+            this._idle.length = 0;
             for (const client of Array.from(this._allClients)) {
               this._allClients.delete(client);
               this._terminateTracked(client);
@@ -2588,6 +2752,12 @@ export class PostgresDriver {
     return (
       !client.broken &&
       !client.closed &&
+      Boolean(
+        client.socket &&
+          !client.socket.destroyed &&
+          !client.socket.readableEnded &&
+          !client.socket.writableEnded
+      ) &&
       client.txStatus === 'I' &&
       client._active === null &&
       client._queue.length === 0
@@ -2610,16 +2780,70 @@ export class PostgresDriver {
    */
   _popHealthyIdleClient() {
     while (this._idle.length > 0) {
-      const entry = /** @type {NonNullable<typeof this._idle[0]>} */ (this._idle.pop());
-      if (entry.timer) clearTimeout(entry.timer);
-      if (!this._isClientHealthyIdle(entry.client)) {
-        this._allClients.delete(entry.client);
-        this._terminateTracked(entry.client);
+      const client = /** @type {PostgresWireClient} */ (this._idle.pop());
+      if (!this._isClientHealthyIdle(client)) {
+        this._allClients.delete(client);
+        this._terminateTracked(client);
         continue;
       }
-      return entry.client;
+      return client;
     }
     return null;
+  }
+
+  /**
+   * Schedule the shared idle-connection reaper timer (avoids per-query timer churn and
+   * ensures connections that were protected by `min` are reaped once the pool grows above `min`).
+   * @param {number} delayMs
+   */
+  _scheduleIdleSweep(delayMs) {
+    if (this._idleSweepTimer) {
+      clearTimeout(this._idleSweepTimer);
+      this._idleSweepTimer = null;
+    }
+    if (this._closed || this.config.idleTimeoutMs <= 0 || this._idle.length === 0) {
+      return;
+    }
+    this._idleSweepTimer = setTimeout(() => {
+      this._idleSweepTimer = null;
+      this._runIdleSweep();
+    }, Math.max(1, delayMs));
+    if (typeof this._idleSweepTimer.unref === 'function') {
+      this._idleSweepTimer.unref();
+    }
+  }
+
+  /**
+   * Evict idle clients that have exceeded `idleTimeoutMs` while respecting `config.min`.
+   */
+  _runIdleSweep() {
+    if (this._closed || this.config.idleTimeoutMs <= 0 || this._idle.length === 0) {
+      return;
+    }
+    const now = Date.now();
+    const timeout = this.config.idleTimeoutMs;
+    let nextRemaining = Infinity;
+    let i = 0;
+    while (i < this._idle.length) {
+      const client = this._idle[i];
+      const age = now - client._idleSince;
+      if (age >= timeout && this._allClients.size > this.config.min) {
+        this._idle.splice(i, 1);
+        this._allClients.delete(client);
+        this._terminateTracked(client);
+        continue;
+      }
+      const remaining = timeout - age;
+      if (remaining > 0 && remaining < nextRemaining) {
+        nextRemaining = remaining;
+      } else if (remaining <= 0 && nextRemaining === Infinity) {
+        nextRemaining = timeout;
+      }
+      i++;
+    }
+    if (this._idle.length > 0 && nextRemaining < Infinity) {
+      this._scheduleIdleSweep(nextRemaining);
+    }
   }
 
   /**
@@ -2627,10 +2851,13 @@ export class PostgresDriver {
    * @param {PostgresWireClient} client
    */
   _evictClient(client) {
-    const idx = this._idle.findIndex((entry) => entry.client === client);
+    const idx = this._idle.indexOf(client);
     if (idx !== -1) {
-      const [entry] = this._idle.splice(idx, 1);
-      if (entry.timer) clearTimeout(entry.timer);
+      this._idle.splice(idx, 1);
+    }
+    if (this._idle.length === 0 && this._idleSweepTimer) {
+      clearTimeout(this._idleSweepTimer);
+      this._idleSweepTimer = null;
     }
     this._allClients.delete(client);
     this._terminateTracked(client);
@@ -2661,18 +2888,11 @@ export class PostgresDriver {
       }
     }
 
-    /** @type {ReturnType<typeof setTimeout> | null} */
-    let timer = null;
-    if (this.config.idleTimeoutMs > 0) {
-      timer = setTimeout(() => {
-        if (this._allClients.size > this.config.min) {
-          this._evictClient(client);
-        }
-      }, this.config.idleTimeoutMs);
-      if (typeof timer.unref === 'function') timer.unref();
+    client._idleSince = Date.now();
+    this._idle.push(client);
+    if (!this._idleSweepTimer && this.config.idleTimeoutMs > 0) {
+      this._scheduleIdleSweep(this.config.idleTimeoutMs);
     }
-
-    this._idle.push({ client, timer });
   }
 
   /**
@@ -2945,10 +3165,11 @@ export class PostgresDriver {
         }
       }
 
-      for (const entry of this._idle) {
-        if (entry.timer) clearTimeout(entry.timer);
+      if (this._idleSweepTimer) {
+        clearTimeout(this._idleSweepTimer);
+        this._idleSweepTimer = null;
       }
-      this._idle = [];
+      this._idle.length = 0;
 
       const clients = new Set([...this._allClients, ...this._pendingClients]);
       this._allClients.clear();

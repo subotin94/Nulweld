@@ -7,7 +7,7 @@
 - **0 External Dependencies** (`dependencies: {}`, `devDependencies: {}`, `engines.node >= 24.0.0`, peer `@nulweld/schema`)
 - **Zero-Compile Native TypeScript** — `defineEntity()` + `col.*` runs directly under Node type stripping (plus built-in TypeORM-style decorators exported directly from `@nulweld/orm` and re-exported by `@nulweld/server/decorators`)
 - **Built-in SQLite (`node:sqlite`), PostgreSQL (PG v3 wire protocol), & MySQL wire drivers** — plus zero-dep adapters for external `pg` and `mysql2/promise` pools
-- **Production Safety** — parameterized SQL everywhere, `select(false)` hidden columns, optimistic locking, fail-closed scopes, and `NODE_ENV=production` `synchronize` protection
+- **Production Safety** — parameterized SQL everywhere, `select(false)` hidden columns, optimistic locking, fail-closed scopes, and fail-closed `synchronize` protection outside explicit development/test `NODE_ENV`
 
 ---
 
@@ -55,7 +55,7 @@ const dataSource = new DataSource({
   foreignKeys: true,
   busyTimeoutMs: 5000,
   entities: [UserEntity],
-  synchronize: process.env.NODE_ENV !== 'production',
+  synchronize: process.env.NODE_ENV === 'development',
 });
 
 await dataSource.initialize();
@@ -358,7 +358,7 @@ await dataSource.transaction(
 
 ## Schema Sync, Migrations & Seeders
 
-> **Production Safety:** `synchronize: true` is **hard-blocked** when `NODE_ENV === 'production'` (throws `ProductionSyncError`) unless `allowUnsafeProductionSync: true` is explicitly passed. Use migrations in production.
+> **Production Safety:** `synchronize: true` is **hard-blocked** (throws `ProductionSyncError`) unless `NODE_ENV` is explicitly `development`, `dev`, `test`, `testing` or `local` — an unset `NODE_ENV`, `staging` and typos all count as production — or `allowUnsafeProductionSync: true` is explicitly passed. Use migrations in production.
 
 ### Migrations (`SchemaBuilder` & `MigrationRunner`)
 

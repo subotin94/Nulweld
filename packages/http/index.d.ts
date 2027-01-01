@@ -3,6 +3,24 @@ import type { InjectionToken, ResolvePlugin, ResolveApp } from '../core/index.js
 export type ResponseType = 'auto' | 'json' | 'text' | 'blob' | 'arrayBuffer' | 'raw';
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS';
 
+export type HttpHeadersInput =
+  | Record<string, string | undefined | null>
+  | Headers
+  | ReadonlyArray<[string, string | undefined | null]>;
+
+export interface HttpRetryOptions {
+  limit?: number;
+  methods?: readonly string[];
+  statusCodes?: readonly number[];
+  delayMs?: number;
+  maxDelayMs?: number;
+  respectRetryAfter?: boolean;
+}
+
+export interface HttpSafeRedirectsOptions {
+  maxRedirects?: number;
+}
+
 export interface HttpRequestConfig {
   url: string;
   method: string;
@@ -12,11 +30,13 @@ export interface HttpRequestConfig {
   responseType: ResponseType;
   signal?: AbortSignal;
   credentials?: RequestCredentials;
+  retry?: number | HttpRetryOptions;
+  safeRedirects?: boolean | HttpSafeRedirectsOptions;
 }
 
 export interface HttpRequestOptions {
   method?: string;
-  headers?: Record<string, string | undefined | null> | Headers;
+  headers?: HttpHeadersInput;
   body?: any;
   params?: Record<string, any>;
   query?: Record<string, any>;
@@ -24,17 +44,24 @@ export interface HttpRequestOptions {
   responseType?: ResponseType;
   signal?: AbortSignal;
   credentials?: RequestCredentials;
+  retry?: number | HttpRetryOptions;
+  safeRedirects?: boolean | HttpSafeRedirectsOptions;
 }
 
 export interface HttpClientOptions {
   baseUrl?: string;
-  headers?: Record<string, string | undefined | null> | Headers;
+  headers?: HttpHeadersInput;
   timeoutMs?: number;
   credentials?: RequestCredentials;
+  retry?: number | HttpRetryOptions;
+  safeRedirects?: boolean | HttpSafeRedirectsOptions;
   onRequest?: (config: HttpRequestConfig) => HttpRequestConfig | void | Promise<HttpRequestConfig | void>;
   onError?: (error: HttpError, config: HttpRequestConfig) => void | Promise<void>;
   fetch?: typeof globalThis.fetch;
 }
+
+/** Brand present on every `HttpError` (`Symbol.for('nulweld.http.HttpError')`). */
+export declare const HTTP_ERROR_BRAND: unique symbol;
 
 export declare class HttpError extends Error {
   readonly name: 'HttpError';
@@ -145,7 +172,7 @@ export type RouteDescriptorInput =
       method: HttpMethod | string;
       path: string;
       fullPath?: string;
-      headers?: Record<string, string | undefined | null> | Headers;
+      headers?: HttpHeadersInput;
       timeoutMs?: number;
       responseType?: ResponseType;
       params?: any;
@@ -248,11 +275,13 @@ type HasRequiredKeys<T> =
         : true;
 
 export interface TypedCallRequestMeta {
-  headers?: Record<string, string | undefined | null> | Headers;
+  headers?: HttpHeadersInput;
   timeoutMs?: number;
   responseType?: ResponseType;
   signal?: AbortSignal;
   credentials?: RequestCredentials;
+  retry?: number | HttpRetryOptions;
+  safeRedirects?: boolean | HttpSafeRedirectsOptions;
 }
 
 export type TypedCallInput<C> = TypedCallRequestMeta &

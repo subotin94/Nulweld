@@ -399,17 +399,54 @@ const MULTI_PUNCTS = [
 const JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
 /**
+ * Check if character code is an ECMAScript LineTerminator (`\n`, `\r`, U+2028, U+2029).
+ * @param {number} code
+ */
+function isLineTerminatorCode(code) {
+  return code === 10 || code === 13 || code === 0x2028 || code === 0x2029;
+}
+
+const UNICODE_WS_RE = /[\s\ufeff]/;
+
+/**
+ * Check if character code is ECMAScript whitespace or LineTerminator.
+ * @param {number} code
+ */
+function isWhitespace(code) {
+  if (
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 12 ||
+    code === 11
+  ) {
+    return true;
+  }
+  if (code < 128) return false;
+  return (
+    code === 0x00a0 ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0xfeff ||
+    UNICODE_WS_RE.test(String.fromCharCode(code))
+  );
+}
+
+/**
  * Check if character code can start a JS identifier.
  * @param {number} code
  */
 function isIdentStart(code) {
-  return (
+  if (
     (code >= 65 && code <= 90) ||  // A-Z
     (code >= 97 && code <= 122) || // a-z
     code === 95 ||                 // _
-    code === 36 ||                 // $
-    code >= 128
-  );
+    code === 36                    // $
+  ) {
+    return true;
+  }
+  return code >= 128 && !isWhitespace(code);
 }
 
 /**
@@ -418,14 +455,6 @@ function isIdentStart(code) {
  */
 function isIdentPart(code) {
   return isIdentStart(code) || (code >= 48 && code <= 57);
-}
-
-/**
- * Check if character code is ASCII whitespace.
- * @param {number} code
- */
-function isWhitespace(code) {
-  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 0xfeff;
 }
 
 /**
@@ -448,7 +477,7 @@ function getLineCol(source, offset) {
   const limit = Math.min(offset, source.length);
   for (let i = 0; i < limit; i++) {
     const ch = source.charCodeAt(i);
-    if (ch === 10) {
+    if (ch === 10 || ch === 0x2028 || ch === 0x2029) {
       line++;
       lastLineStart = i + 1;
     } else if (ch === 13) {
@@ -487,6 +516,48 @@ function formatPropKey(name) {
 // ---------------------------------------------------------------------------
 
 /**
+ * @typedef {{
+ *   failedJsx: Set<number>,
+ *   genericCache: Map<string, boolean>,
+ *   depth: number,
+ *   filename: string,
+ * }} ScanState
+ */
+
+/**
+ * Create a shared per-compilation lookahead state so generic/JSX disambiguation
+ * memoizes results across the entire file and enforces `MAX_JSX_DEPTH` across all
+ * mutually recursive lookahead helpers (`scanBalanced`, `trySkipJsxInBalanced`,
+ * `skipTemplateLiteral`, `isTsGenericTypeParams`).
+ * @param {string} [filename='input.tsx']
+ * @returns {ScanState}
+ */
+function createScanState(filename = 'input.tsx') {
+  return {
+    failedJsx: new Set(),
+    genericCache: new Map(),
+    depth: 0,
+    filename,
+  };
+}
+
+/**
+ * Guard recursive lookahead depth against `MAX_JSX_DEPTH` so deeply nested alternating
+ * JSX/template/generic inputs throw a positioned SyntaxError instead of overflowing the V8 stack.
+ * @param {string} src
+ * @param {number} pos
+ * @param {ScanState} state
+ */
+function checkScanDepth(src, pos, state) {
+  if (state.depth >= MAX_JSX_DEPTH) {
+    const { line, col } = getLineCol(src, pos);
+    throw new SyntaxError(
+      `${state.filename}:${line}:${col}: JSX is nested too deeply (more than ${MAX_JSX_DEPTH} levels)`,
+    );
+  }
+}
+
+/**
  * Skip whitespace and JS comments starting at `p`, returning the next index.
  * @param {string} src
  * @param {number} p
@@ -504,7 +575,7 @@ function skipWsAndComments(src, p) {
       const next = src.charCodeAt(p + 1);
       if (next === 47) { // //
         p += 2;
-        while (p < len && src.charCodeAt(p) !== 10 && src.charCodeAt(p) !== 13) p++;
+        while (p < len && !isLineTerminatorCode(src.charCodeAt(p))) p++;
         continue;
       }
       if (next === 42) { // /*
@@ -565,263 +636,529 @@ function skipString(src, p) {
  * accurately balancing nested `${...}` expressions (including nested templates).
  * @param {string} src
  * @param {number} p
+ * @param {ScanState} [state]
  * @returns {number}
  */
-function skipTemplateLiteral(src, p) {
+function skipTemplateLiteral(src, p, state = createScanState()) {
   const len = src.length;
   if (p >= len || src.charCodeAt(p) !== 96) return p;
-  p++;
-  while (p < len) {
-    const tc = src.charCodeAt(p);
-    if (tc === 92) { // backslash escape
-      p += 2;
-      continue;
-    }
-    if (tc === 96) {
-      return p + 1;
-    }
-    if (tc === 36 && p + 1 < len && src.charCodeAt(p + 1) === 123) { // `${`
-      const afterBrace = scanBalanced(src, p + 1, 123, 125);
-      if (afterBrace === -1) return len;
-      p = afterBrace;
-      continue;
-    }
+  checkScanDepth(src, p, state);
+  state.depth++;
+  try {
     p++;
+    while (p < len) {
+      const tc = src.charCodeAt(p);
+      if (tc === 92) { // backslash escape
+        p += 2;
+        continue;
+      }
+      if (tc === 96) {
+        return p + 1;
+      }
+      if (tc === 36 && p + 1 < len && src.charCodeAt(p + 1) === 123) { // `${`
+        const afterBrace = scanBalanced(src, p + 1, 123, 125, state);
+        if (afterBrace === -1) return len;
+        p = afterBrace;
+        continue;
+      }
+      p++;
+    }
+    return len;
+  } finally {
+    state.depth--;
   }
-  return len;
+}
+
+/** Keywords that can directly precede a statement or class body `{ ... }` block. */
+const BLOCK_HEADER_KEYWORDS = new Set(['class', 'extends', 'try', 'finally', 'catch', 'else', 'do']);
+
+/** Valid ES2025 RegExp flag character codes (`d`, `g`, `i`, `m`, `s`, `u`, `v`, `y`). */
+const VALID_REGEX_FLAGS = new Set([100, 103, 105, 109, 115, 117, 118, 121]);
+
+/**
+ * Attempt to skip a balanced JSX element (`<Tag ...>...</Tag>`, `<Tag ... />`) or fragment (`<>...</>`)
+ * starting at `ltPos` inside `scanBalanced()`. Returns the index immediately after the JSX closing tag
+ * (or `/>`), or `-1` if `src` at `ltPos` is not a balanced JSX element (e.g. a TS generic parameter list).
+ * Uses `state.failedJsx` and `state.genericCache` to memoize results so scanning avoids exponential blowup.
+ * @param {string} src
+ * @param {number} ltPos
+ * @param {ScanState} [state]
+ * @returns {number}
+ */
+function trySkipJsxInBalanced(src, ltPos, state = createScanState()) {
+  const len = src.length;
+  if (ltPos >= len || src.charCodeAt(ltPos) !== 60) return -1;
+  if (state.failedJsx.has(ltPos)) return -1;
+  checkScanDepth(src, ltPos, state);
+
+  const fail = () => {
+    state.failedJsx.add(ltPos);
+    return -1;
+  };
+
+  state.depth++;
+  try {
+    // Never consume a TypeScript generic arrow/function/method parameter list (`<T,>(...) => ...`) as JSX.
+    if (isTsGenericTypeParams(src, ltPos, {}, state)) {
+      return fail();
+    }
+
+    let q = skipWsAndComments(src, ltPos + 1);
+    if (q >= len) return fail();
+
+    let tagName = '';
+    let isFragment = false;
+
+    if (src.charCodeAt(q) === 62) {
+      isFragment = true;
+      q++;
+    } else {
+      if (!isIdentStart(src.charCodeAt(q))) return fail();
+      const nameStart = q;
+      q++;
+      while (q < len && isJsxNamePart(src.charCodeAt(q))) q++;
+      while (q < len && src.charCodeAt(q) === 46) { // `.Member`
+        q++;
+        if (q >= len || !isIdentStart(src.charCodeAt(q))) return fail();
+        q++;
+        while (q < len && isIdentPart(src.charCodeAt(q))) q++;
+      }
+      tagName = src.slice(nameStart, q);
+
+      // Optional TS generic type arguments on JSX component tag (`<NcTable<Order> ... />`)
+      const peekTypeArgs = skipWsAndComments(src, q);
+      if (peekTypeArgs < len && src.charCodeAt(peekTypeArgs) === 60) {
+        const afterTypeArgs = scanBalanced(src, peekTypeArgs, 60, 62, state);
+        if (afterTypeArgs === -1) return fail();
+        q = afterTypeArgs;
+      }
+
+      let selfClosing = false;
+      let closedTag = false;
+      while (q < len) {
+        q = skipWsAndComments(src, q);
+        if (q >= len) return fail();
+        const ch = src.charCodeAt(q);
+        if (ch === 62) { // `>`
+          q++;
+          closedTag = true;
+          break;
+        }
+        if (ch === 47) { // `/>`
+          if (q + 1 < len && src.charCodeAt(q + 1) === 62) {
+            selfClosing = true;
+            closedTag = true;
+            q += 2;
+            break;
+          }
+          return fail();
+        }
+        if (ch === 123) { // Spread attribute `{...expr}`
+          const afterOpen = skipWsAndComments(src, q + 1);
+          if (!src.startsWith('...', afterOpen)) return fail();
+          const afterSpread = scanBalanced(src, q, 123, 125, state);
+          if (afterSpread === -1) return fail();
+          q = afterSpread;
+          continue;
+        }
+        if (!isIdentStart(ch)) return fail();
+        q++;
+        while (q < len && isJsxNamePart(src.charCodeAt(q))) q++;
+        q = skipWsAndComments(src, q);
+        if (q < len && src.charCodeAt(q) === 61) { // `=`
+          q = skipWsAndComments(src, q + 1);
+          if (q >= len) return fail();
+          const valChar = src.charCodeAt(q);
+          if (valChar === 34 || valChar === 39) {
+            const closeQ = src.indexOf(src[q], q + 1);
+            if (closeQ === -1) return fail();
+            q = closeQ + 1;
+          } else if (valChar === 123) {
+            const afterAttr = scanBalanced(src, q, 123, 125, state);
+            if (afterAttr === -1) return fail();
+            q = afterAttr;
+          } else if (valChar === 60) {
+            const afterNested = trySkipJsxInBalanced(src, q, state);
+            if (afterNested === -1) return fail();
+            q = afterNested;
+          } else {
+            return fail();
+          }
+        }
+      }
+      if (!closedTag) return fail();
+      if (selfClosing) return q;
+    }
+
+    // Scan JSX children until matching `</tagName>` (or `</>` for fragment)
+    while (q < len) {
+      const ch = src.charCodeAt(q);
+      if (ch === 123) { // `{expr}`
+        const afterExpr = scanBalanced(src, q, 123, 125, state);
+        if (afterExpr === -1) return fail();
+        q = afterExpr;
+        continue;
+      }
+      if (ch === 125) { // unmatched `}` cannot appear raw in JSX text
+        return fail();
+      }
+      if (ch === 60) { // `<`
+        const afterLt = skipWsAndComments(src, q + 1);
+        if (afterLt < len && src.charCodeAt(afterLt) === 47) { // closing tag `</...>`
+          let closeP = skipWsAndComments(src, afterLt + 1);
+          if (isFragment) {
+            if (closeP < len && src.charCodeAt(closeP) === 62) {
+              return closeP + 1;
+            }
+            return fail();
+          }
+          if (src.startsWith(tagName, closeP)) {
+            closeP += tagName.length;
+            if (closeP >= len || (!isJsxNamePart(src.charCodeAt(closeP)) && src.charCodeAt(closeP) !== 46)) {
+              closeP = skipWsAndComments(src, closeP);
+              if (closeP < len && src.charCodeAt(closeP) === 62) {
+                return closeP + 1;
+              }
+            }
+          }
+          return fail();
+        }
+        const afterChild = trySkipJsxInBalanced(src, q, state);
+        if (afterChild === -1) return fail();
+        q = afterChild;
+        continue;
+      }
+      q++;
+    }
+    return fail();
+  } finally {
+    state.depth--;
+  }
 }
 
 /**
  * Scan balanced delimiters (e.g. `(`..`)`, `<`..`>`, `{`..`}`, `[`..`]`) starting AT the opener.
  * Ignores `>` inside `=>` when scanning generic `<...>` arguments, skips strings, regex literals,
- * comments, and balances nested `${...}` template literals.
+ * comments, embedded JSX elements/fragments, and balances nested `${...}` template literals.
  * Returns index immediately after matching closer, or -1 if unbalanced.
  * @param {string} src
  * @param {number} p
  * @param {number} openCode
  * @param {number} closeCode
+ * @param {ScanState} [state]
  * @returns {number}
  */
-function scanBalanced(src, p, openCode, closeCode) {
+function scanBalanced(src, p, openCode, closeCode, state = createScanState()) {
   const len = src.length;
   if (p >= len || src.charCodeAt(p) !== openCode) return -1;
-  let depth = 0;
-  let canStartRegex = true;
-  let prevWasDot = false;
-  let prevWasControlKw = false;
-  /** @type {boolean[]} */
-  const parenCtrlStack = [];
-  /** @type {boolean[]} */
-  const braceBlockStack = [];
-  let prevTokenType = 'start'; // 'start' | 'punct' | 'ident' | 'keyword' | 'value'
-  let prevTokenVal = '';
+  checkScanDepth(src, p, state);
+  state.depth++;
+  try {
+    let depth = 0;
+    let canStartRegex = true;
+    let prevWasDot = false;
+    let prevWasControlKw = false;
+    let prevWasClassKw = false;
+    let prevWasClassHeaderIdent = false;
+    /** @type {boolean[]} */
+    const parenCtrlStack = [];
+    /** @type {boolean[]} */
+    const braceBlockStack = [];
+    let prevTokenType = 'start'; // 'start' | 'punct' | 'ident' | 'keyword' | 'value'
+    let prevTokenVal = '';
 
-  while (p < len) {
-    const ch = src.charCodeAt(p);
-    if (isWhitespace(ch)) {
-      p++;
-      continue;
-    }
-    if (ch === 34 || ch === 39) {
-      p = skipString(src, p);
-      canStartRegex = false;
-      prevWasDot = false;
-      prevWasControlKw = false;
-      prevTokenType = 'value';
-      prevTokenVal = '';
-      continue;
-    }
-    if (ch === 96) { // template literal (with nested `${...}`) inside balanced type/expr
-      p = skipTemplateLiteral(src, p);
-      canStartRegex = false;
-      prevWasDot = false;
-      prevWasControlKw = false;
-      prevTokenType = 'value';
-      prevTokenVal = '';
-      continue;
-    }
-    if (ch === 47) {
-      if (p + 1 < len) {
-        const next = src.charCodeAt(p + 1);
-        if (next === 47 || next === 42) {
-          p = skipWsAndComments(src, p);
-          continue;
-        }
+    const isBraceBlockStart = (bracePos) => {
+      const afterOpen = skipWsAndComments(src, bracePos + 1);
+      if (src.startsWith('...', afterOpen)) return false;
+      return (
+        prevTokenType === 'start' ||
+        (prevTokenType === 'punct' && (
+          prevTokenVal === ')' ||
+          prevTokenVal === '=>' ||
+          prevTokenVal === ';' ||
+          prevTokenVal === '}' ||
+          (prevTokenVal === '{' && braceBlockStack.length > 0 && braceBlockStack[braceBlockStack.length - 1])
+        )) ||
+        ((prevTokenType === 'keyword' || prevTokenType === 'ident') && BLOCK_HEADER_KEYWORDS.has(prevTokenVal)) ||
+        prevWasClassHeaderIdent
+      );
+    };
+
+    while (p < len) {
+      const ch = src.charCodeAt(p);
+      if (isWhitespace(ch)) {
+        p++;
+        continue;
       }
-      if (canStartRegex) {
-        // Attempt to scan a JS regex literal `/pattern/flags`
-        let rp = p + 1;
-        let inClass = false;
-        let closed = false;
-        while (rp < len) {
-          const rc = src.charCodeAt(rp);
-          if (rc === 92) { // backslash escape
-            rp += 2;
-            continue;
-          }
-          if (rc === 10 || rc === 13) break;
-          if (rc === 91) inClass = true;
-          else if (rc === 93) inClass = false;
-          else if (rc === 47 && !inClass) {
-            rp++;
-            while (rp < len && isIdentPart(src.charCodeAt(rp))) rp++;
-            closed = true;
-            break;
-          }
-          rp++;
-        }
-        if (closed) {
-          p = rp;
+      if (ch === 34 || ch === 39) {
+        p = skipString(src, p);
+        canStartRegex = false;
+        prevWasDot = false;
+        prevWasControlKw = false;
+        prevWasClassKw = false;
+        prevWasClassHeaderIdent = false;
+        prevTokenType = 'value';
+        prevTokenVal = '';
+        continue;
+      }
+      if (ch === 96) { // template literal (with nested `${...}`) inside balanced type/expr
+        p = skipTemplateLiteral(src, p, state);
+        canStartRegex = false;
+        prevWasDot = false;
+        prevWasControlKw = false;
+        prevWasClassKw = false;
+        prevWasClassHeaderIdent = false;
+        prevTokenType = 'value';
+        prevTokenVal = '';
+        continue;
+      }
+      if (ch === 60 && openCode !== 60 && canStartRegex) {
+        const jsxEnd = trySkipJsxInBalanced(src, p, state);
+        if (jsxEnd !== -1) {
+          p = jsxEnd;
           canStartRegex = false;
           prevWasDot = false;
           prevWasControlKw = false;
+          prevWasClassKw = false;
+          prevWasClassHeaderIdent = false;
           prevTokenType = 'value';
           prevTokenVal = '';
           continue;
         }
       }
-    }
-    // Inside `<...>` generic type arguments, `=>` is a function-type arrow, NOT a closing `>`.
-    if (ch === 61 && p + 1 < len && src.charCodeAt(p + 1) === 62) {
-      p += 2;
-      canStartRegex = true;
-      prevWasDot = false;
-      prevWasControlKw = false;
-      prevTokenType = 'punct';
-      prevTokenVal = '=>';
-      continue;
-    }
-    if (ch === openCode) {
-      depth++;
-      if (ch === 40) {
-        parenCtrlStack.push(prevWasControlKw);
-      } else if (ch === 123) {
-        const isBlock =
-          prevTokenType === 'start' ||
-          (prevTokenType === 'punct' && (prevTokenVal === ')' || prevTokenVal === '=>' || prevTokenVal === ';' || prevTokenVal === '}')) ||
-          (prevTokenType === 'keyword' && (prevTokenVal === 'else' || prevTokenVal === 'do')) ||
-          (prevTokenType === 'ident' && !EXPR_START_KEYWORDS.has(prevTokenVal));
-        braceBlockStack.push(isBlock);
+      if (ch === 47) {
+        if (p + 1 < len) {
+          const next = src.charCodeAt(p + 1);
+          if (next === 47 || next === 42) {
+            p = skipWsAndComments(src, p);
+            continue;
+          }
+        }
+        if (canStartRegex) {
+          // Do NOT treat a JSX closing tag `</Tag>` or fragment `</>` as a regex literal inside balanced delimiters
+          // (e.g. generic arrow params `<T,>(x: T, empty = <span>none</span>) => ...` or `{...}` JSX containers).
+          const isJsxCloseSlash =
+            prevTokenType === 'punct' &&
+            prevTokenVal === '<' &&
+            p > 0 &&
+            src.charCodeAt(p - 1) === 60 &&
+            /^(?:\s*>|\s*[A-Za-z_$][\w$.:-]*\s*>)/.test(src.slice(p + 1, Math.min(len, p + 128)));
+          if (!isJsxCloseSlash) {
+            // Attempt to scan a JS regex literal `/pattern/flags`
+            let rp = p + 1;
+            let inClass = false;
+            let closed = false;
+            while (rp < len) {
+              const rc = src.charCodeAt(rp);
+              if (rc === 92) { // backslash escape
+                if (rp + 1 < len && isLineTerminatorCode(src.charCodeAt(rp + 1))) break;
+                rp += 2;
+                continue;
+              }
+              if (isLineTerminatorCode(rc)) break;
+              if (rc === 91) inClass = true;
+              else if (rc === 93) inClass = false;
+              else if (rc === 47 && !inClass) {
+                // Do not let a JSX closing tag `</Tag>` or `</>` falsely close a regex scan
+                if (
+                  rp > p + 1 &&
+                  src.charCodeAt(rp - 1) === 60 &&
+                  /^(?:\s*>|\s*[A-Za-z_$][\w$.:-]*\s*>)/.test(src.slice(rp + 1, Math.min(len, rp + 128)))
+                ) {
+                  break;
+                }
+                let fp = rp + 1;
+                let flagsValid = true;
+                /** @type {Set<number>} */
+                const seenFlags = new Set();
+                while (fp < len && isIdentPart(src.charCodeAt(fp))) {
+                  const fc = src.charCodeAt(fp);
+                  if (!VALID_REGEX_FLAGS.has(fc) || seenFlags.has(fc)) {
+                    flagsValid = false;
+                    break;
+                  }
+                  seenFlags.add(fc);
+                  fp++;
+                }
+                if (flagsValid && !(seenFlags.has(117) && seenFlags.has(118))) {
+                  rp = fp;
+                  closed = true;
+                }
+                break;
+              }
+              rp++;
+            }
+            if (closed) {
+              p = rp;
+              canStartRegex = false;
+              prevWasDot = false;
+              prevWasControlKw = false;
+              prevWasClassKw = false;
+              prevWasClassHeaderIdent = false;
+              prevTokenType = 'value';
+              prevTokenVal = '';
+              continue;
+            }
+          }
+        }
       }
-      p++;
-      canStartRegex = true;
-      prevWasDot = false;
-      prevWasControlKw = false;
-      prevTokenType = 'punct';
-      prevTokenVal = src[p - 1];
-      continue;
-    }
-    if (ch === closeCode) {
-      depth--;
-      p++;
-      if (depth === 0) return p;
-      if (ch === 41) {
-        canStartRegex = Boolean(parenCtrlStack.length > 0 ? parenCtrlStack.pop() : false);
-      } else if (ch === 125) {
-        canStartRegex = Boolean(braceBlockStack.length > 0 ? braceBlockStack.pop() : false);
-      } else {
-        canStartRegex = false;
-      }
-      prevWasDot = false;
-      prevWasControlKw = false;
-      prevTokenType = 'punct';
-      prevTokenVal = src[p - 1];
-      continue;
-    }
-    // Identifier / keyword
-    if (isIdentStart(ch)) {
-      const idStart = p;
-      p++;
-      while (p < len && isIdentPart(src.charCodeAt(p))) p++;
-      const word = src.slice(idStart, p);
-      if (!prevWasDot && EXPR_START_KEYWORDS.has(word)) {
+      // Inside `<...>` generic type arguments, `=>` is a function-type arrow, NOT a closing `>`.
+      if (ch === 61 && p + 1 < len && src.charCodeAt(p + 1) === 62) {
+        p += 2;
         canStartRegex = true;
+        prevWasDot = false;
         prevWasControlKw = false;
-        prevTokenType = 'keyword';
-      } else if (!prevWasDot && CONTROL_PAREN_KEYWORDS.has(word)) {
-        canStartRegex = false;
-        prevWasControlKw = true;
-        prevTokenType = 'keyword';
-      } else {
-        canStartRegex = false;
-        prevWasControlKw = false;
-        prevTokenType = 'ident';
+        prevWasClassKw = false;
+        prevWasClassHeaderIdent = false;
+        prevTokenType = 'punct';
+        prevTokenVal = '=>';
+        continue;
       }
-      prevTokenVal = word;
+      if (ch === openCode) {
+        depth++;
+        if (ch === 40) {
+          parenCtrlStack.push(prevWasControlKw);
+        } else if (ch === 123) {
+          braceBlockStack.push(depth === 1 ? false : isBraceBlockStart(p));
+        }
+        p++;
+        canStartRegex = true;
+        prevWasDot = false;
+        prevWasControlKw = false;
+        prevWasClassKw = false;
+        prevWasClassHeaderIdent = false;
+        prevTokenType = 'punct';
+        prevTokenVal = src[p - 1];
+        continue;
+      }
+      if (ch === closeCode) {
+        depth--;
+        p++;
+        if (depth === 0) return p;
+        if (ch === 41) {
+          canStartRegex = Boolean(parenCtrlStack.length > 0 ? parenCtrlStack.pop() : false);
+        } else if (ch === 125) {
+          canStartRegex = Boolean(braceBlockStack.length > 0 ? braceBlockStack.pop() : false);
+        } else {
+          canStartRegex = false;
+        }
+        prevWasDot = false;
+        prevWasControlKw = false;
+        prevWasClassKw = false;
+        prevWasClassHeaderIdent = false;
+        prevTokenType = 'punct';
+        prevTokenVal = src[p - 1];
+        continue;
+      }
+      // Identifier / keyword
+      if (isIdentStart(ch)) {
+        const idStart = p;
+        p++;
+        while (p < len && isIdentPart(src.charCodeAt(p))) p++;
+        const word = src.slice(idStart, p);
+        const wasClassKw = prevWasClassKw;
+        if (!prevWasDot && EXPR_START_KEYWORDS.has(word)) {
+          canStartRegex = true;
+          prevWasControlKw = false;
+          prevWasClassKw = word === 'extends';
+          prevWasClassHeaderIdent = false;
+          prevTokenType = 'keyword';
+        } else if (!prevWasDot && CONTROL_PAREN_KEYWORDS.has(word)) {
+          canStartRegex = false;
+          prevWasControlKw = true;
+          prevWasClassKw = false;
+          prevWasClassHeaderIdent = false;
+          prevTokenType = 'keyword';
+        } else {
+          canStartRegex = false;
+          prevWasControlKw = false;
+          prevWasClassKw = !prevWasDot && word === 'class';
+          prevWasClassHeaderIdent = !prevWasDot && wasClassKw;
+          prevTokenType = 'ident';
+        }
+        prevTokenVal = word;
+        prevWasDot = false;
+        continue;
+      }
+      // Number literal
+      if (ch >= 48 && ch <= 57) {
+        p++;
+        while (p < len && (isIdentPart(src.charCodeAt(p)) || src.charCodeAt(p) === 46)) p++;
+        canStartRegex = false;
+        prevWasDot = false;
+        prevWasControlKw = false;
+        prevWasClassKw = false;
+        prevWasClassHeaderIdent = false;
+        prevTokenType = 'value';
+        prevTokenVal = '';
+        continue;
+      }
+      // Track nested delimiters & punctuators for accurate regex vs division
+      if (ch === 40) { // `(`
+        parenCtrlStack.push(prevWasControlKw);
+        canStartRegex = true;
+        prevTokenVal = '(';
+      } else if (ch === 41) { // `)`
+        canStartRegex = Boolean(parenCtrlStack.length > 0 ? parenCtrlStack.pop() : false);
+        prevTokenVal = ')';
+      } else if (ch === 123) { // `{`
+        braceBlockStack.push(isBraceBlockStart(p));
+        canStartRegex = true;
+        prevTokenVal = '{';
+      } else if (ch === 125) { // `}`
+        canStartRegex = Boolean(braceBlockStack.length > 0 ? braceBlockStack.pop() : false);
+        prevTokenVal = '}';
+      } else if (ch === 93) { // `]`
+        canStartRegex = false;
+        prevTokenVal = ']';
+      } else if (ch === 46) { // `.`
+        prevWasDot = true;
+        canStartRegex = false;
+        prevWasControlKw = false;
+        prevWasClassKw = false;
+        prevWasClassHeaderIdent = false;
+        prevTokenType = 'punct';
+        prevTokenVal = '.';
+        p++;
+        continue;
+      } else if (ch === 63 && p + 1 < len && src.charCodeAt(p + 1) === 46) { // `?.`
+        prevWasDot = true;
+        canStartRegex = false;
+        prevWasControlKw = false;
+        prevWasClassKw = false;
+        prevWasClassHeaderIdent = false;
+        prevTokenType = 'punct';
+        prevTokenVal = '?.';
+        p += 2;
+        continue;
+      } else if ((ch === 43 || ch === 45) && p + 1 < len && src.charCodeAt(p + 1) === ch) { // `++` / `--`
+        canStartRegex = false;
+        prevWasDot = false;
+        prevWasControlKw = false;
+        prevWasClassKw = false;
+        prevWasClassHeaderIdent = false;
+        prevTokenType = 'punct';
+        prevTokenVal = ch === 43 ? '++' : '--';
+        p += 2;
+        continue;
+      } else if (ch === 33) { // `!` (postfix non-null if !canStartRegex)
+        prevTokenVal = '!';
+        // Leave canStartRegex unchanged: prefix `!` keeps true, postfix `!` keeps false
+      } else {
+        canStartRegex = true;
+        prevTokenVal = src[p];
+      }
       prevWasDot = false;
-      continue;
-    }
-    // Number literal
-    if (ch >= 48 && ch <= 57) {
+      prevWasControlKw = false;
+      prevWasClassKw = false;
+      prevWasClassHeaderIdent = false;
+      prevTokenType = 'punct';
       p++;
-      while (p < len && (isIdentPart(src.charCodeAt(p)) || src.charCodeAt(p) === 46)) p++;
-      canStartRegex = false;
-      prevWasDot = false;
-      prevWasControlKw = false;
-      prevTokenType = 'value';
-      prevTokenVal = '';
-      continue;
     }
-    // Track nested delimiters & punctuators for accurate regex vs division
-    if (ch === 40) { // `(`
-      parenCtrlStack.push(prevWasControlKw);
-      canStartRegex = true;
-      prevTokenVal = '(';
-    } else if (ch === 41) { // `)`
-      canStartRegex = Boolean(parenCtrlStack.length > 0 ? parenCtrlStack.pop() : false);
-      prevTokenVal = ')';
-    } else if (ch === 123) { // `{`
-      const isBlock =
-        prevTokenType === 'start' ||
-        (prevTokenType === 'punct' && (prevTokenVal === ')' || prevTokenVal === '=>' || prevTokenVal === ';' || prevTokenVal === '}')) ||
-        (prevTokenType === 'keyword' && (prevTokenVal === 'else' || prevTokenVal === 'do')) ||
-        (prevTokenType === 'ident' && !EXPR_START_KEYWORDS.has(prevTokenVal));
-      braceBlockStack.push(isBlock);
-      canStartRegex = true;
-      prevTokenVal = '{';
-    } else if (ch === 125) { // `}`
-      canStartRegex = Boolean(braceBlockStack.length > 0 ? braceBlockStack.pop() : false);
-      prevTokenVal = '}';
-    } else if (ch === 93) { // `]`
-      canStartRegex = false;
-      prevTokenVal = ']';
-    } else if (ch === 46) { // `.`
-      prevWasDot = true;
-      canStartRegex = false;
-      prevWasControlKw = false;
-      prevTokenType = 'punct';
-      prevTokenVal = '.';
-      p++;
-      continue;
-    } else if (ch === 63 && p + 1 < len && src.charCodeAt(p + 1) === 46) { // `?.`
-      prevWasDot = true;
-      canStartRegex = false;
-      prevWasControlKw = false;
-      prevTokenType = 'punct';
-      prevTokenVal = '?.';
-      p += 2;
-      continue;
-    } else if ((ch === 43 || ch === 45) && p + 1 < len && src.charCodeAt(p + 1) === ch) { // `++` / `--`
-      canStartRegex = false;
-      prevWasDot = false;
-      prevWasControlKw = false;
-      prevTokenType = 'punct';
-      prevTokenVal = ch === 43 ? '++' : '--';
-      p += 2;
-      continue;
-    } else if (ch === 33) { // `!` (postfix non-null if !canStartRegex)
-      prevTokenVal = '!';
-      // Leave canStartRegex unchanged: prefix `!` keeps true, postfix `!` keeps false
-    } else {
-      canStartRegex = true;
-      prevTokenVal = src[p];
-    }
-    prevWasDot = false;
-    prevWasControlKw = false;
-    prevTokenType = 'punct';
-    p++;
+    return -1;
+  } finally {
+    state.depth--;
   }
-  return -1;
 }
 
 /**
@@ -878,21 +1215,22 @@ function isStatementStartKeywordAt(src, pos) {
  * @param {string} src
  * @param {number} fromPos
  * @param {string} tagName
+ * @param {ScanState} [state]
  * @returns {boolean}
  */
-function hasJsxCloseTagOnCurrentLine(src, fromPos, tagName) {
+function hasJsxCloseTagOnCurrentLine(src, fromPos, tagName, state = createScanState()) {
   const len = src.length;
   let lineEnd = fromPos;
   while (lineEnd < len) {
     const c = src.charCodeAt(lineEnd);
-    if (c === 10 || c === 13) break;
+    if (isLineTerminatorCode(c)) break;
     lineEnd++;
   }
   let p = fromPos;
   while (p < lineEnd) {
     const c = src.charCodeAt(p);
     if (c === 123) { // `{`
-      const afterBrace = scanBalanced(src, p, 123, 125);
+      const afterBrace = scanBalanced(src, p, 123, 125, state);
       if (afterBrace === -1 || afterBrace > lineEnd) {
         p++;
         continue;
@@ -924,11 +1262,12 @@ function hasJsxCloseTagOnCurrentLine(src, fromPos, tagName) {
  * @param {string} src
  * @param {number} startPos
  * @param {string} tagName
- * @param {{ checkStmtBoundary?: boolean }} [options]
+ * @param {{ checkStmtBoundary?: boolean, state?: ScanState }} [options]
  * @returns {boolean}
  */
 function hasMatchingJsxCloseTag(src, startPos, tagName, options = {}) {
   const checkStmtBoundary = Boolean(options.checkStmtBoundary);
+  const state = options.state ?? createScanState();
   const len = src.length;
   let k = startPos;
   let tagDepth = 1;
@@ -938,7 +1277,7 @@ function hasMatchingJsxCloseTag(src, startPos, tagName, options = {}) {
   while (k < len) {
     const ch = src.charCodeAt(k);
     if (isWhitespace(ch)) {
-      if ((ch === 10 || ch === 13) && hasBodyToken && tagDepth === 1) {
+      if (isLineTerminatorCode(ch) && hasBodyToken && tagDepth === 1) {
         sawNewlineAfterToken = true;
       }
       k++;
@@ -947,9 +1286,9 @@ function hasMatchingJsxCloseTag(src, startPos, tagName, options = {}) {
     // Skip `//` line comments (avoiding URL schemes like `http://` and single-line JSX text before `</tagName>`)
     if (ch === 47 && k + 1 < len && src.charCodeAt(k + 1) === 47) {
       const prevCh = k > 0 ? src.charCodeAt(k - 1) : -1;
-      if (prevCh !== 58 && !hasJsxCloseTagOnCurrentLine(src, k + 2, tagName)) { // not `://` or JSX text
+      if (prevCh !== 58 && !hasJsxCloseTagOnCurrentLine(src, k + 2, tagName, state)) { // not `://` or JSX text
         k += 2;
-        while (k < len && src.charCodeAt(k) !== 10 && src.charCodeAt(k) !== 13) k++;
+        while (k < len && !isLineTerminatorCode(src.charCodeAt(k))) k++;
         if (hasBodyToken && tagDepth === 1) sawNewlineAfterToken = true;
         continue;
       }
@@ -962,7 +1301,7 @@ function hasMatchingJsxCloseTag(src, startPos, tagName, options = {}) {
     if (ch === 47 && k + 1 < len && src.charCodeAt(k + 1) === 42) {
       const closeComment = src.indexOf('*/', k + 2);
       if (closeComment !== -1) {
-        if (hasBodyToken && tagDepth === 1 && src.slice(k, closeComment + 2).includes('\n')) {
+        if (hasBodyToken && tagDepth === 1 && /[\n\r\u2028\u2029]/.test(src.slice(k, closeComment + 2))) {
           sawNewlineAfterToken = true;
         }
         k = closeComment + 2;
@@ -999,7 +1338,7 @@ function hasMatchingJsxCloseTag(src, startPos, tagName, options = {}) {
     }
     // Skip balanced template literals `` `...` ``
     if (ch === 96) {
-      const afterTpl = skipTemplateLiteral(src, k);
+      const afterTpl = skipTemplateLiteral(src, k, state);
       if (afterTpl > k + 1 && src.charCodeAt(afterTpl - 1) === 96) {
         hasBodyToken = true;
         sawNewlineAfterToken = false;
@@ -1014,7 +1353,7 @@ function hasMatchingJsxCloseTag(src, startPos, tagName, options = {}) {
           return false;
         }
         const between = src.slice(k + 1, afterSemi);
-        if (between.includes('\n') && !matchesJsxCloseTag(src, afterSemi, tagName)) {
+        if (/[\n\r\u2028\u2029]/.test(between) && !matchesJsxCloseTag(src, afterSemi, tagName)) {
           return false;
         }
       } else if (sawNewlineAfterToken && isStatementStartKeywordAt(src, k)) {
@@ -1022,7 +1361,7 @@ function hasMatchingJsxCloseTag(src, startPos, tagName, options = {}) {
       }
     }
     if (ch === 123) { // `{` — balanced JSX expression container
-      const afterBrace = scanBalanced(src, k, 123, 125);
+      const afterBrace = scanBalanced(src, k, 123, 125, state);
       if (afterBrace === -1) return false;
       hasBodyToken = true;
       sawNewlineAfterToken = false;
@@ -1068,14 +1407,14 @@ function hasMatchingJsxCloseTag(src, startPos, tagName, options = {}) {
               continue;
             }
             if (c === 123) {
-              const afterExpr = scanBalanced(src, p, 123, 125);
+              const afterExpr = scanBalanced(src, p, 123, 125, state);
               if (afterExpr === -1) break;
               p = afterExpr;
               lastNonWs = 125;
               continue;
             }
             if (c === 60 && p === skipWsAndComments(src, nameEnd)) {
-              const afterArgs = scanBalanced(src, p, 60, 62);
+              const afterArgs = scanBalanced(src, p, 60, 62, state);
               if (afterArgs === -1) break;
               p = afterArgs;
               lastNonWs = 62;
@@ -1109,17 +1448,41 @@ function hasMatchingJsxCloseTag(src, startPos, tagName, options = {}) {
 }
 
 /**
- * Bounded lookahead determining whether `<` at `ltPos` (in an expression-start position)
+ * Bounded, memoized lookahead determining whether `<` at `ltPos` (in an expression-start position)
  * begins a TypeScript generic parameter list (`<T,>(x: T) => ...`, `<T extends Foo>(...) => ...`,
  * `<T = any>(...) => ...`, `<const T>(...) => ...`, generic method `<T>(...) { ... }` in method-name
  * position, or type-level `<T>(x: T) => R`) rather than a JSX element (`<div>...</div>`, `<NcButton />`).
  * @param {string} src
  * @param {number} ltPos
  * @param {{ allowMethodDef?: boolean }} [options]
+ * @param {ScanState} [state]
  * @returns {boolean}
  */
-function isTsGenericTypeParams(src, ltPos, options = {}) {
+function isTsGenericTypeParams(src, ltPos, options = {}, state = createScanState()) {
   const allowMethodDef = Boolean(options.allowMethodDef);
+  const cacheKey = `${ltPos}:${allowMethodDef ? 1 : 0}`;
+  const cached = state.genericCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  checkScanDepth(src, ltPos, state);
+  state.depth++;
+  let result = false;
+  try {
+    result = isTsGenericTypeParamsUncached(src, ltPos, allowMethodDef, state);
+  } finally {
+    state.depth--;
+  }
+  state.genericCache.set(cacheKey, result);
+  return result;
+}
+
+/**
+ * @param {string} src
+ * @param {number} ltPos
+ * @param {boolean} allowMethodDef
+ * @param {ScanState} state
+ * @returns {boolean}
+ */
+function isTsGenericTypeParamsUncached(src, ltPos, allowMethodDef, state) {
   const len = src.length;
   let p = skipWsAndComments(src, ltPos + 1);
   if (p >= len) return false;
@@ -1128,7 +1491,10 @@ function isTsGenericTypeParams(src, ltPos, options = {}) {
   if (src.charCodeAt(p) === 62) return false;
 
   let paramCount = 0;
-  let hasTsMarker = false; // trailing comma, multiple params, `extends`, `=`, or `const`
+  let hasTsMarker = false; // trailing comma, multiple params, `extends`, `=`, or `const`/`in`/`out`
+  let hasStrongTsMarker = false; // markers that cannot arise from `<in|out|const attr[=val]>` JSX tags
+  let usedModifierOnFirst = false;
+  let origFirstIdent = '';
   let singleIdent = '';
 
   while (p < len) {
@@ -1148,36 +1514,43 @@ function isTsGenericTypeParams(src, ltPos, options = {}) {
     p++;
     while (p < len && isIdentPart(src.charCodeAt(p))) p++;
     let ident = src.slice(idStart, p);
+    if (paramCount === 0) origFirstIdent = ident;
 
     // Dotted `<Ctx.Provider>` or hyphenated `<my-el>` is ALWAYS JSX
     if (p < len && (src.charCodeAt(p) === 46 || src.charCodeAt(p) === 45 || src.charCodeAt(p) === 58)) {
       return false;
     }
 
-    // Handle TS 5.0+ type parameter modifiers: `const`, `in`, `out`
-    if (ident === 'const' || ident === 'in' || ident === 'out') {
+    // Handle TS 4.7+/5.0+ type parameter modifiers (including combinations like `in out T`, `const out T`, `const in out T`)
+    const seenMods = new Set();
+    while ((ident === 'const' || ident === 'in' || ident === 'out') && !seenMods.has(ident)) {
       const afterMod = skipWsAndComments(src, p);
-      if (afterMod < len && isIdentStart(src.charCodeAt(afterMod))) {
-        const nextIdStart = afterMod;
-        let q = afterMod + 1;
-        while (q < len && isIdentPart(src.charCodeAt(q))) q++;
-        const nextWord = src.slice(nextIdStart, q);
-        // Only treat as modifier if next word is NOT followed by `=` (JSX attr) or `/>`
-        const afterNext = skipWsAndComments(src, q);
-        if (nextWord !== 'extends' && afterNext < len) {
-          const c = src.charCodeAt(afterNext);
-          if (c === 44 || c === 62 || c === 61 || isIdentStart(c)) {
-            hasTsMarker = true;
-            ident = nextWord;
-            p = q;
-          }
-        }
+      if (afterMod >= len || !isIdentStart(src.charCodeAt(afterMod))) break;
+      const nextIdStart = afterMod;
+      let q = afterMod + 1;
+      while (q < len && isIdentPart(src.charCodeAt(q))) q++;
+      const nextWord = src.slice(nextIdStart, q);
+      // Only treat as modifier if next word is NOT followed by `/>` or `extends`
+      const afterNext = skipWsAndComments(src, q);
+      if (nextWord === 'extends' || afterNext >= len) break;
+      const c = src.charCodeAt(afterNext);
+      if (c === 44 || c === 62 || c === 61 || isIdentStart(c)) {
+        seenMods.add(ident);
+        hasTsMarker = true;
+        if (paramCount === 0) usedModifierOnFirst = true;
+        ident = nextWord;
+        p = q;
+      } else {
+        break;
       }
     }
 
     paramCount++;
     if (paramCount === 1) singleIdent = ident;
-    else hasTsMarker = true;
+    else {
+      hasTsMarker = true;
+      hasStrongTsMarker = true;
+    }
 
     p = skipWsAndComments(src, p);
     if (p >= len) return false;
@@ -1193,7 +1566,8 @@ function isTsGenericTypeParams(src, ltPos, options = {}) {
       const extChar = src.charCodeAt(afterExt);
       if (extChar === 62 || extChar === 47 || extChar === 61) return false;
       hasTsMarker = true;
-      p = skipTypeExprUntil(src, afterExt);
+      hasStrongTsMarker = true;
+      p = skipTypeExprUntil(src, afterExt, state);
       if (p === -1) return false;
       p = skipWsAndComments(src, p);
     }
@@ -1201,8 +1575,11 @@ function isTsGenericTypeParams(src, ltPos, options = {}) {
     // Optional `= DefaultType`
     if (p < len && src.charCodeAt(p) === 61) {
       hasTsMarker = true;
+      if (!(paramCount === 1 && usedModifierOnFirst)) {
+        hasStrongTsMarker = true;
+      }
       p = skipWsAndComments(src, p + 1);
-      p = skipTypeExprUntil(src, p);
+      p = skipTypeExprUntil(src, p, state);
       if (p === -1) return false;
       p = skipWsAndComments(src, p);
     }
@@ -1211,6 +1588,7 @@ function isTsGenericTypeParams(src, ltPos, options = {}) {
     const sep = src.charCodeAt(p);
     if (sep === 44) { // `,`
       hasTsMarker = true;
+      hasStrongTsMarker = true;
       p++;
       continue;
     }
@@ -1229,7 +1607,22 @@ function isTsGenericTypeParams(src, ltPos, options = {}) {
     return false;
   }
 
-  const afterParen = scanBalanced(src, afterGt, 40, 41);
+  // A TS function/arrow/method parameter list `(...)` can only begin with `)`, `...`, `{`, `[`, `@`, or an identifier.
+  const firstParam = skipWsAndComments(src, afterGt + 1);
+  if (firstParam >= len) return false;
+  const firstParamCh = src.charCodeAt(firstParam);
+  if (
+    firstParamCh !== 41 && // `)`
+    firstParamCh !== 123 && // `{`
+    firstParamCh !== 91 && // `[`
+    firstParamCh !== 64 && // `@`
+    !isIdentStart(firstParamCh) &&
+    !(firstParamCh === 46 && src.startsWith('...', firstParam))
+  ) {
+    return false;
+  }
+
+  const afterParen = scanBalanced(src, afterGt, 40, 41, state);
   if (afterParen === -1) return false;
 
   let q = skipWsAndComments(src, afterParen);
@@ -1271,7 +1664,7 @@ function isTsGenericTypeParams(src, ltPos, options = {}) {
       if (ch === 96) {
         sawTypeToken = true;
         prevNonWsCode = ch;
-        q = skipTemplateLiteral(src, q);
+        q = skipTemplateLiteral(src, q, state);
         continue;
       }
       if (ch === 47 && q + 1 < len && (src.charCodeAt(q + 1) === 47 || src.charCodeAt(q + 1) === 42)) {
@@ -1330,13 +1723,21 @@ function isTsGenericTypeParams(src, ltPos, options = {}) {
   if (!foundFnSignature) return false;
 
   // If we have an explicit TS generic marker (`<T,>`, `<T, U>`, `<T extends ...>`, `<T = ...>`, `<const T>`),
-  // it is unequivocally a TS generic arrow/function/method.
-  if (hasTsMarker) return true;
+  // it is a TS generic arrow/function/method — EXCEPT when the marker came solely from a `const`/`in`/`out`
+  // prefix (with or without `=`), which is ambiguous with JSX like `<in x="1">(a) => b</in>` or `<const flag>(a) => b</const>`.
+  if (hasTsMarker) {
+    if (!hasStrongTsMarker && usedModifierOnFirst && origFirstIdent) {
+      if (hasMatchingJsxCloseTag(src, signatureEnd, origFirstIdent, { checkStmtBoundary: matchedViaArrow, state })) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   // Single bare `<Ident>(...) { ... }` in method-name position:
   // confirm it is not JSX like `<Tag>(x) {y}</Tag>`.
   if (matchedViaMethodBody) {
-    return !hasMatchingJsxCloseTag(src, signatureEnd, singleIdent);
+    return !hasMatchingJsxCloseTag(src, signatureEnd, singleIdent, { state });
   }
 
   // Single bare `<Ident>(...) =>` or `<Ident>(...): ReturnType;`:
@@ -1344,10 +1745,10 @@ function isTsGenericTypeParams(src, ltPos, options = {}) {
   // from JSX text like `<code>(a) => a, b</code>`, `<code>(a) => a; b</code>`, `<code>(a) => a = 1</code>`,
   // or `<div>(x) => y</div >`.
   if (!matchedViaArrow) {
-    return !hasMatchingJsxCloseTag(src, signatureEnd, singleIdent);
+    return !hasMatchingJsxCloseTag(src, signatureEnd, singleIdent, { state });
   }
 
-  if (hasMatchingJsxCloseTag(src, signatureEnd, singleIdent, { checkStmtBoundary: true })) {
+  if (hasMatchingJsxCloseTag(src, signatureEnd, singleIdent, { checkStmtBoundary: true, state })) {
     return false;
   }
 
@@ -1363,7 +1764,7 @@ function isTsGenericTypeParams(src, ltPos, options = {}) {
   while (r < len) {
     const ch = src.charCodeAt(r);
     if (isWhitespace(ch)) {
-      if ((ch === 10 || ch === 13) && hasBodyToken && angleDepth === 0 && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      if (isLineTerminatorCode(ch) && hasBodyToken && angleDepth === 0 && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
         sawNewlineAfterToken = true;
       }
       r++;
@@ -1376,7 +1777,7 @@ function isTsGenericTypeParams(src, ltPos, options = {}) {
         parenDepth === 0 &&
         braceDepth === 0 &&
         bracketDepth === 0 &&
-        hasJsxCloseTagOnCurrentLine(src, r + 2, singleIdent)
+        hasJsxCloseTagOnCurrentLine(src, r + 2, singleIdent, state)
       ) {
         hasBodyToken = true;
         sawNewlineAfterToken = false;
@@ -1384,7 +1785,7 @@ function isTsGenericTypeParams(src, ltPos, options = {}) {
         continue;
       }
       const nextR = skipWsAndComments(src, r);
-      if (src.slice(r, nextR).includes('\n') && hasBodyToken && angleDepth === 0 && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      if (/[\n\r\u2028\u2029]/.test(src.slice(r, nextR)) && hasBodyToken && angleDepth === 0 && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
         sawNewlineAfterToken = true;
       }
       r = nextR;
@@ -1399,7 +1800,7 @@ function isTsGenericTypeParams(src, ltPos, options = {}) {
     if (ch === 96) {
       hasBodyToken = true;
       sawNewlineAfterToken = false;
-      r = skipTemplateLiteral(src, r);
+      r = skipTemplateLiteral(src, r, state);
       continue;
     }
 
@@ -1452,9 +1853,10 @@ function isTsGenericTypeParams(src, ltPos, options = {}) {
  * Advance past a TS type expression inside `<T extends Type = Default>` until top-level `,`, `=`, or `>`.
  * @param {string} src
  * @param {number} p
+ * @param {ScanState} [state]
  * @returns {number}
  */
-function skipTypeExprUntil(src, p) {
+function skipTypeExprUntil(src, p, state = createScanState()) {
   const len = src.length;
   let angle = 0;
   let paren = 0;
@@ -1467,7 +1869,7 @@ function skipTypeExprUntil(src, p) {
       continue;
     }
     if (ch === 96) {
-      p = skipTemplateLiteral(src, p);
+      p = skipTemplateLiteral(src, p, state);
       continue;
     }
     if (ch === 47 && p + 1 < len && (src.charCodeAt(p + 1) === 47 || src.charCodeAt(p + 1) === 42)) {
@@ -1539,6 +1941,7 @@ class TsxTransformer {
     this.usesH = false;
     this.usesFragment = false;
     this.jsxDepth = 0;
+    this.scanState = createScanState(this.filename);
   }
 
   /**
@@ -1715,10 +2118,21 @@ class TsxTransformer {
       if (isWhitespace(ch)) {
         while (this.pos < len && isWhitespace(src.charCodeAt(this.pos))) {
           const wc = src.charCodeAt(this.pos);
-          if (wc === 10 || wc === 13) sawLineBreak = true;
+          if (isLineTerminatorCode(wc)) sawLineBreak = true;
           this.pos++;
         }
         out += src.slice(startPos, this.pos);
+        continue;
+      }
+
+      // Hashbang comment `#!...` at start of file
+      if (this.pos === 0 && !stopAtClosingBrace && ch === 35 && src.charCodeAt(1) === 33) {
+        this.pos += 2;
+        while (this.pos < len && !isLineTerminatorCode(src.charCodeAt(this.pos))) {
+          this.pos++;
+        }
+        out += src.slice(startPos, this.pos);
+        lastNonWsWasLineComment = true;
         continue;
       }
 
@@ -1727,7 +2141,7 @@ class TsxTransformer {
         const next = src.charCodeAt(this.pos + 1);
         if (next === 47) { // //
           this.pos += 2;
-          while (this.pos < len && src.charCodeAt(this.pos) !== 10 && src.charCodeAt(this.pos) !== 13) {
+          while (this.pos < len && !isLineTerminatorCode(src.charCodeAt(this.pos))) {
             this.pos++;
           }
           out += src.slice(startPos, this.pos);
@@ -1739,7 +2153,7 @@ class TsxTransformer {
           let closed = false;
           while (this.pos + 1 < len) {
             const bc = src.charCodeAt(this.pos);
-            if (bc === 10 || bc === 13) sawLineBreak = true;
+            if (isLineTerminatorCode(bc)) sawLineBreak = true;
             if (bc === 42 && src.charCodeAt(this.pos + 1) === 47) {
               this.pos += 2;
               closed = true;
@@ -1895,10 +2309,11 @@ class TsxTransformer {
         while (this.pos < len) {
           const rc = src.charCodeAt(this.pos);
           if (rc === 92) { // escape
+            if (this.pos + 1 < len && isLineTerminatorCode(src.charCodeAt(this.pos + 1))) break;
             this.pos += 2;
             continue;
           }
-          if (rc === 10 || rc === 13) break;
+          if (isLineTerminatorCode(rc)) break;
           if (rc === 91) inClass = true;
           else if (rc === 93) inClass = false;
           else if (rc === 47 && !inClass) {
@@ -1927,7 +2342,7 @@ class TsxTransformer {
         const allowMethodDef =
           prev.type === 'keyword' &&
           (Boolean(prev.maybeMethodName) || curFrame.kind === 'class' || curFrame.kind === 'object');
-        if (looksLikeJsxStart && !isTsGenericTypeParams(src, this.pos, { allowMethodDef })) {
+        if (looksLikeJsxStart && !isTsGenericTypeParams(src, this.pos, { allowMethodDef }, this.scanState)) {
           hasTokens = true;
           out += this.parseJsxElement();
           prev = { type: 'ident', value: this.factory };
@@ -2292,81 +2707,84 @@ class TsxTransformer {
    */
   parseJsxElement() {
     const openPos = this.pos;
-    if (this.jsxDepth >= MAX_JSX_DEPTH) {
+    if (this.jsxDepth >= MAX_JSX_DEPTH || this.scanState.depth >= MAX_JSX_DEPTH) {
       this.syntaxError(`JSX is nested too deeply (more than ${MAX_JSX_DEPTH} levels)`, openPos);
     }
     this.jsxDepth++;
-    this.pos++; // consume `<`
-    this.skipTagWs(); // allow whitespace/comments in `< >` and `< Tag>`
+    this.scanState.depth++;
+    try {
+      this.pos++; // consume `<`
+      this.skipTagWs(); // allow whitespace/comments in `< >` and `< Tag>`
 
-    const formatChildren = (header, children, endPos) => {
-      let out = header;
-      let emittedNl = countNewlines(out);
-      for (let i = 0; i < children.length; i++) {
-        const child = children[i];
-        const wantedNl = countNewlines(this.src, openPos, child.pos);
-        if (wantedNl > emittedNl) {
-          out += ',' + '\n'.repeat(wantedNl - emittedNl) + child.code;
-          emittedNl = wantedNl + countNewlines(child.code);
-        } else {
-          out += ', ' + child.code;
-          emittedNl += countNewlines(child.code);
+      const formatChildren = (header, children, endPos) => {
+        let out = header;
+        let emittedNl = countNewlines(out);
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i];
+          const wantedNl = countNewlines(this.src, openPos, child.pos);
+          if (wantedNl > emittedNl) {
+            out += ',' + '\n'.repeat(wantedNl - emittedNl) + child.code;
+            emittedNl = wantedNl + countNewlines(child.code);
+          } else {
+            out += ', ' + child.code;
+            emittedNl += countNewlines(child.code);
+          }
         }
-      }
-      const totalWanted = countNewlines(this.src, openPos, endPos);
-      if (totalWanted > emittedNl) {
-        out += '\n'.repeat(totalWanted - emittedNl);
-      }
-      return `${out})`;
-    };
+        const totalWanted = countNewlines(this.src, openPos, endPos);
+        if (totalWanted > emittedNl) {
+          out += '\n'.repeat(totalWanted - emittedNl);
+        }
+        return `${out})`;
+      };
 
-    // Fragment shorthand `<>...</>` or `< >...</>`
-    if (this.pos < this.len && this.src.charCodeAt(this.pos) === 62) {
-      this.pos++; // consume `>`
+      // Fragment shorthand `<>...</>` or `< >...</>`
+      if (this.pos < this.len && this.src.charCodeAt(this.pos) === 62) {
+        this.pos++; // consume `>`
+        this.usesH = true;
+        this.usesFragment = true;
+        const children = this.parseJsxChildren('', openPos);
+        return formatChildren(`${this.factory}(${this.fragmentFactory}, null`, children, this.pos);
+      }
+
+      const tagName = this.parseJsxTagName();
+
+      // Optional TS generic type arguments on component tag: `<NcTable<Order> ... />` or `<NcTable <Order> ... />`
+      const peekTypeArgs = skipWsAndComments(this.src, this.pos);
+      if (peekTypeArgs < this.len && this.src.charCodeAt(peekTypeArgs) === 60) {
+        const afterTypeArgs = scanBalanced(this.src, peekTypeArgs, 60, 62, this.scanState);
+        if (afterTypeArgs === -1) {
+          this.syntaxError(`Unterminated type arguments on <${tagName}>`, peekTypeArgs);
+        }
+        this.pos = afterTypeArgs;
+      }
+
+      const { propsCode, selfClosing } = this.parseJsxAttributes(tagName, openPos);
+
       this.usesH = true;
-      this.usesFragment = true;
-      const children = this.parseJsxChildren('', openPos);
-      this.jsxDepth--;
-      return formatChildren(`${this.factory}(${this.fragmentFactory}, null`, children, this.pos);
-    }
+      const isIntrinsic =
+        tagName.includes(':') ||
+        tagName.includes('-') ||
+        (!tagName.includes('.') &&
+          tagName.charCodeAt(0) >= 97 &&
+          tagName.charCodeAt(0) <= 122);
+      const tagExpr = isIntrinsic ? JSON.stringify(tagName) : tagName;
 
-    const tagName = this.parseJsxTagName();
-
-    // Optional TS generic type arguments on component tag: `<NcTable<Order> ... />` or `<NcTable <Order> ... />`
-    const peekTypeArgs = skipWsAndComments(this.src, this.pos);
-    if (peekTypeArgs < this.len && this.src.charCodeAt(peekTypeArgs) === 60) {
-      const afterTypeArgs = scanBalanced(this.src, peekTypeArgs, 60, 62);
-      if (afterTypeArgs === -1) {
-        this.syntaxError(`Unterminated type arguments on <${tagName}>`, peekTypeArgs);
+      if (selfClosing) {
+        let out = `${this.factory}(${tagExpr}, ${propsCode}`;
+        const totalWanted = countNewlines(this.src, openPos, this.pos);
+        const emittedNl = countNewlines(out);
+        if (totalWanted > emittedNl) {
+          out += '\n'.repeat(totalWanted - emittedNl);
+        }
+        return `${out})`;
       }
-      this.pos = afterTypeArgs;
-    }
 
-    const { propsCode, selfClosing } = this.parseJsxAttributes(tagName, openPos);
-
-    this.usesH = true;
-    const isIntrinsic =
-      tagName.includes(':') ||
-      tagName.includes('-') ||
-      (!tagName.includes('.') &&
-        tagName.charCodeAt(0) >= 97 &&
-        tagName.charCodeAt(0) <= 122);
-    const tagExpr = isIntrinsic ? JSON.stringify(tagName) : tagName;
-
-    if (selfClosing) {
-      let out = `${this.factory}(${tagExpr}, ${propsCode}`;
-      const totalWanted = countNewlines(this.src, openPos, this.pos);
-      const emittedNl = countNewlines(out);
-      if (totalWanted > emittedNl) {
-        out += '\n'.repeat(totalWanted - emittedNl);
-      }
+      const children = this.parseJsxChildren(tagName, openPos);
+      return formatChildren(`${this.factory}(${tagExpr}, ${propsCode}`, children, this.pos);
+    } finally {
       this.jsxDepth--;
-      return `${out})`;
+      this.scanState.depth--;
     }
-
-    const children = this.parseJsxChildren(tagName, openPos);
-    this.jsxDepth--;
-    return formatChildren(`${this.factory}(${tagExpr}, ${propsCode}`, children, this.pos);
   }
 
   /**
@@ -2792,21 +3210,25 @@ export function hasCodeDecorator(source) {
   while (p < len) {
     const ch = source.charCodeAt(p);
     if (isWhitespace(ch)) {
-      if (ch === 10 || ch === 13) sawLineBreak = true;
+      if (isLineTerminatorCode(ch)) sawLineBreak = true;
       p++;
+      continue;
+    }
+    if (p === 0 && ch === 35 && source.charCodeAt(1) === 33) { // shebang `#!`
+      while (p < len && !isLineTerminatorCode(source.charCodeAt(p))) p++;
       continue;
     }
     if (ch === 47 && p + 1 < len) {
       const next = source.charCodeAt(p + 1);
       if (next === 47) {
         p += 2;
-        while (p < len && source.charCodeAt(p) !== 10 && source.charCodeAt(p) !== 13) p++;
+        while (p < len && !isLineTerminatorCode(source.charCodeAt(p))) p++;
         continue;
       }
       if (next === 42) {
         p += 2;
         while (p + 1 < len && !(source.charCodeAt(p) === 42 && source.charCodeAt(p + 1) === 47)) {
-          if (source.charCodeAt(p) === 10 || source.charCodeAt(p) === 13) sawLineBreak = true;
+          if (isLineTerminatorCode(source.charCodeAt(p))) sawLineBreak = true;
           p++;
         }
         p = Math.min(p + 2, len);
@@ -2817,8 +3239,12 @@ export function hasCodeDecorator(source) {
         let inClass = false;
         while (p < len) {
           const rc = source.charCodeAt(p);
-          if (rc === 92) { p += 2; continue; }
-          if (rc === 10 || rc === 13) break;
+          if (rc === 92) {
+            if (p + 1 < len && isLineTerminatorCode(source.charCodeAt(p + 1))) break;
+            p += 2;
+            continue;
+          }
+          if (isLineTerminatorCode(rc)) break;
           if (rc === 91) inClass = true;
           else if (rc === 93) inClass = false;
           else if (rc === 47 && !inClass) {
@@ -3334,11 +3760,22 @@ export function collectTopLevelBindings(jsCode) {
     while (pos < len) {
       const tc = jsCode.charCodeAt(pos);
       if (tc === 92) {
-        if (jsCode.charCodeAt(pos + 1) === 10) line++;
+        const nextTc = jsCode.charCodeAt(pos + 1);
+        if (nextTc === 13) {
+          line++;
+          pos += jsCode.charCodeAt(pos + 2) === 10 ? 3 : 2;
+          continue;
+        }
+        if (nextTc === 10 || nextTc === 0x2028 || nextTc === 0x2029) line++;
         pos += 2;
         continue;
       }
-      if (tc === 10) {
+      if (tc === 13) {
+        line++;
+        pos += jsCode.charCodeAt(pos + 1) === 10 ? 2 : 1;
+        continue;
+      }
+      if (tc === 10 || tc === 0x2028 || tc === 0x2029) {
         line++;
         pos++;
         continue;
@@ -3363,7 +3800,7 @@ export function collectTopLevelBindings(jsCode) {
   while (pos < len) {
     const ch = jsCode.charCodeAt(pos);
     if (isWhitespace(ch)) {
-      if (ch === 10) { line++; sawLineBreak = true; }
+      if (ch === 10 || ch === 0x2028 || ch === 0x2029) { line++; sawLineBreak = true; }
       else if (ch === 13) {
         if (jsCode.charCodeAt(pos + 1) === 10) pos++;
         line++;
@@ -3373,20 +3810,26 @@ export function collectTopLevelBindings(jsCode) {
       continue;
     }
     if (pos === 0 && ch === 35 && jsCode.charCodeAt(pos + 1) === 33) { // shebang `#!`
-      while (pos < len && jsCode.charCodeAt(pos) !== 10 && jsCode.charCodeAt(pos) !== 13) pos++;
+      while (pos < len && !isLineTerminatorCode(jsCode.charCodeAt(pos))) pos++;
       continue;
     }
     if (ch === 47 && pos + 1 < len) {
       const next = jsCode.charCodeAt(pos + 1);
       if (next === 47) {
         pos += 2;
-        while (pos < len && jsCode.charCodeAt(pos) !== 10 && jsCode.charCodeAt(pos) !== 13) pos++;
+        while (pos < len && !isLineTerminatorCode(jsCode.charCodeAt(pos))) pos++;
         continue;
       }
       if (next === 42) {
         pos += 2;
         while (pos + 1 < len && !(jsCode.charCodeAt(pos) === 42 && jsCode.charCodeAt(pos + 1) === 47)) {
-          if (jsCode.charCodeAt(pos) === 10) { line++; sawLineBreak = true; }
+          const bc = jsCode.charCodeAt(pos);
+          if (bc === 10 || bc === 0x2028 || bc === 0x2029) { line++; sawLineBreak = true; }
+          else if (bc === 13) {
+            if (jsCode.charCodeAt(pos + 1) === 10) pos++;
+            line++;
+            sawLineBreak = true;
+          }
           pos++;
         }
         pos = Math.min(pos + 2, len);
@@ -3397,8 +3840,12 @@ export function collectTopLevelBindings(jsCode) {
         let inClass = false;
         while (pos < len) {
           const rc = jsCode.charCodeAt(pos);
-          if (rc === 92) { pos += 2; continue; }
-          if (rc === 10 || rc === 13) break;
+          if (rc === 92) {
+            if (pos + 1 < len && isLineTerminatorCode(jsCode.charCodeAt(pos + 1))) break;
+            pos += 2;
+            continue;
+          }
+          if (isLineTerminatorCode(rc)) break;
           if (rc === 91) inClass = true;
           else if (rc === 93) inClass = false;
           else if (rc === 47 && !inClass) {
@@ -3422,7 +3869,12 @@ export function collectTopLevelBindings(jsCode) {
       const startLine = line;
       const endPos = skipString(jsCode, pos);
       for (let k = pos; k < endPos; k++) {
-        if (jsCode.charCodeAt(k) === 10) line++;
+        const sc = jsCode.charCodeAt(k);
+        if (sc === 10 || sc === 0x2028 || sc === 0x2029) line++;
+        else if (sc === 13) {
+          if (k + 1 < endPos && jsCode.charCodeAt(k + 1) === 10) k++;
+          line++;
+        }
       }
       pos = endPos;
       prev = { type: 'string', value: '' };

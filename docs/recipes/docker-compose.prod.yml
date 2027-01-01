@@ -1,0 +1,123 @@
+# Production-hardened Docker Compose stack: MySQL 8.0 + Pre-Deploy Migrations + Nulweld App
+#
+# Targets a MySQL-backed consumer backend project with ORM migrations (e.g. `my-api`).
+# Note: The sample `apps/erp-api` in this repo uses SQLite (no migrations) and reads
+# `DATABASE_PATH` + `CORS_ORIGINS`. To run `apps/erp-api` with `read_only: true`, drop the
+# `mysql`/`migrate` services and set `DATABASE_PATH=/tmp/nulweld.sqlite` (or mount a writable
+# volume) so SQLite does not hit `EROFS` on the read-only root filesystem.
+#
+# Usage:
+#   export APP_PROJECT="my-api"
+#   export MYSQL_ROOT_PASSWORD="$(openssl rand -hex 24)"
+#   export MYSQL_PASSWORD="$(openssl rand -hex 24)"
+#   export JWT_SECRET="$(openssl rand -hex 32)"
+#   export CORS_ORIGINS="https://app.example.com"
+#   docker compose -f docs/recipes/docker-compose.prod.yml up -d --build
+
+services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-nulweld_prod}
+      MYSQL_USER: ${MYSQL_USER:-nulweld}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --max-connections=200
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h 127.0.0.1 -uroot --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - backend
+
+  # One-shot pre-deploy migration runner (uses MySQL GET_LOCK advisory locking)
+  migrate:
+    build:
+      context: ../..
+      dockerfile: docs/recipes/Dockerfile
+      args:
+        APP_PROJECT: ${APP_PROJECT:?Set APP_PROJECT to your MySQL-backed backend project}
+    restart: "no"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      # Private bridge network (no TLS); use TLS (`ssl: { rejectUnauthorized: true }`) for managed cloud MySQL
+      MYSQL_URL: mysql://${MYSQL_USER:-nulweld}:${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}@mysql:3306/${MYSQL_DATABASE:-nulweld_prod}?allowPublicKeyRetrieval=true
+    # Points at the AOT-compiled ORM config inside `dist/` for your MySQL-backed backend project
+    command: ["node", "packages/cli/nulweld.mjs", "db:migrate", "--config", "dist/apps/${APP_PROJECT:?Set APP_PROJECT to your MySQL-backed backend project}/server/db.config.js"]
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - backend
+
+  app:
+    build:
+      context: ../..
+      dockerfile: docs/recipes/Dockerfile
+      args:
+        APP_PROJECT: ${APP_PROJECT:?Set APP_PROJECT to your MySQL-backed backend project}
+    restart: unless-stopped
+    init: true
+    stop_signal: SIGTERM
+    stop_grace_period: 25s
+    depends_on:
+      mysql:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
+      HOST: "0.0.0.0"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      # Private bridge network (no TLS); enable verified TLS when connecting to managed cloud MySQL
+      MYSQL_URL: mysql://${MYSQL_USER:-nulweld}:${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}@mysql:3306/${MYSQL_DATABASE:-nulweld_prod}?allowPublicKeyRetrieval=true
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET (min 32 chars)}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://app.example.com}
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 128M
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - backend
+
+volumes:
+  mysql_data:
+
+networks:
+  backend:
+    driver: bridge

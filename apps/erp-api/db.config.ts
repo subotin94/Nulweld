@@ -13,6 +13,8 @@ export const DEFAULT_SQLITE_PATH = path.resolve(__dirname, './data/nulweld-demo.
 export interface DemoDbOptions {
   database?: string;
   synchronize?: boolean;
+  /** Explicit opt-in to run `synchronize` in the production posture (throwaway databases only). */
+  allowUnsafeProductionSync?: boolean;
   logging?: boolean;
 }
 
@@ -53,6 +55,7 @@ export function createDbOptions(opts: DemoDbOptions = {}): DataSourceOptions {
     busyTimeoutMs: 5000,
     entities: DEMO_ENTITIES,
     synchronize: opts.synchronize ?? !isProductionPosture(),
+    ...(opts.allowUnsafeProductionSync === true ? { allowUnsafeProductionSync: true } : {}),
     logging: opts.logging ?? false,
   };
 }

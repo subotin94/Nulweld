@@ -103,6 +103,7 @@ export function NcMenuItem(props = {}) {
       {
         type: 'button',
         role: 'menuitem',
+        tabindex: -1,
         class: 'nc-menu-item-btn',
         disabled: isDisabled,
         onClick: handleClick,
@@ -263,7 +264,7 @@ export class NcMenu extends Component {
       };
       /** @param {any} e */
       const onDocKeyDown = (e) => {
-        if (e.key === 'Escape') {
+        if (e.key === 'Escape' && !e.defaultPrevented) {
           if (typeof e.preventDefault === 'function') e.preventDefault();
           if (typeof e.stopPropagation === 'function') e.stopPropagation();
           this.closeMenu(true);
@@ -371,6 +372,34 @@ export class NcMenu extends Component {
         if (nextItem && typeof nextItem.focus === 'function') {
           nextItem.focus();
         }
+        return;
+      }
+      if (
+        typeof key === 'string' &&
+        key.length === 1 &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        /\S/.test(key)
+      ) {
+        const enabled = this.getEnabledMenuItems();
+        if (enabled.length === 0) return;
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+        const currentIdx = enabled.indexOf(activeEl);
+        const needle = key.toLowerCase();
+        for (let offset = 1; offset <= enabled.length; offset++) {
+          const candidate = enabled[(currentIdx + offset + enabled.length) % enabled.length];
+          const labelEl =
+            typeof candidate?.querySelector === 'function'
+              ? candidate.querySelector('.nc-menu-item-label')
+              : null;
+          const text = String(labelEl?.textContent ?? candidate?.textContent ?? '').trim().toLowerCase();
+          if (text.startsWith(needle)) {
+            if (typeof e.preventDefault === 'function') e.preventDefault();
+            if (typeof candidate.focus === 'function') candidate.focus();
+            break;
+          }
+        }
       }
     };
 
@@ -466,8 +495,9 @@ export class NcMenu extends Component {
                 } else {
                   this.open.value = true;
                 }
-              } else if (e.key === 'Escape' && isOpen) {
+              } else if (e.key === 'Escape' && isOpen && !e.defaultPrevented) {
                 e.preventDefault();
+                if (typeof e.stopPropagation === 'function') e.stopPropagation();
                 this.closeMenu(true);
               }
             },

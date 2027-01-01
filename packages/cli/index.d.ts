@@ -21,6 +21,7 @@ export interface ImportSpecifierMatch {
   line: number;
   kind: 'static' | 'side-effect' | 're-export' | 'dynamic' | 'require';
   typeOnly?: boolean;
+  inlineTypeOnly?: boolean;
   rewritable?: boolean;
 }
 
@@ -252,6 +253,7 @@ export interface BuildProjectOptions {
   minify?: boolean;
   workspaceRoot?: string | null;
   silent?: boolean;
+  externals?: string | string[];
 }
 
 export interface BuildProjectResult {

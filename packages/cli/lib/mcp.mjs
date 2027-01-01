@@ -248,13 +248,32 @@ function skipDtsString(src, pos) {
 function skipDtsTrivia(src, pos) {
   while (pos < src.length) {
     const ch = src[pos];
-    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+    if (
+      ch === ' ' ||
+      ch === '\t' ||
+      ch === '\r' ||
+      ch === '\n' ||
+      ch === '\f' ||
+      ch === '\v' ||
+      ch === '\u2028' ||
+      ch === '\u2029' ||
+      ch === '\u00a0' ||
+      ch === '\ufeff'
+    ) {
       pos++;
       continue;
     }
     if (ch === '/' && src[pos + 1] === '/') {
       pos += 2;
-      while (pos < src.length && src[pos] !== '\n') pos++;
+      while (
+        pos < src.length &&
+        src[pos] !== '\n' &&
+        src[pos] !== '\r' &&
+        src[pos] !== '\u2028' &&
+        src[pos] !== '\u2029'
+      ) {
+        pos++;
+      }
       continue;
     }
     if (ch === '/' && src[pos + 1] === '*') {

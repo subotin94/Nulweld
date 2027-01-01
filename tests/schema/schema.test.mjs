@@ -1100,11 +1100,14 @@ describe('@nulweld/schema — Regression Tests (Verifier Audit Fixes)', () => {
     assert.equal(tldUrl.safeParse('https://example.xn--p1ai/path').ok, true);
     assert.equal(tldUrl.safeParse('https://example.com/path').ok, true);
 
-    // url() with require_protocol: false still validates allowed protocols
+    // url() with require_protocol: false synthesizes first hierarchical allowed protocol and still rejects disallowed schemes
     const httpsNoProto = s.string().url({ protocols: ['https'], require_protocol: false });
     assert.equal(httpsNoProto.safeParse('https://example.com').ok, true);
-    assert.equal(httpsNoProto.safeParse('example.com').ok, false);
+    assert.equal(httpsNoProto.safeParse('example.com').ok, true);
     assert.equal(httpsNoProto.safeParse('http://example.com').ok, false);
+    const mailtoNoProto = s.string().url({ protocols: ['mailto'], require_protocol: false });
+    assert.equal(mailtoNoProto.safeParse('example.com').ok, false);
+    assert.equal(mailtoNoProto.safeParse('mailto:ops@example.com').ok, true);
 
     // 2. unwrapOptional recurses through RefineSchema, SuperRefineSchema, TransformSchema, PipelineSchema
     const WrappedObj = s.object({

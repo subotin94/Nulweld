@@ -38,6 +38,7 @@ export function createIssue(path, code, message) {
  */
 export function formatPath(path) {
   if (!path || path.length === 0) return '(root)';
+  if (path.length === 1 && path[0] === '') return '""';
   let out = '';
   for (let i = 0; i < path.length; i++) {
     const seg = path[i];
@@ -81,13 +82,14 @@ export class SchemaValidationError extends Error {
    */
   constructor(issues, message) {
     const normalized = Array.isArray(issues)
-      ? issues.map((issue) =>
-          createIssue(
-            Array.isArray(issue.path) ? issue.path : [],
-            typeof issue.code === 'string' ? issue.code : 'custom',
-            typeof issue.message === 'string' ? issue.message : 'Invalid input',
-          ),
-        )
+      ? issues.map((issue) => {
+          const obj = issue && typeof issue === 'object' ? issue : null;
+          return createIssue(
+            obj && Array.isArray(obj.path) ? obj.path : [],
+            obj && typeof obj.code === 'string' ? obj.code : 'custom',
+            obj && typeof obj.message === 'string' ? obj.message : 'Invalid input',
+          );
+        })
       : [];
     super(message ?? buildErrorMessage(normalized));
     this.name = 'SchemaValidationError';

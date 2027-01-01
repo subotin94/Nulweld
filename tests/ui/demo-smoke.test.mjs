@@ -244,6 +244,16 @@ test('demo/: SSR renders Home, all 17 Docs (Start/Workspace/Frontend/Backend/Ful
       'Home hero preview must showcase class-based @Component approach first by default',
     );
     assert.doesNotMatch(homeHtml, /<a\b[^>]*>\s*<button\b/i, 'Home must not nest <button> inside <a>');
+    assert.doesNotMatch(
+      homeHtml,
+      /<header\b[\s\S]*?<a\b[^>]*\bhref="\/docs"[^>]*>[\s\S]*?<\/header>/i,
+      'L-15: Header must not emit 301 redirect link <a href="/docs">',
+    );
+    assert.match(
+      homeHtml,
+      /<header\b[\s\S]*?<a\b[^>]*\bhref="\/docs\/getting-started"[^>]*>[\s\S]*?<\/header>/i,
+      'L-15: Header must link directly to /docs/getting-started',
+    );
 
     const decodeBasicEntities = (html) =>
       html.replaceAll('&amp;', '&').replaceAll('&lt;', '<').replaceAll('&gt;', '>');
@@ -256,6 +266,16 @@ test('demo/: SSR renders Home, all 17 Docs (Start/Workspace/Frontend/Backend/Ful
       assert.ok(docRes.head.includes(`rel="canonical" href="https://nulweld.dev/docs/${article.slug}"`));
       assert.ok(docRes.head.includes('TechArticle'), `Expected TechArticle JSON-LD on /docs/${article.slug}`);
       assert.doesNotMatch(rawDocHtml, /<a\b[^>]*>\s*<button\b/i, `/docs/${article.slug} must not nest <button> inside <a>`);
+      assert.doesNotMatch(
+        rawDocHtml,
+        /<header\b[\s\S]*?<a\b[^>]*\bhref="\/docs"[^>]*>[\s\S]*?<\/header>/i,
+        `L-15: /docs/${article.slug} header must not emit <a href="/docs">`,
+      );
+      assert.match(
+        rawDocHtml,
+        /<a\b[^>]*class="[^"]*\bnw-nav-link--active\b[^"]*"[^>]*href="\/docs\/getting-started"|<a\b[^>]*href="\/docs\/getting-started"[^>]*class="[^"]*\bnw-nav-link--active\b[^"]*"/i,
+        `L-15: /docs/${article.slug} must highlight Docs nav link as active`,
+      );
       const docHtml = decodeBasicEntities(rawDocHtml);
       assert.ok(docHtml.includes(article.title), `SSR failed for /docs/${article.slug}`);
       assert.ok(docHtml.includes('nw-reading-progress'), `Reading progress bar missing on /docs/${article.slug}`);
@@ -562,8 +582,14 @@ test('demo/: Mock-DOM verifies EN/DE aria-pressed switcher (no HR), Dark-default
 
         // Verify SPA route navigation calls window.scrollTo({ top: 0, left: 0 }) AND round-trip back to / preserves showcase tab
         const scrollCountBefore = scrollCalls.length;
-        const docsNavLink = appRoot.querySelectorAll('.nw-nav-link').find((a) => a.getAttribute('href') === '/docs');
-        assert.ok(docsNavLink, 'Docs nav link must exist');
+        const headerLinks = appRoot.querySelector('header')?.querySelectorAll('a') || [];
+        assert.equal(
+          headerLinks.some((a) => a.getAttribute('href') === '/docs'),
+          false,
+          'L-15: Desktop header must not emit 301 redirect href="/docs"',
+        );
+        const docsNavLink = appRoot.querySelectorAll('.nw-nav-link').find((a) => a.getAttribute('href') === '/docs/getting-started');
+        assert.ok(docsNavLink, 'Docs nav link must point directly to /docs/getting-started');
         docsNavLink.dispatchEvent({ type: 'click', button: 0, preventDefault() {} });
         await new Promise((r) => setTimeout(r, 15));
         assert.ok(
@@ -571,6 +597,31 @@ test('demo/: Mock-DOM verifies EN/DE aria-pressed switcher (no HR), Dark-default
           'Navigating to a new SPA route must call window.scrollTo({ top: 0, left: 0 })',
         );
         assert.deepEqual(scrollCalls[scrollCalls.length - 1], { top: 0, left: 0 });
+        assert.ok(
+          appRoot
+            .querySelectorAll('.nw-nav-link')
+            .find((a) => a.getAttribute('href') === '/docs/getting-started')
+            ?.classList.contains('nw-nav-link--active'),
+          'L-15: Docs nav link must have nw-nav-link--active on /docs/getting-started',
+        );
+
+        // Open mobile drawer on a /docs/* route and verify mobile Docs link has no /docs 301 href and is active
+        const mobileMenuBtn = appRoot.querySelector('.nw-mobile-menu-btn');
+        assert.ok(mobileMenuBtn, 'Mobile menu toggle button must exist');
+        mobileMenuBtn.dispatchEvent({ type: 'click' });
+        const mobileLinks = appRoot.querySelectorAll('.nw-mobile-link');
+        assert.equal(
+          mobileLinks.some((a) => a.getAttribute('href') === '/docs'),
+          false,
+          'L-15: Mobile drawer must not emit 301 redirect href="/docs"',
+        );
+        const mobileDocsLink = mobileLinks.find((a) => a.getAttribute('href') === '/docs/getting-started');
+        assert.ok(mobileDocsLink, 'L-15: Mobile drawer Docs link must point to /docs/getting-started');
+        assert.ok(
+          mobileDocsLink.classList.contains('nw-mobile-link--active'),
+          'L-15: Mobile drawer Docs link must be highlighted active on /docs/*',
+        );
+        mobileMenuBtn.dispatchEvent({ type: 'click' });
 
         const brandLink = appRoot.querySelector('.nw-brand');
         assert.ok(brandLink, 'Brand home link must exist');
@@ -2289,6 +2340,32 @@ test('demo/ & npm manifests: public GitHub + npm URLs on every package, README, 
       /\bbeforeInsert\s*:\s*\(\s*row\s*\)\s*=>[\s\S]*?ScopeError[\s\S]*?\{\s*\.\.\.row,\s*tenantId\s*\}/,
       'ORM tenant scope snippet must define fail-closed beforeInsert stamping tenantId',
     );
+
+    // SEO deduplication & favicon asset checks
+    const seoMod = await import(pathToFileURL(path.join(mirrorDir, 'seo.mjs')).href);
+    const docsAliasDoc = await appMod
+      .createDemoApp({ mode: 'memory', initialPath: '/docs', siteUrl: 'https://nulweld.dev', stylesHref: null })
+      .renderDocument();
+    assert.ok(
+      docsAliasDoc.head.includes('rel="canonical" href="https://nulweld.dev/docs/getting-started"'),
+      '/docs must canonicalize to /docs/getting-started instead of self-canonicalizing as a duplicate',
+    );
+    assert.ok(
+      docsAliasDoc.head.includes('property="og:url" content="https://nulweld.dev/docs/getting-started"'),
+      '/docs og:url must match canonical /docs/getting-started',
+    );
+    const sitemapRoutes = seoMod.getDemoSitemapRoutes();
+    assert.equal(
+      sitemapRoutes.some((r) => r.path === '/docs'),
+      false,
+      'getDemoSitemapRoutes() must omit duplicate /docs alias',
+    );
+    assert.equal(sitemapRoutes.length, 58, 'Expected 58 canonical sitemap routes');
+
+    const indexHtmlSrc = fs.readFileSync(path.join(DEMO_DIR, 'index.html'), 'utf8');
+    assert.ok(indexHtmlSrc.includes('href="/favicon.ico"'), 'apps/demo/index.html must reference /favicon.ico');
+    const favBytes = fs.readFileSync(path.join(DEMO_DIR, 'favicon.ico'));
+    assert.deepEqual([...favBytes.subarray(0, 6)], [0, 0, 1, 0, 2, 0], 'apps/demo/favicon.ico must be a valid 2-image ICO');
   } finally {
     fs.rmSync(mirrorDir, { recursive: true, force: true });
   }

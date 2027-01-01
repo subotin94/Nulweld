@@ -11,6 +11,131 @@ const EMAIL_RE =
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISO_DATETIME_RE =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const DEFAULT_URL_PROTOCOLS = Object.freeze(['http:', 'https:']);
+const HIERARCHICAL_URL_PROTOCOLS = new Set(['http:', 'https:', 'ws:', 'wss:', 'ftp:']);
+const URL_UNSAFE_CHARS_RE = /[\s\x00-\x1f\x7f]/;
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * Cycle-safe recursive scan of arbitrary JS values for prototype-pollution keys
+ * (`__proto__`, `constructor`, `prototype`), recording `forbidden_key` issues with exact paths.
+ * Uses an explicit stack + `WeakSet` so cyclic graphs and deeply nested payloads never overflow.
+ *
+ * @param {any} val
+ * @param {string[]} path
+ * @param {Array<{ path: string[], code: string, message: string }>} issues
+ * @param {WeakSet<object>} [seen]
+ */
+function scanForbiddenKeys(val, path, issues, seen = new WeakSet()) {
+  if (val === null || val === undefined || typeof val !== 'object') return;
+  /** @type {Array<{ node: any, curPath: string[] }>} */
+  const stack = [{ node: val, curPath: path }];
+  while (stack.length > 0) {
+    const { node, curPath } = /** @type {{ node: any, curPath: string[] }} */ (stack.pop());
+    if (node === null || node === undefined || typeof node !== 'object') continue;
+    if (seen.has(node)) continue;
+    seen.add(node);
+
+    for (const fk of FORBIDDEN_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(node, fk)) {
+        issues.push({
+          path: [...curPath, fk],
+          code: 'forbidden_key',
+          message: `Forbidden key "${fk}" is not allowed`,
+        });
+      }
+    }
+
+    if (
+      node instanceof Date ||
+      node instanceof RegExp ||
+      ArrayBuffer.isView(node) ||
+      node instanceof ArrayBuffer
+    ) {
+      continue;
+    }
+
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i--) {
+        const item = node[i];
+        if (item !== null && item !== undefined && typeof item === 'object') {
+          stack.push({ node: item, curPath: [...curPath, String(i)] });
+        }
+      }
+      continue;
+    }
+
+    const keys = Object.keys(node);
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const k = keys[i];
+      if (FORBIDDEN_KEYS.has(k)) continue;
+      const child = node[k];
+      if (child !== null && child !== undefined && typeof child === 'object') {
+        stack.push({ node: child, curPath: [...curPath, k] });
+      }
+    }
+  }
+}
+
+/**
+ * Validate a URL string with safe protocol enforcement matching `@nulweld/schema` `isValidUrl()`
+ * (defaults to `http:` and `https:`, blocking `javascript:`, `vbscript:`, `data:`, `file:`,
+ * whitespace/control chars, missing `//` on hierarchical schemes, and backslashes in authority).
+ * @param {string} val
+ * @param {readonly string[] | undefined} protocols
+ * @returns {boolean}
+ */
+function isSafeUrlString(val, protocols) {
+  if (typeof val !== 'string' || val.length === 0 || URL_UNSAFE_CHARS_RE.test(val)) {
+    return false;
+  }
+  const allowedProtocols =
+    Array.isArray(protocols) && protocols.length > 0
+      ? protocols.map((p) => {
+          const lower = String(p).trim().toLowerCase();
+          return lower.endsWith(':') ? lower : `${lower}:`;
+        })
+      : DEFAULT_URL_PROTOCOLS;
+  if (!URL_SCHEME_RE.test(val)) {
+    return false;
+  }
+  const colonIdx = val.indexOf(':');
+  if (colonIdx <= 0) {
+    return false;
+  }
+  const rawScheme = val.slice(0, colonIdx + 1).toLowerCase();
+  const afterScheme = val.slice(colonIdx + 1);
+  if (HIERARCHICAL_URL_PROTOCOLS.has(rawScheme)) {
+    if (!afterScheme.startsWith('//')) {
+      return false;
+    }
+    const rest = afterScheme.slice(2);
+    const authEnd = rest.search(/[/?#]/);
+    const authority = authEnd === -1 ? rest : rest.slice(0, authEnd);
+    if (authority.length === 0 || authority.includes('\\')) {
+      return false;
+    }
+  } else if (afterScheme.startsWith('//')) {
+    const rest = afterScheme.slice(2);
+    const authEnd = rest.search(/[/?#]/);
+    const authority = authEnd === -1 ? rest : rest.slice(0, authEnd);
+    if (authority.includes('\\')) {
+      return false;
+    }
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(val);
+  } catch {
+    return false;
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (!allowedProtocols.includes(proto)) return false;
+  if (HIERARCHICAL_URL_PROTOCOLS.has(proto) && !parsed.hostname) return false;
+  return true;
+}
 
 /**
  * Advance past a balanced `(...)` regex constraint starting at `str[startIdx] === '('`.
@@ -261,7 +386,7 @@ export function coerceFormInput(rawValue, desc) {
     }
     if (kind === 'number' || kind === 'integer') {
       const num = Number(trimmed);
-      return Number.isNaN(num) ? rawValue : num;
+      return Number.isFinite(num) ? num : rawValue;
     }
     if (kind === 'boolean') {
       if (trimmed.toLowerCase() === 'true' || trimmed === '1') return true;
@@ -299,7 +424,8 @@ export function validateDescriptorValue(desc, value, path = []) {
   /** @type {Array<{ path: string[], code: string, message: string }>} */
   const issues = [];
   if (!desc || typeof desc !== 'object') {
-    return { ok: true, issues };
+    scanForbiddenKeys(value, path, issues);
+    return { ok: issues.length === 0, issues };
   }
 
   if (value === undefined) {
@@ -325,6 +451,7 @@ export function validateDescriptorValue(desc, value, path = []) {
     case 'any':
     case 'unknown':
     case 'standard-schema':
+      scanForbiddenKeys(value, path, issues);
       break;
 
     case 'void':
@@ -351,12 +478,9 @@ export function validateDescriptorValue(desc, value, path = []) {
         issues.push({ path, code: 'invalid_string', message: 'Must be a valid email address' });
       } else if (c.format === 'uuid' && !UUID_RE.test(str)) {
         issues.push({ path, code: 'invalid_string', message: 'Must be a valid UUID' });
-      } else if (c.format === 'uri') {
-        try {
-          const u = new URL(str);
-          if (!u.protocol) issues.push({ path, code: 'invalid_string', message: 'Must be a valid URL' });
-        } catch {
-          issues.push({ path, code: 'invalid_string', message: 'Must be a valid URL' });
+      } else if (c.format === 'uri' || c.format === 'url') {
+        if (!isSafeUrlString(str, c.protocols)) {
+          issues.push({ path, code: 'invalid_string', message: 'Must be a valid URL (http/https)' });
         }
       } else if (c.format === 'date-time' && !ISO_DATETIME_RE.test(str)) {
         issues.push({ path, code: 'invalid_string', message: 'Must be an ISO 8601 date-time string' });
@@ -368,14 +492,23 @@ export function validateDescriptorValue(desc, value, path = []) {
         issues.push({ path, code: 'invalid_string', message: `Must end with "${c.endsWith}"` });
       }
       if (typeof c.pattern === 'string') {
+        let re = null;
+        const baseFlags = typeof c.patternFlags === 'string' ? c.patternFlags.replace(/[gy]/g, '') : '';
+        const hasUnicodeFlag = baseFlags.includes('u') || baseFlags.includes('v');
+        const needsUnicode = /\\[pP]\{/.test(c.pattern) && !hasUnicodeFlag;
         try {
-          const flags = typeof c.patternFlags === 'string' ? c.patternFlags.replace(/[gy]/g, '') : '';
-          const re = new RegExp(c.pattern, flags);
-          if (!re.test(str)) {
-            issues.push({ path, code: 'invalid_string', message: `Does not match pattern /${c.pattern}/` });
-          }
+          re = new RegExp(c.pattern, needsUnicode ? `${baseFlags}u` : baseFlags);
         } catch {
-          // ignore malformed regex pattern metadata
+          if (!hasUnicodeFlag) {
+            try {
+              re = new RegExp(c.pattern, needsUnicode ? baseFlags : `${baseFlags}u`);
+            } catch {
+              re = null;
+            }
+          }
+        }
+        if (re && !re.test(str)) {
+          issues.push({ path, code: 'invalid_string', message: `Does not match pattern /${c.pattern}/` });
         }
       }
       break;
@@ -387,8 +520,8 @@ export function validateDescriptorValue(desc, value, path = []) {
       if (desc.coerce && typeof value === 'string' && value.trim() !== '') {
         num = Number(value.trim());
       }
-      if (typeof num !== 'number' || Number.isNaN(num)) {
-        issues.push({ path, code: 'invalid_type', message: 'Expected a valid number' });
+      if (typeof num !== 'number' || !Number.isFinite(num)) {
+        issues.push({ path, code: 'invalid_type', message: 'Expected a valid finite number' });
         break;
       }
       if ((c.integer || kind === 'integer') && !Number.isInteger(num)) {
@@ -476,6 +609,8 @@ export function validateDescriptorValue(desc, value, path = []) {
           const itemRes = validateDescriptorValue(desc.item, value[i], [...path, String(i)]);
           if (!itemRes.ok) issues.push(...itemRes.issues);
         }
+      } else {
+        scanForbiddenKeys(value, path, issues);
       }
       break;
     }
@@ -497,6 +632,16 @@ export function validateDescriptorValue(desc, value, path = []) {
         const res = validateDescriptorValue(items[i], value[i], [...path, String(i)]);
         if (!res.ok) issues.push(...res.issues);
       }
+      if (desc.rest && value.length > items.length) {
+        for (let i = items.length; i < value.length; i++) {
+          if (typeof desc.rest === 'object') {
+            const res = validateDescriptorValue(desc.rest, value[i], [...path, String(i)]);
+            if (!res.ok) issues.push(...res.issues);
+          } else {
+            scanForbiddenKeys(value[i], [...path, String(i)], issues);
+          }
+        }
+      }
       break;
     }
 
@@ -505,17 +650,28 @@ export function validateDescriptorValue(desc, value, path = []) {
         issues.push({ path, code: 'invalid_type', message: 'Expected a JSON object' });
         break;
       }
+      for (const k of Object.keys(value)) {
+        if (FORBIDDEN_KEYS.has(k)) {
+          issues.push({ path: [...path, k], code: 'forbidden_key', message: `Forbidden key "${k}" is not allowed` });
+        }
+      }
       const fields = desc.fields && typeof desc.fields === 'object' ? desc.fields : {};
       for (const [key, fieldDesc] of Object.entries(fields)) {
+        if (FORBIDDEN_KEYS.has(key)) continue;
         const hasKey = Object.prototype.hasOwnProperty.call(value, key);
         const fieldRes = validateDescriptorValue(fieldDesc, hasKey ? value[key] : undefined, [...path, key]);
         if (!fieldRes.ok) issues.push(...fieldRes.issues);
       }
+      const extraKeys = Object.keys(value).filter(
+        (k) => !FORBIDDEN_KEYS.has(k) && !Object.prototype.hasOwnProperty.call(fields, k)
+      );
       if (desc.unknownKeys === 'strict') {
-        const extra = Object.keys(value).filter((k) => !Object.prototype.hasOwnProperty.call(fields, k));
-        if (extra.length > 0) {
-          issues.push({ path, code: 'unrecognized_keys', message: `Unrecognized key(s): ${extra.join(', ')}` });
+        if (extraKeys.length > 0) {
+          issues.push({ path, code: 'unrecognized_keys', message: `Unrecognized key(s): ${extraKeys.join(', ')}` });
         }
+      }
+      for (const extraKey of extraKeys) {
+        scanForbiddenKeys(value[extraKey], [...path, extraKey], issues);
       }
       break;
     }
@@ -526,9 +682,15 @@ export function validateDescriptorValue(desc, value, path = []) {
         break;
       }
       for (const [k, v] of Object.entries(value)) {
+        if (FORBIDDEN_KEYS.has(k)) {
+          issues.push({ path: [...path, k], code: 'forbidden_key', message: `Forbidden key "${k}" is not allowed` });
+          continue;
+        }
         if (desc.value) {
           const res = validateDescriptorValue(desc.value, v, [...path, k]);
           if (!res.ok) issues.push(...res.issues);
+        } else {
+          scanForbiddenKeys(v, [...path, k], issues);
         }
       }
       break;
@@ -536,6 +698,13 @@ export function validateDescriptorValue(desc, value, path = []) {
 
     case 'union':
     case 'discriminatedUnion': {
+      /** @type {Array<{ path: string[], code: string, message: string }>} */
+      const fkIssues = [];
+      scanForbiddenKeys(value, path, fkIssues);
+      if (fkIssues.length > 0) {
+        issues.push(...fkIssues);
+        break;
+      }
       const opts = Array.isArray(desc.options) ? desc.options : [];
       const anyOk = opts.some((opt) => validateDescriptorValue(opt, value, path).ok);
       if (!anyOk && opts.length > 0) {
@@ -557,6 +726,7 @@ export function validateDescriptorValue(desc, value, path = []) {
     }
 
     default:
+      scanForbiddenKeys(value, path, issues);
       break;
   }
 

@@ -237,25 +237,67 @@ export function createDialogService() {
 }
 
 /**
- * Creates a reactive toast notification service.
+ * Creates a reactive toast notification service with hover/focus pause & resume support.
  */
 export function createToastService() {
   let nextId = 0;
   const toasts = signal(/** @type {any[]} */ ([]));
-  /** @type {Map<string, any>} */
+  /** @type {Map<string, { timer: any, remainingMs: number, startedAt: number, paused: boolean }>} */
   const timers = new Map();
+
+  /** @param {string} id @param {number} delayMs */
+  function scheduleDismiss(id, delayMs) {
+    const timer = setTimeout(() => dismiss(id), delayMs);
+    if (timer && typeof timer === 'object' && typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    return timer;
+  }
 
   /** @param {string} id */
   function dismiss(id) {
-    const timer = timers.get(id);
-    if (timer !== undefined) {
-      clearTimeout(timer);
+    const entry = timers.get(id);
+    if (entry !== undefined) {
+      if (entry.timer !== null) clearTimeout(entry.timer);
       timers.delete(id);
     }
     const list = toasts.peek();
     if (list.some((t) => t.id === id)) {
       toasts.value = list.filter((t) => t.id !== id);
     }
+  }
+
+  /**
+   * Pause the auto-dismiss timer for a toast (e.g. on pointer hover or keyboard focus).
+   * Idempotent when called multiple times before `resume(id)`.
+   * @param {string} id
+   */
+  function pause(id) {
+    const entry = timers.get(id);
+    if (!entry || entry.paused) return;
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    const elapsed = Math.max(0, Date.now() - entry.startedAt);
+    entry.remainingMs = Math.max(0, entry.remainingMs - elapsed);
+    entry.paused = true;
+  }
+
+  /**
+   * Resume a paused toast timer with its remaining duration (dismissing immediately if expired).
+   * @param {string} id
+   */
+  function resume(id) {
+    const entry = timers.get(id);
+    if (!entry || !entry.paused) return;
+    entry.paused = false;
+    if (entry.remainingMs <= 0) {
+      dismiss(id);
+      return;
+    }
+    entry.startedAt = Date.now();
+    entry.timer = scheduleDismiss(id, entry.remainingMs);
   }
 
   /**
@@ -287,19 +329,20 @@ export function createToastService() {
     toasts.value = [...toasts.peek(), toast];
 
     if (durationMs > 0 && Number.isFinite(durationMs)) {
-      const timer = setTimeout(() => dismiss(id), durationMs);
-      if (timer && typeof timer === 'object' && typeof timer.unref === 'function') {
-        timer.unref();
-      }
-      timers.set(id, timer);
+      timers.set(id, {
+        timer: scheduleDismiss(id, durationMs),
+        remainingMs: durationMs,
+        startedAt: Date.now(),
+        paused: false,
+      });
     }
 
     return id;
   }
 
   function clear() {
-    for (const timer of timers.values()) {
-      clearTimeout(timer);
+    for (const entry of timers.values()) {
+      if (entry.timer !== null) clearTimeout(entry.timer);
     }
     timers.clear();
     if (toasts.peek().length > 0) {
@@ -310,6 +353,8 @@ export function createToastService() {
   return {
     show,
     dismiss,
+    pause,
+    resume,
     clear,
     toasts,
   };

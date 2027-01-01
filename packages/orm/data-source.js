@@ -39,6 +39,7 @@ export class DataSource {
    *   foreignKeys?: boolean,
    *   busyTimeoutMs?: number,
    *   maxCachedStatements?: number,
+   *   maxPreparedStatements?: number,
    *   entities?: any[],
    *   subscribers?: any[],
    *   scopes?: Record<string, any>,
@@ -113,7 +114,7 @@ export class DataSource {
           wal: options.wal,
           foreignKeys: options.foreignKeys,
           busyTimeoutMs: options.busyTimeoutMs,
-          maxCachedStatements: options.maxCachedStatements,
+          maxCachedStatements: options.maxCachedStatements ?? options.maxPreparedStatements,
           acquireTimeoutMs: options.acquireTimeoutMs ?? options.pool?.acquireTimeoutMs,
         });
       case 'postgres':
@@ -130,11 +131,18 @@ export class DataSource {
           cancelGraceMs: options.cancelGraceMs,
           applicationName: options.applicationName,
           typeParsers: options.typeParsers,
+          onNotice: options.onNotice,
+          onNotification: options.onNotification,
           keepAlive: options.keepAlive,
           ...(options.pool || {}),
           acquireTimeoutMs: options.pool?.acquireTimeoutMs ?? options.acquireTimeoutMs,
         });
-      case 'mysql':
+      case 'mysql': {
+        const mysqlMaxCachedStatements =
+          options.pool?.maxCachedStatements ??
+          options.pool?.maxPreparedStatements ??
+          options.maxCachedStatements ??
+          options.maxPreparedStatements;
         return createMysqlDriver({
           url: options.url,
           host: options.host,
@@ -151,7 +159,9 @@ export class DataSource {
           keepAlive: options.keepAlive,
           ...(options.pool || {}),
           acquireTimeoutMs: options.pool?.acquireTimeoutMs ?? options.acquireTimeoutMs,
+          maxCachedStatements: mysqlMaxCachedStatements,
         });
+      }
       case 'custom':
         throw new OrmError('DataSource with type: "custom" requires a `driver` instance.');
       default:
@@ -497,17 +507,21 @@ export class DataSource {
     const state = { conn, manager: txManager, savepointDepth: 0 };
 
     let txErr = null;
+    let begun = false;
     try {
       await conn.begin(opts);
+      begun = true;
       const result = await this._txStorage.run(state, () => fn(txManager));
       await conn.commit();
       return result;
     } catch (err) {
       txErr = err;
-      try {
-        await conn.rollback();
-      } catch {
-        // ignore secondary rollback failure
+      if (begun) {
+        try {
+          await conn.rollback();
+        } catch {
+          // ignore secondary rollback failure
+        }
       }
       throw err;
     } finally {

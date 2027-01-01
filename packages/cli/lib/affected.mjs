@@ -77,15 +77,32 @@ export function getChangedFiles(
   const safeHead = assertSafeGitRef(head, 'head') || 'HEAD';
 
   if (Array.isArray(files)) {
+    const absWorkspaceRoot = safeRealpathOrResolve(workspaceRoot);
+    const resolvedRoot = path.resolve(workspaceRoot);
+    const normalizedSet = new Set();
+    for (const rawFile of files) {
+      if (typeof rawFile !== 'string' || !rawFile.trim()) continue;
+      const trimmed = rawFile.trim();
+      const absCandidate = path.isAbsolute(trimmed)
+        ? path.resolve(trimmed)
+        : path.resolve(resolvedRoot, trimmed.replace(/\\/g, '/'));
+      if (isPathInside(resolvedRoot, absCandidate)) {
+        const rel = toPosix(path.relative(resolvedRoot, absCandidate));
+        if (rel) normalizedSet.add(rel);
+      } else {
+        const realCand = safeRealpathOrResolve(absCandidate);
+        if (isPathInside(absWorkspaceRoot, realCand)) {
+          const rel = toPosix(path.relative(absWorkspaceRoot, realCand));
+          if (rel) normalizedSet.add(rel);
+        }
+      }
+    }
     return {
       isGitRepo: true,
       fallbackAll: false,
       base: safeBase || 'manual',
       head: safeHead,
-      files: files
-        .map((f) => String(f).replace(/\\/g, '/').replace(/^(?:\.\/)+/, ''))
-        .filter(Boolean)
-        .sort(),
+      files: [...normalizedSet].sort(),
       warning: null,
     };
   }
@@ -246,11 +263,12 @@ export function computeAffectedProjects(workspace, graph, { base = null, head = 
   const touched = new Set();
 
   for (const relFile of changeInfo.files) {
-    if (GLOBAL_AFFECT_ALL_FILES.has(relFile)) {
+    const matchKey = process.platform === 'win32' ? relFile.toLowerCase() : relFile;
+    if (GLOBAL_AFFECT_ALL_FILES.has(matchKey)) {
       affectsAll = true;
       break;
     }
-    if (GLOBAL_AFFECT_ALL_DIRS.some((dir) => relFile.startsWith(dir))) {
+    if (GLOBAL_AFFECT_ALL_DIRS.some((dir) => matchKey.startsWith(dir))) {
       affectsAll = true;
       break;
     }

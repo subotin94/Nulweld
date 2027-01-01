@@ -22,7 +22,7 @@ import {
   setOwnMeta,
 } from './metadata.js';
 import { Scope, runInInjectionContext } from './di.js';
-import { Router, joinPaths } from './router.js';
+import { Router, canonicalRouteSignature, joinPaths } from './router.js';
 import { isDtoClass, resolveDtoSchema } from './pipeline.js';
 import { generateOpenApiDocument } from './openapi.js';
 
@@ -453,11 +453,26 @@ function resolveVersionPrefixes(version, versionPrefix = 'v') {
  */
 export class RouteRegistry {
   /**
-   * @param {{ globalPrefix?: string, versionPrefix?: string }} [options]
+   * @param {{
+   *   globalPrefix?: string,
+   *   versionPrefix?: string,
+   *   onDuplicateRoute?: 'overwrite' | 'warn' | 'error',
+   *   logger?: { warn?: (msg: string, meta?: any) => void },
+   * }} [options]
    */
   constructor(options = {}) {
     this.globalPrefix = options.globalPrefix || '';
     this.versionPrefix = options.versionPrefix || 'v';
+    const dupMode = options.onDuplicateRoute ?? 'overwrite';
+    if (dupMode !== 'overwrite' && dupMode !== 'warn' && dupMode !== 'error') {
+      throw new TypeError(`Invalid onDuplicateRoute "${String(dupMode)}": expected "overwrite", "warn", or "error".`);
+    }
+    this.onDuplicateRoute = dupMode;
+    this.logger = options.logger || null;
+    /** @type {(() => any[]) | null} */
+    this.getGlobalGuards = null;
+    /** @type {number | null} */
+    this.defaultPostStatus = null;
     this.router = new Router();
     /** @type {Array<any>} */
     this.routes = [];
@@ -568,15 +583,30 @@ export class RouteRegistry {
   }
 
   /**
-   * Insert or replace an existing compiled route with the same `METHOD + fullPath`
-   * so `this.routes`, `getRouteManifest()`, and `this.router` stay deduplicated.
+   * Insert or replace an existing compiled route with the same `METHOD` and canonical
+   * structural path signature (`/users/:id` collides with `/users/:userId`) so
+   * `this.routes`, `getRouteManifest()`, `getOpenApiDocument()`, and `this.router` stay deduplicated.
+   * Honors `onDuplicateRoute` (`'overwrite' | 'warn' | 'error'`).
    * @param {any} compiledRoute
    */
   _upsertRoute(compiledRoute) {
+    const sig = canonicalRouteSignature(compiledRoute.fullPath);
     const existingIdx = this.routes.findIndex(
-      (r) => r.method === compiledRoute.method && r.fullPath === compiledRoute.fullPath
+      (r) => r.method === compiledRoute.method && canonicalRouteSignature(r.fullPath) === sig
     );
     if (existingIdx !== -1) {
+      const existing = this.routes[existingIdx];
+      if (this.onDuplicateRoute === 'error') {
+        throw new Error(
+          `Duplicate route registration: ${compiledRoute.method} ${compiledRoute.fullPath} ` +
+            `conflicts with existing ${existing.controllerName}.${existing.handlerName} (${existing.fullPath}).`
+        );
+      }
+      if (this.onDuplicateRoute === 'warn' && typeof this.logger?.warn === 'function') {
+        this.logger.warn(
+          `Duplicate route ${compiledRoute.method} ${compiledRoute.fullPath} overwrote ${existing.controllerName}.${existing.handlerName} (${existing.fullPath}).`
+        );
+      }
       this.routes[existingIdx] = compiledRoute;
     } else {
       this.routes.push(compiledRoute);
@@ -806,7 +836,11 @@ export class RouteRegistry {
    * @param {Parameters<typeof generateOpenApiDocument>[1]} [options]
    */
   getOpenApiDocument(options) {
-    return generateOpenApiDocument(this.routes, options);
+    return generateOpenApiDocument(this.routes, {
+      globalGuards: typeof this.getGlobalGuards === 'function' ? this.getGlobalGuards() : undefined,
+      defaultPostStatus: this.defaultPostStatus ?? undefined,
+      ...(options || {}),
+    });
   }
 
   /**

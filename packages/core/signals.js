@@ -366,6 +366,8 @@ class ComputedNode {
     this._hasValue = false;
     /** @type {boolean} */
     this._hasError = false;
+    /** @type {boolean} */
+    this._hadCycleError = false;
     /** @type {unknown} */
     this._error = undefined;
     /** @type {number} */
@@ -390,7 +392,21 @@ class ComputedNode {
 
   /** @returns {T} */
   get value() {
-    this._refresh();
+    try {
+      this._refresh();
+    } catch (err) {
+      if (
+        err &&
+        typeof err === 'object' &&
+        /** @type {any} */ (err)[CYCLE_ERROR] &&
+        !this._computing &&
+        activeConsumer &&
+        (activeConsumer._deps.has(this) || (!activeConsumer._isComputed && this._deps.size > 0))
+      ) {
+        trackRead(this);
+      }
+      throw err;
+    }
     trackRead(this);
     if (this._hasError) {
       throw this._error;
@@ -441,13 +457,31 @@ class ComputedNode {
     // If inactive (unobserved) and previously computed, verify recorded dep versions
     // without keeping strong references in upstream _subs (prevents memory leaks).
     if (!this._active && (this._hasValue || this._hasError) && this._state !== DIRTY) {
-      if (!hasDepsChanged(this._deps)) {
+      let changed = true;
+      this._computing = true;
+      try {
+        changed = hasDepsChanged(this._deps);
+      } catch {
+        changed = true;
+      } finally {
+        this._computing = false;
+      }
+      if (!changed) {
         this._state = CLEAN;
         return;
       }
       this._state = DIRTY;
     } else if (this._state === CHECK) {
-      if (!hasDepsChanged(this._deps)) {
+      let changed = true;
+      this._computing = true;
+      try {
+        changed = hasDepsChanged(this._deps);
+      } catch {
+        changed = true;
+      } finally {
+        this._computing = false;
+      }
+      if (!changed) {
         this._state = CLEAN;
         return;
       }
@@ -471,6 +505,8 @@ class ComputedNode {
     } catch (err) {
       if (err && typeof err === 'object' && /** @type {any} */ (err)[CYCLE_ERROR]) {
         threwCycle = true;
+        this._hadCycleError = true;
+        this._propagatedEpoch = 0;
         throw err;
       }
       threw = true;
@@ -484,16 +520,18 @@ class ComputedNode {
     }
 
     if (threw) {
-      if (!this._hasError || !Object.is(this._error, thrownError)) {
+      if (this._hadCycleError || !this._hasError || !Object.is(this._error, thrownError)) {
         this._version++;
       }
+      this._hadCycleError = false;
       this._hasError = true;
       this._error = thrownError;
       this._state = CLEAN;
       return;
     }
 
-    if (this._hasError || !this._hasValue || !Object.is(this._value, nextValue)) {
+    if (this._hadCycleError || this._hasError || !this._hasValue || !Object.is(this._value, nextValue)) {
+      this._hadCycleError = false;
       this._hasError = false;
       this._error = undefined;
       this._value = nextValue;
@@ -530,7 +568,13 @@ class ComputedNode {
     if ((this._hasValue || this._hasError) && this._state === CLEAN) {
       this._state = CHECK;
     }
-    this._refresh();
+    try {
+      this._refresh();
+    } catch (err) {
+      if (!(err && typeof err === 'object' && /** @type {any} */ (err)[CYCLE_ERROR] && this._deps.size > 0)) {
+        throw err;
+      }
+    }
     /** @type {Array<SignalNode<any> | ComputedNode<any>>} */
     const addedSources = [];
     try {

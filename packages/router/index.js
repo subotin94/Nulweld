@@ -5,6 +5,8 @@ export const ROUTER_TOKEN = createToken('@nulweld/router');
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/g;
+const DANGEROUS_SCHEME_RE = /^(?:javascript|vbscript|data):/i;
+const PERCENT_RUN_RE = /(?:%[0-9A-Fa-f]{2})+/g;
 
 /**
  * Resolve `.` and `..` dot-segments using a root-clamped segment stack.
@@ -66,14 +68,25 @@ function splitSegments(str) {
 }
 
 /**
+ * Decode a single URL path segment without crashing on malformed `%` sequences.
+ * When a segment contains a literal `%` alongside valid percent-encoded bytes
+ * (e.g. `2%%200%20g`), decodes valid UTF-8 percent-encoded runs while preserving
+ * stray or malformed `%` sequences intact.
  * @param {string} seg
  * @returns {string}
  */
 function decodeSegment(seg) {
+  if (!seg.includes('%')) return seg;
   try {
     return decodeURIComponent(seg);
   } catch {
-    return seg;
+    return seg.replace(PERCENT_RUN_RE, (run) => {
+      try {
+        return decodeURIComponent(run);
+      } catch {
+        return run;
+      }
+    });
   }
 }
 
@@ -111,7 +124,11 @@ function parseQuery(search) {
  * @param {string} base
  */
 function parseLocation(input, base) {
-  let raw = String(input ?? '/').replace(CONTROL_CHARS_RE, '');
+  let raw = String(input ?? '/').replace(CONTROL_CHARS_RE, '').trimStart();
+  // Block executable/dangerous schemes even when obfuscated with whitespace/control chars
+  if (DANGEROUS_SCHEME_RE.test(raw.replace(/\s+/g, ''))) {
+    raw = '/';
+  }
   // Strip origin if a full http(s) URL is passed
   if (/^https?:\/\//i.test(raw)) {
     try {
@@ -1036,6 +1053,7 @@ export function createRouter({
                   fromPopstate: false,
                   redirectDepth: redirectDepth + 1,
                   isInitial,
+                  targetMemoryIndex,
                   _rootPendingNav: initialPendingNav,
                 });
               }
@@ -1058,6 +1076,7 @@ export function createRouter({
             fromPopstate: false,
             redirectDepth: redirectDepth + 1,
             isInitial,
+            targetMemoryIndex,
             _rootPendingNav: initialPendingNav,
           });
         }

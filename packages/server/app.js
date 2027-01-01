@@ -64,6 +64,8 @@ export class ResolveServerApp {
     this.routeRegistry = new RouteRegistry({
       globalPrefix: options.globalPrefix || '',
       versionPrefix: options.versionPrefix || 'v',
+      onDuplicateRoute: options.onDuplicateRoute,
+      logger: this.logger,
     });
 
     this.pipeline = new RequestPipeline({
@@ -78,6 +80,8 @@ export class ResolveServerApp {
       trustProxy: options.trustProxy,
       parseBodyBeforeGuards: options.parseBodyBeforeGuards,
     });
+    this.routeRegistry.getGlobalGuards = () => this.pipeline.globalGuards;
+    this.routeRegistry.defaultPostStatus = this.pipeline.postStatus;
 
     if (options.adapter && typeof options.adapter === 'object') {
       this.adapter = options.adapter;
@@ -294,6 +298,8 @@ export class ResolveServerApp {
    */
   registerGateway(gatewayDef) {
     const runtime = new WebSocketGatewayRuntime(gatewayDef, this.container.rootModule, this.container);
+    // Same wiring as module-declared gateways: upgrades run the app's global guards.
+    runtime.getGlobalGuards = () => this.pipeline.globalGuards;
     this.wsServer.addGateway(runtime);
     return runtime;
   }

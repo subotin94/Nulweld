@@ -16,8 +16,8 @@ export const DEVTOOLS_INTERNAL_CONTROLLER = Symbol.for('nulweld.devtools.interna
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const SENSITIVE_META_KEY_RE =
-  /(?:pass(?:word|wd)?|secret|token|api[_-]?key|private[_-]?key|credential|auth(?:orization)?|cookie|session|jwt|salt|hash)/i;
-const LOCAL_DEV_ENVS = Object.freeze(new Set(['development', 'dev', 'test', 'local']));
+  /(?:pass(?:word|wd)?|secret|token|(?:api|private|access|signing|encryption|master)[_-]?key|credential|auth(?:orization)?|bearer|cookie|session|jwt|salt|hash|connection[_-]?string|database[_-]?url|csrf|xsrf)/i;
+const LOCAL_DEV_ENVS = Object.freeze(new Set(['development', 'dev', 'test', 'testing', 'local']));
 const DEFAULT_MAX_JSON_DEPTH = 24;
 const DEFAULT_MAX_JSON_NODES = 25_000;
 
@@ -318,6 +318,7 @@ function sanitizeSchemaDescriptor(
           : sanitizeForJson(v, seen, { redactSensitive: true, depth: depth + 1, budget });
       } else if (
         (key === 'fields' ||
+          key === 'shape' ||
           key === 'properties' ||
           key === '$defs' ||
           key === 'definitions' ||
@@ -1028,7 +1029,9 @@ export async function buildDevToolsManifest(options = {}) {
       basePath: String(options.basePath || '/__devtools'),
       generatedAt: new Date().toISOString(),
       nodeVersion: typeof process !== 'undefined' ? process.version : 'unknown',
-      environment: (typeof process !== 'undefined' && process.env?.NODE_ENV) || 'development',
+      environment:
+        (typeof process !== 'undefined' && process.env?.NODE_ENV?.trim()) ||
+        (isProductionEnv() ? 'production' : 'development'),
     },
     personas,
     routes,

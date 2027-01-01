@@ -1043,6 +1043,49 @@ function isAllowedSameOriginHeader(req, allowedHostnames, actualPort) {
   return true;
 }
 
+/**
+ * Guard dev-server HTTP requests against cross-site script/subresource exfiltration
+ * (Vite CVE-2025-24010) while still allowing top-level browser navigations and
+ * same-site multi-port local dev servers (`vitejs/vite#21849`).
+ */
+function isAllowedDevRequestOrigin(req, allowedHostnames) {
+  const origin = req.headers.origin;
+  if (origin !== undefined) {
+    if (typeof origin !== 'string' || !origin.trim() || origin.trim().toLowerCase() === 'null') {
+      return false;
+    }
+    let parsedOrigin;
+    try {
+      parsedOrigin = new URL(origin);
+    } catch {
+      return false;
+    }
+    if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
+      return false;
+    }
+    const originHost = parsedOrigin.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!allowedHostnames.has(originHost)) {
+      return false;
+    }
+  }
+
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    const method = String(req.method || 'GET').toUpperCase();
+    const secFetchMode = String(req.headers['sec-fetch-mode'] || '').trim().toLowerCase();
+    const secFetchDest = String(req.headers['sec-fetch-dest'] || '').trim().toLowerCase();
+    const isSafeTopLevelNav =
+      (method === 'GET' || method === 'HEAD') &&
+      ((secFetchMode === 'navigate' && (!secFetchDest || secFetchDest === 'document')) ||
+        (!secFetchMode && secFetchDest === 'document'));
+    if (!isSafeTopLevelNav) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 const BLOCKED_SENSITIVE_FILENAMES = new Set([
   'project.json',
   'nulweld.json',
@@ -4212,7 +4255,21 @@ export async function startDevServer({
       return;
     }
 
+    // Cross-origin & cross-site subresource guard (blocks untrusted Origin & cross-site <script>/fetch exfiltration)
+    if (!isAllowedDevRequestOrigin(req, allowedHostnames)) {
+      res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('403 Forbidden: Cross-origin dev request blocked');
+      return;
+    }
+
     const rawUrl = req.url || '/';
+
+    // RFC 9112 §3.2 (Vite CVE-2025-32395): `#` fragment is invalid in an HTTP request-target
+    if (rawUrl.includes('#')) {
+      res.writeHead(400, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('400 Bad Request: Invalid request-target');
+      return;
+    }
 
     if (!rawUrl.startsWith('/') || rawUrl.startsWith('//') || hasUnsafeRawPath(rawUrl, { allowColon: true })) {
       res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
@@ -4629,6 +4686,10 @@ export async function startDevServer({
     }
     if (!isAllowedSameOriginHeader(req, allowedHostnames, actualPort)) {
       rejectUpgrade('HTTP/1.1 403 Forbidden');
+      return;
+    }
+    if (typeof req.url === 'string' && req.url.includes('#')) {
+      rejectUpgrade('HTTP/1.1 400 Bad Request');
       return;
     }
     if (!proxyBaseUrl) {

@@ -65,6 +65,14 @@ function canonName(name) {
 }
 
 /**
+ * Check if `ch` is a line terminator (`\n`, `\r`, U+2028, U+2029).
+ * @param {string} ch
+ */
+function isScssLineTerminator(ch) {
+  return ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
+}
+
+/**
  * Compute 1-based `{ line, col }` at character offset `idx`.
  * @param {string} src
  * @param {number} idx
@@ -74,7 +82,12 @@ function getLineCol(src, idx) {
   let col = 1;
   const limit = Math.min(idx, src.length);
   for (let i = 0; i < limit; i++) {
-    if (src.charCodeAt(i) === 10) {
+    const code = src.charCodeAt(i);
+    if (code === 10 || code === 0x2028 || code === 0x2029) {
+      line++;
+      col = 1;
+    } else if (code === 13) {
+      if (i + 1 < limit && src.charCodeAt(i + 1) === 10) i++;
       line++;
       col = 1;
     } else {
@@ -212,6 +225,98 @@ function scanQuotedStringEnd(str, startIdx, endIdx = str.length) {
 }
 
 /**
+ * Scan an XML attribute value quote (`attr="..."` / `attr='...'`) inside an inline SVG `<...>` tag.
+ * Returns the index immediately after the closing quote, or `-1` if not preceded by `=` or if the
+ * scan would cross a newline, XML tag delimiter (`<`, `>`), or CSS block boundary (`}`).
+ * @param {string} str
+ * @param {number} startIdx
+ * @param {number} [endIdx]
+ * @returns {number}
+ */
+function findXmlAttrQuoteEnd(str, startIdx, endIdx = str.length) {
+  let k = startIdx - 1;
+  while (k >= 0 && (str[k] === ' ' || str[k] === '\t')) k--;
+  if (k < 0 || str[k] !== '=') return -1;
+  const q = str[startIdx];
+  let i = startIdx + 1;
+  while (i < endIdx) {
+    const c = str[i];
+    if (c === '\\' && i + 1 < endIdx) {
+      i += 2;
+      continue;
+    }
+    if (c === '\n' || c === '\r' || c === '<' || c === '>' || c === '}') return -1;
+    if (c === q) return i + 1;
+    i++;
+  }
+  return -1;
+}
+
+/**
+ * Scan a Sass expression string literal inside unquoted `url(...)` (e.g. `url($dir + "/a)b.png")`,
+ * `url($d + "//#{$h}/a.png")`, `url($p + ";base64,//AAAA")`).
+ * Requires a Sass expression delimiter before the opening quote (never mid-word apostrophes like
+ * `don't` / `bob's`), skips backslash escapes and balanced `#{...}` interpolation spans, allows
+ * literal `;` inside quoted substrings, and aborts before crossing newlines, unescaped bare `{`/`}`
+ * outside `#{...}`, or `);` declaration terminators.
+ * @param {string} str
+ * @param {number} startIdx
+ * @param {number} [endIdx]
+ * @returns {number}
+ */
+function findSassUrlQuoteEnd(str, startIdx, endIdx = str.length) {
+  if (startIdx > 0 && !/[\s(+:,=]/.test(str[startIdx - 1])) return -1;
+  const q = str[startIdx];
+  const candidate = scanQuotedStringEnd(str, startIdx, endIdx);
+  if (candidate <= startIdx + 1 || str[candidate - 1] !== q) return -1;
+  const innerEnd = candidate - 1;
+  let k = startIdx + 1;
+  while (k < innerEnd) {
+    const c = str[k];
+    if (c === '\\') {
+      if (k + 1 < innerEnd && isScssLineTerminator(str[k + 1])) return -1;
+      k += 2;
+      continue;
+    }
+    if (c === '#' && k + 1 < innerEnd && str[k + 1] === '{') {
+      k += 2;
+      let interpDepth = 1;
+      while (k < innerEnd && interpDepth > 0) {
+        const ic = str[k];
+        if (ic === '\\') {
+          if (k + 1 < innerEnd && isScssLineTerminator(str[k + 1])) return -1;
+          k += 2;
+          continue;
+        }
+        if (isScssLineTerminator(ic)) return -1;
+        if (ic === '"' || ic === "'") {
+          const nestedEnd = scanQuotedStringEnd(str, k, innerEnd);
+          if (nestedEnd <= k + 1 || str[nestedEnd - 1] !== ic) return -1;
+          for (let j = k + 1; j < nestedEnd - 1; j++) {
+            if (isScssLineTerminator(str[j])) return -1;
+          }
+          k = nestedEnd;
+          continue;
+        }
+        if (ic === '{') interpDepth++;
+        else if (ic === '}') interpDepth--;
+        k++;
+      }
+      if (interpDepth !== 0) return -1;
+      continue;
+    }
+    if (isScssLineTerminator(c) || c === '{' || c === '}') return -1;
+    if (c === ')') {
+      let m = k + 1;
+      while (m < innerEnd && (str[m] === ' ' || str[m] === '\t')) m++;
+      if (m < innerEnd && str[m] === ';') return -1;
+    }
+    k++;
+  }
+  return candidate;
+}
+
+/**
  * Check if `src` at index `i` starts an unescaped `url(` function token.
  * @param {string} src
  * @param {number} i
@@ -228,6 +333,83 @@ function isUrlStart(src, i) {
 }
 
 /**
+ * Scan a CSS/Sass `url(...)` token starting at `urlStartIdx` (where `isUrlStart(src, urlStartIdx)`
+ * is true), returning the index immediately after its matching closing `)` (or `endIdx` if unclosed).
+ * Respects backslash escapes, Sass `#{...}` interpolation, quoted URLs, XML attribute quotes inside
+ * inline SVG tags (`<svg ...>`), and Sass expression strings (`findSassUrlQuoteEnd`), while ignoring
+ * bare apostrophes in unquoted URLs and SVG text nodes (e.g. `don't`, `bob's`).
+ * @param {string} src
+ * @param {number} urlStartIdx
+ * @param {number} [endIdx]
+ * @returns {number}
+ */
+function scanUrlEnd(src, urlStartIdx, endIdx = src.length) {
+  let i = urlStartIdx + 4;
+  while (i < endIdx && /\s/.test(src[i])) i++;
+  const startsQuoted = i < endIdx && (src[i] === '"' || src[i] === "'");
+  const isRawUri = !startsQuoted && /^(?:https?:|data:|\/\/\S)/i.test(src.slice(i, Math.min(endIdx, i + 16)));
+  let parenDepth = 1;
+  let inXmlTag = false;
+  let interpDepth = 0;
+
+  while (i < endIdx && parenDepth > 0) {
+    const c = src[i];
+    if (c === '\\' && i + 1 < endIdx) {
+      i += 2;
+      continue;
+    }
+    if (interpDepth > 0) {
+      if (c === '"' || c === "'") {
+        i = scanQuotedStringEnd(src, i, endIdx);
+        continue;
+      }
+      if (c === '{') interpDepth++;
+      else if (c === '}') interpDepth--;
+      i++;
+      continue;
+    }
+    if (!startsQuoted && c === '#' && i + 1 < endIdx && src[i + 1] === '{') {
+      interpDepth = 1;
+      i += 2;
+      continue;
+    }
+    if (!startsQuoted) {
+      if (c === '<') {
+        inXmlTag = true;
+        i++;
+        continue;
+      }
+      if (c === '>') {
+        inXmlTag = false;
+        i++;
+        continue;
+      }
+    }
+    if (c === '"' || c === "'") {
+      if (startsQuoted) {
+        i = scanQuotedStringEnd(src, i, endIdx);
+        continue;
+      }
+      const qEnd = isRawUri
+        ? inXmlTag
+          ? findXmlAttrQuoteEnd(src, i, endIdx)
+          : -1
+        : inXmlTag
+          ? findXmlAttrQuoteEnd(src, i, endIdx)
+          : findSassUrlQuoteEnd(src, i, endIdx);
+      if (qEnd !== -1) {
+        i = qEnd;
+        continue;
+      }
+    }
+    if (c === '(') parenDepth++;
+    else if (c === ')') parenDepth--;
+    i++;
+  }
+  return i;
+}
+
+/**
  * Strip `// ...` single-line comments and `/* ... *\/` block comments while preserving
  * line numbers, quoted strings, and unquoted `url(...)` values (`http://`, `https://`, `data:...`).
  * @param {string} source
@@ -238,6 +420,36 @@ function stripComments(source, filename) {
   let out = '';
   const len = source.length;
   let i = 0;
+
+  const consumeBlockComment = () => {
+    const startPos = i;
+    i += 2;
+    let closed = false;
+    while (i < len) {
+      if (source[i] === '*' && source[i + 1] === '/') {
+        i += 2;
+        closed = true;
+        break;
+      }
+      if (source[i] === '\r') {
+        out += '\n';
+        i += source[i + 1] === '\n' ? 2 : 1;
+        continue;
+      }
+      if (source[i] === '\n' || source[i] === '\u2028' || source[i] === '\u2029') out += '\n';
+      i++;
+    }
+    if (!closed) {
+      const { line, col } = getLineCol(source, startPos);
+      throw attachErrorLocation(
+        new SyntaxError(`Unclosed block comment in ${filename}:${line}:${col}`),
+        filename,
+        line,
+        col,
+      );
+    }
+    out += ' ';
+  };
 
   while (i < len) {
     const ch = source[i];
@@ -250,36 +462,143 @@ function stripComments(source, filename) {
       continue;
     }
 
-    // url(...) — preserve unquoted URLs containing `//` or `/*` (e.g. https://, data:image/svg+xml)
+    // url(...) — preserve unquoted URLs containing `//` or `/*` (e.g. https://, data:image/svg+xml, //cdn)
+    // while stripping leading/inline Sass `//` and `/* ... */` comments in quoted or Sass-expression url(...)
     if (isUrlStart(source, i)) {
       out += source.slice(i, i + 4);
       i += 4;
-      while (i < len && /\s/.test(source[i])) {
-        out += source[i++];
+      // Strip leading whitespace, `/* ... */`, and `// ...` comments (where `//` is followed by
+      // whitespace or EOF, so protocol-relative `//host/...` stays intact) before quote detection.
+      while (i < len) {
+        if (/\s/.test(source[i])) {
+          out += source[i++];
+          continue;
+        }
+        if (source[i] === '/' && source[i + 1] === '*') {
+          consumeBlockComment();
+          continue;
+        }
+        if (
+          source[i] === '/' &&
+          source[i + 1] === '/' &&
+          (i + 2 >= len || /\s/.test(source[i + 2]))
+        ) {
+          i += 2;
+          while (i < len && !isScssLineTerminator(source[i])) i++;
+          continue;
+        }
+        break;
       }
       if (i < len && (source[i] === '"' || source[i] === "'")) {
         const endStr = scanQuotedStringEnd(source, i, len);
         out += source.slice(i, endStr);
         i = endStr;
-        // Copy until closing ')'
-        while (i < len) {
-          const c = source[i];
-          out += c;
-          i++;
-          if (c === ')') break;
-        }
-      } else {
-        // Unquoted url(...)
+        // Strip Sass `//` and `/* ... */` comments between quoted URL string and closing `)`
         let parenDepth = 1;
         while (i < len && parenDepth > 0) {
           const c = source[i];
+          if (c === '/' && source[i + 1] === '/') {
+            i += 2;
+            while (i < len && !isScssLineTerminator(source[i])) i++;
+            continue;
+          }
+          if (c === '/' && source[i + 1] === '*') {
+            consumeBlockComment();
+            continue;
+          }
+          if (c === '"' || c === "'") {
+            const qEnd = scanQuotedStringEnd(source, i, len);
+            out += source.slice(i, qEnd);
+            i = qEnd;
+            continue;
+          }
           out += c;
           i++;
-          if (c === '\\' && i < len) {
-            out += source[i];
+          if (c === '(') parenDepth++;
+          else if (c === ')') parenDepth--;
+        }
+      } else {
+        // Unquoted url(...) — track balanced parentheses plus XML attribute quotes inside `<...>`
+        // (or Sass expression strings when not a raw http(s)/data/protocol-relative URI), so mid-word
+        // apostrophes (`<text>don't</text>`) never run past `)` or `}` on single-line stylesheets.
+        const isRawUri = /^(?:https?:|data:|\/\/\S)/i.test(source.slice(i, i + 16));
+        let parenDepth = 1;
+        let inXmlTag = false;
+        let interpDepth = 0;
+        while (i < len && parenDepth > 0) {
+          const c = source[i];
+          if (c === '\\' && i + 1 < len) {
+            out += c + source[i + 1];
+            i += 2;
+            continue;
+          }
+          if (interpDepth > 0) {
+            if (c === '"' || c === "'") {
+              const qEnd = scanQuotedStringEnd(source, i, len);
+              out += source.slice(i, qEnd);
+              i = qEnd;
+              continue;
+            }
+            if (c === '/' && source[i + 1] === '/') {
+              i += 2;
+              while (i < len && !isScssLineTerminator(source[i])) i++;
+              continue;
+            }
+            if (c === '/' && source[i + 1] === '*') {
+              consumeBlockComment();
+              continue;
+            }
+            if (c === '{') interpDepth++;
+            else if (c === '}') interpDepth--;
+            out += c;
             i++;
             continue;
           }
+          if (c === '#' && i + 1 < len && source[i + 1] === '{') {
+            interpDepth = 1;
+            out += '#{';
+            i += 2;
+            continue;
+          }
+          if (!isRawUri) {
+            if (c === '/' && source[i + 1] === '/') {
+              i += 2;
+              while (i < len && !isScssLineTerminator(source[i])) i++;
+              continue;
+            }
+            if (c === '/' && source[i + 1] === '*') {
+              consumeBlockComment();
+              continue;
+            }
+          }
+          if (c === '<') {
+            inXmlTag = true;
+            out += c;
+            i++;
+            continue;
+          }
+          if (c === '>') {
+            inXmlTag = false;
+            out += c;
+            i++;
+            continue;
+          }
+          if (c === '"' || c === "'") {
+            const qEnd = isRawUri
+              ? inXmlTag
+                ? findXmlAttrQuoteEnd(source, i, len)
+                : -1
+              : inXmlTag
+                ? findXmlAttrQuoteEnd(source, i, len)
+                : findSassUrlQuoteEnd(source, i, len);
+            if (qEnd !== -1) {
+              out += source.slice(i, qEnd);
+              i = qEnd;
+              continue;
+            }
+          }
+          out += c;
+          i++;
           if (c === '(') parenDepth++;
           else if (c === ')') parenDepth--;
         }
@@ -290,7 +609,7 @@ function stripComments(source, filename) {
     // Single-line comment `// ...`
     if (ch === '/' && source[i + 1] === '/') {
       i += 2;
-      while (i < len && source[i] !== '\n') {
+      while (i < len && !isScssLineTerminator(source[i])) {
         i++;
       }
       continue;
@@ -298,28 +617,7 @@ function stripComments(source, filename) {
 
     // Block comment `/* ... */` — strip while preserving newlines for line accuracy
     if (ch === '/' && source[i + 1] === '*') {
-      const startPos = i;
-      i += 2;
-      let closed = false;
-      while (i < len) {
-        if (source[i] === '*' && source[i + 1] === '/') {
-          i += 2;
-          closed = true;
-          break;
-        }
-        if (source[i] === '\n') out += '\n';
-        i++;
-      }
-      if (!closed) {
-        const { line, col } = getLineCol(source, startPos);
-        throw attachErrorLocation(
-          new SyntaxError(`Unclosed block comment in ${filename}:${line}:${col}`),
-          filename,
-          line,
-          col,
-        );
-      }
-      out += ' ';
+      consumeBlockComment();
       continue;
     }
 
@@ -347,6 +645,10 @@ function splitTopLevel(str, sep) {
 
   while (i < str.length) {
     const ch = str[i];
+    if (isUrlStart(str, i)) {
+      i = scanUrlEnd(str, i, str.length);
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(str, i, str.length);
       continue;
@@ -380,6 +682,15 @@ function stripOuterParens(expr) {
     let i = 0;
     while (i < s.length - 1) {
       const ch = s[i];
+      if (isUrlStart(s, i)) {
+        const urlEnd = scanUrlEnd(s, i, s.length);
+        if (urlEnd > s.length - 1) {
+          wrapsAll = false;
+          break;
+        }
+        i = urlEnd;
+        continue;
+      }
       if (ch === '"' || ch === "'") {
         i = scanQuotedStringEnd(s, i, s.length - 1);
         continue;
@@ -421,6 +732,10 @@ function splitTopLevelWhitespace(str) {
     const start = i;
     while (i < len) {
       const ch = str[i];
+      if (isUrlStart(str, i)) {
+        i = scanUrlEnd(str, i, len);
+        continue;
+      }
       if (ch === '"' || ch === "'") {
         i = scanQuotedStringEnd(str, i, len);
         continue;
@@ -455,6 +770,10 @@ function indexOfTopLevel(str, targetChar) {
 
   while (i < str.length) {
     const ch = str[i];
+    if (isUrlStart(str, i)) {
+      i = scanUrlEnd(str, i, str.length);
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(str, i, str.length);
       continue;
@@ -487,6 +806,14 @@ function findMatchingBrace(src, openIdx, end, filename) {
 
   while (i < end) {
     const ch = src[i];
+    if (ch === '\\' && i + 1 < end) {
+      i += 2;
+      continue;
+    }
+    if (isUrlStart(src, i)) {
+      i = scanUrlEnd(src, i, end);
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(src, i, end);
       continue;
@@ -523,6 +850,16 @@ function scanStatementHeader(src, pos, end) {
 
   while (i < end) {
     const ch = src[i];
+
+    if (ch === '\\' && i + 1 < end) {
+      i += 2;
+      continue;
+    }
+
+    if (isUrlStart(src, i)) {
+      i = scanUrlEnd(src, i, end);
+      continue;
+    }
 
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(src, i, end);
@@ -584,11 +921,32 @@ function scanStatementHeader(src, pos, end) {
  * @returns {number}
  */
 function findMatchingParen(src, openIdx, end, filename) {
+  if (openIdx >= 3 && isUrlStart(src, openIdx - 3)) {
+    const urlEnd = scanUrlEnd(src, openIdx - 3, end);
+    if (urlEnd > openIdx && src[urlEnd - 1] === ')') {
+      return urlEnd - 1;
+    }
+    const { line, col } = getLineCol(src, openIdx);
+    throw attachErrorLocation(
+      new SyntaxError(`Unclosed '(' in ${filename}:${line}:${col}`),
+      filename,
+      line,
+      col,
+    );
+  }
   let depth = 0;
   let i = openIdx;
 
   while (i < end) {
     const ch = src[i];
+    if (ch === '\\' && i + 1 < end) {
+      i += 2;
+      continue;
+    }
+    if (isUrlStart(src, i)) {
+      i = scanUrlEnd(src, i, end);
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(src, i, end);
       continue;
@@ -669,6 +1027,14 @@ function parseCallableSignature(kind, atParams, filename, stmtStart, src, requir
     let k = parenIdx;
     while (k < atParams.length) {
       const ch = atParams[k];
+      if (ch === '\\' && k + 1 < atParams.length) {
+        k += 2;
+        continue;
+      }
+      if (isUrlStart(atParams, k)) {
+        k = scanUrlEnd(atParams, k, atParams.length);
+        continue;
+      }
       if (ch === '"' || ch === "'") {
         k = scanQuotedStringEnd(atParams, k, atParams.length);
         continue;
@@ -785,6 +1151,14 @@ function parseIncludeHeader(raw, filename, pos, src) {
     let k = parenIdx;
     while (k < trimmed.length) {
       const ch = trimmed[k];
+      if (ch === '\\' && k + 1 < trimmed.length) {
+        k += 2;
+        continue;
+      }
+      if (isUrlStart(trimmed, k)) {
+        k = scanUrlEnd(trimmed, k, trimmed.length);
+        continue;
+      }
       if (ch === '"' || ch === "'") {
         k = scanQuotedStringEnd(trimmed, k, trimmed.length);
         continue;
@@ -1187,6 +1561,14 @@ function parseBlock(src, start, end, filename) {
           let k = parenIdx;
           while (k < atParams.length) {
             const ch = atParams[k];
+            if (ch === '\\' && k + 1 < atParams.length) {
+              k += 2;
+              continue;
+            }
+            if (isUrlStart(atParams, k)) {
+              k = scanUrlEnd(atParams, k, atParams.length);
+              continue;
+            }
             if (ch === '"' || ch === "'") {
               k = scanQuotedStringEnd(atParams, k, atParams.length);
               continue;
@@ -1399,6 +1781,12 @@ function parseBlock(src, start, end, filename) {
         let k = 0;
         while (k < targetIdx) {
           const ch = str[k];
+          if (isUrlStart(str, k)) {
+            const nextK = scanUrlEnd(str, k, str.length);
+            if (nextK > targetIdx) return false;
+            k = nextK;
+            continue;
+          }
           if (ch === '"' || ch === "'") {
             const nextK = scanQuotedStringEnd(str, k, str.length);
             if (nextK > targetIdx) return false;
@@ -1759,30 +2147,18 @@ function evalValue(raw, scope, filename, ctx = null, depth = 0, arith = ARITH_DE
     // url(...): expand Sass `$var` / `ns.$var` / function calls while preserving raw http(s):/data: URLs
     if (isUrlStart(raw, i)) {
       const urlStart = i;
-      i += 4;
-      let pDepth = 1;
-      while (i < len && pDepth > 0) {
-        const c = raw[i];
-        if (c === '"' || c === "'") {
-          i = scanQuotedStringEnd(raw, i, len);
-          continue;
-        }
-        if (c === '(') pDepth++;
-        else if (c === ')') pDepth--;
-        i++;
-      }
+      i = scanUrlEnd(raw, i, len);
       const s = raw.slice(urlStart, i);
       if (s.endsWith(')')) {
         const inner = s.slice(4, -1);
         const innerTrim = inner.trim();
         if (
           innerTrim.length > 0 &&
-          innerTrim[0] !== '"' &&
-          innerTrim[0] !== "'" &&
-          !/^(?:https?:|data:|\/\/)/i.test(innerTrim) &&
+          !isSingleQuotedString(innerTrim) &&
+          !/^(?:https?:|data:|\/\/\S)/i.test(innerTrim) &&
           (innerTrim.includes('$') || SASS_URL_FN_CALL_RE.test(innerTrim))
         ) {
-          atom('raw', `url(${evalValue(innerTrim, scope, filename, ctx, depth + 1, ARITH_NONE)})`);
+          atom('raw', `url(${evalValue(innerTrim, scope, filename, ctx, depth + 1, ARITH_DECL_SLASH)})`);
           continue;
         }
       }
@@ -2072,6 +2448,12 @@ function hasWrappingParens(str) {
   let i = 0;
   while (i < str.length - 1) {
     const ch = str[i];
+    if (isUrlStart(str, i)) {
+      const urlEnd = scanUrlEnd(str, i, str.length);
+      if (urlEnd > str.length - 1) return false;
+      i = urlEnd;
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(str, i, str.length - 1);
       continue;
@@ -3760,6 +4142,10 @@ function hasTopLevelInterpolation(s) {
   let paren = 0;
   while (i < s.length) {
     const ch = s[i];
+    if (isUrlStart(s, i)) {
+      i = scanUrlEnd(s, i, s.length);
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(s, i, s.length);
       continue;
@@ -3924,6 +4310,10 @@ function splitKeywordOp(s, kw) {
 
   while (i < s.length) {
     const ch = s[i];
+    if (interp === 0 && isUrlStart(s, i)) {
+      i = scanUrlEnd(s, i, s.length);
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(s, i, s.length);
       continue;
@@ -3980,6 +4370,10 @@ function findLastTopLevelOp(s, ops) {
 
   while (i < s.length) {
     const ch = s[i];
+    if (interp === 0 && isUrlStart(s, i)) {
+      i = scanUrlEnd(s, i, s.length);
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(s, i, s.length);
       continue;
@@ -4048,6 +4442,11 @@ function replaceAmpersand(child, parent) {
   let i = 0;
   while (i < child.length) {
     const ch = child[i];
+    if (ch === '\\' && i + 1 < child.length) {
+      out += ch + child[i + 1];
+      i += 2;
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       const endStr = scanQuotedStringEnd(child, i, child.length);
       out += child.slice(i, endStr);
@@ -4407,25 +4806,147 @@ function resolvePartialPath(specifier, fromFile, rootDir, resolveOpts = {}) {
 }
 
 /**
+ * Parse a single comma-free CSS `@media` query branch into `{ modifier, type, features, hasTopLevelOr }`.
+ * Distinguishes Media Queries Level 3 `not <type>` / `only <type>` from Level 4 `not (<feature>)`.
+ * @param {string} raw
+ */
+function parseMediaQueryBranch(raw) {
+  const trimmed = raw.trim();
+  const hasTopLevelOr = splitKeywordOp(trimmed, 'or').length > 1;
+  if (hasTopLevelOr) {
+    return { modifier: '', type: '', features: [trimmed], unmergeable: true };
+  }
+  const andParts = splitKeywordOp(trimmed, 'and').filter(Boolean);
+  if (andParts.length === 0) {
+    return { modifier: '', type: '', features: [], unmergeable: true };
+  }
+  const first = andParts[0];
+  let modifier = '';
+  let type = '';
+  /** @type {string[]} */
+  let features = [];
+
+  // `not <media-type>` or `only <media-type>` (NOT `not (...)`, which is a Level 4 feature negation)
+  const modTypeMatch = /^(not|only)\s+([a-zA-Z_-][a-zA-Z0-9_-]*)$/i.exec(first);
+  if (modTypeMatch) {
+    modifier = modTypeMatch[1].toLowerCase();
+    type = modTypeMatch[2].toLowerCase();
+    features = andParts.slice(1);
+  } else if (/^[a-zA-Z_-][a-zA-Z0-9_-]*$/.test(first) && first.toLowerCase() !== 'not' && first.toLowerCase() !== 'only') {
+    type = first.toLowerCase();
+    features = andParts.slice(1);
+  } else {
+    features = andParts;
+  }
+
+  if (features.some((f) => /^not(?:\s|\()/i.test(f))) {
+    return { modifier: '', type: '', features: [trimmed], unmergeable: true };
+  }
+
+  return { modifier, type, features, unmergeable: false };
+}
+
+/**
+ * Intersect two single CSS `@media` query branches per CSS Media Queries & Dart Sass semantics:
+ * - Preserves valid CSS ordering (media type always precedes `and (features)`).
+ * - Simplifies `screen` ∩ `screen` -> `screen`, `screen` ∩ `all` -> `screen`, `screen` ∩ `only screen` -> `only screen`.
+ * - Drops disjoint media types (`screen` ∩ `print` -> `empty`, `not screen` ∩ `screen` -> `empty`).
+ * - Resolves `not print` ∩ `screen and (min-width: 600px)` -> `screen and (min-width: 600px)`.
+ * - Marks semantically unmergeable negated queries (`not print` ∩ `(min-width: 600px)`) as `unmergeable`
+ *   so they stay cleanly nested (`@media not print { @media (min-width: 600px) { ... } }`) instead of
+ *   producing semantically inverted `@media not print and (min-width: 600px)`.
+ * @param {string} outerRaw
+ * @param {string} innerRaw
+ * @returns {{ kind: 'merged', query: string } | { kind: 'empty' } | { kind: 'unmergeable' }}
+ */
+function intersectMediaQueryBranches(outerRaw, innerRaw) {
+  const a = parseMediaQueryBranch(outerRaw);
+  const b = parseMediaQueryBranch(innerRaw);
+  if (a.unmergeable || b.unmergeable) return { kind: 'unmergeable' };
+
+  const aNot = a.modifier === 'not';
+  const bNot = b.modifier === 'not';
+
+  if (aNot && bNot) {
+    if (a.type === b.type && a.features.length === 0 && b.features.length === 0) {
+      return { kind: 'merged', query: `not ${a.type}` };
+    }
+    return { kind: 'unmergeable' };
+  }
+
+  if (aNot || bNot) {
+    const neg = aNot ? a : b;
+    const pos = aNot ? b : a;
+    if (neg.features.length > 0) return { kind: 'unmergeable' };
+    if (neg.type === 'all') return { kind: 'empty' };
+    if (pos.type && pos.type !== 'all') {
+      if (neg.type === pos.type) return { kind: 'empty' };
+      const head = [pos.modifier, pos.type].filter(Boolean).join(' ');
+      const parts = [head, ...pos.features].filter(Boolean);
+      return { kind: 'merged', query: parts.join(' and ') };
+    }
+    return { kind: 'unmergeable' };
+  }
+
+  const aConcrete = Boolean(a.type) && a.type !== 'all';
+  const bConcrete = Boolean(b.type) && b.type !== 'all';
+  let outType = '';
+  let outMod = '';
+
+  if (aConcrete && bConcrete) {
+    if (a.type !== b.type) return { kind: 'empty' };
+    outType = a.type;
+    outMod = a.modifier === 'only' || b.modifier === 'only' ? 'only' : '';
+  } else if (aConcrete) {
+    outType = a.type;
+    outMod = a.modifier === 'only' || b.modifier === 'only' ? 'only' : '';
+  } else if (bConcrete) {
+    outType = b.type;
+    outMod = a.modifier === 'only' || b.modifier === 'only' ? 'only' : '';
+  } else {
+    outType = a.type === 'all' || b.type === 'all' ? 'all' : '';
+    outMod = outType && (a.modifier === 'only' || b.modifier === 'only') ? 'only' : '';
+  }
+
+  const head = [outMod, outType].filter(Boolean).join(' ');
+  const parts = [head, ...a.features, ...b.features].filter(Boolean);
+  return { kind: 'merged', query: parts.join(' and ') };
+}
+
+/**
  * Combine an enclosing `atStack` with a new bubbling at-rule (`@media`, `@supports`,
  * `@container`, `@layer`, `@starting-style`, `@scope`). Merges nested `@media`
- * comma-separated query lists via Cartesian product with `and`.
- * @param {Array<{ name: string, params: string }>} atStack
+ * comma-separated query lists via proper CSS Media Query intersection.
+ * @param {Array<{ name: string, params: string, unreachable?: boolean }>} atStack
  * @param {string} name
  * @param {string} params
  */
 function pushAtRule(atStack, name, params) {
   if (name === 'media' && atStack.length > 0) {
     const last = atStack[atStack.length - 1];
+    if (last.unreachable) {
+      return [...atStack];
+    }
     if (last.name === 'media') {
-      const outerParts = splitTopLevel(last.params, ',').map((p) => p.trim()).filter(Boolean);
-      const innerParts = splitTopLevel(params, ',').map((p) => p.trim()).filter(Boolean);
+      const rawOuter = splitTopLevel(last.params, ',').map((p) => p.trim()).filter(Boolean);
+      const rawInner = splitTopLevel(params, ',').map((p) => p.trim()).filter(Boolean);
+      const outerParts = rawOuter.length > 0 ? rawOuter : ['all'];
+      const innerParts = rawInner.length > 0 ? rawInner : ['all'];
       /** @type {string[]} */
       const combined = [];
       for (const o of outerParts) {
         for (const inn of innerParts) {
-          combined.push(`${o} and ${inn}`);
+          const res = intersectMediaQueryBranches(o, inn);
+          if (res.kind === 'unmergeable') {
+            return [...atStack, { name, params }];
+          }
+          if (res.kind === 'merged' && res.query) {
+            combined.push(res.query);
+          }
         }
+      }
+      if (combined.length === 0) {
+        return [...atStack.slice(0, -1), { name: 'media', params: '', unreachable: true }];
       }
       return [
         ...atStack.slice(0, -1),
@@ -5543,7 +6064,9 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
   evalNodes(ast, rootScope, [], [], resolvedEntry, 0);
 
   const nonEmptyOutput = output.filter(
-    (item) => item.kind !== 'rule' || (item.decls && item.decls.length > 0),
+    (item) =>
+      !(Array.isArray(item.atStack) && item.atStack.some((at) => at.unreachable)) &&
+      (item.kind !== 'rule' || (item.decls && item.decls.length > 0)),
   );
 
   return {

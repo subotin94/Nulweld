@@ -233,6 +233,8 @@ const AppConfigSchema = s.object({
 export interface CreateFullstackAppOptions {
   database?: string;
   synchronize?: boolean;
+  /** Explicit opt-in to run `synchronize` in the production posture (throwaway databases only). */
+  allowUnsafeProductionSync?: boolean;
   jwtSecret?: string;
   seed?: boolean;
   devToolsEnabled?: boolean;
@@ -294,6 +296,7 @@ export function createAppModule(
   const dbOptions = createDbOptions({
     database: opts.database,
     synchronize: opts.synchronize,
+    allowUnsafeProductionSync: opts.allowUnsafeProductionSync,
   });
   const jwtSecret = resolveJwtSecret(opts.jwtSecret);
   const auditLog = runtimeHooks.auditLog ?? [];
@@ -765,6 +768,7 @@ export async function createFullstackApp(
   const dbOptions = createDbOptions({
     database: opts.database,
     synchronize: opts.synchronize,
+    allowUnsafeProductionSync: opts.allowUnsafeProductionSync,
   });
   if (typeof dbOptions.database === 'string') {
     ensureDatabaseDirectory(dbOptions.database);

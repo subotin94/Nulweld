@@ -1224,7 +1224,8 @@ describe('@nulweld/schema — class-validator / class-transformer DTOs', () => {
     assert.equal(validateSync(plainToInstance(StrictUrlDto, { host: 'https://169.254.169.254/latest' })).length, 1);
     assert.equal(validateSync(plainToInstance(StrictUrlDto, { host: 'https://[::1]/admin' })).length, 1);
     assert.equal(validateSync(plainToInstance(StrictUrlDto, { host: 'https://example.xn--p1ai/' })).length, 0);
-    assert.equal(validateSync(plainToInstance(StrictUrlDto, { httpsOnly: 'example.com' })).length, 1);
+    assert.equal(validateSync(plainToInstance(StrictUrlDto, { httpsOnly: 'example.com' })).length, 0);
+    assert.equal(validateSync(plainToInstance(StrictUrlDto, { httpsOnly: 'http://example.com' })).length, 1);
     assert.equal(validateSync(plainToInstance(StrictUrlDto, { httpsOnly: 'https://example.com' })).length, 0);
   });
 

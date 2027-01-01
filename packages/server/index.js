@@ -193,6 +193,18 @@ export {
   HealthService,
 } from './health.js';
 export {
+  METRICS_OPTIONS,
+  PROMETHEUS_CONTENT_TYPE,
+  DEFAULT_HISTOGRAM_BUCKETS,
+  CounterMetric,
+  GaugeMetric,
+  HistogramMetric,
+  MetricsRegistry,
+  MetricsService,
+  MetricsModule,
+  createOpenTelemetryBridge,
+} from './metrics.js';
+export {
   ORM_OPTIONS,
   DATA_SOURCE_TOKEN,
   ENTITY_MANAGER_TOKEN,

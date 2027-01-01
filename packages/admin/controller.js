@@ -6,12 +6,13 @@
  * Zero external dependencies.
  */
 
-import { defineController, inject, normalizePath, route } from '../server/index.js';
+import { defineController, inject, route } from '../server/index.js';
 import { AdminService } from './service.js';
 import {
   assertAdminAuthConfig,
   assertRequestPathSafe,
   buildAdminRouteGuards,
+  normalizeAdminMountPath,
   resolveEffectiveBasePath,
 } from './security.js';
 import { createAdminAssetResponse, createAdminHtmlResponse } from './ui.js';
@@ -31,7 +32,7 @@ import { createAdminAssetResponse, createAdminHtmlResponse } from './ui.js';
  */
 export function createAdminController(options = {}) {
   assertAdminAuthConfig(options);
-  const basePath = normalizePath(options.path || '/admin');
+  const basePath = normalizeAdminMountPath(options.path);
   const title = String(options.title || 'Nulweld Admin');
   const apiGuards = buildAdminRouteGuards(options.authGuard);
   const uiGuards = options.protectUi ? apiGuards : [];
@@ -79,6 +80,12 @@ export function createAdminController(options = {}) {
           summary: 'List paginated records for a registered Admin resource',
           guards: apiGuards,
           handler: (ctx) => adminService.list(ctx.params.slug, ctx),
+        }),
+
+        exportResources: route.get('/api/export/:slug', {
+          summary: 'Export filtered records for a registered Admin resource as safe CSV or JSON',
+          guards: apiGuards,
+          handler: (ctx) => adminService.exportRecords(ctx.params.slug, ctx),
         }),
 
         createResource: route.post('/api/resources/:slug', {

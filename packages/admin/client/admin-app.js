@@ -339,16 +339,22 @@ export async function mountExtensionComponent(container, moduleUrl, props, impor
 
 /**
  * Format a cell value cleanly into plain text.
+ * Preserves calendar dates (`col.kind === 'date'`) via `toDateInputValue` to prevent
+ * off-by-one timezone shifts on `YYYY-MM-DD` / offset-aware date strings.
  * @param {any} value
  * @param {any} col
  */
-function formatDisplayValue(value, col) {
+export function formatDisplayValue(value, col) {
   if (value === null || value === undefined) return '—';
   if (typeof value === 'boolean') return value ? 'Yes' : 'No';
-  if (col && (col.kind === 'timestamp' || col.kind === 'datetime' || col.kind === 'date')) {
+  if (col && col.kind === 'date') {
+    const formattedDate = toDateInputValue(value);
+    if (formattedDate) return formattedDate;
+  }
+  if (col && (col.kind === 'timestamp' || col.kind === 'datetime')) {
     const dt = new Date(value);
     if (!Number.isNaN(dt.getTime())) {
-      return col.kind === 'date' ? dt.toISOString().slice(0, 10) : dt.toLocaleString();
+      return dt.toLocaleString();
     }
   }
   if (typeof value === 'object') {

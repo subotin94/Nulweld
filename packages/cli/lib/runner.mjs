@@ -254,6 +254,7 @@ async function executeTarget({
       api,
       ssrEntry,
       minify,
+      externals: opts.externals,
       workspaceRoot: workspace.rootDir,
       silent: true,
     });
@@ -302,6 +303,7 @@ async function executeTarget({
         api: entry,
         ssrEntry,
         minify,
+        externals: opts.externals,
         workspaceRoot: workspace.rootDir,
         silent: true,
       });

@@ -1549,6 +1549,8 @@ test('demo-fullstack: regression suite — production posture (staging/PRODUCTIO
       database: ':memory:',
       jwtSecret: strongSecret,
       synchronize: true,
+      // In-memory database on purpose: synchronize in the production posture needs the explicit opt-in.
+      allowUnsafeProductionSync: true,
       corsOrigins: ['https://erp.example.com'],
       publicOrigin: 'https://erp.example.com',
       logger: { level: 'silent' },

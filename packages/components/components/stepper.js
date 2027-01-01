@@ -186,7 +186,9 @@ export class NcStepper extends Component {
                 'div',
                 {
                   class: 'nc-step-trigger',
+                  role: clickable && !isStepClickable ? 'button' : undefined,
                   'aria-current': derivedStatus === 'active' ? 'step' : undefined,
+                  'aria-disabled': clickable && !isStepClickable ? 'true' : undefined,
                 },
                 h('span', { class: 'nc-step-indicator', 'aria-hidden': 'true' }, indicatorContent),
                 h(

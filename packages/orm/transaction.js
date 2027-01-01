@@ -67,6 +67,20 @@ export class TransactionHandle {
   }
 
   /**
+   * Runs `fn` inside a nested SQL SAVEPOINT on this transaction handle.
+   * Concurrent sibling savepoints serialize safely in call order.
+   * @template R
+   * @param {(manager: any) => Promise<R>} fn
+   * @returns {Promise<R>}
+   */
+  async transaction(fn) {
+    if (this._state !== 'active') {
+      throw new TransactionError(`Cannot start a nested savepoint on a ${this._state} transaction.`);
+    }
+    return this.manager.transaction(fn);
+  }
+
+  /**
    * Commits the transaction and releases the underlying driver connection.
    * If `COMMIT` fails (e.g., deferred FK violation or SQLITE_BUSY), attempts `ROLLBACK`
    * before releasing the connection so pools and SQLite are never left in a dirty transaction state.

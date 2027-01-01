@@ -102,9 +102,46 @@ export function resolveDocsHead(
   if (!article) {
     return resolveNotFoundHead(route);
   }
-  const canonical = slug ? `/docs/${article.slug}` : '/docs';
+  const canonical = `/docs/${article.slug}`;
   const summary = stripInlineMarkdown(article.summary);
   const fullUrl = resolveAbs(canonical, siteUrl);
+  const firstDocUrl = resolveAbs(`/docs/${DOC_ARTICLES[0].slug}`, siteUrl);
+  const breadcrumbItems =
+    article.slug === DOC_ARTICLES[0].slug
+      ? [
+          {
+            '@type': 'ListItem',
+            position: 1,
+            name: 'Home',
+            item: resolveAbs('/', siteUrl),
+          },
+          {
+            '@type': 'ListItem',
+            position: 2,
+            name: article.title,
+            item: fullUrl,
+          },
+        ]
+      : [
+          {
+            '@type': 'ListItem',
+            position: 1,
+            name: 'Home',
+            item: resolveAbs('/', siteUrl),
+          },
+          {
+            '@type': 'ListItem',
+            position: 2,
+            name: 'Docs',
+            item: firstDocUrl,
+          },
+          {
+            '@type': 'ListItem',
+            position: 3,
+            name: article.title,
+            item: fullUrl,
+          },
+        ];
   return {
     title: `${article.title} — Documentation`,
     description: summary,
@@ -128,26 +165,7 @@ export function resolveDocsHead(
       {
         '@context': 'https://schema.org',
         '@type': 'BreadcrumbList',
-        itemListElement: [
-          {
-            '@type': 'ListItem',
-            position: 1,
-            name: 'Home',
-            item: resolveAbs('/', siteUrl),
-          },
-          {
-            '@type': 'ListItem',
-            position: 2,
-            name: 'Docs',
-            item: resolveAbs('/docs', siteUrl),
-          },
-          {
-            '@type': 'ListItem',
-            position: 3,
-            name: article.title,
-            item: fullUrl,
-          },
-        ],
+        itemListElement: breadcrumbItems,
       },
     ],
   };
@@ -292,11 +310,10 @@ export function resolveNotFoundHead(_route?: RouteState): HeadInput {
 export function getDemoSitemapRoutes() {
   return [
     { path: '/', changefreq: 'weekly', priority: 1.0 },
-    { path: '/docs', changefreq: 'weekly', priority: 0.9 },
-    ...DOC_ARTICLES.map((doc) => ({
+    ...DOC_ARTICLES.map((doc, idx) => ({
       path: `/docs/${doc.slug}`,
       changefreq: 'weekly',
-      priority: 0.8,
+      priority: idx === 0 ? 0.9 : 0.8,
     })),
     { path: '/components', changefreq: 'weekly', priority: 0.9 },
     ...COMPONENTS_CATALOG.map((comp) => ({

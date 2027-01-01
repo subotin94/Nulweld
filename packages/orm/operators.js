@@ -83,12 +83,12 @@ export function notIn(values) {
 
 /** Case-sensitive `LIKE` operator. */
 export function like(pattern) {
-  return makeOp('like', pattern === undefined ? undefined : String(pattern));
+  return makeOp('like', pattern === undefined || pattern === null ? pattern : String(pattern));
 }
 
 /** Case-insensitive `ILIKE` operator (portable across Postgres, SQLite, MySQL). */
 export function ilike(pattern) {
-  return makeOp('ilike', pattern === undefined ? undefined : String(pattern));
+  return makeOp('ilike', pattern === undefined || pattern === null ? pattern : String(pattern));
 }
 
 /** `BETWEEN from AND to` operator. */

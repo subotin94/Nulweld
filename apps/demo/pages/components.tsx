@@ -148,7 +148,7 @@ const TABLE_SAMPLE_ROWS = [
 ];
 
 const SAMPLE_BREADCRUMBS = [
-  { id: 'home', label: 'Workspace', href: '/docs', icon: 'home' },
+  { id: 'home', label: 'Workspace', href: '/docs/getting-started', icon: 'home' },
   { id: 'apps', label: 'apps/', href: '/docs/cli-deployment' },
   { id: 'api', label: 'erp-api', href: '/docs/server-kernel' },
   { id: 'guards', label: 'auth.guard.ts', href: '/docs/middleware-guards-pipeline' },

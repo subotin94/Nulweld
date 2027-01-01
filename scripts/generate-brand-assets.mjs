@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // @ts-check
 /**
- * Zero-dependency Nulweld PNG brand asset generator (`og-image.png` & `apple-touch-icon.png`).
+ * Zero-dependency Nulweld brand asset generator (`og-image.png`, `apple-touch-icon.png`, `favicon.ico`).
  *
- * Generates anti-aliased (4x supersampled) PNG assets using pure Node.js `node:zlib`
+ * Generates anti-aliased (4x supersampled) PNG & PNG-in-ICO assets using pure Node.js `node:zlib`
  * with Nulweld's exact flat `#5BA3E6` brand identity and geometric "N" emblem (zero gradients).
  *
  * Usage:
@@ -152,7 +152,7 @@ function hitsEmblemN(lx, ly) {
 }
 
 /**
- * Blend RGBA color over destination pixel buffer.
+ * Blend RGBA color over destination pixel buffer (supports transparent destinations via Porter-Duff `source-over`).
  * @param {Uint8Array} buf
  * @param {number} idx
  * @param {number} r
@@ -169,11 +169,19 @@ function blendPixel(buf, idx, r, g, b, a) {
     buf[idx + 3] = 255;
     return;
   }
-  const inv = 1 - a;
-  buf[idx] = Math.round(r * a + buf[idx] * inv);
-  buf[idx + 1] = Math.round(g * a + buf[idx + 1] * inv);
-  buf[idx + 2] = Math.round(b * a + buf[idx + 2] * inv);
-  buf[idx + 3] = 255;
+  const dstA = buf[idx + 3] / 255;
+  const outA = a + dstA * (1 - a);
+  if (outA <= 0) {
+    buf[idx] = 0;
+    buf[idx + 1] = 0;
+    buf[idx + 2] = 0;
+    buf[idx + 3] = 0;
+    return;
+  }
+  buf[idx] = Math.round((r * a + buf[idx] * dstA * (1 - a)) / outA);
+  buf[idx + 1] = Math.round((g * a + buf[idx + 1] * dstA * (1 - a)) / outA);
+  buf[idx + 2] = Math.round((b * a + buf[idx + 2] * dstA * (1 - a)) / outA);
+  buf[idx + 3] = Math.round(outA * 255);
 }
 
 /**
@@ -341,6 +349,54 @@ function drawRoundedPanel(buf, W, H, rx, ry, rw, rh, radius, fillRgb, fillAlpha,
   }
 }
 
+/**
+ * Encode one or more RGBA PNG images into a standard multi-resolution `.ico` container.
+ * @param {Array<{ size: number, png: Uint8Array }>} entries
+ */
+export function encodeIco(entries) {
+  const headerSize = 6 + entries.length * 16;
+  const totalBytes = entries.reduce((sum, e) => sum + e.png.length, headerSize);
+  const out = new Uint8Array(totalBytes);
+  const view = new DataView(out.buffer);
+
+  // ICONDIR header: reserved=0, type=1 (ICO), count=entries.length
+  view.setUint16(0, 0, true);
+  view.setUint16(2, 1, true);
+  view.setUint16(4, entries.length, true);
+
+  let dataOffset = headerSize;
+  for (let i = 0; i < entries.length; i++) {
+    const { size, png } = entries[i];
+    const dirOff = 6 + i * 16;
+    const dimByte = size >= 256 ? 0 : size;
+    out[dirOff] = dimByte; // width
+    out[dirOff + 1] = dimByte; // height
+    out[dirOff + 2] = 0; // color palette count
+    out[dirOff + 3] = 0; // reserved
+    view.setUint16(dirOff + 4, 1, true); // color planes
+    view.setUint16(dirOff + 6, 32, true); // bits per pixel
+    view.setUint32(dirOff + 8, png.length, true); // image size in bytes
+    view.setUint32(dirOff + 12, dataOffset, true); // image data offset
+    out.set(png, dataOffset);
+    dataOffset += png.length;
+  }
+  return out;
+}
+
+/**
+ * Generate a crisp multi-resolution (16x16 + 32x32) Nulweld favicon.ico
+ * featuring the flat `#5BA3E6` rounded badge and white geometric "N" emblem.
+ */
+export function generateFaviconIco() {
+  const sizes = [16, 32];
+  const entries = sizes.map((size) => {
+    const rgba = new Uint8Array(size * size * 4); // transparent canvas for crisp rounded corners
+    drawBadge(rgba, size, size, 0, 0, size);
+    return { size, png: encodePng(size, size, rgba) };
+  });
+  return encodeIco(entries);
+}
+
 export function generateAppleTouchIcon() {
   const size = 180;
   const rgba = new Uint8Array(size * size * 4);
@@ -450,11 +506,14 @@ function main() {
 
   const ogPng = generateOgImage();
   const touchPng = generateAppleTouchIcon();
+  const faviconIco = generateFaviconIco();
 
   fs.writeFileSync(path.join(outDir, 'og-image.png'), ogPng);
   fs.writeFileSync(path.join(outDir, 'apple-touch-icon.png'), touchPng);
+  fs.writeFileSync(path.join(outDir, 'favicon.ico'), faviconIco);
   console.log(`Generated ${path.relative(REPO_ROOT, path.join(outDir, 'og-image.png'))} (${ogPng.length} bytes)`);
   console.log(`Generated ${path.relative(REPO_ROOT, path.join(outDir, 'apple-touch-icon.png'))} (${touchPng.length} bytes)`);
+  console.log(`Generated ${path.relative(REPO_ROOT, path.join(outDir, 'favicon.ico'))} (${faviconIco.length} bytes)`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {

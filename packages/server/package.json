@@ -51,6 +51,7 @@
     "events.js",
     "exceptions.js",
     "health.js",
+    "metrics.js",
     "openapi.js",
     "http-adapter.js",
     "http2-adapter.js",

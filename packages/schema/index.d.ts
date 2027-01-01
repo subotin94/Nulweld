@@ -162,6 +162,8 @@ export interface SchemaDescriptor {
   options?: readonly SchemaDescriptor[];
   left?: SchemaDescriptor;
   right?: SchemaDescriptor;
+  ref?: string;
+  circular?: boolean;
 }
 
 export interface JsonSchemaOptions {
@@ -170,6 +172,8 @@ export interface JsonSchemaOptions {
 
 export interface JsonSchema {
   $schema?: string;
+  $ref?: string;
+  $defs?: Record<string, JsonSchema>;
   type?: string | readonly string[];
   const?: unknown;
   enum?: readonly unknown[];

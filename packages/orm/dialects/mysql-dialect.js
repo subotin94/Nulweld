@@ -52,7 +52,11 @@ function assertNonNegativeInt(value, label) {
  * @returns {string}
  */
 function escapeSqlStringLiteral(value) {
-  return "'" + String(value).replace(/\\/g, '\\\\').replace(/'/g, "''") + "'";
+  const str = String(value);
+  if (str.includes('\0')) {
+    throw new TypeError('SQL string literal must not contain NUL bytes');
+  }
+  return "'" + str.replace(/\\/g, '\\\\').replace(/'/g, "''") + "'";
 }
 
 /**

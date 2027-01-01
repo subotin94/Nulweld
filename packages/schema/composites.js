@@ -22,7 +22,9 @@ import {
 import {
   defineSafeProperty,
   describeValueType,
+  getDateTime,
   hasOwn,
+  isDate,
   isForbiddenKey,
   isRecordObject,
   scanForbiddenKeys,
@@ -548,6 +550,9 @@ export class ArraySchema extends BaseSchema {
    * @param {string} [message]
    */
   min(n, message) {
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) {
+      throw new RangeError('ArraySchema.min() requires a non-negative finite number');
+    }
     return this._addCheck({ kind: 'min', value: n, message });
   }
 
@@ -556,6 +561,9 @@ export class ArraySchema extends BaseSchema {
    * @param {string} [message]
    */
   max(n, message) {
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) {
+      throw new RangeError('ArraySchema.max() requires a non-negative finite number');
+    }
     return this._addCheck({ kind: 'max', value: n, message });
   }
 
@@ -564,6 +572,9 @@ export class ArraySchema extends BaseSchema {
    * @param {string} [message]
    */
   length(n, message) {
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) {
+      throw new RangeError('ArraySchema.length() requires a non-negative finite number');
+    }
     return this._addCheck({ kind: 'length', value: n, message });
   }
 
@@ -592,6 +603,7 @@ export class ArraySchema extends BaseSchema {
     }
 
     const beforeIssues = ctx.issues.length;
+    let exceededMax = false;
     for (const check of this._checks) {
       if (check.kind === 'min' && input.length < check.value) {
         ctx.addIssue({
@@ -601,6 +613,7 @@ export class ArraySchema extends BaseSchema {
             `Array must contain at least ${check.value} element${check.value === 1 ? '' : 's'}`,
         });
       } else if (check.kind === 'max' && input.length > check.value) {
+        exceededMax = true;
         ctx.addIssue({
           code: 'too_big',
           message:
@@ -608,6 +621,7 @@ export class ArraySchema extends BaseSchema {
             `Array must contain at most ${check.value} element${check.value === 1 ? '' : 's'}`,
         });
       } else if (check.kind === 'length' && input.length !== check.value) {
+        if (input.length > check.value) exceededMax = true;
         ctx.addIssue({
           code: input.length < check.value ? 'too_small' : 'too_big',
           message:
@@ -615,6 +629,10 @@ export class ArraySchema extends BaseSchema {
             `Array must contain exactly ${check.value} element${check.value === 1 ? '' : 's'}`,
         });
       }
+    }
+
+    if (exceededMax) {
+      return PARSE_FAIL;
     }
 
     /** @type {ItemOutput[]} */
@@ -893,7 +911,20 @@ export class RecordSchema extends BaseSchema {
       const keyRes = this.keySchema._parse(key, childCtx);
       const valRes = this.valueSchema._parse(input[key], childCtx);
       if (keyRes.ok && valRes.ok) {
-        const finalKey = String(keyRes.data);
+        let finalKey;
+        if (typeof keyRes.data === 'string') {
+          finalKey = keyRes.data;
+        } else {
+          try {
+            finalKey = String(keyRes.data);
+          } catch {
+            childCtx.addIssue({
+              code: 'invalid_type',
+              message: `Record key could not be converted to string (received ${describeValueType(keyRes.data)})`,
+            });
+            continue;
+          }
+        }
         if (isForbiddenKey(finalKey)) {
           childCtx.addIssue({
             code: 'forbidden_key',
@@ -1183,8 +1214,8 @@ function mergeIntersectionValues(a, b, depth = 0, seen = new WeakMap()) {
   if (Object.is(a, b)) {
     return { ok: true, data: a };
   }
-  if (a instanceof Date && b instanceof Date) {
-    return a.getTime() === b.getTime() ? { ok: true, data: a } : { ok: false };
+  if (isDate(a) && isDate(b)) {
+    return getDateTime(a) === getDateTime(b) ? { ok: true, data: a } : { ok: false };
   }
   if (Array.isArray(a) && Array.isArray(b)) {
     if (a.length !== b.length) return { ok: false };

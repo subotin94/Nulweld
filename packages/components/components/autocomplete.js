@@ -527,6 +527,7 @@ export class NcAutocomplete extends Component {
         this._clearDebounceTimer();
         if (isOpen) {
           e.preventDefault();
+          if (typeof e.stopPropagation === 'function') e.stopPropagation();
           this.open.value = false;
         }
         return;

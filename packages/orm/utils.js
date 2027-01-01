@@ -1,5 +1,6 @@
 // @ts-check
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
+import { types } from 'node:util';
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -168,7 +169,7 @@ export function toSafePlainObject(obj) {
  */
 export function toIsoTimestamp(value) {
   if (value === null || value === undefined) return null;
-  if (value instanceof Date) return value.toISOString();
+  if (types.isDate(value)) return Date.prototype.toISOString.call(value);
   if (typeof value === 'number') return new Date(value).toISOString();
   return String(value);
 }
@@ -180,7 +181,11 @@ export function toIsoTimestamp(value) {
  */
 export function fromIsoTimestamp(value) {
   if (value === null || value === undefined) return null;
-  if (value instanceof Date) return value;
+  if (types.isDate(value)) {
+    const ms = Date.prototype.getTime.call(value);
+    if (Number.isNaN(ms)) return null;
+    return value instanceof Date ? value : new Date(ms);
+  }
   const d = new Date(/** @type {string | number} */ (value));
   return Number.isNaN(d.getTime()) ? null : d;
 }
@@ -195,7 +200,7 @@ export function assertSafeIdentifier(name) {
   if (!/^[A-Za-z_][A-Za-z0-9_$]*$/.test(str)) {
     throw new Error(`Invalid SQL identifier: "${str}"`);
   }
-  return str;
+  return assertSafeKey(str);
 }
 
 /**
@@ -220,8 +225,11 @@ export function quoteTableName(dialect, tableName, schemaName) {
  */
 export function serializePkPart(v) {
   if (typeof v === 'bigint') return `bigint:${v.toString()}`;
-  if (v instanceof Date) return `date:${v.toISOString()}`;
-  if (Buffer.isBuffer(v) || v instanceof Uint8Array) return `bin:${Buffer.from(v).toString('hex')}`;
+  if (types.isDate(v)) return `date:${Date.prototype.toISOString.call(v)}`;
+  if (Buffer.isBuffer(v)) return `bin:${v.toString('hex')}`;
+  if (ArrayBuffer.isView(v)) {
+    return `bin:${Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('hex')}`;
+  }
   return `${typeof v}:${String(v)}`;
 }
 

@@ -14,26 +14,163 @@ function isPlainObject(val) {
 }
 
 /**
- * Deep-merge dictionary `source` into `target` without prototype pollution.
+ * Deep-merge dictionary `source` into `target` without prototype pollution or cyclic recursion.
  * @param {Record<string, any>} target
  * @param {Record<string, any>} source
+ * @param {WeakSet<object>} [seen]
  * @returns {Record<string, any>}
  */
-function deepMerge(target, source) {
+function deepMerge(target, source, seen = new WeakSet()) {
   if (!isPlainObject(source)) return target;
-  for (const key of Object.keys(source)) {
-    if (FORBIDDEN_KEYS.has(key)) continue;
-    const val = source[key];
-    if (isPlainObject(val)) {
-      if (!isPlainObject(target[key])) {
-        target[key] = Object.create(null);
+  if (seen.has(source)) return target;
+  seen.add(source);
+  try {
+    for (const key of Object.keys(source)) {
+      if (FORBIDDEN_KEYS.has(key)) continue;
+      const val = source[key];
+      if (isPlainObject(val)) {
+        if (!isPlainObject(target[key])) {
+          target[key] = Object.create(null);
+        }
+        deepMerge(target[key], val, seen);
+      } else if (val !== undefined) {
+        target[key] = val;
       }
-      deepMerge(target[key], val);
-    } else if (val !== undefined) {
-      target[key] = val;
     }
+  } finally {
+    seen.delete(source);
   }
   return target;
+}
+
+/**
+ * Safely convert an arbitrary interpolation value (including null-prototype objects) to string.
+ * @param {unknown} val
+ * @returns {string}
+ */
+function safeToString(val) {
+  if (typeof val === 'string') return val;
+  try {
+    return String(val);
+  } catch {
+    return Object.prototype.toString.call(val);
+  }
+}
+
+/**
+ * HTML-escape an interpolated parameter string when `escapeValue: true` is enabled.
+ * @param {string} str
+ * @returns {string}
+ */
+function escapeHtmlValue(str) {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const VALID_LOCALE_TAG_RE = /^[a-zA-Z]{2,3}(?:[-_][a-zA-Z0-9]{1,8})*$/;
+
+/**
+ * Normalize a locale tag (convert POSIX `_` separators to BCP 47 `-` and trim whitespace).
+ * @param {unknown} code
+ * @returns {string}
+ */
+function normalizeLocaleTag(code) {
+  return String(code ?? '').trim().replace(/_/g, '-');
+}
+
+/**
+ * Append a locale tag and all its BCP 47 parent subtags (e.g. `zh-Hans-CN` -> `zh-Hans` -> `zh`)
+ * into `out` without duplicates or prototype-pollution keys.
+ * Subtag stripping only runs for syntactically valid BCP 47 / POSIX tags so malformed strings
+ * like `"invalid_locale!"` fall through to `fallbackLocale` instead of matching a truncated prefix.
+ * @param {unknown} rawCode
+ * @param {string[]} out
+ * @param {boolean} [intlOnly=false]
+ */
+function pushLocaleWithSubtags(rawCode, out, intlOnly = false) {
+  const raw = String(rawCode ?? '').trim();
+  if (!raw || FORBIDDEN_KEYS.has(raw)) return;
+  const isWellFormed = VALID_LOCALE_TAG_RE.test(raw);
+  if (intlOnly && !isWellFormed) return;
+  if (!intlOnly && !out.includes(raw)) out.push(raw);
+  if (!isWellFormed) return;
+  const normalized = normalizeLocaleTag(raw);
+  if (normalized && !FORBIDDEN_KEYS.has(normalized) && !out.includes(normalized)) {
+    out.push(normalized);
+  }
+  let curr = normalized;
+  while (curr) {
+    const idx = curr.lastIndexOf('-');
+    if (idx <= 0) break;
+    curr = curr.slice(0, idx);
+    if (curr && !FORBIDDEN_KEYS.has(curr) && !out.includes(curr)) {
+      out.push(curr);
+    }
+  }
+}
+
+/**
+ * Resolve fallback locale candidates from string, string[], or object-form `fallbackLocale`
+ * using strict own-property checks so Object.prototype keys (`constructor`, `toString`,
+ * `hasOwnProperty`, `__proto__`) can never leak or throw.
+ * @param {string} activeLocale
+ * @param {string | readonly string[] | Record<string, string | readonly string[]> | undefined} fallbackLocale
+ * @param {boolean} [intlOnly=false]
+ * @returns {string[]}
+ */
+function buildLocaleFallbackChain(activeLocale, fallbackLocale, intlOnly = false) {
+  /** @type {string[]} */
+  const candidates = [];
+
+  /** @param {unknown} entry */
+  const appendFallbackEntry = (entry) => {
+    if (typeof entry === 'string') {
+      pushLocaleWithSubtags(entry, candidates, intlOnly);
+    } else if (Array.isArray(entry)) {
+      for (let i = 0; i < entry.length; i++) {
+        if (typeof entry[i] === 'string') {
+          pushLocaleWithSubtags(entry[i], candidates, intlOnly);
+        }
+      }
+    }
+  };
+
+  if (fallbackLocale && typeof fallbackLocale === 'object' && !Array.isArray(fallbackLocale)) {
+    /** @type {string[]} */
+    const lookupKeys = [];
+    pushLocaleWithSubtags(activeLocale, lookupKeys, false);
+    for (let i = 0; i < lookupKeys.length; i++) {
+      const code = lookupKeys[i];
+      if (FORBIDDEN_KEYS.has(code)) continue;
+      if (intlOnly) {
+        if (VALID_LOCALE_TAG_RE.test(code)) {
+          const normalized = normalizeLocaleTag(code);
+          if (normalized && !FORBIDDEN_KEYS.has(normalized) && !candidates.includes(normalized)) {
+            candidates.push(normalized);
+          }
+        }
+      } else if (!candidates.includes(code)) {
+        candidates.push(code);
+      }
+      if (Object.prototype.hasOwnProperty.call(fallbackLocale, code)) {
+        appendFallbackEntry(fallbackLocale[code]);
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(fallbackLocale, 'default')) {
+      appendFallbackEntry(fallbackLocale.default);
+    }
+  } else {
+    pushLocaleWithSubtags(activeLocale, candidates, intlOnly);
+    if (typeof fallbackLocale === 'string' || Array.isArray(fallbackLocale)) {
+      appendFallbackEntry(fallbackLocale);
+    }
+  }
+
+  return candidates;
 }
 
 /**
@@ -62,48 +199,39 @@ function lookupPath(obj, path) {
 }
 
 /**
- * Interpolate `{{param}}` and `{param}` placeholders in a message template.
+ * Interpolate `{{- rawParam}}`, `{{param}}`, and `{param}` placeholders in a message template.
  * @param {string} template
  * @param {Record<string, any> | undefined} params
+ * @param {((str: string) => string) | null} [escaper=null]
  * @returns {string}
  */
-function interpolate(template, params) {
+function interpolate(template, params, escaper = null) {
   if (!params || typeof params !== 'object') return template;
-  return template.replace(/{{([^{}]+)}}|{([^{}]+)}/g, (match, doubleKey, singleKey) => {
-    const rawKey = (doubleKey ?? singleKey).trim();
+  return template.replace(/{{-([^{}]+)}}|{{([^{}]+)}}|{([^{}]+)}/g, (match, rawUnescaped, doubleKey, singleKey) => {
+    const isUnescaped = rawUnescaped !== undefined;
+    const rawKey = (rawUnescaped ?? doubleKey ?? singleKey).trim();
     if (!rawKey) return match;
     const val = lookupPath(params, rawKey);
-    return val === undefined || val === null ? match : String(val);
+    if (val === undefined || val === null) return match;
+    const str = safeToString(val);
+    return !isUnescaped && escaper ? escaper(str) : str;
   });
 }
 
 /**
- * Resolve a translation value from a catalog with region fallback (e.g. 'de-AT' -> 'de')
- * and fallbackLocale lookup.
+ * Resolve a translation value from a catalog with full BCP 47 subtag fallback
+ * (e.g. `zh-Hans-CN` -> `zh-Hans` -> `zh`, `de_AT` -> `de-AT` -> `de`) and `fallbackLocale` chain.
  * @param {Record<string, Record<string, any>>} catalog
  * @param {string} activeLocale
- * @param {string} fallbackLocale
+ * @param {string | readonly string[] | Record<string, string | readonly string[]> | undefined} fallbackLocale
  * @param {string} key
  * @returns {string | null}
  */
 function resolveMessage(catalog, activeLocale, fallbackLocale, key) {
-  /** @type {string[]} */
-  const candidates = [];
-  if (activeLocale) {
-    candidates.push(activeLocale);
-    const dashIdx = activeLocale.indexOf('-');
-    if (dashIdx > 0) candidates.push(activeLocale.slice(0, dashIdx));
-  }
-  if (fallbackLocale && !candidates.includes(fallbackLocale)) {
-    candidates.push(fallbackLocale);
-    const dashIdx = fallbackLocale.indexOf('-');
-    if (dashIdx > 0) {
-      const base = fallbackLocale.slice(0, dashIdx);
-      if (!candidates.includes(base)) candidates.push(base);
-    }
-  }
+  const candidates = buildLocaleFallbackChain(activeLocale, fallbackLocale);
 
   for (const code of candidates) {
+    if (FORBIDDEN_KEYS.has(code)) continue;
     const dict = catalog[code];
     if (!dict) continue;
     const found = lookupPath(dict, key);
@@ -116,9 +244,14 @@ function resolveMessage(catalog, activeLocale, fallbackLocale, key) {
 
 /**
  * Create a reactive, zero-dependency internationalization plugin for Nulweld.
- * @param {{ locale?: string, fallbackLocale?: string, messages?: Record<string, Record<string, any>> }} [options]
+ * @param {{
+ *   locale?: string,
+ *   fallbackLocale?: string | readonly string[] | Record<string, string | readonly string[]>,
+ *   messages?: Record<string, Record<string, any>>,
+ *   escapeValue?: boolean | ((value: string) => string),
+ * }} [options]
  */
-export function createI18n({ locale: initialLocale, fallbackLocale = 'en', messages = {} } = {}) {
+export function createI18n({ locale: initialLocale, fallbackLocale = 'en', messages = {}, escapeValue = false } = {}) {
   /** @type {Record<string, Record<string, any>>} */
   const catalog = Object.create(null);
 
@@ -127,35 +260,82 @@ export function createI18n({ locale: initialLocale, fallbackLocale = 'en', messa
     catalog[code] = deepMerge(Object.create(null), messages[code]);
   }
 
-  const locale = signal(String(initialLocale || fallbackLocale || 'en'));
+  /** @param {unknown} entry */
+  const firstFallbackString = (entry) => {
+    if (typeof entry === 'string') return entry;
+    if (Array.isArray(entry)) {
+      for (let i = 0; i < entry.length; i++) {
+        if (typeof entry[i] === 'string' && entry[i]) {
+          return entry[i];
+        }
+      }
+    }
+    return '';
+  };
+
+  const defaultInitialFallback =
+    typeof fallbackLocale === 'string' || Array.isArray(fallbackLocale)
+      ? firstFallbackString(fallbackLocale)
+      : isPlainObject(fallbackLocale) && Object.prototype.hasOwnProperty.call(fallbackLocale, 'default')
+        ? firstFallbackString(fallbackLocale.default)
+        : '';
+  const locale = signal(String(initialLocale || defaultInitialFallback || 'en'));
   const catalogVersion = signal(0);
+  const escaper =
+    typeof escapeValue === 'function'
+      ? escapeValue
+      : escapeValue === true
+        ? escapeHtmlValue
+        : null;
 
   /** @type {Map<string, Intl.NumberFormat | null>} */
   const numberFormatCache = new Map();
   /** @type {Map<string, Intl.DateTimeFormat | null>} */
   const dateFormatCache = new Map();
 
+  /**
+   * Canonicalize Intl options into a stable cache key, or return `null` when unserializable
+   * so unserializable objects never collide with the no-options cache entry.
+   * @param {any} opts
+   * @returns {string | null}
+   */
   function serializeFormatOpts(opts) {
-    if (!opts) return '';
+    if (opts === undefined || opts === null) return '';
+    if (typeof opts !== 'object') return null;
+    const proto = Object.getPrototypeOf(opts);
+    if (proto !== Object.prototype && proto !== null) return null;
     try {
-      return JSON.stringify(opts);
+      const keys = Object.keys(opts).sort();
+      /** @type {Record<string, any>} */
+      const sorted = {};
+      for (let i = 0; i < keys.length; i++) {
+        sorted[keys[i]] = opts[keys[i]];
+      }
+      return JSON.stringify(sorted);
     } catch {
-      return '';
+      return null;
     }
   }
 
   function getLocaleCandidates(loc) {
-    const candidates = [];
-    if (loc) candidates.push(loc);
-    if (fallbackLocale && !candidates.includes(fallbackLocale)) candidates.push(fallbackLocale);
-    if (!candidates.includes('en')) candidates.push('en');
-    return candidates;
+    const chain = buildLocaleFallbackChain(loc, fallbackLocale, true);
+    /** @type {string[]} */
+    const bcp47 = [];
+    for (let i = 0; i < chain.length; i++) {
+      const tag = normalizeLocaleTag(chain[i]);
+      if (tag && !bcp47.includes(tag)) {
+        bcp47.push(tag);
+      }
+    }
+    if (!bcp47.includes('en')) bcp47.push('en');
+    return bcp47;
   }
 
   function getNumberFormatter(loc, opts) {
-    const key = loc + '|' + serializeFormatOpts(opts);
-    if (numberFormatCache.has(key)) {
-      return numberFormatCache.get(key) ?? null;
+    const serialized = serializeFormatOpts(opts);
+    const cacheKey = serialized !== null ? loc + '|' + serialized : null;
+    if (cacheKey !== null && numberFormatCache.has(cacheKey)) {
+      return numberFormatCache.get(cacheKey) ?? null;
     }
     /** @type {Intl.NumberFormat | null} */
     let fmt = null;
@@ -167,17 +347,18 @@ export function createI18n({ locale: initialLocale, fallbackLocale = 'en', messa
         // try next fallback locale
       }
     }
-    if (fmt) {
+    if (fmt && cacheKey !== null) {
       if (numberFormatCache.size >= 64) numberFormatCache.clear();
-      numberFormatCache.set(key, fmt);
+      numberFormatCache.set(cacheKey, fmt);
     }
     return fmt;
   }
 
   function getDateFormatter(loc, opts) {
-    const key = loc + '|' + serializeFormatOpts(opts);
-    if (dateFormatCache.has(key)) {
-      return dateFormatCache.get(key) ?? null;
+    const serialized = serializeFormatOpts(opts);
+    const cacheKey = serialized !== null ? loc + '|' + serialized : null;
+    if (cacheKey !== null && dateFormatCache.has(cacheKey)) {
+      return dateFormatCache.get(cacheKey) ?? null;
     }
     /** @type {Intl.DateTimeFormat | null} */
     let fmt = null;
@@ -189,9 +370,9 @@ export function createI18n({ locale: initialLocale, fallbackLocale = 'en', messa
         // try next fallback locale
       }
     }
-    if (fmt) {
+    if (fmt && cacheKey !== null) {
       if (dateFormatCache.size >= 64) dateFormatCache.clear();
-      dateFormatCache.set(key, fmt);
+      dateFormatCache.set(cacheKey, fmt);
     }
     return fmt;
   }
@@ -246,7 +427,7 @@ export function createI18n({ locale: initialLocale, fallbackLocale = 'en', messa
     const k = String(key);
     const resolved = resolveMessage(catalog, active, fallbackLocale, k);
     if (resolved === null) return k;
-    return interpolate(resolved, params);
+    return interpolate(resolved, params, escaper);
   }
 
   /**
@@ -292,12 +473,15 @@ export function createI18n({ locale: initialLocale, fallbackLocale = 'en', messa
 
   /**
    * Format a Date, timestamp, or ISO date string using native `Intl.DateTimeFormat`.
-   * @param {Date | number | string} date
+   * @param {Date | number | string | null | undefined} date
    * @param {Intl.DateTimeFormatOptions} [opts]
    * @returns {string}
    */
   function formatDate(date, opts) {
     const loc = locale.value;
+    if (date === null || date === undefined || date === '') {
+      return '';
+    }
     const d = date instanceof Date ? date : new Date(date);
     if (Number.isNaN(d.getTime())) {
       return '';

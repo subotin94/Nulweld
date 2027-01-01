@@ -72,6 +72,20 @@ export class MigrationRunner {
    */
   constructor(dataSource, migrations = []) {
     this.dataSource = dataSource;
+    /** @type {Set<string>} */
+    const seenNames = new Set();
+    for (const mig of migrations) {
+      const name = typeof mig?.name === 'string' ? mig.name.trim() : '';
+      if (!name) {
+        throw new MigrationError('Every migration must define a non-empty string `name`.');
+      }
+      if (seenNames.has(name)) {
+        throw new MigrationError(`Duplicate migration name "${name}" registered in MigrationRunner.`, {
+          migrationName: name,
+        });
+      }
+      seenNames.add(name);
+    }
     this.migrations = migrations.slice().sort((a, b) => {
       const an = String(a.name);
       const bn = String(b.name);
@@ -675,12 +689,32 @@ function emitColumnCode(colDef, dialect) {
 
   let call;
   switch (kind) {
-    case 'decimal':
-      call = `t.decimal(${colName}, ${colDef.precision ?? 10}, ${colDef.scale ?? 2})`;
+    case 'decimal': {
+      const precision = colDef.precision ?? 10;
+      const scale = colDef.scale ?? 2;
+      if (typeof precision !== 'number' || !Number.isSafeInteger(precision) || precision < 1) {
+        throw new MigrationError(
+          `Invalid decimal precision (${precision}) for column "${colDef.columnName}" in migration codegen.`
+        );
+      }
+      if (typeof scale !== 'number' || !Number.isSafeInteger(scale) || scale < 0) {
+        throw new MigrationError(
+          `Invalid decimal scale (${scale}) for column "${colDef.columnName}" in migration codegen.`
+        );
+      }
+      call = `t.decimal(${colName}, ${precision}, ${scale})`;
       break;
-    case 'varchar':
-      call = `t.varchar(${colName}, ${colDef.length ?? 255})`;
+    }
+    case 'varchar': {
+      const length = colDef.length ?? 255;
+      if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 1) {
+        throw new MigrationError(
+          `Invalid varchar length (${length}) for column "${colDef.columnName}" in migration codegen.`
+        );
+      }
+      call = `t.varchar(${colName}, ${length})`;
       break;
+    }
     case 'enum':
       call = `t.enum(${colName}, ${JSON.stringify(colDef.enumValues ?? [])})`;
       break;
@@ -932,6 +966,22 @@ export async function generateMigration(options) {
     );
   }
 
+  // Drop removed and altered indexes BEFORE dropping columns so indexes referencing dropped columns never block ALTER TABLE DROP COLUMN
+  for (const { table, schema, indexName } of diff.indexesToDrop) {
+    const schemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
+    upLines.push(`    schema.dropIndex(${JSON.stringify(indexName)}, ${JSON.stringify(table)}${schemaOpt});`);
+  }
+
+  for (const { table, schema, indexName } of diff.indexesToAlter ?? []) {
+    const dropSchemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
+    upLines.push(`    schema.dropIndex(${JSON.stringify(indexName)}, ${JSON.stringify(table)}${dropSchemaOpt});`);
+  }
+
+  for (const { table, schema, columnName } of diff.columnsToDrop) {
+    const schemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
+    upLines.push(`    schema.dropColumn(${JSON.stringify(table)}, ${JSON.stringify(columnName)}${schemaOpt});`);
+  }
+
   for (const { table, schema, index } of diff.indexesToAdd) {
     /** @type {Record<string, any>} */
     const idxOpts = {};
@@ -945,21 +995,7 @@ export async function generateMigration(options) {
     );
   }
 
-  for (const { table, schema, indexName } of diff.indexesToDrop) {
-    const schemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
-    upLines.push(`    schema.dropIndex(${JSON.stringify(indexName)}, ${JSON.stringify(table)}${schemaOpt});`);
-  }
-
-  for (const { table, schema, columnName } of diff.columnsToDrop) {
-    const schemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
-    upLines.push(`    schema.dropColumn(${JSON.stringify(table)}, ${JSON.stringify(columnName)}${schemaOpt});`);
-  }
-
-  const sortedTablesToDrop = sortTablesToDrop(diff.tablesToDrop, prevTableMap);
-
   for (const { table, schema, indexName, index } of diff.indexesToAlter ?? []) {
-    const dropSchemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
-    upLines.push(`    schema.dropIndex(${JSON.stringify(indexName)}, ${JSON.stringify(table)}${dropSchemaOpt});`);
     /** @type {Record<string, any>} */
     const idxOpts = {};
     if (index.unique) idxOpts.unique = true;
@@ -977,6 +1013,8 @@ export async function generateMigration(options) {
       `    // TODO: alter column ${JSON.stringify(table)}.${JSON.stringify(columnName)} (${changes.join(', ')})`
     );
   }
+
+  const sortedTablesToDrop = sortTablesToDrop(diff.tablesToDrop, prevTableMap);
 
   for (const tableKey of sortedTablesToDrop) {
     const prevTbl = Object.hasOwn(prevTableMap, tableKey) ? prevTableMap[tableKey] : null;
@@ -998,21 +1036,14 @@ export async function generateMigration(options) {
       `    // TODO: revert column ${JSON.stringify(table)}.${JSON.stringify(columnName)} (${changes.join(', ')})`
     );
   }
-  for (const { table, schema, indexName, previous } of (diff.indexesToAlter ?? []).slice().reverse()) {
+  // Drop altered and newly-added indexes first (before re-adding dropped columns or dropping added columns)
+  for (const { table, schema, indexName } of (diff.indexesToAlter ?? []).slice().reverse()) {
     const dropSchemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
     downLines.push(`    schema.dropIndex(${JSON.stringify(indexName)}, ${JSON.stringify(table)}${dropSchemaOpt});`);
-    if (previous) {
-      /** @type {Record<string, any>} */
-      const idxOpts = {};
-      if (previous.unique) idxOpts.unique = true;
-      const whereStr = serializeIndexWhere(previous.where, dialect);
-      if (whereStr) idxOpts.where = whereStr;
-      if (schema) idxOpts.schema = schema;
-      const optStr = Object.keys(idxOpts).length > 0 ? `, ${JSON.stringify(idxOpts)}` : '';
-      downLines.push(
-        `    schema.addIndex(${JSON.stringify(table)}, ${JSON.stringify(previous.name ?? indexName)}, ${JSON.stringify(previous.columns)}${optStr});`
-      );
-    }
+  }
+  for (const { table, schema, index } of diff.indexesToAdd.slice().reverse()) {
+    const schemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
+    downLines.push(`    schema.dropIndex(${JSON.stringify(index.name)}, ${JSON.stringify(table)}${schemaOpt});`);
   }
   const resolvePrevTable = (table, tableKey, schema) => {
     if (Object.hasOwn(prevTableMap, tableKey)) return prevTableMap[tableKey];
@@ -1023,6 +1054,7 @@ export async function generateMigration(options) {
     }
     return null;
   };
+  // Re-add dropped columns BEFORE recreating previous altered/dropped indexes that may reference them
   for (const { table, tableKey, schema, columnName } of diff.columnsToDrop.slice().reverse()) {
     const prevTbl = resolvePrevTable(table, tableKey, schema);
     const prevCol = prevTbl?.columns && Object.hasOwn(prevTbl.columns, columnName) ? prevTbl.columns[columnName] : null;
@@ -1031,6 +1063,20 @@ export async function generateMigration(options) {
       const schemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
       downLines.push(
         `    schema.addColumn(${JSON.stringify(table)}, ${JSON.stringify(prevCol.columnName ?? columnName)}, ${serializeJsLiteral(colCfg)}${schemaOpt});`
+      );
+    }
+  }
+  for (const { table, schema, indexName, previous } of (diff.indexesToAlter ?? []).slice().reverse()) {
+    if (previous) {
+      /** @type {Record<string, any>} */
+      const idxOpts = {};
+      if (previous.unique) idxOpts.unique = true;
+      const whereStr = serializeIndexWhere(previous.where, dialect);
+      if (whereStr) idxOpts.where = whereStr;
+      if (schema) idxOpts.schema = schema;
+      const optStr = Object.keys(idxOpts).length > 0 ? `, ${JSON.stringify(idxOpts)}` : '';
+      downLines.push(
+        `    schema.addIndex(${JSON.stringify(table)}, ${JSON.stringify(previous.name ?? indexName)}, ${JSON.stringify(previous.columns)}${optStr});`
       );
     }
   }
@@ -1049,10 +1095,6 @@ export async function generateMigration(options) {
         `    schema.addIndex(${JSON.stringify(table)}, ${JSON.stringify(prevIdx.name ?? indexName)}, ${JSON.stringify(prevIdx.columns)}${optStr});`
       );
     }
-  }
-  for (const { table, schema, index } of diff.indexesToAdd.slice().reverse()) {
-    const schemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';
-    downLines.push(`    schema.dropIndex(${JSON.stringify(index.name)}, ${JSON.stringify(table)}${schemaOpt});`);
   }
   for (const { table, schema, column } of diff.columnsToAdd.slice().reverse()) {
     const schemaOpt = schema ? `, { schema: ${JSON.stringify(schema)} }` : '';

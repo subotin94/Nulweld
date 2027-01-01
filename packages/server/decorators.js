@@ -486,14 +486,25 @@ export function HttpCode(statusCode) {
   };
 }
 
+const SAFE_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const UNSAFE_HEADER_VALUE_RE = /[\r\n\0]/;
+
 /**
  * Sets a default HTTP response header on a controller or route handler (`@Header('Cache-Control', 'no-store')`).
+ * Validates header name (RFC 9110 token) and rejects CR/LF/NUL characters in the value to prevent header injection.
  * @param {string} name
  * @param {string} value
  */
 export function Header(name, value) {
+  if (typeof name !== 'string' || !SAFE_HEADER_NAME_RE.test(name)) {
+    throw new TypeError(`@Header(): invalid HTTP header name "${String(name)}".`);
+  }
+  const strVal = String(value);
+  if (UNSAFE_HEADER_VALUE_RE.test(strVal)) {
+    throw new TypeError(`@Header("${name}"): header value contains forbidden CR, LF, or NUL characters.`);
+  }
   return (/** @type {any} */ target, /** @type {string | symbol | undefined} */ propertyKey) => {
-    setRouteCustomMeta(target, ROUTE_META_KEYS.HEADERS, { [name]: String(value) }, propertyKey);
+    setRouteCustomMeta(target, ROUTE_META_KEYS.HEADERS, { [name]: strVal }, propertyKey);
   };
 }
 

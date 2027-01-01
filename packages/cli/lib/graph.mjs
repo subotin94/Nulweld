@@ -823,6 +823,37 @@ export function topoSortProjects(graph, projectNames = null, { allowCycles = fal
   if (sorted.length < subset.size) {
     const remaining = [...subset].filter((n) => !sorted.includes(n)).sort();
     if (!allowCycles) {
+      const remainingSet = new Set(remaining);
+      const state = new Map(); // 1 = visiting, 2 = visited
+      const stack = [];
+      let cyclePath = null;
+
+      function findCycle(node) {
+        state.set(node, 1);
+        stack.push(node);
+        const deps = [...(graph.dependencies[node] || [])]
+          .filter((d) => remainingSet.has(d))
+          .sort();
+        for (const dep of deps) {
+          const st = state.get(dep) || 0;
+          if (st === 1) {
+            const startIdx = stack.indexOf(dep);
+            cyclePath = [...stack.slice(startIdx), dep];
+            return true;
+          }
+          if (st === 0 && findCycle(dep)) return true;
+        }
+        stack.pop();
+        state.set(node, 2);
+        return false;
+      }
+
+      for (const name of remaining) {
+        if (!state.get(name) && findCycle(name)) break;
+      }
+      if (cyclePath) {
+        throw new Error(`Circular project dependency detected: ${cyclePath.join(' -> ')}`);
+      }
       throw new Error(`Circular project dependency detected involving: ${remaining.join(', ')}`);
     }
     sorted.push(...remaining);

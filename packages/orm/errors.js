@@ -146,12 +146,13 @@ export class ScopeError extends OrmError {
 }
 
 /**
- * Thrown when synchronize is invoked in NODE_ENV === 'production' without allowUnsafeProductionSync.
+ * Thrown when synchronize is invoked in the production posture (any NODE_ENV other than an explicit
+ * development/dev/test/testing/local) without allowUnsafeProductionSync.
  */
 export class ProductionSyncError extends OrmError {
   constructor() {
     super(
-      'DataSource synchronize is blocked when NODE_ENV === "production". Use versioned migrations instead, or set allowUnsafeProductionSync: true explicitly if you accept data-loss risk.',
+      'DataSource synchronize is blocked in production: NODE_ENV must be explicitly "development", "dev", "test", "testing" or "local" to allow it (unset and unrecognised values count as production). Use versioned migrations instead, or set allowUnsafeProductionSync: true explicitly if you accept data-loss risk.',
       {
         code: 'PRODUCTION_SYNC_BLOCKED',
         status: 500,

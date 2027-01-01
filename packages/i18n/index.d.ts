@@ -4,10 +4,16 @@ export type MessageDictionary = {
   readonly [key: string]: string | number | boolean | MessageDictionary;
 };
 
+export type FallbackLocaleConfig =
+  | string
+  | readonly string[]
+  | Readonly<Record<string, string | readonly string[]>>;
+
 export interface I18nOptions {
   locale?: string;
-  fallbackLocale?: string;
+  fallbackLocale?: FallbackLocaleConfig;
   messages?: Readonly<Record<string, MessageDictionary>>;
+  escapeValue?: boolean | ((value: string) => string);
 }
 
 export interface I18nPlugin extends ResolvePlugin {
@@ -21,7 +27,7 @@ export interface I18nPlugin extends ResolvePlugin {
   t(key: string, params?: Record<string, any>): string;
   formatNumber(val: number | bigint, opts?: Intl.NumberFormatOptions): string;
   formatCurrency(val: number | bigint, currency: string, opts?: Intl.NumberFormatOptions): string;
-  formatDate(date: Date | number | string, opts?: Intl.DateTimeFormatOptions): string;
+  formatDate(date: Date | number | string | null | undefined, opts?: Intl.DateTimeFormatOptions): string;
 }
 
 export declare const I18N_TOKEN: InjectionToken<I18nPlugin>;

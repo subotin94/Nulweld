@@ -5,27 +5,6 @@ import { assertSafeIdentifier } from '../utils.js';
 
 import { normalizeTransactionOptions } from '../tx-options.js';
 
-const ALLOWED_ISOLATION_LEVELS = new Set([
-  'READ UNCOMMITTED',
-  'READ COMMITTED',
-  'REPEATABLE READ',
-  'SERIALIZABLE',
-]);
-
-/**
- * Validates an optional transaction isolation level against SQL-standard allowlist.
- * @param {string | undefined} raw
- * @returns {string | null}
- */
-function normalizeIsolationLevel(raw) {
-  if (!raw) return null;
-  const level = String(raw).toUpperCase().trim();
-  if (!ALLOWED_ISOLATION_LEVELS.has(level)) {
-    throw new Error(`Invalid transaction isolation level: ${raw}`);
-  }
-  return level;
-}
-
 /**
  * Adapts an external `pg.Pool` (or compatible object with `.query`, `.connect`, `.end`)
  * into a `@nulweld/orm` `DatabaseDriver` with zero static external dependencies.
@@ -231,6 +210,18 @@ export function adaptMysql2Pool(pool, options = {}) {
    */
   async function runOn(target, sql, params) {
     const hasParams = Array.isArray(params) && params.length > 0;
+    let boundParams = params;
+    if (hasParams) {
+      // mysql2 v3+ rejects `undefined` in execute() bind parameters (sidorares/node-mysql2#4122).
+      // Normalize undefined (including sparse-array holes) -> null without mutating caller array
+      // to match native Nulweld drivers.
+      for (let i = 0; i < params.length; i++) {
+        if (params[i] === undefined) {
+          boundParams = Array.from(params, (v) => (v === undefined ? null : v));
+          break;
+        }
+      }
+    }
     const fn = hasParams
       ? typeof target.execute === 'function'
         ? target.execute.bind(target)
@@ -238,7 +229,7 @@ export function adaptMysql2Pool(pool, options = {}) {
       : typeof target.query === 'function'
         ? target.query.bind(target)
         : target.execute.bind(target);
-    const [result, fields] = await fn(sql, params);
+    const [result, fields] = await fn(sql, boundParams);
     if (Array.isArray(result)) {
       return { rows: result, rowCount: result.length, fields };
     }
@@ -289,10 +280,17 @@ export function adaptMysql2Pool(pool, options = {}) {
         if (modes.length) {
           await conn.query(`SET TRANSACTION ${modes.join(', ')}`);
         }
-        if (typeof conn.beginTransaction === 'function') {
-          await conn.beginTransaction();
-        } else {
-          await conn.query('START TRANSACTION');
+        try {
+          if (typeof conn.beginTransaction === 'function') {
+            await conn.beginTransaction();
+          } else {
+            await conn.query('START TRANSACTION');
+          }
+        } catch (err) {
+          if (modes.length) {
+            this._broken = true;
+          }
+          throw err;
         }
         this._inTransaction = true;
       },

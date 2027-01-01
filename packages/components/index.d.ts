@@ -97,6 +97,8 @@ export interface NcToastEntry {
 export interface NcToastService {
   show(options: string | NcToastShowOptions): string;
   dismiss(id: string): void;
+  pause(id: string): void;
+  resume(id: string): void;
   clear(): void;
   toasts: Signal<NcToastEntry[]>;
 }
@@ -519,6 +521,8 @@ export interface NcTableProps<T = Record<string, any>> extends NcBaseProps {
   sortDir?: 'asc' | 'desc' | ReadonlySignal<'asc' | 'desc'>;
   onSort?: (key: string, dir: 'asc' | 'desc') => void;
   emptyText?: VNodeChild;
+  stickyHeader?: boolean | ReadonlySignal<boolean>;
+  maxHeight?: number | string | ReadonlySignal<number | string | undefined>;
   onRowClick?: (row: T) => void;
   children?: any;
   [key: string]: any;

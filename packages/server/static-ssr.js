@@ -266,7 +266,32 @@ function hasDotSegment(relPath) {
 }
 
 /**
- * Check RFC 9110 weak ETag match for `If-None-Match` (handles `*`, comma-separated lists,
+ * Split a comma-separated RFC 9110 ETag list while respecting quoted strings (e.g. `"a,b", W/"c"`).
+ * @param {string} raw
+ * @returns {string[]}
+ */
+function splitEtagList(raw) {
+  /** @type {string[]} */
+  const parts = [];
+  let start = 0;
+  let inQuotes = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '"' && (i === 0 || raw[i - 1] !== '\\')) {
+      inQuotes = !inQuotes;
+    } else if (ch === ',' && !inQuotes) {
+      const token = raw.slice(start, i).trim();
+      if (token) parts.push(token);
+      start = i + 1;
+    }
+  }
+  const tail = raw.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+/**
+ * Check RFC 9110 weak ETag match for `If-None-Match` (handles `*`, quoted commas, comma-separated lists,
  * and weak/strong prefix normalization).
  * @param {string | null} headerVal
  * @param {string} etag
@@ -279,15 +304,96 @@ function matchesIfNoneMatch(headerVal, etag) {
   if (trimmed === '*') return true;
   const stripWeak = (t) => (t.startsWith('W/') || t.startsWith('w/') ? t.slice(2).trim() : t);
   const target = stripWeak(etag.trim());
-  const parts = trimmed.split(',');
+  const parts = splitEtagList(trimmed);
   for (let i = 0; i < parts.length; i++) {
-    const candidate = parts[i].trim();
-    if (!candidate) continue;
+    const candidate = parts[i];
     if (candidate === '*' || stripWeak(candidate) === target) {
       return true;
     }
   }
   return false;
+}
+
+const BYTE_RANGE_UINT_RE = /^\d+$/;
+
+/**
+ * Parse a single RFC 9110 §14.1.2 HTTP `Range: bytes=...` header against a file of `size` bytes.
+ * Multi-range requests (comma-separated) and non-`bytes` units return `{ status: 'ignore' }` so
+ * the server serves the full `200 OK` representation cleanly (preventing multipart range DoS, `expressjs/express#1652`).
+ * @param {string | null} rangeHeader
+ * @param {number} size
+ * @returns {{ status: 'ignore' } | { status: 'unsatisfiable' } | { status: 'ok', start: number, end: number }}
+ */
+function parseSingleByteRange(rangeHeader, size) {
+  if (!rangeHeader || typeof rangeHeader !== 'string') return { status: 'ignore' };
+  const trimmed = rangeHeader.trim();
+  const eqIdx = trimmed.indexOf('=');
+  if (eqIdx === -1) return { status: 'ignore' };
+  const unit = trimmed.slice(0, eqIdx).trim().toLowerCase();
+  if (unit !== 'bytes') return { status: 'ignore' };
+  const spec = trimmed.slice(eqIdx + 1).trim();
+  if (!spec || spec.includes(',')) return { status: 'ignore' };
+
+  const dashIdx = spec.indexOf('-');
+  if (dashIdx === -1 || spec.indexOf('-', dashIdx + 1) !== -1) return { status: 'ignore' };
+
+  const startStr = spec.slice(0, dashIdx).trim();
+  const endStr = spec.slice(dashIdx + 1).trim();
+
+  if (!startStr && !endStr) return { status: 'ignore' };
+
+  // Suffix-byte-range: `bytes=-N`
+  if (!startStr) {
+    if (!BYTE_RANGE_UINT_RE.test(endStr)) return { status: 'ignore' };
+    const suffixLen = Number(endStr);
+    if (!Number.isSafeInteger(suffixLen) || suffixLen === 0 || size <= 0) {
+      return { status: 'unsatisfiable' };
+    }
+    const start = Math.max(0, size - suffixLen);
+    return { status: 'ok', start, end: size - 1 };
+  }
+
+  if (!BYTE_RANGE_UINT_RE.test(startStr)) return { status: 'ignore' };
+  const start = Number(startStr);
+  if (!Number.isSafeInteger(start)) return { status: 'ignore' };
+
+  // Open-ended byte-range: `bytes=S-`
+  if (!endStr) {
+    if (size <= 0 || start >= size) return { status: 'unsatisfiable' };
+    return { status: 'ok', start, end: size - 1 };
+  }
+
+  if (!BYTE_RANGE_UINT_RE.test(endStr)) return { status: 'ignore' };
+  const rawEnd = Number(endStr);
+  if (!Number.isSafeInteger(rawEnd)) return { status: 'ignore' };
+  if (start > rawEnd || size <= 0 || start >= size) {
+    return { status: 'unsatisfiable' };
+  }
+  return { status: 'ok', start, end: Math.min(rawEnd, size - 1) };
+}
+
+/**
+ * Evaluate RFC 9110 §13.1.5 `If-Range` precondition (strong ETag OR exact HTTP-date match).
+ * Weak ETags (`W/...`) never match `If-Range` per RFC 9110 §13.1.5.
+ * @param {string | null} ifRangeHeader
+ * @param {string} etag
+ * @param {string} lastModified
+ * @param {number} mtimeMs
+ * @returns {boolean}
+ */
+function matchesIfRange(ifRangeHeader, etag, lastModified, mtimeMs) {
+  if (!ifRangeHeader) return true;
+  const trimmed = ifRangeHeader.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith('"') || /^W\//i.test(trimmed)) {
+    // RFC 9110 §13.1.5 requires strong ETag comparison
+    if (/^W\//i.test(trimmed) || /^W\//i.test(etag.trim())) return false;
+    return trimmed === etag.trim();
+  }
+  if (trimmed === lastModified) return true;
+  const parsed = Date.parse(trimmed);
+  if (Number.isNaN(parsed)) return false;
+  return Math.floor(parsed / 1000) === Math.floor(mtimeMs / 1000);
 }
 
 /**
@@ -316,7 +422,9 @@ export function resolveStaticSafePath(rootDir, rawUrlPath, options = {}) {
 
   if (fs.existsSync(rootResolved)) {
     try {
-      const realRoot = fs.realpathSync(rootResolved);
+      // `.native` asks the OS for the canonical path, which expands Windows 8.3 short names
+      // (`ENV~1` -> `.env`); the JS implementation keeps the alias and hides the dotfile.
+      const realRoot = fs.realpathSync.native(rootResolved);
       let lstat = null;
       try {
         lstat = fs.lstatSync(resolved);
@@ -325,7 +433,7 @@ export function resolveStaticSafePath(rootDir, rawUrlPath, options = {}) {
       }
       if (lstat) {
         // Resolves both regular entries and symlinks; broken symlinks throw ENOENT and return null safely.
-        const realTarget = fs.realpathSync(resolved);
+        const realTarget = fs.realpathSync.native(resolved);
         const realRel = path.relative(realRoot, realTarget);
         if (isEscapingRelative(realRel)) return null;
         if (!options.allowDotfiles && hasDotSegment(realRel)) return null;
@@ -342,7 +450,7 @@ export function resolveStaticSafePath(rootDir, rawUrlPath, options = {}) {
         }
         if (ancStat) {
           // Resolves regular directories and valid symlinks; broken symlinks throw ENOENT -> caught -> returns null.
-          const realAncestor = fs.realpathSync(ancestor);
+          const realAncestor = fs.realpathSync.native(ancestor);
           const ancRel = path.relative(realRoot, realAncestor);
           if (isEscapingRelative(ancRel)) return null;
           if (!options.allowDotfiles && hasDotSegment(ancRel)) return null;
@@ -497,10 +605,13 @@ async function serveStaticFile(targetFile, ctx, options, immutableRe, maxAge) {
     const ext = path.extname(targetFile).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
     const etag = `W/"${stat.size}-${Math.floor(stat.mtimeMs)}"`;
+    const lastModified = stat.mtime.toUTCString();
 
     const headers = new Headers(options.headers || {});
     if (!headers.has('content-type')) headers.set('Content-Type', contentType);
     if (!headers.has('etag')) headers.set('ETag', etag);
+    if (!headers.has('last-modified')) headers.set('Last-Modified', lastModified);
+    if (!headers.has('accept-ranges')) headers.set('Accept-Ranges', 'bytes');
     if (!headers.has('x-content-type-options')) headers.set('X-Content-Type-Options', 'nosniff');
 
     if (!headers.has('cache-control')) {
@@ -517,10 +628,51 @@ async function serveStaticFile(targetFile, ctx, options, immutableRe, maxAge) {
       }
     }
 
+    const effectiveEtag = headers.get('etag') || etag;
+    const effectiveLastModified = headers.get('last-modified') || lastModified;
     const ifNoneMatch = ctx.request.headers.get('if-none-match');
-    if (matchesIfNoneMatch(ifNoneMatch, etag)) {
-      await fh.close().catch(() => {});
-      return new Response(null, { status: 304, headers });
+    if (ifNoneMatch !== null) {
+      if (matchesIfNoneMatch(ifNoneMatch, effectiveEtag)) {
+        await fh.close().catch(() => {});
+        return new Response(null, { status: 304, headers });
+      }
+    } else {
+      // RFC 9110 §13.1.3: evaluate If-Modified-Since ONLY when If-None-Match is absent
+      const ifModifiedSince = ctx.request.headers.get('if-modified-since');
+      if (ifModifiedSince) {
+        const imsMs = Date.parse(ifModifiedSince);
+        if (!Number.isNaN(imsMs) && Math.floor(stat.mtimeMs / 1000) <= Math.floor(imsMs / 1000)) {
+          await fh.close().catch(() => {});
+          return new Response(null, { status: 304, headers });
+        }
+      }
+    }
+
+    const rangeHeader = ctx.request.headers.get('range');
+    if (rangeHeader) {
+      const ifRange = ctx.request.headers.get('if-range');
+      if (matchesIfRange(ifRange, effectiveEtag, effectiveLastModified, stat.mtimeMs)) {
+        const parsedRange = parseSingleByteRange(rangeHeader, stat.size);
+        if (parsedRange.status === 'unsatisfiable') {
+          await fh.close().catch(() => {});
+          headers.set('Content-Range', `bytes */${stat.size}`);
+          headers.delete('Content-Length');
+          return new Response(null, { status: 416, headers });
+        }
+        if (parsedRange.status === 'ok') {
+          const { start, end } = parsedRange;
+          const chunkLen = end - start + 1;
+          headers.set('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+          headers.set('Content-Length', String(chunkLen));
+          if (ctx.method === 'HEAD') {
+            await fh.close().catch(() => {});
+            return new Response(null, { status: 206, headers });
+          }
+          const rangeStream = fh.createReadStream({ start, end, autoClose: true });
+          const webRangeStream = Readable.toWeb(rangeStream);
+          return new Response(/** @type {any} */ (webRangeStream), { status: 206, headers });
+        }
+      }
     }
 
     headers.set('Content-Length', String(stat.size));

@@ -874,4 +874,147 @@ describe('signals — fine-grained reactivity', () => {
     dispose4();
     assert.equal(src._subs.size, 0);
   });
+
+  it('M-12: catching effect() recovers when a dynamic computed cycle breaks later in the same flush', () => {
+    const toggle = signal(false);
+    const a = computed(() => (toggle.value ? b.value : 42));
+    const b = computed(() => (toggle.value ? a.value : 0));
+
+    const seen = [];
+    // Effect 1: catches cycle reading ONLY `a.value`
+    const dispose1 = effect(() => {
+      try {
+        seen.push(a.value);
+      } catch (err) {
+        seen.push(`cycle:${err.message}`);
+      }
+    });
+    // Effect 2: runs after Effect 1 in the SAME flush and breaks the cycle immediately
+    const dispose2 = effect(() => {
+      if (toggle.value) {
+        toggle.value = false;
+      }
+    });
+
+    assert.deepEqual(seen, [42]);
+
+    toggle.value = true;
+    assert.equal(toggle.value, false);
+    assert.equal(seen.length, 3, 'catching effect must re-run after sibling breaks cycle in same flush');
+    assert.match(seen[1], /^cycle:Cycle detected/);
+    assert.equal(seen[2], 42);
+
+    dispose1();
+    dispose2();
+    assert.equal(toggle._subs.size, 0);
+    assert.equal(a._subs.size, 0);
+    assert.equal(b._subs.size, 0);
+  });
+
+  it('M-13: computed() catching a dynamic cycle evaluates its catch branch without throwing in hasDepsChanged() and retains its dependency', () => {
+    const toggle = signal(false);
+    const a = computed(() => (toggle.value ? b.value : 42));
+    const b = computed(() => (toggle.value ? a.value : 0));
+    const safe = computed(() => {
+      try {
+        return a.value;
+      } catch (err) {
+        return `caught:${err.message}`;
+      }
+    });
+
+    // 1. Unobserved catching computed
+    assert.equal(safe.value, 42);
+    toggle.value = true;
+    assert.match(String(safe.value), /^caught:Cycle detected/);
+    toggle.value = false;
+    assert.equal(safe.value, 42, 'unobserved catching computed must retain dep on `a` and recover');
+
+    // 2. Observed catching computed (via effect) + recovery to exact pre-cycle value
+    const log = [];
+    const dispose = effect(() => {
+      log.push(safe.value);
+    });
+    assert.deepEqual(log, [42]);
+
+    toggle.value = true;
+    assert.equal(log.length, 2);
+    assert.match(String(log[1]), /^caught:Cycle detected/);
+
+    toggle.value = false;
+    assert.deepEqual(log, [42, log[1], 42], 'observed catching computed must stay subscribed and recover');
+
+    // 3. Observed catching computed when cycle breaks in the SAME flush (M-12 + M-13)
+    const disposeBreaker = effect(() => {
+      if (toggle.value) {
+        toggle.value = false;
+      }
+    });
+    const lenBefore = log.length;
+    toggle.value = true;
+    assert.equal(log.length, lenBefore + 2);
+    assert.match(String(log[lenBefore]), /^caught:Cycle detected/);
+    assert.equal(log[lenBefore + 1], 42);
+
+    dispose();
+    disposeBreaker();
+    assert.equal(toggle._subs.size, 0);
+    assert.equal(a._subs.size, 0);
+    assert.equal(b._subs.size, 0);
+    assert.equal(safe._subs.size, 0);
+  });
+
+  it('M-11: leaf effect() and component render scopes newly subscribing to a computed() mid-cycle recover once the cycle breaks', () => {
+    const toggle = signal(false);
+    const a = computed(() => (toggle.value ? b.value : 1));
+    const b = computed(() => a.value);
+
+    // Establish a._deps (`toggle`) before entering the dynamic cycle
+    assert.equal(a.value, 1);
+    toggle.value = true;
+
+    // 1. Mount a brand-new effect() while `a` is already mid-cycle (catching CYCLE_ERROR)
+    const seen = [];
+    const dispose = effect(() => {
+      try {
+        seen.push(a.value);
+      } catch (err) {
+        seen.push(`cycle:${err.message}`);
+      }
+    });
+    assert.equal(seen.length, 1);
+    assert.match(String(seen[0]), /^cycle:Cycle detected/);
+
+    // Breaking the cycle MUST re-run the newly subscribed effect and recover with value 1
+    toggle.value = false;
+    assert.deepEqual(seen, [seen[0], 1]);
+
+    dispose();
+    assert.equal(toggle._subs.size, 0);
+    assert.equal(a._subs.size, 0);
+    assert.equal(b._subs.size, 0);
+
+    // 2. Mount a brand-new VDOM component (ReactiveScopeNode) while `a` is already mid-cycle
+    toggle.value = true;
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    function Display() {
+      try {
+        return h('span', null, `val=${a.value}`);
+      } catch {
+        return h('span', null, 'cycle-fallback');
+      }
+    }
+
+    render(h(Display), container);
+    assert.equal(container.textContent, 'cycle-fallback');
+
+    toggle.value = false;
+    assert.equal(container.textContent, 'val=1', 'newly mounted component scope must recover once cycle breaks');
+
+    render(null, container);
+    assert.equal(toggle._subs.size, 0);
+    assert.equal(a._subs.size, 0);
+    assert.equal(b._subs.size, 0);
+  });
 });

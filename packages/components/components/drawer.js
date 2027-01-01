@@ -4,7 +4,7 @@
  * Zero external dependencies; browser-safe & SSR-safe.
  */
 
-import { h, Component, isServer } from '../../core/index.js';
+import { h, Component, isServer, untrack } from '../../core/index.js';
 import { cx, unwrap, toChildren, createUiId, renderInlineIcon } from './shared.js';
 
 const PLACEMENTS = new Set(['right', 'left', 'top', 'bottom']);
@@ -39,13 +39,81 @@ export class NcDrawer extends Component {
   suppressClose = false;
   sawMouseDown = false;
   backdropMouseDown = false;
+  /** @type {any} */
+  _previousFocus = null;
+  _focusRestored = false;
+  _skipFocusRestore = false;
+
+  _capturePreviousFocus(el) {
+    if (this._previousFocus || typeof document === 'undefined' || !document.activeElement) return;
+    const active = document.activeElement;
+    if (active === el || (el && typeof el.contains === 'function' && el.contains(active))) return;
+    this._previousFocus = active;
+    this._focusRestored = false;
+    this._skipFocusRestore = false;
+  }
+
+  /**
+   * Only restore focus if current focus is unset, on body/documentElement, or still inside the drawer.
+   * Leaves caller-managed focus (e.g. `onClose: () => nextField.focus()`) intact.
+   * @param {any} el
+   * @param {any} [activeOverride]
+   */
+  _canRestoreFocus(el, activeOverride) {
+    if (typeof document === 'undefined') return true;
+    const active = activeOverride !== undefined ? activeOverride : document.activeElement;
+    if (!active || active === document.body || active === document.documentElement) return true;
+    if (el && (active === el || (typeof el.contains === 'function' && el.contains(active)))) return true;
+    return false;
+  }
+
+  /**
+   * @param {any} [el=null]
+   * @param {any} [activeBeforeClose]
+   */
+  _restoreFocus(el = null, activeBeforeClose = undefined) {
+    if (this._focusRestored) return;
+    this._focusRestored = true;
+    const prev = this._previousFocus;
+    const shouldSkip = this._skipFocusRestore;
+    this._previousFocus = null;
+    this._skipFocusRestore = false;
+    if (shouldSkip || !prev || typeof prev.focus !== 'function' || prev.disabled) return;
+    if (typeof document !== 'undefined') {
+      if (activeBeforeClose !== undefined && !this._canRestoreFocus(el, activeBeforeClose)) {
+        return;
+      }
+      if (!this._canRestoreFocus(el)) {
+        return;
+      }
+      if (document.documentElement) {
+        if (prev === document.body || prev === document.documentElement) return;
+        if (typeof document.documentElement.contains === 'function' && !document.documentElement.contains(prev)) {
+          return;
+        }
+      }
+    }
+    try {
+      prev.focus();
+    } catch {
+      // Ignore focus errors on detached or non-focusable nodes
+    }
+  }
 
   _syncModalState() {
     const el = this.dialogRef.current;
-    if (!el) return;
     const isOpen = Boolean(unwrap((this.props || {}).open ?? false));
 
     if (isOpen) {
+      if (!el) return;
+      this._skipFocusRestore = false;
+      if (
+        this._previousFocus &&
+        (this._previousFocus === el ||
+          (typeof el.contains === 'function' && el.contains(this._previousFocus)))
+      ) {
+        this._previousFocus = null;
+      }
       if (typeof el.showModal === 'function') {
         let alreadyModal = false;
         if (typeof el.matches === 'function') {
@@ -56,15 +124,18 @@ export class NcDrawer extends Component {
           }
         }
         if (!alreadyModal) {
+          this._capturePreviousFocus(el);
           if (el.open && typeof el.close === 'function') {
-            this.suppressClose = true;
-            try {
-              el.close();
-            } catch {
-              // Ignore non-modal close errors before upgrading to modal
-            } finally {
-              this.suppressClose = false;
-            }
+            untrack(() => {
+              this.suppressClose = true;
+              try {
+                el.close();
+              } catch {
+                // Ignore non-modal close errors before upgrading to modal
+              } finally {
+                this.suppressClose = false;
+              }
+            });
           }
           try {
             el.showModal();
@@ -72,22 +143,18 @@ export class NcDrawer extends Component {
             if (typeof el.setAttribute === 'function') el.setAttribute('open', '');
           }
         }
-      } else if (typeof el.setAttribute === 'function') {
-        el.setAttribute('open', '');
+      } else {
+        this._capturePreviousFocus(el);
+        if (typeof el.setAttribute === 'function') el.setAttribute('open', '');
       }
     } else {
-      if (typeof el.close === 'function' && el.open) {
-        this.suppressClose = true;
-        try {
-          el.close();
-        } catch {
-          // Ignore already-closed dialog errors
-        } finally {
-          this.suppressClose = false;
+      if (el) {
+        this._closeNativeDialogOnly();
+        if (typeof el.close !== 'function' && typeof el.removeAttribute === 'function') {
+          el.removeAttribute('open');
         }
-      } else if (typeof el.removeAttribute === 'function') {
-        el.removeAttribute('open');
       }
+      untrack(() => this._restoreFocus(el));
     }
   }
 
@@ -100,25 +167,45 @@ export class NcDrawer extends Component {
   }
 
   onDestroy() {
-    this._closeNativeDialog();
+    untrack(() => {
+      const el = this.dialogRef.current;
+      const activeBeforeClose = typeof document !== 'undefined' ? document.activeElement : undefined;
+      if (el && typeof el.close === 'function' && el.open) {
+        this.suppressClose = true;
+        try {
+          el.close();
+        } catch {
+          // Ignore teardown close errors
+        } finally {
+          this.suppressClose = false;
+        }
+      }
+      this._restoreFocus(el, activeBeforeClose);
+    });
   }
 
   /**
-   * Close the native `<dialog>` while it is still in the document. Removing an open modal dialog
-   * without `close()` skips the browser's focus restoration, so keyboard focus was dropped on
-   * `<body>` instead of returning to the control that opened the drawer.
+   * Close the native `<dialog>` while it is still mounted in the DOM (inside `untrack()`),
+   * without calling `_restoreFocus()` inside signal-tracked `render()`. Focus restoration is
+   * deferred to `afterViewChecked()` once `<dialog>` has closed and detached.
    */
-  _closeNativeDialog() {
+  _closeNativeDialogOnly() {
     const el = this.dialogRef.current;
-    if (el && typeof el.close === 'function' && el.open) {
-      this.suppressClose = true;
-      try {
-        el.close();
-      } catch {
-        // Ignore teardown close errors
-      } finally {
-        this.suppressClose = false;
-      }
+    if (!el) return;
+    if (!this._canRestoreFocus(el)) {
+      this._skipFocusRestore = true;
+    }
+    if (typeof el.close === 'function' && el.open) {
+      untrack(() => {
+        this.suppressClose = true;
+        try {
+          el.close();
+        } catch {
+          // Ignore teardown close errors
+        } finally {
+          this.suppressClose = false;
+        }
+      });
     }
   }
 
@@ -143,9 +230,13 @@ export class NcDrawer extends Component {
 
     const isOpen = Boolean(unwrap(open));
     if (!isOpen) {
-      // About to unmount the <dialog>: close it first (see _closeNativeDialog).
-      this._closeNativeDialog();
+      // About to unmount the <dialog>: close it under untrack() first; afterViewChecked() restores focus.
+      this._closeNativeDialogOnly();
       return null;
+    }
+
+    if (!this._previousFocus) {
+      this._capturePreviousFocus(this.dialogRef.current);
     }
 
     const resolvedPlacement = PLACEMENTS.has(String(unwrap(placement))) ? String(unwrap(placement)) : 'right';

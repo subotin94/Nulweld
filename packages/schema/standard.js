@@ -48,14 +48,26 @@ function normalizeStandardResult(raw) {
     const issues = [createIssue([], 'custom', 'Invalid Standard Schema validation result')];
     return makeFailureResult(issues);
   }
-  if (Array.isArray(raw.issues)) {
-    const issues = raw.issues.map((issue) =>
-      createIssue(
-        normalizeStandardPath(issue.path),
-        typeof issue.code === 'string' ? issue.code : 'custom',
-        typeof issue.message === 'string' ? issue.message : 'Invalid input',
-      ),
-    );
+  if (raw.issues !== undefined) {
+    if (!Array.isArray(raw.issues)) {
+      const issues = [createIssue([], 'custom', 'Invalid Standard Schema validation result')];
+      return makeFailureResult(issues);
+    }
+    const issues =
+      raw.issues.length > 0
+        ? raw.issues.map((issue) => {
+            const obj = issue && typeof issue === 'object' ? issue : null;
+            return createIssue(
+              obj ? normalizeStandardPath(obj.path) : [],
+              obj && typeof obj.code === 'string' ? obj.code : 'custom',
+              obj && typeof obj.message === 'string' ? obj.message : 'Invalid input',
+            );
+          })
+        : [createIssue([], 'custom', 'Validation failed')];
+    return makeFailureResult(issues);
+  }
+  if (!('value' in raw)) {
+    const issues = [createIssue([], 'custom', 'Invalid Standard Schema validation result')];
     return makeFailureResult(issues);
   }
   return { ok: true, data: /** @type {T} */ (raw.value) };

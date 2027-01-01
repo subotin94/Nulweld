@@ -339,7 +339,7 @@ function printHelp() {
         `    ${cmd('nulweld show project')} ${opt('<name> [--json]')}`,
         `    ${cmd('nulweld reset')} ${opt('(clears .nulweld/cache)')}`,
         section('Build, Test, Audit & ORM'),
-        `    ${cmd('nulweld build')} ${opt('[project|dir=demo] [--out dist] [--api <entry>] [--skip-cache]')}`,
+        `    ${cmd('nulweld build')} ${opt('[project|dir=demo] [--out dist] [--api <entry>] [--external <spec,...>] [--skip-cache]')}`,
         `    ${cmd('nulweld test')} ${opt('[project|filter] [--skip-cache]')}`,
         `    ${cmd('nulweld lint')} ${opt('[project] [--skip-cache] [--json]')}`,
         `    ${cmd('nulweld audit')} ${opt('[project|dir=.] [--skip-cache] [--json]')}`,
@@ -534,6 +534,7 @@ async function main() {
       }
       if (flags['no-minify']) cliOptions.minify = false;
       else if (flags.minify !== undefined) cliOptions.minify = Boolean(flags.minify);
+      if (typeof flags.external === 'string') cliOptions.externals = flags.external;
       if (flags.ssr) cliOptions.ssr = true;
       if (flags.watch) cliOptions.watch = true;
       if (flags.verbose) cliOptions.verbose = true;
@@ -789,6 +790,7 @@ async function main() {
         }
         if (flags['no-minify']) cliOptions.minify = false;
         else if (flags.minify) cliOptions.minify = true;
+        if (typeof flags.external === 'string') cliOptions.externals = flags.external;
         const res = await runTarget({
           workspace,
           projectName: resolved.project.name,
@@ -813,7 +815,8 @@ async function main() {
         }
       }
       const minify = flags['no-minify'] ? false : Boolean(flags.minify);
-      await buildProject({ dir: resolved.dir, out, api, ssrEntry, minify });
+      const externals = typeof flags.external === 'string' ? flags.external : [];
+      await buildProject({ dir: resolved.dir, out, api, ssrEntry, minify, externals });
       break;
     }
 

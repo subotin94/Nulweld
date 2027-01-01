@@ -510,6 +510,9 @@ export function createForwardRefProxy(box) {
     getOwnPropertyDescriptor(_t, prop) {
       return box.target ? Reflect.getOwnPropertyDescriptor(box.target, prop) : undefined;
     },
+    getPrototypeOf() {
+      return box.target ? Reflect.getPrototypeOf(box.target) : null;
+    },
   });
 }
 

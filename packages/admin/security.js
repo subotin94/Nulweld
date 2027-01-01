@@ -51,29 +51,45 @@ export function isProductionEnv() {
 export function hasUnsafeApiPath(rawUrlPath) {
   if (typeof rawUrlPath !== 'string') return true;
   const raw = rawUrlPath.split(/[?#]/, 1)[0];
-  if (CONTROL_CHAR_RE.test(raw) || /%00/i.test(raw)) return true;
-  if (raw.includes('\\') || /%5c/i.test(raw) || /%2f/i.test(raw)) return true;
-
-  for (const seg of raw.split('/')) {
-    if (seg === '..') return true;
-    const lower = seg.toLowerCase();
-    if (lower === '%2e%2e' || lower === '.%2e' || lower === '%2e.') return true;
-  }
 
   let cur = raw;
-  for (let pass = 0; pass < 4; pass++) {
+  for (let pass = 0; pass < 5; pass++) {
+    if (CONTROL_CHAR_RE.test(cur) || /%00/i.test(cur)) return true;
+    if (cur.includes('\\') || /%5c/i.test(cur) || /%2f/i.test(cur)) return true;
+
+    for (const seg of cur.split('/')) {
+      if (seg === '..') return true;
+      const lower = seg.toLowerCase();
+      if (lower === '%2e%2e' || lower === '.%2e' || lower === '%2e.') return true;
+    }
+
     let next;
     try {
       next = decodeURIComponent(cur);
     } catch {
       return true;
     }
-    if (CONTROL_CHAR_RE.test(next) || next.includes('\\')) return true;
-    for (const seg of next.split('/')) {
-      if (seg === '..') return true;
+    if (next === cur) {
+      return false;
     }
-    if (next === cur) break;
     cur = next;
+  }
+
+  // Reject residual multi-encoded payloads (e.g. 5x+ encoded traversal/separators)
+  if (
+    CONTROL_CHAR_RE.test(cur) ||
+    /%00/i.test(cur) ||
+    cur.includes('\\') ||
+    /%5c/i.test(cur) ||
+    /%2f/i.test(cur) ||
+    cur.split('/').some((seg) => seg === '..')
+  ) {
+    return true;
+  }
+  try {
+    if (decodeURIComponent(cur) !== cur) return true;
+  } catch {
+    return true;
   }
   return false;
 }
@@ -92,6 +108,54 @@ export class AdminSecurityError extends Error {
     this.name = 'AdminSecurityError';
     this.code = code;
   }
+}
+
+/**
+ * Validate and normalize an `@nulweld/admin` mount path (defaulting to `'/admin'`).
+ * Throws `TypeError` for non-string values and `AdminSecurityError` for unsafe mount paths
+ * (C0/DEL control characters, `?`/`#`, whitespace-only strings, URI schemes / `:`, `//`,
+ * backslashes, or raw/encoded path traversal).
+ *
+ * @param {unknown} rawPath
+ * @returns {string}
+ */
+export function normalizeAdminMountPath(rawPath) {
+  if (rawPath === undefined || rawPath === null) {
+    return '/admin';
+  }
+  if (typeof rawPath !== 'string') {
+    throw new TypeError('@nulweld/admin: mount `path` must be a string.');
+  }
+  if (CONTROL_CHAR_RE.test(rawPath) || /[?#]/.test(rawPath)) {
+    throw new AdminSecurityError(
+      `@nulweld/admin: unsafe mount path ${JSON.stringify(rawPath)} rejected.`,
+      'ADMIN_UNSAFE_MOUNT_PATH'
+    );
+  }
+  const trimmed = rawPath.trim();
+  if (rawPath.length > 0 && !trimmed) {
+    throw new AdminSecurityError(
+      `@nulweld/admin: unsafe mount path ${JSON.stringify(rawPath)} rejected.`,
+      'ADMIN_UNSAFE_MOUNT_PATH'
+    );
+  }
+  if (!trimmed) {
+    return '/admin';
+  }
+  if (
+    /^[a-z][a-z0-9+.-]*:/i.test(trimmed) ||
+    trimmed.includes(':') ||
+    trimmed.includes('//') ||
+    trimmed.includes('\\') ||
+    hasUnsafePath(trimmed) ||
+    hasUnsafeApiPath(trimmed)
+  ) {
+    throw new AdminSecurityError(
+      `@nulweld/admin: unsafe mount path "${trimmed}" rejected.`,
+      'ADMIN_UNSAFE_MOUNT_PATH'
+    );
+  }
+  return normalizePath(trimmed);
 }
 
 /**
@@ -906,12 +970,14 @@ export function assertAdminMutationCsrf(ctx, options = {}) {
     rawCookie.length > 0 || Boolean(ctx?.cookies && typeof ctx.cookies === 'object' && Object.keys(ctx.cookies).length > 0);
   const hasAdminHeader = String(ctx?.getHeader?.('x-nulweld-admin') || '').trim() === '1';
   const originHeader = String(ctx?.getHeader?.('origin') || '').trim();
+  const refererHeader = String(ctx?.getHeader?.('referer') || '').trim();
   const secFetchSite = String(ctx?.getHeader?.('sec-fetch-site') || '').trim().toLowerCase();
   const allowedOrigins = Array.isArray(options?.allowedOrigins) ? options.allowedOrigins : [];
   const expectedOrigin = resolveExpectedOrigin(ctx, { trustProxy: Boolean(options?.trustProxy) });
   const originMatches = Boolean(originHeader) && isAllowedOriginHeader(originHeader, expectedOrigin, allowedOrigins);
   const explicitAllowedOriginMatch =
     Boolean(originHeader) && allowedOrigins.length > 0 && isAllowedOriginHeader(originHeader, '', allowedOrigins);
+  const refererMatches = Boolean(refererHeader) && isAllowedOriginHeader(refererHeader, expectedOrigin, allowedOrigins);
 
   // If cookies are present OR caller is not using Bearer token auth, block cross-site / cross-origin requests
   if (hasCookieHeader || !hasBearerAuth) {
@@ -922,6 +988,10 @@ export function assertAdminMutationCsrf(ctx, options = {}) {
     }
     if (originHeader && !originMatches) {
       throw new ForbiddenException('Cross-origin admin mutation rejected by CSRF protection.');
+    }
+    // Defense-in-depth (OWASP / Django CsrfViewMiddleware): when Origin is absent, reject explicit cross-origin or malformed Referer
+    if (!originHeader && refererHeader && !refererMatches) {
+      throw new ForbiddenException('Cross-origin admin mutation (Referer) rejected by CSRF protection.');
     }
   }
 

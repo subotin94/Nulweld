@@ -125,15 +125,55 @@ export function minifyCss(source) {
         }
         if (i < len && source[i] === ')') i++;
       } else {
-        while (i < len) {
-          if (source[i] === '\\' && i + 1 < len) {
+        // Track nested parentheses & XML attribute quotes inside `<...>` so unquoted SVG
+        // data URIs containing `rgb(...)` / `rotate(...)` attributes never truncate `url(...)`,
+        // while apostrophes in text nodes (`<text>don't</text>`) never run past `)` or `}`.
+        let parenDepth = 1;
+        let inXmlTag = false;
+        while (i < len && parenDepth > 0) {
+          const c = source[i];
+          if (c === '\\' && i + 1 < len) {
             i += 2;
             continue;
           }
-          if (source[i] === ')') {
+          if (c === '<') {
+            inXmlTag = true;
             i++;
-            break;
+            continue;
           }
+          if (c === '>') {
+            inXmlTag = false;
+            i++;
+            continue;
+          }
+          if (inXmlTag && (c === '"' || c === "'")) {
+            let k = i - 1;
+            while (k >= 0 && (source[k] === ' ' || source[k] === '\t')) k--;
+            if (k >= 0 && source[k] === '=') {
+              let q = i + 1;
+              let closed = false;
+              while (q < len) {
+                const qc = source[q];
+                if (qc === '\\' && q + 1 < len) {
+                  q += 2;
+                  continue;
+                }
+                if (qc === '\n' || qc === '\r' || qc === '<' || qc === '>' || qc === '}') break;
+                if (qc === c) {
+                  q++;
+                  closed = true;
+                  break;
+                }
+                q++;
+              }
+              if (closed) {
+                i = q;
+                continue;
+              }
+            }
+          }
+          if (c === '(') parenDepth++;
+          else if (c === ')') parenDepth--;
           i++;
         }
       }
@@ -379,6 +419,15 @@ function canPrecedeRegex(prevToken) {
 }
 
 /**
+ * ECMAScript LineTerminator predicate (`\n`, `\r`, `\u2028`, `\u2029`).
+ * @param {string} ch
+ * @returns {boolean}
+ */
+function isJsLineTerminator(ch) {
+  return ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
+}
+
+/**
  * Lexer-aware safe JS comment & whitespace compactor.
  * Preserves all strings (including CRLF continuations), template literals (with nested `${...}`),
  * regex literals (with full control-paren / block-brace / property-access context tracking),
@@ -454,30 +503,28 @@ export function minifyJs(source) {
       const ch = source[i];
       const next = i + 1 < len ? source[i + 1] : '';
 
-      // Horizontal whitespace
-      if (ch === ' ' || ch === '\t' || ch === '\r') {
-        if (ch === '\r') sawLineBreak = true;
+      // Horizontal whitespace (` ` and `\t` only; `\r`, `\u2028`, `\u2029` are ECMAScript LineTerminators)
+      if (ch === ' ' || ch === '\t') {
         if (atLineStart) {
           i++;
           continue;
         }
         // Collapse consecutive spaces/tabs into one space
-        while (i < len && (source[i] === ' ' || source[i] === '\t' || source[i] === '\r')) {
-          if (source[i] === '\r') sawLineBreak = true;
+        while (i < len && (source[i] === ' ' || source[i] === '\t')) {
           i++;
         }
-        // Omit trailing spaces before newline or line comment
-        if (i < len && source[i] !== '\n' && !(source[i] === '/' && source[i + 1] === '/')) {
+        // Omit trailing spaces before line terminator or line comment
+        if (i < len && !isJsLineTerminator(source[i]) && !(source[i] === '/' && source[i + 1] === '/')) {
           out += ' ';
         }
         continue;
       }
 
-      // Newlines (preserved for ASI safety; blank lines collapsed)
-      if (ch === '\n') {
+      // Line terminators (`\n`, `\r`, `\r\n`, `\u2028`, `\u2029`) preserved as `\n` for ASI safety
+      if (isJsLineTerminator(ch)) {
         sawLineBreak = true;
-        i++;
-        while (i < len && (source[i] === '\n' || source[i] === '\r' || source[i] === ' ' || source[i] === '\t')) {
+        i += ch === '\r' && next === '\n' ? 2 : 1;
+        while (i < len && (isJsLineTerminator(source[i]) || source[i] === ' ' || source[i] === '\t')) {
           i++;
         }
         if (out.length > 0 && !out.endsWith('\n')) {
@@ -490,7 +537,7 @@ export function minifyJs(source) {
       // Line comments `// ...` (preserve `//# sourceURL=...` and `//# sourceMappingURL=...`)
       if (ch === '/' && next === '/') {
         const start = i;
-        while (i < len && source[i] !== '\n') i++;
+        while (i < len && !isJsLineTerminator(source[i])) i++;
         const comment = source.slice(start, i);
         if (/^\/\/[#@]\s*source(?:Mapping)?URL=/.test(comment)) {
           if (out.length > 0 && !out.endsWith('\n')) out += '\n';
@@ -510,7 +557,7 @@ export function minifyJs(source) {
         let hadNewline = false;
         i += 2;
         while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
-          if (source[i] === '\n') hadNewline = true;
+          if (isJsLineTerminator(source[i])) hadNewline = true;
           i++;
         }
         if (i < len) i += 2;
@@ -544,7 +591,7 @@ export function minifyJs(source) {
             }
             continue;
           }
-          if (source[i] === q || source[i] === '\n') {
+          if (source[i] === q || source[i] === '\n' || source[i] === '\r') {
             if (source[i] === q) i++;
             break;
           }
@@ -582,7 +629,7 @@ export function minifyJs(source) {
             i++;
             while (i < len && /[a-z]/i.test(source[i])) i++;
             break;
-          } else if (c === '\n') {
+          } else if (isJsLineTerminator(c)) {
             break;
           }
           i++;

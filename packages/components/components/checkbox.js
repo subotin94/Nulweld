@@ -58,6 +58,10 @@ export class NcCheckbox extends Component {
     }
   }
 
+  afterViewInit() {
+    this._syncIndeterminate();
+  }
+
   afterViewChecked() {
     this._syncIndeterminate();
   }
@@ -86,7 +90,7 @@ export class NcCheckbox extends Component {
     const isControlled =
       checked !== undefined && (isSignalLike(checked) || typeof onChange === 'function');
     const isChecked = isControlled ? Boolean(unwrap(checked)) : this.internalChecked.value;
-    const isIndeterminate = Boolean(unwrap(indeterminate)) && !isChecked;
+    const isIndeterminate = Boolean(unwrap(indeterminate));
     const isDisabled = Boolean(unwrap(disabled));
     this._indeterminate = isIndeterminate;
 
@@ -112,8 +116,11 @@ export class NcCheckbox extends Component {
       if (typeof onChange === 'function') {
         onChange(nextChecked, event);
       }
-      if (isControlled && event?.target) {
-        event.target.checked = Boolean(unwrap((this.props || {}).checked));
+      if (event?.target) {
+        if (isControlled) {
+          event.target.checked = Boolean(unwrap((this.props || {}).checked));
+        }
+        event.target.indeterminate = Boolean(unwrap((this.props || {}).indeterminate ?? false));
       }
     };
 
@@ -169,7 +176,7 @@ export class NcCheckbox extends Component {
           class: cx(
             'nc-checkbox',
             `nc-checkbox-${size}`,
-            isChecked && 'nc-checkbox-checked',
+            isChecked && !isIndeterminate && 'nc-checkbox-checked',
             isIndeterminate && 'nc-checkbox-indeterminate',
             isDisabled && 'nc-checkbox-disabled',
             effectiveStatus && effectiveStatus !== 'default' && `nc-checkbox-${effectiveStatus}`,
@@ -181,27 +188,27 @@ export class NcCheckbox extends Component {
         h(
           'span',
           { class: 'nc-checkbox-box', 'aria-hidden': 'true' },
-          isChecked
+          isIndeterminate
             ? h(
                 'svg',
                 { class: 'nc-checkbox-icon', width: '10', height: '10', viewBox: '0 0 10 10', fill: 'none' },
                 h('path', {
-                  d: 'M1.5 5L3.75 7.5L8.5 2.5',
+                  d: 'M2 5H8',
                   stroke: 'currentColor',
                   'stroke-width': '1.75',
                   'stroke-linecap': 'round',
-                  'stroke-linejoin': 'round',
                 }),
               )
-            : isIndeterminate
+            : isChecked
               ? h(
                   'svg',
                   { class: 'nc-checkbox-icon', width: '10', height: '10', viewBox: '0 0 10 10', fill: 'none' },
                   h('path', {
-                    d: 'M2 5H8',
+                    d: 'M1.5 5L3.75 7.5L8.5 2.5',
                     stroke: 'currentColor',
                     'stroke-width': '1.75',
                     'stroke-linecap': 'round',
+                    'stroke-linejoin': 'round',
                   }),
                 )
               : null,
@@ -216,6 +223,7 @@ export class NcCheckbox extends Component {
           checked: isChecked,
           disabled: isDisabled,
           required: isRequired,
+          'aria-checked': inputExtraProps['aria-checked'] ?? (isIndeterminate ? 'mixed' : undefined),
           'aria-label': inputExtraProps['aria-label'] ?? (ariaLabel || undefined),
           'aria-labelledby': ariaLabelledBy,
           'aria-describedby': ariaDescribedBy,
