@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import { effect, h, createApp, inject, renderToString } from '../../packages/core/index.js';
 import { createI18n, I18N_TOKEN } from '../../packages/i18n/index.js';
+import { VERSION as FRAMEWORK_VERSION } from '../../packages/core/index.js';
 
 describe('@nulweld/i18n — translation, interpolation, fallback & reactivity', () => {
   it('resolves nested dot-notation keys, flat keys, and fallback locales', () => {
@@ -21,7 +22,7 @@ describe('@nulweld/i18n — translation, interpolation, fallback & reactivity', 
     });
 
     assert.equal(i18n.name, '@nulweld/i18n');
-    assert.equal(i18n.version, '0.1.0');
+    assert.equal(i18n.version, FRAMEWORK_VERSION);
     // Region fallback: de-AT -> de
     assert.equal(i18n.t('ORDERS.TITLE'), 'Aufträge');
     // Fallback locale: de missing EMPTY -> en
@@ -220,5 +221,82 @@ describe('@nulweld/i18n — translation, interpolation, fallback & reactivity', 
     // Invalid Date returns '' safely without throwing RangeError
     assert.equal(i18n.formatDate('not-a-valid-date'), '');
     assert.equal(i18n.formatDate(new Date(Number.NaN)), '');
+  });
+
+  it('L-4: derives initial locale from object-form fallbackLocale.default when locale is omitted', () => {
+    const strDefault = createI18n({
+      fallbackLocale: { default: 'de' },
+      messages: { de: { HI: 'Hallo' }, en: { HI: 'Hello' } },
+    });
+    assert.equal(strDefault.locale.value, 'de');
+    assert.equal(strDefault.t('HI'), 'Hallo');
+
+    const arrDefault = createI18n({
+      fallbackLocale: { 'de-CH': ['de'], default: ['fr', 'en'] },
+      messages: { fr: { HI: 'Bonjour' }, en: { HI: 'Hello' } },
+    });
+    assert.equal(arrDefault.locale.value, 'fr');
+    assert.equal(arrDefault.t('HI'), 'Bonjour');
+
+    const noDefaultKey = createI18n({
+      fallbackLocale: { 'de-CH': ['de'] },
+      messages: { en: { HI: 'Hello' }, de: { HI: 'Hallo' } },
+    });
+    assert.equal(noDefaultKey.locale.value, 'en');
+
+    // Inherited prototype `default` must NOT be trusted
+    const inherited = Object.create({ default: 'de' });
+    const protoSafe = createI18n({
+      fallbackLocale: inherited,
+      messages: { en: { HI: 'Hello' }, de: { HI: 'Hallo' } },
+    });
+    assert.equal(protoSafe.locale.value, 'en');
+
+    // Explicit locale still takes precedence over object-form fallbackLocale.default
+    const explicit = createI18n({
+      locale: 'hr',
+      fallbackLocale: { default: 'de' },
+      messages: { hr: { HI: 'Bok' }, de: { HI: 'Hallo' } },
+    });
+    assert.equal(explicit.locale.value, 'hr');
+    assert.equal(explicit.t('HI'), 'Bok');
+  });
+
+  it('M-8: prioritizes object-form fallbackLocale regional overrides over broader BCP 47 parent subtags', () => {
+    const zhI18n = createI18n({
+      locale: 'zh-Hant-HK',
+      fallbackLocale: {
+        'zh-Hant-HK': ['zh-Hant-TW', 'zh-Hant'],
+        default: ['en'],
+      },
+      messages: {
+        'zh-Hant-TW': { REGION: '繁體 (台灣)' },
+        'zh-Hant': { REGION: '繁體 (通用)', SHARED: '共用繁體' },
+        zh: { GENERIC: '通用中文' },
+        en: { REGION: 'English', ONLY_EN: 'English only' },
+      },
+    });
+
+    assert.equal(zhI18n.t('REGION'), '繁體 (台灣)', 'zh-Hant-HK override zh-Hant-TW must win over generic zh-Hant');
+    assert.equal(zhI18n.t('SHARED'), '共用繁體');
+    assert.equal(zhI18n.t('GENERIC'), '通用中文');
+    assert.equal(zhI18n.t('ONLY_EN'), 'English only');
+
+    const esI18n = createI18n({
+      locale: 'es-MX',
+      fallbackLocale: {
+        'es-MX': ['es-419', 'es'],
+        default: ['en'],
+      },
+      messages: {
+        'es-419': { GREETING: 'Hola Latinoamérica' },
+        es: { GREETING: 'Hola España', SHARED: 'Compartido' },
+        en: { ONLY_EN: 'English' },
+      },
+    });
+
+    assert.equal(esI18n.t('GREETING'), 'Hola Latinoamérica', 'es-MX override es-419 must win over generic es');
+    assert.equal(esI18n.t('SHARED'), 'Compartido');
+    assert.equal(esI18n.t('ONLY_EN'), 'English');
   });
 });

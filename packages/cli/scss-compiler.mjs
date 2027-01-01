@@ -13,7 +13,22 @@
  * - `@function` / `@return` (positional, default, keyword & rest params, lexical closures,
  *   namespaced calls, direct value calls & `#{...}` interpolation) and `@error`
  * - `@mixin` / `@include` (default params, keyword args, namespaced mixins, `@content` blocks)
- * - `@if` / `@else if` / `@else`, `@each`, `@for`
+ * - `@if` / `@else if` (`@elseif`) / `@else`, `@each`, `@for`, `@while` (capped at 1000 iterations),
+ *   `@debug` / `@warn` (printed to stderr, never emitted)
+ * - SassScript arithmetic `+ - * / %` with parentheses, unary minus, unit-aware numbers and string
+ *   concatenation in declaration values, `#{...}`, `@return`, variable assignments, `@for` bounds,
+ *   `@if` / `@while` conditions and call arguments. `/` divides only in a clearly arithmetic context
+ *   (a `$variable` / function-result operand, grouping parentheses, `#{...}`, `@return`, `@for`, `@if`,
+ *   or as part of a larger expression); literal `12px/1.5` / `16 / 9`, slash-separated properties
+ *   (`grid-area`, `font`, `border-radius`, `aspect-ratio`, ...), colour functions (`rgb(0 0 0 / $a)`),
+ *   custom properties, and `calc()` / `min()` / `max()` / `clamp()` / `var()` / `url()` stay verbatim
+ * - Global built-ins `if()`, `nth()`, `length()`, `percentage()`, `round()`, `ceil()`, `floor()`,
+ *   `abs()`, `unit()`, `unitless()`, `quote()`, `unquote()`, `str-length()`, `to-upper-case()`,
+ *   `to-lower-case()`, legacy `map-get()` / `map-merge()` / ... aliases, and `$list...` rest-spread
+ *   into calls
+ * - Clear "Unsupported" errors (never silent pass-through) for `@extend`, `@at-root`, `@forward`,
+ *   nested property blocks, Sass-only built-ins that are not implemented (`lighten()`, `darken()`,
+ *   `mix()`, `map`-less list / meta / selector functions, ...), and too many / unknown arguments
  * - Deep rule nesting, `&` parent selector expansion, comma-separated selector lists
  * - Bubbling `@media`, `@supports`, `@container`, `@layer`, `@starting-style`, `@scope` +
  *   preserving `@keyframes`, `@font-face`, native CSS `var(--*)`, `calc()`, `color-mix()`, `:has()`
@@ -50,6 +65,14 @@ function canonName(name) {
 }
 
 /**
+ * Check if `ch` is a line terminator (`\n`, `\r`, U+2028, U+2029).
+ * @param {string} ch
+ */
+function isScssLineTerminator(ch) {
+  return ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
+}
+
+/**
  * Compute 1-based `{ line, col }` at character offset `idx`.
  * @param {string} src
  * @param {number} idx
@@ -59,7 +82,12 @@ function getLineCol(src, idx) {
   let col = 1;
   const limit = Math.min(idx, src.length);
   for (let i = 0; i < limit; i++) {
-    if (src.charCodeAt(i) === 10) {
+    const code = src.charCodeAt(i);
+    if (code === 10 || code === 0x2028 || code === 0x2029) {
+      line++;
+      col = 1;
+    } else if (code === 13) {
+      if (i + 1 < limit && src.charCodeAt(i + 1) === 10) i++;
       line++;
       col = 1;
     } else {
@@ -197,6 +225,98 @@ function scanQuotedStringEnd(str, startIdx, endIdx = str.length) {
 }
 
 /**
+ * Scan an XML attribute value quote (`attr="..."` / `attr='...'`) inside an inline SVG `<...>` tag.
+ * Returns the index immediately after the closing quote, or `-1` if not preceded by `=` or if the
+ * scan would cross a newline, XML tag delimiter (`<`, `>`), or CSS block boundary (`}`).
+ * @param {string} str
+ * @param {number} startIdx
+ * @param {number} [endIdx]
+ * @returns {number}
+ */
+function findXmlAttrQuoteEnd(str, startIdx, endIdx = str.length) {
+  let k = startIdx - 1;
+  while (k >= 0 && (str[k] === ' ' || str[k] === '\t')) k--;
+  if (k < 0 || str[k] !== '=') return -1;
+  const q = str[startIdx];
+  let i = startIdx + 1;
+  while (i < endIdx) {
+    const c = str[i];
+    if (c === '\\' && i + 1 < endIdx) {
+      i += 2;
+      continue;
+    }
+    if (c === '\n' || c === '\r' || c === '<' || c === '>' || c === '}') return -1;
+    if (c === q) return i + 1;
+    i++;
+  }
+  return -1;
+}
+
+/**
+ * Scan a Sass expression string literal inside unquoted `url(...)` (e.g. `url($dir + "/a)b.png")`,
+ * `url($d + "//#{$h}/a.png")`, `url($p + ";base64,//AAAA")`).
+ * Requires a Sass expression delimiter before the opening quote (never mid-word apostrophes like
+ * `don't` / `bob's`), skips backslash escapes and balanced `#{...}` interpolation spans, allows
+ * literal `;` inside quoted substrings, and aborts before crossing newlines, unescaped bare `{`/`}`
+ * outside `#{...}`, or `);` declaration terminators.
+ * @param {string} str
+ * @param {number} startIdx
+ * @param {number} [endIdx]
+ * @returns {number}
+ */
+function findSassUrlQuoteEnd(str, startIdx, endIdx = str.length) {
+  if (startIdx > 0 && !/[\s(+:,=]/.test(str[startIdx - 1])) return -1;
+  const q = str[startIdx];
+  const candidate = scanQuotedStringEnd(str, startIdx, endIdx);
+  if (candidate <= startIdx + 1 || str[candidate - 1] !== q) return -1;
+  const innerEnd = candidate - 1;
+  let k = startIdx + 1;
+  while (k < innerEnd) {
+    const c = str[k];
+    if (c === '\\') {
+      if (k + 1 < innerEnd && isScssLineTerminator(str[k + 1])) return -1;
+      k += 2;
+      continue;
+    }
+    if (c === '#' && k + 1 < innerEnd && str[k + 1] === '{') {
+      k += 2;
+      let interpDepth = 1;
+      while (k < innerEnd && interpDepth > 0) {
+        const ic = str[k];
+        if (ic === '\\') {
+          if (k + 1 < innerEnd && isScssLineTerminator(str[k + 1])) return -1;
+          k += 2;
+          continue;
+        }
+        if (isScssLineTerminator(ic)) return -1;
+        if (ic === '"' || ic === "'") {
+          const nestedEnd = scanQuotedStringEnd(str, k, innerEnd);
+          if (nestedEnd <= k + 1 || str[nestedEnd - 1] !== ic) return -1;
+          for (let j = k + 1; j < nestedEnd - 1; j++) {
+            if (isScssLineTerminator(str[j])) return -1;
+          }
+          k = nestedEnd;
+          continue;
+        }
+        if (ic === '{') interpDepth++;
+        else if (ic === '}') interpDepth--;
+        k++;
+      }
+      if (interpDepth !== 0) return -1;
+      continue;
+    }
+    if (isScssLineTerminator(c) || c === '{' || c === '}') return -1;
+    if (c === ')') {
+      let m = k + 1;
+      while (m < innerEnd && (str[m] === ' ' || str[m] === '\t')) m++;
+      if (m < innerEnd && str[m] === ';') return -1;
+    }
+    k++;
+  }
+  return candidate;
+}
+
+/**
  * Check if `src` at index `i` starts an unescaped `url(` function token.
  * @param {string} src
  * @param {number} i
@@ -213,6 +333,83 @@ function isUrlStart(src, i) {
 }
 
 /**
+ * Scan a CSS/Sass `url(...)` token starting at `urlStartIdx` (where `isUrlStart(src, urlStartIdx)`
+ * is true), returning the index immediately after its matching closing `)` (or `endIdx` if unclosed).
+ * Respects backslash escapes, Sass `#{...}` interpolation, quoted URLs, XML attribute quotes inside
+ * inline SVG tags (`<svg ...>`), and Sass expression strings (`findSassUrlQuoteEnd`), while ignoring
+ * bare apostrophes in unquoted URLs and SVG text nodes (e.g. `don't`, `bob's`).
+ * @param {string} src
+ * @param {number} urlStartIdx
+ * @param {number} [endIdx]
+ * @returns {number}
+ */
+function scanUrlEnd(src, urlStartIdx, endIdx = src.length) {
+  let i = urlStartIdx + 4;
+  while (i < endIdx && /\s/.test(src[i])) i++;
+  const startsQuoted = i < endIdx && (src[i] === '"' || src[i] === "'");
+  const isRawUri = !startsQuoted && /^(?:https?:|data:|\/\/\S)/i.test(src.slice(i, Math.min(endIdx, i + 16)));
+  let parenDepth = 1;
+  let inXmlTag = false;
+  let interpDepth = 0;
+
+  while (i < endIdx && parenDepth > 0) {
+    const c = src[i];
+    if (c === '\\' && i + 1 < endIdx) {
+      i += 2;
+      continue;
+    }
+    if (interpDepth > 0) {
+      if (c === '"' || c === "'") {
+        i = scanQuotedStringEnd(src, i, endIdx);
+        continue;
+      }
+      if (c === '{') interpDepth++;
+      else if (c === '}') interpDepth--;
+      i++;
+      continue;
+    }
+    if (!startsQuoted && c === '#' && i + 1 < endIdx && src[i + 1] === '{') {
+      interpDepth = 1;
+      i += 2;
+      continue;
+    }
+    if (!startsQuoted) {
+      if (c === '<') {
+        inXmlTag = true;
+        i++;
+        continue;
+      }
+      if (c === '>') {
+        inXmlTag = false;
+        i++;
+        continue;
+      }
+    }
+    if (c === '"' || c === "'") {
+      if (startsQuoted) {
+        i = scanQuotedStringEnd(src, i, endIdx);
+        continue;
+      }
+      const qEnd = isRawUri
+        ? inXmlTag
+          ? findXmlAttrQuoteEnd(src, i, endIdx)
+          : -1
+        : inXmlTag
+          ? findXmlAttrQuoteEnd(src, i, endIdx)
+          : findSassUrlQuoteEnd(src, i, endIdx);
+      if (qEnd !== -1) {
+        i = qEnd;
+        continue;
+      }
+    }
+    if (c === '(') parenDepth++;
+    else if (c === ')') parenDepth--;
+    i++;
+  }
+  return i;
+}
+
+/**
  * Strip `// ...` single-line comments and `/* ... *\/` block comments while preserving
  * line numbers, quoted strings, and unquoted `url(...)` values (`http://`, `https://`, `data:...`).
  * @param {string} source
@@ -223,6 +420,36 @@ function stripComments(source, filename) {
   let out = '';
   const len = source.length;
   let i = 0;
+
+  const consumeBlockComment = () => {
+    const startPos = i;
+    i += 2;
+    let closed = false;
+    while (i < len) {
+      if (source[i] === '*' && source[i + 1] === '/') {
+        i += 2;
+        closed = true;
+        break;
+      }
+      if (source[i] === '\r') {
+        out += '\n';
+        i += source[i + 1] === '\n' ? 2 : 1;
+        continue;
+      }
+      if (source[i] === '\n' || source[i] === '\u2028' || source[i] === '\u2029') out += '\n';
+      i++;
+    }
+    if (!closed) {
+      const { line, col } = getLineCol(source, startPos);
+      throw attachErrorLocation(
+        new SyntaxError(`Unclosed block comment in ${filename}:${line}:${col}`),
+        filename,
+        line,
+        col,
+      );
+    }
+    out += ' ';
+  };
 
   while (i < len) {
     const ch = source[i];
@@ -235,36 +462,143 @@ function stripComments(source, filename) {
       continue;
     }
 
-    // url(...) — preserve unquoted URLs containing `//` or `/*` (e.g. https://, data:image/svg+xml)
+    // url(...) — preserve unquoted URLs containing `//` or `/*` (e.g. https://, data:image/svg+xml, //cdn)
+    // while stripping leading/inline Sass `//` and `/* ... */` comments in quoted or Sass-expression url(...)
     if (isUrlStart(source, i)) {
       out += source.slice(i, i + 4);
       i += 4;
-      while (i < len && /\s/.test(source[i])) {
-        out += source[i++];
+      // Strip leading whitespace, `/* ... */`, and `// ...` comments (where `//` is followed by
+      // whitespace or EOF, so protocol-relative `//host/...` stays intact) before quote detection.
+      while (i < len) {
+        if (/\s/.test(source[i])) {
+          out += source[i++];
+          continue;
+        }
+        if (source[i] === '/' && source[i + 1] === '*') {
+          consumeBlockComment();
+          continue;
+        }
+        if (
+          source[i] === '/' &&
+          source[i + 1] === '/' &&
+          (i + 2 >= len || /\s/.test(source[i + 2]))
+        ) {
+          i += 2;
+          while (i < len && !isScssLineTerminator(source[i])) i++;
+          continue;
+        }
+        break;
       }
       if (i < len && (source[i] === '"' || source[i] === "'")) {
         const endStr = scanQuotedStringEnd(source, i, len);
         out += source.slice(i, endStr);
         i = endStr;
-        // Copy until closing ')'
-        while (i < len) {
-          const c = source[i];
-          out += c;
-          i++;
-          if (c === ')') break;
-        }
-      } else {
-        // Unquoted url(...)
+        // Strip Sass `//` and `/* ... */` comments between quoted URL string and closing `)`
         let parenDepth = 1;
         while (i < len && parenDepth > 0) {
           const c = source[i];
+          if (c === '/' && source[i + 1] === '/') {
+            i += 2;
+            while (i < len && !isScssLineTerminator(source[i])) i++;
+            continue;
+          }
+          if (c === '/' && source[i + 1] === '*') {
+            consumeBlockComment();
+            continue;
+          }
+          if (c === '"' || c === "'") {
+            const qEnd = scanQuotedStringEnd(source, i, len);
+            out += source.slice(i, qEnd);
+            i = qEnd;
+            continue;
+          }
           out += c;
           i++;
-          if (c === '\\' && i < len) {
-            out += source[i];
+          if (c === '(') parenDepth++;
+          else if (c === ')') parenDepth--;
+        }
+      } else {
+        // Unquoted url(...) — track balanced parentheses plus XML attribute quotes inside `<...>`
+        // (or Sass expression strings when not a raw http(s)/data/protocol-relative URI), so mid-word
+        // apostrophes (`<text>don't</text>`) never run past `)` or `}` on single-line stylesheets.
+        const isRawUri = /^(?:https?:|data:|\/\/\S)/i.test(source.slice(i, i + 16));
+        let parenDepth = 1;
+        let inXmlTag = false;
+        let interpDepth = 0;
+        while (i < len && parenDepth > 0) {
+          const c = source[i];
+          if (c === '\\' && i + 1 < len) {
+            out += c + source[i + 1];
+            i += 2;
+            continue;
+          }
+          if (interpDepth > 0) {
+            if (c === '"' || c === "'") {
+              const qEnd = scanQuotedStringEnd(source, i, len);
+              out += source.slice(i, qEnd);
+              i = qEnd;
+              continue;
+            }
+            if (c === '/' && source[i + 1] === '/') {
+              i += 2;
+              while (i < len && !isScssLineTerminator(source[i])) i++;
+              continue;
+            }
+            if (c === '/' && source[i + 1] === '*') {
+              consumeBlockComment();
+              continue;
+            }
+            if (c === '{') interpDepth++;
+            else if (c === '}') interpDepth--;
+            out += c;
             i++;
             continue;
           }
+          if (c === '#' && i + 1 < len && source[i + 1] === '{') {
+            interpDepth = 1;
+            out += '#{';
+            i += 2;
+            continue;
+          }
+          if (!isRawUri) {
+            if (c === '/' && source[i + 1] === '/') {
+              i += 2;
+              while (i < len && !isScssLineTerminator(source[i])) i++;
+              continue;
+            }
+            if (c === '/' && source[i + 1] === '*') {
+              consumeBlockComment();
+              continue;
+            }
+          }
+          if (c === '<') {
+            inXmlTag = true;
+            out += c;
+            i++;
+            continue;
+          }
+          if (c === '>') {
+            inXmlTag = false;
+            out += c;
+            i++;
+            continue;
+          }
+          if (c === '"' || c === "'") {
+            const qEnd = isRawUri
+              ? inXmlTag
+                ? findXmlAttrQuoteEnd(source, i, len)
+                : -1
+              : inXmlTag
+                ? findXmlAttrQuoteEnd(source, i, len)
+                : findSassUrlQuoteEnd(source, i, len);
+            if (qEnd !== -1) {
+              out += source.slice(i, qEnd);
+              i = qEnd;
+              continue;
+            }
+          }
+          out += c;
+          i++;
           if (c === '(') parenDepth++;
           else if (c === ')') parenDepth--;
         }
@@ -275,7 +609,7 @@ function stripComments(source, filename) {
     // Single-line comment `// ...`
     if (ch === '/' && source[i + 1] === '/') {
       i += 2;
-      while (i < len && source[i] !== '\n') {
+      while (i < len && !isScssLineTerminator(source[i])) {
         i++;
       }
       continue;
@@ -283,28 +617,7 @@ function stripComments(source, filename) {
 
     // Block comment `/* ... */` — strip while preserving newlines for line accuracy
     if (ch === '/' && source[i + 1] === '*') {
-      const startPos = i;
-      i += 2;
-      let closed = false;
-      while (i < len) {
-        if (source[i] === '*' && source[i + 1] === '/') {
-          i += 2;
-          closed = true;
-          break;
-        }
-        if (source[i] === '\n') out += '\n';
-        i++;
-      }
-      if (!closed) {
-        const { line, col } = getLineCol(source, startPos);
-        throw attachErrorLocation(
-          new SyntaxError(`Unclosed block comment in ${filename}:${line}:${col}`),
-          filename,
-          line,
-          col,
-        );
-      }
-      out += ' ';
+      consumeBlockComment();
       continue;
     }
 
@@ -332,6 +645,10 @@ function splitTopLevel(str, sep) {
 
   while (i < str.length) {
     const ch = str[i];
+    if (isUrlStart(str, i)) {
+      i = scanUrlEnd(str, i, str.length);
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(str, i, str.length);
       continue;
@@ -365,6 +682,15 @@ function stripOuterParens(expr) {
     let i = 0;
     while (i < s.length - 1) {
       const ch = s[i];
+      if (isUrlStart(s, i)) {
+        const urlEnd = scanUrlEnd(s, i, s.length);
+        if (urlEnd > s.length - 1) {
+          wrapsAll = false;
+          break;
+        }
+        i = urlEnd;
+        continue;
+      }
       if (ch === '"' || ch === "'") {
         i = scanQuotedStringEnd(s, i, s.length - 1);
         continue;
@@ -406,6 +732,10 @@ function splitTopLevelWhitespace(str) {
     const start = i;
     while (i < len) {
       const ch = str[i];
+      if (isUrlStart(str, i)) {
+        i = scanUrlEnd(str, i, len);
+        continue;
+      }
       if (ch === '"' || ch === "'") {
         i = scanQuotedStringEnd(str, i, len);
         continue;
@@ -440,6 +770,10 @@ function indexOfTopLevel(str, targetChar) {
 
   while (i < str.length) {
     const ch = str[i];
+    if (isUrlStart(str, i)) {
+      i = scanUrlEnd(str, i, str.length);
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(str, i, str.length);
       continue;
@@ -472,6 +806,14 @@ function findMatchingBrace(src, openIdx, end, filename) {
 
   while (i < end) {
     const ch = src[i];
+    if (ch === '\\' && i + 1 < end) {
+      i += 2;
+      continue;
+    }
+    if (isUrlStart(src, i)) {
+      i = scanUrlEnd(src, i, end);
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(src, i, end);
       continue;
@@ -508,6 +850,16 @@ function scanStatementHeader(src, pos, end) {
 
   while (i < end) {
     const ch = src[i];
+
+    if (ch === '\\' && i + 1 < end) {
+      i += 2;
+      continue;
+    }
+
+    if (isUrlStart(src, i)) {
+      i = scanUrlEnd(src, i, end);
+      continue;
+    }
 
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(src, i, end);
@@ -569,11 +921,32 @@ function scanStatementHeader(src, pos, end) {
  * @returns {number}
  */
 function findMatchingParen(src, openIdx, end, filename) {
+  if (openIdx >= 3 && isUrlStart(src, openIdx - 3)) {
+    const urlEnd = scanUrlEnd(src, openIdx - 3, end);
+    if (urlEnd > openIdx && src[urlEnd - 1] === ')') {
+      return urlEnd - 1;
+    }
+    const { line, col } = getLineCol(src, openIdx);
+    throw attachErrorLocation(
+      new SyntaxError(`Unclosed '(' in ${filename}:${line}:${col}`),
+      filename,
+      line,
+      col,
+    );
+  }
   let depth = 0;
   let i = openIdx;
 
   while (i < end) {
     const ch = src[i];
+    if (ch === '\\' && i + 1 < end) {
+      i += 2;
+      continue;
+    }
+    if (isUrlStart(src, i)) {
+      i = scanUrlEnd(src, i, end);
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(src, i, end);
       continue;
@@ -654,6 +1027,14 @@ function parseCallableSignature(kind, atParams, filename, stmtStart, src, requir
     let k = parenIdx;
     while (k < atParams.length) {
       const ch = atParams[k];
+      if (ch === '\\' && k + 1 < atParams.length) {
+        k += 2;
+        continue;
+      }
+      if (isUrlStart(atParams, k)) {
+        k = scanUrlEnd(atParams, k, atParams.length);
+        continue;
+      }
       if (ch === '"' || ch === "'") {
         k = scanQuotedStringEnd(atParams, k, atParams.length);
         continue;
@@ -770,6 +1151,14 @@ function parseIncludeHeader(raw, filename, pos, src) {
     let k = parenIdx;
     while (k < trimmed.length) {
       const ch = trimmed[k];
+      if (ch === '\\' && k + 1 < trimmed.length) {
+        k += 2;
+        continue;
+      }
+      if (isUrlStart(trimmed, k)) {
+        k = scanUrlEnd(trimmed, k, trimmed.length);
+        continue;
+      }
       if (ch === '"' || ch === "'") {
         k = scanQuotedStringEnd(trimmed, k, trimmed.length);
         continue;
@@ -1067,19 +1456,41 @@ function parseBlock(src, start, end, filename) {
           continue;
         }
 
-        if (atName === 'else') {
+        if (atName === 'while') {
+          const { line, col } = getLineCol(src, stmtStart);
+          if (!atParams) {
+            throw attachErrorLocation(
+              new SyntaxError(`Missing condition in @while at ${filename}:${line}:${col}`),
+              filename,
+              line,
+              col,
+            );
+          }
+          nodes.push({
+            type: 'while',
+            cond: atParams,
+            body: parseBlock(src, innerStart, innerEnd, filename),
+            pos: stmtStart,
+          });
+          continue;
+        }
+
+        // `@elseif` is a deprecated (but accepted) Sass alias of `@else if`
+        if (atName === 'else' || atName === 'elseif') {
           const prev = nodes[nodes.length - 1];
           if (!prev || prev.type !== 'if') {
             const { line, col } = getLineCol(src, stmtStart);
             throw attachErrorLocation(
-              new SyntaxError(`@else without matching @if in ${filename}:${line}:${col}`),
+              new SyntaxError(`@${atName} without matching @if in ${filename}:${line}:${col}`),
               filename,
               line,
               col,
             );
           }
           const body = parseBlock(src, innerStart, innerEnd, filename);
-          if (/^if\b/i.test(atParams)) {
+          if (atName === 'elseif') {
+            prev.branches.push({ cond: atParams, body });
+          } else if (/^if\b/i.test(atParams)) {
             prev.branches.push({
               cond: atParams.replace(/^if\b/i, '').trim(),
               body,
@@ -1150,6 +1561,14 @@ function parseBlock(src, start, end, filename) {
           let k = parenIdx;
           while (k < atParams.length) {
             const ch = atParams[k];
+            if (ch === '\\' && k + 1 < atParams.length) {
+              k += 2;
+              continue;
+            }
+            if (isUrlStart(atParams, k)) {
+              k = scanUrlEnd(atParams, k, atParams.length);
+              continue;
+            }
             if (ch === '"' || ch === "'") {
               k = scanQuotedStringEnd(atParams, k, atParams.length);
               continue;
@@ -1206,6 +1625,19 @@ function parseBlock(src, start, end, filename) {
         const { line, col } = getLineCol(src, stmtStart);
         nodes.push({
           type: 'error',
+          expr: atParams,
+          pos: stmtStart,
+          line,
+          col,
+        });
+        continue;
+      }
+
+      if (atName === 'debug' || atName === 'warn') {
+        const { line, col } = getLineCol(src, stmtStart);
+        nodes.push({
+          type: 'log',
+          level: atName,
           expr: atParams,
           pos: stmtStart,
           line,
@@ -1298,6 +1730,19 @@ function parseBlock(src, start, end, filename) {
 
     // ── Rule block (`selector { ... }`) ────────────────────────────────────
     if (delim === '{') {
+      // Sass nested properties (`font: { family: x; size: 1px }`, `margin: 0 { top: 1px }`):
+      // a declaration name followed by `:` + whitespace can never start a selector.
+      if (/^[a-zA-Z][a-zA-Z0-9_-]*\s*:(?:\s|$)/.test(header)) {
+        const { line, col } = getLineCol(src, stmtStart);
+        throw attachErrorLocation(
+          new Error(
+            `Unsupported SCSS feature "nested properties" ("${header.replace(/\s+/g, ' ')} { ... }") in ${filename}:${line}:${col} (write each longhand declaration explicitly, e.g. "font-family: ..." instead)`,
+          ),
+          filename,
+          line,
+          col,
+        );
+      }
       const closeBrace = findMatchingBrace(src, next, end, filename);
       const body = parseBlock(src, next + 1, closeBrace, filename);
       nodes.push({
@@ -1336,6 +1781,12 @@ function parseBlock(src, start, end, filename) {
         let k = 0;
         while (k < targetIdx) {
           const ch = str[k];
+          if (isUrlStart(str, k)) {
+            const nextK = scanUrlEnd(str, k, str.length);
+            if (nextK > targetIdx) return false;
+            k = nextK;
+            continue;
+          }
           if (ch === '"' || ch === "'") {
             const nextK = scanQuotedStringEnd(str, k, str.length);
             if (nextK > targetIdx) return false;
@@ -1623,7 +2074,7 @@ function evalInterpolations(str, scope, filename, ctx = null, depth = 0) {
       const inner = str.slice(openIdx + 1, closeIdx).trim();
       const evaluated = hasBooleanOp(inner)
         ? evalSassExpr(inner, scope, filename, ctx, depth + 1)
-        : evalValue(inner, scope, filename, ctx, depth + 1);
+        : evalValue(inner, scope, filename, ctx, depth + 1, ARITH_EXPR);
       if (classifySassScalar(evaluated).kind !== 'null') {
         out += unquote(unwrapCssCommaList(evaluated));
       }
@@ -1647,12 +2098,23 @@ function evalInterpolations(str, scope, filename, ctx = null, depth = 0) {
  * @param {number} [depth]
  * @returns {string}
  */
-function evalValue(raw, scope, filename, ctx = null, depth = 0) {
+function evalValue(raw, scope, filename, ctx = null, depth = 0, arith = ARITH_DECL) {
   if (ctx && depth > ctx.maxDepth) {
     throw new Error(`SCSS maximum recursion depth (${ctx.maxDepth}) exceeded in "${filename}"`);
   }
 
-  let out = '';
+  /** @type {Array<{ k: 'lit' | 'dyn' | 'str' | 'interp' | 'raw', t: string }>} */
+  const parts = [];
+  /** @param {string} t */
+  const lit = (t) => {
+    const last = parts[parts.length - 1];
+    if (last && last.k === 'lit') last.t += t;
+    else parts.push({ k: 'lit', t });
+  };
+  /** @param {'dyn' | 'str' | 'interp' | 'raw'} k @param {string} t */
+  const atom = (k, t) => {
+    parts.push({ k, t: String(t) });
+  };
   const len = raw.length;
   let i = 0;
 
@@ -1665,9 +2127,9 @@ function evalValue(raw, scope, filename, ctx = null, depth = 0) {
       const inner = raw.slice(i + 2, closeIdx).trim();
       const evaluated = hasBooleanOp(inner)
         ? evalSassExpr(inner, scope, filename, ctx, depth + 1)
-        : evalValue(inner, scope, filename, ctx, depth + 1);
+        : evalValue(inner, scope, filename, ctx, depth + 1, ARITH_EXPR);
       if (classifySassScalar(evaluated).kind !== 'null') {
-        out += unquote(unwrapCssCommaList(evaluated));
+        atom('interp', unquote(unwrapCssCommaList(evaluated)));
       }
       i = closeIdx + 1;
       continue;
@@ -1678,41 +2140,29 @@ function evalValue(raw, scope, filename, ctx = null, depth = 0) {
       const endStr = scanQuotedStringEnd(raw, i, len);
       const s = raw.slice(i, endStr);
       i = endStr;
-      out += evalInterpolations(s, scope, filename, ctx, depth);
+      atom('str', evalInterpolations(s, scope, filename, ctx, depth));
       continue;
     }
 
     // url(...): expand Sass `$var` / `ns.$var` / function calls while preserving raw http(s):/data: URLs
     if (isUrlStart(raw, i)) {
       const urlStart = i;
-      i += 4;
-      let pDepth = 1;
-      while (i < len && pDepth > 0) {
-        const c = raw[i];
-        if (c === '"' || c === "'") {
-          i = scanQuotedStringEnd(raw, i, len);
-          continue;
-        }
-        if (c === '(') pDepth++;
-        else if (c === ')') pDepth--;
-        i++;
-      }
+      i = scanUrlEnd(raw, i, len);
       const s = raw.slice(urlStart, i);
       if (s.endsWith(')')) {
         const inner = s.slice(4, -1);
         const innerTrim = inner.trim();
         if (
           innerTrim.length > 0 &&
-          innerTrim[0] !== '"' &&
-          innerTrim[0] !== "'" &&
-          !/^(?:https?:|data:|\/\/)/i.test(innerTrim) &&
+          !isSingleQuotedString(innerTrim) &&
+          !/^(?:https?:|data:|\/\/\S)/i.test(innerTrim) &&
           (innerTrim.includes('$') || SASS_URL_FN_CALL_RE.test(innerTrim))
         ) {
-          out += `url(${evalValue(innerTrim, scope, filename, ctx, depth + 1)})`;
+          atom('raw', `url(${evalValue(innerTrim, scope, filename, ctx, depth + 1, ARITH_DECL_SLASH)})`);
           continue;
         }
       }
-      out += evalInterpolations(s, scope, filename, ctx, depth + 1);
+      atom('raw', evalInterpolations(s, scope, filename, ctx, depth + 1));
       continue;
     }
 
@@ -1721,7 +2171,7 @@ function evalValue(raw, scope, filename, ctx = null, depth = 0) {
     if (/[a-zA-Z_-]/.test(ch)) {
       // Preserve CSS custom property prefixes `--*` untouched
       if (ch === '-' && raw[i + 1] === '-') {
-        out += '--';
+        lit('--');
         i += 2;
         continue;
       }
@@ -1738,7 +2188,7 @@ function evalValue(raw, scope, filename, ctx = null, depth = 0) {
           const nsVarMatch = NS_VAR_RE.exec(raw);
           if (nsVarMatch) {
             const val = lookupNamespacedVar(scope, nsVarMatch[1], nsVarMatch[2]);
-            out += val;
+            atom('dyn', val);
             i += nsVarMatch[0].length;
             continue;
           }
@@ -1754,7 +2204,7 @@ function evalValue(raw, scope, filename, ctx = null, depth = 0) {
             const argsRaw = raw.slice(openParenIdx + 1, closeParenIdx);
             const fnDef = lookupNamespacedFunction(scope, ns, fnName, filename);
             const parsedArgs = parseCallArgs(argsRaw);
-            out += ctx.invokeFunction(fnDef, parsedArgs, scope, filename, depth + 1);
+            atom('dyn', ctx.invokeFunction(fnDef, parsedArgs, scope, filename, depth + 1));
             i = closeParenIdx + 1;
             continue;
           }
@@ -1773,18 +2223,26 @@ function evalValue(raw, scope, filename, ctx = null, depth = 0) {
             const closeParenIdx = findMatchingParen(raw, openParenIdx, len, filename);
             const argsRaw = raw.slice(openParenIdx + 1, closeParenIdx);
             const parsedArgs = parseCallArgs(argsRaw);
-            out += ctx.invokeFunction(fnDef, parsedArgs, scope, filename, depth + 1);
+            atom('dyn', ctx.invokeFunction(fnDef, parsedArgs, scope, filename, depth + 1));
             i = closeParenIdx + 1;
             continue;
           }
+          if (ch !== '-') {
+            const builtinRes = callGlobalSassBuiltin(fnName, raw, i + fnMatch[0].length - 1, len, scope, filename, ctx, depth);
+            if (builtinRes !== null) {
+              atom('dyn', builtinRes.value);
+              i = builtinRes.next;
+              continue;
+            }
+          }
           if (ch === '-') {
             // Emit `-` alone so unary minus before a Sass function (`-my-fn(...)`) matches at i + 1
-            out += '-';
+            lit('-');
             i++;
             continue;
           }
           // Native CSS function (`var(`, `calc(`, `color-mix(`, `linear-gradient(`, etc.)
-          out += fnMatch[0];
+          lit(fnMatch[0]);
           i += fnMatch[0].length;
           continue;
         }
@@ -1800,17 +2258,17 @@ function evalValue(raw, scope, filename, ctx = null, depth = 0) {
         if (!res.found) {
           throw new ReferenceError(`Undefined SCSS variable "$${varMatch[1]}" in ${filename}`);
         }
-        out += res.value;
+        atom('dyn', res.value);
         i += 1 + varMatch[1].length;
         continue;
       }
     }
 
-    out += ch;
+    lit(ch);
     i++;
   }
 
-  return out;
+  return applyArithmetic(parts, arith, filename);
 }
 
 const SASS_UNIT_CONVERSIONS = Object.freeze(
@@ -1990,6 +2448,12 @@ function hasWrappingParens(str) {
   let i = 0;
   while (i < str.length - 1) {
     const ch = str[i];
+    if (isUrlStart(str, i)) {
+      const urlEnd = scanUrlEnd(str, i, str.length);
+      if (urlEnd > str.length - 1) return false;
+      i = urlEnd;
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(str, i, str.length - 1);
       continue;
@@ -2527,6 +2991,1107 @@ const BUILTIN_SASS_MODULES = new Map([
   ['sass:map', createBuiltinSassMapModule()],
 ]);
 
+// ─────────────────────────────────────────────────────────────────────────────
+// SassScript arithmetic (`+ - * / %`), global built-in functions & eval-time errors
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Arithmetic evaluation modes for `evalValue`:
+ * - `decl`   — declaration values, variable assignments, call arguments: `* + - %` are evaluated,
+ *              `/` divides only when an operand is a `$variable` / function result, the expression
+ *              sits inside grouping parentheses, or it is part of a larger arithmetic expression
+ *              (a plain literal `12px/1.5` or `16 / 9` stays verbatim).
+ * - `expr`   — `#{...}`, `@return`, `@for` bounds, `@if` / `@while` operands: `/` always divides.
+ * - `params` — at-rule preludes (`@media`, `@supports`, `@scope`, ...): only expressions with a
+ *              `$variable` / function-result operand are evaluated.
+ * - `none`   — never evaluated (`url(...)` contents).
+ * `slashSep` marks properties whose top-level `/` is a CSS separator (`grid-area`, `font`, ...).
+ */
+const ARITH_DECL = Object.freeze({ mode: 'decl', slashSep: false });
+const ARITH_DECL_SLASH = Object.freeze({ mode: 'decl', slashSep: true });
+const ARITH_EXPR = Object.freeze({ mode: 'expr', slashSep: false });
+const ARITH_PARAMS = Object.freeze({ mode: 'params', slashSep: false });
+const ARITH_NONE = Object.freeze({ mode: 'none', slashSep: false });
+
+/** Cheap pre-check: does a literal chunk contain anything that could be an arithmetic operator? */
+const ARITH_CANDIDATE_RE = /[*/]|(?:^|\s)[+%-](?:\s|$)|^[+-]|[+-]$/;
+const ARITH_NUMBER_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%|[a-zA-Z]+)?$/;
+const ARITH_IDENT_RE = /^-?[a-zA-Z_][a-zA-Z0-9_-]*$/;
+
+/**
+ * CSS functions whose contents are never evaluated arithmetically (only `$var`, Sass function
+ * calls, and `#{...}` are substituted): CSS math functions own their operators.
+ */
+const ARITH_VERBATIM_FUNCTIONS = new Set([
+  'calc', '-webkit-calc', '-moz-calc', 'min', 'max', 'clamp', 'var', 'env', 'url', 'attr',
+  'expression', 'element', 'round', 'mod', 'rem', 'sin', 'cos', 'tan', 'asin', 'acos', 'atan',
+  'atan2', 'pow', 'sqrt', 'hypot', 'log', 'exp', 'abs', 'sign', 'selector', 'anchor',
+  'anchor-size', 'calc-size',
+]);
+
+/** CSS functions whose top-level `/` is a separator (alpha channel), never a division. */
+const ARITH_SLASH_SEPARATOR_FUNCTIONS = new Set([
+  'rgb', 'rgba', 'hsl', 'hsla', 'hwb', 'lab', 'lch', 'oklab', 'oklch', 'color', 'device-cmyk',
+  'image-set',
+]);
+
+/** CSS properties whose top-level `/` is a separator, never a division (use `(a / b)` to divide). */
+const ARITH_SLASH_SEPARATOR_PROPS = new Set([
+  'aspect-ratio', 'background', 'border-image', 'border-radius', 'container', 'font', 'grid',
+  'grid-area', 'grid-column', 'grid-row', 'grid-template', 'mask', 'mask-border', 'offset',
+  '-webkit-border-radius', '-webkit-mask', '-webkit-mask-box-image',
+]);
+
+/**
+ * Sass global built-in functions that this compiler does not implement and that are NOT valid
+ * plain-CSS function names: calling one throws instead of leaking the call into the CSS.
+ * (`invert()`, `grayscale()`, `opacity()`, `alpha()`, `rgba()`, `min()`, `max()`, `random()` ...
+ * are also CSS functions and therefore always pass through; `saturate()` throws only in its
+ * two-argument Sass form.)
+ */
+const UNSUPPORTED_SASS_FUNCTIONS = new Set([
+  // sass:color
+  'lighten', 'darken', 'desaturate', 'adjust-hue', 'mix', 'transparentize', 'opacify',
+  'fade-in', 'fade-out', 'scale-color', 'adjust-color', 'change-color', 'complement',
+  'ie-hex-str', 'red', 'green', 'blue', 'hue', 'saturation', 'lightness', 'blackness',
+  'whiteness',
+  // sass:list
+  'append', 'join', 'index', 'zip', 'set-nth', 'list-separator', 'is-bracketed',
+  // sass:string
+  'str-index', 'str-insert', 'str-slice', 'unique-id',
+  // sass:math
+  'comparable', 'math-div',
+  // sass:meta
+  'type-of', 'inspect', 'call', 'get-function', 'variable-exists', 'global-variable-exists',
+  'function-exists', 'mixin-exists', 'content-exists', 'feature-exists', 'keywords',
+  // sass:selector
+  'selector-nest', 'selector-append', 'selector-extend', 'selector-replace', 'selector-unify',
+  'is-superselector', 'simple-selectors', 'selector-parse',
+]);
+
+/** Legacy global aliases of the built-in `sass:map` module functions. */
+const LEGACY_MAP_FUNCTIONS = new Map([
+  ['map-get', 'get'],
+  ['map-has-key', 'has-key'],
+  ['map-merge', 'merge'],
+  ['map-keys', 'keys'],
+  ['map-values', 'values'],
+  ['map-remove', 'remove'],
+]);
+
+/**
+ * Create a compile error raised while evaluating a statement. The statement evaluators attach the
+ * statement's `file:line:col` (see `withNodeLocation`), giving these errors the same shape as the
+ * parse-time `Unsupported SCSS ...` errors.
+ * @param {string} msg
+ * @param {string} filename
+ * @param {string} [hint]
+ */
+function scssEvalError(msg, filename, hint = '') {
+  const err = new Error(`${msg} in ${filename}${hint ? ` (${hint})` : ''}`);
+  /** @type {any} */ (err).scssPending = { msg, hint };
+  return err;
+}
+
+/**
+ * Format a computed number the way Dart Sass prints it (max 10 decimals, no trailing zeros).
+ * @param {number} n
+ */
+function formatSassNumber(n) {
+  let r = Math.round(n * 1e10) / 1e10;
+  if (!Number.isFinite(r)) r = n;
+  if (Object.is(r, -0)) r = 0;
+  let s = String(r);
+  if (/e/i.test(s)) {
+    s = r.toFixed(10);
+    if (s.includes('.')) s = s.replace(/0+$/, '').replace(/\.$/, '');
+  }
+  return s;
+}
+
+/**
+ * Parse a plain Sass number (`12`, `-1.5px`, `50%`, `.5em`) preserving the unit's spelling.
+ * @param {string} text
+ * @returns {{ num: number, unit: string } | null}
+ */
+function parseArithNumber(text) {
+  const m = ARITH_NUMBER_RE.exec(text.trim());
+  if (!m) return null;
+  return { num: Number(m[1]), unit: m[2] || '' };
+}
+
+/**
+ * Parse a number, or a literal slash-separated number pair stored in a variable / passed as an
+ * argument (`$ratio: 16/9`, `percentage(1/3)`). Like Dart Sass, such a value prints with its slash
+ * but acts as the quotient as soon as it is used as a number.
+ * @param {string} text
+ * @returns {{ num: number, unit: string } | null}
+ */
+function parseArithNumberOrQuotient(text) {
+  const direct = parseArithNumber(text);
+  if (direct) return direct;
+  const slash = text.indexOf('/');
+  if (slash === -1) return null;
+  const a = parseArithNumber(text.slice(0, slash));
+  const b = parseArithNumber(text.slice(slash + 1));
+  if (!a || !b || b.num === 0) return null;
+  if (!b.unit) return { num: a.num / b.num, unit: a.unit };
+  if (!a.unit) return null;
+  const f = unitConversionFactor(b.unit, a.unit);
+  if (f === null) return null;
+  return { num: a.num / (b.num * f), unit: '' };
+}
+
+/**
+ * Factor converting a value in `fromUnit` into `toUnit`, or `null` when incompatible.
+ * @param {string} fromUnit
+ * @param {string} toUnit
+ */
+function unitConversionFactor(fromUnit, toUnit) {
+  const f = fromUnit.toLowerCase();
+  const t = toUnit.toLowerCase();
+  if (f === t) return 1;
+  const fu = Object.hasOwn(SASS_UNIT_CONVERSIONS, f) ? SASS_UNIT_CONVERSIONS[f] : null;
+  const tu = Object.hasOwn(SASS_UNIT_CONVERSIONS, t) ? SASS_UNIT_CONVERSIONS[t] : null;
+  if (fu && tu && fu.group === tu.group) return fu.factor / tu.factor;
+  return null;
+}
+
+/** Marker thrown when a candidate expression turns out not to be arithmetic (left verbatim). */
+const ARITH_SOFT_FAIL = Symbol('scss-arith-soft-fail');
+
+/**
+ * @typedef {{ type: 'val', text: string, kind: 'number' | 'string' | 'other', num?: number,
+ *   unit?: string, dyn: boolean, computed?: boolean, fromGroup?: boolean, forceApply?: boolean }} ArithVal
+ */
+
+/**
+ * @param {number} num
+ * @param {string} unit
+ * @returns {ArithVal}
+ */
+function makeNumberVal(num, unit) {
+  return {
+    type: 'val',
+    text: `${formatSassNumber(num)}${unit}`,
+    kind: 'number',
+    num,
+    unit,
+    dyn: true,
+    computed: true,
+  };
+}
+
+/**
+ * Classify a token's text as an arithmetic operand.
+ * @param {string} text
+ * @param {boolean} dyn
+ * @returns {ArithVal}
+ */
+function makeArithVal(text, dyn) {
+  const trimmed = text.trim();
+  const n = dyn ? parseArithNumberOrQuotient(trimmed) : parseArithNumber(trimmed);
+  if (n) return { type: 'val', text, kind: 'number', num: n.num, unit: n.unit, dyn };
+  if (isSingleQuotedString(trimmed)) return { type: 'val', text, kind: 'string', dyn };
+  return { type: 'val', text, kind: 'other', dyn };
+}
+
+/**
+ * Negate an operand for unary minus (`-$gap`, `-(1px + 2px)`).
+ * @param {ArithVal} v
+ * @param {string} sign
+ * @returns {ArithVal}
+ */
+function applyUnarySign(v, sign) {
+  if (v.kind === 'number') {
+    const num = sign === '-' ? -(/** @type {number} */ (v.num)) : /** @type {number} */ (v.num);
+    // `-$gap` keeps its textual form (`-8px`) unless the operand is itself signed / computed,
+    // where plain concatenation would emit `--8px`
+    const signed = /^[+-]/.test(v.text.trim());
+    const collapse = Boolean(v.computed) || signed;
+    return {
+      ...v,
+      num,
+      text: collapse ? `${formatSassNumber(num)}${v.unit}` : `${sign}${v.text}`,
+      dyn: true,
+      computed: collapse,
+      forceApply: collapse,
+    };
+  }
+  return { type: 'val', text: `${sign}${v.text}`, kind: 'other', dyn: v.dyn };
+}
+
+/**
+ * Tokenize evaluated value parts into a nested operand / operator / group structure.
+ * Every token keeps its exact source text so non-arithmetic input is reproduced byte-for-byte.
+ * Returns `null` when parentheses are unbalanced.
+ * @param {Array<{ k: string, t: string }>} parts
+ * @returns {any[] | null}
+ */
+function tokenizeArithParts(parts) {
+  /** @type {any[]} */
+  const prim = [];
+  for (const p of parts) {
+    if (p.k !== 'lit') {
+      prim.push({ type: 'atom', k: p.k, text: p.t });
+      continue;
+    }
+    const s = p.t;
+    let i = 0;
+    while (i < s.length) {
+      const ch = s[i];
+      if (/\s/.test(ch)) {
+        let j = i + 1;
+        while (j < s.length && /\s/.test(s[j])) j++;
+        prim.push({ type: 'ws', text: s.slice(i, j) });
+        i = j;
+        continue;
+      }
+      if (ch === '(' || ch === ')' || ch === ',' || ch === '*' || ch === '/') {
+        prim.push({ type: 'punct', text: ch });
+        i++;
+        continue;
+      }
+      let j = i + 1;
+      while (j < s.length && !/[\s(),*/]/.test(s[j])) j++;
+      prim.push({ type: 'word', text: s.slice(i, j) });
+      i = j;
+    }
+  }
+
+  /** @param {any} a */
+  const atomVal = (a) => {
+    if (a.k === 'dyn') return makeArithVal(a.text, true);
+    if (a.k === 'str') {
+      return isSingleQuotedString(a.text.trim())
+        ? { type: 'val', text: a.text, kind: 'string', dyn: false }
+        : { type: 'val', text: a.text, kind: 'other', dyn: false };
+    }
+    return { type: 'val', text: a.text, kind: 'other', dyn: false };
+  };
+
+  /**
+   * Convert a run of directly adjacent words / atoms (no whitespace between them) into tokens.
+   * Recognizes tight operators next to `$variables` / function results (`$a+$b`, `$a+1`, `1-$a`,
+   * `-$a`); anything else is glued into one opaque value (`#{$a}px`, `foo-#{$b}`).
+   * @param {any[]} run
+   * @param {boolean} nextIsOpen
+   * @param {any[]} flat
+   */
+  const pushRun = (run, nextIsOpen, flat) => {
+    if (run.length === 1) {
+      const it = run[0];
+      if (it.type === 'atom') {
+        flat.push(atomVal(it));
+        return;
+      }
+      const w = it.text;
+      if (nextIsOpen && ARITH_IDENT_RE.test(w)) {
+        flat.push({ type: 'fn', text: w, name: w });
+      } else if (w === '+' || w === '-' || w === '%') {
+        flat.push({ type: 'opw', ch: w, text: w });
+      } else {
+        flat.push(makeArithVal(w, false));
+      }
+      return;
+    }
+
+    /** @type {any[]} */
+    const out = [];
+    let ok = true;
+    let expectOperand = true;
+    let k = 0;
+    while (k < run.length && ok) {
+      const it = run[k];
+      const next = run[k + 1];
+      if (expectOperand) {
+        if (it.type === 'atom') {
+          if (it.k !== 'dyn') {
+            ok = false;
+            break;
+          }
+          out.push(atomVal(it));
+          expectOperand = false;
+          k++;
+          continue;
+        }
+        const w = it.text;
+        if ((w === '-' || w === '+') && out.length === 0 && next && next.type === 'atom' && next.k === 'dyn') {
+          out.push(applyUnarySign(atomVal(next), w));
+          expectOperand = false;
+          k += 2;
+          continue;
+        }
+        const m = /^(.*[^+-])([+-])$/.exec(w);
+        if (m && parseArithNumber(m[1]) && next && next.type === 'atom' && next.k === 'dyn') {
+          out.push(makeArithVal(m[1], false));
+          out.push({ type: 'opw', ch: m[2], text: m[2] });
+          k++;
+          continue;
+        }
+        ok = false;
+        break;
+      }
+      // Expecting an operator directly after an operand
+      if (it.type !== 'word' || !/^[+-]/.test(it.text)) {
+        ok = false;
+        break;
+      }
+      const sign = it.text[0];
+      const rest = it.text.slice(1);
+      if (rest === '') {
+        out.push({ type: 'opw', ch: sign, text: sign });
+        expectOperand = true;
+        k++;
+        continue;
+      }
+      if (parseArithNumber(rest) && !/^[+-]/.test(rest)) {
+        out.push({ type: 'opw', ch: sign, text: sign });
+        out.push(makeArithVal(rest, false));
+        expectOperand = false;
+        k++;
+        continue;
+      }
+      const m2 = /^(.*[^+-])([+-])$/.exec(rest);
+      if (m2 && parseArithNumber(m2[1]) && !/^[+-]/.test(m2[1]) && next && next.type === 'atom' && next.k === 'dyn') {
+        out.push({ type: 'opw', ch: sign, text: sign });
+        out.push(makeArithVal(m2[1], false));
+        out.push({ type: 'opw', ch: m2[2], text: m2[2] });
+        expectOperand = true;
+        k++;
+        continue;
+      }
+      ok = false;
+    }
+    if (!ok || expectOperand || nextIsOpen) {
+      flat.push({ type: 'val', text: run.map((r) => r.text).join(''), kind: 'other', dyn: false });
+      return;
+    }
+    flat.push(...out);
+  };
+
+  /** @type {any[]} */
+  const flat = [];
+  let i = 0;
+  while (i < prim.length) {
+    const t = prim[i];
+    if (t.type === 'ws') {
+      flat.push(t);
+      i++;
+      continue;
+    }
+    if (t.type === 'punct') {
+      if (t.text === '*' || t.text === '/') flat.push({ type: 'op', ch: t.text, text: t.text });
+      else if (t.text === ',') flat.push({ type: 'sep', text: ',' });
+      else flat.push({ type: t.text === '(' ? 'open' : 'close', text: t.text });
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < prim.length && (prim[j].type === 'word' || prim[j].type === 'atom')) j++;
+    pushRun(prim.slice(i, j), j < prim.length && prim[j].text === '(' && prim[j].type === 'punct', flat);
+    i = j;
+  }
+
+  /** @type {any} */
+  const root = { type: 'group', fn: null, items: [] };
+  const stack = [root];
+  for (const t of flat) {
+    const top = stack[stack.length - 1];
+    if (t.type === 'open') {
+      /** @type {any} */
+      const g = { type: 'group', fn: null, attached: false, items: [] };
+      const prev = top.items[top.items.length - 1];
+      if (prev && prev.type === 'fn') {
+        top.items.pop();
+        g.fn = prev.name;
+      } else if (prev && prev.type === 'val') {
+        // `foo#{$x}(...)` / `)(`: glued to a preceding value, so never Sass grouping parens
+        g.attached = true;
+      }
+      top.items.push(g);
+      stack.push(g);
+    } else if (t.type === 'close') {
+      if (stack.length === 1) return null;
+      stack.pop();
+    } else {
+      top.items.push(t);
+    }
+  }
+  if (stack.length !== 1) return null;
+  return root.items;
+}
+
+/**
+ * Reconstruct the exact source text of a token list.
+ * @param {any[]} items
+ * @returns {string}
+ */
+function arithRawText(items) {
+  let s = '';
+  for (const it of items) {
+    s += it.type === 'group' ? `${it.fn || ''}(${arithRawText(it.items)})` : it.text;
+  }
+  return s;
+}
+
+/**
+ * Apply one binary operator to two operands.
+ * @param {ArithVal} a
+ * @param {string} op
+ * @param {ArithVal} b
+ * @param {{ anyDyn: boolean, exprText: string, filename: string, mode: string }} info
+ * @returns {ArithVal}
+ */
+function applyArithOp(a, op, b, info) {
+  const describe = `SCSS expression "${info.exprText}"`;
+  if (a.kind === 'number' && b.kind === 'number') {
+    const an = /** @type {number} */ (a.num);
+    const bn = /** @type {number} */ (b.num);
+    const au = a.unit || '';
+    const bu = b.unit || '';
+    if (op === '*') {
+      if (au && bu) {
+        throw scssEvalError(
+          `Cannot multiply two values with units ("${au}" * "${bu}") in ${describe}`,
+          info.filename,
+        );
+      }
+      return makeNumberVal(an * bn, au || bu);
+    }
+    if (op === '/') {
+      if (bn === 0) {
+        throw scssEvalError(`Division by zero in ${describe}`, info.filename);
+      }
+      if (!bu) return makeNumberVal(an / bn, au);
+      if (!au) {
+        throw scssEvalError(
+          `Cannot divide a unitless number by a value with unit "${bu}" in ${describe}`,
+          info.filename,
+        );
+      }
+      const f = unitConversionFactor(bu, au);
+      if (f === null) {
+        throw scssEvalError(`Incompatible units "${au}" and "${bu}" in ${describe}`, info.filename);
+      }
+      return makeNumberVal(an / (bn * f), '');
+    }
+    // `+`, `-`, `%`
+    let unit = au;
+    let rhs = bn;
+    if (au.toLowerCase() !== bu.toLowerCase()) {
+      if (!au) unit = bu;
+      else if (bu) {
+        const f = unitConversionFactor(bu, au);
+        if (f === null) {
+          throw scssEvalError(`Incompatible units "${au}" and "${bu}" in ${describe}`, info.filename);
+        }
+        rhs = bn * f;
+      }
+    }
+    if (op === '+') return makeNumberVal(an + rhs, unit);
+    if (op === '-') return makeNumberVal(an - rhs, unit);
+    if (rhs === 0) {
+      throw scssEvalError(`Modulo by zero in ${describe}`, info.filename);
+    }
+    return makeNumberVal(an - rhs * Math.floor(an / rhs), unit);
+  }
+
+  if (op === '/') throw ARITH_SOFT_FAIL;
+
+  if (op === '+') {
+    const aTrim = a.text.trim();
+    const bTrim = b.text.trim();
+    if (a.kind === 'string' || b.kind === 'string') {
+      // `<string> + <value>`: quoted when either side is quoted
+      const quote = a.kind === 'string' ? aTrim[0] : bTrim[0];
+      const inner = (/** @type {ArithVal} */ v, /** @type {string} */ t) =>
+        v.kind === 'string' ? t.slice(1, -1) : t;
+      return {
+        type: 'val',
+        text: `${quote}${inner(a, aTrim)}${inner(b, bTrim)}${quote}`,
+        kind: 'string',
+        dyn: true,
+        computed: true,
+      };
+    }
+    if (!info.anyDyn && info.mode !== 'expr') throw ARITH_SOFT_FAIL;
+    for (const t of [aTrim, bTrim]) {
+      if (t === '' || t.toLowerCase() === 'null' || t.includes('(')) {
+        throw scssEvalError(
+          `Cannot apply "+" to non-numeric value "${t}" in ${describe}`,
+          info.filename,
+          'use "#{...}" interpolation to concatenate, or calc() for runtime math',
+        );
+      }
+    }
+    return { type: 'val', text: `${aTrim}${bTrim}`, kind: 'other', dyn: true, computed: true };
+  }
+
+  // `-`, `*`, `%` on a non-number
+  if (!info.anyDyn) throw ARITH_SOFT_FAIL;
+  const bad = a.kind === 'number' ? b : a;
+  throw scssEvalError(
+    `Cannot apply "${op}" to non-numeric value "${bad.text.trim()}" in ${describe}`,
+    info.filename,
+    'use calc() for runtime math',
+  );
+}
+
+/**
+ * Evaluate a chain `operand (op operand)*` with `* / %` binding tighter than `+ -`.
+ * Returns `null` when the chain is not arithmetic and must stay verbatim.
+ * @param {ArithVal[]} operands
+ * @param {string[]} ops
+ * @param {{ mode: string, divAllowed: boolean, filename: string }} ctx
+ * @param {string} exprText
+ * @returns {ArithVal | null}
+ */
+function evalArithChain(operands, ops, ctx, exprText) {
+  const anyDyn = operands.some((v) => v.dyn);
+  if (ctx.mode === 'params' && !anyDyn) return null;
+  const hasSlash = ops.includes('/');
+  const hasOther = ops.some((o) => o !== '/');
+  if (hasSlash && !(ctx.divAllowed || anyDyn || hasOther)) return null;
+  const info = { anyDyn, exprText, filename: ctx.filename, mode: ctx.mode };
+  try {
+    // Pass 1: `*`, `/`, `%`
+    /** @type {ArithVal[]} */
+    const terms = [operands[0]];
+    /** @type {string[]} */
+    const addOps = [];
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      const rhs = operands[i + 1];
+      if (op === '*' || op === '/' || op === '%') {
+        terms[terms.length - 1] = applyArithOp(terms[terms.length - 1], op, rhs, info);
+      } else {
+        addOps.push(op);
+        terms.push(rhs);
+      }
+    }
+    // Pass 2: `+`, `-`
+    let acc = terms[0];
+    for (let i = 0; i < addOps.length; i++) {
+      acc = applyArithOp(acc, addOps[i], terms[i + 1], info);
+    }
+    return acc;
+  } catch (err) {
+    if (err === ARITH_SOFT_FAIL) return null;
+    throw err;
+  }
+}
+
+/**
+ * Evaluate arithmetic inside one comma-free run of tokens (`ws` / `op` / `opw` / `val`).
+ * @param {any[]} toks
+ * @param {{ mode: string, divAllowed: boolean, slashSep: boolean, filename: string }} ctx
+ * @returns {{ toks: any[], applied: boolean }}
+ */
+function reduceArithSegment(toks, ctx) {
+  /** @type {number[]} */
+  const idx = [];
+  for (let i = 0; i < toks.length; i++) {
+    if (toks[i].type !== 'ws') idx.push(i);
+  }
+  const wsBefore = (/** @type {number} */ n) => idx[n] > 0 && toks[idx[n] - 1].type === 'ws';
+  const wsAfter = (/** @type {number} */ n) =>
+    idx[n] < toks.length - 1 && toks[idx[n] + 1].type === 'ws';
+
+  /** @param {number} n @returns {{ val: ArithVal, next: number } | null} */
+  const readOperand = (n) => {
+    if (n >= idx.length) return null;
+    const t = toks[idx[n]];
+    if (t.type === 'val') return { val: t, next: n + 1 };
+    if (
+      t.type === 'opw' &&
+      (t.ch === '-' || t.ch === '+') &&
+      !wsAfter(n) &&
+      n + 1 < idx.length &&
+      toks[idx[n + 1]].type === 'val' &&
+      toks[idx[n + 1]].fromGroup
+    ) {
+      return { val: applyUnarySign(toks[idx[n + 1]], t.ch), next: n + 2 };
+    }
+    return null;
+  };
+  /** @param {number} n */
+  const binaryOpAt = (n) => {
+    if (n >= idx.length) return null;
+    const t = toks[idx[n]];
+    if (t.type === 'op') return t.ch;
+    if (t.type !== 'opw') return null;
+    if (t.ch === '%') return wsBefore(n) && wsAfter(n) ? '%' : null;
+    return wsBefore(n) === wsAfter(n) ? t.ch : null;
+  };
+
+  /** @type {Array<{ from: number, to: number, tok: any }>} */
+  const replacements = [];
+  let n = 0;
+  while (n < idx.length) {
+    const first = readOperand(n);
+    if (!first) {
+      n++;
+      continue;
+    }
+    /** @type {Array<{ val: ArithVal, startN: number, endN: number }>} */
+    const operands = [{ val: first.val, startN: n, endN: first.next - 1 }];
+    /** @type {string[]} */
+    const ops = [];
+    let cur = first.next;
+    while (true) {
+      const op = binaryOpAt(cur);
+      if (!op) break;
+      const rhs = readOperand(cur + 1);
+      if (!rhs) break;
+      ops.push(op);
+      operands.push({ val: rhs.val, startN: cur + 1, endN: rhs.next - 1 });
+      cur = rhs.next;
+    }
+    n = cur;
+    if (ops.length === 0) {
+      // Lone unary operand over a group (`-($a - 10px)`): fold the sign into the computed number
+      if (first.next - 1 > operands[0].startN && /** @type {any} */ (first.val).forceApply) {
+        replacements.push({ from: idx[operands[0].startN], to: idx[first.next - 1], tok: first.val });
+      }
+      continue;
+    }
+
+    // Split at `/` where the slash is a CSS separator (`grid-area: $a / $b`, `rgb(0 0 0 / $a)`)
+    /** @type {Array<{ operands: typeof operands, ops: string[] }>} */
+    const chains = [];
+    if (ctx.slashSep && ops.includes('/')) {
+      let curOperands = [operands[0]];
+      /** @type {string[]} */
+      let curOps = [];
+      for (let i = 0; i < ops.length; i++) {
+        if (ops[i] === '/') {
+          chains.push({ operands: curOperands, ops: curOps });
+          curOperands = [operands[i + 1]];
+          curOps = [];
+        } else {
+          curOps.push(ops[i]);
+          curOperands.push(operands[i + 1]);
+        }
+      }
+      chains.push({ operands: curOperands, ops: curOps });
+    } else {
+      chains.push({ operands, ops });
+    }
+
+    for (const chain of chains) {
+      if (chain.ops.length === 0) continue;
+      const from = idx[chain.operands[0].startN];
+      const to = idx[chain.operands[chain.operands.length - 1].endN];
+      const exprText = arithRawText(toks.slice(from, to + 1)).trim();
+      const res = evalArithChain(
+        chain.operands.map((o) => o.val),
+        chain.ops,
+        ctx,
+        exprText,
+      );
+      if (res) replacements.push({ from, to, tok: res });
+    }
+  }
+
+  if (replacements.length === 0) {
+    // `-$a` with a negative `$a` was folded while tokenizing
+    return { toks, applied: toks.some((t) => t.type === 'val' && t.forceApply) };
+  }
+  /** @type {any[]} */
+  const out = [];
+  let pos = 0;
+  for (const r of replacements) {
+    for (let i = pos; i < r.from; i++) out.push(toks[i]);
+    out.push(r.tok);
+    pos = r.to + 1;
+  }
+  for (let i = pos; i < toks.length; i++) out.push(toks[i]);
+  return { toks: out, applied: true };
+}
+
+/**
+ * Evaluate arithmetic at one parenthesis nesting level.
+ * @param {any[]} items
+ * @param {{ mode: string, divAllowed: boolean, slashSep: boolean, filename: string }} ctx
+ * @returns {{ text: string, applied: boolean, single: ArithVal | null }}
+ */
+function evalArithLevel(items, ctx) {
+  let applied = false;
+  /** @type {any[]} */
+  const lvl = [];
+  for (const it of items) {
+    if (it.type !== 'group') {
+      lvl.push(it);
+      continue;
+    }
+    if (it.fn) {
+      const lname = it.fn.toLowerCase();
+      if (ARITH_VERBATIM_FUNCTIONS.has(lname)) {
+        lvl.push({ type: 'val', text: `${it.fn}(${arithRawText(it.items)})`, kind: 'other', dyn: false });
+        continue;
+      }
+      const inner = evalArithLevel(it.items, {
+        ...ctx,
+        divAllowed: false,
+        slashSep: ARITH_SLASH_SEPARATOR_FUNCTIONS.has(lname),
+      });
+      if (inner.applied) applied = true;
+      lvl.push({ type: 'val', text: `${it.fn}(${inner.text})`, kind: 'other', dyn: false });
+      continue;
+    }
+    // Plain parentheses: grouping `(a + b)`, or a Sass list / map literal `(a, b)` / `(k: v)`
+    const pure =
+      !it.attached &&
+      it.items.some((t) => t.type !== 'ws') &&
+      !it.items.some(
+        (t) =>
+          t.type === 'sep' ||
+          (t.type === 'val' && !t.dyn && t.kind === 'other' && t.text.includes(':')),
+      );
+    const inner = evalArithLevel(it.items, { ...ctx, divAllowed: pure, slashSep: false });
+    if (inner.applied) applied = true;
+    if (pure && inner.single) {
+      lvl.push({
+        ...inner.single,
+        text: inner.applied ? inner.single.text : `(${inner.text})`,
+        dyn: true,
+        computed: inner.applied && Boolean(inner.single.computed),
+        fromGroup: true,
+      });
+      continue;
+    }
+    lvl.push({ type: 'val', text: `(${inner.text})`, kind: 'other', dyn: false });
+  }
+
+  /** @type {any[]} */
+  const result = [];
+  let segStart = 0;
+  for (let i = 0; i <= lvl.length; i++) {
+    if (i === lvl.length || lvl[i].type === 'sep') {
+      const seg = reduceArithSegment(lvl.slice(segStart, i), ctx);
+      if (seg.applied) applied = true;
+      for (const t of seg.toks) result.push(t);
+      if (i < lvl.length) result.push(lvl[i]);
+      segStart = i + 1;
+    }
+  }
+
+  let text = '';
+  /** @type {any[]} */
+  const solid = [];
+  for (const t of result) {
+    text += t.text;
+    if (t.type !== 'ws') solid.push(t);
+  }
+  const single = solid.length === 1 && solid[0].type === 'val' ? solid[0] : null;
+  return { text, applied, single };
+}
+
+/**
+ * Evaluate SassScript arithmetic over the substituted parts of a value. When nothing arithmetic
+ * is found the original text is returned untouched (byte-identical to plain substitution).
+ * @param {Array<{ k: string, t: string }>} parts
+ * @param {{ mode: string, slashSep: boolean }} arith
+ * @param {string} filename
+ * @returns {string}
+ */
+function applyArithmetic(parts, arith, filename) {
+  let text = '';
+  let candidate = false;
+  for (const p of parts) {
+    text += p.t;
+    if (!candidate && p.k === 'lit' && ARITH_CANDIDATE_RE.test(p.t)) candidate = true;
+  }
+  if (!candidate || arith.mode === 'none') return text;
+  const items = tokenizeArithParts(parts);
+  if (!items) return text;
+  const res = evalArithLevel(items, {
+    mode: arith.mode,
+    divAllowed: arith.mode === 'expr',
+    slashSep: Boolean(arith.slashSep),
+    filename,
+  });
+  return res.applied ? res.text : text;
+}
+
+/**
+ * Evaluate one call-argument / assignment expression (boolean expression or plain value).
+ * @param {string} expr
+ * @param {any} scope
+ * @param {string} filename
+ * @param {any} ctx
+ * @param {number} depth
+ */
+function evalArgExpr(expr, scope, filename, ctx, depth) {
+  return (
+    hasBooleanOp(expr)
+      ? evalSassExpr(expr, scope, filename, ctx, depth)
+      : evalValue(expr, scope, filename, ctx, depth)
+  ).trim();
+}
+
+/**
+ * Split an evaluated Sass list (`a, b`, `(a, b)`, `a b c`) into its items.
+ * @param {string} raw
+ * @returns {string[]}
+ */
+function splitSassList(raw) {
+  const unwrapped = stripOuterParens(String(raw).trim());
+  if (!unwrapped) return [];
+  const commaParts = splitTopLevel(unwrapped, ',');
+  if (commaParts.length > 1) return commaParts.map((s) => s.trim()).filter(Boolean);
+  if (indexOfTopLevel(unwrapped, ':') !== -1) return [unwrapped];
+  return splitTopLevelWhitespace(unwrapped);
+}
+
+/**
+ * Evaluate parsed call arguments into positional + keyword values, expanding a trailing
+ * `$list...` rest-spread into individual positional arguments.
+ * @param {Array<{ name: string | null, expr: string }>} args
+ * @param {any} scope
+ * @param {string} filename
+ * @param {any} ctx
+ * @param {number} depth
+ * @returns {{ positional: string[], named: Map<string, string> }}
+ */
+function evalCallArgList(args, scope, filename, ctx, depth) {
+  /** @type {string[]} */
+  const positional = [];
+  /** @type {Map<string, string>} */
+  const named = new Map();
+  for (const arg of args) {
+    if (!arg.name && arg.expr.endsWith('...')) {
+      const spread = evalArgExpr(arg.expr.slice(0, -3).trim(), scope, filename, ctx, depth);
+      const asMap = tryParseSassMap(spread);
+      if (asMap.ok && asMap.entries.length > 0) {
+        throw scssEvalError(
+          `Unsupported SCSS feature: spreading a map into keyword arguments ("${arg.expr}")`,
+          filename,
+          'pass the keyword arguments explicitly instead',
+        );
+      }
+      for (const item of splitSassList(spread)) positional.push(item);
+      continue;
+    }
+    const evaluated = evalArgExpr(arg.expr, scope, filename, ctx, depth);
+    if (arg.name) named.set(arg.name, evaluated);
+    else positional.push(evaluated);
+  }
+  return { positional, named };
+}
+
+/**
+ * Evaluate and bind the arguments of a global built-in function by parameter name.
+ * @param {string} fnName
+ * @param {string[]} paramNames
+ * @param {string} argsRaw
+ * @param {any} scope
+ * @param {string} filename
+ * @param {any} ctx
+ * @param {number} depth
+ * @returns {string[]}
+ */
+function bindBuiltinArgs(fnName, paramNames, argsRaw, scope, filename, ctx, depth) {
+  const { positional, named } = evalCallArgList(parseCallArgs(argsRaw), scope, filename, ctx, depth);
+  if (positional.length > paramNames.length) {
+    throw scssEvalError(
+      `Too many arguments for ${fnName}(): expected at most ${paramNames.length}, got ${positional.length}`,
+      filename,
+    );
+  }
+  for (const key of named.keys()) {
+    if (!paramNames.includes(key)) {
+      throw scssEvalError(`No argument named "$${key}" for ${fnName}()`, filename);
+    }
+  }
+  return paramNames.map((p, i) => {
+    const v = i < positional.length ? positional[i] : named.get(p);
+    if (v === undefined) {
+      throw scssEvalError(`${fnName}(): missing required argument "$${p}"`, filename);
+    }
+    return v;
+  });
+}
+
+/**
+ * @param {string} fnName
+ * @param {string} raw
+ * @param {string} filename
+ */
+function requireBuiltinNumber(fnName, raw, filename) {
+  const n = parseArithNumberOrQuotient(raw);
+  if (!n) {
+    throw scssEvalError(`${fnName}(): expected a number, got "${raw}"`, filename);
+  }
+  return n;
+}
+
+/**
+ * Sass global built-in functions implemented by this compiler. Each returns the resulting value
+ * text, or `null` to leave the call in the output as a plain CSS function (`round()`, `abs()`,
+ * CSS `if()`).
+ * @type {Map<string, (argsRaw: string, scope: any, filename: string, ctx: any, depth: number) => string | null>}
+ */
+const GLOBAL_SASS_BUILTINS = new Map();
+
+GLOBAL_SASS_BUILTINS.set('if', (argsRaw, scope, filename, ctx, depth) => {
+  const args = parseCallArgs(argsRaw);
+  // CSS `if(style(--x: 1): a; else: b)` uses `;` / `:` clauses, never three comma arguments
+  if (args.length !== 3 || indexOfTopLevel(argsRaw, ';') !== -1) return null;
+  const names = ['condition', 'if-true', 'if-false'];
+  /** @type {Array<string | undefined>} */
+  const exprs = [undefined, undefined, undefined];
+  let pos = 0;
+  for (const arg of args) {
+    if (arg.name) {
+      const at = names.indexOf(arg.name);
+      if (at === -1) return null;
+      exprs[at] = arg.expr;
+    } else {
+      exprs[pos++] = arg.expr;
+    }
+  }
+  if (exprs.some((e) => e === undefined)) return null;
+  const cond = evalBoolExpr(/** @type {string} */ (exprs[0]), scope, filename, ctx, depth);
+  return evalArgExpr(/** @type {string} */ (cond ? exprs[1] : exprs[2]), scope, filename, ctx, depth);
+});
+
+GLOBAL_SASS_BUILTINS.set('nth', (argsRaw, scope, filename, ctx, depth) => {
+  const [list, nRaw] = bindBuiltinArgs('nth', ['list', 'n'], argsRaw, scope, filename, ctx, depth);
+  const items = splitSassList(list);
+  const n = requireBuiltinNumber('nth', nRaw, filename);
+  if (!Number.isInteger(n.num) || n.num === 0 || Math.abs(n.num) > items.length) {
+    throw scssEvalError(
+      `nth(): invalid index ${nRaw} for a list with ${items.length} element(s)`,
+      filename,
+    );
+  }
+  return items[n.num > 0 ? n.num - 1 : items.length + n.num];
+});
+
+GLOBAL_SASS_BUILTINS.set('length', (argsRaw, scope, filename, ctx, depth) => {
+  const [list] = bindBuiltinArgs('length', ['list'], argsRaw, scope, filename, ctx, depth);
+  const asMap = tryParseSassMap(list);
+  if (asMap.ok) return String(asMap.entries.length);
+  return String(splitSassList(list).length);
+});
+
+GLOBAL_SASS_BUILTINS.set('percentage', (argsRaw, scope, filename, ctx, depth) => {
+  const [raw] = bindBuiltinArgs('percentage', ['number'], argsRaw, scope, filename, ctx, depth);
+  const n = requireBuiltinNumber('percentage', raw, filename);
+  if (n.unit) {
+    throw scssEvalError(`percentage(): expected a unitless number, got "${raw}"`, filename);
+  }
+  return `${formatSassNumber(n.num * 100)}%`;
+});
+
+for (const [name, fn, cssToo] of /** @type {Array<[string, (n: number) => number, boolean]>} */ ([
+  ['round', (n) => Math.sign(n) * Math.round(Math.abs(n)), true],
+  ['abs', (n) => Math.abs(n), true],
+  ['ceil', (n) => Math.ceil(n), false],
+  ['floor', (n) => Math.floor(n), false],
+])) {
+  GLOBAL_SASS_BUILTINS.set(name, (argsRaw, scope, filename, ctx, depth) => {
+    // `round()` / `abs()` are also CSS math functions: only fold a single plain number
+    if (cssToo && parseCallArgs(argsRaw).length !== 1) return null;
+    const [raw] = bindBuiltinArgs(name, ['number'], argsRaw, scope, filename, ctx, depth);
+    const n = parseArithNumberOrQuotient(raw);
+    if (!n) {
+      if (cssToo) return null;
+      throw scssEvalError(`${name}(): expected a number, got "${raw}"`, filename);
+    }
+    return `${formatSassNumber(fn(n.num))}${n.unit}`;
+  });
+}
+
+GLOBAL_SASS_BUILTINS.set('unit', (argsRaw, scope, filename, ctx, depth) => {
+  const [raw] = bindBuiltinArgs('unit', ['number'], argsRaw, scope, filename, ctx, depth);
+  return `"${requireBuiltinNumber('unit', raw, filename).unit}"`;
+});
+
+GLOBAL_SASS_BUILTINS.set('unitless', (argsRaw, scope, filename, ctx, depth) => {
+  const [raw] = bindBuiltinArgs('unitless', ['number'], argsRaw, scope, filename, ctx, depth);
+  return requireBuiltinNumber('unitless', raw, filename).unit ? 'false' : 'true';
+});
+
+GLOBAL_SASS_BUILTINS.set('quote', (argsRaw, scope, filename, ctx, depth) => {
+  const [raw] = bindBuiltinArgs('quote', ['string'], argsRaw, scope, filename, ctx, depth);
+  if (isSingleQuotedString(raw)) return raw;
+  return `"${raw.replace(/["\\]/g, '\\$&')}"`;
+});
+
+GLOBAL_SASS_BUILTINS.set('unquote', (argsRaw, scope, filename, ctx, depth) => {
+  const [raw] = bindBuiltinArgs('unquote', ['string'], argsRaw, scope, filename, ctx, depth);
+  return unquote(raw);
+});
+
+GLOBAL_SASS_BUILTINS.set('str-length', (argsRaw, scope, filename, ctx, depth) => {
+  const [raw] = bindBuiltinArgs('str-length', ['string'], argsRaw, scope, filename, ctx, depth);
+  return String(Array.from(unquote(raw)).length);
+});
+
+for (const [name, fn] of /** @type {Array<[string, (s: string) => string]>} */ ([
+  ['to-upper-case', (s) => s.toUpperCase()],
+  ['to-lower-case', (s) => s.toLowerCase()],
+])) {
+  GLOBAL_SASS_BUILTINS.set(name, (argsRaw, scope, filename, ctx, depth) => {
+    const [raw] = bindBuiltinArgs(name, ['string'], argsRaw, scope, filename, ctx, depth);
+    if (isSingleQuotedString(raw)) return `${raw[0]}${fn(raw.slice(1, -1))}${raw[0]}`;
+    return fn(raw);
+  });
+}
+
+/**
+ * Resolve an unqualified call `name(...)` that is not a user-defined `@function` against the
+ * Sass global built-ins. Returns the evaluated value and the index after `)`, or `null` when the
+ * call is a plain CSS function that must pass through. Throws for Sass-only built-ins that this
+ * compiler does not implement.
+ * @param {string} fnName
+ * @param {string} raw
+ * @param {number} openParenIdx
+ * @param {number} len
+ * @param {any} scope
+ * @param {string} filename
+ * @param {any} ctx
+ * @param {number} depth
+ * @returns {{ value: string, next: number } | null}
+ */
+function callGlobalSassBuiltin(fnName, raw, openParenIdx, len, scope, filename, ctx, depth) {
+  const name = canonName(fnName);
+  const impl = GLOBAL_SASS_BUILTINS.get(name);
+  const legacyMapFn = LEGACY_MAP_FUNCTIONS.get(name);
+  const unsupported = UNSUPPORTED_SASS_FUNCTIONS.has(name);
+  if (!impl && !legacyMapFn && !unsupported && name !== 'saturate') return null;
+  if (!ctx) return null;
+
+  const closeParenIdx = findMatchingParen(raw, openParenIdx, len, filename);
+  const argsRaw = raw.slice(openParenIdx + 1, closeParenIdx);
+
+  if (unsupported || (name === 'saturate' && splitTopLevel(argsRaw, ',').length > 1)) {
+    throw scssEvalError(
+      `Unsupported Sass built-in function "${fnName}()"`,
+      filename,
+      'not implemented by the Nulweld SCSS compiler; use CSS color-mix() / calc() / custom properties or a precomputed value instead',
+    );
+  }
+  if (name === 'saturate') return null;
+
+  if (legacyMapFn) {
+    const mapModule = BUILTIN_SASS_MODULES.get('sass:map');
+    const fnDef = mapModule ? mapModule.functions.get(legacyMapFn) : null;
+    if (!fnDef) return null;
+    return {
+      value: ctx.invokeFunction(fnDef, parseCallArgs(argsRaw), scope, filename, depth + 1),
+      next: closeParenIdx + 1,
+    };
+  }
+
+  const value = /** @type {NonNullable<typeof impl>} */ (impl)(argsRaw, scope, filename, ctx, depth + 1);
+  if (value === null) return null;
+  return { value, next: closeParenIdx + 1 };
+}
+
 /**
  * Determine Sass truthiness of an evaluated value string.
  * Only unquoted `false`, `null`, or empty evaluation are falsy; quoted `"false"`, `0`, `""`, and `()` are truthy.
@@ -2577,6 +4142,10 @@ function hasTopLevelInterpolation(s) {
   let paren = 0;
   while (i < s.length) {
     const ch = s[i];
+    if (isUrlStart(s, i)) {
+      i = scanUrlEnd(s, i, s.length);
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(s, i, s.length);
       continue;
@@ -2696,7 +4265,7 @@ function evalSassExprDetailed(expr, scope, filename, ctx = null, depth = 0) {
 
   // 6. Leaf expression
   return {
-    value: evalValue(s, scope, filename, ctx, depth).trim(),
+    value: evalValue(s, scope, filename, ctx, depth, ARITH_EXPR).trim(),
     fromInterp: hasTopLevelInterpolation(s),
   };
 }
@@ -2741,6 +4310,10 @@ function splitKeywordOp(s, kw) {
 
   while (i < s.length) {
     const ch = s[i];
+    if (interp === 0 && isUrlStart(s, i)) {
+      i = scanUrlEnd(s, i, s.length);
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(s, i, s.length);
       continue;
@@ -2797,6 +4370,10 @@ function findLastTopLevelOp(s, ops) {
 
   while (i < s.length) {
     const ch = s[i];
+    if (interp === 0 && isUrlStart(s, i)) {
+      i = scanUrlEnd(s, i, s.length);
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i = scanQuotedStringEnd(s, i, s.length);
       continue;
@@ -2865,6 +4442,11 @@ function replaceAmpersand(child, parent) {
   let i = 0;
   while (i < child.length) {
     const ch = child[i];
+    if (ch === '\\' && i + 1 < child.length) {
+      out += ch + child[i + 1];
+      i += 2;
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       const endStr = scanQuotedStringEnd(child, i, child.length);
       out += child.slice(i, endStr);
@@ -3224,25 +4806,147 @@ function resolvePartialPath(specifier, fromFile, rootDir, resolveOpts = {}) {
 }
 
 /**
+ * Parse a single comma-free CSS `@media` query branch into `{ modifier, type, features, hasTopLevelOr }`.
+ * Distinguishes Media Queries Level 3 `not <type>` / `only <type>` from Level 4 `not (<feature>)`.
+ * @param {string} raw
+ */
+function parseMediaQueryBranch(raw) {
+  const trimmed = raw.trim();
+  const hasTopLevelOr = splitKeywordOp(trimmed, 'or').length > 1;
+  if (hasTopLevelOr) {
+    return { modifier: '', type: '', features: [trimmed], unmergeable: true };
+  }
+  const andParts = splitKeywordOp(trimmed, 'and').filter(Boolean);
+  if (andParts.length === 0) {
+    return { modifier: '', type: '', features: [], unmergeable: true };
+  }
+  const first = andParts[0];
+  let modifier = '';
+  let type = '';
+  /** @type {string[]} */
+  let features = [];
+
+  // `not <media-type>` or `only <media-type>` (NOT `not (...)`, which is a Level 4 feature negation)
+  const modTypeMatch = /^(not|only)\s+([a-zA-Z_-][a-zA-Z0-9_-]*)$/i.exec(first);
+  if (modTypeMatch) {
+    modifier = modTypeMatch[1].toLowerCase();
+    type = modTypeMatch[2].toLowerCase();
+    features = andParts.slice(1);
+  } else if (/^[a-zA-Z_-][a-zA-Z0-9_-]*$/.test(first) && first.toLowerCase() !== 'not' && first.toLowerCase() !== 'only') {
+    type = first.toLowerCase();
+    features = andParts.slice(1);
+  } else {
+    features = andParts;
+  }
+
+  if (features.some((f) => /^not(?:\s|\()/i.test(f))) {
+    return { modifier: '', type: '', features: [trimmed], unmergeable: true };
+  }
+
+  return { modifier, type, features, unmergeable: false };
+}
+
+/**
+ * Intersect two single CSS `@media` query branches per CSS Media Queries & Dart Sass semantics:
+ * - Preserves valid CSS ordering (media type always precedes `and (features)`).
+ * - Simplifies `screen` ∩ `screen` -> `screen`, `screen` ∩ `all` -> `screen`, `screen` ∩ `only screen` -> `only screen`.
+ * - Drops disjoint media types (`screen` ∩ `print` -> `empty`, `not screen` ∩ `screen` -> `empty`).
+ * - Resolves `not print` ∩ `screen and (min-width: 600px)` -> `screen and (min-width: 600px)`.
+ * - Marks semantically unmergeable negated queries (`not print` ∩ `(min-width: 600px)`) as `unmergeable`
+ *   so they stay cleanly nested (`@media not print { @media (min-width: 600px) { ... } }`) instead of
+ *   producing semantically inverted `@media not print and (min-width: 600px)`.
+ * @param {string} outerRaw
+ * @param {string} innerRaw
+ * @returns {{ kind: 'merged', query: string } | { kind: 'empty' } | { kind: 'unmergeable' }}
+ */
+function intersectMediaQueryBranches(outerRaw, innerRaw) {
+  const a = parseMediaQueryBranch(outerRaw);
+  const b = parseMediaQueryBranch(innerRaw);
+  if (a.unmergeable || b.unmergeable) return { kind: 'unmergeable' };
+
+  const aNot = a.modifier === 'not';
+  const bNot = b.modifier === 'not';
+
+  if (aNot && bNot) {
+    if (a.type === b.type && a.features.length === 0 && b.features.length === 0) {
+      return { kind: 'merged', query: `not ${a.type}` };
+    }
+    return { kind: 'unmergeable' };
+  }
+
+  if (aNot || bNot) {
+    const neg = aNot ? a : b;
+    const pos = aNot ? b : a;
+    if (neg.features.length > 0) return { kind: 'unmergeable' };
+    if (neg.type === 'all') return { kind: 'empty' };
+    if (pos.type && pos.type !== 'all') {
+      if (neg.type === pos.type) return { kind: 'empty' };
+      const head = [pos.modifier, pos.type].filter(Boolean).join(' ');
+      const parts = [head, ...pos.features].filter(Boolean);
+      return { kind: 'merged', query: parts.join(' and ') };
+    }
+    return { kind: 'unmergeable' };
+  }
+
+  const aConcrete = Boolean(a.type) && a.type !== 'all';
+  const bConcrete = Boolean(b.type) && b.type !== 'all';
+  let outType = '';
+  let outMod = '';
+
+  if (aConcrete && bConcrete) {
+    if (a.type !== b.type) return { kind: 'empty' };
+    outType = a.type;
+    outMod = a.modifier === 'only' || b.modifier === 'only' ? 'only' : '';
+  } else if (aConcrete) {
+    outType = a.type;
+    outMod = a.modifier === 'only' || b.modifier === 'only' ? 'only' : '';
+  } else if (bConcrete) {
+    outType = b.type;
+    outMod = a.modifier === 'only' || b.modifier === 'only' ? 'only' : '';
+  } else {
+    outType = a.type === 'all' || b.type === 'all' ? 'all' : '';
+    outMod = outType && (a.modifier === 'only' || b.modifier === 'only') ? 'only' : '';
+  }
+
+  const head = [outMod, outType].filter(Boolean).join(' ');
+  const parts = [head, ...a.features, ...b.features].filter(Boolean);
+  return { kind: 'merged', query: parts.join(' and ') };
+}
+
+/**
  * Combine an enclosing `atStack` with a new bubbling at-rule (`@media`, `@supports`,
  * `@container`, `@layer`, `@starting-style`, `@scope`). Merges nested `@media`
- * comma-separated query lists via Cartesian product with `and`.
- * @param {Array<{ name: string, params: string }>} atStack
+ * comma-separated query lists via proper CSS Media Query intersection.
+ * @param {Array<{ name: string, params: string, unreachable?: boolean }>} atStack
  * @param {string} name
  * @param {string} params
  */
 function pushAtRule(atStack, name, params) {
   if (name === 'media' && atStack.length > 0) {
     const last = atStack[atStack.length - 1];
+    if (last.unreachable) {
+      return [...atStack];
+    }
     if (last.name === 'media') {
-      const outerParts = splitTopLevel(last.params, ',').map((p) => p.trim()).filter(Boolean);
-      const innerParts = splitTopLevel(params, ',').map((p) => p.trim()).filter(Boolean);
+      const rawOuter = splitTopLevel(last.params, ',').map((p) => p.trim()).filter(Boolean);
+      const rawInner = splitTopLevel(params, ',').map((p) => p.trim()).filter(Boolean);
+      const outerParts = rawOuter.length > 0 ? rawOuter : ['all'];
+      const innerParts = rawInner.length > 0 ? rawInner : ['all'];
       /** @type {string[]} */
       const combined = [];
       for (const o of outerParts) {
         for (const inn of innerParts) {
-          combined.push(`${o} and ${inn}`);
+          const res = intersectMediaQueryBranches(o, inn);
+          if (res.kind === 'unmergeable') {
+            return [...atStack, { name, params }];
+          }
+          if (res.kind === 'merged' && res.query) {
+            combined.push(res.query);
+          }
         }
+      }
+      if (combined.length === 0) {
+        return [...atStack.slice(0, -1), { name: 'media', params: '', unreachable: true }];
       }
       return [
         ...atStack.slice(0, -1),
@@ -3357,6 +5061,67 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
   const activeFileKeys = [normalizePathKey(realEntry)];
   /** @type {Array<{ nodes: any[], scope: any, filename: string } | null>} */
   const contentStack = [];
+  /** Comment-stripped source per parsed file, used to locate eval-time errors (`file:line:col`). */
+  /** @type {Map<string, string>} */
+  const fileSources = new Map();
+  const MAX_WHILE_ITERATIONS = 1000;
+
+  /**
+   * Attach the failing statement's `file:line:col` to an eval-time compile error raised via
+   * `scssEvalError` (innermost statement wins).
+   * @param {any} err
+   * @param {any} node
+   * @param {string} file
+   */
+  function locateEvalError(err, node, file) {
+    if (err && err.scssPending && node && typeof node.pos === 'number') {
+      const src = fileSources.get(file);
+      if (src !== undefined) {
+        const { line, col } = getLineCol(src, node.pos);
+        const { msg, hint } = err.scssPending;
+        err.message = `${msg} in ${file}:${line}:${col}${hint ? ` (${hint})` : ''}`;
+        attachErrorLocation(err, file, line, col);
+        delete err.scssPending;
+      }
+    }
+    return err;
+  }
+
+  /**
+   * Handle `@debug` / `@warn`: print to stderr, never emit CSS.
+   * @param {any} node
+   * @param {any} scope
+   * @param {string} curFile
+   * @param {number} depth
+   */
+  function emitScssLog(node, scope, curFile, depth) {
+    const msg = node.expr ? unquote(evalArgExpr(node.expr, scope, curFile, evalCtx, depth)) : '';
+    console.warn(`[scss] @${node.level}: ${msg} (${curFile}:${node.line}:${node.col})`);
+  }
+
+  /**
+   * Run a `@while` loop, invoking `runBody(iterScope)` per iteration until the condition is falsy
+   * or `runBody` returns a non-`undefined` value (early `@return`).
+   * @param {any} node
+   * @param {any} scope
+   * @param {string} curFile
+   * @param {number} depth
+   * @param {(iterScope: any) => any} runBody
+   */
+  function iterateWhileNode(node, scope, curFile, depth, runBody) {
+    let count = 0;
+    while (evalCondition(node.cond, scope, curFile, evalCtx, depth)) {
+      if (++count > MAX_WHILE_ITERATIONS) {
+        throw scssEvalError(
+          `SCSS @while loop exceeded ${MAX_WHILE_ITERATIONS} iterations (condition "${node.cond}" never became false)`,
+          curFile,
+        );
+      }
+      const early = runBody(createScope(scope, null, true));
+      if (early !== undefined) return early;
+    }
+    return undefined;
+  }
 
   /** @type {{ maxDepth: number, invokeFunction: (fnDef: any, parsedArgs: Array<{ name: string | null, expr: string }>, callerScope: any, curFile: string, depth: number) => string }} */
   const evalCtx = {
@@ -3366,22 +5131,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
         throw new Error(`SCSS maximum recursion depth (${maxDepth}) exceeded in "${curFile}"`);
       }
       if (fnDef.builtin) {
-        /** @type {string[]} */
-        const positional = [];
-        /** @type {Map<string, string>} */
-        const named = new Map();
-        for (const arg of parsedArgs) {
-          const evaluated = (
-            hasBooleanOp(arg.expr)
-              ? evalSassExpr(arg.expr, callerScope, curFile, evalCtx, depth)
-              : evalValue(arg.expr, callerScope, curFile, evalCtx, depth)
-          ).trim();
-          if (arg.name) {
-            named.set(arg.name, evaluated);
-          } else {
-            positional.push(evaluated);
-          }
-        }
+        const { positional, named } = evalCallArgList(parsedArgs, callerScope, curFile, evalCtx, depth);
         return String(fnDef.invoke({ positional, named, filename: curFile, maxDepth, depth }));
       }
 
@@ -3486,20 +5236,20 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
    */
   function bindCallableScope(callable, args, callerScope, curFile, depth, kind) {
     const callScope = createScope(callable.defScope, callable.defScope.root);
-    /** @type {string[]} */
-    const positional = [];
-    /** @type {Map<string, string>} */
-    const named = new Map();
-    for (const arg of args) {
-      const evaluated = (
-        hasBooleanOp(arg.expr)
-          ? evalSassExpr(arg.expr, callerScope, curFile, evalCtx, depth)
-          : evalValue(arg.expr, callerScope, curFile, evalCtx, depth)
-      ).trim();
-      if (arg.name) {
-        named.set(arg.name, evaluated);
-      } else {
-        positional.push(evaluated);
+    const { positional, named } = evalCallArgList(args, callerScope, curFile, evalCtx, depth);
+
+    const hasRestParam = callable.params.some((/** @type {any} */ p) => p.isRest);
+    if (!hasRestParam) {
+      if (positional.length > callable.params.length) {
+        throw scssEvalError(
+          `Too many arguments for ${kind} "${callable.name}": expected at most ${callable.params.length}, got ${positional.length}`,
+          curFile,
+        );
+      }
+      for (const key of named.keys()) {
+        if (!callable.params.some((/** @type {any} */ p) => p.name === key)) {
+          throw scssEvalError(`No argument named "$${key}" for ${kind} "${callable.name}"`, curFile);
+        }
       }
     }
 
@@ -3591,12 +5341,44 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
    * @returns {{ returned: boolean, value: string }}
    */
   function evalFunctionBody(nodes, scope, curFile, depth) {
+    const tracker = { node: null };
+    try {
+      return evalFunctionBodyStatements(nodes, scope, curFile, depth, tracker);
+    } catch (err) {
+      throw locateEvalError(err, tracker.node, curFile);
+    }
+  }
+
+  /**
+   * @param {any[]} nodes
+   * @param {any} scope
+   * @param {string} curFile
+   * @param {number} depth
+   * @param {{ node: any }} tracker
+   * @returns {{ returned: boolean, value: string }}
+   */
+  function evalFunctionBodyStatements(nodes, scope, curFile, depth, tracker) {
     if (depth > maxDepth) {
       throw new Error(`SCSS maximum recursion depth (${maxDepth}) exceeded in "${curFile}"`);
     }
 
     for (const node of nodes) {
+      tracker.node = node;
       switch (node.type) {
+        case 'log': {
+          emitScssLog(node, scope, curFile, depth);
+          break;
+        }
+
+        case 'while': {
+          const res = iterateWhileNode(node, scope, curFile, depth, (iterScope) => {
+            const iterRes = evalFunctionBody(node.body, iterScope, curFile, depth + 1);
+            return iterRes.returned ? iterRes : undefined;
+          });
+          if (res && res.returned) return res;
+          break;
+        }
+
         case 'var': {
           assignVar(node, scope, curFile, depth);
           break;
@@ -3618,7 +5400,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
           const val = (
             hasBooleanOp(node.expr)
               ? evalSassExpr(node.expr, scope, curFile, evalCtx, depth)
-              : evalValue(node.expr, scope, curFile, evalCtx, depth)
+              : evalValue(node.expr, scope, curFile, evalCtx, depth, ARITH_EXPR)
           ).trim();
           return { returned: true, value: val };
         }
@@ -3657,8 +5439,8 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
         }
 
         case 'for': {
-          const startNum = parseInt(evalValue(node.fromExpr, scope, curFile, evalCtx, depth).trim(), 10);
-          const endNum = parseInt(evalValue(node.toExpr, scope, curFile, evalCtx, depth).trim(), 10);
+          const startNum = parseInt(evalValue(node.fromExpr, scope, curFile, evalCtx, depth, ARITH_EXPR).trim(), 10);
+          const endNum = parseInt(evalValue(node.toExpr, scope, curFile, evalCtx, depth, ARITH_EXPR).trim(), 10);
           if (Number.isNaN(startNum) || Number.isNaN(endNum)) {
             throw new Error(`Invalid @for bounds in "${curFile}"`);
           }
@@ -3702,6 +5484,25 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
    * @param {any} [inheritedRule]
    */
   function evalNodes(nodes, scope, selectors, atStack, curFile, depth, inheritedRule = null) {
+    const tracker = { node: null };
+    try {
+      evalNodeStatements(nodes, scope, selectors, atStack, curFile, depth, inheritedRule, tracker);
+    } catch (err) {
+      throw locateEvalError(err, tracker.node, curFile);
+    }
+  }
+
+  /**
+   * @param {any[]} nodes
+   * @param {any} scope
+   * @param {string[]} selectors
+   * @param {Array<{ name: string, params: string }>} atStack
+   * @param {string} curFile
+   * @param {number} depth
+   * @param {any} inheritedRule
+   * @param {{ node: any }} tracker
+   */
+  function evalNodeStatements(nodes, scope, selectors, atStack, curFile, depth, inheritedRule, tracker) {
     if (depth > maxDepth) {
       throw new Error(`SCSS maximum recursion depth (${maxDepth}) exceeded in "${curFile}"`);
     }
@@ -3718,7 +5519,20 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
     }
 
     for (const node of nodes) {
+      tracker.node = node;
       switch (node.type) {
+        case 'log': {
+          emitScssLog(node, scope, curFile, depth);
+          break;
+        }
+
+        case 'while': {
+          iterateWhileNode(node, scope, curFile, depth, (iterScope) => {
+            evalNodes(node.body, iterScope, selectors, atStack, curFile, depth + 1, ownRule);
+          });
+          break;
+        }
+
         case 'use': {
           // Built-in Sass modules (e.g. `@use 'sass:map';`)
           if (node.specifier.startsWith('sass:')) {
@@ -3753,6 +5567,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
           if (!modExports) {
             const partialSource = fs.readFileSync(targetFile, 'utf8');
             const cleaned = stripComments(partialSource, targetFile);
+            fileSources.set(targetFile, cleaned);
             const ast = parseBlock(cleaned, 0, cleaned.length, targetFile);
             const modScope = createScope(null);
             activeFiles.push(targetFile);
@@ -3801,6 +5616,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
             }
             const partialSource = fs.readFileSync(targetFile, 'utf8');
             const cleaned = stripComments(partialSource, targetFile);
+            fileSources.set(targetFile, cleaned);
             const ast = parseBlock(cleaned, 0, cleaned.length, targetFile);
             activeFiles.push(targetFile);
             activeFileKeys.push(targetKey);
@@ -3924,8 +5740,8 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
         }
 
         case 'for': {
-          const startNum = parseInt(evalValue(node.fromExpr, scope, curFile, evalCtx, depth).trim(), 10);
-          const endNum = parseInt(evalValue(node.toExpr, scope, curFile, evalCtx, depth).trim(), 10);
+          const startNum = parseInt(evalValue(node.fromExpr, scope, curFile, evalCtx, depth, ARITH_EXPR).trim(), 10);
+          const endNum = parseInt(evalValue(node.toExpr, scope, curFile, evalCtx, depth, ARITH_EXPR).trim(), 10);
           if (Number.isNaN(startNum) || Number.isNaN(endNum)) {
             throw new Error(`Invalid @for bounds in "${curFile}"`);
           }
@@ -3950,7 +5766,14 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
           // interpolations, preserving bare `$tokens` like `--currency: $USD` verbatim.
           const evaluatedVal = isCustomProp
             ? evalInterpolations(node.value, scope, curFile, evalCtx, depth)
-            : evalValue(node.value, scope, curFile, evalCtx, depth);
+            : evalValue(
+                node.value,
+                scope,
+                curFile,
+                evalCtx,
+                depth,
+                ARITH_SLASH_SEPARATOR_PROPS.has(prop.toLowerCase()) ? ARITH_DECL_SLASH : ARITH_DECL,
+              );
           const normalized = evaluatedVal.replace(/\s*\r?\n\s*/g, ' ').trim();
           if (!isCustomProp && (normalized === '' || classifySassScalar(normalized).kind === 'null')) {
             break;
@@ -3977,7 +5800,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
         }
 
         case 'at-block': {
-          const params = evalValue(node.params, scope, curFile, evalCtx, depth).trim();
+          const params = evalValue(node.params, scope, curFile, evalCtx, depth, ARITH_PARAMS).trim();
           const nextAtStack = pushAtRule(atStack, node.name, params);
           const childScope = createScope(scope);
           evalNodes(node.body, childScope, selectors, nextAtStack, curFile, depth + 1, null);
@@ -3985,7 +5808,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
         }
 
         case 'preserved-at-block': {
-          const params = evalValue(node.params, scope, curFile, evalCtx, depth).trim();
+          const params = evalValue(node.params, scope, curFile, evalCtx, depth, ARITH_PARAMS).trim();
           const bodyEvaluated = evalPreservedAtBody(node, scope, curFile, depth + 1);
           const header = params ? `@${node.name} ${params}` : `@${node.name}`;
           output.push({
@@ -3997,7 +5820,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
         }
 
         case 'at-stmt': {
-          const params = evalValue(node.params, scope, curFile, evalCtx, depth).trim();
+          const params = evalValue(node.params, scope, curFile, evalCtx, depth, ARITH_PARAMS).trim();
           output.push({
             atStack: [...atStack],
             kind: 'raw',
@@ -4036,17 +5859,52 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
      * @param {number} curDepth
      */
     function evalPreservedNodes(nodes, curScope, file, indent, curDepth) {
+      const tracker = { node: null };
+      try {
+        evalPreservedStatements(nodes, curScope, file, indent, curDepth, tracker);
+      } catch (err) {
+        throw locateEvalError(err, tracker.node, file);
+      }
+    }
+
+    /**
+     * @param {any[]} nodes
+     * @param {any} curScope
+     * @param {string} file
+     * @param {string} indent
+     * @param {number} curDepth
+     * @param {{ node: any }} tracker
+     */
+    function evalPreservedStatements(nodes, curScope, file, indent, curDepth, tracker) {
       if (curDepth > maxDepth) {
         throw new Error(`SCSS maximum recursion depth (${maxDepth}) exceeded in "${file}"`);
       }
       for (const n of nodes) {
+        tracker.node = n;
         switch (n.type) {
+          case 'log': {
+            emitScssLog(n, curScope, file, curDepth);
+            break;
+          }
+          case 'while': {
+            iterateWhileNode(n, curScope, file, curDepth, (iterScope) => {
+              evalPreservedNodes(n.body, iterScope, file, indent, curDepth + 1);
+            });
+            break;
+          }
           case 'decl': {
             const p = evalInterpolations(n.prop, curScope, file, evalCtx, curDepth).trim();
             const isCustomProp = p.startsWith('--');
             const evaluatedVal = isCustomProp
               ? evalInterpolations(n.value, curScope, file, evalCtx, curDepth)
-              : evalValue(n.value, curScope, file, evalCtx, curDepth);
+              : evalValue(
+                  n.value,
+                  curScope,
+                  file,
+                  evalCtx,
+                  curDepth,
+                  ARITH_SLASH_SEPARATOR_PROPS.has(p.toLowerCase()) ? ARITH_DECL_SLASH : ARITH_DECL,
+                );
             const normalized = evaluatedVal.replace(/\s*\r?\n\s*/g, ' ').trim();
             if (!isCustomProp && (normalized === '' || classifySassScalar(normalized).kind === 'null')) {
               break;
@@ -4108,8 +5966,8 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
             break;
           }
           case 'for': {
-            const startNum = parseInt(evalValue(n.fromExpr, curScope, file, evalCtx, curDepth).trim(), 10);
-            const endNum = parseInt(evalValue(n.toExpr, curScope, file, evalCtx, curDepth).trim(), 10);
+            const startNum = parseInt(evalValue(n.fromExpr, curScope, file, evalCtx, curDepth, ARITH_EXPR).trim(), 10);
+            const endNum = parseInt(evalValue(n.toExpr, curScope, file, evalCtx, curDepth, ARITH_EXPR).trim(), 10);
             if (Number.isNaN(startNum) || Number.isNaN(endNum)) {
               throw new Error(`Invalid @for bounds in "${file}"`);
             }
@@ -4167,12 +6025,12 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
             break;
           }
           case 'at-stmt': {
-            const p = evalValue(n.params, curScope, file, evalCtx, curDepth).trim();
+            const p = evalValue(n.params, curScope, file, evalCtx, curDepth, ARITH_PARAMS).trim();
             lines.push(p ? `${indent}@${n.name} ${p};` : `${indent}@${n.name};`);
             break;
           }
           case 'at-block': {
-            const p = evalValue(n.params, curScope, file, evalCtx, curDepth).trim();
+            const p = evalValue(n.params, curScope, file, evalCtx, curDepth, ARITH_PARAMS).trim();
             const hdr = p ? `@${n.name} ${p}` : `@${n.name}`;
             lines.push(`${indent}${hdr} {`);
             evalPreservedNodes(n.body, createScope(curScope), file, `${indent}  `, curDepth + 1);
@@ -4180,7 +6038,7 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
             break;
           }
           case 'preserved-at-block': {
-            const p = evalValue(n.params, curScope, file, evalCtx, curDepth).trim();
+            const p = evalValue(n.params, curScope, file, evalCtx, curDepth, ARITH_PARAMS).trim();
             const hdr = p ? `@${n.name} ${p}` : `@${n.name}`;
             lines.push(`${indent}${hdr} {`);
             const nested = parseBlock(n.src, n.innerStart, n.innerEnd, file);
@@ -4199,13 +6057,16 @@ export function compileScss(source, filePath = 'input.scss', options = {}) {
   }
 
   const cleaned = stripComments(source, resolvedEntry);
+  fileSources.set(resolvedEntry, cleaned);
   const ast = parseBlock(cleaned, 0, cleaned.length, resolvedEntry);
   const rootScope = createScope(null);
 
   evalNodes(ast, rootScope, [], [], resolvedEntry, 0);
 
   const nonEmptyOutput = output.filter(
-    (item) => item.kind !== 'rule' || (item.decls && item.decls.length > 0),
+    (item) =>
+      !(Array.isArray(item.atStack) && item.atStack.some((at) => at.unreachable)) &&
+      (item.kind !== 'rule' || (item.decls && item.decls.length > 0)),
   );
 
   return {

@@ -14,7 +14,7 @@ AdminModule.forRoot({
   path: '/admin',                    // default '/admin'
   title: 'Nulweld Admin',            // default 'Nulweld Admin'
   authGuard: AuthGuard,              // MANDATORY (class, instance, function, or guard array)
-  allowUnauthenticatedDevOnly: false,// ONLY honored when NODE_ENV !== 'production'
+  allowUnauthenticatedDevOnly: false,// ONLY honored when NODE_ENV is development/dev/test/testing/local
   protectUi: false,                  // optional: also apply authGuard to GET <path> HTML & assets
   onAudit: async (entry) => {},      // structured audit callback
   resources: [OrderEntity, defineAdminResource(UserEntity, { ... })],
@@ -24,7 +24,7 @@ AdminModule.forRoot({
 
 ### Non-Negotiable Security Guarantees
 
-1. **Mandatory `authGuard`:** `AdminModule.forRoot()` (and `AdminService.onModuleInit()`) throws `AdminSecurityError` if `authGuard` is missing, unless `allowUnauthenticatedDevOnly: true` AND `process.env.NODE_ENV !== 'production'`.
+1. **Mandatory `authGuard`:** `AdminModule.forRoot()` (and `AdminService.onModuleInit()`) throws `AdminSecurityError` if `authGuard` is missing, unless `allowUnauthenticatedDevOnly: true` AND `NODE_ENV` is explicitly `development`, `dev`, `test`, `testing` or `local` (fail-closed: an unset or unrecognised `NODE_ENV` counts as production).
 2. **Explicit Opt-In Registry:** Only entities explicitly passed in `resources` are exposed. Requests for unregistered slugs return `404 Not Found`. Relation label resolution NEVER queries unregistered or unauthorized tables.
 3. **Server-Side Field Enforcement:**
    - `hiddenFields` (automatically merged with ORM `col.*.select(false)` columns) are excluded from SQL `SELECT` projections (`repo.find({ select: visibleColumnNames })`), stripped from all JSON responses & audit snapshots, omitted from `/api/meta`, and rejected in `sortBy`/filters.

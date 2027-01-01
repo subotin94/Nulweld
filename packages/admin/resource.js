@@ -169,8 +169,14 @@ export function buildAdminSchemas(entityMeta, hiddenFields, readOnlyFields) {
     if (hiddenFields.has(prop) || readOnlyFields.has(prop)) {
       continue;
     }
-    // ORM-managed timestamps / soft-delete / version are never directly client-editable
-    if (colDef.isCreatedAt || colDef.isUpdatedAt || colDef.isDeletedAt || colDef.isVersion) {
+    // ORM-managed timestamps / soft-delete / version / auto-generated PKs are never directly client-editable
+    if (
+      colDef.isCreatedAt ||
+      colDef.isUpdatedAt ||
+      colDef.isDeletedAt ||
+      colDef.isVersion ||
+      (colDef.primary && (colDef.autoIncrement || Boolean(colDef.generated)))
+    ) {
       continue;
     }
 
@@ -361,19 +367,33 @@ export function normalizeAdminResource(rawResource) {
   /** @type {Set<string>} */
   const visibleColumnSet = new Set(visibleColumnNames);
 
-  // 3. Resolve readOnlyFields (explicit config + field-level `readOnly: true` + ORM-managed timestamps)
+  // 3. Resolve readOnlyFields (explicit config + field-level `readOnly: true` + ORM-managed timestamps + auto-generated PKs)
   /** @type {Set<string>} */
   const readOnlyFields = new Set();
+  /** @type {Set<string>} */
+  const readOnlyColumnNames = new Set();
   if (Array.isArray(cfg.readOnlyFields)) {
     for (const rawName of cfg.readOnlyFields) {
       const safeName = assertSafeAdminKey(String(rawName), `readOnlyFields on "${slug}"`);
       const colDef = entityMeta.getColumn(safeName);
-      readOnlyFields.add(colDef ? colDef.propertyName : safeName);
+      if (colDef) {
+        readOnlyFields.add(colDef.propertyName);
+        readOnlyColumnNames.add(colDef.columnName);
+      } else {
+        readOnlyFields.add(safeName);
+      }
     }
   }
   for (const colDef of allColumns) {
-    if (colDef.isCreatedAt || colDef.isUpdatedAt || colDef.isDeletedAt || colDef.isVersion) {
+    if (
+      colDef.isCreatedAt ||
+      colDef.isUpdatedAt ||
+      colDef.isDeletedAt ||
+      colDef.isVersion ||
+      (colDef.primary && (colDef.autoIncrement || Boolean(colDef.generated)))
+    ) {
       readOnlyFields.add(colDef.propertyName);
+      readOnlyColumnNames.add(colDef.columnName);
     }
   }
 
@@ -403,6 +423,7 @@ export function normalizeAdminResource(rawResource) {
       if (rawFieldCfg.readOnly === true) {
         normalizedField.readOnly = true;
         readOnlyFields.add(propName);
+        if (colDef) readOnlyColumnNames.add(colDef.columnName);
       }
       if (Array.isArray(rawFieldCfg.options)) {
         normalizedField.options = rawFieldCfg.options.map((opt) =>
@@ -548,9 +569,9 @@ export function normalizeAdminResource(rawResource) {
 
   const displayField = inferDisplayField(entityMeta, hiddenFields, cfg.displayField);
 
-  // Build exclusion sets for write stripping (hidden + readOnly; on update also PK)
+  // Build exclusion sets for write stripping (hidden + readOnly, both property & DB column names; on update also PK)
   /** @type {Set<string>} */
-  const createStripSet = new Set([...hiddenFields, ...hiddenColumnNames, ...readOnlyFields]);
+  const createStripSet = new Set([...hiddenFields, ...hiddenColumnNames, ...readOnlyFields, ...readOnlyColumnNames]);
   /** @type {Set<string>} */
   const updateStripSet = new Set([...createStripSet, pkCol.propertyName, pkCol.columnName]);
 
@@ -995,4 +1016,76 @@ export function normalizeAdminPages(rawPages) {
     });
   }
   return pages;
+}
+
+const CSV_FORMULA_PREFIX_RE =
+  /^(?:[=+\-@\t\r\n]|[\s\x00-\x1f\x7f\u00a0\u2000-\u200f\u202a-\u202e\u2060-\u2069\ufeff]+[=+\-@\t\r\n])/;
+
+/**
+ * Safely encode a single CSV cell per RFC 4180 with OWASP CWE-1236 formula-injection defense.
+ * Neutralizes any string cell starting with `=`, `+`, `-`, `@`, `\t`, `\r`, or `\n` (including
+ * leading whitespace, C0/DEL control, zero-width, or BiDi format characters before a trigger)
+ * by prepending a single quote `'`.
+ * Pure finite numeric values (`typeof value === 'number' | 'bigint'`) are preserved as numbers.
+ *
+ * @param {any} value
+ * @returns {string}
+ */
+export function escapeCsvCell(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : '';
+  }
+  if (typeof value === 'bigint') {
+    return value.toString();
+  }
+  if (typeof value === 'boolean') {
+    return value ? 'true' : 'false';
+  }
+  let str;
+  if (value instanceof Date) {
+    str = Number.isNaN(value.getTime()) ? '' : value.toISOString();
+  } else if (typeof value === 'object') {
+    try {
+      str = JSON.stringify(serializeJsonValue(value));
+    } catch {
+      str = '';
+    }
+  } else {
+    str = String(value);
+  }
+  if (CSV_FORMULA_PREFIX_RE.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+/**
+ * Serialize sanitized visible records for an Admin resource into RFC 4180 UTF-8 CSV
+ * strictly using `resource.visibleColumns` (never exporting `hiddenFields`) with
+ * OWASP CWE-1236 formula-injection neutralization on every header and cell.
+ *
+ * @param {any} resource
+ * @param {Array<Record<string, any>>} records
+ * @returns {string}
+ */
+export function serializeRecordsToCsv(resource, records) {
+  const columns = (resource?.visibleColumns || []).filter(
+    (colDef) =>
+      !resource.hiddenFields?.has(colDef.propertyName) &&
+      !resource.hiddenColumnNames?.has(colDef.columnName)
+  );
+  const headerLine = columns.map((c) => escapeCsvCell(c.propertyName)).join(',');
+  const lines = [headerLine];
+  for (const row of records || []) {
+    const safeRow = sanitizeRecordForResponse(resource, row) || {};
+    const cells = columns.map((c) =>
+      escapeCsvCell(Object.prototype.hasOwnProperty.call(safeRow, c.propertyName) ? safeRow[c.propertyName] : '')
+    );
+    lines.push(cells.join(','));
+  }
+  return `${lines.join('\r\n')}\r\n`;
 }

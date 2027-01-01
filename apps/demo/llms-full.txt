@@ -1,4 +1,4 @@
-# Nulweld v0.1.6 — Complete AI Agent Reference (llms-full.txt)
+# Nulweld v0.2.0 — Complete AI Agent Reference (llms-full.txt)
 
 Generated directly from Nulweld source documentation and package `AGENTS.md` manuals.
 
@@ -4370,6 +4370,7 @@ Import via `@nulweld/orm` or relative path `../orm/index.js`.
 ## 3. QueryBuilder, Operators & `sql` Template (`query-builder.js`, `operators.js`, `sql-tag.js`)
 
 - **Typed Operators:** `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `inList`, `notIn`, `like`, `ilike`, `between`, `isNull`, `isNotNull`, `not`, `or`, `and`.
+- **Write builders (`WriteQueryBuilder`):** `qb.update().set()`, `qb.delete()`, `qb.insert().values()` + `.where()`/`.andWhere()`/`.orWhere()` + `.execute()`; only from `repo.createQueryBuilder()`; UPDATE/DELETE require a WHERE, resolve primary keys via the SELECT path and write through the repository in a transaction (never build write SQL from the condition string directly).
 - **`QueryBuilder<T>`:** `select`, `addSelect`, `leftJoin`, `innerJoin`, `leftJoinAndSelect`, `innerJoinAndSelect`, `where`, `andWhere`, `orWhere`, `orderBy`, `addOrderBy`, `groupBy`, `having`, `skip`/`offset`, `take`/`limit`, `withDeleted`, `unscoped`, `setLock(mode, { onLocked? })` (`'pessimistic_write'` => `FOR UPDATE`, `'pessimistic_read'` => `FOR SHARE`, MySQL/Postgres only; `skip_locked`/`nowait`), `getSqlAndParameters`, `getMany`, `getOne`, `getCount`, `getManyAndCount`, `getRawMany`, `getRawOne`.
 - **`sql` Tagged Template:** ``sql`SELECT * FROM orders WHERE tenant_id = ${tenantId}` `` — every `${value}` is parameterized via `dialect.placeholder(i)`. Identifiers use `sql.ident('o', 'id')`; lists use `sql.join(values, ', ')`; trusted static SQL uses `sql.raw(...)`.
 
@@ -4386,7 +4387,7 @@ Import via `@nulweld/orm` or relative path `../orm/index.js`.
 
 - **Built-in Drivers:** `SqliteDriver` (`node:sqlite` `DatabaseSync`, `:memory:` & file WAL mode, `PRAGMA foreign_keys = ON`, `busy_timeout`, LRU prepared statement cache), `PostgresDriver` (PG v3 wire protocol), `MysqlDriver` (MySQL wire protocol).
 - **External Pool Adapters:** `adaptPgPool(pool)` / `createPgPoolDriver(pool)` and `adaptMysql2Pool(pool)` / `createMysql2Driver(pool)` (zero static imports).
-- **`synchronize`:** Diffs live DB against entities and creates tables/columns/indexes in FK topological order. **Hard-blocked** when `NODE_ENV === 'production'` (throws `ProductionSyncError`) unless `allowUnsafeProductionSync: true`.
+- **`synchronize`:** Diffs live DB against entities and creates tables/columns/indexes in FK topological order. **Hard-blocked** (throws `ProductionSyncError`) unless `NODE_ENV` is explicitly `development`/`dev`/`test`/`testing`/`local` (fail-closed: unset, `staging` and typos count as production; an unset `NODE_ENV` under the Node test runner counts as test) or `allowUnsafeProductionSync: true`.
 - **Migrations & Seeders:** `SchemaBuilder`, `MigrationRunner` (`_nulweld_migrations`, SHA-256 checksum verification, dialect lock, `up`, `down`, `status`), `generateMigration` (hybrid `.nulweld-orm-snapshot.json` or live-DB `--from-db` diff with automatic `up`/`down` codegen), and idempotent `runSeeders`.
 
 ---
@@ -4441,13 +4442,15 @@ Execution order: `RequestContext (ALS)` -> `Middleware` -> `Route Match` -> `Gua
 
 - **Logger (`logger.js`):** Vite-inspired minimal-luxe ANSI dev formatter (dimmed timestamps, foreground glyph+tag badges `● INF`/`▲ WRN`/`✖ ERR`/`◆ DBG`/`◈ SQL`, cyan `[Context]`, `#requestId`, colorized `key=value` metadata, rail-framed error stacks, rounded `logger.banner(...)` startup cards, HTTP latency bars, slow-SQL highlight) + JSON prod formatter with ALS enrichment and recursive sensitive-key redaction.
 - **`ConfigModule` (`config.js`):** Loads `.env` via `process.loadEnvFile()` + validates at boot against `@nulweld/schema` / Standard Schema v1; provides `ConfigService`.
-- **Security (`security.js`):** `securityHeaders()`, `cors()`, `bodyParser()` (strict byte limits + recursive `__proto__`/`constructor`/`prototype` rejection), `rateLimit()` (`MemoryRateLimitStore` + pluggable `RateLimitStore` + `RateLimit-*`/`Retry-After`).
+- **Security (`security.js`):** `securityHeaders()`, `cors()`, `bodyParser()` (strict byte limits + recursive `__proto__`/`constructor`/`prototype` rejection), `rateLimit()` (`MemoryRateLimitStore` + pluggable `RateLimitStore` + `RateLimit-*`/`Retry-After`), `resolveClientIp()` (shared `trustProxy` resolution; `createServer({ trustProxy })` sets `ctx.ip`).
+- **Per-route throttling (`throttle.js`):** `@Throttle({ limit, ttlMs })`, `@SkipThrottle()`, `ThrottleGuard` (keyed by client IP + handler, `X-RateLimit-*` + `Retry-After`, `ThrottlerException` 429). Never key on unvalidated forwarded headers: IP resolution goes through `resolveClientIp()`.
+- **NestJS parity (0.2.0):** `createParamDecorator`, `@Redirect` (targets restricted to site paths / absolute `http(s)`), `applyDecorators`, `createServer({ postStatus, errorFormat: 'problem' | 'nest', parseBodyBeforeGuards })`, `ctx.readBody()`, `HttpException` `body` option + `toNestBody()`, logger `verbose`/`fatal`. Defaults are unchanged (POST 200, problem details, guards before body parsing).
 - **`AuthModule` (`auth.js`):** `JwtService` (`HS256`/`RS256`/`EdDSA`, strict `algorithms` allowlist, `timingSafeEqual`), `PasswordService` (`crypto.scrypt`), HMAC-signed HttpOnly cookies, `AuthGuard`, `Public`, `RequireRoles`, `RequirePermissions`, `RequireAnyPermission`.
 - **Realtime (`realtime.js`):** `sse(asyncGenOrFn, opts?)` + zero-dep RFC 6455 `WebSocketServer` & `defineGateway(path, opts)` (rooms, broadcast, guards, heartbeats, `maxPayloadBytes`, handshake `authenticate(token, ctx)` via `Authorization: Bearer` or `?token=` with failure close `4001`, `{event,data}` routing via `events`).
 - **Raw body (`pipeline.js`):** per-route opt-in `rawBody: true | { maxBytes }` / `@RawBodyCapture()` => `ctx.rawBody` Buffer before guards (HMAC).
 - **OpenAPI (`openapi.js`):** opt-in `OpenApiModule.forRoot({ path?, info?, servers?, guards? })`, `app.getOpenApiDocument()`, `generateOpenApiDocument(routes, opts)` => OpenAPI 3.1 from route metadata + `@nulweld/schema`.
 - **Events & Scheduler (`events.js`, `scheduler.js`):** `EventBus` (ALS-preserving `emit`/`emitAsync`) + `SchedulerModule` (intervals & 5-field cron with `AbortSignal` & non-overlap).
-- **Health, ORM & Static/SSR (`health.js`, `orm.js`, `static-ssr.js`):** `HealthModule` (`/health/live`, `/health/ready`), `OrmModule` (`forRoot`/`forRootAsync`/`forFeature`), `StaticAssetsModule` (path-traversal safe + immutable hashed cache), `SsrModule` (`forRoot` & DI-enabled `forRootAsync`), and unified `WebAppModule` (`forRoot` / `forRootAsync` with `mode: 'spa' | 'ssr' | 'auto'` coordinating hashed static assets + SPA fallback or SSR with zero `index.html`/API shadowing). `@nulweld/server/register` also compiles `.tsx`/`.jsx`, stubs `.scss`/`.css`, and resolves workspace `@nulweld/*` packages for Node SSR.
+- **Health, Metrics, ORM & Static/SSR (`health.js`, `metrics.js`, `orm.js`, `static-ssr.js`):** `HealthModule` (`/health/live`, `/health/ready`), `MetricsModule` (`GET /metrics` zero-dep Prometheus v0.0.4 exposition via `MetricsRegistry`/`MetricsService` with bounded `maxSeriesPerMetric` `__overflow__` cardinality protection, security-by-default guards/public posture, auto `diagnostics_channel` HTTP/ORM/WS telemetry, `perf_hooks.monitorEventLoopDelay` & memory gauges, optional `registerDataSource(ds)` pool gauges, clean `onModuleDestroy()` teardown, plus duck-typed `createOpenTelemetryBridge({ tracer?, meter?, channels? })`), `OrmModule` (`forRoot`/`forRootAsync`/`forFeature`), `StaticAssetsModule` (path-traversal safe + immutable hashed cache), `SsrModule` (`forRoot` & DI-enabled `forRootAsync`), and unified `WebAppModule` (`forRoot` / `forRootAsync` with `mode: 'spa' | 'ssr' | 'auto'` coordinating hashed static assets + SPA fallback or SSR with zero `index.html`/API shadowing). `@nulweld/server/register` also compiles `.tsx`/`.jsx`, stubs `.scss`/`.css`, and resolves workspace `@nulweld/*` packages for Node SSR.
 - **Diagnostics Channels:** `nulweld:http:request`, `nulweld:di:resolve`, `nulweld:ws:message`.
 - **Testing (`testing.js`):** `createTestingModule(meta).overrideProvider(Token).useValue(mock).compile()` + socketless `.fetch()` / `.request()` + `[Symbol.asyncDispose]()`.
 
@@ -4594,7 +4597,7 @@ export const AppModule = defineModule({
     OrmModule.forRoot({ type: 'sqlite', database: ':memory:', entities: [OrderEntity], synchronize: true }),
     DevToolsModule.forRoot({
       path: '/__devtools',
-      enabled: process.env.NODE_ENV !== 'production', // default — disabled in production!
+      // `enabled` omitted on purpose: on only when NODE_ENV is development/dev/test/testing/local
       title: 'Nulweld Orders API',
     }),
   ],
@@ -4613,7 +4616,7 @@ export const AppModule = defineModule({
 
 | Export | Behavior |
 |---|---|
-| `DevToolsModule.forRoot(options?)` | Dynamic module. Mounts **zero** routes/middleware when `enabled` is `false` (default when `NODE_ENV` is `'production'` or `'prod'`). Options: `path`, `enabled`, `title`, `dataSource`, `routeRegistry`, `globalPrefix`, `versionPrefix`, `includeInternalRoutes`, `personas`, `defaultTheme`, `guards`, `public` (`default: false` — never implicitly bypasses global `AuthGuard`), `protectUi` (`default: true` — set `false` so Bearer-only apps can load the built-in auth screen while keeping `/api/manifest.json` guarded), `global`. |
+| `DevToolsModule.forRoot(options?)` | Dynamic module. Mounts **zero** routes/middleware when `enabled` is `false` (default unless `NODE_ENV` is explicitly `development`, `dev`, `test`, `testing` or `local`; unset or unrecognised values count as production). Options: `path`, `enabled`, `title`, `dataSource`, `routeRegistry`, `globalPrefix`, `versionPrefix`, `includeInternalRoutes`, `personas`, `defaultTheme`, `guards`, `public` (`default: false` — never implicitly bypasses global `AuthGuard`), `protectUi` (`default: true` — set `false` so Bearer-only apps can load the built-in auth screen while keeping `/api/manifest.json` guarded), `global`. |
 | `DevToolsService` | Injectable service (`getManifest(ctx?)`, `renderHtml(ctx?)`). |
 | `DEVTOOLS_OPTIONS` | Injection token holding normalized options. |
 | `buildDevToolsManifest(opts?)` | Pure introspection builder assembling `routes`, `routeGroups`, `orm` (entities, PK/FK/unique/nullable/indexed/softDelete/version column flags, `1:1`/`N:1`/`1:N`/`N:M` relation edges, migration status), and `di` (`getModuleGraph()` + edges + scope summary). |
@@ -4631,7 +4634,7 @@ Pure browser-safe ESM (`app.js`, `schema-form.js`, `snippets.js`, `graph-layout.
 
 ## 5. Security Invariants
 
-- **Production Guard:** When `NODE_ENV === 'production'`, `DevToolsModule.forRoot()` mounts zero controllers, zero routes, and zero middleware unless `enabled: true` is explicitly passed.
+- **Production Guard:** Unless `NODE_ENV` is explicitly `development`, `dev`, `test`, `testing` or `local` (fail-closed: unset, `staging`, typos are production), `DevToolsModule.forRoot()` mounts zero controllers, zero routes, and zero middleware unless `enabled: true` is explicitly passed.
 - **XSS Safety:** Zero `innerHTML`/`outerHTML`/`dangerouslySetInnerHTML`/`eval`/`new Function`. HTML shell escapes `<title>` and `<meta>` config with zero inline `<script>` tags and strict CSP; client renders all untrusted strings through `@nulweld/web` VDOM text nodes.
 - **Path Traversal Defense:** Rejects raw `..`, `%2e%2e`, double-encoded `%252e`, backslashes, null bytes, dotfiles, symlink escapes, disallowed scopes, and non-web extensions (`package.json`, `.d.ts`, `.md`, server `.js`) with `403 Forbidden`.
 
@@ -4655,7 +4658,7 @@ AdminModule.forRoot({
   path: '/admin',                    // default '/admin'
   title: 'Nulweld Admin',            // default 'Nulweld Admin'
   authGuard: AuthGuard,              // MANDATORY (class, instance, function, or guard array)
-  allowUnauthenticatedDevOnly: false,// ONLY honored when NODE_ENV !== 'production'
+  allowUnauthenticatedDevOnly: false,// ONLY honored when NODE_ENV is development/dev/test/testing/local
   protectUi: false,                  // optional: also apply authGuard to GET <path> HTML & assets
   onAudit: async (entry) => {},      // structured audit callback
   resources: [OrderEntity, defineAdminResource(UserEntity, { ... })],
@@ -4665,7 +4668,7 @@ AdminModule.forRoot({
 
 ### Non-Negotiable Security Guarantees
 
-1. **Mandatory `authGuard`:** `AdminModule.forRoot()` (and `AdminService.onModuleInit()`) throws `AdminSecurityError` if `authGuard` is missing, unless `allowUnauthenticatedDevOnly: true` AND `process.env.NODE_ENV !== 'production'`.
+1. **Mandatory `authGuard`:** `AdminModule.forRoot()` (and `AdminService.onModuleInit()`) throws `AdminSecurityError` if `authGuard` is missing, unless `allowUnauthenticatedDevOnly: true` AND `NODE_ENV` is explicitly `development`, `dev`, `test`, `testing` or `local` (fail-closed: an unset or unrecognised `NODE_ENV` counts as production).
 2. **Explicit Opt-In Registry:** Only entities explicitly passed in `resources` are exposed. Requests for unregistered slugs return `404 Not Found`. Relation label resolution NEVER queries unregistered or unauthorized tables.
 3. **Server-Side Field Enforcement:**
    - `hiddenFields` (automatically merged with ORM `col.*.select(false)` columns) are excluded from SQL `SELECT` projections (`repo.find({ select: visibleColumnNames })`), stripped from all JSON responses & audit snapshots, omitted from `/api/meta`, and rejected in `sortBy`/filters.
@@ -4740,7 +4743,7 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 - `packages/cli/lib/audit.mjs` — Zero-dependency auditor (`isNodeAllowedFile`, `auditProject`) enforcing 0 external deps, 0 `node_modules`, 0 lockfiles, 0 CDN links, strict browser-vs-Node boundaries, and workspace module boundaries.
 - `packages/cli/lib/init.mjs` — Workspace-first scaffolder (`initProject`, `promptInitOptions`, `sanitizePackageName`, `VALID_INIT_TEMPLATES`/`VALID_INIT_PRESETS`, `VALID_RENDER_MODES`) always creating an `apps/` + `libs/` workspace with chosen preset (`fullstack`, `frontend`, `backend`, or `empty`).
 - `packages/cli/tsx-compiler.mjs` — `compileTsx`, `compileTs`, `transformJsx`, `hasCodeDecorator`, `collectTopLevelBindings` — recursive-descent JSX -> `h()`/`Fragment` transformer + browser decorator lowering against `@nulweld/web` (lazy-loading `../server/decorator-compiler.mjs`) + Node `stripTypeScriptTypes` (with `mode: 'transform'` fallback).
-- `packages/cli/scss-compiler.mjs` — `compileScss(source, filePath, options?) => { css, dependencies }` — `@use`/`@import` partials with `rootDir` traversal guards & workspace `aliases`, built-in `sass:map` (`has-key`, `get`, `merge`, `deep-merge`, `set`, `keys`, `values`, `remove`), `$variables` (`!default`, `!global`, `#{$var}`), `@function`/`@return` & `@error`, `@mixin`/`@include`/`@content`, nested rules + `&` parent expansion, control flow (`@if`/`@each`/`@for`), and `@media`/`@supports`/`@container`/`@layer`/`@starting-style`/`@scope` bubbling.
+- `packages/cli/scss-compiler.mjs` — `compileScss(source, filePath, options?) => { css, dependencies }` — `@use`/`@import` partials with `rootDir` traversal guards & workspace `aliases`, built-in `sass:map` (`has-key`, `get`, `merge`, `deep-merge`, `set`, `keys`, `values`, `remove`), `$variables` (`!default`, `!global`, `#{$var}`), unit-aware arithmetic (`+ - * / %`, parentheses; `/` divides only with a variable/function operand or inside `()`, `#{}`, `@return`, `@for`, `@if`), `@function`/`@return` & `@error`, `@while`, `@debug`/`@warn` (stderr only), built-ins (`if`, `nth`, `length`, `percentage`, `round`, `ceil`, `floor`, `abs`, `unit`, `unitless`, `quote`, `unquote`, `str-length`, `to-upper-case`, `to-lower-case`), clear build errors for unsupported constructs (nested property blocks, Sass colour functions, extra call arguments), `@mixin`/`@include`/`@content`, nested rules + `&` parent expansion, control flow (`@if`/`@each`/`@for`), and `@media`/`@supports`/`@container`/`@layer`/`@starting-style`/`@scope` bubbling.
 - `packages/cli/npm-resolver.mjs` — `discoverNpmImports`, `resolveNpmRequest` — optional consumer `node_modules` ESM auto-resolution (`/__npm/*`) with `exports` (`browser` > `import` > `default`) priority, prototype-key rejection, safe frontend asset allowlist, and strict `realpathSync` containment.
 
 ## CLI Commands
@@ -4761,7 +4764,7 @@ Entry point: `packages/cli/nulweld.mjs` (100% zero-dependency, Node built-ins on
 - `npm start` / `npm run dev:all` / `nulweld dev [project[:port]...] [--all] [--port 4200] [--host 127.0.0.1] [--proxy http://...] [--api <serverEntry>] [--api-port 3000] [--ssr] [--decorators|--no-decorators] [--verbose]`
   - Orchestrates one or many workspace projects (`--all`, `demo erp-web`, `demo:4200`) under a shared graph-aware watcher; warns & skips conflicting ports (never auto-ports); compiles `.tsx`/`.ts`/`.scss` on save with terminal code-frame errors + browser Shadow DOM error overlay + CSS hot-swap; restarts affected backends and waits for readiness before reloading affected browsers; supports Vite TTY shortcuts (`r`, `s`, `o`, `c`, `g`, `v`, `h`, `q`).
 - `nulweld server <project|entry> [--watch] [--port 3000] [--host 127.0.0.1] [--decorators|--no-decorators] [--verbose]`
-- `npm run build` / `nulweld build [project|dir=demo] [--out dist] [--api <serverEntry>] [--skip-cache]`
+- `npm run build` / `nulweld build [project|dir=demo] [--out dist] [--api <serverEntry>] [--external <spec,...>] [--skip-cache]`
 - `nulweld lint [project] [--skip-cache] [--json]`
 - `nulweld db:generate <name> [--config <file>] [--from-db] [--out <dir>] [--format ts|js|mjs]`
 - `nulweld db:migrate [--config <file>] [--to <name>]`

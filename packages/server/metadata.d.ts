@@ -28,6 +28,10 @@ export declare const ROUTE_META_KEYS: Readonly<{
   STATUS: 'status';
   HEADERS: 'headers';
   VERSION: 'version';
+  RAW_BODY: 'rawBody';
+  REDIRECT: 'redirect';
+  THROTTLE: 'throttle';
+  SKIP_THROTTLE: 'skipThrottle';
 }>;
 
 export declare function resolveMetaTarget(target: any): any;

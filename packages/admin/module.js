@@ -6,13 +6,21 @@
  * Zero external dependencies.
  */
 
-import { assertNoPrototypePollution, defineModule, normalizePath } from '../server/index.js';
+import { DataSource } from '../orm/index.js';
+import {
+  DATA_SOURCE_TOKEN,
+  Logger,
+  ModuleRef,
+  assertNoPrototypePollution,
+  defineModule,
+} from '../server/index.js';
 import { createAdminController } from './controller.js';
 import { ADMIN_OPTIONS, AdminService } from './service.js';
 import {
   AdminSecurityError,
   assertAdminAuthConfig,
   createAdminPathSafetyMiddleware,
+  normalizeAdminMountPath,
   normalizeOriginString,
 } from './security.js';
 import { normalizeAdminPages, normalizeAdminResource } from './resource.js';
@@ -45,6 +53,7 @@ export const AdminModule = {
    *   maxPageSize?: number,
    *   maxPage?: number,
    *   maxBulkIds?: number,
+   *   maxExportRows?: number,
    *   allowedOrigins?: string[],
    *   trustProxy?: boolean,
    *   globalPrefix?: string,
@@ -85,7 +94,7 @@ export const AdminModule = {
     }
 
     const normalizedOptions = {
-      path: normalizePath(options.path || '/admin'),
+      path: normalizeAdminMountPath(options.path),
       title: String(options.title || 'Nulweld Admin'),
       authGuard: Array.isArray(options.authGuard) ? Object.freeze([...options.authGuard]) : options.authGuard,
       allowUnauthenticatedDevOnly: Boolean(options.allowUnauthenticatedDevOnly),
@@ -98,6 +107,7 @@ export const AdminModule = {
       maxPageSize: options.maxPageSize,
       maxPage: options.maxPage,
       maxBulkIds: options.maxBulkIds,
+      maxExportRows: options.maxExportRows,
       allowedOrigins: normalizedAllowedOrigins,
       trustProxy: Boolean(options.trustProxy),
       globalPrefix: typeof options.globalPrefix === 'string' ? options.globalPrefix : undefined,
@@ -120,6 +130,35 @@ export const AdminModule = {
     });
     const isGlobal = Boolean(options.global);
 
+    const adminServiceProvider = normalizedOptions.dataSource
+      ? {
+          provide: AdminService,
+          inject: [
+            ADMIN_OPTIONS,
+            { token: ModuleRef, optional: true },
+            { token: Logger, optional: true },
+          ],
+          useFactory: (opts, moduleRef, logger) =>
+            new AdminService(opts, opts?.dataSource ?? null, moduleRef, logger),
+        }
+      : {
+          provide: AdminService,
+          inject: [
+            ADMIN_OPTIONS,
+            { token: DATA_SOURCE_TOKEN, optional: true },
+            { token: DataSource, optional: true },
+            { token: ModuleRef, optional: true },
+            { token: Logger, optional: true },
+          ],
+          useFactory: (opts, dataSourceByToken, dataSourceByClass, moduleRef, logger) =>
+            new AdminService(
+              opts,
+              dataSourceByToken || dataSourceByClass || null,
+              moduleRef,
+              logger
+            ),
+        };
+
     return {
       module: defineModule({
         name: 'AdminModule',
@@ -131,7 +170,7 @@ export const AdminModule = {
       middleware: [pathSafetyMiddleware],
       providers: [
         { provide: ADMIN_OPTIONS, useValue: normalizedOptions },
-        AdminService,
+        adminServiceProvider,
       ],
       exports: [ADMIN_OPTIONS, AdminService],
     };

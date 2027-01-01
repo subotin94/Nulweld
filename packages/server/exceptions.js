@@ -23,6 +23,27 @@ const DEFAULT_TITLES = Object.freeze({
   503: 'Service Unavailable',
 });
 
+/** NestJS spells its default 500 message in sentence case. */
+const NEST_STATUS_MESSAGES = Object.freeze({
+  500: 'Internal server error',
+});
+
+/** Brand of `@nulweld/http` `HttpError` instances (`HTTP_ERROR_BRAND` there; a registry symbol). */
+const HTTP_CLIENT_ERROR_BRAND = Symbol.for('nulweld.http.HttpError');
+
+/** Supported error body formats. */
+export const ERROR_FORMATS = Object.freeze(['problem', 'nest']);
+
+/**
+ * @param {unknown} value
+ * @returns {'problem' | 'nest'}
+ */
+export function normalizeErrorFormat(value) {
+  if (value === undefined || value === null || value === 'problem') return 'problem';
+  if (value === 'nest') return 'nest';
+  throw new TypeError(`Unsupported errorFormat "${String(value)}": expected "problem" or "nest".`);
+}
+
 const DEFAULT_SLUGS = Object.freeze({
   400: 'bad-request',
   401: 'unauthorized',
@@ -51,13 +72,14 @@ export class HttpException extends Error {
    *   issues?: Array<{ path?: any[], code?: string, message: string }>,
    *   headers?: Record<string, string>,
    *   extensions?: Record<string, any>,
+   *   body?: unknown,
    *   cause?: unknown,
-   * }} [options]
+   * }} [options] `body` replaces the generated response body verbatim (JSON-serialised unless a string).
    */
   constructor(status, detail, options = {}) {
     const statusCode = Number.isInteger(status) && status >= 200 && status <= 599 ? status : 500;
     const title = options.title || DEFAULT_TITLES[statusCode] || 'HTTP Error';
-    const message = detail !== undefined && detail !== null ? String(detail) : title;
+    const message = detail !== undefined && detail !== null ? safeToString(detail, title) : title;
     super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = new.target.name || 'HttpException';
     this.status = statusCode;
@@ -66,8 +88,27 @@ export class HttpException extends Error {
     this.detail = message;
     this.type = options.type || `${ERROR_TYPE_BASE}${DEFAULT_SLUGS[statusCode] || `http-${statusCode}`}`;
     this.issues = options.issues;
-    this.headers = options.headers && typeof options.headers === 'object' ? { ...options.headers } : {};
+    this.headers = safeCopyHeaders(options.headers);
     this.extensions = options.extensions;
+    /** Exact response body to send instead of the generated one (any `errorFormat`). */
+    this.body = options.body;
+  }
+
+  /**
+   * Format this exception as the NestJS default error body: `{ message, error, statusCode }`,
+   * where `message` is the detail or, for validation failures, the array of issue messages.
+   * @returns {Record<string, any>}
+   */
+  toNestBody() {
+    const hasIssues = Array.isArray(this.issues) && this.issues.length > 0;
+    if (this.status >= 500 && !hasIssues && this.detail === (DEFAULT_TITLES[this.status] || '')) {
+      return { statusCode: this.status, message: NEST_STATUS_MESSAGES[this.status] || this.detail };
+    }
+    return {
+      message: hasIssues ? /** @type {any[]} */ (this.issues).map((i) => i.message) : this.detail,
+      error: DEFAULT_TITLES[this.status] || this.title || 'Error',
+      statusCode: this.status,
+    };
   }
 
   /**
@@ -196,6 +237,76 @@ export class ServiceUnavailableException extends HttpException {
 }
 
 /**
+ * Safely read a property from an unknown thrown object so hostile or throwing getters
+ * (e.g. a broken `.status`, `.message`, `.name`, or `.headers` getter) never crash
+ * exception normalization (`fastify/fastify#7410`).
+ * @param {any} obj
+ * @param {string | symbol} prop
+ * @returns {any}
+ */
+function safeReadProp(obj, prop) {
+  try {
+    return obj[prop];
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Safely coerce an unknown value to a string so hostile objects (e.g. `Object.create(null)`,
+ * throwing `toString`/`Symbol.toPrimitive` traps, or throwing Proxies) never crash exception handling.
+ * @param {unknown} val
+ * @param {string} [fallback='']
+ * @returns {string}
+ */
+function safeToString(val, fallback = '') {
+  if (val === undefined || val === null) return fallback;
+  if (typeof val === 'string') return val;
+  try {
+    return String(val);
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Safely check `Array.isArray(val)` without throwing on revoked Proxies.
+ * @param {unknown} val
+ * @returns {boolean}
+ */
+function safeIsArray(val) {
+  try {
+    return Array.isArray(val);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Safely copy own enumerable header entries without throwing on Proxy traps or throwing getters.
+ * @param {unknown} rawHeaders
+ * @returns {Record<string, any>}
+ */
+function safeCopyHeaders(rawHeaders) {
+  /** @type {Record<string, any>} */
+  const out = {};
+  if (!rawHeaders || typeof rawHeaders !== 'object') return out;
+  let keys;
+  try {
+    keys = Object.keys(rawHeaders);
+  } catch {
+    return out;
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    const v = safeReadProp(rawHeaders, k);
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+/**
  * Normalize any thrown value into an `HttpException` instance.
  * Recognizes `@nulweld/schema` `SchemaValidationError` and `@nulweld/orm`
  * `OptimisticLockError` / `EntityNotFoundError` without hard coupling.
@@ -204,78 +315,144 @@ export class ServiceUnavailableException extends HttpException {
  * @returns {HttpException}
  */
 export function normalizeToHttpException(err, options = {}) {
-  if (err instanceof HttpException) {
-    return err;
+  let isHttpErr = false;
+  try {
+    isHttpErr = err instanceof HttpException;
+  } catch {
+    isHttpErr = false;
+  }
+  if (isHttpErr) {
+    return /** @type {HttpException} */ (err);
   }
 
-  if (isError(err)) {
+  const expose = Boolean(options.exposeInternalErrors);
+  let errIsError = false;
+  try {
+    errIsError = isError(err);
+  } catch {
+    errIsError = false;
+  }
+
+  if (errIsError) {
     const anyErr = /** @type {any} */ (err);
-    if (err.name === 'SchemaValidationError' && Array.isArray(anyErr.issues)) {
-      return new BadRequestException(err.message || 'Validation failed', {
+    const errName = safeReadProp(anyErr, 'name');
+    const errMessageRaw = safeReadProp(anyErr, 'message');
+    const errMessage = safeToString(errMessageRaw);
+    const errIssues = safeReadProp(anyErr, 'issues');
+
+    if (errName === 'SchemaValidationError' && safeIsArray(errIssues)) {
+      return new BadRequestException(errMessage || 'Validation failed', {
         title: 'Validation Failed',
         type: `${ERROR_TYPE_BASE}validation`,
-        issues: anyErr.issues,
+        issues: errIssues,
         cause: err,
       });
     }
-    if (err.name === 'OptimisticLockError') {
-      return new ConflictException(err.message || 'Resource version conflict', {
+    if (errName === 'OptimisticLockError') {
+      return new ConflictException(errMessage || 'Resource version conflict', {
         title: 'Optimistic Lock Conflict',
         type: `${ERROR_TYPE_BASE}optimistic-lock`,
         cause: err,
       });
     }
-    if (err.name === 'EntityNotFoundError') {
-      return new NotFoundException(err.message || 'Entity not found', {
+    if (errName === 'EntityNotFoundError') {
+      return new NotFoundException(errMessage || 'Entity not found', {
         cause: err,
       });
     }
-    if (Number.isInteger(anyErr.status) && anyErr.status >= 400 && anyErr.status <= 599) {
-      const isServerError = anyErr.status >= 500;
-      const expose = Boolean(options.exposeInternalErrors);
-      const detail = isServerError && !expose
-        ? (DEFAULT_TITLES[anyErr.status] || 'Internal Server Error')
-        : err.message;
-      return new HttpException(anyErr.status, detail, {
-        issues: isServerError && !expose
-          ? undefined
-          : (Array.isArray(anyErr.issues) ? anyErr.issues : undefined),
-        headers: anyErr.headers,
+    // A failed outbound call (`@nulweld/http` `HttpError`: upstream status, URL and body) is this
+    // server's upstream problem, never the caller's: an upstream 401/403/404 must not be mirrored as
+    // our own status, and its message, headers and body must not reach the client.
+    // Recognised by the brand `@nulweld/http` puts on its errors, never by name: an application's
+    // own `HttpError` class keeps its status and message.
+    if (safeReadProp(anyErr, HTTP_CLIENT_ERROR_BRAND) === true) {
+      return new HttpException(502, expose ? (errMessage || 'Bad Gateway') : 'Bad Gateway', { title: 'Bad Gateway', cause: err });
+    }
+    const errStatus = safeReadProp(anyErr, 'status');
+    if (Number.isInteger(errStatus) && errStatus >= 400 && errStatus <= 599) {
+      // 5xx details are internal. A 4xx error follows the `http-errors` convention: its message is
+      // meant for the client unless the error opts out with `expose: false`.
+      const errExpose = safeReadProp(anyErr, 'expose');
+      const redact = !expose && (errStatus >= 500 || errExpose === false);
+      const detail = redact
+        ? (DEFAULT_TITLES[errStatus] || (errStatus >= 500 ? 'Internal Server Error' : 'Request Error'))
+        : (errMessage || DEFAULT_TITLES[errStatus] || 'Request Error');
+      const errHeaders = redact ? undefined : safeReadProp(anyErr, 'headers');
+      return new HttpException(errStatus, detail, {
+        issues: redact ? undefined : (safeIsArray(errIssues) ? errIssues : undefined),
+        headers: errHeaders && typeof errHeaders === 'object' ? errHeaders : undefined,
         cause: err,
       });
     }
+    return new InternalServerErrorException(expose && errMessage ? errMessage : 'Internal Server Error', { cause: err });
   }
 
-  const expose = Boolean(options.exposeInternalErrors);
-  const detail = expose && isError(err) ? err.message : 'Internal Server Error';
-  return new InternalServerErrorException(detail, { cause: err });
+  return new InternalServerErrorException('Internal Server Error', { cause: err });
 }
 
 /**
  * Convert an exception into a Web `Response` carrying `application/problem+json`.
  * @param {unknown} err
- * @param {{ instance?: string, requestId?: string, exposeInternalErrors?: boolean }} [meta]
+ * @param {{ instance?: string, requestId?: string, exposeInternalErrors?: boolean, errorFormat?: 'problem' | 'nest' }} [meta]
  * @returns {Response}
  */
 export function exceptionToResponse(err, meta = {}) {
+  const nestFormat = meta.errorFormat === 'nest';
   const httpErr = normalizeToHttpException(err, {
     exposeInternalErrors: meta.exposeInternalErrors,
   });
-  const status = Number.isInteger(httpErr.status) && httpErr.status >= 200 && httpErr.status <= 599
-    ? httpErr.status
+  const rawStatus = safeReadProp(httpErr, 'status');
+  const status = Number.isInteger(rawStatus) && rawStatus >= 200 && rawStatus <= 599
+    ? rawStatus
     : 500;
-  const payload = httpErr.toProblemDetails({
-    instance: meta.instance,
-    requestId: meta.requestId,
-  });
+  const customBody = safeReadProp(httpErr, 'body');
+  const hasCustomBody = customBody !== undefined;
+  let payload;
+  try {
+    payload = hasCustomBody
+      ? customBody
+      : nestFormat
+        ? httpErr.toNestBody()
+        : httpErr.toProblemDetails({
+            instance: meta.instance,
+            requestId: meta.requestId,
+          });
+  } catch {
+    payload = nestFormat
+      ? { statusCode: status, message: DEFAULT_TITLES[status] || 'Internal Server Error' }
+      : {
+          type: `${ERROR_TYPE_BASE}${DEFAULT_SLUGS[status] || 'internal-server-error'}`,
+          title: DEFAULT_TITLES[status] || 'Internal Server Error',
+          status,
+          detail: DEFAULT_TITLES[status] || 'Internal Server Error',
+          ...(meta.instance ? { instance: safeToString(meta.instance) } : {}),
+          ...(meta.requestId ? { requestId: safeToString(meta.requestId) } : {}),
+        };
+  }
   const headers = new Headers();
-  if (httpErr.headers && typeof httpErr.headers === 'object') {
-    for (const [k, v] of Object.entries(httpErr.headers)) {
+  const rawHeaders = safeReadProp(httpErr, 'headers');
+  if (rawHeaders && typeof rawHeaders === 'object') {
+    let headerKeys;
+    try {
+      headerKeys = Object.keys(rawHeaders);
+    } catch {
+      headerKeys = [];
+    }
+    for (let i = 0; i < headerKeys.length; i++) {
+      const k = headerKeys[i];
+      const v = safeReadProp(rawHeaders, k);
       if (v === undefined || v === null) continue;
       try {
-        if (Array.isArray(v)) {
-          for (const item of v) {
-            if (item !== undefined && item !== null) headers.append(k, String(item));
+        if (safeIsArray(v)) {
+          for (let j = 0; j < v.length; j++) {
+            const item = safeReadProp(v, String(j));
+            if (item !== undefined && item !== null) {
+              try {
+                headers.append(k, String(item));
+              } catch {
+                // Ignore invalid header item
+              }
+            }
           }
         } else {
           headers.set(k, String(v));
@@ -286,7 +463,14 @@ export function exceptionToResponse(err, meta = {}) {
     }
   }
   if (!headers.has('content-type')) {
-    headers.set('content-type', 'application/problem+json; charset=utf-8');
+    headers.set(
+      'content-type',
+      hasCustomBody && typeof payload === 'string'
+        ? 'text/plain; charset=utf-8'
+        : nestFormat || hasCustomBody
+          ? 'application/json; charset=utf-8'
+          : 'application/problem+json; charset=utf-8',
+    );
   }
   if (meta.requestId && !headers.has('x-request-id')) {
     try {
@@ -299,16 +483,35 @@ export function exceptionToResponse(err, meta = {}) {
   let body = null;
   if (!isNullBodyStatus) {
     try {
-      body = JSON.stringify(payload);
+      body = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      if (body === undefined) throw new TypeError('unserialisable error body');
     } catch {
-      body = JSON.stringify({
-        type: httpErr.type || `${ERROR_TYPE_BASE}internal-server-error`,
-        title: httpErr.title || DEFAULT_TITLES[status] || 'HTTP Error',
-        status,
-        detail: httpErr.detail || DEFAULT_TITLES[status] || 'Internal Server Error',
-        ...(meta.instance ? { instance: meta.instance } : {}),
-        ...(meta.requestId ? { requestId: meta.requestId } : {}),
-      });
+      if (nestFormat) {
+        body = JSON.stringify({
+          statusCode: status,
+          message: DEFAULT_TITLES[status] || 'Error',
+        });
+      } else {
+        const fallbackType =
+          safeToString(safeReadProp(httpErr, 'type')) ||
+          `${ERROR_TYPE_BASE}${DEFAULT_SLUGS[status] || 'internal-server-error'}`;
+        const fallbackTitle =
+          safeToString(safeReadProp(httpErr, 'title')) ||
+          DEFAULT_TITLES[status] ||
+          'HTTP Error';
+        const fallbackDetail =
+          safeToString(safeReadProp(httpErr, 'detail')) ||
+          DEFAULT_TITLES[status] ||
+          'Internal Server Error';
+        body = JSON.stringify({
+          type: fallbackType,
+          title: fallbackTitle,
+          status,
+          detail: fallbackDetail,
+          ...(meta.instance ? { instance: safeToString(meta.instance) } : {}),
+          ...(meta.requestId ? { requestId: safeToString(meta.requestId) } : {}),
+        });
+      }
     }
     if (body !== null && !headers.has('content-length') && !headers.has('content-encoding')) {
       headers.set('content-length', String(Buffer.byteLength(body, 'utf8')));
@@ -325,10 +528,11 @@ export function exceptionToResponse(err, meta = {}) {
  */
 export class DefaultExceptionFilter {
   /**
-   * @param {{ exposeInternalErrors?: boolean }} [options]
+   * @param {{ exposeInternalErrors?: boolean, errorFormat?: 'problem' | 'nest' }} [options]
    */
   constructor(options = {}) {
     this.exposeInternalErrors = Boolean(options.exposeInternalErrors);
+    this.errorFormat = normalizeErrorFormat(options.errorFormat);
   }
 
   /**
@@ -341,6 +545,7 @@ export class DefaultExceptionFilter {
       instance: ctx?.pathname,
       requestId: ctx?.requestId,
       exposeInternalErrors: this.exposeInternalErrors,
+      errorFormat: this.errorFormat,
     });
   }
 }

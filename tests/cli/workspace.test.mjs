@@ -1568,7 +1568,7 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
     assert.equal(reservedMermaid.includes('\r'), false, 'Mermaid output must not contain raw CR');
   });
 
-  it('M-20: generated backend app templates normalize NODE_ENV (case-insensitive, trimmed, matching production & prod)', async () => {
+  it('M-20: generated backend app templates use the fail-closed isProductionEnv() check, never a raw or narrow NODE_ENV test', async () => {
     const dir = makeTempDir('m20-gen-');
     await initProject({ dir, preset: 'empty', name: 'm20ws', scope: 'm20ws', silent: true });
     await generateProject({ generator: 'app', name: 'api', appType: 'backend', dir, silent: true });
@@ -1577,14 +1577,12 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
     const mainSrc = fs.readFileSync(path.join(dir, 'apps', 'api', 'main.ts'), 'utf8');
     assert.equal(/process\.env\.NODE_ENV\s*[!=]==\s*['"]production['"]/.test(appModSrc), false, 'app.module.ts must not use raw NODE_ENV === production');
     assert.equal(/process\.env\.NODE_ENV\s*[!=]==\s*['"]production['"]/.test(mainSrc), false, 'main.ts must not use raw NODE_ENV ===/!== production');
-    assert.ok(
-      appModSrc.includes("['production', 'prod'].includes(String(process.env.NODE_ENV || '').trim().toLowerCase())"),
-      'app.module.ts must normalize NODE_ENV for production and prod',
-    );
-    assert.ok(
-      mainSrc.includes("['production', 'prod'].includes(String(process.env.NODE_ENV || '').trim().toLowerCase())"),
-      'main.ts must normalize NODE_ENV for production and prod',
-    );
+    // Unset, `staging` and mistyped NODE_ENV must count as production (DevTools off, no synchronize).
+    for (const [label, src] of [['app.module.ts', appModSrc], ['main.ts', mainSrc]]) {
+      assert.ok(src.includes('const isProd = isProductionEnv();'), `${label} must use isProductionEnv()`);
+      assert.match(src, /import \{[^}]*\bisProductionEnv\b[^}]*\} from '@nulweld\/server';/, `${label} must import isProductionEnv`);
+      assert.equal(src.includes("['production', 'prod']"), false, `${label} must not use the narrow production/prod check`);
+    }
   });
 
   it('M-21: nulweld:build-server with clientProject forwards explicit and inherited client minify option to buildProject', async () => {
@@ -2089,7 +2087,6 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
         `import { LIB_V1 } from '@custom-ui/v1.0';`,
         `import { SPECIAL_ITEM } from '@custom-ui/special/item';`,
         `import { WIDGET } from './widgets';`,
-        `import 'toString';`,
         `export const ALL = [R1, R2, PAGE, DUAL, C1, C2, ORDERS_SVC, APP_V1, LIB_V1, SPECIAL_ITEM, WIDGET];`,
       ].join('\n') + '\n',
     );
@@ -2113,6 +2110,18 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
     );
 
     const outDir = path.join(wsDir, 'dist', 'web');
+
+    // L-4: with a null-prototype import map, `toString` is NOT resolved through Object.prototype.toString.
+    // It is therefore an unmapped bare import, which now fails the build instead of shipping verbatim.
+    const appTsPath = path.join(wsDir, 'apps', 'web', 'app.ts');
+    const appTsSource = fs.readFileSync(appTsPath, 'utf8');
+    fs.writeFileSync(appTsPath, `import 'toString';\n${appTsSource}`);
+    await assert.rejects(
+      buildProject({ dir: path.join(wsDir, 'apps', 'web'), out: outDir, workspaceRoot: wsDir, silent: true }),
+      /"toString" \(no import map entry\)/,
+    );
+    fs.writeFileSync(appTsPath, appTsSource);
+
     const res = await buildProject({
       dir: path.join(wsDir, 'apps', 'web'),
       out: outDir,
@@ -2162,8 +2171,6 @@ describe('Workspace Generators, Task Runner, Local Cache & Git Affected', () => 
     assert.match(hashedLibV1 || '', /^\/libs\/ui\/v1\.0\/index\.[0-9a-f]{8}\.js$/);
     assert.equal(res.prodImports['@custom-ui/v1.0'], hashedLibV1);
 
-    // L-4: Null-prototype baseImports leaves `toString` untouched without matching Object.prototype.toString
-    assert.ok(builtApp.includes(`import 'toString';`), `Null-prototype baseImports must leave 'toString' untouched, got:\n${builtApp}`);
     // L-4: Longest-prefix-first matching (`@custom-ui/special/item` -> `/libs/special/item.<hash>.js`) & `<script type="module" src="/entry">` modulepreload
     const hashedSpecialItem = res.manifest['/libs/special/item.js'];
     assert.match(hashedSpecialItem || '', /^\/libs\/special\/item\.[0-9a-f]{8}\.js$/);

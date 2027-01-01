@@ -114,6 +114,7 @@ export {
   DefaultExceptionFilter,
   normalizeToHttpException,
   exceptionToResponse,
+  ERROR_FORMATS,
 } from './exceptions.js';
 
 // Styled Dev / JSON Prod Logger
@@ -147,7 +148,9 @@ export {
   csrf,
   MemoryRateLimitStore,
   rateLimit,
+  resolveClientIp,
 } from './security.js';
+export { Throttle, SkipThrottle, ThrottleGuard, ThrottlerException } from './throttle.js';
 export {
   AUTH_OPTIONS,
   AuthModule,
@@ -189,6 +192,18 @@ export {
   HealthModule,
   HealthService,
 } from './health.js';
+export {
+  METRICS_OPTIONS,
+  PROMETHEUS_CONTENT_TYPE,
+  DEFAULT_HISTOGRAM_BUCKETS,
+  CounterMetric,
+  GaugeMetric,
+  HistogramMetric,
+  MetricsRegistry,
+  MetricsService,
+  MetricsModule,
+  createOpenTelemetryBridge,
+} from './metrics.js';
 export {
   ORM_OPTIONS,
   DATA_SOURCE_TOKEN,
@@ -246,6 +261,9 @@ export {
   UseFilters,
   SetMetadata,
   RawBodyCapture,
+  createParamDecorator,
+  Redirect,
+  applyDecorators,
   Version,
   OnModuleInit,
   OnInit,

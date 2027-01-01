@@ -45,14 +45,36 @@ export function isError(value) {
   return value instanceof Error || Object.prototype.toString.call(value) === '[object Error]';
 }
 
+/** `NODE_ENV` values (trimmed, lowercased) that explicitly opt out of the production posture. */
+export const NON_PRODUCTION_NODE_ENVS = Object.freeze(new Set(['development', 'dev', 'test', 'testing', 'local']));
+
+let warnedUnsetNodeEnv = false;
+
 /**
- * Detect whether the current process is running in a production environment
- * (`NODE_ENV` trimmed and case-insensitively equal to `'production'` or `'prod'`).
+ * Detect whether the current process must use its production posture. Fails closed: anything
+ * other than an explicit non-production `NODE_ENV` (`development`, `dev`, `test`, `testing`,
+ * `local`; trimmed, case-insensitive) is production. That includes `staging`, `live`, typos and
+ * an unset `NODE_ENV`, so a deployment that forgets the variable never ships DevTools, the
+ * unauthenticated dev admin option or internal error details.
+ *
+ * An unset `NODE_ENV` under the Node test runner (`NODE_TEST_CONTEXT`) counts as `test`. The
+ * `nulweld dev`, `nulweld server --watch` and `nulweld test` commands set `NODE_ENV` for you.
  * @returns {boolean}
  */
 export function isProductionEnv() {
   const env = String(process.env.NODE_ENV || '').trim().toLowerCase();
-  return env === 'production' || env === 'prod';
+  if (NON_PRODUCTION_NODE_ENVS.has(env)) return false;
+  if (env === '') {
+    if (process.env.NODE_TEST_CONTEXT) return false;
+    if (!warnedUnsetNodeEnv) {
+      warnedUnsetNodeEnv = true;
+      console.warn(
+        '[nulweld] NODE_ENV is not set: using production defaults (DevTools off, error details hidden, ' +
+          'secure cookies). Set NODE_ENV=development for local development.'
+      );
+    }
+  }
+  return true;
 }
 
 const MAX_COMPAT_WILDCARDS = 4;

@@ -1,8 +1,15 @@
 // @ts-check
-import { createToken } from '../core/index.js';
+import { createToken, VERSION } from '../core/index.js';
 
 export const HTTP_TOKEN = createToken('@nulweld/http');
 export const TYPED_HTTP_TOKEN = createToken('@nulweld/http:typed');
+
+/**
+ * Brand carried by every `HttpError` (registry symbol, so it survives duplicate module copies).
+ * `@nulweld/server` uses it to recognise a failed outbound call without depending on this package
+ * or guessing from the error's name.
+ */
+export const HTTP_ERROR_BRAND = Symbol.for('nulweld.http.HttpError');
 
 /**
  * Typed HTTP error carrying response metadata and parsed error body.
@@ -24,11 +31,41 @@ export class HttpError extends Error {
   }
 }
 
+Object.defineProperty(HttpError.prototype, HTTP_ERROR_BRAND, { value: true });
+
+/**
+ * Normalize `Headers`, `[name, value][]` tuple arrays (`HeadersInit`), or plain header objects
+ * into `[key, value]` entries.
+ * @param {any} src
+ * @returns {Array<[string, any]>}
+ */
+function toHeaderEntries(src) {
+  if (!src) return [];
+  if (typeof Headers !== 'undefined' && src instanceof Headers) {
+    return Array.from(src.entries());
+  }
+  if (Array.isArray(src)) {
+    /** @type {Array<[string, any]>} */
+    const out = [];
+    for (let i = 0; i < src.length; i++) {
+      const entry = src[i];
+      if (Array.isArray(entry) && entry.length >= 2) {
+        out.push([String(entry[0]), entry[1]]);
+      }
+    }
+    return out;
+  }
+  if (typeof src === 'object') {
+    return Object.entries(src);
+  }
+  return [];
+}
+
 /**
  * Merge header objects case-insensitively while preserving caller casing.
  * Passing `undefined` or `null` for a header value removes any inherited value.
- * @param {Record<string, string | undefined | null> | Headers} [baseHeaders]
- * @param {Record<string, string | undefined | null> | Headers} [overrideHeaders]
+ * @param {Record<string, string | undefined | null> | Headers | ReadonlyArray<[string, string | undefined | null]>} [baseHeaders]
+ * @param {Record<string, string | undefined | null> | Headers | ReadonlyArray<[string, string | undefined | null]>} [overrideHeaders]
  * @returns {Record<string, string>}
  */
 function mergeHeaders(baseHeaders, overrideHeaders) {
@@ -36,11 +73,7 @@ function mergeHeaders(baseHeaders, overrideHeaders) {
   const map = new Map();
 
   const apply = (src) => {
-    if (!src) return;
-    const entries =
-      typeof Headers !== 'undefined' && src instanceof Headers
-        ? Array.from(src.entries())
-        : Object.entries(src);
+    const entries = toHeaderEntries(src);
     for (const [k, v] of entries) {
       const lower = k.toLowerCase();
       if (v === undefined || v === null) {
@@ -63,7 +96,7 @@ function mergeHeaders(baseHeaders, overrideHeaders) {
 }
 
 /**
- * @param {Record<string, string> | Headers | null | undefined} headers
+ * @param {Record<string, string> | Headers | ReadonlyArray<[string, string]> | null | undefined} headers
  * @param {string} lowerName
  * @returns {boolean}
  */
@@ -72,15 +105,186 @@ function hasHeader(headers, lowerName) {
   if (typeof Headers !== 'undefined' && headers instanceof Headers) {
     return headers.has(lowerName);
   }
+  if (Array.isArray(headers)) {
+    return toHeaderEntries(headers).some(([k]) => k.toLowerCase() === lowerName);
+  }
   return Object.keys(headers).some((k) => k.toLowerCase() === lowerName);
 }
 
 const SYNTHETIC_ORIGIN = 'http://__nulweld_local_origin__.invalid';
 const SENSITIVE_HEADER_RE =
-  /^(?:authorization|proxy-authorization|cookie|.*(?:api-?key|auth|token|secret|session|credential).*)$/i;
+  /^(?:authorization|proxy-authorization|cookie|proxy-cookie|set-cookie)$|api-?key|access-?key|client-?key|master-?key|auth|token|secret|session|credential|signature/i;
 const ASCII_CONTROL_RE = /[\x00-\x1f\x7f]/;
 const PROTOCOL_RELATIVE_RE = /^(?:\/\/|\/\\|\\)/;
 const SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:/i;
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,/i;
+const UNSAFE_URL_SCHEME_RE = /^(?:javascript|vbscript|file):/i;
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+const DEFAULT_RETRY_METHODS = new Set(['GET', 'HEAD', 'PUT', 'DELETE', 'OPTIONS']);
+const DEFAULT_RETRY_STATUS_CODES = new Set([408, 429, 500, 502, 503, 504]);
+
+/**
+ * Reject dangerous executable/local URL schemes (`javascript:`, `vbscript:`, `file:`, and all
+ * `data:` URLs except an explicit safe raster base64 image allowlist, matching `@nulweld/web` `isUnsafeUrl`).
+ * @param {unknown} rawUrl
+ * @returns {boolean}
+ */
+function isUnsafeRequestUrl(rawUrl) {
+  const compact = String(rawUrl ?? '').replace(/[\x00-\x20\x7f]+/g, '');
+  if (UNSAFE_URL_SCHEME_RE.test(compact)) return true;
+  if (/^data:/i.test(compact)) {
+    return !SAFE_DATA_IMAGE_RE.test(compact);
+  }
+  return false;
+}
+
+/**
+ * Parse an HTTP `Retry-After` header value (delta-seconds or HTTP-date) into milliseconds.
+ * @param {string | null | undefined} value
+ * @returns {number | null}
+ */
+function parseRetryAfterMs(value) {
+  if (!value) return null;
+  const trimmed = String(value).trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    return Number.isFinite(secs) && secs >= 0 ? Math.ceil(secs * 1000) : null;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, dateMs - Date.now());
+  }
+  return null;
+}
+
+/**
+ * Normalize `retry` option (`number | HttpRetryOptions`) into a resolved config.
+ * Defaults to `limit: 0` (no retries) and idempotent methods only.
+ * @param {any} retryOpt
+ */
+function normalizeRetryConfig(retryOpt) {
+  if (!retryOpt) {
+    return {
+      limit: 0,
+      methods: DEFAULT_RETRY_METHODS,
+      statusCodes: DEFAULT_RETRY_STATUS_CODES,
+      delayMs: 200,
+      maxDelayMs: 10000,
+      respectRetryAfter: true,
+    };
+  }
+  if (typeof retryOpt === 'number') {
+    return {
+      limit: Number.isFinite(retryOpt) && retryOpt > 0 ? Math.floor(retryOpt) : 0,
+      methods: DEFAULT_RETRY_METHODS,
+      statusCodes: DEFAULT_RETRY_STATUS_CODES,
+      delayMs: 200,
+      maxDelayMs: 10000,
+      respectRetryAfter: true,
+    };
+  }
+  const limit =
+    typeof retryOpt.limit === 'number' && Number.isFinite(retryOpt.limit) && retryOpt.limit > 0
+      ? Math.floor(retryOpt.limit)
+      : 0;
+  const methods = Array.isArray(retryOpt.methods)
+    ? new Set(retryOpt.methods.map((m) => String(m).toUpperCase()))
+    : DEFAULT_RETRY_METHODS;
+  const statusCodes = Array.isArray(retryOpt.statusCodes)
+    ? new Set(retryOpt.statusCodes.map(Number))
+    : DEFAULT_RETRY_STATUS_CODES;
+  const delayMs =
+    typeof retryOpt.delayMs === 'number' && Number.isFinite(retryOpt.delayMs) && retryOpt.delayMs >= 0
+      ? retryOpt.delayMs
+      : 200;
+  const maxDelayMs =
+    typeof retryOpt.maxDelayMs === 'number' && Number.isFinite(retryOpt.maxDelayMs) && retryOpt.maxDelayMs >= 0
+      ? retryOpt.maxDelayMs
+      : 10000;
+  return {
+    limit,
+    methods,
+    statusCodes,
+    delayMs,
+    maxDelayMs,
+    respectRetryAfter: retryOpt.respectRetryAfter !== false,
+  };
+}
+
+/**
+ * Sleep for `ms` milliseconds while respecting an optional `AbortSignal` with zero listener leaks.
+ * @param {number} ms
+ * @param {AbortSignal | undefined} signal
+ * @returns {Promise<void>}
+ */
+function sleepWithAbort(ms, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
+/**
+ * Resolve a redirect `Location` header relative to `currentUrl`, enforce an `http:`/`https:`
+ * protocol allowlist, and determine whether the hop crosses origins.
+ * @param {string} currentUrl
+ * @param {string} locationHeader
+ * @returns {{ nextUrl: string, crossOrigin: boolean, protocol: string }}
+ */
+function resolveRedirectTarget(currentUrl, locationHeader) {
+  const loc =
+    typeof globalThis !== 'undefined'
+      ? (/** @type {any} */ (globalThis).location ?? /** @type {any} */ (globalThis).window?.location)
+      : undefined;
+  const hasPageOrigin = Boolean(loc && loc.origin && loc.origin !== 'null');
+  const pageOrigin = hasPageOrigin ? loc.origin : SYNTHETIC_ORIGIN;
+  let currentParsed;
+  if (hasPageOrigin && loc.href) {
+    try {
+      currentParsed = new URL(currentUrl, loc.href);
+    } catch {
+      currentParsed = new URL(currentUrl, pageOrigin);
+    }
+  } else {
+    currentParsed = new URL(currentUrl, pageOrigin);
+  }
+  const nextParsed = new URL(locationHeader, currentParsed);
+  const cleanedCurrent = String(currentUrl ?? '').replace(/[\x00-\x1f\x7f]+/g, '').trim();
+  const cleanedLocation = String(locationHeader ?? '').replace(/[\x00-\x1f\x7f]+/g, '').trim();
+  const isRelativeToSyntheticOrigin =
+    pageOrigin === SYNTHETIC_ORIGIN &&
+    currentParsed.origin === SYNTHETIC_ORIGIN &&
+    !SCHEME_PREFIX_RE.test(cleanedCurrent) &&
+    !PROTOCOL_RELATIVE_RE.test(cleanedCurrent);
+  const locationHasAuthority =
+    SCHEME_PREFIX_RE.test(cleanedLocation) || PROTOCOL_RELATIVE_RE.test(cleanedLocation);
+  const crossOrigin =
+    (isRelativeToSyntheticOrigin && locationHasAuthority) ||
+    !currentParsed.origin ||
+    currentParsed.origin === 'null' ||
+    !nextParsed.origin ||
+    nextParsed.origin === 'null' ||
+    currentParsed.origin !== nextParsed.origin;
+  const nextUrl =
+    isRelativeToSyntheticOrigin && !locationHasAuthority && nextParsed.origin === SYNTHETIC_ORIGIN
+      ? nextParsed.pathname + nextParsed.search + nextParsed.hash
+      : nextParsed.href;
+  return { nextUrl, crossOrigin, protocol: nextParsed.protocol.toLowerCase() };
+}
 
 /**
  * Detect protocol-relative URLs (`//`, `/\`, `\`), scheme-prefixed relative URLs (`http:evil.com`),
@@ -139,17 +343,27 @@ function isCrossOriginUrl(baseUrl, resolvedUrl) {
   const hasPageOrigin = Boolean(loc && loc.origin && loc.origin !== 'null');
   const pageOrigin = hasPageOrigin ? loc.origin : SYNTHETIC_ORIGIN;
   const normalizedBase = baseUrl ? String(baseUrl).replace(/[\x00-\x1f\x7f]+/g, '').trim() : '';
+  const normalizedTarget = String(resolvedUrl ?? '')
+    .replace(/[\x00-\x1f\x7f]+/g, '')
+    .trim()
+    .replace(/^\/\\+/, '//')
+    .replace(/^\\+/, '//');
+  if (!hasPageOrigin) {
+    const baseHasAuthority =
+      Boolean(normalizedBase) &&
+      (SCHEME_PREFIX_RE.test(normalizedBase) || PROTOCOL_RELATIVE_RE.test(normalizedBase));
+    const targetHasAuthority =
+      SCHEME_PREFIX_RE.test(normalizedTarget) || PROTOCOL_RELATIVE_RE.test(normalizedTarget);
+    if (baseHasAuthority !== targetHasAuthority) {
+      return true;
+    }
+  }
   const baseOrigin = normalizedBase
     ? resolveOrigin(
         normalizedBase,
         !hasPageOrigin && SCHEME_PREFIX_RE.test(normalizedBase) ? undefined : pageOrigin,
       )
     : pageOrigin;
-  const normalizedTarget = String(resolvedUrl ?? '')
-    .replace(/[\x00-\x1f\x7f]+/g, '')
-    .trim()
-    .replace(/^\/\\+/, '//')
-    .replace(/^\\+/, '//');
   const targetOrigin = resolveOrigin(
     normalizedTarget,
     !hasPageOrigin && SCHEME_PREFIX_RE.test(normalizedTarget) ? undefined : pageOrigin,
@@ -161,17 +375,13 @@ function isCrossOriginUrl(baseUrl, resolvedUrl) {
 /**
  * Filter sensitive authentication/credential headers from client-level default headers
  * before sending a cross-origin request.
- * @param {Record<string, string | undefined | null> | Headers} defaultHeaders
+ * @param {Record<string, string | undefined | null> | Headers | ReadonlyArray<[string, string | undefined | null]>} defaultHeaders
  * @returns {Record<string, string>}
  */
 function stripSensitiveHeaders(defaultHeaders) {
   /** @type {Record<string, string>} */
   const safe = {};
-  if (!defaultHeaders) return safe;
-  const entries =
-    typeof Headers !== 'undefined' && defaultHeaders instanceof Headers
-      ? Array.from(defaultHeaders.entries())
-      : Object.entries(defaultHeaders);
+  const entries = toHeaderEntries(defaultHeaders);
   for (const [k, v] of entries) {
     if (v === undefined || v === null) continue;
     if (SENSITIVE_HEADER_RE.test(k)) continue;
@@ -195,7 +405,7 @@ function buildUrl(baseUrl, path, params, allowProtocolRelative = true) {
   }
   const trimmedPath = rawPath.trim();
   let url;
-  if (/^https?:\/\//i.test(trimmedPath) || trimmedPath.startsWith('//')) {
+  if (/^https?:\/\//i.test(trimmedPath) || trimmedPath.startsWith('//') || /^data:/i.test(trimmedPath)) {
     url = rawPath;
   } else if (!baseUrl) {
     url = rawPath;
@@ -363,8 +573,11 @@ async function parseResponseBody(response, responseType, fallbackUrl = '') {
  * Create a zero-dependency Fetch HTTP client & Nulweld plugin.
  * @param {{
  *   baseUrl?: string,
- *   headers?: Record<string, string | undefined | null> | Headers,
+ *   headers?: Record<string, string | undefined | null> | Headers | ReadonlyArray<[string, string | undefined | null]>,
  *   timeoutMs?: number,
+ *   credentials?: RequestCredentials,
+ *   retry?: number | { limit?: number, methods?: string[], statusCodes?: number[], delayMs?: number, maxDelayMs?: number, respectRetryAfter?: boolean },
+ *   safeRedirects?: boolean | { maxRedirects?: number },
  *   onRequest?: (config: any) => any | Promise<any>,
  *   onError?: (error: HttpError, config: any) => any | Promise<any>,
  *   fetch?: typeof globalThis.fetch
@@ -375,17 +588,35 @@ export function createHttpClient({
   headers: defaultHeaders = {},
   timeoutMs = 15000,
   credentials: defaultCredentials,
+  retry: defaultRetry = 0,
+  safeRedirects: defaultSafeRedirects = false,
   onRequest,
   onError,
   fetch: customFetch,
 } = {}) {
   /**
-   * Perform an HTTP request with interceptors, timeout abort, and automatic JSON handling.
+   * Perform an HTTP request with interceptors, timeout abort, optional retries & safe redirects, and automatic JSON handling.
    * @param {string} path
    * @param {any} [opts]
    */
   async function request(path, opts = {}) {
+    if (isUnsafeRequestUrl(path)) {
+      throw new HttpError({
+        message: `Unsafe URL scheme is not allowed: "${String(path)}"`,
+        status: 0,
+        statusText: 'Unsafe URL',
+        url: String(path),
+      });
+    }
     const resolvedUrl = buildUrl(baseUrl, path, opts.params ?? opts.query, !opts._fromRouteTemplate);
+    if (isUnsafeRequestUrl(resolvedUrl)) {
+      throw new HttpError({
+        message: `Unsafe URL scheme is not allowed: "${resolvedUrl}"`,
+        status: 0,
+        statusText: 'Unsafe URL',
+        url: resolvedUrl,
+      });
+    }
     const fetchFn = customFetch || globalThis.fetch;
     if (typeof fetchFn !== 'function') {
       throw new HttpError({
@@ -404,13 +635,13 @@ export function createHttpClient({
     /** @type {Set<string>} */
     const explicitOptHeaderKeys = new Set();
     if (opts.headers) {
-      const optEntries =
-        typeof Headers !== 'undefined' && opts.headers instanceof Headers
-          ? Array.from(opts.headers.entries())
-          : Object.entries(opts.headers);
+      const optEntries = toHeaderEntries(opts.headers);
       for (const [k, v] of optEntries) {
-        if (v !== undefined && v !== null) {
-          explicitOptHeaderKeys.add(k.toLowerCase());
+        const lower = k.toLowerCase();
+        if (v === undefined || v === null) {
+          explicitOptHeaderKeys.delete(lower);
+        } else {
+          explicitOptHeaderKeys.add(lower);
         }
       }
     }
@@ -424,6 +655,8 @@ export function createHttpClient({
       responseType: opts.responseType || 'auto',
       signal: opts.signal,
       credentials: effectiveCredentials,
+      retry: opts.retry !== undefined ? opts.retry : defaultRetry,
+      safeRedirects: opts.safeRedirects !== undefined ? opts.safeRedirects : defaultSafeRedirects,
     };
 
     if (typeof onRequest === 'function') {
@@ -431,14 +664,27 @@ export function createHttpClient({
       if (updated && typeof updated === 'object') {
         config = updated;
       }
+      config.url = String(config.url ?? '');
+      if (isUnsafeRequestUrl(config.url)) {
+        throw new HttpError({
+          message: `Unsafe URL scheme is not allowed: "${config.url}"`,
+          status: 0,
+          statusText: 'Unsafe URL',
+          url: config.url,
+        });
+      }
       config.headers = mergeHeaders(config.headers);
-      if (isCrossOriginUrl(baseUrl, config.url)) {
+      const originChanged = isCrossOriginUrl(resolvedUrl, config.url);
+      if (originChanged || isCrossOriginUrl(baseUrl, config.url)) {
         for (const k of Object.keys(config.headers)) {
-          if (SENSITIVE_HEADER_RE.test(k) && !explicitOptHeaderKeys.has(k.toLowerCase())) {
+          if (
+            SENSITIVE_HEADER_RE.test(k) &&
+            (originChanged || !explicitOptHeaderKeys.has(k.toLowerCase()))
+          ) {
             delete config.headers[k];
           }
         }
-        if (opts.credentials === undefined) {
+        if (originChanged || opts.credentials === undefined) {
           config.credentials = undefined;
         }
       }
@@ -449,159 +695,399 @@ export function createHttpClient({
     const allowsBody = method !== 'GET' && method !== 'HEAD';
 
     let serializedBody = allowsBody ? config.body : undefined;
-    if (allowsBody && serializedBody !== undefined && serializedBody !== null && !isRawBody(serializedBody)) {
+    if (
+      allowsBody &&
+      typeof FormData !== 'undefined' &&
+      serializedBody instanceof FormData &&
+      !explicitOptHeaderKeys.has('content-type')
+    ) {
+      for (const k of Object.keys(config.headers)) {
+        if (k.toLowerCase() === 'content-type') {
+          delete config.headers[k];
+        }
+      }
+    } else if (allowsBody && serializedBody !== undefined && serializedBody !== null && !isRawBody(serializedBody)) {
       serializedBody = JSON.stringify(serializedBody);
       if (!hasHeader(config.headers, 'content-type')) {
         config.headers['Content-Type'] = 'application/json';
       }
     }
 
-    const controller = new AbortController();
-    let timedOut = false;
-    /** @type {ReturnType<typeof setTimeout> | null} */
-    let timer = null;
-
-    const externalSignal = config.signal;
     const isRawResponse = config.responseType === 'raw';
-    const useSignalAny =
-      isRawResponse &&
-      Boolean(externalSignal) &&
-      typeof AbortSignal !== 'undefined' &&
-      typeof AbortSignal.any === 'function' &&
-      externalSignal instanceof AbortSignal;
+    const retryCfg = normalizeRetryConfig(config.retry);
+    const isStreamBody = typeof ReadableStream !== 'undefined' && serializedBody instanceof ReadableStream;
+    const canRetryRequest = retryCfg.limit > 0 && retryCfg.methods.has(method) && !isStreamBody;
+    const safeRedirectsCfg = config.safeRedirects;
+    const useSafeRedirects = Boolean(safeRedirectsCfg);
+    const maxRedirects =
+      typeof safeRedirectsCfg === 'object' &&
+      safeRedirectsCfg !== null &&
+      typeof safeRedirectsCfg.maxRedirects === 'number' &&
+      Number.isFinite(safeRedirectsCfg.maxRedirects)
+        ? Math.max(0, Math.floor(safeRedirectsCfg.maxRedirects))
+        : 5;
 
-    const onExternalAbort = () => {
-      controller.abort(externalSignal?.reason);
-    };
+    const hasTimeout = config.timeoutMs > 0 && Number.isFinite(config.timeoutMs);
+    const deadline = hasTimeout ? Date.now() + config.timeoutMs : Infinity;
 
-    if (externalSignal && !useSignalAny) {
-      if (externalSignal.aborted) {
-        controller.abort(externalSignal.reason);
-      } else {
-        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    for (let attempt = 0; ; attempt++) {
+      const remainingMs = hasTimeout ? deadline - Date.now() : config.timeoutMs;
+      if (hasTimeout && remainingMs <= 0) {
+        const timeoutErr = new HttpError({
+          message: `Request timed out after ${config.timeoutMs}ms`,
+          status: 408,
+          statusText: 'Request Timeout',
+          body: null,
+          url: config.url,
+        });
+        if (typeof onError === 'function') {
+          await onError(timeoutErr, config);
+        }
+        throw timeoutErr;
       }
-    }
 
-    const requestSignal = useSignalAny
-      ? AbortSignal.any([controller.signal, externalSignal])
-      : controller.signal;
+      const controller = new AbortController();
+      let timedOut = false;
+      /** @type {ReturnType<typeof setTimeout> | null} */
+      let timer = null;
 
-    if (config.timeoutMs > 0 && Number.isFinite(config.timeoutMs)) {
-      timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, config.timeoutMs);
-    }
+      const externalSignal = config.signal;
+      const useSignalAny =
+        isRawResponse &&
+        Boolean(externalSignal) &&
+        typeof AbortSignal !== 'undefined' &&
+        typeof AbortSignal.any === 'function' &&
+        externalSignal instanceof AbortSignal;
 
-    const cleanupAbort = (detachExternal = true) => {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (detachExternal && externalSignal && !useSignalAny) {
-        externalSignal.removeEventListener('abort', onExternalAbort);
-      }
-    };
-
-    /** @type {Response | undefined} */
-    let response;
-    let parsedBody;
-    try {
-      /** @type {RequestInit} */
-      const init = {
-        method,
-        headers: config.headers,
-        signal: requestSignal,
+      const onExternalAbort = () => {
+        controller.abort(externalSignal?.reason);
       };
-      if (allowsBody && serializedBody !== undefined && serializedBody !== null) {
-        init.body = serializedBody;
-      }
-      if (config.credentials !== undefined) {
-        init.credentials = config.credentials;
+
+      if (externalSignal && !useSignalAny) {
+        if (externalSignal.aborted) {
+          controller.abort(externalSignal.reason);
+        } else {
+          externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
       }
 
-      response = await fetchFn(config.url, init);
+      const requestSignal = useSignalAny
+        ? AbortSignal.any([controller.signal, externalSignal])
+        : controller.signal;
 
-      if (isRawResponse) {
-        parsedBody = response;
-      } else {
-        parsedBody = await raceBodyWithAbort(
-          parseResponseBody(response, config.responseType, config.url),
-          requestSignal,
-          response
-        );
+      if (hasTimeout) {
+        timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, remainingMs);
       }
-    } catch (err) {
-      const wasTimedOut = timedOut;
-      const wasAborted = requestSignal.aborted;
-      cleanupAbort(true);
-      const httpErr = wasTimedOut
-        ? new HttpError({
+
+      const cleanupAbort = (detachExternal = true) => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (detachExternal && externalSignal && !useSignalAny) {
+          externalSignal.removeEventListener('abort', onExternalAbort);
+        }
+      };
+
+      /** @type {Response | undefined} */
+      let response;
+      let parsedBody;
+      let currentUrl = config.url;
+      let attemptError = null;
+      let shouldRetryStatus = false;
+
+      try {
+        let hopMethod = method;
+        let hopHeaders = { ...config.headers };
+        let hopBody = allowsBody && serializedBody !== undefined && serializedBody !== null ? serializedBody : undefined;
+        let hopCredentials = config.credentials;
+
+        for (let redirectCount = 0; ; redirectCount++) {
+          response = undefined;
+          /** @type {RequestInit} */
+          const init = {
+            method: hopMethod,
+            headers: hopHeaders,
+            signal: requestSignal,
+          };
+          if (hopBody !== undefined && hopMethod !== 'GET' && hopMethod !== 'HEAD') {
+            init.body = hopBody;
+          }
+          if (hopCredentials !== undefined) {
+            init.credentials = hopCredentials;
+          }
+          if (useSafeRedirects) {
+            init.redirect = 'manual';
+          }
+
+          response = await fetchFn(currentUrl, init);
+
+          if (useSafeRedirects && response.type === 'opaqueredirect') {
+            try {
+              response.body?.cancel?.().catch?.(() => {});
+            } catch {}
+            throw new HttpError({
+              message:
+                'Cannot follow opaque redirect because the Location header is not accessible in browser manual redirect mode',
+              status: 0,
+              statusText: 'Opaque Redirect',
+              body: null,
+              url: currentUrl,
+            });
+          }
+
+          if (useSafeRedirects && REDIRECT_STATUS_CODES.has(response.status)) {
+            const locationHeader = response.headers?.get?.('location')?.trim();
+            if (locationHeader) {
+              try {
+                response.body?.cancel?.().catch?.(() => {});
+              } catch {}
+              if (redirectCount >= maxRedirects) {
+                throw new HttpError({
+                  message: `Maximum redirects (${maxRedirects}) exceeded`,
+                  status: response.status,
+                  statusText: 'Too Many Redirects',
+                  body: null,
+                  url: currentUrl,
+                });
+              }
+              if (isUnsafeRequestUrl(locationHeader)) {
+                throw new HttpError({
+                  message: `Unsafe redirect target "${locationHeader}" is not allowed`,
+                  status: 0,
+                  statusText: 'Unsafe Redirect',
+                  body: null,
+                  url: currentUrl,
+                });
+              }
+              let resolvedRedirect;
+              try {
+                resolvedRedirect = resolveRedirectTarget(currentUrl, locationHeader);
+              } catch (urlErr) {
+                throw new HttpError({
+                  message: `Invalid redirect target "${locationHeader}"`,
+                  status: 0,
+                  statusText: 'Invalid Redirect',
+                  body: null,
+                  url: currentUrl,
+                  cause: urlErr,
+                });
+              }
+              const { nextUrl, crossOrigin: hopCrossOrigin, protocol: nextProtocol } = resolvedRedirect;
+              if (nextProtocol !== 'http:' && nextProtocol !== 'https:') {
+                throw new HttpError({
+                  message: `Unsafe redirect protocol "${nextProtocol}" in "${locationHeader}" is not allowed`,
+                  status: 0,
+                  statusText: 'Unsafe Redirect',
+                  body: null,
+                  url: currentUrl,
+                });
+              }
+              if (hopCrossOrigin) {
+                for (const k of Object.keys(hopHeaders)) {
+                  if (SENSITIVE_HEADER_RE.test(k)) {
+                    delete hopHeaders[k];
+                  }
+                }
+                hopCredentials = undefined;
+              }
+              if (
+                (response.status === 303 && hopMethod !== 'GET' && hopMethod !== 'HEAD') ||
+                ((response.status === 301 || response.status === 302) && hopMethod === 'POST')
+              ) {
+                hopMethod = 'GET';
+                hopBody = undefined;
+                for (const k of Object.keys(hopHeaders)) {
+                  const kl = k.toLowerCase();
+                  if (kl === 'content-type' || kl === 'content-length') {
+                    delete hopHeaders[k];
+                  }
+                }
+              }
+              currentUrl = nextUrl;
+              continue;
+            }
+          }
+
+          break;
+        }
+
+        shouldRetryStatus =
+          !isRawResponse &&
+          Boolean(response) &&
+          !response.ok &&
+          canRetryRequest &&
+          attempt < retryCfg.limit &&
+          retryCfg.statusCodes.has(response.status) &&
+          !externalSignal?.aborted;
+
+        if (shouldRetryStatus) {
+          try {
+            response.body?.cancel?.().catch?.(() => {});
+          } catch {}
+        } else if (isRawResponse) {
+          parsedBody = response;
+        } else {
+          parsedBody = await raceBodyWithAbort(
+            parseResponseBody(response, config.responseType, currentUrl),
+            requestSignal,
+            response
+          );
+        }
+      } catch (err) {
+        const wasTimedOut = timedOut;
+        const wasAborted = requestSignal.aborted;
+        const externallyAborted = Boolean(externalSignal?.aborted);
+        cleanupAbort(true);
+
+        const shouldRetryNetwork =
+          canRetryRequest &&
+          attempt < retryCfg.limit &&
+          !wasTimedOut &&
+          !externallyAborted &&
+          !response &&
+          !(err instanceof HttpError);
+
+        if (shouldRetryNetwork) {
+          const delay = Math.min(retryCfg.maxDelayMs, retryCfg.delayMs * Math.pow(2, attempt));
+          if (hasTimeout && Date.now() + delay >= deadline) {
+            attemptError = new HttpError({
+              message: `Request timed out after ${config.timeoutMs}ms`,
+              status: 408,
+              statusText: 'Request Timeout',
+              body: null,
+              url: currentUrl,
+              cause: err,
+            });
+          } else {
+            try {
+              await sleepWithAbort(delay, externalSignal);
+              continue;
+            } catch (abortErr) {
+              attemptError = new HttpError({
+                message: abortErr?.message || 'The operation was aborted.',
+                status: 0,
+                statusText: abortErr?.name || 'AbortError',
+                body: null,
+                url: currentUrl,
+                cause: abortErr,
+              });
+            }
+          }
+        } else {
+          attemptError = wasTimedOut
+            ? new HttpError({
+                message: `Request timed out after ${config.timeoutMs}ms`,
+                status: 408,
+                statusText: 'Request Timeout',
+                body: null,
+                url: currentUrl,
+                cause: err,
+              })
+            : err instanceof HttpError
+              ? err
+              : !response || wasAborted
+                ? new HttpError({
+                    message: err?.message || 'Network Error',
+                    status: 0,
+                    statusText: err?.name || 'Network Error',
+                    body: null,
+                    url: currentUrl,
+                    cause: err,
+                  })
+                : new HttpError({
+                    message: err?.message || 'Response Parse Error',
+                    status: response.status,
+                    statusText: response.statusText,
+                    body: null,
+                    url: currentUrl,
+                    cause: err,
+                  });
+        }
+      } finally {
+        const keepRawAbort = isRawResponse && !attemptError && Boolean(response) && Boolean(response.body);
+        cleanupAbort(!keepRawAbort);
+      }
+
+      if (attemptError) {
+        if (typeof onError === 'function') {
+          await onError(attemptError, config);
+        }
+        throw attemptError;
+      }
+
+      if (shouldRetryStatus && response) {
+        const retryAfterMs = retryCfg.respectRetryAfter
+          ? parseRetryAfterMs(response.headers?.get?.('retry-after'))
+          : null;
+        const rawDelay = retryAfterMs !== null ? retryAfterMs : retryCfg.delayMs * Math.pow(2, attempt);
+        const delay = Math.min(retryCfg.maxDelayMs, rawDelay);
+        if (timedOut || (hasTimeout && Date.now() + delay >= deadline)) {
+          const timeoutErr = new HttpError({
             message: `Request timed out after ${config.timeoutMs}ms`,
             status: 408,
             statusText: 'Request Timeout',
             body: null,
-            url: config.url,
-            cause: err,
-          })
-        : err instanceof HttpError
-          ? err
-          : !response || wasAborted
-            ? new HttpError({
-                message: err?.message || 'Network Error',
-                status: 0,
-                statusText: err?.name || 'Network Error',
-                body: null,
-                url: config.url,
-                cause: err,
-              })
-            : new HttpError({
-                message: err?.message || 'Response Parse Error',
-                status: response.status,
-                statusText: response.statusText,
-                body: null,
-                url: config.url,
-                cause: err,
-              });
-
-      if (typeof onError === 'function') {
-        await onError(httpErr, config);
+            url: currentUrl,
+          });
+          if (typeof onError === 'function') {
+            await onError(timeoutErr, config);
+          }
+          throw timeoutErr;
+        }
+        try {
+          await sleepWithAbort(delay, externalSignal);
+          continue;
+        } catch (abortErr) {
+          const abortHttpErr = new HttpError({
+            message: abortErr?.message || 'The operation was aborted.',
+            status: 0,
+            statusText: abortErr?.name || 'AbortError',
+            body: null,
+            url: currentUrl,
+            cause: abortErr,
+          });
+          if (typeof onError === 'function') {
+            await onError(abortHttpErr, config);
+          }
+          throw abortHttpErr;
+        }
       }
-      throw httpErr;
-    } finally {
-      cleanupAbort(!(isRawResponse && Boolean(response)));
-    }
 
-    if (config.responseType !== 'raw' && !response.ok) {
-      const bodyMsg =
-        parsedBody && typeof parsedBody === 'object'
-          ? typeof parsedBody.message === 'string'
-            ? parsedBody.message
-            : typeof parsedBody.detail === 'string'
-              ? parsedBody.detail
-              : typeof parsedBody.title === 'string'
-                ? parsedBody.title
-                : undefined
-          : undefined;
-      const httpErr = new HttpError({
-        message: bodyMsg || `HTTP ${response.status} ${response.statusText || ''}`.trim(),
-        status: response.status,
-        statusText: response.statusText,
-        body: parsedBody,
-        url: config.url,
-      });
-      if (typeof onError === 'function') {
-        await onError(httpErr, config);
+      if (config.responseType !== 'raw' && response && !response.ok) {
+        const bodyMsg =
+          parsedBody && typeof parsedBody === 'object'
+            ? typeof parsedBody.message === 'string'
+              ? parsedBody.message
+              : typeof parsedBody.detail === 'string'
+                ? parsedBody.detail
+                : typeof parsedBody.title === 'string'
+                  ? parsedBody.title
+                  : undefined
+            : undefined;
+        const httpErr = new HttpError({
+          message: bodyMsg || `HTTP ${response.status} ${response.statusText || ''}`.trim(),
+          status: response.status,
+          statusText: response.statusText,
+          body: parsedBody,
+          url: currentUrl,
+        });
+        if (typeof onError === 'function') {
+          await onError(httpErr, config);
+        }
+        throw httpErr;
       }
-      throw httpErr;
-    }
 
-    return parsedBody;
+      return parsedBody;
+    }
   }
 
   const client = {
     name: '@nulweld/http',
-    version: '0.1.0',
+    version: VERSION,
     baseUrl: String(baseUrl || ''),
     request,
     /**
@@ -1099,9 +1585,11 @@ function resolveTypedPluginName(explicitName, token) {
  * @param {{
  *   name?: string,
  *   baseUrl?: string,
- *   headers?: Record<string, string | undefined | null> | Headers,
+ *   headers?: Record<string, string | undefined | null> | Headers | ReadonlyArray<[string, string | undefined | null]>,
  *   timeoutMs?: number,
  *   credentials?: RequestCredentials,
+ *   retry?: number | { limit?: number, methods?: string[], statusCodes?: number[], delayMs?: number, maxDelayMs?: number, respectRetryAfter?: boolean },
+ *   safeRedirects?: boolean | { maxRedirects?: number },
  *   onRequest?: (config: any) => any | Promise<any>,
  *   onError?: (error: HttpError, config: any) => any | Promise<any>,
  *   fetch?: typeof globalThis.fetch,
@@ -1122,6 +1610,8 @@ export function createTypedClient(options = {}) {
     headers,
     timeoutMs,
     credentials,
+    retry,
+    safeRedirects,
     onRequest,
     onError,
     fetch: customFetch,
@@ -1136,6 +1626,8 @@ export function createTypedClient(options = {}) {
       headers,
       timeoutMs,
       credentials,
+      retry,
+      safeRedirects,
       onRequest,
       onError,
       fetch: customFetch,
@@ -1179,11 +1671,7 @@ export function createTypedClient(options = {}) {
           /** @type {Map<string, [string, string | undefined | null]>} */
           const map = new Map();
           const push = (src) => {
-            if (!src) return;
-            const entries =
-              typeof Headers !== 'undefined' && src instanceof Headers
-                ? Array.from(src.entries())
-                : Object.entries(src);
+            const entries = toHeaderEntries(src);
             for (const [k, v] of entries) {
               map.set(k.toLowerCase(), [k, v === undefined || v === null ? undefined : String(v)]);
             }
@@ -1208,6 +1696,8 @@ export function createTypedClient(options = {}) {
       responseType: callInput.responseType ?? leaf.responseType,
       signal: callInput.signal,
       credentials: callInput.credentials,
+      retry: callInput.retry,
+      safeRedirects: callInput.safeRedirects,
       _fromRouteTemplate: !isAbsoluteTemplate,
     });
   }
@@ -1238,7 +1728,7 @@ export function createTypedClient(options = {}) {
     const target = isRoot
       ? {
           name: pluginName,
-          version: '0.1.0',
+          version: VERSION,
           $http: httpClient,
           http: httpClient,
           $routes: routeTree,

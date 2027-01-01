@@ -120,7 +120,7 @@ function isIdentStart(code) {
     (code >= 97 && code <= 122) || // a-z
     code === 95 ||                 // _
     code === 36 ||                 // $
-    code >= 128
+    (code >= 128 && code !== 0xfeff && code !== 0x2028 && code !== 0x2029)
   );
 }
 
@@ -135,14 +135,25 @@ function isIdentPart(code) {
  * @param {number} code
  */
 function isWhitespace(code) {
-  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 0xfeff;
+  return (
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 11 ||
+    code === 12 ||
+    code === 0xfeff ||
+    code === 0x2028 ||
+    code === 0x2029
+  );
 }
 
 /**
+ * Recognize all four ECMAScript LineTerminator code units: `\n`, `\r`, `\u2028`, `\u2029`.
  * @param {number} code
  */
 function isLineBreak(code) {
-  return code === 10 || code === 13;
+  return code === 10 || code === 13 || code === 0x2028 || code === 0x2029;
 }
 
 /**
@@ -157,7 +168,7 @@ function getLineCol(source, offset) {
   const limit = Math.min(offset, source.length);
   for (let i = 0; i < limit; i++) {
     const ch = source.charCodeAt(i);
-    if (ch === 10) {
+    if (ch === 10 || ch === 0x2028 || ch === 0x2029) {
       line++;
       lastLineStart = i + 1;
     } else if (ch === 13) {
@@ -178,7 +189,7 @@ function preserveNewlines(text) {
   let nl = '';
   for (let i = 0; i < text.length; i++) {
     const ch = text.charCodeAt(i);
-    if (ch === 10) nl += '\n';
+    if (ch === 10 || ch === 0x2028 || ch === 0x2029) nl += '\n';
     else if (ch === 13) {
       if (i + 1 < text.length && text.charCodeAt(i + 1) === 10) i++;
       nl += '\n';
@@ -196,8 +207,7 @@ function preserveNewlines(text) {
  */
 function hasNewlineBetween(src, start, end) {
   for (let i = start; i < end; i++) {
-    const ch = src.charCodeAt(i);
-    if (ch === 10 || ch === 13) return true;
+    if (isLineBreak(src.charCodeAt(i))) return true;
   }
   return false;
 }
@@ -240,7 +250,7 @@ function skipRegex(src, p, end = src.length) {
       p += 2;
       continue;
     }
-    if (ch === 10 || ch === 13) break;
+    if (isLineBreak(ch)) break;
     if (ch === 91) inClass = true;
     else if (ch === 93) inClass = false;
     else if (ch === 47 && !inClass) {
@@ -2267,7 +2277,7 @@ function collapseInlineJs(expr) {
         lex.onOpenBrace(true);
         return chunk;
       }
-      // Escape raw newlines inside template literal as `\n` so the collapsed line stays 1 line!
+      // Escape raw newlines inside template literal as `\n` / `\u2028` / `\u2029` so the collapsed line stays 1 line!
       if (tc === 10) {
         chunk += '\\n';
         p++;
@@ -2279,6 +2289,16 @@ function collapseInlineJs(expr) {
         p++;
         continue;
       }
+      if (tc === 0x2028) {
+        chunk += '\\u2028';
+        p++;
+        continue;
+      }
+      if (tc === 0x2029) {
+        chunk += '\\u2029';
+        p++;
+        continue;
+      }
       chunk += expr[p++];
     }
     return chunk;
@@ -2286,7 +2306,7 @@ function collapseInlineJs(expr) {
 
   while (p < len) {
     const ch = expr.charCodeAt(p);
-    if (ch === 10 || ch === 13) {
+    if (isLineBreak(ch)) {
       if (ch === 13 && p + 1 < len && expr.charCodeAt(p + 1) === 10) p++;
       p++;
       if (shouldInsertAsiSemi(p)) {

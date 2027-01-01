@@ -572,7 +572,7 @@ describe('@nulweld/http — createTypedClient() typed full-stack RPC client', ()
       ],
     );
 
-    // 3. L-1: RouteDescriptorInput.headers accepts Headers instances both at runtime and in index.d.ts
+    // 3. L-1 & L-5: RouteDescriptorInput.headers accepts Headers instances and tuple arrays (HttpHeadersInput) both at runtime and in index.d.ts
     const hdrApi = createTypedClient({
       baseUrl: 'https://api.example.com/api/v1',
       fetch: mockFetch,
@@ -583,16 +583,32 @@ describe('@nulweld/http — createTypedClient() typed full-stack RPC client', ()
             path: '/orders',
             headers: new Headers({ 'X-Route-Header': 'from-headers-instance' }),
           },
+          export: {
+            method: 'GET',
+            path: '/orders/export',
+            headers: [
+              ['X-Tuple-Header', 'from-tuple'],
+              ['X-Override', 'base'],
+            ],
+          },
         },
       },
     });
     await hdrApi.orders.list();
     assert.equal(seen[seen.length - 1].headers['x-route-header'], 'from-headers-instance');
 
+    await hdrApi.orders.export({ headers: [['x-override', 'call']] });
+    assert.equal(seen[seen.length - 1].headers['X-Tuple-Header'], 'from-tuple');
+    assert.equal(seen[seen.length - 1].headers['x-override'], 'call');
+
     const httpDts = fs.readFileSync(new URL('../../packages/http/index.d.ts', import.meta.url), 'utf8');
     assert.match(
       httpDts,
-      /export type RouteDescriptorInput =[\s\S]*?headers\?: Record<string, string \| undefined \| null> \| Headers;/,
+      /export type RouteDescriptorInput =[\s\S]*?headers\?: HttpHeadersInput;/,
+    );
+    assert.match(
+      httpDts,
+      /export type HttpHeadersInput =[\s\S]*?ReadonlyArray<\[string, string \| undefined \| null\]>;/,
     );
   });
 

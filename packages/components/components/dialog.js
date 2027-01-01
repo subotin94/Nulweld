@@ -21,10 +21,102 @@ class NcDialogItem extends Component {
   suppressClose = false;
   sawMouseDown = false;
   backdropMouseDown = false;
+  /** @type {any} */
+  _previousFocus = null;
+  _focusRestored = false;
+
+  onInit() {
+    if (typeof document !== 'undefined' && document.activeElement) {
+      this._previousFocus = document.activeElement;
+      this._focusRestored = false;
+    }
+  }
+
+  /**
+   * Only restore focus if current focus is unset, on body/documentElement, or still inside the dialog.
+   * Leaves caller-managed focus (e.g. batched `onClose: () => nextField.focus()`) intact.
+   * @param {any} el
+   * @param {any} [activeOverride]
+   */
+  _canRestoreFocus(el, activeOverride) {
+    if (typeof document === 'undefined') return true;
+    const active = activeOverride !== undefined ? activeOverride : document.activeElement;
+    if (!active || active === document.body || active === document.documentElement) return true;
+    if (el && (active === el || (typeof el.contains === 'function' && el.contains(active)))) return true;
+    return false;
+  }
+
+  /**
+   * @param {any} [el=null]
+   * @param {any} [activeBeforeClose]
+   */
+  _restoreFocus(el = null, activeBeforeClose = undefined) {
+    if (this._focusRestored) return;
+    this._focusRestored = true;
+    const prev = this._previousFocus;
+    this._previousFocus = null;
+    if (!prev || typeof prev.focus !== 'function' || prev.disabled) return;
+    if (typeof document !== 'undefined') {
+      if (activeBeforeClose !== undefined && !this._canRestoreFocus(el, activeBeforeClose)) {
+        return;
+      }
+      if (!this._canRestoreFocus(el)) {
+        return;
+      }
+      if (document.documentElement) {
+        if (prev === document.body || prev === document.documentElement) return;
+        if (typeof document.documentElement.contains === 'function' && !document.documentElement.contains(prev)) {
+          return;
+        }
+      }
+    }
+    try {
+      prev.focus();
+    } catch {
+      // Ignore focus errors on detached or non-focusable nodes
+    }
+  }
+
+  _closeNativeAndRestore() {
+    const el = this.dialogRef.current;
+    const activeBeforeClose = typeof document !== 'undefined' ? document.activeElement : undefined;
+    if (el && typeof el.close === 'function' && el.open) {
+      this.suppressClose = true;
+      try {
+        el.close();
+      } catch {
+        // Ignore already-closed dialog errors
+      } finally {
+        this.suppressClose = false;
+      }
+    }
+    this._restoreFocus(el, activeBeforeClose);
+  }
 
   afterViewInit() {
     const el = this.dialogRef.current;
     if (!el) return;
+
+    if (
+      this._previousFocus &&
+      (this._previousFocus === el ||
+        (typeof el.contains === 'function' && el.contains(this._previousFocus)))
+    ) {
+      this._previousFocus = null;
+    }
+
+    if (
+      !this._previousFocus &&
+      typeof document !== 'undefined' &&
+      document.activeElement &&
+      document.activeElement !== el
+    ) {
+      const inside = typeof el.contains === 'function' && el.contains(document.activeElement);
+      if (!inside) {
+        this._previousFocus = document.activeElement;
+        this._focusRestored = false;
+      }
+    }
 
     if (typeof el.showModal === 'function') {
       let alreadyModal = false;
@@ -60,16 +152,7 @@ class NcDialogItem extends Component {
     }
 
     return () => {
-      if (typeof el.close === 'function' && el.open) {
-        this.suppressClose = true;
-        try {
-          el.close();
-        } catch {
-          // Ignore already-closed dialog errors
-        } finally {
-          this.suppressClose = false;
-        }
-      }
+      this._closeNativeAndRestore();
     };
   }
 
@@ -77,11 +160,17 @@ class NcDialogItem extends Component {
     const { entry } = this.props;
     const onServer = isServer();
 
+    /** @param {any} [result] */
+    const closeEntry = (result) => {
+      this._closeNativeAndRestore();
+      entry.close(result);
+    };
+
     /** @param {any} event */
     const handleCancel = (event) => {
       event.preventDefault();
       if (entry.closeOnEscape !== false) {
-        entry.close(undefined);
+        closeEntry(undefined);
       }
     };
 
@@ -90,6 +179,7 @@ class NcDialogItem extends Component {
       if (this.suppressClose) return;
       const el = this.dialogRef.current;
       if (el && el.open) return;
+      this._restoreFocus(el);
       entry.close(undefined);
     };
 
@@ -105,7 +195,7 @@ class NcDialogItem extends Component {
       this.sawMouseDown = false;
       this.backdropMouseDown = false;
       if (entry.closeOnBackdrop !== false && event.target === event.currentTarget && allowedByMouseDown) {
-        entry.close(undefined);
+        closeEntry(undefined);
       }
     };
 
@@ -114,7 +204,7 @@ class NcDialogItem extends Component {
     const bodyContent = confirmOpts
       ? h('p', { style: 'margin: 0;' }, confirmOpts.message)
       : typeof entry.content === 'function'
-        ? entry.content({ close: entry.close })
+        ? entry.content({ close: closeEntry })
         : entry.content;
 
     const footerContent = confirmOpts
@@ -129,7 +219,7 @@ class NcDialogItem extends Component {
               class: 'nc-button nc-button-ghost nc-button-secondary nc-button-md',
               onClick: () => {
                 confirmOpts.settle(false);
-                entry.close(false);
+                closeEntry(false);
               },
             },
             confirmOpts.cancelText,
@@ -147,14 +237,14 @@ class NcDialogItem extends Component {
               ),
               onClick: () => {
                 confirmOpts.settle(true);
-                entry.close(true);
+                closeEntry(true);
               },
             },
             confirmOpts.confirmText,
           ),
         )
       : typeof entry.footer === 'function'
-        ? entry.footer({ close: entry.close })
+        ? entry.footer({ close: closeEntry })
         : entry.footer;
 
     return h(
@@ -183,7 +273,7 @@ class NcDialogItem extends Component {
             type: 'button',
             class: 'nc-dialog-close-btn',
             'aria-label': 'Close dialog',
-            onClick: () => entry.close(undefined),
+            onClick: () => closeEntry(undefined),
           },
           renderInlineIcon('close'),
         ),

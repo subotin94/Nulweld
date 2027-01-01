@@ -1,5 +1,6 @@
 // @ts-check
 import { DatabaseSync } from 'node:sqlite';
+import { types } from 'node:util';
 import { SqliteDialect } from '../dialects/sqlite-dialect.js';
 import { QueryError, TransactionError } from '../errors.js';
 import { assertSafeIdentifier, assertSafeKey } from '../utils.js';
@@ -19,11 +20,20 @@ function normalizeSqliteParams(params) {
       out[i] = null;
     } else if (typeof v === 'boolean') {
       out[i] = v ? 1 : 0;
-    } else if (v instanceof Date) {
+    } else if (types.isDate(v)) {
+      if (Number.isNaN(v.getTime())) {
+        throw new RangeError('Cannot encode invalid Date parameter');
+      }
       out[i] = v.toISOString();
-    } else if (typeof v === 'number' || typeof v === 'bigint' || typeof v === 'string' || ArrayBuffer.isView(v)) {
+    } else if (typeof v === 'number') {
+      // node:sqlite binds JS number as REAL (double) (nodejs/node#63826).
+      // Bind safe integers (excluding -0) as BigInt so SQLite preserves INTEGER storage class
+      // (typeof(?), integer division, json_object); setReadBigInts(true) + normalizeSafeBigInt
+      // transparently returns safe integers as JS number on read.
+      out[i] = Number.isSafeInteger(v) && !Object.is(v, -0) ? BigInt(v) : v;
+    } else if (typeof v === 'bigint' || typeof v === 'string' || ArrayBuffer.isView(v)) {
       out[i] = v;
-    } else if (v instanceof ArrayBuffer) {
+    } else if (types.isArrayBuffer(v)) {
       out[i] = new Uint8Array(v);
     } else if (typeof v === 'object') {
       out[i] = JSON.stringify(v);
@@ -234,6 +244,7 @@ export class SqliteDriver {
    *   foreignKeys?: boolean,
    *   busyTimeoutMs?: number,
    *   maxCachedStatements?: number,
+   *   maxPreparedStatements?: number,
    *   acquireTimeoutMs?: number,
    * }} [options]
    */
@@ -242,7 +253,7 @@ export class SqliteDriver {
     if (typeof busyTimeoutMs !== 'number' || !Number.isFinite(busyTimeoutMs) || busyTimeoutMs < 0) {
       throw new RangeError(`Invalid SQLite busyTimeoutMs: ${busyTimeoutMs}`);
     }
-    const maxCachedStatements = options.maxCachedStatements ?? 256;
+    const maxCachedStatements = options.maxCachedStatements ?? options.maxPreparedStatements ?? 256;
     if (
       typeof maxCachedStatements !== 'number' ||
       !Number.isFinite(maxCachedStatements) ||
@@ -266,6 +277,8 @@ export class SqliteDriver {
     this.dialect = new SqliteDialect();
     /** @type {DatabaseSync | null} */
     this._db = null;
+    /** @type {any} */
+    this._totalChangesStmt = null;
     /** @type {Map<string, any>} */
     this._stmtCache = new Map();
     /** @type {boolean} */
@@ -296,9 +309,8 @@ export class SqliteDriver {
     }
     const db = new DatabaseSync(dbPath);
     try {
-      if (this.options.foreignKeys) {
-        db.exec('PRAGMA foreign_keys = ON');
-      }
+      // Explicitly apply both ON and OFF because node:sqlite compiles with SQLITE_DEFAULT_FOREIGN_KEYS=1.
+      db.exec(this.options.foreignKeys ? 'PRAGMA foreign_keys = ON' : 'PRAGMA foreign_keys = OFF');
       if (this.options.busyTimeoutMs > 0) {
         db.exec(`PRAGMA busy_timeout = ${Math.trunc(this.options.busyTimeoutMs)}`);
       }
@@ -309,8 +321,14 @@ export class SqliteDriver {
       if (!isMemory && this.options.wal) {
         db.exec('PRAGMA journal_mode = WAL');
       }
+      const totalChangesStmt = db.prepare('SELECT total_changes() AS tc');
+      if (typeof totalChangesStmt.setReadBigInts === 'function') {
+        totalChangesStmt.setReadBigInts(true);
+      }
+      this._totalChangesStmt = totalChangesStmt;
       this._db = db;
     } catch (err) {
+      this._totalChangesStmt = null;
       try {
         db.close();
       } catch {
@@ -332,6 +350,7 @@ export class SqliteDriver {
    */
   _closeSync() {
     this._stmtCache.clear();
+    this._totalChangesStmt = null;
     if (this._db) {
       try {
         this._db.close();
@@ -421,6 +440,17 @@ export class SqliteDriver {
   }
 
   /**
+   * Returns SQLite's cumulative connection-wide `total_changes()` count so non-DML statements
+   * (DDL, PRAGMA, SELECT) never report stale `changes` from a prior write (nodejs/node#59764).
+   * @returns {bigint}
+   */
+  _getTotalChanges() {
+    if (!this._totalChangesStmt) return 0n;
+    const row = this._totalChangesStmt.get();
+    return row ? BigInt(row.tc ?? 0) : 0n;
+  }
+
+  /**
    * Internal query execution without acquiring the connection mutex (used by active connections & top-level queries).
    * @param {string} sql
    * @param {unknown[]} [params]
@@ -441,9 +471,12 @@ export class SqliteDriver {
         const fields = cols.map((c) => ({ name: c.name, type: c.type ?? null }));
         return { rows, rowCount: rows.length, fields };
       }
+      const totalBefore = this._getTotalChanges();
       const info = stmt.run(...bound);
-      const rowCount = Number(info.changes ?? 0);
-      const insertId = normalizeSafeBigInt(info.lastInsertRowid);
+      const totalAfter = this._getTotalChanges();
+      const modified = totalAfter !== totalBefore;
+      const rowCount = modified ? Number(info.changes ?? 0) : 0;
+      const insertId = modified ? normalizeSafeBigInt(info.lastInsertRowid) : 0;
       // Clear cache after DDL/ATTACH/DETACH/VACUUM changes so SQLite schema cookies stay fresh
       if (shouldInvalidateStmtCache(sql)) {
         this._stmtCache.clear();
@@ -472,13 +505,16 @@ export class SqliteDriver {
     const bound = normalizeSqliteParams(params);
     try {
       const stmt = this._prepare(sql);
+      const totalBefore = this._getTotalChanges();
       const info = stmt.run(...bound);
+      const totalAfter = this._getTotalChanges();
+      const modified = totalAfter !== totalBefore;
       if (shouldInvalidateStmtCache(sql)) {
         this._stmtCache.clear();
       }
       return {
-        rowCount: Number(info.changes ?? 0),
-        insertId: normalizeSafeBigInt(info.lastInsertRowid),
+        rowCount: modified ? Number(info.changes ?? 0) : 0,
+        insertId: modified ? normalizeSafeBigInt(info.lastInsertRowid) : 0,
       };
     } catch (err) {
       throw new QueryError(`SQLite execute failed: ${err instanceof Error ? err.message : String(err)}`, {

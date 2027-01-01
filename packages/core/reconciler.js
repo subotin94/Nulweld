@@ -27,12 +27,13 @@ import {
   Fragment,
   PORTAL_TYPE,
   ERROR_BOUNDARY_TYPE,
-  SVG_NS,
   applyRef,
+  detachRef,
   removeAllEventListeners,
   patchProps,
   syncSelectValue,
   createDomElement,
+  isSvgContainer,
   resolvePortalTarget,
   adoptStylesheet,
   releaseStylesheets,
@@ -41,6 +42,7 @@ import { h, isVNode, normalizeRenderResult } from './vnode.js';
 import {
   renderState,
   depsChanged,
+  pushCommitEffect,
   flushCommitEffects,
   queueComponentEffects,
   createClassComponentInstance,
@@ -115,7 +117,7 @@ export function resolveBoundaryFallback(fallback, error, reset) {
  * @returns {any}
  */
 export function getFirstDom(inst) {
-  if (!inst || inst.kind === 'empty' || inst.kind === 'portal') return null;
+  if (!inst || inst.kind === 'empty' || inst.kind === 'portal' || inst.unmounted) return null;
   if (inst.kind === 'text' || inst.kind === 'element') return inst.dom;
   if (inst.kind === 'component' || inst.kind === 'context' || inst.kind === 'error-boundary') {
     return getFirstDom(inst.child);
@@ -216,7 +218,7 @@ export function findNearestErrorBoundary(inst) {
  * @returns {boolean}
  */
 function canReuse(inst, nextItem) {
-  if (!inst) return false;
+  if (!inst || inst.unmounted) return false;
   if (nextItem === null || nextItem === undefined || typeof nextItem === 'boolean') {
     return inst.kind === 'empty';
   }
@@ -426,6 +428,43 @@ export function escalateBoundaryError(startBoundary, initialErr, phase, savedEff
 }
 
 /**
+ * Re-sync an owning `<select>` element's `.value` / multi-select `.selected` state when a
+ * nested component or boundary independently updates `<option>` children inside it.
+ * @param {any} inst
+ */
+function syncEnclosingSelect(inst) {
+  let curr = inst ? inst.parent : null;
+  while (curr) {
+    if (curr.unmounted || curr.kind === 'portal') return;
+    if (curr.kind === 'element') {
+      const tagLower = String(curr.type || '').toLowerCase();
+      if (tagLower === 'select') {
+        syncSelectValue(curr.dom, curr.props);
+        return;
+      }
+      if (tagLower !== 'optgroup') {
+        return;
+      }
+    }
+    curr = curr.parent;
+  }
+}
+
+// Register ErrorBoundary escalation for post-commit lifecycle hooks (`onMount`, `afterViewInit`, `onUpdate`, `@Effect`).
+renderState.onCommitEffectError = (ownerInst, err, phase) => {
+  const boundary = findNearestErrorBoundary(ownerInst);
+  if (!boundary || boundary.unmounted) return false;
+  const savedEffectsLen = renderState.commitEffects.length;
+  renderState.commitDepth++;
+  try {
+    untrack(() => escalateBoundaryError(boundary, err, phase, savedEffectsLen));
+  } finally {
+    renderState.commitDepth--;
+  }
+  return true;
+};
+
+/**
  * Re-render an `ErrorBoundary`'s direct signal/computed children when its own reactive scope invalidates.
  * @param {any} inst
  */
@@ -456,6 +495,7 @@ export function rerenderBoundaryChildren(inst) {
         inst.depth,
         inst,
       );
+      syncEnclosingSelect(inst);
     } catch (err) {
       caught = true;
       caughtErr = err;
@@ -492,7 +532,7 @@ export function rerenderBoundaryChildren(inst) {
  */
 export function mountPortalChildrenSafe(inst, portalChildren, context, depth) {
   if (inst.unmounted || !inst.targetDom) return;
-  const targetIsSvg = String(inst.targetDom.namespaceURI || '') === SVG_NS;
+  const targetIsSvg = isSvgContainer(inst.targetDom);
   const boundary = findNearestErrorBoundary(inst);
   if (!boundary) {
     /** @type {any[]} */
@@ -682,12 +722,13 @@ export function rerenderComponent(inst) {
       inst,
     );
     inst.child = nextChild;
+    syncEnclosingSelect(inst);
     if (inst.isClass) {
       inst.classInstance.el = getFirstDom(nextChild);
       const hasOnUpdate = hasCustomLifecycle(inst.classInstance, 'onUpdate');
       const hasAfterViewChecked = hasCustomLifecycle(inst.classInstance, 'afterViewChecked');
       if (hasOnUpdate || hasAfterViewChecked) {
-        renderState.commitEffects.push(() => {
+        pushCommitEffect(() => {
           if (inst.unmounted) return;
           if (hasOnUpdate) {
             inst.classInstance.onUpdate(prevProps);
@@ -696,10 +737,10 @@ export function rerenderComponent(inst) {
           if (hasAfterViewChecked) {
             inst.classInstance.afterViewChecked();
           }
-        });
+        }, inst, 'update');
       }
     }
-    queueComponentEffects(inst);
+    queueComponentEffects(inst, 'update');
     committed = true;
   } catch (err) {
     if (boundaryTrackStack[boundaryTrackStack.length - 1] === created) {
@@ -744,17 +785,30 @@ function applyInstanceRef(entry) {
   if (inst && (inst.unmounted || inst.ref !== ref)) {
     return;
   }
-  if (inst) {
-    inst.refApplied = true;
+  const cleanup = applyRef(ref, value);
+  if (!inst) {
+    return;
   }
-  try {
-    applyRef(ref, value);
-  } catch (err) {
-    if (inst && !inst.unmounted && inst.ref === ref) {
-      inst.refApplied = false;
-    }
-    throw err;
+  if (inst.unmounted || inst.ref !== ref) {
+    detachRef(ref, cleanup);
+    return;
   }
+  inst.refApplied = true;
+  inst.refCleanup = typeof cleanup === 'function' ? cleanup : null;
+}
+
+/**
+ * Detach a previously applied ref on `inst` (running its per-instance cleanup function
+ * when one was returned, otherwise passing `null`).
+ * @param {any} inst
+ */
+function detachInstanceRef(inst) {
+  if (!inst || !inst.refApplied) return;
+  const ref = inst.ref;
+  const cleanup = inst.refCleanup;
+  inst.refApplied = false;
+  inst.refCleanup = null;
+  detachRef(ref, cleanup);
 }
 
 /**
@@ -858,7 +912,7 @@ export function mountInstance(item, parentDom, anchor, context, isSvg, depth, pa
     };
     trackCreated(inst);
     if (targetDom) {
-      const targetIsSvg = String(targetDom.namespaceURI || '') === SVG_NS;
+      const targetIsSvg = isSvgContainer(targetDom);
       for (let i = 0; i < item.children.length; i++) {
         const childInst = mountInstance(
           item.children[i],
@@ -944,6 +998,7 @@ export function mountInstance(item, parentDom, anchor, context, isSvg, depth, pa
       key: item.key,
       ref: item.ref,
       refApplied: false,
+      refCleanup: null,
       classInstance: null,
       classEffectDisposers: [],
       initCleanup: null,
@@ -1046,7 +1101,7 @@ export function mountInstance(item, parentDom, anchor, context, isSvg, depth, pa
       const hasAfterViewInit = hasCustomLifecycle(classInstance, 'afterViewInit');
       const hasAfterViewChecked = hasCustomLifecycle(classInstance, 'afterViewChecked');
       if (hasOnMount || hasAfterViewInit || hasAfterViewChecked || effectKeys.length > 0) {
-        renderState.commitEffects.push(() => {
+        pushCommitEffect(() => {
           if (inst.unmounted) return;
           if (hasOnMount) {
             const cleanup = classInstance.onMount();
@@ -1077,7 +1132,45 @@ export function mountInstance(item, parentDom, anchor, context, isSvg, depth, pa
           for (let i = 0; i < effectKeys.length; i++) {
             const methodKey = effectKeys[i];
             if (typeof classInstance[methodKey] === 'function') {
-              const dispose = effect(() => classInstance[methodKey]());
+              let effectInitialized = false;
+              const dispose = effect(() => {
+                const phase = effectInitialized ? 'update' : 'mount';
+                effectInitialized = true;
+                try {
+                  const cleanup = classInstance[methodKey]();
+                  if (typeof cleanup === 'function') {
+                    return () => {
+                      try {
+                        cleanup();
+                      } catch (cleanupErr) {
+                        if (
+                          !inst.unmounted &&
+                          typeof renderState.onCommitEffectError === 'function' &&
+                          renderState.onCommitEffectError(inst, cleanupErr, 'update')
+                        ) {
+                          if (renderState.commitDepth === 0) {
+                            flushCommitEffects();
+                          }
+                          return;
+                        }
+                        throw cleanupErr;
+                      }
+                    };
+                  }
+                  return cleanup;
+                } catch (err) {
+                  if (
+                    typeof renderState.onCommitEffectError === 'function' &&
+                    renderState.onCommitEffectError(inst, err, phase)
+                  ) {
+                    if (phase === 'update' && renderState.commitDepth === 0) {
+                      flushCommitEffects();
+                    }
+                    return;
+                  }
+                  throw err;
+                }
+              });
               if (inst.unmounted) {
                 dispose();
                 return;
@@ -1085,11 +1178,11 @@ export function mountInstance(item, parentDom, anchor, context, isSvg, depth, pa
               inst.classEffectDisposers.push(dispose);
             }
           }
-        });
+        }, inst, 'mount');
       }
     }
 
-    queueComponentEffects(inst);
+    queueComponentEffects(inst, 'mount');
     return inst;
   }
 
@@ -1110,6 +1203,7 @@ export function mountInstance(item, parentDom, anchor, context, isSvg, depth, pa
     key: item.key,
     ref: item.ref,
     refApplied: false,
+    refCleanup: null,
     dom,
     children: [],
     isSvg: elemIsSvg,
@@ -1189,8 +1283,7 @@ export function unmountInstance(inst, removeDom = true) {
       }
     };
     if (inst.ref && inst.refApplied) {
-      inst.refApplied = false;
-      safeRun(() => applyRef(inst.ref, null));
+      safeRun(() => detachInstanceRef(inst));
     }
     safeRun(() => removeAllEventListeners(inst.dom));
     for (let i = 0; i < inst.children.length; i++) {
@@ -1288,8 +1381,7 @@ export function unmountInstance(inst, removeDom = true) {
     };
     if (inst.isClass && inst.classInstance) {
       if (inst.ref && inst.refApplied) {
-        inst.refApplied = false;
-        safeRun(() => applyRef(inst.ref, null));
+        safeRun(() => detachInstanceRef(inst));
       }
       for (let i = 0; i < inst.classEffectDisposers.length; i++) {
         safeRun(() => inst.classEffectDisposers[i]());
@@ -1607,7 +1699,7 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
         throw firstError;
       }
       if (nextTargetDom) {
-        const targetIsSvg = String(nextTargetDom.namespaceURI || '') === SVG_NS;
+        const targetIsSvg = isSvgContainer(nextTargetDom);
         for (let i = 0; i < nextItem.children.length; i++) {
           inst.children.push(
             mountInstance(nextItem.children[i], nextTargetDom, null, context, targetIsSvg, depth, inst, true, deferredRefs),
@@ -1615,7 +1707,7 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
         }
       }
     } else if (inst.targetDom) {
-      const targetIsSvg = String(inst.targetDom.namespaceURI || '') === SVG_NS;
+      const targetIsSvg = isSvgContainer(inst.targetDom);
       inst.children = patchChildren(
         inst.children,
         nextItem.children,
@@ -1753,11 +1845,11 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
     if (inst.isClass && inst.classInstance) {
       if (inst.ref !== nextItem.ref) {
         if (inst.ref && inst.refApplied) {
-          inst.refApplied = false;
-          applyRef(inst.ref, null);
+          detachInstanceRef(inst);
         }
         inst.ref = nextItem.ref;
         inst.refApplied = false;
+        inst.refCleanup = null;
         if (inst.ref) {
           ownDeferredRefs.push({ ref: inst.ref, value: inst.classInstance, inst });
         }
@@ -1803,7 +1895,7 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
       const hasOnUpdate = hasCustomLifecycle(inst.classInstance, 'onUpdate');
       const hasAfterViewChecked = hasCustomLifecycle(inst.classInstance, 'afterViewChecked');
       if (hasOnUpdate || hasAfterViewChecked) {
-        renderState.commitEffects.push(() => {
+        pushCommitEffect(() => {
           if (inst.unmounted) return;
           if (hasOnUpdate) {
             inst.classInstance.onUpdate(prevProps);
@@ -1812,10 +1904,10 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
           if (hasAfterViewChecked) {
             inst.classInstance.afterViewChecked();
           }
-        });
+        }, inst, 'update');
       }
     }
-    queueComponentEffects(inst);
+    queueComponentEffects(inst, 'update');
     if (!deferredRefs && ownDeferredRefs.length > 0) {
       flushDeferredRefs(ownDeferredRefs);
     }
@@ -1834,11 +1926,11 @@ function patchMatchedInstance(inst, nextItem, parentDom, context, isSvg, depth, 
 
   if (inst.ref !== nextItem.ref) {
     if (inst.ref && inst.refApplied) {
-      inst.refApplied = false;
-      applyRef(inst.ref, null);
+      detachInstanceRef(inst);
     }
     inst.ref = nextItem.ref;
     inst.refApplied = false;
+    inst.refCleanup = null;
     if (inst.ref) {
       ownDeferredRefs.push({ ref: inst.ref, value: inst.dom, inst });
     }
@@ -1890,7 +1982,13 @@ function patchInstance(prevInst, nextItem, parentDom, anchor, context, isSvg, de
   if (canReuse(prevInst, nextItem)) {
     return patchMatchedInstance(prevInst, nextItem, parentDom, context, isSvg, depth, parentInst, deferredRefs);
   }
-  const replaceAnchor = getFirstDom(prevInst) || anchor;
+  const prevDom = getFirstDom(prevInst);
+  const replaceAnchor =
+    prevDom && prevDom.parentNode === parentDom
+      ? prevDom
+      : anchor && anchor.parentNode === parentDom
+        ? anchor
+        : null;
   /** @type {Array<{ ref: any, value: any, inst?: any }>} */
   const ownDeferredRefs = deferredRefs || [];
   const nextInst = mountInstance(nextItem, parentDom, replaceAnchor, context, isSvg, depth, parentInst, true, ownDeferredRefs);
@@ -1966,13 +2064,14 @@ export function render(vnode, container) {
   beginCommitBatch();
   try {
     const emptyCtx = new Map();
+    const containerIsSvg = isSvgContainer(container);
     if (existing) {
       /** @type {any[]} */
       const created = [];
       boundaryTrackStack.push(created);
       let patchFailed = false;
       try {
-        existing.instance = patchInstance(existing.instance, normalized, container, null, emptyCtx, false, 0, null);
+        existing.instance = patchInstance(existing.instance, normalized, container, null, emptyCtx, containerIsSvg, 0, null);
       } catch (err) {
         patchFailed = true;
         throw err;
@@ -1991,7 +2090,7 @@ export function render(vnode, container) {
       boundaryTrackStack.push(created);
       let mountFailed = false;
       try {
-        const instance = mountInstance(normalized, container, null, emptyCtx, false, 0, null, true);
+        const instance = mountInstance(normalized, container, null, emptyCtx, containerIsSvg, 0, null, true);
         ROOTS.set(container, { instance });
       } catch (err) {
         mountFailed = true;

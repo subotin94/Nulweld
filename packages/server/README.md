@@ -189,6 +189,44 @@ app.use(bodyParser({ maxJsonBytes: 1_048_576 })); // Recursive __proto__/constru
 app.use(rateLimit({ windowMs: 60_000, limit: 120, store: new MemoryRateLimitStore() }));
 ```
 
+### Per-Route Throttling (`@Throttle`, `@SkipThrottle`, `ThrottleGuard`)
+
+`rateLimit()` is one budget per client for the whole app. `ThrottleGuard` counts per client **and per handler**, with limits declared next to the route:
+
+```ts
+import { Controller, Post, Get, Throttle, SkipThrottle, ThrottleGuard } from '@nulweld/server';
+
+app.useGlobalGuards(new ThrottleGuard({ limit: 120, ttlMs: 60_000 })); // default for every route
+
+@Controller('/auth')
+class AuthController {
+  @Post('/login')
+  @Throttle({ limit: 5, ttlMs: 60_000 }) // `{ default: { limit, ttl } }` is accepted too
+  login() {}
+
+  @Get('/status')
+  @SkipThrottle()
+  status() {}
+}
+```
+
+Refused requests get `429` (`ThrottlerException`) with `Retry-After`; every counted response carries `X-RateLimit-Limit` / `-Remaining` / `-Reset`. Options: `store` (any `RateLimitStore`), `keyGenerator(ctx)`, `skipIf(ctx)`, `trustProxy`, `maxKeys`. The default store is in-memory and per process: pass a shared store when you run more than one instance.
+
+### NestJS Migration Helpers
+
+| Need | API |
+| --- | --- |
+| Custom parameter decorators | `createParamDecorator((data, ctx) => value)` → `@CurrentUser()`, `@CurrentUser('id', ParseIntPipe)` (factory may be async; pipes run on its result) |
+| Redirects | `@Redirect('/login', 301)` (default 302); the handler may return `{ url, statusCode }`. Targets must be a site path or an absolute `http(s)` URL |
+| Composed decorators | `applyDecorators(SetMetadata('audit', 'create'), HttpCode(202))` |
+| `201` for POST | `createServer(AppModule, { postStatus: 201 })`. Default stays `200`; `@HttpCode()`, a route `status`, `ctx.setStatus()` and returned `Response`s always win |
+| Nest error bodies | `createServer(AppModule, { errorFormat: 'nest' })` → `{ message, error, statusCode }` (`message` is an array for validation failures) instead of RFC 9457 problem details |
+| Exact error body | `new HttpException(409, 'Conflict', { body: { code: 'DUPLICATE' } })` sends that body verbatim in either format |
+| Client IP behind a proxy | `createServer(AppModule, { trustProxy: 1 })` sets `ctx.ip` from `X-Forwarded-For` (`true`/number of hops/function); off by default. `resolveClientIp()` is exported for custom code |
+| Body in a guard | `await ctx.readBody()` inside the guard, or `createServer(AppModule, { parseBodyBeforeGuards: true })` to parse before guards on routes that declare a body. The default keeps authentication ahead of body parsing |
+| Logger levels | `verbose` < `debug` < `sql` < `info` (`log`) < `warn` < `error` < `fatal`; `logger.verbose()`, `logger.fatal()` |
+| `ValidationPipe({ transform: true })` | Accepted; validated values are always returned transformed |
+
 ### `AuthModule` & Declarative RBAC
 
 - `JwtService`: `HS256`, `RS256`, `EdDSA` (Ed25519) via `node:crypto` with strict `algorithms` allowlist and `timingSafeEqual`.
@@ -203,6 +241,12 @@ AuthModule.forRoot({
   validateUser: (payload) => ({ ...payload, id: payload.sub }),
 });
 ```
+
+### Production posture (`isProductionEnv()`)
+
+`isProductionEnv()` fails closed: the process is in production unless `NODE_ENV` is explicitly `development`, `dev`, `test`, `testing` or `local` (trimmed, case-insensitive). `staging`, `live`, typos and an **unset** `NODE_ENV` are all production, so a deployment that forgets the variable still hides internal error details (`exposeInternalErrors`), health-probe errors and SSE errors, uses `Secure` cookies and JSON logs, and keeps `@nulweld/devtools` and the `@nulweld/admin` unauthenticated dev option off. An unset `NODE_ENV` prints a one-time notice. `nulweld dev`, `nulweld server --watch` and `nulweld test` set `NODE_ENV` for the processes they start; an unset `NODE_ENV` under the Node test runner counts as `test`.
+
+**Error passthrough:** a thrown error with a numeric `status` of 400-499 is sent with its message (the `http-errors` convention) unless it sets `expose: false`. A failed outbound `@nulweld/http` call (`HttpError`) is never mirrored: it becomes `502 Bad Gateway` with no upstream message, headers or body.
 
 ### Realtime: SSE & RFC 6455 WebSocket Gateways
 
@@ -227,6 +271,8 @@ export const OrdersGateway = defineGateway('/ws/orders', {
 });
 ```
 
+**Global guards apply to upgrades:** guards registered with `app.useGlobalGuards(...)` run on every WebSocket upgrade before the gateway's own `guards`, exactly as they do for HTTP routes (a rejected upgrade gets `401`/`403`). Pass `public: true` to mark a gateway like a `@Public()` route so public-aware guards such as `AuthGuard` let it through; a gateway with `authenticate` is treated the same way, because it performs its own fail-closed handshake auth and browsers cannot send an `Authorization` header on an upgrade. HTTP middleware (`rateLimit()`, `cors()`, ...) does not run on upgrades.
+
 **Handshake auth & `{event, data}` routing:** `authenticate(token, ctx)` receives the token from `Authorization: Bearer <token>` or `?token=` (`tokenQueryParam`) and returns the user or a falsy value. A rejected client completes the handshake and is closed with code `4001` / `'Unauthorized'` (`authCloseCode`, `authCloseReason`), since browsers cannot read an HTTP 401 on a failed upgrade. `events: { name: (client, data, gw) => result }` routes JSON `{"event","data"}` messages (a defined return value is sent back as `{event, data}`; unknown/invalid messages get an `error` event unless `onMessage` is set).
 
 ### Raw Request Body (HMAC / Webhooks, Opt-In)
@@ -244,7 +290,7 @@ export const OrdersGateway = defineGateway('/ws/orders', {
 
 ### Styled `Logger`
 
-ANSI-formatted dev output (aligned timestamps, level pills `DBG`/`SQL`/`INF`/`WRN`/`ERR`, cyan `[Context]`, `#requestId`, HTTP latency bars, slow-SQL highlighting) and structured JSON production output with automatic ALS correlation and recursive `redactKeys` masking (`logger.child('OrdersService')`, `logger.http(...)`, `logger.sql(...)`).
+ANSI-formatted dev output (aligned timestamps, level pills `VRB`/`DBG`/`SQL`/`INF`/`WRN`/`ERR`/`FTL`, cyan `[Context]`, `#requestId`, HTTP latency bars, slow-SQL highlighting) and structured JSON production output with automatic ALS correlation and recursive `redactKeys` masking (`logger.child('OrdersService')`, `logger.http(...)`, `logger.sql(...)`).
 
 ### `OrmModule`
 

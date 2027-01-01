@@ -529,43 +529,358 @@ const WEB_RUNTIME_SPECIFIER_RE = /^(?:@nulweld\/web|\.\.?\/[^'"]*core\/index\.js
 const NON_WEB_RUNTIME_SPECIFIER_RE =
   /^(?:@nulweld\/(?:server(?:\/decorators)?|orm|schema)|\.\.?\/[^'"]*(?:server\/(?:index|decorators)|orm\/index|schema\/index)\.js)$/;
 
-/**
- * Extract static ES module `from '...'` specifiers while skipping comments, strings, and template literals.
- * @param {string} source
- * @returns {string[]}
- */
-function extractImportFromSpecifiers(source) {
-  /** @type {string[]} */
-  const specifiers = [];
-  const len = source.length;
-  let i = 0;
-  let lastWord = '';
-  let wordPrecededByDot = false;
-  let lastPunct = '';
+/** Keywords after which a JS RegExp literal `/` may begin an expression operand. */
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'yield', 'await', 'throw', 'case', 'default', 'else', 'do',
+  'in', 'of', 'instanceof', 'typeof', 'void', 'delete', 'new', 'extends',
+]);
 
-  while (i < len) {
-    const ch = source[i];
-    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+/** Control-flow keywords whose `(...)` header can precede a RegExp literal directly. */
+const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+
+/**
+ * Recognize all four ECMAScript LineTerminator code units: `\n`, `\r`, `\u2028`, `\u2029`.
+ * @param {number} code
+ * @returns {boolean}
+ */
+function isJsLineTerminator(code) {
+  return code === 10 || code === 13 || code === 0x2028 || code === 0x2029;
+}
+
+/**
+ * Recognize JS whitespace and all four ECMAScript LineTerminators.
+ * @param {number} code
+ * @returns {boolean}
+ */
+function isJsWhitespace(code) {
+  return (
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 11 ||
+    code === 12 ||
+    code === 0xfeff ||
+    code === 0x2028 ||
+    code === 0x2029
+  );
+}
+
+/**
+ * Skip a JS single- or double-quoted string literal starting at `startIdx`,
+ * stopping at the closing quote, unescaped `\n`/`\r`, or EOF.
+ * @param {string} source
+ * @param {number} startIdx
+ * @returns {number}
+ */
+function skipQuotedString(source, startIdx) {
+  const len = source.length;
+  const quote = source[startIdx];
+  let j = startIdx + 1;
+  while (j < len) {
+    const ch = source[j];
+    if (ch === '\\') {
+      if (j + 2 < len && source[j + 1] === '\r' && source[j + 2] === '\n') {
+        j += 3;
+      } else {
+        j += 2;
+      }
+      continue;
+    }
+    if (ch === quote) return j + 1;
+    if (ch === '\n' || ch === '\r') return j + 1;
+    j++;
+  }
+  return len;
+}
+
+/**
+ * Skip a JS RegExp literal starting at `/` at `startIdx`, handling `\` escapes and `[...]`
+ * character classes, and stopping cleanly on any ECMAScript LineTerminator or EOF.
+ * @param {string} source
+ * @param {number} startIdx
+ * @returns {number}
+ */
+function skipRegexLiteral(source, startIdx) {
+  const len = source.length;
+  let j = startIdx + 1;
+  let inClass = false;
+  while (j < len) {
+    const code = source.charCodeAt(j);
+    if (code === 92 /* '\\' */) {
+      if (j + 1 < len && isJsLineTerminator(source.charCodeAt(j + 1))) {
+        return j + 1;
+      }
+      j += 2;
+      continue;
+    }
+    if (isJsLineTerminator(code)) {
+      return j;
+    }
+    if (code === 91 /* '[' */) {
+      inClass = true;
+    } else if (code === 93 /* ']' */) {
+      inClass = false;
+    } else if (code === 47 /* '/' */ && !inClass) {
+      j++;
+      while (j < len && /[A-Za-z0-9_$]/.test(source[j])) j++;
+      return j;
+    }
+    j++;
+  }
+  return len;
+}
+
+/**
+ * Skip a JS numeric literal starting at `startIdx` (digit or `.` followed by digit).
+ * @param {string} source
+ * @param {number} startIdx
+ * @returns {number}
+ */
+function skipNumericLiteral(source, startIdx) {
+  const len = source.length;
+  let j = startIdx + 1;
+  while (j < len) {
+    const ch = source[j];
+    if ((ch === 'e' || ch === 'E') && j + 1 < len && (source[j + 1] === '+' || source[j + 1] === '-')) {
+      j += 2;
+      continue;
+    }
+    if (/[0-9A-Za-z_.]/.test(ch)) {
+      j++;
+      continue;
+    }
+    break;
+  }
+  return j;
+}
+
+/**
+ * Skip a `${...}` template expression starting right after `${`, skipping quoted strings,
+ * nested template literals, comments, and regex literals before counting `{`/`}`.
+ * @param {string} source
+ * @param {number} startIdx
+ * @returns {number}
+ */
+function skipTemplateExpression(source, startIdx) {
+  const len = source.length;
+  let i = startIdx;
+  let braceDepth = 1;
+  let regexAllowed = true;
+  let lastPunct = '';
+  let lastKeyword = '';
+  /** @type {boolean[]} */
+  const parenStack = [];
+
+  while (i < len && braceDepth > 0) {
+    const code = source.charCodeAt(i);
+    if (isJsWhitespace(code)) {
       i++;
       continue;
     }
+    const ch = source[i];
     if (ch === '/' && source[i + 1] === '/') {
       i += 2;
-      while (i < len && source[i] !== '\n') i++;
+      while (i < len && !isJsLineTerminator(source.charCodeAt(i))) i++;
       continue;
     }
     if (ch === '/' && source[i + 1] === '*') {
       i += 2;
       while (i < len && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      i = Math.min(i + 2, len);
+      continue;
+    }
+    if (ch === '/' && regexAllowed) {
+      i = skipRegexLiteral(source, i);
+      lastPunct = '/';
+      lastKeyword = '';
+      regexAllowed = false;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      i = skipQuotedString(source, i);
+      lastPunct = ch;
+      lastKeyword = '';
+      regexAllowed = false;
+      continue;
+    }
+    if (ch === '`') {
+      i = skipTemplateLiteral(source, i);
+      lastPunct = '`';
+      lastKeyword = '';
+      regexAllowed = false;
+      continue;
+    }
+    if ((code >= 48 && code <= 57) || (ch === '.' && i + 1 < len && source.charCodeAt(i + 1) >= 48 && source.charCodeAt(i + 1) <= 57)) {
+      i = skipNumericLiteral(source, i);
+      lastPunct = '';
+      lastKeyword = '';
+      regexAllowed = false;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < len && /[A-Za-z0-9_$]/.test(source[j])) j++;
+      const word = source.slice(i, j);
+      const precededByDot = lastPunct === '.';
+      lastPunct = '';
+      lastKeyword = precededByDot ? '' : word;
+      regexAllowed = !precededByDot && REGEX_PRECEDING_KEYWORDS.has(word);
+      i = j;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      lastPunct = '{';
+      lastKeyword = '';
+      regexAllowed = true;
+      i++;
+      continue;
+    }
+    if (ch === '}') {
+      braceDepth--;
+      i++;
+      if (braceDepth === 0) return i;
+      lastPunct = '}';
+      lastKeyword = '';
+      regexAllowed = true;
+      continue;
+    }
+    if (ch === '(') {
+      parenStack.push(CONTROL_PAREN_KEYWORDS.has(lastKeyword));
+      lastPunct = '(';
+      lastKeyword = '';
+      regexAllowed = true;
+      i++;
+      continue;
+    }
+    if (ch === ')') {
+      const wasControl = parenStack.length > 0 ? /** @type {boolean} */ (parenStack.pop()) : false;
+      lastPunct = ')';
+      lastKeyword = '';
+      regexAllowed = wasControl;
+      i++;
+      continue;
+    }
+    if (ch === ']') {
+      lastPunct = ']';
+      lastKeyword = '';
+      regexAllowed = false;
+      i++;
+      continue;
+    }
+    if ((ch === '+' && source[i + 1] === '+') || (ch === '-' && source[i + 1] === '-')) {
+      lastPunct = ch + ch;
+      lastKeyword = '';
+      regexAllowed = false;
       i += 2;
+      continue;
+    }
+    if (ch === '?' && source[i + 1] === '.' && !(i + 2 < len && source.charCodeAt(i + 2) >= 48 && source.charCodeAt(i + 2) <= 57)) {
+      lastPunct = '.';
+      lastKeyword = '';
+      regexAllowed = false;
+      i += 2;
+      continue;
+    }
+    if (ch === '.' && source[i + 1] === '.' && source[i + 2] === '.') {
+      lastPunct = '...';
+      lastKeyword = '';
+      regexAllowed = true;
+      i += 3;
+      continue;
+    }
+    if (ch === '.') {
+      lastPunct = '.';
+      lastKeyword = '';
+      regexAllowed = false;
+      i++;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '=') {
+      lastPunct = '/=';
+      lastKeyword = '';
+      regexAllowed = true;
+      i += 2;
+      continue;
+    }
+    lastPunct = ch;
+    lastKeyword = '';
+    regexAllowed = true;
+    i++;
+  }
+  return i;
+}
+
+/**
+ * Skip a JS template literal starting at `` ` `` at `startIdx`, recursively handling nested
+ * `${...}` expressions containing strings, nested templates, comments, and regex literals.
+ * @param {string} source
+ * @param {number} startIdx
+ * @returns {number}
+ */
+function skipTemplateLiteral(source, startIdx) {
+  const len = source.length;
+  let i = startIdx + 1;
+  while (i < len) {
+    const ch = source[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '`') {
+      return i + 1;
+    }
+    if (ch === '$' && source[i + 1] === '{') {
+      i = skipTemplateExpression(source, i + 2);
+      continue;
+    }
+    i++;
+  }
+  return len;
+}
+
+/**
+ * Read the next lexical token starting at or after `idx`, skipping whitespace and comments.
+ * @param {string} source
+ * @param {number} idx
+ * @returns {{ kind: 'ident' | 'string' | 'punct', val: string, end: number } | null}
+ */
+function readNextModuleToken(source, idx) {
+  const len = source.length;
+  let i = idx;
+  while (i < len) {
+    const code = source.charCodeAt(i);
+    if (isJsWhitespace(code)) {
+      i++;
+      continue;
+    }
+    const ch = source[i];
+    if (ch === '/' && source[i + 1] === '/') {
+      i += 2;
+      while (i < len && !isJsLineTerminator(source.charCodeAt(i))) i++;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      i += 2;
+      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      i = Math.min(i + 2, len);
       continue;
     }
     if (ch === "'" || ch === '"') {
       const quote = ch;
       let j = i + 1;
       let val = '';
-      while (j < len && source[j] !== quote && source[j] !== '\n') {
+      while (j < len && source[j] !== quote && source[j] !== '\n' && source[j] !== '\r') {
         if (source[j] === '\\' && j + 1 < len) {
+          if (source[j + 1] === '\r' && j + 2 < len && source[j + 2] === '\n') {
+            j += 3;
+            continue;
+          }
+          if (source[j + 1] === '\n' || source[j + 1] === '\r') {
+            j += 2;
+            continue;
+          }
           val += source[j + 1];
           j += 2;
           continue;
@@ -573,56 +888,367 @@ function extractImportFromSpecifiers(source) {
         val += source[j];
         j++;
       }
-      if (lastWord === 'from' && !wordPrecededByDot) {
-        specifiers.push(val);
+      if (j >= len || source[j] !== quote) return null;
+      return { kind: 'string', val, end: j + 1 };
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < len && /[A-Za-z0-9_$]/.test(source[j])) j++;
+      return { kind: 'ident', val: source.slice(i, j), end: j };
+    }
+    return { kind: 'punct', val: ch, end: i + 1 };
+  }
+  return null;
+}
+
+/**
+ * Parse the inside of a `{ ... }` import/export specifier block starting right after `{`.
+ * Returns `{ endIdx, hasRuntimeSpecifier }` or `null` if malformed.
+ * @param {string} source
+ * @param {number} afterOpenBrace
+ * @returns {{ endIdx: number, hasRuntimeSpecifier: boolean } | null}
+ */
+function parseNamedSpecifierBlock(source, afterOpenBrace) {
+  let pos = afterOpenBrace;
+  let hasRuntimeSpecifier = false;
+  /** @type {Array<{ kind: 'ident' | 'string' | 'punct', val: string, end: number }>} */
+  let itemTokens = [];
+
+  const flushItem = () => {
+    if (itemTokens.length === 0) return;
+    // In TypeScript named import/export lists:
+    // - 1 token (`Foo`, `type`) -> runtime value
+    // - 2 tokens (`type Foo`) -> inline type-only specifier
+    // - 3 tokens (`Foo as Bar`, `type as T`, `"x" as Bar`) -> runtime value
+    // - 4 tokens (`type Foo as Bar`, `type "x" as Bar`) -> inline type-only specifier
+    const isInlineType =
+      (itemTokens.length === 2 && itemTokens[0].kind === 'ident' && itemTokens[0].val === 'type') ||
+      (itemTokens.length === 4 &&
+        itemTokens[0].kind === 'ident' &&
+        itemTokens[0].val === 'type' &&
+        itemTokens[2].kind === 'ident' &&
+        itemTokens[2].val === 'as');
+    if (!isInlineType) {
+      hasRuntimeSpecifier = true;
+    }
+    itemTokens = [];
+  };
+
+  while (pos < source.length) {
+    const tok = readNextModuleToken(source, pos);
+    if (!tok) return null;
+    pos = tok.end;
+    if (tok.kind === 'punct' && tok.val === '}') {
+      flushItem();
+      return { endIdx: pos, hasRuntimeSpecifier };
+    }
+    if (tok.kind === 'punct' && tok.val === ',') {
+      flushItem();
+      continue;
+    }
+    if (tok.kind === 'punct') {
+      return null;
+    }
+    itemTokens.push(tok);
+  }
+  return null;
+}
+
+/**
+ * Parse a static ES/TS `import ... from '...'` or `export ... from '...'` statement starting
+ * right after the `import` / `export` keyword, distinguishing runtime imports from type-only
+ * `import type` / `export type` / `import { type ... }` declarations.
+ * @param {string} source
+ * @param {number} afterKeywordIdx
+ * @param {'import' | 'export'} keyword
+ * @returns {{ endIdx: number, specifier: string | null, isTypeOnly: boolean } | null}
+ */
+function tryParseImportOrExportFrom(source, afterKeywordIdx, keyword) {
+  let tok = readNextModuleToken(source, afterKeywordIdx);
+  if (!tok) return null;
+
+  if (keyword === 'export') {
+    let isTypeOnly = false;
+    if (tok.kind === 'ident' && tok.val === 'type') {
+      isTypeOnly = true;
+      tok = readNextModuleToken(source, tok.end);
+      if (!tok) return null;
+      if (!(tok.kind === 'punct' && (tok.val === '{' || tok.val === '*'))) {
+        return null;
       }
-      lastWord = '';
-      wordPrecededByDot = false;
-      lastPunct = quote;
-      i = j < len ? j + 1 : len;
+    }
+
+    if (tok.kind === 'punct' && tok.val === '*') {
+      let next = readNextModuleToken(source, tok.end);
+      if (!next) return null;
+      if (next.kind === 'ident' && next.val === 'as') {
+        const alias = readNextModuleToken(source, next.end);
+        if (!alias || (alias.kind !== 'ident' && alias.kind !== 'string')) return null;
+        next = readNextModuleToken(source, alias.end);
+        if (!next) return null;
+      }
+      if (next.kind === 'ident' && next.val === 'from') {
+        const spec = readNextModuleToken(source, next.end);
+        if (spec && spec.kind === 'string') {
+          return { endIdx: spec.end, specifier: spec.val, isTypeOnly };
+        }
+      }
+      return null;
+    }
+
+    if (tok.kind === 'punct' && tok.val === '{') {
+      const block = parseNamedSpecifierBlock(source, tok.end);
+      if (!block) return null;
+      const fromTok = readNextModuleToken(source, block.endIdx);
+      if (fromTok && fromTok.kind === 'ident' && fromTok.val === 'from') {
+        const spec = readNextModuleToken(source, fromTok.end);
+        if (spec && spec.kind === 'string') {
+          return {
+            endIdx: spec.end,
+            specifier: spec.val,
+            isTypeOnly: isTypeOnly || !block.hasRuntimeSpecifier,
+          };
+        }
+      }
+      return null;
+    }
+
+    return null;
+  }
+
+  // keyword === 'import'
+  if (tok.kind === 'string') {
+    return { endIdx: tok.end, specifier: null, isTypeOnly: false };
+  }
+  if (tok.kind === 'punct' && (tok.val === '(' || tok.val === '.')) {
+    return null;
+  }
+
+  let isTypeOnly = false;
+  let hasRuntimeBinding = false;
+
+  if (tok.kind === 'ident' && tok.val === 'type') {
+    const peek = readNextModuleToken(source, tok.end);
+    if (!peek) return null;
+    if (peek.kind === 'ident' && peek.val === 'from') {
+      const spec = readNextModuleToken(source, peek.end);
+      if (spec && spec.kind === 'string') {
+        return { endIdx: spec.end, specifier: spec.val, isTypeOnly: false };
+      }
+      return null;
+    }
+    if (peek.kind === 'punct' && peek.val === ',') {
+      hasRuntimeBinding = true;
+      tok = readNextModuleToken(source, peek.end);
+      if (!tok) return null;
+    } else if (
+      (peek.kind === 'punct' && (peek.val === '{' || peek.val === '*')) ||
+      peek.kind === 'ident'
+    ) {
+      isTypeOnly = true;
+      tok = peek;
+    } else {
+      return null;
+    }
+  }
+
+  let afterClausePos = -1;
+
+  if (tok.kind === 'ident') {
+    if (!isTypeOnly) hasRuntimeBinding = true;
+    const next = readNextModuleToken(source, tok.end);
+    if (!next) return null;
+    if (next.kind === 'ident' && next.val === 'from') {
+      const spec = readNextModuleToken(source, next.end);
+      if (spec && spec.kind === 'string') {
+        return { endIdx: spec.end, specifier: spec.val, isTypeOnly: isTypeOnly || !hasRuntimeBinding };
+      }
+      return null;
+    }
+    if (next.kind === 'punct' && next.val === ',') {
+      tok = readNextModuleToken(source, next.end);
+      if (!tok) return null;
+    } else {
+      return null;
+    }
+  }
+
+  if (tok.kind === 'punct' && tok.val === '*') {
+    const asTok = readNextModuleToken(source, tok.end);
+    if (!asTok || asTok.kind !== 'ident' || asTok.val !== 'as') return null;
+    const aliasTok = readNextModuleToken(source, asTok.end);
+    if (!aliasTok || aliasTok.kind !== 'ident') return null;
+    if (!isTypeOnly) hasRuntimeBinding = true;
+    afterClausePos = aliasTok.end;
+  } else if (tok.kind === 'punct' && tok.val === '{') {
+    const block = parseNamedSpecifierBlock(source, tok.end);
+    if (!block) return null;
+    if (!isTypeOnly && block.hasRuntimeSpecifier) hasRuntimeBinding = true;
+    afterClausePos = block.endIdx;
+  } else {
+    return null;
+  }
+
+  const fromTok = readNextModuleToken(source, afterClausePos);
+  if (!fromTok || fromTok.kind !== 'ident' || fromTok.val !== 'from') return null;
+  const spec = readNextModuleToken(source, fromTok.end);
+  if (!spec || spec.kind !== 'string') return null;
+  return {
+    endIdx: spec.end,
+    specifier: spec.val,
+    isTypeOnly: isTypeOnly || !hasRuntimeBinding,
+  };
+}
+
+/**
+ * Extract static runtime ES module `from '...'` specifiers while skipping comments, strings,
+ * regex literals, template literals (including quoted/commented/nested `${...}`), and
+ * TypeScript type-only `import type` / `export type` / `import { type ... }` declarations.
+ * @param {string} source
+ * @returns {string[]}
+ */
+function extractRuntimeImportFromSpecifiers(source) {
+  /** @type {string[]} */
+  const specifiers = [];
+  const len = source.length;
+  let i = 0;
+  let lastPunct = '';
+  let lastKeyword = '';
+  let regexAllowed = true;
+  /** @type {boolean[]} */
+  const parenStack = [];
+
+  while (i < len) {
+    const code = source.charCodeAt(i);
+    if (isJsWhitespace(code)) {
+      i++;
+      continue;
+    }
+    const ch = source[i];
+    if (ch === '/' && source[i + 1] === '/') {
+      i += 2;
+      while (i < len && !isJsLineTerminator(source.charCodeAt(i))) i++;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      i += 2;
+      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      i = Math.min(i + 2, len);
+      continue;
+    }
+    if (ch === '/' && regexAllowed) {
+      i = skipRegexLiteral(source, i);
+      lastPunct = '/';
+      lastKeyword = '';
+      regexAllowed = false;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      i = skipQuotedString(source, i);
+      lastPunct = ch;
+      lastKeyword = '';
+      regexAllowed = false;
       continue;
     }
     if (ch === '`') {
-      i++;
-      let exprDepth = 0;
-      while (i < len) {
-        if (source[i] === '\\') {
-          i += 2;
-          continue;
-        }
-        if (exprDepth === 0) {
-          if (source[i] === '`') {
-            i++;
-            break;
-          }
-          if (source[i] === '$' && source[i + 1] === '{') {
-            exprDepth = 1;
-            i += 2;
-            continue;
-          }
-        } else {
-          if (source[i] === '{') exprDepth++;
-          else if (source[i] === '}') exprDepth--;
-        }
-        i++;
-      }
-      lastWord = '';
-      wordPrecededByDot = false;
+      i = skipTemplateLiteral(source, i);
       lastPunct = '`';
+      lastKeyword = '';
+      regexAllowed = false;
+      continue;
+    }
+    if ((code >= 48 && code <= 57) || (ch === '.' && i + 1 < len && source.charCodeAt(i + 1) >= 48 && source.charCodeAt(i + 1) <= 57)) {
+      i = skipNumericLiteral(source, i);
+      lastPunct = '';
+      lastKeyword = '';
+      regexAllowed = false;
       continue;
     }
     if (/[A-Za-z_$]/.test(ch)) {
       let j = i + 1;
       while (j < len && /[A-Za-z0-9_$]/.test(source[j])) j++;
-      wordPrecededByDot = lastPunct === '.';
-      lastWord = source.slice(i, j);
+      const word = source.slice(i, j);
+      const precededByDot = lastPunct === '.';
+      if (!precededByDot && (word === 'import' || word === 'export')) {
+        const parsed = tryParseImportOrExportFrom(source, j, word);
+        if (parsed !== null) {
+          if (parsed.specifier !== null && !parsed.isTypeOnly) {
+            specifiers.push(parsed.specifier);
+          }
+          lastPunct = '';
+          lastKeyword = '';
+          regexAllowed = true;
+          i = parsed.endIdx;
+          continue;
+        }
+      }
       lastPunct = '';
+      lastKeyword = precededByDot ? '' : word;
+      regexAllowed = !precededByDot && REGEX_PRECEDING_KEYWORDS.has(word);
       i = j;
       continue;
     }
-    lastWord = '';
-    wordPrecededByDot = false;
+    if (ch === '(') {
+      parenStack.push(CONTROL_PAREN_KEYWORDS.has(lastKeyword));
+      lastPunct = '(';
+      lastKeyword = '';
+      regexAllowed = true;
+      i++;
+      continue;
+    }
+    if (ch === ')') {
+      const wasControl = parenStack.length > 0 ? /** @type {boolean} */ (parenStack.pop()) : false;
+      lastPunct = ')';
+      lastKeyword = '';
+      regexAllowed = wasControl;
+      i++;
+      continue;
+    }
+    if (ch === ']') {
+      lastPunct = ']';
+      lastKeyword = '';
+      regexAllowed = false;
+      i++;
+      continue;
+    }
+    if ((ch === '+' && source[i + 1] === '+') || (ch === '-' && source[i + 1] === '-')) {
+      lastPunct = ch + ch;
+      lastKeyword = '';
+      regexAllowed = false;
+      i += 2;
+      continue;
+    }
+    if (ch === '?' && source[i + 1] === '.' && !(i + 2 < len && source.charCodeAt(i + 2) >= 48 && source.charCodeAt(i + 2) <= 57)) {
+      lastPunct = '.';
+      lastKeyword = '';
+      regexAllowed = false;
+      i += 2;
+      continue;
+    }
+    if (ch === '.' && source[i + 1] === '.' && source[i + 2] === '.') {
+      lastPunct = '...';
+      lastKeyword = '';
+      regexAllowed = true;
+      i += 3;
+      continue;
+    }
+    if (ch === '.') {
+      lastPunct = '.';
+      lastKeyword = '';
+      regexAllowed = false;
+      i++;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '=') {
+      lastPunct = '/=';
+      lastKeyword = '';
+      regexAllowed = true;
+      i += 2;
+      continue;
+    }
     lastPunct = ch;
+    lastKeyword = '';
+    regexAllowed = true;
     i++;
   }
   return specifiers;
@@ -631,12 +1257,13 @@ function extractImportFromSpecifiers(source) {
 /**
  * Detect whether a decorated `.ts`/`.mts` module imports frontend `@nulweld/web` decorators
  * (`@Component`, `@Signal`, `@Computed`, `@Effect`) exclusively (and does not import
- * `@nulweld/server`, `@nulweld/orm`, or `@nulweld/schema`).
+ * `@nulweld/server`, `@nulweld/orm`, or `@nulweld/schema` at runtime; type-only
+ * `import type` / `export type` references are ignored).
  * @param {string} source
  * @returns {boolean}
  */
 function usesWebDecoratorsOnly(source) {
-  const specifiers = extractImportFromSpecifiers(source);
+  const specifiers = extractRuntimeImportFromSpecifiers(source);
   let importsWeb = false;
   let importsNonWeb = false;
   for (let i = 0; i < specifiers.length; i++) {

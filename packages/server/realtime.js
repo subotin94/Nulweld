@@ -8,12 +8,13 @@
 
 import crypto from 'node:crypto';
 import diagnostics_channel from 'node:diagnostics_channel';
-import { GATEWAY_META, setOwnMeta } from './metadata.js';
+import { GATEWAY_META, ROUTE_META_KEYS, setOwnMeta } from './metadata.js';
 import { Scope, requestContextStorage, runInInjectionContext } from './di.js';
 import { ExecutionContext, parseCookies, sanitizeRequestId } from './pipeline.js';
-import { safeParseSearchParams } from './security.js';
+import { resolveClientIp, resolveTrustedProxyHops, safeJsonParse, safeParseSearchParams } from './security.js';
 import { normalizePath } from './router.js';
 import { createURLPattern, isProductionEnv } from './compat.js';
+import { buildNodeRawHeaders } from './http-adapter.js';
 
 export const wsMessageChannel = diagnostics_channel.channel('nulweld:ws:message');
 
@@ -182,14 +183,15 @@ function isWsOriginAllowed(originHeader, hostHeader, allowedOrigins, req, trustP
     const originUrl = new URL(origin);
     if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') return false;
     let expectedProtocol = req?.socket?.encrypted ? 'https:' : 'http:';
-    if (!req?.socket?.encrypted && trustProxy) {
+    const trustProxyHops = resolveTrustedProxyHops(trustProxy);
+    if (!req?.socket?.encrypted && trustProxyHops > 0) {
       const fwdProtoRaw = req?.headers?.['x-forwarded-proto'];
       const rawStr = Array.isArray(fwdProtoRaw) ? fwdProtoRaw.join(',') : String(fwdProtoRaw || '');
       const tokens = rawStr
         .split(',')
         .map((s) => s.trim().toLowerCase())
         .filter(Boolean);
-      const fwdProto = tokens.length > 0 ? tokens[tokens.length - 1] : '';
+      const fwdProto = tokens.length > 0 ? tokens[Math.max(0, tokens.length - trustProxyHops)] : '';
       if (fwdProto === 'https' || fwdProto === 'wss') {
         expectedProtocol = 'https:';
       }
@@ -558,6 +560,7 @@ export class WebSocketConnection {
     const queued = typeof this.socket.writableLength === 'number' ? this.socket.writableLength : 0;
     if (queued + frame.length > this.maxBufferedBytes) {
       this.close(1008, 'Write buffer limit exceeded', { destroy: true });
+      this._gateway?._detachClient?.(this);
       return false;
     }
     try {
@@ -805,6 +808,28 @@ export class WebSocketConnection {
         return;
       }
 
+      // RFC 6455 Section 5.2 & 5.4: reject unknown/reserved opcodes and illegal fragmentation transitions
+      // immediately from the 2-byte header BEFORE buffering any payload bytes (`websockets/ws#1874`, `#1350`).
+      if (
+        opcode !== WS_OPCODES.CONTINUATION &&
+        opcode !== WS_OPCODES.TEXT &&
+        opcode !== WS_OPCODES.BINARY &&
+        opcode !== WS_OPCODES.CLOSE &&
+        opcode !== WS_OPCODES.PING &&
+        opcode !== WS_OPCODES.PONG
+      ) {
+        this.close(1002, `Unsupported opcode ${opcode}`, { destroy: true });
+        return;
+      }
+      if (opcode === WS_OPCODES.CONTINUATION && this._fragOpcode === null) {
+        this.close(1002, 'Unexpected continuation frame', { destroy: true });
+        return;
+      }
+      if ((opcode === WS_OPCODES.TEXT || opcode === WS_OPCODES.BINARY) && this._fragOpcode !== null) {
+        this.close(1002, 'Unexpected data frame during fragmented message', { destroy: true });
+        return;
+      }
+
       let payloadLen = rawPayloadLen;
       let offset = 2;
       if (payloadLen === 126) {
@@ -813,6 +838,11 @@ export class WebSocketConnection {
         offset = 4;
       } else if (payloadLen === 127) {
         if (this._recvBytes < 10) return;
+        // RFC 6455 Section 5.2: the most significant bit of 64-bit extended payload length MUST be 0
+        if ((this._peekByte(2) & 0x80) !== 0) {
+          this.close(1002, 'Invalid 64-bit payload length', { destroy: true });
+          return;
+        }
         const bigLen = this._peekBigUInt64BE(2);
         if (bigLen > BigInt(Number.MAX_SAFE_INTEGER) || bigLen > BigInt(this.maxPayloadBytes)) {
           this.close(1009, 'Message Too Big', { destroy: true });
@@ -953,7 +983,9 @@ export class WebSocketConnection {
  * @param {{
  *   name?: string,
  *   guards?: any[],
+ *   public?: boolean,
  *   allowedOrigins?: string | string[] | RegExp | boolean | ((origin: string, req: any) => boolean),
+ *   trustProxy?: boolean | number,
  *   maxPayloadBytes?: number,
  *   maxFragments?: number,
  *   maxBufferedBytes?: number,
@@ -986,8 +1018,9 @@ export function defineGateway(path, options) {
     path: normalizePath(path || '/ws'),
     name: options.name || `Gateway(${path || '/ws'})`,
     guards: Array.isArray(options.guards) ? [...options.guards] : [],
+    public: options.public === true,
     allowedOrigins: options.allowedOrigins,
-    trustProxy: Boolean(options.trustProxy),
+    trustProxy: typeof options.trustProxy === 'number' ? options.trustProxy : Boolean(options.trustProxy),
     maxPayloadBytes,
     maxFragments: options.maxFragments ?? 128,
     maxBufferedBytes,
@@ -1030,8 +1063,16 @@ export class WebSocketGatewayRuntime {
     this.moduleNode = moduleNode;
     this.container = container;
     this.guards = Array.isArray(definition.guards) ? definition.guards : [];
+    this.isPublic = definition.public === true;
+    /**
+     * Supplies the application's global guards (`app.useGlobalGuards(...)`). Wired by `ResolveServerApp`
+     * so upgrades run the same global guards as HTTP routes; read lazily on every upgrade because
+     * global guards may be registered after the gateway is.
+     * @type {(() => any[]) | null}
+     */
+    this.getGlobalGuards = null;
     this.allowedOrigins = definition.allowedOrigins;
-    this.trustProxy = Boolean(definition.trustProxy);
+    this.trustProxy = typeof definition.trustProxy === 'number' ? definition.trustProxy : Boolean(definition.trustProxy);
     this.maxPayloadBytes = definition.maxPayloadBytes ?? 1024 * 1024;
     this.maxFragments = definition.maxFragments ?? 128;
     this.maxBufferedBytes = definition.maxBufferedBytes ?? Math.max(1024 * 1024, this.maxPayloadBytes * 2);
@@ -1187,7 +1228,7 @@ export class WebSocketGatewayRuntime {
   }
 
   /**
-   * Upgrade an HTTP request socket to RFC 6455 WebSocket after executing gateway guards.
+   * Upgrade an HTTP request socket to RFC 6455 WebSocket after executing global and gateway guards.
    * @param {import('node:http').IncomingMessage} req
    * @param {import('node:net').Socket} socket
    * @param {Buffer} head
@@ -1267,10 +1308,14 @@ export class WebSocketGatewayRuntime {
         const pathPart = rawReqUrl.startsWith('/') ? rawReqUrl : `/${rawReqUrl}`;
         url = new URL(`${proto}://${host}${pathPart}`);
       }
-      headers = new Headers();
-      for (const [k, v] of Object.entries(req.headers)) {
-        if (v === undefined) continue;
-        headers.set(k, Array.isArray(v) ? v.join(', ') : v);
+      if (Array.isArray(req.rawHeaders) && req.rawHeaders.length > 0) {
+        headers = buildNodeRawHeaders(req);
+      } else {
+        headers = new Headers();
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (v === undefined) continue;
+          headers.set(k, Array.isArray(v) ? v.join(', ') : v);
+        }
       }
       webRequest = new Request(url.href, { method: 'GET', headers });
     } catch {
@@ -1300,18 +1345,30 @@ export class WebSocketGatewayRuntime {
       onPreConnectAbort();
     }
 
+    const socketIp = req.socket?.remoteAddress || '127.0.0.1';
+    const ip = this.trustProxy
+      ? resolveClientIp(socketIp, headers.get('x-forwarded-for'), this.trustProxy)
+      : socketIp;
     const ctx = new ExecutionContext({
       request: webRequest,
       url,
       requestId,
       signal: abortController.signal,
-      ip: req.socket?.remoteAddress || '127.0.0.1',
+      ip,
       query,
       cookies: parseCookies(headers.get('cookie')),
     });
     ctx.params = params;
+    // `public: true` marks the upgrade like a `@Public()` route, so public-aware guards (the built-in
+    // `AuthGuard`) let it through. A gateway with `authenticate` does its own handshake auth below
+    // (failing closed), so it is marked public for the GLOBAL guards only: browsers cannot send an
+    // `Authorization` header on an upgrade, which a global `AuthGuard` would otherwise demand. The
+    // gateway's own `guards` were listed on purpose and always see the gateway's real metadata.
+    const gatewayMeta = this.isPublic ? { ...ctx.meta, [ROUTE_META_KEYS.PUBLIC]: true } : ctx.meta;
+    const globalGuardMeta = this.authenticate ? { ...gatewayMeta, [ROUTE_META_KEYS.PUBLIC]: true } : gatewayMeta;
+    ctx.meta = gatewayMeta;
 
-    // Run gateway guards inside an active RequestContext ALS store (failing CLOSED on invalid guards)
+    // Run global guards, then gateway guards, inside an active RequestContext ALS store (failing CLOSED on invalid guards)
     const contextState = {
       requestId,
       traceId: undefined,
@@ -1323,14 +1380,21 @@ export class WebSocketGatewayRuntime {
       pathname: url.pathname,
       store: new Map(),
       requestScopedInstances: new Map(),
+      requestScopedPending: new Map(),
     };
 
     let authFailed = false;
     try {
       const guardPassed = await requestContextStorage.run(contextState, async () => {
-        for (const rawGuard of this.guards) {
+        const globalGuards = typeof this.getGlobalGuards === 'function' ? this.getGlobalGuards() || [] : [];
+        const guardQueue = [
+          ...globalGuards.map((rawGuard) => ({ rawGuard, meta: globalGuardMeta, isGlobal: true })),
+          ...this.guards.map((rawGuard) => ({ rawGuard, meta: gatewayMeta, isGlobal: false })),
+        ];
+        for (const { rawGuard, meta, isGlobal } of guardQueue) {
           if (socket.destroyed) return false;
-          const guard = this.container.resolvePipelineComponent(rawGuard, this.moduleNode);
+          ctx.meta = meta;
+          const guard = await this.container.resolvePipelineComponentAsync(rawGuard, this.moduleNode, { isGlobal });
           if (!guard) return false;
           let ok;
           if (typeof guard.canActivate === 'function') {
@@ -1342,6 +1406,7 @@ export class WebSocketGatewayRuntime {
           }
           if (!ok) return false;
         }
+        ctx.meta = gatewayMeta;
         return true;
       });
       if (!guardPassed) {
@@ -1464,7 +1529,7 @@ export class WebSocketGatewayRuntime {
         } else {
           let env;
           try {
-            env = JSON.parse(typeof data === 'string' ? data : data.toString('utf8'));
+            env = safeJsonParse(typeof data === 'string' ? data : data.toString('utf8'), 'websocket message');
           } catch {
             env = undefined;
           }

@@ -5,7 +5,7 @@
  */
 
 import { h } from '../../core/index.js';
-import { cx, unwrap } from './shared.js';
+import { cx, unwrap, sanitizeCssLength } from './shared.js';
 
 /**
  * Nulweld `<table ncTable class="nc-table">` with exact `NcSortHeaderComponent`
@@ -25,6 +25,8 @@ import { cx, unwrap } from './shared.js';
  *   sortDir?: 'asc' | 'desc',
  *   onSort?: (key: string, dir: 'asc' | 'desc') => void,
  *   emptyText?: any,
+ *   stickyHeader?: boolean,
+ *   maxHeight?: number | string,
  *   onRowClick?: (row: any) => void,
  *   class?: string,
  *   className?: string,
@@ -40,9 +42,12 @@ export function NcTable(props = {}) {
     sortDir = 'asc',
     onSort,
     emptyText = 'No records found',
+    stickyHeader = false,
+    maxHeight,
     onRowClick,
     class: cls,
     className,
+    style,
     ...rest
   } = props;
 
@@ -50,6 +55,13 @@ export function NcTable(props = {}) {
   const resolvedRows = unwrap(rows) || [];
   const resolvedSortKey = unwrap(sortKey);
   const resolvedSortDir = unwrap(sortDir) || 'asc';
+  const isStickyHeader = Boolean(unwrap(stickyHeader));
+  const safeMaxHeight = sanitizeCssLength(unwrap(maxHeight));
+  const wrapperStyle = safeMaxHeight
+    ? typeof style === 'string'
+      ? `${style}${style.trim().endsWith(';') ? '' : ';'} max-height: ${safeMaxHeight};`
+      : { ...(style && typeof style === 'object' ? style : {}), maxHeight: safeMaxHeight }
+    : style;
 
   /** @param {string} key */
   function triggerSort(key) {
@@ -60,7 +72,11 @@ export function NcTable(props = {}) {
 
   return h(
     'div',
-    { ...rest, class: cx('nc-table-wrapper', cls, className) },
+    {
+      ...rest,
+      style: wrapperStyle,
+      class: cx('nc-table-wrapper', isStickyHeader && 'nc-table-sticky-header', cls, className),
+    },
     h(
       'table',
       { ncTable: '', class: 'nc-table' },
@@ -95,6 +111,7 @@ export function NcTable(props = {}) {
                 'aria-sort': ariaSort,
                 class: cx(
                   'nc-header-cell',
+                  isStickyHeader && 'nc-table-sticky',
                   alignClass,
                   col.sortable && 'nc-sort-header',
                   isSorted && 'nc-sort-header-active',

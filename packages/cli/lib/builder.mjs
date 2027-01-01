@@ -57,6 +57,7 @@ import {
   isBrowserAccessibleLibFile,
   loadWorkspace,
   resolveWorkspaceLibSpecifier,
+  sameDiskPath,
 } from './workspace.mjs';
 import {
   GLYPHS,
@@ -163,18 +164,64 @@ function rewriteCssUrls(cssSource, mapUrl) {
       return { text: cssSource.slice(prefixStart, endP), nextPos: endP };
     }
     const rawStart = p;
+    let parenDepth = 1;
+    let inXmlTag = false;
     while (p < len) {
       const c = cssSource[p];
       if (c === '\\' && p + 1 < len) {
         p += 2;
         continue;
       }
+      if (c === '<') {
+        inXmlTag = true;
+        p++;
+        continue;
+      }
+      if (c === '>') {
+        inXmlTag = false;
+        p++;
+        continue;
+      }
+      if (inXmlTag && (c === '"' || c === "'")) {
+        let k = p - 1;
+        while (k >= 0 && (cssSource[k] === ' ' || cssSource[k] === '\t')) k--;
+        if (k >= 0 && cssSource[k] === '=') {
+          let q = p + 1;
+          let closed = false;
+          while (q < len) {
+            const qc = cssSource[q];
+            if (qc === '\\' && q + 1 < len) {
+              q += 2;
+              continue;
+            }
+            if (qc === '\n' || qc === '\r' || qc === '<' || qc === '>' || qc === '}') break;
+            if (qc === c) {
+              q++;
+              closed = true;
+              break;
+            }
+            q++;
+          }
+          if (closed) {
+            p = q;
+            continue;
+          }
+        }
+      }
+      if (c === '(') {
+        parenDepth++;
+        p++;
+        continue;
+      }
       if (c === ')') {
-        const raw = cssSource.slice(rawStart, p);
-        const trimmed = raw.trimEnd();
-        const trailingWs = raw.slice(trimmed.length);
-        const mapped = trimmed ? mapUrl(trimmed) : trimmed;
-        return { text: `${beforeRef}${mapped}${trailingWs})`, nextPos: p + 1 };
+        parenDepth--;
+        if (parenDepth === 0) {
+          const raw = cssSource.slice(rawStart, p);
+          const trimmed = raw.trimEnd();
+          const trailingWs = raw.slice(trimmed.length);
+          const mapped = trimmed ? mapUrl(trimmed) : trimmed;
+          return { text: `${beforeRef}${mapped}${trailingWs})`, nextPos: p + 1 };
+        }
       }
       p++;
     }
@@ -307,6 +354,22 @@ function appendServerDecoratorImports(code, names, importSource) {
   return `${code}${sep}${importLine}`;
 }
 
+/**
+ * Build output must not embed the build machine's absolute paths: they disclose the local user
+ * name and directory layout, and they make content hashes differ between machines. Rewrite the
+ * trailing `//# sourceURL=<absolute file>` comment to a workspace-relative POSIX path.
+ * @param {string} code
+ * @param {string} diskPath
+ * @param {string} rootDir
+ */
+function relativizeSourceUrl(code, diskPath, rootDir) {
+  const marker = `//# sourceURL=${diskPath}`;
+  if (!code.includes(marker)) return code;
+  const rel = toPosix(path.relative(rootDir, diskPath));
+  const safeRel = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : path.basename(diskPath);
+  return code.split(marker).join(`//# sourceURL=${safeRel}`);
+}
+
 function stripTsWithTransformFallback(code, filename) {
   try {
     return stripTypeScriptTypes(code, { mode: 'strip', sourceUrl: filename });
@@ -424,6 +487,7 @@ export async function compileServerProject({
   } catch {
     workspace = null;
   }
+  assertSafeOutDir(serverOutDir, collectWorkspaceProtectedDirs(workspace, rootDir));
 
   const resolvedPackagesDir = packagesDir && fs.existsSync(packagesDir)
     ? path.resolve(packagesDir)
@@ -603,6 +667,7 @@ export async function compileServerProject({
         importSource: webImportSource,
         runtimeImport: webImportSource,
       });
+      compiled = relativizeSourceUrl(compiled, diskPath, rootDir);
       decorated = /__apply(?:Class|Member|Param)Decorators\b/.test(compiled);
 
       compiled = rewriteImportSpecifiers(compiled, (spec) => {
@@ -690,6 +755,7 @@ export async function compileServerProject({
       } else {
         compiled = raw;
       }
+      compiled = relativizeSourceUrl(compiled, diskPath, rootDir);
 
       // Rewrite relative imports & optional workspace `@nulweld/*` bare specifiers:
       // - internal serverRootDir .ts/.mts/.tsx/.jsx -> .js/.mjs
@@ -811,6 +877,72 @@ export async function compileServerProject({
   };
 }
 
+/**
+ * Directories a build must never clear: every workspace project root and source root, the
+ * workspace layout directories (`apps/`, `libs/`, `packages/`) and the `.nulweld` cache. An
+ * `--out` (or `project.json` `options.out`) equal to, or containing, any of them is refused,
+ * so building one project can never delete another project's sources.
+ */
+function collectWorkspaceProtectedDirs(workspace, rootDir) {
+  const dirs = new Set();
+  if (rootDir) dirs.add(path.join(rootDir, '.nulweld'));
+  if (!workspace) return [...dirs];
+  for (const key of ['appsDir', 'libsDir', 'packagesDir']) {
+    const dir = workspace[key];
+    if (typeof dir === 'string' && dir && fs.existsSync(dir)) dirs.add(dir);
+  }
+  const projList = Array.isArray(workspace.projectList)
+    ? workspace.projectList
+    : Object.values(workspace.projects || {});
+  for (const proj of projList) {
+    if (proj?.rootDir) dirs.add(proj.rootDir);
+    if (proj?.sourceRootDir) dirs.add(proj.sourceRootDir);
+  }
+  return [...dirs];
+}
+
+function safeRealpathOrResolved(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+/**
+ * Specifiers the unresolved-import check must leave alone: the caller's `externals` plus the
+ * `targets.build.options.externals` of the workspace project rooted at `appDir`.
+ * @param {unknown} externals
+ * @param {any} workspace
+ * @param {string} appDir
+ * @returns {string[]}
+ */
+function collectBuildExternals(externals, workspace, appDir) {
+  const out = new Set();
+  const add = (list) => {
+    for (const item of Array.isArray(list) ? list : typeof list === 'string' ? list.split(',') : []) {
+      const spec = typeof item === 'string' ? item.trim() : '';
+      if (spec) out.add(spec);
+    }
+  };
+  add(externals);
+  const projList = Array.isArray(workspace?.projectList)
+    ? workspace.projectList
+    : Object.values(workspace?.projects || {});
+  const resolvedApp = path.resolve(appDir);
+  const realApp = safeRealpathOrResolved(resolvedApp);
+  for (const proj of projList) {
+    if (!proj?.rootDir) continue;
+    if (
+      sameDiskPath(proj.rootDir, resolvedApp) ||
+      sameDiskPath(safeRealpathOrResolved(proj.rootDir), realApp)
+    ) {
+      add(proj.targets?.build?.options?.externals);
+    }
+  }
+  return [...out];
+}
+
 export async function buildProject({
   dir = 'demo',
   out = 'dist',
@@ -819,6 +951,7 @@ export async function buildProject({
   minify = false,
   workspaceRoot = null,
   silent = false,
+  externals = [],
 } = {}) {
   const appDir = path.resolve(process.cwd(), dir);
   const outDir = path.resolve(process.cwd(), out);
@@ -841,6 +974,15 @@ export async function buildProject({
     workspace = null;
     workspaceLoadFailed = true;
   }
+  assertSafeOutDir(outDir, collectWorkspaceProtectedDirs(workspace, rootDir));
+  // Import specifiers that are resolved at runtime on purpose (a module the backend serves, an
+  // optional peer of a vendored package): the `externals` option plus the project's own
+  // `project.json` `targets.build.options.externals`. An entry ending in `/` or `*` is a prefix.
+  const externalSpecifiers = collectBuildExternals(externals, workspace, appDir);
+  const isExternalSpecifier = (spec) =>
+    externalSpecifiers.some((ext) =>
+      ext.endsWith('*') ? spec.startsWith(ext.slice(0, -1)) : ext.endsWith('/') ? spec.startsWith(ext) : spec === ext
+    );
   const appPackagesDir = path.join(appDir, 'packages');
   const rootPackagesDir = path.join(rootDir, 'packages');
   const hasAppPackagesDir = fs.existsSync(appPackagesDir) && fs.statSync(appPackagesDir).isDirectory();
@@ -1009,11 +1151,11 @@ export async function buildProject({
     try {
       if (ext === '.tsx' || ext === '.jsx') {
         const raw = fs.readFileSync(diskPath, 'utf8');
-        content = compileTsx(raw, diskPath);
+        content = relativizeSourceUrl(compileTsx(raw, diskPath), diskPath, rootDir);
         isText = true;
       } else if (ext === '.ts' || ext === '.mts') {
         const raw = fs.readFileSync(diskPath, 'utf8');
-        content = compileTs(raw, diskPath);
+        content = relativizeSourceUrl(compileTs(raw, diskPath), diskPath, rootDir);
         isText = true;
       } else if (ext === '.scss') {
         const raw = fs.readFileSync(diskPath, 'utf8');
@@ -1396,6 +1538,87 @@ export async function buildProject({
       rel = './' + rel;
     }
     return rel + suffix;
+  }
+
+  // 4b. Fail the build on module imports that resolve to nothing. They used to be copied into the
+  // output verbatim (including `.ts` extensions) with exit code 0, producing a bundle that only
+  // breaks in the browser. Checked before the output directory is cleared.
+  const unresolvedImports = [];
+  // Bare specifiers may also be mapped by an import map the app declares itself in its HTML.
+  const htmlMappedSpecifiers = new Set();
+  for (const rec of assets.values()) {
+    if ((rec.ext !== '.html' && rec.ext !== '.htm') || typeof rec.content !== 'string') continue;
+    for (const tag of scanHtmlTags(rec.content)) {
+      if (tag.isClose || tag.name !== 'script') continue;
+      if (String(parseHtmlTagAttrs(tag.rawAttrs).type || '').trim().toLowerCase() !== 'importmap') continue;
+      try {
+        const parsed = JSON.parse(rec.content.slice(tag.bodyStart, tag.bodyEnd));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+        const scopeMaps =
+          parsed.scopes && typeof parsed.scopes === 'object' && !Array.isArray(parsed.scopes)
+            ? Object.values(parsed.scopes)
+            : [];
+        for (const map of [parsed.imports, ...scopeMaps]) {
+          if (!map || typeof map !== 'object' || Array.isArray(map)) continue;
+          for (const key of Object.keys(map)) {
+            if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+            htmlMappedSpecifiers.add(key);
+          }
+        }
+      } catch {
+        // Malformed import map: handled (replaced) by the HTML rewrite step below.
+      }
+    }
+  }
+  const isMappedInHtml = (spec) => {
+    if (htmlMappedSpecifiers.has(spec)) return true;
+    for (const key of htmlMappedSpecifiers) {
+      if (key.endsWith('/') && spec.startsWith(key)) return true;
+    }
+    return false;
+  };
+  const realRootDir = safeRealpathOrResolved(rootDir);
+  const realAppDir = safeRealpathOrResolved(appDir);
+  for (const [webPath, rec] of assets.entries()) {
+    if (rec.ext !== '.js' && rec.ext !== '.mjs') continue;
+    if (!rec.diskPath || /[\\/]node_modules[\\/]/.test(rec.diskPath)) continue;
+    const inLexicalRoot = isPathInside(rootDir, rec.diskPath);
+    const inLexicalApp = isPathInside(appDir, rec.diskPath);
+    const realDisk = inLexicalRoot ? null : safeRealpathOrResolved(rec.diskPath);
+    if (realDisk && /[\\/]node_modules[\\/]/.test(realDisk)) continue;
+    const inRealRoot = realDisk !== null && isPathInside(realRootDir, realDisk);
+    const inRealApp = realDisk !== null && isPathInside(realAppDir, realDisk);
+    if (!inLexicalRoot && !inLexicalApp && !inRealRoot && !inRealApp) continue;
+    const diagFile = inLexicalRoot
+      ? toPosix(path.relative(rootDir, rec.diskPath))
+      : inRealRoot
+        ? toPosix(path.relative(realRootDir, realDisk))
+        : inLexicalApp
+          ? toPosix(path.relative(appDir, rec.diskPath))
+          : toPosix(path.relative(realAppDir, realDisk));
+    for (const entry of extractImportSpecifiers(rec.content)) {
+      if (entry.rewritable === false) continue;
+      const spec = entry.specifier;
+      if (!spec || /^(https?:|data:|blob:|node:|\/\/)/i.test(spec)) continue;
+      const cleanSpec = spec.replace(/[?#].*$/, '');
+      if (isExternalSpecifier(cleanSpec)) continue;
+      const target = resolveImportSpecifierToWebPath(webPath, cleanSpec);
+      if (target && lookupAssetWebPath(target, { isModuleImport: true })) continue;
+      if (!target && isMappedInHtml(cleanSpec)) continue;
+      unresolvedImports.push({
+        file: diagFile,
+        spec,
+        reason: target ? 'file not found' : 'no import map entry',
+      });
+    }
+  }
+  if (unresolvedImports.length > 0) {
+    const shown = unresolvedImports.slice(0, 20).map((u) => `  ${u.file}: "${u.spec}" (${u.reason})`);
+    const more = unresolvedImports.length > shown.length ? `\n  ... and ${unresolvedImports.length - shown.length} more` : '';
+    throw new Error(
+      `Build failed: ${unresolvedImports.length} unresolved import${unresolvedImports.length === 1 ? '' : 's'}:\n${shown.join('\n')}${more}\n` +
+        'If an import is resolved at runtime on purpose, list it in project.json "targets.build.options.externals" or pass --external <specifier>.'
+    );
   }
 
   // 5. Rewrite JS, CSS, and HTML contents

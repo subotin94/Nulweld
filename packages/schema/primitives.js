@@ -7,9 +7,11 @@
 
 import { BaseSchema, PARSE_FAIL, cloneMeta, parseOk } from './base.js';
 import {
-  countDecimals,
   describeValueType,
   escapeRegExp,
+  getDateTime,
+  isDate,
+  isValidUrl,
   scanForbiddenKeys,
   toSerializableValue,
 } from './compat.js';
@@ -47,78 +49,6 @@ function isValidEmail(val) {
     return false;
   }
   return EMAIL_RE.test(val);
-}
-
-const DEFAULT_URL_PROTOCOLS = Object.freeze(['http:', 'https:']);
-const URL_UNSAFE_CHARS_RE = /[\s\x00-\x1f\x7f]/;
-const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
-const HOST_PORT_RE = /^(?:localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+):\d+(?:[/?#]|$)/i;
-const URL_TLD_RE = /^(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$/i;
-
-/**
- * Normalizes a protocol allowlist (accepting `'http'` or `'http:'`).
- * @param {readonly string[] | undefined} protocols
- * @returns {readonly string[]}
- */
-function normalizeUrlProtocols(protocols) {
-  if (!Array.isArray(protocols) || protocols.length === 0) {
-    return DEFAULT_URL_PROTOCOLS;
-  }
-  return protocols.map((p) => {
-    const lower = String(p).toLowerCase();
-    return lower.endsWith(':') ? lower : `${lower}:`;
-  });
-}
-
-/**
- * @param {string} val
- * @param {{ protocols?: readonly string[], require_tld?: boolean, require_protocol?: boolean }} [opts]
- * @returns {boolean}
- */
-function isValidUrl(val, opts = {}) {
-  if (typeof val !== 'string' || val.length === 0 || URL_UNSAFE_CHARS_RE.test(val)) {
-    return false;
-  }
-  const allowed = normalizeUrlProtocols(opts.protocols);
-  const hasExplicitScheme = URL_SCHEME_RE.test(val) && !HOST_PORT_RE.test(val);
-  let candidate = val;
-  if (!hasExplicitScheme) {
-    if (opts.require_protocol !== false) {
-      return false;
-    }
-    if (val.startsWith('/') || val.startsWith('\\')) {
-      return false;
-    }
-    candidate = 'http://' + val;
-  }
-  let parsed;
-  try {
-    parsed = new URL(candidate);
-  } catch {
-    return false;
-  }
-  const proto = parsed.protocol.toLowerCase();
-  if (!allowed.includes(proto)) {
-    return false;
-  }
-  if ((proto === 'http:' || proto === 'https:') && !parsed.hostname) {
-    return false;
-  }
-  if (opts.require_tld === true) {
-    if (parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')) {
-      return false;
-    }
-    const host = parsed.hostname.endsWith('.') ? parsed.hostname.slice(0, -1) : parsed.hostname;
-    const parts = host.split('.');
-    if (
-      parts.length < 2 ||
-      parts.some((p) => p.length === 0) ||
-      !URL_TLD_RE.test(parts[parts.length - 1])
-    ) {
-      return false;
-    }
-  }
-  return true;
 }
 
 /**
@@ -162,29 +92,72 @@ function isValidIsoDateTime(val) {
 }
 
 /**
- * Floating-point-safe divisibility check (`val % step === 0`).
+ * Parses a finite number's canonical decimal string into exact `digits * 10^exp`.
+ * @param {number} num
+ * @returns {{ digits: bigint, exp: number }}
+ */
+function toDecimalParts(num) {
+  const str = String(num);
+  const eIdx = str.search(/[eE]/);
+  const mantissa = eIdx === -1 ? str : str.slice(0, eIdx);
+  let exp = eIdx === -1 ? 0 : Number(str.slice(eIdx + 1));
+  const dotIdx = mantissa.indexOf('.');
+  let intStr;
+  if (dotIdx === -1) {
+    intStr = mantissa;
+  } else {
+    exp -= mantissa.length - dotIdx - 1;
+    intStr = mantissa.slice(0, dotIdx) + mantissa.slice(dotIdx + 1);
+  }
+  return { digits: BigInt(intStr), exp };
+}
+
+/**
+ * Exact, floating-point-safe divisibility check (`val % step === 0`) using BigInt decimal scaling
+ * and modular exponentiation so neither large numbers (`> MAX_SAFE_INTEGER`) nor small scientific
+ * notation decimals lose precision or allocate unbounded BigInts.
  * @param {number} val
  * @param {number} step
  * @returns {boolean}
  */
 function isMultipleOf(val, step) {
   if (!Number.isFinite(val) || !Number.isFinite(step) || step === 0) return false;
-  const decCount = Math.max(countDecimals(val), countDecimals(step));
-  if (decCount === 0) {
+  if (val === 0) return true;
+  if (
+    Number.isInteger(val) &&
+    Number.isInteger(step) &&
+    Number.isSafeInteger(val) &&
+    Number.isSafeInteger(step)
+  ) {
     return val % step === 0;
   }
-  const scale = 10 ** decCount;
-  if (Number.isFinite(val * scale) && Number.isFinite(step * scale)) {
-    const valInt = Math.round(val * scale);
-    const stepInt = Math.round(step * scale);
-    if (stepInt !== 0) {
-      return valInt % stepInt === 0;
+  const v = toDecimalParts(val);
+  const s = toDecimalParts(step);
+  if (s.digits === 0n) return false;
+  const absV = v.digits < 0n ? -v.digits : v.digits;
+  const absS = s.digits < 0n ? -s.digits : s.digits;
+  const diff = v.exp - s.exp;
+  if (diff >= 0) {
+    let mod = absV % absS;
+    if (mod === 0n) return true;
+    let base = 10n % absS;
+    let exp = diff;
+    while (exp > 0) {
+      if (exp & 1) mod = (mod * base) % absS;
+      base = (base * base) % absS;
+      exp >>= 1;
     }
+    return mod === 0n;
   }
-  const rem = Math.abs(val % step);
-  const absStep = Math.abs(step);
-  const eps = Number.EPSILON * Math.max(Math.abs(val), absStep) * 16;
-  return rem <= eps || Math.abs(rem - absStep) <= eps;
+  if (absV % absS !== 0n) return false;
+  let q = absV / absS;
+  let needTens = -diff;
+  while (needTens > 0) {
+    if (q % 10n !== 0n) return false;
+    q /= 10n;
+    needTens--;
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -257,6 +230,9 @@ export class StringSchema extends BaseSchema {
    * @param {string} [message]
    */
   min(n, message) {
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) {
+      throw new RangeError('StringSchema.min() requires a non-negative finite number');
+    }
     return this._addCheck({ kind: 'min', value: n, message });
   }
 
@@ -265,6 +241,9 @@ export class StringSchema extends BaseSchema {
    * @param {string} [message]
    */
   max(n, message) {
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) {
+      throw new RangeError('StringSchema.max() requires a non-negative finite number');
+    }
     return this._addCheck({ kind: 'max', value: n, message });
   }
 
@@ -273,6 +252,9 @@ export class StringSchema extends BaseSchema {
    * @param {string} [message]
    */
   length(n, message) {
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) {
+      throw new RangeError('StringSchema.length() requires a non-negative finite number');
+    }
     return this._addCheck({ kind: 'length', value: n, message });
   }
 
@@ -730,6 +712,9 @@ export class NumberSchema extends BaseSchema {
    * @param {string} [message]
    */
   min(n, message) {
+    if (typeof n !== 'number' || Number.isNaN(n)) {
+      throw new RangeError('NumberSchema.min() requires a non-NaN number');
+    }
     return this._addCheck({ kind: 'min', value: n, message });
   }
 
@@ -738,6 +723,9 @@ export class NumberSchema extends BaseSchema {
    * @param {string} [message]
    */
   max(n, message) {
+    if (typeof n !== 'number' || Number.isNaN(n)) {
+      throw new RangeError('NumberSchema.max() requires a non-NaN number');
+    }
     return this._addCheck({ kind: 'max', value: n, message });
   }
 
@@ -1473,7 +1461,7 @@ export class DateSchema extends BaseSchema {
    * @param {string} [message]
    */
   min(date, message) {
-    const d = date instanceof Date ? new Date(date.getTime()) : new Date(date);
+    const d = isDate(date) ? new Date(getDateTime(date)) : new Date(date);
     if (Number.isNaN(d.getTime())) {
       throw new RangeError('DateSchema.min() requires a valid Date');
     }
@@ -1485,7 +1473,7 @@ export class DateSchema extends BaseSchema {
    * @param {string} [message]
    */
   max(date, message) {
-    const d = date instanceof Date ? new Date(date.getTime()) : new Date(date);
+    const d = isDate(date) ? new Date(getDateTime(date)) : new Date(date);
     if (Number.isNaN(d.getTime())) {
       throw new RangeError('DateSchema.max() requires a valid Date');
     }
@@ -1501,8 +1489,8 @@ export class DateSchema extends BaseSchema {
   _parse(input, ctx) {
     /** @type {Date} */
     let val;
-    if (input instanceof Date) {
-      if (Number.isNaN(input.getTime())) {
+    if (isDate(input)) {
+      if (Number.isNaN(getDateTime(input))) {
         ctx.addIssue({ code: 'invalid_date', message: 'Invalid date' });
         return PARSE_FAIL;
       }
@@ -1536,14 +1524,15 @@ export class DateSchema extends BaseSchema {
     }
 
     const beforeIssues = ctx.issues.length;
+    const valTime = getDateTime(val);
     for (const check of this._checks) {
-      if (check.kind === 'min' && val.getTime() < check.value.getTime()) {
+      if (check.kind === 'min' && valTime < check.value.getTime()) {
         ctx.addIssue({
           code: 'too_small',
           message:
             check.message ?? `Date must be on or after ${check.value.toISOString()}`,
         });
-      } else if (check.kind === 'max' && val.getTime() > check.value.getTime()) {
+      } else if (check.kind === 'max' && valTime > check.value.getTime()) {
         ctx.addIssue({
           code: 'too_big',
           message:
@@ -1682,6 +1671,24 @@ export class LiteralSchema extends BaseSchema {
  * @template {string | number} T
  * @extends {BaseSchema<T, T>}
  */
+/**
+ * Describe a rejected input for an error message without walking it: untrusted input can be
+ * arbitrarily deep or cyclic, and serialising it recursively overflowed the stack (a RangeError
+ * escaping `safeParse`, i.e. a 500 instead of a 400). Only primitives are echoed, and truncated.
+ * @param {unknown} input
+ * @returns {string}
+ */
+function describeReceivedValue(input) {
+  if (typeof input === 'string') {
+    return JSON.stringify(input.length > 100 ? `${input.slice(0, 100)}...` : input);
+  }
+  if (input === null || typeof input === 'boolean' || (typeof input === 'number' && Number.isFinite(input))) {
+    return JSON.stringify(input);
+  }
+  if (typeof input === 'bigint') return JSON.stringify(input.toString());
+  return JSON.stringify(describeValueType(input));
+}
+
 export class EnumSchema extends BaseSchema {
   /**
    * @param {readonly T[]} values
@@ -1721,7 +1728,7 @@ export class EnumSchema extends BaseSchema {
     }
     ctx.addIssue({
       code: 'invalid_enum_value',
-      message: `Expected one of ${this.values.map((v) => JSON.stringify(toSerializableValue(v) ?? String(v))).join(', ')}, received ${JSON.stringify(toSerializableValue(input) ?? describeValueType(input))}`,
+      message: `Expected one of ${this.values.map((v) => JSON.stringify(toSerializableValue(v) ?? String(v))).join(', ')}, received ${describeReceivedValue(input)}`,
     });
     return PARSE_FAIL;
   }

@@ -1892,6 +1892,33 @@ await server.listen({ port: 3000, host: '127.0.0.1' });`,
         },
       },
       {
+        id: 'per-route-throttling',
+        heading: 'Per-Route Throttling: @Throttle, @SkipThrottle & ThrottleGuard',
+        paragraphs: [
+          '`rateLimit()` is one budget per client for the whole app. `ThrottleGuard` counts per client and per handler, with the limit declared next to the route. Refused requests get `429` with `Retry-After`; counted responses carry `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`.',
+          'The default store is in-memory and per process: pass a shared `RateLimitStore` when you run more than one instance. Behind a reverse proxy set `trustProxy` so the client address comes from `X-Forwarded-For`; leave it off otherwise, because the header is client-controlled.',
+        ],
+        code: {
+          title: 'server/auth.controller.ts',
+          language: 'ts',
+          source: `import { Controller, Get, Post, Throttle, SkipThrottle, ThrottleGuard } from '@nulweld/server';
+
+// Default for every route: 120 requests per minute per client and handler
+server.useGlobalGuards(new ThrottleGuard({ limit: 120, ttlMs: 60_000 }));
+
+@Controller('/auth')
+export class AuthController {
+  @Post('/login')
+  @Throttle({ limit: 5, ttlMs: 60_000 })
+  login() {}
+
+  @Get('/status')
+  @SkipThrottle()
+  status() {}
+}`,
+        },
+      },
+      {
         id: 'auth-jwt-cookies',
         heading: 'AuthModule, JWT (HS256 / RS256 / EdDSA), Scrypt & Signed Cookies',
         paragraphs: [

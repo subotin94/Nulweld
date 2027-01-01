@@ -8,6 +8,252 @@
 import http from 'node:http';
 import https from 'node:https';
 
+/** Internal symbol used by `NodeHttpAdapter` and `RequestPipeline` to negotiate the direct Node HTTP fast path. */
+export const NODE_PIPELINE_HANDSHAKE = Symbol.for('nulweld.server.nodePipelineHandshake');
+
+/** Internal symbol attaching an already-encoded body buffer/null to a Web `Response` to skip `ReadableStream` pumping. */
+export const FAST_RESPONSE_BODY = Symbol.for('nulweld.server.fastResponseBody');
+
+const noop = () => {};
+
+const DIRECT_PIPELINE_FORWARDER_RE =
+  /^\(\s*([A-Za-z_$][\w$]*)\s*,\s*([A-Za-z_$][\w$]*)\s*\)\s*=>\s*this\.pipeline\.handle\(\s*\1\s*,\s*\2\s*\)$/;
+
+/**
+ * Check whether an adapter `handler` is `ResolveServerApp.listen()`'s direct passthrough
+ * `(request, meta) => this.pipeline.handle(request, meta)` (never bypassing custom wrappers).
+ * @param {Function} handler
+ * @returns {boolean}
+ */
+function isDirectPipelineForwarder(handler) {
+  if (typeof handler !== 'function') return false;
+  try {
+    return DIRECT_PIPELINE_FORWARDER_RE.test(Function.prototype.toString.call(handler).trim());
+  } catch {
+    return false;
+  }
+}
+
+// Lookup tables for ASCII characters that WHATWG `new URL` preserves verbatim in path/query.
+// Any character with a `0` entry (or `>= 128`, or `/.` in path) falls back to full `new URL(...)`.
+const FAST_PATH_CHAR = new Uint8Array(128);
+const FAST_QUERY_CHAR = new Uint8Array(128);
+for (let c = 33; c < 127; c++) {
+  FAST_PATH_CHAR[c] = 1;
+  FAST_QUERY_CHAR[c] = 1;
+}
+// Exclude characters normalized/escaped/special by WHATWG URL in path: " # % < > ? \ ^ ` { }
+for (const c of [34, 35, 37, 60, 62, 63, 92, 94, 96, 123, 125]) {
+  FAST_PATH_CHAR[c] = 0;
+}
+// Exclude characters normalized/escaped/special by WHATWG URL in query: " # ' < >
+for (const c of [34, 35, 39, 60, 62]) {
+  FAST_QUERY_CHAR[c] = 0;
+}
+
+/** Bounded caches of WHATWG-validated `rawHost -> canonical host` per scheme. */
+const VALIDATED_HTTP_HOSTS = new Map();
+const VALIDATED_HTTPS_HOSTS = new Map();
+const MAX_VALIDATED_HOST_CACHE = 64;
+let lastHttpRawHost = '';
+let lastHttpValidHost = '';
+let lastHttpsRawHost = '';
+let lastHttpsValidHost = '';
+
+/**
+ * Validate an HTTP/1.1 `Host` header identically to `buildRequestUrl` using a small bounded cache
+ * with a zero-allocation 1-slot fast check for repeated requests to the same Host.
+ * Throws an Error with `.status = 400` on invalid `Host`.
+ * @param {string} protocol
+ * @param {string | undefined} rawHost
+ * @returns {string}
+ */
+function validateOriginHost(protocol, rawHost) {
+  if (rawHost === undefined) return '127.0.0.1';
+  const isHttps = protocol === 'https';
+  if (typeof rawHost === 'string' && rawHost.length > 0) {
+    if (!isHttps && rawHost === lastHttpRawHost) return lastHttpValidHost;
+    if (isHttps && rawHost === lastHttpsRawHost) return lastHttpsValidHost;
+    const cache = isHttps ? VALIDATED_HTTPS_HOSTS : VALIDATED_HTTP_HOSTS;
+    const cached = cache.get(rawHost);
+    if (cached !== undefined) {
+      if (isHttps) {
+        lastHttpsRawHost = rawHost;
+        lastHttpsValidHost = cached;
+      } else {
+        lastHttpRawHost = rawHost;
+        lastHttpValidHost = cached;
+      }
+      return cached;
+    }
+  }
+
+  const host = String(rawHost).trim();
+  if (!host || /[\s/\\?#@\x00-\x1f\x7f]/.test(host)) {
+    const err = new Error('Invalid Host header');
+    /** @type {any} */ (err).status = 400;
+    throw err;
+  }
+  let parsedHost;
+  try {
+    parsedHost = new URL(`${protocol}://${host}/`).host;
+  } catch {
+    const err = new Error('Invalid request URL or Host header');
+    /** @type {any} */ (err).status = 400;
+    throw err;
+  }
+  if (typeof rawHost === 'string') {
+    const cache = isHttps ? VALIDATED_HTTPS_HOSTS : VALIDATED_HTTP_HOSTS;
+    if (cache.size < MAX_VALIDATED_HOST_CACHE) {
+      cache.set(rawHost, parsedHost);
+    }
+    if (isHttps) {
+      lastHttpsRawHost = rawHost;
+      lastHttpsValidHost = parsedHost;
+    } else {
+      lastHttpRawHost = rawHost;
+      lastHttpValidHost = parsedHost;
+    }
+  }
+  return parsedHost;
+}
+
+/**
+ * Fast-path parser & validator for an incoming HTTP/1.1 request's method, `Host`, and target URL.
+ * Produces identical validation errors (`400` / `405`) and canonical pathname/search semantics to
+ * `incomingMessageToWebRequest` + `new URL(...)`, while avoiding `new URL`, `new Headers`,
+ * `AbortController`, and `new Request` allocations on clean origin-form traffic.
+ * @param {http.IncomingMessage} req
+ * @param {string} protocol
+ * @returns {{
+ *   method: string,
+ *   protocol: string,
+ *   validatedHost: string,
+ *   pathname: string,
+ *   rawSearch: string,
+ *   rawUrl: string,
+ *   safeRawUrl: string,
+ *   fullUrl: string | null,
+ *   parsedUrl: URL | null,
+ * }}
+ */
+export function parseNodeHttpRequestMeta(req, protocol = 'http') {
+  const rawMethod = req.method;
+  const method =
+    rawMethod === 'GET' ||
+    rawMethod === 'POST' ||
+    rawMethod === 'PUT' ||
+    rawMethod === 'PATCH' ||
+    rawMethod === 'DELETE' ||
+    rawMethod === 'HEAD' ||
+    rawMethod === 'OPTIONS'
+      ? rawMethod
+      : (rawMethod || 'GET').toUpperCase();
+
+  if (method === 'TRACE' || method === 'TRACK' || method === 'CONNECT') {
+    const err = new Error(`Method ${method} is not allowed`);
+    /** @type {any} */ (err).status = 405;
+    throw err;
+  }
+
+  const rawUrl = req.url || '/';
+  const len = rawUrl.length;
+
+  // Fast path: clean ASCII origin-form target (`/...`) with no dot segments, `%`, `#`, `\`, or spaces
+  if (len > 0 && rawUrl.charCodeAt(0) === 47 /* '/' */) {
+    let qIdx = -1;
+    let prevCode = 47;
+    let needsFullUrl = false;
+    for (let i = 1; i < len; i++) {
+      const c = rawUrl.charCodeAt(i);
+      if (qIdx === -1) {
+        if (c === 63 /* '?' */) {
+          qIdx = i;
+        } else if (c >= 128 || FAST_PATH_CHAR[c] === 0 || (c === 46 /* '.' */ && prevCode === 47)) {
+          needsFullUrl = true;
+          break;
+        } else {
+          prevCode = c;
+        }
+      } else if (c >= 128 || FAST_QUERY_CHAR[c] === 0) {
+        needsFullUrl = true;
+        break;
+      }
+    }
+
+    if (!needsFullUrl) {
+      const validatedHost = validateOriginHost(protocol, req.headers.host);
+      const pathname = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+      const rawSearch = qIdx === -1 ? '' : rawUrl.slice(qIdx + 1);
+      return {
+        method,
+        protocol,
+        validatedHost,
+        pathname,
+        rawSearch,
+        rawUrl,
+        safeRawUrl: rawUrl,
+        fullUrl: null,
+        parsedUrl: null,
+      };
+    }
+  }
+
+  // Fallback path: absolute-form URLs, percent-escapes, dot segments, non-ASCII, fragments, etc.
+  const fullUrl = buildRequestUrl(protocol, req.headers.host, rawUrl);
+  const parsedUrl = new URL(fullUrl);
+  const safeRawUrl = /^https?:\/\//i.test(rawUrl)
+    ? rawUrl.replace(/^https?:\/\/[^/?#\\]+/i, '') || '/'
+    : rawUrl;
+  return {
+    method,
+    protocol,
+    validatedHost: parsedUrl.host,
+    pathname: parsedUrl.pathname,
+    rawSearch: parsedUrl.search ? parsedUrl.search.slice(1) : '',
+    rawUrl,
+    safeRawUrl,
+    fullUrl,
+    parsedUrl,
+  };
+}
+
+/**
+ * Write a protocol-level 400 / 405 / 500 error directly onto an HTTP/1.1 `ServerResponse`.
+ * @param {unknown} err
+ * @param {http.IncomingMessage} req
+ * @param {http.ServerResponse} res
+ */
+export function writeNodeProtocolError(err, req, res) {
+  try {
+    if (!res.headersSent && !res.destroyed) {
+      const errStatus = /** @type {any} */ (err)?.status;
+      const isBadReq = errStatus === 400;
+      const isBadMethod = errStatus === 405;
+      const status = isBadReq ? 400 : isBadMethod ? 405 : 500;
+      const title = isBadReq ? 'Bad Request' : isBadMethod ? 'Method Not Allowed' : 'Internal Server Error';
+      const detail = isBadReq || isBadMethod
+        ? (/** @type {Error} */ (err)?.message || title)
+        : 'Unhandled server error';
+      /** @type {Record<string, string>} */
+      const outHeaders = { 'Content-Type': 'application/problem+json; charset=utf-8' };
+      const shouldClose = !req.complete;
+      if (shouldClose) {
+        outHeaders.Connection = 'close';
+      }
+      res.writeHead(status, outHeaders);
+      if (shouldClose) {
+        scheduleSocketCloseAfterFlush(res);
+      }
+      res.end(JSON.stringify({ status, title, detail }));
+    } else if (!res.writableEnded && !res.destroyed) {
+      res.end();
+    }
+  } catch {
+    // Response stream already closed or destroyed
+  }
+}
+
 /**
  * Safely bridge a Node `IncomingMessage` or `Http2ServerRequest` into a WHATWG
  * `ReadableStream<Uint8Array>` without `Readable.toWeb(req)`'s listener-retention crash
@@ -287,6 +533,49 @@ function buildRequestUrl(protocol, rawHost, rawUrl) {
 }
 
 /**
+ * Detect whether a Node `IncomingMessage` received any duplicate (or omitted) header lines
+ * on the wire. Zero allocations on the fast path; returns `false` when `req.headers` has
+ * 1-to-1 parity with `req.rawHeaders`.
+ * @param {http.IncomingMessage} req
+ * @returns {boolean}
+ */
+export function hasDuplicateNodeRawHeaders(req) {
+  const raw = req.rawHeaders;
+  if (!Array.isArray(raw) || raw.length === 0) return false;
+  let keyCount = 0;
+  const headers = req.headers;
+  for (const _ in headers) {
+    keyCount += 1;
+  }
+  return raw.length > keyCount * 2;
+}
+
+/**
+ * Build a WHATWG `Headers` instance from `req.rawHeaders`, preserving and joining duplicate
+ * single-value headers (`Authorization`, `Content-Type`, `Referer`, `Proxy-Authorization`, etc.)
+ * identically across Request #1 (Web `Request`) and Request #2+ (direct Node fast path).
+ * Skips HTTP/2 `:` pseudo-headers cleanly when called with an `Http2ServerRequest`.
+ * @param {http.IncomingMessage | import('node:http2').Http2ServerRequest} req
+ * @returns {Headers}
+ */
+export function buildNodeRawHeaders(req) {
+  const headers = new Headers();
+  const rawHeaders = req.rawHeaders || [];
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    const key = rawHeaders[i];
+    const val = rawHeaders[i + 1];
+    if (key && key.charCodeAt(0) !== 58 /* ':' */ && val !== undefined) {
+      try {
+        headers.append(key, val);
+      } catch {
+        // Ignore malformed header lines
+      }
+    }
+  }
+  return headers;
+}
+
+/**
  * Convert a Node `IncomingMessage` into a standard Web `Request`.
  * @param {http.IncomingMessage} req
  * @param {string} [protocol]
@@ -297,19 +586,7 @@ export function incomingMessageToWebRequest(req, protocol = 'http', res = undefi
   const rawUrl = req.url || '/';
   const fullUrl = buildRequestUrl(protocol, req.headers.host, rawUrl);
 
-  const headers = new Headers();
-  const rawHeaders = req.rawHeaders || [];
-  for (let i = 0; i < rawHeaders.length; i += 2) {
-    const key = rawHeaders[i];
-    const val = rawHeaders[i + 1];
-    if (key && val !== undefined) {
-      try {
-        headers.append(key, val);
-      } catch {
-        // Ignore malformed header lines
-      }
-    }
-  }
+  const headers = buildNodeRawHeaders(req);
 
   const abortController = new AbortController();
   const abortOnce = (reason) => {
@@ -332,6 +609,20 @@ export function incomingMessageToWebRequest(req, protocol = 'http', res = undefi
   }
 
   const method = (req.method || 'GET').toUpperCase();
+
+  // `TRACE`, `TRACK` and `CONNECT` are forbidden Fetch methods: `new Request()` throws for them, which
+
+  // used to surface as a bare 500. No route can serve them, so answer 405.
+
+  if (method === 'TRACE' || method === 'TRACK' || method === 'CONNECT') {
+
+    const err = new Error(`Method ${method} is not allowed`);
+
+    /** @type {any} */ (err).status = 405;
+
+    throw err;
+
+  }
   const hasBody = method !== 'GET' && method !== 'HEAD';
 
   /** @type {RequestInit & { duplex?: string }} */
@@ -412,8 +703,14 @@ export async function writeWebResponseToNode(webResponse, res, options = {}) {
     scheduleSocketCloseAfterFlush(res);
   };
 
+  const hasFastBody =
+    !webResponse.bodyUsed && Object.prototype.hasOwnProperty.call(webResponse, FAST_RESPONSE_BODY);
+  const fastBody = hasFastBody ? /** @type {any} */ (webResponse)[FAST_RESPONSE_BODY] : undefined;
+
   if (res.writableEnded || res.destroyed) {
-    webResponse.body?.cancel().catch(() => {});
+    if (!hasFastBody) {
+      webResponse.body?.cancel().catch(() => {});
+    }
     return;
   }
 
@@ -438,9 +735,31 @@ export async function writeWebResponseToNode(webResponse, res, options = {}) {
   try {
     res.writeHead(webResponse.status, webResponse.statusText || undefined, outHeaders);
   } catch (err) {
-    webResponse.body?.cancel().catch(() => {});
+    if (!hasFastBody) {
+      webResponse.body?.cancel().catch(() => {});
+    }
     if (res.writableEnded || res.destroyed) return;
     throw err;
+  }
+
+  // Fast path: non-streaming Response carrying a pre-serialized string/Buffer/Uint8Array/null payload
+  if (hasFastBody) {
+    try {
+      closeSocketAfterFlush();
+      if (!res.writableEnded && !res.destroyed) {
+        if (
+          fastBody === null ||
+          (typeof fastBody === 'string' ? fastBody.length === 0 : fastBody.byteLength === 0)
+        ) {
+          res.end();
+        } else {
+          res.end(fastBody);
+        }
+      }
+    } catch {
+      // Response stream already closed
+    }
+    return;
   }
 
   if (!webResponse.body) {
@@ -535,13 +854,52 @@ export class NodeHttpAdapter {
     this.server = null;
     /** @type {Set<import('node:net').Socket>} */
     this._sockets = new Set();
-    /** @type {Set<Promise<any>>} */
-    this._inFlight = new Set();
+    /** Count of currently in-flight HTTP requests (avoids per-request Set/Promise churn). */
+    this._inFlightCount = 0;
+    /** @type {(() => void) | null} */
+    this._drainResolve = null;
+    /** Open `text/event-stream` responses: ended on close() so they never hold shutdown for the drain timeout. */
+    this._eventStreams = new Set();
     /** @type {Array<(req: http.IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => boolean | void | Promise<boolean | void>>} */
     this._upgradeHandlers = [];
     this._closing = false;
     /** @type {Promise<void> | null} */
     this._closePromise = null;
+  }
+
+  /**
+   * Mark one in-flight request completed and resolve graceful shutdown drain if idle.
+   */
+  _finishInFlight() {
+    this._inFlightCount -= 1;
+    if (this._inFlightCount <= 0) {
+      this._inFlightCount = 0;
+      if (this._drainResolve !== null) {
+        const resolve = this._drainResolve;
+        this._drainResolve = null;
+        resolve();
+      }
+    }
+  }
+
+  /**
+   * Register an open `text/event-stream` response so `close()` ends it immediately instead of waiting for drainTimeoutMs.
+   * Returns `false` if the server is already shutting down (and destroys `res`).
+   * @param {http.ServerResponse} res
+   * @returns {boolean}
+   */
+  _trackEventStream(res) {
+    if (this._closing) {
+      try {
+        res.destroy();
+      } catch {
+        // ignore
+      }
+      return false;
+    }
+    this._eventStreams.add(res);
+    res.once('close', () => this._eventStreams.delete(res));
+    return true;
   }
 
   /**
@@ -564,9 +922,59 @@ export class NodeHttpAdapter {
     this._closing = false;
     this._closePromise = null;
 
+    const canUseFastPath = isDirectPipelineForwarder(handler);
+    /** @type {any} */
+    let fastPipeline = null;
+    let handshakeAttempted = false;
+
+    const handleWebRequest = async (req, res) => {
+      /** @type {Request | null} */
+      let webRequest = null;
+      try {
+        const { request, ip } = incomingMessageToWebRequest(req, this.protocol, res);
+        webRequest = request;
+        const origRawUrl = req.url || '/';
+        const safeRawUrl = /^https?:\/\//i.test(origRawUrl)
+          ? origRawUrl.replace(/^https?:\/\/[^/?#\\]+/i, '') || '/'
+          : origRawUrl;
+        /** @type {any} */
+        const meta = { ip, rawUrl: safeRawUrl };
+        if (canUseFastPath && !handshakeAttempted) {
+          handshakeAttempted = true;
+          meta[NODE_PIPELINE_HANDSHAKE] = (pipeline) => {
+            if (pipeline && typeof pipeline._handleNodeHttp === 'function') {
+              fastPipeline = pipeline;
+            }
+          };
+        }
+        const webResponse = await handler(request, meta);
+        const hasPotentialBody =
+          Boolean(req.headers['transfer-encoding']) ||
+          (req.headers['content-length'] !== undefined && Number(req.headers['content-length']) !== 0);
+        const closeConnection = webResponse.status === 413 || (!req.complete && hasPotentialBody);
+        if (closeConnection && request.body && !request.body.locked) {
+          await request.body.cancel().catch(() => {});
+        }
+        if (/^text\/event-stream\b/i.test(webResponse.headers.get('content-type') || '')) {
+          if (!this._trackEventStream(res)) {
+            webResponse.body?.cancel().catch(() => {});
+            return;
+          }
+        }
+        await writeWebResponseToNode(webResponse, res, { closeConnection });
+      } catch (err) {
+        if (webRequest?.body && !webRequest.body.locked) {
+          await webRequest.body.cancel().catch(() => {});
+        }
+        writeNodeProtocolError(err, req, res);
+      } finally {
+        this._finishInFlight();
+      }
+    };
+
     const requestListener = (req, res) => {
-      req.on('error', () => {});
-      res.on('error', () => {});
+      req.on('error', noop);
+      res.on('error', noop);
 
       if (this._closing) {
         try {
@@ -580,61 +988,16 @@ export class NodeHttpAdapter {
         return;
       }
 
-      const task = (async () => {
-        /** @type {Request | null} */
-        let webRequest = null;
-        try {
-          const { request, ip } = incomingMessageToWebRequest(req, this.protocol, res);
-          webRequest = request;
-          const origRawUrl = req.url || '/';
-          const safeRawUrl = /^https?:\/\//i.test(origRawUrl)
-            ? origRawUrl.replace(/^https?:\/\/[^/?#\\]+/i, '') || '/'
-            : origRawUrl;
-          const webResponse = await handler(request, { ip, rawUrl: safeRawUrl });
-          const hasPotentialBody =
-            Boolean(req.headers['transfer-encoding']) ||
-            (req.headers['content-length'] !== undefined && Number(req.headers['content-length']) !== 0);
-          const closeConnection = webResponse.status === 413 || (!req.complete && hasPotentialBody);
-          if (closeConnection && request.body && !request.body.locked) {
-            await request.body.cancel().catch(() => {});
-          }
-          await writeWebResponseToNode(webResponse, res, { closeConnection });
-        } catch (err) {
-          try {
-            if (webRequest?.body && !webRequest.body.locked) {
-              await webRequest.body.cancel().catch(() => {});
-            }
-            if (!res.headersSent && !res.destroyed) {
-              const isBadReq = /** @type {any} */ (err)?.status === 400;
-              const status = isBadReq ? 400 : 500;
-              const title = isBadReq ? 'Bad Request' : 'Internal Server Error';
-              const detail = isBadReq
-                ? (/** @type {Error} */ (err)?.message || 'Bad Request')
-                : 'Unhandled server error';
-              const outHeaders = { 'Content-Type': 'application/problem+json; charset=utf-8' };
-              const shouldClose = !req.complete;
-              if (shouldClose) {
-                outHeaders.Connection = 'close';
-              }
-              res.writeHead(status, outHeaders);
-              if (shouldClose) {
-                scheduleSocketCloseAfterFlush(res);
-              }
-              res.end(JSON.stringify({ status, title, detail }));
-            } else if (!res.writableEnded && !res.destroyed) {
-              res.end();
-            }
-          } catch {
-            // Response stream already closed or destroyed
-          }
-        }
-      })();
+      this._inFlightCount += 1;
+      if (fastPipeline !== null) {
+        fastPipeline._handleNodeHttp(req, res, this.protocol, this);
+        return;
+      }
 
-      this._inFlight.add(task);
-      task.finally(() => this._inFlight.delete(task)).catch(() => {});
+      handleWebRequest(req, res);
     };
 
-    const serverOpts = {};
+    const serverOpts = { noDelay: true };
     if (typeof this.options.maxHeaderSize === 'number') {
       serverOpts.maxHeaderSize = this.options.maxHeaderSize;
     }
@@ -654,6 +1017,9 @@ export class NodeHttpAdapter {
     }
 
     this.server.on('connection', (socket) => {
+      if (typeof socket.setNoDelay === 'function') {
+        socket.setNoDelay(true);
+      }
       this._sockets.add(socket);
       socket.once('close', () => this._sockets.delete(socket));
     });
@@ -752,16 +1118,34 @@ export class NodeHttpAdapter {
       }
 
       // Wait for in-flight requests up to drainTimeoutMs
-      if (this._inFlight.size > 0) {
+      // Event streams never finish on their own. Waiting for them made every shutdown with a
+      // connected SSE client take the full drain timeout; end them now (clients reconnect).
+      for (const stream of this._eventStreams) {
+        try {
+          stream.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      this._eventStreams.clear();
+
+      if (this._inFlightCount > 0) {
         let timer;
         await Promise.race([
-          Promise.allSettled([...this._inFlight]),
+          new Promise((resolve) => {
+            if (this._inFlightCount <= 0) {
+              resolve();
+            } else {
+              this._drainResolve = resolve;
+            }
+          }),
           new Promise((resolve) => {
             timer = setTimeout(resolve, drainTimeoutMs);
             timer.unref();
           }),
         ]);
         if (timer) clearTimeout(timer);
+        this._drainResolve = null;
       }
 
       if (typeof srv.closeIdleConnections === 'function') {

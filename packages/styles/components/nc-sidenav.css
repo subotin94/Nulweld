@@ -38,7 +38,6 @@
     overflow-y: hidden;
     overflow-x: hidden;
     box-sizing: border-box;
-    will-change: transform;
     z-index: var(--sidenav-z-index);
   }
   @media (prefers-reduced-motion: no-preference) {

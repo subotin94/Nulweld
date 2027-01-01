@@ -496,7 +496,7 @@ export declare function compileWhere(
   where: WhereCondition<any>,
   entityMeta: EntityMetadata,
   dialect: SqlDialect,
-  options?: { alias?: string | null; startIndex?: number }
+  options?: { alias?: string | null; startIndex?: number; rejectUndefined?: boolean }
 ): { sql: string; params: unknown[]; nextIndex: number };
 
 // ============================================================================
@@ -560,6 +560,21 @@ export interface FindOptions<T = Record<string, any>> extends ScopeOptions {
   limit?: number;
 }
 
+export interface WhereExpressionBuilder<T = Record<string, any>> {
+  where(condition: string | WhereCondition<T> | SqlFragment | Brackets | ((qb: WhereExpressionBuilder<T>) => void), params?: Record<string, unknown>): this;
+  andWhere(condition: string | WhereCondition<T> | SqlFragment | Brackets | ((qb: WhereExpressionBuilder<T>) => void), params?: Record<string, unknown>): this;
+  orWhere(condition: string | WhereCondition<T> | SqlFragment | Brackets | ((qb: WhereExpressionBuilder<T>) => void), params?: Record<string, unknown>): this;
+  setParameter(key: string, value: unknown): this;
+  setParameters(params: Record<string, unknown>): this;
+}
+
+export declare class Brackets {
+  readonly whereFactory: (qb: WhereExpressionBuilder<any>) => void;
+  constructor(whereFactory: (qb: WhereExpressionBuilder<any>) => void);
+}
+
+export declare function isBrackets(value: unknown): value is Brackets;
+
 export declare class QueryBuilder<T = Record<string, any>> {
   constructor(manager: EntityManager, entityMeta: EntityMetadata, alias?: string);
   select(fields: string | SqlFragment | Array<string | SqlFragment>): this;
@@ -570,9 +585,9 @@ export declare class QueryBuilder<T = Record<string, any>> {
   innerJoin(relationPath: string, alias: string, condition?: string | SqlFragment | null, params?: Record<string, unknown>): this;
   leftJoinAndSelect(relationPath: string, alias: string, condition?: string | SqlFragment | null, params?: Record<string, unknown>): this;
   innerJoinAndSelect(relationPath: string, alias: string, condition?: string | SqlFragment | null, params?: Record<string, unknown>): this;
-  where(condition: string | WhereCondition<T> | SqlFragment, params?: Record<string, unknown>): this;
-  andWhere(condition: string | WhereCondition<T> | SqlFragment, params?: Record<string, unknown>): this;
-  orWhere(condition: string | WhereCondition<T> | SqlFragment, params?: Record<string, unknown>): this;
+  where(condition: string | WhereCondition<T> | SqlFragment | Brackets | ((qb: WhereExpressionBuilder<T>) => void), params?: Record<string, unknown>): this;
+  andWhere(condition: string | WhereCondition<T> | SqlFragment | Brackets | ((qb: WhereExpressionBuilder<T>) => void), params?: Record<string, unknown>): this;
+  orWhere(condition: string | WhereCondition<T> | SqlFragment | Brackets | ((qb: WhereExpressionBuilder<T>) => void), params?: Record<string, unknown>): this;
   orderBy(field: string | SqlFragment, direction?: 'ASC' | 'DESC' | 'asc' | 'desc'): this;
   addOrderBy(field: string | SqlFragment, direction?: 'ASC' | 'DESC' | 'asc' | 'desc'): this;
   groupBy(field: string | SqlFragment): this;
@@ -595,6 +610,30 @@ export declare class QueryBuilder<T = Record<string, any>> {
   getOne(): Promise<T | null>;
   getCount(): Promise<number>;
   getManyAndCount(): Promise<[T[], number]>;
+  /** Start an UPDATE (requires a WHERE). Only on builders from `repo.createQueryBuilder()`. */
+  update(values?: Partial<T>): WriteQueryBuilder<T>;
+  /** Start a DELETE (requires a WHERE). Only on builders from `repo.createQueryBuilder()`. */
+  delete(): WriteQueryBuilder<T>;
+  /** Start an INSERT. Only on builders from `repo.createQueryBuilder()`. */
+  insert(rows?: Partial<T> | Array<Partial<T>>): WriteQueryBuilder<T>;
+}
+
+/**
+ * Write side of the QueryBuilder. UPDATE/DELETE resolve matching primary keys with the builder's
+ * SELECT machinery (aliases, `:named` params, scopes, soft-delete) and run through the repository
+ * in a transaction, so hooks, version and timestamp columns behave like `repo.update()` / `repo.delete()`.
+ */
+export declare class WriteQueryBuilder<T = Record<string, any>> {
+  set(values: Partial<T>): this;
+  values(rows: Partial<T> | Array<Partial<T>>): this;
+  where(condition: string | WhereCondition<T> | SqlFragment | Brackets | ((qb: WhereExpressionBuilder<T>) => void), params?: Record<string, unknown>): this;
+  andWhere(condition: string | WhereCondition<T> | SqlFragment | Brackets | ((qb: WhereExpressionBuilder<T>) => void), params?: Record<string, unknown>): this;
+  orWhere(condition: string | WhereCondition<T> | SqlFragment | Brackets | ((qb: WhereExpressionBuilder<T>) => void), params?: Record<string, unknown>): this;
+  setParameter(key: string, value: unknown): this;
+  setParameters(params: Record<string, unknown>): this;
+  withDeleted(): this;
+  unscoped(scopes?: boolean | string[]): this;
+  execute(): Promise<{ affected: number; identifiers?: Array<Record<string, unknown>>; entities?: T[] }>;
 }
 
 export declare class Repository<T = Record<string, any>> {
@@ -659,6 +698,7 @@ export declare class TransactionHandle {
   getRepository<TEntity extends EntityTarget>(entity: TEntity): Repository<InferEntity<TEntity>>;
   query<TRow = Record<string, unknown>>(sqlOrFragment: string | SqlFragment, params?: unknown[], opts?: QueryOptions): Promise<QueryResult<TRow>>;
   execute(sqlOrFragment: string | SqlFragment, params?: unknown[], opts?: QueryOptions): Promise<ExecuteResult>;
+  transaction<R>(fn: (manager: EntityManager) => Promise<R>): Promise<R>;
   commit(): Promise<void>;
   rollback(): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;
@@ -686,6 +726,8 @@ export interface DataSourceOptions {
   allowPublicKeyRetrieval?: boolean;
   applicationName?: string;
   typeParsers?: Record<number, (raw: Buffer, formatCode: number) => any>;
+  onNotice?: (notice: PostgresError) => void;
+  onNotification?: (notification: { processId: number; channel: string; payload: string }) => void;
   charset?: string | number;
   timezone?: string;
   keepAlive?: boolean;
@@ -694,6 +736,7 @@ export interface DataSourceOptions {
   foreignKeys?: boolean;
   busyTimeoutMs?: number;
   maxCachedStatements?: number;
+  maxPreparedStatements?: number;
   entities?: EntityTarget[];
   subscribers?: EntitySubscriber[];
   scopes?: Record<string, QueryScope>;
@@ -819,6 +862,7 @@ export interface SqliteDriverOptions {
   foreignKeys?: boolean;
   busyTimeoutMs?: number;
   maxCachedStatements?: number;
+  maxPreparedStatements?: number;
   acquireTimeoutMs?: number;
 }
 
@@ -841,6 +885,8 @@ export interface PostgresDriverOptions {
   ssl?: boolean | Record<string, unknown>;
   applicationName?: string;
   typeParsers?: Record<number, (raw: Buffer, formatCode: number) => any>;
+  onNotice?: (notice: PostgresError) => void;
+  onNotification?: (notification: { processId: number; channel: string; payload: string }) => void;
   min?: number;
   max?: number;
   idleTimeoutMs?: number;
@@ -870,6 +916,8 @@ export interface MysqlDriverOptions {
   acquireTimeoutMs?: number;
   connectTimeoutMs?: number;
   keepAlive?: boolean;
+  maxCachedStatements?: number;
+  maxPreparedStatements?: number;
   [key: string]: unknown;
 }
 
@@ -910,10 +958,12 @@ export declare function createPostgresDriver(options?: string | PostgresDriverOp
 export declare class MysqlDriver implements DatabaseDriver {
   readonly dialect: MysqlDialect;
   readonly isConnected: boolean;
+  readonly statementCacheSize: number;
   readonly poolStats: DriverPoolStats;
   constructor(options?: string | MysqlDriverOptions);
   connect(): Promise<void>;
   close(): Promise<void>;
+  clearStatementCache(): void;
   query<TRow = Record<string, unknown>>(sql: string, params?: unknown[], opts?: QueryOptions): Promise<QueryResult<TRow>>;
   execute(sql: string, params?: unknown[], opts?: QueryOptions): Promise<ExecuteResult>;
   acquireConnection(opts?: AcquireConnectionOptions): Promise<DriverConnection>;
@@ -1020,6 +1070,8 @@ export interface MigrationContext {
   getRepository<TEntity extends EntityTarget>(entity: TEntity): Repository<InferEntity<TEntity>>;
   query<TRow = Record<string, unknown>>(sqlOrFragment: string | SqlFragment, params?: unknown[], opts?: QueryOptions): Promise<QueryResult<TRow>>;
   execute(sqlOrFragment: string | SqlFragment, params?: unknown[], opts?: QueryOptions): Promise<ExecuteResult>;
+  /** Run the schema-builder statements queued so far. `query()` and `execute()` do this automatically; call it before using `manager` or `getRepository()` on a table created earlier in the same migration. */
+  flush(): Promise<number | void>;
 }
 
 export interface MigrationDefinition {

@@ -121,7 +121,7 @@ export interface RefObject<T = any> {
   current: T;
 }
 
-export type RefCallback<T = any> = (instance: T | null) => void;
+export type RefCallback<T = any> = (instance: T | null) => void | (() => void);
 export type Ref<T = any> = RefObject<T> | RefCallback<T>;
 
 export interface VNode<P = Record<string, any>> {
@@ -624,7 +624,7 @@ export interface InputHTMLAttributes extends HTMLAttributes<HTMLInputElement> {
 
 export interface SelectHTMLAttributes extends HTMLAttributes<HTMLSelectElement> {
   name?: string;
-  value?: string | number | null;
+  value?: string | number | readonly (string | number)[] | null;
   disabled?: boolean;
   multiple?: boolean;
   required?: boolean;
@@ -700,6 +700,9 @@ export interface TableCellHTMLAttributes extends HTMLAttributes<HTMLTableCellEle
 
 export interface SVGAttributes<T extends EventTarget = SVGElement> extends HTMLAttributes<T> {
   xmlns?: string;
+  href?: string;
+  xlinkHref?: string;
+  'xlink:href'?: string;
   viewBox?: string;
   width?: string | number;
   height?: string | number;
@@ -707,17 +710,49 @@ export interface SVGAttributes<T extends EventTarget = SVGElement> extends HTMLA
   fill?: string;
   fillRule?: 'nonzero' | 'evenodd' | 'inherit';
   'fill-rule'?: 'nonzero' | 'evenodd' | 'inherit';
+  fillOpacity?: string | number;
+  'fill-opacity'?: string | number;
+  clipPath?: string;
+  'clip-path'?: string;
+  clipRule?: 'nonzero' | 'evenodd' | 'inherit';
+  'clip-rule'?: 'nonzero' | 'evenodd' | 'inherit';
   stroke?: string;
   strokeWidth?: string | number;
   'stroke-width'?: string | number;
+  strokeOpacity?: string | number;
+  'stroke-opacity'?: string | number;
   strokeLinecap?: 'butt' | 'round' | 'square' | 'inherit';
   'stroke-linecap'?: 'butt' | 'round' | 'square' | 'inherit';
   strokeLinejoin?: 'miter' | 'round' | 'bevel' | 'inherit';
   'stroke-linejoin'?: 'miter' | 'round' | 'bevel' | 'inherit';
+  strokeMiterlimit?: string | number;
+  'stroke-miterlimit'?: string | number;
   strokeDasharray?: string | number;
   'stroke-dasharray'?: string | number;
   strokeDashoffset?: string | number;
   'stroke-dashoffset'?: string | number;
+  stopColor?: string;
+  'stop-color'?: string;
+  stopOpacity?: string | number;
+  'stop-opacity'?: string | number;
+  textAnchor?: 'start' | 'middle' | 'end' | 'inherit';
+  'text-anchor'?: 'start' | 'middle' | 'end' | 'inherit';
+  dominantBaseline?: string;
+  'dominant-baseline'?: string;
+  pointerEvents?: string;
+  'pointer-events'?: string;
+  vectorEffect?: string;
+  'vector-effect'?: string;
+  shapeRendering?: string;
+  'shape-rendering'?: string;
+  paintOrder?: string;
+  'paint-order'?: string;
+  floodColor?: string;
+  'flood-color'?: string;
+  floodOpacity?: string | number;
+  'flood-opacity'?: string | number;
+  colorInterpolationFilters?: string;
+  'color-interpolation-filters'?: string;
   d?: string;
   cx?: string | number;
   cy?: string | number;
@@ -899,3 +934,6 @@ declare global {
     type IntrinsicElements = JSXIntrinsicElements;
   }
 }
+
+/** Framework version shared by every official `@nulweld/*` package. */
+export declare const VERSION: string;

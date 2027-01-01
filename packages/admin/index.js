@@ -13,6 +13,8 @@ export {
   normalizeAdminResource,
   buildAdminSchemas,
   sanitizeRecordForResponse,
+  escapeCsvCell,
+  serializeRecordsToCsv,
 } from './resource.js';
 export {
   AdminSecurityError,

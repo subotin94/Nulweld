@@ -765,6 +765,7 @@ import {
   Delete,
   Get,
   HealthModule,
+  isProductionEnv,
   HttpCode,
   Inject,
   Injectable,
@@ -867,7 +868,8 @@ export interface CreateAppOptions {
 }
 
 export async function createFullstackApp(opts: CreateAppOptions = {}) {
-  const isProd = ['production', 'prod'].includes(String(process.env.NODE_ENV || '').trim().toLowerCase());
+  // Fail closed: anything but an explicit development/dev/test/testing/local NODE_ENV is production.
+  const isProd = isProductionEnv();
 ${webHostingBlock}
   @Module({
     name: 'TasksModule',
@@ -915,10 +917,11 @@ ${webAppModuleImportEntry}
 
   const mainTs = `import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isProductionEnv } from '@nulweld/server';
 import { createFullstackApp } from './app.module.ts';
 
 export async function bootstrap() {
-  const isProd = ['production', 'prod'].includes(String(process.env.NODE_ENV || '').trim().toLowerCase());
+  const isProd = isProductionEnv();
   const port = Number(process.env.PORT ?? ${port});
   const host = String(process.env.HOST || '127.0.0.1');
   const database = process.env.DATABASE_PATH || ':memory:';

@@ -421,6 +421,9 @@ export async function startBackendServer({
   const useColor = supportsColor();
   const isPiped = stdio === 'pipe' || Boolean(prefixer);
   const childEnv = {
+    // `@nulweld/server` treats an unset NODE_ENV as production. A watched or dev-managed backend is a
+    // development run, so default it; an explicit NODE_ENV (and plain `nulweld server`) is left alone.
+    ...((watch || managedByDev) && !process.env.NODE_ENV ? { NODE_ENV: 'development' } : {}),
     ...process.env,
     PORT: String(resolvedPort),
     HOST: String(host),
@@ -1037,6 +1040,49 @@ function isAllowedSameOriginHeader(req, allowedHostnames, actualPort) {
   const expectedPort = hostParsed?.port || (actualPort ? String(actualPort) : '80');
   if (originPort !== expectedPort) return false;
   if (hostParsed && originHost !== hostParsed.hostname) return false;
+  return true;
+}
+
+/**
+ * Guard dev-server HTTP requests against cross-site script/subresource exfiltration
+ * (Vite CVE-2025-24010) while still allowing top-level browser navigations and
+ * same-site multi-port local dev servers (`vitejs/vite#21849`).
+ */
+function isAllowedDevRequestOrigin(req, allowedHostnames) {
+  const origin = req.headers.origin;
+  if (origin !== undefined) {
+    if (typeof origin !== 'string' || !origin.trim() || origin.trim().toLowerCase() === 'null') {
+      return false;
+    }
+    let parsedOrigin;
+    try {
+      parsedOrigin = new URL(origin);
+    } catch {
+      return false;
+    }
+    if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
+      return false;
+    }
+    const originHost = parsedOrigin.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!allowedHostnames.has(originHost)) {
+      return false;
+    }
+  }
+
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    const method = String(req.method || 'GET').toUpperCase();
+    const secFetchMode = String(req.headers['sec-fetch-mode'] || '').trim().toLowerCase();
+    const secFetchDest = String(req.headers['sec-fetch-dest'] || '').trim().toLowerCase();
+    const isSafeTopLevelNav =
+      (method === 'GET' || method === 'HEAD') &&
+      ((secFetchMode === 'navigate' && (!secFetchDest || secFetchDest === 'document')) ||
+        (!secFetchMode && secFetchDest === 'document'));
+    if (!isSafeTopLevelNav) {
+      return false;
+    }
+  }
+
   return true;
 }
 
@@ -3587,8 +3633,8 @@ export async function startDevServer({
       let realFile;
       try {
         stat = fs.statSync(safe);
-        realRoot = fs.realpathSync(path.resolve(mountRoot));
-        realFile = fs.realpathSync(safe);
+        realRoot = fs.realpathSync.native(path.resolve(mountRoot));
+        realFile = fs.realpathSync.native(safe);
       } catch {
         return { status: 'missing', path: null };
       }
@@ -3835,8 +3881,11 @@ export async function startDevServer({
     let realRoot;
     let realFile;
     try {
-      realRoot = fs.realpathSync(path.resolve(mountRoot));
-      realFile = fs.realpathSync(path.resolve(filePath));
+      // `.native` asks the OS for the canonical path, which expands Windows 8.3 short names
+      // (`ENV~1` -> `.env`, `PROJEC~1.JSO` -> `project.json`). The JS implementation keeps the alias,
+      // so the sensitive-file blocklist below never saw the real name.
+      realRoot = fs.realpathSync.native(path.resolve(mountRoot));
+      realFile = fs.realpathSync.native(path.resolve(filePath));
     } catch {
       throw new Error('Forbidden: unable to resolve file safely inside root');
     }
@@ -4206,7 +4255,21 @@ export async function startDevServer({
       return;
     }
 
+    // Cross-origin & cross-site subresource guard (blocks untrusted Origin & cross-site <script>/fetch exfiltration)
+    if (!isAllowedDevRequestOrigin(req, allowedHostnames)) {
+      res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('403 Forbidden: Cross-origin dev request blocked');
+      return;
+    }
+
     const rawUrl = req.url || '/';
+
+    // RFC 9112 §3.2 (Vite CVE-2025-32395): `#` fragment is invalid in an HTTP request-target
+    if (rawUrl.includes('#')) {
+      res.writeHead(400, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('400 Bad Request: Invalid request-target');
+      return;
+    }
 
     if (!rawUrl.startsWith('/') || rawUrl.startsWith('//') || hasUnsafeRawPath(rawUrl, { allowColon: true })) {
       res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
@@ -4623,6 +4686,10 @@ export async function startDevServer({
     }
     if (!isAllowedSameOriginHeader(req, allowedHostnames, actualPort)) {
       rejectUpgrade('HTTP/1.1 403 Forbidden');
+      return;
+    }
+    if (typeof req.url === 'string' && req.url.includes('#')) {
+      rejectUpgrade('HTTP/1.1 400 Bad Request');
       return;
     }
     if (!proxyBaseUrl) {

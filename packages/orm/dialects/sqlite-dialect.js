@@ -68,45 +68,73 @@ export class SqliteDialect {
 
   /**
    * Maps an ORM ColumnDef to a SQLite column type.
-   * @param {{ kind?: string, type?: string, length?: number, precision?: number, scale?: number, nativeType?: string }} colDef
+   * @param {{ kind?: string, type?: string, length?: number, precision?: number, scale?: number, nativeType?: string } | string} colDef
    * @returns {string}
    */
   mapColumnType(colDef) {
-    if (colDef && typeof colDef === 'object' && colDef.nativeType !== undefined && colDef.nativeType !== null) {
-      return assertSafeNativeType(colDef.nativeType);
+    const def = typeof colDef === 'string' ? { type: colDef } : (colDef || { type: 'text' });
+    if (def.nativeType !== undefined && def.nativeType !== null) {
+      return assertSafeNativeType(def.nativeType);
     }
-    switch (colDef.kind ?? colDef.type) {
+    const type = String(def.kind ?? def.type ?? 'text').toLowerCase();
+    switch (type) {
       case 'uuid':
         return 'TEXT';
       case 'int':
+      case 'integer':
+      case 'int2':
+      case 'int4':
+      case 'int8':
+      case 'smallint':
+      case 'tinyint':
+      case 'serial':
+      case 'bigserial':
+      case 'smallserial':
+      case 'version':
       case 'bigint':
       case 'boolean':
+      case 'bool':
         return 'INTEGER';
       case 'float':
+      case 'real':
+      case 'double':
+      case 'float4':
+      case 'float8':
         return 'REAL';
-      case 'decimal': {
-        const p = colDef.precision !== undefined && colDef.precision !== null
-          ? assertPositiveInt(colDef.precision, 'decimal precision')
+      case 'decimal':
+      case 'numeric': {
+        const p = def.precision !== undefined && def.precision !== null
+          ? assertPositiveInt(def.precision, 'decimal precision')
           : 10;
-        const s = colDef.scale !== undefined && colDef.scale !== null
-          ? assertNonNegativeInt(colDef.scale, 'decimal scale')
+        const s = def.scale !== undefined && def.scale !== null
+          ? assertNonNegativeInt(def.scale, 'decimal scale')
           : 2;
         return `DECIMAL(${p}, ${s})`;
       }
-      case 'varchar': {
-        if (colDef.length !== undefined && colDef.length !== null) {
-          return `VARCHAR(${assertPositiveInt(colDef.length, 'varchar length')})`;
+      case 'varchar':
+      case 'string':
+      case 'char': {
+        if (def.length !== undefined && def.length !== null) {
+          return `VARCHAR(${assertPositiveInt(def.length, 'varchar length')})`;
         }
         return 'TEXT';
       }
       case 'text':
       case 'json':
+      case 'jsonb':
       case 'date':
+      case 'time':
       case 'datetime':
       case 'timestamp':
+      case 'timestamptz':
+      case 'createdat':
+      case 'updatedat':
+      case 'deletedat':
       case 'enum':
         return 'TEXT';
       case 'blob':
+      case 'bytea':
+      case 'binary':
         return 'BLOB';
       default:
         return 'TEXT';

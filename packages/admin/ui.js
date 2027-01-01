@@ -9,7 +9,7 @@
 
 import fs from 'node:fs';
 import { ForbiddenException, NotFoundException, hasUnsafePath, normalizePath } from '../server/index.js';
-import { extractRawPathname } from './security.js';
+import { extractRawPathname, hasUnsafeApiPath } from './security.js';
 
 const FALLBACK_TOKENS_CSS = `
 :root, .nc-theme-default {
@@ -219,7 +219,7 @@ export function createAdminHtmlResponse(options) {
       'X-Frame-Options': 'SAMEORIGIN',
       'Referrer-Policy': 'strict-origin-when-cross-origin',
       'Content-Security-Policy':
-        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'self'",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; form-action 'self'; object-src 'none'; base-uri 'self'",
     },
   });
 }
@@ -245,7 +245,9 @@ export function createAdminAssetResponse(rawAssetPath, ctx) {
 
   if (
     hasUnsafePath(rawPathname) ||
+    hasUnsafeApiPath(rawPathname) ||
     hasUnsafePath(assetStr) ||
+    hasUnsafeApiPath(assetStr) ||
     hasUnsafePath(decodedAsset) ||
     assetStr.includes('/') ||
     assetStr.includes('\\') ||

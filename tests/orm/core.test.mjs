@@ -2668,9 +2668,11 @@ describe('@nulweld/orm — Core Entity Modeling, CRUD, Operators, Scopes & Subsc
       const verOnly = await vRepo.update({ version: 99 }, { title: 'NoMatch' });
       assert.deepStrictEqual(verOnly, { affected: 0 });
 
-      // Version + undefined other key also returns { affected: 0 }
-      const verWithUndef = await vRepo.update({ version: 99, id: undefined }, { title: 'NoMatch' });
-      assert.deepStrictEqual(verWithUndef, { affected: 0 });
+      // Version + undefined other key fails closed with QueryError (never silently drops undefined criteria)
+      await assert.rejects(
+        () => vRepo.update({ version: 99, id: undefined }, { title: 'NoMatch' }),
+        QueryError
+      );
 
       // Non-empty criteria + stale version STILL throws OptimisticLockError
       await assert.rejects(

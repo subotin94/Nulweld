@@ -9,14 +9,15 @@
 import {
   DATA_SOURCE_TOKEN,
   RouteRegistry,
+  isProductionEnv as serverIsProductionEnv,
 } from '../server/index.js';
 
 export const DEVTOOLS_INTERNAL_CONTROLLER = Symbol.for('nulweld.devtools.internalController');
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const SENSITIVE_META_KEY_RE =
-  /(?:pass(?:word|wd)?|secret|token|api[_-]?key|private[_-]?key|credential|auth(?:orization)?|cookie|session|jwt|salt|hash)/i;
-const LOCAL_DEV_ENVS = Object.freeze(new Set(['development', 'dev', 'test', 'local']));
+  /(?:pass(?:word|wd)?|secret|token|(?:api|private|access|signing|encryption|master)[_-]?key|credential|auth(?:orization)?|bearer|cookie|session|jwt|salt|hash|connection[_-]?string|database[_-]?url|csrf|xsrf)/i;
+const LOCAL_DEV_ENVS = Object.freeze(new Set(['development', 'dev', 'test', 'testing', 'local']));
 const DEFAULT_MAX_JSON_DEPTH = 24;
 const DEFAULT_MAX_JSON_NODES = 25_000;
 
@@ -50,13 +51,13 @@ export function getNormalizedNodeEnv() {
 }
 
 /**
- * Determine whether the current process is running in a production environment
- * (`NODE_ENV` normalized to `'production'` or `'prod'`).
+ * Determine whether the current process must use its production posture. Delegates to
+ * `@nulweld/server`'s fail-closed check: anything other than an explicit non-production
+ * `NODE_ENV` (`development`, `dev`, `test`, `testing`, `local`) is production.
  * @returns {boolean}
  */
 export function isProductionEnv() {
-  const env = getNormalizedNodeEnv();
-  return env === 'production' || env === 'prod';
+  return serverIsProductionEnv();
 }
 
 /**
@@ -317,6 +318,7 @@ function sanitizeSchemaDescriptor(
           : sanitizeForJson(v, seen, { redactSensitive: true, depth: depth + 1, budget });
       } else if (
         (key === 'fields' ||
+          key === 'shape' ||
           key === 'properties' ||
           key === '$defs' ||
           key === 'definitions' ||
@@ -1027,7 +1029,9 @@ export async function buildDevToolsManifest(options = {}) {
       basePath: String(options.basePath || '/__devtools'),
       generatedAt: new Date().toISOString(),
       nodeVersion: typeof process !== 'undefined' ? process.version : 'unknown',
-      environment: (typeof process !== 'undefined' && process.env?.NODE_ENV) || 'development',
+      environment:
+        (typeof process !== 'undefined' && process.env?.NODE_ENV?.trim()) ||
+        (isProductionEnv() ? 'production' : 'development'),
     },
     personas,
     routes,

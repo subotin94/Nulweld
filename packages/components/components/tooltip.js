@@ -41,7 +41,7 @@ export class NcTooltip extends Component {
       if (!this.isVisibleSignal.value || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
       /** @param {any} e */
       const onDocKeyDown = (e) => {
-        if (e.key === 'Escape') {
+        if (e.key === 'Escape' && !e.defaultPrevented) {
           this.visible.value = false;
         }
       };
@@ -83,7 +83,7 @@ export class NcTooltip extends Component {
 
     /** @param {any} e */
     const handleKeyDown = (e) => {
-      if (e.key === 'Escape' && isVisible) {
+      if (e.key === 'Escape' && isVisible && !e.defaultPrevented) {
         this.visible.value = false;
       }
     };

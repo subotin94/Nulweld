@@ -827,42 +827,40 @@ export class ModuleContainer {
     }
 
     // Pass 2: compute transitive effectiveExports (token -> ProviderRecord)
-    /**
-     * @param {any} modNode
-     * @param {Set<any>} visiting
-     * @returns {Map<any, any>}
-     */
-    const computeExports = (modNode, visiting) => {
-      if (visiting.has(modNode)) return modNode.effectiveExports;
-      visiting.add(modNode);
-
-      // Re-exported modules
-      for (const reMod of modNode.exportedModules) {
-        const subMap = computeExports(reMod, visiting);
-        for (const [tok, rec] of subMap.entries()) {
-          modNode.effectiveExports.set(tok, rec);
-        }
-      }
-
-      // Direct exported tokens (defined in this module OR re-exported from an imported module)
+    // Seed direct own exports first, then propagate re-exported modules/tokens to a fixed point
+    // so mutual re-export cycles (ModuleA <-> ModuleB) never lose exports based on iteration order.
+    for (const modNode of this.modules) {
       for (const tok of modNode.exportedTokens) {
         if (modNode.providers.has(tok)) {
           modNode.effectiveExports.set(tok, modNode.providers.get(tok));
-          continue;
         }
-        for (const imp of modNode.imports) {
-          const impExports = computeExports(imp, visiting);
-          if (impExports.has(tok)) {
-            modNode.effectiveExports.set(tok, impExports.get(tok));
-            break;
+      }
+    }
+
+    const maxPasses = Math.max(1, this.modules.length + 1);
+    for (let pass = 0; pass < maxPasses; pass++) {
+      let changed = false;
+      for (const modNode of this.modules) {
+        for (const reMod of modNode.exportedModules) {
+          for (const [tok, rec] of reMod.effectiveExports.entries()) {
+            if (!modNode.effectiveExports.has(tok)) {
+              modNode.effectiveExports.set(tok, rec);
+              changed = true;
+            }
+          }
+        }
+        for (const tok of modNode.exportedTokens) {
+          if (modNode.effectiveExports.has(tok)) continue;
+          for (const imp of modNode.imports) {
+            if (imp.effectiveExports.has(tok)) {
+              modNode.effectiveExports.set(tok, imp.effectiveExports.get(tok));
+              changed = true;
+              break;
+            }
           }
         }
       }
-      return modNode.effectiveExports;
-    };
-
-    for (const modNode of this.modules) {
-      computeExports(modNode, new Set());
+      if (!changed) break;
     }
   }
 
@@ -1082,9 +1080,9 @@ export class ModuleContainer {
       throw this._createMissingProviderError(token, requestingModule);
     }
 
-    // Alias provider with cycle detection
+    // Alias provider with cycle detection (keyed by provider record so distinct modules sharing a private token don't false-positive)
     if (rec.kind === 'alias') {
-      const aliasIdx = resolvingStack.findIndex((e) => e.token === rec.token);
+      const aliasIdx = resolvingStack.findIndex((e) => (/** @type {any} */ (e).rec ? /** @type {any} */ (e).rec === rec : e.token === rec.token));
       if (aliasIdx !== -1) {
         const cycle = [
           ...resolvingStack.slice(aliasIdx).map((e) => e.name),
@@ -1092,7 +1090,7 @@ export class ModuleContainer {
         ];
         throw new CircularDependencyError(cycle);
       }
-      const aliasStack = [...resolvingStack, { token: rec.token, name: tokenToString(rec.token), scope: null }];
+      const aliasStack = [...resolvingStack, { token: rec.token, name: tokenToString(rec.token), scope: null, rec }];
       return this.resolveSync(rec.useExisting, rec.moduleNode, opts, aliasStack, forwardBoxes);
     }
 
@@ -1113,8 +1111,8 @@ export class ModuleContainer {
       }
     }
 
-    // Cycle check (per-call-chain)
-    const inStackIdx = resolvingStack.findIndex((e) => e.token === rec.token);
+    // Cycle check (per-call-chain, keyed by provider record)
+    const inStackIdx = resolvingStack.findIndex((e) => (/** @type {any} */ (e).rec ? /** @type {any} */ (e).rec === rec : e.token === rec.token));
     if (inStackIdx !== -1) {
       if (deferred) {
         let box = forwardBoxes.get(rec);
@@ -1134,7 +1132,7 @@ export class ModuleContainer {
 
     const nextStack = [
       ...resolvingStack,
-      { token: rec.token, name: tokenToString(rec.token), scope: rec.scope },
+      { token: rec.token, name: tokenToString(rec.token), scope: rec.scope, rec },
     ];
     let instance;
     try {
@@ -1194,7 +1192,7 @@ export class ModuleContainer {
     }
 
     if (rec.kind === 'alias') {
-      const aliasIdx = resolvingStack.findIndex((e) => e.token === rec.token);
+      const aliasIdx = resolvingStack.findIndex((e) => (/** @type {any} */ (e).rec ? /** @type {any} */ (e).rec === rec : e.token === rec.token));
       if (aliasIdx !== -1) {
         const cycle = [
           ...resolvingStack.slice(aliasIdx).map((e) => e.name),
@@ -1202,7 +1200,7 @@ export class ModuleContainer {
         ];
         throw new CircularDependencyError(cycle);
       }
-      const aliasStack = [...resolvingStack, { token: rec.token, name: tokenToString(rec.token), scope: null }];
+      const aliasStack = [...resolvingStack, { token: rec.token, name: tokenToString(rec.token), scope: null, rec }];
       return this.resolveAsync(rec.useExisting, rec.moduleNode, opts, aliasStack, forwardBoxes);
     }
 
@@ -1220,7 +1218,7 @@ export class ModuleContainer {
       return reqStore.requestScopedInstances.get(rec);
     }
 
-    const inStackIdx = resolvingStack.findIndex((e) => e.token === rec.token);
+    const inStackIdx = resolvingStack.findIndex((e) => (/** @type {any} */ (e).rec ? /** @type {any} */ (e).rec === rec : e.token === rec.token));
     if (inStackIdx !== -1) {
       if (deferred) {
         let box = forwardBoxes.get(rec);
@@ -1525,14 +1523,44 @@ export class ModuleContainer {
   }
 
   /**
+   * Locate the owning visibility module for a pipeline component (Guard, Interceptor, Pipe, Filter).
+   * Global enhancers (`opts.isGlobal === true`) prefer `rootModule` (so providers registered in
+   * `AppModule` or overridden via `overrideProvider()` resolve consistently even on child routes
+   * and 404 errors), falling back to `moduleNode`. Route/controller enhancers strictly check `moduleNode`
+   * (falling back to `rootModule` only when `moduleNode` is absent, e.g. 404 errors).
+   * @param {Function} item
+   * @param {any} moduleNode
+   * @param {{ isGlobal?: boolean }} [opts]
+   * @returns {{ visible: any, resolveModule: any, adHocModule: any }}
+   */
+  _locatePipelineComponentModule(item, moduleNode, opts = undefined) {
+    const isGlobal = Boolean(opts?.isGlobal);
+    if (isGlobal) {
+      if (this.rootModule) {
+        const rootVis = this._findVisibleProvider(item, this.rootModule);
+        if (rootVis) return { visible: rootVis, resolveModule: this.rootModule, adHocModule: this.rootModule };
+      }
+      if (moduleNode && moduleNode !== this.rootModule) {
+        const modVis = this._findVisibleProvider(item, moduleNode);
+        if (modVis) return { visible: modVis, resolveModule: moduleNode, adHocModule: moduleNode };
+      }
+      return { visible: null, resolveModule: this.rootModule || moduleNode, adHocModule: this.rootModule || moduleNode };
+    }
+    const targetMod = moduleNode || this.rootModule;
+    const vis = this._findVisibleProvider(item, targetMod);
+    return { visible: vis, resolveModule: targetMod, adHocModule: targetMod };
+  }
+
+  /**
    * Instantiate or resolve a pipeline component (Guard, Interceptor, Pipe, ExceptionFilter).
    * Accepts an already-created object instance, a class constructor (resolved via DI if registered,
    * or instantiated with `moduleNode` injection context!), or a plain function.
    * @param {any} item
    * @param {any} moduleNode
+   * @param {{ isGlobal?: boolean }} [opts]
    * @returns {any}
    */
-  resolvePipelineComponent(item, moduleNode) {
+  resolvePipelineComponent(item, moduleNode, opts = undefined) {
     if (!item) return null;
     if (typeof item === 'function') {
       // Distinguish callable guard/pipe helper functions (having `.canActivate`/`.transform`/`.intercept`/`.catch`)
@@ -1545,10 +1573,9 @@ export class ModuleContainer {
       ) {
         return item;
       }
-      // Check if registered as a DI provider visible from moduleNode
-      const visible = this._findVisibleProvider(item, moduleNode);
+      const { visible, resolveModule, adHocModule } = this._locatePipelineComponentModule(item, moduleNode, opts);
       if (visible) {
-        return this.resolveSync(item, moduleNode);
+        return this.resolveSync(item, resolveModule);
       }
       // Only instantiate as a DI class if decorated with INJECTABLE_META or its prototype defines a pipeline method.
       // Otherwise return the plain/arrow function directly!
@@ -1577,10 +1604,10 @@ export class ModuleContainer {
           modMap = new Map();
           this._adHocComponentCache.set(item, modMap);
         }
-        if (modMap.has(moduleNode)) return modMap.get(moduleNode);
+        if (modMap.has(adHocModule)) return modMap.get(adHocModule);
         const adHocStack = [{ token: item, name: item.name || 'PipelineComponent', scope: Scope.SINGLETON }];
-        const inst = this.instantiateClassSync(item, moduleNode || this.rootModule, adHocStack);
-        modMap.set(moduleNode, inst);
+        const inst = this.instantiateClassSync(item, adHocModule, adHocStack);
+        modMap.set(adHocModule, inst);
         return inst;
       }
       if (scope === Scope.REQUEST) {
@@ -1591,14 +1618,140 @@ export class ModuleContainer {
             modMap = new Map();
             reqStore.requestScopedInstances.set(item, modMap);
           }
-          if (modMap.has(moduleNode)) return modMap.get(moduleNode);
+          if (modMap.has(adHocModule)) return modMap.get(adHocModule);
           const adHocStack = [{ token: item, name: item.name || 'PipelineComponent', scope: Scope.REQUEST }];
-          const inst = this.instantiateClassSync(item, moduleNode || this.rootModule, adHocStack);
-          modMap.set(moduleNode, inst);
+          const inst = this.instantiateClassSync(item, adHocModule, adHocStack);
+          modMap.set(adHocModule, inst);
           return inst;
         }
       }
-      return this.instantiateClassSync(item, moduleNode || this.rootModule);
+      return this.instantiateClassSync(item, adHocModule);
+    }
+    return item;
+  }
+
+  /**
+   * Asynchronously instantiate or resolve a pipeline component (Guard, Interceptor, Pipe, ExceptionFilter),
+   * supporting async `useFactory` and async `Scope.REQUEST` providers as well as global root-module DI.
+   * @param {any} item
+   * @param {any} moduleNode
+   * @param {{ isGlobal?: boolean }} [opts]
+   * @returns {Promise<any>}
+   */
+  async resolvePipelineComponentAsync(item, moduleNode, opts = undefined) {
+    if (!item) return null;
+    if (typeof item === 'function') {
+      if (
+        typeof item.canActivate === 'function' ||
+        typeof item.intercept === 'function' ||
+        typeof item.transform === 'function' ||
+        typeof item.catch === 'function'
+      ) {
+        return item;
+      }
+      const { visible, resolveModule, adHocModule } = this._locatePipelineComponentModule(item, moduleNode, opts);
+      if (visible) {
+        return this.resolveAsync(item, resolveModule);
+      }
+      const proto = item.prototype;
+      const isPipelineClass = Boolean(
+        getMeta(item, INJECTABLE_META) ||
+        (proto && (
+          typeof proto.canActivate === 'function' ||
+          typeof proto.intercept === 'function' ||
+          typeof proto.transform === 'function' ||
+          typeof proto.catch === 'function'
+        ))
+      );
+      if (!isPipelineClass) {
+        return item;
+      }
+      if (!this._adHocComponentCache) {
+        /** @type {WeakMap<Function, Map<any, any>>} */
+        this._adHocComponentCache = new WeakMap();
+      }
+      if (!this._adHocComponentPending) {
+        /** @type {WeakMap<Function, Map<any, Promise<any>>>} */
+        this._adHocComponentPending = new WeakMap();
+      }
+      const scope = getClassScope(item);
+      if (scope === Scope.SINGLETON) {
+        let modMap = this._adHocComponentCache.get(item);
+        if (!modMap) {
+          modMap = new Map();
+          this._adHocComponentCache.set(item, modMap);
+        }
+        if (modMap.has(adHocModule)) return modMap.get(adHocModule);
+        let pendingMap = this._adHocComponentPending.get(item);
+        if (!pendingMap) {
+          pendingMap = new Map();
+          this._adHocComponentPending.set(item, pendingMap);
+        }
+        const existing = pendingMap.get(adHocModule);
+        if (existing) return existing;
+        const adHocStack = [{ token: item, name: item.name || 'PipelineComponent', scope: Scope.SINGLETON }];
+        let settled = false;
+        /** @type {Promise<any>} */
+        let createPromise;
+        createPromise = (async () => {
+          try {
+            const inst = await this.instantiateClassAsync(item, adHocModule, adHocStack);
+            modMap.set(adHocModule, inst);
+            return inst;
+          } finally {
+            settled = true;
+            if (pendingMap.get(adHocModule) === createPromise) {
+              pendingMap.delete(adHocModule);
+            }
+          }
+        })();
+        if (!settled) {
+          pendingMap.set(adHocModule, createPromise);
+        }
+        return createPromise;
+      }
+      if (scope === Scope.REQUEST) {
+        const reqStore = requestContextStorage.getStore();
+        if (reqStore) {
+          let modMap = reqStore.requestScopedInstances.get(item);
+          if (!(modMap instanceof Map)) {
+            modMap = new Map();
+            reqStore.requestScopedInstances.set(item, modMap);
+          }
+          if (modMap.has(adHocModule)) return modMap.get(adHocModule);
+          if (!reqStore.requestScopedPending) {
+            reqStore.requestScopedPending = new Map();
+          }
+          let pendingMap = reqStore.requestScopedPending.get(item);
+          if (!(pendingMap instanceof Map)) {
+            pendingMap = new Map();
+            reqStore.requestScopedPending.set(item, pendingMap);
+          }
+          const existing = pendingMap.get(adHocModule);
+          if (existing) return existing;
+          const adHocStack = [{ token: item, name: item.name || 'PipelineComponent', scope: Scope.REQUEST }];
+          let settled = false;
+          /** @type {Promise<any>} */
+          let createPromise;
+          createPromise = (async () => {
+            try {
+              const inst = await this.instantiateClassAsync(item, adHocModule, adHocStack);
+              modMap.set(adHocModule, inst);
+              return inst;
+            } finally {
+              settled = true;
+              if (pendingMap.get(adHocModule) === createPromise) {
+                pendingMap.delete(adHocModule);
+              }
+            }
+          })();
+          if (!settled) {
+            pendingMap.set(adHocModule, createPromise);
+          }
+          return createPromise;
+        }
+      }
+      return this.instantiateClassAsync(item, adHocModule);
     }
     return item;
   }

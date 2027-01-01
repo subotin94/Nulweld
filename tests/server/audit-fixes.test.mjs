@@ -420,12 +420,36 @@ describe('@nulweld/server — Full-Repo Review Fixes (C-1, H-7..H-10, M-11..M-18
         process.env.NODE_ENV = val;
         assert.equal(isProductionEnv(), true, `Expected isProductionEnv() === true for ${JSON.stringify(val)}`);
       }
-      for (const val of ['development', 'staging', 'test', '', 'productionish']) {
+      // Fail closed: only an explicit non-production NODE_ENV opts out of the production posture.
+      for (const val of ['development', 'DEVELOPMENT', ' dev ', 'test', 'testing', 'local']) {
         process.env.NODE_ENV = val;
         assert.equal(isProductionEnv(), false, `Expected isProductionEnv() === false for ${JSON.stringify(val)}`);
       }
-      delete process.env.NODE_ENV;
-      assert.equal(isProductionEnv(), false);
+      for (const val of ['staging', 'live', 'qa', 'uat', 'productionish', 'devel']) {
+        process.env.NODE_ENV = val;
+        assert.equal(isProductionEnv(), true, `Expected isProductionEnv() === true for ${JSON.stringify(val)}`);
+      }
+      // Unset / empty NODE_ENV is production, except under the Node test runner (NODE_TEST_CONTEXT).
+      const prevTestContext = process.env.NODE_TEST_CONTEXT;
+      const prevWarn = console.warn;
+      const warnings = [];
+      console.warn = (...args) => warnings.push(args.join(' '));
+      try {
+        for (const unset of ['', undefined]) {
+          if (unset === undefined) delete process.env.NODE_ENV;
+          else process.env.NODE_ENV = unset;
+          process.env.NODE_TEST_CONTEXT = 'child-v8';
+          assert.equal(isProductionEnv(), false, 'unset NODE_ENV under the test runner is not production');
+          delete process.env.NODE_TEST_CONTEXT;
+          assert.equal(isProductionEnv(), true, 'unset NODE_ENV outside the test runner is production');
+        }
+        assert.ok(warnings.length <= 1, 'the unset-NODE_ENV notice is printed at most once');
+        assert.match(warnings.join(' ') || 'NODE_ENV is not set', /NODE_ENV is not set/);
+      } finally {
+        console.warn = prevWarn;
+        if (prevTestContext === undefined) delete process.env.NODE_TEST_CONTEXT;
+        else process.env.NODE_TEST_CONTEXT = prevTestContext;
+      }
 
       // Verify all 7 server modules under NODE_ENV='production ' and 'prod'
       for (const prodVal of ['PRODUCTION', 'production ', 'prod']) {

@@ -77,3 +77,5 @@ export {
   __applyMemberDecorators,
   __applyParamDecorators,
 } from './component.js';
+
+export { VERSION } from './version.js';

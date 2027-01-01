@@ -18,6 +18,51 @@ import {
 } from './utils.js';
 
 const RAW_SELECT_BRAND = Symbol('nulweld.orm.rawSelect');
+const BRACKETS_BRAND = Symbol.for('nulweld.orm.brackets');
+
+/**
+ * Groups nested WHERE conditions in parentheses (`(a = 1 OR b = 2)`) inside `QueryBuilder`
+ * while preserving the parent builder's joined table aliases, parameter binding sequence,
+ * and outer parameter scope.
+ */
+export class Brackets {
+  /**
+   * @param {(qb: any) => void} whereFactory
+   */
+  constructor(whereFactory) {
+    if (typeof whereFactory !== 'function') {
+      throw new TypeError('Brackets(whereFactory) requires a callback function');
+    }
+    this[BRACKETS_BRAND] = true;
+    this.whereFactory = whereFactory;
+    Object.freeze(this);
+  }
+}
+
+/**
+ * Checks whether a value is a `Brackets` grouping wrapper.
+ * @param {unknown} value
+ * @returns {value is Brackets}
+ */
+export function isBrackets(value) {
+  return Boolean(value && typeof value === 'object' && /** @type {any} */ (value)[BRACKETS_BRAND] === true);
+}
+
+/**
+ * Validates an ORDER BY sort direction against strict `'ASC'` / `'DESC'` allowlist.
+ * @param {unknown} direction
+ * @returns {'ASC' | 'DESC'}
+ */
+function normalizeOrderDirection(direction) {
+  if (typeof direction !== 'string') {
+    throw new QueryError(`Invalid ORDER BY direction: expected "ASC" or "DESC" (got ${typeof direction}).`);
+  }
+  const upper = direction.trim().toUpperCase();
+  if (upper !== 'ASC' && upper !== 'DESC') {
+    throw new QueryError(`Invalid ORDER BY direction "${direction}": expected "ASC" or "DESC".`);
+  }
+  return /** @type {'ASC' | 'DESC'} */ (upper);
+}
 
 const SAFE_AGGREGATE_SELECT_RE =
   /^(COUNT|SUM|AVG|MIN|MAX)\(\s*(\*|(?:(DISTINCT)\s+)?([A-Za-z_][A-Za-z0-9_$]*)(?:\.([A-Za-z_][A-Za-z0-9_$]*))?)\s*\)(?:\s+AS\s+([A-Za-z_][A-Za-z0-9_$]*))?$/i;
@@ -314,12 +359,22 @@ function translateExpression(expr, aliasMap, paramsMap, dialect, outParams, stat
             );
           } else {
             const phs = val.map((item) => {
+              if (item === undefined) {
+                throw new QueryError(
+                  `Spread parameter ":...${paramName}" cannot contain undefined in expression: ${expr}`
+                );
+              }
               outParams.push(item);
               return dialect.placeholder(state.idx++);
             });
             out += phs.join(', ');
           }
         } else {
+          if (val === undefined) {
+            throw new QueryError(
+              `QueryBuilder parameter ":${paramName}" cannot be undefined in expression: ${expr}`
+            );
+          }
           outParams.push(val);
           out += dialect.placeholder(state.idx++);
         }
@@ -407,6 +462,36 @@ export class QueryBuilder {
     this._lock = null;
     /** @type {boolean | string[]} */
     this._unscoped = false;
+    /** @type {any} Set by `Repository#createQueryBuilder()`; required by the write builders. */
+    this._repository = null;
+  }
+
+  /**
+   * Start an UPDATE: `qb.update().set({ status: 'paid' }).where('o.total > :min', { min: 10 }).execute()`.
+   * @param {Record<string, unknown>} [values] Shorthand for `.set(values)`.
+   * @returns {WriteQueryBuilder}
+   */
+  update(values) {
+    const wqb = new WriteQueryBuilder(this, 'update');
+    return values !== undefined ? wqb.set(values) : wqb;
+  }
+
+  /**
+   * Start a DELETE: `qb.delete().where('o.status = :s', { s: 'void' }).execute()`.
+   * @returns {WriteQueryBuilder}
+   */
+  delete() {
+    return new WriteQueryBuilder(this, 'delete');
+  }
+
+  /**
+   * Start an INSERT: `qb.insert().values([{ ... }, { ... }]).execute()`.
+   * @param {Record<string, unknown> | Array<Record<string, unknown>>} [rows] Shorthand for `.values(rows)`.
+   * @returns {WriteQueryBuilder}
+   */
+  insert(rows) {
+    const wqb = new WriteQueryBuilder(this, 'insert');
+    return rows !== undefined ? wqb.values(rows) : wqb;
   }
 
   /**
@@ -554,7 +639,7 @@ export class QueryBuilder {
    * @param {'ASC' | 'DESC' | 'asc' | 'desc'} [direction='ASC']
    */
   orderBy(field, direction = 'ASC') {
-    const dir = String(direction).toUpperCase() === 'DESC' ? 'DESC' : 'ASC';
+    const dir = normalizeOrderDirection(direction);
     this._orderBys = [{ field, direction: dir }];
     return this;
   }
@@ -565,7 +650,7 @@ export class QueryBuilder {
    * @param {'ASC' | 'DESC' | 'asc' | 'desc'} [direction='ASC']
    */
   addOrderBy(field, direction = 'ASC') {
-    const dir = String(direction).toUpperCase() === 'DESC' ? 'DESC' : 'ASC';
+    const dir = normalizeOrderDirection(direction);
     this._orderBys.push({ field, direction: dir });
     return this;
   }
@@ -865,13 +950,19 @@ export class QueryBuilder {
    * @param {boolean} rawMode
    * @param {unknown[]} params
    * @param {{ idx: number }} state
+   * @param {{ requireRootPk?: boolean }} [extraOpts]
+   * @returns {{ selectParts: string[], internalRootPkProps: Set<string> }}
    */
-  _buildSelectList(rawMode, params, state) {
+  _buildSelectList(rawMode, params, state, extraOpts = {}) {
     const d = this._dialect;
     /** @type {string[]} */
     const selectParts = [];
     /** @type {Set<string>} */
     const includedCols = new Set();
+    /** @type {Set<string>} */
+    const internalRootPkProps = new Set();
+    /** @type {Map<string, Set<string>>} */
+    const internalJoinedPkProps = new Map();
 
     if (this._explicitSelects) {
       for (const expr of this._explicitSelects) {
@@ -891,8 +982,10 @@ export class QueryBuilder {
     }
 
     // Add columns for every `*JoinAndSelect` join (tracked in includedCols so addSelect deduplicates cleanly)
+    let hasSelectedJoins = false;
     for (const join of this._joins) {
       if (!join.select) continue;
+      hasSelectedJoins = true;
       const targetMeta = join.resolved.targetMeta;
       for (const colDef of targetMeta.getColumns()) {
         if (colDef.select === false) continue;
@@ -912,7 +1005,133 @@ export class QueryBuilder {
       if (part) selectParts.push(part);
     }
 
-    return selectParts;
+    // When hydrating joined relations, non-selected to-many joins, or two-phase paginated rows and
+    // root or joined PK columns were omitted (either by explicit `.select()` or by `.select(false)`
+    // hidden PKs), fetch them internally for deduplication & ordering, then strip them before returning.
+    const hasToManyJoin = this._joins.some(
+      (j) => j.resolved.kind === 'oneToMany' || j.resolved.kind === 'manyToMany'
+    );
+    if (!rawMode && (hasSelectedJoins || hasToManyJoin || extraOpts.requireRootPk)) {
+      for (const pkCol of this._entityMeta.getPrimaryColumns()) {
+        const colKey = `${this._alias}:${pkCol.propertyName}`;
+        if (includedCols.has(colKey)) continue;
+        const outAlias = `${this._alias}__${pkCol.columnName}`;
+        selectParts.push(
+          `${d.quoteIdent(this._alias)}.${d.quoteIdent(pkCol.columnName)} AS ${d.quoteIdent(outAlias)}`
+        );
+        includedCols.add(colKey);
+        internalRootPkProps.add(pkCol.propertyName);
+      }
+      if (hasSelectedJoins) {
+        for (const join of this._joins) {
+          if (!join.select) continue;
+          const targetMeta = join.resolved.targetMeta;
+          for (const pkCol of targetMeta.getPrimaryColumns()) {
+            const colKey = `${join.alias}:${pkCol.propertyName}`;
+            if (includedCols.has(colKey)) continue;
+            const outAlias = `${join.alias}__${pkCol.columnName}`;
+            selectParts.push(
+              `${d.quoteIdent(join.alias)}.${d.quoteIdent(pkCol.columnName)} AS ${d.quoteIdent(outAlias)}`
+            );
+            includedCols.add(colKey);
+            let set = internalJoinedPkProps.get(join.alias);
+            if (!set) {
+              set = new Set();
+              internalJoinedPkProps.set(join.alias, set);
+            }
+            set.add(pkCol.propertyName);
+          }
+        }
+      }
+    }
+
+    return { selectParts, internalRootPkProps, internalJoinedPkProps };
+  }
+
+  /**
+   * Compiles a list of WHERE clauses (supporting strings, `SqlFragment`, structured `WhereCondition`,
+   * `Brackets`, and nested callback functions `(subQb) => ...`).
+   * @param {Array<{ connector: 'AND' | 'OR', condition: any, params?: Record<string, unknown> }>} items
+   * @param {unknown[]} params
+   * @param {{ idx: number }} state
+   * @param {Record<string, unknown>} baseParameters
+   * @param {boolean} rejectUndefinedWhere
+   * @returns {string}
+   */
+  _compileWhereItems(items, params, state, baseParameters, rejectUndefinedWhere) {
+    const d = this._dialect;
+    let combined = '';
+    for (const item of items) {
+      let part = '';
+      if (typeof item.condition === 'string') {
+        const merged = { ...baseParameters, ...(item.params || {}) };
+        part = translateExpression(item.condition, this._aliasMap, merged, d, params, state);
+      } else if (isSqlFragment(item.condition)) {
+        const compiled = compileSql(item.condition, d, state.idx);
+        part = compiled.text;
+        for (const p of compiled.params) params.push(p);
+        state.idx = compiled.nextIndex;
+      } else if (isBrackets(item.condition) || typeof item.condition === 'function') {
+        const factory = isBrackets(item.condition) ? item.condition.whereFactory : item.condition;
+        /** @type {Array<{ connector: 'AND' | 'OR', condition: any, params?: Record<string, unknown> }>} */
+        const subWheres = [];
+        /** @type {Record<string, unknown>} */
+        const subParams = { ...baseParameters, ...(item.params || {}) };
+        const subQb = {
+          where(cond, p) {
+            const safeP = p !== undefined ? toSafePlainObject(p) : undefined;
+            subWheres.length = 0;
+            subWheres.push({ connector: 'AND', condition: cond, params: safeP });
+            return subQb;
+          },
+          andWhere(cond, p) {
+            const safeP = p !== undefined ? toSafePlainObject(p) : undefined;
+            subWheres.push({ connector: 'AND', condition: cond, params: safeP });
+            return subQb;
+          },
+          orWhere(cond, p) {
+            const safeP = p !== undefined ? toSafePlainObject(p) : undefined;
+            subWheres.push({ connector: 'OR', condition: cond, params: safeP });
+            return subQb;
+          },
+          setParameter(k, v) {
+            assertSafeKey(k);
+            subParams[k] = v;
+            return subQb;
+          },
+          setParameters(p) {
+            if (!p || typeof p !== 'object') return subQb;
+            for (const k of Object.keys(p)) {
+              assertSafeKey(k);
+              subParams[k] = p[k];
+            }
+            return subQb;
+          },
+        };
+        factory(subQb);
+        part = this._compileWhereItems(subWheres, params, state, subParams, rejectUndefinedWhere);
+      } else if (item.condition && typeof item.condition === 'object') {
+        const compiled = compileWhere(item.condition, this._entityMeta, d, {
+          alias: this._alias,
+          startIndex: state.idx,
+          rejectUndefined: rejectUndefinedWhere,
+        });
+        part = compiled.sql;
+        for (const p of compiled.params) params.push(p);
+        state.idx = compiled.nextIndex;
+      } else {
+        throw new QueryError(
+          'Invalid QueryBuilder where() condition: expected string, object, SqlFragment, Brackets, or callback function.'
+        );
+      }
+      if (!part || !part.trim()) continue;
+      if (!combined) {
+        combined = `(${part})`;
+      } else {
+        combined = `(${combined} ${item.connector} (${part}))`;
+      }
+    }
+    return combined;
   }
 
   /**
@@ -923,6 +1142,7 @@ export class QueryBuilder {
    *   takeOverride?: number | null,
    *   pkPageOnly?: boolean,
    *   pkFilter?: unknown[][],
+   *   rejectUndefinedWhere?: boolean,
    * }} [opts]
    */
   _buildSql(opts = {}) {
@@ -933,8 +1153,15 @@ export class QueryBuilder {
     const scopeOpts = { withDeleted: this._withDeleted, unscoped: this._unscoped };
 
     // Compile SELECT list first so any SqlFragment parameters keep exact lexical order ($1, $2, ...)
-    const selectCols =
-      opts.countOnly || opts.pkPageOnly ? [] : this._buildSelectList(Boolean(opts.rawMode), params, state);
+    const selectBuilt =
+      opts.countOnly || opts.pkPageOnly
+        ? { selectParts: [], internalRootPkProps: new Set(), internalJoinedPkProps: new Map() }
+        : this._buildSelectList(Boolean(opts.rawMode), params, state, {
+            requireRootPk: Array.isArray(opts.pkFilter) && opts.pkFilter.length > 0,
+          });
+    const selectCols = selectBuilt.selectParts;
+    const internalRootPkProps = selectBuilt.internalRootPkProps;
+    const internalJoinedPkProps = selectBuilt.internalJoinedPkProps;
 
     // FROM
     const fromClause = `FROM ${quoteTableName(d, this._entityMeta.table, this._entityMeta.schema)} AS ${d.quoteIdent(this._alias)}`;
@@ -1006,7 +1233,9 @@ export class QueryBuilder {
         ];
         joinClauses.push(`${join.type} JOIN ${targetTable} AS ${targetAlias} ON ${onParts.join(' AND ')}`);
       } else if (r.kind === 'manyToMany') {
-        jtCounter += 1;
+        do {
+          jtCounter += 1;
+        } while (this._aliasMap.has(`__jt_${jtCounter}`));
         const jtAlias = d.quoteIdent(`__jt_${jtCounter}`);
         const jtTable = quoteTableName(d, r.joinTableName, r.joinTableSchema);
         joinClauses.push(
@@ -1044,33 +1273,14 @@ export class QueryBuilder {
     }
 
     // User WHERE clauses
-    let userWhereSql = '';
-    for (const item of this._wheres) {
-      let part = '';
-      if (typeof item.condition === 'string') {
-        const merged = { ...this._parameters, ...(item.params || {}) };
-        part = translateExpression(item.condition, this._aliasMap, merged, d, params, state);
-      } else if (isSqlFragment(item.condition)) {
-        const compiled = compileSql(item.condition, d, state.idx);
-        part = compiled.text;
-        for (const p of compiled.params) params.push(p);
-        state.idx = compiled.nextIndex;
-      } else if (item.condition && typeof item.condition === 'object') {
-        const compiled = compileWhere(item.condition, this._entityMeta, d, {
-          alias: this._alias,
-          startIndex: state.idx,
-        });
-        part = compiled.sql;
-        for (const p of compiled.params) params.push(p);
-        state.idx = compiled.nextIndex;
-      }
-      if (!part) continue;
-      if (!userWhereSql) {
-        userWhereSql = `(${part})`;
-      } else {
-        userWhereSql = `(${userWhereSql} ${item.connector} (${part}))`;
-      }
-    }
+    const userWhereSql = this._compileWhereItems(
+      this._wheres,
+      params,
+      state,
+      this._parameters,
+      Boolean(opts.rejectUndefinedWhere)
+    );
+    const hasUserWhere = Boolean(userWhereSql);
 
     const allWhereParts = [...scopeSqlParts];
     if (userWhereSql) allWhereParts.push(userWhereSql);
@@ -1248,7 +1458,7 @@ export class QueryBuilder {
       .filter(Boolean)
       .join(' ');
 
-    return { sql, params, hasToManyJoin };
+    return { sql, params, hasToManyJoin, hasUserWhere, internalRootPkProps, internalJoinedPkProps };
   }
 
   /**
@@ -1374,7 +1584,7 @@ export class QueryBuilder {
               }
               seenMap.set(childKey, childObj);
               parentObj[join.relationName].push(childObj);
-              joinedForRoot?.push({ meta: targetMeta, entity: childObj });
+              joinedForRoot?.push({ meta: targetMeta, entity: childObj, alias: join.alias });
             }
           }
           if (childObj) {
@@ -1391,7 +1601,7 @@ export class QueryBuilder {
                 }
               }
               parentObj[join.relationName] = childObj;
-              joinedForRoot?.push({ meta: targetMeta, entity: childObj });
+              joinedForRoot?.push({ meta: targetMeta, entity: childObj, alias: join.alias });
             }
           }
           if (parentObj[join.relationName]) {
@@ -1417,6 +1627,28 @@ export class QueryBuilder {
       const start = this._skip ?? 0;
       const end = effectiveTake !== null ? start + effectiveTake : undefined;
       entities = entities.slice(start, end);
+    }
+
+    // Strip any root/joined PK columns fetched internally solely for join deduplication / pagination ordering
+    if (hydrateOpts.internalRootPkProps && hydrateOpts.internalRootPkProps.size > 0) {
+      for (const ent of entities) {
+        for (const prop of hydrateOpts.internalRootPkProps) {
+          delete ent[prop];
+        }
+      }
+    }
+    if (hydrateOpts.internalJoinedPkProps && hydrateOpts.internalJoinedPkProps.size > 0) {
+      for (const ent of entities) {
+        const joinedList = rootJoinedEntities.get(ent);
+        if (!joinedList) continue;
+        for (const item of joinedList) {
+          const stripProps = hydrateOpts.internalJoinedPkProps.get(item.alias);
+          if (!stripProps) continue;
+          for (const prop of stripProps) {
+            delete item.entity[prop];
+          }
+        }
+      }
     }
 
     // Trigger afterLoad subscribers on joined entities and root entities
@@ -1491,10 +1723,16 @@ export class QueryBuilder {
     const allRows = [];
     /** @type {Set<string> | null} */
     let decodedJsonFields = null;
+    /** @type {Set<string> | undefined} */
+    let internalRootPkProps;
+    /** @type {Map<string, Set<string>> | undefined} */
+    let internalJoinedPkProps;
 
     for (let start = 0; start < pkTuples.length; start += chunkSize) {
       const chunk = pkTuples.slice(start, start + chunkSize);
       const phase2 = this._buildSql({ rawMode: false, pkFilter: chunk });
+      if (!internalRootPkProps) internalRootPkProps = phase2.internalRootPkProps;
+      if (!internalJoinedPkProps) internalJoinedPkProps = phase2.internalJoinedPkProps;
       const res = await this._manager._execQuery(phase2.sql, phase2.params, {
         entity: this._entityMeta.name,
         operation,
@@ -1510,6 +1748,8 @@ export class QueryBuilder {
     return this._hydrateJoinedRows(allRows, true, effectiveTake, decodedJsonFields, {
       skipPaginationSlice: true,
       pkOrderMap,
+      internalRootPkProps,
+      internalJoinedPkProps,
     });
   }
 
@@ -1520,12 +1760,18 @@ export class QueryBuilder {
     if (this._shouldUseTwoPhasePagination(this._take)) {
       return this._executePaginatedToMany(this._take, 'queryBuilder.getMany');
     }
-    const { sql, params, hasToManyJoin } = this._buildSql({ rawMode: false });
+    const { sql, params, hasToManyJoin, internalRootPkProps, internalJoinedPkProps } = this._buildSql({ rawMode: false });
     const res = await this._manager._execQuery(sql, params, {
       entity: this._entityMeta.name,
       operation: 'queryBuilder.getMany',
     });
-    return this._hydrateJoinedRows(res.rows, Boolean(hasToManyJoin), undefined, extractDecodedJsonFields(res.fields));
+    return this._hydrateJoinedRows(
+      res.rows,
+      Boolean(hasToManyJoin),
+      undefined,
+      extractDecodedJsonFields(res.fields),
+      { internalRootPkProps, internalJoinedPkProps }
+    );
   }
 
   /**
@@ -1537,7 +1783,10 @@ export class QueryBuilder {
       const items = await this._executePaginatedToMany(effectiveTake, 'queryBuilder.getOne');
       return items[0] ?? null;
     }
-    const { sql, params, hasToManyJoin } = this._buildSql({ rawMode: false, takeOverride: effectiveTake });
+    const { sql, params, hasToManyJoin, internalRootPkProps, internalJoinedPkProps } = this._buildSql({
+      rawMode: false,
+      takeOverride: effectiveTake,
+    });
     const res = await this._manager._execQuery(sql, params, {
       entity: this._entityMeta.name,
       operation: 'queryBuilder.getOne',
@@ -1546,7 +1795,8 @@ export class QueryBuilder {
       res.rows,
       Boolean(hasToManyJoin),
       effectiveTake,
-      extractDecodedJsonFields(res.fields)
+      extractDecodedJsonFields(res.fields),
+      { internalRootPkProps, internalJoinedPkProps }
     );
     return items[0] ?? null;
   }
@@ -1572,5 +1822,203 @@ export class QueryBuilder {
     const items = await this.getMany();
     const total = await this.getCount();
     return [items, total];
+  }
+}
+
+const WRITE_PK_CHUNK = 500;
+
+/**
+ * Write side of the QueryBuilder (`insert` / `update` / `delete`), created by
+ * `qb.insert()`, `qb.update()` and `qb.delete()`.
+ *
+ * UPDATE and DELETE resolve the matching primary keys with the builder's own SELECT machinery
+ * (aliases, `:named` parameters, joins, scopes and soft-delete filtering all apply), then run the
+ * write through the repository inside a transaction. That keeps hooks, version and `updatedAt`
+ * columns and tenant scopes identical to `repo.update()` / `repo.delete()` on every dialect.
+ */
+export class WriteQueryBuilder {
+  /**
+   * @param {QueryBuilder} qb
+   * @param {'insert' | 'update' | 'delete'} kind
+   */
+  constructor(qb, kind) {
+    if (!qb._repository) {
+      throw new QueryError('Write query builders must be created from a repository: use repo.createQueryBuilder().');
+    }
+    this._qb = qb;
+    this._kind = kind;
+    /** @type {Record<string, unknown> | null} */
+    this._set = null;
+    /** @type {Array<Record<string, unknown>> | null} */
+    this._values = null;
+    this._single = false;
+  }
+
+  /**
+   * Column values for an UPDATE (entity property names).
+   * @param {Record<string, unknown>} values
+   */
+  set(values) {
+    this._assertKind('update', 'set');
+    if (!values || typeof values !== 'object' || Array.isArray(values)) {
+      throw new QueryError('update().set(values) expects an object of property values.');
+    }
+    const safeValues = toSafePlainObject(values);
+    this._set = { ...(this._set || {}), ...safeValues };
+    return this;
+  }
+
+  /**
+   * Row or rows for an INSERT (entity property names).
+   * @param {Record<string, unknown> | Array<Record<string, unknown>>} rows
+   */
+  values(rows) {
+    this._assertKind('insert', 'values');
+    this._single = !Array.isArray(rows);
+    const list = Array.isArray(rows) ? rows : [rows];
+    if (list.some((row) => !row || typeof row !== 'object' || Array.isArray(row))) {
+      throw new QueryError('insert().values(rows) expects an object or an array of objects.');
+    }
+    this._values = list;
+    return this;
+  }
+
+  /** @param {any} condition @param {Record<string, unknown>} [params] */
+  where(condition, params) {
+    this._assertFilterable('where');
+    this._qb.where(condition, params);
+    return this;
+  }
+
+  /** @param {any} condition @param {Record<string, unknown>} [params] */
+  andWhere(condition, params) {
+    this._assertFilterable('andWhere');
+    this._qb.andWhere(condition, params);
+    return this;
+  }
+
+  /** @param {any} condition @param {Record<string, unknown>} [params] */
+  orWhere(condition, params) {
+    this._assertFilterable('orWhere');
+    this._qb.orWhere(condition, params);
+    return this;
+  }
+
+  /** @param {string} key @param {unknown} value */
+  setParameter(key, value) {
+    this._qb.setParameter(key, value);
+    return this;
+  }
+
+  /** @param {Record<string, unknown>} params */
+  setParameters(params) {
+    this._qb.setParameters(params);
+    return this;
+  }
+
+  /** Disables built-in soft-delete filtering for this write query. */
+  withDeleted() {
+    this._qb.withDeleted();
+    return this;
+  }
+
+  /**
+   * Disables specific automatic scopes (e.g. `unscoped(['tenant'])`) or all scopes (`unscoped()`).
+   * @param {boolean | string[]} [scopes=true]
+   */
+  unscoped(scopes = true) {
+    this._qb.unscoped(scopes);
+    return this;
+  }
+
+  /**
+   * @param {string} kind
+   * @param {string} method
+   */
+  _assertKind(kind, method) {
+    if (this._kind !== kind) {
+      throw new QueryError(`${method}() is only available on ${kind}() query builders.`);
+    }
+  }
+
+  /** @param {string} method */
+  _assertFilterable(method) {
+    if (this._kind === 'insert') {
+      throw new QueryError(`${method}() is not available on insert() query builders.`);
+    }
+  }
+
+  /**
+   * Run the statement.
+   * @returns {Promise<{ affected: number, identifiers?: Array<Record<string, unknown>>, entities?: any[] }>}
+   */
+  async execute() {
+    const qb = this._qb;
+    const repo = qb._repository;
+    const meta = qb._entityMeta;
+    const pkCols = meta.getPrimaryColumns();
+    const pkOf = (entity) => Object.fromEntries(pkCols.map((c) => [c.propertyName, entity[c.propertyName]]));
+    /** @type {Record<string, any>} */
+    const scopeOpts = {};
+    if (qb._withDeleted) scopeOpts.withDeleted = true;
+    if (qb._unscoped) scopeOpts.unscoped = qb._unscoped;
+
+    if (this._kind === 'insert') {
+      if (!this._values || this._values.length === 0) {
+        throw new QueryError('insert() needs .values(rows) before .execute().');
+      }
+      const inserted = await repo.insert(this._values, scopeOpts);
+      const entities = Array.isArray(inserted) ? inserted : [inserted];
+      return { affected: entities.length, identifiers: entities.map(pkOf), entities };
+    }
+
+    if (this._kind === 'update' && (!this._set || Object.keys(this._set).length === 0)) {
+      throw new QueryError('update() needs .set(values) before .execute().');
+    }
+    if (qb._wheres.length === 0) {
+      // Fail closed: a forgotten WHERE must not rewrite or empty a table.
+      throw new QueryError(
+        `${this._kind}() query builders require a WHERE clause; use .where('1 = 1') to target every row on purpose.`
+      );
+    }
+    // Fail closed if WHERE compiled to an empty predicate (e.g. `{}`, `{ id: undefined }`, `''`, `'   '`, `or()`, `sql.empty`)
+    const prebuilt = qb._buildSql({ rawMode: false, rejectUndefinedWhere: true });
+    if (!prebuilt.hasUserWhere) {
+      throw new QueryError(
+        `${this._kind}() query builders require a non-empty WHERE clause; use .where('1 = 1') to target every row on purpose.`
+      );
+    }
+    if (pkCols.length === 0) {
+      throw new QueryError(`Entity "${meta.name}" has no primary key; ${this._kind}() query builders need one.`);
+    }
+
+    return qb._manager.transaction(async () => {
+      const prevSelects = qb._explicitSelects;
+      let matches;
+      try {
+        matches = await qb
+          .select(pkCols.map((c) => `${qb._alias}.${c.propertyName}`))
+          .getMany();
+      } finally {
+        qb._explicitSelects = prevSelects;
+      }
+      if (matches.length === 0) return { affected: 0 };
+
+      const scalarPk =
+        pkCols.length === 1 &&
+        matches.every((m) => ['string', 'number', 'bigint'].includes(typeof m[pkCols[0].propertyName]));
+      const keys = scalarPk ? matches.map((m) => m[pkCols[0].propertyName]) : matches.map(pkOf);
+
+      let affected = 0;
+      for (let i = 0; i < keys.length; i += WRITE_PK_CHUNK) {
+        const chunk = keys.slice(i, i + WRITE_PK_CHUNK);
+        const res =
+          this._kind === 'update'
+            ? await repo.update(chunk, this._set, scopeOpts)
+            : await repo.delete(chunk, scopeOpts);
+        affected += Number(res?.affected ?? 0);
+      }
+      return { affected };
+    });
   }
 }

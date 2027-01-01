@@ -38,6 +38,11 @@ export class ResolveServerApp {
    *   bodyOptions?: Record<string, any>,
    *   shutdownHooks?: boolean,
    *   drainTimeoutMs?: number,
+   *   shutdownTimeoutMs?: number,
+   *   errorFormat?: 'problem' | 'nest',
+   *   postStatus?: number,
+   *   trustProxy?: boolean | number | ((ip: string, hopIndex: number) => boolean),
+   *   parseBodyBeforeGuards?: boolean,
    *   overrides?: Map<any, any>,
    * }} [options]
    */
@@ -59,6 +64,8 @@ export class ResolveServerApp {
     this.routeRegistry = new RouteRegistry({
       globalPrefix: options.globalPrefix || '',
       versionPrefix: options.versionPrefix || 'v',
+      onDuplicateRoute: options.onDuplicateRoute,
+      logger: this.logger,
     });
 
     this.pipeline = new RequestPipeline({
@@ -68,7 +75,13 @@ export class ResolveServerApp {
       exposeInternalErrors: options.exposeInternalErrors ?? !isProductionEnv(),
       accessLog: options.accessLog ?? false,
       bodyOptions: options.bodyOptions,
+      errorFormat: options.errorFormat,
+      postStatus: options.postStatus,
+      trustProxy: options.trustProxy,
+      parseBodyBeforeGuards: options.parseBodyBeforeGuards,
     });
+    this.routeRegistry.getGlobalGuards = () => this.pipeline.globalGuards;
+    this.routeRegistry.defaultPostStatus = this.pipeline.postStatus;
 
     if (options.adapter && typeof options.adapter === 'object') {
       this.adapter = options.adapter;
@@ -146,6 +159,8 @@ export class ResolveServerApp {
               this.container,
               gwEntry.setupResult
             );
+            // Upgrades run the app's global guards too (they never reach the HTTP pipeline).
+            runtime.getGlobalGuards = () => this.pipeline.globalGuards;
             this.wsServer.addGateway(runtime);
           }
           this._wired = true;
@@ -283,6 +298,8 @@ export class ResolveServerApp {
    */
   registerGateway(gatewayDef) {
     const runtime = new WebSocketGatewayRuntime(gatewayDef, this.container.rootModule, this.container);
+    // Same wiring as module-declared gateways: upgrades run the app's global guards.
+    runtime.getGlobalGuards = () => this.pipeline.globalGuards;
     this.wsServer.addGateway(runtime);
     return runtime;
   }
@@ -295,7 +312,23 @@ export class ResolveServerApp {
     for (const sig of signals) {
       if (this._signalHandlers.some((h) => h.signal === sig)) continue;
       const listener = () => {
-        this.close(sig).catch(() => {});
+        // A hung shutdown hook must not leave a process that ignores SIGTERM forever: force the
+        // exit once the drain window plus a grace period has passed. Unref'd, so it never keeps
+        // an otherwise finished process alive.
+        const graceMs = (this._options.drainTimeoutMs ?? 5000) + (this._options.shutdownTimeoutMs ?? 10000);
+        const forceExit = setTimeout(() => {
+          this.logger.error(`Shutdown after ${sig} did not finish within ${graceMs} ms; forcing exit`);
+          process.exit(1);
+        }, graceMs);
+        forceExit.unref();
+        this.close(sig).then(
+          () => clearTimeout(forceExit),
+          (err) => {
+            clearTimeout(forceExit);
+            this.logger.error(`Error during shutdown after ${sig}`, { err });
+            process.exitCode = 1;
+          },
+        );
       };
       process.once(/** @type {any} */ (sig), listener);
       this._signalHandlers.push({ signal: sig, listener });

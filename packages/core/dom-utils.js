@@ -62,11 +62,27 @@ export const ATTR_ALIASES = new Map([
   ['formNoValidate', 'formnovalidate'],
   ['srcSet', 'srcset'],
   ['fillRule', 'fill-rule'],
+  ['fillOpacity', 'fill-opacity'],
+  ['clipPath', 'clip-path'],
+  ['clipRule', 'clip-rule'],
   ['strokeWidth', 'stroke-width'],
+  ['strokeOpacity', 'stroke-opacity'],
   ['strokeLinecap', 'stroke-linecap'],
   ['strokeLinejoin', 'stroke-linejoin'],
+  ['strokeMiterlimit', 'stroke-miterlimit'],
   ['strokeDasharray', 'stroke-dasharray'],
   ['strokeDashoffset', 'stroke-dashoffset'],
+  ['stopColor', 'stop-color'],
+  ['stopOpacity', 'stop-opacity'],
+  ['textAnchor', 'text-anchor'],
+  ['dominantBaseline', 'dominant-baseline'],
+  ['pointerEvents', 'pointer-events'],
+  ['vectorEffect', 'vector-effect'],
+  ['shapeRendering', 'shape-rendering'],
+  ['paintOrder', 'paint-order'],
+  ['floodColor', 'flood-color'],
+  ['floodOpacity', 'flood-opacity'],
+  ['colorInterpolationFilters', 'color-interpolation-filters'],
   ['xlinkHref', 'xlink:href'],
 ]);
 
@@ -398,6 +414,20 @@ export function removeDomAttr(el, attrName) {
 }
 
 /**
+ * Determine whether a DOM container element renders its direct children in the SVG namespace.
+ * `<foreignObject>` itself lives in `SVG_NS` but switches its descendants back to HTML.
+ * @param {any} el
+ * @returns {boolean}
+ */
+export function isSvgContainer(el) {
+  if (!el || typeof el !== 'object') return false;
+  return (
+    String(el.namespaceURI || '') === SVG_NS &&
+    String(el.localName || el.tagName || '').toLowerCase() !== 'foreignobject'
+  );
+}
+
+/**
  * Create a DOM element in the right namespace (HTML or SVG).
  * @param {any} doc
  * @param {string} tag
@@ -433,15 +463,34 @@ export function resolvePortalTarget(target, doc) {
 
 /**
  * Attach or clear a DOM ref (object `{ current }` or callback function).
+ * Returns any cleanup function produced by a callback ref when attaching.
  * @param {any} ref
  * @param {any} value
+ * @returns {(() => void) | undefined}
  */
 export function applyRef(ref, value) {
-  if (!ref) return;
+  if (!ref) return undefined;
   if (typeof ref === 'function') {
-    ref(value);
-  } else if (typeof ref === 'object' && 'current' in ref) {
+    const res = ref(value);
+    return typeof res === 'function' ? res : undefined;
+  }
+  if (typeof ref === 'object' && 'current' in ref) {
     ref.current = value;
+  }
+  return undefined;
+}
+
+/**
+ * Detach a previously applied ref: invokes its per-instance cleanup function if one was
+ * returned on attach (React 19 / Preact ref cleanup semantics), otherwise calls `applyRef(ref, null)`.
+ * @param {any} ref
+ * @param {(() => void) | null | undefined} cleanup
+ */
+export function detachRef(ref, cleanup) {
+  if (typeof cleanup === 'function') {
+    cleanup();
+  } else if (ref) {
+    applyRef(ref, null);
   }
 }
 
@@ -1078,6 +1127,10 @@ export function setSingleProp(el, tagLower, rawName, nextVal, prevVal) {
       }
       return;
     }
+    if (tagLower === 'select' && Array.isArray(nextVal)) {
+      // Multi-select array values are synced against child <option> elements in `syncSelectValue()`
+      return;
+    }
     const strVal = nextVal == null ? '' : String(nextVal);
     if (tagLower === 'option') {
       el.value = strVal;
@@ -1169,30 +1222,58 @@ export function patchProps(el, tagLower, prevProps, nextProps) {
       setSingleProp(el, tagLower, key, undefined, prevProps[key]);
     }
   }
+  /** @type {Array<[string, unknown, unknown]> | null} */
+  let deferredInputProps = null;
   for (const key in nextProps) {
     if (!hasOwn.call(nextProps, key)) continue;
     if (isForbiddenProp(key)) continue;
     const nextVal = nextProps[key];
-    const prevVal = key.toLowerCase() === 'style'
+    const keyLower = key.toLowerCase();
+    const prevVal = keyLower === 'style'
       ? (hasOwn.call(prevProps, key) ? prevProps[key] : (hasPrevStyle ? prevStyleVal : undefined))
       : (hasOwn.call(prevProps, key) ? prevProps[key] : undefined);
     const isControlledSync =
       (key === 'value' && nextVal !== undefined && (tagLower === 'input' || tagLower === 'textarea' || tagLower === 'select')) ||
       (key === 'checked' && nextVal !== undefined);
     if (nextVal !== prevVal || isControlledSync) {
+      // Apply `<input>` `value`/`checked` after `type`/`min`/`max`/`step` so range/number inputs never clamp prematurely
+      if (tagLower === 'input' && (keyLower === 'value' || keyLower === 'checked')) {
+        if (!deferredInputProps) deferredInputProps = [];
+        deferredInputProps.push([key, nextVal, prevVal]);
+        continue;
+      }
+      setSingleProp(el, tagLower, key, nextVal, prevVal);
+    }
+  }
+  if (deferredInputProps) {
+    for (let i = 0; i < deferredInputProps.length; i++) {
+      const [key, nextVal, prevVal] = deferredInputProps[i];
       setSingleProp(el, tagLower, key, nextVal, prevVal);
     }
   }
 }
 
 /**
- * Sync `<select>` value after its `<option>` children are mounted or updated.
+ * Sync `<select>` value (single or `<select multiple value={[...]}>`) after its `<option>`
+ * children are mounted or updated.
  * @param {any} el
  * @param {Record<string, any>} props
  */
 export function syncSelectValue(el, props) {
   if (!('value' in props) || props.value === undefined) return;
-  const strVal = props.value == null ? '' : String(props.value);
+  const val = props.value;
+  if (Array.isArray(val)) {
+    const selectedSet = new Set(val.map((v) => String(v)));
+    const options = typeof el.querySelectorAll === 'function' ? el.querySelectorAll('option') : [];
+    for (let i = 0; i < options.length; i++) {
+      const opt = options[i];
+      const hasAttr = typeof opt.hasAttribute === 'function' && opt.hasAttribute('value');
+      const optVal = hasAttr ? opt.getAttribute('value') : (opt.textContent ?? opt.value ?? '');
+      opt.selected = selectedSet.has(String(optVal));
+    }
+    return;
+  }
+  const strVal = val == null ? '' : String(val);
   if (el.value !== strVal) {
     el.value = strVal;
   }

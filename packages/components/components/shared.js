@@ -269,6 +269,25 @@ export function collectElements(root, predicate, out = []) {
   return out;
 }
 
+/**
+ * Scroll the keyboard-active option of an open listbox into view. Arrow/Home/End navigation
+ * moved the highlight past the visible part of a long list without scrolling it.
+ * @param {any} root
+ * @param {string} [activeClass='nc-select-option-active']
+ */
+export function scrollActiveOptionIntoView(root, activeClass = 'nc-select-option-active') {
+  const active = collectElements(root, (el) =>
+    String(el.className || '').split(/\s+/).includes(activeClass),
+  )[0];
+  if (active && typeof active.scrollIntoView === 'function') {
+    try {
+      active.scrollIntoView({ block: 'nearest' });
+    } catch {
+      // Older engines without options support: skip rather than jump the page.
+    }
+  }
+}
+
 export const FieldContext = createContext(/** @type {any} */ (null));
 
 /**

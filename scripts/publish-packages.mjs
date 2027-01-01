@@ -454,6 +454,30 @@ export function bumpWorkspaceVersions(newVersion, { rootDir = DEFAULT_ROOT_DIR, 
     }
   }
 
+  // Keep the runtime `VERSION` constant (`@nulweld/web`, reported by the official plugins) in lockstep.
+  const coreVersionPath = path.join(resolvedRoot, 'packages', 'core', 'version.js');
+  const coreVersionStat = lstatIfExists(coreVersionPath);
+  if (coreVersionStat) {
+    for (const ancestor of [path.join(resolvedRoot, 'packages'), path.join(resolvedRoot, 'packages', 'core')]) {
+      if (lstatIfExists(ancestor)?.isSymbolicLink()) {
+        throw new Error(`Refusing to update the core version file through symlinked path: ${ancestor}`);
+      }
+    }
+    if (coreVersionStat.isSymbolicLink() || !coreVersionStat.isFile()) {
+      throw new Error(`Refusing to update symlinked or non-regular core version file: ${coreVersionPath}`);
+    }
+    const currentSource = fs.readFileSync(coreVersionPath, 'utf8');
+    const versionLineRe = /^export const VERSION = '[^']*';$/m;
+    if (!versionLineRe.test(currentSource)) {
+      throw new Error(`Cannot find "export const VERSION = '...';" in ${coreVersionPath}.`);
+    }
+    plannedWrites.push({
+      filePath: coreVersionPath,
+      relPath: path.relative(resolvedRoot, coreVersionPath).split(path.sep).join('/'),
+      content: currentSource.replace(versionLineRe, `export const VERSION = '${version}';`),
+    });
+  }
+
   for (const parent of ['packages', 'npm']) {
     const parentDir = path.join(resolvedRoot, parent);
     if (!fs.existsSync(parentDir) || !fs.statSync(parentDir).isDirectory()) continue;

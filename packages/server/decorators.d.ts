@@ -304,6 +304,17 @@ export declare function UseFilters(...filters: any[]): ClassOrMethodDecorator;
 /** Opt this route in to raw body capture: `ctx.rawBody` (Buffer) for HMAC verification. */
 export declare function RawBodyCapture(options?: { maxBytes?: number }): ClassOrMethodDecorator;
 export declare function SetMetadata(key: string, value: any): ClassOrMethodDecorator;
+/**
+ * Build a custom route parameter decorator (NestJS `createParamDecorator`): `factory(data, ctx)`
+ * returns the injected value (may be async); pipes passed after `data` run on it.
+ */
+export declare function createParamDecorator<TData = any, TResult = any>(
+  factory: (data: TData, ctx: any) => TResult | Promise<TResult>,
+): (data?: TData, ...pipes: any[]) => ParameterDecorator;
+/** Answer with a redirect (default 302). The handler may return `{ url, statusCode }` to override. */
+export declare function Redirect(url?: string, status?: number): MethodDecorator;
+/** Compose several class/method decorators into one. */
+export declare function applyDecorators(...decorators: Array<ClassDecorator | MethodDecorator | PropertyDecorator>): ClassDecorator & MethodDecorator & PropertyDecorator;
 
 export declare function Public(): PublicDecorator;
 export declare function Public(target: any, propertyKey?: string | symbol, descriptor?: PropertyDescriptor): void;

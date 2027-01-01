@@ -1,10 +1,12 @@
 // @ts-check
-import { signal, effect, h, createToken, inject, HEAD_TOKEN } from '../core/index.js';
+import { signal, effect, h, createToken, inject, HEAD_TOKEN, VERSION } from '../core/index.js';
 
 export const ROUTER_TOKEN = createToken('@nulweld/router');
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/g;
+const DANGEROUS_SCHEME_RE = /^(?:javascript|vbscript|data):/i;
+const PERCENT_RUN_RE = /(?:%[0-9A-Fa-f]{2})+/g;
 
 /**
  * Resolve `.` and `..` dot-segments using a root-clamped segment stack.
@@ -66,14 +68,25 @@ function splitSegments(str) {
 }
 
 /**
+ * Decode a single URL path segment without crashing on malformed `%` sequences.
+ * When a segment contains a literal `%` alongside valid percent-encoded bytes
+ * (e.g. `2%%200%20g`), decodes valid UTF-8 percent-encoded runs while preserving
+ * stray or malformed `%` sequences intact.
  * @param {string} seg
  * @returns {string}
  */
 function decodeSegment(seg) {
+  if (!seg.includes('%')) return seg;
   try {
     return decodeURIComponent(seg);
   } catch {
-    return seg;
+    return seg.replace(PERCENT_RUN_RE, (run) => {
+      try {
+        return decodeURIComponent(run);
+      } catch {
+        return run;
+      }
+    });
   }
 }
 
@@ -111,7 +124,11 @@ function parseQuery(search) {
  * @param {string} base
  */
 function parseLocation(input, base) {
-  let raw = String(input ?? '/').replace(CONTROL_CHARS_RE, '');
+  let raw = String(input ?? '/').replace(CONTROL_CHARS_RE, '').trimStart();
+  // Block executable/dangerous schemes even when obfuscated with whitespace/control chars
+  if (DANGEROUS_SCHEME_RE.test(raw.replace(/\s+/g, ''))) {
+    raw = '/';
+  }
   // Strip origin if a full http(s) URL is passed
   if (/^https?:\/\//i.test(raw)) {
     try {
@@ -189,6 +206,21 @@ function compileRoutes(routes, parentPath = '', parentChain = [], out = []) {
 }
 
 /**
+ * Compare a static pattern segment with a path segment after percent-decoding both, so a route
+ * declared as `/über` or `/my page` still matches the encoded `location.pathname` the browser
+ * reports on a direct load, reload or popstate. A decoded `/` never matches: it is not one segment.
+ * @param {string} patternSeg
+ * @param {string} pathSeg
+ * @returns {boolean}
+ */
+function staticSegmentEquals(patternSeg, pathSeg) {
+  if (!pathSeg.includes('%') && !patternSeg.includes('%')) return false;
+  const decodedPath = decodeSegment(pathSeg);
+  if (decodedPath.includes('/')) return false;
+  return decodedPath === decodeSegment(patternSeg);
+}
+
+/**
  * Match compiled pattern segments against concrete path segments.
  * @param {string[]} patternSegs
  * @param {string[]} pathSegs
@@ -219,7 +251,7 @@ function matchSegments(patternSegs, pathSegs) {
       if (!FORBIDDEN_KEYS.has(name)) {
         params[name] = decodeSegment(pathSegs[i]);
       }
-    } else if (seg !== pathSegs[i]) {
+    } else if (seg !== pathSegs[i] && !staticSegmentEquals(seg, pathSegs[i])) {
       return null;
     }
   }
@@ -1021,6 +1053,7 @@ export function createRouter({
                   fromPopstate: false,
                   redirectDepth: redirectDepth + 1,
                   isInitial,
+                  targetMemoryIndex,
                   _rootPendingNav: initialPendingNav,
                 });
               }
@@ -1043,6 +1076,7 @@ export function createRouter({
             fromPopstate: false,
             redirectDepth: redirectDepth + 1,
             isInitial,
+            targetMemoryIndex,
             _rootPendingNav: initialPendingNav,
           });
         }
@@ -1118,7 +1152,7 @@ export function createRouter({
 
   const router = {
     name: '@nulweld/router',
-    version: '0.1.0',
+    version: VERSION,
     routes,
     base: normalizedBase,
     mode,

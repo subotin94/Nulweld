@@ -303,3 +303,17 @@ npm run audit
 ```
 
 It fails with a non-zero exit code if any `package.json` declares external `dependencies`/`devDependencies`/`optionalDependencies`/`bundledDependencies` or install scripts, if any `node_modules/` directory or lockfile exists, if any browser-only package/client imports a `node:*` built-in, or if any external CDN URL or unmapped bare module specifier is imported anywhere in the repository.
+
+---
+
+## Production Readiness & Security
+
+While all 12 `@nulweld/*` framework packages ship with **0 external dependencies**, applications built on Nulweld are standard Node.js 24 ESM and can freely install any npm SDK (`stripe`, `@aws-sdk/client-s3`, `ioredis`, `pg`, `mysql2`, `@opentelemetry/api`, etc.).
+
+- [**Security Policy (`SECURITY.md`)**](SECURITY.md) — Supported versions (`0.2.x`), private vulnerability reporting & SLAs, built-in security defenses, and how to run the 38-probe adversarial pentest regression suite (`tests/server/pentest.test.mjs`).
+- [**Production Readiness Guide**](docs/production-readiness.md) — Hardening checklist (`securityHeaders`, `cors`, `ThrottleGuard`, `bodyOptions`, `AuthModule`, fail-closed `NODE_ENV=production`), horizontal scaling, `HealthModule` & `MetricsModule` (`/metrics`), OpenTelemetry tracing, graceful shutdown, and database resilience.
+- [**Production Recipes (`docs/recipes/`)**](docs/recipes/production-integrations.md):
+  - [Driver Escape Hatch (`pg` & `mysql2`)](docs/recipes/driver-escape-hatch-pg-mysql2.md) — 10-line drop-in guides for `adaptPgPool` and `adaptMysql2Pool`.
+  - [Horizontal Scaling with Redis](docs/recipes/horizontal-scaling-redis.md) — Atomic `ioredis` `RateLimitStore` + multi-replica WebSocket Pub/Sub fanout.
+  - [Production Integrations](docs/recipes/production-integrations.md) — Stripe webhook HMAC (`@RawBodyCapture()`), S3/R2 streaming uploads, OIDC / Entra ID `RS256` JWKS auth, and OpenTelemetry tracing.
+  - [Dockerfile](docs/recipes/Dockerfile), [docker-compose.prod.yml](docs/recipes/docker-compose.prod.yml), and [k8s-deployment.yaml](docs/recipes/k8s-deployment.yaml) — Minimal non-root Node 24 container, MySQL 8 production Compose stack, and Kubernetes rolling deployment + pre-deploy migration Job.

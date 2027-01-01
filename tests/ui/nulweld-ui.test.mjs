@@ -50,6 +50,7 @@ import {
 } from '../../packages/components/index.js';
 
 import { createMockDOM, withMockDOM } from './_mock-dom.mjs';
+import { VERSION as FRAMEWORK_VERSION } from '../../packages/core/index.js';
 
 // ---------------------------------------------------------------------------
 // 1. SSR Rendering Tests for All 15 Nulweld UI Components
@@ -265,7 +266,7 @@ test('nulweldComponents plugin: metadata, default & custom stylesHref, DI provis
   assert.strictEqual(nulweldUI, nulweldComponents, 'Deprecated nulweldUI alias must remain strictly equal to nulweldComponents');
   const plugin = nulweldComponents();
   assert.equal(plugin.name, '@nulweld/components');
-  assert.equal(plugin.version, '0.1.0');
+  assert.equal(plugin.version, FRAMEWORK_VERSION);
   assert.deepEqual(plugin.styles, ['/packages/styles/nulweld-styles.css']);
 
   const noCssPlugin = nulweldComponents({ stylesHref: null });

@@ -60,8 +60,10 @@ export function resolveRetryOptions(retry) {
   const o = typeof retry === 'number' ? { retries: retry } : retry === true ? {} : retry;
   const retries = Math.min(MAX_TRANSACTION_RETRIES, Math.max(0, Math.trunc(Number(o.retries ?? MAX_TRANSACTION_RETRIES))));
   if (!retries) return null;
-  const baseDelayMs = Math.max(0, Number(o.baseDelayMs ?? 25));
-  const maxDelayMs = Math.max(baseDelayMs, Number(o.maxDelayMs ?? 500));
+  const rawBase = Number(o.baseDelayMs ?? 25);
+  const baseDelayMs = Number.isFinite(rawBase) ? Math.max(0, rawBase) : 25;
+  const rawMax = Number(o.maxDelayMs ?? 500);
+  const maxDelayMs = Number.isFinite(rawMax) ? Math.max(baseDelayMs, rawMax) : Math.max(baseDelayMs, 500);
   return { retries, baseDelayMs, maxDelayMs };
 }
 

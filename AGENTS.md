@@ -74,7 +74,7 @@ node packages/cli/nulweld.mjs show projects [--affected] [--type app|lib]
 node packages/cli/nulweld.mjs reset                            # Clear .nulweld/cache
 node packages/cli/nulweld.mjs dev [project[:port]...] [--all] [--api <entry>] [--ssr] [--port 4200] [--api-port 3000] [--verbose]
 node packages/cli/nulweld.mjs server <project|entry> [--watch] [--port 3000] [--decorators]
-node packages/cli/nulweld.mjs build <project|dir> [--out dist] [--api <entry>]
+node packages/cli/nulweld.mjs build <project|dir> [--out dist] [--api <entry>] [--external <spec,...>]
 node packages/cli/nulweld.mjs db:generate <name> [--config <file>] [--from-db]
 node packages/cli/nulweld.mjs db:migrate|db:revert|db:status|db:seed [--config <file>]
 npm test                                                       # Run all root + collocated tests (node --test)

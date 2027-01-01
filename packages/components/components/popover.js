@@ -185,7 +185,7 @@ export class NcPopover extends Component {
         }
       };
       const onKeyDown = (/** @type {any} */ e) => {
-        if (e.key === 'Escape') {
+        if (e.key === 'Escape' && !e.defaultPrevented) {
           this._handleEscape(e);
         }
       };
@@ -285,7 +285,7 @@ export class NcPopover extends Component {
 
     const handleHostKeyDown = (/** @type {any} */ ev) => {
       if (typeof userOnKeyDown === 'function') userOnKeyDown(ev);
-      if (isOpen && ev?.key === 'Escape' && (this.props || {}).closeOnEscape !== false) {
+      if (isOpen && ev?.key === 'Escape' && !ev.defaultPrevented && (this.props || {}).closeOnEscape !== false) {
         this._handleEscape(ev);
       }
     };

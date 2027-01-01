@@ -1,4 +1,5 @@
 // @ts-check
+import { types } from 'node:util';
 import {
   ENTITY_META,
   COLUMNS_META,
@@ -1277,6 +1278,117 @@ export function getRepositoryToken(entity, dataSourceName = 'default') {
 }
 
 /**
+ * JSON.stringify replacer that rejects prototype-pollution keys (`__proto__`,
+ * `constructor`, `prototype`) on both raw objects and values returned by custom `.toJSON()`.
+ * @param {string} key
+ * @param {unknown} value
+ */
+function safeJsonStringifyReplacer(key, value) {
+  if (key !== '') {
+    assertSafeKey(key);
+  }
+  if (value && typeof value === 'object' && Object.hasOwn(value, '__proto__')) {
+    assertSafeKey('__proto__');
+  }
+  return value;
+}
+
+/**
+ * JSON.parse reviver that strips prototype-pollution keys from hydrated JSON columns.
+ * @param {string} key
+ * @param {unknown} value
+ */
+function safeJsonReviver(key, value) {
+  if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+    return undefined;
+  }
+  return value;
+}
+
+/**
+ * Checks whether a decoded JSON value contains any own prototype-pollution key
+ * (`__proto__`, `constructor`, `prototype`) anywhere in its object/array graph.
+ * Zero-allocation fast path for clean payloads.
+ * @param {unknown} value
+ * @param {WeakSet<object>} [visited]
+ * @returns {boolean}
+ */
+function hasForbiddenJsonKey(value, visited = new WeakSet()) {
+  if (!value || typeof value !== 'object') return false;
+  if (types.isDate(value) || Buffer.isBuffer(value) || ArrayBuffer.isView(value)) return false;
+  if (visited.has(value)) return false;
+  visited.add(value);
+
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      if (hasForbiddenJsonKey(value[i], visited)) return true;
+    }
+    return false;
+  }
+
+  if (
+    Object.hasOwn(value, '__proto__') ||
+    Object.hasOwn(value, 'constructor') ||
+    Object.hasOwn(value, 'prototype')
+  ) {
+    return true;
+  }
+
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i += 1) {
+    if (hasForbiddenJsonKey(/** @type {any} */ (value)[keys[i]], visited)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Deep-clones a decoded JSON object/array graph stripping own `__proto__`, `constructor`,
+ * and `prototype` keys while preserving shared DAG references and cycles safely.
+ * @param {unknown} value
+ * @param {WeakMap<object, unknown>} [clones]
+ * @returns {unknown}
+ */
+function cloneSanitizedJsonValue(value, clones = new WeakMap()) {
+  if (!value || typeof value !== 'object') return value;
+  if (types.isDate(value) || Buffer.isBuffer(value) || ArrayBuffer.isView(value)) return value;
+  if (clones.has(value)) return clones.get(value);
+
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    clones.set(value, out);
+    for (let i = 0; i < value.length; i += 1) {
+      out[i] = cloneSanitizedJsonValue(value[i], clones);
+    }
+    return out;
+  }
+
+  /** @type {Record<string, unknown>} */
+  const clean = {};
+  clones.set(value, clean);
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    clean[k] = cloneSanitizedJsonValue(/** @type {any} */ (value)[k], clones);
+  }
+  return clean;
+}
+
+/**
+ * Recursively strips own prototype-pollution keys (`__proto__`, `constructor`, `prototype`)
+ * from pre-decoded JSON objects/arrays returned by native PG/MySQL wire drivers.
+ * Returns the original value untouched when no forbidden keys exist (zero-copy fast path).
+ * @param {unknown} value
+ * @returns {unknown}
+ */
+function sanitizeDecodedJsonValue(value) {
+  if (!hasForbiddenJsonKey(value)) return value;
+  return cloneSanitizedJsonValue(value);
+}
+
+/**
  * Serializes a JS property value for SQL binding according to column metadata and dialect.
  * @param {any} colDef
  * @param {unknown} value
@@ -1288,7 +1400,7 @@ export function serializeColumnValue(colDef, value, dialect) {
     case 'boolean':
       return dialect.name === 'postgres' ? Boolean(value) : value ? 1 : 0;
     case 'json': {
-      const encoded = JSON.stringify(value);
+      const encoded = JSON.stringify(value, safeJsonStringifyReplacer);
       if (encoded === undefined) {
         throw new TypeError(`Cannot serialize non-JSON value for json column "${colDef.propertyName ?? colDef.columnName ?? 'json'}"`);
       }
@@ -1298,8 +1410,10 @@ export function serializeColumnValue(colDef, value, dialect) {
     case 'datetime':
     case 'timestamp':
       if (dialect.name === 'mysql') {
-        const dt = value instanceof Date ? value : fromIsoTimestamp(value);
-        if (dt && !Number.isNaN(dt.getTime())) {
+        const dt = types.isDate(value)
+          ? (value instanceof Date ? value : new Date(Date.prototype.getTime.call(value)))
+          : fromIsoTimestamp(value);
+        if (dt && !Number.isNaN(Date.prototype.getTime.call(dt))) {
           return dt;
         }
       }
@@ -1352,6 +1466,9 @@ export function serializeColumnValue(colDef, value, dialect) {
     }
     case 'blob':
       if (Buffer.isBuffer(value) || value instanceof Uint8Array) return value;
+      if (ArrayBuffer.isView(value)) {
+        return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      }
       if (typeof value === 'string') return Buffer.from(value);
       return value;
     default:
@@ -1409,19 +1526,21 @@ export function hydrateColumnValue(colDef, rawValue, opts = {}) {
     case 'json':
       if (typeof rawValue === 'string' && !opts.skipJsonParse) {
         try {
-          return JSON.parse(rawValue);
+          return JSON.parse(rawValue, safeJsonReviver);
         } catch {
           return rawValue;
         }
       }
-      return rawValue;
+      return sanitizeDecodedJsonValue(rawValue);
     case 'date':
     case 'datetime':
     case 'timestamp':
       return fromIsoTimestamp(rawValue);
     case 'blob':
       if (Buffer.isBuffer(rawValue)) return rawValue;
-      if (rawValue instanceof Uint8Array) return Buffer.from(rawValue);
+      if (ArrayBuffer.isView(rawValue)) {
+        return Buffer.from(new Uint8Array(rawValue.buffer, rawValue.byteOffset, rawValue.byteLength));
+      }
       return rawValue;
     default:
       return rawValue;
@@ -1445,8 +1564,8 @@ export function cloneColumnDefault(val) {
   if (Array.isArray(val)) {
     return /** @type {any} */ (val.map((item) => cloneColumnDefault(item)));
   }
-  if (val instanceof Date) {
-    return /** @type {any} */ (new Date(val.getTime()));
+  if (types.isDate(val)) {
+    return /** @type {any} */ (new Date(Date.prototype.getTime.call(val)));
   }
   return /** @type {any} */ ({ ...val });
 }
@@ -1502,6 +1621,8 @@ export function hydrateEntityRow(meta, row, prefix = '', opts = {}) {
       const val = hydrateColumnValue(colDef, row[colDef.propertyName], { skipJsonParse });
       if (val !== null) hasAnyValue = true;
       target[colDef.propertyName] = val;
+    } else if (meta.target && colDef.select === false) {
+      delete target[colDef.propertyName];
     }
   }
   if (prefix && !hasAnyValue && !opts.allowAllNull) return null;

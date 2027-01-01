@@ -14,6 +14,45 @@ function isClientSubdir(relPath) {
   return /^packages\/[^/]+\/client\//.test(relPath);
 }
 
+/**
+ * Linear-time `*`-wildcard tag matcher (supporting `'*'`, exact tags, and glob tags like `'scope:*'`).
+ * Zero dynamic RegExp construction (ReDoS-free).
+ */
+function matchesBoundaryTag(pattern, tag) {
+  if (typeof pattern !== 'string' || typeof tag !== 'string') return false;
+  if (pattern === '*') return true;
+  if (!pattern.includes('*')) return pattern === tag;
+  const parts = pattern.split('*');
+  let pos = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (i === 0) {
+      if (!tag.startsWith(part)) return false;
+      pos = part.length;
+    } else if (i === parts.length - 1) {
+      if (part.length > 0) {
+        return tag.length - pos >= part.length && tag.endsWith(part);
+      }
+      return true;
+    } else if (part.length > 0) {
+      const idx = tag.indexOf(part, pos);
+      if (idx === -1) return false;
+      pos = idx + part.length;
+    }
+  }
+  return true;
+}
+
+function tagSetMatchesPattern(tagSet, pattern) {
+  if (typeof pattern !== 'string') return false;
+  if (pattern === '*') return true;
+  if (!pattern.includes('*')) return tagSet.has(pattern);
+  for (const tag of tagSet) {
+    if (matchesBoundaryTag(pattern, tag)) return true;
+  }
+  return false;
+}
+
 function matchesDeclaredSsrEntry(sourceProj, targetProj, resolvedPath) {
   if (!sourceProj?.ssr || !targetProj) return false;
   if (sourceProj.runtime !== 'node' || targetProj.runtime !== 'browser') return false;
@@ -194,14 +233,14 @@ export function checkWorkspaceBoundaries(workspace, { graph = null, projects = n
 
     for (const rule of rules) {
       if (!rule || typeof rule.sourceTag !== 'string') continue;
-      if (rule.sourceTag !== '*' && !sourceTags.has(rule.sourceTag)) continue;
+      if (!tagSetMatchesPattern(sourceTags, rule.sourceTag)) continue;
 
       // Type-only imports may still reference shared types, but runtime rules only apply to runtime imports
       const isRuntimeRule = rule.sourceTag.startsWith('runtime:');
       if (isRuntimeRule && edge.typeOnly) continue;
 
       if (Array.isArray(rule.notDependOnLibsWithTags) && rule.notDependOnLibsWithTags.length > 0) {
-        const forbiddenHit = rule.notDependOnLibsWithTags.find((t) => targetTags.has(t));
+        const forbiddenHit = rule.notDependOnLibsWithTags.find((t) => tagSetMatchesPattern(targetTags, t));
         if (forbiddenHit) {
           violations.push({
             type: 'boundary_tag_constraint',
@@ -217,7 +256,7 @@ export function checkWorkspaceBoundaries(workspace, { graph = null, projects = n
       }
 
       if (Array.isArray(rule.onlyDependOnLibsWithTags) && rule.onlyDependOnLibsWithTags.length > 0) {
-        const allowedHit = rule.onlyDependOnLibsWithTags.some((t) => targetTags.has(t));
+        const allowedHit = rule.onlyDependOnLibsWithTags.some((t) => tagSetMatchesPattern(targetTags, t));
         if (!allowedHit) {
           violations.push({
             type: 'boundary_tag_constraint',

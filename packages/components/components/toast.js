@@ -15,6 +15,22 @@ const TOAST_STATUS_ICONS = {
   info: 'info',
 };
 
+/** @type {WeakMap<object, { hovered: boolean, focused: boolean }>} */
+const toastInteractionState = new WeakMap();
+
+/**
+ * @param {object} toast
+ * @returns {{ hovered: boolean, focused: boolean }}
+ */
+function getInteractionState(toast) {
+  let state = toastInteractionState.get(toast);
+  if (!state) {
+    state = { hovered: false, focused: false };
+    toastInteractionState.set(toast, state);
+  }
+  return state;
+}
+
 /**
  * Nulweld `<nc-toast-container>` + `<nc-toast>` wired to `TOAST_TOKEN`.
  *
@@ -39,6 +55,14 @@ export function NcToastHost(props = {}) {
     },
     ...(activeToasts || []).map((toast) => {
       const iconName = TOAST_STATUS_ICONS[toast.status] || TOAST_STATUS_ICONS.info;
+      const interaction = getInteractionState(toast);
+      const syncPauseState = () => {
+        if (interaction.hovered || interaction.focused) {
+          if (typeof service.pause === 'function') service.pause(toast.id);
+        } else {
+          if (typeof service.resume === 'function') service.resume(toast.id);
+        }
+      };
       return h(
         'nc-toast',
         { key: toast.id, class: 'nc-toast-wrapper' },
@@ -47,6 +71,27 @@ export function NcToastHost(props = {}) {
           {
             class: cx('nc-toast', `nc-toast-${toast.status}`),
             role: toast.status === 'danger' ? 'alert' : 'status',
+            onMouseEnter: () => {
+              interaction.hovered = true;
+              syncPauseState();
+            },
+            onMouseLeave: () => {
+              interaction.hovered = false;
+              syncPauseState();
+            },
+            onFocusIn: () => {
+              interaction.focused = true;
+              syncPauseState();
+            },
+            onFocusOut: (/** @type {any} */ e) => {
+              const hostEl = e?.currentTarget;
+              const nextTarget = e?.relatedTarget;
+              if (hostEl && nextTarget && typeof hostEl.contains === 'function' && hostEl.contains(nextTarget)) {
+                return;
+              }
+              interaction.focused = false;
+              syncPauseState();
+            },
           },
           h('span', { class: 'nc-toast-accent', 'aria-hidden': 'true' }),
           renderInlineIcon(iconName, 'nc-toast-icon'),

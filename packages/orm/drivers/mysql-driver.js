@@ -2,6 +2,7 @@
 import net from 'node:net';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
+import { types } from 'node:util';
 import { Buffer } from 'node:buffer';
 import { EventEmitter } from 'node:events';
 import { MysqlDialect } from '../dialects/mysql-dialect.js';
@@ -46,6 +47,7 @@ const MYSQL_TYPE_DATE = 0x0a;
 const MYSQL_TYPE_TIME = 0x0b;
 const MYSQL_TYPE_DATETIME = 0x0c;
 const MYSQL_TYPE_YEAR = 0x0d;
+const MYSQL_TYPE_NEWDATE = 0x0e;
 const MYSQL_TYPE_VARCHAR = 0x0f;
 const MYSQL_TYPE_BIT = 0x10;
 const MYSQL_TYPE_JSON = 0xf5;
@@ -58,6 +60,7 @@ const MYSQL_TYPE_LONG_BLOB = 0xfb;
 const MYSQL_TYPE_BLOB = 0xfc;
 const MYSQL_TYPE_VAR_STRING = 0xfd;
 const MYSQL_TYPE_STRING = 0xfe;
+const MYSQL_TYPE_GEOMETRY = 0xff;
 
 const FIELD_FLAG_UNSIGNED = 0x0020;
 const CHARSET_BINARY = 63;
@@ -66,19 +69,34 @@ const MAX_ACCUMULATED_PACKET_BYTES = 256 * 1024 * 1024; // 256 MiB DoS bound
 const MAX_READY_PACKETS = 65_536;
 const MAX_RESULT_SETS = 1_024;
 const MAX_RESULT_COLUMNS = 65_535;
+const DEFAULT_MAX_CACHED_STATEMENTS = 128;
+const MAX_CACHED_STATEMENTS_LIMIT = 16_384;
+const MAX_CACHED_STMT_SQL_LENGTH = 65_536;
+const MAX_CACHED_COLDEF_COLUMNS = 128;
+const MAX_CACHED_COLDEF_BYTES = 16_384;
+
+const COM_PING_FRAME = Buffer.from([1, 0, 0, 0, COM_PING]);
+const COM_QUIT_FRAME = Buffer.from([1, 0, 0, 0, COM_QUIT]);
+const EMPTY_BUFFER = Buffer.alloc(0);
 
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const TWO_POW_32 = 4294967296;
 
 /** @type {Record<string, number>} */
 const CHARSET_MAP = {
   utf8mb4: 45, // utf8mb4_general_ci (universal across MySQL 5.7/8.x/MariaDB)
   utf8mb4_general_ci: 45,
+  utf8mb4_bin: 46,
   utf8mb4_unicode_ci: 224,
+  utf8mb4_unicode_520_ci: 246,
   utf8mb4_0900_ai_ci: 255,
   utf8: 33,
   utf8mb3: 33,
   latin1: 8,
+  latin1_swedish_ci: 8,
+  ascii: 11,
+  ascii_general_ci: 11,
   binary: 63,
 };
 
@@ -87,25 +105,24 @@ const ERRNO_CODES = {
   1044: 'ER_DBACCESS_DENIED_ERROR',
   1045: 'ER_ACCESS_DENIED_ERROR',
   1049: 'ER_BAD_DB_ERROR',
+  1053: 'ER_SERVER_SHUTDOWN',
   1054: 'ER_BAD_FIELD_ERROR',
   1062: 'ER_DUP_ENTRY',
   1064: 'ER_PARSE_ERROR',
   1146: 'ER_NO_SUCH_TABLE',
   1205: 'ER_LOCK_WAIT_TIMEOUT',
   1213: 'ER_LOCK_DEADLOCK',
+  1243: 'ER_UNKNOWN_STMT_HANDLER',
   1364: 'ER_NO_DEFAULT_FOR_FIELD',
   1451: 'ER_ROW_IS_REFERENCED_2',
   1452: 'ER_NO_REFERENCED_ROW_2',
+  1461: 'ER_MAX_PREPARED_STMT_COUNT_REACHED',
+  1615: 'ER_NEED_REPREPARE',
+  1927: 'ER_CONNECTION_KILLED',
+  4031: 'ER_CLIENT_INTERACTION_TIMEOUT',
 };
 
 import { normalizeTransactionOptions } from '../tx-options.js';
-
-const ALLOWED_ISOLATION_LEVELS = new Set([
-  'READ UNCOMMITTED',
-  'READ COMMITTED',
-  'REPEATABLE READ',
-  'SERIALIZABLE',
-]);
 
 /**
  * Rich MySQL wire-protocol error parsed from `ERR_Packet` (`0xff`).
@@ -175,6 +192,7 @@ export class MysqlError extends Error {
  * @property {number} acquireTimeoutMs
  * @property {number} connectTimeoutMs
  * @property {boolean} keepAlive
+ * @property {number} maxCachedStatements
  */
 
 /**
@@ -313,6 +331,11 @@ export function parseMysqlConnectionString(uri) {
     out.timezone = normalizeMysqlTimezone(tz);
   }
 
+  const socketPath = url.searchParams.get('socketPath');
+  if (socketPath) {
+    out.socketPath = socketPath;
+  }
+
   const pubKey = url.searchParams.get('allowPublicKeyRetrieval');
   if (pubKey !== null) {
     out.allowPublicKeyRetrieval = pubKey === 'true' || pubKey === '1';
@@ -327,6 +350,15 @@ export function parseMysqlConnectionString(uri) {
   if (minParam) {
     const n = Number.parseInt(minParam, 10);
     if (Number.isInteger(n) && n >= 0) out.min = n;
+  }
+  const stmtCacheParam = url.searchParams.get('maxCachedStatements') ?? url.searchParams.get('maxPreparedStatements');
+  if (stmtCacheParam !== null && stmtCacheParam !== '') {
+    out.maxCachedStatements = requireFiniteInt(
+      'maxCachedStatements',
+      Number(stmtCacheParam),
+      0,
+      MAX_CACHED_STATEMENTS_LIMIT
+    );
   }
 
   return out;
@@ -380,6 +412,13 @@ function normalizeConfig(options = {}) {
       rejectUnauthorized: opts.ssl.rejectUnauthorized !== undefined ? opts.ssl.rejectUnauthorized : true,
     };
     delete sslOptions.mode;
+  } else if (opts.ssl !== undefined && opts.ssl !== null) {
+    // Fail closed: a string such as 'require' / 'verify-full' / 'true' (typically from an env var)
+    // or a number used to fall through here and silently connect in plaintext.
+    throw new TypeError(
+      `Unsupported MySQL ssl option ${JSON.stringify(opts.ssl)}: expected true, false, or an options object ` +
+        `such as { mode: 'require', ca, rejectUnauthorized }.`
+    );
   }
 
   const port = requireFiniteInt('port', opts.port ?? parsed.port ?? 3306, 1, 65535);
@@ -390,11 +429,22 @@ function normalizeConfig(options = {}) {
   const acquireTimeoutMs = requireFiniteNumber('acquireTimeoutMs', opts.acquireTimeoutMs ?? pool.acquireTimeoutMs ?? 10_000, 1);
   const connectTimeoutMs = requireFiniteNumber('connectTimeoutMs', opts.connectTimeoutMs ?? parsed.connectTimeoutMs ?? 10_000, 1);
   const timezone = normalizeMysqlTimezone(opts.timezone !== undefined ? opts.timezone : parsed.timezone);
+  const maxCachedStatements = requireFiniteInt(
+    'maxCachedStatements',
+    opts.maxCachedStatements ??
+      opts.maxPreparedStatements ??
+      pool.maxCachedStatements ??
+      pool.maxPreparedStatements ??
+      parsed.maxCachedStatements ??
+      DEFAULT_MAX_CACHED_STATEMENTS,
+    0,
+    MAX_CACHED_STATEMENTS_LIMIT
+  );
 
   return {
     host: String(opts.host ?? parsed.host ?? '127.0.0.1'),
     port,
-    socketPath: opts.socketPath ? String(opts.socketPath) : undefined,
+    socketPath: opts.socketPath ? String(opts.socketPath) : parsed.socketPath,
     user: String(opts.user ?? opts.username ?? parsed.user ?? 'root'),
     password: String(opts.password ?? parsed.password ?? ''),
     database: String(opts.database ?? parsed.database ?? ''),
@@ -411,6 +461,7 @@ function normalizeConfig(options = {}) {
     acquireTimeoutMs,
     connectTimeoutMs,
     keepAlive: opts.keepAlive !== false,
+    maxCachedStatements,
   };
 }
 
@@ -541,6 +592,47 @@ function readLenencInt(buf, offset) {
 }
 
 /**
+ * Return encoded byte size of a MySQL length-encoded integer.
+ * @param {number} value
+ * @returns {number}
+ */
+function lenencIntSize(value) {
+  if (value < 0xfb) return 1;
+  if (value < 0x10000) return 3;
+  if (value < 0x1000000) return 4;
+  return 9;
+}
+
+/**
+ * Write a non-negative integer as MySQL length-encoded bytes directly into `buf` at `offset`.
+ * @param {Buffer} buf
+ * @param {number} offset
+ * @param {number} value
+ * @returns {number}
+ */
+function writeLenencInt(buf, offset, value) {
+  if (value < 0xfb) {
+    buf[offset] = value;
+    return offset + 1;
+  }
+  if (value < 0x10000) {
+    buf[offset] = 0xfc;
+    buf.writeUInt16LE(value, offset + 1);
+    return offset + 3;
+  }
+  if (value < 0x1000000) {
+    buf[offset] = 0xfd;
+    buf[offset + 1] = value & 0xff;
+    buf[offset + 2] = (value >>> 8) & 0xff;
+    buf[offset + 3] = (value >>> 16) & 0xff;
+    return offset + 4;
+  }
+  buf[offset] = 0xfe;
+  buf.writeBigUInt64LE(BigInt(value), offset + 1);
+  return offset + 9;
+}
+
+/**
  * Encode a non-negative integer as MySQL length-encoded integer bytes.
  * @param {number} value
  * @returns {Buffer}
@@ -570,45 +662,55 @@ function encodeLenencInt(value) {
 }
 
 /**
- * Encode a UTF-8 string or raw Buffer with a length-encoded prefix.
- * @param {string | Buffer} data
- * @returns {Buffer}
+ * Strip leading whitespace and SQL comments (`-- ...`, `# ...`, and `/* ... *\/`) from a SQL string,
+ * unwrapping MySQL conditional/executable comments (`/*! ... *\/` / `/*!50000 ... *\/`) instead of
+ * discarding their executable body.
+ * @param {string} sql
+ * @returns {string}
  */
-function encodeLenencBytes(data) {
-  const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
-  return Buffer.concat([encodeLenencInt(bytes.length), bytes]);
+function stripLeadingSqlComments(sql) {
+  let s = sql;
+  while (true) {
+    s = s.trimStart();
+    if (s.startsWith('--') || s.startsWith('#')) {
+      const nl = s.indexOf('\n');
+      if (nl === -1) return '';
+      s = s.slice(nl + 1);
+      continue;
+    }
+    if (s.startsWith('/*!')) {
+      const m = /^\/\*!\d*/.exec(s);
+      s = s.slice(m ? m[0].length : 3);
+      continue;
+    }
+    if (s.startsWith('*/')) {
+      s = s.slice(2);
+      continue;
+    }
+    if (s.startsWith('/*')) {
+      const end = s.indexOf('*/', 2);
+      if (end === -1) return '';
+      s = s.slice(end + 2);
+      continue;
+    }
+    return s;
+  }
 }
 
 /**
- * Read a length-encoded string slice from `buf`.
- * @param {Buffer} buf
- * @param {number} offset
- * @returns {{ value: Buffer | null, nextOffset: number }}
+ * Classifies whether a SQL statement alters session database context (`'local'`, i.e. `USE`)
+ * or shared schema (`'global'`, i.e. `CREATE`/`ALTER`/`DROP`/`RENAME`/`TRUNCATE`) and must
+ * invalidate prepared statement caches.
+ * @param {string} sql
+ * @returns {'none' | 'local' | 'global'}
  */
-function readLenencBytes(buf, offset) {
-  const { value: len, nextOffset } = readLenencInt(buf, offset);
-  if (len === null) {
-    return { value: null, nextOffset };
-  }
-  const n = Number(len);
-  if (!Number.isSafeInteger(n) || n < 0 || nextOffset + n > buf.length) {
-    throw new Error('Truncated MySQL packet while reading length-encoded bytes');
-  }
-  return {
-    value: buf.subarray(nextOffset, nextOffset + n),
-    nextOffset: nextOffset + n,
-  };
-}
-
-/**
- * Read a length-encoded UTF-8 string.
- * @param {Buffer} buf
- * @param {number} offset
- * @returns {{ value: string, nextOffset: number }}
- */
-function readLenencString(buf, offset) {
-  const { value, nextOffset } = readLenencBytes(buf, offset);
-  return { value: value ? value.toString('utf8') : '', nextOffset };
+function classifyStmtCacheInvalidation(sql) {
+  if (sql === 'START TRANSACTION' || sql === 'COMMIT' || sql === 'ROLLBACK') return 'none';
+  const leading = stripLeadingSqlComments(sql);
+  if (leading.length < 3) return 'none';
+  if (/^(?:CREATE|ALTER|DROP|RENAME|TRUNCATE)\b/i.test(leading)) return 'global';
+  if (/^USE\b/i.test(leading)) return 'local';
+  return 'none';
 }
 
 /**
@@ -618,9 +720,22 @@ function readLenencString(buf, offset) {
  * @returns {{ frames: Buffer, nextSeqId: number }}
  */
 function framePackets(payload, seqId) {
+  let seq = seqId & 0xff;
+  if (payload.length < MAX_PACKET_PAYLOAD) {
+    const size = payload.length;
+    const frame = Buffer.allocUnsafe(4 + size);
+    frame[0] = size & 0xff;
+    frame[1] = (size >>> 8) & 0xff;
+    frame[2] = (size >>> 16) & 0xff;
+    frame[3] = seq;
+    if (size > 0) {
+      payload.copy(frame, 4);
+    }
+    return { frames: frame, nextSeqId: (seq + 1) & 0xff };
+  }
+
   /** @type {Buffer[]} */
   const chunks = [];
-  let seq = seqId & 0xff;
   let offset = 0;
 
   do {
@@ -689,21 +804,82 @@ function parseOkPacket(pkt) {
 }
 
 /**
- * Parse a MySQL `ColumnDefinition41` packet.
+ * Parse a MySQL `ColumnDefinition41` packet without intermediate `{ value, nextOffset }` or `subarray` allocations.
  * @param {Buffer} pkt
  * @returns {MysqlFieldInfo}
  */
 function parseColumnDefinition(pkt) {
+  const pktLen = pkt.length;
   let pos = 0;
-  const catalog = readLenencString(pkt, pos); pos = catalog.nextOffset;
-  const schema = readLenencString(pkt, pos); pos = schema.nextOffset;
-  const table = readLenencString(pkt, pos); pos = table.nextOffset;
-  const orgTable = readLenencString(pkt, pos); pos = orgTable.nextOffset;
-  const name = readLenencString(pkt, pos); pos = name.nextOffset;
-  const orgName = readLenencString(pkt, pos); pos = orgName.nextOffset;
+
+  /** @returns {string} */
+  const readStr = () => {
+    if (pos >= pktLen) {
+      throw new Error('Truncated MySQL packet while reading length-encoded integer');
+    }
+    const first = pkt[pos];
+    let len;
+    if (first < 0xfb) {
+      len = first;
+      pos += 1;
+    } else if (first === 0xfb) {
+      pos += 1;
+      return '';
+    } else if (first === 0xfc) {
+      if (pos + 3 > pktLen) throw new Error('Truncated MySQL packet while reading 2-byte length-encoded integer');
+      len = pkt.readUInt16LE(pos + 1);
+      pos += 3;
+    } else if (first === 0xfd) {
+      if (pos + 4 > pktLen) throw new Error('Truncated MySQL packet while reading 3-byte length-encoded integer');
+      len = pkt[pos + 1] | (pkt[pos + 2] << 8) | (pkt[pos + 3] << 16);
+      pos += 4;
+    } else if (first === 0xfe) {
+      if (pos + 9 > pktLen) throw new Error('Truncated MySQL packet while reading 8-byte length-encoded integer');
+      const bi = pkt.readBigUInt64LE(pos + 1);
+      len = Number(bi);
+      pos += 9;
+    } else {
+      throw new Error(`Invalid MySQL length-encoded integer prefix: 0x${first.toString(16)}`);
+    }
+    if (!Number.isSafeInteger(len) || len < 0 || pos + len > pktLen) {
+      throw new Error('Truncated MySQL packet while reading length-encoded bytes');
+    }
+    if (len === 0) return '';
+    const str = pkt.toString('utf8', pos, pos + len);
+    pos += len;
+    return str;
+  };
+
+  const catalog = readStr();
+  const schema = readStr();
+  const table = readStr();
+  const orgTable = readStr();
+  const name = readStr();
+  const orgName = readStr();
+
   // Length of fixed-length fields (0x0c)
-  const fixedLen = readLenencInt(pkt, pos); pos = fixedLen.nextOffset;
-  if (pos + 10 > pkt.length) {
+  if (pos >= pktLen) {
+    throw new Error('Truncated MySQL packet while reading length-encoded integer');
+  }
+  const fixedHead = pkt[pos];
+  if (fixedHead < 0xfb) {
+    pos += 1;
+  } else if (fixedHead === 0xfc) {
+    if (pos + 3 > pktLen) throw new Error('Truncated MySQL packet while reading 2-byte length-encoded integer');
+    pos += 3;
+  } else if (fixedHead === 0xfd) {
+    if (pos + 4 > pktLen) throw new Error('Truncated MySQL packet while reading 3-byte length-encoded integer');
+    pos += 4;
+  } else if (fixedHead === 0xfe) {
+    if (pos + 9 > pktLen) throw new Error('Truncated MySQL packet while reading 8-byte length-encoded integer');
+    pos += 9;
+  } else if (fixedHead === 0xfb) {
+    pos += 1;
+  } else {
+    throw new Error(`Invalid MySQL length-encoded integer prefix: 0x${fixedHead.toString(16)}`);
+  }
+
+  if (pos + 10 > pktLen) {
     throw new Error('Truncated MySQL ColumnDefinition41 fixed fields');
   }
   const charset = pkt.readUInt16LE(pos); pos += 2;
@@ -713,12 +889,12 @@ function parseColumnDefinition(pkt) {
   const decimals = pkt[pos++];
 
   return {
-    catalog: catalog.value,
-    schema: schema.value,
-    table: table.value,
-    orgTable: orgTable.value,
-    name: name.value,
-    orgName: orgName.value,
+    catalog,
+    schema,
+    table,
+    orgTable,
+    name,
+    orgName,
     charset,
     columnLength,
     columnType,
@@ -745,15 +921,102 @@ function isResultSetTerminator(pkt, deprecateEof) {
  */
 function parseMysqlTextDate(str) {
   if (!str || str.startsWith('0000-00-00')) return null;
+  // Fast path for standard YYYY-MM-DD[ HH:MM:SS[.fff...]] format
+  if (str.length >= 10 && str.charCodeAt(4) === 45 && str.charCodeAt(7) === 45) {
+    const y0 = str.charCodeAt(0) - 48;
+    const y1 = str.charCodeAt(1) - 48;
+    const y2 = str.charCodeAt(2) - 48;
+    const y3 = str.charCodeAt(3) - 48;
+    const m0 = str.charCodeAt(5) - 48;
+    const m1 = str.charCodeAt(6) - 48;
+    const d0 = str.charCodeAt(8) - 48;
+    const d1 = str.charCodeAt(9) - 48;
+    if (
+      y0 >= 0 && y0 <= 9 && y1 >= 0 && y1 <= 9 && y2 >= 0 && y2 <= 9 && y3 >= 0 && y3 <= 9 &&
+      m0 >= 0 && m0 <= 9 && m1 >= 0 && m1 <= 9 && d0 >= 0 && d0 <= 9 && d1 >= 0 && d1 <= 9
+    ) {
+      const year = y0 * 1000 + y1 * 100 + y2 * 10 + y3;
+      const month = m0 * 10 + m1 - 1;
+      const day = d0 * 10 + d1;
+      let hour = 0;
+      let min = 0;
+      let sec = 0;
+      let ms = 0;
+      let valid = true;
+      if (str.length > 10) {
+        if (
+          str.length >= 19 &&
+          (str.charCodeAt(10) === 32 || str.charCodeAt(10) === 84) &&
+          str.charCodeAt(13) === 58 &&
+          str.charCodeAt(16) === 58
+        ) {
+          const h0 = str.charCodeAt(11) - 48;
+          const h1 = str.charCodeAt(12) - 48;
+          const mi0 = str.charCodeAt(14) - 48;
+          const mi1 = str.charCodeAt(15) - 48;
+          const s0 = str.charCodeAt(17) - 48;
+          const s1 = str.charCodeAt(18) - 48;
+          if (
+            h0 >= 0 && h0 <= 9 && h1 >= 0 && h1 <= 9 &&
+            mi0 >= 0 && mi0 <= 9 && mi1 >= 0 && mi1 <= 9 &&
+            s0 >= 0 && s0 <= 9 && s1 >= 0 && s1 <= 9
+          ) {
+            hour = h0 * 10 + h1;
+            min = mi0 * 10 + mi1;
+            sec = s0 * 10 + s1;
+            if (str.length > 19) {
+              if (str.charCodeAt(19) === 46 && str.length > 20) {
+                for (let k = 20; k < str.length; k++) {
+                  const fd = str.charCodeAt(k) - 48;
+                  if (fd < 0 || fd > 9) {
+                    valid = false;
+                    break;
+                  }
+                }
+                if (valid) {
+                  const f0 = str.charCodeAt(20) - 48;
+                  const f1 = str.length > 21 ? str.charCodeAt(21) - 48 : 0;
+                  const f2 = str.length > 22 ? str.charCodeAt(22) - 48 : 0;
+                  ms = f0 * 100 + f1 * 10 + f2;
+                }
+              } else {
+                valid = false;
+              }
+            }
+          } else {
+            valid = false;
+          }
+        } else {
+          valid = false;
+        }
+      }
+      if (valid) {
+        if (month < 0 || day < 1) return null;
+        if (month <= 11 && day <= 31) {
+          if (year >= 100) {
+            return new Date(Date.UTC(year, month, day, hour, min, sec, ms));
+          }
+          const d = new Date(0);
+          d.setUTCFullYear(year, month, day);
+          d.setUTCHours(hour, min, sec, ms);
+          return d;
+        }
+      }
+    }
+  }
   const m = /^(\d{1,4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?)?/.exec(str);
   if (!m) return new Date(str);
   const year = Number(m[1]);
   const month = Number(m[2]) - 1;
   const day = Number(m[3]);
+  if (month < 0 || day < 1) return null;
   const hour = m[4] ? Number(m[4]) : 0;
   const min = m[5] ? Number(m[5]) : 0;
   const sec = m[6] ? Number(m[6]) : 0;
   const ms = m[7] ? Number(m[7].padEnd(3, '0').slice(0, 3)) : 0;
+  if (year >= 100) {
+    return new Date(Date.UTC(year, month, day, hour, min, sec, ms));
+  }
   const d = new Date(0);
   d.setUTCFullYear(year, month, day);
   d.setUTCHours(hour, min, sec, ms);
@@ -761,327 +1024,635 @@ function parseMysqlTextDate(str) {
 }
 
 /**
- * Decode a single MySQL Text Protocol row column value.
- * @param {Buffer} raw
- * @param {MysqlFieldInfo} field
- * @returns {any}
+ * JSON.parse reviver that strips prototype-pollution keys from decoded MySQL JSON wire values.
+ * @param {string} key
+ * @param {unknown} value
  */
-function decodeTextFieldValue(raw, field) {
-  const t = field.columnType;
-  if (
-    t === MYSQL_TYPE_BIT ||
-    ((t === MYSQL_TYPE_TINY_BLOB ||
-      t === MYSQL_TYPE_MEDIUM_BLOB ||
-      t === MYSQL_TYPE_LONG_BLOB ||
-      t === MYSQL_TYPE_BLOB ||
-      t === MYSQL_TYPE_VAR_STRING ||
-      t === MYSQL_TYPE_STRING ||
-      t === MYSQL_TYPE_VARCHAR) &&
-      field.charset === CHARSET_BINARY)
-  ) {
-    return Buffer.from(raw);
+function safeJsonReviver(key, value) {
+  if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+    return undefined;
   }
-
-  const str = raw.toString('utf8');
-  switch (t) {
-    case MYSQL_TYPE_TINY:
-    case MYSQL_TYPE_SHORT:
-    case MYSQL_TYPE_LONG:
-    case MYSQL_TYPE_INT24:
-    case MYSQL_TYPE_YEAR:
-      return Number.parseInt(str, 10);
-    case MYSQL_TYPE_LONGLONG: {
-      const bi = BigInt(str);
-      return bi >= MIN_SAFE_BIGINT && bi <= MAX_SAFE_BIGINT ? Number(bi) : bi;
-    }
-    case MYSQL_TYPE_FLOAT:
-    case MYSQL_TYPE_DOUBLE:
-      return Number.parseFloat(str);
-    case MYSQL_TYPE_DECIMAL:
-    case MYSQL_TYPE_NEWDECIMAL:
-      return str;
-    case MYSQL_TYPE_JSON:
-      return JSON.parse(str);
-    case MYSQL_TYPE_DATE:
-    case MYSQL_TYPE_DATETIME:
-    case MYSQL_TYPE_TIMESTAMP:
-      return parseMysqlTextDate(str);
-    default:
-      return str;
-  }
+  return value;
 }
 
 /**
- * Decode a MySQL Text Result-Set Row packet into a safe row object.
- * @param {Buffer} pkt
- * @param {MysqlFieldInfo[]} fields
- * @returns {Record<string, any>}
+ * Assign a column value on a row object safely (guarding `__proto__` without slow `Object.defineProperty` on normal columns).
+ * @param {Record<string, any>} row
+ * @param {string} name
+ * @param {any} value
  */
-function parseTextRow(pkt, fields) {
-  /** @type {Record<string, any>} */
-  const row = {};
-  let pos = 0;
-  for (let i = 0; i < fields.length; i++) {
-    const field = fields[i];
-    const { value: raw, nextOffset } = readLenencBytes(pkt, pos);
-    pos = nextOffset;
-    const decoded = raw === null ? null : decodeTextFieldValue(raw, field);
-    Object.defineProperty(row, field.name, {
-      value: decoded,
+function setRowFieldSafe(row, name, value) {
+  if (name === '__proto__') {
+    Object.defineProperty(row, name, {
+      value,
       enumerable: true,
       writable: true,
       configurable: true,
     });
+  } else {
+    row[name] = value;
+  }
+}
+
+/**
+ * Decode a MySQL Text Result-Set Row packet into a safe row object (inline zero-subarray decoding).
+ * @param {Buffer} pkt
+ * @param {MysqlFieldInfo[]} fields
+ * @param {boolean} hasProtoCol
+ * @returns {Record<string, any>}
+ */
+function parseTextRow(pkt, fields, hasProtoCol) {
+  /** @type {Record<string, any>} */
+  const row = {};
+  const pktLen = pkt.length;
+  const colCount = fields.length;
+  let pos = 0;
+
+  for (let i = 0; i < colCount; i++) {
+    const field = fields[i];
+    if (pos >= pktLen) {
+      throw new Error('Truncated MySQL packet while reading length-encoded integer');
+    }
+    const first = pkt[pos];
+    let decoded;
+    if (first === 0xfb) {
+      pos += 1;
+      decoded = null;
+    } else {
+      let len;
+      if (first < 0xfb) {
+        len = first;
+        pos += 1;
+      } else if (first === 0xfc) {
+        if (pos + 3 > pktLen) throw new Error('Truncated MySQL packet while reading 2-byte length-encoded integer');
+        len = pkt.readUInt16LE(pos + 1);
+        pos += 3;
+      } else if (first === 0xfd) {
+        if (pos + 4 > pktLen) throw new Error('Truncated MySQL packet while reading 3-byte length-encoded integer');
+        len = pkt[pos + 1] | (pkt[pos + 2] << 8) | (pkt[pos + 3] << 16);
+        pos += 4;
+      } else if (first === 0xfe) {
+        if (pos + 9 > pktLen) throw new Error('Truncated MySQL packet while reading 8-byte length-encoded integer');
+        len = Number(pkt.readBigUInt64LE(pos + 1));
+        pos += 9;
+      } else {
+        throw new Error(`Invalid MySQL length-encoded integer prefix: 0x${first.toString(16)}`);
+      }
+      if (!Number.isSafeInteger(len) || len < 0 || pos + len > pktLen) {
+        throw new Error('Truncated MySQL packet while reading length-encoded bytes');
+      }
+      const start = pos;
+      const end = pos + len;
+      pos = end;
+
+      const t = field.columnType;
+      if (
+        t === MYSQL_TYPE_BIT ||
+        t === MYSQL_TYPE_GEOMETRY ||
+        ((t === MYSQL_TYPE_TINY_BLOB ||
+          t === MYSQL_TYPE_MEDIUM_BLOB ||
+          t === MYSQL_TYPE_LONG_BLOB ||
+          t === MYSQL_TYPE_BLOB ||
+          t === MYSQL_TYPE_VAR_STRING ||
+          t === MYSQL_TYPE_STRING ||
+          t === MYSQL_TYPE_VARCHAR) &&
+          field.charset === CHARSET_BINARY)
+      ) {
+        decoded = Buffer.from(pkt.subarray(start, end));
+      } else {
+        const str = pkt.toString('utf8', start, end);
+        switch (t) {
+          case MYSQL_TYPE_TINY:
+          case MYSQL_TYPE_SHORT:
+          case MYSQL_TYPE_LONG:
+          case MYSQL_TYPE_INT24:
+          case MYSQL_TYPE_YEAR:
+            decoded = Number.parseInt(str, 10);
+            break;
+          case MYSQL_TYPE_LONGLONG:
+            if (len <= 15) {
+              decoded = Number.parseInt(str, 10);
+            } else {
+              const bi = BigInt(str);
+              decoded = bi >= MIN_SAFE_BIGINT && bi <= MAX_SAFE_BIGINT ? Number(bi) : bi;
+            }
+            break;
+          case MYSQL_TYPE_FLOAT:
+          case MYSQL_TYPE_DOUBLE:
+            decoded = Number.parseFloat(str);
+            break;
+          case MYSQL_TYPE_DECIMAL:
+          case MYSQL_TYPE_NEWDECIMAL:
+            decoded = str;
+            break;
+          case MYSQL_TYPE_JSON:
+            decoded = JSON.parse(str, safeJsonReviver);
+            break;
+          case MYSQL_TYPE_DATE:
+          case MYSQL_TYPE_NEWDATE:
+          case MYSQL_TYPE_DATETIME:
+          case MYSQL_TYPE_TIMESTAMP:
+            decoded = parseMysqlTextDate(str);
+            break;
+          default:
+            decoded = str;
+            break;
+        }
+      }
+    }
+
+    if (hasProtoCol) {
+      setRowFieldSafe(row, field.name, decoded);
+    } else {
+      row[field.name] = decoded;
+    }
   }
   return row;
 }
 
 /**
- * Decode one binary column value from a MySQL Binary Result-Set Row packet.
- * @param {Buffer} pkt
- * @param {number} pos
- * @param {MysqlFieldInfo} field
- * @returns {{ value: any, nextOffset: number }}
- */
-function decodeBinaryFieldValue(pkt, pos, field) {
-  const unsigned = (field.flags & FIELD_FLAG_UNSIGNED) !== 0;
-  const t = field.columnType;
-
-  switch (t) {
-    case MYSQL_TYPE_NULL:
-      return { value: null, nextOffset: pos };
-    case MYSQL_TYPE_TINY:
-      if (pos + 1 > pkt.length) throw new Error('Truncated MySQL binary TINY field');
-      return { value: unsigned ? pkt.readUInt8(pos) : pkt.readInt8(pos), nextOffset: pos + 1 };
-    case MYSQL_TYPE_SHORT:
-    case MYSQL_TYPE_YEAR:
-      if (pos + 2 > pkt.length) throw new Error('Truncated MySQL binary SHORT field');
-      return { value: unsigned ? pkt.readUInt16LE(pos) : pkt.readInt16LE(pos), nextOffset: pos + 2 };
-    case MYSQL_TYPE_LONG:
-    case MYSQL_TYPE_INT24:
-      if (pos + 4 > pkt.length) throw new Error('Truncated MySQL binary LONG field');
-      return { value: unsigned ? pkt.readUInt32LE(pos) : pkt.readInt32LE(pos), nextOffset: pos + 4 };
-    case MYSQL_TYPE_LONGLONG: {
-      if (pos + 8 > pkt.length) throw new Error('Truncated MySQL binary LONGLONG field');
-      const bi = unsigned ? pkt.readBigUInt64LE(pos) : pkt.readBigInt64LE(pos);
-      const value = bi >= MIN_SAFE_BIGINT && bi <= MAX_SAFE_BIGINT ? Number(bi) : bi;
-      return { value, nextOffset: pos + 8 };
-    }
-    case MYSQL_TYPE_FLOAT:
-      if (pos + 4 > pkt.length) throw new Error('Truncated MySQL binary FLOAT field');
-      return { value: pkt.readFloatLE(pos), nextOffset: pos + 4 };
-    case MYSQL_TYPE_DOUBLE:
-      if (pos + 8 > pkt.length) throw new Error('Truncated MySQL binary DOUBLE field');
-      return { value: pkt.readDoubleLE(pos), nextOffset: pos + 8 };
-    case MYSQL_TYPE_DATE:
-    case MYSQL_TYPE_DATETIME:
-    case MYSQL_TYPE_TIMESTAMP: {
-      if (pos + 1 > pkt.length) throw new Error('Truncated MySQL binary DATE/DATETIME length');
-      const len = pkt[pos++];
-      if (len === 0) return { value: null, nextOffset: pos };
-      if (len !== 4 && len !== 7 && len !== 11) {
-        throw new Error(`Invalid MySQL binary DATE/DATETIME length: ${len}`);
-      }
-      if (pos + len > pkt.length) {
-        throw new Error('Truncated MySQL binary DATE/DATETIME payload');
-      }
-      const year = pkt.readUInt16LE(pos);
-      const month = pkt[pos + 2] - 1;
-      const day = pkt[pos + 3];
-      let hour = 0;
-      let minute = 0;
-      let second = 0;
-      let ms = 0;
-      if (len >= 7) {
-        hour = pkt[pos + 4];
-        minute = pkt[pos + 5];
-        second = pkt[pos + 6];
-      }
-      if (len >= 11) {
-        const micro = pkt.readUInt32LE(pos + 7);
-        ms = Math.floor(micro / 1000);
-      }
-      if (year === 0 && pkt[pos + 2] === 0 && day === 0) {
-        return { value: null, nextOffset: pos + len };
-      }
-      const d = new Date(0);
-      d.setUTCFullYear(year, month, day);
-      d.setUTCHours(hour, minute, second, ms);
-      return { value: d, nextOffset: pos + len };
-    }
-    case MYSQL_TYPE_TIME: {
-      if (pos + 1 > pkt.length) throw new Error('Truncated MySQL binary TIME length');
-      const len = pkt[pos++];
-      if (len === 0) return { value: '00:00:00', nextOffset: pos };
-      if (len !== 8 && len !== 12) {
-        throw new Error(`Invalid MySQL binary TIME length: ${len}`);
-      }
-      if (pos + len > pkt.length) {
-        throw new Error('Truncated MySQL binary TIME payload');
-      }
-      const isNegative = pkt[pos] === 1;
-      const days = pkt.readUInt32LE(pos + 1);
-      const hours = days * 24 + pkt[pos + 5];
-      const minutes = pkt[pos + 6];
-      const seconds = pkt[pos + 7];
-      let out = `${isNegative ? '-' : ''}${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
-      if (len >= 12) {
-        const micro = pkt.readUInt32LE(pos + 8);
-        if (micro > 0) out += '.' + String(micro).padStart(6, '0');
-      }
-      return { value: out, nextOffset: pos + len };
-    }
-    case MYSQL_TYPE_DECIMAL:
-    case MYSQL_TYPE_NEWDECIMAL: {
-      const res = readLenencBytes(pkt, pos);
-      return { value: res.value ? res.value.toString('utf8') : null, nextOffset: res.nextOffset };
-    }
-    case MYSQL_TYPE_JSON: {
-      const res = readLenencBytes(pkt, pos);
-      return { value: res.value ? JSON.parse(res.value.toString('utf8')) : null, nextOffset: res.nextOffset };
-    }
-    case MYSQL_TYPE_BIT:
-    case MYSQL_TYPE_TINY_BLOB:
-    case MYSQL_TYPE_MEDIUM_BLOB:
-    case MYSQL_TYPE_LONG_BLOB:
-    case MYSQL_TYPE_BLOB:
-    case MYSQL_TYPE_VARCHAR:
-    case MYSQL_TYPE_VAR_STRING:
-    case MYSQL_TYPE_STRING:
-    case MYSQL_TYPE_ENUM:
-    case MYSQL_TYPE_SET:
-    default: {
-      const res = readLenencBytes(pkt, pos);
-      if (res.value === null) return { value: null, nextOffset: res.nextOffset };
-      if (t === MYSQL_TYPE_BIT || field.charset === CHARSET_BINARY) {
-        return { value: Buffer.from(res.value), nextOffset: res.nextOffset };
-      }
-      return { value: res.value.toString('utf8'), nextOffset: res.nextOffset };
-    }
-  }
-}
-
-/**
  * Decode a MySQL Binary Result-Set Row packet (`0x00` + NULL bitmap with 2-bit offset + binary values).
+ * Inlined to eliminate per-field `{ value, nextOffset }`, `subarray`, `BigInt`, and `Object.defineProperty` overhead.
  * @param {Buffer} pkt
  * @param {MysqlFieldInfo[]} fields
+ * @param {boolean} hasProtoCol
  * @returns {Record<string, any>}
  */
-function parseBinaryRow(pkt, fields) {
-  if (pkt.length === 0) {
+function parseBinaryRow(pkt, fields, hasProtoCol) {
+  const pktLen = pkt.length;
+  if (pktLen === 0) {
     throw new Error('Empty MySQL binary row packet');
   }
   if (pkt[0] !== 0x00) {
     throw new Error(`Expected MySQL binary row header 0x00, got 0x${pkt[0].toString(16)}`);
   }
   const colCount = fields.length;
-  const nullBitmapLen = Math.floor((colCount + 7 + 2) / 8);
-  if (1 + nullBitmapLen > pkt.length) {
+  const nullBitmapLen = (colCount + 9) >> 3;
+  let pos = 1 + nullBitmapLen;
+  if (pos > pktLen) {
     throw new Error('Truncated MySQL binary row NULL bitmap');
   }
-  const nullBitmap = pkt.subarray(1, 1 + nullBitmapLen);
-  let pos = 1 + nullBitmapLen;
 
   /** @type {Record<string, any>} */
   const row = {};
   for (let i = 0; i < colCount; i++) {
     const field = fields[i];
     const bitIndex = i + 2;
-    const isNull = (nullBitmap[Math.floor(bitIndex / 8)] & (1 << (bitIndex % 8))) !== 0;
     let value;
-    if (isNull) {
+    if ((pkt[1 + (bitIndex >> 3)] & (1 << (bitIndex & 7))) !== 0) {
       value = null;
     } else {
-      const decoded = decodeBinaryFieldValue(pkt, pos, field);
-      value = decoded.value;
-      pos = decoded.nextOffset;
+      const t = field.columnType;
+      const unsigned = (field.flags & FIELD_FLAG_UNSIGNED) !== 0;
+
+      switch (t) {
+        case MYSQL_TYPE_NULL:
+          value = null;
+          break;
+        case MYSQL_TYPE_TINY:
+          if (pos + 1 > pktLen) throw new Error('Truncated MySQL binary TINY field');
+          value = unsigned ? pkt[pos] : pkt.readInt8(pos);
+          pos += 1;
+          break;
+        case MYSQL_TYPE_SHORT:
+        case MYSQL_TYPE_YEAR:
+          if (pos + 2 > pktLen) throw new Error('Truncated MySQL binary SHORT field');
+          value = unsigned ? pkt.readUInt16LE(pos) : pkt.readInt16LE(pos);
+          pos += 2;
+          break;
+        case MYSQL_TYPE_LONG:
+        case MYSQL_TYPE_INT24:
+          if (pos + 4 > pktLen) throw new Error('Truncated MySQL binary LONG field');
+          value = unsigned ? pkt.readUInt32LE(pos) : pkt.readInt32LE(pos);
+          pos += 4;
+          break;
+        case MYSQL_TYPE_LONGLONG: {
+          if (pos + 8 > pktLen) throw new Error('Truncated MySQL binary LONGLONG field');
+          const lo = pkt.readUInt32LE(pos);
+          if (unsigned) {
+            const hi = pkt.readUInt32LE(pos + 4);
+            if (hi === 0) {
+              value = lo;
+            } else if (hi < 0x200000) {
+              value = hi * TWO_POW_32 + lo;
+            } else {
+              value = pkt.readBigUInt64LE(pos);
+            }
+          } else {
+            const hi = pkt.readInt32LE(pos + 4);
+            if (hi === 0) {
+              value = lo;
+            } else if ((hi >= -0x1fffff && hi <= 0x1fffff) || (hi === -0x200000 && lo > 0)) {
+              value = hi * TWO_POW_32 + lo;
+            } else {
+              value = pkt.readBigInt64LE(pos);
+            }
+          }
+          pos += 8;
+          break;
+        }
+        case MYSQL_TYPE_FLOAT:
+          if (pos + 4 > pktLen) throw new Error('Truncated MySQL binary FLOAT field');
+          value = pkt.readFloatLE(pos);
+          pos += 4;
+          break;
+        case MYSQL_TYPE_DOUBLE:
+          if (pos + 8 > pktLen) throw new Error('Truncated MySQL binary DOUBLE field');
+          value = pkt.readDoubleLE(pos);
+          pos += 8;
+          break;
+        case MYSQL_TYPE_DATE:
+        case MYSQL_TYPE_NEWDATE:
+        case MYSQL_TYPE_DATETIME:
+        case MYSQL_TYPE_TIMESTAMP: {
+          if (pos + 1 > pktLen) throw new Error('Truncated MySQL binary DATE/DATETIME length');
+          const len = pkt[pos++];
+          if (len === 0) {
+            value = null;
+            break;
+          }
+          if (len !== 4 && len !== 7 && len !== 11) {
+            throw new Error(`Invalid MySQL binary DATE/DATETIME length: ${len}`);
+          }
+          if (pos + len > pktLen) {
+            throw new Error('Truncated MySQL binary DATE/DATETIME payload');
+          }
+          const year = pkt.readUInt16LE(pos);
+          const rawMonth = pkt[pos + 2];
+          const day = pkt[pos + 3];
+          if (rawMonth === 0 || day === 0) {
+            value = null;
+            pos += len;
+            break;
+          }
+          let hour = 0;
+          let minute = 0;
+          let second = 0;
+          let ms = 0;
+          if (len >= 7) {
+            hour = pkt[pos + 4];
+            minute = pkt[pos + 5];
+            second = pkt[pos + 6];
+          }
+          if (len >= 11) {
+            ms = Math.floor(pkt.readUInt32LE(pos + 7) / 1000);
+          }
+          pos += len;
+          if (year >= 100) {
+            value = new Date(Date.UTC(year, rawMonth - 1, day, hour, minute, second, ms));
+          } else {
+            const d = new Date(0);
+            d.setUTCFullYear(year, rawMonth - 1, day);
+            d.setUTCHours(hour, minute, second, ms);
+            value = d;
+          }
+          break;
+        }
+        case MYSQL_TYPE_TIME: {
+          if (pos + 1 > pktLen) throw new Error('Truncated MySQL binary TIME length');
+          const len = pkt[pos++];
+          if (len === 0) {
+            value = '00:00:00';
+            break;
+          }
+          if (len !== 8 && len !== 12) {
+            throw new Error(`Invalid MySQL binary TIME length: ${len}`);
+          }
+          if (pos + len > pktLen) {
+            throw new Error('Truncated MySQL binary TIME payload');
+          }
+          const isNegative = pkt[pos] === 1;
+          const days = pkt.readUInt32LE(pos + 1);
+          const hours = days * 24 + pkt[pos + 5];
+          const minutes = pkt[pos + 6];
+          const seconds = pkt[pos + 7];
+          let out = `${isNegative ? '-' : ''}${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+          if (len >= 12) {
+            const micro = pkt.readUInt32LE(pos + 8);
+            if (micro > 0) out += '.' + String(micro).padStart(6, '0');
+          }
+          pos += len;
+          value = out;
+          break;
+        }
+        default: {
+          // Length-encoded string / DECIMAL / JSON / BLOB / BIT
+          if (pos >= pktLen) {
+            throw new Error('Truncated MySQL packet while reading length-encoded integer');
+          }
+          const first = pkt[pos];
+          if (first === 0xfb) {
+            pos += 1;
+            value = null;
+            break;
+          }
+          let len;
+          if (first < 0xfb) {
+            len = first;
+            pos += 1;
+          } else if (first === 0xfc) {
+            if (pos + 3 > pktLen) throw new Error('Truncated MySQL packet while reading 2-byte length-encoded integer');
+            len = pkt.readUInt16LE(pos + 1);
+            pos += 3;
+          } else if (first === 0xfd) {
+            if (pos + 4 > pktLen) throw new Error('Truncated MySQL packet while reading 3-byte length-encoded integer');
+            len = pkt[pos + 1] | (pkt[pos + 2] << 8) | (pkt[pos + 3] << 16);
+            pos += 4;
+          } else if (first === 0xfe) {
+            if (pos + 9 > pktLen) throw new Error('Truncated MySQL packet while reading 8-byte length-encoded integer');
+            len = Number(pkt.readBigUInt64LE(pos + 1));
+            pos += 9;
+          } else {
+            throw new Error(`Invalid MySQL length-encoded integer prefix: 0x${first.toString(16)}`);
+          }
+          if (!Number.isSafeInteger(len) || len < 0 || pos + len > pktLen) {
+            throw new Error('Truncated MySQL packet while reading length-encoded bytes');
+          }
+          const start = pos;
+          const end = pos + len;
+          pos = end;
+
+          if (t === MYSQL_TYPE_JSON) {
+            value = JSON.parse(pkt.toString('utf8', start, end), safeJsonReviver);
+          } else if (
+            t === MYSQL_TYPE_BIT ||
+            t === MYSQL_TYPE_GEOMETRY ||
+            (t !== MYSQL_TYPE_DECIMAL && t !== MYSQL_TYPE_NEWDECIMAL && field.charset === CHARSET_BINARY)
+          ) {
+            value = Buffer.from(pkt.subarray(start, end));
+          } else {
+            value = len === 0 ? '' : pkt.toString('utf8', start, end);
+          }
+          break;
+        }
+      }
     }
-    Object.defineProperty(row, field.name, {
-      value,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
+
+    if (hasProtoCol) {
+      setRowFieldSafe(row, field.name, value);
+    } else {
+      row[field.name] = value;
+    }
   }
   return row;
 }
 
 /**
- * Encode one JS parameter value into MySQL `COM_STMT_EXECUTE` binary type + payload.
+ * Build a framed `COM_STMT_EXECUTE` packet directly into a single Buffer when under 16MiB
+ * (or return an unframed payload for multi-packet splitting when >= 16MiB).
+ * Validates all parameters BEFORE allocating or writing so encode errors never desync the wire.
  * Never interpolates values into SQL strings.
- * @param {any} value
- * @returns {{ isNull: boolean, typeByte: number, unsignedFlag: number, bytes: Buffer | null }}
+ * @param {number} statementId
+ * @param {any[]} params
+ * @returns {{ framed: boolean, buf: Buffer, expectedSeq: number }}
  */
-function encodeBinaryParam(value) {
-  if (value === null || value === undefined) {
-    return { isNull: true, typeByte: MYSQL_TYPE_NULL, unsignedFlag: 0x00, bytes: null };
+function buildStmtExecuteBuffer(statementId, params) {
+  const paramCount = params.length;
+  if (paramCount === 0) {
+    const frame = Buffer.allocUnsafe(14);
+    frame[0] = 10;
+    frame[1] = 0;
+    frame[2] = 0;
+    frame[3] = 0; // seq 0
+    frame[4] = COM_STMT_EXECUTE;
+    frame.writeUInt32LE(statementId, 5);
+    frame[9] = 0x00; // CURSOR_TYPE_NO_CURSOR
+    frame.writeUInt32LE(1, 10); // iteration_count = 1
+    return { framed: true, buf: frame, expectedSeq: 1 };
   }
-  if (typeof value === 'boolean') {
-    return { isNull: false, typeByte: MYSQL_TYPE_TINY, unsignedFlag: 0x00, bytes: Buffer.from([value ? 1 : 0]) };
-  }
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) {
-      throw new RangeError(`Cannot encode non-finite number parameter: ${value}`);
+
+  const nullBitmapLen = (paramCount + 7) >> 3;
+  // Pass 1: validate every parameter and compute exact byte sizes (zero allocs for primitives/strings/buffers/dates)
+  let valuesSize = 0;
+  /** @type {string[] | null} */
+  let serializedStrs = null;
+  /** @type {number[] | null} */
+  let strByteLens = null;
+
+  for (let i = 0; i < paramCount; i++) {
+    const v = params[i];
+    if (v === null || v === undefined) {
+      continue;
     }
-    if (Number.isInteger(value)) {
-      if (value >= -2147483648 && value <= 2147483647) {
-        const b = Buffer.allocUnsafe(4);
-        b.writeInt32LE(value, 0);
-        return { isNull: false, typeByte: MYSQL_TYPE_LONG, unsignedFlag: 0x00, bytes: b };
+    const tv = typeof v;
+    if (tv === 'number') {
+      if (!Number.isFinite(v)) {
+        throw new RangeError(`Cannot encode non-finite number parameter: ${v}`);
       }
-      if (Number.isSafeInteger(value)) {
-        const b = Buffer.allocUnsafe(8);
-        b.writeBigInt64LE(BigInt(value), 0);
-        return { isNull: false, typeByte: MYSQL_TYPE_LONGLONG, unsignedFlag: 0x00, bytes: b };
+      if (Number.isInteger(v) && v >= -2147483648 && v <= 2147483647) {
+        valuesSize += 4;
+      } else {
+        valuesSize += 8;
+      }
+    } else if (tv === 'string') {
+      const byteLen = Buffer.byteLength(v, 'utf8');
+      if (!strByteLens) strByteLens = new Array(paramCount);
+      strByteLens[i] = byteLen;
+      valuesSize += lenencIntSize(byteLen) + byteLen;
+    } else if (tv === 'boolean') {
+      valuesSize += 1;
+    } else if (tv === 'bigint') {
+      if (
+        (v >= 0n && v <= 0xffffffffffffffffn) ||
+        (v >= -0x8000000000000000n && v <= 0x7fffffffffffffffn)
+      ) {
+        valuesSize += 8;
+      } else {
+        const s = v.toString();
+        const byteLen = Buffer.byteLength(s, 'utf8');
+        if (!serializedStrs) serializedStrs = new Array(paramCount);
+        if (!strByteLens) strByteLens = new Array(paramCount);
+        serializedStrs[i] = s;
+        strByteLens[i] = byteLen;
+        valuesSize += lenencIntSize(byteLen) + byteLen;
+      }
+    } else if (Buffer.isBuffer(v)) {
+      valuesSize += lenencIntSize(v.length) + v.length;
+    } else if (ArrayBuffer.isView(v)) {
+      valuesSize += lenencIntSize(v.byteLength) + v.byteLength;
+    } else if (types.isArrayBuffer(v)) {
+      valuesSize += lenencIntSize(v.byteLength) + v.byteLength;
+    } else if (types.isDate(v)) {
+      if (Number.isNaN(v.getTime())) {
+        throw new RangeError('Cannot encode invalid Date parameter');
+      }
+      const year = v.getUTCFullYear();
+      if (year < 0 || year > 9999) {
+        throw new RangeError(`MySQL DATETIME year out of range: ${year}`);
+      }
+      valuesSize += 12;
+    } else if (tv === 'object') {
+      const s = JSON.stringify(v);
+      const byteLen = Buffer.byteLength(s, 'utf8');
+      if (!serializedStrs) serializedStrs = new Array(paramCount);
+      if (!strByteLens) strByteLens = new Array(paramCount);
+      serializedStrs[i] = s;
+      strByteLens[i] = byteLen;
+      valuesSize += lenencIntSize(byteLen) + byteLen;
+    } else {
+      const s = String(v);
+      const byteLen = Buffer.byteLength(s, 'utf8');
+      if (!serializedStrs) serializedStrs = new Array(paramCount);
+      if (!strByteLens) strByteLens = new Array(paramCount);
+      serializedStrs[i] = s;
+      strByteLens[i] = byteLen;
+      valuesSize += lenencIntSize(byteLen) + byteLen;
+    }
+  }
+
+  const payloadLen = 10 + nullBitmapLen + 1 + paramCount * 2 + valuesSize;
+  const singleFrame = payloadLen < MAX_PACKET_PAYLOAD;
+  const baseOff = singleFrame ? 4 : 0;
+  const buf = Buffer.allocUnsafe(baseOff + payloadLen);
+
+  if (singleFrame) {
+    buf[0] = payloadLen & 0xff;
+    buf[1] = (payloadLen >>> 8) & 0xff;
+    buf[2] = (payloadLen >>> 16) & 0xff;
+    buf[3] = 0; // seq 0
+  }
+
+  buf[baseOff] = COM_STMT_EXECUTE;
+  buf.writeUInt32LE(statementId, baseOff + 1);
+  buf[baseOff + 5] = 0x00; // CURSOR_TYPE_NO_CURSOR
+  buf.writeUInt32LE(1, baseOff + 6); // iteration_count = 1
+
+  const nullOff = baseOff + 10;
+  buf.fill(0, nullOff, nullOff + nullBitmapLen);
+  buf[nullOff + nullBitmapLen] = 0x01; // new_params_bind_flag = 1
+
+  let typeOff = nullOff + nullBitmapLen + 1;
+  let valOff = typeOff + paramCount * 2;
+
+  // Pass 2: write types, null bitmap, and binary values directly into the single buffer
+  for (let i = 0; i < paramCount; i++) {
+    const v = params[i];
+    if (v === null || v === undefined) {
+      buf[nullOff + (i >> 3)] |= 1 << (i & 7);
+      buf[typeOff] = MYSQL_TYPE_NULL;
+      buf[typeOff + 1] = 0x00;
+      typeOff += 2;
+      continue;
+    }
+    const tv = typeof v;
+    if (tv === 'number') {
+      if (Number.isInteger(v)) {
+        if (v >= -2147483648 && v <= 2147483647) {
+          buf[typeOff] = MYSQL_TYPE_LONG;
+          buf[typeOff + 1] = 0x00;
+          buf.writeInt32LE(v, valOff);
+          valOff += 4;
+        } else if (Number.isSafeInteger(v)) {
+          buf[typeOff] = MYSQL_TYPE_LONGLONG;
+          buf[typeOff + 1] = 0x00;
+          buf.writeBigInt64LE(BigInt(v), valOff);
+          valOff += 8;
+        } else {
+          buf[typeOff] = MYSQL_TYPE_DOUBLE;
+          buf[typeOff + 1] = 0x00;
+          buf.writeDoubleLE(v, valOff);
+          valOff += 8;
+        }
+      } else {
+        buf[typeOff] = MYSQL_TYPE_DOUBLE;
+        buf[typeOff + 1] = 0x00;
+        buf.writeDoubleLE(v, valOff);
+        valOff += 8;
+      }
+      typeOff += 2;
+    } else if (tv === 'string') {
+      const byteLen = /** @type {number[]} */ (strByteLens)[i];
+      buf[typeOff] = MYSQL_TYPE_VAR_STRING;
+      buf[typeOff + 1] = 0x00;
+      typeOff += 2;
+      valOff = writeLenencInt(buf, valOff, byteLen);
+      if (byteLen > 0) {
+        buf.write(v, valOff, byteLen, 'utf8');
+        valOff += byteLen;
+      }
+    } else if (tv === 'boolean') {
+      buf[typeOff] = MYSQL_TYPE_TINY;
+      buf[typeOff + 1] = 0x00;
+      typeOff += 2;
+      buf[valOff++] = v ? 1 : 0;
+    } else if (tv === 'bigint') {
+      if (v >= 0n && v <= 0xffffffffffffffffn) {
+        buf[typeOff] = MYSQL_TYPE_LONGLONG;
+        buf[typeOff + 1] = 0x80;
+        typeOff += 2;
+        buf.writeBigUInt64LE(v, valOff);
+        valOff += 8;
+      } else if (v >= -0x8000000000000000n && v <= 0x7fffffffffffffffn) {
+        buf[typeOff] = MYSQL_TYPE_LONGLONG;
+        buf[typeOff + 1] = 0x00;
+        typeOff += 2;
+        buf.writeBigInt64LE(v, valOff);
+        valOff += 8;
+      } else {
+        const s = /** @type {string[]} */ (serializedStrs)[i];
+        const byteLen = /** @type {number[]} */ (strByteLens)[i];
+        buf[typeOff] = MYSQL_TYPE_VAR_STRING;
+        buf[typeOff + 1] = 0x00;
+        typeOff += 2;
+        valOff = writeLenencInt(buf, valOff, byteLen);
+        buf.write(s, valOff, byteLen, 'utf8');
+        valOff += byteLen;
+      }
+    } else if (Buffer.isBuffer(v)) {
+      buf[typeOff] = MYSQL_TYPE_BLOB;
+      buf[typeOff + 1] = 0x00;
+      typeOff += 2;
+      valOff = writeLenencInt(buf, valOff, v.length);
+      if (v.length > 0) {
+        v.copy(buf, valOff);
+        valOff += v.length;
+      }
+    } else if (ArrayBuffer.isView(v)) {
+      buf[typeOff] = MYSQL_TYPE_BLOB;
+      buf[typeOff + 1] = 0x00;
+      typeOff += 2;
+      valOff = writeLenencInt(buf, valOff, v.byteLength);
+      if (v.byteLength > 0) {
+        buf.set(new Uint8Array(v.buffer, v.byteOffset, v.byteLength), valOff);
+        valOff += v.byteLength;
+      }
+    } else if (types.isArrayBuffer(v)) {
+      buf[typeOff] = MYSQL_TYPE_BLOB;
+      buf[typeOff + 1] = 0x00;
+      typeOff += 2;
+      valOff = writeLenencInt(buf, valOff, v.byteLength);
+      if (v.byteLength > 0) {
+        buf.set(new Uint8Array(v), valOff);
+        valOff += v.byteLength;
+      }
+    } else if (types.isDate(v)) {
+      buf[typeOff] = MYSQL_TYPE_DATETIME;
+      buf[typeOff + 1] = 0x00;
+      typeOff += 2;
+      buf[valOff] = 11; // binary DATETIME length with microseconds
+      buf.writeUInt16LE(v.getUTCFullYear(), valOff + 1);
+      buf[valOff + 3] = v.getUTCMonth() + 1;
+      buf[valOff + 4] = v.getUTCDate();
+      buf[valOff + 5] = v.getUTCHours();
+      buf[valOff + 6] = v.getUTCMinutes();
+      buf[valOff + 7] = v.getUTCSeconds();
+      buf.writeUInt32LE(v.getUTCMilliseconds() * 1000, valOff + 8);
+      valOff += 12;
+    } else {
+      const s = /** @type {string[]} */ (serializedStrs)[i];
+      const byteLen = /** @type {number[]} */ (strByteLens)[i];
+      buf[typeOff] = MYSQL_TYPE_VAR_STRING;
+      buf[typeOff + 1] = 0x00;
+      typeOff += 2;
+      valOff = writeLenencInt(buf, valOff, byteLen);
+      if (byteLen > 0) {
+        buf.write(s, valOff, byteLen, 'utf8');
+        valOff += byteLen;
       }
     }
-    const b = Buffer.allocUnsafe(8);
-    b.writeDoubleLE(value, 0);
-    return { isNull: false, typeByte: MYSQL_TYPE_DOUBLE, unsignedFlag: 0x00, bytes: b };
   }
-  if (typeof value === 'bigint') {
-    if (value >= 0n && value <= 0xffffffffffffffffn) {
-      const b = Buffer.allocUnsafe(8);
-      b.writeBigUInt64LE(value, 0);
-      return { isNull: false, typeByte: MYSQL_TYPE_LONGLONG, unsignedFlag: 0x80, bytes: b };
-    }
-    if (value >= -0x8000000000000000n && value <= 0x7fffffffffffffffn) {
-      const b = Buffer.allocUnsafe(8);
-      b.writeBigInt64LE(value, 0);
-      return { isNull: false, typeByte: MYSQL_TYPE_LONGLONG, unsignedFlag: 0x00, bytes: b };
-    }
-    return { isNull: false, typeByte: MYSQL_TYPE_VAR_STRING, unsignedFlag: 0x00, bytes: encodeLenencBytes(value.toString()) };
-  }
-  if (Buffer.isBuffer(value)) {
-    return { isNull: false, typeByte: MYSQL_TYPE_BLOB, unsignedFlag: 0x00, bytes: encodeLenencBytes(value) };
-  }
-  if (value instanceof Uint8Array) {
-    const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-    return { isNull: false, typeByte: MYSQL_TYPE_BLOB, unsignedFlag: 0x00, bytes: encodeLenencBytes(buf) };
-  }
-  if (value instanceof Date) {
-    if (Number.isNaN(value.getTime())) {
-      throw new RangeError('Cannot encode invalid Date parameter');
-    }
-    const year = value.getUTCFullYear();
-    if (year < 0 || year > 9999) {
-      throw new RangeError(`MySQL DATETIME year out of range: ${year}`);
-    }
-    const b = Buffer.allocUnsafe(12);
-    b[0] = 11; // binary DATETIME length with microseconds
-    b.writeUInt16LE(year, 1);
-    b[3] = value.getUTCMonth() + 1;
-    b[4] = value.getUTCDate();
-    b[5] = value.getUTCHours();
-    b[6] = value.getUTCMinutes();
-    b[7] = value.getUTCSeconds();
-    b.writeUInt32LE(value.getUTCMilliseconds() * 1000, 8);
-    return { isNull: false, typeByte: MYSQL_TYPE_DATETIME, unsignedFlag: 0x00, bytes: b };
-  }
-  if (typeof value === 'object') {
-    return { isNull: false, typeByte: MYSQL_TYPE_VAR_STRING, unsignedFlag: 0x00, bytes: encodeLenencBytes(JSON.stringify(value)) };
-  }
-  return { isNull: false, typeByte: MYSQL_TYPE_VAR_STRING, unsignedFlag: 0x00, bytes: encodeLenencBytes(String(value)) };
+
+  return { framed: singleFrame, buf, expectedSeq: 1 };
 }
 
 /**
@@ -1146,7 +1717,7 @@ class ByteQueue {
    * @returns {Buffer}
    */
   consume(n) {
-    if (n === 0) return Buffer.alloc(0);
+    if (n === 0) return EMPTY_BUFFER;
     const first = this._chunks[this._head];
     if (first.length - this._offset >= n) {
       const slice = first.subarray(this._offset, this._offset + n);
@@ -1180,7 +1751,7 @@ class ByteQueue {
   }
 
   clear() {
-    this._chunks = [];
+    this._chunks.length = 0;
     this._head = 0;
     this._offset = 0;
     this.length = 0;
@@ -1188,7 +1759,7 @@ class ByteQueue {
 
   _compact() {
     if (this._head >= this._chunks.length) {
-      this._chunks = [];
+      this._chunks.length = 0;
       this._head = 0;
       this._offset = 0;
     } else if (this._head > 64 && this._head * 2 >= this._chunks.length) {
@@ -1227,15 +1798,28 @@ function removeFallbackErrorListener(sock) {
 }
 
 /**
+ * @typedef {object} CachedPreparedStmt
+ * @property {number} statementId
+ * @property {number} numParams
+ * @property {number} numColumns
+ * @property {Buffer[] | null} colDefBufs
+ * @property {MysqlFieldInfo[] | null} fields
+ * @property {boolean} hasProtoCol
+ */
+
+/**
  * Low-level single MySQL 4.1+/8.x wire-protocol client over `node:net` / `node:tls`.
  */
 class MysqlWireClient extends EventEmitter {
   /**
    * @param {MysqlDriverConfig} config
+   * @param {MysqlDriver | null} [driver]
    */
-  constructor(config) {
+  constructor(config, driver = null) {
     super();
     this.config = config;
+    this._driver = driver;
+    this._idleSince = 0;
     /** @type {net.Socket | tls.TLSSocket | null} */
     this.socket = null;
     this.isTls = false;
@@ -1248,6 +1832,12 @@ class MysqlWireClient extends EventEmitter {
     this.clientCaps = 0;
     this.deprecateEof = false;
     this.statusFlags = 0;
+
+    // Per-connection LRU prepared statement cache
+    /** @type {Map<string, CachedPreparedStmt>} */
+    this._stmtCache = new Map();
+    this._lastStmtKey = '';
+    this._stmtCacheGeneration = driver ? driver._stmtCacheGeneration : 0;
 
     // Packet framing & multi-packet assembly state (chunk queue avoids O(N²) concat)
     this._recvQueue = new ByteQueue();
@@ -1262,6 +1852,10 @@ class MysqlWireClient extends EventEmitter {
     this._readyPackets = [];
     this._readyPacketsHead = 0;
     this._readyPacketBytes = 0;
+    /** @type {((p: { startSeqId: number, seqId: number, payload: Buffer }) => void) | null} */
+    this._waiterResolve = null;
+    /** @type {((e: Error) => void) | null} */
+    this._waiterReject = null;
     /** @type {Array<{ resolve: (p: { startSeqId: number, seqId: number, payload: Buffer }) => void, reject: (e: Error) => void }>} */
     this._packetWaiters = [];
 
@@ -1270,8 +1864,8 @@ class MysqlWireClient extends EventEmitter {
     this._connectingSockets = new Set();
 
     // Serialized command chain so wire protocol packets never interleave
-    /** @type {Promise<any>} */
-    this._commandTail = Promise.resolve();
+    /** @type {Promise<any> | null} */
+    this._commandTail = null;
     this._pendingCommands = 0;
 
     // Bound listener refs so we can cleanly swap TCP -> TLS socket
@@ -1281,10 +1875,17 @@ class MysqlWireClient extends EventEmitter {
     this._onErrorBound = (/** @type {Error} */ err) => {
       this._handleSocketFailure(err);
     };
+    this._onEndBound = () => {
+      if (!this.broken) {
+        this._handleSocketFailure(new Error('MySQL server closed the connection'));
+      }
+    };
     this._onCloseBound = () => {
       this.closed = true;
       if (!this.broken) {
         this.broken = true;
+        this._stmtCache.clear();
+        this._lastStmtKey = '';
         this._failPacketWaiters(new Error('MySQL connection closed unexpectedly'));
         this.emit('broken');
       }
@@ -1788,6 +2389,10 @@ class MysqlWireClient extends EventEmitter {
       let settled = false;
       const tlsSock = tls.connect({
         socket: rawSocket,
+        // `host` is what Node verifies the certificate against when no `servername` is set. Without it,
+        // an IP target (no SNI) was checked against 'localhost': a cert valid only for localhost was
+        // accepted for any IP, and a correct IP-SAN cert was rejected.
+        host: cfg.socketPath ? undefined : cfg.host,
         servername: cfg.socketPath || net.isIP(cfg.host) ? undefined : cfg.host,
         ...cfg.sslOptions,
       });
@@ -1826,6 +2431,7 @@ class MysqlWireClient extends EventEmitter {
   _attachListeners(sock) {
     sock.on('data', this._onDataBound);
     sock.on('error', this._onErrorBound);
+    sock.on('end', this._onEndBound);
     sock.on('close', this._onCloseBound);
   }
 
@@ -1833,14 +2439,96 @@ class MysqlWireClient extends EventEmitter {
   _detachListeners(sock) {
     sock.removeListener('data', this._onDataBound);
     sock.removeListener('error', this._onErrorBound);
+    sock.removeListener('end', this._onEndBound);
     sock.removeListener('close', this._onCloseBound);
   }
 
   /**
+   * Process one complete MySQL wire frame (handling multi-packet >= 16MiB reassembly).
+   * @param {number} pLen
+   * @param {number} seqId
+   * @param {Buffer} slice
+   */
+  _processFrame(pLen, seqId, slice) {
+    if (this._multiParts.length > 0 && seqId !== this._multiExpectedSeq) {
+      this._handleSocketFailure(
+        new Error(`MySQL multi-packet sequence mismatch: expected ${this._multiExpectedSeq}, got ${seqId}`)
+      );
+      return;
+    }
+
+    if (pLen === MAX_PACKET_PAYLOAD) {
+      if (this._multiParts.length === 0) {
+        this._multiStartSeq = seqId;
+      }
+      this._multiExpectedSeq = (seqId + 1) & 0xff;
+      this._multiBytes += pLen;
+      if (this._multiBytes > MAX_ACCUMULATED_PACKET_BYTES) {
+        this._handleSocketFailure(new Error('MySQL multi-packet payload exceeded maximum allowed size'));
+        return;
+      }
+      this._multiParts.push(slice);
+      return;
+    }
+
+    let startSeqId = seqId;
+    let fullPayload = slice;
+    if (this._multiParts.length > 0) {
+      startSeqId = this._multiStartSeq;
+      this._multiBytes += pLen;
+      if (this._multiBytes > MAX_ACCUMULATED_PACKET_BYTES) {
+        this._handleSocketFailure(new Error('MySQL multi-packet payload exceeded maximum allowed size'));
+        return;
+      }
+      this._multiParts.push(slice);
+      fullPayload = Buffer.concat(this._multiParts);
+      this._multiParts.length = 0;
+      this._multiBytes = 0;
+    }
+
+    this._enqueuePacket({ startSeqId, seqId, payload: fullPayload });
+  }
+
+  /**
    * Parse incoming TCP bytes into MySQL packets (including multi-packet >= 16MiB reassembly).
+   * Zero-copy linear scan fast path when no partial frame is buffered in `_recvQueue`.
    * @param {Buffer} chunk
    */
   _onData(chunk) {
+    if (chunk.length === 0) return;
+
+    // Fast path: scan directly over `chunk` when `_recvQueue` has no pending leftover fragment
+    if (this._recvQueue.length === 0) {
+      let off = 0;
+      const len = chunk.length;
+      while (off + 4 <= len) {
+        const pLen = chunk[off] | (chunk[off + 1] << 8) | (chunk[off + 2] << 16);
+        const total = 4 + pLen;
+        if (off + total > len) break;
+        const seqId = chunk[off + 3];
+        const payload = pLen === 0 ? EMPTY_BUFFER : chunk.subarray(off + 4, off + total);
+        off += total;
+        this._processFrame(pLen, seqId, payload);
+        if (this.broken || this.closed) return;
+      }
+      if (off < len) {
+        const tail = off === 0 ? chunk : chunk.subarray(off);
+        if (tail.length + this._readyPacketBytes + this._multiBytes > MAX_ACCUMULATED_PACKET_BYTES) {
+          this._handleSocketFailure(new Error('MySQL unread packet queue exceeded maximum allowed size'));
+          return;
+        }
+        this._recvQueue.push(tail);
+      }
+      return;
+    }
+
+    if (
+      this._recvQueue.length + chunk.length + this._readyPacketBytes + this._multiBytes >
+      MAX_ACCUMULATED_PACKET_BYTES
+    ) {
+      this._handleSocketFailure(new Error('MySQL unread packet queue exceeded maximum allowed size'));
+      return;
+    }
     this._recvQueue.push(chunk);
 
     while (this._recvQueue.length >= 4) {
@@ -1853,45 +2541,8 @@ class MysqlWireClient extends EventEmitter {
       }
 
       const rawFrame = this._recvQueue.consume(total);
-      const slice = Buffer.from(rawFrame.subarray(4));
-
-      if (this._multiParts.length > 0 && seqId !== this._multiExpectedSeq) {
-        this._handleSocketFailure(
-          new Error(`MySQL multi-packet sequence mismatch: expected ${this._multiExpectedSeq}, got ${seqId}`)
-        );
-        return;
-      }
-
-      if (pLen === MAX_PACKET_PAYLOAD) {
-        if (this._multiParts.length === 0) {
-          this._multiStartSeq = seqId;
-        }
-        this._multiExpectedSeq = (seqId + 1) & 0xff;
-        this._multiBytes += pLen;
-        if (this._multiBytes > MAX_ACCUMULATED_PACKET_BYTES) {
-          this._handleSocketFailure(new Error('MySQL multi-packet payload exceeded maximum allowed size'));
-          return;
-        }
-        this._multiParts.push(slice);
-        continue;
-      }
-
-      let startSeqId = seqId;
-      let fullPayload = slice;
-      if (this._multiParts.length > 0) {
-        startSeqId = this._multiStartSeq;
-        this._multiBytes += pLen;
-        if (this._multiBytes > MAX_ACCUMULATED_PACKET_BYTES) {
-          this._handleSocketFailure(new Error('MySQL multi-packet payload exceeded maximum allowed size'));
-          return;
-        }
-        this._multiParts.push(slice);
-        fullPayload = Buffer.concat(this._multiParts);
-        this._multiParts = [];
-        this._multiBytes = 0;
-      }
-
-      this._enqueuePacket({ startSeqId, seqId, payload: fullPayload });
+      const slice = pLen === 0 ? EMPTY_BUFFER : rawFrame.subarray(4);
+      this._processFrame(pLen, seqId, slice);
       if (this.broken || this.closed) return;
     }
   }
@@ -1900,9 +2551,26 @@ class MysqlWireClient extends EventEmitter {
    * @param {{ startSeqId: number, seqId: number, payload: Buffer }} packet
    */
   _enqueuePacket(packet) {
+    if (this._waiterResolve !== null) {
+      const resolve = this._waiterResolve;
+      this._waiterResolve = null;
+      this._waiterReject = null;
+      resolve(packet);
+      return;
+    }
     if (this._packetWaiters.length > 0) {
       const waiter = /** @type {NonNullable<typeof this._packetWaiters[0]>} */ (this._packetWaiters.shift());
       waiter.resolve(packet);
+      return;
+    }
+    if (this.connected && this._pendingCommands === 0) {
+      // Unsolicited packet on an idle connection (e.g., MySQL 8 ER_CLIENT_INTERACTION_TIMEOUT 4031
+      // or ER_SERVER_SHUTDOWN 1053). Evict immediately so a dead socket is never handed to borrowers.
+      const err =
+        packet.payload.length > 0 && packet.payload[0] === 0xff
+          ? parseErrPacket(packet.payload)
+          : new Error('Unexpected unsolicited packet received on idle MySQL connection');
+      this._handleSocketFailure(err);
       return;
     }
     if (
@@ -1917,29 +2585,56 @@ class MysqlWireClient extends EventEmitter {
   }
 
   /**
+   * Synchronously dequeue a ready packet if buffered, validating sequence ID.
+   * Returns `null` when the caller must await the next TCP chunk.
+   * @param {number} [expectedSeq]
+   * @returns {{ startSeqId: number, seqId: number, payload: Buffer } | null}
+   */
+  _takeReadyPacket(expectedSeq) {
+    if (this._readyPacketsHead >= this._readyPackets.length) {
+      return null;
+    }
+    const pkt = this._readyPackets[this._readyPacketsHead];
+    this._readyPackets[this._readyPacketsHead] = /** @type {any} */ (undefined);
+    this._readyPacketsHead++;
+    this._readyPacketBytes -= pkt.payload.length;
+    if (this._readyPacketsHead >= this._readyPackets.length) {
+      this._readyPackets.length = 0;
+      this._readyPacketsHead = 0;
+    } else if (this._readyPacketsHead > 64 && this._readyPacketsHead * 2 >= this._readyPackets.length) {
+      this._readyPackets = this._readyPackets.slice(this._readyPacketsHead);
+      this._readyPacketsHead = 0;
+    }
+    if (expectedSeq !== undefined) {
+      const exp = expectedSeq & 0xff;
+      if (pkt.startSeqId !== exp) {
+        const err = new Error(`MySQL packet sequence mismatch: expected ${exp}, got ${pkt.startSeqId}`);
+        this._handleSocketFailure(err);
+        throw err;
+      }
+    }
+    return pkt;
+  }
+
+  /**
    * Read the next raw logical packet from the stream without sequence checking.
    * @returns {Promise<{ startSeqId: number, seqId: number, payload: Buffer }>}
    */
   _readRawPacket() {
-    if (this._readyPacketCount > 0) {
-      const pkt = this._readyPackets[this._readyPacketsHead];
-      this._readyPackets[this._readyPacketsHead] = /** @type {any} */ (undefined);
-      this._readyPacketsHead++;
-      this._readyPacketBytes -= pkt.payload.length;
-      if (this._readyPacketsHead >= this._readyPackets.length) {
-        this._readyPackets = [];
-        this._readyPacketsHead = 0;
-      } else if (this._readyPacketsHead > 64 && this._readyPacketsHead * 2 >= this._readyPackets.length) {
-        this._readyPackets = this._readyPackets.slice(this._readyPacketsHead);
-        this._readyPacketsHead = 0;
-      }
-      return Promise.resolve(pkt);
+    const ready = this._takeReadyPacket();
+    if (ready !== null) {
+      return Promise.resolve(ready);
     }
     if (this.broken || this.closed) {
       return Promise.reject(new Error('MySQL connection is closed'));
     }
     return new Promise((resolve, reject) => {
-      this._packetWaiters.push({ resolve, reject });
+      if (this._waiterResolve === null) {
+        this._waiterResolve = resolve;
+        this._waiterReject = reject;
+      } else {
+        this._packetWaiters.push({ resolve, reject });
+      }
     });
   }
 
@@ -1949,6 +2644,10 @@ class MysqlWireClient extends EventEmitter {
    * @returns {Promise<{ startSeqId: number, seqId: number, payload: Buffer }>}
    */
   async _readPacket(expectedSeq) {
+    const ready = this._takeReadyPacket(expectedSeq);
+    if (ready !== null) {
+      return ready;
+    }
     const pkt = await this._readRawPacket();
     if (expectedSeq !== undefined) {
       const exp = expectedSeq & 0xff;
@@ -1977,11 +2676,93 @@ class MysqlWireClient extends EventEmitter {
   }
 
   /**
+   * Write a single-byte command + UTF-8 SQL string (e.g. `COM_QUERY` / `COM_STMT_PREPARE`) in one buffer allocation.
+   * @param {number} commandByte
+   * @param {string} sql
+   * @returns {number}
+   */
+  _writeSqlCommand(commandByte, sql) {
+    if (!this.socket || this.broken || this.closed) {
+      throw new Error('MySQL connection is closed');
+    }
+    const sqlBytes = Buffer.byteLength(sql, 'utf8');
+    const payloadLen = 1 + sqlBytes;
+    if (payloadLen < MAX_PACKET_PAYLOAD) {
+      const frame = Buffer.allocUnsafe(4 + payloadLen);
+      frame[0] = payloadLen & 0xff;
+      frame[1] = (payloadLen >>> 8) & 0xff;
+      frame[2] = (payloadLen >>> 16) & 0xff;
+      frame[3] = 0; // seq 0
+      frame[4] = commandByte;
+      if (sqlBytes > 0) {
+        frame.write(sql, 5, sqlBytes, 'utf8');
+      }
+      this.socket.write(frame);
+      return 1;
+    }
+    const payload = Buffer.allocUnsafe(payloadLen);
+    payload[0] = commandByte;
+    payload.write(sql, 1, sqlBytes, 'utf8');
+    return this._writePacket(payload, 0);
+  }
+
+  /**
+   * Send a fire-and-forget `COM_STMT_CLOSE` (`0x19`) frame (produces no server response packet).
+   * @param {number} statementId
+   */
+  _sendStmtClose(statementId) {
+    if (!this.socket || this.broken || this.closed) return;
+    try {
+      const frame = Buffer.allocUnsafe(9);
+      frame[0] = 5;
+      frame[1] = 0;
+      frame[2] = 0;
+      frame[3] = 0; // seq 0
+      frame[4] = COM_STMT_CLOSE;
+      frame.writeUInt32LE(statementId, 5);
+      this.socket.write(frame);
+    } catch {
+      // Ignore close write failure if socket already tore down
+    }
+  }
+
+  /**
+   * Close all cached prepared statements on this wire connection via a single coalesced write and clear the cache.
+   */
+  _flushStatementCache() {
+    this._lastStmtKey = '';
+    const count = this._stmtCache.size;
+    if (count === 0) return;
+    if (!this.broken && !this.closed && this.socket && !this.socket.destroyed) {
+      try {
+        const buf = Buffer.allocUnsafe(count * 9);
+        let off = 0;
+        for (const entry of this._stmtCache.values()) {
+          buf[off] = 5;
+          buf[off + 1] = 0;
+          buf[off + 2] = 0;
+          buf[off + 3] = 0;
+          buf[off + 4] = COM_STMT_CLOSE;
+          buf.writeUInt32LE(entry.statementId, off + 5);
+          off += 9;
+        }
+        this.socket.write(buf);
+      } catch {
+        // Ignore close write failure if socket already tore down
+      }
+    }
+    this._stmtCache.clear();
+    this._lastStmtKey = '';
+  }
+
+  /**
    * @param {Error} err
    */
   _handleSocketFailure(err) {
     if (this.broken) return;
     this.broken = true;
+    this._stmtCache.clear();
+    this._lastStmtKey = '';
     this.socket?.destroy();
     this._failPacketWaiters(err);
     this.emit('broken', err);
@@ -1991,6 +2772,12 @@ class MysqlWireClient extends EventEmitter {
    * @param {Error} err
    */
   _failPacketWaiters(err) {
+    if (this._waiterReject !== null) {
+      const reject = this._waiterReject;
+      this._waiterResolve = null;
+      this._waiterReject = null;
+      reject(err);
+    }
     while (this._packetWaiters.length > 0) {
       const w = this._packetWaiters.shift();
       w?.reject(err);
@@ -1999,7 +2786,8 @@ class MysqlWireClient extends EventEmitter {
 
   /**
    * Run a command exclusively on this wire connection.
-   * Registers abort listener immediately so queued commands reject promptly on abort.
+   * Uses a zero-queue synchronous-start fast path when uncontended and no `AbortSignal` is supplied;
+   * registers abort listener immediately on the serialized slow path so queued commands reject promptly on abort.
    * @template T
    * @param {() => Promise<T>} fn
    * @param {AbortSignal} [signal]
@@ -2011,6 +2799,26 @@ class MysqlWireClient extends EventEmitter {
     }
     if (signal?.aborted) {
       return Promise.reject(toAbortError(signal));
+    }
+
+    // Fast path: uncontended connection without AbortSignal — start synchronously (0 extra microtasks!)
+    if (this._pendingCommands === 0 && !signal) {
+      this._pendingCommands = 1;
+      let settledSync = false;
+      /** @type {Promise<T>} */
+      const p = (async () => {
+        try {
+          return await fn();
+        } finally {
+          settledSync = true;
+          this._pendingCommands--;
+          if (this._commandTail === p) this._commandTail = null;
+        }
+      })();
+      if (!settledSync) {
+        this._commandTail = p;
+      }
+      return p;
     }
 
     this._pendingCommands++;
@@ -2083,11 +2891,17 @@ class MysqlWireClient extends EventEmitter {
         }
       };
 
-      const resultPromise = this._commandTail.then(exec, exec);
-      this._commandTail = resultPromise.then(
-        () => undefined,
-        () => undefined
+      const baseTail = this._commandTail ?? Promise.resolve();
+      const resultPromise = baseTail.then(exec, exec);
+      const nextTail = resultPromise.then(
+        () => {
+          if (this._commandTail === nextTail) this._commandTail = null;
+        },
+        () => {
+          if (this._commandTail === nextTail) this._commandTail = null;
+        }
       );
+      this._commandTail = nextTail;
       resultPromise.then(
         (val) => {
           releasePending();
@@ -2123,11 +2937,12 @@ class MysqlWireClient extends EventEmitter {
    * and validate sequence numbers throughout.
    * @param {number} expectedSeq
    * @param {boolean} isBinary
+   * @param {CachedPreparedStmt | null} [cachedStmt]
    * @returns {Promise<{ result: QueryResult, nextSeq: number }>}
    */
-  async _readSingleResult(expectedSeq, isBinary) {
+  async _readSingleResult(expectedSeq, isBinary, cachedStmt = null) {
     let seq = expectedSeq & 0xff;
-    const first = await this._readPacket(seq);
+    const first = this._takeReadyPacket(seq) ?? (await this._readPacket(seq));
     seq = (first.seqId + 1) & 0xff;
     if (first.payload.length === 0) {
       throw new Error('Empty MySQL response packet');
@@ -2157,16 +2972,116 @@ class MysqlWireClient extends EventEmitter {
     if (!Number.isInteger(colCount) || colCount < 1 || colCount > MAX_RESULT_COLUMNS) {
       throw new Error(`Invalid MySQL result set column count: ${colCountVal}`);
     }
+
     /** @type {MysqlFieldInfo[]} */
-    const fields = [];
-    for (let i = 0; i < colCount; i++) {
-      const colPkt = await this._readPacket(seq);
-      seq = (colPkt.seqId + 1) & 0xff;
-      fields.push(parseColumnDefinition(colPkt.payload));
+    let fields;
+    let hasProtoCol = false;
+    let reusedCachedFields = false;
+
+    if (
+      isBinary &&
+      cachedStmt !== null &&
+      cachedStmt.fields !== null &&
+      cachedStmt.colDefBufs !== null &&
+      cachedStmt.fields.length === colCount
+    ) {
+      const cachedFields = cachedStmt.fields;
+      const cachedBufs = cachedStmt.colDefBufs;
+      let allMatch = true;
+      /** @type {MysqlFieldInfo[] | null} */
+      let freshFields = null;
+      /** @type {Buffer[] | null} */
+      let freshBufs = null;
+      let freshTotalBytes = 0;
+
+      for (let i = 0; i < colCount; i++) {
+        const colPkt = this._takeReadyPacket(seq) ?? (await this._readPacket(seq));
+        seq = (colPkt.seqId + 1) & 0xff;
+        if (allMatch && colPkt.payload.equals(cachedBufs[i])) {
+          continue;
+        }
+        if (allMatch) {
+          allMatch = false;
+          freshFields = new Array(colCount);
+          freshBufs = colCount <= MAX_CACHED_COLDEF_COLUMNS ? new Array(colCount) : null;
+          for (let j = 0; j < i; j++) {
+            freshFields[j] = cachedFields[j];
+            if (cachedFields[j].name === '__proto__') hasProtoCol = true;
+            if (freshBufs) {
+              freshBufs[j] = cachedBufs[j];
+              freshTotalBytes += cachedBufs[j].length;
+            }
+          }
+        }
+        const parsed = parseColumnDefinition(colPkt.payload);
+        if (parsed.name === '__proto__') hasProtoCol = true;
+        /** @type {MysqlFieldInfo[]} */ (freshFields)[i] = parsed;
+        if (freshBufs) {
+          freshTotalBytes += colPkt.payload.length;
+          if (freshTotalBytes <= MAX_CACHED_COLDEF_BYTES) {
+            freshBufs[i] = Buffer.from(colPkt.payload);
+          } else {
+            freshBufs = null;
+          }
+        }
+      }
+
+      if (allMatch) {
+        fields = cachedFields;
+        hasProtoCol = cachedStmt.hasProtoCol;
+        reusedCachedFields = true;
+      } else {
+        fields = /** @type {MysqlFieldInfo[]} */ (freshFields);
+        if (freshBufs) {
+          for (let k = 0; k < fields.length; k++) {
+            if (!Object.isFrozen(fields[k])) Object.freeze(fields[k]);
+          }
+          cachedStmt.fields = fields;
+          cachedStmt.colDefBufs = freshBufs;
+          cachedStmt.hasProtoCol = hasProtoCol;
+          reusedCachedFields = true;
+        } else {
+          cachedStmt.fields = null;
+          cachedStmt.colDefBufs = null;
+          cachedStmt.hasProtoCol = false;
+        }
+      }
+    } else {
+      fields = new Array(colCount);
+      const shouldCacheColDefs = isBinary && cachedStmt !== null && colCount <= MAX_CACHED_COLDEF_COLUMNS;
+      /** @type {Buffer[] | null} */
+      let colDefBufs = shouldCacheColDefs ? new Array(colCount) : null;
+      let totalColDefBytes = 0;
+
+      for (let i = 0; i < colCount; i++) {
+        const colPkt = this._takeReadyPacket(seq) ?? (await this._readPacket(seq));
+        seq = (colPkt.seqId + 1) & 0xff;
+        const parsed = parseColumnDefinition(colPkt.payload);
+        if (parsed.name === '__proto__') hasProtoCol = true;
+        fields[i] = parsed;
+        if (colDefBufs) {
+          totalColDefBytes += colPkt.payload.length;
+          if (totalColDefBytes <= MAX_CACHED_COLDEF_BYTES) {
+            colDefBufs[i] = Buffer.from(colPkt.payload);
+          } else {
+            colDefBufs = null;
+          }
+        }
+      }
+
+      if (cachedStmt !== null && colDefBufs !== null) {
+        for (let k = 0; k < fields.length; k++) {
+          Object.freeze(fields[k]);
+        }
+        cachedStmt.fields = fields;
+        cachedStmt.colDefBufs = colDefBufs;
+        cachedStmt.hasProtoCol = hasProtoCol;
+        reusedCachedFields = true;
+      }
     }
 
     if (!this.deprecateEof) {
-      const eof = await this._readPacket(seq);
+      const eof = this._takeReadyPacket(seq) ?? (await this._readPacket(seq));
       seq = (eof.seqId + 1) & 0xff;
       if (eof.payload.length === 0) {
         throw new Error('Empty MySQL EOF packet after column definitions');
@@ -2188,30 +3103,34 @@ class MysqlWireClient extends EventEmitter {
     /** @type {Record<string, any>[]} */
     const rows = [];
     while (true) {
-      const rowPkt = await this._readPacket(seq);
+      const rowPkt = this._takeReadyPacket(seq) ?? (await this._readPacket(seq));
       seq = (rowPkt.seqId + 1) & 0xff;
-      if (rowPkt.payload.length === 0) {
+      const payload = rowPkt.payload;
+      if (payload.length === 0) {
         throw new Error('Empty MySQL row packet');
       }
-      if (rowPkt.payload[0] === 0xff) {
+      const p0 = payload[0];
+      if (p0 === 0xff) {
         this.statusFlags &= ~SERVER_MORE_RESULTS_EXISTS;
-        const err = parseErrPacket(rowPkt.payload);
+        const err = parseErrPacket(payload);
         /** @type {any} */ (err)._mysqlServerError = true;
         throw err;
       }
-      if (isResultSetTerminator(rowPkt.payload, this.deprecateEof)) {
+      if (p0 === 0xfe && isResultSetTerminator(payload, this.deprecateEof)) {
         if (this.deprecateEof) {
-          this.statusFlags = parseOkPacket(rowPkt.payload).statusFlags;
-        } else if (rowPkt.payload.length >= 5) {
-          this.statusFlags = rowPkt.payload.readUInt16LE(3);
+          this.statusFlags = parseOkPacket(payload).statusFlags;
+        } else if (payload.length >= 5) {
+          this.statusFlags = payload.readUInt16LE(3);
         }
         break;
       }
-      rows.push(isBinary ? parseBinaryRow(rowPkt.payload, fields) : parseTextRow(rowPkt.payload, fields));
+      rows.push(
+        isBinary ? parseBinaryRow(payload, fields, hasProtoCol) : parseTextRow(payload, fields, hasProtoCol)
+      );
     }
 
     return {
-      result: { rows, rowCount: rows.length, fields },
+      result: { rows, rowCount: rows.length, fields: reusedCachedFields ? fields.slice() : fields },
       nextSeq: seq,
     };
   }
@@ -2221,21 +3140,50 @@ class MysqlWireClient extends EventEmitter {
    * indicated by `SERVER_MORE_RESULTS_EXISTS` (`0x0008`).
    * @param {number} initialExpectedSeq
    * @param {boolean} isBinary
+   * @param {CachedPreparedStmt | null} [cachedStmt]
    * @returns {Promise<QueryResult>}
    */
-  async _readAllResults(initialExpectedSeq, isBinary) {
-    const first = await this._readSingleResult(initialExpectedSeq, isBinary);
+  async _readAllResults(initialExpectedSeq, isBinary, cachedStmt = null) {
+    const first = await this._readSingleResult(initialExpectedSeq, isBinary, cachedStmt);
+    if ((this.statusFlags & SERVER_MORE_RESULTS_EXISTS) === 0) {
+      return first.result;
+    }
     let seq = first.nextSeq;
     let count = 1;
     while ((this.statusFlags & SERVER_MORE_RESULTS_EXISTS) !== 0) {
       if (count >= MAX_RESULT_SETS) {
         throw new Error(`MySQL multi-result set count exceeded limit (${MAX_RESULT_SETS})`);
       }
-      const next = await this._readSingleResult(seq, isBinary);
+      const next = await this._readSingleResult(seq, isBinary, null);
       seq = next.nextSeq;
       count++;
     }
     return first.result;
+  }
+
+  /**
+   * Apply session-local (`USE`) or pool-wide schema DDL (`CREATE`/`ALTER`/`DROP`/`RENAME`/`TRUNCATE`)
+   * prepared-statement cache invalidation.
+   * @param {'none' | 'local' | 'global'} scope
+   */
+  _applyStmtCacheInvalidation(scope) {
+    if (scope === 'none') return;
+    this._flushStatementCache();
+    if (scope === 'global' && this._driver) {
+      this._driver.clearStatementCache();
+      this._stmtCacheGeneration = this._driver._stmtCacheGeneration;
+    }
+  }
+
+  /**
+   * Invalidate per-connection and/or pool-wide prepared statement caches after executing DDL or `USE`.
+   * @param {string} sql
+   */
+  _invalidateStmtCacheForSql(sql) {
+    const scope = classifyStmtCacheInvalidation(sql);
+    if (scope !== 'none') {
+      this._applyStmtCacheInvalidation(scope);
+    }
   }
 
   /**
@@ -2244,14 +3192,12 @@ class MysqlWireClient extends EventEmitter {
    * @returns {Promise<QueryResult>}
    */
   async _executeTextQuery(sql) {
-    const sqlBuf = Buffer.from(sql, 'utf8');
-    const payload = Buffer.allocUnsafe(1 + sqlBuf.length);
-    payload[0] = COM_QUERY;
-    sqlBuf.copy(payload, 1);
-    const expectedSeq = this._writePacket(payload, 0);
+    const expectedSeq = this._writeSqlCommand(COM_QUERY, sql);
 
     try {
-      return await this._readAllResults(expectedSeq, false);
+      const res = await this._readAllResults(expectedSeq, false, null);
+      this._invalidateStmtCacheForSql(sql);
+      return res;
     } catch (err) {
       if (!/** @type {any} */ (err)?._mysqlServerError) {
         this._handleSocketFailure(err instanceof Error ? err : new Error(String(err)));
@@ -2261,24 +3207,16 @@ class MysqlWireClient extends EventEmitter {
   }
 
   /**
-   * Execute Binary Prepared Statement Protocol (`COM_STMT_PREPARE` -> `COM_STMT_EXECUTE` -> `COM_STMT_CLOSE`).
+   * Send `COM_STMT_PREPARE` for `sql` and drain parameter/column metadata packets.
    * @param {string} sql
-   * @param {any[]} params
-   * @returns {Promise<QueryResult>}
+   * @returns {Promise<{ statementId: number, numParams: number, numColumns: number }>}
    */
-  async _executePrepared(sql, params) {
-    // 1. COM_STMT_PREPARE
-    const sqlBuf = Buffer.from(sql, 'utf8');
-    const prepPayload = Buffer.allocUnsafe(1 + sqlBuf.length);
-    prepPayload[0] = COM_STMT_PREPARE;
-    sqlBuf.copy(prepPayload, 1);
-    let prepSeq = this._writePacket(prepPayload, 0);
-
-    let statementId = 0;
-    let numParams = 0;
+  async _prepareStatement(sql) {
+    let prepSeq = this._writeSqlCommand(COM_STMT_PREPARE, sql);
     let prepProtocolError = false;
+
     try {
-      const prepOk = await this._readPacket(prepSeq);
+      const prepOk = this._takeReadyPacket(prepSeq) ?? (await this._readPacket(prepSeq));
       prepSeq = (prepOk.seqId + 1) & 0xff;
       if (prepOk.payload.length === 0) {
         throw new Error('Empty COM_STMT_PREPARE_OK response');
@@ -2291,18 +3229,18 @@ class MysqlWireClient extends EventEmitter {
         throw new Error('Malformed COM_STMT_PREPARE_OK response');
       }
 
-      statementId = prepOk.payload.readUInt32LE(1);
+      const statementId = prepOk.payload.readUInt32LE(1);
       const numColumns = prepOk.payload.readUInt16LE(5);
-      numParams = prepOk.payload.readUInt16LE(7);
+      const numParams = prepOk.payload.readUInt16LE(7);
 
       // Drain parameter definition packets
       if (numParams > 0) {
         for (let i = 0; i < numParams; i++) {
-          const p = await this._readPacket(prepSeq);
+          const p = this._takeReadyPacket(prepSeq) ?? (await this._readPacket(prepSeq));
           prepSeq = (p.seqId + 1) & 0xff;
         }
         if (!this.deprecateEof) {
-          const eof = await this._readPacket(prepSeq); // intermediate EOF
+          const eof = this._takeReadyPacket(prepSeq) ?? (await this._readPacket(prepSeq));
           prepSeq = (eof.seqId + 1) & 0xff;
           if (eof.payload.length === 0) {
             throw new Error('Empty MySQL EOF packet after prepared statement parameter definitions');
@@ -2321,11 +3259,11 @@ class MysqlWireClient extends EventEmitter {
       // Drain column definition packets
       if (numColumns > 0) {
         for (let i = 0; i < numColumns; i++) {
-          const c = await this._readPacket(prepSeq);
+          const c = this._takeReadyPacket(prepSeq) ?? (await this._readPacket(prepSeq));
           prepSeq = (c.seqId + 1) & 0xff;
         }
         if (!this.deprecateEof) {
-          const eof = await this._readPacket(prepSeq); // intermediate EOF
+          const eof = this._takeReadyPacket(prepSeq) ?? (await this._readPacket(prepSeq));
           prepSeq = (eof.seqId + 1) & 0xff;
           if (eof.payload.length === 0) {
             throw new Error('Empty MySQL EOF packet after prepared statement column definitions');
@@ -2340,75 +3278,202 @@ class MysqlWireClient extends EventEmitter {
           }
         }
       }
+
+      return { statementId, numParams, numColumns };
     } catch (err) {
       if (!prepProtocolError) {
         this._handleSocketFailure(err instanceof Error ? err : new Error(String(err)));
       }
       throw err;
     }
+  }
 
-    try {
-      if (params.length !== numParams) {
-        throw new Error(`Prepared statement expects ${numParams} parameter(s), received ${params.length}`);
+  /**
+   * Execute Binary Prepared Statement Protocol with per-connection LRU statement caching
+   * (`COM_STMT_PREPARE` once -> `COM_STMT_EXECUTE` on cache hits -> `COM_STMT_CLOSE` on LRU eviction or teardown).
+   * Automatically evicts & retries once on `ER_UNKNOWN_STMT_HANDLER` (1243) or `ER_NEED_REPREPARE` (1615),
+   * and flushes cache & retries once on `ER_MAX_PREPARED_STMT_COUNT_REACHED` (1461).
+   * @param {string} sql
+   * @param {any[]} params
+   * @param {boolean} [allowStaleRetry]
+   * @returns {Promise<QueryResult>}
+   */
+  async _executePrepared(sql, params, allowStaleRetry = true) {
+    if (this._driver && this._stmtCacheGeneration !== this._driver._stmtCacheGeneration) {
+      this._flushStatementCache();
+      this._stmtCacheGeneration = this._driver._stmtCacheGeneration;
+    }
+
+    const maxCached = this.config.maxCachedStatements;
+    let cachedEntry = maxCached > 0 ? this._stmtCache.get(sql) ?? null : null;
+    let fromCache = cachedEntry !== null;
+
+    if (cachedEntry !== null) {
+      // Refresh LRU order (skip Map mutation when running identical SQL consecutively)
+      if (this._lastStmtKey !== sql) {
+        this._stmtCache.delete(sql);
+        this._stmtCache.set(sql, cachedEntry);
+        this._lastStmtKey = sql;
+      }
+    } else {
+      /** @type {{ statementId: number, numParams: number, numColumns: number }} */
+      let prepared;
+      try {
+        prepared = await this._prepareStatement(sql);
+      } catch (err) {
+        const hasCachedStmts =
+          this._stmtCache.size > 0 || (this._driver !== null && this._driver.statementCacheSize > 0);
+        if (
+          err instanceof MysqlError &&
+          err.errno === 1461 /* ER_MAX_PREPARED_STMT_COUNT_REACHED */ &&
+          hasCachedStmts &&
+          !this.broken &&
+          !this.closed
+        ) {
+          this._flushStatementCache();
+          if (this._driver) {
+            this._driver.clearStatementCache();
+            this._stmtCacheGeneration = this._driver._stmtCacheGeneration;
+          }
+          prepared = await this._prepareStatement(sql);
+        } else {
+          throw err;
+        }
       }
 
-      // 2. Build COM_STMT_EXECUTE packet BEFORE writing so encode errors do not desync the stream
-      const header = Buffer.allocUnsafe(10);
-      header[0] = COM_STMT_EXECUTE;
-      header.writeUInt32LE(statementId, 1);
-      header[5] = 0x00; // CURSOR_TYPE_NO_CURSOR
-      header.writeUInt32LE(1, 6); // iteration_count = 1
+      if (params.length !== prepared.numParams) {
+        this._sendStmtClose(prepared.statementId);
+        throw new Error(`Prepared statement expects ${prepared.numParams} parameter(s), received ${params.length}`);
+      }
 
-      /** @type {Buffer[]} */
-      const execParts = [header];
+      // Build/validate COM_STMT_EXECUTE BEFORE caching or writing so invalid params never pollute cache or desync wire
+      let execFrame;
+      try {
+        execFrame = buildStmtExecuteBuffer(prepared.statementId, params);
+      } catch (err) {
+        this._sendStmtClose(prepared.statementId);
+        throw err;
+      }
 
-      if (params.length > 0) {
-        const encoded = params.map(encodeBinaryParam);
-        const nullBitmapLen = Math.floor((encoded.length + 7) / 8);
-        const nullBitmap = Buffer.alloc(nullBitmapLen);
-        const typesBuf = Buffer.allocUnsafe(encoded.length * 2);
-        /** @type {Buffer[]} */
-        const valueBufs = [];
-
-        for (let i = 0; i < encoded.length; i++) {
-          const p = encoded[i];
-          if (p.isNull) {
-            nullBitmap[Math.floor(i / 8)] |= 1 << (i % 8);
-          }
-          typesBuf[i * 2] = p.typeByte;
-          typesBuf[i * 2 + 1] = p.unsignedFlag;
-          if (!p.isNull && p.bytes) {
-            valueBufs.push(p.bytes);
+      const invalidationScope = classifyStmtCacheInvalidation(sql);
+      const canCache =
+        maxCached > 0 &&
+        sql.length <= MAX_CACHED_STMT_SQL_LENGTH &&
+        invalidationScope === 'none';
+      if (canCache) {
+        if (this._stmtCache.size >= maxCached) {
+          const oldestKey = this._stmtCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            const oldest = this._stmtCache.get(oldestKey);
+            this._stmtCache.delete(oldestKey);
+            if (this._lastStmtKey === oldestKey) this._lastStmtKey = '';
+            if (oldest) this._sendStmtClose(oldest.statementId);
           }
         }
-
-        execParts.push(nullBitmap, Buffer.from([0x01]), typesBuf, ...valueBufs);
+        cachedEntry = {
+          statementId: prepared.statementId,
+          numParams: prepared.numParams,
+          numColumns: prepared.numColumns,
+          colDefBufs: null,
+          fields: null,
+          hasProtoCol: false,
+        };
+        this._stmtCache.set(sql, cachedEntry);
+        this._lastStmtKey = sql;
       }
 
-      const execPacket = Buffer.concat(execParts);
-      const execExpectedSeq = this._writePacket(execPacket, 0);
-
+      let stmtClosed = false;
       try {
-        return await this._readAllResults(execExpectedSeq, true);
+        const execExpectedSeq = this._writeExecBuffer(execFrame);
+        const res = await this._readAllResults(execExpectedSeq, true, cachedEntry);
+        if (invalidationScope !== 'none') {
+          this._applyStmtCacheInvalidation(invalidationScope);
+        }
+        return res;
       } catch (err) {
         if (!/** @type {any} */ (err)?._mysqlServerError) {
           this._handleSocketFailure(err instanceof Error ? err : new Error(String(err)));
+        } else if (err instanceof MysqlError && err.errno === 1243 /* ER_UNKNOWN_STMT_HANDLER */) {
+          // Backend session lost prepared statements (e.g., proxy/Aurora ZDP swap): drop the
+          // unknown entry and flush remaining cached handles via COM_STMT_CLOSE (which MySQL
+          // silently ignores for unknown IDs) so neither server handles leak nor IDs collide.
+          this._stmtCache.delete(sql);
+          this._flushStatementCache();
+        } else if (err instanceof MysqlError && err.errno === 1615 /* ER_NEED_REPREPARE */) {
+          if (cachedEntry !== null) {
+            this._stmtCache.delete(sql);
+            if (this._lastStmtKey === sql) this._lastStmtKey = '';
+          }
+          stmtClosed = true;
+          this._sendStmtClose(prepared.statementId);
+          if (allowStaleRetry && !this.broken && !this.closed) {
+            return await this._executePrepared(sql, params, false);
+          }
         }
         throw err;
-      }
-    } finally {
-      // 3. Always release server-side prepared statement via COM_STMT_CLOSE (no response packet)
-      if (!this.broken && !this.closed && this.socket) {
-        try {
-          const closeBuf = Buffer.allocUnsafe(5);
-          closeBuf[0] = COM_STMT_CLOSE;
-          closeBuf.writeUInt32LE(statementId, 1);
-          this._writePacket(closeBuf, 0);
-        } catch {
-          // Ignore close write failure if socket already tore down
+      } finally {
+        if (!canCache && !stmtClosed) {
+          this._sendStmtClose(prepared.statementId);
         }
       }
     }
+
+    // Cache-hit execution path (single network roundtrip!)
+    if (params.length !== cachedEntry.numParams) {
+      throw new Error(`Prepared statement expects ${cachedEntry.numParams} parameter(s), received ${params.length}`);
+    }
+
+    const execFrame = buildStmtExecuteBuffer(cachedEntry.statementId, params);
+    const execExpectedSeq = this._writeExecBuffer(execFrame);
+
+    try {
+      const res = await this._readAllResults(execExpectedSeq, true, cachedEntry);
+      this._invalidateStmtCacheForSql(sql);
+      return res;
+    } catch (err) {
+      if (!/** @type {any} */ (err)?._mysqlServerError) {
+        this._handleSocketFailure(err instanceof Error ? err : new Error(String(err)));
+        throw err;
+      }
+      if (
+        fromCache &&
+        err instanceof MysqlError &&
+        (err.errno === 1243 /* ER_UNKNOWN_STMT_HANDLER */ || err.errno === 1615 /* ER_NEED_REPREPARE */)
+      ) {
+        if (err.errno === 1243) {
+          // Drop the unknown handle, then flush remaining cached handles via COM_STMT_CLOSE
+          // BEFORE re-preparing (MySQL silently ignores COM_STMT_CLOSE for unknown IDs on a
+          // swapped backend like Aurora ZDP / ProxySQL, while avoiding server-side leaks if
+          // only one handle was invalidated). Prevents stale IDs from colliding with new ones.
+          this._stmtCache.delete(sql);
+          this._flushStatementCache();
+        } else {
+          this._stmtCache.delete(sql);
+          if (this._lastStmtKey === sql) this._lastStmtKey = '';
+          this._sendStmtClose(cachedEntry.statementId);
+        }
+        if (allowStaleRetry && !this.broken && !this.closed) {
+          return await this._executePrepared(sql, params, false);
+        }
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Write a pre-built `COM_STMT_EXECUTE` frame/payload buffer to the socket.
+   * @param {{ framed: boolean, buf: Buffer, expectedSeq: number }} execFrame
+   * @returns {number}
+   */
+  _writeExecBuffer(execFrame) {
+    if (!this.socket || this.broken || this.closed) {
+      throw new Error('MySQL connection is closed');
+    }
+    if (execFrame.framed) {
+      this.socket.write(execFrame.buf);
+      return execFrame.expectedSeq;
+    }
+    return this._writePacket(execFrame.buf, 0);
   }
 
   /**
@@ -2417,9 +3482,12 @@ class MysqlWireClient extends EventEmitter {
    */
   ping() {
     return this._runExclusive(async () => {
-      const expectedSeq = this._writePacket(Buffer.from([COM_PING]), 0);
+      if (!this.socket || this.broken || this.closed) {
+        throw new Error('MySQL connection is closed');
+      }
+      this.socket.write(COM_PING_FRAME);
       try {
-        const pkt = await this._readPacket(expectedSeq);
+        const pkt = this._takeReadyPacket(1) ?? (await this._readPacket(1));
         if (pkt.payload.length === 0) {
           throw new Error('Empty MySQL COM_PING response packet');
         }
@@ -2440,11 +3508,39 @@ class MysqlWireClient extends EventEmitter {
   }
 
   /**
-   * Gracefully send `COM_QUIT` (`0x01`) and close socket.
+   * Gracefully close cached prepared statements (`COM_STMT_CLOSE`), send `COM_QUIT` (`0x01`), and close socket.
    * @returns {Promise<void>}
    */
   async quit() {
     if (this.closed && !this.socket && this._connectingSockets.size === 0) return;
+    const canSendStmtClose =
+      !this.broken &&
+      !this.closed &&
+      this._pendingCommands === 0 &&
+      this._stmtCache.size > 0 &&
+      Boolean(this.socket && !this.socket.destroyed);
+
+    /** @type {Buffer} */
+    let teardownBuf = COM_QUIT_FRAME;
+    if (canSendStmtClose) {
+      const count = this._stmtCache.size;
+      const buf = Buffer.allocUnsafe(count * 9 + COM_QUIT_FRAME.length);
+      let off = 0;
+      for (const entry of this._stmtCache.values()) {
+        buf[off] = 5;
+        buf[off + 1] = 0;
+        buf[off + 2] = 0;
+        buf[off + 3] = 0;
+        buf[off + 4] = COM_STMT_CLOSE;
+        buf.writeUInt32LE(entry.statementId, off + 5);
+        off += 9;
+      }
+      COM_QUIT_FRAME.copy(buf, off);
+      teardownBuf = buf;
+    }
+
+    this._stmtCache.clear();
+    this._lastStmtKey = '';
     this.closed = true;
     this.broken = true;
     this._failPacketWaiters(new Error('MySQL connection closed'));
@@ -2456,7 +3552,6 @@ class MysqlWireClient extends EventEmitter {
     this.socket = null;
     if (sock && !sock.destroyed) {
       try {
-        const { frames } = framePackets(Buffer.from([COM_QUIT]), 0);
         await new Promise((resolve) => {
           let done = false;
           const finish = () => {
@@ -2471,7 +3566,7 @@ class MysqlWireClient extends EventEmitter {
           }, 250);
           if (typeof t.unref === 'function') t.unref();
           sock.once('close', finish);
-          sock.end(frames);
+          sock.end(teardownBuf);
         });
       } catch {
         sock.destroy();
@@ -2545,8 +3640,18 @@ export class MysqlConnection {
     this._assertActive();
     const { level, readOnly } = normalizeTransactionOptions(opts);
     const modes = [level ? `ISOLATION LEVEL ${level}` : '', readOnly ? 'READ ONLY' : ''].filter(Boolean);
-    if (modes.length) await this._client.query(`SET TRANSACTION ${modes.join(', ')}`);
-    await this._client.query('START TRANSACTION');
+    if (modes.length) {
+      await this._client.query(`SET TRANSACTION ${modes.join(', ')}`);
+    }
+    try {
+      await this._client.query('START TRANSACTION');
+    } catch (err) {
+      if (modes.length) {
+        // SET TRANSACTION stays armed for the next transaction on this session; mark broken so pool evicts it.
+        this._client.broken = true;
+      }
+      throw err;
+    }
   }
 
   /**
@@ -2644,13 +3749,16 @@ export class MysqlDriver {
     this._pendingClients = new Set();
     /** @type {Set<Promise<void>>} */
     this._closingPromises = new Set();
-    /** @type {Array<{ client: MysqlWireClient, timer: ReturnType<typeof setTimeout> | null }>} */
+    /** @type {MysqlWireClient[]} */
     this._idle = [];
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    this._idleSweepTimer = null;
     /** @type {Array<{ resolve: (c: MysqlConnection) => void, reject: (e: Error) => void, timer: ReturnType<typeof setTimeout>, cleanupSignal?: () => void, settled: boolean }>} */
     this._waiters = [];
     /** @type {Set<{ resolve: (c: MysqlConnection) => void, reject: (e: Error) => void, timer: ReturnType<typeof setTimeout>, cleanupSignal?: () => void, settled: boolean }>} */
     this._pendingWaiters = new Set();
     this._creating = 0;
+    this._stmtCacheGeneration = 0;
   }
 
   /**
@@ -2659,6 +3767,32 @@ export class MysqlDriver {
    */
   get isConnected() {
     return !this._closed && (this._connected || this._allClients.size > 0);
+  }
+
+  /**
+   * Total number of cached prepared statements across all pooled connections.
+   * @returns {number}
+   */
+  get statementCacheSize() {
+    let total = 0;
+    for (const c of this._allClients) {
+      total += c._stmtCache.size;
+    }
+    return total;
+  }
+
+  /**
+   * Clear prepared statement caches across all pooled connections (sending `COM_STMT_CLOSE` on idle sockets
+   * and flushing active sockets before their next prepared query or release).
+   */
+  clearStatementCache() {
+    this._stmtCacheGeneration++;
+    for (const client of this._idle) {
+      if (!client.broken && !client.closed && client._pendingCommands === 0) {
+        client._flushStatementCache();
+        client._stmtCacheGeneration = this._stmtCacheGeneration;
+      }
+    }
   }
 
   /**
@@ -2699,10 +3833,11 @@ export class MysqlDriver {
         const firstFailure = results.find((r) => r.status === 'rejected');
         if (firstFailure) {
           if (!this._connected) {
-            for (const entry of this._idle) {
-              if (entry.timer) clearTimeout(entry.timer);
+            if (this._idleSweepTimer) {
+              clearTimeout(this._idleSweepTimer);
+              this._idleSweepTimer = null;
             }
-            this._idle = [];
+            this._idle.length = 0;
             for (const client of Array.from(this._allClients)) {
               this._allClients.delete(client);
               this._quitTracked(client);
@@ -2739,7 +3874,7 @@ export class MysqlDriver {
       throw new Error('MysqlDriver has been closed');
     }
     this._creating++;
-    const client = new MysqlWireClient(this.config);
+    const client = new MysqlWireClient(this.config, this);
     this._pendingClients.add(client);
     try {
       await client.connect();
@@ -2767,6 +3902,12 @@ export class MysqlDriver {
     return (
       !client.broken &&
       !client.closed &&
+      Boolean(
+        client.socket &&
+          !client.socket.destroyed &&
+          !client.socket.readableEnded &&
+          !client.socket.writableEnded
+      ) &&
       !client.inTransaction &&
       client._pendingCommands === 0 &&
       !client._hasUnreadData
@@ -2789,16 +3930,69 @@ export class MysqlDriver {
    */
   _popHealthyIdleClient() {
     while (this._idle.length > 0) {
-      const entry = /** @type {NonNullable<typeof this._idle[0]>} */ (this._idle.pop());
-      if (entry.timer) clearTimeout(entry.timer);
-      if (!this._isClientHealthyIdle(entry.client)) {
-        this._allClients.delete(entry.client);
-        this._quitTracked(entry.client);
+      const client = /** @type {MysqlWireClient} */ (this._idle.pop());
+      if (!this._isClientHealthyIdle(client)) {
+        this._allClients.delete(client);
+        this._quitTracked(client);
         continue;
       }
-      return entry.client;
+      return client;
     }
     return null;
+  }
+
+  /**
+   * Schedule the shared idle-connection reaper timer (avoids per-query `setTimeout`/`clearTimeout` churn).
+   * @param {number} delayMs
+   */
+  _scheduleIdleSweep(delayMs) {
+    if (this._idleSweepTimer) {
+      clearTimeout(this._idleSweepTimer);
+      this._idleSweepTimer = null;
+    }
+    if (this._closed || this.config.idleTimeoutMs <= 0 || this._idle.length === 0) {
+      return;
+    }
+    this._idleSweepTimer = setTimeout(() => {
+      this._idleSweepTimer = null;
+      this._runIdleSweep();
+    }, Math.max(1, delayMs));
+    if (typeof this._idleSweepTimer.unref === 'function') {
+      this._idleSweepTimer.unref();
+    }
+  }
+
+  /**
+   * Evict idle clients that have exceeded `idleTimeoutMs` while respecting `config.min`.
+   */
+  _runIdleSweep() {
+    if (this._closed || this.config.idleTimeoutMs <= 0 || this._idle.length === 0) {
+      return;
+    }
+    const now = Date.now();
+    const timeout = this.config.idleTimeoutMs;
+    let nextRemaining = Infinity;
+    let i = 0;
+    while (i < this._idle.length) {
+      const client = this._idle[i];
+      const age = now - client._idleSince;
+      if (age >= timeout && this._allClients.size > this.config.min) {
+        this._idle.splice(i, 1);
+        this._allClients.delete(client);
+        this._quitTracked(client);
+        continue;
+      }
+      const remaining = timeout - age;
+      if (remaining > 0 && remaining < nextRemaining) {
+        nextRemaining = remaining;
+      } else if (remaining <= 0 && nextRemaining === Infinity) {
+        nextRemaining = timeout;
+      }
+      i++;
+    }
+    if (this._idle.length > 0 && nextRemaining < Infinity) {
+      this._scheduleIdleSweep(nextRemaining);
+    }
   }
 
   /**
@@ -2806,10 +4000,13 @@ export class MysqlDriver {
    * @param {MysqlWireClient} client
    */
   _evictClient(client) {
-    const idx = this._idle.findIndex((entry) => entry.client === client);
+    const idx = this._idle.indexOf(client);
     if (idx !== -1) {
-      const [entry] = this._idle.splice(idx, 1);
-      if (entry.timer) clearTimeout(entry.timer);
+      this._idle.splice(idx, 1);
+    }
+    if (this._idle.length === 0 && this._idleSweepTimer) {
+      clearTimeout(this._idleSweepTimer);
+      this._idleSweepTimer = null;
     }
     this._allClients.delete(client);
     this._quitTracked(client);
@@ -2828,6 +4025,11 @@ export class MysqlDriver {
       return;
     }
 
+    if (client._stmtCacheGeneration !== this._stmtCacheGeneration) {
+      client._flushStatementCache();
+      client._stmtCacheGeneration = this._stmtCacheGeneration;
+    }
+
     while (this._waiters.length > 0) {
       const waiter = /** @type {NonNullable<typeof this._waiters[0]>} */ (this._waiters.shift());
       if (waiter.settled) continue;
@@ -2838,18 +4040,11 @@ export class MysqlDriver {
       return;
     }
 
-    /** @type {ReturnType<typeof setTimeout> | null} */
-    let timer = null;
-    if (this.config.idleTimeoutMs > 0) {
-      timer = setTimeout(() => {
-        if (this._allClients.size > this.config.min) {
-          this._evictClient(client);
-        }
-      }, this.config.idleTimeoutMs);
-      if (typeof timer.unref === 'function') timer.unref();
+    client._idleSince = Date.now();
+    this._idle.push(client);
+    if (!this._idleSweepTimer && this.config.idleTimeoutMs > 0) {
+      this._scheduleIdleSweep(this.config.idleTimeoutMs);
     }
-
-    this._idle.push({ client, timer });
   }
 
   _fulfillWaiters() {
@@ -3040,22 +4235,94 @@ export class MysqlDriver {
   }
 
   /**
-   * Execute a SQL query on a pooled connection.
+   * Roll back an uncommitted transaction on a wire client before returning it to the pool.
+   * @param {MysqlWireClient} client
+   * @returns {Promise<void>}
+   */
+  async _rollbackAndReturnClient(client) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      this._evictClient(client);
+      return;
+    }
+    if (!this._isClientHealthyIdle(client)) {
+      this._evictClient(client);
+      return;
+    }
+    this._returnIdleClient(client);
+  }
+
+  /**
+   * Fast pooled execution directly on an idle `MysqlWireClient` without allocating a `MysqlConnection` wrapper.
+   * @param {MysqlWireClient} client
    * @param {string} sql
-   * @param {any[]} [params]
+   * @param {any[]} params
    * @param {QueryOptions} [opts]
    * @returns {Promise<QueryResult>}
    */
-  async query(sql, params = [], opts) {
-    if (opts?.signal?.aborted) {
-      throw toAbortError(opts.signal);
+  async _runPooledOnClient(client, sql, params, opts) {
+    try {
+      return await client.query(sql, params, opts);
+    } finally {
+      if (
+        this._closed ||
+        client.broken ||
+        client.closed ||
+        client._pendingCommands > 0 ||
+        client._hasUnreadData
+      ) {
+        this._evictClient(client);
+      } else if (client.inTransaction) {
+        await this._rollbackAndReturnClient(client);
+      } else {
+        this._returnIdleClient(client);
+      }
     }
+  }
+
+  /**
+   * Fallback pooled query path when no idle client is immediately available.
+   * @param {string} sql
+   * @param {any[]} params
+   * @param {QueryOptions} [opts]
+   * @returns {Promise<QueryResult>}
+   */
+  async _querySlow(sql, params, opts) {
     const conn = await this.acquireConnection(opts);
     try {
       return await conn.query(sql, params, opts);
     } finally {
       await this.releaseConnection(conn);
     }
+  }
+
+  /**
+   * Execute a SQL query on a pooled connection.
+   * @param {string} sql
+   * @param {any[]} [params]
+   * @param {QueryOptions} [opts]
+   * @returns {Promise<QueryResult>}
+   */
+  query(sql, params = [], opts) {
+    if (this._closed) {
+      return Promise.reject(new Error('MysqlDriver has been closed'));
+    }
+    if (opts?.signal?.aborted) {
+      return Promise.reject(toAbortError(opts.signal));
+    }
+    if (/** @type {any} */ (opts)?.acquireTimeoutMs !== undefined) {
+      try {
+        requireFiniteNumber('acquireTimeoutMs', /** @type {any} */ (opts).acquireTimeoutMs, 1);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+    const client = this._popHealthyIdleClient();
+    if (client) {
+      return this._runPooledOnClient(client, sql, params, opts);
+    }
+    return this._querySlow(sql, params, opts);
   }
 
   /**
@@ -3118,10 +4385,11 @@ export class MysqlDriver {
         }
       }
 
-      for (const entry of this._idle) {
-        if (entry.timer) clearTimeout(entry.timer);
+      if (this._idleSweepTimer) {
+        clearTimeout(this._idleSweepTimer);
+        this._idleSweepTimer = null;
       }
-      this._idle = [];
+      this._idle.length = 0;
 
       const clients = new Set([...this._allClients, ...this._pendingClients]);
       this._allClients.clear();

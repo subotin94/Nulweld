@@ -18,8 +18,15 @@ function safeRealpathOrResolve(p) {
   }
 }
 
+/**
+ * Root directories whose contents feed every project's task hash (`vendor/` is a cache input) or
+ * are exercised by workspace-wide tooling and tests (`scripts/`). A change there affects everything.
+ */
+const GLOBAL_AFFECT_ALL_DIRS = ['vendor/', 'scripts/'];
+
 const GLOBAL_AFFECT_ALL_FILES = new Set([
   'nulweld.json',
+  'nulweld.lock.json',
   'nulweld.lint.mjs',
   'package.json',
   'tsconfig.json',
@@ -70,15 +77,32 @@ export function getChangedFiles(
   const safeHead = assertSafeGitRef(head, 'head') || 'HEAD';
 
   if (Array.isArray(files)) {
+    const absWorkspaceRoot = safeRealpathOrResolve(workspaceRoot);
+    const resolvedRoot = path.resolve(workspaceRoot);
+    const normalizedSet = new Set();
+    for (const rawFile of files) {
+      if (typeof rawFile !== 'string' || !rawFile.trim()) continue;
+      const trimmed = rawFile.trim();
+      const absCandidate = path.isAbsolute(trimmed)
+        ? path.resolve(trimmed)
+        : path.resolve(resolvedRoot, trimmed.replace(/\\/g, '/'));
+      if (isPathInside(resolvedRoot, absCandidate)) {
+        const rel = toPosix(path.relative(resolvedRoot, absCandidate));
+        if (rel) normalizedSet.add(rel);
+      } else {
+        const realCand = safeRealpathOrResolve(absCandidate);
+        if (isPathInside(absWorkspaceRoot, realCand)) {
+          const rel = toPosix(path.relative(absWorkspaceRoot, realCand));
+          if (rel) normalizedSet.add(rel);
+        }
+      }
+    }
     return {
       isGitRepo: true,
       fallbackAll: false,
       base: safeBase || 'manual',
       head: safeHead,
-      files: files
-        .map((f) => String(f).replace(/\\/g, '/').replace(/^(?:\.\/)+/, ''))
-        .filter(Boolean)
-        .sort(),
+      files: [...normalizedSet].sort(),
       warning: null,
     };
   }
@@ -239,11 +263,22 @@ export function computeAffectedProjects(workspace, graph, { base = null, head = 
   const touched = new Set();
 
   for (const relFile of changeInfo.files) {
-    if (GLOBAL_AFFECT_ALL_FILES.has(relFile)) {
+    const matchKey = process.platform === 'win32' ? relFile.toLowerCase() : relFile;
+    if (GLOBAL_AFFECT_ALL_FILES.has(matchKey)) {
+      affectsAll = true;
+      break;
+    }
+    if (GLOBAL_AFFECT_ALL_DIRS.some((dir) => matchKey.startsWith(dir))) {
       affectsAll = true;
       break;
     }
     const owner = findOwningProject(workspace, path.join(workspace.rootDir, relFile));
+    // The CLI holds the TSX/SCSS compilers and the builder that produce every project's output,
+    // and its fingerprint is part of every task hash: a change to it affects every project.
+    if (owner && owner.isOfficialPackage && owner.name === 'cli') {
+      affectsAll = true;
+      break;
+    }
     if (owner) {
       touched.add(owner.name);
     }

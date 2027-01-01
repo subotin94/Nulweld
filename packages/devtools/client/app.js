@@ -66,6 +66,7 @@ const AUTH_TOKEN_KEY = 'nulweld-devtools:auth-token';
 const AUTH_HEADERS_KEY = 'nulweld-devtools:auth-headers';
 const THEME_STORAGE_KEY = 'nulweld-devtools:theme';
 const SAFE_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 /**
  * @param {string} key
@@ -177,7 +178,15 @@ export function mergeHeadersCaseInsensitive(...sources) {
  */
 export function isSameOriginTarget(targetUrl, currentOrigin) {
   const raw = String(targetUrl || '').trim();
-  if (!raw || raw.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(raw) && !currentOrigin) {
+  if (
+    !raw ||
+    /[\x00-\x1f\x7f]/.test(raw) ||
+    raw.startsWith('//') ||
+    raw.startsWith('\\\\') ||
+    raw.startsWith('/\\') ||
+    raw.startsWith('\\') ||
+    (/^[a-z][a-z0-9+.-]*:/i.test(raw) && !currentOrigin)
+  ) {
     return false;
   }
   const base =
@@ -188,6 +197,7 @@ export function isSameOriginTarget(targetUrl, currentOrigin) {
   try {
     const resolved = new URL(raw, base);
     const expected = new URL(base);
+    if (resolved.username || resolved.password) return false;
     return resolved.origin === expected.origin && (resolved.protocol === 'http:' || resolved.protocol === 'https:');
   } catch {
     return false;
@@ -613,6 +623,7 @@ class RouteInspector extends Component {
   responseState = signal(/** @type {any} */ (null));
   responseTab = signal(/** @type {'body' | 'headers'} */ ('body'));
   snippetTab = signal(/** @type {'http' | 'fetch' | 'curl'} */ ('http'));
+  maskSnippetSecrets = signal(true);
   copiedLabel = signal('');
   /** @type {AbortController | null} */
   abortController = null;
@@ -795,6 +806,7 @@ class RouteInspector extends Component {
     const responseState = this.responseState.value;
     const responseTab = this.responseTab.value;
     const snippetTab = this.snippetTab.value;
+    const maskSnippetSecrets = this.maskSnippetSecrets.value;
     const copiedLabel = this.copiedLabel.value;
 
     // Compute effective body JSON text (synced from Form mode when active)
@@ -804,6 +816,7 @@ class RouteInspector extends Component {
         /** @type {Record<string, any>} */
         const obj = {};
         for (const [key, fd] of Object.entries(route.schemas.body.fields)) {
+          if (FORBIDDEN_KEYS.has(key)) continue;
           const coerced = coerceFormInput(bodyFormValues[key], fd);
           if (coerced !== undefined) {
             obj[key] = coerced;
@@ -929,6 +942,7 @@ class RouteInspector extends Component {
             fullUrl: resolvedUrl.fullUrl,
             headers: mergedHeaders,
             bodyText: effectiveBody.text,
+            redactSecrets: maskSnippetSecrets,
           })
         : snippetTab === 'fetch'
           ? generateFetchSnippet({
@@ -936,6 +950,7 @@ class RouteInspector extends Component {
               fullUrl: resolvedUrl.fullUrl,
               headers: mergedHeaders,
               bodyText: effectiveBody.text,
+              redactSecrets: maskSnippetSecrets,
             })
           : generateNulweldHttpSnippet({
               method: route.method,
@@ -943,6 +958,7 @@ class RouteInspector extends Component {
               origin,
               headers: mergedHeaders,
               bodyText: effectiveBody.text,
+              redactSecrets: maskSnippetSecrets,
             });
 
     const handleSendRequest = async () => {
@@ -1448,15 +1464,32 @@ class RouteInspector extends Component {
               title: 'Code Snippets',
               bordered: true,
               headerActions: h(
-                NcButton,
-                {
-                  size: 'sm',
-                  variant: 'outline',
-                  status: 'primary',
-                  onClick: () => handleCopy(snippetText, 'snippet'),
-                },
-                h(NcIcon, { name: 'copy', size: 'sm' }),
-                copiedLabel === 'snippet' ? 'Copied!' : 'Copy',
+                'div',
+                { style: { display: 'inline-flex', alignItems: 'center', gap: '0.35rem' } },
+                h(
+                  NcButton,
+                  {
+                    size: 'sm',
+                    variant: 'ghost',
+                    status: maskSnippetSecrets ? 'secondary' : 'warning',
+                    'aria-pressed': maskSnippetSecrets ? 'true' : 'false',
+                    onClick: () => {
+                      this.maskSnippetSecrets.value = !this.maskSnippetSecrets.peek();
+                    },
+                  },
+                  maskSnippetSecrets ? 'Reveal Secrets' : 'Mask Secrets',
+                ),
+                h(
+                  NcButton,
+                  {
+                    size: 'sm',
+                    variant: 'outline',
+                    status: 'primary',
+                    onClick: () => handleCopy(snippetText, 'snippet'),
+                  },
+                  h(NcIcon, { name: 'copy', size: 'sm' }),
+                  copiedLabel === 'snippet' ? 'Copied!' : 'Copy',
+                ),
               ),
             },
             h(

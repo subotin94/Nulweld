@@ -254,6 +254,7 @@ async function executeTarget({
       api,
       ssrEntry,
       minify,
+      externals: opts.externals,
       workspaceRoot: workspace.rootDir,
       silent: true,
     });
@@ -302,6 +303,7 @@ async function executeTarget({
         api: entry,
         ssrEntry,
         minify,
+        externals: opts.externals,
         workspaceRoot: workspace.rootDir,
         silent: true,
       });
@@ -339,6 +341,8 @@ async function executeTarget({
     nodeArgs.push('--test', ...testFiles);
     const res = await spawnBuffered(process.execPath, nodeArgs, {
       cwd: workspace.rootDir,
+      // `@nulweld/server` treats an unset NODE_ENV as production; test runs default to `test`.
+      env: process.env.NODE_ENV ? process.env : { ...process.env, NODE_ENV: 'test' },
       prefix,
       streamOutput: !silent,
       activeChildren,

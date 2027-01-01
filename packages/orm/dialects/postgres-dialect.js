@@ -95,8 +95,8 @@ export class PostgresDialect {
     const type = String(def.kind ?? def.type ?? 'text').toLowerCase();
 
     if (def.autoIncrement) {
-      if (type === 'bigint' || type === 'bigserial') return 'BIGSERIAL';
-      if (type === 'smallint' || type === 'smallserial') return 'SMALLSERIAL';
+      if (type === 'bigint' || type === 'bigserial' || type === 'int8') return 'BIGSERIAL';
+      if (type === 'smallint' || type === 'smallserial' || type === 'int2') return 'SMALLSERIAL';
       return 'SERIAL';
     }
 

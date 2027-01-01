@@ -1346,7 +1346,7 @@ Report findings grouped by Critical / High / Medium / Low with exact \`file:line
 name: nulweld-new-feature
 description: >-
   Build a complete vertical-slice feature in a Nulweld workspace: shared DTOs
-  in libs/, @Entity + migration, @Service + @Controller with ValidationPipe
+  in libs/, @Entity + migration, @Injectable service + @Controller with ValidationPipe
   and RBAC, typed @nulweld/http client call, .tsx/.scss UI with @nulweld/components,
   and tests. Use when implementing a new domain feature or CRUD resource.
 ---

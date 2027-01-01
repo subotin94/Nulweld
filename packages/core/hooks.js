@@ -32,8 +32,10 @@ export const renderState = {
   isSSR: false,
   /** @type {Map<symbol, any>} Active context map during render/SSR. */
   currentContext: new Map(),
-  /** @type {Array<() => void>} Post-commit effects queued during the current mount/patch pass. */
-  commitEffects: /** @type {Array<() => void>} */ ([]),
+  /** @type {Array<(() => void) | { fn: () => void, ownerInst?: any, phase?: 'mount' | 'update' }>} Post-commit effects queued during the current mount/patch pass. */
+  commitEffects: /** @type {Array<(() => void) | { fn: () => void, ownerInst?: any, phase?: 'mount' | 'update' }>} */ ([]),
+  /** @type {((ownerInst: any, err: unknown, phase: 'mount' | 'update') => boolean) | null} Optional ErrorBoundary escalation handler registered by `reconciler.js`. */
+  onCommitEffectError: null,
   /** @type {number} Nesting depth of active DOM commit passes. */
   commitDepth: 0,
   /** @type {boolean} True during SSR or hydration deterministic `createId()` passes. */
@@ -404,6 +406,45 @@ export function depsChanged(prevDeps, nextDeps) {
 }
 
 /**
+ * Queue a post-commit lifecycle effect, optionally associating it with its owning
+ * component instance so throws can be caught by an enclosing `<ErrorBoundary>`.
+ * @param {() => void} fn
+ * @param {any} [ownerInst=null]
+ * @param {'mount' | 'update'} [phase='mount']
+ */
+export function pushCommitEffect(fn, ownerInst = null, phase = 'mount') {
+  if (ownerInst) {
+    renderState.commitEffects.push({ fn, ownerInst, phase });
+  } else {
+    renderState.commitEffects.push(fn);
+  }
+}
+
+/**
+ * Execute a single queued commit effect entry outside reactive tracking, routing errors
+ * to an enclosing `<ErrorBoundary>` when an owner instance is attached.
+ * @param {(() => void) | { fn: () => void, ownerInst?: any, phase?: 'mount' | 'update' }} entry
+ */
+export function runCommitEffectEntry(entry) {
+  if (typeof entry === 'function') {
+    untrack(entry);
+    return;
+  }
+  try {
+    untrack(entry.fn);
+  } catch (err) {
+    if (
+      entry.ownerInst &&
+      typeof renderState.onCommitEffectError === 'function' &&
+      renderState.onCommitEffectError(entry.ownerInst, err, entry.phase || 'mount')
+    ) {
+      return;
+    }
+    throw err;
+  }
+}
+
+/**
  * Run pending post-commit lifecycle hooks safely outside reactive tracking.
  */
 export function flushCommitEffects() {
@@ -418,7 +459,7 @@ export function flushCommitEffects() {
       renderState.commitEffects = [];
       for (let i = 0; i < queue.length; i++) {
         try {
-          untrack(queue[i]);
+          runCommitEffectEntry(queue[i]);
         } catch (err) {
           if (!hasError) {
             hasError = true;
@@ -446,12 +487,13 @@ export function flushCommitEffects() {
 /**
  * Queue a component's pending post-commit effect slots to run after DOM commit.
  * @param {any} inst
+ * @param {'mount' | 'update'} [phase='mount']
  */
-export function queueComponentEffects(inst) {
+export function queueComponentEffects(inst, phase = 'mount') {
   if (inst.pendingEffectSlots.length === 0) return;
   const slots = inst.pendingEffectSlots;
   inst.pendingEffectSlots = [];
-  renderState.commitEffects.push(() => {
+  pushCommitEffect(() => {
     if (inst.unmounted) return;
     for (let i = 0; i < slots.length; i++) {
       const slot = slots[i];
@@ -472,7 +514,7 @@ export function queueComponentEffects(inst) {
         }
       }
     }
-  });
+  }, inst, phase);
 }
 
 // ---------------------------------------------------------------------------

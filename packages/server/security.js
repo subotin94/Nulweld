@@ -86,7 +86,7 @@ function isSameSiteOrigin(candidateOrigin, expectedOrigin) {
 
 export const DANGEROUS_KEYS = Object.freeze(new Set(['__proto__', 'constructor', 'prototype']));
 
-const DANGEROUS_KEY_PATH_RE = /(?:^|[.\[])(?:__proto__|constructor|prototype)(?:$|[.\]])/;
+const DANGEROUS_KEY_PATH_RE = /(?:^|[.\[])(?:__proto__|constructor|prototype)(?:$|[.\[\]])/;
 
 /**
  * Check whether a key or nested dot/bracket key path targets a prototype-pollution property.
@@ -211,9 +211,52 @@ export function safeParseSearchParams(searchParams, source = 'query string') {
   return out;
 }
 
+const STRICT_UINT_RE = /^\d+$/;
+
+/**
+ * Strictly validate an HTTP `Content-Length` header value per RFC 9110 §8.6 (`1*DIGIT`).
+ * Allows identical repeated comma-separated values (e.g. `"12, 12"`), and throws `400 Bad Request`
+ * on negative, decimal, hex, scientific notation, non-numeric, empty, or conflicting values
+ * (`fastify/fastify#5715`, `fastify/fastify#5405`).
+ * @param {string | string[] | null | undefined} rawHeader
+ * @returns {number | null}
+ */
+export function parseStrictContentLength(rawHeader) {
+  if (rawHeader === null || rawHeader === undefined) return null;
+  const rawStr = Array.isArray(rawHeader) ? rawHeader.join(',') : String(rawHeader);
+  const parts = rawStr.split(',');
+  /** @type {number | null} */
+  let parsed = null;
+  for (let i = 0; i < parts.length; i++) {
+    const token = parts[i].trim();
+    if (!STRICT_UINT_RE.test(token)) {
+      throw new BadRequestException('Invalid Content-Length header', {
+        type: 'https://nulweld.dev/errors/invalid-content-length',
+        title: 'Invalid Content-Length',
+      });
+    }
+    const num = Number(token);
+    if (!Number.isSafeInteger(num)) {
+      throw new BadRequestException('Invalid Content-Length header', {
+        type: 'https://nulweld.dev/errors/invalid-content-length',
+        title: 'Invalid Content-Length',
+      });
+    }
+    if (parsed !== null && parsed !== num) {
+      throw new BadRequestException('Conflicting Content-Length header values', {
+        type: 'https://nulweld.dev/errors/invalid-content-length',
+        title: 'Invalid Content-Length',
+      });
+    }
+    parsed = num;
+  }
+  return parsed;
+}
+
 /**
  * Read a Web `Request` body stream into a `Uint8Array` while enforcing `maxBytes`.
- * Immediately cancels the stream and throws `413 PayloadTooLargeException` if exceeded.
+ * Validates `Content-Length` strictly (400 on malformed/negative/conflicting values) and
+ * immediately cancels the stream and throws `413 PayloadTooLargeException` if exceeded.
  * @param {Request} request
  * @param {number} maxBytes
  * @returns {Promise<Uint8Array>}
@@ -221,8 +264,16 @@ export function safeParseSearchParams(searchParams, source = 'query string') {
 export async function readBoundedBody(request, maxBytes) {
   const clHeader = request.headers.get('content-length');
   if (clHeader !== null) {
-    const declared = Number(clHeader);
-    if (Number.isFinite(declared) && declared > maxBytes) {
+    let declared;
+    try {
+      declared = parseStrictContentLength(clHeader);
+    } catch (err) {
+      if (request.body && !request.body.locked) {
+        await request.body.cancel('InvalidContentLength').catch(() => {});
+      }
+      throw err;
+    }
+    if (declared !== null && declared > maxBytes) {
       if (request.body && !request.body.locked) {
         await request.body.cancel('PayloadTooLarge').catch(() => {});
       }
@@ -515,6 +566,9 @@ export function securityHeaders(options = {}) {
   };
 }
 
+const SAFE_CORS_ORIGIN_VALUE_RE = /^[\x21-\x7e]+$/;
+const SAFE_CORS_HEADER_LIST_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z, \t]+$/;
+
 /**
  * Append a token to a `Vary` header without creating duplicates.
  * @param {Headers} headers
@@ -607,10 +661,12 @@ export function cors(options = {}) {
     }
     if (typeof cfg === 'function') {
       const verdict = await cfg(reqOrigin, ctx);
-      if (verdict === true) return reqOrigin;
+      if (verdict === true) return SAFE_CORS_ORIGIN_VALUE_RE.test(reqOrigin) ? reqOrigin : null;
       if (typeof verdict === 'string') {
-        if (credentials && verdict === '*') return null;
-        return verdict;
+        const trimmed = verdict.trim();
+        if (!trimmed || !SAFE_CORS_ORIGIN_VALUE_RE.test(trimmed)) return null;
+        if (credentials && trimmed === '*') return null;
+        return trimmed;
       }
       return null;
     }
@@ -619,7 +675,11 @@ export function cors(options = {}) {
 
   return async function corsMiddleware(ctx, next) {
     const reqOrigin = ctx.request.headers.get('origin') || '';
-    const allowOrigin = await resolveAllowedOrigin(reqOrigin, ctx);
+    const rawAllowOrigin = await resolveAllowedOrigin(reqOrigin, ctx);
+    const allowOrigin =
+      rawAllowOrigin && (rawAllowOrigin === '*' || SAFE_CORS_ORIGIN_VALUE_RE.test(rawAllowOrigin))
+        ? rawAllowOrigin
+        : null;
 
     // Handle CORS preflight
     if (ctx.method === 'OPTIONS' && ctx.request.headers.has('access-control-request-method')) {
@@ -637,7 +697,7 @@ export function cors(options = {}) {
           if (allowedHeaders) {
             headers.set('Access-Control-Allow-Headers', allowedHeaders);
           }
-        } else if (reqHeaders) {
+        } else if (reqHeaders && SAFE_CORS_HEADER_LIST_RE.test(reqHeaders)) {
           headers.set('Access-Control-Allow-Headers', reqHeaders);
         }
         if (credentials) headers.set('Access-Control-Allow-Credentials', 'true');
@@ -815,10 +875,37 @@ export class MemoryRateLimitStore {
  * @returns {string}
  */
 function resolveRateLimitIp(ctx, trustProxy) {
-  const peerIp = ctx.ip || '127.0.0.1';
+  return resolveClientIp(ctx.ip, ctx.request?.headers?.get('x-forwarded-for'), trustProxy);
+}
+
+/**
+ * Normalize a `trustProxy` (`boolean | number`) option to a non-negative integer hop count
+ * matching `resolveClientIp` semantics (`true` -> 1, numeric > 0 -> `Math.floor(n)`,
+ * `false` / `<= 0` / non-finite -> 0).
+ * @param {boolean | number | undefined} trustProxy
+ * @returns {number}
+ */
+export function resolveTrustedProxyHops(trustProxy) {
+  if (!trustProxy) return 0;
+  if (trustProxy === true) return 1;
+  const hops = Math.floor(Number(trustProxy));
+  return Number.isFinite(hops) && hops > 0 ? hops : 0;
+}
+
+/**
+ * Client address behind trusted reverse proxies, like Express `trust proxy`:
+ * `true`/`1` trusts the nearest proxy (the address it appended to `X-Forwarded-For`), a number
+ * trusts that many hops, a function decides per hop. Falsy ignores `X-Forwarded-For` entirely.
+ * @param {string | null | undefined} socketIp
+ * @param {string | null | undefined} forwardedFor
+ * @param {boolean | number | ((ip: string, hopIndex: number) => boolean) | undefined} trustProxy
+ * @returns {string}
+ */
+export function resolveClientIp(socketIp, forwardedFor, trustProxy) {
+  const peerIp = socketIp || '127.0.0.1';
   if (!trustProxy) return peerIp;
 
-  const fwd = ctx.request?.headers?.get('x-forwarded-for');
+  const fwd = forwardedFor;
   if (!fwd) return peerIp;
 
   const chain = fwd
@@ -965,7 +1052,7 @@ function timingSafeEqualStrings(a, b) {
  *   allowedOrigins?: string | string[] | RegExp | ((origin: string, ctx: any) => boolean | Promise<boolean>),
  *   allowSameSite?: boolean,
  *   requireOrigin?: boolean,
- *   trustProxy?: boolean,
+ *   trustProxy?: boolean | number,
  *   cookieOptions?: Record<string, any>,
  *   bodyOptions?: Parameters<typeof parseRequestBody>[1],
  *   skip?: (ctx: any) => boolean | Promise<boolean>,
@@ -981,7 +1068,7 @@ export function csrf(options = {}) {
   const allowSameSite = Boolean(options.allowSameSite);
   const secret = options.secret;
   const requireOrigin = options.requireOrigin ?? (secret === undefined);
-  const trustProxy = Boolean(options.trustProxy);
+  const trustProxyHops = resolveTrustedProxyHops(options.trustProxy);
   const csrfBodyOptions = options.bodyOptions && typeof options.bodyOptions === 'object'
     ? options.bodyOptions
     : null;
@@ -1057,17 +1144,19 @@ export function csrf(options = {}) {
   const resolveExpectedOrigin = (ctx) => {
     let proto = ctx.url?.protocol || 'http:';
     let host = ctx.request.headers.get('host') || ctx.url?.host || '';
-    if (trustProxy) {
+    if (trustProxyHops > 0) {
       const fwdProtoRaw = ctx.request.headers.get('x-forwarded-proto');
       if (fwdProtoRaw) {
         const tokens = fwdProtoRaw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-        const right = tokens[tokens.length - 1];
-        if (right === 'https' || right === 'http') proto = `${right}:`;
+        if (tokens.length > 0) {
+          const trusted = tokens[Math.max(0, tokens.length - trustProxyHops)];
+          if (trusted === 'https' || trusted === 'http') proto = `${trusted}:`;
+        }
       }
       const fwdHostRaw = ctx.request.headers.get('x-forwarded-host');
       if (fwdHostRaw) {
         const tokens = fwdHostRaw.split(',').map((s) => s.trim()).filter(Boolean);
-        if (tokens.length > 0) host = tokens[tokens.length - 1];
+        if (tokens.length > 0) host = tokens[Math.max(0, tokens.length - trustProxyHops)];
       }
     }
     try {

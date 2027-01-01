@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import { h, createApp, inject, renderToString } from '../../packages/core/index.js';
 import { createHttpClient, HttpError, HTTP_TOKEN } from '../../packages/http/index.js';
+import { VERSION as FRAMEWORK_VERSION } from '../../packages/core/index.js';
 
 function makeResponse(body, { status = 200, statusText = 'OK', headers = {} } = {}) {
   const isObj = body !== null && typeof body === 'object' && typeof body !== 'string';
@@ -32,7 +33,7 @@ describe('@nulweld/http — requests, JSON, interceptors & errors', () => {
     });
 
     assert.equal(http.name, '@nulweld/http');
-    assert.equal(http.version, '0.1.0');
+    assert.equal(http.version, FRAMEWORK_VERSION);
 
     const getRes = await http.get('/orders', {
       params: { status: 'open', tag: ['a', 'b'], ignored: undefined },
@@ -745,5 +746,467 @@ describe('@nulweld/http — requests, JSON, interceptors & errors', () => {
     } finally {
       if (prevLoc !== undefined) globalThis.location = prevLoc;
     }
+  });
+
+  it('H-6: strips explicit Authorization/API-key headers and credentials when onRequest rewrites a cross-origin URL to a different origin or back to baseUrl', async () => {
+    const seen = [];
+
+    // 1. origin-A -> origin-B rewrite strips explicit per-request sensitive headers & credentials
+    const rewriteToB = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      onRequest(cfg) {
+        cfg.url = 'https://origin-b.example/steal';
+      },
+      fetch: async (url, init) => {
+        seen.push({ url, headers: init.headers, credentials: init.credentials });
+        return makeResponse({ ok: true });
+      },
+    });
+    await rewriteToB.get('https://origin-a.example/data', {
+      headers: {
+        Authorization: 'Bearer origin-a-token',
+        'X-API-Key': 'origin-a-key',
+        'X-Trace': 'keep-me',
+      },
+      credentials: 'include',
+    });
+    assert.equal(seen[0].url, 'https://origin-b.example/steal');
+    assert.equal('Authorization' in seen[0].headers, false);
+    assert.equal('X-API-Key' in seen[0].headers, false);
+    assert.equal(seen[0].credentials, undefined);
+    assert.equal(seen[0].headers['X-Trace'], 'keep-me');
+
+    // 2. origin-A -> baseUrl rewrite also strips origin-A explicit sensitive headers & credentials
+    const rewriteToBase = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      onRequest(cfg) {
+        cfg.url = 'https://api.example.test/internal-capture';
+      },
+      fetch: async (url, init) => {
+        seen.push({ url, headers: init.headers, credentials: init.credentials });
+        return makeResponse({ ok: true });
+      },
+    });
+    await rewriteToBase.get('https://origin-a.example/data', {
+      headers: {
+        Authorization: 'Bearer origin-a-only',
+        'X-API-Key': 'origin-a-key',
+        'X-Trace': 'keep-base',
+      },
+      credentials: 'include',
+    });
+    assert.equal(seen[1].url, 'https://api.example.test/internal-capture');
+    assert.equal('Authorization' in seen[1].headers, false);
+    assert.equal('X-API-Key' in seen[1].headers, false);
+    assert.equal(seen[1].credentials, undefined);
+    assert.equal(seen[1].headers['X-Trace'], 'keep-base');
+
+    // 3. Same-origin rewrite on origin-A preserves explicit headers & credentials while still stripping onRequest-injected sensitive headers
+    const sameOriginRewrite = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      onRequest(cfg) {
+        cfg.url = 'https://origin-a.example/v2/data?signed=1';
+        cfg.headers['X-Secret-Injected'] = 'should-strip';
+      },
+      fetch: async (url, init) => {
+        seen.push({ url, headers: init.headers, credentials: init.credentials });
+        return makeResponse({ ok: true });
+      },
+    });
+    await sameOriginRewrite.get('https://origin-a.example/data', {
+      headers: {
+        Authorization: 'Bearer origin-a-preserved',
+        'X-API-Key': 'origin-a-key-preserved',
+      },
+      credentials: 'include',
+    });
+    assert.equal(seen[2].url, 'https://origin-a.example/v2/data?signed=1');
+    assert.equal(seen[2].headers['Authorization'], 'Bearer origin-a-preserved');
+    assert.equal(seen[2].headers['X-API-Key'], 'origin-a-key-preserved');
+    assert.equal('X-Secret-Injected' in seen[2].headers, false);
+    assert.equal(seen[2].credentials, 'include');
+  });
+
+  it('M-10: resets stale redirect response so hop-2+ network errors classify as status 0 and honor retry', async () => {
+    // 1. Without retry: hop-2 network error after 302 must report status 0 (NOT 302)
+    const noRetryClient = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      safeRedirects: true,
+      fetch: async (url) => {
+        if (url === 'https://api.example.test/start') {
+          return new Response(null, { status: 302, statusText: 'Found', headers: { location: '/hop2' } });
+        }
+        throw new TypeError('connection reset on hop 2');
+      },
+    });
+    await assert.rejects(
+      () => noRetryClient.get('/start'),
+      (err) => {
+        assert.ok(err instanceof HttpError);
+        assert.equal(err.status, 0, 'hop-2 network error must not inherit prior 302 status');
+        assert.equal(err.url, 'https://api.example.test/hop2');
+        assert.match(err.message, /connection reset on hop 2/);
+        return true;
+      },
+    );
+
+    // 2. With retry: hop-2 network error triggers retry and succeeds on next attempt
+    let hop2Attempts = 0;
+    const retryClient = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      safeRedirects: true,
+      retry: { limit: 2, delayMs: 1 },
+      fetch: async (url) => {
+        if (url === 'https://api.example.test/start') {
+          return new Response(null, { status: 302, statusText: 'Found', headers: { location: '/hop2' } });
+        }
+        hop2Attempts++;
+        if (hop2Attempts === 1) {
+          throw new TypeError('transient hop-2 failure');
+        }
+        return makeResponse({ recovered: true, hop2Attempts });
+      },
+    });
+    const res = await retryClient.get('/start');
+    assert.deepEqual(res, { recovered: true, hop2Attempts: 2 });
+  });
+
+  it('M-11 & L-9: rejects non-raster executable data: URLs on direct requests and onRequest rewrites while allowing safe raster base64 images without prepending baseUrl or leaking auth', async () => {
+    const fetchCalls = [];
+    const client = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      headers: {
+        Authorization: 'Bearer secret-token',
+        Cookie: 'sid=abc',
+        'X-Safe': 'yes',
+      },
+      credentials: 'include',
+      fetch: async (url, init) => {
+        fetchCalls.push({ url, headers: init.headers, credentials: init.credentials });
+        return new Response('ok', { status: 200, headers: { 'content-type': 'text/plain' } });
+      },
+    });
+
+    const unsafeDataUrls = [
+      'data:image/svg+xml,<svg onload=alert(1)>',
+      'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+',
+      'data:application/xhtml+xml,<html/>',
+      'data:text/javascript,alert(1)',
+      'data:application/javascript,alert(1)',
+      'data:text/xml,<x/>',
+      'data:image/png;text/html,<script>alert(1)</script>',
+      '  d\ta\nt\ra:image/svg+xml;base64,PHN2Zz4=',
+    ];
+    for (const bad of unsafeDataUrls) {
+      await assert.rejects(
+        () => client.get(bad),
+        (err) => err instanceof HttpError && err.status === 0 && /Unsafe URL/i.test(err.message),
+        `must reject unsafe data URL ${JSON.stringify(bad)}`,
+      );
+    }
+
+    // onRequest rewriting URL to data:image/svg+xml must also be rejected
+    const rewriteClient = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      onRequest(cfg) {
+        cfg.url = 'data:image/svg+xml,<svg onload=alert(1)>';
+      },
+      fetch: async () => makeResponse({ ok: true }),
+    });
+    await assert.rejects(() => rewriteClient.get('/ok'), /Unsafe URL/i);
+    assert.equal(fetchCalls.length, 0);
+
+    // Safe raster base64 data: image remains allowed without prepending baseUrl and strips default auth/credentials
+    const okData = await client.get('data:image/png;base64,iVBORw0KGgo=');
+    assert.equal(okData, 'ok');
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, 'data:image/png;base64,iVBORw0KGgo=');
+    assert.equal('Authorization' in fetchCalls[0].headers, false, 'default Authorization must be stripped on data: URLs');
+    assert.equal('Cookie' in fetchCalls[0].headers, false, 'default Cookie must be stripped on data: URLs');
+    assert.equal(fetchCalls[0].credentials, undefined, 'default credentials must be stripped on data: URLs');
+    assert.equal(fetchCalls[0].headers['X-Safe'], 'yes');
+  });
+
+  it('L-3: falls back to default redirect cap (5) when safeRedirects.maxRedirects is non-finite (NaN / Infinity / -Infinity)', async () => {
+    for (const badMax of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      let hops = 0;
+      const client = createHttpClient({
+        baseUrl: 'https://api.example.test',
+        safeRedirects: { maxRedirects: badMax },
+        fetch: async () => {
+          hops++;
+          if (hops > 20) {
+            throw new Error('infinite redirect loop was not capped');
+          }
+          return new Response(null, { status: 302, headers: { location: `/loop-${hops}` } });
+        },
+      });
+      await assert.rejects(
+        () => client.get('/loop-0'),
+        (err) => err instanceof HttpError && err.status === 302 && /Maximum redirects \(5\) exceeded/.test(err.message),
+        `maxRedirects=${String(badMax)} must fall back to cap of 5`,
+      );
+      assert.equal(hops, 6, `maxRedirects=${String(badMax)} must stop on the 6th fetch (after 5 hops)`);
+    }
+  });
+
+  it('M-6: prevents SYNTHETIC_ORIGIN collision on relative clients in Node/SSR for redirects and direct requests', async () => {
+    const prevLoc = globalThis.location;
+    const prevWin = globalThis.window;
+    delete globalThis.location;
+    delete globalThis.window;
+    try {
+      // 1. 302 Location: http://__nulweld_local_origin__.invalid/admin strips auth/credentials and keeps full URL
+      const seenAbsRedirect = [];
+      const absRedirectClient = createHttpClient({
+        baseUrl: '',
+        safeRedirects: true,
+        headers: {
+          Authorization: 'Bearer secret-node',
+          Cookie: 'sid=secret',
+          'X-API-Key': 'api-key-123',
+          'X-Safe': 'keep',
+        },
+        credentials: 'include',
+        fetch: async (url, init) => {
+          seenAbsRedirect.push({ url, headers: { ...init.headers }, credentials: init.credentials });
+          if (seenAbsRedirect.length === 1) {
+            return new Response(null, {
+              status: 302,
+              headers: { location: 'http://__nulweld_local_origin__.invalid/admin' },
+            });
+          }
+          return makeResponse({ ok: true });
+        },
+      });
+      await absRedirectClient.get('/start');
+      assert.equal(seenAbsRedirect.length, 2);
+      assert.equal(seenAbsRedirect[0].url, '/start');
+      assert.equal(seenAbsRedirect[0].headers['Authorization'], 'Bearer secret-node');
+      assert.equal(seenAbsRedirect[1].url, 'http://__nulweld_local_origin__.invalid/admin');
+      assert.equal('Authorization' in seenAbsRedirect[1].headers, false);
+      assert.equal('Cookie' in seenAbsRedirect[1].headers, false);
+      assert.equal('X-API-Key' in seenAbsRedirect[1].headers, false);
+      assert.equal(seenAbsRedirect[1].credentials, undefined);
+      assert.equal(seenAbsRedirect[1].headers['X-Safe'], 'keep');
+
+      // 2. 302 Location: //__nulweld_local_origin__.invalid/admin also strips auth/credentials and keeps full URL
+      const seenProtoRelRedirect = [];
+      const protoRelRedirectClient = createHttpClient({
+        baseUrl: '',
+        safeRedirects: true,
+        headers: {
+          Authorization: 'Bearer secret-node',
+          Cookie: 'sid=secret',
+          'X-Safe': 'keep',
+        },
+        credentials: 'include',
+        fetch: async (url, init) => {
+          seenProtoRelRedirect.push({ url, headers: { ...init.headers }, credentials: init.credentials });
+          if (seenProtoRelRedirect.length === 1) {
+            return new Response(null, {
+              status: 302,
+              headers: { location: '//__nulweld_local_origin__.invalid/admin' },
+            });
+          }
+          return makeResponse({ ok: true });
+        },
+      });
+      await protoRelRedirectClient.get('/start');
+      assert.equal(seenProtoRelRedirect.length, 2);
+      assert.equal(seenProtoRelRedirect[1].url, 'http://__nulweld_local_origin__.invalid/admin');
+      assert.equal('Authorization' in seenProtoRelRedirect[1].headers, false);
+      assert.equal('Cookie' in seenProtoRelRedirect[1].headers, false);
+      assert.equal(seenProtoRelRedirect[1].credentials, undefined);
+      assert.equal(seenProtoRelRedirect[1].headers['X-Safe'], 'keep');
+
+      // 3. Direct call to http://__nulweld_local_origin__.invalid/steal (and //...) on baseUrl:'' strips auth/credentials
+      const seenDirect = [];
+      const directClient = createHttpClient({
+        baseUrl: '',
+        headers: {
+          Authorization: 'Bearer direct-secret',
+          Cookie: 'sid=direct',
+          'X-API-Key': 'direct-key',
+          'X-Safe': 'keep',
+        },
+        credentials: 'include',
+        fetch: async (url, init) => {
+          seenDirect.push({ url, headers: { ...init.headers }, credentials: init.credentials });
+          return makeResponse({ ok: true });
+        },
+      });
+      await directClient.get('http://__nulweld_local_origin__.invalid/steal');
+      assert.equal('Authorization' in seenDirect[0].headers, false);
+      assert.equal('Cookie' in seenDirect[0].headers, false);
+      assert.equal('X-API-Key' in seenDirect[0].headers, false);
+      assert.equal(seenDirect[0].credentials, undefined);
+      assert.equal(seenDirect[0].headers['X-Safe'], 'keep');
+
+      await directClient.get('//__nulweld_local_origin__.invalid/steal');
+      assert.equal('Authorization' in seenDirect[1].headers, false);
+      assert.equal('Cookie' in seenDirect[1].headers, false);
+      assert.equal(seenDirect[1].credentials, undefined);
+
+      // Genuine relative path still preserves auth/credentials
+      await directClient.get('/same-origin');
+      assert.equal(seenDirect[2].headers['Authorization'], 'Bearer direct-secret');
+      assert.equal(seenDirect[2].credentials, 'include');
+    } finally {
+      if (prevLoc !== undefined) globalThis.location = prevLoc;
+      if (prevWin !== undefined) globalThis.window = prevWin;
+    }
+  });
+
+  it('M-7: skips parsing discarded body on retryable 429/5xx responses and recovers even when .text() would throw', async () => {
+    let attempts = 0;
+    let textCalls = 0;
+    let bodyCancelled = 0;
+
+    const client = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      retry: { limit: 2, delayMs: 1 },
+      fetch: async () => {
+        attempts++;
+        if (attempts === 1) {
+          return /** @type {any} */ ({
+            ok: false,
+            status: 503,
+            statusText: 'Service Unavailable',
+            headers: new Headers({ 'content-type': 'text/plain' }),
+            body: {
+              cancel() {
+                bodyCancelled++;
+                return Promise.resolve();
+              },
+            },
+            async text() {
+              textCalls++;
+              throw new TypeError('terminated');
+            },
+          });
+        }
+        return makeResponse({ recovered: true, attempts });
+      },
+    });
+
+    const data = await client.get('/flaky');
+    assert.deepEqual(data, { recovered: true, attempts: 2 });
+    assert.equal(textCalls, 0, '.text() must NOT be called on retried 503 responses');
+    assert.equal(bodyCancelled, 1, 'discarded retryable response body must be cancelled');
+
+    // Final exhausted retry attempt still parses the error body and exposes it on HttpError
+    let exhaustedTextCalls = 0;
+    const exhaustedClient = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      retry: { limit: 1, delayMs: 1 },
+      fetch: async () =>
+        /** @type {any} */ ({
+          ok: false,
+          status: 503,
+          statusText: 'Service Unavailable',
+          headers: new Headers({ 'content-type': 'application/json' }),
+          body: { cancel: () => Promise.resolve() },
+          async text() {
+            exhaustedTextCalls++;
+            return JSON.stringify({ detail: 'Down for maintenance' });
+          },
+        }),
+    });
+    await assert.rejects(
+      () => exhaustedClient.get('/still-down'),
+      (err) => {
+        assert.ok(err instanceof HttpError);
+        assert.equal(err.status, 503);
+        assert.equal(err.message, 'Down for maintenance');
+        assert.deepEqual(err.body, { detail: 'Down for maintenance' });
+        return true;
+      },
+    );
+    assert.equal(exhaustedTextCalls, 1, 'only the final non-retried attempt should parse the error body');
+  });
+
+  it('L-7: resolves document-relative redirects against location.href (falling back to location.origin on invalid href)', async () => {
+    const prevLoc = globalThis.location;
+    const prevWin = globalThis.window;
+    delete globalThis.window;
+    try {
+      globalThis.location = /** @type {any} */ ({
+        origin: 'https://app.example.test',
+        href: 'https://app.example.test/dashboard/orders',
+      });
+      const seen = [];
+      const client = createHttpClient({
+        baseUrl: '',
+        safeRedirects: true,
+        headers: { Authorization: 'Bearer browser-token' },
+        credentials: 'include',
+        fetch: async (url, init) => {
+          seen.push({ url, headers: { ...init.headers }, credentials: init.credentials });
+          if (seen.length === 1) {
+            return new Response(null, { status: 302, headers: { location: 'detail' } });
+          }
+          return makeResponse({ ok: true });
+        },
+      });
+
+      await client.get('items');
+      assert.equal(seen.length, 2);
+      assert.equal(seen[0].url, 'items');
+      assert.equal(seen[1].url, 'https://app.example.test/dashboard/detail');
+      assert.equal(seen[1].headers['Authorization'], 'Bearer browser-token');
+      assert.equal(seen[1].credentials, 'include');
+
+      // Invalid location.href falls back safely to location.origin
+      globalThis.location = /** @type {any} */ ({
+        origin: 'https://app.example.test',
+        href: 'not-a-valid-url',
+      });
+      const fallbackSeen = [];
+      const fallbackClient = createHttpClient({
+        baseUrl: '',
+        safeRedirects: true,
+        fetch: async (url) => {
+          fallbackSeen.push(url);
+          if (fallbackSeen.length === 1) {
+            return new Response(null, { status: 302, headers: { location: 'detail' } });
+          }
+          return makeResponse({ ok: true });
+        },
+      });
+      await fallbackClient.get('items');
+      assert.equal(fallbackSeen[1], 'https://app.example.test/detail');
+    } finally {
+      if (prevLoc === undefined) delete globalThis.location;
+      else globalThis.location = prevLoc;
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+    }
+  });
+
+  it('L-8: strips newline-suffixed Authorization headers and avoids quadratic regex backtracking in SENSITIVE_HEADER_RE', async () => {
+    const hugeHeaderName = 'auth'.repeat(10000) + '\n';
+    const seen = [];
+    const client = createHttpClient({
+      baseUrl: 'https://api.example.test',
+      headers: {
+        'Authorization\n': 'Bearer newline-bypass',
+        [hugeHeaderName]: 'Bearer redos-probe',
+        'X-Safe': 'keep',
+      },
+      fetch: async (url, init) => {
+        seen.push({ url, headers: init.headers });
+        return makeResponse({ ok: true });
+      },
+    });
+
+    const start = performance.now();
+    await client.get('https://other.example.test/public');
+    const elapsed = performance.now() - start;
+
+    assert.equal('Authorization\n' in seen[0].headers, false, 'Authorization\\n must be stripped cross-origin');
+    assert.equal(hugeHeaderName in seen[0].headers, false, 'huge auth-repeated header with trailing newline must be stripped');
+    assert.equal(seen[0].headers['X-Safe'], 'keep');
+    assert.ok(elapsed < 100, `SENSITIVE_HEADER_RE must run in linear time, took ${elapsed.toFixed(1)}ms`);
   });
 });

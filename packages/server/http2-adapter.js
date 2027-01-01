@@ -5,7 +5,11 @@
  */
 
 import http2 from 'node:http2';
-import { createSafeNodeRequestBodyStream, scheduleSocketCloseAfterFlush } from './http-adapter.js';
+import {
+  buildNodeRawHeaders,
+  createSafeNodeRequestBodyStream,
+  scheduleSocketCloseAfterFlush,
+} from './http-adapter.js';
 
 const HTTP2_FORBIDDEN_HEADERS = new Set([
   'connection',
@@ -139,17 +143,22 @@ function h2RequestToWebRequest(req, protocol, res) {
   const rawUrl = req.url || '/';
   const fullUrl = buildH2RequestUrl(protocol, rawAuthority, rawUrl);
 
-  const headers = new Headers();
-  for (const [k, v] of Object.entries(req.headers)) {
-    if (k.startsWith(':') || v === undefined) continue;
-    try {
-      if (Array.isArray(v)) {
-        for (const item of v) headers.append(k, item);
-      } else {
-        headers.append(k, v);
+  let headers;
+  if (Array.isArray(req.rawHeaders) && req.rawHeaders.length > 0) {
+    headers = buildNodeRawHeaders(req);
+  } else {
+    headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (k.startsWith(':') || v === undefined) continue;
+      try {
+        if (Array.isArray(v)) {
+          for (const item of v) headers.append(k, item);
+        } else {
+          headers.append(k, v);
+        }
+      } catch {
+        // Ignore malformed header lines
       }
-    } catch {
-      // Ignore malformed header lines
     }
   }
   if (!headers.has('host') && req.headers[':authority']) {
@@ -176,6 +185,20 @@ function h2RequestToWebRequest(req, protocol, res) {
   }
 
   const method = (req.method || 'GET').toUpperCase();
+
+  // `TRACE`, `TRACK` and `CONNECT` are forbidden Fetch methods: `new Request()` throws for them, which
+
+  // used to surface as a bare 500. No route can serve them, so answer 405.
+
+  if (method === 'TRACE' || method === 'TRACK' || method === 'CONNECT') {
+
+    const err = new Error(`Method ${method} is not allowed`);
+
+    /** @type {any} */ (err).status = 405;
+
+    throw err;
+
+  }
   const hasBody = method !== 'GET' && method !== 'HEAD';
 
   /** @type {RequestInit & { duplex?: string }} */
@@ -340,6 +363,8 @@ export class NodeHttp2Adapter {
     this._sockets = new Set();
     /** @type {Set<Promise<any>>} */
     this._inFlight = new Set();
+    /** Open `text/event-stream` responses: ended on close() so they never hold shutdown for the drain timeout. */
+    this._eventStreams = new Set();
     this._closing = false;
     /** @type {Promise<void> | null} */
     this._closePromise = null;
@@ -400,6 +425,15 @@ export class NodeHttp2Adapter {
           if (closeConnection && request.body && !request.body.locked) {
             await request.body.cancel().catch(() => {});
           }
+          if (/^text\/event-stream\b/i.test(webResponse.headers.get('content-type') || '')) {
+            if (this._closing) {
+              webResponse.body?.cancel().catch(() => {});
+              res.destroy();
+              return;
+            }
+            this._eventStreams.add(res);
+            res.once('close', () => this._eventStreams.delete(res));
+          }
           await writeWebResponseToH2(webResponse, res, { isHttp1, closeConnection });
         } catch (err) {
           try {
@@ -407,11 +441,13 @@ export class NodeHttp2Adapter {
               await webRequest.body.cancel().catch(() => {});
             }
             if (!res.headersSent && !streamClosed()) {
-              const isBadReq = /** @type {any} */ (err)?.status === 400;
-              const status = isBadReq ? 400 : 500;
-              const title = isBadReq ? 'Bad Request' : 'Internal Server Error';
-              const detail = isBadReq
-                ? (/** @type {Error} */ (err)?.message || 'Bad Request')
+              const errStatus = /** @type {any} */ (err)?.status;
+              const isBadReq = errStatus === 400;
+              const isBadMethod = errStatus === 405;
+              const status = isBadReq ? 400 : isBadMethod ? 405 : 500;
+              const title = isBadReq ? 'Bad Request' : isBadMethod ? 'Method Not Allowed' : 'Internal Server Error';
+              const detail = isBadReq || isBadMethod
+                ? (/** @type {Error} */ (err)?.message || title)
                 : 'Unhandled server error';
               /** @type {Record<string, string>} */
               const outHeaders = { 'content-type': 'application/problem+json; charset=utf-8' };
@@ -498,6 +534,17 @@ export class NodeHttp2Adapter {
           resolve();
         }
       });
+
+      // Event streams never finish on their own. Waiting for them made every shutdown with a
+      // connected SSE client take the full drain timeout; end them now (clients reconnect).
+      for (const stream of this._eventStreams) {
+        try {
+          stream.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      this._eventStreams.clear();
 
       if (this._inFlight.size > 0) {
         let timer;

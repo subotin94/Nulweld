@@ -72,7 +72,7 @@ export const AppModule = defineModule({
 
 ## Non-Negotiable Security Invariants
 
-1. **Mandatory `authGuard`:** `AdminModule.forRoot()` and `AdminService.onModuleInit()` immediately throw `AdminSecurityError` if `authGuard` is omitted — unless `allowUnauthenticatedDevOnly: true` is explicitly passed **and** `process.env.NODE_ENV !== 'production'`. Set `protectUi: true` to also enforce `authGuard` on the SPA shell (`GET <path>`) and static assets.
+1. **Mandatory `authGuard`:** `AdminModule.forRoot()` and `AdminService.onModuleInit()` immediately throw `AdminSecurityError` if `authGuard` is omitted — unless `allowUnauthenticatedDevOnly: true` is explicitly passed **and** `NODE_ENV` is explicitly `development`, `dev`, `test`, `testing` or `local` (fail-closed: an unset or unrecognised `NODE_ENV` counts as production). Set `protectUi: true` to also enforce `authGuard` on the SPA shell (`GET <path>`) and static assets.
 2. **Explicit Opt-In Registry:** Only entities explicitly registered in `resources` are exposed. Requests for unregistered slugs return `404 Not Found`, and relation label resolution never queries unregistered or unauthorized tables.
 3. **Server-Side `hiddenFields` & `readOnlyFields`:**
    - `hiddenFields` (automatically merged with ORM `col.*.select(false)` columns) are excluded from SQL `SELECT` projections, stripped from all JSON responses and `onAudit` snapshots, omitted from `/api/meta`, and rejected in `sortBy`, search, and filters.

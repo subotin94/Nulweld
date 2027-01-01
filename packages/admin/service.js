@@ -24,7 +24,6 @@ import {
   assertNoPrototypePollution,
   createToken,
   inject,
-  normalizePath,
   safeJsonParse,
   validateWithSchema,
 } from '../server/index.js';
@@ -37,6 +36,7 @@ import {
   assertSafeAdminKey,
   assertSafeRouteSegment,
   isProductionEnv,
+  normalizeAdminMountPath,
   resolveEffectiveBasePath,
   sanitizeAndStripInput,
   sanitizeUserSummary,
@@ -50,6 +50,7 @@ import {
   sanitizeActionResult,
   sanitizeRecordForResponse,
   serializeJsonValue,
+  serializeRecordsToCsv,
   validateTypedColumnSyntax,
 } from './resource.js';
 
@@ -103,6 +104,7 @@ function parseStrictBoolFlag(value, fieldName) {
 }
 
 const MAX_FILTER_ARRAY_ITEMS = 200;
+const MAX_FILTER_KEYS = 50;
 const MAX_SEARCH_LENGTH = 200;
 
 /**
@@ -281,21 +283,56 @@ function rethrowMappedDatabaseError(err, resource) {
  * Core injectable Admin Service powering all `@nulweld/admin` REST endpoints and metadata introspection.
  */
 export class AdminService {
-  constructor() {
-    this.options = inject(ADMIN_OPTIONS);
-    this._injectedDataSource =
-      inject(DATA_SOURCE_TOKEN, { optional: true }) ||
-      inject(DataSource, { optional: true }) ||
-      null;
-    this._moduleRef = inject(ModuleRef, { optional: true }) || null;
-    this._logger = inject(Logger, { optional: true }) || null;
+  /**
+   * @param {any} [options]
+   * @param {any} [injectedDataSource]
+   * @param {any} [moduleRef]
+   * @param {any} [logger]
+   */
+  constructor(options, injectedDataSource, moduleRef, logger) {
+    const hasExplicitOptions = options !== undefined;
+    const hasExplicitDsArg = arguments.length >= 2;
+    this.options = hasExplicitOptions ? options : inject(ADMIN_OPTIONS);
+    if (this.options?.dataSource) {
+      this._injectedDataSource = this.options.dataSource;
+    } else if (hasExplicitDsArg) {
+      this._injectedDataSource = injectedDataSource || null;
+    } else {
+      let ds = null;
+      try {
+        ds = inject(DATA_SOURCE_TOKEN, { optional: true }) || null;
+      } catch {
+        ds = null;
+      }
+      if (!ds) {
+        try {
+          ds = inject(DataSource, { optional: true }) || null;
+        } catch {
+          ds = null;
+        }
+      }
+      this._injectedDataSource = ds;
+    }
+    this._moduleRef =
+      arguments.length >= 3
+        ? (moduleRef || null)
+        : (inject(ModuleRef, { optional: true }) || null);
+    this._logger =
+      arguments.length >= 4
+        ? (logger || null)
+        : (inject(Logger, { optional: true }) || null);
 
-    this.basePath = normalizePath(this.options.path || '/admin');
+    this.basePath = normalizeAdminMountPath(this.options?.path);
     this.title = String(this.options.title || 'Nulweld Admin');
-    this.defaultPageSize = Math.max(1, Math.min(200, Number(this.options.defaultPageSize) || 25));
-    this.maxPageSize = Math.max(this.defaultPageSize, Math.min(500, Number(this.options.maxPageSize) || 100));
+    const configuredMaxPageSize = Math.max(1, Math.min(500, Number(this.options.maxPageSize) || 100));
+    const configuredDefaultPageSize = Math.max(1, Math.min(200, Number(this.options.defaultPageSize) || 25));
+    this.maxPageSize = this.options.maxPageSize !== undefined
+      ? configuredMaxPageSize
+      : Math.max(configuredDefaultPageSize, configuredMaxPageSize);
+    this.defaultPageSize = Math.min(configuredDefaultPageSize, this.maxPageSize);
     this.maxPage = Math.max(1, Math.min(1_000_000, Number(this.options.maxPage) || 100_000));
     this.maxBulkIds = Math.max(1, Math.min(10_000, Number(this.options.maxBulkIds) || 100));
+    this.maxExportRows = Math.max(1, Math.min(10_000, Number(this.options.maxExportRows) || 1_000));
     this.onAudit = typeof this.options.onAudit === 'function' ? this.options.onAudit : null;
 
     /** @type {Array<any>} */
@@ -869,41 +906,35 @@ export class AdminService {
   }
 
   /**
-   * `GET <path>/api/resources/:slug` — Paginated, searchable, allowlisted-sortable, filterable list.
-   * Excludes `hiddenFields` from SQL `SELECT` projection AND rejects sorting/filtering on `hiddenFields`.
-   * @param {string} rawSlug
-   * @param {any} ctx
+   * Parse and validate shared query options (sorting, soft-delete flags, filters, LIKE-escaped search)
+   * for both `list()` and `exportRecords()` so hidden-field allowlisting, HPP rejection, and
+   * anti-enumeration errors stay 100% consistent.
+   *
+   * @param {any} resource
+   * @param {Record<string, any>} query
+   * @param {any} ds
+   * @param {{ extraReservedKeys?: Set<string>, extraSingleValueKeys?: string[] }} [opts]
    */
-  async list(rawSlug, ctx) {
-    this._assertRuntimeAuthSafe();
-    assertRequestPathSafe(ctx);
-    assertQuerySafe(ctx);
-    const resource = this.getResourceOrFail(rawSlug);
-    await this.assertPermission(resource, 'canView', ctx);
-
-    const query = ctx.query || {};
-    assertNoPrototypePollution(query, 'admin list query');
-
-    // Reject repeated array query params on single-value reserved query parameters
-    for (const singleKey of ['filters', 'search', 'q', 'onlyDeleted', 'withDeleted']) {
+  _buildQueryCriteria(resource, query, ds, opts = {}) {
+    const extraReservedKeys = opts.extraReservedKeys || null;
+    const singleValueKeys = [
+      'page',
+      'pageSize',
+      'limit',
+      'sortBy',
+      'sortDir',
+      'filters',
+      'search',
+      'q',
+      'onlyDeleted',
+      'withDeleted',
+      ...(opts.extraSingleValueKeys || []),
+    ];
+    for (const singleKey of singleValueKeys) {
       if (Array.isArray(query[singleKey])) {
         throw new BadRequestException(`Query parameter "${singleKey}" must not be repeated.`);
       }
     }
-
-    // Pagination (bounded to prevent OFFSET overflow / 500 crashes)
-    let page = 1;
-    if (query.page !== undefined && String(query.page).trim() !== '') {
-      const rawPage = Number(query.page);
-      if (!Number.isSafeInteger(rawPage) || rawPage < 1 || rawPage > this.maxPage) {
-        throw new BadRequestException(`Invalid page parameter. Expected an integer between 1 and ${this.maxPage}.`);
-      }
-      page = rawPage;
-    }
-    const rawSize = query.pageSize !== undefined ? Number(query.pageSize) : (query.limit !== undefined ? Number(query.limit) : this.defaultPageSize);
-    const pageSize = Number.isSafeInteger(rawSize) && rawSize >= 1
-      ? Math.min(rawSize, this.maxPageSize)
-      : this.defaultPageSize;
 
     // Sorting (strictly allowlisted to sortable visible columns — uniform error prevents hidden-field enumeration)
     let sortBy = resource.defaultSort.field;
@@ -967,12 +998,15 @@ export class AdminService {
         for (const [k, v] of Object.entries(parsedFilters)) {
           assertSafeAdminKey(k, 'filters');
           rawFilters.set(k, v);
+          if (rawFilters.size > MAX_FILTER_KEYS) {
+            throw new BadRequestException(`Too many filter keys (maximum ${MAX_FILTER_KEYS}).`);
+          }
         }
       }
     }
 
     for (const [qKey, qVal] of Object.entries(query)) {
-      if (RESERVED_LIST_QUERY_KEYS.has(qKey)) continue;
+      if (RESERVED_LIST_QUERY_KEYS.has(qKey) || (extraReservedKeys && extraReservedKeys.has(qKey))) continue;
       if (qVal === undefined || qVal === '') continue;
 
       // Check `filter[col]` or `filter.col`
@@ -981,11 +1015,13 @@ export class AdminService {
       if (bracketMatch || dotMatch) {
         const colKey = assertSafeAdminKey((bracketMatch || dotMatch)[1], 'filter');
         rawFilters.set(colKey, qVal);
-        continue;
+      } else {
+        const directKey = assertSafeAdminKey(qKey, 'filter');
+        rawFilters.set(directKey, qVal);
       }
-
-      const directKey = assertSafeAdminKey(qKey, 'filter');
-      rawFilters.set(directKey, qVal);
+      if (rawFilters.size > MAX_FILTER_KEYS) {
+        throw new BadRequestException(`Too many filter keys (maximum ${MAX_FILTER_KEYS}).`);
+      }
     }
 
     for (const [filterKey, filterVal] of rawFilters.entries()) {
@@ -1045,25 +1081,8 @@ export class AdminService {
       throw new BadRequestException(`Search query exceeds maximum length of ${MAX_SEARCH_LENGTH} characters.`);
     }
 
-    if (forceEmptyResult) {
-      return {
-        items: [],
-        total: 0,
-        page,
-        pageSize,
-        totalPages: 1,
-        sortBy,
-        sortDir,
-        withDeleted,
-        relationLabels: Object.create(null),
-      };
-    }
-
-    const ds = this.getDataSource();
-    const repo = ds.getRepository(resource.entity);
-    const dialectName = String(ds.dialect?.name || ds.type || 'sqlite').toLowerCase();
-
-    if (searchTerm && resource.searchableFields.length > 0) {
+    if (!forceEmptyResult && searchTerm && resource.searchableFields.length > 0) {
+      const dialectName = String(ds.dialect?.name || ds.type || 'sqlite').toLowerCase();
       // Escape LIKE wildcards (`%`, `_`, and escape char `!`) uniformly across SQLite, Postgres, and MySQL
       const escapedSearch = searchTerm.replace(/[!%_]/g, '!$&');
       const pattern = `%${escapedSearch}%`;
@@ -1090,6 +1109,63 @@ export class AdminService {
     }
 
     const where = whereParts.length === 0 ? undefined : (whereParts.length === 1 ? whereParts[0] : and(whereParts));
+    return { sortBy, sortDir, withDeleted, where, forceEmptyResult };
+  }
+
+  /**
+   * `GET <path>/api/resources/:slug` — Paginated, searchable, allowlisted-sortable, filterable list.
+   * Excludes `hiddenFields` from SQL `SELECT` projection AND rejects sorting/filtering on `hiddenFields`.
+   * @param {string} rawSlug
+   * @param {any} ctx
+   */
+  async list(rawSlug, ctx) {
+    this._assertRuntimeAuthSafe();
+    assertRequestPathSafe(ctx);
+    assertQuerySafe(ctx);
+    const resource = this.getResourceOrFail(rawSlug);
+    await this.assertPermission(resource, 'canView', ctx);
+
+    const query = ctx.query || {};
+    assertNoPrototypePollution(query, 'admin list query');
+
+    const ds = this.getDataSource();
+    const { sortBy, sortDir, withDeleted, where, forceEmptyResult } = this._buildQueryCriteria(resource, query, ds);
+
+    // Pagination (strictly validated and bounded to prevent OFFSET/LIMIT DoS and HPP)
+    let page = 1;
+    if (query.page !== undefined && String(query.page).trim() !== '') {
+      const rawPage = Number(query.page);
+      if (!Number.isSafeInteger(rawPage) || rawPage < 1 || rawPage > this.maxPage) {
+        throw new BadRequestException(`Invalid page parameter. Expected an integer between 1 and ${this.maxPage}.`);
+      }
+      page = rawPage;
+    }
+
+    let pageSize = this.defaultPageSize;
+    const rawSizeParam = query.pageSize !== undefined ? query.pageSize : query.limit;
+    if (rawSizeParam !== undefined && String(rawSizeParam).trim() !== '') {
+      const rawSize = Number(rawSizeParam);
+      if (!Number.isSafeInteger(rawSize) || rawSize < 1) {
+        throw new BadRequestException('Invalid pageSize/limit parameter. Expected a positive integer.');
+      }
+      pageSize = Math.min(rawSize, this.maxPageSize);
+    }
+
+    if (forceEmptyResult) {
+      return {
+        items: [],
+        total: 0,
+        page,
+        pageSize,
+        totalPages: 1,
+        sortBy,
+        sortDir,
+        withDeleted,
+        relationLabels: Object.create(null),
+      };
+    }
+
+    const repo = ds.getRepository(resource.entity);
 
     // Explicit `select: resource.visibleColumnNames` guarantees SQL SELECT excludes all hiddenFields!
     let rawItems;
@@ -1121,6 +1197,116 @@ export class AdminService {
       withDeleted,
       relationLabels,
     };
+  }
+
+  /**
+   * `GET <path>/api/export/:slug` — RBAC-protected, bounded CSV or JSON export.
+   * - Requires `canView` permission on the registered resource
+   * - Excludes ALL `hiddenFields` at SQL `SELECT` level and via `sanitizeRecordForResponse`
+   * - Neutralizes CSV formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`, `\n`) per OWASP CWE-1236
+   * - Caps exported rows at `maxExportRows` to prevent unbounded export DoS
+   * - Emits `onAudit` entry for compliance trails
+   *
+   * @param {string} rawSlug
+   * @param {any} ctx
+   * @returns {Promise<Response>}
+   */
+  async exportRecords(rawSlug, ctx) {
+    this._assertRuntimeAuthSafe();
+    assertRequestPathSafe(ctx);
+    assertQuerySafe(ctx);
+    const resource = this.getResourceOrFail(rawSlug);
+    await this.assertPermission(resource, 'canView', ctx);
+
+    const query = ctx.query || {};
+    assertNoPrototypePollution(query, 'admin export query');
+
+    const ds = this.getDataSource();
+    const { sortBy, sortDir, withDeleted, where, forceEmptyResult } = this._buildQueryCriteria(resource, query, ds, {
+      extraReservedKeys: new Set(['format', 'maxRows']),
+      extraSingleValueKeys: ['format', 'maxRows'],
+    });
+
+    const format =
+      query.format !== undefined && String(query.format).trim() !== ''
+        ? String(query.format).trim().toLowerCase()
+        : 'csv';
+    if (format !== 'csv' && format !== 'json') {
+      throw new BadRequestException(`Invalid export format "${format}". Expected "csv" or "json".`);
+    }
+
+    let rowLimit = this.maxExportRows;
+    if (query.maxRows !== undefined && String(query.maxRows).trim() !== '') {
+      const parsedMax = Number(query.maxRows);
+      if (!Number.isSafeInteger(parsedMax) || parsedMax < 1) {
+        throw new BadRequestException('Invalid maxRows parameter. Expected a positive integer.');
+      }
+      rowLimit = Math.min(parsedMax, this.maxExportRows);
+    }
+
+    /** @type {any[]} */
+    let rawItems = [];
+    if (!forceEmptyResult) {
+      const repo = ds.getRepository(resource.entity);
+      try {
+        rawItems = await repo.find({
+          select: resource.visibleColumnNames,
+          where,
+          order: { [sortBy]: sortDir },
+          take: rowLimit + 1,
+          withDeleted,
+        });
+      } catch (err) {
+        rethrowMappedDatabaseError(err, resource);
+      }
+    }
+
+    const truncated = rawItems.length > rowLimit;
+    const boundedRaw = truncated ? rawItems.slice(0, rowLimit) : rawItems;
+    const items = boundedRaw.map((row) => sanitizeRecordForResponse(resource, row));
+
+    await this._emitAudit({
+      ctx,
+      resource,
+      action: 'export',
+      recordId: null,
+      before: null,
+      after: { format, count: items.length, truncated },
+    });
+
+    const safeFileName = `${resource.slug}.${format}`;
+    if (format === 'json') {
+      return new Response(
+        JSON.stringify({
+          resource: resource.slug,
+          count: items.length,
+          truncated,
+          items,
+        }),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Disposition': `attachment; filename="${safeFileName}"`,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+            'X-Admin-Export-Truncated': truncated ? 'true' : 'false',
+          },
+        }
+      );
+    }
+
+    const csvBody = serializeRecordsToCsv(resource, items);
+    return new Response(csvBody, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${safeFileName}"`,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Admin-Export-Truncated': truncated ? 'true' : 'false',
+      },
+    });
   }
 
   /**

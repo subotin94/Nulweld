@@ -8,7 +8,15 @@
 
 import { defineModule } from './module.js';
 import { defineController, route as routeBuilder } from './controller.js';
-import { isDtoClass, resolveDtoSchema } from './pipeline.js';
+import {
+  DefaultValuePipe,
+  ParseBoolPipe,
+  ParseFloatPipe,
+  ParseIntPipe,
+  UuidPipe,
+  isDtoClass,
+  resolveDtoSchema,
+} from './pipeline.js';
 import { ROUTE_META_KEYS } from './metadata.js';
 
 const BODY_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -55,23 +63,141 @@ function bindingSchema(bindings, type) {
 }
 
 /**
- * `/orders/:id/*rest` => `/orders/{id}/{rest}`; returns path param names in order.
+ * Infer a JSON Schema descriptor and optionality from individual param binding pipes
+ * (e.g. `@Query('page', new DefaultValuePipe(1), ParseIntPipe)`, `@Param('id', UuidPipe)`).
+ * @param {any[] | undefined} pipes
+ * @returns {{ schema: Record<string, any>, hasDefault: boolean }}
+ */
+function inferPipeParameterSchema(pipes) {
+  /** @type {Record<string, any>} */
+  let schema = { type: 'string' };
+  let hasDefault = false;
+  let defaultVal;
+  let hasDefaultVal = false;
+
+  for (const pipe of pipes || []) {
+    if (!pipe) continue;
+    if (pipe instanceof DefaultValuePipe) {
+      hasDefault = true;
+      defaultVal = pipe.defaultValue;
+      hasDefaultVal = true;
+      continue;
+    }
+    if (pipe === ParseIntPipe || pipe instanceof ParseIntPipe) {
+      schema = { type: 'integer' };
+      continue;
+    }
+    if (pipe === ParseFloatPipe || pipe instanceof ParseFloatPipe) {
+      schema = { type: 'number' };
+      continue;
+    }
+    if (pipe === ParseBoolPipe || pipe instanceof ParseBoolPipe) {
+      schema = { type: 'boolean' };
+      continue;
+    }
+    if (pipe === UuidPipe || pipe instanceof UuidPipe) {
+      schema = { type: 'string', format: 'uuid' };
+      continue;
+    }
+    const candidate = typeof pipe === 'object' && pipe.schema ? pipe.schema : pipe;
+    const js = toJsonSchema(candidate);
+    if (js) {
+      schema = js;
+    }
+  }
+
+  if (hasDefaultVal && defaultVal !== undefined) {
+    schema = { ...schema, default: defaultVal };
+  }
+  return { schema, hasDefault };
+}
+
+/**
+ * Extract individual named `@Param('id', ...)`, `@Query('q', ...)`, and `@Headers('x-key', ...)`
+ * parameter bindings so decorated controller endpoints emit complete OpenAPI parameters (`nestjs/swagger#30`).
+ * @param {any[] | null | undefined} bindings
+ * @param {'param' | 'query' | 'headers'} type
+ * @returns {Map<string, { name: string, in: 'path' | 'query' | 'header', required: boolean, schema: Record<string, any> }>}
+ */
+function extractNamedBindingParameters(bindings, type) {
+  /** @type {Map<string, { name: string, in: 'path' | 'query' | 'header', required: boolean, schema: Record<string, any> }>} */
+  const map = new Map();
+  if (!Array.isArray(bindings)) return map;
+  const where = type === 'param' ? 'path' : type === 'headers' ? 'header' : 'query';
+  for (const b of bindings) {
+    if (!b || b.type !== type || !b.data) continue;
+    const name = String(b.data);
+    if (!name || map.has(name)) continue;
+    const { schema, hasDefault } = inferPipeParameterSchema(b.pipes);
+    map.set(name, {
+      name,
+      in: where,
+      required: where === 'path' ? true : !hasDefault && Boolean(b.pipes?.some((p) => p && !(p instanceof DefaultValuePipe))),
+      schema,
+    });
+  }
+  return map;
+}
+
+/**
+ * `/orders/:id((?:[0-9]+|abc))/*rest` => `/orders/{id}/{rest}`; returns path param names in order.
+ * Handles nested parentheses inside regex constraints cleanly.
  * @param {string} fullPath
  */
 function toOpenApiPath(fullPath) {
   /** @type {string[]} */
   const names = [];
-  const path = fullPath
-    .replace(/:([A-Za-z_][A-Za-z0-9_]*)(\([^)]*\))?\??/g, (_m, n) => {
-      names.push(n);
-      return `{${n}}`;
-    })
-    .replace(/\*([A-Za-z_][A-Za-z0-9_]*)?/g, (_m, n) => {
-      const name = n || 'wildcard';
+  let out = '';
+  let i = 0;
+  const len = fullPath.length;
+  while (i < len) {
+    const ch = fullPath[i];
+    if (ch === ':') {
+      const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(fullPath.slice(i + 1));
+      if (m) {
+        const name = m[0];
+        names.push(name);
+        out += `{${name}}`;
+        i += 1 + name.length;
+        // Skip optional balanced parenthesized regex constraint `(...)`
+        if (i < len && fullPath[i] === '(') {
+          let depth = 0;
+          let escaped = false;
+          while (i < len) {
+            const c = fullPath[i++];
+            if (escaped) {
+              escaped = false;
+              continue;
+            }
+            if (c === '\\') {
+              escaped = true;
+              continue;
+            }
+            if (c === '(') depth++;
+            else if (c === ')') {
+              depth--;
+              if (depth === 0) break;
+            }
+          }
+        }
+        // Skip optional `?` / `+` / `*` quantifier immediately following param
+        if (i < len && (fullPath[i] === '?' || fullPath[i] === '+' || fullPath[i] === '*')) {
+          i++;
+        }
+        continue;
+      }
+    } else if (ch === '*') {
+      const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(fullPath.slice(i + 1));
+      const name = m ? m[0] : 'wildcard';
       names.push(name);
-      return `{${name}}`;
-    });
-  return { path: path || '/', names };
+      out += `{${name}}`;
+      i += 1 + (m ? m[0].length : 0);
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return { path: out || '/', names };
 }
 
 /**
@@ -100,6 +226,8 @@ function objectToParameters(objSchema, where, only) {
  *   servers?: Array<{ url: string, description?: string }>,
  *   exclude?: (route: any) => boolean,
  *   excludePaths?: string[],
+ *   globalGuards?: any[],
+ *   defaultPostStatus?: number,
  * }} [options]
  */
 export function generateOpenApiDocument(routes, options = {}) {
@@ -109,6 +237,10 @@ export function generateOpenApiDocument(routes, options = {}) {
   let usesBearer = false;
   const usedIds = new Set();
   const excluded = new Set(options.excludePaths || []);
+  const globalGuards = Array.isArray(options.globalGuards) ? options.globalGuards : [];
+  const hasGlobalAuthGuard = globalGuards.some(
+    (g) => (g?.name || g?.constructor?.name || '') === 'AuthGuard'
+  );
 
   for (const r of routes || []) {
     if (!r || r.method === 'HEAD' || r.method === 'OPTIONS') continue;
@@ -123,23 +255,47 @@ export function generateOpenApiDocument(routes, options = {}) {
     const bodyJs = toJsonSchema(r.schemas?.body || bindingSchema(bindings, 'body'));
     const responseJs = toJsonSchema(r.schemas?.response);
 
+    const namedParamBindings = extractNamedBindingParameters(bindings, 'param');
+    const namedQueryBindings = extractNamedBindingParameters(bindings, 'query');
+    const namedHeaderBindings = extractNamedBindingParameters(bindings, 'headers');
+
     const pathParams = names.map((n) => ({
       name: n,
       in: 'path',
       required: true,
-      schema: paramsJs?.properties?.[n] || { type: 'string' },
+      schema: paramsJs?.properties?.[n] || namedParamBindings.get(n)?.schema || { type: 'string' },
     }));
-    const parameters = [
-      ...pathParams,
-      ...objectToParameters(queryJs, 'query'),
-      ...objectToParameters(headersJs, 'header'),
-    ];
 
-    let opId = `${r.controllerName || 'route'}_${r.handlerName || method}`.replace(/[^A-Za-z0-9_]/g, '_');
-    for (let i = 2; usedIds.has(opId); i++) opId = `${opId.replace(/_\d+$/, '')}_${i}`;
+    const queryParams = objectToParameters(queryJs, 'query');
+    const queryParamNames = new Set(queryParams.map((p) => p.name));
+    for (const [name, paramDef] of namedQueryBindings.entries()) {
+      if (!queryParamNames.has(name)) {
+        queryParams.push(paramDef);
+        queryParamNames.add(name);
+      }
+    }
+
+    const headerParams = objectToParameters(headersJs, 'header');
+    const headerParamNames = new Set(headerParams.map((p) => p.name.toLowerCase()));
+    for (const [name, paramDef] of namedHeaderBindings.entries()) {
+      if (!headerParamNames.has(name.toLowerCase())) {
+        headerParams.push(paramDef);
+        headerParamNames.add(name.toLowerCase());
+      }
+    }
+
+    const parameters = [...pathParams, ...queryParams, ...headerParams];
+
+    const baseOpId = `${r.controllerName || 'route'}_${r.handlerName || method}`.replace(/[^A-Za-z0-9_]/g, '_');
+    let opId = baseOpId;
+    for (let i = 2; usedIds.has(opId); i++) opId = `${baseOpId}_${i}`;
     usedIds.add(opId);
 
-    const status = String(r.status ?? 200);
+    const resolvedStatus =
+      r.method === 'POST' && !r.hasExplicitStatus && typeof options.defaultPostStatus === 'number'
+        ? options.defaultPostStatus
+        : (r.status ?? 200);
+    const status = String(resolvedStatus);
     /** @type {Record<string, any>} */
     const op = {
       operationId: opId,
@@ -169,9 +325,9 @@ export function generateOpenApiDocument(routes, options = {}) {
       (r.meta?.[ROUTE_META_KEYS.ROLES] || []).length > 0 ||
       (r.meta?.[ROUTE_META_KEYS.PERMISSIONS] || []).length > 0 ||
       (r.meta?.[ROUTE_META_KEYS.ANY_PERMISSIONS] || []).length > 0;
-    const hasAuthGuard = (r.guards || []).some(
-      (g) => (g?.name || g?.constructor?.name || '') === 'AuthGuard'
-    );
+    const hasAuthGuard =
+      hasGlobalAuthGuard ||
+      (r.guards || []).some((g) => (g?.name || g?.constructor?.name || '') === 'AuthGuard');
     if (!isPublic && (protectedByRbac || hasAuthGuard)) {
       op.security = [{ bearerAuth: [] }];
       usesBearer = true;
@@ -243,12 +399,19 @@ export const OpenApiModule = {
               meta: { openapi: false },
               headers: { 'cache-control': 'no-store' },
               handler: (ctx) =>
-                generateOpenApiDocument(ctx.routeRegistry?.routes || [], {
-                  info: options.info,
-                  servers: options.servers,
-                  exclude: options.exclude,
-                  excludePaths: [path],
-                }),
+                ctx.routeRegistry
+                  ? ctx.routeRegistry.getOpenApiDocument({
+                      info: options.info,
+                      servers: options.servers,
+                      exclude: options.exclude,
+                      excludePaths: [path],
+                    })
+                  : generateOpenApiDocument([], {
+                      info: options.info,
+                      servers: options.servers,
+                      exclude: options.exclude,
+                      excludePaths: [path],
+                    }),
             }),
           };
         },

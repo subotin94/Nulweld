@@ -14,6 +14,7 @@
 import {
   ModuleRef,
   RouteRegistry,
+  assertNoPrototypePollution,
   createToken,
   defineController,
   defineModule,
@@ -52,9 +53,10 @@ const HTML_SECURITY_HEADERS = Object.freeze({
   'cache-control': 'no-store',
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'SAMEORIGIN',
+  'x-robots-tag': 'noindex, nofollow',
   'referrer-policy': 'same-origin',
   'content-security-policy':
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'self'",
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; form-action 'self'; object-src 'none'; base-uri 'self'",
 });
 
 const PREFIX_SEGMENT_RE_SRC = '[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*';
@@ -498,7 +500,40 @@ export const DevToolsModule = {
    * }} [options]
    */
   forRoot(options = {}) {
-    const basePath = normalizePath(options.path || '/__devtools');
+    if (!options || typeof options !== 'object' || Array.isArray(options)) {
+      throw new TypeError('[@nulweld/devtools] DevToolsModule.forRoot(options) requires an options object.');
+    }
+    assertNoPrototypePollution(options, 'DevToolsModule.forRoot options');
+
+    let rawMountPath = '';
+    if (options.path !== undefined) {
+      if (typeof options.path !== 'string') {
+        throw new TypeError('[@nulweld/devtools] DevToolsModule.forRoot(): `path` must be a string.');
+      }
+      if (/[\x00-\x1f\x7f]/.test(options.path) || /[?#]/.test(options.path)) {
+        throw new Error(
+          `[@nulweld/devtools] DevToolsModule.forRoot(): unsafe mount path ${JSON.stringify(options.path)} rejected.`
+        );
+      }
+      rawMountPath = options.path.trim();
+      if (options.path.length > 0 && !rawMountPath) {
+        throw new Error(
+          `[@nulweld/devtools] DevToolsModule.forRoot(): unsafe mount path ${JSON.stringify(options.path)} rejected.`
+        );
+      }
+      if (
+        rawMountPath &&
+        (/^[a-z][a-z0-9+.-]*:/i.test(rawMountPath) ||
+          rawMountPath.startsWith('//') ||
+          isUnsafeAssetPath(rawMountPath))
+      ) {
+        throw new Error(
+          `[@nulweld/devtools] DevToolsModule.forRoot(): unsafe mount path "${rawMountPath}" rejected.`
+        );
+      }
+    }
+
+    const basePath = normalizePath(rawMountPath || '/__devtools');
     const explicitEnabled = options.enabled !== undefined;
     const enabled = explicitEnabled
       ? Boolean(options.enabled)
@@ -510,6 +545,15 @@ export const DevToolsModule = {
     const isPublicRoute = options.public === true;
     // Default `true` protects UI shell/assets with guards too; set `false` for Bearer-only apps so the built-in auth screen can load while `/api/manifest.json` remains guarded.
     const protectUi = options.protectUi !== false;
+    if (isPublicRoute && customGuards.length > 0) {
+      // `public: true` marks the routes @Public(), and the built-in AuthGuard / RequireRoles /
+      // RequirePermissions all pass on public routes: the guards would silently do nothing.
+      throw new Error(
+        '[@nulweld/devtools] DevToolsModule.forRoot(): `public: true` cannot be combined with `guards`. ' +
+          'Public routes bypass AuthGuard and RBAC guards, so the supplied guards would not protect DevTools. ' +
+          'Remove `public: true` to enforce the guards, or remove `guards` to leave DevTools open.'
+      );
+    }
 
     const normalizedOptions = {
       path: basePath,

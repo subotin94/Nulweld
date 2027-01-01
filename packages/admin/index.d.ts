@@ -1,5 +1,5 @@
 import type { DataSource, EntityMetadata, Repository } from '../orm/index.js';
-import type { DynamicModule, ExecutionContext, InjectionToken } from '../server/index.js';
+import type { DynamicModule, ExecutionContext, InjectionToken, Logger, ModuleRef } from '../server/index.js';
 
 export declare const ADMIN_OPTIONS: InjectionToken<AdminModuleOptions>;
 export declare const ADMIN_RESOURCE_BRAND: unique symbol;
@@ -129,7 +129,7 @@ export interface AdminAuditEntry {
   actor: Record<string, any> | null;
   resource: string;
   entity: string;
-  action: 'create' | 'update' | 'delete' | 'restore' | `action:${string}`;
+  action: 'create' | 'update' | 'delete' | 'restore' | 'export' | `action:${string}`;
   recordId: any;
   before: Record<string, any> | Array<Record<string, any>> | null;
   after: any;
@@ -157,6 +157,7 @@ export interface AdminModuleOptions {
   maxPageSize?: number;
   maxPage?: number;
   maxBulkIds?: number;
+  maxExportRows?: number;
   allowedOrigins?: string[];
   trustProxy?: boolean;
   globalPrefix?: string;
@@ -341,6 +342,13 @@ export declare function sanitizeRecordForResponse<T = Record<string, any>>(
   record: any
 ): T | null;
 
+export declare function escapeCsvCell(value: unknown): string;
+
+export declare function serializeRecordsToCsv(
+  resource: NormalizedAdminResource,
+  records: Array<Record<string, any>>
+): string;
+
 export declare function assertAdminAuthConfig(options: {
   authGuard?: any;
   allowUnauthenticatedDevOnly?: boolean;
@@ -371,6 +379,12 @@ export declare function createAdminController(options?: {
 }): any;
 
 export declare class AdminService {
+  constructor(
+    options?: AdminModuleOptions,
+    injectedDataSource?: DataSource | null,
+    moduleRef?: ModuleRef | null,
+    logger?: Logger | null
+  );
   readonly options: AdminModuleOptions;
   readonly basePath: string;
   readonly title: string;
@@ -378,6 +392,7 @@ export declare class AdminService {
   readonly maxPageSize: number;
   readonly maxPage: number;
   readonly maxBulkIds: number;
+  readonly maxExportRows: number;
   readonly onAudit: ((entry: AdminAuditEntry) => void | Promise<void>) | null;
   readonly resources: NormalizedAdminResource[];
   readonly resourcesBySlug: Map<string, NormalizedAdminResource>;
@@ -404,6 +419,7 @@ export declare class AdminService {
   ): Promise<boolean>;
   getMeta(ctx: ExecutionContext): Promise<AdminMetaResponse>;
   list(rawSlug: string, ctx: ExecutionContext): Promise<AdminListResponse>;
+  exportRecords(rawSlug: string, ctx: ExecutionContext): Promise<Response>;
   getOne(rawSlug: string, rawId: string, ctx: ExecutionContext): Promise<AdminRecordResponse>;
   create(rawSlug: string, ctx: ExecutionContext): Promise<AdminRecordResponse>;
   update(rawSlug: string, rawId: string, ctx: ExecutionContext): Promise<AdminRecordResponse>;

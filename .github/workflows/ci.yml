@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['24']
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Verify Node.js >= 24.0.0
+        run: |
+          set -euo pipefail
+          echo "Node version: $(node -v)"
+          NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+          if [ "$NODE_MAJOR" -lt 24 ]; then
+            echo "::error::Nulweld requires Node.js >= 24.0.0 (found $(node -v))"
+            exit 1
+          fi
+
+      # Zero external dependencies: no npm install step is needed.
+      - name: Run zero-dependency & boundary audit
+        run: npm run audit
+
+      - name: Run workspace lint
+        run: npm run lint
+
+      - name: Run full test suite (includes 38-probe pentest & chaos tests)
+        run: npm test
+
+      - name: Build all workspace applications
+        run: npm run build:all
+
+  live-mysql-integration:
+    name: Live MySQL 8.0 Integration & Chaos Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: nulweld_ci
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+          --health-start-period=15s
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+
+      - name: Run live MySQL ORM load regression & chaos fault-injection suites
+        env:
+          MYSQL_URL: mysql://root:root@127.0.0.1:3306/nulweld_ci?allowPublicKeyRetrieval=true
+        run: >-
+          node --import ./packages/server/register.mjs --test
+          tests/orm/load-regression.test.mjs
+          tests/fullstack/chaos-fault-injection.test.mjs

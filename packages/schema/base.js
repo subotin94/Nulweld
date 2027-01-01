@@ -13,6 +13,29 @@ import { createStandardProps, makeFailureResult } from './standard.js';
 export const SCHEMA_SYMBOL = Symbol.for('nulweld.schema');
 
 /**
+ * @typedef {{
+ *   root: BaseSchema<any, any>,
+ *   stack: Set<BaseSchema<any, any>>,
+ *   defs: Map<BaseSchema<any, any>, string>,
+ *   defSchemas: Record<string, Record<string, unknown>>,
+ *   usedNames: Set<string>,
+ * }} JsonSchemaContext
+ */
+
+/** @type {JsonSchemaContext | null} */
+let activeJsonSchemaCtx = null;
+
+/**
+ * Returns the active root `toJsonSchema()` serialization context (if any).
+ * Used by recursive schemas (e.g. `ClassObjectSchema`) so `$ref: '#'` and root `$defs`
+ * always anchor to the actual top-level JSON Schema document.
+ * @returns {JsonSchemaContext | null}
+ */
+export function getActiveJsonSchemaCtx() {
+  return activeJsonSchemaCtx;
+}
+
+/**
  * @template T
  * @typedef {{ ok: true, data: T } | { ok: false }} InternalParseResult
  */
@@ -395,14 +418,33 @@ export class BaseSchema {
    * @returns {Record<string, unknown>}
    */
   toJsonSchema(options) {
-    const schema = applyJsonSchemaMeta(this._toJsonSchema(), this._meta);
-    if (options && options.includeSchema) {
-      return Object.assign(
-        { $schema: 'https://json-schema.org/draft/2020-12/schema' },
-        schema,
-      );
+    const isRoot = activeJsonSchemaCtx === null;
+    /** @type {JsonSchemaContext} */
+    const ctx =
+      activeJsonSchemaCtx ??
+      {
+        root: this,
+        stack: new Set(),
+        defs: new Map(),
+        defSchemas: {},
+        usedNames: new Set(),
+      };
+    if (isRoot) activeJsonSchemaCtx = ctx;
+    try {
+      const schema = applyJsonSchemaMeta(this._toJsonSchema(), this._meta);
+      if (isRoot && Object.keys(ctx.defSchemas).length > 0) {
+        schema.$defs = ctx.defSchemas;
+      }
+      if (options && options.includeSchema) {
+        return Object.assign(
+          { $schema: 'https://json-schema.org/draft/2020-12/schema' },
+          schema,
+        );
+      }
+      return schema;
+    } finally {
+      if (isRoot) activeJsonSchemaCtx = null;
     }
-    return schema;
   }
 }
 
@@ -685,6 +727,15 @@ export class TransformSchema extends BaseSchema {
       if (ctx.issues.length > beforeCount) {
         return PARSE_FAIL;
       }
+      if (isThenable(transformed)) {
+        // Parsing is synchronous. Returning the promise as "data" reported success before the
+        // transform had run, and its rejection surfaced later as an unhandled rejection.
+        Promise.resolve(transformed).catch(() => {});
+        throw new TypeError(
+          'Schema .transform() callbacks must be synchronous: the callback returned a Promise. ' +
+            'Parse first, then run the async step on the parsed value.'
+        );
+      }
       return parseOk(transformed);
     } catch (err) {
       if (err instanceof SchemaValidationError) {
@@ -722,7 +773,7 @@ export class TransformSchema extends BaseSchema {
  * @param {unknown} val
  * @returns {boolean}
  */
-function isThenable(val) {
+export function isThenable(val) {
   return (
     val !== null &&
     (typeof val === 'object' || typeof val === 'function') &&

@@ -806,6 +806,40 @@ describe('PostgresDriver wire protocol authentication & TLS', () => {
     }
   });
 
+  it('rejects unrecognised ssl option values instead of silently connecting in plaintext', () => {
+    for (const bad of ['require', 'verify-full', 'true', 'false', '', 1, 0]) {
+      assert.throws(
+        () => createPostgresDriver({ host: '127.0.0.1', port: 5432, ssl: /** @type {any} */ (bad) }),
+        /Unsupported PostgreSQL ssl option/,
+        `ssl: ${JSON.stringify(bad)} must be rejected`
+      );
+    }
+    for (const ok of [undefined, null, true, false, { mode: 'prefer' }, {}]) {
+      assert.doesNotThrow(() => createPostgresDriver({ host: '127.0.0.1', port: 5432, ssl: /** @type {any} */ (ok) }));
+    }
+  });
+
+  it('verifies the TLS certificate against an IP host, not against "localhost"', async () => {
+    // The mock certificate is valid for CN=localhost only. Connecting to 127.0.0.1 without an
+    // explicit servername must fail identity verification rather than fall back to 'localhost'.
+    const tlsCreds = generateSelfSignedCert();
+    const srv = await startMockPgServer({ authMode: 'trust', tlsCreds });
+    const driver = createPostgresDriver({
+      host: '127.0.0.1',
+      port: srv.port,
+      ssl: { ca: tlsCreds.cert, rejectUnauthorized: true },
+    });
+    try {
+      await assert.rejects(
+        () => driver.connect(),
+        (err) => /altnames|ERR_TLS_CERT_ALTNAME_INVALID|does not match/i.test(`${err?.code} ${err?.message} ${err?.cause?.code} ${err?.cause?.message}`)
+      );
+    } finally {
+      await driver.close();
+      await srv.close();
+    }
+  });
+
   it('handles SSLRequest rejection ("N") according to require vs prefer mode', async () => {
     const srv = await startMockPgServer({ authMode: 'trust', tlsCreds: null });
     const reqDriver = createPostgresDriver({ host: srv.host, port: srv.port, ssl: true });

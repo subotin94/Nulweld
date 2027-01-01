@@ -113,6 +113,24 @@ function parseDateValue(input, mode = 'date') {
   }
 
   if (mode === 'time') return null;
+
+  // Date mode with a zoned ISO timestamp (`2026-03-05T00:00:00.000Z`, the usual JSON form of a
+  // date-only value): keep the calendar date as written. Converting the instant to local time
+  // showed the previous day for every user west of UTC.
+  if (mode === 'date') {
+    const zoned = /^(\d{4})-(\d{2})-(\d{2})T[\d:.]+(?:Z|[+-]\d{2}:?\d{2})$/i.exec(trimmed);
+    if (zoned) {
+      const y = Number(zoned[1]);
+      const mo = Number(zoned[2]);
+      const da = Number(zoned[3]);
+      const candidate = new Date(y, mo - 1, da, 0, 0, 0, 0);
+      if (candidate.getFullYear() === y && candidate.getMonth() === mo - 1 && candidate.getDate() === da) {
+        return candidate;
+      }
+      return null;
+    }
+  }
+
   const fallback = new Date(trimmed);
   return Number.isNaN(fallback.getTime()) ? null : fallback;
 }
@@ -660,6 +678,7 @@ export class NcDatepicker extends Component {
 
     /** @param {any} e */
     const handleDayGridKeyDown = (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const key = e.key;
       if (key === 'Escape') {
         e.preventDefault();
@@ -677,9 +696,9 @@ export class NcDatepicker extends Component {
       } else if (key === 'ArrowDown') {
         next = new Date(focusedDate.getFullYear(), focusedDate.getMonth(), focusedDate.getDate() + 7);
       } else if (key === 'PageUp') {
-        next = addMonthsClamped(focusedDate, -1);
+        next = addMonthsClamped(focusedDate, e.shiftKey ? -12 : -1);
       } else if (key === 'PageDown') {
-        next = addMonthsClamped(focusedDate, 1);
+        next = addMonthsClamped(focusedDate, e.shiftKey ? 12 : 1);
       } else if (key === 'Home') {
         const start = firstDayOfWeek === 0 ? 0 : 1;
         const offset = (focusedDate.getDay() - start + 7) % 7;
@@ -840,6 +859,7 @@ export class NcDatepicker extends Component {
             if (isDisabled) return;
             if (e.key === 'Escape' && isOpen) {
               e.preventDefault();
+              if (typeof e.stopPropagation === 'function') e.stopPropagation();
               closePanel(true);
               return;
             }
@@ -1126,15 +1146,55 @@ export class NcDatepicker extends Component {
                                     key: `m-${mIdx}`,
                                     type: 'button',
                                     role: 'gridcell',
+                                    'data-month': String(mIdx),
                                     'aria-selected': isCurrentMonth ? 'true' : 'false',
                                     class: cx(
                                       'nc-datepicker-month-cell',
                                       isCurrentMonth && 'nc-datepicker-cell-active',
                                     ),
+                                    onKeyDown: (/** @type {any} */ e) => {
+                                      if (e.ctrlKey || e.metaKey || e.altKey) return;
+                                      const k = e.key;
+                                      let target = mIdx;
+                                      if (k === 'ArrowRight') target = mIdx + 1;
+                                      else if (k === 'ArrowLeft') target = mIdx - 1;
+                                      else if (k === 'ArrowDown') target = mIdx + 4;
+                                      else if (k === 'ArrowUp') target = mIdx - 4;
+                                      else if (k === 'Home') target = 0;
+                                      else if (k === 'End') target = 11;
+                                      else return;
+                                      e.preventDefault();
+                                      let yearDelta = 0;
+                                      while (target < 0) {
+                                        target += 12;
+                                        yearDelta -= 1;
+                                      }
+                                      while (target > 11) {
+                                        target -= 12;
+                                        yearDelta += 1;
+                                      }
+                                      if (yearDelta !== 0) {
+                                        this.viewYear.value = this.viewYear.peek() + yearDelta;
+                                      }
+                                      const focusIdx = target;
+                                      Promise.resolve().then(() => {
+                                        const panel = this.panelRef.current;
+                                        if (!panel) return;
+                                        const cell = collectElements(
+                                          panel,
+                                          (el) => el.getAttribute('data-month') === String(focusIdx),
+                                        )[0];
+                                        if (cell && typeof cell.focus === 'function') cell.focus();
+                                      });
+                                    },
                                     onClick: () => {
+                                      const nextFocus = new Date(viewYear, mIdx, 1);
                                       this.viewMonth.value = mIdx;
-                                      this.focusedDate.value = new Date(viewYear, mIdx, 1);
+                                      this.focusedDate.value = nextFocus;
                                       this.viewMode.value = 'days';
+                                      // The clicked cell is unmounted by the view switch: move focus
+                                      // into the day grid instead of losing it to <body>.
+                                      Promise.resolve().then(() => focusDayCell(nextFocus));
                                     },
                                   },
                                   getMonthLabel(mIdx, 'short', locale),
@@ -1150,7 +1210,8 @@ export class NcDatepicker extends Component {
                             h(
                               'div',
                               { key: `y-row-${rowIdx}`, role: 'row', style: { display: 'contents' } },
-                              ...years.slice(rowIdx * 4, rowIdx * 4 + 4).map((yr) => {
+                              ...years.slice(rowIdx * 4, rowIdx * 4 + 4).map((yr, colIdx) => {
+                                const yIdx = rowIdx * 4 + colIdx;
                                 const isCurrentYear = selectedDate ? selectedDate.getFullYear() === yr : viewYear === yr;
                                 return h(
                                   'button',
@@ -1158,14 +1219,54 @@ export class NcDatepicker extends Component {
                                     key: `y-${yr}`,
                                     type: 'button',
                                     role: 'gridcell',
+                                    'data-year': String(yr),
                                     'aria-selected': isCurrentYear ? 'true' : 'false',
                                     class: cx(
                                       'nc-datepicker-year-cell',
                                       isCurrentYear && 'nc-datepicker-cell-active',
                                     ),
+                                    onKeyDown: (/** @type {any} */ e) => {
+                                      if (e.ctrlKey || e.metaKey || e.altKey) return;
+                                      const k = e.key;
+                                      let targetIdx = yIdx;
+                                      if (k === 'ArrowRight') targetIdx = yIdx + 1;
+                                      else if (k === 'ArrowLeft') targetIdx = yIdx - 1;
+                                      else if (k === 'ArrowDown') targetIdx = yIdx + 4;
+                                      else if (k === 'ArrowUp') targetIdx = yIdx - 4;
+                                      else if (k === 'Home') targetIdx = 0;
+                                      else if (k === 'End') targetIdx = 11;
+                                      else return;
+                                      e.preventDefault();
+                                      const targetYear = decadeStart + targetIdx;
+                                      if (targetIdx < 0) {
+                                        this.viewYear.value = this.viewYear.peek() - 12;
+                                      } else if (targetIdx > 11) {
+                                        this.viewYear.value = this.viewYear.peek() + 12;
+                                      }
+                                      Promise.resolve().then(() => {
+                                        const panel = this.panelRef.current;
+                                        if (!panel) return;
+                                        const cell = collectElements(
+                                          panel,
+                                          (el) => el.getAttribute('data-year') === String(targetYear),
+                                        )[0];
+                                        if (cell && typeof cell.focus === 'function') cell.focus();
+                                      });
+                                    },
                                     onClick: () => {
                                       this.viewYear.value = yr;
                                       this.viewMode.value = 'months';
+                                      Promise.resolve().then(() => {
+                                        const panel = this.panelRef.current;
+                                        if (!panel) return;
+                                        const cells = collectElements(panel, (el) =>
+                                          String(el.className || '').includes('nc-datepicker-month-cell'),
+                                        );
+                                        const target =
+                                          cells.find((el) => String(el.className || '').includes('nc-datepicker-cell-active')) ||
+                                          cells[0];
+                                        if (target && typeof target.focus === 'function') target.focus();
+                                      });
                                     },
                                   },
                                   String(yr),
